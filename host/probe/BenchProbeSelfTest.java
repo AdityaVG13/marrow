@@ -9,11 +9,18 @@ import java.lang.classfile.instruction.NewPrimitiveArrayInstruction;
 import java.lang.classfile.instruction.NewReferenceArrayInstruction;
 import java.lang.management.ManagementFactory;
 import java.lang.reflect.Method;
+import java.nio.Buffer;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
+import java.security.MessageDigest;
 import java.util.*;
 import java.util.jar.*;
 import java.util.regex.*;
+import java.util.zip.CRC32;
+import java.util.zip.Inflater;
+import javax.tools.JavaCompiler;
+import javax.tools.ToolProvider;
 
 public final class BenchProbeSelfTest {
     private static int passed;
@@ -30,11 +37,16 @@ public final class BenchProbeSelfTest {
             testNestedSwapGuard(tmp);
             testWorldWaitAndViewport(tmp);
             testSyntheticClassfilePatchAndVerify();
+            testPngEncoderRoundTrip();
+            testJsonEscape();
+            testGlInfoAndVerifyPngEndToEnd(tmp);
             testRealPrismClasses();
             System.out.println("[BenchProbeSelfTest] ALL " + passed + " CHECKS PASSED");
         } finally {
             try (var s = Files.walk(tmp)) {
-                s.sorted(Comparator.reverseOrder()).forEach(p -> { try { Files.deleteIfExists(p); } catch (IOException ignored) {} });
+                s.sorted(Comparator.reverseOrder()).forEach(p -> {
+                    try { Files.deleteIfExists(p); } catch (IOException e) { System.err.println("[BenchProbeSelfTest] cleanup failed: " + p + ": " + e); }
+                });
             }
         }
     }
@@ -137,6 +149,11 @@ public final class BenchProbeSelfTest {
         String json = Files.readString(out, StandardCharsets.UTF_8);
         check(json.contains("\"gl_width\":1920"), "gl_width=1920: " + json);
         check(json.contains("\"gl_height\":1080"), "gl_height=1080: " + json);
+        check(json.contains("\"gl_vendor\":null"), "gl_vendor null when GL11 absent: " + json);
+        check(json.contains("\"gl_renderer\":null"), "gl_renderer null when GL11 absent: " + json);
+        check(json.contains("\"gl_version\":null"), "gl_version null when GL11 absent: " + json);
+        check(json.contains("\"verify_png_written\":false"), "verify_png_written false when unset: " + json);
+        check(json.contains("\"verify_png_sha256\":null"), "verify_png_sha256 null when unset: " + json);
         check(Pattern.compile("\"cold_startup_ms\":[0-9]+\\.[0-9]{2}").matcher(json).find(), "cold_startup_ms numeric");
         check(Pattern.compile("\"world_join_ms\":[0-9]+\\.[0-9]{2}").matcher(json).find(), "world_join_ms numeric");
         check(json.contains("\"draw_calls_per_frame\":null"), "draw_calls_per_frame null");
@@ -333,5 +350,389 @@ public final class BenchProbeSelfTest {
             }
         }
         System.out.println("[BenchProbeSelfTest] verified " + verified + "/" + cases.length + " real PrismLauncher JAR classes");
+    }
+
+    private static void clearProbeProps() {
+        System.clearProperty("bench.probe.verifyPng");
+        System.clearProperty("bench.probe.delayFrames");
+        System.clearProperty("bench.probe.settle");
+        System.clearProperty("bench.probe.waitWorld");
+    }
+
+    private static byte[] parseAndVerifyPng(byte[] png, int expW, int expH) throws Exception {
+        byte[] sig = { (byte) 0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n' };
+        check(png != null && png.length >= sig.length + 25 + 12, "PNG minimum length");
+        for (int i = 0; i < sig.length; i++) {
+            check(png[i] == sig[i], "PNG signature byte " + i);
+        }
+        DataInputStream in = new DataInputStream(new ByteArrayInputStream(png, sig.length, png.length - sig.length));
+        int pos = sig.length;
+        boolean sawIhdr = false, sawIend = false;
+        ByteArrayOutputStream idatAll = new ByteArrayOutputStream();
+        CRC32 crc = new CRC32();
+        while (pos < png.length) {
+            check(!sawIend, "no trailing chunks after IEND");
+            int len = in.readInt();
+            check(len >= 0 && pos + 12L + len <= png.length, "chunk length in bounds: " + len);
+            byte[] type = new byte[4];
+            in.readFully(type);
+            byte[] data = new byte[len];
+            if (len > 0) in.readFully(data);
+            int storedCrc = in.readInt();
+            pos += 12 + len;
+            String tag = new String(type, StandardCharsets.ISO_8859_1);
+            crc.reset();
+            crc.update(type);
+            if (len > 0) crc.update(data);
+            check((int) crc.getValue() == storedCrc, "CRC-32 mismatch for chunk " + tag);
+            if (!sawIhdr) {
+                check("IHDR".equals(tag) && len == 13, "first chunk is 13-byte IHDR, got " + tag + " len=" + len);
+                DataInputStream ih = new DataInputStream(new ByteArrayInputStream(data));
+                check(ih.readInt() == expW, "IHDR width == " + expW);
+                check(ih.readInt() == expH, "IHDR height == " + expH);
+                check(ih.readUnsignedByte() == 8, "IHDR bitDepth == 8");
+                check(ih.readUnsignedByte() == 6, "IHDR colorType == 6 (RGBA)");
+                check(ih.readUnsignedByte() == 0, "IHDR compression == 0");
+                check(ih.readUnsignedByte() == 0, "IHDR filter == 0");
+                check(ih.readUnsignedByte() == 0, "IHDR interlace == 0");
+                sawIhdr = true;
+            } else if ("IDAT".equals(tag)) {
+                idatAll.write(data);
+            } else if ("IEND".equals(tag)) {
+                check(len == 0, "IEND length == 0");
+                check(storedCrc == 0xAE426082, "IEND CRC matches RFC 2083");
+                sawIend = true;
+            }
+        }
+        check(sawIhdr && sawIend && pos == png.length, "PNG ends cleanly at IEND");
+        byte[] compressed = idatAll.toByteArray();
+        check(compressed.length > 0, "IDAT payload non-empty");
+        int rowBytes = expW * 4;
+        byte[] inflated = new byte[(rowBytes + 1) * expH];
+        Inflater inf = new Inflater();
+        try {
+            inf.setInput(compressed);
+            int off = 0;
+            while (!inf.finished() && off < inflated.length) {
+                int n = inf.inflate(inflated, off, inflated.length - off);
+                if (n == 0) {
+                    check(!inf.needsDictionary() && !inf.needsInput(), "Inflater stalled before end of stream");
+                    break;
+                }
+                off += n;
+            }
+            byte[] extra = new byte[1];
+            int trailing = inf.inflate(extra);
+            check(trailing == 0 && inf.finished(), "Inflater finished with no trailing uncompressed bytes");
+            check(off == inflated.length, "inflated byte count == " + inflated.length + ", got " + off);
+        } finally {
+            inf.end();
+        }
+        byte[] topDown = new byte[rowBytes * expH];
+        for (int y = 0; y < expH; y++) {
+            int srcOff = y * (rowBytes + 1);
+            check(inflated[srcOff] == 0, "scanline " + y + " filter byte == 0");
+            System.arraycopy(inflated, srcOff + 1, topDown, y * rowBytes, rowBytes);
+        }
+        return topDown;
+    }
+
+    private static byte[] makePatternRgba(int w, int h) {
+        byte[] out = new byte[w * h * 4];
+        for (int y = 0; y < h; y++) {
+            for (int x = 0; x < w; x++) {
+                int i = (y * w + x) * 4;
+                out[i] = (byte) ((x * 53 + y * 17 + 129) & 0xFF);
+                out[i + 1] = (byte) ((x * 29 + y * 97 + 11) & 0xFF);
+                out[i + 2] = (byte) ((x * 71 + y * 41 + 200) & 0xFF);
+                out[i + 3] = (byte) ((y == 0 && x == 0) ? 0 : (y == h - 1 && x == w - 1) ? 255 : 128 + x);
+            }
+        }
+        return out;
+    }
+
+    private static void assertVerticallyFlipped(byte[] bottomUp, byte[] topDown, int w, int h) {
+        int rowBytes = w * 4;
+        for (int py = 0; py < h; py++) {
+            int srcY = h - 1 - py;
+            for (int bx = 0; bx < rowBytes; bx++) {
+                byte exp = bottomUp[srcY * rowBytes + bx];
+                byte got = topDown[py * rowBytes + bx];
+                check(got == exp, "pixel mismatch at pngRow=" + py + " byte=" + bx + " exp=" + (exp & 0xFF) + " got=" + (got & 0xFF));
+            }
+        }
+    }
+
+    private static void testPngEncoderRoundTrip() throws Exception {
+        int[][] sizes = { { 1, 1 }, { 5, 3 }, { 2, 4 } };
+        for (int[] sz : sizes) {
+            int w = sz[0], h = sz[1];
+            byte[] bottomUp = makePatternRgba(w, h);
+            byte[] png = BenchProbeAgent.Hook.encodeRgbaPng(bottomUp, w, h);
+            byte[] topDown = parseAndVerifyPng(png, w, h);
+            assertVerticallyFlipped(bottomUp, topDown, w, h);
+        }
+        // Direct ByteBuffer with non-zero starting position must be preserved and flipped identically
+        int w = 5, h = 3;
+        byte[] bottomUp = makePatternRgba(w, h);
+        ByteBuffer direct = ByteBuffer.allocateDirect(bottomUp.length + 16);
+        ((Buffer) direct).position(7);
+        direct.put(bottomUp);
+        ((Buffer) direct).position(7);
+        byte[] directPng = BenchProbeAgent.Hook.encodeRgbaPng(direct, w, h);
+        check(direct.position() == 7, "encodeRgbaPng preserves ByteBuffer position");
+        assertVerticallyFlipped(bottomUp, parseAndVerifyPng(directPng, w, h), w, h);
+
+        boolean threw = false;
+        try { BenchProbeAgent.Hook.encodeRgbaPng((byte[]) null, 2, 2); } catch (IllegalArgumentException e) { threw = true; }
+        check(threw, "encodeRgbaPng rejects null buffer");
+        threw = false;
+        try { BenchProbeAgent.Hook.encodeRgbaPng(new byte[16], 0, 2); } catch (IllegalArgumentException e) { threw = true; }
+        check(threw, "encodeRgbaPng rejects zero width");
+        threw = false;
+        try { BenchProbeAgent.Hook.encodeRgbaPng(new byte[16], 2, -1); } catch (IllegalArgumentException e) { threw = true; }
+        check(threw, "encodeRgbaPng rejects negative height");
+        threw = false;
+        try { BenchProbeAgent.Hook.encodeRgbaPng(new byte[15], 2, 2); } catch (IllegalArgumentException e) { threw = true; }
+        check(threw, "encodeRgbaPng rejects truncated buffer");
+    }
+
+    private static void testJsonEscape() {
+        check("null".equals(BenchProbeAgent.Hook.jsonEscape(null)), "jsonEscape(null)");
+        check("\"\"".equals(BenchProbeAgent.Hook.jsonEscape("")), "jsonEscape empty");
+        check("\"Apple M4\"".equals(BenchProbeAgent.Hook.jsonEscape("Apple M4")), "jsonEscape plain");
+        check("\"4.6.0 / PCIe\"".equals(BenchProbeAgent.Hook.jsonEscape("4.6.0 / PCIe")), "jsonEscape slash");
+        String raw = "NVIDIA \"RTX\" 3080\\PCIe\b\f\n\r\t\u0000\u0007\u001f";
+        String exp = "\"NVIDIA \\\"RTX\\\" 3080\\\\PCIe\\b\\f\\n\\r\\t\\u0000\\u0007\\u001f\"";
+        String got = BenchProbeAgent.Hook.jsonEscape(raw);
+        check(exp.equals(got), "jsonEscape special chars: got=" + got);
+    }
+
+    private static String sha256Hex(byte[] data) throws Exception {
+        byte[] d = MessageDigest.getInstance("SHA-256").digest(data);
+        StringBuilder sb = new StringBuilder(64);
+        for (byte b : d) sb.append(String.format(Locale.ROOT, "%02x", Integer.valueOf(b & 0xFF)));
+        return sb.toString();
+    }
+
+    private static Path compileMockGl11(Path tmp) throws Exception {
+        Path srcDir = tmp.resolve("mock-gl-src/org/lwjgl/opengl");
+        Path clsDir = tmp.resolve("mock-gl-cls");
+        Files.createDirectories(srcDir);
+        Files.createDirectories(clsDir);
+        Path src = srcDir.resolve("GL11.java");
+        String code = """
+            package org.lwjgl.opengl;
+            import java.nio.ByteBuffer;
+            public final class GL11 {
+                public static String vendor = "Acme \\"GPU\\"\\\\Lab";
+                public static String renderer = "RTX 5070 Ti / \\"Test\\"\\nLine";
+                public static String version = "4.6.0 \\"Core\\"\\\\1";
+                public static int getStringCalls;
+                public static boolean failGetStringOnce;
+                public static int packAlign = 8;
+                public static int packRowLen = 13;
+                public static int packSkipRows = 2;
+                public static int packSkipPix = 3;
+                public static int readBuffer = 0x0405;
+                public static int alignAtRead = -1;
+                public static int rowLenAtRead = -1;
+                public static int readBufAtRead = -1;
+                public static boolean directAtRead;
+                public static int readCalls;
+                public static boolean throwOnRead;
+                public static int errorAfterRead;
+                public static int currentError;
+                public static byte[] pixels = new byte[0];
+                public static void reset() {
+                    getStringCalls = 0; failGetStringOnce = false;
+                    packAlign = 8; packRowLen = 13; packSkipRows = 2; packSkipPix = 3; readBuffer = 0x0405;
+                    alignAtRead = -1; rowLenAtRead = -1; readBufAtRead = -1; directAtRead = false;
+                    readCalls = 0; throwOnRead = false; errorAfterRead = 0; currentError = 0;
+                }
+                public static String glGetString(int name) {
+                    getStringCalls++;
+                    if (failGetStringOnce) {
+                        failGetStringOnce = false;
+                        throw new IllegalStateException("No OpenGL context current");
+                    }
+                    if (name == 0x1F00) return vendor;
+                    if (name == 0x1F01) return renderer;
+                    if (name == 0x1F02) return version;
+                    return null;
+                }
+                public static int glGetInteger(int pname) {
+                    if (pname == 0x0D05) return packAlign;
+                    if (pname == 0x0D02) return packRowLen;
+                    if (pname == 0x0D03) return packSkipRows;
+                    if (pname == 0x0D04) return packSkipPix;
+                    if (pname == 0x0C02) return readBuffer;
+                    return 0;
+                }
+                public static void glPixelStorei(int pname, int param) {
+                    if (pname == 0x0D05) packAlign = param;
+                    else if (pname == 0x0D02) packRowLen = param;
+                    else if (pname == 0x0D03) packSkipRows = param;
+                    else if (pname == 0x0D04) packSkipPix = param;
+                }
+                public static void glReadBuffer(int mode) { readBuffer = mode; }
+                public static int glGetError() { int e = currentError; currentError = 0; return e; }
+                public static void glReadPixels(int x, int y, int w, int h, int fmt, int type, ByteBuffer buf) {
+                    readCalls++;
+                    alignAtRead = packAlign;
+                    rowLenAtRead = packRowLen;
+                    readBufAtRead = readBuffer;
+                    directAtRead = buf != null && buf.isDirect();
+                    if (x != 0 || y != 0 || fmt != 0x1908 || type != 0x1401) throw new IllegalArgumentException("bad glReadPixels args");
+                    if (throwOnRead) throw new RuntimeException("simulated read failure");
+                    if (errorAfterRead != 0) { currentError = errorAfterRead; return; }
+                    if (buf.remaining() < w * h * 4 || pixels.length < w * h * 4) throw new IllegalArgumentException("short pixel buffer");
+                    ByteBuffer dup = buf.duplicate();
+                    dup.put(pixels, 0, w * h * 4);
+                }
+            }
+            """;
+        Files.writeString(src, code, StandardCharsets.UTF_8);
+        JavaCompiler jc = ToolProvider.getSystemJavaCompiler();
+        check(jc != null, "System JavaCompiler available for mock GL11");
+        int rc = jc.run(null, null, null, "--release", "8", "-Xlint:-options", "-d", clsDir.toString(), src.toString());
+        check(rc == 0, "mock GL11 compiled cleanly");
+        return clsDir;
+    }
+
+    private static void testGlInfoAndVerifyPngEndToEnd(Path tmp) throws Exception {
+        check(BenchProbeAgent.transformClass("org/lwjgl/opengl/GL11", new byte[64]) == null, "GL11 bytecode untouched");
+        Path clsDir = compileMockGl11(tmp);
+        Path runDir = tmp.resolve("vpng-run");
+        Files.createDirectories(runDir);
+        int w = 5, h = 3;
+        byte[] pattern = makePatternRgba(w, h);
+        try (var mockCl = new java.net.URLClassLoader(new java.net.URL[] { clsDir.toUri().toURL() }, null)) {
+            Class<?> gl = mockCl.loadClass("org.lwjgl.opengl.GL11");
+            Method reset = gl.getMethod("reset");
+            gl.getField("pixels").set(null, pattern);
+            BenchProbeAgent.Hook.setGlLoader(mockCl);
+
+            // 1. Happy path: first-frame GL info + final-frame verify.png + state restore
+            reset.invoke(null);
+            Path out = runDir.resolve("trial-ok.json");
+            Path pngPath = runDir.resolve("verify..ok.png"); // double dot inside filename is allowed
+            System.setProperty("bench.probe.warmup", "2");
+            System.setProperty("bench.probe.frames", "4");
+            System.setProperty("bench.probe.width", String.valueOf(w));
+            System.setProperty("bench.probe.height", String.valueOf(h));
+            System.setProperty("bench.probe.out", out.toString());
+            System.setProperty("bench.probe.verifyPng", pngPath.toString());
+            System.setProperty("bench.probe.quit", "false");
+            System.setProperty("bench.probe.world", "");
+            PrintStream origOut = System.out;
+            ByteArrayOutputStream cap = new ByteArrayOutputStream();
+            System.setOut(new PrintStream(cap, true, StandardCharsets.UTF_8));
+            try {
+                BenchProbeAgent.Hook.init();
+                for (int i = 0; i < 6; i++) {
+                    BenchProbeAgent.Hook.onGlfw(0L);
+                    check(!Files.exists(pngPath), "verifyPng not written before final frame " + i);
+                }
+                BenchProbeAgent.Hook.onGlfw(0L);
+            } finally {
+                System.setOut(origOut);
+            }
+            String stdout = cap.toString(StandardCharsets.UTF_8);
+            check(stdout.contains("[BenchProbe] gl_renderer=RTX 5070 Ti / \"Test\" Line"), "stdout prints sanitized gl_renderer: " + stdout);
+            check(gl.getField("getStringCalls").getInt(null) == 3, "glGetString called once per enum (3 total)");
+            check(gl.getField("readCalls").getInt(null) == 1, "glReadPixels called exactly once");
+            check(gl.getField("directAtRead").getBoolean(null), "glReadPixels received direct ByteBuffer");
+            check(gl.getField("alignAtRead").getInt(null) == 1, "GL_PACK_ALIGNMENT set to 1 during read");
+            check(gl.getField("rowLenAtRead").getInt(null) == 0, "GL_PACK_ROW_LENGTH set to 0 during read");
+            check(gl.getField("readBufAtRead").getInt(null) == 0x0404, "GL_READ_BUFFER switched to GL_FRONT post-swap");
+            check(gl.getField("packAlign").getInt(null) == 8, "GL_PACK_ALIGNMENT restored to 8");
+            check(gl.getField("packRowLen").getInt(null) == 13, "GL_PACK_ROW_LENGTH restored to 13");
+            check(gl.getField("packSkipRows").getInt(null) == 2, "GL_PACK_SKIP_ROWS restored to 2");
+            check(gl.getField("packSkipPix").getInt(null) == 3, "GL_PACK_SKIP_PIXELS restored to 3");
+            check(gl.getField("readBuffer").getInt(null) == 0x0405, "GL_READ_BUFFER restored to GL_BACK");
+            check(Files.isRegularFile(pngPath), "verifyPng written atomically");
+            byte[] pngBytes = Files.readAllBytes(pngPath);
+            assertVerticallyFlipped(pattern, parseAndVerifyPng(pngBytes, w, h), w, h);
+            String expSha = sha256Hex(pngBytes);
+            String json = Files.readString(out, StandardCharsets.UTF_8);
+            check(json.contains("\"gl_vendor\":\"Acme \\\"GPU\\\"\\\\Lab\""), "gl_vendor escaped: " + json);
+            check(json.contains("\"gl_renderer\":\"RTX 5070 Ti / \\\"Test\\\"\\nLine\""), "gl_renderer escaped: " + json);
+            check(json.contains("\"gl_version\":\"4.6.0 \\\"Core\\\"\\\\1\""), "gl_version escaped: " + json);
+            check(json.contains("\"verify_png_written\":true"), "verify_png_written=true: " + json);
+            check(json.contains("\"verify_png_sha256\":\"" + expSha + "\""), "verify_png_sha256 matches file: " + json);
+            try (var ls = Files.list(runDir)) {
+                check(ls.noneMatch(p -> p.getFileName().toString().endsWith(".tmp")), "no leftover .tmp files");
+            }
+
+            // 2. Reject traversal ('..'), missing parent dir, and directory target cleanly without touching GL
+            String[] badPaths = {
+                runDir.toString() + File.separator + ".." + File.separator + "escape.png",
+                "sub/../escape.png",
+                "sub\\..\\escape.png",
+                runDir.resolve("missing-parent/verify.png").toString(),
+                runDir.toString(),
+                runDir.toString() + File.separator + "bad\0name.png"
+            };
+            for (int bi = 0; bi < badPaths.length; bi++) {
+                reset.invoke(null);
+                Path badOut = runDir.resolve("trial-bad-" + bi + ".json");
+                System.setProperty("bench.probe.warmup", "0");
+                System.setProperty("bench.probe.frames", "2");
+                System.setProperty("bench.probe.out", badOut.toString());
+                System.setProperty("bench.probe.verifyPng", badPaths[bi]);
+                BenchProbeAgent.Hook.init();
+                for (int i = 0; i < 3; i++) BenchProbeAgent.Hook.onGlfw(0L);
+                check(Files.isRegularFile(badOut), "trial.json still written for bad verifyPng " + bi);
+                check(gl.getField("readCalls").getInt(null) == 0, "glReadPixels skipped for bad path " + bi);
+                String bj = Files.readString(badOut, StandardCharsets.UTF_8);
+                check(bj.contains("\"verify_png_written\":false"), "verify_png_written=false for bad path " + bi);
+                check(bj.contains("\"verify_png_sha256\":null"), "verify_png_sha256=null for bad path " + bi);
+            }
+            check(!Files.exists(tmp.resolve("escape.png")), "traversal path did not create file");
+
+            // 3. Exception during glReadPixels restores GL state and does not crash trial
+            reset.invoke(null);
+            gl.getField("throwOnRead").setBoolean(null, true);
+            Path errPng = runDir.resolve("should-not-exist-throw.png");
+            Path errOut = runDir.resolve("trial-throw.json");
+            System.setProperty("bench.probe.out", errOut.toString());
+            System.setProperty("bench.probe.verifyPng", errPng.toString());
+            BenchProbeAgent.Hook.init();
+            for (int i = 0; i < 3; i++) BenchProbeAgent.Hook.onGlfw(0L);
+            check(gl.getField("packAlign").getInt(null) == 8, "GL_PACK_ALIGNMENT restored after exception");
+            check(gl.getField("readBuffer").getInt(null) == 0x0405, "GL_READ_BUFFER restored after exception");
+            check(!Files.exists(errPng), "no PNG written after exception");
+            String ej = Files.readString(errOut, StandardCharsets.UTF_8);
+            check(ej.contains("\"verify_png_written\":false") && ej.contains("\"verify_png_sha256\":null"), "throw trial JSON flags false/null");
+
+            // 4. GL error during glReadPixels aborts write and restores GL state
+            reset.invoke(null);
+            gl.getField("errorAfterRead").setInt(null, 0x0502);
+            Path glErrPng = runDir.resolve("should-not-exist-glerr.png");
+            Path glErrOut = runDir.resolve("trial-glerr.json");
+            System.setProperty("bench.probe.out", glErrOut.toString());
+            System.setProperty("bench.probe.verifyPng", glErrPng.toString());
+            BenchProbeAgent.Hook.init();
+            for (int i = 0; i < 3; i++) BenchProbeAgent.Hook.onGlfw(0L);
+            check(gl.getField("packAlign").getInt(null) == 8, "GL_PACK_ALIGNMENT restored after GL error");
+            check(!Files.exists(glErrPng), "no PNG written after GL error");
+            String gj = Files.readString(glErrOut, StandardCharsets.UTF_8);
+            check(gj.contains("\"verify_png_written\":false") && gj.contains("\"verify_png_sha256\":null"), "GL error trial JSON flags false/null");
+
+            // 5. Deferred GL context on frame 1 retries once in finish()
+            reset.invoke(null);
+            gl.getField("failGetStringOnce").setBoolean(null, true);
+            Path defOut = runDir.resolve("trial-deferred.json");
+            System.setProperty("bench.probe.out", defOut.toString());
+            System.clearProperty("bench.probe.verifyPng");
+            BenchProbeAgent.Hook.init();
+            for (int i = 0; i < 3; i++) BenchProbeAgent.Hook.onGlfw(0L);
+            String dj = Files.readString(defOut, StandardCharsets.UTF_8);
+            check(dj.contains("\"gl_vendor\":\"Acme \\\"GPU\\\"\\\\Lab\""), "deferred GL info populated in finish(): " + dj);
+        } finally {
+            BenchProbeAgent.Hook.setGlLoader(null);
+            clearProbeProps();
+        }
     }
 }

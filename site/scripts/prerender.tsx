@@ -20,10 +20,43 @@ const ORIGIN = "https://marrowmc.com";
 const DEFAULT_OG_IMAGE = "/media/standalone-sunset-comp.webp";
 const MAX_CF_ASSET_BYTES = 25 * 1024 * 1024;
 const MIN_API_PACKAGE_CHUNKS = 80;
-const CLI_COMMAND_COUNT = 25;
+// Matches cli/main.blood print_usage() order and registered_cli_subcommands().
+const CLI_COMMANDS = [
+  "new",
+  "check",
+  "test",
+  "prop",
+  "abi-gen",
+  "build-host",
+  "build",
+  "fuse",
+  "inspect",
+  "import-assets",
+  "dev",
+  "install",
+  "drive",
+  "mcp",
+  "skill",
+  "bench",
+  "audit-legacy",
+  "audit-mods",
+  "diff-png",
+  "parity",
+  "snapshot",
+  "sdk",
+  "docs",
+  "arena-init",
+  "launch-plan",
+  "capture-docs",
+  "encode-web",
+  "gen-pack",
+  "doctor",
+  "tree",
+] as const;
+const CLI_COMMAND_COUNT = CLI_COMMANDS.length;
 
 const FORBIDDEN_MEDIA_NAMES = new Set(["bloodstream-demo.mp4", "bloodstream-poster.webp"]);
-const FORBIDDEN_MEDIA_PATTERNS = [/^rtx-.*\.webp$/i];
+const FORBIDDEN_MEDIA_PATTERNS = [/^rtx-.*\.webp$/i, /^standalone-demo\./i];
 
 // Matches comments (skipped) or literal strings / CSS url(...) tokens so JSDoc examples do not trigger false positives.
 const SOURCE_TOKEN_RE =
@@ -150,18 +183,24 @@ function buildLlmsTxt(): string {
 > Standalone native mod loader for unmodified vanilla Minecraft 26.1.2 and 1.21.1 (1.7.10 standalone Java 8 host in progress). No Forge, Fabric, NeoForge, ASM, or Mixin required. Mods are written in Blood with deny-by-default capabilities, packed into BLAKE3-256 verified \`.clot\` images (integrity hash, not an asymmetric signature), and quarantined automatically after 3 traps in 60 seconds.
 
 ## Public SDK v2 (\`packages/sdk\`, package \`marrow\`)
-Five runtime services plus the \`marrow.SimHost\` test layer:
-1. \`marrow.Host\`: frame timing, Minecraft version, player pose (\`Vec3d\`), input, commands, messaging, assets, config, logging, and mod lifecycle.
-2. \`marrow.Ui\`: 8 starter immediate-mode widgets (panel, tab, button, slider, toggle, text, input, plot) plus 12 composition primitives for Minecraft-native, integer-snapped UIs emitting a semantic UI tree.
-3. \`marrow.World\`: dimension-aware blocks, raycasts, redstone, forced chunks, weather, worldgen, storage and player inventory ports, players, entities, blobs, audio, and particles.
-4. \`marrow.Data\`: read-only \`.clot\` content definitions, tag checks, recipe counts, localization, and tagged binary subtables.
-5. \`marrow.Gpu\`: viewport, FOV, camera override, textures, instanced meshes, 3D beams, dirty chunks, and material hints.
-6. \`marrow.SimHost\`: deterministic in-memory test layer implementing the SDK services without a JVM.
+11-service capability-split mod SDK v2 plus the \`marrow.SimHostV2\` test layer (legacy wrappers \`Host\`, \`Ui\`, \`Gpu\`, \`World\`, \`Data\` and \`marrow.SimHost\` remain while mods migrate):
+1. \`marrow.Core\`: timing, Minecraft version, host capabilities, logging, mod metadata, and deterministic RNG seed queries.
+2. \`marrow.Input\`: keyboard, pointer, buttons, scroll, typed characters, and active modifier keys.
+3. \`marrow.Assets\`: read-only pack assets, localization lookup, and asset existence probes.
+4. \`marrow.Net\`: framed channel messaging across server, player, and chunk-tracking scopes.
+5. \`marrow.Admin\`: privileged host commands, weather, world time, and server broadcasts.
+6. \`marrow.UiV2\`: immediate-mode kit primitives, clipping, layers, tooltips, and composition for Minecraft-native, integer-snapped UIs emitting a semantic UI tree.
+7. \`marrow.GpuV2\`: meshes, skeletal bones, particles, camera overrides, FOV, textures, lines, and volumetric beams.
+8. \`marrow.WorldRead\`: read-only dimension-aware blocks, chunk load state, raycasts, lighting, biomes, redstone, entities, players, and inventory slot reads.
+9. \`marrow.WorldWrite\`: mutating blocks, fills, entities, damage, audio, player inventory, storage transfers, dirty chunk sections, and screens.
+10. \`marrow.Save\`: per-world opaque blob persistence, dirty flags, and string config key/value storage.
+11. \`marrow.DataV2\`: tag checks, recipe counts, definition IDs, and canonical hashes.
+12. \`marrow.SimHostV2\`: deterministic in-memory test layer providing all 11 SDK v2 services without a JVM.
 
 ## Platform & Bundled Modules
 - **Minecraft 1.21.1 and 26.1.2:** attach directly to unmodified vanilla via the Java 25 \`-javaagent\` and FFM host (\`host/\`).
 - **Minecraft 1.7.10:** standalone Java 8 host (\`host/agent17/\`) is in progress (zero Forge or ASM; Windows Java 8 live boot and macOS arm64 JNI exports are pending).
-- **CLI (\`cli\`, ${CLI_COMMAND_COUNT} commands):** \`new\`, \`check\`, \`test\`, \`prop\`, \`build\`, \`fuse\`, \`inspect\`, \`import-assets\`, \`dev\`, \`install\`, \`drive\`, \`mcp\`, \`skill\`, \`bench\`, \`audit-legacy\`, \`audit-mods\`, \`diff-png\`, \`docs\`, \`arena-init\`, \`launch-plan\`, \`capture-docs\`, \`encode-web\`, \`gen-pack\`, \`doctor\`, \`tree\`.
+- **CLI (\`cli\`, ${CLI_COMMAND_COUNT} commands):** ${CLI_COMMANDS.map((c) => `\`${c}\``).join(", ")}.
 - **Bloodstream (\`mods/bloodstream\`):** shader module with 30 built-in grading presets (\`Off\` plus 30 procedural parameter presets on a unified post-process pipeline) and instant live switching. A third-party \`.zip\` GLSL shaderpack compiler is in progress.
 - **Vessel (\`mods/vessel\`):** 10-module performance suite (\`ferrite\`, \`dynamicfps\`, \`badopt\`, \`entitycull\`, \`hudcache\`, \`perf_terrain\`, \`perf_batch\`, \`perf_startup\`, \`perf_sim\`, \`c2me\`) in active build; live JVM/GL hookup and hardware A/B benchmarks are pending (${vessel.measuredArmCount}/${vessel.armCount} cells measured).
 - **Mod ports (\`mods/*\`):** unofficial clean-room Blood ports of \`LaserIO\`, \`JEI\`, \`Refined Storage\`, \`Ender IO\`, and \`Mekanism\` in active development toward parity. \`LaserIO\` is linked into the default runtime; the other four ports and \`Vessel\` are not yet linked, and 3D isometric item icon baking is in progress.
@@ -373,35 +412,60 @@ async function main() {
   const render: (url: string) => string = ssrEntry.render;
   const apiHeadTags = await findApiRouteHeadTags(template);
 
-  for (const route of ROUTES) {
-    const appHtml = render(route.url);
-    const canonical = route.url === "/404" ? ORIGIN + "/" : ORIGIN + (route.canonicalPath ?? route.url);
-    const ogImg = ORIGIN + (route.ogImage ?? DEFAULT_OG_IMAGE);
-    const metaTags = [
-      `<link rel="canonical" href="${escapeAttr(canonical)}" />`,
-      `<meta property="og:type" content="website" />`,
-      `<meta property="og:site_name" content="Marrow" />`,
-      `<meta property="og:title" content="${escapeAttr(route.title)}" />`,
-      `<meta property="og:description" content="${escapeAttr(route.description)}" />`,
-      `<meta property="og:url" content="${escapeAttr(canonical)}" />`,
-      `<meta property="og:image" content="${escapeAttr(ogImg)}" />`,
-      `<meta name="twitter:card" content="summary_large_image" />`,
-      `<meta name="twitter:title" content="${escapeAttr(route.title)}" />`,
-      `<meta name="twitter:description" content="${escapeAttr(route.description)}" />`,
-      `<meta name="twitter:image" content="${escapeAttr(ogImg)}" />`,
-    ].join("\n    ");
+  const ssrErrors: string[] = [];
+  let activeRoute = "<init>";
+  const origConsoleError = console.error;
+  console.error = (...args: unknown[]) => {
+    const msg = args.map((a) => (a instanceof Error ? a.stack ?? a.message : String(a))).join(" ");
+    ssrErrors.push(`console.error on ${activeRoute}: ${msg}`);
+    origConsoleError(...args);
+  };
+  const onUnhandledRejection = (reason: unknown) => {
+    const msg = reason instanceof Error ? reason.stack ?? reason.message : String(reason);
+    ssrErrors.push(`unhandledRejection on ${activeRoute}: ${msg}`);
+  };
+  process.on("unhandledRejection", onUnhandledRejection);
 
-    let html = template
-      .replace(/<!--title-->[\s\S]*?<!--\/title-->/, escapeAttr(route.title))
-      .replace(/<meta name="description" content="[^"]*"\s*\/>/, `<meta name="description" content="${escapeAttr(route.description)}" />`)
-      .replace("<!--meta-->", metaTags)
-      .replace("<!--app-html-->", appHtml);
+  try {
+    for (const route of ROUTES) {
+      activeRoute = route.url;
+      const appHtml = render(route.url);
+      const canonical = route.url === "/404" ? ORIGIN + "/" : ORIGIN + (route.canonicalPath ?? route.url);
+      const ogImg = ORIGIN + (route.ogImage ?? DEFAULT_OG_IMAGE);
+      const metaTags = [
+        `<link rel="canonical" href="${escapeAttr(canonical)}" />`,
+        `<meta property="og:type" content="website" />`,
+        `<meta property="og:site_name" content="Marrow" />`,
+        `<meta property="og:title" content="${escapeAttr(route.title)}" />`,
+        `<meta property="og:description" content="${escapeAttr(route.description)}" />`,
+        `<meta property="og:url" content="${escapeAttr(canonical)}" />`,
+        `<meta property="og:image" content="${escapeAttr(ogImg)}" />`,
+        `<meta name="twitter:card" content="summary_large_image" />`,
+        `<meta name="twitter:title" content="${escapeAttr(route.title)}" />`,
+        `<meta name="twitter:description" content="${escapeAttr(route.description)}" />`,
+        `<meta name="twitter:image" content="${escapeAttr(ogImg)}" />`,
+      ].join("\n    ");
 
-    if (route.url === "/api" && apiHeadTags) {
-      html = html.replace("</head>", `    ${apiHeadTags}\n  </head>`);
+      let html = template
+        .replace(/<!--title-->[\s\S]*?<!--\/title-->/, escapeAttr(route.title))
+        .replace(/<meta name="description" content="[^"]*"\s*\/>/, `<meta name="description" content="${escapeAttr(route.description)}" />`)
+        .replace("<!--meta-->", metaTags)
+        .replace("<!--app-html-->", appHtml);
+
+      if (route.url === "/api" && apiHeadTags) {
+        html = html.replace("</head>", `    ${apiHeadTags}\n  </head>`);
+      }
+
+      await Bun.write(join(DIST_DIR, route.outFile), html);
     }
+    await Promise.resolve();
+  } finally {
+    console.error = origConsoleError;
+    process.off("unhandledRejection", onUnhandledRejection);
+  }
 
-    await Bun.write(join(DIST_DIR, route.outFile), html);
+  if (ssrErrors.length > 0) {
+    throw new Error(`Prerender captured ${ssrErrors.length} SSR error(s):\n  - ${ssrErrors.join("\n  - ")}`);
   }
 
   await Bun.write(join(DIST_DIR, "llms.txt"), buildLlmsTxt());

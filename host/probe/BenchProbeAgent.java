@@ -7,14 +7,18 @@ import java.nio.*;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.security.CodeSource;
+import java.security.MessageDigest;
 import java.util.*;
 import java.util.jar.JarFile;
+import java.util.zip.CRC32;
+import java.util.zip.Deflater;
+import java.util.zip.DeflaterOutputStream;
 
 /** Neutral, read-only frame-timer javaagent matching tests/bench/bench_ab.ts (Java 8, 21, 25). */
 public final class BenchProbeAgent {
     private static final String HOOK_BIN = "com.marrow.probe.BenchProbeAgent$Hook", HOOK_INT = "com/marrow/probe/BenchProbeAgent$Hook";
     private static Class<?> hookClass;
-    private static Method mSetSwap, mSetMc;
+    private static Method mSetSwap, mSetGl, mSetMc;
     private BenchProbeAgent() {}
 
     public static void premain(String args, Instrumentation inst) {
@@ -27,6 +31,7 @@ public final class BenchProbeAgent {
             hookClass = Class.forName(HOOK_BIN, true, null);
             hookClass.getMethod("init").invoke(null);
             mSetSwap = hookClass.getMethod("setSwapLoader", ClassLoader.class);
+            mSetGl = hookClass.getMethod("setGlLoader", ClassLoader.class);
             mSetMc = hookClass.getMethod("setMc", String.class, ClassLoader.class);
             inst.addTransformer((ClassFileTransformer) Proxy.newProxyInstance(
                 BenchProbeAgent.class.getClassLoader(), new Class<?>[] { ClassFileTransformer.class },
@@ -46,13 +51,16 @@ public final class BenchProbeAgent {
     }
     private static byte[] onTransform(Instrumentation inst, Object mod, ClassLoader cl, String name, byte[] buf) {
         if (name == null || buf == null) return null;
+        if ("org/lwjgl/opengl/GL11".equals(name)) { call(mSetGl, cl); return null; }
         boolean namedMc = "net/minecraft/client/Minecraft".equals(name);
         if (namedMc || "fgo".equals(name) || "bao".equals(name)) { openModule(inst, mod, hookClass, namedMc); call(mSetMc, name.replace('/', '.'), cl); return null; }
         byte[] out = transformClass(name, buf);
         if (out != null) { openModule(inst, mod, hookClass, false); call(mSetSwap, cl); }
         return out;
     }
-    private static void call(Method m, Object... a) { try { if (m != null) m.invoke(null, a); } catch (Throwable ignored) {} }
+    private static void call(Method m, Object... a) {
+        try { if (m != null) m.invoke(null, a); } catch (Throwable t) { System.err.println("[BenchProbe] hook call failed: " + t); }
+    }
     private static void openModule(Instrumentation inst, Object mod, Class<?> target, boolean openMc) {
         if (inst == null || mod == null || target == null) return;
         try {
@@ -61,7 +69,7 @@ public final class BenchProbeAgent {
             Map<?, ?> empty = Collections.emptyMap(), opens = openMc ? Collections.singletonMap("net.minecraft.client", reads) : empty;
             Instrumentation.class.getMethod("redefineModule", mod.getClass(), Set.class, Map.class, Map.class, Set.class, Map.class)
                 .invoke(inst, mod, reads, empty, opens, Collections.emptySet(), empty);
-        } catch (Throwable ignored) {}
+        } catch (Throwable t) { System.err.println("[BenchProbe] openModule failed: " + t); }
     }
 
     /** Renames a static method to $$probe$<name> and adds a branchless wrapper calling Hook.<hook>. */
@@ -118,7 +126,10 @@ public final class BenchProbeAgent {
             d.writeShort(ci); d.writeInt(12 + code.length); d.writeShort(isJZ ? 3 : hasLong ? 2 : 0); d.writeShort(hasLong ? 2 : 0);
             d.writeInt(code.length); d.write(code); d.writeInt(0); d.write(wA.toByteArray()); d.write(b, te, b.length - te);
             return out.toByteArray();
-        } catch (Throwable t) { return null; }
+        } catch (Throwable t) {
+            System.err.println("[BenchProbe] patchStatic failed for " + name + ": " + t);
+            return null;
+        }
     }
     private static int skipMember(byte[] b, int p) { int c = u2(b, p + 6); p += 8; for (int i = 0; i < c; i++) p += 6 + i4(b, p + 2); return p; }
     private static int u2(byte[] b, int p) { return ((b[p] & 0xFF) << 8) | (b[p + 1] & 0xFF); }
@@ -126,29 +137,41 @@ public final class BenchProbeAgent {
 
     /** Bootstrap-loaded hook keeping the measured hot path zero-allocation. */
     public static final class Hook {
+        private static final byte[] PNG_SIG = { (byte) 0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n' };
+        private static final byte[] CHUNK_IHDR = { 'I', 'H', 'D', 'R' };
+        private static final byte[] CHUNK_IDAT = { 'I', 'D', 'A', 'T' };
+        private static final byte[] CHUNK_IEND = { 'I', 'E', 'N', 'D' };
+        private static final byte[] EMPTY_BYTES = new byte[0];
+        private static final String HEX_DIGITS = "0123456789abcdef";
+
         public static volatile int state;
         public static long[] samples = new long[300];
         public static long prevNs;
         public static int count;
-        private static int kind, warmLeft, warmCfg, reqW, reqH, glW, glH, delay, settleNeed, settleCur, boot, mcState;
+        private static int kind, warmLeft, warmCfg, reqW, reqH, glW, glH, delay, settleNeed, settleCur, boot, mcState, glInfoState, warnMask;
         private static long startNs, splashNs, lastWin, rssSteady, rssPeak, heapUsed, heapTotal, commitVm;
         private static double coldMs, joinMs;
-        private static boolean splashDone, finished, quit, waitWorld;
-        private static String outPath, mcName;
-        private static ClassLoader swapCl, mcCl;
+        private static boolean splashDone, finished, quit, waitWorld, verifyPngWritten;
+        private static String outPath, verifyPngPath, verifyPngSha256, mcName, glVendor, glRenderer, glVersion;
+        private static ClassLoader swapCl, glCl, mcCl;
         private static Method mInst;
         private static Field fLvl, fScr, fOv;
 
         public static synchronized void init() {
             warmCfg = pInt("warmup", 120, 0); samples = new long[pInt("frames", 300, 1)];
             reqW = pInt("width", 0, 0); reqH = pInt("height", 0, 0); delay = pInt("delayFrames", 0, 0); settleNeed = pInt("settle", 5, 1);
-            outPath = System.getProperty("bench.probe.out", ""); quit = Boolean.parseBoolean(System.getProperty("bench.probe.quit", "true"));
+            outPath = System.getProperty("bench.probe.out", "");
+            verifyPngPath = System.getProperty("bench.probe.verifyPng", "");
+            quit = Boolean.parseBoolean(System.getProperty("bench.probe.quit", "true"));
             waitWorld = Boolean.parseBoolean(System.getProperty("bench.probe.waitWorld", "true")) && !System.getProperty("bench.probe.world", "").isEmpty();
-            state = kind = count = glW = glH = settleCur = boot = mcState = 0; warmLeft = warmCfg;
-            lastWin = 0L; rssSteady = rssPeak = commitVm = -1L; coldMs = joinMs = 0.0; splashDone = finished = false;
+            state = kind = count = glW = glH = settleCur = boot = mcState = glInfoState = warnMask = 0; warmLeft = warmCfg;
+            lastWin = 0L; rssSteady = rssPeak = commitVm = -1L; coldMs = joinMs = 0.0;
+            splashDone = finished = verifyPngWritten = false;
+            verifyPngSha256 = glVendor = glRenderer = glVersion = null;
             mInst = null; fLvl = fScr = fOv = null; startNs = splashNs = prevNs = System.nanoTime();
         }
         public static void setSwapLoader(ClassLoader cl) { if (cl != null) swapCl = cl; }
+        public static void setGlLoader(ClassLoader cl) { glCl = cl; }
         public static void setMc(String name, ClassLoader cl) { mcName = name; mcCl = cl; mcState = 0; }
         public static void onGlfw(long win) { if (state == 2) recordFrame(); else slow(1, win); }
         public static void onSdl(long win) { if (state == 3) recordFrame(); else slow(2, win); }
@@ -160,6 +183,7 @@ public final class BenchProbeAgent {
         private static void slow(int k, long win) {
             if (finished || (kind != 0 && kind != k)) return;
             kind = k; if (win != 0L) lastWin = win;
+            if (glInfoState == 0) captureGlInfo(false);
             if (state == 0 && isReady()) {
                 long now = System.nanoTime(); if (!splashDone) emitSplash(now);
                 joinMs = (now - splashNs) * 1e-6; queryViewport(); warmLeft = warmCfg; state = 1;
@@ -171,11 +195,13 @@ public final class BenchProbeAgent {
             if (!waitWorld || mcName == null) return ++boot > delay;
             if (mcState == 0) try {
                 Class<?> c = Class.forName(mcName, false, mcCl);
-                for (String n : new String[] { "getInstance", "Q", "B", "func_71410_x", "getMinecraft" }) if (mInst == null) try { mInst = c.getMethod(n); } catch (Throwable ignored) {}
+                for (String n : new String[] { "getInstance", "Q", "B", "func_71410_x", "getMinecraft" }) {
+                    if (mInst == null) mInst = optMethod(c, n);
+                }
                 fLvl = findF(c, "level", "r", "f", "field_71441_e", "theWorld"); fScr = findF(c, "screen", "y", "n", "field_71462_r", "currentScreen"); fOv = findF(c, "overlay", "aW");
-                if (fOv != null) try { fOv.setAccessible(true); } catch (Throwable e) { fOv = null; }
+                if (fOv != null) try { fOv.setAccessible(true); } catch (Throwable e) { fOv = null; warnOnce(1, "overlay field inaccessible", e); }
                 mcState = (mInst != null && fLvl != null) ? 1 : -1;
-            } catch (Throwable t) { mcState = -1; }
+            } catch (Throwable t) { mcState = -1; warnOnce(2, "Minecraft class inspection failed", t); }
             if (mcState < 0) return ++boot > Math.max(delay, 60);
             try {
                 Object mc = mInst.invoke(null); if (mc == null) return false;
@@ -183,17 +209,83 @@ public final class BenchProbeAgent {
                 if (!splashDone && ov == null && (scr != null || lvl != null)) emitSplash(System.nanoTime());
                 if (lvl != null && scr == null && ov == null) return ++settleCur >= settleNeed + delay;
                 settleCur = 0;
-            } catch (Throwable ignored) {}
+            } catch (Throwable t) { warnOnce(4, "Minecraft state read failed", t); }
             return false;
+        }
+        private static Class<?> findGl11() {
+            ClassLoader[] cls = { glCl, swapCl, mcCl, Thread.currentThread().getContextClassLoader() };
+            for (int i = 0; i < cls.length; i++) {
+                ClassLoader cl = cls[i];
+                if (cl == null) continue;
+                boolean dup = false;
+                for (int j = 0; j < i; j++) if (cls[j] == cl) { dup = true; break; }
+                if (dup) continue;
+                try {
+                    return Class.forName("org.lwjgl.opengl.GL11", false, cl);
+                } catch (ClassNotFoundException e) {
+                    continue;
+                } catch (Throwable t) {
+                    warnOnce(128, "load org.lwjgl.opengl.GL11 failed", t);
+                }
+            }
+            return null;
+        }
+        private static void captureGlInfo(boolean finalAttempt) {
+            Class<?> gl = findGl11();
+            if (gl == null) {
+                if (finalAttempt) {
+                    glInfoState = 2;
+                    warnOnce(512, "org.lwjgl.opengl.GL11 unavailable; skipping GL info", null);
+                } else {
+                    glInfoState = 1;
+                }
+                return;
+            }
+            try {
+                Method mGetStr = gl.getMethod("glGetString", int.class);
+                glVendor = (String) mGetStr.invoke(null, Integer.valueOf(0x1F00));
+                glRenderer = (String) mGetStr.invoke(null, Integer.valueOf(0x1F01));
+                glVersion = (String) mGetStr.invoke(null, Integer.valueOf(0x1F02));
+            } catch (Throwable t) {
+                warnOnce(256, "GL11.glGetString failed", t);
+            }
+            if (glVendor != null || glRenderer != null || glVersion != null) {
+                glInfoState = 2;
+                System.out.println("[BenchProbe] gl_renderer=" + cleanLine(glRenderer != null ? glRenderer : "unknown"));
+                System.out.flush();
+            } else if (finalAttempt) {
+                glInfoState = 2;
+                System.out.println("[BenchProbe] gl_renderer=unknown");
+                System.out.flush();
+            } else {
+                glInfoState = 1;
+            }
         }
         private static void queryViewport() {
             ClassLoader cl = swapCl != null ? swapCl : Thread.currentThread().getContextClassLoader();
             try {
                 if (kind == 1 && lastWin != 0L) { int[] w = new int[1], h = new int[1]; Class.forName("org.lwjgl.glfw.GLFW", false, cl).getMethod("glfwGetFramebufferSize", long.class, int[].class, int[].class).invoke(null, Long.valueOf(lastWin), w, h); glW = w[0]; glH = h[0]; return; }
                 if (kind == 2 && lastWin != 0L) { IntBuffer w = ByteBuffer.allocateDirect(4).order(ByteOrder.nativeOrder()).asIntBuffer(), h = ByteBuffer.allocateDirect(4).order(ByteOrder.nativeOrder()).asIntBuffer(); Class.forName("org.lwjgl.sdl.SDLVideo", false, cl).getMethod("SDL_GetWindowSizeInPixels", long.class, IntBuffer.class, IntBuffer.class).invoke(null, Long.valueOf(lastWin), w, h); glW = w.get(0); glH = h.get(0); return; }
-                if (kind == 3) { Class<?> c = Class.forName("org.lwjgl.opengl.Display", false, cl); float s = 1f; try { s = ((Number) c.getMethod("getPixelScaleFactor").invoke(null)).floatValue(); } catch (Throwable ignored) {} glW = Math.round(((Number) c.getMethod("getWidth").invoke(null)).intValue() * (s > 0f ? s : 1f)); glH = Math.round(((Number) c.getMethod("getHeight").invoke(null)).intValue() * (s > 0f ? s : 1f)); return; }
-            } catch (Throwable ignored) {}
-            try { int[] vp = new int[4]; Class.forName("org.lwjgl.opengl.GL11", false, cl).getMethod("glGetIntegerv", int.class, int[].class).invoke(null, Integer.valueOf(0x0BA2), vp); if (vp[2] > 0 && vp[3] > 0) { glW = vp[2]; glH = vp[3]; return; } } catch (Throwable ignored) {}
+                if (kind == 3) {
+                    Class<?> c = Class.forName("org.lwjgl.opengl.Display", false, cl);
+                    Method mScale = optMethod(c, "getPixelScaleFactor");
+                    float s = mScale != null ? ((Number) mScale.invoke(null)).floatValue() : 1f;
+                    glW = Math.round(((Number) c.getMethod("getWidth").invoke(null)).intValue() * (s > 0f ? s : 1f));
+                    glH = Math.round(((Number) c.getMethod("getHeight").invoke(null)).intValue() * (s > 0f ? s : 1f));
+                    return;
+                }
+            } catch (Throwable t) { warnOnce(8, "window viewport query failed", t); }
+            Class<?> gl = findGl11();
+            if (gl != null) {
+                Method mVp = optMethod(gl, "glGetIntegerv", int.class, int[].class);
+                if (mVp != null) {
+                    try {
+                        int[] vp = new int[4];
+                        mVp.invoke(null, Integer.valueOf(0x0BA2), vp);
+                        if (vp[2] > 0 && vp[3] > 0) { glW = vp[2]; glH = vp[3]; return; }
+                    } catch (Throwable t) { warnOnce(16, "GL viewport query failed", t); }
+                }
+            }
             if (glW <= 0 || glH <= 0) { glW = reqW; glH = reqH; }
         }
         private static void sampleMem() {
@@ -205,33 +297,254 @@ public final class BenchProbeAgent {
                     else if (ln.startsWith("VmHWM:")) rssPeak = Math.max(rssPeak, Long.parseLong(ln.replaceAll("[^0-9]", "")) * 1024L);
                 }
                 if (rssSteady > rssPeak) rssPeak = rssSteady;
-            } catch (Throwable ignored) {}
+            } catch (Throwable t) { warnOnce(32, "proc status read failed", t); }
             try {
                 Object os = Class.forName("java.lang.management.ManagementFactory").getMethod("getOperatingSystemMXBean").invoke(null);
                 Class<?> mx = Class.forName("com.sun.management.OperatingSystemMXBean");
                 if (mx.isInstance(os)) { long n = ((Number) mx.getMethod("getCommittedVirtualMemorySize").invoke(os)).longValue(); if (n >= 0L) commitVm = n; }
-            } catch (Throwable ignored) {}
+            } catch (Throwable t) { warnOnce(64, "committed VM query failed", t); }
+        }
+        /** Validates a verifyPng output path, rejecting traversal segments and missing parent dirs. */
+        public static Path validateVerifyPngPath(String raw) {
+            if (raw == null || raw.isEmpty()) return null;
+            if (raw.indexOf('\0') >= 0) { warn("verifyPng rejected: NUL byte in path", null); return null; }
+            int start = 0;
+            for (int i = 0; i <= raw.length(); i++) {
+                if (i == raw.length() || raw.charAt(i) == '/' || raw.charAt(i) == '\\') {
+                    if (i - start == 2 && raw.charAt(start) == '.' && raw.charAt(start + 1) == '.') {
+                        warn("verifyPng rejected: '..' segment in path: " + raw, null);
+                        return null;
+                    }
+                    start = i + 1;
+                }
+            }
+            Path p;
+            try { p = Paths.get(raw); } catch (InvalidPathException e) { warn("verifyPng rejected: invalid path: " + raw, e); return null; }
+            for (Path seg : p) {
+                if ("..".equals(seg.toString())) { warn("verifyPng rejected: '..' segment in path: " + raw, null); return null; }
+            }
+            Path fileName = p.getFileName();
+            if (fileName == null || ".".equals(fileName.toString()) || "..".equals(fileName.toString())) {
+                warn("verifyPng rejected: missing file name: " + raw, null);
+                return null;
+            }
+            Path abs = p.toAbsolutePath(), parent = abs.getParent();
+            if (parent == null || !Files.isDirectory(parent)) { warn("verifyPng rejected: parent directory missing: " + raw, null); return null; }
+            if (Files.isSymbolicLink(abs) || Files.isDirectory(abs)) { warn("verifyPng rejected: target is symlink or directory: " + raw, null); return null; }
+            return abs;
+        }
+        private static void captureVerifyPng() {
+            Path target = validateVerifyPngPath(verifyPngPath);
+            if (target == null) return;
+            if (glW <= 0 || glH <= 0 || glW > 32768 || glH > 32768 || (long) glW * (long) glH > 64_000_000L) {
+                warn("verifyPng skipped: invalid framebuffer size " + glW + "x" + glH, null);
+                return;
+            }
+            Class<?> gl = findGl11();
+            if (gl == null) { warn("verifyPng skipped: org.lwjgl.opengl.GL11 unavailable", null); return; }
+            byte[] png;
+            try {
+                Method mGetInt = gl.getMethod("glGetInteger", int.class);
+                Method mStore = gl.getMethod("glPixelStorei", int.class, int.class);
+                Method mRead = gl.getMethod("glReadPixels", int.class, int.class, int.class, int.class, int.class, int.class, ByteBuffer.class);
+                Method mErr = optMethod(gl, "glGetError");
+                Method mReadBuf = optMethod(gl, "glReadBuffer", int.class);
+                int prevAlign = glInt(mGetInt, 0x0D05), prevRowLen = glInt(mGetInt, 0x0D02);
+                int prevSkipRows = glInt(mGetInt, 0x0D03), prevSkipPix = glInt(mGetInt, 0x0D04);
+                int prevReadBuf = mReadBuf != null ? glInt(mGetInt, 0x0C02) : 0;
+                boolean changedReadBuf = false;
+                ByteBuffer buf = ByteBuffer.allocateDirect(glW * glH * 4);
+                try {
+                    if (mErr != null) for (int i = 0; i < 16 && glInt0(mErr) != 0; i++) {}
+                    mStore.invoke(null, Integer.valueOf(0x0D05), Integer.valueOf(1));
+                    mStore.invoke(null, Integer.valueOf(0x0D02), Integer.valueOf(0));
+                    mStore.invoke(null, Integer.valueOf(0x0D03), Integer.valueOf(0));
+                    mStore.invoke(null, Integer.valueOf(0x0D04), Integer.valueOf(0));
+                    if (mReadBuf != null && prevReadBuf == 0x0405) {
+                        mReadBuf.invoke(null, Integer.valueOf(0x0404));
+                        if (mErr != null && glInt0(mErr) != 0) mReadBuf.invoke(null, Integer.valueOf(prevReadBuf));
+                        else changedReadBuf = true;
+                    }
+                    mRead.invoke(null, Integer.valueOf(0), Integer.valueOf(0), Integer.valueOf(glW), Integer.valueOf(glH),
+                        Integer.valueOf(0x1908), Integer.valueOf(0x1401), buf);
+                    if (mErr != null) {
+                        int err = glInt0(mErr);
+                        if (err != 0) { warn("verifyPng failed: glReadPixels error 0x" + Integer.toHexString(err), null); return; }
+                    }
+                } finally {
+                    int safeAlign = (prevAlign == 1 || prevAlign == 2 || prevAlign == 4 || prevAlign == 8) ? prevAlign : 4;
+                    try {
+                        mStore.invoke(null, Integer.valueOf(0x0D05), Integer.valueOf(safeAlign));
+                        mStore.invoke(null, Integer.valueOf(0x0D02), Integer.valueOf(Math.max(0, prevRowLen)));
+                        mStore.invoke(null, Integer.valueOf(0x0D03), Integer.valueOf(Math.max(0, prevSkipRows)));
+                        mStore.invoke(null, Integer.valueOf(0x0D04), Integer.valueOf(Math.max(0, prevSkipPix)));
+                        if (changedReadBuf) mReadBuf.invoke(null, Integer.valueOf(prevReadBuf));
+                    } catch (Throwable rt) { warn("verifyPng failed to restore GL pack state", rt); }
+                }
+                ((Buffer) buf).rewind();
+                png = encodeRgbaPng(buf, glW, glH);
+            } catch (Throwable t) {
+                warn("verifyPng capture failed", t);
+                return;
+            }
+            writeVerifyPngAtomic(target, png);
+        }
+        private static void writeVerifyPngAtomic(Path target, byte[] png) {
+            Path parent = target.getParent(), tmp = null;
+            boolean moved = false;
+            try {
+                if (Files.isSymbolicLink(target) || Files.isDirectory(target)) { warn("verifyPng rejected: target is symlink or directory: " + target, null); return; }
+                tmp = Files.createTempFile(parent, ".marrow-vpng-", ".tmp");
+                Files.write(tmp, png);
+                moveReplace(tmp, target);
+                moved = true;
+                verifyPngSha256 = sha256Hex(png);
+                verifyPngWritten = true;
+            } catch (Throwable t) {
+                warn("verifyPng write failed for " + target.getFileName(), t);
+            } finally {
+                if (!moved && tmp != null) {
+                    try { Files.deleteIfExists(tmp); } catch (IOException dt) { warn("verifyPng temp cleanup failed", dt); }
+                }
+            }
+        }
+        /** Encodes bottom-up RGBA8 pixels into a deflated RGBA PNG (bitDepth=8, colorType=6). */
+        public static byte[] encodeRgbaPng(byte[] bottomUpRgba, int w, int h) throws IOException {
+            if (bottomUpRgba == null) throw new IllegalArgumentException("RGBA buffer is null");
+            return encodeRgbaPng(ByteBuffer.wrap(bottomUpRgba), w, h);
+        }
+        /** Encodes a bottom-up RGBA8 ByteBuffer into a deflated RGBA PNG without mutating its position. */
+        public static byte[] encodeRgbaPng(ByteBuffer bottomUpRgba, int w, int h) throws IOException {
+            if (bottomUpRgba == null || w <= 0 || h <= 0 || w > 32768 || h > 32768 || (long) w * (long) h > 64_000_000L) {
+                throw new IllegalArgumentException("Invalid RGBA PNG dimensions: " + w + "x" + h);
+            }
+            int rowBytes = w * 4, needed = rowBytes * h;
+            if (bottomUpRgba.remaining() < needed) {
+                throw new IllegalArgumentException("RGBA buffer too small: " + bottomUpRgba.remaining() + " < " + needed);
+            }
+            ByteBuffer dup = bottomUpRgba.duplicate();
+            int base = dup.position();
+            ByteArrayOutputStream idat = new ByteArrayOutputStream(Math.max(64, (w * h) >>> 2));
+            Deflater def = new Deflater(Deflater.BEST_SPEED);
+            try (DeflaterOutputStream dos = new DeflaterOutputStream(idat, def, 8192)) {
+                byte[] row = new byte[rowBytes + 1];
+                row[0] = 0;
+                for (int y = h - 1; y >= 0; y--) {
+                    ((Buffer) dup).position(base + y * rowBytes);
+                    dup.get(row, 1, rowBytes);
+                    dos.write(row);
+                }
+                dos.finish();
+            } finally {
+                def.end();
+            }
+            byte[] idatBytes = idat.toByteArray();
+            byte[] ihdr = new byte[] {
+                (byte) (w >>> 24), (byte) (w >>> 16), (byte) (w >>> 8), (byte) w,
+                (byte) (h >>> 24), (byte) (h >>> 16), (byte) (h >>> 8), (byte) h,
+                8, 6, 0, 0, 0
+            };
+            ByteArrayOutputStream out = new ByteArrayOutputStream(PNG_SIG.length + 25 + 12 + idatBytes.length + 12);
+            DataOutputStream d = new DataOutputStream(out);
+            CRC32 crc = new CRC32();
+            d.write(PNG_SIG);
+            writeChunk(d, CHUNK_IHDR, ihdr, crc);
+            writeChunk(d, CHUNK_IDAT, idatBytes, crc);
+            writeChunk(d, CHUNK_IEND, EMPTY_BYTES, crc);
+            d.flush();
+            return out.toByteArray();
+        }
+        private static void writeChunk(DataOutputStream d, byte[] type, byte[] data, CRC32 crc) throws IOException {
+            d.writeInt(data.length);
+            d.write(type, 0, 4);
+            if (data.length > 0) d.write(data);
+            crc.reset();
+            crc.update(type, 0, 4);
+            if (data.length > 0) crc.update(data);
+            d.writeInt((int) crc.getValue());
+        }
+        /** Returns a quoted RFC 8259 JSON string literal, or the bare literal null when input is null. */
+        public static String jsonEscape(String s) {
+            if (s == null) return "null";
+            StringBuilder sb = new StringBuilder(s.length() + 8).append('"');
+            for (int i = 0; i < s.length(); i++) {
+                char c = s.charAt(i);
+                if (c == '"') sb.append("\\\"");
+                else if (c == '\\') sb.append("\\\\");
+                else if (c == '\b') sb.append("\\b");
+                else if (c == '\f') sb.append("\\f");
+                else if (c == '\n') sb.append("\\n");
+                else if (c == '\r') sb.append("\\r");
+                else if (c == '\t') sb.append("\\t");
+                else if (c < 0x20) sb.append(String.format(Locale.ROOT, "\\u%04x", Integer.valueOf(c)));
+                else sb.append(c);
+            }
+            return sb.append('"').toString();
         }
         private static synchronized void finish() {
             if (finished) return;
-            finished = true; state = 5; queryViewport(); sampleMem(); int ec = 0;
+            finished = true; state = 5; queryViewport();
+            if (glInfoState != 2) captureGlInfo(true);
+            sampleMem();
+            if (verifyPngPath != null && !verifyPngPath.isEmpty()) captureVerifyPng();
+            int ec = 0;
             if (outPath != null && !outPath.isEmpty()) try {
-                StringBuilder sb = new StringBuilder(count * 10 + 320).append("{\"gl_width\":").append(glW).append(",\"gl_height\":").append(glH)
+                StringBuilder sb = new StringBuilder(count * 10 + 512).append("{\"gl_width\":").append(glW).append(",\"gl_height\":").append(glH)
+                    .append(",\"gl_vendor\":").append(jsonEscape(glVendor)).append(",\"gl_renderer\":").append(jsonEscape(glRenderer))
+                    .append(",\"gl_version\":").append(jsonEscape(glVersion))
                     .append(",\"cold_startup_ms\":").append(fmt(coldMs, 2)).append(",\"world_join_ms\":").append(fmt(joinMs, 2))
                     .append(",\"draw_calls_per_frame\":null,\"rss_mb_steady\":").append(mb(rssSteady)).append(",\"rss_mb_peak\":").append(mb(rssPeak))
                     .append(",\"heap_used_mb\":").append(mb(heapUsed)).append(",\"heap_total_mb\":").append(mb(heapTotal)).append(",\"committed_vm_mb\":").append(mb(commitVm))
-                    .append(",\"warmup_frames\":").append(warmCfg).append(",\"measured_frames\":").append(count).append(",\"frame_ns\":[");
+                    .append(",\"warmup_frames\":").append(warmCfg).append(",\"measured_frames\":").append(count)
+                    .append(",\"verify_png_written\":").append(verifyPngWritten).append(",\"verify_png_sha256\":").append(jsonEscape(verifyPngSha256))
+                    .append(",\"frame_ns\":[");
                 for (int i = 0; i < count; i++) { if (i > 0) sb.append(','); sb.append(samples[i]); }
                 Path out = Paths.get(outPath).toAbsolutePath(), tmp = out.resolveSibling(out.getFileName().toString() + ".tmp");
                 if (out.getParent() != null) Files.createDirectories(out.getParent());
-                Files.write(tmp, sb.append("]}\n").toString().getBytes(StandardCharsets.UTF_8)); Files.move(tmp, out, StandardCopyOption.REPLACE_EXISTING);
-            } catch (Throwable t) { System.err.println("[BenchProbe] write failed: " + t); ec = 1; }
+                Files.write(tmp, sb.append("]}\n").toString().getBytes(StandardCharsets.UTF_8));
+                moveReplace(tmp, out);
+            } catch (Throwable t) { warn("write failed", t); ec = 1; }
             System.out.println("[BenchProbe] done frames=" + count + " res=" + glW + "x" + glH); System.out.flush(); System.err.flush();
-            if (quit) { final int code = ec; Thread wd = new Thread(() -> { try { Thread.sleep(5000L); } catch (InterruptedException ignored) {} Runtime.getRuntime().halt(code); }, "bench-probe-exit"); wd.setDaemon(true); wd.start(); System.exit(code); }
+            if (quit) { final int code = ec; Thread wd = new Thread(() -> { try { Thread.sleep(5000L); } catch (InterruptedException e) { Thread.currentThread().interrupt(); } Runtime.getRuntime().halt(code); }, "bench-probe-exit"); wd.setDaemon(true); wd.start(); System.exit(code); }
+        }
+        private static void moveReplace(Path src, Path dst) throws IOException {
+            try { Files.move(src, dst, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING); }
+            catch (AtomicMoveNotSupportedException e) { Files.move(src, dst, StandardCopyOption.REPLACE_EXISTING); }
+        }
+        private static String sha256Hex(byte[] data) throws Exception {
+            byte[] dig = MessageDigest.getInstance("SHA-256").digest(data);
+            char[] hex = new char[dig.length * 2];
+            for (int i = 0; i < dig.length; i++) {
+                int v = dig[i] & 0xFF;
+                hex[i * 2] = HEX_DIGITS.charAt(v >>> 4);
+                hex[i * 2 + 1] = HEX_DIGITS.charAt(v & 0x0F);
+            }
+            return new String(hex);
+        }
+        private static String cleanLine(String s) {
+            StringBuilder sb = new StringBuilder(s.length());
+            for (int i = 0; i < s.length(); i++) {
+                char c = s.charAt(i);
+                sb.append((c == '\r' || c == '\n' || c < 0x20) ? ' ' : c);
+            }
+            return sb.toString();
+        }
+        private static void warn(String msg, Throwable t) { Throwable c = (t instanceof InvocationTargetException && t.getCause() != null) ? t.getCause() : t; System.err.println(c != null ? "[BenchProbe] " + msg + ": " + c : "[BenchProbe] " + msg); }
+        private static void warnOnce(int bit, String msg, Throwable t) { if ((warnMask & bit) == 0) { warnMask |= bit; warn(msg, t); } }
+        private static int glInt(Method m, int pname) throws Exception { return ((Number) m.invoke(null, Integer.valueOf(pname))).intValue(); }
+        private static int glInt0(Method m) throws Exception { return ((Number) m.invoke(null)).intValue(); }
+        private static Method optMethod(Class<?> c, String name, Class<?>... params) {
+            try { return c.getMethod(name, params); } catch (NoSuchMethodException e) { return null; }
         }
         private static int pInt(String k, int def, int min) { return Math.max(min, Integer.getInteger("bench.probe." + k, def).intValue()); }
         private static String mb(long b) { return b >= 0L ? fmt(b / 1048576.0, 1) : "null"; }
         private static String fmt(double v, int d) { return String.format(Locale.ROOT, "%." + d + "f", Double.valueOf(Double.isFinite(v) ? v : 0.0)); }
-        private static Field findF(Class<?> c, String... ns) { for (String n : ns) { try { return c.getField(n); } catch (Throwable ignored) {} try { return c.getDeclaredField(n); } catch (Throwable ignored2) {} } return null; }
+        private static Field findF(Class<?> c, String... ns) {
+            for (String n : ns) {
+                try { return c.getField(n); } catch (NoSuchFieldException e) { /* check declared */ }
+                try { return c.getDeclaredField(n); } catch (NoSuchFieldException e) { /* try next name */ }
+            }
+            return null;
+        }
     }
 }

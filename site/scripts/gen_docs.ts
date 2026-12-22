@@ -111,7 +111,7 @@ const TIER_META: readonly TierMeta[] = [
     tier: 3,
     short: "SDK & GPU",
     label: "SDK, GPU & World Pipelines",
-    desc: "The 5-service marrow mod SDK, GPU backend, world mirrors, spatial pools, and worldgen.",
+    desc: "The 11-service capability-split mod SDK v2, GPU backend, world mirrors, spatial pools, and worldgen.",
   },
   {
     tier: 4,

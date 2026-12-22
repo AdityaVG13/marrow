@@ -17,13 +17,6 @@ function groupAnchorKey(group: string): string {
   return group.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "group";
 }
 
-const INLINE_LINK_STYLE = {
-  color: "var(--fg)",
-  textDecoration: "underline",
-  textDecorationColor: "var(--fg-3)",
-  textUnderlineOffset: "3px",
-} as const;
-
 function classifyInlineHref(raw: string): "internal" | "external" | null {
   if (!raw || /[\u0000-\u001f\u007f]/.test(raw)) return null;
   if (raw.startsWith("/") && !raw.startsWith("//") && !raw.startsWith("/\\")) {
@@ -40,53 +33,133 @@ function classifyInlineHref(raw: string): "internal" | "external" | null {
   return null;
 }
 
+/**
+ * Scans an inline Markdown link starting at `start` (`text[start] === "["`).
+ * Handles balanced `[...]` and backtick code spans inside labels, rejects
+ * newlines or empty/whitespace-only labels, and reads balanced `(...)` URLs.
+ */
+function parseInlineLink(text: string, start: number): { label: string; url: string; end: number } | null {
+  let i = start + 1;
+  let bracketDepth = 1;
+  while (i < text.length && bracketDepth > 0) {
+    const ch = text[i];
+    if (ch === "\n") return null;
+    if (ch === "`") {
+      const closeTick = text.indexOf("`", i + 1);
+      if (closeTick > i + 1) {
+        if (text.slice(i + 1, closeTick).includes("\n")) return null;
+        i = closeTick + 1;
+        continue;
+      }
+    } else if (ch === "[") {
+      bracketDepth++;
+    } else if (ch === "]") {
+      bracketDepth--;
+      if (bracketDepth === 0) break;
+    }
+    i++;
+  }
+  if (bracketDepth !== 0) return null;
+  const label = text.slice(start + 1, i);
+  if (label.trim().length === 0) return null;
+  if (text[i + 1] !== "(") return null;
+
+  let j = i + 2;
+  let parenDepth = 1;
+  while (j < text.length && parenDepth > 0) {
+    const ch = text[j];
+    if (/\s/.test(ch)) return null;
+    if (ch === "(") parenDepth++;
+    else if (ch === ")") {
+      parenDepth--;
+      if (parenDepth === 0) break;
+    }
+    j++;
+  }
+  if (parenDepth !== 0) return null;
+  const url = text.slice(i + 2, j);
+  if (!url) return null;
+  return { label, url, end: j + 1 };
+}
+
 /** Safely renders inline `code`, **bold**, and internal/HTTPS links without raw HTML injection. */
-function renderInline(text?: string): ReactNode {
+function renderInline(text?: string, allowLinks = true): ReactNode {
   if (!text) return null;
-  const parts = text.split(/(`[^`]+`|\*\*[^*]+\*\*|\[[^\]\n]+\]\([^)\s]+\))/g);
-  if (parts.length === 1) return text;
-  return parts.map((part, i) => {
-    if (part.startsWith("`") && part.endsWith("`") && part.length > 2) {
-      return (
-        <code key={i} className="inline-code">
-          {part.slice(1, -1)}
-        </code>
-      );
+  const nodes: ReactNode[] = [];
+  let plain = "";
+  let key = 0;
+  const flushPlain = () => {
+    if (plain) {
+      nodes.push(<Fragment key={key++}>{plain}</Fragment>);
+      plain = "";
     }
-    if (part.startsWith("**") && part.endsWith("**") && part.length > 4) {
-      return <strong key={i}>{part.slice(2, -2)}</strong>;
-    }
-    if (part.startsWith("[") && part.endsWith(")")) {
-      const match = /^\[([^\]\n]+)\]\(([^)\s]+)\)$/.exec(part);
-      if (match) {
-        const label = match[1];
-        const url = match[2];
-        const kind = classifyInlineHref(url);
+  };
+
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === "`") {
+      const close = text.indexOf("`", i + 1);
+      if (close > i + 1) {
+        flushPlain();
+        nodes.push(
+          <code key={key++} className="inline-code">
+            {text.slice(i + 1, close)}
+          </code>
+        );
+        i = close + 1;
+        continue;
+      }
+    } else if (ch === "*" && text[i + 1] === "*" && text[i + 2] !== "*") {
+      const close = text.indexOf("**", i + 2);
+      if (close > i + 2 && !text.slice(i + 2, close).includes("*")) {
+        flushPlain();
+        nodes.push(<strong key={key++}>{renderInline(text.slice(i + 2, close), allowLinks)}</strong>);
+        i = close + 2;
+        continue;
+      }
+    } else if (allowLinks && ch === "[") {
+      const link = parseInlineLink(text, i);
+      if (link) {
+        const kind = classifyInlineHref(link.url);
         if (kind === "internal") {
-          return (
-            <Link key={i} href={url} className="doc-inline-link" style={INLINE_LINK_STYLE}>
-              {label}
+          flushPlain();
+          nodes.push(
+            <Link key={key++} href={link.url} className="doc-inline-link">
+              {renderInline(link.label, false)}
             </Link>
           );
+          i = link.end;
+          continue;
         }
         if (kind === "external") {
-          return (
+          flushPlain();
+          nodes.push(
             <a
-              key={i}
-              href={url}
+              key={key++}
+              href={link.url}
               target="_blank"
               rel="noreferrer"
               className="doc-inline-link"
-              style={INLINE_LINK_STYLE}
             >
-              {label}
+              {renderInline(link.label, false)}
             </a>
           );
+          i = link.end;
+          continue;
         }
+        plain += text.slice(i, link.end);
+        i = link.end;
+        continue;
       }
     }
-    return <Fragment key={i}>{part}</Fragment>;
-  });
+    plain += ch;
+    i++;
+  }
+
+  if (nodes.length === 0) return plain;
+  flushPlain();
+  return nodes;
 }
 
 function renderBlock(block: DocBlock, idx: number, headingIds: Map<number, string>): ReactNode {
@@ -222,7 +295,7 @@ function renderBlock(block: DocBlock, idx: number, headingIds: Map<number, strin
         </div>
       );
     case "coming-from-matrix":
-      return <ComingFromHub />;
+      return <ComingFromHub key={idx} />;
   }
 }
 
