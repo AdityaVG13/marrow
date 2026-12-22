@@ -1,0 +1,1287 @@
+namespace refinedstorage
+
+// Flat Structure-of-Arrays (SoA) node pool for Refined Storage (zero Java BlockEntities).
+//
+// Common per-node attributes live in parallel contiguous columns inside `RsNodePool`.
+// Device-specific state lives in compact role-specific SoA tables addressed by `payload_idx`,
+// so passive cables carry zero per-node inventory, filter, or pattern overhead.
+
+/// Sentinel `payload_idx` indicating a node kind with no role-specific sidecar record.
+pub const RS_NO_PAYLOAD: u32 = 0xFFFF_FFFFu32
+
+/// Packed 2-bit Disk Drive LED value for an empty slot or offline drive.
+pub const LED_U2_EMPTY: u8 = 0u8
+/// Packed 2-bit Disk Drive LED value for a healthy disk (`< 75%` full, or creative).
+pub const LED_U2_GREEN: u8 = 1u8
+/// Packed 2-bit Disk Drive LED value for a near-full disk (`75%..90%` full).
+pub const LED_U2_ORANGE: u8 = 2u8
+/// Packed 2-bit Disk Drive LED value for a critical or completely full disk (`>= 90%` full).
+pub const LED_U2_RED_FULL: u8 = 3u8
+
+/// Maximum fill stage reported by a powered Controller (`0` = offline/empty, `1..=6` = lit).
+pub const RS_CONTROLLER_MAX_STAGE: u8 = 6u8
+
+/// Functional node kind stored in `RsNodePool.kinds`.
+@derive(Copy, Eq)
+pub enum RsNodeKind {
+    /// Standard FE-powered network Controller.
+    Controller,
+    /// Infinite-energy Creative Controller.
+    CreativeController,
+    /// Passive zero-drain connecting cable.
+    Cable,
+    /// 8-slot Disk Drive with packed LED telemetry.
+    DiskDrive,
+    /// Generation-gated External Storage attached to an external inventory.
+    ExternalStorage,
+    /// Standard read/write storage Grid.
+    Grid,
+    /// Grid with a 3x3 crafting matrix.
+    CraftingGrid,
+    /// Grid for encoding crafting and processing patterns.
+    PatternGrid,
+    /// Pulls items from an attached inventory into the network.
+    Importer,
+    /// Pushes filtered items from the network into an attached inventory.
+    Exporter,
+    /// Stock-keeping export/import buffer block.
+    Interface,
+    /// 9-slot Autocrafter executing internal and processing patterns.
+    Crafter,
+    /// Global view over all Crafters on the network.
+    AutocrafterManager,
+    /// Live monitor over active autocrafting tasks.
+    AutocraftingMonitor,
+}
+
+/// Converts `kind` to its compact canonical `u8` discriminant (`0..=13`).
+pub fn node_kind_to_u8(kind: RsNodeKind) -> u8 {
+    match kind {
+        .Controller => 0u8,
+        .CreativeController => 1u8,
+        .Cable => 2u8,
+        .DiskDrive => 3u8,
+        .ExternalStorage => 4u8,
+        .Grid => 5u8,
+        .CraftingGrid => 6u8,
+        .PatternGrid => 7u8,
+        .Importer => 8u8,
+        .Exporter => 9u8,
+        .Interface => 10u8,
+        .Crafter => 11u8,
+        .AutocrafterManager => 12u8,
+        .AutocraftingMonitor => 13u8,
+    }
+}
+
+/// Converts a raw `u8` discriminant back into an `RsNodeKind`, returning `.None` if invalid.
+pub fn node_kind_from_u8(raw: u8) -> Option<RsNodeKind> {
+    match raw {
+        0u8 => .Some(RsNodeKind.Controller),
+        1u8 => .Some(RsNodeKind.CreativeController),
+        2u8 => .Some(RsNodeKind.Cable),
+        3u8 => .Some(RsNodeKind.DiskDrive),
+        4u8 => .Some(RsNodeKind.ExternalStorage),
+        5u8 => .Some(RsNodeKind.Grid),
+        6u8 => .Some(RsNodeKind.CraftingGrid),
+        7u8 => .Some(RsNodeKind.PatternGrid),
+        8u8 => .Some(RsNodeKind.Importer),
+        9u8 => .Some(RsNodeKind.Exporter),
+        10u8 => .Some(RsNodeKind.Interface),
+        11u8 => .Some(RsNodeKind.Crafter),
+        12u8 => .Some(RsNodeKind.AutocrafterManager),
+        13u8 => .Some(RsNodeKind.AutocraftingMonitor),
+        _ => .None,
+    }
+}
+
+/// Returns the canonical base `RS_*` block/node ID corresponding to `kind`.
+pub fn node_kind_block_id(kind: RsNodeKind) -> u32 {
+    match kind {
+        .Controller => RS_CONTROLLER,
+        .CreativeController => RS_CREATIVE_CONTROLLER,
+        .Cable => RS_CABLE,
+        .DiskDrive => RS_DISK_DRIVE,
+        .ExternalStorage => RS_EXTERNAL_STORAGE,
+        .Grid => RS_GRID,
+        .CraftingGrid => RS_CRAFTING_GRID,
+        .PatternGrid => RS_PATTERN_GRID,
+        .Importer => RS_IMPORTER,
+        .Exporter => RS_EXPORTER,
+        .Interface => RS_INTERFACE,
+        .Crafter => RS_CRAFTER,
+        .AutocrafterManager => RS_AUTOCRAFTER_MANAGER,
+        .AutocraftingMonitor => RS_AUTOCRAFTING_MONITOR,
+    }
+}
+
+/// Redstone activation mode governing whether a node is enabled on a tick.
+@derive(Copy, Eq)
+pub enum RedstoneMode {
+    /// Always enabled regardless of redstone signal.
+    Ignore,
+    /// Enabled only while receiving a redstone signal.
+    High,
+    /// Enabled only while not receiving a redstone signal.
+    Low,
+}
+
+/// Returns `true` when a node with `mode` is enabled given redstone input `powered`.
+pub fn redstone_mode_allows(mode: RedstoneMode, powered: bool) -> bool {
+    match mode {
+        .Ignore => true,
+        .High => powered,
+        .Low => !powered,
+    }
+}
+
+/// Converts `mode` to its compact `u8` discriminant (`0..=2`).
+pub fn redstone_mode_to_u8(mode: RedstoneMode) -> u8 {
+    match mode {
+        .Ignore => 0u8,
+        .High => 1u8,
+        .Low => 2u8,
+    }
+}
+
+/// Converts a raw `u8` discriminant into a `RedstoneMode`, returning `.None` if invalid.
+pub fn redstone_mode_from_u8(raw: u8) -> Option<RedstoneMode> {
+    match raw {
+        0u8 => .Some(RedstoneMode.Ignore),
+        1u8 => .Some(RedstoneMode.High),
+        2u8 => .Some(RedstoneMode.Low),
+        _ => .None,
+    }
+}
+
+/// Locking and redstone trigger policy for a `Crafter` node.
+@derive(Copy, Eq)
+pub enum CrafterMode {
+    /// Dispatches whenever idle and a pattern step is ready.
+    Ignore,
+    /// Waits for an explicit redstone pulse before dispatching a ready step.
+    Pulse,
+    /// Dispatches only while receiving a continuous high redstone signal.
+    Signal,
+    /// Locks the crafter to the dispatching task until that task's pending work completes.
+    LockUntilDone,
+}
+
+/// Converts `mode` to its compact `u8` discriminant (`0..=3`).
+pub fn crafter_mode_to_u8(mode: CrafterMode) -> u8 {
+    match mode {
+        .Ignore => 0u8,
+        .Pulse => 1u8,
+        .Signal => 2u8,
+        .LockUntilDone => 3u8,
+    }
+}
+
+/// Converts a raw `u8` discriminant into a `CrafterMode`, returning `.None` if invalid.
+pub fn crafter_mode_from_u8(raw: u8) -> Option<CrafterMode> {
+    match raw {
+        0u8 => .Some(CrafterMode.Ignore),
+        1u8 => .Some(CrafterMode.Pulse),
+        2u8 => .Some(CrafterMode.Signal),
+        3u8 => .Some(CrafterMode.LockUntilDone),
+        _ => .None,
+    }
+}
+
+/// Exact 5-state LED indicator for a single Disk Drive slot.
+@derive(Copy, Eq)
+pub enum DiskLed {
+    /// Slot is empty or the Disk Drive is offline.
+    Empty,
+    /// Installed disk is below `75%` capacity (or is a creative disk).
+    Green,
+    /// Installed disk is between `75%` and `< 90%` capacity.
+    Orange,
+    /// Installed disk is between `90%` and `< 100%` capacity.
+    Red,
+    /// Installed disk is at `100%` capacity (`used >= capacity`).
+    Full,
+}
+
+/// Converts a `DiskLed` into its 2-bit packed value for the 16-bit `u16` drive LED mask.
+///
+/// Both `Red` and `Full` map to `LED_U2_RED_FULL` (`3`); use `disk_led_pack_u3` or
+/// `disk_drive_led_mask_ext` when distinguishing `Red` from `Full`.
+pub fn disk_led_pack_u2(led: DiskLed) -> u16 {
+    match led {
+        .Empty => 0u16,
+        .Green => 1u16,
+        .Orange => 2u16,
+        .Red => 3u16,
+        .Full => 3u16,
+    }
+}
+
+/// Converts a `DiskLed` into its lossless 3-bit value (`0..=4`).
+pub fn disk_led_pack_u3(led: DiskLed) -> u32 {
+    match led {
+        .Empty => 0u32,
+        .Green => 1u32,
+        .Orange => 2u32,
+        .Red => 3u32,
+        .Full => 4u32,
+    }
+}
+
+/// Decodes a lossless 3-bit value (`0..=4`) back into a `DiskLed` (unknown values map to `.Empty`).
+pub fn disk_led_from_u3(raw: u32) -> DiskLed {
+    match raw {
+        1u32 => DiskLed.Green,
+        2u32 => DiskLed.Orange,
+        3u32 => DiskLed.Red,
+        4u32 => DiskLed.Full,
+        _ => DiskLed.Empty,
+    }
+}
+
+/// Computes the `DiskLed` state for a disk with `used` out of `capacity` units without overflowing `i64`.
+pub fn disk_led_state(used: i64, capacity: i64, online: bool) -> DiskLed {
+    if !online {
+        return DiskLed.Empty
+    }
+    if capacity == storage.DISK_CREATIVE {
+        return DiskLed.Green
+    }
+    if capacity <= 0i64 || used >= capacity {
+        return DiskLed.Full
+    }
+    let clamped_used: i64 = if used < 0i64 { 0i64 } else { used }
+    let red_thresh: i64 = (capacity / 10i64) * 9i64 + ((capacity % 10i64) * 9i64) / 10i64
+    if clamped_used >= red_thresh {
+        return DiskLed.Red
+    }
+    let orange_thresh: i64 = (capacity / 4i64) * 3i64 + ((capacity % 4i64) * 3i64) / 4i64
+    if clamped_used >= orange_thresh {
+        return DiskLed.Orange
+    }
+    DiskLed.Green
+}
+
+/// Computes the exact `DiskLed` for one slot entry referencing `net.disks` with zero heap allocation.
+pub fn disk_slot_led(slot: Option<u32>, net: storage.StorageNetwork, online: bool) -> DiskLed {
+    if !online {
+        return DiskLed.Empty
+    }
+    match slot {
+        .Some(disk_idx) => {
+            let idx: u64 = disk_idx.to_u64()
+            if idx >= net.disks.len() {
+                DiskLed.Empty
+            } else {
+                let used: i64 = storage.StorageDisk.used(net.disks[idx])
+                let cap: i64 = net.disks[idx].capacity
+                disk_led_state(used, cap, true)
+            }
+        },
+        .None => DiskLed.Empty,
+    }
+}
+
+/// Packs the 8 Disk Drive slot LED states into a 16-bit bitmask (2 bits per slot, LSB = slot 0)
+/// for zero-BlockEntity-renderer instanced drawing. Performs zero heap allocation.
+pub fn disk_drive_led_mask(
+    slots: [Option<u32>; 8],
+    net: storage.StorageNetwork,
+    online: bool,
+) -> u16 {
+    if !online {
+        return 0u16
+    }
+    let mask: u16 = 0u16
+    let i: u64 = 0u64
+    while i < RS_DISK_DRIVE_SLOTS {
+        let led: DiskLed = disk_slot_led(slots[i], net, true)
+        let bits: u16 = disk_led_pack_u2(led)
+        mask = mask | (bits << (i * 2u64).to_u16())
+        i += 1u64
+    }
+    mask
+}
+
+/// Packs the 8 Disk Drive slot LED states losslessly into a `u32` (3 bits per slot, LSB = slot 0),
+/// preserving all 5 distinct `DiskLed` states (`Empty`, `Green`, `Orange`, `Red`, `Full`).
+/// Performs zero heap allocation.
+pub fn disk_drive_led_mask_ext(
+    slots: [Option<u32>; 8],
+    net: storage.StorageNetwork,
+    online: bool,
+) -> u32 {
+    if !online {
+        return 0u32
+    }
+    let mask: u32 = 0u32
+    let i: u64 = 0u64
+    while i < RS_DISK_DRIVE_SLOTS {
+        let led: DiskLed = disk_slot_led(slots[i], net, true)
+        let bits: u32 = disk_led_pack_u3(led)
+        mask = mask | (bits << (i * 3u64).to_u32())
+        i += 1u64
+    }
+    mask
+}
+
+/// Extracts the 2-bit LED code (`LED_U2_*`) for `slot` (`0..8`) from a packed `u16` mask.
+pub fn unpack_disk_led(mask: u16, slot: u64) -> u8 {
+    if slot >= RS_DISK_DRIVE_SLOTS {
+        return LED_U2_EMPTY
+    }
+    ((mask >> (slot * 2u64).to_u16()) & 3u16).to_u8()
+}
+
+/// Extracts the lossless `DiskLed` for `slot` (`0..8`) from a 3-bit-per-slot `u32` mask.
+pub fn unpack_disk_led_ext(mask: u32, slot: u64) -> DiskLed {
+    if slot >= RS_DISK_DRIVE_SLOTS {
+        return DiskLed.Empty
+    }
+    disk_led_from_u3((mask >> (slot * 3u64).to_u32()) & 7u32)
+}
+
+/// Computes the Controller visual fill stage in `0..=6` (`0` when offline or empty, `6` when full).
+pub fn controller_fill_stage(energy: i64, capacity: i64, active: bool) -> u8 {
+    if !active || energy <= 0i64 || capacity <= 0i64 {
+        return 0u8
+    }
+    if energy >= capacity {
+        return RS_CONTROLLER_MAX_STAGE
+    }
+    let em1: i64 = energy - 1i64
+    let scale_e: i64 = if capacity > (resource.I64_MAX / 8i64) { em1 >> 3i64 } else { em1 }
+    let scale_c: i64 = if capacity > (resource.I64_MAX / 8i64) { capacity >> 3i64 } else { capacity }
+    let stage: i64 = if scale_c <= 0i64 { 1i64 } else { 1i64 + (scale_e * 6i64) / scale_c }
+    if stage >= 6i64 {
+        RS_CONTROLLER_MAX_STAGE
+    } else if stage <= 1i64 {
+        1u8
+    } else {
+        stage.to_u8()
+    }
+}
+
+/// Compact upgrade configuration installed on a Refined Storage node.
+@derive(Copy, Eq)
+pub struct UpgradeSet {
+    /// Number of Speed Upgrades installed (clamped to `0..=4`).
+    pub speed: u8
+    /// Whether a Stack Upgrade (64-item transfer batch) is installed.
+    pub stack: bool
+    /// Whether a Regulator Upgrade (destination stock cap) is installed.
+    pub regulator: bool
+    /// Whether an Autocrafting Upgrade (craft on export shortfall) is installed.
+    pub autocraft: bool
+    /// Fortune Upgrade level (clamped to `0..=3`).
+    pub fortune: u8
+    /// Whether a Silk Touch Upgrade is installed.
+    pub silk: bool
+    /// Number of Range Upgrades installed (clamped to `0..=4`).
+    pub range: u8
+    /// Whether a Creative Range Upgrade is installed.
+    pub creative_range: bool
+}
+
+/// Returns an `UpgradeSet` with no upgrades installed.
+pub fn UpgradeSet.empty() -> UpgradeSet {
+    UpgradeSet {
+        speed: 0u8
+        stack: false
+        regulator: false
+        autocraft: false
+        fortune: 0u8
+        silk: false
+        range: 0u8
+        creative_range: false
+    }
+}
+
+/// Returns a copy of `u` with `speed`, `fortune`, and `range` clamped to their legal maximums.
+pub fn UpgradeSet.normalized(u: UpgradeSet) -> UpgradeSet {
+    UpgradeSet {
+        speed: if u.speed > RS_MAX_SPEED_UPGRADES { RS_MAX_SPEED_UPGRADES } else { u.speed }
+        stack: u.stack
+        regulator: u.regulator
+        autocraft: u.autocraft
+        fortune: if u.fortune > RS_MAX_FORTUNE_LEVEL { RS_MAX_FORTUNE_LEVEL } else { u.fortune }
+        silk: u.silk
+        range: if u.range > RS_MAX_RANGE_UPGRADES { RS_MAX_RANGE_UPGRADES } else { u.range }
+        creative_range: u.creative_range
+    }
+}
+
+/// Returns the FE-per-tick overhead added by the installed upgrades in `u`.
+pub fn UpgradeSet.energy_usage(u: UpgradeSet) -> i64 {
+    let n: UpgradeSet = UpgradeSet.normalized(u)
+    let cost: i64 = n.speed.to_i64() * 2i64
+        + n.fortune.to_i64() * 10i64
+        + n.range.to_i64() * 8i64
+    if n.stack {
+        cost += 12i64
+    }
+    if n.regulator {
+        cost += 8i64
+    }
+    if n.autocraft {
+        cost += 16i64
+    }
+    if n.silk {
+        cost += 16i64
+    }
+    cost
+}
+
+/// Returns the exact FE-per-tick base usage of `kind` (excluding installed disks/patterns/upgrades).
+pub fn node_base_energy_usage(kind: RsNodeKind) -> i64 {
+    match kind {
+        .Controller => 0i64,
+        .CreativeController => 0i64,
+        .Cable => 0i64,
+        .Importer => 2i64,
+        .Exporter => 2i64,
+        .Interface => 4i64,
+        .ExternalStorage => 6i64,
+        .Grid => 10i64,
+        .DiskDrive => 10i64,
+        .CraftingGrid => 14i64,
+        .PatternGrid => 14i64,
+        .Crafter => 4i64,
+        .AutocrafterManager => 16i64,
+        .AutocraftingMonitor => 16i64,
+    }
+}
+
+/// Returns the exact FE-per-tick usage of a node of `kind` with `upgrades` (base + upgrades).
+pub fn node_energy_usage(kind: RsNodeKind, upgrades: UpgradeSet) -> i64 {
+    node_energy_usage_with_load(kind, upgrades, 0u32)
+}
+
+/// Returns the exact FE-per-tick usage of `kind` with `upgrades` and `loaded_slots`
+/// (mounted disks for `DiskDrive` at `+4 FE/t` each; loaded patterns for `Crafter` at `+2 FE/t` each).
+pub fn node_energy_usage_with_load(
+    kind: RsNodeKind,
+    upgrades: UpgradeSet,
+    loaded_slots: u32,
+) -> i64 {
+    let base: i64 = node_base_energy_usage(kind)
+    let per_slot: i64 = match kind {
+        .DiskDrive => 4i64,
+        .Crafter => 2i64,
+        _ => 0i64,
+    }
+    base + per_slot * loaded_slots.to_i64() + UpgradeSet.energy_usage(upgrades)
+}
+
+/// Returns the ticks between consecutive Importer/Exporter transfer pulses (`0` speed = `20t`, `4` speed = `4t`).
+pub fn transfer_interval_ticks(upgrades: UpgradeSet) -> u32 {
+    let s: u8 = if upgrades.speed > RS_MAX_SPEED_UPGRADES {
+        RS_MAX_SPEED_UPGRADES
+    } else {
+        upgrades.speed
+    }
+    match s {
+        0u8 => 20u32,
+        1u8 => 16u32,
+        2u8 => 12u32,
+        3u8 => 8u32,
+        _ => 4u32,
+    }
+}
+
+/// Returns the maximum items transferred per pulse (`64` with a Stack Upgrade, `1` without).
+pub fn transfer_batch_size(upgrades: UpgradeSet) -> i64 {
+    if upgrades.stack {
+        64i64
+    } else {
+        1i64
+    }
+}
+
+/// Returns the number of occupied disk slots in an 8-slot Disk Drive array.
+pub fn count_drive_disks(slots: [Option<u32>; 8]) -> u32 {
+    let n: u32 = 0u32
+    let i: u64 = 0u64
+    while i < RS_DISK_DRIVE_SLOTS {
+        if slots[i].is_some() {
+            n += 1u32
+        }
+        i += 1u64
+    }
+    n
+}
+
+/// Returns the number of occupied pattern slots in a 9-slot Crafter array.
+pub fn count_crafter_patterns(patterns: [Option<u32>; 9]) -> u32 {
+    let n: u32 = 0u32
+    let i: u64 = 0u64
+    while i < RS_CRAFTER_SLOTS {
+        if patterns[i].is_some() {
+            n += 1u32
+        }
+        i += 1u64
+    }
+    n
+}
+
+/// Returns an empty 8-slot Disk Drive array.
+pub fn empty_drive_slots() -> [Option<u32>; 8] {
+    [
+        Option<u32>.None, Option<u32>.None, Option<u32>.None, Option<u32>.None,
+        Option<u32>.None, Option<u32>.None, Option<u32>.None, Option<u32>.None,
+    ]
+}
+
+/// Returns an empty 9-slot Crafter pattern array.
+pub fn empty_crafter_patterns() -> [Option<u32>; 9] {
+    [
+        Option<u32>.None, Option<u32>.None, Option<u32>.None,
+        Option<u32>.None, Option<u32>.None, Option<u32>.None,
+        Option<u32>.None, Option<u32>.None, Option<u32>.None,
+    ]
+}
+
+/// Returns an empty 9-slot Interface export stock-keeping configuration array.
+pub fn empty_interface_cfg() -> [Option<resource.ResourceStack>; 9] {
+    [
+        Option<resource.ResourceStack>.None,
+        Option<resource.ResourceStack>.None,
+        Option<resource.ResourceStack>.None,
+        Option<resource.ResourceStack>.None,
+        Option<resource.ResourceStack>.None,
+        Option<resource.ResourceStack>.None,
+        Option<resource.ResourceStack>.None,
+        Option<resource.ResourceStack>.None,
+        Option<resource.ResourceStack>.None,
+    ]
+}
+
+/// Flat Structure-of-Arrays pool holding all Refined Storage nodes in a world/network.
+pub struct RsNodePool {
+    // --- Common node columns (parallel, length = node_count) ---
+    /// Node kind discriminant per node ID.
+    pub kinds: Vec<RsNodeKind>
+    /// Liveness flag per node ID (`false` for removed/tombstoned nodes).
+    pub alive: Vec<bool>
+    /// Dimension identifier per node ID.
+    pub dim: Vec<i32>
+    /// Block X coordinate per node ID.
+    pub x: Vec<i32>
+    /// Block Y coordinate per node ID.
+    pub y: Vec<i32>
+    /// Block Z coordinate per node ID.
+    pub z: Vec<i32>
+    /// Dye color index (`0..16`) per node ID.
+    pub color: Vec<u8>
+    /// Redstone activation mode per node ID.
+    pub redstone_mode: Vec<RedstoneMode>
+    /// Whether the node is currently receiving a redstone signal.
+    pub redstone_powered: Vec<bool>
+    /// Installed upgrades per node ID.
+    pub upgrades: Vec<UpgradeSet>
+    /// Whether the node is powered and enabled on the latest tick.
+    pub active: Vec<bool>
+    /// Dense index into the kind-specific sidecar table (`RS_NO_PAYLOAD` if none).
+    pub payload_idx: Vec<u32>
+
+    // --- Controller sidecar columns ---
+    /// Owning node ID for each Controller record.
+    pub ctrl_node: Vec<u32>
+    /// Current stored FE energy for each Controller.
+    pub ctrl_energy: Vec<i64>
+    /// Maximum FE energy buffer capacity for each Controller.
+    pub ctrl_capacity: Vec<i64>
+    /// FE drained from each Controller on the most recent tick.
+    pub ctrl_drain_per_tick: Vec<i64>
+    /// Whether each Controller was actively powering the network on the most recent tick.
+    pub ctrl_active: Vec<bool>
+    /// Visual fill stage (`0..=6`) for each Controller.
+    pub ctrl_fill_stage: Vec<u8>
+    /// `true` for a Creative Controller with unlimited energy.
+    pub ctrl_creative: Vec<bool>
+
+    // --- DiskDrive sidecar columns ---
+    /// Owning node ID for each Disk Drive record.
+    pub drive_node: Vec<u32>
+    /// 8 disk slots storing `Option<u32>` dense indices into `StorageNetwork.disks`.
+    pub drive_slots: Vec<[Option<u32>; 8]>
+    /// Cached 2-bit-per-slot packed `u16` LED bitmask for each Disk Drive.
+    pub drive_led_mask: Vec<u16>
+    /// Cached 3-bit-per-slot lossless `u32` LED bitmask for each Disk Drive.
+    pub drive_led_mask_ext: Vec<u32>
+
+    // --- Importer sidecar columns ---
+    /// Owning node ID for each Importer record.
+    pub imp_node: Vec<u32>
+    /// Attached external inventory index into the slice passed to `step_io_nodes`.
+    pub imp_ext_inv: Vec<u32>
+    /// Resource filter selecting which items may be imported.
+    pub imp_filter: Vec<resource.ResourceFilter>
+    /// Ticks remaining before the Importer's next transfer pulse (`0` fires immediately).
+    pub imp_cooldown: Vec<u32>
+    /// Total items moved by this Importer during its most recent pulse.
+    pub imp_last_moved: Vec<i64>
+
+    // --- Exporter sidecar columns ---
+    /// Owning node ID for each Exporter record.
+    pub exp_node: Vec<u32>
+    /// Attached external inventory index into the slice passed to `step_io_nodes`.
+    pub exp_ext_inv: Vec<u32>
+    /// Whitelist filter specifying target resource keys to export.
+    pub exp_filter: Vec<resource.ResourceFilter>
+    /// Desired destination stock cap when `upgrades.regulator` is enabled.
+    pub exp_regulator_target: Vec<i64>
+    /// Ticks remaining before the Exporter's next transfer pulse (`0` fires immediately).
+    pub exp_cooldown: Vec<u32>
+    /// Total items moved by this Exporter during its most recent pulse.
+    pub exp_last_moved: Vec<i64>
+
+    // --- Interface sidecar columns ---
+    /// Owning node ID for each Interface record.
+    pub iface_node: Vec<u32>
+    /// Desired stock-keeping stacks for the 9 export buffer slots (`0..9`).
+    pub iface_export_cfg: Vec<[Option<resource.ResourceStack>; 9]>
+    /// 18-slot internal inventory (`0..9` export stock buffer, `9..18` import drop buffer).
+    pub iface_buffer: Vec<resource.Inventory>
+
+    // --- ExternalStorage sidecar columns ---
+    /// Owning node ID for each External Storage record.
+    pub ext_node: Vec<u32>
+    /// Matching `ext_id` inside `StorageNetwork.ext_sources`.
+    pub ext_source_id: Vec<u32>
+    /// Attached external inventory index into the slice passed to `step_io_nodes`.
+    pub ext_inv_idx: Vec<u32>
+    /// Per-record configured routing priority.
+    pub ext_priorities: Vec<i32>
+    /// Per-record `storage.ACCESS_*` policy.
+    pub ext_access_mode: Vec<u8>
+    /// Last observed `Inventory.revision` for `O(1)` dirty-change skipping.
+    pub ext_last_rev: Vec<u64>
+    /// Monotonic generation token forwarded to `StorageNetwork.sync_external`.
+    pub ext_sync_gen: Vec<u32>
+    /// Whether this External Storage has performed its initial synchronization.
+    pub ext_synced: Vec<bool>
+
+    // --- Crafter sidecar columns ---
+    /// Owning node ID for each Crafter record.
+    pub crafter_node: Vec<u32>
+    /// 9 pattern slots storing `Option<u32>` recipe IDs in `RecipeIndex`.
+    pub crafter_patterns: Vec<[Option<u32>; 9]>
+    /// Locking/redstone dispatch mode for each Crafter.
+    pub crafter_mode: Vec<CrafterMode>
+    /// `true` while the Crafter is busy with an in-flight dispatched craft/lock.
+    pub crafter_busy: Vec<bool>
+    /// Active task ID holding this Crafter's lock, if any.
+    pub crafter_locked_task: Vec<Option<u32>>
+    /// Pending one-shot redstone pulse for `CrafterMode.Pulse`.
+    pub crafter_pulse_pending: Vec<bool>
+    /// Optional attached external inventory index for processing machine output.
+    pub crafter_target_inv: Vec<Option<u32>>
+}
+
+/// Creates an empty `RsNodePool`.
+pub fn RsNodePool.new() -> RsNodePool {
+    RsNodePool {
+        kinds: Vec.new<RsNodeKind>()
+        alive: Vec.new<bool>()
+        dim: Vec.new<i32>()
+        x: Vec.new<i32>()
+        y: Vec.new<i32>()
+        z: Vec.new<i32>()
+        color: Vec.new<u8>()
+        redstone_mode: Vec.new<RedstoneMode>()
+        redstone_powered: Vec.new<bool>()
+        upgrades: Vec.new<UpgradeSet>()
+        active: Vec.new<bool>()
+        payload_idx: Vec.new<u32>()
+
+        ctrl_node: Vec.new<u32>()
+        ctrl_energy: Vec.new<i64>()
+        ctrl_capacity: Vec.new<i64>()
+        ctrl_drain_per_tick: Vec.new<i64>()
+        ctrl_active: Vec.new<bool>()
+        ctrl_fill_stage: Vec.new<u8>()
+        ctrl_creative: Vec.new<bool>()
+
+        drive_node: Vec.new<u32>()
+        drive_slots: Vec.new<[Option<u32>; 8]>()
+        drive_led_mask: Vec.new<u16>()
+        drive_led_mask_ext: Vec.new<u32>()
+
+        imp_node: Vec.new<u32>()
+        imp_ext_inv: Vec.new<u32>()
+        imp_filter: Vec.new<resource.ResourceFilter>()
+        imp_cooldown: Vec.new<u32>()
+        imp_last_moved: Vec.new<i64>()
+
+        exp_node: Vec.new<u32>()
+        exp_ext_inv: Vec.new<u32>()
+        exp_filter: Vec.new<resource.ResourceFilter>()
+        exp_regulator_target: Vec.new<i64>()
+        exp_cooldown: Vec.new<u32>()
+        exp_last_moved: Vec.new<i64>()
+
+        iface_node: Vec.new<u32>()
+        iface_export_cfg: Vec.new<[Option<resource.ResourceStack>; 9]>()
+        iface_buffer: Vec.new<resource.Inventory>()
+
+        ext_node: Vec.new<u32>()
+        ext_source_id: Vec.new<u32>()
+        ext_inv_idx: Vec.new<u32>()
+        ext_priorities: Vec.new<i32>()
+        ext_access_mode: Vec.new<u8>()
+        ext_last_rev: Vec.new<u64>()
+        ext_sync_gen: Vec.new<u32>()
+        ext_synced: Vec.new<bool>()
+
+        crafter_node: Vec.new<u32>()
+        crafter_patterns: Vec.new<[Option<u32>; 9]>()
+        crafter_mode: Vec.new<CrafterMode>()
+        crafter_busy: Vec.new<bool>()
+        crafter_locked_task: Vec.new<Option<u32>>()
+        crafter_pulse_pending: Vec.new<bool>()
+        crafter_target_inv: Vec.new<Option<u32>>()
+    }
+}
+
+/// Returns the total number of allocated node slots in `pool` (including removed tombstones).
+pub fn RsNodePool.node_count(pool: RsNodePool) -> u32 {
+    pool.kinds.len().to_u32()
+}
+
+priv fn push_common_node(
+    mut pool: RsNodePool,
+    kind: RsNodeKind,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    color: u8,
+    pidx: u32,
+) -> u32 {
+    let nid: u32 = pool.kinds.len().to_u32()
+    pool.kinds.push(kind)
+    pool.alive.push(true)
+    pool.dim.push(dim)
+    pool.x.push(x)
+    pool.y.push(y)
+    pool.z.push(z)
+    pool.color.push(color & 0x0Fu8)
+    pool.redstone_mode.push(RedstoneMode.Ignore)
+    pool.redstone_powered.push(false)
+    pool.upgrades.push(UpgradeSet.empty())
+    pool.active.push(false)
+    pool.payload_idx.push(pidx)
+    nid
+}
+
+/// Appends a standard FE-powered Controller node and returns its node ID.
+pub fn RsNodePool.add_controller(
+    mut pool: RsNodePool,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    color: u8,
+    capacity: i64,
+    initial_energy: i64,
+) -> u32 {
+    let cap: i64 = if capacity < 0i64 { 0i64 } else { capacity }
+    let eng: i64 = if initial_energy < 0i64 {
+        0i64
+    } else if initial_energy > cap {
+        cap
+    } else {
+        initial_energy
+    }
+    let ci: u32 = pool.ctrl_node.len().to_u32()
+    let nid: u32 = push_common_node(mut pool, RsNodeKind.Controller, dim, x, y, z, color, ci)
+    pool.ctrl_node.push(nid)
+    pool.ctrl_energy.push(eng)
+    pool.ctrl_capacity.push(cap)
+    pool.ctrl_drain_per_tick.push(0i64)
+    pool.ctrl_active.push(false)
+    pool.ctrl_fill_stage.push(0u8)
+    pool.ctrl_creative.push(false)
+    nid
+}
+
+/// Appends a Creative Controller (infinite energy) node and returns its node ID.
+pub fn RsNodePool.add_creative_controller(
+    mut pool: RsNodePool,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    color: u8,
+) -> u32 {
+    let ci: u32 = pool.ctrl_node.len().to_u32()
+    let nid: u32 = push_common_node(mut pool, RsNodeKind.CreativeController, dim, x, y, z, color, ci)
+    pool.ctrl_node.push(nid)
+    pool.ctrl_energy.push(RS_CONTROLLER_DEFAULT_CAPACITY)
+    pool.ctrl_capacity.push(RS_CONTROLLER_DEFAULT_CAPACITY)
+    pool.ctrl_drain_per_tick.push(0i64)
+    pool.ctrl_active.push(true)
+    pool.ctrl_fill_stage.push(RS_CONTROLLER_MAX_STAGE)
+    pool.ctrl_creative.push(true)
+    nid
+}
+
+/// Appends a passive Cable node and returns its node ID.
+pub fn RsNodePool.add_cable(
+    mut pool: RsNodePool,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    color: u8,
+) -> u32 {
+    push_common_node(mut pool, RsNodeKind.Cable, dim, x, y, z, color, RS_NO_PAYLOAD)
+}
+
+/// Appends an 8-slot Disk Drive node and returns its node ID.
+pub fn RsNodePool.add_disk_drive(
+    mut pool: RsNodePool,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> u32 {
+    let di: u32 = pool.drive_node.len().to_u32()
+    let nid: u32 = push_common_node(
+        mut pool,
+        RsNodeKind.DiskDrive,
+        dim,
+        x,
+        y,
+        z,
+        RS_COLOR_DEFAULT_CABLE,
+        di,
+    )
+    pool.drive_node.push(nid)
+    pool.drive_slots.push(empty_drive_slots())
+    pool.drive_led_mask.push(0u16)
+    pool.drive_led_mask_ext.push(0u32)
+    nid
+}
+
+/// Appends an Importer node targeting `ext_inv_idx` (default filter: allow all) and returns its node ID.
+pub fn RsNodePool.add_importer(
+    mut pool: RsNodePool,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    color: u8,
+    ext_inv_idx: u32,
+) -> u32 {
+    let ii: u32 = pool.imp_node.len().to_u32()
+    let nid: u32 = push_common_node(mut pool, RsNodeKind.Importer, dim, x, y, z, color, ii)
+    pool.imp_node.push(nid)
+    pool.imp_ext_inv.push(ext_inv_idx)
+    pool.imp_filter.push(resource.ResourceFilter.allow_all())
+    pool.imp_cooldown.push(0u32)
+    pool.imp_last_moved.push(0i64)
+    nid
+}
+
+/// Appends an Exporter node targeting `ext_inv_idx` (default empty whitelist filter) and returns its node ID.
+pub fn RsNodePool.add_exporter(
+    mut pool: RsNodePool,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    color: u8,
+    ext_inv_idx: u32,
+) -> u32 {
+    let ei: u32 = pool.exp_node.len().to_u32()
+    let nid: u32 = push_common_node(mut pool, RsNodeKind.Exporter, dim, x, y, z, color, ei)
+    pool.exp_node.push(nid)
+    pool.exp_ext_inv.push(ext_inv_idx)
+    pool.exp_filter.push(resource.ResourceFilter.new(resource.FilterMode.Whitelist))
+    pool.exp_regulator_target.push(RS_DEFAULT_REGULATOR_TARGET)
+    pool.exp_cooldown.push(0u32)
+    pool.exp_last_moved.push(0i64)
+    nid
+}
+
+/// Appends an Interface node (9 export stock slots + 9 import buffer slots) and returns its node ID.
+pub fn RsNodePool.add_interface(
+    mut pool: RsNodePool,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> u32 {
+    let ifi: u32 = pool.iface_node.len().to_u32()
+    let nid: u32 = push_common_node(
+        mut pool,
+        RsNodeKind.Interface,
+        dim,
+        x,
+        y,
+        z,
+        RS_COLOR_DEFAULT_CABLE,
+        ifi,
+    )
+    pool.iface_node.push(nid)
+    pool.iface_export_cfg.push(empty_interface_cfg())
+    pool.iface_buffer.push(resource.Inventory.new(RS_INTERFACE_SLOTS * 2u64, 64i64))
+    nid
+}
+
+/// Appends an External Storage node record (pair with `StorageNetwork.mount_external`) and returns its node ID.
+pub fn RsNodePool.add_external_storage(
+    mut pool: RsNodePool,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    color: u8,
+    ext_source_id: u32,
+    ext_inv_idx: u32,
+    priority: i32,
+    access_mode: u8,
+) -> u32 {
+    let ei: u32 = pool.ext_node.len().to_u32()
+    let nid: u32 = push_common_node(mut pool, RsNodeKind.ExternalStorage, dim, x, y, z, color, ei)
+    let mode: u8 = if storage.access_mode_is_valid(access_mode) {
+        access_mode
+    } else {
+        storage.ACCESS_BOTH
+    }
+    pool.ext_node.push(nid)
+    pool.ext_source_id.push(ext_source_id)
+    pool.ext_inv_idx.push(ext_inv_idx)
+    pool.ext_priorities.push(priority)
+    pool.ext_access_mode.push(mode)
+    pool.ext_last_rev.push(0u64)
+    pool.ext_sync_gen.push(0u32)
+    pool.ext_synced.push(false)
+    nid
+}
+
+/// Appends a 9-slot Crafter (Autocrafter) node and returns its node ID.
+pub fn RsNodePool.add_crafter(
+    mut pool: RsNodePool,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    color: u8,
+) -> u32 {
+    let ci: u32 = pool.crafter_node.len().to_u32()
+    let nid: u32 = push_common_node(mut pool, RsNodeKind.Crafter, dim, x, y, z, color, ci)
+    pool.crafter_node.push(nid)
+    pool.crafter_patterns.push(empty_crafter_patterns())
+    pool.crafter_mode.push(CrafterMode.Ignore)
+    pool.crafter_busy.push(false)
+    pool.crafter_locked_task.push(.None)
+    pool.crafter_pulse_pending.push(false)
+    pool.crafter_target_inv.push(.None)
+    nid
+}
+
+/// Appends a sidecar-free node (`Grid`, `CraftingGrid`, `PatternGrid`, `AutocrafterManager`,
+/// `AutocraftingMonitor`, or `Cable`) and returns its node ID.
+pub fn RsNodePool.add_simple_node(
+    mut pool: RsNodePool,
+    kind: RsNodeKind,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    color: u8,
+) -> u32 {
+    push_common_node(mut pool, kind, dim, x, y, z, color, RS_NO_PAYLOAD)
+}
+
+/// Marks `node_id` dead (tombstoned). Returns `true` if `node_id` was valid and alive.
+pub fn RsNodePool.remove_node(mut pool: RsNodePool, node_id: u32) -> bool {
+    let idx: u64 = node_id.to_u64()
+    if idx >= pool.alive.len() || !pool.alive[idx] {
+        return false
+    }
+    pool.alive[idx] = false
+    pool.active[idx] = false
+    true
+}
+
+/// Returns `true` when `node_id` is valid, alive, and allowed by its redstone mode.
+pub fn RsNodePool.node_is_enabled(pool: RsNodePool, node_id: u32) -> bool {
+    let idx: u64 = node_id.to_u64()
+    if idx >= pool.alive.len() || !pool.alive[idx] {
+        return false
+    }
+    redstone_mode_allows(pool.redstone_mode[idx], pool.redstone_powered[idx])
+}
+
+/// Sets the normalized `UpgradeSet` for `node_id`. Returns `false` if `node_id` is invalid.
+pub fn RsNodePool.set_upgrades(mut pool: RsNodePool, node_id: u32, upgrades: UpgradeSet) -> bool {
+    let idx: u64 = node_id.to_u64()
+    if idx >= pool.alive.len() || !pool.alive[idx] {
+        return false
+    }
+    pool.upgrades[idx] = UpgradeSet.normalized(upgrades)
+    true
+}
+
+/// Sets the `RedstoneMode` for `node_id`. Returns `false` if `node_id` is invalid.
+pub fn RsNodePool.set_redstone_mode(mut pool: RsNodePool, node_id: u32, mode: RedstoneMode) -> bool {
+    let idx: u64 = node_id.to_u64()
+    if idx >= pool.alive.len() || !pool.alive[idx] {
+        return false
+    }
+    pool.redstone_mode[idx] = mode
+    true
+}
+
+/// Sets the current redstone input level for `node_id`. Returns `false` if `node_id` is invalid.
+pub fn RsNodePool.set_redstone_powered(mut pool: RsNodePool, node_id: u32, powered: bool) -> bool {
+    let idx: u64 = node_id.to_u64()
+    if idx >= pool.alive.len() || !pool.alive[idx] {
+        return false
+    }
+    pool.redstone_powered[idx] = powered
+    true
+}
+
+/// Assigns `disk_idx` (an index into `StorageNetwork.disks`) to Disk Drive `slot` (`0..8`).
+pub fn RsNodePool.set_disk_slot(
+    mut pool: RsNodePool,
+    node_id: u32,
+    slot: u64,
+    disk_idx: Option<u32>,
+) -> bool {
+    let idx: u64 = node_id.to_u64()
+    if idx >= pool.alive.len() || !pool.alive[idx] || slot >= RS_DISK_DRIVE_SLOTS {
+        return false
+    }
+    if pool.kinds[idx] != RsNodeKind.DiskDrive {
+        return false
+    }
+    let di: u64 = pool.payload_idx[idx].to_u64()
+    if di >= pool.drive_slots.len() {
+        return false
+    }
+    let arr: [Option<u32>; 8] = pool.drive_slots[di]
+    arr[slot] = disk_idx
+    pool.drive_slots[di] = arr
+    true
+}
+
+/// Assigns a recipe ID (or `.None`) to Crafter pattern `slot` (`0..9`).
+pub fn RsNodePool.set_crafter_pattern(
+    mut pool: RsNodePool,
+    node_id: u32,
+    slot: u64,
+    recipe_id: Option<u32>,
+) -> bool {
+    let idx: u64 = node_id.to_u64()
+    if idx >= pool.alive.len() || !pool.alive[idx] || slot >= RS_CRAFTER_SLOTS {
+        return false
+    }
+    if pool.kinds[idx] != RsNodeKind.Crafter {
+        return false
+    }
+    let ci: u64 = pool.payload_idx[idx].to_u64()
+    if ci >= pool.crafter_patterns.len() {
+        return false
+    }
+    let arr: [Option<u32>; 9] = pool.crafter_patterns[ci]
+    arr[slot] = recipe_id
+    pool.crafter_patterns[ci] = arr
+    true
+}
+
+/// Sets the `CrafterMode` on a Crafter node.
+pub fn RsNodePool.set_crafter_mode(
+    mut pool: RsNodePool,
+    node_id: u32,
+    mode: CrafterMode,
+) -> bool {
+    let idx: u64 = node_id.to_u64()
+    if idx >= pool.alive.len() || !pool.alive[idx] || pool.kinds[idx] != RsNodeKind.Crafter {
+        return false
+    }
+    let ci: u64 = pool.payload_idx[idx].to_u64()
+    if ci >= pool.crafter_mode.len() {
+        return false
+    }
+    pool.crafter_mode[ci] = mode
+    true
+}
+
+/// Queues a single redstone pulse on a Crafter node (consumed when `CrafterMode.Pulse` dispatches).
+pub fn RsNodePool.pulse_crafter(mut pool: RsNodePool, node_id: u32) -> bool {
+    let idx: u64 = node_id.to_u64()
+    if idx >= pool.alive.len() || !pool.alive[idx] || pool.kinds[idx] != RsNodeKind.Crafter {
+        return false
+    }
+    let ci: u64 = pool.payload_idx[idx].to_u64()
+    if ci >= pool.crafter_pulse_pending.len() {
+        return false
+    }
+    pool.crafter_pulse_pending[ci] = true
+    true
+}
+
+/// Replaces the resource filter on an Importer node.
+pub fn RsNodePool.set_importer_filter(
+    mut pool: RsNodePool,
+    node_id: u32,
+    move filter: resource.ResourceFilter,
+) -> bool {
+    let idx: u64 = node_id.to_u64()
+    if idx >= pool.alive.len() || !pool.alive[idx] || pool.kinds[idx] != RsNodeKind.Importer {
+        return false
+    }
+    let ii: u64 = pool.payload_idx[idx].to_u64()
+    if ii >= pool.imp_filter.len() {
+        return false
+    }
+    pool.imp_filter[ii] = move filter
+    true
+}
+
+/// Replaces the resource filter on an Exporter node.
+pub fn RsNodePool.set_exporter_filter(
+    mut pool: RsNodePool,
+    node_id: u32,
+    move filter: resource.ResourceFilter,
+) -> bool {
+    let idx: u64 = node_id.to_u64()
+    if idx >= pool.alive.len() || !pool.alive[idx] || pool.kinds[idx] != RsNodeKind.Exporter {
+        return false
+    }
+    let ei: u64 = pool.payload_idx[idx].to_u64()
+    if ei >= pool.exp_filter.len() {
+        return false
+    }
+    pool.exp_filter[ei] = move filter
+    true
+}
+
+/// Sets the destination stock cap used by an Exporter when `upgrades.regulator` is `true`.
+pub fn RsNodePool.set_exporter_regulator(
+    mut pool: RsNodePool,
+    node_id: u32,
+    target_amount: i64,
+) -> bool {
+    let idx: u64 = node_id.to_u64()
+    if idx >= pool.alive.len() || !pool.alive[idx] || pool.kinds[idx] != RsNodeKind.Exporter {
+        return false
+    }
+    let ei: u64 = pool.payload_idx[idx].to_u64()
+    if ei >= pool.exp_regulator_target.len() {
+        return false
+    }
+    pool.exp_regulator_target[ei] = if target_amount < 0i64 { 0i64 } else { target_amount }
+    true
+}
+
+/// Configures one stock-keeping export slot (`0..9`) on an Interface node.
+pub fn RsNodePool.set_interface_export_slot(
+    mut pool: RsNodePool,
+    node_id: u32,
+    slot: u64,
+    stack: Option<resource.ResourceStack>,
+) -> bool {
+    let idx: u64 = node_id.to_u64()
+    if idx >= pool.alive.len() || !pool.alive[idx] || pool.kinds[idx] != RsNodeKind.Interface {
+        return false
+    }
+    if slot >= RS_INTERFACE_SLOTS {
+        return false
+    }
+    let ifi: u64 = pool.payload_idx[idx].to_u64()
+    if ifi >= pool.iface_export_cfg.len() {
+        return false
+    }
+    let arr: [Option<resource.ResourceStack>; 9] = pool.iface_export_cfg[ifi]
+    arr[slot] = stack
+    pool.iface_export_cfg[ifi] = arr
+    true
+}
+
+/// Computes the exact FE-per-tick usage of a single node (including loaded disks/patterns and upgrades).
+/// Performs zero heap allocation.
+pub fn RsNodePool.node_energy(pool: RsNodePool, node_id: u32) -> i64 {
+    let idx: u64 = node_id.to_u64()
+    if idx >= pool.alive.len() || !pool.alive[idx] {
+        return 0i64
+    }
+    let kind: RsNodeKind = pool.kinds[idx]
+    let pidx: u64 = pool.payload_idx[idx].to_u64()
+    let load: u32 = match kind {
+        .DiskDrive => {
+            if pidx < pool.drive_slots.len() {
+                count_drive_disks(pool.drive_slots[pidx])
+            } else {
+                0u32
+            }
+        },
+        .Crafter => {
+            if pidx < pool.crafter_patterns.len() {
+                count_crafter_patterns(pool.crafter_patterns[pidx])
+            } else {
+                0u32
+            }
+        },
+        _ => 0u32,
+    }
+    node_energy_usage_with_load(kind, pool.upgrades[idx], load)
+}
+
+/// Sums the FE-per-tick demand across all alive, redstone-enabled nodes in `pool` (saturating).
+/// Performs zero heap allocation.
+pub fn RsNodePool.total_energy_demand(pool: RsNodePool) -> i64 {
+    let total: i64 = 0i64
+    let n: u64 = pool.kinds.len()
+    let i: u64 = 0u64
+    while i < n {
+        if pool.alive[i] && redstone_mode_allows(pool.redstone_mode[i], pool.redstone_powered[i]) {
+            total = resource.sat_add_i64(total, RsNodePool.node_energy(pool, i.to_u32()))
+        }
+        i += 1u64
+    }
+    total
+}
+
+/// Recomputes and caches both `drive_led_mask` (`u16`) and `drive_led_mask_ext` (`u32`) for all
+/// alive Disk Drives in `pool`. Performs zero heap allocation.
+pub fn RsNodePool.update_all_drive_leds(
+    mut pool: RsNodePool,
+    net: storage.StorageNetwork,
+    network_online: bool,
+) {
+    let n: u64 = pool.drive_node.len()
+    let di: u64 = 0u64
+    while di < n {
+        let nid: u32 = pool.drive_node[di]
+        let on: bool = network_online && RsNodePool.node_is_enabled(pool, nid)
+        let slots: [Option<u32>; 8] = pool.drive_slots[di]
+        pool.drive_led_mask[di] = disk_drive_led_mask(slots, net, on)
+        pool.drive_led_mask_ext[di] = disk_drive_led_mask_ext(slots, net, on)
+        di += 1u64
+    }
+}
+
+/// Returns `true` if Crafter sidecar index `ci` currently holds `recipe_id` in any of its 9 slots.
+pub fn RsNodePool.crafter_has_recipe(pool: RsNodePool, ci: u64, recipe_id: u32) -> bool {
+    if ci >= pool.crafter_patterns.len() {
+        return false
+    }
+    let arr: [Option<u32>; 9] = pool.crafter_patterns[ci]
+    let i: u64 = 0u64
+    while i < RS_CRAFTER_SLOTS {
+        if arr[i] is .Some(rid) {
+            if rid == recipe_id {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}

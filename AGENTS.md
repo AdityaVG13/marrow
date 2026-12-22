@@ -25,6 +25,15 @@ A task is **not done** until all applicable items below pass against the real co
   - `marrow/host` and JVM-side FFM/comparator tests (`NativeE2eTest.java`, `JavaBlockEntityBench.java`) that must execute inside Minecraft's JVM.
   - `marrow/sys/c/*.c` thin C11 OS/OpenGL/JNI shim (shrink as Blood gains native equivalents; log gaps in `docs/ledgers/BLOOD_FEEDBACK.md`).
 
+## In-Game UI Must Feel Native to Minecraft (No Web Components)
+- **True to Minecraft's art form:** Reserve sleek web styling (`oc-2` rounded cards, smooth CSS curves, hairline dividers) for `marrowmc.com`, **never** inside Minecraft! In-game UI (mods, HUDs, drawers, machines, terminals) must look like authentic Minecraft / AE2 / Ender IO / Mekanism / Jade UI:
+  - **Integer pixel grid (`GL_NEAREST`, snapped to `gui_scale`):** Zero smooth anti-aliased SDF `border-radius` curves, zero sub-pixel blurry borders, zero iOS pill toggle switches.
+  - **Tactile pixel-art 9-slice bevels:** Sharp `1px` outer black/near-black outline with stepped 1-pixel notched corners, crisp `1–2px` top-left light bevel and bottom-right dark bevel (classic `#C6C6C6` light stone AND cohesive dark-slate `#2B2D32` / `#1E2024` — subtle pixel grain/depth, never flat `#161616` CSS plastic).
+  - **Recessed inset wells for lists, search & slots:** Put scrollable lists inside **one** recessed stone/slate well (`#373737` top-left / `#FFFFFF` bottom-right, or dark equivalents) with borderless flat rows and a sharp rectangular highlight + chunky pixel scrollbar — never a stack of 14 rounded bordered button cards.
+  - **Physical Minecraft controls:** Chunky beveled buttons (textured/dithered with depressed hover/active border), blocky toggle checkboxes or sharp `[ON]`/`[OFF]` beveled buttons (no iOS sliders), notched Minecraft sliders, and physically fused beveled tabs (no floating CSS red underlines).
+  - **Bold chunky proportional pixel font with hard 1px drop shadow:** Narrow `i`/`l`, sturdy `2px` stems matching Minecraft's `Mojangles` rhythm, hard 1px pixel-offset shadow on dark backgrounds, crisp flat dark ink on light stone panels.
+  - **Sharp HUD overlays:** Jade/F3/Sodium-style flat sharp-cornered translucent plates (`rgba(16, 10, 18, 0.85)` or `rgba(0, 0, 0, 0.58)`) with a crisp 1px pixel border — never rounded pill capsules.
+
 ## Standalone Ecosystem Only (Zero Fallbacks)
 - **No legacy screenshots/videos at release (`BLK-010`):** Every screenshot, video, demo, comparison, and benchmark shipped publicly on `marrowmc.com` or `README.md` must be captured directly from **standalone Marrow running on unmodified vanilla Minecraft**. Label any temporary pre-Marrow prototype captures explicitly as placeholders and never ship a release until all of them are replaced.
 - **No other mod loaders:** Marrow is a **100% standalone** mod loader that attaches directly to unmodified vanilla Minecraft. Never add compatibility layers, fallbacks, or hooks for Forge, NeoForge, Fabric, Quilt, Sodium, Iris, Mixin, ASM, or LWJGL3ify inside Marrow packages or `marrow/host`. (Only reference other loaders as apples-to-apples benchmark comparison baselines.)

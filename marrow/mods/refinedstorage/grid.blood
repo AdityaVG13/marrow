@@ -1,0 +1,726 @@
+namespace refinedstorage
+
+// Delta-synced 100k-stack GridView state, Crafting Grid shift-fill & mass-conserving crafting,
+// and Pattern Grid recipe encoder (reusing `storage` trigram search/sort and `craft` recipes).
+
+/// Default number of visible cells per Grid viewport page (9 columns x 8 rows).
+pub const RS_GRID_DEFAULT_PAGE_SIZE: u32 = 72u32
+
+/// Resource-domain filter applied on top of `GridView.query`.
+@derive(Copy, Eq)
+pub enum GridViewMode {
+    /// Display all resource domains (items, fluids, chemicals, etc.).
+    All,
+    /// Display only `resource.ResourceKind.Item` entries.
+    Items,
+    /// Display only `resource.ResourceKind.Fluid` entries.
+    Fluids,
+}
+
+/// Pattern encoding category for the Pattern Grid.
+@derive(Copy, Eq)
+pub enum PatternMode {
+    /// Internal crafting-table pattern (`craft.RecipeKind.Shaped`).
+    Crafting,
+    /// Asynchronous external machine processing pattern (`craft.RecipeKind.Processing`).
+    Processing,
+}
+
+/// Client-side delta-synced Grid table backed by `storage`'s `sim.TrigramIndex` query engine.
+pub struct GridView {
+    /// Active search query string (supports `@mod`, `#tag`, `$tooltip`, `-negate`, `|` OR).
+    pub query: str
+    /// Active primary sort key.
+    pub sort_key: storage.SortKey
+    /// Active sort direction.
+    pub sort_dir: storage.SortDir
+    /// Active resource-domain view filter (`All`, `Items`, or `Fluids`).
+    pub view_mode: GridViewMode
+    /// Backing catalog of known entries updated incrementally by `apply_deltas`.
+    pub entries: Vec<storage.GridEntry>
+    /// Filtered and sorted dense row indices into `entries`.
+    pub visible_rows: Vec<u32>
+    /// Precomputed trigram index over `entries[i].name`.
+    pub name_index: sim.TrigramIndex
+    /// Number of rows rendered per page.
+    pub page_size: u32
+    priv index_dirty: bool
+    priv key_to_row: Map<u64, u32>
+}
+
+/// Creates an empty `GridView` sorted by `Count` descending with `GridViewMode.All`.
+pub fn GridView.new() -> GridView {
+    let empty_names: [str; 1] = [""]
+    GridView {
+        query: ""
+        sort_key: storage.SortKey.Count
+        sort_dir: storage.SortDir.Desc
+        view_mode: GridViewMode.All
+        entries: Vec.new<storage.GridEntry>()
+        visible_rows: Vec.new<u32>()
+        name_index: sim.TrigramIndex.build(empty_names[0u64..0u64])
+        page_size: RS_GRID_DEFAULT_PAGE_SIZE
+        index_dirty: false
+        key_to_row: Map.new<u64, u32>()
+    }
+}
+
+/// Updates the search query string (call `search_and_sort` to refresh `visible_rows`).
+pub fn GridView.set_query(mut view: GridView, query: str) {
+    view.query = query.clone()
+}
+
+/// Updates the sort key and direction (call `search_and_sort` to refresh `visible_rows`).
+pub fn GridView.set_sort(mut view: GridView, sort_key: storage.SortKey, sort_dir: storage.SortDir) {
+    view.sort_key = sort_key
+    view.sort_dir = sort_dir
+}
+
+/// Updates the domain view filter (call `search_and_sort` to refresh `visible_rows`).
+pub fn GridView.set_view_mode(mut view: GridView, mode: GridViewMode) {
+    view.view_mode = mode
+}
+
+/// Inserts or replaces a catalog entry (preserving its metadata for `@mod`/`#tag`/`$tooltip`).
+/// Returns the row index inside `view.entries`.
+pub fn GridView.upsert_entry(mut view: GridView, move entry: storage.GridEntry) -> u32 {
+    let kb: u64 = entry.key_bits
+    let existing: Option<u32> = view.key_to_row.get_cloned(kb)
+    match existing {
+        .Some(r) => {
+            view.entries[r.to_u64()] = move entry
+            view.index_dirty = true
+            r
+        },
+        .None => {
+            let r: u32 = view.entries.len().to_u32()
+            view.entries.push(move entry)
+            view.key_to_row.insert(kb, r)
+            view.index_dirty = true
+            r
+        },
+    }
+}
+
+/// Applies incremental `(key_bits, new_total)` deltas from `StorageNetwork.drain_page_deltas`.
+///
+/// Updates existing rows in `O(1)` without invalidating `name_index`, and lazily creates
+/// placeholder entries when a previously unseen key arrives with `new_total > 0`.
+/// Returns the number of delta records applied.
+pub fn GridView.apply_deltas(
+    mut view: GridView,
+    deltas: [(u64, i64)],
+    tick: u64,
+) -> u32 {
+    let applied: u32 = 0u32
+    let i: u64 = 0u64
+    while i < deltas.len() {
+        let kb: u64 = deltas[i].0
+        let raw_total: i64 = deltas[i].1
+        let clamped: i64 = if raw_total < 0i64 { 0i64 } else { raw_total }
+        let existing: Option<u32> = view.key_to_row.get_cloned(kb)
+        match existing {
+            .Some(row) => {
+                let ru: u64 = row.to_u64()
+                view.entries[ru].count = clamped
+                view.entries[ru].recent_tick = tick
+                applied += 1u32
+            },
+            .None => {
+                if clamped > 0i64 {
+                    let rk: resource.ResourceKey = resource.key_from_bits(kb)
+                    let id: u32 = resource.key_id(rk)
+                    let row: u32 = view.entries.len().to_u32()
+                    view.entries.push(storage.GridEntry {
+                        key_bits: kb
+                        id: id
+                        count: clamped
+                        recent_tick: tick
+                        name: "item_${id}"
+                        mod_id: ""
+                        tags: Vec.new<str>()
+                        tooltip: ""
+                    })
+                    view.key_to_row.insert(kb, row)
+                    view.index_dirty = true
+                    applied += 1u32
+                }
+            },
+        }
+        i += 1u64
+    }
+    applied
+}
+
+priv fn mode_accepts_key(mode: GridViewMode, key_bits: u64) -> bool {
+    let rk: resource.ResourceKey = resource.key_from_bits(key_bits)
+    match mode {
+        .All => true,
+        .Items => resource.key_kind(rk) is .Some(resource.ResourceKind.Item),
+        .Fluids => resource.key_kind(rk) is .Some(resource.ResourceKind.Fluid),
+    }
+}
+
+/// Rebuilds `name_index` if dirty, parses `query`, delegates filtering/sorting to
+/// `storage.sort_and_filter_into`, and compacts `visible_rows` to exclude zero-count entries
+/// and entries outside `view_mode`.
+pub fn GridView.search_and_sort(mut view: GridView) {
+    if view.index_dirty {
+        view.name_index = storage.build_name_index(view.entries.view_of())
+        view.index_dirty = false
+    }
+    let parsed: storage.GridQuery = storage.parse_query(view.query)
+    storage.sort_and_filter_into(
+        view.entries.view_of(),
+        view.name_index,
+        parsed,
+        view.sort_key,
+        view.sort_dir,
+        mut view.visible_rows,
+    )
+    let w: u64 = 0u64
+    let r: u64 = 0u64
+    while r < view.visible_rows.len() {
+        let row: u32 = view.visible_rows[r]
+        let ru: u64 = row.to_u64()
+        if view.entries[ru].count > 0i64
+            && mode_accepts_key(view.view_mode, view.entries[ru].key_bits)
+        {
+            view.visible_rows[w] = row
+            w += 1u64
+        }
+        r += 1u64
+    }
+    while view.visible_rows.len() > w {
+        let _: u32 = try { view.visible_rows.pop()? } catch { std.NotFound { .. } => 0u32 }
+    }
+}
+
+/// Returns the total number of pages for the current `visible_rows` and `page_size`.
+pub fn GridView.total_pages(view: GridView) -> u32 {
+    storage.page_count(view.visible_rows.len(), view.page_size)
+}
+
+/// Returns the slice of row indices belonging to zero-based `page`.
+pub fn GridView.page(view: GridView, page: u32) -> Vec<u32> {
+    storage.paginate_indices(view.visible_rows.view_of(), page, view.page_size)
+}
+
+// ---------------------------------------------------------------------------
+// Crafting Grid Shift-Fill & Mass-Conserving Crafting
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv struct PullRecord {
+    /// Original slot index (used when rolling back a cleared matrix).
+    pub slot: u64
+    /// Concrete resource key moved.
+    pub key: resource.ResourceKey
+    /// Units moved from/to `StorageNetwork`.
+    pub from_storage: i64
+    /// Units moved from/to `player_inv`.
+    pub from_player: i64
+}
+
+priv fn count_bag(bag: [(u64, i64)], key_bits: u64) -> i64 {
+    let i: u64 = 0u64
+    while i < bag.len() {
+        if bag[i].0 == key_bits {
+            return bag[i].1
+        }
+        i += 1u64
+    }
+    0i64
+}
+
+priv fn add_bag_grid(mut bag: Vec<(u64, i64)>, key_bits: u64, amount: i64) {
+    if amount <= 0i64 {
+        return
+    }
+    let i: u64 = 0u64
+    while i < bag.len() {
+        if bag[i].0 == key_bits {
+            bag[i] = (key_bits, resource.sat_add_i64(bag[i].1, amount))
+            return
+        }
+        i += 1u64
+    }
+    bag.push((key_bits, amount))
+}
+
+priv fn find_key_for_ingredient(
+    mut net: storage.StorageNetwork,
+    tags: craft.TagStore,
+    player_inv: resource.Inventory,
+    ing: craft.Ingredient,
+    claimed: [(u64, i64)],
+) -> Option<resource.ResourceKey> {
+    if ing.count <= 0i64 {
+        return .None
+    }
+    if !ing.is_tag {
+        let rk: resource.ResourceKey = resource.key_from_bits(ing.key_or_tag)
+        if !resource.key_is_valid(rk) {
+            return .None
+        }
+        let s_avail: i64 = storage.StorageNetwork.extract(mut net, rk, resource.I64_MAX, ing.match_meta, true)
+        let p_avail: i64 = resource.Inventory.count_of(player_inv, rk, ing.match_meta)
+        let total: i64 = resource.sat_add_i64(s_avail, p_avail)
+        let used: i64 = if ing.reusable { 0i64 } else { count_bag(claimed, rk.bits) }
+        if total - used >= ing.count {
+            return .Some(rk)
+        }
+        return .None
+    }
+
+    let (lo, hi): (u32, u32) = craft.TagStore.members_range(tags, ing.key_or_tag)
+    let mi: u32 = lo
+    while mi < hi {
+        let mk: u64 = craft.TagStore.member_at(tags, mi)
+        let rk: resource.ResourceKey = resource.key_from_bits(mk)
+        if resource.key_is_valid(rk) {
+            let s_avail: i64 = storage.StorageNetwork.extract(mut net, rk, resource.I64_MAX, ing.match_meta, true)
+            let p_avail: i64 = resource.Inventory.count_of(player_inv, rk, ing.match_meta)
+            let total: i64 = resource.sat_add_i64(s_avail, p_avail)
+            let used: i64 = if ing.reusable { 0i64 } else { count_bag(claimed, mk) }
+            if total - used >= ing.count {
+                return .Some(rk)
+            }
+        }
+        mi += 1u32
+    }
+    .None
+}
+
+priv fn clone_inventory(inv: resource.Inventory) -> resource.Inventory {
+    let n: u64 = resource.Inventory.slot_count(inv)
+    let out: resource.Inventory = resource.Inventory.new(n, inv.default_limit)
+    let i: u64 = 0u64
+    while i < n {
+        resource.Inventory.set_slot_limit(mut out, i, resource.Inventory.get_slot_limit(inv, i))
+        let st: resource.ResourceStack = resource.Inventory.get(inv, i)
+        if !resource.stack_is_empty(st) {
+            resource.Inventory.set(mut out, i, st)
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn rollback_pulls(
+    mut world: RsWorld,
+    mut player_inv: resource.Inventory,
+    pulled: [PullRecord],
+) {
+    let i: u64 = pulled.len()
+    while i > 0u64 {
+        i -= 1u64
+        let rec: PullRecord = pulled[i]
+        if rec.from_storage > 0i64 {
+            let put_s: i64 = storage.StorageNetwork.insert(
+                mut world.storage,
+                rec.key,
+                rec.from_storage,
+                false,
+            )
+            if put_s < rec.from_storage {
+                let put_p: i64 = resource.Inventory.insert(
+                    mut player_inv,
+                    rec.key,
+                    rec.from_storage - put_s,
+                    false,
+                )
+                if put_p < rec.from_storage - put_s {
+                    add_bag_grid(
+                        mut world.overflow_items,
+                        rec.key.bits,
+                        rec.from_storage - put_s - put_p,
+                    )
+                }
+            }
+        }
+        if rec.from_player > 0i64 {
+            let put_p: i64 = resource.Inventory.insert(
+                mut player_inv,
+                rec.key,
+                rec.from_player,
+                false,
+            )
+            if put_p < rec.from_player {
+                let put_s: i64 = storage.StorageNetwork.insert(
+                    mut world.storage,
+                    rec.key,
+                    rec.from_player - put_p,
+                    false,
+                )
+                if put_s < rec.from_player - put_p {
+                    add_bag_grid(
+                        mut world.overflow_items,
+                        rec.key.bits,
+                        rec.from_player - put_p - put_s,
+                    )
+                }
+            }
+        }
+    }
+}
+
+priv fn rollback_cleared_matrix(
+    mut world: RsWorld,
+    mut craft_matrix: [resource.ResourceStack],
+    mut player_inv: resource.Inventory,
+    cleared: [PullRecord],
+) {
+    let i: u64 = cleared.len()
+    while i > 0u64 {
+        i -= 1u64
+        let rec: PullRecord = cleared[i]
+        let got_s: i64 = if rec.from_storage > 0i64 {
+            storage.StorageNetwork.extract(mut world.storage, rec.key, rec.from_storage, true, false)
+        } else {
+            0i64
+        }
+        let got_p: i64 = if rec.from_player > 0i64 {
+            resource.Inventory.extract(mut player_inv, rec.key, rec.from_player, true, false)
+        } else {
+            0i64
+        }
+        let total: i64 = got_s + got_p
+        if total > 0i64 {
+            craft_matrix[rec.slot] = resource.stack_new(rec.key, total)
+        }
+    }
+}
+
+/// Clears any existing items in the 3x3 `craft_matrix` back into `world.storage` (overflow to
+/// `player_inv`) and fills slots `0..recipe.in_len` with ingredients for one craft of `recipe`,
+/// drawing from `world.storage` first and `player_inv` second.
+///
+/// Atomic: on failure (offline network, full storage when clearing, or missing ingredient),
+/// rolls back completely and returns `false` with zero lost or duplicated items.
+pub fn try_fill_crafting_grid(
+    mut world: RsWorld,
+    recipe: craft.RecipeDef,
+    mut craft_matrix: [resource.ResourceStack],
+    mut player_inv: resource.Inventory,
+) -> bool {
+    if !world.network_active || craft_matrix.len() < RS_CRAFTING_MATRIX_SLOTS {
+        return false
+    }
+    let in_len: u64 = recipe.in_len.to_u64()
+    if in_len == 0u64 || in_len > RS_CRAFTING_MATRIX_SLOTS {
+        return false
+    }
+    let in_off: u64 = recipe.in_off.to_u64()
+    if in_off + in_len > world.recipes.ingredients.len() {
+        return false
+    }
+
+    // Phase 1: return existing matrix stacks to storage (then player_inv), recording moves for rollback.
+    let cleared: Vec<PullRecord> = Vec.with_capacity<PullRecord>(RS_CRAFTING_MATRIX_SLOTS)
+    let s: u64 = 0u64
+    while s < RS_CRAFTING_MATRIX_SLOTS {
+        let st: resource.ResourceStack = craft_matrix[s]
+        if !resource.stack_is_empty(st) {
+            let to_s: i64 = storage.StorageNetwork.insert(mut world.storage, st.key, st.amount, false)
+            let rem: i64 = st.amount - to_s
+            let to_p: i64 = if rem > 0i64 {
+                resource.Inventory.insert(mut player_inv, st.key, rem, false)
+            } else {
+                0i64
+            }
+            if to_s + to_p < st.amount {
+                if to_s > 0i64 {
+                    let _: i64 = storage.StorageNetwork.extract(mut world.storage, st.key, to_s, true, false)
+                }
+                if to_p > 0i64 {
+                    let _: i64 = resource.Inventory.extract(mut player_inv, st.key, to_p, true, false)
+                }
+                craft_matrix[s] = st
+                rollback_cleared_matrix(mut world, mut craft_matrix, mut player_inv, cleared.view_of())
+                return false
+            }
+            cleared.push(PullRecord {
+                slot: s
+                key: st.key
+                from_storage: to_s
+                from_player: to_p
+            })
+            craft_matrix[s] = resource.stack_empty()
+        }
+        s += 1u64
+    }
+
+    // Phase 2: resolve and pull each recipe ingredient from storage first, then player_inv.
+    let pulled: Vec<PullRecord> = Vec.with_capacity<PullRecord>(in_len)
+    let empty_claimed: [(u64, i64); 1] = [(0u64, 0i64)]
+    let i: u64 = 0u64
+    while i < in_len {
+        let ing: craft.Ingredient = world.recipes.ingredients[in_off + i]
+        let .Some(rk) = find_key_for_ingredient(
+            mut world.storage,
+            world.tags,
+            player_inv,
+            ing,
+            empty_claimed[0u64..0u64],
+        ) else {
+            let k: u64 = 0u64
+            while k < i {
+                craft_matrix[k] = resource.stack_empty()
+                k += 1u64
+            }
+            rollback_pulls(mut world, mut player_inv, pulled.view_of())
+            rollback_cleared_matrix(mut world, mut craft_matrix, mut player_inv, cleared.view_of())
+            return false
+        }
+        let need: i64 = ing.count
+        let got_s: i64 = storage.StorageNetwork.extract(mut world.storage, rk, need, ing.match_meta, false)
+        let rem: i64 = need - got_s
+        let got_p: i64 = if rem > 0i64 {
+            resource.Inventory.extract(mut player_inv, rk, rem, ing.match_meta, false)
+        } else {
+            0i64
+        }
+        if got_s + got_p < need {
+            if got_s > 0i64 {
+                let _: i64 = storage.StorageNetwork.insert(mut world.storage, rk, got_s, false)
+            }
+            if got_p > 0i64 {
+                let _: i64 = resource.Inventory.insert(mut player_inv, rk, got_p, false)
+            }
+            let k: u64 = 0u64
+            while k < i {
+                craft_matrix[k] = resource.stack_empty()
+                k += 1u64
+            }
+            rollback_pulls(mut world, mut player_inv, pulled.view_of())
+            rollback_cleared_matrix(mut world, mut craft_matrix, mut player_inv, cleared.view_of())
+            return false
+        }
+        pulled.push(PullRecord {
+            slot: i
+            key: rk
+            from_storage: got_s
+            from_player: got_p
+        })
+        craft_matrix[i] = resource.stack_new(rk, need)
+        i += 1u64
+    }
+
+    RsNodePool.update_all_drive_leds(mut world.nodes, world.storage, world.network_active)
+    true
+}
+
+/// Executes up to `max_crafts` (e.g. `1` or shift-click `64`) crafts of `recipe` directly from
+/// `world.storage` (falling back to `player_inv`), placing guaranteed outputs into `player_inv`.
+///
+/// Enforces exact mass conservation: reusable catalysts are verified without consumption, and a
+/// craft only executes when all non-reusable inputs exist and all guaranteed outputs fit in
+/// `player_inv`. Returns the number of completed crafts (`0..=max_crafts`).
+pub fn craft_from_grid(
+    mut world: RsWorld,
+    recipe: craft.RecipeDef,
+    mut player_inv: resource.Inventory,
+    max_crafts: u32,
+) -> u32 {
+    if !world.network_active || max_crafts == 0u32 {
+        return 0u32
+    }
+    let in_off: u64 = recipe.in_off.to_u64()
+    let in_len: u64 = recipe.in_len.to_u64()
+    let out_off: u64 = recipe.out_off.to_u64()
+    let out_len: u64 = recipe.out_len.to_u64()
+    if in_len == 0u64 || out_len == 0u64 {
+        return 0u32
+    }
+    if in_off + in_len > world.recipes.ingredients.len()
+        || out_off + out_len > world.recipes.outputs.len()
+    {
+        return 0u32
+    }
+
+    let crafted: u32 = 0u32
+    while crafted < max_crafts {
+        // 1. Resolve all ingredients and verify combined non-reusable availability.
+        let claimed: Vec<(u64, i64)> = Vec.with_capacity<(u64, i64)>(in_len)
+        let resolved: Vec<(resource.ResourceKey, i64, bool)> = Vec.with_capacity<(resource.ResourceKey, i64, bool)>(in_len)
+        let ok: bool = true
+        let i: u64 = 0u64
+        while i < in_len {
+            let ing: craft.Ingredient = world.recipes.ingredients[in_off + i]
+            let picked: Option<resource.ResourceKey> = find_key_for_ingredient(
+                mut world.storage,
+                world.tags,
+                player_inv,
+                ing,
+                claimed.view_of(),
+            )
+            match picked {
+                .Some(rk) => {
+                    if !ing.reusable {
+                        add_bag_grid(mut claimed, rk.bits, ing.count)
+                        resolved.push((rk, ing.count, ing.match_meta))
+                    }
+                },
+                .None => {
+                    ok = false
+                    break
+                },
+            }
+            i += 1u64
+        }
+        if !ok {
+            break
+        }
+
+        // 2. Verify all guaranteed outputs fit in `player_inv` (after planned player-inv consumption).
+        let sim_inv: resource.Inventory = clone_inventory(player_inv)
+        let sim_storage_used: Vec<(u64, i64)> = Vec.with_capacity<(u64, i64)>(resolved.len())
+        let ri: u64 = 0u64
+        while ri < resolved.len() {
+            let (rk, amt, mm): (resource.ResourceKey, i64, bool) = resolved[ri]
+            let s_total: i64 = storage.StorageNetwork.extract(mut world.storage, rk, resource.I64_MAX, mm, true)
+            let already_s: i64 = count_bag(sim_storage_used.view_of(), rk.bits)
+            let s_rem: i64 = if s_total > already_s { s_total - already_s } else { 0i64 }
+            let take_s: i64 = if s_rem < amt { s_rem } else { amt }
+            if take_s > 0i64 {
+                add_bag_grid(mut sim_storage_used, rk.bits, take_s)
+            }
+            if take_s < amt {
+                let _: i64 = resource.Inventory.extract(mut sim_inv, rk, amt - take_s, mm, false)
+            }
+            ri += 1u64
+        }
+        let oi: u64 = 0u64
+        let fits: bool = true
+        while oi < out_len {
+            let o: craft.Output = world.recipes.outputs[out_off + oi]
+            if o.chance_bps == craft.CHANCE_FULL_BPS && o.count > 0i64 {
+                let ork: resource.ResourceKey = resource.key_from_bits(o.key)
+                let put: i64 = resource.Inventory.insert(mut sim_inv, ork, o.count, false)
+                if put < o.count {
+                    fits = false
+                    break
+                }
+            }
+            oi += 1u64
+        }
+        if !fits {
+            break
+        }
+
+        // 3. Consume non-reusable inputs atomically (storage first, then player_inv).
+        let pulled: Vec<PullRecord> = Vec.with_capacity<PullRecord>(resolved.len())
+        let pull_ok: bool = true
+        ri = 0u64
+        while ri < resolved.len() {
+            let (rk, amt, mm): (resource.ResourceKey, i64, bool) = resolved[ri]
+            let got_s: i64 = storage.StorageNetwork.extract(mut world.storage, rk, amt, mm, false)
+            let rem: i64 = amt - got_s
+            let got_p: i64 = if rem > 0i64 {
+                resource.Inventory.extract(mut player_inv, rk, rem, mm, false)
+            } else {
+                0i64
+            }
+            pulled.push(PullRecord { slot: 0u64, key: rk, from_storage: got_s, from_player: got_p })
+            if got_s + got_p < amt {
+                pull_ok = false
+                break
+            }
+            ri += 1u64
+        }
+        if !pull_ok {
+            rollback_pulls(mut world, mut player_inv, pulled.view_of())
+            break
+        }
+
+        // 4. Emit guaranteed outputs into `player_inv` (any unexpected overflow goes to storage/overflow).
+        oi = 0u64
+        while oi < out_len {
+            let o: craft.Output = world.recipes.outputs[out_off + oi]
+            if o.chance_bps == craft.CHANCE_FULL_BPS && o.count > 0i64 {
+                let ork: resource.ResourceKey = resource.key_from_bits(o.key)
+                let put: i64 = resource.Inventory.insert(mut player_inv, ork, o.count, false)
+                let rem: i64 = o.count - put
+                if rem > 0i64 {
+                    let put_s: i64 = storage.StorageNetwork.insert(mut world.storage, ork, rem, false)
+                    if put_s < rem {
+                        add_bag_grid(mut world.overflow_items, ork.bits, rem - put_s)
+                    }
+                }
+            }
+            oi += 1u64
+        }
+        crafted += 1u32
+    }
+
+    if crafted > 0u32 {
+        RsNodePool.update_all_drive_leds(mut world.nodes, world.storage, world.network_active)
+    }
+    crafted
+}
+
+// ---------------------------------------------------------------------------
+// Pattern Grid Encoder
+// ---------------------------------------------------------------------------
+
+/// Encodes a crafting or processing pattern into `world.recipes` and rebuilds its lookup index.
+///
+/// Rejects `recipe_id == 0`, empty `inputs` or `outputs`, or duplicate `recipe_id`, returning
+/// `.None`. Returns `.Some(recipe_index)` on success.
+pub fn encode_pattern(
+    mut world: RsWorld,
+    recipe_id: u32,
+    mode: PatternMode,
+    inputs: [craft.Ingredient],
+    outputs: [craft.Output],
+    name: str,
+) -> Option<u32> {
+    if recipe_id == 0u32 || inputs.len() == 0u64 || outputs.len() == 0u64 {
+        return .None
+    }
+    if craft.RecipeIndex.find_by_id(world.recipes, recipe_id).is_some() {
+        return .None
+    }
+    let kind: craft.RecipeKind = match mode {
+        .Crafting => craft.RecipeKind.Shaped,
+        .Processing => craft.RecipeKind.Processing,
+    }
+    let ridx: u32 = craft.RecipeIndex.add_simple(
+        mut world.recipes,
+        recipe_id,
+        kind,
+        inputs,
+        outputs,
+        name,
+    )
+    craft.RecipeIndex.build(mut world.recipes)
+    .Some(ridx)
+}
+
+/// Encodes a pattern into `world.recipes` and immediately installs its `recipe_id` into
+/// `crafter_node_id`'s `slot` (`0..9`). Returns `false` on invalid inputs, duplicate recipe ID,
+/// or invalid Crafter node/slot.
+pub fn encode_pattern_to_crafter(
+    mut world: RsWorld,
+    crafter_node_id: u32,
+    slot: u64,
+    recipe_id: u32,
+    mode: PatternMode,
+    inputs: [craft.Ingredient],
+    outputs: [craft.Output],
+    name: str,
+) -> bool {
+    let idx: u64 = crafter_node_id.to_u64()
+    if idx >= world.nodes.alive.len()
+        || !world.nodes.alive[idx]
+        || world.nodes.kinds[idx] != RsNodeKind.Crafter
+        || slot >= RS_CRAFTER_SLOTS
+    {
+        return false
+    }
+    if encode_pattern(mut world, recipe_id, mode, inputs, outputs, name).is_none() {
+        return false
+    }
+    RsNodePool.set_crafter_pattern(mut world.nodes, crafter_node_id, slot, .Some(recipe_id))
+}
