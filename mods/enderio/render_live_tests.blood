@@ -838,6 +838,7 @@ priv struct ErwGpuCounts {
     priv draw_calls: u32
     priv total_vert_bytes: u64
     priv total_indices: u64
+    priv set_tex_calls: u32
 }
 
 priv fn erw_t_counts_new(deny: bool) -> ErwGpuCounts {
@@ -852,6 +853,7 @@ priv fn erw_t_counts_new(deny: bool) -> ErwGpuCounts {
         draw_calls: 0u32,
         total_vert_bytes: 0u64,
         total_indices: 0u64,
+        set_tex_calls: 0u32,
     }
 }
 
@@ -907,6 +909,15 @@ priv layer ErwCountingGpu(c: std.sync.Shared<std.sync.Mutex<ErwGpuCounts>>): mar
         }
         std.sync.Shared.with_mutex<ErwGpuCounts, bool>(c, |mut st: ErwGpuCounts| -> bool {
             st.unregister_calls += 1u32
+            true
+        })
+    }
+    fn mesh_set_texture(mesh_id: u32, _tex_id: u32) -> bool {
+        if mesh_id == 0u32 {
+            return false
+        }
+        std.sync.Shared.with_mutex<ErwGpuCounts, bool>(c, |mut st: ErwGpuCounts| -> bool {
+            st.set_tex_calls += 1u32
             true
         })
     }
@@ -1297,5 +1308,436 @@ test "erw_sync_render_atlas_from_assets_load_noop_reload_and_corrupt" {
         assert atlas.conduits.conduits.energy[0u64].u0 == 0.5f32 && atlas.conduits.conduits.energy[0u64].u1 == 0.75f32
         assert atlas.mmdl.len() == 2u64 && atlas.mmdl[0u64] == 0xABu8 && atlas.mmdl[1u64] == 0xCDu8
         assert cache.bundles[0u64].state_sig == 0u64
+    }
+}
+
+priv fn erw_t_remove_sim_asset(
+    sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    path: str,
+) {
+    let h: u64 = marrow.channel_hash(path)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let _: Option<Vec<u8>> = s.assets.remove(h)
+    })
+}
+
+
+test "erw_manifest_rejects_non_array_sections_and_preserves_good_atlas" {
+    let fb: mesh.SpriteUv = mesh.SpriteUv.full()
+    assert EioRenderAtlas.from_manifest_json("{\"pages\":{}}", fb).is_none()
+    assert EioRenderAtlas.from_manifest_json("{\"pages\":null}", fb).is_none()
+    assert EioRenderAtlas.from_manifest_json("{\"pages\":\"bad\"}", fb).is_none()
+    assert EioRenderAtlas.from_manifest_json("{\"sprites\":{}}", fb).is_none()
+    assert EioRenderAtlas.from_manifest_json("{\"sprites\":null}", fb).is_none()
+    assert EioRenderAtlas.from_manifest_json("{\"sprites\":42}", fb).is_none()
+    assert EioRenderAtlas.from_manifest_json("{\"standalone\":{}}", fb).is_none()
+    assert EioRenderAtlas.from_manifest_json("{\"standalone\":null}", fb).is_none()
+    assert EioRenderAtlas.from_manifest_json("{\"standalone\":true}", fb).is_none()
+    assert EioRenderAtlas.from_manifest_json("{\"asset\":123}", fb).is_none()
+    assert EioRenderAtlas.from_manifest_json("{\"asset\":null}", fb).is_none()
+    assert EioRenderAtlas.from_manifest_json("{\"asset\":{}}", fb).is_none()
+
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let atlas: EioRenderAtlas = EioRenderAtlas.full()
+    atlas.mmdl.push(0x42u8)
+    let cache: EioRenderCache = EioRenderCache.new()
+    let last_hash: u64 = 0u64
+
+    let st: EnderIoModState = EnderIoModState.new()
+    ConduitWorld.on_chunk_loaded(mut st.conduits, 0i32, 0i32, 0i32, true)
+    let _ = ConduitWorld.add_conduit(mut st.conduits, 0i32, graph.pack_pos(0i32, 64i32, 0i32), COND_ENERGY, COND_TIER_BASIC)
+    let _ = ConduitWorld.rebuild_if_dirty(mut st.conduits)
+
+    let good: str = "{\"width\":256,\"height\":256,\"sprites\":[{\"path\":\"assets/enderio/textures/block/conduit/energy.png\",\"x\":0,\"y\":0,\"w\":64,\"h\":64}]}"
+    erw_t_stage_sim_asset(sim, EIO_ATLAS_MANIFEST_PATH, good)
+    provide { marrow.SimHostV2(sim) } {
+        assert eio_sync_render_atlas_from_assets(mut atlas, mut cache, mut last_hash, fb)
+        let _ = eio_submit_world_render(mut cache, st, atlas, EioRenderFrame.new(0i32, 0.5f64, 65.0f64, 4.0f64))
+    }
+    let h_good: u64 = last_hash
+    let sig_good: u64 = cache.bundles[0u64].state_sig
+    assert h_good != 0u64 && sig_good != 0u64
+
+    let bad_list: [str; 4] = [
+        "{\"sprites\":{}}",
+        "{\"pages\":{}}",
+        "{\"standalone\":\"bad\"}",
+        "{\"sprites\":null}",
+    ]
+    let i: u64 = 0u64
+    while i < 4u64 {
+        erw_t_stage_sim_asset(sim, EIO_ATLAS_MANIFEST_PATH, bad_list[i])
+        provide { marrow.SimHostV2(sim) } {
+            assert !eio_sync_render_atlas_from_assets(mut atlas, mut cache, mut last_hash, fb)
+        }
+        assert last_hash == h_good
+        assert atlas.conduits.conduits.energy[0u64].u1 == 0.25f32
+        assert atlas.mmdl.len() == 1u64 && atlas.mmdl[0u64] == 0x42u8
+        assert cache.bundles[0u64].state_sig == sig_good
+        i += 1u64
+    }
+
+    // Valid reload after rejected malformed reloads still applies.
+    let next_m: str = "{\"width\":256,\"height\":256,\"sprites\":[{\"path\":\"assets/enderio/textures/block/conduit/energy.png\",\"x\":64,\"y\":0,\"w\":64,\"h\":64}]}"
+    erw_t_stage_sim_asset(sim, EIO_ATLAS_MANIFEST_PATH, next_m)
+    provide { marrow.SimHostV2(sim) } {
+        assert eio_sync_render_atlas_from_assets(mut atlas, mut cache, mut last_hash, fb)
+        assert atlas.conduits.conduits.energy[0u64].u0 == 0.25f32
+        assert cache.bundles[0u64].state_sig == 0u64
+    }
+}
+
+test "erw_sync_fallback_change_updates_missing_connector_with_same_manifest" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let atlas: EioRenderAtlas = EioRenderAtlas.full()
+    let cache: EioRenderCache = EioRenderCache.new()
+    let last_hash: u64 = 0u64
+
+    let st: EnderIoModState = EnderIoModState.new()
+    ConduitWorld.on_chunk_loaded(mut st.conduits, 0i32, 0i32, 0i32, true)
+    let _ = ConduitWorld.add_conduit(mut st.conduits, 0i32, graph.pack_pos(0i32, 64i32, 0i32), COND_ENERGY, COND_TIER_BASIC)
+    let _ = ConduitWorld.rebuild_if_dirty(mut st.conduits)
+
+    let m_no_conn: str = "{\"width\":256,\"height\":256,\"sprites\":[{\"path\":\"assets/enderio/textures/block/conduit/energy.png\",\"x\":0,\"y\":0,\"w\":64,\"h\":64}]}"
+    let fb1: mesh.SpriteUv = mesh.SpriteUv.new(0.0f32, 0.0f32, 1.0f32, 1.0f32)
+    let fb2: mesh.SpriteUv = mesh.SpriteUv.new(0.5f32, 0.5f32, 1.0f32, 1.0f32)
+    erw_t_stage_sim_asset(sim, EIO_ATLAS_MANIFEST_PATH, m_no_conn)
+    provide { marrow.SimHostV2(sim) } {
+        assert eio_sync_render_atlas_from_assets(mut atlas, mut cache, mut last_hash, fb1)
+        assert atlas.conduits.connector.u0 == 0.0f32
+        let _ = eio_submit_world_render(mut cache, st, atlas, EioRenderFrame.new(0i32, 0.5f64, 65.0f64, 4.0f64))
+    }
+    let h1: u64 = last_hash
+    let sig1: u64 = cache.bundles[0u64].state_sig
+    assert sig1 != 0u64
+
+    // Same manifest bytes + saved hash, but new fallback rectangle must update connector and invalidate.
+    provide { marrow.SimHostV2(sim) } {
+        assert eio_sync_render_atlas_from_assets(mut atlas, mut cache, mut last_hash, fb2)
+        assert atlas.conduits.connector.u0 == 0.5f32 && atlas.conduits.connector.v0 == 0.5f32
+        assert atlas.conduits.conduits.fallback.u0 == 0.5f32
+        assert last_hash != h1
+        assert cache.bundles[0u64].state_sig == 0u64
+
+        // Re-syncing identical bytes and fb2 is now a no-op.
+        cache.bundles[0u64].state_sig = sig1
+        let h2: u64 = last_hash
+        assert !eio_sync_render_atlas_from_assets(mut atlas, mut cache, mut last_hash, fb2)
+        assert last_hash == h2
+        assert cache.bundles[0u64].state_sig == sig1
+
+        // Manually mutating `atlas.conduits.conduits.fallback` also bypasses early return.
+        atlas.conduits.conduits.fallback = fb1
+        assert eio_sync_render_atlas_from_assets(mut atlas, mut cache, mut last_hash, fb2)
+        assert atlas.conduits.conduits.fallback.u0 == 0.5f32
+    }
+}
+
+test "erw_sync_prefers_mod_manifest_path_and_ignores_foreign_shared_manifest" {
+    let fb: mesh.SpriteUv = mesh.SpriteUv.full()
+    let foreign: str = "{\"width\":256,\"height\":256,\"sprites\":[{\"path\":\"assets/refinedstorage/textures/block/cable.png\",\"x\":0,\"y\":0,\"w\":16,\"h\":16}]}"
+    let eio_a: str = "{\"width\":256,\"height\":256,\"sprites\":[{\"path\":\"assets/enderio/textures/block/conduit/energy.png\",\"x\":0,\"y\":0,\"w\":64,\"h\":64}]}"
+    let eio_b: str = "{\"width\":256,\"height\":256,\"sprites\":[{\"path\":\"assets/enderio/textures/block/conduit/energy.png\",\"x\":128,\"y\":0,\"w\":64,\"h\":64}]}"
+    let eio_st: str = "{\"standalone\":[{\"path\":\"assets/enderio/textures/block/conduit/item.png\",\"width\":64,\"height\":1280}]}"
+
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let atlas: EioRenderAtlas = EioRenderAtlas.full()
+    let cache: EioRenderCache = EioRenderCache.new()
+    let last_hash: u64 = 0u64
+
+    // Foreign manifest on the shared path must not latch `last_hash` or alter `atlas`.
+    erw_t_stage_sim_asset(sim, EIO_ATLAS_MANIFEST_PATH, foreign)
+    provide { marrow.SimHostV2(sim) } {
+        assert !eio_sync_render_atlas_from_assets(mut atlas, mut cache, mut last_hash, fb)
+        assert last_hash == 0u64
+        assert atlas.conduits.conduits.energy[0u64].u1 == 1.0f32
+    }
+
+    // Mod-scoped manifest wins over the foreign shared manifest and tracks subsequent reloads.
+    erw_t_stage_sim_asset(sim, EIO_MOD_ATLAS_MANIFEST_PATH, eio_a)
+    provide { marrow.SimHostV2(sim) } {
+        assert eio_sync_render_atlas_from_assets(mut atlas, mut cache, mut last_hash, fb)
+        assert atlas.conduits.conduits.energy[0u64].u1 == 0.25f32
+    }
+    let h_a: u64 = last_hash
+
+    // Present invalid mod-scoped manifest does NOT fall back to a valid shared manifest.
+    erw_t_stage_sim_asset(sim, EIO_ATLAS_MANIFEST_PATH, eio_b)
+    erw_t_stage_sim_asset(sim, EIO_MOD_ATLAS_MANIFEST_PATH, "")
+    provide { marrow.SimHostV2(sim) } {
+        assert !eio_sync_render_atlas_from_assets(mut atlas, mut cache, mut last_hash, fb)
+        assert last_hash == h_a
+        assert atlas.conduits.conduits.energy[0u64].u1 == 0.25f32
+    }
+    erw_t_stage_sim_asset(sim, EIO_MOD_ATLAS_MANIFEST_PATH, "{\"sprites\":{}}")
+    provide { marrow.SimHostV2(sim) } {
+        assert !eio_sync_render_atlas_from_assets(mut atlas, mut cache, mut last_hash, fb)
+        assert last_hash == h_a
+        assert atlas.conduits.conduits.energy[0u64].u1 == 0.25f32
+    }
+
+    // Updating mod-scoped manifest reloads even while shared manifest holds another mod.
+    erw_t_stage_sim_asset(sim, EIO_ATLAS_MANIFEST_PATH, foreign)
+    erw_t_stage_sim_asset(sim, EIO_MOD_ATLAS_MANIFEST_PATH, eio_b)
+    provide { marrow.SimHostV2(sim) } {
+        assert eio_sync_render_atlas_from_assets(mut atlas, mut cache, mut last_hash, fb)
+        assert atlas.conduits.conduits.energy[0u64].u0 == 0.5f32 && atlas.conduits.conduits.energy[0u64].u1 == 0.75f32
+    }
+    let h_b: u64 = last_hash
+
+    // Removing mod-scoped manifest falls back to shared, still rejecting foreign-only manifest.
+    erw_t_remove_sim_asset(sim, EIO_MOD_ATLAS_MANIFEST_PATH)
+    provide { marrow.SimHostV2(sim) } {
+        assert !eio_sync_render_atlas_from_assets(mut atlas, mut cache, mut last_hash, fb)
+        assert last_hash == h_b
+        assert atlas.conduits.conduits.energy[0u64].u0 == 0.5f32
+    }
+
+    // Shared manifest containing a standalone `enderio` sprite IS accepted.
+    erw_t_stage_sim_asset(sim, EIO_ATLAS_MANIFEST_PATH, eio_st)
+    provide { marrow.SimHostV2(sim) } {
+        assert eio_sync_render_atlas_from_assets(mut atlas, mut cache, mut last_hash, fb)
+        assert erw_t_approx_f32(atlas.conduits.conduits.item[0u64].v1, 0.05f32, 0.0001f32)
+    }
+
+    // `from_clot` also prefers `EIO_MOD_ATLAS_MANIFEST_PATH` and refuses fallback when invalid.
+    let cb1: pack.ClotBuilder = pack.ClotBuilder.new()
+    cb1.add_asset(EIO_ATLAS_MANIFEST_PATH, eio_a)
+    cb1.add_asset(EIO_MOD_ATLAS_MANIFEST_PATH, eio_b)
+    let c1: Vec<u8> = cb1.finish()
+    let .Some(a1) = EioRenderAtlas.from_clot(c1.view_of(), fb) else { assert false; return }
+    assert a1.conduits.conduits.energy[0u64].u0 == 0.5f32
+
+    let cb2: pack.ClotBuilder = pack.ClotBuilder.new()
+    cb2.add_asset(EIO_ATLAS_MANIFEST_PATH, eio_a)
+    cb2.add_asset(EIO_MOD_ATLAS_MANIFEST_PATH, "{\"sprites\":{}}")
+    let c2: Vec<u8> = cb2.finish()
+    assert EioRenderAtlas.from_clot(c2.view_of(), fb).is_none()
+}
+
+test "erw_texture_identity_lookup_page_move_and_draw_binding" {
+    let fb: mesh.SpriteUv = mesh.SpriteUv.full()
+    let m_p0: str = "{\"asset\":\"marrow/atlas_0.png\",\"pages\":[{\"index\":0,\"asset\":\"marrow/atlas_0.png\",\"width\":256,\"height\":256},{\"index\":1,\"asset\":\"marrow/atlas_1.png\",\"width\":256,\"height\":256}],\"sprites\":[{\"path\":\"assets/enderio/textures/block/conduit/energy.png\",\"page\":0,\"x\":0,\"y\":0,\"w\":64,\"h\":64},{\"path\":\"assets/enderio/textures/block/conduit_connector.png\",\"page\":0,\"x\":64,\"y\":0,\"w\":64,\"h\":64}],\"standalone\":[{\"path\":\"assets/enderio/textures/block/conduit/item.png\",\"width\":64,\"height\":1280,\"asset\":\"assets/enderio/textures/block/conduit/item.png\"},{\"path\":\"assets/enderio/textures/block/conduit/ender_fluid.png\",\"width\":64,\"height\":1280}]}"
+    let .Some(atlas0) = EioRenderAtlas.from_manifest_json(m_p0, fb) else { assert false; return }
+
+    // Two standalone 64x1280 strips share identical (0, 0, 1, 0.05) UVs yet keep distinct textures.
+    assert erw_t_approx_f32(atlas0.conduits.conduits.item[0u64].v1, 0.05f32, 0.0001f32)
+    assert erw_t_approx_f32(atlas0.conduits.conduits.fluid[2u64].v1, 0.05f32, 0.0001f32)
+    let tex_item: EioSpriteTexture = EioRenderAtlas.sprite_texture_for_id(atlas0, "enderio:block/conduit/item")
+    let tex_ef: EioSpriteTexture = EioRenderAtlas.sprite_texture_for_id(atlas0, "enderio:block/conduit/ender_fluid")
+    let tex_p0: EioSpriteTexture = EioRenderAtlas.sprite_texture_for_id(atlas0, "enderio:block/conduit/energy")
+    assert tex_item.kind == .Standalone && tex_ef.kind == .Standalone && tex_p0.kind == .AtlasPage
+    assert tex_item != tex_ef && tex_item != tex_p0 && tex_ef != tex_p0
+    assert EioRenderAtlas.texture_asset_path(atlas0, tex_item) == .Some("assets/enderio/textures/block/conduit/item.png")
+    assert EioRenderAtlas.texture_asset_path(atlas0, tex_ef) == .Some("assets/enderio/textures/block/conduit/ender_fluid.png")
+    assert EioRenderAtlas.texture_asset_path(atlas0, tex_p0) == .Some("marrow/atlas_0.png")
+    assert EioRenderAtlas.texture_count(atlas0) == 3u64
+    assert EioRenderAtlas.texture_at(atlas0, 3u64).is_none()
+
+    // Moving `energy` from page 0 to page 1 at identical UVs changes `uv_sig` and `eio_bundle_render_sig`.
+    let m_p1: str = "{\"pages\":[{\"index\":0,\"asset\":\"marrow/atlas_0.png\",\"width\":256,\"height\":256},{\"index\":1,\"asset\":\"marrow/atlas_1.png\",\"width\":256,\"height\":256}],\"sprites\":[{\"path\":\"assets/enderio/textures/block/conduit/energy.png\",\"page\":1,\"x\":0,\"y\":0,\"w\":64,\"h\":64},{\"path\":\"assets/enderio/textures/block/conduit_connector.png\",\"page\":0,\"x\":64,\"y\":0,\"w\":64,\"h\":64}],\"standalone\":[{\"path\":\"assets/enderio/textures/block/conduit/item.png\",\"width\":64,\"height\":1280,\"asset\":\"assets/enderio/textures/block/conduit/item.png\"},{\"path\":\"assets/enderio/textures/block/conduit/ender_fluid.png\",\"width\":64,\"height\":1280}]}"
+    let .Some(atlas1) = EioRenderAtlas.from_manifest_json(m_p1, fb) else { assert false; return }
+    let tex_p1: EioSpriteTexture = EioRenderAtlas.sprite_texture_for_id(atlas1, "enderio:block/conduit/energy")
+    assert tex_p1.kind == .AtlasPage && tex_p1.page == 1u32 && tex_p1 != tex_p0
+    assert EioRenderAtlas.uv_sig(atlas0) != EioRenderAtlas.uv_sig(atlas1)
+
+    // Changing page 0 asset path at identical page index and UVs also changes `uv_sig`.
+    let m_p0_v2: str = "{\"pages\":[{\"index\":0,\"asset\":\"marrow/atlas_0_v2.png\",\"width\":256,\"height\":256}],\"sprites\":[{\"path\":\"assets/enderio/textures/block/conduit/energy.png\",\"page\":0,\"x\":0,\"y\":0,\"w\":64,\"h\":64}]}"
+    let m_p0_v1: str = "{\"pages\":[{\"index\":0,\"asset\":\"marrow/atlas_0.png\",\"width\":256,\"height\":256}],\"sprites\":[{\"path\":\"assets/enderio/textures/block/conduit/energy.png\",\"page\":0,\"x\":0,\"y\":0,\"w\":64,\"h\":64}]}"
+    let .Some(av1) = EioRenderAtlas.from_manifest_json(m_p0_v1, fb) else { assert false; return }
+    let .Some(av2) = EioRenderAtlas.from_manifest_json(m_p0_v2, fb) else { assert false; return }
+    assert EioRenderAtlas.uv_sig(av1) != EioRenderAtlas.uv_sig(av2)
+
+    // Separate item and ender_fluid bundles never alias the same mesh_id, and bind distinct GPU textures.
+    let st: EnderIoModState = EnderIoModState.new()
+    ConduitWorld.on_chunk_loaded(mut st.conduits, 0i32, 0i32, 0i32, true)
+    let p_item: u64 = graph.pack_pos(0i32, 64i32, 0i32)
+    let p_ef: u64 = graph.pack_pos(2i32, 64i32, 0i32)
+    let p_mix: u64 = graph.pack_pos(4i32, 64i32, 0i32)
+    let p_en: u64 = graph.pack_pos(6i32, 64i32, 0i32)
+    let _ = ConduitWorld.add_conduit(mut st.conduits, 0i32, p_item, COND_ITEM, COND_TIER_BASIC)
+    let _ = ConduitWorld.add_conduit(mut st.conduits, 0i32, p_ef, COND_FLUID, COND_TIER_ENDER)
+    let p_mix_n: u64 = graph.pack_pos(4i32, 64i32, 1i32)
+    let _ = ConduitWorld.add_conduit(mut st.conduits, 0i32, p_mix, COND_ITEM, COND_TIER_BASIC)
+    let _ = ConduitWorld.add_conduit(mut st.conduits, 0i32, p_mix, COND_FLUID, COND_TIER_ENDER)
+    let _ = ConduitWorld.add_conduit(mut st.conduits, 0i32, p_mix_n, COND_ITEM, COND_TIER_BASIC)
+    let _ = ConduitWorld.add_conduit(mut st.conduits, 0i32, p_mix_n, COND_FLUID, COND_TIER_ENDER)
+    let .Some(en_bi) = ConduitWorld.add_conduit(mut st.conduits, 0i32, p_en, COND_ENERGY, COND_TIER_BASIC) else { assert false; return }
+    let _ = ConduitWorld.rebuild_if_dirty(mut st.conduits)
+
+    let frame: EioRenderFrame = EioRenderFrame.new(0i32, 3.0f64, 65.0f64, 5.0f64)
+    let sb0: u64 = eio_bundle_render_sig(st.conduits, en_bi, st.conduits.bundles[en_bi.to_u64()], atlas0, frame, false)
+    let sb1: u64 = eio_bundle_render_sig(st.conduits, en_bi, st.conduits.bundles[en_bi.to_u64()], atlas1, frame, false)
+    assert sb0 != sb1
+
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let cache: EioRenderCache = EioRenderCache.new()
+    let px_a: [u8; 4] = [255u8, 0u8, 0u8, 255u8]
+    let px_b: [u8; 4] = [0u8, 255u8, 0u8, 255u8]
+    let px_c: [u8; 4] = [0u8, 0u8, 255u8, 255u8]
+    let px_d: [u8; 4] = [255u8, 255u8, 0u8, 255u8]
+    provide { marrow.SimHostV2(sim) } {
+        let t_item: u32 = EioRenderCache.upload_texture_rgba8(mut cache, tex_item, 1u32, 1u32, px_a, marrow.TEX_FLAG_NEAREST)
+        let t_ef: u32 = EioRenderCache.upload_texture_rgba8(mut cache, tex_ef, 1u32, 1u32, px_b, marrow.TEX_FLAG_NEAREST)
+        let t_p0: u32 = EioRenderCache.upload_texture_rgba8(mut cache, tex_p0, 1u32, 1u32, px_c, marrow.TEX_FLAG_NEAREST)
+        let t_p1: u32 = EioRenderCache.upload_texture_rgba8(mut cache, tex_p1, 1u32, 1u32, px_d, marrow.TEX_FLAG_NEAREST)
+        assert t_item != 0u32 && t_ef != 0u32 && t_p0 != 0u32 && t_p1 != 0u32
+        assert t_item != t_ef && marrow.sim_live_custom_tex_count(sim) == 4u32
+
+        let _ = eio_submit_world_render(mut cache, st, atlas0, frame)
+        let .Some(ei_item) = EioRenderCache.find_bundle_entry(cache, 0i32, p_item) else { assert false; return }
+        let .Some(ei_ef) = EioRenderCache.find_bundle_entry(cache, 0i32, p_ef) else { assert false; return }
+        let .Some(ei_en) = EioRenderCache.find_bundle_entry(cache, 0i32, p_en) else { assert false; return }
+        let .Some(ei_mix) = EioRenderCache.find_bundle_entry(cache, 0i32, p_mix) else { assert false; return }
+        let mid_item: u32 = cache.bundles[ei_item].opaque.mesh_id
+        let mid_ef: u32 = cache.bundles[ei_ef].opaque.mesh_id
+        let mid_en0: u32 = cache.bundles[ei_en].opaque.mesh_id
+
+        assert mid_item != 0u32 && mid_ef != 0u32 && mid_item != mid_ef
+        assert marrow.sim_mesh_texture(sim, mid_item) == t_item
+        assert marrow.sim_mesh_texture(sim, mid_ef) == t_ef
+        assert marrow.sim_mesh_texture(sim, mid_en0) == t_p0
+
+        // Connected mixed bundle spans 3 distinct textures (item, ender_fluid, connector on page 0) -> split sub-meshes.
+        let ptex_mix: u32 = marrow.sim_mesh_texture(sim, cache.bundles[ei_mix].opaque.mesh_id)
+        let saw_item: bool = ptex_mix == t_item
+        let saw_ef: bool = ptex_mix == t_ef
+        let saw_hub: bool = ptex_mix == t_p0
+        let li: u64 = 0u64
+        while li < cache.bundles[ei_mix].extra_layers.len() {
+            let lmid: u32 = cache.bundles[ei_mix].extra_layers[li].mesh_id
+            if lmid != 0u32 {
+                let lt: u32 = marrow.sim_mesh_texture(sim, lmid)
+                if lt == t_item { saw_item = true }
+                if lt == t_ef { saw_ef = true }
+                if lt == t_p0 { saw_hub = true }
+            }
+            li += 1u64
+        }
+        assert saw_item && saw_ef && saw_hub
+
+        // Reloading with `energy` moved to page 1 (identical UV) rebuilds and binds `t_p1`.
+        let r_move: EioRenderStats = eio_submit_world_render(mut cache, st, atlas1, frame)
+        let mid_en1: u32 = cache.bundles[ei_en].opaque.mesh_id
+        assert r_move.bundle_rebuilds >= 1u32
+        assert mid_en1 != 0u32 && mid_en1 != mid_en0
+        assert marrow.sim_mesh_texture(sim, mid_en1) == t_p1
+
+        // Replacing an owned texture deletes the old handle immediately and rebinds on next frame.
+        let t_item_new: u32 = EioRenderCache.upload_texture_rgba8(mut cache, tex_item, 1u32, 1u32, px_d, marrow.TEX_FLAG_NEAREST)
+        assert t_item_new != 0u32 && t_item_new != t_item
+        assert marrow.sim_live_custom_tex_count(sim) == 4u32
+        let _ = eio_submit_world_render(mut cache, st, atlas1, frame)
+        assert marrow.sim_mesh_texture(sim, cache.bundles[ei_item].opaque.mesh_id) == t_item_new
+
+        // Detaching a binding reverts to the default atlas (`0`) and deletes the owned texture.
+        EioRenderCache.set_texture_binding(mut cache, tex_ef, 0u32)
+        let _ = eio_submit_world_render(mut cache, st, atlas1, frame)
+        assert marrow.sim_mesh_texture(sim, cache.bundles[ei_ef].opaque.mesh_id) == 0u32
+        assert marrow.sim_live_custom_tex_count(sim) == 3u32
+
+        // Transferring handles across cache replacement deletes owned textures on drain.
+        let next_cache: EioRenderCache = EioRenderCache.new()
+        erw_queue_all_handles_for_release(cache, mut next_cache)
+        erw_drain_pending_unregister(mut next_cache)
+        assert marrow.sim_live_custom_tex_count(sim) == 0u32
+    }
+
+    // Warm frame with active multi-texture bindings stays zero-allocation and skips redundant binds.
+    let counts = std.sync.Shared.new_mutex<ErwGpuCounts>(erw_t_counts_new(false))
+    defer std.sync.Shared.release_mutex(move counts)
+    let wcache: EioRenderCache = EioRenderCache.new()
+    EioRenderCache.set_texture_binding(mut wcache, tex_item, 11u32)
+    EioRenderCache.set_texture_binding(mut wcache, tex_ef, 12u32)
+    EioRenderCache.set_texture_binding(mut wcache, tex_p0, 13u32)
+    provide { marrow.GpuV2 = ErwCountingGpu(counts) } {
+        let _ = eio_submit_world_render(mut wcache, st, atlas0, frame)
+        let c1: ErwGpuCounts = erw_t_read_counts(counts)
+        assert c1.set_tex_calls > 0u32
+        let r_warm: EioRenderStats = erw_t_zero_alloc_submit(mut wcache, st, atlas0, frame)
+        let c2: ErwGpuCounts = erw_t_read_counts(counts)
+        assert r_warm.bundle_rebuilds == 0u32 && r_warm.meshes_registered == 0u32
+        assert c2.set_tex_calls == c1.set_tex_calls
+    }
+
+    // Even with zero custom texture bindings, identical-UV standalone strips keep distinct mesh_ids.
+    let ucache: EioRenderCache = EioRenderCache.new()
+    let usim = marrow.sim_new()
+    defer marrow.sim_close(move usim)
+    provide { marrow.SimHostV2(usim) } {
+        let _ = eio_submit_world_render(mut ucache, st, atlas0, frame)
+    }
+    let .Some(ui_item) = EioRenderCache.find_bundle_entry(ucache, 0i32, p_item) else { assert false; return }
+    let .Some(ui_ef) = EioRenderCache.find_bundle_entry(ucache, 0i32, p_ef) else { assert false; return }
+    assert ucache.bundles[ui_item].opaque.mesh_id != ucache.bundles[ui_ef].opaque.mesh_id
+    assert EioRenderAtlas.sprite_asset_path(atlas0, content.id_hash_full("enderio:block/conduit/item"))
+        == .Some("assets/enderio/textures/block/conduit/item.png")
+    assert EioRenderAtlas.sprite_asset_path(atlas0, content.id_hash_full("enderio:block/conduit/ender_fluid"))
+        == .Some("assets/enderio/textures/block/conduit/ender_fluid.png")
+}
+
+test "erw_capbank_enchanter_and_facade_split_and_invalidate_by_texture" {
+    let fb: mesh.SpriteUv = mesh.SpriteUv.full()
+    let m: str = "{\"pages\":[{\"index\":0,\"asset\":\"marrow/atlas_0.png\",\"width\":256,\"height\":256},{\"index\":1,\"asset\":\"marrow/atlas_1.png\",\"width\":256,\"height\":256}],\"sprites\":[{\"path\":\"assets/enderio/textures/block/basic_capacitor_bank_ctm.png\",\"page\":0,\"x\":0,\"y\":0,\"w\":64,\"h\":64},{\"path\":\"assets/enderio/textures/block/capacitor_bank_gauge.png\",\"page\":1,\"x\":0,\"y\":0,\"w\":16,\"h\":16},{\"path\":\"assets/enderio/textures/block/enchanter.png\",\"page\":0,\"x\":64,\"y\":0,\"w\":32,\"h\":32},{\"path\":\"assets/minecraft/textures/item/book.png\",\"page\":1,\"x\":32,\"y\":0,\"w\":32,\"h\":32},{\"path\":\"assets/minecraft/textures/block/stone.png\",\"page\":0,\"x\":128,\"y\":0,\"w\":16,\"h\":16}]}"
+    let m_fac_p1: str = "{\"pages\":[{\"index\":0,\"asset\":\"marrow/atlas_0.png\",\"width\":256,\"height\":256},{\"index\":1,\"asset\":\"marrow/atlas_1.png\",\"width\":256,\"height\":256}],\"sprites\":[{\"path\":\"assets/minecraft/textures/block/stone.png\",\"page\":1,\"x\":128,\"y\":0,\"w\":16,\"h\":16}]}"
+    let .Some(atlas) = EioRenderAtlas.from_manifest_json(m, fb) else { assert false; return }
+    let .Some(atlas_fp1) = EioRenderAtlas.from_manifest_json(m_fac_p1, fb) else { assert false; return }
+
+    let mmdl: Vec<u8> = erw_t_build_mmdl_cube("minecraft:stone", "minecraft:block/stone", "minecraft:block/stone", 0u8)
+    let sid0: u16 = EioFacadeSkinPalette.intern(mut atlas.facade_palette, content.CanonicalKey.block("minecraft", "stone"))
+    let sid1: u16 = EioFacadeSkinPalette.intern(mut atlas_fp1.facade_palette, content.CanonicalKey.block("minecraft", "stone"))
+    assert sid0 == sid1
+    atlas.mmdl = mmdl.clone()
+    atlas_fp1.mmdl = move mmdl
+
+    let st: EnderIoModState = EnderIoModState.new()
+    ConduitWorld.on_chunk_loaded(mut st.conduits, 0i32, 0i32, 0i32, true)
+    let pf: u64 = graph.pack_pos(0i32, 64i32, 0i32)
+    let .Some(fbi) = ConduitWorld.add_conduit(mut st.conduits, 0i32, pf, COND_ENERGY, COND_TIER_BASIC) else { assert false; return }
+    assert ConduitWorld.set_facade(mut st.conduits, 0i32, pf, sid0, FACADE_FLAG_STANDARD)
+    let _ = ConduitWorld.rebuild_if_dirty(mut st.conduits)
+
+    let cb_pos: world_pool.DimPos = world_pool.DimPos.new(0i32, 2i32, 64i32, 0i32)
+    let _ = CapacitorBankPool.place_at(mut st.world.banks, cb_pos, .Basic, 500_000i64)
+    let _ = MachinePool.add(mut st.world.machines, .Enchanter, CapacitorSlot.none(), 4i32, 64i32, 0i32, 0i32)
+
+    let frame: EioRenderFrame = EioRenderFrame.new(0i32, 2.0f64, 65.0f64, 5.0f64)
+    let fs0: u64 = eio_bundle_render_sig(st.conduits, fbi, st.conduits.bundles[fbi.to_u64()], atlas, frame, false)
+    let fs1: u64 = eio_bundle_render_sig(st.conduits, fbi, st.conduits.bundles[fbi.to_u64()], atlas_fp1, frame, false)
+    assert fs0 != fs1
+
+    let tex_p0: EioSpriteTexture = EioRenderAtlas.sprite_texture_for_id(atlas, "enderio:block/basic_capacitor_bank_ctm")
+    let tex_p1: EioSpriteTexture = EioRenderAtlas.sprite_texture_for_id(atlas, "enderio:block/capacitor_bank_gauge")
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let cache: EioRenderCache = EioRenderCache.new()
+    let px: [u8; 4] = [255u8, 255u8, 255u8, 255u8]
+    provide { marrow.SimHostV2(sim) } {
+        let t0: u32 = EioRenderCache.upload_texture_rgba8(mut cache, tex_p0, 1u32, 1u32, px, marrow.TEX_FLAG_NEAREST)
+        let t1: u32 = EioRenderCache.upload_texture_rgba8(mut cache, tex_p1, 1u32, 1u32, px, marrow.TEX_FLAG_NEAREST)
+        let _ = eio_submit_world_render(mut cache, st, atlas, frame)
+
+        // CapBank splits casing (page 0) and gauge bar (page 1) onto separate texture bindings.
+        assert cache.capbanks.len() == 1u64
+        let cb_mid: u32 = cache.capbanks[0u64].mesh.mesh_id
+        let bar_mid: u32 = cache.capbanks[0u64].bar_mesh.mesh_id
+        assert cb_mid != 0u32 && bar_mid != 0u32 && cb_mid != bar_mid
+        assert marrow.sim_mesh_texture(sim, cb_mid) == t0
+        assert marrow.sim_mesh_texture(sim, bar_mid) == t1
+
+        // Enchanter splits book pages (page 0) and cover (page 1) onto separate texture bindings.
+        assert cache.enchanters.len() == 1u64
+        let ep_mid: u32 = cache.enchanters[0u64].mesh.mesh_id
+        let ec_mid: u32 = cache.enchanters[0u64].aux_mesh.mesh_id
+        assert ep_mid != 0u32 && ec_mid != 0u32 && ep_mid != ec_mid
+        assert marrow.sim_mesh_texture(sim, ep_mid) == t0
+        assert marrow.sim_mesh_texture(sim, ec_mid) == t1
+
+        EioRenderCache.release_gpu_handles(mut cache)
+        assert marrow.sim_live_custom_tex_count(sim) == 0u32
     }
 }
