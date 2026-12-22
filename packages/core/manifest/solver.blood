@@ -523,6 +523,27 @@ priv struct NarrowedAliasReq {
     pub empty_after_filter: bool
 }
 
+priv struct AmbigReleaseInfo {
+    pub pkg_id: str
+    pub version: semver.Version
+    pub alias: str
+    pub first_provider: str
+    pub second_provider: str
+}
+
+priv fn classify_resolve_error(msg: str) -> SolveError {
+    if msg.contains("breaks conflict") {
+        return SolveError.BreaksConflict { detail: msg.clone() }
+    }
+    if msg.contains("dependency cycle") {
+        return SolveError.Cycle { detail: msg.clone() }
+    }
+    if msg.contains("step limit") {
+        return SolveError.StepLimit { detail: msg.clone() }
+    }
+    SolveError.VersionConflict { detail: msg.clone() }
+}
+
 priv fn mod_provides_alias(m: ModManifest, alias: str) -> bool {
     let i: u64 = 0u64
     while i < m.provides.len() {
@@ -964,7 +985,12 @@ pub fn solve_pack_v2(mods: Vec<ModManifest>, mc_code: str, allowed_caps_default:
     }
 
     // Build `semver.resolve` catalog and deterministic sorted roots.
+    // Releases referencing an ambiguous virtual `provides` alias are kept out of
+    // the primary catalog so unused releases never abort an otherwise valid solve,
+    // and retained for a diagnostic probe when solving without them fails.
     let catalog: Vec<semver.PkgRelease> = Vec.with_capacity<semver.PkgRelease>(compat_indices.len())
+    let ambig_releases: Vec<semver.PkgRelease> = []
+    let ambig_infos: Vec<AmbigReleaseInfo> = []
     let bi: u64 = 0u64
     while bi < compat_indices.len() {
         let mi: u64 = compat_indices[bi].to_u64()
@@ -972,82 +998,110 @@ pub fn solve_pack_v2(mods: Vec<ModManifest>, mc_code: str, allowed_caps_default:
         let edges: Vec<semver.DepEdge> = Vec.with_capacity<semver.DepEdge>(
             m.deps.len() + m.optional_deps.len() + m.breaks.len()
         )
+        let has_ambig: bool = false
+        let ambig_alias: str = ""
+        let ambig_first: str = ""
+        let ambig_second: str = ""
 
         let di: u64 = 0u64
         while di < m.deps.len() {
             let raw_target: str = m.deps[di].id
-            let is_alias: bool = !compat_ids.contains(raw_target) && alias_to_idx.lookup(raw_target).is_some()
-            let resolved_id: str = match resolve_dep_target(raw_target, compat_ids, alias_to_idx, alias_providers) {
-                .Ok { value } => move value,
-                .Err { error } => return .Err(error),
-            }
             let dep_req: semver.VersionReq = match parse_req_v2(m.deps[di].req, mi.to_u32()) {
                 .Ok { value } => move value,
                 .Err { error } => return .Err(error),
             }
-            if is_alias {
-                match pkg_to_slot.lookup(resolved_id) {
-                    .Some(pslot) => {
-                        let narrowed: NarrowedAliasReq = narrow_alias_req(
-                            pkg_cands[pslot.to_u64()].view_of(),
-                            mods,
-                            versions,
-                            raw_target,
-                            dep_req,
-                        )
-                        dep_req = move narrowed.req
+            let is_alias: bool = !compat_ids.contains(raw_target) && alias_to_idx.lookup(raw_target).is_some()
+            match resolve_dep_target(raw_target, compat_ids, alias_to_idx, alias_providers) {
+                .Ok { value } => {
+                    let resolved_id: str = move value
+                    if is_alias {
+                        match pkg_to_slot.lookup(resolved_id) {
+                            .Some(pslot) => {
+                                let narrowed: NarrowedAliasReq = narrow_alias_req(
+                                    pkg_cands[pslot.to_u64()].view_of(),
+                                    mods,
+                                    versions,
+                                    raw_target,
+                                    dep_req,
+                                )
+                                dep_req = move narrowed.req
+                            },
+                            .None => {},
+                        }
+                    }
+                    edges.push(semver.DepEdge {
+                        pkg_name: resolved_id
+                        req: move dep_req
+                        optional: false
+                        breaks: false
+                    })
+                },
+                .Err { error } => match error {
+                    SolveError.AmbiguousProvides { alias, first_provider, second_provider } => {
+                        if !has_ambig {
+                            has_ambig = true
+                            ambig_alias = alias.clone()
+                            ambig_first = first_provider.clone()
+                            ambig_second = second_provider.clone()
+                        }
                     },
-                    .None => {},
-                }
+                    other => return .Err(other),
+                },
             }
-            edges.push(semver.DepEdge {
-                pkg_name: resolved_id
-                req: move dep_req
-                optional: false
-                breaks: false
-            })
             di += 1u64
         }
 
         let oi: u64 = 0u64
         while oi < m.optional_deps.len() {
             let raw_target: str = m.optional_deps[oi].id
-            let is_alias: bool = !compat_ids.contains(raw_target) && alias_to_idx.lookup(raw_target).is_some()
-            let resolved_id: str = match resolve_dep_target(raw_target, compat_ids, alias_to_idx, alias_providers) {
-                .Ok { value } => move value,
-                .Err { error } => return .Err(error),
-            }
             let opt_req: semver.VersionReq = match parse_req_v2(m.optional_deps[oi].req, mi.to_u32()) {
                 .Ok { value } => move value,
                 .Err { error } => return .Err(error),
             }
-            let skip_opt: bool = false
-            if is_alias {
-                match pkg_to_slot.lookup(resolved_id) {
-                    .Some(pslot) => {
-                        let narrowed: NarrowedAliasReq = narrow_alias_req(
-                            pkg_cands[pslot.to_u64()].view_of(),
-                            mods,
-                            versions,
-                            raw_target,
-                            opt_req,
-                        )
-                        if narrowed.empty_after_filter {
-                            skip_opt = true
-                        } else {
-                            opt_req = move narrowed.req
+            let is_alias: bool = !compat_ids.contains(raw_target) && alias_to_idx.lookup(raw_target).is_some()
+            match resolve_dep_target(raw_target, compat_ids, alias_to_idx, alias_providers) {
+                .Ok { value } => {
+                    let resolved_id: str = move value
+                    let skip_opt: bool = false
+                    if is_alias {
+                        match pkg_to_slot.lookup(resolved_id) {
+                            .Some(pslot) => {
+                                let narrowed: NarrowedAliasReq = narrow_alias_req(
+                                    pkg_cands[pslot.to_u64()].view_of(),
+                                    mods,
+                                    versions,
+                                    raw_target,
+                                    opt_req,
+                                )
+                                if narrowed.empty_after_filter {
+                                    skip_opt = true
+                                } else {
+                                    opt_req = move narrowed.req
+                                }
+                            },
+                            .None => {},
+                        }
+                    }
+                    if !skip_opt {
+                        edges.push(semver.DepEdge {
+                            pkg_name: resolved_id
+                            req: move opt_req
+                            optional: true
+                            breaks: false
+                        })
+                    }
+                },
+                .Err { error } => match error {
+                    SolveError.AmbiguousProvides { alias, first_provider, second_provider } => {
+                        if !has_ambig {
+                            has_ambig = true
+                            ambig_alias = alias.clone()
+                            ambig_first = first_provider.clone()
+                            ambig_second = second_provider.clone()
                         }
                     },
-                    .None => {},
-                }
-            }
-            if !skip_opt {
-                edges.push(semver.DepEdge {
-                    pkg_name: resolved_id
-                    req: move opt_req
-                    optional: true
-                    breaks: false
-                })
+                    other => return .Err(other),
+                },
             }
             oi += 1u64
         }
@@ -1102,14 +1156,26 @@ pub fn solve_pack_v2(mods: Vec<ModManifest>, mc_code: str, allowed_caps_default:
             bri += 1u64
         }
 
-        catalog.push(semver.PkgRelease {
+        let rel: semver.PkgRelease = semver.PkgRelease {
             name: m.id.clone()
             version: semver.clone_version(versions[mi])
             kind: to_semver_kind(m.kind)
             caps_mask: m.caps_mask
             deps: move edges
             blake3_hex: ""
-        })
+        }
+        if has_ambig {
+            ambig_releases.push(move rel)
+            ambig_infos.push(AmbigReleaseInfo {
+                pkg_id: m.id.clone()
+                version: semver.clone_version(versions[mi])
+                alias: ambig_alias
+                first_provider: ambig_first
+                second_provider: ambig_second
+            })
+        } else {
+            catalog.push(move rel)
+        }
         bi += 1u64
     }
 
@@ -1131,17 +1197,52 @@ pub fn solve_pack_v2(mods: Vec<ModManifest>, mc_code: str, allowed_caps_default:
 
     let res: semver.ResolveResult = semver.resolve(roots, catalog, semver.DEFAULT_MAX_STEPS)
     if !res.ok {
-        let msg: str = res.explanation
-        if msg.contains("breaks conflict") {
-            return .Err(SolveError.BreaksConflict { detail: msg })
+        if ambig_infos.len() > 0u64 && !res.explanation.contains("step limit") {
+            let probe_catalog: Vec<semver.PkgRelease> = Vec.with_capacity<semver.PkgRelease>(
+                catalog.len() + ambig_releases.len()
+            )
+            let pci: u64 = 0u64
+            while pci < catalog.len() {
+                probe_catalog.push(semver.clone_pkg_release(catalog[pci]))
+                pci += 1u64
+            }
+            let pai: u64 = 0u64
+            while pai < ambig_releases.len() {
+                probe_catalog.push(semver.clone_pkg_release(ambig_releases[pai]))
+                pai += 1u64
+            }
+            let probe_res: semver.ResolveResult = semver.resolve(roots, probe_catalog, semver.DEFAULT_MAX_STEPS)
+            if probe_res.ok {
+                let best_idx: i32 = -1i32
+                let psi: u64 = 0u64
+                while psi < probe_res.selected.len() {
+                    let srel: semver.PkgRelease = probe_res.selected[psi]
+                    let aii: u64 = 0u64
+                    while aii < ambig_infos.len() {
+                        let info: AmbigReleaseInfo = ambig_infos[aii]
+                        if info.pkg_id == srel.name && semver.equal_precedence(info.version, srel.version) {
+                            if best_idx < 0i32 || str_lt(info.pkg_id, ambig_infos[best_idx.to_u64()].pkg_id) {
+                                best_idx = aii.to_i32()
+                            }
+                            break
+                        }
+                        aii += 1u64
+                    }
+                    psi += 1u64
+                }
+                if best_idx >= 0i32 {
+                    let chosen_info: AmbigReleaseInfo = ambig_infos[best_idx.to_u64()]
+                    return .Err(SolveError.AmbiguousProvides {
+                        alias: chosen_info.alias.clone()
+                        first_provider: chosen_info.first_provider.clone()
+                        second_provider: chosen_info.second_provider.clone()
+                    })
+                }
+            } else {
+                return .Err(classify_resolve_error(probe_res.explanation))
+            }
         }
-        if msg.contains("dependency cycle") {
-            return .Err(SolveError.Cycle { detail: msg })
-        }
-        if msg.contains("step limit") {
-            return .Err(SolveError.StepLimit { detail: msg })
-        }
-        return .Err(SolveError.VersionConflict { detail: msg })
+        return .Err(classify_resolve_error(res.explanation))
     }
 
     // Map selected releases back to input indices, check Cap Gate, and emit lockfile v2.

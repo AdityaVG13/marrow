@@ -986,6 +986,170 @@ test "solve_pack_v2 filters virtual provides aliases per candidate release" {
     }
 }
 
+test "solve_pack_v2 defers ambiguous provides on unused consumer releases" {
+    // 1. Pinned app 2.0.0 has no deps; excluded app 1.0.0 requires ambiguous ui-kit (both input orders).
+    let pinned_clean_fwd: Vec<ModManifest> = [
+        mk_v2("app", "1.0.0", ["1.21.1"], 0u64, 0u64, [dep("ui-kit", "*")]),
+        mk_v2("app", "2.0.0", ["1.21.1"], 0u64, 0u64, []),
+        mk_v2("pin", "1.0.0", ["1.21.1"], 0u64, 0u64, [dep("app", "=2.0.0")]),
+        mk_v2_ext("kit_b", "1.0.0", PkgKind.Kit, ["1.21.1"], 0u64, 0u64, [], ["ui-kit"], [], []),
+        mk_v2_ext("kit_a", "1.0.0", PkgKind.Kit, ["1.21.1"], 0u64, 0u64, [], ["ui-kit"], [], []),
+    ]
+    match solve_pack_v2(pinned_clean_fwd, "1.21.1", 0u64) {
+        .Ok { value } => {
+            assert t_find_entry_version(value.entries, "app") == "2.0.0"
+            assert value.entries.len() == 4u64
+            assert verify_lockfile_v2(value.lockfile, value).is_ok()
+        },
+        .Err { .. } => assert false,
+    }
+    let pinned_clean_rev: Vec<ModManifest> = [
+        mk_v2_ext("kit_a", "1.0.0", PkgKind.Kit, ["1.21.1"], 0u64, 0u64, [], ["ui-kit"], [], []),
+        mk_v2("app", "2.0.0", ["1.21.1"], 0u64, 0u64, []),
+        mk_v2("app", "1.0.0", ["1.21.1"], 0u64, 0u64, [dep("ui-kit", "*")]),
+        mk_v2_ext("kit_b", "1.0.0", PkgKind.Kit, ["1.21.1"], 0u64, 0u64, [], ["ui-kit"], [], []),
+        mk_v2("pin", "1.0.0", ["1.21.1"], 0u64, 0u64, [dep("app", "=2.0.0")]),
+    ]
+    match solve_pack_v2(pinned_clean_rev, "1.21.1", 0u64) {
+        .Ok { value } => assert t_find_entry_version(value.entries, "app") == "2.0.0",
+        .Err { .. } => assert false,
+    }
+
+    // 2. Pinning the ambiguous release preserves AmbiguousProvides even when a clean 2.0.0 exists.
+    let pinned_ambig: Vec<ModManifest> = [
+        mk_v2("app", "1.0.0", ["1.21.1"], 0u64, 0u64, [dep("ui-kit", "*")]),
+        mk_v2("app", "2.0.0", ["1.21.1"], 0u64, 0u64, []),
+        mk_v2("pin", "1.0.0", ["1.21.1"], 0u64, 0u64, [dep("app", "=1.0.0")]),
+        mk_v2_ext("kit_b", "1.0.0", PkgKind.Kit, ["1.21.1"], 0u64, 0u64, [], ["ui-kit"], [], []),
+        mk_v2_ext("kit_a", "1.0.0", PkgKind.Kit, ["1.21.1"], 0u64, 0u64, [], ["ui-kit"], [], []),
+    ]
+    match solve_pack_v2(pinned_ambig, "1.21.1", 0u64) {
+        .Ok { .. } => assert false,
+        .Err { error } => assert error == SolveError.AmbiguousProvides {
+            alias: "ui-kit"
+            first_provider: "kit_a"
+            second_provider: "kit_b"
+        },
+    }
+
+    // 3. Without a pin, solver skips the ambiguous 2.0.0 release and selects clean 1.0.0.
+    let backtrack_clean: Vec<ModManifest> = [
+        mk_v2("app", "2.0.0", ["1.21.1"], 0u64, 0u64, [dep("ui-kit", "*")]),
+        mk_v2("app", "1.0.0", ["1.21.1"], 0u64, 0u64, []),
+        mk_v2_ext("kit_a", "1.0.0", PkgKind.Kit, ["1.21.1"], 0u64, 0u64, [], ["ui-kit"], [], []),
+        mk_v2_ext("kit_b", "1.0.0", PkgKind.Kit, ["1.21.1"], 0u64, 0u64, [], ["ui-kit"], [], []),
+    ]
+    match solve_pack_v2(backtrack_clean, "1.21.1", 0u64) {
+        .Ok { value } => assert t_find_entry_version(value.entries, "app") == "1.0.0",
+        .Err { .. } => assert false,
+    }
+
+    // 4. An unrelated version conflict still reports VersionConflict when the ambiguous release is unused.
+    let unrelated_conflict: Vec<ModManifest> = [
+        mk_v2("app", "1.0.0", ["1.21.1"], 0u64, 0u64, [dep("ui-kit", "*")]),
+        mk_v2("app", "2.0.0", ["1.21.1"], 0u64, 0u64, []),
+        mk_v2("pin", "1.0.0", ["1.21.1"], 0u64, 0u64, [dep("app", "=2.0.0")]),
+        mk_v2("foo", "1.0.0", ["1.21.1"], 0u64, 0u64, [dep("bar", "=2.0.0")]),
+        mk_v2("bar", "1.0.0", ["1.21.1"], 0u64, 0u64, []),
+        mk_v2_ext("kit_a", "1.0.0", PkgKind.Kit, ["1.21.1"], 0u64, 0u64, [], ["ui-kit"], [], []),
+        mk_v2_ext("kit_b", "1.0.0", PkgKind.Kit, ["1.21.1"], 0u64, 0u64, [], ["ui-kit"], [], []),
+    ]
+    match solve_pack_v2(unrelated_conflict, "1.21.1", 0u64) {
+        .Ok { .. } => assert false,
+        .Err { error } => match error {
+            SolveError.VersionConflict { detail } => assert detail.contains("bar"),
+            _ => assert false,
+        },
+    }
+
+    // 5. When the only non-ambiguous release fails its own constraint, the forced ambiguous release reports AmbiguousProvides.
+    let forced_ambig: Vec<ModManifest> = [
+        mk_v2("app", "2.0.0", ["1.21.1"], 0u64, 0u64, [dep("ui-kit", "*")]),
+        mk_v2("app", "1.0.0", ["1.21.1"], 0u64, 0u64, [dep("foo", "=2.0.0")]),
+        mk_v2("foo", "1.0.0", ["1.21.1"], 0u64, 0u64, []),
+        mk_v2_ext("kit_a", "1.0.0", PkgKind.Kit, ["1.21.1"], 0u64, 0u64, [], ["ui-kit"], [], []),
+        mk_v2_ext("kit_b", "1.0.0", PkgKind.Kit, ["1.21.1"], 0u64, 0u64, [], ["ui-kit"], [], []),
+    ]
+    match solve_pack_v2(forced_ambig, "1.21.1", 0u64) {
+        .Ok { .. } => assert false,
+        .Err { error } => assert error == SolveError.AmbiguousProvides {
+            alias: "ui-kit"
+            first_provider: "kit_a"
+            second_provider: "kit_b"
+        },
+    }
+
+    // 6. Excluded release with ambiguous optional_deps succeeds; required single release preserves AmbiguousProvides.
+    let opt_excluded: Vec<ModManifest> = [
+        mk_v2_ext("app", "1.0.0", PkgKind.Mod, ["1.21.1"], 0u64, 0u64, [], [], [dep("ui-kit", "*")], []),
+        mk_v2("app", "2.0.0", ["1.21.1"], 0u64, 0u64, []),
+        mk_v2_ext("kit_a", "1.0.0", PkgKind.Kit, ["1.21.1"], 0u64, 0u64, [], ["ui-kit"], [], []),
+        mk_v2_ext("kit_b", "1.0.0", PkgKind.Kit, ["1.21.1"], 0u64, 0u64, [], ["ui-kit"], [], []),
+    ]
+    match solve_pack_v2(opt_excluded, "1.21.1", 0u64) {
+        .Ok { value } => assert t_find_entry_version(value.entries, "app") == "2.0.0",
+        .Err { .. } => assert false,
+    }
+    let opt_required: Vec<ModManifest> = [
+        mk_v2_ext("app", "1.0.0", PkgKind.Mod, ["1.21.1"], 0u64, 0u64, [], [], [dep("ui-kit", "*")], []),
+        mk_v2_ext("kit_a", "1.0.0", PkgKind.Kit, ["1.21.1"], 0u64, 0u64, [], ["ui-kit"], [], []),
+        mk_v2_ext("kit_b", "1.0.0", PkgKind.Kit, ["1.21.1"], 0u64, 0u64, [], ["ui-kit"], [], []),
+    ]
+    match solve_pack_v2(opt_required, "1.21.1", 0u64) {
+        .Ok { .. } => assert false,
+        .Err { error } => assert error == SolveError.AmbiguousProvides {
+            alias: "ui-kit"
+            first_provider: "kit_a"
+            second_provider: "kit_b"
+        },
+    }
+
+    // 7. Multiple required ambiguous packages report deterministically by ascending package id.
+    let multi_ambig_1: Vec<ModManifest> = [
+        mk_v2("z_app", "1.0.0", ["1.21.1"], 0u64, 0u64, [dep("z-kit", "*")]),
+        mk_v2("a_app", "1.0.0", ["1.21.1"], 0u64, 0u64, [dep("a-kit", "*")]),
+        mk_v2_ext("p1", "1.0.0", PkgKind.Kit, ["1.21.1"], 0u64, 0u64, [], ["a-kit", "z-kit"], [], []),
+        mk_v2_ext("p2", "1.0.0", PkgKind.Kit, ["1.21.1"], 0u64, 0u64, [], ["a-kit", "z-kit"], [], []),
+    ]
+    let multi_ambig_2: Vec<ModManifest> = [
+        mk_v2("a_app", "1.0.0", ["1.21.1"], 0u64, 0u64, [dep("a-kit", "*")]),
+        mk_v2("z_app", "1.0.0", ["1.21.1"], 0u64, 0u64, [dep("z-kit", "*")]),
+        mk_v2_ext("p2", "1.0.0", PkgKind.Kit, ["1.21.1"], 0u64, 0u64, [], ["a-kit", "z-kit"], [], []),
+        mk_v2_ext("p1", "1.0.0", PkgKind.Kit, ["1.21.1"], 0u64, 0u64, [], ["a-kit", "z-kit"], [], []),
+    ]
+    let expected_a: SolveError = SolveError.AmbiguousProvides {
+        alias: "a-kit"
+        first_provider: "p1"
+        second_provider: "p2"
+    }
+    match solve_pack_v2(multi_ambig_1, "1.21.1", 0u64) {
+        .Ok { .. } => assert false,
+        .Err { error } => assert error == expected_a,
+    }
+    match solve_pack_v2(multi_ambig_2, "1.21.1", 0u64) {
+        .Ok { .. } => assert false,
+        .Err { error } => assert error == expected_a,
+    }
+
+    // 8. Pinning a nonexistent app 3.0.0 reports VersionConflict with both 2.0.0 and 1.0.0 available.
+    let missing_ver: Vec<ModManifest> = [
+        mk_v2("app", "1.0.0", ["1.21.1"], 0u64, 0u64, [dep("ui-kit", "*")]),
+        mk_v2("app", "2.0.0", ["1.21.1"], 0u64, 0u64, []),
+        mk_v2("pin", "1.0.0", ["1.21.1"], 0u64, 0u64, [dep("app", "=3.0.0")]),
+        mk_v2_ext("kit_a", "1.0.0", PkgKind.Kit, ["1.21.1"], 0u64, 0u64, [], ["ui-kit"], [], []),
+        mk_v2_ext("kit_b", "1.0.0", PkgKind.Kit, ["1.21.1"], 0u64, 0u64, [], ["ui-kit"], [], []),
+    ]
+    match solve_pack_v2(missing_ver, "1.21.1", 0u64) {
+        .Ok { .. } => assert false,
+        .Err { error } => match error {
+            SolveError.VersionConflict { detail } => {
+                assert detail.contains("app") && detail.contains("2.0.0") && detail.contains("1.0.0")
+            },
+            _ => assert false,
+        },
+    }
+}
+
 test "emit_fused_dispatch_v2 resolves per-index namespaces and rejects collisions" {
     let colliding: Vec<ModManifest> = [
         mk_v2("a-b", "1.0.0", ["1.21.1"], 0u64, HOOK_INIT, []),
