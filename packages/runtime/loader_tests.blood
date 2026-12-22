@@ -748,7 +748,7 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
             assert mrt_svc_dispatch(svc, 0u64, slot, cross_op, 0u64, 0u32, 0u64, 0u32) == abi_vtable.SVC_ERR_UNKNOWN_OP
             svc += 1u32
         }
-        assert total_ops == 127u32
+        assert total_ops == 132u32
 
         // Contiguous OP_WW_CHUNK_FORCE (0x0814) and sparse OP_WW_SET_DAMAGE_OUT (0x0816); 0x0815 stays unassigned.
         let ww_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_WORLD_WRITE)
@@ -818,6 +818,7 @@ test "vtable_dispatch_roundtrip_via_all_11_bmod_layers" {
         nb.mouse_buttons = 5u32
         nb.scroll_y = -2.0f32
         nb.keys_down = bitmap_set(mut nb.keys_down, 65u32, true)
+        nb.prev_keys_down = bitmap_set(mut nb.prev_keys_down, 66u32, true)
         nb.key_mods = marrow.MOD_SHIFT
         nb.typed_chars.push(0x41u32)
         nb.typed_chars.push(0x42u32)
@@ -929,8 +930,10 @@ test "vtable_dispatch_roundtrip_via_all_11_bmod_layers" {
                 assert cp.x == 12.5f64 && cp.y == 64.25f64 && cp.z == -7.75f64
                 assert cp.yaw == 90.5f32 && cp.pitch == -12.25f32 && cp.partial_tick == 0.75f32
                 assert cp.dim == -1i32 && cp.pad == 0u64
+                assert marrow.Core.set_clipboard("clip")
+                assert marrow.Core.send_chat("hello")
 
-                // 1: Input (6)
+                // 1: Input (8)
                 assert marrow.Input.key_down(65u32)
                 let (mx, my): (f32, f32) = marrow.Input.mouse_pos()
                 assert mx > 12.0f32 && my > 34.0f32
@@ -939,6 +942,8 @@ test "vtable_dispatch_roundtrip_via_all_11_bmod_layers" {
                 let cbuf: [u32; 4] = [0u32; 4]
                 assert marrow.Input.typed_chars(mut cbuf) == 2u32 && cbuf[0u64] == 0x41u32 && cbuf[1u64] == 0x42u32
                 assert (marrow.Input.mods_mask() & marrow.MOD_SHIFT) != 0u8
+                assert marrow.Input.key_just_pressed(65u32)
+                assert marrow.Input.key_just_released(66u32)
 
                 // 2: Assets (3)
                 assert marrow.Assets.asset_exists(0xAAu64)
@@ -1015,6 +1020,7 @@ test "vtable_dispatch_roundtrip_via_all_11_bmod_layers" {
                 let sy: f32 = marrow.UiV2.scroll_offset("sc1", box_r, 200.0f32, 40.0f32, 10.0f32)
                 assert sy > 24.9f32 && sy < 25.1f32
                 marrow.UiV2.capture_mouse()
+                marrow.UiV2.set_focus(0x1234u64)
 
                 // 6: GpuV2 (11)
                 let mid: u32 = marrow.GpuV2.mesh_register(0xBEEFu64)
@@ -1128,7 +1134,7 @@ test "vtable_dispatch_roundtrip_via_all_11_bmod_layers" {
         }
 
         let distinct: u64 = std.sync.Shared.with_mutex<Vec<u32>, u64>(seen, |mut v: Vec<u32>| -> u64 { v.len() })
-        assert distinct == 119u64
+        assert distinct == 124u64
     }
 }
 
@@ -5142,7 +5148,7 @@ test "world_write_chunk_force_dispatch_coalesce_caps_and_zero_alloc" {
             vtable_addr: 0x1000_0000u64, host_ctx: 0u64, mod_slot: slot, granted_caps: abi_vtable.SVC_ALL_MASK,
         }
 
-        // Sim mode: force, dedup, coalesce to false, negative/extreme coords, and WorldRead.is_loaded sync.
+        // Sim mode (frame_addr == 0): force/release completes locally on b.sim without retaining in pending_chunk_forces.
         provide { LiveMrtInvoker(seen) } {
             provide { marrow.WorldWrite = marrow.BmodWorldWriteLayer(vctx), marrow.WorldRead = marrow.BmodWorldReadLayer(vctx) } {
                 assert marrow.WorldWrite.chunk_force(0i32, 5i32, -9i32, true)
@@ -5153,9 +5159,7 @@ test "world_write_chunk_force_dispatch_coalesce_caps_and_zero_alloc" {
             }
         }
         let b0: HostBridge = std.hot.box_take<HostBridge>(bh)
-        assert b0.pending_chunk_forces.len() == 2u64
-        assert b0.pending_chunk_forces[0u64] == PendingChunkForce { dim: 0i32, cx: 5i32, cz: -9i32, force: true }
-        assert b0.pending_chunk_forces[1u64] == PendingChunkForce { dim: -1i32, cx: std.i32.MIN, cz: std.i32.MAX, force: true }
+        assert b0.pending_chunk_forces.len() == 0u64
         assert svc_sim_forced_chunk_count(b0.sim) == 2u64
         std.hot.box_put<HostBridge>(bh, move b0)
 
@@ -5166,12 +5170,11 @@ test "world_write_chunk_force_dispatch_coalesce_caps_and_zero_alloc" {
             }
         }
         let b1: HostBridge = std.hot.box_take<HostBridge>(bh)
-        assert b1.pending_chunk_forces.len() == 2u64
-        assert b1.pending_chunk_forces[0u64] == PendingChunkForce { dim: 0i32, cx: 5i32, cz: -9i32, force: false }
+        assert b1.pending_chunk_forces.len() == 0u64
         assert svc_sim_forced_chunk_count(b1.sim) == 1u64
         std.hot.box_put<HostBridge>(bh, move b1)
 
-        // Zero-allocation dispatch on a warmed entry (coalesce in place + sim toggle + error paths).
+        // Zero-allocation dispatch on a warmed entry (sim toggle + error paths).
         let in_t_addr: u64 = RtC.mrt_alloc_zero(16u64)
         let in_f_addr: u64 = RtC.mrt_alloc_zero(16u64)
         let out_addr: u64 = RtC.mrt_alloc_zero(4u64)
@@ -5182,10 +5185,8 @@ test "world_write_chunk_force_dispatch_coalesce_caps_and_zero_alloc" {
         sys.SysC.msys_mem_write(in_f_addr, req_f)
         assert lt_zero_alloc_chunk_force(slot, in_t_addr, in_f_addr, out_addr, uh, bh)
 
-        // Live mode: stages and coalesces into pending_chunk_forces without mutating b.sim.
+        // Live mode (frame_addr != 0): returns false without mutating b.sim or pending_chunk_forces.
         let b_live: HostBridge = std.hot.box_take<HostBridge>(bh)
-        rt_pending_chunk_forces_clear(mut b_live)
-        assert b_live.pending_chunk_forces.len() == 0u64
         let sim_before: u64 = svc_sim_forced_chunk_count(b_live.sim)
         b_live.is_headless_sim = false
         b_live.frame_addr = in_t_addr
@@ -5193,49 +5194,51 @@ test "world_write_chunk_force_dispatch_coalesce_caps_and_zero_alloc" {
 
         provide { LiveMrtInvoker(seen) } {
             provide { marrow.WorldWrite = marrow.BmodWorldWriteLayer(vctx) } {
-                assert marrow.WorldWrite.chunk_force(0i32, 77i32, -88i32, true)
-                assert marrow.WorldWrite.chunk_force(0i32, 77i32, -88i32, false)
+                assert !marrow.WorldWrite.chunk_force(0i32, 77i32, -88i32, true)
+                assert !marrow.WorldWrite.chunk_force(0i32, 77i32, -88i32, false)
             }
         }
         let b_live2: HostBridge = std.hot.box_take<HostBridge>(bh)
-        assert b_live2.pending_chunk_forces.len() == 1u64
-        assert b_live2.pending_chunk_forces[0u64] == PendingChunkForce { dim: 0i32, cx: 77i32, cz: -88i32, force: false }
+        assert b_live2.pending_chunk_forces.len() == 0u64
         assert svc_sim_forced_chunk_count(b_live2.sim) == sim_before
+        b_live2.pending_chunk_forces.push(PendingChunkForce { dim: 0i32, cx: 1i32, cz: 2i32, force: true })
         std.hot.box_put<HostBridge>(bh, move b_live2)
 
-        // Reset clears pending_chunk_forces.
+        // Reset clears both pending_chunk_forces and every dimension's sim forced_chunks.
         reset_all_bridge_slot_states()
         let b_rst: HostBridge = std.hot.box_take<HostBridge>(bh)
         assert b_rst.pending_chunk_forces.len() == 0u64
+        assert svc_sim_forced_chunk_count(b_rst.sim) == 0u64
         std.hot.box_put<HostBridge>(bh, move b_rst)
 
-        // Capacity bound (4096): fill fresh bridge in sim mode, verify rejection, in-place coalesce, drain + sim cap.
+        // Forcing and releasing > 4096 distinct keys in sim mode never exhausts the cap while 0 remain forced.
         let _old_b: HostBridge = std.hot.box_take<HostBridge>(bh)
         let cap_b: HostBridge = HostBridge.new()
+        let cyc: i32 = 0i32
+        while cyc < 5000i32 {
+            assert svc_ww_chunk_force(mut cap_b, 0i32, cyc, 1i32, true)
+            assert svc_ww_chunk_force(mut cap_b, 0i32, cyc, 1i32, false)
+            cyc += 1i32
+        }
+        assert cap_b.pending_chunk_forces.len() == 0u64
+        assert svc_sim_forced_chunk_count(cap_b.sim) == 0u64
+
+        // Capacity bound (4096): simultaneous forced chunks reject new inserts until one is released.
         let ci: i32 = 0i32
         while ci < 4096i32 {
             assert svc_ww_chunk_force(mut cap_b, 0i32, ci, 0i32, true)
             ci += 1i32
         }
-        assert cap_b.pending_chunk_forces.len() == 4096u64
-        assert svc_sim_forced_chunk_count(cap_b.sim) == 4096u64
-        // New coordinate rejected at cap without growing queue or b.sim.
-        assert !svc_ww_chunk_force(mut cap_b, 0i32, 4096i32, 0i32, true)
-        assert !svc_ww_chunk_force(mut cap_b, 0i32, 4096i32, 0i32, false)
-        assert cap_b.pending_chunk_forces.len() == 4096u64
-        // Existing coordinate coalesces in place even when full.
-        assert svc_ww_chunk_force(mut cap_b, 0i32, 0i32, 0i32, true)
-        assert cap_b.pending_chunk_forces.len() == 4096u64
-        // After draining pending queue while b.sim stays at 4096, new force still fails without queueing.
-        cap_b.pending_chunk_forces.clear()
-        assert !svc_ww_chunk_force(mut cap_b, 0i32, 4096i32, 0i32, true)
         assert cap_b.pending_chunk_forces.len() == 0u64
-        // Releasing one chunk allows queueing and forcing the new chunk.
+        assert svc_sim_forced_chunk_count(cap_b.sim) == 4096u64
+        assert !svc_ww_chunk_force(mut cap_b, 0i32, 4096i32, 0i32, true)
+        assert svc_ww_chunk_force(mut cap_b, 0i32, 4096i32, 0i32, false)
+        assert svc_ww_chunk_force(mut cap_b, 0i32, 0i32, 0i32, true)
         assert svc_ww_chunk_force(mut cap_b, 0i32, 0i32, 0i32, false)
         assert svc_sim_forced_chunk_count(cap_b.sim) == 4095u64
         assert svc_ww_chunk_force(mut cap_b, 0i32, 4096i32, 0i32, true)
         assert svc_sim_forced_chunk_count(cap_b.sim) == 4096u64
-        assert cap_b.pending_chunk_forces.len() == 2u64
+        assert cap_b.pending_chunk_forces.len() == 0u64
         std.hot.box_put<HostBridge>(bh, move cap_b)
 
         // BmodWorldWriteLayer sees false at capacity (even for released (0,0,0)), true for already-forced (0,4096,0), and default body returns false.
@@ -5260,5 +5263,260 @@ test "world_write_chunk_force_dispatch_coalesce_caps_and_zero_alloc" {
         }
         RtC.mrt_slot_caps_set(slot, abi_vtable.SVC_ALL_MASK, BMOD_SLOT_FLAG_ACTIVE | BMOD_SLOT_FLAG_QUARANTINED)
         assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_WRITE, slot, marrow.OP_WW_CHUNK_FORCE, req_t, mut out1) == abi_vtable.SVC_ERR_DENIED
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lt_zero_alloc_v93_dispatch(
+    slot: u32,
+    p_focus: u64,
+    p_key: u64,
+    p_empty_str: u64,
+    p_bad_utf8: u64,
+    p_ctrl_chat: u64,
+    p_ok_chat: u64,
+    p_over_clip_hdr: u64,
+    p_over_chat_hdr: u64,
+    p_out: u64,
+    uh: u64,
+    bh: u64,
+) -> bool needs { sys.SysC } {
+    let caps: u64 = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_INPUT | abi_vtable.SVC_BIT_UI
+    let act: u32 = BMOD_SLOT_FLAG_ACTIVE
+    let quar: u32 = BMOD_SLOT_FLAG_ACTIVE | BMOD_SLOT_FLAG_QUARANTINED
+    let r_f1: i32 = svc_dispatch_with_handles(abi_vtable.SVC_UI, caps, act, 0u64, slot, marrow.OP_UI_SET_FOCUS, p_focus, 8u32, p_out, 0u32, uh, bh)
+    let r_f0: i32 = svc_dispatch_with_handles(abi_vtable.SVC_UI, caps, act, 0u64, slot, marrow.OP_UI_SET_FOCUS, p_focus, 8u32, p_out, 0u32, 0u64, bh)
+    let r_kp: i32 = svc_dispatch_with_handles(abi_vtable.SVC_INPUT, caps, act, 0u64, slot, marrow.OP_INPUT_KEY_JUST_PRESSED, p_key, 4u32, p_out, 1u32, uh, bh)
+    let r_kr: i32 = svc_dispatch_with_handles(abi_vtable.SVC_INPUT, caps, act, 0u64, slot, marrow.OP_INPUT_KEY_JUST_RELEASED, p_key, 4u32, p_out, 1u32, uh, bh)
+    let r_ce: i32 = svc_dispatch_with_handles(abi_vtable.SVC_CORE, caps, act, 0u64, slot, marrow.OP_CORE_SET_CLIPBOARD, p_empty_str, 4u32, p_out, 1u32, uh, bh)
+    let r_cu: i32 = svc_dispatch_with_handles(abi_vtable.SVC_CORE, caps, act, 0u64, slot, marrow.OP_CORE_SET_CLIPBOARD, p_bad_utf8, 7u32, p_out, 1u32, uh, bh)
+    let r_co: i32 = svc_dispatch_with_handles(abi_vtable.SVC_CORE, caps, act, 0u64, slot, marrow.OP_CORE_SET_CLIPBOARD, p_over_clip_hdr, 16389u32, p_out, 1u32, uh, bh)
+    let r_cq: i32 = svc_dispatch_with_handles(abi_vtable.SVC_CORE, caps, quar, 0u64, slot, marrow.OP_CORE_SET_CLIPBOARD, p_empty_str, 4u32, p_out, 1u32, uh, bh)
+    let r_me: i32 = svc_dispatch_with_handles(abi_vtable.SVC_CORE, caps, act, 0u64, slot, marrow.OP_CORE_SEND_CHAT, p_empty_str, 4u32, p_out, 1u32, uh, bh)
+    let r_mc: i32 = svc_dispatch_with_handles(abi_vtable.SVC_CORE, caps, act, 0u64, slot, marrow.OP_CORE_SEND_CHAT, p_ctrl_chat, 7u32, p_out, 1u32, uh, bh)
+    let r_mu: i32 = svc_dispatch_with_handles(abi_vtable.SVC_CORE, caps, act, 0u64, slot, marrow.OP_CORE_SEND_CHAT, p_bad_utf8, 7u32, p_out, 1u32, uh, bh)
+    let r_mo: i32 = svc_dispatch_with_handles(abi_vtable.SVC_CORE, caps, act, 0u64, slot, marrow.OP_CORE_SEND_CHAT, p_over_chat_hdr, 261u32, p_out, 1u32, uh, bh)
+    let r_mf: i32 = svc_dispatch_with_handles(abi_vtable.SVC_CORE, caps, act, 0u64, slot, marrow.OP_CORE_SEND_CHAT, p_ok_chat, 6u32, p_out, 1u32, uh, bh)
+    r_f1 == abi_vtable.SVC_ERR_OK
+        && r_f0 == abi_vtable.SVC_ERR_OK
+        && r_kp == 1i32
+        && r_kr == 1i32
+        && r_ce == 1i32
+        && r_cu == 1i32
+        && r_co == 1i32
+        && r_cq == abi_vtable.SVC_ERR_DENIED
+        && r_me == 1i32
+        && r_mc == 1i32
+        && r_mu == 1i32
+        && r_mo == 1i32
+        && r_mf == 1i32
+}
+
+priv fn lt_make_len_prefixed(body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(4u64 + body.len())
+    let hdr: [u8; 4] = [0u8; 4]
+    wire.put_u32_le(mut hdr, 0u64, body.len().to_u32())
+    let hi: u64 = 0u64
+    while hi < 4u64 {
+        out.push(hdr[hi])
+        hi += 1u64
+    }
+    let bi: u64 = 0u64
+    while bi < body.len() {
+        out.push(body[bi])
+        bi += 1u64
+    }
+    out
+}
+
+test "sdk_v2_focus_clipboard_chat_key_edges_runtime_dispatch_and_zero_alloc" {
+    provide { sys.SysC, RtC } {
+        assert abi_vtable.VTABLE_BYTES == 152u64
+        assert std.mem.size_of<abi_vtable.MarrowServiceVtable>() == 152u64
+        assert wire.ABI_SCHEMA_HASH == 0xDDF9_4665_9267_068Cu64
+
+        ensure_slots()
+        let bh: u64 = bridge_handle()
+        let uh: u64 = ui_handle()
+        let prev_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let prev_u: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+        let nb: HostBridge = HostBridge.new()
+        let cc: u64 = lt_alloc_ring(4096u64)
+        defer RtC.mrt_free(cc)
+        nb.ring_routes.is_dual = true
+        nb.ring_routes.client_cmd = cc
+        std.hot.box_put<HostBridge>(bh, move nb)
+        let nu: ui.UiContext = ui.UiContext.new()
+        ui.begin_frame_logical(mut nu, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        std.hot.box_put<ui.UiContext>(uh, move nu)
+        defer {
+            let _db: HostBridge = std.hot.box_take<HostBridge>(bh)
+            std.hot.box_put<HostBridge>(bh, move prev_b)
+            let _du: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+            std.hot.box_put<ui.UiContext>(uh, move prev_u)
+        }
+
+        let slot: u32 = BUILTIN_MOD_COUNT + 10u32
+        RtC.mrt_slot_caps_set(slot, abi_vtable.SVC_ALL_MASK, BMOD_SLOT_FLAG_ACTIVE)
+        defer RtC.mrt_slot_caps_set(slot, 0u64, 0u32)
+        let seen: std.sync.Shared<std.sync.Mutex<Vec<u32>>> = std.sync.Shared.new_mutex<Vec<u32>>(Vec.new<u32>())
+        defer std.sync.Shared.release_mutex<Vec<u32>>(move seen)
+        let vctx: marrow.VtableCallCtx = marrow.VtableCallCtx {
+            vtable_addr: 0x1000_0000u64, host_ctx: 0u64, mod_slot: slot, granted_caps: abi_vtable.SVC_ALL_MASK,
+        }
+
+        // 1. UiV2.set_focus with live uh -> promotes in OP_UI_TEXT_EDIT, stages on HostBridge, clears on 0 and uh == 0.
+        let search_h: u64 = prim.id_hash_full("jei.overlay.search")
+        let r: marrow.Rect = marrow.Rect { x: 4.0f32, y: 4.0f32, w: 120.0f32, h: 18.0f32 }
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.UiV2 = marrow.BmodUiLayer(vctx) } {
+                marrow.UiV2.set_focus(search_h)
+                let res: marrow.InputResult = marrow.UiV2.text_edit("jei.overlay.search", "abc", "", 64u32, r, 0u8)
+                assert res.focused
+                marrow.UiV2.set_focus(0u64)
+            }
+        }
+        let u_chk: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+        assert ui.focused_id(u_chk) == 0u64
+        std.hot.box_put<ui.UiContext>(uh, move u_chk)
+        let bad_f: [u8; 7] = [0u8; 7]
+        let empty: [u8; 0] = []
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot, marrow.OP_UI_SET_FOCUS, bad_f, mut empty) == abi_vtable.SVC_ERR_BAD_ARG
+        let p_f8: u64 = RtC.mrt_alloc_zero(8u64)
+        defer RtC.mrt_free(p_f8)
+        let f8: [u8; 8] = [0u8; 8]
+        assert marrow.encode_u64_resp(mut f8, search_h)
+        sys.SysC.msys_mem_write(p_f8, f8)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_UI, abi_vtable.SVC_BIT_UI, BMOD_SLOT_FLAG_ACTIVE, 0u64, slot, marrow.OP_UI_SET_FOCUS, p_f8, 8u32, 0u64, 0u32, 0u64, bh) == abi_vtable.SVC_ERR_OK
+        let bf: HostBridge = std.hot.box_take<HostBridge>(bh)
+        assert bf.pending_ui_focus_id == search_h && bf.sim.ui_focused_id == search_h
+        std.hot.box_put<HostBridge>(bh, move bf)
+
+        // 2. Input.key_just_pressed / key_just_released via keys_down, keys_tapped, and rt_advance_bridge_key_edges.
+        let bk: HostBridge = std.hot.box_take<HostBridge>(bh)
+        bk.keys_down = bitmap_set(mut bk.keys_down, 65u32, true)
+        bk.keys_tapped = bitmap_set(mut bk.keys_tapped, 70u32, true)
+        std.hot.box_put<HostBridge>(bh, move bk)
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.Input = marrow.BmodInputLayer(vctx) } {
+                assert marrow.Input.key_just_pressed(65u32) && !marrow.Input.key_just_released(65u32)
+                assert marrow.Input.key_just_pressed(70u32) && !marrow.Input.key_just_released(70u32)
+                assert !marrow.Input.key_just_pressed(512u32) && !marrow.Input.key_just_released(512u32)
+            }
+        }
+        let bk2: HostBridge = std.hot.box_take<HostBridge>(bh)
+        rt_advance_bridge_key_edges(mut bk2)
+        bk2.keys_down = bitmap_set(mut bk2.keys_down, 65u32, false)
+        std.hot.box_put<HostBridge>(bh, move bk2)
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.Input = marrow.BmodInputLayer(vctx) } {
+                assert !marrow.Input.key_just_pressed(65u32) && marrow.Input.key_just_released(65u32)
+                assert !marrow.Input.key_just_pressed(70u32)
+            }
+        }
+
+        // 3. Core.set_clipboard: valid, empty, invalid UTF-8, > 16384, quarantine, and CMD_CLIPBOARD flush.
+        let out1: [u8; 1] = [0xFFu8]
+        assert lt_raw_mrt_call(abi_vtable.SVC_CORE, slot, marrow.OP_CORE_SET_CLIPBOARD, empty, mut out1) == abi_vtable.SVC_ERR_BAD_ARG
+        let ok_clip_req: Vec<u8> = lt_make_len_prefixed("recipe:iron")
+        assert lt_raw_mrt_call(abi_vtable.SVC_CORE, slot, marrow.OP_CORE_SET_CLIPBOARD, ok_clip_req.view_of(), mut empty) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert lt_raw_mrt_call(abi_vtable.SVC_CORE, slot, marrow.OP_CORE_SET_CLIPBOARD, ok_clip_req.view_of(), mut out1) == 1i32 && out1[0u64] == 1u8
+        let bad_utf8_cases: [[u8; 3]; 3] = [
+            [0x80u8, 0x41u8, 0x42u8],
+            [0xC0u8, 0xAFu8, 0x41u8],
+            [0xEDu8, 0xA0u8, 0x80u8],
+        ]
+        let ui_i: u64 = 0u64
+        while ui_i < 3u64 {
+            let breq: Vec<u8> = lt_make_len_prefixed(bad_utf8_cases[ui_i])
+            out1[0u64] = 0xFFu8
+            assert lt_raw_mrt_call(abi_vtable.SVC_CORE, slot, marrow.OP_CORE_SET_CLIPBOARD, breq.view_of(), mut out1) == 1i32 && out1[0u64] == 0u8
+            ui_i += 1u64
+        }
+        let trunc_u8: Vec<u8> = lt_make_len_prefixed([0xE2u8, 0x82u8])
+        assert lt_raw_mrt_call(abi_vtable.SVC_CORE, slot, marrow.OP_CORE_SET_CLIPBOARD, trunc_u8.view_of(), mut out1) == 1i32 && out1[0u64] == 0u8
+        let big_clip: Vec<u8> = lt_make_len_prefixed(Vec.filled<u8>(marrow.CLIPBOARD_MAX_BYTES + 1u64, 'a').view_of())
+        assert lt_raw_mrt_call(abi_vtable.SVC_CORE, slot, marrow.OP_CORE_SET_CLIPBOARD, big_clip.view_of(), mut out1) == 1i32 && out1[0u64] == 0u8
+        let exact_clip: Vec<u8> = lt_make_len_prefixed(Vec.filled<u8>(marrow.CLIPBOARD_MAX_BYTES, 'z').view_of())
+        assert lt_raw_mrt_call(abi_vtable.SVC_CORE, slot, marrow.OP_CORE_SET_CLIPBOARD, exact_clip.view_of(), mut out1) == 1i32 && out1[0u64] == 1u8
+        assert lt_raw_mrt_call(abi_vtable.SVC_CORE, slot, marrow.OP_CORE_SET_CLIPBOARD, ok_clip_req.view_of(), mut out1) == 1i32 && out1[0u64] == 1u8
+        // Quarantined slot cannot overwrite pending_clipboard.
+        RtC.mrt_slot_caps_set(slot, abi_vtable.SVC_ALL_MASK, BMOD_SLOT_FLAG_ACTIVE | BMOD_SLOT_FLAG_QUARANTINED)
+        let blocked_clip: Vec<u8> = lt_make_len_prefixed("blocked")
+        assert lt_raw_mrt_call(abi_vtable.SVC_CORE, slot, marrow.OP_CORE_SET_CLIPBOARD, blocked_clip.view_of(), mut out1) == abi_vtable.SVC_ERR_DENIED
+        RtC.mrt_slot_caps_set(slot, abi_vtable.SVC_ALL_MASK, BMOD_SLOT_FLAG_ACTIVE)
+        let bc: HostBridge = std.hot.box_take<HostBridge>(bh)
+        assert bc.pending_clipboard == .Some("recipe:iron")
+        assert rt_flush_pending_clipboard(mut bc)
+        assert bc.pending_clipboard.is_none()
+        std.hot.box_put<HostBridge>(bh, move bc)
+        let pop_buf: [u8; 64] = [0u8; 64]
+        let .Some((cop, cfl, cplen)) = dual_ring_cmd_pop(cc, mut pop_buf) else { assert false; return }
+        assert cop == wire.CMD_CLIPBOARD && cfl == 0u16 && cplen == 15u32
+        assert pop_buf[0u64] == CLIPBOARD_CMD_OP_WRITE && pop_buf[1u64] == 0u8 && pop_buf[2u64] == 0u8 && pop_buf[3u64] == 0u8
+
+        // 4. Core.send_chat: valid, empty, > 256, ctrl chars, invalid UTF-8, cap 64, flush, reset.
+        let empty_req: Vec<u8> = lt_make_len_prefixed(empty)
+        assert lt_raw_mrt_call(abi_vtable.SVC_CORE, slot, marrow.OP_CORE_SEND_CHAT, empty_req.view_of(), mut out1) == 1i32 && out1[0u64] == 0u8
+        let big_chat: Vec<u8> = lt_make_len_prefixed(Vec.filled<u8>(marrow.CHAT_MAX_BYTES + 1u64, 'x').view_of())
+        assert lt_raw_mrt_call(abi_vtable.SVC_CORE, slot, marrow.OP_CORE_SEND_CHAT, big_chat.view_of(), mut out1) == 1i32 && out1[0u64] == 0u8
+        let ctrl_req: Vec<u8> = lt_make_len_prefixed(['a', 0x1Fu8, 'b'])
+        let del_req: Vec<u8> = lt_make_len_prefixed(['a', 0x7Fu8, 'b'])
+        let bad_u_req: Vec<u8> = lt_make_len_prefixed(bad_utf8_cases[0u64])
+        assert lt_raw_mrt_call(abi_vtable.SVC_CORE, slot, marrow.OP_CORE_SEND_CHAT, ctrl_req.view_of(), mut out1) == 1i32 && out1[0u64] == 0u8
+        assert lt_raw_mrt_call(abi_vtable.SVC_CORE, slot, marrow.OP_CORE_SEND_CHAT, del_req.view_of(), mut out1) == 1i32 && out1[0u64] == 0u8
+        assert lt_raw_mrt_call(abi_vtable.SVC_CORE, slot, marrow.OP_CORE_SEND_CHAT, bad_u_req.view_of(), mut out1) == 1i32 && out1[0u64] == 0u8
+        let exact_chat: Vec<u8> = lt_make_len_prefixed(Vec.filled<u8>(marrow.CHAT_MAX_BYTES, 'm').view_of())
+        assert lt_raw_mrt_call(abi_vtable.SVC_CORE, slot, marrow.OP_CORE_SEND_CHAT, exact_chat.view_of(), mut out1) == 1i32 && out1[0u64] == 1u8
+        let bch: HostBridge = std.hot.box_take<HostBridge>(bh)
+        assert rt_flush_pending_chats(mut bch) == 1u64 && bch.pending_chats.len() == 0u64
+        std.hot.box_put<HostBridge>(bh, move bch)
+        let pop_big: [u8; 300] = [0u8; 300]
+        let .Some((mop, mfl, mplen)) = dual_ring_cmd_pop(cc, mut pop_big) else { assert false; return }
+        assert mop == wire.CMD_CHAT && mfl == 0u16 && mplen == 256u32
+
+        let ok_chat: Vec<u8> = lt_make_len_prefixed("hi")
+        let qi: u64 = 0u64
+        while qi < marrow.CHAT_MAX_PENDING {
+            assert lt_raw_mrt_call(abi_vtable.SVC_CORE, slot, marrow.OP_CORE_SEND_CHAT, ok_chat.view_of(), mut out1) == 1i32 && out1[0u64] == 1u8
+            qi += 1u64
+        }
+        assert lt_raw_mrt_call(abi_vtable.SVC_CORE, slot, marrow.OP_CORE_SEND_CHAT, ok_chat.view_of(), mut out1) == 1i32 && out1[0u64] == 0u8
+
+        // 5. Zero-allocation dispatch probe (including oversized clipboard/chat pre-check and full chat queue).
+        let p_key: u64 = RtC.mrt_alloc_zero(4u64)
+        let p_es: u64 = RtC.mrt_alloc_zero(4u64)
+        let p_bu: u64 = RtC.mrt_alloc_zero(8u64)
+        let p_cc: u64 = RtC.mrt_alloc_zero(8u64)
+        let p_oc: u64 = RtC.mrt_alloc_zero(8u64)
+        let p_ov_clip: u64 = RtC.mrt_alloc_zero(4u64)
+        let p_ov_chat: u64 = RtC.mrt_alloc_zero(4u64)
+        let p_out: u64 = RtC.mrt_alloc_zero(4u64)
+        defer RtC.mrt_free(p_key)
+        defer RtC.mrt_free(p_es)
+        defer RtC.mrt_free(p_bu)
+        defer RtC.mrt_free(p_cc)
+        defer RtC.mrt_free(p_oc)
+        defer RtC.mrt_free(p_ov_clip)
+        defer RtC.mrt_free(p_ov_chat)
+        defer RtC.mrt_free(p_out)
+        raw_write_u32(p_key, 65u32)
+        raw_write_u32(p_es, 0u32)
+        sys.SysC.msys_mem_write(p_bu, bad_u_req.view_of())
+        sys.SysC.msys_mem_write(p_cc, ctrl_req.view_of())
+        sys.SysC.msys_mem_write(p_oc, ok_chat.view_of())
+        raw_write_u32(p_ov_clip, (marrow.CLIPBOARD_MAX_BYTES + 1u64).to_u32())
+        raw_write_u32(p_ov_chat, (marrow.CHAT_MAX_BYTES + 1u64).to_u32())
+        assert lt_zero_alloc_v93_dispatch(slot, p_f8, p_key, p_es, p_bu, p_cc, p_oc, p_ov_clip, p_ov_chat, p_out, uh, bh)
+
+        // 6. reset_all_bridge_slot_states clears pending focus, clipboard, chats, and prev_keys_down.
+        assert lt_raw_mrt_call(abi_vtable.SVC_CORE, slot, marrow.OP_CORE_SET_CLIPBOARD, ok_clip_req.view_of(), mut out1) == 1i32
+        reset_all_bridge_slot_states()
+        let br: HostBridge = std.hot.box_take<HostBridge>(bh)
+        assert br.pending_ui_focus_id == 0u64
+        assert br.pending_clipboard.is_none()
+        assert br.pending_chats.len() == 0u64
+        assert !bitmap_get(br.prev_keys_down, 65u32)
+        std.hot.box_put<HostBridge>(bh, move br)
     }
 }

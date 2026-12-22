@@ -574,6 +574,15 @@ priv fn reset_all_bridge_slot_states() needs { RtC } {
     rt_slot_mod_ids_reset_all(mut b)
     world_mirror.PortBus.clear(mut b.port_bus)
     rt_pending_chunk_forces_clear(mut b)
+    let di: u64 = 0u64
+    while di < b.sim.dims.len() {
+        b.sim.dims[di].forced_chunks.clear()
+        di += 1u64
+    }
+    rt_pending_ui_focus_clear(mut b)
+    rt_pending_clipboard_clear(mut b)
+    rt_pending_chats_clear(mut b)
+    b.prev_keys_down = [0u64; 8]
 }
 
 priv fn deactivate_fused_siblings_c_and_loader(mut ldr: BmodLoader, base_slot: u32) -> (u32, u32) needs { RtC } {
@@ -2039,6 +2048,43 @@ priv fn svc_decode_str_only(src: [u8]) -> Option<str> {
     .Some(move s)
 }
 
+@budget(max_heap_allocs: 0)
+priv fn svc_decode_raw_bytes_only(src: [u8]) -> Option<[u8]> {
+    if src.len() < 4u64 {
+        return .None
+    }
+    let n: u64 = wire.get_u32_le(src, 0u64).to_u64()
+    if n > src.len() - 4u64 || 4u64 + n != src.len() {
+        return .None
+    }
+    .Some(src[4u64..(4u64 + n)])
+}
+
+@budget(max_heap_allocs: 0)
+priv fn svc_has_ctrl_byte(raw: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let c: u8 = raw[i]
+        if c < 0x20u8 || c == 0x7Fu8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn svc_stage_ui_focus(bh: u64, id: u64, sync_sim_always: bool) {
+    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+    b.pending_ui_focus_id = id
+    if sync_sim_always || b.frame_addr == 0u64 {
+        b.sim.ui_focused_id = id
+        if id == 0u64 || (b.sim.focused_id.len() > 0u64 && prim.id_hash_full(b.sim.focused_id) != id) {
+            b.sim.focused_id = ""
+        }
+    }
+    std.hot.box_put<HostBridge>(bh, move b)
+}
+
 priv fn svc_safe_ui_scale(scale: f32) -> f32 {
     if std.f32.is_finite(scale) && scale > 0.0f32 { scale } else { 1.0f32 }
 }
@@ -2537,6 +2583,40 @@ priv fn svc_dispatch_core(
             return abi_vtable.SVC_ERR_BAD_ARG
         }
         svc_reply_bytes(out_ptr, out_cap, out_buf)
+    } else if op == marrow.OP_CORE_SET_CLIPBOARD {
+        let .Some(raw) = svc_decode_raw_bytes_only(in_bytes) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let n: u64 = raw.len()
+        if n > marrow.CLIPBOARD_MAX_BYTES || svc_utf8_clamped_len(raw, false) != n {
+            return svc_reply_bool(out_ptr, out_cap, false)
+        }
+        let text: str = if n == 0u64 { "" } else { bytes_to_str(raw) }
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        if b.frame_addr == 0u64 {
+            b.sim.clipboard = if n == 0u64 { "" } else { text.clone() }
+        }
+        b.pending_clipboard = .Some(move text)
+        std.hot.box_put<HostBridge>(bh, move b)
+        svc_reply_bool(out_ptr, out_cap, true)
+    } else if op == marrow.OP_CORE_SEND_CHAT {
+        let .Some(raw) = svc_decode_raw_bytes_only(in_bytes) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let n: u64 = raw.len()
+        if n == 0u64 || n > marrow.CHAT_MAX_BYTES || svc_has_ctrl_byte(raw) || svc_utf8_clamped_len(raw, false) != n {
+            return svc_reply_bool(out_ptr, out_cap, false)
+        }
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        if b.pending_chats.len() >= marrow.CHAT_MAX_PENDING {
+            std.hot.box_put<HostBridge>(bh, move b)
+            return svc_reply_bool(out_ptr, out_cap, false)
+        }
+        let text: str = bytes_to_str(raw)
+        if b.frame_addr == 0u64 {
+            b.sim.pending_chats.push(text.clone())
+        }
+        b.pending_chats.push(move text)
+        std.hot.box_put<HostBridge>(bh, move b)
+        svc_reply_bool(out_ptr, out_cap, true)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }
@@ -2665,6 +2745,21 @@ priv fn svc_dispatch_input(
         if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
         let mods: u8 = provide { RuntimeHost(bh) } { marrow.Host.key_mods() }
         svc_reply_u8(out_ptr, out_cap, mods)
+    } else if op == marrow.OP_INPUT_KEY_JUST_PRESSED {
+        if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(key) = marrow.decode_u32_resp(in_bytes) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let pressed: bool = bitmap_get(b.keys_tapped, key)
+            || (bitmap_get(b.keys_down, key) && !bitmap_get(b.prev_keys_down, key))
+        std.hot.box_put<HostBridge>(bh, move b)
+        svc_reply_bool(out_ptr, out_cap, pressed)
+    } else if op == marrow.OP_INPUT_KEY_JUST_RELEASED {
+        if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(key) = marrow.decode_u32_resp(in_bytes) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let released: bool = !bitmap_get(b.keys_down, key) && bitmap_get(b.prev_keys_down, key)
+        std.hot.box_put<HostBridge>(bh, move b)
+        svc_reply_bool(out_ptr, out_cap, released)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }
@@ -3043,6 +3138,7 @@ priv fn svc_dispatch_ui_bytes(
         let .Some(rect) = svc_take_rect(mut r) else { return abi_vtable.SVC_ERR_BAD_ARG }
         let .Some(opts) = r.read_u8() else { return abi_vtable.SVC_ERR_BAD_ARG }
         if r.remaining() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        ui.apply_pending_focus(mut ctx, id)
         let read_only: bool = (opts & marrow.EDIT_FLAG_READ_ONLY) != 0u8
         let res: marrow.InputResult = if read_only {
             let inter: marrow.Interaction = ui.sense(mut ctx, id, marrow.UiRole.Input, val, rect)
@@ -3349,6 +3445,14 @@ priv fn svc_dispatch_ui_bytes(
     } else if op == marrow.OP_UI_CAPTURE_MOUSE {
         if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
         ui.set_capture_mouse(mut ctx, true)
+        abi_vtable.SVC_ERR_OK
+    } else if op == marrow.OP_UI_SET_FOCUS {
+        if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(id) = marrow.decode_u64_resp(in_bytes) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        ui.set_focus(mut ctx, id)
+        if bh != 0u64 {
+            svc_stage_ui_focus(bh, id, false)
+        }
         abi_vtable.SVC_ERR_OK
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
@@ -3914,45 +4018,25 @@ priv fn svc_sim_forced_chunk_count(st: marrow.SimState) -> u64 {
 }
 
 priv fn svc_ww_chunk_force(mut b: HostBridge, dim: i32, cx: i32, cz: i32, force: bool) -> bool {
-    let existing: Option<u64> = .None
-    let i: u64 = 0u64
-    while i < b.pending_chunk_forces.len() {
-        let e: PendingChunkForce = b.pending_chunk_forces[i]
-        if e.dim == dim && e.cx == cx && e.cz == cz {
-            existing = .Some(i)
-            break
-        }
-        i += 1u64
-    }
-    if existing.is_none() && b.pending_chunk_forces.len() >= marrow.WORLD_MAX_FORCED_CHUNKS {
+    if b.frame_addr != 0u64 {
         return false
     }
-    if !rt_bridge_uses_live_world(b) {
-        let key: u64 = marrow.pack_chunk_pos(cx, cz)
-        if force {
-            let already_forced: bool = if svc_find_dim_idx(b.sim, dim) is .Some(didx) {
-                b.sim.dims[didx].forced_chunks.contains(key)
-            } else {
-                false
-            }
-            if !already_forced {
-                if svc_sim_forced_chunk_count(b.sim) >= marrow.WORLD_MAX_FORCED_CHUNKS {
-                    return false
-                }
-                let didx: u64 = svc_ensure_dim_idx(mut b.sim, dim)
-                let _: bool = b.sim.dims[didx].forced_chunks.insert(key)
-            }
-        } else if svc_find_dim_idx(b.sim, dim) is .Some(didx) {
-            let _: bool = b.sim.dims[didx].forced_chunks.remove(key)
+    let key: u64 = marrow.pack_chunk_pos(cx, cz)
+    if force {
+        let already_forced: bool = if svc_find_dim_idx(b.sim, dim) is .Some(didx) {
+            b.sim.dims[didx].forced_chunks.contains(key)
+        } else {
+            false
         }
-    }
-    match existing {
-        .Some(idx) => {
-            b.pending_chunk_forces[idx].force = force
-        },
-        .None => {
-            b.pending_chunk_forces.push(PendingChunkForce { dim: dim, cx: cx, cz: cz, force: force })
-        },
+        if !already_forced {
+            if svc_sim_forced_chunk_count(b.sim) >= marrow.WORLD_MAX_FORCED_CHUNKS {
+                return false
+            }
+            let didx: u64 = svc_ensure_dim_idx(mut b.sim, dim)
+            let _: bool = b.sim.dims[didx].forced_chunks.insert(key)
+        }
+    } else if svc_find_dim_idx(b.sim, dim) is .Some(didx) {
+        let _: bool = b.sim.dims[didx].forced_chunks.remove(key)
     }
     true
 }
@@ -4560,7 +4644,8 @@ priv fn svc_ui_op_needs_owner_mod(op: u32) -> bool {
         || op == marrow.OP_UI_PUSH_LAYER
         || op == marrow.OP_UI_POP_LAYER
         || op == marrow.OP_UI_TOOLTIP
-        || op == marrow.OP_UI_CAPTURE_MOUSE)
+        || op == marrow.OP_UI_CAPTURE_MOUSE
+        || op == marrow.OP_UI_SET_FOCUS)
 }
 
 // Returns `true` only for opcodes whose dispatch reads `HostBridge.active_mod_slot`
@@ -4607,6 +4692,19 @@ priv fn svc_dispatch_decoded(
         svc_dispatch_admin(bh, op, in_bytes)
     } else if svc_id == abi_vtable.SVC_UI {
         if uh == 0u64 {
+            if op == marrow.OP_UI_SET_FOCUS {
+                if bh == 0u64 {
+                    return abi_vtable.SVC_ERR_UNSUPPORTED
+                }
+                if in_bytes.len() != 8u64 {
+                    return abi_vtable.SVC_ERR_BAD_ARG
+                }
+                let .Some(id) = marrow.decode_u64_resp(in_bytes) else {
+                    return abi_vtable.SVC_ERR_BAD_ARG
+                }
+                svc_stage_ui_focus(bh, id, true)
+                return abi_vtable.SVC_ERR_OK
+            }
             return abi_vtable.SVC_ERR_UNSUPPORTED
         }
         let ctx: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
@@ -4747,6 +4845,30 @@ priv fn svc_dispatch_with_handles(
         let stack_buf: [u8; 256] = [0u8; 256]
         let n: u64 = svc_read_in_stack(in_ptr, in_len, mut stack_buf)
         return svc_dispatch_decoded(svc_id, mod_slot, op, stack_buf[0u64..n], out_ptr, out_cap, uh, bh)
+    }
+    if svc_id == abi_vtable.SVC_CORE
+        && (op == marrow.OP_CORE_SET_CLIPBOARD || op == marrow.OP_CORE_SEND_CHAT)
+    {
+        let hdr: [u8; 4] = [0u8; 4]
+        sys.SysC.msys_mem_copy(in_ptr, mut hdr)
+        let decl: u64 = wire.get_u32_le(hdr, 0u64).to_u64()
+        if decl > in_len.to_u64() - 4u64 || 4u64 + decl != in_len.to_u64() {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if out_cap < 1u32 {
+            return abi_vtable.SVC_ERR_TOO_SMALL
+        }
+        if bh == 0u64 {
+            return abi_vtable.SVC_ERR_UNSUPPORTED
+        }
+        let max_n: u64 = if op == marrow.OP_CORE_SET_CLIPBOARD {
+            marrow.CLIPBOARD_MAX_BYTES
+        } else {
+            marrow.CHAT_MAX_BYTES
+        }
+        if decl > max_n {
+            return svc_reply_bool(out_ptr, out_cap, false)
+        }
     }
     let req: Vec<u8> = svc_read_in_bytes(in_ptr, in_len)
     svc_dispatch_decoded(svc_id, mod_slot, op, req.view_of(), out_ptr, out_cap, uh, bh)

@@ -313,6 +313,8 @@ pub struct HostBridge {
     pub keys_down: [u64; 8]
     /// 512-bit bitmap of keys tapped for the active hook (tick or frame).
     pub keys_tapped: [u64; 8]
+    /// 512-bit bitmap of keys held during the previous frame (updated by `rt_advance_bridge_key_edges`).
+    pub prev_keys_down: [u64; 8]
     /// Active modifier key bitmask (`marrow.MOD_*`).
     pub key_mods: u8
     /// Unicode scalar values typed during the current frame.
@@ -440,6 +442,12 @@ pub struct HostBridge {
     pub pending_terrain_regions: Vec<marrow.TerrainRegionSubmit>
     /// Coalesced chunk force-load requests staged by `WorldWrite.chunk_force` (bounded by `marrow.WORLD_MAX_FORCED_CHUNKS`).
     pub pending_chunk_forces: Vec<PendingChunkForce>
+    /// Pending numeric widget focus ID staged by `UiV2.set_focus` (`0` when unset or cleared).
+    pub pending_ui_focus_id: u64
+    /// Most recent UTF-8 clipboard write staged by `Core.set_clipboard` (awaiting `wire.CMD_CLIPBOARD` `op = 1` flush).
+    pub pending_clipboard: Option<str>
+    /// Queued UTF-8 chat messages staged by `Core.send_chat` (bounded by `marrow.CHAT_MAX_PENDING`, awaiting `wire.CMD_CHAT` flush).
+    pub pending_chats: Vec<str>
     /// Optional lookup map from packed resource key bits or canonical `xxh64("ns:path", 0)` hash to UTF-8 `"ns:path"` name.
     pub item_id_names: Map<u64, str>
     /// Frame interpolation fraction within the active tick (`0.0..1.0`).
@@ -839,6 +847,7 @@ pub fn HostBridge.new() -> HostBridge {
         scroll_y: 0.0f32,
         keys_down: [0u64; 8],
         keys_tapped: [0u64; 8],
+        prev_keys_down: [0u64; 8],
         key_mods: 0u8,
         typed_chars: Vec.new<u32>(),
         gl_ready: false,
@@ -901,6 +910,9 @@ pub fn HostBridge.new() -> HostBridge {
         last_terrain_host_pass: 0xFFu8,
         pending_terrain_regions: Vec.new<marrow.TerrainRegionSubmit>(),
         pending_chunk_forces: Vec.new<PendingChunkForce>(),
+        pending_ui_focus_id: 0u64,
+        pending_clipboard: .None,
+        pending_chats: Vec.new<str>(),
         item_id_names: Map.new<u64, str>(),
         partial_tick: 0.0f32,
         current_event: marrow.event_context_empty(),
@@ -955,9 +967,94 @@ pub fn rt_state_handles_reset_all(mut b: HostBridge) {
     }
 }
 
+/// `wire.CMD_CLIPBOARD` sub-operation byte requesting an OS clipboard UTF-8 write (`1`).
+pub const CLIPBOARD_CMD_OP_WRITE: u8 = 1u8
+
 /// Clears all queued chunk force-load requests staged on `b`.
 pub fn rt_pending_chunk_forces_clear(mut b: HostBridge) {
     b.pending_chunk_forces.clear()
+}
+
+/// Clears the pending numeric UI focus target staged on `b`.
+@budget(max_heap_allocs: 0)
+pub fn rt_pending_ui_focus_clear(mut b: HostBridge) {
+    b.pending_ui_focus_id = 0u64
+}
+
+/// Clears any pending UTF-8 clipboard write staged on `b`.
+pub fn rt_pending_clipboard_clear(mut b: HostBridge) {
+    b.pending_clipboard = .None
+}
+
+/// Clears all queued UTF-8 chat messages staged on `b`.
+pub fn rt_pending_chats_clear(mut b: HostBridge) {
+    b.pending_chats.clear()
+}
+
+/// Snapshots `b.keys_down` into `b.prev_keys_down` and clears `b.keys_tapped`
+/// after a frame finishes so `Input.key_just_pressed` and `Input.key_just_released`
+/// reflect single-frame edges without allocating.
+@budget(max_heap_allocs: 0)
+pub fn rt_advance_bridge_key_edges(mut b: HostBridge) {
+    let i: u64 = 0u64
+    while i < 8u64 {
+        b.prev_keys_down[i] = b.keys_down[i]
+        b.keys_tapped[i] = 0u64
+        i += 1u64
+    }
+}
+
+/// Drains `b.pending_clipboard` and emits a `wire.CMD_CLIPBOARD` (`op = CLIPBOARD_CMD_OP_WRITE`)
+/// command via `rt_bridge_cmd_push` when a command ring is attached.
+/// Returns `true` when nothing was queued, no ring is bound, or the push succeeded.
+pub fn rt_flush_pending_clipboard(mut b: HostBridge) -> bool needs { sys.SysC } {
+    let .Some(text) = std.mem.take<Option<str>>(mut b.pending_clipboard) else {
+        return true
+    }
+    if !rt_bridge_has_cmd_ring(b) {
+        return true
+    }
+    let raw: [u8] = text
+    let n: u64 = raw.len()
+    if n <= 256u64 {
+        let buf: [u8; 260] = [0u8; 260]
+        buf[0u64] = CLIPBOARD_CMD_OP_WRITE
+        let i: u64 = 0u64
+        while i < n {
+            buf[4u64 + i] = raw[i]
+            i += 1u64
+        }
+        return rt_bridge_cmd_push(b, wire.CMD_CLIPBOARD, 0u16, buf[0u64..(4u64 + n)])
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64 + n)
+    buf.push_byte(CLIPBOARD_CMD_OP_WRITE)
+    buf.push_byte(0u8)
+    buf.push_byte(0u8)
+    buf.push_byte(0u8)
+    buf.push_bytes(raw)
+    rt_bridge_cmd_push(b, wire.CMD_CLIPBOARD, 0u16, buf.view_of())
+}
+
+/// Drains `b.pending_chats` and emits each message as a `wire.CMD_CHAT` command via
+/// `rt_bridge_cmd_push` when a command ring is attached, returning the count pushed.
+pub fn rt_flush_pending_chats(mut b: HostBridge) -> u64 needs { sys.SysC } {
+    if b.pending_chats.len() == 0u64 {
+        return 0u64
+    }
+    let msgs: Vec<str> = std.mem.replace<Vec<str>>(mut b.pending_chats, Vec.new<str>())
+    if !rt_bridge_has_cmd_ring(b) {
+        return 0u64
+    }
+    let pushed: u64 = 0u64
+    let i: u64 = 0u64
+    while i < msgs.len() {
+        let raw: [u8] = msgs[i]
+        if rt_bridge_cmd_push(b, wire.CMD_CHAT, 0u16, raw) {
+            pushed += 1u64
+        }
+        i += 1u64
+    }
+    pushed
 }
 
 priv fn empty_slot_mod_ids() -> Vec<str> {

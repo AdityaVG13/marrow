@@ -1475,3 +1475,67 @@ test "clip scope isolates leaked base clips, pop_clip over-pops, and overflow wi
     assert ctx.clip_depth == 2u8
     assert ctx.clip_rects_48.len() == 2u64
 }
+
+@budget(max_heap_allocs: 0)
+priv fn hot_focus_ops_zero_alloc(mut ctx: UiContext, id_a: u64, id_b: u64) -> bool {
+    set_focus(mut ctx, id_a)
+    let got_a: u64 = focused_id(ctx)
+    set_focus(mut ctx, id_b)
+    let got_b: u64 = focused_id(ctx)
+    set_focus(mut ctx, 0u64)
+    let got_z: u64 = focused_id(ctx)
+    set_focus(mut ctx, id_a)
+    clear_focus(mut ctx)
+    let got_c: u64 = focused_id(ctx)
+    got_a == id_a && got_b == id_b && got_z == 0u64 && got_c == 0u64
+}
+
+test "set_focus_clear_focus_focused_id_zero_alloc_and_frame_isolation" {
+    let ctx: UiContext = UiContext.new()
+    ctx.owner_mod = "jei"
+    let search_h: u64 = prim.id_hash_full("mod:jei/jei.overlay.search")
+    let other_h: u64 = prim.id_hash_full("mod:jei/other")
+    assert search_h != 0u64 && other_h != 0u64 && search_h != other_h
+    assert focused_id(ctx) == 0u64
+
+    // 1. Zero-alloc set, switch, 0-clear, and clear_focus.
+    assert hot_focus_ops_zero_alloc(mut ctx, search_h, other_h)
+    assert ctx.focused_id == ""
+
+    // 2. Unconsumed pending focus does not leak across begin_frame.
+    set_focus(mut ctx, search_h)
+    assert focused_id(ctx) == search_h
+    begin_frame_logical(mut ctx, 640i32, 360i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    ctx.owner_mod = "jei"
+    assert focused_id(ctx) == 0u64
+
+    // 3. Matching widget consumes pending focus, persists across begin_frame, and clears cleanly.
+    let r: marrow.Rect = marrow.Rect { x: 10.0f32, y: 10.0f32, w: 120.0f32, h: 18.0f32 }
+    set_focus(mut ctx, search_h)
+    apply_pending_focus(mut ctx, "other")
+    assert ctx.focused_id == "" && focused_id(ctx) == search_h
+    apply_pending_focus(mut ctx, "jei.overlay.search")
+    let ev: TextFieldEvent = draw_text_field(mut ctx, "jei.overlay.search", r, "Search...", 64u32)
+    assert ev.focused
+    assert ctx.focused_id == "mod:jei/jei.overlay.search"
+    assert focused_id(ctx) == search_h
+
+    begin_frame_logical(mut ctx, 640i32, 360i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    ctx.owner_mod = "jei"
+    assert focused_id(ctx) == search_h
+
+    // 4. Setting focus to a different ID clears the previous string focus; clear_focus resets to 0.
+    set_focus(mut ctx, other_h)
+    assert ctx.focused_id == "" && focused_id(ctx) == other_h
+    let inter: marrow.Interaction = sense(mut ctx, "other", marrow.UiRole.Input, "Other", r)
+    assert inter.focused && ctx.focused_id == "mod:jei/other" && focused_id(ctx) == other_h
+
+    // Cross-mod owner isolation: pending hash for mod:jei/search must not match mod:enderio/search.
+    ctx.owner_mod = "enderio"
+    let jei_s: u64 = prim.id_hash_full("mod:jei/search")
+    set_focus(mut ctx, jei_s)
+    apply_pending_focus(mut ctx, "search")
+    assert ctx.focused_id == "" && focused_id(ctx) == jei_s
+    clear_focus(mut ctx)
+    assert focused_id(ctx) == 0u64 && ctx.focused_id == ""
+}

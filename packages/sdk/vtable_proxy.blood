@@ -127,6 +127,10 @@ pub const OP_CORE_COMMAND_TEXT: u32 = 0x0010u32
 pub const OP_CORE_CANCEL_EVENT: u32 = 0x0011u32
 /// Opcode for `Core.combat_info`.
 pub const OP_CORE_COMBAT_INFO: u32 = 0x0012u32
+/// Opcode for `Core.set_clipboard`.
+pub const OP_CORE_SET_CLIPBOARD: u32 = 0x0013u32
+/// Opcode for `Core.send_chat`.
+pub const OP_CORE_SEND_CHAT: u32 = 0x0014u32
 
 // --- Service 1: Input (abi_vtable.SVC_INPUT) ---
 
@@ -142,6 +146,10 @@ pub const OP_INPUT_SCROLL_DELTA: u32 = 0x0104u32
 pub const OP_INPUT_TYPED_CHARS: u32 = 0x0105u32
 /// Opcode for `Input.mods_mask`.
 pub const OP_INPUT_MODS_MASK: u32 = 0x0106u32
+/// Opcode for `Input.key_just_pressed`.
+pub const OP_INPUT_KEY_JUST_PRESSED: u32 = 0x0107u32
+/// Opcode for `Input.key_just_released`.
+pub const OP_INPUT_KEY_JUST_RELEASED: u32 = 0x0108u32
 
 // --- Service 2: Assets (abi_vtable.SVC_ASSETS) ---
 
@@ -240,6 +248,8 @@ pub const OP_UI_SCROLL_OFFSET: u32 = 0x051Eu32
 pub const OP_UI_SET_SCROLL_OFFSET: u32 = 0x051Fu32
 /// Opcode for `UiV2.capture_mouse`.
 pub const OP_UI_CAPTURE_MOUSE: u32 = 0x0520u32
+/// Opcode for `UiV2.set_focus`.
+pub const OP_UI_SET_FOCUS: u32 = 0x0521u32
 
 // --- Service 6: GpuV2 (abi_vtable.SVC_GPU) ---
 
@@ -392,12 +402,12 @@ pub fn op_local_index(op: u32) -> u32 {
 /// Sparse additive opcodes (such as `OP_WW_SET_DAMAGE_OUT` = `0x0816`) are validated by `op_is_valid`.
 pub fn op_count_for_service(svc_id: u32) -> u32 {
     match svc_id {
-        0u32 => 18u32,
-        1u32 => 6u32,
+        0u32 => 20u32,
+        1u32 => 8u32,
         2u32 => 3u32,
         3u32 => 4u32,
         4u32 => 4u32,
-        5u32 => 32u32,
+        5u32 => 33u32,
         6u32 => 16u32,
         7u32 => 14u32,
         8u32 => 20u32,
@@ -564,6 +574,19 @@ priv fn bool_byte(v: bool) -> u8 {
 
 priv fn byte_bool(v: u8) -> bool {
     v != 0u8
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sdk_has_ctrl_byte(raw: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let c: u8 = raw[i]
+        if c < 0x20u8 || c == 0x7Fu8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
 }
 
 priv fn utf8_from_slice(raw: [u8]) -> Option<str> {
@@ -2452,6 +2475,10 @@ priv fn sim_sense_locked(
     let right_clicked: bool = if enabled { st.right_clicks.remove(id) } else { false }
     let double_clicked: bool = if enabled { st.double_clicks.remove(id) } else { false }
     let held: bool = hovered && (st.mouse_buttons & 1u32) != 0u32
+    if enabled && st.ui_focused_id != 0u64 && !id.is_empty() && prim.id_hash_full(id) == st.ui_focused_id {
+        st.focused_id = id.clone()
+        st.ui_focused_id = 0u64
+    }
     let focused: bool = enabled && !st.focused_id.is_empty() && st.focused_id == id
     let hms: u32 = if hovered { st.hover_ms } else { 0u32 }
     let node_checked: bool = if role == UiRole.Toggle {
@@ -2633,6 +2660,29 @@ pub layer SimHostV2(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             st.current_combat_info
         })
     }
+    fn set_clipboard(text: str) -> bool {
+        let raw: [u8] = text
+        if raw.len() > CLIPBOARD_MAX_BYTES || !std.bytes.is_valid_utf8(raw) {
+            return false
+        }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            st.clipboard = text.clone()
+            true
+        })
+    }
+    fn send_chat(text: str) -> bool {
+        let raw: [u8] = text
+        if raw.len() == 0u64 || raw.len() > CHAT_MAX_BYTES || sdk_has_ctrl_byte(raw) || !std.bytes.is_valid_utf8(raw) {
+            return false
+        }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if st.pending_chats.len() >= CHAT_MAX_PENDING {
+                return false
+            }
+            st.pending_chats.push(text.clone())
+            true
+        })
+    }
 
     // --- 1: Input ---
     fn key_down(code: u32) -> bool {
@@ -2664,6 +2714,17 @@ pub layer SimHostV2(s: std.sync.Shared<std.sync.Mutex<SimState>>):
     fn mods_mask() -> u8 {
         std.sync.Shared.with_mutex<SimState, u8>(s, |mut st: SimState| -> u8 {
             effective_key_mods(st)
+        })
+    }
+    fn key_just_pressed(key: u32) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            key_bit_get(st.keys_tapped, key)
+                || (key_bit_get(st.keys_down, key) && !key_bit_get(st.prev_keys_down, key))
+        })
+    }
+    fn key_just_released(key: u32) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            !key_bit_get(st.keys_down, key) && key_bit_get(st.prev_keys_down, key)
         })
     }
 
@@ -2892,8 +2953,13 @@ pub layer SimHostV2(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             let clicked: bool = st.clicks.remove(id)
             let right_clicked: bool = st.right_clicks.remove(id)
             let double_clicked: bool = st.double_clicks.remove(id)
+            if st.ui_focused_id != 0u64 && !id.is_empty() && prim.id_hash_full(id) == st.ui_focused_id {
+                st.focused_id = id.clone()
+                st.ui_focused_id = 0u64
+            }
             if clicked {
                 st.focused_id = id.clone()
+                st.ui_focused_id = 0u64
             }
             let focused: bool = !st.focused_id.is_empty() && st.focused_id == id
             let submitted: bool = st.submitted_inputs.remove(id)
@@ -3102,6 +3168,19 @@ pub layer SimHostV2(s: std.sync.Shared<std.sync.Mutex<SimState>>):
     fn capture_mouse() {
         std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
             st.mouse_captured = true
+        })
+    }
+    fn set_focus(id: u64) {
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            if id == 0u64 {
+                st.ui_focused_id = 0u64
+                st.focused_id = ""
+            } else {
+                st.ui_focused_id = id
+                if !st.focused_id.is_empty() && prim.id_hash_full(st.focused_id) != id {
+                    st.focused_id = ""
+                }
+            }
         })
     }
 
@@ -4244,5 +4323,51 @@ pub fn sim_live_custom_tex_count(s: std.sync.Shared<std.sync.Mutex<SimState>>) -
 pub fn sim_terrain_region_submit_count(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> u32 {
     std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
         st.terrain_region_submits.len().to_u32()
+    })
+}
+
+/// Returns the pending numeric focus ID set via `UiV2.set_focus`, the `prim.id_hash_full` hash
+/// of `SimState.focused_id` when active, or `0` when unfocused on `SimHostV2`.
+pub fn sim_ui_focused_id(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> u64 {
+    std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 {
+        if st.ui_focused_id != 0u64 {
+            st.ui_focused_id
+        } else if !st.focused_id.is_empty() {
+            prim.id_hash_full(st.focused_id)
+        } else {
+            0u64
+        }
+    })
+}
+
+/// Returns the most recent UTF-8 clipboard text staged via `Core.set_clipboard` on `SimHostV2`.
+pub fn sim_clipboard(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> str {
+    std.sync.Shared.with_mutex<SimState, str>(s, |mut st: SimState| -> str {
+        st.clipboard.clone()
+    })
+}
+
+/// Returns the number of queued chat messages staged via `Core.send_chat` on `SimHostV2`.
+pub fn sim_pending_chat_count(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> u64 {
+    std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 {
+        st.pending_chats.len()
+    })
+}
+
+/// Returns the queued chat message at `idx` on `SimHostV2`, or `.None` if out of range.
+pub fn sim_pending_chat_at(s: std.sync.Shared<std.sync.Mutex<SimState>>, idx: u64) -> Option<str> {
+    std.sync.Shared.with_mutex<SimState, Option<str>>(s, |mut st: SimState| -> Option<str> {
+        if idx < st.pending_chats.len() {
+            .Some(st.pending_chats[idx].clone())
+        } else {
+            .None
+        }
+    })
+}
+
+/// Clears all queued chat messages staged via `Core.send_chat` on `SimHostV2`.
+pub fn sim_clear_pending_chats(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.pending_chats.clear()
     })
 }

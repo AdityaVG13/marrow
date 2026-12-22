@@ -875,6 +875,7 @@ pub struct UiContext {
     priv focus_order: Vec<str>
     priv prev_focus_order: Vec<str>
     priv tab_pending_dir: i8
+    priv focus_id: u64
     priv drag_icon_drawn: bool
     priv slot_clicked_this_frame: bool
     priv double_click_consumed: bool
@@ -1064,6 +1065,7 @@ pub fn UiContext.new() -> UiContext {
         focus_order: Vec.new<str>()
         prev_focus_order: Vec.new<str>()
         tab_pending_dir: 0i8
+        focus_id: 0u64
         drag_icon_drawn: false
         slot_clicked_this_frame: false
         double_click_consumed: false
@@ -2644,6 +2646,7 @@ pub fn begin_frame(
     std.mem.swap<Vec<str>>(mut ctx.focus_order, mut ctx.prev_focus_order)
     ctx.focus_order.clear()
     ctx.tab_pending_dir = 0i8
+    ctx.focus_id = 0u64
     ctx.capture_mouse = false
 
     let root_clip: marrow.Rect = marrow.Rect {
@@ -3293,6 +3296,7 @@ pub fn apply_text_input(mut ctx: UiContext, val: str, max_bytes: u64) -> str {
     ctx.key_count = write_k.to_u8()
     if blurred {
         ctx.focused_id = ""
+        ctx.focus_id = 0u64
     }
     try {
         std.text.from_utf8_slice(std.Vec.view_of(buf))?
@@ -3679,6 +3683,57 @@ pub fn want_capture_mouse(ctx: UiContext) -> bool {
 /// Sets whether the UI context wants to capture pointer input for the current frame.
 pub fn set_capture_mouse(mut ctx: UiContext, cap: bool) {
     ctx.capture_mouse = cap
+}
+
+/// Sets the pending numeric widget focus identifier (`prim.id_hash_full` of the
+/// qualified widget ID) for the active frame without allocating. Passing `0`
+/// clears both pending and active widget focus. Unconsumed pending focus IDs
+/// are cleared by `begin_frame`.
+@budget(max_heap_allocs: 0)
+pub fn set_focus(mut ctx: UiContext, id: u64) {
+    ctx.tab_pending_dir = 0i8
+    if id == 0u64 {
+        ctx.focus_id = 0u64
+        ctx.focused_id = ""
+        return
+    }
+    ctx.focus_id = id
+    if ctx.focused_id.len() > 0u64 && prim.id_hash_full(ctx.focused_id) != id {
+        ctx.focused_id = ""
+    }
+}
+
+/// Clears pending and active widget focus on `ctx` without allocating.
+@budget(max_heap_allocs: 0)
+pub fn clear_focus(mut ctx: UiContext) {
+    set_focus(mut ctx, 0u64)
+}
+
+/// Returns the pending numeric focus identifier, the `prim.id_hash_full` hash of
+/// `ctx.focused_id` when active, or `0` when no widget is focused.
+@budget(max_heap_allocs: 0)
+pub fn focused_id(ctx: UiContext) -> u64 {
+    if ctx.focus_id != 0u64 {
+        ctx.focus_id
+    } else if ctx.focused_id.len() > 0u64 {
+        prim.id_hash_full(ctx.focused_id)
+    } else {
+        0u64
+    }
+}
+
+/// Promotes a pending numeric focus target set via `set_focus` into `ctx.focused_id`
+/// when the qualified identifier for `id` hashes (`prim.id_hash_full`) to it.
+pub fn apply_pending_focus(mut ctx: UiContext, id: str) {
+    if ctx.focus_id == 0u64 || id.len() == 0u64 {
+        return
+    }
+    let full_id: str = qualify_id(ctx.owner_mod, id)
+    if prim.id_hash_full(full_id) == ctx.focus_id {
+        ctx.focused_id = move full_id
+        ctx.focus_id = 0u64
+        ctx.tab_pending_dir = 0i8
+    }
 }
 
 /// Queues a synthetic one-shot click for the widget with qualified identifier `id`.
@@ -5423,16 +5478,23 @@ priv fn input_impl(mut ctx: UiContext, id: str, val: str, placeholder: str, r: m
     if hovered {
         ctx.capture_mouse = true
     }
+    let has_id: bool = full_id.len() > 0u64
+    if has_id && ctx.focus_id != 0u64 && prim.id_hash_full(full_id) == ctx.focus_id {
+        ctx.focused_id = full_id.clone()
+        ctx.focus_id = 0u64
+        ctx.tab_pending_dir = 0i8
+    }
     let clicked: bool = (hovered && ctx.mouse_clicked) || consume_click_raw(mut ctx, full_id)
     if clicked {
         ctx.focused_id = full_id.clone()
+        ctx.focus_id = 0u64
     } else if ctx.mouse_clicked && !hovered && ctx.focused_id == full_id {
         ctx.focused_id = ""
     }
-    let has_id: bool = full_id.len() > 0u64
     let next: str = if consume_text_raw(mut ctx, full_id) is .Some(ov) {
         if has_id {
             ctx.focused_id = full_id.clone()
+            ctx.focus_id = 0u64
         }
         ov
     } else if has_id && ctx.focused_id == full_id {
@@ -6308,6 +6370,11 @@ pub fn sense(mut ctx: UiContext, id: str, role: marrow.UiRole, label: str, r: ma
     let right_clicked: bool = hovered && ctx.mouse_right_clicked
     let double_clicked: bool = hovered && ctx.mouse_double_clicked
     let held: bool = hovered && ctx.mouse_down
+    if full_id.len() > 0u64 && ctx.focus_id != 0u64 && prim.id_hash_full(full_id) == ctx.focus_id {
+        ctx.focused_id = full_id.clone()
+        ctx.focus_id = 0u64
+        ctx.tab_pending_dir = 0i8
+    }
     let focused: bool = ctx.focused_id.len() > 0u64 && ctx.focused_id == full_id
     let hms: u32 = if hovered && ctx.hover_id == full_id { ctx.hover_ms } else { 0u32 }
     record_node(mut ctx, full_id, role, label, 0.0f32, clicked || focused, focused, r)
