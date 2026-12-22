@@ -61,8 +61,35 @@ public final class WorldIdMap17 {
     /** First modded block ID in Minecraft 1.7.10 (vanilla occupies 0..=175). */
     public static final int BLOCK_ID_MIN = 176;
 
+    /** First reserved vanilla item ID inside 0..=4095 (iron shovel..command-block minecart). */
+    public static final int RESERVED_VANILLA_ITEM_MIN_1 = 256;
+
+    /** Last reserved vanilla item ID in the primary vanilla item range. */
+    public static final int RESERVED_VANILLA_ITEM_MAX_1 = 422;
+
+    /** First reserved vanilla music-disc item ID inside 0..=4095. */
+    public static final int RESERVED_VANILLA_ITEM_MIN_2 = 2256;
+
+    /** Last reserved vanilla music-disc item ID inside 0..=4095. */
+    public static final int RESERVED_VANILLA_ITEM_MAX_2 = 2267;
+
     /** Last valid block ID in Minecraft 1.7.10 (4096 total slots 0..=4095). */
     public static final int BLOCK_ID_MAX = 4095;
+
+    /** Total allocatable block IDs in {@code 176..=4095} excluding {@code 256..=422} and {@code 2256..=2267}. */
+    public static final int BLOCK_ID_CAPACITY = (BLOCK_ID_MAX - BLOCK_ID_MIN + 1)
+            - (RESERVED_VANILLA_ITEM_MAX_1 - RESERVED_VANILLA_ITEM_MIN_1 + 1)
+            - (RESERVED_VANILLA_ITEM_MAX_2 - RESERVED_VANILLA_ITEM_MIN_2 + 1);
+
+    /**
+     * Returns {@code true} when {@code id} falls inside Minecraft 1.7.10's reserved vanilla item
+     * ID ranges ({@code 256..=422} or {@code 2256..=2267}), which modded blocks must skip so their
+     * companion {@code ItemBlock} never collides with a vanilla item.
+     */
+    public static boolean isReservedVanillaBlockId(int id) {
+        return (id >= RESERVED_VANILLA_ITEM_MIN_1 && id <= RESERVED_VANILLA_ITEM_MAX_1)
+                || (id >= RESERVED_VANILLA_ITEM_MIN_2 && id <= RESERVED_VANILLA_ITEM_MAX_2);
+    }
 
     /** First modded item ID in Minecraft 1.7.10. */
     public static final int ITEM_ID_MIN = 4096;
@@ -230,15 +257,37 @@ public final class WorldIdMap17 {
         int minId;
         int maxId;
         int nextCandidate;
+        final boolean skipReservedVanillaItems;
         final ArrayList<Entry> entries = new ArrayList<Entry>();
         final HashMap<String, Integer> nameToIdx = new HashMap<String, Integer>();
         final HashMap<Integer, Integer> idToIdx = new HashMap<Integer, Integer>();
 
-        Table(int minId, int maxId) {
+        Table(int minId, int maxId, boolean skipReservedVanillaItems) {
             int hi = Integer.compareUnsigned(maxId, minId) < 0 ? minId : maxId;
             this.minId = minId;
             this.maxId = hi;
-            this.nextCandidate = minId;
+            this.skipReservedVanillaItems = skipReservedVanillaItems;
+            this.nextCandidate = skipReservedIfNeeded(minId, minId, hi);
+        }
+
+        private boolean isReserved(int id) {
+            return skipReservedVanillaItems && isReservedVanillaBlockId(id);
+        }
+
+        private int skipReservedIfNeeded(long cur, int loInt, int hiInt) {
+            if (!skipReservedVanillaItems) {
+                return (int) cur;
+            }
+            long lo = Integer.toUnsignedLong(loInt);
+            long hi = Integer.toUnsignedLong(hiInt);
+            long c = cur;
+            if (c >= RESERVED_VANILLA_ITEM_MIN_1 && c <= RESERVED_VANILLA_ITEM_MAX_1) {
+                c = RESERVED_VANILLA_ITEM_MAX_1 + 1L;
+            }
+            if (c >= RESERVED_VANILLA_ITEM_MIN_2 && c <= RESERVED_VANILLA_ITEM_MAX_2) {
+                c = RESERVED_VANILLA_ITEM_MAX_2 + 1L;
+            }
+            return c <= hi ? (int) c : (int) lo;
         }
 
         boolean setRange(int lo, int hi) {
@@ -331,15 +380,27 @@ public final class WorldIdMap17 {
             long start = (nc >= lo && nc <= hi) ? nc : lo;
             for (long cur = start; cur <= hi; cur++) {
                 int cand = (int) cur;
+                if (isReserved(cand)) {
+                    cur = cand <= RESERVED_VANILLA_ITEM_MAX_1
+                            ? RESERVED_VANILLA_ITEM_MAX_1
+                            : RESERVED_VANILLA_ITEM_MAX_2;
+                    continue;
+                }
                 if (!idToIdx.containsKey(Integer.valueOf(cand))) {
-                    nextCandidate = cur < hi ? (int) (cur + 1L) : minId;
+                    nextCandidate = cur < hi ? skipReservedIfNeeded(cur + 1L, minId, maxId) : minId;
                     return cur;
                 }
             }
             for (long cur = lo; cur < start; cur++) {
                 int cand = (int) cur;
+                if (isReserved(cand)) {
+                    cur = cand <= RESERVED_VANILLA_ITEM_MAX_1
+                            ? RESERVED_VANILLA_ITEM_MAX_1
+                            : RESERVED_VANILLA_ITEM_MAX_2;
+                    continue;
+                }
                 if (!idToIdx.containsKey(Integer.valueOf(cand))) {
-                    nextCandidate = cur < hi ? (int) (cur + 1L) : minId;
+                    nextCandidate = cur < hi ? skipReservedIfNeeded(cur + 1L, minId, maxId) : minId;
                     return cur;
                 }
             }
@@ -349,6 +410,7 @@ public final class WorldIdMap17 {
         Diff reconcile(Collection<String> activeNames) {
             int origLen = entries.size();
             boolean[] seen = new boolean[origLen];
+            boolean[] relocate = null;
             Set<String> pendingSet = new HashSet<String>();
             List<PendingName> pending = new ArrayList<PendingName>();
             int preserved = 0;
@@ -362,8 +424,19 @@ public final class WorldIdMap17 {
                         int idx = idxBox.intValue();
                         if (!seen[idx]) {
                             seen[idx] = true;
-                            entries.get(idx).tombstoned = false;
-                            preserved++;
+                            Entry existing = entries.get(idx);
+                            if (isReserved(existing.id)) {
+                                if (relocate == null) {
+                                    relocate = new boolean[origLen];
+                                }
+                                relocate[idx] = true;
+                                if (pendingSet.add(name)) {
+                                    pending.add(new PendingName(name, name.getBytes(StandardCharsets.UTF_8)));
+                                }
+                            } else {
+                                existing.tombstoned = false;
+                                preserved++;
+                            }
                         }
                     } else if (pendingSet.add(name)) {
                         pending.add(new PendingName(name, name.getBytes(StandardCharsets.UTF_8)));
@@ -376,6 +449,22 @@ public final class WorldIdMap17 {
                     entries.get(j).tombstoned = true;
                     missing++;
                 }
+            }
+            if (relocate != null) {
+                ArrayList<Entry> kept = new ArrayList<Entry>(entries.size());
+                nameToIdx.clear();
+                idToIdx.clear();
+                for (int j = 0; j < origLen; j++) {
+                    if (!relocate[j]) {
+                        Entry e = entries.get(j);
+                        Integer newIdx = Integer.valueOf(kept.size());
+                        kept.add(e);
+                        nameToIdx.put(e.name, newIdx);
+                        idToIdx.put(Integer.valueOf(e.id), newIdx);
+                    }
+                }
+                entries.clear();
+                entries.addAll(kept);
             }
             if (pending.size() > 1) {
                 Collections.sort(pending, PENDING_UTF8_ORDER);
@@ -573,11 +662,13 @@ public final class WorldIdMap17 {
             Collections.unmodifiableMap(defToBlockNumericId);
     private final Map<Integer, Integer> defToItemNumericIdView =
             Collections.unmodifiableMap(defToItemNumericId);
+    private final ConcurrentHashMap<Integer, String> defToBlockName =
+            new ConcurrentHashMap<Integer, String>();
 
     /** Creates an empty {@code WorldIdMap17} configured with canonical Minecraft 1.7.10 ID ranges. */
     public WorldIdMap17() {
         for (Kind k : Kind.values()) {
-            tables.put(k, new Table(k.defaultMinId, k.defaultMaxId));
+            tables.put(k, new Table(k.defaultMinId, k.defaultMaxId, k == Kind.BLOCK));
         }
     }
 
@@ -723,11 +814,11 @@ public final class WorldIdMap17 {
                 if (f.wireType != WT_NESTED) {
                     return new DecodeOutcome(null, "registry tag " + f.tag + " is not nested");
                 }
-                Table tbl = decodeTable(raw, f.valueStart, f.valueEnd);
+                Kind kind = kindForTag(f.tag);
+                Table tbl = decodeTable(raw, f.valueStart, f.valueEnd, kind == Kind.BLOCK);
                 if (tbl == null) {
                     return new DecodeOutcome(null, "malformed table for registry tag " + f.tag);
                 }
-                Kind kind = kindForTag(f.tag);
                 out.tables.put(kind, tbl);
             }
         }
@@ -755,7 +846,7 @@ public final class WorldIdMap17 {
         }
     }
 
-    private static Table decodeTable(byte[] raw, int start, int end) {
+    private static Table decodeTable(byte[] raw, int start, int end, boolean skipReservedVanillaItems) {
         List<TlvField> fields = readContainerFields(raw, start, end);
         TlvField minField = findFirstTag(fields, TBL_TAG_MIN_ID);
         TlvField maxField = findFirstTag(fields, TBL_TAG_MAX_ID);
@@ -768,7 +859,7 @@ public final class WorldIdMap17 {
         if (Integer.compareUnsigned(minId, maxId) > 0) {
             return null;
         }
-        Table tbl = new Table(minId, maxId);
+        Table tbl = new Table(minId, maxId, skipReservedVanillaItems);
         TlvField ncField = findFirstTag(fields, TBL_TAG_NEXT_CANDIDATE);
         if (ncField != null && ncField.wireType == WT_U32) {
             int nc = le32(raw, ncField.valueStart);
@@ -1101,6 +1192,58 @@ public final class WorldIdMap17 {
     // Runtime defId -> Block/Item object and numeric ID binding tables
     // -----------------------------------------------------------------------
 
+    /**
+     * Synchronizes {@link Kind#BLOCK}'s persisted name table so {@code name} is actively bound to
+     * {@code numericId} (updating an existing entry or inserting a new one). Rejects IDs inside
+     * {@code 256..=422} or {@code 2256..=2267} and collisions with a different entry.
+     *
+     * @return {@code true} if the persisted block name table changed
+     */
+    public synchronized boolean syncBlockNameId(String name, int numericId) {
+        if (name == null || name.isEmpty()) {
+            throw new IllegalArgumentException("block name must be non-null and non-empty");
+        }
+        if (numericId < 0 || numericId > BLOCK_ID_MAX) {
+            throw new IllegalArgumentException("block numericId out of 0..=4095: " + numericId);
+        }
+        if (isReservedVanillaBlockId(numericId)) {
+            throw new IllegalArgumentException("block numericId falls in reserved vanilla item range: " + numericId);
+        }
+        Table tbl = tables.get(Kind.BLOCK);
+        Integer existingNameIdx = tbl.nameToIdx.get(name);
+        Integer existingIdIdx = tbl.idToIdx.get(Integer.valueOf(numericId));
+        if (existingIdIdx != null && (existingNameIdx == null || !existingIdIdx.equals(existingNameIdx))) {
+            Entry conflict = tbl.entries.get(existingIdIdx.intValue());
+            throw new IllegalArgumentException(
+                    "block numericId " + numericId + " already assigned to " + conflict.name);
+        }
+        boolean changed;
+        if (existingNameIdx != null) {
+            int idx = existingNameIdx.intValue();
+            Entry prev = tbl.entries.get(idx);
+            if (prev.id == numericId && !prev.tombstoned) {
+                changed = false;
+            } else {
+                if (prev.id != numericId) {
+                    tbl.idToIdx.remove(Integer.valueOf(prev.id));
+                    tbl.entries.set(idx, new Entry(name, numericId, false));
+                    tbl.idToIdx.put(Integer.valueOf(numericId), existingNameIdx);
+                } else {
+                    prev.tombstoned = false;
+                }
+                changed = true;
+            }
+        } else {
+            changed = tbl.insertRaw(name, numericId, false);
+        }
+        if (changed && tbl.nextCandidate == numericId) {
+            long cur = Integer.toUnsignedLong(numericId);
+            long hi = Integer.toUnsignedLong(tbl.maxId);
+            tbl.nextCandidate = cur < hi ? tbl.skipReservedIfNeeded(cur + 1L, tbl.minId, tbl.maxId) : tbl.minId;
+        }
+        return changed;
+    }
+
     /** Binds a 0-based content {@code defId} to its registered 1.7.10 numeric block ID and Block instance. */
     public void bindBlock(int defId, int numericId, Object blockObj) {
         if (defId < 0) {
@@ -1109,10 +1252,17 @@ public final class WorldIdMap17 {
         if (numericId < 0 || numericId > BLOCK_ID_MAX) {
             throw new IllegalArgumentException("block numericId out of 0..=4095: " + numericId);
         }
+        if (isReservedVanillaBlockId(numericId)) {
+            throw new IllegalArgumentException("block numericId falls in reserved vanilla item range: " + numericId);
+        }
         if (blockObj == null) {
             throw new IllegalArgumentException("blockObj is null");
         }
         Integer key = Integer.valueOf(defId);
+        String knownName = defToBlockName.get(key);
+        if (knownName != null) {
+            syncBlockNameId(knownName, numericId);
+        }
         defToBlockNumericId.put(key, Integer.valueOf(numericId));
         defToBlockObj.put(key, blockObj);
     }
@@ -1129,8 +1279,26 @@ public final class WorldIdMap17 {
         if (numId < 0) {
             throw new IllegalArgumentException("unmapped block id: " + name);
         }
-        bindBlock(defId, numId, blockObj);
+        bindBlock(defId, name, numId, blockObj);
         return numId;
+    }
+
+    /**
+     * Synchronizes {@code name} to {@code numericId} in {@link Kind#BLOCK}'s name table and binds
+     * {@code defId} to {@code (numericId, blockObj)} so persisted and live IDs never diverge.
+     */
+    public void bindBlock(int defId, String name, int numericId, Object blockObj) {
+        if (defId < 0) {
+            throw new IllegalArgumentException("defId must be >= 0: " + defId);
+        }
+        if (blockObj == null) {
+            throw new IllegalArgumentException("blockObj is null");
+        }
+        syncBlockNameId(name, numericId);
+        Integer key = Integer.valueOf(defId);
+        defToBlockName.put(key, name);
+        defToBlockNumericId.put(key, Integer.valueOf(numericId));
+        defToBlockObj.put(key, blockObj);
     }
 
     /**
@@ -1220,6 +1388,7 @@ public final class WorldIdMap17 {
         Integer key = Integer.valueOf(defId);
         defToBlockObj.remove(key);
         defToBlockNumericId.remove(key);
+        defToBlockName.remove(key);
     }
 
     /** Removes the runtime item binding for {@code defId}. */
@@ -1235,6 +1404,7 @@ public final class WorldIdMap17 {
         defToItemObj.clear();
         defToBlockNumericId.clear();
         defToItemNumericId.clear();
+        defToBlockName.clear();
     }
 
     /** Returns an unmodifiable live view of {@code defId -> Block} bindings. */

@@ -100,6 +100,8 @@ public final class HostCoreIntegrationTest {
             testCreativeTabBridgeAbsentAndInsertion(tmpRoot);
             testSoundPlayerDefaultFallback(tmpRoot);
             testAgentTransformerCacheKeyUniqueness(tmpRoot);
+            testInventoryMirrorNoPreCommitOnReject(tmpRoot);
+            testStreamMinecraftFontsAndResourcePackOverride(tmpRoot);
             System.out.println("[HostCoreIntegrationTest] ALL PASS (" + checks + " checks)");
         } finally {
             deleteRecursive(tmpRoot);
@@ -410,8 +412,9 @@ public final class HostCoreIntegrationTest {
         final List<PlayerInvSync.ValidatedCommand> receivedInv = new ArrayList<PlayerInvSync.ValidatedCommand>();
         rt.setServerCommandListener(new HostCoreRuntime.ServerCommandListener() {
             @Override
-            public void onValidatedInventoryCommand(PlayerInvSync.ValidatedCommand command) {
+            public boolean onApplyInventoryCommand(PlayerInvSync.ValidatedCommand command) {
                 receivedInv.add(command);
+                return true;
             }
         });
 
@@ -1939,6 +1942,213 @@ public final class HostCoreIntegrationTest {
         check(Arrays.equals(winPatched, win26.transform(null, Mc26PatchPlan.CLS_WINDOW, null, null, rawWin)),
             "mc26 windowed hits its own cache entry");
         checkEq(2L, shared26.hitCount(), "mc26 two distinct warm hits");
+
+        // 4. Shared TransformCache separates direct vs bootstrap-bridge (useBootstrapBridge) Mc26PlanTransformer.
+        HostCoreAgent.Mc26PlanTransformer br26 = new HostCoreAgent.Mc26PlanTransformer(false, false, true, shared26, diag);
+        check(!win26.usesBootstrapBridge() && br26.usesBootstrapBridge(), "usesBootstrapBridge flag matches constructor");
+        check(!win26.cacheKey(Mc26PatchPlan.CLS_WINDOW).equals(br26.cacheKey(Mc26PatchPlan.CLS_WINDOW)),
+            "mc26 direct and bridge26 cache keys differ");
+        byte[] brPatched = br26.transform(null, Mc26PatchPlan.CLS_WINDOW, null, null, rawWin);
+        check(brPatched != null && !Arrays.equals(winPatched, brPatched),
+            "mc26 bridge26 Window bytecode differs from direct adapter bytecode");
+        checkEq(3L, shared26.missCount(), "mc26 bridge26 does not collide with direct cache entry");
+        check(Arrays.equals(brPatched, br26.transform(null, Mc26PatchPlan.CLS_WINDOW, null, null, rawWin)),
+            "mc26 bridge26 hits its own cache entry");
+    }
+
+
+    public static final class FakeFontId {
+        public final String full;
+        private FakeFontId(String full) { this.full = full; }
+        public static FakeFontId fromNamespaceAndPath(String ns, String path) { return new FakeFontId(ns + ":" + path); }
+    }
+
+    public static final class FakeFontResource {
+        private final byte[] data;
+        public FakeFontResource(byte[] data) { this.data = data; }
+        public java.io.InputStream open() { return new java.io.ByteArrayInputStream(data); }
+    }
+
+    public static final class FakeFontResourceManager {
+        public final Map<String, byte[]> entries = new LinkedHashMap<String, byte[]>();
+        public java.util.Optional<FakeFontResource> getResource(FakeFontId id) {
+            byte[] d = id == null ? null : entries.get(id.full);
+            return d == null ? java.util.Optional.<FakeFontResource>empty() : java.util.Optional.of(new FakeFontResource(d));
+        }
+    }
+
+    public static final class FakeMinecraftClientForFonts {
+        private final FakeFontResourceManager rm;
+        public FakeMinecraftClientForFonts(FakeFontResourceManager rm) { this.rm = rm; }
+        public FakeFontResourceManager getResourceManager() { return rm; }
+    }
+
+    private static void testInventoryMirrorNoPreCommitOnReject(Path tmp) {
+        MockBackend backend = new MockBackend();
+        final HostCoreRuntime rt = new HostCoreRuntime(backend, tmp.resolve("inv-reject"), HostAbi.MC_26_1_2, true, false, false);
+        rt.init();
+        final long pid = 77L;
+        final long stoneHash = Xxh64.hash("minecraft:stone");
+        final long dirtHash = Xxh64.hash("minecraft:dirt");
+        final long unknownHash = Xxh64.hash("mod:missing_item");
+        check(rt.playerInvSync().registerPlayer(pid), "register player for mirror reject test");
+        rt.playerInvSync().syncSlot(pid, 1, stoneHash, 10, 64, 0);
+        rt.playerInvSync().syncSlot(pid, PlayerInvSync.PLAYER_CARRIED_SLOT, stoneHash, 4, 64, 0);
+
+        // 1. Listener returning false leaves mirror untouched (never pre-committed).
+        final AtomicBoolean sawOldInside = new AtomicBoolean();
+        rt.setServerCommandListener(new HostCoreRuntime.ServerCommandListener() {
+            @Override
+            public boolean onApplyInventoryCommand(PlayerInvSync.ValidatedCommand command) {
+                sawOldInside.set(rt.playerInvSync().getSlot(pid, command.slot()).itemHash() == stoneHash);
+                return false;
+            }
+        });
+        byte[] badSlot = PlayerInvSync.encodeSetPlayerSlotCmd(1, 5, unknownHash, pid, 0);
+        rt.rings().serverCmd.tryPush(HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_SET_PLAYER_SLOT, 0, badSlot, 0, badSlot.length));
+        rt.drainServerCommands();
+        check(sawOldInside.get(), "listener observed pre-mutation mirror slot inside callback");
+        checkEq(stoneHash, rt.playerInvSync().getSlot(pid, 1).itemHash(), "rejected CMD_SET_PLAYER_SLOT left mirror untouched");
+        checkEq(10, rt.playerInvSync().getSlot(pid, 1).count(), "rejected CMD_SET_PLAYER_SLOT kept prior count");
+
+        byte[] badCarried = PlayerInvSync.encodeSetCarriedCmd(2, 0, unknownHash, pid);
+        rt.rings().serverCmd.tryPush(HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_SET_CARRIED, 0, badCarried, 0, badCarried.length));
+        rt.drainServerCommands();
+        checkEq(stoneHash, rt.playerInvSync().getCarried(pid).itemHash(), "rejected CMD_SET_CARRIED left mirror untouched");
+
+        // 2. Listener throwing RuntimeException leaves mirror untouched.
+        rt.setServerCommandListener(new HostCoreRuntime.ServerCommandListener() {
+            @Override
+            public boolean onApplyInventoryCommand(PlayerInvSync.ValidatedCommand command) {
+                throw new IllegalStateException("simulated host failure");
+            }
+        });
+        byte[] goodSlot = PlayerInvSync.encodeSetPlayerSlotCmd(1, 3, dirtHash, pid, 0);
+        rt.rings().serverCmd.tryPush(HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_SET_PLAYER_SLOT, 0, goodSlot, 0, goodSlot.length));
+        rt.drainServerCommands();
+        checkEq(stoneHash, rt.playerInvSync().getSlot(pid, 1).itemHash(), "throwing listener left mirror untouched");
+
+        // 3. Legacy void onValidatedInventoryCommand listener returning early (e.g. missing player) leaves mirror untouched.
+        final AtomicInteger legacyCalls = new AtomicInteger();
+        rt.setServerCommandListener(new HostCoreRuntime.ServerCommandListener() {
+            @Override
+            public void onValidatedInventoryCommand(PlayerInvSync.ValidatedCommand command) {
+                legacyCalls.incrementAndGet();
+            }
+        });
+        rt.rings().serverCmd.tryPush(HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_SET_PLAYER_SLOT, 0, goodSlot, 0, goodSlot.length));
+        rt.drainServerCommands();
+        checkEq(1, legacyCalls.get(), "legacy listener invoked");
+        checkEq(stoneHash, rt.playerInvSync().getSlot(pid, 1).itemHash(), "legacy void listener did not force mirror commit");
+
+        // 4. Listener returning true commits mirror AFTER callback returns (not before).
+        sawOldInside.set(false);
+        rt.setServerCommandListener(new HostCoreRuntime.ServerCommandListener() {
+            @Override
+            public boolean onApplyInventoryCommand(PlayerInvSync.ValidatedCommand command) {
+                sawOldInside.set(rt.playerInvSync().getSlot(pid, 1).itemHash() == stoneHash);
+                return true;
+            }
+        });
+        rt.rings().serverCmd.tryPush(HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_SET_PLAYER_SLOT, 0, goodSlot, 0, goodSlot.length));
+        rt.drainServerCommands();
+        check(sawOldInside.get(), "accepted listener still observed old mirror before returning true");
+        checkEq(dirtHash, rt.playerInvSync().getSlot(pid, 1).itemHash(), "accepted CMD_SET_PLAYER_SLOT committed after return");
+        checkEq(3, rt.playerInvSync().getSlot(pid, 1).count(), "accepted CMD_SET_PLAYER_SLOT updated count");
+        rt.shutdown();
+    }
+
+    private static void testStreamMinecraftFontsAndResourcePackOverride(Path tmp) throws Exception {
+        byte[] asciiBytes = new byte[] { (byte) 0x89, 0x50, 0x4E, 0x47, 0x01, 0x02, 0x03, 0x04 };
+        byte[] nonlatinBytes = new byte[] { (byte) 0x89, 0x50, 0x4E, 0x47, 0x0A, 0x0B, 0x0C, 0x0D };
+        byte[] jsonBytes = "{\"providers\":[]}".getBytes(StandardCharsets.UTF_8);
+        byte[] overrideAscii = new byte[] { (byte) 0x89, 0x50, 0x4E, 0x47, 0x7F, 0x55, 0x22, 0x11 };
+
+        Path jarPath = tmp.resolve("minecraft-test-font.jar");
+        try (java.util.jar.JarOutputStream jos = new java.util.jar.JarOutputStream(Files.newOutputStream(jarPath))) {
+            jos.putNextEntry(new java.util.jar.JarEntry("assets/minecraft/textures/font/ascii.png"));
+            jos.write(asciiBytes);
+            jos.closeEntry();
+            jos.putNextEntry(new java.util.jar.JarEntry("assets/minecraft/textures/font/nonlatin_european.png"));
+            jos.write(nonlatinBytes);
+            jos.closeEntry();
+            jos.putNextEntry(new java.util.jar.JarEntry("assets/minecraft/font/default.json"));
+            jos.write(jsonBytes);
+            jos.closeEntry();
+        }
+
+        // Bind SymbolTable mapping Identifier & Resource to our fake resource-pack test classes.
+        byte[] mvmap = buildMvmap(HostAbi.MC_26_1_2,
+            new String[][] {
+                { "net/minecraft/resources/Identifier", FakeFontId.class.getName().replace('.', '/') },
+                { "net/minecraft/server/packs/resources/Resource", FakeFontResource.class.getName().replace('.', '/') },
+                { "net/minecraft/server/packs/resources/ResourceManager", FakeFontResourceManager.class.getName().replace('.', '/') }
+            },
+            new String[0][]
+        );
+
+        MockBackend backend = new MockBackend();
+        HostCoreRuntime rt = new HostCoreRuntime(backend, tmp.resolve("font-game"), HostAbi.MC_26_1_2, true, false, false);
+        rt.loadMappings(mvmap);
+        rt.init(0x9999L);
+        check(hasDiagCode(rt.diagnostics(), "MC_FONT_MISSING"), "missing ascii.png on non-dedicated glLoader!=0 logs MC_FONT_MISSING");
+
+        try (java.net.URLClassLoader ucl = new java.net.URLClassLoader(new java.net.URL[] { jarPath.toUri().toURL() }, null)) {
+            Path discovered = rt.discoverMcJarPath(ucl, null);
+            check(jarPath.toAbsolutePath().equals(discovered), "discoverMcJarPath locates jar from URLClassLoader");
+
+            int first = rt.streamMinecraftFonts(ucl, null, null);
+            checkEq(4, first, "streamMinecraftFonts uploaded ascii + nonlatin + default.json + jar path");
+            checkEq("89504e4701020304", backend.configs.get(HostCoreRuntime.CFG_MC_FONT_ASCII_HEX), "ascii hex uploaded");
+            checkEq("89504e470a0b0c0d", backend.configs.get(HostCoreRuntime.CFG_MC_FONT_NONLATIN_HEX), "nonlatin hex uploaded");
+            checkEq(Blake3.toHex(jsonBytes), backend.configs.get(HostCoreRuntime.CFG_MC_FONT_DEFAULT_JSON_HEX), "default.json hex uploaded");
+            checkEq(jarPath.toAbsolutePath().toString(), backend.configs.get(HostCoreRuntime.CFG_MC_JAR_PATH), "ui.mc_jar_path uploaded");
+
+            // Repeat call deduplicates all 4 entries.
+            checkEq(0, rt.streamMinecraftFonts(ucl, null, jarPath), "repeat streamMinecraftFonts deduplicated to 0");
+
+            // ResourceManager override replaces ascii.png while keeping nonlatin & default.json from JAR.
+            FakeFontResourceManager rm = new FakeFontResourceManager();
+            rm.entries.put("minecraft:textures/font/ascii.png", overrideAscii);
+            int updated = rt.streamMinecraftFonts(HostCoreIntegrationTest.class.getClassLoader(), rm, jarPath);
+            checkEq(1, updated, "resource-pack override re-uploaded only ascii.png");
+            checkEq("89504e477f552211", backend.configs.get(HostCoreRuntime.CFG_MC_FONT_ASCII_HEX), "override ascii hex uploaded");
+            checkEq(0, rt.streamMinecraftFonts(HostCoreIntegrationTest.class.getClassLoader(), rm, jarPath), "repeat override deduplicated");
+
+            // setClientInstance + endResourceReload re-streams updated resource-pack ascii.png automatically.
+            FakeMinecraftClientForFonts mc = new FakeMinecraftClientForFonts(rm);
+            rt.setClientInstance(mc);
+            rm.entries.put("minecraft:textures/font/ascii.png", new byte[] { 0x12, 0x34, 0x56 });
+            rt.endResourceReload();
+            checkEq("123456", backend.configs.get(HostCoreRuntime.CFG_MC_FONT_ASCII_HEX), "endResourceReload pushed swapped ascii.png");
+        } finally {
+            rt.shutdown();
+        }
+
+        // Verify against real minecraft-1.21.1-client.jar when present on this machine.
+        String prismEnv = System.getenv("MARROW_PRISM_DIR");
+        String appData = System.getenv("APPDATA");
+        Path prismRoot = prismEnv != null && !prismEnv.isEmpty()
+            ? java.nio.file.Paths.get(prismEnv)
+            : (appData != null && !appData.isEmpty() ? java.nio.file.Paths.get(appData, "PrismLauncher") : null);
+        Path realJar = prismRoot != null
+            ? prismRoot.resolve("libraries").resolve("com").resolve("mojang").resolve("minecraft")
+                .resolve("1.21.1").resolve("minecraft-1.21.1-client.jar")
+            : null;
+        if (realJar != null && Files.isRegularFile(realJar)) {
+            MockBackend bReal = new MockBackend();
+            HostCoreRuntime rtReal = new HostCoreRuntime(bReal, tmp.resolve("font-real21"), HostAbi.MC_1_21_1, true, false, false);
+            rtReal.init(0L);
+            try {
+                int n = rtReal.streamMinecraftFonts(null, null, realJar);
+                checkEq(4, n, "real 1.21.1 client JAR streamed ascii + nonlatin + default.json + jar path");
+                String aHex = bReal.configs.get(HostCoreRuntime.CFG_MC_FONT_ASCII_HEX);
+                check(aHex != null && aHex.startsWith("89504e470d0a1a0a"), "real 1.21.1 ascii.png has PNG signature");
+                checkEq(0, rtReal.streamMinecraftFonts(null, null, realJar), "real 1.21.1 repeat stream deduplicated");
+            } finally {
+                rtReal.shutdown();
+            }
+        }
     }
 
     private static byte[] buildMc26WindowClassBytes() throws IOException {
@@ -2466,7 +2676,7 @@ public final class HostCoreIntegrationTest {
 
         private long nextAddr = 0x10000000L;
         private final Map<Long, HeapRegion> regions = new LinkedHashMap<Long, HeapRegion>();
-        final Map<String, String> configs = new LinkedHashMap<String, String>();
+        final Map<String, String> configs = Collections.synchronizedMap(new LinkedHashMap<String, String>());
         final List<String> mountedClots = new CopyOnWriteArrayList<String>();
         final AtomicInteger initCalls = new AtomicInteger();
         final AtomicInteger pollControlCalls = new AtomicInteger();

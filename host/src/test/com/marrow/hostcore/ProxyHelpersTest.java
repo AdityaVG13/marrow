@@ -103,6 +103,7 @@ public final class ProxyHelpersTest {
         testPortMirrorContainer();
         testWorldIdMap17GoldenAndReconcile();
         testWorldIdMap17TlvValidationAndBindings();
+        testWorldIdMap17SkipsReservedRangesAndSyncs1000Blocks();
         testItemDef88GoldenAndAll88Bytes();
         System.out.println("[ProxyHelpersTest] PASS (" + passed + " checks)");
     }
@@ -538,13 +539,15 @@ public final class ProxyHelpersTest {
         check(utf8Map.blockId(sBmp) == 176 && utf8Map.blockId(sSupp) == 177,
                 "reconcile sorts by UTF-8 bytes matching Blood std.bytes.cmp");
 
-        // Capacity limits: blocks 176..=4095 (3920), items 4096..=31999 (27904).
+        // Capacity limits: blocks 176..=4095 minus 256..=422 and 2256..=2267 (3741), items 4096..=31999 (27904).
         WorldIdMap17 capMap = new WorldIdMap17();
-        List<String> blocks = new ArrayList<String>(3922);
-        for (int i = 0; i < 3922; i++) {
+        int blockCap = WorldIdMap17.BLOCK_ID_CAPACITY;
+        check(blockCap == 3741, "BLOCK_ID_CAPACITY == 3741");
+        List<String> blocks = new ArrayList<String>(blockCap + 2);
+        for (int i = 0; i < blockCap + 2; i++) {
             blocks.add("m:b" + i);
         }
-        check(capMap.reconcileBlocks(blocks).equals(new Diff(0, 3920, 0, 2)), "block cap 3920 + 2 overflow");
+        check(capMap.reconcileBlocks(blocks).equals(new Diff(0, blockCap, 0, 2)), "block cap 3741 + 2 overflow");
         List<String> items = new ArrayList<String>(27905);
         for (int i = 0; i < 27905; i++) {
             items.add("m:i" + i);
@@ -683,6 +686,88 @@ public final class ProxyHelpersTest {
         map.clearRuntimeBindings();
         check(map.getBlockObj(0) == null && map.getItemObj(1) == null, "clearRuntimeBindings clears objects");
         check(map.blockId("enderio:alloy_smelter") == 176, "persisted remap IDs survive clearRuntimeBindings");
+    }
+
+
+    private static void testWorldIdMap17SkipsReservedRangesAndSyncs1000Blocks() throws IOException {
+        // Verify 1,000 blocks across save, reload, and reordered mod list never enter 256..=422 or 2256..=2267 (N3).
+        WorldIdMap17 map = new WorldIdMap17();
+        List<String> names = new ArrayList<String>(1000);
+        for (int i = 0; i < 1000; i++) {
+            names.add(String.format("m:blk_%04d", Integer.valueOf(i)));
+        }
+        Diff d = map.reconcileBlocks(names);
+        check(d.equals(new Diff(0, 1000, 0, 0)), "1000 blocks added with 0 overflow");
+        int[] expected = new int[1000];
+        for (int i = 0; i < 1000; i++) {
+            int id = map.blockId(names.get(i));
+            check(id >= WorldIdMap17.BLOCK_ID_MIN && id <= WorldIdMap17.BLOCK_ID_MAX, "block id in 176..=4095: " + id);
+            check(!(id >= 256 && id <= 422), "block id avoids 256..=422: " + id);
+            check(!(id >= 2256 && id <= 2267), "block id avoids 2256..=2267: " + id);
+            expected[i] = id;
+        }
+        check(expected[79] == 255, "80th block gets ID 255");
+        check(expected[80] == 423, "81st block skips 256..=422 and gets ID 423");
+
+        // Save, reload, and reconcile with reversed mod list -> exact same IDs for all 1,000 blocks.
+        Path tmpDir = Files.createTempDirectory("marrow-w17-n3-");
+        try {
+            Path file = tmpDir.resolve("data").resolve("marrow").resolve(WorldIdMap17.REMAP_FILE_NAME);
+            map.writeFile(file);
+            WorldIdMap17 reloaded = WorldIdMap17.readFile(file);
+            List<String> reversed = new ArrayList<String>(names);
+            java.util.Collections.reverse(reversed);
+            Diff dr = reloaded.reconcileBlocks(reversed);
+            check(dr.equals(new Diff(1000, 0, 0, 0)), "reloaded 1000 blocks preserved on reversed order");
+            for (int i = 0; i < 1000; i++) {
+                check(reloaded.blockId(names.get(i)) == expected[i], "block " + i + " restored exact id " + expected[i]);
+            }
+
+            // Extend past 2256..=2267 (2,500 total blocks) on reloaded map -> 0 reserved IDs.
+            List<String> expanded = new ArrayList<String>(reversed);
+            for (int i = 1000; i < 2500; i++) {
+                expanded.add(String.format("m:blk_%04d", Integer.valueOf(i)));
+            }
+            Diff de = reloaded.reconcileBlocks(expanded);
+            check(de.equals(new Diff(1000, 1500, 0, 0)), "expanded 2500 blocks added cleanly");
+            for (int i = 0; i < 2500; i++) {
+                String n = String.format("m:blk_%04d", Integer.valueOf(i));
+                int id = reloaded.blockId(n);
+                check(!(id >= 256 && id <= 422), "expanded id avoids 256..=422: " + id);
+                check(!(id >= 2256 && id <= 2267), "expanded id avoids 2256..=2267: " + id);
+            }
+        } finally {
+            deleteTree(tmpDir);
+        }
+
+        // bindBlock(defId, name, numericId, obj) and syncBlockNameId keep name table strictly synchronized.
+        final WorldIdMap17 syncMap = new WorldIdMap17();
+        syncMap.reconcileBlocks("m:alpha", "m:beta");
+        check(syncMap.blockId("m:alpha") == 176, "alpha starts at 176");
+        final Object alphaObj = new Object();
+        syncMap.bindBlock(0, "m:alpha", 500, alphaObj);
+        check(syncMap.blockId("m:alpha") == 500, "alpha name table updated to 500");
+        check(syncMap.blockName(500).equals("m:alpha"), "reverse lookup 500 -> alpha");
+        check(syncMap.blockName(176) == null, "old id 176 freed from reverse lookup");
+        check(syncMap.getBlockNumericId(0) == 500, "defId 0 bound to 500");
+        expectIllegalArg(new Runnable() {
+            @Override public void run() { syncMap.bindBlock(1, "m:beta", 500, new Object()); }
+        }, "syncBlockNameId rejects collision with alpha");
+        expectIllegalArg(new Runnable() {
+            @Override public void run() { syncMap.bindBlock(2, 256, new Object()); }
+        }, "bindBlock rejects reserved 256");
+        expectIllegalArg(new Runnable() {
+            @Override public void run() { syncMap.bindBlock(2, 2260, new Object()); }
+        }, "bindBlock rejects reserved 2260");
+
+        // Legacy pre-fix MTLV save holding a block at reserved ID 256 is relocated cleanly on reconcile.
+        byte[] legacyTbl = tlvNested(1, concat(tlvU32(1, 176), tlvU32(2, 4095),
+                tlvNested(4, concat(tlvStr(1, "m:stuck"), tlvU32(2, 256)))));
+        WorldIdMap17 legacy = WorldIdMap17.decode(makeMtlv(1, 1, legacyTbl));
+        Diff dl = legacy.reconcileBlocks("m:stuck");
+        check(dl.equals(new Diff(0, 1, 0, 0)), "legacy reserved-id block relocated");
+        int moved = legacy.blockId("m:stuck");
+        check(!WorldIdMap17.isReservedVanillaBlockId(moved) && moved == 176, "legacy block moved to 176 (got " + moved + ")");
     }
 
     private static void testItemDef88GoldenAndAll88Bytes() {

@@ -78,6 +78,7 @@ public final class McComponentSerializersTest {
         testDiamondPickaxeCrossVersionRoundTripAndOrderStability();
         testModernTombstonesAndEnchantmentFormats();
         testModernSymbolTableMethodHandleAndNbtOpsCodec();
+        testModernHostPatchScalarTypesAndNoTagLeak();
         testFailurePathsAndFailClosedBehavior();
 
         if (args != null && args.length > 0 && "--dump-vector".equals(args[0])) {
@@ -1154,6 +1155,142 @@ public final class McComponentSerializersTest {
     }
 
     // -----------------------------------------------------------------------
+
+    private static SymbolTable buildFakeModernSymbols(int mcCode) {
+        String pRes = FakeResLoc.class.getName().replace('.', '/');
+        String pType = FakeCompType.class.getName().replace('.', '/');
+        String pReg = FakeRegistry.class.getName().replace('.', '/');
+        String pPatch = FakePatch.class.getName().replace('.', '/');
+        String pBuilder = FakePatchBuilder.class.getName().replace('.', '/');
+        String pStack = FakeItemStack.class.getName().replace('.', '/');
+        List<MvEntry> mv = new ArrayList<MvEntry>();
+        String idMojang = mcCode >= SymbolTable.MC_26_1_2
+                ? McComponentSerializers.MOJANG_IDENTIFIER
+                : McComponentSerializers.MOJANG_RESOURCE_LOCATION;
+        mv.add(new MvEntry("C\t" + idMojang, pRes, "", SymbolTable.KIND_CLASS));
+        mv.add(new MvEntry("C\t" + McComponentSerializers.MOJANG_DATA_COMPONENT_TYPE, pType, "", SymbolTable.KIND_CLASS));
+        mv.add(new MvEntry("C\t" + McComponentSerializers.MOJANG_REGISTRY, pReg, "", SymbolTable.KIND_CLASS));
+        mv.add(new MvEntry("C\t" + McComponentSerializers.MOJANG_DATA_COMPONENT_PATCH, pPatch, "", SymbolTable.KIND_CLASS));
+        mv.add(new MvEntry("C\t" + McComponentSerializers.MOJANG_DATA_COMPONENT_PATCH_BUILDER, pBuilder, "", SymbolTable.KIND_CLASS));
+        mv.add(new MvEntry("C\t" + McComponentSerializers.MOJANG_ITEM_STACK, pStack, "", SymbolTable.KIND_CLASS));
+        mv.add(new MvEntry("F\t" + McComponentSerializers.MOJANG_DATA_COMPONENT_PATCH + "\tEMPTY", "a", "L" + pPatch + ";", SymbolTable.KIND_FIELD));
+        mv.add(new MvEntry("M\t" + McComponentSerializers.MOJANG_ITEM_STACK + "\tgetComponentsPatch\t()L" + McComponentSerializers.MOJANG_DATA_COMPONENT_PATCH + ";", "d", "()L" + pPatch + ";", SymbolTable.KIND_METHOD));
+        mv.add(new MvEntry("M\t" + McComponentSerializers.MOJANG_DATA_COMPONENT_PATCH + "\tisEmpty\t()Z", "d", "()Z", SymbolTable.KIND_METHOD));
+        mv.add(new MvEntry("M\t" + McComponentSerializers.MOJANG_DATA_COMPONENT_PATCH + "\tentrySet\t()Ljava/util/Set;", "b", "()Ljava/util/Set;", SymbolTable.KIND_METHOD));
+        mv.add(new MvEntry("M\t" + McComponentSerializers.MOJANG_DATA_COMPONENT_PATCH + "\tbuilder\t()L" + McComponentSerializers.MOJANG_DATA_COMPONENT_PATCH_BUILDER + ";", "c", "()L" + pBuilder + ";", SymbolTable.KIND_METHOD));
+        mv.add(new MvEntry("M\t" + McComponentSerializers.MOJANG_DATA_COMPONENT_PATCH_BUILDER + "\tset\t(L" + McComponentSerializers.MOJANG_DATA_COMPONENT_TYPE + ";Ljava/lang/Object;)L" + McComponentSerializers.MOJANG_DATA_COMPONENT_PATCH_BUILDER + ";", "a", "(L" + pType + ";Ljava/lang/Object;)L" + pBuilder + ";", SymbolTable.KIND_METHOD));
+        mv.add(new MvEntry("M\t" + McComponentSerializers.MOJANG_DATA_COMPONENT_PATCH_BUILDER + "\tremove\t(L" + McComponentSerializers.MOJANG_DATA_COMPONENT_TYPE + ";)L" + McComponentSerializers.MOJANG_DATA_COMPONENT_PATCH_BUILDER + ";", "a", "(L" + pType + ";)L" + pBuilder + ";", SymbolTable.KIND_METHOD));
+        mv.add(new MvEntry("M\t" + McComponentSerializers.MOJANG_DATA_COMPONENT_PATCH_BUILDER + "\tbuild\t()L" + McComponentSerializers.MOJANG_DATA_COMPONENT_PATCH + ";", "a", "()L" + pPatch + ";", SymbolTable.KIND_METHOD));
+        mv.add(new MvEntry("M\t" + McComponentSerializers.MOJANG_REGISTRY + "\tgetKey\t(Ljava/lang/Object;)L" + idMojang + ";", "b", "(Ljava/lang/Object;)L" + pRes + ";", SymbolTable.KIND_METHOD));
+        String lookupMethod = mcCode >= SymbolTable.MC_26_1_2 ? "getValue" : "get";
+        mv.add(new MvEntry("M\t" + McComponentSerializers.MOJANG_REGISTRY + "\t" + lookupMethod + "\t(L" + idMojang + ";)Ljava/lang/Object;", "a", "(L" + pRes + ";)Ljava/lang/Object;", SymbolTable.KIND_METHOD));
+        mv.add(new MvEntry("M\t" + idMojang + "\ttryParse\t(Ljava/lang/String;)L" + idMojang + ";", "a", "(Ljava/lang/String;)L" + pRes + ";", SymbolTable.KIND_METHOD));
+        try {
+            return SymbolTable.parse(buildMvmap(mcCode, mv));
+        } catch (IOException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    private static void testModernHostPatchScalarTypesAndNoTagLeak() throws Exception {
+        ClassLoader cl = McComponentSerializersTest.class.getClassLoader();
+        MethodHandles.Lookup lookup = MethodHandles.lookup();
+        HostDiagRing diag = new HostDiagRing();
+
+        SymbolTable sym21 = buildFakeModernSymbols(SymbolTable.MC_1_21_1);
+        FakeRegistry reg21 = new FakeRegistry();
+        FakeCompType tDamage = reg21.register(ComponentInternBridge.KEY_DAMAGE);
+        FakeCompType tMaxDamage = reg21.register(ComponentInternBridge.KEY_MAX_DAMAGE);
+        FakeCompType tMaxStack = reg21.register("minecraft:max_stack_size");
+        FakeCompType tRepair = reg21.register("minecraft:repair_cost");
+        FakeCompType tOminous = reg21.register("minecraft:ominous_bottle_amplifier");
+        FakeCompType tGlint = reg21.register("minecraft:enchantment_glint_override");
+        FakeCompType tMinCharge = reg21.register("minecraft:minimum_attack_charge");
+        FakeCompType tCustomData = reg21.register(ComponentInternBridge.KEY_CUSTOM_DATA);
+        FakeCompType tRarity = reg21.register("minecraft:rarity");
+
+        ComponentTypeResolver res21 = SymbolTableComponentTypeResolver.bind121(sym21, cl, lookup, reg21, diag);
+        SymbolTablePatchBridge pb21 = SymbolTablePatchBridge.bind(
+                sym21, cl, lookup, res21,
+                new HostStackFactory() {
+                    @Override
+                    public Object createStack(long itemHash, int count, Object hostPatch) {
+                        return new FakeItemStack(itemHash, count, (FakePatch) hostPatch);
+                    }
+                },
+                diag);
+
+        // Damaged tool with scalar components round-trips through NbtOpsCodec.DEFAULT to boxed Java primitives (N1).
+        ModernComponentSerializer ser21 = new ModernComponentSerializer(NbtOpsCodec.DEFAULT, pb21, diag);
+        FakePatch inPatch = FakePatch.c()
+                .a(tDamage, Integer.valueOf(47))
+                .a(tMaxDamage, Integer.valueOf(1561))
+                .a(tMaxStack, Integer.valueOf(1))
+                .a(tRepair, Integer.valueOf(3))
+                .a(tOminous, Integer.valueOf(2))
+                .a(tGlint, Boolean.TRUE)
+                .a(tMinCharge, Float.valueOf(0.5f))
+                .a();
+        ComponentInternBridge cib = new ComponentInternBridge();
+        int metaId = cib.internStack(ModernStack.ofHostStack(PICKAXE_HASH, 1, new FakeItemStack(PICKAXE_HASH, 1, inPatch)), ser21);
+        check(metaId != ComponentInternBridge.META_ID_EMPTY, "N1 damaged tool interned");
+
+        ModernStack dec = cib.decodeStack(PICKAXE_HASH, 1, metaId, ser21);
+        check(dec != null && dec.hostStack() instanceof FakeItemStack, "N1 damaged tool decoded");
+        FakePatch outPatch = ((FakeItemStack) dec.hostStack()).patch;
+        Object dmgVal = outPatch.map.get(tDamage).get();
+        check(dmgVal instanceof Integer, "N1 damage is java.lang.Integer, not IntTag (got " + dmgVal.getClass().getName() + ")");
+        check(!(dmgVal instanceof Tag), "N1 damage is not a Marrow Tag");
+        eq(((Integer) dmgVal).intValue(), 47, "N1 damage value == 47");
+        check(Integer.valueOf(1561).equals(outPatch.map.get(tMaxDamage).get()), "N1 max_damage is Integer(1561)");
+        check(Integer.valueOf(1).equals(outPatch.map.get(tMaxStack).get()), "N1 max_stack_size is Integer(1)");
+        check(Integer.valueOf(3).equals(outPatch.map.get(tRepair).get()), "N1 repair_cost is Integer(3)");
+        check(Integer.valueOf(2).equals(outPatch.map.get(tOminous).get()), "N1 ominous_bottle_amplifier 1.21.1 is Integer(2)");
+        check(Boolean.TRUE.equals(outPatch.map.get(tGlint).get()), "N1 enchantment_glint_override is Boolean.TRUE");
+        check(Float.valueOf(0.5f).equals(outPatch.map.get(tMinCharge).get()), "N1 minimum_attack_charge is Float(0.5f)");
+
+        // Decoded ModernStack.patchEntries() also exposes boxed Integer, not IntTag.
+        check(dec.getEntry(ComponentInternBridge.KEY_DAMAGE).get() instanceof Integer, "N1 entry map damage is Integer");
+
+        // On 26.1.2 without DFU, ominous_bottle_amplifier is a record wrapper, so scalar decode must fail closed.
+        SymbolTable sym26 = buildFakeModernSymbols(SymbolTable.MC_26_1_2);
+        FakeRegistry reg26 = new FakeRegistry();
+        reg26.register("minecraft:ominous_bottle_amplifier");
+        ComponentTypeResolver res26 = SymbolTableComponentTypeResolver.bind26(sym26, cl, lookup, reg26, diag);
+        SymbolTablePatchBridge pb26 = SymbolTablePatchBridge.bind(sym26, cl, lookup, res26, null, diag);
+        ModernComponentSerializer ser26 = new ModernComponentSerializer(NbtOpsCodec.DEFAULT, pb26, diag);
+        byte[] ominousMcp = ComponentInternBridge.encodePatchChecked(Collections.singletonList(
+                ComponentEntry.present("minecraft:ominous_bottle_amplifier", JavaNbtMutf8.writeTagged(IntTag.of(2), true))));
+        check(ser26.decodeStack(PICKAXE_HASH, 1, 1, ominousMcp) == null,
+                "N1 26.1.2 ominous_bottle_amplifier without DFU fails closed");
+
+        // Direct buildPatch refuses any Marrow Tag or RawPayload.
+        Object[] forbidden = new Object[] {
+                IntTag.of(12), ByteTag.of(true), StringTag.of("rare"),
+                new CompoundTag(), RawPayload.of(new byte[] { 1, 2 })
+        };
+        for (int i = 0; i < forbidden.length; i++) {
+            boolean rejected = false;
+            try {
+                pb21.buildPatch(Collections.singletonMap(
+                        ComponentInternBridge.KEY_DAMAGE, Optional.<Object>of(forbidden[i])));
+            } catch (IllegalArgumentException expected) {
+                rejected = true;
+            }
+            check(rejected, "N1 SymbolTablePatchBridge.buildPatch rejects " + forbidden[i].getClass().getSimpleName());
+        }
+
+        // Non-scalar components without DFU fail closed rather than inserting Marrow Tag into builder.
+        byte[] customMcp = ComponentInternBridge.encodePatchChecked(Collections.singletonList(
+                ComponentEntry.present(ComponentInternBridge.KEY_CUSTOM_DATA,
+                        JavaNbtMutf8.writeNamedCompound(new CompoundTag().putInt("k", 1)))));
+        check(ser21.decodeStack(PICKAXE_HASH, 1, 2, customMcp) == null, "N1 custom_data without DFU fails closed");
+        byte[] rarityMcp = ComponentInternBridge.encodePatchChecked(Collections.singletonList(
+                ComponentEntry.present("minecraft:rarity", JavaNbtMutf8.writeTagged(StringTag.of("rare"), true))));
+        check(ser21.decodeStack(PICKAXE_HASH, 1, 3, rarityMcp) == null, "N1 rarity without DFU fails closed");
+        check(tCustomData != null && tRarity != null, "N1 fake non-scalar types registered");
+    }
+
     // 10. Failure paths and fail-closed behavior
     // -----------------------------------------------------------------------
 

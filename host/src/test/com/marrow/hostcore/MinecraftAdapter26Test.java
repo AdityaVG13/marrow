@@ -85,6 +85,7 @@ public final class MinecraftAdapter26Test {
             testBootstrapBridge26LinkageAndDelegation();
             testMathHelpers();
             testLifecycleAndMissingHandlesDiagnostics(tmp);
+            testPackRepositoryWrapExecution();
             testRealMinecraft26Jar();
             testEndToEndWithStubClasses(tmp);
         } finally {
@@ -129,7 +130,8 @@ public final class MinecraftAdapter26Test {
             Mc26PatchPlan.CLS_SERVER_PLAYER_GAME_MODE,
             Mc26PatchPlan.CLS_BUILT_IN_REGISTRIES,
             Mc26PatchPlan.CLS_MODEL_MANAGER,
-            Mc26PatchPlan.CLS_FOG_RENDERER
+            Mc26PatchPlan.CLS_FOG_RENDERER,
+            Mc26PatchPlan.CLS_PACK_REPOSITORY
         ));
         check(Mc26PatchPlan.targetClasses().containsAll(expectedOwners), "all expected vanilla 26.1.2 owners present");
 
@@ -162,6 +164,7 @@ public final class MinecraftAdapter26Test {
         check(serverTargets.contains(Mc26PatchPlan.CLS_SERVER_LEVEL), "server plan includes ServerLevel");
         check(serverTargets.contains(Mc26PatchPlan.CLS_LEVEL), "server plan includes Level");
         check(serverTargets.contains(Mc26PatchPlan.CLS_BUILT_IN_REGISTRIES), "server plan includes BuiltInRegistries");
+        check(serverTargets.contains(Mc26PatchPlan.CLS_PACK_REPOSITORY), "server plan includes PackRepository");
         check(Mc26PatchPlan.isTargetClass(Mc26PatchPlan.CLS_MINECRAFT), "isTargetClass client");
         check(!Mc26PatchPlan.isTargetClass(Mc26PatchPlan.CLS_MINECRAFT, true), "isTargetClass server false for Minecraft");
         check(!Mc26PatchPlan.isTargetClass(null), "isTargetClass null false");
@@ -299,6 +302,10 @@ public final class MinecraftAdapter26Test {
                         if (Mc26PatchPlan.GLFW_CLASS.equals(dh.targetOwner)) {
                             check(Mc26PatchPlan.GLFW_CLASS.equals(bh.targetOwner),
                                 "GLFW headlessWindowHook preserved in bridge mode");
+                        } else if (Mc26PatchPlan.CLS_PACK_REPOSITORY.equals(owner)) {
+                            check(Mc26PatchPlan.BRIDGE_OWNER.equals(dh.targetOwner)
+                                && Mc26PatchPlan.BRIDGE_OWNER.equals(bh.targetOwner),
+                                "PackRepository hook targets bootstrap MarrowBridge in both modes");
                         } else {
                             check(Mc26PatchPlan.ADAPTER_OWNER.equals(dh.targetOwner),
                                 "direct hook targets ADAPTER_OWNER: " + dh.targetName);
@@ -1093,6 +1100,137 @@ public final class MinecraftAdapter26Test {
                     check(errs.isEmpty(), "ClassFile.verify(server, " + owner + ")" + fmtFirstErr(errs));
                 }
             }
+        }
+    }
+
+
+    private static void testPackRepositoryWrapExecution() throws Exception {
+        String elem = Mc26PatchPlan.CLS_REPOSITORY_SOURCE;
+        String repo = Mc26PatchPlan.CLS_PACK_REPOSITORY;
+        String arrDesc = "[L" + elem + ";";
+        String ctorDesc = "(" + arrDesc + ")V";
+        ByteArrayOutputStream cp = new ByteArrayOutputStream();
+        DataOutputStream cd = new DataOutputStream(cp);
+        cd.writeByte(1); cd.writeUTF(repo);
+        cd.writeByte(7); cd.writeShort(1);
+        cd.writeByte(1); cd.writeUTF("java/lang/Object");
+        cd.writeByte(7); cd.writeShort(3);
+        cd.writeByte(1); cd.writeUTF("<init>");
+        cd.writeByte(1); cd.writeUTF("()V");
+        cd.writeByte(12); cd.writeShort(5); cd.writeShort(6);
+        cd.writeByte(10); cd.writeShort(4); cd.writeShort(7);
+        cd.writeByte(1); cd.writeUTF(ctorDesc);
+        cd.writeByte(1); cd.writeUTF("sources");
+        cd.writeByte(1); cd.writeUTF(arrDesc);
+        cd.writeByte(12); cd.writeShort(10); cd.writeShort(11);
+        cd.writeByte(9); cd.writeShort(2); cd.writeShort(12);
+        cd.writeByte(1); cd.writeUTF("Code");
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        DataOutputStream d = new DataOutputStream(bos);
+        d.writeInt(0xCAFEBABE);
+        d.writeShort(0);
+        d.writeShort(52);
+        d.writeShort(15);
+        d.write(cp.toByteArray());
+        d.writeShort(0x0021);
+        d.writeShort(2);
+        d.writeShort(4);
+        d.writeShort(0);
+        d.writeShort(1);
+        d.writeShort(0x0011); d.writeShort(10); d.writeShort(11); d.writeShort(0);
+        d.writeShort(1);
+        d.writeShort(0x0081); d.writeShort(5); d.writeShort(9); d.writeShort(1);
+        d.writeShort(14);
+        byte[] code = new byte[] {
+            (byte) 0x2A, (byte) 0xB7, 0, 8,
+            (byte) 0x2A, (byte) 0x2B, (byte) 0xB5, 0, 13,
+            (byte) 0xB1
+        };
+        d.writeInt(12 + code.length);
+        d.writeShort(2); d.writeShort(2);
+        d.writeInt(code.length);
+        d.write(code);
+        d.writeShort(0); d.writeShort(0);
+        d.writeShort(0);
+        byte[] rawRepo = bos.toByteArray();
+
+        // Build minimal interface RepositorySource classfile.
+        ByteArrayOutputStream icp = new ByteArrayOutputStream();
+        DataOutputStream icd = new DataOutputStream(icp);
+        icd.writeByte(1); icd.writeUTF(elem);
+        icd.writeByte(7); icd.writeShort(1);
+        icd.writeByte(1); icd.writeUTF("java/lang/Object");
+        icd.writeByte(7); icd.writeShort(3);
+        ByteArrayOutputStream ibos = new ByteArrayOutputStream();
+        DataOutputStream id = new DataOutputStream(ibos);
+        id.writeInt(0xCAFEBABE);
+        id.writeShort(0);
+        id.writeShort(52);
+        id.writeShort(5);
+        id.write(icp.toByteArray());
+        id.writeShort(0x0601); // public interface abstract
+        id.writeShort(2);
+        id.writeShort(4);
+        id.writeShort(0); id.writeShort(0); id.writeShort(0); id.writeShort(0);
+        final byte[] rawIf = ibos.toByteArray();
+
+        final byte[] patchedRepo = Mc26PatchPlan.patchClass(repo, rawRepo, false, false, false);
+        check(patchedRepo != null && patchedRepo.length > rawRepo.length, "26.1.2 PackRepository.<init> patched");
+        check(Mc26PatchPlan.patchClass(repo, patchedRepo, false, false, false) == null, "26.1.2 PackRepository patch idempotent");
+        check(Mc26PatchPlan.patchClass(repo, rawRepo, true, false, true) != null, "26.1.2 PackRepository patched in server bridge mode");
+
+        final AtomicInteger seenTag = new AtomicInteger();
+        final Class<?>[] ifHolder = new Class<?>[1];
+        ClassLoader cl = new ClassLoader(MinecraftAdapter26Test.class.getClassLoader()) {
+            @Override
+            protected Class<?> findClass(String name) throws ClassNotFoundException {
+                if ("net.minecraft.server.packs.repository.RepositorySource".equals(name)) {
+                    return defineClass(name, rawIf, 0, rawIf.length);
+                }
+                if ("net.minecraft.server.packs.repository.PackRepository".equals(name)) {
+                    return defineClass(name, patchedRepo, 0, patchedRepo.length);
+                }
+                return super.findClass(name);
+            }
+        };
+        ifHolder[0] = cl.loadClass("net.minecraft.server.packs.repository.RepositorySource");
+        InvocationHandler noop = new InvocationHandler() {
+            @Override public Object invoke(Object proxy, Method method, Object[] args) { return null; }
+        };
+        final Object s1 = Proxy.newProxyInstance(cl, new Class<?>[] { ifHolder[0] }, noop);
+        final Object s2 = Proxy.newProxyInstance(cl, new Class<?>[] { ifHolder[0] }, noop);
+        MarrowBridge.Dispatcher prev = MarrowBridge.dispatcher;
+        MarrowBridge.dispatcher = (MarrowBridge.Dispatcher) Proxy.newProxyInstance(
+            MarrowBridge.Dispatcher.class.getClassLoader(),
+            new Class<?>[] { MarrowBridge.Dispatcher.class },
+            new InvocationHandler() {
+                @Override
+                public Object invoke(Object proxy, Method method, Object[] args) {
+                    if ("wrapPackSources".equals(method.getName())) {
+                        Object[] src = (Object[]) args[0];
+                        seenTag.set(((Integer) args[1]).intValue());
+                        Object[] out = (Object[]) Array.newInstance(ifHolder[0], 2);
+                        out[0] = src[0];
+                        out[1] = s2;
+                        return out;
+                    }
+                    if (method.getReturnType() == int.class) { return Integer.valueOf(0); }
+                    if (method.getReturnType() == boolean.class) { return Boolean.FALSE; }
+                    return null;
+                }
+            }
+        );
+        try {
+            Class<?> repoCls = cl.loadClass("net.minecraft.server.packs.repository.PackRepository");
+            Object[] inArr = (Object[]) Array.newInstance(ifHolder[0], 1);
+            inArr[0] = s1;
+            Object inst = repoCls.getConstructor(inArr.getClass()).newInstance((Object) inArr);
+            Object[] stored = (Object[]) repoCls.getField("sources").get(inst);
+            checkEq(HostAbi.MC_26_1_2, seenTag.get(), "26.1.2 wrapPackSources received MC_26_1_2 tag");
+            checkEq(2, stored.length, "26.1.2 PackRepository received wrapped 2-element RepositorySource[]");
+            check(stored[0] == s1 && stored[1] == s2, "26.1.2 PackRepository preserved original and appended virtual source");
+        } finally {
+            MarrowBridge.dispatcher = prev;
         }
     }
 

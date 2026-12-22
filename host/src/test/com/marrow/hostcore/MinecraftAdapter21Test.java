@@ -91,6 +91,7 @@ public final class MinecraftAdapter21Test {
         testEmptyMvmapFailsClosed();
         testStaticHelpers();
         testAdapterRuntimeIntegration();
+        testPackRepositoryWrapExecution();
         testRealMvmapAndJarVerification(repoRoot, explicitMvmap, requireReal);
 
         System.out.println("[MinecraftAdapter21Test] passed=" + passed + " failed=" + failed);
@@ -228,6 +229,7 @@ public final class MinecraftAdapter21Test {
                 + (rawPlan.hasMissingRequired() ? ": " + rawPlan.unresolvedRequired() : ""));
         check(rawPlan.targetsClass("aur"), "raw plan targets aur (PlayerList)");
         check(rawPlan.targetsClass("arr"), "raw plan targets arr (ServerCommonPacketListenerImpl)");
+        check(rawPlan.targetsClass("atp"), "raw plan targets atp (PackRepository)");
         checkEq("aur", rawPlan.runtimeClassName(Mc21PatchPlan.MOJANG_PLAYER_LIST), "raw plan runtimeClassName PlayerList");
         checkEq("arr", rawPlan.runtimeClassName(Mc21PatchPlan.MOJANG_SERVER_COMMON_PACKET_LISTENER),
             "raw plan runtimeClassName ServerCommonPacketListenerImpl");
@@ -247,7 +249,7 @@ public final class MinecraftAdapter21Test {
         String[] expectedRuntimeClasses = {
             "fgo", "gex", "ges", "ezv", "fhy", "fod", "fgn", "fgp", "fam", "ger",
             "net/minecraft/server/MinecraftServer", "aqu", "fzf",
-            "aur", "arr", "aqw", "cso", "eu", "lt",
+            "aur", "arr", "aqw", "cso", "eu", "lt", "atp",
             "gst"
         };
         for (String cls : expectedRuntimeClasses) {
@@ -262,7 +264,7 @@ public final class MinecraftAdapter21Test {
         check(!srvPlan.hasMissingRequired(), "dedicated server plan 0 unresolved required");
         check(srvPlan.targetsClass("aur") && srvPlan.targetsClass("arr")
             && srvPlan.targetsClass("net/minecraft/server/MinecraftServer")
-            && srvPlan.targetsClass("aqu") && srvPlan.targetsClass("aqw"),
+            && srvPlan.targetsClass("aqu") && srvPlan.targetsClass("aqw") && srvPlan.targetsClass("atp"),
             "dedicated server plan retains server/shared targets");
         check(!srvPlan.targetsClass("azx") && !srvPlan.targetsClass("dte"),
             "dedicated server plan omits duplicate DataFixers (azx) and StateHolder (dte)");
@@ -390,6 +392,114 @@ public final class MinecraftAdapter21Test {
                 verifier.close();
             }
             deleteRecursive(cacheTmp);
+        }
+    }
+
+
+    public interface FakeRepoSource21 {}
+
+    private static byte[] buildSyntheticPackRepositoryClass(String internalName, String elemInternalName) throws IOException {
+        String arrDesc = "[L" + elemInternalName + ";";
+        String ctorDesc = "(" + arrDesc + ")V";
+        ByteArrayOutputStream cp = new ByteArrayOutputStream();
+        java.io.DataOutputStream cd = new java.io.DataOutputStream(cp);
+        cd.writeByte(1); cd.writeUTF(internalName);           // 1
+        cd.writeByte(7); cd.writeShort(1);                    // 2 Class this
+        cd.writeByte(1); cd.writeUTF("java/lang/Object");     // 3
+        cd.writeByte(7); cd.writeShort(3);                    // 4 Class Object
+        cd.writeByte(1); cd.writeUTF("<init>");               // 5
+        cd.writeByte(1); cd.writeUTF("()V");                  // 6
+        cd.writeByte(12); cd.writeShort(5); cd.writeShort(6); // 7 NAT Object.<init>
+        cd.writeByte(10); cd.writeShort(4); cd.writeShort(7); // 8 Methodref Object.<init>
+        cd.writeByte(1); cd.writeUTF(ctorDesc);               // 9
+        cd.writeByte(1); cd.writeUTF("sources");              // 10
+        cd.writeByte(1); cd.writeUTF(arrDesc);                // 11
+        cd.writeByte(12); cd.writeShort(10); cd.writeShort(11); // 12 NAT sources
+        cd.writeByte(9); cd.writeShort(2); cd.writeShort(12); // 13 Fieldref sources
+        cd.writeByte(1); cd.writeUTF("Code");                 // 14
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        java.io.DataOutputStream d = new java.io.DataOutputStream(bos);
+        d.writeInt(0xCAFEBABE);
+        d.writeShort(0);
+        d.writeShort(52);
+        d.writeShort(15);
+        d.write(cp.toByteArray());
+        d.writeShort(0x0021); // public super
+        d.writeShort(2);      // this
+        d.writeShort(4);      // super
+        d.writeShort(0);      // interfaces
+        d.writeShort(1);      // fields
+        d.writeShort(0x0011); d.writeShort(10); d.writeShort(11); d.writeShort(0);
+        d.writeShort(1);      // methods
+        d.writeShort(0x0081); d.writeShort(5); d.writeShort(9); d.writeShort(1);
+        d.writeShort(14);     // Code
+        byte[] code = new byte[] {
+            (byte) 0x2A, (byte) 0xB7, 0, 8,
+            (byte) 0x2A, (byte) 0x2B, (byte) 0xB5, 0, 13,
+            (byte) 0xB1
+        };
+        d.writeInt(12 + code.length);
+        d.writeShort(2); d.writeShort(2);
+        d.writeInt(code.length);
+        d.write(code);
+        d.writeShort(0); d.writeShort(0);
+        d.writeShort(0);
+        return bos.toByteArray();
+    }
+
+    private static void testPackRepositoryWrapExecution() throws Exception {
+        String elem = FakeRepoSource21.class.getName().replace('.', '/');
+        String repoName = "com/marrow/hostcore/SynthPackRepo21";
+        List<RawEntry> entries = new ArrayList<RawEntry>();
+        entries.add(rawClass(Mc21PatchPlan.MOJANG_PACK_REPOSITORY, repoName));
+        entries.add(rawClass(Mc21PatchPlan.MOJANG_REPOSITORY_SOURCE, elem));
+        SymbolTable st = SymbolTable.parse(buildMvmap(SymbolTable.MC_1_21_1, entries));
+        Mc21PatchPlan plan = Mc21PatchPlan.resolve(st, false, false, new HostDiagRing());
+        check(plan.targetsClass(repoName), "1.21.1 plan targets PackRepository");
+        byte[] raw = buildSyntheticPackRepositoryClass(repoName, elem);
+        final byte[] patched = plan.patch(repoName, raw);
+        check(patched != null && patched.length > raw.length, "1.21.1 PackRepository.<init> patched");
+        check(plan.patch(repoName, patched) == null, "1.21.1 PackRepository.<init> patch is idempotent");
+
+        final FakeRepoSource21 s1 = new FakeRepoSource21() {};
+        final FakeRepoSource21 s2 = new FakeRepoSource21() {};
+        final AtomicInteger seenTag = new AtomicInteger();
+        MarrowBridge.Dispatcher prev = MarrowBridge.dispatcher;
+        MarrowBridge.dispatcher = (MarrowBridge.Dispatcher) Proxy.newProxyInstance(
+            MarrowBridge.Dispatcher.class.getClassLoader(),
+            new Class<?>[] { MarrowBridge.Dispatcher.class },
+            new InvocationHandler() {
+                @Override
+                public Object invoke(Object proxy, Method method, Object[] args) {
+                    if ("wrapPackSources".equals(method.getName())) {
+                        Object[] src = (Object[]) args[0];
+                        seenTag.set(((Integer) args[1]).intValue());
+                        return new FakeRepoSource21[] { (FakeRepoSource21) src[0], s2 };
+                    }
+                    if (method.getReturnType() == int.class) { return Integer.valueOf(0); }
+                    if (method.getReturnType() == boolean.class) { return Boolean.FALSE; }
+                    return null;
+                }
+            }
+        );
+        try {
+            ClassLoader cl = new ClassLoader(MinecraftAdapter21Test.class.getClassLoader()) {
+                @Override
+                protected Class<?> findClass(String name) throws ClassNotFoundException {
+                    if ("com.marrow.hostcore.SynthPackRepo21".equals(name)) {
+                        return defineClass(name, patched, 0, patched.length);
+                    }
+                    return super.findClass(name);
+                }
+            };
+            Class<?> c = cl.loadClass("com.marrow.hostcore.SynthPackRepo21");
+            Object inst = c.getConstructor(FakeRepoSource21[].class).newInstance((Object) new FakeRepoSource21[] { s1 });
+            FakeRepoSource21[] stored = (FakeRepoSource21[]) c.getField("sources").get(inst);
+            checkEq(HostAbi.MC_1_21_1, seenTag.get(), "1.21.1 wrapPackSources received MC_1_21_1 tag");
+            checkEq(2, stored.length, "1.21.1 PackRepository received wrapped 2-element RepositorySource[]");
+            check(stored[0] == s1 && stored[1] == s2, "1.21.1 PackRepository preserved original and appended virtual source");
+        } finally {
+            MarrowBridge.dispatcher = prev;
         }
     }
 

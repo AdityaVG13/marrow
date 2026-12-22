@@ -2,10 +2,19 @@ package com.marrow.hostcore;
 
 import com.marrow.bridge.MarrowBridge;
 import com.marrow.bridge.VesselRuntime;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileNotFoundException;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.RandomAccessFile;
 import java.lang.invoke.MethodHandles;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
+import java.net.URISyntaxException;
+import java.net.URL;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
@@ -13,6 +22,8 @@ import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.security.CodeSource;
+import java.security.ProtectionDomain;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -22,8 +33,11 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Properties;
 import java.util.function.Supplier;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
 
 /**
  * Unified lifecycle manager for all Marrow {@code hostcore} components across
@@ -40,6 +54,39 @@ import java.util.function.Supplier;
 public final class HostCoreRuntime {
     /** Maximum number of mounted {@code .clot} image slots ({@code 0..15}). */
     public static final int MAX_CLOT_SLOTS = 16;
+
+    /** Maximum byte size for streamed Minecraft font PNG textures (2 MiB, supporting HD 512x512 packs). */
+    public static final int MAX_FONT_PNG_BYTES = 2_097_152;
+
+    /** Maximum byte size for streamed Minecraft {@code default.json} font provider descriptors (512 KiB). */
+    public static final int MAX_FONT_JSON_BYTES = 524_288;
+
+    /** Native config key carrying lowercase hex of {@code assets/minecraft/textures/font/ascii.png}. */
+    public static final String CFG_MC_FONT_ASCII_HEX = "ui.mc_font_ascii_hex";
+
+    /** Native config key carrying lowercase hex of {@code assets/minecraft/textures/font/nonlatin_european.png}. */
+    public static final String CFG_MC_FONT_NONLATIN_HEX = "ui.mc_font_nonlatin_hex";
+
+    /** Native config key carrying lowercase hex of {@code assets/minecraft/font/default.json}. */
+    public static final String CFG_MC_FONT_DEFAULT_JSON_HEX = "ui.mc_font_default_json_hex";
+
+    /** Native config key carrying the absolute path of the running {@code minecraft-*.jar}. */
+    public static final String CFG_MC_JAR_PATH = "ui.mc_jar_path";
+
+    private static final String FONT_ASCII_REL_PATH = "textures/font/ascii.png";
+    private static final String FONT_ASCII_FULL_PATH = "assets/minecraft/" + FONT_ASCII_REL_PATH;
+    private static final String FONT_NONLATIN_REL_PATH = "textures/font/nonlatin_european.png";
+    private static final String FONT_DEFAULT_JSON_REL_PATH = "font/default.json";
+    private static final String MOJANG_MINECRAFT = "net/minecraft/client/Minecraft";
+    private static final String MOJANG_IDENTIFIER = "net/minecraft/resources/Identifier";
+    private static final String MOJANG_RESOURCE_LOCATION = "net/minecraft/resources/ResourceLocation";
+    private static final String MOJANG_RESOURCE_MANAGER = "net/minecraft/server/packs/resources/ResourceManager";
+    private static final String MOJANG_RESOURCE_PROVIDER = "net/minecraft/server/packs/resources/ResourceProvider";
+    private static final String MOJANG_RESOURCE = "net/minecraft/server/packs/resources/Resource";
+    private static final String MOJANG_LEGACY_RESOURCE_LOCATION = "net/minecraft/util/ResourceLocation";
+    private static final String MOJANG_IRESOURCE_MANAGER = "net/minecraft/client/resources/IResourceManager";
+    private static final String MOJANG_IRESOURCE = "net/minecraft/client/resources/IResource";
+    private static final char[] HEX_LOWER = "0123456789abcdef".toCharArray();
 
     /** Maximum number of {@code .clot} sections in the fixed 256-byte directory. */
     public static final int CLOT_MAX_SECTIONS = 16;
@@ -125,6 +172,22 @@ public final class HostCoreRuntime {
     public interface ServerCommandListener {
         /** Called when an inventory command on {@code serverCmd} passes player/meta_id validation. */
         default void onValidatedInventoryCommand(PlayerInvSync.ValidatedCommand command) {}
+
+        /**
+         * Validates and applies an inventory command on the host side before {@link HostCoreRuntime}
+         * commits {@link HostAbi#CMD_SET_PLAYER_SLOT} or {@link HostAbi#CMD_SET_CARRIED} to the
+         * {@link PlayerInvSync} mirror.
+         *
+         * <p>Return {@code true} only when the host explicitly accepted and applied the mutation
+         * without syncing the mirror itself so {@link HostCoreRuntime} commits it afterward. Return
+         * {@code false} when the host rejected the mutation (unknown item, missing player, out of
+         * bounds slot, or deferred/self-synced adapter execution) so the mirror is never
+         * transiently overwritten before validation.
+         */
+        default boolean onApplyInventoryCommand(PlayerInvSync.ValidatedCommand command) {
+            onValidatedInventoryCommand(command);
+            return false;
+        }
 
         /**
          * Called for other server-domain commands not handled internally by {@link HostCoreRuntime}.
@@ -244,6 +307,16 @@ public final class HostCoreRuntime {
     private volatile boolean defaultSoundBoundWithMc;
     private volatile Object lastClientInstance;
     private volatile Object bridgeAdapter;
+    private volatile long lastInitGlLoaderAddr;
+    private volatile boolean mcFontsAttemptedWithClient;
+    private final Object fontStreamLock = new Object();
+    private boolean hasAsciiFontHash;
+    private long lastAsciiFontHash;
+    private boolean hasNonlatinFontHash;
+    private long lastNonlatinFontHash;
+    private boolean hasDefaultFontJsonHash;
+    private long lastDefaultFontJsonHash;
+    private String lastMcJarPathSent;
 
     private volatile int activeScreenPlayer;
     private volatile int activeScreenId;
@@ -698,6 +771,7 @@ public final class HostCoreRuntime {
         if (hostFrame.getLong(HostAbi.HF_BOOT_US) == 0L) {
             hostFrame.putLong(HostAbi.HF_BOOT_US, bootUs);
         }
+        this.lastInitGlLoaderAddr = glLoaderAddr;
         initialized = true;
         if (!hasContentDefs) {
             contentLoaded = false;
@@ -710,6 +784,9 @@ public final class HostCoreRuntime {
                 + " clots=" + mountedClotCount
                 + " hooks=0x" + Long.toHexString(activeHooksMask)
         );
+        if (!dedicatedServer && glLoaderAddr != 0L) {
+            streamMinecraftFontsFromContext(this.lastClientInstance, true);
+        }
         return true;
     }
 
@@ -792,6 +869,648 @@ public final class HostCoreRuntime {
     /** Returns an immutable list of config keys successfully forwarded via {@link #forwardSystemProperties}. */
     public synchronized List<String> forwardedConfigKeys() {
         return Collections.unmodifiableList(new ArrayList<String>(forwardedConfigKeys));
+    }
+    // -------------------------------------------------------------------------
+    // Minecraft bitmap font & JAR asset streaming (1.7.10 / 1.21.1 / 26.1.2)
+    // -------------------------------------------------------------------------
+
+    /**
+     * Records the active client {@code Minecraft} instance and, on initialized non-dedicated
+     * clients, streams Minecraft's active bitmap fonts and JAR path into the native backend so
+     * resource-pack font overrides take effect immediately.
+     */
+    public void setClientInstance(Object mc) {
+        this.lastClientInstance = mc;
+        if (mc != null && !dedicatedServer && initialized && backend.isBound() && !shutdownDone) {
+            this.mcFontsAttemptedWithClient = true;
+            streamMinecraftFontsFromContext(mc, lastInitGlLoaderAddr != 0L);
+        }
+    }
+
+    /**
+     * Locates the running {@code minecraft-*.jar} from {@code mcInstance}'s code source, the
+     * mapped {@code net/minecraft/client/Minecraft} class on {@code loader}, or a {@code jar:} URL
+     * for {@code assets/minecraft/textures/font/ascii.png}. Returns {@code null} if no regular
+     * {@code .jar} file can be resolved.
+     */
+    public Path discoverMcJarPath(ClassLoader loader, Object mcInstance) {
+        if (mcInstance != null) {
+            Path p = jarPathFromClass(mcInstance.getClass());
+            if (p != null) {
+                return p;
+            }
+        }
+        SymbolTable sym = this.symbolTable;
+        ClassLoader cl = loader != null ? loader : resolveDefaultSoundClassLoader();
+        if (cl != null && sym != null) {
+            String rtMc = sym.findClass(MOJANG_MINECRAFT);
+            if (rtMc != null && !rtMc.isEmpty()) {
+                try {
+                    Class<?> mcCls = Class.forName(rtMc.replace('/', '.'), false, cl);
+                    Path p = jarPathFromClass(mcCls);
+                    if (p != null) {
+                        return p;
+                    }
+                } catch (ClassNotFoundException | LinkageError | SecurityException e) {
+                    diagRing.info("MC_JAR_CLASS_MISS", "Could not inspect " + rtMc + " for JAR path: " + e.getMessage());
+                }
+            }
+        }
+        URL resUrl = cl != null ? cl.getResource(FONT_ASCII_FULL_PATH) : null;
+        if (resUrl == null) {
+            resUrl = ClassLoader.getSystemResource(FONT_ASCII_FULL_PATH);
+        }
+        return jarPathFromResourceUrl(resUrl);
+    }
+
+    /**
+     * Streams active vanilla or resource-pack {@code ascii.png}, {@code nonlatin_european.png},
+     * {@code default.json}, and {@code ui.mc_jar_path} into the native backend via
+     * {@code setConfig(0L, ...)}. Reads from {@code resourceManager} first (so active resource
+     * packs override vanilla fonts), then falls back to {@code loader}, the system
+     * {@link ClassLoader}, and {@code mcJarPath}. Deduplicates uploads by content {@link Xxh64}.
+     *
+     * @return number of config entries uploaded on this call
+     */
+    public int streamMinecraftFonts(ClassLoader loader, Object resourceManager, Path mcJarPath) {
+        return streamMinecraftFontsInternal(loader, resourceManager, mcJarPath, !dedicatedServer && lastInitGlLoaderAddr != 0L);
+    }
+
+    private int streamMinecraftFontsFromContext(Object mc, boolean logMissingAscii) {
+        Object mcRef = mc != null ? mc : this.lastClientInstance;
+        ClassLoader cl = mcRef != null && mcRef.getClass().getClassLoader() != null
+            ? mcRef.getClass().getClassLoader()
+            : resolveDefaultSoundClassLoader();
+        Object rm = mcRef != null ? resolveClientResourceManager(mcRef, cl) : null;
+        Path jar = discoverMcJarPath(cl, mcRef);
+        return streamMinecraftFontsInternal(cl, rm, jar, logMissingAscii && !dedicatedServer);
+    }
+
+    private int streamMinecraftFontsInternal(
+        ClassLoader loader, Object resourceManager, Path mcJarPath, boolean logMissingAscii
+    ) {
+        if (!backend.isBound() || shutdownDone) {
+            return 0;
+        }
+        Path resolvedJar = mcJarPath != null ? mcJarPath : discoverMcJarPath(loader, this.lastClientInstance);
+        synchronized (fontStreamLock) {
+            if (!backend.isBound() || shutdownDone) {
+                return 0;
+            }
+            int sent = 0;
+            byte[] ascii = readMinecraftAsset(loader, resourceManager, resolvedJar, FONT_ASCII_REL_PATH, MAX_FONT_PNG_BYTES);
+            if (ascii != null) {
+                long h = Xxh64.hash(ascii, 0, ascii.length, 0L);
+                if (!hasAsciiFontHash || h != lastAsciiFontHash) {
+                    int rc = backend.setConfig(0L, CFG_MC_FONT_ASCII_HEX, toLowerHex(ascii));
+                    if (rc == 0) {
+                        lastAsciiFontHash = h;
+                        hasAsciiFontHash = true;
+                        sent++;
+                    } else if (rc < 0) {
+                        diagRing.warn(
+                            "MC_FONT_CONFIG_REJECTED",
+                            "setConfig rejected key='" + CFG_MC_FONT_ASCII_HEX + "' len=" + ascii.length + " rc=" + rc
+                        );
+                    }
+                }
+            } else if (logMissingAscii && !hasAsciiFontHash) {
+                diagRing.error(
+                    "MC_FONT_MISSING",
+                    "Failed to load " + FONT_ASCII_FULL_PATH
+                        + " from resourceManager, ClassLoader, or mcJarPath=" + resolvedJar
+                        + "; UI will fall back to built-in bitmap font"
+                );
+            }
+
+            byte[] nonlatin = readMinecraftAsset(
+                loader, resourceManager, resolvedJar, FONT_NONLATIN_REL_PATH, MAX_FONT_PNG_BYTES
+            );
+            if (nonlatin != null) {
+                long h = Xxh64.hash(nonlatin, 0, nonlatin.length, 0L);
+                if (!hasNonlatinFontHash || h != lastNonlatinFontHash) {
+                    int rc = backend.setConfig(0L, CFG_MC_FONT_NONLATIN_HEX, toLowerHex(nonlatin));
+                    if (rc == 0) {
+                        lastNonlatinFontHash = h;
+                        hasNonlatinFontHash = true;
+                        sent++;
+                    } else if (rc < 0) {
+                        diagRing.warn(
+                            "MC_FONT_CONFIG_REJECTED",
+                            "setConfig rejected key='" + CFG_MC_FONT_NONLATIN_HEX + "' len=" + nonlatin.length + " rc=" + rc
+                        );
+                    }
+                }
+            }
+
+            byte[] defJson = readMinecraftAsset(
+                loader, resourceManager, resolvedJar, FONT_DEFAULT_JSON_REL_PATH, MAX_FONT_JSON_BYTES
+            );
+            if (defJson != null) {
+                long h = Xxh64.hash(defJson, 0, defJson.length, 0L);
+                if (!hasDefaultFontJsonHash || h != lastDefaultFontJsonHash) {
+                    int rc = backend.setConfig(0L, CFG_MC_FONT_DEFAULT_JSON_HEX, toLowerHex(defJson));
+                    if (rc == 0) {
+                        lastDefaultFontJsonHash = h;
+                        hasDefaultFontJsonHash = true;
+                        sent++;
+                    } else if (rc < 0) {
+                        diagRing.warn(
+                            "MC_FONT_CONFIG_REJECTED",
+                            "setConfig rejected key='" + CFG_MC_FONT_DEFAULT_JSON_HEX + "' len=" + defJson.length + " rc=" + rc
+                        );
+                    }
+                }
+            }
+
+            if (resolvedJar != null && Files.isRegularFile(resolvedJar)) {
+                String abs = resolvedJar.toAbsolutePath().toString();
+                if (abs.toLowerCase(Locale.ROOT).endsWith(".jar") && !abs.equals(lastMcJarPathSent)) {
+                    int rc = backend.setConfig(0L, CFG_MC_JAR_PATH, abs);
+                    if (rc == 0) {
+                        lastMcJarPathSent = abs;
+                        sent++;
+                    } else if (rc < 0) {
+                        diagRing.warn(
+                            "MC_FONT_CONFIG_REJECTED",
+                            "setConfig rejected key='" + CFG_MC_JAR_PATH + "' rc=" + rc
+                        );
+                    }
+                }
+            }
+            return sent;
+        }
+    }
+
+    private Object resolveClientResourceManager(Object mc, ClassLoader cl) {
+        SymbolTable sym = this.symbolTable;
+        Class<?> mcCls = mc.getClass();
+        String[] descs = mcVersion == HostAbi.MC_1_7_10
+            ? new String[] { "()L" + MOJANG_IRESOURCE_MANAGER + ";", "()L" + MOJANG_RESOURCE_MANAGER + ";" }
+            : new String[] { "()L" + MOJANG_RESOURCE_MANAGER + ";", "()L" + MOJANG_IRESOURCE_MANAGER + ";" };
+        if (sym != null) {
+            for (int i = 0; i < descs.length; i++) {
+                SymbolTable.Entry entry = sym.findMethod(MOJANG_MINECRAFT, "getResourceManager", descs[i]);
+                if (entry != null && entry.name() != null && !entry.name().isEmpty()) {
+                    try {
+                        Method m = mcCls.getMethod(entry.name());
+                        m.setAccessible(true);
+                        return m.invoke(mc);
+                    } catch (NoSuchMethodException absent) {
+                        // Try next descriptor or direct method lookup below.
+                    } catch (InvocationTargetException e) {
+                        rethrowIfVmError(e.getCause());
+                        diagRing.warn("MC_FONT_RM_WARN", "getResourceManager() threw: " + e.getCause());
+                        return null;
+                    } catch (ReflectiveOperationException | RuntimeException e) {
+                        diagRing.warn("MC_FONT_RM_WARN", "Failed invoking getResourceManager(): " + e.getMessage());
+                    }
+                }
+            }
+        }
+        try {
+            Method m = mcCls.getMethod("getResourceManager");
+            m.setAccessible(true);
+            return m.invoke(mc);
+        } catch (NoSuchMethodException absent) {
+            return null;
+        } catch (InvocationTargetException e) {
+            rethrowIfVmError(e.getCause());
+            diagRing.warn("MC_FONT_RM_WARN", "getResourceManager() threw: " + e.getCause());
+            return null;
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            diagRing.warn("MC_FONT_RM_WARN", "Failed invoking getResourceManager(): " + e.getMessage());
+            return null;
+        }
+    }
+
+    private byte[] readMinecraftAsset(
+        ClassLoader loader, Object resourceManager, Path mcJarPath, String relPath, int maxBytes
+    ) {
+        if (resourceManager != null) {
+            ClassLoader rmLoader = loader != null ? loader : resourceManager.getClass().getClassLoader();
+            byte[] fromRm = readAssetFromResourceManager(rmLoader, resourceManager, relPath, maxBytes);
+            if (fromRm != null) {
+                return fromRm;
+            }
+        }
+        String fullPath = "assets/minecraft/" + relPath;
+        if (loader != null) {
+            byte[] fromLoader = readAssetFromClassLoader(loader, fullPath, maxBytes);
+            if (fromLoader != null) {
+                return fromLoader;
+            }
+        }
+        ClassLoader sysLoader = ClassLoader.getSystemClassLoader();
+        if (sysLoader != null && sysLoader != loader) {
+            byte[] fromSys = readAssetFromClassLoader(sysLoader, fullPath, maxBytes);
+            if (fromSys != null) {
+                return fromSys;
+            }
+        }
+        if (mcJarPath != null && Files.isRegularFile(mcJarPath)) {
+            return readAssetFromJar(mcJarPath, fullPath, maxBytes);
+        }
+        return null;
+    }
+
+    private byte[] readAssetFromResourceManager(
+        ClassLoader loader, Object resourceManager, String relPath, int maxBytes
+    ) {
+        SymbolTable sym = this.symbolTable;
+        ClassLoader cl = loader != null ? loader : resolveDefaultSoundClassLoader();
+        if (mcVersion == HostAbi.MC_1_7_10) {
+            byte[] leg = readAssetFromLegacyResourceManager(sym, cl, resourceManager, relPath, maxBytes);
+            if (leg != null) {
+                return leg;
+            }
+            return readAssetFromModernResourceManager(sym, cl, resourceManager, relPath, maxBytes);
+        }
+        byte[] mod = readAssetFromModernResourceManager(sym, cl, resourceManager, relPath, maxBytes);
+        if (mod != null) {
+            return mod;
+        }
+        return readAssetFromLegacyResourceManager(sym, cl, resourceManager, relPath, maxBytes);
+    }
+
+    private byte[] readAssetFromModernResourceManager(
+        SymbolTable sym, ClassLoader cl, Object resourceManager, String relPath, int maxBytes
+    ) {
+        String[] idMojangs = mcVersion >= HostAbi.MC_26_1_2
+            ? new String[] { MOJANG_IDENTIFIER, MOJANG_RESOURCE_LOCATION }
+            : new String[] { MOJANG_RESOURCE_LOCATION, MOJANG_IDENTIFIER };
+        for (int i = 0; i < idMojangs.length; i++) {
+            String mojangId = idMojangs[i];
+            Class<?> idCls = resolveMappedClass(sym, cl, mojangId);
+            if (idCls == null) {
+                continue;
+            }
+            Object idObj = createModernResourceId(sym, mojangId, idCls, relPath);
+            if (idObj == null) {
+                continue;
+            }
+            Method getRes = findMappedMethod1(
+                sym, resourceManager.getClass(), MOJANG_RESOURCE_MANAGER, "getResource",
+                "(L" + mojangId + ";)Ljava/util/Optional;", idCls
+            );
+            if (getRes == null) {
+                getRes = findMappedMethod1(
+                    sym, resourceManager.getClass(), MOJANG_RESOURCE_PROVIDER, "getResource",
+                    "(L" + mojangId + ";)Ljava/util/Optional;", idCls
+                );
+            }
+            if (getRes == null) {
+                continue;
+            }
+            try {
+                getRes.setAccessible(true);
+                Object raw = getRes.invoke(resourceManager, idObj);
+                Object res = raw instanceof Optional<?> ? ((Optional<?>) raw).orElse(null) : raw;
+                if (res == null) {
+                    return null;
+                }
+                Method open = findMappedMethod0(sym, res.getClass(), MOJANG_RESOURCE, "open", "()Ljava/io/InputStream;");
+                if (open == null) {
+                    open = findUniqueMethod0Returning(res.getClass(), InputStream.class);
+                }
+                if (open == null) {
+                    return null;
+                }
+                open.setAccessible(true);
+                Object streamObj = open.invoke(res);
+                if (streamObj instanceof InputStream) {
+                    try (InputStream in = (InputStream) streamObj) {
+                        return readBoundedStream(in, maxBytes);
+                    }
+                }
+                return null;
+            } catch (InvocationTargetException e) {
+                Throwable cause = e.getCause();
+                rethrowIfVmError(cause);
+                if (!(cause instanceof FileNotFoundException)) {
+                    diagRing.warn("MC_FONT_RM_READ_WARN", "ResourceManager failed reading '" + relPath + "': " + cause);
+                }
+                return null;
+            } catch (IOException | ReflectiveOperationException | RuntimeException e) {
+                if (!(e instanceof FileNotFoundException)) {
+                    diagRing.warn("MC_FONT_RM_READ_WARN", "ResourceManager failed reading '" + relPath + "': " + e.getMessage());
+                }
+                return null;
+            }
+        }
+        return null;
+    }
+
+    private byte[] readAssetFromLegacyResourceManager(
+        SymbolTable sym, ClassLoader cl, Object resourceManager, String relPath, int maxBytes
+    ) {
+        Class<?> rlCls = resolveMappedClass(sym, cl, MOJANG_LEGACY_RESOURCE_LOCATION);
+        if (rlCls == null) {
+            return null;
+        }
+        Object rlObj;
+        try {
+            Constructor<?> ctor = rlCls.getConstructor(String.class, String.class);
+            ctor.setAccessible(true);
+            rlObj = ctor.newInstance("minecraft", relPath);
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            return null;
+        }
+        Method getRes = findMappedMethod1(
+            sym, resourceManager.getClass(), MOJANG_IRESOURCE_MANAGER, "getResource",
+            "(L" + MOJANG_LEGACY_RESOURCE_LOCATION + ";)L" + MOJANG_IRESOURCE + ";", rlCls
+        );
+        Class<?> iResCls = resolveMappedClass(sym, cl, MOJANG_IRESOURCE);
+        if (getRes == null && iResCls != null) {
+            getRes = findUniqueMethod1Returning(resourceManager.getClass(), rlCls, iResCls);
+        }
+        if (getRes == null) {
+            return null;
+        }
+        try {
+            getRes.setAccessible(true);
+            Object res = getRes.invoke(resourceManager, rlObj);
+            if (res == null) {
+                return null;
+            }
+            Method getStream = findMappedMethod0(
+                sym, res.getClass(), MOJANG_IRESOURCE, "getInputStream", "()Ljava/io/InputStream;"
+            );
+            if (getStream == null) {
+                getStream = findUniqueMethod0Returning(res.getClass(), InputStream.class);
+            }
+            if (getStream == null) {
+                return null;
+            }
+            getStream.setAccessible(true);
+            Object streamObj = getStream.invoke(res);
+            if (streamObj instanceof InputStream) {
+                try (InputStream in = (InputStream) streamObj) {
+                    return readBoundedStream(in, maxBytes);
+                }
+            }
+            return null;
+        } catch (InvocationTargetException e) {
+            Throwable cause = e.getCause();
+            rethrowIfVmError(cause);
+            if (!(cause instanceof FileNotFoundException)) {
+                diagRing.warn("MC_FONT_RM_READ_WARN", "IResourceManager failed reading '" + relPath + "': " + cause);
+            }
+            return null;
+        } catch (IOException | ReflectiveOperationException | RuntimeException e) {
+            if (!(e instanceof FileNotFoundException)) {
+                diagRing.warn("MC_FONT_RM_READ_WARN", "IResourceManager failed reading '" + relPath + "': " + e.getMessage());
+            }
+            return null;
+        }
+    }
+
+    private Object createModernResourceId(SymbolTable sym, String mojangId, Class<?> idCls, String relPath) {
+        String twoArgDesc = "(Ljava/lang/String;Ljava/lang/String;)L" + mojangId + ";";
+        Method fromNs = findMappedStaticMethod(sym, idCls, mojangId, "fromNamespaceAndPath", twoArgDesc, String.class, String.class);
+        if (fromNs != null) {
+            try {
+                fromNs.setAccessible(true);
+                Object v = fromNs.invoke(null, "minecraft", relPath);
+                if (v != null) {
+                    return v;
+                }
+            } catch (InvocationTargetException e) {
+                rethrowIfVmError(e.getCause());
+                diagRing.warn("MC_FONT_ID_WARN", "fromNamespaceAndPath failed for '" + relPath + "': " + e.getCause());
+            } catch (ReflectiveOperationException | RuntimeException e) {
+                diagRing.warn("MC_FONT_ID_WARN", "fromNamespaceAndPath failed for '" + relPath + "': " + e.getMessage());
+            }
+        }
+        String oneArgDesc = "(Ljava/lang/String;)L" + mojangId + ";";
+        Method tryParse = findMappedStaticMethod(sym, idCls, mojangId, "tryParse", oneArgDesc, String.class);
+        if (tryParse == null) {
+            tryParse = findMappedStaticMethod(sym, idCls, mojangId, "parse", oneArgDesc, String.class);
+        }
+        if (tryParse != null) {
+            try {
+                tryParse.setAccessible(true);
+                return tryParse.invoke(null, "minecraft:" + relPath);
+            } catch (InvocationTargetException e) {
+                rethrowIfVmError(e.getCause());
+                diagRing.warn("MC_FONT_ID_WARN", "tryParse failed for '" + relPath + "': " + e.getCause());
+            } catch (ReflectiveOperationException | RuntimeException e) {
+                diagRing.warn("MC_FONT_ID_WARN", "tryParse failed for '" + relPath + "': " + e.getMessage());
+            }
+        }
+        return null;
+    }
+
+    private static Class<?> resolveMappedClass(SymbolTable sym, ClassLoader cl, String mojangInternal) {
+        if (cl == null) {
+            return null;
+        }
+        String rt = sym != null ? sym.findClass(mojangInternal) : mojangInternal;
+        if (rt == null || rt.isEmpty()) {
+            return null;
+        }
+        try {
+            return Class.forName(rt.replace('/', '.'), false, cl);
+        } catch (ClassNotFoundException | LinkageError | SecurityException absent) {
+            return null;
+        }
+    }
+
+    private static Method findMappedStaticMethod(
+        SymbolTable sym, Class<?> cls, String mojangOwner, String mojangName, String mojangDesc, Class<?>... params
+    ) {
+        if (sym != null) {
+            SymbolTable.Entry e = sym.findMethod(mojangOwner, mojangName, mojangDesc);
+            if (e != null && e.name() != null && !e.name().isEmpty()) {
+                Method m = tryGetMethod(cls, e.name(), params);
+                if (m != null && Modifier.isStatic(m.getModifiers())) {
+                    return m;
+                }
+            }
+        }
+        Method m = tryGetMethod(cls, mojangName, params);
+        return (m != null && Modifier.isStatic(m.getModifiers())) ? m : null;
+    }
+
+    private static Method findMappedMethod0(
+        SymbolTable sym, Class<?> cls, String mojangOwner, String mojangName, String mojangDesc
+    ) {
+        if (sym != null) {
+            SymbolTable.Entry e = sym.findMethod(mojangOwner, mojangName, mojangDesc);
+            if (e != null && e.name() != null && !e.name().isEmpty()) {
+                Method m = tryGetMethod(cls, e.name());
+                if (m != null && !Modifier.isStatic(m.getModifiers())) {
+                    return m;
+                }
+            }
+        }
+        Method m = tryGetMethod(cls, mojangName);
+        return (m != null && !Modifier.isStatic(m.getModifiers())) ? m : null;
+    }
+
+    private static Method findMappedMethod1(
+        SymbolTable sym, Class<?> cls, String mojangOwner, String mojangName, String mojangDesc, Class<?> param
+    ) {
+        if (sym != null) {
+            SymbolTable.Entry e = sym.findMethod(mojangOwner, mojangName, mojangDesc);
+            if (e != null && e.name() != null && !e.name().isEmpty()) {
+                Method m = tryGetMethod(cls, e.name(), param);
+                if (m != null && !Modifier.isStatic(m.getModifiers())) {
+                    return m;
+                }
+            }
+        }
+        Method m = tryGetMethod(cls, mojangName, param);
+        return (m != null && !Modifier.isStatic(m.getModifiers())) ? m : null;
+    }
+
+    private static Method tryGetMethod(Class<?> cls, String name, Class<?>... params) {
+        try {
+            return cls.getMethod(name, params);
+        } catch (NoSuchMethodException | SecurityException | LinkageError absent) {
+            return null;
+        }
+    }
+
+    private static Method findUniqueMethod0Returning(Class<?> cls, Class<?> retType) {
+        Method match = null;
+        Method[] methods = cls.getMethods();
+        for (int i = 0; i < methods.length; i++) {
+            Method m = methods[i];
+            if (!Modifier.isStatic(m.getModifiers()) && m.getParameterCount() == 0 && m.getReturnType() == retType) {
+                if (match != null && !match.getName().equals(m.getName())) {
+                    return null;
+                }
+                match = m;
+            }
+        }
+        return match;
+    }
+
+    private static Method findUniqueMethod1Returning(Class<?> cls, Class<?> paramType, Class<?> retType) {
+        Method match = null;
+        Method[] methods = cls.getMethods();
+        for (int i = 0; i < methods.length; i++) {
+            Method m = methods[i];
+            if (!Modifier.isStatic(m.getModifiers()) && m.getParameterCount() == 1
+                && m.getParameterTypes()[0] == paramType && retType.isAssignableFrom(m.getReturnType())) {
+                if (match != null && !match.getName().equals(m.getName())) {
+                    return null;
+                }
+                match = m;
+            }
+        }
+        return match;
+    }
+
+    private byte[] readAssetFromClassLoader(ClassLoader cl, String fullPath, int maxBytes) {
+        try (InputStream in = cl.getResourceAsStream(fullPath)) {
+            if (in != null) {
+                return readBoundedStream(in, maxBytes);
+            }
+        } catch (IOException | RuntimeException e) {
+            diagRing.warn("MC_FONT_CL_READ_WARN", "ClassLoader failed reading '" + fullPath + "': " + e.getMessage());
+        }
+        return null;
+    }
+
+    private byte[] readAssetFromJar(Path jarPath, String fullPath, int maxBytes) {
+        try (ZipFile zf = new ZipFile(jarPath.toFile())) {
+            ZipEntry ze = zf.getEntry(fullPath);
+            if (ze == null || ze.isDirectory()) {
+                return null;
+            }
+            long sz = ze.getSize();
+            if (sz > maxBytes) {
+                diagRing.warn("MC_FONT_TOO_LARGE", "JAR asset '" + fullPath + "' exceeds cap (" + sz + " > " + maxBytes + ")");
+                return null;
+            }
+            try (InputStream in = zf.getInputStream(ze)) {
+                return readBoundedStream(in, maxBytes);
+            }
+        } catch (IOException | RuntimeException e) {
+            diagRing.warn("MC_FONT_JAR_READ_WARN", "JAR failed reading '" + fullPath + "' from " + jarPath + ": " + e.getMessage());
+            return null;
+        }
+    }
+
+    private static byte[] readBoundedStream(InputStream in, int maxBytes) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream(8192);
+        byte[] buf = new byte[8192];
+        int total = 0;
+        int n;
+        while ((n = in.read(buf)) >= 0) {
+            if (n == 0) {
+                continue;
+            }
+            total += n;
+            if (total > maxBytes) {
+                return null;
+            }
+            out.write(buf, 0, n);
+        }
+        return total > 0 ? out.toByteArray() : null;
+    }
+
+    private static Path jarPathFromClass(Class<?> cls) {
+        try {
+            ProtectionDomain pd = cls.getProtectionDomain();
+            CodeSource cs = pd != null ? pd.getCodeSource() : null;
+            URL loc = cs != null ? cs.getLocation() : null;
+            return jarPathFromFileUrl(loc);
+        } catch (SecurityException e) {
+            return null;
+        }
+    }
+
+    private static Path jarPathFromResourceUrl(URL url) {
+        if (url == null) {
+            return null;
+        }
+        String proto = url.getProtocol();
+        if ("jar".equalsIgnoreCase(proto)) {
+            String spec = url.getFile();
+            int bang = spec != null ? spec.indexOf("!/") : -1;
+            if (bang > 0) {
+                try {
+                    return jarPathFromFileUrl(new URL(spec.substring(0, bang)));
+                } catch (IOException e) {
+                    return null;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static Path jarPathFromFileUrl(URL url) {
+        if (url == null || !"file".equalsIgnoreCase(url.getProtocol())) {
+            return null;
+        }
+        try {
+            Path p = Paths.get(url.toURI()).toAbsolutePath();
+            if (Files.isRegularFile(p) && p.toString().toLowerCase(Locale.ROOT).endsWith(".jar")) {
+                return p;
+            }
+        } catch (URISyntaxException | IllegalArgumentException | SecurityException e) {
+            return null;
+        }
+        return null;
+    }
+
+    private static String toLowerHex(byte[] bytes) {
+        char[] out = new char[bytes.length * 2];
+        for (int i = 0; i < bytes.length; i++) {
+            int v = bytes[i] & 0xFF;
+            out[i * 2] = HEX_LOWER[v >>> 4];
+            out[i * 2 + 1] = HEX_LOWER[v & 0x0F];
+        }
+        return new String(out);
+    }
+
+    private static void rethrowIfVmError(Throwable t) {
+        if (t instanceof VirtualMachineError) {
+            throw (VirtualMachineError) t;
+        }
     }
 
     /**
@@ -1352,7 +2071,12 @@ public final class HostCoreRuntime {
     /** Runs one fixed-rate client game tick on the client thread. */
     public int onClientTick(Object mc, int versionTag) {
         if (mc != null) {
+            boolean changed = (this.lastClientInstance != mc);
             this.lastClientInstance = mc;
+            if ((changed || !mcFontsAttemptedWithClient) && !dedicatedServer && initialized && backend.isBound() && !shutdownDone) {
+                this.mcFontsAttemptedWithClient = true;
+                streamMinecraftFontsFromContext(mc, lastInitGlLoaderAddr != 0L);
+            }
         }
         clientTickCount++;
         hostFrame.putLong(HostAbi.HF_WALL_TIME_NS, System.nanoTime() - startNs);
@@ -1400,7 +2124,12 @@ public final class HostCoreRuntime {
     /** Runs the start-of-frame render hook on the client/render thread. */
     public int onFrameBegin(Object mc) {
         if (mc != null) {
+            boolean changed = (this.lastClientInstance != mc);
             this.lastClientInstance = mc;
+            if ((changed || !mcFontsAttemptedWithClient) && !dedicatedServer && initialized && backend.isBound() && !shutdownDone) {
+                this.mcFontsAttemptedWithClient = true;
+                streamMinecraftFontsFromContext(mc, lastInitGlLoaderAddr != 0L);
+            }
         }
         inputNormalizer.beginFrame();
         long frameIdx = frameCount + 1L;
@@ -1638,6 +2367,9 @@ public final class HostCoreRuntime {
             dispatcher.indexVirtualPack(virtualPack);
             dispatcher.refreshMinecraftSoundIndex();
         }
+        if (!dedicatedServer && initialized && backend.isBound() && !shutdownDone) {
+            streamMinecraftFontsFromContext(this.lastClientInstance, lastInitGlLoaderAddr != 0L);
+        }
     }
 
     /** Shuts down the runtime cleanly (idempotent). */
@@ -1679,6 +2411,17 @@ public final class HostCoreRuntime {
         activeScreenDim = 0;
         activeScreenPos64 = 0L;
         lastClientInstance = null;
+        lastInitGlLoaderAddr = 0L;
+        mcFontsAttemptedWithClient = false;
+        synchronized (fontStreamLock) {
+            hasAsciiFontHash = false;
+            lastAsciiFontHash = 0L;
+            hasNonlatinFontHash = false;
+            lastNonlatinFontHash = 0L;
+            hasDefaultFontJsonHash = false;
+            lastDefaultFontJsonHash = 0L;
+            lastMcJarPathSent = null;
+        }
         SoundCommandQueue.MinecraftSoundDispatcher extraOwned;
         synchronized (soundPlayerLock) {
             extraOwned = ownedDefaultSoundDispatcher;
@@ -1889,12 +2632,17 @@ public final class HostCoreRuntime {
             );
             return;
         }
-        if (opcode == HostAbi.CMD_SET_PLAYER_SLOT || opcode == HostAbi.CMD_SET_CARRIED) {
-            playerInvSync.applyCommandToMirror(validated);
-        }
+        boolean isMirrorMutation = (opcode == HostAbi.CMD_SET_PLAYER_SLOT || opcode == HostAbi.CMD_SET_CARRIED);
         ServerCommandListener listener = serverCommandListener;
-        if (listener != null) {
-            listener.onValidatedInventoryCommand(validated);
+        if (listener == null) {
+            if (isMirrorMutation) {
+                playerInvSync.applyCommandToMirror(validated);
+            }
+            return;
+        }
+        boolean accepted = listener.onApplyInventoryCommand(validated);
+        if (isMirrorMutation && accepted) {
+            playerInvSync.applyCommandToMirror(validated);
         }
     }
 
@@ -2743,6 +3491,9 @@ public final class HostCoreRuntime {
 
         @Override
         public void onInit(Object mc, int versionTag) {
+            if (mc != null) {
+                rt.lastClientInstance = mc;
+            }
             if (rt.backend.isBound() && !rt.initialized) {
                 rt.init(0L);
             }

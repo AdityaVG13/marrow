@@ -536,6 +536,7 @@ public final class HostCoreAgent {
     public static final class Mc26PlanTransformer implements ClassFileTransformer {
         private final boolean dedicatedServer;
         private final boolean headless;
+        private final boolean useBootstrapBridge;
         private final TransformCache cache;
         private final HostDiagRing diag;
         private final AtomicLong transformedCount = new AtomicLong();
@@ -544,13 +545,25 @@ public final class HostCoreAgent {
 
         /** Creates a transformer for the supplied process mode, optional cache, and diagnostic ring ({@code headless = false}). */
         public Mc26PlanTransformer(boolean dedicatedServer, TransformCache cache, HostDiagRing diag) {
-            this(dedicatedServer, false, cache, diag);
+            this(dedicatedServer, false, false, cache, diag);
         }
 
-        /** Creates a transformer for the supplied server/headless mode, optional cache, and diagnostic ring. */
+        /** Creates a transformer for the supplied server/headless mode, optional cache, and diagnostic ring ({@code useBootstrapBridge = false}). */
         public Mc26PlanTransformer(boolean dedicatedServer, boolean headless, TransformCache cache, HostDiagRing diag) {
+            this(dedicatedServer, headless, false, cache, diag);
+        }
+
+        /** Creates a transformer for the supplied server/headless/bridge mode, optional cache, and diagnostic ring. */
+        public Mc26PlanTransformer(
+            boolean dedicatedServer,
+            boolean headless,
+            boolean useBootstrapBridge,
+            TransformCache cache,
+            HostDiagRing diag
+        ) {
             this.dedicatedServer = dedicatedServer;
             this.headless = headless;
+            this.useBootstrapBridge = useBootstrapBridge;
             this.cache = cache;
             this.diag = Objects.requireNonNull(diag, "diag");
         }
@@ -565,9 +578,14 @@ public final class HostCoreAgent {
             return dedicatedServer;
         }
 
-        /** Returns the stage- and mode-scoped {@link TransformCache} key for {@code internalName}. */
+        /** Returns {@code true} when this transformer routes trampolines through {@code MarrowBridge.Bridge26}. */
+        public boolean usesBootstrapBridge() {
+            return useBootstrapBridge;
+        }
+
+        /** Returns the stage-, mode-, and bridge-scoped {@link TransformCache} key for {@code internalName}. */
         public String cacheKey(String internalName) {
-            return Mc26PatchPlan.cacheKey(internalName, dedicatedServer, headless);
+            return Mc26PatchPlan.cacheKey(internalName, dedicatedServer, headless, useBootstrapBridge);
         }
 
         /** Returns the number of distinct 26.1.2 runtime classes targeted by this transformer. */
@@ -618,7 +636,8 @@ public final class HostCoreAgent {
                         return cached;
                     }
                 }
-                byte[] patched = Mc26PatchPlan.patchClass(className, classfileBuffer, dedicatedServer, headless);
+                byte[] patched = Mc26PatchPlan.patchClass(
+                    className, classfileBuffer, dedicatedServer, headless, useBootstrapBridge);
                 if (patched == null) {
                     skippedCount.incrementAndGet();
                     return null;
@@ -834,19 +853,30 @@ public final class HostCoreAgent {
                         }
                     }
                 });
-                TransformCache mc26Cache = runtime.openTransformCache(
-                    cacheDir, agentDigest, HostCoreRuntime.CACHE_STAGE_MC26
-                );
-                Mc26PlanTransformer planTx = new Mc26PlanTransformer(server, headless, mc26Cache, runtime.diagnostics());
-                adapterTransformer = planTx;
-                runtime.diagnostics().info(
-                    "MC26_PLAN_READY",
-                    "Registered 26.1.2 patch plan: classes=" + planTx.targetClassCount()
-                        + " server=" + server
-                );
-                inst.addTransformer(adapterTransformer, false);
-                inst.addTransformer(transformer, false);
+                // Install adapter26 before registering Mc26PlanTransformer so MarrowBridge.bridge26 is already
+                // populated when supported; stay on direct adapter mode if no Bridge26 listener is installed (N7).
                 adapter26.install();
+                boolean useBridge26 = (com.marrow.bridge.MarrowBridge.bridge26 != null);
+                try {
+                    TransformCache mc26Cache = runtime.openTransformCache(
+                        cacheDir, agentDigest, HostCoreRuntime.CACHE_STAGE_MC26
+                    );
+                    Mc26PlanTransformer planTx = new Mc26PlanTransformer(
+                        server, headless, useBridge26, mc26Cache, runtime.diagnostics()
+                    );
+                    adapterTransformer = planTx;
+                    runtime.diagnostics().info(
+                        "MC26_PLAN_READY",
+                        "Registered 26.1.2 patch plan: classes=" + planTx.targetClassCount()
+                            + " server=" + server
+                            + " bridge26=" + useBridge26
+                    );
+                    inst.addTransformer(adapterTransformer, false);
+                    inst.addTransformer(transformer, false);
+                } catch (Throwable t) {
+                    adapter26.uninstall();
+                    throw t;
+                }
                 final com.marrow.bridge.VesselRuntime.TerrainDrawHandler terrain26 =
                     new com.marrow.bridge.VesselRuntime.TerrainDrawHandler() {
                         @Override

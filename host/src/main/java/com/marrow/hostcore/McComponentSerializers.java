@@ -22,6 +22,9 @@ import java.io.IOException;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -32,6 +35,8 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.stream.IntStream;
+import java.util.stream.LongStream;
 
 /**
  * Version-specific {@link ComponentInternBridge.StackSerializer} adapters bridging
@@ -831,7 +836,7 @@ public final class McComponentSerializers {
             return tag == null ? null : tag.deepCopy();
         }
 
-        private static Tag javaValueToTag(Object value, int depth) throws NbtFormatException {
+        static Tag javaValueToTag(Object value, int depth) throws NbtFormatException {
             if (value == null) {
                 return null;
             }
@@ -1080,6 +1085,8 @@ public final class McComponentSerializers {
         private final ComponentTypeResolver typeResolver;
         private final HostStackFactory stackFactory;
         private final HostDiagRing diag;
+        private final DfuCodecSupport dfuCodec;
+        private final boolean isModern26;
 
         private SymbolTablePatchBridge(
                 Object emptyPatch,
@@ -1092,7 +1099,9 @@ public final class McComponentSerializers {
                 MethodHandle buildMh,
                 ComponentTypeResolver typeResolver,
                 HostStackFactory stackFactory,
-                HostDiagRing diag) {
+                HostDiagRing diag,
+                DfuCodecSupport dfuCodec,
+                boolean isModern26) {
             this.emptyPatch = Objects.requireNonNull(emptyPatch, "emptyPatch");
             this.getComponentsPatchMh = getComponentsPatchMh;
             this.isEmptyMh = isEmptyMh;
@@ -1104,6 +1113,8 @@ public final class McComponentSerializers {
             this.typeResolver = Objects.requireNonNull(typeResolver, "typeResolver");
             this.stackFactory = stackFactory;
             this.diag = diag;
+            this.dfuCodec = dfuCodec;
+            this.isModern26 = isModern26;
         }
 
         /** Binds all {@code DataComponentPatch} and {@code ItemStack} {@link MethodHandle}s via {@code symbols}. */
@@ -1174,14 +1185,41 @@ public final class McComponentSerializers {
             if (emptyPatch == null) {
                 throw new IllegalStateException("DataComponentPatch.EMPTY resolved to null");
             }
+            DfuCodecSupport dfu = DfuCodecSupport.tryBind(symbols, loader, lookup, diag);
+            boolean is26 = symbols.mcCode() >= SymbolTable.MC_26_1_2;
             return new SymbolTablePatchBridge(
                     emptyPatch, getComponentsPatch, isEmpty, entrySet,
-                    builder, set, remove, build, typeResolver, stackFactory, diag);
+                    builder, set, remove, build, typeResolver, stackFactory, diag, dfu, is26);
         }
 
         /** Returns the bound {@code DataComponentPatch.EMPTY} singleton. */
         public Object emptyPatch() {
             return emptyPatch;
+        }
+
+        /** Returns {@code true} when this bridge bound Minecraft's {@code DataComponentType.codec()} + {@code JavaOps}. */
+        public boolean hasDfuCodec() {
+            return dfuCodec != null;
+        }
+
+        boolean isModern26() {
+            return isModern26;
+        }
+
+        Object decodeHostTag(String keyId, Tag tag) {
+            if (dfuCodec == null || keyId == null || tag == null) {
+                return null;
+            }
+            Object type = typeResolver.typeForKey(keyId);
+            return type == null ? null : dfuCodec.decode(type, keyId, tag, diag);
+        }
+
+        Tag encodeHostValue(String keyId, Object value) {
+            if (dfuCodec == null || keyId == null || value == null) {
+                return null;
+            }
+            Object type = typeResolver.typeForKey(keyId);
+            return type == null ? null : dfuCodec.encode(type, keyId, value, diag);
         }
 
         @Override
@@ -1277,7 +1315,13 @@ public final class McComponentSerializers {
                     if (opt == null || !opt.isPresent()) {
                         builder = removeMh.invokeExact(builder, type);
                     } else {
-                        builder = setMh.invokeExact(builder, type, opt.get());
+                        Object val = opt.get();
+                        if (val instanceof Tag || val instanceof RawPayload) {
+                            throw new IllegalArgumentException(
+                                    "Refusing to insert Marrow " + val.getClass().getSimpleName()
+                                            + " directly into DataComponentPatch.Builder for '" + keyId + "'");
+                        }
+                        builder = setMh.invokeExact(builder, type, val);
                     }
                 }
                 return buildMh.invokeExact(builder);
@@ -1293,6 +1337,322 @@ public final class McComponentSerializers {
         @Override
         public Object createStack(long itemHash, int count, Object hostPatch) {
             return stackFactory == null ? null : stackFactory.createStack(itemHash, count, hostPatch);
+        }
+    }
+
+
+    /**
+     * Optional binding to DataFixerUpper's unobfuscated {@code Codec} and {@code JavaOps.INSTANCE}
+     * paired with {@code DataComponentType.codec()} so real Minecraft 1.21.1 and 26.1.2 components
+     * decode to their exact vanilla runtime types {@code T} (and encode back to {@link Tag})
+     * without hardcoding any obfuscated literals.
+     */
+    private static final class DfuCodecSupport {
+        private static final String CLS_CODEC = "com.mojang.serialization.Codec";
+        private static final String CLS_DYNAMIC_OPS = "com.mojang.serialization.DynamicOps";
+        private static final String CLS_JAVA_OPS = "com.mojang.serialization.JavaOps";
+        private static final String CLS_DATA_RESULT = "com.mojang.serialization.DataResult";
+        private static final String DESC_CODEC_GETTER = "()Lcom/mojang/serialization/Codec;";
+
+        private final Object javaOpsInstance;
+        private final MethodHandle codecGetterMh;
+        private final MethodHandle parseMh;
+        private final MethodHandle encodeStartMh;
+        private final MethodHandle resultMh;
+
+        private DfuCodecSupport(
+                Object javaOpsInstance,
+                MethodHandle codecGetterMh,
+                MethodHandle parseMh,
+                MethodHandle encodeStartMh,
+                MethodHandle resultMh) {
+            this.javaOpsInstance = javaOpsInstance;
+            this.codecGetterMh = codecGetterMh;
+            this.parseMh = parseMh;
+            this.encodeStartMh = encodeStartMh;
+            this.resultMh = resultMh;
+        }
+
+        static DfuCodecSupport tryBind(
+                SymbolTable symbols,
+                ClassLoader loader,
+                MethodHandles.Lookup lookup,
+                HostDiagRing diag) {
+            ClassLoader cl = loader != null ? loader : ClassLoader.getSystemClassLoader();
+            Class<?> codecCls;
+            Class<?> opsCls;
+            Class<?> javaOpsCls;
+            Class<?> drCls;
+            try {
+                codecCls = Class.forName(CLS_CODEC, false, cl);
+                opsCls = Class.forName(CLS_DYNAMIC_OPS, false, cl);
+                javaOpsCls = Class.forName(CLS_JAVA_OPS, false, cl);
+                drCls = Class.forName(CLS_DATA_RESULT, false, cl);
+            } catch (ClassNotFoundException | LinkageError absent) {
+                return null;
+            }
+            MethodHandles.Lookup pub = MethodHandles.publicLookup();
+            Object opsInst;
+            MethodHandle parse;
+            MethodHandle encodeStart;
+            MethodHandle result;
+            try {
+                opsInst = javaOpsCls.getField("INSTANCE").get(null);
+                if (opsInst == null) {
+                    return null;
+                }
+                parse = pub.findVirtual(codecCls, "parse", MethodType.methodType(drCls, opsCls, Object.class))
+                        .asType(MethodType.methodType(Object.class, Object.class, Object.class, Object.class));
+                encodeStart = pub.findVirtual(codecCls, "encodeStart", MethodType.methodType(drCls, opsCls, Object.class))
+                        .asType(MethodType.methodType(Object.class, Object.class, Object.class, Object.class));
+                result = pub.findVirtual(drCls, "result", MethodType.methodType(Optional.class))
+                        .asType(MethodType.methodType(Optional.class, Object.class));
+            } catch (ReflectiveOperationException | SecurityException | LinkageError e) {
+                warn(diag, "comp.dfu.bind", "Failed binding DataFixerUpper Codec/JavaOps: " + e.getMessage());
+                return null;
+            }
+            MethodHandle codecGetter = null;
+            try {
+                codecGetter = symbols.bindMethod(
+                        loader, lookup, MOJANG_DATA_COMPONENT_TYPE, "codec", DESC_CODEC_GETTER, false)
+                        .asType(MethodType.methodType(Object.class, Object.class));
+            } catch (RuntimeException unmapped) {
+                codecGetter = findUniqueAbstractCodecGetter(symbols, cl, lookup, codecCls, diag);
+            }
+            if (codecGetter == null) {
+                return null;
+            }
+            return new DfuCodecSupport(opsInst, codecGetter, parse, encodeStart, result);
+        }
+
+        private static MethodHandle findUniqueAbstractCodecGetter(
+                SymbolTable symbols,
+                ClassLoader cl,
+                MethodHandles.Lookup lookup,
+                Class<?> codecCls,
+                HostDiagRing diag) {
+            String rtName = symbols.findClass(MOJANG_DATA_COMPONENT_TYPE);
+            if (rtName == null || rtName.isEmpty()) {
+                return null;
+            }
+            try {
+                Class<?> dctCls = Class.forName(rtName.replace('/', '.'), false, cl);
+                Method match = null;
+                Method[] methods = dctCls.getMethods();
+                for (int i = 0; i < methods.length; i++) {
+                    Method m = methods[i];
+                    int mod = m.getModifiers();
+                    if (!Modifier.isStatic(mod) && Modifier.isAbstract(mod)
+                            && m.getParameterCount() == 0 && m.getReturnType() == codecCls) {
+                        if (match != null) {
+                            return null;
+                        }
+                        match = m;
+                    }
+                }
+                if (match == null) {
+                    return null;
+                }
+                return lookup.unreflect(match).asType(MethodType.methodType(Object.class, Object.class));
+            } catch (ClassNotFoundException | IllegalAccessException | SecurityException | LinkageError e) {
+                warn(diag, "comp.dfu.codec_getter", "Could not resolve DataComponentType.codec(): " + e.getMessage());
+                return null;
+            }
+        }
+
+        Object decode(Object componentType, String keyId, Tag tag, HostDiagRing diag) {
+            if (componentType == null || tag == null) {
+                return null;
+            }
+            Object javaInput = tagToJavaForDfu(keyId, tag, 0);
+            if (javaInput == null) {
+                return null;
+            }
+            try {
+                Object codec = codecGetterMh.invokeExact(componentType);
+                if (codec == null) {
+                    return null;
+                }
+                Object dr = parseMh.invokeExact(codec, javaOpsInstance, javaInput);
+                Optional<?> opt = dr == null ? Optional.empty() : (Optional<?>) resultMh.invokeExact(dr);
+                if (opt != null && opt.isPresent()) {
+                    return opt.get();
+                }
+                warn(diag, "comp.dfu.decode_err", "DataComponentType.codec().parse rejected '" + keyId + "': " + dr);
+                return null;
+            } catch (Error err) {
+                throw err;
+            } catch (Throwable t) {
+                warn(diag, "comp.dfu.decode_ex", "DataComponentType.codec().parse threw for '" + keyId + "': " + t);
+                return null;
+            }
+        }
+
+        Tag encode(Object componentType, String keyId, Object value, HostDiagRing diag) {
+            if (componentType == null || value == null) {
+                return null;
+            }
+            try {
+                Object codec = codecGetterMh.invokeExact(componentType);
+                if (codec == null) {
+                    return null;
+                }
+                Object dr = encodeStartMh.invokeExact(codec, javaOpsInstance, value);
+                Optional<?> opt = dr == null ? Optional.empty() : (Optional<?>) resultMh.invokeExact(dr);
+                if (opt == null || !opt.isPresent()) {
+                    return null;
+                }
+                return dfuJavaToTag(opt.get(), 0);
+            } catch (Error err) {
+                throw err;
+            } catch (Throwable t) {
+                warn(diag, "comp.dfu.encode_ex", "DataComponentType.codec().encodeStart threw for '" + keyId + "': " + t);
+                return null;
+            }
+        }
+
+        private static boolean isUnitMarkerComponent(String keyId) {
+            return ComponentInternBridge.KEY_UNBREAKABLE.equals(keyId)
+                    || "minecraft:hide_tooltip".equals(keyId)
+                    || "minecraft:hide_additional_tooltip".equals(keyId)
+                    || "minecraft:intangible_projectile".equals(keyId)
+                    || "minecraft:creative_slot_lock".equals(keyId)
+                    || "minecraft:glider".equals(keyId)
+                    || "minecraft:fire_resistant".equals(keyId);
+        }
+
+        private static Object tagToJavaForDfu(String keyId, Tag tag, int depth) {
+            if (tag == null || depth > JavaNbtMutf8.DEFAULT_MAX_DEPTH) {
+                return null;
+            }
+            if (depth == 0) {
+                if ("minecraft:enchantment_glint_override".equals(keyId) && tag instanceof ByteTag) {
+                    return Boolean.valueOf(((ByteTag) tag).value() != 0);
+                }
+                if (isUnitMarkerComponent(keyId) && tag instanceof ByteTag) {
+                    return ((ByteTag) tag).value() != 0 ? Collections.<Object, Object>emptyMap() : null;
+                }
+            }
+            switch (tag.tagId()) {
+                case JavaNbtMutf8.TAG_END:
+                    return null;
+                case JavaNbtMutf8.TAG_BYTE:
+                    return Byte.valueOf(((ByteTag) tag).value());
+                case JavaNbtMutf8.TAG_SHORT:
+                    return Short.valueOf(((ShortTag) tag).value());
+                case JavaNbtMutf8.TAG_INT:
+                    return Integer.valueOf(((IntTag) tag).value());
+                case JavaNbtMutf8.TAG_LONG:
+                    return Long.valueOf(((LongTag) tag).value());
+                case JavaNbtMutf8.TAG_FLOAT:
+                    return Float.valueOf(((FloatTag) tag).value());
+                case JavaNbtMutf8.TAG_DOUBLE:
+                    return Double.valueOf(((DoubleTag) tag).value());
+                case JavaNbtMutf8.TAG_STRING:
+                    return ((StringTag) tag).value();
+                case JavaNbtMutf8.TAG_BYTE_ARRAY:
+                    return ByteBuffer.wrap(((ByteArrayTag) tag).value().clone());
+                case JavaNbtMutf8.TAG_INT_ARRAY: {
+                    int[] arr = ((IntArrayTag) tag).value();
+                    List<Integer> list = new ArrayList<Integer>(arr.length);
+                    for (int i = 0; i < arr.length; i++) {
+                        list.add(Integer.valueOf(arr[i]));
+                    }
+                    return list;
+                }
+                case JavaNbtMutf8.TAG_LONG_ARRAY: {
+                    long[] arr = ((LongArrayTag) tag).value();
+                    List<Long> list = new ArrayList<Long>(arr.length);
+                    for (int i = 0; i < arr.length; i++) {
+                        list.add(Long.valueOf(arr[i]));
+                    }
+                    return list;
+                }
+                case JavaNbtMutf8.TAG_LIST: {
+                    ListTag lt = (ListTag) tag;
+                    List<Object> out = new ArrayList<Object>(lt.size());
+                    for (int i = 0; i < lt.size(); i++) {
+                        Object elem = tagToJavaForDfu(null, lt.get(i), depth + 1);
+                        if (elem == null) {
+                            return null;
+                        }
+                        out.add(elem);
+                    }
+                    return out;
+                }
+                case JavaNbtMutf8.TAG_COMPOUND: {
+                    CompoundTag ct = (CompoundTag) tag;
+                    Map<String, Tag> entries = ct.entries();
+                    Map<Object, Object> out = new LinkedHashMap<Object, Object>(entries.size());
+                    for (Map.Entry<String, Tag> e : entries.entrySet()) {
+                        String k = e.getKey();
+                        Tag v = e.getValue();
+                        Object child;
+                        if (depth == 0 && ComponentInternBridge.KEY_UNBREAKABLE.equals(keyId)
+                                && "show_in_tooltip".equals(k) && v instanceof ByteTag) {
+                            child = Boolean.valueOf(((ByteTag) v).value() != 0);
+                        } else {
+                            child = tagToJavaForDfu(null, v, depth + 1);
+                        }
+                        if (child == null) {
+                            return null;
+                        }
+                        out.put(k, child);
+                    }
+                    return out;
+                }
+                default:
+                    return null;
+            }
+        }
+
+        private static Tag dfuJavaToTag(Object value, int depth) throws NbtFormatException {
+            if (value == null || depth > JavaNbtMutf8.DEFAULT_MAX_DEPTH) {
+                return null;
+            }
+            if (value instanceof ByteBuffer) {
+                ByteBuffer dup = ((ByteBuffer) value).slice();
+                byte[] copy = new byte[dup.remaining()];
+                dup.get(copy);
+                return ByteArrayTag.of(copy);
+            }
+            if (value instanceof IntStream) {
+                return IntArrayTag.of(((IntStream) value).toArray());
+            }
+            if (value instanceof LongStream) {
+                return LongArrayTag.of(((LongStream) value).toArray());
+            }
+            if (value instanceof List<?>) {
+                List<?> src = (List<?>) value;
+                ListTag out = ListTag.empty(JavaNbtMutf8.TAG_END);
+                for (int i = 0; i < src.size(); i++) {
+                    Tag elem = dfuJavaToTag(src.get(i), depth + 1);
+                    if (elem == null || elem.tagId() == JavaNbtMutf8.TAG_END) {
+                        return null;
+                    }
+                    if (!out.isEmpty() && out.elementTag() != elem.tagId()) {
+                        return null;
+                    }
+                    out.add(elem);
+                }
+                return out;
+            }
+            if (value instanceof Map<?, ?>) {
+                Map<?, ?> src = (Map<?, ?>) value;
+                CompoundTag out = new CompoundTag();
+                for (Map.Entry<?, ?> e : src.entrySet()) {
+                    if (!(e.getKey() instanceof String)) {
+                        return null;
+                    }
+                    Tag child = dfuJavaToTag(e.getValue(), depth + 1);
+                    if (child == null || child.tagId() == JavaNbtMutf8.TAG_END) {
+                        return null;
+                    }
+                    out.put((String) e.getKey(), child);
+                }
+                return out;
+            }
+            return DefaultNbtOpsCodec.javaValueToTag(value, depth);
         }
     }
 
@@ -1696,14 +2056,19 @@ public final class McComponentSerializers {
             Object hostPatch = null;
             Object hostStack = null;
             if (patchBridge != null) {
+                Map<String, Optional<Object>> hostEntries = convertEntriesForHostPatch(entries);
+                if (hostEntries == null) {
+                    return null;
+                }
                 try {
-                    hostPatch = patchBridge.buildPatch(entries);
+                    hostPatch = patchBridge.buildPatch(hostEntries);
                     hostStack = patchBridge.createStack(itemHash, count, hostPatch);
                 } catch (RuntimeException ex) {
                     warn(diag, "comp.modern.host_build",
                             "Failed to build host DataComponentPatch/ItemStack: " + ex.getMessage());
                     return null;
                 }
+                entries = hostEntries;
             }
             return ModernStack.decoded(itemHash, count, entries, hostPatch, hostStack);
         }
@@ -1727,6 +2092,10 @@ public final class McComponentSerializers {
             Tag tag;
             try {
                 tag = nbtOpsCodec.encodeToNbt(keyId, value);
+                if (tag == null && nbtOpsCodec == NbtOpsCodec.DEFAULT
+                        && patchBridge instanceof SymbolTablePatchBridge) {
+                    tag = ((SymbolTablePatchBridge) patchBridge).encodeHostValue(keyId, value);
+                }
             } catch (IOException e) {
                 warn(diag, "comp.modern.encode_io", "NbtOpsCodec failed for '" + keyId + "': " + e.getMessage());
                 return null;
@@ -1882,6 +2251,80 @@ public final class McComponentSerializers {
                 warn(diag, "comp.modern.decode_io", "NbtOpsCodec failed for '" + keyId + "': " + e.getMessage());
                 return null;
             }
+        }
+
+        private Map<String, Optional<Object>> convertEntriesForHostPatch(Map<String, Optional<Object>> entries) {
+            if (entries.isEmpty()) {
+                return entries;
+            }
+            Map<String, Optional<Object>> out = new LinkedHashMap<String, Optional<Object>>(entries.size());
+            for (Map.Entry<String, Optional<Object>> e : entries.entrySet()) {
+                String keyId = e.getKey();
+                Optional<Object> opt = e.getValue();
+                if (opt == null || !opt.isPresent()) {
+                    out.put(keyId, Optional.<Object>empty());
+                    continue;
+                }
+                Object val = opt.get();
+                if (val instanceof RawPayload) {
+                    warn(diag, "comp.modern.host_decode",
+                            "Refusing to pass RawPayload for '" + keyId + "' into host DataComponentPatch");
+                    return null;
+                }
+                if (val instanceof Tag) {
+                    if (nbtOpsCodec != NbtOpsCodec.DEFAULT) {
+                        warn(diag, "comp.modern.host_decode",
+                                "Refusing to pass Marrow " + val.getClass().getSimpleName()
+                                        + " for '" + keyId + "' into host DataComponentPatch");
+                        return null;
+                    }
+                    Object converted = convertDefaultTagForHost(keyId, (Tag) val);
+                    if (converted == null || converted instanceof Tag || converted instanceof RawPayload) {
+                        warn(diag, "comp.modern.host_decode",
+                                "Cannot decode '" + keyId + "' (" + val.getClass().getSimpleName()
+                                        + ") into host DataComponentPatch value; failing closed");
+                        return null;
+                    }
+                    out.put(keyId, Optional.of(converted));
+                } else {
+                    out.put(keyId, opt);
+                }
+            }
+            return out;
+        }
+
+        private Object convertDefaultTagForHost(String keyId, Tag tag) {
+            if (patchBridge instanceof SymbolTablePatchBridge) {
+                SymbolTablePatchBridge stBridge = (SymbolTablePatchBridge) patchBridge;
+                if (stBridge.hasDfuCodec()) {
+                    return stBridge.decodeHostTag(keyId, tag);
+                }
+                return decodeKnownScalarForHost(keyId, tag, !stBridge.isModern26());
+            }
+            return decodeKnownScalarForHost(keyId, tag, true);
+        }
+
+        private static Object decodeKnownScalarForHost(String keyId, Tag tag, boolean allowOminousBottleInt) {
+            if (ComponentInternBridge.KEY_DAMAGE.equals(keyId)
+                    || ComponentInternBridge.KEY_MAX_DAMAGE.equals(keyId)
+                    || "minecraft:max_stack_size".equals(keyId)
+                    || "minecraft:repair_cost".equals(keyId)
+                    || "minecraft:additional_trade_cost".equals(keyId)) {
+                return (tag instanceof IntTag) ? Integer.valueOf(((IntTag) tag).value()) : null;
+            }
+            if ("minecraft:ominous_bottle_amplifier".equals(keyId)) {
+                return (allowOminousBottleInt && tag instanceof IntTag)
+                        ? Integer.valueOf(((IntTag) tag).value())
+                        : null;
+            }
+            if ("minecraft:enchantment_glint_override".equals(keyId)) {
+                return (tag instanceof ByteTag) ? Boolean.valueOf(((ByteTag) tag).value() != 0) : null;
+            }
+            if ("minecraft:minimum_attack_charge".equals(keyId)
+                    || "minecraft:potion_duration_scale".equals(keyId)) {
+                return (tag instanceof FloatTag) ? Float.valueOf(((FloatTag) tag).value()) : null;
+            }
+            return null;
         }
 
         private static Tag tryDecodeUnknownNbt(byte[] pl) {

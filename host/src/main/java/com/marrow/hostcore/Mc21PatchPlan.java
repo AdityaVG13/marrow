@@ -93,6 +93,8 @@ public final class Mc21PatchPlan {
     public static final String MOJANG_PROFILER_FILLER = "net/minecraft/util/profiling/ProfilerFiller";
     public static final String MOJANG_DATA_FIXERS = "net/minecraft/util/datafix/DataFixers";
     public static final String MOJANG_STATE_HOLDER = "net/minecraft/world/level/block/state/StateHolder";
+    public static final String MOJANG_PACK_REPOSITORY = "net/minecraft/server/packs/repository/PackRepository";
+    public static final String MOJANG_REPOSITORY_SOURCE = "net/minecraft/server/packs/repository/RepositorySource";
 
     private static final String DESC_MINECRAFT_INIT = "(L" + MOJANG_GAME_CONFIG + ";)V";
     private static final String DESC_RENDER_LEVEL =
@@ -126,6 +128,8 @@ public final class Mc21PatchPlan {
         "(L" + MOJANG_MODEL_MANAGER_RELOAD_STATE + ";L" + MOJANG_PROFILER_FILLER + ";)V";
     private static final String DESC_FOG_SETUP_COLOR =
         "(L" + MOJANG_CAMERA + ";FL" + MOJANG_CLIENT_LEVEL + ";IF)V";
+    private static final String DESC_PACK_REPOSITORY_INIT =
+        "([L" + MOJANG_REPOSITORY_SOURCE + ";)V";
 
     private static final String[] UNOBFUSCATED_PREFIXES = {
         "java/",
@@ -277,6 +281,42 @@ public final class Mc21PatchPlan {
 
         /** Applies all hooks and injected fields to {@code classBytes}, returning {@code null} if unchanged. */
         public byte[] patch(byte[] classBytes) {
+            if (classBytes == null) {
+                return null;
+            }
+            if (MOJANG_PACK_REPOSITORY.equals(mojangOwner)) {
+                String initDesc = null;
+                List<MethodHook> otherHooks = null;
+                for (int i = 0; i < hooks.size(); i++) {
+                    ResolvedHook rh = hooks.get(i);
+                    if ("<init>".equals(rh.mojangMember()) && DESC_PACK_REPOSITORY_INIT.equals(rh.mojangDesc())) {
+                        initDesc = rh.runtimeDesc();
+                    } else {
+                        if (otherHooks == null) {
+                            otherHooks = new ArrayList<MethodHook>();
+                        }
+                        otherHooks.add(rh.hook());
+                    }
+                }
+                byte[] cur = classBytes;
+                boolean changed = false;
+                if (initDesc != null) {
+                    byte[] wrapped = patchPackRepositoryInit(cur, initDesc, MC_VERSION);
+                    if (wrapped != null) {
+                        cur = wrapped;
+                        changed = true;
+                    }
+                }
+                if ((otherHooks != null && !otherHooks.isEmpty()) || !injectedFields.isEmpty()) {
+                    byte[] patched = ClassFilePatcherV2.patch(
+                        cur, otherHooks != null ? otherHooks : Collections.<MethodHook>emptyList(), injectedFields);
+                    if (patched != null) {
+                        cur = patched;
+                        changed = true;
+                    }
+                }
+                return changed ? cur : null;
+            }
             return ClassFilePatcherV2.patch(classBytes, methodHooks, injectedFields);
         }
 
@@ -550,6 +590,9 @@ public final class Mc21PatchPlan {
             Arg.ALOAD_1, Arg.ALOAD_2, MC_VER_ARG);
         b.head(true, false, MOJANG_BUILT_IN_REGISTRIES, "freeze", "()V",
             BRIDGE_CLASS, "onRegisterContent", "(I)V", MC_VER_ARG);
+        // Wrap PackRepository.<init>(RepositorySource...) so VirtualPackV2 is injected on both client and server.
+        b.head(true, false, MOJANG_PACK_REPOSITORY, "<init>", DESC_PACK_REPOSITORY_INIT,
+            BRIDGE_CLASS, WRAP_PACK_METHOD, WRAP_PACK_DESC, Arg.ALOAD_1, MC_VER_ARG);
 
         // 13. Vessel AOT hooks: ModelManager (DataFixers and StateHolder belong strictly in MCPT1 / McptLowerer
         // so vessel.mcpt and vanilla-parity profiles control them without double-patching).
@@ -595,6 +638,392 @@ public final class Mc21PatchPlan {
     /** Wraps this plan in a {@link ClassFileTransformer} backed by an optional {@link TransformCache}. */
     public PlanTransformer toClassFileTransformer(TransformCache cache, HostDiagRing diag) {
         return new PlanTransformer(this, cache, diag);
+    }
+    private static final String WRAP_PACK_METHOD = "wrapPackSources";
+    private static final String WRAP_PACK_DESC = "([Ljava/lang/Object;I)[Ljava/lang/Object;";
+    private static final int PACK_PROLOGUE_LEN = 12;
+
+    /**
+     * Prepends an idempotent 12-byte (4-byte aligned) argument-replacement prologue at PC 0 of
+     * {@code <init>(initDesc)} that rewrites local 1 ({@code RepositorySource[]}) via
+     * {@code MarrowBridge.wrapPackSources(Object[], int)} before {@code PackRepository} stores
+     * {@code this.sources}.
+     *
+     * <p>Emitted bytecode:
+     * {@code aload_1; ldc_w versionTag; invokestatic MarrowBridge.wrapPackSources; checkcast [L...;; astore_1; nop}.
+     *
+     * @return patched classfile bytes, or {@code null} if {@code classBytes} is null, the constructor
+     *         is absent, or the prologue is already present.
+     */
+    static byte[] patchPackRepositoryInit(byte[] classBytes, String initDesc, int versionTag) {
+        if (classBytes == null || classBytes.length < 24 || initDesc == null) {
+            return null;
+        }
+        if (!initDesc.startsWith("([") || !initDesc.endsWith(")V")) {
+            throw new IllegalArgumentException("Expected single array-parameter constructor descriptor: " + initDesc);
+        }
+        if (readU32(classBytes, 0) != 0xCAFEBABE) {
+            throw new IllegalArgumentException("Bad classfile magic");
+        }
+        String arrayDesc = initDesc.substring(1, initDesc.length() - 2);
+
+        int origCpCount = readU16(classBytes, 8);
+        if (origCpCount < 1) {
+            throw new IllegalArgumentException("Invalid constant pool count: " + origCpCount);
+        }
+        int cpStart = 10;
+        String[] utf8ByIdx = new String[origCpCount];
+        int[] classNameByIdx = new int[origCpCount];
+        int[] mrClassByIdx = new int[origCpCount];
+        int[] mrNatByIdx = new int[origCpCount];
+        int[] natNameByIdx = new int[origCpCount];
+        int[] natDescByIdx = new int[origCpCount];
+        int pos = cpStart;
+        for (int i = 1; i < origCpCount; i++) {
+            int tag = classBytes[pos++] & 0xFF;
+            switch (tag) {
+                case 1: {
+                    int len = readU16(classBytes, pos);
+                    pos += 2;
+                    utf8ByIdx[i] = new String(classBytes, pos, len, java.nio.charset.StandardCharsets.UTF_8);
+                    pos += len;
+                    break;
+                }
+                case 3:
+                case 4:
+                    pos += 4;
+                    break;
+                case 5:
+                case 6:
+                    pos += 8;
+                    i++;
+                    break;
+                case 7:
+                    classNameByIdx[i] = readU16(classBytes, pos);
+                    pos += 2;
+                    break;
+                case 8:
+                case 16:
+                case 19:
+                case 20:
+                    pos += 2;
+                    break;
+                case 10:
+                    mrClassByIdx[i] = readU16(classBytes, pos);
+                    mrNatByIdx[i] = readU16(classBytes, pos + 2);
+                    pos += 4;
+                    break;
+                case 9:
+                case 11:
+                case 17:
+                case 18:
+                    pos += 4;
+                    break;
+                case 12:
+                    natNameByIdx[i] = readU16(classBytes, pos);
+                    natDescByIdx[i] = readU16(classBytes, pos + 2);
+                    pos += 4;
+                    break;
+                case 15:
+                    pos += 3;
+                    break;
+                default:
+                    throw new IllegalArgumentException("Unsupported constant pool tag " + tag + " at index " + i);
+            }
+        }
+        int cpEnd = pos;
+        if (origCpCount > 65535 - 9) {
+            throw new IllegalArgumentException("Constant pool too full for PackRepository prologue");
+        }
+
+        // Skip access_flags, this_class, super_class, interfaces, and fields.
+        int headerAndFieldsStart = pos;
+        pos += 6;
+        int ifCount = readU16(classBytes, pos);
+        pos += 2 + ifCount * 2;
+        int fieldCount = readU16(classBytes, pos);
+        pos += 2;
+        for (int i = 0; i < fieldCount; i++) {
+            pos += 6;
+            pos = skipClassAttributes(classBytes, pos);
+        }
+        int methodsStart = pos;
+
+        // Append the 9 new constant pool entries (Integer, Utf8 x4, Class x2, NameAndType, Methodref).
+        java.io.ByteArrayOutputStream cpExtra = new java.io.ByteArrayOutputStream(160);
+        int nextIdx = origCpCount;
+        int intIdx = nextIdx++;
+        cpExtra.write(3);
+        writeU32(cpExtra, versionTag);
+        int bridgeUtfIdx = nextIdx++;
+        writeUtf8Cp(cpExtra, BRIDGE_CLASS);
+        int bridgeClsIdx = nextIdx++;
+        cpExtra.write(7);
+        writeU16(cpExtra, bridgeUtfIdx);
+        int nameUtfIdx = nextIdx++;
+        writeUtf8Cp(cpExtra, WRAP_PACK_METHOD);
+        int descUtfIdx = nextIdx++;
+        writeUtf8Cp(cpExtra, WRAP_PACK_DESC);
+        int natIdx = nextIdx++;
+        cpExtra.write(12);
+        writeU16(cpExtra, nameUtfIdx);
+        writeU16(cpExtra, descUtfIdx);
+        int methodRefIdx = nextIdx++;
+        cpExtra.write(10);
+        writeU16(cpExtra, bridgeClsIdx);
+        writeU16(cpExtra, natIdx);
+        int arrUtfIdx = nextIdx++;
+        writeUtf8Cp(cpExtra, arrayDesc);
+        int arrClsIdx = nextIdx++;
+        cpExtra.write(7);
+        writeU16(cpExtra, arrUtfIdx);
+
+        byte[] prologue = new byte[] {
+            (byte) 0x2B, // aload_1
+            (byte) 0x13, (byte) ((intIdx >>> 8) & 0xFF), (byte) (intIdx & 0xFF), // ldc_w versionTag
+            (byte) 0xB8, (byte) ((methodRefIdx >>> 8) & 0xFF), (byte) (methodRefIdx & 0xFF), // invokestatic
+            (byte) 0xC0, (byte) ((arrClsIdx >>> 8) & 0xFF), (byte) (arrClsIdx & 0xFF), // checkcast [L...;
+            (byte) 0x4C, // astore_1
+            (byte) 0x00  // nop (keeps prologue 4-byte aligned for switch padding)
+        };
+
+        int methodCount = readU16(classBytes, pos);
+        pos += 2;
+        java.io.ByteArrayOutputStream methodsOut = new java.io.ByteArrayOutputStream(classBytes.length - methodsStart + 64);
+        writeU16(methodsOut, methodCount);
+        boolean modified = false;
+        for (int i = 0; i < methodCount; i++) {
+            int mStart = pos;
+            int mNameIdx = readU16(classBytes, pos + 2);
+            int mDescIdx = readU16(classBytes, pos + 4);
+            int attrCount = readU16(classBytes, pos + 6);
+            String mName = mNameIdx < origCpCount ? utf8ByIdx[mNameIdx] : null;
+            String mDesc = mDescIdx < origCpCount ? utf8ByIdx[mDescIdx] : null;
+            boolean match = "<init>".equals(mName) && initDesc.equals(mDesc);
+            if (!match) {
+                pos = skipClassAttributes(classBytes, pos + 6);
+                methodsOut.write(classBytes, mStart, pos - mStart);
+                continue;
+            }
+            methodsOut.write(classBytes, mStart, 8);
+            pos += 8;
+            for (int a = 0; a < attrCount; a++) {
+                int aNameIdx = readU16(classBytes, pos);
+                int aLen = readU32(classBytes, pos + 2);
+                int aBody = pos + 6;
+                String aName = aNameIdx < origCpCount ? utf8ByIdx[aNameIdx] : null;
+                if ("Code".equals(aName)) {
+                    byte[] rewritten = prependPrologueToCode(
+                        classBytes, aBody, aLen, prologue,
+                        utf8ByIdx, classNameByIdx, mrClassByIdx, mrNatByIdx, natNameByIdx, natDescByIdx
+                    );
+                    if (rewritten != null) {
+                        writeU16(methodsOut, aNameIdx);
+                        writeU32(methodsOut, rewritten.length);
+                        methodsOut.write(rewritten, 0, rewritten.length);
+                        modified = true;
+                    } else {
+                        methodsOut.write(classBytes, pos, 6 + aLen);
+                    }
+                } else {
+                    methodsOut.write(classBytes, pos, 6 + aLen);
+                }
+                pos = aBody + aLen;
+            }
+        }
+        if (!modified) {
+            return null;
+        }
+        int classAttrsStart = pos;
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream(classBytes.length + cpExtra.size() + 64);
+        out.write(classBytes, 0, 8);
+        writeU16(out, nextIdx);
+        out.write(classBytes, cpStart, cpEnd - cpStart);
+        byte[] cpExtraBytes = cpExtra.toByteArray();
+        out.write(cpExtraBytes, 0, cpExtraBytes.length);
+        out.write(classBytes, headerAndFieldsStart, methodsStart - headerAndFieldsStart);
+        byte[] methodsBytes = methodsOut.toByteArray();
+        out.write(methodsBytes, 0, methodsBytes.length);
+        out.write(classBytes, classAttrsStart, classBytes.length - classAttrsStart);
+        return out.toByteArray();
+    }
+
+    private static byte[] prependPrologueToCode(
+        byte[] b, int body, int bodyLen, byte[] prologue,
+        String[] utf8ByIdx, int[] classNameByIdx, int[] mrClassByIdx,
+        int[] mrNatByIdx, int[] natNameByIdx, int[] natDescByIdx
+    ) {
+        int maxStack = readU16(b, body);
+        int maxLocals = readU16(b, body + 2);
+        int codeLen = readU32(b, body + 4);
+        int codeOff = body + 8;
+        if (codeLen <= 0 || codeLen + prologue.length >= 65536 || codeOff + codeLen > body + bodyLen) {
+            return null;
+        }
+        // Idempotency: if the constructor already opens with aload_1; ldc/ldc_w; invokestatic MarrowBridge.wrapPackSources.
+        if (codeLen >= 11 && (b[codeOff] & 0xFF) == 0x2B && (b[codeOff + 1] & 0xFF) == 0x13
+            && (b[codeOff + 4] & 0xFF) == 0xB8) {
+            int mr = readU16(b, codeOff + 5);
+            if (mr > 0 && mr < mrClassByIdx.length) {
+                int ci = mrClassByIdx[mr];
+                int ni = mrNatByIdx[mr];
+                String own = (ci > 0 && classNameByIdx[ci] > 0) ? utf8ByIdx[classNameByIdx[ci]] : null;
+                String nm = (ni > 0 && natNameByIdx[ni] > 0) ? utf8ByIdx[natNameByIdx[ni]] : null;
+                String ds = (ni > 0 && natDescByIdx[ni] > 0) ? utf8ByIdx[natDescByIdx[ni]] : null;
+                if (BRIDGE_CLASS.equals(own) && WRAP_PACK_METHOD.equals(nm) && WRAP_PACK_DESC.equals(ds)) {
+                    return null;
+                }
+            }
+        }
+        int p = PACK_PROLOGUE_LEN;
+        int newCodeLen = codeLen + p;
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream(bodyLen + p + 16);
+        writeU16(out, Math.max(maxStack, 2));
+        writeU16(out, Math.max(maxLocals, 2));
+        writeU32(out, newCodeLen);
+        out.write(prologue, 0, prologue.length);
+        out.write(b, codeOff, codeLen);
+
+        int pos = codeOff + codeLen;
+        int exCount = readU16(b, pos);
+        pos += 2;
+        writeU16(out, exCount);
+        for (int i = 0; i < exCount; i++) {
+            writeU16(out, readU16(b, pos) + p);
+            writeU16(out, readU16(b, pos + 2) + p);
+            writeU16(out, readU16(b, pos + 4) + p);
+            writeU16(out, readU16(b, pos + 6));
+            pos += 8;
+        }
+
+        int subCount = readU16(b, pos);
+        pos += 2;
+        writeU16(out, subCount);
+        for (int i = 0; i < subCount; i++) {
+            int aNameIdx = readU16(b, pos);
+            int aLen = readU32(b, pos + 2);
+            int aBody = pos + 6;
+            String aName = aNameIdx < utf8ByIdx.length ? utf8ByIdx[aNameIdx] : null;
+            if ("LineNumberTable".equals(aName) && aLen >= 2) {
+                writeU16(out, aNameIdx);
+                writeU32(out, aLen);
+                int n = readU16(b, aBody);
+                writeU16(out, n);
+                int q = aBody + 2;
+                for (int k = 0; k < n; k++) {
+                    writeU16(out, readU16(b, q) + p);
+                    writeU16(out, readU16(b, q + 2));
+                    q += 4;
+                }
+            } else if (("LocalVariableTable".equals(aName) || "LocalVariableTypeTable".equals(aName)) && aLen >= 2) {
+                writeU16(out, aNameIdx);
+                writeU32(out, aLen);
+                int n = readU16(b, aBody);
+                writeU16(out, n);
+                int q = aBody + 2;
+                for (int k = 0; k < n; k++) {
+                    int startPc = readU16(b, q);
+                    int len = readU16(b, q + 2);
+                    if (startPc == 0) {
+                        writeU16(out, 0);
+                        writeU16(out, len + p);
+                    } else {
+                        writeU16(out, startPc + p);
+                        writeU16(out, len);
+                    }
+                    out.write(b, q + 4, 6);
+                    q += 10;
+                }
+            } else if ("StackMapTable".equals(aName) && aLen >= 2) {
+                byte[] shifted = shiftFirstStackMapFrame(b, aBody, aLen, p);
+                writeU16(out, aNameIdx);
+                writeU32(out, shifted.length);
+                out.write(shifted, 0, shifted.length);
+            } else {
+                out.write(b, pos, 6 + aLen);
+            }
+            pos = aBody + aLen;
+        }
+        return out.toByteArray();
+    }
+
+    private static byte[] shiftFirstStackMapFrame(byte[] b, int aBody, int aLen, int delta) {
+        int n = readU16(b, aBody);
+        if (n == 0 || aLen <= 2) {
+            byte[] copy = new byte[aLen];
+            System.arraycopy(b, aBody, copy, 0, aLen);
+            return copy;
+        }
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream(aLen + 2);
+        writeU16(out, n);
+        int tag = b[aBody + 2] & 0xFF;
+        if (tag <= 63) {
+            int nd = tag + delta;
+            if (nd <= 63) {
+                out.write(nd);
+            } else {
+                out.write(251);
+                writeU16(out, nd);
+            }
+            out.write(b, aBody + 3, aLen - 3);
+        } else if (tag <= 127) {
+            int nd = (tag - 64) + delta;
+            if (nd <= 63) {
+                out.write(64 + nd);
+            } else {
+                out.write(247);
+                writeU16(out, nd);
+            }
+            out.write(b, aBody + 3, aLen - 3);
+        } else if (tag >= 247 && aLen >= 5) {
+            int nd = readU16(b, aBody + 3) + delta;
+            out.write(tag);
+            writeU16(out, nd);
+            out.write(b, aBody + 5, aLen - 5);
+        } else {
+            out.write(b, aBody + 2, aLen - 2);
+        }
+        return out.toByteArray();
+    }
+
+    private static int skipClassAttributes(byte[] b, int countPos) {
+        int count = readU16(b, countPos);
+        int pos = countPos + 2;
+        for (int i = 0; i < count; i++) {
+            int len = readU32(b, pos + 2);
+            pos += 6 + len;
+        }
+        return pos;
+    }
+
+    private static int readU16(byte[] b, int off) {
+        return ((b[off] & 0xFF) << 8) | (b[off + 1] & 0xFF);
+    }
+
+    private static int readU32(byte[] b, int off) {
+        return ((b[off] & 0xFF) << 24)
+            | ((b[off + 1] & 0xFF) << 16)
+            | ((b[off + 2] & 0xFF) << 8)
+            | (b[off + 3] & 0xFF);
+    }
+
+    private static void writeU16(java.io.ByteArrayOutputStream out, int v) {
+        out.write((v >>> 8) & 0xFF);
+        out.write(v & 0xFF);
+    }
+
+    private static void writeU32(java.io.ByteArrayOutputStream out, int v) {
+        out.write((v >>> 24) & 0xFF);
+        out.write((v >>> 16) & 0xFF);
+        out.write((v >>> 8) & 0xFF);
+        out.write(v & 0xFF);
+    }
+
+    private static void writeUtf8Cp(java.io.ByteArrayOutputStream out, String s) {
+        byte[] bytes = s.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        out.write(1);
+        writeU16(out, bytes.length);
+        out.write(bytes, 0, bytes.length);
     }
 
     /**

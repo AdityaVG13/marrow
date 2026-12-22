@@ -78,6 +78,8 @@ public final class Mc26PatchPlan {
     public static final String CLS_MODEL_MANAGER = "net/minecraft/client/resources/model/ModelManager";
     public static final String CLS_FOG_RENDERER = "net/minecraft/client/renderer/fog/FogRenderer";
     public static final String CLS_RENDER_SYSTEM = "com/mojang/blaze3d/systems/RenderSystem";
+    public static final String CLS_PACK_REPOSITORY = "net/minecraft/server/packs/repository/PackRepository";
+    public static final String CLS_REPOSITORY_SOURCE = "net/minecraft/server/packs/repository/RepositorySource";
 
     // Commonly referenced vanilla 26.1.2 method descriptors.
     public static final String DESC_MC_INIT = "(Lnet/minecraft/client/main/GameConfig;)V";
@@ -153,6 +155,8 @@ public final class Mc26PatchPlan {
             + "Lnet/minecraft/client/DeltaTracker;F"
             + "Lnet/minecraft/client/multiplayer/ClientLevel;)"
             + "Lnet/minecraft/client/renderer/fog/FogData;";
+    public static final String DESC_PACK_REPOSITORY_INIT =
+        "([L" + CLS_REPOSITORY_SOURCE + ";)V";
 
     /** Runtime side where a hook is installed. */
     public enum Domain {
@@ -225,6 +229,8 @@ public final class Mc26PatchPlan {
     private static final Map<String, List<MethodHook>> BRIDGE_HOOKS_BY_OWNER;
     private static final Map<String, List<MethodHook>> BRIDGE_SERVER_HOOKS_BY_OWNER;
     private static final MethodHook HEADLESS_WINDOW_HOOK;
+    private static final MethodHook PACK_REPOSITORY_HOOK;
+    private static final List<MethodHook> PACK_REPOSITORY_HOOKS;
     private static final List<MethodHook> CLIENT_WINDOW_HEADLESS_HOOKS;
     private static final List<MethodHook> BRIDGE_CLIENT_WINDOW_HEADLESS_HOOKS;
     private static final Set<String> TARGET_CLASSES;
@@ -611,8 +617,20 @@ public final class Mc26PatchPlan {
             Arg.intConst(GLFW_VISIBLE), Arg.intConst(0));
         CLIENT_WINDOW_HEADLESS_HOOKS = prependHook(HEADLESS_WINDOW_HOOK, frozenHooks.get(CLS_WINDOW));
         BRIDGE_CLIENT_WINDOW_HEADLESS_HOOKS = prependHook(HEADLESS_WINDOW_HOOK, frozenBridgeHooks.get(CLS_WINDOW));
-        TARGET_CLASSES = Collections.unmodifiableSet(new LinkedHashSet<String>(frozenHooks.keySet()));
-        SERVER_TARGET_CLASSES = Collections.unmodifiableSet(new LinkedHashSet<String>(frozenServerHooks.keySet()));
+        // Wrap PackRepository.<init>(RepositorySource...) via bootstrap MarrowBridge.wrapPackSources
+        // so VirtualPackV2 is injected on both client resources and server datapacks (and works under
+        // isolated classloaders). Kept outside ALL_SPECS so ALL_SPECS stays strictly 1-to-1 with Bridge26.
+        PACK_REPOSITORY_HOOK = MethodHook.head(
+            "<init>", DESC_PACK_REPOSITORY_INIT,
+            BRIDGE_OWNER, "wrapPackSources", "([Ljava/lang/Object;I)[Ljava/lang/Object;",
+            Arg.ALOAD_1, Arg.intConst(HostAbi.MC_26_1_2));
+        PACK_REPOSITORY_HOOKS = Collections.singletonList(PACK_REPOSITORY_HOOK);
+        Set<String> allTargets = new LinkedHashSet<String>(frozenHooks.keySet());
+        allTargets.add(CLS_PACK_REPOSITORY);
+        Set<String> srvTargets = new LinkedHashSet<String>(frozenServerHooks.keySet());
+        srvTargets.add(CLS_PACK_REPOSITORY);
+        TARGET_CLASSES = Collections.unmodifiableSet(allTargets);
+        SERVER_TARGET_CLASSES = Collections.unmodifiableSet(srvTargets);
     }
 
     private Mc26PatchPlan() {}
@@ -761,6 +779,11 @@ public final class Mc26PatchPlan {
         return HEADLESS_WINDOW_HOOK;
     }
 
+    /** Returns the bootstrap {@code PackRepository.<init>} argument-wrap hook descriptor. */
+    public static MethodHook packRepositoryHook() {
+        return PACK_REPOSITORY_HOOK;
+    }
+
     /**
      * Returns a stage- and mode-scoped {@link TransformCache} key for {@code internalName} so
      * switching headless or dedicated-server modes never reuses stale cached bytecode.
@@ -814,6 +837,9 @@ public final class Mc26PatchPlan {
     ) {
         if (internalName == null) {
             return Collections.emptyList();
+        }
+        if (CLS_PACK_REPOSITORY.equals(internalName)) {
+            return PACK_REPOSITORY_HOOKS;
         }
         if (!dedicatedServer && headless && CLS_WINDOW.equals(internalName)) {
             return useBootstrapBridge ? BRIDGE_CLIENT_WINDOW_HEADLESS_HOOKS : CLIENT_WINDOW_HEADLESS_HOOKS;
@@ -869,8 +895,14 @@ public final class Mc26PatchPlan {
         boolean headless,
         boolean useBootstrapBridge
     ) {
+        if (classBytes == null || internalName == null) {
+            return null;
+        }
+        if (CLS_PACK_REPOSITORY.equals(internalName)) {
+            return Mc21PatchPlan.patchPackRepositoryInit(classBytes, DESC_PACK_REPOSITORY_INIT, HostAbi.MC_26_1_2);
+        }
         List<MethodHook> hooks = hooksFor(internalName, dedicatedServer, headless, useBootstrapBridge);
-        if (hooks.isEmpty() || classBytes == null) {
+        if (hooks.isEmpty()) {
             return null;
         }
         return ClassFilePatcherV2.patch(classBytes, hooks);
