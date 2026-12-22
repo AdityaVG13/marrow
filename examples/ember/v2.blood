@@ -16,7 +16,7 @@ namespace ember
 // - `GpuV2.mesh_upload_v32` + `mesh_draw_instanced` + `particles_draw` slash bursts.
 // - Automatic advancement unlock toast on first smelt and full `on_shutdown` cleanup.
 //
-// All 10 declared hooks expose canonical 0-arg entrypoints (keeping the `_v2`
+// All 12 declared hooks expose canonical 0-arg entrypoints (keeping the `_v2`
 // bodies intact). Legacy multi-argument hooks in `lib.blood` use the `legacy_`
 // prefix so `packages/runtime` stays compatible without name collisions.
 
@@ -215,6 +215,43 @@ priv fn v2_match_word_icase(b: [u8], pos: u64, word: [u8]) -> bool {
     pos + word.len() == b.len() || v2_is_ws(b[pos + word.len()])
 }
 
+priv fn v2_word_end(b: [u8], start: u64) -> u64 {
+    let pos: u64 = start
+    while pos < b.len() && !v2_is_ws(b[pos]) {
+        pos += 1u64
+    }
+    pos
+}
+
+priv fn v2_parse_named_color(raw: str) -> Option<u32> {
+    let b: [u8] = raw
+    if eq_ascii_icase(b, "crimson") || eq_ascii_icase(b, "default") {
+        .Some(DEFAULT_SLASH_RGBA)
+    } else if eq_ascii_icase(b, "ember") || eq_ascii_icase(b, "orange") {
+        .Some(0xFF6A00FFu32)
+    } else if eq_ascii_icase(b, "red") {
+        .Some(0xEF4444FFu32)
+    } else if eq_ascii_icase(b, "amber") || eq_ascii_icase(b, "gold") {
+        .Some(0xF59E0BFFu32)
+    } else if eq_ascii_icase(b, "yellow") {
+        .Some(0xFACC15FFu32)
+    } else if eq_ascii_icase(b, "green") || eq_ascii_icase(b, "emerald") {
+        .Some(0x22C55EFFu32)
+    } else if eq_ascii_icase(b, "cyan") || eq_ascii_icase(b, "ice") || eq_ascii_icase(b, "sky") {
+        .Some(0x38BDF8FFu32)
+    } else if eq_ascii_icase(b, "blue") {
+        .Some(0x3B82F6FFu32)
+    } else if eq_ascii_icase(b, "purple") || eq_ascii_icase(b, "violet") {
+        .Some(0xA855F7FFu32)
+    } else if eq_ascii_icase(b, "magenta") || eq_ascii_icase(b, "pink") {
+        .Some(0xEC4899FFu32)
+    } else if eq_ascii_icase(b, "white") {
+        .Some(0xFFFFFFFFu32)
+    } else {
+        .None
+    }
+}
+
 priv fn v2_step_i32(v: i32, delta: i32) -> Option<i32> {
     let next: i64 = v.to_i64() + delta.to_i64()
     if next < std.i32.MIN.to_i64() || next > std.i32.MAX.to_i64() {
@@ -234,9 +271,9 @@ priv fn v2_neighbor_pos(x: i32, y: i32, z: i32, face: u8) -> Option<(i32, i32, i
     .Some((nx, ny, nz))
 }
 
-/// Parses `/ember color <hex>` (or `ember color <hex>`) into a canonical `0xRRGGBBAA`
-/// color using `bcfg.parse_hex_u32_scalar`. Returns `.None` for unrelated commands,
-/// malformed hex literals, or extra trailing tokens.
+/// Parses `/ember color <hex|name>` (or `ember color <hex|name>`) into a canonical
+/// `0xRRGGBBAA` color using `bcfg.parse_hex_u32_scalar` with named preset fallback.
+/// Returns `.None` for unrelated commands, unknown tokens, or extra trailing tokens.
 pub fn parse_ember_color_command(line: str) -> Option<u32> {
     let trimmed: str = line.trim()
     let b: [u8] = trimmed
@@ -257,14 +294,15 @@ pub fn parse_ember_color_command(line: str) -> Option<u32> {
     if arg_start == color_end || arg_start >= b.len() {
         return .None
     }
-    let arg_end: u64 = arg_start
-    while arg_end < b.len() && !v2_is_ws(b[arg_end]) {
-        arg_end += 1u64
-    }
+    let arg_end: u64 = v2_word_end(b, arg_start)
     if v2_skip_ws(b, arg_end) != b.len() {
         return .None
     }
-    bcfg.parse_hex_u32_scalar(trimmed[arg_start..arg_end])
+    let tok: str = trimmed[arg_start..arg_end]
+    match bcfg.parse_hex_u32_scalar(tok) {
+        .Some(rgba) => .Some(rgba),
+        .None => v2_parse_named_color(tok),
+    }
 }
 
 /// Applies `/ember color <hex>` to `st`, persists it via `marrow.Save.cfg_set`,
@@ -334,6 +372,10 @@ priv fn v2_read_forge_smelt_ticks_cfg() -> u32 needs { marrow.Core } {
     let .Some(parsed) = bcfg.parse_i64_scalar(raw) else {
         return FORGE_SMELT_TICKS
     }
+    v2_clamp_forge_smelt_ticks(parsed)
+}
+
+priv fn v2_clamp_forge_smelt_ticks(parsed: i64) -> u32 {
     if parsed <= EMBER_FORGE_SMELT_TICKS_MIN.to_i64() {
         EMBER_FORGE_SMELT_TICKS_MIN
     } else if parsed >= EMBER_FORGE_SMELT_TICKS_MAX.to_i64() {
@@ -2346,6 +2388,47 @@ pub fn on_init_v2() needs { marrow.Core, marrow.Save } {
     }
 }
 
+/// Standalone 0-argument `.WorldLoad` body (forwarded by `on_world_load`).
+/// Clears tracked `EmberForge` and `EmberPedestal` placement state, the cached
+/// `PortBus` endpoint mask, and any open forge screen when a world loads and
+/// the runtime resets `PortBus`, while keeping config and GPU mesh handles intact.
+/// Returns `true` when an existing live state box was cleared.
+pub fn on_world_load_v2() -> bool needs { marrow.Core, marrow.WorldWrite } {
+    match ehk_try_claim_existing() {
+        .Ready { handle, persisted, slot } => {
+            let box_val: EmberLiveBox = move slot
+            defer ehk_release_live_box(handle, persisted, move box_val)
+            if box_val.state.forge_placed {
+                let _: u64 = ember_forge_unregister_ports(
+                    box_val.state.forge_dim,
+                    box_val.state.forge_x,
+                    box_val.state.forge_y,
+                    box_val.state.forge_z,
+                )
+                box_val.state.forge_placed = false
+                box_val.state.forge_dim = 0i32
+                box_val.state.forge_x = 0i32
+                box_val.state.forge_y = 0i32
+                box_val.state.forge_z = 0i32
+            }
+            box_val.forge_ports_mask = 0u8
+            box_val.pedestal_placed = false
+            box_val.pedestal_relic_active = false
+            box_val.pedestal_dim = 0i32
+            box_val.pedestal_x = 0i32
+            box_val.pedestal_y = 0i32
+            box_val.pedestal_z = 0i32
+            close_ember_forge_screen(mut box_val.state.screen)
+            true
+        }
+        .Busy => {
+            marrow.Core.log(marrow.LogLevel.Warn, "ember: world load skipped while live state is busy")
+            false
+        }
+        .Missing => false,
+    }
+}
+
 /// Standalone 0-argument `.Shutdown` entrypoint: unregisters active `EmberForge`
 /// `PortBus` endpoints and uploaded `GpuV2.mesh_upload_v32` handles, then drops the
 /// resident `std.hot` box and clears `marrow.Core.state_handle_set(0)`.
@@ -3322,6 +3405,130 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.Save }
     }
 }
 
+priv const EHK_CMD_USAGE: str = "ember: usage /ember color <hex|name> | smelt <1..12000> | reload | info"
+priv const EHK_CMD_COLOR_USAGE: str = "ember: invalid color; use /ember color <hex|name>"
+priv const EHK_CMD_SMELT_USAGE: str = "ember: invalid smelt ticks; use /ember smelt <1..12000>"
+
+/// Standalone 0-argument `.CommandExec` body reading `marrow.Core.command_text()`.
+/// Handles `/ember color <hex|name>`, `/ember smelt <ticks>` (clamped to `1..=12000`),
+/// `/ember reload`, `/ember info`, and `/ember help` (ignoring a single leading `/`
+/// and surrounding whitespace). Persists changes via `marrow.Save.cfg_set` and
+/// `marrow.Save.mark_dirty`, logs a concise status line, and calls
+/// `marrow.Core.cancel_event()` only when the command is `ember` or starts with
+/// `ember ` (never cancelling unrelated commands). Returns `true` when matched.
+pub fn on_command_exec_v2() -> bool needs { marrow.Core, marrow.Save } {
+    let raw: str = marrow.Core.command_text()
+    let trimmed: str = raw.trim()
+    let b: [u8] = trimmed
+    if b.len() == 0u64 {
+        return false
+    }
+    let start: u64 = v2_skip_ws(b, if b[0u64] == '/' { 1u64 } else { 0u64 })
+    if !v2_match_word_icase(b, start, "ember") {
+        return false
+    }
+    marrow.Core.cancel_event()
+    let sub_start: u64 = v2_skip_ws(b, start + 5u64)
+    if sub_start >= b.len() {
+        marrow.Core.log(marrow.LogLevel.Info, EHK_CMD_USAGE)
+        return true
+    }
+    let sub_end: u64 = v2_word_end(b, sub_start)
+    let sub_bytes: [u8] = b[sub_start..sub_end]
+    let arg_start: u64 = v2_skip_ws(b, sub_end)
+    if eq_ascii_icase(sub_bytes, "color") {
+        if parse_ember_color_command(trimmed).is_none() {
+            marrow.Core.log(marrow.LogLevel.Warn, EHK_CMD_COLOR_USAGE)
+            return true
+        }
+        match ehk_acquire_live_box() {
+            .Busy => {
+                let tmp: EmberV2State = EmberV2State.new()
+                let _: bool = apply_ember_color_v2(mut tmp, trimmed)
+            }
+            .Ready { handle, persisted, slot } => {
+                let box_val: EmberLiveBox = move slot
+                defer ehk_release_live_box(handle, persisted, move box_val)
+                if apply_ember_color_v2(mut box_val.state.state, trimmed) {
+                    box_val.base_slash_rgba = box_val.state.state.slash_rgba
+                }
+            }
+        }
+        return true
+    }
+    if eq_ascii_icase(sub_bytes, "smelt") {
+        if arg_start == sub_end || arg_start >= b.len() {
+            marrow.Core.log(marrow.LogLevel.Warn, EHK_CMD_SMELT_USAGE)
+            return true
+        }
+        let arg_end: u64 = v2_word_end(b, arg_start)
+        if v2_skip_ws(b, arg_end) != b.len() {
+            marrow.Core.log(marrow.LogLevel.Warn, EHK_CMD_SMELT_USAGE)
+            return true
+        }
+        let .Some(parsed) = bcfg.parse_i64_scalar(trimmed[arg_start..arg_end]) else {
+            marrow.Core.log(marrow.LogLevel.Warn, EHK_CMD_SMELT_USAGE)
+            return true
+        }
+        let clamped: u32 = v2_clamp_forge_smelt_ticks(parsed)
+        let val_str: str = "${clamped}"
+        marrow.Save.cfg_set(EMBER_FORGE_SMELT_TICKS_CFG_KEY, val_str)
+        marrow.Save.mark_dirty()
+        if ehk_acquire_live_box() is .Ready { handle, persisted, slot } {
+            let box_val: EmberLiveBox = move slot
+            defer ehk_release_live_box(handle, persisted, move box_val)
+            ehk_apply_forge_smelt_ticks(mut box_val.state)
+        }
+        marrow.Core.log(marrow.LogLevel.Info, "ember: forge smelt ticks set to ${clamped}")
+        return true
+    }
+    if eq_ascii_icase(sub_bytes, "reload") {
+        if arg_start != b.len() {
+            marrow.Core.log(marrow.LogLevel.Warn, EHK_CMD_USAGE)
+            return true
+        }
+        match ehk_acquire_live_box() {
+            .Busy => {
+                marrow.Core.log(marrow.LogLevel.Warn, "ember: reload skipped while live state is busy")
+            }
+            .Ready { handle, persisted, slot } => {
+                let box_val: EmberLiveBox = move slot
+                defer ehk_release_live_box(handle, persisted, move box_val)
+                ehk_load_saved_config(mut box_val.state.state, false)
+                box_val.base_slash_rgba = ehk_load_legacy_slash_color()
+                box_val.state.state.slash_rgba = v2_read_slash_color_cfg(box_val.base_slash_rgba)
+                let tint: u32 = ehk_load_fluid_tint()
+                box_val.state.fluid_tint_rgba = tint
+                box_val.state.screen.fluid_tint_rgba = tint
+                ehk_apply_forge_smelt_ticks(mut box_val.state)
+                box_val.state.config_loaded = true
+                let hex: str = format_rgba_hex(box_val.state.state.slash_rgba)
+                let ticks: u32 = v2_read_forge_smelt_ticks_cfg()
+                marrow.Core.log(marrow.LogLevel.Info, "ember: reloaded config (slash=${hex} smelt_ticks=${ticks})")
+            }
+        }
+        return true
+    }
+    if eq_ascii_icase(sub_bytes, "info") {
+        if arg_start != b.len() {
+            marrow.Core.log(marrow.LogLevel.Warn, EHK_CMD_USAGE)
+            return true
+        }
+        let snap: EmberLiveSnapshot = live_state_snapshot()
+        let base: u32 = if snap.present { snap.slash_rgba } else { ehk_load_legacy_slash_color() }
+        let hex: str = format_rgba_hex(v2_read_slash_color_cfg(base))
+        let ticks: u32 = v2_read_forge_smelt_ticks_cfg()
+        marrow.Core.log(marrow.LogLevel.Info, "ember: slash=${hex} smelt_ticks=${ticks}")
+        return true
+    }
+    if eq_ascii_icase(sub_bytes, "help") && arg_start == b.len() {
+        marrow.Core.log(marrow.LogLevel.Info, EHK_CMD_USAGE)
+        return true
+    }
+    marrow.Core.log(marrow.LogLevel.Warn, "ember: unknown subcommand; use /ember color <hex|name> | smelt <1..12000> | reload | info")
+    true
+}
+
 /// Canonical 0-argument `.BlockPlace` entrypoint forwarding to `on_block_place_v2`.
 pub fn on_block_place() -> bool needs { marrow.Core, marrow.WorldWrite } {
     on_block_place_v2()
@@ -3360,4 +3567,14 @@ pub fn on_server_tick() -> u64 needs { marrow.Core, marrow.WorldRead, marrow.Wor
 /// Canonical 0-argument `.ClientTick` entrypoint forwarding to `on_client_tick_v2`.
 pub fn on_client_tick() -> bool needs { marrow.Core, marrow.Input } {
     on_client_tick_v2()
+}
+
+/// Canonical 0-argument `.WorldLoad` entrypoint forwarding to `on_world_load_v2`.
+pub fn on_world_load() -> bool needs { marrow.Core, marrow.WorldWrite } {
+    on_world_load_v2()
+}
+
+/// Canonical 0-argument `.CommandExec` entrypoint forwarding to `on_command_exec_v2`.
+pub fn on_command_exec() -> bool needs { marrow.Core, marrow.Save } {
+    on_command_exec_v2()
 }

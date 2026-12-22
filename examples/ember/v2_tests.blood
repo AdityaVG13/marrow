@@ -2382,3 +2382,265 @@ test "ember_v2_failed_open_screen_leaves_progress_and_ingots_untouched" {
     let .Some(dn_reclaimed) = marrow.sim_port_get(sim, k_a_dn) else { assert false; return }
     assert dn_reclaimed.amount == 0i64
 }
+
+test "ember_v2_on_command_exec_color_smelt_reload_and_non_cancel" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    provide { marrow.SimHostV2(sim) } {
+        on_init()
+    }
+    defer provide { marrow.SimHostV2(sim) } {
+        reset_live_state()
+    }
+
+    // 1. Unrelated vanilla commands, empty input, prefix-sharing names, and double-slash are never cancelled.
+    let ignored: [str; 5] = ["time set 6000", "/time set 6000", "embercraft reload", "", "  //ember color #38BDF8  "]
+    let ii: u64 = 0u64
+    while ii < 5u64 {
+        marrow.sim_set_event_cancelled(sim, false)
+        marrow.sim_set_command_text(sim, ignored[ii])
+        let handled: bool = provide { marrow.SimHostV2(sim) } { on_command_exec() }
+        assert !handled
+        assert !marrow.sim_event_cancelled(sim)
+        ii += 1u64
+    }
+    let untouched: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        !s.save_dirty
+    })
+    assert untouched
+
+    // 2. `ember color #38BDF8` cancels event, updates resident slash color, persists via Save, and marks dirty.
+    marrow.sim_set_event_cancelled(sim, false)
+    marrow.sim_set_command_text(sim, "ember color #38BDF8")
+    provide { marrow.SimHostV2(sim) } {
+        assert on_command_exec()
+        assert live_state_snapshot().slash_rgba == 0x38BDF8FFu32
+        assert marrow.Save.cfg_get(EMBER_COLOR_CFG_KEY, "") == "#38BDF8"
+    }
+    assert marrow.sim_event_cancelled(sim)
+    let dirty_after_color: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        let ok: bool = s.save_dirty
+        s.save_dirty = false
+        ok
+    })
+    assert dirty_after_color
+
+    // 3. Leading slash, extra whitespace, case-insensitivity, and named colors work; HUD retains the color.
+    marrow.sim_set_event_cancelled(sim, false)
+    marrow.sim_set_command_text(sim, "  /EMBER   Color  orange  ")
+    provide { marrow.SimHostV2(sim) } {
+        assert on_command_exec()
+        assert live_state_snapshot().slash_rgba == 0xFF6A00FFu32
+        assert marrow.Save.cfg_get(EMBER_COLOR_CFG_KEY, "") == "#FF6A00"
+        on_hud_2d()
+        assert live_state_snapshot().slash_rgba == 0xFF6A00FFu32
+    }
+    assert marrow.sim_event_cancelled(sim)
+
+    // 4. Invalid color subcommand cancels the event, does not mutate slash color or mark dirty.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.save_dirty = false
+    })
+    let bad_colors: [str; 3] = ["ember color", "ember color nope", "/ember color #112233 extra"]
+    let bi: u64 = 0u64
+    while bi < 3u64 {
+        marrow.sim_set_event_cancelled(sim, false)
+        marrow.sim_set_command_text(sim, bad_colors[bi])
+        provide { marrow.SimHostV2(sim) } {
+            assert on_command_exec()
+            assert live_state_snapshot().slash_rgba == 0xFF6A00FFu32
+        }
+        assert marrow.sim_event_cancelled(sim)
+        bi += 1u64
+    }
+    let clean_after_bad: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        !s.save_dirty
+    })
+    assert clean_after_bad
+
+    // 5. Bare `ember`, `/ember help`, `/ember info`, and unknown subcommand cancel cleanly without crashing or dirtying.
+    let misc: [str; 4] = ["ember", "  /ember  ", "/ember info", "ember nonexistent arg1"]
+    let mi: u64 = 0u64
+    while mi < 4u64 {
+        marrow.sim_set_event_cancelled(sim, false)
+        marrow.sim_set_command_text(sim, misc[mi])
+        provide { marrow.SimHostV2(sim) } {
+            assert on_command_exec()
+        }
+        assert marrow.sim_event_cancelled(sim)
+        mi += 1u64
+    }
+    let clean_after_misc: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        !s.save_dirty
+    })
+    assert clean_after_misc
+
+    // 6. `ember smelt <ticks>` persists bounded values (1..=12000) and rejects non-integers / extra tokens.
+    marrow.sim_set_event_cancelled(sim, false)
+    marrow.sim_set_command_text(sim, "/ember smelt 40")
+    provide { marrow.SimHostV2(sim) } {
+        assert on_command_exec()
+        assert marrow.Save.cfg_get(EMBER_FORGE_SMELT_TICKS_CFG_KEY, "") == "40"
+        assert v2_read_forge_smelt_ticks_cfg() == 40u32
+    }
+    assert marrow.sim_event_cancelled(sim)
+
+    marrow.sim_set_event_cancelled(sim, false)
+    marrow.sim_set_command_text(sim, "ember smelt 0")
+    provide { marrow.SimHostV2(sim) } {
+        assert on_command_exec()
+        assert v2_read_forge_smelt_ticks_cfg() == EMBER_FORGE_SMELT_TICKS_MIN
+    }
+    assert marrow.sim_event_cancelled(sim)
+
+    marrow.sim_set_event_cancelled(sim, false)
+    marrow.sim_set_command_text(sim, "ember smelt 99999")
+    provide { marrow.SimHostV2(sim) } {
+        assert on_command_exec()
+        assert v2_read_forge_smelt_ticks_cfg() == EMBER_FORGE_SMELT_TICKS_MAX
+    }
+    assert marrow.sim_event_cancelled(sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.save_dirty = false
+    })
+    marrow.sim_set_event_cancelled(sim, false)
+    marrow.sim_set_command_text(sim, "ember smelt abc")
+    provide { marrow.SimHostV2(sim) } {
+        assert on_command_exec()
+        assert v2_read_forge_smelt_ticks_cfg() == EMBER_FORGE_SMELT_TICKS_MAX
+    }
+    assert marrow.sim_event_cancelled(sim)
+    let clean_after_bad_smelt: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        !s.save_dirty
+    })
+    assert clean_after_bad_smelt
+
+    // 7. `ember reload` refreshes resident state from updated config and cancels the event.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let _ = s.config.insert(EMBER_COLOR_CFG_KEY.clone(), "#22C55E")
+        let _ = s.config.insert(EMBER_FORGE_SMELT_TICKS_CFG_KEY.clone(), "25")
+        let _ = s.config.insert(EMBER_FLUID_TINT_CFG_KEY.clone(), "#A855F7")
+    })
+    marrow.sim_set_event_cancelled(sim, false)
+    marrow.sim_set_command_text(sim, "/ember reload")
+    provide { marrow.SimHostV2(sim) } {
+        assert on_command_exec()
+        let snap: EmberLiveSnapshot = live_state_snapshot()
+        assert snap.slash_rgba == 0x22C55EFFu32
+        assert snap.fluid_tint_rgba == 0xA855F7FFu32
+        assert v2_read_forge_smelt_ticks_cfg() == 25u32
+    }
+    assert marrow.sim_event_cancelled(sim)
+
+    // 8. `ember reload` with unexpected extra token logs warning without mutating state.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let _ = s.config.insert(EMBER_COLOR_CFG_KEY.clone(), "#EF4444")
+    })
+    marrow.sim_set_event_cancelled(sim, false)
+    marrow.sim_set_command_text(sim, "ember reload extra")
+    provide { marrow.SimHostV2(sim) } {
+        assert on_command_exec()
+        assert live_state_snapshot().slash_rgba == 0x22C55EFFu32
+    }
+    assert marrow.sim_event_cancelled(sim)
+}
+
+test "ember_v2_on_world_load_clears_forge_placement_mask_and_screen" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    // Calling on_world_load before init is a no-op and does not allocate live state.
+    provide { marrow.SimHostV2(sim) } {
+        assert !on_world_load()
+        assert !live_state_snapshot().present
+    }
+
+    // Initialize, configure a custom slash color, place a forge at A, open its screen, and buffer energy.
+    let _: ai.EntityId = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 4.0f64, y: 64.0f64, z: 8.0f64 })
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let _ = s.config.insert(EMBER_COLOR_CFG_KEY.clone(), "#38BDF8")
+    })
+    let ev_a: marrow.EventContext = marrow.event_context_empty()
+    ev_a.hook_id = 20u16
+    ev_a.dim = 0i32
+    ev_a.x = 4i32
+    ev_a.y = 64i32
+    ev_a.z = 8i32
+    ev_a.player_id = 1u32
+    ev_a.block_hash = forge_id()
+    marrow.sim_set_event_context(sim, ev_a)
+
+    provide { marrow.SimHostV2(sim) } {
+        on_init()
+        assert on_block_place()
+        assert marrow.WorldWrite.port_insert(0i32, 4i32, 64i32, 8i32, mesh.FACE_NONE, marrow.PORT_DOMAIN_ENERGY, ember_energy_port_hash(), 0u32, 100i64, false) == 100i64
+    }
+    defer provide { marrow.SimHostV2(sim) } {
+        reset_live_state()
+    }
+
+    let ev_open: marrow.EventContext = ev_a
+    ev_open.hook_id = 22u16
+    marrow.sim_set_event_context(sim, ev_open)
+    provide { marrow.SimHostV2(sim) } {
+        assert on_block_interact()
+        let snap: EmberLiveSnapshot = live_state_snapshot()
+        assert snap.forge_placed && snap.forge_screen_open && snap.forge_x == 4i32
+    }
+
+    // Simulate runtime WorldLoad clearing PortBus while Ember stays initialized.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.port_bus = marrow.SimPortBus.new()
+    })
+    provide { marrow.SimHostV2(sim) } {
+        assert on_world_load()
+        let snap: EmberLiveSnapshot = live_state_snapshot()
+        assert snap.present && snap.initialized
+        assert !snap.forge_placed && !snap.forge_screen_open
+        assert snap.slash_rgba == 0x38BDF8FFu32
+    }
+
+    // Placing at B must succeed with all 4 fresh ports (not falsely blocked as buffered at missing A).
+    let ev_b: marrow.EventContext = ev_a
+    ev_b.x = 20i32
+    ev_b.z = -12i32
+    marrow.sim_set_event_context(sim, ev_b)
+    provide { marrow.SimHostV2(sim) } {
+        assert on_block_place()
+        let snap: EmberLiveSnapshot = live_state_snapshot()
+        assert snap.forge_placed && snap.forge_x == 20i32 && snap.forge_z == -12i32
+    }
+    let kb_e: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 20i32, 64i32, -12i32, mesh.FACE_NONE, marrow.PORT_DOMAIN_ENERGY)
+    let kb_f: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 20i32, 64i32, -12i32, mesh.FACE_NONE, marrow.PORT_DOMAIN_FLUID)
+    let kb_u: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 20i32, 64i32, -12i32, mesh.FACE_UP, marrow.PORT_DOMAIN_ITEM)
+    let kb_d: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 20i32, 64i32, -12i32, mesh.FACE_DOWN, marrow.PORT_DOMAIN_ITEM)
+    assert marrow.sim_port_get(sim, kb_e).is_some()
+    assert marrow.sim_port_get(sim, kb_f).is_some()
+    assert marrow.sim_port_get(sim, kb_u).is_some()
+    assert marrow.sim_port_get(sim, kb_d).is_some()
+
+    // A second bus reset + WorldLoad followed by re-placing at the exact same coords B must re-register all 4 ports.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.port_bus = marrow.SimPortBus.new()
+    })
+    provide { marrow.SimHostV2(sim) } {
+        assert on_world_load()
+        assert on_block_place()
+    }
+    assert marrow.sim_port_get(sim, kb_e).is_some()
+    assert marrow.sim_port_get(sim, kb_f).is_some()
+    assert marrow.sim_port_get(sim, kb_u).is_some()
+    assert marrow.sim_port_get(sim, kb_d).is_some()
+
+    // Calling on_world_load without an external bus clear also unregisters B's endpoints cleanly.
+    provide { marrow.SimHostV2(sim) } {
+        assert on_world_load()
+        assert !live_state_snapshot().forge_placed
+    }
+    assert marrow.sim_port_get(sim, kb_e).is_none()
+    assert marrow.sim_port_get(sim, kb_f).is_none()
+    assert marrow.sim_port_get(sim, kb_u).is_none()
+    assert marrow.sim_port_get(sim, kb_d).is_none()
+}
