@@ -831,8 +831,16 @@ public final class ShaderShadowPassDriverTest {
     private static void testNativeShaderBridgeMsfuRoundTripAndDedup() {
         checkEq(992, NativeShaderBridge.MSFU_BYTES, "MSFU_BYTES == 992");
         checkEq(1984, NativeShaderBridge.MSFU_HEX_CHARS, "MSFU_HEX_CHARS == 1984");
-        checkEq(124, NativeShaderBridge.SHADER_STATE_BYTES, "SHADER_STATE_BYTES == 124");
-        checkEq(27, NativeShaderBridge.SHADER_STATE_STAGE_COUNT, "SHADER_STATE_STAGE_COUNT == 27");
+        checkEq(HostAbi.SHADER_STATE_WIRE_BYTES, NativeShaderBridge.SHADER_STATE_BYTES, "SHADER_STATE_BYTES == HostAbi");
+        checkEq(HostAbi.SHADER_STATE_STAGE_COUNT, NativeShaderBridge.SHADER_STATE_STAGE_COUNT, "SHADER_STATE_STAGE_COUNT == HostAbi");
+        checkEq(HostAbi.QUERY_SHADER_STATE, NativeShaderBridge.QUERY_SHADER_STATE, "QUERY_SHADER_STATE == HostAbi");
+        checkEq(HostAbi.SHADER_STATE_OFF_ENABLED, NativeShaderBridge.OFF_ENABLED, "OFF_ENABLED == HostAbi");
+        checkEq(HostAbi.SHADER_STATE_OFF_FLAGS, NativeShaderBridge.OFF_PAD, "OFF_PAD == HostAbi flags");
+        checkEq(HostAbi.SHADER_STATE_OFF_SHADOW_RES, NativeShaderBridge.OFF_SHADOW_RES, "OFF_SHADOW_RES == HostAbi");
+        checkEq(HostAbi.SHADER_STATE_OFF_GBUFFER_FBO, NativeShaderBridge.OFF_GBUFFER_FBO, "OFF_GBUFFER_FBO == HostAbi");
+        checkEq(HostAbi.SHADER_STATE_OFF_SHADOW_FBO, NativeShaderBridge.OFF_SHADOW_FBO, "OFF_SHADOW_FBO == HostAbi");
+        checkEq(HostAbi.SHADER_STATE_OFF_DEPTHTEX1, NativeShaderBridge.OFF_DEPTHTEX1, "OFF_DEPTHTEX1 == HostAbi");
+        checkEq(HostAbi.SHADER_STATE_OFF_STAGE_PROGRAMS, NativeShaderBridge.OFF_STAGE_PROGRAMS, "OFF_STAGE_PROGRAMS == HostAbi");
 
         FakeShadowGl gl = new FakeShadowGl();
         ShaderGbufferBridge gb = new ShaderGbufferBridge(gl);
@@ -1073,6 +1081,18 @@ public final class ShaderShadowPassDriverTest {
             backend.shaderStateResponse = ShaderState.encode(true, 2048, 11, 22, 33, progs);
             check(nsb.syncFrame(rt), "re-enable syncFrame returns true");
             checkEq(2L, nsb.uniformPushCount(), "MSFU re-sent on re-enable");
+            checkEq(0, rt.gbufferBridge().getDepthtex1Fbo(), "unset HF_DEPTHTEX1_FBO defaults to 0");
+
+            // Publishing HF_DEPTHTEX1_FBO forwards via 9-arg setGbufferShaderPrograms even with identical wire state.
+            rt.hostFrame().putInt(HostAbi.HF_DEPTHTEX1_FBO, 77);
+            check(nsb.syncShaderState(rt), "HF_DEPTHTEX1_FBO update triggers re-apply");
+            checkEq(77, rt.gbufferBridge().getDepthtex1Fbo(), "HF_DEPTHTEX1_FBO 77 forwarded");
+            check(!nsb.syncShaderState(rt), "unchanged HF_DEPTHTEX1_FBO skipped");
+
+            // Negative HF_DEPTHTEX1_FBO clamps to 0 (lazy scratch FBO) and byte[] overload forwards it too.
+            rt.hostFrame().putInt(HostAbi.HF_DEPTHTEX1_FBO, -5);
+            check(nsb.syncShaderState(backend.shaderStateResponse, rt), "negative HF_DEPTHTEX1_FBO clamps to 0");
+            checkEq(0, rt.gbufferBridge().getDepthtex1Fbo(), "clamped HF_DEPTHTEX1_FBO == 0");
         } finally {
             if (rt != null) {
                 rt.shutdown();

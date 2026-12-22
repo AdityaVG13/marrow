@@ -51,37 +51,37 @@ public final class NativeShaderBridge {
      * Default {@code marrow_query} kind reading the 124-byte native shader state snapshot
      * (immediately following {@link HostCoreRuntime#QUERY_ABI_SCHEMA_HASH} = {@code 13}).
      */
-    public static final long QUERY_SHADER_STATE = 14L;
+    public static final long QUERY_SHADER_STATE = HostAbi.QUERY_SHADER_STATE;
 
     /** Number of {@code i32} stage program slots in {@link #QUERY_SHADER_STATE} (27). */
-    public static final int SHADER_STATE_STAGE_COUNT = ShaderGbufferBridge.STAGE_TABLE_SIZE;
+    public static final int SHADER_STATE_STAGE_COUNT = HostAbi.SHADER_STATE_STAGE_COUNT;
 
     /** Byte size of the {@link #QUERY_SHADER_STATE} header before {@code stage_programs[27]} (16 B). */
-    public static final int SHADER_STATE_HEADER_BYTES = 16;
+    public static final int SHADER_STATE_HEADER_BYTES = HostAbi.SHADER_STATE_OFF_STAGE_PROGRAMS;
 
     /** Total byte size of a valid {@link #QUERY_SHADER_STATE} payload (16 + 27 * 4 = 124 B). */
-    public static final int SHADER_STATE_BYTES = SHADER_STATE_HEADER_BYTES + SHADER_STATE_STAGE_COUNT * 4;
+    public static final int SHADER_STATE_BYTES = HostAbi.SHADER_STATE_WIRE_BYTES;
 
     /** Byte offset of {@code enabled: u8} ({@code 0} = off, non-zero = enabled). */
-    public static final int OFF_ENABLED = 0;
+    public static final int OFF_ENABLED = HostAbi.SHADER_STATE_OFF_ENABLED;
 
-    /** Byte offset of {@code pad: u8} (reserved, ignored by change detection). */
-    public static final int OFF_PAD = 1;
+    /** Byte offset of {@code flags: u8} (formerly {@code pad}, ignored by change detection). */
+    public static final int OFF_PAD = HostAbi.SHADER_STATE_OFF_FLAGS;
 
     /** Byte offset of {@code shadow_res: u16} (little-endian unsigned texel dimension). */
-    public static final int OFF_SHADOW_RES = 2;
+    public static final int OFF_SHADOW_RES = HostAbi.SHADER_STATE_OFF_SHADOW_RES;
 
     /** Byte offset of {@code gbuffer_fbo: i32} (little-endian OpenGL FBO name). */
-    public static final int OFF_GBUFFER_FBO = 4;
+    public static final int OFF_GBUFFER_FBO = HostAbi.SHADER_STATE_OFF_GBUFFER_FBO;
 
     /** Byte offset of {@code shadow_fbo: i32} (little-endian OpenGL FBO name). */
-    public static final int OFF_SHADOW_FBO = 8;
+    public static final int OFF_SHADOW_FBO = HostAbi.SHADER_STATE_OFF_SHADOW_FBO;
 
     /** Byte offset of {@code depthtex1: i32} (little-endian OpenGL texture name). */
-    public static final int OFF_DEPTHTEX1 = 12;
+    public static final int OFF_DEPTHTEX1 = HostAbi.SHADER_STATE_OFF_DEPTHTEX1;
 
     /** Byte offset of {@code stage_programs[27]: i32} (little-endian OpenGL program names). */
-    public static final int OFF_STAGE_PROGRAMS = 16;
+    public static final int OFF_STAGE_PROGRAMS = HostAbi.SHADER_STATE_OFF_STAGE_PROGRAMS;
 
     private static final char[] HEX_LOWER = new char[] {
         '0', '1', '2', '3', '4', '5', '6', '7',
@@ -250,25 +250,31 @@ public final class NativeShaderBridge {
         }
 
         /**
-         * Zero-allocation decode of {@code raw[offset .. offset + SHADER_STATE_BYTES)} into
-         * {@code dst}. Negative FBO/texture/program handles are clamped to {@code 0}.
+         * Decodes {@code raw[offset .. offset + SHADER_STATE_BYTES)} into {@code dst} via
+         * {@link HostAbi#unpackShaderState(byte[], int, int)}. Negative FBO/texture/program
+         * handles are clamped to {@code 0}.
          *
          * @return {@code true} if the slice is valid and {@code dst} was populated.
          */
         public static boolean parseInto(byte[] raw, int offset, int length, ShaderState dst) {
-            if (raw == null || dst == null || offset < 0 || length < SHADER_STATE_BYTES
-                    || offset > raw.length - SHADER_STATE_BYTES || length > raw.length - offset) {
+            if (raw == null || dst == null || offset < 0 || length < HostAbi.SHADER_STATE_WIRE_BYTES
+                    || offset > raw.length - HostAbi.SHADER_STATE_WIRE_BYTES
+                    || length > raw.length - offset) {
                 return false;
             }
-            dst.enabled = (raw[offset + OFF_ENABLED] & 0xFF) != 0;
-            dst.pad = raw[offset + OFF_PAD] & 0xFF;
-            dst.shadowRes = (raw[offset + OFF_SHADOW_RES] & 0xFF)
-                    | ((raw[offset + OFF_SHADOW_RES + 1] & 0xFF) << 8);
-            dst.gbufferFbo = Math.max(0, getIntLe(raw, offset + OFF_GBUFFER_FBO));
-            dst.shadowFbo = Math.max(0, getIntLe(raw, offset + OFF_SHADOW_FBO));
-            dst.depthTex1 = Math.max(0, getIntLe(raw, offset + OFF_DEPTHTEX1));
-            for (int i = 0; i < SHADER_STATE_STAGE_COUNT; i++) {
-                dst.stagePrograms[i] = Math.max(0, getIntLe(raw, offset + OFF_STAGE_PROGRAMS + i * 4));
+            HostAbi.ShaderStateWire wire = HostAbi.unpackShaderState(
+                    raw, offset, HostAbi.SHADER_STATE_WIRE_BYTES);
+            if (wire == null) {
+                return false;
+            }
+            dst.enabled = wire.isEnabled();
+            dst.pad = wire.flags;
+            dst.shadowRes = wire.shadowRes;
+            dst.gbufferFbo = Math.max(0, wire.gbufferFbo);
+            dst.shadowFbo = Math.max(0, wire.shadowFbo);
+            dst.depthTex1 = Math.max(0, wire.depthtex1);
+            for (int i = 0; i < HostAbi.SHADER_STATE_STAGE_COUNT; i++) {
+                dst.stagePrograms[i] = Math.max(0, wire.stagePrograms[i]);
             }
             return true;
         }
@@ -307,21 +313,18 @@ public final class NativeShaderBridge {
             if (shadowRes < 0 || shadowRes > 0xFFFF) {
                 throw new IllegalArgumentException("shadowRes must fit in u16 [0, 65535]: " + shadowRes);
             }
-            dst[offset + OFF_ENABLED] = (byte) (enabled ? 1 : 0);
-            dst[offset + OFF_PAD] = (byte) (pad & 0xFF);
-            dst[offset + OFF_SHADOW_RES] = (byte) (shadowRes & 0xFF);
-            dst[offset + OFF_SHADOW_RES + 1] = (byte) ((shadowRes >>> 8) & 0xFF);
-            putIntLe(dst, offset + OFF_GBUFFER_FBO, gbufferFbo);
-            putIntLe(dst, offset + OFF_SHADOW_FBO, shadowFbo);
-            putIntLe(dst, offset + OFF_DEPTHTEX1, depthTex1);
-            int limit = stagePrograms != null ? Math.min(stagePrograms.length, SHADER_STATE_STAGE_COUNT) : 0;
-            for (int i = 0; i < limit; i++) {
-                putIntLe(dst, offset + OFF_STAGE_PROGRAMS + i * 4, stagePrograms[i]);
+            int[] stages = stagePrograms;
+            if (stages != null && stages.length != HostAbi.SHADER_STATE_STAGE_COUNT) {
+                stages = new int[HostAbi.SHADER_STATE_STAGE_COUNT];
+                System.arraycopy(stagePrograms, 0, stages, 0,
+                        Math.min(stagePrograms.length, HostAbi.SHADER_STATE_STAGE_COUNT));
             }
-            for (int i = limit; i < SHADER_STATE_STAGE_COUNT; i++) {
-                putIntLe(dst, offset + OFF_STAGE_PROGRAMS + i * 4, 0);
+            int written = HostAbi.packShaderState(
+                    enabled, pad, shadowRes, gbufferFbo, shadowFbo, depthTex1, stages, dst, offset);
+            if (written != HostAbi.SHADER_STATE_WIRE_BYTES) {
+                throw new IllegalStateException("Failed to pack QUERY_SHADER_STATE payload");
             }
-            return SHADER_STATE_BYTES;
+            return written;
         }
     }
 
@@ -340,6 +343,8 @@ public final class NativeShaderBridge {
     private final ShaderState parsedState = new ShaderState();
     private final ShaderState appliedState = new ShaderState();
     private HostCoreRuntime activeRuntimeTarget;
+    private int activeDepthSnapshotFbo;
+    private int appliedDepthSnapshotFbo;
     private final StateTarget reusableRuntimeTarget = new StateTarget() {
         @Override public void apply(
                 boolean enabled, int[] stagePrograms, int gbufferFbo, int shadowFbo,
@@ -347,7 +352,8 @@ public final class NativeShaderBridge {
             HostCoreRuntime rt = activeRuntimeTarget;
             if (rt != null) {
                 rt.setGbufferShaderPrograms(
-                        enabled, stagePrograms, gbufferFbo, shadowFbo, shadowRes, mc, md, depthTex1);
+                        enabled, stagePrograms, gbufferFbo, shadowFbo, shadowRes,
+                        mc, md, depthTex1, enabled ? activeDepthSnapshotFbo : 0);
             }
         }
     };
@@ -426,6 +432,7 @@ public final class NativeShaderBridge {
     public void invalidateStateCache() {
         this.hasAppliedState = false;
         this.appliedState.clear();
+        this.appliedDepthSnapshotFbo = 0;
     }
 
     /** Resets cached state, cached uniform snapshot, and off-heap scratch bindings (preserves config). */
@@ -554,26 +561,30 @@ public final class NativeShaderBridge {
             mainColorTex = Math.max(0, hf.getInt(HostAbi.HF_MAIN_COLOR_TEX));
             mainDepthTex = Math.max(0, hf.getInt(HostAbi.HF_MAIN_DEPTH_TEX));
         }
+        int depthSnapshotFbo = readDepthSnapshotFbo(hf);
         boolean fallbackEnabled = runtime.gbufferBridge().isEnabled();
         activeRuntimeTarget = runtime;
+        activeDepthSnapshotFbo = depthSnapshotFbo;
         try {
             return syncFromBackend(
-                    runtime.backend(), runtime, reusableRuntimeTarget, mainColorTex, mainDepthTex, fallbackEnabled);
+                    runtime.backend(), runtime, reusableRuntimeTarget,
+                    mainColorTex, mainDepthTex, depthSnapshotFbo, fallbackEnabled);
         } finally {
             activeRuntimeTarget = null;
+            activeDepthSnapshotFbo = 0;
         }
     }
 
     /**
      * Queries {@link #queryKind()} from {@code backend} using the reusable aligned off-heap buffer
-     * and invokes {@code target} only when state changes (zero heap allocation on steady frames).
+     * and invokes {@code target} only when state changes.
      *
      * @return {@code true} if {@code target.apply} was invoked.
      */
     public boolean syncShaderState(
             NativeBackend backend, StateTarget target, int mainColorTex, int mainDepthTex) {
         Objects.requireNonNull(target, "target");
-        return syncFromBackend(backend, null, target, mainColorTex, mainDepthTex, false);
+        return syncFromBackend(backend, null, target, mainColorTex, mainDepthTex, 0, false);
     }
 
     /**
@@ -591,13 +602,16 @@ public final class NativeShaderBridge {
             mainColorTex = Math.max(0, hf.getInt(HostAbi.HF_MAIN_COLOR_TEX));
             mainDepthTex = Math.max(0, hf.getInt(HostAbi.HF_MAIN_DEPTH_TEX));
         }
+        int depthSnapshotFbo = readDepthSnapshotFbo(hf);
         boolean fallbackEnabled = runtime.gbufferBridge().isEnabled();
         activeRuntimeTarget = runtime;
+        activeDepthSnapshotFbo = depthSnapshotFbo;
         try {
             return applyRawBytes(rawResponse, rawResponse != null ? rawResponse.length : 0,
-                    reusableRuntimeTarget, mainColorTex, mainDepthTex, fallbackEnabled);
+                    reusableRuntimeTarget, mainColorTex, mainDepthTex, depthSnapshotFbo, fallbackEnabled);
         } finally {
             activeRuntimeTarget = null;
+            activeDepthSnapshotFbo = 0;
         }
     }
 
@@ -609,7 +623,14 @@ public final class NativeShaderBridge {
             byte[] rawResponse, StateTarget target, int mainColorTex, int mainDepthTex) {
         Objects.requireNonNull(target, "target");
         return applyRawBytes(rawResponse, rawResponse != null ? rawResponse.length : 0,
-                target, mainColorTex, mainDepthTex, false);
+                target, mainColorTex, mainDepthTex, 0, false);
+    }
+
+    private static int readDepthSnapshotFbo(OffHeapRegion hf) {
+        if (hf != null && hf.address() != 0L && hf.byteSize() >= HostAbi.HF_DEPTHTEX1_FBO + 4L) {
+            return Math.max(0, hf.getInt(HostAbi.HF_DEPTHTEX1_FBO));
+        }
+        return 0;
     }
 
     private boolean syncFromBackend(
@@ -618,30 +639,35 @@ public final class NativeShaderBridge {
             StateTarget target,
             int mainColorTex,
             int mainDepthTex,
+            int depthSnapshotFbo,
             boolean fallbackEnabled) {
         if (backend == null || !backend.isBound()) {
             return applyDisabled(target, fallbackEnabled);
         }
         ensureOffHeapBuffers(backend);
-        if (offHeapQuery != null && offHeapQuery.address() != 0L && offHeapQuery.byteSize() >= SHADER_STATE_BYTES) {
+        if (offHeapQuery != null && offHeapQuery.address() != 0L
+                && offHeapQuery.byteSize() >= HostAbi.SHADER_STATE_WIRE_BYTES) {
             stateQueryCount++;
-            long got = backend.query(queryKind, 0L, offHeapQuery.address(), SHADER_STATE_BYTES);
+            long got = backend.query(queryKind, 0L, offHeapQuery.address(), HostAbi.SHADER_STATE_WIRE_BYTES);
             if (got <= 0L) {
                 return applyDisabled(target, fallbackEnabled);
             }
-            if (got != SHADER_STATE_BYTES) {
+            if (got != HostAbi.SHADER_STATE_WIRE_BYTES) {
                 logWarn(diag, "SHADER_STATE_BAD_LENGTH",
-                        "QUERY_SHADER_STATE returned " + got + " bytes (expected " + SHADER_STATE_BYTES + ")");
+                        "QUERY_SHADER_STATE returned " + got + " bytes (expected "
+                                + HostAbi.SHADER_STATE_WIRE_BYTES + ")");
                 return applyDisabled(target, fallbackEnabled);
             }
             backend.acquireFence();
-            offHeapQuery.getBytes(0L, scratchQuery, 0, SHADER_STATE_BYTES);
-            return applyParsedSlice(scratchQuery, 0, SHADER_STATE_BYTES, target, mainColorTex, mainDepthTex, fallbackEnabled);
+            offHeapQuery.getBytes(0L, scratchQuery, 0, HostAbi.SHADER_STATE_WIRE_BYTES);
+            return applyParsedSlice(scratchQuery, 0, HostAbi.SHADER_STATE_WIRE_BYTES,
+                    target, mainColorTex, mainDepthTex, depthSnapshotFbo, fallbackEnabled);
         }
         if (runtimeFallback != null) {
             stateQueryCount++;
             byte[] raw = runtimeFallback.queryBytes(queryKind, 0L);
-            return applyRawBytes(raw, raw != null ? raw.length : 0, target, mainColorTex, mainDepthTex, fallbackEnabled);
+            return applyRawBytes(raw, raw != null ? raw.length : 0,
+                    target, mainColorTex, mainDepthTex, depthSnapshotFbo, fallbackEnabled);
         }
         return applyDisabled(target, fallbackEnabled);
     }
@@ -652,16 +678,19 @@ public final class NativeShaderBridge {
             StateTarget target,
             int mainColorTex,
             int mainDepthTex,
+            int depthSnapshotFbo,
             boolean fallbackEnabled) {
         if (raw == null || length <= 0) {
             return applyDisabled(target, fallbackEnabled);
         }
-        if (length != SHADER_STATE_BYTES) {
+        if (length != HostAbi.SHADER_STATE_WIRE_BYTES) {
             logWarn(diag, "SHADER_STATE_BAD_LENGTH",
-                    "QUERY_SHADER_STATE payload length " + length + " (expected " + SHADER_STATE_BYTES + ")");
+                    "QUERY_SHADER_STATE payload length " + length + " (expected "
+                            + HostAbi.SHADER_STATE_WIRE_BYTES + ")");
             return applyDisabled(target, fallbackEnabled);
         }
-        return applyParsedSlice(raw, 0, length, target, mainColorTex, mainDepthTex, fallbackEnabled);
+        return applyParsedSlice(
+                raw, 0, length, target, mainColorTex, mainDepthTex, depthSnapshotFbo, fallbackEnabled);
     }
 
     private boolean applyParsedSlice(
@@ -671,6 +700,7 @@ public final class NativeShaderBridge {
             StateTarget target,
             int mainColorTex,
             int mainDepthTex,
+            int depthSnapshotFbo,
             boolean fallbackEnabled) {
         if (!ShaderState.parseInto(raw, offset, length, parsedState)) {
             return applyDisabled(target, fallbackEnabled);
@@ -678,7 +708,9 @@ public final class NativeShaderBridge {
         if (!parsedState.enabled) {
             return applyDisabled(target, fallbackEnabled);
         }
-        if (hasAppliedState && appliedState.enabled && appliedState.sameAs(parsedState)) {
+        int resolvedDepthSnapshotFbo = Math.max(0, depthSnapshotFbo);
+        if (hasAppliedState && appliedState.enabled && appliedState.sameAs(parsedState)
+                && appliedDepthSnapshotFbo == resolvedDepthSnapshotFbo) {
             return false;
         }
         boolean wasEnabled = hasAppliedState ? appliedState.enabled : fallbackEnabled;
@@ -687,6 +719,7 @@ public final class NativeShaderBridge {
             hasLastSentMsfu = false;
         }
         appliedState.copyFrom(parsedState);
+        appliedDepthSnapshotFbo = resolvedDepthSnapshotFbo;
         hasAppliedState = true;
         stateApplyCount++;
         target.apply(
@@ -704,6 +737,7 @@ public final class NativeShaderBridge {
     private boolean applyDisabled(StateTarget target, boolean fallbackEnabled) {
         boolean currentlyEnabled = hasAppliedState ? appliedState.enabled : fallbackEnabled;
         appliedState.clear();
+        appliedDepthSnapshotFbo = 0;
         hasAppliedState = true;
         if (!currentlyEnabled) {
             return false;
@@ -801,7 +835,7 @@ public final class NativeShaderBridge {
     }
 
     // -----------------------------------------------------------------------
-    // Hex & little-endian helpers
+    // Hex helpers
     // -----------------------------------------------------------------------
 
     /** Encodes {@code src[srcOff .. srcOff + len)} as lowercase ASCII hex into {@code dst}. */
@@ -853,20 +887,6 @@ public final class NativeShaderBridge {
             return 10 + (c - 'A');
         }
         return -1;
-    }
-
-    private static int getIntLe(byte[] buf, int off) {
-        return (buf[off] & 0xFF)
-                | ((buf[off + 1] & 0xFF) << 8)
-                | ((buf[off + 2] & 0xFF) << 16)
-                | ((buf[off + 3] & 0xFF) << 24);
-    }
-
-    private static void putIntLe(byte[] buf, int off, int value) {
-        buf[off] = (byte) (value & 0xFF);
-        buf[off + 1] = (byte) ((value >>> 8) & 0xFF);
-        buf[off + 2] = (byte) ((value >>> 16) & 0xFF);
-        buf[off + 3] = (byte) ((value >>> 24) & 0xFF);
     }
 
     private static void logWarn(HostDiagRing diag, String code, String message) {

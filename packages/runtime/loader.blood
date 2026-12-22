@@ -3470,12 +3470,14 @@ priv fn svc_dispatch_world_write(
         if in_bytes.len() != 44u64 { return abi_vtable.SVC_ERR_BAD_ARG }
         let dim: i32 = wire.get_i32_le(in_bytes, 0u64)
         let .Some(pos) = svc_take_vec3d(in_bytes, 4u64) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 8u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
         let key_bits: u64 = wire.get_u64_le(in_bytes, 28u64)
         let amount: i64 = wire.get_i64_le(in_bytes, 36u64)
         let stack: resource.ResourceStack = resource.ResourceStack {
             key: resource.ResourceKey { bits: key_bits },
             amount: amount,
         }
+        // Returns `ai.ENTITY_NULL` (`0`) without recording a drop if the host command ring rejects it.
         let eid: ai.EntityId = provide { RuntimeWorld(bh) } { marrow.World.item_drop(dim, pos, stack) }
         svc_reply_u64(out_ptr, out_cap, eid.bits)
     } else if op == marrow.OP_WW_STORAGE_TRANSFER {
@@ -3839,12 +3841,16 @@ priv fn svc_dispatch_data(
         let out_avail: u64 = out_cap.to_u64() - 12u64
         let req_max: u64 = if max_u32.to_u64() < hard_payload { max_u32.to_u64() } else { hard_payload }
         let cap: u64 = if req_max < out_avail { req_max } else { out_avail }
+        // Sections larger than `hard_payload` (`BMOD_MAX_CLOT_SECTION_RESP_BYTES - 12`, 32 MiB)
+        // cannot fit in a single vtable reply. Return the exact `total` with `copy_n = 0` (12 B
+        // header only) instead of emitting a truncated prefix.
         if cap <= 256u64 {
             let stack_buf: [u8; 268] = [0u8; 268]
             let b: HostBridge = std.hot.box_take<HostBridge>(bh)
             let total: i64 = rtw_read_clot_section(b, section_id, mut stack_buf[12u64..(12u64 + cap)])
             std.hot.box_put<HostBridge>(bh, move b)
-            let want: u64 = if total <= 0i64 {
+            let oversized: bool = total > 0i64 && total.to_u64() > hard_payload
+            let want: u64 = if total <= 0i64 || oversized {
                 0u64
             } else {
                 let tu: u64 = total.to_u64()
@@ -3862,7 +3868,8 @@ priv fn svc_dispatch_data(
         let b: HostBridge = std.hot.box_take<HostBridge>(bh)
         let total: i64 = rtw_read_clot_section(b, section_id, mut tmp.view_of_mut())
         std.hot.box_put<HostBridge>(bh, move b)
-        let want: u64 = if total <= 0i64 {
+        let oversized: bool = total > 0i64 && total.to_u64() > hard_payload
+        let want: u64 = if total <= 0i64 || oversized {
             0u64
         } else {
             let tu: u64 = total.to_u64()
