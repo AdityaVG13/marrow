@@ -1,0 +1,426 @@
+namespace combat
+
+/// Tool kind bitmask: no tool (bare hand).
+pub const TOOL_NONE: u32 = 0u32
+
+/// Tool kind bitmask: pickaxe.
+pub const TOOL_PICKAXE: u32 = 1u32 << 0u32
+
+/// Tool kind bitmask: axe.
+pub const TOOL_AXE: u32 = 1u32 << 1u32
+
+/// Tool kind bitmask: shovel.
+pub const TOOL_SHOVEL: u32 = 1u32 << 2u32
+
+/// Tool kind bitmask: hoe.
+pub const TOOL_HOE: u32 = 1u32 << 3u32
+
+/// Tool kind bitmask: sword.
+pub const TOOL_SWORD: u32 = 1u32 << 4u32
+
+/// Tool kind bitmask: shears.
+pub const TOOL_SHEARS: u32 = 1u32 << 5u32
+
+/// Canonical vanilla harvest tier: wood.
+pub const TIER_WOOD: u8 = 0u8
+
+/// Canonical vanilla harvest tier: gold (same tier as wood).
+pub const TIER_GOLD: u8 = 0u8
+
+/// Canonical vanilla harvest tier: stone.
+pub const TIER_STONE: u8 = 1u8
+
+/// Canonical vanilla harvest tier: iron.
+pub const TIER_IRON: u8 = 2u8
+
+/// Canonical vanilla harvest tier: diamond.
+pub const TIER_DIAMOND: u8 = 3u8
+
+/// Canonical vanilla harvest tier: netherite.
+pub const TIER_NETHERITE: u8 = 4u8
+
+priv const EXACT_ROLL_LIMIT: u32 = 4096u32
+
+/// Output of `mitigate_damage` after armor, resistance, EPF, and energy shield mitigation.
+@derive(Copy)
+pub struct MitigationResult {
+    /// Final damage delivered to entity health (strictly finite and `>= 0.0`).
+    pub final_hp_dmg: f32
+    /// Energy consumed by the energy shield (always `<= shield_energy_fe`).
+    pub energy_consumed_fe: u64
+    /// Durability damage dealt to each worn armor piece (`0` when bypassed or unarmored).
+    pub armor_dmg: u32
+}
+
+/// Returns `true` when a tool with `tool_kind_mask` and `tool_tier` can harvest a block
+/// requiring `block_tool_mask` and `block_min_tier`.
+///
+/// When `requires_tool` is `false`, any tool (including bare hand) can harvest the block.
+pub fn can_harvest(
+    tool_kind_mask: u32,
+    tool_tier: u8,
+    block_tool_mask: u32,
+    block_min_tier: u8,
+    requires_tool: bool,
+) -> bool {
+    if !requires_tool {
+        return true
+    }
+    (tool_kind_mask & block_tool_mask) != 0u32 && tool_tier >= block_min_tier
+}
+
+priv fn compute_mining_speed(
+    base_speed: f32,
+    eff_lvl: u32,
+    haste_lvl: u32,
+    fatigue_lvl: u32,
+    in_water: bool,
+    aqua_affinity: bool,
+    on_ground: bool,
+) -> f64 {
+    if !std.f32.is_finite(base_speed) || base_speed <= 0.0f32 {
+        return 0.0f64
+    }
+    let speed: f64 = base_speed.to_f64()
+    if eff_lvl > 0u32 && speed > 1.0f64 {
+        let e: f64 = eff_lvl.to_f64()
+        speed = speed + (e * e + 1.0f64)
+    }
+    if haste_lvl > 0u32 {
+        speed = speed * (1.0f64 + 0.2f64 * haste_lvl.to_f64())
+    }
+    if fatigue_lvl == 1u32 {
+        speed = speed * 0.3f64
+    } else if fatigue_lvl == 2u32 {
+        speed = speed * 0.09f64
+    } else if fatigue_lvl == 3u32 {
+        speed = speed * 0.0027f64
+    } else if fatigue_lvl >= 4u32 {
+        speed = speed * 0.00081f64
+    }
+    if in_water && !aqua_affinity {
+        speed = speed / 5.0f64
+    }
+    if !on_ground {
+        speed = speed / 5.0f64
+    }
+    speed
+}
+
+/// Computes vanilla Minecraft block-breaking progress per tick (`[0.0, +inf)` finite `f32`).
+///
+/// - Returns `0.0` for unbreakable (`hardness < 0`) or non-finite `hardness`.
+/// - Returns `1.0` for instant-break (`hardness == 0`) blocks.
+/// - `eff_lvl`, `haste_lvl`, and `fatigue_lvl` are 1-based (`0` = absent, `1` = I, `2` = II).
+/// - Efficiency adds `eff_lvl^2 + 1` only when `base_speed > 1.0`.
+/// - Divisor is `30` when `can_harvest_ok` is `true`, and `100` otherwise.
+pub fn mining_progress_per_tick(
+    hardness: f32,
+    base_speed: f32,
+    eff_lvl: u32,
+    haste_lvl: u32,
+    fatigue_lvl: u32,
+    can_harvest_ok: bool,
+    in_water: bool,
+    aqua_affinity: bool,
+    on_ground: bool,
+) -> f32 {
+    if !std.f32.is_finite(hardness) || hardness < 0.0f32 {
+        return 0.0f32
+    }
+    if hardness == 0.0f32 {
+        return 1.0f32
+    }
+    let speed: f64 = compute_mining_speed(
+        base_speed,
+        eff_lvl,
+        haste_lvl,
+        fatigue_lvl,
+        in_water,
+        aqua_affinity,
+        on_ground,
+    )
+    if speed <= 0.0f64 {
+        return 0.0f32
+    }
+    let divisor: f64 = if can_harvest_ok { 30.0f64 } else { 100.0f64 }
+    let progress: f64 = speed / hardness.to_f64() / divisor
+    clamp_nonneg_f32(progress)
+}
+
+/// Computes the exact number of ticks required to break a block.
+///
+/// Returns `-1` for unbreakable (`hardness < 0`), non-finite, or zero-speed breaks,
+/// and `1` for instant-break (`hardness == 0` or `progress >= 1.0`) blocks.
+pub fn break_ticks(
+    hardness: f32,
+    base_speed: f32,
+    eff_lvl: u32,
+    haste_lvl: u32,
+    fatigue_lvl: u32,
+    can_harvest_ok: bool,
+    in_water: bool,
+    aqua_affinity: bool,
+    on_ground: bool,
+) -> i32 {
+    if !std.f32.is_finite(hardness) || hardness < 0.0f32 {
+        return -1i32
+    }
+    if hardness == 0.0f32 {
+        return 1i32
+    }
+    let speed: f64 = compute_mining_speed(
+        base_speed,
+        eff_lvl,
+        haste_lvl,
+        fatigue_lvl,
+        in_water,
+        aqua_affinity,
+        on_ground,
+    )
+    if !std.f64.is_finite(speed) || speed <= 0.0f64 {
+        return -1i32
+    }
+    let divisor: f64 = if can_harvest_ok { 30.0f64 } else { 100.0f64 }
+    let total: f64 = (hardness.to_f64() * divisor) / speed
+    if !std.f64.is_finite(total) || total >= 2147483647.0f64 {
+        return 2147483647i32
+    }
+    if total <= 1.0f64 {
+        return 1i32
+    }
+    let ticks: i32 = std.f64.ceil(total).to_i32()
+    if ticks < 1i32 { 1i32 } else { ticks }
+}
+
+/// Returns the Java Edition 1.9+ Sharpness bonus damage (`0.5 * lvl + 0.5`, or `0.0` at `0`).
+pub fn sharpness_bonus(lvl: u32) -> f32 {
+    if lvl == 0u32 {
+        return 0.0f32
+    }
+    clamp_nonneg_f32(0.5f64 * lvl.to_f64() + 0.5f64)
+}
+
+/// Computes vanilla Minecraft 1.9+ melee attack damage (strictly finite and `>= 0.0`).
+///
+/// - `strength_lvl` (`+3.0` per level) and `weakness_lvl` (`-4.0` per level) are 1-based (`0` = absent).
+/// - Base damage scales by `0.2 + 0.8 * c^2` where `c = clamp01(cooldown01)`.
+/// - `ench_bonus` scales linearly by `c` and is NOT multiplied by the `1.5x` critical hit factor.
+/// - Critical hits apply `1.5x` when `is_crit && !is_sprint && c > 0.9` (sprinting suppresses crits).
+pub fn attack_damage(
+    base_dmg: f32,
+    cooldown01: f32,
+    is_crit: bool,
+    ench_bonus: f32,
+    strength_lvl: u32,
+    weakness_lvl: u32,
+    is_sprint: bool,
+) -> f32 {
+    let base: f64 = if !std.f32.is_finite(base_dmg) { 0.0f64 } else { base_dmg.to_f64() }
+    let c: f64 = math.clamp01(cooldown01).to_f64()
+    let ench: f64 = if !std.f32.is_finite(ench_bonus) || ench_bonus <= 0.0f32 {
+        0.0f64
+    } else {
+        ench_bonus.to_f64()
+    }
+    let dmg: f64 = base + 3.0f64 * strength_lvl.to_f64() - 4.0f64 * weakness_lvl.to_f64()
+    if dmg < 0.0f64 {
+        dmg = 0.0f64
+    }
+    dmg = dmg * (0.2f64 + 0.8f64 * c * c)
+    if is_crit && !is_sprint && c > 0.9f64 {
+        dmg = dmg * 1.5f64
+    }
+    dmg = dmg + ench * c
+    clamp_nonneg_f32(dmg)
+}
+
+/// Computes vanilla sweeping-edge splash damage (`1.0 + main_dmg * lvl / (lvl + 1)`).
+///
+/// Returns `0.0` when `main_dmg` is non-finite or `<= 0.0`.
+pub fn sweep_damage(main_dmg: f32, sweeping_lvl: u32) -> f32 {
+    if !std.f32.is_finite(main_dmg) || main_dmg <= 0.0f32 {
+        return 0.0f32
+    }
+    let lvl: f64 = sweeping_lvl.to_f64()
+    let ratio: f64 = lvl / (lvl + 1.0f64)
+    clamp_nonneg_f32(1.0f64 + main_dmg.to_f64() * ratio)
+}
+
+/// Mitigates `raw_dmg` through armor/toughness, Resistance, EPF, and an energy shield.
+///
+/// - Strictly non-negative and `NaN`/non-finite-safe (`raw_dmg <= 0` or non-finite returns zeros).
+/// - `bypass_invuln` skips all mitigation and returns `raw_dmg` intact.
+/// - `bypass_armor` skips armor reduction and sets `armor_dmg = 0`.
+/// - `bypass_magic` skips Resistance (`resistance_lvl` is 1-based; 20% per level) and EPF (capped at 20).
+/// - The energy shield absorbs up to `clamp01(shield_ratio)` of the post-mitigation damage
+///   at `shield_fe_per_dmg` FE per damage point, capped by `shield_energy_fe`.
+pub fn mitigate_damage(
+    raw_dmg: f32,
+    armor: f32,
+    toughness: f32,
+    epf: u32,
+    resistance_lvl: u32,
+    shield_energy_fe: u64,
+    shield_fe_per_dmg: u64,
+    shield_ratio: f32,
+    bypass_armor: bool,
+    bypass_invuln: bool,
+    bypass_magic: bool,
+) -> MitigationResult {
+    if !std.f32.is_finite(raw_dmg) || raw_dmg <= 0.0f32 {
+        return MitigationResult {
+            final_hp_dmg: 0.0f32,
+            energy_consumed_fe: 0u64,
+            armor_dmg: 0u32,
+        }
+    }
+    if bypass_invuln {
+        return MitigationResult {
+            final_hp_dmg: raw_dmg,
+            energy_consumed_fe: 0u64,
+            armor_dmg: 0u32,
+        }
+    }
+    let dmg: f64 = raw_dmg.to_f64()
+    let armor_v: f64 = if !std.f32.is_finite(armor) || armor <= 0.0f32 {
+        0.0f64
+    } else {
+        math.clamp_f64(armor.to_f64(), 0.0f64, 30.0f64)
+    }
+    let tough_v: f64 = if !std.f32.is_finite(toughness) || toughness <= 0.0f32 {
+        0.0f64
+    } else {
+        math.clamp_f64(toughness.to_f64(), 0.0f64, 20.0f64)
+    }
+    let armor_dmg: u32 = 0u32
+    if !bypass_armor {
+        if armor_v > 0.0f64 {
+            let raw_ad: f64 = std.f64.floor(dmg / 4.0f64)
+            if raw_ad >= 4294967295.0f64 {
+                armor_dmg = 4294967295u32
+            } else if raw_ad < 1.0f64 {
+                armor_dmg = 1u32
+            } else {
+                armor_dmg = raw_ad.to_u32()
+            }
+        }
+        let divisor: f64 = 2.0f64 + tough_v / 4.0f64
+        let eff_armor: f64 = math.clamp_f64(armor_v - dmg / divisor, armor_v * 0.2f64, 20.0f64)
+        dmg = dmg * (1.0f64 - eff_armor / 25.0f64)
+    }
+    if !bypass_magic && resistance_lvl > 0u32 {
+        let reduction: u32 = if resistance_lvl >= 5u32 { 25u32 } else { resistance_lvl * 5u32 }
+        dmg = dmg * (25u32 - reduction).to_f64() / 25.0f64
+    }
+    if !bypass_magic && epf > 0u32 {
+        let clamped_epf: f64 = if epf >= 20u32 { 20.0f64 } else { epf.to_f64() }
+        dmg = dmg * (1.0f64 - clamped_epf / 25.0f64)
+    }
+    if dmg < 0.0f64 {
+        dmg = 0.0f64
+    }
+    let ratio: f64 = math.clamp01(shield_ratio).to_f64()
+    let energy_consumed: u64 = 0u64
+    if ratio > 0.0f64 && dmg > 0.0f64 && shield_energy_fe > 0u64 {
+        let desired_absorb: f64 = dmg * ratio
+        let absorbed: f64 = 0.0f64
+        if shield_fe_per_dmg == 0u64 {
+            absorbed = desired_absorb
+        } else {
+            let cost_per: f64 = shield_fe_per_dmg.to_f64()
+            let pool_f: f64 = shield_energy_fe.to_f64()
+            let max_absorb: f64 = pool_f / cost_per
+            if max_absorb >= desired_absorb {
+                absorbed = desired_absorb
+                let needed_fe: f64 = std.f64.ceil(absorbed * cost_per)
+                if !std.f64.is_finite(needed_fe) || needed_fe >= pool_f {
+                    energy_consumed = shield_energy_fe
+                } else if needed_fe <= 0.0f64 {
+                    energy_consumed = 0u64
+                } else {
+                    let c: u64 = needed_fe.to_u64()
+                    energy_consumed = if c > shield_energy_fe { shield_energy_fe } else { c }
+                }
+            } else {
+                absorbed = max_absorb
+                energy_consumed = shield_energy_fe
+            }
+        }
+        dmg = dmg - absorbed
+        if dmg < 0.0f64 {
+            dmg = 0.0f64
+        }
+    }
+    let out_f: f32 = clamp_nonneg_f32(dmg)
+    let clamped_out: f32 = if out_f > raw_dmg { raw_dmg } else { out_f }
+    MitigationResult {
+        final_hp_dmg: clamped_out,
+        energy_consumed_fe: energy_consumed,
+        armor_dmg: armor_dmg,
+    }
+}
+
+/// Computes durability points consumed after applying vanilla Unbreaking.
+///
+/// - For tools (`!is_armor`), each point is taken with probability `1 / (unbreaking_lvl + 1)`.
+/// - For armor (`is_armor`), each point is taken with probability `0.6 + 0.4 / (unbreaking_lvl + 1)`.
+/// - Deterministic for a given `rng_u64` seed (mixed with SplitMix64).
+/// - Uses exact per-point trials for `raw_cost <= 4096` and unbiased randomized rounding above that.
+pub fn durability_cost(raw_cost: u32, unbreaking_lvl: u32, is_armor: bool, rng_u64: u64) -> u32 {
+    if raw_cost == 0u32 || unbreaking_lvl == 0u32 {
+        return raw_cost
+    }
+    let denom: u64 = unbreaking_lvl.to_u64() + 1u64
+    let state: u64 = rng_u64
+    if raw_cost <= EXACT_ROLL_LIMIT {
+        let taken: u32 = 0u32
+        let i: u32 = 0u32
+        while i < raw_cost {
+            let (s1, r1) = splitmix64_next(state)
+            state = s1
+            if is_armor {
+                if (r1 % 5u64) < 3u64 {
+                    taken = taken + 1u32
+                } else {
+                    let (s2, r2) = splitmix64_next(state)
+                    state = s2
+                    if (r2 % denom) == 0u64 {
+                        taken = taken + 1u32
+                    }
+                }
+            } else if (r1 % denom) == 0u64 {
+                taken = taken + 1u32
+            }
+            i = i + 1u32
+        }
+        return taken
+    }
+    let keep_prob: f64 = if is_armor {
+        0.6f64 + 0.4f64 / denom.to_f64()
+    } else {
+        1.0f64 / denom.to_f64()
+    }
+    let (_s, r) = splitmix64_next(state)
+    let u: f64 = (r >> 11u64).to_f64() * (1.0f64 / 9007199254740992.0f64)
+    let expected: f64 = raw_cost.to_f64() * keep_prob + u
+    let whole: u64 = std.f64.floor(expected).to_u64()
+    let cap: u64 = raw_cost.to_u64()
+    if whole >= cap { raw_cost } else { whole.to_u32() }
+}
+
+/// Computes `(repaired, remaining_xp)` for Mending at 2 durability per XP point.
+///
+/// Consumed XP is rounded up (`(repaired + 1) / 2`) so partial repairs strictly conserve XP.
+pub fn mending_repair(xp_orbs: u32, current_damage: u32) -> (u32, u32) {
+    if xp_orbs == 0u32 || current_damage == 0u32 {
+        return (0u32, xp_orbs)
+    }
+    let xp: u64 = xp_orbs.to_u64()
+    let dmg: u64 = current_damage.to_u64()
+    let max_repair: u64 = xp * 2u64
+    let repaired: u64 = if max_repair < dmg { max_repair } else { dmg }
+    let used_xp: u64 = (repaired + 1u64) / 2u64
+    let rem_xp: u64 = if used_xp >= xp { 0u64 } else { xp - used_xp }
+    (repaired.to_u32(), rem_xp.to_u32())
+}

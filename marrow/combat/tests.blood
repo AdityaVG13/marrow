@@ -1,0 +1,693 @@
+namespace combat
+
+priv fn approx_f32(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.is_finite(a) && std.f32.is_finite(b) && std.f32.abs(a - b) <= eps
+}
+
+priv fn approx_f64(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.is_finite(a) && std.f64.is_finite(b) && std.f64.abs(a - b) <= eps
+}
+
+@derive(Copy)
+priv struct TestRng {
+    pub state: u64
+}
+
+priv fn trng_new(seed: u64) -> TestRng {
+    TestRng { state: seed }
+}
+
+priv fn trng_u64(mut r: TestRng) -> u64 {
+    let (next, val) = splitmix64_next(r.state)
+    r.state = next
+    val
+}
+
+priv fn trng_u32(mut r: TestRng, bound: u32) -> u32 {
+    if bound == 0u32 {
+        return 0u32
+    }
+    (trng_u64(mut r) % bound.to_u64()).to_u32()
+}
+
+priv fn trng_f32(mut r: TestRng, lo: f32, hi: f32) -> f32 {
+    let u: f32 = (trng_u64(mut r) & 0x00FF_FFFFu64).to_f32() / 16777215.0f32
+    lo + (hi - lo) * u
+}
+
+priv fn make_part(
+    id: u32,
+    dur: u32,
+    spd: f32,
+    atk: f32,
+    tier: u8,
+    hd: f32,
+    hs: f32,
+    ha: f32,
+    ht: u32,
+    nt: u32,
+    ed: i32,
+    et: u32,
+) -> MaterialPart {
+    MaterialPart {
+        id: id,
+        durability: dur,
+        mining_speed: spd,
+        attack_dmg: atk,
+        harvest_tier: tier,
+        handle_dur_mul: hd,
+        handle_spd_mul: hs,
+        handle_atk_mul: ha,
+        head_trait: ht,
+        handle_trait: nt,
+        extra_dur: ed,
+        extra_trait: et,
+    }
+}
+
+test "vanilla mining and can_harvest parity" {
+    assert COMBAT_VERSION == 1u32
+
+    // Harvest gates.
+    assert can_harvest(TOOL_NONE, TIER_WOOD, TOOL_SHOVEL, TIER_WOOD, false)
+    assert !can_harvest(TOOL_NONE, TIER_WOOD, TOOL_PICKAXE, TIER_WOOD, true)
+    assert can_harvest(TOOL_PICKAXE, TIER_WOOD, TOOL_PICKAXE, TIER_WOOD, true)
+    assert !can_harvest(TOOL_PICKAXE, TIER_WOOD, TOOL_PICKAXE, TIER_STONE, true)
+    assert can_harvest(TOOL_PICKAXE, TIER_STONE, TOOL_PICKAXE, TIER_STONE, true)
+    assert !can_harvest(TOOL_PICKAXE, TIER_IRON, TOOL_PICKAXE, TIER_DIAMOND, true)
+    assert can_harvest(TOOL_PICKAXE, TIER_DIAMOND, TOOL_PICKAXE, TIER_DIAMOND, true)
+    assert can_harvest(TOOL_PICKAXE, TIER_NETHERITE, TOOL_PICKAXE, TIER_DIAMOND, true)
+    assert !can_harvest(TOOL_AXE, TIER_NETHERITE, TOOL_PICKAXE, TIER_WOOD, true)
+
+    // Bedrock (hardness < 0) and instant break (hardness == 0).
+    assert mining_progress_per_tick(-1.0f32, 8.0f32, 5u32, 2u32, 0u32, true, false, false, true) == 0.0f32
+    assert break_ticks(-1.0f32, 8.0f32, 5u32, 2u32, 0u32, true, false, false, true) == -1i32
+    assert mining_progress_per_tick(0.0f32, 1.0f32, 0u32, 0u32, 0u32, false, true, false, false) == 1.0f32
+    assert break_ticks(0.0f32, 1.0f32, 0u32, 0u32, 0u32, false, true, false, false) == 1i32
+
+    // Diamond pickaxe (speed 8.0) vs obsidian (hardness 50.0).
+    let obs_p: f32 = mining_progress_per_tick(50.0f32, 8.0f32, 0u32, 0u32, 0u32, true, false, false, true)
+    assert approx_f32(obs_p, 8.0f32 / 1500.0f32, 1.0e-7f32)
+    assert break_ticks(50.0f32, 8.0f32, 0u32, 0u32, 0u32, true, false, false, true) == 188i32
+
+    // Diamond pickaxe + Eff V (+26 -> 34) + Haste II (*1.4 -> 47.6) vs obsidian.
+    let obs_fast_p: f32 = mining_progress_per_tick(50.0f32, 8.0f32, 5u32, 2u32, 0u32, true, false, false, true)
+    assert approx_f32(obs_fast_p, 47.6f32 / 1500.0f32, 1.0e-6f32)
+    assert break_ticks(50.0f32, 8.0f32, 5u32, 2u32, 0u32, true, false, false, true) == 32i32
+
+    // Diamond pickaxe vs stone (hardness 1.5): bare = 6 ticks, Eff V + Haste I = 2, Eff V + Haste II = instant (1).
+    assert break_ticks(1.5f32, 8.0f32, 0u32, 0u32, 0u32, true, false, false, true) == 6i32
+    assert break_ticks(1.5f32, 8.0f32, 5u32, 1u32, 0u32, true, false, false, true) == 2i32
+    let st_inst: f32 = mining_progress_per_tick(1.5f32, 8.0f32, 5u32, 2u32, 0u32, true, false, false, true)
+    assert approx_f32(st_inst, 47.6f32 / 45.0f32, 1.0e-5f32)
+    assert break_ticks(1.5f32, 8.0f32, 5u32, 2u32, 0u32, true, false, false, true) == 1i32
+
+    // Exact division check: speed 15 vs stone (1.5 * 30 = 45) = 3 ticks exactly.
+    assert break_ticks(1.5f32, 15.0f32, 0u32, 0u32, 0u32, true, false, false, true) == 3i32
+
+    // Efficiency must not apply when base_speed <= 1.0; wrong tool uses divisor 100.
+    let hand_stone: f32 = mining_progress_per_tick(1.5f32, 1.0f32, 5u32, 0u32, 0u32, false, false, false, true)
+    assert approx_f32(hand_stone, 1.0f32 / 150.0f32, 1.0e-7f32)
+    assert break_ticks(1.5f32, 1.0f32, 5u32, 0u32, 0u32, false, false, false, true) == 150i32
+
+    // Water (without/with Aqua Affinity) and airborne penalties (each 1/5).
+    let base_p: f32 = mining_progress_per_tick(1.5f32, 8.0f32, 0u32, 0u32, 0u32, true, false, false, true)
+    let water_p: f32 = mining_progress_per_tick(1.5f32, 8.0f32, 0u32, 0u32, 0u32, true, true, false, true)
+    let aqua_p: f32 = mining_progress_per_tick(1.5f32, 8.0f32, 0u32, 0u32, 0u32, true, true, true, true)
+    let air_water_p: f32 = mining_progress_per_tick(1.5f32, 8.0f32, 0u32, 0u32, 0u32, true, true, false, false)
+    assert approx_f32(water_p, base_p * 0.2f32, 1.0e-6f32)
+    assert approx_f32(aqua_p, base_p, 1.0e-6f32)
+    assert approx_f32(air_water_p, base_p * 0.04f32, 1.0e-6f32)
+
+    // Mining Fatigue I..IV multipliers.
+    assert approx_f32(mining_progress_per_tick(1.5f32, 8.0f32, 0u32, 0u32, 1u32, true, false, false, true), base_p * 0.3f32, 1.0e-6f32)
+    assert approx_f32(mining_progress_per_tick(1.5f32, 8.0f32, 0u32, 0u32, 2u32, true, false, false, true), base_p * 0.09f32, 1.0e-6f32)
+    assert approx_f32(mining_progress_per_tick(1.5f32, 8.0f32, 0u32, 0u32, 3u32, true, false, false, true), base_p * 0.0027f32, 1.0e-7f32)
+    assert approx_f32(mining_progress_per_tick(1.5f32, 8.0f32, 0u32, 0u32, 4u32, true, false, false, true), base_p * 0.00081f32, 1.0e-7f32)
+    assert approx_f32(mining_progress_per_tick(1.5f32, 8.0f32, 0u32, 0u32, 9u32, true, false, false, true), base_p * 0.00081f32, 1.0e-7f32)
+}
+
+test "vanilla attack_damage and sweep_damage parity" {
+    assert sharpness_bonus(0u32) == 0.0f32
+    assert approx_f32(sharpness_bonus(1u32), 1.0f32, 1.0e-6f32)
+    assert approx_f32(sharpness_bonus(5u32), 3.0f32, 1.0e-6f32)
+
+    // Diamond sword (7.0) full hit and crit (10.5).
+    assert approx_f32(attack_damage(7.0f32, 1.0f32, false, 0.0f32, 0u32, 0u32, false), 7.0f32, 1.0e-6f32)
+    assert approx_f32(attack_damage(7.0f32, 1.0f32, true, 0.0f32, 0u32, 0u32, false), 10.5f32, 1.0e-6f32)
+
+    // Sprinting suppresses critical hit.
+    assert approx_f32(attack_damage(7.0f32, 1.0f32, true, 0.0f32, 0u32, 0u32, true), 7.0f32, 1.0e-6f32)
+
+    // Sharpness V (+3.0) is added after crit (7 * 1.5 + 3 = 13.5).
+    assert approx_f32(attack_damage(7.0f32, 1.0f32, true, 3.0f32, 0u32, 0u32, false), 13.5f32, 1.0e-6f32)
+
+    // Cooldown curve 0.2 + 0.8 * c^2 at c = 0.5 -> 0.4; crit gated at c > 0.9; ench scales linearly by c.
+    assert approx_f32(attack_damage(7.0f32, 0.5f32, true, 3.0f32, 0u32, 0u32, false), 4.3f32, 1.0e-5f32)
+    assert approx_f32(attack_damage(10.0f32, 0.0f32, false, 5.0f32, 0u32, 0u32, false), 2.0f32, 1.0e-6f32)
+
+    // Strength II (+6) and Weakness I (-4), and Weakness clamping base to 0.
+    assert approx_f32(attack_damage(7.0f32, 1.0f32, false, 0.0f32, 2u32, 1u32, false), 9.0f32, 1.0e-6f32)
+    assert approx_f32(attack_damage(3.0f32, 1.0f32, true, 2.0f32, 0u32, 2u32, false), 2.0f32, 1.0e-6f32)
+
+    // Sweep damage: 1 + main * lvl / (lvl + 1).
+    assert approx_f32(sweep_damage(7.0f32, 0u32), 1.0f32, 1.0e-6f32)
+    assert approx_f32(sweep_damage(7.0f32, 1u32), 4.5f32, 1.0e-6f32)
+    assert approx_f32(sweep_damage(7.0f32, 3u32), 6.25f32, 1.0e-6f32)
+    assert sweep_damage(0.0f32, 3u32) == 0.0f32
+    assert sweep_damage(-5.0f32, 3u32) == 0.0f32
+}
+
+test "vanilla netherite + Prot IV + MekaSuit energy shield mitigation" {
+    // Full netherite (armor 20, toughness 12) + 4x Prot IV (EPF 16) vs 20 raw dmg:
+    // After armor: eff = 20 - 20/5 = 16 -> 20 * 0.36 = 7.2
+    // After EPF 16: 7.2 * 0.36 = 2.592
+    let no_shield: MitigationResult = mitigate_damage(
+        20.0f32, 20.0f32, 12.0f32, 16u32, 0u32,
+        0u64, 1000u64, 0.9f32,
+        false, false, false,
+    )
+    assert approx_f32(no_shield.final_hp_dmg, 2.592f32, 1.0e-5f32)
+    assert no_shield.energy_consumed_fe == 0u64
+    assert no_shield.armor_dmg == 5u32
+
+    // With MekaSuit energy shield absorbing 90% (plenty of FE).
+    let full_shield: MitigationResult = mitigate_damage(
+        20.0f32, 20.0f32, 12.0f32, 16u32, 0u32,
+        100000u64, 1000u64, 0.9f32,
+        false, false, false,
+    )
+    assert approx_f32(full_shield.final_hp_dmg, 0.2592f32, 1.0e-5f32)
+    assert full_shield.energy_consumed_fe == 2333u64
+    assert full_shield.armor_dmg == 5u32
+
+    // Partial energy depletion: only 1000 FE available (absorbs 1.0 dmg, drains shield).
+    let partial: MitigationResult = mitigate_damage(
+        20.0f32, 20.0f32, 12.0f32, 16u32, 0u32,
+        1000u64, 1000u64, 0.9f32,
+        false, false, false,
+    )
+    assert approx_f32(partial.final_hp_dmg, 1.592f32, 1.0e-5f32)
+    assert partial.energy_consumed_fe == 1000u64
+
+    // Bypass flags.
+    let by_armor: MitigationResult = mitigate_damage(
+        10.0f32, 20.0f32, 12.0f32, 0u32, 0u32,
+        0u64, 1000u64, 0.0f32,
+        true, false, false,
+    )
+    assert approx_f32(by_armor.final_hp_dmg, 10.0f32, 1.0e-6f32)
+    assert by_armor.armor_dmg == 0u32
+
+    let by_magic: MitigationResult = mitigate_damage(
+        10.0f32, 0.0f32, 0.0f32, 20u32, 4u32,
+        0u64, 1000u64, 0.0f32,
+        false, false, true,
+    )
+    assert approx_f32(by_magic.final_hp_dmg, 10.0f32, 1.0e-6f32)
+    assert by_magic.armor_dmg == 0u32
+
+    let by_invuln: MitigationResult = mitigate_damage(
+        100.0f32, 20.0f32, 12.0f32, 20u32, 5u32,
+        999999u64, 10u64, 1.0f32,
+        false, true, false,
+    )
+    assert approx_f32(by_invuln.final_hp_dmg, 100.0f32, 1.0e-6f32)
+    assert by_invuln.energy_consumed_fe == 0u64
+    assert by_invuln.armor_dmg == 0u32
+
+    // Resistance V gives 100% reduction; EPF caps at 20 (80%).
+    let res5: MitigationResult = mitigate_damage(
+        50.0f32, 0.0f32, 0.0f32, 0u32, 5u32,
+        10000u64, 10u64, 0.9f32,
+        false, false, false,
+    )
+    assert res5.final_hp_dmg == 0.0f32
+    assert res5.energy_consumed_fe == 0u64
+
+    let epf_cap: MitigationResult = mitigate_damage(
+        100.0f32, 0.0f32, 0.0f32, 40u32, 0u32,
+        0u64, 10u64, 0.0f32,
+        false, false, false,
+    )
+    assert approx_f32(epf_cap.final_hp_dmg, 20.0f32, 1.0e-5f32)
+
+    // Small raw damage on worn armor still deals 1 armor durability damage.
+    let small: MitigationResult = mitigate_damage(
+        0.5f32, 2.0f32, 0.0f32, 0u32, 0u32,
+        0u64, 10u64, 0.0f32,
+        false, false, false,
+    )
+    assert small.armor_dmg == 1u32
+
+    // NaN / Inf / negative safety.
+    let nan32: f32 = 0.0f32 / 0.0f32
+    let inf32: f32 = 1.0f32 / 0.0f32
+    let r_nan: MitigationResult = mitigate_damage(nan32, nan32, inf32, 10u32, 1u32, 100u64, 10u64, nan32, false, false, false)
+    assert r_nan.final_hp_dmg == 0.0f32 && r_nan.energy_consumed_fe == 0u64 && r_nan.armor_dmg == 0u32
+    let r_neg: MitigationResult = mitigate_damage(-12.0f32, 10.0f32, 0.0f32, 0u32, 0u32, 100u64, 10u64, 0.5f32, false, false, false)
+    assert r_neg.final_hp_dmg == 0.0f32 && r_neg.energy_consumed_fe == 0u64
+}
+
+test "unbreaking III statistical check over 4000 rolls and mending repair" {
+    assert durability_cost(0u32, 3u32, false, 123u64) == 0u32
+    assert durability_cost(17u32, 0u32, false, 123u64) == 17u32
+    assert durability_cost(17u32, 0u32, true, 123u64) == 17u32
+
+    let rng: TestRng = trng_new(0xD00D_7001u64)
+    let tool_lost: u32 = 0u32
+    let armor_lost: u32 = 0u32
+    for _ in 0..4000u64 {
+        let s1: u64 = trng_u64(mut rng)
+        let s2: u64 = trng_u64(mut rng)
+        tool_lost = tool_lost + durability_cost(1u32, 3u32, false, s1)
+        armor_lost = armor_lost + durability_cost(1u32, 3u32, true, s2)
+    }
+    // Tool Unbreaking III: expected 1000 (25%), std ~ 27.4.
+    assert tool_lost >= 860u32 && tool_lost <= 1140u32
+    // Armor Unbreaking III: expected 2800 (70%), std ~ 29.0.
+    assert armor_lost >= 2650u32 && armor_lost <= 2950u32
+
+    // Single bulk call of 4000 points and huge call (> 4096 fast path).
+    let bulk: u32 = durability_cost(4000u32, 3u32, false, 0x1234_5678u64)
+    assert bulk >= 860u32 && bulk <= 1140u32
+    let huge: u32 = durability_cost(1000000u32, 3u32, false, 0x9999u64)
+    assert huge >= 249999u32 && huge <= 250001u32
+
+    // Mending repair math (2 durability per XP, ceiling XP consumption).
+    let (r0, x0) = mending_repair(0u32, 50u32)
+    assert r0 == 0u32 && x0 == 0u32
+    let (r1, x1) = mending_repair(10u32, 0u32)
+    assert r1 == 0u32 && x1 == 10u32
+    let (r2, x2) = mending_repair(3u32, 10u32)
+    assert r2 == 6u32 && x2 == 0u32
+    let (r3, x3) = mending_repair(10u32, 6u32)
+    assert r3 == 6u32 && x3 == 7u32
+    let (r4, x4) = mending_repair(10u32, 5u32)
+    assert r4 == 5u32 && x4 == 7u32
+    let (r5, x5) = mending_repair(1u32, 1u32)
+    assert r5 == 1u32 && x5 == 0u32
+    let (rm, xm) = mending_repair(4294967295u32, 4294967295u32)
+    assert rm == 4294967295u32 && xm == 2147483647u32
+}
+
+test "EnchantSet packing, mutations, capacity, and conflicts" {
+    let packed: u32 = pack_enchant(ENCH_SHARPNESS, 5u32)
+    assert packed == ((1u32 << 12u32) | 5u32)
+    assert unpack_enchant_id(packed) == ENCH_SHARPNESS
+    assert unpack_enchant_level(packed) == 5u32
+    assert unpack_enchant_level(pack_enchant(ENCH_MENDING, 99999u32)) == ENCH_LEVEL_MASK
+
+    let a: EnchantSet = EnchantSet.new()
+    assert a.count() == 0u32
+    assert !a.has(ENCH_SHARPNESS)
+    assert !a.set_level(ENCH_NONE, 1u32)
+    assert !a.set_level(ENCH_ID_MAX + 1u32, 1u32)
+
+    assert a.set_level(ENCH_UNBREAKING, 3u32)
+    assert a.set_level(ENCH_SHARPNESS, 5u32)
+    assert a.set_level(ENCH_MENDING, 1u32)
+    assert a.count() == 3u32
+    assert a.get_level(ENCH_SHARPNESS) == 5u32
+    assert a.get_level(ENCH_UNBREAKING) == 3u32
+    assert a.has(ENCH_MENDING)
+
+    // Order-independent equality (sorted storage).
+    let b: EnchantSet = EnchantSet.new()
+    assert b.set_level(ENCH_MENDING, 1u32)
+    assert b.set_level(ENCH_SHARPNESS, 5u32)
+    assert b.set_level(ENCH_UNBREAKING, 3u32)
+    assert a == b
+
+    // Update and remove via level 0 / remove().
+    assert a.set_level(ENCH_SHARPNESS, 4u32)
+    assert a.get_level(ENCH_SHARPNESS) == 4u32
+    assert a.set_level(ENCH_UNBREAKING, 0u32)
+    assert a.count() == 2u32 && !a.has(ENCH_UNBREAKING)
+    assert a.remove(ENCH_MENDING)
+    assert !a.remove(ENCH_MENDING)
+    assert a.count() == 1u32
+
+    // Conflicts.
+    let pairs: [(u32, u32); 11] = vanilla_conflict_pairs()
+    let c: EnchantSet = EnchantSet.new()
+    assert c.set_level(ENCH_SMITE, 5u32)
+    assert EnchantSet.conflicts(a, c, pairs)
+    assert EnchantSet.conflicts(c, a, pairs)
+    assert !EnchantSet.conflicts(a, a, pairs)
+    assert a.set_level(ENCH_BANE, 1u32)
+    assert EnchantSet.conflicts(a, a, pairs)
+
+    let bow: EnchantSet = EnchantSet.new()
+    assert bow.set_level(ENCH_POWER, 5u32)
+    assert bow.set_level(ENCH_INFINITY, 1u32)
+    let book: EnchantSet = EnchantSet.new()
+    assert book.set_level(ENCH_MENDING, 1u32)
+    assert EnchantSet.conflicts(bow, book, pairs)
+    let unb: EnchantSet = EnchantSet.new()
+    assert unb.set_level(ENCH_UNBREAKING, 3u32)
+    assert !EnchantSet.conflicts(bow, unb, pairs)
+
+    // Capacity 16 check (using canonical IDs 1..=16).
+    let full: EnchantSet = EnchantSet.new()
+    let id: u32 = 1u32
+    while id <= 16u32 {
+        assert full.set_level(id, 1u32)
+        id = id + 1u32
+    }
+    assert full.count() == 16u32
+    assert !full.set_level(ENCH_FIRE_ASPECT, 2u32)
+    // Updating an existing entry when full still succeeds.
+    assert full.set_level(ENCH_EFFICIENCY, 5u32)
+    assert full.get_level(ENCH_EFFICIENCY) == 5u32
+}
+
+test "EffectMap merge, expire, and curable clearing" {
+    let m: EffectMap = EffectMap.new()
+    assert m.count() == 0u32
+    assert m.get_amp(EFFECT_HASTE) is .None
+    assert amp_to_level(m.get_amp(EFFECT_HASTE)) == 0u32
+
+    // Invalid / zero-duration rejected.
+    assert !m.apply(ActiveEffect { id: EFFECT_NONE, amplifier: 0u8, duration_ticks: 100i32, ambient: false, show_particles: true })
+    assert !m.apply(ActiveEffect { id: EFFECT_HASTE, amplifier: 0u8, duration_ticks: 0i32, ambient: false, show_particles: true })
+
+    // Insert Haste I for 100 ticks.
+    assert m.apply(ActiveEffect { id: EFFECT_HASTE, amplifier: 0u8, duration_ticks: 100i32, ambient: false, show_particles: true })
+    assert m.get_amp(EFFECT_HASTE) == .Some(0u8)
+    assert amp_to_level(m.get_amp(EFFECT_HASTE)) == 1u32
+
+    // Same amp shorter duration ignored; longer extends.
+    assert !m.apply(ActiveEffect { id: EFFECT_HASTE, amplifier: 0u8, duration_ticks: 50i32, ambient: false, show_particles: true })
+    assert m.apply(ActiveEffect { id: EFFECT_HASTE, amplifier: 0u8, duration_ticks: 200i32, ambient: true, show_particles: false })
+    assert m.entries[0u64].duration_ticks == 200i32
+
+    // Higher amp overrides (even with shorter duration).
+    assert m.apply(ActiveEffect { id: EFFECT_HASTE, amplifier: 1u8, duration_ticks: 40i32, ambient: false, show_particles: true })
+    assert m.get_amp(EFFECT_HASTE) == .Some(1u8)
+    assert m.entries[0u64].duration_ticks == 40i32
+
+    // Lower amp ignored.
+    assert !m.apply(ActiveEffect { id: EFFECT_HASTE, amplifier: 0u8, duration_ticks: 999i32, ambient: false, show_particles: true })
+    assert m.get_amp(EFFECT_HASTE) == .Some(1u8)
+
+    // Add uncurable Strength and curable Poison.
+    assert m.apply_uncurable(ActiveEffect { id: EFFECT_STRENGTH, amplifier: 1u8, duration_ticks: 100i32, ambient: false, show_particles: true })
+    assert m.apply(ActiveEffect { id: EFFECT_POISON, amplifier: 0u8, duration_ticks: 10i32, ambient: false, show_particles: true })
+    assert m.count() == 3u32
+
+    // Tick 10 expires Poison (0 <= 0), leaves Haste (30) and Strength (90).
+    assert m.tick_step(0i32) == 0u32
+    assert m.tick_step(-5i32) == 0u32
+    assert m.tick_step(10i32) == 1u32
+    assert m.get_amp(EFFECT_POISON) is .None
+    assert m.get_amp(EFFECT_HASTE) == .Some(1u8)
+    assert m.get_amp(EFFECT_STRENGTH) == .Some(1u8)
+
+    // clear_curable removes Haste but keeps uncurable Strength.
+    assert m.clear_curable() == 1u32
+    assert m.count() == 1u32
+    assert m.get_amp(EFFECT_HASTE) is .None
+    assert m.get_amp(EFFECT_STRENGTH) == .Some(1u8)
+
+    // Remove and overflow-safe expiration.
+    assert m.remove(EFFECT_STRENGTH)
+    assert !m.remove(EFFECT_STRENGTH)
+    assert m.count() == 0u32
+
+    // Fill to capacity 24.
+    let eid: u16 = 1u16
+    while eid <= 24u16 {
+        assert m.apply(ActiveEffect { id: eid, amplifier: 0u8, duration_ticks: eid.to_i32(), ambient: false, show_particles: false })
+        eid = eid + 1u16
+    }
+    assert !m.apply(ActiveEffect { id: 25u16, amplifier: 0u8, duration_ticks: 10i32, ambient: false, show_particles: false })
+    assert m.tick_step(2147483647i32) == 24u32
+    assert m.count() == 0u32
+}
+
+test "AttributeSet 3-stage stack and AttributeMap" {
+    let a: AttributeSet = AttributeSet.new(10.0f64, 0.0f64, 100.0f64)
+    assert approx_f64(a.value(), 10.0f64, 1.0e-12f64)
+
+    // Stage 1: Add (+2, +3 -> 15).
+    // Stage 2: MultiplyBase (+0.2, +0.3 -> 15 * 1.5 = 22.5).
+    // Stage 3: MultiplyTotal (+0.1, +0.5 -> 22.5 * 1.1 * 1.5 = 37.125).
+    assert a.add_modifier(1u32, AttrOp.MultiplyTotal, 0.5f64)
+    assert a.add_modifier(2u32, AttrOp.Add, 2.0f64)
+    assert a.add_modifier(3u32, AttrOp.MultiplyBase, 0.2f64)
+    assert a.add_modifier(4u32, AttrOp.Add, 3.0f64)
+    assert a.add_modifier(5u32, AttrOp.MultiplyTotal, 0.1f64)
+    assert a.add_modifier(6u32, AttrOp.MultiplyBase, 0.3f64)
+    assert a.count() == 6u32
+    assert approx_f64(a.value(), 37.125f64, 1.0e-9f64)
+
+    // Replace existing modifier and clamp to [min, max].
+    assert a.add_modifier(2u32, AttrOp.Add, 200.0f64)
+    assert approx_f64(a.value(), 100.0f64, 1.0e-9f64)
+    assert a.add_modifier(1u32, AttrOp.MultiplyTotal, -2.0f64)
+    assert approx_f64(a.value(), 0.0f64, 1.0e-9f64)
+
+    // Remove and clear.
+    assert a.remove_modifier(1u32)
+    assert !a.remove_modifier(1u32)
+    assert !a.add_modifier(0u32, AttrOp.Add, 1.0f64)
+    assert !a.add_modifier(9u32, AttrOp.Add, 0.0f64 / 0.0f64)
+    a.clear_modifiers()
+    assert a.count() == 0u32
+    a.set_base(25.0f64)
+    assert approx_f64(a.value(), 25.0f64, 1.0e-12f64)
+
+    // AttributeMap integration.
+    let map: AttributeMap = AttributeMap.new()
+    assert map.get_value(ATTR_ATTACK_DAMAGE) is .None
+    assert map.set(ATTR_ATTACK_DAMAGE, move AttributeSet.new(4.0f64, 0.0f64, 2048.0f64))
+    assert map.add_modifier(ATTR_ATTACK_DAMAGE, 10u32, AttrOp.Add, 3.0f64)
+    let got: Option<f64> = map.get_value(ATTR_ATTACK_DAMAGE)
+    match got {
+        .Some(v) => assert approx_f64(v, 7.0f64, 1.0e-12f64),
+        .None => assert false,
+    }
+    assert map.remove_modifier(ATTR_ATTACK_DAMAGE, 10u32)
+    assert map.get_value(ATTR_ATTACK_DAMAGE) == .Some(4.0f64)
+}
+
+test "ModularToolBuilder stat composition, overslime, and reinforce" {
+    let manyullyn: MaterialPart = make_part(
+        1u32, 800u32, 12.0f32, 6.0f32, TIER_NETHERITE,
+        0.9f32, 1.05f32, 1.0f32,
+        101u32, 102u32, 50i32, 103u32,
+    )
+    let wood: MaterialPart = make_part(
+        2u32, 60u32, 2.0f32, 1.0f32, TIER_WOOD,
+        1.1f32, 0.9f32, 1.25f32,
+        201u32, 101u32, 30i32, 203u32,
+    )
+    let stone: MaterialPart = make_part(
+        3u32, 130u32, 4.0f32, 2.5f32, TIER_STONE,
+        0.8f32, 1.0f32, 1.0f32,
+        301u32, 302u32, -20i32, 303u32,
+    )
+
+    // (800 + (-20)) * 1.1 = 858; speed = 12 * 0.9 = 10.8; atk = 6 * 1.25 = 7.5.
+    // Traits: manyullyn head (101), wood handle (101, deduplicated!), stone extra (303).
+    let stats: ModularToolStats = combine_tool(manyullyn, wood, stone)
+    assert stats.durability == 858u32
+    assert approx_f32(stats.mining_speed, 10.8f32, 1.0e-5f32)
+    assert approx_f32(stats.attack_dmg, 7.5f32, 1.0e-5f32)
+    assert stats.harvest_tier == TIER_NETHERITE
+    assert stats.modifier_slots == DEFAULT_MODIFIER_SLOTS
+    assert stats.trait_count == 2u8
+    assert stats.has_trait(101u32)
+    assert stats.has_trait(303u32)
+    assert !stats.has_trait(0u32)
+    assert !stats.has_trait(201u32)
+
+    // Modifier slots, overslime, and reinforce.
+    let s1: ModularToolStats = add_modifier_slots(stats, 2u32)
+    assert s1.modifier_slots == 5u32
+    let s2: ModularToolStats = apply_overslime(s1, 40u32, 100u32)
+    assert s2.overslime == 40u32 && s2.overslime_cap == 100u32
+    let s3: ModularToolStats = apply_overslime(s2, 90u32, 0u32)
+    assert s3.overslime == 100u32 && s3.overslime_cap == 100u32
+    let (s4, overflow) = absorb_overslime_damage(s3, 125u32)
+    assert s4.overslime == 0u32 && overflow == 25u32
+
+    let s5: ModularToolStats = apply_reinforce(s4, 9u32)
+    assert s5.reinforce_lvl == MAX_REINFORCE_LEVEL
+    assert reinforced_durability_cost(500u32, s5.reinforce_lvl, 42u64) == 0u32
+
+    // Builder produces identical result.
+    let built: ModularToolStats = ModularToolBuilder.new(manyullyn, wood, stone)
+        .with_modifier_slots(2u32)
+        .with_overslime(40u32, 100u32)
+        .with_reinforce(3u32)
+        .build()
+    assert built.durability == 858u32
+    assert built.modifier_slots == 5u32
+    assert built.overslime == 40u32 && built.overslime_cap == 100u32
+    assert built.reinforce_lvl == 3u32
+}
+
+test "200-case randomized property test" {
+    let rng: TestRng = trng_new(0x2026_1222_C0BA_7777u64)
+    let nan32: f32 = 0.0f32 / 0.0f32
+    let inf32: f32 = 1.0f32 / 0.0f32
+    let ninf32: f32 = -1.0f32 / 0.0f32
+
+    for case_idx in 0..200u64 {
+        let inject_weird: bool = (case_idx % 17u64) == 0u64
+        let raw_dmg: f32 = if inject_weird {
+            if (case_idx % 51u64) == 0u64 { nan32 } else if (case_idx % 34u64) == 0u64 { inf32 } else { ninf32 }
+        } else {
+            trng_f32(mut rng, -50.0f32, 5000.0f32)
+        }
+        let armor: f32 = if inject_weird { nan32 } else { trng_f32(mut rng, -10.0f32, 100.0f32) }
+        let tough: f32 = if inject_weird { inf32 } else { trng_f32(mut rng, -5.0f32, 60.0f32) }
+        let epf: u32 = trng_u32(mut rng, 40u32)
+        let res: u32 = trng_u32(mut rng, 8u32)
+        let pool: u64 = if (case_idx % 19u64) == 0u64 {
+            18446744073709551615u64
+        } else {
+            trng_u64(mut rng) % 10_000_000u64
+        }
+        let cost_per: u64 = trng_u64(mut rng) % 50_000u64
+        let ratio: f32 = if inject_weird { nan32 } else { trng_f32(mut rng, -0.5f32, 1.5f32) }
+        let by_a: bool = (trng_u32(mut rng, 4u32) == 0u32)
+        let by_i: bool = (trng_u32(mut rng, 8u32) == 0u32)
+        let by_m: bool = (trng_u32(mut rng, 4u32) == 0u32)
+
+        let mr: MitigationResult = mitigate_damage(
+            raw_dmg, armor, tough, epf, res,
+            pool, cost_per, ratio,
+            by_a, by_i, by_m,
+        )
+        assert std.f32.is_finite(mr.final_hp_dmg)
+        assert mr.final_hp_dmg >= 0.0f32
+        assert mr.energy_consumed_fe <= pool
+        if std.f32.is_finite(raw_dmg) && raw_dmg >= 0.0f32 {
+            assert mr.final_hp_dmg <= raw_dmg
+        } else {
+            assert mr.final_hp_dmg == 0.0f32
+        }
+
+        // Mining progress & break_ticks.
+        let hard: f32 = if inject_weird { nan32 } else { trng_f32(mut rng, -5.0f32, 200.0f32) }
+        let spd: f32 = if inject_weird { inf32 } else { trng_f32(mut rng, -2.0f32, 100.0f32) }
+        let eff: u32 = trng_u32(mut rng, 12u32)
+        let haste: u32 = trng_u32(mut rng, 6u32)
+        let fat: u32 = trng_u32(mut rng, 6u32)
+        let ok: bool = (trng_u32(mut rng, 2u32) == 1u32)
+        let water: bool = (trng_u32(mut rng, 2u32) == 1u32)
+        let aqua: bool = (trng_u32(mut rng, 2u32) == 1u32)
+        let ground: bool = (trng_u32(mut rng, 2u32) == 1u32)
+        let prog: f32 = mining_progress_per_tick(hard, spd, eff, haste, fat, ok, water, aqua, ground)
+        let ticks: i32 = break_ticks(hard, spd, eff, haste, fat, ok, water, aqua, ground)
+        assert std.f32.is_finite(prog) && prog >= 0.0f32
+        if !std.f32.is_finite(hard) || hard < 0.0f32 {
+            assert prog == 0.0f32 && ticks == -1i32
+        } else if hard == 0.0f32 {
+            assert prog == 1.0f32 && ticks == 1i32
+        } else if prog == 0.0f32 {
+            assert ticks == -1i32
+        } else {
+            assert ticks >= 1i32
+        }
+
+        // Attack & sweep damage.
+        let base_d: f32 = if inject_weird { nan32 } else { trng_f32(mut rng, -20.0f32, 500.0f32) }
+        let cd: f32 = if inject_weird { nan32 } else { trng_f32(mut rng, -0.5f32, 1.5f32) }
+        let ench_b: f32 = if inject_weird { inf32 } else { trng_f32(mut rng, -5.0f32, 50.0f32) }
+        let str_l: u32 = trng_u32(mut rng, 6u32)
+        let weak_l: u32 = trng_u32(mut rng, 6u32)
+        let crit: bool = (trng_u32(mut rng, 2u32) == 1u32)
+        let sprint: bool = (trng_u32(mut rng, 2u32) == 1u32)
+        let ad: f32 = attack_damage(base_d, cd, crit, ench_b, str_l, weak_l, sprint)
+        let sw: f32 = sweep_damage(ad, trng_u32(mut rng, 5u32))
+        assert std.f32.is_finite(ad) && ad >= 0.0f32
+        assert std.f32.is_finite(sw) && sw >= 0.0f32
+
+        // Durability & Mending conservation.
+        let rc: u32 = if (case_idx % 23u64) == 0u64 {
+            trng_u32(mut rng, 100000u32) + 5000u32
+        } else {
+            trng_u32(mut rng, 200u32)
+        }
+        let ul: u32 = trng_u32(mut rng, 6u32)
+        let dc: u32 = durability_cost(rc, ul, (trng_u32(mut rng, 2u32) == 1u32), trng_u64(mut rng))
+        assert dc <= rc
+
+        let xp: u32 = trng_u32(mut rng, 10000u32)
+        let dmg_cur: u32 = trng_u32(mut rng, 20000u32)
+        let (rep, rem_xp) = mending_repair(xp, dmg_cur)
+        assert rep <= dmg_cur
+        assert rem_xp <= xp
+        assert rep.to_u64() <= (xp - rem_xp).to_u64() * 2u64
+        if rep > 0u32 {
+            assert rem_xp < xp
+        }
+
+        // Modular tool composition finite & non-negative.
+        let p_head: MaterialPart = make_part(
+            1u32, trng_u32(mut rng, 5000u32),
+            if inject_weird { nan32 } else { trng_f32(mut rng, -5.0f32, 30.0f32) },
+            if inject_weird { inf32 } else { trng_f32(mut rng, -5.0f32, 30.0f32) },
+            trng_u32(mut rng, 6u32).to_u8(),
+            1.0f32, 1.0f32, 1.0f32,
+            trng_u32(mut rng, 5u32), 0u32, 0i32, 0u32,
+        )
+        let p_handle: MaterialPart = make_part(
+            2u32, 100u32, 1.0f32, 1.0f32, 0u8,
+            if inject_weird { nan32 } else { trng_f32(mut rng, -2.0f32, 5.0f32) },
+            if inject_weird { inf32 } else { trng_f32(mut rng, -2.0f32, 5.0f32) },
+            if inject_weird { ninf32 } else { trng_f32(mut rng, -2.0f32, 5.0f32) },
+            0u32, trng_u32(mut rng, 5u32), 0i32, 0u32,
+        )
+        let p_bind: MaterialPart = make_part(
+            3u32, 100u32, 1.0f32, 1.0f32, 0u8,
+            1.0f32, 1.0f32, 1.0f32,
+            0u32, 0u32, trng_u32(mut rng, 1000u32).to_i32() - 500i32, trng_u32(mut rng, 5u32),
+        )
+        let ts: ModularToolStats = combine_tool(p_head, p_handle, p_bind)
+        assert std.f32.is_finite(ts.mining_speed) && ts.mining_speed >= 0.0f32
+        assert std.f32.is_finite(ts.attack_dmg) && ts.attack_dmg >= 0.0f32
+        assert ts.trait_count <= 3u8
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_combat_hot_path() -> (f32, u32) {
+    let effects: EffectMap = EffectMap.new()
+    let _a: bool = effects.apply(ActiveEffect {
+        id: EFFECT_HASTE,
+        amplifier: 1u8,
+        duration_ticks: 20i32,
+        ambient: false,
+        show_particles: false,
+    })
+    let _b: bool = effects.apply(ActiveEffect {
+        id: EFFECT_STRENGTH,
+        amplifier: 0u8,
+        duration_ticks: 5i32,
+        ambient: false,
+        show_particles: false,
+    })
+    let acc: f32 = 0.0f32
+    let expired: u32 = 0u32
+    for i in 0..10u64 {
+        let h_lvl: u32 = amp_to_level(effects.get_amp(EFFECT_HASTE))
+        let s_lvl: u32 = amp_to_level(effects.get_amp(EFFECT_STRENGTH))
+        let p: f32 = mining_progress_per_tick(50.0f32, 8.0f32, 5u32, h_lvl, 0u32, true, false, false, true)
+        let d: f32 = attack_damage(7.0f32, 1.0f32, true, 3.0f32, s_lvl, 0u32, false)
+        let m: MitigationResult = mitigate_damage(d, 20.0f32, 12.0f32, 16u32, 1u32, 5000u64, 100u64, 0.9f32, false, false, false)
+        acc = acc + p + m.final_hp_dmg + i.to_f32() * 0.0f32
+        expired = expired + effects.tick_step(1i32)
+    }
+    (acc, expired)
+}
+
+test "hot path formulas and EffectMap.tick_step allocate zero heap memory" {
+    let (acc, expired) = zero_alloc_combat_hot_path()
+    assert std.f32.is_finite(acc) && acc > 0.0f32
+    assert expired == 1u32
+}

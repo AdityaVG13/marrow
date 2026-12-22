@@ -105,7 +105,6 @@ Every Blood package lives in [`workspace.blood`](workspace.blood) under a strict
 | **3** | `marrow/host` | *(Java)* | Thin `-javaagent` and JNI/FFM bridge for `1.7.10`, `1.21.1`, `26.1.2`, and server |
 | **4** | `marrow/mods/*` | `bloodstream`, `vitals`, `optic`, `probe`, `siphon` | Built-in mods: shaders (30 packs), FPS HUD, zoom/freecam, mod inspector, and SoA factory sim |
 
-<sub>The legacy standalone NeoForge `Bloodstream` baseline and shared shader compiler (`bshader_core`) stay intact in [`mod/neoforge/`](mod/neoforge/) and [`compiler/core/`](compiler/core/).</sub>
 
 ## Quick start
 

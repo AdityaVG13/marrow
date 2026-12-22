@@ -1,0 +1,237 @@
+namespace zip
+
+// Deterministic Stored/DEFLATE ZIP archive writer for reproducible `.marrow` packages.
+
+priv struct WriterEntry {
+    pub name: str,
+    pub method: u16,
+    pub crc32: u32,
+    pub uncomp_size: u32,
+    pub comp_data: Vec<u8>,
+}
+
+/// Deterministic ZIP archive builder supporting Stored (`0`) and raw DEFLATE (`8`) files.
+///
+/// Entries are validated on insertion, stamped with a fixed DOS timestamp of `0`, and
+/// emitted in sorted lexicographic UTF-8 path order (both local records and the Central
+/// Directory) so identical input sets always yield bit-identical archives.
+pub struct ZipWriter {
+    priv entries: Vec<WriterEntry>,
+    priv seen: Set<str>,
+    priv body_bytes: u64,
+    priv cd_bytes: u64,
+}
+
+/// Creates an empty deterministic `ZipWriter`.
+pub fn ZipWriter.new() -> ZipWriter {
+    ZipWriter {
+        entries: Vec.new<WriterEntry>(),
+        seen: Set.new<str>(),
+        body_bytes: 0u64,
+        cd_bytes: 0u64,
+    }
+}
+
+/// Stages a single file entry for inclusion in the archive.
+///
+/// Fails with `BadName` if `name` is empty, ends with `/`, or exceeds `65535` bytes;
+/// `UnsafePath` if `is_safe_rel_path(name)` is `false`; `DuplicateEntry` if `name` was
+/// already added; `TooManyEntries` past `65534` entries; or `Zip64Unsupported` if sizes
+/// or offsets would reach `0xFFFFFFFF`. Leaves `w` unchanged on error.
+pub fn ZipWriter.add_file(mut w: ZipWriter, name: str, data: [u8], compress: bool) fails { ZipError } {
+    let name_bytes: [u8] = name
+    let nlen: u64 = name_bytes.len()
+    if nlen == 0u64 || nlen > MAX_NAME_LEN {
+        fail .BadName
+    }
+    if !is_safe_rel_path(name_bytes) {
+        fail .UnsafePath
+    }
+    if name_bytes[nlen - 1u64] == '/' {
+        fail .BadName
+    }
+    if w.seen.contains(name) {
+        fail .DuplicateEntry
+    }
+    if w.entries.len() >= MAX_ZIP32_ENTRIES {
+        fail .TooManyEntries
+    }
+    let ulen: u64 = data.len()
+    if ulen >= ZIP64_SENTINEL_U64 {
+        fail .Zip64Unsupported
+    }
+
+    let crc: u32 = std.hash.crc32(data)
+    let use_deflate: bool = compress && ulen > 0u64
+    let method: u16 = if use_deflate { METHOD_DEFLATE } else { METHOD_STORED }
+    let comp_data: Vec<u8> = if use_deflate {
+        std.compress.deflate.deflate(data)
+    } else {
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ulen)
+        if ulen > 0u64 {
+            buf.push_bytes(data)
+        }
+        buf.into_vec()
+    }
+
+    let clen: u64 = comp_data.len()
+    if clen >= ZIP64_SENTINEL_U64 {
+        fail .Zip64Unsupported
+    }
+    let add_body: u64 = LOCAL_HDR_LEN + nlen + clen
+    let add_cd: u64 = CD_HDR_LEN + nlen
+    if w.body_bytes + add_body >= ZIP64_SENTINEL_U64 || w.cd_bytes + add_cd >= ZIP64_SENTINEL_U64 {
+        fail .Zip64Unsupported
+    }
+
+    let _inserted: bool = w.seen.insert(name.clone())
+    w.body_bytes += add_body
+    w.cd_bytes += add_cd
+    w.entries.push(WriterEntry {
+        name: name.clone(),
+        method: method,
+        crc32: crc,
+        uncomp_size: ulen.to_u32(),
+        comp_data: move comp_data,
+    })
+}
+
+priv fn entry_cmp(entries: [WriterEntry], a: u64, b: u64) -> i32 {
+    bytes_cmp(entries[a].name, entries[b].name)
+}
+
+priv fn sift_down(entries: [WriterEntry], mut order: Vec<u64>, start: u64, end: u64) {
+    let root: u64 = start
+    loop {
+        let left: u64 = root * 2u64 + 1u64
+        if left >= end {
+            return
+        }
+        let swap_idx: u64 = root
+        if entry_cmp(entries, order[swap_idx], order[left]) < 0i32 {
+            swap_idx = left
+        }
+        let right: u64 = left + 1u64
+        if right < end && entry_cmp(entries, order[swap_idx], order[right]) < 0i32 {
+            swap_idx = right
+        }
+        if swap_idx == root {
+            return
+        }
+        let tmp: u64 = order[root]
+        order[root] = order[swap_idx]
+        order[swap_idx] = tmp
+        root = swap_idx
+    }
+}
+
+priv fn sort_order(entries: [WriterEntry], mut order: Vec<u64>) {
+    let n: u64 = order.len()
+    if n < 2u64 {
+        return
+    }
+    let start: u64 = n / 2u64
+    loop {
+        start -= 1u64
+        sift_down(entries, mut order, start, n)
+        if start == 0u64 {
+            break
+        }
+    }
+    let end: u64 = n - 1u64
+    while end > 0u64 {
+        let tmp: u64 = order[end]
+        order[end] = order[0u64]
+        order[0u64] = tmp
+        sift_down(entries, mut order, 0u64, end)
+        end -= 1u64
+    }
+}
+
+/// Finalizes and returns the complete ZIP archive with sorted records, Central Directory,
+/// and End-of-Central-Directory record.
+pub fn ZipWriter.finish(move w: ZipWriter) -> Vec<u8> {
+    let n: u64 = w.entries.len()
+    let order: Vec<u64> = Vec.with_capacity<u64>(n)
+    let i: u64 = 0u64
+    while i < n {
+        order.push(i)
+        i += 1u64
+    }
+    let entries_view: [WriterEntry] = w.entries.view_of()
+    sort_order(entries_view, mut order)
+
+    let total_len: u64 = w.body_bytes + w.cd_bytes + EOCD_MIN_LEN
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total_len)
+    let offsets: Vec<u32> = Vec.with_capacity<u32>(n)
+
+    i = 0u64
+    while i < n {
+        let idx: u64 = order[i]
+        let off: u32 = out.len().to_u32()
+        offsets.push(off)
+        let name_bytes: [u8] = entries_view[idx].name
+        let comp_bytes: [u8] = entries_view[idx].comp_data.view_of()
+        let method: u16 = entries_view[idx].method
+        let ver_needed: u16 = if method == METHOD_DEFLATE { VERSION_NEEDED_DEFLATE } else { VERSION_NEEDED_STORED }
+
+        out.push_u32_le(SIG_LOCAL)
+        out.push_u16_le(ver_needed)
+        out.push_u16_le(FLAG_UTF8)
+        out.push_u16_le(method)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u32_le(entries_view[idx].crc32)
+        out.push_u32_le(comp_bytes.len().to_u32())
+        out.push_u32_le(entries_view[idx].uncomp_size)
+        out.push_u16_le(name_bytes.len().to_u16())
+        out.push_u16_le(0u16)
+        out.push_bytes(name_bytes)
+        if comp_bytes.len() > 0u64 {
+            out.push_bytes(comp_bytes)
+        }
+        i += 1u64
+    }
+
+    let cd_off: u32 = out.len().to_u32()
+    i = 0u64
+    while i < n {
+        let idx: u64 = order[i]
+        let name_bytes: [u8] = entries_view[idx].name
+        let comp_len: u32 = entries_view[idx].comp_data.len().to_u32()
+        let method: u16 = entries_view[idx].method
+        let ver_needed: u16 = if method == METHOD_DEFLATE { VERSION_NEEDED_DEFLATE } else { VERSION_NEEDED_STORED }
+
+        out.push_u32_le(SIG_CD)
+        out.push_u16_le(VERSION_MADE_BY_UNIX)
+        out.push_u16_le(ver_needed)
+        out.push_u16_le(FLAG_UTF8)
+        out.push_u16_le(method)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u32_le(entries_view[idx].crc32)
+        out.push_u32_le(comp_len)
+        out.push_u32_le(entries_view[idx].uncomp_size)
+        out.push_u16_le(name_bytes.len().to_u16())
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u32_le(DEFAULT_FILE_EXT_ATTRS)
+        out.push_u32_le(offsets[i])
+        out.push_bytes(name_bytes)
+        i += 1u64
+    }
+
+    let cd_size: u32 = (out.len() - cd_off.to_u64()).to_u32()
+    let count16: u16 = n.to_u16()
+    out.push_u32_le(SIG_EOCD)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(count16)
+    out.push_u16_le(count16)
+    out.push_u32_le(cd_size)
+    out.push_u32_le(cd_off)
+    out.push_u16_le(0u16)
+    out.into_vec()
+}

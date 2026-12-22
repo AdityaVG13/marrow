@@ -1,0 +1,327 @@
+namespace zip
+
+// EOCD scanner, Central Directory parser, and bounded ZIP entry extractor.
+
+priv fn find_eocd(raw: [u8]) -> u64 fails { ZipError } {
+    let n: u64 = raw.len()
+    if n < EOCD_MIN_LEN {
+        fail .Truncated
+    }
+    let max_back: u64 = EOCD_MAX_COMMENT + EOCD_MIN_LEN
+    let min_pos: u64 = if n > max_back { n - max_back } else { 0u64 }
+    let p: u64 = n - EOCD_MIN_LEN
+    loop {
+        if std.bytes.load_u32_le(raw, p) == SIG_EOCD {
+            let comment_len: u64 = std.bytes.load_u16_le(raw, p + 20u64).to_u64()
+            if p + EOCD_MIN_LEN + comment_len == n {
+                return p
+            }
+        }
+        if p == min_pos {
+            break
+        }
+        p -= 1u64
+    }
+    fail .BadEocd
+}
+
+/// Parses a ZIP archive's End-of-Central-Directory and Central Directory headers.
+///
+/// Scans backwards up to `65557` bytes for `0x06054B50`, rejects multi-disk archives and
+/// ZIP64 sentinels (`0xFFFF` / `0xFFFFFFFF`), checks that `entries.len() <= max_entries`,
+/// verifies that the sum of declared uncompressed sizes does not exceed `max_total_uncomp`,
+/// and records `is_dir` and `is_symlink` on every entry.
+///
+/// Unsafe paths and symlinks are retained in the returned index so inspection tools can
+/// audit them; `read_entry` rejects both before reading any payload bytes.
+pub fn open_zip(raw: [u8], max_entries: u32, max_total_uncomp: u64) -> ZipArchive fails { ZipError } {
+    let eocd: u64 = find_eocd(raw)?
+    let disk_num: u16 = std.bytes.load_u16_le(raw, eocd + 4u64)
+    let cd_disk: u16 = std.bytes.load_u16_le(raw, eocd + 6u64)
+    let disk_entries: u16 = std.bytes.load_u16_le(raw, eocd + 8u64)
+    let total_entries: u16 = std.bytes.load_u16_le(raw, eocd + 10u64)
+    let cd_size32: u32 = std.bytes.load_u32_le(raw, eocd + 12u64)
+    let cd_off32: u32 = std.bytes.load_u32_le(raw, eocd + 16u64)
+
+    if disk_num == ZIP64_SENTINEL_U16
+        || cd_disk == ZIP64_SENTINEL_U16
+        || disk_entries == ZIP64_SENTINEL_U16
+        || total_entries == ZIP64_SENTINEL_U16
+        || cd_size32 == ZIP64_SENTINEL_U32
+        || cd_off32 == ZIP64_SENTINEL_U32
+    {
+        fail .Zip64Unsupported
+    }
+    if eocd >= ZIP64_LOC_LEN && std.bytes.load_u32_le(raw, eocd - ZIP64_LOC_LEN) == SIG_ZIP64_LOC {
+        fail .Zip64Unsupported
+    }
+    if disk_num != 0u16 || cd_disk != 0u16 || disk_entries != total_entries {
+        fail .BadEocd
+    }
+    if total_entries.to_u32() > max_entries {
+        fail .TooManyEntries
+    }
+
+    let cd_size: u64 = cd_size32.to_u64()
+    let cd_off: u64 = cd_off32.to_u64()
+    if cd_off > eocd || cd_size > eocd - cd_off {
+        fail .BadCentralDir
+    }
+    let count: u64 = total_entries.to_u64()
+    if count > cd_size / CD_HDR_LEN {
+        fail .BadCentralDir
+    }
+    let cd_end: u64 = cd_off + cd_size
+
+    let entries: Vec<ZipEntry> = Vec.with_capacity<ZipEntry>(count)
+    let total_comp: u64 = 0u64
+    let total_uncomp: u64 = 0u64
+    let cur: u64 = cd_off
+    let seen: u64 = 0u64
+
+    while seen < count {
+        if cd_end - cur < CD_HDR_LEN {
+            fail .BadCentralDir
+        }
+        if std.bytes.load_u32_le(raw, cur) != SIG_CD {
+            fail .BadCentralDir
+        }
+        let flags: u16 = std.bytes.load_u16_le(raw, cur + 8u64)
+        let method: u16 = std.bytes.load_u16_le(raw, cur + 10u64)
+        let crc: u32 = std.bytes.load_u32_le(raw, cur + 16u64)
+        let comp32: u32 = std.bytes.load_u32_le(raw, cur + 20u64)
+        let uncomp32: u32 = std.bytes.load_u32_le(raw, cur + 24u64)
+        let name_len16: u16 = std.bytes.load_u16_le(raw, cur + 28u64)
+        let extra_len16: u16 = std.bytes.load_u16_le(raw, cur + 30u64)
+        let cmt_len16: u16 = std.bytes.load_u16_le(raw, cur + 32u64)
+        let disk_start: u16 = std.bytes.load_u16_le(raw, cur + 34u64)
+        let ext_attrs: u32 = std.bytes.load_u32_le(raw, cur + 38u64)
+        let local_off32: u32 = std.bytes.load_u32_le(raw, cur + 42u64)
+
+        if comp32 == ZIP64_SENTINEL_U32
+            || uncomp32 == ZIP64_SENTINEL_U32
+            || local_off32 == ZIP64_SENTINEL_U32
+            || disk_start == ZIP64_SENTINEL_U16
+        {
+            fail .Zip64Unsupported
+        }
+        if disk_start != 0u16 {
+            fail .BadCentralDir
+        }
+
+        let name_len: u64 = name_len16.to_u64()
+        let extra_len: u64 = extra_len16.to_u64()
+        let cmt_len: u64 = cmt_len16.to_u64()
+        let rec_len: u64 = CD_HDR_LEN + name_len + extra_len + cmt_len
+        if rec_len > cd_end - cur {
+            fail .BadCentralDir
+        }
+
+        let local_off: u64 = local_off32.to_u64()
+        let comp: u64 = comp32.to_u64()
+        let uncomp: u64 = uncomp32.to_u64()
+        if local_off > cd_off || cd_off - local_off < LOCAL_HDR_LEN {
+            fail .BadCentralDir
+        }
+        if comp > cd_off - local_off - LOCAL_HDR_LEN {
+            fail .BadCentralDir
+        }
+        if uncomp > max_total_uncomp || uncomp > max_total_uncomp - total_uncomp {
+            fail .ZipBomb
+        }
+        total_uncomp += uncomp
+        if comp > U64_MAX - total_comp {
+            fail .ZipBomb
+        }
+        total_comp += comp
+
+        let name_off: u64 = cur + CD_HDR_LEN
+        let is_dir: bool = name_len > 0u64 && raw[name_off + name_len - 1u64] == '/'
+        let is_symlink: bool = ((ext_attrs >> 16u32) & UNIX_MODE_MASK) == UNIX_MODE_SYMLINK
+
+        entries.push(ZipEntry {
+            name_off: name_off,
+            name_len: name_len16.to_u32(),
+            method: method,
+            crc32: crc,
+            comp_size: comp,
+            uncomp_size: uncomp,
+            local_hdr_off: local_off,
+            flags: flags,
+            ext_attrs: ext_attrs,
+            is_dir: is_dir,
+            is_symlink: is_symlink,
+        })
+        cur += rec_len
+        seen += 1u64
+    }
+
+    if cur != cd_end {
+        fail .BadCentralDir
+    }
+
+    ZipArchive {
+        entries: move entries,
+        total_comp: total_comp,
+        total_uncomp: total_uncomp,
+    }
+}
+
+priv fn check_ratio(comp: u64, uncomp: u64, max_ratio: u32) fails { ZipError } {
+    if comp == 0u64 {
+        if uncomp > 0u64 {
+            fail .ZipBomb
+        }
+        return
+    }
+    let ratio: u64 = max_ratio.to_u64()
+    if ratio == 0u64 {
+        if uncomp > 0u64 {
+            fail .ZipBomb
+        }
+        return
+    }
+    if comp <= U64_MAX / ratio && uncomp > comp * ratio {
+        fail .ZipBomb
+    }
+}
+
+priv fn inflate_bounded(payload: [u8], expected_len: u64) -> Vec<u8> fails { ZipError } {
+    let scaled: u64 = if payload.len() > 8_388_608u64 { 67_108_864u64 } else { payload.len() * 8u64 }
+    let min_hint: u64 = if scaled < 256u64 { 256u64 } else { scaled }
+    let hint: u64 = if expected_len < min_hint { expected_len } else { min_hint }
+    let opts: std.compress.deflate.Options = std.compress.deflate.Options {
+        max_out: expected_len,
+        max_blocks: MAX_DEFLATE_BLOCKS,
+        size_hint: hint,
+    }
+    try {
+        std.compress.deflate.inflate(payload, opts)?
+    } catch {
+        e => match e {
+            .OutputTooLarge => fail .ZipBomb,
+            .BlockLimit => fail .ZipBomb,
+            .Truncated => fail .Truncated,
+            _ => fail .BadLocalHeader,
+        },
+    }
+}
+
+/// Validates and extracts the uncompressed bytes of `e` from `raw`.
+///
+/// Enforces `is_safe_rel_path`, rejects Unix symlinks, encrypted entries, and unknown
+/// compression methods, checks `uncomp_size <= max_entry_bytes` and the expansion ratio
+/// `uncomp_size <= comp_size * max_ratio`, verifies the `0x04034B50` Local File Header
+/// matches the Central Directory entry (allowing bit-3 data descriptors), decompresses
+/// Stored (`0`) or raw DEFLATE (`8`) payloads bounded to `uncomp_size`, and verifies both
+/// the exact output length and IEEE CRC-32 checksum.
+pub fn read_entry(raw: [u8], e: ZipEntry, max_entry_bytes: u64, max_ratio: u32) -> Vec<u8> fails { ZipError } {
+    let n: u64 = raw.len()
+    let name_len: u64 = e.name_len.to_u64()
+    if e.name_off > n || name_len > n - e.name_off {
+        fail .BadCentralDir
+    }
+    let name: [u8] = raw[e.name_off..e.name_off + name_len]
+    if !is_safe_rel_path(name) {
+        fail .UnsafePath
+    }
+    if e.is_symlink || ((e.ext_attrs >> 16u32) & UNIX_MODE_MASK) == UNIX_MODE_SYMLINK {
+        fail .SymlinkRejected
+    }
+    if (e.flags & FLAG_ENCRYPTED) != 0u16 {
+        fail .UnsupportedMethod
+    }
+    if e.uncomp_size > max_entry_bytes {
+        fail .ZipBomb
+    }
+    check_ratio(e.comp_size, e.uncomp_size, max_ratio)?
+
+    if e.local_hdr_off > n || n - e.local_hdr_off < LOCAL_HDR_LEN {
+        fail .Truncated
+    }
+    let loff: u64 = e.local_hdr_off
+    if std.bytes.load_u32_le(raw, loff) != SIG_LOCAL {
+        fail .BadLocalHeader
+    }
+    let l_flags: u16 = std.bytes.load_u16_le(raw, loff + 6u64)
+    let l_method: u16 = std.bytes.load_u16_le(raw, loff + 8u64)
+    let l_crc: u32 = std.bytes.load_u32_le(raw, loff + 14u64)
+    let l_comp32: u32 = std.bytes.load_u32_le(raw, loff + 18u64)
+    let l_uncomp32: u32 = std.bytes.load_u32_le(raw, loff + 22u64)
+    let l_name_len: u64 = std.bytes.load_u16_le(raw, loff + 26u64).to_u64()
+    let l_extra_len: u64 = std.bytes.load_u16_le(raw, loff + 28u64).to_u64()
+
+    if (l_flags & FLAG_ENCRYPTED) != 0u16 {
+        fail .UnsupportedMethod
+    }
+    if l_comp32 == ZIP64_SENTINEL_U32 || l_uncomp32 == ZIP64_SENTINEL_U32 {
+        fail .Zip64Unsupported
+    }
+    if l_method != e.method {
+        fail .BadLocalHeader
+    }
+    if (l_flags & FLAG_DATA_DESC) == 0u16 && (e.flags & FLAG_DATA_DESC) == 0u16 {
+        if l_crc != e.crc32 || l_comp32.to_u64() != e.comp_size || l_uncomp32.to_u64() != e.uncomp_size {
+            fail .BadLocalHeader
+        }
+    }
+
+    let hdr_var: u64 = l_name_len + l_extra_len
+    if hdr_var > n - loff - LOCAL_HDR_LEN {
+        fail .Truncated
+    }
+    if l_name_len != name_len {
+        fail .BadLocalHeader
+    }
+    let l_name: [u8] = raw[loff + LOCAL_HDR_LEN..loff + LOCAL_HDR_LEN + l_name_len]
+    if !bytes_eq(name, l_name) {
+        fail .BadLocalHeader
+    }
+
+    let data_off: u64 = loff + LOCAL_HDR_LEN + hdr_var
+    if e.comp_size > n - data_off {
+        fail .Truncated
+    }
+    let payload: [u8] = raw[data_off..data_off + e.comp_size]
+
+    let out: Vec<u8> = if e.method == METHOD_STORED {
+        if e.comp_size != e.uncomp_size {
+            fail .BadLocalHeader
+        }
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(e.comp_size)
+        if e.comp_size > 0u64 {
+            buf.push_bytes(payload)
+        }
+        buf.into_vec()
+    } else if e.method == METHOD_DEFLATE {
+        inflate_bounded(payload, e.uncomp_size)?
+    } else {
+        fail .UnsupportedMethod
+    }
+
+    if out.len() != e.uncomp_size {
+        if out.len() > e.uncomp_size {
+            fail .ZipBomb
+        }
+        fail .Truncated
+    }
+    let actual_crc: u32 = std.hash.crc32(out.view_of())
+    if actual_crc != e.crc32 {
+        fail .BadCrc
+    }
+    out
+}
+
+/// Returns the index of the first entry in `arch` whose raw filename equals `name`.
+pub fn find_entry(raw: [u8], arch: ZipArchive, name: str) -> Option<u64> {
+    let target: [u8] = name
+    let n: u64 = arch.entries.len()
+    let i: u64 = 0u64
+    while i < n {
+        if bytes_eq(entry_name(raw, arch.entries[i]), target) {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}

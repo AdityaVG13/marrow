@@ -1,0 +1,588 @@
+namespace combat
+
+/// Maximum number of concurrent status effects stored in an `EffectMap`.
+pub const EFFECT_CAPACITY: u64 = 24u64
+
+/// Sentinel identifier denoting an empty status-effect slot.
+pub const EFFECT_NONE: u16 = 0u16
+
+/// Canonical vanilla status effect ID: Speed.
+pub const EFFECT_SPEED: u16 = 1u16
+
+/// Canonical vanilla status effect ID: Slowness.
+pub const EFFECT_SLOWNESS: u16 = 2u16
+
+/// Canonical vanilla status effect ID: Haste.
+pub const EFFECT_HASTE: u16 = 3u16
+
+/// Canonical vanilla status effect ID: Mining Fatigue.
+pub const EFFECT_MINING_FATIGUE: u16 = 4u16
+
+/// Canonical vanilla status effect ID: Strength.
+pub const EFFECT_STRENGTH: u16 = 5u16
+
+/// Canonical vanilla status effect ID: Regeneration.
+pub const EFFECT_REGENERATION: u16 = 10u16
+
+/// Canonical vanilla status effect ID: Resistance.
+pub const EFFECT_RESISTANCE: u16 = 11u16
+
+/// Canonical vanilla status effect ID: Fire Resistance.
+pub const EFFECT_FIRE_RESISTANCE: u16 = 12u16
+
+/// Canonical vanilla status effect ID: Weakness.
+pub const EFFECT_WEAKNESS: u16 = 18u16
+
+/// Canonical vanilla status effect ID: Poison.
+pub const EFFECT_POISON: u16 = 19u16
+
+/// Canonical vanilla status effect ID: Wither.
+pub const EFFECT_WITHER: u16 = 20u16
+
+/// Canonical vanilla status effect ID: Absorption.
+pub const EFFECT_ABSORPTION: u16 = 22u16
+
+/// Maximum number of modifiers stored per `AttributeSet`.
+pub const ATTR_MOD_CAPACITY: u64 = 16u64
+
+/// Maximum number of attributes stored in an `AttributeMap`.
+pub const ATTR_MAP_CAPACITY: u64 = 16u64
+
+/// Sentinel identifier denoting an empty attribute slot.
+pub const ATTR_NONE: u16 = 0u16
+
+/// Canonical attribute ID: maximum health.
+pub const ATTR_MAX_HEALTH: u16 = 1u16
+
+/// Canonical attribute ID: attack damage.
+pub const ATTR_ATTACK_DAMAGE: u16 = 2u16
+
+/// Canonical attribute ID: attack speed.
+pub const ATTR_ATTACK_SPEED: u16 = 3u16
+
+/// Canonical attribute ID: armor points.
+pub const ATTR_ARMOR: u16 = 4u16
+
+/// Canonical attribute ID: armor toughness.
+pub const ATTR_ARMOR_TOUGHNESS: u16 = 5u16
+
+/// Canonical attribute ID: movement speed.
+pub const ATTR_MOVEMENT_SPEED: u16 = 6u16
+
+/// Canonical attribute ID: knockback resistance.
+pub const ATTR_KNOCKBACK_RESISTANCE: u16 = 7u16
+
+/// Canonical attribute ID: luck.
+pub const ATTR_LUCK: u16 = 8u16
+
+/// Single active status effect stored inside an `EffectMap`.
+///
+/// An `id` of `0` denotes an empty slot. `amplifier` is zero-based (`0` = level I),
+/// matching Minecraft's `MobEffectInstance`.
+@derive(Copy, Eq)
+pub struct ActiveEffect {
+    /// Status effect identifier (`0` marks an empty slot).
+    pub id: u16
+    /// Zero-based effect amplifier (`0` = level I, `1` = level II).
+    pub amplifier: u8
+    /// Remaining lifetime in ticks (`<= 0` expires on tick).
+    pub duration_ticks: i32
+    /// True when produced by an ambient source such as a beacon.
+    pub ambient: bool
+    /// True when particles should be shown for this effect.
+    pub show_particles: bool
+}
+
+priv fn empty_effect() -> ActiveEffect {
+    ActiveEffect {
+        id: EFFECT_NONE,
+        amplifier: 0u8,
+        duration_ticks: 0i32,
+        ambient: false,
+        show_particles: false,
+    }
+}
+
+/// Converts a zero-based `Option<u8>` amplifier into a 1-based formula level (`0` = absent).
+pub fn amp_to_level(amp: Option<u8>) -> u32 {
+    match amp {
+        .Some(a) => a.to_u32() + 1u32,
+        .None => 0u32,
+    }
+}
+
+/// Fixed-capacity container holding up to 24 active status effects.
+///
+/// Active entries are kept compacted at the front of `entries` (`0..count`).
+/// Bit `i` of `curable_mask` is `1` when slot `i` may be cleared by `clear_curable`.
+@derive(Eq)
+pub struct EffectMap {
+    /// Status effect entries (`id == 0` marks an unused trailing slot).
+    pub entries: [ActiveEffect; 24]
+    /// Bitmask tracking whether each slot `i` is curable (bit `i == 1`).
+    pub curable_mask: u32
+}
+
+/// Constructs an empty `EffectMap`.
+pub fn EffectMap.new() -> EffectMap {
+    EffectMap {
+        entries: [empty_effect(); 24],
+        curable_mask: 0u32,
+    }
+}
+
+priv fn set_curable_bit(mut map: EffectMap, idx: u64, curable: bool) {
+    let bit: u32 = 1u32 << idx.to_u32()
+    if curable {
+        map.curable_mask = map.curable_mask | bit
+    } else {
+        map.curable_mask = map.curable_mask & (0xFFFF_FFFFu32 ^ bit)
+    }
+}
+
+priv fn get_curable_bit(map: EffectMap, idx: u64) -> bool {
+    let bit: u32 = 1u32 << idx.to_u32()
+    (map.curable_mask & bit) != 0u32
+}
+
+priv fn remove_effect_at(mut map: EffectMap, pos: u64) {
+    let k: u64 = pos
+    while k + 1u64 < EFFECT_CAPACITY {
+        map.entries[k] = map.entries[k + 1u64]
+        let next_cur: bool = get_curable_bit(map, k + 1u64)
+        set_curable_bit(mut map, k, next_cur)
+        k = k + 1u64
+    }
+    map.entries[EFFECT_CAPACITY - 1u64] = empty_effect()
+    set_curable_bit(mut map, EFFECT_CAPACITY - 1u64, false)
+}
+
+priv fn apply_internal(mut map: EffectMap, eff: ActiveEffect, curable: bool) -> bool {
+    if eff.id == EFFECT_NONE || eff.duration_ticks <= 0i32 {
+        return false
+    }
+    for i in 0..EFFECT_CAPACITY {
+        let cur: ActiveEffect = map.entries[i]
+        if cur.id == EFFECT_NONE {
+            map.entries[i] = eff
+            set_curable_bit(mut map, i, curable)
+            return true
+        }
+        if cur.id == eff.id {
+            if eff.amplifier > cur.amplifier {
+                map.entries[i] = eff
+                set_curable_bit(mut map, i, curable)
+                return true
+            }
+            if eff.amplifier == cur.amplifier && eff.duration_ticks > cur.duration_ticks {
+                map.entries[i] = ActiveEffect {
+                    id: cur.id,
+                    amplifier: cur.amplifier,
+                    duration_ticks: eff.duration_ticks,
+                    ambient: eff.ambient,
+                    show_particles: eff.show_particles,
+                }
+                let keep_cur: bool = get_curable_bit(map, i) && curable
+                set_curable_bit(mut map, i, keep_cur)
+                return true
+            }
+            return false
+        }
+    }
+    false
+}
+
+/// Applies a curable status effect to `map`.
+///
+/// A strictly higher `amplifier` overrides the existing entry; an equal `amplifier`
+/// extends `duration_ticks` when the incoming duration is longer; a lower `amplifier`
+/// or non-positive duration is ignored. Returns `true` when `map` was modified.
+pub fn EffectMap.apply(mut map: EffectMap, eff: ActiveEffect) -> bool {
+    apply_internal(mut map, eff, true)
+}
+
+/// Applies a non-curable status effect to `map` (retained across `clear_curable`).
+///
+/// Follows the same override/extend rules as `EffectMap.apply`.
+pub fn EffectMap.apply_uncurable(mut map: EffectMap, eff: ActiveEffect) -> bool {
+    apply_internal(mut map, eff, false)
+}
+
+/// Removes the status effect with `id`, returning `true` if it was present.
+pub fn EffectMap.remove(mut map: EffectMap, id: u16) -> bool {
+    if id == EFFECT_NONE {
+        return false
+    }
+    for i in 0..EFFECT_CAPACITY {
+        let cur: ActiveEffect = map.entries[i]
+        if cur.id == EFFECT_NONE {
+            return false
+        }
+        if cur.id == id {
+            remove_effect_at(mut map, i)
+            return true
+        }
+    }
+    false
+}
+
+/// Removes all curable status effects from `map` and returns the count removed.
+pub fn EffectMap.clear_curable(mut map: EffectMap) -> u32 {
+    let removed: u32 = 0u32
+    let i: u64 = 0u64
+    while i < EFFECT_CAPACITY {
+        if map.entries[i].id == EFFECT_NONE {
+            break
+        }
+        if get_curable_bit(map, i) {
+            remove_effect_at(mut map, i)
+            removed = removed + 1u32
+        } else {
+            i = i + 1u64
+        }
+    }
+    removed
+}
+
+/// Returns the zero-based amplifier of effect `id`, or `.None` when absent.
+pub fn EffectMap.get_amp(map: EffectMap, id: u16) -> Option<u8> {
+    if id == EFFECT_NONE {
+        return .None
+    }
+    for i in 0..EFFECT_CAPACITY {
+        let cur: ActiveEffect = map.entries[i]
+        if cur.id == EFFECT_NONE {
+            return .None
+        }
+        if cur.id == id {
+            return .Some(cur.amplifier)
+        }
+    }
+    .None
+}
+
+/// Returns the number of currently active status effects in `map`.
+pub fn EffectMap.count(map: EffectMap) -> u32 {
+    let n: u32 = 0u32
+    for i in 0..EFFECT_CAPACITY {
+        if map.entries[i].id == EFFECT_NONE {
+            return n
+        }
+        n = n + 1u32
+    }
+    n
+}
+
+/// Advances all active effects by `ticks`, removing any whose duration reaches `<= 0`.
+///
+/// Non-positive `ticks` is a no-op. Returns the number of effects that expired.
+pub fn EffectMap.tick_step(mut map: EffectMap, ticks: i32) -> u32 {
+    if ticks <= 0i32 {
+        return 0u32
+    }
+    let expired: u32 = 0u32
+    let step: i64 = ticks.to_i64()
+    let i: u64 = 0u64
+    while i < EFFECT_CAPACITY {
+        let cur: ActiveEffect = map.entries[i]
+        if cur.id == EFFECT_NONE {
+            break
+        }
+        let rem: i64 = cur.duration_ticks.to_i64() - step
+        if rem <= 0i64 {
+            remove_effect_at(mut map, i)
+            expired = expired + 1u32
+        } else {
+            map.entries[i] = ActiveEffect {
+                id: cur.id,
+                amplifier: cur.amplifier,
+                duration_ticks: rem.to_i32(),
+                ambient: cur.ambient,
+                show_particles: cur.show_particles,
+            }
+            i = i + 1u64
+        }
+    }
+    expired
+}
+
+/// Modifier operation stage in Minecraft's 3-stage attribute evaluation stack.
+@derive(Copy, Eq)
+pub enum AttrOp {
+    /// Stage 1: adds `amount` directly to the base value (`ADD_VALUE`).
+    Add,
+    /// Stage 2: adds `stage1 * amount` (`ADD_MULTIPLIED_BASE`).
+    MultiplyBase,
+    /// Stage 3: multiplies the running total by `1.0 + amount` (`ADD_MULTIPLIED_TOTAL`).
+    MultiplyTotal,
+}
+
+/// Single keyed attribute modifier (`id == 0` marks an empty slot).
+@derive(Copy)
+pub struct AttrModifier {
+    /// Unique modifier identifier (`0` denotes an empty slot).
+    pub id: u32
+    /// Stacking operation applied by this modifier.
+    pub op: AttrOp
+    /// Modifier numeric magnitude.
+    pub amount: f64
+}
+
+priv fn empty_attr_mod() -> AttrModifier {
+    AttrModifier {
+        id: 0u32,
+        op: AttrOp.Add,
+        amount: 0.0f64,
+    }
+}
+
+/// Single bounded attribute supporting Minecraft's 3-stage modifier stack.
+///
+/// Evaluated as:
+/// 1. `d0 = base + sum(Add)`
+/// 2. `d1 = d0 + sum(d0 * MultiplyBase)`
+/// 3. `d2 = d1 * prod(1.0 + MultiplyTotal)`
+/// 4. `clamp(d2, min, max)`
+pub struct AttributeSet {
+    /// Base attribute value before modifiers.
+    pub base: f64
+    /// Inclusive lower clamp bound.
+    pub min: f64
+    /// Inclusive upper clamp bound.
+    pub max: f64
+    /// Fixed-capacity array of active modifiers (`id == 0` denotes an empty slot).
+    pub modifiers: [AttrModifier; 16]
+}
+
+/// Constructs an `AttributeSet` with `base` clamped within `[min, max]` on evaluation.
+/// If `min > max`, bounds are swapped.
+pub fn AttributeSet.new(base: f64, min: f64, max: f64) -> AttributeSet {
+    let lo: f64 = if !std.f64.is_finite(min) { 0.0f64 } else { min }
+    let hi: f64 = if !std.f64.is_finite(max) { lo } else { max }
+    let clean_base: f64 = if !std.f64.is_finite(base) { lo } else { base }
+    let rlo: f64 = if lo <= hi { lo } else { hi }
+    let rhi: f64 = if lo <= hi { hi } else { lo }
+    AttributeSet {
+        base: clean_base,
+        min: rlo,
+        max: rhi,
+        modifiers: [empty_attr_mod(); 16],
+    }
+}
+
+/// Updates the base value of `attr` (non-finite values are mapped to `attr.min`).
+pub fn AttributeSet.set_base(mut attr: AttributeSet, base: f64) {
+    attr.base = if !std.f64.is_finite(base) { attr.min } else { base }
+}
+
+/// Inserts or replaces modifier `id` in `attr`.
+///
+/// Returns `false` when `id == 0`, `amount` is non-finite, or all 16 slots are full.
+pub fn AttributeSet.add_modifier(
+    mut attr: AttributeSet,
+    id: u32,
+    op: AttrOp,
+    amount: f64,
+) -> bool {
+    if id == 0u32 || !std.f64.is_finite(amount) {
+        return false
+    }
+    let entry: AttrModifier = AttrModifier { id: id, op: op, amount: amount }
+    for i in 0..ATTR_MOD_CAPACITY {
+        let cur: u32 = attr.modifiers[i].id
+        if cur == id || cur == 0u32 {
+            attr.modifiers[i] = entry
+            return true
+        }
+    }
+    false
+}
+
+/// Removes modifier `id` from `attr`, returning `true` if it was present.
+pub fn AttributeSet.remove_modifier(mut attr: AttributeSet, id: u32) -> bool {
+    if id == 0u32 {
+        return false
+    }
+    let pos: u64 = ATTR_MOD_CAPACITY
+    for i in 0..ATTR_MOD_CAPACITY {
+        let cur: u32 = attr.modifiers[i].id
+        if cur == 0u32 {
+            break
+        }
+        if cur == id {
+            pos = i
+            break
+        }
+    }
+    if pos == ATTR_MOD_CAPACITY {
+        return false
+    }
+    let k: u64 = pos
+    while k + 1u64 < ATTR_MOD_CAPACITY {
+        attr.modifiers[k] = attr.modifiers[k + 1u64]
+        k = k + 1u64
+    }
+    attr.modifiers[ATTR_MOD_CAPACITY - 1u64] = empty_attr_mod()
+    true
+}
+
+/// Removes all modifiers from `attr`.
+pub fn AttributeSet.clear_modifiers(mut attr: AttributeSet) {
+    for i in 0..ATTR_MOD_CAPACITY {
+        attr.modifiers[i] = empty_attr_mod()
+    }
+}
+
+/// Returns the number of active modifiers in `attr`.
+pub fn AttributeSet.count(attr: AttributeSet) -> u32 {
+    let n: u32 = 0u32
+    for i in 0..ATTR_MOD_CAPACITY {
+        if attr.modifiers[i].id == 0u32 {
+            return n
+        }
+        n = n + 1u32
+    }
+    n
+}
+
+/// Evaluates `attr` through Minecraft's 3-stage modifier stack and clamps to `[min, max]`.
+pub fn AttributeSet.value(attr: AttributeSet) -> f64 {
+    let d0: f64 = if !std.f64.is_finite(attr.base) { attr.min } else { attr.base }
+    for i in 0..ATTR_MOD_CAPACITY {
+        let m: AttrModifier = attr.modifiers[i]
+        if m.id == 0u32 {
+            break
+        }
+        if m.op is AttrOp.Add && std.f64.is_finite(m.amount) {
+            d0 = d0 + m.amount
+        }
+    }
+    let d1: f64 = d0
+    for i in 0..ATTR_MOD_CAPACITY {
+        let m: AttrModifier = attr.modifiers[i]
+        if m.id == 0u32 {
+            break
+        }
+        if m.op is AttrOp.MultiplyBase && std.f64.is_finite(m.amount) {
+            d1 = d1 + d0 * m.amount
+        }
+    }
+    let d2: f64 = d1
+    for i in 0..ATTR_MOD_CAPACITY {
+        let m: AttrModifier = attr.modifiers[i]
+        if m.id == 0u32 {
+            break
+        }
+        if m.op is AttrOp.MultiplyTotal && std.f64.is_finite(m.amount) {
+            d2 = d2 * (1.0f64 + m.amount)
+        }
+    }
+    math.clamp_f64(d2, attr.min, attr.max)
+}
+
+/// Named entry pairing a `u16` attribute identifier with an `AttributeSet`.
+pub struct AttributeSlot {
+    /// Attribute identifier (`0` marks an empty slot).
+    pub id: u16
+    /// Bounded attribute value and modifier stack.
+    pub attr: AttributeSet
+}
+
+priv fn empty_attr_slot() -> AttributeSlot {
+    AttributeSlot {
+        id: ATTR_NONE,
+        attr: AttributeSet.new(0.0f64, 0.0f64, 0.0f64),
+    }
+}
+
+/// Fixed-capacity map of up to 16 keyed `AttributeSet` instances.
+pub struct AttributeMap {
+    /// Keyed attribute slots (`id == 0` marks an unused slot).
+    pub slots: [AttributeSlot; 16]
+}
+
+/// Constructs an empty `AttributeMap`.
+pub fn AttributeMap.new() -> AttributeMap {
+    AttributeMap {
+        slots: [
+            empty_attr_slot(), empty_attr_slot(), empty_attr_slot(), empty_attr_slot(),
+            empty_attr_slot(), empty_attr_slot(), empty_attr_slot(), empty_attr_slot(),
+            empty_attr_slot(), empty_attr_slot(), empty_attr_slot(), empty_attr_slot(),
+            empty_attr_slot(), empty_attr_slot(), empty_attr_slot(), empty_attr_slot(),
+        ],
+    }
+}
+
+/// Inserts or replaces the `AttributeSet` registered under `id`.
+/// Returns `false` when `id == 0` or the map is full.
+pub fn AttributeMap.set(mut map: AttributeMap, id: u16, move attr: AttributeSet) -> bool {
+    if id == ATTR_NONE {
+        return false
+    }
+    for i in 0..ATTR_MAP_CAPACITY {
+        let cur: u16 = map.slots[i].id
+        if cur == id || cur == ATTR_NONE {
+            map.slots[i] = AttributeSlot { id: id, attr: attr }
+            return true
+        }
+    }
+    false
+}
+
+/// Returns the evaluated 3-stage value of attribute `id`, or `.None` when absent.
+pub fn AttributeMap.get_value(map: AttributeMap, id: u16) -> Option<f64> {
+    if id == ATTR_NONE {
+        return .None
+    }
+    for i in 0..ATTR_MAP_CAPACITY {
+        let cur: u16 = map.slots[i].id
+        if cur == ATTR_NONE {
+            return .None
+        }
+        if cur == id {
+            return .Some(map.slots[i].attr.value())
+        }
+    }
+    .None
+}
+
+/// Adds or replaces modifier `mod_id` on attribute `attr_id`.
+/// Returns `false` if `attr_id` is absent or the attribute's modifier stack is full.
+pub fn AttributeMap.add_modifier(
+    mut map: AttributeMap,
+    attr_id: u16,
+    mod_id: u32,
+    op: AttrOp,
+    amount: f64,
+) -> bool {
+    if attr_id == ATTR_NONE {
+        return false
+    }
+    for i in 0..ATTR_MAP_CAPACITY {
+        let cur: u16 = map.slots[i].id
+        if cur == ATTR_NONE {
+            return false
+        }
+        if cur == attr_id {
+            return map.slots[i].attr.add_modifier(mod_id, op, amount)
+        }
+    }
+    false
+}
+
+/// Removes modifier `mod_id` from attribute `attr_id`.
+pub fn AttributeMap.remove_modifier(mut map: AttributeMap, attr_id: u16, mod_id: u32) -> bool {
+    if attr_id == ATTR_NONE {
+        return false
+    }
+    for i in 0..ATTR_MAP_CAPACITY {
+        let cur: u16 = map.slots[i].id
+        if cur == ATTR_NONE {
+            return false
+        }
+        if cur == attr_id {
+            return map.slots[i].attr.remove_modifier(mod_id)
+        }
+    }
+    false
+}

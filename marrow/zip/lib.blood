@@ -1,0 +1,213 @@
+namespace zip
+
+// Safe, zero-dependency, pure-Blood ZIP archive reader and deterministic writer.
+// Enforces path traversal rejection, Unix symlink rejection, bounded extraction,
+// compression ratio limits, ZIP64/multi-disk rejection, and IEEE CRC-32 checks.
+
+priv const SIG_LOCAL: u32 = 0x0403_4B50u32
+priv const SIG_CD: u32 = 0x0201_4B50u32
+priv const SIG_EOCD: u32 = 0x0605_4B50u32
+priv const SIG_ZIP64_LOC: u32 = 0x0706_4B50u32
+
+priv const METHOD_STORED: u16 = 0u16
+priv const METHOD_DEFLATE: u16 = 8u16
+
+priv const FLAG_ENCRYPTED: u16 = 0x0001u16
+priv const FLAG_DATA_DESC: u16 = 0x0008u16
+priv const FLAG_UTF8: u16 = 0x0800u16
+
+priv const EOCD_MIN_LEN: u64 = 22u64
+priv const EOCD_MAX_COMMENT: u64 = 65535u64
+priv const ZIP64_LOC_LEN: u64 = 20u64
+priv const CD_HDR_LEN: u64 = 46u64
+priv const LOCAL_HDR_LEN: u64 = 30u64
+
+priv const MAX_ZIP32_ENTRIES: u64 = 65534u64
+priv const MAX_NAME_LEN: u64 = 65535u64
+priv const ZIP64_SENTINEL_U16: u16 = 0xFFFFu16
+priv const ZIP64_SENTINEL_U32: u32 = 0xFFFF_FFFFu32
+priv const ZIP64_SENTINEL_U64: u64 = 0xFFFF_FFFFu64
+priv const U64_MAX: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+priv const MAX_DEFLATE_BLOCKS: u64 = 1_000_000u64
+priv const UNIX_MODE_MASK: u32 = 0xF000u32
+priv const UNIX_MODE_SYMLINK: u32 = 0xA000u32
+priv const VERSION_MADE_BY_UNIX: u16 = 0x0314u16
+priv const VERSION_NEEDED_STORED: u16 = 10u16
+priv const VERSION_NEEDED_DEFLATE: u16 = 20u16
+priv const DEFAULT_FILE_EXT_ATTRS: u32 = 0x81A4_0000u32
+
+/// Errors returned while opening, reading, or writing a ZIP archive.
+@derive(Copy, Eq)
+pub enum ZipError {
+    /// Archive data or a decompressed stream ended before its declared length.
+    Truncated,
+    /// End-of-Central-Directory record is missing, malformed, or spans multiple disks.
+    BadEocd,
+    /// Central Directory bounds, signature, disk number, or record length is invalid.
+    BadCentralDir,
+    /// Local file header signature, metadata, or compressed stream is invalid.
+    BadLocalHeader,
+    /// Entry uses encryption or a compression method other than Stored (`0`) or DEFLATE (`8`).
+    UnsupportedMethod,
+    /// Archive or entry requires ZIP64 (64-bit offsets, sizes, or entry counts).
+    Zip64Unsupported,
+    /// Entry or archive exceeds the caller's uncompressed byte, ratio, or block limit.
+    ZipBomb,
+    /// Entry path is unsafe (absolute, drive-prefixed, backslash, control byte, or `.`/`..`).
+    UnsafePath,
+    /// Entry carries a Unix symlink file mode (`0o120000`) and cannot be extracted.
+    SymlinkRejected,
+    /// Extracted payload IEEE CRC-32 does not match the Central Directory checksum.
+    BadCrc,
+    /// Archive exceeds `max_entries` or the 32-bit ZIP entry-count limit (`65534`).
+    TooManyEntries,
+    /// Writer already contains an entry with the exact same normalized path.
+    DuplicateEntry,
+    /// Entry name is empty, ends with `/`, or exceeds `65535` bytes.
+    BadName,
+    /// Compression failed while staging an entry for writing.
+    CompressFailed,
+}
+
+/// Metadata for a single parsed Central Directory entry inside a ZIP archive.
+@derive(Copy, Eq)
+pub struct ZipEntry {
+    /// Byte offset of the entry's raw filename slice inside the archive buffer.
+    pub name_off: u64,
+    /// Length in bytes of the entry's raw filename.
+    pub name_len: u32,
+    /// Compression method (`0` = Stored, `8` = raw DEFLATE).
+    pub method: u16,
+    /// Expected IEEE CRC-32 checksum of the uncompressed payload.
+    pub crc32: u32,
+    /// Compressed payload size in bytes.
+    pub comp_size: u64,
+    /// Uncompressed payload size in bytes.
+    pub uncomp_size: u64,
+    /// Byte offset of the entry's Local File Header inside the archive buffer.
+    pub local_hdr_off: u64,
+    /// General-purpose bit flag from the Central Directory header.
+    pub flags: u16,
+    /// External file attributes from the Central Directory header.
+    pub ext_attrs: u32,
+    /// True when the entry name ends with `/`.
+    pub is_dir: bool,
+    /// True when the upper 16 bits of `ext_attrs` encode a Unix symlink (`0xA000`).
+    pub is_symlink: bool,
+}
+
+/// Parsed index of a ZIP archive backed by an external raw byte buffer.
+pub struct ZipArchive {
+    /// Entries parsed from the Central Directory in archive order.
+    pub entries: Vec<ZipEntry>,
+    /// Sum of declared compressed payload sizes across all entries.
+    pub total_comp: u64,
+    /// Sum of declared uncompressed payload sizes across all entries.
+    pub total_uncomp: u64,
+}
+
+priv fn is_ascii_alpha(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn bytes_cmp(a: [u8], b: [u8]) -> i32 {
+    let na: u64 = a.len()
+    let nb: u64 = b.len()
+    let lim: u64 = if na < nb { na } else { nb }
+    let i: u64 = 0u64
+    while i < lim {
+        let ca: u8 = a[i]
+        let cb: u8 = b[i]
+        if ca < cb {
+            return -1i32
+        }
+        if ca > cb {
+            return 1i32
+        }
+        i += 1u64
+    }
+    if na < nb {
+        -1i32
+    } else if na > nb {
+        1i32
+    } else {
+        0i32
+    }
+}
+
+/// Returns `true` if `name` is a safe, canonical relative ZIP path.
+///
+/// Rejects empty paths, leading `/` or `\`, any `\` separator, ASCII control bytes
+/// (`< 0x20`, including NUL), Windows drive prefixes (`C:`), empty interior segments
+/// (`a//b`), and any `.` or `..` path segment. A single trailing `/` is permitted for
+/// directory entries.
+pub fn is_safe_rel_path(name: [u8]) -> bool {
+    let n: u64 = name.len()
+    if n == 0u64 {
+        return false
+    }
+    if name[0u64] == '/' || name[0u64] == '\\' {
+        return false
+    }
+    if n >= 2u64 && is_ascii_alpha(name[0u64]) && name[1u64] == ':' {
+        return false
+    }
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = name[i]
+        if c < 0x20u8 || c == '\\' {
+            return false
+        }
+        if c == '/' {
+            let seg_len: u64 = i - seg_start
+            if seg_len == 0u64 {
+                return false
+            }
+            if seg_len == 1u64 && name[seg_start] == '.' {
+                return false
+            }
+            if seg_len == 2u64 && name[seg_start] == '.' && name[seg_start + 1u64] == '.' {
+                return false
+            }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    let tail_len: u64 = n - seg_start
+    if tail_len == 1u64 && name[seg_start] == '.' {
+        return false
+    }
+    if tail_len == 2u64 && name[seg_start] == '.' && name[seg_start + 1u64] == '.' {
+        return false
+    }
+    true
+}
+
+/// Returns a zero-allocation slice borrowing the raw filename bytes for `e` from `raw`.
+///
+/// Returns an empty slice if `e.name_off` or `e.name_len` falls outside `raw`.
+pub fn entry_name(raw: [u8], e: ZipEntry) -> [u8] from { raw } {
+    let n: u64 = raw.len()
+    let len: u64 = e.name_len.to_u64()
+    if e.name_off > n || len > n - e.name_off {
+        return raw[0u64..0u64]
+    }
+    raw[e.name_off..e.name_off + len]
+}
