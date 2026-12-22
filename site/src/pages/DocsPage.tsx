@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { DemoStage } from "../components/DemoStage";
 import { collectDocHeadings, DocsToc, useActiveHeading } from "../components/DocsToc";
 import { IconChevron, IconFile, IconFolder, IconMenu } from "../components/Icons";
@@ -31,6 +31,42 @@ function classifyInlineHref(raw: string): "internal" | "external" | null {
     }
   }
   return null;
+}
+
+function normalizeInternalHref(raw: string): string {
+  const splitIdx = raw.search(/[?#]/);
+  const path = splitIdx >= 0 ? raw.slice(0, splitIdx) : raw;
+  const suffix = splitIdx >= 0 ? raw.slice(splitIdx) : "";
+  if (
+    /^\/(?:docs(?:\/.*)?|api|playground)$/.test(path) &&
+    !path.endsWith("/") &&
+    !/\/[^/]+\.[a-z0-9]+$/i.test(path)
+  ) {
+    return `${path}/${suffix}`;
+  }
+  return raw;
+}
+
+function DocInlineLink({ href, children }: { href: string; children: ReactNode }) {
+  const { navigate } = useRoute();
+  const qIdx = href.indexOf("/?");
+  const hashIdx = href.indexOf("#");
+  const hasTrailingSlashBeforeQuery = qIdx >= 0 && (hashIdx < 0 || qIdx < hashIdx);
+  const handleClick = hasTrailingSlashBeforeQuery
+    ? (e: MouseEvent<HTMLAnchorElement>) => {
+        if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) {
+          return;
+        }
+        e.preventDefault();
+        // router.normalizePath trims trailing slashes only before "#", not "?".
+        navigate(href.slice(0, qIdx) + href.slice(qIdx + 1));
+      }
+    : undefined;
+  return (
+    <Link href={href} onClick={handleClick} className="doc-inline-link">
+      {children}
+    </Link>
+  );
 }
 
 /**
@@ -125,9 +161,9 @@ function renderInline(text?: string, allowLinks = true): ReactNode {
         if (kind === "internal") {
           flushPlain();
           nodes.push(
-            <Link key={key++} href={link.url} className="doc-inline-link">
+            <DocInlineLink key={key++} href={normalizeInternalHref(link.url)}>
               {renderInline(link.label, false)}
-            </Link>
+            </DocInlineLink>
           );
           i = link.end;
           continue;
@@ -309,7 +345,7 @@ export function DocsPage({ slug }: { slug?: string }) {
 
   useEffect(() => {
     if (slug && DOC_ALIASES[slug]) {
-      navigate(`/docs/${DOC_ALIASES[slug]}`, { replace: true });
+      navigate(`/docs/${DOC_ALIASES[slug]}/`, { replace: true });
     }
   }, [slug, navigate]);
 
@@ -445,7 +481,11 @@ export function DocsPage({ slug }: { slug?: string }) {
                 <IconChevron size={11} className="docs-group-chev" />
                 <span className="docs-group-lbl">{group}</span>
               </span>
-              {!expanded && <span className="docs-group-count tnum">{pages.length}</span>}
+              {!expanded && (
+                <span className="docs-group-count tnum">
+                  {group === COMING_FROM_GROUP ? pages.filter((p) => p.slug !== "coming-from").length : pages.length}
+                </span>
+              )}
             </button>
             {expanded && (
               <div id={listId} className="docs-group-items">
@@ -454,7 +494,7 @@ export function DocsPage({ slug }: { slug?: string }) {
                   return (
                     <Link
                       key={page.slug}
-                      href={`/docs/${page.slug}`}
+                      href={`/docs/${page.slug}/`}
                       className="docs-link"
                       data-active={isActive}
                       aria-current={isActive ? "page" : undefined}
@@ -556,7 +596,7 @@ export function DocsPage({ slug }: { slug?: string }) {
 
         <nav className="docs-pager" aria-label="Adjacent guides">
           {prev ? (
-            <Link href={`/docs/${prev.slug}`} className="pager-link">
+            <Link href={`/docs/${prev.slug}/`} className="pager-link">
               <small>← Previous</small>
               <span>{prev.short}</span>
             </Link>
@@ -564,12 +604,12 @@ export function DocsPage({ slug }: { slug?: string }) {
             <span />
           )}
           {next ? (
-            <Link href={`/docs/${next.slug}`} className="pager-link" style={{ textAlign: "right" }}>
+            <Link href={`/docs/${next.slug}/`} className="pager-link" style={{ textAlign: "right" }}>
               <small>Next →</small>
               <span>{next.short}</span>
             </Link>
           ) : (
-            <Link href="/api" className="pager-link" style={{ textAlign: "right" }}>
+            <Link href="/api/" className="pager-link" style={{ textAlign: "right" }}>
               <small>Next →</small>
               <span>SDK Reference</span>
             </Link>

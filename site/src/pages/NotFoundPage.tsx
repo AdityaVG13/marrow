@@ -8,7 +8,7 @@ export function NotFoundPage() {
       <p>The page you&apos;re looking for doesn&apos;t exist.</p>
       <div className="notfound-actions">
         <Link href="/" className="btn btn-primary">Back home</Link>
-        <Link href="/docs" className="btn">Read docs</Link>
+        <Link href="/docs/" className="btn">Read docs</Link>
       </div>
     </div>
   );

@@ -96,15 +96,15 @@ function parseQueryParams(routePath: string): URLSearchParams {
 
 function replaceApiUrl(next: { pkg?: string; tier?: number | null; hash?: string }) {
   if (typeof window === "undefined") return;
-  let url = "/api";
+  let url = "/api/";
   if (next.hash) {
-    url = `/api#${next.hash}`;
+    url = `/api/#${next.hash}`;
   } else if (next.pkg && next.pkg !== "all") {
-    url = next.pkg === "marrow" && next.tier == null ? "/api" : `/api?pkg=${encodeURIComponent(next.pkg)}`;
+    url = next.pkg === "marrow" && next.tier == null ? "/api/" : `/api/?pkg=${encodeURIComponent(next.pkg)}`;
   } else if (next.tier != null) {
-    url = `/api?tier=${next.tier}`;
+    url = `/api/?tier=${next.tier}`;
   } else if (next.pkg === "all") {
-    url = "/api?pkg=all";
+    url = "/api/?pkg=all";
   }
   const current = window.location.pathname + window.location.search + window.location.hash;
   if (current !== url) {
@@ -475,6 +475,9 @@ export function ApiPage() {
   );
 
   useEffect(() => {
+    if (window.location.pathname === "/api") {
+      window.history.replaceState(null, "", `/api/${window.location.search}${window.location.hash}`);
+    }
     syncFromLocation(routePath, routeHash || window.location.hash);
   }, [routePath, routeHash, syncFromLocation]);
 
@@ -816,7 +819,7 @@ export function ApiPage() {
     const el = document.getElementById(symbolId);
     if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
     if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-      navigator.clipboard.writeText(`${window.location.origin}/api#${symbolId}`).catch(() => {});
+      navigator.clipboard.writeText(`${window.location.origin}/api/#${symbolId}`).catch(() => {});
     }
   }, []);
 
