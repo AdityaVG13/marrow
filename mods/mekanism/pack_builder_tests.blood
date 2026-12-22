@@ -372,8 +372,9 @@ test "build_mekanism_mcnt_clot verifies BLAKE3 digest, MSHP, MSH2, MBSP, and MRC
     assert content.count_of(mcnt, content.TBL_FLUID) == MEK_FLUID_DEF_COUNT
     assert content.count_of(mcnt, content.TBL_CHEMICAL) == MEK_CHEMICAL_DEF_COUNT
     assert content.count_of(mcnt, content.TBL_ENTITY) == MEK_ENTITY_DEF_COUNT
-    assert content.count_of(mcnt, content.TBL_STATE_PROP) == MEK_STATE_PROP_COUNT
-    assert content.block_state_prop_count(mcnt) == MEK_MBSP_LINKED_BLOCK_COUNT
+    assert content.count_of(mcnt, content.TBL_STATE_PROP) == MEK_STATE_PROP_COUNT + 1u32
+    // 8 tier-only induction cells/providers lose their bogus `tier` property from MBSP.
+    assert content.block_state_prop_count(mcnt) == MEK_MBSP_LINKED_BLOCK_COUNT - 8u32
     assert content.block_shape_count(mcnt) == MEK_MCNT_SHAPE_COUNT
 
     let msh2 = content.mcnt_msh2_slice(mcnt)
@@ -757,4 +758,99 @@ test "build_mekanism_mcnt_clot_with_datapack round-trips compact MRC2 and custom
     assert load_mekanism_clot_into([0u8; 32], mut bad_idx).is_none()
     let bad_rec_clot: Vec<u8> = build_mekanism_mcnt_clot_with_recipes([0u8; 16], 1u32)
     assert load_mekanism_clot_into(bad_rec_clot.view_of(), mut bad_idx).is_none()
+}
+
+priv fn mpb_t_short_prop_name(full: [u8]) -> [u8] from { full } {
+    if mpb_find_colon(full) is .Some(col) {
+        full[col + 1u64..full.len()]
+    } else {
+        full
+    }
+}
+
+test "build_mekanism_mcnt_clot deduplicates facing_6 and strips tier from tier-prefixed blocks" {
+    let clot: Vec<u8> = build_mekanism_mcnt_clot()
+    let mcnt: [u8] = content.clot_content_defs(clot.view_of())
+    assert content.verify_header(mcnt).is_ok()
+    assert content.verify_digest(mcnt).is_ok()
+
+    let .Some(f6_prop) = content.find_state_prop(mcnt, content.id_hash("mekanism_dir6", MEK_PROP_FACING)) else {
+        assert false
+        return
+    }
+    assert f6_prop.kind == content.PROP_DIR && f6_prop.value_count == 6u16 && f6_prop.default_val == 2u16
+    assert std.bytes.eq(content.read_str(mcnt, f6_prop.values_off, f6_prop.values_len), "down,up,north,south,west,east")
+
+    let blk_cnt: u32 = content.count_of(mcnt, content.TBL_BLOCK)
+    let both_facing_cnt: u32 = 0u32
+    let facing6_cnt: u32 = 0u32
+    let tiered_with_tier_cnt: u32 = 0u32
+    let bi: u32 = 0u32
+    while bi < blk_cnt {
+        if content.block_at(mcnt, bi) is .Some(bd) {
+            let full: [u8] = content.read_str(mcnt, bd.name_off, bd.name_len)
+            let path: [u8] = mpb_t_short_prop_name(full)
+            let is_tiered: bool = mpb_has_tier_prefix(path)
+            assert !((bd.state_bits & content.STATE_FACING) != 0u16 && (bd.state_bits & content.STATE_FACING_6) != 0u16)
+            if is_tiered && (bd.state_bits & content.STATE_TIER) != 0u16 {
+                tiered_with_tier_cnt += 1u32
+            }
+            if content.read_block_state_props(mcnt, bi) is .Some(span) {
+                let saw_facing: bool = false
+                let saw_facing6: bool = false
+                let pi: u8 = 0u8
+                while pi < span.prop_count {
+                    if content.block_state_prop_at(mcnt, bi, pi) is .Some(sp) {
+                        let pname: [u8] = mpb_t_short_prop_name(content.read_str(mcnt, sp.name_off, sp.name_len))
+                        if std.bytes.eq(pname, "facing") {
+                            saw_facing = true
+                        } else if std.bytes.eq(pname, "facing_6") {
+                            saw_facing6 = true
+                        } else if std.bytes.eq(pname, "tier") && is_tiered {
+                            tiered_with_tier_cnt += 1u32
+                        }
+                    }
+                    pi += 1u8
+                }
+                if saw_facing6 {
+                    facing6_cnt += 1u32
+                }
+                if saw_facing && saw_facing6 {
+                    both_facing_cnt += 1u32
+                }
+            }
+        }
+        bi += 1u32
+    }
+    assert both_facing_cnt == 0u32
+    assert facing6_cnt == 0u32
+    assert tiered_with_tier_cnt == 0u32
+
+    // Spot-check logistical_sorter (active + 6-way facing, no facing_6).
+    let .Some(ls_idx) = content.find_index(mcnt, content.TBL_BLOCK, content.id_hash(MEK_NS, "logistical_sorter")) else { assert false; return }
+    let .Some(ls_span) = content.read_block_state_props(mcnt, ls_idx) else { assert false; return }
+    assert ls_span.prop_count == 2u8
+    let .Some(ls_p1) = content.block_state_prop_at(mcnt, ls_idx, 1u8) else { assert false; return }
+    assert std.bytes.eq(mpb_t_short_prop_name(content.read_str(mcnt, ls_p1.name_off, ls_p1.name_len)), "facing")
+    assert ls_p1.value_count == 6u16
+
+    // Spot-check ultimate_bin (active + 4-way facing, no tier in MBSP or state_bits).
+    let .Some(ub_idx) = content.find_index(mcnt, content.TBL_BLOCK, content.id_hash(MEK_NS, "ultimate_bin")) else { assert false; return }
+    let .Some(ub_bd) = content.block_at(mcnt, ub_idx) else { assert false; return }
+    assert (ub_bd.state_bits & content.STATE_TIER) == 0u16
+    let .Some(ub_span) = content.read_block_state_props(mcnt, ub_idx) else { assert false; return }
+    assert ub_span.prop_count == 2u8
+
+    // Spot-check basic_energy_cube (active + 6-way facing + waterlogged, no tier, no facing_6).
+    let .Some(ec_idx) = content.find_index(mcnt, content.TBL_BLOCK, content.id_hash(MEK_NS, "basic_energy_cube")) else { assert false; return }
+    let .Some(ec_bd) = content.block_at(mcnt, ec_idx) else { assert false; return }
+    assert (ec_bd.state_bits & content.STATE_TIER) == 0u16
+    let .Some(ec_span) = content.read_block_state_props(mcnt, ec_idx) else { assert false; return }
+    assert ec_span.prop_count == 3u8
+
+    // Spot-check basic_induction_cell (no MBSP props and no STATE_TIER).
+    let .Some(ic_idx) = content.find_index(mcnt, content.TBL_BLOCK, content.id_hash(MEK_NS, "basic_induction_cell")) else { assert false; return }
+    let .Some(ic_bd) = content.block_at(mcnt, ic_idx) else { assert false; return }
+    assert (ic_bd.state_bits & content.STATE_TIER) == 0u16
+    assert content.read_block_state_props(mcnt, ic_idx).is_none()
 }

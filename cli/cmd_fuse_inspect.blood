@@ -524,6 +524,8 @@ priv struct FuseRunResult {
     pub upstream_imported: Vec<str>
     /// Mod identifiers whose `import.bcfg` had no matching archive in `--assets-from`.
     pub upstream_skipped: Vec<str>
+    /// Basenames of archives in `--assets-from` / `--include-upstream` matched by no mod policy.
+    pub upstream_unmatched_jars: Vec<str>
 }
 
 priv fn empty_fuse_run_err(msg: str) -> FuseRunResult {
@@ -533,6 +535,7 @@ priv fn empty_fuse_run_err(msg: str) -> FuseRunResult {
         merged_clot_count: 0u64
         upstream_imported: Vec.new<str>()
         upstream_skipped: Vec.new<str>()
+        upstream_unmatched_jars: Vec.new<str>()
     }
 }
 
@@ -930,6 +933,7 @@ priv fn fuse_mods_from_dir_with_opts(
         merged_clot_count: fin.merged_clot_count
         upstream_imported: move fin.upstream_imported
         upstream_skipped: move fin.upstream_skipped
+        upstream_unmatched_jars: move fin.upstream_unmatched_jars
     }
 }
 
@@ -969,6 +973,7 @@ priv fn build_c_tags_only_clot() -> FuseRunResult needs { std.sys.Clock } {
         merged_clot_count: 0u64
         upstream_imported: Vec.new<str>()
         upstream_skipped: Vec.new<str>()
+        upstream_unmatched_jars: Vec.new<str>()
     }
 }
 
@@ -2512,6 +2517,8 @@ priv struct FuseAssetStage {
     pub upstream_imported: Vec<str>
     /// Mod identifiers whose `import.bcfg` had no matching archive.
     pub upstream_skipped: Vec<str>
+    /// Basenames of upstream archives matched by no mod policy.
+    pub upstream_unmatched_jars: Vec<str>
     /// Non-fatal diagnostics gathered during datapack compilation.
     pub warnings: Vec<str>
 }
@@ -2527,6 +2534,8 @@ priv struct FuseStageFinal {
     pub upstream_imported: Vec<str>
     /// Skipped upstream mod identifiers.
     pub upstream_skipped: Vec<str>
+    /// Basenames of upstream archives matched by no mod policy.
+    pub upstream_unmatched_jars: Vec<str>
 }
 
 priv fn fuse_stage_new(seed_c_tags: bool) -> FuseAssetStage {
@@ -2567,6 +2576,7 @@ priv fn fuse_stage_new(seed_c_tags: bool) -> FuseAssetStage {
         merged_clot_count: 0u64
         upstream_imported: Vec.new<str>()
         upstream_skipped: Vec.new<str>()
+        upstream_unmatched_jars: Vec.new<str>()
         warnings: Vec.new<str>()
     }
 }
@@ -2858,6 +2868,16 @@ priv fn fuse_stage_ingest_clot_bytes(
         }
     }
 
+    let mc: u32 = pack.mod_count(raw)
+    let mi_mod: u32 = 0u32
+    while mi_mod < mc {
+        if fuse_try_utf8_str(pack.mod_id_slice(raw, mi_mod)) is .Some(mid) {
+            if mid.len() > 0u64 && mid != C_TAGS_MOD_ID {
+                st.extra_loaded_mods.push(datapack.id_hash(prim.ascii_to_lower(mid)))
+            }
+        }
+        mi_mod += 1u32
+    }
     st.merged_clot_count += 1u64
     .Ok(())
 }
@@ -2982,17 +3002,40 @@ priv fn fuse_stage_ingest_assets_dir(
     .Ok(())
 }
 
-priv fn fuse_jar_stem_matches_token(stem_lower: str, raw_tok: str) -> bool {
+priv fn fuse_is_jar_sep(c: u8) -> bool {
+    c == '-' || c == '_' || c == '.'
+}
+
+priv fn fuse_jar_stem_starts_with_token(stem_lower: str, raw_tok: str) -> bool {
     let tok: str = prim.ascii_to_lower(raw_tok)
-    if tok.len() == 0u64 {
+    let tlen: u64 = tok.len()
+    if tlen == 0u64 {
         return false
     }
     if stem_lower == tok {
         return true
     }
-    if stem_lower.len() > tok.len() && stem_lower.starts_with(tok) {
-        let sep: u8 = stem_lower.byte(tok.len())
-        return sep == '-' || sep == '_' || sep == '.'
+    stem_lower.len() > tlen && stem_lower.starts_with(tok) && fuse_is_jar_sep(stem_lower.byte(tlen))
+}
+
+priv fn fuse_jar_stem_matches_token(stem_lower: str, raw_tok: str) -> bool {
+    let tok: str = prim.ascii_to_lower(raw_tok)
+    let tlen: u64 = tok.len()
+    let slen: u64 = stem_lower.len()
+    if tlen == 0u64 || slen < tlen {
+        return false
+    }
+    let sb: [u8] = stem_lower
+    let tb: [u8] = tok
+    let pos: u64 = 0u64
+    let limit: u64 = slen - tlen
+    while pos <= limit {
+        let left_ok: bool = pos == 0u64 || fuse_is_jar_sep(sb[pos - 1u64])
+        let right_ok: bool = pos + tlen == slen || fuse_is_jar_sep(sb[pos + tlen])
+        if left_ok && right_ok && std.bytes.eq(sb[pos..pos + tlen], tb) {
+            return true
+        }
+        pos += 1u64
     }
     false
 }
@@ -3073,10 +3116,21 @@ priv fn fuse_stage_ingest_upstream(
 
             let matched: Vec<str> = Vec.new<str>()
             let matched_ns: Vec<str> = Vec.new<str>()
-            // Primary matches on policy.mod_id first, then companion namespaces in allowed_asset_ns.
+            // Primary prefix matches on policy.mod_id first, then segment-boundary matches (for
+            // example Maven group-prefixed addon JARs), then companion allowed_asset_ns matches.
             let ji: u64 = 0u64
             while ji < jar_paths.len() {
-                if fuse_jar_stem_matches_token(jar_stems[ji], policy.mod_id) {
+                if fuse_jar_stem_starts_with_token(jar_stems[ji], policy.mod_id) {
+                    matched.push(jar_paths[ji].clone())
+                    matched_ns.push(policy.mod_id.clone())
+                }
+                ji += 1u64
+            }
+            ji = 0u64
+            while ji < jar_paths.len() {
+                if !fuse_jar_stem_starts_with_token(jar_stems[ji], policy.mod_id)
+                    && fuse_jar_stem_matches_token(jar_stems[ji], policy.mod_id)
+                {
                     matched.push(jar_paths[ji].clone())
                     matched_ns.push(policy.mod_id.clone())
                 }
@@ -3135,7 +3189,8 @@ priv fn fuse_stage_ingest_upstream(
                             }
                             combined_license.push_str(imp_out.license_md)
                         }
-                        st.extra_loaded_mods.push(datapack.id_hash(matched_ns[mi]))
+                        st.extra_loaded_mods.push(datapack.id_hash(prim.ascii_to_lower(policy.mod_id)))
+                        st.extra_loaded_mods.push(datapack.id_hash(prim.ascii_to_lower(matched_ns[mi])))
                         let jbase: str = pbase(jp)
                         st.upstream_imported.push("${policy.mod_id} <- ${jbase}")
                     }
@@ -3144,6 +3199,13 @@ priv fn fuse_stage_ingest_upstream(
             }
         }
         oi += 1u64
+    }
+    let uji: u64 = 0u64
+    while uji < jar_paths.len() {
+        if !imported_jars.contains(jar_paths[uji]) {
+            st.upstream_unmatched_jars.push(pbase(jar_paths[uji]))
+        }
+        uji += 1u64
     }
     if combined_license.len() > 0u64 {
         let _ = fuse_stage_add_vfs(mut st, mut cb, importer.LICENSE_ASSET_PATH, combined_license.view_of())
@@ -3190,7 +3252,7 @@ priv fn fuse_collect_loaded_mods(
     out.push(mc_h)
     let i: u64 = 0u64
     while i < order.len() {
-        let h: u64 = datapack.id_hash(mods[order[i].to_u64()].id)
+        let h: u64 = datapack.id_hash(prim.ascii_to_lower(mods[order[i].to_u64()].id))
         if !seen.contains(h) {
             seen.insert(h, true)
             out.push(h)
@@ -3328,6 +3390,7 @@ priv fn fuse_stage_finalize_sections(
         merged_clot_count: st.merged_clot_count
         upstream_imported: move st.upstream_imported
         upstream_skipped: move st.upstream_skipped
+        upstream_unmatched_jars: move st.upstream_unmatched_jars
     }
 }
 
@@ -3465,10 +3528,11 @@ priv fn emit_and_build_fused_bmod(
     bargs.push("--cdylib")
     bargs.push("--rt-prefix")
     bargs.push("bmod")
-    if release {
-        bargs.push("--release")
-    } else {
-        bargs.push("--dev")
+    let pargs: Vec<str> = fuse_build_profile_args(release)
+    let pi: u64 = 0u64
+    while pi < pargs.len() {
+        bargs.push(pargs[pi].clone())
+        pi += 1u64
     }
     bargs.push("-o")
     bargs.push(abs_out.clone())
@@ -3700,6 +3764,7 @@ priv fn assemble_compiled_clot_with_opts(
         merged_clot_count: fin.merged_clot_count
         upstream_imported: move fin.upstream_imported
         upstream_skipped: move fin.upstream_skipped
+        upstream_unmatched_jars: move fin.upstream_unmatched_jars
     })
 }
 
@@ -3810,6 +3875,77 @@ priv fn fuse_compile_mods_dir_opts(
     }
 }
 
+priv const FUSE_DEFAULT_RELEASE: bool = true
+
+priv struct FuseUpstreamSummary {
+    /// Count of external `.clot` images ingested.
+    pub merged_clot_count: u64
+    /// Summary labels for imported upstream archives.
+    pub imported: Vec<str>
+    /// Mod identifiers whose `import.bcfg` matched no archive.
+    pub skipped: Vec<str>
+    /// Basenames of upstream archives matched by no mod policy.
+    pub unmatched_jars: Vec<str>
+}
+
+priv fn fuse_build_profile_args(release: bool) -> Vec<str> {
+    if release {
+        ["--release"]
+    } else {
+        ["--dev"]
+    }
+}
+
+priv fn fuse_apply_profile_arg(
+    args: Vec<str>,
+    mut i: u64,
+    mut release_mode: bool,
+) -> Result<bool, str> {
+    let a: str = args[i]
+    if a == "--release" || a == "--opt=2" {
+        release_mode = true
+        return .Ok(true)
+    }
+    if a == "--dev" || a == "--opt=0" {
+        release_mode = false
+        return .Ok(true)
+    }
+    if a == "--opt" {
+        if i + 1u64 >= args.len() {
+            return .Err("--opt requires a value (0 or 2)")
+        }
+        i += 1u64
+        let v: str = args[i]
+        if v == "0" {
+            release_mode = false
+            return .Ok(true)
+        }
+        if v == "2" {
+            release_mode = true
+            return .Ok(true)
+        }
+        return .Err("--opt expects 0 or 2 (got '${v}')")
+    }
+    if a.starts_with("--opt=") {
+        let v: str = a[6u64..a.len()].clone()
+        return .Err("--opt expects 0 or 2 (got '${v}')")
+    }
+    .Ok(false)
+}
+
+priv fn fuse_json_push_str_array(mut jb: std.bytes.Bytes, items: Vec<str>) {
+    jb.push_byte('[')
+    let i: u64 = 0u64
+    while i < items.len() {
+        if i > 0u64 {
+            jb.push_byte(',')
+        }
+        json_push_str(mut jb, items[i])
+        i += 1u64
+    }
+    jb.push_byte(']')
+}
+
 priv fn format_fuse_json(
     out_clot: str,
     lock_path: str,
@@ -3819,6 +3955,26 @@ priv fn format_fuse_json(
     c_tags_only: bool,
     total_us: f64,
     total_ms: f64,
+) -> str {
+    let empty_up: FuseUpstreamSummary = FuseUpstreamSummary {
+        merged_clot_count: 0u64
+        imported: Vec.new<str>()
+        skipped: Vec.new<str>()
+        unmatched_jars: Vec.new<str>()
+    }
+    format_fuse_json_with_upstream(out_clot, lock_path, dispatch_path, res, c_tag_count, c_tags_only, total_us, total_ms, empty_up)
+}
+
+priv fn format_fuse_json_with_upstream(
+    out_clot: str,
+    lock_path: str,
+    dispatch_path: str,
+    res: FusedPackSummary,
+    c_tag_count: u64,
+    c_tags_only: bool,
+    total_us: f64,
+    total_ms: f64,
+    upstream: FuseUpstreamSummary,
 ) -> str {
     let jb: std.bytes.Bytes = std.bytes.Bytes.new()
     jb.push_str("{\"ok\":true,\"out\":")
@@ -3863,6 +4019,14 @@ priv fn format_fuse_json(
     jb.push_u64(res.union_caps)
     jb.push_str(",\"total_us\":")
     json_push_f64(mut jb, total_us, 2u8)
+    jb.push_str(",\"merged_clot_count\":")
+    jb.push_u64(upstream.merged_clot_count)
+    jb.push_str(",\"upstream_imported\":")
+    fuse_json_push_str_array(mut jb, upstream.imported)
+    jb.push_str(",\"upstream_skipped\":")
+    fuse_json_push_str_array(mut jb, upstream.skipped)
+    jb.push_str(",\"upstream_unmatched_jars\":")
+    fuse_json_push_str_array(mut jb, upstream.unmatched_jars)
     jb.push_str(",\"total_ms\":")
     json_push_f64(mut jb, total_ms, 3u8)
     jb.push_str("}")
@@ -3896,7 +4060,7 @@ priv fn fuse_take_flag_val(args: Vec<str>, mut i: u64, flag: str) -> Result<str,
 
 priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
     if args.len() < 2u64 {
-        err_line("usage: marrow fuse [--compile] <mod-or-mods-dir> -o <out.clot> [--mc 1.7.10|1.21.1|26.1.2] [--sdk <dir>] [--merge-clot <path>]... [--assets-dir <dir>]... [--assets-from <dir>|--include-upstream <dir>]... [--lock <marrow.lock>] [--dispatch <generated_dispatch.blood>] [--dev|--release] [--allow-host-caps] [--include-c-tags] [--json] | marrow fuse --c-tags-only -o <out.clot> [--json]")
+        err_line("usage: marrow fuse [--compile] <mod-or-mods-dir> -o <out.clot> [--mc 1.7.10|1.21.1|26.1.2] [--sdk <dir>] [--merge-clot <path>]... [--assets-dir <dir>]... [--assets-from <dir>|--include-upstream <dir>]... [--lock <marrow.lock>] [--dispatch <generated_dispatch.blood>] [--release|--dev] [--opt=0|2] [--allow-host-caps] [--include-c-tags] [--json] | marrow fuse --c-tags-only -o <out.clot> [--json]")
         return 2u8
     }
     let mods_dir: str = ""
@@ -3907,7 +4071,7 @@ priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
     let sdk_dir: str = ""
     let extra: FuseExtraOptions = fuse_extra_opts_empty()
     let compile_mode: bool = false
-    let release_mode: bool = false
+    let release_mode: bool = FUSE_DEFAULT_RELEASE
     let allow_host: bool = false
     let include_c_tags: bool = false
     let c_tags_only: bool = false
@@ -3917,7 +4081,7 @@ priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
     while i < args.len() {
         let a: str = args[i].clone()
         if a == "-h" || a == "--help" {
-            out_line("usage: marrow fuse [--compile] <mod-or-mods-dir> -o <out.clot> [--mc 1.7.10|1.21.1|26.1.2] [--sdk <dir>] [--merge-clot <path>]... [--assets-dir <dir>]... [--assets-from <dir>|--include-upstream <dir>]... [--lock <marrow.lock>] [--dispatch <generated_dispatch.blood>] [--dev|--release] [--allow-host-caps] [--include-c-tags] [--json]")
+            out_line("usage: marrow fuse [--compile] <mod-or-mods-dir> -o <out.clot> [--mc 1.7.10|1.21.1|26.1.2] [--sdk <dir>] [--merge-clot <path>]... [--assets-dir <dir>]... [--assets-from <dir>|--include-upstream <dir>]... [--lock <marrow.lock>] [--dispatch <generated_dispatch.blood>] [--release|--dev] [--opt=0|2] [--allow-host-caps] [--include-c-tags] [--json]")
             return 0u8
         } else if a == "-o" && i + 1u64 < args.len() {
             i += 1u64
@@ -4002,10 +4166,14 @@ priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
             extra.upstream_dirs.push(move v)
         } else if a == "--compile" {
             compile_mode = true
-        } else if a == "--release" {
-            release_mode = true
-        } else if a == "--dev" {
-            release_mode = false
+        } else if a == "--release" || a == "--dev" || a == "--opt" || a.starts_with("--opt=") {
+            match fuse_apply_profile_arg(args, mut i, mut release_mode) {
+                .Ok { .. } => (),
+                .Err { error } => {
+                    err_line("error: ${error}")
+                    return 2u8
+                },
+            }
         } else if a == "--allow-host-caps" {
             allow_host = true
         } else if a == "--include-c-tags" {
@@ -4087,9 +4255,12 @@ priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
     }
     let res: FusedPackSummary = move run.summary
     let c_tag_count: u64 = run.c_tag_count
-    let merged_clot_count: u64 = run.merged_clot_count
-    let upstream_imported: Vec<str> = move run.upstream_imported
-    let upstream_skipped: Vec<str> = move run.upstream_skipped
+    let upstream_summary: FuseUpstreamSummary = FuseUpstreamSummary {
+        merged_clot_count: run.merged_clot_count
+        imported: move run.upstream_imported
+        skipped: move run.upstream_skipped
+        unmatched_jars: move run.upstream_unmatched_jars
+    }
     if res.err.len() > 0u64 {
         err_line("error: ${res.err}")
         return 1u8
@@ -4117,7 +4288,7 @@ priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
     caps_hex.push_hex_u64(res.union_caps, 16u64)
 
     if as_json {
-        out_line(format_fuse_json(out_clot, lock_path, dispatch_path, res, c_tag_count, c_tags_only, total_us, total_ms))
+        out_line(format_fuse_json_with_upstream(out_clot, lock_path, dispatch_path, res, c_tag_count, c_tags_only, total_us, total_ms, upstream_summary))
     } else {
         let short_b3: str = if res.blake3_hex.len() >= 16u64 { res.blake3_hex[0u64..16u64].clone() } else { res.blake3_hex.clone() }
         let metrics: ClotSectionMetrics = inspect_clot_metrics(res.image.view_of())
@@ -4146,14 +4317,17 @@ priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
             if has_section_counts {
                 out_line("  sections: mcnt=${metrics.mcnt} mtag=${metrics.mtag} mrcp2=${metrics.mrcp2} mmdl=${metrics.mmdl} mloc2=${metrics.mloc2} bwin_bytes=${metrics.bwin_bytes}")
             }
-            if merged_clot_count > 0u64 {
-                out_line("  merged:   ${merged_clot_count} .clot image(s)")
+            if upstream_summary.merged_clot_count > 0u64 {
+                out_line("  merged:   ${upstream_summary.merged_clot_count} .clot image(s)")
             }
-            if upstream_imported.len() > 0u64 {
-                out_line("  upstream imported: ${fuse_join_csv(upstream_imported)}")
+            if upstream_summary.imported.len() > 0u64 {
+                out_line("  upstream imported: ${fuse_join_csv(upstream_summary.imported)}")
             }
-            if upstream_skipped.len() > 0u64 {
-                out_line("  upstream skipped:  ${fuse_join_csv(upstream_skipped)} (no matching JAR)")
+            if upstream_summary.skipped.len() > 0u64 {
+                out_line("  upstream skipped:  ${fuse_join_csv(upstream_summary.skipped)} (no matching JAR)")
+            }
+            if upstream_summary.unmatched_jars.len() > 0u64 {
+                out_line("  upstream unmatched: ${fuse_join_csv(upstream_summary.unmatched_jars)}")
             }
             out_line("  lock:     ${lock_path}")
             if dispatch_path.len() > 0u64 {
@@ -5592,9 +5766,179 @@ test "cli_fuse_merge_multi_mrcp2_mmdl_mtag_only_and_mlc2" {
             assert cmd_fuse(["fuse", mod_dir, "-o", pjoin(base, "out/bad.clot"), "--merge-clot", bad_path]) == 1u8
         }
 
-        // Token matcher handles primary mod_id and companion addon namespaces without spurious prefix matches.
+        // Token matcher handles primary mod_id, Maven group-prefixed stems, and companion addon
+        // namespaces on segment boundaries without spurious substring matches.
         assert fuse_jar_stem_matches_token("mekanism-1.21.1-10.7.19.85", "mekanism")
         assert fuse_jar_stem_matches_token("mekanismgenerators-1.21.1-10.7.19.85", "mekanismgenerators")
+        assert !fuse_jar_stem_matches_token("mekanismgenerators-1.21.1-10.7.19.85", "mekanism")
+        assert fuse_jar_stem_matches_token("com.enderio.enderio-modded-conduits-8.2.12-beta", "enderio")
+        assert !fuse_jar_stem_starts_with_token("com.enderio.enderio-modded-conduits-8.2.12-beta", "enderio")
+        assert fuse_jar_stem_starts_with_token("enderio-8.2.12-beta", "enderio")
+        assert fuse_jar_stem_matches_token("foo_bar-1.0", "bar")
+        assert fuse_jar_stem_matches_token("foo.bar", "bar")
         assert !fuse_jar_stem_matches_token("jeitweaker-1.0.0", "jei")
+        assert !fuse_jar_stem_matches_token("myjei-1.0.0", "jei")
+    }
+}
+
+test "cli_fuse_release_default_cross_mod_recipes_and_upstream_json" {
+    // Default compile profile is release; --dev / --opt=0 opt out and --release / --opt=2 opt in.
+    assert FUSE_DEFAULT_RELEASE
+    let rel_args: Vec<str> = fuse_build_profile_args(true)
+    assert rel_args.len() == 1u64 && rel_args[0u64] == "--release"
+    let dev_args: Vec<str> = fuse_build_profile_args(false)
+    assert dev_args.len() == 1u64 && dev_args[0u64] == "--dev"
+
+    let r: bool = FUSE_DEFAULT_RELEASE
+    let idx: u64 = 0u64
+    assert fuse_apply_profile_arg(["--dev"], mut idx, mut r) is .Ok { value: true }
+    assert !r && idx == 0u64
+    idx = 0u64
+    assert fuse_apply_profile_arg(["--release"], mut idx, mut r) is .Ok { value: true }
+    assert r && idx == 0u64
+    idx = 0u64
+    assert fuse_apply_profile_arg(["--opt=0"], mut idx, mut r) is .Ok { value: true }
+    assert !r
+    idx = 0u64
+    assert fuse_apply_profile_arg(["--opt=2"], mut idx, mut r) is .Ok { value: true }
+    assert r
+    idx = 0u64
+    assert fuse_apply_profile_arg(["--opt", "0"], mut idx, mut r) is .Ok { value: true }
+    assert !r && idx == 1u64
+    idx = 0u64
+    assert fuse_apply_profile_arg(["--opt", "2"], mut idx, mut r) is .Ok { value: true }
+    assert r && idx == 1u64
+    idx = 0u64
+    assert fuse_apply_profile_arg(["--opt=9"], mut idx, mut r) is .Err { .. }
+    idx = 0u64
+    assert fuse_apply_profile_arg(["--opt"], mut idx, mut r) is .Err { .. }
+
+    provide { std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemClock, std.sys.SystemProcess } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-fuse-xmod-json-unit-tmp")
+        fs_remove_tree_quiet(base)
+        defer { fs_remove_tree_quiet(base) }
+
+        let pack_dir: str = pjoin(base, "mods")
+        let alpha_dir: str = pjoin(pack_dir, "alpha")
+        let beta_dir: str = pjoin(pack_dir, "beta")
+        let gamma_dir: str = pjoin(pack_dir, "gamma")
+        let jars_dir: str = pjoin(base, "upstream")
+        assert fs_mkdir_all(alpha_dir)
+        assert fs_mkdir_all(beta_dir)
+        assert fs_mkdir_all(gamma_dir)
+        assert fs_mkdir_all(jars_dir)
+
+        assert fs_write_text(
+            pjoin(alpha_dir, "marrow.blood"),
+            "Mod {\n    id: \"alpha\"\n    name: \"Alpha\"\n    version: \"1.0.0\"\n    side: .Both\n    mc: [\"1.21.1\"]\n    caps: []\n    hooks: []\n    deps: []\n}\n",
+        )
+        assert fs_write_text(
+            pjoin(alpha_dir, "import.bcfg"),
+            "mod_id = alpha\ndisplay_name = Alpha\nlicense = MIT\nupstream_repo = example/alpha\nupstream_sha = 0000000\nupstream_mc = 1.21.1\nauthors = Copyright Example\nallowed_asset_ns = alpha\nallowed_data_ns = alpha\nnormalize_recipes_26 = true\n",
+        )
+        assert fs_write_text(
+            pjoin(beta_dir, "marrow.blood"),
+            "Mod {\n    id: \"beta\"\n    name: \"Beta\"\n    version: \"1.0.0\"\n    side: .Both\n    mc: [\"1.21.1\"]\n    caps: []\n    hooks: []\n    deps: []\n}\n",
+        )
+        assert fs_write_text(
+            pjoin(beta_dir, "import.bcfg"),
+            "mod_id = beta\ndisplay_name = Beta\nlicense = MIT\nupstream_repo = example/beta\nupstream_sha = 0000000\nupstream_mc = 1.21.1\nauthors = Copyright Example\nallowed_asset_ns = beta\nallowed_data_ns = beta\nnormalize_recipes_26 = true\n",
+        )
+        assert fs_write_text(
+            pjoin(gamma_dir, "marrow.blood"),
+            "Mod {\n    id: \"gamma\"\n    name: \"Gamma\"\n    version: \"1.0.0\"\n    side: .Both\n    mc: [\"1.21.1\"]\n    caps: []\n    hooks: []\n    deps: []\n}\n",
+        )
+        assert fs_write_text(
+            pjoin(gamma_dir, "import.bcfg"),
+            "mod_id = gamma\ndisplay_name = Gamma\nlicense = MIT\nupstream_repo = example/gamma\nupstream_sha = 0000000\nupstream_mc = 1.21.1\nauthors = Copyright Example\nallowed_asset_ns = gamma\nallowed_data_ns = gamma\n",
+        )
+
+        // alpha-1.0.0.jar has a recipe gated on mod_loaded "beta" (plus normalize_recipes_26 = true).
+        let zw_a: zip.ZipWriter = zip.ZipWriter.new()
+        let ok_a: bool = try {
+            zw_a.add_file(
+                "data/alpha/recipe/card_beta.json",
+                "{\"neoforge:conditions\":[{\"type\":\"neoforge:mod_loaded\",\"modid\":\"beta\"}],\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[{\"item\":\"minecraft:iron_ingot\"}],\"result\":{\"id\":\"alpha:card_beta\",\"count\":1}}",
+                false,
+            )?
+            true
+        } catch { e => { err_line(format_zip_err(e)); false } }
+        assert ok_a
+        assert fs_write_bytes(pjoin(jars_dir, "alpha-1.0.0.jar"), zip.ZipWriter.finish(move zw_a).view_of())
+
+        // beta-1.0.0.jar is the primary JAR (must import before com.beta.* addon JAR).
+        let zw_b: zip.ZipWriter = zip.ZipWriter.new()
+        let ok_b: bool = try {
+            zw_b.add_file("assets/beta/lang/en_us.json", "{\"item.beta.base\":\"Beta Base\"}", false)?
+            true
+        } catch { e => { err_line(format_zip_err(e)); false } }
+        assert ok_b
+        assert fs_write_bytes(pjoin(jars_dir, "beta-1.0.0.jar"), zip.ZipWriter.finish(move zw_b).view_of())
+
+        // Maven-prefixed addon JAR matching on delimiter boundary with alpha-gated and ae2-gated recipes.
+        let zw_bc: zip.ZipWriter = zip.ZipWriter.new()
+        let ok_bc: bool = try {
+            zw_bc.add_file(
+                "data/beta/recipe/alpha_conduit.json",
+                "{\"neoforge:conditions\":[{\"type\":\"neoforge:mod_loaded\",\"modid\":\"alpha\"}],\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[{\"item\":\"minecraft:gold_ingot\"}],\"result\":{\"id\":\"beta:alpha_conduit\",\"count\":1}}",
+                false,
+            )?
+            zw_bc.add_file(
+                "data/beta/recipe/ae2_conduit.json",
+                "{\"neoforge:conditions\":[{\"type\":\"neoforge:mod_loaded\",\"modid\":\"ae2\"}],\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[{\"item\":\"minecraft:diamond\"}],\"result\":{\"id\":\"beta:ae2_conduit\",\"count\":1}}",
+                false,
+            )?
+            true
+        } catch { e => { err_line(format_zip_err(e)); false } }
+        assert ok_bc
+        assert fs_write_bytes(pjoin(jars_dir, "com.beta.beta-modded-conduits-1.0.0.jar"), zip.ZipWriter.finish(move zw_bc).view_of())
+
+        // Unmatched archive must be reported in upstream_unmatched_jars.
+        let zw_u: zip.ZipWriter = zip.ZipWriter.new()
+        let ok_u: bool = try { zw_u.add_file("assets/other/lang/en_us.json", "{}", false)?; true } catch { e => { err_line(format_zip_err(e)); false } }
+        assert ok_u
+        assert fs_write_bytes(pjoin(jars_dir, "unrelated-2.0.jar"), zip.ZipWriter.finish(move zw_u).view_of())
+
+        let extra: FuseExtraOptions = FuseExtraOptions {
+            merge_clots: Vec.new<str>()
+            assets_dirs: Vec.new<str>()
+            upstream_dirs: [jars_dir]
+        }
+        let fake_bmod: [u8; 4] = [0x4Du8, 0x5Au8, 0x01u8, 0x02u8]
+        match assemble_compiled_clot_with_opts(pack_dir, "1.21.1", "", false, false, fake_bmod, extra) {
+            .Ok { value } => {
+                let raw: [u8] = value.summary.image.view_of()
+                let s11: [u8] = pack.section_slice(raw, pack.SECT_RECIPE_GRAPH)
+                assert datapack.verify_mrcp2(s11)
+                assert datapack.mrcp2_recipes_for_output_count(s11, datapack.id_hash("alpha:card_beta")) == 1u32
+                assert datapack.mrcp2_recipes_for_output_count(s11, datapack.id_hash("beta:alpha_conduit")) == 1u32
+                assert datapack.mrcp2_recipes_for_output_count(s11, datapack.id_hash("beta:ae2_conduit")) == 0u32
+                assert value.merged_clot_count == 3u64
+                assert value.upstream_imported.len() == 3u64
+                assert value.upstream_imported[1u64] == "beta <- beta-1.0.0.jar"
+                assert value.upstream_imported[2u64] == "beta <- com.beta.beta-modded-conduits-1.0.0.jar"
+                assert value.upstream_skipped.len() == 1u64 && value.upstream_skipped[0u64] == "gamma"
+                assert value.upstream_unmatched_jars.len() == 1u64 && value.upstream_unmatched_jars[0u64] == "unrelated-2.0.jar"
+
+                let up: FuseUpstreamSummary = FuseUpstreamSummary {
+                    merged_clot_count: value.merged_clot_count
+                    imported: move value.upstream_imported
+                    skipped: move value.upstream_skipped
+                    unmatched_jars: move value.upstream_unmatched_jars
+                }
+                let js: str = format_fuse_json_with_upstream("out.clot", "marrow.lock", "", value.summary, value.c_tag_count, false, 1.0f64, 0.001f64, up)
+                assert_valid_json_str(js)
+                assert js.contains("\"merged_clot_count\":3")
+                assert js.contains("\"upstream_imported\":[")
+                assert js.contains("com.beta.beta-modded-conduits-1.0.0.jar")
+                assert js.contains("\"upstream_skipped\":[\"gamma\"]")
+                assert js.contains("\"upstream_unmatched_jars\":[\"unrelated-2.0.jar\"]")
+            },
+            .Err { error } => {
+                let _e: str = error
+                assert false
+            },
+        }
+        assert cmd_fuse(["fuse", "--opt=9", pack_dir.clone(), "-o", pjoin(base, "bad.clot")]) == 2u8
     }
 }

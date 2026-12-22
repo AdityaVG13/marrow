@@ -1592,8 +1592,22 @@ priv fn prism_is_managed_marrow_prop(tok: str) -> bool {
         || key == "gamedir"
 }
 
+priv const PRISM_DEFAULT_STACK_ARG: str = "-Xss8m"
+
+priv const INSTALL_USAGE: str = "usage: marrow install --prism <1.7.10|1.21.1|26.1.2|dir> [--mc <ver>] [--prism-dir <dir>] [--name <inst>] [--agent-jar <path>] [--bridge-jar <path>] [--legacy-agent] [--dll <path>] [--mvmap <path>] [--pack <path.clot>] [--clot <path>] [--shaderpacks <dir>] [--gamedir <dir>] [--patch-jvm-args] [--force] [--json] [--dry-run]"
+
+priv const INSTALL_NOTE: str = "note: attaches directly to unmodified vanilla Minecraft (standalone host, zero third-party loaders)"
+
+priv fn prism_is_supported_mc(v: str) -> bool {
+    launcher.is_mc_1_7_10(v) || v == "1.21.1" || v == "26.1.2"
+}
+
+priv fn prism_is_xss_arg(tok: str) -> bool {
+    tok.starts_with("-Xss") && tok.len() > 4u64
+}
+
 priv fn prism_is_managed_jvm_arg(tok: str, new_agent_jar: str) -> bool {
-    if tok == "--enable-native-access=ALL-UNNAMED" {
+    if tok == "--enable-native-access=ALL-UNNAMED" || tok == PRISM_DEFAULT_STACK_ARG {
         return true
     }
     if tok.starts_with("-javaagent:") {
@@ -1695,11 +1709,33 @@ priv fn prism_merge_instance_cfg(
         }
     }
 
-    let merged: Vec<str> = Vec.with_capacity<str>(preserved.len() + managed_args.len())
+    let has_xss: bool = false
+    let xi: u64 = 0u64
+    while xi < preserved.len() {
+        if prism_is_xss_arg(preserved[xi]) {
+            has_xss = true
+            break
+        }
+        xi += 1u64
+    }
+    if !has_xss {
+        let mxi: u64 = 0u64
+        while mxi < managed_args.len() {
+            if prism_is_xss_arg(managed_args[mxi]) {
+                has_xss = true
+                break
+            }
+            mxi += 1u64
+        }
+    }
+    let merged: Vec<str> = Vec.with_capacity<str>(preserved.len() + managed_args.len() + 1u64)
     let pi: u64 = 0u64
     while pi < preserved.len() {
         merged.push(preserved[pi].clone())
         pi += 1u64
+    }
+    if !has_xss {
+        merged.push(PRISM_DEFAULT_STACK_ARG.clone())
     }
     let mi: u64 = 0u64
     while mi < managed_args.len() {
@@ -1846,7 +1882,7 @@ priv fn prism_instance_cfg(
     bytes_to_str_lossy(b)
 }
 
-priv fn gen_prism_patch_json_full(spec: PrismLaunchSpec) -> str {
+priv fn gen_prism_patch_json_full(spec: PrismLaunchSpec, include_jvm_args: bool) -> str {
     let uid: str = prism_patch_uid(spec.mc_ver)
     let b: std.bytes.Bytes = std.bytes.Bytes.new()
     b.push_str("{\n")
@@ -1865,19 +1901,23 @@ priv fn gen_prism_patch_json_full(spec: PrismLaunchSpec) -> str {
     b.push_str(",\n")
     b.push_str("            \"uid\": \"net.minecraft\"\n")
     b.push_str("        }\n")
-    b.push_str("    ],\n")
-    b.push_str("    \"+jvmArgs\": [\n")
-    let jvm_args: Vec<str> = prism_jvm_args_full(spec)
-    let ai: u64 = 0u64
-    while ai < jvm_args.len() {
-        if ai > 0u64 {
-            b.push_str(",\n")
+    if include_jvm_args {
+        b.push_str("    ],\n")
+        b.push_str("    \"+jvmArgs\": [\n")
+        let jvm_args: Vec<str> = prism_jvm_args_full(spec)
+        let ai: u64 = 0u64
+        while ai < jvm_args.len() {
+            if ai > 0u64 {
+                b.push_str(",\n")
+            }
+            b.push_str("        ")
+            json_push_str(mut b, jvm_args[ai])
+            ai += 1u64
         }
-        b.push_str("        ")
-        json_push_str(mut b, jvm_args[ai])
-        ai += 1u64
+        b.push_str("\n    ]\n")
+    } else {
+        b.push_str("    ]\n")
     }
-    b.push_str("\n    ]\n")
     b.push_str("}\n")
     bytes_to_str_lossy(b)
 }
@@ -1899,7 +1939,7 @@ pub fn gen_prism_patch_json_with_opts(
         clot_path: clot_path.clone(),
         mvmap_path: "",
         game_dir: game_dir.clone(),
-    })
+    }, true)
 }
 
 priv fn prism_classify_loader_component(uid: str, cached_name: str) -> Option<str> {
@@ -2241,6 +2281,7 @@ priv fn prism_default_game_subdir(inst_dir: str) -> str needs { std.sys.Fs, std.
 
 priv fn cmd_install(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let use_prism: bool = false
+    let prism_arg: str = ""
     let mc_ver: str = ""
     let prism_dir: str = ""
     let has_prism_dir: bool = false
@@ -2255,6 +2296,7 @@ priv fn cmd_install(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
     let shaderpacks_dir: str = ""
     let game_dir: str = ""
     let has_game_dir: bool = false
+    let patch_jvm_args: bool = false
     let force: bool = false
     let json_out: bool = false
     let dry_run: bool = false
@@ -2262,16 +2304,15 @@ priv fn cmd_install(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
     let i: u64 = 1u64
     while i < args.len() {
         let a: str = args[i].clone()
-        if a == "--prism" {
+        if a == "-h" || a == "--help" {
+            out_line(INSTALL_USAGE)
+            out_line(INSTALL_NOTE)
+            return 0u8
+        } else if a == "--prism" {
             use_prism = true
             if i + 1u64 < args.len() && args[i + 1u64].len() > 0u64 && args[i + 1u64].byte(0u64) != '-' {
                 i += 1u64
-                let v: str = args[i].clone()
-                if mc_ver.len() > 0u64 && mc_ver != v {
-                    err_line("error: conflicting Minecraft versions in --prism ('${v}') and --mc ('${mc_ver}')")
-                    return 2u8
-                }
-                mc_ver = move v
+                prism_arg = args[i].clone()
             }
         } else if a == "--mc" {
             if i + 1u64 >= args.len() || args[i + 1u64].len() == 0u64 {
@@ -2281,7 +2322,7 @@ priv fn cmd_install(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
             i += 1u64
             let v: str = args[i].clone()
             if mc_ver.len() > 0u64 && mc_ver != v {
-                err_line("error: conflicting Minecraft versions in --prism ('${mc_ver}') and --mc ('${v}')")
+                err_line("error: conflicting --mc values ('${mc_ver}' and '${v}')")
                 return 2u8
             }
             mc_ver = move v
@@ -2359,6 +2400,8 @@ priv fn cmd_install(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
             i += 1u64
             game_dir = args[i].clone()
             has_game_dir = true
+        } else if a == "--patch-jvm-args" {
+            patch_jvm_args = true
         } else if a == "--force" {
             force = true
         } else if a == "--json" {
@@ -2371,9 +2414,37 @@ priv fn cmd_install(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
         }
         i += 1u64
     }
-    if !use_prism || (!launcher.is_mc_1_7_10(mc_ver) && mc_ver != "1.21.1" && mc_ver != "26.1.2") {
-        err_line("usage: marrow install --prism <1.7.10|1.21.1|26.1.2> [--mc <ver>] [--prism-dir <dir>] [--name <inst>] [--agent-jar <path>] [--bridge-jar <path>] [--legacy-agent] [--dll <path>] [--mvmap <path>] [--pack <path.clot>] [--clot <path>] [--shaderpacks <dir>] [--gamedir <dir>] [--force] [--json] [--dry-run]")
-        err_line("note: attaches directly to unmodified vanilla Minecraft (standalone host, zero third-party loaders)")
+    let has_direct_inst_dir: bool = false
+    let direct_inst_dir: str = ""
+    if use_prism && prism_arg.len() > 0u64 {
+        if prism_is_supported_mc(prism_arg) {
+            if mc_ver.len() > 0u64 && mc_ver != prism_arg {
+                err_line("error: conflicting Minecraft versions in --prism ('${prism_arg}') and --mc ('${mc_ver}')")
+                return 2u8
+            }
+            mc_ver = prism_arg.clone()
+        } else if prism_is_supported_mc(mc_ver) {
+            if has_prism_dir {
+                err_line("error: cannot combine --prism <dir> with --prism-dir")
+                return 2u8
+            }
+            if !is_safe_cfg_value(prism_arg) || !is_safe_cli_dir_path(prism_arg) {
+                err_line("error: unsafe --prism directory path '${prism_arg}'")
+                return 2u8
+            }
+            if !fs_is_dir(prism_arg) {
+                err_line("error: --prism directory does not exist: '${prism_arg}'")
+                return 2u8
+            }
+            direct_inst_dir = prism_arg.clone()
+            has_direct_inst_dir = true
+        } else if mc_ver.len() == 0u64 {
+            mc_ver = prism_arg.clone()
+        }
+    }
+    if !use_prism || !prism_is_supported_mc(mc_ver) {
+        err_line(INSTALL_USAGE)
+        err_line(INSTALL_NOTE)
         return 2u8
     }
     if pack_src.len() > 0u64 && clot_path.len() > 0u64 {
@@ -2428,17 +2499,32 @@ priv fn cmd_install(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
         err_line("error: unsafe --gamedir path '${game_dir}'")
         return 2u8
     }
-    if prism_dir.len() == 0u64 {
-        prism_dir = default_prism_dir()
+    let inst_dir: str = if has_direct_inst_dir {
+        if inst_name.len() == 0u64 {
+            let derived: str = pbase(prism_to_abs_path(direct_inst_dir))
+            if derived.len() > 0u64 && is_safe_cfg_value(derived) {
+                inst_name = move derived
+            } else {
+                inst_name = "Marrow ${mc_ver}"
+            }
+        } else if !is_safe_cfg_value(inst_name) {
+            err_line("error: invalid instance name '${inst_name}'")
+            return 2u8
+        }
+        direct_inst_dir
+    } else {
+        if prism_dir.len() == 0u64 {
+            prism_dir = default_prism_dir()
+        }
+        if inst_name.len() == 0u64 {
+            inst_name = "Marrow ${mc_ver}"
+        }
+        if !is_safe_instance_name(inst_name) || is_windows_reserved_device_name(inst_name) {
+            err_line("error: invalid instance name '${inst_name}'")
+            return 2u8
+        }
+        pjoin_os(pjoin_os(prism_dir, "instances"), inst_name)
     }
-    if inst_name.len() == 0u64 {
-        inst_name = "Marrow ${mc_ver}"
-    }
-    if !is_safe_instance_name(inst_name) || is_windows_reserved_device_name(inst_name) {
-        err_line("error: invalid instance name '${inst_name}'")
-        return 2u8
-    }
-    let inst_dir: str = pjoin_os(pjoin_os(prism_dir, "instances"), inst_name)
     let pack_path: str = pjoin_os(inst_dir, "mmc-pack.json")
     let cfg_path: str = pjoin_os(inst_dir, "instance.cfg")
     let patch_path: str = pjoin_os(pjoin_os(inst_dir, "patches"), prism_patch_filename(mc_ver))
@@ -2584,7 +2670,11 @@ priv fn cmd_install(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
         return 2u8
     }
 
-    let patch_json: str = if mvmap_path.len() == 0u64 {
+    // Emit JVM flags only in instance.cfg JvmArgs for com.marrow.agent.json (1.21.1 / 26.1.2)
+    // unless --patch-jvm-args is passed, so PrismLauncher does not inject -javaagent twice.
+    // Keep +jvmArgs in 1.7.10 com.marrow.host17.json to match existing host17 expectations.
+    let emit_patch_jvm_args: bool = patch_jvm_args || launcher.is_mc_1_7_10(mc_ver)
+    let patch_json: str = if emit_patch_jvm_args && mvmap_path.len() == 0u64 {
         gen_prism_patch_json_with_opts(mc_ver, agent_jar, dll_path, clot_path, resolved_game_dir)
     } else {
         gen_prism_patch_json_full(PrismLaunchSpec {
@@ -2594,7 +2684,7 @@ priv fn cmd_install(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
             clot_path: clot_path.clone(),
             mvmap_path: mvmap_path.clone(),
             game_dir: resolved_game_dir.clone(),
-        })
+        }, emit_patch_jvm_args)
     }
     let new_pack_json: str = merge_mmc_pack_json(existing_pack, mc_ver)
     let existing_cfg: str = fs_read_text(cfg_path) ?? ""
@@ -3121,25 +3211,44 @@ test "cli_install_prism_1_21_1_dll_lwjgl_341_and_abs_jar" {
 
         let patch_disk: str = match fs_read_text(pjoin_os(pjoin_os(inst_dir, "patches"), "com.marrow.agent.json")) { .Some(t) => t, .None => "" }
         assert is_valid_json_text(patch_disk)
-        assert patch_disk.contains("-Dmarrow.dll=")
-        assert !patch_disk.contains("-Dmarrow.native=")
-        assert !patch_disk.contains("\"-javaagent:marrow-agent.jar\"")
+        assert !patch_disk.contains("\"+jvmArgs\"")
+        assert !patch_disk.contains("-javaagent:")
+        assert !patch_disk.contains("-Dmarrow.dll=")
         let copied_abs: str = prism_to_abs_path(copied_jar)
         assert prism_is_abs_path(copied_abs)
-        let jb: std.bytes.Bytes = std.bytes.Bytes.new()
-        let expected_arg: str = "-javaagent:"
-        expected_arg.push(copied_abs)
-        json_push_str(mut jb, expected_arg)
-        assert patch_disk.contains(bytes_to_str_lossy(jb))
+        let copied_fwd: str = prism_fwd_slashes(copied_abs)
 
         let cfg_disk: str = match fs_read_text(pjoin_os(inst_dir, "instance.cfg")) { .Some(t) => t, .None => "" }
         assert cfg_disk.contains("InstanceType=OneSix\n")
         assert cfg_disk.contains("name=Marrow 1.21.1 Test\n")
         assert cfg_disk.contains("OverrideJavaArgs=true\n")
         assert cfg_disk.contains("--enable-native-access=ALL-UNNAMED")
+        assert cfg_disk.contains("-Xss8m")
         assert cfg_disk.contains("-javaagent:")
+        assert cfg_disk.contains(copied_fwd)
+        assert !cfg_disk.contains("-javaagent:marrow-agent.jar")
         assert cfg_disk.contains("-Dmarrow.dll=")
+        assert !cfg_disk.contains("-Dmarrow.native=")
         assert cfg_disk.contains("-Dmarrow.mc=1.21.1")
+
+        // Opt-in --patch-jvm-args writes +jvmArgs with the absolute agent path into com.marrow.agent.json.
+        assert cmd_install([
+            "install", "--prism", "1.21.1",
+            "--prism-dir", prism_root.clone(),
+            "--name", "Marrow 1.21.1 Test",
+            "--agent-jar", src_jar.clone(),
+            "--dll", src_dll.clone(),
+            "--patch-jvm-args",
+        ]) == 0u8
+        let patch_with_args: str = match fs_read_text(pjoin_os(pjoin_os(inst_dir, "patches"), "com.marrow.agent.json")) { .Some(t) => t, .None => "" }
+        assert is_valid_json_text(patch_with_args)
+        assert patch_with_args.contains("\"+jvmArgs\"")
+        assert patch_with_args.contains("-Dmarrow.dll=")
+        let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+        let expected_arg: str = "-javaagent:"
+        expected_arg.push(copied_abs)
+        json_push_str(mut jb, expected_arg)
+        assert patch_with_args.contains(bytes_to_str_lossy(jb))
     }
 }
 
@@ -3290,14 +3399,22 @@ test "cli_install_prism_defaults_to_core_jar_and_legacy_flag" {
             assert cmd_install(["install", "--prism", "1.21.1", "--prism-dir", prism_root.clone(), "--name", "Def21"]) == 0u8
             let inst21: str = pjoin_os(pjoin_os(prism_root, "instances"), "Def21")
             let patch21: str = fs_read_text(pjoin_os(pjoin_os(inst21, "patches"), "com.marrow.agent.json")) ?? ""
-            assert patch21.contains("marrow-agent-core.jar")
-            assert patch21.contains("--enable-native-access=ALL-UNNAMED")
+            let cfg21: str = fs_read_text(pjoin_os(inst21, "instance.cfg")) ?? ""
+            assert is_valid_json_text(patch21)
+            assert !patch21.contains("\"+jvmArgs\"")
+            assert cfg21.contains("marrow-agent-core.jar")
+            assert cfg21.contains("--enable-native-access=ALL-UNNAMED")
+            assert cfg21.contains("-Xss8m")
 
             assert cmd_install(["install", "--prism", "26.1.2", "--prism-dir", prism_root.clone(), "--name", "Def26"]) == 0u8
             let inst26: str = pjoin_os(pjoin_os(prism_root, "instances"), "Def26")
             let patch26: str = fs_read_text(pjoin_os(pjoin_os(inst26, "patches"), "com.marrow.agent.json")) ?? ""
-            assert patch26.contains("marrow-agent-core.jar")
-            assert patch26.contains("--enable-native-access=ALL-UNNAMED")
+            let cfg26: str = fs_read_text(pjoin_os(inst26, "instance.cfg")) ?? ""
+            assert is_valid_json_text(patch26)
+            assert !patch26.contains("\"+jvmArgs\"")
+            assert cfg26.contains("marrow-agent-core.jar")
+            assert cfg26.contains("--enable-native-access=ALL-UNNAMED")
+            assert cfg26.contains("-Xss8m")
 
             // --legacy-agent selects marrow-agent17.jar on 1.7.10 (still omitting --enable-native-access)
             // and marrow-agent.jar on 1.21.1.
@@ -3313,9 +3430,12 @@ test "cli_install_prism_defaults_to_core_jar_and_legacy_flag" {
             assert cmd_install(["install", "--prism", "1.21.1", "--legacy-agent", "--prism-dir", prism_root.clone(), "--name", "Leg21"]) == 0u8
             let leg21: str = pjoin_os(pjoin_os(prism_root, "instances"), "Leg21")
             let leg_patch21: str = fs_read_text(pjoin_os(pjoin_os(leg21, "patches"), "com.marrow.agent.json")) ?? ""
-            assert leg_patch21.contains("marrow-agent.jar")
-            assert !leg_patch21.contains("marrow-agent-core.jar")
-            assert leg_patch21.contains("--enable-native-access=ALL-UNNAMED")
+            let leg_cfg21: str = fs_read_text(pjoin_os(leg21, "instance.cfg")) ?? ""
+            assert is_valid_json_text(leg_patch21)
+            assert !leg_patch21.contains("\"+jvmArgs\"")
+            assert leg_cfg21.contains("marrow-agent.jar")
+            assert !leg_cfg21.contains("marrow-agent-core.jar")
+            assert leg_cfg21.contains("--enable-native-access=ALL-UNNAMED")
 
             // --agent-jar overrides the default and preserves the custom filename when staged.
             let custom_src: str = pjoin(base, "custom-agent.jar")
@@ -3429,6 +3549,7 @@ priv fn assert_prism_layout_idempotent(
     assert !cfg1.contains("-Dmarrow.runtime=old.dll")
     assert !cfg1.contains("-Dmarrow.mc=1.0.0")
     assert !cfg1.contains("-Xbootclasspath/a:")
+    assert std.text.count(cfg1, "-Xss8m") == 1u64
     assert std.text.count(cfg1, "-javaagent:") == 1u64
     assert std.text.count(cfg1, "-Dmarrow.dll=") == 1u64
     assert std.text.count(cfg1, "-Dmarrow.mc=") == 1u64
@@ -3691,6 +3812,79 @@ test "cli_install_prism_idempotent_layouts_pack_shaders_loaders_and_traversal" {
             assert std.text.count(sec_merged.text, "InstanceType=") == 1u64
             assert std.text.count(sec_merged.text, "OverrideJavaArgs=true") == 1u64
             assert std.text.count(sec_merged.text, "JvmArgs=") == 1u64
+            assert std.text.count(sec_merged.text, "-Xss8m") == 1u64
+
+            // (g) prism_merge_instance_cfg injects -Xss8m idempotently and respects custom -Xss16m.
+            let sec_managed: Vec<str> = ["--enable-native-access=ALL-UNNAMED", "-javaagent:marrow/marrow-agent-core.jar", "-Dmarrow.mc=1.21.1"]
+            let sec_merged2: MergedPrismCfg = prism_merge_instance_cfg(
+                sec_merged.text,
+                "Sec",
+                sec_spec,
+                sec_managed,
+            )
+            assert sec_merged2.text == sec_merged.text
+            assert std.text.count(sec_merged2.text, "-Xss8m") == 1u64
+
+            let custom_xss: MergedPrismCfg = prism_merge_instance_cfg(
+                "InstanceType=OneSix\nname=Sec\nJvmArgs=\"-Xmx4G -Xss16m\"\n",
+                "Sec",
+                sec_spec,
+                sec_managed,
+            )
+            assert std.text.count(custom_xss.text, "-Xss16m") == 1u64
+            assert !custom_xss.text.contains("-Xss8m")
+            let custom_xss2: MergedPrismCfg = prism_merge_instance_cfg(
+                custom_xss.text,
+                "Sec",
+                sec_spec,
+                sec_managed,
+            )
+            assert custom_xss2.text == custom_xss.text
+
+            let both_xss: MergedPrismCfg = prism_merge_instance_cfg(
+                "InstanceType=OneSix\nname=Sec\nJvmArgs=\"-Xss8m -Xss16m\"\n",
+                "Sec",
+                sec_spec,
+                sec_managed,
+            )
+            assert std.text.count(both_xss.text, "-Xss16m") == 1u64
+            assert !both_xss.text.contains("-Xss8m")
+
+            // (h) -h and --help print usage to stdout and exit 0.
+            let _ = install_capture_take(out_cap)
+            let _ = install_capture_take(err_cap)
+            assert cmd_install(["install", "--help"]) == 0u8
+            let help_out: str = install_capture_take(out_cap)
+            let help_err: str = install_capture_take(err_cap)
+            assert help_out.contains("usage: marrow install --prism")
+            assert help_err.len() == 0u64
+            assert cmd_install(["install", "-h"]) == 0u8
+            assert install_capture_take(out_cap).contains("usage: marrow install --prism")
+
+            // (i) --prism <existing_dir> --mc 1.21.1 targets that directory directly (either flag order).
+            let direct_dir: str = pjoin(base, "direct-inst")
+            assert fs_mkdir_all(direct_dir)
+            assert cmd_install([
+                "install", "--prism", direct_dir.clone(), "--mc", "1.21.1",
+                "--agent-jar", src_agent.clone(),
+            ]) == 0u8
+            let direct_cfg1: str = fs_read_text(pjoin_os(direct_dir, "instance.cfg")) ?? ""
+            assert direct_cfg1.contains("name=direct-inst\n")
+            assert direct_cfg1.contains("-Dmarrow.mc=1.21.1")
+            assert direct_cfg1.contains("-Xss8m")
+            let direct_patch: str = fs_read_text(pjoin_os(pjoin_os(direct_dir, "patches"), "com.marrow.agent.json")) ?? ""
+            assert is_valid_json_text(direct_patch)
+            assert !direct_patch.contains("\"+jvmArgs\"")
+            assert cmd_install([
+                "install", "--mc", "1.21.1", "--prism", direct_dir.clone(),
+                "--agent-jar", src_agent.clone(),
+            ]) == 0u8
+            assert (fs_read_text(pjoin_os(direct_dir, "instance.cfg")) ?? "") == direct_cfg1
+
+            // Missing dir, traversal dir, and --prism <dir> + --prism-dir conflict exit 2.
+            assert cmd_install(["install", "--prism", pjoin(base, "no-such-dir"), "--mc", "1.21.1"]) == 2u8
+            assert cmd_install(["install", "--prism", "${base}/../escape", "--mc", "1.21.1"]) == 2u8
+            assert cmd_install(["install", "--prism", direct_dir, "--mc", "1.21.1", "--prism-dir", prism_root.clone()]) == 2u8
         }
     }
 }
