@@ -1484,3 +1484,87 @@ test "compat review v1 finding 4: function-like macro parameters seed body shado
     assert !r4.source.contains("uniform vec3 chunkOffset;")
 }
 
+test "compat unbraced for loop restores shadow mask" {
+    let opts: UpgradeOpts = tc_opts(330u16, true, false)
+
+    // 1. Empty statement body: loop-init vaUV2 ends at the semicolon.
+    let empty_body: str = "in vec2 vaUV2; void main(){ for(int vaUV2=0; vaUV2<2; ++vaUV2) ; gl_Position=vec4(vaUV2,0.0,1.0); }\n"
+    let r1: UpgradeResult = upgrade_to_core_with_layout(empty_body, .Vertex, opts, .Block)
+    assert tc_count_substr(r1.source, "layout(location = 3) in ivec2 aLightmap;") == 1u64
+    assert !r1.source.contains("in vec2 vaUV2;")
+    assert r1.source.contains("for(int vaUV2=0; vaUV2<2; ++vaUV2) ;")
+    assert r1.source.contains("gl_Position=vec4(vec2(aLightmap),0.0,1.0);")
+    assert !upgrade_to_core_with_layout(r1.source, .Vertex, opts, .Block).changed
+
+    // 2. Single expression statement body: shadowed inside body, restored after semicolon.
+    let expr_body: str = "#version 150\nin vec2 vaUV2;\nvoid main() { int s = 0; for (int vaUV2 = 0; vaUV2 < 2; ++vaUV2) s += vaUV2; gl_Position = vec4(vaUV2, float(s), 1.0); }\n"
+    let r2: UpgradeResult = upgrade_to_core_with_layout(expr_body, .Vertex, opts, .Block)
+    assert r2.source.contains("s += vaUV2;")
+    assert r2.source.contains("gl_Position = vec4(vec2(aLightmap), float(s), 1.0);")
+    assert !upgrade_to_core_with_layout(r2.source, .Vertex, opts, .Block).changed
+
+    // 3. Nested unbraced for loops (both expression body and braced inner body).
+    let nested_expr: str = "#version 150\nin vec2 vaUV2;\nin vec2 vaUV1;\nvoid main() { int s = 0; for (int vaUV2 = 0; vaUV2 < 2; ++vaUV2) for (int vaUV1 = 0; vaUV1 < 2; ++vaUV1) s += vaUV2 + vaUV1; gl_Position = vec4(vaUV2, vaUV1); }\n"
+    let r3: UpgradeResult = upgrade_to_core_with_layout(nested_expr, .Vertex, opts, .NewEntity)
+    assert r3.source.contains("s += vaUV2 + vaUV1;")
+    assert r3.source.contains("gl_Position = vec4(vec2(aLightmap), vec2(aOverlay));")
+    assert !upgrade_to_core_with_layout(r3.source, .Vertex, opts, .NewEntity).changed
+
+    let nested_blk: str = "#version 150\nin vec2 vaUV2;\nvoid main() { int s = 0; for (int vaUV2 = 0; vaUV2 < 2; ++vaUV2) for (int i = 0; i < 2; ++i) { s += vaUV2 + i; } gl_Position = vec4(vaUV2, 0.0, 1.0); }\n"
+    let r4: UpgradeResult = upgrade_to_core_with_layout(nested_blk, .Vertex, opts, .Block)
+    assert r4.source.contains("{ s += vaUV2 + i; }")
+    assert r4.source.contains("gl_Position = vec4(vec2(aLightmap), 0.0, 1.0);")
+
+    // 4. Unbraced for wrapping if / else if / else (braced and unbraced) and dangling else.
+    let if_else: str = "#version 150\nin vec2 vaUV2;\nvoid main() { int s = 0; for (int vaUV2 = 0; vaUV2 < 2; ++vaUV2) if (vaUV2 == 0) s += vaUV2; else if (vaUV2 == 1) { s += vaUV2 * 2; } else s -= vaUV2; gl_Position = vec4(vaUV2, 0.0, 1.0); }\n"
+    let r5: UpgradeResult = upgrade_to_core_with_layout(if_else, .Vertex, opts, .Block)
+    assert r5.source.contains("if (vaUV2 == 0) s += vaUV2;")
+    assert r5.source.contains("{ s += vaUV2 * 2; }")
+    assert r5.source.contains("else s -= vaUV2;")
+    assert r5.source.contains("gl_Position = vec4(vec2(aLightmap), 0.0, 1.0);")
+
+    let dangling: str = "#version 150\nin vec2 vaUV2;\nvoid main() { int s = 0; for (int vaUV2 = 0; vaUV2 < 2; ++vaUV2) if (s == 0) if (vaUV2 == 0) s = vaUV2; else s = vaUV2 + 1; gl_Position = vec4(vaUV2, 0.0, 1.0); }\n"
+    let r6: UpgradeResult = upgrade_to_core_with_layout(dangling, .Vertex, opts, .Block)
+    assert r6.source.contains("else s = vaUV2 + 1;")
+    assert r6.source.contains("gl_Position = vec4(vec2(aLightmap), 0.0, 1.0);")
+
+    // 5. Unbraced for wrapping if without else followed by an identifier starting with "else".
+    let no_else: str = "#version 150\nin vec2 vaUV2;\nvoid main() { int elsewhere = 0; for (int vaUV2 = 0; vaUV2 < 2; ++vaUV2) if (vaUV2 > 0) elsewhere += vaUV2; elsewhere += int(vaUV2.x); gl_Position = vec4(float(elsewhere)); }\n"
+    let r7: UpgradeResult = upgrade_to_core_with_layout(no_else, .Vertex, opts, .Block)
+    assert r7.source.contains("elsewhere += vaUV2;")
+    assert r7.source.contains("elsewhere += int(vec2(aLightmap).x);")
+
+    // 6. Unbraced for wrapping do-while and while loops.
+    let do_blk: str = "#version 150\nin vec2 vaUV2;\nvoid main() { int s = 0; for (int vaUV2 = 0; vaUV2 < 2; ++vaUV2) do { s += vaUV2; } while (vaUV2 < 0); gl_Position = vec4(vaUV2, 0.0, 1.0); }\n"
+    let r8: UpgradeResult = upgrade_to_core_with_layout(do_blk, .Vertex, opts, .Block)
+    assert r8.source.contains("do { s += vaUV2; } while (vaUV2 < 0);")
+    assert r8.source.contains("gl_Position = vec4(vec2(aLightmap), 0.0, 1.0);")
+
+    let do_expr: str = "#version 150\nin vec2 vaUV2;\nvoid main() { int s = 0; for (int vaUV2 = 0; vaUV2 < 2; ++vaUV2) do s += vaUV2; while (vaUV2 < 0); gl_Position = vec4(vaUV2, 0.0, 1.0); }\n"
+    let r9: UpgradeResult = upgrade_to_core_with_layout(do_expr, .Vertex, opts, .Block)
+    assert r9.source.contains("do s += vaUV2; while (vaUV2 < 0);")
+    assert r9.source.contains("gl_Position = vec4(vec2(aLightmap), 0.0, 1.0);")
+
+    let while_body: str = "#version 150\nin vec2 vaUV2;\nvoid main() { int s = 0; for (int vaUV2 = 0; vaUV2 < 2; ++vaUV2) while (vaUV2 < 0) s += vaUV2; gl_Position = vec4(vaUV2, 0.0, 1.0); }\n"
+    let r10: UpgradeResult = upgrade_to_core_with_layout(while_body, .Vertex, opts, .Block)
+    assert r10.source.contains("while (vaUV2 < 0) s += vaUV2;")
+    assert r10.source.contains("gl_Position = vec4(vec2(aLightmap), 0.0, 1.0);")
+
+    // 7. Unbraced for wrapping switch statement.
+    let sw_body: str = "#version 150\nin vec2 vaUV2;\nvoid main() { int s = 0; for (int vaUV2 = 0; vaUV2 < 2; ++vaUV2) switch (vaUV2) { default: s += vaUV2; break; } gl_Position = vec4(vaUV2, 0.0, 1.0); }\n"
+    let r11: UpgradeResult = upgrade_to_core_with_layout(sw_body, .Vertex, opts, .Block)
+    assert r11.source.contains("default: s += vaUV2; break;")
+    assert r11.source.contains("gl_Position = vec4(vec2(aLightmap), 0.0, 1.0);")
+
+    // 8. Outer if/else where only the then-branch is an unbraced for loop.
+    let outer_else: str = "#version 150\nin vec2 vaUV2;\nvoid main() { if (true) for (int vaUV2 = 0; vaUV2 < 2; ++vaUV2) ; else gl_Position = vec4(vaUV2, 0.0, 1.0); }\n"
+    let r12: UpgradeResult = upgrade_to_core_with_layout(outer_else, .Vertex, opts, .Block)
+    assert r12.source.contains("else gl_Position = vec4(vec2(aLightmap), 0.0, 1.0);")
+
+    // 9. Function parameter already named vaUV2 stays shadowed after an unbraced for loop.
+    let keep_param: str = "#version 150\nin vec2 vaUV2;\nvec2 f(vec2 vaUV2) { for (int vaUV2 = 0; vaUV2 < 2; ++vaUV2) ; return vaUV2; }\nvoid main() { gl_Position = vec4(f(vaUV2), 0.0, 1.0); }\n"
+    let r13: UpgradeResult = upgrade_to_core_with_layout(keep_param, .Vertex, opts, .Block)
+    assert r13.source.contains("return vaUV2;")
+    assert r13.source.contains("f(vec2(aLightmap))")
+}
+

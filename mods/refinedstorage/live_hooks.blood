@@ -6868,50 +6868,147 @@ priv fn rlh_bag_add(mut bag: Vec<(u64, i64)>, k: u64, delta: i64) {
     bag.push((k, delta))
 }
 
+priv fn rlh_push_unique_u64(mut out: Vec<u64>, v: u64) {
+    let i: u64 = 0u64
+    while i < out.len() {
+        if out[i] == v {
+            return
+        }
+        i += 1u64
+    }
+    out.push(v)
+}
+
+priv fn rlh_collect_fuzzy_candidates(
+    st: RsLiveState,
+    can_extract_storage: bool,
+    template: resource.ResourceKey,
+) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    let extra: Vec<u64> = Vec.new<u64>()
+    let base_bits: u64 = resource.key_base(template).bits
+    if can_extract_storage {
+        let i: u64 = 0u64
+        while i < st.world.storage.view.keys.len() {
+            let kb: u64 = st.world.storage.view.keys[i]
+            if kb != 0u64
+                && kb != 0xFFFF_FFFF_FFFF_FFFFu64
+                && st.world.storage.view.amounts[i] > st.world.storage.view.reserved[i]
+                && resource.key_base(resource.key_from_bits(kb)).bits == base_bits
+            {
+                if kb == template.bits {
+                    rlh_push_unique_u64(mut out, kb)
+                } else {
+                    rlh_push_unique_u64(mut extra, kb)
+                }
+            }
+            i += 1u64
+        }
+    }
+    let pi: u64 = 0u64
+    while pi < st.player_inv.keys.len() {
+        let kb: u64 = st.player_inv.keys[pi]
+        if kb != 0u64
+            && st.player_inv.amounts[pi] > 0i64
+            && resource.key_base(resource.key_from_bits(kb)).bits == base_bits
+        {
+            if kb == template.bits {
+                rlh_push_unique_u64(mut out, kb)
+            } else {
+                rlh_push_unique_u64(mut extra, kb)
+            }
+        }
+        pi += 1u64
+    }
+    if extra.len() > 1u64 {
+        std.slice.sort_u64(mut extra.view_of_mut())
+    }
+    let ei: u64 = 0u64
+    while ei < extra.len() {
+        out.push(extra[ei])
+        ei += 1u64
+    }
+    out
+}
+
+priv fn rlh_exact_key_available_for_transfer(
+    mut st: RsLiveState,
+    can_extract_storage: bool,
+    rk: resource.ResourceKey,
+    claimed: [(u64, i64)],
+    need: i64,
+) -> bool {
+    if !resource.key_is_valid(rk) || need <= 0i64 {
+        return false
+    }
+    let s_avail: i64 = if can_extract_storage {
+        rlh_simulate_extract_confirmed(mut st, rk, resource.I64_MAX, true)
+    } else {
+        0i64
+    }
+    let p_avail: i64 = resource.Inventory.count_of(st.player_inv, rk, true)
+    let used: i64 = rlh_bag_get(claimed, rk.bits)
+    let avail: i64 = resource.sat_add_i64(s_avail, p_avail)
+    avail >= used && avail - used >= need
+}
+
+priv fn rlh_pick_concrete_key_for_template(
+    mut st: RsLiveState,
+    can_extract_storage: bool,
+    template: resource.ResourceKey,
+    match_meta: bool,
+    claimed: [(u64, i64)],
+    need: i64,
+) -> Option<resource.ResourceKey> {
+    if !resource.key_is_valid(template) {
+        return .None
+    }
+    if match_meta {
+        if rlh_exact_key_available_for_transfer(mut st, can_extract_storage, template, claimed, need) {
+            return .Some(template)
+        }
+        return .None
+    }
+    let cands: Vec<u64> = rlh_collect_fuzzy_candidates(st, can_extract_storage, template)
+    let ci: u64 = 0u64
+    while ci < cands.len() {
+        let rk: resource.ResourceKey = resource.key_from_bits(cands[ci])
+        if rlh_exact_key_available_for_transfer(mut st, can_extract_storage, rk, claimed, need) {
+            return .Some(rk)
+        }
+        ci += 1u64
+    }
+    .None
+}
+
 priv fn rlh_find_ingredient_key_for_transfer(
     mut st: RsLiveState,
     can_extract_storage: bool,
     ing: craft.Ingredient,
     claimed: [(u64, i64)],
+    pinned_key: u64,
 ) -> Option<resource.ResourceKey> {
     if ing.count <= 0i64 {
         return .None
     }
-    if !ing.is_tag {
-        let rk: resource.ResourceKey = resource.key_from_bits(ing.key_or_tag)
-        if !resource.key_is_valid(rk) {
-            return .None
-        }
-        let s_avail: i64 = if can_extract_storage {
-            rlh_simulate_extract_confirmed(mut st, rk, resource.I64_MAX, ing.match_meta)
-        } else {
-            0i64
-        }
-        let p_avail: i64 = resource.Inventory.count_of(st.player_inv, rk, ing.match_meta)
-        let used: i64 = rlh_bag_get(claimed, rk.bits)
-        let avail: i64 = resource.sat_add_i64(s_avail, p_avail)
-        if avail >= used && avail - used >= ing.count {
+    if pinned_key != 0u64 {
+        let rk: resource.ResourceKey = resource.key_from_bits(pinned_key)
+        if rlh_exact_key_available_for_transfer(mut st, can_extract_storage, rk, claimed, ing.count) {
             return .Some(rk)
         }
         return .None
+    }
+    if !ing.is_tag {
+        let tmpl: resource.ResourceKey = resource.key_from_bits(ing.key_or_tag)
+        return rlh_pick_concrete_key_for_template(mut st, can_extract_storage, tmpl, ing.match_meta, claimed, ing.count)
     }
     let (lo, hi): (u32, u32) = craft.TagStore.members_range(st.world.tags, ing.key_or_tag)
     let mi: u32 = lo
     while mi < hi {
         let mk: u64 = craft.TagStore.member_at(st.world.tags, mi)
-        let rk: resource.ResourceKey = resource.key_from_bits(mk)
-        if resource.key_is_valid(rk) {
-            let s_avail: i64 = if can_extract_storage {
-                rlh_simulate_extract_confirmed(mut st, rk, resource.I64_MAX, ing.match_meta)
-            } else {
-                0i64
-            }
-            let p_avail: i64 = resource.Inventory.count_of(st.player_inv, rk, ing.match_meta)
-            let used: i64 = rlh_bag_get(claimed, mk)
-            let avail: i64 = resource.sat_add_i64(s_avail, p_avail)
-            if avail >= used && avail - used >= ing.count {
-                return .Some(rk)
-            }
+        let tmpl: resource.ResourceKey = resource.key_from_bits(mk)
+        if rlh_pick_concrete_key_for_template(mut st, can_extract_storage, tmpl, ing.match_meta, claimed, ing.count) is .Some(rk) {
+            return .Some(rk)
         }
         mi += 1u32
     }
@@ -7125,6 +7222,9 @@ pub fn rs_handle_jei_transfer_v2(
     }
 
     let can_extract_s: bool = st.world.network_active && rlh_has_perm_for(st, actor_hi, actor_lo, PERM_EXTRACT)
+    if can_extract_s && st.world.nodes.ext_node.len() > 0u64 {
+        let _: u32 = RsWorld.sync_external_storages(mut st.world, st.ext_invs.view_of())
+    }
     let slot_keys: [u64; 9] = [0u64; 9]
     let slot_counts: [i64; 9] = [0i64; 9]
     let claimed: Vec<(u64, i64)> = Vec.new<(u64, i64)>()
@@ -7148,7 +7248,8 @@ pub fn rs_handle_jei_transfer_v2(
                 s += 1u64
                 continue
             }
-            match rlh_find_ingredient_key_for_transfer(mut st, can_extract_s, ing, step_claimed.view_of()) {
+            let pinned: u64 = if batches > 0i64 { slot_keys[s] } else { 0u64 }
+            match rlh_find_ingredient_key_for_transfer(mut st, can_extract_s, ing, step_claimed.view_of(), pinned) {
                 .Some(rk) => {
                     if batches > 0i64 && slot_keys[s] != rk.bits {
                         step_ok = false
@@ -7206,17 +7307,18 @@ pub fn rs_handle_jei_transfer_v2(
     let short_count: u8 = 0u8
     let s: u64 = 0u64
     while s < in_len {
-        let ing: craft.Ingredient = st.world.recipes.ingredients[in_off + s]
+        // Extract each reserved concrete variant with match_meta = true so neither the matrix
+        // slot nor a rollback refund can substitute a different metadata variant.
         let rk: resource.ResourceKey = resource.key_from_bits(slot_keys[s])
         let need: i64 = slot_counts[s]
         let got_s: i64 = if can_extract_s {
-            rlh_extract_confirmed(mut st, rk, need, ing.match_meta)
+            rlh_extract_confirmed(mut st, rk, need, true)
         } else {
             0i64
         }
         let rem: i64 = need - got_s
         let got_p: i64 = if rem > 0i64 {
-            resource.Inventory.extract(mut st.player_inv, rk, rem, ing.match_meta, false)
+            resource.Inventory.extract(mut st.player_inv, rk, rem, true, false)
         } else {
             0i64
         }

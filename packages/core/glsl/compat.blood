@@ -523,6 +523,27 @@ priv struct CompatLayoutItem {
     priv value: u32,
 }
 
+priv const CS_CTRL_NONE: u8 = 0u8
+priv const CS_CTRL_FOR: u8 = 1u8
+priv const CS_CTRL_IF: u8 = 2u8
+priv const CS_CTRL_WHILE: u8 = 3u8
+priv const CS_CTRL_SWITCH: u8 = 4u8
+
+priv const CS_SCOPE_SIMPLE: u8 = 1u8
+priv const CS_SCOPE_IF: u8 = 2u8
+priv const CS_SCOPE_IF_WAIT_ELSE: u8 = 3u8
+priv const CS_SCOPE_DO: u8 = 4u8
+priv const CS_SCOPE_DO_WAIT_WHILE: u8 = 5u8
+priv const CS_SCOPE_DO_WHILE_COND: u8 = 6u8
+
+@derive(Copy, Eq)
+priv struct CompatStmtScope {
+    priv brace_depth: u32,
+    priv kind: u8,
+    priv has_mask: bool,
+    priv saved_mask: u32,
+}
+
 /// Mutable scanner and rewrite state for a single `upgrade_to_core` invocation.
 priv struct CompatState {
     priv stage: GlslStage,
@@ -556,10 +577,10 @@ priv struct CompatState {
     priv stmt_type_tag: u8,
     priv cur_fn_local_mask: u32,
     priv local_scope_masks: Vec<u32>,
-    priv for_header_state: u8,
-    priv for_saved_mask: u32,
-    priv has_pending_block_mask: bool,
-    priv pending_block_mask: u32,
+    priv ctrl_header_kind: u8,
+    priv ctrl_header_state: u8,
+    priv ctrl_saved_mask: u32,
+    priv stmt_scopes: Vec<CompatStmtScope>,
     priv wrap_close_depths: Vec<u32>,
     priv prev_was_dot: bool,
     priv prev_was_interp: bool,
@@ -3110,6 +3131,45 @@ priv fn compat_rewrite_ident(
     ident_end
 }
 
+priv fn compat_stmt_scope_active(st: CompatState) -> bool {
+    let n: u64 = st.stmt_scopes.len()
+    n > 0u64 && st.stmt_scopes[n - 1u64].brace_depth == st.brace_depth
+}
+
+priv fn compat_peek_else(raw: [u8], pos: u64, limit: u64) -> bool {
+    let next_p: u64 = compat_skip_ws_comments(raw, pos, limit)
+    if next_p >= limit || !is_ident_start(raw[next_p]) {
+        return false
+    }
+    let ie: u64 = scan_ident_end(raw, next_p, limit)
+    compat_bytes_eq(raw[next_p..ie], "else")
+}
+
+priv fn compat_finish_stmt(raw: [u8], after_pos: u64, limit: u64, mut st: CompatState) {
+    while st.stmt_scopes.len() > 0u64 {
+        let top_idx: u64 = st.stmt_scopes.len() - 1u64
+        let top: CompatStmtScope = st.stmt_scopes[top_idx]
+        if top.brace_depth != st.brace_depth {
+            break
+        }
+        if top.kind == CS_SCOPE_IF {
+            if compat_peek_else(raw, after_pos, limit) {
+                st.stmt_scopes[top_idx].kind = CS_SCOPE_IF_WAIT_ELSE
+                break
+            }
+        } else if top.kind == CS_SCOPE_DO {
+            st.stmt_scopes[top_idx].kind = CS_SCOPE_DO_WAIT_WHILE
+            break
+        } else if top.kind == CS_SCOPE_IF_WAIT_ELSE || top.kind == CS_SCOPE_DO_WAIT_WHILE {
+            break
+        }
+        let popped: CompatStmtScope = st.stmt_scopes.pop() catch { NotFound => break }
+        if popped.has_mask {
+            st.cur_fn_local_mask = popped.saved_mask
+        }
+    }
+}
+
 /// Scans and rewrites tokens inside `raw[start..limit]`, using `full_end` as the lookahead
 /// bound for multi-line constructs. When `in_define` is `true`, preprocessor `#` lines are
 /// not dispatched as standalone directives and line splices are copied verbatim.
@@ -3186,10 +3246,49 @@ priv fn compat_emit_tokens(
             let ie: u64 = scan_ident_end(raw, p, limit)
             let tok: [u8] = raw[p..ie]
             if allow_layout && !st.prev_was_dot && st.member_block_depth == 0u32 {
-                if st.brace_depth > 0u32 && st.paren_depth == 0u32 && compat_bytes_eq(tok, "for") {
-                    st.for_header_state = 1u8
-                } else if st.for_header_state == 1u8 {
-                    st.for_header_state = 0u8
+                if st.brace_depth > 0u32 && st.paren_depth == 0u32 {
+                    let active_scope: bool = compat_stmt_scope_active(st)
+                    let top_kind: u8 = if active_scope {
+                        st.stmt_scopes[st.stmt_scopes.len() - 1u64].kind
+                    } else {
+                        0u8
+                    }
+                    if top_kind == CS_SCOPE_IF_WAIT_ELSE && compat_bytes_eq(tok, "else") {
+                        st.stmt_scopes[st.stmt_scopes.len() - 1u64].kind = CS_SCOPE_SIMPLE
+                        st.ctrl_header_kind = CS_CTRL_NONE
+                        st.ctrl_header_state = 0u8
+                    } else if top_kind == CS_SCOPE_DO_WAIT_WHILE && compat_bytes_eq(tok, "while") {
+                        st.stmt_scopes[st.stmt_scopes.len() - 1u64].kind = CS_SCOPE_DO_WHILE_COND
+                        st.ctrl_header_kind = CS_CTRL_NONE
+                        st.ctrl_header_state = 0u8
+                    } else if compat_bytes_eq(tok, "for") {
+                        st.ctrl_header_kind = CS_CTRL_FOR
+                        st.ctrl_header_state = 1u8
+                    } else if compat_bytes_eq(tok, "if") {
+                        st.ctrl_header_kind = CS_CTRL_IF
+                        st.ctrl_header_state = 1u8
+                    } else if compat_bytes_eq(tok, "while") {
+                        st.ctrl_header_kind = CS_CTRL_WHILE
+                        st.ctrl_header_state = 1u8
+                    } else if active_scope && compat_bytes_eq(tok, "switch") {
+                        st.ctrl_header_kind = CS_CTRL_SWITCH
+                        st.ctrl_header_state = 1u8
+                    } else if active_scope && compat_bytes_eq(tok, "do") {
+                        st.stmt_scopes.push(CompatStmtScope {
+                            brace_depth: st.brace_depth,
+                            kind: CS_SCOPE_DO,
+                            has_mask: false,
+                            saved_mask: 0u32,
+                        })
+                        st.ctrl_header_kind = CS_CTRL_NONE
+                        st.ctrl_header_state = 0u8
+                    } else if st.ctrl_header_state == 1u8 {
+                        st.ctrl_header_kind = CS_CTRL_NONE
+                        st.ctrl_header_state = 0u8
+                    }
+                } else if st.ctrl_header_state == 1u8 {
+                    st.ctrl_header_kind = CS_CTRL_NONE
+                    st.ctrl_header_state = 0u8
                 }
                 if st.paren_depth == 0u32 && compat_bytes_eq(tok, "struct") {
                     st.pending_brace_kind = 1u8
@@ -3237,16 +3336,18 @@ priv fn compat_emit_tokens(
             st.prev_was_dot = false
             st.prev_was_interp = false
             st.just_saw_type = false
-            if allow_layout && st.for_header_state == 1u8 {
-                st.for_header_state = 0u8
+            if allow_layout && st.ctrl_header_state == 1u8 {
+                st.ctrl_header_kind = CS_CTRL_NONE
+                st.ctrl_header_state = 0u8
             }
             at_line_start = false
         } else {
             let c: u8 = raw[p]
             compat_mark_code(mut st)
             st.body.push_byte(c)
-            if allow_layout && c != CC_LPAREN && st.for_header_state == 1u8 {
-                st.for_header_state = 0u8
+            if allow_layout && c != CC_LPAREN && st.ctrl_header_state == 1u8 {
+                st.ctrl_header_kind = CS_CTRL_NONE
+                st.ctrl_header_state = 0u8
             }
             if c == CC_LPAREN {
                 if st.just_saw_type && st.paren_depth == 0u32 {
@@ -3255,12 +3356,13 @@ priv fn compat_emit_tokens(
                 if st.pending_brace_kind == 1u8 && st.paren_depth == 0u32 {
                     st.pending_brace_kind = 0u8
                 }
-                if allow_layout && st.for_header_state == 1u8 {
+                if allow_layout && st.ctrl_header_state == 1u8 {
                     if st.paren_depth == 0u32 {
-                        st.for_header_state = 2u8
-                        st.for_saved_mask = st.cur_fn_local_mask
+                        st.ctrl_header_state = 2u8
+                        st.ctrl_saved_mask = st.cur_fn_local_mask
                     } else {
-                        st.for_header_state = 0u8
+                        st.ctrl_header_kind = CS_CTRL_NONE
+                        st.ctrl_header_state = 0u8
                     }
                 }
                 st.paren_depth += 1u32
@@ -3270,12 +3372,19 @@ priv fn compat_emit_tokens(
                 st.paren_depth -= 1u32
                 st.in_type_decl = false
                 st.just_saw_type = false
-                if allow_layout && st.for_header_state == 2u8 && st.paren_depth == 0u32 {
-                    st.for_header_state = 0u8
-                    let next_b: u64 = compat_skip_ws_comments(raw, p + 1u64, limit)
-                    if next_b < limit && raw[next_b] == CC_LBRACE {
-                        st.has_pending_block_mask = true
-                        st.pending_block_mask = st.for_saved_mask
+                if allow_layout && st.ctrl_header_state == 2u8 && st.paren_depth == 0u32 {
+                    let hkind: u8 = st.ctrl_header_kind
+                    st.ctrl_header_kind = CS_CTRL_NONE
+                    st.ctrl_header_state = 0u8
+                    let mask_changed: bool = st.cur_fn_local_mask != st.ctrl_saved_mask
+                    if mask_changed || compat_stmt_scope_active(st) {
+                        let skind: u8 = if hkind == CS_CTRL_IF { CS_SCOPE_IF } else { CS_SCOPE_SIMPLE }
+                        st.stmt_scopes.push(CompatStmtScope {
+                            brace_depth: st.brace_depth,
+                            kind: skind,
+                            has_mask: mask_changed,
+                            saved_mask: st.ctrl_saved_mask,
+                        })
                     }
                 }
                 while st.wrap_close_depths.len() > 0u64 {
@@ -3292,13 +3401,11 @@ priv fn compat_emit_tokens(
                     // At brace_depth 0, retain function parameters for the function body and save 0 to clear them on exit.
                     let save_mask: u32 = if st.brace_depth == 0u32 {
                         0u32
-                    } else if st.has_pending_block_mask {
-                        st.pending_block_mask
                     } else {
                         st.cur_fn_local_mask
                     }
-                    st.has_pending_block_mask = false
-                    st.for_header_state = 0u8
+                    st.ctrl_header_kind = CS_CTRL_NONE
+                    st.ctrl_header_state = 0u8
                     st.local_scope_masks.push(save_mask)
                 }
                 st.brace_depth += 1u32
@@ -3308,6 +3415,7 @@ priv fn compat_emit_tokens(
                 st.in_uniform_decl = false
                 compat_reset_stmt_decl(mut st)
             } else if c == CC_RBRACE {
+                let was_member_block: bool = st.member_block_depth != 0u32 && st.brace_depth == st.member_block_depth
                 if st.brace_depth > 0u32 {
                     st.brace_depth -= 1u32
                 }
@@ -3320,21 +3428,35 @@ priv fn compat_emit_tokens(
                     } else {
                         st.cur_fn_local_mask = 0u32
                     }
+                    while st.stmt_scopes.len() > 0u64 {
+                        let top_idx: u64 = st.stmt_scopes.len() - 1u64
+                        if st.stmt_scopes[top_idx].brace_depth > st.brace_depth {
+                            let _ = st.stmt_scopes.pop() catch { NotFound => break }
+                        } else {
+                            break
+                        }
+                    }
                     if st.brace_depth == 0u32 && st.paren_depth == 0u32 {
                         st.cur_fn_local_mask = 0u32
+                        st.stmt_scopes.clear()
+                    } else if !was_member_block && st.paren_depth == 0u32 {
+                        compat_finish_stmt(raw, p + 1u64, limit, mut st)
                     }
-                    st.has_pending_block_mask = false
-                    st.for_header_state = 0u8
+                    st.ctrl_header_kind = CS_CTRL_NONE
+                    st.ctrl_header_state = 0u8
                 }
                 st.in_uniform_decl = false
                 compat_reset_stmt_decl(mut st)
             } else if c == CC_SEMI {
-                if allow_layout && st.brace_depth == 0u32 && st.paren_depth == 0u32 {
-                    st.cur_fn_local_mask = 0u32
-                }
                 if allow_layout && st.paren_depth == 0u32 {
-                    st.has_pending_block_mask = false
-                    st.for_header_state = 0u8
+                    if st.brace_depth == 0u32 {
+                        st.cur_fn_local_mask = 0u32
+                        st.stmt_scopes.clear()
+                    } else {
+                        compat_finish_stmt(raw, p + 1u64, limit, mut st)
+                    }
+                    st.ctrl_header_kind = CS_CTRL_NONE
+                    st.ctrl_header_state = 0u8
                 }
                 st.in_uniform_decl = false
                 compat_reset_stmt_decl(mut st)
@@ -3617,10 +3739,10 @@ pub fn upgrade_to_core_with_layout(
         stmt_type_tag: 0u8,
         cur_fn_local_mask: 0u32,
         local_scope_masks: Vec.new<u32>(),
-        for_header_state: 0u8,
-        for_saved_mask: 0u32,
-        has_pending_block_mask: false,
-        pending_block_mask: 0u32,
+        ctrl_header_kind: CS_CTRL_NONE,
+        ctrl_header_state: 0u8,
+        ctrl_saved_mask: 0u32,
+        stmt_scopes: Vec.new<CompatStmtScope>(),
         wrap_close_depths: Vec.new<u32>(),
         prev_was_dot: false,
         prev_was_interp: false,
