@@ -1129,6 +1129,54 @@ pub fn rt_flush_pending_component_interns(mut b: HostBridge) -> u64 needs { sys.
     pushed
 }
 
+/// Encodes and pushes one `wire.CMD_CHUNK_FORCE` (`37`) command via `rt_bridge_cmd_push`.
+pub fn rt_push_chunk_force(
+    b: HostBridge,
+    dim: i32,
+    cx: i32,
+    cz: i32,
+    force: bool,
+) -> bool needs { sys.SysC } {
+    let buf: [u8; 16] = [0u8; 16]
+    let written: u64 = wire.encode_cmd_chunk_force(
+        wire.ChunkForceCmd {
+            dim,
+            cx,
+            cz,
+            force: if force { 1u8 } else { 0u8 },
+        },
+        mut buf,
+    )
+    written == wire.CMD_CHUNK_FORCE_BYTES
+        && rt_bridge_cmd_push(b, wire.CMD_CHUNK_FORCE, 0u16, buf)
+}
+
+/// Stages a chunk force-load request in `b.pending_chunk_forces`, coalescing in place when an
+/// entry for `(dim, cx, cz)` is already queued. Rejects new distinct entries once
+/// `marrow.WORLD_MAX_FORCED_CHUNKS` (`4096`) are pending without allocating.
+pub fn rt_stage_pending_chunk_force(
+    mut b: HostBridge,
+    dim: i32,
+    cx: i32,
+    cz: i32,
+    force: bool,
+) -> bool {
+    let i: u64 = 0u64
+    while i < b.pending_chunk_forces.len() {
+        let e: PendingChunkForce = b.pending_chunk_forces[i]
+        if e.dim == dim && e.cx == cx && e.cz == cz {
+            b.pending_chunk_forces[i].force = force
+            return true
+        }
+        i += 1u64
+    }
+    if b.pending_chunk_forces.len() >= marrow.WORLD_MAX_FORCED_CHUNKS {
+        return false
+    }
+    b.pending_chunk_forces.push(PendingChunkForce { dim, cx, cz, force })
+    true
+}
+
 /// Drains `b.pending_chunk_forces` in FIFO order and emits each entry as a `wire.CMD_CHUNK_FORCE`
 /// (`37`) command encoded via `wire.encode_cmd_chunk_force`, returning the count pushed.
 /// Retains any unsent suffix when a dual-domain server ring is not yet bound or the ring is full.
@@ -1150,19 +1198,7 @@ pub fn rt_flush_pending_chunk_forces(mut b: HostBridge) -> u64 needs { sys.SysC 
     let i: u64 = 0u64
     while i < entries.len() {
         let e: PendingChunkForce = entries[i]
-        let buf: [u8; 16] = [0u8; 16]
-        let written: u64 = wire.encode_cmd_chunk_force(
-            wire.ChunkForceCmd {
-                dim: e.dim,
-                cx: e.cx,
-                cz: e.cz,
-                force: if e.force { 1u8 } else { 0u8 },
-            },
-            mut buf,
-        )
-        if written != wire.CMD_CHUNK_FORCE_BYTES
-            || !rt_bridge_cmd_push(b, wire.CMD_CHUNK_FORCE, 0u16, buf)
-        {
+        if !rt_push_chunk_force(b, e.dim, e.cx, e.cz, e.force) {
             break
         }
         pushed += 1u64

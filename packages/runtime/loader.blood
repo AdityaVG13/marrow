@@ -3848,6 +3848,58 @@ priv fn svc_gpu_cleanup_custom_tex(mut b: HostBridge, tex_id: u32) {
     }
 }
 
+@budget(max_heap_allocs: 0)
+priv fn svc_wr_player_selected_slot(b: HostBridge, player_id: u64) -> u32 {
+    if player_id == 0u64 {
+        return 0u32
+    }
+    let raw_slot: u32 = if rt_bridge_uses_live_world(b) {
+        if world_mirror.get_player(b.world_mirror.players, player_id) is .Some(p) {
+            p.selected_slot.to_u32()
+        } else if player_id <= 0xFFFF_FFFFu64 {
+            let eid: u64 = rt_resolve_player_entity_id(b, player_id.to_u32())
+            if eid != 0u64 && eid != player_id {
+                if world_mirror.get_player(b.world_mirror.players, eid) is .Some(p) {
+                    p.selected_slot.to_u32()
+                } else {
+                    0u32
+                }
+            } else {
+                0u32
+            }
+        } else {
+            0u32
+        }
+    } else {
+        let found: Option<u64> = .None
+        let i: u64 = 0u64
+        while i < b.sim.players.len() {
+            if b.sim.players[i].entity_id.bits == player_id {
+                found = .Some(i)
+                break
+            }
+            i += 1u64
+        }
+        if found is .Some(idx) {
+            b.sim.players[idx].selected_slot
+        } else if player_id <= 0xFFFF_FFFFu64 {
+            let j: u64 = 0u64
+            let id32: u32 = player_id.to_u32()
+            while j < b.sim.players.len() {
+                if b.sim.players[j].id == id32 {
+                    found = .Some(j)
+                    break
+                }
+                j += 1u64
+            }
+            if found is .Some(idx) { b.sim.players[idx].selected_slot } else { 0u32 }
+        } else {
+            0u32
+        }
+    }
+    if raw_slot > marrow.PLAYER_MAX_HOTBAR_SLOT { marrow.PLAYER_MAX_HOTBAR_SLOT } else { raw_slot }
+}
+
 priv fn svc_dispatch_world_read(
     bh: u64,
     op: u32,
@@ -4015,6 +4067,18 @@ priv fn svc_dispatch_world_read(
         let out_buf: [u8; 48] = [0u8; 48]
         let _ok: bool = marrow.encode_port_view(mut out_buf, pv)
         svc_reply_bytes(out_ptr, out_cap, out_buf)
+    } else if op == marrow.OP_WR_PLAYER_SELECTED_SLOT {
+        if in_bytes.len() != marrow.PLAYER_SELECTED_SLOT_REQ_WIRE_BYTES {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if out_cap < 4u32 {
+            return abi_vtable.SVC_ERR_TOO_SMALL
+        }
+        let player_id: u64 = wire.get_u64_le(in_bytes, 0u64)
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let slot: u32 = svc_wr_player_selected_slot(b, player_id)
+        std.hot.box_put<HostBridge>(bh, move b)
+        svc_reply_u32(out_ptr, out_cap, slot)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }
@@ -4030,9 +4094,18 @@ priv fn svc_sim_forced_chunk_count(st: marrow.SimState) -> u64 {
     total
 }
 
-priv fn svc_ww_chunk_force(mut b: HostBridge, dim: i32, cx: i32, cz: i32, force: bool) -> bool {
+priv fn svc_ww_chunk_force(mut b: HostBridge, dim: i32, cx: i32, cz: i32, force: bool) -> bool needs { sys.SysC } {
     if b.frame_addr != 0u64 {
-        return false
+        if rt_bridge_has_server_cmd_ring(b) {
+            if b.pending_chunk_forces.len() > 0u64 {
+                let _flushed: u64 = rt_flush_pending_chunk_forces(mut b)
+                if b.pending_chunk_forces.len() > 0u64 {
+                    return false
+                }
+            }
+            return rt_push_chunk_force(b, dim, cx, cz, force)
+        }
+        return rt_stage_pending_chunk_force(mut b, dim, cx, cz, force)
     }
     let key: u64 = marrow.pack_chunk_pos(cx, cz)
     if force {

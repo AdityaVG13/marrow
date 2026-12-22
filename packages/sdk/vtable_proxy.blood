@@ -318,6 +318,8 @@ pub const OP_WR_PLAYER_POS: u32 = 0x070Cu32
 pub const OP_WR_PLAYER_DIM: u32 = 0x070Du32
 /// Opcode for `WorldRead.port_query_neighbor`.
 pub const OP_WR_PORT_QUERY_NEIGHBOR: u32 = 0x070Eu32
+/// Opcode for `WorldRead.player_selected_slot`.
+pub const OP_WR_PLAYER_SELECTED_SLOT: u32 = 0x070Fu32
 
 // --- Service 8: WorldWrite (abi_vtable.SVC_WORLD_WRITE) ---
 
@@ -412,7 +414,7 @@ pub fn op_count_for_service(svc_id: u32) -> u32 {
         4u32 => 4u32,
         5u32 => 33u32,
         6u32 => 16u32,
-        7u32 => 14u32,
+        7u32 => 15u32,
         8u32 => 22u32,
         9u32 => 5u32,
         10u32 => 5u32,
@@ -509,6 +511,8 @@ pub const PORT_REGISTER_REQ_WIRE_BYTES: u64 = 32u64
 pub const PORT_IO_REQ_WIRE_BYTES: u64 = 41u64
 /// Encoded byte length of a `WorldWrite.port_transfer` request (`56` bytes).
 pub const PORT_TRANSFER_REQ_WIRE_BYTES: u64 = 56u64
+/// Encoded byte length of a `WorldRead.player_selected_slot` request (`8` bytes: `player_id: u64`).
+pub const PLAYER_SELECTED_SLOT_REQ_WIRE_BYTES: u64 = 8u64
 /// Encoded byte length of a `WorldWrite.player_effect` request (`24` bytes).
 pub const PLAYER_EFFECT_REQ_WIRE_BYTES: u64 = 24u64
 /// Encoded byte length of a `WorldWrite.port_sync_state` request (`40` bytes).
@@ -580,6 +584,36 @@ priv fn bool_byte(v: bool) -> u8 {
 
 priv fn byte_bool(v: u8) -> bool {
     v != 0u8
+}
+
+@budget(max_heap_allocs: 0)
+priv fn clamp_hotbar_slot(slot: u32) -> u32 {
+    if slot > PLAYER_MAX_HOTBAR_SLOT { PLAYER_MAX_HOTBAR_SLOT } else { slot }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn find_player_idx_u64(st: SimState, player_id: u64) -> Option<u64> {
+    if player_id == 0u64 {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < st.players.len() {
+        if st.players[i].entity_id.bits == player_id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    if player_id <= 0xFFFF_FFFFu64 {
+        let j: u64 = 0u64
+        let id32: u32 = player_id.to_u32()
+        while j < st.players.len() {
+            if st.players[j].id == id32 {
+                return .Some(j)
+            }
+            j += 1u64
+        }
+    }
+    .None
 }
 
 @budget(max_heap_allocs: 0)
@@ -3637,6 +3671,17 @@ pub layer SimHostV2(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             SimPortBus.query_neighbor(st.port_bus, dim, x, y, z, face, domain)
         })
     }
+    fn player_selected_slot(player_id: u64) -> u32 {
+        if player_id == 0u64 {
+            return 0u32
+        }
+        std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+            let .Some(idx) = find_player_idx_u64(st, player_id) else {
+                return 0u32
+            }
+            clamp_hotbar_slot(st.players[idx].selected_slot)
+        })
+    }
 
     // --- 8: WorldWrite ---
     fn set_block(dim: i32, x: i32, y: i32, z: i32, state_id: u32) {
@@ -4480,5 +4525,24 @@ pub fn sim_clear_interned_components(s: std.sync.Shared<std.sync.Mutex<SimState>
     std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
         st.interned_components.clear()
         st.interned_component_bytes = 0u64
+    })
+}
+
+/// Sets the selected hotbar slot (`0..=8`, clamped to `PLAYER_MAX_HOTBAR_SLOT`) for the simulated
+/// player matching `player_id` (by `entity_id.bits` or 32-bit `SimPlayer.id`) on `SimHostV2`.
+/// Ignored when `player_id` is `0` or no matching player exists.
+pub fn sim_set_player_selected_slot(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    player_id: u64,
+    slot: u32,
+) {
+    if player_id == 0u64 {
+        return
+    }
+    let clamped: u32 = clamp_hotbar_slot(slot)
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        if find_player_idx_u64(st, player_id) is .Some(idx) {
+            st.players[idx].selected_slot = clamped
+        }
     })
 }

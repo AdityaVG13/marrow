@@ -748,7 +748,12 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
             assert mrt_svc_dispatch(svc, 0u64, slot, cross_op, 0u64, 0u32, 0u64, 0u32) == abi_vtable.SVC_ERR_UNKNOWN_OP
             svc += 1u32
         }
-        assert total_ops == 135u32
+        assert total_ops == 136u32
+
+        // Contiguous OP_WR_PLAYER_SELECTED_SLOT (0x070F) and bounds check at 0x0710.
+        let wr_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_WORLD_READ)
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_PLAYER_SELECTED_SLOT) == wr_bit
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, 0x0710u32) == 0u64
 
         // Contiguous OP_WW_CHUNK_FORCE (0x0814), OP_WW_COMPONENT_INTERN (0x0815), and OP_WW_SET_DAMAGE_OUT (0x0816).
         let ww_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_WORLD_WRITE)
@@ -844,6 +849,7 @@ test "vtable_dispatch_roundtrip_via_all_11_bmod_layers" {
         nb.sim.dims[0u64].loaded_chunks.insert(marrow.pack_chunk_pos(2i32, -1i32))
         let p_eid: ai.EntityId = ai.EntityWorld.spawn(mut nb.sim.entities, 1u32, 0i32, 0.0, 64.0, 0.0, 0.3f32, 1.8f32, 20.0f32)
         let pl: marrow.SimPlayer = marrow.SimPlayer.new(1u32, 0i32, marrow.Vec3d { x: 0.0, y: 64.0, z: 0.0 }, p_eid)
+        pl.selected_slot = 5u32
         nb.sim.players.push(move pl)
         let pinv: resource.Inventory = resource.Inventory.new(4u64, 64i64)
         resource.Inventory.set(mut pinv, 1u64, resource.ResourceStack { key: item_k, amount: 12i64 })
@@ -1042,7 +1048,7 @@ test "vtable_dispatch_roundtrip_via_all_11_bmod_layers" {
                 assert mid2 == 2u32
                 assert marrow.GpuV2.mesh_unregister(mid2)
 
-                // 7 & 8: WorldRead (14) & WorldWrite (17)
+                // 7 & 8: WorldRead (15) & WorldWrite (17)
                 marrow.WorldWrite.set_block(0i32, 3i32, 10i32, 4i32, 42u32)
                 assert marrow.WorldRead.get_block(0i32, 3i32, 10i32, 4i32) == 42u32
                 marrow.WorldWrite.fill_box(0i32, 0i32, 10i32, 0i32, 1i32, 10i32, 0i32, 7u32)
@@ -1103,6 +1109,8 @@ test "vtable_dispatch_roundtrip_via_all_11_bmod_layers" {
                 assert marrow.WorldWrite.port_insert(0i32, 10i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ITEM, item_k.bits, 0u32, 20i64, false) == 20i64
                 let qv: marrow.PortView = marrow.WorldRead.port_query_neighbor(0i32, 11i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ITEM)
                 assert qv.present && qv.amount == 20i64
+                assert marrow.WorldRead.player_selected_slot(1u64) == 5u32
+                assert marrow.WorldRead.player_selected_slot(p_eid.bits) == 5u32
                 assert marrow.WorldWrite.port_transfer(0i32, 10i32, 64i32, 0i32, mesh.FACE_EAST, 0i32, 11i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ITEM, item_k.bits, 0u32, 8i64) == 8i64
                 assert marrow.WorldWrite.port_extract(0i32, 11i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ITEM, item_k.bits, 0u32, 8i64, false) == 8i64
                 assert marrow.WorldWrite.port_unregister(0i32, 10i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ITEM)
@@ -1136,7 +1144,7 @@ test "vtable_dispatch_roundtrip_via_all_11_bmod_layers" {
         }
 
         let distinct: u64 = std.sync.Shared.with_mutex<Vec<u32>, u64>(seen, |mut v: Vec<u32>| -> u64 { v.len() })
-        assert distinct == 126u64
+        assert distinct == 127u64
     }
 }
 
@@ -5187,7 +5195,15 @@ test "world_write_chunk_force_dispatch_coalesce_caps_and_zero_alloc" {
         sys.SysC.msys_mem_write(in_f_addr, req_f)
         assert lt_zero_alloc_chunk_force(slot, in_t_addr, in_f_addr, out_addr, uh, bh)
 
-        // Live mode (frame_addr != 0): returns false without mutating b.sim or pending_chunk_forces.
+        // Live mode (frame_addr != 0): stages and coalesces into pending_chunk_forces when no
+        // server command ring is bound, and flushes FIFO + emits directly when bound, without mutating b.sim.
+        let cc: u64 = lt_alloc_ring(4096u64)
+        let sc: u64 = lt_alloc_ring(4096u64)
+        let tiny_cf: u64 = lt_alloc_ring(64u64)
+        defer RtC.mrt_free(cc)
+        defer RtC.mrt_free(sc)
+        defer RtC.mrt_free(tiny_cf)
+
         let b_live: HostBridge = std.hot.box_take<HostBridge>(bh)
         let sim_before: u64 = svc_sim_forced_chunk_count(b_live.sim)
         b_live.is_headless_sim = false
@@ -5196,15 +5212,100 @@ test "world_write_chunk_force_dispatch_coalesce_caps_and_zero_alloc" {
 
         provide { LiveMrtInvoker(seen) } {
             provide { marrow.WorldWrite = marrow.BmodWorldWriteLayer(vctx) } {
-                assert !marrow.WorldWrite.chunk_force(0i32, 77i32, -88i32, true)
-                assert !marrow.WorldWrite.chunk_force(0i32, 77i32, -88i32, false)
+                assert marrow.WorldWrite.chunk_force(0i32, 77i32, -88i32, true)
+                assert marrow.WorldWrite.chunk_force(0i32, 77i32, -88i32, false)
+                assert marrow.WorldWrite.chunk_force(-1i32, 77i32, -88i32, true)
             }
         }
         let b_live2: HostBridge = std.hot.box_take<HostBridge>(bh)
-        assert b_live2.pending_chunk_forces.len() == 0u64
         assert svc_sim_forced_chunk_count(b_live2.sim) == sim_before
-        b_live2.pending_chunk_forces.push(PendingChunkForce { dim: 0i32, cx: 1i32, cz: 2i32, force: true })
+        assert b_live2.pending_chunk_forces.len() == 2u64
+        assert b_live2.pending_chunk_forces[0u64] == PendingChunkForce { dim: 0i32, cx: 77i32, cz: -88i32, force: false }
+        assert b_live2.pending_chunk_forces[1u64] == PendingChunkForce { dim: -1i32, cx: 77i32, cz: -88i32, force: true }
+
+        // Client-only dual ring retains queued entries without pushing to client_cmd.
+        b_live2.ring_routes.is_dual = true
+        b_live2.ring_routes.client_cmd = cc
+        b_live2.ring_routes.server_cmd = 0u64
+        assert rt_flush_pending_chunk_forces(mut b_live2) == 0u64
+        assert b_live2.pending_chunk_forces.len() == 2u64
+        assert dual_ring_peek_len(cc) == DUAL_RING_EMPTY
         std.hot.box_put<HostBridge>(bh, move b_live2)
+
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.WorldWrite = marrow.BmodWorldWriteLayer(vctx) } {
+                assert marrow.WorldWrite.chunk_force(0i32, 77i32, -88i32, true)
+            }
+        }
+
+        // Binding server_cmd flushes staged entries FIFO before pushing the new command directly.
+        let b_live3: HostBridge = std.hot.box_take<HostBridge>(bh)
+        assert b_live3.pending_chunk_forces.len() == 2u64
+        assert b_live3.pending_chunk_forces[0u64].force
+        b_live3.ring_routes.server_cmd = sc
+        std.hot.box_put<HostBridge>(bh, move b_live3)
+
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.WorldWrite = marrow.BmodWorldWriteLayer(vctx) } {
+                assert marrow.WorldWrite.chunk_force(1i32, 3i32, 4i32, false)
+            }
+        }
+        let b_live4: HostBridge = std.hot.box_take<HostBridge>(bh)
+        assert b_live4.pending_chunk_forces.len() == 0u64
+        assert svc_sim_forced_chunk_count(b_live4.sim) == sim_before
+        std.hot.box_put<HostBridge>(bh, move b_live4)
+
+        let cf_pop: [u8; 32] = [0xEEu8; 32]
+        let .Some((lo0, lf0, ll0)) = dual_ring_cmd_pop(sc, mut cf_pop) else { assert false; return }
+        assert lo0 == wire.CMD_CHUNK_FORCE && lf0 == 0u16 && ll0 == 16u32
+        assert wire.decode_cmd_chunk_force(cf_pop[0u64..16u64]) == .Some(wire.ChunkForceCmd { dim: 0i32, cx: 77i32, cz: -88i32, force: 1u8 })
+        let .Some((lo1, lf1, ll1)) = dual_ring_cmd_pop(sc, mut cf_pop) else { assert false; return }
+        assert lo1 == wire.CMD_CHUNK_FORCE && lf1 == 0u16 && ll1 == 16u32
+        assert wire.decode_cmd_chunk_force(cf_pop[0u64..16u64]) == .Some(wire.ChunkForceCmd { dim: -1i32, cx: 77i32, cz: -88i32, force: 1u8 })
+        let .Some((lo2, lf2, ll2)) = dual_ring_cmd_pop(sc, mut cf_pop) else { assert false; return }
+        assert lo2 == wire.CMD_CHUNK_FORCE && lf2 == 0u16 && ll2 == 16u32
+        assert wire.decode_cmd_chunk_force(cf_pop[0u64..16u64]) == .Some(wire.ChunkForceCmd { dim: 1i32, cx: 3i32, cz: 4i32, force: 0u8 })
+        assert dual_ring_peek_len(cc) == DUAL_RING_EMPTY
+
+        // Zero-alloc live direct push when server_cmd has capacity.
+        assert lt_zero_alloc_chunk_force(slot, in_t_addr, in_f_addr, out_addr, uh, bh)
+        assert dual_ring_cmd_pop(sc, mut cf_pop).is_some()
+        assert dual_ring_cmd_pop(sc, mut cf_pop).is_some()
+        assert dual_ring_cmd_pop(sc, mut cf_pop).is_some()
+
+        // Ring-full backpressure: partial flush retains unsent tail and rejects new push; direct full push fails closed.
+        let b_live5: HostBridge = std.hot.box_take<HostBridge>(bh)
+        b_live5.ring_routes.server_cmd = 0u64
+        assert svc_ww_chunk_force(mut b_live5, 0i32, 10i32, 0i32, true)
+        assert svc_ww_chunk_force(mut b_live5, 0i32, 11i32, 0i32, true)
+        assert svc_ww_chunk_force(mut b_live5, 0i32, 12i32, 0i32, false)
+        b_live5.ring_routes.server_cmd = tiny_cf
+        assert !svc_ww_chunk_force(mut b_live5, 0i32, 13i32, 0i32, true)
+        assert b_live5.pending_chunk_forces.len() == 1u64
+        assert b_live5.pending_chunk_forces[0u64] == PendingChunkForce { dim: 0i32, cx: 12i32, cz: 0i32, force: false }
+        assert dual_ring_cmd_pop(tiny_cf, mut cf_pop).is_some()
+        assert dual_ring_cmd_pop(tiny_cf, mut cf_pop).is_some()
+        assert rt_flush_pending_chunk_forces(mut b_live5) == 1u64 && b_live5.pending_chunk_forces.len() == 0u64
+        assert dual_ring_cmd_pop(tiny_cf, mut cf_pop).is_some()
+        assert svc_ww_chunk_force(mut b_live5, 0i32, 20i32, 0i32, true)
+        assert svc_ww_chunk_force(mut b_live5, 0i32, 21i32, 0i32, false)
+        assert !svc_ww_chunk_force(mut b_live5, 0i32, 22i32, 0i32, true)
+        assert b_live5.pending_chunk_forces.len() == 0u64
+
+        // Live staging cap (4096): rejects new distinct keys at capacity while still coalescing existing keys.
+        b_live5.ring_routes.server_cmd = 0u64
+        let lci: i32 = 0i32
+        while lci < 4096i32 {
+            assert svc_ww_chunk_force(mut b_live5, 0i32, lci, 2i32, true)
+            lci += 1i32
+        }
+        assert b_live5.pending_chunk_forces.len() == marrow.WORLD_MAX_FORCED_CHUNKS
+        assert !svc_ww_chunk_force(mut b_live5, 0i32, 4096i32, 2i32, true)
+        assert svc_ww_chunk_force(mut b_live5, 0i32, 0i32, 2i32, false)
+        assert b_live5.pending_chunk_forces.len() == marrow.WORLD_MAX_FORCED_CHUNKS
+        assert !b_live5.pending_chunk_forces[0u64].force
+        assert svc_sim_forced_chunk_count(b_live5.sim) == sim_before
+        std.hot.box_put<HostBridge>(bh, move b_live5)
 
         // Reset clears both pending_chunk_forces and every dimension's sim forced_chunks.
         reset_all_bridge_slot_states()
@@ -5970,5 +6071,166 @@ test "sdk_v2_suppress_drops_component_intern_and_flush_helpers" {
         provide { RuntimeWorldWrite(bh) } {
             assert !marrow.WorldWrite.component_intern(0x8000_0001u32, mcp1)
         }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lt_zero_alloc_player_selected_slot(
+    slot: u32,
+    in_full: u64,
+    in_low: u64,
+    in_zero: u64,
+    in_miss: u64,
+    out_addr: u64,
+    uh: u64,
+    bh: u64,
+) -> bool needs { sys.SysC } {
+    let caps: u64 = abi_vtable.SVC_BIT_WORLD_READ
+    let flags: u32 = BMOD_SLOT_FLAG_ACTIVE
+    let r_full: i32 = svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, caps, flags, 0u64, slot, marrow.OP_WR_PLAYER_SELECTED_SLOT, in_full, 8u32, out_addr, 4u32, uh, bh)
+    let r_low: i32 = svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, caps, flags, 0u64, slot, marrow.OP_WR_PLAYER_SELECTED_SLOT, in_low, 8u32, out_addr, 4u32, uh, bh)
+    let r_zero: i32 = svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, caps, flags, 0u64, slot, marrow.OP_WR_PLAYER_SELECTED_SLOT, in_zero, 8u32, out_addr, 4u32, uh, bh)
+    let r_miss: i32 = svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, caps, flags, 0u64, slot, marrow.OP_WR_PLAYER_SELECTED_SLOT, in_miss, 8u32, out_addr, 4u32, uh, bh)
+    let r_bad: i32 = svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, caps, flags, 0u64, slot, marrow.OP_WR_PLAYER_SELECTED_SLOT, in_full, 7u32, out_addr, 4u32, uh, bh)
+    let r_small: i32 = svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, caps, flags, 0u64, slot, marrow.OP_WR_PLAYER_SELECTED_SLOT, in_full, 8u32, out_addr, 3u32, uh, bh)
+    let r_denied: i32 = svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, 0u64, flags, 0u64, slot, marrow.OP_WR_PLAYER_SELECTED_SLOT, in_full, 8u32, out_addr, 4u32, uh, bh)
+    r_full == 4i32
+        && r_low == 4i32
+        && r_zero == 4i32
+        && r_miss == 4i32
+        && r_bad == abi_vtable.SVC_ERR_BAD_ARG
+        && r_small == abi_vtable.SVC_ERR_TOO_SMALL
+        && r_denied == abi_vtable.SVC_ERR_DENIED
+}
+
+test "world_read_player_selected_slot_dispatch_live_sim_and_zero_alloc" {
+    provide { sys.SysC, RtC } {
+        assert marrow.OP_WR_PLAYER_SELECTED_SLOT == 0x070Fu32
+        assert marrow.PLAYER_SELECTED_SLOT_REQ_WIRE_BYTES == 8u64
+        assert marrow.PLAYER_MAX_HOTBAR_SLOT == 8u32
+
+        ensure_slots()
+        let bh: u64 = bridge_handle()
+        let uh: u64 = ui_handle()
+        let prev_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let nb: HostBridge = HostBridge.new()
+        let sim_eid: ai.EntityId = ai.EntityWorld.spawn(mut nb.sim.entities, 1u32, 0i32, 0.0, 64.0, 0.0, 0.3f32, 1.8f32, 20.0f32)
+        let sim_pl: marrow.SimPlayer = marrow.SimPlayer.new(7u32, 0i32, marrow.Vec3d { x: 0.0, y: 64.0, z: 0.0 }, sim_eid)
+        sim_pl.selected_slot = 4u32
+        nb.sim.players.push(move sim_pl)
+        let sim_pl2_eid: ai.EntityId = ai.EntityWorld.spawn(mut nb.sim.entities, 1u32, 0i32, 2.0, 64.0, 2.0, 0.3f32, 1.8f32, 20.0f32)
+        let sim_pl2: marrow.SimPlayer = marrow.SimPlayer.new(9u32, 0i32, marrow.Vec3d { x: 2.0, y: 64.0, z: 2.0 }, sim_pl2_eid)
+        sim_pl2.selected_slot = 55u32
+        nb.sim.players.push(move sim_pl2)
+        std.hot.box_put<HostBridge>(bh, move nb)
+        defer {
+            let _drop_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+            std.hot.box_put<HostBridge>(bh, move prev_b)
+        }
+
+        let slot: u32 = BUILTIN_MOD_COUNT + 10u32
+        RtC.mrt_slot_caps_set(slot, abi_vtable.SVC_ALL_MASK, BMOD_SLOT_FLAG_ACTIVE)
+        defer RtC.mrt_slot_caps_set(slot, 0u64, 0u32)
+
+        let seen: std.sync.Shared<std.sync.Mutex<Vec<u32>>> = std.sync.Shared.new_mutex<Vec<u32>>(Vec.new<u32>())
+        defer std.sync.Shared.release_mutex<Vec<u32>>(move seen)
+        let vctx: marrow.VtableCallCtx = marrow.VtableCallCtx {
+            vtable_addr: 0x1000_0000u64,
+            host_ctx: 0u64,
+            mod_slot: slot,
+            granted_caps: abi_vtable.SVC_ALL_MASK,
+        }
+
+        // Raw framing and null-handle checks.
+        let req_sim: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut req_sim, 0u64, sim_eid.bits)
+        let req_zero: [u8; 8] = [0u8; 8]
+        let req_9: [u8; 9] = [0u8; 9]
+        let out4: [u8; 4] = [0xFFu8; 4]
+        let out3: [u8; 3] = [0xFFu8; 3]
+        let empty: [u8; 0] = []
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot, marrow.OP_WR_PLAYER_SELECTED_SLOT, empty, mut out4) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot, marrow.OP_WR_PLAYER_SELECTED_SLOT, req_sim[0u64..7u64], mut out4) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot, marrow.OP_WR_PLAYER_SELECTED_SLOT, req_9, mut out4) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot, marrow.OP_WR_PLAYER_SELECTED_SLOT, req_sim, mut out3) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert svc_dispatch_checked(abi_vtable.SVC_WORLD_READ, abi_vtable.SVC_BIT_WORLD_READ, BMOD_SLOT_FLAG_ACTIVE, 0u64, slot, marrow.OP_WR_PLAYER_SELECTED_SLOT, 0u64, 0u32, 0u64, 0u32) == abi_vtable.SVC_ERR_UNSUPPORTED
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot, marrow.OP_WR_PLAYER_SELECTED_SLOT, req_zero, mut out4) == 4i32
+        assert wire.get_u32_le(out4, 0u64) == 0u32
+
+        // Sim mode: resolves by entity_id.bits and 32-bit id, clamps > 8, returns 0 for unknown/0.
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.WorldRead = marrow.BmodWorldReadLayer(vctx) } {
+                assert marrow.WorldRead.player_selected_slot(sim_eid.bits) == 4u32
+                assert marrow.WorldRead.player_selected_slot(7u64) == 4u32
+                assert marrow.WorldRead.player_selected_slot(sim_pl2_eid.bits) == 8u32
+                assert marrow.WorldRead.player_selected_slot(9u64) == 8u32
+                assert marrow.WorldRead.player_selected_slot(0u64) == 0u32
+                assert marrow.WorldRead.player_selected_slot(999u64) == 0u32
+                assert marrow.WorldRead.player_selected_slot(0x0009_0000_0000_0007u64) == 0u32
+            }
+        }
+
+        let in_full: u64 = RtC.mrt_alloc_zero(8u64)
+        let in_low: u64 = RtC.mrt_alloc_zero(8u64)
+        let in_zero: u64 = RtC.mrt_alloc_zero(8u64)
+        let in_miss: u64 = RtC.mrt_alloc_zero(8u64)
+        let out_addr: u64 = RtC.mrt_alloc_zero(4u64)
+        defer RtC.mrt_free(in_full)
+        defer RtC.mrt_free(in_low)
+        defer RtC.mrt_free(in_zero)
+        defer RtC.mrt_free(in_miss)
+        defer RtC.mrt_free(out_addr)
+
+        let req_low: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut req_low, 0u64, 7u64)
+        let req_miss: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut req_miss, 0u64, 0x0009_0000_0000_0007u64)
+        sys.SysC.msys_mem_write(in_full, req_sim)
+        sys.SysC.msys_mem_write(in_low, req_low)
+        sys.SysC.msys_mem_write(in_zero, req_zero)
+        sys.SysC.msys_mem_write(in_miss, req_miss)
+        assert lt_zero_alloc_player_selected_slot(slot, in_full, in_low, in_zero, in_miss, out_addr, uh, bh)
+
+        // Live mode: reads world_mirror.players (ignoring b.sim), resolving exact 64-bit entity_id
+        // and local_player_entity_id low-32 while rejecting mismatched high-32 / unknown / 0.
+        let live_eid: u64 = 0x0002_0000_0000_0007u64
+        let remote_eid: u64 = 0x0003_0000_0000_000Bu64
+        let bl: HostBridge = std.hot.box_take<HostBridge>(bh)
+        bl.is_headless_sim = false
+        bl.frame_addr = in_full
+        bl.local_player_entity_id = live_eid
+        let lp: world_mirror.MirroredPlayer = world_mirror.mirrored_player_new(live_eid, 1u64, 2u64, "Alex")
+        lp.selected_slot = 6u8
+        assert world_mirror.upsert_player(mut bl.world_mirror.players, lp)
+        let rp: world_mirror.MirroredPlayer = world_mirror.mirrored_player_new(remote_eid, 3u64, 4u64, "Steve")
+        rp.selected_slot = 99u8
+        assert world_mirror.upsert_player(mut bl.world_mirror.players, rp)
+        std.hot.box_put<HostBridge>(bh, move bl)
+
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.WorldRead = marrow.BmodWorldReadLayer(vctx) } {
+                assert marrow.WorldRead.player_selected_slot(live_eid) == 6u32
+                assert marrow.WorldRead.player_selected_slot(7u64) == 6u32
+                assert marrow.WorldRead.player_selected_slot(remote_eid) == 8u32
+                assert marrow.WorldRead.player_selected_slot(9u64) == 0u32
+                assert marrow.WorldRead.player_selected_slot(0x0009_0000_0000_0007u64) == 0u32
+                assert marrow.WorldRead.player_selected_slot(0u64) == 0u32
+            }
+        }
+        let req_live: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut req_live, 0u64, live_eid)
+        sys.SysC.msys_mem_write(in_full, req_live)
+        assert lt_zero_alloc_player_selected_slot(slot, in_full, in_low, in_zero, in_miss, out_addr, uh, bh)
+
+        // Default WorldRead.player_selected_slot body on RuntimeWorldRead returns 0.
+        provide { RuntimeWorldRead(bh) } {
+            assert marrow.WorldRead.player_selected_slot(live_eid) == 0u32
+        }
+
+        // Denied / quarantined slot returns SVC_ERR_DENIED.
+        RtC.mrt_slot_caps_set(slot, abi_vtable.SVC_ALL_MASK & (~abi_vtable.SVC_BIT_WORLD_READ), BMOD_SLOT_FLAG_ACTIVE)
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot, marrow.OP_WR_PLAYER_SELECTED_SLOT, req_live, mut out4) == abi_vtable.SVC_ERR_DENIED
+        RtC.mrt_slot_caps_set(slot, abi_vtable.SVC_ALL_MASK, BMOD_SLOT_FLAG_ACTIVE | BMOD_SLOT_FLAG_QUARANTINED)
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot, marrow.OP_WR_PLAYER_SELECTED_SLOT, req_live, mut out4) == abi_vtable.SVC_ERR_DENIED
     }
 }

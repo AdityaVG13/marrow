@@ -966,7 +966,7 @@ test "sdk_v2_op_counts_and_cfg_pos_dim_port_bus_effects" {
     assert op_count_for_service(abi_vtable.SVC_CORE) == 21u32
     assert op_count_for_service(abi_vtable.SVC_INPUT) == 8u32
     assert op_count_for_service(abi_vtable.SVC_GPU) == 16u32
-    assert op_count_for_service(abi_vtable.SVC_WORLD_READ) == 14u32
+    assert op_count_for_service(abi_vtable.SVC_WORLD_READ) == 15u32
     assert op_count_for_service(abi_vtable.SVC_WORLD_WRITE) == 22u32
     assert op_count_for_service(abi_vtable.SVC_DATA) == 5u32
     let total_ops: u32 = 0u32
@@ -975,7 +975,7 @@ test "sdk_v2_op_counts_and_cfg_pos_dim_port_bus_effects" {
         total_ops += op_count_for_service(svc)
         svc += 1u32
     }
-    assert total_ops == 135u32
+    assert total_ops == 136u32
     assert OP_CORE_CFG_GET_STR == 0x0009u32
     assert OP_CORE_STATE_HANDLE_GET == 0x000Au32
     assert OP_CORE_STATE_HANDLE_SET == 0x000Bu32
@@ -1006,6 +1006,8 @@ test "sdk_v2_op_counts_and_cfg_pos_dim_port_bus_effects" {
     assert OP_WR_PLAYER_POS == 0x070Cu32
     assert OP_WR_PLAYER_DIM == 0x070Du32
     assert OP_WR_PORT_QUERY_NEIGHBOR == 0x070Eu32
+    assert OP_WR_PLAYER_SELECTED_SLOT == 0x070Fu32
+    assert !op_is_valid(abi_vtable.SVC_WORLD_READ, 0x0710u32)
     assert OP_WW_PORT_REGISTER == 0x080Cu32
     assert OP_WW_PORT_UNREGISTER == 0x080Du32
     assert OP_WW_PORT_INSERT == 0x080Eu32
@@ -2219,4 +2221,70 @@ test "sdk_v2_suppress_vanilla_drops_and_component_intern" {
     assert sim_interned_component_count(s) == COMPONENT_INTERN_MAX_PENDING
     assert v2t_zero_alloc_drops_and_component_intern(s, over_max.view_of(), sample, alt)
     assert sim_vanilla_drops_suppressed(s)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn v2t_zero_alloc_player_selected_slot(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    eid_bits: u64,
+) -> bool {
+    let ok: bool = true
+    provide { SimHostV2(s) } {
+        if WorldRead.player_selected_slot(eid_bits) != 5u32 { ok = false }
+        if WorldRead.player_selected_slot(7u64) != 5u32 { ok = false }
+        if WorldRead.player_selected_slot(0u64) != 0u32 { ok = false }
+        if WorldRead.player_selected_slot(999u64) != 0u32 { ok = false }
+        if WorldRead.player_selected_slot(0x0009_0000_0000_0007u64) != 0u32 { ok = false }
+    }
+    ok
+}
+
+test "sdk_v2_player_selected_slot_sim_host_clamp_and_zero_alloc" {
+    assert PLAYER_MAX_HOTBAR_SLOT == 8u32
+    assert OP_WR_PLAYER_SELECTED_SLOT == 0x070Fu32
+    assert PLAYER_SELECTED_SLOT_REQ_WIRE_BYTES == 8u64
+    let s = sim_new()
+    defer sim_close(move s)
+
+    let eid1: ai.EntityId = sim_add_player(s, 7u32, 0i32, Vec3d { x: 1.0f64, y: 64.0f64, z: 2.0f64 })
+    let eid2: ai.EntityId = sim_add_player(s, 11u32, -1i32, Vec3d { x: -3.0f64, y: 70.0f64, z: 4.0f64 })
+
+    provide { SimHostV2(s) } {
+        assert WorldRead.player_selected_slot(0u64) == 0u32
+        assert WorldRead.player_selected_slot(7u64) == 0u32
+        assert WorldRead.player_selected_slot(eid1.bits) == 0u32
+        assert WorldRead.player_selected_slot(11u64) == 0u32
+        assert WorldRead.player_selected_slot(999u64) == 0u32
+    }
+
+    // Set by entity_id.bits and read back via both entity_id.bits and 32-bit SimPlayer.id.
+    sim_set_player_selected_slot(s, eid1.bits, 5u32)
+    // Set by 32-bit id and verify clamping > 8 to 8.
+    sim_set_player_selected_slot(s, 11u64, 42u32)
+    // Unknown and 0 IDs are ignored.
+    sim_set_player_selected_slot(s, 0u64, 3u32)
+    sim_set_player_selected_slot(s, 999u64, 4u32)
+    sim_set_player_selected_slot(s, 0x0009_0000_0000_0007u64, 2u32)
+
+    provide { SimHostV2(s) } {
+        assert WorldRead.player_selected_slot(eid1.bits) == 5u32
+        assert WorldRead.player_selected_slot(7u64) == 5u32
+        assert WorldRead.player_selected_slot(eid2.bits) == 8u32
+        assert WorldRead.player_selected_slot(11u64) == 8u32
+        assert WorldRead.player_selected_slot(0u64) == 0u32
+        assert WorldRead.player_selected_slot(999u64) == 0u32
+    }
+    assert v2t_zero_alloc_player_selected_slot(s, eid1.bits)
+
+    // Direct out-of-range SimPlayer.selected_slot mutation is still clamped on read.
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.players[0u64].selected_slot = 0xFFFF_FFFFu32
+    })
+    provide { SimHostV2(s) } {
+        assert WorldRead.player_selected_slot(eid1.bits) == 8u32
+    }
+    sim_set_player_selected_slot(s, 7u64, 0u32)
+    provide { SimHostV2(s) } {
+        assert WorldRead.player_selected_slot(eid1.bits) == 0u32
+    }
 }

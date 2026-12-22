@@ -1488,3 +1488,68 @@ test "component_intern_blood_range_isolation_exhaustion_and_wrap_safety" {
     }
     assert churn.free_ids.len() <= 1u64 + FREE_ID_PRUNE_SLACK
 }
+
+priv fn ct_make_ascii_str(n: u64) -> Option<str> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        b.push_byte(97u8)
+        i += 1u64
+    }
+    try { .Some(b.to_str()?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn ct_build_lore_nbt_16(last_line_len: u64) -> Option<(Vec<u8>, Vec<str>)> {
+    let lines: Vec<str> = Vec.with_capacity<str>(16u64)
+    let doc: nbt.NbtDoc = nbt.NbtDoc.new()
+    let disp: u32 = nbt.NbtDoc.new_compound(mut doc)
+    let lore_list: u32 = nbt.NbtDoc.new_list(mut doc, nbt.TAG_STRING)
+    let i: u32 = 0u32
+    while i < 15u32 {
+        let .Some(s) = ct_make_ascii_str(65530u64) else { return .None }
+        let sn: u32 = nbt.NbtDoc.new_string(mut doc, s)
+        assert nbt.NbtDoc.list_push(mut doc, lore_list, sn)
+        lines.push(move s)
+        i += 1u32
+    }
+    let .Some(last_line) = ct_make_ascii_str(last_line_len) else { return .None }
+    let last_node: u32 = nbt.NbtDoc.new_string(mut doc, last_line)
+    assert nbt.NbtDoc.list_push(mut doc, lore_list, last_node)
+    lines.push(move last_line)
+    assert nbt.NbtDoc.put_child(mut doc, disp, "Lore", lore_list)
+    assert nbt.NbtDoc.put_child(mut doc, doc.root, "display", disp)
+    .Some((nbt.encode_nbt(doc), move lines))
+}
+
+test "component_legacy_lore_exact_mcp1_overhead_boundary" {
+    let overhead: u64 = PATCH_HEADER_BYTES + PATCH_ENTRY_HEADER_BYTES + KEY_LORE.len()
+    assert overhead == 42u64
+    let max_lore_pl: u64 = MAX_PATCH_BYTES - overhead
+    assert max_lore_pl == 1_048_534u64
+    assert max_lore_pl + 1u64 <= MAX_PAYLOAD_BYTES
+
+    // 4 + 16 * 4 + 15 * 65530 + 65516 == 1_048_534 (fits exact MAX_PATCH_BYTES with 42 B MCP1 overhead).
+    let .Some((fit_nbt, fit_lines)) = ct_build_lore_nbt_16(65516u64) else { assert false; return }
+    assert fit_nbt.len() <= MAX_PATCH_BYTES
+    assert encode_lore_payload(fit_lines.view_of()).len() == max_lore_pl
+    let .Some(fit_patch) = from_legacy_1710(0i32, fit_nbt.view_of()) else { assert false; return }
+    assert fit_patch.has_key(KEY_LORE)
+    assert !fit_patch.has_key(KEY_CUSTOM_DATA)
+    let .Some(fit_pl) = fit_patch.get_payload(KEY_LORE) else { assert false; return }
+    assert fit_pl.len() == max_lore_pl
+    let .Some(fit_mcp1) = encode_patch_checked(fit_patch) else { assert false; return }
+    assert fit_mcp1.len() == MAX_PATCH_BYTES
+    assert is_valid_canonical_patch(fit_mcp1.view_of())
+
+    // One byte longer (1_048_535 <= MAX_PAYLOAD_BYTES) would exceed MAX_PATCH_BYTES by 1 after the
+    // 42-byte MCP1 header + entry header + "minecraft:lore" key, so it must route to custom_data.
+    let .Some((over_nbt, over_lines)) = ct_build_lore_nbt_16(65517u64) else { assert false; return }
+    assert over_nbt.len() <= MAX_PATCH_BYTES
+    assert encode_lore_payload(over_lines.view_of()).len() == max_lore_pl + 1u64
+    let .Some(over_patch) = from_legacy_1710(0i32, over_nbt.view_of()) else { assert false; return }
+    assert !over_patch.has_key(KEY_LORE)
+    assert over_patch.has_key(KEY_CUSTOM_DATA)
+    let .Some(over_mcp1) = encode_patch_checked(over_patch) else { assert false; return }
+    assert over_mcp1.len() <= MAX_PATCH_BYTES
+    assert is_valid_canonical_patch(over_mcp1.view_of())
+}
