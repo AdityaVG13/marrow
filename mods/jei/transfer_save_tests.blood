@@ -1265,3 +1265,125 @@ test "jts_zero_alloc_budget" {
         )
     assert req_ok && pkt_ok && crafts == 15u32 && stale_flag == 1u32 && inv_crafts == 4u32 && hdr_ok
 }
+
+@budget(max_heap_allocs: 0)
+priv fn jts_t_run_overlap_no_alloc(
+    req: RecipeTransferReq,
+    recipes: craft.RecipeIndex,
+    tags: craft.TagStore,
+    mut inv: resource.Inventory,
+    mut grid: resource.Inventory,
+) -> RecipeTransferResult {
+    let rev: u32 = 1u32
+    let none_led: Option<resource.StorageLedger> = .None
+    plan_and_apply_recipe_transfer(req, 7u16, mut rev, recipes, tags, mut inv, mut none_led, mut grid)
+}
+
+test "jts_overlapping_tags_backtrack_succeeds_and_zero_alloc" {
+    let oak: u64 = jts_t_item(100u32)
+    let birch: u64 = jts_t_item(101u32)
+    let spruce: u64 = jts_t_item(102u32)
+    let out_item: u64 = jts_t_item(109u32)
+    let tag_all: u64 = 9001u64
+    let tag_ob: u64 = 9002u64
+    let tag_oak: u64 = 9003u64
+
+    let tags: craft.TagStore = craft.TagStore.new()
+    craft.TagStore.add_member(mut tags, tag_all, oak)
+    craft.TagStore.add_member(mut tags, tag_all, birch)
+    craft.TagStore.add_member(mut tags, tag_all, spruce)
+    craft.TagStore.add_member(mut tags, tag_ob, oak)
+    craft.TagStore.add_member(mut tags, tag_ob, birch)
+    craft.TagStore.add_member(mut tags, tag_oak, oak)
+    craft.TagStore.build(mut tags)
+
+    let recipes: craft.RecipeIndex = craft.RecipeIndex.new()
+    let _ = craft.RecipeIndex.add_recipe(
+        mut recipes, 101u32, .Shaped, 0u32, 0u32, 0i64, 0i16,
+        [craft.Ingredient.tag(tag_ob, 1i64), craft.Ingredient.tag(tag_oak, 1i64)],
+        [craft.Output.guaranteed(out_item, 1i64)], "overlap_2",
+    )
+    let _ = craft.RecipeIndex.add_recipe(
+        mut recipes, 102u32, .Shaped, 0u32, 0u32, 0i64, 0i16,
+        [craft.Ingredient.tag(tag_all, 1i64), craft.Ingredient.tag(tag_ob, 1i64), craft.Ingredient.tag(tag_oak, 1i64)],
+        [craft.Output.guaranteed(out_item, 1i64)], "overlap_3",
+    )
+    let _ = craft.RecipeIndex.add_recipe(
+        mut recipes, 103u32, .Shaped, 0u32, 0u32, 0i64, 0i16,
+        [craft.Ingredient.tag(tag_ob, 1i64), craft.Ingredient.tag(tag_oak, 1i64), craft.Ingredient.tag(tag_oak, 1i64)],
+        [craft.Output.guaranteed(out_item, 1i64)], "overlap_unsat",
+    )
+    craft.RecipeIndex.build(mut recipes)
+
+    // 1. One oak then one birch with {oak, birch} then {oak} -> birch first, oak second (zero alloc).
+    let inv: resource.Inventory = resource.Inventory.new(36u64, 64i64)
+    jts_t_put(mut inv, 0u64, oak, 1i64)
+    jts_t_put(mut inv, 1u64, birch, 1i64)
+    let grid: resource.Inventory = resource.Inventory.new(9u64, 64i64)
+    let req: RecipeTransferReq = RecipeTransferReq {
+        recipe_id: 101u32
+        max_transfer: false
+        screen_id: 7u16
+        screen_rev: 1u32
+    }
+    let res: RecipeTransferResult = jts_t_run_overlap_no_alloc(req, recipes, tags, mut inv, mut grid)
+    assert res.status == .Ok && res.craft_count == 1u32
+    assert grid.keys[0u64] == birch && grid.amounts[0u64] == 1i64
+    assert grid.keys[1u64] == oak && grid.amounts[1u64] == 1i64
+    assert resource.Inventory.total_amount(inv) == 0i64
+
+    // 2. Max-transfer with 2 oak and 2 birch crafts 2 batches (2 birch first, 2 oak second).
+    let inv2: resource.Inventory = resource.Inventory.new(36u64, 64i64)
+    jts_t_put(mut inv2, 0u64, oak, 2i64)
+    jts_t_put(mut inv2, 1u64, birch, 2i64)
+    let grid2: resource.Inventory = resource.Inventory.new(9u64, 64i64)
+    let req_max: RecipeTransferReq = RecipeTransferReq {
+        recipe_id: 101u32
+        max_transfer: true
+        screen_id: 7u16
+        screen_rev: 1u32
+    }
+    let res2: RecipeTransferResult = jts_t_run_overlap_no_alloc(req_max, recipes, tags, mut inv2, mut grid2)
+    assert res2.status == .Ok && res2.craft_count == 2u32
+    assert grid2.keys[0u64] == birch && grid2.amounts[0u64] == 2i64
+    assert grid2.keys[1u64] == oak && grid2.amounts[1u64] == 2i64
+
+    // 3. 3-slot overlapping tag chain assigns spruce, birch, oak.
+    let inv3: resource.Inventory = resource.Inventory.new(36u64, 64i64)
+    jts_t_put(mut inv3, 0u64, oak, 1i64)
+    jts_t_put(mut inv3, 1u64, birch, 1i64)
+    jts_t_put(mut inv3, 2u64, spruce, 1i64)
+    let grid3: resource.Inventory = resource.Inventory.new(9u64, 64i64)
+    let req3: RecipeTransferReq = RecipeTransferReq {
+        recipe_id: 102u32
+        max_transfer: false
+        screen_id: 7u16
+        screen_rev: 1u32
+    }
+    let res3: RecipeTransferResult = jts_t_run_overlap_no_alloc(req3, recipes, tags, mut inv3, mut grid3)
+    assert res3.status == .Ok && res3.craft_count == 1u32
+    assert grid3.keys[0u64] == spruce && grid3.amounts[0u64] == 1i64
+    assert grid3.keys[1u64] == birch && grid3.amounts[1u64] == 1i64
+    assert grid3.keys[2u64] == oak && grid3.amounts[2u64] == 1i64
+
+    // 4. Unsatisfiable overlapping tags return MissingIngredients without mutating state.
+    let inv4: resource.Inventory = resource.Inventory.new(36u64, 64i64)
+    jts_t_put(mut inv4, 0u64, oak, 1i64)
+    jts_t_put(mut inv4, 1u64, birch, 1i64)
+    let inv4_snap: resource.Inventory = jts_t_clone_inv(inv4)
+    let grid4: resource.Inventory = resource.Inventory.new(9u64, 64i64)
+    let rev4: u32 = 1u32
+    let none_led4: Option<resource.StorageLedger> = .None
+    let req4: RecipeTransferReq = RecipeTransferReq {
+        recipe_id: 103u32
+        max_transfer: false
+        screen_id: 7u16
+        screen_rev: 1u32
+    }
+    let res4: RecipeTransferResult = plan_and_apply_recipe_transfer(
+        req4, 7u16, mut rev4, recipes, tags, mut inv4, mut none_led4, mut grid4,
+    )
+    assert res4.status == .MissingIngredients && rev4 == 1u32
+    assert jts_t_inv_eq(inv4, inv4_snap)
+    assert resource.Inventory.total_amount(grid4) == 0i64 && grid4.revision == 0u64
+}

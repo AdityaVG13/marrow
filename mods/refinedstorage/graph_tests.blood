@@ -774,3 +774,235 @@ test "rs_graph_crafter_priority_selection_and_speed_pacing" {
     assert RsNodePool.clear_network_transmitter_target(mut w3.nodes, tx)
     assert !w3.nodes.ntx_cfg_bound[0u64]
 }
+
+test "rs_exporter_skips_disabled_external_storage_no_dupe" {
+    let w: RsWorld = RsWorld.new()
+    let _: u32 = RsNodePool.add_creative_controller(mut w.nodes, 0i32, 0i32, 0i32, 0i32, RS_COLOR_LIGHT_BLUE)
+    let drv: u32 = RsNodePool.add_disk_drive(mut w.nodes, 0i32, 1i32, 0i32, 0i32)
+    assert RsWorld.mount_drive_disk(mut w, drv, 0u64, storage.StorageDisk.item(901u64, 1u64, 64i64))
+    assert RsWorld.step_controller_energy(mut w)
+
+    let diamond: resource.ResourceKey = gt_ik(701u32)
+    let invs: [resource.Inventory; 2] = [
+        resource.Inventory.new(4u64, 64i64),
+        resource.Inventory.new(4u64, 64i64),
+    ]
+    assert resource.Inventory.insert(mut invs[0u64], diamond, 1i64, false) == 1i64
+
+    let .Some(ext) = RsWorld.mount_external_storage(
+        mut w, 0i32, 2i32, 0i32, 0i32, RS_COLOR_GRAY, 101u32, 0u32, 0i32, storage.ACCESS_BOTH, invs[0u64],
+    ) else { assert false; return }
+    assert RsWorld.sync_external_storages(mut w, invs) == 0u32
+
+    let exp: u32 = RsNodePool.add_exporter(mut w.nodes, 0i32, 3i32, 0i32, 0i32, RS_COLOR_GRAY, 1u32)
+    let up: UpgradeSet = UpgradeSet.empty()
+    up.speed = 4u8
+    assert RsNodePool.set_upgrades(mut w.nodes, exp, up)
+    let flt: resource.ResourceFilter = resource.ResourceFilter.new(resource.FilterMode.Whitelist)
+    resource.ResourceFilter.add_key(mut flt, diamond)
+    assert RsNodePool.set_exporter_filter(mut w.nodes, exp, move flt)
+
+    // Disable ExternalStorage via redstone, then remove the diamond directly from the chest.
+    assert RsNodePool.set_redstone_mode(mut w.nodes, ext, RedstoneMode.High)
+    assert RsNodePool.set_redstone_powered(mut w.nodes, ext, false)
+    assert resource.Inventory.extract(mut invs[0u64], diamond, 1i64, true, false) == 1i64
+
+    // Exporter must not withdraw from the stale ledger or duplicate the diamond.
+    assert RsWorld.step_io_nodes(mut w, mut invs) == 0i64
+    assert resource.Inventory.count_of(invs[1u64], diamond, true) == 0i64
+    assert resource.Inventory.count_of(invs[0u64], diamond, true) == 0i64
+
+    // Re-enabling reconciles cleanly with zero withdrawal shortfall.
+    assert RsNodePool.set_redstone_powered(mut w.nodes, ext, true)
+    assert RsWorld.sync_external_storages(mut w, invs) == 1u32
+    assert storage.StorageNetwork.get(w.storage, diamond) == 0i64
+    assert RsWorld.take_external_withdrawal_shortfalls(mut w).len() == 0u64
+
+    // With 1 diamond in a disabled chest and 1 on disk, only the disk diamond is exported.
+    assert resource.Inventory.insert(mut invs[0u64], diamond, 1i64, false) == 1i64
+    assert RsWorld.sync_external_storages(mut w, invs) == 1u32
+    assert RsNodePool.set_redstone_powered(mut w.nodes, ext, false)
+    assert storage.StorageNetwork.insert(mut w.storage, diamond, 1i64, false) == 1i64
+    w.nodes.exp_cooldown[0u64] = 0u32
+    let moved_total: i64 = 0i64
+    let t: u32 = 0u32
+    while t < 8u32 {
+        moved_total += RsWorld.step_io_nodes(mut w, mut invs)
+        t += 1u32
+    }
+    assert moved_total == 1i64
+    assert resource.Inventory.count_of(invs[1u64], diamond, true) == 1i64
+    assert resource.Inventory.count_of(invs[0u64], diamond, true) == 1i64
+    assert RsWorld.total_disk_amount(w) == 0i64
+
+    // Fuzzy exporter also skips the disabled external storage variant.
+    let named: resource.ResourceKey = gt_ik_meta(701u32, 9u32)
+    assert RsNodePool.set_redstone_powered(mut w.nodes, ext, true)
+    assert resource.Inventory.insert(mut invs[0u64], named, 1i64, false) == 1i64
+    assert RsWorld.sync_external_storages(mut w, invs) == 1u32
+    assert RsNodePool.set_redstone_powered(mut w.nodes, ext, false)
+    assert resource.Inventory.extract(mut invs[0u64], named, 1i64, true, false) == 1i64
+    let ff: resource.ResourceFilter = resource.ResourceFilter.new(resource.FilterMode.Whitelist)
+    ff.match_meta = false
+    resource.ResourceFilter.add_key(mut ff, diamond)
+    assert RsNodePool.set_exporter_filter(mut w.nodes, exp, move ff)
+    w.nodes.exp_cooldown[0u64] = 0u32
+    assert RsWorld.step_io_nodes(mut w, mut invs) == 0i64
+    assert resource.Inventory.count_of(invs[1u64], named, true) == 0i64
+}
+
+test "rs_exporter_respects_graph_storage_isolation" {
+    let w: RsWorld = RsWorld.new()
+    let iron: resource.ResourceKey = gt_ik(710u32)
+    let gold: resource.ResourceKey = gt_ik(711u32)
+    let emerald: resource.ResourceKey = gt_ik(712u32)
+
+    let invs: [resource.Inventory; 2] = [
+        resource.Inventory.new(4u64, 64i64),
+        resource.Inventory.new(4u64, 64i64),
+    ]
+    assert resource.Inventory.insert(mut invs[0u64], gold, 2i64, false) == 2i64
+
+    // Component A at x = 0..2: controller, disk drive, storage block, and external storage.
+    let _: u32 = RsNodePool.add_creative_controller(mut w.nodes, 0i32, 0i32, 0i32, 0i32, RS_COLOR_LIGHT_BLUE)
+    let drv_a: u32 = RsNodePool.add_disk_drive(mut w.nodes, 0i32, 1i32, 0i32, 0i32)
+    let disk_a: storage.StorageDisk = storage.StorageDisk.item(911u64, 1u64, 64i64)
+    assert storage.StorageDisk.insert(mut disk_a, iron, 1i64, false).stored == 1i64
+    assert RsWorld.mount_drive_disk(mut w, drv_a, 0u64, move disk_a)
+    let .Some(sb_a) = RsNodePool.add_storage_block(mut w.nodes, 0i32, 1i32, 1i32, 0i32, RS_ITEM_STORAGE_BLOCK_1K) else { assert false; return }
+    let sdisk_a: storage.StorageDisk = storage.StorageDisk.item(912u64, 1u64, 64i64)
+    assert storage.StorageDisk.insert(mut sdisk_a, emerald, 1i64, false).stored == 1i64
+    assert RsWorld.mount_storage_block(mut w, sb_a, move sdisk_a)
+    assert RsWorld.mount_external_storage(
+        mut w, 0i32, 2i32, 0i32, 0i32, RS_COLOR_GRAY, 201u32, 0u32, 0i32, storage.ACCESS_BOTH, invs[0u64],
+    ).is_some()
+
+    // Component B at x = 20..21: separate powered controller and exporter whitelisting A's items.
+    let _: u32 = RsNodePool.add_creative_controller(mut w.nodes, 0i32, 20i32, 0i32, 0i32, RS_COLOR_LIGHT_BLUE)
+    let exp_b: u32 = RsNodePool.add_exporter(mut w.nodes, 0i32, 21i32, 0i32, 0i32, RS_COLOR_GRAY, 1u32)
+    let flt: resource.ResourceFilter = resource.ResourceFilter.new(resource.FilterMode.Whitelist)
+    resource.ResourceFilter.add_key(mut flt, iron)
+    resource.ResourceFilter.add_key(mut flt, gold)
+    resource.ResourceFilter.add_key(mut flt, emerald)
+    assert RsNodePool.set_exporter_filter(mut w.nodes, exp_b, move flt)
+
+    RsWorld.rebuild_network_graph(mut w)
+    assert RsWorld.step_controller_energy(mut w)
+    assert RsNetworkGraph.node_is_powered(w.graph, drv_a)
+    assert RsNetworkGraph.node_is_powered(w.graph, exp_b)
+    assert !RsNetworkGraph.nodes_share_storage(w.graph, exp_b, drv_a)
+
+    // Without a link between A and B, exporter B must move zero and restore mount access modes.
+    assert RsWorld.step_io_nodes(mut w, mut invs) == 0i64
+    assert resource.Inventory.total_amount(invs[1u64]) == 0i64
+    assert storage.StorageNetwork.get(w.storage, iron) == 1i64
+    assert storage.StorageNetwork.get(w.storage, emerald) == 1i64
+    assert resource.Inventory.count_of(invs[0u64], gold, true) == 2i64
+    assert w.storage.disks[0u64].access_mode == storage.ACCESS_BOTH
+    assert w.storage.disks[1u64].access_mode == storage.ACCESS_BOTH
+    assert w.storage.ext_sources[0u64].access_mode == storage.ACCESS_BOTH
+
+    // Adding an active STORAGE relay between A and B enables exporter B to pull A's iron.
+    let w2: RsWorld = RsWorld.new()
+    let invs2: [resource.Inventory; 1] = [resource.Inventory.new(4u64, 64i64)]
+    let _: u32 = RsNodePool.add_creative_controller(mut w2.nodes, 0i32, 0i32, 0i32, 0i32, RS_COLOR_LIGHT_BLUE)
+    let d2: u32 = RsNodePool.add_disk_drive(mut w2.nodes, 0i32, 1i32, 0i32, 0i32)
+    let dk2: storage.StorageDisk = storage.StorageDisk.item(913u64, 1u64, 64i64)
+    assert storage.StorageDisk.insert(mut dk2, iron, 1i64, false).stored == 1i64
+    assert RsWorld.mount_drive_disk(mut w2, d2, 0u64, move dk2)
+    let rel: u32 = RsNodePool.add_simple_node(mut w2.nodes, RsNodeKind.Relay, 0i32, 2i32, 0i32, 0i32, RS_COLOR_LIGHT_BLUE)
+    assert RsNodePool.set_node_facing(mut w2.nodes, rel, world_pool.FACE_EAST)
+    assert RsNodePool.set_relay_flags(mut w2.nodes, rel, RS_RELAY_FLAG_INPUT | RS_RELAY_FLAG_OUTPUT | RS_RELAY_FLAG_STORAGE)
+    let _: u32 = RsNodePool.add_creative_controller(mut w2.nodes, 0i32, 3i32, 0i32, 0i32, RS_COLOR_LIGHT_BLUE)
+    let e2: u32 = RsNodePool.add_exporter(mut w2.nodes, 0i32, 4i32, 0i32, 0i32, RS_COLOR_GRAY, 0u32)
+    let flt2: resource.ResourceFilter = resource.ResourceFilter.new(resource.FilterMode.Whitelist)
+    resource.ResourceFilter.add_key(mut flt2, iron)
+    assert RsNodePool.set_exporter_filter(mut w2.nodes, e2, move flt2)
+    RsWorld.rebuild_network_graph(mut w2)
+    assert RsWorld.step_controller_energy(mut w2)
+    assert !RsNetworkGraph.same_component(w2.graph, d2, e2)
+    assert RsNetworkGraph.nodes_share_storage(w2.graph, e2, d2)
+    assert RsWorld.step_io_nodes(mut w2, mut invs2) == 1i64
+    assert resource.Inventory.count_of(invs2[0u64], iron, true) == 1i64
+}
+
+test "rs_queued_step_recipe_fp_refreshes_on_speed_upgrade_remap" {
+    let w: RsWorld = RsWorld.new()
+    let _: u32 = RsNodePool.add_creative_controller(mut w.nodes, 0i32, 0i32, 0i32, 0i32, RS_COLOR_LIGHT_BLUE)
+    let drv: u32 = RsNodePool.add_disk_drive(mut w.nodes, 0i32, 1i32, 0i32, 0i32)
+    assert RsWorld.mount_drive_disk(mut w, drv, 0u64, storage.StorageDisk.item(920u64, 1u64, 64i64))
+    let crf: u32 = RsNodePool.add_crafter(mut w.nodes, 0i32, 2i32, 0i32, 0i32, RS_COLOR_LIGHT_BLUE)
+    assert RsWorld.step_controller_energy(mut w)
+
+    let log_k: resource.ResourceKey = gt_ik(720u32)
+    let plank_k: resource.ResourceKey = gt_ik(721u32)
+    let nb: [craft.Output; 1] = gt_no_byp()
+    assert encode_pattern_tab_to_crafter(
+        mut w, crf, 0u64, 920u32, RsPatternTab.Crafting,
+        [craft.Ingredient.item(log_k.bits, 1i64)],
+        [craft.Output.guaranteed(plank_k.bits, 4i64)],
+        nb[0u64..0u64], "planks_920",
+    )
+    assert RsWorld.rebuild_network_patterns(mut w) == 1u32
+    assert storage.StorageNetwork.insert(mut w.storage, log_k, 1i64, false) == 1i64
+    let plan: craft.CraftPlan = RsWorld.request_autocraft(mut w, plank_k, 4i64, 0u32)
+    assert plan.ok
+    let .Some(tid) = RsWorld.start_autocraft(mut w, plan) else { assert false; return }
+
+    // Apply a speed upgrade and rebuild network patterns while the step is queued.
+    let up: UpgradeSet = UpgradeSet.empty()
+    up.speed = 2u8
+    assert RsWorld.apply_node_upgrades(mut w, crf, up)
+    assert RsWorld.rebuild_network_patterns(mut w) == 1u32
+    assert RsWorld.step_autocrafts(mut w) == 1u32
+    let .Some(tidx) = RsWorld.find_task_index(w, tid) else { assert false; return }
+    assert w.active_tasks[tidx].state == craft.TaskState.Completed
+    assert storage.StorageNetwork.get(w.storage, plank_k) == 4i64
+
+    // CraftStep.recipe_fp persists across both binary and MTLV save formats.
+    let w2: RsWorld = RsWorld.new()
+    let _: u32 = RsNodePool.add_creative_controller(mut w2.nodes, 0i32, 0i32, 0i32, 0i32, RS_COLOR_LIGHT_BLUE)
+    let drv2: u32 = RsNodePool.add_disk_drive(mut w2.nodes, 0i32, 1i32, 0i32, 0i32)
+    assert RsWorld.mount_drive_disk(mut w2, drv2, 0u64, storage.StorageDisk.item(921u64, 1u64, 64i64))
+    let crf2: u32 = RsNodePool.add_crafter(mut w2.nodes, 0i32, 2i32, 0i32, 0i32, RS_COLOR_LIGHT_BLUE)
+    assert RsWorld.step_controller_energy(mut w2)
+    assert encode_pattern_tab_to_crafter(
+        mut w2, crf2, 0u64, 921u32, RsPatternTab.Crafting,
+        [craft.Ingredient.item(log_k.bits, 1i64)],
+        [craft.Output.guaranteed(plank_k.bits, 4i64)],
+        nb[0u64..0u64], "planks_921",
+    )
+    assert RsWorld.rebuild_network_patterns(mut w2) == 1u32
+    assert storage.StorageNetwork.insert(mut w2.storage, log_k, 1i64, false) == 1i64
+    let p2: craft.CraftPlan = RsWorld.request_autocraft(mut w2, plank_k, 4i64, 0u32)
+    assert p2.ok
+    assert RsWorld.start_autocraft(mut w2, p2).is_some()
+    let orig_fp: u64 = w2.active_tasks[0u64].steps[0u64].recipe_fp
+    assert orig_fp != 0u64
+
+    let bin_raw: Vec<u8> = RsWorld.encode_state(w2)
+    let bin_res: Result<RsWorld, save.SaveError> = try RsWorld.decode_state(bin_raw.view_of(), 4_194_304u32)
+    let .Ok(wb) = bin_res else { assert false; return }
+    assert wb.active_tasks.len() == 1u64 && wb.active_tasks[0u64].steps[0u64].recipe_fp == orig_fp
+
+    let sw: save.SaveWriter = save.SaveWriter.new(1u16)
+    encode_rs_world_mtlv(mut sw, w2)
+    let mtlv_raw: Vec<u8> = sw.finish()
+    let .Some(sr) = save.SaveReader.open(mtlv_raw.view_of()) else { assert false; return }
+    let mtlv_res: Result<RsWorld, save.SaveError> = try decode_rs_world_mtlv(sr, 4_194_304u32)
+    let .Ok(wm) = mtlv_res else { assert false; return }
+    assert wm.active_tasks.len() == 1u64 && wm.active_tasks[0u64].steps[0u64].recipe_fp == orig_fp
+
+    // Without a separate task_step_fps entry (exp_fp == 0), priority change invalidates stale recipe_fp.
+    assert encode_pattern_tab(
+        mut wm, 921u32, RsPatternTab.Crafting,
+        [craft.Ingredient.item(log_k.bits, 1i64)],
+        [craft.Output.guaranteed(plank_k.bits, 4i64)],
+        nb[0u64..0u64], "planks_921",
+    ).is_some()
+    wm.task_step_fps.clear()
+    assert RsWorld.step_controller_energy(mut wm)
+    assert RsNodePool.set_crafter_priority(mut wm.nodes, crf2, 55i32)
+    assert RsWorld.rebuild_network_patterns(mut wm) == 1u32
+    assert wm.active_tasks[0u64].steps[0u64].recipe_idx == RS_NO_PAYLOAD
+}

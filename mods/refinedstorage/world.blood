@@ -2315,6 +2315,106 @@ priv fn rsw_restore_external_modes(mut net: storage.StorageNetwork, saved: [u8])
     }
 }
 
+priv fn rsw_disk_owner(nodes: RsNodePool, disk_idx: u32) -> Option<u32> {
+    let di: u64 = 0u64
+    let dn: u64 = nodes.drive_node.len()
+    while di < dn && di < nodes.drive_slots.len() {
+        let nid: u32 = nodes.drive_node[di]
+        if nid.to_u64() < nodes.alive.len() && nodes.alive[nid.to_u64()] {
+            let slots: [Option<u32>; 8] = nodes.drive_slots[di]
+            let s: u64 = 0u64
+            while s < RS_DISK_DRIVE_SLOTS {
+                if slots[s] is .Some(d) {
+                    if d == disk_idx {
+                        return .Some(nid)
+                    }
+                }
+                s += 1u64
+            }
+        }
+        di += 1u64
+    }
+    let sbi: u64 = 0u64
+    let sn: u64 = nodes.sblock_node.len()
+    while sbi < sn && sbi < nodes.sblock_disk_idx.len() {
+        let nid: u32 = nodes.sblock_node[sbi]
+        if nid.to_u64() < nodes.alive.len() && nodes.alive[nid.to_u64()] {
+            if nodes.sblock_disk_idx[sbi] is .Some(d) {
+                if d == disk_idx {
+                    return .Some(nid)
+                }
+            }
+        }
+        sbi += 1u64
+    }
+    .None
+}
+
+priv fn rsw_ext_owner(nodes: RsNodePool, ext_id: u32) -> Option<u32> {
+    let ei: u64 = 0u64
+    let en: u64 = nodes.ext_node.len()
+    while ei < en && ei < nodes.ext_source_id.len() {
+        if nodes.ext_source_id[ei] == ext_id {
+            let nid: u32 = nodes.ext_node[ei]
+            if nid.to_u64() < nodes.alive.len() && nodes.alive[nid.to_u64()] {
+                return .Some(nid)
+            }
+        }
+        ei += 1u64
+    }
+    .None
+}
+
+priv fn rsw_mask_unshared_mounts(
+    mut net: storage.StorageNetwork,
+    nodes: RsNodePool,
+    g: RsNetworkGraph,
+    node_id: u32,
+) -> (Vec<u8>, Vec<u8>) {
+    let dn: u64 = net.disks.len()
+    let saved_disks: Vec<u8> = Vec.with_capacity<u8>(dn)
+    let di: u64 = 0u64
+    while di < dn {
+        saved_disks.push(net.disks[di].access_mode)
+        let ok: bool = match rsw_disk_owner(nodes, di.to_u32()) {
+            .Some(owner) => RsNetworkGraph.nodes_share_storage(g, node_id, owner),
+            .None => false,
+        }
+        if !ok {
+            net.disks[di].access_mode = 0u8
+        }
+        di += 1u64
+    }
+    let en: u64 = net.ext_sources.len()
+    let saved_exts: Vec<u8> = Vec.with_capacity<u8>(en)
+    let ei: u64 = 0u64
+    while ei < en {
+        saved_exts.push(net.ext_sources[ei].access_mode)
+        let ok: bool = match rsw_ext_owner(nodes, net.ext_sources[ei].ext_id) {
+            .Some(owner) => RsNetworkGraph.nodes_share_storage(g, node_id, owner),
+            .None => false,
+        }
+        if !ok {
+            net.ext_sources[ei].access_mode = 0u8
+        }
+        ei += 1u64
+    }
+    (move saved_disks, move saved_exts)
+}
+
+priv fn rsw_restore_mount_modes(
+    mut net: storage.StorageNetwork,
+    saved_disks: [u8],
+    saved_exts: [u8],
+) {
+    let di: u64 = 0u64
+    while di < net.disks.len() && di < saved_disks.len() {
+        net.disks[di].access_mode = saved_disks[di]
+        di += 1u64
+    }
+    rsw_restore_external_modes(mut net, saved_exts)
+}
+
 /// Synchronizes active `ExternalStorage` nodes against `ext_invs` and simulates extracting up
 /// to `amount` unreserved units matching `key` without mutating `ext_invs` or `world.storage`
 /// balances. Unavailable mounts (disabled by redstone, unsynced, or with omitted inventory
@@ -2699,6 +2799,19 @@ pub fn RsWorld.step_io_nodes(
                                 }
                             }
                             if want > 0i64 {
+                                let scoped: bool = world.graph_enforced
+                                let saved_disks: Vec<u8> = Vec.new<u8>()
+                                let saved_exts: Vec<u8> = Vec.new<u8>()
+                                if scoped {
+                                    let (sd, se): (Vec<u8>, Vec<u8>) = rsw_mask_unshared_mounts(
+                                        mut world.storage,
+                                        world.nodes,
+                                        world.graph,
+                                        nid,
+                                    )
+                                    saved_disks = move sd
+                                    saved_exts = move se
+                                }
                                 let exp_keys: Vec<resource.ResourceKey> = Vec.with_capacity<resource.ResourceKey>(4u64)
                                 if match_meta {
                                     exp_keys.push(key)
@@ -2716,52 +2829,63 @@ pub fn RsWorld.step_io_nodes(
                                         true,
                                     )
                                     if room > 0i64 {
-                                        let avail: i64 = storage.StorageNetwork.extract(
-                                            mut world.storage,
+                                        let avail: i64 = RsWorld.simulate_extract_with_external(
+                                            mut world,
+                                            ext_invs,
                                             ek,
                                             room,
                                             true,
-                                            true,
                                         )
                                         if avail > 0i64 {
-                                            let taken: i64 = storage.StorageNetwork.extract(
-                                                mut world.storage,
+                                            let taken: i64 = RsWorld.extract_with_external(
+                                                mut world,
+                                                mut ext_invs,
                                                 ek,
                                                 avail,
                                                 true,
-                                                false,
                                             )
-                                            RsWorld.flush_external_storages(mut world, mut ext_invs)
-                                            let put: i64 = resource.Inventory.insert(
-                                                mut ext_invs[inv_idx],
-                                                ek,
-                                                taken,
-                                                false,
-                                            )
-                                            sync_external_for_inv(
-                                                mut world.storage,
-                                                mut world.nodes,
-                                                mut world.ext_withdrawal_shortfalls,
-                                                inv_idx_u32,
-                                                ext_invs[inv_idx],
-                                            )
-                                            if put < taken {
-                                                insert_or_overflow_no_void(
-                                                    mut world.storage,
-                                                    mut world.overflow_items,
+                                            if taken > 0i64 {
+                                                let put: i64 = resource.Inventory.insert(
+                                                    mut ext_invs[inv_idx],
                                                     ek,
-                                                    taken - put,
+                                                    taken,
+                                                    false,
                                                 )
-                                                RsWorld.flush_external_storages(mut world, mut ext_invs)
+                                                sync_external_for_inv(
+                                                    mut world.storage,
+                                                    mut world.nodes,
+                                                    mut world.ext_withdrawal_shortfalls,
+                                                    inv_idx_u32,
+                                                    ext_invs[inv_idx],
+                                                )
+                                                if put < taken {
+                                                    let unavail_modes: Vec<u8> = rsw_mask_unavailable_externals(
+                                                        mut world.storage,
+                                                        world.nodes,
+                                                        ext_invs.len(),
+                                                    )
+                                                    insert_or_overflow_no_void(
+                                                        mut world.storage,
+                                                        mut world.overflow_items,
+                                                        ek,
+                                                        taken - put,
+                                                    )
+                                                    rsw_restore_external_modes(
+                                                        mut world.storage,
+                                                        unavail_modes.view_of(),
+                                                    )
+                                                    RsWorld.flush_external_storages(mut world, mut ext_invs)
+                                                }
+                                                moved = resource.sat_add_i64(moved, put)
+                                                total_moved = resource.sat_add_i64(total_moved, put)
+                                                budget -= put
+                                                rem_want -= put
                                             }
-                                            moved = resource.sat_add_i64(moved, put)
-                                            total_moved = resource.sat_add_i64(total_moved, put)
-                                            budget -= put
-                                            rem_want -= put
                                         }
                                     }
                                     eki += 1u64
                                 }
+                                let craft_shortfall: i64 = 0i64
                                 if rem_want > 0i64
                                     && up.autocraft
                                     && !has_active_task_for(world, key.bits)
@@ -2773,28 +2897,37 @@ pub fn RsWorld.step_io_nodes(
                                         true,
                                     )
                                     if key_room > 0i64 {
-                                        let key_avail: i64 = storage.StorageNetwork.extract(
-                                            mut world.storage,
+                                        let key_avail: i64 = RsWorld.simulate_extract_with_external(
+                                            mut world,
+                                            ext_invs,
                                             key,
                                             key_room,
                                             true,
-                                            true,
                                         )
                                         if key_avail < key_room {
-                                            let shortfall: i64 = key_room - key_avail
-                                            let plan: craft.CraftPlan = RsWorld.request_autocraft(
-                                                mut world,
-                                                key,
-                                                shortfall,
-                                                craft.DEFAULT_MAX_STEPS,
-                                            )
-                                            if plan.ok {
-                                                let _: Option<u32> = RsWorld.start_autocraft(
-                                                    mut world,
-                                                    plan,
-                                                )
-                                            }
+                                            craft_shortfall = key_room - key_avail
                                         }
+                                    }
+                                }
+                                if scoped {
+                                    rsw_restore_mount_modes(
+                                        mut world.storage,
+                                        saved_disks.view_of(),
+                                        saved_exts.view_of(),
+                                    )
+                                }
+                                if craft_shortfall > 0i64 {
+                                    let plan: craft.CraftPlan = RsWorld.request_autocraft(
+                                        mut world,
+                                        key,
+                                        craft_shortfall,
+                                        craft.DEFAULT_MAX_STEPS,
+                                    )
+                                    if plan.ok {
+                                        let _: Option<u32> = RsWorld.start_autocraft(
+                                            mut world,
+                                            plan,
+                                        )
                                     }
                                 }
                             }
@@ -3841,8 +3974,17 @@ priv fn rsw_remap_task_recipe_indices(mut world: RsWorld) {
                     )
                 {
                     stp.recipe_idx = RS_NO_PAYLOAD
+                } else if world.active_tasks[ti].step_state[si] == STEP_QUEUED
+                    && exp_fp == 0u64
+                    && stp.recipe_fp != 0u64
+                    && craft.recipe_fingerprint(world.network_patterns, new_idx) != stp.recipe_fp
+                {
+                    stp.recipe_idx = RS_NO_PAYLOAD
                 } else {
                     stp.recipe_idx = new_idx
+                    if world.active_tasks[ti].step_state[si] == STEP_QUEUED && exp_fp != 0u64 {
+                        stp.recipe_fp = craft.recipe_fingerprint(world.network_patterns, new_idx)
+                    }
                 }
                 world.active_tasks[ti].steps[si] = stp
             } else {
@@ -4509,8 +4651,18 @@ priv fn start_autocraft_inner(
         }
         let cur_fp: u64 = if exp_fp != 0u64 { exp_fp } else { rsw_active_recipe_fp(world, mapped_idx) }
         task_fps.push(cur_fp)
-        if mapped_idx != stp.recipe_idx {
+        let new_step_fp: u64 = if exp_fp != 0u64 {
+            if world.network_patterns_ready {
+                craft.recipe_fingerprint(world.network_patterns, mapped_idx)
+            } else {
+                craft.recipe_fingerprint(world.recipes, mapped_idx)
+            }
+        } else {
+            stp.recipe_fp
+        }
+        if mapped_idx != stp.recipe_idx || new_step_fp != stp.recipe_fp {
             stp.recipe_idx = mapped_idx
+            stp.recipe_fp = new_step_fp
             task.steps[si_chk] = stp
         }
         si_chk += 1u64
@@ -6063,6 +6215,39 @@ pub fn RsWorld.encode_state(world: RsWorld) -> Vec<u8> {
         sf_off += sf_take
     }
 
+    // Optional backward-compatible extension block ("RSX4") persisting `CraftStep.recipe_fp`.
+    let has_step_rfp: bool = false
+    let rti: u64 = 0u64
+    while rti < world.active_tasks.len() && !has_step_rfp {
+        let rsi: u64 = 0u64
+        while rsi < world.active_tasks[rti].steps.len() {
+            if world.active_tasks[rti].steps[rsi].recipe_fp != 0u64 {
+                has_step_rfp = true
+                break
+            }
+            rsi += 1u64
+        }
+        rti += 1u64
+    }
+    if has_step_rfp {
+        b.push_byte(0x52u8)
+        b.push_byte(0x53u8)
+        b.push_byte(0x58u8)
+        b.push_byte(0x34u8)
+        push_u32_le(mut b, world.active_tasks.len().to_u32())
+        rti = 0u64
+        while rti < world.active_tasks.len() {
+            let rsn: u64 = world.active_tasks[rti].steps.len()
+            push_u32_le(mut b, rsn.to_u32())
+            let rsi: u64 = 0u64
+            while rsi < rsn {
+                push_u64_le(mut b, world.active_tasks[rti].steps[rsi].recipe_fp)
+                rsi += 1u64
+            }
+            rti += 1u64
+        }
+    }
+
     let payload: Vec<u8> = std.bytes.Bytes.into_vec(move b)
     save.encode_blob(RS_STATE_SCHEMA_HASH, RS_STATE_SCHEMA_VERSION, payload.view_of(), true)
 }
@@ -6850,6 +7035,42 @@ priv fn decode_rs_world_state_budgeted(raw: [u8], mut budget: u32) -> RsWorld fa
         pos += 4u64
         rsw_read_shortfall_pairs_into(p, mut pos, mut world.ext_withdrawal_shortfalls)?
     }
+    if pos + 4u64 <= p.len()
+        && p[pos] == 0x52u8
+        && p[pos + 1u64] == 0x53u8
+        && p[pos + 2u64] == 0x58u8
+        && p[pos + 3u64] == 0x34u8
+    {
+        pos += 4u64
+        need_bytes(p, pos, 4u64)?
+        let .Some(rtn_u32) = prim.read_u32_le(p, pos) else { fail save.SaveError.Truncated }
+        pos += 4u64
+        let rtn: u64 = rtn_u32.to_u64()
+        if rtn != world.active_tasks.len() {
+            fail save.SaveError.BadHeader
+        }
+        let rti: u64 = 0u64
+        while rti < rtn {
+            need_bytes(p, pos, 4u64)?
+            let .Some(rsn_u32) = prim.read_u32_le(p, pos) else { fail save.SaveError.Truncated }
+            pos += 4u64
+            let rsn: u64 = rsn_u32.to_u64()
+            if rsn != world.active_tasks[rti].steps.len() {
+                fail save.SaveError.BadHeader
+            }
+            need_bytes(p, pos, rsn * 8u64)?
+            let rsi: u64 = 0u64
+            while rsi < rsn {
+                let .Some(rfp) = prim.read_u64_le(p, pos) else { fail save.SaveError.Truncated }
+                pos += 8u64
+                let stp: craft.CraftStep = world.active_tasks[rti].steps[rsi]
+                stp.recipe_fp = rfp
+                world.active_tasks[rti].steps[rsi] = stp
+                rsi += 1u64
+            }
+            rti += 1u64
+        }
+    }
     if pos != p.len() {
         fail save.SaveError.BadHeader
     }
@@ -7390,6 +7611,25 @@ pub fn encode_rs_world_mtlv(mut w: save.SaveWriter, world: RsWorld) {
                 save.SaveWriter.put_bytes(mut w, 9u16, sfpv.view_of())
             }
         }
+        let any_rfp: bool = false
+        let rfp_i: u64 = 0u64
+        while rfp_i < sn {
+            if world.active_tasks[i].steps[rfp_i].recipe_fp != 0u64 {
+                any_rfp = true
+                break
+            }
+            rfp_i += 1u64
+        }
+        if any_rfp {
+            let rfp_vec: Vec<u64> = Vec.with_capacity<u64>(sn)
+            rfp_i = 0u64
+            while rfp_i < sn {
+                rfp_vec.push(world.active_tasks[i].steps[rfp_i].recipe_fp)
+                rfp_i += 1u64
+            }
+            let rfpv: Vec<u8> = rsw_pack_u64s(rfp_vec.view_of())
+            save.SaveWriter.put_bytes(mut w, 10u16, rfpv.view_of())
+        }
         save.SaveWriter.end_nested(mut w)
         i += 1u64
     }
@@ -7919,6 +8159,16 @@ priv fn decode_rs_world_mtlv_budgeted(r_in: save.SaveReader, mut disk_budget: u3
             let task_sfps_opt: Option<Vec<u64>> = match save.SaveReader.get_optional_bytes(tr, 9u16) {
                 .Some(sfpb) => .Some(rsw_unpack_u64s(sfpb, sn)?),
                 .None => .None,
+            }
+            if save.SaveReader.get_optional_bytes(tr, 10u16) is .Some(rfpb) {
+                let rfps: Vec<u64> = rsw_unpack_u64s(rfpb, sn)?
+                let rfp_i: u64 = 0u64
+                while rfp_i < sn {
+                    let stp: craft.CraftStep = steps[rfp_i]
+                    stp.recipe_fp = rfps[rfp_i]
+                    steps[rfp_i] = stp
+                    rfp_i += 1u64
+                }
             }
             world.task_ids.push(tid)
             world.active_tasks.push(craft.CraftTask {

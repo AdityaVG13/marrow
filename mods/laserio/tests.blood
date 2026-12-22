@@ -1263,3 +1263,255 @@ test "regression_push_energy_retains_unrouted_and_returns_excess_without_void" {
     assert LaserWorld.queued_push_energy(wl, lna, graph.DIR_WEST) == 250i64
     assert LaserWorld.queued_push_energy_total(wl) == 250i64
 }
+
+test "regression_mtlv_preserves_queued_push_energy_with_remap" {
+    let meta: component.ComponentInternTable = component.ComponentInternTable.new()
+    let w: LaserWorld = LaserWorld.new(4u64)
+    let p_dead: u64 = graph.pack_pos(-4i32, 64i32, 0i32)
+    let pa: u64 = graph.pack_pos(0i32, 64i32, 0i32)
+    let n_dead: u32 = LaserWorld.add_node(mut w, 0i32, p_dead, .Node, graph.DIR_DOWN)
+    let na: u32 = LaserWorld.add_node(mut w, 0i32, pa, .Node, graph.DIR_DOWN)
+    assert na == 1u32
+
+    let e_ext: CardConfig = CardConfig.new(CARD_ENERGY)
+    e_ext.mode = MODE_EXTRACT
+    e_ext.extract_amt = 500i64
+    e_ext.tick_speed = 1u16
+    assert LaserWorld.set_card(mut w, n_dead, graph.DIR_WEST, 0u64, e_ext)
+    assert LaserWorld.set_card(mut w, na, graph.DIR_WEST, 0u64, e_ext)
+    assert LaserWorld.set_card(mut w, na, graph.DIR_UP, 0u64, e_ext)
+    assert LaserWorld.push_energy_to_face(mut w, n_dead, graph.DIR_WEST, 75i64) == 75i64
+    assert LaserWorld.push_energy_to_face(mut w, na, graph.DIR_WEST, 100i64) == 100i64
+    assert LaserWorld.push_energy_to_face(mut w, na, graph.DIR_UP, 40i64) == 40i64
+
+    // Remove the earlier node so `na` remaps from ID 1 to ID 0 on save/load.
+    let _ = LaserWorld.remove_node(mut w, n_dead)
+    let empty_invs: Vec<resource.Inventory> = Vec.new<resource.Inventory>()
+    let _ = LaserWorld.step(mut w, mut empty_invs, meta)
+    assert LaserWorld.queued_push_energy(w, na, graph.DIR_WEST) == 100i64
+    assert LaserWorld.queued_push_energy(w, na, graph.DIR_UP) == 40i64
+    assert LaserWorld.queued_push_energy_total(w) == 140i64
+
+    let raw: Vec<u8> = encode_laserio_mtlv(w)
+    let .Some(w_rt) = decode_laserio_mtlv(raw.view_of()) else { assert false; return }
+    let .Some(na_rt) = LaserWorld.node_at(w_rt, 0i32, pa) else { assert false; return }
+    assert na_rt == 0u32
+    assert LaserWorld.queued_push_energy(w_rt, na_rt, graph.DIR_WEST) == 100i64
+    assert LaserWorld.queued_push_energy(w_rt, na_rt, graph.DIR_UP) == 40i64
+    assert LaserWorld.queued_push_energy_total(w_rt) == 140i64
+
+    // Unblocking a destination after reload drains the restored 100 FE cleanly.
+    let pb: u64 = graph.pack_pos(2i32, 64i32, 0i32)
+    let nb_rt: u32 = LaserWorld.add_node(mut w_rt, 0i32, pb, .Node, graph.DIR_DOWN)
+    assert link_two(mut w_rt, 0i32, pa, 0i32, pb) == .LinkedLocal
+    let e_ins: CardConfig = CardConfig.new(CARD_ENERGY)
+    e_ins.mode = MODE_INSERT
+    assert LaserWorld.set_card(mut w_rt, nb_rt, graph.DIR_EAST, 0u64, e_ins)
+    assert LaserWorld.set_port(mut w_rt, 0i32, graph.offset_pos(pb, graph.DIR_EAST), 0u32)
+    let invs: Vec<resource.Inventory> = Vec.new<resource.Inventory>()
+    invs.push(resource.Inventory.new(1u64, 1_000i64))
+    let _ = LaserWorld.step(mut w_rt, mut invs, meta)
+    assert resource.Inventory.count_of(invs[0u64], energy_key(), true) == 140i64
+    assert LaserWorld.queued_push_energy_total(w_rt) == 0i64
+
+    // Unloaded node still preserves queued energy across round-trip.
+    let (cx, cz) = graph.unpack_chunk(graph.pos_chunk(pa))
+    LaserWorld.set_chunk_loaded(mut w, 0i32, cx, cz, false)
+    let raw_u: Vec<u8> = encode_laserio_mtlv(w)
+    let .Some(wu) = decode_laserio_mtlv(raw_u.view_of()) else { assert false; return }
+    let .Some(nau) = LaserWorld.node_at(wu, 0i32, pa) else { assert false; return }
+    assert LaserWorld.queued_push_energy(wu, nau, graph.DIR_WEST) == 100i64
+
+    // Reject malformed queued push-energy records (bad face, non-positive amount, duplicate face).
+    let sw_bad_face: save.SaveWriter = save.SaveWriter.new(LASER_MTLV_SCHEMA_VER)
+    sw_bad_face.begin_nested(MTLV_TAG_NODE)
+    sw_bad_face.put_u64(MTLV_NODE_POS, pa)
+    sw_bad_face.put_u8(MTLV_NODE_KIND, BLK_LASER_NODE.to_u8())
+    sw_bad_face.begin_nested(MTLV_NODE_PUSH_ENERGY)
+    sw_bad_face.put_u8(MTLV_PUSH_FACE, 6u8)
+    sw_bad_face.put_i64(MTLV_PUSH_AMOUNT, 10i64)
+    sw_bad_face.end_nested()
+    sw_bad_face.end_nested()
+    assert decode_laserio_mtlv(sw_bad_face.finish().view_of()).is_none()
+
+    let sw_zero: save.SaveWriter = save.SaveWriter.new(LASER_MTLV_SCHEMA_VER)
+    sw_zero.begin_nested(MTLV_TAG_NODE)
+    sw_zero.put_u64(MTLV_NODE_POS, pa)
+    sw_zero.put_u8(MTLV_NODE_KIND, BLK_LASER_NODE.to_u8())
+    sw_zero.begin_nested(MTLV_NODE_PUSH_ENERGY)
+    sw_zero.put_u8(MTLV_PUSH_FACE, 0u8)
+    sw_zero.put_i64(MTLV_PUSH_AMOUNT, 0i64)
+    sw_zero.end_nested()
+    sw_zero.end_nested()
+    assert decode_laserio_mtlv(sw_zero.finish().view_of()).is_none()
+
+    let sw_dup: save.SaveWriter = save.SaveWriter.new(LASER_MTLV_SCHEMA_VER)
+    sw_dup.begin_nested(MTLV_TAG_NODE)
+    sw_dup.put_u64(MTLV_NODE_POS, pa)
+    sw_dup.put_u8(MTLV_NODE_KIND, BLK_LASER_NODE.to_u8())
+    sw_dup.begin_nested(MTLV_NODE_PUSH_ENERGY)
+    sw_dup.put_u8(MTLV_PUSH_FACE, 1u8)
+    sw_dup.put_i64(MTLV_PUSH_AMOUNT, 5i64)
+    sw_dup.end_nested()
+    sw_dup.begin_nested(MTLV_NODE_PUSH_ENERGY)
+    sw_dup.put_u8(MTLV_PUSH_FACE, 1u8)
+    sw_dup.put_i64(MTLV_PUSH_AMOUNT, 5i64)
+    sw_dup.end_nested()
+    sw_dup.end_nested()
+    assert decode_laserio_mtlv(sw_dup.finish().view_of()).is_none()
+}
+
+priv fn make_exact_stock_world(
+    base_key: resource.ResourceKey,
+    target_cnt: i64,
+    extract_amt: i64,
+) -> (LaserWorld, u64, u64) {
+    let w: LaserWorld = LaserWorld.new(4u64)
+    let pa: u64 = graph.pack_pos(0i32, 64i32, 0i32)
+    let pb: u64 = graph.pack_pos(2i32, 64i32, 0i32)
+    let na: u32 = LaserWorld.add_node(mut w, 0i32, pa, .Node, graph.DIR_DOWN)
+    let nb: u32 = LaserWorld.add_node(mut w, 0i32, pb, .Node, graph.DIR_DOWN)
+    assert link_two(mut w, 0i32, pa, 0i32, pb) == .LinkedLocal
+    let ins: CardConfig = CardConfig.new(CARD_ITEM)
+    ins.mode = MODE_INSERT
+    assert LaserWorld.set_card(mut w, na, graph.DIR_WEST, 0u64, ins)
+    let fc: FilterDef = FilterDef.new(FILTER_COUNT)
+    fc.match_meta = false
+    assert FilterDef.set_slot(mut fc, 0u64, base_key, target_cnt)
+    let stk: CardConfig = CardConfig.new(CARD_ITEM)
+    stk.mode = MODE_STOCK
+    stk.filter_id = FilterPool.insert(mut w.filters, move fc)
+    CardConfig.set_overclockers(mut stk, 4u8, DEFAULT_MAX_FE_TICK)
+    stk.extract_amt = extract_amt
+    stk.tick_speed = 1u16
+    card_set_exact(mut stk, true)
+    assert LaserWorld.set_card(mut w, nb, graph.DIR_EAST, 0u64, stk)
+    (move w, pa, pb)
+}
+
+test "regression_exact_stock_fuzzy_shared_slot_capacity_offline" {
+    let meta: component.ComponentInternTable = component.ComponentInternTable.new()
+    let base: resource.ResourceKey = item_key(55u32)
+    let v1: resource.ResourceKey = resource.key_with_meta(base, 1u32)
+    let v2: resource.ResourceKey = resource.key_with_meta(base, 2u32)
+
+    let (w, pa, pb) = make_exact_stock_world(base, 8i64, 8i64)
+    assert LaserWorld.set_port(mut w, 0i32, graph.offset_pos(pa, graph.DIR_WEST), 0u32)
+    assert LaserWorld.set_port(mut w, 0i32, graph.offset_pos(pb, graph.DIR_EAST), 1u32)
+
+    // 1. One empty destination slot of limit 8 cannot hold 4 x v1 + 4 x v2 -> move zero.
+    let invs: Vec<resource.Inventory> = Vec.new<resource.Inventory>()
+    invs.push(resource.Inventory.new(4u64, 64i64))
+    invs.push(resource.Inventory.new(1u64, 8i64))
+    assert resource.Inventory.insert(mut invs[0u64], v1, 4i64, false) == 4i64
+    assert resource.Inventory.insert(mut invs[0u64], v2, 4i64, false) == 4i64
+    let st0: StepStats = LaserWorld.step(mut w, mut invs, meta)
+    assert st0.units_moved == 0i64
+    assert resource.Inventory.total_amount(invs[1u64]) == 0i64
+    assert resource.Inventory.count_of(invs[0u64], v1, true) == 4i64
+    assert resource.Inventory.count_of(invs[0u64], v2, true) == 4i64
+
+    // 2. Two empty destination slots of limit 8 fit both variants -> move all 8 (past idle backoff).
+    invs[1u64] = resource.Inventory.new(2u64, 8i64)
+    let moved1: i64 = 0i64
+    let k1: u32 = 0u32
+    while k1 < 8u32 && moved1 == 0i64 {
+        moved1 += LaserWorld.step(mut w, mut invs, meta).units_moved
+        k1 += 1u32
+    }
+    assert moved1 == 8i64
+    assert resource.Inventory.count_of(invs[1u64], v1, true) == 4i64
+    assert resource.Inventory.count_of(invs[1u64], v2, true) == 4i64
+    assert resource.Inventory.total_amount(invs[0u64]) == 0i64
+
+    // 3. One empty slot of limit 8 with 4 x v1 + 8 x v2 supplied -> commits 8 x v2 atomically.
+    invs[0u64] = resource.Inventory.new(4u64, 64i64)
+    invs[1u64] = resource.Inventory.new(1u64, 8i64)
+    assert resource.Inventory.insert(mut invs[0u64], v1, 4i64, false) == 4i64
+    assert resource.Inventory.insert(mut invs[0u64], v2, 8i64, false) == 8i64
+    let moved2: i64 = 0i64
+    let k2: u32 = 0u32
+    while k2 < 8u32 && moved2 == 0i64 {
+        moved2 += LaserWorld.step(mut w, mut invs, meta).units_moved
+        k2 += 1u32
+    }
+    assert moved2 == 8i64
+    assert resource.Inventory.count_of(invs[1u64], v2, true) == 8i64
+    assert resource.Inventory.count_of(invs[0u64], v1, true) == 4i64
+}
+
+test "regression_exact_stock_fuzzy_shared_slot_capacity_live" {
+    let meta: component.ComponentInternTable = component.ComponentInternTable.new()
+    let base: resource.ResourceKey = item_key(56u32)
+    let v1: resource.ResourceKey = resource.key_with_meta(base, 1u32)
+    let v2: resource.ResourceKey = resource.key_with_meta(base, 2u32)
+    let item_mask: u8 = resource.kind_mask_bit(.Item)
+
+    // 1. One empty slot of limit 8 -> move zero without touching source or destination.
+    let sim1: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim1)
+    let (w1, pa1, pb1) = make_exact_stock_world(base, 8i64, 8i64)
+    let (sx1, sy1, sz1) = graph.unpack_pos(graph.offset_pos(pa1, graph.DIR_WEST))
+    let (dx1, dy1, dz1) = graph.unpack_pos(graph.offset_pos(pb1, graph.DIR_EAST))
+    marrow.sim_add_storage_port(sim1, 0i32, sx1, sy1, sz1, 0x3Fu8, item_mask, 4u64, 64i64)
+    marrow.sim_add_storage_port(sim1, 0i32, dx1, dy1, dz1, 0x3Fu8, item_mask, 1u64, 8i64)
+    let st1: StepStats = provide { marrow.SimHost(sim1) } {
+        let _ = marrow.World.storage_transfer(0i32, sx1, sy1, sz1, graph.DIR_EAST, v1, 4i64, false)
+        let _ = marrow.World.storage_transfer(0i32, sx1, sy1, sz1, graph.DIR_EAST, v2, 4i64, false)
+        LaserWorld.step_live(mut w1, meta)
+    }
+    assert st1.units_moved == 0i64
+    assert w1.pending_refunds.len() == 0u64
+    let dst_cnt1: i64 = provide { marrow.SimHost(sim1) } {
+        let buf: [resource.ResourceStack; 8] = [resource.stack_empty(); 8]
+        let n: u32 = marrow.World.storage_list(0i32, dx1, dy1, dz1, graph.DIR_WEST, mut buf)
+        live_count_exact_key(buf, n, base, false)
+    }
+    assert dst_cnt1 == 0i64
+
+    // 2. Oversized single slot (limit 128) -> rollback prevents committing half a batch.
+    let sim2: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim2)
+    let (w2, _, _) = make_exact_stock_world(base, 8i64, 8i64)
+    marrow.sim_add_storage_port(sim2, 0i32, sx1, sy1, sz1, 0x3Fu8, item_mask, 4u64, 64i64)
+    marrow.sim_add_storage_port(sim2, 0i32, dx1, dy1, dz1, 0x3Fu8, item_mask, 1u64, 128i64)
+    let st2: StepStats = provide { marrow.SimHost(sim2) } {
+        let _ = marrow.World.storage_transfer(0i32, sx1, sy1, sz1, graph.DIR_EAST, v1, 4i64, false)
+        let _ = marrow.World.storage_transfer(0i32, sx1, sy1, sz1, graph.DIR_EAST, v2, 4i64, false)
+        LaserWorld.step_live(mut w2, meta)
+    }
+    assert st2.units_moved == 0i64
+    assert w2.pending_refunds.len() == 0u64
+
+    // 3. Two empty slots of limit 64 -> move all 8 (4 x v1 + 4 x v2).
+    let sim3: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim3)
+    let (w3, _, _) = make_exact_stock_world(base, 8i64, 8i64)
+    marrow.sim_add_storage_port(sim3, 0i32, sx1, sy1, sz1, 0x3Fu8, item_mask, 4u64, 64i64)
+    marrow.sim_add_storage_port(sim3, 0i32, dx1, dy1, dz1, 0x3Fu8, item_mask, 2u64, 64i64)
+    let st3: StepStats = provide { marrow.SimHost(sim3) } {
+        let _ = marrow.World.storage_transfer(0i32, sx1, sy1, sz1, graph.DIR_EAST, v1, 4i64, false)
+        let _ = marrow.World.storage_transfer(0i32, sx1, sy1, sz1, graph.DIR_EAST, v2, 4i64, false)
+        LaserWorld.step_live(mut w3, meta)
+    }
+    assert st3.units_moved == 8i64
+
+    // 4. One empty slot of limit 8 with 4 x v1 + 8 x v2 -> picks single variant 8 x v2.
+    let sim4: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim4)
+    let (w4, _, _) = make_exact_stock_world(base, 8i64, 8i64)
+    marrow.sim_add_storage_port(sim4, 0i32, sx1, sy1, sz1, 0x3Fu8, item_mask, 4u64, 64i64)
+    marrow.sim_add_storage_port(sim4, 0i32, dx1, dy1, dz1, 0x3Fu8, item_mask, 1u64, 8i64)
+    let st4: StepStats = provide { marrow.SimHost(sim4) } {
+        let _ = marrow.World.storage_transfer(0i32, sx1, sy1, sz1, graph.DIR_EAST, v1, 4i64, false)
+        let _ = marrow.World.storage_transfer(0i32, sx1, sy1, sz1, graph.DIR_EAST, v2, 8i64, false)
+        LaserWorld.step_live(mut w4, meta)
+    }
+    assert st4.units_moved == 8i64
+    let dst_v2: i64 = provide { marrow.SimHost(sim4) } {
+        let buf: [resource.ResourceStack; 8] = [resource.stack_empty(); 8]
+        let n: u32 = marrow.World.storage_list(0i32, dx1, dy1, dz1, graph.DIR_WEST, mut buf)
+        live_count_exact_key(buf, n, v2, true)
+    }
+    assert dst_v2 == 8i64
+}
