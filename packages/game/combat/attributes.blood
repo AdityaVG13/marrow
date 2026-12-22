@@ -1,0 +1,317 @@
+namespace combat
+
+// Generic zero-allocation equipment and entity attribute stacking (`AttributeStack`)
+// plus Unbreaking-aware Forge Energy durability absorption (`absorb_powered_durability`).
+
+priv const ATTR_STAT_COUNT: u64 = 7u64
+
+/// Modifier operation stage in Minecraft's 3-stage attribute evaluation stack.
+///
+/// `Add` corresponds to Minecraft 1.20.5+ `ADD_VALUE` and is kept under `Add`
+/// to preserve compatibility with `AttributeSet` and `AttributeMap`.
+@derive(Copy, Eq)
+pub enum AttrOp {
+    /// Stage 1: adds `amount` directly to the base value (`ADD_VALUE`).
+    Add,
+    /// Stage 2: adds `stage1 * amount` (`ADD_MULTIPLIED_BASE`).
+    MultiplyBase,
+    /// Stage 3: multiplies the running total by `1.0 + amount` (`ADD_MULTIPLIED_TOTAL`).
+    MultiplyTotal,
+}
+
+/// Scalar statistic slot inside an `AttributeStack`.
+@derive(Copy, Eq)
+pub enum AttrStat {
+    /// Melee attack damage (clamped to `[0.0, f32_max]`).
+    AttackDmg,
+    /// Melee attack speed (clamped to finite `[-f32_max, f32_max]`).
+    AttackSpeed,
+    /// Block-breaking mining speed (clamped to `[0.0, f32_max]`).
+    MiningSpeed,
+    /// Armor defense points (clamped to `[0.0, f32_max]`).
+    ArmorPts,
+    /// Armor toughness (clamped to `[0.0, f32_max]`).
+    Toughness,
+    /// Knockback resistance (clamped to `[0.0, 1.0]`).
+    KnockbackRes,
+    /// Energy shield absorption ratio (clamped to `[0.0, 1.0]`).
+    EnergyShieldRatio,
+}
+
+priv fn attr_stat_index(stat: AttrStat) -> u64 {
+    match stat {
+        .AttackDmg => 0u64,
+        .AttackSpeed => 1u64,
+        .MiningSpeed => 2u64,
+        .ArmorPts => 3u64,
+        .Toughness => 4u64,
+        .KnockbackRes => 5u64,
+        .EnergyShieldRatio => 6u64,
+    }
+}
+
+priv fn clamp_finite_f32(v: f64) -> f32 {
+    if !std.f64.is_finite(v) {
+        if v > 0.0f64 {
+            return 3.4028234e38f32
+        }
+        if v < 0.0f64 {
+            return -3.4028234e38f32
+        }
+        return 0.0f32
+    }
+    if v >= 3.4028234663852886e38f64 {
+        return 3.4028234e38f32
+    }
+    if v <= -3.4028234663852886e38f64 {
+        return -3.4028234e38f32
+    }
+    v.to_f32()
+}
+
+priv fn clean_accum_f64(v: f64) -> f64 {
+    if std.f64.is_nan(v) { 0.0f64 } else { v }
+}
+
+priv fn clamp_unit_f32(v: f64) -> f32 {
+    if !std.f64.is_finite(v) {
+        if v > 0.0f64 {
+            return 1.0f32
+        }
+        return 0.0f32
+    }
+    if v <= 0.0f64 {
+        return 0.0f32
+    }
+    if v >= 1.0f64 {
+        return 1.0f32
+    }
+    v.to_f32()
+}
+
+/// Zero-allocation equipment attribute snapshot and 3-stage `AttrOp` aggregator.
+///
+/// Base values live in the public fields and are evaluated per scalar stat as:
+/// 1. `d0 = base + sum(Add)`
+/// 2. `d1 = d0 + d0 * sum(MultiplyBase)`
+/// 3. `d2 = d1 * prod(1.0 + MultiplyTotal)`
+///
+/// Call `eval` to query a single effective stat or `resolve` to bake all effective
+/// values into a fresh stack with neutral accumulators.
+@derive(Eq)
+pub struct AttributeStack {
+    /// Base melee attack damage.
+    pub attack_dmg: f32
+    /// Base melee attack speed (may be negative for Minecraft item offsets).
+    pub attack_speed: f32
+    /// Base block-breaking mining speed.
+    pub mining_speed: f32
+    /// Base armor defense points.
+    pub armor_pts: f32
+    /// Base armor toughness.
+    pub toughness: f32
+    /// Base knockback resistance (`[0.0, 1.0]`).
+    pub knockback_res: f32
+    /// Effective harvest tier (`TIER_WOOD..` or higher).
+    pub harvest_tier: u8
+    /// Effective canonical `MCNT` tool-kind bitmask.
+    pub tool_mask: prim.ToolMask
+    /// Base energy shield absorption ratio (`[0.0, 1.0]`).
+    pub energy_shield_ratio: f32
+    /// Accumulated stage-1 (`Add`) deltas in `AttrStat` order.
+    priv add_sum: [f64; 7]
+    /// Accumulated stage-2 (`MultiplyBase`) sums in `AttrStat` order.
+    priv mul_base_sum: [f64; 7]
+    /// Accumulated stage-3 (`MultiplyTotal`) products in `AttrStat` order.
+    priv mul_total_prod: [f64; 7]
+}
+
+/// Constructs an `AttributeStack` with zeroed base stats and neutral accumulators.
+pub fn AttributeStack.new() -> AttributeStack {
+    AttributeStack {
+        attack_dmg: 0.0f32,
+        attack_speed: 0.0f32,
+        mining_speed: 0.0f32,
+        armor_pts: 0.0f32,
+        toughness: 0.0f32,
+        knockback_res: 0.0f32,
+        harvest_tier: 0u8,
+        tool_mask: prim.ToolMask.empty(),
+        energy_shield_ratio: 0.0f32,
+        add_sum: [0.0f64; 7],
+        mul_base_sum: [0.0f64; 7],
+        mul_total_prod: [1.0f64; 7],
+    }
+}
+
+/// Constructs an `AttributeStack` from explicit base stats, sanitizing non-finite
+/// inputs into each field's valid range.
+pub fn AttributeStack.from_base(
+    attack_dmg: f32,
+    attack_speed: f32,
+    mining_speed: f32,
+    armor_pts: f32,
+    toughness: f32,
+    knockback_res: f32,
+    harvest_tier: u8,
+    tool_mask: prim.ToolMask,
+    energy_shield_ratio: f32,
+) -> AttributeStack {
+    AttributeStack {
+        attack_dmg: clamp_nonneg_f32(attack_dmg.to_f64()),
+        attack_speed: clamp_finite_f32(attack_speed.to_f64()),
+        mining_speed: clamp_nonneg_f32(mining_speed.to_f64()),
+        armor_pts: clamp_nonneg_f32(armor_pts.to_f64()),
+        toughness: clamp_nonneg_f32(toughness.to_f64()),
+        knockback_res: clamp_unit_f32(knockback_res.to_f64()),
+        harvest_tier: harvest_tier,
+        tool_mask: tool_mask,
+        energy_shield_ratio: clamp_unit_f32(energy_shield_ratio.to_f64()),
+        add_sum: [0.0f64; 7],
+        mul_base_sum: [0.0f64; 7],
+        mul_total_prod: [1.0f64; 7],
+    }
+}
+
+/// Applies a finite `AttrOp` modifier to `stat` on `stack`.
+///
+/// Returns `false` and leaves `stack` unchanged when `amount` is `NaN` or infinite.
+pub fn AttributeStack.apply(
+    mut stack: AttributeStack,
+    stat: AttrStat,
+    op: AttrOp,
+    amount: f64,
+) -> bool {
+    if !std.f64.is_finite(amount) {
+        return false
+    }
+    let idx: u64 = attr_stat_index(stat)
+    match op {
+        .Add => {
+            stack.add_sum[idx] = stack.add_sum[idx] + amount
+        },
+        .MultiplyBase => {
+            stack.mul_base_sum[idx] = stack.mul_base_sum[idx] + amount
+        },
+        .MultiplyTotal => {
+            stack.mul_total_prod[idx] = stack.mul_total_prod[idx] * (1.0f64 + amount)
+        },
+    }
+    true
+}
+
+/// Resets all accumulated `AttrOp` modifiers on `stack` to neutral without touching base fields.
+pub fn AttributeStack.clear_modifiers(mut stack: AttributeStack) {
+    for i in 0..ATTR_STAT_COUNT {
+        stack.add_sum[i] = 0.0f64
+        stack.mul_base_sum[i] = 0.0f64
+        stack.mul_total_prod[i] = 1.0f64
+    }
+}
+
+/// Raises `stack.harvest_tier` to at least `tier` and sets all bits from `mask` in `stack.tool_mask`.
+pub fn AttributeStack.add_tool(mut stack: AttributeStack, tier: u8, mask: prim.ToolMask) {
+    if tier > stack.harvest_tier {
+        stack.harvest_tier = tier
+    }
+    stack.tool_mask = stack.tool_mask.with(mask.bits)
+}
+
+/// Raises `stack.harvest_tier` to at least `tier` and sets all raw `prim.TOOL_*` `bits` in `stack.tool_mask`.
+pub fn AttributeStack.add_tool_bits(mut stack: AttributeStack, tier: u8, bits: u16) {
+    if tier > stack.harvest_tier {
+        stack.harvest_tier = tier
+    }
+    stack.tool_mask = stack.tool_mask.with(bits)
+}
+
+/// Returns the raw `u16` `prim.TOOL_*` bitmask stored on `stack.tool_mask`.
+pub fn AttributeStack.tool_bits(stack: AttributeStack) -> u16 {
+    stack.tool_mask.bits
+}
+
+priv fn stack_raw_base(stack: AttributeStack, stat: AttrStat) -> f32 {
+    match stat {
+        .AttackDmg => stack.attack_dmg,
+        .AttackSpeed => stack.attack_speed,
+        .MiningSpeed => stack.mining_speed,
+        .ArmorPts => stack.armor_pts,
+        .Toughness => stack.toughness,
+        .KnockbackRes => stack.knockback_res,
+        .EnergyShieldRatio => stack.energy_shield_ratio,
+    }
+}
+
+/// Evaluates `stat` on `stack` across the 3-stage `AttrOp` pipeline and clamps to its valid domain.
+pub fn AttributeStack.eval(stack: AttributeStack, stat: AttrStat) -> f32 {
+    let idx: u64 = attr_stat_index(stat)
+    let raw_base: f32 = stack_raw_base(stack, stat)
+    let base: f64 = if !std.f32.is_finite(raw_base) { 0.0f64 } else { raw_base.to_f64() }
+    let add_v: f64 = clean_accum_f64(stack.add_sum[idx])
+    let mb_v: f64 = clean_accum_f64(stack.mul_base_sum[idx])
+    let mt_v: f64 = clean_accum_f64(stack.mul_total_prod[idx])
+    let d0: f64 = base + add_v
+    let d1: f64 = if mb_v == 0.0f64 { d0 } else { d0 * (1.0f64 + mb_v) }
+    let d2: f64 = d1 * mt_v
+    match stat {
+        .AttackSpeed => clamp_finite_f32(d2),
+        .KnockbackRes => clamp_unit_f32(d2),
+        .EnergyShieldRatio => clamp_unit_f32(d2),
+        .AttackDmg => clamp_nonneg_f32(d2),
+        .MiningSpeed => clamp_nonneg_f32(d2),
+        .ArmorPts => clamp_nonneg_f32(d2),
+        .Toughness => clamp_nonneg_f32(d2),
+    }
+}
+
+/// Returns a new `AttributeStack` with every scalar stat evaluated into its public field
+/// and all `AttrOp` accumulators reset to neutral. Idempotent.
+pub fn AttributeStack.resolve(stack: AttributeStack) -> AttributeStack {
+    AttributeStack {
+        attack_dmg: stack.eval(.AttackDmg),
+        attack_speed: stack.eval(.AttackSpeed),
+        mining_speed: stack.eval(.MiningSpeed),
+        armor_pts: stack.eval(.ArmorPts),
+        toughness: stack.eval(.Toughness),
+        knockback_res: stack.eval(.KnockbackRes),
+        harvest_tier: stack.harvest_tier,
+        tool_mask: stack.tool_mask,
+        energy_shield_ratio: stack.eval(.EnergyShieldRatio),
+        add_sum: [0.0f64; 7],
+        mul_base_sum: [0.0f64; 7],
+        mul_total_prod: [1.0f64; 7],
+    }
+}
+
+/// Filters `raw_cost` through vanilla Unbreaking (`durability_cost`) and absorbs as many
+/// whole remaining durability points as `stored_fe` can pay at `fe_per_point` FE each.
+///
+/// - Returns `(remaining_durability_cost, fe_consumed)`.
+/// - When `stored_fe == 0`, no points are absorbed and `(after_unbreaking, 0)` is returned.
+/// - When `stored_fe > 0` and `fe_per_point == 0`, all points are absorbed at `0` FE cost
+///   (matching `mitigate_damage`'s zero-cost shield convention).
+/// - Zero-allocation, deterministic for `rng_u64`, and immune to `u64` multiplication overflow.
+pub fn absorb_powered_durability(
+    raw_cost: u32,
+    unbreaking_lvl: u32,
+    is_armor: bool,
+    stored_fe: u64,
+    fe_per_point: u64,
+    rng_u64: u64,
+) -> (u32, u64) {
+    if raw_cost == 0u32 {
+        return (0u32, 0u64)
+    }
+    let after_unb: u32 = durability_cost(raw_cost, unbreaking_lvl, is_armor, rng_u64)
+    if after_unb == 0u32 || stored_fe == 0u64 {
+        return (after_unb, 0u64)
+    }
+    if fe_per_point == 0u64 {
+        return (0u32, 0u64)
+    }
+    let after64: u64 = after_unb.to_u64()
+    let affordable: u64 = stored_fe / fe_per_point
+    let absorbed: u64 = if after64 < affordable { after64 } else { affordable }
+    let fe_used: u64 = absorbed * fe_per_point
+    ((after64 - absorbed).to_u32(), fe_used)
+}

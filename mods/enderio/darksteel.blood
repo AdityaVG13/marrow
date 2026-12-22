@@ -114,51 +114,47 @@ pub fn dark_steel_tier_harvest(tier: DarkSteelTier) -> u8 {
     }
 }
 
-/// Returns a `combat.MaterialPart` representing `tier` for modular tool composition.
-pub fn dark_steel_material_part(tier: DarkSteelTier) -> combat.MaterialPart {
+/// Returns the base mining speed for `tier`.
+pub fn dark_steel_tier_mining_speed(tier: DarkSteelTier) -> f32 {
     match tier {
-        .DarkSteel => combat.MaterialPart {
-            id: 1u32,
-            durability: 1561u32,
-            mining_speed: 8.0f32,
-            attack_dmg: 7.0f32,
-            harvest_tier: combat.TIER_DIAMOND,
-            handle_dur_mul: 1.0f32,
-            handle_spd_mul: 1.0f32,
-            handle_atk_mul: 1.0f32,
-            head_trait: 0u32,
-            handle_trait: 0u32,
-            extra_dur: 0i32,
-            extra_trait: 0u32,
-        },
-        .EndSteel => combat.MaterialPart {
-            id: 2u32,
-            durability: 2000u32,
-            mining_speed: 10.0f32,
-            attack_dmg: 8.5f32,
-            harvest_tier: combat.TIER_NETHERITE,
-            handle_dur_mul: 1.0f32,
-            handle_spd_mul: 1.0f32,
-            handle_atk_mul: 1.0f32,
-            head_trait: 0u32,
-            handle_trait: 0u32,
-            extra_dur: 0i32,
-            extra_trait: 0u32,
-        },
-        .Stellar => combat.MaterialPart {
-            id: 3u32,
-            durability: 5000u32,
-            mining_speed: 16.0f32,
-            attack_dmg: 12.0f32,
-            harvest_tier: combat.TIER_NETHERITE + 1u8,
-            handle_dur_mul: 1.0f32,
-            handle_spd_mul: 1.0f32,
-            handle_atk_mul: 1.0f32,
-            head_trait: 0u32,
-            handle_trait: 0u32,
-            extra_dur: 0i32,
-            extra_trait: 0u32,
-        },
+        .DarkSteel => 8.0f32,
+        .EndSteel => 10.0f32,
+        .Stellar => 16.0f32,
+    }
+}
+
+/// Returns the base melee attack damage for `tier`.
+pub fn dark_steel_tier_attack_dmg(tier: DarkSteelTier) -> f32 {
+    match tier {
+        .DarkSteel => 7.0f32,
+        .EndSteel => 8.5f32,
+        .Stellar => 12.0f32,
+    }
+}
+
+/// Temporary compatibility shim returning a `combat.MaterialPart` for `tier`.
+///
+/// Retained only until `mods/enderio/defs.blood` switches to `dark_steel_tier_attack_dmg`
+/// and `dark_steel_tier_mining_speed` and `combat/modular.blood` is deleted.
+pub fn dark_steel_material_part(tier: DarkSteelTier) -> combat.MaterialPart {
+    let id: u32 = match tier {
+        .DarkSteel => 1u32,
+        .EndSteel => 2u32,
+        .Stellar => 3u32,
+    }
+    combat.MaterialPart {
+        id: id,
+        durability: dark_steel_tier_durability(tier),
+        mining_speed: dark_steel_tier_mining_speed(tier),
+        attack_dmg: dark_steel_tier_attack_dmg(tier),
+        harvest_tier: dark_steel_tier_harvest(tier),
+        handle_dur_mul: 1.0f32,
+        handle_spd_mul: 1.0f32,
+        handle_atk_mul: 1.0f32,
+        head_trait: 0u32,
+        handle_trait: 0u32,
+        extra_dur: 0i32,
+        extra_trait: 0u32,
     }
 }
 
@@ -357,9 +353,16 @@ pub fn DarkSteelItem.apply_wear(mut item: DarkSteelItem, dmg: u32) -> WearResult
     }
     let avail_fe: u64 = if item.energy > 0i64 { item.energy.to_u64() } else { 0u64 }
     let cost_per: u64 = DARKSTEEL_ENERGY_PER_DURABILITY.to_u64()
-    let affordable: u64 = avail_fe / cost_per
-    let absorbed: u64 = if want_absorb < affordable { want_absorb } else { affordable }
-    let fe_used: i64 = (absorbed * cost_per).to_i64()
+    let (unabsorbed, fe_used_u64) = combat.absorb_powered_durability(
+        want_absorb.to_u32(),
+        0u32,
+        false,
+        avail_fe,
+        cost_per,
+        0u64,
+    )
+    let absorbed: u64 = want_absorb - unabsorbed.to_u64()
+    let fe_used: i64 = fe_used_u64.to_i64()
     if fe_used > 0i64 {
         item.energy -= fe_used
     }
@@ -542,12 +545,18 @@ pub fn DarkSteelItem.mitigate_hit(
     res
 }
 
-/// Builds a `combat.ModularToolStats` snapshot from `item`'s tier and `UPG_EMPOWERED` level.
-pub fn DarkSteelItem.to_modular_stats(item: DarkSteelItem) -> combat.ModularToolStats {
-    let part: combat.MaterialPart = dark_steel_material_part(item.tier)
-    let base: combat.ModularToolStats = combat.combine_tool(part, part, part)
-    let emp: u32 = darksteel_upgrade_level(item.upgrades, UPG_EMPOWERED).to_u32()
-    combat.apply_reinforce(base, emp)
+/// Builds a `combat.AttributeStack` snapshot from `item`'s tier, `UPG_EMPOWERED`
+/// energy-shield ratio, and powered `UPG_SPOON` tool bit.
+pub fn DarkSteelItem.to_attribute_stack(item: DarkSteelItem) -> combat.AttributeStack {
+    let stack: combat.AttributeStack = combat.AttributeStack.new()
+    stack.attack_dmg = dark_steel_tier_attack_dmg(item.tier)
+    stack.mining_speed = dark_steel_tier_mining_speed(item.tier)
+    stack.harvest_tier = dark_steel_tier_harvest(item.tier)
+    stack.energy_shield_ratio = DarkSteelItem.absorption_ratio(item)
+    if item.energy > 0i64 && darksteel_upgrade_has(item.upgrades, UPG_SPOON) {
+        combat.AttributeStack.add_tool_bits(mut stack, stack.harvest_tier, combat.TOOL_SHOVEL.to_u16())
+    }
+    stack
 }
 
 /// Encodes `item` into a checksummed `save.BlobFrame` (`DARKSTEEL_SCHEMA_HASH`).

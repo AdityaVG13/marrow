@@ -255,18 +255,39 @@ public final class BenchProbeSelfTest {
         check(BenchProbeAgent.Hook.count == 2, "hook recorded 2 deltas");
     }
 
+    private static Path prismRoot() {
+        String env = System.getenv("MARROW_PRISM_DIR");
+        if (env != null && !env.isBlank()) return Path.of(env);
+        String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
+        if (os.contains("win")) {
+            String appData = System.getenv("APPDATA");
+            if (appData != null && !appData.isBlank()) return Path.of(appData, "PrismLauncher");
+            String userHome = System.getProperty("user.home", "");
+            if (!userHome.isBlank()) return Path.of(userHome, "AppData", "Roaming", "PrismLauncher");
+        } else {
+            String home = System.getenv("HOME");
+            if (home == null || home.isBlank()) home = System.getProperty("user.home", "");
+            if (!home.isBlank()) {
+                return os.contains("mac")
+                    ? Path.of(home, "Library", "Application Support", "PrismLauncher")
+                    : Path.of(home, ".local", "share", "PrismLauncher");
+            }
+        }
+        return Path.of(System.getProperty("java.io.tmpdir", "."), "PrismLauncher");
+    }
+
     private static void testRealPrismClasses() throws Exception {
-        String libs = System.getProperty("user.home") + "\\AppData\\Roaming\\PrismLauncher\\libraries\\";
-        String lwjgl333 = libs + "org\\lwjgl\\lwjgl\\3.3.3\\lwjgl-3.3.3.jar";
-        String lwjgl341 = libs + "org\\lwjgl\\lwjgl\\3.4.1-unsafe\\lwjgl-3.4.1-unsafe.jar";
-        String lwjgl343 = libs + "org\\lwjgl\\lwjgl\\3.4.3\\lwjgl-3.4.3.jar";
+        Path libs = prismRoot().resolve("libraries");
+        String lwjgl333 = libs.resolve("org/lwjgl/lwjgl/3.3.3/lwjgl-3.3.3.jar").toString();
+        String lwjgl341 = libs.resolve("org/lwjgl/lwjgl/3.4.1-unsafe/lwjgl-3.4.1-unsafe.jar").toString();
+        String lwjgl343 = libs.resolve("org/lwjgl/lwjgl/3.4.3/lwjgl-3.4.3.jar").toString();
         String[][] cases = {
-            { libs + "org\\lwjgl\\lwjgl-glfw\\3.3.3\\lwjgl-glfw-3.3.3.jar", lwjgl333, "org/lwjgl/glfw/GLFW.class", "org/lwjgl/glfw/GLFW", "glfwSwapBuffers", "(J)V", "onGlfw", "strict" },
-            { libs + "org\\lwjgl\\lwjgl-glfw\\3.4.1\\lwjgl-glfw-3.4.1.jar", lwjgl341, "org/lwjgl/glfw/GLFW.class", "org/lwjgl/glfw/GLFW", "glfwSwapBuffers", "(J)V", "onGlfw", "strict" },
-            { libs + "org\\lwjgl\\lwjgl-sdl\\3.4.3\\lwjgl-sdl-3.4.3.jar", lwjgl343, "org/lwjgl/sdl/SDLVideo.class", "org/lwjgl/sdl/SDLVideo", "SDL_GL_SwapWindow", "(J)Z", "onSdl", "strict" },
-            { libs + "org\\lwjgl\\lwjgl\\lwjgl\\2.9.4-nightly-20150209\\lwjgl-2.9.4-nightly-20150209.jar", null, "org/lwjgl/opengl/Display.class", "org/lwjgl/opengl/Display", "swapBuffers", "()V", "onDisplay", "diff" },
-            { libs + "com\\mojang\\minecraft\\1.21.1\\minecraft-1.21.1-client.jar", lwjgl341, "com/mojang/blaze3d/systems/RenderSystem.class", null, "flipFrame", "(J)V", "onGlfw", "diff" },
-            { libs + "com\\mojang\\minecraft\\26.1.2\\minecraft-26.1.2-client.jar", lwjgl341, "com/mojang/blaze3d/systems/RenderSystem.class", null, "pollEvents", "()V", "onDisplay", "diff" },
+            { libs.resolve("org/lwjgl/lwjgl-glfw/3.3.3/lwjgl-glfw-3.3.3.jar").toString(), lwjgl333, "org/lwjgl/glfw/GLFW.class", "org/lwjgl/glfw/GLFW", "glfwSwapBuffers", "(J)V", "onGlfw", "strict" },
+            { libs.resolve("org/lwjgl/lwjgl-glfw/3.4.1/lwjgl-glfw-3.4.1.jar").toString(), lwjgl341, "org/lwjgl/glfw/GLFW.class", "org/lwjgl/glfw/GLFW", "glfwSwapBuffers", "(J)V", "onGlfw", "strict" },
+            { libs.resolve("org/lwjgl/lwjgl-sdl/3.4.3/lwjgl-sdl-3.4.3.jar").toString(), lwjgl343, "org/lwjgl/sdl/SDLVideo.class", "org/lwjgl/sdl/SDLVideo", "SDL_GL_SwapWindow", "(J)Z", "onSdl", "strict" },
+            { libs.resolve("org/lwjgl/lwjgl/lwjgl/2.9.4-nightly-20150209/lwjgl-2.9.4-nightly-20150209.jar").toString(), null, "org/lwjgl/opengl/Display.class", "org/lwjgl/opengl/Display", "swapBuffers", "()V", "onDisplay", "diff" },
+            { libs.resolve("com/mojang/minecraft/1.21.1/minecraft-1.21.1-client.jar").toString(), lwjgl341, "com/mojang/blaze3d/systems/RenderSystem.class", null, "flipFrame", "(J)V", "onGlfw", "diff" },
+            { libs.resolve("com/mojang/minecraft/26.1.2/minecraft-26.1.2-client.jar").toString(), lwjgl341, "com/mojang/blaze3d/systems/RenderSystem.class", null, "pollEvents", "()V", "onDisplay", "diff" },
         };
         int verified = 0;
         for (String[] c : cases) {
