@@ -55,7 +55,7 @@ export function HomePage() {
           <div className="gallery-grid">
             {GALLERY_SHOTS.map((shot) => (
               <figure key={shot.id} className="gallery-item">
-                <div className="gallery-frame">
+                <div className="gallery-frame" data-card={shot.id}>
                   <img
                     src={shot.src}
                     alt={shot.alt}
