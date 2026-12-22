@@ -269,7 +269,7 @@ test "ember_v2_forge_gui_fluid_tank_tooltip_and_39_slots" {
             if n.id == "ember.forge.flame" && n.bounds.w == 14.0f32 && n.bounds.h == 14.0f32 {
                 saw_flame = true
             }
-            if n.id == "ember.forge.arrow" && n.bounds.w == 22.0f32 && n.bounds.h == 16.0f32 {
+            if n.id == "ember.forge.arrow" && n.bounds.w == 24.0f32 && n.bounds.h == 17.0f32 && n.role == marrow.UiRole.Button {
                 saw_arrow = true
             }
             if n.id == "ember.forge.slot_input" { saw_input = true }
@@ -8500,5 +8500,270 @@ test "ember_v2_escape_tap_latched_across_hud_reopen_through_tick" {
         assert !on_client_tick()
         assert live_state_snapshot().forge_screen_open
     }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn v2t_budget_on_net_c2s() -> u32 needs { marrow.Core, marrow.Net, marrow.WorldRead, marrow.WorldWrite } {
+    on_net_c2s()
+}
+
+priv fn v2t_encode_jei_xfer_v2(pkt: net.JeiTransferC2sV2) -> Vec<u8> {
+    let w: net.BitWriter = net.BitWriter.with_capacity(net.JEI_TRANSFER_V2_C2S_BYTES)
+    net.encode_jei_transfer_c2s_v2(pkt, mut w)
+    net.BitWriter.finish(move w)
+}
+
+priv fn v2t_encode_jei_xfer_v1(pkt: net.JeiTransferC2s) -> Vec<u8> {
+    let w: net.BitWriter = net.BitWriter.new()
+    net.encode_jei_transfer_c2s(pkt, mut w)
+    net.BitWriter.finish(move w)
+}
+
+priv fn v2t_last_jei_result(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, ch: u64) -> Option<net.JeiTransferResultS2c> {
+    std.sync.Shared.with_mutex<marrow.SimState, Option<net.JeiTransferResultS2c>>(sim, |mut s: marrow.SimState| -> Option<net.JeiTransferResultS2c> {
+        let i: u64 = s.sent.len()
+        while i > 0u64 {
+            i -= 1u64
+            if s.sent[i].channel == ch {
+                let r: net.BitReader = net.BitReader.new(s.sent[i].payload.view_of())
+                let dec: Result<net.JeiTransferResultS2c, net.NetError> = try {
+                    net.decode_jei_transfer_result_s2c(mut r)?
+                }
+                return match dec {
+                    .Ok(pkt) => if r.is_eof() { .Some(pkt) } else { .None }
+                    .Err(_) => .None
+                }
+            }
+        }
+        .None
+    })
+}
+
+priv fn v2t_inbox_len(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> u64 {
+    std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.inbox.len() })
+}
+
+test "ember_v2_forge_progress_arrow_click_emits_jei_open_category" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let pid: u32 = 1u32
+    let _: ai.EntityId = marrow.sim_add_player(sim, pid, 0i32, marrow.Vec3d { x: 2.0f64, y: 64.0f64, z: 2.0f64 })
+    provide { marrow.SimHostV2(sim) } { on_init() }
+
+    marrow.sim_set_event_context(sim, v2t_forge_interact_event(pid, 0i32, 2i32, 64i32, 2i32))
+    marrow.sim_set_gui_screen(sim, true, EMBER_FORGE_SCREEN_ID.to_u32())
+    provide { marrow.SimHostV2(sim) } {
+        assert on_block_interact()
+        on_hud_2d()
+        assert marrow.Save.cfg_get(EMBER_CFG_JEI_OPEN_CATEGORY, "") == ""
+    }
+
+    marrow.sim_advance_frame(sim)
+    marrow.sim_click(sim, "ember.forge.arrow")
+    provide { marrow.SimHostV2(sim) } {
+        on_hud_2d()
+        assert marrow.Save.cfg_get(EMBER_CFG_JEI_OPEN_CATEGORY, "") == EMBER_FORGE_JEI_CATEGORY
+        // Pending flag clears after publish so subsequent frames do not overwrite JEI's clear.
+        marrow.Save.cfg_set(EMBER_CFG_JEI_OPEN_CATEGORY, "")
+    }
+    marrow.sim_advance_frame(sim)
+    provide { marrow.SimHostV2(sim) } {
+        on_hud_2d()
+        assert marrow.Save.cfg_get(EMBER_CFG_JEI_OPEN_CATEGORY, "") == ""
+    }
+}
+
+test "ember_v2_on_net_c2s_jei_transfer_gated_and_commits_ore_and_coal" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let pid: u32 = 7u32
+    let ch: u64 = marrow.channel_hash(EMBER_JEI_RECIPE_TRANSFER_CHANNEL)
+    let forge_cat: u64 = forge_id()
+    let ore_hash: u64 = emberite_ore_id()
+    let coal_hash: u64 = content.id_hash("minecraft", "coal")
+
+    let req_one: net.JeiTransferC2sV2 = net.JeiTransferC2sV2 {
+        player_entity_id: pid.to_u64()
+        screen_id: EMBER_FORGE_SCREEN_ID.to_u32()
+        screen_rev: 0u32
+        recipe_id: EMBER_MRC2_RECIPE_FORGE_INGOT
+        category_hash: forge_cat
+        mode: .CraftOne
+        allow_partial_ghost: false
+    }
+    let raw_one: Vec<u8> = v2t_encode_jei_xfer_v2(req_one)
+
+    // 1. Before init and while closed, on_net_c2s does not steal queued packets and allocates nothing.
+    marrow.sim_push_packet(sim, ch, pid, raw_one.view_of())
+    provide { marrow.SimHostV2(sim) } {
+        assert v2t_budget_on_net_c2s() == 0u32
+    }
+    assert v2t_inbox_len(sim) == 1u64
+
+    let _: ai.EntityId = marrow.sim_add_player(sim, pid, 0i32, marrow.Vec3d { x: 2.0f64, y: 64.0f64, z: 2.0f64 })
+    provide { marrow.SimHostV2(sim) } {
+        on_init()
+        assert v2t_budget_on_net_c2s() == 0u32
+    }
+    assert v2t_inbox_len(sim) == 1u64
+
+    // 2. Open EmberForgeScreen with empty inventory -> MissingIngredients, no theft from sibling screen.
+    marrow.sim_set_event_context(sim, v2t_forge_interact_event(pid, 0i32, 2i32, 64i32, 2i32))
+    marrow.sim_set_gui_screen(sim, true, EMBER_FORGE_SCREEN_ID.to_u32())
+    provide { marrow.SimHostV2(sim) } {
+        assert on_block_interact()
+    }
+    // Wrong host screen ID keeps the packet queued for the owning mod.
+    marrow.sim_set_gui_screen(sim, true, 99u32)
+    provide { marrow.SimHostV2(sim) } {
+        assert v2t_budget_on_net_c2s() == 0u32
+    }
+    assert v2t_inbox_len(sim) == 1u64
+
+    // Wrong hook_id also leaves packet untouched.
+    marrow.sim_set_gui_screen(sim, true, EMBER_FORGE_SCREEN_ID.to_u32())
+    let bad_ev: marrow.EventContext = marrow.event_context_empty()
+    bad_ev.hook_id = 20u16
+    marrow.sim_set_event_context(sim, bad_ev)
+    provide { marrow.SimHostV2(sim) } {
+        assert on_net_c2s() == 0u32
+    }
+    assert v2t_inbox_len(sim) == 1u64
+
+    // Empty inventory returns MissingIngredients.
+    let net_ev: marrow.EventContext = marrow.event_context_empty()
+    net_ev.hook_id = 13u16
+    marrow.sim_set_event_context(sim, net_ev)
+    provide { marrow.SimHostV2(sim) } {
+        assert on_net_c2s() == 0u32
+    }
+    assert v2t_inbox_len(sim) == 0u64
+    let .Some(miss) = v2t_last_jei_result(sim, ch) else {
+        assert false
+        return
+    }
+    assert miss.status == .MissingIngredients && !miss.changed && miss.missing_mask == 1u64 && miss.missing_count == 1u8
+
+    // 3. Seed 5 emberite ore (hotbar 0) and 3 coal (hotbar 1); CraftOne moves 1 ore + 1 coal.
+    provide { marrow.SimHostV2(sim) } {
+        assert marrow.WorldWrite.set_player_slot(pid, 0u16, marrow.StackHandle {
+            key: resource.key_from_bits(ore_hash)
+            amount: 5i64
+            aux_val: 0u64
+        })
+        assert marrow.WorldWrite.set_player_slot(pid, 1u16, marrow.StackHandle {
+            key: resource.key_from_bits(coal_hash)
+            amount: 3i64
+            aux_val: 0u64
+        })
+    }
+    // Singleplayer sender_id = 0 / player_entity_id = 0 resolves to the open session owner.
+    let req_local: net.JeiTransferC2sV2 = net.JeiTransferC2sV2 {
+        player_entity_id: 0u64
+        screen_id: EMBER_FORGE_SCREEN_ID.to_u32()
+        screen_rev: 0u32
+        recipe_id: EMBER_MRC2_RECIPE_FORGE_INGOT
+        category_hash: forge_cat
+        mode: .CraftOne
+        allow_partial_ghost: false
+    }
+    let raw_local: Vec<u8> = v2t_encode_jei_xfer_v2(req_local)
+    marrow.sim_push_packet(sim, ch, 0u32, raw_local.view_of())
+    provide { marrow.SimHostV2(sim) } {
+        assert on_net_c2s() == 1u32
+        assert marrow.WorldRead.player_slot_get(pid, 0u16).amount == 4i64
+        assert marrow.WorldRead.player_slot_get(pid, 1u16).amount == 2i64
+    }
+    let .Some(ok1) = v2t_last_jei_result(sim, ch) else {
+        assert false
+        return
+    }
+    assert ok1.status == .Ok && ok1.changed && ok1.craft_count == 1u32 && ok1.screen_rev == 1u32
+    let (in1, fuel1): (i32, i32) = provide { marrow.SimHostV2(sim) } {
+        match ehk_try_claim_existing() {
+            .Ready { handle, persisted, slot } => {
+                let b: EmberLiveBox = move slot
+                let ci: i32 = storage.ContainerSession.get_slot(b.state.screen.session, FORGE_GUI_SLOT_INPUT).count
+                let cf: i32 = storage.ContainerSession.get_slot(b.state.screen.session, FORGE_GUI_SLOT_FUEL).count
+                assert EmberForge.input_stack(b.state.forge).amount == 1i64
+                ehk_release_live_box(handle, persisted, move b)
+                (ci, cf)
+            }
+            _ => (0i32, 0i32)
+        }
+    }
+    assert in1 == 1i32 && fuel1 == 1i32
+
+    // 4. Stale non-zero screen_rev is rejected without mutating inventory.
+    let raw_stale: Vec<u8> = v2t_encode_jei_xfer_v2(net.JeiTransferC2sV2 { screen_rev: 99u32, ..req_one })
+    marrow.sim_push_packet(sim, ch, pid, raw_stale.view_of())
+    provide { marrow.SimHostV2(sim) } { assert on_net_c2s() == 0u32 }
+    let .Some(st_res) = v2t_last_jei_result(sim, ch) else {
+        assert false
+        return
+    }
+    assert st_res.status == .StaleRevision && st_res.screen_rev == 1u32
+
+    // 5. Spoofed player_entity_id, wrong recipe (crafting blade), and FillGhostPattern are rejected.
+    let raw_spoof: Vec<u8> = v2t_encode_jei_xfer_v2(net.JeiTransferC2sV2 { player_entity_id: 99u64, ..req_one })
+    marrow.sim_push_packet(sim, ch, pid, raw_spoof.view_of())
+    provide { marrow.SimHostV2(sim) } { assert on_net_c2s() == 0u32 }
+    let .Some(sp_res) = v2t_last_jei_result(sim, ch) else { assert false; return }
+    assert sp_res.status == .InvalidRequest
+
+    let raw_wrong_rec: Vec<u8> = v2t_encode_jei_xfer_v2(net.JeiTransferC2sV2 {
+        recipe_id: EMBER_MRC2_RECIPE_BLADE
+        category_hash: 0u64
+        ..req_one
+    })
+    marrow.sim_push_packet(sim, ch, pid, raw_wrong_rec.view_of())
+    provide { marrow.SimHostV2(sim) } { assert on_net_c2s() == 0u32 }
+    let .Some(wr_res) = v2t_last_jei_result(sim, ch) else { assert false; return }
+    assert wr_res.status == .InvalidRequest
+
+    let raw_ghost: Vec<u8> = v2t_encode_jei_xfer_v2(net.JeiTransferC2sV2 { mode: .FillGhostPattern, ..req_one })
+    marrow.sim_push_packet(sim, ch, pid, raw_ghost.view_of())
+    provide { marrow.SimHostV2(sim) } { assert on_net_c2s() == 0u32 }
+    let .Some(gh_res) = v2t_last_jei_result(sim, ch) else { assert false; return }
+    assert gh_res.status == .InvalidTarget
+
+    // 6. Legacy v1 packet with max_transfer = true moves remaining 4 ore + 2 coal (5 ore, 3 coal total).
+    let raw_v1: Vec<u8> = v2t_encode_jei_xfer_v1(net.JeiTransferC2s {
+        player_entity_id: pid.to_u64()
+        screen_id: EMBER_FORGE_SCREEN_ID.to_u32()
+        screen_rev: 1u32
+        recipe_id: EMBER_MRC2_RECIPE_FORGE_INGOT
+        max_transfer: true
+    })
+    marrow.sim_push_packet(sim, ch, pid, raw_v1.view_of())
+    provide { marrow.SimHostV2(sim) } {
+        assert on_net_c2s() == 1u32
+        assert marrow.WorldRead.player_slot_get(pid, 0u16).amount == 0i64
+        assert marrow.WorldRead.player_slot_get(pid, 1u16).amount == 0i64
+    }
+    let .Some(ok2) = v2t_last_jei_result(sim, ch) else { assert false; return }
+    assert ok2.status == .Ok && ok2.changed && ok2.craft_count == 4u32 && ok2.screen_rev == 2u32
+
+    // 7. Trailing byte packet is ignored without changing state.
+    let bad_trail: Vec<u8> = v2t_encode_jei_xfer_v2(req_one)
+    bad_trail.push(0xFFu8)
+    marrow.sim_push_packet(sim, ch, pid, bad_trail.view_of())
+    provide { marrow.SimHostV2(sim) } { assert on_net_c2s() == 0u32 }
+    assert v2t_inbox_len(sim) == 0u64
+
+    // 8. Closing screen stops consuming packets again.
+    provide { marrow.SimHostV2(sim) } {
+        match ehk_try_claim_existing() {
+            .Ready { handle, persisted, slot } => {
+                let b: EmberLiveBox = move slot
+                close_ember_forge_screen(mut b.state.screen)
+                ehk_release_live_box(handle, persisted, move b)
+            }
+            _ => assert false
+        }
+    }
+    marrow.sim_push_packet(sim, ch, pid, raw_one.view_of())
+    provide { marrow.SimHostV2(sim) } { assert v2t_budget_on_net_c2s() == 0u32 }
+    assert v2t_inbox_len(sim) == 1u64
 }
 

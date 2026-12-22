@@ -40,6 +40,12 @@ pub const EMBER_FLUID_TINT_CFG_KEY: str = "ember.fluid_tint"
 /// (clamped to `1..=12000`, default `FORGE_SMELT_TICKS` = `80`).
 pub const EMBER_FORGE_SMELT_TICKS_CFG_KEY: str = "ember.forge_smelt_ticks"
 
+/// Cross-mod IPC config key asking JEI to open a recipe category (`"jei.open_category"`).
+pub const EMBER_CFG_JEI_OPEN_CATEGORY: str = "jei.open_category"
+
+/// Canonical network channel carrying JEI `[+]` recipe-transfer packets (`"marrow:recipe_transfer"`).
+pub const EMBER_JEI_RECIPE_TRANSFER_CHANNEL: str = "marrow:recipe_transfer"
+
 // Config-read alias for `EMBER_FORGE_SMELT_TICKS_CFG_KEY` used when the canonical key is absent.
 priv const EMBER_FORGE_DURATION_TICKS_CFG_KEY: str = "ember.forge_duration_ticks"
 
@@ -154,12 +160,15 @@ priv const V2_INSP_COL_CYAN: u32 = 0x67E8F9FFu32
 priv const V2_INSP_COL_OK: u32 = 0x4ADE80FFu32
 priv const V2_INSP_COL_ERR: u32 = 0xF87171FFu32
 
+priv const EHK_HOOK_NET_C2S: u16 = 13u16
 priv const EHK_HOOK_BLOCK_PLACE: u16 = 20u16
 priv const EHK_HOOK_BLOCK_BREAK: u16 = 21u16
 priv const EHK_HOOK_BLOCK_INTERACT: u16 = 22u16
 priv const EHK_HOOK_ITEM_ACTION: u16 = 35u16
+priv const EHK_JEI_XFER_BUF_BYTES: u64 = 64u64
+priv const EHK_JEI_MAX_PKTS_PER_CALL: u32 = 32u32
 priv const EHK_LIVE_BOX_TAG: u64 = 0x454D_4252_4C49_5631u64
-priv const EHK_LIVE_BOX_GEN: u64 = 6u64
+priv const EHK_LIVE_BOX_GEN: u64 = 7u64
 priv const EHK_PALETTE_RETRY_INTERVAL: u32 = 60u32
 
 priv const V2_COL_BG: u32 = 0x100A12E0u32
@@ -1714,6 +1723,8 @@ pub struct EmberForgeScreen {
     pub carried_committed_count: i32 = 0i32
     /// `true` when `session` player slots (`3..=38`) are synchronized with the host player's live inventory.
     pub synced_player_inv: bool = false
+    /// `true` when the clickable forge progress arrow was clicked on the latest frame to open JEI recipes.
+    pub jei_open_category_pending: bool = false
 }
 
 /// Builds a fresh 39-slot `storage.ContainerSession` for an `ember:forge` block
@@ -1803,6 +1814,7 @@ pub fn EmberForgeScreen.new() -> EmberForgeScreen {
         carried_committed_meta: 0u32
         carried_committed_count: 0i32
         synced_player_inv: false
+        jei_open_category_pending: false
     }
 }
 
@@ -3777,6 +3789,7 @@ priv fn ehk_finalize_open_forge_screen(mut screen: EmberForgeScreen, player_id: 
     screen.open = true
     screen.last_clicked_slot = -1i32
     screen.last_click_status = .Applied
+    screen.jei_open_category_pending = false
 }
 
 priv fn ehk_finish_open_forge_screen(
@@ -3830,6 +3843,7 @@ pub fn close_ember_forge_screen(mut screen: EmberForgeScreen) {
     }
     ehk_sync_carried_committed_after_reduce(mut screen)
     screen.open = false
+    screen.jei_open_category_pending = false
 }
 
 priv fn ehk_close_forge_screen_with_forge(
@@ -3857,6 +3871,7 @@ priv fn ehk_close_forge_screen_with_forge(
     }
     ehk_sync_carried_committed_after_reduce(mut screen)
     screen.open = false
+    screen.jei_open_category_pending = false
 }
 
 /// Advances fuel combustion by one tick for `screen`, igniting one eligible fuel item
@@ -3896,7 +3911,7 @@ pub fn consume_forge_fuel_tick(mut screen: EmberForgeScreen, mut forge: EmberFor
 /// - Full-screen vanilla translucent dark backdrop (`0x101010C0`) behind the panel.
 /// - Graduated `16x52` Molten Ember fluid tank gauge tinted by `screen.fluid_tint_rgba`.
 /// - Input slot, fuel slot, and `26x26` take-only output slot.
-/// - `14x14` burn flame gauge, `22x16` progress arrow, and `14x52` vertical energy bar.
+/// - `14x14` burn flame gauge, `24x17` clickable progress arrow, and `14x52` vertical energy bar.
 /// - `36` player inventory slots (`27` main + `9` hotbar).
 /// - Authentic `#100010F0` stepped-notch Minecraft hover tooltips via `draw_mc_tooltip_sdk`.
 /// - All surfaces strictly integer-snapped with `radius_px == 0`.
@@ -3910,8 +3925,10 @@ pub fn render_forge_gui_v2(
     opts: ForgeGuiOptions,
 ) -> bool needs { marrow.UiV2 } {
     if !screen.open {
+        screen.jei_open_category_pending = false
         return false
     }
+    screen.jei_open_category_pending = false
     let (raw_vw, raw_vh): (f32, f32) = marrow.UiV2.viewport()
     let vw: f32 = v2_finite_f32_or(raw_vw, 0.0f32)
     let vh: f32 = v2_finite_f32_or(raw_vh, 0.0f32)
@@ -3984,8 +4001,9 @@ pub fn render_forge_gui_v2(
         0.0f32
     }
     kit_vanilla.burn_flame_gauge(th, "ember.forge.flame", burn01, ox + 57.0f32, oy + 36.0f32)
-    let arrow_r: marrow.Rect = marrow.rect(ox + 79.0f32, oy + 34.0f32, kit_vanilla.FURNACE_ARROW_W, kit_vanilla.FURNACE_ARROW_H)
-    kit_vanilla.furnace_progress_arrow(th, "ember.forge.arrow", progress01, arrow_r.x, arrow_r.y)
+    if kit_vanilla.mc_progress_arrow_clickable_sdk("ember.forge.arrow", progress01, ox + 79.0f32, oy + 34.0f32) {
+        screen.jei_open_category_pending = true
+    }
     kit_vanilla.vertical_energy_bar(
         th,
         "ember.forge.energy",
@@ -4091,23 +4109,13 @@ pub fn render_forge_gui_v2(
         }
     }
 
-    // Authentic `#100010F0` stepped-notch hover tooltip for occupied slots or progress arrow.
-    match marrow.UiV2.hovered_ingredient() {
-        .Some(hov) => {
-            if hov.id.len() > 0u64 && hov.count > 0u32 {
-                let (title, mod_name): (str, str) = v2_item_display_name(hov.id)
-                let lore: [str; 1] = ["Count: ${hov.count}"]
-                let cols: [u32; 1] = [text.COLOR_GRAY]
-                kit_vanilla.draw_mc_tooltip_sdk("ember.forge.slot_tip", title, lore, cols, mod_name)
-            }
-        }
-        .None => {
-            if marrow.UiV2.hit_test(arrow_r) {
-                let pct: u32 = (progress01 * 100.0f32).to_u32()
-                let lore: [str; 1] = ["${pct}% (${forge.progress}/${forge.total_ticks} t)"]
-                let cols: [u32; 1] = [text.COLOR_GRAY]
-                kit_vanilla.draw_mc_tooltip_sdk("ember.forge.arrow_tip", "Smelting Progress", lore, cols, "Ember")
-            }
+    // Authentic `#100010F0` stepped-notch hover tooltip for occupied slots.
+    if marrow.UiV2.hovered_ingredient() is .Some(hov) {
+        if hov.id.len() > 0u64 && hov.count > 0u32 {
+            let (title, mod_name): (str, str) = v2_item_display_name(hov.id)
+            let lore: [str; 1] = ["Count: ${hov.count}"]
+            let cols: [u32; 1] = [text.COLOR_GRAY]
+            kit_vanilla.draw_mc_tooltip_sdk("ember.forge.slot_tip", title, lore, cols, mod_name)
         }
     }
     true
@@ -7222,6 +7230,10 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.Save }
                         ForgeGuiOptions {},
                     )
                 }
+                if box_val.state.screen.jei_open_category_pending {
+                    box_val.state.screen.jei_open_category_pending = false
+                    marrow.Save.cfg_set(EMBER_CFG_JEI_OPEN_CATEGORY, EMBER_FORGE_JEI_CATEGORY)
+                }
             }
             let fp_changed: bool = track_fp && ehk_screen_unresolved_fp(box_val.state.screen) != fp_before
             if box_val.inv_sync.ckpt_valid {
@@ -7496,4 +7508,325 @@ pub fn on_world_load() -> bool needs { marrow.Core, marrow.WorldRead, marrow.Wor
 /// Canonical 0-argument `.CommandExec` entrypoint forwarding to `on_command_exec_v2`.
 pub fn on_command_exec() -> bool needs { marrow.Core, marrow.Save } {
     on_command_exec_v2()
+}
+
+priv fn ehk_forge_screen_active_for_net(box_val: EmberLiveBox) -> bool needs { marrow.Core } {
+    if !box_val.state.screen.open || !ehk_session_is_forge_layout(box_val.state.screen.session) {
+        return false
+    }
+    if marrow.Core.gui_screen_open() && !ehk_host_owns_forge_screen(box_val.host_screen_id_tracked) {
+        return false
+    }
+    true
+}
+
+priv fn ehk_jei_result(
+    player_entity_id: u64,
+    screen_id: u32,
+    screen_rev: u32,
+    recipe_id: u32,
+    status: net.JeiTransferStatus,
+    mode: net.TransferMode,
+    changed: bool,
+    craft_count: u32,
+    dirty_count: u32,
+    missing_mask: u64,
+    missing_count: u8,
+) -> net.JeiTransferResultS2c {
+    net.JeiTransferResultS2c {
+        player_entity_id: player_entity_id
+        screen_id: screen_id
+        screen_rev: screen_rev
+        recipe_id: recipe_id
+        status: status
+        mode: mode
+        changed: changed
+        craft_count: craft_count
+        dirty_count: dirty_count
+        missing_mask: missing_mask
+        ghost_mask: 0u64
+        missing_count: missing_count
+    }
+}
+
+priv fn ehk_send_jei_transfer_result(
+    sender_id: u32,
+    ch_xfer: u64,
+    res: net.JeiTransferResultS2c,
+) needs { marrow.Net } {
+    let w: net.BitWriter = net.BitWriter.with_capacity(net.JEI_TRANSFER_RESULT_S2C_BYTES)
+    net.encode_jei_transfer_result_s2c(res, mut w)
+    let out: Vec<u8> = net.BitWriter.finish(move w)
+    let _: bool = marrow.Net.send_player(sender_id, ch_xfer, out.view_of())
+}
+
+priv fn ehk_move_item_to_forge_slot(
+    mut screen: EmberForgeScreen,
+    opaque_mask: u64,
+    dest_slot: u16,
+    want_hash: u64,
+    max_move: i32,
+) -> (i32, u32) {
+    if max_move <= 0i32 || !ehk_session_is_forge_layout(screen.session) {
+        return (0i32, 0u32)
+    }
+    let dest: storage.SlotStack = storage.ContainerSession.get_slot(screen.session, dest_slot)
+    let cap: i32 = FORGE_ITEM_LIMIT.to_i32()
+    let dest_empty: bool = storage.SlotStack.is_empty(dest)
+    if !dest_empty && (dest.item_hash != want_hash || dest.meta_id != 0u32) {
+        return (0i32, 0u32)
+    }
+    let room: i32 = if dest_empty {
+        cap
+    } else if dest.count < cap {
+        cap - dest.count
+    } else {
+        0i32
+    }
+    let rem: i32 = if max_move < room { max_move } else { room }
+    if rem <= 0i32 {
+        return (0i32, 0u32)
+    }
+    let moved: i32 = 0i32
+    let dirty: u32 = 0u32
+    let rel: u64 = 0u64
+    while rel < EHK_PLAYER_INV_SLOTS_U64 && rem > 0i32 {
+        if (opaque_mask & (1u64 << rel.to_u32())) == 0u64 {
+            let sid: u16 = FORGE_GUI_SLOT_INV_START + rel.to_u16()
+            let cur: storage.SlotStack = storage.ContainerSession.get_slot(screen.session, sid)
+            if !storage.SlotStack.is_empty(cur)
+                && cur.meta_id == 0u32
+                && cur.item_hash == want_hash
+                && cur.count > 0i32
+            {
+                let take: i32 = if cur.count < rem { cur.count } else { rem }
+                let next_cur: storage.SlotStack = if cur.count > take {
+                    storage.SlotStack.new(cur.item_hash, cur.count - take, cur.max_stack, cur.meta_id)
+                } else {
+                    storage.SlotStack.empty()
+                }
+                if storage.ContainerSession.set_slot(mut screen.session, sid, next_cur) {
+                    moved += take
+                    rem -= take
+                    dirty += 1u32
+                }
+            }
+        }
+        rel += 1u64
+    }
+    if moved > 0i32 {
+        let next_cnt: i32 = if dest_empty { moved } else { dest.count + moved }
+        let next_dest: storage.SlotStack = storage.SlotStack.new(want_hash, next_cnt, cap, 0u32)
+        let _: bool = storage.ContainerSession.set_slot(mut screen.session, dest_slot, next_dest)
+        dirty += 1u32
+    }
+    (moved, dirty)
+}
+
+priv fn ehk_apply_forge_jei_transfer(
+    mut box_val: EmberLiveBox,
+    sender_id: u32,
+    pkt: net.JeiTransferC2sV2,
+) -> (bool, net.JeiTransferResultS2c) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if box_val.inv_sync.ckpt_valid || box_val.inv_sync.needs_flush {
+        let _: bool = ehk_flush_player_inv_sync(
+            mut box_val.inv_sync,
+            mut box_val.state.screen,
+            mut box_val.state.forge,
+            mut box_val.pending_returns_sync_needed,
+        )
+    }
+    let session_pid: u64 = box_val.state.screen.session.player_entity_id
+    let sess_sid: u32 = box_val.state.screen.session.screen_id
+    let sess_rev: u32 = box_val.state.screen.session.screen_rev
+
+    if sender_id != 0u32 && pkt.player_entity_id != 0u64 && pkt.player_entity_id != sender_id.to_u64() {
+        return (false, ehk_jei_result(pkt.player_entity_id, sess_sid, sess_rev, pkt.recipe_id, .InvalidRequest, pkt.mode, false, 0u32, 0u32, 0u64, 0u8))
+    }
+    let eff_pid: u64 = if sender_id != 0u32 {
+        sender_id.to_u64()
+    } else if pkt.player_entity_id != 0u64 {
+        pkt.player_entity_id
+    } else {
+        session_pid
+    }
+    if eff_pid == 0u64 || (session_pid != 0u64 && eff_pid != session_pid) {
+        return (false, ehk_jei_result(eff_pid, sess_sid, sess_rev, pkt.recipe_id, .InvalidRequest, pkt.mode, false, 0u32, 0u32, 0u64, 0u8))
+    }
+    if pkt.screen_id != 0u32 && pkt.screen_id != sess_sid {
+        return (false, ehk_jei_result(eff_pid, sess_sid, sess_rev, pkt.recipe_id, .InvalidRequest, pkt.mode, false, 0u32, 0u32, 0u64, 0u8))
+    }
+    if pkt.screen_rev != 0u32 && pkt.screen_rev != sess_rev {
+        return (false, ehk_jei_result(eff_pid, sess_sid, sess_rev, pkt.recipe_id, .StaleRevision, pkt.mode, false, 0u32, 0u32, 0u64, 0u8))
+    }
+    if pkt.mode == .FillGhostPattern {
+        return (false, ehk_jei_result(eff_pid, sess_sid, sess_rev, pkt.recipe_id, .InvalidTarget, pkt.mode, false, 0u32, 0u32, 0u64, 0u8))
+    }
+
+    let forge_cat: u64 = forge_id()
+    let cat_ok: bool = pkt.category_hash == 0u64 || pkt.category_hash == forge_cat
+    let rid_ok: bool = pkt.recipe_id == EMBER_MRC2_RECIPE_FORGE_INGOT
+        || (pkt.recipe_id == RECIPE_SMELT_EMBERITE && pkt.category_hash == forge_cat)
+    if !cat_ok || !rid_ok {
+        return (false, ehk_jei_result(eff_pid, sess_sid, sess_rev, pkt.recipe_id, .InvalidRequest, pkt.mode, false, 0u32, 0u32, 0u64, 0u8))
+    }
+
+    let pid_u32: u32 = (eff_pid & 0xFFFF_FFFFu64).to_u32()
+    if pid_u32 != 0u32 {
+        let same_sync: bool = box_val.state.screen.synced_player_inv && box_val.inv_sync.player_id == pid_u32
+        ehk_sync_forge_player_slots(mut box_val.inv_sync, mut box_val.state.screen, pid_u32, same_sync)
+    }
+    if ehk_session_matches_forge(box_val.state.screen.session, box_val.state) {
+        sync_forge_to_session(box_val.state.forge, mut box_val.state.screen.session)
+    }
+    ehk_reconcile_session_returns(box_val.state.screen.session, mut box_val.state.screen.session_returns)
+
+    let cur_in: storage.SlotStack = storage.ContainerSession.get_slot(box_val.state.screen.session, FORGE_GUI_SLOT_INPUT)
+    let in_empty: bool = storage.SlotStack.is_empty(cur_in)
+    if !in_empty && !ehk_is_forge_input(cur_in) {
+        return (false, ehk_jei_result(eff_pid, sess_sid, sess_rev, pkt.recipe_id, .InvalidTarget, pkt.mode, false, 0u32, 0u32, 0u64, 0u8))
+    }
+    let cap: i32 = FORGE_ITEM_LIMIT.to_i32()
+    let in_room: i32 = if in_empty { cap } else if cur_in.count < cap { cap - cur_in.count } else { 0i32 }
+    let want_ore: i32 = if net.TransferMode.is_max(pkt.mode) { cap } else { 1i32 }
+    let opaque: u64 = if box_val.state.screen.synced_player_inv { box_val.inv_sync.opaque_mask } else { 0u64 }
+
+    if box_val.state.screen.synced_player_inv {
+        ehk_stage_inv_sync_ckpt(mut box_val.inv_sync, box_val.state.screen, box_val.state.forge)
+    }
+
+    let (ore_moved, dirty_in): (i32, u32) = ehk_move_item_to_forge_slot(
+        mut box_val.state.screen,
+        opaque,
+        FORGE_GUI_SLOT_INPUT,
+        emberite_ore_key().bits,
+        want_ore,
+    )
+    if ore_moved == 0i32 && in_room > 0i32 && in_empty {
+        if box_val.state.screen.synced_player_inv {
+            ehk_clear_inv_sync_ckpt(mut box_val.inv_sync)
+        }
+        return (false, ehk_jei_result(eff_pid, sess_sid, sess_rev, pkt.recipe_id, .MissingIngredients, pkt.mode, false, 0u32, 0u32, 1u64, 1u8))
+    }
+
+    let fuel_moved: i32 = 0i32
+    let dirty_fuel: u32 = 0u32
+    let cur_fuel: storage.SlotStack = storage.ContainerSession.get_slot(box_val.state.screen.session, FORGE_GUI_SLOT_FUEL)
+    if storage.SlotStack.is_empty(cur_fuel) || ehk_is_forge_fuel(cur_fuel) {
+        let total_ore: i32 = storage.ContainerSession.get_slot(box_val.state.screen.session, FORGE_GUI_SLOT_INPUT).count
+        let need_e: i64 = total_ore.to_i64() * FORGE_SMELT_ENERGY
+        let coal_e: i64 = FORGE_FUEL_BURN_TICKS.to_i64() * FORGE_ENERGY_PER_TICK
+        let burn_e: i64 = box_val.state.screen.fuel_burn.to_i64() * FORGE_ENERGY_PER_TICK
+        let fuel_e: i64 = if storage.SlotStack.is_empty(cur_fuel) { 0i64 } else { cur_fuel.count.to_i64() * coal_e }
+        let have_e: i64 = std.i64.saturating_add(
+            EmberForge.energy_stored(box_val.state.forge),
+            std.i64.saturating_add(burn_e, fuel_e),
+        )
+        if need_e > have_e && coal_e > 0i64 {
+            let rem_e: i64 = need_e - have_e
+            let coals: i64 = (rem_e + coal_e - 1i64) / coal_e
+            let want_fuel: i32 = if coals > cap.to_i64() { cap } else { coals.to_i32() }
+            let (fm, df): (i32, u32) = ehk_move_item_to_forge_slot(
+                mut box_val.state.screen,
+                opaque,
+                FORGE_GUI_SLOT_FUEL,
+                ehk_forge_fuel_hash(),
+                want_fuel,
+            )
+            fuel_moved = fm
+            dirty_fuel = df
+        }
+    }
+
+    if ore_moved == 0i32 && fuel_moved == 0i32 {
+        if box_val.state.screen.synced_player_inv {
+            ehk_clear_inv_sync_ckpt(mut box_val.inv_sync)
+        }
+        return (false, ehk_jei_result(eff_pid, sess_sid, sess_rev, pkt.recipe_id, .NoChange, pkt.mode, false, 0u32, 0u32, 0u64, 0u8))
+    }
+
+    ehk_reconcile_session_returns(box_val.state.screen.session, mut box_val.state.screen.session_returns)
+    if ehk_session_matches_forge(box_val.state.screen.session, box_val.state) {
+        sync_session_to_forge(box_val.state.screen.session, mut box_val.state.forge)
+    }
+    let next_rev: u32 = if sess_rev == std.u32.MAX { 1u32 } else { sess_rev + 1u32 }
+    box_val.state.screen.session.screen_rev = next_rev
+
+    if box_val.state.screen.synced_player_inv {
+        box_val.inv_sync.ckpt_valid = true
+        box_val.inv_sync.needs_flush = true
+        let _: bool = ehk_flush_player_inv_sync(
+            mut box_val.inv_sync,
+            mut box_val.state.screen,
+            mut box_val.state.forge,
+            mut box_val.pending_returns_sync_needed,
+        )
+        if box_val.state.screen.session.screen_rev != next_rev {
+            return (false, ehk_jei_result(eff_pid, sess_sid, box_val.state.screen.session.screen_rev, pkt.recipe_id, .NoChange, pkt.mode, false, 0u32, 0u32, 0u64, 0u8))
+        }
+    }
+
+    (true, ehk_jei_result(eff_pid, sess_sid, next_rev, pkt.recipe_id, .Ok, pkt.mode, true, ore_moved.to_u32(), dirty_in + dirty_fuel, 0u64, 0u8))
+}
+
+/// Standalone 0-argument `.NetC2s` body handling JEI `[+]` requests on
+/// `EMBER_JEI_RECIPE_TRANSFER_CHANNEL` (`"marrow:recipe_transfer"`).
+///
+/// Only calls `marrow.Net.recv` while `EmberForgeScreen` is open and active so queued
+/// transfer packets for sibling mods and vanilla screens are never stolen. Transfers
+/// `ember:emberite_ore` into `FORGE_GUI_SLOT_INPUT` (and `minecraft:coal` into
+/// `FORGE_GUI_SLOT_FUEL` when stored energy and active burn cannot cover the queued ore),
+/// commits synced player slots, and sends `net.JeiTransferResultS2c` replies.
+/// Returns the number of accepted transfers.
+pub fn on_net_c2s_v2() -> u32 needs { marrow.Core, marrow.Net, marrow.WorldRead, marrow.WorldWrite } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    if ev.hook_id != 0u16 && ev.hook_id != EHK_HOOK_NET_C2S {
+        return 0u32
+    }
+    if marrow.Core.state_handle_get() == 0u64 {
+        return 0u32
+    }
+    match ehk_try_claim_existing() {
+        .Busy => 0u32
+        .Missing => 0u32
+        .Ready { handle, persisted, slot } => {
+            let box_val: EmberLiveBox = move slot
+            defer ehk_release_live_box(handle, persisted, move box_val)
+            if !ehk_forge_screen_active_for_net(box_val) {
+                return 0u32
+            }
+            let ch_xfer: u64 = marrow.channel_hash(EMBER_JEI_RECIPE_TRANSFER_CHANNEL)
+            let buf: [u8; 64] = [0u8; 64]
+            let accepted: u32 = 0u32
+            let seen: u32 = 0u32
+            while seen < EHK_JEI_MAX_PKTS_PER_CALL {
+                let .Some((sender_id, plen)) = marrow.Net.recv(ch_xfer, mut buf) else { break }
+                seen += 1u32
+                let nu: u64 = plen.to_u64()
+                if nu > 0u64 && nu <= EHK_JEI_XFER_BUF_BYTES {
+                    let reader: net.BitReader = net.BitReader.new(buf[0u64..nu])
+                    let decoded: Result<net.JeiTransferC2sV2, net.NetError> = try {
+                        net.decode_jei_transfer_c2s_compat(mut reader)?
+                    }
+                    if decoded is .Ok(pkt) && reader.is_eof() {
+                        let (ok, res): (bool, net.JeiTransferResultS2c) = ehk_apply_forge_jei_transfer(
+                            mut box_val,
+                            sender_id,
+                            pkt,
+                        )
+                        ehk_send_jei_transfer_result(sender_id, ch_xfer, res)
+                        if ok {
+                            accepted += 1u32
+                        }
+                    }
+                }
+            }
+            accepted
+        }
+    }
+}
+
+/// Canonical 0-argument `.NetC2s` entrypoint forwarding to `on_net_c2s_v2`.
+pub fn on_net_c2s() -> u32 needs { marrow.Core, marrow.Net, marrow.WorldRead, marrow.WorldWrite } {
+    on_net_c2s_v2()
 }
