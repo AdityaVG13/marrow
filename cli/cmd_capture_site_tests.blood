@@ -1288,3 +1288,216 @@ test "cli_capture_site_audio_trim_multi_session_and_failure_cleanup" {
         assert fs_exists(ember_wav) && fs_exists(laser_wav)
     }
 }
+priv layer CstManualClock(now_ns: std.sync.Shared<std.sync.Mutex<u64>>): std.sys.Clock {
+    fn now() -> u64 { std.sync.Shared.with_mutex(now_ns) { mut v => v } }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0i64 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0i64 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+priv fn cst_set_clock(now_ns: std.sync.Shared<std.sync.Mutex<u64>>, val: u64) {
+    std.sync.Shared.with_mutex(now_ns) { mut v => v = val }
+}
+
+test "cli_capture_site_audio_fresh_staging_and_continuous_attach" {
+    let clk = std.sync.Shared.new_mutex<u64>(0u64)
+    defer std.sync.Shared.release_mutex(move clk)
+    provide { std.sys.SystemFs, std.sys.SystemEnv, CstManualClock(clk), sys.SysC } {
+        let tmp: str = temp_stage_dir("cst-audio-fix", sys.SysC.msys_pid())
+        assert fs_mkdir_all(tmp)
+        defer fs_remove_tree_quiet(tmp)
+
+        let take_wav: str = resolve_abs_path(pjoin(tmp, "take.wav"))
+        let run1: str = pjoin(tmp, "run-1")
+        let run2: str = pjoin(tmp, "run-2")
+        let run3: str = pjoin(tmp, "run-3")
+        assert fs_mkdir_all(run1) && fs_mkdir_all(run2) && fs_mkdir_all(run3)
+
+        // 1. Run 1: explicit WAV absent; stages into fresh session WAV and latches creation at 5s.
+        let plan1: CsSessionAudioPlan = cs_prepare_session_audio_plan(run1, "ember", take_wav, true)
+        assert plan1.staged
+        assert plan1.target_wav == take_wav
+        assert plan1.record_wav != take_wav
+        assert plan1.record_wav.starts_with(run1)
+        assert !fs_exists(plan1.record_wav)
+        let spawn_sp1: CsSessionPaths = CsSessionPaths {
+            game_dir: pjoin(run1, "gd-ember"),
+            stdout_log: pjoin(run1, "stdout-ember.log"),
+            stderr_log: pjoin(run1, "stderr-ember.log"),
+            audio_wav: plan1.record_wav.clone(),
+        }
+        let cmd1: std.sys.Command = cs_build_session_command("java", move Vec.new<str>(), spawn_sp1)
+        assert cst_env_val(cmd1.env, "ALSOFT_WAVE_OUT=") == resolve_abs_path(plan1.record_wav)
+
+        cst_set_clock(clk, 0u64)
+        let ac1: CsAudioClock = CsAudioClock {
+            active: true,
+            wav_path: plan1.record_wav.clone(),
+            preexisted: fs_exists(plan1.record_wav),
+            origin_seen: false,
+            origin_ns: 0u64,
+        }
+        assert !ac1.preexisted
+        cs_poll_audio_clock(mut ac1)
+        assert !ac1.origin_seen
+        cst_set_clock(clk, 5_000_000_000u64)
+        assert fs_write_text(plan1.record_wav, "run1-wav")
+        cs_poll_audio_clock(mut ac1)
+        assert ac1.origin_seen && ac1.origin_ns == 5_000_000_000u64
+
+        let spans1: Vec<CsSegmentAudioSpan> = Vec.new<CsSegmentAudioSpan>()
+        spans1.push(CsSegmentAudioSpan {
+            item_id: "other",
+            seg_id: "keep",
+            session: "laserio",
+            wav_path: "keep-other.wav",
+            start_us: 1u64,
+            duration_us: 2u64,
+        })
+        let start1: u64 = spans1.len()
+        spans1.push(cs_make_segment_audio_span(
+            CsAudioSpanKey { item_id: "ember-3d-reel", seg_id: "main", session: "ember", wav_path: ac1.wav_path.clone() },
+            ac1.origin_ns,
+            12_000_000_000u64,
+            16_000_000_000u64,
+        ))
+        assert spans1[1u64].start_us == 7_000_000u64 && spans1[1u64].duration_us == 4_000_000u64
+        assert cs_finalize_session_audio(plan1, start1, mut spans1) is .Ok(())
+        assert fs_read_text(take_wav) == .Some("run1-wav")
+        assert !fs_exists(plan1.record_wav)
+        assert spans1[0u64].wav_path == "keep-other.wav"
+        assert spans1[1u64].wav_path == take_wav
+
+        // 2. Run 2: take.wav already exists; fresh session WAV still latches at +5s so trim stays 7s.
+        let plan2: CsSessionAudioPlan = cs_prepare_session_audio_plan(run2, "ember", take_wav, true)
+        assert plan2.staged && !fs_exists(plan2.record_wav)
+        cst_set_clock(clk, 100_000_000_000u64)
+        let ac2: CsAudioClock = CsAudioClock {
+            active: true,
+            wav_path: plan2.record_wav.clone(),
+            preexisted: fs_exists(plan2.record_wav),
+            origin_seen: false,
+            origin_ns: 100_000_000_000u64,
+        }
+        assert !ac2.preexisted
+        cst_set_clock(clk, 105_000_000_000u64)
+        assert fs_write_text(plan2.record_wav, "run2-wav")
+        cs_poll_audio_clock(mut ac2)
+        assert ac2.origin_seen && ac2.origin_ns == 105_000_000_000u64
+        let spans2: Vec<CsSegmentAudioSpan> = Vec.new<CsSegmentAudioSpan>()
+        spans2.push(cs_make_segment_audio_span(
+            CsAudioSpanKey { item_id: "ember-3d-reel", seg_id: "main", session: "ember", wav_path: ac2.wav_path.clone() },
+            ac2.origin_ns,
+            112_000_000_000u64,
+            116_000_000_000u64,
+        ))
+        assert spans2[0u64].start_us == 7_000_000u64 && spans2[0u64].duration_us == 4_000_000u64
+        assert cs_finalize_session_audio(plan2, 0u64, mut spans2) is .Ok(())
+        assert fs_read_text(take_wav) == .Some("run2-wav")
+        assert !fs_exists(plan2.record_wav)
+        assert spans2[0u64].wav_path == take_wav
+
+        // 3. When OpenAL never created the staged WAV, keep existing take.wav untouched
+        //    and clear span wav_path so stale run-2 audio is not muxed.
+        let plan3: CsSessionAudioPlan = cs_prepare_session_audio_plan(run3, "ember", take_wav, true)
+        let spans3: Vec<CsSegmentAudioSpan> = Vec.new<CsSegmentAudioSpan>()
+        spans3.push(CsSegmentAudioSpan {
+            item_id: "ember-3d-reel",
+            seg_id: "main",
+            session: "ember",
+            wav_path: plan3.record_wav.clone(),
+            start_us: 1_000_000u64,
+            duration_us: 2_000_000u64,
+        })
+        assert cs_finalize_session_audio(plan3, 0u64, mut spans3) is .Ok(())
+        assert fs_read_text(take_wav) == .Some("run2-wav")
+        assert spans3[0u64].wav_path == ""
+
+        // 4. Target directory fails cleanly without discarding staged WAV.
+        let dir_target: str = pjoin(tmp, "dir-as-wav")
+        assert fs_mkdir_all(dir_target)
+        let plan_dir: CsSessionAudioPlan = cs_prepare_session_audio_plan(run3, "ember", dir_target, true)
+        assert fs_write_text(plan_dir.record_wav, "keep-staged")
+        let empty_spans: Vec<CsSegmentAudioSpan> = Vec.new<CsSegmentAudioSpan>()
+        match cs_finalize_session_audio(plan_dir, 0u64, mut empty_spans) {
+            .Err(e) => assert e.contains("is a directory"),
+            .Ok(()) => assert false,
+        }
+        assert fs_read_text(plan_dir.record_wav) == .Some("keep-staged")
+
+        // 5. Default session WAV (force_stage = false) only stages if it already exists.
+        let def_wav: str = cs_resolve_default_session_wav(run3, "laserio")
+        let plan_def_new: CsSessionAudioPlan = cs_prepare_session_audio_plan(run3, "laserio", def_wav, false)
+        assert !plan_def_new.staged && plan_def_new.record_wav == def_wav
+        assert fs_write_text(def_wav, "old-default")
+        let plan_def_old: CsSessionAudioPlan = cs_prepare_session_audio_plan(run3, "laserio", def_wav, false)
+        assert plan_def_old.staged && plan_def_old.record_wav != def_wav && !fs_exists(plan_def_old.record_wav)
+
+        // 6. Attach mode (no recorded spans) with a continuous explicit WAV emits one full-video
+        //    clip covering all 3 segments (6s total) instead of repeating offset 0 three times.
+        let plan: SiteMediaPlan = match site_media_parse_plan(cst_multi_session_plan_json(), "plan.json") {
+            .Ok(p) => move p,
+            .Err(_) => { assert false; return },
+        }
+        let hero_item: SiteMediaItem = plan.items[0u64]
+        let no_spans: Vec<CsSegmentAudioSpan> = Vec.new<CsSegmentAudioSpan>()
+        let att_clips: Vec<CsAudioClip> = cs_plan_video_audio_clips(hero_item, 30u32, run1, true, take_wav, no_spans.view_of())
+        assert att_clips.len() == 1u64
+        assert att_clips[0u64].wav_path == take_wav
+        assert att_clips[0u64].start_us == 0u64
+        assert att_clips[0u64].clip_us == 6_000_000u64
+        assert att_clips[0u64].slot_us == 6_000_000u64
+        let out_wav: str = pjoin(run1, "hero-reel_audio.wav")
+        match cs_build_video_audio_ffmpeg_args(att_clips.view_of(), out_wav) {
+            .Ok(av) => {
+                let ins: Vec<str> = cst_collect_inputs_after_flag(av.view_of(), "-i")
+                assert ins.len() == 1u64 && ins[0u64] == take_wav
+                let fcs: Vec<str> = cst_collect_inputs_after_flag(av.view_of(), "-filter_complex")
+                assert fcs.len() == 1u64
+                assert fcs[0u64].contains("apad=whole_dur=6.000000,atrim=start=0.000000:duration=6.000000,asetpts=PTS-STARTPTS[aout]")
+                assert !fcs[0u64].contains("concat=")
+            },
+            .Err(_) => assert false,
+        }
+
+        // Unrelated spans for another item still allow hero-reel to use the continuous explicit track.
+        let other_spans: Vec<CsSegmentAudioSpan> = Vec.new<CsSegmentAudioSpan>()
+        other_spans.push(CsSegmentAudioSpan {
+            item_id: "ember-3d-reel",
+            seg_id: "main",
+            session: "ember",
+            wav_path: take_wav.clone(),
+            start_us: 3_000_000u64,
+            duration_us: 4_000_000u64,
+        })
+        let att_other: Vec<CsAudioClip> = cs_plan_video_audio_clips(hero_item, 30u32, run1, true, take_wav, other_spans.view_of())
+        assert att_other.len() == 1u64 && att_other[0u64].clip_us == 6_000_000u64
+
+        // Missing explicit WAV with no spans yields zero clips.
+        assert cs_plan_video_audio_clips(hero_item, 30u32, run1, true, pjoin(tmp, "absent.wav"), no_spans.view_of()).len() == 0u64
+
+        // Partial spans for an item advance the explicit fallback offset by prior slot durations.
+        let mixed_spans: Vec<CsSegmentAudioSpan> = Vec.new<CsSegmentAudioSpan>()
+        mixed_spans.push(CsSegmentAudioSpan {
+            item_id: "hero-reel",
+            seg_id: "seg1",
+            session: "ember",
+            wav_path: take_wav.clone(),
+            start_us: 10_000_000u64,
+            duration_us: 2_000_000u64,
+        })
+        mixed_spans.push(CsSegmentAudioSpan {
+            item_id: "hero-reel",
+            seg_id: "seg3",
+            session: "ember",
+            wav_path: take_wav.clone(),
+            start_us: 14_000_000u64,
+            duration_us: 2_000_000u64,
+        })
+        let mixed_clips: Vec<CsAudioClip> = cs_plan_video_audio_clips(hero_item, 30u32, run1, true, take_wav, mixed_spans.view_of())
+        assert mixed_clips.len() == 3u64
+        assert mixed_clips[0u64].start_us == 10_000_000u64
+        assert mixed_clips[1u64].start_us == 2_000_000u64 && mixed_clips[1u64].clip_us == 2_000_000u64
+        assert mixed_clips[2u64].start_us == 14_000_000u64
+    }
+}

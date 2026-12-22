@@ -2488,6 +2488,110 @@ priv fn cs_resolve_session_paths(
     }
 }
 
+priv struct CsSessionAudioPlan {
+    pub target_wav: str
+    pub record_wav: str
+    pub staged: bool
+}
+
+priv fn cs_pick_fresh_session_wav(run_dir: str, sess_name: str) -> str needs { std.sys.Fs } {
+    let base_cand: str = pjoin(run_dir, "audio-${sess_name}-capture.wav")
+    if !fs_exists(base_cand) {
+        return move base_cand
+    }
+    let (pid, seed) = std.sys.Fs.temp_seed("audio-${sess_name}-capture")
+    let pid_u64: u64 = if pid < 0i32 { 0u64 } else { pid.to_u64() }
+    let attempt: u64 = 0u64
+    while attempt < 256u64 {
+        let cand: str = pjoin(run_dir, "audio-${sess_name}-capture-${pid_u64}-${seed ^ attempt}.wav")
+        if !fs_exists(cand) {
+            return move cand
+        }
+        attempt += 1u64
+    }
+    pjoin(run_dir, "audio-${sess_name}-capture-${pid_u64}-${seed}.wav")
+}
+
+priv fn cs_prepare_session_audio_plan(
+    run_dir: str,
+    sess_name: str,
+    target_wav: str,
+    force_stage: bool,
+) -> CsSessionAudioPlan needs { std.sys.Fs } {
+    if target_wav.len() == 0u64 {
+        return CsSessionAudioPlan { target_wav: "", record_wav: "", staged: false }
+    }
+    if force_stage || fs_exists(target_wav) {
+        return CsSessionAudioPlan {
+            target_wav: target_wav.clone(),
+            record_wav: cs_pick_fresh_session_wav(run_dir, sess_name),
+            staged: true,
+        }
+    }
+    CsSessionAudioPlan {
+        target_wav: target_wav.clone(),
+        record_wav: target_wav.clone(),
+        staged: false,
+    }
+}
+
+priv fn cs_finalize_session_audio(
+    plan: CsSessionAudioPlan,
+    span_start: u64,
+    mut audio_spans: Vec<CsSegmentAudioSpan>,
+) -> Result<(), str> needs { std.sys.Fs } {
+    if !plan.staged || plan.record_wav.len() == 0u64 || plan.target_wav.len() == 0u64 {
+        return .Ok(())
+    }
+    if !fs_exists(plan.record_wav) {
+        let ci: u64 = span_start
+        while ci < audio_spans.len() {
+            if audio_spans[ci].wav_path == plan.record_wav {
+                audio_spans[ci].wav_path = ""
+            }
+            ci += 1u64
+        }
+        return .Ok(())
+    }
+    if fs_exists(plan.target_wav) && fs_is_dir(plan.target_wav) {
+        return .Err("recorded audio output path '${plan.target_wav}' is a directory")
+    }
+    let parent: str = pparent(plan.target_wav)
+    if parent.len() > 0u64 && !fs_mkdir_all(parent) {
+        return .Err("failed to create directory for recorded audio '${plan.target_wav}'")
+    }
+    let renamed: bool = try {
+        std.sys.Fs.rename(plan.record_wav, plan.target_wav)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !renamed {
+        let copied: bool = try {
+            let _ = std.sys.Fs.copy_file(plan.record_wav, plan.target_wav)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !copied {
+            return .Err("failed to write recorded audio WAV '${plan.target_wav}'")
+        }
+        fs_remove_quiet(plan.record_wav)
+    }
+    let ri: u64 = span_start
+    while ri < audio_spans.len() {
+        cs_rebind_span_wav(mut audio_spans[ri], plan.record_wav, plan.target_wav)
+        ri += 1u64
+    }
+    .Ok(())
+}
+
+priv fn cs_rebind_span_wav(mut span: CsSegmentAudioSpan, from_wav: str, to_wav: str) {
+    if span.wav_path == from_wav {
+        span.wav_path = to_wav.clone()
+    }
+}
+
 priv struct CsAudioClock {
     pub active: bool
     pub wav_path: str
@@ -2607,7 +2711,35 @@ priv fn cs_plan_video_audio_clips(
     }
     let has_explicit: bool = explicit_audio_wav.len() > 0u64
     let explicit_exists: bool = has_explicit && fs_exists(explicit_audio_wav)
+    let has_item_span: bool = false
+    let total_frames: u64 = 0u64
+    let fi: u64 = 0u64
+    while fi < item.segments.len() {
+        let seg: SiteMediaSegment = item.segments[fi]
+        let slot_us: u64 = (seg.frames.to_u64() * 1_000_000u64) / fps.to_u64()
+        if slot_us > 0u64 && cs_find_segment_audio_span(audio_spans, item.id, seg.id) is .Some(_) {
+            has_item_span = true
+        }
+        let f_u64: u64 = seg.frames.to_u64()
+        total_frames = if std.u64.MAX - total_frames < f_u64 { std.u64.MAX } else { total_frames + f_u64 }
+        fi += 1u64
+    }
+    if has_explicit && !has_item_span {
+        // When no segment spans were recorded (such as attach mode), play a continuous
+        // explicit WAV once across the full video instead of restarting each segment at 0.
+        if !explicit_exists || total_frames == 0u64 {
+            return clips
+        }
+        let max_frames: u64 = std.u64.MAX / 1_000_000u64
+        let scaled: u64 = if total_frames > max_frames { std.u64.MAX } else { total_frames * 1_000_000u64 }
+        let total_us: u64 = scaled / fps.to_u64()
+        if total_us > 0u64 {
+            clips.push(cs_audio_clip(explicit_audio_wav, 0u64, total_us, total_us))
+        }
+        return clips
+    }
     let has_any_audio: bool = false
+    let slot_cursor_us: u64 = 0u64
     let gi: u64 = 0u64
     while gi < item.segments.len() {
         let seg: SiteMediaSegment = item.segments[gi]
@@ -2637,7 +2769,7 @@ priv fn cs_plan_video_audio_clips(
                 if has_explicit {
                     if explicit_exists {
                         has_any_audio = true
-                        clips.push(cs_audio_clip(explicit_audio_wav, 0u64, slot_us, slot_us))
+                        clips.push(cs_audio_clip(explicit_audio_wav, slot_cursor_us, slot_us, slot_us))
                     } else {
                         clips.push(cs_audio_clip("", 0u64, 0u64, slot_us))
                     }
@@ -2652,6 +2784,7 @@ priv fn cs_plan_video_audio_clips(
                 }
             },
         }
+        slot_cursor_us = if std.u64.MAX - slot_cursor_us < slot_us { std.u64.MAX } else { slot_cursor_us + slot_us }
         gi += 1u64
     }
     if !has_any_audio {
@@ -2874,7 +3007,24 @@ priv fn cs_spawn_and_run_session(
     let gd: str = sp.game_dir.clone()
     let stdout_log: str = sp.stdout_log.clone()
     let stderr_log: str = sp.stderr_log.clone()
-    let audio_wav: str = sp.audio_wav.clone()
+    let audio_plan: CsSessionAudioPlan = cs_prepare_session_audio_plan(
+        run_dir,
+        sess_name,
+        sp.audio_wav,
+        launch.explicit_audio_wav.len() > 0u64,
+    )
+    let audio_wav: str = audio_plan.record_wav.clone()
+    let spawn_sp: CsSessionPaths = CsSessionPaths {
+        game_dir: gd.clone(),
+        stdout_log: stdout_log.clone(),
+        stderr_log: stderr_log.clone(),
+        audio_wav: audio_wav.clone(),
+    }
+    defer {
+        if audio_plan.staged && !keep_raw {
+            fs_remove_quiet(audio_plan.record_wav)
+        }
+    }
     let .Some(sidx) = cs_find_session(plan, sess_name) else {
         return .Err("unknown session '${sess_name}'")
     }
@@ -3021,7 +3171,7 @@ priv fn cs_spawn_and_run_session(
         bi += 1u64
     }
 
-    let cmd: std.sys.Command = cs_build_session_command(java_exe, move final_argv, sp)
+    let cmd: std.sys.Command = cs_build_session_command(java_exe, move final_argv, spawn_sp)
     defer {
         if !keep_raw {
             fs_remove_quiet(stdout_log)
@@ -3079,6 +3229,7 @@ priv fn cs_spawn_and_run_session(
     }
     cs_poll_audio_clock(mut audio_clock)
 
+    let span_start: u64 = audio_spans.len()
     let drive_res: Result<(), str> = cs_drive_tasks(plan, sess_name, ctrl, tasks, raw_dir, keep_raw, mut audio_clock, mut audio_spans)
     cs_act(ctrl, "{\"type\":\"quit\"}")
     let q0: u64 = std.sys.Clock.now()
@@ -3093,7 +3244,10 @@ priv fn cs_spawn_and_run_session(
     } else {
         let _ = try { std.sys.PipeChild.close_exit(move child)? } catch { std.sys.IoError { .. } => std.sys.Exit.Unknown }
     }
-    drive_res
+    if drive_res is .Err(_) {
+        return drive_res
+    }
+    cs_finalize_session_audio(audio_plan, span_start, mut audio_spans)
 }
 
 // ---------------------------------------------------------------------------

@@ -181,6 +181,7 @@ _Static_assert(
 #define GL_STREAM_DRAW 0x88E0u
 #define GL_STREAM_READ 0x88E1u
 #define GL_DYNAMIC_DRAW 0x88E8u
+#define GL_BUFFER_SIZE 0x8764u
 #define GL_MAP_READ_BIT 0x0001u
 #define GL_TEXTURE_BUFFER 0x8C2Au
 #define GL_TEXTURE_BUFFER_BINDING 0x8C2Au
@@ -385,6 +386,8 @@ typedef struct MsysGlProcs {
     void (MSYS_GLAPI *BindBuffer)(GLenum, GLuint);
     void (MSYS_GLAPI *BufferData)(GLenum, GLsizeiptr, const void *, GLenum);
     void (MSYS_GLAPI *BufferSubData)(GLenum, GLintptr, GLsizeiptr, const void *);
+    void (MSYS_GLAPI *GetBufferParameteriv)(GLenum, GLenum, GLint *);
+    void (MSYS_GLAPI *GetBufferParameteri64v)(GLenum, GLenum, GLint64 *);
     void (MSYS_GLAPI *BindBufferBase)(GLenum, GLuint, GLuint);
     void (MSYS_GLAPI *BindBufferRange)(GLenum, GLuint, GLuint, GLintptr, GLsizeiptr);
     void (MSYS_GLAPI *BufferStorage)(GLenum, GLsizeiptr, const void *, GLbitfield);
@@ -690,45 +693,70 @@ static MsysPboReadRing g_pool_pbo_rings[MSYS_GL_POOL_PBO_RINGS];
 static uint32_t g_gl_ctx_gen = 1u;
 static uint64_t g_pbo_lru_seq = 0u;
 static MsysStreamBuf g_stream_bufs[MSYS_GL_STREAM_BUF_CAP];
+static MsysStreamBuf *g_stream_buf_extra = NULL;
+static uint32_t g_stream_buf_extra_cap = 0u;
 static uint32_t g_stream_buf_count = 0u;
 static int g_state_depth = 0;
 static int g_state_overflow = 0;
 
+static MsysStreamBuf *msys_stream_buf_at(uint32_t idx) {
+    if (idx < MSYS_GL_STREAM_BUF_CAP) return &g_stream_bufs[idx];
+    return &g_stream_buf_extra[idx - MSYS_GL_STREAM_BUF_CAP];
+}
+
 static void msys_stream_buf_clear(void) {
+    free(g_stream_buf_extra);
+    g_stream_buf_extra = NULL;
+    g_stream_buf_extra_cap = 0u;
     g_stream_buf_count = 0u;
 }
 
 static void msys_stream_buf_track(GLuint buf, GLsizeiptr size) {
     if (buf == 0u || size <= 0) return;
     for (uint32_t i = 0u; i < g_stream_buf_count; i++) {
-        if (g_stream_bufs[i].buf == buf) {
-            g_stream_bufs[i].size = size;
+        MsysStreamBuf *entry = msys_stream_buf_at(i);
+        if (entry->buf == buf) {
+            entry->size = size;
             return;
         }
     }
-    if (g_stream_buf_count < MSYS_GL_STREAM_BUF_CAP) {
-        g_stream_bufs[g_stream_buf_count].buf = buf;
-        g_stream_bufs[g_stream_buf_count].size = size;
-        g_stream_buf_count++;
-    }
-}
-
-static void msys_stream_buf_set_size_if_tracked(GLuint buf, GLsizeiptr size) {
-    if (buf == 0u) return;
-    for (uint32_t i = 0u; i < g_stream_buf_count; i++) {
-        if (g_stream_bufs[i].buf == buf) {
-            g_stream_bufs[i].size = size;
-            return;
+    if (g_stream_buf_count >= MSYS_GL_STREAM_BUF_CAP) {
+        uint32_t need = g_stream_buf_count - MSYS_GL_STREAM_BUF_CAP + 1u;
+        if (need > g_stream_buf_extra_cap) {
+            uint32_t max_u32 = UINT32_MAX - MSYS_GL_STREAM_BUF_CAP;
+            size_t max_sz = SIZE_MAX / sizeof(MsysStreamBuf);
+            uint32_t max_extra = max_sz < (size_t)max_u32 ? (uint32_t)max_sz : max_u32;
+            if (need > max_extra) return;
+            uint32_t new_cap = g_stream_buf_extra_cap > 0u
+                ? (g_stream_buf_extra_cap <= (max_extra / 2u)
+                    ? g_stream_buf_extra_cap * 2u
+                    : max_extra)
+                : MSYS_GL_STREAM_BUF_CAP;
+            if (new_cap < need) new_cap = need;
+            if (new_cap > max_extra) new_cap = max_extra;
+            MsysStreamBuf *grown = (MsysStreamBuf *)realloc(
+                g_stream_buf_extra, (size_t)new_cap * sizeof(MsysStreamBuf)
+            );
+            if (!grown) return;
+            g_stream_buf_extra = grown;
+            g_stream_buf_extra_cap = new_cap;
         }
     }
+    MsysStreamBuf *slot = msys_stream_buf_at(g_stream_buf_count);
+    slot->buf = buf;
+    slot->size = size;
+    g_stream_buf_count++;
 }
 
 static void msys_stream_buf_untrack(GLuint buf) {
     if (buf == 0u) return;
     for (uint32_t i = 0u; i < g_stream_buf_count; i++) {
-        if (g_stream_bufs[i].buf == buf) {
+        MsysStreamBuf *entry = msys_stream_buf_at(i);
+        if (entry->buf == buf) {
             g_stream_buf_count--;
-            g_stream_bufs[i] = g_stream_bufs[g_stream_buf_count];
+            if (i < g_stream_buf_count) {
+                *entry = *msys_stream_buf_at(g_stream_buf_count);
+            }
             return;
         }
     }
@@ -736,8 +764,9 @@ static void msys_stream_buf_untrack(GLuint buf) {
 
 static GLsizeiptr msys_stream_buf_size(GLuint buf) {
     for (uint32_t i = 0u; i < g_stream_buf_count; i++) {
-        if (g_stream_bufs[i].buf == buf) {
-            return g_stream_bufs[i].size;
+        MsysStreamBuf *entry = msys_stream_buf_at(i);
+        if (entry->buf == buf) {
+            return entry->size;
         }
     }
     return 0;
@@ -2634,6 +2663,8 @@ int32_t msys_gl_init(uint64_t loader_fn) {
     LOAD_GL(BindBuffer);
     LOAD_GL(BufferData);
     LOAD_GL(BufferSubData);
+    LOAD_GL(GetBufferParameteriv);
+    LOAD_GL(GetBufferParameteri64v);
     LOAD_GL(BindBufferBase);
     LOAD_GL(BindBufferRange);
     LOAD_GL(BufferStorage);
@@ -4089,22 +4120,51 @@ void msys_gl_delete_buffer(uint32_t buf) {
     g_gl.DeleteBuffers(1, &buf);
 }
 
+static GLsizeiptr msys_query_bound_buffer_size(GLenum target) {
+    if (g_gl.GetBufferParameteri64v) {
+        GLint64 sz64 = 0;
+        g_gl.GetBufferParameteri64v(target, GL_BUFFER_SIZE, &sz64);
+        if (sz64 > 0 && (uint64_t)sz64 <= (uint64_t)PTRDIFF_MAX) {
+            return (GLsizeiptr)sz64;
+        }
+        return 0;
+    }
+    if (g_gl.GetBufferParameteriv) {
+        GLint sz32 = 0;
+        g_gl.GetBufferParameteriv(target, GL_BUFFER_SIZE, &sz32);
+        if (sz32 > 0) {
+            return (GLsizeiptr)sz32;
+        }
+    }
+    return 0;
+}
+
 static void msys_upload_stream_buffer(
     GLenum target, GLuint buf, const uint8_t *data, size_t data_len
 ) {
     if (!data || data_len == 0u || data_len > (size_t)PTRDIFF_MAX || !g_gl.BufferData) return;
     GLsizeiptr stream_cap = msys_stream_buf_size(buf);
+    int was_tracked = stream_cap > 0 ? 1 : 0;
+    if (!was_tracked) {
+        // Query the bound buffer size on a tracking miss (for example after OOM
+        // when growing the tracking table or for externally created buffers) so
+        // a small draw never shrinks an existing larger allocation.
+        stream_cap = msys_query_bound_buffer_size(target);
+    }
     if (stream_cap > 0 && (uint64_t)data_len <= (uint64_t)stream_cap &&
         g_gl.BufferSubData) {
-        /* Orphan GL_STREAM_DRAW storage at its tracked capacity before writing
-         * from offset 0 so the driver allocates fresh backing instead of
-         * stalling on an in-flight draw, without shrinking the VBO. */
+        // Orphan GL_STREAM_DRAW storage at its capacity before writing from
+        // offset 0 so the driver allocates fresh backing instead of stalling on
+        // an in-flight draw, without shrinking the VBO.
         g_gl.BufferData(target, stream_cap, NULL, GL_STREAM_DRAW);
         g_gl.BufferSubData(target, 0, (GLsizeiptr)data_len, data);
+        if (!was_tracked) {
+            msys_stream_buf_track(buf, stream_cap);
+        }
         return;
     }
     g_gl.BufferData(target, (GLsizeiptr)data_len, data, GL_STREAM_DRAW);
-    msys_stream_buf_set_size_if_tracked(buf, (GLsizeiptr)data_len);
+    msys_stream_buf_track(buf, (GLsizeiptr)data_len);
 }
 
 void msys_gl_update_buffer(
@@ -4121,9 +4181,9 @@ void msys_gl_update_buffer(
     msys_cache_bind_buffer(t, (GLuint)buf);
     if (off == 0u && g_gl.BufferData) {
         GLsizeiptr stream_cap = msys_stream_buf_size((GLuint)buf);
-        if (stream_cap > 0 && (uint64_t)data_len <= (uint64_t)stream_cap) {
-            /* Orphan GL_STREAM_DRAW backing storage on offset-0 uploads so the
-             * driver does not stall waiting on an in-flight draw of this VBO. */
+        if (stream_cap > 0 && (uint64_t)data_len == (uint64_t)stream_cap) {
+            // Only orphan on full-buffer overwrites; partial offset-0 writes
+            // must preserve trailing bytes via glBufferSubData alone.
             g_gl.BufferData(t, stream_cap, NULL, GL_STREAM_DRAW);
             g_gl.BufferSubData(t, 0, (GLsizeiptr)data_len, data);
             return;
