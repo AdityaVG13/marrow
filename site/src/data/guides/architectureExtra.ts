@@ -771,7 +771,7 @@ marrow check --strict-wiring --json`,
             lang: "blood",
             code: `// Emitted by manifest.emit_fused_dispatch_v2 for a mod with caps: [.Hud].
 // Only the services granted by that mod's own caps_mask are in scope (non-transitive).
-provide { marrow.Core = RuntimeCoreLayer(bh), marrow.UiV2 = RuntimeUi(uh) } {
+provide { marrow.Core = marrow.BmodCoreLayer(ctx), marrow.UiV2 = marrow.BmodUiLayer(ctx) } {
     vitals.on_hud_2d()
 }`,
           },
