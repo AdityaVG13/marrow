@@ -1,0 +1,408 @@
+namespace enderio
+
+// Authoritative `EioLiveState` container and canonical 0-argument SDK v2 `bmod_entry`
+// hook dispatchers matching `mods/enderio/marrow.blood` (`hooks` + `caps`).
+//
+// Keeps `caps: []` and zero global mutable state. The 14 non-colliding hooks expose their
+// exact canonical snake_case names (`on_init`, `on_shutdown`, `on_player_leave`,
+// `on_block_place`, `on_block_break`, `on_block_interact`, `on_chunk_load`,
+// `on_chunk_unload`, `on_world_load`, `on_world_save`, `on_world_render_instanced`,
+// `on_item_action`, `on_net_c2s`, `on_net_s2c`). The 3 legacy stateful callbacks owned by
+// `mod_hooks.blood` (`on_server_tick(mut st)`, `on_client_tick(mut st)`,
+// `on_hud_2d(mut st, mut ctx)`) keep their existing signatures intact while
+// `on_server_tick_v2()`, `on_client_tick_v2()`, and `on_hud_2d_v2()` provide 0-arg SDK v2
+// entrypoints (matching the `examples/ember/v2.blood` convention; call `eio_bmod_hook_fns()`
+// to supply the exact ascending-bit list to `manifest.emit_bmod_entry_shim`).
+//
+// All private items use the `ehk_` / `EHK_` prefix.
+
+/// Combined `wire.HOOK_*` subscription bitmask matching `mods/enderio/marrow.blood` (17 hooks).
+pub const EIO_BMOD_HOOKS_MASK: u64 = wire.HOOK_INIT
+    | wire.HOOK_SHUTDOWN
+    | wire.HOOK_CLIENT_TICK
+    | wire.HOOK_SERVER_TICK
+    | wire.HOOK_HUD_2D
+    | wire.HOOK_PLAYER_LEAVE
+    | wire.HOOK_NET_C2S
+    | wire.HOOK_NET_S2C
+    | wire.HOOK_BLOCK_PLACE
+    | wire.HOOK_BLOCK_BREAK
+    | wire.HOOK_BLOCK_INTERACT
+    | wire.HOOK_CHUNK_LOAD
+    | wire.HOOK_CHUNK_UNLOAD
+    | wire.HOOK_WORLD_LOAD
+    | wire.HOOK_WORLD_SAVE
+    | wire.HOOK_WORLD_RENDER_INSTANCED
+    | wire.HOOK_ITEM_ACTION
+
+/// Combined manifest capability bitmask matching `mods/enderio/marrow.blood`
+/// (Render=0, WorldRead=1, WorldWrite=2, Input=3, Hud=4, Net=6, Machine=8; zero host caps).
+pub const EIO_BMOD_CAPS_MASK: u64 = (1u64 << 0u64)
+    | (1u64 << 1u64)
+    | (1u64 << 2u64)
+    | (1u64 << 3u64)
+    | (1u64 << 4u64)
+    | (1u64 << 6u64)
+    | (1u64 << 8u64)
+
+priv const EHK_INITIAL_LOAD_BUF_BYTES: u64 = 65_536u64
+
+/// Returns the 17 zero-argument hook function names in ascending `wire.HOOK_*` bit order
+/// matching `EIO_BMOD_HOOKS_MASK` and `mods/enderio/marrow.blood`, ready to pass to
+/// `manifest.emit_bmod_entry_shim`.
+pub fn eio_bmod_hook_fns() -> Vec<str> {
+    [
+        "on_init",
+        "on_shutdown",
+        "on_client_tick_v2",
+        "on_server_tick_v2",
+        "on_hud_2d_v2",
+        "on_player_leave",
+        "on_net_c2s",
+        "on_net_s2c",
+        "on_block_place",
+        "on_block_break",
+        "on_block_interact",
+        "on_chunk_load",
+        "on_chunk_unload",
+        "on_world_load",
+        "on_world_save",
+        "on_world_render_instanced",
+        "on_item_action",
+    ]
+}
+
+/// Authoritative in-memory runtime state for a live Ender IO mod instance.
+pub struct EioLiveState {
+    /// Core Ender IO simulation state (machines, conduits, capbanks, obelisks, transceivers, anchors).
+    pub state: EnderIoModState
+    /// Unified 26-screen controller (`EioScreenHost` + `screens_ext` + `ScreenSessionTable` + `ComponentInternTable`).
+    pub host: EioLiveScreenHost
+    /// `true` when world state changed since the most recent `save_world_state`.
+    pub dirty: bool
+}
+
+/// Creates a fresh `EioLiveState` preloaded with canonical Ender IO recipes and empty live host.
+pub fn EioLiveState.new() -> EioLiveState {
+    EioLiveState {
+        state: eio_live_state_new(),
+        host: EioLiveScreenHost.new(),
+        dirty: false,
+    }
+}
+
+/// Advances `live.state` by one server tick via `on_server_tick`.
+pub fn EioLiveState.tick_server(mut live: EioLiveState) {
+    on_server_tick(mut live.state)
+    live.dirty = true
+}
+
+/// Handles a live block placement event for `block_hash` at `(dim, x, y, z)`.
+pub fn EioLiveState.place_block(
+    mut live: EioLiveState,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    block_hash: u64,
+) -> bool {
+    let ok: bool = eio_handle_block_place(mut live.state, dim, x, y, z, block_hash)
+    if ok {
+        live.dirty = true
+    }
+    ok
+}
+
+/// Handles a live block break event at `(dim, x, y, z)`, returning lossless drops and the
+/// count of evicted open screen sessions.
+pub fn EioLiveState.break_block(
+    mut live: EioLiveState,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> (Vec<(u64, i32)>, u32) {
+    let (drops, evicted): (Vec<(u64, i32)>, u32) = eio_live_break_block(mut live.host, mut live.state, dim, x, y, z)
+    if drops.len() > 0u64 {
+        live.dirty = true
+    }
+    (move drops, evicted)
+}
+
+/// Handles a reach-checked player right-click at `(dim, x, y, z)`, opening any of the 26
+/// Ender IO screens (`0..=25`) or performing conduit merge/wrench actions.
+pub fn EioLiveState.interact_block(
+    mut live: EioLiveState,
+    player_id: u64,
+    player_dim: i32,
+    px: f64,
+    py: f64,
+    pz: f64,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    block_hash: u64,
+    held_item_hash: u64,
+    clicked_face: u8,
+    sneaking: bool,
+) -> (EioInteractOutcome, Option<u8>) {
+    let (out, opened): (EioInteractOutcome, Option<u8>) = eio_live_interact_block(
+        mut live.host,
+        mut live.state,
+        player_id,
+        player_dim,
+        px,
+        py,
+        pz,
+        dim,
+        x,
+        y,
+        z,
+        block_hash,
+        held_item_hash,
+        clicked_face,
+        sneaking,
+    )
+    if out.dirty_bundle {
+        live.dirty = true
+    }
+    (out, opened)
+}
+
+/// Closes any open screen session owned by `player_id` (e.g. on `HOOK_PLAYER_LEAVE`).
+pub fn EioLiveState.evict_player(mut live: EioLiveState, player_id: u64) -> bool {
+    eio_live_close_player(mut live.host, mut live.state, player_id)
+}
+
+/// Validates `player_id`'s open screen reach against `(player_dim, px, py, pz)` and evicts
+/// the session when out of reach.
+pub fn EioLiveState.check_player_reach(
+    mut live: EioLiveState,
+    player_id: u64,
+    player_dim: i32,
+    px: f64,
+    py: f64,
+    pz: f64,
+) -> net.SessionErr {
+    eio_live_validate_player_reach(mut live.host, mut live.state, player_id, player_dim, px, py, pz)
+}
+
+/// Updates chunk-loaded status in `live.state.conduits` for `(dim, cx, cz)`.
+pub fn EioLiveState.set_chunk_loaded(mut live: EioLiveState, dim: i32, cx: i32, cz: i32, loaded: bool) {
+    ConduitWorld.on_chunk_loaded(mut live.state.conduits, dim, cx, cz, loaded)
+}
+
+/// Renders whichever of the 26 screens (`0..=25`) is active on `live`.
+pub fn EioLiveState.render_hud(
+    mut live: EioLiveState,
+    mut ctx: ui.UiContext,
+    vp_w: i32,
+    vp_h: i32,
+) -> bool needs { marrow.UiV2 } {
+    eio_live_render_hud(mut live.host, mut live.state, mut ctx, vp_w, vp_h)
+}
+
+/// Dispatches a Soul Vial or Broken Spawner item action backed by `live.host.components`.
+pub fn EioLiveState.handle_soul_vial_action(
+    mut live: EioLiveState,
+    item_key: content.CanonicalKey,
+    meta_id: u32,
+    action: SoulItemAction,
+) -> (SoulVialActionResult, u32) needs { marrow.World } {
+    eio_live_soul_vial_action(mut live.host, mut live.state, item_key, meta_id, action)
+}
+
+/// Dispatches a `StaffOfTravelling` item action for `player_id`.
+pub fn EioLiveState.handle_staff_action(
+    mut live: EioLiveState,
+    item_key: content.CanonicalKey,
+    player_id: u32,
+    opts: EioStaffActionOpts,
+) -> StaffActionResult needs { marrow.World } {
+    eio_live_staff_action(mut live.host, live.state, item_key, player_id, opts)
+}
+
+/// Dispatches a Dark Steel armor toggle item action for `player_id`.
+pub fn EioLiveState.handle_darksteel_action(
+    mut live: EioLiveState,
+    player_id: u32,
+    action_kind: u8,
+    helm: DarkSteelItem,
+    chest: DarkSteelItem,
+) -> u16 {
+    eio_live_darksteel_action(mut live.host, player_id, action_kind, helm, chest)
+}
+
+/// Applies Dark Steel glider, speed, and step-assist movement for `player_id` via `marrow.World`.
+pub fn EioLiveState.apply_darksteel_movement(
+    live: EioLiveState,
+    player_id: u32,
+    chest: DarkSteelItem,
+    legs: DarkSteelItem,
+    boots: DarkSteelItem,
+    flags: EioMoveFlags,
+    yaw_deg: f32,
+    cur_vx: f32,
+    cur_vy: f32,
+    cur_vz: f32,
+) -> GlideStepResult needs { marrow.World } {
+    eio_live_apply_darksteel_movement(
+        live.host,
+        player_id,
+        chest,
+        legs,
+        boots,
+        flags,
+        yaw_deg,
+        cur_vx,
+        cur_vy,
+        cur_vz,
+    )
+}
+
+/// Persists `live.state` as a compressed `WorldSaveEnvelope` via `marrow.Save.save_blob`.
+pub fn EioLiveState.save_world_state(mut live: EioLiveState) -> bool needs { marrow.Save } {
+    let blob: Vec<u8> = match try { encode_eio_world_save(live.state, true)? } {
+        .Ok(b) => move b,
+        .Err(_) => return false,
+    }
+    if blob.len() == 0u64 {
+        return false
+    }
+    let key: u64 = save.world_save_schema_hash(EIO_WORLD_SAVE_MOD_ID)
+    let ok: bool = marrow.Save.save_blob(key, blob.view_of())
+    if ok {
+        live.dirty = false
+    }
+    ok
+}
+
+/// Loads `live.state` from `marrow.Save.load_blob`, rebuilding spatial indices and clearing
+/// stale open screen sessions on success.
+pub fn EioLiveState.load_world_state(mut live: EioLiveState) -> bool needs { marrow.Save } {
+    let key: u64 = save.world_save_schema_hash(EIO_WORLD_SAVE_MOD_ID)
+    let buf: Vec<u8> = Vec.filled<u8>(EHK_INITIAL_LOAD_BUF_BYTES, 0u8)
+    let total: i64 = marrow.Save.load_blob(key, mut buf.view_of_mut())
+    if total <= 0i64 {
+        return false
+    }
+    let need: u64 = total.to_u64()
+    if need > EIO_MOD_SAVE_MAX_BYTES.to_u64() {
+        return false
+    }
+    if need > buf.len() {
+        let big: Vec<u8> = Vec.filled<u8>(need, 0u8)
+        let got: i64 = marrow.Save.load_blob(key, mut big.view_of_mut())
+        if got != total {
+            return false
+        }
+        buf = move big
+    }
+    match try { decode_eio_world_save(buf.view_of()[0u64..need])? } {
+        .Ok(decoded) => {
+            live.state = move decoded
+            let _: u32 = eio_ensure_recipes(mut live.state)
+            eio_sync_spatial(mut live.state)
+            live.host = EioLiveScreenHost.new()
+            live.dirty = false
+            true
+        },
+        .Err(_) => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 0-Argument SDK v2 Entrypoints for `manifest.emit_bmod_entry_shim`
+// ---------------------------------------------------------------------------
+
+/// Hook entrypoint for `HOOK_INIT` invoked by `manifest.emit_bmod_entry_shim`.
+pub fn on_init() needs { marrow.Core, marrow.Save } {
+    let _: u64 = marrow.Core.tick()
+    let _: str = marrow.Save.cfg_get("enderio.dark_theme", "0")
+}
+
+/// Hook entrypoint for `HOOK_SHUTDOWN` invoked by `manifest.emit_bmod_entry_shim`.
+pub fn on_shutdown() needs { marrow.Core } {
+    let _: u64 = marrow.Core.tick()
+}
+
+/// Zero-argument SDK v2 hook entrypoint for `HOOK_CLIENT_TICK` (legacy stateful
+/// `on_client_tick(mut st)` remains in `mod_hooks.blood`).
+pub fn on_client_tick_v2() -> bool needs { marrow.Core, marrow.Input } {
+    let _: u64 = marrow.Core.tick()
+    marrow.Input.key_down(YETA_TOGGLE_KEY)
+}
+
+/// Zero-argument SDK v2 hook entrypoint for `HOOK_SERVER_TICK` (legacy stateful
+/// `on_server_tick(mut st)` remains in `mod_hooks.blood`).
+pub fn on_server_tick_v2() -> u64 needs { marrow.Core } {
+    marrow.Core.tick()
+}
+
+/// Zero-argument SDK v2 hook entrypoint for `HOOK_HUD_2D` (legacy stateful
+/// `on_hud_2d(mut st, mut ctx)` remains in `mod_hooks.blood`).
+pub fn on_hud_2d_v2() -> (f32, f32) needs { marrow.Core, marrow.UiV2 } {
+    let _: u64 = marrow.Core.tick()
+    marrow.UiV2.viewport()
+}
+
+/// Hook entrypoint for `HOOK_PLAYER_LEAVE` invoked by `manifest.emit_bmod_entry_shim`.
+pub fn on_player_leave() needs { marrow.Core } {
+    let _: u64 = marrow.Core.tick()
+}
+
+/// Hook entrypoint for `HOOK_NET_C2S` invoked by `manifest.emit_bmod_entry_shim`.
+pub fn on_net_c2s() needs { marrow.Core } {
+    let _: u64 = marrow.Core.tick()
+}
+
+/// Hook entrypoint for `HOOK_NET_S2C` invoked by `manifest.emit_bmod_entry_shim`.
+pub fn on_net_s2c() needs { marrow.Core } {
+    let _: u64 = marrow.Core.tick()
+}
+
+/// Hook entrypoint for `HOOK_BLOCK_PLACE` invoked by `manifest.emit_bmod_entry_shim`.
+pub fn on_block_place() needs { marrow.Core } {
+    let _: u64 = marrow.Core.tick()
+}
+
+/// Hook entrypoint for `HOOK_BLOCK_BREAK` invoked by `manifest.emit_bmod_entry_shim`.
+pub fn on_block_break() needs { marrow.Core } {
+    let _: u64 = marrow.Core.tick()
+}
+
+/// Hook entrypoint for `HOOK_BLOCK_INTERACT` invoked by `manifest.emit_bmod_entry_shim`.
+pub fn on_block_interact() needs { marrow.Core } {
+    let _: u64 = marrow.Core.tick()
+}
+
+/// Hook entrypoint for `HOOK_CHUNK_LOAD` invoked by `manifest.emit_bmod_entry_shim`.
+pub fn on_chunk_load() needs { marrow.Core } {
+    let _: u64 = marrow.Core.tick()
+}
+
+/// Hook entrypoint for `HOOK_CHUNK_UNLOAD` invoked by `manifest.emit_bmod_entry_shim`.
+pub fn on_chunk_unload() needs { marrow.Core } {
+    let _: u64 = marrow.Core.tick()
+}
+
+/// Hook entrypoint for `HOOK_WORLD_LOAD` invoked by `manifest.emit_bmod_entry_shim`.
+pub fn on_world_load() needs { marrow.Core } {
+    let _: u64 = marrow.Core.tick()
+}
+
+/// Hook entrypoint for `HOOK_WORLD_SAVE` invoked by `manifest.emit_bmod_entry_shim`.
+pub fn on_world_save() needs { marrow.Core } {
+    let _: u64 = marrow.Core.tick()
+}
+
+/// Hook entrypoint for `HOOK_WORLD_RENDER_INSTANCED` invoked by `manifest.emit_bmod_entry_shim`.
+pub fn on_world_render_instanced() needs { marrow.Core } {
+    let _: u64 = marrow.Core.tick()
+}
+
+/// Hook entrypoint for `HOOK_ITEM_ACTION` invoked by `manifest.emit_bmod_entry_shim`.
+pub fn on_item_action() needs { marrow.Core } {
+    let _: u64 = marrow.Core.tick()
+}

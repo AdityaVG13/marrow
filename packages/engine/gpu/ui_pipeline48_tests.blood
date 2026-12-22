@@ -1,0 +1,471 @@
+namespace gpu
+
+// Pure-Blood unit and MockGlDispatch tests for `UiPipeline48` (`ui_pipeline48.blood`)
+// and the `create_depth_tex2d` / `init_ui_pipeline48` helpers in `lib.blood`.
+// Zero `sys.SysC` calls; runs cleanly under `caps: []` with `gl_api.MockGlDispatch`.
+
+priv const UI48_T_VSH: str = "#version 330 core\nvoid main() { gl_Position = vec4(0.0); }\n"
+priv const UI48_T_FSH: str = "#version 330 core\nout vec4 c; void main() { c = vec4(1.0); }\n"
+
+priv fn ui48_t_count_tag(
+    s: view std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>>,
+    want: gl_api.GlCallTag,
+) -> u64 {
+    std.sync.Shared.with_mutex<gl_api.MockGlState, u64>(s, |mut st: gl_api.MockGlState| -> u64 {
+        let count: u64 = 0u64
+        let i: u64 = 0u64
+        while i < st.call_log.len() {
+            if st.call_log[i] == want {
+                count += 1u64
+            }
+            i += 1u64
+        }
+        count
+    })
+}
+
+priv fn ui48_t_log_len(s: view std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>>) -> u64 {
+    std.sync.Shared.with_mutex<gl_api.MockGlState, u64>(s, |mut st: gl_api.MockGlState| -> u64 {
+        st.call_log.len()
+    })
+}
+
+priv fn ui48_t_clear_log(s: view std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>>) {
+    std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut st: gl_api.MockGlState| {
+        st.call_log.clear()
+        st.uniform_uploads.clear()
+        st.name_queries.clear()
+    })
+}
+
+priv fn ui48_t_set_next_handle(
+    s: view std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>>,
+    next_id: u32,
+) {
+    std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut st: gl_api.MockGlState| {
+        st.next_handle = next_id
+    })
+}
+
+priv fn ui48_t_push_instance_with_clip(
+    mut out: Vec<u8>,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    tex_layer: u8,
+    cx0: u16,
+    cy0: u16,
+    cx1: u16,
+    cy1: u16,
+) {
+    let rec: [u8; 48] = [0u8; 48]
+    wire.put_f32_le(mut rec, 0u64, x)
+    wire.put_f32_le(mut rec, 4u64, y)
+    wire.put_f32_le(mut rec, 8u64, w)
+    wire.put_f32_le(mut rec, 12u64, h)
+    wire.put_u32_le(mut rec, 24u64, 0xFFFFFFFFu32)
+    rec[30u64] = tex_layer
+    wire.put_u16_le(mut rec, 40u64, cx0)
+    wire.put_u16_le(mut rec, 42u64, cy0)
+    wire.put_u16_le(mut rec, 44u64, cx1)
+    wire.put_u16_le(mut rec, 46u64, cy1)
+    let i: u64 = 0u64
+    while i < 48u64 {
+        out.push(rec[i])
+        i += 1u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ui48_t_zero_alloc_cpu_kernel(mut cmd: [u8]) -> u64 {
+    let acc: u64 = 0u64
+    let i: u32 = 1u32
+    while i <= 128u32 {
+        acc += ui48_next_capacity(4u32, i).to_u64()
+        if ui48_pack_draw_cmd(i, mut cmd) {
+            acc += wire.get_u32_le(cmd, 0u64).to_u64()
+            acc += wire.get_u32_le(cmd, 4u64).to_u64()
+        }
+        let vp: [f32; 4] = ui48_sanitize_viewport(1280.0f32, 720.0f32, 2.0f32)
+        if vp[0u64] == 1280.0f32 {
+            acc += 1u64
+        }
+        i += 1u32
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ui48_t_zero_alloc_draw_kernel(
+    mut p: UiPipeline48,
+    bytes: [u8],
+    count: u32,
+    kit_tex: u32,
+) -> bool needs { gl_api.GlDispatch } {
+    // Also exercises the 0-instance fast path inside the same zero-alloc scope.
+    let ok0: bool = UiPipeline48.upload_and_draw_48(
+        mut p,
+        bytes,
+        0u32,
+        1280.0f32,
+        720.0f32,
+        2.0f32,
+        kit_tex,
+    )
+    let ok1: bool = UiPipeline48.upload_and_draw_48(
+        mut p,
+        bytes,
+        count,
+        1280.0f32,
+        720.0f32,
+        2.0f32,
+        kit_tex,
+    )
+    ok0 && ok1
+}
+
+test "UiPipeline48.new and pure helpers enforce bounds and packing" {
+    let p: UiPipeline48 = UiPipeline48.new()
+    assert !p.ready
+    assert p.prog == 0u32 && p.inst_vbo == 0u32 && p.vao == 0u32
+    assert p.instance_capacity == 0u32
+    assert p.loc_viewport == UI48_UNIFORM_ABSENT
+    assert p.loc_font_array == UI48_UNIFORM_ABSENT
+    assert p.loc_kit == UI48_UNIFORM_ABSENT
+    assert p.loc_item_array == UI48_UNIFORM_ABSENT
+    assert p.draws == 0u64 && p.instances_drawn == 0u64 && p.resizes == 0u64
+    assert p.last_error.is_empty()
+
+    assert ui48_next_capacity(4u32, 0u32) == 0u32
+    assert ui48_next_capacity(4u32, UI48_MAX_INSTANCES + 1u32) == 0u32
+    assert ui48_next_capacity(0u32, 10u32) == UI48_DEFAULT_CAPACITY
+    assert ui48_next_capacity(4u32, 4u32) == 4u32
+    assert ui48_next_capacity(4u32, 5u32) == 8u32
+    assert ui48_next_capacity(4u32, 9u32) == 16u32
+    assert ui48_next_capacity(UI48_MAX_INSTANCES / 2u32, (UI48_MAX_INSTANCES / 2u32) + 1u32) == UI48_MAX_INSTANCES
+    assert ui48_next_capacity(UI48_MAX_INSTANCES, UI48_MAX_INSTANCES) == UI48_MAX_INSTANCES
+
+    let vp_ok: [f32; 4] = ui48_sanitize_viewport(1920.0f32, 1080.0f32, 3.0f32)
+    assert vp_ok[0u64] == 1920.0f32 && vp_ok[1u64] == 1080.0f32 && vp_ok[2u64] == 3.0f32 && vp_ok[3u64] == 0.0f32
+    let vp_bad: [f32; 4] = ui48_sanitize_viewport(0.0f32, -4.0f32, std.f32.NAN)
+    assert vp_bad[0u64] == 1.0f32 && vp_bad[1u64] == 1.0f32 && vp_bad[2u64] == 1.0f32 && vp_bad[3u64] == 0.0f32
+    let vp_inf: [f32; 4] = ui48_sanitize_viewport(std.f32.INFINITY, std.f32.NEG_INFINITY, 0.0f32)
+    assert vp_inf[0u64] == 1.0f32 && vp_inf[1u64] == 1.0f32 && vp_inf[2u64] == 1.0f32
+
+    let short_cmd: [u8; 15] = [0u8; 15]
+    assert !ui48_pack_draw_cmd(1u32, mut short_cmd)
+    let cmd: [u8; 16] = [0xAAu8; 16]
+    assert !ui48_pack_draw_cmd(0u32, mut cmd)
+    assert !ui48_pack_draw_cmd(UI48_MAX_INSTANCES + 1u32, mut cmd)
+    assert ui48_pack_draw_cmd(73u32, mut cmd)
+    assert wire.get_u32_le(cmd, 0u64) == UI48_VERTS_PER_QUAD
+    assert wire.get_u32_le(cmd, 4u64) == 73u32
+    assert wire.get_u32_le(cmd, 8u64) == 0u32
+    assert wire.get_u32_le(cmd, 12u64) == 0u32
+
+    assert ui48_t_zero_alloc_cpu_kernel(mut cmd) > 0u64
+}
+
+test "UiPipeline48 init caches uniforms once, uses create_ui_vao_48, and rejects bad inputs" {
+    // Unready context fails without creating handles.
+    let su = gl_api.mock_gl_uninitialized(gl_api.GL_CAP_ALL)
+    provide { gl_api.MockGlDispatch(su) } {
+        let pu: UiPipeline48 = UiPipeline48.init(UI48_T_VSH, UI48_T_FSH)
+        assert !pu.ready
+        assert !pu.last_error.is_empty()
+        assert ui48_t_count_tag(su, .CompileProgram) == 0u64
+    }
+    assert gl_api.mock_gl_is_clean(su)
+    gl_api.mock_gl_close(move su)
+
+    let s = gl_api.mock_gl_new()
+    // Next handle allocated by compile_program will be 1u32.
+    gl_api.mock_gl_set_uniform_loc(s, 1u32, "uViewport", 4i32)
+    gl_api.mock_gl_set_uniform_loc(s, 1u32, "uFontArray", 7i32)
+    gl_api.mock_gl_set_uniform_loc(s, 1u32, "uKit", 9i32)
+    gl_api.mock_gl_set_uniform_loc(s, 1u32, "uItemArray", 12i32)
+
+    provide { gl_api.MockGlDispatch(s) } {
+        let empty_v: UiPipeline48 = UiPipeline48.init("", UI48_T_FSH)
+        assert !empty_v.ready && !empty_v.last_error.is_empty()
+        let empty_f: UiPipeline48 = UiPipeline48.init(UI48_T_VSH, "")
+        assert !empty_f.ready && !empty_f.last_error.is_empty()
+        let too_big: UiPipeline48 = UiPipeline48.init_with_capacity(
+            UI48_T_VSH,
+            UI48_T_FSH,
+            UI48_MAX_INSTANCES + 1u32,
+        )
+        assert !too_big.ready && !too_big.last_error.is_empty()
+        assert ui48_t_count_tag(s, .CompileProgram) == 0u64
+
+        // Valid init with capacity 0 falls back to UI48_DEFAULT_CAPACITY.
+        let p: UiPipeline48 = UiPipeline48.init_with_capacity(UI48_T_VSH, UI48_T_FSH, 0u32)
+        assert p.ready
+        assert p.prog == 1u32 && p.inst_vbo == 2u32 && p.vao == 3u32
+        assert p.instance_capacity == UI48_DEFAULT_CAPACITY
+        assert p.loc_viewport == 4i32
+        assert p.loc_font_array == 7i32
+        assert p.loc_kit == 9i32
+        assert p.loc_item_array == 12i32
+        assert p.last_error.is_empty()
+
+        assert ui48_t_count_tag(s, .CompileProgram) == 1u64
+        assert ui48_t_count_tag(s, .CreateBuffer) == 1u64
+        assert ui48_t_count_tag(s, .CreateUiVao48) == 1u64
+        assert ui48_t_count_tag(s, .CreateVao) == 0u64
+        assert ui48_t_count_tag(s, .CreateUiVao) == 0u64
+        assert ui48_t_count_tag(s, .QueryUniformLoc) == 4u64
+        assert ui48_t_count_tag(s, .Uniform1iv) == 3u64
+        assert ui48_t_count_tag(s, .Uniform1i) == 0u64
+        assert gl_api.mock_gl_live_count(s) == 3u64
+        assert gl_api.mock_gl_is_balanced(s)
+
+        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut st: gl_api.MockGlState| {
+            assert st.name_queries.len() == 4u64
+            assert st.uniform_uploads.len() == 3u64
+            assert st.uniform_uploads[0u64].loc == 7i32 && st.uniform_uploads[0u64].ints[0u64] == 0i32
+            assert st.uniform_uploads[1u64].loc == 9i32 && st.uniform_uploads[1u64].ints[0u64] == 1i32
+            assert st.uniform_uploads[2u64].loc == 12i32 && st.uniform_uploads[2u64].ints[0u64] == 2i32
+            assert st.bound_program == 0u32
+        })
+
+        // Idempotent double destroy: zero leaked handles and zero calls on second call.
+        p.destroy()
+        assert !p.ready && p.prog == 0u32 && p.inst_vbo == 0u32 && p.vao == 0u32
+        assert p.instance_capacity == 0u32
+        assert p.loc_viewport == UI48_UNIFORM_ABSENT
+        assert p.loc_font_array == UI48_UNIFORM_ABSENT
+        assert p.loc_kit == UI48_UNIFORM_ABSENT
+        assert p.loc_item_array == UI48_UNIFORM_ABSENT
+        assert gl_api.mock_gl_is_clean(s)
+
+        ui48_t_clear_log(s)
+        p.destroy()
+        let fresh: UiPipeline48 = UiPipeline48.new()
+        fresh.destroy()
+        assert ui48_t_log_len(s) == 0u64
+    }
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}
+
+test "UiPipeline48 rolls back cleanly on every partial init allocation failure" {
+    let s = gl_api.mock_gl_new()
+    provide { gl_api.MockGlDispatch(s) } {
+        // 1. compile_program fails.
+        gl_api.mock_gl_fail_next_alloc(s)
+        let p1: UiPipeline48 = UiPipeline48.init(UI48_T_VSH, UI48_T_FSH)
+        assert !p1.ready && !p1.last_error.is_empty()
+        assert p1.prog == 0u32 && p1.inst_vbo == 0u32 && p1.vao == 0u32
+        assert gl_api.mock_gl_is_clean(s)
+
+        // 2. create_buffer fails after compile_program succeeds: prog is deleted.
+        ui48_t_clear_log(s)
+        ui48_t_set_next_handle(s, std.u32.MAX)
+        let p2: UiPipeline48 = UiPipeline48.init(UI48_T_VSH, UI48_T_FSH)
+        assert !p2.ready && !p2.last_error.is_empty()
+        assert ui48_t_count_tag(s, .DeleteProgram) == 1u64
+        assert gl_api.mock_gl_is_clean(s)
+
+        // 3. create_ui_vao_48 fails after prog and vbo succeed: both are deleted.
+        ui48_t_clear_log(s)
+        ui48_t_set_next_handle(s, std.u32.MAX - 1u32)
+        let p3: UiPipeline48 = UiPipeline48.init(UI48_T_VSH, UI48_T_FSH)
+        assert !p3.ready && !p3.last_error.is_empty()
+        assert ui48_t_count_tag(s, .CreateUiVao48) == 1u64
+        assert ui48_t_count_tag(s, .DeleteBuffer) == 1u64
+        assert ui48_t_count_tag(s, .DeleteProgram) == 1u64
+        assert gl_api.mock_gl_is_clean(s)
+    }
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}
+
+test "UiPipeline48 handles 0-instance no-op, resize, rollback, >64 distinct clips, and 0 per-frame name lookups" {
+    let s = gl_api.mock_gl_new()
+    gl_api.mock_gl_set_uniform_loc(s, 1u32, "uViewport", 2i32)
+    gl_api.mock_gl_set_uniform_loc(s, 1u32, "uKit", 3i32)
+
+    provide { gl_api.MockGlDispatch(s) } {
+        let p: UiPipeline48 = UiPipeline48.init_with_capacity(UI48_T_VSH, UI48_T_FSH, 4u32)
+        assert p.ready && p.instance_capacity == 4u32
+        let kit_tex: u32 = gl_api.GlDispatch.create_tex2d(
+            16i32,
+            16i32,
+            gl_api.GL_RGBA8,
+            gl_api.GL_RGBA,
+            gl_api.GL_UNSIGNED_BYTE,
+            gl_api.GL_NEAREST,
+            gl_api.GL_CLAMP_TO_EDGE,
+        )
+        assert kit_tex != 0u32
+
+        // 0-instance no-op issues zero GL calls.
+        let empty: [u8; 0] = []
+        ui48_t_clear_log(s)
+        assert p.upload_and_draw_48(empty, 0u32, 1280.0f32, 720.0f32, 2.0f32, kit_tex)
+        assert ui48_t_log_len(s) == 0u64
+        assert p.draws == 0u64
+
+        // Short slice and oversized count fail closed with zero GL calls.
+        let short_rec: [u8; 47] = [0u8; 47]
+        assert !p.upload_and_draw_48(short_rec, 1u32, 1280.0f32, 720.0f32, 2.0f32, kit_tex)
+        assert !p.upload_and_draw_48(short_rec, UI48_MAX_INSTANCES + 1u32, 1280.0f32, 720.0f32, 2.0f32, kit_tex)
+        assert ui48_t_log_len(s) == 0u64
+
+        // Build 96 instances (> 64 distinct scissor clips, spanning multiple tex layers).
+        let buf: Vec<u8> = Vec.with_capacity<u8>(96u64 * UI48_INSTANCE_BYTES)
+        let i: u32 = 0u32
+        while i < 96u32 {
+            let x0: u16 = (i * 8u32).to_u16()
+            let y0: u16 = (i * 4u32).to_u16()
+            ui48_t_push_instance_with_clip(
+                mut buf,
+                x0.to_f32(),
+                y0.to_f32(),
+                12.0f32,
+                12.0f32,
+                (i & 7u32).to_u8(),
+                x0,
+                y0,
+                x0 + 10u16,
+                y0 + 10u16,
+            )
+            i += 1u32
+        }
+
+        // First draw of 4 fits initial capacity with zero resize.
+        ui48_t_clear_log(s)
+        assert p.upload_and_draw_48(buf.view_of(), 4u32, 1280.0f32, 720.0f32, 2.0f32, kit_tex)
+        assert p.instance_capacity == 4u32 && p.resizes == 0u64
+        assert p.draws == 1u64 && p.instances_drawn == 4u64
+        assert ui48_t_count_tag(s, .QueryUniformLoc) == 0u64
+        assert ui48_t_count_tag(s, .Uniform1i) == 0u64
+        assert ui48_t_count_tag(s, .Uniform1f) == 0u64
+        assert ui48_t_count_tag(s, .Uniform2f) == 0u64
+        assert ui48_t_count_tag(s, .Uniform4f) == 0u64
+        assert ui48_t_count_tag(s, .Uniform1iv) == 0u64
+        assert ui48_t_count_tag(s, .Uniform4fv) == 1u64
+        assert ui48_t_count_tag(s, .BindTex2d) == 1u64
+        assert ui48_t_count_tag(s, .UpdateBuffer) == 1u64
+        assert ui48_t_count_tag(s, .MultiDrawArraysFallback) == 1u64
+        assert gl_api.mock_gl_is_balanced(s)
+        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut st: gl_api.MockGlState| {
+            assert st.uniform_uploads.len() == 1u64
+            assert st.uniform_uploads[0u64].loc == 2i32
+            assert st.uniform_uploads[0u64].floats[0u64] == 1280.0f32
+            assert st.uniform_uploads[0u64].floats[1u64] == 720.0f32
+            assert st.uniform_uploads[0u64].floats[2u64] == 2.0f32
+            assert st.uniform_uploads[0u64].floats[3u64] == 0.0f32
+            assert st.name_queries.len() == 0u64
+        })
+
+        // Failed resize on new_vbo keeps old handles intact with zero leaks.
+        let prev_vbo: u32 = p.inst_vbo
+        let prev_vao: u32 = p.vao
+        gl_api.mock_gl_fail_next_alloc(s)
+        assert !p.upload_and_draw_48(buf.view_of(), 96u32, 1280.0f32, 720.0f32, 2.0f32, kit_tex)
+        assert p.inst_vbo == prev_vbo && p.vao == prev_vao && p.instance_capacity == 4u32
+        assert p.resizes == 0u64 && p.draws == 1u64
+        assert gl_api.mock_gl_live_count(s) == 4u64
+
+        // Failed resize on new_vao deletes new_vbo and keeps old handles intact.
+        ui48_t_set_next_handle(s, std.u32.MAX)
+        assert !p.upload_and_draw_48(buf.view_of(), 96u32, 1280.0f32, 720.0f32, 2.0f32, kit_tex)
+        assert p.inst_vbo == prev_vbo && p.vao == prev_vao && p.instance_capacity == 4u32
+        assert p.resizes == 0u64 && p.draws == 1u64
+        assert gl_api.mock_gl_live_count(s) == 4u64
+
+        // Successful resize draws all 96 distinct-scissor quads in 1 single instanced draw call.
+        ui48_t_set_next_handle(s, 50u32)
+        ui48_t_clear_log(s)
+        assert p.upload_and_draw_48(buf.view_of(), 96u32, 1920.0f32, 1080.0f32, 3.0f32, kit_tex)
+        assert p.instance_capacity == 128u32
+        assert p.resizes == 1u64
+        assert p.draws == 2u64 && p.instances_drawn == 100u64
+        assert p.inst_vbo != prev_vbo && p.vao != prev_vao
+        assert ui48_t_count_tag(s, .CreateBuffer) == 1u64
+        assert ui48_t_count_tag(s, .CreateUiVao48) == 1u64
+        assert ui48_t_count_tag(s, .DeleteVao) == 1u64
+        assert ui48_t_count_tag(s, .DeleteBuffer) == 1u64
+        assert ui48_t_count_tag(s, .MultiDrawArraysFallback) == 1u64
+        assert ui48_t_count_tag(s, .QueryUniformLoc) == 0u64
+        assert ui48_t_count_tag(s, .Uniform4f) == 0u64
+        assert gl_api.mock_gl_live_count(s) == 4u64
+
+        // Steady-state third frame: 0 allocations of GL objects and 0 uniform name lookups.
+        ui48_t_clear_log(s)
+        assert p.upload_and_draw_48(buf.view_of(), 96u32, 0.0f32, std.f32.NAN, -1.0f32, kit_tex)
+        assert ui48_t_count_tag(s, .CreateBuffer) == 0u64
+        assert ui48_t_count_tag(s, .CreateUiVao48) == 0u64
+        assert ui48_t_count_tag(s, .QueryUniformLoc) == 0u64
+        assert p.draws == 3u64 && p.instances_drawn == 196u64
+        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut st: gl_api.MockGlState| {
+            assert st.uniform_uploads.len() == 1u64
+            assert st.uniform_uploads[0u64].floats[0u64] == 1.0f32
+            assert st.uniform_uploads[0u64].floats[1u64] == 1.0f32
+            assert st.uniform_uploads[0u64].floats[2u64] == 1.0f32
+        })
+
+        p.destroy()
+        assert !p.upload_and_draw_48(buf.view_of(), 1u32, 1280.0f32, 720.0f32, 1.0f32, kit_tex)
+        gl_api.GlDispatch.delete_tex2d(kit_tex)
+    }
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}
+
+test "UiPipeline48 steady-state upload_and_draw_48 performs zero heap allocations" {
+    let s = gl_api.mock_gl_new()
+    // Leave uViewport at -1 here because MockGlDispatch.uniform_4fv allocates a Vec<f32>
+    // copy internally when recording floats; upload_and_draw_48 itself passes a stack [f32; 4].
+    provide { gl_api.MockGlDispatch(s) } {
+        let p: UiPipeline48 = UiPipeline48.init_with_capacity(UI48_T_VSH, UI48_T_FSH, 8u32)
+        assert p.ready
+        let bytes: [u8; 192] = [0u8; 192]
+        // Warm once so MockGlState's internal state_stack/sampler_stack and call_log have capacity.
+        assert p.upload_and_draw_48(bytes, 4u32, 1280.0f32, 720.0f32, 2.0f32, 0u32)
+        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut st: gl_api.MockGlState| {
+            st.call_log.clear()
+            st.call_log.reserve(64u64)
+        })
+        assert ui48_t_zero_alloc_draw_kernel(mut p, bytes, 4u32, 0u32)
+        assert p.draws == 2u64
+        p.destroy()
+    }
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}
+
+test "gpu.create_depth_tex2d and gpu.init_ui_pipeline48 helpers validate and forward cleanly" {
+    let s = gl_api.mock_gl_new()
+    provide { gl_api.MockGlDispatch(s) } {
+        let offline: GpuPipeline = GpuPipeline.offline()
+        let p_off: UiPipeline48 = init_ui_pipeline48(offline, UI48_T_VSH, UI48_T_FSH)
+        assert !p_off.ready && !p_off.last_error.is_empty()
+
+        let g: GpuPipeline = init_gpu(0u64, "")
+        assert g.ready
+        let p_on: UiPipeline48 = init_ui_pipeline48(g, UI48_T_VSH, UI48_T_FSH)
+        assert p_on.ready && p_on.instance_capacity == UI48_DEFAULT_CAPACITY
+        p_on.destroy()
+
+        assert create_depth_tex2d(0u32, 64u32, gl_api.GL_DEPTH_COMPONENT24, false) == 0u32
+        assert create_depth_tex2d(64u32, 0u32, gl_api.GL_DEPTH_COMPONENT24, false) == 0u32
+        assert create_depth_tex2d(20000u32, 64u32, gl_api.GL_DEPTH_COMPONENT24, false) == 0u32
+        assert create_depth_tex2d(64u32, 64u32, gl_api.GL_RGBA8, false) == 0u32
+
+        let d24: u32 = create_depth_tex2d(1024u32, 1024u32, gl_api.GL_DEPTH_COMPONENT24, false)
+        let d32f: u32 = create_depth_tex2d(2048u32, 2048u32, gl_api.GL_DEPTH_COMPONENT32F, true)
+        assert d24 != 0u32 && d32f != 0u32
+        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut st: gl_api.MockGlState| {
+            assert st.depth_textures.len() == 2u64
+        })
+        gl_api.GlDispatch.delete_tex2d(d24)
+        gl_api.GlDispatch.delete_tex2d(d32f)
+        destroy_gpu(mut g)
+    }
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}

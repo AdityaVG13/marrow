@@ -970,3 +970,518 @@ test "elh_pm09_wrench_orthogonal_to_redstone_and_capbank_bfs_split" {
     assert CapacitorBankPool.cluster_id_at(st.world.banks, world_pool.DimPos.new(dim, 10i32, 64i32, 0i32))
         != CapacitorBankPool.cluster_id_at(st.world.banks, world_pool.DimPos.new(dim, 12i32, 64i32, 0i32))
 }
+
+// ---------------------------------------------------------------------------
+// All 26/26 interactive screens, reach checks, break eviction, item actions,
+// and SDK v2 `bmod_entry` hook dispatchers
+// ---------------------------------------------------------------------------
+
+priv fn elh_test_is_whole_px(v: f32) -> bool {
+    std.f32.is_finite(v) && std.f32.abs(v - std.f32.round(v)) <= 0.0001f32
+}
+
+priv fn elh_test_assert_crisp_ctx(ctx: ui.UiContext) {
+    let raw: [u8] = ctx.inst_bytes.view_of()
+    let count: u64 = ctx.inst_count.to_u64()
+    assert ui.UI_INSTANCE_BYTES == 40u64
+    assert count > 0u64
+    assert raw.len() == count * ui.UI_INSTANCE_BYTES
+    let i: u64 = 0u64
+    while i < count {
+        let base: u64 = i * ui.UI_INSTANCE_BYTES
+        // Byte 28 of every 40-byte UiInstance is `radius_px`.
+        assert raw[base + 28u64] == 0u8
+        assert elh_test_is_whole_px(wire.get_f32_le(raw, base))
+        assert elh_test_is_whole_px(wire.get_f32_le(raw, base + 4u64))
+        i += 1u64
+    }
+}
+
+priv fn elh_test_assert_and_clear_v2_surfaces(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> u64 {
+    std.sync.Shared.with_mutex<marrow.SimState, u64>(s, |mut st: marrow.SimState| -> u64 {
+        let n: u64 = st.surfaces.len()
+        assert n > 0u64
+        let i: u64 = 0u64
+        while i < n {
+            let (_, r, style): (marrow.UiLayer, marrow.Rect, marrow.SurfaceStyle) = st.surfaces[i]
+            assert style.radius_px == 0u8
+            assert elh_test_is_whole_px(r.x) && elh_test_is_whole_px(r.y)
+            assert elh_test_is_whole_px(r.w) && elh_test_is_whole_px(r.h)
+            i += 1u64
+        }
+        st.surfaces.clear()
+        st.tree.clear()
+        n
+    })
+}
+
+priv fn elh_test_set_player_pose(
+    s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    player_id: u32,
+    dim: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    pitch: f32,
+) {
+    let ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(s, |mut st: marrow.SimState| -> bool {
+        let i: u64 = 0u64
+        while i < st.players.len() {
+            if st.players[i].id == player_id {
+                st.players[i].dim = dim
+                st.players[i].pos = marrow.Vec3d { x: x, y: y, z: z }
+                st.players[i].yaw = yaw
+                st.players[i].pitch = pitch
+                return true
+            }
+            i += 1u64
+        }
+        false
+    })
+    assert ok
+}
+
+priv fn elh_test_player_has_effect(
+    s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    player_id: u32,
+    effect_id: u16,
+) -> bool {
+    std.sync.Shared.with_mutex<marrow.SimState, bool>(s, |mut st: marrow.SimState| -> bool {
+        let i: u64 = 0u64
+        while i < st.players.len() {
+            if st.players[i].id == player_id {
+                return combat.EffectMap.get_amp(st.players[i].effects, effect_id) is .Some(_)
+            }
+            i += 1u64
+        }
+        false
+    })
+}
+
+priv fn elh_test_block_path_for_screen(sid: u8) -> str {
+    if sid == EIO_SCREEN_ALLOY_SMELTER { "enderio:alloy_smelter" }
+    else if sid == EIO_SCREEN_CONDUIT { "enderio:conduit" }
+    else if sid == EIO_SCREEN_SAG_MILL { "enderio:sag_mill" }
+    else if sid == EIO_SCREEN_CAPACITOR_BANK { "enderio:basic_capacitor_bank" }
+    else if sid == EIO_SCREEN_XP_OBELISK { "enderio:xp_obelisk" }
+    else if sid == EIO_SCREEN_TRANSCEIVER { "enderio:dimensional_transceiver" }
+    else if sid == EIO_SCREEN_TRAVEL_ANCHOR { "enderio:travel_anchor" }
+    else if sid == EIO_SCREEN_STIRLING_GENERATOR { "enderio:stirling_generator" }
+    else if sid == EIO_SCREEN_SLICE_N_SPLICE { "enderio:slice_n_splice" }
+    else if sid == EIO_SCREEN_SOUL_BINDER { "enderio:soul_binder" }
+    else if sid == EIO_SCREEN_ENCHANTER { "enderio:enchanter" }
+    else if sid == EIO_SCREEN_POWERED_SPAWNER { "enderio:powered_spawner" }
+    else if sid == EIO_SCREEN_FLUID_TANK { "enderio:fluid_tank" }
+    else if sid == EIO_SCREEN_PRESSURIZED_FLUID_TANK { "enderio:pressurized_fluid_tank" }
+    else if sid == EIO_SCREEN_VACUUM_CHEST { "enderio:vacuum_chest" }
+    else if sid == EIO_SCREEN_XP_VACUUM { "enderio:xp_vacuum" }
+    else if sid == EIO_SCREEN_WIRED_CHARGER { "enderio:wired_charger" }
+    else if sid == EIO_SCREEN_CRAFTER { "enderio:crafter" }
+    else if sid == EIO_SCREEN_PAINTING_MACHINE { "enderio:painting_machine" }
+    else if sid == EIO_SCREEN_IMPULSE_HOPPER { "enderio:impulse_hopper" }
+    else if sid == EIO_SCREEN_ATTRACTOR_OBELISK { "enderio:attractor_obelisk" }
+    else if sid == EIO_SCREEN_AVERSION_OBELISK { "enderio:aversion_obelisk" }
+    else if sid == EIO_SCREEN_INHIBITOR_OBELISK { "enderio:inhibitor_obelisk" }
+    else if sid == EIO_SCREEN_RELOCATOR_OBELISK { "enderio:relocator_obelisk" }
+    else { "enderio:weather_obelisk" }
+}
+
+priv fn elh_test_place_for_screen(mut st: EnderIoModState, dim: i32, x: i32, y: i32, z: i32, sid: u8) -> u64 {
+    let path: str = elh_test_block_path_for_screen(sid)
+    let h: u64 = content.id_hash_full(path)
+    if sid == EIO_SCREEN_CONDUIT {
+        let out: EioInteractOutcome = eio_place_conduit_at(mut st, dim, x, y, z, content.id_hash_full("enderio:item_conduit"))
+        assert out.handled && out.dirty_bundle
+    } else {
+        assert eio_handle_block_place(mut st, dim, x, y, z, h)
+        // Duplicate placement at the same occupied coordinate is rejected.
+        assert !eio_handle_block_place(mut st, dim, x, y, z, h)
+    }
+    h
+}
+
+test "elh_all_26_screens_open_render_crisp_reach_and_break_eviction" {
+    assert EIO_TOTAL_SCREEN_COUNT == 26u8
+    assert EIO_SCREEN_COUNT + EIO_EXT_SCREEN_COUNT == EIO_TOTAL_SCREEN_COUNT
+
+    let st: EnderIoModState = eio_live_state_new()
+    let host: EioLiveScreenHost = EioLiveScreenHost.new()
+    let dim: i32 = ELH_TEST_DIM
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+
+    // Invalid screen IDs outside 0..=25 are rejected.
+    assert !eio_live_open_screen(mut host, mut st, 1u64, 26u8, dim, 0i32, 64i32, 0i32)
+    assert eio_screen_dims_for_id(26u8) is .None
+    assert eio_screen_id_for_block(0u64) is .None
+    assert eio_screen_id_for_block(content.id_hash_full("enderio:simple_photovoltaic_cell")) is .None
+
+    let watchers: Vec<u64> = Vec.with_capacity<u64>(8u64)
+    let sid: u8 = 0u8
+    while sid <= 24u8 {
+        let bx: i32 = sid.to_i32() * 4i32
+        let by: i32 = 64i32
+        let bz: i32 = 0i32
+        let px_near: f64 = bx.to_f64() + 0.5f64
+        let py_near: f64 = 65.0f64
+        let pz_near: f64 = 2.0f64
+
+        let bh: u64 = elh_test_place_for_screen(mut st, dim, bx, by, bz, sid)
+        assert eio_screen_id_for_block(bh) == .Some(sid)
+        let .Some((pw, ph)) = eio_screen_dims_for_id(sid) else { assert false; return }
+        assert pw > 0u16 && ph > 0u16
+
+        // Out-of-reach, wrong dimension, and NaN interacts are rejected.
+        let (o_far, s_far): (EioInteractOutcome, Option<u8>) = eio_live_interact_block(
+            mut host, mut st, 1u64, dim, px_near + 20.0f64, py_near, pz_near,
+            dim, bx, by, bz, 0u64, 0u64, FACE_NORTH, false,
+        )
+        assert !o_far.handled && s_far is .None
+        let (o_dim, s_dim): (EioInteractOutcome, Option<u8>) = eio_live_interact_block(
+            mut host, mut st, 1u64, dim + 1i32, px_near, py_near, pz_near,
+            dim, bx, by, bz, 0u64, 0u64, FACE_NORTH, false,
+        )
+        assert !o_dim.handled && s_dim is .None
+        let (o_nan, s_nan): (EioInteractOutcome, Option<u8>) = eio_live_interact_block(
+            mut host, mut st, 1u64, dim, std.f64.NAN, py_near, pz_near,
+            dim, bx, by, bz, 0u64, 0u64, FACE_NORTH, false,
+        )
+        assert !o_nan.handled && s_nan is .None
+
+        // In-reach interact with `block_hash = 0` resolves the real placed block and opens its screen.
+        let (out, opened): (EioInteractOutcome, Option<u8>) = eio_live_interact_block(
+            mut host, mut st, 1u64, dim, px_near, py_near, pz_near,
+            dim, bx, by, bz, 0u64, 0u64, FACE_NORTH, false,
+        )
+        assert out.handled && out.cancel_vanilla && out.open_screen
+        assert opened == .Some(sid)
+        assert eio_live_active_screen_id(host) == .Some(sid)
+
+        let .Some(sess) = net.ScreenSessionTable.get(host.base.sessions, 1u64) else { assert false; return }
+        assert sess.kind_id == sid.to_u32()
+        assert sess.schema_hash == net.SyncSchema.hash(host.base.sync_schema)
+
+        // Full S2C sync encodes at least one schema field.
+        let bw: net.BitWriter = net.BitWriter.new()
+        assert eio_live_sync_s2c(mut host, st, true, mut bw) > 0u32
+
+        // Render and verify every quad/surface has `radius_px == 0` and integer pixels.
+        let ctx: ui.UiContext = ui.UiContext.new()
+        ui.begin_frame(mut ctx, ELH_TEST_VIEW_W, ELH_TEST_VIEW_H, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        provide { marrow.SimHostV2(s) } {
+            assert eio_live_render_hud(mut host, mut st, mut ctx, ELH_TEST_VIEW_W, ELH_TEST_VIEW_H)
+        }
+        if sid < EIO_SCREEN_COUNT {
+            ui.assemble_layers(mut ctx)
+            elh_test_assert_crisp_ctx(ctx)
+        } else {
+            let _: u64 = elh_test_assert_and_clear_v2_surfaces(s)
+        }
+
+        // Reach and revision enforcement on clicks.
+        let c_far: storage.ClickResult = eio_live_apply_click(
+            mut host, mut st, 1u64, dim, px_near + 16.0f64, py_near, pz_near,
+            sess.revision, 0i32, .PickupLeft, 0i32,
+        )
+        assert c_far.status == .OutOfReach && !c_far.changed
+        let c_stale: storage.ClickResult = eio_live_apply_click(
+            mut host, mut st, 1u64, dim, px_near, py_near, pz_near,
+            sess.revision + 50u32, 0i32, .PickupLeft, 0i32,
+        )
+        assert c_stale.status == .StaleRevision && !c_stale.changed
+
+        // Reach validation keeps open when near, evicts when far.
+        assert eio_live_validate_player_reach(mut host, mut st, 1u64, dim, px_near, py_near, pz_near) == .Ok
+        assert eio_live_validate_player_reach(mut host, mut st, 1u64, dim, px_near + 12.0f64, py_near, pz_near) == .OutOfReach
+        assert net.ScreenSessionTable.get(host.base.sessions, 1u64) is .None
+        assert eio_live_active_screen_id(host) is .None
+
+        // Re-open for two concurrent watchers and verify block-break eviction removes both.
+        assert eio_live_open_screen_checked(mut host, mut st, 1u64, dim, px_near, py_near, pz_near, sid, dim, bx, by, bz)
+        assert eio_live_open_screen_checked(mut host, mut st, 2u64, dim, px_near, py_near, pz_near, sid, dim, bx, by, bz)
+        assert net.ScreenSessionTable.watchers_of_block(host.base.sessions, dim, bx, by, bz, mut watchers) == 2u32
+        let (drops, evicted): (Vec<(u64, i32)>, u32) = eio_live_break_block(mut host, mut st, dim, bx, by, bz)
+        assert drops.len() > 0u64
+        assert evicted == 2u32
+        assert net.ScreenSessionTable.is_empty(host.base.sessions)
+        assert eio_live_active_screen_id(host) is .None
+        assert st.active_screen == .None
+
+        sid += 1u8
+    }
+
+    // Screen 25: modal `ConduitFilterScreen` across filter items, restore parent, and break eviction.
+    let cbx: i32 = 200i32
+    let cby: i32 = 64i32
+    let cbz: i32 = 0i32
+    let _: u64 = elh_test_place_for_screen(mut st, dim, cbx, cby, cbz, EIO_SCREEN_CONDUIT)
+    assert eio_screen_dims_for_id(EIO_SCREEN_CONDUIT_FILTER) == .Some((176u16, 184u16))
+
+    let filter_paths: [str; 7] = [
+        "basic_item_filter",
+        "big_item_filter",
+        "existing_item_filter",
+        "mod_item_filter",
+        "enchantment_item_filter",
+        "basic_fluid_filter",
+        "limited_item_filter",
+    ]
+    let fi: u64 = 0u64
+    while fi < 7u64 {
+        let fh: u64 = content.CanonicalKey.item(EIO_MOD_ID, filter_paths[fi]).id_hash
+        let .Some(fk) = eio_filter_kind_for_item(fh) else { assert false; return }
+        let (fo, fsid): (EioInteractOutcome, Option<u8>) = eio_live_interact_block(
+            mut host, mut st, 1u64, dim, cbx.to_f64() + 0.5f64, 65.0f64, 2.0f64,
+            dim, cbx, cby, cbz, 0u64, fh, FACE_NORTH, false,
+        )
+        assert fo.handled && fo.open_screen && fsid == .Some(EIO_SCREEN_CONDUIT_FILTER)
+        assert host.modal_parent_screen == .Some(EIO_SCREEN_CONDUIT)
+        assert host.base.container.defs.len() == (conduit_filter_slot_count(fk) + 36u16).to_u64()
+        let fbw: net.BitWriter = net.BitWriter.new()
+        assert eio_live_sync_s2c(mut host, st, true, mut fbw) > 0u32
+        let fctx: ui.UiContext = ui.UiContext.new()
+        provide { marrow.SimHostV2(s) } {
+            assert eio_live_render_hud(mut host, mut st, mut fctx, ELH_TEST_VIEW_W, ELH_TEST_VIEW_H)
+        }
+        let _: u64 = elh_test_assert_and_clear_v2_surfaces(s)
+        fi += 1u64
+    }
+
+    // Clicking the modal close button restores the parent `EIO_SCREEN_CONDUIT` screen.
+    marrow.sim_click(s, "eio.cfilter.close")
+    let cctx: ui.UiContext = ui.UiContext.new()
+    provide { marrow.SimHostV2(s) } {
+        assert eio_live_render_hud(mut host, mut st, mut cctx, ELH_TEST_VIEW_W, ELH_TEST_VIEW_H)
+    }
+    let _: u64 = elh_test_assert_and_clear_v2_surfaces(s)
+    assert eio_live_active_screen_id(host) == .Some(EIO_SCREEN_CONDUIT)
+
+    // Re-open modal 25 for player 1 + parent conduit for player 2; breaking evicts both.
+    assert eio_live_open_conduit_filter(mut host, mut st, 1u64, .BasicItem, dim, cbx, cby, cbz, .Some(EIO_SCREEN_CONDUIT))
+    assert eio_live_open_screen(mut host, mut st, 2u64, EIO_SCREEN_CONDUIT, dim, cbx, cby, cbz)
+    let (cdrops, cevicted): (Vec<(u64, i32)>, u32) = eio_live_break_block(mut host, mut st, dim, cbx, cby, cbz)
+    assert cdrops.len() > 0u64 && cevicted == 2u32
+    assert net.ScreenSessionTable.is_empty(host.base.sessions)
+    assert eio_live_active_screen_id(host) is .None
+}
+
+test "elh_item_actions_soul_vial_staff_and_darksteel" {
+    let st: EnderIoModState = eio_live_state_new()
+    let host: EioLiveScreenHost = EioLiveScreenHost.new()
+    let dim: i32 = ELH_TEST_DIM
+    let .Some(sp_idx) = eio_place_machine_at(
+        mut st, dim, 10i32, 64i32, 10i32, content.id_hash_full("enderio:powered_spawner"), CapacitorSlot.from_kind(.Basic),
+    ) else { assert false; return }
+    let _ = eio_place_travel_anchor_at(mut st, dim, 0i32, 65i32, 20i32, "South", 0u64, 0u64, .Public)
+
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let _: ai.EntityId = marrow.sim_add_player(s, 7u32, dim, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 0.5f64 })
+    elh_test_set_player_pose(s, 7u32, dim, 0.5f64, 64.0f64, 0.5f64, 0.0f32, 0.0f32)
+    eio_live_set_staff_state(mut host, 7u32, StaffState.new(50_000i64))
+    st.tick = 100u64
+
+    let k_empty: content.CanonicalKey = content.CanonicalKey.item(EIO_MOD_ID, SOUL_ITEM_EMPTY_VIAL)
+    let k_filled: content.CanonicalKey = content.CanonicalKey.item(EIO_MOD_ID, SOUL_ITEM_FILLED_VIAL)
+    let k_staff: content.CanonicalKey = content.CanonicalKey.item(EIO_MOD_ID, STAFF_ITEM_PATH)
+    let k_stick: content.CanonicalKey = content.CanonicalKey.item("minecraft", "stick")
+
+    provide { marrow.SimHost(s) } {
+        // 1. SoulVial capture -> ComponentInternTable meta_id -> release -> spawner bind.
+        let cow: ai.EntityId = marrow.World.entity_spawn(1u32, dim, marrow.Vec3d { x: 2.5f64, y: 64.0f64, z: 2.5f64 }, 0.45f32, 1.4f32, 10.0f32)
+        let (cap_res, meta_id): (SoulVialActionResult, u32) = eio_live_soul_vial_action(
+            mut host, mut st, k_empty, 0u32,
+            .CaptureEntity(SoulEntityTarget { entity_id: cow, entity_type: "minecraft:cow", hp: 8.0f32, custom_name: "Bessie", flags: 0u32 }),
+        )
+        assert cap_res.status == .Ok && cap_res.grant_item == k_filled && meta_id != 0u32
+        assert eio_lookup_mcp1_patch(host.components, meta_id) is .Some(_)
+
+        let (rel_res, _): (SoulVialActionResult, u32) = eio_live_soul_vial_action(
+            mut host, mut st, k_filled, meta_id,
+            .ReleaseOnFace { dim: dim, bx: 4i32, by: 64i32, bz: 4i32, face: FACE_UP, half_w: 0.45f32, height: 1.4f32 },
+        )
+        assert rel_res.status == .Ok && rel_res.grant_item == k_empty && !ai.EntityId.is_null(rel_res.spawned_entity)
+
+        let (bind_res, _): (SoulVialActionResult, u32) = eio_live_soul_vial_action(
+            mut host, mut st, k_filled, meta_id,
+            .BindSpawner { machine_idx: sp_idx },
+        )
+        assert bind_res.status == .Ok && bind_res.grant_item == k_empty
+        assert st.world.machines.aux_u32[sp_idx] == content.canonical_fold_id28(content.CanonicalKey.entity("minecraft", "cow").id_hash)
+
+        // Direct `eio_handle_soul_vial_action` rejects empty patch.
+        let empty_raw: [u8; 0] = []
+        let bad_bind: SoulVialActionResult = eio_handle_soul_vial_action(
+            mut st, k_filled, empty_raw, .BindSpawner { machine_idx: sp_idx },
+        )
+        assert bad_bind.status == .EmptyVial
+
+        // 2. StaffOfTravelling teleport to anchor, cooldown, sneak-blink, non-staff pass.
+        let opt_aim: EioStaffActionOpts = EioStaffActionOpts { sneaking: false, has_passcode: false }
+        let opt_blink: EioStaffActionOpts = EioStaffActionOpts { sneaking: true, has_passcode: false }
+        let r_tp: StaffActionResult = eio_live_staff_action(mut host, st, k_staff, 7u32, opt_aim)
+        assert r_tp.status == .TeleportedAnchor && r_tp.anchor_id == 1u32 && r_tp.energy_consumed > 0i64
+        assert eio_live_get_staff_state(host, 7u32).energy == 50_000i64 - r_tp.energy_consumed
+
+        st.tick = 101u64
+        let r_cd: StaffActionResult = eio_live_staff_action(mut host, st, k_staff, 7u32, opt_blink)
+        assert r_cd.status == .OnCooldown
+
+        st.tick = 110u64
+        let r_bk: StaffActionResult = eio_live_staff_action(mut host, st, k_staff, 7u32, opt_blink)
+        assert r_bk.status == .Blinked && r_bk.energy_consumed > 0i64
+
+        let r_ns: StaffActionResult = eio_live_staff_action(mut host, st, k_stick, 7u32, opt_aim)
+        assert r_ns.status == .NotStaff
+
+        // 3. DarkSteel toggles + movement world application + night vision drain.
+        let plain_helm: DarkSteelItem = DarkSteelItem.new(.DarkSteel)
+        let plain_chest: DarkSteelItem = DarkSteelItem.new(.DarkSteel)
+        assert eio_live_darksteel_action(mut host, 7u32, DS_ACTION_TOGGLE_GLIDER, plain_helm, plain_chest) == DS_ACTION_PASS
+
+        let helm: DarkSteelItem = apply_darksteel_anvil_upgrade(DarkSteelItem.new(.DarkSteel), .Helmet, UPG_EMPOWERED, 1u8, 50i32).item
+        helm = apply_darksteel_anvil_upgrade(helm, .Helmet, UPG_NIGHT_VISION, 1u8, 50i32).item
+        let _: i64 = DarkSteelItem.charge(mut helm, 5_000i64)
+        let chest: DarkSteelItem = apply_darksteel_anvil_upgrade(DarkSteelItem.new(.DarkSteel), .Chestplate, UPG_GLIDER, 1u8, 50i32).item
+        let legs: DarkSteelItem = apply_darksteel_anvil_upgrade(DarkSteelItem.new(.DarkSteel), .Leggings, UPG_SPEED, 1u8, 50i32).item
+        let boots: DarkSteelItem = apply_darksteel_anvil_upgrade(DarkSteelItem.new(.DarkSteel), .Boots, UPG_STEP_ASSIST, 1u8, 50i32).item
+
+        assert eio_live_darksteel_action(mut host, 7u32, DS_ACTION_TOGGLE_GLIDER, helm, chest) == DS_ACTION_SUCCESS
+        assert eio_live_get_darksteel_toggle(host, 7u32).glider_enabled
+        let glide: GlideStepResult = eio_live_apply_darksteel_movement(
+            host, 7u32, chest, legs, boots, EioMoveFlags { on_ground: false, sprinting: false }, 0.0f32, 0.0f32, -0.9f32, 0.0f32,
+        )
+        assert glide.gliding && glide.suppress_fall_damage
+
+        assert eio_live_darksteel_action(mut host, 7u32, DS_ACTION_TOGGLE_NIGHT_VISION, helm, chest) == DS_ACTION_SUCCESS
+        let drained: i64 = eio_live_tick_darksteel_night_vision(mut host, 7u32, mut helm)
+        assert drained > 0i64
+        assert elh_test_player_has_effect(s, 7u32, DS_EFFECT_NIGHT_VISION)
+    }
+}
+
+test "elh_sdk_v2_hooks_and_live_state_save_roundtrip" {
+    // Verify 17 canonical hook names match the 17 bits in `EIO_BMOD_HOOKS_MASK` and zero host caps.
+    let fns: Vec<str> = eio_bmod_hook_fns()
+    assert fns.len() == 17u64
+    let bits: u32 = 0u32
+    let m: u64 = EIO_BMOD_HOOKS_MASK
+    while m != 0u64 {
+        if (m & 1u64) != 0u64 {
+            bits += 1u32
+        }
+        m = m >> 1u64
+    }
+    assert bits == 17u32
+    assert (EIO_BMOD_CAPS_MASK & 0x0007_0000u64) == 0u64
+
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+
+    // Invoke all 17 zero-argument SDK v2 `bmod_entry` dispatchers under `SimHostV2`.
+    provide { marrow.SimHostV2(s) } {
+        on_init()
+        on_shutdown()
+        let _: bool = on_client_tick_v2()
+        let _: u64 = on_server_tick_v2()
+        let _: (f32, f32) = on_hud_2d_v2()
+        on_player_leave()
+        on_net_c2s()
+        on_net_s2c()
+        on_block_place()
+        on_block_break()
+        on_block_interact()
+        on_chunk_load()
+        on_chunk_unload()
+        on_world_load()
+        on_world_save()
+        on_world_render_instanced()
+        on_item_action()
+    }
+
+    // Exercise `EioLiveState` lifecycle, VacuumChest C2S sync, player leave, and save/load.
+    let live: EioLiveState = EioLiveState.new()
+    assert !live.dirty
+    let h_vac: u64 = content.id_hash_full("enderio:vacuum_chest")
+    assert EioLiveState.place_block(mut live, 0i32, 3i32, 64i32, 3i32, h_vac)
+    assert live.dirty
+    EioLiveState.set_chunk_loaded(mut live, 0i32, 0i32, 0i32, true)
+    EioLiveState.tick_server(mut live)
+    assert live.state.tick == 1u64
+
+    let (o_vac, sid_vac): (EioInteractOutcome, Option<u8>) = EioLiveState.interact_block(
+        mut live, 9u64, 0i32, 3.5f64, 65.0f64, 5.0f64,
+        0i32, 3i32, 64i32, 3i32, 0u64, 0u64, FACE_UP, false,
+    )
+    assert o_vac.open_screen && sid_vac == .Some(EIO_SCREEN_VACUUM_CHEST)
+    assert EioLiveState.check_player_reach(mut live, 9u64, 0i32, 3.5f64, 65.0f64, 5.0f64) == .Ok
+
+    // Sync VacuumChest range to 3 via C2S (clamped out-of-range 99 -> 6).
+    let .Ok(vdef) = try { VacuumChestSync.new()? } else { assert false; return }
+    let (chg1, _): (bool, bool) = eio_live_apply_sync_c2s(
+        mut live.host, mut live.state, 9u64, 0i32, 3.5f64, 65.0f64, 5.0f64,
+        net.SyncAction { field_id: vdef.range.id, screen_rev: 0u32, value: .I64(3i64) },
+    )
+    assert chg1 && live.host.vacuum_chest.range == 3u8
+    let .Some(vidx) = eio_machine_index_at(live.state, 0i32, 3i32, 64i32, 3i32) else { assert false; return }
+    assert live.state.world.machines.range[vidx] == 3u8
+    let (chg_far, _): (bool, bool) = eio_live_apply_sync_c2s(
+        mut live.host, mut live.state, 9u64, 0i32, 50.0f64, 65.0f64, 5.0f64,
+        net.SyncAction { field_id: vdef.range.id, screen_rev: 0u32, value: .I64(1i64) },
+    )
+    assert !chg_far && live.host.vacuum_chest.range == 3u8
+
+    // Evict player 9 on leave.
+    assert EioLiveState.evict_player(mut live, 9u64)
+    assert eio_live_active_screen_id(live.host) is .None
+
+    // Save and reload via `marrow.Save`.
+    provide { marrow.SimHostV2(s) } {
+        assert EioLiveState.save_world_state(mut live)
+        assert !live.dirty
+        let reloaded: EioLiveState = EioLiveState.new()
+        assert EioLiveState.load_world_state(mut reloaded)
+        assert reloaded.state.tick == 1u64
+        assert eio_machine_index_at(reloaded.state, 0i32, 3i32, 64i32, 3i32) is .Some(_)
+    }
+}
+
+test "elh_canonical_key_component_intern_and_impulse_hopper_spatial" {
+    let .Some(iron_bits) = eio_item_key_canonical("minecraft", "iron_ingot", 0u32) else { assert false; return }
+    assert iron_bits == eio_canonical_item_key("minecraft", "iron_ingot").bits
+    let .Some(water_bits) = eio_fluid_key_canonical("minecraft", "water", 0u32) else { assert false; return }
+    assert water_bits == eio_canonical_fluid_key("minecraft", "water").bits
+    assert eio_conduit_item_key(COND_ENERGY, COND_TIER_ENDER) == eio_canonical_item_key(EIO_MOD_ID, "ender_energy_conduit").bits
+
+    // ComponentInternTable deduplicates canonical MCP1 patches (paint block).
+    let tbl: component.ComponentInternTable = component.ComponentInternTable.new()
+    let .Some(p1) = encode_paint_block_mcp1("minecraft:oak_planks") else { assert false; return }
+    let .Some(m1) = eio_intern_mcp1_patch(mut tbl, p1.view_of()) else { assert false; return }
+    let .Some(m2) = eio_intern_mcp1_patch(mut tbl, p1.view_of()) else { assert false; return }
+    assert m1 != 0u32 && m1 == m2
+    assert eio_lookup_mcp1_patch(tbl, m1) is .Some(_)
+
+    // ImpulseHopper spatial persistence across `eio_sync_spatial` + break drop & index shift.
+    let st: EnderIoModState = eio_live_state_new()
+    let host: EioLiveScreenHost = EioLiveScreenHost.new()
+    let .Some(h0) = eio_place_impulse_hopper_at(mut st, 0i32, 1i32, 64i32, 1i32) else { assert false; return }
+    let .Some(h1) = eio_place_impulse_hopper_at(mut st, 0i32, 2i32, 64i32, 1i32) else { assert false; return }
+    assert h0 == 0u64 && h1 == 1u64
+    let _: i64 = ImpulseHopper.insert_input(mut st.obelisks.hoppers[h0], 0u64, resource.key_from_bits(iron_bits), 7i64, false)
+    st.obelisks.hoppers[h1].energy = 4_200i64
+    eio_sync_spatial(mut st)
+
+    // Breaking hopper 0 returns block + 7 iron ingots and shifts hopper 1's spatial sub-index to 0.
+    let (d0, _): (Vec<(u64, i32)>, u32) = eio_live_break_block(mut host, mut st, 0i32, 1i32, 64i32, 1i32)
+    assert elh_test_drop_count(d0.view_of(), eio_item_key(ID_BLOCK_IMPULSE_HOPPER).bits) == 1i64
+    assert elh_test_drop_count(d0.view_of(), iron_bits) == 7i64
+    assert st.obelisks.hoppers.len() == 1u64
+
+    let (_, s1): (EioInteractOutcome, Option<u8>) = eio_live_interact_block(
+        mut host, mut st, 1u64, 0i32, 2.5f64, 65.0f64, 3.0f64,
+        0i32, 2i32, 64i32, 1i32, 0u64, 0u64, FACE_UP, false,
+    )
+    assert s1 == .Some(EIO_SCREEN_IMPULSE_HOPPER)
+    assert host.impulse_hopper.energy == 4_200i64
+}

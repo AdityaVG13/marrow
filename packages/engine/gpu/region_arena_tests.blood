@@ -733,3 +733,99 @@ test "MockGlDispatch: dirty-slice upsert, zero per-frame UBO DMA on camera motio
     assert gl_api.mock_gl_is_clean(s)
     gl_api.mock_gl_close(move s)
 }
+
+priv fn ra_t_set_next_handle(
+    s: view std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>>,
+    next_id: u32,
+) {
+    std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut st: gl_api.MockGlState| {
+        st.next_handle = next_id
+    })
+}
+
+test "ensure_region_gpu builds 16 B TerrainVertex VAO via create_terrain_region_vao and rolls back cleanly" {
+    let s = gl_api.mock_gl_new()
+    provide { gl_api.MockGlDispatch(s) } {
+        let arena: TerrainRegionArena = TerrainRegionArena.new(64u32, 96u32)
+        let ridx: u32 = match arena.acquire_region(0i32, 0i32, 0i32) {
+            .Some(v) => v,
+            .None => {
+                assert false
+                0u32
+            },
+        }
+
+        // 1. VBO allocation failure (1st alloc): zero leaked handles.
+        ra_t_set_next_handle(s, 1u32)
+        gl_api.mock_gl_fail_next_alloc(s)
+        assert !arena.ensure_region_gpu(ridx)
+        assert arena.regions[0u64].vbo == 0u32
+            && arena.regions[0u64].ebo == 0u32
+            && arena.regions[0u64].origin_ubo == 0u32
+            && arena.regions[0u64].vao == 0u32
+        assert gl_api.mock_gl_is_clean(s)
+
+        // 2. EBO allocation failure (2nd alloc): VBO is rolled back.
+        ra_t_set_next_handle(s, std.u32.MAX)
+        assert !arena.ensure_region_gpu(ridx)
+        assert arena.regions[0u64].vbo == 0u32 && arena.regions[0u64].vao == 0u32
+        assert gl_api.mock_gl_is_clean(s)
+
+        // 3. UBO allocation failure (3rd alloc): VBO and EBO are rolled back.
+        ra_t_set_next_handle(s, std.u32.MAX - 1u32)
+        assert !arena.ensure_region_gpu(ridx)
+        assert arena.regions[0u64].vbo == 0u32
+            && arena.regions[0u64].ebo == 0u32
+            && arena.regions[0u64].vao == 0u32
+        assert gl_api.mock_gl_is_clean(s)
+
+        // 4. VAO allocation failure (4th alloc): VBO, EBO, and UBO are all rolled back.
+        ra_t_clear_log(s)
+        ra_t_set_next_handle(s, std.u32.MAX - 2u32)
+        assert !arena.ensure_region_gpu(ridx)
+        assert arena.regions[0u64].vbo == 0u32
+            && arena.regions[0u64].ebo == 0u32
+            && arena.regions[0u64].origin_ubo == 0u32
+            && arena.regions[0u64].vao == 0u32
+        assert ra_t_count_tag(s, .CreateTerrainRegionVao) == 1u64
+        assert ra_t_count_tag(s, .CreateVao) == 0u64
+        assert ra_t_count_tag(s, .DeleteBuffer) == 3u64
+        assert gl_api.mock_gl_is_clean(s)
+
+        // 5. Success path creates the exact 16 B TerrainVertex VAO bound to (vbo, ebo).
+        ra_t_clear_log(s)
+        ra_t_set_next_handle(s, 10u32)
+        assert arena.ensure_region_gpu(ridx)
+        let reg_vbo: u32 = arena.regions[0u64].vbo
+        let reg_ebo: u32 = arena.regions[0u64].ebo
+        let reg_ubo: u32 = arena.regions[0u64].origin_ubo
+        let reg_vao: u32 = arena.regions[0u64].vao
+        assert reg_vbo != 0u32 && reg_ebo != 0u32 && reg_ubo != 0u32 && reg_vao != 0u32
+        assert ra_t_count_tag(s, .CreateTerrainRegionVao) == 1u64
+        assert ra_t_count_tag(s, .CreateVao) == 0u64
+        assert gl_api.mock_gl_live_count(s) == 4u64
+        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut st: gl_api.MockGlState| {
+            assert st.terrain_region_vaos.len() == 1u64
+            let rec: gl_api.MockTerrainVaoRecord = st.terrain_region_vaos[0u64]
+            assert rec.vao == reg_vao
+            assert rec.vbo == reg_vbo
+            assert rec.ebo == reg_ebo
+        })
+
+        // Second ensure_region_gpu is a no-op and does not allocate again.
+        ra_t_clear_log(s)
+        assert arena.ensure_region_gpu(ridx)
+        assert ra_t_count_tag(s, .CreateTerrainRegionVao) == 0u64
+        assert ra_t_count_tag(s, .CreateBuffer) == 0u64
+
+        // Double destroy leaves zero live handles and zero double deletes.
+        arena.destroy_region_gpu(ridx)
+        assert gl_api.mock_gl_is_clean(s)
+        ra_t_clear_log(s)
+        arena.destroy_region_gpu(ridx)
+        assert ra_t_count_tag(s, .DeleteVao) == 0u64
+        assert ra_t_count_tag(s, .DeleteBuffer) == 0u64
+    }
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}

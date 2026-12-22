@@ -1858,3 +1858,116 @@ test "est_bundle_render_and_travel_anchor_edges_and_budget" {
     let score: u64 = est_zero_alloc_render_and_travel(mut out.view_of_mut(), st.conduits, anchors)
     assert score > 1u64
 }
+
+test "est_all_26_screens_rapid_open_render_reach_evict_stress" {
+    let live: EioLiveState = EioLiveState.new()
+    let dim: i32 = 0i32
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+
+    // Place all 25 screen-bearing blocks in a compact grid.
+    let blocks: [str; 25] = [
+        "enderio:alloy_smelter",
+        "enderio:conduit",
+        "enderio:sag_mill",
+        "enderio:basic_capacitor_bank",
+        "enderio:xp_obelisk",
+        "enderio:dimensional_transceiver",
+        "enderio:travel_anchor",
+        "enderio:stirling_generator",
+        "enderio:slice_n_splice",
+        "enderio:soul_binder",
+        "enderio:enchanter",
+        "enderio:powered_spawner",
+        "enderio:fluid_tank",
+        "enderio:pressurized_fluid_tank",
+        "enderio:vacuum_chest",
+        "enderio:xp_vacuum",
+        "enderio:wired_charger",
+        "enderio:crafter",
+        "enderio:painting_machine",
+        "enderio:impulse_hopper",
+        "enderio:attractor_obelisk",
+        "enderio:aversion_obelisk",
+        "enderio:inhibitor_obelisk",
+        "enderio:relocator_obelisk",
+        "enderio:weather_obelisk",
+    ]
+    let i: u64 = 0u64
+    while i < 25u64 {
+        let bx: i32 = i.to_i32() * 3i32
+        if i == EIO_SCREEN_CONDUIT.to_u64() {
+            let co: EioInteractOutcome = eio_place_conduit_at(mut live.state, dim, bx, 64i32, 0i32, content.id_hash_full("enderio:energy_conduit"))
+            assert co.handled
+        } else {
+            assert EioLiveState.place_block(mut live, dim, bx, 64i32, 0i32, content.id_hash_full(blocks[i]))
+        }
+        i += 1u64
+    }
+
+    // Cycle all 26 screens across light and dark themes and both viewport sizes.
+    let themes: [bool; 2] = [false, true]
+    let ti: u64 = 0u64
+    while ti < 2u64 {
+        live.state.dark = themes[ti]
+        let vw: i32 = if ti == 0u64 { EST_VIEW_W_SM } else { EST_VIEW_W_LG }
+        let vh: i32 = if ti == 0u64 { EST_VIEW_H_SM } else { EST_VIEW_H_LG }
+        let sid: u8 = 0u8
+        while sid < EIO_TOTAL_SCREEN_COUNT {
+            let bx: i32 = if sid == EIO_SCREEN_CONDUIT_FILTER { 3i32 } else { sid.to_i32() * 3i32 }
+            let ok: bool = if sid == EIO_SCREEN_CONDUIT_FILTER {
+                eio_live_open_conduit_filter(mut live.host, mut live.state, 1u64, .BigItem, dim, bx, 64i32, 0i32, .Some(EIO_SCREEN_CONDUIT))
+            } else {
+                eio_live_open_screen(mut live.host, mut live.state, 1u64, sid, dim, bx, 64i32, 0i32)
+            }
+            assert ok
+            let bw: net.BitWriter = net.BitWriter.new()
+            assert eio_live_sync_s2c(mut live.host, live.state, true, mut bw) > 0u32
+            let ctx: ui.UiContext = ui.UiContext.new()
+            ui.begin_frame(mut ctx, vw, vh, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+            provide { marrow.SimHostV2(s) } {
+                assert EioLiveState.render_hud(mut live, mut ctx, vw, vh)
+            }
+            if sid < EIO_SCREEN_COUNT {
+                ui.assemble_layers(mut ctx)
+                est_assert_crisp_instances(ctx)
+            } else {
+                let n_surf: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(s, |mut st: marrow.SimState| -> u64 {
+                    let k: u64 = 0u64
+                    while k < st.surfaces.len() {
+                        let (_, r, style): (marrow.UiLayer, marrow.Rect, marrow.SurfaceStyle) = st.surfaces[k]
+                        assert style.radius_px == 0u8
+                        assert est_is_whole_px(r.x) && est_is_whole_px(r.y)
+                        assert est_is_whole_px(r.w) && est_is_whole_px(r.h)
+                        k += 1u64
+                    }
+                    let cnt: u64 = st.surfaces.len()
+                    st.surfaces.clear()
+                    st.tree.clear()
+                    cnt
+                })
+                assert n_surf > 0u64
+            }
+            sid += 1u8
+        }
+        ti += 1u64
+    }
+
+    // 8 concurrent watchers on block 0 (Alloy Smelter) + 4 on block 19 (Impulse Hopper); break both.
+    let p: u64 = 10u64
+    while p < 18u64 {
+        assert eio_live_open_screen(mut live.host, mut live.state, p, EIO_SCREEN_ALLOY_SMELTER, dim, 0i32, 64i32, 0i32)
+        p += 1u64
+    }
+    p = 20u64
+    while p < 24u64 {
+        assert eio_live_open_screen(mut live.host, mut live.state, p, EIO_SCREEN_IMPULSE_HOPPER, dim, 57i32, 64i32, 0i32)
+        p += 1u64
+    }
+    let (_, ev_a): (Vec<(u64, i32)>, u32) = EioLiveState.break_block(mut live, dim, 0i32, 64i32, 0i32)
+    assert ev_a == 8u32
+    let (_, ev_h): (Vec<(u64, i32)>, u32) = EioLiveState.break_block(mut live, dim, 57i32, 64i32, 0i32)
+    assert ev_h == 4u32
+    assert EioLiveState.evict_player(mut live, 1u64)
+    assert net.ScreenSessionTable.is_empty(live.host.base.sessions)
+}

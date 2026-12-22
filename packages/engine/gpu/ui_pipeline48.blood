@@ -1,0 +1,398 @@
+namespace gpu
+
+// Instanced 48-byte UI quad pipeline (`UiInstance48`, `VSH_UI_48` / `FSH_UI_48`)
+// routed purely through `gl_api.GlDispatch` (`caps: []`, zero `sys.SysC`).
+//
+// Design notes:
+// - Accepts `vsh` and `fsh` as raw `[u8]` shader bytes so `gpu` (Tier 3) never
+//   adds a peer/upward dependency on `ui` (also Tier 3).
+// - Creates the streaming `GL_ARRAY_BUFFER` and configures the 7-attribute
+//   divisor-1 VAO via `GlDispatch.create_ui_vao_48(inst_vbo)`.
+// - Caches `uViewport`, `uFontArray`, `uKit`, and `uItemArray` locations once at
+//   link time via `GlDispatch.query_uniform_loc` and binds sampler units `0`,
+//   `1`, and `2` once via `GlDispatch.uniform_1iv` (zero per-frame name lookups).
+// - Each `48 B` instance carries inline `aClip` scissor bounds (bytes `40..48`)
+//   and `tex_layer` (byte `30`), eliminating the 32-slot `uClips` uniform cap.
+// - Submits `4` vertices per quad as `GL_TRIANGLE_STRIP` via a single 16-byte
+//   `DrawArraysIndirectCommand` (`[4, count, 0, 0]`) passed to
+//   `GlDispatch.multi_draw_arrays_fallback`, matching `VSH_UI_48`'s
+//   `vec2(gl_VertexID & 1, (gl_VertexID >> 1) & 1)` corner generation and
+//   `msys_gl_draw_ui_instanced` (GL 3.3 Core and macOS GL 4.1 Core safe).
+// - Note on `GL_TEXTURE_2D_ARRAY`: `gl_api.GlDispatch` currently exposes
+//   `bind_tex2d` (`GL_TEXTURE_2D`) but not `bind_tex2d_array` (even though C11
+//   `msys_gl_bind_tex2d_array_unit` exists in `sys`). Binding an array texture
+//   to `GL_TEXTURE_2D` raises `GL_INVALID_OPERATION` on OpenGL Core, so
+//   `upload_and_draw_48` only binds `kit_tex` on unit `1` and preserves units
+//   `0` and `2` across `save_state`/`restore_state` for callers that pre-bind
+//   `uFontArray` and `uItemArray` as `GL_TEXTURE_2D_ARRAY`.
+
+/// Byte stride of one packed `UiInstance48` record matching `GlDispatch.create_ui_vao_48`.
+pub const UI48_INSTANCE_BYTES: u64 = 48u64
+
+/// Vertex count per instanced quad drawn as `GL_TRIANGLE_STRIP` (`gl_VertexID` `0..3`).
+pub const UI48_VERTS_PER_QUAD: u32 = 4u32
+
+/// Default initial instance capacity of `UiPipeline48` (`1024` quads = `49,152 B`).
+pub const UI48_DEFAULT_CAPACITY: u32 = 1024u32
+
+/// Hard upper bound on instances per draw (`1,048,576` quads = `50,331,648 B`).
+pub const UI48_MAX_INSTANCES: u32 = 1_048_576u32
+
+/// Texture unit assigned to `sampler2DArray uFontArray` at link time (matches `ui` unit `0`).
+pub const UI48_FONT_ARRAY_UNIT: u32 = 0u32
+
+/// Texture unit assigned to `sampler2D uKit` at link time (matches `ui` unit `1`).
+pub const UI48_KIT_UNIT: u32 = 1u32
+
+/// Texture unit assigned to `sampler2DArray uItemArray` at link time (matches `ui` unit `2`).
+pub const UI48_ITEM_ARRAY_UNIT: u32 = 2u32
+
+/// Sentinel uniform location for inactive, absent, or unqueried shader uniforms.
+pub const UI48_UNIFORM_ABSENT: i32 = -1i32
+
+/// Byte size of one packed OpenGL `DrawArraysIndirectCommand` (`4 * u32`).
+pub const UI48_DRAW_CMD_BYTES: u64 = 16u64
+
+/// Instanced OpenGL 3.3 Core pipeline for 48-byte `UiInstance48` records.
+pub struct UiPipeline48 {
+    /// True when `prog`, `inst_vbo`, and `vao` are live and ready to draw.
+    pub ready: bool,
+    /// Linked OpenGL shader program handle (`0` when uninitialized or destroyed).
+    pub prog: u32,
+    /// Streaming `GL_ARRAY_BUFFER` holding packed `48 B` `UiInstance48` records (`0` when uninitialized).
+    pub inst_vbo: u32,
+    /// Vertex array object created by `GlDispatch.create_ui_vao_48(inst_vbo)` (`0` when uninitialized).
+    pub vao: u32,
+    /// Allocated capacity of `inst_vbo` in `48 B` instance records (`0` when uninitialized).
+    pub instance_capacity: u32,
+    /// Cached link-time uniform location of `uViewport` (`-1` when absent or inactive).
+    pub loc_viewport: i32,
+    /// Cached link-time uniform location of `uFontArray` (`-1` when absent or inactive).
+    pub loc_font_array: i32,
+    /// Cached link-time uniform location of `uKit` (`-1` when absent or inactive).
+    pub loc_kit: i32,
+    /// Cached link-time uniform location of `uItemArray` (`-1` when absent or inactive).
+    pub loc_item_array: i32,
+    /// Cumulative successful instanced draws submitted (saturating).
+    pub draws: u64,
+    /// Cumulative `48 B` instances submitted across successful draws (saturating).
+    pub instances_drawn: u64,
+    /// Cumulative `inst_vbo` + `vao` growth reallocations (saturating).
+    pub resizes: u64,
+    /// Most recent shader compile, link, or allocation error message (empty on success).
+    pub last_error: str,
+}
+
+/// Returns a zeroed, non-ready `UiPipeline48` without touching OpenGL.
+pub fn UiPipeline48.new() -> UiPipeline48 {
+    UiPipeline48 {
+        ready: false,
+        prog: 0u32,
+        inst_vbo: 0u32,
+        vao: 0u32,
+        instance_capacity: 0u32,
+        loc_viewport: UI48_UNIFORM_ABSENT,
+        loc_font_array: UI48_UNIFORM_ABSENT,
+        loc_kit: UI48_UNIFORM_ABSENT,
+        loc_item_array: UI48_UNIFORM_ABSENT,
+        draws: 0u64,
+        instances_drawn: 0u64,
+        resizes: 0u64,
+        last_error: "",
+    }
+}
+
+/// Computes the grown instance buffer capacity (doubling without overflow, clamped to
+/// `UI48_MAX_INSTANCES`) that fits `min_required` `48 B` instances.
+///
+/// Returns `0` when `min_required == 0` or `min_required > UI48_MAX_INSTANCES`.
+pub fn ui48_next_capacity(current: u32, min_required: u32) -> u32 {
+    if min_required == 0u32 || min_required > UI48_MAX_INSTANCES {
+        return 0u32
+    }
+    let cap: u32 = if current == 0u32 { UI48_DEFAULT_CAPACITY } else { current }
+    if cap >= UI48_MAX_INSTANCES {
+        return UI48_MAX_INSTANCES
+    }
+    while cap < min_required {
+        if cap >= UI48_MAX_INSTANCES / 2u32 {
+            return UI48_MAX_INSTANCES
+        }
+        cap = cap * 2u32
+    }
+    cap
+}
+
+/// Sanitizes `(viewport_w, viewport_h, gui_scale)` into the `vec4` `uViewport` payload
+/// `[vw, vh, gs, 0.0]`, replacing any non-finite or non-positive component with `1.0`.
+pub fn ui48_sanitize_viewport(viewport_w: f32, viewport_h: f32, gui_scale: f32) -> [f32; 4] {
+    let vw: f32 = if std.f32.is_finite(viewport_w) && viewport_w > 0.0f32 { viewport_w } else { 1.0f32 }
+    let vh: f32 = if std.f32.is_finite(viewport_h) && viewport_h > 0.0f32 { viewport_h } else { 1.0f32 }
+    let gs: f32 = if std.f32.is_finite(gui_scale) && gui_scale > 0.0f32 { gui_scale } else { 1.0f32 }
+    [vw, vh, gs, 0.0f32]
+}
+
+/// Packs one little-endian 16-byte `DrawArraysIndirectCommand`
+/// `(count = 4, instanceCount = instance_count, first = 0, baseInstance = 0)` into `out`.
+///
+/// Returns `false` if `out.len() < 16`, `instance_count == 0`, or
+/// `instance_count > UI48_MAX_INSTANCES`.
+pub fn ui48_pack_draw_cmd(instance_count: u32, mut out: [u8]) -> bool {
+    if out.len() < UI48_DRAW_CMD_BYTES
+        || instance_count == 0u32
+        || instance_count > UI48_MAX_INSTANCES
+    {
+        return false
+    }
+    wire.put_u32_le(mut out, 0u64, UI48_VERTS_PER_QUAD)
+    wire.put_u32_le(mut out, 4u64, instance_count)
+    wire.put_u32_le(mut out, 8u64, 0u32)
+    wire.put_u32_le(mut out, 12u64, 0u32)
+    true
+}
+
+/// Compiles `vsh` and `fsh`, allocates the default-capacity streaming `48 B` instance VBO
+/// and `GlDispatch.create_ui_vao_48` VAO, and caches all four uniform locations once at
+/// link time.
+///
+/// Returns a non-ready `UiPipeline48` with `last_error` set and zero leaked GL handles
+/// when OpenGL is unready, inputs are invalid, or any GL allocation fails.
+pub fn UiPipeline48.init(vsh: [u8], fsh: [u8]) -> UiPipeline48 needs { gl_api.GlDispatch } {
+    UiPipeline48.init_with_capacity(vsh, fsh, UI48_DEFAULT_CAPACITY)
+}
+
+/// Compiles `vsh` and `fsh`, allocates a streaming `48 B` instance VBO sized for
+/// `initial_capacity` quads (or `UI48_DEFAULT_CAPACITY` when `0`), creates the
+/// `GlDispatch.create_ui_vao_48` VAO, and caches `uViewport`, `uFontArray`, `uKit`, and
+/// `uItemArray` uniform locations once at link time via `GlDispatch.query_uniform_loc`.
+///
+/// Active sampler uniforms are assigned to units `0` (`uFontArray`), `1` (`uKit`), and
+/// `2` (`uItemArray`) once inside a balanced `save_state` / `restore_state` scope.
+/// Rolls back every partial GL allocation on failure.
+pub fn UiPipeline48.init_with_capacity(
+    vsh: [u8],
+    fsh: [u8],
+    initial_capacity: u32,
+) -> UiPipeline48 needs { gl_api.GlDispatch } {
+    let p: UiPipeline48 = UiPipeline48.new()
+    if !gl_api.GlDispatch.ready() {
+        p.last_error = "OpenGL context is not ready"
+        return p
+    }
+    let max_src: u64 = std.i32.MAX.to_u64()
+    if vsh.len() == 0u64 || fsh.len() == 0u64 || vsh.len() > max_src || fsh.len() > max_src {
+        p.last_error = "UI48 shader source is empty or exceeds GLsizei limit"
+        return p
+    }
+    let cap: u32 = if initial_capacity == 0u32 { UI48_DEFAULT_CAPACITY } else { initial_capacity }
+    if cap > UI48_MAX_INSTANCES {
+        p.last_error = "UI48 initial instance capacity exceeds UI48_MAX_INSTANCES"
+        return p
+    }
+
+    let err_buf: [u8; 2048] = [0u8; 2048]
+    let prog: u32 = gl_api.GlDispatch.compile_program(vsh, fsh, mut err_buf)
+    if prog == 0u32 {
+        let msg: str = cstr_to_str(err_buf)
+        p.last_error = if msg.is_empty() {
+            "UI48 shader compilation or link failed"
+        } else {
+            msg
+        }
+        return p
+    }
+
+    let vbo_bytes: u64 = cap.to_u64() * UI48_INSTANCE_BYTES
+    let vbo: u32 = gl_api.GlDispatch.create_buffer(vbo_bytes, gl_api.GL_STREAM_DRAW)
+    if vbo == 0u32 {
+        gl_api.GlDispatch.delete_program(prog)
+        p.last_error = "failed to allocate UI48 instance buffer"
+        return p
+    }
+
+    let vao: u32 = gl_api.GlDispatch.create_ui_vao_48(vbo)
+    if vao == 0u32 {
+        gl_api.GlDispatch.delete_buffer(vbo)
+        gl_api.GlDispatch.delete_program(prog)
+        p.last_error = "failed to create UI48 vertex array"
+        return p
+    }
+
+    let loc_viewport: i32 = gl_api.GlDispatch.query_uniform_loc(prog, "uViewport")
+    let loc_font_array: i32 = gl_api.GlDispatch.query_uniform_loc(prog, "uFontArray")
+    let loc_kit: i32 = gl_api.GlDispatch.query_uniform_loc(prog, "uKit")
+    let loc_item_array: i32 = gl_api.GlDispatch.query_uniform_loc(prog, "uItemArray")
+
+    if loc_font_array >= 0i32 || loc_kit >= 0i32 || loc_item_array >= 0i32 {
+        gl_api.GlDispatch.save_state()
+        gl_api.GlDispatch.use_program(prog)
+        if loc_font_array >= 0i32 {
+            let u_font: [i32; 1] = [UI48_FONT_ARRAY_UNIT.to_i32()]
+            gl_api.GlDispatch.uniform_1iv(loc_font_array, u_font)
+        }
+        if loc_kit >= 0i32 {
+            let u_kit: [i32; 1] = [UI48_KIT_UNIT.to_i32()]
+            gl_api.GlDispatch.uniform_1iv(loc_kit, u_kit)
+        }
+        if loc_item_array >= 0i32 {
+            let u_item: [i32; 1] = [UI48_ITEM_ARRAY_UNIT.to_i32()]
+            gl_api.GlDispatch.uniform_1iv(loc_item_array, u_item)
+        }
+        gl_api.GlDispatch.restore_state()
+    }
+
+    p.ready = true
+    p.prog = prog
+    p.inst_vbo = vbo
+    p.vao = vao
+    p.instance_capacity = cap
+    p.loc_viewport = loc_viewport
+    p.loc_font_array = loc_font_array
+    p.loc_kit = loc_kit
+    p.loc_item_array = loc_item_array
+    p
+}
+
+/// Ensures `p.inst_vbo` can hold at least `min_instances` packed `48 B` records.
+///
+/// When growth is needed, allocates a replacement VBO and `create_ui_vao_48` VAO before
+/// retiring the previous handles so any allocation failure leaves `p` intact with zero
+/// leaked handles. Performs zero GL calls and zero heap allocations when
+/// `min_instances <= p.instance_capacity`.
+pub fn UiPipeline48.ensure_capacity(
+    mut p: UiPipeline48,
+    min_instances: u32,
+) -> bool needs { gl_api.GlDispatch } {
+    if !p.ready || p.prog == 0u32 || p.inst_vbo == 0u32 || p.vao == 0u32 {
+        return false
+    }
+    if min_instances == 0u32 || min_instances <= p.instance_capacity {
+        return true
+    }
+    let next_cap: u32 = ui48_next_capacity(p.instance_capacity, min_instances)
+    if next_cap == 0u32 {
+        return false
+    }
+    let new_vbo: u32 = gl_api.GlDispatch.create_buffer(
+        next_cap.to_u64() * UI48_INSTANCE_BYTES,
+        gl_api.GL_STREAM_DRAW,
+    )
+    if new_vbo == 0u32 {
+        return false
+    }
+    let new_vao: u32 = gl_api.GlDispatch.create_ui_vao_48(new_vbo)
+    if new_vao == 0u32 {
+        gl_api.GlDispatch.delete_buffer(new_vbo)
+        return false
+    }
+    gl_api.GlDispatch.delete_vao(p.vao)
+    gl_api.GlDispatch.delete_buffer(p.inst_vbo)
+    p.vao = new_vao
+    p.inst_vbo = new_vbo
+    p.instance_capacity = next_cap
+    p.resizes = std.u64.saturating_add(p.resizes, 1u64)
+    true
+}
+
+/// Uploads `count` packed `48 B` `UiInstance48` records from `inst_bytes_48` and draws
+/// them as one instanced `GL_TRIANGLE_STRIP` (`4` vertices x `count` instances) inside a
+/// balanced `save_state` / `restore_state` firewall with Porter-Duff source-over alpha
+/// blending.
+///
+/// Uses cached link-time uniform locations (`uniform_4fv` for `uViewport`, zero
+/// per-frame string lookups) and performs zero heap allocations on the steady-state path.
+/// Returns `true` immediately with zero GL calls when `count == 0` and `p.ready` is `true`.
+/// Returns `false` with zero draw calls when `p` is not ready, `count > UI48_MAX_INSTANCES`,
+/// `inst_bytes_48.len() < count * 48`, or buffer growth fails.
+///
+/// Binds `kit_tex` as `GL_TEXTURE_2D` on unit `UI48_KIT_UNIT` (`1`). Because
+/// `gl_api.GlDispatch` does not yet expose `bind_tex2d_array`, callers sampling
+/// `uFontArray` (unit `0`) or `uItemArray` (unit `2`) must bind those `GL_TEXTURE_2D_ARRAY`
+/// handles beforehand; `save_state` / `restore_state` preserves array bindings on units
+/// `0` and `2`.
+pub fn UiPipeline48.upload_and_draw_48(
+    mut p: UiPipeline48,
+    inst_bytes_48: [u8],
+    count: u32,
+    viewport_w: f32,
+    viewport_h: f32,
+    gui_scale: f32,
+    kit_tex: u32,
+) -> bool needs { gl_api.GlDispatch } {
+    if !p.ready || p.prog == 0u32 || p.inst_vbo == 0u32 || p.vao == 0u32 {
+        return false
+    }
+    if count == 0u32 {
+        return true
+    }
+    if count > UI48_MAX_INSTANCES {
+        return false
+    }
+    let byte_len: u64 = count.to_u64() * UI48_INSTANCE_BYTES
+    if inst_bytes_48.len() < byte_len {
+        return false
+    }
+    if !UiPipeline48.ensure_capacity(mut p, count) {
+        return false
+    }
+
+    let cmd: [u8; 16] = [0u8; 16]
+    if !ui48_pack_draw_cmd(count, mut cmd) {
+        return false
+    }
+    let vp: [f32; 4] = ui48_sanitize_viewport(viewport_w, viewport_h, gui_scale)
+    let blend: (u32, u32, u32, u32) = hud_fbo_capture_blend()
+
+    gl_api.GlDispatch.save_state()
+    gl_api.GlDispatch.update_buffer(
+        p.inst_vbo,
+        gl_api.GL_ARRAY_BUFFER,
+        0u64,
+        inst_bytes_48[0u64..byte_len],
+    )
+    gl_api.GlDispatch.use_program(p.prog)
+    if p.loc_viewport >= 0i32 {
+        gl_api.GlDispatch.uniform_4fv(p.loc_viewport, vp)
+    }
+    gl_api.GlDispatch.bind_tex2d(UI48_KIT_UNIT, kit_tex)
+    gl_api.GlDispatch.set_blend(1i32, blend.0, blend.1, blend.2, blend.3)
+    let drawn: i32 = gl_api.GlDispatch.multi_draw_arrays_fallback(
+        p.vao,
+        gl_api.GL_TRIANGLE_STRIP,
+        cmd,
+        1i32,
+    )
+    gl_api.GlDispatch.restore_state()
+
+    if drawn != 1i32 {
+        return false
+    }
+    p.draws = std.u64.saturating_add(p.draws, 1u64)
+    p.instances_drawn = std.u64.saturating_add(p.instances_drawn, count.to_u64())
+    true
+}
+
+/// Releases the OpenGL VAO, instance VBO, and shader program owned by `p` and resets all
+/// cached handles and uniform locations. Safe and idempotent to call repeatedly or on an
+/// uninitialized `UiPipeline48`.
+pub fn UiPipeline48.destroy(mut p: UiPipeline48) needs { gl_api.GlDispatch } {
+    if p.vao != 0u32 {
+        gl_api.GlDispatch.delete_vao(p.vao)
+        p.vao = 0u32
+    }
+    if p.inst_vbo != 0u32 {
+        gl_api.GlDispatch.delete_buffer(p.inst_vbo)
+        p.inst_vbo = 0u32
+    }
+    if p.prog != 0u32 {
+        gl_api.GlDispatch.delete_program(p.prog)
+        p.prog = 0u32
+    }
+    p.instance_capacity = 0u32
+    p.loc_viewport = UI48_UNIFORM_ABSENT
+    p.loc_font_array = UI48_UNIFORM_ABSENT
+    p.loc_kit = UI48_UNIFORM_ABSENT
+    p.loc_item_array = UI48_UNIFORM_ABSENT
+    p.ready = false
+    p.last_error = ""
+}
