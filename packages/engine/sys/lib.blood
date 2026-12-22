@@ -38,6 +38,14 @@ pub shareable extern service SysC {
     /// Pops and restores the exact OpenGL state captured by `msys_gl_save_state`.
     fn msys_gl_restore_state() = "msys_gl_restore_state"
 
+    /// Updates OpenGL blending state through `MsysGlCache`. When `enabled != 0`,
+    /// enables `GL_BLEND` and applies `glBlendFuncSeparate(src_rgb, dst_rgb,
+    /// src_alpha, dst_alpha)` when the entry point is non-null. When
+    /// `enabled == 0`, disables `GL_BLEND` and leaves blend factors unchanged.
+    /// Call inside `msys_gl_save_state` / `msys_gl_restore_state` to avoid
+    /// leaking state into Minecraft.
+    fn msys_gl_set_blend(enabled: i32, src_rgb: u32, dst_rgb: u32, src_alpha: u32, dst_alpha: u32) = "msys_gl_set_blend"
+
     /// Writes `"<vendor> | <renderer> | <version>"` into `out` (truncated to
     /// capacity) and returns the full byte length needed, or `-1` if GL is not
     /// initialized. Pass an empty slice to probe the required length.
@@ -123,6 +131,22 @@ pub shareable extern service SysC {
     /// Deletes a framebuffer object (no-op if `0` or GL is not initialized).
     fn msys_gl_delete_fbo(fbo: u32) = "msys_gl_delete_fbo"
 
+    /// Allocates a `GL_DEPTH24_STENCIL8` (`0x88F0`) renderbuffer of size
+    /// `(w, h)`, preserving `GL_RENDERBUFFER_BINDING`. Returns `0` when GL is
+    /// not initialized, dimensions are non-positive, required renderbuffer
+    /// entry points are missing, or allocation reports a GL error.
+    fn msys_gl_create_depth_rbo(w: i32, h: i32) -> u32 = "msys_gl_create_depth_rbo"
+
+    /// Deletes a renderbuffer object (no-op if `0` or GL is not initialized).
+    fn msys_gl_delete_rbo(rbo: u32) = "msys_gl_delete_rbo"
+
+    /// Attaches renderbuffer `rbo` (such as one from `msys_gl_create_depth_rbo`)
+    /// to `GL_DEPTH_STENCIL_ATTACHMENT` (`0x821A`) on `fbo`, preserving
+    /// `GL_DRAW_FRAMEBUFFER_BINDING`. Returns `1` when attachment succeeds and
+    /// `glCheckFramebufferStatus` returns `GL_FRAMEBUFFER_COMPLETE`, or `0`
+    /// otherwise (detaching `rbo` if the framebuffer becomes incomplete).
+    fn msys_gl_attach_fbo_depth_stencil_rbo(fbo: u32, rbo: u32) -> i32 = "msys_gl_attach_fbo_depth_stencil_rbo"
+
     /// Binds `fbo` and sets the viewport to `(0, 0, w, h)` when `w > 0 && h > 0`.
     fn msys_gl_bind_fbo(fbo: u32, w: i32, h: i32) = "msys_gl_bind_fbo"
 
@@ -141,8 +165,17 @@ pub shareable extern service SysC {
     fn msys_gl_delete_vao(vao: u32) = "msys_gl_delete_vao"
 
     /// Draws a 3-vertex fullscreen triangle using `vao` (or an internal empty
-    /// VAO when `vao == 0` so Core profile contexts stay valid).
+    /// VAO when `vao == 0` so Core profile contexts stay valid). Leaves the
+    /// active blend state untouched, so callers may invoke `msys_gl_set_blend`
+    /// beforehand.
     fn msys_gl_draw_fullscreen(vao: u32) = "msys_gl_draw_fullscreen"
+
+    /// Enables `GL_BLEND` with `(src_rgb, dst_rgb, src_alpha, dst_alpha)` via
+    /// `msys_gl_set_blend` and draws a 3-vertex fullscreen triangle using `vao`
+    /// (or an internal empty VAO when `vao == 0`). Call inside
+    /// `msys_gl_save_state` / `msys_gl_restore_state` to restore blending
+    /// afterwards.
+    fn msys_gl_draw_fullscreen_blended(vao: u32, src_rgb: u32, dst_rgb: u32, src_alpha: u32, dst_alpha: u32) = "msys_gl_draw_fullscreen_blended"
 
     /// Creates an instanced UI VAO bound to `vbo` for 40-byte `UiInstance`
     /// records (all divisor 1): loc 0 `vec4` `(x,y,w,h)` @0, loc 1 normalized
@@ -258,6 +291,12 @@ pub shareable extern service SysC {
     /// Clears the bound framebuffer's color buffer to `(r, g, b, a)` while
     /// preserving the caller's `GL_COLOR_CLEAR_VALUE`.
     fn msys_gl_clear_color(r: f32, g: f32, b: f32, a: f32) = "msys_gl_clear_color"
+
+    /// Clears the bound framebuffer's depth buffer (`GL_DEPTH_BUFFER_BIT`) to
+    /// `depth`. Temporarily enables `glDepthMask(GL_TRUE)` if depth writes are
+    /// masked off, then restores both `GL_DEPTH_CLEAR_VALUE` and the previous
+    /// `GL_DEPTH_WRITEMASK`.
+    fn msys_gl_clear_depth(depth: f32) = "msys_gl_clear_depth"
 
     /// Begins a double-buffered `GL_TIME_ELAPSED` GPU timer query.
     fn msys_gl_timer_begin() = "msys_gl_timer_begin"
@@ -630,6 +669,7 @@ test "jni ext callback registration repeated" {
         SysC.msys_jni_register_ext(0u64, 0u64, 0u64)
         SysC.msys_register_jni_cbs(0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
         SysC.msys_jni_register_ext(0u64, 0u64, 0u64)
+        assert SysC.msys_jni_mmap_clot(0u64, 0u64, 0i32, 0u64) == -1i32
     }
 }
 
@@ -1016,5 +1056,43 @@ test "gl cache controls safe without context" {
         SysC.msys_gl_cache_set_enabled(1i32)
         SysC.msys_gl_cache_invalidate()
         SysC.msys_gl_cache_reset_stats()
+    }
+}
+
+test "gl blend depth clear and rbo helpers safe without context" {
+    provide { SysC } {
+        SysC.msys_gl_cache_set_enabled(1i32)
+        SysC.msys_gl_cache_invalidate()
+        SysC.msys_gl_cache_reset_stats()
+
+        // Blend setter and blended fullscreen draw must no-op without a context.
+        SysC.msys_gl_set_blend(1i32, 0x0302u32, 0x0303u32, 1u32, 0x0303u32)
+        SysC.msys_gl_set_blend(0i32, 0u32, 0u32, 0u32, 0u32)
+        SysC.msys_gl_draw_fullscreen_blended(0u32, 1u32, 0x0303u32, 1u32, 0x0303u32)
+        SysC.msys_gl_draw_fullscreen_blended(7u32, 1u32, 0x0303u32, 1u32, 0x0303u32)
+
+        // Depth clear must no-op safely without a context across boundary values.
+        SysC.msys_gl_clear_depth(1.0f32)
+        SysC.msys_gl_clear_depth(0.0f32)
+        SysC.msys_gl_clear_depth(0.5f32)
+
+        // Depth-stencil RBO helpers must reject invalid sizes/handles and return 0.
+        assert SysC.msys_gl_create_depth_rbo(0i32, 0i32) == 0u32
+        assert SysC.msys_gl_create_depth_rbo(-1i32, 16i32) == 0u32
+        assert SysC.msys_gl_create_depth_rbo(16i32, -2147483648i32) == 0u32
+        assert SysC.msys_gl_create_depth_rbo(1920i32, 1080i32) == 0u32
+        assert SysC.msys_gl_create_depth_rbo(2147483647i32, 1i32) == 0u32
+        SysC.msys_gl_delete_rbo(0u32)
+        SysC.msys_gl_delete_rbo(42u32)
+        SysC.msys_gl_delete_rbo(0xFFFFFFFFu32)
+        assert SysC.msys_gl_attach_fbo_depth_stencil_rbo(0u32, 0u32) == 0i32
+        assert SysC.msys_gl_attach_fbo_depth_stencil_rbo(1u32, 0u32) == 0i32
+        assert SysC.msys_gl_attach_fbo_depth_stencil_rbo(0u32, 2u32) == 0i32
+        assert SysC.msys_gl_attach_fbo_depth_stencil_rbo(1u32, 2u32) == 0i32
+        assert SysC.msys_gl_attach_fbo_depth_stencil_rbo(0xFFFFFFFFu32, 0xFFFFFFFFu32) == 0i32
+
+        // No cache counters may move while GL is uninitialized.
+        assert SysC.msys_gl_cache_calls_saved() == 0u64
+        assert SysC.msys_gl_cache_calls_issued() == 0u64
     }
 }
