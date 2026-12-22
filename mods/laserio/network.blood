@@ -228,6 +228,7 @@ pub struct LaserWorld {
     /// Total times an `Extract` or `Stock` actually scanned a source `Inventory` (excludes O(1) skips).
     pub inv_scan_count: u64,
     priv pending_refunds: Vec<LivePendingRefund>,
+    priv pending_refunds_dirty: bool,
 }
 
 priv fn pop_u32_or(mut v: Vec<u32>, fallback: u32) -> u32 {
@@ -289,7 +290,14 @@ pub fn LaserWorld.new(initial_nodes: u64) -> LaserWorld {
         tick_count: 0u64,
         inv_scan_count: 0u64,
         pending_refunds: Vec.new<LivePendingRefund>(),
+        pending_refunds_dirty: false,
     }
+}
+
+priv fn take_pending_refunds_dirty(mut w: LaserWorld) -> bool {
+    let was: bool = w.pending_refunds_dirty
+    w.pending_refunds_dirty = false
+    was
 }
 
 priv fn push_s2c_dirty(mut dirty: Vec<u32>, node: u32) {
@@ -3588,7 +3596,7 @@ priv struct LivePendingRefund {
     pub amount: i64,
 }
 
-priv fn live_queue_pending_refund(
+priv fn live_queue_pending_refund_checked(
     mut refunds: Vec<LivePendingRefund>,
     dim: i32,
     x: i32,
@@ -3597,11 +3605,12 @@ priv fn live_queue_pending_refund(
     side: u8,
     key: resource.ResourceKey,
     amount: i64,
-) {
+) -> bool {
     let rem: i64 = amount
     if rem <= 0i64 || resource.key_is_empty(key) {
-        return
+        return false
     }
+    let changed: bool = false
     let i: u64 = 0u64
     while i < refunds.len() && rem > 0i64 {
         let e: LivePendingRefund = refunds[i]
@@ -3611,6 +3620,9 @@ priv fn live_queue_pending_refund(
                 let add: i64 = if rem < room { rem } else { room }
                 refunds[i].amount = e.amount + add
                 rem -= add
+                if add > 0i64 {
+                    changed = true
+                }
             }
         }
         i += 1u64
@@ -3625,11 +3637,27 @@ priv fn live_queue_pending_refund(
             key: key,
             amount: rem,
         })
+        changed = true
     }
+    changed
+}
+
+priv fn live_queue_pending_refund(
+    mut refunds: Vec<LivePendingRefund>,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    side: u8,
+    key: resource.ResourceKey,
+    amount: i64,
+) {
+    let _: bool = live_queue_pending_refund_checked(mut refunds, dim, x, y, z, side, key, amount)
 }
 
 priv fn live_refund_or_queue(
     mut refunds: Vec<LivePendingRefund>,
+    mut queued: bool,
     dim: i32,
     x: i32,
     y: i32,
@@ -3645,7 +3673,9 @@ priv fn live_refund_or_queue(
     let returned: i64 = live_pos_moved(ret.moved, amount)
     let left: i64 = amount - returned
     if left > 0i64 {
-        live_queue_pending_refund(mut refunds, dim, x, y, z, side, key, left)
+        if live_queue_pending_refund_checked(mut refunds, dim, x, y, z, side, key, left) {
+            queued = true
+        }
     }
     returned
 }
@@ -4057,6 +4087,7 @@ priv fn live_port_allowed_by_any_insert(
 
 priv fn live_commit_push_plan(
     mut refunds: Vec<LivePendingRefund>,
+    mut refunds_dirty: bool,
     sdim: i32,
     tx: i32,
     ty: i32,
@@ -4092,7 +4123,7 @@ priv fn live_commit_push_plan(
         ri += 1u64
     }
     if to_send > 0i64 {
-        let _: i64 = live_refund_or_queue(mut refunds, sdim, tx, ty, tz, tside, rk, to_send)
+        let _: i64 = live_refund_or_queue(mut refunds, mut refunds_dirty, sdim, tx, ty, tz, tside, rk, to_send)
     }
     delivered
 }
@@ -4223,7 +4254,11 @@ priv fn live_pull_from_dedup_inserts(
                         let ins: marrow.TransferResult = marrow.World.storage_transfer(ddim, dx, dy, dz, dside, cand.key, got, false)
                         let put_amt: i64 = live_pos_moved(ins.moved, got)
                         if put_amt < got {
-                            let _: i64 = live_refund_or_queue(mut w.pending_refunds, seen_dim[si], px, py, pz, seen_side[si], cand.key, got - put_amt)
+                            let rq: bool = false
+                            let _: i64 = live_refund_or_queue(mut w.pending_refunds, mut rq, seen_dim[si], px, py, pz, seen_side[si], cand.key, got - put_amt)
+                            if rq {
+                                w.pending_refunds_dirty = true
+                            }
                         }
                         rem -= put_amt
                     }
@@ -4372,7 +4407,11 @@ pub fn LaserWorld.step_live(mut w: LaserWorld, meta: component.ComponentInternTa
     }
 
     // Drain any unrefunded remainders from prior short-write ticks before sampling or extracting.
-    let _: i64 = live_drain_pending_refunds(mut w.pending_refunds)
+    let pre_refund_len: u64 = w.pending_refunds.len()
+    let drained_refunds: i64 = live_drain_pending_refunds(mut w.pending_refunds)
+    if drained_refunds > 0i64 || w.pending_refunds.len() != pre_refund_len {
+        w.pending_refunds_dirty = true
+    }
 
     let slots: u64 = graph.GridManager.slot_count(w.grid).to_u64()
 
@@ -4660,10 +4699,14 @@ pub fn LaserWorld.step_live(mut w: LaserWorld, meta: component.ComponentInternTa
                                                                 )
                                                                 if planned > 0i64 && (!exact || planned == c.extract_amt) {
                                                                     rr_adv = rr_advance_for_plan(w.routers[dom].comps[cu], routes, rcnt, plan_amt)
+                                                                    let rq_e: bool = false
                                                                     moved_total = live_commit_push_plan(
-                                                                        mut w.pending_refunds, sdim, tx, ty, tz, tside, ek, planned, rcnt,
+                                                                        mut w.pending_refunds, mut rq_e, sdim, tx, ty, tz, tside, ek, planned, rcnt,
                                                                         plan_dim, plan_pos, plan_side, plan_amt,
                                                                     )
+                                                                    if rq_e {
+                                                                        w.pending_refunds_dirty = true
+                                                                    }
                                                                 }
                                                             }
                                                         }
@@ -4696,10 +4739,14 @@ pub fn LaserWorld.step_live(mut w: LaserWorld, meta: component.ComponentInternTa
                                                                         )
                                                                         if planned > 0i64 && (!exact || planned == c.extract_amt) {
                                                                             rr_adv = rr_advance_for_plan(w.routers[dom].comps[cu], routes, rcnt, plan_amt)
+                                                                            let rq_r: bool = false
                                                                             moved_total = live_commit_push_plan(
-                                                                                mut w.pending_refunds, sdim, tx, ty, tz, tside, rk, planned, rcnt,
+                                                                                mut w.pending_refunds, mut rq_r, sdim, tx, ty, tz, tside, rk, planned, rcnt,
                                                                                 plan_dim, plan_pos, plan_side, plan_amt,
                                                                             )
+                                                                            if rq_r {
+                                                                                w.pending_refunds_dirty = true
+                                                                            }
                                                                             if moved_total > 0i64 {
                                                                                 w.cards[cidx].resume_slot = idx_s.to_u32()
                                                                             }
@@ -4724,10 +4771,14 @@ pub fn LaserWorld.step_live(mut w: LaserWorld, meta: component.ComponentInternTa
                                                                 mut plan_dim, mut plan_pos, mut plan_side, mut plan_amt,
                                                             )
                                                             if planned > 0i64 {
+                                                                let rq_se: bool = false
                                                                 moved_total = live_commit_push_plan(
-                                                                    mut w.pending_refunds, sdim, tx, ty, tz, tside, ek, planned, rcnt,
+                                                                    mut w.pending_refunds, mut rq_se, sdim, tx, ty, tz, tside, ek, planned, rcnt,
                                                                     plan_dim, plan_pos, plan_side, plan_amt,
                                                                 )
+                                                                if rq_se {
+                                                                    w.pending_refunds_dirty = true
+                                                                }
                                                             }
                                                         } else if cur < target {
                                                             let def: i64 = target - cur
@@ -4765,10 +4816,14 @@ pub fn LaserWorld.step_live(mut w: LaserWorld, meta: component.ComponentInternTa
                                                                                     mut plan_dim, mut plan_pos, mut plan_side, mut plan_amt,
                                                                                 )
                                                                                 if planned > 0i64 {
+                                                                                    let rq_sr: bool = false
                                                                                     let m: i64 = live_commit_push_plan(
-                                                                                        mut w.pending_refunds, sdim, tx, ty, tz, tside, dst_st.key, planned, rcnt,
+                                                                                        mut w.pending_refunds, mut rq_sr, sdim, tx, ty, tz, tside, dst_st.key, planned, rcnt,
                                                                                         plan_dim, plan_pos, plan_side, plan_amt,
                                                                                     )
+                                                                                    if rq_sr {
+                                                                                        w.pending_refunds_dirty = true
+                                                                                    }
                                                                                     moved_total += m
                                                                                     push_w -= m
                                                                                 }
@@ -4831,7 +4886,11 @@ pub fn LaserWorld.step_live(mut w: LaserWorld, meta: component.ComponentInternTa
                                                                                         let ins: marrow.TransferResult = marrow.World.storage_transfer(sdim, tx, ty, tz, tside, cand.key, got, false)
                                                                                         let put_amt: i64 = live_pos_moved(ins.moved, got)
                                                                                         if put_amt < got {
-                                                                                            let _: i64 = live_refund_or_queue(mut w.pending_refunds, pdim, px, py, pz, pside, cand.key, got - put_amt)
+                                                                                            let rq_al: bool = false
+                                                                                            let _: i64 = live_refund_or_queue(mut w.pending_refunds, mut rq_al, pdim, px, py, pz, pside, cand.key, got - put_amt)
+                                                                                            if rq_al {
+                                                                                                w.pending_refunds_dirty = true
+                                                                                            }
                                                                                         }
                                                                                         moved_total = put_amt
                                                                                     }
@@ -4989,6 +5048,23 @@ priv const MTLV_TAG_TICK_COUNT: u16 = 2u16
 priv const MTLV_TAG_NODE: u16 = 10u16
 priv const MTLV_TAG_LINK: u16 = 11u16
 priv const MTLV_TAG_FILTER: u16 = 12u16
+priv const MTLV_TAG_PENDING_REFUND: u16 = 13u16
+priv const MTLV_TAG_PENDING_DROP: u16 = 14u16
+
+priv const MTLV_PREF_DIM: u16 = 1u16
+priv const MTLV_PREF_X: u16 = 2u16
+priv const MTLV_PREF_Y: u16 = 3u16
+priv const MTLV_PREF_Z: u16 = 4u16
+priv const MTLV_PREF_SIDE: u16 = 5u16
+priv const MTLV_PREF_KEY: u16 = 6u16
+priv const MTLV_PREF_AMOUNT: u16 = 7u16
+
+priv const MTLV_PDROP_DIM: u16 = 1u16
+priv const MTLV_PDROP_X: u16 = 2u16
+priv const MTLV_PDROP_Y: u16 = 3u16
+priv const MTLV_PDROP_Z: u16 = 4u16
+priv const MTLV_PDROP_KEY: u16 = 5u16
+priv const MTLV_PDROP_AMOUNT: u16 = 6u16
 
 priv const MTLV_NODE_DIM: u16 = 1u16
 priv const MTLV_NODE_POS: u16 = 2u16
@@ -5071,6 +5147,11 @@ priv struct MtlvDecodedNode {
 ///
 /// Unknown tags encountered by newer writers are skipped safely by `decode_laserio_mtlv`.
 pub fn encode_laserio_mtlv(w: LaserWorld) -> Vec<u8> {
+    let empty_drops: [LhkPendingDrop; 0] = []
+    encode_laserio_mtlv_with_drops(w, empty_drops)
+}
+
+priv fn encode_laserio_mtlv_with_drops(w: LaserWorld, drops: [LhkPendingDrop]) -> Vec<u8> {
     let slots: u64 = graph.GridManager.slot_count(w.grid).to_u64()
     let old_to_save: Vec<u32> = Vec.filled<u32>(slots, NODE_NONE)
     let live_ids: Vec<u32> = Vec.new<u32>()
@@ -5084,7 +5165,20 @@ pub fn encode_laserio_mtlv(w: LaserWorld) -> Vec<u8> {
         i += 1u64
     }
 
-    let sw: save.SaveWriter = save.SaveWriter.with_capacity(LASER_MTLV_SCHEMA_VER, 256u64 + live_ids.len() * 128u64)
+    let ref_cap: u64 = if w.pending_refunds.len() < MAX_LIVE_PENDING_REFUNDS {
+        w.pending_refunds.len()
+    } else {
+        MAX_LIVE_PENDING_REFUNDS
+    }
+    let drop_cap: u64 = if drops.len() < LHK_PENDING_DROPS_MAX {
+        drops.len()
+    } else {
+        LHK_PENDING_DROPS_MAX
+    }
+    let sw: save.SaveWriter = save.SaveWriter.with_capacity(
+        LASER_MTLV_SCHEMA_VER,
+        256u64 + live_ids.len() * 128u64 + ref_cap * 48u64 + drop_cap * 48u64,
+    )
     sw.put_i64(MTLV_TAG_MAX_FE_TICK, w.max_fe_tick)
     sw.put_u64(MTLV_TAG_TICK_COUNT, w.tick_count)
 
@@ -5199,7 +5293,193 @@ pub fn encode_laserio_mtlv(w: LaserWorld) -> Vec<u8> {
         fi += 1u64
     }
 
+    let ri: u64 = 0u64
+    let ref_written: u64 = 0u64
+    while ri < w.pending_refunds.len() && ref_written < MAX_LIVE_PENDING_REFUNDS {
+        let e: LivePendingRefund = w.pending_refunds[ri]
+        if resource.key_is_valid(e.key) && e.side < graph.DIR_COUNT && e.amount >= 1i64 {
+            sw.begin_nested(MTLV_TAG_PENDING_REFUND)
+            sw.put_i64(MTLV_PREF_DIM, e.dim.to_i64())
+            sw.put_i64(MTLV_PREF_X, e.x.to_i64())
+            sw.put_i64(MTLV_PREF_Y, e.y.to_i64())
+            sw.put_i64(MTLV_PREF_Z, e.z.to_i64())
+            sw.put_u8(MTLV_PREF_SIDE, e.side)
+            sw.put_u64(MTLV_PREF_KEY, e.key.bits)
+            sw.put_i64(MTLV_PREF_AMOUNT, e.amount)
+            sw.end_nested()
+            ref_written += 1u64
+        }
+        ri += 1u64
+    }
+
+    let di: u64 = 0u64
+    let drop_written: u64 = 0u64
+    while di < drops.len() && drop_written < LHK_PENDING_DROPS_MAX {
+        let d: LhkPendingDrop = drops[di]
+        if resource.key_is_valid(d.stack.key)
+            && d.stack.amount >= 1i64
+            && std.f64.is_finite(d.x)
+            && std.f64.is_finite(d.y)
+            && std.f64.is_finite(d.z)
+        {
+            sw.begin_nested(MTLV_TAG_PENDING_DROP)
+            sw.put_i64(MTLV_PDROP_DIM, d.dim.to_i64())
+            sw.put_f64(MTLV_PDROP_X, d.x)
+            sw.put_f64(MTLV_PDROP_Y, d.y)
+            sw.put_f64(MTLV_PDROP_Z, d.z)
+            sw.put_u64(MTLV_PDROP_KEY, d.stack.key.bits)
+            sw.put_i64(MTLV_PDROP_AMOUNT, d.stack.amount)
+            sw.end_nested()
+            drop_written += 1u64
+        }
+        di += 1u64
+    }
+
     sw.finish()
+}
+
+priv fn mtlv_decode_i32_field(v: i64) -> Option<i32> {
+    if v < std.i32.MIN.to_i64() || v > std.i32.MAX.to_i64() {
+        .None
+    } else {
+        .Some(v.to_i32())
+    }
+}
+
+priv fn mtlv_decode_pending_refund(mut rr: save.SaveReader) -> Option<LivePendingRefund> {
+    let dim: i32 = 0i32
+    let x: i32 = 0i32
+    let y: i32 = 0i32
+    let z: i32 = 0i32
+    let side: u8 = 0u8
+    let key: resource.ResourceKey = resource.key_empty()
+    let amount: i64 = 0i64
+    let mask: u8 = 0u8
+    while rr.next_field() is .Some(rf) {
+        if rf.tag == MTLV_PREF_DIM {
+            let .Some(v) = rr.read_i64(rf) else { return .None }
+            let .Some(iv) = mtlv_decode_i32_field(v) else { return .None }
+            dim = iv
+            mask = mask | 1u8
+        } else if rf.tag == MTLV_PREF_X {
+            let .Some(v) = rr.read_i64(rf) else { return .None }
+            let .Some(iv) = mtlv_decode_i32_field(v) else { return .None }
+            x = iv
+            mask = mask | 2u8
+        } else if rf.tag == MTLV_PREF_Y {
+            let .Some(v) = rr.read_i64(rf) else { return .None }
+            let .Some(iv) = mtlv_decode_i32_field(v) else { return .None }
+            y = iv
+            mask = mask | 4u8
+        } else if rf.tag == MTLV_PREF_Z {
+            let .Some(v) = rr.read_i64(rf) else { return .None }
+            let .Some(iv) = mtlv_decode_i32_field(v) else { return .None }
+            z = iv
+            mask = mask | 8u8
+        } else if rf.tag == MTLV_PREF_SIDE {
+            let .Some(v) = rr.read_u8(rf) else { return .None }
+            if v >= graph.DIR_COUNT {
+                return .None
+            }
+            side = v
+            mask = mask | 16u8
+        } else if rf.tag == MTLV_PREF_KEY {
+            let .Some(v) = rr.read_u64(rf) else { return .None }
+            let k: resource.ResourceKey = resource.key_from_bits(v)
+            if !resource.key_is_valid(k) {
+                return .None
+            }
+            key = k
+            mask = mask | 32u8
+        } else if rf.tag == MTLV_PREF_AMOUNT {
+            let .Some(v) = rr.read_i64(rf) else { return .None }
+            if v < 1i64 {
+                return .None
+            }
+            amount = v
+            mask = mask | 64u8
+        } else {
+            rr.skip_field(rf)
+        }
+    }
+    if mask != 127u8 {
+        return .None
+    }
+    .Some(LivePendingRefund {
+        dim: dim,
+        x: x,
+        y: y,
+        z: z,
+        side: side,
+        key: key,
+        amount: amount,
+    })
+}
+
+priv fn mtlv_decode_pending_drop(mut dr: save.SaveReader) -> Option<LhkPendingDrop> {
+    let dim: i32 = 0i32
+    let x: f64 = 0.0f64
+    let y: f64 = 0.0f64
+    let z: f64 = 0.0f64
+    let key: resource.ResourceKey = resource.key_empty()
+    let amount: i64 = 0i64
+    let mask: u8 = 0u8
+    while dr.next_field() is .Some(df) {
+        if df.tag == MTLV_PDROP_DIM {
+            let .Some(v) = dr.read_i64(df) else { return .None }
+            let .Some(iv) = mtlv_decode_i32_field(v) else { return .None }
+            dim = iv
+            mask = mask | 1u8
+        } else if df.tag == MTLV_PDROP_X {
+            let .Some(v) = dr.read_f64(df) else { return .None }
+            if !std.f64.is_finite(v) {
+                return .None
+            }
+            x = v
+            mask = mask | 2u8
+        } else if df.tag == MTLV_PDROP_Y {
+            let .Some(v) = dr.read_f64(df) else { return .None }
+            if !std.f64.is_finite(v) {
+                return .None
+            }
+            y = v
+            mask = mask | 4u8
+        } else if df.tag == MTLV_PDROP_Z {
+            let .Some(v) = dr.read_f64(df) else { return .None }
+            if !std.f64.is_finite(v) {
+                return .None
+            }
+            z = v
+            mask = mask | 8u8
+        } else if df.tag == MTLV_PDROP_KEY {
+            let .Some(v) = dr.read_u64(df) else { return .None }
+            let k: resource.ResourceKey = resource.key_from_bits(v)
+            if !resource.key_is_valid(k) {
+                return .None
+            }
+            key = k
+            mask = mask | 16u8
+        } else if df.tag == MTLV_PDROP_AMOUNT {
+            let .Some(v) = dr.read_i64(df) else { return .None }
+            if v < 1i64 {
+                return .None
+            }
+            amount = v
+            mask = mask | 32u8
+        } else {
+            dr.skip_field(df)
+        }
+    }
+    if mask != 63u8 {
+        return .None
+    }
+    .Some(LhkPendingDrop {
+        dim: dim,
+        x: x,
+        y: y,
+        z: z,
+        stack: resource.stack_new(key, amount),
+    })
 }
 
 priv fn mtlv_decode_card(mut cr: save.SaveReader, max_fe: i64) -> Option<(u8, CardConfig)> {
@@ -5447,6 +5727,13 @@ priv fn mtlv_decode_filter(mut fr: save.SaveReader) -> Option<FilterDef> {
 /// Unknown tags at every nesting level are skipped safely for forward compatibility.
 /// Returns `.None` on truncated, tampered (CRC-32 mismatch), invalid, or out-of-range input.
 pub fn decode_laserio_mtlv(raw: [u8]) -> Option<LaserWorld> {
+    match decode_laserio_mtlv_with_drops(raw) {
+        .Some((w, _)) => .Some(move w),
+        .None => .None,
+    }
+}
+
+priv fn decode_laserio_mtlv_with_drops(raw: [u8]) -> Option<(LaserWorld, Vec<LhkPendingDrop>)> {
     if raw.len() > LASER_SAVE_MAX_BYTES.to_u64() {
         return .None
     }
@@ -5462,6 +5749,8 @@ pub fn decode_laserio_mtlv(raw: [u8]) -> Option<LaserWorld> {
     let nodes: Vec<MtlvDecodedNode> = Vec.new<MtlvDecodedNode>()
     let links: Vec<LaserLink> = Vec.new<LaserLink>()
     let filters: Vec<FilterDef> = Vec.new<FilterDef>()
+    let pending_refunds: Vec<LivePendingRefund> = Vec.new<LivePendingRefund>()
+    let pending_drops: Vec<LhkPendingDrop> = Vec.new<LhkPendingDrop>()
 
     while r.next_field() is .Some(f) {
         if f.tag == MTLV_TAG_MAX_FE_TICK {
@@ -5516,6 +5805,22 @@ pub fn decode_laserio_mtlv(raw: [u8]) -> Option<LaserWorld> {
             let fr: save.SaveReader = fr0
             let .Some(fd) = mtlv_decode_filter(mut fr) else { return .None }
             filters.push(move fd)
+        } else if f.tag == MTLV_TAG_PENDING_REFUND {
+            if pending_refunds.len() >= MAX_LIVE_PENDING_REFUNDS {
+                return .None
+            }
+            let .Some(rr0) = r.read_nested(f) else { return .None }
+            let rr: save.SaveReader = rr0
+            let .Some(pr) = mtlv_decode_pending_refund(mut rr) else { return .None }
+            pending_refunds.push(pr)
+        } else if f.tag == MTLV_TAG_PENDING_DROP {
+            if pending_drops.len() >= LHK_PENDING_DROPS_MAX {
+                return .None
+            }
+            let .Some(dr0) = r.read_nested(f) else { return .None }
+            let dr: save.SaveReader = dr0
+            let .Some(pd) = mtlv_decode_pending_drop(mut dr) else { return .None }
+            pending_drops.push(pd)
         } else {
             r.skip_field(f)
         }
@@ -5666,13 +5971,20 @@ pub fn decode_laserio_mtlv(raw: [u8]) -> Option<LaserWorld> {
         LaserWorld.set_chunk_loaded(mut w, unloaded_dim[ui], cx, cz, false)
         ui += 1u64
     }
+    w.pending_refunds = move pending_refunds
+    w.pending_refunds_dirty = false
     w.topology_dirty = true
-    .Some(move w)
+    .Some((move w, move pending_drops))
 }
 
 /// Encodes `w` as an authenticated `save.WorldSaveEnvelope` wrapping `encode_laserio_mtlv(w)`.
 pub fn encode_laserio_envelope(w: LaserWorld, compress: bool) -> Vec<u8> {
-    let tlv: Vec<u8> = encode_laserio_mtlv(w)
+    let empty_drops: [LhkPendingDrop; 0] = []
+    encode_laserio_envelope_with_drops(w, empty_drops, compress)
+}
+
+priv fn encode_laserio_envelope_with_drops(w: LaserWorld, drops: [LhkPendingDrop], compress: bool) -> Vec<u8> {
+    let tlv: Vec<u8> = encode_laserio_mtlv_with_drops(w, drops)
     try {
         save.encode_world_save_envelope(MOD_ID, LASER_MTLV_ENVELOPE_VER, w.tick_count, tlv.view_of(), compress)?
     } catch {
@@ -5689,6 +6001,13 @@ pub fn encode_laserio_envelope(w: LaserWorld, compress: bool) -> Vec<u8> {
 
 /// Decodes `w` from a `save.WorldSaveEnvelope` wrapping `encode_laserio_mtlv`.
 pub fn decode_laserio_envelope(raw: [u8]) -> Option<LaserWorld> {
+    match decode_laserio_envelope_with_drops(raw) {
+        .Some((w, _)) => .Some(move w),
+        .None => .None,
+    }
+}
+
+priv fn decode_laserio_envelope_with_drops(raw: [u8]) -> Option<(LaserWorld, Vec<LhkPendingDrop>)> {
     let env: save.WorldSaveEnvelope = try {
         save.decode_world_save_envelope(raw, MOD_ID, LASER_SAVE_MAX_BYTES.to_u64())?
     } catch {
@@ -5704,5 +6023,5 @@ pub fn decode_laserio_envelope(raw: [u8]) -> Option<LaserWorld> {
     if env.schema_version < LASER_MTLV_ENVELOPE_VER {
         return .None
     }
-    decode_laserio_mtlv(env.payload.view_of())
+    decode_laserio_mtlv_with_drops(env.payload.view_of())
 }

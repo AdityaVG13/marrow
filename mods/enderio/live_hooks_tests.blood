@@ -1871,3 +1871,86 @@ test "elh_break_capacitor_bank_screen_state_transitions_and_custom_max_in" {
     assert eio_break_capacitor_bank_at(mut st, dim, 10i32, 64i32, 0i32).is_some()
     assert st.active_screen == .None
 }
+test "elh_capacitor_bank_and_machine_energy_meta_roundtrip" {
+    let st: EnderIoModState = eio_live_state_new()
+    let host: EioLiveScreenHost = EioLiveScreenHost.new()
+    let dim: i32 = 0i32
+    let h_basic: u64 = content.id_hash_full("enderio:basic_capacitor_bank")
+    let h_alloy: u64 = content.id_hash_full("enderio:alloy_smelter")
+
+    // 1. Break a single Basic capacitor bank holding 1,000 FE -> drop carries non-zero meta_id.
+    let .Some(_) = eio_place_capacitor_bank_at(mut st, dim, 0i32, 64i32, 0i32, .Basic, 1_000i64) else { assert false; return }
+    let (drops, _): (Vec<(u64, i32)>, u32) = eio_live_break_block(mut host, mut st, dim, 0i32, 64i32, 0i32)
+    assert drops.len() == 1u64
+    let (kb, cnt): (u64, i32) = drops[0u64]
+    assert cnt == 1i32
+    assert resource.key_base(resource.key_from_bits(kb)) == resource.key_base(eio_item_key(ID_CAPBANK_BASIC))
+    let meta_id: u32 = resource.key_meta_hash(resource.key_from_bits(kb))
+    assert meta_id != component.META_ID_EMPTY
+    assert eio_read_energy_meta(host.components, meta_id) == 1_000i64
+
+    // Place back with returned meta_id via eio_live_on_block_place -> 1,000 FE preserved.
+    assert eio_live_on_block_place(host, mut st, dim, 0i32, 64i32, 0i32, h_basic, meta_id)
+    let .Some(c0) = CapacitorBankPool.cluster_index_at(st.world.banks, world_pool.DimPos.new(dim, 0i32, 64i32, 0i32)) else { assert false; return }
+    assert st.world.banks.clusters[c0].energy == 1_000i64
+
+    // Failed placement onto an occupied block returns false and does not double-credit FE.
+    assert !eio_live_on_block_place(host, mut st, dim, 0i32, 64i32, 0i32, h_basic, meta_id)
+    assert st.world.banks.clusters[c0].energy == 1_000i64
+
+    // Direct eio_break_capacitor_bank_with_meta + eio_place_capacitor_bank_with_meta round-trip.
+    let .Some((k2, cnt2, share2)) = eio_break_capacitor_bank_with_meta(mut st, mut host.components, dim, 0i32, 64i32, 0i32) else { assert false; return }
+    assert cnt2 == 1i32 && share2 == 1_000i64
+    let meta2: u32 = resource.key_meta_hash(resource.key_from_bits(k2))
+    assert meta2 == meta_id
+    let .Some(c1) = eio_place_capacitor_bank_with_meta(mut st, host.components, dim, 2i32, 64i32, 0i32, .Basic, meta2) else { assert false; return }
+    assert st.world.banks.clusters[c1].energy == 1_000i64
+
+    // 2. Fresh 0 FE bank stays plain (meta_id == 0) and restores to 0 FE.
+    let .Some(_) = eio_place_capacitor_bank_at(mut st, dim, 6i32, 64i32, 0i32, .Basic, 0i64) else { assert false; return }
+    let (dz, _): (Vec<(u64, i32)>, u32) = eio_live_break_block(mut host, mut st, dim, 6i32, 64i32, 0i32)
+    assert dz.len() == 1u64
+    assert resource.key_meta_hash(resource.key_from_bits(dz[0u64].0)) == component.META_ID_EMPTY
+    assert eio_live_on_block_place(host, mut st, dim, 6i32, 64i32, 0i32, h_basic, component.META_ID_EMPTY)
+    let .Some(cz) = CapacitorBankPool.cluster_index_at(st.world.banks, world_pool.DimPos.new(dim, 6i32, 64i32, 0i32)) else { assert false; return }
+    assert st.world.banks.clusters[cz].energy == 0i64
+
+    // 3. Over-cap metadata clamps to bank_tier_cap(.Basic) without per-tick I/O rate truncation.
+    let .Some(over_meta) = eio_intern_energy_meta(mut host.components, CAPBANK_BASIC_CAP + 500_000i64) else { assert false; return }
+    let .Some(max_meta) = eio_intern_energy_meta(mut host.components, resource.I64_MAX) else { assert false; return }
+    let .Some(co) = eio_place_capacitor_bank_with_meta(mut st, host.components, dim, 10i32, 64i32, 0i32, .Basic, over_meta) else { assert false; return }
+    assert st.world.banks.clusters[co].energy == CAPBANK_BASIC_CAP
+    assert eio_handle_block_place(mut st, dim, 14i32, 64i32, 0i32, h_basic)
+    assert eio_restore_placed_energy_from_meta(mut st, host.components, dim, 14i32, 64i32, 0i32, max_meta) == CAPBANK_BASIC_CAP
+    let .Some(cm) = CapacitorBankPool.cluster_index_at(st.world.banks, world_pool.DimPos.new(dim, 14i32, 64i32, 0i32)) else { assert false; return }
+    assert st.world.banks.clusters[cm].energy == CAPBANK_BASIC_CAP
+
+    // 4. Negative and malformed energy patches read as 0 FE.
+    let neg_buf: [u8; 8] = [0u8; 8]
+    wire.put_i64_le(mut neg_buf, 0u64, -500i64)
+    let p_neg: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut p_neg, EIO_COMP_KEY_ENERGY, neg_buf)
+    let .Some(neg_raw) = component.encode_patch_checked(p_neg) else { assert false; return }
+    let .Some(neg_meta) = eio_intern_mcp1_patch(mut host.components, neg_raw.view_of()) else { assert false; return }
+    assert eio_read_energy_meta(host.components, neg_meta) == 0i64
+    let p_bad: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut p_bad, EIO_COMP_KEY_ENERGY, [1u8, 2u8, 3u8, 4u8])
+    let .Some(bad_raw) = component.encode_patch_checked(p_bad) else { assert false; return }
+    let .Some(bad_meta) = eio_intern_mcp1_patch(mut host.components, bad_raw.view_of()) else { assert false; return }
+    assert eio_read_energy_meta(host.components, bad_meta) == 0i64
+    let .Some(cn) = eio_place_capacitor_bank_with_meta(mut st, host.components, dim, 18i32, 64i32, 0i32, .Basic, neg_meta) else { assert false; return }
+    assert st.world.banks.clusters[cn].energy == 0i64
+
+    // 5. Machine placement with meta_id restores FE and clamps to energy_cap.
+    let .Some(m_meta) = eio_intern_energy_meta(mut host.components, 2_500i64) else { assert false; return }
+    assert eio_live_on_block_place(host, mut st, dim, 22i32, 64i32, 0i32, h_alloy, m_meta)
+    let .Some(mi) = eio_machine_index_at(st, dim, 22i32, 64i32, 0i32) else { assert false; return }
+    assert st.world.machines.energy[mi] == 2_500i64
+    assert eio_live_on_block_place(host, mut st, dim, 26i32, 64i32, 0i32, h_alloy, max_meta)
+    let .Some(mi2) = eio_machine_index_at(st, dim, 26i32, 64i32, 0i32) else { assert false; return }
+    assert st.world.machines.base_energy_cap[mi2] > 0i64
+    assert st.world.machines.energy[mi2] == st.world.machines.base_energy_cap[mi2]
+    let .Some(mi3) = eio_place_machine_at(mut st, dim, 30i32, 64i32, 0i32, h_alloy, CapacitorSlot.from_kind(.Basic)) else { assert false; return }
+    assert eio_restore_placed_energy_from_meta(mut st, host.components, dim, 30i32, 64i32, 0i32, max_meta) == st.world.machines.energy_cap[mi3]
+    assert st.world.machines.energy[mi3] == st.world.machines.energy_cap[mi3]
+}

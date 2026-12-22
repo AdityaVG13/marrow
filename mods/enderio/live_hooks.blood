@@ -238,6 +238,50 @@ pub fn eio_lookup_mcp1_patch(
     component.ComponentInternTable.lookup_by_id(table, meta_id)
 }
 
+/// Canonical `"MCP1"` component patch key storing an 8-byte little-endian `i64` FE value.
+pub const EIO_COMP_KEY_ENERGY: str = "enderio:energy"
+
+/// Interns a canonical `"MCP1"` `enderio:energy` patch for positive `energy_fe` in `table`.
+/// Returns `.Some(component.META_ID_EMPTY)` when `energy_fe <= 0`, or `.None` if interning fails.
+pub fn eio_intern_energy_meta(
+    mut table: component.ComponentInternTable,
+    energy_fe: i64,
+) -> Option<u32> {
+    if energy_fe <= 0i64 {
+        return .Some(component.META_ID_EMPTY)
+    }
+    let fe_buf: [u8; 8] = [0u8; 8]
+    wire.put_i64_le(mut fe_buf, 0u64, energy_fe)
+    let patch: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut patch, EIO_COMP_KEY_ENERGY, fe_buf)
+    match component.encode_patch_checked(patch) {
+        .Some(raw_p) => eio_intern_mcp1_patch(mut table, raw_p.view_of()),
+        .None => .None,
+    }
+}
+
+/// Reads a validated non-negative `enderio:energy` FE value for `meta_id` from `table`.
+/// Returns `0` when `meta_id` is empty, absent, malformed, or negative.
+pub fn eio_read_energy_meta(
+    table: component.ComponentInternTable,
+    meta_id: u32,
+) -> i64 {
+    if meta_id == component.META_ID_EMPTY {
+        return 0i64
+    }
+    let .Some(patch) = component.ComponentInternTable.lookup_patch(table, meta_id) else {
+        return 0i64
+    }
+    let .Some(eb) = component.ComponentPatch.get_payload(patch, EIO_COMP_KEY_ENERGY) else {
+        return 0i64
+    }
+    if eb.len() != 8u64 {
+        return 0i64
+    }
+    let fe: i64 = wire.get_i64_le(eb, 0u64)
+    if fe > 0i64 { fe } else { 0i64 }
+}
+
 /// Resolves a canonical `content.id_hash_full` conduit filter item hash into its
 /// `ConduitFilterKind` for opening the modal `ConduitFilterScreen` (`25`).
 pub fn eio_filter_kind_for_item(item_hash: u64) -> Option<ConduitFilterKind> {
@@ -1467,6 +1511,105 @@ pub fn eio_break_capacitor_bank_at(
     .Some((eio_item_key(bank_tier_id(tier)).bits, 1i32, dropped_energy))
 }
 
+/// Removes the capacitor bank at `(dim, x, y, z)` and interns any positive returned energy share
+/// as a canonical `"MCP1"` `enderio:energy` patch in `components`. Returns
+/// `.Some((drop_item_key_with_meta, 1, dropped_energy))`, or `.None` if absent.
+pub fn eio_break_capacitor_bank_with_meta(
+    mut st: EnderIoModState,
+    mut components: component.ComponentInternTable,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> Option<(u64, i32, i64)> {
+    let .Some((cb_key, cb_cnt, dropped_energy)) = eio_break_capacitor_bank_at(mut st, dim, x, y, z) else {
+        return .None
+    }
+    let out_key: u64 = if dropped_energy > 0i64 {
+        match eio_intern_energy_meta(mut components, dropped_energy) {
+            .Some(mid) => if mid != component.META_ID_EMPTY {
+                resource.key_with_meta(resource.key_from_bits(cb_key), mid).bits
+            } else {
+                cb_key
+            },
+            .None => cb_key,
+        }
+    } else {
+        cb_key
+    }
+    .Some((out_key, cb_cnt, dropped_energy))
+}
+
+/// Places a single `tier` capacitor bank block at `(dim, x, y, z)`, restoring any validated
+/// `enderio:energy` FE from `meta_id` inside `components` (clamped to `0..=bank_tier_cap(tier)`).
+/// Returns the owning cluster index in `st.world.banks.clusters`, or `.None` if occupied.
+pub fn eio_place_capacitor_bank_with_meta(
+    mut st: EnderIoModState,
+    components: component.ComponentInternTable,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    tier: BankTier,
+    meta_id: u32,
+) -> Option<u64> {
+    let raw_fe: i64 = eio_read_energy_meta(components, meta_id)
+    let tier_cap: i64 = bank_tier_cap(tier)
+    let clamped_fe: i64 = if raw_fe > tier_cap { tier_cap } else if raw_fe < 0i64 { 0i64 } else { raw_fe }
+    eio_place_capacitor_bank_at(mut st, dim, x, y, z, tier, clamped_fe)
+}
+
+/// Restores validated `enderio:energy` FE from `meta_id` in `components` into an already-placed
+/// machine or capacitor bank at `(dim, x, y, z)`, clamped to its single-block capacity.
+/// Returns the FE amount added (`0` if `meta_id` is empty, invalid, or no energy block matches).
+pub fn eio_restore_placed_energy_from_meta(
+    mut st: EnderIoModState,
+    components: component.ComponentInternTable,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    meta_id: u32,
+) -> i64 {
+    if meta_id == component.META_ID_EMPTY {
+        return 0i64
+    }
+    let raw_fe: i64 = eio_read_energy_meta(components, meta_id)
+    if raw_fe <= 0i64 {
+        return 0i64
+    }
+    if eio_machine_index_at(st, dim, x, y, z) is .Some(midx) {
+        let ecap: i64 = st.world.machines.energy_cap[midx]
+        if ecap > 0i64 {
+            return MachinePool.insert_energy(mut st.world.machines, midx, raw_fe, false)
+        }
+        let bcap: i64 = st.world.machines.base_energy_cap[midx]
+        let cur: i64 = st.world.machines.energy[midx]
+        if bcap <= 0i64 || cur < 0i64 || cur >= bcap {
+            return 0i64
+        }
+        let room: i64 = bcap - cur
+        let add: i64 = if raw_fe < room { raw_fe } else { room }
+        st.world.machines.energy[midx] = cur + add
+        return add
+    }
+    let dp: world_pool.DimPos = world_pool.DimPos.new(dim, x, y, z)
+    if CapacitorBankPool.cluster_index_at(st.world.banks, dp) is .Some(cidx) {
+        let tier_cap: i64 = bank_tier_cap(st.world.banks.clusters[cidx].tier)
+        let clamped: i64 = if raw_fe > tier_cap { tier_cap } else { raw_fe }
+        let cur: i64 = st.world.banks.clusters[cidx].energy
+        let cap: i64 = st.world.banks.clusters[cidx].capacity
+        if cur < 0i64 || cur >= cap {
+            return 0i64
+        }
+        let room: i64 = cap - cur
+        let add: i64 = if clamped < room { clamped } else { room }
+        st.world.banks.clusters[cidx].energy = cur + add
+        return add
+    }
+    0i64
+}
+
 /// Inserts up to `amount` of packed `item_key` (`resource.ResourceKey.bits`) into input
 /// `slot` (`0..MACHINE_IN_STRIDE`) of the machine at `(dim, x, y, z)`.
 pub fn eio_machine_insert_input(
@@ -1777,6 +1920,20 @@ pub fn eio_handle_block_break(
     y: i32,
     z: i32,
 ) -> Vec<(u64, i32)> {
+    let cb_idx: u64 = 0u64
+    let cb_energy: i64 = 0i64
+    elh_handle_block_break_core(mut st, dim, x, y, z, mut cb_idx, mut cb_energy)
+}
+
+priv fn elh_handle_block_break_core(
+    mut st: EnderIoModState,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    mut cb_drop_idx: u64,
+    mut cb_energy: i64,
+) -> Vec<(u64, i32)> {
     let drops: Vec<(u64, i32)> = Vec.new<(u64, i32)>()
     let pos: u64 = graph.pack_pos(x, y, z)
     let is_selected: bool = st.selected_dim == dim && st.selected_block_pos == pos
@@ -1881,8 +2038,13 @@ pub fn eio_handle_block_break(
     }
 
     // 2b. Coordinate-backed capacitor bank member block (BFS split + energy conservation).
-    if eio_break_capacitor_bank_at(mut st, dim, x, y, z) is .Some((cb_key, cb_cnt, _)) {
+    if eio_break_capacitor_bank_at(mut st, dim, x, y, z) is .Some((cb_key, cb_cnt, dropped_energy)) {
+        let idx: u64 = drops.len()
         elh_push_drop_i64(mut drops, cb_key, cb_cnt.to_i64())
+        if dropped_energy > 0i64 && idx < drops.len() {
+            cb_drop_idx = idx
+            cb_energy = dropped_energy
+        }
     }
 
     // 3. Standalone spatial/weather obelisk.
@@ -2198,6 +2360,35 @@ pub fn eio_handle_block_place(
         return eio_place_travel_anchor_at(mut st, dim, x, y, z, "", 0u64, 0u64, .Public) is .Some(_)
     }
     false
+}
+
+/// Places any non-conduit Ender IO block identified by `block_hash` at `(dim, x, y, z)` and
+/// restores validated `enderio:energy` FE from `meta_id` inside `components` once on success.
+/// Capacitor banks are clamped to `0..=bank_tier_cap(tier)` and machines to their `energy_cap`.
+pub fn eio_handle_block_place_with_meta(
+    mut st: EnderIoModState,
+    components: component.ComponentInternTable,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    block_hash: u64,
+    meta_id: u32,
+) -> bool {
+    if block_hash == 0u64 {
+        return false
+    }
+    if elh_capbank_tier_for_hash(block_hash) is .Some(tier) {
+        return eio_place_capacitor_bank_with_meta(mut st, components, dim, x, y, z, tier, meta_id) is .Some(_)
+    }
+    if block_hash == content.id_hash_full("enderio:capacitor_bank") {
+        return eio_place_capacitor_bank_with_meta(mut st, components, dim, x, y, z, .Basic, meta_id) is .Some(_)
+    }
+    let ok: bool = eio_handle_block_place(mut st, dim, x, y, z, block_hash)
+    if ok && meta_id != component.META_ID_EMPTY && elh_machine_kind_for_hash(block_hash) is .Some(_) {
+        let _: i64 = eio_restore_placed_energy_from_meta(mut st, components, dim, x, y, z, meta_id)
+    }
+    ok
 }
 
 // ---------------------------------------------------------------------------
@@ -3081,8 +3272,24 @@ pub fn eio_live_evict_block(
     evicted
 }
 
-/// Breaks any Ender IO block at `(dim, x, y, z)` via `eio_handle_block_break` and evicts all
-/// open screen sessions watching that block. Returns `(drops, evicted_count)`.
+/// Places a non-conduit Ender IO block at `(dim, x, y, z)` via `eio_handle_block_place_with_meta`,
+/// restoring validated `enderio:energy` FE from `meta_id` in `host.components` when `meta_id != 0`.
+pub fn eio_live_on_block_place(
+    host: EioLiveScreenHost,
+    mut st: EnderIoModState,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    block_hash: u64,
+    meta_id: u32,
+) -> bool {
+    eio_handle_block_place_with_meta(mut st, host.components, dim, x, y, z, block_hash, meta_id)
+}
+
+/// Breaks any Ender IO block at `(dim, x, y, z)`, attaching an interned `"MCP1"` `enderio:energy`
+/// `meta_id` in `host.components` for any broken capacitor bank with positive stored energy, and
+/// evicts all open screen sessions watching that block. Returns `(drops, evicted_count)`.
 pub fn eio_live_break_block(
     mut host: EioLiveScreenHost,
     mut st: EnderIoModState,
@@ -3091,7 +3298,17 @@ pub fn eio_live_break_block(
     y: i32,
     z: i32,
 ) -> (Vec<(u64, i32)>, u32) {
-    let drops: Vec<(u64, i32)> = eio_handle_block_break(mut st, dim, x, y, z)
+    let cb_idx: u64 = 0u64
+    let cb_energy: i64 = 0i64
+    let drops: Vec<(u64, i32)> = elh_handle_block_break_core(mut st, dim, x, y, z, mut cb_idx, mut cb_energy)
+    if cb_energy > 0i64 && cb_idx < drops.len() {
+        if eio_intern_energy_meta(mut host.components, cb_energy) is .Some(mid) {
+            if mid != component.META_ID_EMPTY {
+                let (kb, cnt): (u64, i32) = drops[cb_idx]
+                drops[cb_idx] = (resource.key_with_meta(resource.key_from_bits(kb), mid).bits, cnt)
+            }
+        }
+    }
     let pos: u64 = graph.pack_pos(x, y, z)
     if eio_find_vacuum_storage(host.vacuum_storage.view_of(), dim, pos) is .Some(vi) {
         let o: u64 = 0u64

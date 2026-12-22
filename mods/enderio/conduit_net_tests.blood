@@ -704,3 +704,90 @@ test "ecnt_energy_limits_redstone_wrench_and_stored_enchant_filter" {
     assert resource.Inventory.count_of(invs[1u64], book_key, true) == 1i64
     assert resource.Inventory.count_of(invs[0u64], ecnt_item(600u32), true) == 1i64
 }
+test "ecnt_equalize_overcap_downgrade_at_most_one_rounding_unit" {
+    // 1. Energy: [2559, 5120, 5120] in member order after downgrading the last two to Basic (cap 2560).
+    // Pooled 7679 yields share 2559 each with remainder 2; pass 1 fills e0 to 2560, and pass 2 must
+    // NOT credit e0 a second time (must yield 2560, 5120, 5119 with exact conservation).
+    let we: ConduitWorld = ConduitWorld.new(4u64)
+    ConduitWorld.on_chunk_loaded(mut we, 0i32, 0i32, 0i32, true)
+    let .Some(e0) = ConduitWorld.add_conduit(mut we, 0i32, graph.pack_pos(0i32, 64i32, 0i32), COND_ENERGY, COND_TIER_BASIC) else { assert false; return }
+    let .Some(e1) = ConduitWorld.add_conduit(mut we, 0i32, graph.pack_pos(1i32, 64i32, 0i32), COND_ENERGY, COND_TIER_ENDER) else { assert false; return }
+    let .Some(e2) = ConduitWorld.add_conduit(mut we, 0i32, graph.pack_pos(2i32, 64i32, 0i32), COND_ENERGY, COND_TIER_ENDER) else { assert false; return }
+    assert ConduitWorld.insert_bundle_energy(mut we, e0, 2_559i64) == 2_559i64
+    assert ConduitWorld.insert_bundle_energy(mut we, e1, 5_120i64) == 5_120i64
+    assert ConduitWorld.insert_bundle_energy(mut we, e2, 5_120i64) == 5_120i64
+    let _ = ConduitWorld.add_conduit(mut we, 0i32, graph.pack_pos(1i32, 64i32, 0i32), COND_ENERGY, COND_TIER_BASIC)
+    let _ = ConduitWorld.add_conduit(mut we, 0i32, graph.pack_pos(2i32, 64i32, 0i32), COND_ENERGY, COND_TIER_BASIC)
+    let _: bool = ConduitWorld.rebuild_if_dirty(mut we)
+    let e_before: i64 = ConduitWorld.total_bundle_energy(we)
+    assert e_before == 12_799i64
+    let empty_rs: [u8; 0] = []
+    let empty_e: [i64; 0] = []
+    let empty_c: [i64; 0] = []
+    let empty_invs: [resource.Inventory; 0] = []
+    let empty_tanks: [resource.Inventory; 0] = []
+    let _: i64 = ecnt_zero_alloc_tick_all(mut we, mut empty_rs, mut empty_e, empty_c, mut empty_invs, mut empty_tanks)
+    assert ConduitWorld.total_bundle_energy(we) == e_before
+    assert we.bundles[e0.to_u64()].energy_buf == 2_560i64
+    assert we.bundles[e1.to_u64()].energy_buf == 5_120i64
+    assert we.bundles[e2.to_u64()].energy_buf == 5_119i64
+    // Second tick stays stable with exact conservation.
+    let _: i64 = ConduitWorld.tick_energy_transfers(mut we, mut empty_e, empty_c)
+    assert ConduitWorld.total_bundle_energy(we) == e_before
+    assert we.bundles[e0.to_u64()].energy_buf == 2_560i64
+
+    // 2. Energy: excess = 1 on member 1 ([2559, 2561, 5120] downgraded to Basic cap 2560).
+    let we2: ConduitWorld = ConduitWorld.new(4u64)
+    ConduitWorld.on_chunk_loaded(mut we2, 0i32, 0i32, 0i32, true)
+    let .Some(a0) = ConduitWorld.add_conduit(mut we2, 0i32, graph.pack_pos(0i32, 64i32, 0i32), COND_ENERGY, COND_TIER_BASIC) else { assert false; return }
+    let .Some(a1) = ConduitWorld.add_conduit(mut we2, 0i32, graph.pack_pos(1i32, 64i32, 0i32), COND_ENERGY, COND_TIER_ENDER) else { assert false; return }
+    let .Some(a2) = ConduitWorld.add_conduit(mut we2, 0i32, graph.pack_pos(2i32, 64i32, 0i32), COND_ENERGY, COND_TIER_ENDER) else { assert false; return }
+    assert ConduitWorld.insert_bundle_energy(mut we2, a0, 2_559i64) == 2_559i64
+    assert ConduitWorld.insert_bundle_energy(mut we2, a1, 2_561i64) == 2_561i64
+    assert ConduitWorld.insert_bundle_energy(mut we2, a2, 5_120i64) == 5_120i64
+    let _ = ConduitWorld.add_conduit(mut we2, 0i32, graph.pack_pos(1i32, 64i32, 0i32), COND_ENERGY, COND_TIER_BASIC)
+    let _ = ConduitWorld.add_conduit(mut we2, 0i32, graph.pack_pos(2i32, 64i32, 0i32), COND_ENERGY, COND_TIER_BASIC)
+    let _: i64 = ConduitWorld.tick_energy_transfers(mut we2, mut empty_e, empty_c)
+    assert ConduitWorld.total_bundle_energy(we2) == 10_240i64
+    assert we2.bundles[a0.to_u64()].energy_buf == 2_560i64
+    assert we2.bundles[a1.to_u64()].energy_buf == 2_561i64
+    assert we2.bundles[a2.to_u64()].energy_buf == 5_119i64
+
+    // 3. Fluid: exact over-cap Basic boundary [cap - 1, cap * 2, cap * 2] in member order
+    // (16_199, 32_400, 32_400 for Basic fluid cap 16_200). Must yield cap (NOT cap + 1) on f0.
+    let fk: u64 = ecnt_fluid(1u32).bits
+    let fcap: i64 = fluid_conduit_capacity(COND_TIER_BASIC)
+    let wf: ConduitWorld = ConduitWorld.new(4u64)
+    ConduitWorld.on_chunk_loaded(mut wf, 0i32, 0i32, 0i32, true)
+    let .Some(f0) = ConduitWorld.add_conduit(mut wf, 0i32, graph.pack_pos(0i32, 64i32, 0i32), COND_FLUID, COND_TIER_BASIC) else { assert false; return }
+    let .Some(f1) = ConduitWorld.add_conduit(mut wf, 0i32, graph.pack_pos(1i32, 64i32, 0i32), COND_FLUID, COND_TIER_ENDER) else { assert false; return }
+    let .Some(f2) = ConduitWorld.add_conduit(mut wf, 0i32, graph.pack_pos(2i32, 64i32, 0i32), COND_FLUID, COND_TIER_ENDER) else { assert false; return }
+    assert ConduitWorld.insert_bundle_fluid(mut wf, f0, fk, fcap - 1i64) == fcap - 1i64
+    assert ConduitWorld.insert_bundle_fluid(mut wf, f1, fk, fcap * 2i64) == fcap * 2i64
+    assert ConduitWorld.insert_bundle_fluid(mut wf, f2, fk, fcap * 2i64) == fcap * 2i64
+    let _ = ConduitWorld.add_conduit(mut wf, 0i32, graph.pack_pos(1i32, 64i32, 0i32), COND_FLUID, COND_TIER_BASIC)
+    let _ = ConduitWorld.add_conduit(mut wf, 0i32, graph.pack_pos(2i32, 64i32, 0i32), COND_FLUID, COND_TIER_BASIC)
+    let f_before: i64 = ConduitWorld.total_bundle_fluid(wf)
+    let _: i64 = ConduitWorld.tick_fluid_transfers(mut wf, mut empty_tanks)
+    assert ConduitWorld.total_bundle_fluid(wf) == f_before
+    assert wf.bundles[f0.to_u64()].fluid_amt == fcap
+    assert wf.bundles[f1.to_u64()].fluid_amt == fcap * 2i64
+    assert wf.bundles[f2.to_u64()].fluid_amt == fcap * 2i64 - 1i64
+
+    // 4. Fluid: literal [2559, 5120, 5120] downgraded to Basic preserves exact sum with <= 1 remainder unit.
+    let wf2: ConduitWorld = ConduitWorld.new(4u64)
+    ConduitWorld.on_chunk_loaded(mut wf2, 0i32, 0i32, 0i32, true)
+    let .Some(g0) = ConduitWorld.add_conduit(mut wf2, 0i32, graph.pack_pos(0i32, 64i32, 0i32), COND_FLUID, COND_TIER_BASIC) else { assert false; return }
+    let .Some(g1) = ConduitWorld.add_conduit(mut wf2, 0i32, graph.pack_pos(1i32, 64i32, 0i32), COND_FLUID, COND_TIER_ENDER) else { assert false; return }
+    let .Some(g2) = ConduitWorld.add_conduit(mut wf2, 0i32, graph.pack_pos(2i32, 64i32, 0i32), COND_FLUID, COND_TIER_ENDER) else { assert false; return }
+    assert ConduitWorld.insert_bundle_fluid(mut wf2, g0, fk, 2_559i64) == 2_559i64
+    assert ConduitWorld.insert_bundle_fluid(mut wf2, g1, fk, 5_120i64) == 5_120i64
+    assert ConduitWorld.insert_bundle_fluid(mut wf2, g2, fk, 5_120i64) == 5_120i64
+    let _ = ConduitWorld.add_conduit(mut wf2, 0i32, graph.pack_pos(1i32, 64i32, 0i32), COND_FLUID, COND_TIER_BASIC)
+    let _ = ConduitWorld.add_conduit(mut wf2, 0i32, graph.pack_pos(2i32, 64i32, 0i32), COND_FLUID, COND_TIER_BASIC)
+    let _: i64 = ConduitWorld.tick_fluid_transfers(mut wf2, mut empty_tanks)
+    assert ConduitWorld.total_bundle_fluid(wf2) == 12_799i64
+    assert wf2.bundles[g0.to_u64()].fluid_amt == 4_267i64
+    assert wf2.bundles[g1.to_u64()].fluid_amt == 4_266i64
+    assert wf2.bundles[g2.to_u64()].fluid_amt == 4_266i64
+}
