@@ -2828,8 +2828,9 @@ priv fn pr_contains_u32(xs: [u32], val: u32) -> bool {
 }
 
 /// Unbinds active shaderpack GL bindings (shadow samplers, Iris/Std UBO slots, auxiliary
-/// texture units `16..=31`, indexed draw-buffer blend `0..7` plus scalar blend, active texture
-/// unit `0`, program `0`, and framebuffer `0` without altering the viewport) when GPU
+/// texture units `16..=31`, indexed draw-buffer blend and color masks `0..7` plus global color
+/// mask and scalar blend, active texture unit `0`, program `0`, and framebuffer `0` without
+/// altering the viewport) when GPU
 /// resources were allocated, deletes all owned OpenGL
 /// programs, pass FBOs, shadow samplers, textures, buffers, fullscreen VAO, and `pool`
 /// resources, and resets runtime state (including `frames_executed`). Safe to call repeatedly
@@ -2884,6 +2885,8 @@ pub fn PassGraphRuntime.destroy(mut rt: PassGraphRuntime) needs { gl_api.GlDispa
             let _: i32 = gl_api.GlDispatch.set_draw_buffer_blend(bi, 0i32, PR_GL_ONE, PR_GL_ZERO, PR_GL_ONE, PR_GL_ZERO)
             bi += 1u32
         }
+        gl_api.GlDispatch.reset_draw_buffer_blend_and_mask(8u32)
+        gl_api.GlDispatch.set_color_mask(true, true, true, true)
         gl_api.GlDispatch.set_blend(0i32, PR_GL_ONE, PR_GL_ZERO, PR_GL_ONE, PR_GL_ZERO)
         gl_api.GlDispatch.bind_tex2d(0u32, 0u32)
         gl_api.GlDispatch.use_program(0u32)
@@ -5535,7 +5538,7 @@ priv fn pr_run_bind_preamble(
     rt: PassGraphRuntime,
     is_shadow: bool,
     is_translucent: bool,
-) needs { gl_api.GlDispatch } {
+) -> bool needs { gl_api.GlDispatch } {
     let gate: PrStageGate = pr_gate_read(rt.stage_gate_handle)
     let gate_dirty: bool = false
     let no_gate_bound: bool = rt.stage_gate_handle == 0u64 && (rt.host_shadow_bound || rt.host_gbuffers_bound)
@@ -5575,7 +5578,12 @@ priv fn pr_run_bind_preamble(
             let cm: u16 = cleared & rt.mipmaps.colortex_mask
             gate.dirty_mip_main = gate.dirty_mip_main | cm
             gate.dirty_mip_alt = gate.dirty_mip_alt | cm
-            if force_all && (cleared & expected) == expected {
+            if (cleared & expected) != expected {
+                pr_gate_write(rt.stage_gate_handle, gate)
+                gl_api.GlDispatch.restore_state()
+                return false
+            }
+            if force_all {
                 gate.aux_cleared_once = true
             }
             pr_run_phase_passes(rt, mut gate, pre_frame, false)
@@ -5595,6 +5603,7 @@ priv fn pr_run_bind_preamble(
     if gate_dirty {
         pr_gate_write(rt.stage_gate_handle, gate)
     }
+    true
 }
 
 /// Binds active shaderpack read textures for geometry (`gbuffers_*`) stages onto canonical
@@ -5602,7 +5611,8 @@ priv fn pr_run_bind_preamble(
 /// `colortex4..15` (`4..15`, tracking flip parity across completed `.ShadowComp`/`.Prepare`/`.Deferred` phases and custom overrides),
 /// `depthtex0..2` (`16..18`), `shadowtex0..1` raw (`19..20` + `shadow_sampler_raw`) and PCF
 /// (`23..24` + `shadow_sampler_pcf`), `shadowcolor0..1` (`21..22`), `noisetex` (`25`), and
-/// `.Gbuffers` explicit `layout_shadow_units` and `custom_binds` with `unit >= 4`.
+/// `.Gbuffers` explicit `layout_shadow_units` and `custom_binds` with `unit >= 4`,
+/// then selects active texture unit `0` without altering unit `0`'s texture binding.
 /// Safe no-op when `rt` or `GlDispatch` is inactive.
 pub fn pr_bind_gbuffer_read_samplers(rt: PassGraphRuntime) needs { gl_api.GlDispatch } {
     if !rt.ready || !rt.gbuffers_enabled || !rt.gbuffer_ready || !gl_api.GlDispatch.ready() {
@@ -5713,13 +5723,16 @@ pub fn pr_bind_gbuffer_read_samplers(rt: PassGraphRuntime) needs { gl_api.GlDisp
         }
         pi2 += 1u64
     }
+    gl_api.GlDispatch.active_texture(0u32)
 }
 
 /// Runs fullscreen `.Deferred` passes once per frame inside a `save_state`/`restore_state`
-/// firewall before translucent geometry (such as `gbuffers_water`), then re-binds canonical
-/// geometry read samplers on units `>= 4`. Later calls in the same frame and the matching
-/// `execute_with_targets` call skip `.Deferred` until the frame gate resets. Returns `true`
-/// when active (including when `.Deferred` already ran or the pack has no `.Deferred` passes).
+/// firewall before translucent geometry (such as `gbuffers_water`), snapshotting `depthtex0`
+/// into `depthtex1` once if allocated and pending before the first `.Deferred` draw, then
+/// re-binds canonical geometry read samplers on units `>= 4`. Later calls in the same frame and
+/// the matching `execute_with_targets` call skip `.Deferred` until the frame gate resets.
+/// Returns `true` when active (including when `.Deferred` already ran or the pack has no
+/// `.Deferred` passes).
 pub fn pr_run_deferred_before_water(mut rt: PassGraphRuntime) -> bool needs { gl_api.GlDispatch } {
     if !rt.ready || !rt.gbuffers_enabled || !rt.gbuffer_ready || !gl_api.GlDispatch.ready() {
         return false
@@ -5741,6 +5754,11 @@ pub fn pr_run_deferred_before_water(mut rt: PassGraphRuntime) -> bool needs { gl
     if has_def {
         let pre_frame: Option<gpu.StdUniformFrame> = pr_resolve_pregeom_frame(rt)
         gl_api.GlDispatch.save_state()
+        if !gate.depthtex1_copied {
+            if PassGraphRuntime.copy_depthtex1(rt) {
+                gate.depthtex1_copied = true
+            }
+        }
         gate.dirty_mip_main = gate.dirty_mip_main | rt.mipmaps.colortex_mask
         gate.dirty_mip_alt = gate.dirty_mip_alt | rt.mipmaps.colortex_mask
         pr_run_phase_passes(rt, mut gate, pre_frame, true)
@@ -5765,7 +5783,8 @@ pub fn pr_run_deferred_before_water(mut rt: PassGraphRuntime) -> bool needs { gl
 /// `execute_with_targets` and a newer MSFU packet or geometry-frame upload has since been
 /// staged, the unfinished gate and provisional custom-uniform state are automatically reset
 /// while keeping the newly staged frame, committed smoothing, and persistent targets intact.
-/// Returns `true` when active.
+/// Returns `true` when active and prepared, or `false` when inactive or when an auxiliary
+/// target clear is incomplete (leaving preparation pending for retry).
 pub fn PassGraphRuntime.begin_gbuffer_frame(mut rt: PassGraphRuntime) -> bool needs { gl_api.GlDispatch } {
     if !rt.ready || !rt.gbuffers_enabled || !rt.gbuffer_ready || !gl_api.GlDispatch.ready() {
         return false
@@ -5813,7 +5832,11 @@ pub fn PassGraphRuntime.begin_gbuffer_frame(mut rt: PassGraphRuntime) -> bool ne
             }
         }
     }
-    pr_run_bind_preamble(rt, false, false)
+    if !pr_run_bind_preamble(rt, false, false) {
+        pr_sync_from_gate(mut rt)
+        rt.last_error = "failed to clear auxiliary colortex targets"
+        return false
+    }
     pr_sync_from_gate(mut rt)
     pr_bind_gbuffer_read_samplers(rt)
     true
@@ -5824,7 +5847,8 @@ pub fn PassGraphRuntime.begin_gbuffer_frame(mut rt: PassGraphRuntime) -> bool ne
 /// bind per frame, uploads pending MSFU uniforms before draws; on the first G-buffer bind,
 /// clears \`depthtex0\`/\`depthtex1\` and configured \`colortex0..15\` targets and runs
 /// \`.ShadowComp\`/\`.Prepare\`; on entering translucent water stages, copies \`depthtex0\`
-/// into \`depthtex1\`. Returns \`false\` if inactive or if \`stage\` is not compiled.
+/// into \`depthtex1\`. Returns \`false\` if inactive, if \`stage\` is not compiled, or if an
+/// auxiliary target clear is incomplete (leaving preparation pending for retry).
 pub fn PassGraphRuntime.bind_stage_pass(rt: PassGraphRuntime, stage: str) -> bool needs { gl_api.GlDispatch } {
     if !rt.ready || !rt.gbuffers_enabled || !rt.gbuffer_ready || !gl_api.GlDispatch.ready() {
         return false
@@ -5850,7 +5874,9 @@ pub fn PassGraphRuntime.bind_stage_pass(rt: PassGraphRuntime, stage: str) -> boo
     }
     let is_shadow: bool = rt.passes[i].kind == .Shadow
     let is_translucent: bool = !is_shadow && pr_is_translucent_water_stage(stage)
-    pr_run_bind_preamble(rt, is_shadow, is_translucent)
+    if !pr_run_bind_preamble(rt, is_shadow, is_translucent) {
+        return false
+    }
     let plan: gpu.PassBindingPlan = copy_pass_binding_plan(rt.passes[i].bindings)
     let stage_fbo: u32 = if rt.passes[i].fbo != 0u32 {
         rt.passes[i].fbo
