@@ -9019,5 +9019,211 @@ public final class ProxyFactoryTest {
         eq(genBeforeRebindRace, alRebind.genBufferCalls, "stale decode after rebind allocates no buffer");
         check(!rebindPool.hasCachedBuffer(42L), "stale decode after rebind is not cached");
         rebindDisp.shutdown();
+
+        // 12. Null result from stale decode retries when same-hash epoch changed, and fails once otherwise.
+        RecordingOpenAlBackend alNull = new RecordingOpenAlBackend();
+        HostDiagRing nullDiag = new HostDiagRing();
+        final SoundCommandQueue.MinecraftSoundDispatcher nullDisp =
+                SoundCommandQueue.MinecraftSoundDispatcher.forOpenAl(alNull, nullDiag);
+        final long nullHashX = Xxh64.hash("demo:sounds/null_race_x.ogg");
+        final byte[] freshNullPcm = new byte[] { 42, 43, 44 };
+        nullDisp.registerAudioAsset(nullHashX, new byte[] { 1, 2 });
+        final CountDownLatch enteredNullDecode = new CountDownLatch(1);
+        final CountDownLatch releaseNullDecode = new CountDownLatch(1);
+        final AtomicInteger nullDecodeCalls = new AtomicInteger();
+        final AtomicReference<SoundCommandQueue.DispatchResult> nullRaceResult =
+                new AtomicReference<SoundCommandQueue.DispatchResult>();
+        final AtomicReference<Throwable> nullRaceErr = new AtomicReference<Throwable>();
+        nullDisp.setOggDecoder(new SoundCommandQueue.OggDecoder() {
+            @Override public SoundCommandQueue.PcmAudio decode(byte[] encodedBytes) {
+                nullDecodeCalls.incrementAndGet();
+                enteredNullDecode.countDown();
+                try {
+                    releaseNullDecode.await(10L, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                return null;
+            }
+        });
+        Thread nullWorker = new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    nullRaceResult.set(nullDisp.dispatch(oggCmd(nullHashX, 80L, false)));
+                } catch (Throwable t) {
+                    nullRaceErr.set(t);
+                }
+            }
+        }, "sound-null-decode-race-test");
+        nullWorker.start();
+        check(enteredNullDecode.await(10L, TimeUnit.SECONDS), "null decoder paused");
+        nullDisp.registerPcmAsset(nullHashX, SoundCommandQueue.PcmAudio.ofPcm8(1, 8000, freshNullPcm));
+        releaseNullDecode.countDown();
+        nullWorker.join(10000L);
+        check(nullRaceErr.get() == null, "null decode race worker threw no error: " + nullRaceErr.get());
+        eqResult(SoundCommandQueue.DispatchResult.DISPATCHED, nullRaceResult.get(),
+                "stale null decode retries and plays newly registered PCM");
+        eq(1, nullDecodeCalls.get(), "old decoder ran once before retry picked up registered PCM");
+        int nullBufX = alNull.nextBufferId - 1;
+        check(Arrays.equals(freshNullPcm, alNull.uploadedByBuffer.get(Integer.valueOf(nullBufX))),
+                "uploaded buffer matches replacement PCM");
+
+        // 12b. Null decode with only an unrelated-hash invalidation fails immediately on attempt 1.
+        final long nullHashY = Xxh64.hash("demo:sounds/null_race_y.ogg");
+        final long nullHashOther = Xxh64.hash("demo:sounds/null_race_other.ogg");
+        final AtomicInteger yCalls = new AtomicInteger();
+        nullDisp.registerAudioAsset(nullHashY, new byte[] { 9 });
+        nullDisp.setOggDecoder(new SoundCommandQueue.OggDecoder() {
+            @Override public SoundCommandQueue.PcmAudio decode(byte[] encodedBytes) {
+                yCalls.incrementAndGet();
+                nullDisp.registerPcmAsset(nullHashOther, SoundCommandQueue.PcmAudio.ofPcm8(1, 8000, new byte[] { 7 }));
+                return null;
+            }
+        });
+        eqResult(SoundCommandQueue.DispatchResult.FAILED, nullDisp.dispatch(oggCmd(nullHashY, 81L, false)),
+                "null decode without same-hash change returns FAILED");
+        eq(1, yCalls.get(), "unrelated invalidation does not retry null decode");
+
+        // 12c. Repeated null decodes with same-hash invalidation exhaust the 4-attempt budget.
+        final long nullHashZ = Xxh64.hash("demo:sounds/null_race_z.ogg");
+        final AtomicInteger zCalls = new AtomicInteger();
+        nullDisp.registerAudioAsset(nullHashZ, new byte[] { 10 });
+        nullDisp.setOggDecoder(new SoundCommandQueue.OggDecoder() {
+            @Override public SoundCommandQueue.PcmAudio decode(byte[] encodedBytes) {
+                int c = zCalls.incrementAndGet();
+                nullDisp.registerAudioAsset(nullHashZ, new byte[] { (byte) (10 + c) });
+                return null;
+            }
+        });
+        eqResult(SoundCommandQueue.DispatchResult.FAILED, nullDisp.dispatch(oggCmd(nullHashZ, 82L, false)),
+                "repeated invalidated null decodes exhaust retries and fail");
+        eq(4, zCalls.get(), "invalidated null decodes bounded to 4 attempts");
+        check(diagContains(nullDiag, "SOUND_OGG_RETRY_EXHAUSTED"), "exhausted null decodes logged warning");
+
+        // 12d. Concurrent shutdown while decoder blocks and returns null exits without retrying.
+        final long nullHashShut = Xxh64.hash("demo:sounds/null_race_shut.ogg");
+        final AtomicInteger shutCalls = new AtomicInteger();
+        nullDisp.registerAudioAsset(nullHashShut, new byte[] { 11 });
+        nullDisp.setOggDecoder(new SoundCommandQueue.OggDecoder() {
+            @Override public SoundCommandQueue.PcmAudio decode(byte[] encodedBytes) {
+                shutCalls.incrementAndGet();
+                nullDisp.shutdown();
+                return null;
+            }
+        });
+        eqResult(SoundCommandQueue.DispatchResult.FAILED, nullDisp.dispatch(oggCmd(nullHashShut, 83L, false)),
+                "null decode after concurrent shutdown returns FAILED");
+        eq(1, shutCalls.get(), "null decode after concurrent shutdown does not retry");
+
+        // 13. Shutdown retains retryable buffer deletes for bounded retry across repeated shutdown() calls.
+        RecordingOpenAlBackend alShut = new RecordingOpenAlBackend();
+        HostDiagRing shutDiag = new HostDiagRing();
+        SoundCommandQueue.MinecraftSoundDispatcher shutDisp =
+                SoundCommandQueue.MinecraftSoundDispatcher.forOpenAl(alShut, shutDiag);
+        SoundCommandQueue.OpenAlSourcePool shutPool = shutDisp.getOpenAlPool();
+        long sHashA = Xxh64.hash("demo:sounds/shut_a.ogg");
+        long sHashB = Xxh64.hash("demo:sounds/shut_b.ogg");
+        long sHashC = Xxh64.hash("demo:sounds/shut_c.ogg");
+        shutDisp.registerPcmAsset(sHashA, SoundCommandQueue.PcmAudio.ofPcm8(1, 8000, new byte[] { 1 }));
+        shutDisp.registerPcmAsset(sHashB, SoundCommandQueue.PcmAudio.ofPcm8(1, 8000, new byte[] { 2 }));
+        shutDisp.registerPcmAsset(sHashC, SoundCommandQueue.PcmAudio.ofPcm8(1, 8000, new byte[] { 3 }));
+        eqResult(SoundCommandQueue.DispatchResult.DISPATCHED, shutDisp.dispatch(oggCmd(sHashA, 90L, false)), "play sA");
+        int sBufA = alShut.nextBufferId - 1;
+        shutDisp.dispatch(oggCmd(sHashA, 90L, true));
+        eqResult(SoundCommandQueue.DispatchResult.DISPATCHED, shutDisp.dispatch(oggCmd(sHashB, 91L, false)), "play sB");
+        int sBufB = alShut.nextBufferId - 1;
+        shutDisp.dispatch(oggCmd(sHashB, 91L, true));
+        eqResult(SoundCommandQueue.DispatchResult.DISPATCHED, shutDisp.dispatch(oggCmd(sHashC, 92L, false)), "play sC");
+        int sBufC = alShut.nextBufferId - 1;
+        shutDisp.dispatch(oggCmd(sHashC, 92L, true));
+
+        // 13a. Move sBufC into pendingDeleteBuffers, then fail sBufA (cached) with AL_INVALID_OPERATION on 1st shutdown.
+        alShut.deleteBufferErrorId = sBufC;
+        alShut.deleteBufferErrorCode = SoundCommandQueue.AL_INVALID_OPERATION;
+        shutDisp.registerPcmAsset(sHashC, SoundCommandQueue.PcmAudio.ofPcm8(1, 8000, new byte[] { 4 }));
+        eq(1, shutPool.pendingDeleteBufferCount(), "sBufC staged in pendingDeleteBuffers");
+        alShut.deleteBufferErrorId = sBufA;
+        alShut.deleteBufferErrorCode = SoundCommandQueue.AL_INVALID_OPERATION;
+        shutDisp.shutdown();
+        check(shutDisp.isShutdown(), "dispatcher marked shutdown");
+        eq(0, shutPool.cachedBufferCount(), "buffer cache cleared on shutdown");
+        check(alShut.deletedBuffers.contains(Integer.valueOf(sBufB)), "sibling sBufB deleted on 1st shutdown");
+        check(alShut.deletedBuffers.contains(Integer.valueOf(sBufC)), "pending sBufC deleted on 1st shutdown");
+        check(alShut.liveBuffers.contains(Integer.valueOf(sBufA)), "failing sBufA still live after 1st shutdown");
+        eq(1, shutPool.pendingDeleteBufferCount(), "failing sBufA retained for shutdown retry");
+
+        // Clear AL_INVALID_OPERATION and call dispatcher.shutdown() a second time.
+        int delCallsBeforeRetry = alShut.deleteBufferCalls;
+        alShut.deleteBufferErrorCode = SoundCommandQueue.AL_NO_ERROR;
+        alShut.deleteBufferErrorId = 0;
+        shutDisp.shutdown();
+        check(alShut.deletedBuffers.contains(Integer.valueOf(sBufA)), "sBufA deleted on 2nd dispatcher shutdown");
+        eq(0, shutPool.pendingDeleteBufferCount(), "pending deletes empty after retry shutdown");
+        eq(delCallsBeforeRetry + 1, alShut.deleteBufferCalls, "only retained sBufA retried on 2nd shutdown");
+        check(alShut.liveBuffers.isEmpty(), "no live buffers remain after retry shutdown");
+
+        // Third shutdown is a complete no-op.
+        int delCallsAfterClean = alShut.deleteBufferCalls;
+        shutDisp.shutdown();
+        eq(delCallsAfterClean, alShut.deleteBufferCalls, "3rd shutdown is a no-op once clean");
+
+        // 13b. Persistent AL_INVALID_OPERATION is bounded by MAX_SHUTDOWN_DELETE_RETRIES and then dropped.
+        RecordingOpenAlBackend alBound = new RecordingOpenAlBackend();
+        HostDiagRing boundDiag = new HostDiagRing();
+        SoundCommandQueue.MinecraftSoundDispatcher boundDisp =
+                SoundCommandQueue.MinecraftSoundDispatcher.forOpenAl(alBound, boundDiag);
+        SoundCommandQueue.OpenAlSourcePool boundPool = boundDisp.getOpenAlPool();
+        long bHash = Xxh64.hash("demo:sounds/shut_bound.ogg");
+        boundDisp.registerPcmAsset(bHash, SoundCommandQueue.PcmAudio.ofPcm8(1, 8000, new byte[] { 5 }));
+        eqResult(SoundCommandQueue.DispatchResult.DISPATCHED, boundDisp.dispatch(oggCmd(bHash, 93L, false)), "play b");
+        int bBuf = alBound.nextBufferId - 1;
+        alBound.deleteBufferErrorId = bBuf;
+        alBound.deleteBufferErrorCode = SoundCommandQueue.AL_INVALID_OPERATION;
+        boundDisp.shutdown();
+        eq(1, boundPool.pendingDeleteBufferCount(), "persistent failure retained after initial shutdown");
+        int maxRetries = SoundCommandQueue.OpenAlSourcePool.MAX_SHUTDOWN_DELETE_RETRIES;
+        for (int r = 1; r < maxRetries; r++) {
+            boundDisp.shutdown();
+            eq(1, boundPool.pendingDeleteBufferCount(), "retained before reaching retry cap r=" + r);
+        }
+        boundDisp.shutdown();
+        eq(0, boundPool.pendingDeleteBufferCount(), "dropped after reaching MAX_SHUTDOWN_DELETE_RETRIES");
+        int callsAfterDrop = alBound.deleteBufferCalls;
+        boundDisp.shutdown();
+        eq(callsAfterDrop, alBound.deleteBufferCalls, "no further deletes after bounded retry exhaustion");
+        check(diagContains(boundDiag, "SOUND_AL_SHUTDOWN_FAILED"), "bounded retry drop logged warning");
+
+        // 13c. Non-retryable AL_INVALID_NAME on shutdown drops immediately; context loss clears retained IDs.
+        RecordingOpenAlBackend alNonRetry = new RecordingOpenAlBackend();
+        SoundCommandQueue.MinecraftSoundDispatcher nonRetryDisp =
+                SoundCommandQueue.MinecraftSoundDispatcher.forOpenAl(alNonRetry, null);
+        long nrHash = Xxh64.hash("demo:sounds/shut_nr.ogg");
+        nonRetryDisp.registerPcmAsset(nrHash, SoundCommandQueue.PcmAudio.ofPcm8(1, 8000, new byte[] { 6 }));
+        eqResult(SoundCommandQueue.DispatchResult.DISPATCHED, nonRetryDisp.dispatch(oggCmd(nrHash, 94L, false)), "play nr");
+        alNonRetry.deleteBufferErrorId = alNonRetry.nextBufferId - 1;
+        alNonRetry.deleteBufferErrorCode = SoundCommandQueue.AL_INVALID_NAME;
+        nonRetryDisp.shutdown();
+        eq(0, nonRetryDisp.getOpenAlPool().pendingDeleteBufferCount(), "AL_INVALID_NAME dropped immediately on shutdown");
+        int nrCalls = alNonRetry.deleteBufferCalls;
+        nonRetryDisp.shutdown();
+        eq(nrCalls, alNonRetry.deleteBufferCalls, "non-retryable shutdown not retried");
+
+        RecordingOpenAlBackend alLost = new RecordingOpenAlBackend();
+        HostDiagRing lostDiag = new HostDiagRing();
+        SoundCommandQueue.MinecraftSoundDispatcher lostDisp =
+                SoundCommandQueue.MinecraftSoundDispatcher.forOpenAl(alLost, lostDiag);
+        long lostHash = Xxh64.hash("demo:sounds/shut_lost.ogg");
+        lostDisp.registerPcmAsset(lostHash, SoundCommandQueue.PcmAudio.ofPcm8(1, 8000, new byte[] { 7 }));
+        eqResult(SoundCommandQueue.DispatchResult.DISPATCHED, lostDisp.dispatch(oggCmd(lostHash, 95L, false)), "play lost");
+        alLost.deleteBufferErrorId = alLost.nextBufferId - 1;
+        alLost.deleteBufferErrorCode = SoundCommandQueue.AL_INVALID_OPERATION;
+        lostDisp.shutdown();
+        eq(1, lostDisp.getOpenAlPool().pendingDeleteBufferCount(), "retained before context loss");
+        alLost.hasContext = false;
+        int lostCalls = alLost.deleteBufferCalls;
+        lostDisp.shutdown();
+        eq(0, lostDisp.getOpenAlPool().pendingDeleteBufferCount(), "cleared when context lost before retry");
+        eq(lostCalls, alLost.deleteBufferCalls, "no native delete called after context loss");
+        check(diagContains(lostDiag, "SOUND_AL_SHUTDOWN_NO_CONTEXT"), "context loss on retry logged warning");
     }
 }

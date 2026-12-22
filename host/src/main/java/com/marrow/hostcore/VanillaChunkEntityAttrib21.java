@@ -7,6 +7,7 @@ import java.lang.ref.Reference;
 import java.lang.ref.ReferenceQueue;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -643,6 +644,11 @@ public final class VanillaChunkEntityAttrib21 implements AutoCloseable {
      * Deletes all tracked sidecar VBOs and clears pending staged meshes while keeping
      * this manager open for subsequent uploads (for example across world reloads).
      *
+     * <p>For each verified live, still-owned VAO, disables attribute location {@code 5}
+     * and deletes its sidecar VBO while that VAO is bound so OpenGL clears the VAO's
+     * buffer reference immediately, then restores the caller's VAO binding. Destroyed
+     * or no-longer-owned VAOs have their sidecar VBOs deleted without binding.
+     *
      * @return number of sidecar VBOs deleted
      */
     public int releaseAll() {
@@ -652,28 +658,92 @@ public final class VanillaChunkEntityAttrib21 implements AutoCloseable {
             ownerToEntry.clear();
             return 0;
         }
+        int[] vaos = new int[count];
         int[] vbos = new int[count];
+        boolean[] stillOwned = new boolean[count];
         int idx = 0;
         for (Entry entry : vaoToEntry.values()) {
+            stillOwned[idx] = isEntryStillOwned(entry);
+            vaos[idx] = entry.vaoId;
+            vbos[idx] = entry.vboId;
             entry.active = false;
             entry.lruPrev = null;
             entry.lruNext = null;
-            vbos[idx++] = entry.vboId;
+            if (entry.ownerRef != null) {
+                entry.ownerRef.clear();
+            }
+            idx++;
         }
         lruHead = null;
         lruTail = null;
         vaoToEntry.clear();
         ownerToEntry.clear();
         int deleted = 0;
+        int savedVao = 0;
+        int currentBoundVao = 0;
+        boolean haveSavedVao = false;
+        boolean savedVaoFailed = false;
+        boolean vaoChanged = false;
         Throwable firstError = null;
-        for (int i = 0; i < idx; i++) {
-            try {
-                if (vbos[i] > 0) {
-                    gl.deleteBuffers(vbos[i]);
-                    deleted++;
+        try {
+            for (int i = 0; i < idx; i++) {
+                int vaoId = vaos[i];
+                if (stillOwned[i] && vaoId > 0) {
+                    boolean live = false;
+                    try {
+                        live = gl.isVertexArray(vaoId);
+                    } catch (Throwable t) {
+                        firstError = recordFailure(diag, "releaseAll.isVertexArray", null, firstError, t);
+                    }
+                    if (live) {
+                        if (!haveSavedVao && !savedVaoFailed) {
+                            try {
+                                savedVao = gl.getInteger(GL_VERTEX_ARRAY_BINDING);
+                                currentBoundVao = savedVao;
+                                haveSavedVao = true;
+                            } catch (Throwable t) {
+                                savedVaoFailed = true;
+                                firstError = recordFailure(diag, "releaseAll.getVao", null, firstError, t);
+                            }
+                        }
+                        if (haveSavedVao) {
+                            boolean bound = (currentBoundVao == vaoId);
+                            if (!bound) {
+                                try {
+                                    gl.bindVertexArray(vaoId);
+                                    currentBoundVao = vaoId;
+                                    vaoChanged = true;
+                                    bound = true;
+                                } catch (Throwable t) {
+                                    firstError = recordFailure(diag, "releaseAll.bindVao", null, firstError, t);
+                                }
+                            }
+                            if (bound) {
+                                try {
+                                    gl.disableVertexAttribArray(ATTR_LOC_MC_ENTITY);
+                                } catch (Throwable t) {
+                                    firstError = recordFailure(diag, "releaseAll.disableAttrib", null, firstError, t);
+                                }
+                            }
+                        }
+                    }
                 }
-            } catch (Throwable t) {
-                firstError = recordFailure(diag, "releaseAll.deleteBuffers", null, firstError, t);
+                try {
+                    if (vbos[i] > 0) {
+                        gl.deleteBuffers(vbos[i]);
+                        deleted++;
+                    }
+                } catch (Throwable t) {
+                    firstError = recordFailure(diag, "releaseAll.deleteBuffers", null, firstError, t);
+                }
+            }
+        } finally {
+            if (haveSavedVao && vaoChanged && currentBoundVao != savedVao) {
+                try {
+                    gl.bindVertexArray(savedVao);
+                } catch (Throwable t) {
+                    firstError = recordFailure(diag, "releaseAll.restoreVao", null, firstError, t);
+                }
             }
         }
         if (firstError != null) {
@@ -1012,37 +1082,69 @@ public final class VanillaChunkEntityAttrib21 implements AutoCloseable {
         }
     }
 
+    private boolean isEntryStillOwned(Entry entry) {
+        if (entry.ownerRef == null) {
+            return true;
+        }
+        Object owner = entry.ownerRef.get();
+        if (owner == null) {
+            return false;
+        }
+        MethodHandle getter = this.arrayObjectIdGetter;
+        if (getter == null) {
+            return true;
+        }
+        try {
+            return ((int) getter.invokeExact(owner)) == entry.vaoId;
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            logWarn(diag, "MC_ENTITY_GL_FAILED", "readArrayObjectId during detach failed: " + t);
+            return false;
+        }
+    }
+
     private void detachEntry(Entry entry) {
+        boolean stillOwned = isEntryStillOwned(entry);
         removeEntryMappings(entry);
 
         int savedVao = 0;
         boolean haveSavedVao = false;
         boolean vaoChanged = false;
+        boolean deleteAttempted = false;
         Throwable primary = null;
         Throwable restore = null;
         try {
-            savedVao = gl.getInteger(GL_VERTEX_ARRAY_BINDING);
-            haveSavedVao = true;
-            if (savedVao != entry.vaoId) {
-                gl.bindVertexArray(entry.vaoId);
-                vaoChanged = true;
+            if (stillOwned && entry.vaoId > 0 && gl.isVertexArray(entry.vaoId)) {
+                savedVao = gl.getInteger(GL_VERTEX_ARRAY_BINDING);
+                haveSavedVao = true;
+                if (savedVao != entry.vaoId) {
+                    gl.bindVertexArray(entry.vaoId);
+                    vaoChanged = true;
+                }
+                gl.disableVertexAttribArray(ATTR_LOC_MC_ENTITY);
             }
-            gl.disableVertexAttribArray(ATTR_LOC_MC_ENTITY);
+            // Delete while the verified live VAO is still bound so OpenGL releases its buffer reference.
+            deleteAttempted = true;
+            deleteBufferSafe(entry.vboId);
         } catch (Throwable t) {
             primary = t;
             throw rethrowUnchecked(t);
         } finally {
+            if (!deleteAttempted) {
+                try {
+                    deleteBufferSafe(entry.vboId);
+                } catch (Throwable t) {
+                    restore = recordFailure(diag, "detach.deleteBuffers", primary, restore, t);
+                }
+            }
             if (haveSavedVao && vaoChanged) {
                 try {
                     gl.bindVertexArray(savedVao);
                 } catch (Throwable t) {
                     restore = recordFailure(diag, "detach.restoreVao", primary, restore, t);
                 }
-            }
-            try {
-                deleteBufferSafe(entry.vboId);
-            } catch (Throwable t) {
-                restore = recordFailure(diag, "detach.deleteBuffers", primary, restore, t);
             }
             if (primary == null && restore != null) {
                 throw rethrowUnchecked(restore);
@@ -1208,6 +1310,15 @@ public final class VanillaChunkEntityAttrib21 implements AutoCloseable {
         int getInteger(int pname);
 
         /**
+         * Returns {@code true} when {@code vao} names a currently live vertex array object
+         * ({@code glIsVertexArray}). Defaults to {@code vao > 0} for implementations that do not
+         * track VAO deletion.
+         */
+        default boolean isVertexArray(int vao) {
+            return vao > 0;
+        }
+
+        /**
          * Sets the instancing divisor for attribute {@code index} ({@code glVertexAttribDivisor}).
          * Defaults to a no-op when {@code GL33} / {@code ARB_instanced_arrays} is absent.
          */
@@ -1225,12 +1336,20 @@ public final class VanillaChunkEntityAttrib21 implements AutoCloseable {
         private final MethodHandle glBindBuffer;
         private final MethodHandle glBufferData;
         private final MethodHandle glBindVertexArray;
+        private final MethodHandle glIsVertexArray;
         private final MethodHandle glEnableVertexAttribArray;
         private final MethodHandle glDisableVertexAttribArray;
         private final MethodHandle glVertexAttribPointer;
         private final MethodHandle glGetInteger;
-        private final MethodHandle glVertexAttribDivisor;
+        private final MethodHandle glVertexAttribDivisorCore;
+        private final MethodHandle glVertexAttribDivisorArb;
+        private final MethodHandle getCapabilities;
+        private final MethodHandle openGl33Getter;
+        private final MethodHandle arbInstancedGetter;
         private final HostDiagRing diag;
+
+        private Object lastCapabilities;
+        private MethodHandle glVertexAttribDivisor;
 
         private Lwjgl3SidecarGl(
                 MethodHandle glGenBuffers,
@@ -1238,23 +1357,34 @@ public final class VanillaChunkEntityAttrib21 implements AutoCloseable {
                 MethodHandle glBindBuffer,
                 MethodHandle glBufferData,
                 MethodHandle glBindVertexArray,
+                MethodHandle glIsVertexArray,
                 MethodHandle glEnableVertexAttribArray,
                 MethodHandle glDisableVertexAttribArray,
                 MethodHandle glVertexAttribPointer,
                 MethodHandle glGetInteger,
-                MethodHandle glVertexAttribDivisor,
+                MethodHandle glVertexAttribDivisorCore,
+                MethodHandle glVertexAttribDivisorArb,
+                MethodHandle getCapabilities,
+                MethodHandle openGl33Getter,
+                MethodHandle arbInstancedGetter,
                 HostDiagRing diag) {
             this.glGenBuffers = glGenBuffers;
             this.glDeleteBuffers = glDeleteBuffers;
             this.glBindBuffer = glBindBuffer;
             this.glBufferData = glBufferData;
             this.glBindVertexArray = glBindVertexArray;
+            this.glIsVertexArray = glIsVertexArray;
             this.glEnableVertexAttribArray = glEnableVertexAttribArray;
             this.glDisableVertexAttribArray = glDisableVertexAttribArray;
             this.glVertexAttribPointer = glVertexAttribPointer;
             this.glGetInteger = glGetInteger;
-            this.glVertexAttribDivisor = glVertexAttribDivisor;
+            this.glVertexAttribDivisorCore = glVertexAttribDivisorCore;
+            this.glVertexAttribDivisorArb = glVertexAttribDivisorArb;
+            this.getCapabilities = getCapabilities;
+            this.openGl33Getter = openGl33Getter;
+            this.arbInstancedGetter = arbInstancedGetter;
             this.diag = diag;
+            resolveDivisorHandle();
         }
 
         /** Binds LWJGL 3 entry points from {@code loader}, or returns {@code null} when unavailable. */
@@ -1267,11 +1397,12 @@ public final class VanillaChunkEntityAttrib21 implements AutoCloseable {
             Class<?> arbVao = loadClassOptional("org.lwjgl.opengl.ARBVertexArrayObject", cl);
             Class<?> gl33 = loadClassOptional("org.lwjgl.opengl.GL33", cl);
             Class<?> arbInstanced = loadClassOptional("org.lwjgl.opengl.ARBInstancedArrays", cl);
+            Class<?> glClass = loadClassOptional("org.lwjgl.opengl.GL", cl);
             if (gl11 == null || gl15 == null || gl20 == null || (gl30 == null && arbVao == null)) {
                 logInfo(diag, "MC_ENTITY_LWJGL3_UNAVAILABLE", "LWJGL 3 OpenGL classes unavailable");
                 return null;
             }
-            return bindFromClasses(gl11, gl15, gl20, gl30, arbVao, gl33, arbInstanced, diag);
+            return bindFromClasses(gl11, gl15, gl20, gl30, arbVao, gl33, arbInstanced, glClass, diag);
         }
 
         static Lwjgl3SidecarGl bindFromClasses(
@@ -1282,6 +1413,19 @@ public final class VanillaChunkEntityAttrib21 implements AutoCloseable {
                 Class<?> arbVao,
                 Class<?> gl33,
                 Class<?> arbInstanced,
+                HostDiagRing diag) {
+            return bindFromClasses(gl11, gl15, gl20, gl30, arbVao, gl33, arbInstanced, null, diag);
+        }
+
+        static Lwjgl3SidecarGl bindFromClasses(
+                Class<?> gl11,
+                Class<?> gl15,
+                Class<?> gl20,
+                Class<?> gl30,
+                Class<?> arbVao,
+                Class<?> gl33,
+                Class<?> arbInstanced,
+                Class<?> glClass,
                 HostDiagRing diag) {
             if (gl11 == null || gl15 == null || gl20 == null) {
                 return null;
@@ -1298,6 +1442,9 @@ public final class VanillaChunkEntityAttrib21 implements AutoCloseable {
                     MethodType.methodType(void.class, int.class, ByteBuffer.class, int.class));
             MethodHandle bindVao = findStaticPair(
                     pub, gl30, "glBindVertexArray", arbVao, "glBindVertexArray", voidInt);
+            MethodHandle isVao = findStaticPair(
+                    pub, gl30, "glIsVertexArray", arbVao, "glIsVertexArray",
+                    MethodType.methodType(boolean.class, int.class));
             MethodHandle enableAttr = findStaticOptional(
                     pub, gl20, "glEnableVertexAttribArray", voidInt);
             MethodHandle disableAttr = findStaticOptional(
@@ -1314,11 +1461,105 @@ public final class VanillaChunkEntityAttrib21 implements AutoCloseable {
                 logInfo(diag, "MC_ENTITY_LWJGL3_BIND_FAILED", "Required LWJGL 3 sidecar GL methods missing");
                 return null;
             }
-            MethodHandle divisor = findStaticPair(
-                    pub, gl33, "glVertexAttribDivisor", arbInstanced, "glVertexAttribDivisorARB", voidIntInt);
+            MethodHandle coreDivisor = findStaticOptional(pub, gl33, "glVertexAttribDivisor", voidIntInt);
+            MethodHandle arbDivisor = findStaticOptional(
+                    pub, arbInstanced, "glVertexAttribDivisorARB", voidIntInt);
+            MethodHandle getCaps = null;
+            MethodHandle openGl33Get = null;
+            MethodHandle arbInstancedGet = null;
+            if (glClass != null && (coreDivisor != null || arbDivisor != null)) {
+                try {
+                    Method m = glClass.getMethod("getCapabilities");
+                    Class<?> capsClass = m.getReturnType();
+                    MethodHandle rawGetCaps = findStaticOptional(
+                            pub, glClass, "getCapabilities", MethodType.methodType(capsClass));
+                    if (rawGetCaps != null) {
+                        getCaps = rawGetCaps.asType(MethodType.methodType(Object.class));
+                        openGl33Get = findBooleanGetterOptional(pub, capsClass, "OpenGL33");
+                        arbInstancedGet = findBooleanGetterOptional(pub, capsClass, "GL_ARB_instanced_arrays");
+                    }
+                } catch (NoSuchMethodException | LinkageError ignored) {
+                    // Leave capability handles null so unsupported divisor calls are skipped.
+                }
+            }
             return new Lwjgl3SidecarGl(
-                    genBuf, delBuf, bindBuf, bufData, bindVao,
-                    enableAttr, disableAttr, attrPtr, getInt, divisor, diag);
+                    genBuf, delBuf, bindBuf, bufData, bindVao, isVao,
+                    enableAttr, disableAttr, attrPtr, getInt,
+                    coreDivisor, arbDivisor, getCaps, openGl33Get, arbInstancedGet, diag);
+        }
+
+        /** Clears cached context capability selection (call after recreating an OpenGL context). */
+        public void invalidateCapabilities() {
+            this.lastCapabilities = null;
+            this.glVertexAttribDivisor = null;
+        }
+
+        boolean hasVertexAttribDivisor() {
+            return resolveDivisorHandle() != null;
+        }
+
+        private MethodHandle resolveDivisorHandle() {
+            if (getCapabilities == null
+                    || (glVertexAttribDivisorCore == null && glVertexAttribDivisorArb == null)) {
+                return null;
+            }
+            Object caps;
+            try {
+                caps = getCapabilities.invokeExact();
+            } catch (IllegalStateException e) {
+                // No OpenGL context is current on this thread yet; retry on next call.
+                return null;
+            } catch (Throwable t) {
+                if (t instanceof Error) {
+                    throw (Error) t;
+                }
+                return null;
+            }
+            if (caps == null) {
+                return null;
+            }
+            if (caps != lastCapabilities) {
+                glVertexAttribDivisor = selectDivisorHandle(caps);
+                lastCapabilities = caps;
+            }
+            return glVertexAttribDivisor;
+        }
+
+        private MethodHandle selectDivisorHandle(Object caps) {
+            if (glVertexAttribDivisorCore != null && readCapability(openGl33Getter, caps)) {
+                return glVertexAttribDivisorCore;
+            }
+            if (glVertexAttribDivisorArb != null && readCapability(arbInstancedGetter, caps)) {
+                return glVertexAttribDivisorArb;
+            }
+            return null;
+        }
+
+        private static boolean readCapability(MethodHandle getter, Object caps) {
+            if (getter == null || caps == null) {
+                return false;
+            }
+            try {
+                return (boolean) getter.invokeExact(caps);
+            } catch (Throwable t) {
+                if (t instanceof Error) {
+                    throw (Error) t;
+                }
+                return false;
+            }
+        }
+
+        private static MethodHandle findBooleanGetterOptional(
+                MethodHandles.Lookup pub, Class<?> capsClass, String fieldName) {
+            if (capsClass == null) {
+                return null;
+            }
+            try {
+                MethodHandle raw = pub.findGetter(capsClass, fieldName, boolean.class);
+                return raw.asType(MethodType.methodType(boolean.class, Object.class));
+            } catch (NoSuchFieldException | IllegalAccessException | LinkageError e) {
+                return null;
+            }
         }
 
         @Override public int genBuffers() {
@@ -1349,6 +1590,14 @@ public final class VanillaChunkEntityAttrib21 implements AutoCloseable {
             catch (Throwable t) { throw wrapFailure(diag, "glBindVertexArray", t); }
         }
 
+        @Override public boolean isVertexArray(int vao) {
+            if (vao <= 0 || glIsVertexArray == null) {
+                return false;
+            }
+            try { return (boolean) glIsVertexArray.invokeExact(vao); }
+            catch (Throwable t) { throw wrapFailure(diag, "glIsVertexArray", t); }
+        }
+
         @Override public void enableVertexAttribArray(int index) {
             try { glEnableVertexAttribArray.invokeExact(index); }
             catch (Throwable t) { throw wrapFailure(diag, "glEnableVertexAttribArray", t); }
@@ -1371,10 +1620,11 @@ public final class VanillaChunkEntityAttrib21 implements AutoCloseable {
         }
 
         @Override public void vertexAttribDivisor(int index, int divisor) {
-            if (glVertexAttribDivisor == null) {
+            MethodHandle handle = resolveDivisorHandle();
+            if (handle == null) {
                 return;
             }
-            try { glVertexAttribDivisor.invokeExact(index, divisor); }
+            try { handle.invokeExact(index, divisor); }
             catch (Throwable t) { throw wrapFailure(diag, "glVertexAttribDivisor", t); }
         }
     }

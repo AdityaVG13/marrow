@@ -782,6 +782,7 @@ public final class SoundCommandQueue {
         private final Map<Long, SourceSlot> voiceToSlot = new HashMap<Long, SourceSlot>();
         private final LinkedHashMap<Long, Integer> bufferCache;
         private static final int MAX_AL_ERROR_DRAIN = 8;
+        static final int MAX_SHUTDOWN_DELETE_RETRIES = 4;
 
         private static final class DecodeGeneration {
             long epoch;
@@ -794,6 +795,7 @@ public final class SoundCommandQueue {
         private long useSeq;
         private long evictedCount;
         private long reclaimedCount;
+        private int shutdownDeleteRetries;
         private boolean shutdown;
 
         /** Creates a pool with {@link #MAX_CONCURRENT_SOURCES} sources and {@link #MAX_CACHED_BUFFERS} buffers. */
@@ -912,6 +914,16 @@ public final class SoundCommandQueue {
                 }
                 gen.waiters++;
                 return gen.epoch;
+            }
+        }
+
+        boolean hasDecodeEpochChanged(long assetHash, long expectedEpoch) {
+            synchronized (lock) {
+                if (shutdown) {
+                    return false;
+                }
+                DecodeGeneration gen = activeDecodes.get(Long.valueOf(assetHash));
+                return gen == null || gen.epoch != expectedEpoch;
             }
         }
 
@@ -1233,12 +1245,15 @@ public final class SoundCommandQueue {
 
         /**
          * Stops all active sources and deletes every allocated OpenAL source and
-         * buffer owned by this pool (idempotent). If the OpenAL context was already
-         * destroyed, logs a warning and clears Java-side bookkeeping without calling
-         * into {@code AL10}.
+         * buffer owned by this pool (idempotent once cleanup completes). Retryable
+         * buffer delete failures while a context is live remain queued for bounded
+         * retry on subsequent {@code shutdown()} calls. If the OpenAL context was
+         * already destroyed, logs a warning and clears Java-side bookkeeping without
+         * calling into {@code AL10}.
          */
         public void shutdown() {
             synchronized (lock) {
+                boolean wasShutdown = shutdown;
                 shutdown = true;
                 activeDecodes.clear();
                 failedDeletesThisCall.clear();
@@ -1252,48 +1267,66 @@ public final class SoundCommandQueue {
                             "OpenAL context lost before shutdown; skipping native delete for "
                                     + slots.size() + " sources and "
                                     + (bufferCache.size() + pendingDeleteBuffers.size()) + " buffers");
-                } else {
-                    for (int i = 0; i < slots.size(); i++) {
-                        SourceSlot slot = slots.get(i);
-                        try {
-                            backend.sourceStop(slot.sourceId);
-                        } catch (Throwable t) {
-                            if (t instanceof VirtualMachineError) {
-                                throw (VirtualMachineError) t;
-                            }
-                            logWarn(diag, "SOUND_AL_SHUTDOWN_FAILED",
-                                    "alSourceStop(" + slot.sourceId + ") failed: " + t);
+                    slots.clear();
+                    voiceToSlot.clear();
+                    bufferCache.clear();
+                    pendingDeleteBuffers.clear();
+                    return;
+                }
+                for (int i = 0; i < slots.size(); i++) {
+                    SourceSlot slot = slots.get(i);
+                    try {
+                        backend.sourceStop(slot.sourceId);
+                    } catch (Throwable t) {
+                        if (t instanceof VirtualMachineError) {
+                            throw (VirtualMachineError) t;
                         }
-                        try {
-                            backend.sourcei(slot.sourceId, AL_BUFFER, 0);
-                        } catch (Throwable t) {
-                            if (t instanceof VirtualMachineError) {
-                                throw (VirtualMachineError) t;
-                            }
-                            logWarn(diag, "SOUND_AL_SHUTDOWN_FAILED",
-                                    "alSourcei(AL_BUFFER=0) failed on " + slot.sourceId + ": " + t);
-                        }
-                        try {
-                            backend.deleteSource(slot.sourceId);
-                        } catch (Throwable t) {
-                            if (t instanceof VirtualMachineError) {
-                                throw (VirtualMachineError) t;
-                            }
-                            logWarn(diag, "SOUND_AL_SHUTDOWN_FAILED",
-                                    "alDeleteSources(" + slot.sourceId + ") failed: " + t);
-                        }
+                        logWarn(diag, "SOUND_AL_SHUTDOWN_FAILED",
+                                "alSourceStop(" + slot.sourceId + ") failed: " + t);
                     }
-                    for (Integer bufId : bufferCache.values()) {
-                        deleteBufferSafely(bufId.intValue());
+                    try {
+                        backend.sourcei(slot.sourceId, AL_BUFFER, 0);
+                    } catch (Throwable t) {
+                        if (t instanceof VirtualMachineError) {
+                            throw (VirtualMachineError) t;
+                        }
+                        logWarn(diag, "SOUND_AL_SHUTDOWN_FAILED",
+                                "alSourcei(AL_BUFFER=0) failed on " + slot.sourceId + ": " + t);
                     }
-                    for (Integer bufId : pendingDeleteBuffers) {
-                        deleteBufferSafely(bufId.intValue());
+                    try {
+                        backend.deleteSource(slot.sourceId);
+                    } catch (Throwable t) {
+                        if (t instanceof VirtualMachineError) {
+                            throw (VirtualMachineError) t;
+                        }
+                        logWarn(diag, "SOUND_AL_SHUTDOWN_FAILED",
+                                "alDeleteSources(" + slot.sourceId + ") failed: " + t);
                     }
                 }
                 slots.clear();
                 voiceToSlot.clear();
-                bufferCache.clear();
-                pendingDeleteBuffers.clear();
+                if (!bufferCache.isEmpty()) {
+                    pendingDeleteBuffers.addAll(bufferCache.values());
+                    bufferCache.clear();
+                }
+                if (!pendingDeleteBuffers.isEmpty()) {
+                    Iterator<Integer> it = pendingDeleteBuffers.iterator();
+                    while (it.hasNext()) {
+                        if (deleteBufferSafely(it.next().intValue())) {
+                            it.remove();
+                        }
+                    }
+                    if (!pendingDeleteBuffers.isEmpty() && wasShutdown) {
+                        shutdownDeleteRetries++;
+                        if (shutdownDeleteRetries >= MAX_SHUTDOWN_DELETE_RETRIES) {
+                            logWarn(diag, "SOUND_AL_SHUTDOWN_FAILED",
+                                    "Dropping " + pendingDeleteBuffers.size()
+                                            + " OpenAL buffer(s) after " + shutdownDeleteRetries
+                                            + " failed shutdown delete retries");
+                            pendingDeleteBuffers.clear();
+                        }
+                    }
+                }
             }
         }
 
@@ -2526,9 +2559,15 @@ public final class SoundCommandQueue {
                     return cached;
                 }
                 long epoch = openAlPool.beginDecode(cmd.soundHash);
+                if (epoch < 0L) {
+                    return DispatchResult.FAILED;
+                }
                 try {
                     PcmAudio pcm = resolvePcmAudio(cmd.soundHash);
                     if (pcm == null) {
+                        if (openAlPool.hasDecodeEpochChanged(cmd.soundHash, epoch)) {
+                            continue;
+                        }
                         return DispatchResult.FAILED;
                     }
                     DispatchResult played = openAlPool.playIfEpochMatches(cmd, pcm, epoch);
@@ -2862,7 +2901,8 @@ public final class SoundCommandQueue {
                 collectFailedStopsLocked(null, snapshot);
                 collectAndClearTrackedStopsLocked(snapshot);
             }
-            if (alreadyShutdown && snapshot.isEmpty()) {
+            boolean hasPendingAlDeletes = openAlPool != null && openAlPool.pendingDeleteBufferCount() > 0;
+            if (alreadyShutdown && snapshot.isEmpty() && !hasPendingAlDeletes) {
                 return;
             }
             try {
@@ -2886,7 +2926,7 @@ public final class SoundCommandQueue {
             } finally {
                 finishStops(snapshot);
             }
-            if (!alreadyShutdown && openAlPool != null) {
+            if (openAlPool != null && (!alreadyShutdown || openAlPool.pendingDeleteBufferCount() > 0)) {
                 openAlPool.shutdown();
             }
         }
