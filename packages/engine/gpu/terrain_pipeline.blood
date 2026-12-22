@@ -74,6 +74,7 @@ pub const MMDL2_REGION_MAX_BYTES: u64 = 67_108_864u64
 
 priv const VTP_RAW_NONE: u64 = std.u64.MAX
 priv const VTP_RAW_EMPTY: u32 = std.u32.MAX
+priv const VTP_PARKED_OVERFLOW_BYTES: u64 = std.u64.MAX
 priv const VTP_RAW_MIN_BUCKETS: u64 = 16u64
 priv const VTP_RAW_SECTION_VOL: u64 = 4096u64
 priv const VTP_RAW_MAX_STATES: u64 = 65_536u64
@@ -676,16 +677,24 @@ priv fn vtp_deferred_upsert(
     })
 }
 
-priv fn vtp_deferred_remove_key(mut list: Vec<VtpDeferredJob>, key: chunk.SectionKey) -> bool {
+priv fn vtp_deferred_take_key(
+    mut list: Vec<VtpDeferredJob>,
+    key: chunk.SectionKey,
+) -> Option<VtpDeferredJob> {
     let i: u64 = 0u64
     while i < list.len() {
         if list[i].key == key {
+            let entry: VtpDeferredJob = list[i]
             vtp_deferred_swap_remove(mut list, i)
-            return true
+            return .Some(entry)
         }
         i += 1u64
     }
-    false
+    .None
+}
+
+priv fn vtp_deferred_remove_key(mut list: Vec<VtpDeferredJob>, key: chunk.SectionKey) -> bool {
+    vtp_deferred_take_key(mut list, key).is_some()
 }
 
 priv fn vtp_deferred_remove_chunk(mut list: Vec<VtpDeferredJob>, dim: i32, cx: i32, cz: i32) {
@@ -708,6 +717,256 @@ priv fn vtp_deferred_remove_world(mut list: Vec<VtpDeferredJob>, dim: i32) {
         } else {
             i += 1u64
         }
+    }
+}
+
+/// Lazily allocated open-addressed set of live `chunk.SectionKey` entries tracked in `scheduler`.
+priv struct VtpKeySet {
+    /// Dense array of distinct tracked section keys.
+    pub entries: Vec<chunk.SectionKey>,
+    /// Power-of-two linear-probing table mapping `SectionKey` to `entries` index (or `VTP_RAW_EMPTY`).
+    pub buckets: Vec<u32>,
+}
+
+priv fn vtp_key_set_new() -> VtpKeySet {
+    VtpKeySet {
+        entries: Vec.new<chunk.SectionKey>(),
+        buckets: Vec.new<u32>(),
+    }
+}
+
+priv fn vtp_key_set_clear(mut set: VtpKeySet) {
+    set.entries.clear()
+    set.buckets.clear()
+}
+
+priv fn vtp_key_set_find_bucket(set: VtpKeySet, key: chunk.SectionKey) -> u64 {
+    let cap: u64 = set.buckets.len()
+    if cap == 0u64 || set.entries.is_empty() {
+        return VTP_RAW_NONE
+    }
+    let mask: u64 = cap - 1u64
+    let slot: u64 = chunk.SectionKey.hash_u64(key) & mask
+    let probes: u64 = 0u64
+    while probes < cap {
+        let idx: u32 = set.buckets[slot]
+        if idx == VTP_RAW_EMPTY {
+            return VTP_RAW_NONE
+        }
+        let iu: u64 = idx.to_u64()
+        if iu < set.entries.len() && set.entries[iu] == key {
+            return slot
+        }
+        slot = (slot + 1u64) & mask
+        probes += 1u64
+    }
+    VTP_RAW_NONE
+}
+
+priv fn vtp_key_set_rehash(mut set: VtpKeySet, target_cap: u64) {
+    let cap: u64 = VTP_RAW_MIN_BUCKETS
+    while cap < target_cap && cap <= (std.u64.MAX >> 1u64) {
+        cap = cap << 1u64
+    }
+    let next_buckets: Vec<u32> = Vec.filled<u32>(cap, VTP_RAW_EMPTY)
+    let mask: u64 = cap - 1u64
+    let n: u64 = set.entries.len()
+    let i: u64 = 0u64
+    while i < n {
+        let slot: u64 = chunk.SectionKey.hash_u64(set.entries[i]) & mask
+        while next_buckets[slot] != VTP_RAW_EMPTY {
+            slot = (slot + 1u64) & mask
+        }
+        next_buckets[slot] = i.to_u32()
+        i += 1u64
+    }
+    set.buckets = move next_buckets
+}
+
+priv fn vtp_key_set_insert(mut set: VtpKeySet, key: chunk.SectionKey) {
+    if vtp_key_set_find_bucket(set, key) != VTP_RAW_NONE {
+        return
+    }
+    let need_buckets: u64 = (set.entries.len() + 1u64) << 1u64
+    if set.buckets.len() < need_buckets {
+        let next_cap: u64 = if set.buckets.is_empty() {
+            VTP_RAW_MIN_BUCKETS
+        } else {
+            set.buckets.len() << 1u64
+        }
+        vtp_key_set_rehash(mut set, if next_cap > need_buckets { next_cap } else { need_buckets })
+    }
+    let new_idx: u64 = set.entries.len()
+    set.entries.push(key)
+    let mask: u64 = set.buckets.len() - 1u64
+    let slot: u64 = chunk.SectionKey.hash_u64(key) & mask
+    while set.buckets[slot] != VTP_RAW_EMPTY {
+        slot = (slot + 1u64) & mask
+    }
+    set.buckets[slot] = new_idx.to_u32()
+}
+
+priv fn vtp_key_set_swap_remove(mut set: VtpKeySet, idx: u64) {
+    let last_idx: u64 = set.entries.len() - 1u64
+    let fallback: chunk.SectionKey = chunk.SectionKey.new(0i32, 0i32, 0i32, 0i32)
+    let last_val: chunk.SectionKey = try {
+        set.entries.pop()?
+    } catch {
+        std.NotFound { .. } => fallback,
+    }
+    if idx < last_idx {
+        set.entries[idx] = last_val
+    }
+}
+
+priv fn vtp_key_set_remove_key(mut set: VtpKeySet, key: chunk.SectionKey) {
+    let bucket: u64 = vtp_key_set_find_bucket(set, key)
+    if bucket == VTP_RAW_NONE {
+        return
+    }
+    let idx: u64 = set.buckets[bucket].to_u64()
+    let last_idx: u64 = set.entries.len() - 1u64
+    if idx < last_idx {
+        let moved_key: chunk.SectionKey = set.entries[last_idx]
+        let moved_bucket: u64 = vtp_key_set_find_bucket(set, moved_key)
+        set.entries[idx] = moved_key
+        if moved_bucket != VTP_RAW_NONE {
+            set.buckets[moved_bucket] = idx.to_u32()
+        }
+    }
+    let _: chunk.SectionKey = try {
+        set.entries.pop()?
+    } catch {
+        std.NotFound { .. } => chunk.SectionKey.new(0i32, 0i32, 0i32, 0i32),
+    }
+    if set.entries.is_empty() {
+        set.buckets.clear()
+        return
+    }
+    let cap: u64 = set.buckets.len()
+    let mask: u64 = cap - 1u64
+    let hole: u64 = bucket
+    let cur: u64 = (hole + 1u64) & mask
+    while set.buckets[cur] != VTP_RAW_EMPTY {
+        let moved_idx: u32 = set.buckets[cur]
+        let home: u64 = chunk.SectionKey.hash_u64(set.entries[moved_idx.to_u64()]) & mask
+        let dist_cur_hole: u64 = (cur + cap - hole) & mask
+        let dist_cur_home: u64 = (cur + cap - home) & mask
+        if dist_cur_hole <= dist_cur_home {
+            set.buckets[hole] = moved_idx
+            hole = cur
+        }
+        cur = (cur + 1u64) & mask
+    }
+    set.buckets[hole] = VTP_RAW_EMPTY
+}
+
+priv fn vtp_key_set_remove_chunk(mut set: VtpKeySet, dim: i32, cx: i32, cz: i32) {
+    if set.entries.is_empty() {
+        return
+    }
+    let removed: bool = false
+    let i: u64 = 0u64
+    while i < set.entries.len() {
+        let k: chunk.SectionKey = set.entries[i]
+        if k.dim == dim && k.sx == cx && k.sz == cz {
+            vtp_key_set_swap_remove(mut set, i)
+            removed = true
+        } else {
+            i += 1u64
+        }
+    }
+    if removed {
+        if set.entries.is_empty() {
+            set.buckets.clear()
+        } else {
+            vtp_key_set_rehash(mut set, set.buckets.len())
+        }
+    }
+}
+
+priv fn vtp_key_set_remove_world(mut set: VtpKeySet, dim: i32) {
+    if set.entries.is_empty() {
+        return
+    }
+    let removed: bool = false
+    let i: u64 = 0u64
+    while i < set.entries.len() {
+        if set.entries[i].dim == dim {
+            vtp_key_set_swap_remove(mut set, i)
+            removed = true
+        } else {
+            i += 1u64
+        }
+    }
+    if removed {
+        if set.entries.is_empty() {
+            set.buckets.clear()
+        } else {
+            vtp_key_set_rehash(mut set, set.buckets.len())
+        }
+    }
+}
+
+priv fn vtp_checked_add_step_i32(coord: i32, step: i32) -> Option<i32> {
+    if step < 0i32 && coord == std.i32.MIN {
+        return .None
+    }
+    if step > 0i32 && coord == std.i32.MAX {
+        return .None
+    }
+    .Some(coord + step)
+}
+
+priv fn vtp_key_set_record_block_halos(
+    mut set: VtpKeySet,
+    sched: chunk.MeshScheduler,
+    dim: i32,
+    bx: i32,
+    by: i32,
+    bz: i32,
+) {
+    let sx: i32 = prim.floor_div_i32(bx, 16i32)
+    let sy: i32 = prim.floor_div_i32(by, 16i32)
+    let sz: i32 = prim.floor_div_i32(bz, 16i32)
+    let lx: i32 = prim.floor_mod_i32(bx, 16i32)
+    let ly: i32 = prim.floor_mod_i32(by, 16i32)
+    let lz: i32 = prim.floor_mod_i32(bz, 16i32)
+
+    let ox: i32 = if lx == 0i32 { -1i32 } else if lx == 15i32 { 1i32 } else { 0i32 }
+    let oy: i32 = if ly == 0i32 { -1i32 } else if ly == 15i32 { 1i32 } else { 0i32 }
+    let oz: i32 = if lz == 0i32 { -1i32 } else if lz == 15i32 { 1i32 } else { 0i32 }
+
+    let ax: i32 = 0i32
+    while ax < 2i32 {
+        if ax == 0i32 || ox != 0i32 {
+            let dx: i32 = if ax == 1i32 { ox } else { 0i32 }
+            if vtp_checked_add_step_i32(sx, dx) is .Some(nx) {
+                let ay: i32 = 0i32
+                while ay < 2i32 {
+                    if ay == 0i32 || oy != 0i32 {
+                        let dy: i32 = if ay == 1i32 { oy } else { 0i32 }
+                        if vtp_checked_add_step_i32(sy, dy) is .Some(ny) {
+                            let az: i32 = 0i32
+                            while az < 2i32 {
+                                if az == 0i32 || oz != 0i32 {
+                                    let dz: i32 = if az == 1i32 { oz } else { 0i32 }
+                                    if vtp_checked_add_step_i32(sz, dz) is .Some(nz) {
+                                        let key: chunk.SectionKey = chunk.SectionKey.new(dim, nx, ny, nz)
+                                        if sched.contains(key) {
+                                            vtp_key_set_insert(mut set, key)
+                                        }
+                                    }
+                                }
+                                az += 1i32
+                            }
+                        }
+                    }
+                    ay += 1i32
+                }
+            }
+        }
+        ax += 1i32
     }
 }
 
@@ -1323,6 +1582,8 @@ pub struct VesselTerrainPipeline {
     priv mmdl2_table: chunk.BlockModelTable,
     /// Lazily populated interior voxel store for `ingest_section_mc17_raw` / `ingest_section_mc21_raw`.
     priv raw_sections: VtpRawSectionStore,
+    /// Lazily populated set of distinct section keys currently tracked in `scheduler`.
+    priv sched_keys: VtpKeySet,
     /// Oversized async raw sections parked outside `scheduler` until data, pack, or budget changes.
     priv parked_oversized: Vec<VtpParkedSection>,
     /// Raw sections parked outside `scheduler` after region-capacity exhaustion until a region frees or their target region exists.
@@ -1712,6 +1973,7 @@ pub fn VesselTerrainPipeline.with_config(raw_cfg: TerrainPipelineConfig) -> Vess
         mmdl2_flags_lut: Vec.new<u8>(),
         mmdl2_table: chunk.BlockModelTable.new(),
         raw_sections: vtp_raw_store_new(),
+        sched_keys: vtp_key_set_new(),
         parked_oversized: Vec.new<VtpParkedSection>(),
         parked_region: Vec.new<VtpDeferredJob>(),
         retry_jobs: Vec.new<VtpDeferredJob>(),
@@ -1944,6 +2206,7 @@ pub fn VesselTerrainPipeline.destroy(mut pipe: VesselTerrainPipeline) needs { gl
     }
     pipe.scheduler = chunk.MeshScheduler.new(cfg.max_sections)
     vtp_raw_clear(mut pipe.raw_sections)
+    vtp_key_set_clear(mut pipe.sched_keys)
     pipe.parked_oversized.clear()
     pipe.parked_region.clear()
     pipe.retry_jobs.clear()
@@ -2036,10 +2299,11 @@ priv fn vtp_unpark_oversized(mut pipe: VesselTerrainPipeline, force_all: bool) {
     while i < pipe.parked_oversized.len() {
         let entry: VtpParkedSection = pipe.parked_oversized[i]
         let cur_gen: u64 = pipe.scheduler.generation_of(entry.key)
+        let is_overflow: bool = entry.required_bytes == VTP_PARKED_OVERFLOW_BYTES
         let still_staged: bool = vtp_raw_find(pipe.raw_sections, entry.key) != VTP_RAW_NONE
-        if !still_staged || cur_gen != entry.generation {
+        if cur_gen != entry.generation || (!is_overflow && !still_staged) {
             vtp_parked_swap_remove(mut pipe.parked_oversized, i)
-        } else if force_all || entry.required_bytes <= cap_bytes {
+        } else if force_all || (!is_overflow && entry.required_bytes <= cap_bytes) {
             vtp_parked_swap_remove(mut pipe.parked_oversized, i)
             vtp_retire_and_requeue_job(mut pipe.scheduler, entry.key, entry.generation, false)
         } else {
@@ -2117,11 +2381,17 @@ priv fn vtp_mark_raw_neighbors_dirty(
                                     && pipe.scheduler.contains(nb_key)
                                 {
                                     vtp_parked_remove_key(mut pipe.parked_oversized, nb_key)
-                                    let _: bool = vtp_deferred_remove_key(mut pipe.parked_region, nb_key)
+                                    let parked_imm: bool = match vtp_deferred_take_key(mut pipe.parked_region, nb_key) {
+                                        .Some(entry) => {
+                                            entry.immediate
+                                                && pipe.scheduler.generation_of(nb_key) == entry.generation
+                                        },
+                                        .None => false,
+                                    }
                                     let _: u64 = VesselTerrainPipeline.ingest_section_data(
                                         mut pipe,
                                         nb_key,
-                                        immediate,
+                                        immediate || parked_imm,
                                     )
                                 }
                             }
@@ -2137,17 +2407,22 @@ priv fn vtp_mark_raw_neighbors_dirty(
 }
 
 /// Attaches or replaces the optional `MMDL2` custom-model pack used by
-/// `rebuild_and_upload_budgeted`. Passing an empty pack reverts to `chunk.mesh_section_fast`.
+/// `rebuild_and_upload_budgeted`. Passing an empty pack clears via `clear_mmdl2_pack`
+/// (invalidating resident meshes and requeuing tracked scheduler sections) before assigning the
+/// pack and reverting to `chunk.mesh_section_fast`.
 /// Holds no GPU handles and is preserved across `destroy` and `init`.
 pub fn VesselTerrainPipeline.set_mmdl2_pack(
     mut pipe: VesselTerrainPipeline,
     move pack: chunk.Mmdl2Pack,
 ) {
+    if pack.states.is_empty() {
+        VesselTerrainPipeline.clear_mmdl2_pack(mut pipe)
+        pipe.mmdl2_pack = move pack
+        return
+    }
     pipe.mmdl2_pack = move pack
     vtp_rebuild_mmdl2_tables(mut pipe)
-    if !pipe.mmdl2_pack.states.is_empty() {
-        vtp_unpark_oversized(mut pipe, true)
-    }
+    vtp_unpark_oversized(mut pipe, true)
 }
 
 /// Clears any attached `MMDL2` custom-model pack and invalidates resident meshes so stale
@@ -2155,7 +2430,9 @@ pub fn VesselTerrainPipeline.set_mmdl2_pack(
 ///
 /// Preserves existing region GPU buffer handles for deletion on the next region upload or
 /// `destroy` call so callers outside a GL context can clear the pack without leaking handles.
-/// Any staged raw sections are marked dirty so installing a new pack rebuilds them.
+/// Advances and requeues every tracked scheduler section once (including staged raw,
+/// provider-supplied, parked, and in-flight keys) so subsequent rebuilds regenerate geometry and
+/// stale pending results are rejected.
 pub fn VesselTerrainPipeline.clear_mmdl2_pack(mut pipe: VesselTerrainPipeline) {
     pipe.mmdl2_pack = chunk.Mmdl2Pack.new()
     pipe.mmdl2_flags_lut.clear()
@@ -2184,12 +2461,24 @@ pub fn VesselTerrainPipeline.clear_mmdl2_pack(mut pipe: VesselTerrainPipeline) {
     pipe.stats.vram_cap_bytes = 0u64
     pipe.parked_oversized.clear()
     pipe.parked_region.clear()
-    let n_raw: u64 = pipe.raw_sections.entries.len()
+    let pruned: bool = false
     let si: u64 = 0u64
-    while si < n_raw {
-        let key: chunk.SectionKey = pipe.raw_sections.entries[si].key
-        let _: u64 = VesselTerrainPipeline.ingest_section_data(mut pipe, key, false)
-        si += 1u64
+    while si < pipe.sched_keys.entries.len() {
+        let key: chunk.SectionKey = pipe.sched_keys.entries[si]
+        if pipe.scheduler.contains(key) {
+            let _: u64 = chunk.mark_dirty_async(mut pipe.scheduler, key)
+            si += 1u64
+        } else {
+            vtp_key_set_swap_remove(mut pipe.sched_keys, si)
+            pruned = true
+        }
+    }
+    if pruned {
+        if pipe.sched_keys.entries.is_empty() {
+            pipe.sched_keys.buckets.clear()
+        } else {
+            vtp_key_set_rehash(mut pipe.sched_keys, pipe.sched_keys.buckets.len())
+        }
     }
 }
 
@@ -2332,11 +2621,15 @@ pub fn VesselTerrainPipeline.ingest_section_data(
     key: chunk.SectionKey,
     immediate: bool,
 ) -> u64 {
-    if immediate {
+    let gen: u64 = if immediate {
         chunk.mark_dirty_immediate(mut pipe.scheduler, key)
     } else {
         chunk.mark_dirty_async(mut pipe.scheduler, key)
     }
+    if gen > 0u64 {
+        vtp_key_set_insert(mut pipe.sched_keys, key)
+    }
+    gen
 }
 
 /// Unpacks a uniform single-value section into `dst` via `chunk.unpack_section_single_val`
@@ -2642,7 +2935,11 @@ pub fn VesselTerrainPipeline.mark_block_dirty(
     bz: i32,
     immediate: bool,
 ) -> u32 {
-    chunk.mark_block_dirty_with_halos(mut pipe.scheduler, dim, bx, by, bz, immediate)
+    let marked: u32 = chunk.mark_block_dirty_with_halos(mut pipe.scheduler, dim, bx, by, bz, immediate)
+    if marked > 0u32 {
+        vtp_key_set_record_block_halos(mut pipe.sched_keys, pipe.scheduler, dim, bx, by, bz)
+    }
+    marked
 }
 
 /// Sets optional `SEC_FLAG_BYPASS_MASK` bits (beacon, tall entity, always visible) on a tracked
@@ -3509,9 +3806,11 @@ priv fn vtp_pack_scratch_to_tv20(
 /// Commits an already-meshed `chunk.MesherScratch` and 36-bit `vis_mask_36` for `key` at
 /// `generation`, rejecting stale or duplicate generations without modifying GPU buffers.
 ///
-/// Allocates or updates the section's `TerrainVertex20` slice in its owning `8x4x8`
-/// `RegionArena` (frees any stale slice when `scratch.total_quads == 0`) and updates
-/// `pipe.scheduler`, `pipe.stats`, and the cull grid dirty flag.
+/// When `scratch.overflowed` is `true`, preserves any previously uploaded mesh, parks the failed
+/// generation until section data, neighbor halos, or the attached pack changes, and returns
+/// `(false, 0, 0, 0, false)`. Otherwise allocates or updates the section's `TerrainVertex20` slice
+/// in its owning `8x4x8` `RegionArena` (frees any stale slice when `scratch.total_quads == 0`) and
+/// updates `pipe.scheduler`, `pipe.stats`, and the cull grid dirty flag.
 pub fn VesselTerrainPipeline.commit_section_mesh(
     mut pipe: VesselTerrainPipeline,
     key: chunk.SectionKey,
@@ -3545,6 +3844,13 @@ pub fn VesselTerrainPipeline.commit_section_mesh(
         }
     }
 
+    if scratch.overflowed {
+        vtp_key_set_insert(mut pipe.sched_keys, key)
+        vtp_retire_parked_job(mut pipe.scheduler, key, generation)
+        vtp_parked_upsert(mut pipe.parked_oversized, key, generation, VTP_PARKED_OVERFLOW_BYTES)
+        return (false, 0u64, 0u32, 0u32, false)
+    }
+
     let ri: u32 = vtp_acquire_region(mut pipe, key.dim, rc.0, rc.1, rc.2)
     if ri == VTP_REGION_NONE {
         return (false, 0u64, 0u32, 0u32, false)
@@ -3571,6 +3877,7 @@ pub fn VesselTerrainPipeline.commit_section_mesh(
             pipe.stats.stale_dropped = prim.sat_add_u64(pipe.stats.stale_dropped, 1u64)
             return (false, 0u64, 0u32, 0u32, true)
         }
+        vtp_key_set_insert(mut pipe.sched_keys, key)
         pipe.cull_grid_dirty = true
         vtp_sync_vram_stats(mut pipe)
         return (true, 0u64, 0u32, 0u32, false)
@@ -3639,6 +3946,7 @@ pub fn VesselTerrainPipeline.commit_section_mesh(
         return (false, 0u64, up_res.1, up_res.2, true)
     }
 
+    vtp_key_set_insert(mut pipe.sched_keys, key)
     pipe.stats.bytes_uploaded = prim.sat_add_u64(pipe.stats.bytes_uploaded, total_bytes)
     pipe.cull_grid_dirty = true
     vtp_sync_vram_stats(mut pipe)
@@ -3787,6 +4095,7 @@ pub fn VesselTerrainPipeline.rebuild_and_upload_budgeted_with_mmdl2(
                 rstats.missing_skipped += 1u32
                 if !vtp_is_section_tracked(pipe, job.key) {
                     let _: bool = chunk.on_section_unload(mut pipe.scheduler, job.key)
+                    vtp_key_set_remove_key(mut pipe.sched_keys, job.key)
                 }
                 ji += 1u64
                 continue
@@ -3801,6 +4110,14 @@ pub fn VesselTerrainPipeline.rebuild_and_upload_budgeted_with_mmdl2(
                 blended_water,
                 mut scratch,
             )
+            if scratch.overflowed {
+                scratch.overflowed = false
+                vtp_retire_parked_job(mut pipe.scheduler, job.key, job.generation)
+                vtp_parked_upsert(mut pipe.parked_oversized, job.key, job.generation, VTP_PARKED_OVERFLOW_BYTES)
+                rstats.alloc_failed += 1u32
+                ji += 1u64
+                continue
+            }
             let vis: u64 = chunk.compute_cave_visibility_36bit(pipe.section_scratch[0u64])
             let bytes: u64 = scratch.total_bytes()
             let _: bool = pipe.budget.try_consume(bytes, true)
@@ -3863,6 +4180,7 @@ pub fn VesselTerrainPipeline.rebuild_and_upload_budgeted_with_mmdl2(
             rstats.missing_skipped += 1u32
             if !vtp_is_section_tracked(pipe, job.key) {
                 let _: bool = chunk.on_section_unload(mut pipe.scheduler, job.key)
+                vtp_key_set_remove_key(mut pipe.sched_keys, job.key)
             }
             continue
         }
@@ -3876,6 +4194,13 @@ pub fn VesselTerrainPipeline.rebuild_and_upload_budgeted_with_mmdl2(
             blended_water,
             mut scratch,
         )
+        if scratch.overflowed {
+            scratch.overflowed = false
+            vtp_retire_parked_job(mut pipe.scheduler, job.key, job.generation)
+            vtp_parked_upsert(mut pipe.parked_oversized, job.key, job.generation, VTP_PARKED_OVERFLOW_BYTES)
+            rstats.alloc_failed += 1u32
+            continue
+        }
         let bytes: u64 = scratch.total_bytes()
         if !pipe.budget.try_consume(bytes, false) {
             let _: u64 = chunk.mark_dirty_async(mut pipe.scheduler, job.key)
@@ -4008,6 +4333,7 @@ pub fn VesselTerrainPipeline.rebuild_and_upload_mmdl2_budgeted(
         if raw_idx == VTP_RAW_NONE {
             if !vtp_is_section_tracked(pipe, job.key) {
                 let _: bool = chunk.on_section_unload(mut pipe.scheduler, job.key)
+                vtp_key_set_remove_key(mut pipe.sched_keys, job.key)
             }
             continue
         }
@@ -4048,6 +4374,12 @@ pub fn VesselTerrainPipeline.rebuild_and_upload_mmdl2_budgeted(
                 white,
                 mut scratch,
             )
+        }
+        if scratch.overflowed {
+            scratch.overflowed = false
+            vtp_retire_parked_job(mut pipe.scheduler, job.key, job.generation)
+            vtp_parked_upsert(mut pipe.parked_oversized, job.key, job.generation, VTP_PARKED_OVERFLOW_BYTES)
+            continue
         }
         let bytes: u64 = scratch.total_bytes()
         if job.immediate {
@@ -4134,6 +4466,7 @@ pub fn VesselTerrainPipeline.on_section_unload(
 ) -> bool needs { gl_api.GlDispatch } {
     let key: chunk.SectionKey = chunk.SectionKey.new(dim, sx, sy, sz)
     let sched_removed: bool = chunk.on_section_unload(mut pipe.scheduler, key)
+    vtp_key_set_remove_key(mut pipe.sched_keys, key)
     let prev_po: u64 = pipe.parked_oversized.len()
     vtp_parked_remove_key(mut pipe.parked_oversized, key)
     let po_removed: bool = pipe.parked_oversized.len() < prev_po
@@ -4208,6 +4541,7 @@ pub fn VesselTerrainPipeline.on_chunk_unload(
     cz: i32,
 ) -> u32 needs { gl_api.GlDispatch } {
     let sched_removed: u32 = chunk.on_chunk_unload(mut pipe.scheduler, dim, cx, cz)
+    vtp_key_set_remove_chunk(mut pipe.sched_keys, dim, cx, cz)
     vtp_parked_remove_chunk(mut pipe.parked_oversized, dim, cx, cz)
     vtp_deferred_remove_chunk(mut pipe.parked_region, dim, cx, cz)
     let removed_halos: Vec<VtpRemovedSectionHalo> = Vec.new<VtpRemovedSectionHalo>()
@@ -4297,6 +4631,7 @@ pub fn VesselTerrainPipeline.on_world_unload(
     dim: i32,
 ) -> u32 needs { gl_api.GlDispatch } {
     let sched_removed: u32 = chunk.on_world_unload(mut pipe.scheduler, dim)
+    vtp_key_set_remove_world(mut pipe.sched_keys, dim)
     vtp_parked_remove_world(mut pipe.parked_oversized, dim)
     vtp_deferred_remove_world(mut pipe.parked_region, dim)
     let raw_removed: u32 = vtp_raw_remove_world(mut pipe.raw_sections, dim)

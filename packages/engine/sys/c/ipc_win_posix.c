@@ -401,9 +401,9 @@ static int msys_http_is_digit(uint8_t c) {
     return c >= (uint8_t)'0' && c <= (uint8_t)'9';
 }
 
-// Validates RFC 9112 status-line: "HTTP/" DIGIT "." DIGIT SP 3DIGIT [ SP reason-phrase ].
+// Validates RFC 9112 status-line: "HTTP/" DIGIT "." DIGIT SP 3DIGIT SP [ reason-phrase ].
 static int msys_http_valid_status_line(const uint8_t *buf, size_t len) {
-    if (len < 12u) return 0;
+    if (len < 13u) return 0;
     if (memcmp(buf, "HTTP/", 5u) != 0) return 0;
     if (!msys_http_is_digit(buf[5]) || buf[6] != (uint8_t)'.' || !msys_http_is_digit(buf[7])) {
         return 0;
@@ -412,7 +412,6 @@ static int msys_http_valid_status_line(const uint8_t *buf, size_t len) {
     if (!msys_http_is_digit(buf[9]) || !msys_http_is_digit(buf[10]) || !msys_http_is_digit(buf[11])) {
         return 0;
     }
-    if (len == 12u) return 1;
     if (buf[12] != (uint8_t)' ') return 0;
     for (size_t i = 13u; i < len; i++) {
         uint8_t c = buf[i];

@@ -529,6 +529,21 @@ void msys_wp_destroy(MsysWpHandle h, int32_t drain_first) {
     struct MsysWpPool *cand = msys_wp_lookup_locked(idx, gen);
     if (cand && g_tls_current_pool != cand) {
         p = cand;
+        // Stop and discard under g_wp_reg_lock -> p->lock before unregistering
+        // so no worker can dequeue a discarded task after h becomes invalid.
+        msys_wp_lock(&p->lock);
+        p->stopping = 1;
+        if (drain_first == 0) {
+            p->discarding = 1;
+            p->head = 0u;
+            p->tail = 0u;
+            p->queued = 0u;
+            if (p->active == 0u && p->drain_waiters > 0u) {
+                msys_wp_cv_wake_all(&p->cv_idle);
+            }
+        }
+        msys_wp_cv_wake_all(&p->cv_work);
+        msys_wp_unlock(&p->lock);
         p->destroying = 1;
         g_wp_slots[idx].pool = NULL;
         g_wp_slots[idx].reserved = 0;
@@ -538,20 +553,6 @@ void msys_wp_destroy(MsysWpHandle h, int32_t drain_first) {
     if (!p) {
         return;
     }
-
-    msys_wp_lock(&p->lock);
-    p->stopping = 1;
-    if (drain_first == 0) {
-        p->discarding = 1;
-        p->head = 0u;
-        p->tail = 0u;
-        p->queued = 0u;
-        if (p->active == 0u && p->drain_waiters > 0u) {
-            msys_wp_cv_wake_all(&p->cv_idle);
-        }
-    }
-    msys_wp_cv_wake_all(&p->cv_work);
-    msys_wp_unlock(&p->lock);
 
     msys_wp_join_range(p, p->worker_count);
 

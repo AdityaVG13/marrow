@@ -4520,3 +4520,478 @@ test "VesselTerrainPipeline on_section_unload evicts single section, dirties tou
     gl_api.mock_gl_close(move s)
 }
 
+test "VesselTerrainPipeline preserves immediate priority of parked neighbor on unload" {
+    let raw_pack: Vec<u8> = vtp_t_encode_mmdl2(vtp_t_make_baked_cube_mmdl2_pack())
+    let crc_pack: u32 = std.hash.crc32(raw_pack.view_of())
+    let palette: [u16; 2] = [0u16, 1u16]
+    let empty_u8: [u8; 0] = []
+    let empty_u32: [u32; 0] = []
+
+    // Nonzero voxel on the +X face (x=15) of X=7 touches neighbor X=8 across the region boundary.
+    let vox_px: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+    vox_px[(8u64 << 8u64) | (8u64 << 4u64) | 15u64] = 1u8
+    let packed_px: Vec<u64> = vtp_t_pack_mc21_bpe4(vox_px.view_of())
+
+    let vox_mid: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+    vox_mid[(8u64 << 8u64) | (8u64 << 4u64) | 8u64] = 1u8
+    let packed_mid: Vec<u64> = vtp_t_pack_mc21_bpe4(vox_mid.view_of())
+
+    let cfg: TerrainPipelineConfig = vtp_t_small_cfg()
+    cfg.max_regions = 1u64
+
+    let k8: chunk.SectionKey = chunk.SectionKey.new(0i32, 8i32, 0i32, 0i32)
+
+    let s = gl_api.mock_gl_new()
+    provide { gl_api.MockGlDispatch(s) } {
+        let pipe: VesselTerrainPipeline = VesselTerrainPipeline.with_config(cfg)
+        assert pipe.init(true)
+        assert pipe.set_mmdl2_bytes_with_crc32(raw_pack.view_of(), crc_pack)
+        pipe.set_camera(7i32, 0i32, 0i32)
+
+        assert pipe.ingest_section_mc21_raw(
+            0i32, 7i32, 0i32, 0i32,
+            4u8, packed_px.view_of(), 2u32, palette,
+            empty_u8, empty_u8, 0u8, 0u8, empty_u32, true,
+        ) > 0u64
+        assert pipe.rebuild_and_upload_mmdl2_budgeted(4u32) == 1u32
+        assert pipe.active_region_count == 1u32 && pipe.active_sections == 1u32
+
+        // Park an immediate edit at X=8 near the camera with zero async section budget.
+        pipe.set_camera(8i32, 0i32, 0i32)
+        pipe.budget = chunk.UploadBudget.new(0u64, 0u32)
+        assert pipe.ingest_section_mc21_raw(
+            0i32, 8i32, 0i32, 0i32,
+            4u8, packed_mid.view_of(), 2u32, palette,
+            empty_u8, empty_u8, 0u8, 0u8, empty_u32, true,
+        ) > 0u64
+        assert pipe.scheduler.is_immediate_queued(k8)
+        assert pipe.rebuild_and_upload_mmdl2_budgeted(4u32) == 0u32
+        assert !pipe.scheduler.is_queued(k8) && !pipe.scheduler.is_in_flight(k8)
+
+        // Single-section unload of X=7 dirties X=8 before freeing the slot; X=8 must stay immediate.
+        assert pipe.on_section_unload(0i32, 7i32, 0i32, 0i32)
+        assert pipe.active_region_count == 0u32
+        assert pipe.scheduler.is_immediate_queued(k8)
+        assert pipe.rebuild_and_upload_mmdl2_budgeted(4u32) == 1u32
+        assert pipe.active_region_count == 1u32 && pipe.active_sections == 1u32
+        assert pipe.scheduler.quad_count_of(k8) == 6u32
+
+        // Same scenario via on_chunk_unload.
+        assert pipe.on_section_unload(0i32, 8i32, 0i32, 0i32)
+        assert pipe.active_region_count == 0u32
+        pipe.set_camera(7i32, 0i32, 0i32)
+        assert pipe.ingest_section_mc21_raw(
+            0i32, 7i32, 0i32, 0i32,
+            4u8, packed_px.view_of(), 2u32, palette,
+            empty_u8, empty_u8, 0u8, 0u8, empty_u32, true,
+        ) > 0u64
+        assert pipe.rebuild_and_upload_mmdl2_budgeted(4u32) == 1u32
+        pipe.set_camera(8i32, 0i32, 0i32)
+        assert pipe.ingest_section_mc21_raw(
+            0i32, 8i32, 0i32, 0i32,
+            4u8, packed_mid.view_of(), 2u32, palette,
+            empty_u8, empty_u8, 0u8, 0u8, empty_u32, true,
+        ) > 0u64
+        assert pipe.rebuild_and_upload_mmdl2_budgeted(4u32) == 0u32
+        assert pipe.on_chunk_unload(0i32, 7i32, 0i32) == 1u32
+        assert pipe.scheduler.is_immediate_queued(k8)
+        assert pipe.rebuild_and_upload_mmdl2_budgeted(4u32) == 1u32
+        assert pipe.scheduler.quad_count_of(k8) == 6u32
+
+        // An async-parked neighbor must remain async (not promoted to immediate) when X=7 unloads.
+        assert pipe.on_section_unload(0i32, 8i32, 0i32, 0i32)
+        pipe.budget = chunk.UploadBudget.new(4_096u64, 4u32)
+        pipe.set_camera(7i32, 0i32, 0i32)
+        assert pipe.ingest_section_mc21_raw(
+            0i32, 7i32, 0i32, 0i32,
+            4u8, packed_px.view_of(), 2u32, palette,
+            empty_u8, empty_u8, 0u8, 0u8, empty_u32, true,
+        ) > 0u64
+        assert pipe.rebuild_and_upload_mmdl2_budgeted(4u32) == 1u32
+        pipe.set_camera(8i32, 0i32, 0i32)
+        assert pipe.ingest_section_mc21_raw(
+            0i32, 8i32, 0i32, 0i32,
+            4u8, packed_mid.view_of(), 2u32, palette,
+            empty_u8, empty_u8, 0u8, 0u8, empty_u32, false,
+        ) > 0u64
+        assert pipe.rebuild_and_upload_mmdl2_budgeted(4u32) == 0u32
+        assert !pipe.scheduler.is_queued(k8)
+        assert pipe.on_section_unload(0i32, 7i32, 0i32, 0i32)
+        assert pipe.scheduler.is_queued(k8) && !pipe.scheduler.is_immediate_queued(k8)
+
+        pipe.destroy()
+        assert gl_api.mock_gl_live_count(s) == 0u64
+    }
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}
+
+test "VesselTerrainPipeline clear_mmdl2_pack advances and requeues provider and in-flight keys" {
+    let raw_full: Vec<u8> = vtp_t_encode_mmdl2(vtp_t_make_mmdl2_pack())
+    let crc_full: u32 = std.hash.crc32(raw_full.view_of())
+    let tbl: chunk.BlockModelTable = vtp_t_make_table()
+    let sec: chunk.PaddedSection18 = chunk.PaddedSection18.new()
+    sec.fill_light(0u8, 15u8)
+    sec.set(5i32, 0i32, 5i32, VTP_T_STONE, VTP_T_F_STONE, 0xF0u8, chunk.TINT_WHITE)
+    sec.set(5i32, 1i32, 5i32, VTP_T_SLAB, VTP_T_F_CUSTOM_SOLID, 0xF0u8, chunk.TINT_WHITE)
+    sec.set(1i32, 0i32, 1i32, VTP_T_FLOWER, VTP_T_F_CUSTOM_CUTOUT, 0xF0u8, chunk.TINT_WHITE)
+
+    let sc_stale: chunk.MesherScratch = chunk.MesherScratch.new()
+    chunk.mesh_section_fast(sec, tbl, 3u16, mut sc_stale)
+    assert sc_stale.total_quads == 6u32
+
+    let palette: [u16; 2] = [0u16, 1u16]
+    let empty_u8: [u8; 0] = []
+    let empty_u32: [u32; 0] = []
+    let vox_mid: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+    vox_mid[(8u64 << 8u64) | (8u64 << 4u64) | 8u64] = 1u8
+    let packed_mid: Vec<u64> = vtp_t_pack_mc21_bpe4(vox_mid.view_of())
+
+    let k_prov: chunk.SectionKey = chunk.SectionKey.new(0i32, 0i32, 0i32, 0i32)
+    let k_inflight: chunk.SectionKey = chunk.SectionKey.new(0i32, 3i32, 0i32, 0i32)
+    let k_raw: chunk.SectionKey = chunk.SectionKey.new(0i32, 1i32, 0i32, 0i32)
+    let k_q_imm: chunk.SectionKey = chunk.SectionKey.new(0i32, 2i32, 0i32, 0i32)
+    let k_blk: chunk.SectionKey = chunk.SectionKey.new(0i32, -1i32, 0i32, 0i32)
+    let k_gone: chunk.SectionKey = chunk.SectionKey.new(0i32, 9i32, 0i32, 0i32)
+    let k_direct: chunk.SectionKey = chunk.SectionKey.new(0i32, 10i32, 0i32, 0i32)
+
+    let s = gl_api.mock_gl_new()
+    provide { gl_api.MockGlDispatch(s) } {
+        let pipe: VesselTerrainPipeline = VesselTerrainPipeline.with_config(vtp_t_small_cfg())
+        assert pipe.init(true)
+        assert pipe.set_mmdl2_bytes_with_crc32(raw_full.view_of(), crc_full)
+        pipe.set_camera(0i32, 0i32, 0i32)
+
+        // Build a resident provider-supplied section with the attached MMDL2 pack (13 quads).
+        assert pipe.ingest_section_data(k_prov, true) > 0u64
+        let r0: TerrainRebuildStats = pipe.rebuild_and_upload_budgeted(
+            0i32, 0i32, 0i32, 4u32, tbl,
+            |k: chunk.SectionKey, mut dst: chunk.PaddedSection18| -> bool {
+                if k == k_prov {
+                    vtp_t_copy_section_into(sec, mut dst)
+                    true
+                } else {
+                    false
+                }
+            },
+        )
+        assert r0.immediate_rebuilt == 1u32
+        assert pipe.active_sections == 1u32 && pipe.regions[0u64].sec_total_quads[0u64] == 13u32
+
+        // Dispatch an in-flight provider section without committing yet.
+        let g_in: u64 = pipe.ingest_section_data(k_inflight, false)
+        let one: [chunk.MeshJob; 1] = [chunk.MeshJob.empty()]
+        assert chunk.pop_next_batch(mut pipe.scheduler, 0i32, 0i32, 0i32, 1u32, mut one) == 1u32
+        assert one[0u64].key == k_inflight && one[0u64].generation == g_in
+        assert pipe.scheduler.is_in_flight(k_inflight) && !pipe.scheduler.is_queued(k_inflight)
+
+        // Stage a raw section, an immediate queued section, and a block-boundary halo key.
+        assert pipe.ingest_section_mc21_raw(
+            0i32, 1i32, 0i32, 0i32,
+            4u8, packed_mid.view_of(), 2u32, palette,
+            empty_u8, empty_u8, 0u8, 0u8, empty_u32, false,
+        ) > 0u64
+        assert pipe.ingest_section_data(k_q_imm, true) > 0u64
+        assert pipe.scheduler.is_immediate_queued(k_q_imm)
+        assert pipe.mark_block_dirty(0i32, 0i32, 8i32, 8i32, false) == 2u32
+
+        // Add and unload two sections (one via pipeline, one directly on scheduler) to ensure no resurrection.
+        assert pipe.ingest_section_data(k_gone, false) > 0u64
+        assert pipe.on_section_unload(0i32, 9i32, 0i32, 0i32)
+        assert pipe.ingest_section_data(k_direct, false) > 0u64
+        assert chunk.on_section_unload(mut pipe.scheduler, k_direct)
+
+        let g_prov_before: u64 = pipe.scheduler.generation_of(k_prov)
+        let g_raw_before: u64 = pipe.scheduler.generation_of(k_raw)
+        let g_imm_before: u64 = pipe.scheduler.generation_of(k_q_imm)
+        let g_blk_before: u64 = pipe.scheduler.generation_of(k_blk)
+        let max_before: u64 = std.num.max<u64>(
+            std.num.max<u64>(g_prov_before, g_in),
+            std.num.max<u64>(g_raw_before, std.num.max<u64>(g_imm_before, g_blk_before)),
+        )
+
+        // Add a fresh probe bump for k_direct already consumed max_before + 2, so inspect via delta on a probe key after clear.
+        assert pipe.scheduler.len() == 5u64
+        pipe.clear_mmdl2_pack()
+        assert !pipe.has_mmdl2_pack()
+        assert pipe.active_sections == 0u32 && pipe.active_region_count == 0u32
+        assert !pipe.is_ready_to_render()
+        assert !pipe.scheduler.contains(k_gone)
+        assert !pipe.scheduler.contains(k_direct)
+
+        let g_prov_after: u64 = pipe.scheduler.generation_of(k_prov)
+        let g_in_after: u64 = pipe.scheduler.generation_of(k_inflight)
+        let g_raw_after: u64 = pipe.scheduler.generation_of(k_raw)
+        let g_imm_after: u64 = pipe.scheduler.generation_of(k_q_imm)
+        let g_blk_after: u64 = pipe.scheduler.generation_of(k_blk)
+        assert g_prov_after > max_before && pipe.scheduler.is_queued(k_prov)
+        assert g_in_after > max_before && pipe.scheduler.is_queued(k_inflight)
+        assert g_raw_after > max_before && pipe.scheduler.is_queued(k_raw)
+        assert g_imm_after > max_before && pipe.scheduler.is_immediate_queued(k_q_imm)
+        assert g_blk_after > max_before && pipe.scheduler.is_queued(k_blk)
+
+        // Each of the 5 live scheduler keys is advanced exactly once (including raw + provider + in-flight).
+        let min_after: u64 = std.num.min<u64>(
+            std.num.min<u64>(g_prov_after, g_in_after),
+            std.num.min<u64>(g_raw_after, std.num.min<u64>(g_imm_after, g_blk_after)),
+        )
+        let max_after: u64 = std.num.max<u64>(
+            std.num.max<u64>(g_prov_after, g_in_after),
+            std.num.max<u64>(g_raw_after, std.num.max<u64>(g_imm_after, g_blk_after)),
+        )
+        assert max_after - min_after == 4u64
+        assert pipe.scheduler.stats.queued_immediate == 1u64
+        assert pipe.scheduler.stats.queued_async == 4u64
+
+        // Pending stale provider result from before clear must be rejected without restoring geometry.
+        let stale_before: u64 = pipe.stats.stale_dropped
+        let stale_res: (bool, u64, u32, u32, bool) = pipe.commit_section_mesh(k_inflight, g_in, CAVE_VIS_ALL, sc_stale)
+        assert !stale_res.0 && stale_res.4
+        assert pipe.stats.stale_dropped == stale_before + 1u64
+        assert pipe.active_sections == 0u32 && !pipe.is_ready_to_render()
+        assert !pipe.scheduler.is_in_flight(k_inflight) && pipe.scheduler.is_queued(k_inflight)
+
+        // Next provider rebuild sees the requeued provider keys and meshes with the fast path (6 quads).
+        let r1: TerrainRebuildStats = pipe.rebuild_and_upload_budgeted(
+            0i32, 0i32, 0i32, 16u32, tbl,
+            |k: chunk.SectionKey, mut dst: chunk.PaddedSection18| -> bool {
+                if k == k_prov || k == k_inflight {
+                    vtp_t_copy_section_into(sec, mut dst)
+                    true
+                } else {
+                    false
+                }
+            },
+        )
+        assert r1.async_rebuilt == 2u32
+        assert pipe.active_sections == 2u32 && pipe.is_ready_to_render()
+        assert pipe.scheduler.quad_count_of(k_prov) == 6u32
+        assert pipe.scheduler.quad_count_of(k_inflight) == 6u32
+
+        pipe.destroy()
+        assert gl_api.mock_gl_live_count(s) == 0u64
+    }
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}
+
+test "VesselTerrainPipeline installing empty MMDL2 pack invalidates resident meshes" {
+    let raw_pack: Vec<u8> = vtp_t_encode_mmdl2(vtp_t_make_baked_cube_mmdl2_pack())
+    let crc_pack: u32 = std.hash.crc32(raw_pack.view_of())
+    let raw_empty: Vec<u8> = vtp_t_encode_mmdl2(chunk.Mmdl2Pack.new())
+    let crc_empty: u32 = std.hash.crc32(raw_empty.view_of())
+    let palette: [u16; 2] = [0u16, 1u16]
+    let empty_u8: [u8; 0] = []
+    let empty_u32: [u32; 0] = []
+
+    let vox_mid: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+    vox_mid[(8u64 << 8u64) | (8u64 << 4u64) | 8u64] = 1u8
+    let packed_mid: Vec<u64> = vtp_t_pack_mc21_bpe4(vox_mid.view_of())
+
+    let s = gl_api.mock_gl_new()
+    provide { gl_api.MockGlDispatch(s) } {
+        let pipe: VesselTerrainPipeline = VesselTerrainPipeline.with_config(vtp_t_small_cfg())
+        assert pipe.init(true)
+        assert pipe.set_mmdl2_bytes_with_crc32(raw_pack.view_of(), crc_pack)
+        pipe.set_camera(0i32, 0i32, 0i32)
+
+        assert pipe.ingest_section_mc21_raw(
+            0i32, 0i32, 0i32, 0i32,
+            4u8, packed_mid.view_of(), 2u32, palette,
+            empty_u8, empty_u8, 0u8, 0u8, empty_u32, true,
+        ) > 0u64
+        assert pipe.rebuild_and_upload_mmdl2_budgeted(4u32) == 1u32
+        assert pipe.has_mmdl2_pack() && pipe.active_sections == 1u32 && pipe.is_ready_to_render()
+        let live_handles: u64 = gl_api.mock_gl_live_count(s)
+
+        // Encoded empty pack via set_mmdl2_bytes_with_crc32 clears resident meshes without GL calls.
+        assert pipe.set_mmdl2_bytes_with_crc32(raw_empty.view_of(), crc_empty)
+        assert !pipe.has_mmdl2_pack()
+        assert pipe.active_sections == 0u32 && pipe.active_region_count == 0u32
+        assert !pipe.is_ready_to_render()
+        assert gl_api.mock_gl_live_count(s) == live_handles
+        assert pipe.rebuild_and_upload_mmdl2_budgeted(4u32) == 0u32
+        assert pipe.active_sections == 0u32
+
+        // Reinstalling a pack rebuilds the requeued raw section and reuses preserved handles cleanly.
+        assert pipe.set_mmdl2_bytes_with_crc32(raw_pack.view_of(), crc_pack)
+        assert pipe.rebuild_and_upload_mmdl2_budgeted(4u32) == 1u32
+        assert pipe.active_sections == 1u32 && pipe.is_ready_to_render()
+        assert gl_api.mock_gl_live_count(s) == live_handles
+
+        // Direct set_mmdl2_pack with an empty pack also invalidates resident geometry.
+        pipe.set_mmdl2_pack(chunk.Mmdl2Pack.new())
+        assert !pipe.has_mmdl2_pack()
+        assert pipe.active_sections == 0u32 && pipe.active_region_count == 0u32
+        assert !pipe.is_ready_to_render()
+
+        // Unchecked set_mmdl2_bytes with an encoded empty pack also invalidates resident geometry.
+        assert pipe.set_mmdl2_bytes(raw_pack.view_of())
+        assert pipe.rebuild_and_upload_mmdl2_budgeted(4u32) == 1u32
+        assert pipe.active_sections == 1u32 && pipe.is_ready_to_render()
+        assert pipe.set_mmdl2_bytes(raw_empty.view_of())
+        assert !pipe.has_mmdl2_pack()
+        assert pipe.active_sections == 0u32 && !pipe.is_ready_to_render()
+
+        pipe.destroy()
+        assert gl_api.mock_gl_live_count(s) == 0u64
+    }
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}
+
+priv fn vtp_t_make_custom_quad_count_pack(quad_count: u16) -> chunk.Mmdl2Pack {
+    let pack: chunk.Mmdl2Pack = vtp_t_make_baked_cube_mmdl2_pack()
+    let base_q: u32 = pack.quads.len().to_u32()
+    let base_v: u32 = pack.variants.len().to_u32()
+    let qi: u16 = 0u16
+    while qi < quad_count {
+        pack.quads.push(chunk.Mmdl2Quad {
+            verts: [
+                chunk.Mmdl2Vertex.from_blocks(0.2f32, 0.2f32, 0.5f32, 0u16, 0u16, 0i8, 127i8, 0i8),
+                chunk.Mmdl2Vertex.from_blocks(0.2f32, 0.8f32, 0.5f32, 0u16, 16u16, 0i8, 127i8, 0i8),
+                chunk.Mmdl2Vertex.from_blocks(0.8f32, 0.8f32, 0.5f32, 16u16, 16u16, 0i8, 127i8, 0i8),
+                chunk.Mmdl2Vertex.from_blocks(0.8f32, 0.2f32, 0.5f32, 16u16, 0u16, 0i8, 127i8, 0i8),
+            ],
+            cull_face: chunk.MMDL2_CULL_NONE,
+            tint_channel: chunk.MMDL2_TINT_NONE,
+            shade: 0u8,
+            sprite_flags: 0u8,
+        })
+        qi += 1u16
+    }
+    if quad_count > 0u16 {
+        pack.variants.push(chunk.Mmdl2Variant.new(1u16, base_q, quad_count, 0u8))
+        pack.states.push(chunk.Mmdl2StateEntry.new(
+            base_v, 1u16, chunk.FAST_PASS_CUTOUT, 0u8, chunk.MMDL2_FAST_CUBE_NONE, chunk.TINT_WHITE,
+        ))
+    } else {
+        pack.states.push(chunk.Mmdl2StateEntry.new(
+            0u32, 0u16, chunk.FAST_PASS_SOLID, 0u8, chunk.MMDL2_FAST_CUBE_NONE, chunk.TINT_WHITE,
+        ))
+    }
+    pack
+}
+
+test "VesselTerrainPipeline overflowed rebuild preserves previous mesh and parks generation" {
+    let pack_heavy: chunk.Mmdl2Pack = vtp_t_make_custom_quad_count_pack(205u16)
+    let raw_heavy: Vec<u8> = vtp_t_encode_mmdl2(pack_heavy)
+    let crc_heavy: u32 = std.hash.crc32(raw_heavy.view_of())
+    let raw_light: Vec<u8> = vtp_t_encode_mmdl2(vtp_t_make_custom_quad_count_pack(1u16))
+    let crc_light: u32 = std.hash.crc32(raw_light.view_of())
+
+    let tbl: chunk.BlockModelTable = vtp_t_make_table()
+    let sec_ok: chunk.PaddedSection18 = chunk.PaddedSection18.new()
+    sec_ok.fill_light(0u8, 15u8)
+    sec_ok.set(8i32, 8i32, 8i32, VTP_T_STONE, VTP_T_F_STONE, 0xF0u8, chunk.TINT_WHITE)
+    let sec_heavy: chunk.PaddedSection18 = chunk.PaddedSection18.new()
+    // vtp_t_make_baked_cube_mmdl2_pack populates states 0..=2, so the appended custom state is 3.
+    chunk.unpack_section_single_val(mut sec_heavy, 3u16, VTP_T_F_CUSTOM_CUTOUT, 0xF0u8, chunk.TINT_WHITE)
+
+    let palette: [u16; 2] = [0u16, 1u16]
+    let heavy_pal: [u16; 1] = [3u16]
+    let empty_u8: [u8; 0] = []
+    let empty_u64: [u64; 0] = []
+    let empty_u32: [u32; 0] = []
+    let vox_mid: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+    vox_mid[(8u64 << 8u64) | (8u64 << 4u64) | 8u64] = 1u8
+    let packed_mid: Vec<u64> = vtp_t_pack_mc21_bpe4(vox_mid.view_of())
+
+    let cfg: TerrainPipelineConfig = vtp_t_small_cfg()
+    cfg.shared_ebo_quads = 8_192u32
+    cfg.region_max_bytes = 1_048_576u32
+
+    let k_prov: chunk.SectionKey = chunk.SectionKey.new(0i32, 0i32, 0i32, 0i32)
+    let k_raw: chunk.SectionKey = chunk.SectionKey.new(0i32, 1i32, 0i32, 0i32)
+    let k_dir: chunk.SectionKey = chunk.SectionKey.new(0i32, 2i32, 0i32, 0i32)
+
+    let s = gl_api.mock_gl_new()
+    provide { gl_api.MockGlDispatch(s) } {
+        let pipe: VesselTerrainPipeline = VesselTerrainPipeline.with_config(cfg)
+        assert pipe.init(true)
+        assert pipe.set_mmdl2_bytes_with_crc32(raw_heavy.view_of(), crc_heavy)
+        pipe.set_camera(0i32, 0i32, 0i32)
+
+        // Commit valid 6-quad meshes on provider, raw, and direct-commit sections.
+        assert pipe.ingest_section_data(k_prov, true) > 0u64
+        let r0: TerrainRebuildStats = pipe.rebuild_and_upload_budgeted(
+            0i32, 0i32, 0i32, 4u32, tbl,
+            |_k: chunk.SectionKey, mut dst: chunk.PaddedSection18| -> bool {
+                vtp_t_copy_section_into(sec_ok, mut dst)
+                true
+            },
+        )
+        assert r0.immediate_rebuilt == 1u32 && pipe.scheduler.quad_count_of(k_prov) == 6u32
+
+        assert pipe.ingest_section_mc21_raw(
+            0i32, 1i32, 0i32, 0i32,
+            4u8, packed_mid.view_of(), 2u32, palette,
+            empty_u8, empty_u8, 0u8, 0u8, empty_u32, true,
+        ) > 0u64
+        assert pipe.rebuild_and_upload_mmdl2_budgeted(4u32) == 1u32
+        assert pipe.scheduler.quad_count_of(k_raw) == 6u32
+
+        let sc_ok: chunk.MesherScratch = chunk.MesherScratch.new()
+        chunk.mesh_section_fast(sec_ok, tbl, 2u16, mut sc_ok)
+        let g_dir0: u64 = pipe.ingest_section_data(k_dir, true)
+        assert pipe.commit_section_mesh(k_dir, g_dir0, CAVE_VIS_ALL, sc_ok).0
+        assert pipe.active_sections == 3u32 && pipe.is_ready_to_render()
+
+        // Overflowed provider rebuild (4,096 * 205 = 839,680 > 838,860) keeps old 6-quad mesh and parks.
+        assert pipe.ingest_section_data(k_prov, true) > 0u64
+        let r_ov: TerrainRebuildStats = pipe.rebuild_and_upload_budgeted(
+            0i32, 0i32, 0i32, 4u32, tbl,
+            |_k: chunk.SectionKey, mut dst: chunk.PaddedSection18| -> bool {
+                vtp_t_copy_section_into(sec_heavy, mut dst)
+                true
+            },
+        )
+        assert r_ov.immediate_rebuilt == 0u32 && r_ov.empty_cleared == 0u32 && r_ov.alloc_failed == 1u32
+        assert pipe.active_sections == 3u32 && pipe.scheduler.quad_count_of(k_prov) == 6u32
+        assert !pipe.scheduler.is_queued(k_prov) && !pipe.scheduler.is_in_flight(k_prov)
+        let disp_prov: u64 = pipe.scheduler.stats.dispatched
+        assert pipe.rebuild_and_upload_budgeted(
+            0i32, 0i32, 0i32, 4u32, tbl,
+            |_k: chunk.SectionKey, mut dst: chunk.PaddedSection18| -> bool {
+                vtp_t_copy_section_into(sec_heavy, mut dst)
+                true
+            },
+        ).popped == 0u32
+        assert pipe.scheduler.stats.dispatched == disp_prov
+
+        // Overflowed raw rebuild keeps old 6-quad mesh and stays parked even at max UploadBudget.
+        assert pipe.ingest_section_mc21_raw(
+            0i32, 1i32, 0i32, 0i32,
+            0u8, empty_u64, 1u32, heavy_pal,
+            empty_u8, empty_u8, 0u8, 0u8, empty_u32, false,
+        ) > 0u64
+        assert pipe.rebuild_and_upload_mmdl2_budgeted(4u32) == 0u32
+        assert pipe.active_sections == 3u32 && pipe.scheduler.quad_count_of(k_raw) == 6u32
+        assert !pipe.scheduler.is_queued(k_raw) && !pipe.scheduler.is_in_flight(k_raw)
+        let disp_raw: u64 = pipe.scheduler.stats.dispatched
+        pipe.budget = chunk.UploadBudget.new(std.u64.MAX, 32u32)
+        assert pipe.rebuild_and_upload_mmdl2_budgeted(4u32) == 0u32
+        assert pipe.scheduler.stats.dispatched == disp_raw
+
+        // Direct commit_section_mesh with overflowed empty scratch also preserves prior mesh and parks.
+        let sc_ov: chunk.MesherScratch = chunk.MesherScratch.new()
+        sc_ov.overflowed = true
+        let g_dir1: u64 = pipe.ingest_section_data(k_dir, true)
+        let c_ov: (bool, u64, u32, u32, bool) = pipe.commit_section_mesh(k_dir, g_dir1, CAVE_VIS_ALL, sc_ov)
+        assert !c_ov.0 && !c_ov.4
+        assert pipe.active_sections == 3u32 && pipe.scheduler.quad_count_of(k_dir) == 6u32
+        assert !pipe.scheduler.is_queued(k_dir) && !pipe.scheduler.is_in_flight(k_dir)
+
+        // Replacing the pack with a lighter 1-quad pack wakes parked overflow sections cleanly.
+        assert pipe.set_mmdl2_bytes_with_crc32(raw_light.view_of(), crc_light)
+        assert pipe.scheduler.is_queued(k_raw) && pipe.scheduler.is_queued(k_prov)
+        assert pipe.rebuild_and_upload_mmdl2_budgeted(8u32) == 1u32
+        assert pipe.scheduler.quad_count_of(k_raw) == 4_096u32
+
+        pipe.destroy()
+        assert gl_api.mock_gl_live_count(s) == 0u64
+    }
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}
+
