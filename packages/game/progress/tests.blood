@@ -572,3 +572,230 @@ test "zero-alloc budget probe for is_unlocked, is_visible, and StatTable.get" {
     let res2: i64 = zero_alloc_hot_probe(tree, prog.done.view_of(), empty_stats, hit, miss, zero)
     assert res2 == 22i64
 }
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_progress_state_probe(
+    tree: AdvTree,
+    mut prog: PlayerProgress,
+) -> (bool, bool, bool, bool, u64, u32) {
+    let g1: bool = prog.grant_criterion(tree, 0u32, 0u8, 10u64)
+    let c1: bool = prog.claim_reward(0u32)
+    let c2: bool = prog.claim_reward(0u32)
+    let unl: bool = is_unlocked(tree, prog.done.view_of(), 1u32)
+    let vis: bool = is_visible(tree, prog.done.view_of(), 1u32)
+    let cnt: u64 = prog.completed_count()
+    let bps: u32 = prog.percent_bps()
+    let _ = prog.revoke_all(0u32)
+    let _ = prog.grant_all(tree, 0u32, 20u64)
+    let c3: bool = prog.claim_reward(0u32)
+    (g1, c1 && !c2 && !c3, unl, vis, cnt, bps)
+}
+
+test "progress audit: duplicate ids, cycles, out-of-order parent unlock, idempotent rewards" {
+    // Duplicate node IDs are rejected by validate_acyclic and topo_order.
+    let dup: AdvTree = AdvTree.new()
+    let _: u32 = dup.add(make_node(42u32, 0u8, [0u32; 4], 1u8, .All, .Task))
+    let _: u32 = dup.add(AdvNode.task(42u32, 0x9999u64, 1u8))
+    assert !dup.validate_acyclic()
+    assert dup.topo_order().is_none()
+
+    // Duplicate ID between parent and child is also rejected.
+    let dup_pc: AdvTree = AdvTree.new()
+    let _: u32 = dup_pc.add(make_node(7u32, 0u8, [0u32; 4], 1u8, .All, .Task))
+    let _: u32 = dup_pc.add(make_node(7u32, 1u8, [0u32, 0u32, 0u32, 0u32], 1u8, .All, .Goal))
+    assert !dup_pc.validate_acyclic()
+
+    // Distinct IDs with shared placeholder id_hash == 0 remain valid.
+    let zero_hash: AdvTree = AdvTree.new()
+    let _: u32 = zero_hash.add(AdvNode.task(1u32, 0u64, 1u8))
+    let _: u32 = zero_hash.add(AdvNode.task(2u32, 0u64, 1u8))
+    assert zero_hash.validate_acyclic()
+
+    // 2-node cycle and cycle hanging off a valid root are rejected.
+    let cyc2: AdvTree = AdvTree.new()
+    let _: u32 = cyc2.add(make_node(0u32, 1u8, [1u32, 0u32, 0u32, 0u32], 1u8, .All, .Task))
+    let _: u32 = cyc2.add(make_node(1u32, 1u8, [0u32, 0u32, 0u32, 0u32], 1u8, .All, .Task))
+    assert !cyc2.validate_acyclic()
+
+    let stem_cyc: AdvTree = AdvTree.new()
+    let _: u32 = stem_cyc.add(make_node(0u32, 0u8, [0u32; 4], 1u8, .All, .Task))
+    let _: u32 = stem_cyc.add(make_node(1u32, 2u8, [0u32, 2u32, 0u32, 0u32], 1u8, .All, .Task))
+    let _: u32 = stem_cyc.add(make_node(2u32, 1u8, [1u32, 0u32, 0u32, 0u32], 1u8, .All, .Task))
+    assert !stem_cyc.validate_acyclic()
+
+    // Duplicate parent reference inside an acyclic node still produces a valid topo_order.
+    let dup_edge: AdvTree = AdvTree.new()
+    let _: u32 = dup_edge.add(make_node(0u32, 0u8, [0u32; 4], 1u8, .All, .Task))
+    let _: u32 = dup_edge.add(make_node(1u32, 2u8, [0u32, 0u32, 0u32, 0u32], 1u8, .All, .Task))
+    assert dup_edge.validate_acyclic()
+
+    // is_unlocked rejects OOB parent even when done_bits is longer than tree, and rejects self-loops.
+    let bad_p: AdvTree = AdvTree.new()
+    let _: u32 = bad_p.add(make_node(0u32, 1u8, [5u32, 0u32, 0u32, 0u32], 1u8, .All, .Task))
+    let wide_done: [u8; 8] = [1u8; 8]
+    assert !is_unlocked(bad_p, wide_done, 0u32)
+
+    let self_t: AdvTree = AdvTree.new()
+    let sh: AdvNode = make_node(0u32, 1u8, [0u32, 0u32, 0u32, 0u32], 1u8, .All, .Task)
+    sh.hidden_until_parent = true
+    let _: u32 = self_t.add(sh)
+    assert !is_unlocked(self_t, [1u8], 0u32)
+    assert is_visible(self_t, [1u8], 0u32)
+    assert !is_visible(self_t, [0u8], 0u32)
+
+    // Out-of-order parent insertion (children added before parents): 3 -> 2 -> {0, 1}.
+    let ooo: AdvTree = AdvTree.new()
+    let c0: AdvNode = make_node(100u32, 1u8, [2u32, 0u32, 0u32, 0u32], 1u8, .All, .Challenge)
+    c0.hidden_until_parent = true
+    let _: u32 = ooo.add(c0)
+    let _: u32 = ooo.add(make_node(101u32, 1u8, [2u32, 0u32, 0u32, 0u32], 1u8, .All, .Goal))
+    let _: u32 = ooo.add(make_node(102u32, 1u8, [3u32, 0u32, 0u32, 0u32], 1u8, .All, .Task))
+    let _: u32 = ooo.add(make_node(103u32, 0u8, [0u32; 4], 1u8, .All, .Task))
+    assert ooo.validate_acyclic()
+    if ooo.topo_order() is .Some(ord) {
+        assert ord.len() == 4u64
+        let pos: [u64; 4] = [0u64; 4]
+        for k in 0..4u64 {
+            pos[ord[k].to_u64()] = k
+        }
+        assert pos[3u64] < pos[2u64] && pos[2u64] < pos[0u64] && pos[2u64] < pos[1u64]
+    } else {
+        assert false
+    }
+
+    // Out-of-order completion: child completes before parent, then parent unlocks it without duplicate fire.
+    let prog: PlayerProgress = PlayerProgress.new(4u64)
+    assert is_unlocked(ooo, prog.done.view_of(), 3u32)
+    assert !is_unlocked(ooo, prog.done.view_of(), 0u32)
+    assert prog.grant_criterion(ooo, 0u32, 0u8, 55u64)
+    assert prog.is_done(0u32) && prog.completed_tick[0u64] == 55u64
+    assert is_visible(ooo, prog.done.view_of(), 0u32) && !is_unlocked(ooo, prog.done.view_of(), 0u32)
+    assert prog.grant_criterion(ooo, 2u32, 0u8, 60u64)
+    assert is_unlocked(ooo, prog.done.view_of(), 0u32)
+    assert prog.completed_tick[0u64] == 55u64
+    assert !prog.grant_criterion(ooo, 0u32, 0u8, 99u64)
+    assert prog.completed_tick[0u64] == 55u64
+
+    // Idempotent reward claims persist across encode/decode round-trip and reject OOB / u32::MAX.
+    assert !prog.claim_reward(4u32)
+    assert !prog.claim_reward(0xFFFF_FFFFu32)
+    assert prog.claim_reward(0u32)
+    assert !prog.claim_reward(0u32)
+    let raw: Vec<u8> = encode_progress(prog, StatTable.new())
+    let decoded: (PlayerProgress, StatTable) = must_decode(raw.view_of(), 4096u32)
+    let dp: PlayerProgress = move decoded.0
+    assert dp.is_reward_claimed(0u32)
+    assert !dp.claim_reward(0u32)
+    assert dp.revoke_all(0u32)
+    assert dp.grant_all(ooo, 0u32, 777u64)
+    assert !dp.claim_reward(0u32)
+
+    // Seeded 64-case randomized shuffled DAG + reward idempotency test (seed 0x6D6172726F77u64).
+    let rng: u64 = 0x6D6172726F77u64
+    for _ in 0..64u64 {
+        rng = mix_u64(rng)
+        let n: u64 = 2u64 + (rng % 14u64)
+        // Build random permutation of 0..n (rank_of_idx[idx] = topological rank).
+        let rank_of_idx: Vec<u64> = Vec.with_capacity<u64>(n)
+        for i in 0..n {
+            rank_of_idx.push(i)
+        }
+        let sh_i: u64 = n
+        while sh_i > 1u64 {
+            sh_i -= 1u64
+            rng = mix_u64(rng)
+            let j: u64 = rng % (sh_i + 1u64)
+            let tmp: u64 = rank_of_idx[sh_i]
+            rank_of_idx[sh_i] = rank_of_idx[j]
+            rank_of_idx[j] = tmp
+        }
+        let rt: AdvTree = AdvTree.with_capacity(n)
+        for i in 0..n {
+            let parents: [u32; 4] = [0u32; 4]
+            let pc: u8 = 0u8
+            for p in 0..n {
+                if rank_of_idx[p] < rank_of_idx[i] && pc < 4u8 {
+                    rng = mix_u64(rng)
+                    if (rng % 3u64) == 0u64 {
+                        parents[pc.to_u64()] = p.to_u32()
+                        pc += 1u8
+                    }
+                }
+            }
+            let _: u32 = rt.add(make_node((i + 10u64).to_u32(), pc, parents, 4u8, .All, .Task))
+        }
+        if rt.topo_order() is .Some(order) {
+            assert order.len() == n
+            let pos: Vec<u64> = Vec.filled<u64>(n, 0u64)
+            for k in 0..n {
+                pos[order[k].to_u64()] = k
+            }
+            for i in 0..n {
+                let nd: AdvNode = rt.nodes[i]
+                for k in 0..nd.parent_count.to_u64() {
+                    assert pos[nd.parents[k].to_u64()] < pos[i]
+                }
+            }
+        } else {
+            assert false
+        }
+
+        // Random grant/revoke/claim sequence: each node's reward can be claimed at most once.
+        let rp: PlayerProgress = PlayerProgress.new(n)
+        let claimed_times: Vec<u32> = Vec.filled<u32>(n, 0u32)
+        for step in 0..64u64 {
+            rng = mix_u64(rng)
+            let ni: u32 = (rng % n).to_u32()
+            rng = mix_u64(rng)
+            let op: u64 = rng % 4u64
+            let bit: u8 = ((rng >> 4u64) % 4u64).to_u8()
+            if op == 0u64 {
+                let _ = rp.grant_criterion(rt, ni, bit, step + 1u64)
+            } else if op == 1u64 {
+                let _ = rp.revoke_criterion(rt, ni, bit)
+            } else if op == 2u64 {
+                let _ = rp.grant_all(rt, ni, step + 1u64)
+            } else {
+                if rp.claim_reward(ni) {
+                    claimed_times[ni.to_u64()] = claimed_times[ni.to_u64()] + 1u32
+                }
+            }
+        }
+        for i in 0..n {
+            assert claimed_times[i] <= 1u32
+        }
+
+        // Injecting a duplicate ID must fail validation.
+        let saved_id: u32 = rt.nodes[1u64].id
+        rt.nodes[1u64].id = rt.nodes[0u64].id
+        assert !rt.validate_acyclic()
+        rt.nodes[1u64].id = saved_id
+        assert rt.validate_acyclic()
+
+        // Injecting a back-edge (higher rank -> lower rank) must fail validation.
+        let lo_idx: u64 = 0u64
+        let hi_idx: u64 = 0u64
+        for i in 1..n {
+            if rank_of_idx[i] < rank_of_idx[lo_idx] { lo_idx = i }
+            if rank_of_idx[i] > rank_of_idx[hi_idx] { hi_idx = i }
+        }
+        rt.nodes[lo_idx].parent_count = 1u8
+        rt.nodes[lo_idx].parents[0u64] = hi_idx.to_u32()
+        rt.nodes[hi_idx].parent_count = 1u8
+        rt.nodes[hi_idx].parents[0u64] = lo_idx.to_u32()
+        assert !rt.validate_acyclic()
+    }
+
+    // Zero-alloc budget probe for PlayerProgress silent grant/claim/revoke + unlock/visibility.
+    let bt: AdvTree = AdvTree.new()
+    let b0: AdvNode = make_node(1u32, 0u8, [0u32; 4], 1u8, .All, .Task)
+    b0.show_toast = false
+    let _: u32 = bt.add(b0)
+    let b1: AdvNode = make_node(2u32, 1u8, [0u32, 0u32, 0u32, 0u32], 1u8, .All, .Task)
+    b1.hidden_until_parent = true
+    b1.show_toast = false
+    let _: u32 = bt.add(b1)
+    let bp: PlayerProgress = PlayerProgress.new(2u64)
+    let (g1, idem, unl, vis, cnt, bps) = zero_alloc_progress_state_probe(bt, mut bp)
+    assert g1 && idem && unl && vis && cnt == 1u64 && bps == 5000u32
+}

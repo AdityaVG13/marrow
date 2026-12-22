@@ -263,24 +263,38 @@ priv fn bpe_is_indirect(bpe: u8) -> bool {
     bpe == 1u8 || bpe == 2u8 || bpe == 4u8 || bpe == 8u8
 }
 
+priv fn section_storage_is_valid(sec: ChunkSection) -> bool {
+    let bpe: u8 = sec.bits_per_entry
+    if bpe == 0u8 {
+        sec.palette.len() <= 1u64
+    } else if bpe == 16u8 {
+        sec.data.len() >= bpe_word_count(16u8)
+    } else if bpe_is_indirect(bpe) {
+        sec.data.len() >= bpe_word_count(bpe) && sec.palette.len() <= bpe_capacity(bpe)
+    } else {
+        false
+    }
+}
+
+/// Returns `true` when `sec` has a valid `bits_per_entry` (`0`, `1`, `2`, `4`, `8`, or `16`),
+/// enough backing `data` words for its width, a palette within its bit-width capacity, and
+/// `non_air_count <= SECTION_VOL`.
+pub fn section_is_valid(sec: ChunkSection) -> bool {
+    section_storage_is_valid(sec) && sec.non_air_count <= SECTION_VOL.to_u16()
+}
+
 priv fn section_get_idx(sec: ChunkSection, idx: u64) -> u16 {
+    if !section_storage_is_valid(sec) {
+        return 0u16
+    }
     let bpe: u8 = sec.bits_per_entry
     if bpe == 0u8 {
         if sec.palette.len() == 0u64 { 0u16 } else { sec.palette[0u64] }
     } else if bpe == 16u8 {
-        if sec.data.len() < bpe_word_count(16u8) {
-            0u16
-        } else {
-            read_raw_entry(sec.data.view_of(), 16u8, idx)
-        }
-    } else if bpe_is_indirect(bpe) {
-        if sec.data.len() < bpe_word_count(bpe) {
-            return 0u16
-        }
+        read_raw_entry(sec.data.view_of(), 16u8, idx)
+    } else {
         let pal_i: u64 = read_raw_entry(sec.data.view_of(), bpe, idx).to_u64()
         if pal_i < sec.palette.len() { sec.palette[pal_i] } else { 0u16 }
-    } else {
-        0u16
     }
 }
 
@@ -334,33 +348,25 @@ priv fn palette_find(pal: [u16], state: u16) -> Option<u16> {
 }
 
 /// Sets the block state ID at interior coordinates `(x, y, z)` in `0..16`, growing the
-/// palette bit width automatically when needed. Out-of-bounds writes are ignored.
+/// palette bit width automatically when needed. Out-of-bounds writes and writes to malformed
+/// sections (invalid `bits_per_entry`, undersized `data`, or overflowed palette) are ignored.
 pub fn section_set(mut sec: ChunkSection, x: u32, y: u32, z: u32, state: u16) {
-    if x >= SECTION_SIZE || y >= SECTION_SIZE || z >= SECTION_SIZE {
+    if x >= SECTION_SIZE || y >= SECTION_SIZE || z >= SECTION_SIZE || !section_storage_is_valid(sec) {
         return
     }
     let bpe: u8 = sec.bits_per_entry
-    if bpe != 0u8 && bpe != 16u8 && !bpe_is_indirect(bpe) {
-        return
-    }
-    if bpe_is_indirect(bpe) && sec.data.len() < bpe_word_count(bpe) {
-        return
-    }
     let idx: u64 = section_idx(x, y, z).to_u64()
     let prev: u16 = section_get_idx(sec, idx)
     if prev == state {
         return
     }
-    if prev == 0u16 && state != 0u16 {
+    if prev == 0u16 && state != 0u16 && sec.non_air_count < SECTION_VOL.to_u16() {
         sec.non_air_count += 1u16
     } else if prev != 0u16 && state == 0u16 && sec.non_air_count > 0u16 {
         sec.non_air_count -= 1u16
     }
 
     if bpe == 16u8 {
-        if sec.data.len() < bpe_word_count(16u8) {
-            sec.data = Vec.filled<u64>(bpe_word_count(16u8), 0u64)
-        }
         write_raw_entry(mut sec.data.view_of_mut(), 16u8, idx, state)
         return
     }
@@ -464,7 +470,7 @@ pub fn padded_section_set_padded(mut dst: PaddedSection, px: u32, py: u32, pz: u
         && py >= 1u32 && py <= SECTION_SIZE
         && pz >= 1u32 && pz <= SECTION_SIZE
     if is_inner && prev != state {
-        if prev == 0u16 && state != 0u16 {
+        if prev == 0u16 && state != 0u16 && dst.non_air_count < SECTION_VOL.to_u16() {
             dst.non_air_count += 1u16
         } else if prev != 0u16 && state == 0u16 && dst.non_air_count > 0u16 {
             dst.non_air_count -= 1u16
@@ -535,13 +541,92 @@ pub fn padded_section_recount(mut dst: PaddedSection, info: [BlockRenderInfo]) -
     count
 }
 
-/// Unpacks the `16x16x16` interior of `sec` into `dst` at `[1..17)^3` without allocating.
+priv fn fill_padded_interior(mut dst: PaddedSection, fill: u16) {
+    let y: u32 = 1u32
+    while y <= SECTION_SIZE {
+        let z: u32 = 1u32
+        while z <= SECTION_SIZE {
+            let dst_row: u64 = padded_idx(1u32, y, z).to_u64()
+            let x: u64 = 0u64
+            while x < SECTION_SIZE.to_u64() {
+                dst.states[dst_row + x] = fill
+                x += 1u64
+            }
+            z += 1u32
+        }
+        y += 1u32
+    }
+    dst.non_air_count = if fill == 0u16 { 0u16 } else { SECTION_VOL.to_u16() }
+}
+
+priv fn fill_halo_face(mut dst: PaddedSection, face: u8, fill: u16) {
+    let a: u32 = 0u32
+    while a < SECTION_SIZE {
+        let b: u32 = 0u32
+        while b < SECTION_SIZE {
+            if face == FACE_DOWN {
+                dst.states[padded_idx(b + 1u32, 0u32, a + 1u32).to_u64()] = fill
+            } else if face == FACE_UP {
+                dst.states[padded_idx(b + 1u32, 17u32, a + 1u32).to_u64()] = fill
+            } else if face == FACE_NORTH {
+                dst.states[padded_idx(b + 1u32, a + 1u32, 0u32).to_u64()] = fill
+            } else if face == FACE_SOUTH {
+                dst.states[padded_idx(b + 1u32, a + 1u32, 17u32).to_u64()] = fill
+            } else if face == FACE_WEST {
+                dst.states[padded_idx(0u32, a + 1u32, b + 1u32).to_u64()] = fill
+            } else {
+                dst.states[padded_idx(17u32, a + 1u32, b + 1u32).to_u64()] = fill
+            }
+            b += 1u32
+        }
+        a += 1u32
+    }
+}
+
+/// Unpacks the `16x16x16` interior of `sec` into `dst` at `[1..17)^3` without allocating,
+/// recomputing `dst.non_air_count` directly from the unpacked states (in `0..=4096`).
+/// Malformed sections clear the interior to `0` with `non_air_count = 0`.
 /// Existing halo voxels and light arrays in `dst` are left untouched.
 pub fn section_unpack_padded(sec: ChunkSection, mut dst: PaddedSection) {
     if !padded_section_is_valid(dst) {
         return
     }
+    if !section_storage_is_valid(sec) {
+        fill_padded_interior(mut dst, 0u16)
+        return
+    }
     let bpe: u8 = sec.bits_per_entry
+    if bpe == 0u8 {
+        let fill: u16 = if sec.palette.len() == 0u64 { 0u16 } else { sec.palette[0u64] }
+        fill_padded_interior(mut dst, fill)
+        return
+    }
+    let data: [u64] = sec.data.view_of()
+    let count: u16 = 0u16
+    if bpe == 16u8 {
+        let y: u32 = 0u32
+        while y < SECTION_SIZE {
+            let z: u32 = 0u32
+            while z < SECTION_SIZE {
+                let dst_row: u64 = padded_idx(1u32, y + 1u32, z + 1u32).to_u64()
+                let src_row: u64 = section_idx(0u32, y, z).to_u64()
+                let x: u64 = 0u64
+                while x < SECTION_SIZE.to_u64() {
+                    let st: u16 = read_raw_entry(data, 16u8, src_row + x)
+                    dst.states[dst_row + x] = st
+                    if st != 0u16 {
+                        count += 1u16
+                    }
+                    x += 1u64
+                }
+                z += 1u32
+            }
+            y += 1u32
+        }
+        dst.non_air_count = count
+        return
+    }
+    let pal: [u16] = sec.palette.view_of()
     let y: u32 = 0u32
     while y < SECTION_SIZE {
         let z: u32 = 0u32
@@ -549,29 +634,36 @@ pub fn section_unpack_padded(sec: ChunkSection, mut dst: PaddedSection) {
             let dst_row: u64 = padded_idx(1u32, y + 1u32, z + 1u32).to_u64()
             let src_row: u64 = section_idx(0u32, y, z).to_u64()
             let x: u64 = 0u64
-            if bpe == 0u8 {
-                let fill: u16 = if sec.palette.len() == 0u64 { 0u16 } else { sec.palette[0u64] }
-                while x < SECTION_SIZE.to_u64() {
-                    dst.states[dst_row + x] = fill
-                    x += 1u64
+            while x < SECTION_SIZE.to_u64() {
+                let pal_i: u64 = read_raw_entry(data, bpe, src_row + x).to_u64()
+                let st: u16 = if pal_i < pal.len() { pal[pal_i] } else { 0u16 }
+                dst.states[dst_row + x] = st
+                if st != 0u16 {
+                    count += 1u16
                 }
-            } else {
-                while x < SECTION_SIZE.to_u64() {
-                    dst.states[dst_row + x] = section_get_idx(sec, src_row + x)
-                    x += 1u64
-                }
+                x += 1u64
             }
             z += 1u32
         }
         y += 1u32
     }
-    dst.non_air_count = sec.non_air_count
+    dst.non_air_count = count
 }
 
 /// Copies the adjacent `16x16` boundary slice from `neighbor` into the `face` halo of `dst`.
 /// For example, `FACE_UP` copies `neighbor`'s bottom slice (`y = 0`) into `dst` at `py = 17`.
+/// Malformed neighbors fill the target halo face with `0`.
 pub fn section_set_halo_face(mut dst: PaddedSection, face: u8, neighbor: ChunkSection) {
     if !padded_section_is_valid(dst) || face >= FACE_COUNT {
+        return
+    }
+    if !section_storage_is_valid(neighbor) {
+        fill_halo_face(mut dst, face, 0u16)
+        return
+    }
+    if neighbor.bits_per_entry == 0u8 {
+        let fill: u16 = if neighbor.palette.len() == 0u64 { 0u16 } else { neighbor.palette[0u64] }
+        fill_halo_face(mut dst, face, fill)
         return
     }
     let a: u32 = 0u32

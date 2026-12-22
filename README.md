@@ -38,14 +38,14 @@
 </p>
 </details>
 
-> **Placeholder media:** The screenshots and FPS table below are temporary placeholders captured on the archived pre-Marrow shader prototype (except the native `marrow.exe` CLI/kernel rows, which were measured directly on Marrow). All public screenshots, videos, and full-game benchmarks will be replaced with live standalone Marrow captures before release (`BLK-010`).
+> **Media status:** All **45/45** live standalone Minecraft `26.1.2` docs captures (`30` WebP stills + `15` VP9 WebM videos, with Opus audio on `first-effects`) are now live on the site. The top `rtx-*.webp` preview stills above are temporary pre-Marrow placeholders; only `bloodstream-demo.mp4`, swapping those placeholders, and standalone FPS re-runs remain before release (`BLK-010`). All rows in **Measured numbers** below come directly from verified Marrow receipts.
 
 ## Why Marrow
 
 - **Opens in milliseconds, not minutes.** Modpacks load from one compact, pre-built file instead of unpacking and patching hundreds of archives every launch.
 - **Higher frame rates, fewer lag spikes.** Mod logic runs directly as native machine code with zero garbage-collection pauses in hot loops.
 - **Safe by default.** Every mod starts with zero access to your computer or game internals, and a mod that keeps crashing is automatically paused so your world keeps running.
-- **One tool, live reload on save.** Create, test, package, and update a running mod with one small command-line tool, with no Gradle or fragile patching required.
+- **Native live reload on save.** Neither Fabric nor NeoForge ships built-in save-to-reload. Marrow builds `marrow dev` in natively at **~292 ms**, so you can create, test, package, and update a running mod with no debugger, restart, Gradle, or fragile patching required.
 - **Built-in headless testing.** Launch and drive a real game programmatically so both humans and AI agents can inspect menus, trigger actions, and capture real screenshots.
 
 ## A mod in 12 lines
@@ -73,14 +73,15 @@ All figures below come from real Windows x64 runs (`marrow.exe bench` / `dev` / 
 
 | Metric | Result | Conditions / Baseline |
 |---|---:|---|
-| Native `marrow` CLI (`marrow.exe`) | **1.28 MiB** | Windows x64, `--opt=2` (1,340,416 B; [`bundle_sizes.json`](tests/bench/receipts/bundle_sizes.json)) |
-| Windows runtime core | **993.9 KiB** | `marrow.dll` 908.0 KiB + `marrow-agent.jar` 82.2 KiB + `marrow-bridge.jar` 3.7 KiB (1,017,787 B; [`bundle_sizes.json`](tests/bench/receipts/bundle_sizes.json)) |
+| Native `marrow` CLI (`marrow.exe`) | **1.79 MiB** | Windows x64, `--opt=2` (1,872,384 B; [`bundle_sizes.json`](tests/bench/receipts/bundle_sizes.json)) |
+| Windows runtime core | **1.42 MiB** | `marrow.dll` 1,384,448 B + `marrow-agent.jar` 98,680 B + `marrow-bridge.jar` 4,865 B = 1,487,993 B (**4.30x** smaller than Fabric + API, **10.46x** smaller than NeoForge; [`bundle_sizes.json`](tests/bench/receipts/bundle_sizes.json)) |
 | Java host adapter (`host`) | **2,006 LOC** | Non-test Java under `host/` (Java 25 `-javaagent`, zero ASM, zero Mixin) |
-| Fuse 200 mods (`marrow bench --mods 200`) | **0.573 ms** | Produces a **36.0 KiB** `.clot` image (36,864 B, 200 assets; [`marrow_200mod.json`](tests/bench/receipts/marrow_200mod.json)) |
-| Warm 200-mod `.clot` `mmap` + header check | **51.2 µs** | 50.8 µs `mmap` + 0.4 µs header; `+ 21.3 µs` BLAKE3-256 verify; cold first `mmap`: **4.05 ms** |
-| Asset lookup (`.clot` VFS) | **11.23 ns/op** | 10,000 / 10,000 hits |
-| 10,000-node SoA factory tick | **29.48 µs/tick** | **0 B** allocated, 339.3M nodes/s (**7,500 edges**), vs. OpenJDK 25 `HashMap<Long, BlockEntity>`: **181.44 µs/tick** (180.0 KB/tick) and cached direct-ref OOP: **80.03 µs/tick**, all at **7,500 edges (bit-exact checksum 62670352)** ([`java_blockentity_10k.json`](tests/bench/receipts/java_blockentity_10k.json)) |
-| Incremental hot reload (`marrow dev --once`) | **292 ms** | Rebuild + live `HTTP 200` reload |
+| Fuse 200 mods (`marrow bench --mods 200`) | **0.631 ms** | Produces a **36.0 KiB** `.clot` image (36,864 B, 200 assets, canonical seed `0x6D6172726F77` / `120265299357559`; [`marrow_200mod.json`](tests/bench/receipts/marrow_200mod.json)) |
+| Warm 200-mod `.clot` `mmap` + header check | **56.1 µs** | 55.6 µs `mmap` + 0.5 µs header; `+ 22.1 µs` BLAKE3-256 verify; cold first `mmap`: **5.56 ms** (3-run median: 46.6 µs warm, 4.48 ms cold) |
+| Asset lookup (`.clot` VFS) | **12.26 ns/op** | 10,000 / 10,000 hits |
+| 10,000-node SoA factory tick | **35.56 µs/tick** | **0 B** allocated, 281.2M nodes/s (**7,500 edges**), vs. OpenJDK 25 `HashMap<Long, BlockEntity>`: **181.44 µs/tick** (180.0 KB/tick, 5.10x faster) and cached direct-ref OOP: **80.03 µs/tick** (2.25x faster), all at **7,500 edges (bit-exact checksum 62670352)** ([`java_blockentity_10k.json`](tests/bench/receipts/java_blockentity_10k.json)) |
+| 5-mod upstream asset import (`marrow import-assets`) | **2,788/2,788 PNGs** | `jei`, `refinedstorage`, `enderio`, `mekanism`, `laserio` decoded in **399.74 ms**; **28.26 MB** total `.clot` vs. **56.07 MB** ZIPs, **0** failed, **0** leaked ([`asset_import.json`](tests/bench/receipts/asset_import.json)) |
+| Native live reload (`marrow dev --once`) | **292 ms** | Rebuild + live `HTTP 200` reload; built in natively (neither Fabric nor NeoForge ships built-in save-to-reload) |
 | Legacy JAR audit (`audit-legacy`) | **19.0 ms** | 24 JARs + 179 nested Jar-in-Jar (9,452 entries) |
 | Loader + shader stack size (disk) | **74.2 MiB → 58.7 KiB** | Top-30 Modrinth shaderpack ZIPs (77.8 MB decimal) vs. Bloodstream 30-pack ZIP (1,294× smaller). Fabric 0.19.3 + API + Iris + Sodium = **10.53 MiB**; NeoForge 21.1.250 + Iris + Sodium = **18.27 MiB** ([`bundle_sizes.json`](tests/bench/receipts/bundle_sizes.json)) |
 
@@ -98,7 +99,8 @@ Every Blood package lives in [`workspace.blood`](workspace.blood) under a strict
 | **0** | `packages/core/pack` | `pack` | `.clot` image builder, BLAKE3-256 verification, zero-alloc reader |
 | **0** | `packages/core/manifest` | `manifest` | `marrow.blood` parser, capability bitmaps, topological sort |
 | **0** | `packages/core/math`, `packages/core/image` | `math`, `image` | Vectors, matrices, color/damping helpers, pure-Blood PNG codec |
-| **0** | `packages/game/sim` | `sim` | Registries, trigram-indexed recipes, worldgen, SoA factory kernel |
+| **0** | `packages/core/text` | `text` | Text styling, wrapping, locale, `TrigramIndex`, and `ascii_lower` |
+| **0** | `packages/game/sim` | `sim` | Legacy registries, recipes, and worldgen (`sim/machine.blood` removed; retiring as callers move to `text`) |
 | **1** | `packages/sdk` | `marrow` | Public mod SDK (`Host`, `Ui`, `Gpu`, `Sim`) and deterministic `SimHost` |
 | **1** | `packages/engine/sys` | `sys` | Thin C11 OS shim (OpenGL, `mmap`, dynamic loading, IPC, JNI) |
 | **2** | `packages/engine/gpu`, `packages/engine/ui` | `gpu`, `ui` | OpenGL pipeline/cache/bloom; immediate-mode 2D HUD + semantic UI tree |
@@ -126,7 +128,7 @@ marrow fuse ./mods -o pack.clot         # build a single .clot pack image
 marrow dev whereami --game-dir ./run    # watch, rebuild, and reload live
 
 # 3. Create a deterministic arena world, drive --agent, or connect MCP
-marrow arena-init --version 26.1.2 --game-dir ./run  # default seed 0x6D6172726F77 (ASCII "marrow")
+marrow arena-init --version 26.1.2 --game-dir ./run  # canonical seed 0x6D6172726F77 (120265299357559, ASCII "marrow")
 marrow drive state --game-dir ./run                  # state, tree, act, wait, shot, bench, logs
 marrow mcp --game-dir ./run                          # stdio MCP server exposing 7 driver tools
 
@@ -138,7 +140,7 @@ marrow import-assets laserio ./LaserIO.zip -o laserio.clot  # jei, refinedstorag
 
 ## Status & ledgers
 
-Marrow is in **active development**. The core workspace packages, native runtime, 22-command `marrow` CLI, Java host agent, headless driver, `mods/` (`Bloodstream`, plus unofficial MIT/CC0/Unlicense clean-room ports of `JEI`, `Refined Storage`, `Ender IO`, `Mekanism`, and `LaserIO`), and `examples/` (`Ember`, `Showcase`, `Vitals`, `Optic`, `Probe`, and `Siphon`) are in this repository. `marrow import-assets` imports allowed upstream assets for `jei`, `refinedstorage`, `enderio`, `mekanism`, and `laserio`.
+Marrow is in **active development**. The core workspace packages, native runtime, 22-command `marrow` CLI, Java host agent, headless driver, `mods/` (`Bloodstream`, plus unofficial MIT/CC0/Unlicense clean-room ports of `JEI`, `Refined Storage`, `Ender IO`, `Mekanism`, and `LaserIO`), and `examples/` (`Ember`, `Showcase`, `Vitals`, `Optic`, `Probe`, and `Siphon`) are in this repository. `marrow import-assets` imports allowed upstream assets for `jei`, `refinedstorage`, `enderio`, `mekanism`, and `laserio`, and **45/45** live standalone `26.1.2` docs captures are complete using canonical seed `0x6D6172726F77` (`120265299357559`). Legacy `packages/game/sim/machine.blood` (`MachineKind` / `MachineWorld`) has been removed.
 
 - [`AGENTS.md`](AGENTS.md) - repository rules, portability contract, and Definition of Done
 - [`site/docs/specs/MARROW_ARCHITECTURE.md`](site/docs/specs/MARROW_ARCHITECTURE.md) - wire ABI, `.clot` layout, and full architecture spec

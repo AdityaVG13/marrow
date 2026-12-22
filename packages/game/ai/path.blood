@@ -175,11 +175,18 @@ priv fn is_solid(solid: [u8], lx: i32, ly: i32, lz: i32, sx: u32, sz: u32) -> bo
     solid[voxel_index(lx.to_u32(), ly.to_u32(), lz.to_u32(), sx, sz)] != 0u8
 }
 
-priv fn heuristic(ax: i32, ay: i32, az: i32, bx: i64, by: i64, bz: i64) -> f32 {
-    let dx: f32 = (ax.to_i64() - bx).to_f32()
-    let dy: f32 = (ay.to_i64() - by).to_f32()
-    let dz: f32 = (az.to_i64() - bz).to_f32()
-    std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+priv fn heuristic(ax: i32, ay: i32, az: i32, bx: i64, by: i64, bz: i64) -> f64 {
+    let dx: f64 = (ax.to_i64() - bx).to_f64()
+    let dy: f64 = (ay.to_i64() - by).to_f64()
+    let dz: f64 = (az.to_i64() - bz).to_f64()
+    std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+}
+
+priv fn max_valid_axis(origin: i32, size: u32) -> i32 {
+    let rem: i64 = 2147483647i64 - origin.to_i64() + 1i64
+    let sz64: i64 = size.to_i64()
+    let capped: i64 = if sz64 < rem { sz64 } else { rem }
+    if capped <= 0i64 { 0i32 } else { capped.to_i32() }
 }
 
 priv fn reconstruct(
@@ -258,8 +265,9 @@ priv fn relax(
     gx: i64,
     gy: i64,
     gz: i64,
+    start_h: f64,
     mut best_node: u32,
-    mut best_h: f32,
+    mut best_h: f64,
     mut best_g: f32,
 ) {
     let vi: u64 = v.to_u64()
@@ -270,8 +278,9 @@ priv fn relax(
         s.seen[vi] = stamp
         s.g_score[vi] = cand_g
         s.parent[vi] = u
-        let h: f32 = heuristic(vx, vy, vz, gx, gy, gz)
-        heap_push(mut s.heap_node, mut s.heap_f, v, cand_g + h)
+        let h: f64 = heuristic(vx, vy, vz, gx, gy, gz)
+        let f_key: f32 = (cand_g.to_f64() + (h - start_h)).to_f32()
+        heap_push(mut s.heap_node, mut s.heap_f, v, f_key)
         if h < best_h || (h == best_h && cand_g < best_g) {
             best_node = v
             best_h = h
@@ -345,14 +354,14 @@ pub fn AStar3D.find_path(
         NO_PARENT
     }
 
-    let start_h: f32 = heuristic(stx, sty, stz, gx, gy, gz)
+    let start_h: f64 = heuristic(stx, sty, stz, gx, gy, gz)
     solver.seen[start_idx.to_u64()] = stamp
     solver.g_score[start_idx.to_u64()] = 0.0f32
     solver.parent[start_idx.to_u64()] = NO_PARENT
-    heap_push(mut solver.heap_node, mut solver.heap_f, start_idx, start_h)
+    heap_push(mut solver.heap_node, mut solver.heap_f, start_idx, 0.0f32)
 
     let best_node: u32 = start_idx
-    let best_h: f32 = start_h
+    let best_h: f64 = start_h
     let best_g: f32 = 0.0f32
     let expansions: u32 = 0u32
     let exhausted: bool = false
@@ -360,9 +369,9 @@ pub fn AStar3D.find_path(
 
     let sx64: u64 = sx.to_u64()
     let sz64: u64 = sz.to_u64()
-    let sxi: i32 = sx.to_i32()
-    let syi: i32 = sy.to_i32()
-    let szi: i32 = sz.to_i32()
+    let sxi: i32 = max_valid_axis(ox, sx)
+    let syi: i32 = max_valid_axis(oy, sy)
+    let szi: i32 = max_valid_axis(oz, sz)
     let drop_lim: i32 = if max_drop > sy { syi } else { max_drop.to_i32() }
     let dxs: [i32; 4] = [1i32, -1i32, 0i32, 0i32]
     let dzs: [i32; 4] = [0i32, 0i32, 1i32, -1i32]
@@ -392,23 +401,27 @@ pub fn AStar3D.find_path(
         let uz: i32 = (uyz % sz64).to_i32()
         let uy: i32 = (uyz / sz64).to_i32()
         let ug: f32 = solver.g_score[ui]
+        let grounded: bool = uy > 0i32 && is_solid(solid, ux, uy - 1i32, uz, sx, sz)
         let head_clear: bool = uy + 1i32 < syi && !is_solid(solid, ux, uy + 1i32, uz, sx, sz)
 
-        // If starting or currently airborne, allow dropping straight down onto solid support.
-        if uy > 0i32 && !is_solid(solid, ux, uy - 1i32, uz, sx, sz) {
-            let d: i32 = 1i32
-            while d <= drop_lim {
-                let ny: i32 = uy - d
-                if ny < 0i32 || is_solid(solid, ux, ny, uz, sx, sz) {
-                    break
+        // If starting airborne, only drop straight down onto solid support before walking or stepping up.
+        if !grounded {
+            if uy > 0i32 {
+                let d: i32 = 1i32
+                while d <= drop_lim {
+                    let ny: i32 = uy - d
+                    if ny < 0i32 || is_solid(solid, ux, ny, uz, sx, sz) {
+                        break
+                    }
+                    if ny > 0i32 && is_solid(solid, ux, ny - 1i32, uz, sx, sz) {
+                        let v: u32 = voxel_index(ux.to_u32(), ny.to_u32(), uz.to_u32(), sx, sz).to_u32()
+                        relax(mut solver, stamp, u, v, ug + d.to_f32(), ux, ny, uz, gx, gy, gz, start_h, mut best_node, mut best_h, mut best_g)
+                        break
+                    }
+                    d += 1i32
                 }
-                if ny > 0i32 && is_solid(solid, ux, ny - 1i32, uz, sx, sz) {
-                    let v: u32 = voxel_index(ux.to_u32(), ny.to_u32(), uz.to_u32(), sx, sz).to_u32()
-                    relax(mut solver, stamp, u, v, ug + d.to_f32(), ux, ny, uz, gx, gy, gz, mut best_node, mut best_h, mut best_g)
-                    break
-                }
-                d += 1i32
             }
+            continue
         }
 
         let dir: u64 = 0u64
@@ -418,10 +431,10 @@ pub fn AStar3D.find_path(
             if nx >= 0i32 && nx < sxi && nz >= 0i32 && nz < szi {
                 if !is_solid(solid, nx, uy, nz, sx, sz) {
                     // Flat walk if supported, otherwise safe drop up to max_drop.
-                    if uy > 0i32 && is_solid(solid, nx, uy - 1i32, nz, sx, sz) {
+                    if is_solid(solid, nx, uy - 1i32, nz, sx, sz) {
                         let v: u32 = voxel_index(nx.to_u32(), uy.to_u32(), nz.to_u32(), sx, sz).to_u32()
-                        relax(mut solver, stamp, u, v, ug + COST_FLAT, nx, uy, nz, gx, gy, gz, mut best_node, mut best_h, mut best_g)
-                    } else if uy > 0i32 {
+                        relax(mut solver, stamp, u, v, ug + COST_FLAT, nx, uy, nz, gx, gy, gz, start_h, mut best_node, mut best_h, mut best_g)
+                    } else {
                         let d: i32 = 1i32
                         while d <= drop_lim {
                             let ny: i32 = uy - d
@@ -430,7 +443,7 @@ pub fn AStar3D.find_path(
                             }
                             if ny > 0i32 && is_solid(solid, nx, ny - 1i32, nz, sx, sz) {
                                 let v: u32 = voxel_index(nx.to_u32(), ny.to_u32(), nz.to_u32(), sx, sz).to_u32()
-                                relax(mut solver, stamp, u, v, ug + COST_FLAT + d.to_f32(), nx, ny, nz, gx, gy, gz, mut best_node, mut best_h, mut best_g)
+                                relax(mut solver, stamp, u, v, ug + COST_FLAT + d.to_f32(), nx, ny, nz, gx, gy, gz, start_h, mut best_node, mut best_h, mut best_g)
                                 break
                             }
                             d += 1i32
@@ -440,13 +453,17 @@ pub fn AStar3D.find_path(
                     // 1-block step-up onto solid neighbor at (nx, uy, nz).
                     let ny: i32 = uy + 1i32
                     let v: u32 = voxel_index(nx.to_u32(), ny.to_u32(), nz.to_u32(), sx, sz).to_u32()
-                    relax(mut solver, stamp, u, v, ug + COST_STEP_UP, nx, ny, nz, gx, gy, gz, mut best_node, mut best_h, mut best_g)
+                    relax(mut solver, stamp, u, v, ug + COST_STEP_UP, nx, ny, nz, gx, gy, gz, start_h, mut best_node, mut best_h, mut best_g)
                 }
             }
             dir += 1u64
         }
     }
 
+    if !reached && goal_in_bounds && best_node == goal_idx {
+        reached = true
+        exhausted = false
+    }
     let plen: u32 = reconstruct(solver.parent, best_node, ox, oy, oz, sx, sz, total, mut out_path)
     PathResult { reached: reached, exhausted: exhausted, len: plen, expansions: expansions }
 }
@@ -508,14 +525,14 @@ pub fn AStar3D.find_path_fly(
         NO_PARENT
     }
 
-    let start_h: f32 = heuristic(stx, sty, stz, gx, gy, gz)
+    let start_h: f64 = heuristic(stx, sty, stz, gx, gy, gz)
     solver.seen[start_idx.to_u64()] = stamp
     solver.g_score[start_idx.to_u64()] = 0.0f32
     solver.parent[start_idx.to_u64()] = NO_PARENT
-    heap_push(mut solver.heap_node, mut solver.heap_f, start_idx, start_h)
+    heap_push(mut solver.heap_node, mut solver.heap_f, start_idx, 0.0f32)
 
     let best_node: u32 = start_idx
-    let best_h: f32 = start_h
+    let best_h: f64 = start_h
     let best_g: f32 = 0.0f32
     let expansions: u32 = 0u32
     let exhausted: bool = false
@@ -523,9 +540,9 @@ pub fn AStar3D.find_path_fly(
 
     let sx64: u64 = sx.to_u64()
     let sz64: u64 = sz.to_u64()
-    let sxi: i32 = sx.to_i32()
-    let syi: i32 = sy.to_i32()
-    let szi: i32 = sz.to_i32()
+    let sxi: i32 = max_valid_axis(ox, sx)
+    let syi: i32 = max_valid_axis(oy, sy)
+    let szi: i32 = max_valid_axis(oz, sz)
     let dxs: [i32; 6] = [1i32, -1i32, 0i32, 0i32, 0i32, 0i32]
     let dys: [i32; 6] = [0i32, 0i32, 1i32, -1i32, 0i32, 0i32]
     let dzs: [i32; 6] = [0i32, 0i32, 0i32, 0i32, 1i32, -1i32]
@@ -564,13 +581,17 @@ pub fn AStar3D.find_path_fly(
             if nx >= 0i32 && nx < sxi && ny >= 0i32 && ny < syi && nz >= 0i32 && nz < szi {
                 if !is_solid(solid, nx, ny, nz, sx, sz) {
                     let v: u32 = voxel_index(nx.to_u32(), ny.to_u32(), nz.to_u32(), sx, sz).to_u32()
-                    relax(mut solver, stamp, u, v, ug + COST_FLAT, nx, ny, nz, gx, gy, gz, mut best_node, mut best_h, mut best_g)
+                    relax(mut solver, stamp, u, v, ug + COST_FLAT, nx, ny, nz, gx, gy, gz, start_h, mut best_node, mut best_h, mut best_g)
                 }
             }
             dir += 1u64
         }
     }
 
+    if !reached && goal_in_bounds && best_node == goal_idx {
+        reached = true
+        exhausted = false
+    }
     let plen: u32 = reconstruct(solver.parent, best_node, ox, oy, oz, sx, sz, total, mut out_path)
     PathResult { reached: reached, exhausted: exhausted, len: plen, expansions: expansions }
 }

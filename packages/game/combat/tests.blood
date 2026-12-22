@@ -10,6 +10,7 @@ priv fn approx_f64(a: f64, b: f64, eps: f64) -> bool {
 
 @derive(Copy)
 priv struct TestRng {
+    /// Internal SplitMix64 generator state.
     pub state: u64
 }
 
@@ -690,4 +691,251 @@ test "hot path formulas and EffectMap.tick_step allocate zero heap memory" {
     let (acc, expired) = zero_alloc_combat_hot_path()
     assert std.f32.is_finite(acc) && acc > 0.0f32
     assert expired == 1u32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_combat_audit_probe(
+    pairs: [(u32, u32)],
+    head: MaterialPart,
+    handle: MaterialPart,
+    binding: MaterialPart,
+    mut attr: AttributeSet,
+) -> (u32, bool, u32, f64) {
+    let ea: EnchantSet = EnchantSet.new()
+    let _ = ea.set_level(ENCH_SHARPNESS, 5u32)
+    let _ = ea.set_level(ENCH_UNBREAKING, 3u32)
+    let eb: EnchantSet = EnchantSet.new()
+    let _ = eb.set_level(ENCH_SMITE, 4u32)
+    let conf: bool = EnchantSet.conflicts(ea, eb, pairs) && EnchantSet.conflicts(eb, ea, pairs)
+    let _ = eb.remove(ENCH_SMITE)
+    let stats: ModularToolStats = ModularToolBuilder.new(head, handle, binding)
+        .with_modifier_slots(2u32)
+        .with_overslime(50u32, 100u32)
+        .with_reinforce(2u32)
+        .build()
+    let (after_os, overflow) = absorb_overslime_damage(stats, 70u32)
+    let _ = attr.add_modifier(1u32, AttrOp.Add, 4.0f64)
+    let val: f64 = attr.value()
+    let _ = attr.remove_modifier(1u32)
+    (ea.count() + eb.count() + after_os.overslime, conf, overflow, val)
+}
+
+test "combat audit edge cases: damage extremes, modular zero/max, enchant symmetry, attr bounds" {
+    let nan32: f32 = 0.0f32 / 0.0f32
+    let inf32: f32 = 1.0f32 / 0.0f32
+    let ninf32: f32 = -1.0f32 / 0.0f32
+    let f32_max: f32 = 3.4028234e38f32
+    let f32_tiny: f32 = 1.0e-40f32
+    let u32_max: u32 = 4294967295u32
+    let u64_max: u64 = 18446744073709551615u64
+    let i32_max: i32 = 2147483647i32
+    let i32_min: i32 = -2147483647i32 - 1i32
+
+    // Non-finite, negative, and -0.0 raw_dmg always return exact zeros, even with bypass_invuln.
+    let bad_dmgs: [f32; 5] = [nan32, inf32, ninf32, -0.0f32, -f32_max]
+    for i in 0..5u64 {
+        let r0: MitigationResult = mitigate_damage(bad_dmgs[i], 20.0f32, 12.0f32, 16u32, 2u32, 1000u64, 10u64, 0.5f32, false, false, false)
+        assert r0.final_hp_dmg == 0.0f32 && r0.energy_consumed_fe == 0u64 && r0.armor_dmg == 0u32
+        let r1: MitigationResult = mitigate_damage(bad_dmgs[i], 0.0f32, 0.0f32, 0u32, 0u32, 0u64, 1u64, 0.0f32, true, true, true)
+        assert r1.final_hp_dmg == 0.0f32 && r1.energy_consumed_fe == 0u64 && r1.armor_dmg == 0u32
+    }
+
+    // Individual non-finite/negative armor, toughness, and shield_ratio with finite positive raw_dmg.
+    let r_bad_a: MitigationResult = mitigate_damage(20.0f32, nan32, 12.0f32, 0u32, 0u32, 0u64, 1u64, 0.0f32, false, false, false)
+    assert approx_f32(r_bad_a.final_hp_dmg, 20.0f32, 1.0e-6f32) && r_bad_a.armor_dmg == 0u32
+    let r_inf_a: MitigationResult = mitigate_damage(20.0f32, inf32, 0.0f32, 0u32, 0u32, 0u64, 1u64, 0.0f32, false, false, false)
+    assert approx_f32(r_inf_a.final_hp_dmg, 20.0f32, 1.0e-6f32) && r_inf_a.armor_dmg == 0u32
+    let r_neg_a: MitigationResult = mitigate_damage(20.0f32, -5.0f32, -5.0f32, 0u32, 0u32, 0u64, 1u64, 0.0f32, false, false, false)
+    assert approx_f32(r_neg_a.final_hp_dmg, 20.0f32, 1.0e-6f32) && r_neg_a.armor_dmg == 0u32
+    let r_inf_t: MitigationResult = mitigate_damage(20.0f32, 20.0f32, inf32, 0u32, 0u32, 0u64, 1u64, 0.0f32, false, false, false)
+    let r_zero_t: MitigationResult = mitigate_damage(20.0f32, 20.0f32, 0.0f32, 0u32, 0u32, 0u64, 1u64, 0.0f32, false, false, false)
+    assert r_inf_t.final_hp_dmg == r_zero_t.final_hp_dmg
+
+    // Armor and toughness clamp at vanilla attribute caps (30 and 20).
+    let r_a30: MitigationResult = mitigate_damage(100.0f32, 30.0f32, 20.0f32, 0u32, 0u32, 0u64, 1u64, 0.0f32, false, false, false)
+    let r_a99: MitigationResult = mitigate_damage(100.0f32, 999.0f32, 999.0f32, 0u32, 0u32, 0u64, 1u64, 0.0f32, false, false, false)
+    assert r_a30.final_hp_dmg == r_a99.final_hp_dmg && r_a30.armor_dmg == 25u32
+
+    // Shield ratio NaN/-inf -> 0%, +inf -> 100%; u64::MAX energy/cost; zero-cost powered shield.
+    let r_sr_nan: MitigationResult = mitigate_damage(10.0f32, 0.0f32, 0.0f32, 0u32, 0u32, 1000u64, 10u64, nan32, false, false, false)
+    assert approx_f32(r_sr_nan.final_hp_dmg, 10.0f32, 1.0e-6f32) && r_sr_nan.energy_consumed_fe == 0u64
+    let r_sr_ninf: MitigationResult = mitigate_damage(10.0f32, 0.0f32, 0.0f32, 0u32, 0u32, 1000u64, 10u64, ninf32, false, false, false)
+    assert approx_f32(r_sr_ninf.final_hp_dmg, 10.0f32, 1.0e-6f32) && r_sr_ninf.energy_consumed_fe == 0u64
+    let r_sr_inf: MitigationResult = mitigate_damage(10.0f32, 0.0f32, 0.0f32, 0u32, 0u32, 1000u64, 10u64, inf32, false, false, false)
+    assert r_sr_inf.final_hp_dmg == 0.0f32 && r_sr_inf.energy_consumed_fe == 100u64
+    let r_free_sh: MitigationResult = mitigate_damage(50.0f32, 0.0f32, 0.0f32, 0u32, 0u32, 1u64, 0u64, 1.0f32, false, false, false)
+    assert r_free_sh.final_hp_dmg == 0.0f32 && r_free_sh.energy_consumed_fe == 0u64
+    let r_empty_free: MitigationResult = mitigate_damage(50.0f32, 0.0f32, 0.0f32, 0u32, 0u32, 0u64, 0u64, 1.0f32, false, false, false)
+    assert approx_f32(r_empty_free.final_hp_dmg, 50.0f32, 1.0e-6f32) && r_empty_free.energy_consumed_fe == 0u64
+
+    // Huge f32::MAX damage saturates armor_dmg at u32::MAX and stays finite <= raw_dmg.
+    let r_huge: MitigationResult = mitigate_damage(f32_max, 20.0f32, 12.0f32, 16u32, 0u32, u64_max, 1u64, 1.0f32, false, false, false)
+    assert std.f32.is_finite(r_huge.final_hp_dmg) && r_huge.final_hp_dmg >= 0.0f32 && r_huge.final_hp_dmg <= f32_max
+    assert r_huge.armor_dmg == u32_max && r_huge.energy_consumed_fe == u64_max
+    let r_huge_inv: MitigationResult = mitigate_damage(f32_max, 20.0f32, 12.0f32, 20u32, 5u32, u64_max, 1u64, 1.0f32, false, true, false)
+    assert r_huge_inv.final_hp_dmg == f32_max && r_huge_inv.armor_dmg == 0u32 && r_huge_inv.energy_consumed_fe == 0u64
+    let r_huge_cost: MitigationResult = mitigate_damage(10.0f32, 0.0f32, 0.0f32, 0u32, 0u32, u64_max, u64_max, 1.0f32, false, false, false)
+    assert approx_f32(r_huge_cost.final_hp_dmg, 9.0f32, 1.0e-5f32) && r_huge_cost.energy_consumed_fe <= u64_max
+    let r_tiny: MitigationResult = mitigate_damage(f32_tiny, 1.0f32, 0.0f32, u32_max, 0u32, 10u64, 1u64, 1.0f32, false, false, false)
+    assert r_tiny.final_hp_dmg == 0.0f32 && r_tiny.armor_dmg == 1u32 && r_tiny.energy_consumed_fe == 1u64
+
+    // Huge EPF / Resistance levels do not overflow.
+    let r_max_epf: MitigationResult = mitigate_damage(100.0f32, 0.0f32, 0.0f32, u32_max, 0u32, 0u64, 1u64, 0.0f32, false, false, false)
+    assert approx_f32(r_max_epf.final_hp_dmg, 20.0f32, 1.0e-5f32)
+    let r_max_res: MitigationResult = mitigate_damage(100.0f32, 0.0f32, 0.0f32, 0u32, u32_max, 100u64, 1u64, 1.0f32, false, false, false)
+    assert r_max_res.final_hp_dmg == 0.0f32 && r_max_res.energy_consumed_fe == 0u64
+
+    // Attack/sweep/mining boundary safety.
+    assert approx_f32(attack_damage(7.0f32, nan32, true, 3.0f32, 0u32, 0u32, false), 1.4f32, 1.0e-5f32)
+    assert approx_f32(attack_damage(10.0f32, 0.9f32, true, 0.0f32, 0u32, 0u32, false), 8.48f32, 1.0e-4f32)
+    assert attack_damage(10.0f32, 0.91f32, true, 0.0f32, 0u32, 0u32, false) > 12.0f32
+    assert std.f32.is_finite(attack_damage(f32_max, inf32, true, f32_max, u32_max, 0u32, false))
+    assert sweep_damage(nan32, 5u32) == 0.0f32 && sweep_damage(inf32, 5u32) == 0.0f32
+    assert std.f32.is_finite(sweep_damage(f32_max, u32_max))
+    assert std.f32.is_finite(sharpness_bonus(u32_max))
+    assert break_ticks(nan32, 8.0f32, 0u32, 0u32, 0u32, true, false, false, true) == -1i32
+    assert break_ticks(inf32, 8.0f32, 0u32, 0u32, 0u32, true, false, false, true) == -1i32
+    assert break_ticks(1.0f32, inf32, 0u32, 0u32, 0u32, true, false, false, true) == -1i32
+    assert break_ticks(f32_max, 1.0f32, 0u32, 0u32, 4u32, false, true, false, false) == i32_max
+
+    // Durability edge cases at exact/fast-path boundary and u32::MAX.
+    let seed: u64 = 0x6D6172726F77u64
+    assert durability_cost(4096u32, u32_max, false, seed) <= 4096u32
+    assert durability_cost(4097u32, u32_max, false, seed) <= 4097u32
+    assert durability_cost(u32_max, 1u32, false, seed) <= u32_max
+    assert durability_cost(u32_max, 1u32, true, seed) <= u32_max
+    assert reinforced_durability_cost(u32_max, 0u32, seed) == u32_max
+    assert reinforced_durability_cost(u32_max, 5u32, seed) == 0u32
+    assert reinforced_durability_cost(u32_max, u32_max, seed) == 0u32
+    assert reinforced_durability_cost(u32_max, 2u32, seed) <= u32_max
+
+    // ModularToolBuilder: zero stats, max stats, overflow saturation, and non-finite inputs.
+    let zero_part: MaterialPart = make_part(0u32, 0u32, 0.0f32, 0.0f32, 0u8, 0.0f32, 0.0f32, 0.0f32, 0u32, 0u32, 0i32, 0u32)
+    let z_stats: ModularToolStats = ModularToolBuilder.new(zero_part, zero_part, zero_part)
+        .with_modifier_slots(0u32)
+        .with_overslime(0u32, 0u32)
+        .with_reinforce(0u32)
+        .build()
+    assert z_stats.durability == 0u32 && z_stats.mining_speed == 0.0f32 && z_stats.attack_dmg == 0.0f32
+    assert z_stats.harvest_tier == 0u8 && z_stats.modifier_slots == DEFAULT_MODIFIER_SLOTS
+    assert z_stats.overslime == 0u32 && z_stats.overslime_cap == 0u32 && z_stats.reinforce_lvl == 0u32
+    assert z_stats.trait_count == 0u8
+
+    let max_part: MaterialPart = make_part(
+        u32_max, u32_max, f32_max, f32_max, 255u8,
+        f32_max, f32_max, f32_max,
+        1u32, 2u32, i32_max, 3u32,
+    )
+    let m_stats: ModularToolStats = ModularToolBuilder.new(max_part, max_part, max_part)
+        .with_modifier_slots(u32_max)
+        .with_overslime(u32_max, u32_max)
+        .with_overslime(u32_max, u32_max)
+        .with_reinforce(u32_max)
+        .build()
+    assert m_stats.durability == u32_max
+    assert std.f32.is_finite(m_stats.mining_speed) && m_stats.mining_speed == f32_max
+    assert std.f32.is_finite(m_stats.attack_dmg) && m_stats.attack_dmg == f32_max
+    assert m_stats.harvest_tier == 255u8 && m_stats.modifier_slots == u32_max
+    assert m_stats.overslime == u32_max && m_stats.overslime_cap == u32_max
+    assert m_stats.reinforce_lvl == MAX_REINFORCE_LEVEL && m_stats.trait_count == 3u8
+
+    let neg_bind: MaterialPart = make_part(1u32, u32_max, 1.0f32, 1.0f32, 0u8, 1.0f32, 1.0f32, 1.0f32, 0u32, 0u32, i32_min, 0u32)
+    assert combine_tool(zero_part, neg_bind, neg_bind).durability == 0u32
+    assert combine_tool(neg_bind, neg_bind, neg_bind).durability == 2147483647u32
+
+    let raw_builder: ModularToolBuilder = ModularToolBuilder {
+        head: max_part,
+        handle: max_part,
+        binding: zero_part,
+        extra_slots: u32_max,
+        overslime_amount: 500u32,
+        overslime_cap: 120u32,
+        reinforce_lvl: 99u32,
+    }
+    let clamped_b: ModularToolStats = raw_builder.build()
+    assert clamped_b.overslime == 120u32 && clamped_b.overslime_cap == 120u32
+    assert clamped_b.reinforce_lvl == MAX_REINFORCE_LEVEL && clamped_b.modifier_slots == u32_max
+    let (after_max_os, ovf_max) = absorb_overslime_damage(clamped_b, u32_max)
+    assert after_max_os.overslime == 0u32 && ovf_max == u32_max - 120u32
+
+    // Oversized manual trait_count must not trap in has_trait.
+    let mut_ts: ModularToolStats = z_stats
+    mut_ts.trait_count = 255u8
+    assert !mut_ts.has_trait(42u32)
+
+    // AttributeSet NaN / swapped bounds regression when fields are mutated directly.
+    let nan64: f64 = 0.0f64 / 0.0f64
+    let mut_attr: AttributeSet = AttributeSet.new(10.0f64, 0.0f64, 20.0f64)
+    mut_attr.min = nan64
+    assert std.f64.is_finite(mut_attr.value()) && approx_f64(mut_attr.value(), 10.0f64, 1.0e-12f64)
+    mut_attr.min = 30.0f64
+    mut_attr.max = 5.0f64
+    assert approx_f64(mut_attr.value(), 10.0f64, 1.0e-12f64)
+    mut_attr.min = nan64
+    mut_attr.max = nan64
+    mut_attr.set_base(nan64)
+    assert mut_attr.value() == 0.0f64
+
+    // EnchantSet conflict table sanity and symmetry across 256 seeded pairs.
+    let pairs: [(u32, u32); 11] = vanilla_conflict_pairs()
+    for i in 0..11u64 {
+        assert pairs[i].0 != ENCH_NONE && pairs[i].1 != ENCH_NONE
+        assert pairs[i].0 != pairs[i].1
+        for j in (i + 1u64)..11u64 {
+            assert !(pairs[i].0 == pairs[j].0 && pairs[i].1 == pairs[j].1)
+            assert !(pairs[i].0 == pairs[j].1 && pairs[i].1 == pairs[j].0)
+        }
+    }
+    let rng: TestRng = trng_new(seed)
+    for _ in 0..256u64 {
+        let sa: EnchantSet = EnchantSet.new()
+        let sb: EnchantSet = EnchantSet.new()
+        let ka: u32 = trng_u32(mut rng, 6u32)
+        let kb: u32 = trng_u32(mut rng, 6u32)
+        for _ in 0..ka.to_u64() {
+            let eid: u32 = 1u32 + trng_u32(mut rng, 20u32)
+            let lvl: u32 = 1u32 + trng_u32(mut rng, 5000u32)
+            let _ = sa.set_level(eid, lvl)
+            assert sa.get_level(eid) <= ENCH_LEVEL_MASK
+        }
+        for _ in 0..kb.to_u64() {
+            let eid: u32 = 1u32 + trng_u32(mut rng, 20u32)
+            let lvl: u32 = 1u32 + trng_u32(mut rng, 5000u32)
+            let _ = sb.set_level(eid, lvl)
+        }
+        assert EnchantSet.conflicts(sa, sb, pairs) == EnchantSet.conflicts(sb, sa, pairs)
+        let px: u32 = trng_u32(mut rng, 22u32)
+        let py: u32 = trng_u32(mut rng, 22u32)
+        assert EnchantSet.conflicts(sa, sb, [(px, py)]) == EnchantSet.conflicts(sa, sb, [(py, px)])
+        assert EnchantSet.conflicts(sa, sb, [(px, py)]) == EnchantSet.conflicts(sb, sa, [(px, py)])
+        assert !EnchantSet.conflicts(sa, sb, [])
+    }
+
+    // Independently inject weird floats and verify monotonicity with canonical seed.
+    for _ in 0..256u64 {
+        let pick_raw: u32 = trng_u32(mut rng, 8u32)
+        let raw_dmg: f32 = if pick_raw == 0u32 { nan32 }
+            else if pick_raw == 1u32 { inf32 }
+            else if pick_raw == 2u32 { ninf32 }
+            else if pick_raw == 3u32 { f32_max }
+            else { trng_f32(mut rng, -5.0f32, 200.0f32) }
+        let armor: f32 = if trng_u32(mut rng, 6u32) == 0u32 { nan32 } else { trng_f32(mut rng, -5.0f32, 40.0f32) }
+        let tough: f32 = if trng_u32(mut rng, 6u32) == 0u32 { inf32 } else { trng_f32(mut rng, -5.0f32, 30.0f32) }
+        let epf: u32 = trng_u32(mut rng, 32u32)
+        let res: u32 = trng_u32(mut rng, 8u32)
+        let pool: u64 = if trng_u32(mut rng, 8u32) == 0u32 { u64_max } else { trng_u64(mut rng) % 100_000u64 }
+        let cost: u64 = if trng_u32(mut rng, 8u32) == 0u32 { u64_max } else { trng_u64(mut rng) % 5_000u64 }
+        let ratio: f32 = if trng_u32(mut rng, 6u32) == 0u32 { nan32 } else { trng_f32(mut rng, -1.0f32, 2.0f32) }
+        let m: MitigationResult = mitigate_damage(raw_dmg, armor, tough, epf, res, pool, cost, ratio, false, false, false)
+        assert std.f32.is_finite(m.final_hp_dmg) && m.final_hp_dmg >= 0.0f32 && m.energy_consumed_fe <= pool
+        if std.f32.is_finite(raw_dmg) && raw_dmg >= 0.0f32 && std.f32.is_finite(armor) && armor >= 0.0f32 && armor <= 29.0f32 {
+            let m_more: MitigationResult = mitigate_damage(raw_dmg, armor + 1.0f32, tough, epf, res, pool, cost, ratio, false, false, false)
+            assert m_more.final_hp_dmg <= m.final_hp_dmg
+        }
+    }
+
+    // Zero-alloc budget probe for EnchantSet, ModularToolBuilder, and AttributeSet.
+    let probe_attr: AttributeSet = AttributeSet.new(6.0f64, 0.0f64, 100.0f64)
+    let (sum_cnt, conf, ovf, aval) = zero_alloc_combat_audit_probe(pairs, neg_bind, neg_bind, zero_part, mut probe_attr)
+    assert sum_cnt == 2u32 && conf && ovf == 20u32 && approx_f64(aval, 10.0f64, 1.0e-12f64)
 }

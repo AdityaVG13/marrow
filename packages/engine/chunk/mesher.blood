@@ -266,7 +266,8 @@ priv fn is_opaque_full(info: [BlockRenderInfo], state: u16) -> bool {
     if idx >= info.len() {
         return false
     }
-    (info[idx].flags & (BLOCK_OPAQUE | BLOCK_FULL_CUBE)) == (BLOCK_OPAQUE | BLOCK_FULL_CUBE)
+    let flags: u8 = info[idx].flags
+    (flags & BLOCK_AIR) == 0u8 && (flags & (BLOCK_OPAQUE | BLOCK_FULL_CUBE)) == (BLOCK_OPAQUE | BLOCK_FULL_CUBE)
 }
 
 priv fn should_cull(self_state: u16, self_flags: u8, nb_state: u16, nb_flags: u8) -> bool {
@@ -407,7 +408,7 @@ pub fn mesh_section_culled_tinted(
 ) -> MeshStats {
     out_quads.clear()
     let stats: MeshStats = empty_stats()
-    if sec.non_air_count == 0u16 || !padded_section_is_valid(sec) {
+    if sec.non_air_count == 0u16 || info.len() == 0u64 || !padded_section_is_valid(sec) {
         return stats
     }
     let states: [u16] = sec.states.view_of()
@@ -474,11 +475,42 @@ pub fn mesh_section_culled(
     mesh_section_culled_tinted(sec, info, no_tints, mut out_quads)
 }
 
+priv fn cell_can_merge_u(cell: GreedyCell) -> bool {
+    let a0: u8 = cell.ao_bits & 3u8
+    let a1: u8 = (cell.ao_bits >> 2u8) & 3u8
+    let a2: u8 = (cell.ao_bits >> 4u8) & 3u8
+    let a3: u8 = (cell.ao_bits >> 6u8) & 3u8
+    if a0 != a1 || a3 != a2 {
+        return false
+    }
+    let b0: u32 = cell.light_blk & 15u32
+    let b1: u32 = (cell.light_blk >> 4u32) & 15u32
+    let b2: u32 = (cell.light_blk >> 8u32) & 15u32
+    let b3: u32 = (cell.light_blk >> 12u32) & 15u32
+    b0 == b1 && b3 == b2
+}
+
+priv fn cell_can_merge_v(cell: GreedyCell) -> bool {
+    let a0: u8 = cell.ao_bits & 3u8
+    let a1: u8 = (cell.ao_bits >> 2u8) & 3u8
+    let a2: u8 = (cell.ao_bits >> 4u8) & 3u8
+    let a3: u8 = (cell.ao_bits >> 6u8) & 3u8
+    if a0 != a3 || a1 != a2 {
+        return false
+    }
+    let b0: u32 = cell.light_blk & 15u32
+    let b1: u32 = (cell.light_blk >> 4u32) & 15u32
+    let b2: u32 = (cell.light_blk >> 8u32) & 15u32
+    let b3: u32 = (cell.light_blk >> 12u32) & 15u32
+    b0 == b3 && b1 == b2
+}
+
 /// Runs 2D greedy quad merging across all `6 x 16` slices of `sec` for faces sharing identical
-/// `(tex_id, ao_bits, flip_ao, light_sky, light_blk, layer, emissive, tint_rgba)`, applying
-/// optional per-voxel `tints` (indexed by `section_idx(x, y, z)`) to `BLOCK_TINTED` blocks.
-/// Clears `out_quads` while preserving capacity (zero allocation when `scratch` is allocated via
-/// `greedy_scratch_new()` and `out_quads` is pre-reserved).
+/// `(tex_id, ao_bits, flip_ao, light_sky, light_blk, layer, emissive, tint_rgba)` whose corner
+/// AO and block light are constant along the merge axis so interpolation matches the unmerged
+/// mesh, applying optional per-voxel `tints` (indexed by `section_idx(x, y, z)`) to
+/// `BLOCK_TINTED` blocks. Clears `out_quads` while preserving capacity (zero allocation when
+/// `scratch` is allocated via `greedy_scratch_new()` and `out_quads` is pre-reserved).
 pub fn mesh_section_greedy_tinted(
     sec: PaddedSection,
     info: [BlockRenderInfo],
@@ -488,7 +520,7 @@ pub fn mesh_section_greedy_tinted(
 ) -> MeshStats {
     out_quads.clear()
     let stats: MeshStats = empty_stats()
-    if sec.non_air_count == 0u16 || !padded_section_is_valid(sec) || scratch.cells.len() < SLICE_CELLS {
+    if sec.non_air_count == 0u16 || info.len() == 0u64 || !padded_section_is_valid(sec) || scratch.cells.len() < SLICE_CELLS {
         return stats
     }
     let states: [u16] = sec.states.view_of()
@@ -547,11 +579,13 @@ pub fn mesh_section_greedy_tinted(
                             su += 1u32
                         } else {
                             let w: u32 = 1u32
-                            while su + w < SECTION_SIZE && scratch.cells[(sv * SECTION_SIZE + su + w).to_u64()] == key {
-                                w += 1u32
+                            if cell_can_merge_u(key) {
+                                while su + w < SECTION_SIZE && scratch.cells[(sv * SECTION_SIZE + su + w).to_u64()] == key {
+                                    w += 1u32
+                                }
                             }
                             let h: u32 = 1u32
-                            let grow: bool = true
+                            let grow: bool = cell_can_merge_v(key)
                             while sv + h < SECTION_SIZE && grow {
                                 let du: u32 = 0u32
                                 while du < w {

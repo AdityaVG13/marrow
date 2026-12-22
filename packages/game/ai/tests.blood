@@ -2,6 +2,7 @@ namespace ai
 
 @derive(Copy)
 priv struct Rng {
+    /// Internal SplitMix64 generator state.
     pub state: u64
 }
 
@@ -563,4 +564,274 @@ test "zero_alloc_hot_path_budget" {
     assert nb == 1u32 && ns == 1u32
     assert hit_x && hit
     assert gm == 0b0010u16
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_astar_probe(
+    mut solver: AStar3D,
+    solid: [u8],
+    ox: i32,
+    oy: i32,
+    oz: i32,
+    sx: u32,
+    sy: u32,
+    sz: u32,
+    start: BlockPos,
+    goal: BlockPos,
+    mut out_path: Vec<BlockPos>,
+) -> (bool, bool, u32, u32) {
+    let r1: PathResult = AStar3D.find_path(mut solver, ox, oy, oz, sx, sy, sz, solid, start, goal, 2u32, 200u32, mut out_path)
+    let r2: PathResult = AStar3D.find_path_fly(mut solver, ox, oy, oz, sx, sy, sz, solid, start, goal, 200u32, mut out_path)
+    (r1.reached, r2.reached, r1.len, r2.len)
+}
+
+test "astar3d audit edge cases: airborne, jump height, diagonal clipping, budget, extremes" {
+    let i32_min: i32 = -2147483647i32 - 1i32
+    let i32_max: i32 = 2147483647i32
+    let solver: AStar3D = AStar3D.new(256u64)
+    let path: Vec<BlockPos> = Vec.with_capacity<BlockPos>(128u64)
+
+    // Invalid grid (zero axis or short slice) and solid/OOB start == goal return empty_result.
+    let tiny: [u8; 4] = [0u8; 4]
+    let p0: BlockPos = block_pos(0i32, 0i32, 0i32)
+    let r_z: PathResult = AStar3D.find_path(mut solver, 0i32, 0i32, 0i32, 0u32, 2u32, 2u32, tiny, p0, p0, 1u32, 10u32, mut path)
+    assert !r_z.reached && !r_z.exhausted && r_z.len == 0u32
+    let r_short: PathResult = AStar3D.find_path(mut solver, 0i32, 0i32, 0i32, 2u32, 2u32, 2u32, tiny, p0, p0, 1u32, 10u32, mut path)
+    assert !r_short.reached && r_short.len == 0u32
+    let solid1: [u8; 1] = [1u8]
+    assert !AStar3D.find_path(mut solver, 0i32, 0i32, 0i32, 1u32, 1u32, 1u32, solid1, p0, p0, 1u32, 10u32, mut path).reached
+    assert !AStar3D.find_path_fly(mut solver, 0i32, 0i32, 0i32, 1u32, 1u32, 1u32, solid1, p0, p0, 10u32, mut path).reached
+    let oob_p: BlockPos = block_pos(-1i32, 0i32, 0i32)
+    assert !AStar3D.find_path(mut solver, 0i32, 0i32, 0i32, 1u32, 1u32, 1u32, [0u8], oob_p, oob_p, 1u32, 10u32, mut path).reached
+
+    // Jump height and headroom checks on a 5x5x3 grid.
+    let sx: u32 = 5u32
+    let sy: u32 = 5u32
+    let sz: u32 = 3u32
+    let g: Vec<u8> = Vec.filled<u8>((sx * sy * sz).to_u64(), 0u8)
+    for z in 0..sz {
+        for x in 0..sx {
+            g[voxel_index(x, 0u32, z, sx, sz)] = 1u8
+        }
+    }
+    // 1-block step at x = 2, y = 1 across all z -> reachable.
+    for z in 0..sz {
+        g[voxel_index(2u32, 1u32, z, sx, sz)] = 1u8
+    }
+    let st: BlockPos = block_pos(1i32, 1i32, 1i32)
+    let top: BlockPos = block_pos(2i32, 2i32, 1i32)
+    assert AStar3D.find_path(mut solver, 0i32, 0i32, 0i32, sx, sy, sz, g.view_of(), st, top, 1u32, 100u32, mut path).reached
+
+    // Low ceiling directly above x = 1 (y = 2) blocks stepping up.
+    for z in 0..sz {
+        g[voxel_index(1u32, 2u32, z, sx, sz)] = 1u8
+    }
+    assert !AStar3D.find_path(mut solver, 0i32, 0i32, 0i32, sx, sy, sz, g.view_of(), st, top, 1u32, 100u32, mut path).reached
+    for z in 0..sz {
+        g[voxel_index(1u32, 2u32, z, sx, sz)] = 0u8
+    }
+
+    // 2-block wall at x = 2 (y = 1, 2) across all z blocks stepping up to y = 3.
+    for z in 0..sz {
+        g[voxel_index(2u32, 2u32, z, sx, sz)] = 1u8
+    }
+    assert !AStar3D.find_path(mut solver, 0i32, 0i32, 0i32, sx, sy, sz, g.view_of(), st, block_pos(2i32, 3i32, 1i32), 1u32, 100u32, mut path).reached
+
+    // Airborne start cannot step up or drift sideways onto a ledge without ground support.
+    let air: Vec<u8> = Vec.filled<u8>((sx * sy * sz).to_u64(), 0u8)
+    air[voxel_index(1u32, 0u32, 1u32, sx, sz)] = 1u8
+    air[voxel_index(2u32, 1u32, 1u32, sx, sz)] = 1u8
+    air[voxel_index(2u32, 2u32, 1u32, sx, sz)] = 1u8
+    air[voxel_index(2u32, 3u32, 1u32, sx, sz)] = 1u8
+    let air_st: BlockPos = block_pos(1i32, 3i32, 1i32)
+    // max_drop = 1 cannot reach floor at y = 1 (drop 2), and must not step up to (2, 4, 1).
+    let r_air_no: PathResult = AStar3D.find_path(mut solver, 0i32, 0i32, 0i32, sx, sy, sz, air.view_of(), air_st, block_pos(2i32, 4i32, 1i32), 1u32, 100u32, mut path)
+    assert !r_air_no.reached && r_air_no.len == 1u32
+    // Start at uy = 0 (no floor below grid) must not step up onto (2, 1, 1).
+    let no_floor: Vec<u8> = Vec.filled<u8>((3u32 * 3u32 * 1u32).to_u64(), 0u8)
+    no_floor[voxel_index(1u32, 0u32, 0u32, 3u32, 1u32)] = 1u8
+    assert !AStar3D.find_path(mut solver, 0i32, 0i32, 0i32, 3u32, 3u32, 1u32, no_floor.view_of(), block_pos(0i32, 0i32, 0i32), block_pos(1i32, 1i32, 0i32), 2u32, 50u32, mut path).reached
+    // Airborne start drops straight down to floor when max_drop >= 2.
+    let r_air_drop: PathResult = AStar3D.find_path(mut solver, 0i32, 0i32, 0i32, sx, sy, sz, air.view_of(), air_st, block_pos(1i32, 1i32, 1i32), 2u32, 100u32, mut path)
+    assert r_air_drop.reached && r_air_drop.len == 2u32 && path[1u64] == block_pos(1i32, 1i32, 1i32)
+
+    // Diagonal corner clipping blocked in both find_path and find_path_fly.
+    let diag: Vec<u8> = Vec.filled<u8>((4u32 * 3u32 * 4u32).to_u64(), 0u8)
+    for z in 0..4u32 {
+        for x in 0..4u32 {
+            diag[voxel_index(x, 0u32, z, 4u32, 4u32)] = 1u8
+        }
+    }
+    // Enclose (0, *, 0) using two adjacent cardinal walls at (1, *, 0) and (0, *, 1).
+    for y in 1..3u32 {
+        diag[voxel_index(1u32, y, 0u32, 4u32, 4u32)] = 1u8
+        diag[voxel_index(0u32, y, 1u32, 4u32, 4u32)] = 1u8
+    }
+    assert !AStar3D.find_path(mut solver, 0i32, 0i32, 0i32, 4u32, 3u32, 4u32, diag.view_of(), block_pos(0i32, 1i32, 0i32), block_pos(1i32, 1i32, 1i32), 2u32, 100u32, mut path).reached
+    assert !AStar3D.find_path_fly(mut solver, 0i32, 0i32, 0i32, 4u32, 3u32, 4u32, diag.view_of(), block_pos(0i32, 1i32, 0i32), block_pos(1i32, 1i32, 1i32), 100u32, mut path).reached
+
+    // Tight-budget regression: when goal is already reached in open set on budget cap, reached == true.
+    let ledge: Vec<u8> = Vec.filled<u8>((3u32 * 4u32 * 2u32).to_u64(), 0u8)
+    for z in 0..2u32 {
+        for x in 0..3u32 {
+            ledge[voxel_index(x, 0u32, z, 3u32, 2u32)] = 1u8
+        }
+    }
+    ledge[voxel_index(1u32, 1u32, 0u32, 3u32, 2u32)] = 1u8
+    let ls: BlockPos = block_pos(0i32, 1i32, 0i32)
+    let lg: BlockPos = block_pos(2i32, 1i32, 0i32)
+    let r_tight: PathResult = AStar3D.find_path(mut solver, 0i32, 0i32, 0i32, 3u32, 4u32, 2u32, ledge.view_of(), ls, lg, 2u32, 2u32, mut path)
+    assert r_tight.expansions <= 2u32
+    assert r_tight.reached == (path.len() > 0u64 && path[path.len() - 1u64] == lg)
+    assert r_tight.reached && !r_tight.exhausted
+
+    // Negative coordinates, i32::MIN origin, distant goal across full i32 span, and i32::MAX overflow guard.
+    let flat: Vec<u8> = Vec.filled<u8>((8u32 * 2u32 * 2u32).to_u64(), 0u8)
+    for z in 0..2u32 {
+        for x in 0..8u32 {
+            flat[voxel_index(x, 0u32, z, 8u32, 2u32)] = 1u8
+        }
+    }
+    let r_neg: PathResult = AStar3D.find_path(
+        mut solver, -100000i32, -64i32, -200000i32, 8u32, 2u32, 2u32, flat.view_of(),
+        block_pos(-100000i32, -63i32, -200000i32), block_pos(-99993i32, -63i32, -199999i32),
+        1u32, 200u32, mut path,
+    )
+    assert r_neg.reached && path[0u64].x == -100000i32 && path[path.len() - 1u64].x == -99993i32
+
+    let r_far: PathResult = AStar3D.find_path(
+        mut solver, i32_min, -10i32, -10i32, 8u32, 2u32, 2u32, flat.view_of(),
+        block_pos(i32_min, -9i32, -10i32), block_pos(i32_max, -9i32, -10i32),
+        1u32, 200u32, mut path,
+    )
+    assert !r_far.reached && !r_far.exhausted
+    assert path[path.len() - 1u64].x == i32_min + 7i32
+
+    let ox_hi: i32 = i32_max - 2i32
+    let r_hi: PathResult = AStar3D.find_path(
+        mut solver, ox_hi, i32_max - 1i32, 0i32, 8u32, 2u32, 2u32, flat.view_of(),
+        block_pos(ox_hi, i32_max, 0i32), block_pos(i32_max, i32_max, 1i32),
+        1u32, 200u32, mut path,
+    )
+    assert r_hi.reached
+    for i in 0..path.len() {
+        assert path[i].x >= ox_hi
+    }
+    let r_hi_fly: PathResult = AStar3D.find_path_fly(
+        mut solver, ox_hi, i32_max - 1i32, 0i32, 8u32, 2u32, 2u32, flat.view_of(),
+        block_pos(ox_hi, i32_max, 0i32), block_pos(i32_max, i32_max, 1i32),
+        200u32, mut path,
+    )
+    assert r_hi_fly.reached
+
+    // Stamp wraparound around 0xFFFF_FFFF does not leak stale closed/seen stamps.
+    solver.stamp = 0xFFFF_FFFFu32
+    let r_wrap: PathResult = AStar3D.find_path(
+        mut solver, 0i32, 0i32, 0i32, 8u32, 2u32, 2u32, flat.view_of(),
+        block_pos(0i32, 1i32, 0i32), block_pos(7i32, 1i32, 1i32),
+        1u32, 200u32, mut path,
+    )
+    assert r_wrap.reached && solver.stamp == 1u32
+
+    // Seeded 100-case randomized terrain property test (seed 0x6D6172726F77u64).
+    let rng: Rng = Rng { state: 0x6D6172726F77u64 }
+    for _ in 0..100u64 {
+        let rx: u32 = 4u32 + (rng_next(mut rng) % 4u64).to_u32()
+        let ry: u32 = 4u32 + (rng_next(mut rng) % 3u64).to_u32()
+        let rz: u32 = 4u32 + (rng_next(mut rng) % 4u64).to_u32()
+        let rox: i32 = (rng_next(mut rng) % 2000u64).to_i32() - 1000i32
+        let roy: i32 = (rng_next(mut rng) % 200u64).to_i32() - 100i32
+        let roz: i32 = (rng_next(mut rng) % 2000u64).to_i32() - 1000i32
+        let vox: Vec<u8> = Vec.filled<u8>((rx * ry * rz).to_u64(), 0u8)
+        for z in 0..rz {
+            for x in 0..rx {
+                vox[voxel_index(x, 0u32, z, rx, rz)] = 1u8
+                for y in 1..ry {
+                    if (rng_next(mut rng) % 4u64) == 0u64 {
+                        vox[voxel_index(x, y, z, rx, rz)] = 1u8
+                    }
+                }
+            }
+        }
+        let sx0: u32 = (rng_next(mut rng) % rx.to_u64()).to_u32()
+        let sy0: u32 = 1u32 + (rng_next(mut rng) % (ry - 1u32).to_u64()).to_u32()
+        let sz0: u32 = (rng_next(mut rng) % rz.to_u64()).to_u32()
+        let gx0: u32 = (rng_next(mut rng) % rx.to_u64()).to_u32()
+        let gy0: u32 = 1u32 + (rng_next(mut rng) % (ry - 1u32).to_u64()).to_u32()
+        let gz0: u32 = (rng_next(mut rng) % rz.to_u64()).to_u32()
+        let md: u32 = (rng_next(mut rng) % 4u64).to_u32()
+        let bud: u32 = (rng_next(mut rng) % 40u64).to_u32()
+        let rst: BlockPos = block_pos(rox + sx0.to_i32(), roy + sy0.to_i32(), roz + sz0.to_i32())
+        let rgl: BlockPos = block_pos(rox + gx0.to_i32(), roy + gy0.to_i32(), roz + gz0.to_i32())
+        let pr: PathResult = AStar3D.find_path(mut solver, rox, roy, roz, rx, ry, rz, vox.view_of(), rst, rgl, md, bud, mut path)
+        assert pr.expansions <= bud
+        assert pr.len.to_u64() == path.len()
+        if path.len() > 0u64 {
+            assert path[0u64] == rst
+            assert pr.reached == (path[path.len() - 1u64] == rgl)
+            for k in 0..path.len() {
+                let p: BlockPos = path[k]
+                let lx: u32 = (p.x - rox).to_u32()
+                let ly: u32 = (p.y - roy).to_u32()
+                let lz: u32 = (p.z - roz).to_u32()
+                assert lx < rx && ly < ry && lz < rz
+                assert vox[voxel_index(lx, ly, lz, rx, rz)] == 0u8
+                if k > 0u64 {
+                    assert ly > 0u32 && vox[voxel_index(lx, ly - 1u32, lz, rx, rz)] != 0u8
+                    let prev: BlockPos = path[k - 1u64]
+                    let dx: i32 = if p.x > prev.x { p.x - prev.x } else { prev.x - p.x }
+                    let dz: i32 = if p.z > prev.z { p.z - prev.z } else { prev.z - p.z }
+                    assert dx + dz <= 1i32
+                    assert p.y - prev.y <= 1i32
+                    assert prev.y - p.y <= md.to_i32()
+                    if dx + dz == 1i32 {
+                        let py: u32 = (prev.y - roy).to_u32()
+                        let px: u32 = (prev.x - rox).to_u32()
+                        let pz: u32 = (prev.z - roz).to_u32()
+                        assert py > 0u32 && vox[voxel_index(px, py - 1u32, pz, rx, rz)] != 0u8
+                        if p.y == prev.y + 1i32 {
+                            assert vox[voxel_index(px, py + 1u32, pz, rx, rz)] == 0u8
+                        } else {
+                            assert vox[voxel_index(lx, py, lz, rx, rz)] == 0u8
+                        }
+                    }
+                }
+            }
+        } else {
+            assert !pr.reached
+        }
+
+        let pf: PathResult = AStar3D.find_path_fly(mut solver, rox, roy, roz, rx, ry, rz, vox.view_of(), rst, rgl, bud, mut path)
+        assert pf.expansions <= bud && pf.len.to_u64() == path.len()
+        if path.len() > 0u64 {
+            assert pf.reached == (path[path.len() - 1u64] == rgl)
+            for k in 1..path.len() {
+                let p: BlockPos = path[k]
+                let prev: BlockPos = path[k - 1u64]
+                let dx: i32 = if p.x > prev.x { p.x - prev.x } else { prev.x - p.x }
+                let dy: i32 = if p.y > prev.y { p.y - prev.y } else { prev.y - p.y }
+                let dz: i32 = if p.z > prev.z { p.z - prev.z } else { prev.z - p.z }
+                assert dx + dy + dz == 1i32
+            }
+        }
+    }
+
+    // SpatialGrid3D subnormal cell_size and non-finite sphere center safety.
+    let sub_grid: SpatialGrid3D = SpatialGrid3D.new(1.0e-320f64)
+    assert std.f64.is_finite(sub_grid.inv_cell_size)
+    let ew: EntityWorld = EntityWorld.new(2u64)
+    let _: EntityId = EntityWorld.spawn(mut ew, 1u32, 0i32, 0.0f64, 0.0f64, 0.0f64, 0.5f32, 1.0f32, 10.0f32)
+    SpatialGrid3D.rebuild(mut sub_grid, ew)
+    let qout: [EntityId; 4] = [ENTITY_NULL; 4]
+    assert SpatialGrid3D.query_sphere(sub_grid, -1.0f64 / 0.0f64, 0.0f64, 0.0f64, 1.0f64 / 0.0f64, 0i32, mut qout) == 0u32
+    assert SpatialGrid3D.query_sphere(sub_grid, 0.0f64, 0.0f64, 0.0f64, 1.0f64 / 0.0f64, 0i32, mut qout) == 1u32
+
+    // Zero-alloc budget probe on pre-sized reused AStar3D.
+    let hot_solver: AStar3D = AStar3D.new(64u64)
+    let hot_path: Vec<BlockPos> = Vec.with_capacity<BlockPos>(64u64)
+    let (h1, h2, l1, l2) = zero_alloc_astar_probe(
+        mut hot_solver, flat.view_of(), -16i32, -8i32, -4i32, 8u32, 2u32, 2u32,
+        block_pos(-16i32, -7i32, -4i32), block_pos(-9i32, -7i32, -3i32), mut hot_path,
+    )
+    assert h1 && h2 && l1 == 9u32 && l2 == 9u32
 }
