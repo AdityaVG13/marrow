@@ -1,0 +1,600 @@
+namespace kit_vanilla
+
+priv fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+priv fn is_whole_px(v: f32) -> bool {
+    std.f32.is_finite(v) && approx_eq(v, std.f32.round(v), 0.0001f32)
+}
+
+priv fn read_u32_le(raw: [u8], off: u64) -> u32 {
+    raw[off].to_u32()
+        | (raw[off + 1u64].to_u32() << 8u32)
+        | (raw[off + 2u64].to_u32() << 16u32)
+        | (raw[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn read_f32_le(raw: [u8], off: u64) -> f32 {
+    std.f32.from_bits(read_u32_le(raw, off))
+}
+
+priv fn read_u16_le(raw: [u8], off: u64) -> u16 {
+    raw[off].to_u16() | (raw[off + 1u64].to_u16() << 8u16)
+}
+
+priv fn inst_rgba_at(raw: [u8], idx: u64) -> u32 {
+    ui.unpack_rgba_le(read_u32_le(raw, idx * ui.UI_INSTANCE_BYTES + 24u64))
+}
+
+priv fn inst_radius_at(raw: [u8], idx: u64) -> u8 {
+    raw[idx * ui.UI_INSTANCE_BYTES + 28u64]
+}
+
+priv fn inst_clip_at(raw: [u8], idx: u64) -> u8 {
+    raw[idx * ui.UI_INSTANCE_BYTES + 30u64]
+}
+
+priv fn inst_flags_at(raw: [u8], idx: u64) -> u8 {
+    raw[idx * ui.UI_INSTANCE_BYTES + 31u64]
+}
+
+priv fn inst_rect_at(raw: [u8], idx: u64) -> marrow.Rect {
+    let base: u64 = idx * ui.UI_INSTANCE_BYTES
+    marrow.rect(
+        read_f32_le(raw, base),
+        read_f32_le(raw, base + 4u64),
+        read_f32_le(raw, base + 8u64),
+        read_f32_le(raw, base + 12u64),
+    )
+}
+
+priv fn inst_u0_at(raw: [u8], idx: u64) -> u16 {
+    read_u16_le(raw, idx * ui.UI_INSTANCE_BYTES + 16u64)
+}
+
+priv fn str_contains(hay: str, needle: str) -> bool {
+    let hb: [u8] = hay
+    let nb: [u8] = needle
+    if nb.len() == 0u64 {
+        return true
+    }
+    if nb.len() > hb.len() {
+        return false
+    }
+    let limit: u64 = hb.len() - nb.len()
+    let i: u64 = 0u64
+    while i <= limit {
+        let ok: bool = true
+        let j: u64 = 0u64
+        while j < nb.len() {
+            if hb[i + j] != nb[j] {
+                ok = false
+                break
+            }
+            j += 1u64
+        }
+        if ok {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn find_node_idx(ctx: ui.UiContext, id: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < ctx.nodes.len() {
+        if ctx.nodes[i].id == id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn assert_no_rounded_instances(raw: [u8], count: u64) {
+    assert raw.len() == count * ui.UI_INSTANCE_BYTES
+    let i: u64 = 0u64
+    while i < count {
+        assert inst_radius_at(raw, i) == 0u8
+        let r: marrow.Rect = inst_rect_at(raw, i)
+        assert is_whole_px(r.x)
+        assert is_whole_px(r.y)
+        i += 1u64
+    }
+}
+
+test "vanilla theme presets and mode resolution" {
+    let lt: VanillaTheme = VanillaTheme.light()
+    let dk: VanillaTheme = VanillaTheme.dark()
+    let hc: VanillaTheme = VanillaTheme.high_contrast()
+
+    assert lt.mode == theme.ThemeMode.Light
+    assert lt.tokens.surface_bg == 0xC6C6C6FFu32
+    assert lt.tokens.text_shadow == 0x00000000u32
+
+    assert dk.mode == theme.ThemeMode.Dark
+    assert dk.tokens.surface_bg == 0x2D2F33FFu32
+    assert dk.tokens.text_shadow != 0x00000000u32
+
+    assert hc.mode == theme.ThemeMode.HighContrast
+    assert hc.tokens.border_outer == 0xFFFFFFFFu32
+
+    assert VanillaTheme.from_mode(theme.ThemeMode.Light) == lt
+    assert VanillaTheme.from_mode(theme.ThemeMode.Dark) == dk
+    assert VanillaTheme.from_mode(theme.ThemeMode.HighContrast) == hc
+    assert KIT_VANILLA_VERSION == 1u32
+    assert KIT_VANILLA_SEMVER == "0.1.0"
+}
+
+test "container panel registers exclusion and emits crisp 9-slice in light dark and hc" {
+    let modes: [theme.ThemeMode; 3] = [
+        theme.ThemeMode.Light,
+        theme.ThemeMode.Dark,
+        theme.ThemeMode.HighContrast,
+    ]
+    let mi: u64 = 0u64
+    while mi < 3u64 {
+        let th: VanillaTheme = VanillaTheme.from_mode(modes[mi])
+        let ctx: ui.UiContext = ui.UiContext.new()
+        ui.begin_frame(mut ctx, 480i32, 270i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        ui.set_owner_mod(mut ctx, "furnace")
+
+        // Fractional coordinates snap to exact whole pixels.
+        container_panel(mut ctx, th, "main", "Alloy Smelter", marrow.rect(100.4f32, 40.6f32, 176.2f32, 166.1f32))
+
+        let ex: layout.ExclusionSet = ui.exclusions(ctx)
+        assert layout.ExclusionSet.len(ex) == 1u32
+        assert approx_eq(ex.rects[0u64].x, 100.0f32, 0.01f32)
+        assert approx_eq(ex.rects[0u64].y, 41.0f32, 0.01f32)
+        assert approx_eq(ex.rects[0u64].w, 177.0f32, 0.01f32)
+        assert approx_eq(ex.rects[0u64].h, 166.0f32, 0.01f32)
+        assert layout.ExclusionSet.intersects_any(ex, layout.rect(150.0f32, 100.0f32, 10.0f32, 10.0f32))
+
+        assert ctx.nodes.len() == 1u64
+        assert ctx.nodes[0u64].id == "mod:furnace/main"
+        assert ctx.nodes[0u64].role == marrow.UiRole.Panel
+        assert ctx.nodes[0u64].label == "Alloy Smelter"
+        assert ctx.nodes[0u64].checked
+
+        ui.assemble_layers(mut ctx)
+        assert ctx.inst_count >= 10u32
+        assert_no_rounded_instances(ctx.inst_bytes.view_of(), ctx.inst_count.to_u64())
+        mi += 1u64
+    }
+
+    // Light vs dark panel use distinct atlas UVs (SPR_PANEL_LIGHT vs SPR_PANEL_DARK).
+    let ctx_l: ui.UiContext = ui.UiContext.new()
+    ui.begin_frame(mut ctx_l, 480i32, 270i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    container_panel(mut ctx_l, VanillaTheme.light(), "p", "", marrow.rect(10.0f32, 10.0f32, 80.0f32, 60.0f32))
+    ui.assemble_layers(mut ctx_l)
+
+    let ctx_d: ui.UiContext = ui.UiContext.new()
+    ui.begin_frame(mut ctx_d, 480i32, 270i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    container_panel(mut ctx_d, VanillaTheme.dark(), "p", "", marrow.rect(10.0f32, 10.0f32, 80.0f32, 60.0f32))
+    ui.assemble_layers(mut ctx_d)
+
+    // Index 0 is the 2px pixel shadow; index 1 is the first 9-slice panel quad.
+    assert inst_u0_at(ctx_l.inst_bytes.view_of(), 1u64) != inst_u0_at(ctx_d.inst_bytes.view_of(), 1u64)
+}
+
+test "mc_button click hover disabled and tabs in light and dark" {
+    let modes: [theme.ThemeMode; 3] = [
+        theme.ThemeMode.Light,
+        theme.ThemeMode.Dark,
+        theme.ThemeMode.HighContrast,
+    ]
+    let btn_r: marrow.Rect = marrow.rect(20.0f32, 30.0f32, 100.0f32, 20.0f32)
+    let mi: u64 = 0u64
+    while mi < 3u64 {
+        let th: VanillaTheme = VanillaTheme.from_mode(modes[mi])
+        let ctx: ui.UiContext = ui.UiContext.new()
+
+        // Enabled click inside bounds.
+        ui.begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 50.0f32, 40.0f32, true, true, 0.0f32)
+        assert mc_button(mut ctx, th, "ok", "Craft", true, btn_r)
+        assert ctx.nodes[0u64].role == marrow.UiRole.Button
+        assert ctx.nodes[0u64].enabled
+        assert ctx.nodes[0u64].checked
+
+        // Disabled ignores click inside bounds and marks node disabled.
+        ui.begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 50.0f32, 40.0f32, true, true, 0.0f32)
+        assert !mc_button(mut ctx, th, "nope", "Locked", false, btn_r)
+        assert !ctx.nodes[0u64].enabled
+        assert !ctx.nodes[0u64].checked
+
+        // Enabled outside click returns false.
+        ui.begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 200.0f32, 150.0f32, true, true, 0.0f32)
+        assert !mc_button(mut ctx, th, "ok", "Craft", true, btn_r)
+
+        // Top tab (w >= h) and side tab (h > w) plus explicit mc_tab_side.
+        ui.begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 24.0f32, 18.0f32, true, true, 0.0f32)
+        assert mc_tab(mut ctx, th, "t_top", "Main", true, marrow.rect(10.0f32, 10.0f32, 48.0f32, 24.0f32))
+        assert !mc_tab(mut ctx, th, "t_side", "", false, marrow.rect(10.0f32, 40.0f32, 24.0f32, 32.0f32))
+        assert !mc_tab_side(mut ctx, th, "t_side_w", "IO", true, marrow.rect(10.0f32, 80.0f32, 36.0f32, 24.0f32))
+        assert ctx.nodes[0u64].role == marrow.UiRole.Tab
+        assert ctx.nodes[1u64].role == marrow.UiRole.Tab
+        assert ctx.nodes[2u64].role == marrow.UiRole.Tab
+        assert ctx.nodes[2u64].checked
+
+        ui.assemble_layers(mut ctx)
+        assert_no_rounded_instances(ctx.inst_bytes.view_of(), ctx.inst_count.to_u64())
+        mi += 1u64
+    }
+    assert mi == 3u64
+
+    // Top tab (w >= h) and side tab (h > w) pick distinct atlas sprites.
+    let ct: ui.UiContext = ui.UiContext.new()
+    ui.begin_frame(mut ct, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let _t0: bool = mc_tab(mut ct, VanillaTheme.light(), "top", "", true, marrow.rect(10.0f32, 10.0f32, 48.0f32, 24.0f32))
+    ui.assemble_layers(mut ct)
+
+    let cs: ui.UiContext = ui.UiContext.new()
+    ui.begin_frame(mut cs, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let _t1: bool = mc_tab(mut cs, VanillaTheme.light(), "side", "", true, marrow.rect(10.0f32, 10.0f32, 24.0f32, 36.0f32))
+    ui.assemble_layers(mut cs)
+    assert inst_u0_at(ct.inst_bytes.view_of(), 0u64) != inst_u0_at(cs.inst_bytes.view_of(), 0u64)
+}
+
+test "mc_checkbox mc_list_well and mc_list_row interaction" {
+    let modes: [theme.ThemeMode; 3] = [
+        theme.ThemeMode.Light,
+        theme.ThemeMode.Dark,
+        theme.ThemeMode.HighContrast,
+    ]
+    let mi: u64 = 0u64
+    while mi < 3u64 {
+        let th: VanillaTheme = VanillaTheme.from_mode(modes[mi])
+        let ctx: ui.UiContext = ui.UiContext.new()
+        ui.begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 18.0f32, 18.0f32, true, true, 0.0f32)
+        assert mc_checkbox(mut ctx, th, "auto", "Auto-eject", false, 12.0f32, 12.0f32)
+        assert !mc_checkbox(mut ctx, th, "auto2", "Auto-eject", true, 12.0f32, 12.0f32)
+        assert ctx.nodes[0u64].role == marrow.UiRole.Toggle
+
+        let inner: marrow.Rect = mc_list_well(mut ctx, th, "well", marrow.rect(10.0f32, 40.0f32, 120.0f32, 60.0f32))
+        assert approx_eq(inner.x, 11.0f32, 0.01f32)
+        assert approx_eq(inner.y, 41.0f32, 0.01f32)
+        assert approx_eq(inner.w, 118.0f32, 0.01f32)
+        assert approx_eq(inner.h, 58.0f32, 0.01f32)
+
+        assert !mc_list_row(mut ctx, th, "r0", "Iron Ore", true, marrow.rect(inner.x, inner.y, inner.w, 14.0f32))
+        assert !mc_list_row(mut ctx, th, "r1", "Gold Ore", false, marrow.rect(inner.x, inner.y + 14.0f32, inner.w, 14.0f32))
+
+        ui.begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 30.0f32, 48.0f32, true, true, 0.0f32)
+        assert mc_list_row(mut ctx, th, "r0", "Iron Ore", false, marrow.rect(11.0f32, 41.0f32, 118.0f32, 14.0f32))
+        assert ctx.nodes[0u64].checked
+
+        ui.assemble_layers(mut ctx)
+        assert_no_rounded_instances(ctx.inst_bytes.view_of(), ctx.inst_count.to_u64())
+        mi += 1u64
+    }
+    assert mi == 3u64
+}
+
+test "mc_slot dark vs light and 36-slot player inventory layout" {
+    let ctx_l: ui.UiContext = ui.UiContext.new()
+    ui.register_icon_slot(mut ctx_l, 42u64, 3u16)
+    ui.begin_frame(mut ctx_l, 320i32, 200i32, 1.0f32, 19.0f32, 19.0f32, true, true, 0.0f32)
+    let ev_l: ui.SlotEvent = mc_slot(mut ctx_l, VanillaTheme.light(), "s", 42u64, 64i64, 0.5f32, 0.25f32, marrow.rect(10.0f32, 10.0f32, 18.0f32, 18.0f32))
+    assert ev_l.hovered && ev_l.clicked && ev_l.held
+    assert ctx_l.hovered_ingredient == 42u64
+    ui.assemble_layers(mut ctx_l)
+
+    let ctx_d: ui.UiContext = ui.UiContext.new()
+    ui.register_icon_slot(mut ctx_d, 42u64, 3u16)
+    ui.begin_frame(mut ctx_d, 320i32, 200i32, 1.0f32, 19.0f32, 19.0f32, false, false, 0.0f32)
+    let ev_d: ui.SlotEvent = mc_slot(mut ctx_d, VanillaTheme.dark(), "s", 42u64, 64i64, -1.0f32, 0.0f32, marrow.rect(10.0f32, 10.0f32, 18.0f32, 18.0f32))
+    assert ev_d.hovered && !ev_d.clicked
+    ui.assemble_layers(mut ctx_d)
+    assert inst_u0_at(ctx_l.inst_bytes.view_of(), 0u64) != inst_u0_at(ctx_d.inst_bytes.view_of(), 0u64)
+
+    // Full 36-slot player inventory in both Light and Dark modes (with short input slices).
+    let modes: [theme.ThemeMode; 2] = [theme.ThemeMode.Light, theme.ThemeMode.Dark]
+    let keys: [u64; 4] = [101u64, 102u64, 0u64, 104u64]
+    let amts: [i64; 2] = [16i64, 1i64]
+    let mi: u64 = 0u64
+    while mi < 2u64 {
+        let ctx: ui.UiContext = ui.UiContext.new()
+        ui.begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        mc_player_inventory(mut ctx, VanillaTheme.from_mode(modes[mi]), 8.0f32, 72.0f32, keys, amts)
+        assert ctx.nodes.len() == 36u64
+        assert ctx.nodes[0u64].id == "inv_0"
+        assert ctx.nodes[26u64].id == "inv_26"
+        assert ctx.nodes[27u64].id == "inv_27"
+        assert ctx.nodes[35u64].id == "inv_35"
+
+        // Backpack slot (0,0) and slot (8,2) plus 4px gap before hotbar row (0,3).
+        let s0: marrow.Rect = ctx.nodes[0u64].bounds
+        let s8: marrow.Rect = ctx.nodes[8u64].bounds
+        let s18: marrow.Rect = ctx.nodes[18u64].bounds
+        let s27: marrow.Rect = ctx.nodes[27u64].bounds
+        assert approx_eq(s0.x, 8.0f32, 0.01f32)
+        assert approx_eq(s0.w, 18.0f32, 0.01f32)
+        assert approx_eq(s0.h, 18.0f32, 0.01f32)
+        assert approx_eq(s8.x, 8.0f32 + 8.0f32 * 18.0f32, 0.01f32)
+        assert approx_eq(s27.x, 8.0f32, 0.01f32)
+        assert approx_eq(s27.y - (s18.y + 18.0f32), 4.0f32, 0.01f32)
+
+        ui.assemble_layers(mut ctx)
+        assert ctx.inst_count > 36u32
+        assert_no_rounded_instances(ctx.inst_bytes.view_of(), ctx.inst_count.to_u64())
+        mi += 1u64
+    }
+}
+
+test "progress arrow burn flame tank gauge and energy bar clamping and tooltips" {
+    let ctx: ui.UiContext = ui.UiContext.new()
+    let nan: f32 = 0.0f32 / 0.0f32
+    ui.begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+
+    mc_progress_arrow(mut ctx, "a_neg", -0.5f32, 10.0f32, 10.0f32)
+    mc_progress_arrow(mut ctx, "a_zero", 0.0f32, 40.0f32, 10.0f32)
+    mc_progress_arrow(mut ctx, "a_mid", 0.5f32, 70.0f32, 10.0f32)
+    mc_progress_arrow(mut ctx, "a_hi", 2.75f32, 100.0f32, 10.0f32)
+    mc_progress_arrow(mut ctx, "a_nan", nan, 130.0f32, 10.0f32)
+    assert approx_eq(ctx.nodes[0u64].value, 0.0f32, 0.001f32)
+    assert approx_eq(ctx.nodes[1u64].value, 0.0f32, 0.001f32)
+    assert approx_eq(ctx.nodes[2u64].value, 0.5f32, 0.001f32)
+    assert approx_eq(ctx.nodes[3u64].value, 1.0f32, 0.001f32)
+    assert approx_eq(ctx.nodes[4u64].value, 0.0f32, 0.001f32)
+    assert approx_eq(ctx.nodes[2u64].bounds.w, 24.0f32, 0.01f32)
+    assert approx_eq(ctx.nodes[2u64].bounds.h, 17.0f32, 0.01f32)
+
+    mc_burn_flame(mut ctx, "f_neg", -1.0f32, 10.0f32, 40.0f32)
+    mc_burn_flame(mut ctx, "f_mid", 0.25f32, 30.0f32, 40.0f32)
+    mc_burn_flame(mut ctx, "f_hi", 9.0f32, 50.0f32, 40.0f32)
+    mc_burn_flame(mut ctx, "f_nan", nan, 70.0f32, 40.0f32)
+    assert approx_eq(ctx.nodes[5u64].value, 0.0f32, 0.001f32)
+    assert approx_eq(ctx.nodes[6u64].value, 0.25f32, 0.001f32)
+    assert approx_eq(ctx.nodes[7u64].value, 1.0f32, 0.001f32)
+    assert approx_eq(ctx.nodes[8u64].value, 0.0f32, 0.001f32)
+    assert approx_eq(ctx.nodes[6u64].bounds.w, 14.0f32, 0.01f32)
+    assert approx_eq(ctx.nodes[6u64].bounds.h, 14.0f32, 0.01f32)
+
+    // Zero-fill emits only background (1 tiled quad); positive fill emits bg + fg (2 tiled quads).
+    ui.begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    mc_progress_arrow(mut ctx, "a0", 0.0f32, 10.0f32, 10.0f32)
+    assert ctx.inst_count == 1u32
+    mc_progress_arrow(mut ctx, "a1", 0.5f32, 40.0f32, 10.0f32)
+    assert ctx.inst_count == 3u32
+    mc_burn_flame(mut ctx, "f0", 0.0f32, 10.0f32, 40.0f32)
+    assert ctx.inst_count == 4u32
+    mc_burn_flame(mut ctx, "f1", 0.7f32, 30.0f32, 40.0f32)
+    assert ctx.inst_count == 6u32
+
+    // Tank gauge clamping & fluid/FE formatting + hover tooltip.
+    let tank_r: marrow.Rect = marrow.rect(20.0f32, 20.0f32, 18.0f32, 54.0f32)
+    ui.begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 25.0f32, 35.0f32, false, false, 0.0f32)
+    mc_tank_gauge(mut ctx, VanillaTheme.dark(), "water", "Water", 12400i64, 16000i64, 0x3B82F6FFu32, true, tank_r)
+    assert ui.layer_inst_count(ctx, ui.LAYER_TOOLTIP) > 0u32
+    assert approx_eq(ctx.nodes[0u64].value, 0.775f32, 0.002f32)
+    assert str_contains(ctx.nodes[0u64].label, "12.4 B / 16.0 B")
+
+    mc_tank_gauge(mut ctx, VanillaTheme.light(), "small", "Lava", -50i64, 16000i64, 0xF97316FFu32, true, marrow.rect(50.0f32, 20.0f32, 18.0f32, 54.0f32))
+    assert approx_eq(ctx.nodes[1u64].value, 0.0f32, 0.001f32)
+
+    mc_tank_gauge(mut ctx, VanillaTheme.dark(), "over", "Steam", 50000i64, 16000i64, 0xE2E8F0FFu32, true, marrow.rect(80.0f32, 20.0f32, 18.0f32, 54.0f32))
+    assert approx_eq(ctx.nodes[2u64].value, 1.0f32, 0.001f32)
+
+    mc_tank_gauge(mut ctx, VanillaTheme.dark(), "zcap", "Empty", 100i64, 0i64, 0xFFFFFFFFu32, true, marrow.rect(110.0f32, 20.0f32, 18.0f32, 54.0f32))
+    assert approx_eq(ctx.nodes[3u64].value, 0.0f32, 0.001f32)
+
+    mc_tank_gauge(mut ctx, VanillaTheme.dark(), "fe_t", "Buffer", 1500i64, 10000i64, 0x22C55EFFu32, false, marrow.rect(140.0f32, 20.0f32, 18.0f32, 54.0f32))
+    assert str_contains(ctx.nodes[4u64].label, "1.5K FE / 10.0K FE")
+
+    mc_tank_gauge(mut ctx, VanillaTheme.light(), "mb_t", "Oil", 500i64, 16000i64, 0x1E293BFFu32, true, marrow.rect(160.0f32, 20.0f32, 18.0f32, 54.0f32))
+    assert str_contains(ctx.nodes[5u64].label, "500 mB / 16.0 B")
+
+    // Energy bar tooltip format ("1.2M / 25.6M E") and clamping.
+    let e_r: marrow.Rect = marrow.rect(180.0f32, 20.0f32, 14.0f32, 54.0f32)
+    ui.begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 185.0f32, 40.0f32, false, false, 0.0f32)
+    mc_energy_bar(mut ctx, VanillaTheme.dark(), "e_main", 1200000i64, 25600000i64, e_r)
+    assert ui.layer_inst_count(ctx, ui.LAYER_TOOLTIP) > 0u32
+    assert str_contains(ctx.nodes[0u64].label, "1.2M / 25.6M E")
+    assert approx_eq(ctx.nodes[0u64].value, 1200000.0f32 / 25600000.0f32, 0.001f32)
+
+    mc_energy_bar(mut ctx, VanillaTheme.light(), "e_over", 99999999i64, 1000i64, marrow.rect(200.0f32, 20.0f32, 14.0f32, 54.0f32))
+    assert approx_eq(ctx.nodes[1u64].value, 1.0f32, 0.001f32)
+}
+
+test "side config cube clicks every exact face 0..5 and cycles modes" {
+    assert next_side_mode(SIDE_NONE) == SIDE_IN
+    assert next_side_mode(SIDE_IN) == SIDE_OUT
+    assert next_side_mode(SIDE_OUT) == SIDE_BOTH
+    assert next_side_mode(SIDE_BOTH) == SIDE_ENERGY
+    assert next_side_mode(SIDE_ENERGY) == SIDE_NONE
+    assert next_side_mode(99u8) == SIDE_IN
+
+    let io: [u8; 6] = [SIDE_NONE, SIDE_IN, SIDE_OUT, SIDE_BOTH, SIDE_ENERGY, SIDE_NONE]
+    let ox: f32 = 40.0f32
+    let oy: f32 = 30.0f32
+
+    let face: i32 = 0i32
+    while face < 6i32 {
+        let fr: marrow.Rect = side_face_rect(ox, oy, face)
+        assert approx_eq(fr.w, SIDE_FACE_SIZE, 0.01f32)
+        assert approx_eq(fr.h, SIDE_FACE_SIZE, 0.01f32)
+        let ctx: ui.UiContext = ui.UiContext.new()
+        ui.begin_frame(mut ctx, 320i32, 200i32, 1.0f32, fr.x + 8.0f32, fr.y + 8.0f32, true, true, 0.0f32)
+        let th: VanillaTheme = if (face % 2i32) == 0i32 { VanillaTheme.light() } else { VanillaTheme.dark() }
+        let hit: i32 = mc_side_config_cube(mut ctx, th, "io", io, ox, oy)
+        assert hit == face
+        assert ctx.nodes.len() == 6u64
+        assert ui.layer_inst_count(ctx, ui.LAYER_TOOLTIP) > 0u32
+        face += 1i32
+    }
+
+    // Empty top-left corner of the cross returns -1.
+    let ctx_miss: ui.UiContext = ui.UiContext.new()
+    ui.begin_frame(mut ctx_miss, 320i32, 200i32, 1.0f32, ox + 4.0f32, oy + 4.0f32, true, true, 0.0f32)
+    assert mc_side_config_cube(mut ctx_miss, VanillaTheme.dark(), "io", io, ox, oy) == -1i32
+    assert side_face_rect(ox, oy, 7i32).w == 0.0f32
+}
+
+test "redstone button cycles 0->1->2->0 and emits tooltip on hover" {
+    let ctx: ui.UiContext = ui.UiContext.new()
+    let mode: u8 = REDSTONE_IGNORE
+
+    // Click cycles 0 -> 1 -> 2 -> 0.
+    ui.begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 18.0f32, 18.0f32, true, true, 0.0f32)
+    mode = mc_redstone_button(mut ctx, VanillaTheme.light(), "rs", mode, 10.0f32, 10.0f32)
+    assert mode == REDSTONE_HIGH
+    assert ui.layer_inst_count(ctx, ui.LAYER_TOOLTIP) > 0u32
+
+    ui.begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 18.0f32, 18.0f32, true, true, 0.0f32)
+    mode = mc_redstone_button(mut ctx, VanillaTheme.dark(), "rs", mode, 10.0f32, 10.0f32)
+    assert mode == REDSTONE_LOW
+
+    ui.begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 18.0f32, 18.0f32, true, true, 0.0f32)
+    mode = mc_redstone_button(mut ctx, VanillaTheme.high_contrast(), "rs", mode, 10.0f32, 10.0f32)
+    assert mode == REDSTONE_IGNORE
+
+    // No click preserves current mode; out-of-range clamps to Ignore.
+    ui.begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 100.0f32, 100.0f32, false, false, 0.0f32)
+    assert mc_redstone_button(mut ctx, VanillaTheme.dark(), "rs", REDSTONE_HIGH, 10.0f32, 10.0f32) == REDSTONE_HIGH
+    assert mc_redstone_button(mut ctx, VanillaTheme.dark(), "rs2", 42u8, 40.0f32, 10.0f32) == REDSTONE_IGNORE
+}
+
+test "jade top hover bar centered and clamped inside screen_w" {
+    let ctx: ui.UiContext = ui.UiContext.new()
+    ui.register_icon_slot(mut ctx, 77u64, 1u16)
+
+    // Wide viewport: centered at screen_w / 2.
+    ui.begin_frame(mut ctx, 640i32, 360i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    mc_top_hover_bar(mut ctx, VanillaTheme.dark(), 640.0f32, "Crusher", "Mekanism", 77u64, 0.65f32, "1.2K / 20.0K FE")
+    match find_node_idx(ctx, "top_hover_bar") {
+        .Some(idx) => {
+            let br: marrow.Rect = ctx.nodes[idx].bounds
+            assert br.x >= 0.0f32
+            assert br.x + br.w <= 640.0f32
+            let center_x: f32 = br.x + br.w * 0.5f32
+            assert approx_eq(center_x, 320.0f32, 1.0f32)
+            assert is_whole_px(br.x) && is_whole_px(br.y) && is_whole_px(br.w) && is_whole_px(br.h)
+            assert approx_eq(ctx.nodes[idx].value, 0.65f32, 0.001f32)
+        }
+        .None => assert false,
+    }
+    ui.assemble_layers(mut ctx)
+    assert_no_rounded_instances(ctx.inst_bytes.view_of(), ctx.inst_count.to_u64())
+
+    // Narrow viewport: clamped strictly inside screen_w.
+    ui.begin_frame(mut ctx, 120i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    mc_top_hover_bar(mut ctx, VanillaTheme.light(), 120.0f32, "Very Long Industrial Blast Furnace", "Mekanism Generators", 0u64, -1.0f32, "")
+    match find_node_idx(ctx, "top_hover_bar") {
+        .Some(idx) => {
+            let br: marrow.Rect = ctx.nodes[idx].bounds
+            assert br.x >= 0.0f32
+            assert br.x + br.w <= 120.0f32
+            let center_x: f32 = br.x + br.w * 0.5f32
+            assert approx_eq(center_x, 60.0f32, 1.0f32)
+        }
+        .None => assert false,
+    }
+}
+
+test "mc_scrollbar emits track thumb and clamps scroll ratio" {
+    let modes: [theme.ThemeMode; 3] = [
+        theme.ThemeMode.Light,
+        theme.ThemeMode.Dark,
+        theme.ThemeMode.HighContrast,
+    ]
+    let track: marrow.Rect = marrow.rect(200.0f32, 20.0f32, 14.0f32, 100.0f32)
+    let mi: u64 = 0u64
+    while mi < 3u64 {
+        let th: VanillaTheme = VanillaTheme.from_mode(modes[mi])
+        let ctx: ui.UiContext = ui.UiContext.new()
+        ui.begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 207.0f32, 50.0f32, false, false, 0.0f32)
+        mc_scrollbar(mut ctx, th, track, 100.0f32, 500.0f32, 200.0f32)
+        assert ctx.nodes.len() == 1u64
+        assert ctx.nodes[0u64].role == marrow.UiRole.Slider
+        assert ctx.nodes[0u64].enabled
+        assert approx_eq(ctx.nodes[0u64].value, 0.5f32, 0.001f32)
+
+        // Overflow scroll clamps to 1.0; non-scrollable sets enabled = false.
+        mc_scrollbar(mut ctx, th, track, 100.0f32, 500.0f32, 9999.0f32)
+        assert approx_eq(ctx.nodes[1u64].value, 1.0f32, 0.001f32)
+        mc_scrollbar(mut ctx, th, track, 200.0f32, 80.0f32, 10.0f32)
+        assert !ctx.nodes[2u64].enabled
+
+        ui.assemble_layers(mut ctx)
+        assert ctx.inst_count >= 18u32
+        assert_no_rounded_instances(ctx.inst_bytes.view_of(), ctx.inst_count.to_u64())
+        mi += 1u64
+    }
+    assert mi == 3u64
+}
+
+test "assemble_layers emits 40B instances with tooltip on LAYER_TOOLTIP last" {
+    let ctx: ui.UiContext = ui.UiContext.new()
+    ui.begin_frame(mut ctx, 400i32, 240i32, 1.0f32, 100.0f32, 80.0f32, false, false, 0.0f32)
+
+    // Empty tooltip is a safe no-op.
+    let empty_lines: [str] = []
+    mc_tooltip(mut ctx, "", empty_lines)
+    assert ui.layer_inst_count(ctx, ui.LAYER_TOOLTIP) == 0u32
+
+    // Emit tooltip BEFORE the base-layer panel and button to verify layer ordering.
+    let lines: [str; 2] = ["§7Smelts alloy ingots", "§a40 FE/t"]
+    mc_tooltip(mut ctx, "§6Alloy Smelter", lines)
+    let tt_count: u64 = ui.layer_inst_count(ctx, ui.LAYER_TOOLTIP).to_u64()
+    assert tt_count > 9u64
+
+    container_panel(mut ctx, VanillaTheme.dark(), "win", "Machine", marrow.rect(40.0f32, 30.0f32, 176.0f32, 166.0f32))
+    let _clicked: bool = mc_button(mut ctx, VanillaTheme.dark(), "go", "Start", true, marrow.rect(60.0f32, 60.0f32, 60.0f32, 20.0f32))
+    let base_count: u64 = ui.layer_inst_count(ctx, ui.LAYER_BASE).to_u64()
+    assert base_count > 0u64
+
+    ui.assemble_layers(mut ctx)
+    let total: u64 = ctx.inst_count.to_u64()
+    assert total == base_count + tt_count
+    let raw: [u8] = ctx.inst_bytes.view_of()
+    assert raw.len() == total * 40u64
+    assert_no_rounded_instances(raw, total)
+
+    // Base instances appear first; every tooltip instance appears at the tail unclipped (clip_idx == 0).
+    let i: u64 = base_count
+    while i < total {
+        assert inst_clip_at(raw, i) == 0u8
+        let fl: u8 = inst_flags_at(raw, i)
+        assert (fl & (ui.FLAG_KIT_TEX | ui.FLAG_GLYPH)) != 0u8
+        i += 1u64
+    }
+
+    // First base instance is the crisp pixel shadow of container_panel.
+    assert inst_rgba_at(raw, 0u64) == 0x00000058u32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hot_geometry_check(r: marrow.Rect) -> marrow.Rect {
+    let s: marrow.Rect = snap_rect(r)
+    let f: marrow.Rect = side_face_rect(s.x, s.y, FACE_RIGHT)
+    let _m: u8 = next_side_mode(SIDE_IN)
+    let _th: VanillaTheme = VanillaTheme.dark()
+    f
+}
+
+test "zero alloc geometry and theme lookup" {
+    let out: marrow.Rect = hot_geometry_check(marrow.rect(12.3f32, 45.7f32, 100.2f32, 50.8f32))
+    assert approx_eq(out.x, 12.0f32 + 2.0f32 * SIDE_FACE_PITCH, 0.01f32)
+    assert approx_eq(out.y, 46.0f32 + SIDE_FACE_PITCH, 0.01f32)
+}
+
+test "marrow.blood parses cleanly as PkgKind.Kit" {
+    let bytes: Vec<u8> = provide { std.sys.SystemFs } {
+        std.sys.Fs.read("marrow/kits/vanilla/marrow.blood")?
+    }
+    let src: str = std.text.from_utf8_lossy(bytes.view_of())
+    let parsed: manifest.ModManifest = manifest.parse_manifest(src)?
+    assert parsed.kind == manifest.PkgKind.Kit
+    assert parsed.id == "marrow/kits/vanilla"
+    assert parsed.name == "Vanilla UI Kit"
+    assert parsed.version == "0.1.0"
+    assert parsed.side == manifest.Side.Client
+    assert parsed.mc.len() == 2u64
+    assert parsed.mc[0u64] == "1.21.1"
+    assert parsed.mc[1u64] == "26.1.2"
+    assert parsed.caps_mask != 0u64
+    assert parsed.hooks_mask == 0u64
+    assert parsed.deps.len() == 0u64
+}

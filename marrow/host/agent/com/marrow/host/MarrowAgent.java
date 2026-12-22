@@ -67,11 +67,19 @@ public final class MarrowAgent {
     public static final class Transformer implements ClassFileTransformer {
         private static final ClassDesc CD_BRIDGE = ClassDesc.of("com.marrow.bridge.MarrowBridge");
         private static final ClassDesc CD_GLFW = ClassDesc.of("org.lwjgl.glfw.GLFW");
+        private static final MethodTypeDesc MTD_I = MethodTypeDesc.of(CD_void, CD_int);
         private static final MethodTypeDesc MTD_O = MethodTypeDesc.of(CD_void, CD_Object);
         private static final MethodTypeDesc MTD_OI = MethodTypeDesc.of(CD_void, CD_Object, CD_int);
+        private static final MethodTypeDesc MTD_IOI = MethodTypeDesc.of(CD_void, CD_int, CD_Object, CD_int);
+        private static final MethodTypeDesc MTD_IOOI = MethodTypeDesc.of(CD_void, CD_int, CD_Object, CD_Object, CD_int);
         private static final MethodTypeDesc MTD_OII = MethodTypeDesc.of(CD_void, CD_Object, CD_int, CD_int);
+        private static final MethodTypeDesc MTD_OSI = MethodTypeDesc.of(CD_void, CD_Object, CD_String, CD_int);
         private static final MethodTypeDesc MTD_WORLD = MethodTypeDesc.of(CD_void, CD_Object, CD_Object, CD_Object, CD_int);
         private static final MethodTypeDesc MTD_HUD = MethodTypeDesc.of(CD_void, CD_Object, CD_float, CD_int);
+        private static final MethodTypeDesc MTD_SCR = MethodTypeDesc.of(CD_void, CD_Object, CD_Object, CD_int, CD_int, CD_float, CD_int);
+        private static final MethodTypeDesc MTD_BLOCK = MethodTypeDesc.of(CD_int, CD_int, CD_Object, CD_Object, CD_Object, CD_Object, CD_int);
+        private static final MethodTypeDesc MTD_IRES = MethodTypeDesc.of(CD_Object, CD_int, CD_int);
+        private static final MethodTypeDesc MTD_WRAP = MethodTypeDesc.of(CD_Object.arrayType(), CD_Object.arrayType(), CD_int);
         private static final MethodTypeDesc MTD_II = MethodTypeDesc.of(CD_void, CD_int, CD_int);
 
         private final Instrumentation inst;
@@ -126,7 +134,12 @@ public final class MarrowAgent {
         private boolean isTarget(String n) {
             return switch (n) {
                 case "net/minecraft/client/Minecraft", "net/minecraft/client/renderer/GameRenderer",
-                     "com/mojang/blaze3d/pipeline/RenderTarget", "fgo", "ezv", "gex",
+                     "com/mojang/blaze3d/pipeline/RenderTarget", "net/minecraft/core/registries/BuiltInRegistries",
+                     "net/minecraft/server/packs/repository/PackRepository", "net/minecraft/server/level/ServerLevel",
+                     "net/minecraft/client/multiplayer/ClientLevel", "net/minecraft/server/level/ServerPlayerGameMode",
+                     "net/minecraft/world/item/BlockItem", "net/minecraft/commands/Commands",
+                     "net/minecraft/client/gui/screens/Screen",
+                     "fgo", "ezv", "gex", "lt", "atp", "aqu", "fzf", "aqw", "cso", "eu", "fod",
                      "net/minecraft/server/MinecraftServer", "net/minecraft/server/players/PlayerList",
                      "net/minecraft/server/network/ServerCommonPacketListenerImpl" -> true;
                 case "com/mojang/blaze3d/platform/Window", "fam" -> headless;
@@ -178,12 +191,35 @@ public final class MarrowAgent {
                 case "ezv" -> (m.equals("a") && d.equals("(IIZ)V"))
                     ? atRet(b -> b.aload(0).iload(1).iload(2).invokestatic(CD_BRIDGE, "onResize", MTD_OII)) : null;
                 case "gex" -> (m.equals("a") && d.equals("(Lfgf;ZLffy;Lges;Lgey;Lorg/joml/Matrix4f;Lorg/joml/Matrix4f;)V"))
-                    ? atRet(b -> b.aload(0).aload(6).aload(7).loadConstant(MC_1_21_1).invokestatic(CD_BRIDGE, "onWorldPost", MTD_WORLD)) : null;
+                    ? atRet(b -> {
+                        b.aload(0).aload(6).aload(7).loadConstant(MC_1_21_1).invokestatic(CD_BRIDGE, "onWorldRenderInstanced", MTD_WORLD);
+                        b.aload(0).aload(6).aload(7).loadConstant(MC_1_21_1).invokestatic(CD_BRIDGE, "onWorldPost", MTD_WORLD);
+                    }) : null;
+                case "net/minecraft/core/registries/BuiltInRegistries" -> (m.equals("freeze") && d.equals("()V")) ? atHead(b -> b.loadConstant(MC_26_1_2).invokestatic(CD_BRIDGE, "onRegisterContent", MTD_I)) : null;
+                case "lt" -> (m.equals("c") && d.equals("()V")) ? atHead(b -> b.loadConstant(MC_1_21_1).invokestatic(CD_BRIDGE, "onRegisterContent", MTD_I)) : null;
+                case "net/minecraft/server/packs/repository/PackRepository" -> (m.equals("<init>") && d.equals("([Lnet/minecraft/server/packs/repository/RepositorySource;)V")) ? wrapPack("net/minecraft/server/packs/repository/RepositorySource", MC_26_1_2) : null;
+                case "atp" -> (m.equals("<init>") && d.equals("([Latr;)V")) ? wrapPack("atr", MC_1_21_1) : null;
+                case "net/minecraft/server/level/ServerLevel" -> (m.equals("startTickingChunk") && d.equals("(Lnet/minecraft/world/level/chunk/LevelChunk;)V")) ? atRet(b -> callChunk(b, EV_CHUNK_LOAD, MC_26_1_2)) : (m.equals("unload") && d.equals("(Lnet/minecraft/world/level/chunk/LevelChunk;)V")) ? atHead(b -> callChunk(b, EV_CHUNK_UNLOAD, MC_26_1_2)) : null;
+                case "net/minecraft/client/multiplayer/ClientLevel" -> (m.equals("onChunkLoaded") && d.equals("(Lnet/minecraft/world/level/ChunkPos;)V")) ? atRet(b -> callChunk(b, EV_CHUNK_LOAD, MC_26_1_2)) : (m.equals("unload") && d.equals("(Lnet/minecraft/world/level/chunk/LevelChunk;)V")) ? atHead(b -> callChunk(b, EV_CHUNK_UNLOAD, MC_26_1_2)) : null;
+                case "aqu" -> (m.equals("b") && d.equals("(Ldvi;)V")) ? atRet(b -> callChunk(b, EV_CHUNK_LOAD, MC_1_21_1)) : (m.equals("a") && d.equals("(Ldvi;)V")) ? atHead(b -> callChunk(b, EV_CHUNK_UNLOAD, MC_1_21_1)) : null;
+                case "fzf" -> (m.equals("a") && d.equals("(Ldcd;)V")) ? atRet(b -> callChunk(b, EV_CHUNK_LOAD, MC_1_21_1)) : (m.equals("a") && d.equals("(Ldvi;)V")) ? atHead(b -> callChunk(b, EV_CHUNK_UNLOAD, MC_1_21_1)) : null;
+                case "net/minecraft/server/level/ServerPlayerGameMode" -> (m.equals("destroyBlock") && d.equals("(Lnet/minecraft/core/BlockPos;)Z")) ? vetoBreak(MC_26_1_2) : (m.equals("useItemOn") && d.endsWith("Lnet/minecraft/world/phys/BlockHitResult;)Lnet/minecraft/world/InteractionResult;")) ? vetoInteract("net/minecraft/world/InteractionResult", MC_26_1_2) : null;
+                case "aqw" -> (m.equals("a") && d.equals("(Ljd;)Z")) ? vetoBreak(MC_1_21_1) : (m.equals("a") && d.equals("(Laqv;Ldcw;Lcuq;Lbqq;Lewy;)Lbqr;")) ? vetoInteract("bqr", MC_1_21_1) : null;
+                case "net/minecraft/world/item/BlockItem" -> (m.equals("place") && d.equals("(Lnet/minecraft/world/item/context/BlockPlaceContext;)Lnet/minecraft/world/InteractionResult;")) ? vetoPlace("net/minecraft/world/InteractionResult", MC_26_1_2) : null;
+                case "cso" -> (m.equals("a") && d.equals("(Lcyd;)Lbqr;")) ? vetoPlace("bqr", MC_1_21_1) : null;
+                case "net/minecraft/commands/Commands" -> (m.equals("performCommand") && d.equals("(Lcom/mojang/brigadier/ParseResults;Ljava/lang/String;)V")) ? atHead(b -> b.aload(1).aload(2).loadConstant(MC_26_1_2).invokestatic(CD_BRIDGE, "onCommandExec", MTD_OSI)) : null;
+                case "eu" -> (m.equals("a") && d.equals("(Lcom/mojang/brigadier/ParseResults;Ljava/lang/String;)V")) ? atHead(b -> b.aload(1).aload(2).loadConstant(MC_1_21_1).invokestatic(CD_BRIDGE, "onCommandExec", MTD_OSI)) : null;
+                case "net/minecraft/client/gui/screens/Screen" -> (m.equals("extractRenderStateWithTooltipAndSubtitles") && d.endsWith(";IIF)V")) ? atRet(b -> callScr(b, MC_26_1_2)) : null;
+                case "fod" -> (m.equals("c") && d.equals("(Lfhz;IIF)V")) ? atRet(b -> callScr(b, MC_1_21_1)) : null;
                 case "com/mojang/blaze3d/platform/Window", "fam" -> (headless && (m.equals("<init>") || m.equals("createGlfwWindow")))
                     ? beforeInvoke(Opcode.INVOKESTATIC, "org/lwjgl/glfw/GLFW", "glfwCreateWindow",
                         b -> b.loadConstant(0x00020004).iconst_0().invokestatic(CD_GLFW, "glfwWindowHint", MTD_II)) : null;
-                case "net/minecraft/server/MinecraftServer" -> (m.equals("tickServer") && d.equals("(Ljava/util/function/BooleanSupplier;)V"))
-                    ? atRet(b -> callO(b, "onServerTick", 0)) : null;
+                case "net/minecraft/server/MinecraftServer" -> ((m.equals("tickServer") || m.equals("a")) && d.equals("(Ljava/util/function/BooleanSupplier;)V"))
+                    ? atRet(b -> callO(b, "onServerTick", 0))
+                    : (m.equals("loadLevel") && d.equals("()V")) ? atRet(b -> callWorldEv(b, 25, MC_26_1_2))
+                    : (m.equals("t_") && d.equals("()V")) ? atRet(b -> callWorldEv(b, 25, MC_1_21_1))
+                    : (m.equals("saveAllChunks") && d.equals("(ZZZ)Z")) ? atHead(b -> callWorldEv(b, 26, MC_26_1_2))
+                    : (m.equals("a") && d.equals("(ZZZ)Z")) ? atHead(b -> callWorldEv(b, 26, MC_1_21_1)) : null;
                 case "net/minecraft/server/players/PlayerList" -> m.equals("placeNewPlayer") ? atRet(b -> callO(b, "onPlayerJoin", 2))
                     : (m.equals("remove") && d.startsWith("(L") && d.endsWith(";)V")) ? atHead(b -> callO(b, "onPlayerLeave", 1)) : null;
                 case "net/minecraft/server/network/ServerCommonPacketListenerImpl" -> m.equals("handleCustomPayload")
@@ -194,6 +230,13 @@ public final class MarrowAgent {
 
         private static void callO(CodeBuilder b, String n, int s) { b.aload(s).invokestatic(CD_BRIDGE, n, MTD_O); }
         private static void callOI(CodeBuilder b, String n, int v) { b.aload(0).loadConstant(v).invokestatic(CD_BRIDGE, n, MTD_OI); }
+        private static void callChunk(CodeBuilder b, int k, int t) { b.loadConstant(k).aload(0).aload(1).loadConstant(t).invokestatic(CD_BRIDGE, "onChunkEvent", MTD_IOOI); }
+        private static void callWorldEv(CodeBuilder b, int k, int t) { b.loadConstant(k).aload(0).loadConstant(t).invokestatic(CD_BRIDGE, "onWorldEvent", MTD_IOI); }
+        private static void callScr(CodeBuilder b, int t) { b.aload(0).aload(1).iload(2).iload(3).fload(4).loadConstant(t).invokestatic(CD_BRIDGE, "onScreenOverlay", MTD_SCR); }
+        private static CodeTransform wrapPack(String e, int t) { return atHead(b -> b.aload(1).loadConstant(t).invokestatic(CD_BRIDGE, "wrapPackSources", MTD_WRAP).checkcast(ClassDesc.ofDescriptor("[L" + e + ";")).astore(1)); }
+        private static CodeTransform vetoBreak(int t) { return atHead(b -> { Label c = b.newLabel(); b.loadConstant(EV_BLOCK_BREAK).aload(0).aload(1).aconst_null().aconst_null().loadConstant(t).invokestatic(CD_BRIDGE, "onBlockEvent", MTD_BLOCK).iconst_1().iand().ifeq(c).iconst_0().ireturn().labelBinding(c); }); }
+        private static CodeTransform vetoInteract(String r, int t) { return atHead(b -> { Label c = b.newLabel(); b.loadConstant(EV_BLOCK_INTERACT).aload(2).aload(5).aload(1).aload(4).loadConstant(t).invokestatic(CD_BRIDGE, "onBlockEvent", MTD_BLOCK).iconst_1().iand().ifeq(c).iconst_0().loadConstant(t).invokestatic(CD_BRIDGE, "interactionResult", MTD_IRES).checkcast(ClassDesc.ofInternalName(r)).areturn().labelBinding(c); }); }
+        private static CodeTransform vetoPlace(String r, int t) { return atHead(b -> { Label c = b.newLabel(); b.loadConstant(EV_BLOCK_PLACE).aload(0).aload(1).aconst_null().aconst_null().loadConstant(t).invokestatic(CD_BRIDGE, "onBlockEvent", MTD_BLOCK).iconst_1().iand().ifeq(c).iconst_1().loadConstant(t).invokestatic(CD_BRIDGE, "interactionResult", MTD_IRES).checkcast(ClassDesc.ofInternalName(r)).areturn().labelBinding(c); }); }
         private static CodeTransform atRet(Consumer<CodeBuilder> fn) { return (b, e) -> { if (e instanceof ReturnInstruction r && r.opcode() == Opcode.RETURN) fn.accept(b); b.with(e); }; }
         private static CodeTransform atHead(Consumer<CodeBuilder> fn) { return atBoth(fn, null); }
         private static CodeTransform atBoth(Consumer<CodeBuilder> h, Consumer<CodeBuilder> r) {
@@ -230,8 +273,10 @@ public final class MarrowAgent {
                 b.with(e);
                 if (e instanceof InvokeInstruction i && i.opcode() == Opcode.INVOKEVIRTUAL
                         && "net/minecraft/client/renderer/LevelRenderer".equals(i.owner().asInternalName())
-                        && "renderLevel".equals(i.name().stringValue()))
+                        && "renderLevel".equals(i.name().stringValue())) {
+                    b.aload(0).aconst_null().aconst_null().loadConstant(MC_26_1_2).invokestatic(CD_BRIDGE, "onWorldRenderInstanced", MTD_WORLD);
                     b.aload(0).aconst_null().aconst_null().loadConstant(MC_26_1_2).invokestatic(CD_BRIDGE, "onWorldPost", MTD_WORLD);
+                }
             };
         }
     }

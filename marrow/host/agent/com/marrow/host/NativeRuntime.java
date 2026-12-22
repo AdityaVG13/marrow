@@ -34,6 +34,7 @@ public final class NativeRuntime {
         frame.set(LONG_LE, OFF_CMD_RING_ADDR, cmdRing.address());
         frame.set(LONG_LE, OFF_PACKET_ARENA_ADDR, packetArena.address());
         frame.set(FLOAT_LE, OFF_OUT_FOV_SCALE, 1.0f);
+        frame.set(SHORT_LE, HF_BAKE_ICON_CAP, (short) BAKE_ICON_CAP);
         MarrowBridge.frameAddr = frame.address();
         MarrowBridge.eventRingAddr = eventRing.address();
         MarrowBridge.cmdRingAddr = cmdRing.address();

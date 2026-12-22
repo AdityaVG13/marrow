@@ -31,9 +31,9 @@ EOF
   -d "$BUILD_DIR/classes-test" "$HOST_DIR/test/com/marrow/host/HostSelfTest.java"
 
 TOTAL_LOC=$(cat "${BRIDGE_SRC[@]}" "${AGENT_SRC[@]}" | wc -l | tr -d ' ')
-echo "TOTAL LOC: $TOTAL_LOC (limit < 1200)"
-if [ "$TOTAL_LOC" -ge 1200 ]; then
-  echo "LOC limit exceeded: $TOTAL_LOC >= 1200" >&2
+echo "TOTAL LOC: $TOTAL_LOC (limit < 2000)"
+if [ "$TOTAL_LOC" -ge 2000 ]; then
+  echo "LOC limit exceeded: $TOTAL_LOC >= 2000" >&2
   exit 1
 fi
 

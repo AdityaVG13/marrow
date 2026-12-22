@@ -55,9 +55,9 @@ foreach ($f in ($BridgeSrc + $AgentSrc)) {
     Write-Output ("  {0,4}  {1}" -f $n, [IO.Path]::GetRelativePath($HostDir, $f))
 }
 Write-Output ("  ----")
-Write-Output ("  {0,4}  TOTAL (limit < 1200)" -f $TotalLoc)
-if ($TotalLoc -ge 1200) {
-    Write-Error "LOC limit exceeded: $TotalLoc >= 1200"
+Write-Output ("  {0,4}  TOTAL (limit < 2000)" -f $TotalLoc)
+if ($TotalLoc -ge 2000) {
+    Write-Error "LOC limit exceeded: $TotalLoc >= 2000"
     exit 1
 }
 

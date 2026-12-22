@@ -3,7 +3,9 @@ package com.marrow.host;
 import com.marrow.bridge.MarrowBridge;
 import java.lang.classfile.ClassFile;
 import java.lang.constant.*;
+import java.lang.foreign.*;
 import java.lang.reflect.*;
+import java.nio.charset.StandardCharsets;
 import static com.marrow.host.HostAbi.*;
 import static java.lang.constant.ConstantDescs.*;
 
@@ -11,14 +13,16 @@ public final class AdapterRegistry implements MarrowBridge.Dispatcher {
     private static final int GLFW_CURSOR = 0x00033001, GLFW_CURSOR_NORMAL = 0x00034001, GLFW_CURSOR_DISABLED = 0x00034003;
     private final NativeRuntime rt;
     private final HostServer server;
+    public final ContentBridge content;
+    public final VirtualPack vpack;
     private final float[] matBuf = new float[16];
     private final double[] mxBuf = new double[1], myBuf = new double[1];
     private final long[] prevKeys = new long[8];
     private int prevButtons, mcVer, readyFrames;
-    private Object mc, cursorScreen;
+    private Object mc, cursorScreen, resConsume, resFail;
     private ClassLoader loader;
     private boolean is121, handlesReady, glfwReady, splashDone;
-    private long winHandle, frameIdx, lastFrameNs;
+    private long winHandle, frameIdx, lastFrameNs, lastWorldFrame;
 
     private Method mGetRt, mGetWin, mWinHandle, mWinW, mWinH, mWinSW, mWinSH, mWinScale;
     private Method mRtColor, mRtDepth, mGlId, mWorldTime, mRain, mThunder, mSetScreen, mStop;
@@ -27,15 +31,23 @@ public final class AdapterRegistry implements MarrowBridge.Dispatcher {
     private Field fRtFbo, fRtW, fRtH, fLevel, fOptions, fPause, fScreen, fOverlay, fGameRenderer;
     private Field fVecX, fVecY, fVecZ;
 
-    public AdapterRegistry(NativeRuntime rt) { this.rt = rt; this.server = new HostServer(rt); }
+    public AdapterRegistry(NativeRuntime rt) {
+        this.rt = rt; this.server = new HostServer(rt);
+        this.content = new ContentBridge(rt);
+        this.vpack = new VirtualPack(rt, () -> content.pack().namespaces());
+    }
 
     @Override public int onHook(long hookBit) { return applyOut(rt.dispatch(hookBit)); }
-    @Override public void onServerTick(Object srv) { server.onServerTick(srv); }
+    @Override public void onServerTick(Object srv) { server.onServerTick(srv); server.drainIfOwned(content); }
     @Override public void onPlayerJoin(Object p) { server.onPlayerJoin(p); }
     @Override public void onPlayerLeave(Object p) { server.onPlayerLeave(p); }
     @Override public void onNetC2S(Object pkt) { server.onNetC2S(pkt); }
-    @Override public void onShutdown(Object mcInst) { server.shutdown(); rt.shutdown(); }
-    @Override public void onFrameEnd(Object mcInst) { applyOut(rt.dispatchIfActive(HOOK_FRAME_END)); }
+    @Override public void onShutdown(Object mcInst) { content.stopAllVoices(); server.shutdown(); rt.shutdown(); }
+    @Override public void onRegisterContent(int tag) { content.registerContent(tag == MC_1_21_1, loader); }
+    @Override public byte[] queryAsset(long h) { return rt.queryBytes(QUERY_ASSET_BYTES, h); }
+    @Override public byte[] queryClotSection(long s) { return rt.queryBytes(QUERY_CLOT_SECTION, s); }
+    @Override public Object[] wrapPackSources(Object[] src, int tag) { return rt.hasClot() ? vpack.wrapSources(src, tag == MC_1_21_1) : src; }
+    @Override public void onFrameEnd(Object mcInst) { if (content.needsIconBake()) content.flushIconBakes(loader, mc, is121); applyOut(rt.dispatchIfActive(HOOK_FRAME_END)); }
 
     @Override
     public void onInit(Object mcInst, int tag) {
@@ -64,7 +76,10 @@ public final class AdapterRegistry implements MarrowBridge.Dispatcher {
         if (!rt.isInitialized()) return;
         rt.frame.set(LONG_LE, OFF_WALL_TIME_NS, System.nanoTime() - rt.startNs);
         pollInput();
-        rt.drainCommands((op, fl, p) -> { if (op == CMD_CURSOR) setCursorGrab(fl == 0); });
+        rt.drainCommands((op, fl, p) -> {
+            if (op == CMD_CURSOR) setCursorGrab(fl == 0);
+            else { content.handleCommand(op, fl, p, mc, server.getServer(), is121, winHandle); if (op == CMD_OPEN_SCREEN) setCursorGrab(false); }
+        });
         applyOut(rt.dispatchIfActive(HOOK_CLIENT_TICK));
     }
 
@@ -98,14 +113,71 @@ public final class AdapterRegistry implements MarrowBridge.Dispatcher {
         applyOut(rt.dispatch(HOOK_WORLD_POST));
     }
 
+    @Override public void onWorldRenderInstanced(Object t, Object mv, Object p, int tag) {
+        if (!rt.isInitialized()) return;
+        extractTarget(); extractWorld(t, 0f); writeMatrix(mv, OFF_GBUFFER_MV); writeMatrix(p, OFF_GBUFFER_PROJ);
+        applyOut(rt.dispatch(HOOK_WORLD_RENDER_INSTANCED));
+    }
+    @Override public void onScreenOverlay(Object s, Object g, int mx, int my, float pt, int tag) {
+        if (!rt.isInitialized()) return;
+        rt.frame.set(FLOAT_LE, OFF_PARTIAL_TICK, pt); rt.frame.set(INT_LE, OFF_MC_SCREEN_OPEN, (s != null && s != cursorScreen) ? 1 : 0);
+    }
+
     @Override
     public void onHud(Object target, float pt, int tag) {
         if (!rt.isInitialized()) return;
         rt.frame.set(FLOAT_LE, OFF_PARTIAL_TICK, pt);
-        extractTarget(); pollInput();
+        extractTarget(); if (lastWorldFrame != frameIdx) extractWorld(target, pt); pollInput();
         checkSplashDone();
+        if (content.needsIconBake() || (rt.frame.get(INT_LE, OFF_OUT_FLAGS) & OUT_BAKE_ICONS) != 0)
+            content.flushIconBakes(loader, mc, is121);
         applyOut(rt.dispatch(HOOK_HUD_2D));
     }
+
+    @Override public int onBlockEvent(int kind, Object a, Object b, Object c, Object d, int tag) {
+        boolean v121 = (tag == MC_1_21_1); long pos64 = 0L; int pid = 0, face = 0, hand = 0, sneak = 0, dim = 0;
+        try {
+            Object pos = null, pl = null, lvl = null, dir = null;
+            if (kind == EV_BLOCK_BREAK) { pos = b; if (a != null) { pl = getObj(findField(a.getClass(), v121 ? "d" : "player"), a); lvl = getObj(findField(a.getClass(), v121 ? "c" : "level"), a); } }
+            else if (kind == EV_BLOCK_PLACE && b != null) { pos = call0(b, v121 ? "a" : "getClickedPos"); pl = call0(b, v121 ? "o" : "getPlayer"); d = call0(b, v121 ? "p" : "getHand"); lvl = call0(b, v121 ? "q" : "getLevel"); }
+            else if (kind == EV_BLOCK_INTERACT) { lvl = a; pl = c; if (b != null) { pos = call0(b, v121 ? "a" : "getBlockPos"); dir = call0(b, v121 ? "b" : "getDirection"); } }
+            if (pos != null) pos64 = ((Number) call0(pos, v121 ? "a" : "asLong")).longValue();
+            if (pl != null) { if (call0(pl, v121 ? "an" : "getId") instanceof Number n) pid = n.intValue() & 0xFF; if (!v121 && Boolean.TRUE.equals(call0(pl, "isShiftKeyDown"))) sneak = 1; }
+            if (dir instanceof Enum<?> e) face = e.ordinal() & 7;
+            if (d instanceof Enum<?> e) hand = e.ordinal() & 1;
+            dim = dimId(lvl, v121);
+        } catch (Throwable ignored) {}
+        rt.pushEvent(kind, pid | (face << 8) | (hand << 11) | (sneak << 12) | ((dim & 7) << 13), (int) pos64, (int) (pos64 >>> 32), 0);
+        return applyOut(rt.dispatchIfActive(kind == EV_BLOCK_PLACE ? HOOK_BLOCK_PLACE : kind == EV_BLOCK_BREAK ? HOOK_BLOCK_BREAK : HOOK_BLOCK_INTERACT));
+    }
+    @Override public void onChunkEvent(int kind, Object level, Object cp, int tag) {
+        boolean v121 = (tag == MC_1_21_1); int cx = 0, cz = 0;
+        try { if (cp != null) {
+            Method gp = findMethod(cp.getClass(), v121 ? "f" : "getPos"); if (gp != null && !gp.getReturnType().isPrimitive()) cp = gp.invoke(cp);
+            Method mx = findMethod(cp.getClass(), "x"), mz = findMethod(cp.getClass(), "z");
+            if (mx != null && mz != null) { cx = callInt(mx, cp); cz = callInt(mz, cp); } else { cx = getInt(findField(cp.getClass(), "e"), cp); cz = getInt(findField(cp.getClass(), "f"), cp); }
+        } } catch (Throwable ignored) {}
+        rt.pushEvent(kind, 0, cx, cz, dimId(level, v121));
+        applyOut(rt.dispatchIfActive(kind == EV_CHUNK_LOAD ? HOOK_CHUNK_LOAD : HOOK_CHUNK_UNLOAD));
+    }
+    @Override public void onWorldEvent(int bit, Object srv, int tag) { if (bit == 25) server.ensureInit(srv); applyOut(rt.dispatchIfActive(1L << (bit & 63))); }
+    @Override public void onCommandExec(Object src, String cmd, int tag) {
+        byte[] b = cmd != null ? cmd.getBytes(StandardCharsets.UTF_8) : new byte[0]; int n = Math.min(b.length, 764);
+        rt.frame.set(INT_LE, OFF_STATUS_LEN, n); if (n > 0) MemorySegment.copy(b, 0, rt.frame, ValueLayout.JAVA_BYTE, OFF_STATUS_BUF, n);
+        rt.pushEvent(EV_COMMAND_EXEC, 0, 0, (int) xxh64(cmd != null ? cmd : ""), (int) OFF_STATUS_BUF);
+        applyOut(rt.dispatchIfActive(HOOK_COMMAND_EXEC));
+    }
+    @Override public Object interactionResult(int code, int tag) {
+        try {
+            if (resConsume == null) {
+                boolean v121 = (tag == MC_1_21_1); Class<?> c = Class.forName(v121 ? "bqr" : "net.minecraft.world.InteractionResult", true, loader != null ? loader : Thread.currentThread().getContextClassLoader());
+                resConsume = c.getField(v121 ? "c" : "CONSUME").get(null); resFail = c.getField(v121 ? "f" : "FAIL").get(null);
+            }
+            return code == 0 ? resConsume : resFail;
+        } catch (Throwable ignored) { return null; }
+    }
+    private static Object call0(Object o, String n) throws Throwable { Method m = o != null ? findMethod(o.getClass(), n) : null; return m != null ? m.invoke(o) : null; }
+    private static int dimId(Object lvl, boolean v121) { if (lvl == null) return 0; try { Object rk = call0(lvl, v121 ? "af" : "dimension"); Object id = rk != null ? call0(rk, v121 ? "a" : "identifier") : null; return encodeDimId(id != null ? id.toString() : null); } catch (Throwable ignored) { return 0; } }
 
     private void checkSplashDone() {
         if (splashDone || mc == null) return;
@@ -113,7 +185,7 @@ public final class AdapterRegistry implements MarrowBridge.Dispatcher {
             Object scr = getObj(fScreen, mc);
             if (scr != null && scr != cursorScreen && getObj(fOverlay, mc) == null && ++readyFrames >= 5) {
                 splashDone = true;
-                rt.frame.set(INT_LE, OFF_HOST_FLAGS, rt.frame.get(INT_LE, OFF_HOST_FLAGS) | HOST_READY);
+                rt.frame.set(INT_LE, OFF_HOST_FLAGS, rt.frame.get(INT_LE, OFF_HOST_FLAGS) | HOST_FLAG_SPLASH_DONE);
                 System.out.println("[Marrow] splash_done screen=" + scr.getClass().getName() + " frame=" + frameIdx);
                 System.out.flush();
             }
@@ -187,28 +259,30 @@ public final class AdapterRegistry implements MarrowBridge.Dispatcher {
     }
 
     private void extractWorld(Object hookTarget, float pt) {
+        if (frameIdx != 0L && lastWorldFrame == frameIdx) return;
         try {
             Object lvl = getObj(fLevel, mc);
-            if (lvl != null) {
-                if (mWorldTime == null) {
-                    mWorldTime = findMethod(lvl.getClass(), is121 ? "aa" : "getDefaultClockTime");
-                    mRain = findMethodF(lvl.getClass(), is121 ? "d" : "getRainLevel");
-                    mThunder = findMethodF(lvl.getClass(), is121 ? "b" : "getThunderLevel");
-                }
-                if (mWorldTime != null) rt.frame.set(LONG_LE, OFF_WORLD_TIME_TICKS, (long) mWorldTime.invoke(lvl));
-                if (mRain != null) rt.frame.set(FLOAT_LE, OFF_RAIN_STRENGTH, (float) mRain.invoke(lvl, pt));
-                if (mThunder != null) rt.frame.set(FLOAT_LE, OFF_THUNDER_STRENGTH, (float) mThunder.invoke(lvl, pt));
+            if (lvl == null) return;
+            lastWorldFrame = frameIdx;
+            if (mWorldTime == null) {
+                mWorldTime = findMethod(lvl.getClass(), is121 ? "aa" : "getDefaultClockTime");
+                mRain = findMethodF(lvl.getClass(), is121 ? "d" : "getRainLevel");
+                mThunder = findMethodF(lvl.getClass(), is121 ? "b" : "getThunderLevel");
             }
-            if (!is121) {
-                Object gr = fGameRenderer != null ? getObj(fGameRenderer, mc) : hookTarget;
-                Object cam = gr != null ? ((mGetCam != null ? mGetCam : (mGetCam = findMethod(gr.getClass(), "getMainCamera"))) != null ? mGetCam.invoke(gr) : null) : null;
-                if (cam != null) {
-                    if (mCamPos == null) { mCamPos = findMethod(cam.getClass(), "position"); mCamYaw = findMethod(cam.getClass(), "yRot"); mCamPitch = findMethod(cam.getClass(), "xRot"); }
-                    Object v = mCamPos != null ? mCamPos.invoke(cam) : null;
-                    if (v != null) {
-                        if (fVecX == null) { fVecX = findField(v.getClass(), "x"); fVecY = findField(v.getClass(), "y"); fVecZ = findField(v.getClass(), "z"); }
+            if (mWorldTime != null) rt.frame.set(LONG_LE, OFF_WORLD_TIME_TICKS, (long) mWorldTime.invoke(lvl));
+            if (mRain != null) rt.frame.set(FLOAT_LE, OFF_RAIN_STRENGTH, (float) mRain.invoke(lvl, pt));
+            if (mThunder != null) rt.frame.set(FLOAT_LE, OFF_THUNDER_STRENGTH, (float) mThunder.invoke(lvl, pt));
+            rt.frame.set(INT_LE, OFF_DIMENSION_ID, dimId(lvl, is121));
+            Object gr = fGameRenderer != null ? getObj(fGameRenderer, mc) : hookTarget;
+            if (gr != null && mGetCam == null) mGetCam = findMethod(gr.getClass(), is121 ? "l" : "getMainCamera");
+            Object cam = (gr != null && mGetCam != null) ? mGetCam.invoke(gr) : null;
+            if (cam != null) {
+                if (mCamPos == null) { mCamPos = findMethod(cam.getClass(), is121 ? "b" : "position"); mCamYaw = findMethod(cam.getClass(), is121 ? "e" : "yRot"); mCamPitch = findMethod(cam.getClass(), is121 ? "d" : "xRot"); }
+                Object v = mCamPos != null ? mCamPos.invoke(cam) : null;
+                if (v != null) {
+                    if (fVecX == null) { fVecX = findField(v.getClass(), is121 ? "c" : "x"); fVecY = findField(v.getClass(), is121 ? "d" : "y"); fVecZ = findField(v.getClass(), is121 ? "e" : "z"); }
+                    if (fVecX != null && fVecY != null && fVecZ != null)
                         writeCam(fVecX.getDouble(v), fVecY.getDouble(v), fVecZ.getDouble(v), mCamYaw != null ? (float) mCamYaw.invoke(cam) : 0f, mCamPitch != null ? (float) mCamPitch.invoke(cam) : 0f);
-                    }
                 }
             }
         } catch (Throwable ignored) {}
@@ -220,6 +294,9 @@ public final class AdapterRegistry implements MarrowBridge.Dispatcher {
         rt.frame.set(DOUBLE_LE, OFF_PREV_CAM_POS + 16, rt.frame.get(DOUBLE_LE, OFF_CAM_POS + 16));
         rt.frame.set(DOUBLE_LE, OFF_CAM_POS, x); rt.frame.set(DOUBLE_LE, OFF_CAM_POS + 8, y); rt.frame.set(DOUBLE_LE, OFF_CAM_POS + 16, z);
         rt.frame.set(FLOAT_LE, OFF_CAM_YAW, yaw); rt.frame.set(FLOAT_LE, OFF_CAM_PITCH, pitch);
+        rt.frame.set(INT_LE, OFF_PLAYER_BLOCK_POS, (int) Math.floor(x));
+        rt.frame.set(INT_LE, OFF_PLAYER_BLOCK_POS + 4, (int) Math.floor(y));
+        rt.frame.set(INT_LE, OFF_PLAYER_BLOCK_POS + 8, (int) Math.floor(z));
     }
 
     private void writeMatrix(Object mat, long off) {
@@ -280,6 +357,7 @@ public final class AdapterRegistry implements MarrowBridge.Dispatcher {
     }
 
     private int applyOut(int flags) {
+        if ((flags & OUT_BAKE_ICONS) != 0) content.flushIconBakes(loader, mc, is121);
         if ((flags & OUT_UNGRAB_CURSOR) != 0) setCursorGrab(false);
         else if ((flags & OUT_GRAB_CURSOR) != 0) setCursorGrab(true);
         if ((flags & OUT_QUIT) != 0 && mStop != null && mc != null) try { mStop.invoke(mc); } catch (Throwable ignored) {}
@@ -303,20 +381,27 @@ public final class AdapterRegistry implements MarrowBridge.Dispatcher {
         } catch (Throwable ignored) {}
     }
 
+    public static byte[] generateCursorScreen(boolean v121) {
+        ClassDesc cdSup = ClassDesc.ofInternalName(v121 ? "fod" : "net/minecraft/client/gui/screens/Screen");
+        ClassDesc cdSelf = ClassDesc.of("com.marrow.host.MarrowCursorScreen");
+        ClassDesc cdGfx = ClassDesc.ofInternalName(v121 ? "fhz" : "net/minecraft/client/gui/GuiGraphicsExtractor");
+        MethodTypeDesc ctorD = MethodTypeDesc.of(CD_void, ClassDesc.ofInternalName(v121 ? "wz" : "net/minecraft/network/chat/Component"));
+        MethodTypeDesc bgD = MethodTypeDesc.of(CD_void, cdGfx, CD_int, CD_int, CD_float);
+        MethodTypeDesc blurD = v121 ? MethodTypeDesc.of(CD_void, CD_float) : MethodTypeDesc.of(CD_void, cdGfx);
+        return ClassFile.of().build(cdSelf, cb -> {
+            cb.withSuperclass(cdSup).withFlags(ClassFile.ACC_PUBLIC | ClassFile.ACC_FINAL);
+            cb.withMethodBody("<init>", ctorD, ClassFile.ACC_PUBLIC, b -> b.aload(0).aload(1).invokespecial(cdSup, "<init>", ctorD).return_());
+            cb.withMethodBody(v121 ? "k" : "isPauseScreen", MethodTypeDesc.of(CD_boolean), ClassFile.ACC_PUBLIC, b -> b.iconst_0().ireturn());
+            cb.withMethodBody(v121 ? "b" : "extractBackground", bgD, ClassFile.ACC_PUBLIC, b -> b.return_());
+            cb.withMethodBody(v121 ? "a" : "extractBlurredBackground", blurD, ClassFile.ACC_PROTECTED, b -> b.return_());
+        });
+    }
+
     private Object buildCursorScreen() {
         try {
-            String sup = is121 ? "fod" : "net/minecraft/client/gui/screens/Screen";
-            String pauseM = is121 ? "k" : "isPauseScreen";
-            String compCls = is121 ? "wz" : "net/minecraft/network/chat/Component";
-            ClassDesc cdSup = ClassDesc.ofInternalName(sup), cdSelf = ClassDesc.of("com.marrow.host.MarrowCursorScreen");
-            MethodTypeDesc ctorD = MethodTypeDesc.of(CD_void, ClassDesc.ofInternalName(compCls));
-            byte[] bytes = ClassFile.of().build(cdSelf, cb -> {
-                cb.withSuperclass(cdSup).withFlags(ClassFile.ACC_PUBLIC | ClassFile.ACC_FINAL);
-                cb.withMethodBody("<init>", ctorD, ClassFile.ACC_PUBLIC, b -> b.aload(0).aload(1).invokespecial(cdSup, "<init>", ctorD).return_());
-                cb.withMethodBody(pauseM, MethodTypeDesc.of(CD_boolean), ClassFile.ACC_PUBLIC, b -> b.iconst_0().ireturn());
-            });
+            byte[] bytes = generateCursorScreen(is121);
             Class<?> cls = new ClassLoader(loader) { Class<?> def(byte[] b) { return defineClass("com.marrow.host.MarrowCursorScreen", b, 0, b.length); } }.def(bytes);
-            Class<?> cc = Class.forName(compCls.replace('/', '.'), true, loader);
+            Class<?> cc = Class.forName(is121 ? "wz" : "net.minecraft.network.chat.Component", true, loader);
             return cls.getConstructor(cc).newInstance(cc.getMethod(is121 ? "i" : "empty").invoke(null));
         } catch (Throwable ignored) { return null; }
     }

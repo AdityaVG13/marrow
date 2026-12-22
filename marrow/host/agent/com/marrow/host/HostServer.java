@@ -5,13 +5,17 @@ import static com.marrow.host.HostAbi.*;
 
 public final class HostServer {
     private final NativeRuntime rt;
+    private volatile Object serverRef;
     private boolean ownsInit, flagSet;
     private long tick;
     private Method mPlayerId;
 
     public HostServer(NativeRuntime rt) { this.rt = rt; }
+    public Object getServer() { return serverRef; }
+    public boolean ownsInit() { return ownsInit; }
 
     public void ensureInit(Object server) {
+        if (server != null) serverRef = server;
         if (!flagSet) {
             flagSet = true;
             int flags = rt.frame.get(INT_LE, OFF_HOST_FLAGS) | HOST_SERVER
@@ -30,6 +34,12 @@ public final class HostServer {
         rt.frame.set(LONG_LE, OFF_WALL_TIME_NS, System.nanoTime() - rt.startNs);
         if (ownsInit && rt.agent) rt.pollControl();
         rt.dispatchIfActive(HOOK_SERVER_TICK);
+    }
+
+    public void drainIfOwned(ContentBridge content) {
+        if (!ownsInit || !rt.isInitialized()) return;
+        boolean is121 = rt.frame.get(INT_LE, OFF_MC_VERSION_ID) == MC_1_21_1;
+        rt.drainCommands((op, fl, p) -> content.handleCommand(op, fl, p, null, serverRef, is121, 0L));
     }
 
     public void onPlayerJoin(Object player) {

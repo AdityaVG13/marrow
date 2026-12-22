@@ -39,6 +39,7 @@ Every real bug, compiler quirk, missing stdlib primitive, or awkward workaround 
 | `BLD-027` | **Medium** | Runtime / Diagnostics | `0.0.12` | Expose symbolicated `(file, line, fn_name)` trap ring frames in `blood_cdylib_last_trap()` for zero-`pdb`/`dSYM` `crash-<ts>.json` attribution. | Open |
 | `BLD-028` | **Low** | Stdlib / FS & Data | `0.0.12` | Add `std.fs.rename_atomic`, `std.fs.watch`, and typed `std.data` Blood literal deserialization (`Mod { ... }`) to retire C11 FS shims and custom parsers. | Open |
 | `BLD-029` | **Low** | Stdlib / Fixed-Point | `0.0.12` | Add `i128` `mul_div` and saturating fixed-point helpers in `std.num` for overflow-proof milli-Kelvin thermal and `81,000`-unit fluid stoichiometry. | Open |
+| `BLD-033` | **Low** | Package manifests | `0.0.12` | No `test_deps` field in `package.blood` (`Package has no field 'test_deps'`), forcing test-only dependencies like `manifest` into production `deps`. | Open |
 
 ## Notes on Active Workarounds
 - **`BLD-001` (`FreeLibrary`):** `marrow/sys/c/dynload.c` retires shadow-copied `bmod_s*_g*.dll` `HMODULE`s into a 1,024-entry ring without calling `FreeLibrary` after `BMOD_OP_SHUTDOWN` + `bmod_thread_leave()`, and `marrow/host` binds `marrow.dll` in `Arena.global()`. Once Blood calls `FlsFree` cleanly in `DLL_PROCESS_DETACH`, we can re-enable unloading and drop the retirement leak on long dev sessions.
