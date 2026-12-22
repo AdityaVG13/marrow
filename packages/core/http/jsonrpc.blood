@@ -1,0 +1,351 @@
+namespace http
+
+// Strict JSON-RPC 2.0 request, notification, batch, and response codec built
+// directly on `std.json.Cursor` (RFC 8259) and `push_json_escaped`.
+
+/// JSON-RPC 2.0 Parse error (`-32700`): invalid JSON was received.
+pub const RPC_ERR_PARSE: i32 = -32700i32
+/// JSON-RPC 2.0 Invalid Request (`-32600`): JSON is not a valid request or batch.
+pub const RPC_ERR_INVALID_REQUEST: i32 = -32600i32
+/// JSON-RPC 2.0 Method not found (`-32601`): method does not exist or is unavailable.
+pub const RPC_ERR_METHOD_NOT_FOUND: i32 = -32601i32
+/// JSON-RPC 2.0 Invalid params (`-32602`): invalid method parameter(s).
+pub const RPC_ERR_INVALID_PARAMS: i32 = -32602i32
+/// JSON-RPC 2.0 Internal error (`-32603`): internal JSON-RPC error.
+pub const RPC_ERR_INTERNAL: i32 = -32603i32
+
+/// JSON-RPC 2.0 request identifier.
+///
+/// `Absent` represents a notification (no `"id"` member), distinct from `Null` (`"id": null`).
+@derive(Eq)
+pub enum RpcId {
+    /// Explicit JSON `null` identifier (`"id": null`).
+    Null
+    /// Signed 64-bit integer identifier.
+    Int(i64)
+    /// Decoded UTF-8 string identifier.
+    Str(str)
+    /// Omitted identifier indicating a JSON-RPC 2.0 notification.
+    Absent
+}
+
+/// Parsed JSON-RPC 2.0 request or notification object.
+@derive(Eq)
+pub struct RpcRequest {
+    /// Request identifier, or `RpcId.Absent` for notifications.
+    pub id: RpcId
+    /// Decoded UTF-8 RPC method name.
+    pub method: str
+    /// Validated raw JSON text of `"params"` (object or array), or `""` when omitted.
+    pub params_json: str
+}
+
+priv fn raw_is_plain_integer(raw: [u8]) -> bool {
+    let i: u64 = 0u64
+    let n: u64 = raw.len()
+    if n == 0u64 {
+        return false
+    }
+    while i < n {
+        let b: u8 = raw[i]
+        if b == '.' || b == 'e' || b == 'E' {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn parse_single_json_doc(raw: [u8]) -> Option<std.json.Cursor> from { raw } {
+    let start: u64 = std.json.skip_ws(raw, 0u64)
+    let n: u64 = raw.len()
+    if start >= n {
+        return .None
+    }
+    let span_len: u64 = try {
+        let c: std.json.Cursor = std.json.Cursor.new(raw[start..n])
+        c.raw()?.len()
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let end: u64 = start + span_len
+    if std.json.skip_ws(raw, end) != n {
+        return .None
+    }
+    .Some(std.json.Cursor.new(raw[start..end]))
+}
+
+priv fn parse_rpc_object(doc: std.json.Cursor) -> Result<RpcRequest, i32> {
+    let kind: std.json.Kind = try {
+        doc.kind()?
+    } catch {
+        std.json.Bad { .. } => return .Err(RPC_ERR_PARSE),
+    }
+    if !(kind is .Object) {
+        return .Err(RPC_ERR_INVALID_REQUEST)
+    }
+
+    let saw_version: bool = false
+    let saw_method: bool = false
+    let saw_id: bool = false
+    let saw_params: bool = false
+    let method: str = ""
+    let id: RpcId = .Absent
+    let params_json: str = ""
+
+    let it: std.json.Cursor = doc
+    loop {
+        let next_f: Option<std.json.Field> = try {
+            it.next_field()?
+        } catch {
+            std.json.Bad { .. } => return .Err(RPC_ERR_PARSE),
+        }
+        let .Some(f) = next_f else {
+            break
+        }
+
+        if f.key_eq("jsonrpc") {
+            if saw_version {
+                return .Err(RPC_ERR_INVALID_REQUEST)
+            }
+            let ver_ok: bool = try {
+                if !(f.value.kind()? is .Str) {
+                    false
+                } else {
+                    f.value.as_str()? == "2.0"
+                }
+            } catch {
+                std.json.Bad { .. } => false,
+            }
+            if !ver_ok {
+                return .Err(RPC_ERR_INVALID_REQUEST)
+            }
+            saw_version = true
+        } else if f.key_eq("method") {
+            if saw_method {
+                return .Err(RPC_ERR_INVALID_REQUEST)
+            }
+            let m_kind: std.json.Kind = try {
+                f.value.kind()?
+            } catch {
+                std.json.Bad { .. } => return .Err(RPC_ERR_PARSE),
+            }
+            if !(m_kind is .Str) {
+                return .Err(RPC_ERR_INVALID_REQUEST)
+            }
+            method = try {
+                f.value.as_str()?
+            } catch {
+                std.json.Bad { .. } => return .Err(RPC_ERR_PARSE),
+            }
+            saw_method = true
+        } else if f.key_eq("id") {
+            if saw_id {
+                return .Err(RPC_ERR_INVALID_REQUEST)
+            }
+            let id_kind: std.json.Kind = try {
+                f.value.kind()?
+            } catch {
+                std.json.Bad { .. } => return .Err(RPC_ERR_PARSE),
+            }
+            match id_kind {
+                .Null => {
+                    id = .Null
+                },
+                .Str => {
+                    let s: str = try {
+                        f.value.as_str()?
+                    } catch {
+                        std.json.Bad { .. } => return .Err(RPC_ERR_PARSE),
+                    }
+                    id = .Str(move s)
+                },
+                .Number => {
+                    let raw_num: [u8] = try {
+                        f.value.raw()?
+                    } catch {
+                        std.json.Bad { .. } => return .Err(RPC_ERR_PARSE),
+                    }
+                    if !raw_is_plain_integer(raw_num) {
+                        return .Err(RPC_ERR_INVALID_REQUEST)
+                    }
+                    let n_val: i64 = try {
+                        f.value.as_i64()?
+                    } catch {
+                        std.json.Bad { .. } => return .Err(RPC_ERR_INVALID_REQUEST),
+                    }
+                    id = .Int(n_val)
+                },
+                _ => return .Err(RPC_ERR_INVALID_REQUEST),
+            }
+            saw_id = true
+        } else if f.key_eq("params") {
+            if saw_params {
+                return .Err(RPC_ERR_INVALID_REQUEST)
+            }
+            let p_kind: std.json.Kind = try {
+                f.value.kind()?
+            } catch {
+                std.json.Bad { .. } => return .Err(RPC_ERR_PARSE),
+            }
+            if !(p_kind is .Object || p_kind is .Array) {
+                return .Err(RPC_ERR_INVALID_REQUEST)
+            }
+            let p_raw: [u8] = try {
+                f.value.raw()?
+            } catch {
+                std.json.Bad { .. } => return .Err(RPC_ERR_PARSE),
+            }
+            params_json = std.text.from_utf8_lossy(p_raw)
+            saw_params = true
+        }
+    }
+
+    if !saw_version || !saw_method {
+        return .Err(RPC_ERR_INVALID_REQUEST)
+    }
+
+    .Ok(RpcRequest {
+        id: move id
+        method: move method
+        params_json: move params_json
+    })
+}
+
+/// Parses a single JSON-RPC 2.0 request or notification from `raw` using `std.json.Cursor`.
+///
+/// Returns `Err(RPC_ERR_PARSE)` (`-32700`) on empty input, malformed RFC 8259 JSON, invalid
+/// UTF-8, or trailing data after the top-level document. Returns `Err(RPC_ERR_INVALID_REQUEST)`
+/// (`-32600`) when the document is not an object, omits or duplicates `"jsonrpc"`/`"method"`/
+/// `"id"`/`"params"`, sets `"jsonrpc"` to anything other than `"2.0"`, uses a non-string
+/// `"method"`, provides an `"id"` other than `null`, a plain `i64` integer, or a string, or
+/// provides `"params"` other than a JSON object or array.
+pub fn parse_rpc_request(raw: [u8]) -> Result<RpcRequest, i32> {
+    let .Some(doc) = parse_single_json_doc(raw) else {
+        return .Err(RPC_ERR_PARSE)
+    }
+    parse_rpc_object(doc)
+}
+
+/// Parses a JSON-RPC 2.0 batch array from `raw`, capped at `max_items` entries.
+///
+/// Returns `Err(RPC_ERR_PARSE)` (`-32700`) on invalid JSON, empty input, or trailing data.
+/// Returns `Err(RPC_ERR_INVALID_REQUEST)` (`-32600`) when the top-level value is not an array,
+/// is an empty array `[]`, or contains more than `max_items` elements. Each element of the
+/// returned vector is validated independently per JSON-RPC 2.0 Section 6 so mixed valid and
+/// invalid batch items produce per-item `Ok(RpcRequest)` / `Err(RPC_ERR_INVALID_REQUEST)`.
+pub fn parse_rpc_batch(raw: [u8], max_items: u32) -> Result<Vec<Result<RpcRequest, i32>>, i32> {
+    let .Some(doc) = parse_single_json_doc(raw) else {
+        return .Err(RPC_ERR_PARSE)
+    }
+    let kind: std.json.Kind = try {
+        doc.kind()?
+    } catch {
+        std.json.Bad { .. } => return .Err(RPC_ERR_PARSE),
+    }
+    if !(kind is .Array) {
+        return .Err(RPC_ERR_INVALID_REQUEST)
+    }
+
+    let limit: u64 = max_items.to_u64()
+    let items: Vec<Result<RpcRequest, i32>> = Vec.new<Result<RpcRequest, i32>>()
+    let it: std.json.Cursor = doc
+    loop {
+        let next_e: Option<std.json.Cursor> = try {
+            it.next_elem()?
+        } catch {
+            std.json.Bad { .. } => return .Err(RPC_ERR_PARSE),
+        }
+        let .Some(elem) = next_e else {
+            break
+        }
+        if items.len() >= limit {
+            return .Err(RPC_ERR_INVALID_REQUEST)
+        }
+        items.push(parse_rpc_object(elem))
+    }
+
+    if items.len() == 0u64 {
+        return .Err(RPC_ERR_INVALID_REQUEST)
+    }
+    .Ok(move items)
+}
+
+priv fn push_rpc_id(mut out: std.bytes.Bytes, id: RpcId) {
+    match id {
+        .Null => out.push_str("null"),
+        .Absent => out.push_str("null"),
+        .Int(n) => out.push_i64(n),
+        .Str(s) => {
+            out.push_byte('"')
+            push_json_escaped(mut out, s)
+            out.push_byte('"')
+        },
+    }
+}
+
+/// Formats a JSON-RPC 2.0 success response object with RFC 8259 string escaping on string IDs.
+///
+/// Embeds `result_json` verbatim (defaulting empty or whitespace-only values to `null`).
+/// Encodes `RpcId.Absent` as `null` because responses always carry an `"id"` member.
+pub fn format_rpc_result(id: RpcId, result_json: str) -> str {
+    let has_res: bool = result_json.trim().len() > 0u64
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(48u64 + result_json.len())
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    push_rpc_id(mut out, id)
+    out.push_str(",\"result\":")
+    if has_res {
+        out.push_str(result_json)
+    } else {
+        out.push_str("null")
+    }
+    out.push_byte('}')
+    finish_utf8_unchecked(out)
+}
+
+/// Formats a JSON-RPC 2.0 error response object with RFC 8259 string escaping on `message`
+/// and string IDs.
+///
+/// Omits `"data"` when `data_json` is empty or whitespace-only; otherwise embeds `data_json`
+/// verbatim. Encodes `RpcId.Absent` as `null`.
+pub fn format_rpc_error(id: RpcId, code: i32, message: str, data_json: str) -> str {
+    let has_data: bool = data_json.trim().len() > 0u64
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(72u64 + message.len() + data_json.len())
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    push_rpc_id(mut out, id)
+    out.push_str(",\"error\":{\"code\":")
+    out.push_i64(code.to_i64())
+    out.push_str(",\"message\":\"")
+    push_json_escaped(mut out, message)
+    out.push_byte('"')
+    if has_data {
+        out.push_str(",\"data\":")
+        out.push_str(data_json)
+    }
+    out.push_str("}}")
+    finish_utf8_unchecked(out)
+}
+
+/// Formats a JSON-RPC 2.0 request or notification object with RFC 8259 string escaping on
+/// `method` and string IDs.
+///
+/// Omits `"id"` when `id` is `RpcId.Absent` (producing a notification), and omits `"params"`
+/// when `params_json` is empty or whitespace-only.
+pub fn format_rpc_request(id: RpcId, method: str, params_json: str) -> str {
+    let has_params: bool = params_json.trim().len() > 0u64
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(56u64 + method.len() + params_json.len())
+    out.push_str("{\"jsonrpc\":\"2.0\"")
+    if !(id is .Absent) {
+        out.push_str(",\"id\":")
+        push_rpc_id(mut out, id)
+    }
+    out.push_str(",\"method\":\"")
+    push_json_escaped(mut out, method)
+    out.push_byte('"')
+    if has_params {
+        out.push_str(",\"params\":")
+        out.push_str(params_json)
+    }
+    out.push_byte('}')
+    finish_utf8_unchecked(out)
+}

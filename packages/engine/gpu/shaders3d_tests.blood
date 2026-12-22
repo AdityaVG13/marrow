@@ -1,0 +1,481 @@
+namespace gpu
+
+// Pure CPU-side contract, layout, boundary, 256-case seeded property, and
+// zero-allocation budget tests for `shaders3d.blood` (covering
+// `VSH_TERRAIN_REGION`, `FSH_TERRAIN_REGION`, and the existing 3D shaders).
+// Zero FFI or GL service calls so this file runs cleanly under `caps: []` (BLK-001).
+
+priv const S3D_TEST_SEED: u64 = 0x6D61_7272_6F77u64
+priv const S3D_TEST_CASES: u64 = 256u64
+priv const S3D_GL31_MIN_UBO_BYTES: u32 = 16384u32
+priv const S3D_SAVED_UBO_SLOTS: u32 = 8u32
+priv const S3D_VEC4_BYTES: u32 = 16u32
+
+@overflow(wrap)
+priv fn s3d_rng_next(mut st: u64) -> u64 {
+    st = st + 0x9E37_79B9_7F4A_7C15u64
+    let z: u64 = (st ^ (st >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    let w: u64 = (z ^ (z >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    w ^ (w >> 31u64)
+}
+
+priv fn s3d_near_f32(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+priv fn s3d_put_i16_le(mut out: [u8], off: u64, v: i16) {
+    let bits: u16 = if v < 0i16 {
+        (v.to_i32() + 65536i32).to_u16()
+    } else {
+        v.to_u16()
+    }
+    wire.put_u16_le(mut out, off, bits)
+}
+
+priv fn s3d_get_i16_le(data: [u8], off: u64) -> i16 {
+    let bits: u16 = wire.get_u16_le(data, off)
+    if bits >= 32768u16 {
+        (bits.to_i32() - 65536i32).to_i16()
+    } else {
+        bits.to_i16()
+    }
+}
+
+priv fn s3d_decode_q10_6(q: i16) -> f32 {
+    q.to_f32() * (1.0f32 / TERRAIN_POS_SCALE)
+}
+
+priv fn s3d_mask_section_id(raw_w: i16) -> u32 {
+    let bits: u32 = if raw_w < 0i16 {
+        (raw_w.to_i32() + 65536i32).to_u32()
+    } else {
+        raw_w.to_u32()
+    }
+    bits & 255u32
+}
+
+priv fn s3d_section_origin_blocks(sec_id: u32) -> (f32, f32, f32) {
+    let id: u32 = sec_id & 255u32
+    let sx: u32 = id & 7u32
+    let sz: u32 = (id >> 3u32) & 7u32
+    let sy: u32 = (id >> 6u32) & 3u32
+    ((sx * 16u32).to_f32(), (sy * 16u32).to_f32(), (sz * 16u32).to_f32())
+}
+
+priv fn s3d_lightmap_uv(light_u8: u8) -> f32 {
+    let v_light: f32 = light_u8.to_f32() * (15.0f32 / 255.0f32)
+    std.num.clamp<f32>((v_light + 0.5f32) / 16.0f32, 0.5f32 / 16.0f32, 15.5f32 / 16.0f32)
+}
+
+priv fn s3d_fog_factor(dist: f32, start: f32, end: f32, fog_alpha: f32) -> f32 {
+    let span: f32 = end - start
+    let f: f32 = if span > 0.0f32 {
+        std.num.clamp<f32>((dist - start) / span, 0.0f32, 1.0f32)
+    } else {
+        0.0f32
+    }
+    f * std.num.clamp<f32>(fog_alpha, 0.0f32, 1.0f32)
+}
+
+priv fn s3d_braces_balanced(src: str) -> bool {
+    let raw: [u8] = src
+    let curly: i64 = 0i64
+    let paren: i64 = 0i64
+    let bracket: i64 = 0i64
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b: u8 = raw[i]
+        if b == 123u8 {
+            curly += 1i64
+        } else if b == 125u8 {
+            curly -= 1i64
+            if curly < 0i64 {
+                return false
+            }
+        } else if b == 40u8 {
+            paren += 1i64
+        } else if b == 41u8 {
+            paren -= 1i64
+            if paren < 0i64 {
+                return false
+            }
+        } else if b == 91u8 {
+            bracket += 1i64
+        } else if b == 93u8 {
+            bracket -= 1i64
+            if bracket < 0i64 {
+                return false
+            }
+        }
+        i += 1u64
+    }
+    curly == 0i64 && paren == 0i64 && bracket == 0i64
+}
+
+priv fn s3d_has_em_dash(src: str) -> bool {
+    let raw: [u8] = src
+    if raw.len() < 3u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i + 2u64 < raw.len() {
+        if raw[i] == 0xE2u8 && raw[i + 1u64] == 0x80u8 && raw[i + 2u64] == 0x94u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn s3d_check_gl33_core_safe(src: str) -> bool {
+    assert src.starts_with("#version 330 core")
+    assert src.contains("void main()")
+    assert s3d_braces_balanced(src)
+    assert !s3d_has_em_dash(src)
+    assert !src.contains("layout(binding")
+    assert !src.contains("gl_DrawID")
+    assert !src.contains("gl_BaseInstance")
+    assert !src.contains("gl_BaseVertex")
+    assert !src.contains("buffer ")
+    assert !src.contains("image2D")
+    assert !src.contains("atomic")
+    assert !src.contains("shared ")
+    assert !src.contains("/*")
+    assert !src.contains("*/")
+    true
+}
+
+test "terrain vertex and RegionOrigins UBO layout constants are exact and aligned" {
+    assert TERRAIN_VERTEX_BYTES == 20u32
+    assert (TERRAIN_VERTEX_BYTES % 4u32) == 0u32
+    assert TV_OFF_POS_SECTION == 0u32
+    assert TV_OFF_UV == 8u32
+    assert TV_OFF_COLOR == 12u32
+    assert TV_OFF_LIGHT_FLAGS == 16u32
+
+    // Tight, contiguous, non-overlapping slices: 8 + 4 + 4 + 4 = 20 B.
+    assert TV_OFF_UV - TV_OFF_POS_SECTION == 8u32
+    assert TV_OFF_COLOR - TV_OFF_UV == 4u32
+    assert TV_OFF_LIGHT_FLAGS - TV_OFF_COLOR == 4u32
+    assert TERRAIN_VERTEX_BYTES - TV_OFF_LIGHT_FLAGS == 4u32
+    assert (TV_OFF_POS_SECTION % 4u32) == 0u32
+    assert (TV_OFF_UV % 4u32) == 0u32
+    assert (TV_OFF_COLOR % 4u32) == 0u32
+    assert (TV_OFF_LIGHT_FLAGS % 4u32) == 0u32
+
+    // 8x4x8 = 256 sections, 4,096 B std140 UBO inside GL 3.1+ 16 KiB floor.
+    assert TERRAIN_REGION_MAX_SECTIONS == 256u32
+    assert TERRAIN_ORIGIN_UBO_BYTES == 4096u32
+    assert TERRAIN_REGION_MAX_SECTIONS * S3D_VEC4_BYTES == TERRAIN_ORIGIN_UBO_BYTES
+    assert TERRAIN_ORIGIN_UBO_BYTES <= S3D_GL31_MIN_UBO_BYTES
+
+    // Binding slot sits inside msys_gl_save_state 0..8, clear of MC 0..5 and BloodUbo 7.
+    assert TERRAIN_ORIGIN_UBO_SLOT == 6u32
+    assert TERRAIN_ORIGIN_UBO_SLOT >= 6u32
+    assert TERRAIN_ORIGIN_UBO_SLOT < S3D_SAVED_UBO_SLOTS
+    assert TERRAIN_ORIGIN_UBO_SLOT != BLOOD_UBO_ALT_SLOT
+
+    assert TERRAIN_POS_SCALE == 64.0f32
+    assert TERRAIN_FLAG_EMISSIVE == 1u8
+    assert TERRAIN_ALPHA_CUTOFF_SOLID == 0.0f32
+    assert TERRAIN_ALPHA_CUTOFF_CUTOUT == 0.5f32
+    assert TERRAIN_ALPHA_CUTOFF_TRANSLUCENT == 0.004f32
+}
+
+test "all 10 shaders in shaders3d enforce GL 3.3 Core and macOS GL 4.1 Core rules" {
+    let sources: [str; 10] = [
+        VSH_INSTANCED_MESH,
+        FSH_INSTANCED_MESH,
+        VSH_BEAM,
+        FSH_BEAM,
+        VSH_PARTICLE,
+        FSH_PARTICLE,
+        VSH_CHUNK_QUAD,
+        FSH_CHUNK_QUAD,
+        VSH_TERRAIN_REGION,
+        FSH_TERRAIN_REGION,
+    ]
+    let i: u64 = 0u64
+    while i < 10u64 {
+        assert s3d_check_gl33_core_safe(sources[i])
+        i += 1u64
+    }
+    assert i == 10u64
+}
+
+test "VSH_TERRAIN_REGION and FSH_TERRAIN_REGION match exact ABI and stage interface" {
+    // Vertex inputs (20 B TerrainVertex).
+    assert VSH_TERRAIN_REGION.contains("layout(location = 0) in ivec4 aPosSection;")
+    assert VSH_TERRAIN_REGION.contains("layout(location = 1) in vec2  aUv;")
+    assert VSH_TERRAIN_REGION.contains("layout(location = 2) in vec4  aColor;")
+    assert VSH_TERRAIN_REGION.contains("layout(location = 3) in uvec4 aLightFlags;")
+
+    // UBO and vertex uniforms.
+    assert VSH_TERRAIN_REGION.contains("layout(std140) uniform RegionOrigins {")
+    assert VSH_TERRAIN_REGION.contains("vec4 uSectionOrigin[256];")
+    assert VSH_TERRAIN_REGION.contains("uniform mat4 uViewProj;")
+    assert VSH_TERRAIN_REGION.contains("uniform vec3 uRegionCameraRel;")
+    assert !VSH_TERRAIN_REGION.contains("uChunkOrigin")
+
+    // Exact camera-relative section lookup and Q10.6 decode.
+    assert VSH_TERRAIN_REGION.contains("vec3 worldRel = uRegionCameraRel + uSectionOrigin[aPosSection.w & 255].xyz + vec3(aPosSection.xyz) * (1.0 / 64.0);")
+    assert VSH_TERRAIN_REGION.contains("vLight = vec2(aLightFlags.xy) * (15.0 / 255.0);")
+    assert VSH_TERRAIN_REGION.contains("gl_Position = uViewProj * vec4(worldRel, 1.0);")
+
+    // Fragment uniforms and output.
+    assert FSH_TERRAIN_REGION.contains("uniform sampler2D uTerrainAtlas;")
+    assert FSH_TERRAIN_REGION.contains("uniform sampler2D uLightmap;")
+    assert FSH_TERRAIN_REGION.contains("uniform vec4 uFogColor;")
+    assert FSH_TERRAIN_REGION.contains("uniform vec2 uFogRange;")
+    assert FSH_TERRAIN_REGION.contains("uniform float uAlphaCutoff;")
+    assert FSH_TERRAIN_REGION.contains("layout(location = 0) out vec4 fragColor;")
+
+    // Atlas sample, alpha cutoff discard, 16x16 lightmap texel-center lookup, emissive, fog, alpha.
+    assert FSH_TERRAIN_REGION.contains("texture(uTerrainAtlas, vUv)")
+    assert FSH_TERRAIN_REGION.contains("if (tex.a < uAlphaCutoff)")
+    assert FSH_TERRAIN_REGION.contains("discard;")
+    assert FSH_TERRAIN_REGION.contains("(vLight + 0.5) / 16.0")
+    assert FSH_TERRAIN_REGION.contains("texture(uLightmap,")
+    assert FSH_TERRAIN_REGION.contains("vFlags & 1u")
+    assert FSH_TERRAIN_REGION.contains("vColor.rgb")
+    assert FSH_TERRAIN_REGION.contains("length(vWorldRel)")
+    assert FSH_TERRAIN_REGION.contains("uFogRange.y - uFogRange.x")
+    assert FSH_TERRAIN_REGION.contains("mix(shaded, uFogColor.rgb,")
+    assert FSH_TERRAIN_REGION.contains("fragColor = vec4(lit, tex.a * vColor.a);")
+
+    // Matching stage interface varyings between vertex and fragment stages.
+    assert VSH_TERRAIN_REGION.contains("out vec2 vUv;")
+    assert FSH_TERRAIN_REGION.contains("in vec2 vUv;")
+    assert VSH_TERRAIN_REGION.contains("out vec4 vColor;")
+    assert FSH_TERRAIN_REGION.contains("in vec4 vColor;")
+    assert VSH_TERRAIN_REGION.contains("out vec2 vLight;")
+    assert FSH_TERRAIN_REGION.contains("in vec2 vLight;")
+    assert VSH_TERRAIN_REGION.contains("out vec3 vWorldRel;")
+    assert FSH_TERRAIN_REGION.contains("in vec3 vWorldRel;")
+    assert VSH_TERRAIN_REGION.contains("flat out uint vFlags;")
+    assert FSH_TERRAIN_REGION.contains("flat in uint vFlags;")
+
+    // Legacy ChunkRenderer contract remains intact.
+    assert VSH_CHUNK_QUAD.contains("uniform vec4 uChunkOrigin;")
+    assert FSH_CHUNK_QUAD.contains("uniform sampler2D uAtlas;")
+    assert FSH_CHUNK_QUAD.contains("uniform int uChunkPass;")
+}
+
+test "Q10.6 fixed-point decode and large-coordinate camera-relative precision" {
+    assert s3d_decode_q10_6(0i16) == 0.0f32
+    assert s3d_decode_q10_6(1i16) == 0.015625f32
+    assert s3d_decode_q10_6(64i16) == 1.0f32
+    assert s3d_decode_q10_6(-64i16) == -1.0f32
+    assert s3d_decode_q10_6(1024i16) == 16.0f32
+    assert s3d_decode_q10_6(-512i16) == -8.0f32
+    assert s3d_decode_q10_6(1536i16) == 24.0f32
+    assert s3d_decode_q10_6(-32768i16) == -512.0f32
+    assert s3d_decode_q10_6(32767i16) == 511.984375f32
+
+    // At x = 10,000,000 raw f32 loses 1/64-block precision completely, while
+    // camera-relative uRegionCameraRel computed in f64 keeps exact 1/64 steps.
+    let far_world: f64 = 10_000_000.0f64
+    let raw_a: f32 = far_world.to_f32()
+    let raw_b: f32 = raw_a + 0.015625f32
+    assert raw_a == raw_b
+
+    let region_origin: f64 = 9_999_872.0f64
+    let cam_x: f64 = 10_000_000.25f64
+    let region_rel: f32 = (region_origin - cam_x).to_f32()
+    let sec_origin: f32 = 112.0f32
+    let p0: f32 = region_rel + sec_origin + s3d_decode_q10_6(1024i16)
+    let p1: f32 = region_rel + sec_origin + s3d_decode_q10_6(1025i16)
+    assert p0 == -0.25f32
+    assert p1 - p0 == 0.015625f32
+
+    // Near negative Minecraft world border (-29,999,984).
+    let neg_region: f64 = -30_000_000.0f64
+    let neg_cam: f64 = -29_999_984.5f64
+    let neg_rel: f32 = (neg_region - neg_cam).to_f32()
+    let np0: f32 = neg_rel + 16.0f32 + s3d_decode_q10_6(0i16)
+    let np1: f32 = neg_rel + 16.0f32 + s3d_decode_q10_6(-1i16)
+    assert np0 == 0.5f32
+    assert np0 - np1 == 0.015625f32
+}
+
+test "all 256 RegionOrigins sections are distinct and masking stays in bounds" {
+    let seen: [bool; 256] = [false; 256]
+    let id: u32 = 0u32
+    while id < TERRAIN_REGION_MAX_SECTIONS {
+        let masked: u32 = s3d_mask_section_id(id.to_i16())
+        assert masked == id
+        let ubo_off: u32 = masked * S3D_VEC4_BYTES
+        assert ubo_off + S3D_VEC4_BYTES <= TERRAIN_ORIGIN_UBO_BYTES
+
+        let orig: (f32, f32, f32) = s3d_section_origin_blocks(id)
+        let bx: u32 = (orig.0 / 16.0f32).to_u32()
+        let by: u32 = (orig.1 / 16.0f32).to_u32()
+        let bz: u32 = (orig.2 / 16.0f32).to_u32()
+        assert bx < 8u32 && by < 4u32 && bz < 8u32
+        let flat: u64 = ((by * 64u32) + (bz * 8u32) + bx).to_u64()
+        assert !seen[flat]
+        seen[flat] = true
+        if id > 0u32 {
+            assert orig.0 != 0.0f32 || orig.1 != 0.0f32 || orig.2 != 0.0f32
+        }
+        id += 1u32
+    }
+
+    // Out-of-range and negative i16 lane values always mask into 0..=255.
+    assert s3d_mask_section_id(256i16) == 0u32
+    assert s3d_mask_section_id(257i16) == 1u32
+    assert s3d_mask_section_id(32767i16) == 255u32
+    assert s3d_mask_section_id(-1i16) == 255u32
+    assert s3d_mask_section_id(-256i16) == 0u32
+    assert s3d_mask_section_id(-32768i16) == 0u32
+}
+
+test "lightmap texel-center lookup, alpha cutoffs, and linear spherical fog" {
+    // Exact texel centers for all 16 vanilla light levels (0..=15 encoded as level * 17).
+    let lvl: u32 = 0u32
+    while lvl < 16u32 {
+        let enc: u8 = (lvl * 17u32).to_u8()
+        let expected: f32 = (lvl.to_f32() + 0.5f32) / 16.0f32
+        assert s3d_near_f32(s3d_lightmap_uv(enc), expected, 1.0e-6f32)
+        lvl += 1u32
+    }
+
+    // Monotonic and strictly within [0.5/16, 15.5/16] across all 256 u8 inputs.
+    let prev: f32 = s3d_lightmap_uv(0u8)
+    assert s3d_near_f32(prev, 0.03125f32, 1.0e-6f32)
+    let v: u32 = 1u32
+    while v <= 255u32 {
+        let cur: f32 = s3d_lightmap_uv(v.to_u8())
+        assert cur >= prev
+        assert cur >= 0.03125f32 && cur <= 0.96875f32
+        prev = cur
+        v += 1u32
+    }
+    assert s3d_near_f32(s3d_lightmap_uv(255u8), 0.96875f32, 1.0e-6f32)
+
+    // Alpha cutoffs across all 256 u8 texture alpha values.
+    let kept_solid: u32 = 0u32
+    let kept_cutout: u32 = 0u32
+    let kept_trans: u32 = 0u32
+    let a: u32 = 0u32
+    while a <= 255u32 {
+        let af: f32 = a.to_f32() / 255.0f32
+        if !(af < TERRAIN_ALPHA_CUTOFF_SOLID) {
+            kept_solid += 1u32
+        }
+        if !(af < TERRAIN_ALPHA_CUTOFF_CUTOUT) {
+            kept_cutout += 1u32
+        }
+        if !(af < TERRAIN_ALPHA_CUTOFF_TRANSLUCENT) {
+            kept_trans += 1u32
+        }
+        a += 1u32
+    }
+    assert kept_solid == 256u32
+    assert kept_cutout == 128u32
+    assert kept_trans == 254u32
+
+    // Fog curve boundaries and degenerate/disabled fog ranges.
+    assert s3d_fog_factor(50.0f32, 0.0f32, 0.0f32, 1.0f32) == 0.0f32
+    assert s3d_fog_factor(50.0f32, 100.0f32, 100.0f32, 1.0f32) == 0.0f32
+    assert s3d_fog_factor(50.0f32, 120.0f32, 80.0f32, 1.0f32) == 0.0f32
+    assert s3d_fog_factor(200.0f32, 64.0f32, 128.0f32, 0.0f32) == 0.0f32
+    assert s3d_fog_factor(64.0f32, 64.0f32, 128.0f32, 1.0f32) == 0.0f32
+    assert s3d_fog_factor(0.0f32, 64.0f32, 128.0f32, 1.0f32) == 0.0f32
+    assert s3d_near_f32(s3d_fog_factor(96.0f32, 64.0f32, 128.0f32, 1.0f32), 0.5f32, 1.0e-6f32)
+    assert s3d_fog_factor(128.0f32, 64.0f32, 128.0f32, 1.0f32) == 1.0f32
+    assert s3d_fog_factor(512.0f32, 64.0f32, 128.0f32, 1.0f32) == 1.0f32
+    assert s3d_near_f32(s3d_fog_factor(128.0f32, 64.0f32, 128.0f32, 0.5f32), 0.5f32, 1.0e-6f32)
+}
+
+test "seeded 256-case round-trip of 20-byte TerrainVertex wire offsets" {
+    let rng: u64 = S3D_TEST_SEED
+    let buf: [u8; 20] = [0u8; 20]
+    let i: u64 = 0u64
+    while i < S3D_TEST_CASES {
+        let r0: u64 = s3d_rng_next(mut rng)
+        let r1: u64 = s3d_rng_next(mut rng)
+        let px_bits: u16 = (r0 & 0xFFFFu64).to_u16()
+        let py_bits: u16 = ((r0 >> 16u64) & 0xFFFFu64).to_u16()
+        let pz_bits: u16 = ((r0 >> 32u64) & 0xFFFFu64).to_u16()
+        let px: i16 = if px_bits >= 32768u16 { (px_bits.to_i32() - 65536i32).to_i16() } else { px_bits.to_i16() }
+        let py: i16 = if py_bits >= 32768u16 { (py_bits.to_i32() - 65536i32).to_i16() } else { py_bits.to_i16() }
+        let pz: i16 = if pz_bits >= 32768u16 { (pz_bits.to_i32() - 65536i32).to_i16() } else { pz_bits.to_i16() }
+        let sec_id: u16 = (i & 255u64).to_u16()
+
+        let u: u16 = ((r0 >> 48u64) & 0xFFFFu64).to_u16()
+        let v: u16 = (r1 & 0xFFFFu64).to_u16()
+        let rgba: u32 = ((r1 >> 16u64) & 0xFFFF_FFFFu64).to_u32()
+        let blk: u8 = ((r1 >> 48u64) & 0xFFu64).to_u8()
+        let sky: u8 = ((r1 >> 56u64) & 0xFFu64).to_u8()
+        let r2: u64 = s3d_rng_next(mut rng)
+        let face: u8 = (r2 % 7u64).to_u8()
+        let flags: u8 = ((r2 >> 8u64) & 0xFFu64).to_u8()
+        let flags_u16: u16 = face.to_u16() | (flags.to_u16() << 8u16)
+
+        let o_pos: u64 = TV_OFF_POS_SECTION.to_u64()
+        let o_uv: u64 = TV_OFF_UV.to_u64()
+        let o_col: u64 = TV_OFF_COLOR.to_u64()
+        let o_lf: u64 = TV_OFF_LIGHT_FLAGS.to_u64()
+
+        s3d_put_i16_le(mut buf, o_pos + 0u64, px)
+        s3d_put_i16_le(mut buf, o_pos + 2u64, py)
+        s3d_put_i16_le(mut buf, o_pos + 4u64, pz)
+        wire.put_u16_le(mut buf, o_pos + 6u64, sec_id)
+        wire.put_u16_le(mut buf, o_uv + 0u64, u)
+        wire.put_u16_le(mut buf, o_uv + 2u64, v)
+        wire.put_u32_le(mut buf, o_col, rgba)
+        buf[o_lf + 0u64] = blk
+        buf[o_lf + 1u64] = sky
+        wire.put_u16_le(mut buf, o_lf + 2u64, flags_u16)
+
+        // Read back through the exact GL attribute interpretations.
+        assert s3d_get_i16_le(buf, o_pos + 0u64) == px
+        assert s3d_get_i16_le(buf, o_pos + 2u64) == py
+        assert s3d_get_i16_le(buf, o_pos + 4u64) == pz
+        let sec_as_i16: i16 = s3d_get_i16_le(buf, o_pos + 6u64)
+        assert sec_as_i16 >= 0i16
+        assert s3d_mask_section_id(sec_as_i16) == sec_id.to_u32()
+        assert wire.get_u16_le(buf, o_uv + 0u64) == u
+        assert wire.get_u16_le(buf, o_uv + 2u64) == v
+        assert wire.get_u32_le(buf, o_col) == rgba
+        assert buf[o_lf + 0u64] == blk
+        assert buf[o_lf + 1u64] == sky
+        assert buf[o_lf + 2u64] == face
+        assert buf[o_lf + 3u64] == flags
+        i += 1u64
+    }
+    assert i == S3D_TEST_CASES
+}
+
+@budget(max_heap_allocs: 0)
+priv fn s3d_zero_alloc_kernel(mut buf: [u8]) -> u64 {
+    let acc: u64 = 0u64
+    let i: u32 = 0u32
+    while i < TERRAIN_REGION_MAX_SECTIONS {
+        let q: i16 = (i * 4u32).to_i16()
+        s3d_put_i16_le(mut buf, TV_OFF_POS_SECTION.to_u64(), q)
+        wire.put_u16_le(mut buf, TV_OFF_POS_SECTION.to_u64() + 6u64, i.to_u16())
+        wire.put_u16_le(mut buf, TV_OFF_UV.to_u64(), 32768u16)
+        wire.put_u32_le(mut buf, TV_OFF_COLOR.to_u64(), 0xFFFF_FFFFu32)
+        buf[TV_OFF_LIGHT_FLAGS.to_u64()] = i.to_u8()
+        let sec: u32 = s3d_mask_section_id(s3d_get_i16_le(buf, TV_OFF_POS_SECTION.to_u64() + 6u64))
+        let lm: f32 = s3d_lightmap_uv(buf[TV_OFF_LIGHT_FLAGS.to_u64()])
+        let fg: f32 = s3d_fog_factor(i.to_f32(), 64.0f32, 192.0f32, 1.0f32)
+        if lm > 0.0f32 && fg >= 0.0f32 {
+            acc += sec.to_u64()
+        }
+        i += 1u32
+    }
+    if s3d_braces_balanced(VSH_TERRAIN_REGION) && s3d_braces_balanced(FSH_TERRAIN_REGION) {
+        acc += TERRAIN_VERTEX_BYTES.to_u64()
+    }
+    acc
+}
+
+test "terrain shader math and layout validation perform zero heap allocations" {
+    let buf: [u8; 20] = [0u8; 20]
+    let total: u64 = s3d_zero_alloc_kernel(mut buf)
+    // Sum of 0..=255 = 32640, plus 20 = 32660.
+    assert total == 32660u64
+}

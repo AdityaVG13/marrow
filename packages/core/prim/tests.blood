@@ -1,0 +1,1067 @@
+namespace prim
+
+// Comprehensive unit tests, 256-case seeded property/fuzz tests (CANONICAL_SEED),
+// and @budget(max_heap_allocs: 0) probes for every zero-allocation hot path.
+
+priv const FUZZ_CASES: u64 = 256u64
+
+priv fn make_rand_bytes(mut rng: SplitMix64, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(len)
+    let i: u64 = 0u64
+    while i < len {
+        out.push((rng.next_u64() & 0xFFu64).to_u8())
+        i += 1u64
+    }
+    out
+}
+
+priv fn push_utf8_scalar(mut out: Vec<u8>, cp: u32) {
+    if cp < 0x80u32 {
+        out.push(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// 1. Constants & bytes.blood
+// ---------------------------------------------------------------------------
+
+test "prim constants and canonical seed" {
+    assert PRIM_VERSION == 1u32
+    assert CANONICAL_SEED == 120265299357559u64
+    assert MC_CODE_1_7_10 == 10710u32
+    assert MC_CODE_1_21_1 == 12101u32
+    assert MC_CODE_26_1_2 == 260102u32
+    assert BASIS_POINTS_SCALE == 10000u64
+    assert VARINT_MAX_BYTES == 5u64
+    assert VARLONG_MAX_BYTES == 10u64
+    assert std.mem.size_of<ByteReader>() <= 64u64
+    assert std.mem.size_of<U128>() == 16u64
+    assert std.mem.size_of<Rect>() == 16u64
+    assert std.mem.size_of<IRect>() == 16u64
+    assert std.mem.size_of<SplitMix64>() == 8u64
+    assert std.mem.size_of<KeyIdx>() == 16u64
+    assert std.mem.size_of<BlockPos>() == 12u64
+    assert std.mem.size_of<ChunkPos>() == 8u64
+    assert std.mem.size_of<SectionPos>() == 12u64
+    assert std.mem.size_of<ToolMask>() == 2u64
+    assert std.mem.size_of<Face6>() == 1u64
+}
+
+test "bytes endian readers writers overflow safety" {
+    assert has_range(8u64, 0u64, 8u64)
+    assert has_range(8u64, 8u64, 0u64)
+    assert !has_range(8u64, 9u64, 0u64)
+    assert !has_range(8u64, std.u64.MAX, 1u64)
+    assert !has_range(8u64, 4u64, std.u64.MAX)
+
+    let buf: [u8; 16] = [0xAAu8; 16]
+    assert !write_u16_le(mut buf, 15u64, 0x1234u16)
+    assert !write_u32_be(mut buf, 13u64, 0x1234_5678u32)
+    assert !write_u64_le(mut buf, 9u64, 0x1122_3344_5566_7788u64)
+    assert !write_u64_be(mut buf, std.u64.MAX - 2u64, 1u64)
+    assert buf[15u64] == 0xAAu8
+
+    assert read_u8(buf, 16u64) is .None
+    assert read_i8(buf, std.u64.MAX) is .None
+    assert read_u16_le(buf, 15u64) is .None
+    assert read_u32_le(buf, std.u64.MAX - 1u64) is .None
+    assert read_u64_be(buf, 9u64) is .None
+    assert read_f32_le(buf, 13u64) is .None
+    assert read_f64_be(buf, 12u64) is .None
+
+    assert write_u16_le(mut buf, 0u64, 0x0102u16)
+    assert buf[0u64] == 0x02u8 && buf[1u64] == 0x01u8
+    assert read_u16_le(buf, 0u64) == .Some(0x0102u16)
+    assert read_u16_be(buf, 0u64) == .Some(0x0201u16)
+
+    assert write_i16_be(mut buf, 2u64, -1234i16)
+    assert read_i16_be(buf, 2u64) == .Some(-1234i16)
+    assert write_i16_le(mut buf, 2u64, std.i16.MIN)
+    assert read_i16_le(buf, 2u64) == .Some(std.i16.MIN)
+
+    assert write_u32_be(mut buf, 4u64, 0xDEADBEEFu32)
+    assert buf[4u64] == 0xDEu8 && buf[7u64] == 0xEFu8
+    assert read_u32_be(buf, 4u64) == .Some(0xDEADBEEFu32)
+    assert write_i32_le(mut buf, 4u64, std.i32.MIN)
+    assert read_i32_le(buf, 4u64) == .Some(std.i32.MIN)
+
+    assert write_i64_be(mut buf, 8u64, -0x0102_0304_0506_0708i64)
+    assert read_i64_be(buf, 8u64) == .Some(-0x0102_0304_0506_0708i64)
+
+    // Preserve NaN payload bit patterns for f32 and f64.
+    let nan32_bits: u32 = 0x7FC1_2345u32
+    let nan64_bits: u64 = 0x7FF8_0123_4567_89ABu64
+    assert write_f32_le(mut buf, 0u64, std.f32.from_bits(nan32_bits))
+    let .Some(f32_out) = read_f32_le(buf, 0u64) else { assert false; return }
+    assert f32_out.to_bits() == nan32_bits
+    assert write_f64_be(mut buf, 8u64, std.f64.from_bits(nan64_bits))
+    let .Some(f64_out) = read_f64_be(buf, 8u64) else { assert false; return }
+    assert f64_out.to_bits() == nan64_bits
+}
+
+test "bytes push ByteWriter ByteReader varint varlong zigzag" {
+    // Known Minecraft VarInt vectors.
+    let v: Vec<u8> = []
+    push_varint(mut v, 0i32)
+    assert v.len() == 1u64 && v[0u64] == 0x00u8
+    v.clear()
+    push_varint(mut v, 127i32)
+    assert v.len() == 1u64 && v[0u64] == 0x7Fu8
+    v.clear()
+    push_varint(mut v, 128i32)
+    assert v.len() == 2u64 && v[0u64] == 0x80u8 && v[1u64] == 0x01u8
+    v.clear()
+    push_varint(mut v, 25565i32)
+    assert v.len() == 3u64 && v[0u64] == 0xDDu8 && v[1u64] == 0xC7u8 && v[2u64] == 0x01u8
+    v.clear()
+    push_varint(mut v, -1i32)
+    assert v.len() == 5u64 && v[0u64] == 0xFFu8 && v[4u64] == 0x0Fu8
+    assert read_varint(v.view_of(), 0u64) == .Some((-1i32, 5u64))
+
+    // Reject truncated and overflowing VarInt / VarLong.
+    let trunc_vi: [u8; 2] = [0x80u8, 0x80u8]
+    assert read_varint(trunc_vi, 0u64) is .None
+    let over_vi: [u8; 5] = [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x10u8]
+    assert read_varint(over_vi, 0u64) is .None
+    let long_vi: [u8; 6] = [0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x00u8]
+    assert read_varint(long_vi, 0u64) is .None
+    let over_vl: [u8; 10] = [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x02u8]
+    assert read_varlong(over_vl, 0u64) is .None
+
+    // VarLong -1 is 10 bytes ending in 0x01.
+    v.clear()
+    push_varlong(mut v, -1i64)
+    assert v.len() == 10u64 && v[9u64] == 0x01u8
+    assert read_varlong(v.view_of(), 0u64) == .Some((-1i64, 10u64))
+
+    // ZigZag extremes.
+    assert zigzag_encode_i32(0i32) == 0u32 && zigzag_decode_i32(0u32) == 0i32
+    assert zigzag_encode_i32(-1i32) == 1u32 && zigzag_decode_i32(1u32) == -1i32
+    assert zigzag_encode_i32(1i32) == 2u32 && zigzag_decode_i32(2u32) == 1i32
+    assert zigzag_encode_i32(std.i32.MIN) == std.u32.MAX && zigzag_decode_i32(std.u32.MAX) == std.i32.MIN
+    assert zigzag_encode_i64(0i64) == 0u64 && zigzag_decode_i64(0u64) == 0i64
+    assert zigzag_encode_i64(-1i64) == 1u64 && zigzag_decode_i64(1u64) == -1i64
+    assert zigzag_encode_i64(std.i64.MIN) == std.u64.MAX && zigzag_decode_i64(std.u64.MAX) == std.i64.MIN
+
+    // write_varint/write_varlong do not partially write on OOB.
+    let small: [u8; 2] = [0x55u8, 0x66u8]
+    assert write_varint(mut small, 0u64, 25565i32) is .None
+    assert small[0u64] == 0x55u8 && small[1u64] == 0x66u8
+    assert write_varint(mut small, 0u64, 128i32) == .Some(2u64)
+    assert small[0u64] == 0x80u8 && small[1u64] == 0x01u8
+
+    // ByteWriter + ByteReader round-trip and cursor invariance on failure.
+    let w: ByteWriter = ByteWriter.with_capacity(64u64)
+    w.push_u8(0x42u8)
+    w.push_i8(-7i8)
+    w.push_u16_le(0x1234u16)
+    w.push_u16_be(0x5678u16)
+    w.push_i16_le(-99i16)
+    w.push_i16_be(-100i16)
+    w.push_u32_le(0x89AB_CDEFu32)
+    w.push_u32_be(0x0123_4567u32)
+    w.push_i32_le(-424242i32)
+    w.push_i32_be(424242i32)
+    w.push_u64_le(0x0102_0304_0506_0708u64)
+    w.push_u64_be(0xF1F2_F3F4_F5F6_F7F8u64)
+    w.push_i64_le(std.i64.MIN)
+    w.push_i64_be(std.i64.MAX)
+    w.push_f32_le(3.25f32)
+    w.push_f32_be(-6.5f32)
+    w.push_f64_le(123.75f64)
+    w.push_f64_be(-987.125f64)
+    w.push_varint(-123456i32)
+    w.push_varlong(std.i64.MIN)
+    w.push_zigzag_i32(-77i32)
+    w.push_zigzag_i64(-9999999999i64)
+    w.push_bytes([1u8, 2u8, 3u8])
+    let raw: Vec<u8> = w.into_vec()
+
+    let r: ByteReader = ByteReader.new(raw.view_of())
+    assert r.peek_u8() == .Some(0x42u8)
+    assert r.read_u8() == .Some(0x42u8)
+    assert r.read_i8() == .Some(-7i8)
+    assert r.read_u16_le() == .Some(0x1234u16)
+    assert r.read_u16_be() == .Some(0x5678u16)
+    assert r.read_i16_le() == .Some(-99i16)
+    assert r.read_i16_be() == .Some(-100i16)
+    assert r.read_u32_le() == .Some(0x89AB_CDEFu32)
+    assert r.read_u32_be() == .Some(0x0123_4567u32)
+    assert r.read_i32_le() == .Some(-424242i32)
+    assert r.read_i32_be() == .Some(424242i32)
+    assert r.read_u64_le() == .Some(0x0102_0304_0506_0708u64)
+    assert r.read_u64_be() == .Some(0xF1F2_F3F4_F5F6_F7F8u64)
+    assert r.read_i64_le() == .Some(std.i64.MIN)
+    assert r.read_i64_be() == .Some(std.i64.MAX)
+    assert r.read_f32_le() == .Some(3.25f32)
+    assert r.read_f32_be() == .Some(-6.5f32)
+    assert r.read_f64_le() == .Some(123.75f64)
+    assert r.read_f64_be() == .Some(-987.125f64)
+    assert r.read_varint() == .Some(-123456i32)
+    assert r.read_varlong() == .Some(std.i64.MIN)
+    assert r.read_zigzag_i32() == .Some(-77i32)
+    assert r.read_zigzag_i64() == .Some(-9999999999i64)
+    let saved_pos: u64 = r.pos()
+    assert r.take(4u64) is .None
+    assert r.pos() == saved_pos
+    assert !r.skip(4u64)
+    assert r.pos() == saved_pos
+    assert r.take(3u64) is .Some(_)
+    assert r.is_empty() && r.remaining() == 0u64
+    assert r.read_u8() is .None
+    assert !r.set_pos(raw.len() + 1u64)
+    assert r.set_pos(0u64) && r.pos() == 0u64
+}
+
+test "bytes 256-case seeded property fuzz" {
+    let rng: SplitMix64 = SplitMix64.canonical()
+    let buf: [u8; 64] = [0u8; 64]
+    let i: u64 = 0u64
+    while i < FUZZ_CASES {
+        let off: u64 = rng.next_range(50u64)
+        let u64v: u64 = rng.next_u64()
+        let i64v: i64 = rng.next_u64().to_i64()
+        let i32v: i32 = rng.next_u32().to_i32()
+        assert write_u64_le(mut buf, off, u64v)
+        assert read_u64_le(buf, off) == .Some(u64v)
+        assert write_u64_be(mut buf, off, u64v)
+        assert read_u64_be(buf, off) == .Some(u64v)
+        assert write_i64_le(mut buf, off, i64v)
+        assert read_i64_le(buf, off) == .Some(i64v)
+        assert write_f64_le(mut buf, off, std.f64.from_bits(u64v))
+        let .Some(fv) = read_f64_le(buf, off) else { assert false; return }
+        assert fv.to_bits() == u64v
+        assert zigzag_decode_i32(zigzag_encode_i32(i32v)) == i32v
+        assert zigzag_decode_i64(zigzag_encode_i64(i64v)) == i64v
+        let .Some(n_vi) = write_varint(mut buf, off, i32v) else { assert false; return }
+        assert n_vi - off == varint_encoded_len(i32v)
+        assert read_varint(buf, off) == .Some((i32v, n_vi))
+        let .Some(n_vl) = write_varlong(mut buf, off, i64v) else { assert false; return }
+        assert n_vl - off == varlong_encoded_len(i64v)
+        assert read_varlong(buf, off) == .Some((i64v, n_vl))
+        // Overflowing offsets never trap.
+        let bad_off: u64 = std.u64.MAX - rng.next_range(16u64)
+        assert read_u64_le(buf, bad_off) is .None
+        assert read_varint(buf, bad_off) is .None
+        assert !write_u32_le(mut buf, bad_off, 1u32)
+        i += 1u64
+    }
+    assert i == FUZZ_CASES
+}
+
+// ---------------------------------------------------------------------------
+// 2. mutf8.blood
+// ---------------------------------------------------------------------------
+
+test "mutf8 valid and invalid sequences" {
+    assert mutf8_validate([])
+    assert mutf8_decode_to_utf8([]) == .Some("")
+    assert mutf8_decode_to_utf8("hello_123") == .Some("hello_123")
+
+    // Embedded NUL: 0xC0 0x80 -> 0x00.
+    let nul_m: [u8; 4] = ['a', 0xC0u8, 0x80u8, 'b']
+    assert mutf8_validate(nul_m)
+    assert mutf8_decoded_len(nul_m) == .Some(3u64)
+    let .Some(nul_s) = mutf8_decode_to_utf8(nul_m) else { assert false; return }
+    let nul_raw: [u8] = nul_s
+    assert nul_raw.len() == 3u64 && nul_raw[0u64] == 'a' && nul_raw[1u64] == 0u8 && nul_raw[2u64] == 'b'
+    let re_nul: Vec<u8> = utf8_encode_to_mutf8(nul_s)
+    assert bytes_eq(re_nul.view_of(), nul_m)
+
+    // U+1F525 (fire) = UTF-8 F0 9F 94 A5 <-> MUTF-8 ED A0 BD ED B4 A5.
+    let fire_m: [u8; 6] = [0xEDu8, 0xA0u8, 0xBDu8, 0xEDu8, 0xB4u8, 0xA5u8]
+    let fire_u: [u8; 4] = [0xF0u8, 0x9Fu8, 0x94u8, 0xA5u8]
+    let .Some(fire_s) = mutf8_decode_to_utf8(fire_m) else { assert false; return }
+    assert bytes_eq(fire_s, fire_u)
+    assert bytes_eq(utf8_encode_to_mutf8(fire_s).view_of(), fire_m)
+
+    // Supplementary bounds U+10000 and U+10FFFF.
+    let u10000_m: [u8; 6] = [0xEDu8, 0xA0u8, 0x80u8, 0xEDu8, 0xB0u8, 0x80u8]
+    let u10ffff_m: [u8; 6] = [0xEDu8, 0xAFu8, 0xBFu8, 0xEDu8, 0xBFu8, 0xBFu8]
+    assert mutf8_validate(u10000_m) && mutf8_validate(u10ffff_m)
+
+    // BMP boundary right before surrogates (U+D7FF) and right after (U+E000).
+    assert mutf8_validate([0xEDu8, 0x9Fu8, 0xBFu8])
+    assert mutf8_validate([0xEEu8, 0x80u8, 0x80u8])
+
+    // Rejections.
+    assert !mutf8_validate([0x00u8])
+    assert !mutf8_validate([0xC0u8])
+    assert !mutf8_validate([0xC0u8, 0xAFu8])
+    assert !mutf8_validate([0xC1u8, 0x80u8])
+    assert !mutf8_validate([0xC2u8])
+    assert !mutf8_validate([0x80u8])
+    assert !mutf8_validate([0xE0u8, 0x9Fu8, 0xBFu8])
+    assert !mutf8_validate([0xE0u8, 0xA0u8])
+    assert !mutf8_validate([0xEDu8, 0xA0u8, 0x80u8])
+    assert !mutf8_validate([0xEDu8, 0xB0u8, 0x80u8])
+    assert !mutf8_validate([0xEDu8, 0xB0u8, 0x80u8, 0xEDu8, 0xA0u8, 0x80u8])
+    assert !mutf8_validate([0xEDu8, 0xA0u8, 0x80u8, 0xEDu8, 0xA0u8, 0x80u8])
+    assert !mutf8_validate([0xF0u8, 0x9Fu8, 0x94u8, 0xA5u8])
+    assert !mutf8_validate([0xFFu8])
+    assert mutf8_decode_to_utf8([0xEDu8, 0xA0u8, 0x80u8]) is .None
+    assert utf8_bytes_encode_to_mutf8([0xC0u8, 0x80u8]) is .None
+}
+
+test "mutf8 256-case seeded round-trip and rejection fuzz" {
+    let rng: SplitMix64 = SplitMix64.canonical()
+    let i: u64 = 0u64
+    while i < FUZZ_CASES {
+        let count: u64 = rng.next_range(24u64)
+        let u8buf: Vec<u8> = []
+        let j: u64 = 0u64
+        while j < count {
+            let bucket: u64 = rng.next_range(5u64)
+            let cp: u32 = if bucket == 0u64 {
+                0u32
+            } else if bucket == 1u64 {
+                1u32 + rng.next_range(0x7Fu64).to_u32()
+            } else if bucket == 2u64 {
+                0x80u32 + rng.next_range(0x780u64).to_u32()
+            } else if bucket == 3u64 {
+                let raw_cp: u32 = 0x800u32 + rng.next_range(0xF000u64).to_u32()
+                if raw_cp >= 0xD800u32 && raw_cp <= 0xDFFFu32 { 0xE000u32 } else { raw_cp }
+            } else {
+                0x10000u32 + rng.next_range(0x100000u64).to_u32()
+            }
+            push_utf8_scalar(mut u8buf, cp)
+            j += 1u64
+        }
+        let .Some(enc) = utf8_bytes_encode_to_mutf8(u8buf.view_of()) else { assert false; return }
+        assert mutf8_validate(enc.view_of())
+        let .Some(dec) = mutf8_decode_to_utf8(enc.view_of()) else { assert false; return }
+        assert bytes_eq(dec, u8buf.view_of())
+        // Encoded MUTF-8 must never contain raw 0x00.
+        let k: u64 = 0u64
+        while k < enc.len() {
+            assert enc[k] != 0u8
+            k += 1u64
+        }
+        // Arbitrary random bytes: if accepted, must decode to valid UTF-8 and re-encode identically.
+        let rlen: u64 = rng.next_range(20u64)
+        let rbytes: Vec<u8> = make_rand_bytes(mut rng, rlen)
+        if mutf8_validate(rbytes.view_of()) {
+            let .Some(rs) = mutf8_decode_to_utf8(rbytes.view_of()) else { assert false; return }
+            assert bytes_eq(utf8_encode_to_mutf8(rs).view_of(), rbytes.view_of())
+        } else {
+            assert mutf8_decode_to_utf8(rbytes.view_of()) is .None
+        }
+        i += 1u64
+    }
+    assert i == FUZZ_CASES
+}
+
+// ---------------------------------------------------------------------------
+// 3. text.blood
+// ---------------------------------------------------------------------------
+
+test "text ascii hex utf8 clamp and id_hash" {
+    assert ascii_lower_byte('A') == 'a' && ascii_lower_byte('Z') == 'z' && ascii_lower_byte('0') == '0'
+    assert ascii_upper_byte('a') == 'A' && ascii_upper_byte('z') == 'Z' && ascii_upper_byte(0xC3u8) == 0xC3u8
+    assert ascii_eq_ignore_case("MiNeCrAfT:CoAl", "minecraft:coal")
+    assert !ascii_eq_ignore_case("abc", "ab")
+    assert !ascii_eq_ignore_case("abc", "abd")
+    assert ascii_to_lower("HeLLo-123!") == "hello-123!"
+
+    assert hex_nibble('0') == .Some(0u8) && hex_nibble('9') == .Some(9u8)
+    assert hex_nibble('a') == .Some(10u8) && hex_nibble('F') == .Some(15u8)
+    assert hex_nibble('g') is .None && hex_nibble('/') is .None
+
+    assert parse_hex_u32("") is .None
+    assert parse_hex_u32("0") == .Some(0u32)
+    assert parse_hex_u32("DeAdBeEf") == .Some(0xDEADBEEFu32)
+    assert parse_hex_u32("00000000ff") == .Some(0xFFu32)
+    assert parse_hex_u32("100000000") is .None
+    assert parse_hex_u32("0xFF") is .None
+
+    assert parse_hex_u64("") is .None
+    assert parse_hex_u64("6D6172726F77") == .Some(CANONICAL_SEED)
+    assert parse_hex_u64("ffffffffffffffff") == .Some(std.u64.MAX)
+    assert parse_hex_u64("10000000000000000") is .None
+
+    assert parse_hex_color_rgba("#f2A") == .Some(0xFF22_AAFFu32)
+    assert parse_hex_color_rgba("#DC1F3A") == .Some(0xDC1F_3AFFu32)
+    assert parse_hex_color_rgba("#12345680") == .Some(0x1234_5680u32)
+    assert parse_hex_color_rgba("DC1F3A") is .None
+    assert parse_hex_color_rgba("#1234") is .None
+    assert parse_hex_color_rgba("#12345") is .None
+    assert parse_hex_color_rgba("#GGGGGG") is .None
+
+    let sample: [u8; 4] = [0x00u8, 0x0Au8, 0xBCu8, 0xFFu8]
+    assert encode_hex_bytes(sample) == "000abcff"
+    assert encode_hex_bytes_upper(sample) == "000ABCFF"
+    let .Some(dec_h) = decode_hex_bytes("000aBcFF") else { assert false; return }
+    assert bytes_eq(dec_h.view_of(), sample)
+    assert decode_hex_bytes("abc") is .None
+    assert decode_hex_bytes("zz") is .None
+
+    // utf8_clamp_boundary on multi-byte valid and invalid inputs.
+    // "a" (1) + U+00E9 (2: C3 A9) + U+1F525 (4: F0 9F 94 A5) = 7 bytes.
+    let mix: [u8; 7] = ['a', 0xC3u8, 0xA9u8, 0xF0u8, 0x9Fu8, 0x94u8, 0xA5u8]
+    assert utf8_clamp_boundary(mix, 0u64) == 0u64
+    assert utf8_clamp_boundary(mix, 1u64) == 1u64
+    assert utf8_clamp_boundary(mix, 2u64) == 1u64
+    assert utf8_clamp_boundary(mix, 3u64) == 3u64
+    assert utf8_clamp_boundary(mix, 4u64) == 3u64
+    assert utf8_clamp_boundary(mix, 5u64) == 3u64
+    assert utf8_clamp_boundary(mix, 6u64) == 3u64
+    assert utf8_clamp_boundary(mix, 7u64) == 7u64
+    assert utf8_clamp_boundary(mix, 99u64) == 7u64
+    assert utf8_clamp_boundary(['a', 0xC0u8, 0xAFu8], 3u64) == 1u64
+    assert utf8_clamp_boundary([0xEDu8, 0xA0u8, 0x80u8], 3u64) == 0u64
+
+    // FNV-1a empty and canonical XXH64 id_hash matching content.id_hash_full.
+    assert fnv1a_u64([]) == 0xCBF2_9CE4_8422_2325u64
+    assert fnv1a_u64_from(fnv1a_u64("ab"), "cd") == fnv1a_u64("abcd")
+    assert id_hash("minecraft", "coal") == id_hash_full("minecraft:coal")
+    assert id_hash("minecraft", "coal") == std.hash.xxh64("minecraft:coal", 0u64)
+    assert id_hash("", "") == id_hash_full(":")
+    // Long (> 512 byte) streaming id_hash matches full xxh64.
+    let long_path: Vec<u8> = Vec.filled<u8>(600u64, 'x')
+    let long_full: Vec<u8> = []
+    long_full.push('m')
+    long_full.push(':')
+    let li: u64 = 0u64
+    while li < 600u64 {
+        long_full.push('x')
+        li += 1u64
+    }
+    assert id_hash("m", long_path.view_of()) == id_hash_full(long_full.view_of())
+
+    // 256-case seeded fuzz on utf8_clamp_boundary and hex round-trip.
+    let rng: SplitMix64 = SplitMix64.canonical()
+    let fi: u64 = 0u64
+    while fi < FUZZ_CASES {
+        let len: u64 = rng.next_range(32u64)
+        let rb: Vec<u8> = make_rand_bytes(mut rng, len)
+        let lim: u64 = rng.next_range(len + 4u64)
+        let cut: u64 = utf8_clamp_boundary(rb.view_of(), lim)
+        assert cut <= len && cut <= lim
+        assert std.bytes.is_valid_utf8(rb.view_of()[0u64..cut])
+        let hex: str = encode_hex_bytes(rb.view_of())
+        let .Some(back) = decode_hex_bytes(hex) else { assert false; return }
+        assert bytes_eq(back.view_of(), rb.view_of())
+        fi += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. json.blood
+// ---------------------------------------------------------------------------
+
+test "json writer escaping floats raw_val and zero-corruption" {
+    assert json_skip_ws("  \t\r\nabc", 0u64) == 5u64
+    assert json_skip_ws("abc", 99u64) == 3u64
+    assert json_skip_ws("abc", std.u64.MAX) == 3u64
+
+    let w: JsonWriter = JsonWriter.with_capacity(128u64)
+    w.begin_obj()
+    w.key("msg")
+    w.str_val("a\"b\\c\n\r\t")
+    w.key("neg")
+    w.i64_val(std.i64.MIN)
+    w.key("big")
+    w.u64_val(std.u64.MAX)
+    w.key("ok")
+    w.bool_val(true)
+    w.key("no")
+    w.bool_val(false)
+    w.key("nil")
+    w.null_val()
+    w.key("nan")
+    w.f64_val(std.f64.NAN)
+    w.key("inf")
+    w.f64_val(std.f64.INFINITY)
+    w.key("ninf")
+    w.f64_val(std.f64.NEG_INFINITY)
+    w.key("pi")
+    w.f64_val(1.5f64)
+    w.key("raw")
+    assert !w.raw_val("not json")
+    assert !w.raw_val("1 2")
+    assert !w.raw_val("   ")
+    assert w.raw_val(" [1, 2, 3] ")
+    w.key("arr")
+    w.begin_arr()
+    w.i64_val(1i64)
+    w.str_val("two")
+    w.end_arr()
+    w.end_obj()
+    let out: str = w.finish()
+    assert out == "{\"msg\":\"a\\\"b\\\\c\\n\\r\\t\",\"neg\":-9223372036854775808,\"big\":18446744073709551615,\"ok\":true,\"no\":false,\"nil\":null,\"nan\":null,\"inf\":null,\"ninf\":null,\"pi\":1.5,\"raw\":[1, 2, 3],\"arr\":[1,\"two\"]}"
+    let parsed_ok: bool = try {
+        let _ = std.json.Value.parse(out)?
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    assert parsed_ok
+
+    // Control char \u00XX escaping and invalid UTF-8 replacement in json_escape_into.
+    let eb: std.bytes.Bytes = std.bytes.Bytes.new()
+    json_escape_into(mut eb, [0x00u8, 0x08u8, 0x0Cu8, 0x1Fu8, 0xFFu8])
+    let es: str = eb.to_str()?
+    assert es == "\\u0000\\b\\f\\u001f\\ufffd"
+
+    // Unclosed containers and dangling key are cleanly closed by finish.
+    let u: JsonWriter = JsonWriter.new()
+    u.begin_obj()
+    u.key("a")
+    u.begin_arr()
+    u.begin_obj()
+    u.key("dangling")
+    assert u.finish() == "{\"a\":[{\"dangling\":null}]}"
+
+    // Empty writer finishes to "null", mismatched ends ignored.
+    let e: JsonWriter = JsonWriter.new()
+    e.end_obj()
+    e.end_arr()
+    e.key("orphan")
+    assert e.finish() == "null"
+}
+
+test "json 256-case seeded arbitrary-bytes fuzz" {
+    let rng: SplitMix64 = SplitMix64.canonical()
+    let i: u64 = 0u64
+    while i < FUZZ_CASES {
+        let rlen: u64 = rng.next_range(24u64)
+        let rb: Vec<u8> = make_rand_bytes(mut rng, rlen)
+        let eb: std.bytes.Bytes = std.bytes.Bytes.new()
+        eb.push_byte('"')
+        json_escape_into(mut eb, rb.view_of())
+        eb.push_byte('"')
+        let raw_json: [u8] = eb.view_of()
+        assert std.bytes.is_valid_utf8(raw_json)
+        let ok: bool = try {
+            let _ = std.json.Value.parse_bytes(raw_json)?
+            true
+        } catch {
+            std.json.Bad { .. } => false,
+        }
+        assert ok
+        i += 1u64
+    }
+    assert i == FUZZ_CASES
+}
+
+// ---------------------------------------------------------------------------
+// 5. path.blood
+// ---------------------------------------------------------------------------
+
+test "path confinement reserved names and helpers" {
+    assert is_windows_reserved_name("CON")
+    assert is_windows_reserved_name("con.txt")
+    assert is_windows_reserved_name("PrN.a.b")
+    assert is_windows_reserved_name("aux")
+    assert is_windows_reserved_name("NUL.")
+    assert is_windows_reserved_name("CON   .txt")
+    assert is_windows_reserved_name("COM1")
+    assert is_windows_reserved_name("com9.log")
+    assert is_windows_reserved_name("LPT1")
+    assert is_windows_reserved_name("lpt9.dat")
+    assert !is_windows_reserved_name("COM0")
+    assert !is_windows_reserved_name("COM10")
+    assert !is_windows_reserved_name("LPT0")
+    assert !is_windows_reserved_name("console")
+    assert !is_windows_reserved_name("config.json")
+    assert !is_windows_reserved_name("")
+
+    assert is_safe_rel_path("assets/marrow/textures/item/ingot.png")
+    assert is_safe_rel_path("assets/marrow/")
+    assert is_safe_rel_path(".mcmeta")
+    assert is_safe_rel_path("a/b..c/d")
+    assert !is_safe_rel_path("")
+    assert !is_safe_rel_path("/")
+    assert !is_safe_rel_path("\\a")
+    assert !is_safe_rel_path("/etc/passwd")
+    assert !is_safe_rel_path("a\\b")
+    assert !is_safe_rel_path("a//b")
+    assert !is_safe_rel_path("a/b//")
+    assert !is_safe_rel_path(".")
+    assert !is_safe_rel_path("..")
+    assert !is_safe_rel_path("a/../b")
+    assert !is_safe_rel_path("a/./b")
+    assert !is_safe_rel_path("C:/foo")
+    assert !is_safe_rel_path("file.txt:ads")
+    assert !is_safe_rel_path("a/CON.txt")
+    assert !is_safe_rel_path("a/nul/b")
+    assert !is_safe_rel_path(['a', 0u8, 'b'])
+    assert !is_safe_rel_path(['a', 0x1Fu8, 'b'])
+    assert !is_safe_rel_path(['a', 0x7Fu8, 'b'])
+    assert !is_safe_rel_path([0xFFu8])
+
+    assert has_url_scheme("http://example.com")
+    assert has_url_scheme("HTTPS://example.com")
+    assert has_url_scheme("file:///etc/passwd")
+    assert has_url_scheme("data:text/plain,hi")
+    assert has_url_scheme("my+scheme-1.0:foo")
+    assert !has_url_scheme("C:\\Windows\\System32")
+    assert !has_url_scheme("C:/foo")
+    assert !has_url_scheme("1http://x")
+    assert !has_url_scheme("foo/bar:baz")
+    assert !has_url_scheme(":foo")
+    assert !has_url_scheme("")
+
+    assert has_ext_ci("dir/ICON.PNG", "png")
+    assert has_ext_ci("dir\\ICON.PNG", ".PNG")
+    assert has_ext_ci("a.tar.gz", "gz")
+    assert !has_ext_ci("dir.png/file", "png")
+    assert !has_ext_ci(".png", "png")
+    assert !has_ext_ci("file.png", "")
+    assert !has_ext_ci("file.png", ".")
+    assert !has_ext_ci("filepng", "png")
+
+    assert is_confined_subpath("/tmp/app", "/tmp/app")
+    assert is_confined_subpath("/tmp/app/", "/tmp/app")
+    assert is_confined_subpath("/tmp/app", "/tmp/app/sub/x.txt")
+    assert is_confined_subpath("C:\\Users\\app", "c:/Users/app/sub\\x.txt")
+    assert is_confined_subpath("/", "/etc/hosts")
+    assert is_confined_subpath("C:/", "C:/foo/bar")
+    assert !is_confined_subpath("/tmp/app", "/tmp/app2/x.txt")
+    assert !is_confined_subpath("/tmp/app", "/tmp/app/../other")
+    assert !is_confined_subpath("/tmp/app", "/tmp/app/CON.txt")
+    assert !is_confined_subpath("C:/app", "D:/app/x")
+    assert !is_confined_subpath("C:app", "C:app/x")
+    assert !is_confined_subpath("\\\\server\\share", "\\\\server\\share\\x")
+    assert !is_confined_subpath("/tmp/app", "//server/tmp/app")
+    assert !is_confined_subpath("", "a")
+    assert !is_confined_subpath("/tmp/app", "/tmp/app/a:stream")
+
+    assert normalize_rel_slashes("a\\b\\\\c///d") == "a/b/c/d"
+    assert normalize_rel_slashes("\\\\server\\share") == "/server/share"
+    assert !is_safe_rel_path(normalize_rel_slashes("\\\\server\\share"))
+    assert !is_safe_rel_path(normalize_rel_slashes("a\\..\\b"))
+
+    assert join_rel_path("", "a/b.txt") == .Some("a/b.txt")
+    assert join_rel_path("assets", "marrow/a.png") == .Some("assets/marrow/a.png")
+    assert join_rel_path("assets/", "marrow/a.png") == .Some("assets/marrow/a.png")
+    assert join_rel_path("assets", "../evil") is .None
+    assert join_rel_path("../bad", "ok") is .None
+    assert join_rel_path("assets", "COM3.txt") is .None
+}
+
+// ---------------------------------------------------------------------------
+// 6. math.blood
+// ---------------------------------------------------------------------------
+
+test "math checked saturating floor_div and rects" {
+    assert checked_add_i64(std.i64.MAX, 1i64) is .None
+    assert checked_add_i64(std.i64.MIN, -1i64) is .None
+    assert checked_sub_i64(std.i64.MIN, 1i64) is .None
+    assert checked_sub_i64(std.i64.MAX, -1i64) is .None
+    assert checked_mul_i64(std.i64.MIN, -1i64) is .None
+    assert checked_mul_i64(-1i64, std.i64.MIN) is .None
+    assert checked_mul_i64(std.i64.MAX, 2i64) is .None
+    assert checked_mul_i64(std.i64.MIN, 2i64) is .None
+    assert checked_mul_i64(0i64, std.i64.MIN) == .Some(0i64)
+    assert checked_div_i64(10i64, 0i64) is .None
+    assert checked_div_i64(std.i64.MIN, -1i64) is .None
+    assert checked_div_i64(-9i64, 2i64) == .Some(-4i64)
+
+    assert sat_add_i64(std.i64.MAX, 10i64) == std.i64.MAX
+    assert sat_add_i64(std.i64.MIN, -10i64) == std.i64.MIN
+    assert sat_sub_i64(std.i64.MIN, 10i64) == std.i64.MIN
+    assert sat_sub_i64(std.i64.MAX, -10i64) == std.i64.MAX
+    assert sat_mul_i64(std.i64.MIN, -1i64) == std.i64.MAX
+    assert sat_mul_i64(std.i64.MAX, -2i64) == std.i64.MIN
+
+    assert checked_add_u64(std.u64.MAX, 1u64) is .None
+    assert checked_sub_u64(0u64, 1u64) is .None
+    assert checked_mul_u64(std.u64.MAX, 2u64) is .None
+    assert sat_add_u64(std.u64.MAX, 99u64) == std.u64.MAX
+    assert sat_sub_u64(5u64, 99u64) == 0u64
+    assert sat_mul_u64(std.u64.MAX, 2u64) == std.u64.MAX
+    assert sat_mul_u64(0u64, std.u64.MAX) == 0u64
+
+    assert checked_add_i32(std.i32.MAX, 1i32) is .None
+    assert checked_sub_i32(std.i32.MIN, 1i32) is .None
+    assert checked_mul_i32(100000i32, 100000i32) is .None
+    assert sat_add_i32(std.i32.MAX, 1i32) == std.i32.MAX
+    assert sat_sub_i32(std.i32.MIN, 1i32) == std.i32.MIN
+    assert sat_mul_i32(100000i32, -100000i32) == std.i32.MIN
+
+    assert floor_div_i32(0i32, 16i32) == 0i32 && floor_mod_i32(0i32, 16i32) == 0i32
+    assert floor_div_i32(-1i32, 16i32) == -1i32 && floor_mod_i32(-1i32, 16i32) == 15i32
+    assert floor_div_i32(-16i32, 16i32) == -1i32 && floor_mod_i32(-16i32, 16i32) == 0i32
+    assert floor_div_i32(1i32, -16i32) == -1i32 && floor_mod_i32(1i32, -16i32) == -15i32
+    assert floor_div_i32(-1i32, -16i32) == 0i32 && floor_mod_i32(-1i32, -16i32) == -1i32
+    assert floor_div_i32(5i32, 0i32) == 0i32 && floor_mod_i32(5i32, 0i32) == 0i32
+    assert floor_div_i32(std.i32.MIN, -1i32) == std.i32.MAX
+
+    // Rect operations.
+    let r1: Rect = Rect.new(10.0f32, 20.0f32, 100.0f32, 50.0f32)
+    let r2: Rect = Rect.new(50.0f32, 30.0f32, 80.0f32, 60.0f32)
+    assert !r1.is_empty() && Rect.zero().is_empty()
+    assert Rect.new(0.0f32, 0.0f32, std.f32.NAN, 5.0f32).is_empty()
+    assert r1.contains(10.0f32, 20.0f32) && !r1.contains(110.0f32, 20.0f32)
+    assert r1.intersect(r2) == Rect.new(50.0f32, 30.0f32, 60.0f32, 40.0f32)
+    assert r1.union(r2) == Rect.new(10.0f32, 20.0f32, 120.0f32, 70.0f32)
+    assert r1.inset(5.0f32, 10.0f32) == Rect.new(15.0f32, 30.0f32, 90.0f32, 30.0f32)
+    assert Rect.new(1.4f32, 2.6f32, 3.2f32, 4.1f32).snap() == Rect.new(1.0f32, 3.0f32, 4.0f32, 4.0f32)
+    assert Rect.new(0.0f32, 0.0f32, 20.0f32, 10.0f32).center_in(r1) == Rect.new(50.0f32, 40.0f32, 20.0f32, 10.0f32)
+
+    // IRect operations including i32 overflow guard.
+    let ir1: IRect = IRect.new(10i32, 20i32, 100i32, 50i32)
+    let ir2: IRect = IRect.new(50i32, 30i32, 80i32, 60i32)
+    assert ir1.contains(10i32, 20i32) && !ir1.contains(110i32, 20i32)
+    assert ir1.intersect(ir2) == IRect.new(50i32, 30i32, 60i32, 40i32)
+    assert ir1.union(ir2) == IRect.new(10i32, 20i32, 120i32, 70i32)
+    assert ir1.inset(5i32, 10i32) == IRect.new(15i32, 30i32, 90i32, 30i32)
+    assert IRect.new(0i32, 0i32, -5i32, 3i32).snap() == IRect.new(0i32, 0i32, 0i32, 3i32)
+    assert IRect.new(0i32, 0i32, 20i32, 10i32).center_in(ir1) == IRect.new(50i32, 40i32, 20i32, 10i32)
+    let huge: IRect = IRect.new(std.i32.MAX - 5i32, 0i32, 100i32, 10i32)
+    assert huge.contains(std.i32.MAX, 5i32) && huge.right() == std.i32.MAX
+}
+
+test "math U128 and floor_div 256-case seeded property fuzz" {
+    assert U128.new(std.u64.MAX, std.u64.MAX).add(U128.from_u64(1u64)) is .None
+    assert U128.zero().sub(U128.from_u64(1u64)) is .None
+    assert U128.new(0u64, std.u64.MAX).add(U128.from_u64(1u64)) == .Some(U128.new(1u64, 0u64))
+    assert U128.new(1u64, 0u64).sub(U128.from_u64(1u64)) == .Some(U128.new(0u64, std.u64.MAX))
+    assert U128.div_rem_u64(U128.from_u64(10u64), 0u64) is .None
+    // Overflow-safe basis points: 50% of u64::MAX.
+    assert U128.mul_div_u64(std.u64.MAX, 5000u64, BASIS_POINTS_SCALE) == .Some(std.u64.MAX / 2u64)
+    assert U128.mul_div_u64(std.u64.MAX, 10000u64, BASIS_POINTS_SCALE) == .Some(std.u64.MAX)
+    assert U128.mul_div_u64(std.u64.MAX, 2u64, 1u64) is .None
+    assert U128.mul_div_u64(10u64, 20u64, 0u64) is .None
+
+    let rng: SplitMix64 = SplitMix64.canonical()
+    let i: u64 = 0u64
+    while i < FUZZ_CASES {
+        let a: U128 = U128.new(rng.next_u64(), rng.next_u64())
+        let b: U128 = U128.new(rng.next_u64(), rng.next_u64())
+        if a.add(b) is .Some(s) {
+            assert s.sub(b) == .Some(a)
+        }
+        let d_raw: u64 = rng.next_u64()
+        let d: u64 = if d_raw == 0u64 { 1u64 } else { d_raw }
+        let .Some((q, r)) = U128.div_rem_u64(a, d) else { assert false; return }
+        assert r < d
+        let p0: U128 = U128.mul_u64(q.lo, d)
+        let p1: U128 = U128.mul_u64(q.hi, d)
+        assert p1.hi == 0u64
+        let .Some(mid) = checked_add_u64(p0.hi, p1.lo) else { assert false; return }
+        assert U128.new(mid, p0.lo).add(U128.from_u64(r)) == .Some(a)
+
+        let ai: i32 = rng.next_u32().to_i32()
+        let bi_raw: i32 = rng.next_u32().to_i32()
+        let bi: i32 = if bi_raw == 0i32 || (ai == std.i32.MIN && bi_raw == -1i32) { 16i32 } else { bi_raw }
+        let fq: i64 = floor_div_i32(ai, bi).to_i64()
+        let fr: i64 = floor_mod_i32(ai, bi).to_i64()
+        assert fq * bi.to_i64() + fr == ai.to_i64()
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. rng.blood
+// ---------------------------------------------------------------------------
+
+test "rng SplitMix64 and xorshift64_star determinism and bounds" {
+    let r1: SplitMix64 = SplitMix64.canonical()
+    let r2: SplitMix64 = SplitMix64.new(CANONICAL_SEED)
+    assert r1.next_range(0u64) == 0u64
+    assert r1.next_range(1u64) == 0u64
+    let r3: SplitMix64 = SplitMix64.new(0u64)
+    assert r3.next_u64() == 0xE220_A839_7B1D_CDAFu64
+    assert r3.next_u64() == 0x6E78_9E6A_A1B9_65F4u64
+    let i: u64 = 0u64
+    let seen_t: bool = false
+    let seen_f: bool = false
+    while i < FUZZ_CASES {
+        assert r1.next_u64() == r2.next_u64()
+        let rv: u64 = r3.next_range(17u64)
+        assert rv < 17u64
+        let fv: f32 = r3.next_f32()
+        assert fv >= 0.0f32 && fv < 1.0f32
+        let dv: f64 = r3.next_f64()
+        assert dv >= 0.0f64 && dv < 1.0f64
+        if r3.next_bool() {
+            seen_t = true
+        } else {
+            seen_f = true
+        }
+        i += 1u64
+    }
+    assert seen_t && seen_f
+
+    let xs0: u64 = 0u64
+    let out0: u64 = xorshift64_star(mut xs0)
+    assert xs0 != 0u64 && out0 != 0u64
+    let xs1: u64 = 1u64
+    let xs2: u64 = 1u64
+    let xv1: u64 = xorshift64_star(mut xs1)
+    assert xv1 == 0x47E4_CE4B_896C_DD1Du64 && xs1 == 0x200_0001u64
+    assert xv1 == xorshift64_star(mut xs2) && xs1 == xs2
+}
+
+// ---------------------------------------------------------------------------
+// 8. sort.blood
+// ---------------------------------------------------------------------------
+
+test "sort heapsort and binary search 256-case seeded fuzz" {
+    let empty_u64: [u64; 0] = []
+    sort_u64(mut empty_u64)
+    assert lower_bound_u64(empty_u64, 5u64) == 0u64
+    assert bsearch_u64(empty_u64, 5u64) is .None
+
+    let dups: [u64; 5] = [10u64, 20u64, 20u64, 20u64, 30u64]
+    assert lower_bound_u64(dups, 20u64) == 1u64
+    assert bsearch_u64(dups, 20u64) == .Some(1u64)
+    assert bsearch_u64(dups, 25u64) is .None
+
+    let rng: SplitMix64 = SplitMix64.canonical()
+    let c: u64 = 0u64
+    while c < FUZZ_CASES {
+        let n: u64 = rng.next_range(40u64)
+        let vu32: Vec<u32> = Vec.with_capacity<u32>(n)
+        let vu64: Vec<u64> = Vec.with_capacity<u64>(n)
+        let vi64: Vec<i64> = Vec.with_capacity<i64>(n)
+        let vki: Vec<KeyIdx> = Vec.with_capacity<KeyIdx>(n)
+        let xor64: u64 = 0u64
+        let xor32: u32 = 0u32
+        let xori: i64 = 0i64
+        let j: u64 = 0u64
+        while j < n {
+            let x32: u32 = rng.next_u32()
+            let x64: u64 = if (j & 3u64) == 0u64 { rng.next_range(5u64) } else { rng.next_u64() }
+            let xi: i64 = rng.next_u64().to_i64()
+            vu32.push(x32)
+            vu64.push(x64)
+            vi64.push(xi)
+            vki.push(KeyIdx.new(x64, (n - 1u64 - j).to_u32()))
+            xor32 = xor32 ^ x32
+            xor64 = xor64 ^ x64
+            xori = xori ^ xi
+            j += 1u64
+        }
+        sort_u32(mut vu32.view_of_mut())
+        sort_u64(mut vu64.view_of_mut())
+        sort_i64(mut vi64.view_of_mut())
+        sort_key_idx(mut vki.view_of_mut())
+        let k: u64 = 0u64
+        let cx32: u32 = 0u32
+        let cx64: u64 = 0u64
+        let cxi: i64 = 0i64
+        while k < n {
+            cx32 = cx32 ^ vu32[k]
+            cx64 = cx64 ^ vu64[k]
+            cxi = cxi ^ vi64[k]
+            if k > 0u64 {
+                assert vu32[k - 1u64] <= vu32[k]
+                assert vu64[k - 1u64] <= vu64[k]
+                assert vi64[k - 1u64] <= vi64[k]
+                assert vki[k - 1u64].key < vki[k].key
+                    || (vki[k - 1u64].key == vki[k].key && vki[k - 1u64].idx <= vki[k].idx)
+            }
+            let .Some(p32) = bsearch_u32(vu32.view_of(), vu32[k]) else { assert false; return }
+            assert vu32[p32] == vu32[k]
+            let .Some(p64) = bsearch_u64(vu64.view_of(), vu64[k]) else { assert false; return }
+            assert vu64[p64] == vu64[k]
+            let .Some(pi) = bsearch_i64(vi64.view_of(), vi64[k]) else { assert false; return }
+            assert vi64[pi] == vi64[k]
+            let .Some(ki_idx) = bsearch_key_idx(vki.view_of(), vki[k].key) else { assert false; return }
+            let lb: u64 = lower_bound_key_idx(vki.view_of(), vki[k].key)
+            assert vki[lb].idx == ki_idx
+            k += 1u64
+        }
+        assert cx32 == xor32 && cx64 == xor64 && cxi == xori
+        c += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. voxel.blood
+// ---------------------------------------------------------------------------
+
+test "voxel Face6 BlockPos ChunkPos SectionPos ToolMask McRuleset" {
+    assert (FACE_BIT_DOWN | FACE_BIT_UP | FACE_BIT_NORTH | FACE_BIT_SOUTH | FACE_BIT_WEST | FACE_BIT_EAST) == FACE_ALL_MASK
+    let d: u8 = 0u8
+    while d < FACE_COUNT {
+        let .Some(f) = Face6.from_u8(d) else { assert false; return }
+        assert f.to_u8() == d
+        assert f.bit() == (1u8 << d)
+        assert f.opposite().opposite() == f
+        let o: Face6 = f.opposite()
+        assert f.dx() + o.dx() == 0i32 && f.dy() + o.dy() == 0i32 && f.dz() + o.dz() == 0i32
+        d += 1u8
+    }
+    assert Face6.from_u8(6u8) is .None
+
+    // Exact Minecraft 1.14+ BlockPos.asLong bit placement.
+    assert BlockPos.new(0i32, 0i32, 0i32).pack_u64() == 0u64
+    assert BlockPos.new(-1i32, -1i32, -1i32).pack_u64() == std.u64.MAX
+    let p_min: BlockPos = BlockPos.new(BLOCK_POS_XZ_MIN, BLOCK_POS_Y_MIN, BLOCK_POS_XZ_MIN)
+    let p_max: BlockPos = BlockPos.new(BLOCK_POS_XZ_MAX, BLOCK_POS_Y_MAX, BLOCK_POS_XZ_MAX)
+    assert BlockPos.unpack_u64(p_min.pack_u64()) == p_min
+    assert BlockPos.unpack_u64(p_max.pack_u64()) == p_max
+    let neg_p: BlockPos = BlockPos.new(-1i32, -17i32, 32i32)
+    assert neg_p.chunk_pos() == ChunkPos.new(-1i32, 2i32)
+    assert neg_p.section_y() == -2i32
+    assert neg_p.section_pos() == SectionPos.new(-1i32, -2i32, 2i32)
+    assert neg_p.section_pos().origin() == BlockPos.new(-16i32, -32i32, 32i32)
+    assert neg_p.local_xyz() == (15u8, 15u8, 0u8)
+    assert neg_p.offset(Face6.East) == BlockPos.new(0i32, -17i32, 32i32)
+    assert neg_p.offset(Face6.Down) == BlockPos.new(-1i32, -18i32, 32i32)
+
+    let cp: ChunkPos = ChunkPos.new(-12345i32, 67890i32)
+    assert ChunkPos.unpack_u64(cp.pack_u64()) == cp
+
+    // 256-case seeded BlockPos packing round-trip.
+    let rng: SplitMix64 = SplitMix64.canonical()
+    let i: u64 = 0u64
+    while i < FUZZ_CASES {
+        let bx: i32 = (rng.next_range(67108864u64).to_i64() - 33554432i64).to_i32()
+        let by: i32 = (rng.next_range(4096u64).to_i64() - 2048i64).to_i32()
+        let bz: i32 = (rng.next_range(67108864u64).to_i64() - 33554432i64).to_i32()
+        let bp: BlockPos = BlockPos.new(bx, by, bz)
+        assert BlockPos.unpack_u64(bp.pack_u64()) == bp
+        let (lx, ly, lz) = bp.local_xyz()
+        assert lx < 16u8 && ly < 16u8 && lz < 16u8
+        assert bp.section_pos().origin().x + lx.to_i32() == bx
+        assert bp.section_pos().origin().y + ly.to_i32() == by
+        assert bp.section_pos().origin().z + lz.to_i32() == bz
+        i += 1u64
+    }
+
+    // ToolMask exact MCNT bit order.
+    assert TOOL_PICKAXE == 1u16 && TOOL_AXE == 2u16 && TOOL_SHOVEL == 4u16
+    assert TOOL_HOE == 8u16 && TOOL_SHEARS == 16u16 && TOOL_SWORD == 32u16
+    let tm: ToolMask = ToolMask.empty().with(TOOL_PICKAXE).with(TOOL_AXE)
+    assert !tm.is_empty() && tm.has(TOOL_PICKAXE) && tm.intersects(TOOL_AXE | TOOL_SWORD)
+    assert !tm.has(TOOL_PICKAXE | TOOL_SWORD)
+    assert tm.without(TOOL_PICKAXE).bits == TOOL_AXE
+
+    // McRuleset metadata.
+    assert McRuleset.from_code(10710u32) == .Some(McRuleset.Mc1_7_10)
+    assert McRuleset.from_code(12101u32) == .Some(McRuleset.Mc1_21_1)
+    assert McRuleset.from_code(260102u32) == .Some(McRuleset.Mc26_1_2)
+    assert McRuleset.from_code(99999u32) is .None
+    assert McRuleset.Mc1_7_10.to_code() == 10710u32 && McRuleset.Mc1_7_10.pack_format() == 1u32
+    assert McRuleset.Mc1_21_1.to_code() == 12101u32 && McRuleset.Mc1_21_1.pack_format() == 34u32
+    assert McRuleset.Mc26_1_2.to_code() == 260102u32 && McRuleset.Mc26_1_2.pack_format() == 84u32
+    assert McRuleset.Mc1_7_10.item_texture_dir() == "textures/items"
+    assert McRuleset.Mc1_7_10.block_texture_dir() == "textures/blocks"
+    assert McRuleset.Mc1_21_1.item_texture_dir() == "textures/item"
+    assert McRuleset.Mc1_21_1.block_texture_dir() == "textures/block"
+    assert McRuleset.Mc26_1_2.item_texture_dir() == "textures/item"
+    assert McRuleset.Mc26_1_2.block_texture_dir() == "textures/block"
+}
+
+// ---------------------------------------------------------------------------
+// 10. @budget(max_heap_allocs: 0) zero-allocation hot-path probes
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn probe_bytes_zero_alloc(mut buf: [u8]) -> u64 {
+    let acc: u64 = 0u64
+    if write_u64_le(mut buf, 0u64, 0x1122_3344_5566_7788u64) {
+        if read_u64_le(buf, 0u64) is .Some(v) { acc = acc ^ v }
+    }
+    if write_u32_be(mut buf, 8u64, 0xCAFE_BABEu32) {
+        if read_u32_be(buf, 8u64) is .Some(v) { acc = acc ^ v.to_u64() }
+    }
+    if write_f64_be(mut buf, 16u64, 2.5f64) {
+        if read_f64_be(buf, 16u64) is .Some(v) { acc = acc ^ v.to_bits() }
+    }
+    if write_varint(mut buf, 24u64, -12345i32) is .Some(_) {
+        if read_varint(buf, 24u64) is .Some((v, _)) { acc = acc ^ v.to_i64().to_u64() }
+    }
+    if write_varlong(mut buf, 32u64, -9999999i64) is .Some(_) {
+        if read_varlong(buf, 32u64) is .Some((v, _)) { acc = acc ^ v.to_u64() }
+    }
+    let r: ByteReader = ByteReader.new(buf)
+    if r.read_u64_le() is .Some(v) { acc = acc ^ v }
+    if r.read_u32_be() is .Some(v) { acc = acc ^ v.to_u64() }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+priv fn probe_mutf8_text_path_zero_alloc(
+    mutf8_in: [u8],
+    mut scratch: [u8],
+    ns: [u8],
+    path: [u8],
+    root: [u8],
+    cand: [u8],
+    ws: [u8],
+) -> u64 {
+    let acc: u64 = 0u64
+    if mutf8_validate(mutf8_in) { acc += 1u64 }
+    if mutf8_decode_into(mutf8_in, mut scratch) is .Some(n) { acc += n }
+    if ascii_eq_ignore_case(ns, "MINECRAFT") { acc += 1u64 }
+    if parse_hex_color_rgba("#DC1F3A") is .Some(c) { acc = acc ^ c.to_u64() }
+    if parse_hex_u64("DEADBEEF") is .Some(v) { acc = acc ^ v }
+    acc += utf8_clamp_boundary(mutf8_in, 4u64)
+    acc = acc ^ id_hash(ns, path)
+    acc = acc ^ fnv1a_u64(path)
+    acc += json_skip_ws(ws, 0u64)
+    if is_safe_rel_path(path) { acc += 1u64 }
+    if is_windows_reserved_name("CON.txt") { acc += 1u64 }
+    if !has_url_scheme(path) { acc += 1u64 }
+    if has_ext_ci("icon.PNG", ".png") { acc += 1u64 }
+    if is_confined_subpath(root, cand) { acc += 1u64 }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+priv fn probe_math_rng_sort_voxel_zero_alloc(mut xs: [u64], mut pairs: [KeyIdx]) -> u64 {
+    let rng: SplitMix64 = SplitMix64.canonical()
+    let acc: u64 = rng.next_u64()
+    let s: u64 = acc
+    acc = acc ^ xorshift64_star(mut s)
+    if U128.mul_div_u64(acc, 2500u64, BASIS_POINTS_SCALE) is .Some(q) { acc = acc ^ q }
+    let r: Rect = Rect.new(1.5f32, 2.5f32, 10.0f32, 20.0f32).inset(1.0f32, 1.0f32).snap()
+    if r.contains(3.0f32, 4.0f32) { acc += 1u64 }
+    sort_u64(mut xs)
+    if bsearch_u64(xs, 42u64) is .Some(idx) { acc += idx }
+    sort_key_idx(mut pairs)
+    if bsearch_key_idx(pairs, 42u64) is .Some(idx) { acc += idx.to_u64() }
+    let bp: BlockPos = BlockPos.new(-10i32, 64i32, 20i32).offset(Face6.North)
+    let packed: u64 = bp.pack_u64()
+    let up: BlockPos = BlockPos.unpack_u64(packed)
+    acc ^ up.chunk_pos().pack_u64()
+}
+
+test "zero-allocation hot-path budget probes" {
+    let buf: [u8; 64] = [0u8; 64]
+    let b_acc: u64 = probe_bytes_zero_alloc(mut buf)
+    assert b_acc != 0u64 && buf[0u64] == 0x88u8 && buf[8u64] == 0xCAu8
+    let m_in: [u8; 8] = ['h', 0xC0u8, 0x80u8, 'i', 0xC3u8, 0xA9u8, '!', 'z']
+    let scratch: [u8; 16] = [0u8; 16]
+    let t_acc: u64 = probe_mutf8_text_path_zero_alloc(
+        m_in, mut scratch, "minecraft", "textures/item/coal.png",
+        "/tmp/app", "/tmp/app/sub/x.png", "  \t{}",
+    )
+    assert t_acc != 0u64 && scratch[0u64] == 'h' && scratch[1u64] == 0u8 && scratch[2u64] == 'i'
+    let xs: [u64; 6] = [99u64, 42u64, 1u64, 77u64, 42u64, 3u64]
+    let pairs: [KeyIdx; 3] = [KeyIdx.new(99u64, 0u32), KeyIdx.new(42u64, 1u32), KeyIdx.new(7u64, 2u32)]
+    let m_acc: u64 = probe_math_rng_sort_voxel_zero_alloc(mut xs, mut pairs)
+    assert m_acc != 0u64 && xs[0u64] == 1u64 && xs[5u64] == 99u64 && pairs[0u64].key == 7u64
+}

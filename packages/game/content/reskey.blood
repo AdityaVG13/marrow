@@ -1,0 +1,321 @@
+namespace content
+
+// Single canonical cross-mod resource identity contract (`PM-11`).
+//
+// Replaces ad-hoc 28-bit ID folding and per-mod sequential IDs across `host`,
+// `jei`, `laserio`, `mekanism`, `enderio`, and `refinedstorage` with one
+// `(kind, id_hash)` pair where `id_hash = xxh64("namespace:path", 0)` and bare
+// paths normalize to `"minecraft:<path>"`.
+//
+// Pure `caps: []`. Private items use the `rk_` / `RK_` prefix to avoid
+// collisions across `namespace content`.
+
+/// Canonical resource kind tag `0`: inventory or world item (`ItemDef`).
+pub const RES_KIND_ITEM: u8 = 0u8
+
+/// Canonical resource kind tag `1`: placed voxel block (`BlockDef`).
+pub const RES_KIND_BLOCK: u8 = 1u8
+
+/// Canonical resource kind tag `2`: liquid or gaseous fluid (`FluidDef`).
+pub const RES_KIND_FLUID: u8 = 2u8
+
+/// Canonical resource kind tag `3`: chemical (gas, infuse, pigment, slurry; `ChemicalDef`).
+pub const RES_KIND_CHEMICAL: u8 = 3u8
+
+/// Canonical resource kind tag `4`: abstract energy resource.
+pub const RES_KIND_ENERGY: u8 = 4u8
+
+/// Canonical resource kind tag `5`: entity type (`EntityDef`).
+pub const RES_KIND_ENTITY: u8 = 5u8
+
+/// Canonical resource kind tag `6`: biome type (`BiomeDef`).
+pub const RES_KIND_BIOME: u8 = 6u8
+
+/// Total number of defined `RES_KIND_*` discriminants (`0..=6`).
+pub const RES_KIND_COUNT: u8 = 7u8
+
+/// Default namespace applied when a resource identifier omits `"namespace:"`.
+pub const CANONICAL_DEFAULT_NS: str = "minecraft"
+
+priv const RK_DEFAULT_NS_LEN: u64 = 9u64
+priv const RK_STACK_BUF_LEN: u64 = 512u64
+priv const RK_RES_KIND_SHIFT: u64 = 60u64
+priv const RK_RES_ID_SHIFT: u64 = 32u64
+priv const RK_RES_ID_MASK: u64 = 0x0FFF_FFFFu64
+priv const RK_RES_BASE_MASK: u64 = 0xFFFF_FFFF_0000_0000u64
+
+// Raw `resource.ResourceKind` discriminant values from `packages/game/resource/lib.blood`.
+priv const RK_LEGACY_ITEM: u8 = 0u8
+priv const RK_LEGACY_FLUID: u8 = 1u8
+priv const RK_LEGACY_CHEMICAL: u8 = 2u8
+priv const RK_LEGACY_ENERGY: u8 = 3u8
+
+/// Single canonical cross-mod resource identity.
+///
+/// `kind` is one of `RES_KIND_ITEM..=RES_KIND_BIOME` (`0..=6`).
+/// `id_hash` is `xxh64("namespace:path", 0)` where bare `"iron_ingot"` normalizes to
+/// `"minecraft:iron_ingot"`. `id_hash == 0` is reserved as the empty sentinel.
+@derive(Copy, Eq)
+pub struct CanonicalKey {
+    /// Canonical resource kind discriminant (`RES_KIND_*`).
+    pub kind: u8
+    /// Full 64-bit `xxh64("namespace:path", 0)` identifier hash (`0` when empty).
+    pub id_hash: u64
+}
+
+priv fn rk_hash_default_ns_bytes(path: [u8]) -> u64 {
+    let plen: u64 = path.len()
+    let ns: [u8] = CANONICAL_DEFAULT_NS
+    let total: u64 = RK_DEFAULT_NS_LEN + 1u64 + plen
+    if total <= RK_STACK_BUF_LEN {
+        let buf: [u8; 512] = [0u8; 512]
+        let i: u64 = 0u64
+        while i < RK_DEFAULT_NS_LEN {
+            buf[i] = ns[i]
+            i += 1u64
+        }
+        buf[RK_DEFAULT_NS_LEN] = ':'
+        i = 0u64
+        while i < plen {
+            buf[RK_DEFAULT_NS_LEN + 1u64 + i] = path[i]
+            i += 1u64
+        }
+        return std.hash.xxh64(buf[0u64..total], 0u64)
+    }
+    let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total)
+    tmp.push_bytes(ns)
+    tmp.push_byte(':')
+    tmp.push_bytes(path)
+    std.hash.xxh64(tmp.view_of(), 0u64)
+}
+
+@overflow(wrap)
+priv fn rk_mix_u64(x: u64) -> u64 {
+    let z: u64 = x + 0x9E37_79B9_7F4A_7C15u64
+    let z2: u64 = (z ^ (z >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    let z3: u64 = (z2 ^ (z2 >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    z3 ^ (z3 >> 31u64)
+}
+
+/// Computes the canonical `xxh64("namespace:path", 0)` hash for `(ns, path)`.
+///
+/// An empty `ns` normalizes to `"minecraft"`. Performs zero heap allocations when
+/// the normalized `"namespace:path"` length is at most 512 bytes.
+pub fn canonical_item_hash(ns: str, path: str) -> u64 {
+    if ns.len() == 0u64 {
+        id_hash(CANONICAL_DEFAULT_NS, path)
+    } else {
+        id_hash(ns, path)
+    }
+}
+
+/// Parses a raw resource identifier string into its canonical `xxh64("namespace:path", 0)` hash.
+///
+/// Bare identifiers without `:` (for example `"iron_ingot"`) and leading-colon identifiers
+/// (for example `":iron_ingot"`) normalize to `"minecraft:<path>"`. Identifiers with a
+/// non-empty namespace prefix (for example `"mekanism:ingot_osmium"`) are hashed verbatim.
+/// Returns `0` for an empty string.
+///
+/// Performs zero heap allocations when `raw` already contains a namespace or when the
+/// normalized `"minecraft:<path>"` length is at most 512 bytes.
+pub fn canonical_parse_hash(raw: str) -> u64 {
+    let bytes: [u8] = raw
+    let len: u64 = bytes.len()
+    if len == 0u64 {
+        return 0u64
+    }
+    let i: u64 = 0u64
+    while i < len {
+        if bytes[i] == ':' {
+            if i == 0u64 {
+                if len == 1u64 {
+                    return 0u64
+                }
+                return rk_hash_default_ns_bytes(bytes[1u64..len])
+            }
+            return id_hash_full(raw)
+        }
+        i += 1u64
+    }
+    rk_hash_default_ns_bytes(bytes)
+}
+
+/// Constructs a `CanonicalKey` from an explicit `RES_KIND_*` tag and `id_hash`.
+pub fn CanonicalKey.new(kind: u8, hash: u64) -> CanonicalKey {
+    CanonicalKey { kind: kind, id_hash: hash }
+}
+
+/// Returns the empty sentinel `CanonicalKey` (`RES_KIND_ITEM`, `id_hash = 0`).
+pub fn CanonicalKey.empty() -> CanonicalKey {
+    CanonicalKey { kind: RES_KIND_ITEM, id_hash: 0u64 }
+}
+
+/// Constructs a `CanonicalKey` from `(kind, ns, path)`, normalizing empty `ns` to `"minecraft"`.
+pub fn CanonicalKey.from_parts(kind: u8, ns: str, path: str) -> CanonicalKey {
+    CanonicalKey { kind: kind, id_hash: canonical_item_hash(ns, path) }
+}
+
+/// Constructs a `CanonicalKey` by parsing `raw` under `kind`, normalizing bare paths to `"minecraft"`.
+pub fn CanonicalKey.parse(kind: u8, raw: str) -> CanonicalKey {
+    CanonicalKey { kind: kind, id_hash: canonical_parse_hash(raw) }
+}
+
+/// Constructs a `RES_KIND_ITEM` `CanonicalKey` for `(ns, path)`.
+pub fn CanonicalKey.item(ns: str, path: str) -> CanonicalKey {
+    CanonicalKey.from_parts(RES_KIND_ITEM, ns, path)
+}
+
+/// Constructs a `RES_KIND_BLOCK` `CanonicalKey` for `(ns, path)`.
+pub fn CanonicalKey.block(ns: str, path: str) -> CanonicalKey {
+    CanonicalKey.from_parts(RES_KIND_BLOCK, ns, path)
+}
+
+/// Constructs a `RES_KIND_FLUID` `CanonicalKey` for `(ns, path)`.
+pub fn CanonicalKey.fluid(ns: str, path: str) -> CanonicalKey {
+    CanonicalKey.from_parts(RES_KIND_FLUID, ns, path)
+}
+
+/// Constructs a `RES_KIND_CHEMICAL` `CanonicalKey` for `(ns, path)`.
+pub fn CanonicalKey.chemical(ns: str, path: str) -> CanonicalKey {
+    CanonicalKey.from_parts(RES_KIND_CHEMICAL, ns, path)
+}
+
+/// Constructs a `RES_KIND_ENERGY` `CanonicalKey` for `(ns, path)`.
+pub fn CanonicalKey.energy(ns: str, path: str) -> CanonicalKey {
+    CanonicalKey.from_parts(RES_KIND_ENERGY, ns, path)
+}
+
+/// Constructs a `RES_KIND_ENTITY` `CanonicalKey` for `(ns, path)`.
+pub fn CanonicalKey.entity(ns: str, path: str) -> CanonicalKey {
+    CanonicalKey.from_parts(RES_KIND_ENTITY, ns, path)
+}
+
+/// Constructs a `RES_KIND_BIOME` `CanonicalKey` for `(ns, path)`.
+pub fn CanonicalKey.biome(ns: str, path: str) -> CanonicalKey {
+    CanonicalKey.from_parts(RES_KIND_BIOME, ns, path)
+}
+
+/// Returns `true` when `key` carries a valid `RES_KIND_*` discriminant (`< 7`) and non-zero `id_hash`.
+pub fn CanonicalKey.is_valid(key: CanonicalKey) -> bool {
+    key.kind < RES_KIND_COUNT && key.id_hash != 0u64
+}
+
+/// Returns `true` when `key` is the empty sentinel (`id_hash == 0`).
+pub fn CanonicalKey.is_empty(key: CanonicalKey) -> bool {
+    key.id_hash == 0u64
+}
+
+/// Returns the canonical 64-bit wire identifier (`key.id_hash`) shared across `MCNT`, `host`,
+/// inventory mirrors, and SDK lookups.
+pub fn canonical_to_u64_id(key: CanonicalKey) -> u64 {
+    key.id_hash
+}
+
+/// Returns a domain-separated 64-bit hash combining `key.kind` and `key.id_hash` for mixed-kind
+/// hash maps where a block and an item may share `"namespace:path"`.
+pub fn canonical_key_hash(key: CanonicalKey) -> u64 {
+    rk_mix_u64(key.id_hash ^ rk_mix_u64(key.kind.to_u64() + 1u64))
+}
+
+/// Folds a full 64-bit `id_hash` into the single canonical non-zero 28-bit ID (`1..=0x0FFF_FFFF`)
+/// used when bridging into packed `resource.ResourceKey` bits.
+///
+/// Matches the `(h ^ (h >> 28)) & 0x0FFF_FFFF` fold (mapping `0` to `1`) so `jei`, `laserio`,
+/// `mekanism`, `enderio`, and `refinedstorage` produce identical 28-bit bridge IDs.
+pub fn canonical_fold_id28(hash: u64) -> u32 {
+    let raw: u32 = ((hash ^ (hash >> 28u64)) & RK_RES_ID_MASK).to_u32()
+    if raw == 0u32 { 1u32 } else { raw }
+}
+
+/// Maps a `RES_KIND_*` tag to its raw `resource.ResourceKind` discriminant (`0..=3`),
+/// returning `.None` for kinds absent from `resource.ResourceKind` (`BLOCK`, `ENTITY`, `BIOME`).
+pub fn canonical_kind_to_resource_kind(kind: u8) -> Option<u8> {
+    if kind == RES_KIND_ITEM { .Some(RK_LEGACY_ITEM) }
+    else if kind == RES_KIND_FLUID { .Some(RK_LEGACY_FLUID) }
+    else if kind == RES_KIND_CHEMICAL { .Some(RK_LEGACY_CHEMICAL) }
+    else if kind == RES_KIND_ENERGY { .Some(RK_LEGACY_ENERGY) }
+    else { .None }
+}
+
+/// Maps a raw `resource.ResourceKind` discriminant (`0..=7`) to its `RES_KIND_*` tag,
+/// returning `.None` for kinds outside `RES_KIND_*` (`Heat`, `Redstone`, `Mana`, `Experience`).
+pub fn canonical_kind_from_resource_kind(resource_kind: u8) -> Option<u8> {
+    if resource_kind == RK_LEGACY_ITEM { .Some(RES_KIND_ITEM) }
+    else if resource_kind == RK_LEGACY_FLUID { .Some(RES_KIND_FLUID) }
+    else if resource_kind == RK_LEGACY_CHEMICAL { .Some(RES_KIND_CHEMICAL) }
+    else if resource_kind == RK_LEGACY_ENERGY { .Some(RES_KIND_ENERGY) }
+    else { .None }
+}
+
+/// Packs `key` and `meta_hash` into the raw 64-bit `resource.ResourceKey.bits` layout
+/// (`kind:4 << 60 | fold_id28(id_hash):28 << 32 | meta_hash:32`).
+///
+/// Returns `.None` when `key.id_hash == 0` or `key.kind` has no `resource.ResourceKind`
+/// counterpart (`RES_KIND_BLOCK`, `RES_KIND_ENTITY`, `RES_KIND_BIOME`, or invalid).
+pub fn canonical_to_resource_key_bits(key: CanonicalKey, meta_hash: u32) -> Option<u64> {
+    if key.id_hash == 0u64 {
+        return .None
+    }
+    let rk: u8 = match canonical_kind_to_resource_kind(key.kind) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let id28: u64 = canonical_fold_id28(key.id_hash).to_u64()
+    .Some((rk.to_u64() << RK_RES_KIND_SHIFT) | (id28 << RK_RES_ID_SHIFT) | meta_hash.to_u64())
+}
+
+/// Transitional bridge converting raw packed `resource.ResourceKey.bits` into a `CanonicalKey`.
+///
+/// Maps the 4-bit `resource.ResourceKind` tag (`bits[63:60]`) into `RES_KIND_*` and extracts the
+/// 28-bit registry identifier (`bits[59:32]`), dropping `meta_hash` (`bits[31:0]`). Because a
+/// legacy `ResourceKey` holds only 28 identifier bits, `id_hash` stores that unpacked 28-bit ID
+/// rather than a recovered 64-bit `xxh64`. Callers that possess the full 64-bit hash should use
+/// `canonical_from_resource_key_resolved` instead.
+///
+/// Returns `.None` for the empty sentinel (`0`), a zero 28-bit ID, or an unmapped `ResourceKind`.
+pub fn canonical_from_resource_key_bridge(resource_key_bits: u64) -> Option<CanonicalKey> {
+    if resource_key_bits == 0u64 {
+        return .None
+    }
+    let raw_kind: u8 = (resource_key_bits >> RK_RES_KIND_SHIFT).to_u8()
+    let kind: u8 = match canonical_kind_from_resource_kind(raw_kind) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let id28: u64 = (resource_key_bits >> RK_RES_ID_SHIFT) & RK_RES_ID_MASK
+    if id28 == 0u64 {
+        return .None
+    }
+    .Some(CanonicalKey { kind: kind, id_hash: id28 })
+}
+
+/// Promotes raw `resource.ResourceKey.bits` to a full 64-bit `CanonicalKey` when `full_id_hash`
+/// is non-zero and matches the packed 28-bit ID via `canonical_fold_id28`.
+///
+/// Returns `.None` when `resource_key_bits` is empty or unmapped, `full_id_hash == 0`, or the
+/// 28-bit ID in `resource_key_bits` does not equal `canonical_fold_id28(full_id_hash)`.
+pub fn canonical_from_resource_key_resolved(
+    resource_key_bits: u64,
+    full_id_hash: u64
+) -> Option<CanonicalKey> {
+    if full_id_hash == 0u64 {
+        return .None
+    }
+    let bridged: CanonicalKey = match canonical_from_resource_key_bridge(resource_key_bits) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if bridged.id_hash != canonical_fold_id28(full_id_hash).to_u64() {
+        return .None
+    }
+    .Some(CanonicalKey { kind: bridged.kind, id_hash: full_id_hash })
+}
+
+/// Returns `true` when `key` maps to the same `(kind, id28)` base as `resource_key_bits`,
+/// ignoring the 32-bit `meta_hash` field.
+pub fn canonical_matches_resource_key(key: CanonicalKey, resource_key_bits: u64) -> bool {
+    match canonical_to_resource_key_bits(key, 0u32) {
+        .Some(expected) => expected == (resource_key_bits & RK_RES_BASE_MASK),
+        .None => false,
+    }
+}

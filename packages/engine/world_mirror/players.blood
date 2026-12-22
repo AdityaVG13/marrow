@@ -1,0 +1,716 @@
+namespace world_mirror
+
+// Per-`player_entity_id` `PlayerMirror` supporting up to `MAX_PLAYERS = 256`
+// simultaneously mirrored players with full isolation (fixing the single-player
+// `players.get(0)` multiplayer clobber bug `HJ-12`).
+//
+// Each `MirroredPlayer` stores 42 `MirrorStack` entries (`0..40` vanilla
+// inventory + `41` cursor-carried stack) preserving `meta_id: u32` for
+// `ComponentInternTable`. All snapshot codecs delegate little-endian reads
+// and writes strictly to `wire.get_*_le` / `wire.put_*_le`.
+
+/// Maximum number of simultaneously mirrored players (`256`).
+pub const MAX_PLAYERS: u64 = 256u64
+
+/// Number of player inventory slots (`0..9` hotbar, `9..36` main, `36..40` armor, `40` offhand).
+pub const PLAYER_INV_SLOTS: u64 = 41u64
+
+/// Index of the cursor-carried item stack (`41`).
+pub const PLAYER_CARRIED_SLOT: u64 = 41u64
+
+/// Total `MirrorStack` entries stored per player (`42` = `0..40` + carried `41`).
+pub const PLAYER_TOTAL_SLOTS: u64 = 42u64
+
+/// Maximum UTF-8 byte length stored inline in `MirroredPlayer.name` (`64`).
+pub const PLAYER_NAME_MAX_BYTES: u64 = 64u64
+
+/// Maximum valid hotbar slot index (`8`, for slots `0..=8`).
+pub const PLAYER_MAX_HOTBAR_SLOT: u8 = 8u8
+
+/// Default maximum stack size applied when a decoded non-empty slot has `max_stack <= 0`.
+pub const DEFAULT_MAX_STACK: i32 = 64i32
+
+/// Vanilla survival game mode discriminant (`0`).
+pub const GAME_MODE_SURVIVAL: u8 = 0u8
+
+/// Vanilla creative game mode discriminant (`1`).
+pub const GAME_MODE_CREATIVE: u8 = 1u8
+
+/// Vanilla adventure game mode discriminant (`2`).
+pub const GAME_MODE_ADVENTURE: u8 = 2u8
+
+/// Vanilla spectator game mode discriminant (`3`).
+pub const GAME_MODE_SPECTATOR: u8 = 3u8
+
+/// Serialized little-endian byte size of one `MirrorStack` slot record (`24` bytes).
+///
+/// Layout matches `host`'s `ServerPlayer.getInventory()` mirror:
+/// `item_hash: u64 @ 0`, `count: i32 @ 8`, `max_stack: i32 @ 12`,
+/// `meta_id: u32 @ 16`, `reserved: u32 @ 20`.
+pub const PLAYER_SLOT_BYTES: u64 = 24u64
+
+/// Serialized byte size of all `42` packed inventory slots (`42 * 24 = 1,008` bytes).
+pub const PLAYER_INV_SNAPSHOT_BYTES: u64 = 1008u64
+
+/// Serialized byte size of the little-endian `PlayerSnapshot` header (`136` bytes).
+///
+/// Layout (all little-endian):
+/// - `0..8`: `entity_id: u64`
+/// - `8..16`: `uuid_hi: u64`
+/// - `16..24`: `uuid_lo: u64`
+/// - `24..32`: `x: f64`
+/// - `32..40`: `y: f64`
+/// - `40..48`: `z: f64`
+/// - `48..52`: `yaw: f32`
+/// - `52..56`: `pitch: f32`
+/// - `56..60`: `dim: i32`
+/// - `60..64`: `inv_gen: u32`
+/// - `64`: `selected_slot: u8`
+/// - `65`: `game_mode: u8`
+/// - `66`: `name_len: u8` (`0..=64`)
+/// - `67`: `flags: u8` (`PLAYER_SNAP_HAS_INV`)
+/// - `68..132`: `name: [u8; 64]` (UTF-8, zero-padded)
+/// - `132..136`: `reserved: u32`
+pub const PLAYER_SNAPSHOT_HEADER_BYTES: u64 = 136u64
+
+/// Serialized byte size of a full `PlayerSnapshot` including all 42 slots (`1,144` bytes).
+pub const PLAYER_SNAPSHOT_FULL_BYTES: u64 = 1144u64
+
+/// `PlayerSnapshot` header `flags` bit: 1,008-byte 42-slot inventory follows at offset `136`.
+pub const PLAYER_SNAP_HAS_INV: u8 = 1u8 << 0u8
+
+priv const PM_TABLE_CAP: u64 = 512u64
+priv const PM_TABLE_MASK: u64 = 511u64
+
+/// Single mirrored item stack preserving its interned component metadata identifier.
+@derive(Copy, Eq)
+pub struct MirrorStack {
+    /// Canonical packed item identifier (`0` when empty).
+    pub item_hash: u64
+    /// Stack item count (`0` when empty).
+    pub count: i32
+    /// Maximum stack size for this item (`<= 0` resolves to `DEFAULT_MAX_STACK` on decode).
+    pub max_stack: i32
+    /// Interned component metadata ID referencing `ComponentInternTable` (`0` for plain).
+    pub meta_id: u32
+}
+
+/// Returns an empty `MirrorStack`.
+@budget(max_heap_allocs: 0)
+pub fn mirror_stack_empty() -> MirrorStack {
+    MirrorStack {
+        item_hash: 0u64,
+        count: 0i32,
+        max_stack: 0i32,
+        meta_id: 0u32,
+    }
+}
+
+/// Returns `true` when `st` represents an empty stack (`item_hash == 0` or `count <= 0`).
+@budget(max_heap_allocs: 0)
+pub fn mirror_stack_is_empty(st: MirrorStack) -> bool {
+    st.item_hash == 0u64 || st.count <= 0i32
+}
+
+/// Normalizes a `MirrorStack`, collapsing empty stacks (`item_hash == 0` or `count <= 0`)
+/// and defaulting `max_stack <= 0` on non-empty stacks to `DEFAULT_MAX_STACK` (`64`).
+@budget(max_heap_allocs: 0)
+pub fn mirror_stack_normalize(st: MirrorStack) -> MirrorStack {
+    if st.item_hash == 0u64 || st.count <= 0i32 {
+        return mirror_stack_empty()
+    }
+    let ms: i32 = if st.max_stack <= 0i32 { DEFAULT_MAX_STACK } else { st.max_stack }
+    MirrorStack {
+        item_hash: st.item_hash,
+        count: st.count,
+        max_stack: ms,
+        meta_id: st.meta_id,
+    }
+}
+
+/// Complete mirrored state for one player keyed by `entity_id`.
+@derive(Copy)
+pub struct MirroredPlayer {
+    /// Unique player entity identifier (`0` is reserved as absent/invalid).
+    pub entity_id: u64
+    /// High 64 bits of the player's 128-bit UUID.
+    pub uuid_hi: u64
+    /// Low 64 bits of the player's 128-bit UUID.
+    pub uuid_lo: u64
+    /// Inline UTF-8 player name buffer (active prefix is `name[0..name_len]`).
+    pub name: [u8; 64]
+    /// Active UTF-8 byte length inside `name` (`0..=64`).
+    pub name_len: u8
+    /// Current dimension identifier.
+    pub dim: i32
+    /// World-space X position.
+    pub x: f64
+    /// World-space Y position.
+    pub y: f64
+    /// World-space Z position.
+    pub z: f64
+    /// Facing yaw angle in degrees.
+    pub yaw: f32
+    /// Facing pitch angle in degrees.
+    pub pitch: f32
+    /// Currently selected hotbar slot index (`0..=8`).
+    pub selected_slot: u8
+    /// Current game mode (`GAME_MODE_*`).
+    pub game_mode: u8
+    /// Last applied inventory snapshot generation counter (`0` if unversioned/unsynced).
+    pub inv_gen: u32
+    /// All 42 inventory slots (`0..40` inventory + `41` cursor-carried stack).
+    pub slots: [MirrorStack; 42]
+}
+
+/// Returns a zero-initialized `MirroredPlayer` with `entity_id = 0`.
+@budget(max_heap_allocs: 0)
+pub fn mirrored_player_empty() -> MirroredPlayer {
+    MirroredPlayer {
+        entity_id: 0u64,
+        uuid_hi: 0u64,
+        uuid_lo: 0u64,
+        name: [0u8; 64],
+        name_len: 0u8,
+        dim: 0i32,
+        x: 0.0f64,
+        y: 0.0f64,
+        z: 0.0f64,
+        yaw: 0.0f32,
+        pitch: 0.0f32,
+        selected_slot: 0u8,
+        game_mode: GAME_MODE_SURVIVAL,
+        inv_gen: 0u32,
+        slots: [mirror_stack_empty(); 42],
+    }
+}
+
+/// Computes the longest valid UTF-8 prefix of `src` with byte length at most `PLAYER_NAME_MAX_BYTES`.
+priv fn clamp_utf8_prefix(src: [u8]) -> u64 {
+    let lim: u64 = if src.len() > PLAYER_NAME_MAX_BYTES { PLAYER_NAME_MAX_BYTES } else { src.len() }
+    let i: u64 = 0u64
+    while i < lim {
+        let b0: u8 = src[i]
+        let need: u64 = if b0 < 0x80u8 {
+            1u64
+        } else if b0 >= 0xC2u8 && b0 <= 0xDFu8 {
+            2u64
+        } else if b0 >= 0xE0u8 && b0 <= 0xEFu8 {
+            3u64
+        } else if b0 >= 0xF0u8 && b0 <= 0xF4u8 {
+            4u64
+        } else {
+            return i
+        }
+        if i + need > lim {
+            return i
+        }
+        if !std.bytes.is_valid_utf8(src[i..i + need]) {
+            return i
+        }
+        i += need
+    }
+    i
+}
+
+/// Sets `p.name` and `p.name_len` to the longest valid UTF-8 prefix of `text` up to 64 bytes.
+@budget(max_heap_allocs: 0)
+pub fn player_set_name(mut p: MirroredPlayer, text: str) {
+    let raw: [u8] = text
+    let n: u64 = clamp_utf8_prefix(raw)
+    let i: u64 = 0u64
+    while i < PLAYER_NAME_MAX_BYTES {
+        p.name[i] = if i < n { raw[i] } else { 0u8 }
+        i += 1u64
+    }
+    p.name_len = n.to_u8()
+}
+
+/// Constructs a `MirroredPlayer` with the given identity and name (all slots empty).
+@budget(max_heap_allocs: 0)
+pub fn mirrored_player_new(entity_id: u64, uuid_hi: u64, uuid_lo: u64, name: str) -> MirroredPlayer {
+    let p: MirroredPlayer = mirrored_player_empty()
+    p.entity_id = entity_id
+    p.uuid_hi = uuid_hi
+    p.uuid_lo = uuid_lo
+    player_set_name(mut p, name)
+    p
+}
+
+/// Returns `true` when `p.name[0..p.name_len]` equals `expected` byte-for-byte.
+@budget(max_heap_allocs: 0)
+pub fn player_name_eq(p: MirroredPlayer, expected: str) -> bool {
+    let raw: [u8] = expected
+    let n: u64 = wm_clamp_u64(p.name_len.to_u64(), 0u64, PLAYER_NAME_MAX_BYTES)
+    if n != raw.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if p.name[i] != raw[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Copies the active UTF-8 bytes of `p.name` into `out` and returns the byte count written.
+@budget(max_heap_allocs: 0)
+pub fn player_copy_name(p: MirroredPlayer, mut out: [u8]) -> u64 {
+    let n: u64 = wm_clamp_u64(p.name_len.to_u64(), 0u64, PLAYER_NAME_MAX_BYTES)
+    let take: u64 = if n < out.len() { n } else { out.len() }
+    let i: u64 = 0u64
+    while i < take {
+        out[i] = p.name[i]
+        i += 1u64
+    }
+    take
+}
+
+/// Returns `p.name[0..p.name_len]` as an owned `str` (or `""` if invalid UTF-8).
+pub fn player_name_str(p: MirroredPlayer) -> str {
+    let n: u64 = wm_clamp_u64(p.name_len.to_u64(), 0u64, PLAYER_NAME_MAX_BYTES)
+    let raw: [u8] = p.name
+    std.bytes.to_str(raw[0u64..n]) ?? ""
+}
+
+/// Decodes one 24-byte little-endian `MirrorStack` at `off` in `raw` using `wire` endian helpers.
+///
+/// Returns `mirror_stack_empty()` when `raw` cannot cover `off..off + 24`, or when
+/// `item_hash == 0` or `count <= 0`. Defaults `max_stack <= 0` to `64` and preserves `meta_id`.
+@budget(max_heap_allocs: 0)
+pub fn decode_stack_le(raw: [u8], off: u64) -> MirrorStack {
+    if raw.len() < PLAYER_SLOT_BYTES || off > raw.len() - PLAYER_SLOT_BYTES {
+        return mirror_stack_empty()
+    }
+    let item_hash: u64 = wire.get_u64_le(raw, off + 0u64)
+    let count: i32 = wire.get_i32_le(raw, off + 8u64)
+    let max_stack: i32 = wire.get_i32_le(raw, off + 12u64)
+    let meta_id: u32 = wire.get_u32_le(raw, off + 16u64)
+    mirror_stack_normalize(MirrorStack {
+        item_hash: item_hash,
+        count: count,
+        max_stack: max_stack,
+        meta_id: meta_id,
+    })
+}
+
+/// Encodes one `MirrorStack` into `dst` at `off` as 24 little-endian bytes using `wire` helpers.
+///
+/// Returns `false` without writing when `dst` cannot cover `off..off + 24`.
+@budget(max_heap_allocs: 0)
+pub fn encode_stack_le(mut dst: [u8], off: u64, st: MirrorStack) -> bool {
+    if dst.len() < PLAYER_SLOT_BYTES || off > dst.len() - PLAYER_SLOT_BYTES {
+        return false
+    }
+    let norm: MirrorStack = mirror_stack_normalize(st)
+    wire.put_u64_le(mut dst, off + 0u64, norm.item_hash)
+    wire.put_i32_le(mut dst, off + 8u64, norm.count)
+    wire.put_i32_le(mut dst, off + 12u64, norm.max_stack)
+    wire.put_u32_le(mut dst, off + 16u64, norm.meta_id)
+    wire.put_u32_le(mut dst, off + 20u64, 0u32)
+    true
+}
+
+/// Encodes `p` as a little-endian `PlayerSnapshot` into `dst` using `wire` endian helpers.
+///
+/// Writes `136` bytes when `include_inv` is `false` or `1,144` bytes when `true`.
+/// Returns the number of bytes written, or `0` if `dst` is too small.
+@budget(max_heap_allocs: 0)
+pub fn encode_player_snapshot(p: MirroredPlayer, include_inv: bool, mut dst: [u8]) -> u64 {
+    let need: u64 = if include_inv { PLAYER_SNAPSHOT_FULL_BYTES } else { PLAYER_SNAPSHOT_HEADER_BYTES }
+    if dst.len() < need {
+        return 0u64
+    }
+    let nlen: u8 = wm_clamp_u64(p.name_len.to_u64(), 0u64, PLAYER_NAME_MAX_BYTES).to_u8()
+    let flags: u8 = if include_inv { PLAYER_SNAP_HAS_INV } else { 0u8 }
+    wire.put_u64_le(mut dst, 0u64, p.entity_id)
+    wire.put_u64_le(mut dst, 8u64, p.uuid_hi)
+    wire.put_u64_le(mut dst, 16u64, p.uuid_lo)
+    wire.put_f64_le(mut dst, 24u64, p.x)
+    wire.put_f64_le(mut dst, 32u64, p.y)
+    wire.put_f64_le(mut dst, 40u64, p.z)
+    wire.put_f32_le(mut dst, 48u64, p.yaw)
+    wire.put_f32_le(mut dst, 52u64, p.pitch)
+    wire.put_i32_le(mut dst, 56u64, p.dim)
+    wire.put_u32_le(mut dst, 60u64, p.inv_gen)
+    dst[64u64] = if p.selected_slot > PLAYER_MAX_HOTBAR_SLOT { PLAYER_MAX_HOTBAR_SLOT } else { p.selected_slot }
+    dst[65u64] = if p.game_mode > GAME_MODE_SPECTATOR { GAME_MODE_SURVIVAL } else { p.game_mode }
+    dst[66u64] = nlen
+    dst[67u64] = flags
+    let i: u64 = 0u64
+    while i < PLAYER_NAME_MAX_BYTES {
+        dst[68u64 + i] = if i < nlen.to_u64() { p.name[i] } else { 0u8 }
+        i += 1u64
+    }
+    wire.put_u32_le(mut dst, 132u64, 0u32)
+    if include_inv {
+        let si: u64 = 0u64
+        while si < PLAYER_TOTAL_SLOTS {
+            let _ok: bool = encode_stack_le(mut dst, PLAYER_SNAPSHOT_HEADER_BYTES + si * PLAYER_SLOT_BYTES, p.slots[si])
+            si += 1u64
+        }
+    }
+    need
+}
+
+@derive(Copy, Eq)
+priv struct PlayerIdSlot {
+    /// Player entity identifier.
+    pub entity_id: u64
+    /// Dense index inside `PlayerMirror.players[0..count]`.
+    pub dense_idx: u16
+    /// Occupancy flag (`0` empty, `1` occupied).
+    pub occupied: u8
+}
+
+priv fn empty_player_id_slot() -> PlayerIdSlot {
+    PlayerIdSlot {
+        entity_id: 0u64,
+        dense_idx: 0u16,
+        occupied: 0u8,
+    }
+}
+
+/// Pre-allocated per-`entity_id` player mirror supporting up to `MAX_PLAYERS = 256` players.
+///
+/// Every lookup, upsert, removal, slot edit, and LE snapshot decode runs in O(1)
+/// (per player) with zero heap allocations.
+pub struct PlayerMirror {
+    /// Pre-allocated dense storage of length `MAX_PLAYERS` (`256`); live entries are `0..count`.
+    priv players: Vec<MirroredPlayer>
+    /// Number of currently mirrored players (`0..=256`).
+    priv count: u64
+    /// Fixed 512-slot open-addressed index table (`entity_id -> dense_idx`).
+    priv table: Vec<PlayerIdSlot>
+}
+
+/// Creates an empty `PlayerMirror` pre-allocated for all `256` player slots.
+pub fn PlayerMirror.new() -> PlayerMirror {
+    PlayerMirror {
+        players: Vec.filled<MirroredPlayer>(MAX_PLAYERS, mirrored_player_empty()),
+        count: 0u64,
+        table: Vec.filled<PlayerIdSlot>(PM_TABLE_CAP, empty_player_id_slot()),
+    }
+}
+
+/// Returns the number of active mirrored players (`0..=MAX_PLAYERS`).
+@budget(max_heap_allocs: 0)
+pub fn player_count(pm: PlayerMirror) -> u64 {
+    pm.count
+}
+
+priv fn player_find_table(pm: PlayerMirror, entity_id: u64) -> Option<u64> {
+    if entity_id == 0u64 {
+        return .None
+    }
+    let idx: u64 = wm_hash_u64(entity_id) & PM_TABLE_MASK
+    let probes: u64 = 0u64
+    while probes < PM_TABLE_CAP {
+        let s: PlayerIdSlot = pm.table[idx]
+        if s.occupied == 0u8 {
+            return .None
+        }
+        if s.entity_id == entity_id {
+            return .Some(idx)
+        }
+        idx = (idx + 1u64) & PM_TABLE_MASK
+        probes += 1u64
+    }
+    .None
+}
+
+priv fn player_remove_table_at(mut pm: PlayerMirror, hole: u64) {
+    let cur: u64 = hole
+    let next: u64 = (cur + 1u64) & PM_TABLE_MASK
+    while pm.table[next].occupied != 0u8 {
+        let s: PlayerIdSlot = pm.table[next]
+        let home: u64 = wm_hash_u64(s.entity_id) & PM_TABLE_MASK
+        if wm_cyclic_dist(cur, home, PM_TABLE_CAP, PM_TABLE_MASK) < wm_cyclic_dist(next, home, PM_TABLE_CAP, PM_TABLE_MASK) {
+            pm.table[cur] = s
+            cur = next
+        }
+        next = (next + 1u64) & PM_TABLE_MASK
+    }
+    pm.table[cur] = empty_player_id_slot()
+}
+
+priv fn player_pose_finite(x: f64, y: f64, z: f64, yaw: f32, pitch: f32) -> bool {
+    std.f64.is_finite(x) && std.f64.is_finite(y) && std.f64.is_finite(z)
+        && std.f32.is_finite(yaw) && std.f32.is_finite(pitch)
+}
+
+priv fn player_obtain_dense(mut pm: PlayerMirror, entity_id: u64) -> Option<(u64, bool)> {
+    if player_find_table(pm, entity_id) is .Some(ti) {
+        return .Some((pm.table[ti].dense_idx.to_u64(), false))
+    }
+    if pm.count >= MAX_PLAYERS {
+        return .None
+    }
+    let du: u64 = pm.count
+    pm.count += 1u64
+    let idx: u64 = wm_hash_u64(entity_id) & PM_TABLE_MASK
+    while pm.table[idx].occupied != 0u8 {
+        idx = (idx + 1u64) & PM_TABLE_MASK
+    }
+    pm.table[idx] = PlayerIdSlot {
+        entity_id: entity_id,
+        dense_idx: du.to_u16(),
+        occupied: 1u8,
+    }
+    pm.players[du] = mirrored_player_empty()
+    pm.players[du].entity_id = entity_id
+    .Some((du, true))
+}
+
+/// Inserts or replaces a player record keyed by `p.entity_id`.
+///
+/// Rejects `entity_id == 0`, non-finite pose values, or inserting when `256` distinct
+/// players are already mirrored.
+@budget(max_heap_allocs: 0)
+pub fn upsert_player(mut pm: PlayerMirror, p: MirroredPlayer) -> bool {
+    if p.entity_id == 0u64 || !player_pose_finite(p.x, p.y, p.z, p.yaw, p.pitch) {
+        return false
+    }
+    let .Some(got) = player_obtain_dense(mut pm, p.entity_id) else {
+        return false
+    }
+    let du: u64 = got.0
+    pm.players[du] = p
+    if pm.players[du].selected_slot > PLAYER_MAX_HOTBAR_SLOT {
+        pm.players[du].selected_slot = PLAYER_MAX_HOTBAR_SLOT
+    }
+    if pm.players[du].game_mode > GAME_MODE_SPECTATOR {
+        pm.players[du].game_mode = GAME_MODE_SURVIVAL
+    }
+    let nlen: u64 = wm_clamp_u64(pm.players[du].name_len.to_u64(), 0u64, PLAYER_NAME_MAX_BYTES)
+    pm.players[du].name_len = nlen.to_u8()
+    true
+}
+
+priv fn player_remove_dense(mut pm: PlayerMirror, du: u64) {
+    let victim_id: u64 = pm.players[du].entity_id
+    if player_find_table(pm, victim_id) is .Some(ti) {
+        player_remove_table_at(mut pm, ti)
+    }
+    pm.count -= 1u64
+    let last_u: u64 = pm.count
+    if du != last_u {
+        let moved: MirroredPlayer = pm.players[last_u]
+        pm.players[du] = moved
+        if player_find_table(pm, moved.entity_id) is .Some(mti) {
+            pm.table[mti].dense_idx = du.to_u16()
+        }
+    }
+    pm.players[last_u] = mirrored_player_empty()
+}
+
+/// Removes the player with `entity_id`. Returns `true` if the player was present.
+@budget(max_heap_allocs: 0)
+pub fn remove_player(mut pm: PlayerMirror, entity_id: u64) -> bool {
+    let .Some(ti) = player_find_table(pm, entity_id) else {
+        return false
+    }
+    player_remove_dense(mut pm, pm.table[ti].dense_idx.to_u64())
+    true
+}
+
+/// Removes all mirrored players currently in dimension `dim` and returns the count removed.
+@budget(max_heap_allocs: 0)
+pub fn clear_players_dim(mut pm: PlayerMirror, dim: i32) -> u32 {
+    let removed: u32 = 0u32
+    let i: u64 = 0u64
+    while i < pm.count {
+        if pm.players[i].dim == dim {
+            player_remove_dense(mut pm, i)
+            removed += 1u32
+        } else {
+            i += 1u64
+        }
+    }
+    removed
+}
+
+/// Clears all mirrored players across all dimensions while retaining pre-allocated storage.
+@budget(max_heap_allocs: 0)
+pub fn clear_players_all(mut pm: PlayerMirror) {
+    let i: u64 = 0u64
+    while i < PM_TABLE_CAP {
+        pm.table[i] = empty_player_id_slot()
+        i += 1u64
+    }
+    let p: u64 = 0u64
+    while p < pm.count {
+        pm.players[p] = mirrored_player_empty()
+        p += 1u64
+    }
+    pm.count = 0u64
+}
+
+/// Returns `true` when `entity_id` is currently mirrored in `pm`.
+@budget(max_heap_allocs: 0)
+pub fn player_exists(pm: PlayerMirror, entity_id: u64) -> bool {
+    player_find_table(pm, entity_id) is .Some(_)
+}
+
+/// Returns a copy of the `MirroredPlayer` for `entity_id`, or `.None` if absent.
+@budget(max_heap_allocs: 0)
+pub fn get_player(pm: PlayerMirror, entity_id: u64) -> Option<MirroredPlayer> {
+    let .Some(ti) = player_find_table(pm, entity_id) else {
+        return .None
+    }
+    .Some(pm.players[pm.table[ti].dense_idx.to_u64()])
+}
+
+/// Returns slot `slot` (`0..=40` inventory, `41` carried) for `entity_id`, or `.None` if absent/out of range.
+@budget(max_heap_allocs: 0)
+pub fn get_player_slot(pm: PlayerMirror, entity_id: u64, slot: u8) -> Option<MirrorStack> {
+    let su: u64 = slot.to_u64()
+    if su >= PLAYER_TOTAL_SLOTS {
+        return .None
+    }
+    let .Some(ti) = player_find_table(pm, entity_id) else {
+        return .None
+    }
+    .Some(pm.players[pm.table[ti].dense_idx.to_u64()].slots[su])
+}
+
+/// Returns the cursor-carried stack (slot `41`) for `entity_id`, or `.None` if absent.
+@budget(max_heap_allocs: 0)
+pub fn get_player_carried(pm: PlayerMirror, entity_id: u64) -> Option<MirrorStack> {
+    get_player_slot(pm, entity_id, PLAYER_CARRIED_SLOT.to_u8())
+}
+
+/// Writes `stack` (normalized) into `slot` (`0..=41`) for `entity_id` and updates `inv_gen`.
+/// Returns `false` if `entity_id` is absent or `slot >= 42`.
+@budget(max_heap_allocs: 0)
+pub fn set_player_slot(mut pm: PlayerMirror, entity_id: u64, slot: u8, stack: MirrorStack, inv_gen: u32) -> bool {
+    let su: u64 = slot.to_u64()
+    if su >= PLAYER_TOTAL_SLOTS {
+        return false
+    }
+    let .Some(ti) = player_find_table(pm, entity_id) else {
+        return false
+    }
+    let du: u64 = pm.table[ti].dense_idx.to_u64()
+    pm.players[du].slots[su] = mirror_stack_normalize(stack)
+    pm.players[du].inv_gen = inv_gen
+    true
+}
+
+/// Decodes a 1,008-byte (`42 x 24 B`) little-endian inventory snapshot directly into
+/// the player identified by `entity_id`, leaving all other players untouched.
+///
+/// Creates the player entry if absent (up to `MAX_PLAYERS`). Deduplicates when
+/// `inv_gen != 0` and it already matches the player's stored `inv_gen`.
+@budget(max_heap_allocs: 0)
+pub fn decode_player_inv_snapshot(mut pm: PlayerMirror, entity_id: u64, inv_gen: u32, raw_1008: [u8]) -> bool {
+    if entity_id == 0u64 || raw_1008.len() < PLAYER_INV_SNAPSHOT_BYTES {
+        return false
+    }
+    let .Some(got) = player_obtain_dense(mut pm, entity_id) else {
+        return false
+    }
+    let du: u64 = got.0
+    let is_new: bool = got.1
+    if !is_new && inv_gen != 0u32 && pm.players[du].inv_gen == inv_gen {
+        return false
+    }
+    let si: u64 = 0u64
+    while si < PLAYER_TOTAL_SLOTS {
+        pm.players[du].slots[si] = decode_stack_le(raw_1008, si * PLAYER_SLOT_BYTES)
+        si += 1u64
+    }
+    pm.players[du].inv_gen = inv_gen
+    true
+}
+
+/// Decodes a little-endian `PlayerSnapshot` starting at byte offset `off` inside `raw`
+/// and upserts the player keyed by its `entity_id`.
+///
+/// Uses `wire` endian helpers exclusively. When `PLAYER_SNAP_HAS_INV` is set, decodes
+/// all 42 `MirrorStack` entries (preserving `meta_id`) unless `inv_gen != 0` matches the
+/// player's existing `inv_gen`. When `PLAYER_SNAP_HAS_INV` is clear, existing slots stay intact.
+@budget(max_heap_allocs: 0)
+pub fn decode_player_snapshot_at(mut pm: PlayerMirror, raw: [u8], off: u64) -> bool {
+    if off > raw.len() || raw.len() - off < PLAYER_SNAPSHOT_HEADER_BYTES {
+        return false
+    }
+    let avail: u64 = raw.len() - off
+    let entity_id: u64 = wire.get_u64_le(raw, off + 0u64)
+    if entity_id == 0u64 {
+        return false
+    }
+    let uuid_hi: u64 = wire.get_u64_le(raw, off + 8u64)
+    let uuid_lo: u64 = wire.get_u64_le(raw, off + 16u64)
+    let x: f64 = wire.get_f64_le(raw, off + 24u64)
+    let y: f64 = wire.get_f64_le(raw, off + 32u64)
+    let z: f64 = wire.get_f64_le(raw, off + 40u64)
+    let yaw: f32 = wire.get_f32_le(raw, off + 48u64)
+    let pitch: f32 = wire.get_f32_le(raw, off + 52u64)
+    if !player_pose_finite(x, y, z, yaw, pitch) {
+        return false
+    }
+    let dim: i32 = wire.get_i32_le(raw, off + 56u64)
+    let inv_gen: u32 = wire.get_u32_le(raw, off + 60u64)
+    let raw_sel: u8 = raw[off + 64u64]
+    let raw_gm: u8 = raw[off + 65u64]
+    let raw_nlen: u64 = wm_clamp_u64(raw[off + 66u64].to_u64(), 0u64, PLAYER_NAME_MAX_BYTES)
+    let flags: u8 = raw[off + 67u64]
+    let has_inv: bool = (flags & PLAYER_SNAP_HAS_INV) != 0u8
+    if has_inv && avail < PLAYER_SNAPSHOT_FULL_BYTES {
+        return false
+    }
+    let valid_nlen: u64 = clamp_utf8_prefix(raw[off + 68u64..off + 68u64 + raw_nlen])
+
+    let .Some(got) = player_obtain_dense(mut pm, entity_id) else {
+        return false
+    }
+    let du: u64 = got.0
+    let is_new: bool = got.1
+    pm.players[du].uuid_hi = uuid_hi
+    pm.players[du].uuid_lo = uuid_lo
+    pm.players[du].dim = dim
+    pm.players[du].x = x
+    pm.players[du].y = y
+    pm.players[du].z = z
+    pm.players[du].yaw = yaw
+    pm.players[du].pitch = pitch
+    pm.players[du].selected_slot = if raw_sel > PLAYER_MAX_HOTBAR_SLOT { PLAYER_MAX_HOTBAR_SLOT } else { raw_sel }
+    pm.players[du].game_mode = if raw_gm > GAME_MODE_SPECTATOR { GAME_MODE_SURVIVAL } else { raw_gm }
+    pm.players[du].name_len = valid_nlen.to_u8()
+    let i: u64 = 0u64
+    while i < PLAYER_NAME_MAX_BYTES {
+        pm.players[du].name[i] = if i < valid_nlen { raw[off + 68u64 + i] } else { 0u8 }
+        i += 1u64
+    }
+    if has_inv && (is_new || inv_gen == 0u32 || pm.players[du].inv_gen != inv_gen) {
+        let inv_off: u64 = off + PLAYER_SNAPSHOT_HEADER_BYTES
+        let si: u64 = 0u64
+        while si < PLAYER_TOTAL_SLOTS {
+            pm.players[du].slots[si] = decode_stack_le(raw, inv_off + si * PLAYER_SLOT_BYTES)
+            si += 1u64
+        }
+        pm.players[du].inv_gen = inv_gen
+    }
+    true
+}
+
+/// Decodes a little-endian `PlayerSnapshot` starting at offset `0` in `raw`.
+@budget(max_heap_allocs: 0)
+pub fn decode_player_snapshot(mut pm: PlayerMirror, raw: [u8]) -> bool {
+    decode_player_snapshot_at(mut pm, raw, 0u64)
+}
+
+/// Copies up to `out_ids.len()` active player entity IDs into `out_ids` and returns the count written.
+@budget(max_heap_allocs: 0)
+pub fn list_player_ids(pm: PlayerMirror, mut out_ids: [u64]) -> u32 {
+    let take: u64 = if pm.count < out_ids.len() { pm.count } else { out_ids.len() }
+    let i: u64 = 0u64
+    while i < take {
+        out_ids[i] = pm.players[i].entity_id
+        i += 1u64
+    }
+    take.to_u32()
+}

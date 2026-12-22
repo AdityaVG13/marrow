@@ -1,0 +1,970 @@
+namespace datapack
+
+// Pure-Blood Minecraft data-pack and resource-pack compiler targeting `.clot`
+// binary sections 10 (`MTAG` CSR tags), 11 (`MRC2` recipes v2), 12 (`MMDL`
+// compact blockstate/model descriptors), and 13 (`MLOC` multi-locale v2).
+//
+// Zero hardcoded mod identifiers and zero ambient capabilities (`caps: []`).
+
+/// Package contract version for `datapack`.
+pub const DATAPACK_VERSION: u32 = 1u32
+
+/// `.clot` section slot 10 (`MTAG` / `TBL_TAG` CSR tag table).
+pub const SECT_TAG_TABLE: u64 = 10u64
+
+/// `.clot` section slot 11 (`MRCP` v2 / `MRC2` recipe graph).
+pub const SECT_RECIPE_GRAPH: u64 = 11u64
+
+/// `.clot` section slot 12 (`MMDL` v1 compact model and blockstate descriptors).
+pub const SECT_MODELS_PACK: u64 = 12u64
+
+/// `.clot` section slot 13 (`MLOC` v2 multi-locale string tables).
+pub const SECT_LOCALIZATION: u64 = 13u64
+
+/// Default maximum Central Directory entry count accepted when opening a pack ZIP.
+pub const MAX_ZIP_ENTRIES: u32 = 65534u32
+
+/// Default maximum aggregate uncompressed bytes accepted when opening a pack ZIP (256 MiB).
+pub const MAX_ZIP_TOTAL_UNCOMP: u64 = 268435456u64
+
+/// Default maximum uncompressed size of a single ZIP entry read during compilation (16 MiB).
+pub const MAX_ZIP_ENTRY_BYTES: u64 = 16777216u64
+
+/// Default maximum compression ratio enforced when inflating a single ZIP entry.
+pub const MAX_ZIP_RATIO: u32 = 100u32
+
+priv const DP_MAX_JSON_DEPTH: u64 = 64u64
+priv const DP_BOM_0: u8 = 0xEFu8
+priv const DP_BOM_1: u8 = 0xBBu8
+priv const DP_BOM_2: u8 = 0xBFu8
+
+/// Aggregate counts produced by `compile_pack_zip` and `compile_pack_zip_with_options`.
+@derive(Copy, Eq)
+pub struct CompileStats {
+    /// Total entries present in the ZIP Central Directory.
+    pub zip_entries: u32,
+    /// Tag JSON files parsed from the archive.
+    pub tag_files: u32,
+    /// Conventional `c:*` tags seeded prior to archive overlay.
+    pub conventional_tags_seeded: u32,
+    /// Total compiled tags emitted in `mtag` (including empty tags and derived aliases).
+    pub tags_compiled: u32,
+    /// Total flattened `u64` member entries emitted in `mtag`.
+    pub tag_members_compiled: u32,
+    /// Recipe JSON files encountered in the archive.
+    pub recipe_files: u32,
+    /// Recipes excluded because load conditions evaluated to `false`.
+    pub recipes_filtered: u32,
+    /// Total compiled recipes emitted in `mrcp`.
+    pub recipes_compiled: u32,
+    /// Custom-serializer recipes emitted with preserved compact JSON payloads.
+    pub custom_recipes_compiled: u32,
+    /// Model JSON files compiled from the archive.
+    pub model_files: u32,
+    /// Blockstate JSON files compiled from the archive.
+    pub blockstate_files: u32,
+    /// Language files (`.json` and `.lang`) parsed from the archive.
+    pub lang_files: u32,
+    /// Distinct locales emitted in `mloc`.
+    pub locales_compiled: u32,
+    /// Total non-fatal warnings emitted during compilation.
+    pub warning_count: u32,
+}
+
+/// Returns a zero-initialized `CompileStats`.
+pub fn CompileStats.empty() -> CompileStats {
+    CompileStats {
+        zip_entries: 0u32,
+        tag_files: 0u32,
+        conventional_tags_seeded: 0u32,
+        tags_compiled: 0u32,
+        tag_members_compiled: 0u32,
+        recipe_files: 0u32,
+        recipes_filtered: 0u32,
+        recipes_compiled: 0u32,
+        custom_recipes_compiled: 0u32,
+        model_files: 0u32,
+        blockstate_files: 0u32,
+        lang_files: 0u32,
+        locales_compiled: 0u32,
+        warning_count: 0u32,
+    }
+}
+
+/// Output of `compile_pack_zip` containing compiled binary `.clot` sections `10..=13`.
+pub struct DatapackCompileResult {
+    /// Compiled `MTAG` / `TBL_TAG` CSR binary table (section `10`).
+    pub mtag: Vec<u8>,
+    /// Compiled `MRCP` v2 (`MRC2`) binary recipe graph with reverse CSR indexes (section `11`).
+    pub mrcp: Vec<u8>,
+    /// Compiled `MMDL` v1 binary blockstate and model descriptor table (section `12`).
+    pub mmdl: Vec<u8>,
+    /// Compiled `MLOC` v2 multi-locale binary localization table (section `13`).
+    pub mloc: Vec<u8>,
+    /// Aggregate compilation statistics.
+    pub stats: CompileStats,
+    /// Non-fatal diagnostics collected while reading and compiling the archive.
+    pub warnings: Vec<str>,
+}
+
+/// Computes the canonical Marrow `xxh64(id, 0)` identifier hash.
+pub fn id_hash(id: str) -> u64 {
+    std.hash.xxh64(id, 0u64)
+}
+
+/// Compiles a Minecraft data/resource pack ZIP archive into binary `.clot` sections
+/// `10..=13` (`mtag`, `mrcp`, `mmdl`, `mloc`).
+///
+/// Seeds the 296 verified conventional `c:*` tags before overlaying archive entries,
+/// derives `1.7.10` `OreDictionary` aliases for `c:*` tags, evaluates `neoforge:conditions`
+/// strictly against `loaded_mods`, and normalizes `1.21.1` and `26.1.2` ingredients.
+/// On an unreadable or corrupt ZIP archive, returns empty byte vectors with a diagnostic
+/// entry in `warnings`.
+pub fn compile_pack_zip(
+    zip_bytes: [u8],
+    loaded_mods: [u64],
+    mc_code: u32,
+) -> DatapackCompileResult {
+    compile_pack_zip_with_options(zip_bytes, loaded_mods, mc_code, CompileOptions.defaults())
+}
+
+/// Options controlling optional compilation stages in `compile_pack_zip_with_options`.
+@derive(Copy, Eq)
+pub struct CompileOptions {
+    /// Seed the 296 verified conventional `c:*` tags before overlaying archive tags.
+    pub seed_conventional: bool,
+    /// Derive `1.7.10` `OreDictionary` alias tags for `c:*` block and item tags.
+    pub derive_oredict: bool,
+}
+
+/// Returns the default `CompileOptions` (both conventional seeding and `OreDictionary` enabled).
+pub fn CompileOptions.defaults() -> CompileOptions {
+    CompileOptions {
+        seed_conventional: true,
+        derive_oredict: true,
+    }
+}
+
+/// Compiles a Minecraft data/resource pack ZIP archive with explicit `CompileOptions`.
+pub fn compile_pack_zip_with_options(
+    zip_bytes: [u8],
+    loaded_mods: [u64],
+    mc_code: u32,
+    options: CompileOptions,
+) -> DatapackCompileResult {
+    let seed_conventional: bool = options.seed_conventional
+    let derive_oredict: bool = options.derive_oredict
+    let warnings: Vec<str> = Vec.new<str>()
+    let stats: CompileStats = CompileStats.empty()
+    let arch: zip.ZipArchive = try {
+        zip.open_zip(zip_bytes, MAX_ZIP_ENTRIES, MAX_ZIP_TOTAL_UNCOMP)?
+    } catch {
+        err => {
+            warnings.push(dp_concat("zip open failed: ", dp_zip_err_name(err)))
+            stats.warning_count = warnings.len().to_u32()
+            return DatapackCompileResult {
+                mtag: Vec.new<u8>(),
+                mrcp: Vec.new<u8>(),
+                mmdl: Vec.new<u8>(),
+                mloc: Vec.new<u8>(),
+                stats: stats,
+                warnings: move warnings,
+            }
+        },
+    }
+
+    let n: u64 = arch.entries.len()
+    stats.zip_entries = n.to_u32()
+
+    // Sort entry indices lexicographically by path for deterministic overlay order.
+    let order: Vec<u64> = Vec.with_capacity<u64>(n)
+    let oi: u64 = 0u64
+    while oi < n {
+        order.push(oi)
+        oi += 1u64
+    }
+    if n > 1u64 {
+        let ord_slice = order.view_of_mut()
+        std.slice.sort_by(mut ord_slice, |a: u64, b: u64| -> Ordering {
+            let na: [u8] = zip.entry_name(zip_bytes, arch.entries[a])
+            let nb: [u8] = zip.entry_name(zip_bytes, arch.entries[b])
+            let c: Ordering = std.bytes.cmp(na, nb)
+            if c is .Equal {
+                if a < b {
+                    Ordering.Less
+                } else if a > b {
+                    Ordering.Greater
+                } else {
+                    Ordering.Equal
+                }
+            } else {
+                c
+            }
+        })
+    }
+
+    // Partition archive entries by target section.
+    let tag_idxs: Vec<u64> = Vec.new<u64>()
+    let recipe_idxs: Vec<u64> = Vec.new<u64>()
+    let model_idxs: Vec<u64> = Vec.new<u64>()
+    let bstate_idxs: Vec<u64> = Vec.new<u64>()
+    let lang_idxs: Vec<u64> = Vec.new<u64>()
+
+    let si: u64 = 0u64
+    while si < n {
+        let idx: u64 = order[si]
+        let e: zip.ZipEntry = arch.entries[idx]
+        if !e.is_dir && !e.is_symlink {
+            let name_bytes: [u8] = zip.entry_name(zip_bytes, e)
+            if dp_try_slice_to_str(name_bytes) is .Some(name) {
+                if parse_tag_path(name) is .Some(_) {
+                    tag_idxs.push(idx)
+                } else if parse_recipe_path(name) is .Some(_) {
+                    recipe_idxs.push(idx)
+                } else if parse_model_path(name) is .Some(_) {
+                    model_idxs.push(idx)
+                } else if parse_blockstate_path(name) is .Some(_) {
+                    bstate_idxs.push(idx)
+                } else if parse_lang_path(name) is .Some(_) {
+                    lang_idxs.push(idx)
+                }
+            }
+        }
+        si += 1u64
+    }
+
+    // Pass 1: Tags (section 10).
+    let tc: TagCompiler = TagCompiler.new()
+    tc.set_oredict_aliases(derive_oredict)
+    if seed_conventional {
+        let seeded: u64 = seed_conventional_c_tags(mut tc)
+        stats.conventional_tags_seeded = seeded.to_u32()
+    }
+    let ti: u64 = 0u64
+    while ti < tag_idxs.len() {
+        let e: zip.ZipEntry = arch.entries[tag_idxs[ti]]
+        let name_bytes: [u8] = zip.entry_name(zip_bytes, e)
+        if dp_try_slice_to_str(name_bytes) is .Some(name) {
+            if parse_tag_path(name) is .Some((kind, tag_id)) {
+                match dp_read_zip_checked(zip_bytes, e, name, mut warnings) {
+                    .Some(raw) => {
+                        if tc.add_json(kind, tag_id, raw.view_of(), mut warnings) {
+                            stats.tag_files += 1u32
+                        }
+                    },
+                    .None => {},
+                }
+            }
+        }
+        ti += 1u64
+    }
+    let mtag: Vec<u8> = tc.finish(mut warnings)
+    stats.tags_compiled = mtag_tag_count(mtag.view_of())
+    stats.tag_members_compiled = mtag_member_count(mtag.view_of())
+
+    // Pass 2: Recipes (section 11), evaluating `neoforge:conditions` against `loaded_mods` and `mtag`.
+    let rc: RecipeCompiler = RecipeCompiler.new(mc_code)
+    let ri: u64 = 0u64
+    while ri < recipe_idxs.len() {
+        let e: zip.ZipEntry = arch.entries[recipe_idxs[ri]]
+        let name_bytes: [u8] = zip.entry_name(zip_bytes, e)
+        if dp_try_slice_to_str(name_bytes) is .Some(name) {
+            if parse_recipe_path(name) is .Some(recipe_id) {
+                match dp_read_zip_checked(zip_bytes, e, name, mut warnings) {
+                    .Some(raw) => {
+                        stats.recipe_files += 1u32
+                        let _ = rc.add_json(
+                            recipe_id,
+                            raw.view_of(),
+                            loaded_mods,
+                            mtag.view_of(),
+                            mut warnings,
+                        )
+                    },
+                    .None => {},
+                }
+            }
+        }
+        ri += 1u64
+    }
+    stats.recipes_filtered = rc.filtered_count()
+    stats.custom_recipes_compiled = rc.custom_count()
+    let mrcp: Vec<u8> = rc.finish_with_tags(mtag.view_of())
+    stats.recipes_compiled = mrcp2_recipe_count(mrcp.view_of())
+
+    // Pass 3: Models and blockstates (section 12).
+    let mc: ModelCompiler = ModelCompiler.new()
+    let mi: u64 = 0u64
+    while mi < model_idxs.len() {
+        let e: zip.ZipEntry = arch.entries[model_idxs[mi]]
+        let name_bytes: [u8] = zip.entry_name(zip_bytes, e)
+        if dp_try_slice_to_str(name_bytes) is .Some(name) {
+            if parse_model_path(name) is .Some(model_id) {
+                match dp_read_zip_checked(zip_bytes, e, name, mut warnings) {
+                    .Some(raw) => {
+                        if mc.add_model_json(model_id, raw.view_of(), mut warnings) {
+                            stats.model_files += 1u32
+                        }
+                    },
+                    .None => {},
+                }
+            }
+        }
+        mi += 1u64
+    }
+    let bi: u64 = 0u64
+    while bi < bstate_idxs.len() {
+        let e: zip.ZipEntry = arch.entries[bstate_idxs[bi]]
+        let name_bytes: [u8] = zip.entry_name(zip_bytes, e)
+        if dp_try_slice_to_str(name_bytes) is .Some(name) {
+            if parse_blockstate_path(name) is .Some(block_id) {
+                match dp_read_zip_checked(zip_bytes, e, name, mut warnings) {
+                    .Some(raw) => {
+                        if mc.add_blockstate_json(block_id, raw.view_of(), mut warnings) {
+                            stats.blockstate_files += 1u32
+                        }
+                    },
+                    .None => {},
+                }
+            }
+        }
+        bi += 1u64
+    }
+    let mmdl: Vec<u8> = mc.finish()
+
+    // Pass 4: Locales (section 13).
+    let lc: LocaleCompiler = LocaleCompiler.new()
+    let li: u64 = 0u64
+    while li < lang_idxs.len() {
+        let e: zip.ZipEntry = arch.entries[lang_idxs[li]]
+        let name_bytes: [u8] = zip.entry_name(zip_bytes, e)
+        if dp_try_slice_to_str(name_bytes) is .Some(name) {
+            if parse_lang_path(name) is .Some((locale_code, is_json)) {
+                match dp_read_zip_checked(zip_bytes, e, name, mut warnings) {
+                    .Some(raw) => {
+                        let ok: bool = if is_json {
+                            lc.add_json(locale_code, raw.view_of(), mut warnings)
+                        } else {
+                            lc.add_lang_17(locale_code, raw.view_of(), mut warnings)
+                        }
+                        if ok {
+                            stats.lang_files += 1u32
+                        }
+                    },
+                    .None => {},
+                }
+            }
+        }
+        li += 1u64
+    }
+    let mloc: Vec<u8> = lc.finish()
+    stats.locales_compiled = mloc2_locale_count(mloc.view_of()).to_u32()
+
+    stats.warning_count = warnings.len().to_u32()
+    DatapackCompileResult {
+        mtag: move mtag,
+        mrcp: move mrcp,
+        mmdl: move mmdl,
+        mloc: move mloc,
+        stats: stats,
+        warnings: move warnings,
+    }
+}
+
+priv fn dp_read_zip_checked(
+    zip_bytes: [u8],
+    e: zip.ZipEntry,
+    name: str,
+    mut warnings: Vec<str>,
+) -> Option<Vec<u8>> {
+    try {
+        .Some(zip.read_entry(zip_bytes, e, MAX_ZIP_ENTRY_BYTES, MAX_ZIP_RATIO)?)
+    } catch {
+        err => {
+            warnings.push(dp_concat3("skipped zip entry ", name, dp_concat(": ", dp_zip_err_name(err))))
+            .None
+        },
+    }
+}
+
+priv fn dp_zip_err_name(err: zip.ZipError) -> str {
+    match err {
+        .Truncated => "truncated",
+        .BadEocd => "bad eocd",
+        .BadCentralDir => "bad central directory",
+        .BadLocalHeader => "bad local header",
+        .UnsupportedMethod => "unsupported method",
+        .Zip64Unsupported => "zip64 unsupported",
+        .ZipBomb => "zip bomb limit exceeded",
+        .UnsafePath => "unsafe path",
+        .SymlinkRejected => "symlink rejected",
+        .BadCrc => "bad crc32",
+        .TooManyEntries => "too many entries",
+        .DuplicateEntry => "duplicate entry",
+        .BadName => "bad name",
+        .CompressFailed => "compress failed",
+    }
+}
+
+/// Returns `true` when `mc_code` matches a known Marrow Minecraft target version constant.
+pub fn is_known_mc_code(mc_code: u32) -> bool {
+    mc_code == wire.MC_1_7_10 || mc_code == wire.MC_1_21_1 || mc_code == wire.MC_26_1_2
+}
+
+// ---------------------------------------------------------------------------
+// Shared internal helpers (pure `caps: []`)
+// ---------------------------------------------------------------------------
+
+priv fn dp_strip_utf8_bom(raw: [u8]) -> [u8] from { raw } {
+    if raw.len() >= 3u64
+        && raw[0u64] == DP_BOM_0
+        && raw[1u64] == DP_BOM_1
+        && raw[2u64] == DP_BOM_2
+    {
+        raw[3u64..raw.len()]
+    } else {
+        raw
+    }
+}
+
+priv fn dp_hex_nibble(c: u8) -> Option<u32> {
+    if c >= '0' && c <= '9' {
+        .Some((c - '0').to_u32())
+    } else if c >= 'a' && c <= 'f' {
+        .Some((c - 'a').to_u32() + 10u32)
+    } else if c >= 'A' && c <= 'F' {
+        .Some((c - 'A').to_u32() + 10u32)
+    } else {
+        .None
+    }
+}
+
+priv fn dp_parse_hex4(raw: [u8], i: u64) -> Option<u32> {
+    let n: u64 = raw.len()
+    if n < 4u64 || i > n - 4u64 {
+        return .None
+    }
+    let h0: u32 = match dp_hex_nibble(raw[i]) { .Some(v) => v, .None => return .None }
+    let h1: u32 = match dp_hex_nibble(raw[i + 1u64]) { .Some(v) => v, .None => return .None }
+    let h2: u32 = match dp_hex_nibble(raw[i + 2u64]) { .Some(v) => v, .None => return .None }
+    let h3: u32 = match dp_hex_nibble(raw[i + 3u64]) { .Some(v) => v, .None => return .None }
+    .Some((h0 << 12u32) | (h1 << 8u32) | (h2 << 4u32) | h3)
+}
+
+priv fn dp_json_raw_escapes_valid(raw: [u8]) -> bool {
+    let n: u64 = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        if raw[i] != '\\' {
+            i += 1u64
+            continue
+        }
+        if i + 1u64 >= n {
+            return false
+        }
+        if raw[i + 1u64] != 'u' {
+            i += 2u64
+            continue
+        }
+        let code: u32 = match dp_parse_hex4(raw, i + 2u64) {
+            .Some(v) => v,
+            .None => return false,
+        }
+        i += 6u64
+        if code >= 0xDC00u32 && code <= 0xDFFFu32 {
+            return false
+        }
+        if code >= 0xD800u32 && code <= 0xDBFFu32 {
+            if n - i < 6u64 || raw[i] != '\\' || raw[i + 1u64] != 'u' {
+                return false
+            }
+            let low: u32 = match dp_parse_hex4(raw, i + 2u64) {
+                .Some(v) => v,
+                .None => return false,
+            }
+            if low < 0xDC00u32 || low > 0xDFFFu32 {
+                return false
+            }
+            i += 6u64
+        }
+    }
+    true
+}
+
+priv fn dp_json_within_depth(body: [u8], max_depth: u64) -> bool {
+    if max_depth == 0u64 {
+        return false
+    }
+    let start: u64 = std.json.skip_ws(body, 0u64)
+    if start >= body.len() {
+        return false
+    }
+    let base_depth: u64 = if max_depth < std.json.MAX_DEPTH {
+        std.json.MAX_DEPTH - max_depth
+    } else {
+        0u64
+    }
+    try {
+        std.json.check_depth_at(body, start, base_depth)?
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+priv fn dp_is_valid_json_object(raw: [u8]) -> bool {
+    let body: [u8] = dp_strip_utf8_bom(raw)
+    if !std.bytes.is_valid_utf8(body) || !dp_json_within_depth(body, DP_MAX_JSON_DEPTH) {
+        return false
+    }
+    let c: std.json.Cursor = std.json.Cursor.new(body)
+    let kind: std.json.Kind = try {
+        c.kind()?
+    } catch {
+        std.json.Bad { .. } => return false,
+    }
+    if !(kind is .Object) {
+        return false
+    }
+    let ok: bool = try {
+        c.skip_value()?
+        c.at_end()
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    ok && dp_json_raw_escapes_valid(body)
+}
+
+priv fn dp_trim_ascii_ws(raw: [u8]) -> [u8] from { raw } {
+    let start: u64 = 0u64
+    let end: u64 = raw.len()
+    while start < end
+        && (raw[start] == ' ' || raw[start] == '\t' || raw[start] == '\r' || raw[start] == '\n')
+    {
+        start += 1u64
+    }
+    while end > start
+        && (raw[end - 1u64] == ' ' || raw[end - 1u64] == '\t' || raw[end - 1u64] == '\r' || raw[end - 1u64] == '\n')
+    {
+        end -= 1u64
+    }
+    raw[start..end]
+}
+
+priv fn dp_push_json_escaped(mut out: std.bytes.Bytes, raw: [u8]) {
+    let hex: [u8] = "0123456789abcdef"
+    out.push_byte('"')
+    let n: u64 = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = raw[i]
+        if c == '"' {
+            out.push_str("\\\"")
+        } else if c == '\\' {
+            out.push_str("\\\\")
+        } else if c == '\n' {
+            out.push_str("\\n")
+        } else if c == '\r' {
+            out.push_str("\\r")
+        } else if c == '\t' {
+            out.push_str("\\t")
+        } else if c < 0x20u8 {
+            out.push_str("\\u00")
+            out.push_byte(hex[(c >> 4u8).to_u64()])
+            out.push_byte(hex[(c & 0x0Fu8).to_u64()])
+        } else {
+            out.push_byte(c)
+        }
+        i += 1u64
+    }
+    out.push_byte('"')
+}
+
+priv fn dp_emit_minified(cur: std.json.Cursor, depth: u64, mut out: std.bytes.Bytes) -> bool {
+    if depth > DP_MAX_JSON_DEPTH {
+        return false
+    }
+    let kind: std.json.Kind = try {
+        cur.kind()?
+    } catch {
+        std.json.Bad { .. } => return false,
+    }
+    if ((kind is .Array) || (kind is .Object)) && depth >= DP_MAX_JSON_DEPTH {
+        return false
+    }
+    match kind {
+        .Null => {
+            out.push_str("null")
+            true
+        },
+        .Bool => {
+            let b: bool = try {
+                cur.as_bool()?
+            } catch {
+                std.json.Bad { .. } => return false,
+            }
+            out.push_str(if b { "true" } else { "false" })
+            true
+        },
+        .Number => {
+            let r: [u8] = try {
+                cur.raw()?
+            } catch {
+                std.json.Bad { .. } => return false,
+            }
+            out.push_bytes(dp_trim_ascii_ws(r))
+            true
+        },
+        .Str => {
+            let s: str = try {
+                cur.as_str()?
+            } catch {
+                std.json.Bad { .. } => return false,
+            }
+            dp_push_json_escaped(mut out, s)
+            true
+        },
+        .Array => {
+            out.push_byte('[')
+            let it: std.json.Cursor = cur
+            let first: bool = true
+            loop {
+                let el_opt: Option<std.json.Cursor> = try {
+                    it.next_elem()?
+                } catch {
+                    std.json.Bad { .. } => return false,
+                }
+                match el_opt {
+                    .None => break,
+                    .Some(el) => {
+                        if !first {
+                            out.push_byte(',')
+                        }
+                        first = false
+                        if !dp_emit_minified(el, depth + 1u64, mut out) {
+                            return false
+                        }
+                    },
+                }
+            }
+            out.push_byte(']')
+            true
+        },
+        .Object => {
+            out.push_byte('{')
+            let it: std.json.Cursor = cur
+            let first: bool = true
+            loop {
+                let f_opt: Option<std.json.Field> = try {
+                    it.next_field()?
+                } catch {
+                    std.json.Bad { .. } => return false,
+                }
+                match f_opt {
+                    .None => break,
+                    .Some(f) => {
+                        let k: str = try {
+                            f.key_str()?
+                        } catch {
+                            std.json.Bad { .. } => return false,
+                        }
+                        if !first {
+                            out.push_byte(',')
+                        }
+                        first = false
+                        dp_push_json_escaped(mut out, k)
+                        out.push_byte(':')
+                        if !dp_emit_minified(f.value, depth + 1u64, mut out) {
+                            return false
+                        }
+                    },
+                }
+            }
+            out.push_byte('}')
+            true
+        },
+    }
+}
+
+priv fn dp_bytes_to_str_lossy(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => std.text.from_utf8_lossy(b.view_of()),
+    }
+}
+
+priv fn dp_try_slice_to_str(raw: [u8]) -> Option<str> {
+    try {
+        .Some(std.text.from_utf8_slice(raw)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn dp_concat(a: str, b: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(a.len() + b.len())
+    out.push_str(a)
+    out.push_str(b)
+    dp_bytes_to_str_lossy(out)
+}
+
+priv fn dp_concat3(a: str, b: str, c: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(a.len() + b.len() + c.len())
+    out.push_str(a)
+    out.push_str(b)
+    out.push_str(c)
+    dp_bytes_to_str_lossy(out)
+}
+
+priv fn dp_has_byte(raw: [u8], needle: u8) -> bool {
+    let n: u64 = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        if raw[i] == needle {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Normalizes a Minecraft resource identifier by prepending `minecraft:` when no `:` is present.
+priv fn dp_norm_id(raw: [u8]) -> str {
+    if raw.len() == 0u64 {
+        return ""
+    }
+    if dp_has_byte(raw, ':') {
+        match dp_try_slice_to_str(raw) {
+            .Some(s) => s,
+            .None => std.text.from_utf8_lossy(raw),
+        }
+    } else {
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(10u64 + raw.len())
+        out.push_str("minecraft:")
+        out.push_bytes(raw)
+        dp_bytes_to_str_lossy(out)
+    }
+}
+
+/// Hashes a Minecraft resource identifier after applying the default `minecraft:` namespace.
+priv fn dp_hash_norm_id(raw: [u8]) -> u64 {
+    if raw.len() == 0u64 {
+        return 0u64
+    }
+    if dp_has_byte(raw, ':') {
+        std.hash.xxh64(raw, 0u64)
+    } else {
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(10u64 + raw.len())
+        out.push_str("minecraft:")
+        out.push_bytes(raw)
+        std.hash.xxh64(out.view_of(), 0u64)
+    }
+}
+
+priv fn dp_make_ns_id(ns: [u8], rest: [u8]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ns.len() + 1u64 + rest.len())
+    out.push_bytes(ns)
+    out.push_byte(':')
+    out.push_bytes(rest)
+    dp_bytes_to_str_lossy(out)
+}
+
+priv fn dp_find_byte_from(raw: [u8], start: u64, needle: u8) -> Option<u64> {
+    let n: u64 = raw.len()
+    let i: u64 = start
+    while i < n {
+        if raw[i] == needle {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn dp_contains_u64(xs: [u64], target: u64) -> bool {
+    let n: u64 = xs.len()
+    let i: u64 = 0u64
+    while i < n {
+        if xs[i] == target {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn dp_bsearch_u64(keys: [u64], target: u64) -> Option<u64> {
+    let lo: u64 = 0u64
+    let hi: u64 = keys.len()
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let v: u64 = keys[mid]
+        if v < target {
+            lo = mid + 1u64
+        } else if v > target {
+            hi = mid
+        } else {
+            return .Some(mid)
+        }
+    }
+    .None
+}
+
+priv fn dp_sort_dedup_u64(mut v: Vec<u64>) {
+    let n: u64 = v.len()
+    if n <= 1u64 {
+        return
+    }
+    let slice = v.view_of_mut()
+    std.slice.sort_u64(mut slice)
+    let write: u64 = 1u64
+    let read: u64 = 1u64
+    while read < n {
+        if v[read] != v[write - 1u64] {
+            v[write] = v[read]
+            write += 1u64
+        }
+        read += 1u64
+    }
+    while v.len() > write {
+        try {
+            let _ = v.pop()?
+        } catch {
+            std.NotFound { .. } => break,
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv struct DpPair64 {
+    pub k: u64,
+    pub v: u64,
+}
+
+@derive(Copy, Eq)
+priv struct DpPair6432 {
+    pub k: u64,
+    pub v: u32,
+}
+
+priv fn dp_sort_pairs_64(mut pairs: Vec<DpPair64>) {
+    let n: u64 = pairs.len()
+    if n <= 1u64 {
+        return
+    }
+    let s = pairs.view_of_mut()
+    std.slice.sort_by(mut s, |a: DpPair64, b: DpPair64| -> Ordering {
+        if a.k < b.k {
+            Ordering.Less
+        } else if a.k > b.k {
+            Ordering.Greater
+        } else if a.v < b.v {
+            Ordering.Less
+        } else if a.v > b.v {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    })
+}
+
+priv fn dp_sort_pairs_6432(mut pairs: Vec<DpPair6432>) {
+    let n: u64 = pairs.len()
+    if n <= 1u64 {
+        return
+    }
+    let s = pairs.view_of_mut()
+    std.slice.sort_by(mut s, |a: DpPair6432, b: DpPair6432| -> Ordering {
+        if a.k < b.k {
+            Ordering.Less
+        } else if a.k > b.k {
+            Ordering.Greater
+        } else if a.v < b.v {
+            Ordering.Less
+        } else if a.v > b.v {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    })
+}
+
+priv fn dp_ascii_upper(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' {
+        b - 32u8
+    } else {
+        b
+    }
+}
+
+priv fn dp_is_valid_ident_bytes(raw: [u8]) -> bool {
+    raw.len() > 0u64 && !dp_has_byte(raw, '/') && !dp_has_byte(raw, ':')
+}
+
+priv fn dp_cursor_as_u32_clamped(c: std.json.Cursor, fallback: u32) -> u32 {
+    let kind: std.json.Kind = try {
+        c.kind()?
+    } catch {
+        std.json.Bad { .. } => return fallback,
+    }
+    if !(kind is .Number) {
+        return fallback
+    }
+    try {
+        let v: u64 = c.as_u64()?
+        if v > 0xFFFFFFFFu64 { 0xFFFFFFFFu32 } else { v.to_u32() }
+    } catch {
+        std.json.Bad { .. } => {
+            try {
+                let f: f64 = c.as_f64()?
+                if f != f || f <= 0.0 {
+                    0u32
+                } else if f >= 4294967295.0 {
+                    0xFFFFFFFFu32
+                } else {
+                    f.to_u32()
+                }
+            } catch {
+                std.json.Bad { .. } => fallback,
+            }
+        },
+    }
+}
+
+priv fn dp_cursor_as_f32_finite(c: std.json.Cursor, fallback: f32) -> f32 {
+    let kind: std.json.Kind = try {
+        c.kind()?
+    } catch {
+        std.json.Bad { .. } => return fallback,
+    }
+    if !(kind is .Number) {
+        return fallback
+    }
+    try {
+        let f: f64 = c.as_f64()?
+        if f != f || f > 1.0e12 || f < -1.0e12 {
+            fallback
+        } else {
+            f.to_f32()
+        }
+    } catch {
+        std.json.Bad { .. } => fallback,
+    }
+}
+
+priv fn dp_push_f32_le(mut out: std.bytes.Bytes, v: f32) {
+    out.push_u32_le(std.f32.to_bits(v))
+}
+
+priv fn dp_load_f32_le(raw: [u8], at: u64) -> f32 {
+    std.f32.from_bits(std.bytes.load_u32_le(raw, at))
+}
+
+priv fn dp_clone_vec_u8(raw: [u8]) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    if raw.len() > 0u64 {
+        out.push_bytes(raw)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

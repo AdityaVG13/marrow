@@ -1,0 +1,294 @@
+namespace bcfg
+
+// Unit, preservation, BOM, CRLF, duplicate, injection-rejection, and `@budget`
+// tests for `OptionsDoc` (`options.blood`).
+
+priv fn opt_str_with_nul(before: str, after: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str(before)
+    b.push_byte(0u8)
+    b.push_str(after)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn opt_zero_alloc_probe(doc: OptionsDoc) -> u64 {
+    let acc: u64 = 0u64
+    if is_valid_options_key("renderDistance", ':') {
+        acc += 1u64
+    }
+    if is_valid_options_key("render.exposure", '=') {
+        acc += 2u64
+    }
+    if !is_valid_options_key("bad\nkey", ':') {
+        acc += 4u64
+    }
+    if !is_valid_options_key("bad:key", ':') {
+        acc += 8u64
+    }
+    if !is_valid_options_value("bad\rval") {
+        acc += 16u64
+    }
+    if doc.has("renderDistance") {
+        acc += 32u64
+    }
+    if !doc.has("missingKey") {
+        acc += 64u64
+    }
+    acc
+}
+
+test "options_colon_preserves_comments_order_and_updates_in_place" {
+    let src: str = "# Minecraft options\n"
+        .concat("\n")
+        .concat("version:4189\n")
+        .concat("; keep this comment\n")
+        .concat("renderDistance:12\n")
+        .concat("lastServer:127.0.0.1:25565\n")
+        .concat("soundCategory_master:0.8\n")
+        .concat("// trailing note\n")
+
+    let doc: OptionsDoc = parse_options(src, ':')
+    assert doc.separator() == ':'
+    assert !doc.has_bom()
+    assert doc.warnings.len() == 0u64
+    assert doc.len() == 4u64
+    assert doc.line_count() == 8u64
+    assert !doc.is_empty()
+    assert doc.encode() == src
+    assert encode_options(doc) == src
+
+    assert doc.get("version") == .Some("4189")
+    assert doc.get("renderDistance") == .Some("12")
+    assert doc.get("lastServer") == .Some("127.0.0.1:25565")
+    assert doc.get("soundCategory_master") == .Some("0.8")
+    assert doc.get("missing") == .None
+    assert doc.get_or("missing", "fallback") == "fallback"
+
+    // Update existing line in place and append a new key.
+    assert doc.set("renderDistance", "8")
+    assert doc.set("soundCategory_master", "0.0")
+    assert doc.set("tutorialStep", "none")
+    assert doc.len() == 5u64
+    assert doc.line_count() == 9u64
+
+    let expected: str = "# Minecraft options\n"
+        .concat("\n")
+        .concat("version:4189\n")
+        .concat("; keep this comment\n")
+        .concat("renderDistance:8\n")
+        .concat("lastServer:127.0.0.1:25565\n")
+        .concat("soundCategory_master:0.0\n")
+        .concat("// trailing note\n")
+        .concat("tutorialStep:none\n")
+    assert doc.encode() == expected
+
+    // Remove existing and missing keys.
+    assert doc.remove("lastServer")
+    assert !doc.remove("lastServer")
+    assert doc.get("lastServer") == .None
+    assert doc.len() == 4u64
+    assert doc.line_count() == 8u64
+
+    let after_rm: str = "# Minecraft options\n"
+        .concat("\n")
+        .concat("version:4189\n")
+        .concat("; keep this comment\n")
+        .concat("renderDistance:8\n")
+        .concat("soundCategory_master:0.0\n")
+        .concat("// trailing note\n")
+        .concat("tutorialStep:none\n")
+    assert doc.encode() == after_rm
+}
+
+test "options_equals_preserves_spacing_sections_and_colons_in_keys" {
+    let src: str = "# Marrow config\n"
+        .concat("[render]\n")
+        .concat("  exposure = 1.25  \n")
+        .concat("bloom=true\n")
+        .concat("shader:pack = /opt/packs/a=b:c\n")
+
+    let doc: OptionsDoc = parse_options(src, '=')
+    assert doc.warnings.len() == 0u64
+    assert doc.len() == 3u64
+    assert doc.line_count() == 5u64
+    // Untouched line retains trailing spaces verbatim.
+    assert doc.encode() == src
+
+    assert doc.get("exposure") == .Some("1.25")
+    assert doc.get("bloom") == .Some("true")
+    assert doc.get("shader:pack") == .Some("/opt/packs/a=b:c")
+
+    // Updating exposure keeps indentation and ` = ` spacing; untouched lines stay intact.
+    assert doc.set("exposure", "2.0")
+    assert doc.set("shadows", "false")
+    let expected: str = "# Marrow config\n"
+        .concat("[render]\n")
+        .concat("  exposure = 2.0\n")
+        .concat("bloom=true\n")
+        .concat("shader:pack = /opt/packs/a=b:c\n")
+        .concat("shadows=false\n")
+    assert doc.encode() == expected
+}
+
+test "options_colon_preserves_value_whitespace_and_empty_values" {
+    let src: str = "lastServer:\nlabel: spaced \nempty_eq:a=b\n"
+    let doc: OptionsDoc = parse_options(src, ':')
+    assert doc.get("lastServer") == .Some("")
+    assert doc.get("label") == .Some(" spaced ")
+    assert doc.get("empty_eq") == .Some("a=b")
+    assert doc.encode() == src
+}
+
+test "options_bom_and_crlf_and_trailing_newline" {
+    let bom_src: str = make_with_bom("version:4189\r\nfov:0.5\r\n")
+    let doc: OptionsDoc = parse_options(bom_src, ':')
+    assert doc.has_bom()
+    assert doc.warnings.len() == 0u64
+    assert doc.get("version") == .Some("4189")
+    assert doc.get("fov") == .Some("0.5")
+    assert doc.encode() == "version:4189\nfov:0.5\n"
+
+    // Only a single leading BOM is stripped.
+    let double_bom: str = make_with_bom(make_with_bom("version:1\n"))
+    let ddoc: OptionsDoc = parse_options(double_bom, ':')
+    assert ddoc.has_bom()
+    assert ddoc.get("version") == .None
+    assert ddoc.warnings.len() == 1u64
+
+    // BOM-only document is empty and starts with trailing newline enabled for appends.
+    let only_bom: OptionsDoc = parse_options(make_with_bom(""), ':')
+    assert only_bom.has_bom()
+    assert only_bom.is_empty()
+    assert only_bom.encode() == ""
+    assert only_bom.set("a", "1")
+    assert only_bom.encode() == "a:1\n"
+
+    // No trailing newline preserved across untouched encode, update, and append.
+    let no_nl: OptionsDoc = parse_options("a:1\nb:2", ':')
+    assert no_nl.encode() == "a:1\nb:2"
+    assert no_nl.set("a", "10")
+    assert no_nl.encode() == "a:10\nb:2"
+    assert no_nl.set("c", "3")
+    assert no_nl.encode() == "a:10\nb:2\nc:3"
+
+    // Blank lines and empty document round-trip cleanly.
+    let empty_doc: OptionsDoc = parse_options("", '=')
+    assert empty_doc.is_empty()
+    assert empty_doc.line_count() == 0u64
+    assert empty_doc.encode() == ""
+    assert empty_doc.set("k", "v")
+    assert empty_doc.encode() == "k=v\n"
+    assert empty_doc.remove("k")
+    assert empty_doc.encode() == ""
+}
+
+test "options_duplicates_last_wins_and_dedup_on_set_and_remove" {
+    let src: str = "# hdr\na:1\nb:2\na:3\nc:4\n"
+    let doc: OptionsDoc = parse_options(src, ':')
+    assert doc.get("a") == .Some("3")
+    assert doc.encode() == src
+
+    let ks: Vec<str> = doc.keys()
+    assert ks.len() == 3u64
+    assert ks[0u64] == "a"
+    assert ks[1u64] == "b"
+    assert ks[2u64] == "c"
+
+    // set updates first occurrence in place and removes later duplicates.
+    assert doc.set("a", "99")
+    assert doc.get("a") == .Some("99")
+    assert doc.len() == 3u64
+    assert doc.encode() == "# hdr\na:99\nb:2\nc:4\n"
+
+    // remove drops every duplicate occurrence.
+    let doc2: OptionsDoc = parse_options("x=1\ny=2\nx=3\nx=4\n", '=')
+    assert doc2.remove("x")
+    assert doc2.get("x") == .None
+    assert doc2.len() == 1u64
+    assert doc2.encode() == "y=2\n"
+}
+
+test "options_rejects_injection_and_atomic_merge_overrides" {
+    let base: str = "# keep\na:1\nb:2\n"
+    let doc: OptionsDoc = parse_options(base, ':')
+
+    // Key rejection cases.
+    assert !doc.set("", "1")
+    assert !doc.set(" a", "1")
+    assert !doc.set("a ", "1")
+    assert !doc.set("#comment", "1")
+    assert !doc.set(";comment", "1")
+    assert !doc.set("//comment", "1")
+    assert !doc.set("a:b", "1")
+    assert !doc.set("a\nb", "1")
+    assert !doc.set("a\rb", "1")
+    assert !doc.set(opt_str_with_nul("a", "b"), "1")
+    assert !doc.set(make_with_bom("a"), "1")
+
+    // Value rejection cases.
+    assert !doc.set("a", "1\ninjected:true")
+    assert !doc.set("a", "1\rinjected:true")
+    assert !doc.set("a", opt_str_with_nul("1", "2"))
+
+    // Document must remain completely untouched after every rejected write.
+    assert doc.encode() == base
+
+    // Atomic merge_overrides rejects the whole batch if any pair is invalid.
+    let bad_batch: [(str, str); 2] = [("a", "9"), ("c", "ok\nspoof:1")]
+    assert !doc.merge_overrides(bad_batch)
+    assert doc.encode() == base
+
+    // Valid merge_overrides applies updates in place and appends new keys in order.
+    let good_batch: [(str, str); 3] = [("b", "20"), ("c", "30"), ("b", "25")]
+    assert doc.merge_overrides(good_batch)
+    assert doc.encode() == "# keep\na:1\nb:25\nc:30\n"
+
+    // Parse-time NUL and bare CR lines are dropped with warnings instead of smuggled.
+    let dirty: str = "ok:1\n".concat(opt_str_with_nul("nul", ":2")).concat("\nbare:3\rspoof:4\nafter:5\n")
+    let parsed: OptionsDoc = parse_options(dirty, ':')
+    assert parsed.warnings.len() == 2u64
+    assert parsed.get("ok") == .Some("1")
+    assert parsed.get("after") == .Some("5")
+    assert parsed.get("bare") == .None
+    assert parsed.get("spoof") == .None
+    assert parsed.encode() == "ok:1\nafter:5\n"
+
+    // Invalid separator fails closed without splitting lines.
+    let bad_sep: OptionsDoc = parse_options("a\nb\n", '\n')
+    assert bad_sep.warnings.len() == 1u64
+    assert bad_sep.is_empty()
+    assert !bad_sep.set("a", "1")
+}
+
+test "options_separator_empty_key_and_empty_merge_edges" {
+    assert is_valid_options_sep(':')
+    assert is_valid_options_sep('=')
+    assert !is_valid_options_sep(0u8)
+    assert !is_valid_options_sep(' ')
+    assert !is_valid_options_sep(0x7Fu8)
+    assert !is_valid_options_sep(0x80u8)
+
+    let doc: OptionsDoc = parse_options(":orphan\na=b:c\n", ':')
+    assert doc.warnings.len() == 1u64
+    assert doc.len() == 1u64
+    assert doc.get("") == .None
+    assert doc.get("a=b") == .Some("c")
+    assert doc.encode() == ":orphan\na=b:c\n"
+
+    let empty_overrides: [(str, str); 0] = []
+    assert doc.merge_overrides(empty_overrides)
+    assert doc.encode() == ":orphan\na=b:c\n"
+
+    let eof_cr: OptionsDoc = parse_options("ok:1\nbad:2\r", ':')
+    assert eof_cr.warnings.len() == 1u64
+    assert eof_cr.get("ok") == .Some("1")
+    assert eof_cr.get("bad") == .None
+    assert eof_cr.encode() == "ok:1"
+}
+
+test "options_zero_alloc_probe_and_utf8" {
+    let doc: OptionsDoc = parse_options("renderDistance:12\nlang:日本語\n", ':')
+    assert doc.get("lang") == .Some("日本語")
+    assert opt_zero_alloc_probe(doc) == 127u64
+}

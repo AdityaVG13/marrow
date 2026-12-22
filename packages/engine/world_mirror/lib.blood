@@ -1,0 +1,446 @@
+namespace world_mirror
+
+// Live Minecraft world mirror umbrella (`WorldMirror`), shared coordinate/face
+// constants, open-addressed `RedstoneOverrides`, and internal hashing helpers.
+//
+// Replaces the sparse `marrow.SimState` copy inside `packages/runtime` with
+// flat, cache-friendly, dimension-aware storage for chunk sections, entities,
+// isolated per-player inventories, and exposed block-entity transfer ports.
+
+/// Canonical downward face index (`-Y`, normal `(0, -1, 0)`).
+pub const FACE_DOWN: u8 = chunk.FACE_DOWN
+
+/// Canonical upward face index (`+Y`, normal `(0, 1, 0)`).
+pub const FACE_UP: u8 = chunk.FACE_UP
+
+/// Canonical northward face index (`-Z`, normal `(0, 0, -1)`).
+pub const FACE_NORTH: u8 = chunk.FACE_NORTH
+
+/// Canonical southward face index (`+Z`, normal `(0, 0, 1)`).
+pub const FACE_SOUTH: u8 = chunk.FACE_SOUTH
+
+/// Canonical westward face index (`-X`, normal `(-1, 0, 0)`).
+pub const FACE_WEST: u8 = chunk.FACE_WEST
+
+/// Canonical eastward face index (`+X`, normal `(1, 0, 0)`).
+pub const FACE_EAST: u8 = chunk.FACE_EAST
+
+/// Number of canonical cube faces (`FACE_DOWN..FACE_EAST`).
+pub const FACE_COUNT: u8 = chunk.FACE_COUNT
+
+/// Sentinel face value representing no entry face (ray origin inside shape) or un-sided access.
+pub const FACE_NONE: u8 = 255u8
+
+/// Canonical Overworld dimension identifier (`0`).
+pub const DIM_OVERWORLD: i32 = 0i32
+
+/// Canonical Nether dimension identifier (`-1`).
+pub const DIM_NETHER: i32 = -1i32
+
+/// Canonical End dimension identifier (`1`).
+pub const DIM_END: i32 = 1i32
+
+/// Maximum vanilla redstone signal strength (`15`).
+pub const REDSTONE_MAX: u8 = 15u8
+
+/// Number of game ticks in one full Minecraft day-night cycle (`24,000`).
+pub const DAY_TICKS: i64 = 24000i64
+
+/// Default initial slot capacity for `RedstoneOverrides`.
+pub const DEFAULT_REDSTONE_CAP: u64 = 64u64
+
+/// Maximum number of entries supported by `RedstoneOverrides`.
+pub const MAX_REDSTONE_OVERRIDES: u64 = 65536u64
+
+/// Minimum `HostFrame` slice length required by `sync_frame_scalars`.
+priv const WM_FRAME_SCALARS_END: u64 = 0x150u64
+
+/// Internal sentinel index marking an absent slot or null linked-list pointer.
+priv const WM_NONE_U32: u32 = 0xFFFF_FFFFu32
+
+/// Golden-ratio 64-bit mixing constant used for open-addressed table hashing.
+priv const WM_HASH_SEED: u64 = 0x9E37_79B9_7F4A_7C15u64
+
+priv fn wm_next_pow2(val: u64, lo: u64, hi: u64) -> u64 {
+    if val <= lo {
+        return lo
+    }
+    if val >= hi {
+        return hi
+    }
+    let p: u64 = lo
+    while p < val && p < hi {
+        p = p << 1u32
+    }
+    if p > hi { hi } else { p }
+}
+
+priv fn wm_clamp_u64(val: u64, lo: u64, hi: u64) -> u64 {
+    if val < lo {
+        lo
+    } else if val > hi {
+        hi
+    } else {
+        val
+    }
+}
+
+@overflow(wrap)
+priv fn wm_next_gen(cur: u32) -> u32 {
+    let n: u32 = cur + 1u32
+    if n == 0u32 { 1u32 } else { n }
+}
+
+priv fn wm_hash_u64(v: u64) -> u64 {
+    std.rand.splitmix_mix(v ^ WM_HASH_SEED)
+}
+
+priv fn wm_hash4(a: i32, b: i32, c: i32, d: i32) -> u64 {
+    let h0: u64 = std.rand.splitmix_mix(a.to_u32().to_u64() ^ WM_HASH_SEED)
+    let h1: u64 = std.rand.splitmix_mix(b.to_u32().to_u64() ^ h0)
+    let h2: u64 = std.rand.splitmix_mix(c.to_u32().to_u64() ^ h1)
+    std.rand.splitmix_mix(d.to_u32().to_u64() ^ h2)
+}
+
+priv fn wm_hash5(a: i32, b: i32, c: i32, d: i32, e: u8) -> u64 {
+    let h: u64 = wm_hash4(a, b, c, d)
+    std.rand.splitmix_mix(e.to_u64() ^ h)
+}
+
+priv fn wm_cyclic_dist(pos: u64, home: u64, cap: u64, mask: u64) -> u64 {
+    (pos + cap - home) & mask
+}
+
+// ---------------------------------------------------------------------------
+// RedstoneOverrides (open-addressed, backward-shift deletion, tombstone-free)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv struct RedstoneEntry {
+    /// Dimension identifier.
+    pub dim: i32
+    /// Block X coordinate.
+    pub x: i32
+    /// Block Y coordinate.
+    pub y: i32
+    /// Block Z coordinate.
+    pub z: i32
+    /// Clamped redstone power (`0..=15`).
+    pub power: u8
+    /// Occupancy flag (`0` empty, `1` occupied).
+    pub occupied: u8
+}
+
+priv fn empty_redstone_entry() -> RedstoneEntry {
+    RedstoneEntry {
+        dim: 0i32,
+        x: 0i32,
+        y: 0i32,
+        z: 0i32,
+        power: 0u8,
+        occupied: 0u8,
+    }
+}
+
+/// Sparse dimension-aware redstone power override table keyed by `(dim, x, y, z)`.
+///
+/// Uses open addressing with tombstone-free backward-shift deletion and keeps
+/// load factor at or below `0.5`. Lookups, updates to existing entries, and
+/// removals perform zero heap allocations.
+pub struct RedstoneOverrides {
+    /// Open-addressed hash slots (`len` is always a power of two).
+    priv entries: Vec<RedstoneEntry>
+    /// Active override count.
+    priv count: u64
+    /// Bitmask `entries.len() - 1`.
+    priv mask: u64
+}
+
+/// Creates an empty `RedstoneOverrides` table with default initial capacity.
+pub fn RedstoneOverrides.new() -> RedstoneOverrides {
+    RedstoneOverrides.with_capacity(DEFAULT_REDSTONE_CAP)
+}
+
+/// Creates an empty `RedstoneOverrides` table sized for at least `min_items`
+/// entries without rehashing (clamped to `MAX_REDSTONE_OVERRIDES`).
+pub fn RedstoneOverrides.with_capacity(min_items: u64) -> RedstoneOverrides {
+    let want: u64 = wm_clamp_u64(min_items, 4u64, MAX_REDSTONE_OVERRIDES)
+    let cap: u64 = wm_next_pow2(want * 2u64, 8u64, MAX_REDSTONE_OVERRIDES * 2u64)
+    RedstoneOverrides {
+        entries: Vec.filled<RedstoneEntry>(cap, empty_redstone_entry()),
+        count: 0u64,
+        mask: cap - 1u64,
+    }
+}
+
+priv fn redstone_find(ro: RedstoneOverrides, dim: i32, x: i32, y: i32, z: i32) -> Option<u64> {
+    let cap: u64 = ro.entries.len()
+    let mask: u64 = ro.mask
+    let idx: u64 = wm_hash4(dim, x, y, z) & mask
+    let probes: u64 = 0u64
+    while probes < cap {
+        let e: RedstoneEntry = ro.entries[idx]
+        if e.occupied == 0u8 {
+            return .None
+        }
+        if e.dim == dim && e.x == x && e.y == y && e.z == z {
+            return .Some(idx)
+        }
+        idx = (idx + 1u64) & mask
+        probes += 1u64
+    }
+    .None
+}
+
+priv fn redstone_rehash(mut ro: RedstoneOverrides, new_cap: u64) {
+    let new_mask: u64 = new_cap - 1u64
+    let next: Vec<RedstoneEntry> = Vec.filled<RedstoneEntry>(new_cap, empty_redstone_entry())
+    let i: u64 = 0u64
+    let old_cap: u64 = ro.entries.len()
+    while i < old_cap {
+        let e: RedstoneEntry = ro.entries[i]
+        if e.occupied != 0u8 {
+            let idx: u64 = wm_hash4(e.dim, e.x, e.y, e.z) & new_mask
+            while next[idx].occupied != 0u8 {
+                idx = (idx + 1u64) & new_mask
+            }
+            next[idx] = e
+        }
+        i += 1u64
+    }
+    ro.entries = move next
+    ro.mask = new_mask
+}
+
+priv fn redstone_remove_at(mut ro: RedstoneOverrides, hole: u64) {
+    let cap: u64 = ro.entries.len()
+    let mask: u64 = ro.mask
+    let cur: u64 = hole
+    let next: u64 = (cur + 1u64) & mask
+    while ro.entries[next].occupied != 0u8 {
+        let e: RedstoneEntry = ro.entries[next]
+        let home: u64 = wm_hash4(e.dim, e.x, e.y, e.z) & mask
+        if wm_cyclic_dist(cur, home, cap, mask) < wm_cyclic_dist(next, home, cap, mask) {
+            ro.entries[cur] = e
+            cur = next
+        }
+        next = (next + 1u64) & mask
+    }
+    ro.entries[cur] = empty_redstone_entry()
+    ro.count -= 1u64
+}
+
+/// Returns the overridden redstone power (`0..=15`) at `(dim, x, y, z)`, or `.None` if unset.
+@budget(max_heap_allocs: 0)
+pub fn redstone_override_get(ro: RedstoneOverrides, dim: i32, x: i32, y: i32, z: i32) -> Option<u8> {
+    if redstone_find(ro, dim, x, y, z) is .Some(idx) {
+        .Some(ro.entries[idx].power)
+    } else {
+        .None
+    }
+}
+
+/// Inserts or updates a redstone power override at `(dim, x, y, z)` (clamped to `0..=15`).
+///
+/// Returns `false` if the table is already at `MAX_REDSTONE_OVERRIDES` and the key is new.
+pub fn redstone_override_set(mut ro: RedstoneOverrides, dim: i32, x: i32, y: i32, z: i32, power: u8) -> bool {
+    let clamped: u8 = if power > REDSTONE_MAX { REDSTONE_MAX } else { power }
+    if redstone_find(ro, dim, x, y, z) is .Some(idx) {
+        ro.entries[idx].power = clamped
+        return true
+    }
+    if ro.count >= MAX_REDSTONE_OVERRIDES {
+        return false
+    }
+    let cap: u64 = ro.entries.len()
+    if (ro.count + 1u64) * 2u64 > cap {
+        let new_cap: u64 = wm_next_pow2(cap * 2u64, 8u64, MAX_REDSTONE_OVERRIDES * 2u64)
+        redstone_rehash(mut ro, new_cap)
+    }
+    let mask: u64 = ro.mask
+    let idx: u64 = wm_hash4(dim, x, y, z) & mask
+    while ro.entries[idx].occupied != 0u8 {
+        idx = (idx + 1u64) & mask
+    }
+    ro.entries[idx] = RedstoneEntry {
+        dim: dim,
+        x: x,
+        y: y,
+        z: z,
+        power: clamped,
+        occupied: 1u8,
+    }
+    ro.count += 1u64
+    true
+}
+
+/// Removes the redstone power override at `(dim, x, y, z)`. Returns `true` if one existed.
+@budget(max_heap_allocs: 0)
+pub fn redstone_override_clear(mut ro: RedstoneOverrides, dim: i32, x: i32, y: i32, z: i32) -> bool {
+    let .Some(idx) = redstone_find(ro, dim, x, y, z) else {
+        return false
+    }
+    redstone_remove_at(mut ro, idx)
+    true
+}
+
+/// Removes all redstone power overrides belonging to dimension `dim` and returns the count removed.
+@budget(max_heap_allocs: 0)
+pub fn redstone_override_clear_dim(mut ro: RedstoneOverrides, dim: i32) -> u32 {
+    let removed: u32 = 0u32
+    let cap: u64 = ro.entries.len()
+    let i: u64 = 0u64
+    while i < cap {
+        if ro.entries[i].occupied != 0u8 && ro.entries[i].dim == dim {
+            redstone_remove_at(mut ro, i)
+            removed += 1u32
+        } else {
+            i += 1u64
+        }
+    }
+    removed
+}
+
+/// Removes all redstone power overrides while preserving allocated table capacity.
+@budget(max_heap_allocs: 0)
+pub fn redstone_override_clear_all(mut ro: RedstoneOverrides) {
+    let i: u64 = 0u64
+    let cap: u64 = ro.entries.len()
+    while i < cap {
+        ro.entries[i] = empty_redstone_entry()
+        i += 1u64
+    }
+    ro.count = 0u64
+}
+
+/// Returns the number of active redstone power overrides.
+@budget(max_heap_allocs: 0)
+pub fn redstone_override_count(ro: RedstoneOverrides) -> u64 {
+    ro.count
+}
+
+// ---------------------------------------------------------------------------
+// WorldMirror umbrella
+// ---------------------------------------------------------------------------
+
+/// Root live Minecraft world mirror aggregating chunk sections, entities,
+/// per-player mirrors, exposed transfer ports, clock/weather scalars, and
+/// sparse redstone signal overrides.
+pub struct WorldMirror {
+    /// Dimension-aware `16x16x16` chunk-section mirror (blocks, light, biomes, opacity).
+    pub chunks: ChunkMirror
+    /// Entity mirror indexed by `entity_id` with a 16-block spatial hash grid.
+    pub entities: EntityMirror
+    /// Isolated per-`entity_id` player mirror supporting up to `MAX_PLAYERS` (`256`) players.
+    pub players: PlayerMirror
+    /// Flat descriptor arena of exposed block-entity item, fluid, and energy ports.
+    pub ports: PortMirrorArena
+    /// Total monotonic world age in game ticks.
+    pub world_time: i64
+    /// Time of day in game ticks (typically `0..24000`, or cumulative vanilla tick count).
+    pub day_time: i64
+    /// Rain intensity clamped to `[0.0, 1.0]`.
+    pub rain_level: f32
+    /// Thunder intensity clamped to `[0.0, 1.0]`.
+    pub thunder_level: f32
+    /// Sparse redstone signal strength overrides keyed by `(dim, x, y, z)`.
+    pub redstone_overrides: RedstoneOverrides
+}
+
+/// Constructs an empty `WorldMirror` with default initial chunk-section capacity
+/// (growing automatically up to `MAX_SECTIONS = 16,384` as sections load).
+pub fn WorldMirror.new() -> WorldMirror {
+    WorldMirror {
+        chunks: ChunkMirror.new(),
+        entities: EntityMirror.new(),
+        players: PlayerMirror.new(),
+        ports: PortMirrorArena.new(),
+        world_time: 0i64,
+        day_time: 0i64,
+        rain_level: 0.0f32,
+        thunder_level: 0.0f32,
+        redstone_overrides: RedstoneOverrides.new(),
+    }
+}
+
+/// Constructs an empty `WorldMirror` whose `chunks` mirror pre-allocates exactly
+/// `section_cap` flat SoA sections (clamped to `1..=MAX_SECTIONS`).
+pub fn WorldMirror.with_section_capacity(section_cap: u64) -> WorldMirror {
+    WorldMirror {
+        chunks: ChunkMirror.with_capacity(section_cap),
+        entities: EntityMirror.new(),
+        players: PlayerMirror.new(),
+        ports: PortMirrorArena.new(),
+        world_time: 0i64,
+        day_time: 0i64,
+        rain_level: 0.0f32,
+        thunder_level: 0.0f32,
+        redstone_overrides: RedstoneOverrides.new(),
+    }
+}
+
+/// Updates `world_time` and `day_time` in game ticks.
+@budget(max_heap_allocs: 0)
+pub fn set_world_time(mut wm: WorldMirror, world_time: i64, day_time: i64) {
+    wm.world_time = world_time
+    wm.day_time = day_time
+}
+
+/// Updates `rain_level` and `thunder_level`, clamping both to `[0.0, 1.0]` and mapping `NaN` to `0.0`.
+@budget(max_heap_allocs: 0)
+pub fn set_weather(mut wm: WorldMirror, rain: f32, thunder: f32) {
+    wm.rain_level = math.clamp01(rain)
+    wm.thunder_level = math.clamp01(thunder)
+}
+
+/// Returns normalized time of day in `[0.0, 1.0)` computed from `wm.day_time`.
+@budget(max_heap_allocs: 0)
+pub fn day_time01(wm: WorldMirror) -> f32 {
+    let rem: i64 = ((wm.day_time % DAY_TICKS) + DAY_TICKS) % DAY_TICKS
+    rem.to_f32() / DAY_TICKS.to_f32()
+}
+
+/// Synchronizes `world_time`, `day_time`, `rain_level`, and `thunder_level` from a
+/// little-endian `HostFrame` buffer using `wire` endian helpers.
+///
+/// Returns `false` without modifying `wm` when `host_frame.len() < 0x150`.
+@budget(max_heap_allocs: 0)
+pub fn sync_frame_scalars(mut wm: WorldMirror, host_frame: [u8]) -> bool {
+    if host_frame.len() < WM_FRAME_SCALARS_END {
+        return false
+    }
+    let ticks: i64 = wire.get_i64_le(host_frame, wire.HF_WORLD_TIME_TICKS)
+    let rain: f32 = wire.get_f32_le(host_frame, wire.HF_RAIN_STRENGTH)
+    let thunder: f32 = wire.get_f32_le(host_frame, wire.HF_THUNDER_STRENGTH)
+    wm.world_time = ticks
+    wm.day_time = ticks
+    wm.rain_level = math.clamp01(rain)
+    wm.thunder_level = math.clamp01(thunder)
+    true
+}
+
+/// Removes all mirrored chunks, entities, players, ports, and redstone overrides
+/// belonging to dimension `dim`. Other dimensions and global clock/weather fields stay intact.
+@budget(max_heap_allocs: 0)
+pub fn clear_dimension(mut wm: WorldMirror, dim: i32) {
+    let _c: u32 = unload_dimension(mut wm.chunks, dim)
+    let _e: u32 = clear_entities_dim(mut wm.entities, dim)
+    let _p: u32 = clear_players_dim(mut wm.players, dim)
+    let _pt: u32 = clear_ports_dim(mut wm.ports, dim)
+    let _r: u32 = redstone_override_clear_dim(mut wm.redstone_overrides, dim)
+}
+
+/// Clears all mirrored world state across every dimension and resets clock and weather
+/// scalars to zero while retaining pre-allocated backing buffers.
+@budget(max_heap_allocs: 0)
+pub fn clear_all(mut wm: WorldMirror) {
+    clear_all_chunks(mut wm.chunks)
+    clear_entities_all(mut wm.entities)
+    clear_players_all(mut wm.players)
+    clear_ports_all(mut wm.ports)
+    redstone_override_clear_all(mut wm.redstone_overrides)
+    wm.world_time = 0i64
+    wm.day_time = 0i64
+    wm.rain_level = 0.0f32
+    wm.thunder_level = 0.0f32
+}

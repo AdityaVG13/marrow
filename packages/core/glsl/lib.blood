@@ -1,0 +1,745 @@
+namespace glsl
+
+// Clean-room OptiFine/Iris shaderpack parser, GLSL `#include` preprocessor,
+// option/const directive scanner, properties parser, and `PassGraph` compiler.
+// Pure Blood (`caps: []`), zero external I/O, bounded against malformed archives
+// and pathological include graphs.
+
+/// Maximum `#include` nesting depth permitted during preprocessing.
+pub const MAX_INCLUDE_DEPTH: u32 = 32u32
+
+/// Maximum expanded byte size emitted for a single shader stage (16 MiB).
+pub const MAX_EXPANDED_BYTES: u64 = 16_777_216u64
+
+/// Maximum number of ZIP entries accepted when loading a shaderpack archive.
+pub const MAX_ZIP_ENTRIES: u32 = 16_384u32
+
+/// Maximum uncompressed byte size of a single shaderpack text file (4 MiB).
+pub const MAX_FILE_BYTES: u64 = 4_194_304u64
+
+/// Maximum total declared uncompressed archive size accepted (128 MiB).
+pub const MAX_ZIP_TOTAL_BYTES: u64 = 134_217_728u64
+
+/// Maximum DEFLATE compression ratio accepted per shaderpack archive entry.
+pub const MAX_ZIP_RATIO: u32 = 100u32
+
+/// Maximum total text bytes retained inside a `SourceMap` loaded from ZIP (64 MiB).
+pub const MAX_SOURCE_MAP_BYTES: u64 = 67_108_864u64
+
+/// ASCII slash byte (`'/'`), used to detect GLSL block comments without embedding `0x2F 0x2A`.
+priv const CH_SLASH: u8 = 47u8
+
+/// ASCII asterisk byte (`'*'`), used to detect GLSL block comments without embedding `0x2F 0x2A`.
+priv const CH_STAR: u8 = 42u8
+
+/// ASCII backslash byte (`'\\'`).
+priv const CH_BSLASH: u8 = 92u8
+
+/// Errors returned while loading, preprocessing, or compiling a shaderpack.
+@derive(Eq)
+pub enum GlslErr {
+    /// Underlying ZIP archive is malformed, encrypted, unsupported, or exceeds bounds.
+    InvalidZip {
+        /// Underlying ZIP reader error code.
+        code: zip.ZipError,
+    },
+    /// Archive contains an unsafe entry path (traversal, absolute path, backslash, or symlink).
+    UnsafeArchivePath {
+        /// Offending archive entry path.
+        path: str,
+    },
+    /// Archive or source map contains no readable files under `shaders/`.
+    NoShadersFound,
+    /// An `#include` directive is syntactically malformed or empty.
+    BadInclude {
+        /// Canonical path of the file containing the directive.
+        file: str,
+        /// 1-based line number of the directive.
+        line: u32,
+    },
+    /// An `#include` path escapes outside `shaders/` or contains forbidden characters.
+    PathTraversal {
+        /// Canonical path of the file containing the directive.
+        file: str,
+        /// 1-based line number of the directive.
+        line: u32,
+        /// Raw include path string from the directive.
+        target: str,
+    },
+    /// An `#include` target file does not exist in the shaderpack source map.
+    MissingInclude {
+        /// Canonical path of the file containing the directive.
+        file: str,
+        /// 1-based line number of the directive.
+        line: u32,
+        /// Normalized target path that could not be found.
+        target: str,
+    },
+    /// An `#include` chain forms a cycle back to an already-active file.
+    IncludeCycle {
+        /// Canonical path of the file that closed the cycle.
+        file: str,
+    },
+    /// An `#include` chain exceeded `MAX_INCLUDE_DEPTH` (`32`).
+    IncludeDepthExceeded {
+        /// Canonical path of the file where the depth limit was hit.
+        file: str,
+    },
+    /// Expanded shader source exceeded `MAX_EXPANDED_BYTES`.
+    OutputTooLarge {
+        /// Canonical path of the root shader being preprocessed.
+        file: str,
+    },
+    /// Total loaded text bytes exceeded `MAX_SOURCE_MAP_BYTES`.
+    SourceMapTooLarge,
+}
+
+/// Action applied to a shaderpack option macro or `const` directive.
+@derive(Copy, Eq)
+pub enum OverrideAction {
+    /// Enable a boolean toggle (`//#define NAME` becomes `#define NAME`).
+    Enable,
+    /// Disable a boolean toggle (`#define NAME` becomes `//#define NAME`).
+    Disable,
+    /// Replace the value of a `#define` or `const` option with `value`.
+    SetValue,
+}
+
+/// User or profile override targeting a single shaderpack option by name.
+@derive(Eq)
+pub struct OptionOverride {
+    /// Option identifier (for example `"BLOOM"` or `"SHADOW_QUALITY"`).
+    pub name: str,
+    /// Override operation to perform on matching declarations.
+    pub action: OverrideAction,
+    /// Replacement token when `action` is `.SetValue` (ignored for `.Enable` and `.Disable`).
+    pub value: str,
+}
+
+/// Creates an `OptionOverride` that enables toggle `name`.
+pub fn OptionOverride.enable(name: str) -> OptionOverride {
+    OptionOverride {
+        name: name.clone(),
+        action: .Enable,
+        value: "",
+    }
+}
+
+/// Creates an `OptionOverride` that disables toggle `name`.
+pub fn OptionOverride.disable(name: str) -> OptionOverride {
+    OptionOverride {
+        name: name.clone(),
+        action: .Disable,
+        value: "",
+    }
+}
+
+/// Creates an `OptionOverride` that sets value option `name` to `value`.
+pub fn OptionOverride.set(name: str, value: str) -> OptionOverride {
+    OptionOverride {
+        name: name.clone(),
+        action: .SetValue,
+        value: value.clone(),
+    }
+}
+
+/// Returns a cloned copy of an `OptionOverride`.
+pub fn OptionOverride.cloned(ov: OptionOverride) -> OptionOverride {
+    OptionOverride {
+        name: ov.name.clone(),
+        action: ov.action,
+        value: ov.value.clone(),
+    }
+}
+
+/// In-memory map of canonical shaderpack paths (such as `"shaders/final.fsh"`) to UTF-8 source text.
+pub struct SourceMap {
+    priv paths: Vec<str>,
+    priv contents: Vec<str>,
+    priv index: Map<str, u64>,
+}
+
+/// Creates an empty `SourceMap`.
+pub fn SourceMap.new() -> SourceMap {
+    SourceMap {
+        paths: Vec.new<str>(),
+        contents: Vec.new<str>(),
+        index: Map.new<str, u64>(),
+    }
+}
+
+/// Returns the number of files stored in `m`.
+pub fn SourceMap.len(m: SourceMap) -> u64 {
+    m.paths.len()
+}
+
+/// Returns `true` when `m` contains no files.
+pub fn SourceMap.is_empty(m: SourceMap) -> bool {
+    m.paths.len() == 0u64
+}
+
+/// Inserts or replaces `path` with `content` in `m`, normalizing any leading `./`.
+pub fn SourceMap.insert(mut m: SourceMap, path: str, content: str) {
+    if m.index.index_of_str_opt(path) is .Some(slot) {
+        let vals: [u64] = m.index.values_view()
+        let idx: u64 = vals[slot]
+        m.contents[idx] = content.clone()
+        return
+    }
+    let idx: u64 = m.paths.len()
+    m.paths.push(path.clone())
+    m.contents.push(content.clone())
+    m.index.insert(path.clone(), idx)
+}
+
+/// Returns `true` when `m` contains an entry for `path`.
+pub fn SourceMap.contains(m: SourceMap, path: str) -> bool {
+    m.index.contains_str(path)
+}
+
+/// Returns a cloned copy of the text stored at `path`, or `.None` when absent.
+pub fn SourceMap.get(m: SourceMap, path: str) -> Option<str> {
+    if m.index.get_cloned_str(path) is .Some(idx) {
+        .Some(m.contents[idx].clone())
+    } else {
+        .None
+    }
+}
+
+/// Returns the `i`-th stored path in deterministic insertion order.
+pub fn SourceMap.path_at(m: SourceMap, i: u64) -> str {
+    m.paths[i].clone()
+}
+
+/// Returns the `i`-th stored file content in deterministic insertion order.
+pub fn SourceMap.content_at(m: SourceMap, i: u64) -> str {
+    m.contents[i].clone()
+}
+
+/// Returns a UTF-8 `str` converted from `b`, falling back to lossy replacement bytes.
+priv fn bytes_buf_to_str(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => std.text.from_utf8_lossy(b.view_of()),
+    }
+}
+
+/// Returns a UTF-8 `str` converted from `raw`, falling back to lossy replacement bytes.
+priv fn raw_to_str(raw: [u8]) -> str {
+    try {
+        std.text.from_utf8_slice(raw)?
+    } catch {
+        std.Malformed { .. } => std.text.from_utf8_lossy(raw),
+    }
+}
+
+/// Returns `true` when `b` is an ASCII space or horizontal tab.
+priv fn is_hspace(b: u8) -> bool {
+    b == 32u8 || b == 9u8
+}
+
+/// Returns `true` when `b` is ASCII whitespace (`' '`, `'\t'`, `'\r'`, `'\n'`).
+priv fn is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8
+}
+
+/// Returns `true` when `b` can start a GLSL identifier (`A..Z`, `a..z`, `_`).
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+/// Returns `true` when `b` can appear inside a GLSL identifier (`A..Z`, `a..z`, `0..9`, `_`).
+priv fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || (b >= 48u8 && b <= 57u8)
+}
+
+/// Returns `true` when `raw[0..raw.len()]` matches `lit` case-insensitively using `text.ascii_lower`.
+priv fn ascii_eq_ci(raw: [u8], lit: str) -> bool {
+    let lb: [u8] = lit
+    let n: u64 = raw.len()
+    if n != lb.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if text.ascii_lower(raw[i]) != text.ascii_lower(lb[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Returns `true` when `s` matches `lit` ASCII case-insensitively.
+priv fn str_eq_ci(s: str, lit: str) -> bool {
+    let sb: [u8] = s
+    ascii_eq_ci(sb, lit)
+}
+
+/// Returns `true` when `raw` ends with `suffix` ASCII case-insensitively.
+priv fn ends_with_ci(raw: [u8], suffix: str) -> bool {
+    let sb: [u8] = suffix
+    let rn: u64 = raw.len()
+    let sn: u64 = sb.len()
+    if sn > rn {
+        return false
+    }
+    let off: u64 = rn - sn
+    let i: u64 = 0u64
+    while i < sn {
+        if text.ascii_lower(raw[off + i]) != text.ascii_lower(sb[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Returns `true` when `raw` has `prefix` starting at byte offset `at`.
+priv fn starts_at(raw: [u8], at: u64, prefix: str) -> bool {
+    let pb: [u8] = prefix
+    let pn: u64 = pb.len()
+    if at > raw.len() || pn > raw.len() - at {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < pn {
+        if raw[at + i] != pb[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Advances `pos` past ASCII horizontal whitespace (`' '` and `'\t'`) up to `end`.
+priv fn skip_hspace(raw: [u8], pos: u64, end: u64) -> u64 {
+    let p: u64 = pos
+    while p < end && is_hspace(raw[p]) {
+        p += 1u64
+    }
+    p
+}
+
+/// Returns `true` when `raw[pos..]` starts a `//` line comment inside `raw[0..end]`.
+priv fn is_line_comment_at(raw: [u8], pos: u64, end: u64) -> bool {
+    pos + 1u64 < end && raw[pos] == CH_SLASH && raw[pos + 1u64] == CH_SLASH
+}
+
+/// Returns `true` when `raw[pos..]` opens a C-style block comment inside `raw[0..end]`.
+priv fn is_block_open_at(raw: [u8], pos: u64, end: u64) -> bool {
+    pos + 1u64 < end && raw[pos] == CH_SLASH && raw[pos + 1u64] == CH_STAR
+}
+
+/// Returns `true` when `raw[pos..]` closes a C-style block comment inside `raw[0..end]`.
+priv fn is_block_close_at(raw: [u8], pos: u64, end: u64) -> bool {
+    pos + 1u64 < end && raw[pos] == CH_STAR && raw[pos + 1u64] == CH_SLASH
+}
+
+/// Strips a leading UTF-8 BOM (`EF BB BF`) from `raw` when present.
+priv fn strip_bom(raw: [u8]) -> [u8] from { raw } {
+    if raw.len() >= 3u64 && raw[0u64] == 0xEFu8 && raw[1u64] == 0xBBu8 && raw[2u64] == 0xBFu8 {
+        raw[3u64..raw.len()]
+    } else {
+        raw
+    }
+}
+
+/// Returns the index just after the identifier starting at `pos`, or `pos` if none.
+priv fn scan_ident_end(raw: [u8], pos: u64, end: u64) -> u64 {
+    if pos >= end || !is_ident_start(raw[pos]) {
+        return pos
+    }
+    let p: u64 = pos + 1u64
+    while p < end && is_ident_cont(raw[p]) {
+        p += 1u64
+    }
+    p
+}
+
+/// Parses a GLSL-flavored decimal `f32` (allowing trailing `f`/`F` and leading/trailing `.`).
+priv fn parse_glsl_f32(raw: str) -> Option<f32> {
+    let tb: [u8] = std.bytes.trim_ascii(raw)
+    let end: u64 = tb.len()
+    if end > 0u64 && (tb[end - 1u64] == 'f' || tb[end - 1u64] == 'F' || tb[end - 1u64] == 'd' || tb[end - 1u64] == 'D') {
+        end -= 1u64
+    }
+    if end == 0u64 {
+        return .None
+    }
+    let core: [u8] = tb[0u64..end]
+    let norm: std.bytes.Bytes = std.bytes.Bytes.with_capacity(end + 2u64)
+    let i: u64 = 0u64
+    if core[0u64] == '-' || core[0u64] == '+' {
+        norm.push_byte(core[0u64])
+        i = 1u64
+    }
+    if i >= end {
+        return .None
+    }
+    if core[i] == '.' {
+        norm.push_byte('0')
+    }
+    while i < end {
+        norm.push_byte(core[i])
+        i += 1u64
+    }
+    if core[end - 1u64] == '.' {
+        norm.push_byte('0')
+    }
+    let s: str = bytes_buf_to_str(norm)
+    let parsed: Option<f32> = try {
+        .Some(std.num.parse_f32(s)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    if parsed is .Some(v) {
+        if std.f32.is_finite(v) {
+            .Some(v)
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+}
+
+/// Parses an unsigned decimal integer strictly from `raw` (`0..=max_val`).
+priv fn parse_u64_strict(raw: [u8]) -> Option<u64> {
+    let n: u64 = raw.len()
+    if n == 0u64 {
+        return .None
+    }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    let max_div: u64 = std.u64.MAX / 10u64
+    let max_rem: u64 = std.u64.MAX % 10u64
+    while i < n {
+        let c: u8 = raw[i]
+        if c < 48u8 || c > 57u8 {
+            return .None
+        }
+        let d: u64 = (c - 48u8).to_u64()
+        if acc > max_div || (acc == max_div && d > max_rem) {
+            return .None
+        }
+        acc = acc * 10u64 + d
+        i += 1u64
+    }
+    .Some(acc)
+}
+
+/// Parses a signed 32-bit decimal integer from `raw`, returning `.None` on syntax error or overflow.
+priv fn parse_i32_strict(raw: [u8]) -> Option<i32> {
+    let n: u64 = raw.len()
+    if n == 0u64 {
+        return .None
+    }
+    let neg: bool = false
+    let start: u64 = 0u64
+    if raw[0u64] == '-' {
+        neg = true
+        start = 1u64
+    } else if raw[0u64] == '+' {
+        start = 1u64
+    }
+    let mag: u64 = parse_u64_strict(raw[start..n])?
+    if neg {
+        if mag > 2_147_483_648u64 {
+            return .None
+        }
+        if mag == 2_147_483_648u64 {
+            .Some(-2_147_483_648i32)
+        } else {
+            .Some(0i32 - mag.to_i32())
+        }
+    } else {
+        if mag > 2_147_483_647u64 {
+            return .None
+        }
+        .Some(mag.to_i32())
+    }
+}
+
+/// Formats `prefix` followed by a signed `i32` decimal value.
+priv fn concat_str_i32(prefix: str, v: i32) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(prefix.len() + 12u64)
+    b.push_str(prefix)
+    b.push_i64(v.to_i64())
+    bytes_buf_to_str(b)
+}
+
+/// Formats `prefix` followed by an unsigned `u64` decimal value.
+priv fn concat_str_u64(prefix: str, v: u64) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(prefix.len() + 20u64)
+    b.push_str(prefix)
+    b.push_u64(v)
+    bytes_buf_to_str(b)
+}
+
+/// Concatenates three strings into a single newly allocated `str`.
+priv fn concat3(a: str, b: str, c: str) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(a.len() + b.len() + c.len())
+    buf.push_str(a)
+    buf.push_str(b)
+    buf.push_str(c)
+    bytes_buf_to_str(buf)
+}
+
+/// Returns `true` when `name` refers to a known non-text binary shaderpack asset.
+priv fn is_binary_asset_name(name: [u8]) -> bool {
+    ends_with_ci(name, ".png")
+        || ends_with_ci(name, ".jpg")
+        || ends_with_ci(name, ".jpeg")
+        || ends_with_ci(name, ".tga")
+        || ends_with_ci(name, ".bmp")
+        || ends_with_ci(name, ".webp")
+        || ends_with_ci(name, ".dds")
+        || ends_with_ci(name, ".dat")
+        || ends_with_ci(name, ".bin")
+        || ends_with_ci(name, ".ogg")
+        || ends_with_ci(name, ".wav")
+        || ends_with_ci(name, ".zip")
+        || ends_with_ci(name, ".jar")
+        || ends_with_ci(name, ".class")
+        || ends_with_ci(name, ".ttf")
+        || ends_with_ci(name, ".otf")
+        || ends_with_ci(name, ".ico")
+        || ends_with_ci(name, ".gif")
+}
+
+/// Detects an optional single wrapper directory prefix (`"MyPack/"`) when an archive
+/// stores files under `<top>/shaders/...` instead of directly under `shaders/...`.
+priv fn detect_zip_wrapper_prefix(raw: [u8], arc: zip.ZipArchive) -> str {
+    let n: u64 = arc.entries.len()
+    let has_root_shaders: bool = false
+    let wrapper: str = ""
+    let wrapper_valid: bool = true
+    let saw_entry: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        let e: zip.ZipEntry = arc.entries[i]
+        let nm: [u8] = zip.entry_name(raw, e)
+        if !starts_at(nm, 0u64, "__MACOSX/") {
+            if starts_at(nm, 0u64, "shaders/") {
+                has_root_shaders = true
+            } else if !e.is_dir && wrapper_valid {
+                let slash: u64 = std.bytes.find_byte(nm, 0u64, nm.len(), CH_SLASH)
+                if slash >= nm.len() {
+                    wrapper_valid = false
+                } else {
+                    let cand: str = raw_to_str(nm[0u64..slash + 1u64])
+                    if !saw_entry {
+                        wrapper = move cand
+                        saw_entry = true
+                    } else if cand != wrapper {
+                        wrapper_valid = false
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    if has_root_shaders || !wrapper_valid || !saw_entry {
+        ""
+    } else {
+        wrapper
+    }
+}
+
+/// Loads all safe text files under `shaders/` from a shaderpack ZIP archive into a `SourceMap`.
+///
+/// Enforces `zip.open_zip` and `zip.read_entry` limits, rejects symlinks and unsafe paths,
+/// skips binary asset extensions (such as `.png` and `.dat`), and strips a single top-level
+/// wrapper folder if the archive uses `<pack>/shaders/...` layout.
+pub fn SourceMap.from_zip(zip_bytes: [u8]) -> Result<SourceMap, GlslErr> {
+    let arc_res: Result<zip.ZipArchive, GlslErr> = try {
+        .Ok(zip.open_zip(zip_bytes, MAX_ZIP_ENTRIES, MAX_ZIP_TOTAL_BYTES)?)
+    } catch {
+        e => .Err(.InvalidZip { code: e }),
+    }
+    let arc: zip.ZipArchive = match move arc_res {
+        .Ok(a) => move a,
+        .Err(err) => return .Err(move err),
+    }
+
+    let wrapper: str = detect_zip_wrapper_prefix(zip_bytes, arc)
+    let wlen: u64 = wrapper.len()
+    let map: SourceMap = SourceMap.new()
+    let total_text: u64 = 0u64
+    let n: u64 = arc.entries.len()
+    let i: u64 = 0u64
+
+    while i < n {
+        let e: zip.ZipEntry = arc.entries[i]
+        let nm: [u8] = zip.entry_name(zip_bytes, e)
+        if e.is_symlink || !zip.is_safe_rel_path(nm) {
+            return .Err(.UnsafeArchivePath { path: raw_to_str(nm) })
+        }
+        if !e.is_dir && !starts_at(nm, 0u64, "__MACOSX/") {
+            let rel: [u8] = if wlen > 0u64 && nm.len() > wlen && starts_at(nm, 0u64, wrapper) {
+                nm[wlen..nm.len()]
+            } else {
+                nm
+            }
+            if starts_at(rel, 0u64, "shaders/") && !is_binary_asset_name(rel) {
+                let data_res: Result<Vec<u8>, GlslErr> = try {
+                    .Ok(zip.read_entry(zip_bytes, e, MAX_FILE_BYTES, MAX_ZIP_RATIO)?)
+                } catch {
+                    ze => .Err(.InvalidZip { code: ze }),
+                }
+                let data: Vec<u8> = match move data_res {
+                    .Ok(d) => move d,
+                    .Err(err) => return .Err(move err),
+                }
+                if data.len() > MAX_SOURCE_MAP_BYTES - total_text {
+                    return .Err(.SourceMapTooLarge)
+                }
+                total_text += data.len()
+                let key: str = raw_to_str(rel)
+                let content: str = raw_to_str(strip_bom(data.view_of()))
+                map.insert(key, content)
+            }
+        }
+        i += 1u64
+    }
+
+    if map.is_empty() {
+        return .Err(.NoShadersFound)
+    }
+    .Ok(move map)
+}
+
+/// Compiles a shaderpack already loaded in `files` for dimension `dim_id`, optional `profile`
+/// (empty string for defaults), and explicit user `overrides` (applied after `profile`).
+pub fn compile_shaderpack_map(
+    files: SourceMap,
+    dim_id: i32,
+    profile: str,
+    overrides: [OptionOverride],
+) -> Result<CompiledPassGraph, GlslErr> {
+    if files.is_empty() {
+        return .Err(.NoShadersFound)
+    }
+    let props: ShaderProps = if files.get("shaders/shaders.properties") is .Some(psrc) {
+        parse_shader_properties(psrc)
+    } else {
+        ShaderProps.new()
+    }
+    let blocks: BlockIdTable = if files.get("shaders/block.properties") is .Some(bsrc) {
+        parse_block_properties(bsrc)
+    } else {
+        BlockIdTable.new()
+    }
+
+    let merged: Vec<OptionOverride> = if profile.len() > 0u64 {
+        resolve_profile_overrides(props, profile)
+    } else {
+        Vec.new<OptionOverride>()
+    }
+    let oi: u64 = 0u64
+    while oi < overrides.len() {
+        merged.push(OptionOverride.cloned(overrides[oi]))
+        oi += 1u64
+    }
+
+    // Scan options across all files in sorted path order for deterministic option discovery.
+    let order: Vec<u64> = Vec.with_capacity<u64>(files.len())
+    let fi: u64 = 0u64
+    while fi < files.len() {
+        order.push(fi)
+        fi += 1u64
+    }
+    sort_source_map_order(files, mut order)
+
+    let options: Vec<ShaderOption> = Vec.new<ShaderOption>()
+    let seen_opts: Map<str, u64> = Map.new<str, u64>()
+    fi = 0u64
+    while fi < order.len() {
+        let idx: u64 = order[fi]
+        let p: [u8] = files.paths[idx]
+        if !ends_with_ci(p, ".properties") && !ends_with_ci(p, ".lang") && !ends_with_ci(p, ".txt") {
+            scan_options_into(files.contents[idx], mut options, mut seen_opts)
+        }
+        fi += 1u64
+    }
+
+    build_pass_graph(files, dim_id, move props, move blocks, move options, merged.view_of())
+}
+
+/// Compiles an OptiFine/Iris shaderpack `.zip` archive into a topologically ordered `CompiledPassGraph`.
+///
+/// Extracts safe text files under `shaders/`, parses `shaders.properties` and `block.properties`,
+/// resolves `profile` plus `overrides`, expands `#include` directives with cycle and traversal
+/// protection, collects options and `const` directives, resolves dimension overrides and stage
+/// inheritance fallbacks, and computes `draw_buffers`, `flip_mask`, `used_colortex_mask`,
+/// `used_shadow_mask`, and `colortex_formats`.
+pub fn compile_shaderpack_zip(
+    zip_bytes: [u8],
+    dim_id: i32,
+    profile: str,
+    overrides: [OptionOverride],
+) -> Result<CompiledPassGraph, GlslErr> {
+    let files: SourceMap = match SourceMap.from_zip(zip_bytes) {
+        .Ok(m) => move m,
+        .Err(err) => return .Err(move err),
+    }
+    compile_shaderpack_map(files, dim_id, profile, overrides)
+}
+
+/// Sorts `SourceMap` slot indices `order` in ascending lexicographic path order.
+priv fn sort_source_map_order(files: SourceMap, mut order: Vec<u64>) {
+    let n: u64 = order.len()
+    if n < 2u64 {
+        return
+    }
+    let start: u64 = n / 2u64
+    loop {
+        start -= 1u64
+        sift_down_paths(files, mut order, start, n)
+        if start == 0u64 {
+            break
+        }
+    }
+    let end: u64 = n - 1u64
+    while end > 0u64 {
+        let tmp: u64 = order[end]
+        order[end] = order[0u64]
+        order[0u64] = tmp
+        sift_down_paths(files, mut order, 0u64, end)
+        end -= 1u64
+    }
+}
+
+/// Restores the max-heap invariant for `sort_source_map_order`.
+priv fn sift_down_paths(files: SourceMap, mut order: Vec<u64>, start: u64, end: u64) {
+    let root: u64 = start
+    loop {
+        let left: u64 = root * 2u64 + 1u64
+        if left >= end {
+            return
+        }
+        let swap_idx: u64 = root
+        let a: [u8] = files.paths[order[swap_idx]]
+        let b: [u8] = files.paths[order[left]]
+        if std.bytes.cmp(a, b) is .Less {
+            swap_idx = left
+        }
+        let right: u64 = left + 1u64
+        if right < end {
+            let ra: [u8] = files.paths[order[swap_idx]]
+            let rb: [u8] = files.paths[order[right]]
+            if std.bytes.cmp(ra, rb) is .Less {
+                swap_idx = right
+            }
+        }
+        if swap_idx == root {
+            return
+        }
+        let tmp: u64 = order[root]
+        order[root] = order[swap_idx]
+        order[swap_idx] = tmp
+        root = swap_idx
+    }
+}

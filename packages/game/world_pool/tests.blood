@@ -1,0 +1,924 @@
+namespace world_pool
+
+// Unit, stability, property/fuzz, and zero-allocation `@budget` tests for `world_pool`.
+
+@overflow(wrap)
+priv fn rng_next(mut state: u64) -> u64 {
+    state = state + 0x9E37_79B9_7F4A_7C15u64
+    let z: u64 = (state ^ (state >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    let z2: u64 = (z ^ (z >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    z2 ^ (z2 >> 31u64)
+}
+
+priv fn rng_below(mut state: u64, bound: u64) -> u64 {
+    rng_next(mut state) % bound
+}
+
+@derive(Eq)
+priv struct RefEntry {
+    pub handle: WorldHandle
+    pub pos: DimPos
+    pub kind: u16
+    pub flags: u16
+    pub tag: u64
+    pub modes: [u8; 6]
+    pub masks: [u8; 6]
+    pub channels: [u8; 6]
+    pub wrench: [u8; 6]
+    pub redstone: [u8; 6]
+}
+
+priv fn ref_find_pos(refs: Vec<RefEntry>, pos: DimPos) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < refs.len() {
+        if refs[i].pos == pos {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn ref_find_handle(refs: Vec<RefEntry>, h: WorldHandle) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < refs.len() {
+        if refs[i].handle == h {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn ref_swap_remove(mut refs: Vec<RefEntry>, idx: u64) {
+    let empty: RefEntry = RefEntry {
+        handle: WORLD_HANDLE_INVALID,
+        pos: DimPos.new(0i32, 0i32, 0i32, 0i32),
+        kind: 0u16,
+        flags: 0u16,
+        tag: 0u64,
+        modes: [0u8; 6],
+        masks: [0u8; 6],
+        channels: [0u8; 6],
+        wrench: [0u8; 6],
+        redstone: [0u8; 6],
+    }
+    let tail: RefEntry = try { refs.pop()? } catch { std.NotFound { .. } => move empty }
+    if idx < refs.len() {
+        refs[idx] = move tail
+    }
+}
+
+priv fn contains_chunk(list: Vec<DimChunk>, target: DimChunk) -> bool {
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i] == target {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn contains_pair(
+    pairs: Vec<(WorldHandle, WorldHandle, u8)>,
+    src: WorldHandle,
+    dst: WorldHandle,
+    face: u8,
+) -> bool {
+    let i: u64 = 0u64
+    while i < pairs.len() {
+        let (a, b, f) = pairs[i]
+        if a == src && b == dst && f == face {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn probe_zero_alloc_hot_paths(
+    pool: WorldPool,
+    ports: SidePortTable,
+    live_h: WorldHandle,
+    dead_h: WorldHandle,
+    hit_pos: DimPos,
+    miss_pos: DimPos,
+    edge_pos: DimPos,
+) -> u64 {
+    let acc: u64 = 0u64
+    let i: u32 = 0u32
+    while i < 64u32 {
+        if WorldPool.get_at(pool, hit_pos) is .Some(h) {
+            acc += h.slot.to_u64() + h.gen.to_u64()
+        }
+        if WorldPool.get_at(pool, miss_pos) is .Some(h) {
+            acc += h.slot.to_u64()
+        }
+        if WorldPool.dense_of(pool, live_h) is .Some(d) {
+            acc += d.to_u64()
+        }
+        if WorldPool.dense_of(pool, dead_h) is .Some(d) {
+            acc += d.to_u64()
+        }
+        if WorldPool.is_alive(pool, live_h) {
+            acc += 1u64
+        }
+        if WorldPool.is_alive(pool, dead_h) {
+            acc += 100u64
+        }
+        let nbs: [Option<WorldHandle>; 6] = WorldPool.neighbors_6(pool, hit_pos)
+        let f: u64 = 0u64
+        while f < 6u64 {
+            if nbs[f] is .Some(nh) {
+                acc += nh.slot.to_u64()
+            }
+            f += 1u64
+        }
+        let edge_nbs: [Option<WorldHandle>; 6] = WorldPool.neighbors_6(pool, edge_pos)
+        if edge_nbs[FACE_EAST.to_u64()].is_none() {
+            acc += 1u64
+        }
+        let cm: u8 = SidePortTable.compute_connect_mask_6(ports, pool, live_h)
+        acc += cm.to_u64()
+        i += 1u32
+    }
+    acc
+}
+
+test "insert lookup duplicate rejection and cross dimension isolation" {
+    let inv: WorldHandle = WorldHandle.invalid()
+    assert inv == WORLD_HANDLE_INVALID && inv == WorldHandle.INVALID
+    assert inv.slot == std.u32.MAX && inv.gen == 0u32
+    assert !WorldHandle.is_valid(inv)
+
+    let pool: WorldPool = WorldPool.new()
+    assert WorldPool.count(pool) == 0u32
+    assert !WorldPool.is_alive(pool, inv)
+    assert WorldPool.dense_of(pool, inv).is_none()
+    assert WorldPool.pos_of(pool, inv).is_none()
+    assert WorldPool.kind_of(pool, inv).is_none()
+    assert WorldPool.flags_of(pool, inv).is_none()
+    assert !WorldPool.set_kind_flags(mut pool, inv, 1u16, 2u16)
+    assert WorldPool.remove(mut pool, inv).is_none()
+
+    let p_ow: DimPos = DimPos.new(0i32, 10i32, 64i32, -20i32)
+    let p_nether: DimPos = DimPos.new(-1i32, 10i32, 64i32, -20i32)
+    let p_end: DimPos = DimPos.new(1i32, 10i32, 64i32, -20i32)
+
+    let .Some((h_ow, d_ow)) = WorldPool.insert(mut pool, p_ow, 11u16, 0x00A1u16) else {
+        assert false
+        return
+    }
+    assert d_ow == 0u32 && WorldHandle.is_valid(h_ow) && h_ow.gen == 1u32
+    assert WorldPool.insert(mut pool, p_ow, 99u16, 0u16).is_none()
+    assert WorldPool.count(pool) == 1u32
+
+    let .Some((h_ne, d_ne)) = WorldPool.insert(mut pool, p_nether, 22u16, 0x00B2u16) else {
+        assert false
+        return
+    }
+    let .Some((h_en, d_en)) = WorldPool.insert(mut pool, p_end, 33u16, 0x00C3u16) else {
+        assert false
+        return
+    }
+    assert d_ne == 1u32 && d_en == 2u32
+    assert WorldPool.count(pool) == 3u32
+
+    assert WorldPool.get_at(pool, p_ow) == .Some(h_ow)
+    assert WorldPool.get_at(pool, p_nether) == .Some(h_ne)
+    assert WorldPool.get_at(pool, p_end) == .Some(h_en)
+    assert WorldPool.get_at(pool, DimPos.new(2i32, 10i32, 64i32, -20i32)).is_none()
+    assert WorldPool.kind_of(pool, h_ow) == .Some(11u16)
+    assert WorldPool.flags_of(pool, h_ow) == .Some(0x00A1u16)
+    assert WorldPool.set_kind_flags(mut pool, h_ow, 44u16, 0x1234u16)
+    assert WorldPool.kind_of(pool, h_ow) == .Some(44u16)
+    assert WorldPool.flags_of(pool, h_ow) == .Some(0x1234u16)
+    assert WorldPool.pos_of(pool, h_ne) == .Some(p_nether)
+
+    // Remove by position in overworld; nether and end remain intact.
+    let .Some(sw) = WorldPool.remove_at(mut pool, p_ow) else {
+        assert false
+        return
+    }
+    assert sw.removed_dense == 0u32 && sw.moved_from_dense == 2u32 && sw.has_moved
+    assert sw.removed_kind == 44u16
+    assert WorldPool.remove_at(mut pool, p_ow).is_none()
+    assert !WorldPool.is_alive(pool, h_ow)
+    assert WorldPool.get_at(pool, p_ow).is_none()
+    assert WorldPool.dense_of(pool, h_en) == .Some(0u32)
+    assert WorldPool.dense_of(pool, h_ne) == .Some(1u32)
+    assert WorldPool.handle_of_dense(pool, 0u32) == .Some(h_en)
+    assert WorldPool.handle_of_dense(pool, 2u32).is_none()
+
+    // Reinserting at freed position recycles slot with bumped generation.
+    let .Some((h_ow2, d_ow2)) = WorldPool.insert(mut pool, p_ow, 55u16, 0u16) else {
+        assert false
+        return
+    }
+    assert d_ow2 == 2u32
+    assert h_ow2.slot == h_ow.slot && h_ow2.gen != h_ow.gen && h_ow2.gen != 0u32
+    assert !WorldPool.is_alive(pool, h_ow)
+    assert WorldPool.is_alive(pool, h_ow2)
+
+    // Dirty-chunk tracking deduplicates within a chunk and handles negative coordinates.
+    let dirty_out: Vec<DimChunk> = Vec.new<DimChunk>()
+    assert WorldPool.drain_dirty(mut pool, mut dirty_out) == 0u32
+    assert !WorldPool.mark_dirty(mut pool, h_ow)
+    assert WorldPool.mark_dirty(mut pool, h_ow2)
+    assert WorldPool.mark_dirty(mut pool, h_ow2)
+    let .Some((h_same_chunk, _)) = WorldPool.insert(mut pool, DimPos.new(0i32, 0i32, -64i32, -32i32), 1u16, 0u16) else {
+        assert false
+        return
+    }
+    assert WorldPool.mark_dirty(mut pool, h_same_chunk)
+    assert WorldPool.mark_dirty(mut pool, h_ne)
+    let drained: u32 = WorldPool.drain_dirty(mut pool, mut dirty_out)
+    assert drained == 2u32 && dirty_out.len() == 2u64
+    assert contains_chunk(dirty_out, DimChunk.new(0i32, 0i32, -2i32))
+    assert contains_chunk(dirty_out, DimChunk.new(-1i32, 0i32, -2i32))
+    assert WorldPool.drain_dirty(mut pool, mut dirty_out) == 0u32
+
+    // Clear invalidates every previously issued handle even after reinsertion.
+    WorldPool.clear(mut pool)
+    assert WorldPool.count(pool) == 0u32
+    assert !WorldPool.is_alive(pool, h_ow2)
+    assert !WorldPool.is_alive(pool, h_ne)
+    assert !WorldPool.is_alive(pool, h_en)
+    let .Some((h_after, _)) = WorldPool.insert(mut pool, p_ow, 1u16, 0u16) else {
+        assert false
+        return
+    }
+    assert h_after != h_ow2 && !WorldPool.is_alive(pool, h_ow2)
+    assert WorldPool.is_alive(pool, h_after)
+
+    // Removing the sole/tail entry reports has_moved == false.
+    let .Some(sw_tail) = WorldPool.remove(mut pool, h_after) else {
+        assert false
+        return
+    }
+    assert !sw_tail.has_moved && sw_tail.removed_dense == 0u32 && sw_tail.moved_from_dense == 0u32
+    assert WorldPool.count(pool) == 0u32
+
+    // Dirty-chunk set rehashes cleanly past initial capacity and skips duplicates.
+    let ci: i32 = 0i32
+    while ci < 32i32 {
+        WorldPool.mark_dirty_chunk(mut pool, DimChunk.new(0i32, ci, -ci))
+        WorldPool.mark_dirty_chunk(mut pool, DimChunk.new(0i32, ci, -ci))
+        ci += 1i32
+    }
+    dirty_out.clear()
+    assert WorldPool.drain_dirty(mut pool, mut dirty_out) == 32u32
+    assert dirty_out.len() == 32u64
+    assert WorldPool.drain_dirty(mut pool, mut dirty_out) == 0u32
+
+    // Generation wrap skips 0 so the invalid sentinel is never produced.
+    assert next_gen(1u32) == 2u32
+    assert next_gen(std.u32.MAX) == 1u32
+    assert next_gen(0u32) == 1u32
+}
+
+test "sparse set handle stability under 500 interleaved inserts and swap removes" {
+    let pool: WorldPool = WorldPool.with_capacity(64u64)
+    let col_u8: Vec<u8> = Vec.new<u8>()
+    let col_u16: Vec<u16> = Vec.new<u16>()
+    let col_u32: Vec<u32> = Vec.new<u32>()
+    let col_u64: Vec<u64> = Vec.new<u64>()
+    let col_i32: Vec<i32> = Vec.new<i32>()
+    let col_i64: Vec<i64> = Vec.new<i64>()
+    let col_f32: Vec<f32> = Vec.new<f32>()
+    let col_bool: Vec<bool> = Vec.new<bool>()
+
+    let live_handles: Vec<WorldHandle> = Vec.new<WorldHandle>()
+    let live_ids: Vec<u32> = Vec.new<u32>()
+    let dead_handles: Vec<WorldHandle> = Vec.new<WorldHandle>()
+    let next_id: u32 = 1u32
+    let rng: u64 = 0x1234_5678_9ABC_DEF0u64
+
+    let step: u32 = 0u32
+    while step < 500u32 {
+        let do_insert: bool = live_handles.len() == 0u64 || (step % 3u32) != 2u32
+        if do_insert {
+            let id: u32 = next_id
+            next_id += 1u32
+            let pos: DimPos = DimPos.new(
+                (id % 3u32).to_i32() - 1i32,
+                (id * 7u32).to_i32() - 2000i32,
+                (id % 128u32).to_i32() - 64i32,
+                (id * 13u32).to_i32(),
+            )
+            let .Some((h, d)) = WorldPool.insert(mut pool, pos, (id & 0xFFFFu32).to_u16(), 0u16) else {
+                assert false
+                return
+            }
+            assert d.to_u64() == col_u32.len()
+            col_u8.push((id & 0xFFu32).to_u8())
+            col_u16.push((id & 0xFFFFu32).to_u16())
+            col_u32.push(id)
+            col_u64.push(id.to_u64() * 1_000_003u64)
+            col_i32.push(-id.to_i32())
+            col_i64.push(-id.to_i64() * 17i64)
+            col_f32.push(id.to_f32() * 0.25f32)
+            col_bool.push((id & 1u32) == 1u32)
+            live_handles.push(h)
+            live_ids.push(id)
+        } else {
+            let pick: u64 = rng_below(mut rng, live_handles.len())
+            let victim: WorldHandle = live_handles[pick]
+            let .Some(sw) = WorldPool.remove(mut pool, victim) else {
+                assert false
+                return
+            }
+            swap_pop_u8(mut col_u8, sw)
+            swap_pop_u16(mut col_u16, sw)
+            swap_pop_u32(mut col_u32, sw)
+            swap_pop_u64(mut col_u64, sw)
+            swap_pop_i32(mut col_i32, sw)
+            swap_pop_i64(mut col_i64, sw)
+            swap_pop_f32(mut col_f32, sw)
+            swap_pop_bool(mut col_bool, sw)
+
+            // Calling swap_pop a second time with the same RemoveSwap is a safe no-op.
+            let len_before: u64 = col_u32.len()
+            swap_pop_u32(mut col_u32, sw)
+            assert col_u32.len() == len_before
+
+            dead_handles.push(victim)
+            let last_h: WorldHandle = try { live_handles.pop()? } catch { std.NotFound { .. } => WORLD_HANDLE_INVALID }
+            let last_id: u32 = try { live_ids.pop()? } catch { std.NotFound { .. } => 0u32 }
+            if pick < live_handles.len() {
+                live_handles[pick] = last_h
+                live_ids[pick] = last_id
+            }
+            assert WorldPool.dense_of(pool, victim).is_none()
+            assert !WorldPool.is_alive(pool, victim)
+        }
+
+        assert WorldPool.count(pool).to_u64() == live_handles.len()
+        let k: u64 = 0u64
+        while k < live_handles.len() {
+            let h: WorldHandle = live_handles[k]
+            let id: u32 = live_ids[k]
+            let .Some(d) = WorldPool.dense_of(pool, h) else {
+                assert false
+                return
+            }
+            let du: u64 = d.to_u64()
+            assert col_u8[du] == (id & 0xFFu32).to_u8()
+            assert col_u16[du] == (id & 0xFFFFu32).to_u16()
+            assert col_u32[du] == id
+            assert col_u64[du] == id.to_u64() * 1_000_003u64
+            assert col_i32[du] == -id.to_i32()
+            assert col_i64[du] == -id.to_i64() * 17i64
+            assert col_f32[du] == id.to_f32() * 0.25f32
+            assert col_bool[du] == ((id & 1u32) == 1u32)
+            k += 1u64
+        }
+        step += 1u32
+    }
+
+    // Every dead handle from all 500 operations must still fail lookup.
+    let j: u64 = 0u64
+    while j < dead_handles.len() {
+        assert WorldPool.dense_of(pool, dead_handles[j]).is_none()
+        assert !WorldPool.is_alive(pool, dead_handles[j])
+        j += 1u64
+    }
+    assert step == 500u32 && live_handles.len() > 0u64 && dead_handles.len() > 0u64
+}
+
+test "neighbors 6 i32 overflow guard and deterministic xxh64" {
+    let p_min: DimPos = DimPos.new(-1i32, std.i32.MIN, std.i32.MIN, std.i32.MIN)
+    let p_max: DimPos = DimPos.new(1i32, std.i32.MAX, std.i32.MAX, std.i32.MAX)
+
+    assert DimPos.offset(p_min, FACE_DOWN).is_none()
+    assert DimPos.offset(p_min, FACE_NORTH).is_none()
+    assert DimPos.offset(p_min, FACE_WEST).is_none()
+    assert DimPos.offset(p_min, FACE_UP) == .Some(DimPos.new(-1i32, std.i32.MIN, std.i32.MIN + 1i32, std.i32.MIN))
+    assert DimPos.offset(p_min, FACE_SOUTH) == .Some(DimPos.new(-1i32, std.i32.MIN, std.i32.MIN, std.i32.MIN + 1i32))
+    assert DimPos.offset(p_min, FACE_EAST) == .Some(DimPos.new(-1i32, std.i32.MIN + 1i32, std.i32.MIN, std.i32.MIN))
+
+    assert DimPos.offset(p_max, FACE_UP).is_none()
+    assert DimPos.offset(p_max, FACE_SOUTH).is_none()
+    assert DimPos.offset(p_max, FACE_EAST).is_none()
+    assert DimPos.offset(p_max, FACE_DOWN) == .Some(DimPos.new(1i32, std.i32.MAX, std.i32.MAX - 1i32, std.i32.MAX))
+    assert DimPos.offset(p_max, FACE_NORTH) == .Some(DimPos.new(1i32, std.i32.MAX, std.i32.MAX, std.i32.MAX - 1i32))
+    assert DimPos.offset(p_max, FACE_WEST) == .Some(DimPos.new(1i32, std.i32.MAX - 1i32, std.i32.MAX, std.i32.MAX))
+    assert DimPos.offset(p_max, 6u8).is_none()
+    assert DimPos.offset(p_max, 255u8).is_none()
+
+    // Confirm DimPos.hash_u64 matches raw xxh64 over 16 little-endian bytes.
+    let raw: [u8; 16] = [0u8; 16]
+    wire.put_i32_le(mut raw, 0u64, p_min.dim)
+    wire.put_i32_le(mut raw, 4u64, p_min.x)
+    wire.put_i32_le(mut raw, 8u64, p_min.y)
+    wire.put_i32_le(mut raw, 12u64, p_min.z)
+    assert DimPos.hash_u64(p_min) == std.hash.xxh64(raw, 0u64)
+    assert DimPos.hash_u64(p_min) != DimPos.hash_u64(p_max)
+
+    // Verify chunk floor division at i32.MIN does not overflow.
+    assert DimPos.chunk(p_min) == DimChunk.new(-1i32, -134217728i32, -134217728i32)
+
+    let pool: WorldPool = WorldPool.new()
+    let center: DimPos = DimPos.new(0i32, 5i32, 10i32, -3i32)
+    let .Some((h_up, _)) = WorldPool.insert(mut pool, DimPos.new(0i32, 5i32, 11i32, -3i32), 1u16, 0u16) else {
+        assert false
+        return
+    }
+    let .Some((h_west, _)) = WorldPool.insert(mut pool, DimPos.new(0i32, 4i32, 10i32, -3i32), 1u16, 0u16) else {
+        assert false
+        return
+    }
+    let .Some(_) = WorldPool.insert(mut pool, DimPos.new(1i32, 6i32, 10i32, -3i32), 1u16, 0u16) else {
+        assert false
+        return
+    }
+    let nbs: [Option<WorldHandle>; 6] = WorldPool.neighbors_6(pool, center)
+    assert nbs[FACE_DOWN.to_u64()].is_none()
+    assert nbs[FACE_UP.to_u64()] == .Some(h_up)
+    assert nbs[FACE_NORTH.to_u64()].is_none()
+    assert nbs[FACE_SOUTH.to_u64()].is_none()
+    assert nbs[FACE_WEST.to_u64()] == .Some(h_west)
+    assert nbs[FACE_EAST.to_u64()].is_none()
+
+    // Ensure neighbors_6 at i32.MAX does not wrap to i32.MIN and pick up a block there.
+    let .Some((h_wrap, _)) = WorldPool.insert(mut pool, DimPos.new(1i32, std.i32.MIN, std.i32.MAX, std.i32.MAX), 1u16, 0u16) else {
+        assert false
+        return
+    }
+    let .Some((h_adj, _)) = WorldPool.insert(mut pool, DimPos.new(1i32, std.i32.MAX - 1i32, std.i32.MAX, std.i32.MAX), 1u16, 0u16) else {
+        assert false
+        return
+    }
+    assert WorldPool.is_alive(pool, h_wrap)
+    let edge_nbs: [Option<WorldHandle>; 6] = WorldPool.neighbors_6(pool, p_max)
+    assert edge_nbs[FACE_EAST.to_u64()].is_none()
+    assert edge_nbs[FACE_WEST.to_u64()] == .Some(h_adj)
+}
+
+test "multiblock root tracking across swap remove and controller destruction" {
+    let pool: WorldPool = WorldPool.new()
+    let .Some((h_root, _)) = WorldPool.insert(mut pool, DimPos.new(0i32, 0i32, 0i32, 0i32), 1u16, 0u16) else {
+        assert false
+        return
+    }
+    let .Some((h_tmp, _)) = WorldPool.insert(mut pool, DimPos.new(0i32, 1i32, 0i32, 0i32), 2u16, 0u16) else {
+        assert false
+        return
+    }
+    let .Some((h_child, _)) = WorldPool.insert(mut pool, DimPos.new(0i32, 2i32, 0i32, 0i32), 3u16, 0u16) else {
+        assert false
+        return
+    }
+    assert WorldPool.multiblock_root(pool, h_child) == WORLD_HANDLE_INVALID
+    assert WorldPool.set_multiblock_root(mut pool, h_root, h_root)
+    assert WorldPool.set_multiblock_root(mut pool, h_child, h_root)
+    assert WorldPool.multiblock_root(pool, h_root) == h_root
+    assert WorldPool.multiblock_root(pool, h_child) == h_root
+
+    // Swap-removing h_tmp relocates h_child from dense 2 -> dense 1 without losing its root.
+    let .Some(_) = WorldPool.remove(mut pool, h_tmp) else {
+        assert false
+        return
+    }
+    assert WorldPool.dense_of(pool, h_child) == .Some(1u32)
+    assert WorldPool.multiblock_root(pool, h_child) == h_root
+
+    // Reject assigning a dead handle as root.
+    assert !WorldPool.set_multiblock_root(mut pool, h_child, h_tmp)
+    assert WorldPool.multiblock_root(pool, h_child) == h_root
+
+    // Removing the controller lazily invalidates the child's root lookup even after slot reuse.
+    let .Some(_) = WorldPool.remove(mut pool, h_root) else {
+        assert false
+        return
+    }
+    assert WorldPool.multiblock_root(pool, h_child) == WORLD_HANDLE_INVALID
+    let .Some((h_reuse, _)) = WorldPool.insert(mut pool, DimPos.new(0i32, 0i32, 0i32, 0i32), 9u16, 0u16) else {
+        assert false
+        return
+    }
+    assert h_reuse.slot == h_root.slot
+    assert WorldPool.multiblock_root(pool, h_child) == WORLD_HANDLE_INVALID
+
+    // Explicit clear via WORLD_HANDLE_INVALID.
+    assert WorldPool.set_multiblock_root(mut pool, h_child, h_reuse)
+    assert WorldPool.multiblock_root(pool, h_child) == h_reuse
+    assert WorldPool.set_multiblock_root(mut pool, h_child, WORLD_HANDLE_INVALID)
+    assert WorldPool.multiblock_root(pool, h_child) == WORLD_HANDLE_INVALID
+}
+
+test "side port wrench disable vs redstone mode independence and routing" {
+    let item_mask: u8 = resource.kind_mask_bit(.Item)
+    let fluid_mask: u8 = resource.kind_mask_bit(.Fluid)
+    let energy_mask: u8 = resource.kind_mask_bit(.Energy)
+
+    let pool: WorldPool = WorldPool.new()
+    let ports: SidePortTable = SidePortTable.new()
+
+    let .Some((ha, da)) = WorldPool.insert(mut pool, DimPos.new(0i32, 0i32, 64i32, 0i32), 1u16, 0u16) else {
+        assert false
+        return
+    }
+    SidePortTable.on_insert(mut ports)
+    let .Some((hb, db)) = WorldPool.insert(mut pool, DimPos.new(0i32, 1i32, 64i32, 0i32), 2u16, 0u16) else {
+        assert false
+        return
+    }
+    SidePortTable.on_insert(mut ports)
+    let .Some((hc, dc)) = WorldPool.insert(mut pool, DimPos.new(0i32, 0i32, 65i32, 0i32), 3u16, 0u16) else {
+        assert false
+        return
+    }
+    SidePortTable.on_insert(mut ports)
+    let .Some((hd, dd)) = WorldPool.insert(mut pool, DimPos.new(0i32, -1i32, 64i32, 0i32), 4u16, 0u16) else {
+        assert false
+        return
+    }
+    SidePortTable.on_insert(mut ports)
+    let .Some((he, de)) = WorldPool.insert(mut pool, DimPos.new(0i32, 0i32, 64i32, 1i32), 5u16, 0u16) else {
+        assert false
+        return
+    }
+    SidePortTable.on_insert(mut ports)
+
+    // Bounds checks on invalid dense, face, and channel.
+    assert !SidePortTable.set_mode(mut ports, 99u32, FACE_EAST, item_mask, .Output)
+    assert !SidePortTable.set_mode(mut ports, da, 6u8, item_mask, .Output)
+    assert !SidePortTable.set_channel(mut ports, da, FACE_EAST, 16u8)
+    assert SidePortTable.get_mode(ports, 99u32, FACE_EAST) == .Disabled
+    assert SidePortTable.get_kind_mask(ports, 99u32, FACE_EAST) == 0u8
+    assert SidePortTable.get_channel(ports, 99u32, FACE_EAST) == 0u8
+    assert !SidePortTable.is_wrench_disabled(ports, 99u32, FACE_EAST)
+    assert SidePortTable.get_redstone_mode(ports, 99u32, FACE_EAST) == REDSTONE_IGNORE
+
+    // A[EAST] Output (Item, ch 3) -> B[WEST] Input (Item, ch 3).
+    assert SidePortTable.set_mode(mut ports, da, FACE_EAST, item_mask, .Output)
+    assert SidePortTable.set_mode(mut ports, db, FACE_WEST, item_mask, .Input)
+    assert SidePortTable.set_channel(mut ports, da, FACE_EAST, 3u8)
+    assert SidePortTable.set_channel(mut ports, db, FACE_WEST, 3u8)
+    assert SidePortTable.can_connect(ports, pool, ha, FACE_EAST)
+    assert SidePortTable.can_connect(ports, pool, hb, FACE_WEST)
+
+    // PM-09: wrench_disabled must never clobber redstone_mode, mode, kind_mask, or channel.
+    assert SidePortTable.set_redstone_mode(mut ports, da, FACE_EAST, REDSTONE_HIGH)
+    assert SidePortTable.get_redstone_mode(ports, da, FACE_EAST) == REDSTONE_HIGH
+    assert !SidePortTable.is_wrench_disabled(ports, da, FACE_EAST)
+
+    assert SidePortTable.set_wrench_disabled(mut ports, da, FACE_EAST, true)
+    assert SidePortTable.is_wrench_disabled(ports, da, FACE_EAST)
+    assert SidePortTable.get_redstone_mode(ports, da, FACE_EAST) == REDSTONE_HIGH
+    assert SidePortTable.get_mode(ports, da, FACE_EAST) == .Output
+    assert SidePortTable.get_kind_mask(ports, da, FACE_EAST) == item_mask
+    assert SidePortTable.get_channel(ports, da, FACE_EAST) == 3u8
+    assert !SidePortTable.can_connect(ports, pool, ha, FACE_EAST)
+    assert !SidePortTable.can_connect(ports, pool, hb, FACE_WEST)
+
+    assert SidePortTable.set_wrench_disabled(mut ports, da, FACE_EAST, false)
+    assert !SidePortTable.is_wrench_disabled(ports, da, FACE_EAST)
+    assert SidePortTable.get_redstone_mode(ports, da, FACE_EAST) == REDSTONE_HIGH
+    assert SidePortTable.get_mode(ports, da, FACE_EAST) == .Output
+    assert SidePortTable.can_connect(ports, pool, ha, FACE_EAST)
+
+    // Setting REDSTONE_NEVER does not mark the face wrench-disabled or break physical connection.
+    assert SidePortTable.set_redstone_mode(mut ports, da, FACE_EAST, REDSTONE_NEVER)
+    assert !SidePortTable.is_wrench_disabled(ports, da, FACE_EAST)
+    assert SidePortTable.can_connect(ports, pool, ha, FACE_EAST)
+    assert SidePortTable.set_redstone_mode(mut ports, da, FACE_EAST, REDSTONE_IGNORE)
+
+    // Redstone helper sanity.
+    assert redstone_allows(REDSTONE_IGNORE, false) && redstone_allows(REDSTONE_IGNORE, true)
+    assert !redstone_allows(REDSTONE_HIGH, false) && redstone_allows(REDSTONE_HIGH, true)
+    assert redstone_allows(REDSTONE_LOW, false) && !redstone_allows(REDSTONE_LOW, true)
+    assert !redstone_allows(REDSTONE_NEVER, false) && !redstone_allows(REDSTONE_NEVER, true)
+
+    // Mismatched channel blocks connection.
+    assert SidePortTable.set_channel(mut ports, db, FACE_WEST, 4u8)
+    assert !SidePortTable.can_connect(ports, pool, ha, FACE_EAST)
+    assert SidePortTable.set_channel(mut ports, db, FACE_WEST, 3u8)
+
+    // A[UP] InputOutput (Item) <-> C[DOWN] Extra (Item): only A -> C can auto-eject.
+    assert SidePortTable.set_mode(mut ports, da, FACE_UP, item_mask, .InputOutput)
+    assert SidePortTable.set_mode(mut ports, dc, FACE_DOWN, item_mask, .Extra)
+    assert SidePortTable.can_connect(ports, pool, ha, FACE_UP)
+
+    // A[WEST] Output (Fluid) vs D[EAST] Input (Item): mismatched kind_mask blocks connection.
+    assert SidePortTable.set_mode(mut ports, da, FACE_WEST, fluid_mask, .Output)
+    assert SidePortTable.set_mode(mut ports, dd, FACE_EAST, item_mask, .Input)
+    assert !SidePortTable.can_connect(ports, pool, ha, FACE_WEST)
+
+    // A[SOUTH] Energy <-> E[NORTH] Energy: bidirectional connection and auto-eject pairs.
+    assert SidePortTable.set_mode(mut ports, da, FACE_SOUTH, energy_mask, .Energy)
+    assert SidePortTable.set_mode(mut ports, de, FACE_NORTH, energy_mask, .Energy)
+    assert SidePortTable.can_connect(ports, pool, ha, FACE_SOUTH)
+
+    let expected_mask: u8 = graph.dir_bit(FACE_EAST) | graph.dir_bit(FACE_UP) | graph.dir_bit(FACE_SOUTH)
+    assert SidePortTable.compute_connect_mask_6(ports, pool, ha) == expected_mask
+
+    let pairs: Vec<(WorldHandle, WorldHandle, u8)> = Vec.new<(WorldHandle, WorldHandle, u8)>()
+    let np: u32 = SidePortTable.auto_eject_pairs(ports, pool, mut pairs)
+    assert np == 4u32 && pairs.len() == 4u64
+    assert contains_pair(pairs, ha, hb, FACE_EAST)
+    assert !contains_pair(pairs, hb, ha, FACE_WEST)
+    assert contains_pair(pairs, ha, hc, FACE_UP)
+    assert !contains_pair(pairs, hc, ha, FACE_DOWN)
+    assert contains_pair(pairs, ha, he, FACE_SOUTH)
+    assert contains_pair(pairs, he, ha, FACE_NORTH)
+
+    // Swap-removing B (dense 1) moves E (dense 4) into dense 1; A <-> E link stays intact.
+    let .Some(sw_b) = WorldPool.remove(mut pool, hb) else {
+        assert false
+        return
+    }
+    SidePortTable.on_swap_remove(mut ports, sw_b)
+    assert SidePortTable.len(ports) == WorldPool.count(pool)
+    assert SidePortTable.can_connect(ports, pool, ha, FACE_SOUTH)
+    assert !SidePortTable.can_connect(ports, pool, ha, FACE_EAST)
+
+    // PortMode round-trip.
+    assert PortMode.from_u8(PortMode.to_u8(.Disabled)) == .Disabled
+    assert PortMode.from_u8(PortMode.to_u8(.Input)) == .Input
+    assert PortMode.from_u8(PortMode.to_u8(.Output)) == .Output
+    assert PortMode.from_u8(PortMode.to_u8(.InputOutput)) == .InputOutput
+    assert PortMode.from_u8(PortMode.to_u8(.Extra)) == .Extra
+    assert PortMode.from_u8(PortMode.to_u8(.Energy)) == .Energy
+    assert PortMode.from_u8(99u8) == .Disabled
+
+    // Input<->Input and Output<->Output do not connect or emit auto-eject pairs.
+    let p2: WorldPool = WorldPool.new()
+    let t2: SidePortTable = SidePortTable.new()
+    let .Some((x0, dx0)) = WorldPool.insert(mut p2, DimPos.new(0i32, 0i32, 0i32, 0i32), 1u16, 0u16) else {
+        assert false
+        return
+    }
+    SidePortTable.on_insert(mut t2)
+    let .Some((x1, dx1)) = WorldPool.insert(mut p2, DimPos.new(0i32, 1i32, 0i32, 0i32), 1u16, 0u16) else {
+        assert false
+        return
+    }
+    SidePortTable.on_insert(mut t2)
+    let .Some((x_other_dim, dxo)) = WorldPool.insert(mut p2, DimPos.new(1i32, -1i32, 0i32, 0i32), 1u16, 0u16) else {
+        assert false
+        return
+    }
+    SidePortTable.on_insert(mut t2)
+    assert SidePortTable.set_mode(mut t2, dx0, FACE_EAST, item_mask, .Input)
+    assert SidePortTable.set_mode(mut t2, dx1, FACE_WEST, item_mask, .Input)
+    assert SidePortTable.set_mode(mut t2, dx0, FACE_WEST, item_mask, .Output)
+    assert SidePortTable.set_mode(mut t2, dxo, FACE_EAST, item_mask, .Input)
+    assert !SidePortTable.can_connect(t2, p2, x0, FACE_EAST)
+    assert !SidePortTable.can_connect(t2, p2, x0, FACE_WEST)
+    assert SidePortTable.set_mode(mut t2, dx0, FACE_EAST, item_mask, .Output)
+    assert SidePortTable.set_mode(mut t2, dx1, FACE_WEST, item_mask, .Output)
+    assert !SidePortTable.can_connect(t2, p2, x0, FACE_EAST)
+    assert WorldPool.is_alive(p2, x1) && WorldPool.is_alive(p2, x_other_dim)
+    let p2_pairs: Vec<(WorldHandle, WorldHandle, u8)> = Vec.new<(WorldHandle, WorldHandle, u8)>()
+    assert SidePortTable.auto_eject_pairs(t2, p2, mut p2_pairs) == 0u32
+    SidePortTable.clear(mut t2)
+    assert SidePortTable.len(t2) == 0u32
+    assert SidePortTable.compute_connect_mask_6(t2, p2, x0) == 0u8
+}
+
+test "seeded 256 case fuzz against reference vec" {
+    let rng: u64 = 0x6D61_7272_6F77u64
+    let case_idx: u32 = 0u32
+    while case_idx < 256u32 {
+        let pool: WorldPool = WorldPool.new()
+        let ports: SidePortTable = SidePortTable.new()
+        let tags: Vec<u64> = Vec.new<u64>()
+        let refs: Vec<RefEntry> = Vec.new<RefEntry>()
+        let retired: Vec<WorldHandle> = Vec.new<WorldHandle>()
+
+        let ops: u32 = 24u32 + rng_below(mut rng, 40u64).to_u32()
+        let op: u32 = 0u32
+        while op < ops {
+            let act: u64 = rng_below(mut rng, 10u64)
+            let dim: i32 = rng_below(mut rng, 3u64).to_i32() - 1i32
+            let x: i32 = rng_below(mut rng, 5u64).to_i32() - 2i32
+            let y: i32 = rng_below(mut rng, 3u64).to_i32()
+            let z: i32 = rng_below(mut rng, 5u64).to_i32() - 2i32
+            let pos: DimPos = DimPos.new(dim, x, y, z)
+
+            if act <= 4u64 {
+                // Insert (including duplicate collisions).
+                let kind: u16 = rng_below(mut rng, 256u64).to_u16()
+                let flags: u16 = rng_below(mut rng, 65536u64).to_u16()
+                let tag: u64 = rng_next(mut rng)
+                let existed: bool = ref_find_pos(refs, pos).is_some()
+                match WorldPool.insert(mut pool, pos, kind, flags) {
+                    .Some((h, d)) => {
+                        assert !existed
+                        assert d.to_u64() == refs.len()
+                        SidePortTable.on_insert(mut ports)
+                        tags.push(tag)
+                        refs.push(RefEntry {
+                            handle: h,
+                            pos: pos,
+                            kind: kind,
+                            flags: flags,
+                            tag: tag,
+                            modes: [0u8; 6],
+                            masks: [0u8; 6],
+                            channels: [0u8; 6],
+                            wrench: [0u8; 6],
+                            redstone: [0u8; 6],
+                        })
+                    }
+                    .None => {
+                        assert existed
+                    }
+                }
+            } else if act <= 6u64 {
+                // Remove by handle or by position.
+                if act == 5u64 && refs.len() > 0u64 {
+                    let pick: u64 = rng_below(mut rng, refs.len())
+                    let victim: WorldHandle = refs[pick].handle
+                    let vkind: u16 = refs[pick].kind
+                    let .Some(sw) = WorldPool.remove(mut pool, victim) else {
+                        assert false
+                        return
+                    }
+                    assert sw.removed_kind == vkind
+                    swap_pop_u64(mut tags, sw)
+                    SidePortTable.on_swap_remove(mut ports, sw)
+                    retired.push(victim)
+                    ref_swap_remove(mut refs, pick)
+                } else {
+                    match WorldPool.remove_at(mut pool, pos) {
+                        .Some(sw) => {
+                            let .Some(ridx) = ref_find_pos(refs, pos) else {
+                                assert false
+                                return
+                            }
+                            assert sw.removed_kind == refs[ridx].kind
+                            swap_pop_u64(mut tags, sw)
+                            SidePortTable.on_swap_remove(mut ports, sw)
+                            retired.push(refs[ridx].handle)
+                            ref_swap_remove(mut refs, ridx)
+                        }
+                        .None => {
+                            assert ref_find_pos(refs, pos).is_none()
+                        }
+                    }
+                }
+            } else if act == 7u64 && refs.len() > 0u64 {
+                // Update kind/flags.
+                let pick: u64 = rng_below(mut rng, refs.len())
+                let nk: u16 = rng_below(mut rng, 1024u64).to_u16()
+                let nf: u16 = rng_below(mut rng, 65536u64).to_u16()
+                assert WorldPool.set_kind_flags(mut pool, refs[pick].handle, nk, nf)
+                refs[pick].kind = nk
+                refs[pick].flags = nf
+            } else if act == 8u64 && refs.len() > 0u64 {
+                // Mutate SidePortTable face config while keeping reference aligned.
+                let pick: u64 = rng_below(mut rng, refs.len())
+                let .Some(d) = WorldPool.dense_of(pool, refs[pick].handle) else {
+                    assert false
+                    return
+                }
+                let face: u8 = rng_below(mut rng, 6u64).to_u8()
+                let fu: u64 = face.to_u64()
+                let sub: u64 = rng_below(mut rng, 4u64)
+                if sub == 0u64 {
+                    let km: u8 = rng_below(mut rng, 256u64).to_u8()
+                    let pm: PortMode = PortMode.from_u8(rng_below(mut rng, 6u64).to_u8())
+                    assert SidePortTable.set_mode(mut ports, d, face, km, pm)
+                    refs[pick].modes[fu] = PortMode.to_u8(pm)
+                    refs[pick].masks[fu] = km
+                } else if sub == 1u64 {
+                    let ch: u8 = rng_below(mut rng, 16u64).to_u8()
+                    assert SidePortTable.set_channel(mut ports, d, face, ch)
+                    refs[pick].channels[fu] = ch
+                } else if sub == 2u64 {
+                    let dis: bool = rng_below(mut rng, 2u64) == 1u64
+                    assert SidePortTable.set_wrench_disabled(mut ports, d, face, dis)
+                    refs[pick].wrench[fu] = if dis { 1u8 } else { 0u8 }
+                } else {
+                    let rs: u8 = rng_below(mut rng, 4u64).to_u8()
+                    assert SidePortTable.set_redstone_mode(mut ports, d, face, rs)
+                    refs[pick].redstone[fu] = rs
+                }
+            } else if act == 9u64 && refs.len() > 0u64 {
+                // Mark dirty and periodically drain.
+                let pick: u64 = rng_below(mut rng, refs.len())
+                assert WorldPool.mark_dirty(mut pool, refs[pick].handle)
+                if rng_below(mut rng, 3u64) == 0u64 {
+                    let out: Vec<DimChunk> = Vec.new<DimChunk>()
+                    let cnt: u32 = WorldPool.drain_dirty(mut pool, mut out)
+                    assert cnt.to_u64() == out.len()
+                    assert WorldPool.drain_dirty(mut pool, mut out) == 0u32
+                }
+            }
+
+            // Full invariant check against reference Vec.
+            assert WorldPool.count(pool).to_u64() == refs.len()
+            assert SidePortTable.len(ports).to_u64() == refs.len()
+            assert tags.len() == refs.len()
+            let i: u64 = 0u64
+            while i < refs.len() {
+                let rh: WorldHandle = refs[i].handle
+                let rpos: DimPos = refs[i].pos
+                assert WorldPool.is_alive(pool, rh)
+                let .Some(d) = WorldPool.dense_of(pool, rh) else {
+                    assert false
+                    return
+                }
+                let du: u64 = d.to_u64()
+                assert tags[du] == refs[i].tag
+                assert WorldPool.pos_of(pool, rh) == .Some(rpos)
+                assert WorldPool.kind_of(pool, rh) == .Some(refs[i].kind)
+                assert WorldPool.flags_of(pool, rh) == .Some(refs[i].flags)
+                assert WorldPool.get_at(pool, rpos) == .Some(rh)
+                let f: u8 = 0u8
+                while f < 6u8 {
+                    let fu: u64 = f.to_u64()
+                    assert PortMode.to_u8(SidePortTable.get_mode(ports, d, f)) == refs[i].modes[fu]
+                    assert SidePortTable.get_kind_mask(ports, d, f) == refs[i].masks[fu]
+                    assert SidePortTable.get_channel(ports, d, f) == refs[i].channels[fu]
+                    assert SidePortTable.is_wrench_disabled(ports, d, f) == (refs[i].wrench[fu] != 0u8)
+                    assert SidePortTable.get_redstone_mode(ports, d, f) == refs[i].redstone[fu]
+                    f += 1u8
+                }
+                i += 1u64
+            }
+            op += 1u32
+        }
+
+        // Verify all retired handles stay dead and connection masks are symmetric.
+        let ri: u64 = 0u64
+        while ri < retired.len() {
+            assert ref_find_handle(refs, retired[ri]).is_none()
+            assert !WorldPool.is_alive(pool, retired[ri])
+            assert WorldPool.dense_of(pool, retired[ri]).is_none()
+            ri += 1u64
+        }
+        let ci: u64 = 0u64
+        while ci < refs.len() {
+            let ha: WorldHandle = refs[ci].handle
+            let nbs: [Option<WorldHandle>; 6] = WorldPool.neighbors_6(pool, refs[ci].pos)
+            let f: u8 = 0u8
+            while f < 6u8 {
+                let conn_a: bool = SidePortTable.can_connect(ports, pool, ha, f)
+                match nbs[f.to_u64()] {
+                    .Some(hb) => {
+                        let opp: u8 = graph.dir_opposite(f)
+                        assert conn_a == SidePortTable.can_connect(ports, pool, hb, opp)
+                    }
+                    .None => {
+                        assert !conn_a
+                    }
+                }
+                f += 1u8
+            }
+            ci += 1u64
+        }
+        case_idx += 1u32
+    }
+    assert case_idx == 256u32
+}
+
+test "zero allocation budget on hot path queries" {
+    let pool: WorldPool = WorldPool.with_capacity(16u64)
+    let ports: SidePortTable = SidePortTable.with_capacity(16u64)
+    let center: DimPos = DimPos.new(0i32, 0i32, 64i32, 0i32)
+    let east: DimPos = DimPos.new(0i32, 1i32, 64i32, 0i32)
+    let temp: DimPos = DimPos.new(0i32, 0i32, 65i32, 0i32)
+
+    let .Some((hc, dc)) = WorldPool.insert(mut pool, center, 1u16, 0u16) else {
+        assert false
+        return
+    }
+    SidePortTable.on_insert(mut ports)
+    let .Some((he, de)) = WorldPool.insert(mut pool, east, 2u16, 0u16) else {
+        assert false
+        return
+    }
+    SidePortTable.on_insert(mut ports)
+    let .Some((ht, _)) = WorldPool.insert(mut pool, temp, 3u16, 0u16) else {
+        assert false
+        return
+    }
+    SidePortTable.on_insert(mut ports)
+    assert WorldPool.is_alive(pool, he)
+    let .Some(sw) = WorldPool.remove(mut pool, ht) else {
+        assert false
+        return
+    }
+    SidePortTable.on_swap_remove(mut ports, sw)
+
+    let mask: u8 = resource.kind_mask_all()
+    assert SidePortTable.set_mode(mut ports, dc, FACE_EAST, mask, .Output)
+    assert SidePortTable.set_mode(mut ports, de, FACE_WEST, mask, .Input)
+
+    let acc: u64 = probe_zero_alloc_hot_paths(
+        pool,
+        ports,
+        hc,
+        ht,
+        center,
+        DimPos.new(0i32, 99i32, 99i32, 99i32),
+        DimPos.new(0i32, std.i32.MAX, std.i32.MAX, std.i32.MAX),
+    )
+    assert acc > 0u64
+}

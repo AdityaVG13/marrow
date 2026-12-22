@@ -1,0 +1,763 @@
+namespace content
+
+// `MSH2` v1 multi-box, per-state, and per-channel voxel shape table codec.
+//
+// Extends `MSHP`'s single static `0..=16` integer-pixel box limit so multi-part
+// directional blocks (such as `LaserConnector`'s 15 quarter-pixel boxes across
+// 6 facings and multi-conduit bundles) encode losslessly with separate outline,
+// collision, and raycast channels and zero heap allocation on verification and lookup.
+//
+// Wire layout (all multi-byte integers little-endian):
+//   Header (`16` bytes, `MSH2_HEADER_BYTES`):
+//     0x00..0x04  magic        u32 LE   `0x3248534D` (ASCII bytes `"MSH2"`)
+//     0x04..0x06  version      u16 LE   `1` (`MSH2_VERSION`)
+//     0x06..0x08  flags        u16 LE   `0` (reserved, must be `0`)
+//     0x08..0x0C  entry_count  u32 LE   number of sorted index records
+//     0x0C..0x10  box_count    u32 LE   total `QuarterBox` records in the pool
+//
+//   Index (`entry_count * 16` bytes, strictly ascending by `(block_idx, state_key, channel)`):
+//     +0x00..+0x04  block_idx  u32 LE   zero-based sorted block index
+//     +0x04..+0x06  state_key  u16 LE   state selector (`0..=63`, `0xFFFF` default)
+//     +0x06         channel    u8       shape channel (`MSH2_CH_OUTLINE`, `COLLISION`, `RAYCAST`)
+//     +0x07         reserved   u8       `0` (reserved, must be `0`)
+//     +0x08..+0x0C  first_box  u32 LE   start box index in pool (`0` when `box_count == 0`)
+//     +0x0C..+0x10  box_count  u32 LE   contiguous `QuarterBox` count (`0` = empty shape)
+//
+//   Box Pool (`box_count * 12` bytes, starting at `16 + entry_count * 16`):
+//     +0x00..+0x02  min_x      i16 LE   quarter-pixel minimum X (`64` = `1.0` block)
+//     +0x02..+0x04  min_y      i16 LE   quarter-pixel minimum Y
+//     +0x04..+0x06  min_z      i16 LE   quarter-pixel minimum Z
+//     +0x06..+0x08  max_x      i16 LE   quarter-pixel maximum X (`min_x <= max_x`)
+//     +0x08..+0x0A  max_y      i16 LE   quarter-pixel maximum Y (`min_y <= max_y`)
+//     +0x0A..+0x0C  max_z      i16 LE   quarter-pixel maximum Z (`min_z <= max_z`)
+//
+//   Trailer (`4` bytes, `MSH2_CRC_BYTES`):
+//     total-4..total  crc32    u32 LE   IEEE CRC-32 (`std.hash.crc32`) over `0..total-4`
+//
+// Pure `caps: []`. Private helpers and constants use the `mm2_` / `MM2_` prefix
+// (and `Mm2` for private structs) to avoid collisions across `namespace content`.
+
+/// Little-endian 4-byte magic word (`"MSH2"`, bytes `0x4D, 0x53, 0x48, 0x32`).
+pub const MSH2_MAGIC: u32 = 0x3248534Du32
+
+/// Binary format version emitted and accepted by the `MSH2` codec (`1`).
+pub const MSH2_VERSION: u16 = 1u16
+
+/// Fixed byte length of the `MSH2` header (`16` bytes).
+pub const MSH2_HEADER_BYTES: u64 = 16u64
+
+/// Fixed byte stride of one sorted `MSH2` index record (`16` bytes).
+pub const MSH2_INDEX_ENTRY_BYTES: u64 = 16u64
+
+/// Fixed byte stride of one serialized `QuarterBox` record (`12` bytes).
+pub const MSH2_BOX_BYTES: u64 = 12u64
+
+/// Fixed byte length of the trailing IEEE CRC-32 checksum (`4` bytes).
+pub const MSH2_CRC_BYTES: u64 = 4u64
+
+/// Quarter-pixel units per Minecraft pixel (`4` = `1.0` pixel, `1` = `0.25` pixel).
+pub const MSH2_UNITS_PER_PIXEL: i16 = 4i16
+
+/// Quarter-pixel units per full Minecraft block (`64` = `16` pixels = `1.0` block).
+pub const MSH2_UNITS_PER_BLOCK: i16 = 64i16
+
+/// Minimum coordinate of the canonical extended voxel range (`-32` = `-8` pixels).
+pub const MSH2_MIN_COORD: i16 = -32i16
+
+/// Maximum coordinate of the canonical extended voxel range (`96` = `24` pixels).
+pub const MSH2_MAX_COORD: i16 = 96i16
+
+/// Highest standard 6-bit block-state key (`63`, covering `0..=63`).
+pub const MSH2_MAX_STATE_KEY: u16 = 63u16
+
+/// Fallback `state_key` matching any state without an explicit index entry (`0xFFFF`).
+pub const MSH2_STATE_DEFAULT: u16 = 0xFFFFu16
+
+/// `MSH2` shape channel `0`: visual selection outline shape (default channel).
+pub const MSH2_CH_OUTLINE: u8 = 0u8
+
+/// `MSH2` shape channel `1`: physical entity collision shape.
+pub const MSH2_CH_COLLISION: u8 = 1u8
+
+/// `MSH2` shape channel `2`: raycast and pointer interaction shape.
+pub const MSH2_CH_RAYCAST: u8 = 2u8
+
+/// Total number of valid `MSH2_CH_*` shape channels (`0..=2`).
+pub const MSH2_CH_COUNT: u8 = 3u8
+
+/// Canonical Minecraft downward face index (`-Y`, matching `graph.DIR_DOWN` and `mesh.FACE_DOWN`).
+pub const FACE_DOWN: u8 = 0u8
+
+/// Canonical Minecraft upward face index (`+Y`, matching `graph.DIR_UP` and `mesh.FACE_UP`).
+pub const FACE_UP: u8 = 1u8
+
+/// Canonical Minecraft northward face index (`-Z`, matching `graph.DIR_NORTH` and `mesh.FACE_NORTH`).
+pub const FACE_NORTH: u8 = 2u8
+
+/// Canonical Minecraft southward face index (`+Z`, matching `graph.DIR_SOUTH` and `mesh.FACE_SOUTH`).
+pub const FACE_SOUTH: u8 = 3u8
+
+/// Canonical Minecraft westward face index (`-X`, matching `graph.DIR_WEST` and `mesh.FACE_WEST`).
+pub const FACE_WEST: u8 = 4u8
+
+/// Canonical Minecraft eastward face index (`+X`, matching `graph.DIR_EAST` and `mesh.FACE_EAST`).
+pub const FACE_EAST: u8 = 5u8
+
+priv const MM2_MIN_BYTES: u64 = MSH2_HEADER_BYTES + MSH2_CRC_BYTES
+priv const MM2_FULL_I32: i32 = 64i32
+
+/// Axis-aligned voxel sub-box in quarter-pixel integer units (`64` equals `1.0` block).
+///
+/// Serializes to `12` little-endian bytes (`6 x i16`). Represents the extended Minecraft
+/// voxel range `[-32..=96]` (`[-8..=24]` pixels) and exact `0.25`-pixel / `0.5`-pixel
+/// offsets without floating-point rounding.
+@derive(Copy, Eq)
+pub struct QuarterBox {
+    /// Minimum X coordinate in quarter-pixels (`64` equals `1.0` block).
+    pub min_x: i16
+    /// Minimum Y coordinate in quarter-pixels (`64` equals `1.0` block).
+    pub min_y: i16
+    /// Minimum Z coordinate in quarter-pixels (`64` equals `1.0` block).
+    pub min_z: i16
+    /// Maximum X coordinate in quarter-pixels (`64` equals `1.0` block).
+    pub max_x: i16
+    /// Maximum Y coordinate in quarter-pixels (`64` equals `1.0` block).
+    pub max_y: i16
+    /// Maximum Z coordinate in quarter-pixels (`64` equals `1.0` block).
+    pub max_z: i16
+}
+
+/// Lookup key pairing a sorted block index with a per-state shape selector.
+///
+/// Standard keys use `state_key` in `0..=63` (for example 6-way facing, active, and
+/// waterlogged bits). `MSH2_STATE_DEFAULT` (`0xFFFF`) selects the fallback shape shared
+/// across all states without an explicit entry.
+@derive(Copy, Eq)
+pub struct ShapeKey {
+    /// Zero-based block index in the sorted block definition table.
+    pub block_idx: u32
+    /// State selector (`0..=63` standard, or `MSH2_STATE_DEFAULT` = `0xFFFF`).
+    pub state_key: u16
+}
+
+@derive(Copy, Eq)
+priv struct Mm2Entry {
+    pub block_idx: u32
+    pub state_key: u16
+    pub channel: u8
+    pub seq: u64
+    pub first_box: u64
+    pub box_count: u64
+}
+
+@derive(Copy, Eq)
+priv struct Mm2Header {
+    pub entry_count: u64
+    pub box_count: u64
+    pub pool_off: u64
+    pub crc_off: u64
+}
+
+/// Deterministic builder that encodes multi-box, per-state, per-channel voxel shapes into
+/// `MSH2` v1 bytes.
+///
+/// `finish` sorts entries strictly by `(block_idx, state_key, channel)` so distinct keys emit
+/// identical bytes regardless of insertion order. Adding the same `(block_idx, state_key, channel)`
+/// more than once keeps the last entry and omits superseded boxes from the pool.
+pub struct Msh2Builder {
+    priv entries: Vec<Mm2Entry>
+    priv boxes: Vec<QuarterBox>
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers (`mm2_` prefix)
+// ---------------------------------------------------------------------------
+
+priv fn mm2_order_i16(a: i16, b: i16) -> (i16, i16) {
+    if a <= b { (a, b) } else { (b, a) }
+}
+
+priv fn mm2_clamp_i16(v: i32) -> i16 {
+    std.num.clamp<i32>(v, std.i16.MIN.to_i32(), std.i16.MAX.to_i32()).to_i16()
+}
+
+priv fn mm2_flip_q(v: i16) -> i16 {
+    mm2_clamp_i16(MM2_FULL_I32 - v.to_i32())
+}
+
+priv fn mm2_cmp_key(
+    blk_a: u32,
+    st_a: u16,
+    ch_a: u8,
+    blk_b: u32,
+    st_b: u16,
+    ch_b: u8
+) -> Ordering {
+    if blk_a < blk_b { return Ordering.Less }
+    if blk_a > blk_b { return Ordering.Greater }
+    if st_a < st_b { return Ordering.Less }
+    if st_a > st_b { return Ordering.Greater }
+    if ch_a < ch_b { return Ordering.Less }
+    if ch_a > ch_b { return Ordering.Greater }
+    Ordering.Equal
+}
+
+priv fn mm2_cmp_entry(a: Mm2Entry, b: Mm2Entry) -> Ordering {
+    let k: Ordering = mm2_cmp_key(a.block_idx, a.state_key, a.channel, b.block_idx, b.state_key, b.channel)
+    if k != Ordering.Equal {
+        return k
+    }
+    if a.seq < b.seq {
+        Ordering.Less
+    } else if a.seq > b.seq {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+priv fn mm2_write_box(mut dst: [u8], at: u64, b: QuarterBox) {
+    wire.put_u16_le(mut dst, at, b.min_x.to_u16())
+    wire.put_u16_le(mut dst, at + 2u64, b.min_y.to_u16())
+    wire.put_u16_le(mut dst, at + 4u64, b.min_z.to_u16())
+    wire.put_u16_le(mut dst, at + 6u64, b.max_x.to_u16())
+    wire.put_u16_le(mut dst, at + 8u64, b.max_y.to_u16())
+    wire.put_u16_le(mut dst, at + 10u64, b.max_z.to_u16())
+}
+
+priv fn mm2_encode_body(
+    mut dst: [u8],
+    entries: [Mm2Entry],
+    boxes: [QuarterBox],
+    pool_off: u64,
+    total_boxes: u64
+) {
+    let unique: u64 = entries.len()
+    wire.put_u32_le(mut dst, 0u64, MSH2_MAGIC)
+    wire.put_u16_le(mut dst, 4u64, MSH2_VERSION)
+    wire.put_u16_le(mut dst, 6u64, 0u16)
+    wire.put_u32_le(mut dst, 8u64, unique.to_u32())
+    wire.put_u32_le(mut dst, 12u64, total_boxes.to_u32())
+    let cursor: u32 = 0u32
+    let i: u64 = 0u64
+    while i < unique {
+        let e: Mm2Entry = entries[i]
+        let cnt: u32 = e.box_count.to_u32()
+        let first: u32 = if cnt == 0u32 { 0u32 } else { cursor }
+        let rec: u64 = MSH2_HEADER_BYTES + i * MSH2_INDEX_ENTRY_BYTES
+        wire.put_u32_le(mut dst, rec, e.block_idx)
+        wire.put_u16_le(mut dst, rec + 4u64, e.state_key)
+        dst[rec + 6u64] = e.channel
+        dst[rec + 7u64] = 0u8
+        wire.put_u32_le(mut dst, rec + 8u64, first)
+        wire.put_u32_le(mut dst, rec + 12u64, cnt)
+        cursor += cnt
+        i += 1u64
+    }
+    let box_at: u64 = pool_off
+    i = 0u64
+    while i < unique {
+        let e: Mm2Entry = entries[i]
+        let j: u64 = 0u64
+        while j < e.box_count {
+            mm2_write_box(mut dst, box_at, boxes[e.first_box + j])
+            box_at += MSH2_BOX_BYTES
+            j += 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn mm2_decode_box(raw: [u8], at: u64) -> QuarterBox {
+    QuarterBox {
+        min_x: wire.get_u16_le(raw, at).to_i16()
+        min_y: wire.get_u16_le(raw, at + 2u64).to_i16()
+        min_z: wire.get_u16_le(raw, at + 4u64).to_i16()
+        max_x: wire.get_u16_le(raw, at + 6u64).to_i16()
+        max_y: wire.get_u16_le(raw, at + 8u64).to_i16()
+        max_z: wire.get_u16_le(raw, at + 10u64).to_i16()
+    }
+}
+
+priv fn mm2_parse_header_prefix(raw: [u8]) -> Option<Mm2Header> {
+    let total: u64 = raw.len()
+    if total < MM2_MIN_BYTES {
+        return .None
+    }
+    if wire.get_u32_le(raw, 0u64) != MSH2_MAGIC {
+        return .None
+    }
+    if wire.get_u16_le(raw, 4u64) != MSH2_VERSION {
+        return .None
+    }
+    if wire.get_u16_le(raw, 6u64) != 0u16 {
+        return .None
+    }
+    let entry_count: u64 = wire.get_u32_le(raw, 8u64).to_u64()
+    let box_count: u64 = wire.get_u32_le(raw, 12u64).to_u64()
+    // Both counts fit in `u32`, so `16 + entry_count * 16 + box_count * 12 + 4 < 2^37`.
+    let pool_off: u64 = MSH2_HEADER_BYTES + entry_count * MSH2_INDEX_ENTRY_BYTES
+    let crc_off: u64 = pool_off + box_count * MSH2_BOX_BYTES
+    if crc_off + MSH2_CRC_BYTES > total {
+        return .None
+    }
+    .Some(Mm2Header {
+        entry_count: entry_count
+        box_count: box_count
+        pool_off: pool_off
+        crc_off: crc_off
+    })
+}
+
+priv fn mm2_parse_header(raw: [u8]) -> Option<Mm2Header> {
+    let hdr: Mm2Header = match mm2_parse_header_prefix(raw) {
+        .Some(h) => h,
+        .None => return .None,
+    }
+    if raw.len() != hdr.crc_off + MSH2_CRC_BYTES {
+        return .None
+    }
+    .Some(hdr)
+}
+
+priv fn mm2_bsearch(
+    raw: [u8],
+    entry_count: u64,
+    block_idx: u32,
+    state_key: u16,
+    channel: u8
+) -> Option<u64> {
+    let lo: u64 = 0u64
+    let hi: u64 = entry_count
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let rec: u64 = MSH2_HEADER_BYTES + mid * MSH2_INDEX_ENTRY_BYTES
+        let cur_blk: u32 = wire.get_u32_le(raw, rec)
+        let cur_st: u16 = wire.get_u16_le(raw, rec + 4u64)
+        let cur_ch: u8 = raw[rec + 6u64]
+        match mm2_cmp_key(cur_blk, cur_st, cur_ch, block_idx, state_key, channel) {
+            .Less => { lo = mid + 1u64 },
+            .Greater => { hi = mid },
+            .Equal => return .Some(rec),
+        }
+    }
+    .None
+}
+
+priv fn mm2_read_span(raw: [u8], hdr: Mm2Header, rec: u64) -> Option<(u64, u32)> {
+    let channel: u8 = raw[rec + 6u64]
+    let reserved: u8 = raw[rec + 7u64]
+    if channel >= MSH2_CH_COUNT || reserved != 0u8 {
+        return .None
+    }
+    let first_box: u64 = wire.get_u32_le(raw, rec + 8u64).to_u64()
+    let count: u32 = wire.get_u32_le(raw, rec + 12u64)
+    let count_u64: u64 = count.to_u64()
+    if first_box > hdr.box_count || count_u64 > hdr.box_count - first_box {
+        return .None
+    }
+    .Some((hdr.pool_off + first_box * MSH2_BOX_BYTES, count))
+}
+
+priv fn mm2_px_to_q(px: i16) -> i16 {
+    mm2_clamp_i16(px.to_i32() * MSH2_UNITS_PER_PIXEL.to_i32())
+}
+
+// Right-handed quarter-turn rotations around the block center `(32, 32, 32)` mapping a
+// canonical `FACE_NORTH`-facing `(0, 0, -1)` box to `dir`, matching `mesh/voxel.blood::aabb_rotate_dir`.
+priv fn mm2_rotate_from_north(b: QuarterBox, dir: u8) -> QuarterBox {
+    if dir == FACE_EAST {
+        QuarterBox.new(mm2_flip_q(b.max_z), b.min_y, b.min_x, mm2_flip_q(b.min_z), b.max_y, b.max_x)
+    } else if dir == FACE_SOUTH {
+        QuarterBox.new(mm2_flip_q(b.max_x), b.min_y, mm2_flip_q(b.max_z), mm2_flip_q(b.min_x), b.max_y, mm2_flip_q(b.min_z))
+    } else if dir == FACE_WEST {
+        QuarterBox.new(b.min_z, b.min_y, mm2_flip_q(b.max_x), b.max_z, b.max_y, mm2_flip_q(b.min_x))
+    } else if dir == FACE_DOWN {
+        QuarterBox.new(b.min_x, b.min_z, mm2_flip_q(b.max_y), b.max_x, b.max_z, mm2_flip_q(b.min_y))
+    } else if dir == FACE_UP {
+        QuarterBox.new(b.min_x, mm2_flip_q(b.max_z), b.min_y, b.max_x, mm2_flip_q(b.min_z), b.max_y)
+    } else {
+        b
+    }
+}
+
+priv fn mm2_rotate_to_north(b: QuarterBox, dir: u8) -> QuarterBox {
+    if dir == FACE_EAST {
+        mm2_rotate_from_north(b, FACE_WEST)
+    } else if dir == FACE_SOUTH {
+        mm2_rotate_from_north(b, FACE_SOUTH)
+    } else if dir == FACE_WEST {
+        mm2_rotate_from_north(b, FACE_EAST)
+    } else if dir == FACE_DOWN {
+        mm2_rotate_from_north(b, FACE_UP)
+    } else if dir == FACE_UP {
+        mm2_rotate_from_north(b, FACE_DOWN)
+    } else {
+        b
+    }
+}
+
+// ---------------------------------------------------------------------------
+// QuarterBox API
+// ---------------------------------------------------------------------------
+
+/// Constructs a `QuarterBox` from signed quarter-pixel coordinates (`64` = `1.0` block).
+pub fn QuarterBox.new(
+    min_x: i16,
+    min_y: i16,
+    min_z: i16,
+    max_x: i16,
+    max_y: i16,
+    max_z: i16
+) -> QuarterBox {
+    QuarterBox {
+        min_x: min_x
+        min_y: min_y
+        min_z: min_z
+        max_x: max_x
+        max_y: max_y
+        max_z: max_z
+    }
+}
+
+/// Returns the full unit cube `(0, 0, 0)..=(64, 64, 64)` in quarter-pixel units.
+pub fn QuarterBox.full_cube() -> QuarterBox {
+    QuarterBox {
+        min_x: 0i16
+        min_y: 0i16
+        min_z: 0i16
+        max_x: MSH2_UNITS_PER_BLOCK
+        max_y: MSH2_UNITS_PER_BLOCK
+        max_z: MSH2_UNITS_PER_BLOCK
+    }
+}
+
+/// Constructs a `QuarterBox` from whole Minecraft pixel coordinates (scaled by `4`,
+/// saturating to `i16` bounds).
+pub fn QuarterBox.from_pixels(
+    min_x: i16,
+    min_y: i16,
+    min_z: i16,
+    max_x: i16,
+    max_y: i16,
+    max_z: i16
+) -> QuarterBox {
+    QuarterBox {
+        min_x: mm2_px_to_q(min_x)
+        min_y: mm2_px_to_q(min_y)
+        min_z: mm2_px_to_q(min_z)
+        max_x: mm2_px_to_q(max_x)
+        max_y: mm2_px_to_q(max_y)
+        max_z: mm2_px_to_q(max_z)
+    }
+}
+
+/// Converts a legacy `MSHP` `0..=16` pixel `BlockShapeBox` into quarter-pixel units.
+pub fn QuarterBox.from_block_shape(b: BlockShapeBox) -> QuarterBox {
+    QuarterBox.new(
+        b.min_x.to_i16() * MSH2_UNITS_PER_PIXEL,
+        b.min_y.to_i16() * MSH2_UNITS_PER_PIXEL,
+        b.min_z.to_i16() * MSH2_UNITS_PER_PIXEL,
+        b.max_x.to_i16() * MSH2_UNITS_PER_PIXEL,
+        b.max_y.to_i16() * MSH2_UNITS_PER_PIXEL,
+        b.max_z.to_i16() * MSH2_UNITS_PER_PIXEL
+    )
+}
+
+/// Returns a copy of `b` with each axis ordered so `min <= max`, preserving exact values.
+pub fn QuarterBox.normalize(b: QuarterBox) -> QuarterBox {
+    let x: (i16, i16) = mm2_order_i16(b.min_x, b.max_x)
+    let y: (i16, i16) = mm2_order_i16(b.min_y, b.max_y)
+    let z: (i16, i16) = mm2_order_i16(b.min_z, b.max_z)
+    QuarterBox {
+        min_x: x.0
+        min_y: y.0
+        min_z: z.0
+        max_x: x.1
+        max_y: y.1
+        max_z: z.1
+    }
+}
+
+/// Returns `true` when every axis satisfies `min <= max`.
+pub fn QuarterBox.is_valid(b: QuarterBox) -> bool {
+    b.min_x <= b.max_x && b.min_y <= b.max_y && b.min_z <= b.max_z
+}
+
+/// Returns `true` when `b` is valid and lies inside `[-32..=96]` (`[-8..=24]` pixels).
+pub fn QuarterBox.is_in_range(b: QuarterBox) -> bool {
+    QuarterBox.is_valid(b)
+        && b.min_x >= MSH2_MIN_COORD && b.max_x <= MSH2_MAX_COORD
+        && b.min_y >= MSH2_MIN_COORD && b.max_y <= MSH2_MAX_COORD
+        && b.min_z >= MSH2_MIN_COORD && b.max_z <= MSH2_MAX_COORD
+}
+
+/// Returns `true` when `b` has zero or degenerate extent along at least one axis.
+pub fn QuarterBox.is_empty(b: QuarterBox) -> bool {
+    b.min_x >= b.max_x || b.min_y >= b.max_y || b.min_z >= b.max_z
+}
+
+/// Rotates `b` around the block center `(32, 32, 32)` from `from_face` to `to_face` using the
+/// canonical 6-facing Minecraft order (`FACE_DOWN=0..FACE_EAST=5`), matching `mesh.VoxelShape.rotate_dir`.
+///
+/// Always returns a normalized `QuarterBox` (`min <= max`) without heap allocation or signed overflow.
+/// When `from_face == to_face` or either face index is `>= 6`, returns `QuarterBox.normalize(b)`.
+pub fn quarter_box_rotate_facing(b: QuarterBox, from_face: u8, to_face: u8) -> QuarterBox {
+    let norm: QuarterBox = QuarterBox.normalize(b)
+    if from_face == to_face || from_face >= 6u8 || to_face >= 6u8 {
+        return norm
+    }
+    QuarterBox.normalize(mm2_rotate_from_north(mm2_rotate_to_north(norm, from_face), to_face))
+}
+
+// ---------------------------------------------------------------------------
+// ShapeKey API
+// ---------------------------------------------------------------------------
+
+/// Constructs a `ShapeKey` for `(block_idx, state_key)`.
+pub fn ShapeKey.new(block_idx: u32, state_key: u16) -> ShapeKey {
+    ShapeKey { block_idx: block_idx, state_key: state_key }
+}
+
+/// Constructs the default fallback `ShapeKey` (`state_key = MSH2_STATE_DEFAULT`) for `block_idx`.
+pub fn ShapeKey.default_for(block_idx: u32) -> ShapeKey {
+    ShapeKey { block_idx: block_idx, state_key: MSH2_STATE_DEFAULT }
+}
+
+/// Returns `true` when `key.state_key` equals `MSH2_STATE_DEFAULT` (`0xFFFF`).
+pub fn ShapeKey.is_default(key: ShapeKey) -> bool {
+    key.state_key == MSH2_STATE_DEFAULT
+}
+
+// ---------------------------------------------------------------------------
+// Msh2Builder API
+// ---------------------------------------------------------------------------
+
+/// Creates an empty `Msh2Builder`.
+pub fn Msh2Builder.new() -> Msh2Builder {
+    Msh2Builder {
+        entries: Vec.new<Mm2Entry>()
+        boxes: Vec.new<QuarterBox>()
+    }
+}
+
+/// Stages a voxel shape of `boxes` under `(block_idx, state_key, channel)`.
+///
+/// Inverted axes are normalized so `min <= max`. Passing an empty slice records an explicit
+/// zero-box shape (distinct from an omitted entry). Passing the same `(block_idx, state_key, channel)`
+/// again replaces the prior shape during `finish`.
+///
+/// Returns `true` when `channel < MSH2_CH_COUNT`, or `false` without staging if invalid.
+pub fn Msh2Builder.add_shape_channel(
+    mut b: Msh2Builder,
+    block_idx: u32,
+    state_key: u16,
+    channel: u8,
+    boxes: [QuarterBox]
+) -> bool {
+    if channel >= MSH2_CH_COUNT {
+        return false
+    }
+    let first: u64 = b.boxes.len()
+    let count: u64 = boxes.len()
+    let i: u64 = 0u64
+    while i < count {
+        b.boxes.push(QuarterBox.normalize(boxes[i]))
+        i += 1u64
+    }
+    let seq: u64 = b.entries.len()
+    b.entries.push(Mm2Entry {
+        block_idx: block_idx
+        state_key: state_key
+        channel: channel
+        seq: seq
+        first_box: first
+        box_count: count
+    })
+    true
+}
+
+/// Stages a voxel shape of `boxes` on the default `MSH2_CH_OUTLINE` channel under `(block_idx, state_key)`.
+///
+/// Inverted axes are normalized so `min <= max`. Passing an empty slice records an explicit
+/// zero-box shape (distinct from an omitted entry). Passing the same `(block_idx, state_key)`
+/// again replaces the prior outline shape during `finish`.
+pub fn Msh2Builder.add_shape(
+    mut b: Msh2Builder,
+    block_idx: u32,
+    state_key: u16,
+    boxes: [QuarterBox]
+) {
+    let _: bool = Msh2Builder.add_shape_channel(mut b, block_idx, state_key, MSH2_CH_OUTLINE, boxes)
+}
+
+/// Finalizes all staged shapes into a canonical, CRC-32-protected `MSH2` v1 byte buffer.
+pub fn Msh2Builder.finish(move b: Msh2Builder) -> Vec<u8> {
+    let n: u64 = b.entries.len()
+    if n > 1u64 {
+        let sl = b.entries.items.slice_mut(0u64, n)
+        std.slice.sort_by(mut sl, |a: Mm2Entry, c: Mm2Entry| -> Ordering {
+            mm2_cmp_entry(a, c)
+        })
+    }
+    // Keep only the latest entry for each distinct `(block_idx, state_key, channel)`.
+    let unique: u64 = 0u64
+    let total_boxes: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let cur: Mm2Entry = b.entries[i]
+        let keep: bool = if i + 1u64 < n {
+            let nxt: Mm2Entry = b.entries[i + 1u64]
+            cur.block_idx != nxt.block_idx
+                || cur.state_key != nxt.state_key
+                || cur.channel != nxt.channel
+        } else {
+            true
+        }
+        if keep {
+            b.entries[unique] = cur
+            unique += 1u64
+            total_boxes += cur.box_count
+        }
+        i += 1u64
+    }
+    let pool_off: u64 = MSH2_HEADER_BYTES + unique * MSH2_INDEX_ENTRY_BYTES
+    let crc_off: u64 = pool_off + total_boxes * MSH2_BOX_BYTES
+    let total_bytes: u64 = crc_off + MSH2_CRC_BYTES
+    let out: Vec<u8> = Vec.filled<u8>(total_bytes, 0u8)
+    mm2_encode_body(mut out.view_of_mut(), b.entries.view_of()[0u64..unique], b.boxes.view_of(), pool_off, total_boxes)
+    let crc: u32 = std.hash.crc32(out.view_of()[0u64..crc_off])
+    wire.put_u32_le(mut out.view_of_mut(), crc_off, crc)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Zero-allocation verification, lookup, and decoding
+// ---------------------------------------------------------------------------
+
+/// Verifies an `MSH2` v1 byte buffer with zero heap allocations.
+///
+/// Checks header magic, version `1`, zero flags, exact byte length (no truncation or
+/// trailing bytes), trailing IEEE CRC-32, strictly ascending unique
+/// `(block_idx, state_key, channel)` index records with `channel < MSH2_CH_COUNT` and
+/// zero reserved byte, in-bounds box pool spans, and non-inverted `QuarterBox` extents.
+pub fn msh2_verify(raw: [u8]) -> bool {
+    let hdr: Mm2Header = match mm2_parse_header(raw) {
+        .Some(h) => h,
+        .None => return false,
+    }
+    let stored_crc: u32 = wire.get_u32_le(raw, hdr.crc_off)
+    let actual_crc: u32 = std.hash.crc32(raw[0u64..hdr.crc_off])
+    if stored_crc != actual_crc {
+        return false
+    }
+    let prev_blk: u32 = 0u32
+    let prev_st: u16 = 0u16
+    let prev_ch: u8 = 0u8
+    let i: u64 = 0u64
+    while i < hdr.entry_count {
+        let rec: u64 = MSH2_HEADER_BYTES + i * MSH2_INDEX_ENTRY_BYTES
+        let cur_blk: u32 = wire.get_u32_le(raw, rec)
+        let cur_st: u16 = wire.get_u16_le(raw, rec + 4u64)
+        let cur_ch: u8 = raw[rec + 6u64]
+        let reserved: u8 = raw[rec + 7u64]
+        if cur_ch >= MSH2_CH_COUNT || reserved != 0u8 {
+            return false
+        }
+        if i > 0u64 && mm2_cmp_key(prev_blk, prev_st, prev_ch, cur_blk, cur_st, cur_ch) != Ordering.Less {
+            return false
+        }
+        let first_box: u64 = wire.get_u32_le(raw, rec + 8u64).to_u64()
+        let count: u64 = wire.get_u32_le(raw, rec + 12u64).to_u64()
+        if first_box > hdr.box_count || count > hdr.box_count - first_box {
+            return false
+        }
+        prev_blk = cur_blk
+        prev_st = cur_st
+        prev_ch = cur_ch
+        i += 1u64
+    }
+    let bi: u64 = 0u64
+    while bi < hdr.box_count {
+        let qb: QuarterBox = mm2_decode_box(raw, hdr.pool_off + bi * MSH2_BOX_BYTES)
+        if !QuarterBox.is_valid(qb) {
+            return false
+        }
+        bi += 1u64
+    }
+    true
+}
+
+/// Looks up `(block_idx, state_key, channel)` in an `MSH2` v1 buffer using `O(log N)` binary
+/// search with zero heap allocations, falling back to `(block_idx, MSH2_STATE_DEFAULT, channel)`.
+///
+/// Does not silently cross channels (for example `MSH2_CH_COLLISION` does not fall back to
+/// `MSH2_CH_OUTLINE`) so callers explicitly distinguish an omitted channel from an explicit
+/// empty (`box_count == 0`) shape.
+///
+/// Returns `.Some((pool_byte_offset, box_count))` pointing to `box_count` contiguous
+/// `12`-byte little-endian `QuarterBox` records inside `raw`, or `.None` when absent,
+/// when `channel >= MSH2_CH_COUNT`, or when the header or matched index record is malformed.
+pub fn msh2_lookup_channel(
+    raw: [u8],
+    block_idx: u32,
+    state_key: u16,
+    channel: u8
+) -> Option<(u64, u32)> {
+    if channel >= MSH2_CH_COUNT {
+        return .None
+    }
+    let hdr: Mm2Header = match mm2_parse_header(raw) {
+        .Some(h) => h,
+        .None => return .None,
+    }
+    if hdr.entry_count == 0u64 {
+        return .None
+    }
+    if mm2_bsearch(raw, hdr.entry_count, block_idx, state_key, channel) is .Some(rec) {
+        return mm2_read_span(raw, hdr, rec)
+    }
+    if state_key != MSH2_STATE_DEFAULT {
+        if mm2_bsearch(raw, hdr.entry_count, block_idx, MSH2_STATE_DEFAULT, channel) is .Some(rec) {
+            return mm2_read_span(raw, hdr, rec)
+        }
+    }
+    .None
+}
+
+/// Looks up `(block_idx, state_key)` on the default `MSH2_CH_OUTLINE` channel in an `MSH2` v1
+/// buffer using `O(log N)` binary search with zero heap allocations, falling back to
+/// `MSH2_STATE_DEFAULT` (`0xFFFF`).
+pub fn msh2_lookup(raw: [u8], block_idx: u32, state_key: u16) -> Option<(u64, u32)> {
+    msh2_lookup_channel(raw, block_idx, state_key, MSH2_CH_OUTLINE)
+}
+
+/// Reads the `index`-th `12`-byte `QuarterBox` starting at `byte_off` inside `raw` with
+/// zero heap allocations, returning `.None` if out of bounds.
+pub fn msh2_read_box(raw: [u8], byte_off: u64, index: u32) -> Option<QuarterBox> {
+    let total: u64 = raw.len()
+    if byte_off > total {
+        return .None
+    }
+    let idx_u64: u64 = index.to_u64()
+    if idx_u64 >= (total - byte_off) / MSH2_BOX_BYTES {
+        return .None
+    }
+    .Some(mm2_decode_box(raw, byte_off + idx_u64 * MSH2_BOX_BYTES))
+}
+
+/// Returns the index entry count stored in a structurally valid `MSH2` header, or `0`.
+pub fn msh2_entry_count(raw: [u8]) -> u32 {
+    match mm2_parse_header(raw) {
+        .Some(h) => h.entry_count.to_u32(),
+        .None => 0u32,
+    }
+}
+
+/// Returns the total `QuarterBox` pool count stored in a structurally valid `MSH2` header, or `0`.
+pub fn msh2_box_count(raw: [u8]) -> u32 {
+    match mm2_parse_header(raw) {
+        .Some(h) => h.box_count.to_u32(),
+        .None => 0u32,
+    }
+}

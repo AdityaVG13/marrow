@@ -1,0 +1,1559 @@
+namespace datapack
+
+// Compact `MMDL` v1 blockstate and model metadata compiler and zero-allocation
+// reader (`.clot` section 12). Extracts `parent`, `textures` (`#key -> atlas:sprite`),
+// `render_type`, `gui_light`, `ambientocclusion`, `elements` count and AABB bounds,
+// `display` transforms, and blockstate `variants` / `multipart` descriptors so the
+// runtime needs zero JSON parsing for icon baking or render-type routing.
+
+/// Little-endian magic tag `"MMDL"` (`0x4C444D4D`) for model descriptor packs.
+pub const MMDL_MAGIC: u32 = 0x4C444D4Du32
+
+/// Binary format version emitted by `ModelCompiler.finish`.
+pub const MMDL_VERSION: u32 = 1u32
+
+/// Fixed header byte size of an `MMDL` v1 metadata table (`48` bytes).
+pub const MMDL_HEADER_BYTES: u64 = 48u64
+
+/// Fixed byte stride of one `ModelRecord` (`64` bytes).
+pub const MMDL_MODEL_BYTES: u64 = 64u64
+
+/// Fixed byte stride of one `BlockstateRecord` (`24` bytes).
+pub const MMDL_BLOCKSTATE_BYTES: u64 = 24u64
+
+/// Fixed byte stride of one `ModelTexture` (`24` bytes).
+pub const MMDL_TEXTURE_BYTES: u64 = 24u64
+
+/// Fixed byte stride of one `DisplayTransform` (`40` bytes).
+pub const MMDL_DISPLAY_BYTES: u64 = 40u64
+
+/// Fixed byte stride of one `BlockstateVariant` (`32` bytes).
+pub const MMDL_VARIANT_BYTES: u64 = 32u64
+
+/// Header flag indicating this `MMDL` v1 payload encodes compact model/blockstate metadata.
+pub const MMDL_FLAG_METADATA: u32 = 1u32
+
+/// `ModelRecord.flags` bit set when `gui_light` is `"front"` (flat 2D lighting).
+pub const MODEL_FLAG_GUI_LIGHT_FRONT: u8 = 1u8 << 0u8
+
+/// `ModelRecord.flags` bit set when `ambientocclusion` is enabled (default `true`).
+pub const MODEL_FLAG_AO: u8 = 1u8 << 1u8
+
+/// `ModelRecord.flags` bit set when `elements` contained at least one valid cuboid bound.
+pub const MODEL_FLAG_HAS_BOUNDS: u8 = 1u8 << 2u8
+
+/// `ModelRecord.flags` bit set when `parent` is present and non-empty.
+pub const MODEL_FLAG_HAS_PARENT: u8 = 1u8 << 3u8
+
+/// `ModelTexture.flags` bit set when the texture value was a `#reference` alias rather than a sprite ID.
+pub const TEX_FLAG_REF: u8 = 1u8 << 0u8
+
+/// `BlockstateVariant.flags` bit set when `uvlock` is `true`.
+pub const VAR_FLAG_UVLOCK: u16 = 1u16 << 0u16
+
+/// `BlockstateVariant.flags` bit set when the record originated from a `multipart` entry.
+pub const VAR_FLAG_MULTIPART: u16 = 1u16 << 1u16
+
+/// `BlockstateVariant.flags` bit set when a `multipart` entry included a `when` predicate.
+pub const VAR_FLAG_HAS_WHEN: u16 = 1u16 << 2u16
+
+/// Maximum alias/parent hops followed by `mmdl_resolve_texture` to guard against cycles.
+pub const MMDL_MAX_RESOLVE_HOPS: u32 = 16u32
+
+/// Block/model render-layer hint parsed from `render_type`.
+@derive(Copy, Eq)
+pub enum RenderType {
+    /// Opaque solid geometry (`0`, default).
+    Solid,
+    /// Binary alpha-tested cutout without mipmaps (`1`).
+    Cutout,
+    /// Binary alpha-tested cutout with mipmaps (`2`).
+    CutoutMipped,
+    /// Alpha-blended translucent geometry (`3`).
+    Translucent,
+    /// Tripwire-pass alpha-tested geometry (`4`).
+    Tripwire,
+}
+
+/// Converts a `RenderType` to its wire code (`0..=4`).
+pub fn render_type_code(rt: RenderType) -> u8 {
+    match rt {
+        .Solid => 0u8,
+        .Cutout => 1u8,
+        .CutoutMipped => 2u8,
+        .Translucent => 3u8,
+        .Tripwire => 4u8,
+    }
+}
+
+/// Converts a wire code (`0..=4`) into a `RenderType`.
+pub fn render_type_from_code(code: u8) -> Option<RenderType> {
+    match code {
+        0u8 => .Some(.Solid),
+        1u8 => .Some(.Cutout),
+        2u8 => .Some(.CutoutMipped),
+        3u8 => .Some(.Translucent),
+        4u8 => .Some(.Tripwire),
+        _ => .None,
+    }
+}
+
+/// GUI item lighting orientation parsed from `gui_light`.
+@derive(Copy, Eq)
+pub enum GuiLight {
+    /// Standard 3D isometric side lighting (`0`, default).
+    Side,
+    /// Flat front-lit 2D icon lighting (`1`).
+    Front,
+}
+
+/// Standard Minecraft item/block model display transform slot.
+@derive(Copy, Eq)
+pub enum DisplaySlot {
+    /// Held in right hand in third-person view (`0`).
+    ThirdPersonRightHand,
+    /// Held in left hand in third-person view (`1`).
+    ThirdPersonLeftHand,
+    /// Held in right hand in first-person view (`2`).
+    FirstPersonRightHand,
+    /// Held in left hand in first-person view (`3`).
+    FirstPersonLeftHand,
+    /// Rendered inside an inventory or GUI slot (`4`).
+    Gui,
+    /// Worn in the head armor slot (`5`).
+    Head,
+    /// Dropped as a floating ground entity (`6`).
+    Ground,
+    /// Displayed inside an item frame (`7`).
+    Fixed,
+}
+
+/// Converts a `DisplaySlot` to its wire code (`0..=7`).
+pub fn display_slot_code(slot: DisplaySlot) -> u8 {
+    match slot {
+        .ThirdPersonRightHand => 0u8,
+        .ThirdPersonLeftHand => 1u8,
+        .FirstPersonRightHand => 2u8,
+        .FirstPersonLeftHand => 3u8,
+        .Gui => 4u8,
+        .Head => 5u8,
+        .Ground => 6u8,
+        .Fixed => 7u8,
+    }
+}
+
+/// Converts a wire code (`0..=7`) into a `DisplaySlot`.
+pub fn display_slot_from_code(code: u8) -> Option<DisplaySlot> {
+    match code {
+        0u8 => .Some(.ThirdPersonRightHand),
+        1u8 => .Some(.ThirdPersonLeftHand),
+        2u8 => .Some(.FirstPersonRightHand),
+        3u8 => .Some(.FirstPersonLeftHand),
+        4u8 => .Some(.Gui),
+        5u8 => .Some(.Head),
+        6u8 => .Some(.Ground),
+        7u8 => .Some(.Fixed),
+        _ => .None,
+    }
+}
+
+/// Single texture binding entry mapping a variable key hash to a sprite or `#ref` hash.
+@derive(Copy, Eq)
+pub struct ModelTexture {
+    /// `xxh64(key, 0)` of the texture variable name (without leading `#`).
+    pub key_hash: u64,
+    /// `xxh64("ns:sprite", 0)` when `TEX_FLAG_REF` is clear, or `xxh64(ref_key, 0)` when set.
+    pub sprite_hash: u64,
+    /// Bitmask flags (`TEX_FLAG_REF`).
+    pub flags: u8,
+}
+
+/// Affine display transform (rotation, translation, scale) for one `DisplaySlot`.
+@derive(Copy, Eq)
+pub struct DisplayTransform {
+    /// Wire code of the `DisplaySlot` (`0..=7`).
+    pub slot: u8,
+    /// Euler rotation around X in degrees.
+    pub rot_x: f32,
+    /// Euler rotation around Y in degrees.
+    pub rot_y: f32,
+    /// Euler rotation around Z in degrees.
+    pub rot_z: f32,
+    /// Translation along X in model units.
+    pub trans_x: f32,
+    /// Translation along Y in model units.
+    pub trans_y: f32,
+    /// Translation along Z in model units.
+    pub trans_z: f32,
+    /// Scale factor along X (default `1.0`).
+    pub scale_x: f32,
+    /// Scale factor along Y (default `1.0`).
+    pub scale_y: f32,
+    /// Scale factor along Z (default `1.0`).
+    pub scale_z: f32,
+}
+
+/// Compact compiled descriptor for one Minecraft block or item model JSON.
+@derive(Copy, Eq)
+pub struct ModelRecord {
+    /// `xxh64("ns:path", 0)` identifier hash of this model (for example `minecraft:block/stone`).
+    pub model_hash: u64,
+    /// `xxh64("ns:parent", 0)` hash of the parent model, or `0` if none.
+    pub parent_hash: u64,
+    /// Start index into the `MMDL` textures table.
+    pub tex_off: u32,
+    /// Start index into the `MMDL` display transforms table.
+    pub display_off: u32,
+    /// Number of `ModelTexture` entries owned by this model (sorted by `key_hash`).
+    pub tex_len: u16,
+    /// Number of `DisplayTransform` entries owned by this model (sorted by `slot`).
+    pub display_len: u16,
+    /// Number of cuboids listed in the model's `elements` array (saturated at `65535`).
+    pub element_count: u16,
+    /// Wire code of `RenderType` (`0..=4`).
+    pub render_type: u8,
+    /// Bitmask of `MODEL_FLAG_*`.
+    pub flags: u8,
+    /// Minimum X bound across `elements` in model units (`0.0` when `MODEL_FLAG_HAS_BOUNDS` is clear).
+    pub min_x: f32,
+    /// Minimum Y bound across `elements` in model units.
+    pub min_y: f32,
+    /// Minimum Z bound across `elements` in model units.
+    pub min_z: f32,
+    /// Maximum X bound across `elements` in model units.
+    pub max_x: f32,
+    /// Maximum Y bound across `elements` in model units.
+    pub max_y: f32,
+    /// Maximum Z bound across `elements` in model units.
+    pub max_z: f32,
+}
+
+/// Single applied model descriptor inside a blockstate `variants` or `multipart` entry.
+@derive(Copy, Eq)
+pub struct BlockstateVariant {
+    /// `xxh64(variant_key, 0)` for `variants` (for example `"facing=north,lit=true"`),
+    /// or `when_hash` for `multipart` entries.
+    pub state_key_hash: u64,
+    /// `xxh64("ns:model", 0)` hash of the referenced model.
+    pub model_hash: u64,
+    /// `0` for `variants`; `xxh64(minified_when_json, 0)` for `multipart` with a `when` clause.
+    pub when_hash: u64,
+    /// X-axis rotation in degrees (`0`, `90`, `180`, `270`).
+    pub rot_x: u16,
+    /// Y-axis rotation in degrees (`0`, `90`, `180`, `270`).
+    pub rot_y: u16,
+    /// Selection weight (`>= 1`, default `1`).
+    pub weight: u16,
+    /// Bitmask of `VAR_FLAG_*`.
+    pub flags: u16,
+}
+
+/// Compact compiled descriptor for one Minecraft blockstate JSON.
+@derive(Copy, Eq)
+pub struct BlockstateRecord {
+    /// `xxh64("ns:block", 0)` identifier hash of the blockstate.
+    pub block_hash: u64,
+    /// Start index of this blockstate's `variants` slice inside the `MMDL` variants table.
+    pub variant_off: u32,
+    /// Number of `variants` records (sorted ascending by `state_key_hash`).
+    pub variant_len: u32,
+    /// Start index of this blockstate's `multipart` slice inside the `MMDL` variants table.
+    pub multipart_off: u32,
+    /// Number of `multipart` records (in declaration order).
+    pub multipart_len: u32,
+}
+
+/// Parses `assets/<ns>/models/<rest>.json` into `"<ns>:<rest>"`.
+pub fn parse_model_path(path: str) -> Option<str> {
+    md_parse_asset_json_path(path, "models/")
+}
+
+/// Parses `assets/<ns>/blockstates/<rest>.json` into `"<ns>:<rest>"`.
+pub fn parse_blockstate_path(path: str) -> Option<str> {
+    md_parse_asset_json_path(path, "blockstates/")
+}
+
+priv fn md_parse_asset_json_path(path: str, folder: str) -> Option<str> {
+    let raw: [u8] = path
+    let n: u64 = raw.len()
+    if !std.bytes.starts_with(raw, "assets/") || !std.bytes.ends_with(raw, ".json") {
+        return .None
+    }
+    let ns_end: u64 = match dp_find_byte_from(raw, 7u64, '/') {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if ns_end <= 7u64 {
+        return .None
+    }
+    let ns: [u8] = raw[7u64..ns_end]
+    if !dp_is_valid_ident_bytes(ns) {
+        return .None
+    }
+    let after_ns: u64 = ns_end + 1u64
+    let no_ext: u64 = n - 5u64
+    if after_ns >= no_ext {
+        return .None
+    }
+    let tail: [u8] = raw[after_ns..no_ext]
+    if !std.bytes.starts_with(tail, folder) {
+        return .None
+    }
+    let flen: u64 = folder.len()
+    if flen >= tail.len() {
+        return .None
+    }
+    let rest: [u8] = tail[flen..tail.len()]
+    if rest[0u64] == '/' || rest[rest.len() - 1u64] == '/' {
+        return .None
+    }
+    .Some(dp_make_ns_id(ns, rest))
+}
+
+priv fn md_parse_render_type(raw: [u8]) -> RenderType {
+    let body: [u8] = match dp_find_byte_from(raw, 0u64, ':') {
+        .Some(c) => raw[c + 1u64..raw.len()],
+        .None => raw,
+    }
+    if std.bytes.eq(body, "cutout") {
+        .Cutout
+    } else if std.bytes.eq(body, "cutout_mipped") || std.bytes.eq(body, "cutout_mipped_all") {
+        .CutoutMipped
+    } else if std.bytes.eq(body, "translucent") || std.bytes.eq(body, "translucent_moving_block") {
+        .Translucent
+    } else if std.bytes.eq(body, "tripwire") {
+        .Tripwire
+    } else {
+        .Solid
+    }
+}
+
+priv fn md_parse_display_slot(name: [u8]) -> Option<DisplaySlot> {
+    if std.bytes.eq(name, "thirdperson_righthand") {
+        .Some(.ThirdPersonRightHand)
+    } else if std.bytes.eq(name, "thirdperson_lefthand") {
+        .Some(.ThirdPersonLeftHand)
+    } else if std.bytes.eq(name, "firstperson_righthand") {
+        .Some(.FirstPersonRightHand)
+    } else if std.bytes.eq(name, "firstperson_lefthand") {
+        .Some(.FirstPersonLeftHand)
+    } else if std.bytes.eq(name, "gui") {
+        .Some(.Gui)
+    } else if std.bytes.eq(name, "head") {
+        .Some(.Head)
+    } else if std.bytes.eq(name, "ground") {
+        .Some(.Ground)
+    } else if std.bytes.eq(name, "fixed") {
+        .Some(.Fixed)
+    } else {
+        .None
+    }
+}
+
+priv fn md_read_vec3(cur: std.json.Cursor, def: f32) -> (bool, f32, f32, f32) {
+    let kind: std.json.Kind = try {
+        cur.kind()?
+    } catch {
+        std.json.Bad { .. } => return (false, def, def, def),
+    }
+    if !(kind is .Array) {
+        return (false, def, def, def)
+    }
+    let it: std.json.Cursor = cur
+    let vals: [f32; 3] = [def, def, def]
+    let cnt: u64 = 0u64
+    loop {
+        let el_opt: Option<std.json.Cursor> = try {
+            it.next_elem()?
+        } catch {
+            std.json.Bad { .. } => return (false, def, def, def),
+        }
+        match el_opt {
+            .None => break,
+            .Some(el) => {
+                if cnt < 3u64 {
+                    vals[cnt] = dp_cursor_as_f32_finite(el, def)
+                }
+                cnt += 1u64
+            },
+        }
+    }
+    if cnt != 3u64 {
+        (false, def, def, def)
+    } else {
+        (true, vals[0u64], vals[1u64], vals[2u64])
+    }
+}
+
+priv fn md_norm_rot_deg(c: std.json.Cursor) -> u16 {
+    let kind: std.json.Kind = try {
+        c.kind()?
+    } catch {
+        std.json.Bad { .. } => return 0u16,
+    }
+    if !(kind is .Number) {
+        return 0u16
+    }
+    let deg: i64 = try {
+        c.as_i64()?
+    } catch {
+        std.json.Bad { .. } => 0i64,
+    }
+    let m: i64 = deg % 360i64
+    let pos: i64 = if m < 0i64 { m + 360i64 } else { m }
+    pos.to_u16()
+}
+
+@derive(Copy, Eq)
+priv struct MdModelStage {
+    pub seq: u64,
+    pub rec: ModelRecord,
+}
+
+@derive(Copy, Eq)
+priv struct MdBstateStage {
+    pub seq: u64,
+    pub rec: BlockstateRecord,
+}
+
+/// Compiler turning Minecraft model and blockstate JSON files into a compact,
+/// deterministically sorted `MMDL` v1 metadata table.
+pub struct ModelCompiler {
+    priv models: Vec<MdModelStage>,
+    priv bstates: Vec<MdBstateStage>,
+    priv textures: Vec<ModelTexture>,
+    priv displays: Vec<DisplayTransform>,
+    priv variants: Vec<BlockstateVariant>,
+}
+
+/// Creates an empty `ModelCompiler`.
+pub fn ModelCompiler.new() -> ModelCompiler {
+    ModelCompiler {
+        models: Vec.new<MdModelStage>(),
+        bstates: Vec.new<MdBstateStage>(),
+        textures: Vec.new<ModelTexture>(),
+        displays: Vec.new<DisplayTransform>(),
+        variants: Vec.new<BlockstateVariant>(),
+    }
+}
+
+/// Parses one Minecraft model JSON document (`assets/<ns>/models/<rest>.json`) under `model_id`
+/// (`"<ns>:<rest>"`). Duplicate `model_id` values use last-write-wins semantics.
+pub fn ModelCompiler.add_model_json(
+    mut c: ModelCompiler,
+    model_id: str,
+    raw: [u8],
+    mut warnings: Vec<str>,
+) -> bool {
+    if !dp_is_valid_json_object(raw) {
+        warnings.push(dp_concat("skipped malformed model JSON: ", model_id))
+        return false
+    }
+    let body: [u8] = dp_strip_utf8_bom(raw)
+    let it: std.json.Cursor = std.json.Cursor.new(body)
+
+    let parent_hash: u64 = 0u64
+    let has_parent: bool = false
+    let ao: bool = true
+    let gui_front: bool = false
+    let rt: RenderType = .Solid
+    let elem_count: u64 = 0u64
+    let has_bounds: bool = false
+    let min_x: f32 = 0.0f32
+    let min_y: f32 = 0.0f32
+    let min_z: f32 = 0.0f32
+    let max_x: f32 = 0.0f32
+    let max_y: f32 = 0.0f32
+    let max_z: f32 = 0.0f32
+    let local_tex: Vec<(u64, ModelTexture)> = Vec.new<(u64, ModelTexture)>()
+    let local_disp: Vec<DisplayTransform> = Vec.new<DisplayTransform>()
+    let tex_seq: u64 = 0u64
+
+    loop {
+        let f_opt: Option<std.json.Field> = try {
+            it.next_field()?
+        } catch {
+            std.json.Bad { .. } => return false,
+        }
+        match f_opt {
+            .None => break,
+            .Some(f) => {
+                if f.key_eq("parent") {
+                    let vk: std.json.Kind = try { f.value.kind()? } catch { std.json.Bad { .. } => return false }
+                    if vk is .Str {
+                        let ps: str = try { f.value.as_str()? } catch { std.json.Bad { .. } => return false }
+                        if ps.len() > 0u64 {
+                            parent_hash = dp_hash_norm_id(ps)
+                            has_parent = true
+                        }
+                    }
+                } else if f.key_eq("ambientocclusion") {
+                    let vk: std.json.Kind = try { f.value.kind()? } catch { std.json.Bad { .. } => return false }
+                    if vk is .Bool {
+                        ao = try { f.value.as_bool()? } catch { std.json.Bad { .. } => true }
+                    }
+                } else if f.key_eq("gui_light") {
+                    let vk: std.json.Kind = try { f.value.kind()? } catch { std.json.Bad { .. } => return false }
+                    if vk is .Str {
+                        let gs: str = try { f.value.as_str()? } catch { std.json.Bad { .. } => return false }
+                        gui_front = std.bytes.eq(gs, "front")
+                    }
+                } else if f.key_eq("render_type") {
+                    let vk: std.json.Kind = try { f.value.kind()? } catch { std.json.Bad { .. } => return false }
+                    if vk is .Str {
+                        let rs: str = try { f.value.as_str()? } catch { std.json.Bad { .. } => return false }
+                        rt = md_parse_render_type(rs)
+                    }
+                } else if f.key_eq("textures") {
+                    let vk: std.json.Kind = try { f.value.kind()? } catch { std.json.Bad { .. } => return false }
+                    if vk is .Object {
+                        let tit: std.json.Cursor = f.value
+                        loop {
+                            let tf_opt: Option<std.json.Field> = try { tit.next_field()? } catch { std.json.Bad { .. } => break }
+                            match tf_opt {
+                                .None => break,
+                                .Some(tf) => {
+                                    let tvk: std.json.Kind = try { tf.value.kind()? } catch { std.json.Bad { .. } => continue }
+                                    if tvk is .Str {
+                                        let tk: str = try { tf.key_str()? } catch { std.json.Bad { .. } => continue }
+                                        let tv: str = try { tf.value.as_str()? } catch { std.json.Bad { .. } => continue }
+                                        let tkb: [u8] = tk
+                                        let kclean: [u8] = if tkb.len() > 0u64 && tkb[0u64] == '#' {
+                                            tkb[1u64..tkb.len()]
+                                        } else {
+                                            tkb
+                                        }
+                                        let tvb: [u8] = tv
+                                        if kclean.len() > 0u64 && tvb.len() > 0u64 {
+                                            let is_ref: bool = tvb[0u64] == '#'
+                                            let vhash: u64 = if is_ref {
+                                                std.hash.xxh64(tvb[1u64..tvb.len()], 0u64)
+                                            } else {
+                                                dp_hash_norm_id(tvb)
+                                            }
+                                            local_tex.push((tex_seq, ModelTexture {
+                                                key_hash: std.hash.xxh64(kclean, 0u64),
+                                                sprite_hash: vhash,
+                                                flags: if is_ref { TEX_FLAG_REF } else { 0u8 },
+                                            }))
+                                            tex_seq += 1u64
+                                        }
+                                    }
+                                },
+                            }
+                        }
+                    }
+                } else if f.key_eq("display") {
+                    let vk: std.json.Kind = try { f.value.kind()? } catch { std.json.Bad { .. } => return false }
+                    if vk is .Object {
+                        let dit: std.json.Cursor = f.value
+                        loop {
+                            let df_opt: Option<std.json.Field> = try { dit.next_field()? } catch { std.json.Bad { .. } => break }
+                            match df_opt {
+                                .None => break,
+                                .Some(df) => {
+                                    let dk: str = try { df.key_str()? } catch { std.json.Bad { .. } => continue }
+                                    if md_parse_display_slot(dk) is .Some(slot) {
+                                        let dvk: std.json.Kind = try { df.value.kind()? } catch { std.json.Bad { .. } => continue }
+                                        if dvk is .Object {
+                                            let dt: DisplayTransform = DisplayTransform {
+                                                slot: display_slot_code(slot),
+                                                rot_x: 0.0f32,
+                                                rot_y: 0.0f32,
+                                                rot_z: 0.0f32,
+                                                trans_x: 0.0f32,
+                                                trans_y: 0.0f32,
+                                                trans_z: 0.0f32,
+                                                scale_x: 1.0f32,
+                                                scale_y: 1.0f32,
+                                                scale_z: 1.0f32,
+                                            }
+                                            let oit: std.json.Cursor = df.value
+                                            loop {
+                                                let of_opt: Option<std.json.Field> = try { oit.next_field()? } catch { std.json.Bad { .. } => break }
+                                                match of_opt {
+                                                    .None => break,
+                                                    .Some(of) => {
+                                                        if of.key_eq("rotation") {
+                                                            let v: (bool, f32, f32, f32) = md_read_vec3(of.value, 0.0f32)
+                                                            if v.0 { dt.rot_x = v.1; dt.rot_y = v.2; dt.rot_z = v.3 }
+                                                        } else if of.key_eq("translation") {
+                                                            let v: (bool, f32, f32, f32) = md_read_vec3(of.value, 0.0f32)
+                                                            if v.0 { dt.trans_x = v.1; dt.trans_y = v.2; dt.trans_z = v.3 }
+                                                        } else if of.key_eq("scale") {
+                                                            let v: (bool, f32, f32, f32) = md_read_vec3(of.value, 1.0f32)
+                                                            if v.0 { dt.scale_x = v.1; dt.scale_y = v.2; dt.scale_z = v.3 }
+                                                        }
+                                                    },
+                                                }
+                                            }
+                                            local_disp.push(dt)
+                                        }
+                                    }
+                                },
+                            }
+                        }
+                    }
+                } else if f.key_eq("elements") {
+                    let vk: std.json.Kind = try { f.value.kind()? } catch { std.json.Bad { .. } => return false }
+                    if vk is .Array {
+                        let eit: std.json.Cursor = f.value
+                        loop {
+                            let el_opt: Option<std.json.Cursor> = try { eit.next_elem()? } catch { std.json.Bad { .. } => break }
+                            match el_opt {
+                                .None => break,
+                                .Some(el) => {
+                                    elem_count += 1u64
+                                    let ek: std.json.Kind = try { el.kind()? } catch { std.json.Bad { .. } => continue }
+                                    if ek is .Object {
+                                        let oit: std.json.Cursor = el
+                                        let has_from: bool = false
+                                        let has_to: bool = false
+                                        let fx: f32 = 0.0f32
+                                        let fy: f32 = 0.0f32
+                                        let fz: f32 = 0.0f32
+                                        let tx: f32 = 0.0f32
+                                        let ty: f32 = 0.0f32
+                                        let tz: f32 = 0.0f32
+                                        loop {
+                                            let ef_opt: Option<std.json.Field> = try { oit.next_field()? } catch { std.json.Bad { .. } => break }
+                                            match ef_opt {
+                                                .None => break,
+                                                .Some(ef) => {
+                                                    if ef.key_eq("from") {
+                                                        let v: (bool, f32, f32, f32) = md_read_vec3(ef.value, 0.0f32)
+                                                        if v.0 { has_from = true; fx = v.1; fy = v.2; fz = v.3 }
+                                                    } else if ef.key_eq("to") {
+                                                        let v: (bool, f32, f32, f32) = md_read_vec3(ef.value, 0.0f32)
+                                                        if v.0 { has_to = true; tx = v.1; ty = v.2; tz = v.3 }
+                                                    }
+                                                },
+                                            }
+                                        }
+                                        if has_from && has_to {
+                                            let lo_x: f32 = if fx < tx { fx } else { tx }
+                                            let hi_x: f32 = if fx > tx { fx } else { tx }
+                                            let lo_y: f32 = if fy < ty { fy } else { ty }
+                                            let hi_y: f32 = if fy > ty { fy } else { ty }
+                                            let lo_z: f32 = if fz < tz { fz } else { tz }
+                                            let hi_z: f32 = if fz > tz { fz } else { tz }
+                                            if !has_bounds {
+                                                min_x = lo_x; min_y = lo_y; min_z = lo_z
+                                                max_x = hi_x; max_y = hi_y; max_z = hi_z
+                                                has_bounds = true
+                                            } else {
+                                                if lo_x < min_x { min_x = lo_x }
+                                                if lo_y < min_y { min_y = lo_y }
+                                                if lo_z < min_z { min_z = lo_z }
+                                                if hi_x > max_x { max_x = hi_x }
+                                                if hi_y > max_y { max_y = hi_y }
+                                                if hi_z > max_z { max_z = hi_z }
+                                            }
+                                        }
+                                    }
+                                },
+                            }
+                        }
+                    }
+                }
+            },
+        }
+    }
+
+    // Sort and deduplicate textures (last-write-wins by key_hash).
+    if local_tex.len() > 1u64 {
+        let ts = local_tex.view_of_mut()
+        std.slice.sort_by(mut ts, |a: (u64, ModelTexture), b: (u64, ModelTexture)| -> Ordering {
+            if a.1.key_hash < b.1.key_hash {
+                Ordering.Less
+            } else if a.1.key_hash > b.1.key_hash {
+                Ordering.Greater
+            } else if a.0 < b.0 {
+                Ordering.Less
+            } else if a.0 > b.0 {
+                Ordering.Greater
+            } else {
+                Ordering.Equal
+            }
+        })
+    }
+    let tex_off: u32 = c.textures.len().to_u32()
+    let ti: u64 = 0u64
+    let tn: u64 = local_tex.len()
+    while ti < tn {
+        if ti + 1u64 == tn || local_tex[ti + 1u64].1.key_hash != local_tex[ti].1.key_hash {
+            c.textures.push(local_tex[ti].1)
+        }
+        ti += 1u64
+    }
+    let tex_len: u64 = c.textures.len() - tex_off.to_u64()
+
+    // Sort and deduplicate display transforms by slot (last-write-wins).
+    let disp_off: u32 = c.displays.len().to_u32()
+    let slot_i: u8 = 0u8
+    while slot_i < 8u8 {
+        let found: bool = false
+        let best: DisplayTransform = DisplayTransform {
+            slot: slot_i,
+            rot_x: 0.0f32, rot_y: 0.0f32, rot_z: 0.0f32,
+            trans_x: 0.0f32, trans_y: 0.0f32, trans_z: 0.0f32,
+            scale_x: 1.0f32, scale_y: 1.0f32, scale_z: 1.0f32,
+        }
+        let di: u64 = 0u64
+        while di < local_disp.len() {
+            if local_disp[di].slot == slot_i {
+                best = local_disp[di]
+                found = true
+            }
+            di += 1u64
+        }
+        if found {
+            c.displays.push(best)
+        }
+        slot_i += 1u8
+    }
+    let disp_len: u64 = c.displays.len() - disp_off.to_u64()
+
+    let mflags: u8 = 0u8
+    if gui_front { mflags = mflags | MODEL_FLAG_GUI_LIGHT_FRONT }
+    if ao { mflags = mflags | MODEL_FLAG_AO }
+    if has_bounds { mflags = mflags | MODEL_FLAG_HAS_BOUNDS }
+    if has_parent { mflags = mflags | MODEL_FLAG_HAS_PARENT }
+    let ec_u16: u16 = if elem_count > 65535u64 { 65535u16 } else { elem_count.to_u16() }
+
+    let seq: u64 = c.models.len()
+    c.models.push(MdModelStage {
+        seq: seq,
+        rec: ModelRecord {
+            model_hash: id_hash(model_id),
+            parent_hash: parent_hash,
+            tex_off: tex_off,
+            display_off: disp_off,
+            tex_len: if tex_len > 65535u64 { 65535u16 } else { tex_len.to_u16() },
+            display_len: disp_len.to_u16(),
+            element_count: ec_u16,
+            render_type: render_type_code(rt),
+            flags: mflags,
+            min_x: min_x, min_y: min_y, min_z: min_z,
+            max_x: max_x, max_y: max_y, max_z: max_z,
+        },
+    })
+    true
+}
+
+priv fn md_parse_apply_obj(
+    cur: std.json.Cursor,
+    state_key_hash: u64,
+    when_hash: u64,
+    base_flags: u16,
+) -> Option<BlockstateVariant> {
+    let kind: std.json.Kind = try { cur.kind()? } catch { std.json.Bad { .. } => return .None }
+    if !(kind is .Object) {
+        return .None
+    }
+    let it: std.json.Cursor = cur
+    let has_model: bool = false
+    let model_hash: u64 = 0u64
+    let rot_x: u16 = 0u16
+    let rot_y: u16 = 0u16
+    let weight: u16 = 1u16
+    let flags: u16 = base_flags
+    loop {
+        let f_opt: Option<std.json.Field> = try { it.next_field()? } catch { std.json.Bad { .. } => return .None }
+        match f_opt {
+            .None => break,
+            .Some(f) => {
+                if f.key_eq("model") {
+                    let vk: std.json.Kind = try { f.value.kind()? } catch { std.json.Bad { .. } => return .None }
+                    if vk is .Str {
+                        let ms: str = try { f.value.as_str()? } catch { std.json.Bad { .. } => return .None }
+                        if ms.len() > 0u64 {
+                            model_hash = dp_hash_norm_id(ms)
+                            has_model = true
+                        }
+                    }
+                } else if f.key_eq("x") {
+                    rot_x = md_norm_rot_deg(f.value)
+                } else if f.key_eq("y") {
+                    rot_y = md_norm_rot_deg(f.value)
+                } else if f.key_eq("uvlock") {
+                    let vk: std.json.Kind = try { f.value.kind()? } catch { std.json.Bad { .. } => return .None }
+                    if vk is .Bool {
+                        let uv: bool = try { f.value.as_bool()? } catch { std.json.Bad { .. } => false }
+                        if uv { flags = flags | VAR_FLAG_UVLOCK }
+                    }
+                } else if f.key_eq("weight") {
+                    let w: u32 = dp_cursor_as_u32_clamped(f.value, 1u32)
+                    weight = if w == 0u32 { 1u16 } else if w > 65535u32 { 65535u16 } else { w.to_u16() }
+                }
+            },
+        }
+    }
+    if !has_model {
+        return .None
+    }
+    .Some(BlockstateVariant {
+        state_key_hash: state_key_hash,
+        model_hash: model_hash,
+        when_hash: when_hash,
+        rot_x: rot_x,
+        rot_y: rot_y,
+        weight: weight,
+        flags: flags,
+    })
+}
+
+priv fn md_collect_apply(
+    cur: std.json.Cursor,
+    state_key_hash: u64,
+    when_hash: u64,
+    base_flags: u16,
+    mut out: Vec<BlockstateVariant>,
+) {
+    let kind: std.json.Kind = try { cur.kind()? } catch { std.json.Bad { .. } => return }
+    if kind is .Object {
+        if md_parse_apply_obj(cur, state_key_hash, when_hash, base_flags) is .Some(v) {
+            out.push(v)
+        }
+    } else if kind is .Array {
+        let it: std.json.Cursor = cur
+        loop {
+            let el_opt: Option<std.json.Cursor> = try { it.next_elem()? } catch { std.json.Bad { .. } => break }
+            match el_opt {
+                .None => break,
+                .Some(el) => {
+                    if md_parse_apply_obj(el, state_key_hash, when_hash, base_flags) is .Some(v) {
+                        out.push(v)
+                    }
+                },
+            }
+        }
+    }
+}
+
+/// Parses one Minecraft blockstate JSON document (`assets/<ns>/blockstates/<rest>.json`)
+/// under `block_id` (`"<ns>:<rest>"`). Duplicate `block_id` values use last-write-wins semantics.
+pub fn ModelCompiler.add_blockstate_json(
+    mut c: ModelCompiler,
+    block_id: str,
+    raw: [u8],
+    mut warnings: Vec<str>,
+) -> bool {
+    if !dp_is_valid_json_object(raw) {
+        warnings.push(dp_concat("skipped malformed blockstate JSON: ", block_id))
+        return false
+    }
+    let body: [u8] = dp_strip_utf8_bom(raw)
+    let it: std.json.Cursor = std.json.Cursor.new(body)
+    let local_vars: Vec<(u64, BlockstateVariant)> = Vec.new<(u64, BlockstateVariant)>()
+    let local_mp: Vec<BlockstateVariant> = Vec.new<BlockstateVariant>()
+    let tmp: Vec<BlockstateVariant> = Vec.new<BlockstateVariant>()
+    let vseq: u64 = 0u64
+
+    loop {
+        let f_opt: Option<std.json.Field> = try { it.next_field()? } catch { std.json.Bad { .. } => return false }
+        match f_opt {
+            .None => break,
+            .Some(f) => {
+                if f.key_eq("variants") {
+                    let vk: std.json.Kind = try { f.value.kind()? } catch { std.json.Bad { .. } => return false }
+                    if vk is .Object {
+                        let vit: std.json.Cursor = f.value
+                        loop {
+                            let vf_opt: Option<std.json.Field> = try { vit.next_field()? } catch { std.json.Bad { .. } => break }
+                            match vf_opt {
+                                .None => break,
+                                .Some(vf) => {
+                                    let sk: str = try { vf.key_str()? } catch { std.json.Bad { .. } => continue }
+                                    let skh: u64 = std.hash.xxh64(sk, 0u64)
+                                    tmp.clear()
+                                    md_collect_apply(vf.value, skh, 0u64, 0u16, mut tmp)
+                                    let ti: u64 = 0u64
+                                    while ti < tmp.len() {
+                                        local_vars.push((vseq, tmp[ti]))
+                                        vseq += 1u64
+                                        ti += 1u64
+                                    }
+                                },
+                            }
+                        }
+                    }
+                } else if f.key_eq("multipart") {
+                    let vk: std.json.Kind = try { f.value.kind()? } catch { std.json.Bad { .. } => return false }
+                    if vk is .Array {
+                        let mit: std.json.Cursor = f.value
+                        loop {
+                            let el_opt: Option<std.json.Cursor> = try { mit.next_elem()? } catch { std.json.Bad { .. } => break }
+                            match el_opt {
+                                .None => break,
+                                .Some(el) => {
+                                    let ek: std.json.Kind = try { el.kind()? } catch { std.json.Bad { .. } => continue }
+                                    if ek is .Object {
+                                        let has_when: bool = false
+                                        let when_hash: u64 = 0u64
+                                        let oit: std.json.Cursor = el
+                                        loop {
+                                            let mf_opt: Option<std.json.Field> = try { oit.next_field()? } catch { std.json.Bad { .. } => break }
+                                            match mf_opt {
+                                                .None => break,
+                                                .Some(mf) => {
+                                                    if mf.key_eq("when") {
+                                                        let wb: std.bytes.Bytes = std.bytes.Bytes.new()
+                                                        if dp_emit_minified(mf.value, 0u64, mut wb) {
+                                                            when_hash = std.hash.xxh64(wb.view_of(), 0u64)
+                                                            has_when = true
+                                                        }
+                                                    }
+                                                },
+                                            }
+                                        }
+                                        let bflags: u16 = if has_when {
+                                            VAR_FLAG_MULTIPART | VAR_FLAG_HAS_WHEN
+                                        } else {
+                                            VAR_FLAG_MULTIPART
+                                        }
+                                        let oit2: std.json.Cursor = el
+                                        loop {
+                                            let mf_opt: Option<std.json.Field> = try { oit2.next_field()? } catch { std.json.Bad { .. } => break }
+                                            match mf_opt {
+                                                .None => break,
+                                                .Some(mf) => {
+                                                    if mf.key_eq("apply") {
+                                                        md_collect_apply(mf.value, when_hash, when_hash, bflags, mut local_mp)
+                                                    }
+                                                },
+                                            }
+                                        }
+                                    }
+                                },
+                            }
+                        }
+                    }
+                }
+            },
+        }
+    }
+
+    if local_vars.len() > 1u64 {
+        let vs = local_vars.view_of_mut()
+        std.slice.sort_by(mut vs, |a: (u64, BlockstateVariant), b: (u64, BlockstateVariant)| -> Ordering {
+            if a.1.state_key_hash < b.1.state_key_hash {
+                Ordering.Less
+            } else if a.1.state_key_hash > b.1.state_key_hash {
+                Ordering.Greater
+            } else if a.0 < b.0 {
+                Ordering.Less
+            } else if a.0 > b.0 {
+                Ordering.Greater
+            } else {
+                Ordering.Equal
+            }
+        })
+    }
+
+    let var_off: u32 = c.variants.len().to_u32()
+    let vi: u64 = 0u64
+    while vi < local_vars.len() {
+        c.variants.push(local_vars[vi].1)
+        vi += 1u64
+    }
+    let var_len: u32 = local_vars.len().to_u32()
+
+    let mp_off: u32 = c.variants.len().to_u32()
+    let mi: u64 = 0u64
+    while mi < local_mp.len() {
+        c.variants.push(local_mp[mi])
+        mi += 1u64
+    }
+    let mp_len: u32 = local_mp.len().to_u32()
+
+    let seq: u64 = c.bstates.len()
+    c.bstates.push(MdBstateStage {
+        seq: seq,
+        rec: BlockstateRecord {
+            block_hash: id_hash(block_id),
+            variant_off: var_off,
+            variant_len: var_len,
+            multipart_off: mp_off,
+            multipart_len: mp_len,
+        },
+    })
+    true
+}
+
+/// Compacts and emits a deterministic `MMDL` v1 binary table sorted by `model_hash` and `block_hash`.
+pub fn ModelCompiler.finish(move c: ModelCompiler) -> Vec<u8> {
+    if c.models.len() > 1u64 {
+        let ms = c.models.view_of_mut()
+        std.slice.sort_by(mut ms, |a: MdModelStage, b: MdModelStage| -> Ordering {
+            if a.rec.model_hash < b.rec.model_hash {
+                Ordering.Less
+            } else if a.rec.model_hash > b.rec.model_hash {
+                Ordering.Greater
+            } else if a.seq < b.seq {
+                Ordering.Less
+            } else if a.seq > b.seq {
+                Ordering.Greater
+            } else {
+                Ordering.Equal
+            }
+        })
+    }
+    if c.bstates.len() > 1u64 {
+        let bs = c.bstates.view_of_mut()
+        std.slice.sort_by(mut bs, |a: MdBstateStage, b: MdBstateStage| -> Ordering {
+            if a.rec.block_hash < b.rec.block_hash {
+                Ordering.Less
+            } else if a.rec.block_hash > b.rec.block_hash {
+                Ordering.Greater
+            } else if a.seq < b.seq {
+                Ordering.Less
+            } else if a.seq > b.seq {
+                Ordering.Greater
+            } else {
+                Ordering.Equal
+            }
+        })
+    }
+
+    let kept_models: Vec<ModelRecord> = Vec.with_capacity<ModelRecord>(c.models.len())
+    let out_tex: Vec<ModelTexture> = Vec.with_capacity<ModelTexture>(c.textures.len())
+    let out_disp: Vec<DisplayTransform> = Vec.with_capacity<DisplayTransform>(c.displays.len())
+    let mn: u64 = c.models.len()
+    let i: u64 = 0u64
+    while i < mn {
+        if i + 1u64 == mn || c.models[i + 1u64].rec.model_hash != c.models[i].rec.model_hash {
+            let r: ModelRecord = c.models[i].rec
+            let new_to: u32 = out_tex.len().to_u32()
+            let ti: u64 = r.tex_off.to_u64()
+            let te: u64 = ti + r.tex_len.to_u64()
+            while ti < te {
+                out_tex.push(c.textures[ti])
+                ti += 1u64
+            }
+            let new_do: u32 = out_disp.len().to_u32()
+            let di: u64 = r.display_off.to_u64()
+            let de: u64 = di + r.display_len.to_u64()
+            while di < de {
+                out_disp.push(c.displays[di])
+                di += 1u64
+            }
+            r.tex_off = new_to
+            r.display_off = new_do
+            kept_models.push(r)
+        }
+        i += 1u64
+    }
+
+    let kept_bstates: Vec<BlockstateRecord> = Vec.with_capacity<BlockstateRecord>(c.bstates.len())
+    let out_vars: Vec<BlockstateVariant> = Vec.with_capacity<BlockstateVariant>(c.variants.len())
+    let bn: u64 = c.bstates.len()
+    i = 0u64
+    while i < bn {
+        if i + 1u64 == bn || c.bstates[i + 1u64].rec.block_hash != c.bstates[i].rec.block_hash {
+            let r: BlockstateRecord = c.bstates[i].rec
+            let new_vo: u32 = out_vars.len().to_u32()
+            let vi: u64 = r.variant_off.to_u64()
+            let ve: u64 = vi + r.variant_len.to_u64()
+            while vi < ve {
+                out_vars.push(c.variants[vi])
+                vi += 1u64
+            }
+            let new_mo: u32 = out_vars.len().to_u32()
+            let mi: u64 = r.multipart_off.to_u64()
+            let me: u64 = mi + r.multipart_len.to_u64()
+            while mi < me {
+                out_vars.push(c.variants[mi])
+                mi += 1u64
+            }
+            r.variant_off = new_vo
+            r.multipart_off = new_mo
+            kept_bstates.push(r)
+        }
+        i += 1u64
+    }
+
+    let mc: u64 = kept_models.len()
+    let bc: u64 = kept_bstates.len()
+    let tc: u64 = out_tex.len()
+    let dc: u64 = out_disp.len()
+    let vc: u64 = out_vars.len()
+
+    let bs_off: u64 = MMDL_HEADER_BYTES + mc * MMDL_MODEL_BYTES
+    let tex_off: u64 = bs_off + bc * MMDL_BLOCKSTATE_BYTES
+    let disp_off: u64 = tex_off + tc * MMDL_TEXTURE_BYTES
+    let var_off: u64 = disp_off + dc * MMDL_DISPLAY_BYTES
+    let total: u64 = var_off + vc * MMDL_VARIANT_BYTES
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total)
+    out.push_u32_le(MMDL_MAGIC)
+    out.push_u32_le(MMDL_VERSION)
+    out.push_u32_le(mc.to_u32())
+    out.push_u32_le(bc.to_u32())
+    out.push_u32_le(tc.to_u32())
+    out.push_u32_le(dc.to_u32())
+    out.push_u32_le(vc.to_u32())
+    out.push_u32_le(MMDL_FLAG_METADATA)
+    out.push_u32_le(bs_off.to_u32())
+    out.push_u32_le(tex_off.to_u32())
+    out.push_u32_le(disp_off.to_u32())
+    out.push_u32_le(var_off.to_u32())
+
+    i = 0u64
+    while i < mc {
+        let r: ModelRecord = kept_models[i]
+        out.push_u64_le(r.model_hash)
+        out.push_u64_le(r.parent_hash)
+        out.push_u32_le(r.tex_off)
+        out.push_u32_le(r.display_off)
+        out.push_u16_le(r.tex_len)
+        out.push_u16_le(r.display_len)
+        out.push_u16_le(r.element_count)
+        out.push_byte(r.render_type)
+        out.push_byte(r.flags)
+        dp_push_f32_le(mut out, r.min_x)
+        dp_push_f32_le(mut out, r.min_y)
+        dp_push_f32_le(mut out, r.min_z)
+        dp_push_f32_le(mut out, r.max_x)
+        dp_push_f32_le(mut out, r.max_y)
+        dp_push_f32_le(mut out, r.max_z)
+        out.push_u64_le(0u64)
+        i += 1u64
+    }
+
+    i = 0u64
+    while i < bc {
+        let r: BlockstateRecord = kept_bstates[i]
+        out.push_u64_le(r.block_hash)
+        out.push_u32_le(r.variant_off)
+        out.push_u32_le(r.variant_len)
+        out.push_u32_le(r.multipart_off)
+        out.push_u32_le(r.multipart_len)
+        i += 1u64
+    }
+
+    i = 0u64
+    while i < tc {
+        let t: ModelTexture = out_tex[i]
+        out.push_u64_le(t.key_hash)
+        out.push_u64_le(t.sprite_hash)
+        out.push_byte(t.flags)
+        out.push_byte(0u8)
+        out.push_u16_le(0u16)
+        out.push_u32_le(0u32)
+        i += 1u64
+    }
+
+    i = 0u64
+    while i < dc {
+        let d: DisplayTransform = out_disp[i]
+        out.push_byte(d.slot)
+        out.push_byte(0u8)
+        out.push_u16_le(0u16)
+        dp_push_f32_le(mut out, d.rot_x)
+        dp_push_f32_le(mut out, d.rot_y)
+        dp_push_f32_le(mut out, d.rot_z)
+        dp_push_f32_le(mut out, d.trans_x)
+        dp_push_f32_le(mut out, d.trans_y)
+        dp_push_f32_le(mut out, d.trans_z)
+        dp_push_f32_le(mut out, d.scale_x)
+        dp_push_f32_le(mut out, d.scale_y)
+        dp_push_f32_le(mut out, d.scale_z)
+        i += 1u64
+    }
+
+    i = 0u64
+    while i < vc {
+        let v: BlockstateVariant = out_vars[i]
+        out.push_u64_le(v.state_key_hash)
+        out.push_u64_le(v.model_hash)
+        out.push_u64_le(v.when_hash)
+        out.push_u16_le(v.rot_x)
+        out.push_u16_le(v.rot_y)
+        out.push_u16_le(v.weight)
+        out.push_u16_le(v.flags)
+        i += 1u64
+    }
+
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Zero-allocation `MMDL` v1 readers
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+priv struct MdLayout {
+    pub mc: u64,
+    pub bc: u64,
+    pub tc: u64,
+    pub dc: u64,
+    pub vc: u64,
+    pub bs_off: u64,
+    pub tex_off: u64,
+    pub disp_off: u64,
+    pub var_off: u64,
+}
+
+priv fn md_layout(raw: [u8]) -> Option<MdLayout> {
+    let n: u64 = raw.len()
+    if n < MMDL_HEADER_BYTES {
+        return .None
+    }
+    if std.bytes.load_u32_le(raw, 0u64) != MMDL_MAGIC {
+        return .None
+    }
+    if std.bytes.load_u32_le(raw, 4u64) != MMDL_VERSION {
+        return .None
+    }
+    if (std.bytes.load_u32_le(raw, 28u64) & MMDL_FLAG_METADATA) == 0u32 {
+        return .None
+    }
+    let mc: u64 = std.bytes.load_u32_le(raw, 8u64).to_u64()
+    let bc: u64 = std.bytes.load_u32_le(raw, 12u64).to_u64()
+    let tc: u64 = std.bytes.load_u32_le(raw, 16u64).to_u64()
+    let dc: u64 = std.bytes.load_u32_le(raw, 20u64).to_u64()
+    let vc: u64 = std.bytes.load_u32_le(raw, 24u64).to_u64()
+
+    let cur: u64 = MMDL_HEADER_BYTES
+    if mc > (n - cur) / MMDL_MODEL_BYTES { return .None }
+    let bs_off: u64 = cur + mc * MMDL_MODEL_BYTES
+    if bc > (n - bs_off) / MMDL_BLOCKSTATE_BYTES { return .None }
+    let tex_off: u64 = bs_off + bc * MMDL_BLOCKSTATE_BYTES
+    if tc > (n - tex_off) / MMDL_TEXTURE_BYTES { return .None }
+    let disp_off: u64 = tex_off + tc * MMDL_TEXTURE_BYTES
+    if dc > (n - disp_off) / MMDL_DISPLAY_BYTES { return .None }
+    let var_off: u64 = disp_off + dc * MMDL_DISPLAY_BYTES
+    if vc > (n - var_off) / MMDL_VARIANT_BYTES { return .None }
+    let end: u64 = var_off + vc * MMDL_VARIANT_BYTES
+    if end != n { return .None }
+
+    if std.bytes.load_u32_le(raw, 32u64).to_u64() != bs_off { return .None }
+    if std.bytes.load_u32_le(raw, 36u64).to_u64() != tex_off { return .None }
+    if std.bytes.load_u32_le(raw, 40u64).to_u64() != disp_off { return .None }
+    if std.bytes.load_u32_le(raw, 44u64).to_u64() != var_off { return .None }
+
+    .Some(MdLayout {
+        mc: mc, bc: bc, tc: tc, dc: dc, vc: vc,
+        bs_off: bs_off, tex_off: tex_off, disp_off: disp_off, var_off: var_off,
+    })
+}
+
+/// Validates an entire `MMDL` v1 metadata table with zero heap allocations.
+pub fn verify_mmdl(raw: [u8]) -> bool {
+    let lay: MdLayout = match md_layout(raw) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let prev_mh: u64 = 0u64
+    let i: u64 = 0u64
+    while i < lay.mc {
+        let off: u64 = MMDL_HEADER_BYTES + i * MMDL_MODEL_BYTES
+        let mh: u64 = std.bytes.load_u64_le(raw, off)
+        if i > 0u64 && mh <= prev_mh { return false }
+        prev_mh = mh
+        let to: u64 = std.bytes.load_u32_le(raw, off + 16u64).to_u64()
+        let doff: u64 = std.bytes.load_u32_le(raw, off + 20u64).to_u64()
+        let tl: u64 = std.bytes.load_u16_le(raw, off + 24u64).to_u64()
+        let dl: u64 = std.bytes.load_u16_le(raw, off + 26u64).to_u64()
+        let rt: u8 = raw[off + 30u64]
+        if rt > 4u8 || to > lay.tc || tl > lay.tc - to || doff > lay.dc || dl > lay.dc - doff {
+            return false
+        }
+        let prev_tk: u64 = 0u64
+        let ti: u64 = 0u64
+        while ti < tl {
+            let tk: u64 = std.bytes.load_u64_le(raw, lay.tex_off + (to + ti) * MMDL_TEXTURE_BYTES)
+            if ti > 0u64 && tk <= prev_tk { return false }
+            prev_tk = tk
+            ti += 1u64
+        }
+        let prev_sl: u8 = 0u8
+        let di: u64 = 0u64
+        while di < dl {
+            let sl: u8 = raw[lay.disp_off + (doff + di) * MMDL_DISPLAY_BYTES]
+            if sl >= 8u8 || (di > 0u64 && sl <= prev_sl) { return false }
+            prev_sl = sl
+            di += 1u64
+        }
+        i += 1u64
+    }
+    let prev_bh: u64 = 0u64
+    i = 0u64
+    while i < lay.bc {
+        let off: u64 = lay.bs_off + i * MMDL_BLOCKSTATE_BYTES
+        let bh: u64 = std.bytes.load_u64_le(raw, off)
+        if i > 0u64 && bh <= prev_bh { return false }
+        prev_bh = bh
+        let vo: u64 = std.bytes.load_u32_le(raw, off + 8u64).to_u64()
+        let vl: u64 = std.bytes.load_u32_le(raw, off + 12u64).to_u64()
+        let mo: u64 = std.bytes.load_u32_le(raw, off + 16u64).to_u64()
+        let ml: u64 = std.bytes.load_u32_le(raw, off + 20u64).to_u64()
+        if vo > lay.vc || vl > lay.vc - vo || mo > lay.vc || ml > lay.vc - mo {
+            return false
+        }
+        let prev_vk: u64 = 0u64
+        let vi: u64 = 0u64
+        while vi < vl {
+            let vk: u64 = std.bytes.load_u64_le(raw, lay.var_off + (vo + vi) * MMDL_VARIANT_BYTES)
+            if vi > 0u64 && vk < prev_vk { return false }
+            prev_vk = vk
+            vi += 1u64
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Returns the number of compiled models in `raw`, or `0` if invalid.
+pub fn mmdl_model_count(raw: [u8]) -> u32 {
+    match md_layout(raw) { .Some(l) => l.mc.to_u32(), .None => 0u32 }
+}
+
+/// Returns the number of compiled blockstates in `raw`, or `0` if invalid.
+pub fn mmdl_blockstate_count(raw: [u8]) -> u32 {
+    match md_layout(raw) { .Some(l) => l.bc.to_u32(), .None => 0u32 }
+}
+
+/// Binary-searches for `model_hash` and returns its dense model index (`0..model_count`).
+pub fn mmdl_find_model(raw: [u8], model_hash: u64) -> Option<u32> {
+    let lay: MdLayout = match md_layout(raw) { .Some(v) => v, .None => return .None }
+    let lo: u64 = 0u64
+    let hi: u64 = lay.mc
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let h: u64 = std.bytes.load_u64_le(raw, MMDL_HEADER_BYTES + mid * MMDL_MODEL_BYTES)
+        if h < model_hash { lo = mid + 1u64 } else if h > model_hash { hi = mid } else { return .Some(mid.to_u32()) }
+    }
+    .None
+}
+
+/// Reads the `ModelRecord` at dense index `idx`.
+pub fn mmdl_model_at(raw: [u8], idx: u32) -> Option<ModelRecord> {
+    let lay: MdLayout = match md_layout(raw) { .Some(v) => v, .None => return .None }
+    let i: u64 = idx.to_u64()
+    if i >= lay.mc { return .None }
+    let off: u64 = MMDL_HEADER_BYTES + i * MMDL_MODEL_BYTES
+    .Some(ModelRecord {
+        model_hash: std.bytes.load_u64_le(raw, off),
+        parent_hash: std.bytes.load_u64_le(raw, off + 8u64),
+        tex_off: std.bytes.load_u32_le(raw, off + 16u64),
+        display_off: std.bytes.load_u32_le(raw, off + 20u64),
+        tex_len: std.bytes.load_u16_le(raw, off + 24u64),
+        display_len: std.bytes.load_u16_le(raw, off + 26u64),
+        element_count: std.bytes.load_u16_le(raw, off + 28u64),
+        render_type: raw[off + 30u64],
+        flags: raw[off + 31u64],
+        min_x: dp_load_f32_le(raw, off + 32u64),
+        min_y: dp_load_f32_le(raw, off + 36u64),
+        min_z: dp_load_f32_le(raw, off + 40u64),
+        max_x: dp_load_f32_le(raw, off + 44u64),
+        max_y: dp_load_f32_le(raw, off + 48u64),
+        max_z: dp_load_f32_le(raw, off + 52u64),
+    })
+}
+
+/// Reads the `ModelTexture` at global texture index `tex_idx`.
+pub fn mmdl_texture_at(raw: [u8], tex_idx: u32) -> Option<ModelTexture> {
+    let lay: MdLayout = match md_layout(raw) { .Some(v) => v, .None => return .None }
+    let i: u64 = tex_idx.to_u64()
+    if i >= lay.tc { return .None }
+    let off: u64 = lay.tex_off + i * MMDL_TEXTURE_BYTES
+    .Some(ModelTexture {
+        key_hash: std.bytes.load_u64_le(raw, off),
+        sprite_hash: std.bytes.load_u64_le(raw, off + 8u64),
+        flags: raw[off + 16u64],
+    })
+}
+
+/// Finds a direct texture binding by `key_hash` on `model_idx` using binary search.
+pub fn mmdl_find_texture(raw: [u8], model_idx: u32, key_hash: u64) -> Option<ModelTexture> {
+    let lay: MdLayout = match md_layout(raw) { .Some(v) => v, .None => return .None }
+    let rec: ModelRecord = match mmdl_model_at(raw, model_idx) { .Some(v) => v, .None => return .None }
+    let base: u64 = rec.tex_off.to_u64()
+    let len: u64 = rec.tex_len.to_u64()
+    if base > lay.tc || len > lay.tc - base { return .None }
+    let lo: u64 = 0u64
+    let hi: u64 = len
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let off: u64 = lay.tex_off + (base + mid) * MMDL_TEXTURE_BYTES
+        let kh: u64 = std.bytes.load_u64_le(raw, off)
+        if kh < key_hash {
+            lo = mid + 1u64
+        } else if kh > key_hash {
+            hi = mid
+        } else {
+            return .Some(ModelTexture {
+                key_hash: kh,
+                sprite_hash: std.bytes.load_u64_le(raw, off + 8u64),
+                flags: raw[off + 16u64],
+            })
+        }
+    }
+    .None
+}
+
+priv fn md_lookup_tex_in_chain(raw: [u8], start_model: u32, key_hash: u64) -> Option<ModelTexture> {
+    let cur_idx: u32 = start_model
+    let depth: u32 = 0u32
+    while depth < MMDL_MAX_RESOLVE_HOPS {
+        if mmdl_find_texture(raw, cur_idx, key_hash) is .Some(t) {
+            return .Some(t)
+        }
+        let rec: ModelRecord = match mmdl_model_at(raw, cur_idx) { .Some(v) => v, .None => return .None }
+        if (rec.flags & MODEL_FLAG_HAS_PARENT) == 0u8 || rec.parent_hash == 0u64 {
+            return .None
+        }
+        match mmdl_find_model(raw, rec.parent_hash) {
+            .Some(next_idx) => {
+                if next_idx == cur_idx { return .None }
+                cur_idx = next_idx
+            },
+            .None => return .None,
+        }
+        depth += 1u32
+    }
+    .None
+}
+
+/// Resolves `key_hash` on `model_idx` across `#ref` aliases and `parent` model chains
+/// with cycle protection (`MMDL_MAX_RESOLVE_HOPS`) and zero heap allocations.
+pub fn mmdl_resolve_texture(raw: [u8], model_idx: u32, key_hash: u64) -> Option<u64> {
+    let cur_key: u64 = key_hash
+    let hop: u32 = 0u32
+    while hop < MMDL_MAX_RESOLVE_HOPS {
+        match md_lookup_tex_in_chain(raw, model_idx, cur_key) {
+            .None => return .None,
+            .Some(t) => {
+                if (t.flags & TEX_FLAG_REF) == 0u8 {
+                    return .Some(t.sprite_hash)
+                }
+                if t.sprite_hash == cur_key {
+                    return .None
+                }
+                cur_key = t.sprite_hash
+            },
+        }
+        hop += 1u32
+    }
+    .None
+}
+
+/// Finds the `DisplayTransform` for `slot` on `model_idx`.
+pub fn mmdl_find_display(raw: [u8], model_idx: u32, slot: DisplaySlot) -> Option<DisplayTransform> {
+    let lay: MdLayout = match md_layout(raw) { .Some(v) => v, .None => return .None }
+    let rec: ModelRecord = match mmdl_model_at(raw, model_idx) { .Some(v) => v, .None => return .None }
+    let base: u64 = rec.display_off.to_u64()
+    let len: u64 = rec.display_len.to_u64()
+    if base > lay.dc || len > lay.dc - base { return .None }
+    let want: u8 = display_slot_code(slot)
+    let lo: u64 = 0u64
+    let hi: u64 = len
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let off: u64 = lay.disp_off + (base + mid) * MMDL_DISPLAY_BYTES
+        let sl: u8 = raw[off]
+        if sl < want {
+            lo = mid + 1u64
+        } else if sl > want {
+            hi = mid
+        } else {
+            return .Some(DisplayTransform {
+                slot: sl,
+                rot_x: dp_load_f32_le(raw, off + 4u64),
+                rot_y: dp_load_f32_le(raw, off + 8u64),
+                rot_z: dp_load_f32_le(raw, off + 12u64),
+                trans_x: dp_load_f32_le(raw, off + 16u64),
+                trans_y: dp_load_f32_le(raw, off + 20u64),
+                trans_z: dp_load_f32_le(raw, off + 24u64),
+                scale_x: dp_load_f32_le(raw, off + 28u64),
+                scale_y: dp_load_f32_le(raw, off + 32u64),
+                scale_z: dp_load_f32_le(raw, off + 36u64),
+            })
+        }
+    }
+    .None
+}
+
+/// Binary-searches for `block_hash` and returns its dense blockstate index.
+pub fn mmdl_find_blockstate(raw: [u8], block_hash: u64) -> Option<u32> {
+    let lay: MdLayout = match md_layout(raw) { .Some(v) => v, .None => return .None }
+    let lo: u64 = 0u64
+    let hi: u64 = lay.bc
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let h: u64 = std.bytes.load_u64_le(raw, lay.bs_off + mid * MMDL_BLOCKSTATE_BYTES)
+        if h < block_hash { lo = mid + 1u64 } else if h > block_hash { hi = mid } else { return .Some(mid.to_u32()) }
+    }
+    .None
+}
+
+/// Reads the `BlockstateRecord` at dense index `idx`.
+pub fn mmdl_blockstate_at(raw: [u8], idx: u32) -> Option<BlockstateRecord> {
+    let lay: MdLayout = match md_layout(raw) { .Some(v) => v, .None => return .None }
+    let i: u64 = idx.to_u64()
+    if i >= lay.bc { return .None }
+    let off: u64 = lay.bs_off + i * MMDL_BLOCKSTATE_BYTES
+    .Some(BlockstateRecord {
+        block_hash: std.bytes.load_u64_le(raw, off),
+        variant_off: std.bytes.load_u32_le(raw, off + 8u64),
+        variant_len: std.bytes.load_u32_le(raw, off + 12u64),
+        multipart_off: std.bytes.load_u32_le(raw, off + 16u64),
+        multipart_len: std.bytes.load_u32_le(raw, off + 20u64),
+    })
+}
+
+/// Reads the `BlockstateVariant` at global index `var_idx`.
+pub fn mmdl_variant_at(raw: [u8], var_idx: u32) -> Option<BlockstateVariant> {
+    let lay: MdLayout = match md_layout(raw) { .Some(v) => v, .None => return .None }
+    let i: u64 = var_idx.to_u64()
+    if i >= lay.vc { return .None }
+    let off: u64 = lay.var_off + i * MMDL_VARIANT_BYTES
+    .Some(BlockstateVariant {
+        state_key_hash: std.bytes.load_u64_le(raw, off),
+        model_hash: std.bytes.load_u64_le(raw, off + 8u64),
+        when_hash: std.bytes.load_u64_le(raw, off + 16u64),
+        rot_x: std.bytes.load_u16_le(raw, off + 24u64),
+        rot_y: std.bytes.load_u16_le(raw, off + 26u64),
+        weight: std.bytes.load_u16_le(raw, off + 28u64),
+        flags: std.bytes.load_u16_le(raw, off + 30u64),
+    })
+}
+
+/// Copies up to `out.len()` weighted `variants` matching `state_key_hash` on `block_idx`
+/// and returns the total number of matching variants.
+pub fn mmdl_find_variants_into(
+    raw: [u8],
+    block_idx: u32,
+    state_key_hash: u64,
+    mut out: [BlockstateVariant],
+) -> u32 {
+    let lay: MdLayout = match md_layout(raw) { .Some(v) => v, .None => return 0u32 }
+    let bs: BlockstateRecord = match mmdl_blockstate_at(raw, block_idx) { .Some(v) => v, .None => return 0u32 }
+    let base: u64 = bs.variant_off.to_u64()
+    let len: u64 = bs.variant_len.to_u64()
+    if base > lay.vc || len > lay.vc - base || len == 0u64 { return 0u32 }
+    let lo: u64 = 0u64
+    let hi: u64 = len
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let kh: u64 = std.bytes.load_u64_le(raw, lay.var_off + (base + mid) * MMDL_VARIANT_BYTES)
+        if kh < state_key_hash { lo = mid + 1u64 } else { hi = mid }
+    }
+    let pos: u64 = lo
+    let total: u64 = 0u64
+    while pos < len {
+        let gidx: u64 = base + pos
+        let kh: u64 = std.bytes.load_u64_le(raw, lay.var_off + gidx * MMDL_VARIANT_BYTES)
+        if kh != state_key_hash { break }
+        if total < out.len() {
+            if mmdl_variant_at(raw, gidx.to_u32()) is .Some(v) {
+                out[total] = v
+            }
+        }
+        total += 1u64
+        pos += 1u64
+    }
+    total.to_u32()
+}

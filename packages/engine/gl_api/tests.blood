@@ -1,0 +1,531 @@
+namespace gl_api
+
+// Pure-Blood tests for `GlDispatch` and `MockGlDispatch` (zero `.Ffi` capability).
+
+priv fn render_hud_pass() -> u32 needs { GlDispatch } {
+    let err: [u8; 64] = [0u8; 64]
+    let prog: u32 = GlDispatch.compile_program("vsh", "fsh", mut err)
+    let tex: u32 = GlDispatch.create_tex2d(64i32, 64i32, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, GL_NEAREST, GL_CLAMP_TO_EDGE)
+    let fbo: u32 = GlDispatch.create_fbo(tex, 0u32, 0u32, 0u32)
+    let rbo: u32 = GlDispatch.create_depth_rbo(64i32, 64i32)
+    assert GlDispatch.attach_fbo_depth_stencil_rbo(fbo, rbo) == 1i32
+
+    GlDispatch.save_state()
+    GlDispatch.bind_fbo(fbo, 64i32, 64i32)
+    GlDispatch.clear_color(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    GlDispatch.clear_depth(1.0f32)
+    GlDispatch.use_program(prog)
+    GlDispatch.uniform_1i(prog, "uTex", 0i32)
+    GlDispatch.uniform_1f(prog, "uAlpha", 0.5f32)
+    GlDispatch.uniform_2f(prog, "uSize", 64.0f32, 64.0f32)
+    GlDispatch.uniform_4f(prog, "uTint", 1.0f32, 1.0f32, 1.0f32, 1.0f32)
+    let ident: [f32; 16] = [
+        1.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+    ]
+    GlDispatch.uniform_mat4(prog, "uMvp", false, ident)
+    GlDispatch.bind_tex2d(0u32, tex)
+    GlDispatch.draw_fullscreen(0u32)
+    GlDispatch.restore_state()
+
+    GlDispatch.delete_fbo(fbo)
+    GlDispatch.delete_rbo(rbo)
+    GlDispatch.delete_tex2d(tex)
+    GlDispatch.delete_program(prog)
+    prog
+}
+
+test "gl_api_constants_match_opengl_spec" {
+    assert GL_NO_ERROR == 0u32
+    assert GL_LINES == 0x0001u32
+    assert GL_TRIANGLES == 0x0004u32
+    assert GL_TRIANGLE_STRIP == 0x0005u32
+    assert GL_ZERO == 0u32
+    assert GL_ONE == 1u32
+    assert GL_SRC_ALPHA == 0x0302u32
+    assert GL_ONE_MINUS_SRC_ALPHA == 0x0303u32
+    assert GL_UNSIGNED_SHORT == 0x1403u32
+    assert GL_UNSIGNED_INT == 0x1405u32
+    assert GL_ARRAY_BUFFER == 0x8892u32
+    assert GL_ELEMENT_ARRAY_BUFFER == 0x8893u32
+    assert GL_PIXEL_PACK_BUFFER == 0x88EBu32
+    assert GL_DRAW_INDIRECT_BUFFER == 0x8F3Fu32
+    assert GL_MAP_READ_BIT == 0x0001u32
+    assert GL_MAP_WRITE_BIT == 0x0002u32
+    assert GL_MAP_INVALIDATE_RANGE_BIT == 0x0004u32
+    assert GL_MAP_FLUSH_EXPLICIT_BIT == 0x0010u32
+    assert GL_MAP_PERSISTENT_BIT == 0x0040u32
+    assert GL_MAP_COHERENT_BIT == 0x0080u32
+    assert (GL_DYNAMIC_STORAGE_BIT | GL_MAP_COHERENT_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_WRITE_BIT) == 0x01C2u32
+    assert GL_CAP_MULTI_DRAW_ELEMENTS_BASE_VERTEX == 1u32
+    assert GL_CAP_MULTI_DRAW_ARRAYS_INDIRECT == 2u32
+    assert GL_CAP_BUFFER_STORAGE == 4u32
+    assert GL_CAP_SYNC_OBJECTS == 8u32
+    assert GL_CAP_MULTI_DRAW_ARRAYS == 16u32
+    assert GL_CAP_ALL == 31u32
+}
+
+test "gl_api_provide_zero_ffi_and_lifecycle" {
+    let s: std.sync.Shared<std.sync.Mutex<MockGlState>> = mock_gl_new()
+    let prog: u32 = provide { GlDispatch = MockGlDispatch(s) } {
+        assert GlDispatch.ready()
+        assert GlDispatch.caps_mask() == GL_CAP_ALL
+        render_hud_pass()
+    }
+    assert prog == 1u32
+    assert mock_gl_live_count(s) == 0u64
+    assert mock_gl_is_balanced(s)
+    assert mock_gl_is_clean(s)
+    std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
+        assert st.draw_count == 1u64
+        assert st.bound_fbo == 0u32
+        assert st.bound_program == 0u32
+        assert st.call_log.len() > 20u64
+        assert st.call_log[0u64] == GlCallTag.Ready
+        assert st.call_log[1u64] == GlCallTag.CapsMask
+        assert st.call_log[2u64] == GlCallTag.CompileProgram
+    })
+    mock_gl_close(move s)
+}
+
+test "gl_api_leak_detection_and_double_delete" {
+    let s: std.sync.Shared<std.sync.Mutex<MockGlState>> = mock_gl_new()
+    provide { MockGlDispatch(s) } {
+        let err: [u8; 16] = [0u8; 16]
+        let p: u32 = GlDispatch.compile_program("v", "f", mut err)
+        let t: u32 = GlDispatch.create_tex2d(8i32, 8i32, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, GL_LINEAR, GL_REPEAT)
+        let ta: u32 = GlDispatch.create_tex2d_array(16i32, 16i32, 4i32, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, GL_NEAREST, GL_CLAMP_TO_EDGE)
+        let fbo: u32 = GlDispatch.create_fbo(t, 0u32, 0u32, 0u32)
+        let rbo: u32 = GlDispatch.create_depth_rbo(8i32, 8i32)
+        let buf: u32 = GlDispatch.create_buffer(128u64, GL_DYNAMIC_DRAW)
+        let vao: u32 = GlDispatch.create_ui_vao(buf)
+        let fence: u64 = GlDispatch.fence_create()
+        assert p != 0u32 && t != 0u32 && ta != 0u32 && fbo != 0u32
+        assert rbo != 0u32 && buf != 0u32 && vao != 0u32 && fence != 0u64
+
+        // Deleting 0 is a harmless no-op per OpenGL spec.
+        GlDispatch.delete_program(0u32)
+        GlDispatch.delete_tex2d(0u32)
+        GlDispatch.delete_fbo(0u32)
+        GlDispatch.delete_rbo(0u32)
+        GlDispatch.delete_buffer(0u32)
+        GlDispatch.delete_vao(0u32)
+        GlDispatch.fence_delete(0u64)
+
+        // Delete program once, keep the other 7 objects live.
+        GlDispatch.delete_program(p)
+        // Second delete counts as a double-delete.
+        GlDispatch.delete_program(p)
+
+        std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
+            assert MockGlState.live_count(st) == 7u64
+            assert st.live_programs.len() == 0u64
+            assert st.live_textures.len() == 2u64
+            assert st.live_fbos.len() == 1u64
+            assert st.live_rbos.len() == 1u64
+            assert st.live_buffers.len() == 1u64
+            assert st.live_vaos.len() == 1u64
+            assert st.live_fences.len() == 1u64
+            assert st.double_deletes == 1u64
+            assert !MockGlState.is_clean(st)
+        })
+
+        // Binding FBO and deleting it rebinds default FBO 0.
+        GlDispatch.bind_fbo(fbo, 8i32, 8i32)
+        GlDispatch.delete_fbo(fbo)
+        GlDispatch.delete_rbo(rbo)
+        GlDispatch.delete_tex2d(t)
+        GlDispatch.delete_tex2d(ta)
+        GlDispatch.delete_vao(vao)
+        GlDispatch.delete_buffer(buf)
+        GlDispatch.fence_delete(fence)
+    }
+    std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
+        assert MockGlState.live_count(st) == 0u64
+        assert st.bound_fbo == 0u32
+        assert st.double_deletes == 1u64
+    })
+    mock_gl_close(move s)
+}
+
+test "gl_api_nested_save_restore_and_blend_tracking" {
+    let s: std.sync.Shared<std.sync.Mutex<MockGlState>> = mock_gl_new()
+    provide { MockGlDispatch(s) } {
+        GlDispatch.set_blend(1i32, GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA)
+        GlDispatch.viewport(10i32, 20i32, 1280i32, 720i32)
+
+        // Outer save disables GL_BLEND while preserving saved factors on stack.
+        GlDispatch.save_state()
+        std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
+            assert st.state_depth == 1u32
+            assert !st.blend_enabled
+            assert st.blend_src_rgb == GL_SRC_ALPHA
+        })
+
+        // Disabling blend leaves factors untouched.
+        GlDispatch.set_blend(0i32, GL_ZERO, GL_ZERO, GL_ZERO, GL_ZERO)
+        std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
+            assert !st.blend_enabled
+            assert st.blend_src_rgb == GL_SRC_ALPHA
+        })
+
+        // Inner save + blended fullscreen draw changes factors and enables blend.
+        GlDispatch.save_state()
+        GlDispatch.draw_fullscreen_blended(0u32, GL_ONE, GL_ONE, GL_ONE, GL_ZERO)
+        std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
+            assert st.state_depth == 2u32
+            assert st.max_state_depth == 2u32
+            assert st.blend_enabled
+            assert st.blend_src_rgb == GL_ONE
+            assert st.blend_dst_rgb == GL_ONE
+            assert st.blend_dst_alpha == GL_ZERO
+            assert st.draw_count == 1u64
+        })
+
+        // Unwind inner save.
+        GlDispatch.restore_state()
+        std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
+            assert st.state_depth == 1u32
+            assert !st.blend_enabled
+            assert st.blend_src_rgb == GL_SRC_ALPHA
+        })
+
+        // Unwind outer save: original enabled blend and viewport return.
+        GlDispatch.restore_state()
+        std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
+            assert MockGlState.is_balanced(st)
+            assert st.blend_enabled
+            assert st.blend_src_rgb == GL_SRC_ALPHA
+            assert st.blend_dst_rgb == GL_ONE_MINUS_SRC_ALPHA
+            assert st.blend_src_alpha == GL_ONE
+            assert st.blend_dst_alpha == GL_ONE_MINUS_SRC_ALPHA
+            assert st.viewport_x == 10i32 && st.viewport_y == 20i32
+            assert st.viewport_w == 1280i32 && st.viewport_h == 720i32
+        })
+
+        assert mock_gl_is_balanced(s)
+        assert mock_gl_draw_count(s) == 1u64
+
+        // Extra restore never traps and marks an underflow.
+        GlDispatch.restore_state()
+        std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
+            assert st.state_depth == 0u32
+            assert st.state_underflows == 1u64
+            assert !MockGlState.is_balanced(st)
+        })
+    }
+    assert !mock_gl_is_balanced(s)
+    mock_gl_close(move s)
+}
+
+test "gl_api_failure_injection_and_error_clearing" {
+    let s: std.sync.Shared<std.sync.Mutex<MockGlState>> = mock_gl_uninitialized(GL_CAP_ALL)
+    provide { MockGlDispatch(s) } {
+        assert !GlDispatch.ready()
+        assert GlDispatch.caps_mask() == 0u32
+        assert GlDispatch.create_buffer(64u64, GL_DYNAMIC_DRAW) == 0u32
+        let vbuf: [u8; 32] = [0u8; 32]
+        assert GlDispatch.vendor_info(mut vbuf) == -1i32
+        let pre_err: [u8; 8] = [0u8; 8]
+        assert GlDispatch.compile_program("v", "f", mut pre_err) == 0u32
+        assert pre_err[0u64] == 0u8
+
+        // Inject failed init once, then succeed.
+        std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
+            st.init_error = -2i32
+        })
+        assert GlDispatch.init(0u64) == -2i32
+        assert !GlDispatch.ready()
+        assert GlDispatch.init(0u64) == 0i32
+        assert GlDispatch.ready()
+        assert GlDispatch.vendor_info(mut vbuf) > 0i32
+
+        // Inject one-shot allocation failure and GL error.
+        mock_gl_fail_next_alloc(s)
+        mock_gl_inject_error(s, GL_OUT_OF_MEMORY)
+        let err: [u8; 64] = [0u8; 64]
+        assert GlDispatch.compile_program("v", "f", mut err) == 0u32
+        assert err[0u64] == 109u8 // 'm' in "mock: injected allocation failure"
+        // Flag cleared automatically; next allocation succeeds.
+        let prog: u32 = GlDispatch.compile_program("v", "f", mut err)
+        assert prog != 0u32
+        GlDispatch.delete_program(prog)
+
+        // get_error returns and clears injected_error.
+        assert GlDispatch.get_error() == GL_OUT_OF_MEMORY
+        assert GlDispatch.get_error() == GL_NO_ERROR
+
+        // Invalid dimensions never allocate.
+        assert GlDispatch.create_tex2d(0i32, 4i32, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, GL_NEAREST, GL_REPEAT) == 0u32
+        assert GlDispatch.create_tex2d_array(4i32, 4i32, 0i32, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, GL_NEAREST, GL_REPEAT) == 0u32
+        assert GlDispatch.create_depth_rbo(-1i32, 4i32) == 0u32
+        assert GlDispatch.create_fbo(0u32, 0u32, 0u32, 0u32) == 0u32
+        assert GlDispatch.create_buffer(0u64, GL_DYNAMIC_DRAW) == 0u32
+        assert GlDispatch.create_ui_vao(0u32) == 0u32
+        assert GlDispatch.create_mesh_vao(1u32, 0u32, 2u32) == 0u32
+    }
+    std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
+        assert MockGlState.is_clean(st)
+    })
+    mock_gl_close(move s)
+}
+
+test "gl_api_caps_mask_macos41_vs_gl46_and_mapping_pbo" {
+    // Simulated macOS GL 4.1: only MDEBV enabled.
+    let s41: std.sync.Shared<std.sync.Mutex<MockGlState>> = mock_gl_with_caps(GL_CAP_MULTI_DRAW_ELEMENTS_BASE_VERTEX)
+    provide { MockGlDispatch(s41) } {
+        let vao: u32 = GlDispatch.create_vao()
+        let ebo: u32 = GlDispatch.create_buffer(64u64, GL_STATIC_DRAW)
+        let ind: u32 = GlDispatch.create_indirect_buffer(32u64)
+        assert GlDispatch.create_storage_buffer(64u64, GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT) == 0u32
+        assert GlDispatch.map_buffer_range(ebo, GL_ELEMENT_ARRAY_BUFFER, 0u64, 16u64, GL_MAP_PERSISTENT_BIT) == 0u64
+        assert GlDispatch.fence_create() == 0u64
+        assert GlDispatch.multi_draw_arrays_indirect(vao, ind, GL_TRIANGLES, 0u64, 2i32, 16i32) == 0i32
+
+        let counts: [i32; 2] = [6i32, 12i32]
+        let indices: [u64; 2] = [0u64, 24u64]
+        let base_verts: [i32; 2] = [0i32, 4i32]
+        assert GlDispatch.multi_draw_elements_base_vertex(vao, ebo, GL_TRIANGLES, counts, indices, base_verts, 2i32) == 2i32
+        let neg: [i32; 2] = [6i32, -1i32]
+        assert GlDispatch.multi_draw_elements_base_vertex(vao, ebo, GL_TRIANGLES, neg, indices, base_verts, 2i32) == 0i32
+
+        let cmds: [u8; 32] = [0u8; 32]
+        assert GlDispatch.multi_draw_arrays_fallback(vao, GL_TRIANGLES, cmds, 2i32) == 2i32
+
+        GlDispatch.delete_buffer(ind)
+        GlDispatch.delete_buffer(ebo)
+        GlDispatch.delete_vao(vao)
+    }
+    std.sync.Shared.with_mutex<MockGlState, ()>(s41, |mut st: MockGlState| {
+        assert MockGlState.is_clean(st)
+        assert st.draw_count == 2u64
+    })
+    mock_gl_close(move s41)
+
+    // Simulated GL 4.6: all capabilities enabled, plus buffer mapping and async PBO readback.
+    let s46: std.sync.Shared<std.sync.Mutex<MockGlState>> = mock_gl_with_caps(GL_CAP_ALL)
+    std.sync.Shared.with_mutex<MockGlState, ()>(s46, |mut st: MockGlState| {
+        st.readback_bytes.push(11u8)
+        st.readback_bytes.push(22u8)
+        st.readback_bytes.push(33u8)
+        st.readback_bytes.push(44u8)
+    })
+    provide { MockGlDispatch(s46) } {
+        let vao: u32 = GlDispatch.create_vao()
+        let ind: u32 = GlDispatch.create_indirect_buffer(32u64)
+        let storage: u32 = GlDispatch.create_storage_buffer(256u64, GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_FLUSH_EXPLICIT_BIT)
+        assert storage != 0u32
+        let addr: u64 = GlDispatch.map_buffer_range(storage, GL_ARRAY_BUFFER, 16u64, 64u64, GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT)
+        assert addr != 0u64
+        // Double-mapping fails.
+        assert GlDispatch.map_buffer_range(storage, GL_ARRAY_BUFFER, 0u64, 16u64, GL_MAP_WRITE_BIT) == 0u64
+        GlDispatch.flush_mapped_buffer_range(storage, GL_ARRAY_BUFFER, 0u64, 64u64)
+        assert GlDispatch.unmap_buffer(storage, GL_ARRAY_BUFFER) == 1i32
+        assert GlDispatch.unmap_buffer(storage, GL_ARRAY_BUFFER) == 0i32
+
+        assert GlDispatch.multi_draw_arrays_indirect(vao, ind, GL_TRIANGLES, 0u64, 2i32, 16i32) == 2i32
+        // Misaligned offset or stride rejected.
+        assert GlDispatch.multi_draw_arrays_indirect(vao, ind, GL_TRIANGLES, 2u64, 1i32, 0i32) == 0i32
+        assert GlDispatch.multi_draw_arrays_indirect(vao, ind, GL_TRIANGLES, 0u64, 1i32, 8i32) == 0i32
+
+        let fence: u64 = GlDispatch.fence_create()
+        assert fence != 0u64
+        assert GlDispatch.fence_wait(fence, 0u64) == GL_FENCE_SIGNALED
+        GlDispatch.fence_delete(fence)
+
+        let pbo: u32 = GlDispatch.create_buffer(16u64, GL_STREAM_READ)
+        assert GlDispatch.pbo_begin_read(pbo, 0u32, 0i32, 0i32, 1i32, 1i32) == 1i32
+        let px: [u8; 4] = [0u8; 4]
+        assert GlDispatch.pbo_map_read(pbo, mut px) == 4i32
+        assert px[0u64] == 11u8 && px[1u64] == 22u8 && px[2u64] == 33u8 && px[3u64] == 44u8
+        assert GlDispatch.pbo_map_read(pbo, mut px) == -1i32
+
+        let sync_px: [u8; 4] = [0u8; 4]
+        assert GlDispatch.read_pbo_rgba8(0u32, 0i32, 0i32, 1i32, 1i32, mut sync_px) == 4i32
+        assert sync_px[0u64] == 11u8 && sync_px[3u64] == 44u8
+        let tiny: [u8; 2] = [0u8; 2]
+        assert GlDispatch.read_pbo_rgba8(0u32, 0i32, 0i32, 1i32, 1i32, mut tiny) == -1i32
+
+        GlDispatch.delete_buffer(pbo)
+        GlDispatch.delete_buffer(storage)
+        GlDispatch.delete_buffer(ind)
+        GlDispatch.delete_vao(vao)
+    }
+    std.sync.Shared.with_mutex<MockGlState, ()>(s46, |mut st: MockGlState| {
+        assert MockGlState.is_clean(st)
+        assert st.draw_count == 1u64
+    })
+    mock_gl_close(move s46)
+}
+test "gl_api_full_surface_vaos_draws_blits_timer_and_cache" {
+    let s: std.sync.Shared<std.sync.Mutex<MockGlState>> = mock_gl_new()
+    provide { MockGlDispatch(s) } {
+        let vbo: u32 = GlDispatch.create_buffer(256u64, GL_DYNAMIC_DRAW)
+        let ebo: u32 = GlDispatch.create_buffer(64u64, GL_STATIC_DRAW)
+        let inst: u32 = GlDispatch.create_buffer(256u64, GL_STREAM_DRAW)
+        let ubo: u32 = GlDispatch.create_buffer(1792u64, GL_DYNAMIC_DRAW)
+        let ind: u32 = GlDispatch.create_indirect_buffer(32u64)
+
+        let ui_vao: u32 = GlDispatch.create_ui_vao(inst)
+        let beam_vao: u32 = GlDispatch.create_beam_vao(inst)
+        let mesh_vao: u32 = GlDispatch.create_mesh_vao(vbo, ebo, inst)
+        let part_vao: u32 = GlDispatch.create_particle_vao(inst)
+        let chunk_vao: u32 = GlDispatch.create_chunk_vao(vbo)
+        assert ui_vao != 0u32 && beam_vao != 0u32 && mesh_vao != 0u32 && part_vao != 0u32 && chunk_vao != 0u32
+
+        let data: [u8; 64] = [0u8; 64]
+        GlDispatch.update_buffer(vbo, GL_ARRAY_BUFFER, 0u64, data)
+        GlDispatch.bind_ubo_base(7u32, ubo, 0u64, 64u64)
+        GlDispatch.update_indirect_buffer(ind, data)
+
+        let err: [u8; 16] = [0u8; 16]
+        let prog: u32 = GlDispatch.compile_program("v", "f", mut err)
+        let fmt_buf: [u8; 4] = [0xFFu8; 4]
+        let bin_buf: [u8; 16] = [0u8; 16]
+        assert GlDispatch.get_prog_binary(prog, mut fmt_buf, mut bin_buf) == 0i64
+        assert fmt_buf[0u64] == 0u8
+        let empty: [u8; 0] = []
+        assert GlDispatch.load_prog_binary(1u32, empty) == 0u32
+        let prog2: u32 = GlDispatch.load_prog_binary(1u32, data)
+        assert prog2 != 0u32
+        GlDispatch.bind_ubo_block(prog, "BloodUbo", 7u32)
+        GlDispatch.use_program(prog2)
+        GlDispatch.delete_program(prog2)
+        std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
+            assert st.bound_program == 0u32
+        })
+
+        let tex: u32 = GlDispatch.create_tex2d(4i32, 4i32, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, GL_NEAREST, GL_CLAMP_TO_EDGE)
+        let arr: u32 = GlDispatch.create_tex2d_array(4i32, 4i32, 2i32, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, GL_LINEAR, GL_CLAMP_TO_EDGE)
+        GlDispatch.upload_tex2d(tex, 4i32, 4i32, GL_RGBA, GL_UNSIGNED_BYTE, data)
+        GlDispatch.sub_tex2d(tex, 0i32, 0i32, 2i32, 2i32, data)
+        GlDispatch.upload_tex2d_array_layer(arr, 1i32, 4i32, 4i32, GL_RGBA, GL_UNSIGNED_BYTE, data)
+
+        let fbo: u32 = GlDispatch.create_fbo(tex, 0u32, 0u32, 0u32)
+        let rbo: u32 = GlDispatch.create_depth_rbo(4i32, 4i32)
+        assert GlDispatch.attach_fbo_depth_stencil_rbo(0u32, rbo) == 0i32
+        assert GlDispatch.attach_fbo_depth_stencil_rbo(fbo, 0u32) == 0i32
+        assert GlDispatch.attach_fbo_depth_stencil_rbo(fbo, 9999u32) == 0i32
+        assert GlDispatch.attach_fbo_depth_stencil_rbo(fbo, rbo) == 1i32
+        GlDispatch.blit_fbo(fbo, 0u32, 0i32, 0i32, 4i32, 4i32, 0i32, 0i32, 4i32, 4i32, GL_COLOR_BUFFER_BIT, GL_NEAREST.to_u32())
+        GlDispatch.blit_depth(fbo, 0u32, 4i32, 4i32)
+        GlDispatch.blit_color(fbo, 0u32, 4i32, 4i32, 4i32, 4i32, 1i32)
+
+        // Valid and invalid draws.
+        GlDispatch.draw_ui_instanced(ui_vao, inst, data, 1i32)
+        GlDispatch.draw_ui_instanced(ui_vao, inst, data, 2i32) // 64 < 80, ignored
+        GlDispatch.draw_beams_instanced(prog, beam_vao, inst, data, 1u32, ubo, 0u32)
+        GlDispatch.draw_meshes_instanced(prog, mesh_vao, 3u32, inst, data, 1u32, ubo, ubo, tex, tex, tex)
+        GlDispatch.draw_particles_instanced(prog, part_vao, inst, data, 1u32, ubo, tex, 1u32)
+        GlDispatch.draw_particles_instanced(prog, part_vao, inst, data, 1u32, ubo, tex, 9u32) // invalid blend_mode
+        GlDispatch.draw_chunk_quads(prog, chunk_vao, 4u32, ubo, tex, 0.0f32, 0.0f32, 0.0f32, 2u32)
+        GlDispatch.draw_chunk_quads(prog, chunk_vao, 4u32, ubo, tex, 0.0f32, 0.0f32, 0.0f32, 3u32) // invalid pass
+
+        // Timer and cache counters.
+        std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
+            st.timer_ns = 12345u64
+            st.cache_saved = 7u64
+            st.cache_issued = 3u64
+        })
+        GlDispatch.timer_begin()
+        assert GlDispatch.timer_end_ns() == 12345u64
+        GlDispatch.cache_invalidate()
+        assert GlDispatch.cache_calls_saved() == 7u64
+        assert GlDispatch.cache_calls_issued() == 3u64
+        GlDispatch.cache_reset_stats()
+        assert GlDispatch.cache_calls_saved() == 0u64
+        assert GlDispatch.cache_calls_issued() == 0u64
+        GlDispatch.cache_set_enabled(0i32)
+        std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
+            assert !st.cache_enabled
+        })
+
+        // Cleanup.
+        GlDispatch.delete_fbo(fbo)
+        GlDispatch.delete_rbo(rbo)
+        GlDispatch.delete_tex2d(tex)
+        GlDispatch.delete_tex2d(arr)
+        GlDispatch.delete_program(prog)
+        GlDispatch.delete_vao(ui_vao)
+        GlDispatch.delete_vao(beam_vao)
+        GlDispatch.delete_vao(mesh_vao)
+        GlDispatch.delete_vao(part_vao)
+        GlDispatch.delete_vao(chunk_vao)
+        GlDispatch.delete_buffer(vbo)
+        GlDispatch.delete_buffer(ebo)
+        GlDispatch.delete_buffer(inst)
+        GlDispatch.delete_buffer(ubo)
+        GlDispatch.delete_buffer(ind)
+    }
+    assert mock_gl_is_clean(s)
+    assert mock_gl_draw_count(s) == 5u64
+    mock_gl_close(move s)
+}
+
+test "gl_api_edge_cases_handle_exhaustion_and_fence_results" {
+    let s: std.sync.Shared<std.sync.Mutex<MockGlState>> = mock_gl_new()
+    provide { MockGlDispatch(s) } {
+        // Deleting a mapped buffer clears mapped_buffers.
+        let b: u32 = GlDispatch.create_buffer(32u64, GL_DYNAMIC_DRAW)
+        assert GlDispatch.map_buffer_range(b, GL_ARRAY_BUFFER, 0u64, 16u64, GL_MAP_WRITE_BIT) != 0u64
+        std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
+            assert !MockGlState.is_clean(st)
+            assert st.mapped_buffers.len() == 1u64
+        })
+        GlDispatch.delete_buffer(b)
+
+        // Deleting a PBO with an in-flight read clears pending state.
+        let pbo: u32 = GlDispatch.create_buffer(16u64, GL_STREAM_READ)
+        assert GlDispatch.pbo_begin_read(pbo, 0u32, 0i32, 0i32, 1i32, 1i32) == 1i32
+        let tiny: [u8; 2] = [0u8; 2]
+        assert GlDispatch.pbo_map_read(pbo, mut tiny) == -1i32
+        GlDispatch.delete_buffer(pbo)
+        let ok_buf: [u8; 4] = [0u8; 4]
+        assert GlDispatch.pbo_map_read(pbo, mut ok_buf) == -1i32
+
+        // Fence timeout and wait failure injection.
+        let f: u64 = GlDispatch.fence_create()
+        std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
+            st.fence_wait_result = GL_FENCE_TIMEOUT
+        })
+        assert GlDispatch.fence_wait(f, 0u64) == GL_FENCE_TIMEOUT
+        std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
+            st.fence_wait_result = GL_FENCE_WAIT_FAILED
+        })
+        assert GlDispatch.fence_wait(f, 100u64) == GL_FENCE_WAIT_FAILED
+        GlDispatch.fence_delete(f)
+        assert GlDispatch.fence_wait(f, 0u64) == GL_FENCE_TIMEOUT
+
+        // Handle exhaustion returns 0 instead of trapping on overflow.
+        std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
+            st.next_handle = std.u32.MAX
+        })
+        let last: u32 = GlDispatch.create_vao()
+        assert last == std.u32.MAX
+        assert GlDispatch.create_vao() == 0u32
+        GlDispatch.delete_vao(last)
+
+        // Runtime caps_mask toggle switches MDI availability immediately.
+        mock_gl_set_caps(s, GL_CAP_MULTI_DRAW_ELEMENTS_BASE_VERTEX)
+        assert GlDispatch.caps_mask() == GL_CAP_MULTI_DRAW_ELEMENTS_BASE_VERTEX
+        assert GlDispatch.create_storage_buffer(64u64, GL_MAP_WRITE_BIT) == 0u32
+        mock_gl_set_caps(s, GL_CAP_ALL)
+        assert GlDispatch.caps_mask() == GL_CAP_ALL
+    }
+    assert mock_gl_is_clean(s)
+    mock_gl_close(move s)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_zero_alloc_queries(st: MockGlState) {
+    assert MockGlState.live_count(st) == 0u64
+    assert MockGlState.is_balanced(st)
+    assert MockGlState.is_clean(st)
+}
+
+test "gl_api_state_queries_zero_alloc" {
+    let st: MockGlState = MockGlState.new()
+    check_zero_alloc_queries(st)
+}

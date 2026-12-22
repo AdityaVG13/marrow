@@ -1,0 +1,2110 @@
+namespace component
+
+// Canonical item data component model, deterministic "MCP1" binary codec,
+// and lossless Minecraft 1.7.10 legacy (damage, NBTTagCompound) adapters.
+//
+// Every patch is ordered deterministically by `(key_hash, key_id)` where
+// `key_hash = std.hash.xxh64(key_id, 0)` and `key_id` is compared by UTF-8
+// byte order. Identical patches always encode to identical bytes and hashes
+// regardless of insertion order.
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+/// Canonical intern handle representing an empty `ComponentPatch`.
+pub const META_ID_EMPTY: u32 = 0u32
+
+/// Little-endian magic word `"MCP1"` (`[0x4D, 0x43, 0x50, 0x31]`) for binary patches.
+pub const PATCH_MAGIC: u32 = 0x3150434Du32
+
+/// Current binary patch wire format version.
+pub const PATCH_VERSION: u16 = 1u16
+
+/// Fixed byte length of a binary `"MCP1"` patch header.
+pub const PATCH_HEADER_BYTES: u64 = 12u64
+
+/// Fixed byte length of a per-entry header inside a binary `"MCP1"` patch.
+pub const PATCH_ENTRY_HEADER_BYTES: u64 = 16u64
+
+/// Entry flag bit marking a Minecraft `1.21+` `!minecraft:...` component removal.
+pub const ENTRY_FLAG_REMOVED: u8 = 1u8
+
+/// Maximum encoded byte length accepted for a single `ComponentPatch` (`1 MiB`).
+pub const MAX_PATCH_BYTES: u64 = 1_048_576u64
+
+/// Maximum number of entries permitted in a single `ComponentPatch`.
+pub const MAX_PATCH_ENTRIES: u32 = 1024u32
+
+/// Maximum UTF-8 byte length permitted for a single component `key_id`.
+pub const MAX_KEY_BYTES: u64 = 1024u64
+
+/// Maximum payload byte length permitted for a single component entry.
+pub const MAX_PAYLOAD_BYTES: u64 = MAX_PATCH_BYTES - PATCH_HEADER_BYTES - PATCH_ENTRY_HEADER_BYTES - 1u64
+
+/// Maximum nesting depth allowed when decoding legacy `1.7.10` item NBT.
+pub const LEGACY_NBT_MAX_DEPTH: u32 = 32u32
+
+/// Maximum node count allowed when decoding legacy `1.7.10` item NBT.
+pub const LEGACY_NBT_MAX_NODES: u32 = 4096u32
+
+/// Maximum number of lore lines accepted by `decode_lore_payload`.
+pub const MAX_LORE_LINES: u32 = 1024u32
+
+/// Maximum number of enchantments accepted by `decode_enchantments_payload`.
+pub const MAX_ENCHANTMENTS: u32 = 256u32
+
+/// Canonical key for `ComponentId.Damage`.
+pub const KEY_DAMAGE: str = "minecraft:damage"
+
+/// Canonical key for `ComponentId.MaxDamage`.
+pub const KEY_MAX_DAMAGE: str = "minecraft:max_damage"
+
+/// Canonical key for `ComponentId.Unbreakable`.
+pub const KEY_UNBREAKABLE: str = "minecraft:unbreakable"
+
+/// Canonical key for `ComponentId.CustomName`.
+pub const KEY_CUSTOM_NAME: str = "minecraft:custom_name"
+
+/// Canonical key for `ComponentId.ItemName`.
+pub const KEY_ITEM_NAME: str = "minecraft:item_name"
+
+/// Canonical key for `ComponentId.Lore`.
+pub const KEY_LORE: str = "minecraft:lore"
+
+/// Canonical key for `ComponentId.Enchantments`.
+pub const KEY_ENCHANTMENTS: str = "minecraft:enchantments"
+
+/// Canonical key for `ComponentId.StoredEnchantments`.
+pub const KEY_STORED_ENCHANTMENTS: str = "minecraft:stored_enchantments"
+
+/// Canonical key for `ComponentId.DyedColor`.
+pub const KEY_DYED_COLOR: str = "minecraft:dyed_color"
+
+/// Canonical key for `ComponentId.Trim`.
+pub const KEY_TRIM: str = "minecraft:trim"
+
+/// Canonical key for `ComponentId.CustomData`.
+pub const KEY_CUSTOM_DATA: str = "minecraft:custom_data"
+
+/// Canonical key for `ComponentId.BlockEntityData`.
+pub const KEY_BLOCK_ENTITY_DATA: str = "minecraft:block_entity_data"
+
+/// Canonical key for `ComponentId.Container`.
+pub const KEY_CONTAINER: str = "minecraft:container"
+
+/// Canonical key for `ComponentId.Energy`.
+pub const KEY_ENERGY: str = "marrow:energy"
+
+/// Canonical key for `ComponentId.Fluid`.
+pub const KEY_FLUID: str = "marrow:fluid"
+
+/// Canonical key for `ComponentId.CustomModelData`.
+pub const KEY_CUSTOM_MODEL_DATA: str = "minecraft:custom_model_data"
+
+/// Canonical key for `ComponentId.PotionContents`.
+pub const KEY_POTION_CONTENTS: str = "minecraft:potion_contents"
+
+/// Canonical key for `ComponentId.AttributeModifiers`.
+pub const KEY_ATTRIBUTE_MODIFIERS: str = "minecraft:attribute_modifiers"
+
+priv const ENCH_KIND_NUMERIC: u8 = 0u8
+priv const ENCH_KIND_NAMED: u8 = 1u8
+priv const ENTRY_FLAG_RESERVED_MASK: u8 = 0xFEu8
+priv const I16_MIN_I32: i32 = -32768i32
+priv const I16_MAX_I32: i32 = 32767i32
+priv const I32_MIN_I64: i64 = -2147483648i64
+priv const I32_MAX_I64: i64 = 2147483647i64
+priv const ENERGY_TYPED_BYTES: u64 = 9u64
+
+// ---------------------------------------------------------------------------
+// Core types
+// ---------------------------------------------------------------------------
+
+/// Canonical identifier for an item data component across `1.7.10`, `1.21.1`, and `26.1.2`.
+@derive(Eq)
+pub enum ComponentId {
+    /// Item damage / durability loss (`minecraft:damage`).
+    Damage
+    /// Maximum item durability override (`minecraft:max_damage`).
+    MaxDamage
+    /// Unbreakable marker (`minecraft:unbreakable`).
+    Unbreakable
+    /// Custom player-assigned item display name (`minecraft:custom_name`).
+    CustomName
+    /// Base item name override (`minecraft:item_name`).
+    ItemName
+    /// Item tooltip lore lines (`minecraft:lore`).
+    Lore
+    /// Active enchantments on the item (`minecraft:enchantments`).
+    Enchantments
+    /// Stored enchantments on an enchanted book (`minecraft:stored_enchantments`).
+    StoredEnchantments
+    /// Dyed leather armor RGB color (`minecraft:dyed_color`).
+    DyedColor
+    /// Armor trim material and pattern (`minecraft:trim`).
+    Trim
+    /// Arbitrary custom NBT compound data (`minecraft:custom_data`).
+    CustomData
+    /// Block entity NBT data carried by a block item (`minecraft:block_entity_data`).
+    BlockEntityData
+    /// Contained item inventory, such as a shulker box (`minecraft:container`).
+    Container
+    /// Stored mod energy payload (`marrow:energy`).
+    Energy
+    /// Stored mod fluid stack payload (`marrow:fluid`).
+    Fluid
+    /// Custom model selector data (`minecraft:custom_model_data`).
+    CustomModelData
+    /// Potion effect contents (`minecraft:potion_contents`).
+    PotionContents
+    /// Attribute modifiers (`minecraft:attribute_modifiers`).
+    AttributeModifiers
+    /// Arbitrary namespaced component identifier not covered by the built-in variants.
+    RawNamed(str)
+}
+
+/// Single canonical component addition, override, or removal inside a `ComponentPatch`.
+@derive(Eq)
+pub struct ComponentEntry {
+    /// Canonical `xxh64(key_id, 0)` hash used as the primary sort key.
+    pub key_hash: u64
+    /// Canonical namespaced UTF-8 component identifier (for example `"minecraft:damage"`).
+    pub key_id: str
+    /// `true` for a Minecraft `1.21+` `!minecraft:...` removal tombstone.
+    pub removed: bool
+    /// Canonical raw component payload bytes (always empty when `removed` is `true`).
+    pub payload: Vec<u8>
+}
+
+/// Canonical set of item data component mutations sorted ascending by `(key_hash, key_id)`.
+@derive(Eq)
+pub struct ComponentPatch {
+    /// Component entries in canonical `(key_hash, key_id)` order with unique `key_id` values.
+    pub entries: Vec<ComponentEntry>
+}
+
+/// Enchantment identifier supporting both legacy numeric `1.7.10` IDs and namespaced string IDs.
+@derive(Eq)
+pub enum EnchantId {
+    /// Legacy numeric enchantment ID (for example `16` for sharpness in `1.7.10`).
+    Numeric(i32)
+    /// Namespaced enchantment identifier (for example `"minecraft:sharpness"`).
+    Named(str)
+}
+
+/// Single enchantment entry with its identifier and integer level.
+@derive(Eq)
+pub struct EnchantmentEntry {
+    /// Enchantment identifier (numeric or namespaced string).
+    pub id: EnchantId
+    /// Enchantment level.
+    pub level: i32
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+priv fn cmp_bytes(a: [u8], b: [u8]) -> i32 {
+    let la: u64 = a.len()
+    let lb: u64 = b.len()
+    let n: u64 = if la < lb { la } else { lb }
+    let i: u64 = 0u64
+    while i < n {
+        if a[i] < b[i] {
+            return -1i32
+        }
+        if a[i] > b[i] {
+            return 1i32
+        }
+        i += 1u64
+    }
+    if la < lb {
+        return -1i32
+    }
+    if la > lb {
+        return 1i32
+    }
+    0i32
+}
+
+priv fn cmp_key_pair(ha: u64, ka: [u8], hb: u64, kb: [u8]) -> i32 {
+    if ha < hb {
+        return -1i32
+    }
+    if ha > hb {
+        return 1i32
+    }
+    cmp_bytes(ka, kb)
+}
+
+priv fn clone_byte_slice(src: [u8]) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(src.len())
+    if src.len() > 0u64 {
+        b.push_bytes(src)
+    }
+    b.into_vec()
+}
+
+priv fn copy_slice_into(mut dst: [u8], at: u64, src: [u8]) {
+    let n: u64 = src.len()
+    if n == 0u64 {
+        return
+    }
+    let _: u64 = std.slice.copy_bytes(mut dst[at..at + n], src)
+}
+
+priv fn bytes_to_str_opt(raw: [u8]) -> Option<str> {
+    if raw.len() == 0u64 {
+        return .Some("")
+    }
+    try {
+        .Some(std.text.from_utf8_slice(raw)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn push_u16_le_bytes(mut out: std.bytes.Bytes, v: u16) {
+    let tmp: [u8; 2] = [0u8; 2]
+    wire.put_u16_le(mut tmp, 0u64, v)
+    out.push_bytes(tmp)
+}
+
+priv fn push_u32_le_bytes(mut out: std.bytes.Bytes, v: u32) {
+    let tmp: [u8; 4] = [0u8; 4]
+    wire.put_u32_le(mut tmp, 0u64, v)
+    out.push_bytes(tmp)
+}
+
+priv fn push_i32_le_bytes(mut out: std.bytes.Bytes, v: i32) {
+    let tmp: [u8; 4] = [0u8; 4]
+    wire.put_i32_le(mut tmp, 0u64, v)
+    out.push_bytes(tmp)
+}
+
+priv fn push_u64_le_bytes(mut out: std.bytes.Bytes, v: u64) {
+    let tmp: [u8; 8] = [0u8; 8]
+    wire.put_u64_le(mut tmp, 0u64, v)
+    out.push_bytes(tmp)
+}
+
+priv fn write_empty_header(mut dst: [u8]) {
+    wire.put_u32_le(mut dst, 0u64, PATCH_MAGIC)
+    wire.put_u16_le(mut dst, 4u64, PATCH_VERSION)
+    wire.put_u16_le(mut dst, 6u64, 0u16)
+    wire.put_u32_le(mut dst, 8u64, 0u32)
+}
+
+priv fn is_patch_entry_canonical_order(p: ComponentPatch) -> bool {
+    let n: u64 = p.entries.len()
+    let i: u64 = 0u64
+    let prev_hash: u64 = 0u64
+    let has_prev: bool = false
+    let prev_idx: u64 = 0u64
+    while i < n {
+        let key_raw: [u8] = p.entries[i].key_id
+        if key_raw.len() == 0u64 {
+            return false
+        }
+        let expected_hash: u64 = std.hash.xxh64(key_raw, 0u64)
+        if p.entries[i].key_hash != expected_hash {
+            return false
+        }
+        if p.entries[i].removed && p.entries[i].payload.len() != 0u64 {
+            return false
+        }
+        if has_prev {
+            let prev_raw: [u8] = p.entries[prev_idx].key_id
+            if cmp_key_pair(prev_hash, prev_raw, expected_hash, key_raw) >= 0i32 {
+                return false
+            }
+        }
+        prev_hash = expected_hash
+        prev_idx = i
+        has_prev = true
+        i += 1u64
+    }
+    true
+}
+
+@derive(Copy, Eq)
+priv struct SortSlot {
+    /// Original entry index before sorting.
+    pub idx: u64
+    /// Computed `xxh64(key_id, 0)` hash.
+    pub hash: u64
+}
+
+priv fn sort_slot_less(entries: Vec<ComponentEntry>, a: SortSlot, b: SortSlot) -> bool {
+    let c: i32 = cmp_key_pair(a.hash, entries[a.idx].key_id, b.hash, entries[b.idx].key_id)
+    if c != 0i32 {
+        return c < 0i32
+    }
+    a.idx < b.idx
+}
+
+priv fn sift_down_slots(mut slots: Vec<SortSlot>, root_in: u64, count: u64, entries: Vec<ComponentEntry>) {
+    let root: u64 = root_in
+    while root * 2u64 + 1u64 < count {
+        let child: u64 = root * 2u64 + 1u64
+        let swap_idx: u64 = root
+        if sort_slot_less(entries, slots[swap_idx], slots[child]) {
+            swap_idx = child
+        }
+        if child + 1u64 < count && sort_slot_less(entries, slots[swap_idx], slots[child + 1u64]) {
+            swap_idx = child + 1u64
+        }
+        if swap_idx == root {
+            return
+        }
+        let tmp: SortSlot = slots[root]
+        slots[root] = slots[swap_idx]
+        slots[swap_idx] = tmp
+        root = swap_idx
+    }
+}
+
+priv fn build_canonical_slots(entries: Vec<ComponentEntry>) -> Vec<SortSlot> {
+    let n: u64 = entries.len()
+    let slots: Vec<SortSlot> = Vec.with_capacity<SortSlot>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let raw: [u8] = entries[i].key_id
+        if raw.len() > 0u64 {
+            slots.push(SortSlot { idx: i, hash: std.hash.xxh64(raw, 0u64) })
+        }
+        i += 1u64
+    }
+    let m: u64 = slots.len()
+    if m <= 1u64 {
+        return slots
+    }
+    let start: u64 = m / 2u64
+    while start > 0u64 {
+        start -= 1u64
+        sift_down_slots(mut slots, start, m, entries)
+    }
+    let end: u64 = m
+    while end > 1u64 {
+        end -= 1u64
+        let tmp: SortSlot = slots[0u64]
+        slots[0u64] = slots[end]
+        slots[end] = tmp
+        sift_down_slots(mut slots, 0u64, end, entries)
+    }
+    // Deduplicate equal keys keeping the last occurrence (highest `idx`).
+    let dedup: Vec<SortSlot> = Vec.with_capacity<SortSlot>(m)
+    let k: u64 = 0u64
+    while k < m {
+        let cur: SortSlot = slots[k]
+        let is_last: bool = if k + 1u64 < m {
+            let nxt: SortSlot = slots[k + 1u64]
+            !(cur.hash == nxt.hash && std.bytes.eq(entries[cur.idx].key_id, entries[nxt.idx].key_id))
+        } else {
+            true
+        }
+        if is_last {
+            dedup.push(cur)
+        }
+        k += 1u64
+    }
+    dedup
+}
+
+// ---------------------------------------------------------------------------
+// ComponentId and hashing helpers
+// ---------------------------------------------------------------------------
+
+/// Returns the canonical namespaced UTF-8 key string for `id`.
+pub fn component_id_key(id: ComponentId) -> str {
+    match id {
+        .Damage => KEY_DAMAGE,
+        .MaxDamage => KEY_MAX_DAMAGE,
+        .Unbreakable => KEY_UNBREAKABLE,
+        .CustomName => KEY_CUSTOM_NAME,
+        .ItemName => KEY_ITEM_NAME,
+        .Lore => KEY_LORE,
+        .Enchantments => KEY_ENCHANTMENTS,
+        .StoredEnchantments => KEY_STORED_ENCHANTMENTS,
+        .DyedColor => KEY_DYED_COLOR,
+        .Trim => KEY_TRIM,
+        .CustomData => KEY_CUSTOM_DATA,
+        .BlockEntityData => KEY_BLOCK_ENTITY_DATA,
+        .Container => KEY_CONTAINER,
+        .Energy => KEY_ENERGY,
+        .Fluid => KEY_FLUID,
+        .CustomModelData => KEY_CUSTOM_MODEL_DATA,
+        .PotionContents => KEY_POTION_CONTENTS,
+        .AttributeModifiers => KEY_ATTRIBUTE_MODIFIERS,
+        .RawNamed(name) => name.clone(),
+    }
+}
+
+/// Parses a canonical namespaced UTF-8 key string into its matching `ComponentId`.
+pub fn component_id_from_key(key: str) -> ComponentId {
+    if std.bytes.eq(key, KEY_DAMAGE) { return .Damage }
+    if std.bytes.eq(key, KEY_MAX_DAMAGE) { return .MaxDamage }
+    if std.bytes.eq(key, KEY_UNBREAKABLE) { return .Unbreakable }
+    if std.bytes.eq(key, KEY_CUSTOM_NAME) { return .CustomName }
+    if std.bytes.eq(key, KEY_ITEM_NAME) { return .ItemName }
+    if std.bytes.eq(key, KEY_LORE) { return .Lore }
+    if std.bytes.eq(key, KEY_ENCHANTMENTS) { return .Enchantments }
+    if std.bytes.eq(key, KEY_STORED_ENCHANTMENTS) { return .StoredEnchantments }
+    if std.bytes.eq(key, KEY_DYED_COLOR) { return .DyedColor }
+    if std.bytes.eq(key, KEY_TRIM) { return .Trim }
+    if std.bytes.eq(key, KEY_CUSTOM_DATA) { return .CustomData }
+    if std.bytes.eq(key, KEY_BLOCK_ENTITY_DATA) { return .BlockEntityData }
+    if std.bytes.eq(key, KEY_CONTAINER) { return .Container }
+    if std.bytes.eq(key, KEY_ENERGY) { return .Energy }
+    if std.bytes.eq(key, KEY_FLUID) { return .Fluid }
+    if std.bytes.eq(key, KEY_CUSTOM_MODEL_DATA) { return .CustomModelData }
+    if std.bytes.eq(key, KEY_POTION_CONTENTS) { return .PotionContents }
+    if std.bytes.eq(key, KEY_ATTRIBUTE_MODIFIERS) { return .AttributeModifiers }
+    .RawNamed(key.clone())
+}
+
+/// Computes the canonical 64-bit `xxh64` hash (seed `0`) for a component key string.
+pub fn component_key_hash(key_id: str) -> u64 {
+    std.hash.xxh64(key_id, 0u64)
+}
+
+/// Computes the canonical 64-bit `xxh64` hash (seed `0`) for `id`.
+pub fn component_id_hash(id: ComponentId) -> u64 {
+    component_key_hash(component_id_key(id))
+}
+
+/// Computes the 64-bit `xxh64` hash (seed `0`) of canonical encoded patch bytes.
+pub fn patch_bytes_xxh64(canonical: [u8]) -> u64 {
+    std.hash.xxh64(canonical, 0u64)
+}
+
+/// Computes the 256-bit `blake3` digest of canonical encoded patch bytes.
+pub fn patch_bytes_blake3(canonical: [u8]) -> [u8; 32] {
+    std.hash.blake3(canonical)
+}
+
+/// Computes the canonical 64-bit `xxh64` hash of `p`.
+pub fn patch_xxh64(p: ComponentPatch) -> u64 {
+    let raw: Vec<u8> = encode_patch(p)
+    std.hash.xxh64(raw.view_of(), 0u64)
+}
+
+/// Computes the canonical 256-bit `blake3` digest of `p`.
+pub fn patch_blake3(p: ComponentPatch) -> [u8; 32] {
+    let raw: Vec<u8> = encode_patch(p)
+    std.hash.blake3(raw.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// ComponentEntry and ComponentPatch builders
+// ---------------------------------------------------------------------------
+
+/// Creates a present (`removed == false`) `ComponentEntry` with a freshly computed `key_hash`.
+pub fn ComponentEntry.new(key_id: str, payload: [u8]) -> ComponentEntry {
+    ComponentEntry {
+        key_hash: std.hash.xxh64(key_id, 0u64),
+        key_id: key_id.clone(),
+        removed: false,
+        payload: clone_byte_slice(payload),
+    }
+}
+
+/// Creates a removal (`removed == true`, empty payload) `ComponentEntry` for `key_id`.
+pub fn ComponentEntry.removed(key_id: str) -> ComponentEntry {
+    ComponentEntry {
+        key_hash: std.hash.xxh64(key_id, 0u64),
+        key_id: key_id.clone(),
+        removed: true,
+        payload: Vec.new<u8>(),
+    }
+}
+
+/// Returns a deep copy of `e`.
+pub fn ComponentEntry.clone_entry(e: ComponentEntry) -> ComponentEntry {
+    ComponentEntry {
+        key_hash: e.key_hash,
+        key_id: e.key_id.clone(),
+        removed: e.removed,
+        payload: clone_byte_slice(e.payload.view_of()),
+    }
+}
+
+/// Creates an empty `ComponentPatch`.
+pub fn ComponentPatch.new() -> ComponentPatch {
+    ComponentPatch { entries: Vec.new<ComponentEntry>() }
+}
+
+/// Returns the number of entries in `p`.
+pub fn ComponentPatch.len(p: ComponentPatch) -> u64 {
+    p.entries.len()
+}
+
+/// Returns `true` when `p` contains no component entries.
+pub fn ComponentPatch.is_empty(p: ComponentPatch) -> bool {
+    p.entries.len() == 0u64
+}
+
+/// Returns a deep copy of `p`.
+pub fn ComponentPatch.clone_patch(p: ComponentPatch) -> ComponentPatch {
+    let n: u64 = p.entries.len()
+    let out: Vec<ComponentEntry> = Vec.with_capacity<ComponentEntry>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(ComponentEntry.clone_entry(p.entries[i]))
+        i += 1u64
+    }
+    ComponentPatch { entries: move out }
+}
+
+/// Recomputes all `key_hash` values, sorts `p.entries` ascending by `(key_hash, key_id)`,
+/// drops empty keys, clears payloads on `removed` entries, and deduplicates by last-write-wins.
+pub fn canonicalize_patch(mut p: ComponentPatch) {
+    if is_patch_entry_canonical_order(p) {
+        return
+    }
+    let slots: Vec<SortSlot> = build_canonical_slots(p.entries)
+    let m: u64 = slots.len()
+    let next: Vec<ComponentEntry> = Vec.with_capacity<ComponentEntry>(m)
+    let i: u64 = 0u64
+    while i < m {
+        let s: SortSlot = slots[i]
+        let is_rem: bool = p.entries[s.idx].removed
+        let pl: Vec<u8> = if is_rem {
+            Vec.new<u8>()
+        } else {
+            clone_byte_slice(p.entries[s.idx].payload.view_of())
+        }
+        next.push(ComponentEntry {
+            key_hash: s.hash,
+            key_id: p.entries[s.idx].key_id.clone(),
+            removed: is_rem,
+            payload: move pl,
+        })
+        i += 1u64
+    }
+    p.entries = move next
+}
+
+priv fn upsert_entry(mut p: ComponentPatch, key_id: str, removed: bool, payload: [u8]) {
+    let key_raw: [u8] = key_id
+    if key_raw.len() == 0u64 {
+        return
+    }
+    if !is_patch_entry_canonical_order(p) {
+        canonicalize_patch(mut p)
+    }
+    let kh: u64 = std.hash.xxh64(key_raw, 0u64)
+    let n: u64 = p.entries.len()
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let c: i32 = cmp_key_pair(p.entries[mid].key_hash, p.entries[mid].key_id, kh, key_raw)
+        if c < 0i32 {
+            lo = mid + 1u64
+        } else if c > 0i32 {
+            hi = mid
+        } else {
+            p.entries[mid].removed = removed
+            p.entries[mid].payload = if removed { Vec.new<u8>() } else { clone_byte_slice(payload) }
+            return
+        }
+    }
+    let entry: ComponentEntry = ComponentEntry {
+        key_hash: kh,
+        key_id: key_id.clone(),
+        removed: removed,
+        payload: if removed { Vec.new<u8>() } else { clone_byte_slice(payload) },
+    }
+    p.entries.push(move entry)
+    let pos: u64 = n
+    while pos > lo {
+        p.entries.swap(pos, pos - 1u64)
+        pos -= 1u64
+    }
+}
+
+/// Inserts or replaces the present component entry for `key_id`, keeping `p` canonical.
+pub fn ComponentPatch.set_key(mut p: ComponentPatch, key_id: str, payload: [u8]) {
+    upsert_entry(mut p, key_id, false, payload)
+}
+
+/// Inserts or replaces the present component entry for `id`, keeping `p` canonical.
+pub fn ComponentPatch.set(mut p: ComponentPatch, id: ComponentId, payload: [u8]) {
+    upsert_entry(mut p, component_id_key(id), false, payload)
+}
+
+/// Inserts or replaces a `!removed` tombstone for `key_id`, keeping `p` canonical.
+pub fn ComponentPatch.remove_key(mut p: ComponentPatch, key_id: str) {
+    let empty: [u8] = []
+    upsert_entry(mut p, key_id, true, empty)
+}
+
+/// Inserts or replaces a `!removed` tombstone for `id`, keeping `p` canonical.
+pub fn ComponentPatch.remove(mut p: ComponentPatch, id: ComponentId) {
+    let empty: [u8] = []
+    upsert_entry(mut p, component_id_key(id), true, empty)
+}
+
+/// Deletes any entry matching `key_id` from `p` (without leaving a removal tombstone).
+///
+/// Returns `true` when at least one matching entry was removed.
+pub fn ComponentPatch.clear_key(mut p: ComponentPatch, key_id: str) -> bool {
+    let key_raw: [u8] = key_id
+    let n: u64 = p.entries.len()
+    let found: bool = false
+    let next: Vec<ComponentEntry> = Vec.with_capacity<ComponentEntry>(n)
+    let i: u64 = 0u64
+    while i < n {
+        if std.bytes.eq(p.entries[i].key_id, key_raw) {
+            found = true
+        } else {
+            next.push(ComponentEntry.clone_entry(p.entries[i]))
+        }
+        i += 1u64
+    }
+    if found {
+        p.entries = move next
+    }
+    found
+}
+
+/// Returns the index of the effective (last) entry matching `key_id`, or `.None` if absent.
+pub fn ComponentPatch.find_key(p: ComponentPatch, key_id: str) -> Option<u64> {
+    let key_raw: [u8] = key_id
+    let i: u64 = p.entries.len()
+    while i > 0u64 {
+        i -= 1u64
+        if std.bytes.eq(p.entries[i].key_id, key_raw) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Returns a borrowed slice of the payload for `key_id` when present and not removed.
+pub fn ComponentPatch.get_payload(p: ComponentPatch, key_id: str) -> Option<[u8]> from { p } {
+    match ComponentPatch.find_key(p, key_id) {
+        .Some(idx) => {
+            if p.entries[idx].removed {
+                .None
+            } else {
+                .Some(p.entries[idx].payload.view_of())
+            }
+        },
+        .None => .None,
+    }
+}
+
+/// Returns `true` when `key_id` is explicitly marked as removed (`!minecraft:...`) in `p`.
+pub fn ComponentPatch.is_removed(p: ComponentPatch, key_id: str) -> bool {
+    match ComponentPatch.find_key(p, key_id) {
+        .Some(idx) => p.entries[idx].removed,
+        .None => false,
+    }
+}
+
+/// Returns `true` when `p` contains an entry (present or removed) for `key_id`.
+pub fn ComponentPatch.has_key(p: ComponentPatch, key_id: str) -> bool {
+    ComponentPatch.find_key(p, key_id).is_some()
+}
+
+// ---------------------------------------------------------------------------
+// Binary codec ("MCP1", version 1, little-endian via `wire`)
+// ---------------------------------------------------------------------------
+
+/// Returns the canonical 12-byte `"MCP1"` encoding of an empty `ComponentPatch`.
+pub fn empty_patch_bytes() -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled<u8>(PATCH_HEADER_BYTES, 0u8)
+    write_empty_header(mut out.view_of_mut())
+    out
+}
+
+/// Returns `true` when `raw` is the exact canonical 12-byte encoding of an empty patch.
+pub fn is_empty_canonical_patch(raw: [u8]) -> bool {
+    if raw.len() != PATCH_HEADER_BYTES {
+        return false
+    }
+    wire.get_u32_le(raw, 0u64) == PATCH_MAGIC
+        && wire.get_u16_le(raw, 4u64) == PATCH_VERSION
+        && wire.get_u16_le(raw, 6u64) == 0u16
+        && wire.get_u32_le(raw, 8u64) == 0u32
+}
+
+/// Validates that `raw` is a strictly canonical, bounded, well-formed `"MCP1"` patch
+/// without allocating heap memory.
+pub fn is_valid_canonical_patch(raw: [u8]) -> bool {
+    let total: u64 = raw.len()
+    if total < PATCH_HEADER_BYTES || total > MAX_PATCH_BYTES {
+        return false
+    }
+    if wire.get_u32_le(raw, 0u64) != PATCH_MAGIC {
+        return false
+    }
+    if wire.get_u16_le(raw, 4u64) != PATCH_VERSION {
+        return false
+    }
+    if wire.get_u16_le(raw, 6u64) != 0u16 {
+        return false
+    }
+    let count: u32 = wire.get_u32_le(raw, 8u64)
+    if count > MAX_PATCH_ENTRIES {
+        return false
+    }
+    let body_bytes: u64 = total - PATCH_HEADER_BYTES
+    let min_entry_bytes: u64 = PATCH_ENTRY_HEADER_BYTES + 1u64
+    if count.to_u64() > body_bytes / min_entry_bytes {
+        return false
+    }
+
+    let pos: u64 = PATCH_HEADER_BYTES
+    let has_prev: bool = false
+    let prev_hash: u64 = 0u64
+    let prev_key_off: u64 = 0u64
+    let prev_key_len: u64 = 0u64
+    let i: u32 = 0u32
+    while i < count {
+        if total - pos < PATCH_ENTRY_HEADER_BYTES {
+            return false
+        }
+        let kh: u64 = wire.get_u64_le(raw, pos)
+        let klen: u64 = wire.get_u16_le(raw, pos + 8u64).to_u64()
+        let eflags: u8 = raw[pos + 10u64]
+        let resv: u8 = raw[pos + 11u64]
+        let plen: u64 = wire.get_u32_le(raw, pos + 12u64).to_u64()
+        pos += PATCH_ENTRY_HEADER_BYTES
+
+        if klen == 0u64 || klen > MAX_KEY_BYTES {
+            return false
+        }
+        if (eflags & ENTRY_FLAG_RESERVED_MASK) != 0u8 || resv != 0u8 {
+            return false
+        }
+        let is_rem: bool = (eflags & ENTRY_FLAG_REMOVED) != 0u8
+        if is_rem && plen != 0u64 {
+            return false
+        }
+        if plen > MAX_PAYLOAD_BYTES {
+            return false
+        }
+        if total - pos < klen {
+            return false
+        }
+        let key_off: u64 = pos
+        let key_slice: [u8] = raw[key_off..key_off + klen]
+        if !std.bytes.is_valid_utf8(key_slice) {
+            return false
+        }
+        if std.hash.xxh64(key_slice, 0u64) != kh {
+            return false
+        }
+        if has_prev {
+            let prev_slice: [u8] = raw[prev_key_off..prev_key_off + prev_key_len]
+            if cmp_key_pair(prev_hash, prev_slice, kh, key_slice) >= 0i32 {
+                return false
+            }
+        }
+        pos += klen
+        if total - pos < plen {
+            return false
+        }
+        pos += plen
+
+        prev_hash = kh
+        prev_key_off = key_off
+        prev_key_len = klen
+        has_prev = true
+        i += 1u32
+    }
+
+    pos == total
+}
+
+/// Encodes `p` into canonical `"MCP1"` bytes, returning `.None` if `p` exceeds entry,
+/// key, payload, or total patch size limits.
+pub fn encode_patch_checked(p: ComponentPatch) -> Option<Vec<u8>> {
+    let slots: Vec<SortSlot> = build_canonical_slots(p.entries)
+    let count: u64 = slots.len()
+    if count > MAX_PATCH_ENTRIES.to_u64() {
+        return .None
+    }
+    let total: u64 = PATCH_HEADER_BYTES
+    let i: u64 = 0u64
+    while i < count {
+        let s: SortSlot = slots[i]
+        let klen: u64 = p.entries[s.idx].key_id.len()
+        if klen == 0u64 || klen > MAX_KEY_BYTES {
+            return .None
+        }
+        let plen: u64 = if p.entries[s.idx].removed { 0u64 } else { p.entries[s.idx].payload.len() }
+        if plen > MAX_PAYLOAD_BYTES {
+            return .None
+        }
+        let need: u64 = PATCH_ENTRY_HEADER_BYTES + klen + plen
+        if MAX_PATCH_BYTES - total < need {
+            return .None
+        }
+        total += need
+        i += 1u64
+    }
+
+    let out: Vec<u8> = Vec.filled<u8>(total, 0u8)
+    wire.put_u32_le(mut out.view_of_mut(), 0u64, PATCH_MAGIC)
+    wire.put_u16_le(mut out.view_of_mut(), 4u64, PATCH_VERSION)
+    wire.put_u16_le(mut out.view_of_mut(), 6u64, 0u16)
+    wire.put_u32_le(mut out.view_of_mut(), 8u64, count.to_u32())
+
+    let pos: u64 = PATCH_HEADER_BYTES
+    let j: u64 = 0u64
+    while j < count {
+        let s: SortSlot = slots[j]
+        let key_raw: [u8] = p.entries[s.idx].key_id
+        let klen: u64 = key_raw.len()
+        let is_rem: bool = p.entries[s.idx].removed
+        let plen: u64 = if is_rem { 0u64 } else { p.entries[s.idx].payload.len() }
+        let eflags: u8 = if is_rem { ENTRY_FLAG_REMOVED } else { 0u8 }
+
+        wire.put_u64_le(mut out.view_of_mut(), pos, s.hash)
+        wire.put_u16_le(mut out.view_of_mut(), pos + 8u64, klen.to_u16())
+        out[pos + 10u64] = eflags
+        out[pos + 11u64] = 0u8
+        wire.put_u32_le(mut out.view_of_mut(), pos + 12u64, plen.to_u32())
+        pos += PATCH_ENTRY_HEADER_BYTES
+
+        copy_slice_into(mut out.view_of_mut(), pos, key_raw)
+        pos += klen
+        if plen > 0u64 {
+            copy_slice_into(mut out.view_of_mut(), pos, p.entries[s.idx].payload.view_of())
+            pos += plen
+        }
+        j += 1u64
+    }
+
+    .Some(move out)
+}
+
+/// Encodes `p` into canonical `"MCP1"` bytes.
+///
+/// Always canonicalizes ordering, recomputes `key_hash`, drops empty keys, clears payloads
+/// on `removed` entries, and resolves duplicate keys by last-write-wins. Returns an empty
+/// `Vec<u8>` (which `decode_patch` rejects) if `p` exceeds `MAX_PATCH_ENTRIES`,
+/// `MAX_KEY_BYTES`, `MAX_PAYLOAD_BYTES`, or `MAX_PATCH_BYTES`.
+pub fn encode_patch(p: ComponentPatch) -> Vec<u8> {
+    match encode_patch_checked(p) {
+        .Some(v) => v,
+        .None => Vec.new<u8>(),
+    }
+}
+
+/// Decodes a strictly canonical `"MCP1"` binary patch, returning `.None` on truncation,
+/// bad magic/version/flags, mismatched `key_hash`, invalid UTF-8, unsorted or duplicate keys,
+/// non-empty payload on a removed entry, trailing bytes, or allocation-bomb bounds overflow.
+pub fn decode_patch(raw: [u8]) -> Option<ComponentPatch> {
+    if !is_valid_canonical_patch(raw) {
+        return .None
+    }
+    let count: u32 = wire.get_u32_le(raw, 8u64)
+    let entries: Vec<ComponentEntry> = Vec.with_capacity<ComponentEntry>(count.to_u64())
+    let pos: u64 = PATCH_HEADER_BYTES
+    let i: u32 = 0u32
+    while i < count {
+        let kh: u64 = wire.get_u64_le(raw, pos)
+        let klen: u64 = wire.get_u16_le(raw, pos + 8u64).to_u64()
+        let eflags: u8 = raw[pos + 10u64]
+        let plen: u64 = wire.get_u32_le(raw, pos + 12u64).to_u64()
+        pos += PATCH_ENTRY_HEADER_BYTES
+
+        let .Some(key_str) = bytes_to_str_opt(raw[pos..pos + klen]) else {
+            return .None
+        }
+        pos += klen
+        let pl: Vec<u8> = if plen > 0u64 {
+            clone_byte_slice(raw[pos..pos + plen])
+        } else {
+            Vec.new<u8>()
+        }
+        pos += plen
+
+        entries.push(ComponentEntry {
+            key_hash: kh,
+            key_id: move key_str,
+            removed: (eflags & ENTRY_FLAG_REMOVED) != 0u8,
+            payload: move pl,
+        })
+        i += 1u32
+    }
+    .Some(ComponentPatch { entries: move entries })
+}
+
+// ---------------------------------------------------------------------------
+// Stackability / canonical equality
+// ---------------------------------------------------------------------------
+
+priv fn entry_matches(a: ComponentEntry, b: ComponentEntry, hash_a: u64, hash_b: u64) -> bool {
+    if hash_a != hash_b || a.removed != b.removed {
+        return false
+    }
+    if !std.bytes.eq(a.key_id, b.key_id) {
+        return false
+    }
+    if a.removed {
+        return true
+    }
+    std.bytes.eq(a.payload.view_of(), b.payload.view_of())
+}
+
+/// Returns `true` when `a` and `b` represent the exact same canonical component patch.
+///
+/// Order-independent and safe on non-canonical inputs; performs zero heap allocations
+/// when both patches are already in canonical order.
+pub fn patches_equal(a: ComponentPatch, b: ComponentPatch) -> bool {
+    if is_patch_entry_canonical_order(a) && is_patch_entry_canonical_order(b) {
+        let n: u64 = a.entries.len()
+        if n != b.entries.len() {
+            return false
+        }
+        let i: u64 = 0u64
+        while i < n {
+            if !entry_matches(a.entries[i], b.entries[i], a.entries[i].key_hash, b.entries[i].key_hash) {
+                return false
+            }
+            i += 1u64
+        }
+        return true
+    }
+    let sa: Vec<SortSlot> = build_canonical_slots(a.entries)
+    let sb: Vec<SortSlot> = build_canonical_slots(b.entries)
+    let n: u64 = sa.len()
+    if n != sb.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if !entry_matches(a.entries[sa[i].idx], b.entries[sb[i].idx], sa[i].hash, sb[i].hash) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Typed component payload helpers
+// ---------------------------------------------------------------------------
+
+/// Encodes a signed 32-bit integer payload (`damage`, `dyed_color`) as 4 little-endian bytes.
+pub fn encode_i32_payload(v: i32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled<u8>(4u64, 0u8)
+    wire.put_i32_le(mut out.view_of_mut(), 0u64, v)
+    out
+}
+
+/// Decodes a 4-byte little-endian signed 32-bit integer payload.
+pub fn decode_i32_payload(raw: [u8]) -> Option<i32> {
+    if raw.len() != 4u64 {
+        return .None
+    }
+    .Some(wire.get_i32_le(raw, 0u64))
+}
+
+/// Encodes a boolean payload (`unbreakable`) as a single byte (`0` or `1`).
+pub fn encode_bool_payload(v: bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled<u8>(1u64, if v { 1u8 } else { 0u8 })
+    out
+}
+
+/// Decodes a boolean payload (`[]` or non-zero 1-byte = `true`, `[0]` = `false`).
+pub fn decode_bool_payload(raw: [u8]) -> Option<bool> {
+    if raw.len() == 0u64 {
+        return .Some(true)
+    }
+    if raw.len() == 1u64 {
+        return .Some(raw[0u64] != 0u8)
+    }
+    .None
+}
+
+/// Encodes a typed `marrow:energy` payload preserving the original NBT numeric tag ID.
+pub fn encode_energy_typed(tag: u8, raw_bits: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled<u8>(ENERGY_TYPED_BYTES, 0u8)
+    out[0u64] = tag
+    wire.put_u64_le(mut out.view_of_mut(), 1u64, raw_bits)
+    out
+}
+
+/// Encodes a signed 64-bit `marrow:energy` payload using `nbt.TAG_LONG`.
+pub fn encode_energy_i64(amount: i64) -> Vec<u8> {
+    encode_energy_typed(nbt.TAG_LONG, amount.to_u64())
+}
+
+/// Encodes a signed 32-bit `marrow:energy` payload using `nbt.TAG_INT`.
+pub fn encode_energy_i32(amount: i32) -> Vec<u8> {
+    encode_energy_typed(nbt.TAG_INT, amount.to_i64().to_u64())
+}
+
+/// Decodes an integer `marrow:energy` payload into `i64`.
+///
+/// Accepts the canonical 9-byte tagged form (for `TAG_BYTE`, `TAG_SHORT`, `TAG_INT`,
+/// or `TAG_LONG`), as well as raw 4-byte `i32` or 8-byte `i64` little-endian payloads.
+pub fn decode_energy_i64(raw: [u8]) -> Option<i64> {
+    if raw.len() == ENERGY_TYPED_BYTES {
+        let tag: u8 = raw[0u64]
+        let bits: u64 = wire.get_u64_le(raw, 1u64)
+        if tag == nbt.TAG_BYTE || tag == nbt.TAG_SHORT || tag == nbt.TAG_INT || tag == nbt.TAG_LONG {
+            return .Some(bits.to_i64())
+        }
+        return .None
+    }
+    if raw.len() == 8u64 {
+        return .Some(wire.get_i64_le(raw, 0u64))
+    }
+    if raw.len() == 4u64 {
+        return .Some(wire.get_i32_le(raw, 0u64).to_i64())
+    }
+    .None
+}
+
+/// Encodes a list of UTF-8 lore lines into a canonical `minecraft:lore` payload.
+///
+/// Returns an empty `Vec<u8>` if `lines` exceeds `MAX_LORE_LINES` or `MAX_PAYLOAD_BYTES`.
+pub fn encode_lore_payload(lines: [str]) -> Vec<u8> {
+    if lines.len() > MAX_LORE_LINES.to_u64() {
+        return Vec.new<u8>()
+    }
+    let total: u64 = 4u64
+    let k: u64 = 0u64
+    while k < lines.len() {
+        let slen: u64 = lines[k].len()
+        if slen > MAX_PAYLOAD_BYTES || MAX_PAYLOAD_BYTES - total < 4u64 + slen {
+            return Vec.new<u8>()
+        }
+        total += 4u64 + slen
+        k += 1u64
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total)
+    push_u32_le_bytes(mut out, lines.len().to_u32())
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let raw: [u8] = lines[i]
+        push_u32_le_bytes(mut out, raw.len().to_u32())
+        if raw.len() > 0u64 {
+            out.push_bytes(raw)
+        }
+        i += 1u64
+    }
+    out.into_vec()
+}
+
+/// Decodes a canonical `minecraft:lore` payload into owned UTF-8 lines.
+pub fn decode_lore_payload(raw: [u8]) -> Option<Vec<str>> {
+    if raw.len() < 4u64 || raw.len() > MAX_PAYLOAD_BYTES {
+        return .None
+    }
+    let count: u32 = wire.get_u32_le(raw, 0u64)
+    if count > MAX_LORE_LINES {
+        return .None
+    }
+    if count.to_u64() > (raw.len() - 4u64) / 4u64 {
+        return .None
+    }
+    let lines: Vec<str> = Vec.with_capacity<str>(count.to_u64())
+    let pos: u64 = 4u64
+    let i: u32 = 0u32
+    while i < count {
+        if raw.len() - pos < 4u64 {
+            return .None
+        }
+        let slen: u64 = wire.get_u32_le(raw, pos).to_u64()
+        pos += 4u64
+        if raw.len() - pos < slen {
+            return .None
+        }
+        let .Some(s) = bytes_to_str_opt(raw[pos..pos + slen]) else {
+            return .None
+        }
+        pos += slen
+        lines.push(move s)
+        i += 1u32
+    }
+    if pos != raw.len() {
+        return .None
+    }
+    .Some(move lines)
+}
+
+priv fn cmp_enchant_entries(a: EnchantmentEntry, b: EnchantmentEntry) -> i32 {
+    match a.id {
+        .Numeric(na) => match b.id {
+            .Numeric(nb) => {
+                if na < nb { return -1i32 }
+                if na > nb { return 1i32 }
+                if a.level < b.level { -1i32 } else if a.level > b.level { 1i32 } else { 0i32 }
+            },
+            .Named(_) => -1i32,
+        },
+        .Named(sa) => match b.id {
+            .Numeric(_) => 1i32,
+            .Named(sb) => {
+                let c: i32 = cmp_bytes(sa, sb)
+                if c != 0i32 { return c }
+                if a.level < b.level { -1i32 } else if a.level > b.level { 1i32 } else { 0i32 }
+            },
+        },
+    }
+}
+
+priv fn sift_down_ench(mut idxs: Vec<u64>, root_in: u64, count: u64, items: [EnchantmentEntry]) {
+    let root: u64 = root_in
+    while root * 2u64 + 1u64 < count {
+        let child: u64 = root * 2u64 + 1u64
+        let swap_idx: u64 = root
+        if cmp_enchant_entries(items[idxs[swap_idx]], items[idxs[child]]) < 0i32 {
+            swap_idx = child
+        }
+        if child + 1u64 < count && cmp_enchant_entries(items[idxs[swap_idx]], items[idxs[child + 1u64]]) < 0i32 {
+            swap_idx = child + 1u64
+        }
+        if swap_idx == root {
+            return
+        }
+        let tmp: u64 = idxs[root]
+        idxs[root] = idxs[swap_idx]
+        idxs[swap_idx] = tmp
+        root = swap_idx
+    }
+}
+
+/// Encodes enchantment entries into a canonical sorted `minecraft:enchantments` payload.
+///
+/// Entries are sorted deterministically so insertion order never changes the output bytes.
+/// Returns an empty `Vec<u8>` if `items` exceeds `MAX_ENCHANTMENTS`, contains an empty or
+/// oversized named enchantment ID, or exceeds `MAX_PAYLOAD_BYTES`.
+pub fn encode_enchantments_payload(items: [EnchantmentEntry]) -> Vec<u8> {
+    let n: u64 = items.len()
+    if n > MAX_ENCHANTMENTS.to_u64() {
+        return Vec.new<u8>()
+    }
+    let total: u64 = 4u64
+    let v: u64 = 0u64
+    while v < n {
+        let need: u64 = match items[v].id {
+            .Numeric(_) => 9u64,
+            .Named(sid) => {
+                if sid.len() == 0u64 || sid.len() > MAX_KEY_BYTES {
+                    return Vec.new<u8>()
+                }
+                7u64 + sid.len()
+            },
+        }
+        if MAX_PAYLOAD_BYTES - total < need {
+            return Vec.new<u8>()
+        }
+        total += need
+        v += 1u64
+    }
+    let idxs: Vec<u64> = Vec.with_capacity<u64>(n)
+    let i: u64 = 0u64
+    while i < n {
+        idxs.push(i)
+        i += 1u64
+    }
+    if n > 1u64 {
+        let start: u64 = n / 2u64
+        while start > 0u64 {
+            start -= 1u64
+            sift_down_ench(mut idxs, start, n, items)
+        }
+        let end: u64 = n
+        while end > 1u64 {
+            end -= 1u64
+            let tmp: u64 = idxs[0u64]
+            idxs[0u64] = idxs[end]
+            idxs[end] = tmp
+            sift_down_ench(mut idxs, 0u64, end, items)
+        }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_u32_le_bytes(mut out, n.to_u32())
+    let j: u64 = 0u64
+    while j < n {
+        let k: u64 = idxs[j]
+        match items[k].id {
+            .Numeric(nid) => {
+                out.push_byte(ENCH_KIND_NUMERIC)
+                push_i32_le_bytes(mut out, items[k].level)
+                push_i32_le_bytes(mut out, nid)
+            },
+            .Named(sid) => {
+                let sraw: [u8] = sid
+                out.push_byte(ENCH_KIND_NAMED)
+                push_i32_le_bytes(mut out, items[k].level)
+                push_u16_le_bytes(mut out, sraw.len().to_u16())
+                if sraw.len() > 0u64 {
+                    out.push_bytes(sraw)
+                }
+            },
+        }
+        j += 1u64
+    }
+    out.into_vec()
+}
+
+/// Decodes a canonical `minecraft:enchantments` or `minecraft:stored_enchantments` payload.
+pub fn decode_enchantments_payload(raw: [u8]) -> Option<Vec<EnchantmentEntry>> {
+    if raw.len() < 4u64 || raw.len() > MAX_PAYLOAD_BYTES {
+        return .None
+    }
+    let count: u32 = wire.get_u32_le(raw, 0u64)
+    if count > MAX_ENCHANTMENTS {
+        return .None
+    }
+    if count.to_u64() > (raw.len() - 4u64) / 8u64 {
+        return .None
+    }
+    let out: Vec<EnchantmentEntry> = Vec.with_capacity<EnchantmentEntry>(count.to_u64())
+    let pos: u64 = 4u64
+    let i: u32 = 0u32
+    while i < count {
+        if raw.len() - pos < 5u64 {
+            return .None
+        }
+        let kind: u8 = raw[pos]
+        let lvl: i32 = wire.get_i32_le(raw, pos + 1u64)
+        pos += 5u64
+        if kind == ENCH_KIND_NUMERIC {
+            if raw.len() - pos < 4u64 {
+                return .None
+            }
+            let nid: i32 = wire.get_i32_le(raw, pos)
+            pos += 4u64
+            out.push(EnchantmentEntry { id: .Numeric(nid), level: lvl })
+        } else if kind == ENCH_KIND_NAMED {
+            if raw.len() - pos < 2u64 {
+                return .None
+            }
+            let slen: u64 = wire.get_u16_le(raw, pos).to_u64()
+            pos += 2u64
+            if slen == 0u64 || slen > MAX_KEY_BYTES || raw.len() - pos < slen {
+                return .None
+            }
+            let .Some(sid) = bytes_to_str_opt(raw[pos..pos + slen]) else {
+                return .None
+            }
+            pos += slen
+            out.push(EnchantmentEntry { id: .Named(move sid), level: lvl })
+        } else {
+            return .None
+        }
+        i += 1u32
+    }
+    if pos != raw.len() {
+        return .None
+    }
+    .Some(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Iterative sorted-key NBT subtree copy helpers
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv struct NbtCopyChild {
+    /// Byte offset of child name in source string pool.
+    pub name_off: u64
+    /// Byte length of child name in source string pool.
+    pub name_len: u32
+    /// Source node handle.
+    pub src_node: u32
+}
+
+@derive(Copy, Eq)
+priv struct NbtCopyFrame {
+    /// Destination container node handle.
+    pub dst_container: u32
+    /// `true` when copying a `TAG_LIST`, `false` for `TAG_COMPOUND`.
+    pub is_list: bool
+    /// Start index in the flat child worklist.
+    pub start: u64
+    /// Next unvisited index in the flat child worklist.
+    pub next: u64
+    /// Exclusive end index in the flat child worklist.
+    pub end: u64
+    /// Current nesting depth.
+    pub depth: u32
+}
+
+priv fn cmp_nbt_child(pool: [u8], a: NbtCopyChild, b: NbtCopyChild) -> i32 {
+    let alen: u64 = a.name_len.to_u64()
+    let blen: u64 = b.name_len.to_u64()
+    if a.name_off > pool.len() || alen > pool.len() - a.name_off {
+        return -1i32
+    }
+    if b.name_off > pool.len() || blen > pool.len() - b.name_off {
+        return 1i32
+    }
+    cmp_bytes(pool[a.name_off..a.name_off + alen], pool[b.name_off..b.name_off + blen])
+}
+
+priv fn sift_down_nbt_child(mut work: Vec<NbtCopyChild>, base: u64, root_in: u64, count: u64, pool: [u8]) {
+    let root: u64 = root_in
+    while root * 2u64 + 1u64 < count {
+        let child: u64 = root * 2u64 + 1u64
+        let swap_idx: u64 = root
+        if cmp_nbt_child(pool, work[base + swap_idx], work[base + child]) < 0i32 {
+            swap_idx = child
+        }
+        if child + 1u64 < count && cmp_nbt_child(pool, work[base + swap_idx], work[base + child + 1u64]) < 0i32 {
+            swap_idx = child + 1u64
+        }
+        if swap_idx == root {
+            return
+        }
+        let tmp: NbtCopyChild = work[base + root]
+        work[base + root] = work[base + swap_idx]
+        work[base + swap_idx] = tmp
+        root = swap_idx
+    }
+}
+
+priv fn sort_nbt_children(mut work: Vec<NbtCopyChild>, start: u64, end: u64, pool: [u8]) {
+    if end <= start || end - start <= 1u64 {
+        return
+    }
+    let n: u64 = end - start
+    let root_start: u64 = n / 2u64
+    while root_start > 0u64 {
+        root_start -= 1u64
+        sift_down_nbt_child(mut work, start, root_start, n, pool)
+    }
+    let heap_end: u64 = n
+    while heap_end > 1u64 {
+        heap_end -= 1u64
+        let tmp: NbtCopyChild = work[start]
+        work[start] = work[start + heap_end]
+        work[start + heap_end] = tmp
+        sift_down_nbt_child(mut work, start, 0u64, heap_end, pool)
+    }
+}
+
+priv fn gather_children(src: nbt.NbtDoc, container: u32, sort_by_name: bool, mut work: Vec<NbtCopyChild>) -> (u64, u64) {
+    let start: u64 = work.len()
+    let ci_u64: u64 = container.to_u64()
+    if ci_u64 >= src.nodes.len() {
+        return (start, start)
+    }
+    let cur: u32 = src.nodes[ci_u64].first_child
+    let max_steps: u64 = src.children.len()
+    let steps: u64 = 0u64
+    while cur != nbt.NO_NODE && steps < max_steps {
+        let link: u64 = cur.to_u64()
+        if link >= max_steps {
+            break
+        }
+        let ch: nbt.NbtChild = src.children[link]
+        work.push(NbtCopyChild {
+            name_off: ch.name_off,
+            name_len: ch.name_len,
+            src_node: ch.node,
+        })
+        cur = ch.next
+        steps += 1u64
+    }
+    let end: u64 = work.len()
+    if sort_by_name {
+        sort_nbt_children(mut work, start, end, src.strings.view_of())
+    }
+    (start, end)
+}
+
+priv fn pop_copy_frame(mut stack: Vec<NbtCopyFrame>) -> bool {
+    try {
+        let _: NbtCopyFrame = stack.pop()?
+        true
+    } catch {
+        std.NotFound { .. } => false,
+    }
+}
+
+priv fn pop_work_to(mut work: Vec<NbtCopyChild>, keep: u64) {
+    while work.len() > keep {
+        let _: NbtCopyChild = try {
+            work.pop()?
+        } catch {
+            std.NotFound { .. } => return,
+        }
+    }
+}
+
+priv fn decode_nbt_name(src: nbt.NbtDoc, off: u64, len: u64) -> Option<str> {
+    let pool: [u8] = src.strings.view_of()
+    if off > pool.len() || len > pool.len() - off {
+        return .None
+    }
+    bytes_to_str_opt(pool[off..off + len])
+}
+
+priv fn copy_nbt_scalar_or_shell(src: nbt.NbtDoc, nid: u32, mut dst: nbt.NbtDoc) -> Option<u32> {
+    let ni: u64 = nid.to_u64()
+    if ni >= src.nodes.len() {
+        return .None
+    }
+    let nd: nbt.NbtNode = src.nodes[ni]
+    if nd.tag == nbt.TAG_BYTE {
+        return .Some(nbt.NbtDoc.new_byte(mut dst, nd.data.to_i8()))
+    }
+    if nd.tag == nbt.TAG_SHORT {
+        return .Some(nbt.NbtDoc.new_short(mut dst, nd.data.to_i16()))
+    }
+    if nd.tag == nbt.TAG_INT {
+        return .Some(nbt.NbtDoc.new_int(mut dst, nd.data.to_i32()))
+    }
+    if nd.tag == nbt.TAG_LONG {
+        return .Some(nbt.NbtDoc.new_long(mut dst, nd.data.to_i64()))
+    }
+    if nd.tag == nbt.TAG_FLOAT {
+        return .Some(nbt.NbtDoc.new_float(mut dst, std.f32.from_bits(nd.data.to_u32())))
+    }
+    if nd.tag == nbt.TAG_DOUBLE {
+        return .Some(nbt.NbtDoc.new_double(mut dst, std.f64.from_bits(nd.data)))
+    }
+    if nd.tag == nbt.TAG_STRING {
+        let .Some(s) = nbt.NbtDoc.as_str(src, nid) else {
+            return .None
+        }
+        return .Some(nbt.NbtDoc.new_string(mut dst, s))
+    }
+    if nd.tag == nbt.TAG_BYTE_ARRAY {
+        let .Some(bs) = nbt.NbtDoc.as_bytes(src, nid) else {
+            return .None
+        }
+        return .Some(nbt.NbtDoc.new_byte_array(mut dst, bs))
+    }
+    if nd.tag == nbt.TAG_INT_ARRAY {
+        let .Some(is) = nbt.NbtDoc.as_ints(src, nid) else {
+            return .None
+        }
+        return .Some(nbt.NbtDoc.new_int_array(mut dst, is))
+    }
+    if nd.tag == nbt.TAG_LONG_ARRAY {
+        let .Some(ls) = nbt.NbtDoc.as_longs(src, nid) else {
+            return .None
+        }
+        return .Some(nbt.NbtDoc.new_long_array(mut dst, ls))
+    }
+    if nd.tag == nbt.TAG_LIST {
+        return .Some(nbt.NbtDoc.new_list(mut dst, nd.elem_tag))
+    }
+    if nd.tag == nbt.TAG_COMPOUND {
+        return .Some(nbt.NbtDoc.new_compound(mut dst))
+    }
+    .None
+}
+
+priv fn drain_nbt_copy_stack(
+    src: nbt.NbtDoc,
+    mut dst: nbt.NbtDoc,
+    mut stack: Vec<NbtCopyFrame>,
+    mut work: Vec<NbtCopyChild>,
+    mut copied: u32,
+) -> bool {
+    while stack.len() > 0u64 {
+        let top: u64 = stack.len() - 1u64
+        if stack[top].next >= stack[top].end {
+            let keep: u64 = stack[top].start
+            if !pop_copy_frame(mut stack) {
+                break
+            }
+            pop_work_to(mut work, keep)
+            continue
+        }
+        let item: NbtCopyChild = work[stack[top].next]
+        stack[top].next += 1u64
+        let dst_container: u32 = stack[top].dst_container
+        let is_list: bool = stack[top].is_list
+        let cur_depth: u32 = stack[top].depth
+
+        if copied >= LEGACY_NBT_MAX_NODES {
+            return false
+        }
+        copied += 1u32
+
+        let .Some(new_id) = copy_nbt_scalar_or_shell(src, item.src_node, mut dst) else {
+            return false
+        }
+        if is_list {
+            if !nbt.NbtDoc.list_push(mut dst, dst_container, new_id) {
+                return false
+            }
+        } else {
+            let .Some(name) = decode_nbt_name(src, item.name_off, item.name_len.to_u64()) else {
+                return false
+            }
+            if !nbt.NbtDoc.put_child(mut dst, dst_container, name, new_id) {
+                return false
+            }
+        }
+
+        let tag: u8 = nbt.NbtDoc.tag_of(src, item.src_node)
+        if tag == nbt.TAG_COMPOUND || tag == nbt.TAG_LIST {
+            if cur_depth >= LEGACY_NBT_MAX_DEPTH {
+                return false
+            }
+            let span: (u64, u64) = gather_children(src, item.src_node, tag == nbt.TAG_COMPOUND, mut work)
+            if span.1 > span.0 {
+                stack.push(NbtCopyFrame {
+                    dst_container: new_id,
+                    is_list: tag == nbt.TAG_LIST,
+                    start: span.0,
+                    next: span.0,
+                    end: span.1,
+                    depth: cur_depth + 1u32,
+                })
+            }
+        }
+    }
+    true
+}
+
+priv fn copy_nbt_field_into(
+    src: nbt.NbtDoc,
+    src_node: u32,
+    mut dst: nbt.NbtDoc,
+    dst_compound: u32,
+    name: str,
+) -> bool {
+    let .Some(new_id) = copy_nbt_scalar_or_shell(src, src_node, mut dst) else {
+        return false
+    }
+    if !nbt.NbtDoc.put_child(mut dst, dst_compound, name, new_id) {
+        return false
+    }
+    let tag: u8 = nbt.NbtDoc.tag_of(src, src_node)
+    if tag != nbt.TAG_COMPOUND && tag != nbt.TAG_LIST {
+        return true
+    }
+    let work: Vec<NbtCopyChild> = Vec.new<NbtCopyChild>()
+    let span: (u64, u64) = gather_children(src, src_node, tag == nbt.TAG_COMPOUND, mut work)
+    if span.1 == span.0 {
+        return true
+    }
+    let stack: Vec<NbtCopyFrame> = Vec.with_capacity<NbtCopyFrame>(8u64)
+    stack.push(NbtCopyFrame {
+        dst_container: new_id,
+        is_list: tag == nbt.TAG_LIST,
+        start: span.0,
+        next: span.0,
+        end: span.1,
+        depth: 1u32,
+    })
+    let copied: u32 = 1u32
+    drain_nbt_copy_stack(src, mut dst, mut stack, mut work, mut copied)
+}
+
+priv fn copy_nbt_compound_children(
+    src: nbt.NbtDoc,
+    src_compound: u32,
+    mut dst: nbt.NbtDoc,
+    dst_compound: u32,
+) -> bool {
+    if nbt.NbtDoc.tag_of(src, src_compound) != nbt.TAG_COMPOUND {
+        return false
+    }
+    let work: Vec<NbtCopyChild> = Vec.new<NbtCopyChild>()
+    let span: (u64, u64) = gather_children(src, src_compound, true, mut work)
+    if span.1 == span.0 {
+        return true
+    }
+    let stack: Vec<NbtCopyFrame> = Vec.with_capacity<NbtCopyFrame>(8u64)
+    stack.push(NbtCopyFrame {
+        dst_container: dst_compound,
+        is_list: false,
+        start: span.0,
+        next: span.0,
+        end: span.1,
+        depth: 0u32,
+    })
+    let copied: u32 = 0u32
+    drain_nbt_copy_stack(src, mut dst, mut stack, mut work, mut copied)
+}
+
+priv fn encode_compound_canonical(src: nbt.NbtDoc, compound: u32) -> Option<Vec<u8>> {
+    let sub: nbt.NbtDoc = nbt.NbtDoc.new()
+    if !copy_nbt_compound_children(src, compound, mut sub, sub.root) {
+        return .None
+    }
+    .Some(nbt.encode_nbt(sub))
+}
+
+priv fn decode_nbt_bounded(raw: [u8]) -> Option<nbt.NbtDoc> {
+    if raw.len() == 0u64 || raw.len() > MAX_PATCH_BYTES {
+        return .None
+    }
+    try {
+        .Some(nbt.decode_nbt(raw, LEGACY_NBT_MAX_DEPTH, LEGACY_NBT_MAX_NODES)?)
+    } catch {
+        nbt.NbtError.Truncated => .None,
+        nbt.NbtError.UnknownTag => .None,
+        nbt.NbtError.MaxDepth => .None,
+        nbt.NbtError.MaxNodes => .None,
+        nbt.NbtError.BadCompression => .None,
+        nbt.NbtError.BadChecksum => .None,
+        nbt.NbtError.BadUtf8 => .None,
+        nbt.NbtError.BadSnbt => .None,
+        nbt.NbtError.BadRegion => .None,
+        nbt.NbtError.InvalidRoot => .None,
+    }
+}
+
+priv fn try_parse_legacy_ench_list(doc: nbt.NbtDoc, list_node: u32) -> Option<Vec<u8>> {
+    if nbt.NbtDoc.tag_of(doc, list_node) != nbt.TAG_LIST {
+        return .None
+    }
+    let count: u32 = nbt.NbtDoc.list_len(doc, list_node)
+    if count > MAX_ENCHANTMENTS {
+        return .None
+    }
+    let elem_tag: u8 = nbt.NbtDoc.list_elem_tag(doc, list_node)
+    if count > 0u32 && elem_tag != nbt.TAG_COMPOUND {
+        return .None
+    }
+    if count == 0u32 && elem_tag != nbt.TAG_END && elem_tag != nbt.TAG_COMPOUND {
+        return .None
+    }
+    let items: Vec<EnchantmentEntry> = Vec.with_capacity<EnchantmentEntry>(count.to_u64())
+    let i: u32 = 0u32
+    while i < count {
+        let .Some(enode) = nbt.NbtDoc.list_at(doc, list_node, i) else {
+            return .None
+        }
+        if nbt.NbtDoc.tag_of(doc, enode) != nbt.TAG_COMPOUND {
+            return .None
+        }
+        if nbt.NbtDoc.compound_len(doc, enode) != 2u32 {
+            return .None
+        }
+        let .Some(id_node) = nbt.NbtDoc.get_field(doc, enode, "id") else {
+            return .None
+        }
+        let .Some(lvl_node) = nbt.NbtDoc.get_field(doc, enode, "lvl") else {
+            return .None
+        }
+        let .Some(lvl_i64) = nbt.NbtDoc.as_i64(doc, lvl_node) else {
+            return .None
+        }
+        if lvl_i64 < I32_MIN_I64 || lvl_i64 > I32_MAX_I64 {
+            return .None
+        }
+        let id_tag: u8 = nbt.NbtDoc.tag_of(doc, id_node)
+        let eid: EnchantId = if id_tag == nbt.TAG_STRING {
+            let .Some(sid) = nbt.NbtDoc.as_str(doc, id_node) else {
+                return .None
+            }
+            if sid.len() == 0u64 || sid.len() > MAX_KEY_BYTES {
+                return .None
+            }
+            .Named(move sid)
+        } else {
+            let .Some(id_i64) = nbt.NbtDoc.as_i64(doc, id_node) else {
+                return .None
+            }
+            if id_i64 < I32_MIN_I64 || id_i64 > I32_MAX_I64 {
+                return .None
+            }
+            .Numeric(id_i64.to_i32())
+        }
+        items.push(EnchantmentEntry { id: move eid, level: lvl_i64.to_i32() })
+        i += 1u32
+    }
+    .Some(encode_enchantments_payload(items.view_of()))
+}
+
+priv fn try_parse_legacy_lore_list(doc: nbt.NbtDoc, list_node: u32) -> Option<Vec<u8>> {
+    if nbt.NbtDoc.tag_of(doc, list_node) != nbt.TAG_LIST {
+        return .None
+    }
+    let count: u32 = nbt.NbtDoc.list_len(doc, list_node)
+    if count > MAX_LORE_LINES {
+        return .None
+    }
+    let elem_tag: u8 = nbt.NbtDoc.list_elem_tag(doc, list_node)
+    if count > 0u32 && elem_tag != nbt.TAG_STRING {
+        return .None
+    }
+    if count == 0u32 && elem_tag != nbt.TAG_END && elem_tag != nbt.TAG_STRING {
+        return .None
+    }
+    let lines: Vec<str> = Vec.with_capacity<str>(count.to_u64())
+    let i: u32 = 0u32
+    while i < count {
+        let .Some(lnode) = nbt.NbtDoc.list_at(doc, list_node, i) else {
+            return .None
+        }
+        let .Some(s) = nbt.NbtDoc.as_str(doc, lnode) else {
+            return .None
+        }
+        lines.push(move s)
+        i += 1u32
+    }
+    .Some(encode_lore_payload(lines.view_of()))
+}
+
+priv fn is_numeric_nbt_tag(tag: u8) -> bool {
+    tag == nbt.TAG_BYTE
+        || tag == nbt.TAG_SHORT
+        || tag == nbt.TAG_INT
+        || tag == nbt.TAG_LONG
+        || tag == nbt.TAG_FLOAT
+        || tag == nbt.TAG_DOUBLE
+}
+
+// ---------------------------------------------------------------------------
+// Legacy 1.7.10 adapters
+// ---------------------------------------------------------------------------
+
+/// Converts a Minecraft `1.7.10` `(damage, tag_nbt)` pair into a canonical `ComponentPatch`.
+///
+/// Pass an empty `tag_nbt` slice when `ItemStack.stackTagCompound` is absent. Maps `damage`,
+/// `Unbreakable`, `display.Name`, `display.Lore`, `display.color`, `ench`,
+/// `StoredEnchantments` (both numeric and string IDs), `Energy`, `Fluid`, and
+/// `BlockEntityTag`, preserving all remaining keys (including extra `display` sub-keys)
+/// inside canonically sorted `minecraft:custom_data`. Returns `.None` if `tag_nbt` is
+/// malformed, exceeds size/depth/node bounds, or contains trailing bytes.
+pub fn from_legacy_1710(damage: i32, tag_nbt: [u8]) -> Option<ComponentPatch> {
+    let patch: ComponentPatch = ComponentPatch.new()
+    if damage != 0i32 {
+        let dmg_bytes: Vec<u8> = encode_i32_payload(damage)
+        ComponentPatch.set_key(mut patch, KEY_DAMAGE, dmg_bytes.view_of())
+    }
+    if tag_nbt.len() == 0u64 {
+        return .Some(move patch)
+    }
+    let .Some(doc) = decode_nbt_bounded(tag_nbt) else {
+        return .None
+    }
+    if nbt.NbtDoc.tag_of(doc, doc.root) != nbt.TAG_COMPOUND {
+        return .None
+    }
+
+    let custom_doc: nbt.NbtDoc = nbt.NbtDoc.new()
+    let has_custom: bool = false
+    let root_work: Vec<NbtCopyChild> = Vec.new<NbtCopyChild>()
+    let span: (u64, u64) = gather_children(doc, doc.root, true, mut root_work)
+    let i: u64 = span.0
+    while i < span.1 {
+        let ch: NbtCopyChild = root_work[i]
+        let .Some(key) = decode_nbt_name(doc, ch.name_off, ch.name_len.to_u64()) else {
+            return .None
+        }
+        let nid: u32 = ch.src_node
+        let tag: u8 = nbt.NbtDoc.tag_of(doc, nid)
+        let handled: bool = false
+
+        if std.bytes.eq(key, "Unbreakable") && tag == nbt.TAG_BYTE {
+            let .Some(v) = nbt.NbtDoc.as_i64(doc, nid) else {
+                return .None
+            }
+            let b: Vec<u8> = encode_bool_payload(v != 0i64)
+            ComponentPatch.set_key(mut patch, KEY_UNBREAKABLE, b.view_of())
+            handled = true
+        } else if std.bytes.eq(key, "display") && tag == nbt.TAG_COMPOUND {
+            let disp_work: Vec<NbtCopyChild> = Vec.new<NbtCopyChild>()
+            let dspan: (u64, u64) = gather_children(doc, nid, true, mut disp_work)
+            let extra_disp: u32 = nbt.NO_NODE
+            let di: u64 = dspan.0
+            while di < dspan.1 {
+                let dch: NbtCopyChild = disp_work[di]
+                let .Some(dkey) = decode_nbt_name(doc, dch.name_off, dch.name_len.to_u64()) else {
+                    return .None
+                }
+                let dnid: u32 = dch.src_node
+                let dtag: u8 = nbt.NbtDoc.tag_of(doc, dnid)
+                let dhandled: bool = false
+
+                if std.bytes.eq(dkey, "Name") && dtag == nbt.TAG_STRING {
+                    let .Some(nbytes) = nbt.NbtDoc.as_str_bytes(doc, dnid) else {
+                        return .None
+                    }
+                    ComponentPatch.set_key(mut patch, KEY_CUSTOM_NAME, nbytes)
+                    dhandled = true
+                } else if std.bytes.eq(dkey, "Lore") && dtag == nbt.TAG_LIST {
+                    match try_parse_legacy_lore_list(doc, dnid) {
+                        .Some(lbytes) => {
+                            ComponentPatch.set_key(mut patch, KEY_LORE, lbytes.view_of())
+                            dhandled = true
+                        },
+                        .None => {},
+                    }
+                } else if std.bytes.eq(dkey, "color") && dtag == nbt.TAG_INT {
+                    let .Some(cv) = nbt.NbtDoc.as_i64(doc, dnid) else {
+                        return .None
+                    }
+                    let cbytes: Vec<u8> = encode_i32_payload(cv.to_i32())
+                    ComponentPatch.set_key(mut patch, KEY_DYED_COLOR, cbytes.view_of())
+                    dhandled = true
+                }
+
+                if !dhandled {
+                    if extra_disp == nbt.NO_NODE {
+                        extra_disp = nbt.NbtDoc.new_compound(mut custom_doc)
+                    }
+                    if !copy_nbt_field_into(doc, dnid, mut custom_doc, extra_disp, dkey) {
+                        return .None
+                    }
+                }
+                di += 1u64
+            }
+            if dspan.1 == dspan.0 {
+                // Preserve an explicitly empty `display` compound in `CustomData`.
+                let empty_d: u32 = nbt.NbtDoc.new_compound(mut custom_doc)
+                if !nbt.NbtDoc.put_child(mut custom_doc, custom_doc.root, "display", empty_d) {
+                    return .None
+                }
+                has_custom = true
+            } else if extra_disp != nbt.NO_NODE {
+                if !nbt.NbtDoc.put_child(mut custom_doc, custom_doc.root, "display", extra_disp) {
+                    return .None
+                }
+                has_custom = true
+            }
+            handled = true
+        } else if std.bytes.eq(key, "ench") {
+            match try_parse_legacy_ench_list(doc, nid) {
+                .Some(ebytes) => {
+                    ComponentPatch.set_key(mut patch, KEY_ENCHANTMENTS, ebytes.view_of())
+                    handled = true
+                },
+                .None => {},
+            }
+        } else if std.bytes.eq(key, "StoredEnchantments") {
+            match try_parse_legacy_ench_list(doc, nid) {
+                .Some(ebytes) => {
+                    ComponentPatch.set_key(mut patch, KEY_STORED_ENCHANTMENTS, ebytes.view_of())
+                    handled = true
+                },
+                .None => {},
+            }
+        } else if std.bytes.eq(key, "Energy") && is_numeric_nbt_tag(tag) {
+            let bits: u64 = doc.nodes[nid.to_u64()].data
+            let ebytes: Vec<u8> = encode_energy_typed(tag, bits)
+            ComponentPatch.set_key(mut patch, KEY_ENERGY, ebytes.view_of())
+            handled = true
+        } else if std.bytes.eq(key, "Fluid") && tag == nbt.TAG_COMPOUND {
+            let .Some(fbytes) = encode_compound_canonical(doc, nid) else {
+                return .None
+            }
+            ComponentPatch.set_key(mut patch, KEY_FLUID, fbytes.view_of())
+            handled = true
+        } else if std.bytes.eq(key, "BlockEntityTag") && tag == nbt.TAG_COMPOUND {
+            let .Some(bbytes) = encode_compound_canonical(doc, nid) else {
+                return .None
+            }
+            ComponentPatch.set_key(mut patch, KEY_BLOCK_ENTITY_DATA, bbytes.view_of())
+            handled = true
+        }
+
+        if !handled {
+            if !copy_nbt_field_into(doc, nid, mut custom_doc, custom_doc.root, key) {
+                return .None
+            }
+            has_custom = true
+        }
+        i += 1u64
+    }
+
+    if has_custom {
+        let cbytes: Vec<u8> = nbt.encode_nbt(custom_doc)
+        ComponentPatch.set_key(mut patch, KEY_CUSTOM_DATA, cbytes.view_of())
+    }
+
+    .Some(move patch)
+}
+
+priv fn ensure_display_compound(mut doc: nbt.NbtDoc) -> u32 {
+    match nbt.NbtDoc.get_field(doc, doc.root, "display") {
+        .Some(existing) => {
+            if nbt.NbtDoc.tag_of(doc, existing) == nbt.TAG_COMPOUND {
+                return existing
+            }
+            let d: u32 = nbt.NbtDoc.new_compound(mut doc)
+            let _: bool = nbt.NbtDoc.put_child(mut doc, doc.root, "display", d)
+            d
+        },
+        .None => {
+            let d: u32 = nbt.NbtDoc.new_compound(mut doc)
+            let _: bool = nbt.NbtDoc.put_child(mut doc, doc.root, "display", d)
+            d
+        },
+    }
+}
+
+priv fn put_legacy_ench_list(mut doc: nbt.NbtDoc, field_name: str, payload: [u8]) {
+    let .Some(items) = decode_enchantments_payload(payload) else {
+        return
+    }
+    let list: u32 = nbt.NbtDoc.new_list(mut doc, nbt.TAG_COMPOUND)
+    let i: u64 = 0u64
+    while i < items.len() {
+        let elem: u32 = nbt.NbtDoc.new_compound(mut doc)
+        match items[i].id {
+            .Numeric(nid) => {
+                if nid >= I16_MIN_I32 && nid <= I16_MAX_I32 {
+                    let _: u32 = nbt.NbtDoc.put_short(mut doc, elem, "id", nid.to_i16())
+                } else {
+                    let _: u32 = nbt.NbtDoc.put_int(mut doc, elem, "id", nid)
+                }
+            },
+            .Named(sid) => {
+                let _: u32 = nbt.NbtDoc.put_string(mut doc, elem, "id", sid)
+            },
+        }
+        let lvl: i32 = items[i].level
+        if lvl >= I16_MIN_I32 && lvl <= I16_MAX_I32 {
+            let _: u32 = nbt.NbtDoc.put_short(mut doc, elem, "lvl", lvl.to_i16())
+        } else {
+            let _: u32 = nbt.NbtDoc.put_int(mut doc, elem, "lvl", lvl)
+        }
+        let _: bool = nbt.NbtDoc.list_push(mut doc, list, elem)
+        i += 1u64
+    }
+    let _: bool = nbt.NbtDoc.put_child(mut doc, doc.root, field_name, list)
+}
+
+/// Converts a `ComponentPatch` back into a Minecraft `1.7.10` `(damage, tag_nbt)` pair.
+///
+/// Merges `minecraft:custom_data` with typed component fields (`Unbreakable`, `display.*`,
+/// `ench`, `StoredEnchantments`, `Energy`, `Fluid`, `BlockEntityTag`) into a canonically
+/// sorted big-endian named `NBTTagCompound`. Returns an empty `Vec<u8>` when the resulting
+/// compound has no fields. Removal tombstones (`removed == true`) are skipped because
+/// `1.7.10` does not encode default-component removals.
+pub fn to_legacy_1710(patch: ComponentPatch) -> (i32, Vec<u8>) {
+    let damage: i32 = 0i32
+    let work_doc: nbt.NbtDoc = nbt.NbtDoc.new()
+    let slots: Vec<SortSlot> = build_canonical_slots(patch.entries)
+
+    // Pass 1: copy CustomData first so typed fields merge cleanly on top.
+    let i: u64 = 0u64
+    while i < slots.len() {
+        let idx: u64 = slots[i].idx
+        if !patch.entries[idx].removed && std.bytes.eq(patch.entries[idx].key_id, KEY_CUSTOM_DATA) {
+            match decode_nbt_bounded(patch.entries[idx].payload.view_of()) {
+                .Some(cdoc) => {
+                    let _: bool = copy_nbt_compound_children(cdoc, cdoc.root, mut work_doc, work_doc.root)
+                },
+                .None => {},
+            }
+            break
+        }
+        i += 1u64
+    }
+
+    // Pass 2: apply typed component entries.
+    let j: u64 = 0u64
+    while j < slots.len() {
+        let idx: u64 = slots[j].idx
+        if !patch.entries[idx].removed {
+            let key: [u8] = patch.entries[idx].key_id
+            let pl: [u8] = patch.entries[idx].payload.view_of()
+            if std.bytes.eq(key, KEY_DAMAGE) {
+                match decode_i32_payload(pl) {
+                    .Some(v) => damage = v,
+                    .None => {},
+                }
+            } else if std.bytes.eq(key, KEY_UNBREAKABLE) {
+                match decode_bool_payload(pl) {
+                    .Some(v) => {
+                        let _: u32 = nbt.NbtDoc.put_byte(mut work_doc, work_doc.root, "Unbreakable", if v { 1i8 } else { 0i8 })
+                    },
+                    .None => {},
+                }
+            } else if std.bytes.eq(key, KEY_CUSTOM_NAME) {
+                match bytes_to_str_opt(pl) {
+                    .Some(s) => {
+                        let d: u32 = ensure_display_compound(mut work_doc)
+                        let _: u32 = nbt.NbtDoc.put_string(mut work_doc, d, "Name", s)
+                    },
+                    .None => {},
+                }
+            } else if std.bytes.eq(key, KEY_LORE) {
+                match decode_lore_payload(pl) {
+                    .Some(lines) => {
+                        let d: u32 = ensure_display_compound(mut work_doc)
+                        let list: u32 = nbt.NbtDoc.new_list(mut work_doc, nbt.TAG_STRING)
+                        let li: u64 = 0u64
+                        while li < lines.len() {
+                            let sn: u32 = nbt.NbtDoc.new_string(mut work_doc, lines[li])
+                            let _: bool = nbt.NbtDoc.list_push(mut work_doc, list, sn)
+                            li += 1u64
+                        }
+                        let _: bool = nbt.NbtDoc.put_child(mut work_doc, d, "Lore", list)
+                    },
+                    .None => {},
+                }
+            } else if std.bytes.eq(key, KEY_DYED_COLOR) {
+                match decode_i32_payload(pl) {
+                    .Some(c) => {
+                        let d: u32 = ensure_display_compound(mut work_doc)
+                        let _: u32 = nbt.NbtDoc.put_int(mut work_doc, d, "color", c)
+                    },
+                    .None => {},
+                }
+            } else if std.bytes.eq(key, KEY_ENCHANTMENTS) {
+                put_legacy_ench_list(mut work_doc, "ench", pl)
+            } else if std.bytes.eq(key, KEY_STORED_ENCHANTMENTS) {
+                put_legacy_ench_list(mut work_doc, "StoredEnchantments", pl)
+            } else if std.bytes.eq(key, KEY_ENERGY) {
+                if pl.len() == ENERGY_TYPED_BYTES {
+                    let tag: u8 = pl[0u64]
+                    let bits: u64 = wire.get_u64_le(pl, 1u64)
+                    if tag == nbt.TAG_BYTE {
+                        let _: u32 = nbt.NbtDoc.put_byte(mut work_doc, work_doc.root, "Energy", bits.to_i8())
+                    } else if tag == nbt.TAG_SHORT {
+                        let _: u32 = nbt.NbtDoc.put_short(mut work_doc, work_doc.root, "Energy", bits.to_i16())
+                    } else if tag == nbt.TAG_INT {
+                        let _: u32 = nbt.NbtDoc.put_int(mut work_doc, work_doc.root, "Energy", bits.to_i32())
+                    } else if tag == nbt.TAG_LONG {
+                        let _: u32 = nbt.NbtDoc.put_long(mut work_doc, work_doc.root, "Energy", bits.to_i64())
+                    } else if tag == nbt.TAG_FLOAT {
+                        let _: u32 = nbt.NbtDoc.put_float(mut work_doc, work_doc.root, "Energy", std.f32.from_bits(bits.to_u32()))
+                    } else if tag == nbt.TAG_DOUBLE {
+                        let _: u32 = nbt.NbtDoc.put_double(mut work_doc, work_doc.root, "Energy", std.f64.from_bits(bits))
+                    }
+                } else if pl.len() == 8u64 {
+                    let _: u32 = nbt.NbtDoc.put_long(mut work_doc, work_doc.root, "Energy", wire.get_i64_le(pl, 0u64))
+                } else if pl.len() == 4u64 {
+                    let _: u32 = nbt.NbtDoc.put_int(mut work_doc, work_doc.root, "Energy", wire.get_i32_le(pl, 0u64))
+                }
+            } else if std.bytes.eq(key, KEY_FLUID) {
+                match decode_nbt_bounded(pl) {
+                    .Some(fdoc) => {
+                        let fc: u32 = nbt.NbtDoc.new_compound(mut work_doc)
+                        if copy_nbt_compound_children(fdoc, fdoc.root, mut work_doc, fc) {
+                            let _: bool = nbt.NbtDoc.put_child(mut work_doc, work_doc.root, "Fluid", fc)
+                        }
+                    },
+                    .None => {},
+                }
+            } else if std.bytes.eq(key, KEY_BLOCK_ENTITY_DATA) {
+                match decode_nbt_bounded(pl) {
+                    .Some(bdoc) => {
+                        let bc: u32 = nbt.NbtDoc.new_compound(mut work_doc)
+                        if copy_nbt_compound_children(bdoc, bdoc.root, mut work_doc, bc) {
+                            let _: bool = nbt.NbtDoc.put_child(mut work_doc, work_doc.root, "BlockEntityTag", bc)
+                        }
+                    },
+                    .None => {},
+                }
+            }
+        }
+        j += 1u64
+    }
+
+    if nbt.NbtDoc.compound_len(work_doc, work_doc.root) == 0u32 {
+        return (damage, Vec.new<u8>())
+    }
+    match encode_compound_canonical(work_doc, work_doc.root) {
+        .Some(raw) => (damage, move raw),
+        .None => (damage, nbt.encode_nbt(work_doc)),
+    }
+}

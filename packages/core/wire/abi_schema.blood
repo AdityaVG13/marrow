@@ -1,0 +1,2029 @@
+namespace wire
+
+// Single declarative source of truth for the Marrow Blood + Java binary ABI.
+//
+// Wave 1 sits beside `packages/core/wire/lib.blood` without modifying it so no
+// downstream package breaks while parallel tasks land. Wave 2 switches
+// `lib.blood`, `manifest/caps.blood`, `diag/lib.blood`, and `HostAbi.java` over
+// to consume `emit_blood_abi()`, `emit_manifest_hooks()`, and
+// `emit_java_host_abi()` directly.
+//
+// Tier 0, `caps: []`, portable across Blood 0.0.12 and 0.0.13.
+// All `priv` items are prefixed `as_` / `AS_`.
+
+// ---------------------------------------------------------------------------
+// Schema version and seed
+// ---------------------------------------------------------------------------
+
+/// Current declarative ABI schema version (v1 = legacy unified rings, v2 = split-domain rings).
+pub const ABI_SCHEMA_VERSION: u16 = 2u16
+
+/// Domain-separation seed used when hashing `AbiSchema` with `std.hash.Xxh64`.
+priv const AS_HASH_SEED: u64 = 0x4D52_5753_4348_3032u64
+
+// ---------------------------------------------------------------------------
+// Engine and host capability mask mirrors (Tier-0 mirror of manifest.CAP_*)
+// ---------------------------------------------------------------------------
+
+/// No capability bits required.
+pub const ABI_CAP_NONE: u64 = 0u64
+
+/// Engine capability bit 0: render hooks, camera overrides, and shader pipeline.
+pub const ABI_CAP_RENDER: u64 = 1u64 << 0u64
+
+/// Engine capability bit 1: read-only world block and player queries.
+pub const ABI_CAP_WORLD_READ: u64 = 1u64 << 1u64
+
+/// Engine capability bit 2: mutate blocks, entities, inventory, and chat commands.
+pub const ABI_CAP_WORLD_WRITE: u64 = 1u64 << 2u64
+
+/// Engine capability bit 3: read input events and toggle cursor grab.
+pub const ABI_CAP_INPUT: u64 = 1u64 << 3u64
+
+/// Engine capability bit 4: emit immediate-mode 2D HUD and UI widgets.
+pub const ABI_CAP_HUD: u64 = 1u64 << 4u64
+
+/// Engine capability bit 5: read packaged mod assets from the `.clot` VFS.
+pub const ABI_CAP_ASSETS: u64 = 1u64 << 5u64
+
+/// Engine capability bit 6: exchange framed messages across `PacketArena` rings.
+pub const ABI_CAP_NET: u64 = 1u64 << 6u64
+
+/// Engine capability bit 7: emit custom chunk columns, biomes, and portals.
+pub const ABI_CAP_GEN: u64 = 1u64 << 7u64
+
+/// Engine capability bit 8: register and step SoA machine simulation networks.
+pub const ABI_CAP_MACHINE: u64 = 1u64 << 8u64
+
+/// Engine capability bit 9: inspect and toggle or reload installed mods.
+pub const ABI_CAP_HOST: u64 = 1u64 << 9u64
+
+/// Privileged host capability bit 16: direct filesystem access outside `.clot`.
+pub const ABI_CAP_FS: u64 = 1u64 << 16u64
+
+/// Privileged host capability bit 17: raw OS socket networking.
+pub const ABI_CAP_NET_RAW: u64 = 1u64 << 17u64
+
+/// Privileged host capability bit 18: spawn external OS processes.
+pub const ABI_CAP_PROCESS: u64 = 1u64 << 18u64
+
+/// Bitmask covering all assigned engine capability bits (`0..9`).
+pub const ABI_CAP_ENGINE_MASK: u64 = 0x0000_03FFu64
+
+/// Bitmask covering all assigned privileged host capability bits (`16..18`).
+pub const ABI_CAP_HOST_MASK: u64 = 0x0007_0000u64
+
+/// Bitmask covering all assigned capability bits (engine and host).
+pub const ABI_CAP_VALID_MASK: u64 = ABI_CAP_ENGINE_MASK | ABI_CAP_HOST_MASK
+
+// ---------------------------------------------------------------------------
+// HostCapabilityMask bit constants (HF_HOST_CAPS_MASK at 0x0F8)
+// ---------------------------------------------------------------------------
+
+/// Host capability bit 0: terrain section rebuild and draw hooks are wired.
+pub const HCAP_TERRAIN_HOOK: u64 = 1u64 << 0u64
+
+/// Host capability bit 1: standalone shadow pass hook is wired.
+pub const HCAP_SHADOW_PASS: u64 = 1u64 << 1u64
+
+/// Host capability bit 2: standalone MRT G-buffer pass hooks are wired.
+pub const HCAP_MRT_GBUFFER: u64 = 1u64 << 2u64
+
+/// Host capability bit 3: mirrored player inventory buffer and delta commands are supported.
+pub const HCAP_PLAYER_INV: u64 = 1u64 << 3u64
+
+/// Host capability bit 4: multi-player entity addressing and networking are active.
+pub const HCAP_MULTIPLAYER: u64 = 1u64 << 4u64
+
+/// Host capability bit 5: OpenAL sound playback and OGG streaming are supported.
+pub const HCAP_SOUND_OPENAL: u64 = 1u64 << 5u64
+
+/// Host capability bit 6: OpenGL 4.3 multi-draw indirect (`glMultiDrawElementsIndirect`) is available.
+pub const HCAP_GL_43_MDI: u64 = 1u64 << 6u64
+
+/// Host capability bit 7: OpenGL 4.1 `glMultiDrawElementsBaseVertex` is available.
+pub const HCAP_GL_41_MDEBV: u64 = 1u64 << 7u64
+
+/// Host capability bit 8: Java 25 Foreign Function and Memory (FFM) native bridge is active.
+pub const HCAP_FFM_25: u64 = 1u64 << 8u64
+
+/// Host capability bit 9: Java 8 JNI native bridge is active (Minecraft 1.7.10 host).
+pub const HCAP_JNI_8: u64 = 1u64 << 9u64
+
+/// Host capability bit 10: AOT-compiled class patches were applied during bootstrap.
+pub const HCAP_AOT_PATCHES: u64 = 1u64 << 10u64
+
+/// Bitmask covering all 11 assigned `HCAP_*` host capability bits (`0..10`).
+pub const HCAP_VALID_MASK: u64 = (1u64 << 11u64) - 1u64
+
+/// Wrapper around the 64-bit host capability feature mask written to `HF_HOST_CAPS_MASK`.
+@derive(Copy, Eq)
+pub struct HostCapabilityMask {
+    /// Raw bitwise OR of `HCAP_*` capability flags.
+    pub bits: u64
+}
+
+/// Returns `true` when every bit set in `required` is also set in `mask`.
+pub fn host_cap_has(mask: HostCapabilityMask, required: u64) -> bool {
+    (mask.bits & required) == required
+}
+
+/// Returns `true` when `mask` has no unassigned bits outside `HCAP_VALID_MASK`.
+pub fn host_cap_is_valid(mask: HostCapabilityMask) -> bool {
+    (mask.bits & (~HCAP_VALID_MASK)) == 0u64
+}
+
+// ---------------------------------------------------------------------------
+// DualRingHeader layout (v2 split-domain cache-line-isolated SPSC ring header)
+// ---------------------------------------------------------------------------
+
+/// Cache-line isolation stride in bytes separating producer and consumer cursors.
+pub const RING_CACHE_LINE_BYTES: u64 = 64u64
+
+/// Byte offset of the producer head cursor (own 64-byte cache line `0..63`).
+pub const RING_OFF_HEAD: u64 = 0u64
+
+/// Byte offset of the consumer tail cursor (own 64-byte cache line `64..127`).
+pub const RING_OFF_TAIL: u64 = 64u64
+
+/// Byte offset of the ring capacity field in cache line `128..191`.
+pub const RING_OFF_CAP: u64 = 128u64
+
+/// Byte offset of the overflow dropped-record counter in cache line `128..191`.
+pub const RING_OFF_DROPPED: u64 = 136u64
+
+/// Total byte size of `DualRingHeader` (three 64-byte cache lines = 192 bytes).
+pub const RING_HEADER_BYTES: u64 = 192u64
+
+/// Cache-line-isolated 192-byte SPSC ring header for v2 client, server, and diag rings.
+@repr(C)
+pub struct DualRingHeader {
+    /// Monotonic producer write cursor (`RING_OFF_HEAD = 0`).
+    pub head: u64
+    /// Reserved padding isolating `head` onto its own 64-byte cache line.
+    pub pad_head: [u8; 56]
+    /// Monotonic consumer read cursor (`RING_OFF_TAIL = 64`).
+    pub tail: u64
+    /// Reserved padding isolating `tail` onto its own 64-byte cache line.
+    pub pad_tail: [u8; 56]
+    /// Ring data capacity in bytes or fixed records (`RING_OFF_CAP = 128`).
+    pub cap: u64
+    /// Count of records dropped because the ring was full (`RING_OFF_DROPPED = 136`).
+    pub dropped: u64
+    /// Reserved padding completing the third 64-byte cache line (`144..191`).
+    pub pad_meta: [u8; 48]
+}
+
+// ---------------------------------------------------------------------------
+// Additive v2 HostFrame offsets, generic hook names (40..44), and CMD_* (32..35)
+// ---------------------------------------------------------------------------
+
+/// `host_caps_mask: u64` (`HCAP_*` bitmask advertised by the host at bootstrap; v2).
+pub const HF_HOST_CAPS_MASK: u64 = 0x0F8u64
+
+/// `depth_far: f32` (camera far clip plane distance in blocks; v2).
+pub const HF_DEPTH_FAR: u64 = 0x1F4u64
+
+/// `gui_scale_f32: f32` (explicit union alias of `HF_GUI_SCALE` at `0x050`; v2).
+pub const HF_GUI_SCALE_F32: u64 = 0x050u64
+
+/// `client_event_ring_addr: u64` (native address of the client-domain SPSC `EventRing`; v2).
+pub const HF_CLIENT_EVENT_RING_ADDR: u64 = 0x3D0u64
+
+/// `server_event_ring_addr: u64` (native address of the server-domain SPSC `EventRing`; v2).
+pub const HF_SERVER_EVENT_RING_ADDR: u64 = 0x3D8u64
+
+/// `client_cmd_ring_addr: u64` (native address of the client-domain SPSC `CmdRing`; v2).
+pub const HF_CLIENT_CMD_RING_ADDR: u64 = 0x3E0u64
+
+/// `server_cmd_ring_addr: u64` (native address of the server-domain SPSC `CmdRing`; v2).
+pub const HF_SERVER_CMD_RING_ADDR: u64 = 0x3E8u64
+
+/// `diag_ring_addr: u64` (native address of the structured diagnostics SPSC ring; v2).
+pub const HF_DIAG_RING_ADDR: u64 = 0x3F0u64
+
+/// Generic engine hook bit 40: terrain section rebuild dispatch (replaces `HOOK_VESSEL_TERRAIN_REBUILD`).
+pub const HOOK_TERRAIN_REBUILD: u64 = 1u64 << 40u64
+
+/// Generic engine hook bit 41: terrain layer draw dispatch (replaces `HOOK_VESSEL_TERRAIN_DRAW`).
+pub const HOOK_TERRAIN_DRAW: u64 = 1u64 << 41u64
+
+/// Generic engine hook bit 42: batch entity and block-entity culling (replaces `HOOK_VESSEL_ENTITY_CULL`).
+pub const HOOK_ENTITY_CULL: u64 = 1u64 << 42u64
+
+/// Generic engine hook bit 43: HUD offscreen cache pre-pass (replaces `HOOK_VESSEL_HUD_CACHE`).
+pub const HOOK_HUD_CACHE: u64 = 1u64 << 43u64
+
+/// Generic engine hook bit 44: render state deduplication boundary (replaces `HOOK_VESSEL_STATE_DEDUP`).
+pub const HOOK_STATE_DEDUP: u64 = 1u64 << 44u64
+
+/// Command opcode 32: play or stream an OGG Vorbis asset from `.clot` via OpenAL (v2).
+pub const CMD_PLAY_SOUND_OGG: u16 = 32u16
+
+/// Command opcode 33: synchronize a mirrored chunk section snapshot (v2).
+pub const CMD_WORLD_MIRROR_SYNC: u16 = 33u16
+
+/// Command opcode 34: intern a serialized item data component blob and bind `meta_id` (v2).
+pub const CMD_COMPONENT_INTERN: u16 = 34u16
+
+/// Command opcode 35: synchronize a mirrored machine or container side-port snapshot (v2).
+pub const CMD_PORT_MIRROR_SYNC: u16 = 35u16
+
+// ---------------------------------------------------------------------------
+// Declarative ABI schema types
+// ---------------------------------------------------------------------------
+
+/// Thread and side ownership domain separating client/render and server SPSC state.
+@derive(Copy, Eq)
+pub enum AbiDomain {
+    /// Shared control, lifecycle, or cross-domain ring/telemetry state.
+    Shared,
+    /// Owned exclusively by the client and render thread.
+    Client,
+    /// Owned exclusively by the integrated or dedicated server thread.
+    Server,
+}
+
+/// Returns the stable numeric discriminant for `domain` (`0` Shared, `1` Client, `2` Server).
+pub fn abi_domain_code(domain: AbiDomain) -> u8 {
+    match domain {
+        .Shared => 0u8,
+        .Client => 1u8,
+        .Server => 2u8,
+    }
+}
+
+/// Returns the canonical human-readable identifier for `domain`.
+pub fn abi_domain_name(domain: AbiDomain) -> str {
+    match domain {
+        .Shared => "Shared",
+        .Client => "Client",
+        .Server => "Server",
+    }
+}
+
+/// Binary wire layout type tag for a `HostFrame` field specification.
+@derive(Copy, Eq)
+pub enum AbiType {
+    /// Unsigned 8-bit integer (1 byte, align 1).
+    U8,
+    /// Unsigned 16-bit little-endian integer (2 bytes, align 2).
+    U16,
+    /// Unsigned 32-bit little-endian integer (4 bytes, align 4).
+    U32,
+    /// Signed 32-bit little-endian integer (4 bytes, align 4).
+    I32,
+    /// Unsigned 64-bit little-endian integer (8 bytes, align 8).
+    U64,
+    /// Signed 64-bit little-endian integer (8 bytes, align 8).
+    I64,
+    /// IEEE-754 32-bit little-endian float (4 bytes, align 4).
+    F32,
+    /// IEEE-754 64-bit little-endian float (8 bytes, align 8).
+    F64,
+    /// Native 64-bit memory address stored as little-endian `u64` (8 bytes, align 8).
+    Ptr,
+    /// Two packed `f32` scalars (8 bytes, align 4).
+    Vec2F32,
+    /// Three packed `f32` scalars (12 bytes, align 4).
+    Vec3F32,
+    /// Three packed `i32` scalars (12 bytes, align 4).
+    Vec3I32,
+    /// Four packed `i32` scalars (16 bytes, align 4).
+    Vec4I32,
+    /// Three packed `f64` scalars (24 bytes, align 8).
+    Vec3F64,
+    /// Column-major 4x4 `f32` matrix (64 bytes, align 16).
+    Mat4F32,
+    /// Six `(a, b, c, d)` `f32` frustum planes (96 bytes, align 16).
+    Planes6F32,
+    /// Array of `u32` elements (multiple of 4 bytes, align 4).
+    U32Array,
+    /// Array of `u64` elements (multiple of 8 bytes, align 8).
+    U64Array,
+    /// Embedded 8-byte-aligned aggregate record (multiple of 8 bytes, align 8).
+    Struct8,
+    /// Embedded `std140` 16-byte-aligned uniform buffer block (multiple of 16 bytes, align 16).
+    Ubo16,
+    /// Raw byte buffer (any positive length, align 1).
+    Bytes,
+}
+
+/// Returns the required natural byte alignment (always a power of two) for `ty`.
+pub fn abi_type_align(ty: AbiType) -> u32 {
+    match ty {
+        .U8 => 1u32,
+        .U16 => 2u32,
+        .U32 => 4u32,
+        .I32 => 4u32,
+        .U64 => 8u32,
+        .I64 => 8u32,
+        .F32 => 4u32,
+        .F64 => 8u32,
+        .Ptr => 8u32,
+        .Vec2F32 => 4u32,
+        .Vec3F32 => 4u32,
+        .Vec3I32 => 4u32,
+        .Vec4I32 => 4u32,
+        .Vec3F64 => 8u32,
+        .Mat4F32 => 16u32,
+        .Planes6F32 => 16u32,
+        .U32Array => 4u32,
+        .U64Array => 8u32,
+        .Struct8 => 8u32,
+        .Ubo16 => 16u32,
+        .Bytes => 1u32,
+    }
+}
+
+/// Returns the stable numeric tag for `ty` used by `compute_abi_schema_hash`.
+pub fn abi_type_code(ty: AbiType) -> u8 {
+    match ty {
+        .U8 => 1u8,
+        .U16 => 2u8,
+        .U32 => 3u8,
+        .I32 => 4u8,
+        .U64 => 5u8,
+        .I64 => 6u8,
+        .F32 => 7u8,
+        .F64 => 8u8,
+        .Ptr => 9u8,
+        .Vec2F32 => 10u8,
+        .Vec3F32 => 11u8,
+        .Vec3I32 => 12u8,
+        .Vec4I32 => 13u8,
+        .Vec3F64 => 14u8,
+        .Mat4F32 => 15u8,
+        .Planes6F32 => 16u8,
+        .U32Array => 17u8,
+        .U64Array => 18u8,
+        .Struct8 => 19u8,
+        .Ubo16 => 20u8,
+        .Bytes => 21u8,
+    }
+}
+
+/// Returns `true` when `size` is a valid positive byte length for `ty`.
+pub fn abi_type_valid_size(ty: AbiType, size: u32) -> bool {
+    if size == 0u32 {
+        return false
+    }
+    match ty {
+        .U8 => size == 1u32,
+        .U16 => size == 2u32,
+        .U32 => size == 4u32,
+        .I32 => size == 4u32,
+        .U64 => size == 8u32,
+        .I64 => size == 8u32,
+        .F32 => size == 4u32,
+        .F64 => size == 8u32,
+        .Ptr => size == 8u32,
+        .Vec2F32 => size == 8u32,
+        .Vec3F32 => size == 12u32,
+        .Vec3I32 => size == 12u32,
+        .Vec4I32 => size == 16u32,
+        .Vec3F64 => size == 24u32,
+        .Mat4F32 => size == 64u32,
+        .Planes6F32 => size == 96u32,
+        .U32Array => (size & 3u32) == 0u32,
+        .U64Array => (size & 7u32) == 0u32,
+        .Struct8 => (size & 7u32) == 0u32,
+        .Ubo16 => (size & 15u32) == 0u32,
+        .Bytes => true,
+    }
+}
+
+/// Returns the short type label used in generated doc comments.
+pub fn abi_type_label(ty: AbiType) -> str {
+    match ty {
+        .U8 => "u8",
+        .U16 => "u16",
+        .U32 => "u32",
+        .I32 => "i32",
+        .U64 => "u64",
+        .I64 => "i64",
+        .F32 => "f32",
+        .F64 => "f64",
+        .Ptr => "u64*",
+        .Vec2F32 => "[f32; 2]",
+        .Vec3F32 => "[f32; 3]",
+        .Vec3I32 => "[i32; 3]",
+        .Vec4I32 => "[i32; 4]",
+        .Vec3F64 => "[f64; 3]",
+        .Mat4F32 => "[f32; 16]",
+        .Planes6F32 => "[f32; 24]",
+        .U32Array => "[u32; N]",
+        .U64Array => "[u64; N]",
+        .Struct8 => "struct(align 8)",
+        .Ubo16 => "std140(align 16)",
+        .Bytes => "[u8; N]",
+    }
+}
+
+/// Canonical owning `HostFrame` field specification (strictly disjoint from all other `AbiFieldSpec` entries).
+pub struct AbiFieldSpec {
+    /// Constant identifier (for example `"HF_MAGIC"`).
+    pub name: str
+    /// Byte offset from the start of `HostFrame`.
+    pub offset: u32
+    /// Exact occupied byte length.
+    pub size: u32
+    /// Wire layout type determining natural alignment.
+    pub ty: AbiType
+    /// Thread/side domain owning writes to this field.
+    pub domain: AbiDomain
+    /// First ABI version defining this field (`1` or `2`).
+    pub since_abi: u16
+    /// Single-line documentation comment describing the field.
+    pub doc: str
+}
+
+/// Explicit union or enclosing aggregate alias referencing an existing canonical `AbiFieldSpec`.
+pub struct AbiFieldAlias {
+    /// Alias constant identifier (for example `"HF_OUT_MOVE_BLOCK"` or `"HF_GUI_SCALE_F32"`).
+    pub name: str
+    /// Name of the canonical `AbiFieldSpec` starting at `offset`.
+    pub target: str
+    /// Byte offset from the start of `HostFrame` (must equal `target.offset`).
+    pub offset: u32
+    /// Alias view byte length (must be `>= target.size`).
+    pub size: u32
+    /// Wire layout type of the alias view.
+    pub ty: AbiType
+    /// Thread/side domain owning the aliased region.
+    pub domain: AbiDomain
+    /// First ABI version defining this alias.
+    pub since_abi: u16
+    /// Single-line documentation comment describing the alias.
+    pub doc: str
+}
+
+/// Declarative specification of one hook bit (`0..63`) in `HF_ACTIVE_HOOKS_MASK`.
+pub struct AbiHookSpec {
+    /// Hook bit index in `0..63` (`mask = 1u64 << bit`).
+    pub bit: u8
+    /// Canonical constant identifier (for example `"HOOK_TERRAIN_REBUILD"`).
+    pub name: str
+    /// Legacy alias constant identifier for transition (for example `"HOOK_VESSEL_TERRAIN_REBUILD"`), or `""`.
+    pub legacy_alias: str
+    /// Canonical snake_case callback function name (for example `"on_terrain_rebuild"`).
+    pub fn_name: str
+    /// Thread/side domain that dispatches this hook.
+    pub domain: AbiDomain
+    /// Bitmask of required `ABI_CAP_*` capabilities (matching `manifest.CAP_*`).
+    pub required_caps: u64
+    /// Single-line documentation comment describing when this hook fires.
+    pub doc: str
+}
+
+/// Declarative specification of one `CmdRing` opcode.
+pub struct AbiCmdSpec {
+    /// Non-zero command opcode discriminant (`1..35` or `0xFFFF` for `CMD_WRAP`).
+    pub opcode: u16
+    /// Constant identifier (for example `"CMD_SET_BLOCK"`).
+    pub name: str
+    /// Fixed payload byte length, or minimum header byte length for variable-length commands.
+    pub payload_bytes: u16
+    /// Thread/side domain handling or owning this command.
+    pub domain: AbiDomain
+    /// Bitmask of required `ABI_CAP_*` capabilities to emit this command.
+    pub required_cap: u64
+    /// Single-line documentation comment describing the v2 payload layout.
+    pub doc: str
+}
+
+/// Declarative specification of one `EventRing` discriminant (`EventRecord.kind`).
+pub struct AbiEventSpec {
+    /// Non-zero event kind discriminant (`1..23`).
+    pub opcode: u16
+    /// Constant identifier (for example `"EV_SCROLL"`).
+    pub name: str
+    /// Payload byte length following the 4-byte `(kind, mods)` header in `EventRecord` (`12`).
+    pub payload_bytes: u16
+    /// Thread/side domain that produces this event.
+    pub domain: AbiDomain
+    /// Single-line documentation comment describing `(mods, a, b, c)` packing.
+    pub doc: str
+}
+
+/// Declarative specification of one bit-flag constant (`HCAP_*`, `HOST_FLAG_*`, or `OUT_*`).
+pub struct AbiFlagSpec {
+    /// Bit index in `0..63` (or `0..31` for 32-bit flags).
+    pub bit: u8
+    /// Constant identifier.
+    pub name: str
+    /// Single-line documentation comment.
+    pub doc: str
+}
+
+/// Declarative specification of one unsigned 64-bit opcode constant (`BMOD_OP_*` or `QUERY_*`).
+pub struct AbiOpSpec {
+    /// Numeric opcode value.
+    pub value: u64
+    /// Constant identifier.
+    pub name: str
+    /// Single-line documentation comment.
+    pub doc: str
+}
+
+/// Complete declarative ABI schema consumed by validation and Blood/Java code generators.
+pub struct AbiSchema {
+    /// Schema ABI version (`ABI_SCHEMA_VERSION`).
+    pub abi_version: u16
+    /// Total byte size of `HostFrame` (`HOST_FRAME_BYTES = 4096`).
+    pub frame_bytes: u32
+    /// Canonical disjoint `HostFrame` fields.
+    pub fields: Vec<AbiFieldSpec>
+    /// Explicit union or enclosing aggregate aliases over `fields`.
+    pub field_aliases: Vec<AbiFieldAlias>
+    /// Active hook bit specifications (`0..44`).
+    pub hooks: Vec<AbiHookSpec>
+    /// `CmdRing` opcode specifications (`1..35` + `0xFFFF`).
+    pub cmds: Vec<AbiCmdSpec>
+    /// `EventRing` discriminant specifications (`1..23`).
+    pub events: Vec<AbiEventSpec>
+    /// `HF_HOST_CAPS_MASK` capability bits (`HCAP_*`).
+    pub host_caps: Vec<AbiFlagSpec>
+    /// `HF_HOST_FLAGS` bits (`HOST_FLAG_*`).
+    pub host_flags: Vec<AbiFlagSpec>
+    /// `HF_OUT_FLAGS` bits (`OUT_*`).
+    pub out_flags: Vec<AbiFlagSpec>
+    /// Hot-reload `bmod_entry` opcodes (`BMOD_OP_*`).
+    pub bmod_ops: Vec<AbiOpSpec>
+    /// `marrow_query` kind constants (`QUERY_*`).
+    pub queries: Vec<AbiOpSpec>
+}
+
+// ---------------------------------------------------------------------------
+// Naming and lookup helpers
+// ---------------------------------------------------------------------------
+
+/// Converts a hook constant name (for example `"HOOK_HUD_2D"`) to its PascalCase manifest variant (`"Hud2d"`).
+pub fn hook_variant_name(const_name: str) -> str {
+    let raw: [u8] = const_name
+    let start: u64 = if raw.len() >= 5u64 && std.bytes.eq(raw[0u64..5u64], "HOOK_") {
+        5u64
+    } else {
+        0u64
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let cap_next: bool = true
+    let i: u64 = start
+    while i < raw.len() {
+        let b: u8 = raw[i]
+        if b == '_' {
+            cap_next = true
+        } else if cap_next {
+            if b >= 'a' && b <= 'z' {
+                out.push_byte(b - 32u8)
+            } else {
+                out.push_byte(b)
+            }
+            cap_next = false
+        } else if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    as_finish_utf8(out)
+}
+
+/// Converts a hook constant name (for example `"HOOK_TERRAIN_REBUILD"`) to `"on_terrain_rebuild"`.
+pub fn hook_callback_name(const_name: str) -> str {
+    let raw: [u8] = const_name
+    let start: u64 = if raw.len() >= 5u64 && std.bytes.eq(raw[0u64..5u64], "HOOK_") {
+        5u64
+    } else {
+        0u64
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("on_")
+    let i: u64 = start
+    while i < raw.len() {
+        let b: u8 = raw[i]
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    as_finish_utf8(out)
+}
+
+/// Looks up the byte offset of a `HostFrame` field or explicit alias by exact constant name.
+pub fn find_field_offset(schema: AbiSchema, name: str) -> Option<u32> {
+    let i: u64 = 0u64
+    while i < schema.fields.len() {
+        if schema.fields[i].name == name {
+            return .Some(schema.fields[i].offset)
+        }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < schema.field_aliases.len() {
+        if schema.field_aliases[j].name == name {
+            return .Some(schema.field_aliases[j].offset)
+        }
+        j += 1u64
+    }
+    .None
+}
+
+/// Looks up a hook bit index by canonical name or legacy alias.
+pub fn find_hook_bit(schema: AbiSchema, name: str) -> Option<u8> {
+    let i: u64 = 0u64
+    while i < schema.hooks.len() {
+        if schema.hooks[i].name == name {
+            return .Some(schema.hooks[i].bit)
+        }
+        if schema.hooks[i].legacy_alias.len() > 0u64 && schema.hooks[i].legacy_alias == name {
+            return .Some(schema.hooks[i].bit)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Looks up a command opcode by exact constant name.
+pub fn find_cmd_opcode(schema: AbiSchema, name: str) -> Option<u16> {
+    let i: u64 = 0u64
+    while i < schema.cmds.len() {
+        if schema.cmds[i].name == name {
+            return .Some(schema.cmds[i].opcode)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Looks up an event opcode by exact constant name.
+pub fn find_event_opcode(schema: AbiSchema, name: str) -> Option<u16> {
+    let i: u64 = 0u64
+    while i < schema.events.len() {
+        if schema.events[i].name == name {
+            return .Some(schema.events[i].opcode)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Computes the bitmask of hooks in `schema` owned by `domain`.
+pub fn schema_hook_domain_mask(schema: AbiSchema, domain: AbiDomain) -> u64 {
+    let mask: u64 = 0u64
+    let i: u64 = 0u64
+    while i < schema.hooks.len() {
+        if schema.hooks[i].domain == domain && schema.hooks[i].bit < 64u8 {
+            mask = mask | (1u64 << schema.hooks[i].bit.to_u64())
+        }
+        i += 1u64
+    }
+    mask
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic schema hashing and validation
+// ---------------------------------------------------------------------------
+
+priv fn as_finish_utf8(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "<invalid-utf8>",
+    }
+}
+
+priv fn as_is_ident(s: str) -> bool {
+    let raw: [u8] = s
+    if raw.len() == 0u64 {
+        return false
+    }
+    let c0: u8 = raw[0u64]
+    let ok0: bool = (c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z') || c0 == '_'
+    if !ok0 {
+        return false
+    }
+    let i: u64 = 1u64
+    while i < raw.len() {
+        let c: u8 = raw[i]
+        let ok: bool = (c >= 'A' && c <= 'Z')
+            || (c >= 'a' && c <= 'z')
+            || (c >= '0' && c <= '9')
+            || c == '_'
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn as_starts_with(s: str, prefix: str) -> bool {
+    let a: [u8] = s
+    let b: [u8] = prefix
+    if a.len() < b.len() {
+        return false
+    }
+    std.bytes.eq(a[0u64..b.len()], b)
+}
+
+priv fn as_hash_str(mut h: std.hash.Xxh64, s: str) {
+    let raw: [u8] = s
+    let len_buf: [u8; 4] = [0u8; 4]
+    put_u32_le(mut len_buf, 0u64, raw.len().to_u32())
+    h.update(len_buf)
+    h.update(raw)
+}
+
+priv fn as_hash_u8(mut h: std.hash.Xxh64, v: u8) {
+    let buf: [u8; 1] = [v]
+    h.update(buf)
+}
+
+priv fn as_hash_u16(mut h: std.hash.Xxh64, v: u16) {
+    let buf: [u8; 2] = [0u8; 2]
+    put_u16_le(mut buf, 0u64, v)
+    h.update(buf)
+}
+
+priv fn as_hash_u32(mut h: std.hash.Xxh64, v: u32) {
+    let buf: [u8; 4] = [0u8; 4]
+    put_u32_le(mut buf, 0u64, v)
+    h.update(buf)
+}
+
+priv fn as_hash_u64(mut h: std.hash.Xxh64, v: u64) {
+    let buf: [u8; 8] = [0u8; 8]
+    put_u64_le(mut buf, 0u64, v)
+    h.update(buf)
+}
+
+/// Computes the deterministic 64-bit `XXH64` binary-layout fingerprint for `schema`.
+/// Documentation strings are excluded so prose edits never trigger spurious ABI mismatches.
+pub fn compute_abi_schema_hash(schema: AbiSchema) -> u64 {
+    let h: std.hash.Xxh64 = std.hash.Xxh64.new(AS_HASH_SEED)
+    as_hash_str(mut h, "MARROW-ABI-SCHEMA-V2")
+    as_hash_u16(mut h, schema.abi_version)
+    as_hash_u32(mut h, schema.frame_bytes)
+    as_hash_u64(mut h, RING_CACHE_LINE_BYTES)
+    as_hash_u64(mut h, RING_OFF_HEAD)
+    as_hash_u64(mut h, RING_OFF_TAIL)
+    as_hash_u64(mut h, RING_OFF_CAP)
+    as_hash_u64(mut h, RING_OFF_DROPPED)
+    as_hash_u64(mut h, RING_HEADER_BYTES)
+
+    as_hash_str(mut h, "FIELDS")
+    as_hash_u64(mut h, schema.fields.len())
+    let i: u64 = 0u64
+    while i < schema.fields.len() {
+        as_hash_str(mut h, schema.fields[i].name)
+        as_hash_u32(mut h, schema.fields[i].offset)
+        as_hash_u32(mut h, schema.fields[i].size)
+        as_hash_u8(mut h, abi_type_code(schema.fields[i].ty))
+        as_hash_u8(mut h, abi_domain_code(schema.fields[i].domain))
+        as_hash_u16(mut h, schema.fields[i].since_abi)
+        i += 1u64
+    }
+
+    as_hash_str(mut h, "ALIASES")
+    as_hash_u64(mut h, schema.field_aliases.len())
+    i = 0u64
+    while i < schema.field_aliases.len() {
+        as_hash_str(mut h, schema.field_aliases[i].name)
+        as_hash_str(mut h, schema.field_aliases[i].target)
+        as_hash_u32(mut h, schema.field_aliases[i].offset)
+        as_hash_u32(mut h, schema.field_aliases[i].size)
+        as_hash_u8(mut h, abi_type_code(schema.field_aliases[i].ty))
+        as_hash_u8(mut h, abi_domain_code(schema.field_aliases[i].domain))
+        as_hash_u16(mut h, schema.field_aliases[i].since_abi)
+        i += 1u64
+    }
+
+    as_hash_str(mut h, "HOOKS")
+    as_hash_u64(mut h, schema.hooks.len())
+    i = 0u64
+    while i < schema.hooks.len() {
+        as_hash_u8(mut h, schema.hooks[i].bit)
+        as_hash_str(mut h, schema.hooks[i].name)
+        as_hash_str(mut h, schema.hooks[i].legacy_alias)
+        as_hash_str(mut h, schema.hooks[i].fn_name)
+        as_hash_u8(mut h, abi_domain_code(schema.hooks[i].domain))
+        as_hash_u64(mut h, schema.hooks[i].required_caps)
+        i += 1u64
+    }
+
+    as_hash_str(mut h, "CMDS")
+    as_hash_u64(mut h, schema.cmds.len())
+    i = 0u64
+    while i < schema.cmds.len() {
+        as_hash_u16(mut h, schema.cmds[i].opcode)
+        as_hash_str(mut h, schema.cmds[i].name)
+        as_hash_u16(mut h, schema.cmds[i].payload_bytes)
+        as_hash_u8(mut h, abi_domain_code(schema.cmds[i].domain))
+        as_hash_u64(mut h, schema.cmds[i].required_cap)
+        i += 1u64
+    }
+
+    as_hash_str(mut h, "EVENTS")
+    as_hash_u64(mut h, schema.events.len())
+    i = 0u64
+    while i < schema.events.len() {
+        as_hash_u16(mut h, schema.events[i].opcode)
+        as_hash_str(mut h, schema.events[i].name)
+        as_hash_u16(mut h, schema.events[i].payload_bytes)
+        as_hash_u8(mut h, abi_domain_code(schema.events[i].domain))
+        i += 1u64
+    }
+
+    as_hash_str(mut h, "HOST_CAPS")
+    as_hash_u64(mut h, schema.host_caps.len())
+    i = 0u64
+    while i < schema.host_caps.len() {
+        as_hash_u8(mut h, schema.host_caps[i].bit)
+        as_hash_str(mut h, schema.host_caps[i].name)
+        i += 1u64
+    }
+
+    as_hash_str(mut h, "HOST_FLAGS")
+    as_hash_u64(mut h, schema.host_flags.len())
+    i = 0u64
+    while i < schema.host_flags.len() {
+        as_hash_u8(mut h, schema.host_flags[i].bit)
+        as_hash_str(mut h, schema.host_flags[i].name)
+        i += 1u64
+    }
+
+    as_hash_str(mut h, "OUT_FLAGS")
+    as_hash_u64(mut h, schema.out_flags.len())
+    i = 0u64
+    while i < schema.out_flags.len() {
+        as_hash_u8(mut h, schema.out_flags[i].bit)
+        as_hash_str(mut h, schema.out_flags[i].name)
+        i += 1u64
+    }
+
+    as_hash_str(mut h, "BMOD_OPS")
+    as_hash_u64(mut h, schema.bmod_ops.len())
+    i = 0u64
+    while i < schema.bmod_ops.len() {
+        as_hash_u64(mut h, schema.bmod_ops[i].value)
+        as_hash_str(mut h, schema.bmod_ops[i].name)
+        i += 1u64
+    }
+
+    as_hash_str(mut h, "QUERIES")
+    as_hash_u64(mut h, schema.queries.len())
+    i = 0u64
+    while i < schema.queries.len() {
+        as_hash_u64(mut h, schema.queries[i].value)
+        as_hash_str(mut h, schema.queries[i].name)
+        i += 1u64
+    }
+
+    h.finish()
+}
+
+priv fn as_check_flags(flags: [AbiFlagSpec], max_bit: u8, label: str) -> Result<(), str> {
+    let seen_bits: u64 = 0u64
+    let i: u64 = 0u64
+    while i < flags.len() {
+        if !as_is_ident(flags[i].name) {
+            return .Err("invalid flag identifier in $label: ${flags[i].name}")
+        }
+        if flags[i].bit >= max_bit {
+            return .Err("flag bit out of range in $label: ${flags[i].name}")
+        }
+        let mask: u64 = 1u64 << flags[i].bit.to_u64()
+        if (seen_bits & mask) != 0u64 {
+            return .Err("duplicate flag bit in $label: ${flags[i].name}")
+        }
+        seen_bits = seen_bits | mask
+        let j: u64 = i + 1u64
+        while j < flags.len() {
+            if flags[i].name == flags[j].name {
+                return .Err("duplicate flag name in $label: ${flags[i].name}")
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    .Ok(())
+}
+
+priv fn as_check_ops(ops: [AbiOpSpec], label: str) -> Result<(), str> {
+    let i: u64 = 0u64
+    while i < ops.len() {
+        if !as_is_ident(ops[i].name) {
+            return .Err("invalid op identifier in $label: ${ops[i].name}")
+        }
+        let j: u64 = i + 1u64
+        while j < ops.len() {
+            if ops[i].name == ops[j].name {
+                return .Err("duplicate op name in $label: ${ops[i].name}")
+            }
+            if ops[i].value == ops[j].value {
+                return .Err("duplicate op value in $label: ${ops[i].name} and ${ops[j].name}")
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    .Ok(())
+}
+
+priv fn as_expect_field(schema: AbiSchema, name: str, want: u64) -> Result<(), str> {
+    match find_field_offset(schema, name) {
+        .None => .Err("missing legacy HostFrame field: $name"),
+        .Some(got) => {
+            if got.to_u64() != want {
+                .Err("HostFrame field offset drift for $name")
+            } else {
+                .Ok(())
+            }
+        }
+    }
+}
+
+priv fn as_expect_hook(schema: AbiSchema, name: str, want_mask: u64) -> Result<(), str> {
+    match find_hook_bit(schema, name) {
+        .None => .Err("missing legacy hook: $name"),
+        .Some(bit) => {
+            if bit >= 64u8 || (1u64 << bit.to_u64()) != want_mask {
+                .Err("hook bit drift for $name")
+            } else {
+                .Ok(())
+            }
+        }
+    }
+}
+
+priv fn as_expect_cmd(schema: AbiSchema, name: str, want: u16) -> Result<(), str> {
+    match find_cmd_opcode(schema, name) {
+        .None => .Err("missing legacy command: $name"),
+        .Some(got) => {
+            if got != want {
+                .Err("command opcode drift for $name")
+            } else {
+                .Ok(())
+            }
+        }
+    }
+}
+
+priv fn as_expect_event(schema: AbiSchema, name: str, want: u16) -> Result<(), str> {
+    match find_event_opcode(schema, name) {
+        .None => .Err("missing legacy event: $name"),
+        .Some(got) => {
+            if got != want {
+                .Err("event opcode drift for $name")
+            } else {
+                .Ok(())
+            }
+        }
+    }
+}
+
+priv fn as_expect_flag(flags: [AbiFlagSpec], name: str, want_mask: u64) -> Result<(), str> {
+    let i: u64 = 0u64
+    while i < flags.len() {
+        if flags[i].name == name {
+            if flags[i].bit >= 64u8 || (1u64 << flags[i].bit.to_u64()) != want_mask {
+                return .Err("flag bit drift for $name")
+            }
+            return .Ok(())
+        }
+        i += 1u64
+    }
+    .Err("missing legacy flag: $name")
+}
+
+priv fn as_expect_op(ops: [AbiOpSpec], name: str, want: u64) -> Result<(), str> {
+    let i: u64 = 0u64
+    while i < ops.len() {
+        if ops[i].name == name {
+            if ops[i].value != want {
+                return .Err("op value drift for $name")
+            }
+            return .Ok(())
+        }
+        i += 1u64
+    }
+    .Err("missing legacy op: $name")
+}
+
+priv fn as_verify_lib_parity(schema: AbiSchema) -> Result<(), str> {
+    if schema.frame_bytes.to_u64() != HOST_FRAME_BYTES {
+        return .Err("frame_bytes does not match HOST_FRAME_BYTES")
+    }
+    if RING_OFF_HEAD != 0u64 || RING_OFF_TAIL != 64u64 || RING_OFF_CAP != 128u64 || RING_OFF_DROPPED != 136u64 || RING_HEADER_BYTES != 192u64 {
+        return .Err("DualRingHeader offsets mismatch")
+    }
+
+    // All 132 existing HostFrame HF_* offsets from wire/lib.blood.
+    match as_expect_field(schema, "HF_MAGIC", HF_MAGIC) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_ABI_VERSION", HF_ABI_VERSION) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_MC_VERSION_ID", HF_MC_VERSION_ID) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_HOST_FLAGS", HF_HOST_FLAGS) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_ACTIVE_HOOKS_MASK", HF_ACTIVE_HOOKS_MASK) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_OUT_FLAGS", HF_OUT_FLAGS) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_TRAP_COUNT", HF_TRAP_COUNT) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_FRAME_INDEX", HF_FRAME_INDEX) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_SERVER_TICK", HF_SERVER_TICK) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_WALL_TIME_NS", HF_WALL_TIME_NS) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_DT_SEC", HF_DT_SEC) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_PARTIAL_TICK", HF_PARTIAL_TICK) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_FB_WIDTH", HF_FB_WIDTH) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_FB_HEIGHT", HF_FB_HEIGHT) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_WIN_WIDTH", HF_WIN_WIDTH) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_WIN_HEIGHT", HF_WIN_HEIGHT) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_GUI_SCALE", HF_GUI_SCALE) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_FOV_DEG", HF_FOV_DEG) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_MAIN_FBO_ID", HF_MAIN_FBO_ID) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_MAIN_COLOR_TEX", HF_MAIN_COLOR_TEX) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_MAIN_DEPTH_TEX", HF_MAIN_DEPTH_TEX) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_DEPTH_IS_RBO", HF_DEPTH_IS_RBO) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_EVENT_RING_ADDR", HF_EVENT_RING_ADDR) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_CMD_RING_ADDR", HF_CMD_RING_ADDR) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_PACKET_ARENA_ADDR", HF_PACKET_ARENA_ADDR) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_GBUFFER_FBO", HF_GBUFFER_FBO) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_COLORTEX0", HF_COLORTEX0) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_COLORTEX1", HF_COLORTEX1) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_COLORTEX2", HF_COLORTEX2) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_DEPTHTEX1", HF_DEPTHTEX1) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_SHADOW_FBO", HF_SHADOW_FBO) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_SHADOW_TEX", HF_SHADOW_TEX) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_HDR_COPY_TEX", HF_HDR_COPY_TEX) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_ACTIVE_PACK_IDX", HF_ACTIVE_PACK_IDX) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_DRAWER_OPEN", HF_DRAWER_OPEN) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_ITEM_SHEET_TEX", HF_ITEM_SHEET_TEX) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_ITEM_SHEET_GEN", HF_ITEM_SHEET_GEN) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_LIGHTMAP_TEX_ID", HF_LIGHTMAP_TEX_ID) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_TERRAIN_ATLAS_TEX", HF_TERRAIN_ATLAS_TEX) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_MC_CONTAINER_RECT", HF_MC_CONTAINER_RECT) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_MAIN_CHUNK_BUF_ADDR", HF_MAIN_CHUNK_BUF_ADDR) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_BAKE_ICON_COUNT", HF_BAKE_ICON_COUNT) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_BAKE_ICON_CAP", HF_BAKE_ICON_CAP) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_CFG_GENERATION", HF_CFG_GENERATION) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_HELD_ITEM_HASH", HF_HELD_ITEM_HASH) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_HELD_ITEM_COUNT", HF_HELD_ITEM_COUNT) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_CLICKED_FACE", HF_CLICKED_FACE) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_PLAYER_INV_ADDR", HF_PLAYER_INV_ADDR) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_PLAYER_INV_GEN", HF_PLAYER_INV_GEN) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_INTERACT_FLAGS", HF_INTERACT_FLAGS) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_CAM_POS", HF_CAM_POS) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_PREV_CAM_POS", HF_PREV_CAM_POS) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_CAM_YAW", HF_CAM_YAW) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_CAM_PITCH", HF_CAM_PITCH) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_CAM_ROLL", HF_CAM_ROLL) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_SUN_ANGLE_RAD", HF_SUN_ANGLE_RAD) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_WORLD_TIME_TICKS", HF_WORLD_TIME_TICKS) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_RAIN_STRENGTH", HF_RAIN_STRENGTH) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_THUNDER_STRENGTH", HF_THUNDER_STRENGTH) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_DIMENSION_ID", HF_DIMENSION_ID) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_EYE_IN_WATER", HF_EYE_IN_WATER) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_EYE_BLOCK_LIGHT", HF_EYE_BLOCK_LIGHT) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_EYE_SKY_LIGHT", HF_EYE_SKY_LIGHT) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_NIGHT_VISION", HF_NIGHT_VISION) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_HELD_LIGHT", HF_HELD_LIGHT) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_PLAYER_HEALTH", HF_PLAYER_HEALTH) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_PLAYER_FOOD", HF_PLAYER_FOOD) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_MOUSE_X", HF_MOUSE_X) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_MOUSE_Y", HF_MOUSE_Y) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_SCROLL_DX", HF_SCROLL_DX) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_SCROLL_DY", HF_SCROLL_DY) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_MOUSE_BUTTONS", HF_MOUSE_BUTTONS) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_CURSOR_GRABBED", HF_CURSOR_GRABBED) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_MC_SCREEN_OPEN", HF_MC_SCREEN_OPEN) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_CHUNK_DIRTY", HF_CHUNK_DIRTY) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_KEY_BITMAP", HF_KEY_BITMAP) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_PLAYER_BLOCK_POS", HF_PLAYER_BLOCK_POS) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_TARGET_BLOCK_ID", HF_TARGET_BLOCK_ID) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_LOCAL_PLAYER_ENTITY", HF_LOCAL_PLAYER_ENTITY) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_TARGET_ENTITY_ID", HF_TARGET_ENTITY_ID) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_TARGET_BLOCK_FACE", HF_TARGET_BLOCK_FACE) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_KEY_MODS_MASK", HF_KEY_MODS_MASK) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_PERM_LEVEL", HF_PERM_LEVEL) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_GBUFFER_MV", HF_GBUFFER_MV) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_GBUFFER_PROJ", HF_GBUFFER_PROJ) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_GBUFFER_MV_INV", HF_GBUFFER_MV_INV) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_GBUFFER_PROJ_INV", HF_GBUFFER_PROJ_INV) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_FRUSTUM_PLANES", HF_FRUSTUM_PLANES) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_OUT_FOV_SCALE", HF_OUT_FOV_SCALE) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_OUT_FREECAM_ACTIVE", HF_OUT_FREECAM_ACTIVE) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_OUT_FREECAM_POS", HF_OUT_FREECAM_POS) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_OUT_FREECAM_YAW_PITCH", HF_OUT_FREECAM_YAW_PITCH) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_OUT_MOVE_FLAGS", HF_OUT_MOVE_FLAGS) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_OUT_MOVE_FLY_SPEED", HF_OUT_MOVE_FLY_SPEED) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_OUT_MOVE_WALK_MULT", HF_OUT_MOVE_WALK_MULT) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_OUT_MOVE_STEP_H", HF_OUT_MOVE_STEP_H) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_OUT_MOVE_THRUST", HF_OUT_MOVE_THRUST) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_OUT_MOVE_GRAV_MULT", HF_OUT_MOVE_GRAV_MULT) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_OUT_BREAK_SPEED", HF_OUT_BREAK_SPEED) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_HELD_SLOT_FLAGS", HF_HELD_SLOT_FLAGS) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_HELD_STACK", HF_HELD_STACK) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_OUT_FOG_RGBA", HF_OUT_FOG_RGBA) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_BOOT_US", HF_BOOT_US) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_CLOT_MMAP_US", HF_CLOT_MMAP_US) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_DISPATCH_NS", HF_DISPATCH_NS) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_GPU_PASS_NS", HF_GPU_PASS_NS) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_MOD_COUNT", HF_MOD_COUNT) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_QUARANTINED_COUNT", HF_QUARANTINED_COUNT) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_CLOCK_MODE", HF_CLOCK_MODE) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_STEP_REMAINING", HF_STEP_REMAINING) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_VIRTUAL_TIME_NS", HF_VIRTUAL_TIME_NS) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_CONTROL_PORT", HF_CONTROL_PORT) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_FPS_EWMA", HF_FPS_EWMA) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_PER_MOD_US_TOP32", HF_PER_MOD_US_TOP32) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_COMBAT_LOOT_ACTOR", HF_COMBAT_LOOT_ACTOR) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_COMBAT_LOOT_TARGET", HF_COMBAT_LOOT_TARGET) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_COMBAT_LOOT_HASH", HF_COMBAT_LOOT_HASH) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_COMBAT_LOOT_IN_AMT", HF_COMBAT_LOOT_IN_AMT) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_COMBAT_LOOT_OUT_AMT", HF_COMBAT_LOOT_OUT_AMT) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_COMBAT_LOOT_POS64", HF_COMBAT_LOOT_POS64) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_COMBAT_LOOT_LOOTING", HF_COMBAT_LOOT_LOOTING) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_COMBAT_LOOT_FORTUNE", HF_COMBAT_LOOT_FORTUNE) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_COMBAT_LOOT_FLAGS", HF_COMBAT_LOOT_FLAGS) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_COMBAT_LOOT_DROP_COUNT", HF_COMBAT_LOOT_DROP_COUNT) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_COMBAT_LOOT_TICKS_HELD", HF_COMBAT_LOOT_TICKS_HELD) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_COMBAT_LOOT_ACTION_RES", HF_COMBAT_LOOT_ACTION_RES) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_COMBAT_LOOT_DROPS", HF_COMBAT_LOOT_DROPS) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_UBO", HF_UBO) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_STATUS_LEN", HF_STATUS_LEN) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_STATUS_DATA", HF_STATUS_DATA) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_OUT_MOVE_BLOCK", HF_OUT_MOVE_BLOCK) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_field(schema, "HF_COMBAT_LOOT_MAILBOX", HF_COMBAT_LOOT_MAILBOX) { .Err(e) => return .Err(e), .Ok(()) => {} }
+
+    // All 45 existing hook bits 0..44 (checked via legacy names for 40..44 too).
+    match as_expect_hook(schema, "HOOK_INIT", HOOK_INIT) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_hook(schema, "HOOK_SHUTDOWN", HOOK_SHUTDOWN) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_hook(schema, "HOOK_CLIENT_TICK", HOOK_CLIENT_TICK) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_hook(schema, "HOOK_SERVER_TICK", HOOK_SERVER_TICK) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_hook(schema, "HOOK_FRAME_BEGIN", HOOK_FRAME_BEGIN) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_hook(schema, "HOOK_WORLD_POST", HOOK_WORLD_POST) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_hook(schema, "HOOK_HUD_2D", HOOK_HUD_2D) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_hook(schema, "HOOK_FRAME_END", HOOK_FRAME_END) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_hook(schema, "HOOK_INPUT", HOOK_INPUT) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_hook(schema, "HOOK_RESIZE", HOOK_RESIZE) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_hook(schema, "HOOK_CHUNK_GEN", HOOK_CHUNK_GEN) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_hook(schema, "HOOK_PLAYER_JOIN", HOOK_PLAYER_JOIN) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_hook(schema, "HOOK_PLAYER_LEAVE", HOOK_PLAYER_LEAVE) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_hook(schema, "HOOK_NET_C2S", HOOK_NET_C2S) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_hook(schema, "HOOK_NET_S2C", HOOK_NET_S2C) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_hook(schema, "HOOK_WORLD_SHADOW", HOOK_WORLD_SHADOW) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_hook(schema, "HOOK_WORLD_GBUFFER", HOOK_WORLD_GBUFFER) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_hook(schema, "HOOK_WORLD_DEFERRED", HOOK_WORLD_DEFERRED) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_hook(schema, "HOOK_WORLD_TRANSLUCENT", HOOK_WORLD_TRANSLUCENT) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_hook(schema, "HOOK_REGISTER_CONTENT", HOOK_REGISTER_CONTENT) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_hook(schema, "HOOK_BLOCK_PLACE", HOOK_BLOCK_PLACE) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_hook(schema, "HOOK_BLOCK_BREAK", HOOK_BLOCK_BREAK) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_hook(schema, "HOOK_BLOCK_INTERACT", HOOK_BLOCK_INTERACT) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_hook(schema, "HOOK_CHUNK_LOAD", HOOK_CHUNK_LOAD) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_hook(schema, "HOOK_CHUNK_UNLOAD", HOOK_CHUNK_UNLOAD) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_hook(schema, "HOOK_WORLD_LOAD", HOOK_WORLD_LOAD) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_hook(schema, "HOOK_WORLD_SAVE", HOOK_WORLD_SAVE) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_hook(schema, "HOOK_WORLD_RENDER_INSTANCED", HOOK_WORLD_RENDER_INSTANCED) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_hook(schema, "HOOK_CHUNK_NOISE", HOOK_CHUNK_NOISE) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_hook(schema, "HOOK_CHUNK_SURFACE", HOOK_CHUNK_SURFACE) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_hook(schema, "HOOK_CHUNK_CARVE", HOOK_CHUNK_CARVE) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_hook(schema, "HOOK_CHUNK_DECORATE", HOOK_CHUNK_DECORATE) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_hook(schema, "HOOK_PORTAL_IGNITE", HOOK_PORTAL_IGNITE) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_hook(schema, "HOOK_ENTITY_TICK", HOOK_ENTITY_TICK) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_hook(schema, "HOOK_COMBAT_DAMAGE", HOOK_COMBAT_DAMAGE) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_hook(schema, "HOOK_ITEM_ACTION", HOOK_ITEM_ACTION) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_hook(schema, "HOOK_EFFECT_TICK", HOOK_EFFECT_TICK) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_hook(schema, "HOOK_LOOT_MODIFY", HOOK_LOOT_MODIFY) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_hook(schema, "HOOK_CONFIG_RELOAD", HOOK_CONFIG_RELOAD) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_hook(schema, "HOOK_COMMAND_EXEC", HOOK_COMMAND_EXEC) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_hook(schema, "HOOK_VESSEL_TERRAIN_REBUILD", HOOK_VESSEL_TERRAIN_REBUILD) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_hook(schema, "HOOK_VESSEL_TERRAIN_DRAW", HOOK_VESSEL_TERRAIN_DRAW) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_hook(schema, "HOOK_VESSEL_ENTITY_CULL", HOOK_VESSEL_ENTITY_CULL) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_hook(schema, "HOOK_VESSEL_HUD_CACHE", HOOK_VESSEL_HUD_CACHE) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_hook(schema, "HOOK_VESSEL_STATE_DEDUP", HOOK_VESSEL_STATE_DEDUP) { .Err(e) => return .Err(e), .Ok(()) => {} }
+
+    // All 23 existing EV_* discriminants.
+    match as_expect_event(schema, "EV_KEY", EV_KEY) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_event(schema, "EV_CHAR", EV_CHAR) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_event(schema, "EV_MOUSE_BTN", EV_MOUSE_BTN) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_event(schema, "EV_SCROLL", EV_SCROLL) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_event(schema, "EV_BLOCK_BREAK", EV_BLOCK_BREAK) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_event(schema, "EV_BLOCK_PLACE", EV_BLOCK_PLACE) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_event(schema, "EV_PLAYER_JOIN", EV_PLAYER_JOIN) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_event(schema, "EV_PLAYER_LEAVE", EV_PLAYER_LEAVE) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_event(schema, "EV_CHUNK_LOAD", EV_CHUNK_LOAD) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_event(schema, "EV_CHUNK_UNLOAD", EV_CHUNK_UNLOAD) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_event(schema, "EV_BLOCK_INTERACT", EV_BLOCK_INTERACT) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_event(schema, "EV_NEIGHBOR_CHANGED", EV_NEIGHBOR_CHANGED) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_event(schema, "EV_INVENTORY_DELTA", EV_INVENTORY_DELTA) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_event(schema, "EV_COMMAND_EXEC", EV_COMMAND_EXEC) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_event(schema, "EV_DIM_CHANGE", EV_DIM_CHANGE) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_event(schema, "EV_ENTITY_SPAWN", EV_ENTITY_SPAWN) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_event(schema, "EV_ENTITY_DESPAWN", EV_ENTITY_DESPAWN) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_event(schema, "EV_ENTITY_INTERACT", EV_ENTITY_INTERACT) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_event(schema, "EV_ENTITY_ATTACK", EV_ENTITY_ATTACK) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_event(schema, "EV_ENTITY_DAMAGE", EV_ENTITY_DAMAGE) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_event(schema, "EV_ITEM_USE", EV_ITEM_USE) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_event(schema, "EV_ITEM_MINE", EV_ITEM_MINE) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_event(schema, "EV_LOOT_ROLL", EV_LOOT_ROLL) { .Err(e) => return .Err(e), .Ok(()) => {} }
+
+    // All 32 existing CMD_* opcodes (1..31 + CMD_WRAP).
+    match as_expect_cmd(schema, "CMD_SET_BLOCK", CMD_SET_BLOCK) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_cmd(schema, "CMD_CHAT", CMD_CHAT) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_cmd(schema, "CMD_SOUND", CMD_SOUND) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_cmd(schema, "CMD_TELEPORT", CMD_TELEPORT) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_cmd(schema, "CMD_EXEC", CMD_EXEC) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_cmd(schema, "CMD_CURSOR", CMD_CURSOR) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_cmd(schema, "CMD_NET_SEND", CMD_NET_SEND) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_cmd(schema, "CMD_BLOCK_BATCH", CMD_BLOCK_BATCH) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_cmd(schema, "CMD_INVENTORY_DELTA", CMD_INVENTORY_DELTA) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_cmd(schema, "CMD_DROP_ITEMS", CMD_DROP_ITEMS) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_cmd(schema, "CMD_OPEN_SCREEN", CMD_OPEN_SCREEN) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_cmd(schema, "CMD_PARTICLE_BATCH", CMD_PARTICLE_BATCH) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_cmd(schema, "CMD_DIRTY_CHUNK", CMD_DIRTY_CHUNK) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_cmd(schema, "CMD_BAKE_ICON", CMD_BAKE_ICON) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_cmd(schema, "CMD_CLIPBOARD", CMD_CLIPBOARD) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_cmd(schema, "CMD_ENTITY_SPAWN", CMD_ENTITY_SPAWN) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_cmd(schema, "CMD_ENTITY_DESPAWN", CMD_ENTITY_DESPAWN) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_cmd(schema, "CMD_ENTITY_SYNC", CMD_ENTITY_SYNC) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_cmd(schema, "CMD_APPLY_DAMAGE", CMD_APPLY_DAMAGE) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_cmd(schema, "CMD_EFFECT_SYNC", CMD_EFFECT_SYNC) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_cmd(schema, "CMD_STACK_MUTATE", CMD_STACK_MUTATE) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_cmd(schema, "CMD_GRANT_ADVANCEMENT", CMD_GRANT_ADVANCEMENT) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_cmd(schema, "CMD_ADD_STAT", CMD_ADD_STAT) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_cmd(schema, "CMD_STORAGE_TRANSFER", CMD_STORAGE_TRANSFER) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_cmd(schema, "CMD_SELECT_HOTBAR", CMD_SELECT_HOTBAR) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_cmd(schema, "CMD_SET_PLAYER_SLOT", CMD_SET_PLAYER_SLOT) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_cmd(schema, "CMD_SET_CARRIED", CMD_SET_CARRIED) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_cmd(schema, "CMD_CONSUME_HELD", CMD_CONSUME_HELD) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_cmd(schema, "CMD_DROP_ITEM", CMD_DROP_ITEM) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_cmd(schema, "CMD_SPAWN_WORLD_ITEM", CMD_SPAWN_WORLD_ITEM) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_cmd(schema, "CMD_MARK_SECTION_DIRTY", CMD_MARK_SECTION_DIRTY) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_cmd(schema, "CMD_WRAP", CMD_WRAP) { .Err(e) => return .Err(e), .Ok(()) => {} }
+
+    // Existing HOST_FLAG_* (0..7) and OUT_* (0..11).
+    match as_expect_flag(schema.host_flags.view_of(), "HOST_FLAG_HEADLESS", HOST_FLAG_HEADLESS.to_u64()) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_flag(schema.host_flags.view_of(), "HOST_FLAG_AGENT", HOST_FLAG_AGENT.to_u64()) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_flag(schema.host_flags.view_of(), "HOST_FLAG_SPLASH_DONE", HOST_FLAG_SPLASH_DONE.to_u64()) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_flag(schema.host_flags.view_of(), "HOST_FLAG_SERVER", HOST_FLAG_SERVER.to_u64()) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_flag(schema.host_flags.view_of(), "HOST_FLAG_MACOS", HOST_FLAG_MACOS.to_u64()) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_flag(schema.host_flags.view_of(), "HOST_FLAG_CORE_GL", HOST_FLAG_CORE_GL.to_u64()) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_flag(schema.host_flags.view_of(), "HOST_FLAG_REDUCED_MOTION", HOST_FLAG_REDUCED_MOTION.to_u64()) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_flag(schema.host_flags.view_of(), "HOST_FLAG_HIGH_CONTRAST", HOST_FLAG_HIGH_CONTRAST.to_u64()) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_flag(schema.out_flags.view_of(), "OUT_CANCEL_EVENT", OUT_CANCEL_EVENT.to_u64()) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_flag(schema.out_flags.view_of(), "OUT_GRAB_CURSOR", OUT_GRAB_CURSOR.to_u64()) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_flag(schema.out_flags.view_of(), "OUT_UNGRAB_CURSOR", OUT_UNGRAB_CURSOR.to_u64()) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_flag(schema.out_flags.view_of(), "OUT_DIRTY_CHUNKS", OUT_DIRTY_CHUNKS.to_u64()) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_flag(schema.out_flags.view_of(), "OUT_SCREENSHOT_READY", OUT_SCREENSHOT_READY.to_u64()) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_flag(schema.out_flags.view_of(), "OUT_QUIT", OUT_QUIT.to_u64()) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_flag(schema.out_flags.view_of(), "OUT_CAMERA_OVERRIDE", OUT_CAMERA_OVERRIDE.to_u64()) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_flag(schema.out_flags.view_of(), "OUT_BAKE_ICONS", OUT_BAKE_ICONS.to_u64()) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_flag(schema.out_flags.view_of(), "OUT_MOVEMENT_OVERRIDE", OUT_MOVEMENT_OVERRIDE.to_u64()) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_flag(schema.out_flags.view_of(), "OUT_BREAK_SPEED_OVERRIDE", OUT_BREAK_SPEED_OVERRIDE.to_u64()) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_flag(schema.out_flags.view_of(), "OUT_SET_ANGLES", OUT_SET_ANGLES.to_u64()) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_flag(schema.out_flags.view_of(), "OUT_CANCEL_INTERACT", OUT_CANCEL_INTERACT.to_u64()) { .Err(e) => return .Err(e), .Ok(()) => {} }
+
+    // Existing BMOD_OP_* (0..7) and QUERY_* (1..12).
+    match as_expect_op(schema.bmod_ops.view_of(), "BMOD_OP_ABI_VER", BMOD_OP_ABI_VER) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_op(schema.bmod_ops.view_of(), "BMOD_OP_INIT", BMOD_OP_INIT) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_op(schema.bmod_ops.view_of(), "BMOD_OP_SHUTDOWN", BMOD_OP_SHUTDOWN) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_op(schema.bmod_ops.view_of(), "BMOD_OP_DISPATCH", BMOD_OP_DISPATCH) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_op(schema.bmod_ops.view_of(), "BMOD_OP_SERIALIZE", BMOD_OP_SERIALIZE) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_op(schema.bmod_ops.view_of(), "BMOD_OP_DESERIALIZE", BMOD_OP_DESERIALIZE) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_op(schema.bmod_ops.view_of(), "BMOD_OP_HOOKS_MASK", BMOD_OP_HOOKS_MASK) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_op(schema.bmod_ops.view_of(), "BMOD_OP_EXPORT_VTBL", BMOD_OP_EXPORT_VTBL) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_op(schema.queries.view_of(), "QUERY_BOOT_US", QUERY_BOOT_US) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_op(schema.queries.view_of(), "QUERY_LAST_ERROR", QUERY_LAST_ERROR) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_op(schema.queries.view_of(), "QUERY_MOD_LIST_JSON", QUERY_MOD_LIST_JSON) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_op(schema.queries.view_of(), "QUERY_CLASS_PATCH", QUERY_CLASS_PATCH) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_op(schema.queries.view_of(), "QUERY_ASSET_BYTES", QUERY_ASSET_BYTES) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_op(schema.queries.view_of(), "QUERY_UI_TREE_JSON", QUERY_UI_TREE_JSON) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_op(schema.queries.view_of(), "QUERY_CLOT_SECTION", QUERY_CLOT_SECTION) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_op(schema.queries.view_of(), "QUERY_BIN_SUBTABLE", QUERY_BIN_SUBTABLE) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_op(schema.queries.view_of(), "QUERY_ASSET_LIST", QUERY_ASSET_LIST) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_op(schema.queries.view_of(), "QUERY_MODEL_QUADS", QUERY_MODEL_QUADS) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_op(schema.queries.view_of(), "QUERY_COLUMN_HEIGHT", QUERY_COLUMN_HEIGHT) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_op(schema.queries.view_of(), "QUERY_CMD_TREE", QUERY_CMD_TREE) { .Err(e) => return .Err(e), .Ok(()) => {} }
+
+    .Ok(())
+}
+
+/// Validates `schema` for structural soundness and exact parity with `wire/lib.blood`.
+///
+/// Checks:
+/// - Valid ASCII identifiers, non-empty docs, valid `since_abi` range, and `frame_bytes == 4096`.
+/// - Natural alignment, type-valid positive sizes, and in-bounds offsets for every field and alias.
+/// - Zero duplicate names across fields and explicit aliases, and zero accidental byte overlap
+///   between canonical fields.
+/// - Every explicit `AbiFieldAlias` resolves to an existing canonical field at the same offset
+///   with `size >= target.size`.
+/// - Hook bits in `0..63`, zero duplicate bits/names/legacy aliases/`fn_name`s, and valid `required_caps`.
+/// - Zero duplicate command or event opcodes/names, non-zero opcodes, and valid `required_cap`.
+/// - Exact parity against all existing `wire/lib.blood` offsets, hooks `0..44`, events `1..23`,
+///   commands `1..31` + `0xFFFF`, host/out flags, `BMOD_OP_*`, and `QUERY_*`.
+///
+/// Returns the deterministic 64-bit `abi_schema_hash` on success.
+pub fn validate_abi_schema(schema: AbiSchema) -> Result<u64, str> {
+    if schema.abi_version == 0u16 {
+        return .Err("abi_version must be >= 1")
+    }
+    if schema.frame_bytes == 0u32 {
+        return .Err("frame_bytes must be > 0")
+    }
+    let frame_len: u64 = schema.frame_bytes.to_u64()
+
+    // 1a. Canonical fields: identifier, doc, version, size, alignment, and bounds.
+    let i: u64 = 0u64
+    while i < schema.fields.len() {
+        let f_name: str = schema.fields[i].name.clone()
+        let f_off: u32 = schema.fields[i].offset
+        let f_size: u32 = schema.fields[i].size
+        let f_ty: AbiType = schema.fields[i].ty
+        let f_ver: u16 = schema.fields[i].since_abi
+        if !as_is_ident(f_name) {
+            return .Err("invalid field identifier: $f_name")
+        }
+        if schema.fields[i].doc.len() == 0u64 {
+            return .Err("missing doc comment for field: $f_name")
+        }
+        if f_ver == 0u16 || f_ver > schema.abi_version {
+            return .Err("invalid since_abi for field: $f_name")
+        }
+        if !abi_type_valid_size(f_ty, f_size) {
+            return .Err("invalid byte size for field: $f_name")
+        }
+        let align: u32 = abi_type_align(f_ty)
+        if (f_off & (align - 1u32)) != 0u32 {
+            return .Err("misaligned field offset: $f_name")
+        }
+        let f_end: u64 = f_off.to_u64() + f_size.to_u64()
+        if f_end > frame_len {
+            return .Err("field exceeds HostFrame bounds: $f_name")
+        }
+        i += 1u64
+    }
+
+    // 1b. Canonical fields: pairwise name uniqueness and non-overlapping byte ranges.
+    i = 0u64
+    while i < schema.fields.len() {
+        let f_name: str = schema.fields[i].name.clone()
+        let f_start: u64 = schema.fields[i].offset.to_u64()
+        let f_end: u64 = f_start + schema.fields[i].size.to_u64()
+        let j: u64 = i + 1u64
+        while j < schema.fields.len() {
+            if schema.fields[j].name == f_name {
+                return .Err("duplicate field name: $f_name")
+            }
+            let g_start: u64 = schema.fields[j].offset.to_u64()
+            let g_end: u64 = g_start + schema.fields[j].size.to_u64()
+            if f_start < g_end && g_start < f_end {
+                return .Err("overlapping HostFrame fields: $f_name and ${schema.fields[j].name}")
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+
+    // 2. Explicit union and aggregate aliases.
+    i = 0u64
+    while i < schema.field_aliases.len() {
+        let a_name: str = schema.field_aliases[i].name.clone()
+        let a_target: str = schema.field_aliases[i].target.clone()
+        let a_off: u32 = schema.field_aliases[i].offset
+        let a_size: u32 = schema.field_aliases[i].size
+        let a_ty: AbiType = schema.field_aliases[i].ty
+        let a_ver: u16 = schema.field_aliases[i].since_abi
+        if !as_is_ident(a_name) {
+            return .Err("invalid alias identifier: $a_name")
+        }
+        if schema.field_aliases[i].doc.len() == 0u64 {
+            return .Err("missing doc comment for alias: $a_name")
+        }
+        if a_ver == 0u16 || a_ver > schema.abi_version {
+            return .Err("invalid since_abi for alias: $a_name")
+        }
+        if !abi_type_valid_size(a_ty, a_size) {
+            return .Err("invalid byte size for alias: $a_name")
+        }
+        let align: u32 = abi_type_align(a_ty)
+        if (a_off & (align - 1u32)) != 0u32 {
+            return .Err("misaligned alias offset: $a_name")
+        }
+        if a_off.to_u64() + a_size.to_u64() > frame_len {
+            return .Err("alias exceeds HostFrame bounds: $a_name")
+        }
+        let found_target: bool = false
+        let target_off: u32 = 0u32
+        let target_size: u32 = 0u32
+        let k: u64 = 0u64
+        while k < schema.fields.len() {
+            if schema.fields[k].name == a_name {
+                return .Err("alias name duplicates canonical field: $a_name")
+            }
+            if schema.fields[k].name == a_target {
+                found_target = true
+                target_off = schema.fields[k].offset
+                target_size = schema.fields[k].size
+            }
+            k += 1u64
+        }
+        if !found_target {
+            return .Err("alias target does not exist: $a_name -> $a_target")
+        }
+        if a_off != target_off {
+            return .Err("alias offset mismatch: $a_name -> $a_target")
+        }
+        if a_size < target_size {
+            return .Err("alias smaller than target field: $a_name -> $a_target")
+        }
+        let j: u64 = i + 1u64
+        while j < schema.field_aliases.len() {
+            if schema.field_aliases[j].name == a_name {
+                return .Err("duplicate alias name: $a_name")
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+
+    // 3. Hooks: bit uniqueness, name/legacy_alias/fn_name uniqueness, valid required_caps.
+    let seen_hook_bits: u64 = 0u64
+    i = 0u64
+    while i < schema.hooks.len() {
+        let h_name: str = schema.hooks[i].name.clone()
+        let h_legacy: str = schema.hooks[i].legacy_alias.clone()
+        let h_fn: str = schema.hooks[i].fn_name.clone()
+        let h_bit: u8 = schema.hooks[i].bit
+        let h_caps: u64 = schema.hooks[i].required_caps
+        if !as_is_ident(h_name) || !as_starts_with(h_name, "HOOK_") {
+            return .Err("invalid hook identifier: $h_name")
+        }
+        if !as_is_ident(h_fn) {
+            return .Err("invalid hook fn_name: $h_fn")
+        }
+        if h_legacy.len() > 0u64 {
+            if !as_is_ident(h_legacy) || !as_starts_with(h_legacy, "HOOK_") {
+                return .Err("invalid hook legacy_alias: $h_legacy")
+            }
+            if h_legacy == h_name {
+                return .Err("hook legacy_alias duplicates name: $h_name")
+            }
+        }
+        if schema.hooks[i].doc.len() == 0u64 {
+            return .Err("missing doc comment for hook: $h_name")
+        }
+        if h_bit.to_u64() >= HOOK_SLOT_COUNT {
+            return .Err("hook bit out of range (must be < 64): $h_name")
+        }
+        let bit_mask: u64 = 1u64 << h_bit.to_u64()
+        if (seen_hook_bits & bit_mask) != 0u64 {
+            return .Err("duplicate hook bit: $h_name")
+        }
+        seen_hook_bits = seen_hook_bits | bit_mask
+        if (h_caps & (~ABI_CAP_VALID_MASK)) != 0u64 {
+            return .Err("unknown capability bit in hook: $h_name")
+        }
+        let j: u64 = i + 1u64
+        while j < schema.hooks.len() {
+            if schema.hooks[j].name == h_name {
+                return .Err("duplicate hook name: $h_name")
+            }
+            if schema.hooks[j].fn_name == h_fn {
+                return .Err("duplicate hook fn_name: $h_fn")
+            }
+            if h_legacy.len() > 0u64 && schema.hooks[j].name == h_legacy {
+                return .Err("hook legacy_alias collides with hook name: $h_legacy")
+            }
+            if schema.hooks[j].legacy_alias.len() > 0u64 {
+                if schema.hooks[j].legacy_alias == h_name {
+                    return .Err("hook name collides with legacy_alias: $h_name")
+                }
+                if h_legacy.len() > 0u64 && schema.hooks[j].legacy_alias == h_legacy {
+                    return .Err("duplicate hook legacy_alias: $h_legacy")
+                }
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+
+    // 4. Commands: non-zero unique opcodes, unique names, valid required_cap.
+    i = 0u64
+    while i < schema.cmds.len() {
+        let c_name: str = schema.cmds[i].name.clone()
+        let c_op: u16 = schema.cmds[i].opcode
+        if !as_is_ident(c_name) {
+            return .Err("invalid command identifier: $c_name")
+        }
+        if schema.cmds[i].doc.len() == 0u64 {
+            return .Err("missing doc comment for command: $c_name")
+        }
+        if c_op == 0u16 {
+            return .Err("command opcode must be non-zero: $c_name")
+        }
+        if (schema.cmds[i].required_cap & (~ABI_CAP_VALID_MASK)) != 0u64 {
+            return .Err("unknown capability bit in command: $c_name")
+        }
+        let j: u64 = i + 1u64
+        while j < schema.cmds.len() {
+            if schema.cmds[j].name == c_name {
+                return .Err("duplicate command name: $c_name")
+            }
+            if schema.cmds[j].opcode == c_op {
+                return .Err("duplicate command opcode: $c_name and ${schema.cmds[j].name}")
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+
+    // 5. Events: non-zero unique opcodes, unique names.
+    i = 0u64
+    while i < schema.events.len() {
+        let e_name: str = schema.events[i].name.clone()
+        let e_op: u16 = schema.events[i].opcode
+        if !as_is_ident(e_name) {
+            return .Err("invalid event identifier: $e_name")
+        }
+        if schema.events[i].doc.len() == 0u64 {
+            return .Err("missing doc comment for event: $e_name")
+        }
+        if e_op == 0u16 {
+            return .Err("event opcode must be non-zero: $e_name")
+        }
+        let j: u64 = i + 1u64
+        while j < schema.events.len() {
+            if schema.events[j].name == e_name {
+                return .Err("duplicate event name: $e_name")
+            }
+            if schema.events[j].opcode == e_op {
+                return .Err("duplicate event opcode: $e_name and ${schema.events[j].name}")
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+
+    // 6. Flags and opcodes.
+    match as_check_flags(schema.host_caps.view_of(), 64u8, "host_caps") {
+        .Err(e) => return .Err(e),
+        .Ok(()) => {}
+    }
+    match as_check_flags(schema.host_flags.view_of(), 32u8, "host_flags") {
+        .Err(e) => return .Err(e),
+        .Ok(()) => {}
+    }
+    match as_check_flags(schema.out_flags.view_of(), 32u8, "out_flags") {
+        .Err(e) => return .Err(e),
+        .Ok(()) => {}
+    }
+    match as_check_ops(schema.bmod_ops.view_of(), "bmod_ops") {
+        .Err(e) => return .Err(e),
+        .Ok(()) => {}
+    }
+    match as_check_ops(schema.queries.view_of(), "queries") {
+        .Err(e) => return .Err(e),
+        .Ok(()) => {}
+    }
+
+    // 7. Exact parity against existing wire/lib.blood constants.
+    match as_verify_lib_parity(schema) {
+        .Err(e) => return .Err(e),
+        .Ok(()) => {}
+    }
+
+    .Ok(compute_abi_schema_hash(schema))
+}
+
+// ---------------------------------------------------------------------------
+// Canonical schema builders
+// ---------------------------------------------------------------------------
+
+priv fn as_push_f(
+    mut out: Vec<AbiFieldSpec>,
+    name: str,
+    offset: u32,
+    size: u32,
+    ty: AbiType,
+    domain: AbiDomain,
+    since_abi: u16,
+    doc: str,
+) {
+    out.push(AbiFieldSpec { name: name.clone(), offset, size, ty, domain, since_abi, doc: doc.clone() })
+}
+
+priv fn as_push_a(
+    mut out: Vec<AbiFieldAlias>,
+    name: str,
+    target: str,
+    offset: u32,
+    size: u32,
+    ty: AbiType,
+    domain: AbiDomain,
+    since_abi: u16,
+    doc: str,
+) {
+    out.push(AbiFieldAlias { name: name.clone(), target: target.clone(), offset, size, ty, domain, since_abi, doc: doc.clone() })
+}
+
+priv fn as_push_h(
+    mut out: Vec<AbiHookSpec>,
+    bit: u8,
+    name: str,
+    legacy_alias: str,
+    fn_name: str,
+    domain: AbiDomain,
+    required_caps: u64,
+    doc: str,
+) {
+    out.push(AbiHookSpec { bit, name: name.clone(), legacy_alias: legacy_alias.clone(), fn_name: fn_name.clone(), domain, required_caps, doc: doc.clone() })
+}
+
+priv fn as_push_c(
+    mut out: Vec<AbiCmdSpec>,
+    opcode: u16,
+    name: str,
+    payload_bytes: u16,
+    domain: AbiDomain,
+    required_cap: u64,
+    doc: str,
+) {
+    out.push(AbiCmdSpec { opcode, name: name.clone(), payload_bytes, domain, required_cap, doc: doc.clone() })
+}
+
+priv fn as_push_e(
+    mut out: Vec<AbiEventSpec>,
+    opcode: u16,
+    name: str,
+    payload_bytes: u16,
+    domain: AbiDomain,
+    doc: str,
+) {
+    out.push(AbiEventSpec { opcode, name: name.clone(), payload_bytes, domain, doc: doc.clone() })
+}
+
+priv fn as_build_fields() -> Vec<AbiFieldSpec> {
+    let f: Vec<AbiFieldSpec> = Vec.with_capacity<AbiFieldSpec>(140u64)
+    as_push_f(mut f, "HF_MAGIC", 0x000u32, 4u32, .U32, .Shared, 1u16, "magic: u32 (FRAME_MAGIC, MRW1).")
+    as_push_f(mut f, "HF_ABI_VERSION", 0x004u32, 4u32, .U32, .Shared, 1u16, "abi_version: u32 (ABI_VERSION).")
+    as_push_f(mut f, "HF_MC_VERSION_ID", 0x008u32, 4u32, .U32, .Shared, 1u16, "mc_version_id: u32 (MC_1_7_10, MC_1_21_1, or MC_26_1_2).")
+    as_push_f(mut f, "HF_HOST_FLAGS", 0x00Cu32, 4u32, .U32, .Shared, 1u16, "host_flags: u32 (HOST_FLAG_* bitmask).")
+    as_push_f(mut f, "HF_ACTIVE_HOOKS_MASK", 0x010u32, 8u32, .U64, .Shared, 1u16, "active_hooks_mask: u64 (HOOK_* bitmask written by runtime for fast-gate skips).")
+    as_push_f(mut f, "HF_OUT_FLAGS", 0x018u32, 4u32, .U32, .Shared, 1u16, "out_flags: u32 (OUT_* bitmask returned from native to host).")
+    as_push_f(mut f, "HF_TRAP_COUNT", 0x01Cu32, 4u32, .U32, .Shared, 1u16, "trap_count: u32 (cumulative trapped mod invocations).")
+    as_push_f(mut f, "HF_FRAME_INDEX", 0x020u32, 8u32, .U64, .Client, 1u16, "frame_index: u64 (monotonic client frame counter).")
+    as_push_f(mut f, "HF_SERVER_TICK", 0x028u32, 8u32, .U64, .Server, 1u16, "server_tick: u64 (monotonic server tick counter).")
+    as_push_f(mut f, "HF_WALL_TIME_NS", 0x030u32, 8u32, .U64, .Shared, 1u16, "wall_time_ns: u64 (monotonic host wall clock in nanoseconds).")
+    as_push_f(mut f, "HF_DT_SEC", 0x038u32, 4u32, .F32, .Client, 1u16, "dt_sec: f32 (frame delta time in seconds).")
+    as_push_f(mut f, "HF_PARTIAL_TICK", 0x03Cu32, 4u32, .F32, .Client, 1u16, "partial_tick: f32 (sub-tick interpolation factor in [0, 1]).")
+    as_push_f(mut f, "HF_FB_WIDTH", 0x040u32, 4u32, .I32, .Client, 1u16, "fb_width: i32 (main framebuffer width in physical pixels).")
+    as_push_f(mut f, "HF_FB_HEIGHT", 0x044u32, 4u32, .I32, .Client, 1u16, "fb_height: i32 (main framebuffer height in physical pixels).")
+    as_push_f(mut f, "HF_WIN_WIDTH", 0x048u32, 4u32, .I32, .Client, 1u16, "win_width: i32 (window width in logical screen coordinates).")
+    as_push_f(mut f, "HF_WIN_HEIGHT", 0x04Cu32, 4u32, .I32, .Client, 1u16, "win_height: i32 (window height in logical screen coordinates).")
+    as_push_f(mut f, "HF_GUI_SCALE", 0x050u32, 4u32, .F32, .Client, 1u16, "gui_scale: f32 (Minecraft GUI scale factor).")
+    as_push_f(mut f, "HF_FOV_DEG", 0x054u32, 4u32, .F32, .Client, 1u16, "fov_deg: f32 (vertical field of view in degrees).")
+    as_push_f(mut f, "HF_MAIN_FBO_ID", 0x058u32, 4u32, .U32, .Client, 1u16, "main_fbo_id: u32 (OpenGL framebuffer object name for main scene target).")
+    as_push_f(mut f, "HF_MAIN_COLOR_TEX", 0x05Cu32, 4u32, .U32, .Client, 1u16, "main_color_tex: u32 (OpenGL color attachment texture name).")
+    as_push_f(mut f, "HF_MAIN_DEPTH_TEX", 0x060u32, 4u32, .U32, .Client, 1u16, "main_depth_tex: u32 (OpenGL depth attachment texture or renderbuffer name).")
+    as_push_f(mut f, "HF_DEPTH_IS_RBO", 0x064u32, 4u32, .U32, .Client, 1u16, "depth_is_rbo: u32 (1 when main_depth_tex is a renderbuffer needing blit).")
+    as_push_f(mut f, "HF_EVENT_RING_ADDR", 0x068u32, 8u32, .Ptr, .Shared, 1u16, "event_ring_addr: u64 (legacy v1 unified 64 KiB EventRing native address).")
+    as_push_f(mut f, "HF_CMD_RING_ADDR", 0x070u32, 8u32, .Ptr, .Shared, 1u16, "cmd_ring_addr: u64 (legacy v1 unified 64 KiB CmdRing native address).")
+    as_push_f(mut f, "HF_PACKET_ARENA_ADDR", 0x078u32, 8u32, .Ptr, .Shared, 1u16, "packet_arena_addr: u64 (native address of the 256 KiB PacketArena).")
+    as_push_f(mut f, "HF_GBUFFER_FBO", 0x080u32, 4u32, .U32, .Client, 1u16, "gbuffer_fbo: u32 (standalone MRT G-buffer FBO).")
+    as_push_f(mut f, "HF_COLORTEX0", 0x084u32, 4u32, .U32, .Client, 1u16, "colortex0: u32 (standalone MRT albedo/color texture 0).")
+    as_push_f(mut f, "HF_COLORTEX1", 0x088u32, 4u32, .U32, .Client, 1u16, "colortex1: u32 (standalone MRT normal/color texture 1).")
+    as_push_f(mut f, "HF_COLORTEX2", 0x08Cu32, 4u32, .U32, .Client, 1u16, "colortex2: u32 (standalone MRT light/material texture 2).")
+    as_push_f(mut f, "HF_DEPTHTEX1", 0x090u32, 4u32, .U32, .Client, 1u16, "depthtex1: u32 (standalone opaque depth texture).")
+    as_push_f(mut f, "HF_SHADOW_FBO", 0x094u32, 4u32, .U32, .Client, 1u16, "shadow_fbo: u32 (standalone shadow pass FBO).")
+    as_push_f(mut f, "HF_SHADOW_TEX", 0x098u32, 4u32, .U32, .Client, 1u16, "shadow_tex: u32 (standalone shadow map texture).")
+    as_push_f(mut f, "HF_HDR_COPY_TEX", 0x09Cu32, 4u32, .U32, .Client, 1u16, "hdr_copy_tex: u32 (standalone HDR copy texture for refraction).")
+    as_push_f(mut f, "HF_ACTIVE_PACK_IDX", 0x0A0u32, 4u32, .U32, .Client, 1u16, "active_pack_idx: u32 (currently active shader pack index).")
+    as_push_f(mut f, "HF_DRAWER_OPEN", 0x0A4u32, 4u32, .U32, .Client, 1u16, "drawer_open: u32 (1 when the native B drawer is open).")
+    as_push_f(mut f, "HF_ITEM_SHEET_TEX", 0x0A8u32, 4u32, .U32, .Client, 1u16, "item_sheet_tex: u32 (1024x1024 uItemSheet OpenGL texture handle).")
+    as_push_f(mut f, "HF_ITEM_SHEET_GEN", 0x0ACu32, 4u32, .U32, .Client, 1u16, "item_sheet_gen: u32 (monotonic generation counter for uItemSheet bakes).")
+    as_push_f(mut f, "HF_LIGHTMAP_TEX_ID", 0x0B0u32, 4u32, .U32, .Client, 1u16, "lightmap_tex_id: u32 (vanilla Minecraft lightmap OpenGL texture handle).")
+    as_push_f(mut f, "HF_TERRAIN_ATLAS_TEX", 0x0B4u32, 4u32, .U32, .Client, 1u16, "terrain_atlas_tex: u32 (vanilla Minecraft stitched block/terrain atlas texture handle).")
+    as_push_f(mut f, "HF_MC_CONTAINER_RECT", 0x0B8u32, 16u32, .Vec4I32, .Client, 1u16, "mc_container_rect: [i32; 4] (active vanilla container screen bounds x, y, w, h).")
+    as_push_f(mut f, "HF_MAIN_CHUNK_BUF_ADDR", 0x0C8u32, 8u32, .Ptr, .Server, 1u16, "main_chunk_buf_addr: u64 (native address of main-thread 256 KiB ChunkBuf).")
+    as_push_f(mut f, "HF_BAKE_ICON_COUNT", 0x0D0u32, 2u32, .U16, .Client, 1u16, "bake_icon_count: u16 (queued/baked icon cells in uItemSheet).")
+    as_push_f(mut f, "HF_BAKE_ICON_CAP", 0x0D2u32, 2u32, .U16, .Client, 1u16, "bake_icon_cap: u16 (capacity of uItemSheet icon cells; canonical 256).")
+    as_push_f(mut f, "HF_CFG_GENERATION", 0x0D4u32, 4u32, .U32, .Shared, 1u16, "cfg_generation: u32 (monotonic generation counter bumped on config reload).")
+    as_push_f(mut f, "HF_HELD_ITEM_HASH", 0x0D8u32, 8u32, .U64, .Client, 1u16, "held_item_hash: u64 (xxh64 hash of active held item ID, or 0 when empty).")
+    as_push_f(mut f, "HF_HELD_ITEM_COUNT", 0x0E0u32, 4u32, .I32, .Client, 1u16, "held_item_count: i32 (stack count of active held item, or 0 when empty).")
+    as_push_f(mut f, "HF_CLICKED_FACE", 0x0E4u32, 4u32, .I32, .Client, 1u16, "clicked_face: i32 (interacted block face index 0..5, or -1 when none).")
+    as_push_f(mut f, "HF_PLAYER_INV_ADDR", 0x0E8u32, 8u32, .Ptr, .Shared, 1u16, "player_inv_addr: u64 (native address of mirrored local player inventory buffer, or 0).")
+    as_push_f(mut f, "HF_PLAYER_INV_GEN", 0x0F0u32, 4u32, .U32, .Shared, 1u16, "player_inv_gen: u32 (monotonic generation bumped when player inventory changes).")
+    as_push_f(mut f, "HF_INTERACT_FLAGS", 0x0F4u32, 4u32, .U32, .Client, 1u16, "interact_flags: u32 (bit 0 = sneaking, bit 1 = offhand).")
+    as_push_f(mut f, "HF_HOST_CAPS_MASK", 0x0F8u32, 8u32, .U64, .Shared, 2u16, "host_caps_mask: u64 (HCAP_* bitmask advertised by host at bootstrap).")
+    as_push_f(mut f, "HF_CAM_POS", 0x100u32, 24u32, .Vec3F64, .Client, 1u16, "cam_pos: [f64; 3] (world-space camera position x, y, z).")
+    as_push_f(mut f, "HF_PREV_CAM_POS", 0x118u32, 24u32, .Vec3F64, .Client, 1u16, "prev_cam_pos: [f64; 3] (previous frame world-space camera position).")
+    as_push_f(mut f, "HF_CAM_YAW", 0x130u32, 4u32, .F32, .Client, 1u16, "cam_yaw: f32 (camera yaw angle in degrees).")
+    as_push_f(mut f, "HF_CAM_PITCH", 0x134u32, 4u32, .F32, .Client, 1u16, "cam_pitch: f32 (camera pitch angle in degrees).")
+    as_push_f(mut f, "HF_CAM_ROLL", 0x138u32, 4u32, .F32, .Client, 1u16, "cam_roll: f32 (camera roll angle in degrees).")
+    as_push_f(mut f, "HF_SUN_ANGLE_RAD", 0x13Cu32, 4u32, .F32, .Client, 1u16, "sun_angle_rad: f32 (celestial sun angle in radians).")
+    as_push_f(mut f, "HF_WORLD_TIME_TICKS", 0x140u32, 8u32, .I64, .Client, 1u16, "world_time_ticks: i64 (world time in game ticks).")
+    as_push_f(mut f, "HF_RAIN_STRENGTH", 0x148u32, 4u32, .F32, .Client, 1u16, "rain_strength: f32 (rain intensity in [0, 1]).")
+    as_push_f(mut f, "HF_THUNDER_STRENGTH", 0x14Cu32, 4u32, .F32, .Client, 1u16, "thunder_strength: f32 (thunder intensity in [0, 1]).")
+    as_push_f(mut f, "HF_DIMENSION_ID", 0x150u32, 4u32, .I32, .Client, 1u16, "dimension_id: i32 (0 Overworld, -1 Nether, 1 End).")
+    as_push_f(mut f, "HF_EYE_IN_WATER", 0x154u32, 4u32, .U32, .Client, 1u16, "eye_in_water: u32 (non-zero when camera eye is submerged in fluid).")
+    as_push_f(mut f, "HF_EYE_BLOCK_LIGHT", 0x158u32, 4u32, .U32, .Client, 1u16, "eye_block_light: u32 (block light level at camera eye).")
+    as_push_f(mut f, "HF_EYE_SKY_LIGHT", 0x15Cu32, 4u32, .U32, .Client, 1u16, "eye_sky_light: u32 (sky light level at camera eye).")
+    as_push_f(mut f, "HF_NIGHT_VISION", 0x160u32, 4u32, .F32, .Client, 1u16, "night_vision: f32 (night vision effect strength in [0, 1]).")
+    as_push_f(mut f, "HF_HELD_LIGHT", 0x164u32, 4u32, .F32, .Client, 1u16, "held_light: f32 (held item dynamic light emission in [0, 1]).")
+    as_push_f(mut f, "HF_PLAYER_HEALTH", 0x168u32, 4u32, .F32, .Client, 1u16, "player_health: f32 (local player health points).")
+    as_push_f(mut f, "HF_PLAYER_FOOD", 0x16Cu32, 4u32, .I32, .Client, 1u16, "player_food: i32 (local player food/hunger level).")
+    as_push_f(mut f, "HF_MOUSE_X", 0x170u32, 4u32, .F32, .Client, 1u16, "mouse_x: f32 (cursor X position in logical window coordinates).")
+    as_push_f(mut f, "HF_MOUSE_Y", 0x174u32, 4u32, .F32, .Client, 1u16, "mouse_y: f32 (cursor Y position in logical window coordinates).")
+    as_push_f(mut f, "HF_SCROLL_DX", 0x178u32, 4u32, .F32, .Client, 1u16, "scroll_dx: f32 (horizontal scroll delta accumulated since last frame).")
+    as_push_f(mut f, "HF_SCROLL_DY", 0x17Cu32, 4u32, .F32, .Client, 1u16, "scroll_dy: f32 (vertical scroll delta accumulated since last frame).")
+    as_push_f(mut f, "HF_MOUSE_BUTTONS", 0x180u32, 4u32, .U32, .Client, 1u16, "mouse_buttons: u32 (bitmask of currently depressed mouse buttons).")
+    as_push_f(mut f, "HF_CURSOR_GRABBED", 0x184u32, 4u32, .U32, .Client, 1u16, "cursor_grabbed: u32 (1 when Minecraft currently grabs the mouse cursor).")
+    as_push_f(mut f, "HF_MC_SCREEN_OPEN", 0x188u32, 4u32, .U32, .Client, 1u16, "mc_screen_open: u32 (1 when a Minecraft GUI screen is open).")
+    as_push_f(mut f, "HF_CHUNK_DIRTY", 0x18Cu32, 4u32, .U32, .Client, 1u16, "chunk_dirty: u32 (non-zero when chunks rebuilt since previous frame).")
+    as_push_f(mut f, "HF_KEY_BITMAP", 0x190u32, 64u32, .U64Array, .Client, 1u16, "key_bitmap: [u64; 8] (512-bit pressed-key bitmap).")
+    as_push_f(mut f, "HF_PLAYER_BLOCK_POS", 0x1D0u32, 12u32, .Vec3I32, .Client, 1u16, "player_block_pos: [i32; 3] (local player integer block coordinates).")
+    as_push_f(mut f, "HF_TARGET_BLOCK_ID", 0x1DCu32, 4u32, .U32, .Client, 1u16, "target_block_id: u32 (block state ID under player crosshair).")
+    as_push_f(mut f, "HF_LOCAL_PLAYER_ENTITY", 0x1E0u32, 8u32, .U64, .Client, 1u16, "local_player_entity: u64 (generational EntityId of local player).")
+    as_push_f(mut f, "HF_TARGET_ENTITY_ID", 0x1E8u32, 8u32, .U64, .Client, 1u16, "target_entity_id: u64 (generational EntityId under crosshair, or 0).")
+    as_push_f(mut f, "HF_TARGET_BLOCK_FACE", 0x1F0u32, 1u32, .U8, .Client, 1u16, "target_block_face: u8 (hit face index of targeted block under crosshair).")
+    as_push_f(mut f, "HF_KEY_MODS_MASK", 0x1F1u32, 1u32, .U8, .Client, 1u16, "key_mods_mask: u8 (active keyboard modifier bitmask for current frame).")
+    as_push_f(mut f, "HF_PERM_LEVEL", 0x1F2u32, 1u32, .U8, .Client, 1u16, "perm_level: u8 (local player command permission level 0..4).")
+    as_push_f(mut f, "HF_DEPTH_FAR", 0x1F4u32, 4u32, .F32, .Client, 2u16, "depth_far: f32 (camera far clip plane distance in blocks).")
+    as_push_f(mut f, "HF_GBUFFER_MV", 0x200u32, 64u32, .Mat4F32, .Client, 1u16, "gbuffer_mv: [f32; 16] (column-major model-view matrix).")
+    as_push_f(mut f, "HF_GBUFFER_PROJ", 0x240u32, 64u32, .Mat4F32, .Client, 1u16, "gbuffer_proj: [f32; 16] (column-major projection matrix).")
+    as_push_f(mut f, "HF_GBUFFER_MV_INV", 0x280u32, 64u32, .Mat4F32, .Client, 1u16, "gbuffer_mv_inv: [f32; 16] (inverse model-view matrix).")
+    as_push_f(mut f, "HF_GBUFFER_PROJ_INV", 0x2C0u32, 64u32, .Mat4F32, .Client, 1u16, "gbuffer_proj_inv: [f32; 16] (inverse projection matrix).")
+    as_push_f(mut f, "HF_FRUSTUM_PLANES", 0x300u32, 96u32, .Planes6F32, .Client, 1u16, "frustum_planes: [f32; 24] (six a, b, c, d view-frustum planes).")
+    as_push_f(mut f, "HF_OUT_FOV_SCALE", 0x360u32, 4u32, .F32, .Client, 1u16, "out_fov_scale: f32 (multiplicative FOV override; default 1.0).")
+    as_push_f(mut f, "HF_OUT_FREECAM_ACTIVE", 0x364u32, 4u32, .U32, .Client, 1u16, "out_freecam_active: u32 (1 when freecam camera override is active).")
+    as_push_f(mut f, "HF_OUT_FREECAM_POS", 0x368u32, 24u32, .Vec3F64, .Client, 1u16, "out_freecam_pos: [f64; 3] (detached freecam world-space position).")
+    as_push_f(mut f, "HF_OUT_FREECAM_YAW_PITCH", 0x380u32, 8u32, .Vec2F32, .Client, 1u16, "out_freecam_yaw_pitch: [f32; 2] (detached freecam yaw, pitch in degrees).")
+    as_push_f(mut f, "HF_OUT_MOVE_FLAGS", 0x388u32, 4u32, .U32, .Client, 1u16, "out_move_block.flags: u32 (movement override enable bitmask).")
+    as_push_f(mut f, "HF_OUT_MOVE_FLY_SPEED", 0x38Cu32, 4u32, .F32, .Client, 1u16, "out_move_block.fly_speed: f32 (flight speed override).")
+    as_push_f(mut f, "HF_OUT_MOVE_WALK_MULT", 0x390u32, 4u32, .F32, .Client, 1u16, "out_move_block.walk_mult: f32 (walk speed multiplier override).")
+    as_push_f(mut f, "HF_OUT_MOVE_STEP_H", 0x394u32, 4u32, .F32, .Client, 1u16, "out_move_block.step_h: f32 (step-assist height override in blocks).")
+    as_push_f(mut f, "HF_OUT_MOVE_THRUST", 0x398u32, 12u32, .Vec3F32, .Client, 1u16, "out_move_block.thrust: [f32; 3] (additive thrust impulse vector).")
+    as_push_f(mut f, "HF_OUT_MOVE_GRAV_MULT", 0x3A4u32, 4u32, .F32, .Client, 1u16, "out_move_block.grav_mult: f32 (gravity multiplier override).")
+    as_push_f(mut f, "HF_OUT_BREAK_SPEED", 0x3B0u32, 4u32, .F32, .Client, 1u16, "out_break_speed: f32 (block break-speed override).")
+    as_push_f(mut f, "HF_HELD_SLOT_FLAGS", 0x3B4u32, 4u32, .U32, .Client, 1u16, "held_slot_flags: u32 (active main-hand slot index and auxiliary flags).")
+    as_push_f(mut f, "HF_HELD_STACK", 0x3B8u32, 16u32, .Struct8, .Client, 1u16, "held_stack: StackHandle (16 B, 8-byte-aligned held item stack snapshot).")
+    as_push_f(mut f, "HF_OUT_FOG_RGBA", 0x3C8u32, 4u32, .U32, .Client, 1u16, "out_fog_rgba: u32 (optional fog tint override 0xRRGGBBAA).")
+    as_push_f(mut f, "HF_CLIENT_EVENT_RING_ADDR", 0x3D0u32, 8u32, .Ptr, .Client, 2u16, "client_event_ring_addr: u64 (native address of client-domain SPSC EventRing).")
+    as_push_f(mut f, "HF_SERVER_EVENT_RING_ADDR", 0x3D8u32, 8u32, .Ptr, .Server, 2u16, "server_event_ring_addr: u64 (native address of server-domain SPSC EventRing).")
+    as_push_f(mut f, "HF_CLIENT_CMD_RING_ADDR", 0x3E0u32, 8u32, .Ptr, .Client, 2u16, "client_cmd_ring_addr: u64 (native address of client-domain SPSC CmdRing).")
+    as_push_f(mut f, "HF_SERVER_CMD_RING_ADDR", 0x3E8u32, 8u32, .Ptr, .Server, 2u16, "server_cmd_ring_addr: u64 (native address of server-domain SPSC CmdRing).")
+    as_push_f(mut f, "HF_DIAG_RING_ADDR", 0x3F0u32, 8u32, .Ptr, .Shared, 2u16, "diag_ring_addr: u64 (native address of structured diagnostics SPSC ring).")
+    as_push_f(mut f, "HF_BOOT_US", 0x400u32, 8u32, .U64, .Shared, 1u16, "boot_us: u64 (total loader bootstrap time in microseconds).")
+    as_push_f(mut f, "HF_CLOT_MMAP_US", 0x408u32, 8u32, .U64, .Shared, 1u16, "clot_mmap_us: u64 (.clot pack image memory-map duration in microseconds).")
+    as_push_f(mut f, "HF_DISPATCH_NS", 0x410u32, 8u32, .U64, .Shared, 1u16, "dispatch_ns: u64 (most recent hook dispatch duration in nanoseconds).")
+    as_push_f(mut f, "HF_GPU_PASS_NS", 0x418u32, 8u32, .U64, .Client, 1u16, "gpu_pass_ns: u64 (most recent GPU pass duration in nanoseconds).")
+    as_push_f(mut f, "HF_MOD_COUNT", 0x420u32, 4u32, .U32, .Shared, 1u16, "mod_count: u32 (number of loaded mods).")
+    as_push_f(mut f, "HF_QUARANTINED_COUNT", 0x424u32, 4u32, .U32, .Shared, 1u16, "quarantined_count: u32 (number of mods quarantined after repeated traps).")
+    as_push_f(mut f, "HF_CLOCK_MODE", 0x428u32, 4u32, .U32, .Shared, 1u16, "clock_mode: u32 (CLOCK_MODE_WALL or CLOCK_MODE_STEP).")
+    as_push_f(mut f, "HF_STEP_REMAINING", 0x42Cu32, 4u32, .U32, .Shared, 1u16, "step_remaining: u32 (remaining frames to advance in CLOCK_MODE_STEP).")
+    as_push_f(mut f, "HF_VIRTUAL_TIME_NS", 0x430u32, 8u32, .U64, .Shared, 1u16, "virtual_time_ns: u64 (virtual clock timestamp in nanoseconds when stepping).")
+    as_push_f(mut f, "HF_CONTROL_PORT", 0x438u32, 4u32, .U32, .Shared, 1u16, "control_port: u32 (bound loopback HTTP port for agent control server).")
+    as_push_f(mut f, "HF_FPS_EWMA", 0x43Cu32, 4u32, .F32, .Client, 1u16, "fps_ewma: f32 (exponentially weighted moving average FPS).")
+    as_push_f(mut f, "HF_PER_MOD_US_TOP32", 0x440u32, 256u32, .U32Array, .Shared, 1u16, "per_mod_us_top32: [u32; 64] (top-32 mod slot, microseconds telemetry pairs).")
+    as_push_f(mut f, "HF_COMBAT_LOOT_ACTOR", 0x540u32, 8u32, .U64, .Server, 1u16, "combat_loot_mailbox.actor: u64 (acting entity EntityId).")
+    as_push_f(mut f, "HF_COMBAT_LOOT_TARGET", 0x548u32, 8u32, .U64, .Server, 1u16, "combat_loot_mailbox.target: u64 (target entity EntityId).")
+    as_push_f(mut f, "HF_COMBAT_LOOT_HASH", 0x550u32, 8u32, .U64, .Server, 1u16, "combat_loot_mailbox.hash: u64 (damage-type, item, or loot-table xxh64 hash).")
+    as_push_f(mut f, "HF_COMBAT_LOOT_IN_AMT", 0x558u32, 4u32, .F32, .Server, 1u16, "combat_loot_mailbox.in_amt: f32 (incoming raw amount before pipeline hooks).")
+    as_push_f(mut f, "HF_COMBAT_LOOT_OUT_AMT", 0x55Cu32, 4u32, .F32, .Server, 1u16, "combat_loot_mailbox.out_amt: f32 (final modified amount returned by hooks).")
+    as_push_f(mut f, "HF_COMBAT_LOOT_POS64", 0x560u32, 8u32, .U64, .Server, 1u16, "combat_loot_mailbox.pos64: u64 (packed block position for item/loot events).")
+    as_push_f(mut f, "HF_COMBAT_LOOT_LOOTING", 0x568u32, 1u32, .U8, .Server, 1u16, "combat_loot_mailbox.looting: u8 (looting enchantment level).")
+    as_push_f(mut f, "HF_COMBAT_LOOT_FORTUNE", 0x569u32, 1u32, .U8, .Server, 1u16, "combat_loot_mailbox.fortune: u8 (fortune enchantment level).")
+    as_push_f(mut f, "HF_COMBAT_LOOT_FLAGS", 0x56Au32, 1u32, .U8, .Server, 1u16, "combat_loot_mailbox.flags: u8 (combat/item/loot modifier flags).")
+    as_push_f(mut f, "HF_COMBAT_LOOT_DROP_COUNT", 0x56Bu32, 1u32, .U8, .Server, 1u16, "combat_loot_mailbox.drop_count: u8 (inline StackHandle count in 0..=9).")
+    as_push_f(mut f, "HF_COMBAT_LOOT_TICKS_HELD", 0x56Cu32, 2u32, .U16, .Server, 1u16, "combat_loot_mailbox.ticks_held: u16 (item-use hold duration in ticks).")
+    as_push_f(mut f, "HF_COMBAT_LOOT_ACTION_RES", 0x56Eu32, 2u32, .U16, .Server, 1u16, "combat_loot_mailbox.action_res: u16 (item-use/interaction result discriminant).")
+    as_push_f(mut f, "HF_COMBAT_LOOT_DROPS", 0x570u32, 144u32, .Struct8, .Server, 1u16, "combat_loot_mailbox.drops: [StackHandle; 9] (9 x 16 B inline drops).")
+    as_push_f(mut f, "HF_UBO", 0x600u32, 1792u32, .Ubo16, .Client, 1u16, "ubo: [u8; 1792] (embedded std140 BloodUbo, equals UBO_OFFSET).")
+    as_push_f(mut f, "HF_STATUS_LEN", 0xD00u32, 4u32, .U32, .Shared, 1u16, "status_len: u32 (valid UTF-8 byte count at HF_STATUS_DATA).")
+    as_push_f(mut f, "HF_STATUS_DATA", 0xD04u32, 764u32, .Bytes, .Shared, 1u16, "status_data: [u8; 764] (UTF-8 status/overlay scratch buffer).")
+    f
+}
+
+priv fn as_build_aliases() -> Vec<AbiFieldAlias> {
+    let a: Vec<AbiFieldAlias> = Vec.with_capacity<AbiFieldAlias>(4u64)
+    as_push_a(mut a, "HF_GUI_SCALE_F32", "HF_GUI_SCALE", 0x050u32, 4u32, .F32, .Client, 2u16, "Explicit f32 alias of HF_GUI_SCALE (Minecraft GUI scale factor).")
+    as_push_a(mut a, "HF_OUT_MOVE_BLOCK", "HF_OUT_MOVE_FLAGS", 0x388u32, 40u32, .Struct8, .Client, 1u16, "Movement override aggregate block (0x388..0x3AF, 40 B) gated by OUT_MOVEMENT_OVERRIDE.")
+    as_push_a(mut a, "HF_COMBAT_LOOT_MAILBOX", "HF_COMBAT_LOOT_ACTOR", 0x540u32, 192u32, .Struct8, .Server, 1u16, "Combat/loot mailbox aggregate (0x540..0x5FF, 48 B header + 9 x 16 B StackHandle drops).")
+    a
+}
+
+priv fn as_build_hooks() -> Vec<AbiHookSpec> {
+    let h: Vec<AbiHookSpec> = Vec.with_capacity<AbiHookSpec>(48u64)
+    as_push_h(mut h, 0u8, "HOOK_INIT", "", "on_init", .Shared, ABI_CAP_NONE, "Lifecycle hook fired once after runtime initialization.")
+    as_push_h(mut h, 1u8, "HOOK_SHUTDOWN", "", "on_shutdown", .Shared, ABI_CAP_NONE, "Lifecycle hook fired once before runtime shutdown.")
+    as_push_h(mut h, 2u8, "HOOK_CLIENT_TICK", "", "on_client_tick", .Client, ABI_CAP_NONE, "Fixed-rate client game tick hook.")
+    as_push_h(mut h, 3u8, "HOOK_SERVER_TICK", "", "on_server_tick", .Server, ABI_CAP_NONE, "Fixed-rate integrated or dedicated server tick hook.")
+    as_push_h(mut h, 4u8, "HOOK_FRAME_BEGIN", "", "on_frame_begin", .Client, ABI_CAP_RENDER, "Render hook fired at the start of each client frame.")
+    as_push_h(mut h, 5u8, "HOOK_WORLD_POST", "", "on_world_post", .Client, ABI_CAP_RENDER, "Render hook fired after world rendering (before hand/HUD).")
+    as_push_h(mut h, 6u8, "HOOK_HUD_2D", "", "on_hud_2d", .Client, ABI_CAP_HUD, "Render hook fired after Minecraft 2D HUD pass.")
+    as_push_h(mut h, 7u8, "HOOK_FRAME_END", "", "on_frame_end", .Client, ABI_CAP_RENDER, "Render hook fired at the end of each client frame.")
+    as_push_h(mut h, 8u8, "HOOK_INPUT", "", "on_input", .Client, ABI_CAP_INPUT, "Input hook fired when draining host events from client EventRing.")
+    as_push_h(mut h, 9u8, "HOOK_RESIZE", "", "on_resize", .Client, ABI_CAP_RENDER, "Window and framebuffer resize hook.")
+    as_push_h(mut h, 10u8, "HOOK_CHUNK_GEN", "", "on_chunk_gen", .Server, ABI_CAP_GEN, "World generation hook fired per chunk.")
+    as_push_h(mut h, 11u8, "HOOK_PLAYER_JOIN", "", "on_player_join", .Server, ABI_CAP_WORLD_READ, "Server hook fired when a player joins.")
+    as_push_h(mut h, 12u8, "HOOK_PLAYER_LEAVE", "", "on_player_leave", .Server, ABI_CAP_WORLD_READ, "Server hook fired when a player disconnects.")
+    as_push_h(mut h, 13u8, "HOOK_NET_C2S", "", "on_net_c2s", .Server, ABI_CAP_NET, "Network hook fired for inbound client-to-server packets.")
+    as_push_h(mut h, 14u8, "HOOK_NET_S2C", "", "on_net_s2c", .Client, ABI_CAP_NET, "Network hook fired for inbound server-to-client packets.")
+    as_push_h(mut h, 15u8, "HOOK_WORLD_SHADOW", "", "on_world_shadow", .Client, ABI_CAP_RENDER, "Standalone shadow pass hook.")
+    as_push_h(mut h, 16u8, "HOOK_WORLD_GBUFFER", "", "on_world_gbuffer", .Client, ABI_CAP_RENDER, "Standalone MRT G-buffer pass hook.")
+    as_push_h(mut h, 17u8, "HOOK_WORLD_DEFERRED", "", "on_world_deferred", .Client, ABI_CAP_RENDER, "Standalone deferred lighting pass hook.")
+    as_push_h(mut h, 18u8, "HOOK_WORLD_TRANSLUCENT", "", "on_world_translucent", .Client, ABI_CAP_RENDER, "Standalone translucent water and glass pass hook.")
+    as_push_h(mut h, 19u8, "HOOK_REGISTER_CONTENT", "", "on_register_content", .Shared, ABI_CAP_WORLD_WRITE, "Pre-freeze procedural content registration override hook.")
+    as_push_h(mut h, 20u8, "HOOK_BLOCK_PLACE", "", "on_block_place", .Server, ABI_CAP_WORLD_WRITE, "Block placement hook; set OUT_CANCEL_EVENT to veto.")
+    as_push_h(mut h, 21u8, "HOOK_BLOCK_BREAK", "", "on_block_break", .Server, ABI_CAP_WORLD_WRITE, "Block break hook; set OUT_CANCEL_EVENT to veto.")
+    as_push_h(mut h, 22u8, "HOOK_BLOCK_INTERACT", "", "on_block_interact", .Server, ABI_CAP_WORLD_READ, "Block interaction hook; OUT_CANCEL_EVENT vetoes.")
+    as_push_h(mut h, 23u8, "HOOK_CHUNK_LOAD", "", "on_chunk_load", .Server, ABI_CAP_WORLD_READ, "Chunk load wake hook.")
+    as_push_h(mut h, 24u8, "HOOK_CHUNK_UNLOAD", "", "on_chunk_unload", .Server, ABI_CAP_WORLD_READ, "Chunk unload sleep hook.")
+    as_push_h(mut h, 25u8, "HOOK_WORLD_LOAD", "", "on_world_load", .Server, ABI_CAP_WORLD_READ, "World load hook (.bin DefIdRemap load).")
+    as_push_h(mut h, 26u8, "HOOK_WORLD_SAVE", "", "on_world_save", .Server, ABI_CAP_WORLD_WRITE, "World save hook (.wal CRC32C atomic commit).")
+    as_push_h(mut h, 27u8, "HOOK_WORLD_RENDER_INSTANCED", "", "on_world_render_instanced", .Client, ABI_CAP_RENDER, "Post-opaque 3D world render pass for instanced meshes and beams.")
+    as_push_h(mut h, 28u8, "HOOK_CHUNK_NOISE", "", "on_chunk_noise", .Server, ABI_CAP_GEN, "Worker ChunkBuf stage 1: terrain density/noise fill.")
+    as_push_h(mut h, 29u8, "HOOK_CHUNK_SURFACE", "", "on_chunk_surface", .Server, ABI_CAP_GEN, "Worker ChunkBuf stage 2: surface rule painting.")
+    as_push_h(mut h, 30u8, "HOOK_CHUNK_CARVE", "", "on_chunk_carve", .Server, ABI_CAP_GEN, "Worker ChunkBuf stage 3: cave and canyon carving.")
+    as_push_h(mut h, 31u8, "HOOK_CHUNK_DECORATE", "", "on_chunk_decorate", .Server, ABI_CAP_GEN, "Worker ChunkBuf stage 4: decoration with 3x3 read-only chunk halo.")
+    as_push_h(mut h, 32u8, "HOOK_PORTAL_IGNITE", "", "on_portal_ignite", .Server, ABI_CAP_GEN, "Planar portal frame matcher and dimension transition gate.")
+    as_push_h(mut h, 33u8, "HOOK_ENTITY_TICK", "", "on_entity_tick", .Server, ABI_CAP_WORLD_WRITE, "EntityWorld AI and projectile tick hook.")
+    as_push_h(mut h, 34u8, "HOOK_COMBAT_DAMAGE", "", "on_combat_damage", .Server, ABI_CAP_WORLD_WRITE, "Five-stage combat damage pipeline hook using HF_COMBAT_LOOT_MAILBOX.")
+    as_push_h(mut h, 35u8, "HOOK_ITEM_ACTION", "", "on_item_action", .Server, ABI_CAP_WORLD_WRITE, "Tool, bow, or item action hook using HF_COMBAT_LOOT_MAILBOX.")
+    as_push_h(mut h, 36u8, "HOOK_EFFECT_TICK", "", "on_effect_tick", .Server, ABI_CAP_WORLD_WRITE, "Status effect tick hook.")
+    as_push_h(mut h, 37u8, "HOOK_LOOT_MODIFY", "", "on_loot_modify", .Server, ABI_CAP_WORLD_WRITE, "Loot drop modification hook using HF_COMBAT_LOOT_MAILBOX.")
+    as_push_h(mut h, 38u8, "HOOK_CONFIG_RELOAD", "", "on_config_reload", .Shared, ABI_CAP_NONE, "Live configuration sync reload notification.")
+    as_push_h(mut h, 39u8, "HOOK_COMMAND_EXEC", "", "on_command_exec", .Server, ABI_CAP_WORLD_READ, "Brigadier CommandDef execution callback.")
+    as_push_h(mut h, 40u8, "HOOK_TERRAIN_REBUILD", "HOOK_VESSEL_TERRAIN_REBUILD", "on_terrain_rebuild", .Client, ABI_CAP_RENDER, "Terrain section rebuild dispatch hook.")
+    as_push_h(mut h, 41u8, "HOOK_TERRAIN_DRAW", "HOOK_VESSEL_TERRAIN_DRAW", "on_terrain_draw", .Client, ABI_CAP_RENDER, "Terrain layer draw dispatch hook.")
+    as_push_h(mut h, 42u8, "HOOK_ENTITY_CULL", "HOOK_VESSEL_ENTITY_CULL", "on_entity_cull", .Client, ABI_CAP_RENDER, "Batch entity and block-entity culling hook.")
+    as_push_h(mut h, 43u8, "HOOK_HUD_CACHE", "HOOK_VESSEL_HUD_CACHE", "on_hud_cache", .Client, ABI_CAP_RENDER | ABI_CAP_HUD, "HUD offscreen cache pre-pass hook.")
+    as_push_h(mut h, 44u8, "HOOK_STATE_DEDUP", "HOOK_VESSEL_STATE_DEDUP", "on_state_dedup", .Client, ABI_CAP_RENDER, "Render state deduplication boundary hook.")
+    h
+}
+
+priv fn as_build_cmds() -> Vec<AbiCmdSpec> {
+    let c: Vec<AbiCmdSpec> = Vec.with_capacity<AbiCmdSpec>(40u64)
+    as_push_c(mut c, 1u16, "CMD_SET_BLOCK", 20u16, .Server, ABI_CAP_WORLD_WRITE, "v2 (20 B + optional UTF-8 block ID): dim:i32, x:i32, y:i32, z:i32, state_id:u32.")
+    as_push_c(mut c, 2u16, "CMD_CHAT", 0u16, .Client, ABI_CAP_WORLD_WRITE, "Variable UTF-8 chat message printed to client chat.")
+    as_push_c(mut c, 3u16, "CMD_SOUND", 32u16, .Client, ABI_CAP_NONE, "32 B: sound_hash:u64, voice_id:u64, pos:[f32;3], vol_q8:u16, pitch_q8:u16; flags SOUND_*.")
+    as_push_c(mut c, 4u16, "CMD_TELEPORT", 40u16, .Server, ABI_CAP_WORLD_WRITE, "40 B: x:f64, y:f64, z:f64, dim:i32, yaw:f32, pitch:f32, player_id:u32.")
+    as_push_c(mut c, 5u16, "CMD_EXEC", 0u16, .Server, ABI_CAP_WORLD_WRITE, "Variable UTF-8 Minecraft command string.")
+    as_push_c(mut c, 6u16, "CMD_CURSOR", 0u16, .Client, ABI_CAP_INPUT, "0 B: CmdHeader.flags bit 0 releases (1) or grabs (0) cursor.")
+    as_push_c(mut c, 7u16, "CMD_NET_SEND", 0u16, .Shared, ABI_CAP_NET, "0 B doorbell flushing queued marrow:raw packets in PacketArena.")
+    as_push_c(mut c, 8u16, "CMD_BLOCK_BATCH", 16u16, .Server, ABI_CAP_WORLD_WRITE, "v2 header (16 B + count * 16 B BlockEdit): dim:i32, count:u32, flags:u32, pad:u32.")
+    as_push_c(mut c, 9u16, "CMD_INVENTORY_DELTA", 16u16, .Server, ABI_CAP_WORLD_WRITE, "16 B header + count * 24 B entries: target:u8, dim_or_player:u8, count:u16, pad:u32, pos64:u64.")
+    as_push_c(mut c, 10u16, "CMD_DROP_ITEMS", 16u16, .Server, ABI_CAP_WORLD_WRITE, "16 B header + count * 16 B ResourceStack: dim:i16, count:u16, vel_packed:u32, pos64:u64.")
+    as_push_c(mut c, 11u16, "CMD_OPEN_SCREEN", 16u16, .Client, ABI_CAP_HUD, "16 B: player:u16, screen:u16, dim:i32, pos64:u64.")
+    as_push_c(mut c, 12u16, "CMD_PARTICLE_BATCH", 8u16, .Client, ABI_CAP_RENDER, "8 B header + count * 16 B (x,y,z,rgba): part_id:u32, count:u32.")
+    as_push_c(mut c, 13u16, "CMD_DIRTY_CHUNK", 16u16, .Client, ABI_CAP_RENDER, "16 B: dim:i32, x:i32, y:i32, z:i32 for section VBO re-bake.")
+    as_push_c(mut c, 14u16, "CMD_BAKE_ICON", 8u16, .Client, ABI_CAP_RENDER, "8 B header + UTF-8 id: cell:u16, kind:u8, flags:u8, meta_id:u32.")
+    as_push_c(mut c, 15u16, "CMD_CLIPBOARD", 4u16, .Client, ABI_CAP_INPUT, "4 B header + UTF-8 text: op:u8, pad:[u8;3].")
+    as_push_c(mut c, 16u16, "CMD_ENTITY_SPAWN", 40u16, .Server, ABI_CAP_WORLD_WRITE, "40 B: def_id:u32, dim:i32, x:f64, y:f64, z:f64, entity_id:u64.")
+    as_push_c(mut c, 17u16, "CMD_ENTITY_DESPAWN", 8u16, .Server, ABI_CAP_WORLD_WRITE, "8 B: entity_id:u64.")
+    as_push_c(mut c, 18u16, "CMD_ENTITY_SYNC", 6u16, .Server, ABI_CAP_WORLD_WRITE, "6 B minimum record header + dirty fields: mc_id:i32, mask:u16.")
+    as_push_c(mut c, 19u16, "CMD_APPLY_DAMAGE", 24u16, .Server, ABI_CAP_WORLD_WRITE, "24 B: player_id:u32, amount:f32, damage_type:u64, attacker:u64.")
+    as_push_c(mut c, 20u16, "CMD_EFFECT_SYNC", 16u16, .Server, ABI_CAP_WORLD_WRITE, "16 B: player_id:u32, effect_id:u16, amplifier:u8, pad:u8, duration_ticks:i32, pad2:u32.")
+    as_push_c(mut c, 21u16, "CMD_STACK_MUTATE", 32u16, .Server, ABI_CAP_WORLD_WRITE, "32 B: player_entity_id:u64, slot:i32, delta:i32, item_hash:u64, meta_id:u32, flags:u32.")
+    as_push_c(mut c, 22u16, "CMD_GRANT_ADVANCEMENT", 24u16, .Server, ABI_CAP_WORLD_WRITE, "24 B: player_entity_id:u64, adv_hash:u64, criterion_hash:u64.")
+    as_push_c(mut c, 23u16, "CMD_ADD_STAT", 24u16, .Server, ABI_CAP_WORLD_WRITE, "24 B: player_entity_id:u64, stat_hash:u64, delta:i64.")
+    as_push_c(mut c, 24u16, "CMD_STORAGE_TRANSFER", 40u16, .Server, ABI_CAP_WORLD_WRITE, "v2 header (40 B + UTF-8 item ID): dim:i32, x:i32, y:i32, z:i32, face:u8, mode_flags:u8, id_len:u16, meta_id:u32, delta:i64, player_entity_id:u64.")
+    as_push_c(mut c, 25u16, "CMD_SELECT_HOTBAR", 4u16, .Client, ABI_CAP_INPUT, "4 B: slot:u32 (0..8).")
+    as_push_c(mut c, 26u16, "CMD_SET_PLAYER_SLOT", 28u16, .Server, ABI_CAP_WORLD_WRITE, "v2 (28 B): slot_id:i32, amount:i32, item_hash:u64, player_entity_id:u64, meta_id:u32.")
+    as_push_c(mut c, 27u16, "CMD_SET_CARRIED", 24u16, .Server, ABI_CAP_WORLD_WRITE, "v2 (24 B): amount:i32, meta_id:u32, item_hash:u64, player_entity_id:u64.")
+    as_push_c(mut c, 28u16, "CMD_CONSUME_HELD", 8u16, .Server, ABI_CAP_WORLD_WRITE, "8 B: count:i32, hand:i32 (0 main, 1 offhand).")
+    as_push_c(mut c, 29u16, "CMD_DROP_ITEM", 24u16, .Server, ABI_CAP_WORLD_WRITE, "v2 (24 B): amount:i32, meta_id:u32, item_hash:u64, player_entity_id:u64.")
+    as_push_c(mut c, 30u16, "CMD_SPAWN_WORLD_ITEM", 36u16, .Server, ABI_CAP_WORLD_WRITE, "36 B: x:f64, y:f64, z:f64, amount:i32, item_hash:u64; flags = dim:i16.")
+    as_push_c(mut c, 31u16, "CMD_MARK_SECTION_DIRTY", 12u16, .Client, ABI_CAP_RENDER, "12 B: sx:i32, sy:i32, sz:i32 for terrain section rebuild.")
+    as_push_c(mut c, 32u16, "CMD_PLAY_SOUND_OGG", 32u16, .Client, ABI_CAP_ASSETS, "v2 (32 B): asset_hash:u64, voice_id:u64, x:f32, y:f32, z:f32, vol_q8:u16, pitch_q8:u16; flags SOUND_*.")
+    as_push_c(mut c, 33u16, "CMD_WORLD_MIRROR_SYNC", 24u16, .Server, ABI_CAP_WORLD_READ, "v2 header (24 B + optional packed sections): dim:i32, cx:i32, cz:i32, section_mask:u32, gen:u64.")
+    as_push_c(mut c, 34u16, "CMD_COMPONENT_INTERN", 16u16, .Server, ABI_CAP_WORLD_WRITE, "v2 header (16 B + component bytes): meta_id:u32, codec_flags:u32, blob_hash:u64.")
+    as_push_c(mut c, 35u16, "CMD_PORT_MIRROR_SYNC", 24u16, .Server, ABI_CAP_MACHINE, "v2 header (24 B + slot_count * 24 B): dim:i32, face:u8, kind:u8, slot_count:u16, pos64:u64, gen:u64.")
+    as_push_c(mut c, 0xFFFFu16, "CMD_WRAP", 0u16, .Shared, ABI_CAP_NONE, "0 B internal wrap-pad sentinel indicating remaining tail bytes skip to offset 0.")
+    c
+}
+
+priv fn as_build_events() -> Vec<AbiEventSpec> {
+    let e: Vec<AbiEventSpec> = Vec.with_capacity<AbiEventSpec>(24u64)
+    as_push_e(mut e, 1u16, "EV_KEY", 12u16, .Client, "a = key_code:i32, b = action:i32 (0 up, 1 down, 2 repeat), c = scancode:u32, mods = key_mods_mask.")
+    as_push_e(mut e, 2u16, "EV_CHAR", 12u16, .Client, "a = codepoint:u32 (UTF-32 Unicode scalar), b = 0, c = 0, mods = key_mods_mask.")
+    as_push_e(mut e, 3u16, "EV_MOUSE_BTN", 12u16, .Client, "a = button:i32, b = action:i32 (0 up, 1 down), c = 0, mods = key_mods_mask.")
+    as_push_e(mut e, 4u16, "EV_SCROLL", 12u16, .Client, "a = dx_f32 bits:u32, b = dy_f32 bits:u32, c = 0, mods = key_mods_mask.")
+    as_push_e(mut e, 5u16, "EV_BLOCK_BREAK", 12u16, .Server, "Block break event (a..b = pos64, c = block_state_id).")
+    as_push_e(mut e, 6u16, "EV_BLOCK_PLACE", 12u16, .Server, "Block placement event (a..b = pos64, c = block_state_id).")
+    as_push_e(mut e, 7u16, "EV_PLAYER_JOIN", 12u16, .Server, "Player join event (a = player_id).")
+    as_push_e(mut e, 8u16, "EV_PLAYER_LEAVE", 12u16, .Server, "Player leave event (a = player_id).")
+    as_push_e(mut e, 9u16, "EV_CHUNK_LOAD", 12u16, .Server, "Chunk loaded event (a = cx, b = cz, c = dim_id).")
+    as_push_e(mut e, 10u16, "EV_CHUNK_UNLOAD", 12u16, .Server, "Chunk unloaded event (a = cx, b = cz, c = dim_id).")
+    as_push_e(mut e, 11u16, "EV_BLOCK_INTERACT", 12u16, .Server, "Block interact event (a..b = pos64, c = held_def_id:24 | subvoxel:8).")
+    as_push_e(mut e, 12u16, "EV_NEIGHBOR_CHANGED", 12u16, .Server, "Neighbor block changed event (a..b = pos64, c = redstone:4 | face:4 | neighbor_def_id:24).")
+    as_push_e(mut e, 13u16, "EV_INVENTORY_DELTA", 12u16, .Server, "Doorbell for dirty vanilla container slots streamed on SYS_CHAN_CONTROL.")
+    as_push_e(mut e, 14u16, "EV_COMMAND_EXEC", 12u16, .Server, "Command execution event (a = player_id, b = cmd_id, c = arena_off).")
+    as_push_e(mut e, 15u16, "EV_DIM_CHANGE", 12u16, .Server, "Dimension change event (a = player_id, b = from_dim, c = to_dim).")
+    as_push_e(mut e, 16u16, "EV_ENTITY_SPAWN", 12u16, .Server, "Entity spawned event.")
+    as_push_e(mut e, 17u16, "EV_ENTITY_DESPAWN", 12u16, .Server, "Entity despawned event.")
+    as_push_e(mut e, 18u16, "EV_ENTITY_INTERACT", 12u16, .Server, "Entity interaction event.")
+    as_push_e(mut e, 19u16, "EV_ENTITY_ATTACK", 12u16, .Server, "Entity attack event.")
+    as_push_e(mut e, 20u16, "EV_ENTITY_DAMAGE", 12u16, .Server, "Entity damage event.")
+    as_push_e(mut e, 21u16, "EV_ITEM_USE", 12u16, .Server, "Item use event.")
+    as_push_e(mut e, 22u16, "EV_ITEM_MINE", 12u16, .Server, "Item mine event.")
+    as_push_e(mut e, 23u16, "EV_LOOT_ROLL", 12u16, .Server, "Loot roll event.")
+    e
+}
+
+priv fn as_build_host_caps() -> Vec<AbiFlagSpec> {
+    let v: Vec<AbiFlagSpec> = Vec.with_capacity<AbiFlagSpec>(12u64)
+    v.push(AbiFlagSpec { bit: 0u8, name: "HCAP_TERRAIN_HOOK", doc: "Terrain section rebuild and draw hooks are wired." })
+    v.push(AbiFlagSpec { bit: 1u8, name: "HCAP_SHADOW_PASS", doc: "Standalone shadow pass hook is wired." })
+    v.push(AbiFlagSpec { bit: 2u8, name: "HCAP_MRT_GBUFFER", doc: "Standalone MRT G-buffer pass hooks are wired." })
+    v.push(AbiFlagSpec { bit: 3u8, name: "HCAP_PLAYER_INV", doc: "Mirrored player inventory buffer and delta commands are supported." })
+    v.push(AbiFlagSpec { bit: 4u8, name: "HCAP_MULTIPLAYER", doc: "Multi-player entity addressing and networking are active." })
+    v.push(AbiFlagSpec { bit: 5u8, name: "HCAP_SOUND_OPENAL", doc: "OpenAL sound playback and OGG streaming are supported." })
+    v.push(AbiFlagSpec { bit: 6u8, name: "HCAP_GL_43_MDI", doc: "OpenGL 4.3 multi-draw indirect is available." })
+    v.push(AbiFlagSpec { bit: 7u8, name: "HCAP_GL_41_MDEBV", doc: "OpenGL 4.1 glMultiDrawElementsBaseVertex is available." })
+    v.push(AbiFlagSpec { bit: 8u8, name: "HCAP_FFM_25", doc: "Java 25 FFM native bridge is active." })
+    v.push(AbiFlagSpec { bit: 9u8, name: "HCAP_JNI_8", doc: "Java 8 JNI native bridge is active (1.7.10 host)." })
+    v.push(AbiFlagSpec { bit: 10u8, name: "HCAP_AOT_PATCHES", doc: "AOT-compiled class patches were applied during bootstrap." })
+    v
+}
+
+priv fn as_build_host_flags() -> Vec<AbiFlagSpec> {
+    let v: Vec<AbiFlagSpec> = Vec.with_capacity<AbiFlagSpec>(8u64)
+    v.push(AbiFlagSpec { bit: 0u8, name: "HOST_FLAG_HEADLESS", doc: "Host is running with a hidden or headless window." })
+    v.push(AbiFlagSpec { bit: 1u8, name: "HOST_FLAG_AGENT", doc: "Host enabled the loopback agent control server." })
+    v.push(AbiFlagSpec { bit: 2u8, name: "HOST_FLAG_SPLASH_DONE", doc: "Mojang startup splash overlay has finished." })
+    v.push(AbiFlagSpec { bit: 3u8, name: "HOST_FLAG_SERVER", doc: "Host is a dedicated server with no OpenGL context." })
+    v.push(AbiFlagSpec { bit: 4u8, name: "HOST_FLAG_MACOS", doc: "Host is running on macOS." })
+    v.push(AbiFlagSpec { bit: 5u8, name: "HOST_FLAG_CORE_GL", doc: "Host uses a strict OpenGL Core profile." })
+    v.push(AbiFlagSpec { bit: 6u8, name: "HOST_FLAG_REDUCED_MOTION", doc: "Host reported explicit OS reduced-motion preference." })
+    v.push(AbiFlagSpec { bit: 7u8, name: "HOST_FLAG_HIGH_CONTRAST", doc: "Host reported explicit OS high-contrast preference." })
+    v
+}
+
+priv fn as_build_out_flags() -> Vec<AbiFlagSpec> {
+    let v: Vec<AbiFlagSpec> = Vec.with_capacity<AbiFlagSpec>(12u64)
+    v.push(AbiFlagSpec { bit: 0u8, name: "OUT_CANCEL_EVENT", doc: "Request that the host cancel the current dispatchable event." })
+    v.push(AbiFlagSpec { bit: 1u8, name: "OUT_GRAB_CURSOR", doc: "Request that the host grab the mouse cursor." })
+    v.push(AbiFlagSpec { bit: 2u8, name: "OUT_UNGRAB_CURSOR", doc: "Request that the host release the mouse cursor for UI interaction." })
+    v.push(AbiFlagSpec { bit: 3u8, name: "OUT_DIRTY_CHUNKS", doc: "Signal that world chunk meshes should be rebuilt." })
+    v.push(AbiFlagSpec { bit: 4u8, name: "OUT_SCREENSHOT_READY", doc: "Signal that a requested PBO screenshot has finished writing." })
+    v.push(AbiFlagSpec { bit: 5u8, name: "OUT_QUIT", doc: "Request an orderly host shutdown." })
+    v.push(AbiFlagSpec { bit: 6u8, name: "OUT_CAMERA_OVERRIDE", doc: "Signal that the host should apply out_fov_scale and out_freecam overrides." })
+    v.push(AbiFlagSpec { bit: 7u8, name: "OUT_BAKE_ICONS", doc: "Request pre-FRAME_END uItemSheet icon bake for queued CMD_BAKE_ICON cells." })
+    v.push(AbiFlagSpec { bit: 8u8, name: "OUT_MOVEMENT_OVERRIDE", doc: "Signal that the host should apply HF_OUT_MOVE_BLOCK (0x388..0x3AF)." })
+    v.push(AbiFlagSpec { bit: 9u8, name: "OUT_BREAK_SPEED_OVERRIDE", doc: "Signal that the host should apply HF_OUT_BREAK_SPEED (0x3B0)." })
+    v.push(AbiFlagSpec { bit: 10u8, name: "OUT_SET_ANGLES", doc: "Signal that the host should apply HF_OUT_FREECAM_YAW_PITCH to player look angles." })
+    v.push(AbiFlagSpec { bit: 11u8, name: "OUT_CANCEL_INTERACT", doc: "Request that the host cancel the current block or item interaction." })
+    v
+}
+
+priv fn as_build_bmod_ops() -> Vec<AbiOpSpec> {
+    let v: Vec<AbiOpSpec> = Vec.with_capacity<AbiOpSpec>(8u64)
+    v.push(AbiOpSpec { value: 0u64, name: "BMOD_OP_ABI_VER", doc: "Query the child mod wire ABI version." })
+    v.push(AbiOpSpec { value: 1u64, name: "BMOD_OP_INIT", doc: "Initialize the child mod with a0 = frame_addr." })
+    v.push(AbiOpSpec { value: 2u64, name: "BMOD_OP_SHUTDOWN", doc: "Shut down the child mod cleanly before parking its module handle." })
+    v.push(AbiOpSpec { value: 3u64, name: "BMOD_OP_DISPATCH", doc: "Dispatch a hook with a0 = frame_addr, a1 = hook_bit." })
+    v.push(AbiOpSpec { value: 4u64, name: "BMOD_OP_SERIALIZE", doc: "Serialize mod state into a0 = buf_addr, a1 = cap." })
+    v.push(AbiOpSpec { value: 5u64, name: "BMOD_OP_DESERIALIZE", doc: "Deserialize mod state from a0 = buf_addr, a1 = len." })
+    v.push(AbiOpSpec { value: 6u64, name: "BMOD_OP_HOOKS_MASK", doc: "Query the child mod HOOK_* bitmask." })
+    v.push(AbiOpSpec { value: 7u64, name: "BMOD_OP_EXPORT_VTBL", doc: "Query the child mod exported C-ABI service vtable address." })
+    v
+}
+
+priv fn as_build_queries() -> Vec<AbiOpSpec> {
+    let v: Vec<AbiOpSpec> = Vec.with_capacity<AbiOpSpec>(12u64)
+    v.push(AbiOpSpec { value: 1u64, name: "QUERY_BOOT_US", doc: "Query bootstrap duration in microseconds." })
+    v.push(AbiOpSpec { value: 2u64, name: "QUERY_LAST_ERROR", doc: "Query the last recorded error message (UTF-8)." })
+    v.push(AbiOpSpec { value: 3u64, name: "QUERY_MOD_LIST_JSON", doc: "Query the loaded mod list encoded as JSON." })
+    v.push(AbiOpSpec { value: 4u64, name: "QUERY_CLASS_PATCH", doc: "Query a pre-patched class blob keyed by XXH64 of internal JVM name." })
+    v.push(AbiOpSpec { value: 5u64, name: "QUERY_ASSET_BYTES", doc: "Query raw asset bytes keyed by XXH64 of namespace:path." })
+    v.push(AbiOpSpec { value: 6u64, name: "QUERY_UI_TREE_JSON", doc: "Query the live semantic UI tree encoded as JSON." })
+    v.push(AbiOpSpec { value: 7u64, name: "QUERY_CLOT_SECTION", doc: "Query raw bytes of .clot section arg (0..15)." })
+    v.push(AbiOpSpec { value: 8u64, name: "QUERY_BIN_SUBTABLE", doc: "Query a tagged sub-table keyed by little-endian fourcc_u32." })
+    v.push(AbiOpSpec { value: 9u64, name: "QUERY_ASSET_LIST", doc: "Query NUL-delimited sorted asset paths for ns_hash." })
+    v.push(AbiOpSpec { value: 10u64, name: "QUERY_MODEL_QUADS", doc: "Query pre-flattened static block model quads for (def_id << 16) | variant." })
+    v.push(AbiOpSpec { value: 11u64, name: "QUERY_COLUMN_HEIGHT", doc: "Query base column height for packed_dim_cx_cz." })
+    v.push(AbiOpSpec { value: 12u64, name: "QUERY_CMD_TREE", doc: "Query the serialized Brigadier CommandDef tree for tab-completion." })
+    v
+}
+
+/// Returns the canonical Marrow v2 ABI schema covering all `HostFrame` fields, aliases,
+/// hooks (`0..44`), commands (`1..35` + `0xFFFF`), events (`1..23`), host capabilities,
+/// host/out flags, `bmod_entry` opcodes, and `marrow_query` kinds.
+pub fn canonical_abi_schema() -> AbiSchema {
+    AbiSchema {
+        abi_version: ABI_SCHEMA_VERSION,
+        frame_bytes: HOST_FRAME_BYTES.to_u32(),
+        fields: as_build_fields(),
+        field_aliases: as_build_aliases(),
+        hooks: as_build_hooks(),
+        cmds: as_build_cmds(),
+        events: as_build_events(),
+        host_caps: as_build_host_caps(),
+        host_flags: as_build_host_flags(),
+        out_flags: as_build_out_flags(),
+        bmod_ops: as_build_bmod_ops(),
+        queries: as_build_queries(),
+    }
+}

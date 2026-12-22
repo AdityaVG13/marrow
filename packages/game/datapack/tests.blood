@@ -1,0 +1,903 @@
+namespace datapack
+
+// Unit, integration, zero-allocation `@budget`, and 128-case seeded fuzz tests
+// for `packages/game/datapack`.
+
+@budget(max_heap_allocs: 0)
+priv fn t_zero_alloc_hot_lookups(
+    mtag: [u8],
+    mrcp: [u8],
+    mmdl: [u8],
+    mloc: [u8],
+    tag_h: u64,
+    item_h: u64,
+    out_h: u64,
+    model_h: u64,
+    tex_k: u64,
+) -> u64 {
+    let acc: u64 = 0u64
+    if tag_has(mtag, .Item, tag_h, item_h) {
+        acc += 1u64
+    }
+    if !tag_has(mtag, .Block, tag_h, item_h) {
+        acc += 2u64
+    }
+    if !tag_is_empty(mtag, .Item, tag_h) {
+        acc += 4u64
+    }
+    let buf: [u32; 8] = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+    let rn: u32 = mrcp2_recipes_for_output_into(mrcp, out_h, mut buf[0u64..8u64])
+    acc += rn.to_u64() * 8u64
+    let un: u32 = mrcp2_recipes_for_input_into(mrcp, item_h, mut buf[0u64..8u64])
+    acc += un.to_u64() * 16u64
+    if mmdl_find_model(mmdl, model_h) is .Some(mi) {
+        if mmdl_resolve_texture(mmdl, mi, tex_k) is .Some(_) {
+            acc += 32u64
+        }
+    }
+    if mloc2_get(mloc, "de_DE", "item.demo.ingot") is .Some(v) {
+        acc += v.len()
+    }
+    acc
+}
+
+priv fn t_u32_le_eq(raw: [u8], at: u64, want: u32) -> bool {
+    raw.len() >= at + 4u64 && std.bytes.load_u32_le(raw, at) == want
+}
+
+priv fn t_contains_u32(xs: [u32], len: u32, want: u32) -> bool {
+    let i: u64 = 0u64
+    let n: u64 = len.to_u64()
+    while i < n && i < xs.len() {
+        if xs[i] == want {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+test "conventional_c_tags_296_coverage_and_no_hardcoded_mods" {
+    assert C_TAG_COUNT == 296u64
+    let entries: Vec<CTagEntry> = build_conventional_c_tags()
+    assert entries.len() == 296u64
+
+    // Strictly ascending paths, valid JSON objects, and exact lookup round-trip.
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let p: str = entries[i].path.clone()
+        let j: str = entries[i].json.clone()
+        if i > 0u64 {
+            assert std.bytes.cmp(entries[i - 1u64].path, p) is .Less
+        }
+        match lookup_conventional_c_tag(p) {
+            .Some(found) => assert std.bytes.eq(found, j),
+            .None => assert false,
+        }
+        assert parse_tag_path(p) is .Some(_)
+        i += 1u64
+    }
+
+    // Modded-only slots remain empty until a mod supplies its own data pack.
+    match lookup_conventional_c_tag("data/c/tags/item/silicon.json") {
+        .Some(j) => assert std.bytes.eq(j, "{\"replace\":false,\"values\":[]}"),
+        .None => assert false,
+    }
+    match lookup_conventional_c_tag("data/c/tags/item/tools/wrench.json") {
+        .Some(j) => assert std.bytes.eq(j, "{\"replace\":false,\"values\":[]}"),
+        .None => assert false,
+    }
+
+    let warns: Vec<str> = Vec.new<str>()
+    let tc: TagCompiler = TagCompiler.with_conventional()
+    let mtag: Vec<u8> = tc.finish(mut warns)
+    assert warns.len() == 0u64
+    assert verify_mtag(mtag.view_of())
+    assert mtag_kind_tag_count(mtag.view_of(), .EntityType) == 5u32
+    assert mtag_kind_tag_count(mtag.view_of(), .Fluid) == 1u32
+    assert mtag_kind_tag_count(mtag.view_of(), .Biome) == 1u32
+
+    // Transitive `#c:*` expansion and optional post-1.21.1 vanilla entry retention.
+    assert tag_has(mtag.view_of(), .Item, id_hash("c:ingots"), id_hash("minecraft:iron_ingot"))
+    assert tag_has(mtag.view_of(), .Item, id_hash("c:nuggets/copper"), id_hash("minecraft:copper_nugget"))
+    assert tag_has(mtag.view_of(), .EntityType, id_hash("c:capturing_not_supported"), id_hash("minecraft:ender_dragon"))
+    assert tag_has(mtag.view_of(), .EntityType, id_hash("c:capturing_not_supported"), id_hash("minecraft:wither"))
+    assert tag_has(mtag.view_of(), .Fluid, id_hash("c:water"), id_hash("minecraft:water"))
+    assert tag_exists(mtag.view_of(), .Biome, id_hash("c:is_overworld"))
+    assert tag_is_empty(mtag.view_of(), .Item, id_hash("c:silicon"))
+    assert tag_is_empty(mtag.view_of(), .Item, id_hash("c:tools/wrench"))
+    assert (mtag_flags(mtag.view_of()) & MTAG_FLAG_OREDICT) != 0u32
+    assert (mtag_flags(mtag.view_of()) & MTAG_FLAG_OPTIONAL) != 0u32
+    assert tag_has(mtag.view_of(), .Item, id_hash("ingotIron"), id_hash("minecraft:iron_ingot"))
+    assert tag_has(mtag.view_of(), .Block, id_hash("blockIron"), id_hash("minecraft:iron_block"))
+}
+
+test "tags_paths_replace_cycles_optional_and_oredict" {
+    match parse_tag_path("data/c/tags/items/ingots/iron.json") {
+        .Some((k, id)) => {
+            assert k == .Item
+            assert std.bytes.eq(id, "c:ingots/iron")
+        },
+        .None => assert false,
+    }
+    match parse_tag_path("data/demo/tags/blocks/wires.json") {
+        .Some((k, id)) => {
+            assert k == .Block
+            assert std.bytes.eq(id, "demo:wires")
+        },
+        .None => assert false,
+    }
+    match parse_tag_path("data/demo/tags/worldgen/biome/cold.json") {
+        .Some((k, id)) => {
+            assert k == .Biome
+            assert std.bytes.eq(id, "demo:cold")
+        },
+        .None => assert false,
+    }
+    assert parse_tag_path("data/demo/recipe/foo.json") is .None
+    assert parse_tag_path("data/demo/tags/unknown/foo.json") is .None
+
+    match derive_oredict_alias("c:ingots/iron") {
+        .Some(a) => assert std.bytes.eq(a, "ingotIron"),
+        .None => assert false,
+    }
+    match derive_oredict_alias("c:ingots/dark_steel") {
+        .Some(a) => assert std.bytes.eq(a, "ingotDarkSteel"),
+        .None => assert false,
+    }
+    match derive_oredict_alias("c:storage_blocks/raw_gold") {
+        .Some(a) => assert std.bytes.eq(a, "blockRawGold"),
+        .None => assert false,
+    }
+    match derive_oredict_alias("c:rods/wooden") {
+        .Some(a) => assert std.bytes.eq(a, "stickWood"),
+        .None => assert false,
+    }
+    match derive_oredict_alias("c:planks") {
+        .Some(a) => assert std.bytes.eq(a, "plankWood"),
+        .None => assert false,
+    }
+    assert derive_oredict_alias("minecraft:logs") is .None
+
+    let warns: Vec<str> = Vec.new<str>()
+    let tc: TagCompiler = TagCompiler.new()
+
+    // Replace semantics: initial entry gets wiped by `replace: true`, then appended.
+    assert tc.add_json(.Item, "demo:metals", "{\"values\":[\"minecraft:copper_ingot\"]}", mut warns)
+    assert tc.add_json(.Item, "demo:metals", "{\"replace\":true,\"values\":[\"minecraft:iron_ingot\"]}", mut warns)
+    assert tc.add_json(.Item, "demo:metals", "{\"replace\":false,\"values\":[\"minecraft:gold_ingot\"]}", mut warns)
+
+    // Cycle: self-loop + 3-cycle (`a -> b -> c -> a`).
+    assert tc.add_json(.Item, "demo:a", "{\"values\":[\"#demo:a\",\"#demo:b\",\"demo:x\"]}", mut warns)
+    assert tc.add_json(.Item, "demo:b", "{\"values\":[\"#demo:c\",\"demo:y\"]}", mut warns)
+    assert tc.add_json(.Item, "demo:c", "{\"values\":[\"#demo:a\",\"demo:z\"]}", mut warns)
+
+    // Optional missing subtag emits no warning; required missing subtag emits one warning.
+    assert tc.add_json(.Item, "demo:opt", "{\"values\":[{\"id\":\"#demo:missing_opt\",\"required\":false},{\"id\":\"demo:opt_item\",\"required\":false}]}", mut warns)
+    assert tc.add_json(.Item, "demo:req_warn", "{\"values\":[\"#demo:missing_req\"]}", mut warns)
+
+    // Same tag ID in Block registry remains separate from Item registry.
+    assert tc.add_json(.Block, "demo:metals", "{\"values\":[\"minecraft:iron_block\"]}", mut warns)
+
+    // OreDict derivation from custom `c:dusts/certus_quartz`.
+    assert tc.add_json(.Item, "c:dusts/certus_quartz", "{\"values\":[\"ae2:certus_quartz_dust\"]}", mut warns)
+
+    let mtag: Vec<u8> = tc.finish(mut warns)
+    assert verify_mtag(mtag.view_of())
+    assert t_u32_le_eq(mtag.view_of(), 0u64, MTAG_MAGIC)
+    assert t_u32_le_eq(mtag.view_of(), 4u64, MTAG_VERSION)
+    assert warns.len() == 1u64
+
+    assert !tag_has(mtag.view_of(), .Item, id_hash("demo:metals"), id_hash("minecraft:copper_ingot"))
+    assert tag_has(mtag.view_of(), .Item, id_hash("demo:metals"), id_hash("minecraft:iron_ingot"))
+    assert tag_has(mtag.view_of(), .Item, id_hash("demo:metals"), id_hash("minecraft:gold_ingot"))
+    assert tag_has(mtag.view_of(), .Block, id_hash("demo:metals"), id_hash("minecraft:iron_block"))
+    assert !tag_has(mtag.view_of(), .Block, id_hash("demo:metals"), id_hash("minecraft:iron_ingot"))
+
+    assert tag_member_count(mtag.view_of(), .Item, id_hash("demo:a")) == 3u32
+    assert tag_member_count(mtag.view_of(), .Item, id_hash("demo:b")) == 3u32
+    assert tag_member_count(mtag.view_of(), .Item, id_hash("demo:c")) == 3u32
+    assert tag_has(mtag.view_of(), .Item, id_hash("demo:a"), id_hash("demo:z"))
+    assert tag_has(mtag.view_of(), .Item, id_hash("demo:c"), id_hash("demo:x"))
+
+    assert tag_has(mtag.view_of(), .Item, id_hash("demo:opt"), id_hash("demo:opt_item"))
+    assert tag_has(mtag.view_of(), .Item, id_hash("dustCertusQuartz"), id_hash("ae2:certus_quartz_dust"))
+
+    // Known-entry filtering removes unknown optional entries while keeping required ones.
+    let w2: Vec<str> = Vec.new<str>()
+    let tc2: TagCompiler = TagCompiler.new()
+    tc2.set_oredict_aliases(false)
+    tc2.add_known_entry(.Item, id_hash("minecraft:iron_ingot"))
+    assert tc2.add_json(.Item, "demo:filt", "{\"values\":[\"minecraft:gold_ingot\",{\"id\":\"minecraft:iron_ingot\",\"required\":false},{\"id\":\"minecraft:missing\",\"required\":false}]}", mut w2)
+    let mtag2: Vec<u8> = tc2.finish(mut w2)
+    assert verify_mtag(mtag2.view_of())
+    assert tag_has(mtag2.view_of(), .Item, id_hash("demo:filt"), id_hash("minecraft:gold_ingot"))
+    assert tag_has(mtag2.view_of(), .Item, id_hash("demo:filt"), id_hash("minecraft:iron_ingot"))
+    assert !tag_has(mtag2.view_of(), .Item, id_hash("demo:filt"), id_hash("minecraft:missing"))
+
+    // Truncated / corrupt rejection.
+    let empty: Vec<u8> = Vec.new<u8>()
+    assert !verify_mtag(empty.view_of())
+    assert !tag_has(empty.view_of(), .Item, id_hash("demo:a"), id_hash("demo:x"))
+    let trunc: [u8] = mtag.view_of()[0u64..mtag.len() - 1u64]
+    assert !verify_mtag(trunc)
+    assert !tag_has(trunc, .Item, id_hash("demo:a"), id_hash("demo:x"))
+}
+
+test "recipes_mrcp2_shaped_normalization_kinds_custom_and_csr" {
+    // Path parsing: both 1.21+ `recipe/` and 1.7.10..1.20 `recipes/`.
+    match parse_recipe_path("data/demo/recipe/gear.json") {
+        .Some(id) => assert std.bytes.eq(id, "demo:gear"),
+        .None => assert false,
+    }
+    match parse_recipe_path("data/demo/recipes/sub/plate.json") {
+        .Some(id) => assert std.bytes.eq(id, "demo:sub/plate"),
+        .None => assert false,
+    }
+    let remapped: str = remap_recipe_path_for_marrow("data/demo/recipe/gear.json")
+    assert std.bytes.eq(remapped, "data/demo/marrow_recipe/gear.json")
+    assert std.bytes.eq(remap_recipe_path_for_marrow(remapped), remapped)
+
+    // 1.21.1 -> 26.1.2 JSON ingredient normalization.
+    let src_121: str = "{\"type\":\"minecraft:crafting_shaped\",\"pattern\":[\"I \",\" S\"],\"key\":{\"I\":{\"tag\":\"c:ingots/iron\"},\"S\":[{\"item\":\"minecraft:stick\"},{\"tag\":\"c:rods/wooden\"}]},\"result\":{\"id\":\"demo:rod\",\"count\":2}}"
+    match normalize_recipe_json_121_to_26(src_121) {
+        .Some(norm) => {
+            let want: str = "{\"type\":\"minecraft:crafting_shaped\",\"pattern\":[\"I \",\" S\"],\"key\":{\"I\":\"#c:ingots/iron\",\"S\":[\"minecraft:stick\",\"#c:rods/wooden\"]},\"result\":{\"id\":\"demo:rod\",\"count\":2}}"
+            assert std.bytes.eq(norm.view_of(), want)
+        },
+        .None => assert false,
+    }
+
+    // Build tags for tag-expanded reverse CSR (`U` lookup of iron_ingot finds `#c:ingots/iron`).
+    let tw: Vec<str> = Vec.new<str>()
+    let tc: TagCompiler = TagCompiler.new()
+    assert tc.add_json(.Item, "c:ingots/iron", "{\"values\":[\"minecraft:iron_ingot\"]}", mut tw)
+    assert tc.add_json(.Item, "c:planks", "{\"values\":[\"minecraft:oak_planks\",\"minecraft:spruce_planks\"]}", mut tw)
+    let mtag: Vec<u8> = tc.finish(mut tw)
+
+    let loaded: [u64; 1] = [id_hash("ae2")]
+    let rw: Vec<str> = Vec.new<str>()
+    let rc: RecipeCompiler = RecipeCompiler.new(wire.MC_26_1_2)
+
+    // 1) Shaped 2x2 padded inside 3x3 (1.21.1 object ingredients).
+    let r_2x2: str = "{\"type\":\"minecraft:crafting_shaped\",\"pattern\":[\"   \",\" XX\",\" XX\"],\"key\":{\"X\":{\"tag\":\"c:ingots/iron\"}},\"result\":{\"id\":\"demo:plate\",\"count\":4}}"
+    assert rc.add_json("demo:plate_121", r_2x2, loaded[0u64..1u64], mtag.view_of(), mut rw)
+
+    // 2) Same 2x2 shaped using 26.1.2 inline string/array syntax.
+    let r_2x2_26: str = "{\"type\":\"minecraft:crafting_shaped\",\"pattern\":[\"XX\",\"XX\"],\"key\":{\"X\":\"#c:ingots/iron\"},\"result\":{\"id\":\"demo:plate\",\"count\":4}}"
+    assert rc.add_json("demo:plate_26", r_2x2_26, loaded[0u64..1u64], mtag.view_of(), mut rw)
+
+    // 3) Shaped 3x3 with center hole.
+    let r_3x3: str = "{\"type\":\"minecraft:crafting_shaped\",\"pattern\":[\"PPP\",\"P P\",\"PPP\"],\"key\":{\"P\":[\"minecraft:oak_planks\",\"#c:planks\"]},\"result\":{\"id\":\"minecraft:chest\",\"count\":1}}"
+    assert rc.add_json("demo:chest", r_3x3, loaded[0u64..1u64], mtag.view_of(), mut rw)
+
+    // 4) Shapeless with mixed 1.21.1 and 26.1.2 ingredients.
+    let r_shapeless: str = "{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\"minecraft:iron_ingot\",{\"item\":\"minecraft:coal\"}],\"result\":{\"id\":\"demo:steel_blend\",\"count\":1}}"
+    assert rc.add_json("demo:steel_blend", r_shapeless, loaded[0u64..1u64], mtag.view_of(), mut rw)
+
+    // 5) Smelting, blasting, smoking, campfire_cooking.
+    assert rc.add_json("demo:smelt", "{\"type\":\"minecraft:smelting\",\"ingredient\":\"minecraft:raw_iron\",\"result\":{\"id\":\"minecraft:iron_ingot\"},\"experience\":0.7}", loaded[0u64..1u64], mtag.view_of(), mut rw)
+    assert rc.add_json("demo:blast", "{\"type\":\"minecraft:blasting\",\"ingredient\":\"minecraft:raw_iron\",\"result\":\"minecraft:iron_ingot\"}", loaded[0u64..1u64], mtag.view_of(), mut rw)
+    assert rc.add_json("demo:smoke", "{\"type\":\"minecraft:smoking\",\"ingredient\":\"minecraft:potato\",\"result\":{\"item\":\"minecraft:baked_potato\"},\"cookingtime\":80}", loaded[0u64..1u64], mtag.view_of(), mut rw)
+    assert rc.add_json("demo:camp", "{\"type\":\"minecraft:campfire_cooking\",\"ingredient\":\"minecraft:beef\",\"result\":{\"id\":\"minecraft:cooked_beef\"}}", loaded[0u64..1u64], mtag.view_of(), mut rw)
+
+    // 6) Stonecutting (1.20 top-level `count` with bare string result).
+    assert rc.add_json("demo:cut", "{\"type\":\"minecraft:stonecutting\",\"ingredient\":\"minecraft:stone\",\"result\":\"minecraft:stone_slab\",\"count\":2}", loaded[0u64..1u64], mtag.view_of(), mut rw)
+
+    // 7) Smithing transform and trim.
+    assert rc.add_json("demo:sm_tx", "{\"type\":\"minecraft:smithing_transform\",\"template\":\"minecraft:netherite_upgrade_smithing_template\",\"base\":\"minecraft:diamond_sword\",\"addition\":\"#c:ingots/iron\",\"result\":{\"id\":\"demo:ironclad_sword\"}}", loaded[0u64..1u64], mtag.view_of(), mut rw)
+    assert rc.add_json("demo:sm_trim", "{\"type\":\"minecraft:smithing_trim\",\"template\":\"minecraft:sentry_armor_trim_smithing_template\",\"base\":\"minecraft:iron_chestplate\",\"addition\":\"minecraft:diamond\"}", loaded[0u64..1u64], mtag.view_of(), mut rw)
+
+    // 8) Arbitrary custom machine serializer with fluid input, energy, duration, chanced output, and payload.
+    let r_custom: str = "{ \"type\": \"ae2:inscriber\", \"mode\": \"press\", \"energy\": 2400, \"duration\": 40, \"input\": { \"ingredient\": { \"item\": \"minecraft:iron_ingot\" }, \"count\": 2 }, \"fluid_input\": { \"fluid\": \"minecraft:water\", \"amount\": 250 }, \"outputs\": [ { \"id\": \"ae2:printed_silicon\", \"count\": 1, \"chance\": 1.0 }, { \"id\": \"demo:slag\", \"count\": 1, \"chance\": 0.25 } ] }"
+    assert rc.add_json("ae2:inscriber/printed", r_custom, loaded[0u64..1u64], mtag.view_of(), mut rw)
+
+    // 9) Duplicate recipe ID override (last-write-wins).
+    assert rc.add_json("demo:cut", "{\"type\":\"minecraft:stonecutting\",\"ingredient\":\"minecraft:stone\",\"result\":{\"id\":\"minecraft:stone_slab\",\"count\":6}}", loaded[0u64..1u64], mtag.view_of(), mut rw)
+
+    assert rc.custom_count() == 1u32
+    assert rw.len() == 0u64
+    let mrcp: Vec<u8> = rc.finish_with_tags(mtag.view_of())
+    let mv: [u8] = mrcp.view_of()
+    assert verify_mrcp2(mv)
+    assert t_u32_le_eq(mv, 0u64, MRCP2_MAGIC)
+    assert t_u32_le_eq(mv, 4u64, 2u32)
+    assert mrcp2_recipe_count(mv) == 12u32
+    assert mrcp2_mc_code(mv) == wire.MC_26_1_2
+    assert (mrcp2_flags(mv) & MRCP2_FLAG_TAG_EXPANDED) != 0u32
+    assert (mrcp2_flags(mv) & MRCP2_FLAG_HAS_PAYLOADS) != 0u32
+
+    // Verify 1.21.1 and 26.1.2 shaped 2x2 recipes compiled to identical bounding box & atoms.
+    let idx_121: u32 = match mrcp2_find_recipe(mv, id_hash("demo:plate_121")) { .Some(v) => v, .None => { assert false; 0u32 } }
+    let idx_26: u32 = match mrcp2_find_recipe(mv, id_hash("demo:plate_26")) { .Some(v) => v, .None => { assert false; 0u32 } }
+    let rec_121: RecipeRecord = match mrcp2_recipe_at(mv, idx_121) { .Some(v) => v, .None => { assert false; unreachable_rec() } }
+    let rec_26: RecipeRecord = match mrcp2_recipe_at(mv, idx_26) { .Some(v) => v, .None => { assert false; unreachable_rec() } }
+    let pat_121: ShapedPattern = match mrcp2_shaped_at(mv, rec_121.shaped_idx) { .Some(v) => v, .None => { assert false; unreachable_pat() } }
+    let pat_26: ShapedPattern = match mrcp2_shaped_at(mv, rec_26.shaped_idx) { .Some(v) => v, .None => { assert false; unreachable_pat() } }
+    assert pat_121.grid_w == 2u8 && pat_121.grid_h == 2u8
+    assert pat_121 == pat_26
+    assert pat_121.slot_at(0u8, 0u8) == 0u32
+    assert pat_121.slot_at(1u8, 1u8) == 0u32
+    assert pat_121.slot_at(2u8, 0u8) == SHAPED_EMPTY_SLOT
+    let sl_121: RecipeIngredientSlot = match mrcp2_slot_at(mv, rec_121.in_off) { .Some(v) => v, .None => { assert false; unreachable_slot() } }
+    let sl_26: RecipeIngredientSlot = match mrcp2_slot_at(mv, rec_26.in_off) { .Some(v) => v, .None => { assert false; unreachable_slot() } }
+    let at_121: IngredientAtom = match mrcp2_atom_at(mv, sl_121.atom_off) { .Some(v) => v, .None => { assert false; unreachable_atom() } }
+    let at_26: IngredientAtom = match mrcp2_atom_at(mv, sl_26.atom_off) { .Some(v) => v, .None => { assert false; unreachable_atom() } }
+    assert at_121 == at_26
+    assert at_121.id_hash == id_hash("c:ingots/iron")
+    assert at_121.kind == atom_kind_code(.Tag)
+
+    // Verify 3x3 chest center is empty.
+    let idx_chest: u32 = match mrcp2_find_recipe(mv, id_hash("demo:chest")) { .Some(v) => v, .None => { assert false; 0u32 } }
+    let rec_chest: RecipeRecord = match mrcp2_recipe_at(mv, idx_chest) { .Some(v) => v, .None => { assert false; unreachable_rec() } }
+    let pat_chest: ShapedPattern = match mrcp2_shaped_at(mv, rec_chest.shaped_idx) { .Some(v) => v, .None => { assert false; unreachable_pat() } }
+    assert pat_chest.grid_w == 3u8 && pat_chest.grid_h == 3u8
+    assert pat_chest.slot_at(1u8, 1u8) == SHAPED_EMPTY_SLOT
+    assert pat_chest.slot_at(0u8, 0u8) == 0u32
+
+    // Verify default & custom cooking times.
+    let r_sm: RecipeRecord = match mrcp2_find_recipe(mv, id_hash("demo:smelt")) {
+        .Some(i) => match mrcp2_recipe_at(mv, i) { .Some(v) => v, .None => unreachable_rec() },
+        .None => unreachable_rec(),
+    }
+    assert r_sm.duration_ticks == 200u32
+    let r_bl: RecipeRecord = match mrcp2_find_recipe(mv, id_hash("demo:blast")) {
+        .Some(i) => match mrcp2_recipe_at(mv, i) { .Some(v) => v, .None => unreachable_rec() },
+        .None => unreachable_rec(),
+    }
+    assert r_bl.duration_ticks == 100u32
+    let r_sk: RecipeRecord = match mrcp2_find_recipe(mv, id_hash("demo:smoke")) {
+        .Some(i) => match mrcp2_recipe_at(mv, i) { .Some(v) => v, .None => unreachable_rec() },
+        .None => unreachable_rec(),
+    }
+    assert r_sk.duration_ticks == 80u32
+    let r_cp: RecipeRecord = match mrcp2_find_recipe(mv, id_hash("demo:camp")) {
+        .Some(i) => match mrcp2_recipe_at(mv, i) { .Some(v) => v, .None => unreachable_rec() },
+        .None => unreachable_rec(),
+    }
+    assert r_cp.duration_ticks == 600u32
+
+    // Verify duplicate stonecutting override kept count=6.
+    let r_cut: RecipeRecord = match mrcp2_find_recipe(mv, id_hash("demo:cut")) {
+        .Some(i) => match mrcp2_recipe_at(mv, i) { .Some(v) => v, .None => unreachable_rec() },
+        .None => unreachable_rec(),
+    }
+    let o_cut: RecipeOutput = match mrcp2_output_at(mv, r_cut.out_off) { .Some(v) => v, .None => unreachable_out() }
+    assert o_cut.count == 6u32
+
+    // Verify custom machine recipe payload, type_hash, energy, duration, and chanced output.
+    let idx_cust: u32 = match mrcp2_find_recipe(mv, id_hash("ae2:inscriber/printed")) { .Some(v) => v, .None => { assert false; 0u32 } }
+    let rec_cust: RecipeRecord = match mrcp2_recipe_at(mv, idx_cust) { .Some(v) => v, .None => unreachable_rec() }
+    assert rec_cust.kind == recipe_kind_code(.Custom)
+    assert rec_cust.type_hash == id_hash("ae2:inscriber")
+    assert rec_cust.energy_cost == 2400u32
+    assert rec_cust.duration_ticks == 40u32
+    assert (rec_cust.flags & REC_FLAG_HAS_PAYLOAD) != 0u8
+    match mrcp2_payload(mv, rec_cust) {
+        .Some(p) => {
+            assert dp_is_valid_json_object(p)
+            assert p.len() < r_custom.len()
+        },
+        .None => assert false,
+    }
+    assert rec_cust.out_len == 2u8
+    let o_slag: RecipeOutput = match mrcp2_output_at(mv, rec_cust.out_off + 1u32) { .Some(v) => v, .None => unreachable_out() }
+    assert o_slag.id_hash == id_hash("demo:slag")
+    assert o_slag.chance_q16 >= 16383u16 && o_slag.chance_q16 <= 16385u16
+
+    // Reverse CSR: JEI `R` lookup for `demo:plate` returns both plate_121 and plate_26.
+    let out_buf: [u32; 16] = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+    let rn: u32 = mrcp2_recipes_for_output_into(mv, id_hash("demo:plate"), mut out_buf[0u64..16u64])
+    assert rn == 2u32
+    assert t_contains_u32(out_buf[0u64..16u64], rn, idx_121)
+    assert t_contains_u32(out_buf[0u64..16u64], rn, idx_26)
+
+    // Reverse CSR: JEI `U` lookup for `minecraft:iron_ingot` includes tag-expanded `#c:ingots/iron`
+    // recipes (plate_121, plate_26, sm_tx) AND direct iron_ingot recipes (steel_blend, inscriber).
+    let in_buf: [u32; 16] = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+    let un: u32 = mrcp2_recipes_for_input_into(mv, id_hash("minecraft:iron_ingot"), mut in_buf[0u64..16u64])
+    assert un == 5u32
+    assert t_contains_u32(in_buf[0u64..16u64], un, idx_121)
+    assert t_contains_u32(in_buf[0u64..16u64], un, idx_26)
+    assert t_contains_u32(in_buf[0u64..16u64], un, idx_cust)
+
+    // Type scan finds custom machine recipe by type_hash.
+    let tn: u32 = mrcp2_find_by_type_into(mv, id_hash("ae2:inscriber"), mut out_buf[0u64..16u64])
+    assert tn == 1u32
+    assert out_buf[0u64] == idx_cust
+
+    // Truncated MRCP2 fails verification.
+    assert !verify_mrcp2(mv[0u64..mv.len() - 1u64])
+}
+
+test "neoforge_conditions_arbitrary_loaded_mods_and_tag_empty" {
+    let tw: Vec<str> = Vec.new<str>()
+    let tc: TagCompiler = TagCompiler.new()
+    tc.set_oredict_aliases(false)
+    assert tc.add_json(.Item, "c:ingots/iron", "{\"values\":[\"minecraft:iron_ingot\"]}", mut tw)
+    assert tc.add_json(.Item, "c:ingots/unobtainium", "{\"values\":[]}", mut tw)
+    let mtag: Vec<u8> = tc.finish(mut tw)
+
+    let mods_ae2: [u64; 1] = [id_hash("ae2")]
+    let mods_none: Vec<u64> = Vec.new<u64>()
+
+    // Unknown mod `ae2` passes ONLY when supplied in `loaded_mods`.
+    let c_ae2: str = "[{\"type\":\"neoforge:mod_loaded\",\"modid\":\"ae2\"}]"
+    assert eval_conditions_json(c_ae2, mods_ae2[0u64..1u64], mtag.view_of())
+    assert !eval_conditions_json(c_ae2, mods_none.view_of(), mtag.view_of())
+
+    // `classify_recipe_route` honors `loaded_mods` with zero hardcoded mod IDs.
+    let r_ae2: str = "{\"type\":\"minecraft:crafting_shapeless\",\"neoforge:conditions\":[{\"type\":\"neoforge:mod_loaded\",\"modid\":\"ae2\"}],\"ingredients\":[\"minecraft:stone\"],\"result\":{\"id\":\"ae2:sky_stone\"}}"
+    assert classify_recipe_route(r_ae2, mods_ae2[0u64..1u64]) == .VanillaOk
+    assert classify_recipe_route(r_ae2, mods_none.view_of()) == .MoveToMarrowRecipe
+
+    // Combinators: and, or, not, true, false, tag_empty.
+    let c_complex: str = "[{\"type\":\"neoforge:and\",\"values\":[{\"type\":\"neoforge:true\"},{\"type\":\"neoforge:or\",\"values\":[{\"type\":\"neoforge:false\"},{\"type\":\"neoforge:mod_loaded\",\"modid\":\"ae2\"}]},{\"type\":\"neoforge:not\",\"value\":{\"type\":\"neoforge:tag_empty\",\"tag\":\"c:ingots/iron\"}},{\"type\":\"neoforge:tag_empty\",\"tag\":\"c:ingots/unobtainium\"},{\"type\":\"neoforge:tag_empty\",\"tag\":\"c:never_declared\"}]}]"
+    assert eval_conditions_json(c_complex, mods_ae2[0u64..1u64], mtag.view_of())
+    assert !eval_conditions_json(c_complex, mods_none.view_of(), mtag.view_of())
+
+    // RecipeCompiler filters disabled recipes and counts them.
+    let rw: Vec<str> = Vec.new<str>()
+    let rc: RecipeCompiler = RecipeCompiler.new(wire.MC_1_21_1)
+    assert !rc.add_json("demo:skip_me", r_ae2, mods_none.view_of(), mtag.view_of(), mut rw)
+    assert rc.add_json("demo:keep_me", r_ae2, mods_ae2[0u64..1u64], mtag.view_of(), mut rw)
+    assert !rc.add_json("demo:bad_cond", "{\"type\":\"minecraft:smelting\",\"neoforge:conditions\":[{\"type\":\"demo:future_cond\"}],\"ingredient\":\"minecraft:sand\",\"result\":{\"id\":\"minecraft:glass\"}}", mods_ae2[0u64..1u64], mtag.view_of(), mut rw)
+    assert rc.filtered_count() == 2u32
+    assert rw.len() == 1u64
+    let mrcp: Vec<u8> = rc.finish()
+    assert mrcp2_recipe_count(mrcp.view_of()) == 1u32
+}
+
+test "models_mmdl_v1_parent_textures_display_bounds_and_blockstates" {
+    let warns: Vec<str> = Vec.new<str>()
+    let mc: ModelCompiler = ModelCompiler.new()
+
+    let base_model: str = "{\"textures\":{\"particle\":\"#all\",\"base\":\"minecraft:block/stone\"},\"display\":{\"gui\":{\"rotation\":[30,225,0],\"scale\":[0.625,0.625,0.625]}}}"
+    let child_model: str = "{\"parent\":\"demo:block/base\",\"render_type\":\"minecraft:cutout\",\"gui_light\":\"front\",\"ambientocclusion\":false,\"textures\":{\"all\":\"demo:block/machine_side\"},\"elements\":[{\"from\":[2,0,2],\"to\":[14,8,14]},{\"from\":[12,8,12],\"to\":[4,16,4]}]}"
+    let cyc_a: str = "{\"textures\":{\"x\":\"#y\",\"y\":\"#x\"}}"
+
+    assert mc.add_model_json("demo:block/base", base_model, mut warns)
+    assert mc.add_model_json("demo:block/machine", child_model, mut warns)
+    assert mc.add_model_json("demo:block/cycle", cyc_a, mut warns)
+
+    let bstate: str = "{\"variants\":{\"facing=north,lit=false\":{\"model\":\"demo:block/machine\",\"y\":0},\"facing=west,lit=true\":[{\"model\":\"demo:block/machine\",\"y\":-90,\"uvlock\":true,\"weight\":3},{\"model\":\"demo:block/machine\",\"x\":90,\"y\":270,\"weight\":1}]},\"multipart\":[{\"apply\":{\"model\":\"demo:block/base\"}},{\"when\":{\"north\":\"true\"},\"apply\":[{\"model\":\"demo:block/machine\",\"y\":180}]}]}"
+    assert mc.add_blockstate_json("demo:machine", bstate, mut warns)
+    assert warns.len() == 0u64
+
+    let mmdl: Vec<u8> = mc.finish()
+    let mv: [u8] = mmdl.view_of()
+    assert verify_mmdl(mv)
+    assert t_u32_le_eq(mv, 0u64, MMDL_MAGIC)
+    assert t_u32_le_eq(mv, 4u64, 1u32)
+    assert mmdl_model_count(mv) == 3u32
+    assert mmdl_blockstate_count(mv) == 1u32
+
+    let mi: u32 = match mmdl_find_model(mv, id_hash("demo:block/machine")) { .Some(v) => v, .None => { assert false; 0u32 } }
+    let mr: ModelRecord = match mmdl_model_at(mv, mi) { .Some(v) => v, .None => { assert false; unreachable_model() } }
+    assert mr.parent_hash == id_hash("demo:block/base")
+    assert mr.render_type == render_type_code(.Cutout)
+    assert (mr.flags & MODEL_FLAG_GUI_LIGHT_FRONT) != 0u8
+    assert (mr.flags & MODEL_FLAG_AO) == 0u8
+    assert (mr.flags & MODEL_FLAG_HAS_BOUNDS) != 0u8
+    assert mr.element_count == 2u16
+    assert mr.min_x == 2.0f32 && mr.min_y == 0.0f32 && mr.min_z == 2.0f32
+    assert mr.max_x == 14.0f32 && mr.max_y == 16.0f32 && mr.max_z == 14.0f32
+
+    // `#particle` inherited from parent -> `#all` overridden on child -> `demo:block/machine_side`.
+    match mmdl_resolve_texture(mv, mi, id_hash("particle")) {
+        .Some(h) => assert h == id_hash("demo:block/machine_side"),
+        .None => assert false,
+    }
+    match mmdl_resolve_texture(mv, mi, id_hash("base")) {
+        .Some(h) => assert h == id_hash("minecraft:block/stone"),
+        .None => assert false,
+    }
+    let ci: u32 = match mmdl_find_model(mv, id_hash("demo:block/cycle")) { .Some(v) => v, .None => 0u32 }
+    assert mmdl_resolve_texture(mv, ci, id_hash("x")) is .None
+
+    let bi: u32 = match mmdl_find_model(mv, id_hash("demo:block/base")) { .Some(v) => v, .None => 0u32 }
+    match mmdl_find_display(mv, bi, .Gui) {
+        .Some(d) => {
+            assert d.rot_x == 30.0f32 && d.rot_y == 225.0f32 && d.rot_z == 0.0f32
+            assert d.trans_x == 0.0f32
+            assert d.scale_x == 0.625f32
+        },
+        .None => assert false,
+    }
+
+    let bsi: u32 = match mmdl_find_blockstate(mv, id_hash("demo:machine")) { .Some(v) => v, .None => 0u32 }
+    let bsr: BlockstateRecord = match mmdl_blockstate_at(mv, bsi) { .Some(v) => v, .None => unreachable_bs() }
+    assert bsr.variant_len == 3u32
+    assert bsr.multipart_len == 2u32
+
+    let vbuf: [BlockstateVariant; 4] = [empty_var(), empty_var(), empty_var(), empty_var()]
+    let vn: u32 = mmdl_find_variants_into(mv, bsi, id_hash("facing=west,lit=true"), mut vbuf[0u64..4u64])
+    assert vn == 2u32
+    assert vbuf[0u64].rot_y == 270u16
+    assert (vbuf[0u64].flags & VAR_FLAG_UVLOCK) != 0u16
+    assert vbuf[0u64].weight == 3u16
+    assert vbuf[1u64].rot_x == 90u16 && vbuf[1u64].weight == 1u16
+
+    match mmdl_variant_at(mv, bsr.multipart_off + 1u32) {
+        .Some(mp) => {
+            assert (mp.flags & VAR_FLAG_MULTIPART) != 0u16
+            assert (mp.flags & VAR_FLAG_HAS_WHEN) != 0u16
+            assert mp.when_hash == id_hash("{\"north\":\"true\"}")
+            assert mp.rot_y == 180u16
+        },
+        .None => assert false,
+    }
+
+    assert !verify_mmdl(mv[0u64..mv.len() - 1u64])
+}
+
+test "locale_mloc2_json_1710_lang_merge_and_en_us_fallback" {
+    match parse_lang_path("assets/demo/lang/en_US.json") {
+        .Some((tag, is_j)) => { assert std.bytes.eq(tag, "en_us"); assert is_j },
+        .None => assert false,
+    }
+    match parse_lang_path("lang/fr_FR.lang") {
+        .Some((tag, is_j)) => { assert std.bytes.eq(tag, "fr_fr"); assert !is_j },
+        .None => assert false,
+    }
+    assert parse_lang_path("assets/demo/lang/nested/en_us.json") is .None
+
+    let warns: Vec<str> = Vec.new<str>()
+    let lc: LocaleCompiler = LocaleCompiler.new()
+    assert lc.add_json("en_us", "{\"item.demo.ingot\":\"Iron Ingot\",\"item.demo.only_en\":\"English Only\"}", mut warns)
+    assert lc.add_lang_17("en_US", "# override from 1.7.10\r\nitem.demo.ingot=Steel Ingot\r\nitem.demo.eq=A=B=C\r\n", mut warns)
+    assert lc.add_json("de_de", "{\"item.demo.ingot\":\"Stahlbarren\"}", mut warns)
+    assert lc.add_lang_17("fr_FR", "item.demo.ingot=Lingot d'acier\n", mut warns)
+    assert !lc.add_json("es_es", "{not json", mut warns)
+    assert warns.len() == 1u64
+
+    let mloc: Vec<u8> = lc.finish()
+    let lv: [u8] = mloc.view_of()
+    assert verify_mloc2(lv)
+    assert t_u32_le_eq(lv, 0u64, MLOC2_MAGIC)
+    assert t_u32_le_eq(lv, 4u64, 2u32)
+    assert mloc2_locale_count(lv) == 3u16
+    assert mloc2_default_index(lv) is .Some(_)
+
+    match mloc2_get(lv, "en_us", "item.demo.ingot") {
+        .Some(v) => assert std.bytes.eq(v, "Steel Ingot"),
+        .None => assert false,
+    }
+    match mloc2_get(lv, "en_US", "item.demo.eq") {
+        .Some(v) => assert std.bytes.eq(v, "A=B=C"),
+        .None => assert false,
+    }
+    match mloc2_get(lv, "de_DE", "item.demo.ingot") {
+        .Some(v) => assert std.bytes.eq(v, "Stahlbarren"),
+        .None => assert false,
+    }
+    // Missing key in `de_de` falls back to `en_us`; exact lookup returns `.None`.
+    assert mloc2_get_exact(lv, "de_de", "item.demo.only_en") is .None
+    match mloc2_get(lv, "de_de", "item.demo.only_en") {
+        .Some(v) => assert std.bytes.eq(v, "English Only"),
+        .None => assert false,
+    }
+    // Entirely missing locale falls back to `en_us`.
+    match mloc2_get(lv, "ja_jp", "item.demo.ingot") {
+        .Some(v) => assert std.bytes.eq(v, "Steel Ingot"),
+        .None => assert false,
+    }
+    match mloc2_get_hash(lv, "fr_fr", id_hash("item.demo.ingot")) {
+        .Some(v) => assert std.bytes.eq(v, "Lingot d'acier"),
+        .None => assert false,
+    }
+    assert mloc2_get(lv, "fr_fr", "item.demo.missing_everywhere") is .None
+    assert !verify_mloc2(lv[0u64..lv.len() - 1u64])
+
+    // Without `en_us`, `default_idx` is absent.
+    let lc2: LocaleCompiler = LocaleCompiler.new()
+    lc2.add_entry("de_de", "k", "v")
+    let m2: Vec<u8> = lc2.finish()
+    assert verify_mloc2(m2.view_of())
+    assert mloc2_default_index(m2.view_of()) is .None
+    assert mloc2_get(m2.view_of(), "fr_fr", "k") is .None
+}
+
+test "compile_pack_zip_end_to_end_determinism_and_zero_alloc_budget" {
+    let w1: zip.ZipWriter = zip.ZipWriter.new()
+    try {
+        w1.add_file("data/c/tags/item/silicon.json", "{\"values\":[\"ae2:silicon\"]}", true)?
+        w1.add_file("data/demo/recipes/gear.json", "{\"type\":\"minecraft:crafting_shaped\",\"neoforge:conditions\":[{\"type\":\"neoforge:mod_loaded\",\"modid\":\"ae2\"},{\"type\":\"neoforge:not\",\"value\":{\"type\":\"neoforge:tag_empty\",\"tag\":\"c:silicon\"}}],\"pattern\":[\" I \",\"ISI\",\" I \"],\"key\":{\"I\":{\"tag\":\"c:ingots/iron\"},\"S\":{\"tag\":\"c:silicon\"}},\"result\":{\"id\":\"demo:gear\",\"count\":1}}", true)?
+        w1.add_file("data/demo/recipe/blocked.json", "{\"type\":\"minecraft:smelting\",\"neoforge:conditions\":[{\"type\":\"neoforge:mod_loaded\",\"modid\":\"unloaded_mod\"}],\"ingredient\":\"minecraft:sand\",\"result\":{\"id\":\"minecraft:glass\"}}", false)?
+        w1.add_file("data/demo/recipe/broken.json", "{bad", false)?
+        w1.add_file("assets/demo/models/item/gear.json", "{\"textures\":{\"layer0\":\"demo:item/gear\"},\"render_type\":\"cutout\"}", true)?
+        w1.add_file("assets/demo/blockstates/gear_box.json", "{\"variants\":{\"\":{\"model\":\"demo:item/gear\"}}}", false)?
+        w1.add_file("assets/demo/lang/en_us.json", "{\"item.demo.ingot\":\"Gear Ingot\"}", true)?
+        w1.add_file("lang/de_DE.lang", "item.demo.ingot=Zahnradbarren\n", false)?
+    } catch {
+        _ => assert false,
+    }
+    let z1: Vec<u8> = w1.finish()
+
+    // Reverse entry order must yield byte-identical compiled sections.
+    let w2: zip.ZipWriter = zip.ZipWriter.new()
+    try {
+        w2.add_file("lang/de_DE.lang", "item.demo.ingot=Zahnradbarren\n", true)?
+        w2.add_file("assets/demo/lang/en_us.json", "{\"item.demo.ingot\":\"Gear Ingot\"}", false)?
+        w2.add_file("assets/demo/blockstates/gear_box.json", "{\"variants\":{\"\":{\"model\":\"demo:item/gear\"}}}", true)?
+        w2.add_file("assets/demo/models/item/gear.json", "{\"textures\":{\"layer0\":\"demo:item/gear\"},\"render_type\":\"cutout\"}", false)?
+        w2.add_file("data/demo/recipe/broken.json", "{bad", false)?
+        w2.add_file("data/demo/recipe/blocked.json", "{\"type\":\"minecraft:smelting\",\"neoforge:conditions\":[{\"type\":\"neoforge:mod_loaded\",\"modid\":\"unloaded_mod\"}],\"ingredient\":\"minecraft:sand\",\"result\":{\"id\":\"minecraft:glass\"}}", true)?
+        w2.add_file("data/demo/recipes/gear.json", "{\"type\":\"minecraft:crafting_shaped\",\"neoforge:conditions\":[{\"type\":\"neoforge:mod_loaded\",\"modid\":\"ae2\"},{\"type\":\"neoforge:not\",\"value\":{\"type\":\"neoforge:tag_empty\",\"tag\":\"c:silicon\"}}],\"pattern\":[\" I \",\"ISI\",\" I \"],\"key\":{\"I\":{\"tag\":\"c:ingots/iron\"},\"S\":{\"tag\":\"c:silicon\"}},\"result\":{\"id\":\"demo:gear\",\"count\":1}}", false)?
+        w2.add_file("data/c/tags/item/silicon.json", "{\"values\":[\"ae2:silicon\"]}", false)?
+    } catch {
+        _ => assert false,
+    }
+    let z2: Vec<u8> = w2.finish()
+
+    let loaded: [u64; 1] = [id_hash("ae2")]
+    let r1: DatapackCompileResult = compile_pack_zip(z1.view_of(), loaded[0u64..1u64], wire.MC_26_1_2)
+    let r2: DatapackCompileResult = compile_pack_zip(z2.view_of(), loaded[0u64..1u64], wire.MC_26_1_2)
+
+    assert std.bytes.eq(r1.mtag.view_of(), r2.mtag.view_of())
+    assert std.bytes.eq(r1.mrcp.view_of(), r2.mrcp.view_of())
+    assert std.bytes.eq(r1.mmdl.view_of(), r2.mmdl.view_of())
+    assert std.bytes.eq(r1.mloc.view_of(), r2.mloc.view_of())
+
+    assert r1.stats.zip_entries == 8u32
+    assert r1.stats.conventional_tags_seeded == 296u32
+    assert r1.stats.tag_files == 1u32
+    assert r1.stats.recipe_files == 3u32
+    assert r1.stats.recipes_filtered == 1u32
+    assert r1.stats.recipes_compiled == 1u32
+    assert r1.stats.model_files == 1u32
+    assert r1.stats.blockstate_files == 1u32
+    assert r1.stats.lang_files == 2u32
+    assert r1.stats.locales_compiled == 2u32
+    assert r1.stats.warning_count == 1u32
+
+    assert verify_mtag(r1.mtag.view_of())
+    assert verify_mrcp2(r1.mrcp.view_of())
+    assert verify_mmdl(r1.mmdl.view_of())
+    assert verify_mloc2(r1.mloc.view_of())
+
+    // Zero-allocation hot lookup budget check.
+    let acc: u64 = t_zero_alloc_hot_lookups(
+        r1.mtag.view_of(),
+        r1.mrcp.view_of(),
+        r1.mmdl.view_of(),
+        r1.mloc.view_of(),
+        id_hash("c:silicon"),
+        id_hash("ae2:silicon"),
+        id_hash("demo:gear"),
+        id_hash("demo:item/gear"),
+        id_hash("layer0"),
+    )
+    assert acc == 1u64 + 2u64 + 4u64 + 8u64 + 16u64 + 32u64 + 13u64
+
+    // Explicit CompileOptions disables conventional seeding and OreDict aliases.
+    let opts_bare: CompileOptions = CompileOptions { seed_conventional: false, derive_oredict: false }
+    let r_bare: DatapackCompileResult = compile_pack_zip_with_options(z1.view_of(), loaded[0u64..1u64], wire.MC_1_21_1, opts_bare)
+    assert r_bare.stats.conventional_tags_seeded == 0u32
+    assert r_bare.stats.tags_compiled == 1u32
+    assert !tag_exists(r_bare.mtag.view_of(), .Item, id_hash("itemSilicon"))
+
+    // Corrupt ZIP returns empty sections with warning.
+    let bad: DatapackCompileResult = compile_pack_zip("not-a-zip", loaded[0u64..1u64], wire.MC_1_21_1)
+    assert bad.mtag.len() == 0u64
+    assert bad.mrcp.len() == 0u64
+    assert bad.warnings.len() == 1u64
+    assert is_known_mc_code(wire.MC_1_7_10)
+    assert is_known_mc_code(wire.MC_1_21_1)
+    assert is_known_mc_code(wire.MC_26_1_2)
+    assert !is_known_mc_code(99999u32)
+}
+
+test "fuzz_128_seeded_parsers_graphs_and_binary_verifiers" {
+    let rng: std.rand.Rng = std.rand.seeded(0x6D6172726F77u64)
+    let loaded: [u64; 2] = [id_hash("ae2"), id_hash("alpha")]
+    let empty_tags: Vec<u8> = Vec.new<u8>()
+    let out_ids: [u32; 8] = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+    let vbuf: [BlockstateVariant; 4] = [empty_var(), empty_var(), empty_var(), empty_var()]
+
+    let case_i: u64 = 0u64
+    while case_i < 128u64 {
+        // 1) Arbitrary pseudo-random byte payload against all parsers and verifiers.
+        let rlen: u64 = rng.below(96u64)
+        let fuzz_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(rlen)
+        let bi: u64 = 0u64
+        while bi < rlen {
+            fuzz_buf.push_byte((rng.next() & 0xFFu64).to_u8())
+            bi += 1u64
+        }
+        let fb: [u8] = fuzz_buf.view_of()
+        let warns: Vec<str> = Vec.new<str>()
+
+        let tc_bad: TagCompiler = TagCompiler.new()
+        let _ = tc_bad.add_json(.Item, "fuzz:t", fb, mut warns)
+        let _ = normalize_recipe_json_121_to_26(fb)
+        let _ = classify_recipe_route(fb, loaded[0u64..2u64])
+        let _ = eval_conditions_json(fb, loaded[0u64..2u64], empty_tags.view_of())
+        let rc_bad: RecipeCompiler = RecipeCompiler.new(wire.MC_26_1_2)
+        let _ = rc_bad.add_json("fuzz:r", fb, loaded[0u64..2u64], empty_tags.view_of(), mut warns)
+        let mc_bad: ModelCompiler = ModelCompiler.new()
+        let _ = mc_bad.add_model_json("fuzz:m", fb, mut warns)
+        let _ = mc_bad.add_blockstate_json("fuzz:b", fb, mut warns)
+        let lc_bad: LocaleCompiler = LocaleCompiler.new()
+        let _ = lc_bad.add_json("en_us", fb, mut warns)
+        let _ = lc_bad.add_lang_17("en_us", fb, mut warns)
+
+        let _ = verify_mtag(fb)
+        let _ = tag_has(fb, .Item, rng.next(), rng.next())
+        let _ = verify_mrcp2(fb)
+        let _ = mrcp2_recipes_for_output_into(fb, rng.next(), mut out_ids[0u64..8u64])
+        let _ = mrcp2_recipes_for_input_into(fb, rng.next(), mut out_ids[0u64..8u64])
+        let _ = verify_mmdl(fb)
+        let _ = mmdl_find_variants_into(fb, 0u32, rng.next(), mut vbuf[0u64..4u64])
+        let _ = verify_mloc2(fb)
+        let _ = mloc2_get(fb, "de_de", "k")
+
+        // 2) Random valid cyclic tag graph + bit-flipped mutation check.
+        let tc: TagCompiler = TagCompiler.new()
+        tc.set_oredict_aliases((case_i & 1u64) == 0u64)
+        let node_n: u64 = 1u64 + rng.below(6u64)
+        let ni: u64 = 0u64
+        while ni < node_n {
+            let tid: str = "fuzz:t${ni}"
+            let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+            jb.push_str("{\"replace\":")
+            jb.push_str(if rng.below(4u64) == 0u64 { "true" } else { "false" })
+            jb.push_str(",\"values\":[")
+            let ec: u64 = rng.below(5u64)
+            let ei: u64 = 0u64
+            while ei < ec {
+                if ei > 0u64 { jb.push_byte(',') }
+                let mode: u64 = rng.below(3u64)
+                if mode == 0u64 {
+                    let item_i: u64 = rng.below(8u64)
+                    jb.push_str("\"fuzz:item_${item_i}\"")
+                } else if mode == 1u64 {
+                    let sub_i: u64 = rng.below(node_n)
+                    jb.push_str("\"#fuzz:t${sub_i}\"")
+                } else {
+                    let item_i: u64 = rng.below(8u64)
+                    jb.push_str("{\"id\":\"fuzz:opt_${item_i}\",\"required\":false}")
+                }
+                ei += 1u64
+            }
+            jb.push_str("]}")
+            assert tc.add_json(.Item, tid, jb.view_of(), mut warns)
+            ni += 1u64
+        }
+        let mtag: Vec<u8> = tc.finish(mut warns)
+        assert verify_mtag(mtag.view_of())
+
+        // 3) Random valid shaped/custom recipe with conditions and CSR consistency.
+        let rc: RecipeCompiler = RecipeCompiler.new(wire.MC_26_1_2)
+        let use_26: bool = (rng.next() & 1u64) == 0u64
+        let gw: u64 = 1u64 + rng.below(3u64)
+        let gh: u64 = 1u64 + rng.below(3u64)
+        let rb: std.bytes.Bytes = std.bytes.Bytes.new()
+        rb.push_str("{\"type\":\"minecraft:crafting_shaped\",\"pattern\":[")
+        let pr: u64 = 0u64
+        while pr < gh {
+            if pr > 0u64 { rb.push_byte(',') }
+            rb.push_byte('"')
+            let pc: u64 = 0u64
+            while pc < gw {
+                rb.push_byte('X')
+                pc += 1u64
+            }
+            rb.push_byte('"')
+            pr += 1u64
+        }
+        rb.push_str("],\"key\":{\"X\":")
+        if use_26 {
+            rb.push_str("\"#fuzz:t0\"")
+        } else {
+            rb.push_str("{\"tag\":\"fuzz:t0\"}")
+        }
+        rb.push_str("},\"result\":{\"id\":\"fuzz:out_${case_i}\",\"count\":1}}")
+        let rid: str = "fuzz:r_${case_i}"
+        assert rc.add_json(rid, rb.view_of(), loaded[0u64..2u64], mtag.view_of(), mut warns)
+        if !use_26 {
+            assert normalize_recipe_json_121_to_26(rb.view_of()) is .Some(_)
+        }
+        let mrcp: Vec<u8> = rc.finish_with_tags(mtag.view_of())
+        assert verify_mrcp2(mrcp.view_of())
+        assert mrcp2_recipes_for_output_count(mrcp.view_of(), id_hash("fuzz:out_${case_i}")) == 1u32
+        assert mrcp2_recipes_for_input_count(mrcp.view_of(), id_hash("fuzz:t0")) == 1u32
+
+        // Bit-flip fuzz on serialized valid buffers must never trap.
+        if mtag.len() > 0u64 {
+            let pos: u64 = rng.below(mtag.len())
+            let mtag_mut: Vec<u8> = dp_clone_vec_u8(mtag.view_of())
+            mtag_mut[pos] = mtag_mut[pos] ^ (1u8 << (rng.below(8u64)).to_u8())
+            let _ = verify_mtag(mtag_mut.view_of())
+            let _ = tag_has(mtag_mut.view_of(), .Item, id_hash("fuzz:t0"), id_hash("fuzz:item_0"))
+        }
+        if mrcp.len() > 0u64 {
+            let pos: u64 = rng.below(mrcp.len())
+            let mrcp_mut: Vec<u8> = dp_clone_vec_u8(mrcp.view_of())
+            mrcp_mut[pos] = mrcp_mut[pos] ^ (1u8 << (rng.below(8u64)).to_u8())
+            let _ = verify_mrcp2(mrcp_mut.view_of())
+            let _ = mrcp2_recipes_for_output_into(mrcp_mut.view_of(), id_hash("fuzz:out_${case_i}"), mut out_ids[0u64..8u64])
+        }
+
+        // 4) Random valid model/blockstate and multi-locale + bit-flip fuzz.
+        let mc: ModelCompiler = ModelCompiler.new()
+        let x0: u64 = rng.below(16u64)
+        let x1: u64 = rng.below(16u64)
+        let rt_s: str = match rng.below(4u64) {
+            0u64 => "solid",
+            1u64 => "cutout",
+            2u64 => "translucent",
+            _ => "cutout_mipped",
+        }
+        let mj: str = "{\"parent\":\"minecraft:block/cube_all\",\"render_type\":\"${rt_s}\",\"textures\":{\"all\":\"fuzz:block/t${case_i}\"},\"elements\":[{\"from\":[${x0},0,0],\"to\":[${x1},16,16]}]}"
+        assert mc.add_model_json("fuzz:block/m${case_i}", mj, mut warns)
+        let bj: str = "{\"variants\":{\"\":{\"model\":\"fuzz:block/m${case_i}\"}}}"
+        assert mc.add_blockstate_json("fuzz:m${case_i}", bj, mut warns)
+        let mmdl: Vec<u8> = mc.finish()
+        assert verify_mmdl(mmdl.view_of())
+        let mpos: u64 = rng.below(mmdl.len())
+        let mmdl_mut: Vec<u8> = dp_clone_vec_u8(mmdl.view_of())
+        mmdl_mut[mpos] = mmdl_mut[mpos] ^ (1u8 << (rng.below(8u64)).to_u8())
+        let _ = verify_mmdl(mmdl_mut.view_of())
+        let _ = mmdl_find_model(mmdl_mut.view_of(), id_hash("fuzz:block/m${case_i}"))
+
+        let lc: LocaleCompiler = LocaleCompiler.new()
+        assert lc.add_json("en_us", "{\"k.${case_i}\":\"val_${case_i}\"}", mut warns)
+        assert lc.add_lang_17("de_DE", "other=wert_${case_i}\n", mut warns)
+        let mloc: Vec<u8> = lc.finish()
+        assert verify_mloc2(mloc.view_of())
+        let lpos: u64 = rng.below(mloc.len())
+        let mloc_mut: Vec<u8> = dp_clone_vec_u8(mloc.view_of())
+        mloc_mut[lpos] = mloc_mut[lpos] ^ (1u8 << (rng.below(8u64)).to_u8())
+        let _ = verify_mloc2(mloc_mut.view_of())
+        let _ = mloc2_get(mloc_mut.view_of(), "de_de", "k.${case_i}")
+
+        case_i += 1u64
+    }
+    assert case_i == 128u64
+}
+
+priv fn unreachable_rec() -> RecipeRecord {
+    RecipeRecord {
+        recipe_id_hash: 0u64, type_hash: 0u64, in_off: 0u32, out_off: 0u32,
+        shaped_idx: NO_SHAPED_PATTERN, duration_ticks: 0u32, energy_cost: 0u32,
+        exp_bits: 0u32, payload_off: 0u32, payload_len: 0u32,
+        kind: 0u8, in_len: 0u8, out_len: 0u8, flags: 0u8, group_hash_lo: 0u32,
+    }
+}
+
+priv fn unreachable_pat() -> ShapedPattern {
+    ShapedPattern {
+        grid_w: 0u8, grid_h: 0u8,
+        slots: [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32],
+    }
+}
+
+priv fn unreachable_slot() -> RecipeIngredientSlot {
+    RecipeIngredientSlot { atom_off: 0u32, atom_len: 0u16, slot_index: 0u8, flags: 0u8 }
+}
+
+priv fn unreachable_atom() -> IngredientAtom {
+    IngredientAtom { id_hash: 0u64, kind: 0u8, flags: 0u8, pad: 0u16, count: 0u32 }
+}
+
+priv fn unreachable_out() -> RecipeOutput {
+    RecipeOutput { id_hash: 0u64, count: 0u32, chance_q16: 0u16, kind: 0u8, flags: 0u8 }
+}
+
+priv fn unreachable_model() -> ModelRecord {
+    ModelRecord {
+        model_hash: 0u64, parent_hash: 0u64, tex_off: 0u32, display_off: 0u32,
+        tex_len: 0u16, display_len: 0u16, element_count: 0u16, render_type: 0u8,
+        flags: 0u8, min_x: 0.0f32, min_y: 0.0f32, min_z: 0.0f32,
+        max_x: 0.0f32, max_y: 0.0f32, max_z: 0.0f32,
+    }
+}
+
+priv fn unreachable_bs() -> BlockstateRecord {
+    BlockstateRecord { block_hash: 0u64, variant_off: 0u32, variant_len: 0u32, multipart_off: 0u32, multipart_len: 0u32 }
+}
+
+priv fn empty_var() -> BlockstateVariant {
+    BlockstateVariant { state_key_hash: 0u64, model_hash: 0u64, when_hash: 0u64, rot_x: 0u16, rot_y: 0u16, weight: 0u16, flags: 0u16 }
+}

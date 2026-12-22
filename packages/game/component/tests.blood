@@ -1,0 +1,1055 @@
+namespace component
+
+// Unit, cross-version round-trip, canonical ordering, intern table lifecycle,
+// PacketArena delta codec, 256-case seeded fuzz (0x6D6172726F77u64),
+// truncation/allocation-bomb rejection, and `@budget(max_heap_allocs: 0)` tests.
+
+@derive(Copy, Eq)
+priv struct SplitMix {
+    /// Current 64-bit SplitMix64 state.
+    pub state: u64
+}
+
+@overflow(wrap)
+priv fn rng_next(mut r: SplitMix) -> u64 {
+    r.state += 0x9E37_79B9_7F4A_7C15u64
+    let z: u64 = r.state
+    z = (z ^ (z >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    z ^ (z >> 31u64)
+}
+
+priv fn rng_u32_below(mut r: SplitMix, bound: u32) -> u32 {
+    if bound <= 1u32 {
+        return 0u32
+    }
+    (rng_next(mut r) % bound.to_u64()).to_u32()
+}
+
+priv fn rng_bytes(mut r: SplitMix, len: u64) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+    let i: u64 = 0u64
+    while i < len {
+        b.push_byte((rng_next(mut r) & 0xFFu64).to_u8())
+        i += 1u64
+    }
+    b.into_vec()
+}
+
+priv fn make_sample_key(idx: u32) -> str {
+    match idx {
+        0u32 => KEY_DAMAGE,
+        1u32 => KEY_MAX_DAMAGE,
+        2u32 => KEY_UNBREAKABLE,
+        3u32 => KEY_CUSTOM_NAME,
+        4u32 => KEY_ITEM_NAME,
+        5u32 => KEY_LORE,
+        6u32 => KEY_ENCHANTMENTS,
+        7u32 => KEY_STORED_ENCHANTMENTS,
+        8u32 => KEY_DYED_COLOR,
+        9u32 => KEY_TRIM,
+        10u32 => KEY_CUSTOM_DATA,
+        11u32 => KEY_BLOCK_ENTITY_DATA,
+        12u32 => KEY_CONTAINER,
+        13u32 => KEY_ENERGY,
+        14u32 => KEY_FLUID,
+        15u32 => KEY_CUSTOM_MODEL_DATA,
+        16u32 => KEY_POTION_CONTENTS,
+        17u32 => KEY_ATTRIBUTE_MODIFIERS,
+        18u32 => "mymod:heat",
+        19u32 => "mymod:soul_bound",
+        20u32 => "alpha:z",
+        _ => "zeta:a",
+    }
+}
+
+priv fn make_rich_1710_nbt(reversed: bool) -> Vec<u8> {
+    let doc: nbt.NbtDoc = nbt.NbtDoc.new()
+    let disp: u32 = nbt.NbtDoc.new_compound(mut doc)
+    let lore: u32 = nbt.NbtDoc.new_list(mut doc, nbt.TAG_STRING)
+    let l0: u32 = nbt.NbtDoc.new_string(mut doc, "Forged in Marrow")
+    let l1: u32 = nbt.NbtDoc.new_string(mut doc, "Tier II")
+    assert nbt.NbtDoc.list_push(mut doc, lore, l0)
+    assert nbt.NbtDoc.list_push(mut doc, lore, l1)
+
+    if reversed {
+        let _: u32 = nbt.NbtDoc.put_int(mut doc, disp, "MapColor", 0x112233i32)
+        let _: u32 = nbt.NbtDoc.put_int(mut doc, disp, "color", 0x00A06540i32)
+        assert nbt.NbtDoc.put_child(mut doc, disp, "Lore", lore)
+        let _: u32 = nbt.NbtDoc.put_string(mut doc, disp, "Name", "Excalibur")
+    } else {
+        let _: u32 = nbt.NbtDoc.put_string(mut doc, disp, "Name", "Excalibur")
+        assert nbt.NbtDoc.put_child(mut doc, disp, "Lore", lore)
+        let _: u32 = nbt.NbtDoc.put_int(mut doc, disp, "color", 0x00A06540i32)
+        let _: u32 = nbt.NbtDoc.put_int(mut doc, disp, "MapColor", 0x112233i32)
+    }
+
+    let ench: u32 = nbt.NbtDoc.new_list(mut doc, nbt.TAG_COMPOUND)
+    let e_sharp: u32 = nbt.NbtDoc.new_compound(mut doc)
+    let _: u32 = nbt.NbtDoc.put_short(mut doc, e_sharp, "id", 16i16)
+    let _: u32 = nbt.NbtDoc.put_short(mut doc, e_sharp, "lvl", 5i16)
+    let e_fire: u32 = nbt.NbtDoc.new_compound(mut doc)
+    let _: u32 = nbt.NbtDoc.put_short(mut doc, e_fire, "id", 20i16)
+    let _: u32 = nbt.NbtDoc.put_short(mut doc, e_fire, "lvl", 2i16)
+    let e_named: u32 = nbt.NbtDoc.new_compound(mut doc)
+    let _: u32 = nbt.NbtDoc.put_string(mut doc, e_named, "id", "mymod:frostbite")
+    let _: u32 = nbt.NbtDoc.put_short(mut doc, e_named, "lvl", 3i16)
+    if reversed {
+        assert nbt.NbtDoc.list_push(mut doc, ench, e_named)
+        assert nbt.NbtDoc.list_push(mut doc, ench, e_fire)
+        assert nbt.NbtDoc.list_push(mut doc, ench, e_sharp)
+    } else {
+        assert nbt.NbtDoc.list_push(mut doc, ench, e_sharp)
+        assert nbt.NbtDoc.list_push(mut doc, ench, e_fire)
+        assert nbt.NbtDoc.list_push(mut doc, ench, e_named)
+    }
+
+    let stored: u32 = nbt.NbtDoc.new_list(mut doc, nbt.TAG_COMPOUND)
+    let se: u32 = nbt.NbtDoc.new_compound(mut doc)
+    let _: u32 = nbt.NbtDoc.put_short(mut doc, se, "id", 34i16)
+    let _: u32 = nbt.NbtDoc.put_short(mut doc, se, "lvl", 3i16)
+    assert nbt.NbtDoc.list_push(mut doc, stored, se)
+
+    let fluid: u32 = nbt.NbtDoc.new_compound(mut doc)
+    if reversed {
+        let _: u32 = nbt.NbtDoc.put_int(mut doc, fluid, "Amount", 4000i32)
+        let _: u32 = nbt.NbtDoc.put_string(mut doc, fluid, "FluidName", "lava")
+    } else {
+        let _: u32 = nbt.NbtDoc.put_string(mut doc, fluid, "FluidName", "lava")
+        let _: u32 = nbt.NbtDoc.put_int(mut doc, fluid, "Amount", 4000i32)
+    }
+
+    let bet: u32 = nbt.NbtDoc.new_compound(mut doc)
+    let _: u32 = nbt.NbtDoc.put_string(mut doc, bet, "id", "Chest")
+    let _: u32 = nbt.NbtDoc.put_int(mut doc, bet, "x", 12i32)
+
+    let extra: u32 = nbt.NbtDoc.new_compound(mut doc)
+    if reversed {
+        let _: u32 = nbt.NbtDoc.put_long(mut doc, extra, "z_time", 9999999999i64)
+        let _: u32 = nbt.NbtDoc.put_string(mut doc, extra, "a_owner", "Steve")
+    } else {
+        let _: u32 = nbt.NbtDoc.put_string(mut doc, extra, "a_owner", "Steve")
+        let _: u32 = nbt.NbtDoc.put_long(mut doc, extra, "z_time", 9999999999i64)
+    }
+
+    if reversed {
+        assert nbt.NbtDoc.put_child(mut doc, doc.root, "CustomNested", extra)
+        let _: u32 = nbt.NbtDoc.put_int(mut doc, doc.root, "RepairCost", 7i32)
+        assert nbt.NbtDoc.put_child(mut doc, doc.root, "BlockEntityTag", bet)
+        assert nbt.NbtDoc.put_child(mut doc, doc.root, "Fluid", fluid)
+        let _: u32 = nbt.NbtDoc.put_int(mut doc, doc.root, "Energy", 250000i32)
+        assert nbt.NbtDoc.put_child(mut doc, doc.root, "StoredEnchantments", stored)
+        assert nbt.NbtDoc.put_child(mut doc, doc.root, "ench", ench)
+        assert nbt.NbtDoc.put_child(mut doc, doc.root, "display", disp)
+        let _: u32 = nbt.NbtDoc.put_byte(mut doc, doc.root, "Unbreakable", 1i8)
+    } else {
+        let _: u32 = nbt.NbtDoc.put_byte(mut doc, doc.root, "Unbreakable", 1i8)
+        assert nbt.NbtDoc.put_child(mut doc, doc.root, "display", disp)
+        assert nbt.NbtDoc.put_child(mut doc, doc.root, "ench", ench)
+        assert nbt.NbtDoc.put_child(mut doc, doc.root, "StoredEnchantments", stored)
+        let _: u32 = nbt.NbtDoc.put_int(mut doc, doc.root, "Energy", 250000i32)
+        assert nbt.NbtDoc.put_child(mut doc, doc.root, "Fluid", fluid)
+        assert nbt.NbtDoc.put_child(mut doc, doc.root, "BlockEntityTag", bet)
+        let _: u32 = nbt.NbtDoc.put_int(mut doc, doc.root, "RepairCost", 7i32)
+        assert nbt.NbtDoc.put_child(mut doc, doc.root, "CustomNested", extra)
+    }
+
+    nbt.encode_nbt(doc)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_intern_hot_probe(
+    t: ComponentInternTable,
+    id_a: u32,
+    id_b: u32,
+    missing_id: u32,
+    raw_a: [u8],
+    mut delta_buf: [u8],
+    p_a: ComponentPatch,
+    p_b: ComponentPatch,
+) -> u64 {
+    let acc: u64 = 0u64
+    if ComponentInternTable.lookup_by_id(t, META_ID_EMPTY) is .Some(eb) {
+        acc += eb.len()
+    }
+    if ComponentInternTable.lookup_by_id(t, id_a) is .Some(ba) {
+        acc += ba.len()
+    }
+    if ComponentInternTable.lookup_by_id(t, missing_id) is .None {
+        acc += 1u64
+    }
+    if ComponentInternTable.hash_for_id(t, META_ID_EMPTY) is .Some(h0) {
+        acc ^= h0
+    }
+    if ComponentInternTable.hash_for_id(t, id_a) is .Some(ha) {
+        acc ^= ha
+    }
+    if ComponentInternTable.hash_for_id(t, missing_id) is .None {
+        acc += 2u64
+    }
+    if can_stack(id_a, id_a) && !can_stack(id_a, id_b) && can_stack(META_ID_EMPTY, META_ID_EMPTY) {
+        acc += 4u64
+    }
+    if can_stack_items(42u64, id_a, 42u64, id_a) && !can_stack_items(42u64, id_a, 42u64, id_b) {
+        acc += 8u64
+    }
+    if ComponentInternTable.lookup_id_by_bytes(t, raw_a) is .Some(found) {
+        if found == id_a {
+            acc += 16u64
+        }
+    }
+    let written: u64 = encode_intern_delta(id_a, raw_a, mut delta_buf)
+    if written > 0u64 {
+        if decode_intern_delta(delta_buf[0u64..written]) is .Some((did, off, len)) {
+            if did == id_a && off == DELTA_HEADER_BYTES && len == raw_a.len() {
+                acc += 32u64
+            }
+        }
+    }
+    if patches_equal(p_a, p_a) && !patches_equal(p_a, p_b) {
+        acc += 64u64
+    }
+    acc
+}
+
+test "component_id_roundtrip_all_variants" {
+    let ids: Vec<ComponentId> = Vec.new<ComponentId>()
+    ids.push(.Damage)
+    ids.push(.MaxDamage)
+    ids.push(.Unbreakable)
+    ids.push(.CustomName)
+    ids.push(.ItemName)
+    ids.push(.Lore)
+    ids.push(.Enchantments)
+    ids.push(.StoredEnchantments)
+    ids.push(.DyedColor)
+    ids.push(.Trim)
+    ids.push(.CustomData)
+    ids.push(.BlockEntityData)
+    ids.push(.Container)
+    ids.push(.Energy)
+    ids.push(.Fluid)
+    ids.push(.CustomModelData)
+    ids.push(.PotionContents)
+    ids.push(.AttributeModifiers)
+    ids.push(.RawNamed("mymod:custom_tag"))
+
+    let i: u64 = 0u64
+    while i < ids.len() {
+        let key: str = component_id_key(ids[i])
+        let back: ComponentId = component_id_from_key(key)
+        assert back == ids[i]
+        assert component_id_hash(ids[i]) == std.hash.xxh64(key, 0u64)
+        i += 1u64
+    }
+    assert std.bytes.eq(component_id_key(.RawNamed("marrow:extra")), "marrow:extra")
+    assert component_id_from_key("minecraft:damage") == .Damage
+}
+
+test "component_patch_empty_and_magic_header" {
+    let empty: ComponentPatch = ComponentPatch.new()
+    assert empty.is_empty()
+    let raw: Vec<u8> = encode_patch(empty)
+    assert raw.len() == PATCH_HEADER_BYTES
+    assert raw[0u64] == 0x4Du8 && raw[1u64] == 0x43u8 && raw[2u64] == 0x50u8 && raw[3u64] == 0x31u8
+    assert wire.get_u16_le(raw.view_of(), 4u64) == PATCH_VERSION
+    assert wire.get_u16_le(raw.view_of(), 6u64) == 0u16
+    assert wire.get_u32_le(raw.view_of(), 8u64) == 0u32
+    assert is_empty_canonical_patch(raw.view_of())
+    assert is_valid_canonical_patch(raw.view_of())
+    assert std.bytes.eq(raw.view_of(), empty_patch_bytes().view_of())
+
+    let .Some(decoded) = decode_patch(raw.view_of()) else {
+        assert false
+        return
+    }
+    assert decoded.is_empty()
+    assert patches_equal(empty, decoded)
+}
+
+test "component_legacy_1710_lossless_roundtrip_and_order_independence" {
+    let nbt_fwd: Vec<u8> = make_rich_1710_nbt(false)
+    let nbt_rev: Vec<u8> = make_rich_1710_nbt(true)
+
+    let .Some(p_fwd) = from_legacy_1710(137i32, nbt_fwd.view_of()) else {
+        assert false
+        return
+    }
+    let .Some(p_rev) = from_legacy_1710(137i32, nbt_rev.view_of()) else {
+        assert false
+        return
+    }
+
+    assert patches_equal(p_fwd, p_rev)
+    let enc_fwd: Vec<u8> = encode_patch(p_fwd)
+    let enc_rev: Vec<u8> = encode_patch(p_rev)
+    assert std.bytes.eq(enc_fwd.view_of(), enc_rev.view_of())
+    assert patch_xxh64(p_fwd) == patch_xxh64(p_rev)
+    assert patch_blake3(p_fwd) == patch_blake3(p_rev)
+
+    // Verify all mapped components exist in the canonical patch.
+    assert p_fwd.has_key(KEY_DAMAGE)
+    assert p_fwd.has_key(KEY_UNBREAKABLE)
+    assert p_fwd.has_key(KEY_CUSTOM_NAME)
+    assert p_fwd.has_key(KEY_LORE)
+    assert p_fwd.has_key(KEY_DYED_COLOR)
+    assert p_fwd.has_key(KEY_ENCHANTMENTS)
+    assert p_fwd.has_key(KEY_STORED_ENCHANTMENTS)
+    assert p_fwd.has_key(KEY_ENERGY)
+    assert p_fwd.has_key(KEY_FLUID)
+    assert p_fwd.has_key(KEY_BLOCK_ENTITY_DATA)
+    assert p_fwd.has_key(KEY_CUSTOM_DATA)
+
+    // Binary MCP1 round-trip before converting back to 1.7.10.
+    let .Some(p_wire) = decode_patch(enc_fwd.view_of()) else {
+        assert false
+        return
+    }
+    let back: (i32, Vec<u8>) = to_legacy_1710(p_wire)
+    assert back.0 == 137i32
+    assert back.1.len() > 0u64
+
+    // Convert back to ComponentPatch and verify exact identity.
+    let .Some(p_again) = from_legacy_1710(back.0, back.1.view_of()) else {
+        assert false
+        return
+    }
+    assert patches_equal(p_fwd, p_again)
+    assert std.bytes.eq(encode_patch(p_again).view_of(), enc_fwd.view_of())
+
+    // Inspect decoded 1.7.10 NBT fields directly to ensure nothing was wiped or coerced.
+    let .Some(doc) = decode_nbt_bounded(back.1.view_of()) else {
+        assert false
+        return
+    }
+    let .Some(unb) = nbt.NbtDoc.get_field(doc, doc.root, "Unbreakable") else { assert false; return }
+    assert nbt.NbtDoc.tag_of(doc, unb) == nbt.TAG_BYTE
+    assert nbt.NbtDoc.as_i64(doc, unb) == .Some(1i64)
+
+    let .Some(en) = nbt.NbtDoc.get_field(doc, doc.root, "Energy") else { assert false; return }
+    assert nbt.NbtDoc.tag_of(doc, en) == nbt.TAG_INT
+    assert nbt.NbtDoc.as_i64(doc, en) == .Some(250000i64)
+
+    let .Some(rc) = nbt.NbtDoc.get_field(doc, doc.root, "RepairCost") else { assert false; return }
+    assert nbt.NbtDoc.as_i64(doc, rc) == .Some(7i64)
+
+    let .Some(disp) = nbt.NbtDoc.get_field(doc, doc.root, "display") else { assert false; return }
+    assert nbt.NbtDoc.compound_len(doc, disp) == 4u32
+    let .Some(nm) = nbt.NbtDoc.get_field(doc, disp, "Name") else { assert false; return }
+    let .Some(nm_s) = nbt.NbtDoc.as_str(doc, nm) else { assert false; return }
+    assert std.bytes.eq(nm_s, "Excalibur")
+    let .Some(mc) = nbt.NbtDoc.get_field(doc, disp, "MapColor") else { assert false; return }
+    assert nbt.NbtDoc.as_i64(doc, mc) == .Some(0x112233i64)
+    let .Some(col) = nbt.NbtDoc.get_field(doc, disp, "color") else { assert false; return }
+    assert nbt.NbtDoc.as_i64(doc, col) == .Some(0x00A06540i64)
+
+    let .Some(fl) = nbt.NbtDoc.get_field(doc, doc.root, "Fluid") else { assert false; return }
+    let .Some(fa) = nbt.NbtDoc.get_field(doc, fl, "Amount") else { assert false; return }
+    assert nbt.NbtDoc.as_i64(doc, fa) == .Some(4000i64)
+
+    let .Some(el) = nbt.NbtDoc.get_field(doc, doc.root, "ench") else { assert false; return }
+    assert nbt.NbtDoc.list_len(doc, el) == 3u32
+
+    // Second round-trip yields identical NBT bytes.
+    let back2: (i32, Vec<u8>) = to_legacy_1710(p_again)
+    assert back2.0 == 137i32
+    assert std.bytes.eq(back2.1.view_of(), back.1.view_of())
+
+    // Empty tag + 0 damage -> empty patch -> (0, []).
+    let empty_slice: [u8] = []
+    let .Some(p0) = from_legacy_1710(0i32, empty_slice) else { assert false; return }
+    assert p0.is_empty()
+    let b0: (i32, Vec<u8>) = to_legacy_1710(p0)
+    assert b0.0 == 0i32 && b0.1.len() == 0u64
+
+    // Empty tag + non-zero damage -> (42, []).
+    let .Some(p42) = from_legacy_1710(42i32, empty_slice) else { assert false; return }
+    assert !p42.is_empty()
+    let b42: (i32, Vec<u8>) = to_legacy_1710(p42)
+    assert b42.0 == 42i32 && b42.1.len() == 0u64
+
+    // Empty 64-bit Energy tag preserves TAG_LONG.
+    let ldoc: nbt.NbtDoc = nbt.NbtDoc.new()
+    let _: u32 = nbt.NbtDoc.put_long(mut ldoc, ldoc.root, "Energy", 9_000_000_000_000i64)
+    let lraw: Vec<u8> = nbt.encode_nbt(ldoc)
+    let .Some(lp) = from_legacy_1710(0i32, lraw.view_of()) else { assert false; return }
+    let lback: (i32, Vec<u8>) = to_legacy_1710(lp)
+    let .Some(ldoc2) = decode_nbt_bounded(lback.1.view_of()) else { assert false; return }
+    let .Some(len_node) = nbt.NbtDoc.get_field(ldoc2, ldoc2.root, "Energy") else { assert false; return }
+    assert nbt.NbtDoc.tag_of(ldoc2, len_node) == nbt.TAG_LONG
+    assert nbt.NbtDoc.as_i64(ldoc2, len_node) == .Some(9_000_000_000_000i64)
+
+    // Unbreakable: 0b preserves TAG_BYTE(0).
+    let udoc: nbt.NbtDoc = nbt.NbtDoc.new()
+    let _: u32 = nbt.NbtDoc.put_byte(mut udoc, udoc.root, "Unbreakable", 0i8)
+    let .Some(up) = from_legacy_1710(0i32, nbt.encode_nbt(udoc).view_of()) else { assert false; return }
+    let uback: (i32, Vec<u8>) = to_legacy_1710(up)
+    let .Some(udoc2) = decode_nbt_bounded(uback.1.view_of()) else { assert false; return }
+    let .Some(un_node) = nbt.NbtDoc.get_field(udoc2, udoc2.root, "Unbreakable") else { assert false; return }
+    assert nbt.NbtDoc.as_i64(udoc2, un_node) == .Some(0i64)
+
+    // Corrupt NBT returns .None.
+    let bad_nbt: [u8; 3] = [0x0Au8, 0x00u8, 0xFFu8]
+    assert from_legacy_1710(0i32, bad_nbt) is .None
+}
+
+test "component_order_independence_duplicates_and_removed_tombstone" {
+    let dmg: Vec<u8> = encode_i32_payload(12i32)
+    let name: [u8] = "Blade"
+
+    let a: ComponentPatch = ComponentPatch.new()
+    a.set(.Damage, dmg.view_of())
+    a.set(.CustomName, name)
+    a.set(.RawNamed("mymod:tier"), b"gold")
+
+    let b: ComponentPatch = ComponentPatch.new()
+    b.set(.RawNamed("mymod:tier"), b"gold")
+    b.set(.CustomName, name)
+    b.set(.Damage, dmg.view_of())
+
+    // Also construct an unsorted patch with stale key_hash and duplicate key (last-write-wins).
+    let entries: Vec<ComponentEntry> = Vec.new<ComponentEntry>()
+    entries.push(ComponentEntry {
+        key_hash: 0xDEADu64,
+        key_id: "minecraft:damage",
+        removed: false,
+        payload: encode_i32_payload(999i32),
+    })
+    entries.push(ComponentEntry {
+        key_hash: 1u64,
+        key_id: "mymod:tier",
+        removed: false,
+        payload: clone_byte_slice(b"gold"),
+    })
+    entries.push(ComponentEntry {
+        key_hash: 2u64,
+        key_id: "minecraft:damage",
+        removed: false,
+        payload: encode_i32_payload(12i32),
+    })
+    entries.push(ComponentEntry {
+        key_hash: 3u64,
+        key_id: "minecraft:custom_name",
+        removed: false,
+        payload: clone_byte_slice(name),
+    })
+    entries.push(ComponentEntry {
+        key_hash: 4u64,
+        key_id: "",
+        removed: false,
+        payload: clone_byte_slice(b"ignored"),
+    })
+    let c: ComponentPatch = ComponentPatch { entries: move entries }
+
+    assert patches_equal(a, b)
+    assert patches_equal(a, c)
+    assert std.bytes.eq(encode_patch(a).view_of(), encode_patch(b).view_of())
+    assert std.bytes.eq(encode_patch(a).view_of(), encode_patch(c).view_of())
+    assert patch_xxh64(a) == patch_xxh64(c)
+    assert patch_blake3(a) == patch_blake3(c)
+
+    // `!removed` tombstone is strictly distinct from absent and from present-empty!
+    let p_absent: ComponentPatch = ComponentPatch.new()
+    let p_removed: ComponentPatch = ComponentPatch.new()
+    p_removed.remove(.CustomName)
+    let p_present_empty: ComponentPatch = ComponentPatch.new()
+    let empty_bytes_slice: [u8] = []
+    p_present_empty.set(.CustomName, empty_bytes_slice)
+
+    assert !patches_equal(p_absent, p_removed)
+    assert !patches_equal(p_removed, p_present_empty)
+    assert !patches_equal(p_absent, p_present_empty)
+    assert p_removed.is_removed(KEY_CUSTOM_NAME)
+    assert p_removed.get_payload(KEY_CUSTOM_NAME) is .None
+    assert !p_present_empty.is_removed(KEY_CUSTOM_NAME)
+    assert p_present_empty.get_payload(KEY_CUSTOM_NAME).is_some()
+
+    // Round-trip removed tombstone through binary codec.
+    let rem_raw: Vec<u8> = encode_patch(p_removed)
+    let .Some(rem_dec) = decode_patch(rem_raw.view_of()) else { assert false; return }
+    assert patches_equal(p_removed, rem_dec)
+    assert rem_dec.is_removed(KEY_CUSTOM_NAME)
+
+    // Intern table assigns distinct meta_ids to absent (0), removed, and present-empty.
+    let tbl: ComponentInternTable = ComponentInternTable.new()
+    let id_abs: Option<u32> = tbl.intern_patch(p_absent)
+    let id_rem: Option<u32> = tbl.intern_patch(p_removed)
+    let id_emp: Option<u32> = tbl.intern_patch(p_present_empty)
+    assert id_abs == .Some(META_ID_EMPTY)
+    let .Some(ir) = id_rem else { assert false; return }
+    let .Some(ie) = id_emp else { assert false; return }
+    assert ir != META_ID_EMPTY && ie != META_ID_EMPTY && ir != ie
+    assert !can_stack(META_ID_EMPTY, ir)
+    assert !can_stack(ir, ie)
+
+    // Reversed order produces identical meta_id.
+    let .Some(ia) = tbl.intern_patch(a) else { assert false; return }
+    let .Some(ib) = tbl.intern_patch(b) else { assert false; return }
+    let .Some(ic) = tbl.intern_patch(c) else { assert false; return }
+    assert ia == ib && ib == ic
+    assert tbl.refcount(ia) == 3u32
+}
+
+test "component_intern_refcount_reuse_bounds_and_compaction" {
+    let tbl: ComponentInternTable = ComponentInternTable.new()
+    assert tbl.is_empty()
+    assert tbl.contains(META_ID_EMPTY)
+    assert tbl.retain(META_ID_EMPTY)
+    assert !tbl.release(META_ID_EMPTY)
+    assert tbl.refcount(META_ID_EMPTY) == 0u32
+    let .Some(eb) = tbl.lookup_by_id(META_ID_EMPTY) else { assert false; return }
+    assert is_empty_canonical_patch(eb)
+    assert tbl.hash_for_id(META_ID_EMPTY) == .Some(patch_bytes_xxh64(eb))
+    let empty_slice: [u8] = []
+    assert tbl.intern_canonical(empty_slice) == .Some(META_ID_EMPTY)
+    assert tbl.intern_canonical(empty_patch_bytes().view_of()) == .Some(META_ID_EMPTY)
+
+    let p1: ComponentPatch = ComponentPatch.new()
+    p1.set(.Damage, encode_i32_payload(1i32).view_of())
+    let p2: ComponentPatch = ComponentPatch.new()
+    p2.set(.Damage, encode_i32_payload(2i32).view_of())
+    let p3: ComponentPatch = ComponentPatch.new()
+    p3.set(.Damage, encode_i32_payload(3i32).view_of())
+    let p4: ComponentPatch = ComponentPatch.new()
+    p4.set(.Damage, encode_i32_payload(4i32).view_of())
+
+    let .Some(id1) = tbl.intern_patch(p1) else { assert false; return }
+    let .Some(id2) = tbl.intern_patch(p2) else { assert false; return }
+    let .Some(id3) = tbl.intern_patch(p3) else { assert false; return }
+    assert id1 == 1u32 && id2 == 2u32 && id3 == 3u32
+    assert tbl.len() == 3u64
+    assert tbl.retain(id1)
+    assert tbl.refcount(id1) == 2u32
+    assert tbl.release(id1)
+    assert tbl.refcount(id1) == 1u32
+    assert tbl.contains(id1)
+
+    // Release 3 then 1 -> deterministic lowest-ID-first reuse returns 1, then 3.
+    assert tbl.release(id3)
+    assert !tbl.contains(id3)
+    assert !tbl.release(id3)
+    assert !tbl.retain(id3)
+    assert tbl.lookup_by_id(id3) is .None
+    assert tbl.hash_for_id(id3) is .None
+    assert tbl.release(id1)
+    assert tbl.len() == 1u64
+
+    let .Some(r1) = tbl.intern_patch(p4) else { assert false; return }
+    assert r1 == 1u32
+    let .Some(r2) = tbl.intern_patch(p1) else { assert false; return }
+    assert r2 == 3u32
+    assert tbl.len() == 3u64
+
+    // Compaction preserves all live IDs and payloads while reclaiming dead arena bytes.
+    let before_arena: u64 = tbl.arena_bytes()
+    assert before_arena > tbl.live_bytes()
+    tbl.compact()
+    assert tbl.arena_bytes() == tbl.live_bytes()
+    assert tbl.lookup_id_by_patch(p4) == .Some(1u32)
+    assert tbl.lookup_id_by_patch(p2) == .Some(2u32)
+    assert tbl.lookup_id_by_patch(p1) == .Some(3u32)
+
+    // Bounded max_entries and max_bytes block OOM DoS.
+    let raw1: Vec<u8> = encode_patch(p1)
+    let raw2: Vec<u8> = encode_patch(p2)
+    let bounded: ComponentInternTable = ComponentInternTable.with_limits(1u64, raw1.len() + 4u64)
+    assert bounded.intern_canonical(raw1.view_of()) == .Some(1u32)
+    // Duplicate of existing entry still succeeds (increments refcount).
+    assert bounded.intern_canonical(raw1.view_of()) == .Some(1u32)
+    assert bounded.refcount(1u32) == 2u32
+    // Second distinct entry rejected by max_entries.
+    assert bounded.intern_canonical(raw2.view_of()) is .None
+
+    // Byte bound rejection and reuse after release (auto-compaction reclaims dead arena).
+    let b_bytes: ComponentInternTable = ComponentInternTable.with_limits(16u64, raw1.len())
+    assert b_bytes.intern_canonical(raw1.view_of()) == .Some(1u32)
+    assert b_bytes.intern_canonical(raw2.view_of()) is .None
+    assert b_bytes.release(1u32)
+    assert b_bytes.intern_canonical(raw2.view_of()) == .Some(1u32)
+
+    // Zero limits still allow META_ID_EMPTY.
+    let zero_tbl: ComponentInternTable = ComponentInternTable.with_limits(0u64, 0u64)
+    assert zero_tbl.intern_patch(ComponentPatch.new()) == .Some(META_ID_EMPTY)
+    assert zero_tbl.intern_canonical(raw1.view_of()) is .None
+}
+
+test "component_delta_codec_and_packet_arena_sync" {
+    let server: ComponentInternTable = ComponentInternTable.new()
+    let client: ComponentInternTable = ComponentInternTable.new()
+
+    let p: ComponentPatch = ComponentPatch.new()
+    p.set(.CustomName, b"Marrow Pick")
+    p.set(.Damage, encode_i32_payload(5i32).view_of())
+    let .Some(sid) = server.intern_patch(p) else { assert false; return }
+    let .Some(canon) = server.lookup_by_id(sid) else { assert false; return }
+
+    // Too-small output buffer leaves sentinel untouched and returns 0.
+    let tiny: [u8; 8] = [0xAAu8; 8]
+    assert encode_intern_delta(sid, canon, mut tiny) == 0u64
+    assert tiny[0u64] == 0xAAu8
+    // META_ID_EMPTY and 0xFFFF_FFFF rejected.
+    let frame_buf: Vec<u8> = Vec.filled<u8>(512u64, 0u8)
+    assert encode_intern_delta(META_ID_EMPTY, canon, mut frame_buf.view_of_mut()) == 0u64
+    assert encode_intern_delta(0xFFFF_FFFFu32, canon, mut frame_buf.view_of_mut()) == 0u64
+    // Empty canonical patch rejected in delta.
+    assert encode_intern_delta(sid, empty_patch_bytes().view_of(), mut frame_buf.view_of_mut()) == 0u64
+
+    let n: u64 = encode_intern_delta(sid, canon, mut frame_buf.view_of_mut())
+    assert n == DELTA_HEADER_BYTES + canon.len()
+
+    // Push through a real `wire` PacketArena half-ring!
+    let half_ring: Vec<u8> = Vec.filled<u8>(wire.PACKET_HALF_BYTES, 0u8)
+    assert wire.packet_push(mut half_ring.view_of_mut(), intern_delta_channel_hash(), 0u32, frame_buf.view_of()[0u64..n])
+
+    let recv_buf: Vec<u8> = Vec.filled<u8>(wire.PACKET_MAX_PAYLOAD_BYTES, 0u8)
+    let .Some((ch, sender, rlen)) = wire.packet_pop_into(mut half_ring.view_of_mut(), mut recv_buf.view_of_mut()) else {
+        assert false
+        return
+    }
+    assert ch == intern_delta_channel_hash() && sender == 0u32 && rlen.to_u64() == n
+
+    let .Some((did, off, len)) = decode_intern_delta(recv_buf.view_of()[0u64..rlen.to_u64()]) else {
+        assert false
+        return
+    }
+    assert did == sid && off == DELTA_HEADER_BYTES && len == canon.len()
+    assert std.bytes.eq(recv_buf.view_of()[off..off + len], canon)
+
+    // Apply delta on client; verify bijectivity and idempotent re-insert.
+    assert client.apply_intern_delta(recv_buf.view_of()[0u64..rlen.to_u64()]) == .Some(sid)
+    assert client.refcount(sid) == 1u32
+    assert client.apply_intern_delta(recv_buf.view_of()[0u64..rlen.to_u64()]) == .Some(sid)
+    assert client.refcount(sid) == 2u32
+
+    // Conflicting bytes for the same meta_id or same bytes for a different meta_id are rejected.
+    let p_other: ComponentPatch = ComponentPatch.new()
+    p_other.set(.Damage, encode_i32_payload(99i32).view_of())
+    let other_raw: Vec<u8> = encode_patch(p_other)
+    assert !client.insert_with_id(sid, other_raw.view_of())
+    assert !client.insert_with_id(sid + 1u32, canon)
+
+    // Flipping a bit in delta payload fails hash check.
+    recv_buf[DELTA_HEADER_BYTES + 1u64] = recv_buf[DELTA_HEADER_BYTES + 1u64] ^ 0x01u8
+    assert decode_intern_delta(recv_buf.view_of()[0u64..rlen.to_u64()]) is .None
+    // Trailing byte fails.
+    assert decode_intern_delta(frame_buf.view_of()[0u64..n + 1u64]) is .None
+}
+
+test "component_truncation_corruption_and_allocation_bombs" {
+    let empty_slice: [u8] = []
+    assert decode_patch(empty_slice) is .None
+
+    let p: ComponentPatch = ComponentPatch.new()
+    p.set(.CustomName, b"Sword")
+    p.set(.Damage, encode_i32_payload(7i32).view_of())
+    let good: Vec<u8> = encode_patch(p)
+    assert good.len() > PATCH_HEADER_BYTES
+
+    // Every single prefix truncation MUST return .None.
+    let cut: u64 = 0u64
+    while cut < good.len() {
+        assert decode_patch(good.view_of()[0u64..cut]) is .None
+        assert !is_valid_canonical_patch(good.view_of()[0u64..cut])
+        cut += 1u64
+    }
+
+    // Trailing byte rejected.
+    let with_tail: std.bytes.Bytes = std.bytes.Bytes.new()
+    with_tail.push_bytes(good.view_of())
+    with_tail.push_byte(0u8)
+    assert decode_patch(with_tail.view_of()) is .None
+
+    // Bad magic, bad version, non-zero header flags.
+    let bad: Vec<u8> = clone_byte_slice(good.view_of())
+    bad[0u64] = 0x00u8
+    assert decode_patch(bad.view_of()) is .None
+    bad[0u64] = good[0u64]
+    wire.put_u16_le(mut bad.view_of_mut(), 4u64, 2u16)
+    assert decode_patch(bad.view_of()) is .None
+    wire.put_u16_le(mut bad.view_of_mut(), 4u64, PATCH_VERSION)
+    wire.put_u16_le(mut bad.view_of_mut(), 6u64, 1u16)
+    assert decode_patch(bad.view_of()) is .None
+
+    // Allocation bomb: huge entry_count in a 12-byte buffer.
+    let bomb: Vec<u8> = Vec.filled<u8>(PATCH_HEADER_BYTES, 0u8)
+    wire.put_u32_le(mut bomb.view_of_mut(), 0u64, PATCH_MAGIC)
+    wire.put_u16_le(mut bomb.view_of_mut(), 4u64, PATCH_VERSION)
+    wire.put_u16_le(mut bomb.view_of_mut(), 6u64, 0u16)
+    wire.put_u32_le(mut bomb.view_of_mut(), 8u64, 0xFFFF_FFFFu32)
+    assert decode_patch(bomb.view_of()) is .None
+    wire.put_u32_le(mut bomb.view_of_mut(), 8u64, MAX_PATCH_ENTRIES)
+    assert decode_patch(bomb.view_of()) is .None
+
+    // Allocation bomb: huge payload_len inside an entry.
+    let pbomb: Vec<u8> = Vec.filled<u8>(PATCH_HEADER_BYTES + PATCH_ENTRY_HEADER_BYTES + 1u64, 0u8)
+    wire.put_u32_le(mut pbomb.view_of_mut(), 0u64, PATCH_MAGIC)
+    wire.put_u16_le(mut pbomb.view_of_mut(), 4u64, PATCH_VERSION)
+    wire.put_u32_le(mut pbomb.view_of_mut(), 8u64, 1u32)
+    wire.put_u64_le(mut pbomb.view_of_mut(), PATCH_HEADER_BYTES, std.hash.xxh64("a", 0u64))
+    wire.put_u16_le(mut pbomb.view_of_mut(), PATCH_HEADER_BYTES + 8u64, 1u16)
+    wire.put_u32_le(mut pbomb.view_of_mut(), PATCH_HEADER_BYTES + 12u64, 0x7FFF_FFFFu32)
+    pbomb[PATCH_HEADER_BYTES + PATCH_ENTRY_HEADER_BYTES] = 0x61u8
+    assert decode_patch(pbomb.view_of()) is .None
+
+    // Forged key_hash rejected.
+    let forged: Vec<u8> = clone_byte_slice(good.view_of())
+    forged[PATCH_HEADER_BYTES] = forged[PATCH_HEADER_BYTES] ^ 0x01u8
+    assert decode_patch(forged.view_of()) is .None
+
+    // Removed flag with non-zero payload rejected.
+    let rem_pl: Vec<u8> = Vec.filled<u8>(PATCH_HEADER_BYTES + PATCH_ENTRY_HEADER_BYTES + 2u64, 0u8)
+    wire.put_u32_le(mut rem_pl.view_of_mut(), 0u64, PATCH_MAGIC)
+    wire.put_u16_le(mut rem_pl.view_of_mut(), 4u64, PATCH_VERSION)
+    wire.put_u32_le(mut rem_pl.view_of_mut(), 8u64, 1u32)
+    wire.put_u64_le(mut rem_pl.view_of_mut(), PATCH_HEADER_BYTES, std.hash.xxh64("a", 0u64))
+    wire.put_u16_le(mut rem_pl.view_of_mut(), PATCH_HEADER_BYTES + 8u64, 1u16)
+    rem_pl[PATCH_HEADER_BYTES + 10u64] = ENTRY_FLAG_REMOVED
+    wire.put_u32_le(mut rem_pl.view_of_mut(), PATCH_HEADER_BYTES + 12u64, 1u32)
+    rem_pl[PATCH_HEADER_BYTES + PATCH_ENTRY_HEADER_BYTES] = 0x61u8
+    rem_pl[PATCH_HEADER_BYTES + PATCH_ENTRY_HEADER_BYTES + 1u64] = 0x42u8
+    assert decode_patch(rem_pl.view_of()) is .None
+
+    // Reserved entry flag bits rejected.
+    rem_pl[PATCH_HEADER_BYTES + 10u64] = 0x02u8
+    wire.put_u32_le(mut rem_pl.view_of_mut(), PATCH_HEADER_BYTES + 12u64, 1u32)
+    assert decode_patch(rem_pl.view_of()) is .None
+
+    // Invalid UTF-8 in key rejected.
+    let bad_utf8: Vec<u8> = Vec.filled<u8>(PATCH_HEADER_BYTES + PATCH_ENTRY_HEADER_BYTES + 1u64, 0u8)
+    wire.put_u32_le(mut bad_utf8.view_of_mut(), 0u64, PATCH_MAGIC)
+    wire.put_u16_le(mut bad_utf8.view_of_mut(), 4u64, PATCH_VERSION)
+    wire.put_u32_le(mut bad_utf8.view_of_mut(), 8u64, 1u32)
+    let ff: [u8; 1] = [0xFFu8]
+    wire.put_u64_le(mut bad_utf8.view_of_mut(), PATCH_HEADER_BYTES, std.hash.xxh64(ff, 0u64))
+    wire.put_u16_le(mut bad_utf8.view_of_mut(), PATCH_HEADER_BYTES + 8u64, 1u16)
+    bad_utf8[PATCH_HEADER_BYTES + PATCH_ENTRY_HEADER_BYTES] = 0xFFu8
+    assert decode_patch(bad_utf8.view_of()) is .None
+
+    // Unsorted (swapped) two-entry patch rejected by strict canonical decoder.
+    let k0: str = "a"
+    let k1: str = "b"
+    let h0: u64 = std.hash.xxh64(k0, 0u64)
+    let h1: u64 = std.hash.xxh64(k1, 0u64)
+    let hi_key: [u8] = if h0 > h1 { k0 } else { k1 }
+    let lo_key: [u8] = if h0 > h1 { k1 } else { k0 }
+    let unsorted: Vec<u8> = Vec.filled<u8>(PATCH_HEADER_BYTES + 2u64 * (PATCH_ENTRY_HEADER_BYTES + 1u64), 0u8)
+    wire.put_u32_le(mut unsorted.view_of_mut(), 0u64, PATCH_MAGIC)
+    wire.put_u16_le(mut unsorted.view_of_mut(), 4u64, PATCH_VERSION)
+    wire.put_u32_le(mut unsorted.view_of_mut(), 8u64, 2u32)
+    let o0: u64 = PATCH_HEADER_BYTES
+    wire.put_u64_le(mut unsorted.view_of_mut(), o0, std.hash.xxh64(hi_key, 0u64))
+    wire.put_u16_le(mut unsorted.view_of_mut(), o0 + 8u64, 1u16)
+    unsorted[o0 + PATCH_ENTRY_HEADER_BYTES] = hi_key[0u64]
+    let o1: u64 = o0 + PATCH_ENTRY_HEADER_BYTES + 1u64
+    wire.put_u64_le(mut unsorted.view_of_mut(), o1, std.hash.xxh64(lo_key, 0u64))
+    wire.put_u16_le(mut unsorted.view_of_mut(), o1 + 8u64, 1u16)
+    unsorted[o1 + PATCH_ENTRY_HEADER_BYTES] = lo_key[0u64]
+    assert decode_patch(unsorted.view_of()) is .None
+}
+
+test "component_fuzz_256_seeded_marrow" {
+    let rng: SplitMix = SplitMix { state: 0x6D6172726F77u64 }
+    let tbl: ComponentInternTable = ComponentInternTable.with_limits(512u64, 262_144u64)
+    let live_ids: Vec<u32> = Vec.new<u32>()
+    let delta_buf: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+
+    let case: u32 = 0u32
+    while case < 256u32 {
+        // 1. Random patch with order-independence check (forward vs shuffled insertion).
+        let n_entries: u32 = rng_u32_below(mut rng, 8u32)
+        let keys: Vec<u32> = Vec.new<u32>()
+        let vals: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+        let rems: Vec<bool> = Vec.new<bool>()
+        let i: u32 = 0u32
+        while i < n_entries {
+            keys.push(rng_u32_below(mut rng, 22u32))
+            let is_rem: bool = (rng_next(mut rng) & 3u64) == 0u64
+            rems.push(is_rem)
+            let plen: u64 = if is_rem { 0u64 } else { rng_u32_below(mut rng, 32u32).to_u64() }
+            vals.push(rng_bytes(mut rng, plen))
+            i += 1u32
+        }
+
+        let p_fwd: ComponentPatch = ComponentPatch.new()
+        let j: u64 = 0u64
+        while j < keys.len() {
+            let k: str = make_sample_key(keys[j])
+            if rems[j] {
+                p_fwd.remove_key(k)
+            } else {
+                p_fwd.set_key(k, vals[j].view_of())
+            }
+            j += 1u64
+        }
+
+        // Encode -> decode round-trip must be byte-identical.
+        let raw_fwd: Vec<u8> = encode_patch(p_fwd)
+        let .Some(p_dec) = decode_patch(raw_fwd.view_of()) else { assert false; return }
+        assert patches_equal(p_fwd, p_dec)
+        assert std.bytes.eq(encode_patch(p_dec).view_of(), raw_fwd.view_of())
+
+        // Insert decoded canonical entries in reverse order -> identical bytes and meta_id!
+        let p_rev: ComponentPatch = ComponentPatch.new()
+        let r: u64 = p_dec.entries.len()
+        while r > 0u64 {
+            r -= 1u64
+            if p_dec.entries[r].removed {
+                p_rev.remove_key(p_dec.entries[r].key_id)
+            } else {
+                p_rev.set_key(p_dec.entries[r].key_id, p_dec.entries[r].payload.view_of())
+            }
+        }
+        assert std.bytes.eq(encode_patch(p_rev).view_of(), raw_fwd.view_of())
+
+        let .Some(id_f) = tbl.intern_canonical(raw_fwd.view_of()) else { assert false; return }
+        let .Some(id_r) = tbl.intern_patch(p_rev) else { assert false; return }
+        assert id_f == id_r
+        assert can_stack(id_f, id_r)
+        if id_f != META_ID_EMPTY {
+            assert tbl.release(id_r)
+            live_ids.push(id_f)
+            let dw: u64 = encode_intern_delta(id_f, raw_fwd.view_of(), mut delta_buf.view_of_mut())
+            assert dw == DELTA_HEADER_BYTES + raw_fwd.len()
+            let .Some((did, off, len)) = decode_intern_delta(delta_buf.view_of()[0u64..dw]) else {
+                assert false
+                return
+            }
+            assert did == id_f && off == DELTA_HEADER_BYTES && len == raw_fwd.len()
+        }
+
+        // Occasionally release an earlier entry to exercise deterministic reuse & churn.
+        if live_ids.len() > 16u64 && (rng_next(mut rng) & 1u64) == 0u64 {
+            if pop_u32(mut live_ids) is .Some(old_id) {
+                let _: bool = tbl.release(old_id)
+            }
+        }
+
+        // 2. Random 1.7.10 NBT round-trip.
+        let dmg: i32 = (rng_next(mut rng) & 0xFFFFu64).to_i32()
+        let ndoc: nbt.NbtDoc = nbt.NbtDoc.new()
+        if (rng_next(mut rng) & 1u64) == 1u64 {
+            let _: u32 = nbt.NbtDoc.put_int(mut ndoc, ndoc.root, "Energy", (rng_next(mut rng) & 0xFFFFFFu64).to_i32())
+        }
+        if (rng_next(mut rng) & 1u64) == 1u64 {
+            let _: u32 = nbt.NbtDoc.put_byte(mut ndoc, ndoc.root, "Unbreakable", (rng_next(mut rng) & 1u64).to_i8())
+        }
+        if (rng_next(mut rng) & 1u64) == 1u64 {
+            let d: u32 = nbt.NbtDoc.new_compound(mut ndoc)
+            let _: u32 = nbt.NbtDoc.put_string(mut ndoc, d, "Name", make_sample_key(rng_u32_below(mut rng, 22u32)))
+            let _: u32 = nbt.NbtDoc.put_int(mut ndoc, d, "color", (rng_next(mut rng) & 0xFFFFFFu64).to_i32())
+            assert nbt.NbtDoc.put_child(mut ndoc, ndoc.root, "display", d)
+        }
+        let nraw: Vec<u8> = nbt.encode_nbt(ndoc)
+        let .Some(lp1) = from_legacy_1710(dmg, nraw.view_of()) else { assert false; return }
+        let lback: (i32, Vec<u8>) = to_legacy_1710(lp1)
+        assert lback.0 == dmg
+        let .Some(lp2) = from_legacy_1710(lback.0, lback.1.view_of()) else { assert false; return }
+        assert patches_equal(lp1, lp2)
+
+        // 3. Random arbitrary bytes must never trap in `decode_patch` or `decode_intern_delta` or `from_legacy_1710`.
+        let garbage_len: u64 = rng_u32_below(mut rng, 96u32).to_u64()
+        let garbage: Vec<u8> = rng_bytes(mut rng, garbage_len)
+        let _: Option<ComponentPatch> = decode_patch(garbage.view_of())
+        let _: Option<(u32, u64, u64)> = decode_intern_delta(garbage.view_of())
+        if garbage_len > 0u64 {
+            let _: Option<ComponentPatch> = from_legacy_1710(0i32, garbage.view_of())
+        }
+
+        case += 1u32
+    }
+
+    // Drain all remaining live references -> table returns to completely empty!
+    while live_ids.len() > 0u64 {
+        if pop_u32(mut live_ids) is .Some(id) {
+            let _: bool = tbl.release(id)
+        }
+    }
+    assert tbl.is_empty()
+    assert tbl.live_bytes() == 0u64
+}
+
+test "component_zero_alloc_hot_paths" {
+    let tbl: ComponentInternTable = ComponentInternTable.new()
+    let pa: ComponentPatch = ComponentPatch.new()
+    pa.set(.Damage, encode_i32_payload(10i32).view_of())
+    pa.set(.CustomName, b"ZeroAlloc")
+    let pb: ComponentPatch = ComponentPatch.new()
+    pb.set(.Damage, encode_i32_payload(11i32).view_of())
+
+    let raw_a: Vec<u8> = encode_patch(pa)
+    let .Some(id_a) = tbl.intern_canonical(raw_a.view_of()) else { assert false; return }
+    let .Some(id_b) = tbl.intern_patch(pb) else { assert false; return }
+    let delta_buf: Vec<u8> = Vec.filled<u8>(256u64, 0u8)
+
+    let acc: u64 = zero_alloc_intern_hot_probe(
+        tbl,
+        id_a,
+        id_b,
+        9999u32,
+        raw_a.view_of(),
+        mut delta_buf.view_of_mut(),
+        pa,
+        pb,
+    )
+    assert acc != 0u64
+}
+test "component_legacy_1710_edge_cases_and_fallbacks" {
+    // 1. Empty `display: {}` preserved in CustomData and restored losslessly.
+    let d1: nbt.NbtDoc = nbt.NbtDoc.new()
+    let ed: u32 = nbt.NbtDoc.new_compound(mut d1)
+    assert nbt.NbtDoc.put_child(mut d1, d1.root, "display", ed)
+    let .Some(p1) = from_legacy_1710(0i32, nbt.encode_nbt(d1).view_of()) else { assert false; return }
+    assert p1.has_key(KEY_CUSTOM_DATA)
+    let b1: (i32, Vec<u8>) = to_legacy_1710(p1)
+    let .Some(d1b) = decode_nbt_bounded(b1.1.view_of()) else { assert false; return }
+    let .Some(edb) = nbt.NbtDoc.get_field(d1b, d1b.root, "display") else { assert false; return }
+    assert nbt.NbtDoc.tag_of(d1b, edb) == nbt.TAG_COMPOUND && nbt.NbtDoc.compound_len(d1b, edb) == 0u32
+
+    // 2. Empty Lore: [] and empty ench: [], plus unexpected tag types, TAG_DOUBLE Energy, negative damage.
+    let d2: nbt.NbtDoc = nbt.NbtDoc.new()
+    let disp2: u32 = nbt.NbtDoc.new_compound(mut d2)
+    let elore: u32 = nbt.NbtDoc.new_list(mut d2, nbt.TAG_STRING)
+    assert nbt.NbtDoc.put_child(mut d2, disp2, "Lore", elore)
+    let _: u32 = nbt.NbtDoc.put_int(mut d2, disp2, "Name", 42i32)
+    assert nbt.NbtDoc.put_child(mut d2, d2.root, "display", disp2)
+    let eench: u32 = nbt.NbtDoc.new_list(mut d2, nbt.TAG_COMPOUND)
+    assert nbt.NbtDoc.put_child(mut d2, d2.root, "ench", eench)
+    let _: u32 = nbt.NbtDoc.put_double(mut d2, d2.root, "Energy", 1234.5f64)
+    let _: u32 = nbt.NbtDoc.put_string(mut d2, d2.root, "Fluid", "raw_tag")
+    let _: u32 = nbt.NbtDoc.put_int(mut d2, d2.root, "BlockEntityTag", 9i32)
+    let .Some(p2) = from_legacy_1710(-3i32, nbt.encode_nbt(d2).view_of()) else { assert false; return }
+    assert p2.has_key(KEY_LORE)
+    assert !p2.has_key(KEY_CUSTOM_NAME)
+    assert p2.has_key(KEY_ENCHANTMENTS)
+    assert p2.has_key(KEY_ENERGY)
+    assert !p2.has_key(KEY_FLUID)
+    assert !p2.has_key(KEY_BLOCK_ENTITY_DATA)
+    assert p2.has_key(KEY_CUSTOM_DATA)
+    let b2: (i32, Vec<u8>) = to_legacy_1710(p2)
+    assert b2.0 == -3i32
+    let .Some(p2_again) = from_legacy_1710(b2.0, b2.1.view_of()) else { assert false; return }
+    assert patches_equal(p2, p2_again)
+    let .Some(d2b) = decode_nbt_bounded(b2.1.view_of()) else { assert false; return }
+    let .Some(en_n) = nbt.NbtDoc.get_field(d2b, d2b.root, "Energy") else { assert false; return }
+    assert nbt.NbtDoc.tag_of(d2b, en_n) == nbt.TAG_DOUBLE
+    let .Some(fl_n) = nbt.NbtDoc.get_field(d2b, d2b.root, "Fluid") else { assert false; return }
+    assert nbt.NbtDoc.tag_of(d2b, fl_n) == nbt.TAG_STRING
+    let .Some(disp2b) = nbt.NbtDoc.get_field(d2b, d2b.root, "display") else { assert false; return }
+    let .Some(nm2b) = nbt.NbtDoc.get_field(d2b, disp2b, "Name") else { assert false; return }
+    assert nbt.NbtDoc.tag_of(d2b, nm2b) == nbt.TAG_INT && nbt.NbtDoc.as_i64(d2b, nm2b) == .Some(42i64)
+
+    // 3. `ench` entry with extra mod field falls back to CustomData without data loss.
+    let d3: nbt.NbtDoc = nbt.NbtDoc.new()
+    let el3: u32 = nbt.NbtDoc.new_list(mut d3, nbt.TAG_COMPOUND)
+    let ec3: u32 = nbt.NbtDoc.new_compound(mut d3)
+    let _: u32 = nbt.NbtDoc.put_short(mut d3, ec3, "id", 16i16)
+    let _: u32 = nbt.NbtDoc.put_short(mut d3, ec3, "lvl", 5i16)
+    let _: u32 = nbt.NbtDoc.put_byte(mut d3, ec3, "cursed", 1i8)
+    assert nbt.NbtDoc.list_push(mut d3, el3, ec3)
+    assert nbt.NbtDoc.put_child(mut d3, d3.root, "ench", el3)
+    let .Some(p3) = from_legacy_1710(0i32, nbt.encode_nbt(d3).view_of()) else { assert false; return }
+    assert !p3.has_key(KEY_ENCHANTMENTS) && p3.has_key(KEY_CUSTOM_DATA)
+    let b3: (i32, Vec<u8>) = to_legacy_1710(p3)
+    let .Some(p3_again) = from_legacy_1710(b3.0, b3.1.view_of()) else { assert false; return }
+    assert patches_equal(p3, p3_again)
+
+    // 4. Out-of-i16-range enchantment ID and level preserve values via TAG_INT.
+    let d4: nbt.NbtDoc = nbt.NbtDoc.new()
+    let el4: u32 = nbt.NbtDoc.new_list(mut d4, nbt.TAG_COMPOUND)
+    let ec4: u32 = nbt.NbtDoc.new_compound(mut d4)
+    let _: u32 = nbt.NbtDoc.put_int(mut d4, ec4, "id", 70000i32)
+    let _: u32 = nbt.NbtDoc.put_int(mut d4, ec4, "lvl", 50000i32)
+    assert nbt.NbtDoc.list_push(mut d4, el4, ec4)
+    assert nbt.NbtDoc.put_child(mut d4, d4.root, "ench", el4)
+    let .Some(p4) = from_legacy_1710(0i32, nbt.encode_nbt(d4).view_of()) else { assert false; return }
+    assert p4.has_key(KEY_ENCHANTMENTS)
+    let b4: (i32, Vec<u8>) = to_legacy_1710(p4)
+    let .Some(d4b) = decode_nbt_bounded(b4.1.view_of()) else { assert false; return }
+    let .Some(el4b) = nbt.NbtDoc.get_field(d4b, d4b.root, "ench") else { assert false; return }
+    let .Some(ec4b) = nbt.NbtDoc.list_at(d4b, el4b, 0u32) else { assert false; return }
+    let .Some(id4b) = nbt.NbtDoc.get_field(d4b, ec4b, "id") else { assert false; return }
+    let .Some(lv4b) = nbt.NbtDoc.get_field(d4b, ec4b, "lvl") else { assert false; return }
+    assert nbt.NbtDoc.as_i64(d4b, id4b) == .Some(70000i64)
+    assert nbt.NbtDoc.as_i64(d4b, lv4b) == .Some(50000i64)
+
+    // 5. Duplicate key rejection in `decode_patch` and `clear_key` behavior.
+    let dup: Vec<u8> = Vec.filled<u8>(PATCH_HEADER_BYTES + 2u64 * (PATCH_ENTRY_HEADER_BYTES + 1u64), 0u8)
+    wire.put_u32_le(mut dup.view_of_mut(), 0u64, PATCH_MAGIC)
+    wire.put_u16_le(mut dup.view_of_mut(), 4u64, PATCH_VERSION)
+    wire.put_u32_le(mut dup.view_of_mut(), 8u64, 2u32)
+    let ha: u64 = std.hash.xxh64("a", 0u64)
+    wire.put_u64_le(mut dup.view_of_mut(), PATCH_HEADER_BYTES, ha)
+    wire.put_u16_le(mut dup.view_of_mut(), PATCH_HEADER_BYTES + 8u64, 1u16)
+    dup[PATCH_HEADER_BYTES + PATCH_ENTRY_HEADER_BYTES] = 0x61u8
+    let o1: u64 = PATCH_HEADER_BYTES + PATCH_ENTRY_HEADER_BYTES + 1u64
+    wire.put_u64_le(mut dup.view_of_mut(), o1, ha)
+    wire.put_u16_le(mut dup.view_of_mut(), o1 + 8u64, 1u16)
+    dup[o1 + PATCH_ENTRY_HEADER_BYTES] = 0x61u8
+    assert decode_patch(dup.view_of()) is .None
+
+    let pc: ComponentPatch = ComponentPatch.new()
+    pc.set(.Damage, encode_i32_payload(5i32).view_of())
+    pc.remove(.Damage)
+    assert pc.is_removed(KEY_DAMAGE)
+    assert pc.clear_key(KEY_DAMAGE)
+    assert !pc.clear_key(KEY_DAMAGE)
+    assert pc.is_empty()
+
+    // 6. Manually constructed removed entry with non-empty payload compares equal to clean removal.
+    let dirty_rem: Vec<ComponentEntry> = Vec.new<ComponentEntry>()
+    dirty_rem.push(ComponentEntry {
+        key_hash: 0u64,
+        key_id: KEY_CUSTOM_NAME,
+        removed: true,
+        payload: clone_byte_slice(b"junk"),
+    })
+    let p_dirty: ComponentPatch = ComponentPatch { entries: move dirty_rem }
+    let p_clean: ComponentPatch = ComponentPatch.new()
+    p_clean.remove(.CustomName)
+    assert patches_equal(p_dirty, p_clean)
+    assert std.bytes.eq(encode_patch(p_dirty).view_of(), encode_patch(p_clean).view_of())
+
+    // 7. Typed encoder bounds reject empty named enchantment ID.
+    let bad_enchs: Vec<EnchantmentEntry> = Vec.new<EnchantmentEntry>()
+    bad_enchs.push(EnchantmentEntry { id: .Named(""), level: 1i32 })
+    assert encode_enchantments_payload(bad_enchs.view_of()).len() == 0u64
+}
+
+test "component_intern_churn_and_sparse_remote_ids" {
+    // 500 cycles of distinct insert/release under tight byte cap stays bounded.
+    let tbl: ComponentInternTable = ComponentInternTable.with_limits(8u64, 1024u64)
+    let i: i32 = 0i32
+    while i < 500i32 {
+        let p: ComponentPatch = ComponentPatch.new()
+        p.set(.Damage, encode_i32_payload(i).view_of())
+        let .Some(id) = tbl.intern_patch(p) else { assert false; return }
+        assert id == 1u32
+        assert tbl.arena_bytes() <= 1024u64
+        assert tbl.release(id)
+        i += 1i32
+    }
+    assert tbl.is_empty()
+
+    // Sparse remote ID insert skips over occupied IDs during local allocation without OOM.
+    let remote: ComponentInternTable = ComponentInternTable.with_limits(16u64, 4096u64)
+    let pa: ComponentPatch = ComponentPatch.new()
+    pa.set(.Damage, encode_i32_payload(1i32).view_of())
+    let pb: ComponentPatch = ComponentPatch.new()
+    pb.set(.Damage, encode_i32_payload(2i32).view_of())
+    let pc: ComponentPatch = ComponentPatch.new()
+    pc.set(.Damage, encode_i32_payload(3i32).view_of())
+    assert remote.insert_with_id(2u32, encode_patch(pb).view_of())
+    assert remote.insert_with_id(500_000u32, encode_patch(pc).view_of())
+    assert remote.intern_patch(pa) == .Some(1u32)
+    let pd: ComponentPatch = ComponentPatch.new()
+    pd.set(.Damage, encode_i32_payload(4i32).view_of())
+    // Must skip 2 (occupied by remote `pb`) and allocate 3.
+    assert remote.intern_patch(pd) == .Some(3u32)
+    assert remote.release(500_000u32)
+    assert !remote.contains(500_000u32)
+    assert remote.len() == 3u64
+    let .Some((h1, owned1)) = remote.lookup_owned(1u32) else { assert false; return }
+    assert h1 == patch_bytes_xxh64(owned1.view_of())
+    let .Some(dec1) = remote.lookup_patch(1u32) else { assert false; return }
+    assert patches_equal(pa, dec1)
+}

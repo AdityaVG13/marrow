@@ -1,0 +1,795 @@
+namespace patch
+
+// Deterministic `MCPT1` encoder (`PatchSetBuilder`) and zero-allocation
+// verifier/reader (`mcpt_verify`, `mcpt_count`, `mcpt_read_entry`,
+// `mcpt_matches_mc`, `mcpt_span_bytes`). Reuses `wire` little-endian helpers
+// for all multi-byte encoding and decoding.
+
+priv const MCPT_FLAGS_OFF: u64 = 16u64
+priv const MCPT_CRC_OFF: u64 = 20u64
+priv const MCPT_U32_MAX: u64 = 0xFFFF_FFFFu64
+priv const MCPT_MIN_BUCKETS: u64 = 16u64
+
+@derive(Copy, Eq)
+priv struct StagedEntry {
+    pub owner: PatchSpan,
+    pub member: PatchSpan,
+    pub desc: PatchSpan,
+    pub mc_min: u32,
+    pub mc_max: u32,
+    pub priority: i16,
+    pub kind_tag: u8,
+    pub helper_class: PatchSpan,
+    pub helper_method: PatchSpan,
+    pub helper_desc: PatchSpan,
+    pub flags: u16,
+}
+
+@derive(Copy, Eq)
+priv struct PoolSlot {
+    pub hash: u64,
+    pub span: PatchSpan,
+}
+
+priv struct PoolInterner {
+    pub slots: Vec<PoolSlot>,
+    pub buckets: Vec<u32>,
+    pub pool: std.bytes.Bytes,
+    pub mask: u64,
+}
+
+@derive(Copy, Eq)
+priv struct McptBounds {
+    pub count: u64,
+    pub pool_start: u64,
+    pub pool_len: u64,
+}
+
+/// Deterministic builder for `MCPT1` declarative AOT JVM bytecode patch tables.
+///
+/// Targets may be added in any order. `finish` sorts entries canonically by
+/// `(owner_mojang, member_mojang, desc_mojang, priority)` with deterministic
+/// tie-breakers across all remaining fields, deduplicates exact duplicates,
+/// rejects conflicting exclusive targets at equal priority and overlapping
+/// Minecraft version ranges, interns identical UTF-8 strings into a shared
+/// pool, and seals the buffer with an IEEE CRC-32 checksum.
+pub struct PatchSetBuilder {
+    priv entries: Vec<StagedEntry>,
+    priv staging: std.bytes.Bytes,
+    priv has_oversized: bool,
+}
+
+/// Creates an empty `PatchSetBuilder`.
+pub fn PatchSetBuilder.new() -> PatchSetBuilder {
+    PatchSetBuilder {
+        entries: Vec.new<StagedEntry>(),
+        staging: std.bytes.Bytes.new(),
+        has_oversized: false,
+    }
+}
+
+/// Creates an empty `PatchSetBuilder` pre-sized for `entry_cap` targets and `pool_cap` string bytes.
+pub fn PatchSetBuilder.with_capacity(entry_cap: u64, pool_cap: u64) -> PatchSetBuilder {
+    PatchSetBuilder {
+        entries: Vec.with_capacity<StagedEntry>(entry_cap),
+        staging: std.bytes.Bytes.with_capacity(pool_cap),
+        has_oversized: false,
+    }
+}
+
+/// Returns the number of staged (pre-deduplication) targets currently held by `b`.
+pub fn PatchSetBuilder.len(b: PatchSetBuilder) -> u64 {
+    b.entries.len()
+}
+
+/// Returns `true` when `b` holds zero staged targets.
+pub fn PatchSetBuilder.is_empty(b: PatchSetBuilder) -> bool {
+    b.entries.len() == 0u64
+}
+
+priv fn stage_str(mut staging: std.bytes.Bytes, text: str) -> PatchSpan {
+    let raw: [u8] = text
+    let n: u64 = raw.len()
+    if n == 0u64 {
+        return PatchSpan { off: 0u32, len: 0u32 }
+    }
+    let off: u64 = staging.len()
+    staging.push_bytes(raw)
+    PatchSpan { off: off.to_u32(), len: n.to_u32() }
+}
+
+/// Stages `target` for inclusion in the finalized `MCPT1` buffer.
+///
+/// Validation, deterministic sorting, exact deduplication, and conflict checks
+/// run in `finish`.
+pub fn PatchSetBuilder.add(mut b: PatchSetBuilder, target: PatchTarget) {
+    let owner_b: [u8] = target.owner_mojang
+    let member_b: [u8] = target.member_mojang
+    let desc_b: [u8] = target.desc_mojang
+    let hcls_b: [u8] = target.helper_class
+    let hmet_b: [u8] = target.helper_method
+    let hdesc_b: [u8] = target.helper_desc
+    let add_len: u64 = owner_b.len()
+        + member_b.len()
+        + desc_b.len()
+        + hcls_b.len()
+        + hmet_b.len()
+        + hdesc_b.len()
+    if b.has_oversized || b.entries.len() >= MCPT_U32_MAX || add_len > MCPT_U32_MAX - b.staging.len() {
+        b.has_oversized = true
+        return
+    }
+    let owner: PatchSpan = stage_str(mut b.staging, target.owner_mojang)
+    let member: PatchSpan = stage_str(mut b.staging, target.member_mojang)
+    let desc: PatchSpan = stage_str(mut b.staging, target.desc_mojang)
+    let helper_class: PatchSpan = stage_str(mut b.staging, target.helper_class)
+    let helper_method: PatchSpan = stage_str(mut b.staging, target.helper_method)
+    let helper_desc: PatchSpan = stage_str(mut b.staging, target.helper_desc)
+    b.entries.push(StagedEntry {
+        owner: owner,
+        member: member,
+        desc: desc,
+        mc_min: target.mc_min,
+        mc_max: target.mc_max,
+        priority: target.priority,
+        kind_tag: target.kind.tag(),
+        helper_class: helper_class,
+        helper_method: helper_method,
+        helper_desc: helper_desc,
+        flags: target.flags,
+    })
+}
+
+/// Stages every target from `targets` into `b`.
+pub fn PatchSetBuilder.add_all(mut b: PatchSetBuilder, targets: [PatchTarget]) {
+    let i: u64 = 0u64
+    let n: u64 = targets.len()
+    while i < n {
+        b.add(targets[i])
+        i += 1u64
+    }
+}
+
+priv fn span_slice(pool: [u8], span: PatchSpan) -> [u8] from { pool } {
+    let start: u64 = span.off.to_u64()
+    let len: u64 = span.len.to_u64()
+    pool[start..start + len]
+}
+
+priv fn span_in_bounds(span: PatchSpan, pool_len: u64) -> bool {
+    if span.len == 0u32 {
+        return span.off == 0u32
+    }
+    let off: u64 = span.off.to_u64()
+    let len: u64 = span.len.to_u64()
+    off <= pool_len && len <= pool_len - off
+}
+
+priv fn has_nul(s: [u8]) -> bool {
+    let n: u64 = s.len()
+    std.bytes.find_byte(s, 0u64, n, 0u8) < n
+}
+
+priv fn has_dot(s: [u8]) -> bool {
+    let n: u64 = s.len()
+    std.bytes.find_byte(s, 0u64, n, 0x2Eu8) < n
+}
+
+priv fn cmp_u8(a: u8, b: u8) -> Ordering {
+    if a < b {
+        Ordering.Less
+    } else if a > b {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+priv fn cmp_u16(a: u16, b: u16) -> Ordering {
+    if a < b {
+        Ordering.Less
+    } else if a > b {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+priv fn cmp_i16(a: i16, b: i16) -> Ordering {
+    if a < b {
+        Ordering.Less
+    } else if a > b {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+priv fn cmp_u32(a: u32, b: u32) -> Ordering {
+    if a < b {
+        Ordering.Less
+    } else if a > b {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+priv fn cmp_target_key(pool: [u8], a: StagedEntry, b: StagedEntry) -> Ordering {
+    let c0: Ordering = std.bytes.cmp(span_slice(pool, a.owner), span_slice(pool, b.owner))
+    if c0 != Ordering.Equal {
+        return c0
+    }
+    let c1: Ordering = std.bytes.cmp(span_slice(pool, a.member), span_slice(pool, b.member))
+    if c1 != Ordering.Equal {
+        return c1
+    }
+    let c2: Ordering = std.bytes.cmp(span_slice(pool, a.desc), span_slice(pool, b.desc))
+    if c2 != Ordering.Equal {
+        return c2
+    }
+    cmp_i16(a.priority, b.priority)
+}
+
+priv fn cmp_staged(pool: [u8], a: StagedEntry, b: StagedEntry) -> Ordering {
+    let ck: Ordering = cmp_target_key(pool, a, b)
+    if ck != Ordering.Equal {
+        return ck
+    }
+    let c4: Ordering = cmp_u8(a.kind_tag, b.kind_tag)
+    if c4 != Ordering.Equal {
+        return c4
+    }
+    let c5: Ordering = std.bytes.cmp(span_slice(pool, a.helper_class), span_slice(pool, b.helper_class))
+    if c5 != Ordering.Equal {
+        return c5
+    }
+    let c6: Ordering = std.bytes.cmp(span_slice(pool, a.helper_method), span_slice(pool, b.helper_method))
+    if c6 != Ordering.Equal {
+        return c6
+    }
+    let c7: Ordering = std.bytes.cmp(span_slice(pool, a.helper_desc), span_slice(pool, b.helper_desc))
+    if c7 != Ordering.Equal {
+        return c7
+    }
+    let c8: Ordering = cmp_u32(a.mc_min, b.mc_min)
+    if c8 != Ordering.Equal {
+        return c8
+    }
+    let c9: Ordering = cmp_u32(a.mc_max, b.mc_max)
+    if c9 != Ordering.Equal {
+        return c9
+    }
+    cmp_u16(a.flags, b.flags)
+}
+
+priv fn validate_staged(pool: [u8], e: StagedEntry) fails { PatchError } {
+    if e.mc_min > e.mc_max {
+        fail PatchError.InvalidVersionRange
+    }
+    let kind: PatchKind = match PatchKind.from_tag(e.kind_tag) {
+        .Some(k) => k,
+        .None => fail PatchError.InvalidIdentifier,
+    }
+    let owner: [u8] = span_slice(pool, e.owner)
+    let member: [u8] = span_slice(pool, e.member)
+    let desc: [u8] = span_slice(pool, e.desc)
+    let hcls: [u8] = span_slice(pool, e.helper_class)
+    let hmet: [u8] = span_slice(pool, e.helper_method)
+    let hdesc: [u8] = span_slice(pool, e.helper_desc)
+
+    if owner.len() == 0u64 || member.len() == 0u64 || desc.len() == 0u64 {
+        fail PatchError.EmptyField
+    }
+    if kind != PatchKind.InjectCachedField {
+        if hcls.len() == 0u64 || hmet.len() == 0u64 || hdesc.len() == 0u64 {
+            fail PatchError.EmptyField
+        }
+    }
+    if has_nul(owner) || has_nul(member) || has_nul(desc)
+        || has_nul(hcls) || has_nul(hmet) || has_nul(hdesc)
+    {
+        fail PatchError.InvalidIdentifier
+    }
+    if has_dot(owner) || (hcls.len() > 0u64 && has_dot(hcls)) {
+        fail PatchError.InvalidIdentifier
+    }
+}
+
+priv fn ranges_overlap(a_min: u32, a_max: u32, b_min: u32, b_max: u32) -> bool {
+    a_min <= b_max && b_min <= a_max
+}
+
+priv fn tag_is_exclusive(tag: u8) -> bool {
+    match PatchKind.from_tag(tag) {
+        .Some(k) => k.is_exclusive(),
+        .None => false,
+    }
+}
+
+priv fn next_pow2(min_cap: u64) -> u64 {
+    let cap: u64 = MCPT_MIN_BUCKETS
+    while cap < min_cap {
+        cap = cap << 1u64
+    }
+    cap
+}
+
+priv fn PoolInterner.new(entry_count: u64, pool_hint: u64) -> PoolInterner {
+    let bucket_cap: u64 = next_pow2(entry_count * 12u64)
+    PoolInterner {
+        slots: Vec.with_capacity<PoolSlot>(entry_count * 6u64),
+        buckets: Vec.filled<u32>(bucket_cap, 0u32),
+        pool: std.bytes.Bytes.with_capacity(pool_hint),
+        mask: bucket_cap - 1u64,
+    }
+}
+
+priv fn PoolInterner.intern(mut pi: PoolInterner, s: [u8]) -> PatchSpan {
+    let n: u64 = s.len()
+    if n == 0u64 {
+        return PatchSpan { off: 0u32, len: 0u32 }
+    }
+    let h: u64 = std.hash.xxh64(s, 0u64)
+    let idx: u64 = h & pi.mask
+    loop {
+        let cur: u32 = pi.buckets[idx]
+        if cur == 0u32 {
+            break
+        }
+        let slot: PoolSlot = pi.slots[(cur - 1u32).to_u64()]
+        if slot.hash == h && slot.span.len.to_u64() == n {
+            let so: u64 = slot.span.off.to_u64()
+            if std.bytes.eq(pi.pool.view_range(so, so + n), s) {
+                return slot.span
+            }
+        }
+        idx = (idx + 1u64) & pi.mask
+    }
+    let off: u64 = pi.pool.len()
+    pi.pool.push_bytes(s)
+    let span: PatchSpan = PatchSpan { off: off.to_u32(), len: n.to_u32() }
+    pi.slots.push(PoolSlot { hash: h, span: span })
+    pi.buckets[idx] = pi.slots.len().to_u32()
+    span
+}
+
+priv fn compute_mcpt_crc(raw: [u8]) -> u32 {
+    let hdr_crc: u32 = std.hash.crc32(raw[0u64..MCPT_CRC_OFF])
+    if raw.len() > MCPT_HEADER_BYTES {
+        std.hash.crc32_from(hdr_crc, raw[MCPT_HEADER_BYTES..raw.len()])
+    } else {
+        hdr_crc
+    }
+}
+
+priv fn write_span(mut out: [u8], at: u64, span: PatchSpan) {
+    wire.put_u32_le(mut out, at, span.off)
+    wire.put_u32_le(mut out, at + 4u64, span.len)
+}
+
+priv fn read_span(raw: [u8], at: u64) -> PatchSpan {
+    PatchSpan {
+        off: wire.get_u32_le(raw, at),
+        len: wire.get_u32_le(raw, at + 4u64),
+    }
+}
+
+/// Finalizes `b` into a deterministic, CRC-32-checksummed `MCPT1` binary table.
+///
+/// Fails with `PatchError` if any staged target fails validation, overflows the
+/// 32-bit `MCPT1` encoding limits, or collides with another distinct exclusive
+/// target at equal `(owner_mojang, member_mojang, desc_mojang, priority)` and
+/// overlapping `[mc_min, mc_max]`.
+pub fn PatchSetBuilder.finish(move b: PatchSetBuilder) -> Vec<u8> fails { PatchError } {
+    let PatchSetBuilder { entries, staging, has_oversized } = move b
+    if has_oversized {
+        fail PatchError.TooLarge
+    }
+    let staged_view: [u8] = staging.view_of()
+    let raw_n: u64 = entries.len()
+    if raw_n > 1u64 {
+        let slice: [StagedEntry] = entries.items.slice_mut(0u64, raw_n)
+        std.slice.sort_by(mut slice, |a: StagedEntry, c: StagedEntry| -> Ordering {
+            cmp_staged(staged_view, a, c)
+        })
+    }
+
+    // Validate in sorted order (deterministic error priority) and drop exact duplicates.
+    let kept: Vec<StagedEntry> = Vec.with_capacity<StagedEntry>(raw_n)
+    let i: u64 = 0u64
+    while i < raw_n {
+        let cur: StagedEntry = entries[i]
+        validate_staged(staged_view, cur)?
+        if kept.len() == 0u64 || cmp_staged(staged_view, kept[kept.len() - 1u64], cur) != Ordering.Equal {
+            kept.push(cur)
+        }
+        i += 1u64
+    }
+
+    // Detect conflicting exclusive entries within each equal (owner, member, desc, priority) bucket.
+    let count: u64 = kept.len()
+    let run_start: u64 = 0u64
+    i = 0u64
+    while i < count {
+        let cur: StagedEntry = kept[i]
+        if i == 0u64 || cmp_target_key(staged_view, kept[i - 1u64], cur) != Ordering.Equal {
+            run_start = i
+        } else if tag_is_exclusive(cur.kind_tag) {
+            let j: u64 = run_start
+            while j < i {
+                let prev: StagedEntry = kept[j]
+                if tag_is_exclusive(prev.kind_tag)
+                    && ranges_overlap(prev.mc_min, prev.mc_max, cur.mc_min, cur.mc_max)
+                {
+                    fail PatchError.Conflict
+                }
+                j += 1u64
+            }
+        }
+        i += 1u64
+    }
+
+    // Intern all strings into a deterministic deduplicated UTF-8 pool.
+    let interner: PoolInterner = PoolInterner.new(count, staged_view.len())
+    let emitted: Vec<StagedEntry> = Vec.with_capacity<StagedEntry>(count)
+    i = 0u64
+    while i < count {
+        let cur: StagedEntry = kept[i]
+        let o: PatchSpan = interner.intern(span_slice(staged_view, cur.owner))
+        let m: PatchSpan = interner.intern(span_slice(staged_view, cur.member))
+        let d: PatchSpan = interner.intern(span_slice(staged_view, cur.desc))
+        let hc: PatchSpan = interner.intern(span_slice(staged_view, cur.helper_class))
+        let hm: PatchSpan = interner.intern(span_slice(staged_view, cur.helper_method))
+        let hd: PatchSpan = interner.intern(span_slice(staged_view, cur.helper_desc))
+        emitted.push(StagedEntry {
+            owner: o,
+            member: m,
+            desc: d,
+            mc_min: cur.mc_min,
+            mc_max: cur.mc_max,
+            priority: cur.priority,
+            kind_tag: cur.kind_tag,
+            helper_class: hc,
+            helper_method: hm,
+            helper_desc: hd,
+            flags: cur.flags,
+        })
+        i += 1u64
+    }
+
+    let pool_view: [u8] = interner.pool.view_of()
+    let pool_len: u64 = pool_view.len()
+    let pool_start: u64 = MCPT_HEADER_BYTES + count * MCPT_ENTRY_BYTES
+    let total_bytes: u64 = pool_start + pool_len
+    let out: Vec<u8> = Vec.filled<u8>(total_bytes, 0u8)
+
+    wire.put_u32_le(mut out.view_of_mut(), 0u64, MCPT_MAGIC)
+    wire.put_u32_le(mut out.view_of_mut(), 4u64, MCPT_VERSION)
+    wire.put_u32_le(mut out.view_of_mut(), 8u64, count.to_u32())
+    wire.put_u32_le(mut out.view_of_mut(), 12u64, pool_len.to_u32())
+    wire.put_u32_le(mut out.view_of_mut(), MCPT_FLAGS_OFF, 0u32)
+
+    i = 0u64
+    while i < count {
+        let rec: StagedEntry = emitted[i]
+        let off: u64 = MCPT_HEADER_BYTES + i * MCPT_ENTRY_BYTES
+        write_span(mut out.view_of_mut(), off, rec.owner)
+        write_span(mut out.view_of_mut(), off + 8u64, rec.member)
+        write_span(mut out.view_of_mut(), off + 16u64, rec.desc)
+        write_span(mut out.view_of_mut(), off + 24u64, rec.helper_class)
+        write_span(mut out.view_of_mut(), off + 32u64, rec.helper_method)
+        write_span(mut out.view_of_mut(), off + 40u64, rec.helper_desc)
+        wire.put_u32_le(mut out.view_of_mut(), off + 48u64, rec.mc_min)
+        wire.put_u32_le(mut out.view_of_mut(), off + 52u64, rec.mc_max)
+        wire.put_u16_le(mut out.view_of_mut(), off + 56u64, rec.priority.to_u16())
+        wire.put_u16_le(mut out.view_of_mut(), off + 58u64, rec.flags)
+        out[off + 60u64] = rec.kind_tag
+        i += 1u64
+    }
+
+    let p: u64 = 0u64
+    while p < pool_len {
+        out[pool_start + p] = pool_view[p]
+        p += 1u64
+    }
+
+    let crc: u32 = compute_mcpt_crc(out.view_of())
+    wire.put_u32_le(mut out.view_of_mut(), MCPT_CRC_OFF, crc)
+    out
+}
+
+priv fn validate_bounds(raw: [u8]) -> Option<McptBounds> {
+    let nbytes: u64 = raw.len()
+    if nbytes < MCPT_HEADER_BYTES {
+        return .None
+    }
+    if wire.get_u32_le(raw, 0u64) != MCPT_MAGIC {
+        return .None
+    }
+    if wire.get_u32_le(raw, 4u64) != MCPT_VERSION {
+        return .None
+    }
+    if wire.get_u32_le(raw, MCPT_FLAGS_OFF) != 0u32 {
+        return .None
+    }
+    let count: u64 = wire.get_u32_le(raw, 8u64).to_u64()
+    let pool_len: u64 = wire.get_u32_le(raw, 12u64).to_u64()
+    let avail: u64 = nbytes - MCPT_HEADER_BYTES
+    if count > avail / MCPT_ENTRY_BYTES {
+        return .None
+    }
+    let pool_start: u64 = MCPT_HEADER_BYTES + count * MCPT_ENTRY_BYTES
+    if pool_len != nbytes - pool_start {
+        return .None
+    }
+    if count == 0u64 && pool_len != 0u64 {
+        return .None
+    }
+    .Some(McptBounds { count: count, pool_start: pool_start, pool_len: pool_len })
+}
+
+priv fn decode_staged_at(raw: [u8], pool_len: u64, idx: u64) -> Option<StagedEntry> {
+    let off: u64 = MCPT_HEADER_BYTES + idx * MCPT_ENTRY_BYTES
+    if raw[off + 61u64] != 0u8 || raw[off + 62u64] != 0u8 || raw[off + 63u64] != 0u8 {
+        return .None
+    }
+    let kind_tag: u8 = raw[off + 60u64]
+    if PatchKind.from_tag(kind_tag) is .None {
+        return .None
+    }
+    let mc_min: u32 = wire.get_u32_le(raw, off + 48u64)
+    let mc_max: u32 = wire.get_u32_le(raw, off + 52u64)
+    if mc_min > mc_max {
+        return .None
+    }
+    let owner: PatchSpan = read_span(raw, off)
+    let member: PatchSpan = read_span(raw, off + 8u64)
+    let desc: PatchSpan = read_span(raw, off + 16u64)
+    let helper_class: PatchSpan = read_span(raw, off + 24u64)
+    let helper_method: PatchSpan = read_span(raw, off + 32u64)
+    let helper_desc: PatchSpan = read_span(raw, off + 40u64)
+    if !span_in_bounds(owner, pool_len)
+        || !span_in_bounds(member, pool_len)
+        || !span_in_bounds(desc, pool_len)
+        || !span_in_bounds(helper_class, pool_len)
+        || !span_in_bounds(helper_method, pool_len)
+        || !span_in_bounds(helper_desc, pool_len)
+    {
+        return .None
+    }
+    .Some(StagedEntry {
+        owner: owner,
+        member: member,
+        desc: desc,
+        mc_min: mc_min,
+        mc_max: mc_max,
+        priority: wire.get_u16_le(raw, off + 56u64).to_i16(),
+        kind_tag: kind_tag,
+        helper_class: helper_class,
+        helper_method: helper_method,
+        helper_desc: helper_desc,
+        flags: wire.get_u16_le(raw, off + 58u64),
+    })
+}
+
+priv fn valid_utf8_no_nul(s: [u8]) -> bool {
+    std.bytes.is_valid_utf8(s) && !has_nul(s)
+}
+
+/// Validates an `MCPT1` buffer in full with zero heap allocations.
+///
+/// Checks header magic, version, reserved flags, overflow-safe exact buffer length
+/// (rejecting truncation, trailing bytes, and non-empty pools when `count == 0`),
+/// IEEE CRC-32 integrity, UTF-8 validity of the pool and every entry span,
+/// zeroed entry reserved bytes, valid `PatchKind` tags, `mc_min <= mc_max`,
+/// identifier rules (required non-empty fields, no NUL bytes, no `.` in internal
+/// class names), strict canonical ordering (no unsorted entries or exact
+/// duplicates), and absence of conflicting exclusive equal-priority entries with
+/// overlapping `[mc_min, mc_max]`.
+pub fn mcpt_verify(raw: [u8]) -> bool {
+    let bounds: McptBounds = match validate_bounds(raw) {
+        .None => return false,
+        .Some(b) => b,
+    }
+    let stored_crc: u32 = wire.get_u32_le(raw, MCPT_CRC_OFF)
+    if stored_crc != compute_mcpt_crc(raw) {
+        return false
+    }
+    if bounds.count == 0u64 {
+        return true
+    }
+    let pool: [u8] = raw[bounds.pool_start..bounds.pool_start + bounds.pool_len]
+    if !std.bytes.is_valid_utf8(pool) {
+        return false
+    }
+
+    let run_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bounds.count {
+        let cur: StagedEntry = match decode_staged_at(raw, bounds.pool_len, i) {
+            .None => return false,
+            .Some(e) => e,
+        }
+        let owner: [u8] = span_slice(pool, cur.owner)
+        let member: [u8] = span_slice(pool, cur.member)
+        let desc: [u8] = span_slice(pool, cur.desc)
+        let hcls: [u8] = span_slice(pool, cur.helper_class)
+        let hmet: [u8] = span_slice(pool, cur.helper_method)
+        let hdesc: [u8] = span_slice(pool, cur.helper_desc)
+
+        if owner.len() == 0u64 || member.len() == 0u64 || desc.len() == 0u64 {
+            return false
+        }
+        if cur.kind_tag != PatchKind.InjectCachedField.tag() {
+            if hcls.len() == 0u64 || hmet.len() == 0u64 || hdesc.len() == 0u64 {
+                return false
+            }
+        }
+        if !valid_utf8_no_nul(owner)
+            || !valid_utf8_no_nul(member)
+            || !valid_utf8_no_nul(desc)
+            || !valid_utf8_no_nul(hcls)
+            || !valid_utf8_no_nul(hmet)
+            || !valid_utf8_no_nul(hdesc)
+        {
+            return false
+        }
+        if has_dot(owner) || (hcls.len() > 0u64 && has_dot(hcls)) {
+            return false
+        }
+
+        if i > 0u64 {
+            let prev: StagedEntry = match decode_staged_at(raw, bounds.pool_len, i - 1u64) {
+                .None => return false,
+                .Some(e) => e,
+            }
+            if cmp_staged(pool, prev, cur) != Ordering.Less {
+                return false
+            }
+            if cmp_target_key(pool, prev, cur) != Ordering.Equal {
+                run_start = i
+            } else if tag_is_exclusive(cur.kind_tag) {
+                let j: u64 = run_start
+                while j < i {
+                    let earlier: StagedEntry = match decode_staged_at(raw, bounds.pool_len, j) {
+                        .None => return false,
+                        .Some(e) => e,
+                    }
+                    if tag_is_exclusive(earlier.kind_tag)
+                        && ranges_overlap(earlier.mc_min, earlier.mc_max, cur.mc_min, cur.mc_max)
+                    {
+                        return false
+                    }
+                    j += 1u64
+                }
+            }
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Returns the entry count of an `MCPT1` buffer with valid header framing, or `0`
+/// if invalid, truncated, or followed by trailing bytes. Zero-allocation.
+pub fn mcpt_count(raw: [u8]) -> u32 {
+    match validate_bounds(raw) {
+        .None => 0u32,
+        .Some(b) => b.count.to_u32(),
+    }
+}
+
+/// Reads entry `idx` from an `MCPT1` buffer as a zero-allocation `PatchEntry` view.
+///
+/// Validates header framing and the entry's own metadata/span bounds in `O(1)` time
+/// without re-hashing the whole buffer; call `mcpt_verify` once up front for full
+/// CRC-32, ordering, UTF-8, and conflict verification.
+pub fn mcpt_read_entry(raw: [u8], idx: u32) -> Option<PatchEntry> {
+    let bounds: McptBounds = match validate_bounds(raw) {
+        .None => return .None,
+        .Some(b) => b,
+    }
+    let idx64: u64 = idx.to_u64()
+    if idx64 >= bounds.count {
+        return .None
+    }
+    let e: StagedEntry = match decode_staged_at(raw, bounds.pool_len, idx64) {
+        .None => return .None,
+        .Some(v) => v,
+    }
+    let kind: PatchKind = match PatchKind.from_tag(e.kind_tag) {
+        .None => return .None,
+        .Some(k) => k,
+    }
+    .Some(PatchEntry {
+        owner: e.owner,
+        member: e.member,
+        desc: e.desc,
+        mc_min: e.mc_min,
+        mc_max: e.mc_max,
+        priority: e.priority,
+        kind: kind,
+        helper_class: e.helper_class,
+        helper_method: e.helper_method,
+        helper_desc: e.helper_desc,
+        flags: e.flags,
+    })
+}
+
+/// Returns `true` when entry `idx` exists in `raw` and `mc_code` lies within its
+/// inclusive `[mc_min, mc_max]` version range. Zero-allocation and `O(1)`.
+pub fn mcpt_matches_mc(raw: [u8], idx: u32, mc_code: u32) -> bool {
+    match mcpt_read_entry(raw, idx) {
+        .None => false,
+        .Some(e) => mc_code >= e.mc_min && mc_code <= e.mc_max,
+    }
+}
+
+/// Returns the entire `MCPT1` UTF-8 string pool slice when header framing and UTF-8
+/// are valid, or `.None`. Zero-allocation.
+pub fn mcpt_pool_slice(raw: [u8]) -> Option<[u8]> from { raw } {
+    let bounds: McptBounds = match validate_bounds(raw) {
+        .None => return .None,
+        .Some(b) => b,
+    }
+    let pool: [u8] = raw[bounds.pool_start..bounds.pool_start + bounds.pool_len]
+    if !std.bytes.is_valid_utf8(pool) {
+        return .None
+    }
+    .Some(pool)
+}
+
+/// Resolves `span` inside `raw`'s `MCPT1` UTF-8 string pool into a borrowed,
+/// UTF-8-validated byte slice, or `.None` on invalid framing, bounds, or UTF-8.
+/// Zero-allocation.
+pub fn mcpt_span_bytes(raw: [u8], span: PatchSpan) -> Option<[u8]> from { raw } {
+    let bounds: McptBounds = match validate_bounds(raw) {
+        .None => return .None,
+        .Some(b) => b,
+    }
+    if !span_in_bounds(span, bounds.pool_len) {
+        return .None
+    }
+    let start: u64 = bounds.pool_start + span.off.to_u64()
+    let slice: [u8] = raw[start..start + span.len.to_u64()]
+    if !std.bytes.is_valid_utf8(slice) {
+        return .None
+    }
+    .Some(slice)
+}
+
+/// Decodes entry `idx` into an owned `PatchTarget` (allocating owned strings),
+/// or `.None` if `raw`, `idx`, or any referenced UTF-8 string is invalid.
+pub fn mcpt_decode_target(raw: [u8], idx: u32) -> Option<PatchTarget> {
+    let e: PatchEntry = match mcpt_read_entry(raw, idx) {
+        .None => return .None,
+        .Some(v) => v,
+    }
+    let ob: [u8] = match mcpt_span_bytes(raw, e.owner) { .Some(v) => v, .None => return .None }
+    let mb: [u8] = match mcpt_span_bytes(raw, e.member) { .Some(v) => v, .None => return .None }
+    let db: [u8] = match mcpt_span_bytes(raw, e.desc) { .Some(v) => v, .None => return .None }
+    let hcb: [u8] = match mcpt_span_bytes(raw, e.helper_class) { .Some(v) => v, .None => return .None }
+    let hmb: [u8] = match mcpt_span_bytes(raw, e.helper_method) { .Some(v) => v, .None => return .None }
+    let hdb: [u8] = match mcpt_span_bytes(raw, e.helper_desc) { .Some(v) => v, .None => return .None }
+
+    let owner: str = std.bytes.to_str(ob) catch { std.Malformed { .. } => return .None }
+    let member: str = std.bytes.to_str(mb) catch { std.Malformed { .. } => return .None }
+    let desc: str = std.bytes.to_str(db) catch { std.Malformed { .. } => return .None }
+    let helper_class: str = std.bytes.to_str(hcb) catch { std.Malformed { .. } => return .None }
+    let helper_method: str = std.bytes.to_str(hmb) catch { std.Malformed { .. } => return .None }
+    let helper_desc: str = std.bytes.to_str(hdb) catch { std.Malformed { .. } => return .None }
+
+    .Some(PatchTarget {
+        owner_mojang: owner,
+        member_mojang: member,
+        desc_mojang: desc,
+        mc_min: e.mc_min,
+        mc_max: e.mc_max,
+        priority: e.priority,
+        kind: e.kind,
+        helper_class: helper_class,
+        helper_method: helper_method,
+        helper_desc: helper_desc,
+        flags: e.flags,
+    })
+}

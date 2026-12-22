@@ -1,0 +1,541 @@
+namespace http
+
+// Strict RFC 9112 Section 7.1 chunked transfer-coding streaming decoder,
+// encoder, and request-smuggling header guard (zero internal allocation).
+
+priv const MAX_CHUNK_LINE_BYTES: u32 = 8192u32
+priv const MAX_TRAILER_LINE_BYTES: u32 = 8192u32
+priv const MAX_TRAILER_BYTES: u32 = 65536u32
+priv const MAX_TRAILER_LINES: u32 = 256u32
+priv const CHUNK_SHIFT_LIMIT: u64 = 0x0FFF_FFFF_FFFF_FFFFu64
+priv const CHUNK_SIZE_HARD_MAX: u64 = 0xFFFF_FFFF_FFFF_FFFDu64
+
+/// Status returned by `ChunkedDecoder.feed` after inspecting a slice of wire bytes.
+@derive(Copy, Eq)
+pub enum ChunkedStatus {
+    /// All bytes of `raw` were consumed; more input is required to complete the body.
+    NeedMore
+    /// Decoding completed after consuming this many bytes from the current `raw` slice.
+    Done(u64)
+    /// Input violated RFC 9112 chunked transfer coding syntax (such as bare LF, invalid hex, bad extension, or bad trailer).
+    ErrMalformed
+    /// Declared chunk size overflowed `u64`, total decoded bytes would exceed `max_body_bytes`, or a line/trailer cap was exceeded.
+    ErrTooLarge
+}
+
+@derive(Copy, Eq)
+priv enum ChunkState {
+    Size
+    SizeBws
+    ExtAfterSemi
+    ExtName
+    ExtAfterNameBws
+    ExtAfterEq
+    ExtValToken
+    ExtValQuoted
+    ExtValQuotedEsc
+    ExtAfterVal
+    ExtAfterValBws
+    SizeLf
+    Data
+    DataCr
+    DataLf
+    TrailerStart
+    TrailerEndLf
+    TrailerName
+    TrailerVal
+    TrailerValLf
+    Done
+    ErrMalformed
+    ErrTooLarge
+}
+
+/// Streaming RFC 9112 `Transfer-Encoding: chunked` decoder with a strict decoded-body limit.
+///
+/// Supports arbitrarily split inputs (including 1-byte trickle feeds), hexadecimal chunk sizes,
+/// optional `;name[=value]` chunk extensions (token and quoted-string), strict `\r\n` line
+/// terminators, zero-size terminating chunks, and trailer-section validation and skipping.
+@derive(Copy, Eq)
+pub struct ChunkedDecoder {
+    priv state: ChunkState
+    priv max_body: u64
+    priv decoded: u64
+    priv cur_size: u64
+    priv remaining: u64
+    priv line_bytes: u32
+    priv trailer_bytes: u32
+    priv trailer_lines: u32
+    priv saw_digit: bool
+}
+
+priv fn is_qdtext(b: u8) -> bool {
+    b == '\t' || (b >= 32u8 && b != '"' && b != '\\' && b != 127u8)
+}
+
+priv fn is_quoted_pair_byte(b: u8) -> bool {
+    b == '\t' || (b >= 32u8 && b != 127u8)
+}
+
+priv fn bump_size_line(mut d: ChunkedDecoder) -> bool {
+    if d.line_bytes >= MAX_CHUNK_LINE_BYTES {
+        d.state = .ErrTooLarge
+        return false
+    }
+    d.line_bytes += 1u32
+    true
+}
+
+priv fn bump_trailer_byte(mut d: ChunkedDecoder, count_line: bool) -> bool {
+    if d.trailer_bytes >= MAX_TRAILER_BYTES {
+        d.state = .ErrTooLarge
+        return false
+    }
+    d.trailer_bytes += 1u32
+    if count_line {
+        if d.line_bytes >= MAX_TRAILER_LINE_BYTES {
+            d.state = .ErrTooLarge
+            return false
+        }
+        d.line_bytes += 1u32
+    }
+    true
+}
+
+/// Creates a new `ChunkedDecoder` accepting at most `max_body_bytes` of decoded payload.
+pub fn ChunkedDecoder.new(max_body_bytes: u64) -> ChunkedDecoder {
+    ChunkedDecoder {
+        state: .Size
+        max_body: max_body_bytes
+        decoded: 0u64
+        cur_size: 0u64
+        remaining: 0u64
+        line_bytes: 0u32
+        trailer_bytes: 0u32
+        trailer_lines: 0u32
+        saw_digit: false
+    }
+}
+
+/// Feeds `raw` wire bytes into `d`, appending decoded payload bytes to `out`.
+///
+/// Returns `ChunkedStatus.Done(consumed)` with the exact byte count consumed from `raw`
+/// (leaving any pipelined trailing bytes unread), `ChunkedStatus.NeedMore` when all of `raw`
+/// was consumed without reaching the terminating CRLF, `ChunkedStatus.ErrMalformed` on syntax
+/// violations (including bare LF, bare CR, missing hex digits, invalid extensions, or invalid
+/// trailers), or `ChunkedStatus.ErrTooLarge` when `max_body_bytes`, `u64` headroom, chunk-size
+/// line length (8 KiB), or trailer limits (64 KiB / 256 lines / 8 KiB per line) are exceeded.
+/// Terminal states are sticky across subsequent calls; calling again after completion yields
+/// `ChunkedStatus.Done(0)`.
+pub fn ChunkedDecoder.feed(mut d: ChunkedDecoder, raw: [u8], mut out: std.bytes.Bytes) -> ChunkedStatus {
+    match d.state {
+        .Done => return .Done(0u64),
+        .ErrMalformed => return .ErrMalformed,
+        .ErrTooLarge => return .ErrTooLarge,
+        _ => {},
+    }
+
+    let n: u64 = raw.len()
+    let i: u64 = 0u64
+
+    while i < n {
+        match d.state {
+            .Data => {
+                let avail: u64 = n - i
+                let take: u64 = if avail < d.remaining { avail } else { d.remaining }
+                out.push_bytes(raw[i..(i + take)])
+                i += take
+                d.remaining -= take
+                d.decoded += take
+                if d.remaining == 0u64 {
+                    d.state = .DataCr
+                }
+            },
+            .Size => {
+                if !bump_size_line(mut d) {
+                    return .ErrTooLarge
+                }
+                let b: u8 = raw[i]
+                i += 1u64
+                match hex_val(b) {
+                    .Some(hv) => {
+                        if d.cur_size > CHUNK_SHIFT_LIMIT {
+                            d.state = .ErrTooLarge
+                            return .ErrTooLarge
+                        }
+                        let next: u64 = (d.cur_size << 4u64) | hv.to_u64()
+                        if next > CHUNK_SIZE_HARD_MAX || next > d.max_body - d.decoded {
+                            d.state = .ErrTooLarge
+                            return .ErrTooLarge
+                        }
+                        d.cur_size = next
+                        d.saw_digit = true
+                    },
+                    .None => {
+                        if !d.saw_digit {
+                            d.state = .ErrMalformed
+                            return .ErrMalformed
+                        }
+                        if b == 13u8 {
+                            d.state = .SizeLf
+                        } else if b == ';' {
+                            d.state = .ExtAfterSemi
+                        } else if is_ows(b) {
+                            d.state = .SizeBws
+                        } else {
+                            d.state = .ErrMalformed
+                            return .ErrMalformed
+                        }
+                    },
+                }
+            },
+            .SizeBws => {
+                if !bump_size_line(mut d) {
+                    return .ErrTooLarge
+                }
+                let b: u8 = raw[i]
+                i += 1u64
+                if is_ows(b) {
+                } else if b == ';' {
+                    d.state = .ExtAfterSemi
+                } else {
+                    d.state = .ErrMalformed
+                    return .ErrMalformed
+                }
+            },
+            .ExtAfterSemi => {
+                if !bump_size_line(mut d) {
+                    return .ErrTooLarge
+                }
+                let b: u8 = raw[i]
+                i += 1u64
+                if is_ows(b) {
+                } else if is_tchar(b) {
+                    d.state = .ExtName
+                } else {
+                    d.state = .ErrMalformed
+                    return .ErrMalformed
+                }
+            },
+            .ExtName => {
+                if !bump_size_line(mut d) {
+                    return .ErrTooLarge
+                }
+                let b: u8 = raw[i]
+                i += 1u64
+                if is_tchar(b) {
+                } else if b == '=' {
+                    d.state = .ExtAfterEq
+                } else if b == ';' {
+                    d.state = .ExtAfterSemi
+                } else if b == 13u8 {
+                    d.state = .SizeLf
+                } else if is_ows(b) {
+                    d.state = .ExtAfterNameBws
+                } else {
+                    d.state = .ErrMalformed
+                    return .ErrMalformed
+                }
+            },
+            .ExtAfterNameBws => {
+                if !bump_size_line(mut d) {
+                    return .ErrTooLarge
+                }
+                let b: u8 = raw[i]
+                i += 1u64
+                if is_ows(b) {
+                } else if b == '=' {
+                    d.state = .ExtAfterEq
+                } else if b == ';' {
+                    d.state = .ExtAfterSemi
+                } else {
+                    d.state = .ErrMalformed
+                    return .ErrMalformed
+                }
+            },
+            .ExtAfterEq => {
+                if !bump_size_line(mut d) {
+                    return .ErrTooLarge
+                }
+                let b: u8 = raw[i]
+                i += 1u64
+                if is_ows(b) {
+                } else if b == '"' {
+                    d.state = .ExtValQuoted
+                } else if is_tchar(b) {
+                    d.state = .ExtValToken
+                } else {
+                    d.state = .ErrMalformed
+                    return .ErrMalformed
+                }
+            },
+            .ExtValToken => {
+                if !bump_size_line(mut d) {
+                    return .ErrTooLarge
+                }
+                let b: u8 = raw[i]
+                i += 1u64
+                if is_tchar(b) {
+                } else if b == ';' {
+                    d.state = .ExtAfterSemi
+                } else if b == 13u8 {
+                    d.state = .SizeLf
+                } else if is_ows(b) {
+                    d.state = .ExtAfterValBws
+                } else {
+                    d.state = .ErrMalformed
+                    return .ErrMalformed
+                }
+            },
+            .ExtValQuoted => {
+                if !bump_size_line(mut d) {
+                    return .ErrTooLarge
+                }
+                let b: u8 = raw[i]
+                i += 1u64
+                if b == '"' {
+                    d.state = .ExtAfterVal
+                } else if b == '\\' {
+                    d.state = .ExtValQuotedEsc
+                } else if is_qdtext(b) {
+                } else {
+                    d.state = .ErrMalformed
+                    return .ErrMalformed
+                }
+            },
+            .ExtValQuotedEsc => {
+                if !bump_size_line(mut d) {
+                    return .ErrTooLarge
+                }
+                let b: u8 = raw[i]
+                i += 1u64
+                if is_quoted_pair_byte(b) {
+                    d.state = .ExtValQuoted
+                } else {
+                    d.state = .ErrMalformed
+                    return .ErrMalformed
+                }
+            },
+            .ExtAfterVal => {
+                if !bump_size_line(mut d) {
+                    return .ErrTooLarge
+                }
+                let b: u8 = raw[i]
+                i += 1u64
+                if b == ';' {
+                    d.state = .ExtAfterSemi
+                } else if b == 13u8 {
+                    d.state = .SizeLf
+                } else if is_ows(b) {
+                    d.state = .ExtAfterValBws
+                } else {
+                    d.state = .ErrMalformed
+                    return .ErrMalformed
+                }
+            },
+            .ExtAfterValBws => {
+                if !bump_size_line(mut d) {
+                    return .ErrTooLarge
+                }
+                let b: u8 = raw[i]
+                i += 1u64
+                if is_ows(b) {
+                } else if b == ';' {
+                    d.state = .ExtAfterSemi
+                } else {
+                    d.state = .ErrMalformed
+                    return .ErrMalformed
+                }
+            },
+            .SizeLf => {
+                let b: u8 = raw[i]
+                i += 1u64
+                if b != 10u8 {
+                    d.state = .ErrMalformed
+                    return .ErrMalformed
+                }
+                d.line_bytes = 0u32
+                if d.cur_size == 0u64 {
+                    d.state = .TrailerStart
+                } else {
+                    d.remaining = d.cur_size
+                    d.state = .Data
+                }
+            },
+            .DataCr => {
+                let b: u8 = raw[i]
+                i += 1u64
+                if b != 13u8 {
+                    d.state = .ErrMalformed
+                    return .ErrMalformed
+                }
+                d.state = .DataLf
+            },
+            .DataLf => {
+                let b: u8 = raw[i]
+                i += 1u64
+                if b != 10u8 {
+                    d.state = .ErrMalformed
+                    return .ErrMalformed
+                }
+                d.cur_size = 0u64
+                d.saw_digit = false
+                d.line_bytes = 0u32
+                d.state = .Size
+            },
+            .TrailerStart => {
+                let b: u8 = raw[i]
+                i += 1u64
+                if b == 13u8 {
+                    d.state = .TrailerEndLf
+                } else if is_tchar(b) {
+                    if d.trailer_lines >= MAX_TRAILER_LINES {
+                        d.state = .ErrTooLarge
+                        return .ErrTooLarge
+                    }
+                    d.trailer_lines += 1u32
+                    d.line_bytes = 0u32
+                    if !bump_trailer_byte(mut d, true) {
+                        return .ErrTooLarge
+                    }
+                    d.state = .TrailerName
+                } else {
+                    d.state = .ErrMalformed
+                    return .ErrMalformed
+                }
+            },
+            .TrailerEndLf => {
+                let b: u8 = raw[i]
+                i += 1u64
+                if b != 10u8 {
+                    d.state = .ErrMalformed
+                    return .ErrMalformed
+                }
+                d.state = .Done
+                return .Done(i)
+            },
+            .TrailerName => {
+                let b: u8 = raw[i]
+                i += 1u64
+                if !bump_trailer_byte(mut d, true) {
+                    return .ErrTooLarge
+                }
+                if b == ':' {
+                    d.state = .TrailerVal
+                } else if is_tchar(b) {
+                } else {
+                    d.state = .ErrMalformed
+                    return .ErrMalformed
+                }
+            },
+            .TrailerVal => {
+                let b: u8 = raw[i]
+                i += 1u64
+                if b == 13u8 {
+                    if !bump_trailer_byte(mut d, false) {
+                        return .ErrTooLarge
+                    }
+                    d.state = .TrailerValLf
+                } else if is_field_value_byte(b) {
+                    if !bump_trailer_byte(mut d, true) {
+                        return .ErrTooLarge
+                    }
+                } else {
+                    d.state = .ErrMalformed
+                    return .ErrMalformed
+                }
+            },
+            .TrailerValLf => {
+                let b: u8 = raw[i]
+                i += 1u64
+                if b != 10u8 {
+                    d.state = .ErrMalformed
+                    return .ErrMalformed
+                }
+                if !bump_trailer_byte(mut d, false) {
+                    return .ErrTooLarge
+                }
+                d.line_bytes = 0u32
+                d.state = .TrailerStart
+            },
+            .Done => return .Done(i),
+            .ErrMalformed => return .ErrMalformed,
+            .ErrTooLarge => return .ErrTooLarge,
+        }
+    }
+
+    .NeedMore
+}
+
+/// Returns `true` when the message framing headers are safe against HTTP/1.1 CL/TE request
+/// smuggling per RFC 9112 Section 6.3, without allocating heap memory.
+///
+/// Rejects (`false`) any message that carries both `Content-Length` and `Transfer-Encoding`,
+/// as well as any `Transfer-Encoding` value that is empty, contains unknown or malformed
+/// transfer codings, duplicates `chunked`, or does not list `chunked` as the final coding.
+pub fn check_no_smuggling(has_cl: bool, has_te: bool, te_value: [u8]) -> bool {
+    if has_cl && has_te {
+        return false
+    }
+    if !has_te {
+        return true
+    }
+    is_valid_transfer_encoding(te_value, true)
+}
+
+priv fn push_hex_u64(mut out: std.bytes.Bytes, value: u64) {
+    if value == 0u64 {
+        out.push_byte('0')
+        return
+    }
+    let buf: [u8; 16] = [0u8; 16]
+    let len: u64 = 0u64
+    let v: u64 = value
+    while v > 0u64 {
+        buf[len] = hex_nibble_lower((v & 15u64).to_u8())
+        v = v >> 4u64
+        len += 1u64
+    }
+    while len > 0u64 {
+        len -= 1u64
+        out.push_byte(buf[len])
+    }
+}
+
+/// Encodes `body` using RFC 9112 `Transfer-Encoding: chunked` with slices of up to `chunk_size`
+/// bytes and a terminating `0\r\n\r\n` marker.
+///
+/// When `chunk_size == 0`, a non-empty `body` is emitted as a single chunk. An empty `body`
+/// emits `0\r\n\r\n`.
+pub fn encode_chunked(body: [u8], chunk_size: u64) -> Vec<u8> {
+    let n: u64 = body.len()
+    if n == 0u64 {
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(5u64)
+        out.push_str("0\r\n\r\n")
+        return std.bytes.Bytes.into_vec(move out)
+    }
+    let step: u64 = if chunk_size == 0u64 || chunk_size > n { n } else { chunk_size }
+    let chunks: u64 = (n - 1u64) / step + 1u64
+    let overhead: u64 = if chunks > (0xFFFF_FFFF_FFFF_FFFFu64 - 5u64) / 12u64 {
+        0u64
+    } else {
+        chunks * 12u64 + 5u64
+    }
+    let cap: u64 = if overhead > 0u64 && n <= 0xFFFF_FFFF_FFFF_FFFFu64 - overhead {
+        n + overhead
+    } else {
+        n
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
+    let off: u64 = 0u64
+    while off < n {
+        let rem: u64 = n - off
+        let take: u64 = if rem < step { rem } else { step }
+        push_hex_u64(mut out, take)
+        out.push_str("\r\n")
+        out.push_bytes(body[off..(off + take)])
+        out.push_str("\r\n")
+        off += take
+    }
+    out.push_str("0\r\n\r\n")
+    std.bytes.Bytes.into_vec(move out)
+}

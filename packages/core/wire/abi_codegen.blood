@@ -1,0 +1,1147 @@
+namespace wire
+
+// Deterministic Blood and Java 8 ABI code generators driven by `AbiSchema`.
+//
+// Wave 1 generates text purely in memory (`caps: []`, Tier 0). Wave 2 wires
+// `marrow` CLI / build regeneration to overwrite `packages/core/wire/lib.blood`,
+// `packages/core/manifest` hook lookups, and `host/**/HostAbi.java` from the
+// single canonical schema so Blood and Java cannot drift.
+//
+// All `priv` items are prefixed `as_cg_` / `AS_CG_`.
+
+// ---------------------------------------------------------------------------
+// Hex and text formatting helpers
+// ---------------------------------------------------------------------------
+
+priv fn as_cg_finish_utf8(b: std.bytes.Bytes) -> str {
+    as_finish_utf8(b)
+}
+
+priv fn as_cg_push_hex_upper(mut out: std.bytes.Bytes, val: u64, min_width: u64) {
+    out.push_str("0x")
+    out.push_hex(val, min_width, std.enc.Case.Upper)
+}
+
+/// Formats `hash` as a fixed 16-digit uppercase hex literal with `0x` prefix
+/// (for example `"0x0123456789ABCDEF"`), shared verbatim between Blood and Java.
+pub fn format_abi_hash_hex(hash: u64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    as_cg_push_hex_upper(mut out, hash, 16u64)
+    as_cg_finish_utf8(out)
+}
+
+priv fn as_cg_push_blood_doc(mut out: std.bytes.Bytes, doc: str) {
+    out.push_str("/// ")
+    let raw: [u8] = doc
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b: u8 = raw[i]
+        if b == '\n' || b == '\r' {
+            out.push_byte(' ')
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.push_byte('\n')
+}
+
+priv fn as_cg_push_java_doc(mut out: std.bytes.Bytes, doc: str) {
+    out.push_str("    /** ")
+    let raw: [u8] = doc
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b: u8 = raw[i]
+        if b == '\n' || b == '\r' {
+            out.push_byte(' ')
+        } else if b == '*' && i + 1u64 < raw.len() && raw[i + 1u64] == '/' {
+            out.push_str("* /")
+            i += 2u64
+            continue
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.push_str(" */\n")
+}
+
+priv fn as_cg_push_quoted(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    let raw: [u8] = s
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b: u8 = raw[i]
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.push_byte('"')
+}
+
+priv fn as_cg_hook_valid_mask(schema: AbiSchema) -> u64 {
+    let mask: u64 = 0u64
+    let i: u64 = 0u64
+    while i < schema.hooks.len() {
+        if schema.hooks[i].bit < 64u8 {
+            mask = mask | (1u64 << schema.hooks[i].bit.to_u64())
+        }
+        i += 1u64
+    }
+    mask
+}
+
+priv fn as_cg_flags_valid_mask(flags: [AbiFlagSpec]) -> u64 {
+    let mask: u64 = 0u64
+    let i: u64 = 0u64
+    while i < flags.len() {
+        if flags[i].bit < 64u8 {
+            mask = mask | (1u64 << flags[i].bit.to_u64())
+        }
+        i += 1u64
+    }
+    mask
+}
+
+priv fn as_cg_blood_const_u64_dec(mut out: std.bytes.Bytes, doc: str, name: str, val: u64) {
+    as_cg_push_blood_doc(mut out, doc)
+    out.push_str("pub const ")
+    out.push_str(name)
+    out.push_str(": u64 = ")
+    out.push_u64(val)
+    out.push_str("u64\n")
+}
+
+priv fn as_cg_blood_const_u64_hex(mut out: std.bytes.Bytes, doc: str, name: str, val: u64, width: u64) {
+    as_cg_push_blood_doc(mut out, doc)
+    out.push_str("pub const ")
+    out.push_str(name)
+    out.push_str(": u64 = ")
+    as_cg_push_hex_upper(mut out, val, width)
+    out.push_str("u64\n")
+}
+
+priv fn as_cg_blood_const_u32_dec(mut out: std.bytes.Bytes, doc: str, name: str, val: u32) {
+    as_cg_push_blood_doc(mut out, doc)
+    out.push_str("pub const ")
+    out.push_str(name)
+    out.push_str(": u32 = ")
+    out.push_u64(val.to_u64())
+    out.push_str("u32\n")
+}
+
+priv fn as_cg_blood_const_u32_hex(mut out: std.bytes.Bytes, doc: str, name: str, val: u32, width: u64) {
+    as_cg_push_blood_doc(mut out, doc)
+    out.push_str("pub const ")
+    out.push_str(name)
+    out.push_str(": u32 = ")
+    as_cg_push_hex_upper(mut out, val.to_u64(), width)
+    out.push_str("u32\n")
+}
+
+priv fn as_cg_blood_const_u16_dec(mut out: std.bytes.Bytes, doc: str, name: str, val: u16) {
+    as_cg_push_blood_doc(mut out, doc)
+    out.push_str("pub const ")
+    out.push_str(name)
+    out.push_str(": u16 = ")
+    out.push_u64(val.to_u64())
+    out.push_str("u16\n")
+}
+
+priv fn as_cg_java_long_dec(mut out: std.bytes.Bytes, doc: str, name: str, val: u64) {
+    as_cg_push_java_doc(mut out, doc)
+    out.push_str("    public static final long ")
+    out.push_str(name)
+    out.push_str(" = ")
+    out.push_u64(val)
+    out.push_str("L;\n")
+}
+
+priv fn as_cg_java_long_hex(mut out: std.bytes.Bytes, doc: str, name: str, val: u64, width: u64) {
+    as_cg_push_java_doc(mut out, doc)
+    out.push_str("    public static final long ")
+    out.push_str(name)
+    out.push_str(" = ")
+    as_cg_push_hex_upper(mut out, val, width)
+    out.push_str("L;\n")
+}
+
+priv fn as_cg_java_int_dec(mut out: std.bytes.Bytes, doc: str, name: str, val: u64) {
+    as_cg_push_java_doc(mut out, doc)
+    out.push_str("    public static final int ")
+    out.push_str(name)
+    out.push_str(" = ")
+    out.push_u64(val)
+    out.push_str(";\n")
+}
+
+priv fn as_cg_java_int_hex(mut out: std.bytes.Bytes, doc: str, name: str, val: u64, width: u64) {
+    as_cg_push_java_doc(mut out, doc)
+    out.push_str("    public static final int ")
+    out.push_str(name)
+    out.push_str(" = ")
+    as_cg_push_hex_upper(mut out, val, width)
+    out.push_str(";\n")
+}
+
+priv fn as_cg_push_blood_cap_expr(mut out: std.bytes.Bytes, mask: u64) {
+    if mask == 0u64 {
+        out.push_str("CAP_NONE")
+        return
+    }
+    let first: bool = true
+    let bits: [u64; 13] = [
+        ABI_CAP_RENDER, ABI_CAP_WORLD_READ, ABI_CAP_WORLD_WRITE, ABI_CAP_INPUT,
+        ABI_CAP_HUD, ABI_CAP_ASSETS, ABI_CAP_NET, ABI_CAP_GEN,
+        ABI_CAP_MACHINE, ABI_CAP_HOST, ABI_CAP_FS, ABI_CAP_NET_RAW, ABI_CAP_PROCESS
+    ]
+    let names: [str; 13] = [
+        "CAP_RENDER", "CAP_WORLD_READ", "CAP_WORLD_WRITE", "CAP_INPUT",
+        "CAP_HUD", "CAP_ASSETS", "CAP_NET", "CAP_GEN",
+        "CAP_MACHINE", "CAP_HOST", "CAP_FS", "CAP_NET_RAW", "CAP_PROCESS"
+    ]
+    let rem: u64 = mask
+    let i: u64 = 0u64
+    while i < 13u64 {
+        if (rem & bits[i]) != 0u64 {
+            if !first {
+                out.push_str(" | ")
+            }
+            out.push_str(names[i])
+            rem = rem & (~bits[i])
+            first = false
+        }
+        i += 1u64
+    }
+    if rem != 0u64 {
+        if !first {
+            out.push_str(" | ")
+        }
+        as_cg_push_hex_upper(mut out, rem, 16u64)
+        out.push_str("u64")
+    }
+}
+
+priv fn as_cg_push_java_cap_expr(mut out: std.bytes.Bytes, mask: u64) {
+    if mask == 0u64 {
+        out.push_str("CAP_NONE")
+        return
+    }
+    let first: bool = true
+    let bits: [u64; 13] = [
+        ABI_CAP_RENDER, ABI_CAP_WORLD_READ, ABI_CAP_WORLD_WRITE, ABI_CAP_INPUT,
+        ABI_CAP_HUD, ABI_CAP_ASSETS, ABI_CAP_NET, ABI_CAP_GEN,
+        ABI_CAP_MACHINE, ABI_CAP_HOST, ABI_CAP_FS, ABI_CAP_NET_RAW, ABI_CAP_PROCESS
+    ]
+    let names: [str; 13] = [
+        "CAP_RENDER", "CAP_WORLD_READ", "CAP_WORLD_WRITE", "CAP_INPUT",
+        "CAP_HUD", "CAP_ASSETS", "CAP_NET", "CAP_GEN",
+        "CAP_MACHINE", "CAP_HOST", "CAP_FS", "CAP_NET_RAW", "CAP_PROCESS"
+    ]
+    let rem: u64 = mask
+    let i: u64 = 0u64
+    while i < 13u64 {
+        if (rem & bits[i]) != 0u64 {
+            if !first {
+                out.push_str(" | ")
+            }
+            out.push_str(names[i])
+            rem = rem & (~bits[i])
+            first = false
+        }
+        i += 1u64
+    }
+    if rem != 0u64 {
+        if !first {
+            out.push_str(" | ")
+        }
+        as_cg_push_hex_upper(mut out, rem, 16u64)
+        out.push_byte('L')
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Blood ABI emitter
+// ---------------------------------------------------------------------------
+
+/// Emits a deterministic, valid Blood 0.0.12 and 0.0.13 source module containing all
+/// ABI constants, `///` docs, `ABI_SCHEMA_HASH`, `hook_required_caps`, `hook_name`,
+/// `hook_fn_name`, `hook_const_name`, `hook_domain_code`, `cmd_required_cap`, and
+/// `cmd_min_payload_bytes` for `schema`.
+pub fn emit_blood_abi(schema: AbiSchema) -> str {
+    let hash: u64 = compute_abi_schema_hash(schema)
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+
+    out.push_str("// Generated by wire.emit_blood_abi from packages/core/wire/abi_schema.blood.\n")
+    out.push_str("// Do not edit by hand.\n\n")
+    out.push_str("namespace wire\n\n")
+
+    as_cg_blood_const_u64_hex(mut out, "Deterministic XXH64 fingerprint of the Marrow ABI layout (must match Java HostAbi.ABI_SCHEMA_HASH).", "ABI_SCHEMA_HASH", hash, 16u64)
+    as_cg_blood_const_u16_dec(mut out, "Declarative ABI schema version.", "ABI_SCHEMA_VERSION", schema.abi_version)
+    out.push_str("/// Wire ABI version returned by marrow_abi_version and BMOD_OP_ABI_VER.\n")
+    out.push_str("pub const ABI_VERSION: i32 = 1i32\n")
+    as_cg_blood_const_u32_hex(mut out, "HostFrame magic word (MRW1, little-endian at offset 0x000).", "FRAME_MAGIC", FRAME_MAGIC, 8u64)
+    as_cg_blood_const_u32_hex(mut out, "Worker ChunkBuf magic word (MCHK, little-endian at offset 0x000).", "CHUNK_BUF_MAGIC", CHUNK_BUF_MAGIC, 8u64)
+    as_cg_blood_const_u64_dec(mut out, "Total byte size of a 128-byte-aligned HostFrame.", "HOST_FRAME_BYTES", schema.frame_bytes.to_u64())
+    as_cg_blood_const_u64_dec(mut out, "Total byte size of a per-worker ChunkBuf (256 KiB).", "CHUNK_BUF_BYTES", CHUNK_BUF_BYTES)
+    as_cg_blood_const_u64_dec(mut out, "Total byte size of an EventRing (64 KiB).", "EVENT_RING_BYTES", EVENT_RING_BYTES)
+    as_cg_blood_const_u64_dec(mut out, "Total byte size of a CmdRing (64 KiB).", "CMD_RING_BYTES", CMD_RING_BYTES)
+    as_cg_blood_const_u64_dec(mut out, "Total byte size of a PacketArena (256 KiB).", "PACKET_ARENA_BYTES", PACKET_ARENA_BYTES)
+    as_cg_blood_const_u64_hex(mut out, "Byte offset of the embedded std140 BloodUbo inside HostFrame.", "UBO_OFFSET", UBO_OFFSET, 3u64)
+    as_cg_blood_const_u64_dec(mut out, "Total byte size of BloodUbo.", "UBO_BYTES", UBO_BYTES)
+    as_cg_blood_const_u32_dec(mut out, "Minecraft 1.7.10 version identifier.", "MC_1_7_10", MC_1_7_10)
+    as_cg_blood_const_u32_dec(mut out, "Minecraft 1.21.1 version identifier.", "MC_1_21_1", MC_1_21_1)
+    as_cg_blood_const_u32_dec(mut out, "Minecraft 26.1.2 version identifier.", "MC_26_1_2", MC_26_1_2)
+    as_cg_blood_const_u32_dec(mut out, "Number of key bits in HostFrame.key_bitmap.", "KEY_COUNT", KEY_COUNT)
+    as_cg_blood_const_u64_dec(mut out, "Maximum UTF-8 byte length of the HostFrame scratch status buffer.", "STATUS_MAX_BYTES", STATUS_MAX_BYTES)
+    as_cg_blood_const_u64_dec(mut out, "Byte size of HostFrame.key_bitmap.", "HF_KEY_BITMAP_BYTES", HF_KEY_BITMAP_BYTES)
+    as_cg_blood_const_u64_dec(mut out, "Byte size of HF_OUT_MOVE_BLOCK.", "HF_OUT_MOVE_BLOCK_BYTES", HF_OUT_MOVE_BLOCK_BYTES)
+    as_cg_blood_const_u64_dec(mut out, "Byte size of HF_HELD_STACK.", "HF_HELD_STACK_BYTES", HF_HELD_STACK_BYTES)
+    as_cg_blood_const_u64_dec(mut out, "Total byte size of HF_COMBAT_LOOT_MAILBOX.", "HF_COMBAT_LOOT_MAILBOX_BYTES", HF_COMBAT_LOOT_MAILBOX_BYTES)
+    as_cg_blood_const_u64_dec(mut out, "Header byte size of HF_COMBAT_LOOT_MAILBOX.", "HF_COMBAT_LOOT_HEADER_BYTES", HF_COMBAT_LOOT_HEADER_BYTES)
+    as_cg_blood_const_u64_dec(mut out, "Maximum inline StackHandle entries in HF_COMBAT_LOOT_DROPS.", "HF_COMBAT_LOOT_MAX_DROPS", HF_COMBAT_LOOT_MAX_DROPS)
+    as_cg_blood_const_u64_dec(mut out, "Byte stride of one inline StackHandle entry in HF_COMBAT_LOOT_DROPS.", "HF_COMBAT_LOOT_DROP_STRIDE", HF_COMBAT_LOOT_DROP_STRIDE)
+    as_cg_blood_const_u64_dec(mut out, "Legacy v1 ring producer write cursor offset.", "RING_WRITE_OFF", RING_WRITE_OFF)
+    as_cg_blood_const_u64_dec(mut out, "Legacy v1 ring consumer read cursor offset.", "RING_READ_OFF", RING_READ_OFF)
+    as_cg_blood_const_u64_dec(mut out, "Legacy v1 ring data region offset.", "RING_DATA_OFF", RING_DATA_OFF)
+    as_cg_blood_const_u64_dec(mut out, "Byte size of one serialized EventRecord.", "EVENT_RECORD_BYTES", EVENT_RECORD_BYTES)
+    as_cg_blood_const_u64_dec(mut out, "Maximum queued records in a legacy v1 EventRing.", "EVENT_RING_CAP", EVENT_RING_CAP)
+    as_cg_blood_const_u64_dec(mut out, "Byte size of one serialized CmdHeader.", "CMD_HEADER_BYTES", CMD_HEADER_BYTES)
+    as_cg_blood_const_u64_dec(mut out, "Byte capacity of a legacy v1 CmdRing stream region.", "CMD_RING_DATA_BYTES", CMD_RING_DATA_BYTES)
+    as_cg_blood_const_u64_dec(mut out, "Maximum payload length accepted by cmd_push.", "CMD_MAX_PAYLOAD_BYTES", CMD_MAX_PAYLOAD_BYTES)
+    as_cg_blood_const_u64_dec(mut out, "Byte size of one PacketArena half-ring.", "PACKET_HALF_BYTES", PACKET_HALF_BYTES)
+    as_cg_blood_const_u64_dec(mut out, "Byte offset of the client-to-server half-ring.", "PACKET_C2S_OFF", PACKET_C2S_OFF)
+    as_cg_blood_const_u64_dec(mut out, "Byte offset of the server-to-client half-ring.", "PACKET_S2C_OFF", PACKET_S2C_OFF)
+    as_cg_blood_const_u64_dec(mut out, "Byte size of one framed packet header.", "PACKET_HEADER_BYTES", PACKET_HEADER_BYTES)
+    as_cg_blood_const_u64_dec(mut out, "Byte capacity of a PacketArena half-ring stream region.", "PACKET_RING_DATA_BYTES", PACKET_RING_DATA_BYTES)
+    as_cg_blood_const_u64_dec(mut out, "Maximum payload length accepted by packet_push.", "PACKET_MAX_PAYLOAD_BYTES", PACKET_MAX_PAYLOAD_BYTES)
+    as_cg_blood_const_u32_hex(mut out, "Packet wrap-pad sentinel length.", "PACKET_WRAP_LEN", PACKET_WRAP_LEN, 8u64)
+    as_cg_blood_const_u32_dec(mut out, "Wall-clock mode for HF_CLOCK_MODE.", "CLOCK_MODE_WALL", CLOCK_MODE_WALL)
+    as_cg_blood_const_u32_dec(mut out, "Deterministic stepped mode for HF_CLOCK_MODE.", "CLOCK_MODE_STEP", CLOCK_MODE_STEP)
+    as_cg_blood_const_u16_dec(mut out, "Default uItemSheet baked icon cell capacity.", "BAKE_ICON_CAP", BAKE_ICON_CAP)
+    as_cg_blood_const_u64_dec(mut out, "Byte size of one CMD_SOUND payload.", "CMD_SOUND_BYTES", CMD_SOUND_BYTES)
+    as_cg_blood_const_u16_dec(mut out, "Sound flag: start or keep a looping voice.", "SOUND_LOOP", SOUND_LOOP)
+    as_cg_blood_const_u16_dec(mut out, "Sound flag: modulate an active looping voice.", "SOUND_UPDATE", SOUND_UPDATE)
+    as_cg_blood_const_u16_dec(mut out, "Sound flag: stop an active voice.", "SOUND_STOP", SOUND_STOP)
+    as_cg_blood_const_u16_dec(mut out, "Sound flag: play as a non-positional 2D UI sound.", "SOUND_UI_2D", SOUND_UI_2D)
+    as_cg_blood_const_u32_dec(mut out, "std140 binding slot for BonePaletteUbo.", "BONE_PALETTE_UBO_BINDING", BONE_PALETTE_UBO_BINDING)
+    as_cg_blood_const_u32_dec(mut out, "std140 binding slot for BloodUbo.", "BLOOD_UBO_BINDING", BLOOD_UBO_BINDING)
+    as_cg_blood_const_u64_dec(mut out, "Per-frame scissor clip table capacity.", "UI_MAX_CLIPS", UI_MAX_CLIPS)
+    as_cg_blood_const_u64_dec(mut out, "Byte stride of one UiInstance record.", "UI_INSTANCE_BYTES", UI_INSTANCE_BYTES)
+    as_cg_blood_const_u64_dec(mut out, "Byte stride of one MeshVertex record.", "MESH_VERTEX_BYTES", MESH_VERTEX_BYTES)
+    as_cg_blood_const_u64_dec(mut out, "Byte stride of one MeshInstance record.", "MESH_INSTANCE_BYTES", MESH_INSTANCE_BYTES)
+    as_cg_blood_const_u64_dec(mut out, "Total byte size of BonePaletteUbo.", "BONE_PALETTE_BYTES", BONE_PALETTE_BYTES)
+    as_cg_blood_const_u64_dec(mut out, "Byte stride of one BeamSegment record.", "BEAM_SEGMENT_BYTES", BEAM_SEGMENT_BYTES)
+    as_cg_blood_const_u64_dec(mut out, "Byte stride of one MaterialHint entry.", "MATERIAL_HINT_BYTES", MATERIAL_HINT_BYTES)
+
+    // DualRingHeader offsets
+    out.push_str("\n// DualRingHeader offsets (v2 split-domain 64-byte cache-line isolation)\n")
+    as_cg_blood_const_u64_dec(mut out, "Cache-line isolation stride separating head and tail cursors.", "RING_CACHE_LINE_BYTES", RING_CACHE_LINE_BYTES)
+    as_cg_blood_const_u64_dec(mut out, "Producer head cursor offset (cache line 0).", "RING_OFF_HEAD", RING_OFF_HEAD)
+    as_cg_blood_const_u64_dec(mut out, "Consumer tail cursor offset (cache line 1).", "RING_OFF_TAIL", RING_OFF_TAIL)
+    as_cg_blood_const_u64_dec(mut out, "Ring capacity offset (cache line 2).", "RING_OFF_CAP", RING_OFF_CAP)
+    as_cg_blood_const_u64_dec(mut out, "Overflow dropped-record counter offset (cache line 2).", "RING_OFF_DROPPED", RING_OFF_DROPPED)
+    as_cg_blood_const_u64_dec(mut out, "Total byte size of DualRingHeader.", "RING_HEADER_BYTES", RING_HEADER_BYTES)
+
+    // Capability bits
+    out.push_str("\n// Engine and host capability bitmasks\n")
+    as_cg_blood_const_u64_dec(mut out, "No capability bits required.", "CAP_NONE", ABI_CAP_NONE)
+    let cap_bits: [u8; 13] = [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 16u8, 17u8, 18u8]
+    let cap_names: [str; 13] = [
+        "CAP_RENDER", "CAP_WORLD_READ", "CAP_WORLD_WRITE", "CAP_INPUT",
+        "CAP_HUD", "CAP_ASSETS", "CAP_NET", "CAP_GEN",
+        "CAP_MACHINE", "CAP_HOST", "CAP_FS", "CAP_NET_RAW", "CAP_PROCESS"
+    ]
+    let i: u64 = 0u64
+    while i < 13u64 {
+        out.push_str("/// Capability bit ")
+        out.push_u64(cap_bits[i].to_u64())
+        out.push_str(" (")
+        out.push_str(cap_names[i])
+        out.push_str(").\npub const ")
+        out.push_str(cap_names[i])
+        out.push_str(": u64 = 1u64 << ")
+        out.push_u64(cap_bits[i].to_u64())
+        out.push_str("u64\n")
+        i += 1u64
+    }
+    as_cg_blood_const_u64_hex(mut out, "Bitmask covering engine capabilities (0..9).", "CAP_ENGINE_MASK", ABI_CAP_ENGINE_MASK, 16u64)
+    as_cg_blood_const_u64_hex(mut out, "Bitmask covering privileged host capabilities (16..18).", "CAP_HOST_MASK", ABI_CAP_HOST_MASK, 16u64)
+    as_cg_blood_const_u64_hex(mut out, "Bitmask covering all assigned capabilities.", "CAP_VALID_MASK", ABI_CAP_VALID_MASK, 16u64)
+
+    // Host capability mask bits
+    out.push_str("\n// HostCapabilityMask bits (HF_HOST_CAPS_MASK)\n")
+    i = 0u64
+    while i < schema.host_caps.len() {
+        as_cg_push_blood_doc(mut out, schema.host_caps[i].doc)
+        out.push_str("pub const ")
+        out.push_str(schema.host_caps[i].name)
+        out.push_str(": u64 = 1u64 << ")
+        out.push_u64(schema.host_caps[i].bit.to_u64())
+        out.push_str("u64\n")
+        i += 1u64
+    }
+    as_cg_blood_const_u64_hex(mut out, "Bitmask covering all assigned HCAP_* bits.", "HCAP_VALID_MASK", as_cg_flags_valid_mask(schema.host_caps.view_of()), 16u64)
+
+    // Domain tags
+    out.push_str("\n// AbiDomain numeric tags\n")
+    as_cg_blood_const_u32_dec(mut out, "Shared domain discriminant.", "DOMAIN_SHARED", 0u32)
+    as_cg_blood_const_u32_dec(mut out, "Client/render domain discriminant.", "DOMAIN_CLIENT", 1u32)
+    as_cg_blood_const_u32_dec(mut out, "Server domain discriminant.", "DOMAIN_SERVER", 2u32)
+
+    // HostFrame offsets
+    out.push_str("\n// HostFrame canonical field offsets\n")
+    i = 0u64
+    while i < schema.fields.len() {
+        out.push_str("/// [")
+        out.push_str(abi_domain_name(schema.fields[i].domain))
+        out.push_str(", ")
+        out.push_str(abi_type_label(schema.fields[i].ty))
+        out.push_str(", ")
+        out.push_u64(schema.fields[i].size.to_u64())
+        out.push_str(" B, v")
+        out.push_u64(schema.fields[i].since_abi.to_u64())
+        out.push_str("] ")
+        out.push_str(schema.fields[i].doc)
+        out.push_str("\npub const ")
+        out.push_str(schema.fields[i].name)
+        out.push_str(": u64 = ")
+        as_cg_push_hex_upper(mut out, schema.fields[i].offset.to_u64(), 3u64)
+        out.push_str("u64\n")
+        i += 1u64
+    }
+
+    out.push_str("\n// HostFrame explicit union and aggregate aliases\n")
+    i = 0u64
+    while i < schema.field_aliases.len() {
+        out.push_str("/// Alias of ")
+        out.push_str(schema.field_aliases[i].target)
+        out.push_str(" [")
+        out.push_str(abi_domain_name(schema.field_aliases[i].domain))
+        out.push_str(", ")
+        out.push_u64(schema.field_aliases[i].size.to_u64())
+        out.push_str(" B, v")
+        out.push_u64(schema.field_aliases[i].since_abi.to_u64())
+        out.push_str("]: ")
+        out.push_str(schema.field_aliases[i].doc)
+        out.push_str("\npub const ")
+        out.push_str(schema.field_aliases[i].name)
+        out.push_str(": u64 = ")
+        as_cg_push_hex_upper(mut out, schema.field_aliases[i].offset.to_u64(), 3u64)
+        out.push_str("u64\n")
+        i += 1u64
+    }
+
+    // Host flags and out flags
+    out.push_str("\n// Host flags (HF_HOST_FLAGS)\n")
+    i = 0u64
+    while i < schema.host_flags.len() {
+        as_cg_push_blood_doc(mut out, schema.host_flags[i].doc)
+        out.push_str("pub const ")
+        out.push_str(schema.host_flags[i].name)
+        out.push_str(": u32 = 1u32 << ")
+        out.push_u64(schema.host_flags[i].bit.to_u64())
+        out.push_str("u32\n")
+        i += 1u64
+    }
+
+    out.push_str("\n// Output flags (HF_OUT_FLAGS)\n")
+    i = 0u64
+    while i < schema.out_flags.len() {
+        as_cg_push_blood_doc(mut out, schema.out_flags[i].doc)
+        out.push_str("pub const ")
+        out.push_str(schema.out_flags[i].name)
+        out.push_str(": u32 = 1u32 << ")
+        out.push_u64(schema.out_flags[i].bit.to_u64())
+        out.push_str("u32\n")
+        i += 1u64
+    }
+
+    // Hooks
+    let hook_valid: u64 = as_cg_hook_valid_mask(schema)
+    out.push_str("\n// Hook mask bits (HF_ACTIVE_HOOKS_MASK)\n")
+    as_cg_blood_const_u64_dec(mut out, "Number of active canonical HOOK_* bits.", "HOOK_ACTIVE_COUNT", schema.hooks.len())
+    as_cg_blood_const_u64_dec(mut out, "Total number of hook dispatch slots in SECT_HOOK_TABLES.", "HOOK_SLOT_COUNT", HOOK_SLOT_COUNT)
+    as_cg_blood_const_u64_hex(mut out, "Bitmask covering all assigned hook bits.", "HOOK_VALID_MASK", hook_valid, 16u64)
+    as_cg_blood_const_u64_hex(mut out, "Bitmask of hooks dispatched on the Shared domain.", "HOOK_DOMAIN_SHARED_MASK", schema_hook_domain_mask(schema, .Shared), 16u64)
+    as_cg_blood_const_u64_hex(mut out, "Bitmask of hooks dispatched on the Client domain.", "HOOK_DOMAIN_CLIENT_MASK", schema_hook_domain_mask(schema, .Client), 16u64)
+    as_cg_blood_const_u64_hex(mut out, "Bitmask of hooks dispatched on the Server domain.", "HOOK_DOMAIN_SERVER_MASK", schema_hook_domain_mask(schema, .Server), 16u64)
+    i = 0u64
+    while i < schema.hooks.len() {
+        out.push_str("/// [")
+        out.push_str(abi_domain_name(schema.hooks[i].domain))
+        out.push_str(", bit ")
+        out.push_u64(schema.hooks[i].bit.to_u64())
+        out.push_str("] ")
+        out.push_str(schema.hooks[i].doc)
+        out.push_str("\npub const ")
+        out.push_str(schema.hooks[i].name)
+        out.push_str(": u64 = 1u64 << ")
+        out.push_u64(schema.hooks[i].bit.to_u64())
+        out.push_str("u64\n")
+        if schema.hooks[i].legacy_alias.len() > 0u64 {
+            out.push_str("/// Legacy transition alias for ")
+            out.push_str(schema.hooks[i].name)
+            out.push_str(".\npub const ")
+            out.push_str(schema.hooks[i].legacy_alias)
+            out.push_str(": u64 = ")
+            out.push_str(schema.hooks[i].name)
+            out.push_byte('\n')
+        }
+        i += 1u64
+    }
+
+    // Events
+    out.push_str("\n// EventRecord.kind discriminants\n")
+    i = 0u64
+    while i < schema.events.len() {
+        out.push_str("/// [")
+        out.push_str(abi_domain_name(schema.events[i].domain))
+        out.push_str(", ")
+        out.push_u64(schema.events[i].payload_bytes.to_u64())
+        out.push_str(" B] ")
+        out.push_str(schema.events[i].doc)
+        out.push_str("\npub const ")
+        out.push_str(schema.events[i].name)
+        out.push_str(": u16 = ")
+        out.push_u64(schema.events[i].opcode.to_u64())
+        out.push_str("u16\n")
+        i += 1u64
+    }
+
+    // Commands
+    out.push_str("\n// CmdHeader.opcode discriminants\n")
+    i = 0u64
+    while i < schema.cmds.len() {
+        out.push_str("/// [")
+        out.push_str(abi_domain_name(schema.cmds[i].domain))
+        out.push_str(", min ")
+        out.push_u64(schema.cmds[i].payload_bytes.to_u64())
+        out.push_str(" B] ")
+        out.push_str(schema.cmds[i].doc)
+        out.push_str("\npub const ")
+        out.push_str(schema.cmds[i].name)
+        out.push_str(": u16 = ")
+        if schema.cmds[i].opcode == 0xFFFFu16 {
+            out.push_str("0xFFFFu16\n")
+        } else {
+            out.push_u64(schema.cmds[i].opcode.to_u64())
+            out.push_str("u16\n")
+        }
+        i += 1u64
+    }
+
+    // BMOD_OP and QUERY
+    out.push_str("\n// bmod_entry hot-reload opcodes\n")
+    i = 0u64
+    while i < schema.bmod_ops.len() {
+        as_cg_blood_const_u64_dec(mut out, schema.bmod_ops[i].doc, schema.bmod_ops[i].name, schema.bmod_ops[i].value)
+        i += 1u64
+    }
+
+    out.push_str("\n// marrow_query kind constants\n")
+    i = 0u64
+    while i < schema.queries.len() {
+        as_cg_blood_const_u64_dec(mut out, schema.queries[i].doc, schema.queries[i].name, schema.queries[i].value)
+        i += 1u64
+    }
+
+    // hook_required_caps
+    out.push_str("\n/// Returns the required CAP_* bitmask for hook bit index (0 for none or unassigned).\n")
+    out.push_str("pub fn hook_required_caps(bit: u32) -> u64 {\n")
+    out.push_str("    match bit {\n")
+    i = 0u64
+    while i < schema.hooks.len() {
+        out.push_str("        ")
+        out.push_u64(schema.hooks[i].bit.to_u64())
+        out.push_str("u32 => ")
+        as_cg_push_blood_cap_expr(mut out, schema.hooks[i].required_caps)
+        out.push_str(",\n")
+        i += 1u64
+    }
+    out.push_str("        _ => CAP_NONE,\n    }\n}\n")
+
+    // hook_name
+    out.push_str("\n/// Returns the canonical PascalCase hook variant name for bit, or empty string if unassigned.\n")
+    out.push_str("pub fn hook_name(bit: u32) -> str {\n")
+    out.push_str("    match bit {\n")
+    i = 0u64
+    while i < schema.hooks.len() {
+        let vname: str = hook_variant_name(schema.hooks[i].name)
+        out.push_str("        ")
+        out.push_u64(schema.hooks[i].bit.to_u64())
+        out.push_str("u32 => ")
+        as_cg_push_quoted(mut out, vname)
+        out.push_str(",\n")
+        i += 1u64
+    }
+    out.push_str("        _ => \"\",\n    }\n}\n")
+
+    // hook_fn_name
+    out.push_str("\n/// Returns the canonical snake_case callback name for bit, or empty string if unassigned.\n")
+    out.push_str("pub fn hook_fn_name(bit: u32) -> str {\n")
+    out.push_str("    match bit {\n")
+    i = 0u64
+    while i < schema.hooks.len() {
+        out.push_str("        ")
+        out.push_u64(schema.hooks[i].bit.to_u64())
+        out.push_str("u32 => ")
+        as_cg_push_quoted(mut out, schema.hooks[i].fn_name)
+        out.push_str(",\n")
+        i += 1u64
+    }
+    out.push_str("        _ => \"\",\n    }\n}\n")
+
+    // hook_const_name
+    out.push_str("\n/// Returns the canonical HOOK_* constant identifier for bit, or empty string if unassigned.\n")
+    out.push_str("pub fn hook_const_name(bit: u32) -> str {\n")
+    out.push_str("    match bit {\n")
+    i = 0u64
+    while i < schema.hooks.len() {
+        out.push_str("        ")
+        out.push_u64(schema.hooks[i].bit.to_u64())
+        out.push_str("u32 => ")
+        as_cg_push_quoted(mut out, schema.hooks[i].name)
+        out.push_str(",\n")
+        i += 1u64
+    }
+    out.push_str("        _ => \"\",\n    }\n}\n")
+
+    // hook_domain
+    out.push_str("\n/// Returns the numeric domain code (DOMAIN_SHARED, DOMAIN_CLIENT, DOMAIN_SERVER) for hook bit.\n")
+    out.push_str("pub fn hook_domain_code(bit: u32) -> u32 {\n")
+    out.push_str("    match bit {\n")
+    i = 0u64
+    while i < schema.hooks.len() {
+        out.push_str("        ")
+        out.push_u64(schema.hooks[i].bit.to_u64())
+        out.push_str("u32 => ")
+        match schema.hooks[i].domain {
+            .Shared => out.push_str("DOMAIN_SHARED"),
+            .Client => out.push_str("DOMAIN_CLIENT"),
+            .Server => out.push_str("DOMAIN_SERVER"),
+        }
+        out.push_str(",\n")
+        i += 1u64
+    }
+    out.push_str("        _ => DOMAIN_SHARED,\n    }\n}\n")
+
+    // cmd_required_cap
+    out.push_str("\n/// Returns the required CAP_* bitmask for command opcode (0 for none or unknown).\n")
+    out.push_str("pub fn cmd_required_cap(opcode: u16) -> u64 {\n")
+    out.push_str("    match opcode {\n")
+    i = 0u64
+    while i < schema.cmds.len() {
+        out.push_str("        ")
+        if schema.cmds[i].opcode == 0xFFFFu16 {
+            out.push_str("0xFFFFu16")
+        } else {
+            out.push_u64(schema.cmds[i].opcode.to_u64())
+            out.push_str("u16")
+        }
+        out.push_str(" => ")
+        as_cg_push_blood_cap_expr(mut out, schema.cmds[i].required_cap)
+        out.push_str(",\n")
+        i += 1u64
+    }
+    out.push_str("        _ => CAP_NONE,\n    }\n}\n")
+
+    // cmd_min_payload_bytes
+    out.push_str("\n/// Returns the fixed or minimum header payload byte length for command opcode.\n")
+    out.push_str("pub fn cmd_min_payload_bytes(opcode: u16) -> u16 {\n")
+    out.push_str("    match opcode {\n")
+    i = 0u64
+    while i < schema.cmds.len() {
+        out.push_str("        ")
+        if schema.cmds[i].opcode == 0xFFFFu16 {
+            out.push_str("0xFFFFu16")
+        } else {
+            out.push_u64(schema.cmds[i].opcode.to_u64())
+            out.push_str("u16")
+        }
+        out.push_str(" => ")
+        out.push_u64(schema.cmds[i].payload_bytes.to_u64())
+        out.push_str("u16,\n")
+        i += 1u64
+    }
+    out.push_str("        _ => 0u16,\n    }\n}\n")
+
+    as_cg_finish_utf8(out)
+}
+
+// ---------------------------------------------------------------------------
+// Java 8 HostAbi emitter
+// ---------------------------------------------------------------------------
+
+/// Emits a deterministic, valid Java 8 `public final class HostAbi` matching
+/// `emit_blood_abi` bit-for-bit, including `ABI_SCHEMA_HASH` and `verifySchemaHash`.
+pub fn emit_java_host_abi(schema: AbiSchema) -> str {
+    let hash: u64 = compute_abi_schema_hash(schema)
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+
+    out.push_str("// Generated by wire.emit_java_host_abi from packages/core/wire/abi_schema.blood.\n")
+    out.push_str("// Do not edit by hand. Compatible with Java 8 and newer.\n")
+    out.push_str("package com.marrow.host;\n\n")
+    out.push_str("/** Single-source-of-truth binary ABI constants matching Blood wire/lib.blood. */\n")
+    out.push_str("public final class HostAbi {\n")
+    out.push_str("    private HostAbi() {}\n\n")
+
+    as_cg_java_long_hex(mut out, "Deterministic XXH64 fingerprint matching Blood wire.ABI_SCHEMA_HASH.", "ABI_SCHEMA_HASH", hash, 16u64)
+    as_cg_java_int_dec(mut out, "Declarative ABI schema version.", "ABI_SCHEMA_VERSION", schema.abi_version.to_u64())
+    as_cg_java_int_dec(mut out, "Wire ABI version returned by marrow_abi_version.", "ABI_VERSION", 1u64)
+    as_cg_java_int_hex(mut out, "HostFrame magic word (MRW1, little-endian at offset 0x000).", "FRAME_MAGIC", FRAME_MAGIC.to_u64(), 8u64)
+    as_cg_java_int_hex(mut out, "Legacy alias for FRAME_MAGIC.", "MAGIC", FRAME_MAGIC.to_u64(), 8u64)
+    as_cg_java_int_hex(mut out, "Worker ChunkBuf magic word (MCHK).", "CHUNK_BUF_MAGIC", CHUNK_BUF_MAGIC.to_u64(), 8u64)
+    as_cg_java_long_dec(mut out, "Required alignment in bytes for shared buffers.", "ALIGNMENT", 128u64)
+    as_cg_java_long_dec(mut out, "Total byte size of HostFrame.", "HOST_FRAME_BYTES", schema.frame_bytes.to_u64())
+    as_cg_java_long_dec(mut out, "Total byte size of ChunkBuf (256 KiB).", "CHUNK_BUF_BYTES", CHUNK_BUF_BYTES)
+    as_cg_java_long_dec(mut out, "Total byte size of EventRing (64 KiB).", "EVENT_RING_BYTES", EVENT_RING_BYTES)
+    as_cg_java_long_dec(mut out, "Total byte size of CmdRing (64 KiB).", "CMD_RING_BYTES", CMD_RING_BYTES)
+    as_cg_java_long_dec(mut out, "Total byte size of PacketArena (256 KiB).", "PACKET_ARENA_BYTES", PACKET_ARENA_BYTES)
+    as_cg_java_long_hex(mut out, "Byte offset of embedded std140 BloodUbo inside HostFrame.", "UBO_OFFSET", UBO_OFFSET, 3u64)
+    as_cg_java_long_dec(mut out, "Total byte size of BloodUbo.", "UBO_BYTES", UBO_BYTES)
+    as_cg_java_int_dec(mut out, "Minecraft 1.7.10 version identifier.", "MC_1_7_10", MC_1_7_10.to_u64())
+    as_cg_java_int_dec(mut out, "Minecraft 1.21.1 version identifier.", "MC_1_21_1", MC_1_21_1.to_u64())
+    as_cg_java_int_dec(mut out, "Minecraft 26.1.2 version identifier.", "MC_26_1_2", MC_26_1_2.to_u64())
+    as_cg_java_int_dec(mut out, "Number of key bits in HostFrame.key_bitmap.", "KEY_COUNT", KEY_COUNT.to_u64())
+    as_cg_java_long_dec(mut out, "Maximum UTF-8 byte length of the HostFrame scratch status buffer.", "STATUS_MAX_BYTES", STATUS_MAX_BYTES)
+    as_cg_java_long_dec(mut out, "Byte size of HostFrame.key_bitmap.", "HF_KEY_BITMAP_BYTES", HF_KEY_BITMAP_BYTES)
+    as_cg_java_long_dec(mut out, "Byte size of HF_OUT_MOVE_BLOCK.", "HF_OUT_MOVE_BLOCK_BYTES", HF_OUT_MOVE_BLOCK_BYTES)
+    as_cg_java_long_dec(mut out, "Byte size of HF_HELD_STACK.", "HF_HELD_STACK_BYTES", HF_HELD_STACK_BYTES)
+    as_cg_java_long_dec(mut out, "Total byte size of HF_COMBAT_LOOT_MAILBOX.", "HF_COMBAT_LOOT_MAILBOX_BYTES", HF_COMBAT_LOOT_MAILBOX_BYTES)
+    as_cg_java_long_dec(mut out, "Header byte size of HF_COMBAT_LOOT_MAILBOX.", "HF_COMBAT_LOOT_HEADER_BYTES", HF_COMBAT_LOOT_HEADER_BYTES)
+    as_cg_java_int_dec(mut out, "Maximum inline StackHandle entries in HF_COMBAT_LOOT_DROPS.", "HF_COMBAT_LOOT_MAX_DROPS", HF_COMBAT_LOOT_MAX_DROPS)
+    as_cg_java_long_dec(mut out, "Byte stride of one inline StackHandle entry in HF_COMBAT_LOOT_DROPS.", "HF_COMBAT_LOOT_DROP_STRIDE", HF_COMBAT_LOOT_DROP_STRIDE)
+    as_cg_java_long_dec(mut out, "Legacy v1 ring producer write cursor offset.", "RING_WRITE_OFF", RING_WRITE_OFF)
+    as_cg_java_long_dec(mut out, "Legacy v1 ring consumer read cursor offset.", "RING_READ_OFF", RING_READ_OFF)
+    as_cg_java_long_dec(mut out, "Legacy v1 ring data region offset.", "RING_DATA_OFF", RING_DATA_OFF)
+    as_cg_java_long_dec(mut out, "Byte size of one serialized EventRecord.", "EVENT_RECORD_BYTES", EVENT_RECORD_BYTES)
+    as_cg_java_long_dec(mut out, "Maximum queued records in a legacy v1 EventRing.", "EVENT_RING_CAP", EVENT_RING_CAP)
+    as_cg_java_long_dec(mut out, "Byte size of one serialized CmdHeader.", "CMD_HEADER_BYTES", CMD_HEADER_BYTES)
+    as_cg_java_long_dec(mut out, "Byte capacity of a legacy v1 CmdRing stream region.", "CMD_RING_DATA_BYTES", CMD_RING_DATA_BYTES)
+    as_cg_java_long_dec(mut out, "Maximum payload length accepted by cmd_push.", "CMD_MAX_PAYLOAD_BYTES", CMD_MAX_PAYLOAD_BYTES)
+    as_cg_java_long_dec(mut out, "Byte size of one PacketArena half-ring.", "PACKET_HALF_BYTES", PACKET_HALF_BYTES)
+    as_cg_java_long_dec(mut out, "Byte offset of the client-to-server half-ring.", "PACKET_C2S_OFF", PACKET_C2S_OFF)
+    as_cg_java_long_dec(mut out, "Byte offset of the server-to-client half-ring.", "PACKET_S2C_OFF", PACKET_S2C_OFF)
+    as_cg_java_long_dec(mut out, "Byte size of one framed packet header.", "PACKET_HEADER_BYTES", PACKET_HEADER_BYTES)
+    as_cg_java_long_dec(mut out, "Byte capacity of a PacketArena half-ring stream region.", "PACKET_RING_DATA_BYTES", PACKET_RING_DATA_BYTES)
+    as_cg_java_long_dec(mut out, "Maximum payload length accepted by packet_push.", "PACKET_MAX_PAYLOAD_BYTES", PACKET_MAX_PAYLOAD_BYTES)
+    as_cg_java_int_hex(mut out, "Packet wrap-pad sentinel length.", "PACKET_WRAP_LEN", PACKET_WRAP_LEN.to_u64(), 8u64)
+    as_cg_java_int_dec(mut out, "Wall-clock mode for HF_CLOCK_MODE.", "CLOCK_MODE_WALL", CLOCK_MODE_WALL.to_u64())
+    as_cg_java_int_dec(mut out, "Deterministic stepped mode for HF_CLOCK_MODE.", "CLOCK_MODE_STEP", CLOCK_MODE_STEP.to_u64())
+    as_cg_java_int_dec(mut out, "Default uItemSheet baked icon cell capacity.", "BAKE_ICON_CAP", BAKE_ICON_CAP.to_u64())
+    as_cg_java_int_dec(mut out, "Byte size of one CMD_SOUND payload.", "CMD_SOUND_BYTES", CMD_SOUND_BYTES)
+    as_cg_java_int_dec(mut out, "Sound flag: start or keep a looping voice.", "SOUND_LOOP", SOUND_LOOP.to_u64())
+    as_cg_java_int_dec(mut out, "Sound flag: modulate an active looping voice.", "SOUND_UPDATE", SOUND_UPDATE.to_u64())
+    as_cg_java_int_dec(mut out, "Sound flag: stop an active voice.", "SOUND_STOP", SOUND_STOP.to_u64())
+    as_cg_java_int_dec(mut out, "Sound flag: play as a non-positional 2D UI sound.", "SOUND_UI_2D", SOUND_UI_2D.to_u64())
+    as_cg_java_int_dec(mut out, "std140 binding slot for BonePaletteUbo.", "BONE_PALETTE_UBO_BINDING", BONE_PALETTE_UBO_BINDING.to_u64())
+    as_cg_java_int_dec(mut out, "std140 binding slot for BloodUbo.", "BLOOD_UBO_BINDING", BLOOD_UBO_BINDING.to_u64())
+    as_cg_java_long_dec(mut out, "Per-frame scissor clip table capacity.", "UI_MAX_CLIPS", UI_MAX_CLIPS)
+    as_cg_java_long_dec(mut out, "Byte stride of one UiInstance record.", "UI_INSTANCE_BYTES", UI_INSTANCE_BYTES)
+    as_cg_java_long_dec(mut out, "Byte stride of one MeshVertex record.", "MESH_VERTEX_BYTES", MESH_VERTEX_BYTES)
+    as_cg_java_long_dec(mut out, "Byte stride of one MeshInstance record.", "MESH_INSTANCE_BYTES", MESH_INSTANCE_BYTES)
+    as_cg_java_long_dec(mut out, "Total byte size of BonePaletteUbo.", "BONE_PALETTE_BYTES", BONE_PALETTE_BYTES)
+    as_cg_java_long_dec(mut out, "Byte stride of one BeamSegment record.", "BEAM_SEGMENT_BYTES", BEAM_SEGMENT_BYTES)
+    as_cg_java_long_dec(mut out, "Byte stride of one MaterialHint entry.", "MATERIAL_HINT_BYTES", MATERIAL_HINT_BYTES)
+
+    // DualRingHeader offsets
+    out.push_str("\n    // DualRingHeader offsets (v2 split-domain 64-byte cache-line isolation)\n")
+    as_cg_java_long_dec(mut out, "Cache-line isolation stride separating head and tail cursors.", "RING_CACHE_LINE_BYTES", RING_CACHE_LINE_BYTES)
+    as_cg_java_long_dec(mut out, "Producer head cursor offset (cache line 0).", "RING_OFF_HEAD", RING_OFF_HEAD)
+    as_cg_java_long_dec(mut out, "Consumer tail cursor offset (cache line 1).", "RING_OFF_TAIL", RING_OFF_TAIL)
+    as_cg_java_long_dec(mut out, "Ring capacity offset (cache line 2).", "RING_OFF_CAP", RING_OFF_CAP)
+    as_cg_java_long_dec(mut out, "Overflow dropped-record counter offset (cache line 2).", "RING_OFF_DROPPED", RING_OFF_DROPPED)
+    as_cg_java_long_dec(mut out, "Total byte size of DualRingHeader.", "RING_HEADER_BYTES", RING_HEADER_BYTES)
+
+    // Capabilities
+    out.push_str("\n    // Engine and host capability bitmasks\n")
+    as_cg_java_long_dec(mut out, "No capability bits required.", "CAP_NONE", ABI_CAP_NONE)
+    let cap_bits: [u8; 13] = [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 16u8, 17u8, 18u8]
+    let cap_names: [str; 13] = [
+        "CAP_RENDER", "CAP_WORLD_READ", "CAP_WORLD_WRITE", "CAP_INPUT",
+        "CAP_HUD", "CAP_ASSETS", "CAP_NET", "CAP_GEN",
+        "CAP_MACHINE", "CAP_HOST", "CAP_FS", "CAP_NET_RAW", "CAP_PROCESS"
+    ]
+    let i: u64 = 0u64
+    while i < 13u64 {
+        out.push_str("    public static final long ")
+        out.push_str(cap_names[i])
+        out.push_str(" = 1L << ")
+        out.push_u64(cap_bits[i].to_u64())
+        out.push_str(";\n")
+        i += 1u64
+    }
+    as_cg_java_long_hex(mut out, "Bitmask covering engine capabilities (0..9).", "CAP_ENGINE_MASK", ABI_CAP_ENGINE_MASK, 16u64)
+    as_cg_java_long_hex(mut out, "Bitmask covering privileged host capabilities (16..18).", "CAP_HOST_MASK", ABI_CAP_HOST_MASK, 16u64)
+    as_cg_java_long_hex(mut out, "Bitmask covering all assigned capabilities.", "CAP_VALID_MASK", ABI_CAP_VALID_MASK, 16u64)
+
+    // Host capabilities
+    out.push_str("\n    // HostCapabilityMask bits (HF_HOST_CAPS_MASK)\n")
+    i = 0u64
+    while i < schema.host_caps.len() {
+        as_cg_push_java_doc(mut out, schema.host_caps[i].doc)
+        out.push_str("    public static final long ")
+        out.push_str(schema.host_caps[i].name)
+        out.push_str(" = 1L << ")
+        out.push_u64(schema.host_caps[i].bit.to_u64())
+        out.push_str(";\n")
+        i += 1u64
+    }
+    as_cg_java_long_hex(mut out, "Bitmask covering all assigned HCAP_* bits.", "HCAP_VALID_MASK", as_cg_flags_valid_mask(schema.host_caps.view_of()), 16u64)
+
+    // Domain tags
+    out.push_str("\n    // AbiDomain numeric tags\n")
+    as_cg_java_int_dec(mut out, "Shared domain discriminant.", "DOMAIN_SHARED", 0u64)
+    as_cg_java_int_dec(mut out, "Client/render domain discriminant.", "DOMAIN_CLIENT", 1u64)
+    as_cg_java_int_dec(mut out, "Server domain discriminant.", "DOMAIN_SERVER", 2u64)
+
+    // HostFrame offsets
+    out.push_str("\n    // HostFrame canonical field offsets\n")
+    i = 0u64
+    while i < schema.fields.len() {
+        as_cg_push_java_doc(mut out, schema.fields[i].doc)
+        out.push_str("    public static final long ")
+        out.push_str(schema.fields[i].name)
+        out.push_str(" = ")
+        as_cg_push_hex_upper(mut out, schema.fields[i].offset.to_u64(), 3u64)
+        out.push_str("L;\n")
+        i += 1u64
+    }
+
+    out.push_str("\n    // HostFrame explicit union and aggregate aliases\n")
+    i = 0u64
+    while i < schema.field_aliases.len() {
+        as_cg_push_java_doc(mut out, schema.field_aliases[i].doc)
+        out.push_str("    public static final long ")
+        out.push_str(schema.field_aliases[i].name)
+        out.push_str(" = ")
+        as_cg_push_hex_upper(mut out, schema.field_aliases[i].offset.to_u64(), 3u64)
+        out.push_str("L;\n")
+        i += 1u64
+    }
+
+    // Host flags and out flags
+    out.push_str("\n    // Host flags (HF_HOST_FLAGS)\n")
+    i = 0u64
+    while i < schema.host_flags.len() {
+        as_cg_push_java_doc(mut out, schema.host_flags[i].doc)
+        out.push_str("    public static final int ")
+        out.push_str(schema.host_flags[i].name)
+        out.push_str(" = 1 << ")
+        out.push_u64(schema.host_flags[i].bit.to_u64())
+        out.push_str(";\n")
+        i += 1u64
+    }
+
+    out.push_str("\n    // Output flags (HF_OUT_FLAGS)\n")
+    i = 0u64
+    while i < schema.out_flags.len() {
+        as_cg_push_java_doc(mut out, schema.out_flags[i].doc)
+        out.push_str("    public static final int ")
+        out.push_str(schema.out_flags[i].name)
+        out.push_str(" = 1 << ")
+        out.push_u64(schema.out_flags[i].bit.to_u64())
+        out.push_str(";\n")
+        i += 1u64
+    }
+
+    // Hooks
+    let hook_valid: u64 = as_cg_hook_valid_mask(schema)
+    out.push_str("\n    // Hook mask bits (HF_ACTIVE_HOOKS_MASK)\n")
+    as_cg_java_int_dec(mut out, "Number of active canonical HOOK_* bits.", "HOOK_ACTIVE_COUNT", schema.hooks.len())
+    as_cg_java_int_dec(mut out, "Total number of hook dispatch slots.", "HOOK_SLOT_COUNT", HOOK_SLOT_COUNT)
+    as_cg_java_long_hex(mut out, "Bitmask covering all assigned hook bits.", "HOOK_VALID_MASK", hook_valid, 16u64)
+    as_cg_java_long_hex(mut out, "Bitmask of hooks dispatched on the Shared domain.", "HOOK_DOMAIN_SHARED_MASK", schema_hook_domain_mask(schema, .Shared), 16u64)
+    as_cg_java_long_hex(mut out, "Bitmask of hooks dispatched on the Client domain.", "HOOK_DOMAIN_CLIENT_MASK", schema_hook_domain_mask(schema, .Client), 16u64)
+    as_cg_java_long_hex(mut out, "Bitmask of hooks dispatched on the Server domain.", "HOOK_DOMAIN_SERVER_MASK", schema_hook_domain_mask(schema, .Server), 16u64)
+    i = 0u64
+    while i < schema.hooks.len() {
+        as_cg_push_java_doc(mut out, schema.hooks[i].doc)
+        out.push_str("    public static final long ")
+        out.push_str(schema.hooks[i].name)
+        out.push_str(" = 1L << ")
+        out.push_u64(schema.hooks[i].bit.to_u64())
+        out.push_str(";\n")
+        if schema.hooks[i].legacy_alias.len() > 0u64 {
+            out.push_str("    public static final long ")
+            out.push_str(schema.hooks[i].legacy_alias)
+            out.push_str(" = ")
+            out.push_str(schema.hooks[i].name)
+            out.push_str(";\n")
+        }
+        i += 1u64
+    }
+
+    // Events
+    out.push_str("\n    // EventRecord.kind discriminants\n")
+    i = 0u64
+    while i < schema.events.len() {
+        as_cg_push_java_doc(mut out, schema.events[i].doc)
+        out.push_str("    public static final int ")
+        out.push_str(schema.events[i].name)
+        out.push_str(" = ")
+        out.push_u64(schema.events[i].opcode.to_u64())
+        out.push_str(";\n")
+        i += 1u64
+    }
+
+    // Commands
+    out.push_str("\n    // CmdHeader.opcode discriminants\n")
+    i = 0u64
+    while i < schema.cmds.len() {
+        as_cg_push_java_doc(mut out, schema.cmds[i].doc)
+        out.push_str("    public static final int ")
+        out.push_str(schema.cmds[i].name)
+        out.push_str(" = ")
+        if schema.cmds[i].opcode == 0xFFFFu16 {
+            out.push_str("0xFFFF;\n")
+        } else {
+            out.push_u64(schema.cmds[i].opcode.to_u64())
+            out.push_str(";\n")
+        }
+        i += 1u64
+    }
+
+    // BMOD_OP and QUERY
+    out.push_str("\n    // bmod_entry hot-reload opcodes\n")
+    i = 0u64
+    while i < schema.bmod_ops.len() {
+        as_cg_java_long_dec(mut out, schema.bmod_ops[i].doc, schema.bmod_ops[i].name, schema.bmod_ops[i].value)
+        i += 1u64
+    }
+
+    out.push_str("\n    // marrow_query kind constants\n")
+    i = 0u64
+    while i < schema.queries.len() {
+        as_cg_java_long_dec(mut out, schema.queries[i].doc, schema.queries[i].name, schema.queries[i].value)
+        i += 1u64
+    }
+
+    // Java 8 helper methods
+    out.push_str("\n    /** Throws IllegalStateException if nativeHash does not match ABI_SCHEMA_HASH. */\n")
+    out.push_str("    public static void verifySchemaHash(long nativeHash) {\n")
+    out.push_str("        if (nativeHash != ABI_SCHEMA_HASH) {\n")
+    out.push_str("            throw new IllegalStateException(\"Marrow ABI schema mismatch: java=0x\"\n")
+    out.push_str("                + Long.toHexString(ABI_SCHEMA_HASH) + \" native=0x\" + Long.toHexString(nativeHash));\n")
+    out.push_str("        }\n    }\n")
+
+    out.push_str("\n    /** Returns true when every bit in required is set in mask. */\n")
+    out.push_str("    public static boolean hasHostCap(long mask, long required) {\n")
+    out.push_str("        return (mask & required) == required;\n    }\n")
+
+    out.push_str("\n    /** Returns the required CAP_* bitmask for hook bit index. */\n")
+    out.push_str("    public static long hookRequiredCaps(int bit) {\n")
+    out.push_str("        switch (bit) {\n")
+    i = 0u64
+    while i < schema.hooks.len() {
+        out.push_str("            case ")
+        out.push_u64(schema.hooks[i].bit.to_u64())
+        out.push_str(": return ")
+        as_cg_push_java_cap_expr(mut out, schema.hooks[i].required_caps)
+        out.push_str(";\n")
+        i += 1u64
+    }
+    out.push_str("            default: return CAP_NONE;\n        }\n    }\n")
+
+    out.push_str("\n    /** Returns the canonical PascalCase hook variant name for bit, or empty string. */\n")
+    out.push_str("    public static String hookName(int bit) {\n")
+    out.push_str("        switch (bit) {\n")
+    i = 0u64
+    while i < schema.hooks.len() {
+        let vname: str = hook_variant_name(schema.hooks[i].name)
+        out.push_str("            case ")
+        out.push_u64(schema.hooks[i].bit.to_u64())
+        out.push_str(": return ")
+        as_cg_push_quoted(mut out, vname)
+        out.push_str(";\n")
+        i += 1u64
+    }
+    out.push_str("            default: return \"\";\n        }\n    }\n")
+
+    out.push_str("\n    /** Returns DOMAIN_SHARED, DOMAIN_CLIENT, or DOMAIN_SERVER for hook bit. */\n")
+    out.push_str("    public static int hookDomain(int bit) {\n")
+    out.push_str("        switch (bit) {\n")
+    i = 0u64
+    while i < schema.hooks.len() {
+        out.push_str("            case ")
+        out.push_u64(schema.hooks[i].bit.to_u64())
+        out.push_str(": return ")
+        match schema.hooks[i].domain {
+            .Shared => out.push_str("DOMAIN_SHARED"),
+            .Client => out.push_str("DOMAIN_CLIENT"),
+            .Server => out.push_str("DOMAIN_SERVER"),
+        }
+        out.push_str(";\n")
+        i += 1u64
+    }
+    out.push_str("            default: return DOMAIN_SHARED;\n        }\n    }\n")
+
+    out.push_str("\n    /** Returns the fixed or minimum header payload byte length for command opcode. */\n")
+    out.push_str("    public static int cmdMinPayloadBytes(int opcode) {\n")
+    out.push_str("        switch (opcode) {\n")
+    i = 0u64
+    while i < schema.cmds.len() {
+        out.push_str("            case ")
+        if schema.cmds[i].opcode == 0xFFFFu16 {
+            out.push_str("0xFFFF")
+        } else {
+            out.push_u64(schema.cmds[i].opcode.to_u64())
+        }
+        out.push_str(": return ")
+        out.push_u64(schema.cmds[i].payload_bytes.to_u64())
+        out.push_str(";\n")
+        i += 1u64
+    }
+    out.push_str("            default: return 0;\n        }\n    }\n")
+
+    out.push_str("}\n")
+    as_cg_finish_utf8(out)
+}
+
+// ---------------------------------------------------------------------------
+// Manifest hook fragment emitter
+// ---------------------------------------------------------------------------
+
+/// Emits a deterministic Blood hook lookup and bitmask fragment intended for inclusion
+/// in `packages/core/manifest` (`namespace manifest`). Accepts both canonical and legacy
+/// hook variant names in `hook_from_name`.
+pub fn emit_manifest_hooks(schema: AbiSchema) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let hook_valid: u64 = as_cg_hook_valid_mask(schema)
+
+    out.push_str("// Generated by wire.emit_manifest_hooks from packages/core/wire/abi_schema.blood.\n")
+    out.push_str("// Do not edit by hand.\n\n")
+    as_cg_blood_const_u32_dec(mut out, "Number of canonical lifecycle and frame hook bits.", "HOOK_COUNT", schema.hooks.len().to_u32())
+    as_cg_blood_const_u64_hex(mut out, "Bitmask covering all assigned hook bits.", "HOOK_VALID_MASK", hook_valid, 16u64)
+    out.push_byte('\n')
+
+    let i: u64 = 0u64
+    while i < schema.hooks.len() {
+        as_cg_push_blood_doc(mut out, schema.hooks[i].doc)
+        out.push_str("pub const ")
+        out.push_str(schema.hooks[i].name)
+        out.push_str(": u64 = 1u64 << ")
+        out.push_u64(schema.hooks[i].bit.to_u64())
+        out.push_str("u64\n")
+        if schema.hooks[i].legacy_alias.len() > 0u64 {
+            out.push_str("/// Legacy transition alias for ")
+            out.push_str(schema.hooks[i].name)
+            out.push_str(".\npub const ")
+            out.push_str(schema.hooks[i].legacy_alias)
+            out.push_str(": u64 = ")
+            out.push_str(schema.hooks[i].name)
+            out.push_byte('\n')
+        }
+        i += 1u64
+    }
+
+    // hook_from_name
+    out.push_str("\n/// Resolves a canonical or legacy hook variant name (with optional leading dot) to its bitmask.\n")
+    out.push_str("pub fn hook_from_name(name: str) -> Option<u64> {\n")
+    out.push_str("    let raw: [u8] = name\n")
+    out.push_str("    let key: [u8] = if raw.len() > 0u64 && raw[0u64] == '.' { raw[1u64..] } else { raw }\n")
+    let first: bool = true
+    i = 0u64
+    while i < schema.hooks.len() {
+        let vname: str = hook_variant_name(schema.hooks[i].name)
+        if first {
+            out.push_str("    if std.bytes.eq(key, ")
+            first = false
+        } else {
+            out.push_str("    } else if std.bytes.eq(key, ")
+        }
+        as_cg_push_quoted(mut out, vname)
+        out.push_str(") {\n        .Some(")
+        out.push_str(schema.hooks[i].name)
+        out.push_str(")\n")
+        if schema.hooks[i].legacy_alias.len() > 0u64 {
+            let lvname: str = hook_variant_name(schema.hooks[i].legacy_alias)
+            out.push_str("    } else if std.bytes.eq(key, ")
+            as_cg_push_quoted(mut out, lvname)
+            out.push_str(") {\n        .Some(")
+            out.push_str(schema.hooks[i].name)
+            out.push_str(")\n")
+        }
+        i += 1u64
+    }
+    if first {
+        out.push_str("    .None\n}\n")
+    } else {
+        out.push_str("    } else {\n        .None\n    }\n}\n")
+    }
+
+    // hook_name
+    out.push_str("\n/// Returns the canonical dot-free hook variant name for bit, or empty string if unassigned.\n")
+    out.push_str("pub fn hook_name(bit: u32) -> str {\n")
+    out.push_str("    match bit {\n")
+    i = 0u64
+    while i < schema.hooks.len() {
+        let vname: str = hook_variant_name(schema.hooks[i].name)
+        out.push_str("        ")
+        out.push_u64(schema.hooks[i].bit.to_u64())
+        out.push_str("u32 => ")
+        as_cg_push_quoted(mut out, vname)
+        out.push_str(",\n")
+        i += 1u64
+    }
+    out.push_str("        _ => \"\",\n    }\n}\n")
+
+    // hook_fn_name
+    out.push_str("\n/// Returns the canonical snake_case callback function name for hook bit.\n")
+    out.push_str("pub fn hook_fn_name(bit: u32) -> str {\n")
+    out.push_str("    match bit {\n")
+    i = 0u64
+    while i < schema.hooks.len() {
+        out.push_str("        ")
+        out.push_u64(schema.hooks[i].bit.to_u64())
+        out.push_str("u32 => ")
+        as_cg_push_quoted(mut out, schema.hooks[i].fn_name)
+        out.push_str(",\n")
+        i += 1u64
+    }
+    out.push_str("        _ => \"\",\n    }\n}\n")
+
+    // hook_const_name
+    out.push_str("\n/// Returns the canonical HOOK_* constant identifier for hook bit.\n")
+    out.push_str("pub fn hook_const_name(bit: u32) -> str {\n")
+    out.push_str("    match bit {\n")
+    i = 0u64
+    while i < schema.hooks.len() {
+        out.push_str("        ")
+        out.push_u64(schema.hooks[i].bit.to_u64())
+        out.push_str("u32 => ")
+        as_cg_push_quoted(mut out, schema.hooks[i].name)
+        out.push_str(",\n")
+        i += 1u64
+    }
+    out.push_str("        _ => \"\",\n    }\n}\n")
+
+    // hook_required_caps
+    out.push_str("\n/// Returns the required capability bitmask for hook bit (0 for none or unassigned).\n")
+    out.push_str("pub fn hook_required_caps(bit: u32) -> u64 {\n")
+    out.push_str("    match bit {\n")
+    i = 0u64
+    while i < schema.hooks.len() {
+        out.push_str("        ")
+        out.push_u64(schema.hooks[i].bit.to_u64())
+        out.push_str("u32 => ")
+        as_cg_push_hex_upper(mut out, schema.hooks[i].required_caps, 16u64)
+        out.push_str("u64,\n")
+        i += 1u64
+    }
+    out.push_str("        _ => 0u64,\n    }\n}\n")
+
+    as_cg_finish_utf8(out)
+}

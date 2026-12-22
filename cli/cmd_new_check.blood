@@ -315,13 +315,17 @@ priv fn cmd_new(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
     } else {
         out_line("created mod ${mod_id} (namespace ${mod_ns}) in ${out_dir}/")
         out_line("  package.blood  marrow.blood  lib.blood  tests.blood")
+        if unloaded_manifest != "marrow.blood" {
+            let member_rel: str = pparent(unloaded_manifest)
+            out_line("note: package.blood sets unloaded: [\"${unloaded_manifest}\"]; add \"${member_rel}\" to workspace.blood members")
+        }
         out_line("next: marrow test ${out_dir}")
     }
     0u8
 }
 
 // ---------------------------------------------------------------------------
-// 2. `marrow check [workspace-root] [--blood] [--json]`
+// 2. `marrow check [workspace-root] [--blood] [--strict-wiring] [--json]`
 // ---------------------------------------------------------------------------
 
 /// Parsed subset of a `package.blood` manifest used by DAG verification.
@@ -825,19 +829,415 @@ priv fn check_scan_pkg_group(
     true
 }
 
+/// Single violation reported by `marrow check --strict-wiring`.
+pub struct WiringViolation {
+    /// Machine-readable rule key (`endian_helper`, `hex_nibble`, `clot_magic`, `non_blood_script`, `hardcoded_user_path`, `em_dash`).
+    pub rule: str
+    /// Normalized forward-slash path relative to the workspace root.
+    pub path: str
+    /// One-based source line number, or `0` for file-level checks.
+    pub line: u64
+    /// Short human-readable diagnostic explaining the violation.
+    pub message: str
+}
+
+priv fn sw_ascii_lower_byte(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+}
+
+priv fn sw_ascii_lower(s: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        b.push_byte(sw_ascii_lower_byte(s.byte(i)))
+        i += 1u64
+    }
+    bytes_to_str_lossy(b)
+}
+
+priv fn sw_is_non_blood_script(rel: str) -> bool {
+    let low: str = sw_ascii_lower(rel)
+    low.ends_with(".ts")
+        || low.ends_with(".js")
+        || low.ends_with(".mjs")
+        || low.ends_with(".ps1")
+        || low.ends_with(".sh")
+        || low.ends_with(".py")
+}
+
+priv fn sw_should_skip_dir(name: str) -> bool {
+    if name.len() == 0u64 || name.byte(0u64) == '.' {
+        return true
+    }
+    name == "node_modules" || name == "target" || name == "build" || name == "dist"
+}
+
+priv fn sw_collect_files_rec(base_dir: str, rel_prefix: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let cur: str = if rel_prefix.len() == 0u64 { base_dir.clone() } else { pjoin(base_dir, rel_prefix) }
+    let entries: Vec<std.sys.DirEntry> = fs_list_dir(cur)
+    let names: Vec<str> = Vec.with_capacity<str>(entries.len())
+    let i: u64 = 0u64
+    while i < entries.len() {
+        names.push(entries[i].name.clone())
+        i += 1u64
+    }
+    names.sort()
+    let j: u64 = 0u64
+    while j < names.len() {
+        let nm: str = names[j].clone()
+        if nm.len() > 0u64 && nm.byte(0u64) != '.' {
+            let rel: str = if rel_prefix.len() == 0u64 { nm.clone() } else { pjoin(rel_prefix, nm) }
+            let full: str = pjoin(base_dir, rel)
+            if fs_is_dir(full) {
+                if !sw_should_skip_dir(nm) {
+                    sw_collect_files_rec(base_dir, rel, mut out)
+                }
+            } else {
+                out.push(doc_normalize_path(rel))
+            }
+        }
+        j += 1u64
+    }
+}
+
+priv fn sw_list_workspace_files(root: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
+    if fs_exists(pjoin(root, ".git")) {
+        let res: CmdResult = run_cmd_capture("git", ["-c", "core.quotepath=false", "ls-files"], root)
+        if res.code == 0u8 && res.stdout.len() > 0u64 {
+            let out: Vec<str> = Vec.new<str>()
+            let lines: Vec<str> = doc_split_lines(res.stdout)
+            let i: u64 = 0u64
+            while i < lines.len() {
+                let entry: str = doc_normalize_path(lines[i].trim())
+                if entry.len() > 0u64 && fs_exists(pjoin(root, entry)) {
+                    out.push(move entry)
+                }
+                i += 1u64
+            }
+            out.sort()
+            return out
+        }
+    }
+    let out: Vec<str> = Vec.new<str>()
+    sw_collect_files_rec(root, "", mut out)
+    out.sort()
+    out
+}
+
+priv fn sw_matches_ident_suffix(name: str, suffix: str) -> bool {
+    if name == suffix {
+        return true
+    }
+    if name.len() <= suffix.len() + 1u64 {
+        return false
+    }
+    name.ends_with(suffix) && name.byte(name.len() - suffix.len() - 1u64) == '_'
+}
+
+priv fn sw_is_endian_helper_name(name: str) -> bool {
+    sw_matches_ident_suffix(name, "read_u16_le")
+        || sw_matches_ident_suffix(name, "read_u32_le")
+        || sw_matches_ident_suffix(name, "read_u64_le")
+        || sw_matches_ident_suffix(name, "put_u16_le")
+        || sw_matches_ident_suffix(name, "put_u32_le")
+        || sw_matches_ident_suffix(name, "put_u64_le")
+        || sw_matches_ident_suffix(name, "write_u16_le")
+        || sw_matches_ident_suffix(name, "write_u32_le")
+        || sw_matches_ident_suffix(name, "write_u64_le")
+}
+
+priv fn sw_is_hex_nibble_helper_name(name: str) -> bool {
+    sw_matches_ident_suffix(name, "hex_nibble")
+        || sw_matches_ident_suffix(name, "hex_digit")
+        || sw_matches_ident_suffix(name, "hex_char")
+        || sw_matches_ident_suffix(name, "hex_upper")
+        || sw_matches_ident_suffix(name, "hex_lower")
+        || sw_matches_ident_suffix(name, "nibble_to_hex")
+        || sw_matches_ident_suffix(name, "from_hex_nibble")
+}
+
+priv fn sw_extract_fn_decl_name(code_line: str) -> Option<str> {
+    let t: str = code_line.trim()
+    let rest: str = if t.starts_with("pub fn ") {
+        t[7u64..t.len()].clone()
+    } else if t.starts_with("priv fn ") {
+        t[8u64..t.len()].clone()
+    } else if t.starts_with("fn ") {
+        t[3u64..t.len()].clone()
+    } else {
+        return .None
+    }
+    let pos: u64 = 0u64
+    while pos < rest.len() && doc_is_space(rest.byte(pos)) {
+        pos += 1u64
+    }
+    let start: u64 = pos
+    while pos < rest.len() && doc_is_ident_char(rest.byte(pos)) {
+        pos += 1u64
+    }
+    if pos == start {
+        return .None
+    }
+    let after: u64 = pos
+    while after < rest.len() && doc_is_space(rest.byte(after)) {
+        after += 1u64
+    }
+    if after < rest.len() && (rest.byte(after) == '(' || rest.byte(after) == '<') {
+        .Some(rest[start..pos].clone())
+    } else {
+        .None
+    }
+}
+
+priv fn sw_contains_quoted_clot_magic(code_line: str) -> bool {
+    // Built from ASCII bytes so this scanner never embeds the literal itself.
+    let needle: [u8; 10] = ['"', 'C', 'L', 'O', 'T', 'I', 'M', 'G', '1', '"']
+    let raw: [u8] = code_line
+    if raw.len() < 10u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i + 10u64 <= raw.len() {
+        let ok: bool = true
+        let k: u64 = 0u64
+        while k < 10u64 {
+            if raw[i + k] != needle[k] {
+                ok = false
+                break
+            }
+            k += 1u64
+        }
+        if ok {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn sw_match_users_ci(raw: [u8], pos: u64) -> bool {
+    if pos + 5u64 > raw.len() {
+        return false
+    }
+    sw_ascii_lower_byte(raw[pos]) == 'u'
+        && sw_ascii_lower_byte(raw[pos + 1u64]) == 's'
+        && sw_ascii_lower_byte(raw[pos + 2u64]) == 'e'
+        && sw_ascii_lower_byte(raw[pos + 3u64]) == 'r'
+        && sw_ascii_lower_byte(raw[pos + 4u64]) == 's'
+}
+
+priv fn sw_contains_hardcoded_users_path(code_line: str) -> bool {
+    // Matches `C:\Users\` and escaped `C:\\Users\\` case-insensitively without embedding the literal.
+    let raw: [u8] = code_line
+    let n: u64 = raw.len()
+    let i: u64 = 0u64
+    while i + 9u64 <= n {
+        if sw_ascii_lower_byte(raw[i]) == 'c' && raw[i + 1u64] == ':' {
+            let s1: u64 = i + 2u64
+            let b1: u64 = 0u64
+            while s1 + b1 < n && b1 < 2u64 && raw[s1 + b1] == '\\' {
+                b1 += 1u64
+            }
+            if b1 > 0u64 && sw_match_users_ci(raw, s1 + b1) {
+                let s2: u64 = s1 + b1 + 5u64
+                if s2 < n && raw[s2] == '\\' {
+                    return true
+                }
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn sw_contains_em_dash(line: str) -> bool {
+    let raw: [u8] = line
+    let i: u64 = 0u64
+    while i + 2u64 < raw.len() {
+        if raw[i] == 0xE2u8 && raw[i + 1u64] == 0x80u8 && raw[i + 2u64] == 0x94u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn sw_push_violation(mut out: Vec<WiringViolation>, rule: str, path: str, line: u64, message: str) {
+    out.push(WiringViolation {
+        rule: rule.clone()
+        path: path.clone()
+        line: line
+        message: message.clone()
+    })
+}
+
+/// Scans one normalized `.blood` source file for `marrow check --strict-wiring` violations.
+pub fn scan_strict_wiring_blood(rel_path: str, src: str, mut out: Vec<WiringViolation>) {
+    let norm: str = doc_normalize_path(rel_path)
+    let allow_endian: bool = norm.starts_with("packages/core/prim/") || norm.starts_with("packages/core/wire/")
+    let allow_clot: bool = norm.starts_with("packages/core/pack/")
+    let lines: Vec<str> = doc_split_lines(src)
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let ln: u64 = i + 1u64
+        let raw_line: str = lines[i].clone()
+        if sw_contains_em_dash(raw_line) {
+            sw_push_violation(mut out, "em_dash", norm, ln, "contains forbidden em dash (U+2014)")
+        }
+        let code_line: str = doc_strip_line_comment(raw_line)
+        if !allow_endian {
+            match sw_extract_fn_decl_name(code_line) {
+                .Some(fname) => {
+                    if sw_is_endian_helper_name(fname) {
+                        sw_push_violation(mut out, "endian_helper", norm, ln, "duplicate local endian helper 'fn ${fname}' outside packages/core/prim or packages/core/wire")
+                    } else if sw_is_hex_nibble_helper_name(fname) {
+                        sw_push_violation(mut out, "hex_nibble", norm, ln, "duplicate local hex-nibble helper 'fn ${fname}' outside packages/core/prim or packages/core/wire")
+                    }
+                },
+                .None => (),
+            }
+        }
+        if !allow_clot && sw_contains_quoted_clot_magic(code_line) {
+            sw_push_violation(mut out, "clot_magic", norm, ln, "manual CLOT magic literal outside packages/core/pack")
+        }
+        if sw_contains_hardcoded_users_path(code_line) {
+            sw_push_violation(mut out, "hardcoded_user_path", norm, ln, "hardcoded Windows user profile path in .blood source")
+        }
+        i += 1u64
+    }
+}
+
+/// Scans `root` for all `marrow check --strict-wiring` violations (sorted deterministically by file).
+pub fn scan_strict_wiring(root: str) -> Vec<WiringViolation> needs { std.sys.Fs, std.sys.Process } {
+    let out: Vec<WiringViolation> = Vec.new<WiringViolation>()
+    let files: Vec<str> = sw_list_workspace_files(root)
+    let i: u64 = 0u64
+    while i < files.len() {
+        let rel: str = files[i].clone()
+        let in_site_or_host: bool = rel.starts_with("site/") || rel.starts_with("host/")
+        if !in_site_or_host && sw_is_non_blood_script(rel) {
+            out.push(WiringViolation {
+                rule: "non_blood_script"
+                path: rel.clone()
+                line: 0u64
+                message: "non-Blood script outside site/ and host/"
+            })
+        } else if rel.ends_with(".blood") {
+            match fs_read_text(pjoin(root, rel)) {
+                .Some(src) => scan_strict_wiring_blood(rel, src, mut out),
+                .None => (),
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn format_check_json(
+    pkg_count: u64,
+    edge_count: u64,
+    strict_enabled: bool,
+    violations: Vec<WiringViolation>,
+) -> str {
+    let strict_ok: bool = !strict_enabled || violations.len() == 0u64
+    let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+    jb.push_str("{\"ok\":")
+    jb.push_str(if strict_ok { "true" } else { "false" })
+    jb.push_str(",\"packages\":")
+    jb.push_u64(pkg_count)
+    jb.push_str(",\"edges\":")
+    jb.push_u64(edge_count)
+    jb.push_str(",\"cycles\":0,\"upward_deps\":0")
+    if strict_enabled {
+        jb.push_str(",\"strict_wiring\":{\"ok\":")
+        jb.push_str(if violations.len() == 0u64 { "true" } else { "false" })
+        jb.push_str(",\"violations\":")
+        jb.push_u64(violations.len())
+        jb.push_str(",\"items\":[")
+        let i: u64 = 0u64
+        while i < violations.len() {
+            if i > 0u64 {
+                jb.push_byte(',')
+            }
+            jb.push_str("{\"rule\":")
+            json_push_str(mut jb, violations[i].rule)
+            jb.push_str(",\"path\":")
+            json_push_str(mut jb, violations[i].path)
+            jb.push_str(",\"line\":")
+            jb.push_u64(violations[i].line)
+            jb.push_str(",\"message\":")
+            json_push_str(mut jb, violations[i].message)
+            jb.push_byte('}')
+            i += 1u64
+        }
+        jb.push_str("]}")
+    }
+    jb.push_byte('}')
+    bytes_to_str_lossy(jb)
+}
+
+priv fn check_load_from_workspace(
+    root: str,
+    mut names: Vec<str>,
+    mut tiers: Vec<u32>,
+    mut is_mod: Vec<bool>,
+    mut raw_deps: Vec<Vec<str>>,
+) -> i32 needs { std.sys.Stdio, std.sys.Fs } {
+    // Returns 1 if loaded from workspace.blood, 0 if absent/empty, -1 on error.
+    let ws_path: str = pjoin(root, "workspace.blood")
+    let ws_src: str = match fs_read_text(ws_path) {
+        .Some(t) => move t,
+        .None => return 0i32,
+    }
+    let members: Vec<str> = doc_parse_workspace_members(ws_src)
+    if members.len() == 0u64 {
+        return 0i32
+    }
+    members.sort()
+    let i: u64 = 0u64
+    while i < members.len() {
+        let m: str = members[i].clone()
+        let mdir: str = pjoin(root, m)
+        let pf: str = pjoin(mdir, "package.blood")
+        if !fs_exists(pf) {
+            err_line("error: workspace member '${m}' missing package.blood (${pf})")
+            return -1i32
+        }
+        let mod_flag: bool = m.starts_with("mods/") || m.starts_with("examples/")
+        let exp_tier: Option<u32> = if m.starts_with("kits/") {
+            .Some(4u32)
+        } else if mod_flag {
+            .Some(5u32)
+        } else {
+            .None
+        }
+        if !check_add_pkg_dir(mdir, pbase(m), mod_flag, exp_tier, mut names, mut tiers, mut is_mod, mut raw_deps) {
+            return -1i32
+        }
+        i += 1u64
+    }
+    1i32
+}
+
 priv fn cmd_check(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, sys.SysC } {
     let root: str = "."
     let run_blood: bool = false
+    let strict_wiring: bool = false
     let as_json: bool = false
     let i: u64 = 1u64
     while i < args.len() {
         let a: str = args[i].clone()
         if a == "--blood" {
             run_blood = true
+        } else if a == "--strict-wiring" {
+            strict_wiring = true
         } else if a == "--json" {
             as_json = true
         } else if a.len() > 0u64 && a.byte(0u64) != '-' {
             root = a
+        } else {
+            err_line("usage: marrow check [workspace-root] [--blood] [--strict-wiring] [--json]")
+            return 2u8
         }
         i += 1u64
     }
@@ -847,19 +1247,25 @@ priv fn cmd_check(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
     let is_mod: Vec<bool> = Vec.new<bool>()
     let raw_deps: Vec<Vec<str>> = Vec.new<Vec<str>>()
 
-    // Proposal A workspace layout:
-    //   packages/{core,game,engine,agent}/*, packages/sdk, packages/runtime,
-    //   kits/* (Tier 4), mods/* + examples/* (Tier 5), cli (Tier 4).
-    if !check_scan_pkg_group(pjoin(root, "packages/core"), false, .None, mut names, mut tiers, mut is_mod, mut raw_deps) { return 1u8 }
-    if !check_scan_pkg_group(pjoin(root, "packages/game"), false, .None, mut names, mut tiers, mut is_mod, mut raw_deps) { return 1u8 }
-    if !check_scan_pkg_group(pjoin(root, "packages/engine"), false, .None, mut names, mut tiers, mut is_mod, mut raw_deps) { return 1u8 }
-    if !check_scan_pkg_group(pjoin(root, "packages/agent"), false, .None, mut names, mut tiers, mut is_mod, mut raw_deps) { return 1u8 }
-    if !check_add_pkg_dir(pjoin(root, "packages/sdk"), "sdk", false, .None, mut names, mut tiers, mut is_mod, mut raw_deps) { return 1u8 }
-    if !check_add_pkg_dir(pjoin(root, "packages/runtime"), "runtime", false, .None, mut names, mut tiers, mut is_mod, mut raw_deps) { return 1u8 }
-    if !check_scan_pkg_group(pjoin(root, "kits"), false, .Some(4u32), mut names, mut tiers, mut is_mod, mut raw_deps) { return 1u8 }
-    if !check_scan_pkg_group(pjoin(root, "mods"), true, .Some(5u32), mut names, mut tiers, mut is_mod, mut raw_deps) { return 1u8 }
-    if !check_scan_pkg_group(pjoin(root, "examples"), true, .Some(5u32), mut names, mut tiers, mut is_mod, mut raw_deps) { return 1u8 }
-    if !check_add_pkg_dir(pjoin(root, "cli"), "cli", false, .None, mut names, mut tiers, mut is_mod, mut raw_deps) { return 1u8 }
+    let ws_status: i32 = check_load_from_workspace(root, mut names, mut tiers, mut is_mod, mut raw_deps)
+    if ws_status < 0i32 {
+        return 1u8
+    }
+    if ws_status == 0i32 {
+        // Fallback for partial directories without workspace.blood:
+        //   packages/{core,game,engine,agent}/*, packages/sdk, packages/runtime,
+        //   kits/* (Tier 4), mods/* + examples/* (Tier 5), cli (Tier 4).
+        if !check_scan_pkg_group(pjoin(root, "packages/core"), false, .None, mut names, mut tiers, mut is_mod, mut raw_deps) { return 1u8 }
+        if !check_scan_pkg_group(pjoin(root, "packages/game"), false, .None, mut names, mut tiers, mut is_mod, mut raw_deps) { return 1u8 }
+        if !check_scan_pkg_group(pjoin(root, "packages/engine"), false, .None, mut names, mut tiers, mut is_mod, mut raw_deps) { return 1u8 }
+        if !check_scan_pkg_group(pjoin(root, "packages/agent"), false, .None, mut names, mut tiers, mut is_mod, mut raw_deps) { return 1u8 }
+        if !check_add_pkg_dir(pjoin(root, "packages/sdk"), "sdk", false, .None, mut names, mut tiers, mut is_mod, mut raw_deps) { return 1u8 }
+        if !check_add_pkg_dir(pjoin(root, "packages/runtime"), "runtime", false, .None, mut names, mut tiers, mut is_mod, mut raw_deps) { return 1u8 }
+        if !check_scan_pkg_group(pjoin(root, "kits"), false, .Some(4u32), mut names, mut tiers, mut is_mod, mut raw_deps) { return 1u8 }
+        if !check_scan_pkg_group(pjoin(root, "mods"), true, .Some(5u32), mut names, mut tiers, mut is_mod, mut raw_deps) { return 1u8 }
+        if !check_scan_pkg_group(pjoin(root, "examples"), true, .Some(5u32), mut names, mut tiers, mut is_mod, mut raw_deps) { return 1u8 }
+        if !check_add_pkg_dir(pjoin(root, "cli"), "cli", false, .None, mut names, mut tiers, mut is_mod, mut raw_deps) { return 1u8 }
+    }
 
     if names.len() == 0u64 {
         err_line("error: no Marrow package.blood manifests found under ${root}")
@@ -925,16 +1331,36 @@ priv fn cmd_check(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
         .None => (),
     }
 
+    let violations: Vec<WiringViolation> = if strict_wiring {
+        scan_strict_wiring(root)
+    } else {
+        Vec.new<WiringViolation>()
+    }
+
     if as_json {
-        let jb: std.bytes.Bytes = std.bytes.Bytes.new()
-        jb.push_str("{\"ok\":true,\"packages\":")
-        jb.push_u64(names.len())
-        jb.push_str(",\"edges\":")
-        jb.push_u64(edges.len())
-        jb.push_str(",\"cycles\":0,\"upward_deps\":0}")
-        out_line(bytes_to_str_lossy(jb))
+        out_line(format_check_json(names.len(), edges.len(), strict_wiring, violations))
     } else {
         out_line("ok: DAG verified (${names.len()} packages, ${edges.len()} edges, 0 cycles, 0 upward deps)")
+        if strict_wiring {
+            if violations.len() == 0u64 {
+                out_line("ok: strict-wiring verified (0 violations)")
+            } else {
+                let vi: u64 = 0u64
+                while vi < violations.len() {
+                    if violations[vi].line > 0u64 {
+                        err_line("${violations[vi].path}:${violations[vi].line}: [${violations[vi].rule}] ${violations[vi].message}")
+                    } else {
+                        err_line("${violations[vi].path}: [${violations[vi].rule}] ${violations[vi].message}")
+                    }
+                    vi += 1u64
+                }
+                err_line("error: strict-wiring found ${violations.len()} violation(s)")
+            }
+        }
+    }
+
+    if strict_wiring && violations.len() > 0u64 {
+        return 1u8
     }
 
     if run_blood {
@@ -1255,7 +1681,7 @@ priv fn cmd_skill() -> u8 needs { std.sys.Stdio } {
     0u8
 }
 
-test "cli_check_package_tier_all_63_and_no_override" {
+test "cli_check_package_tier_all_75_and_no_override" {
     let t0: Vec<str> = [
         "wire", "pack", "math", "image", "sys", "resource", "graph", "thermo", "nbt",
         "text", "cmd", "semver", "audio", "font", "zip", "input", "expr", "theme", "http", "bcfg",
@@ -1274,7 +1700,7 @@ test "cli_check_package_tier_all_63_and_no_override" {
         "perf_terrain", "perf_batch", "perf_startup", "perf_sim", "c2me",
     ]
     let t6: Vec<str> = ["runtime"]
-    assert t0.len() + t1.len() + t2.len() + t3.len() + t4.len() + t5.len() + t6.len() == 74u64
+    assert t0.len() + t1.len() + t2.len() + t3.len() + t4.len() + t5.len() + t6.len() == 75u64
 
     let i: u64 = 0u64
     while i < t0.len() { assert package_tier(t0[i], false) == .Some(0u32); i += 1u64 }
@@ -1297,6 +1723,7 @@ test "cli_check_package_tier_all_63_and_no_override" {
     assert package_tier("marrow", true) == .Some(2u32)
     assert package_tier("ui", true) == .Some(3u32)
     assert package_tier("kit_vanilla", true) == .Some(4u32)
+    assert package_tier("mui", true) == .Some(4u32)
     assert package_tier("cli", true) == .Some(4u32)
     assert package_tier("runtime", true) == .Some(6u32)
     assert package_tier("sim", false) is .None
@@ -1347,4 +1774,106 @@ test "cli_skill_markdown_no_em_dash_and_sdk_v2" {
     assert !sk.contains("set_pack")
     assert !sk.contains("marrow.Sim.")
     assert !sk.contains("42")
+}
+
+test "cli_new_cmd_writes_unloaded_and_strict_wiring" {
+    provide {
+        std.sys.SystemStdio,
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemClock,
+        std.sys.SystemProcess,
+        sys.SysC,
+    } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-check-strict-unit-tmp")
+        let _pre_rm: bool = try { std.sys.Fs.remove_tree(base)?; true } catch { std.sys.IoError { .. } => false }
+        defer {
+            let _post_rm: bool = try { std.sys.Fs.remove_tree(base)?; true } catch { std.sys.IoError { .. } => false }
+        }
+
+        // 1. Standalone `marrow new` writes `unloaded: ["marrow.blood"]` into package.blood.
+        let solo_mod: str = pjoin(base, "solo-mod")
+        assert cmd_new(["new", "solo-mod", "--dir", solo_mod.clone()]) == 0u8
+        let solo_pkg: str = match fs_read_text(pjoin(solo_mod, "package.blood")) {
+            .Some(t) => t,
+            .None => "",
+        }
+        assert solo_pkg.contains("unloaded: [\"marrow.blood\"]")
+
+        // 2. Clean workspace.blood checkout passes both default check and --strict-wiring.
+        let ws: str = pjoin(base, "ws")
+        assert fs_write_text(pjoin(ws, "workspace.blood"), "Workspace {\n    members: [\n        \"packages/core/wire\",\n        \"packages/core/pack\",\n        \"packages/sdk\",\n    ]\n}\n")
+        assert fs_write_text(pjoin(ws, "packages/core/wire/package.blood"), "Package {\n    name: \"wire\"\n    caps: []\n    deps: []\n}\n")
+        assert fs_write_text(pjoin(ws, "packages/core/wire/lib.blood"), "namespace wire\npub fn read_u32_le() -> u32 { 0u32 }\npub fn hex_nibble(n: u8) -> u8 { n }\n")
+        assert fs_write_text(pjoin(ws, "packages/core/pack/package.blood"), "Package {\n    name: \"pack\"\n    caps: []\n    deps: []\n}\n")
+        let magic_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        magic_buf.push_str("namespace pack\npriv const M: str = \"")
+        magic_buf.push_str("CLOT")
+        magic_buf.push_str("IMG1\"\n")
+        assert fs_write_text(pjoin(ws, "packages/core/pack/lib.blood"), bytes_to_str_lossy(magic_buf))
+        assert fs_write_text(pjoin(ws, "packages/sdk/package.blood"), "Package {\n    name: \"marrow\"\n    caps: []\n    deps: [\n        Dep { name: \"wire\", caps: [] },\n    ]\n}\n")
+        assert fs_write_text(pjoin(ws, "site/app.ts"), "export const ok = true;\n")
+        assert fs_write_text(pjoin(ws, "host/build.sh"), "echo ok\n")
+
+        assert cmd_check(["check", ws.clone()]) == 0u8
+        assert cmd_check(["check", ws.clone(), "--strict-wiring"]) == 0u8
+        assert cmd_check(["check", ws.clone(), "--strict-wiring", "--json"]) == 0u8
+
+        // 3. Inject one violation per rule: default check still exits 0; --strict-wiring exits 1.
+        let bad_blood: std.bytes.Bytes = std.bytes.Bytes.new()
+        bad_blood.push_str("namespace marrow\n")
+        bad_blood.push_str("priv fn read_u32_le() -> u32 { 0u32 }\n")
+        bad_blood.push_str("priv fn my_hex_nibble(x: u8) -> u8 { x }\n")
+        bad_blood.push_str("priv const BAD_M: str = \"")
+        bad_blood.push_str("CLOT")
+        bad_blood.push_str("IMG1\"\n")
+        bad_blood.push_str("priv const BAD_P: str = \"C:")
+        bad_blood.push_str("\\\\Users\\\\dev\\\\x\"\n")
+        bad_blood.push_str("// bad ")
+        bad_blood.push_byte(0xE2u8)
+        bad_blood.push_byte(0x80u8)
+        bad_blood.push_byte(0x94u8)
+        bad_blood.push_str(" dash\n")
+        bad_blood.push_str("// comment C:")
+        bad_blood.push_str("\\Users\\ignored\\y\n")
+        assert fs_write_text(pjoin(ws, "packages/sdk/lib.blood"), bytes_to_str_lossy(bad_blood))
+        assert fs_write_text(pjoin(ws, "tools/extra.ts"), "console.log(1);\n")
+
+        assert cmd_check(["check", ws.clone()]) == 0u8
+        let vs: Vec<WiringViolation> = scan_strict_wiring(ws)
+        assert vs.len() == 6u64
+        let has_endian: bool = false
+        let has_hex: bool = false
+        let has_clot: bool = false
+        let has_path: bool = false
+        let has_em: bool = false
+        let has_script: bool = false
+        let vi: u64 = 0u64
+        while vi < vs.len() {
+            if vs[vi].rule == "endian_helper" && vs[vi].line == 2u64 { has_endian = true }
+            if vs[vi].rule == "hex_nibble" && vs[vi].line == 3u64 { has_hex = true }
+            if vs[vi].rule == "clot_magic" && vs[vi].line == 4u64 { has_clot = true }
+            if vs[vi].rule == "hardcoded_user_path" && vs[vi].line == 5u64 { has_path = true }
+            if vs[vi].rule == "em_dash" && vs[vi].line == 6u64 { has_em = true }
+            if vs[vi].rule == "non_blood_script" && vs[vi].path == "tools/extra.ts" { has_script = true }
+            vi += 1u64
+        }
+        assert has_endian && has_hex && has_clot && has_path && has_em && has_script
+        assert cmd_check(["check", ws.clone(), "--strict-wiring"]) == 1u8
+        assert cmd_check(["check", ws.clone(), "--strict-wiring", "--json"]) == 1u8
+
+        let js: str = format_check_json(3u64, 1u64, true, vs)
+        assert is_valid_json_text(js)
+        assert js.contains("\"ok\":false")
+        assert js.contains("\"violations\":6")
+
+        // 4. `marrow new` inside workspace emits workspace-relative unloaded path.
+        let nested_mod: str = pjoin(ws, "mods/demo")
+        assert cmd_new(["new", "demo", "--dir", nested_mod.clone()]) == 0u8
+        let nested_pkg: str = match fs_read_text(pjoin(nested_mod, "package.blood")) {
+            .Some(t) => t,
+            .None => "",
+        }
+        assert nested_pkg.contains("unloaded: [\"mods/demo/marrow.blood\"]")
+    }
 }

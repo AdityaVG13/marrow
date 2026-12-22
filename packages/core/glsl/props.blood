@@ -1,0 +1,1302 @@
+namespace glsl
+
+// Parsers for `shaders/shaders.properties`, `shaders/block.properties`,
+// and GLSL `RENDERTARGETS` / `DRAWBUFFERS` block-comment directives.
+
+/// Maximum recursion depth when expanding `profile.A = profile.B ...` chains.
+priv const MAX_PROFILE_DEPTH: u32 = 16u32
+
+/// OpenGL blend factor `GL_ZERO` (`0x0000`).
+pub const BLEND_ZERO: u16 = 0x0000u16
+/// OpenGL blend factor `GL_ONE` (`0x0001`).
+pub const BLEND_ONE: u16 = 0x0001u16
+/// OpenGL blend factor `GL_SRC_COLOR` (`0x0300`).
+pub const BLEND_SRC_COLOR: u16 = 0x0300u16
+/// OpenGL blend factor `GL_ONE_MINUS_SRC_COLOR` (`0x0301`).
+pub const BLEND_ONE_MINUS_SRC_COLOR: u16 = 0x0301u16
+/// OpenGL blend factor `GL_SRC_ALPHA` (`0x0302`).
+pub const BLEND_SRC_ALPHA: u16 = 0x0302u16
+/// OpenGL blend factor `GL_ONE_MINUS_SRC_ALPHA` (`0x0303`).
+pub const BLEND_ONE_MINUS_SRC_ALPHA: u16 = 0x0303u16
+/// OpenGL blend factor `GL_DST_ALPHA` (`0x0304`).
+pub const BLEND_DST_ALPHA: u16 = 0x0304u16
+/// OpenGL blend factor `GL_ONE_MINUS_DST_ALPHA` (`0x0305`).
+pub const BLEND_ONE_MINUS_DST_ALPHA: u16 = 0x0305u16
+/// OpenGL blend factor `GL_DST_COLOR` (`0x0306`).
+pub const BLEND_DST_COLOR: u16 = 0x0306u16
+/// OpenGL blend factor `GL_ONE_MINUS_DST_COLOR` (`0x0307`).
+pub const BLEND_ONE_MINUS_DST_COLOR: u16 = 0x0307u16
+/// OpenGL blend factor `GL_SRC_ALPHA_SATURATE` (`0x0308`).
+pub const BLEND_SRC_ALPHA_SATURATE: u16 = 0x0308u16
+/// OpenGL blend factor `GL_CONSTANT_COLOR` (`0x8001`).
+pub const BLEND_CONSTANT_COLOR: u16 = 0x8001u16
+/// OpenGL blend factor `GL_ONE_MINUS_CONSTANT_COLOR` (`0x8002`).
+pub const BLEND_ONE_MINUS_CONSTANT_COLOR: u16 = 0x8002u16
+/// OpenGL blend factor `GL_CONSTANT_ALPHA` (`0x8003`).
+pub const BLEND_CONSTANT_ALPHA: u16 = 0x8003u16
+/// OpenGL blend factor `GL_ONE_MINUS_CONSTANT_ALPHA` (`0x8004`).
+pub const BLEND_ONE_MINUS_CONSTANT_ALPHA: u16 = 0x8004u16
+
+/// Tri-state boolean property used in `shaders.properties` (`default`, `true`, `false`).
+@derive(Copy, Eq)
+pub enum TriBool {
+    /// Inherit the engine or user default setting.
+    Default,
+    /// Explicitly enabled by the shaderpack.
+    True,
+    /// Explicitly disabled by the shaderpack.
+    False,
+}
+
+/// Cloud rendering preference from `clouds` in `shaders.properties`.
+@derive(Copy, Eq)
+pub enum CloudsMode {
+    /// Inherit the vanilla/user cloud setting.
+    Default,
+    /// Disable clouds (`off`).
+    Off,
+    /// Flat fast clouds (`fast`).
+    Fast,
+    /// Volumetric fancy clouds (`fancy`).
+    Fancy,
+}
+
+/// Alpha-test comparison function from `alphaTest.<pass>`.
+@derive(Copy, Eq)
+pub enum AlphaFunc {
+    /// Alpha test disabled (`off`).
+    Off,
+    /// Never passes (`NEVER`).
+    Never,
+    /// Passes when `alpha < ref` (`LESS`).
+    Less,
+    /// Passes when `alpha == ref` (`EQUAL`).
+    Equal,
+    /// Passes when `alpha <= ref` (`LEQUAL`).
+    Lequal,
+    /// Passes when `alpha > ref` (`GREATER`).
+    Greater,
+    /// Passes when `alpha != ref` (`NOTEQUAL`).
+    Notequal,
+    /// Passes when `alpha >= ref` (`GEQUAL`).
+    Gequal,
+    /// Always passes (`ALWAYS`).
+    Always,
+}
+
+/// Single `profile.<NAME>` definition from `shaders.properties`.
+@derive(Eq)
+pub struct ProfileDef {
+    /// Profile identifier without the `"profile."` prefix (for example `"HIGH"`).
+    pub name: str,
+    /// Raw whitespace-separated directive tokens (`OPT`, `!OPT`, `OPT=val`, or `profile.BASE`).
+    pub tokens: Vec<str>,
+}
+
+/// Named token list used for `screen.<NAME>` subscreen definitions.
+@derive(Eq)
+pub struct NamedTokens {
+    /// Section name without the `"screen."` prefix.
+    pub name: str,
+    /// Whitespace-separated option or subscreen tokens.
+    pub tokens: Vec<str>,
+}
+
+/// Custom texture binding from `texture.<stage>.<sampler> = <path> ...`.
+@derive(Eq)
+pub struct TextureBinding {
+    /// Target stage group (for example `"gbuffers"`, `"composite"`, or `"shadow"`).
+    pub stage: str,
+    /// Sampler uniform name in GLSL (for example `"noisetex"` or `"depthtex0"`).
+    pub sampler: str,
+    /// First token of the value specifying the texture path relative to `shaders/`.
+    pub path: str,
+    /// Full trimmed value string (including optional raw texture dimensions and format).
+    pub raw_spec: str,
+}
+
+/// Per-pass alpha test override from `alphaTest.<pass>`.
+@derive(Eq)
+pub struct PassAlphaTest {
+    /// Pass name (for example `"gbuffers_terrain"`).
+    pub pass: str,
+    /// Comparison function (or `.Off` when disabled).
+    pub func: AlphaFunc,
+    /// Reference threshold in `[0.0, 1.0]` (`0.0` when disabled).
+    pub reference: f32,
+}
+
+/// Per-pass (or per-buffer) blend mode override from `blend.<pass>[.colortexN]`.
+@derive(Eq)
+pub struct PassBlend {
+    /// Pass name (for example `"gbuffers_water"`).
+    pub pass: str,
+    /// Logical `colortex` index (`0..=15`), or `-1` when applying to all draw buffers.
+    pub buffer: i8,
+    /// `false` when set to `off`, `true` when blending is enabled.
+    pub enabled: bool,
+    /// Source RGB OpenGL blend factor (`BLEND_*`).
+    pub src_rgb: u16,
+    /// Destination RGB OpenGL blend factor (`BLEND_*`).
+    pub dst_rgb: u16,
+    /// Source alpha OpenGL blend factor (`BLEND_*`).
+    pub src_alpha: u16,
+    /// Destination alpha OpenGL blend factor (`BLEND_*`).
+    pub dst_alpha: u16,
+}
+
+/// Explicit ping-pong flip override from `flip.<pass>.colortexN = true/false`.
+@derive(Eq)
+pub struct FlipOverride {
+    /// Pass name (for example `"composite1"`).
+    pub pass: str,
+    /// Logical `colortex` index (`0..=15`).
+    pub buffer: u8,
+    /// `true` to force a flip after `pass`, `false` to suppress flipping.
+    pub flip: bool,
+}
+
+/// Explicit render-target sizing override from `size.buffer.colortexN = <w> <h>`.
+@derive(Copy, Eq)
+pub struct BufferSizeSpec {
+    /// Logical `colortex` index (`0..=15`).
+    pub buffer: u8,
+    /// `true` when sized by floating-point scale relative to the viewport; `false` for exact pixels.
+    pub is_relative: bool,
+    /// Horizontal scale factor when `is_relative` is `true` (else `0.0`).
+    pub scale_x: f32,
+    /// Vertical scale factor when `is_relative` is `true` (else `0.0`).
+    pub scale_y: f32,
+    /// Absolute width in pixels when `is_relative` is `false` (else `0`).
+    pub width: u32,
+    /// Absolute height in pixels when `is_relative` is `false` (else `0`).
+    pub height: u32,
+}
+
+/// Unrecognized key-value pair preserved from `shaders.properties`.
+@derive(Eq)
+pub struct PropEntry {
+    /// Property key.
+    pub key: str,
+    /// Unescaped trimmed property value.
+    pub value: str,
+}
+
+/// Parsed representation of `shaders/shaders.properties`.
+pub struct ShaderProps {
+    /// All `profile.<NAME>` definitions in last-write-wins order.
+    pub profiles: Vec<ProfileDef>,
+    /// Root `screen` option layout tokens.
+    pub screen: Vec<str>,
+    /// Subscreen `screen.<NAME>` option layout definitions.
+    pub subscreens: Vec<NamedTokens>,
+    /// Option names listed under `sliders`.
+    pub sliders: Vec<str>,
+    /// Custom sampler bindings from `texture.<stage>.<sampler>`.
+    pub textures: Vec<TextureBinding>,
+    /// Alpha test overrides from `alphaTest.<pass>`.
+    pub alpha_tests: Vec<PassAlphaTest>,
+    /// Blend mode overrides from `blend.<pass>[.colortexN]`.
+    pub blends: Vec<PassBlend>,
+    /// Ping-pong flip overrides from `flip.<pass>.colortexN`.
+    pub flips: Vec<FlipOverride>,
+    /// Buffer sizing overrides from `size.buffer.colortexN`.
+    pub buffer_sizes: Vec<BufferSizeSpec>,
+    /// Cloud rendering mode (`clouds`).
+    pub clouds: CloudsMode,
+    /// Vanilla directional face lighting toggle (`oldLighting`).
+    pub old_lighting: TriBool,
+    /// Legacy held-item lighting toggle (`oldHandLight`).
+    pub old_hand_light: TriBool,
+    /// Terrain shadow casting toggle (`shadowTerrain`).
+    pub shadow_terrain: TriBool,
+    /// Entity shadow casting toggle (`shadowEntities`).
+    pub shadow_entities: TriBool,
+    /// Block-entity shadow casting toggle (`shadowBlockEntities`).
+    pub shadow_block_entities: TriBool,
+    /// Separate ambient occlusion vertex channel toggle (`separateAo`).
+    pub separate_ao: TriBool,
+    /// Vanilla underwater overlay toggle (`underwaterOverlay`).
+    pub underwater_overlay: TriBool,
+    /// Vanilla sun rendering toggle (`sun`).
+    pub sun: TriBool,
+    /// Vanilla moon rendering toggle (`moon`).
+    pub moon: TriBool,
+    /// Vanilla starfield rendering toggle (`stars`).
+    pub stars: TriBool,
+    /// Vanilla screen-edge vignette toggle (`vignette`).
+    pub vignette: TriBool,
+    /// Additional unrecognized properties retained verbatim.
+    pub extras: Vec<PropEntry>,
+}
+
+/// Returns a `ShaderProps` initialized to empty collections and `.Default` flags.
+pub fn ShaderProps.new() -> ShaderProps {
+    ShaderProps {
+        profiles: Vec.new<ProfileDef>(),
+        screen: Vec.new<str>(),
+        subscreens: Vec.new<NamedTokens>(),
+        sliders: Vec.new<str>(),
+        textures: Vec.new<TextureBinding>(),
+        alpha_tests: Vec.new<PassAlphaTest>(),
+        blends: Vec.new<PassBlend>(),
+        flips: Vec.new<FlipOverride>(),
+        buffer_sizes: Vec.new<BufferSizeSpec>(),
+        clouds: .Default,
+        old_lighting: .Default,
+        old_hand_light: .Default,
+        shadow_terrain: .Default,
+        shadow_entities: .Default,
+        shadow_block_entities: .Default,
+        separate_ao: .Default,
+        underwater_overlay: .Default,
+        sun: .Default,
+        moon: .Default,
+        stars: .Default,
+        vignette: .Default,
+        extras: Vec.new<PropEntry>(),
+    }
+}
+
+/// Single block-state property filter inside `block.properties` (such as `waterlogged=true`).
+@derive(Eq)
+pub struct BlockPropFilter {
+    /// Block-state property key (for example `"waterlogged"`).
+    pub key: str,
+    /// Required property value (for example `"true"`).
+    pub value: str,
+}
+
+/// Single mapping from a Minecraft block ID (plus optional state filters) to `mc_Entity.x`.
+@derive(Eq)
+pub struct BlockMapping {
+    /// Canonical namespaced block ID (for example `"minecraft:water"`).
+    pub block_id: str,
+    /// Integer ID written to `mc_Entity.x` in vertex shaders.
+    pub entity_id: i32,
+    /// Optional block-state property filters (empty matches any state).
+    pub properties: Vec<BlockPropFilter>,
+}
+
+/// Parsed representation of `shaders/block.properties`.
+pub struct BlockIdTable {
+    /// All parsed block mappings in source order.
+    pub mappings: Vec<BlockMapping>,
+}
+
+/// Returns an empty `BlockIdTable`.
+pub fn BlockIdTable.new() -> BlockIdTable {
+    BlockIdTable {
+        mappings: Vec.new<BlockMapping>(),
+    }
+}
+
+/// Returns the number of block mappings stored in `table`.
+pub fn BlockIdTable.len(table: BlockIdTable) -> u64 {
+    table.mappings.len()
+}
+
+/// Looks up the `mc_Entity.x` ID for `block_id` and active block-state `props`.
+///
+/// Bare names without `:` are normalized to `"minecraft:<name>"`. When multiple rules
+/// match, the rule with the most property filters wins (ties broken by first match).
+pub fn BlockIdTable.lookup(
+    table: BlockIdTable,
+    block_id: str,
+    props: [BlockPropFilter],
+) -> Option<i32> {
+    let norm: str = normalize_block_id(block_id)
+    let best_id: i32 = 0i32
+    let best_spec: u64 = 0u64
+    let found: bool = false
+    let i: u64 = 0u64
+    while i < table.mappings.len() {
+        if table.mappings.get_view(i) is .Some(m) {
+            if m.block_id == norm {
+                let pcount: u64 = m.properties.len()
+                if (!found || pcount > best_spec) && block_filters_match(m.properties.view_of(), props) {
+                    found = true
+                    best_spec = pcount
+                    best_id = m.entity_id
+                }
+            }
+        }
+        i += 1u64
+    }
+    if found {
+        .Some(best_id)
+    } else {
+        .None
+    }
+}
+
+/// Returns `true` when every required filter in `need` matches an entry in `have`.
+priv fn block_filters_match(need: [BlockPropFilter], have: [BlockPropFilter]) -> bool {
+    let i: u64 = 0u64
+    while i < need.len() {
+        let matched: bool = false
+        let j: u64 = 0u64
+        while j < have.len() {
+            if have[j].key == need[i].key && have[j].value == need[i].value {
+                matched = true
+                break
+            }
+            j += 1u64
+        }
+        if !matched {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Prefixes `id` with `"minecraft:"` when it contains no `:` namespace separator.
+priv fn normalize_block_id(id: str) -> str {
+    let raw: [u8] = id
+    let colon: u64 = std.bytes.find_byte(raw, 0u64, raw.len(), ':')
+    if colon < raw.len() {
+        id.clone()
+    } else {
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(10u64 + raw.len())
+        b.push_str("minecraft:")
+        b.push_bytes(raw)
+        bytes_buf_to_str(b)
+    }
+}
+
+/// Parsed `RENDERTARGETS` or `DRAWBUFFERS` output layout for a fragment shader.
+@derive(Copy, Eq)
+pub struct DrawBufferDirective {
+    /// `true` when an explicit directive was found in the shader source.
+    pub present: bool,
+    /// `true` when the winning directive was `RENDERTARGETS` rather than `DRAWBUFFERS`.
+    pub is_rendertargets: bool,
+    /// Number of entries populated in `buffers` (`0..=8`).
+    pub count: u8,
+    /// Logical `colortex` index per MRT slot (`0..=15`), or `-1` for disabled/unused slots.
+    pub buffers: [i8; 8],
+}
+
+/// Returns an empty `DrawBufferDirective` with all eight slots disabled (`-1`).
+pub fn DrawBufferDirective.empty() -> DrawBufferDirective {
+    DrawBufferDirective {
+        present: false,
+        is_rendertargets: false,
+        count: 0u8,
+        buffers: [-1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8],
+    }
+}
+
+/// Maps a color buffer name byte slice (`colortex0`..`colortex15` or legacy aliases `gcolor`,
+/// `gdepth`, `gnormal`, `composite`, `gaux1`..`gaux4`) to its index `0..=15`.
+priv fn parse_colortex_index_bytes(raw: [u8]) -> Option<u8> {
+    if starts_at(raw, 0u64, "colortex") && raw.len() > 8u64 {
+        let idx: u64 = parse_u64_strict(raw[8u64..raw.len()])?
+        if idx <= 15u64 {
+            return .Some(idx.to_u8())
+        }
+        return .None
+    }
+    if std.bytes.eq(raw, "gcolor") {
+        .Some(0u8)
+    } else if std.bytes.eq(raw, "gdepth") {
+        .Some(1u8)
+    } else if std.bytes.eq(raw, "gnormal") {
+        .Some(2u8)
+    } else if std.bytes.eq(raw, "composite") {
+        .Some(3u8)
+    } else if std.bytes.eq(raw, "gaux1") {
+        .Some(4u8)
+    } else if std.bytes.eq(raw, "gaux2") {
+        .Some(5u8)
+    } else if std.bytes.eq(raw, "gaux3") {
+        .Some(6u8)
+    } else if std.bytes.eq(raw, "gaux4") {
+        .Some(7u8)
+    } else {
+        .None
+    }
+}
+
+/// Maps a color buffer name (`"colortex0"`..`"colortex15"` or legacy alias) to `0..=15`.
+pub fn parse_colortex_index(name: str) -> Option<u8> {
+    let raw: [u8] = std.bytes.trim_ascii(name)
+    parse_colortex_index_bytes(raw)
+}
+
+/// Maps an OpenGL blend factor token (with or without `"GL_"` prefix) to `BLEND_*`.
+pub fn parse_blend_factor(tok: str) -> Option<u16> {
+    let raw: [u8] = std.bytes.trim_ascii(tok)
+    let core: [u8] = if raw.len() > 3u64 && ascii_eq_ci(raw[0u64..3u64], "GL_") {
+        raw[3u64..raw.len()]
+    } else {
+        raw
+    }
+    if ascii_eq_ci(core, "ZERO") {
+        .Some(BLEND_ZERO)
+    } else if ascii_eq_ci(core, "ONE") {
+        .Some(BLEND_ONE)
+    } else if ascii_eq_ci(core, "SRC_COLOR") {
+        .Some(BLEND_SRC_COLOR)
+    } else if ascii_eq_ci(core, "ONE_MINUS_SRC_COLOR") {
+        .Some(BLEND_ONE_MINUS_SRC_COLOR)
+    } else if ascii_eq_ci(core, "SRC_ALPHA") {
+        .Some(BLEND_SRC_ALPHA)
+    } else if ascii_eq_ci(core, "ONE_MINUS_SRC_ALPHA") {
+        .Some(BLEND_ONE_MINUS_SRC_ALPHA)
+    } else if ascii_eq_ci(core, "DST_ALPHA") {
+        .Some(BLEND_DST_ALPHA)
+    } else if ascii_eq_ci(core, "ONE_MINUS_DST_ALPHA") {
+        .Some(BLEND_ONE_MINUS_DST_ALPHA)
+    } else if ascii_eq_ci(core, "DST_COLOR") {
+        .Some(BLEND_DST_COLOR)
+    } else if ascii_eq_ci(core, "ONE_MINUS_DST_COLOR") {
+        .Some(BLEND_ONE_MINUS_DST_COLOR)
+    } else if ascii_eq_ci(core, "SRC_ALPHA_SATURATE") {
+        .Some(BLEND_SRC_ALPHA_SATURATE)
+    } else if ascii_eq_ci(core, "CONSTANT_COLOR") {
+        .Some(BLEND_CONSTANT_COLOR)
+    } else if ascii_eq_ci(core, "ONE_MINUS_CONSTANT_COLOR") {
+        .Some(BLEND_ONE_MINUS_CONSTANT_COLOR)
+    } else if ascii_eq_ci(core, "CONSTANT_ALPHA") {
+        .Some(BLEND_CONSTANT_ALPHA)
+    } else if ascii_eq_ci(core, "ONE_MINUS_CONSTANT_ALPHA") {
+        .Some(BLEND_ONE_MINUS_CONSTANT_ALPHA)
+    } else {
+        .None
+    }
+}
+
+/// Parses an `AlphaFunc` keyword (with or without `"GL_"` prefix).
+priv fn parse_alpha_func(tok: str) -> Option<AlphaFunc> {
+    let raw: [u8] = std.bytes.trim_ascii(tok)
+    let core: [u8] = if raw.len() > 3u64 && ascii_eq_ci(raw[0u64..3u64], "GL_") {
+        raw[3u64..raw.len()]
+    } else {
+        raw
+    }
+    if ascii_eq_ci(core, "OFF") {
+        .Some(.Off)
+    } else if ascii_eq_ci(core, "NEVER") {
+        .Some(.Never)
+    } else if ascii_eq_ci(core, "LESS") {
+        .Some(.Less)
+    } else if ascii_eq_ci(core, "EQUAL") {
+        .Some(.Equal)
+    } else if ascii_eq_ci(core, "LEQUAL") {
+        .Some(.Lequal)
+    } else if ascii_eq_ci(core, "GREATER") {
+        .Some(.Greater)
+    } else if ascii_eq_ci(core, "NOTEQUAL") {
+        .Some(.Notequal)
+    } else if ascii_eq_ci(core, "GEQUAL") {
+        .Some(.Gequal)
+    } else if ascii_eq_ci(core, "ALWAYS") {
+        .Some(.Always)
+    } else {
+        .None
+    }
+}
+
+/// Parses a `TriBool` string (`"true"`, `"false"`, `"default"`).
+priv fn parse_tri_bool(val: str) -> Option<TriBool> {
+    let raw: [u8] = std.bytes.trim_ascii(val)
+    if ascii_eq_ci(raw, "true") {
+        .Some(.True)
+    } else if ascii_eq_ci(raw, "false") {
+        .Some(.False)
+    } else if ascii_eq_ci(raw, "default") {
+        .Some(.Default)
+    } else {
+        .None
+    }
+}
+
+/// Parses a `CloudsMode` string (`"off"`, `"fast"`, `"fancy"`, `"default"`).
+priv fn parse_clouds_mode(val: str) -> Option<CloudsMode> {
+    let raw: [u8] = std.bytes.trim_ascii(val)
+    if ascii_eq_ci(raw, "off") {
+        .Some(.Off)
+    } else if ascii_eq_ci(raw, "fast") {
+        .Some(.Fast)
+    } else if ascii_eq_ci(raw, "fancy") {
+        .Some(.Fancy)
+    } else if ascii_eq_ci(raw, "default") {
+        .Some(.Default)
+    } else {
+        .None
+    }
+}
+
+/// Returns `true` when `line` ends with an odd number of consecutive backslashes.
+priv fn ends_with_odd_backslashes(line: [u8]) -> bool {
+    let count: u64 = 0u64
+    let i: u64 = line.len()
+    while i > 0u64 && line[i - 1u64] == CH_BSLASH {
+        count += 1u64
+        i -= 1u64
+    }
+    (count & 1u64) == 1u64
+}
+
+/// Splits a Java `.properties` document into logical `(key, value)` entries,
+/// joining backslash-continued lines and skipping blank, `#`, and `!` lines.
+priv fn collect_properties_lines(src: str) -> Vec<PropEntry> {
+    let raw: [u8] = strip_bom(src)
+    let n: u64 = raw.len()
+    let out: Vec<PropEntry> = Vec.new<PropEntry>()
+    let pos: u64 = 0u64
+    let logical: std.bytes.Bytes = std.bytes.Bytes.new()
+
+    while pos < n {
+        let nl: u64 = std.bytes.find_byte(raw, pos, n, 10u8)
+        let line_end: u64 = if nl > pos && raw[nl - 1u64] == 13u8 { nl - 1u64 } else { nl }
+        let line: [u8] = raw[pos..line_end]
+        let ls: u64 = skip_hspace(line, 0u64, line.len())
+        if ls < line.len() && line[ls] != '#' && line[ls] != '!' {
+            logical.clear()
+            let cur_line: [u8] = line[ls..line.len()]
+            let cur_nl: u64 = nl
+            loop {
+                if ends_with_odd_backslashes(cur_line) {
+                    if cur_line.len() > 1u64 {
+                        logical.push_bytes(cur_line[0u64..cur_line.len() - 1u64])
+                    }
+                    if cur_nl >= n {
+                        break
+                    }
+                    let next_pos: u64 = cur_nl + 1u64
+                    cur_nl = std.bytes.find_byte(raw, next_pos, n, 10u8)
+                    let next_end: u64 = if cur_nl > next_pos && raw[cur_nl - 1u64] == 13u8 {
+                        cur_nl - 1u64
+                    } else {
+                        cur_nl
+                    }
+                    let trimmed_start: u64 = skip_hspace(raw, next_pos, next_end)
+                    cur_line = raw[trimmed_start..next_end]
+                } else {
+                    if cur_line.len() > 0u64 {
+                        logical.push_bytes(cur_line)
+                    }
+                    break
+                }
+            }
+            nl = cur_nl
+            if split_prop_kv(logical.view_of()) is .Some(entry) {
+                out.push(move entry)
+            }
+        }
+        if nl >= n {
+            break
+        }
+        pos = nl + 1u64
+    }
+    out
+}
+
+/// Splits a single logical `.properties` line on the first unescaped `=` or `:` (or whitespace).
+priv fn split_prop_kv(line: [u8]) -> Option<PropEntry> {
+    let n: u64 = line.len()
+    let i: u64 = 0u64
+    let sep: u64 = n
+    let escaped: bool = false
+    while i < n {
+        let c: u8 = line[i]
+        if escaped {
+            escaped = false
+        } else if c == CH_BSLASH {
+            escaped = true
+        } else if c == '=' || c == ':' {
+            sep = i
+            break
+        }
+        i += 1u64
+    }
+    if sep >= n {
+        return .None
+    }
+    let key_raw: [u8] = std.bytes.trim_ascii(line[0u64..sep])
+    if key_raw.len() == 0u64 {
+        return .None
+    }
+    let val_raw: [u8] = std.bytes.trim_ascii(line[sep + 1u64..n])
+    .Some(PropEntry {
+        key: unescape_prop_bytes(key_raw),
+        value: unescape_prop_bytes(val_raw),
+    })
+}
+
+/// Unescapes standard Java `.properties` backslash escapes (`\ `, `\\`, `\n`, `\r`, `\t`, `\=`, `\:`).
+priv fn unescape_prop_bytes(raw: [u8]) -> str {
+    let n: u64 = raw.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = raw[i]
+        if c == CH_BSLASH && i + 1u64 < n {
+            let nxt: u8 = raw[i + 1u64]
+            if nxt == 'n' {
+                out.push_byte(10u8)
+            } else if nxt == 'r' {
+                out.push_byte(13u8)
+            } else if nxt == 't' {
+                out.push_byte(9u8)
+            } else {
+                out.push_byte(nxt)
+            }
+            i += 2u64
+        } else {
+            out.push_byte(c)
+            i += 1u64
+        }
+    }
+    bytes_buf_to_str(out)
+}
+
+/// Splits `s` on ASCII whitespace into owned non-empty tokens.
+priv fn split_ws_tokens(s: str) -> Vec<str> {
+    let raw: [u8] = s
+    let n: u64 = raw.len()
+    let out: Vec<str> = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && is_ws(raw[i]) {
+            i += 1u64
+        }
+        let start: u64 = i
+        while i < n && !is_ws(raw[i]) {
+            i += 1u64
+        }
+        if i > start {
+            out.push(raw_to_str(raw[start..i]))
+        }
+    }
+    out
+}
+
+/// Splits `s` on ASCII whitespace while keeping bracketed `[...]` spans intact.
+priv fn split_block_tokens(s: str) -> Vec<str> {
+    let raw: [u8] = s
+    let n: u64 = raw.len()
+    let out: Vec<str> = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && is_ws(raw[i]) {
+            i += 1u64
+        }
+        let start: u64 = i
+        let depth: u32 = 0u32
+        while i < n {
+            let c: u8 = raw[i]
+            if c == '[' {
+                depth += 1u32
+            } else if c == ']' && depth > 0u32 {
+                depth -= 1u32
+            } else if is_ws(c) && depth == 0u32 {
+                break
+            }
+            i += 1u64
+        }
+        if i > start {
+            out.push(raw_to_str(raw[start..i]))
+        }
+    }
+    out
+}
+
+/// Inserts or updates a `ProfileDef` by exact name in `profiles`.
+priv fn upsert_profile(mut profiles: Vec<ProfileDef>, name: str, move tokens: Vec<str>) {
+    let i: u64 = 0u64
+    while i < profiles.len() {
+        if profiles[i].name == name {
+            profiles[i].tokens = move tokens
+            return
+        }
+        i += 1u64
+    }
+    profiles.push(ProfileDef { name: name.clone(), tokens: move tokens })
+}
+
+/// Inserts or updates a `NamedTokens` subscreen by exact name.
+priv fn upsert_subscreen(mut subs: Vec<NamedTokens>, name: str, move tokens: Vec<str>) {
+    let i: u64 = 0u64
+    while i < subs.len() {
+        if subs[i].name == name {
+            subs[i].tokens = move tokens
+            return
+        }
+        i += 1u64
+    }
+    subs.push(NamedTokens { name: name.clone(), tokens: move tokens })
+}
+
+/// Inserts or updates a `FlipOverride` keyed by `(pass, buffer)`.
+priv fn upsert_flip(mut flips: Vec<FlipOverride>, pass: str, buffer: u8, flip: bool) {
+    let i: u64 = 0u64
+    while i < flips.len() {
+        if flips[i].pass == pass && flips[i].buffer == buffer {
+            flips[i].flip = flip
+            return
+        }
+        i += 1u64
+    }
+    flips.push(FlipOverride { pass: pass.clone(), buffer: buffer, flip: flip })
+}
+
+/// Inserts or updates a `PassAlphaTest` keyed by `pass`.
+priv fn upsert_alpha_test(mut list: Vec<PassAlphaTest>, move item: PassAlphaTest) {
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i].pass == item.pass {
+            list[i] = move item
+            return
+        }
+        i += 1u64
+    }
+    list.push(move item)
+}
+
+/// Inserts or updates a `PassBlend` keyed by `(pass, buffer)`.
+priv fn upsert_blend(mut list: Vec<PassBlend>, move item: PassBlend) {
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i].pass == item.pass && list[i].buffer == item.buffer {
+            list[i] = move item
+            return
+        }
+        i += 1u64
+    }
+    list.push(move item)
+}
+
+/// Inserts or updates a `BufferSizeSpec` keyed by `buffer`.
+priv fn upsert_buffer_size(mut list: Vec<BufferSizeSpec>, spec: BufferSizeSpec) {
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i].buffer == spec.buffer {
+            list[i] = spec
+            return
+        }
+        i += 1u64
+    }
+    list.push(spec)
+}
+
+/// Returns `true` when `tok` looks like a floating-point relative scale token.
+priv fn is_float_size_token(tok: str) -> bool {
+    let raw: [u8] = tok
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let c: u8 = raw[i]
+        if c == '.' || c == 'f' || c == 'F' || c == 'e' || c == 'E' {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Parses `shaders/shaders.properties` into a structured `ShaderProps`.
+///
+/// Malformed or unrecognized lines are never fatal; unrecognized keys are preserved in `extras`.
+pub fn parse_shader_properties(src: str) -> ShaderProps {
+    let props: ShaderProps = ShaderProps.new()
+    let entries: Vec<PropEntry> = collect_properties_lines(src)
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let key: str = entries[i].key.clone()
+        let val: str = entries[i].value.clone()
+        let kb: [u8] = key
+
+        if starts_at(kb, 0u64, "profile.") && kb.len() > 8u64 {
+            let pname: str = raw_to_str(kb[8u64..kb.len()])
+            let toks: Vec<str> = split_ws_tokens(val)
+            upsert_profile(mut props.profiles, pname, move toks)
+        } else if key == "screen" {
+            props.screen = split_ws_tokens(val)
+        } else if starts_at(kb, 0u64, "screen.") && kb.len() > 7u64 {
+            let sname: str = raw_to_str(kb[7u64..kb.len()])
+            let toks: Vec<str> = split_ws_tokens(val)
+            upsert_subscreen(mut props.subscreens, sname, move toks)
+        } else if key == "sliders" {
+            props.sliders = split_ws_tokens(val)
+        } else if starts_at(kb, 0u64, "texture.") && kb.len() > 8u64 {
+            let rest: [u8] = kb[8u64..kb.len()]
+            let dot: u64 = std.bytes.find_byte(rest, 0u64, rest.len(), '.')
+            if dot > 0u64 && dot + 1u64 < rest.len() {
+                let stage: str = raw_to_str(rest[0u64..dot])
+                let sampler: str = raw_to_str(rest[dot + 1u64..rest.len()])
+                let toks: Vec<str> = split_ws_tokens(val)
+                if toks.len() > 0u64 {
+                    props.textures.push(TextureBinding {
+                        stage: move stage,
+                        sampler: move sampler,
+                        path: toks[0u64].clone(),
+                        raw_spec: move val,
+                    })
+                }
+            }
+        } else if starts_at(kb, 0u64, "alphaTest.") && kb.len() > 10u64 {
+            let pass: str = raw_to_str(kb[10u64..kb.len()])
+            let toks: Vec<str> = split_ws_tokens(val)
+            if toks.len() >= 1u64 {
+                if parse_alpha_func(toks[0u64]) is .Some(func) {
+                    let ref_val: f32 = if toks.len() >= 2u64 {
+                        match parse_glsl_f32(toks[1u64]) {
+                            .Some(rv) => rv,
+                            .None => 0.0f32,
+                        }
+                    } else {
+                        0.0f32
+                    }
+                    upsert_alpha_test(mut props.alpha_tests, PassAlphaTest {
+                        pass: move pass,
+                        func: func,
+                        reference: ref_val,
+                    })
+                }
+            }
+        } else if starts_at(kb, 0u64, "blend.") && kb.len() > 6u64 {
+            parse_blend_entry(kb[6u64..kb.len()], val, mut props.blends)
+        } else if starts_at(kb, 0u64, "flip.") && kb.len() > 5u64 {
+            let rest: [u8] = kb[5u64..kb.len()]
+            let dot: u64 = std.bytes.find_byte(rest, 0u64, rest.len(), '.')
+            if dot > 0u64 && dot + 1u64 < rest.len() {
+                let pass: str = raw_to_str(rest[0u64..dot])
+                if parse_colortex_index_bytes(rest[dot + 1u64..rest.len()]) is .Some(buf_idx) {
+                    if str_eq_ci(val, "true") {
+                        upsert_flip(mut props.flips, pass, buf_idx, true)
+                    } else if str_eq_ci(val, "false") {
+                        upsert_flip(mut props.flips, pass, buf_idx, false)
+                    }
+                }
+            }
+        } else if starts_at(kb, 0u64, "size.buffer.") && kb.len() > 12u64 {
+            if parse_colortex_index_bytes(kb[12u64..kb.len()]) is .Some(buf_idx) {
+                let toks: Vec<str> = split_ws_tokens(val)
+                if toks.len() >= 2u64 {
+                    if is_float_size_token(toks[0u64]) || is_float_size_token(toks[1u64]) {
+                        let sx: Option<f32> = parse_glsl_f32(toks[0u64])
+                        let sy: Option<f32> = parse_glsl_f32(toks[1u64])
+                        if sx is .Some(fx) {
+                            if sy is .Some(fy) {
+                                if fx > 0.0f32 && fy > 0.0f32 {
+                                    upsert_buffer_size(mut props.buffer_sizes, BufferSizeSpec {
+                                        buffer: buf_idx,
+                                        is_relative: true,
+                                        scale_x: fx,
+                                        scale_y: fy,
+                                        width: 0u32,
+                                        height: 0u32,
+                                    })
+                                }
+                            }
+                        }
+                    } else {
+                        let wb: [u8] = toks[0u64]
+                        let hb: [u8] = toks[1u64]
+                        if parse_u64_strict(wb) is .Some(wv) {
+                            if parse_u64_strict(hb) is .Some(hv) {
+                                if wv > 0u64 && hv > 0u64 && wv <= 65536u64 && hv <= 65536u64 {
+                                    upsert_buffer_size(mut props.buffer_sizes, BufferSizeSpec {
+                                        buffer: buf_idx,
+                                        is_relative: false,
+                                        scale_x: 0.0f32,
+                                        scale_y: 0.0f32,
+                                        width: wv.to_u32(),
+                                        height: hv.to_u32(),
+                                    })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if key == "clouds" {
+            if parse_clouds_mode(val) is .Some(m) { props.clouds = m }
+        } else if key == "oldLighting" {
+            if parse_tri_bool(val) is .Some(v) { props.old_lighting = v }
+        } else if key == "oldHandLight" {
+            if parse_tri_bool(val) is .Some(v) { props.old_hand_light = v }
+        } else if key == "shadowTerrain" {
+            if parse_tri_bool(val) is .Some(v) { props.shadow_terrain = v }
+        } else if key == "shadowEntities" {
+            if parse_tri_bool(val) is .Some(v) { props.shadow_entities = v }
+        } else if key == "shadowBlockEntities" {
+            if parse_tri_bool(val) is .Some(v) { props.shadow_block_entities = v }
+        } else if key == "separateAo" {
+            if parse_tri_bool(val) is .Some(v) { props.separate_ao = v }
+        } else if key == "underwaterOverlay" {
+            if parse_tri_bool(val) is .Some(v) { props.underwater_overlay = v }
+        } else if key == "sun" {
+            if parse_tri_bool(val) is .Some(v) { props.sun = v }
+        } else if key == "moon" {
+            if parse_tri_bool(val) is .Some(v) { props.moon = v }
+        } else if key == "stars" {
+            if parse_tri_bool(val) is .Some(v) { props.stars = v }
+        } else if key == "vignette" {
+            if parse_tri_bool(val) is .Some(v) { props.vignette = v }
+        } else {
+            props.extras.push(PropEntry { key: move key, value: move val })
+        }
+        i += 1u64
+    }
+    props
+}
+
+/// Parses a `blend.<pass>` or `blend.<pass>.colortexN` property entry.
+priv fn parse_blend_entry(suffix: [u8], val: str, mut blends: Vec<PassBlend>) {
+    let dot: u64 = std.bytes.find_byte(suffix, 0u64, suffix.len(), '.')
+    let pass: str = if dot < suffix.len() {
+        raw_to_str(suffix[0u64..dot])
+    } else {
+        raw_to_str(suffix)
+    }
+    let buf_slot: i8 = if dot < suffix.len() {
+        match parse_colortex_index_bytes(suffix[dot + 1u64..suffix.len()]) {
+            .Some(idx) => idx.to_i8(),
+            .None => return,
+        }
+    } else {
+        -1i8
+    }
+    let toks: Vec<str> = split_ws_tokens(val)
+    if toks.len() == 0u64 {
+        return
+    }
+    if str_eq_ci(toks[0u64], "off") {
+        upsert_blend(mut blends, PassBlend {
+            pass: move pass,
+            buffer: buf_slot,
+            enabled: false,
+            src_rgb: BLEND_ONE,
+            dst_rgb: BLEND_ZERO,
+            src_alpha: BLEND_ONE,
+            dst_alpha: BLEND_ZERO,
+        })
+        return
+    }
+    if toks.len() == 2u64 {
+        let s: Option<u16> = parse_blend_factor(toks[0u64])
+        let d: Option<u16> = parse_blend_factor(toks[1u64])
+        if s is .Some(sv) {
+            if d is .Some(dv) {
+                upsert_blend(mut blends, PassBlend {
+                    pass: move pass,
+                    buffer: buf_slot,
+                    enabled: true,
+                    src_rgb: sv,
+                    dst_rgb: dv,
+                    src_alpha: sv,
+                    dst_alpha: dv,
+                })
+            }
+        }
+    } else if toks.len() >= 4u64 {
+        let sr: Option<u16> = parse_blend_factor(toks[0u64])
+        let dr: Option<u16> = parse_blend_factor(toks[1u64])
+        let sa: Option<u16> = parse_blend_factor(toks[2u64])
+        let da: Option<u16> = parse_blend_factor(toks[3u64])
+        if sr is .Some(srv) {
+            if dr is .Some(drv) {
+                if sa is .Some(sav) {
+                    if da is .Some(dav) {
+                        upsert_blend(mut blends, PassBlend {
+                            pass: move pass,
+                            buffer: buf_slot,
+                            enabled: true,
+                            src_rgb: srv,
+                            dst_rgb: drv,
+                            src_alpha: sav,
+                            dst_alpha: dav,
+                        })
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Finds a profile index in `props.profiles` (exact match first, then ASCII case-insensitive).
+priv fn find_profile_index(props: ShaderProps, name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < props.profiles.len() {
+        if props.profiles[i].name == name {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < props.profiles.len() {
+        if str_eq_ci(props.profiles[i].name, name) {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Recursively expands `profile` (following `profile.<BASE>` references) into `OptionOverride`s.
+priv fn expand_profile_rec(
+    props: ShaderProps,
+    name: str,
+    depth: u32,
+    mut active: Vec<str>,
+    mut out: Vec<OptionOverride>,
+) {
+    if depth >= MAX_PROFILE_DEPTH || stack_contains(active.view_of(), name) {
+        return
+    }
+    let pidx: u64 = match find_profile_index(props, name) {
+        .Some(idx) => idx,
+        .None => return,
+    }
+    active.push(name.clone())
+    let toks: Vec<str> = Vec.new<str>()
+    let ti: u64 = 0u64
+    if props.profiles.get_view(pidx) is .Some(prof_view) {
+        while ti < prof_view.tokens.len() {
+            toks.push(prof_view.tokens[ti].clone())
+            ti += 1u64
+        }
+    }
+
+    ti = 0u64
+    while ti < toks.len() {
+        let tok: str = toks[ti].clone()
+        let tb: [u8] = tok
+        if starts_at(tb, 0u64, "profile.") && tb.len() > 8u64 {
+            let base: str = raw_to_str(tb[8u64..tb.len()])
+            expand_profile_rec(props, base, depth + 1u32, mut active, mut out)
+        } else if tb.len() > 1u64 && tb[0u64] == '!' {
+            let opt: str = raw_to_str(tb[1u64..tb.len()])
+            out.push(OptionOverride.disable(opt))
+        } else if tb.len() > 0u64 {
+            let eq: u64 = std.bytes.find_byte(tb, 0u64, tb.len(), '=')
+            if eq > 0u64 && eq + 1u64 < tb.len() {
+                let opt: str = raw_to_str(tb[0u64..eq])
+                let v: str = raw_to_str(tb[eq + 1u64..tb.len()])
+                out.push(OptionOverride.set(opt, v))
+            } else if eq >= tb.len() {
+                out.push(OptionOverride.enable(tok))
+            }
+        }
+        ti += 1u64
+    }
+    drop_last_str(mut active)
+}
+
+/// Resolves a named `profile.<NAME>` (including nested `profile.<BASE>` inheritance, guarding
+/// against cycles) into an ordered list of `OptionOverride` values.
+pub fn resolve_profile_overrides(props: ShaderProps, profile: str) -> Vec<OptionOverride> {
+    let out: Vec<OptionOverride> = Vec.new<OptionOverride>()
+    let active: Vec<str> = Vec.new<str>()
+    expand_profile_rec(props, profile, 0u32, mut active, mut out)
+    out
+}
+
+/// Parses `shaders/block.properties` into a `BlockIdTable`.
+///
+/// Supports `block.<id> = minecraft:water minecraft:kelp[waterlogged=true]`, line
+/// continuations, and bare block names (normalized to `"minecraft:<name>"`).
+pub fn parse_block_properties(src: str) -> BlockIdTable {
+    let table: BlockIdTable = BlockIdTable.new()
+    let entries: Vec<PropEntry> = collect_properties_lines(src)
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let kb: [u8] = entries[i].key
+        if starts_at(kb, 0u64, "block.") && kb.len() > 6u64 {
+            if parse_i32_strict(kb[6u64..kb.len()]) is .Some(entity_id) {
+                let toks: Vec<str> = split_block_tokens(entries[i].value)
+                let ti: u64 = 0u64
+                while ti < toks.len() {
+                    if parse_single_block_token(toks[ti], entity_id) is .Some(mapping) {
+                        table.mappings.push(move mapping)
+                    }
+                    ti += 1u64
+                }
+            }
+        }
+        i += 1u64
+    }
+    table
+}
+
+/// Parses a single `block.properties` entry token such as `minecraft:oak_stairs[waterlogged=true]`.
+priv fn parse_single_block_token(tok: str, entity_id: i32) -> Option<BlockMapping> {
+    let raw: [u8] = tok
+    let n: u64 = raw.len()
+    if n == 0u64 {
+        return .None
+    }
+    let lb: u64 = std.bytes.find_byte(raw, 0u64, n, '[')
+    let id_slice: [u8] = std.bytes.trim_ascii(raw[0u64..lb])
+    if id_slice.len() == 0u64 {
+        return .None
+    }
+    let block_id: str = normalize_block_id(raw_to_str(id_slice))
+    let props: Vec<BlockPropFilter> = Vec.new<BlockPropFilter>()
+    if lb < n {
+        let rb: u64 = std.bytes.find_byte(raw, lb + 1u64, n, ']')
+        if rb > lb + 1u64 && rb < n {
+            let inner: [u8] = raw[lb + 1u64..rb]
+            let p0: u64 = 0u64
+            let p: u64 = 0u64
+            while p <= inner.len() {
+                if p == inner.len() || inner[p] == ',' {
+                    let pair: [u8] = std.bytes.trim_ascii(inner[p0..p])
+                    let eq: u64 = std.bytes.find_byte(pair, 0u64, pair.len(), '=')
+                    if eq > 0u64 && eq < pair.len() {
+                        let pk: [u8] = std.bytes.trim_ascii(pair[0u64..eq])
+                        let pv: [u8] = std.bytes.trim_ascii(pair[eq + 1u64..pair.len()])
+                        if pk.len() > 0u64 {
+                            props.push(BlockPropFilter {
+                                key: raw_to_str(pk),
+                                value: raw_to_str(pv),
+                            })
+                        }
+                    }
+                    p0 = p + 1u64
+                }
+                p += 1u64
+            }
+        }
+    }
+    .Some(BlockMapping {
+        block_id: move block_id,
+        entity_id: entity_id,
+        properties: move props,
+    })
+}
+
+/// Scans `body` (the trimmed interior of a C-style GLSL block comment) for a `RENDERTARGETS:`
+/// directive such as `RENDERTARGETS: 0,1,2` (up to 8 slots, values `0..=15` or `N`/`-1`).
+priv fn parse_rendertargets_body(body: [u8]) -> Option<DrawBufferDirective> {
+    if !starts_at(body, 0u64, "RENDERTARGETS:") {
+        return .None
+    }
+    let dir: DrawBufferDirective = DrawBufferDirective.empty()
+    dir.present = true
+    dir.is_rendertargets = true
+    let n: u64 = body.len()
+    let p: u64 = skip_hspace(body, 14u64, n)
+    let count: u8 = 0u8
+    while p < n && count < 8u8 {
+        p = skip_hspace(body, p, n)
+        if p >= n || body[p] == 10u8 || body[p] == 13u8 {
+            break
+        }
+        if body[p] == 'N' || body[p] == 'n' {
+            dir.buffers[count.to_u64()] = -1i8
+            count += 1u8
+            p += 1u64
+        } else if body[p] == '-' && p + 1u64 < n && body[p + 1u64] == '1' {
+            dir.buffers[count.to_u64()] = -1i8
+            count += 1u8
+            p += 2u64
+        } else if body[p] >= 48u8 && body[p] <= 57u8 {
+            let ds: u64 = p
+            while p < n && body[p] >= 48u8 && body[p] <= 57u8 {
+                p += 1u64
+            }
+            if parse_u64_strict(body[ds..p]) is .Some(v) {
+                if v <= 15u64 {
+                    dir.buffers[count.to_u64()] = v.to_i8()
+                    count += 1u8
+                } else {
+                    break
+                }
+            } else {
+                break
+            }
+        } else {
+            break
+        }
+        p = skip_hspace(body, p, n)
+        if p < n && body[p] == ',' {
+            p += 1u64
+        } else {
+            break
+        }
+    }
+    dir.count = count
+    .Some(dir)
+}
+
+/// Scans `body` (the trimmed interior of a C-style GLSL block comment) for a `DRAWBUFFERS:`
+/// directive such as `DRAWBUFFERS:012N` (up to 8 slots, digits `0..=9` or `N`).
+priv fn parse_drawbuffers_body(body: [u8]) -> Option<DrawBufferDirective> {
+    if !starts_at(body, 0u64, "DRAWBUFFERS:") {
+        return .None
+    }
+    let dir: DrawBufferDirective = DrawBufferDirective.empty()
+    dir.present = true
+    dir.is_rendertargets = false
+    let n: u64 = body.len()
+    let p: u64 = skip_hspace(body, 12u64, n)
+    let count: u8 = 0u8
+    while p < n && count < 8u8 {
+        let c: u8 = body[p]
+        if c >= 48u8 && c <= 57u8 {
+            dir.buffers[count.to_u64()] = (c - 48u8).to_i8()
+            count += 1u8
+            p += 1u64
+        } else if c == 'N' || c == 'n' {
+            dir.buffers[count.to_u64()] = -1i8
+            count += 1u8
+            p += 1u64
+        } else {
+            break
+        }
+    }
+    dir.count = count
+    .Some(dir)
+}
+
+/// Extracts `RENDERTARGETS:` and `DRAWBUFFERS:` directives from C-style block comments in `src`.
+///
+/// Ignores `//` line comments. When both `RENDERTARGETS` and `DRAWBUFFERS` appear,
+/// `RENDERTARGETS` takes precedence; repeated directives of the same kind use the last match.
+/// Performs zero heap allocations.
+pub fn parse_draw_buffers(src: str) -> DrawBufferDirective {
+    let raw: [u8] = src
+    let n: u64 = raw.len()
+    let rt_dir: DrawBufferDirective = DrawBufferDirective.empty()
+    let db_dir: DrawBufferDirective = DrawBufferDirective.empty()
+    let i: u64 = 0u64
+
+    while i + 1u64 < n {
+        if is_line_comment_at(raw, i, n) {
+            let nl: u64 = std.bytes.find_byte(raw, i + 2u64, n, 10u8)
+            i = if nl < n { nl + 1u64 } else { n }
+        } else if is_block_open_at(raw, i, n) {
+            let start: u64 = i + 2u64
+            let j: u64 = start
+            while j + 1u64 < n && !is_block_close_at(raw, j, n) {
+                j += 1u64
+            }
+            if j + 1u64 < n {
+                let body: [u8] = std.bytes.trim_ascii(raw[start..j])
+                if parse_rendertargets_body(body) is .Some(d) {
+                    rt_dir = d
+                } else if parse_drawbuffers_body(body) is .Some(d) {
+                    db_dir = d
+                }
+                i = j + 2u64
+            } else {
+                break
+            }
+        } else {
+            i += 1u64
+        }
+    }
+
+    if rt_dir.present {
+        rt_dir
+    } else if db_dir.present {
+        db_dir
+    } else {
+        DrawBufferDirective.empty()
+    }
+}

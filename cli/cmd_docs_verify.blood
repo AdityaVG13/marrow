@@ -1,0 +1,1001 @@
+namespace cli
+
+// Subcommand mode: `marrow docs --verify [--root <dir>] [--json]`.
+// Scans `site/src/data/guides/*.ts` and `README.md` for `blood` and `shell` code blocks
+// and reports exact `file:line: message` errors for outdated Blood syntax or CLI usage.
+
+/// One snippet verification error emitted by `marrow docs --verify`.
+pub struct DocsVerifyError {
+    /// Normalized forward-slash file path relative to the verified root.
+    pub file: str
+    /// One-based line number where the offending snippet appears.
+    pub line: u64
+    /// Short human-readable diagnostic describing the defect.
+    pub message: str
+}
+
+/// Aggregated result of running `marrow docs --verify`.
+pub struct DocsVerifyReport {
+    /// Total documentation files inspected.
+    pub files: u64
+    /// Total `blood` and `shell` code blocks inspected.
+    pub blocks: u64
+    /// All errors collected across inspected blocks.
+    pub errors: Vec<DocsVerifyError>
+}
+
+priv struct DvLine {
+    priv line_no: u64
+    priv text: str
+}
+
+priv struct DvBlock {
+    priv is_blood: bool
+    priv lines: Vec<DvLine>
+}
+
+priv fn dv_push_err(mut out: Vec<DocsVerifyError>, file: str, line: u64, message: str) {
+    out.push(DocsVerifyError {
+        file: file.clone()
+        line: line
+        message: message.clone()
+    })
+}
+
+priv fn dv_is_shell_lang(lang: str) -> bool {
+    lang == "shell" || lang == "sh" || lang == "bash" || lang == "zsh" || lang == "pwsh" || lang == "powershell"
+}
+
+priv fn dv_contains_ident_at(s: str, pos: u64, word: str) -> bool {
+    let n: u64 = s.len()
+    let wn: u64 = word.len()
+    if pos + wn > n {
+        return false
+    }
+    if pos > 0u64 && doc_is_ident_char(s.byte(pos - 1u64)) {
+        return false
+    }
+    if pos + wn < n && doc_is_ident_char(s.byte(pos + wn)) {
+        return false
+    }
+    s[pos..pos + wn] == word
+}
+
+priv fn dv_strip_strings_and_comment(line: str, mut in_triple: bool) -> str {
+    let n: u64 = line.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let in_str: bool = false
+    let in_chr: bool = false
+    let esc: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = line.byte(i)
+        if in_triple {
+            if doc_is_triple_quote(line, i) {
+                in_triple = false
+                out.push_byte(' ')
+                out.push_byte(' ')
+                out.push_byte(' ')
+                i += 3u64
+            } else {
+                out.push_byte(' ')
+                i += 1u64
+            }
+        } else if in_str {
+            out.push_byte(' ')
+            if esc {
+                esc = false
+            } else if c == '\\' {
+                esc = true
+            } else if c == '"' {
+                in_str = false
+            }
+            i += 1u64
+        } else if in_chr {
+            out.push_byte(' ')
+            if esc {
+                esc = false
+            } else if c == '\\' {
+                esc = true
+            } else if c == 39u8 {
+                in_chr = false
+            }
+            i += 1u64
+        } else if doc_is_triple_quote(line, i) {
+            in_triple = true
+            out.push_byte(' ')
+            out.push_byte(' ')
+            out.push_byte(' ')
+            i += 3u64
+        } else {
+            match doc_skip_raw_str(line, i) {
+                .Some(nxt) => {
+                    let k: u64 = i
+                    while k < nxt {
+                        out.push_byte(' ')
+                        k += 1u64
+                    }
+                    i = nxt
+                },
+                .None => {
+                    if c == '"' {
+                        in_str = true
+                        out.push_byte(' ')
+                        i += 1u64
+                    } else if c == 39u8 {
+                        in_chr = true
+                        out.push_byte(' ')
+                        i += 1u64
+                    } else if c == '/' && i + 1u64 < n && line.byte(i + 1u64) == '/' {
+                        break
+                    } else {
+                        out.push_byte(c)
+                        i += 1u64
+                    }
+                },
+            }
+        }
+    }
+    bytes_to_str_lossy(out)
+}
+
+priv fn dv_has_let_mut(code: str) -> bool {
+    let n: u64 = code.len()
+    let i: u64 = 0u64
+    while i + 7u64 <= n {
+        if dv_contains_ident_at(code, i, "let") {
+            let p: u64 = i + 3u64
+            let saw_space: bool = false
+            while p < n && (code.byte(p) == ' ' || code.byte(p) == '\t') {
+                saw_space = true
+                p += 1u64
+            }
+            if saw_space && dv_contains_ident_at(code, p, "mut") {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn dv_has_as_cast(code: str) -> bool {
+    let n: u64 = code.len()
+    let i: u64 = 1u64
+    while i + 3u64 <= n {
+        let prev: u8 = code.byte(i - 1u64)
+        let next: u8 = code.byte(i + 2u64)
+        if (prev == ' ' || prev == '\t')
+            && (next == ' ' || next == '\t')
+            && code.byte(i) == 'a'
+            && code.byte(i + 1u64) == 's'
+        {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn dv_has_bare_marrow_sim(code: str) -> bool {
+    let needle: str = "marrow.Sim"
+    let n: u64 = code.len()
+    let nl: u64 = needle.len()
+    let i: u64 = 0u64
+    while i + nl <= n {
+        if code[i..i + nl] == needle {
+            let prev_ok: bool = i == 0u64 || !doc_is_ident_char(code.byte(i - 1u64))
+            if prev_ok {
+                let is_host: bool = i + nl + 4u64 <= n && code[i + nl..i + nl + 4u64] == "Host"
+                if !is_host {
+                    let next_end: bool = i + nl == n || !doc_is_ident_char(code.byte(i + nl))
+                    if next_end {
+                        return true
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn dv_check_blood_block(file: str, lines: Vec<DvLine>, mut errs: Vec<DocsVerifyError>) {
+    let in_triple: bool = false
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let ln: u64 = lines[i].line_no
+        let code: str = dv_strip_strings_and_comment(lines[i].text, mut in_triple)
+        if dv_has_let_mut(code) {
+            dv_push_err(mut errs, file, ln, "forbidden Blood syntax 'let mut' (bindings are mutable with plain 'let')")
+        }
+        if code.contains("/*") {
+            dv_push_err(mut errs, file, ln, "forbidden Blood block comment opener '/*'")
+        }
+        if code.contains("*/") {
+            dv_push_err(mut errs, file, ln, "forbidden Blood block comment closer '*/'")
+        }
+        if dv_has_as_cast(code) {
+            dv_push_err(mut errs, file, ln, "forbidden Blood ' as ' cast (use explicit '.to_u64()' style conversions)")
+        }
+        if dv_has_bare_marrow_sim(code) {
+            dv_push_err(mut errs, file, ln, "removed 'marrow.Sim' reference (use 'marrow.SimHost' or 'marrow.World')")
+        }
+        if code.contains("marrow.Host.send(") {
+            dv_push_err(mut errs, file, ln, "deleted API 'marrow.Host.send('")
+        }
+        i += 1u64
+    }
+}
+
+priv fn dv_split_shell_segments(line: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let cur: std.bytes.Bytes = std.bytes.Bytes.new()
+    let in_sq: bool = false
+    let in_dq: bool = false
+    let esc: bool = false
+    let n: u64 = line.len()
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = line.byte(i)
+        if in_sq {
+            if c == 39u8 { in_sq = false }
+            cur.push_byte(c)
+            i += 1u64
+        } else if in_dq {
+            if esc {
+                esc = false
+            } else if c == '\\' {
+                esc = true
+            } else if c == '"' {
+                in_dq = false
+            }
+            cur.push_byte(c)
+            i += 1u64
+        } else if c == 39u8 {
+            in_sq = true
+            cur.push_byte(c)
+            i += 1u64
+        } else if c == '"' {
+            in_dq = true
+            cur.push_byte(c)
+            i += 1u64
+        } else if c == '#' && (i == 0u64 || line.byte(i - 1u64) == ' ' || line.byte(i - 1u64) == '\t') {
+            break
+        } else if c == ';' {
+            out.push(bytes_to_str_lossy(cur))
+            cur = std.bytes.Bytes.new()
+            i += 1u64
+        } else if c == '&' && i + 1u64 < n && line.byte(i + 1u64) == '&' {
+            out.push(bytes_to_str_lossy(cur))
+            cur = std.bytes.Bytes.new()
+            i += 2u64
+        } else if c == '|' {
+            out.push(bytes_to_str_lossy(cur))
+            cur = std.bytes.Bytes.new()
+            i += if i + 1u64 < n && line.byte(i + 1u64) == '|' { 2u64 } else { 1u64 }
+        } else {
+            cur.push_byte(c)
+            i += 1u64
+        }
+    }
+    let tail: str = bytes_to_str_lossy(cur)
+    if tail.trim().len() > 0u64 {
+        out.push(move tail)
+    }
+    out
+}
+
+priv fn dv_tokenize_shell(seg: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let cur: std.bytes.Bytes = std.bytes.Bytes.new()
+    let has_tok: bool = false
+    let in_sq: bool = false
+    let in_dq: bool = false
+    let esc: bool = false
+    let n: u64 = seg.len()
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = seg.byte(i)
+        if in_sq {
+            if c == 39u8 {
+                in_sq = false
+            } else {
+                cur.push_byte(c)
+            }
+        } else if in_dq {
+            if esc {
+                cur.push_byte(c)
+                esc = false
+            } else if c == '\\' {
+                esc = true
+            } else if c == '"' {
+                in_dq = false
+            } else {
+                cur.push_byte(c)
+            }
+        } else if c == 39u8 {
+            in_sq = true
+            has_tok = true
+        } else if c == '"' {
+            in_dq = true
+            has_tok = true
+        } else if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            if has_tok {
+                out.push(bytes_to_str_lossy(cur))
+                cur = std.bytes.Bytes.new()
+                has_tok = false
+            }
+        } else {
+            cur.push_byte(c)
+            has_tok = true
+        }
+        i += 1u64
+    }
+    if has_tok {
+        out.push(bytes_to_str_lossy(cur))
+    }
+    out
+}
+
+priv fn dv_str_in_list(xs: Vec<str>, needle: str) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn dv_is_env_assign(tok: str) -> bool {
+    if tok.len() < 3u64 || tok.byte(0u64) == '-' || tok.byte(0u64) == '=' {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < tok.len() {
+        let c: u8 = tok.byte(i)
+        if c == '=' {
+            return i > 0u64
+        }
+        if !doc_is_ident_char(c) {
+            return false
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn dv_is_marrow_bin(tok: str) -> bool {
+    tok == "marrow" || tok == "./marrow" || tok == "marrow.exe" || tok == ".\\marrow.exe"
+}
+
+priv fn dv_is_blood_bin(tok: str) -> bool {
+    tok == "blood" || tok == "./blood" || tok == "blood.exe" || tok.ends_with("/blood") || tok.ends_with("\\blood.exe")
+}
+
+priv fn dv_check_shell_block(
+    file: str,
+    lines: Vec<DvLine>,
+    subcmds: Vec<str>,
+    mut errs: Vec<DocsVerifyError>,
+) {
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let ln: u64 = lines[i].line_no
+        let trimmed: str = lines[i].text.trim()
+        if trimmed.len() == 0u64 || trimmed.byte(0u64) == '#' {
+            i += 1u64
+            continue
+        }
+        let segs: Vec<str> = dv_split_shell_segments(trimmed)
+        let si: u64 = 0u64
+        while si < segs.len() {
+            let toks: Vec<str> = dv_tokenize_shell(segs[si])
+            let base_idx: u64 = 0u64
+            while base_idx < toks.len() && dv_is_env_assign(toks[base_idx]) {
+                base_idx += 1u64
+            }
+            if base_idx >= toks.len() {
+                si += 1u64
+                continue
+            }
+            let bin: str = toks[base_idx].clone()
+            if dv_is_blood_bin(bin) {
+                let has_build: bool = false
+                let has_cli_file: bool = false
+                let ti: u64 = base_idx + 1u64
+                while ti < toks.len() {
+                    if toks[ti] == "build" { has_build = true }
+                    if toks[ti] == "cli/main.blood" || toks[ti] == "cli\\main.blood" { has_cli_file = true }
+                    ti += 1u64
+                }
+                if has_build && has_cli_file {
+                    dv_push_err(mut errs, file, ln, "use 'blood build cli.main' instead of 'blood build cli/main.blood'")
+                }
+            } else if dv_is_marrow_bin(bin) && base_idx + 1u64 < toks.len() {
+                let sub: str = toks[base_idx + 1u64].clone()
+                if sub != "-h"
+                    && sub != "--help"
+                    && sub != "help"
+                    && sub != "-V"
+                    && sub != "--version"
+                    && sub != "version"
+                    && !(sub.len() > 0u64 && sub.byte(0u64) == '<')
+                {
+                    if !dv_str_in_list(subcmds, sub) {
+                        dv_push_err(mut errs, file, ln, "unknown subcommand 'marrow ${sub}'")
+                    } else if sub == "drive" && base_idx + 2u64 < toks.len() {
+                        let verb: str = toks[base_idx + 2u64].clone()
+                        if verb != "-h" && verb != "--help" && !(verb.len() > 0u64 && verb.byte(0u64) == '<') {
+                            if !is_valid_drive_verb(verb) {
+                                dv_push_err(mut errs, file, ln, "unknown 'marrow drive' verb '${verb}'")
+                            } else {
+                                let has_var: bool = false
+                                let dargs: Vec<str> = Vec.new<str>()
+                                let di: u64 = base_idx + 1u64
+                                while di < toks.len() {
+                                    let dt: str = toks[di].clone()
+                                    if dt.contains("$") || (dt.len() >= 2u64 && dt.byte(0u64) == '<' && dt.byte(dt.len() - 1u64) == '>') {
+                                        has_var = true
+                                    }
+                                    dargs.push(move dt)
+                                    di += 1u64
+                                }
+                                if !has_var {
+                                    match parse_drive_args(dargs, ".") {
+                                        .Ok { .. } => (),
+                                        .Err { error } => dv_push_err(mut errs, file, ln, "invalid 'marrow drive' usage: ${error}"),
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            si += 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn dv_extract_markdown_blocks(src: str) -> Vec<DvBlock> {
+    let out: Vec<DvBlock> = Vec.new<DvBlock>()
+    let lines: Vec<str> = doc_split_lines(src)
+    let in_block: bool = false
+    let cur_is_blood: bool = false
+    let cur_lines: Vec<DvLine> = Vec.new<DvLine>()
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let ln: u64 = i + 1u64
+        let t: str = lines[i].trim()
+        if !in_block {
+            if t.starts_with("```") {
+                let info_raw: str = t[3u64..t.len()].trim()
+                let end: u64 = 0u64
+                while end < info_raw.len() && !doc_is_space(info_raw.byte(end)) {
+                    end += 1u64
+                }
+                let lang: str = sw_ascii_lower(info_raw[0u64..end].clone())
+                if lang == "blood" || dv_is_shell_lang(lang) {
+                    in_block = true
+                    cur_is_blood = lang == "blood"
+                    cur_lines = Vec.new<DvLine>()
+                }
+            }
+        } else if t.starts_with("```") {
+            out.push(DvBlock { is_blood: cur_is_blood, lines: move cur_lines })
+            cur_lines = Vec.new<DvLine>()
+            in_block = false
+        } else {
+            cur_lines.push(DvLine { line_no: ln, text: lines[i].clone() })
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn dv_parse_ts_lang_line(trimmed: str) -> Option<str> {
+    if !trimmed.starts_with("lang") {
+        return .None
+    }
+    let p: u64 = 4u64
+    while p < trimmed.len() && doc_is_space(trimmed.byte(p)) { p += 1u64 }
+    if p >= trimmed.len() || trimmed.byte(p) != ':' {
+        return .None
+    }
+    p += 1u64
+    while p < trimmed.len() && doc_is_space(trimmed.byte(p)) { p += 1u64 }
+    if p >= trimmed.len() {
+        return .None
+    }
+    let q: u8 = trimmed.byte(p)
+    if q != '"' && q != 39u8 {
+        return .None
+    }
+    p += 1u64
+    let start: u64 = p
+    while p < trimmed.len() && trimmed.byte(p) != q { p += 1u64 }
+    if p >= trimmed.len() {
+        return .None
+    }
+    .Some(sw_ascii_lower(trimmed[start..p].clone()))
+}
+
+priv fn dv_find_ts_code_value_offset(line: str) -> Option<u64> {
+    let n: u64 = line.len()
+    let i: u64 = 0u64
+    while i < n && (line.byte(i) == ' ' || line.byte(i) == '\t') { i += 1u64 }
+    if i + 4u64 > n || line[i..i + 4u64] != "code" {
+        return .None
+    }
+    let p: u64 = i + 4u64
+    while p < n && (line.byte(p) == ' ' || line.byte(p) == '\t') { p += 1u64 }
+    if p >= n || line.byte(p) != ':' {
+        return .None
+    }
+    p += 1u64
+    while p < n && (line.byte(p) == ' ' || line.byte(p) == '\t') { p += 1u64 }
+    if p < n { .Some(p) } else { .None }
+}
+
+priv fn dv_extract_ts_blocks(src: str) -> Vec<DvBlock> {
+    let out: Vec<DvBlock> = Vec.new<DvBlock>()
+    let lines: Vec<str> = doc_split_lines(src)
+    let pending_lang: Option<bool> = .None
+    let pending_age: u64 = 0u64
+    let in_tpl: bool = false
+    let cur_is_blood: bool = false
+    let cur_lines: Vec<DvLine> = Vec.new<DvLine>()
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let ln: u64 = i + 1u64
+        let raw_line: str = lines[i].clone()
+        if in_tpl {
+            let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+            let closed: bool = false
+            let k: u64 = 0u64
+            while k < raw_line.len() {
+                let c: u8 = raw_line.byte(k)
+                if c == '\\' && k + 1u64 < raw_line.len() {
+                    let nxt: u8 = raw_line.byte(k + 1u64)
+                    if nxt == 96u8 || nxt == '\\' || nxt == '$' {
+                        buf.push_byte(nxt)
+                    } else {
+                        buf.push_byte(c)
+                        buf.push_byte(nxt)
+                    }
+                    k += 2u64
+                } else if c == 96u8 {
+                    closed = true
+                    break
+                } else {
+                    buf.push_byte(c)
+                    k += 1u64
+                }
+            }
+            cur_lines.push(DvLine { line_no: ln, text: bytes_to_str_lossy(buf) })
+            if closed {
+                out.push(DvBlock { is_blood: cur_is_blood, lines: move cur_lines })
+                cur_lines = Vec.new<DvLine>()
+                in_tpl = false
+            }
+            i += 1u64
+            continue
+        }
+
+        let t: str = raw_line.trim()
+        match dv_parse_ts_lang_line(t) {
+            .Some(lang) => {
+                if lang == "blood" {
+                    pending_lang = .Some(true)
+                    pending_age = 0u64
+                } else if dv_is_shell_lang(lang) {
+                    pending_lang = .Some(false)
+                    pending_age = 0u64
+                } else {
+                    pending_lang = .None
+                }
+                i += 1u64
+                continue
+            },
+            .None => (),
+        }
+
+        match pending_lang {
+            .Some(is_blood) => {
+                match dv_find_ts_code_value_offset(raw_line) {
+                    .Some(off) => {
+                        let q: u8 = raw_line.byte(off)
+                        if q == 96u8 {
+                            let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+                            let closed: bool = false
+                            let k: u64 = off + 1u64
+                            while k < raw_line.len() {
+                                let c: u8 = raw_line.byte(k)
+                                if c == '\\' && k + 1u64 < raw_line.len() {
+                                    let nxt: u8 = raw_line.byte(k + 1u64)
+                                    if nxt == 96u8 || nxt == '\\' || nxt == '$' {
+                                        buf.push_byte(nxt)
+                                    } else {
+                                        buf.push_byte(c)
+                                        buf.push_byte(nxt)
+                                    }
+                                    k += 2u64
+                                } else if c == 96u8 {
+                                    closed = true
+                                    break
+                                } else {
+                                    buf.push_byte(c)
+                                    k += 1u64
+                                }
+                            }
+                            cur_is_blood = is_blood
+                            cur_lines = Vec.new<DvLine>()
+                            cur_lines.push(DvLine { line_no: ln, text: bytes_to_str_lossy(buf) })
+                            if closed {
+                                out.push(DvBlock { is_blood: cur_is_blood, lines: move cur_lines })
+                                cur_lines = Vec.new<DvLine>()
+                            } else {
+                                in_tpl = true
+                            }
+                            pending_lang = .None
+                        } else if q == '"' || q == 39u8 {
+                            let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+                            let k: u64 = off + 1u64
+                            while k < raw_line.len() {
+                                let c: u8 = raw_line.byte(k)
+                                if c == '\\' && k + 1u64 < raw_line.len() {
+                                    let nxt: u8 = raw_line.byte(k + 1u64)
+                                    if nxt == 'n' { buf.push_byte('\n') }
+                                    else { buf.push_byte(nxt) }
+                                    k += 2u64
+                                } else if c == q {
+                                    break
+                                } else {
+                                    buf.push_byte(c)
+                                    k += 1u64
+                                }
+                            }
+                            let slines: Vec<DvLine> = [DvLine { line_no: ln, text: bytes_to_str_lossy(buf) }]
+                            out.push(DvBlock { is_blood: is_blood, lines: move slines })
+                            pending_lang = .None
+                        } else {
+                            pending_lang = .None
+                        }
+                    },
+                    .None => {
+                        pending_age += 1u64
+                        if pending_age > 8u64 || t.contains("}") {
+                            pending_lang = .None
+                        }
+                    },
+                }
+            },
+            .None => (),
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Extracts subcommand names dispatched via `cmd == "..."` in `cli/main.blood`.
+pub fn parse_registered_subcommands_from_main(src: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let lines: Vec<str> = doc_split_lines(src)
+    let in_run_cli: bool = false
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let t: str = lines[i].trim()
+        if !in_run_cli {
+            if t.starts_with("priv fn run_cli(") {
+                in_run_cli = true
+            }
+            i += 1u64
+            continue
+        }
+        if t.starts_with("test \"") || t.starts_with("pub fn ") || t.starts_with("priv fn ") {
+            break
+        }
+        let p: u64 = 0u64
+        while p + 8u64 <= t.len() {
+            if t[p..p + 8u64] == "cmd == \"" {
+                let start: u64 = p + 8u64
+                let end: u64 = start
+                while end < t.len() && t.byte(end) != '"' {
+                    end += 1u64
+                }
+                if end > start {
+                    let name: str = t[start..end].clone()
+                    if name != "--version"
+                        && name != "-V"
+                        && name != "version"
+                        && name != "--help"
+                        && name != "-h"
+                        && name != "help"
+                        && !dv_str_in_list(out, name)
+                    {
+                        out.push(move name)
+                    }
+                }
+                p = end + 1u64
+            } else {
+                p += 1u64
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn dv_load_subcommands(root: str) -> Vec<str> needs { std.sys.Fs } {
+    match fs_read_text(pjoin(root, "cli/main.blood")) {
+        .Some(src) => {
+            let parsed: Vec<str> = parse_registered_subcommands_from_main(src)
+            if parsed.len() > 0u64 { parsed } else { registered_cli_subcommands() }
+        },
+        .None => registered_cli_subcommands(),
+    }
+}
+
+/// Verifies `site/src/data/guides/*.ts` and `README.md` under `root` (or a single `.ts`/`.md` file).
+pub fn verify_docs_root(root: str) -> DocsVerifyReport needs { std.sys.Fs } {
+    let subcmds: Vec<str> = dv_load_subcommands(root)
+    let files: u64 = 0u64
+    let blocks_total: u64 = 0u64
+    let errors: Vec<DocsVerifyError> = Vec.new<DocsVerifyError>()
+
+    let targets: Vec<(str, str, bool)> = Vec.new<(str, str, bool)>()
+    if fs_exists(root) && !fs_is_dir(root) {
+        let norm: str = doc_normalize_path(root)
+        let is_ts: bool = norm.ends_with(".ts")
+        targets.push((root.clone(), norm, is_ts))
+    } else {
+        let readme: str = pjoin(root, "README.md")
+        if fs_exists(readme) && !fs_is_dir(readme) {
+            targets.push((readme, "README.md", false))
+        }
+        let guides_dir: str = pjoin(root, "site/src/data/guides")
+        if fs_is_dir(guides_dir) {
+            let names: Vec<str> = fs_list_sorted_names(guides_dir)
+            let ni: u64 = 0u64
+            while ni < names.len() {
+                if names[ni].ends_with(".ts") {
+                    let full: str = pjoin(guides_dir, names[ni])
+                    let rel: str = pjoin("site/src/data/guides", names[ni])
+                    targets.push((full, rel, true))
+                }
+                ni += 1u64
+            }
+        }
+    }
+
+    let ti: u64 = 0u64
+    while ti < targets.len() {
+        let (disk, rel, is_ts) = targets[ti].clone()
+        match fs_read_text(disk) {
+            .Some(src) => {
+                files += 1u64
+                let blocks: Vec<DvBlock> = if is_ts {
+                    dv_extract_ts_blocks(src)
+                } else {
+                    dv_extract_markdown_blocks(src)
+                }
+                let bi: u64 = 0u64
+                while bi < blocks.len() {
+                    blocks_total += 1u64
+                    if blocks[bi].is_blood {
+                        dv_check_blood_block(rel, blocks[bi].lines, mut errors)
+                    } else {
+                        dv_check_shell_block(rel, blocks[bi].lines, subcmds, mut errors)
+                    }
+                    bi += 1u64
+                }
+            },
+            .None => (),
+        }
+        ti += 1u64
+    }
+
+    DocsVerifyReport {
+        files: files
+        blocks: blocks_total
+        errors: move errors
+    }
+}
+
+priv fn format_docs_verify_json(rep: DocsVerifyReport) -> str {
+    let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+    jb.push_str("{\"ok\":")
+    jb.push_str(if rep.errors.len() == 0u64 { "true" } else { "false" })
+    jb.push_str(",\"files\":")
+    jb.push_u64(rep.files)
+    jb.push_str(",\"blocks\":")
+    jb.push_u64(rep.blocks)
+    jb.push_str(",\"errors\":")
+    jb.push_u64(rep.errors.len())
+    jb.push_str(",\"items\":[")
+    let i: u64 = 0u64
+    while i < rep.errors.len() {
+        if i > 0u64 {
+            jb.push_byte(',')
+        }
+        jb.push_str("{\"file\":")
+        json_push_str(mut jb, rep.errors[i].file)
+        jb.push_str(",\"line\":")
+        jb.push_u64(rep.errors[i].line)
+        jb.push_str(",\"message\":")
+        json_push_str(mut jb, rep.errors[i].message)
+        jb.push_byte('}')
+        i += 1u64
+    }
+    jb.push_str("]}")
+    bytes_to_str_lossy(jb)
+}
+
+priv fn run_docs_verify(root: str, as_json: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    if !fs_exists(root) {
+        err_line("error: docs root not found: ${root}")
+        return 1u8
+    }
+    let rep: DocsVerifyReport = verify_docs_root(root)
+    let err_count: u64 = rep.errors.len()
+    if as_json {
+        out_line(format_docs_verify_json(rep))
+    } else if err_count == 0u64 {
+        out_line("ok: docs verified (${rep.files} files, ${rep.blocks} blocks, 0 errors)")
+    } else {
+        let i: u64 = 0u64
+        while i < rep.errors.len() {
+            err_line("${rep.errors[i].file}:${rep.errors[i].line}: ${rep.errors[i].message}")
+            i += 1u64
+        }
+    }
+    if err_count == 0u64 { 0u8 } else { 1u8 }
+}
+
+test "cli_docs_verify_registered_subcommands_sync" {
+    let reg: Vec<str> = registered_cli_subcommands()
+    assert reg.len() == 25u64
+    assert dv_str_in_list(reg, "new")
+    assert dv_str_in_list(reg, "check")
+    assert dv_str_in_list(reg, "drive")
+    assert dv_str_in_list(reg, "docs")
+    assert dv_str_in_list(reg, "fuse")
+    assert dv_str_in_list(reg, "install")
+
+    let sample_main: str = "priv fn run_cli() -> u8 {\n    if cmd == \"--help\" { return 0u8 }\n    if cmd == \"new\" {\n        return 0u8\n    } else if cmd == \"docs\" {\n        return 0u8\n    }\n    2u8\n}\n"
+    let parsed: Vec<str> = parse_registered_subcommands_from_main(sample_main)
+    assert parsed.len() == 2u64
+    assert parsed[0u64] == "new"
+    assert parsed[1u64] == "docs"
+}
+
+test "cli_docs_verify_synthetic_clean_and_dirty_fixtures" {
+    provide { std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-docs-verify-unit-tmp")
+        let _pre_rm: bool = try { std.sys.Fs.remove_tree(base)?; true } catch { std.sys.IoError { .. } => false }
+        defer {
+            let _post_rm: bool = try { std.sys.Fs.remove_tree(base)?; true } catch { std.sys.IoError { .. } => false }
+        }
+
+        // 1. Clean synthetic fixture passes with exit 0.
+        let clean_root: str = pjoin(base, "clean")
+        let clean_guides: str = pjoin(clean_root, "site/src/data/guides")
+        assert fs_mkdir_all(clean_guides)
+
+        let clean_ts: std.bytes.Bytes = std.bytes.Bytes.new()
+        clean_ts.push_str("export const G = [\n")
+        clean_ts.push_str("  {\n")
+        clean_ts.push_str("    lang: \"blood\",\n")
+        clean_ts.push_str("    label: \"lib.blood\",\n")
+        clean_ts.push_str("    code: `namespace demo\n")
+        clean_ts.push_str("// comment mentioning let mut and /* */ and as and marrow.Sim.\n")
+        clean_ts.push_str("pub fn tick() needs { marrow.Host } {\n")
+        clean_ts.push_str("    let x: u64 = 1u64\n")
+        clean_ts.push_str("    let s: str = \"/* not a comment */ let mut\"\n")
+        clean_ts.push_str("    let _h: marrow.SimHost = marrow.SimHost\n")
+        clean_ts.push_str("}`,\n")
+        clean_ts.push_str("  },\n")
+        clean_ts.push_str("  {\n")
+        clean_ts.push_str("    lang: \"shell\",\n")
+        clean_ts.push_str("    code: `blood build cli.main --opt=2 -o marrow\n")
+        clean_ts.push_str("marrow new demo --ui\n")
+        clean_ts.push_str("marrow drive wait --frames 10 && marrow drive shot -o out.png\n")
+        clean_ts.push_str("marrow drive look -45 10\n")
+        clean_ts.push_str("marrow drive goto 0 64 0\n")
+        clean_ts.push_str("marrow drive place 1 64 2\n")
+        clean_ts.push_str("marrow drive interact 1 64 2 north\n")
+        clean_ts.push_str("marrow drive cmd \"/time set 6000\"\n")
+        clean_ts.push_str("marrow drive act '{\"type\":\"click\",\"id\":\"ok\"}'`,\n")
+        clean_ts.push_str("  },\n")
+        clean_ts.push_str("];\n")
+        assert fs_write_text(pjoin(clean_guides, "ok.ts"), bytes_to_str_lossy(clean_ts))
+
+        let clean_md: str = "# Demo\n```blood\nlet y: u64 = 2u64\n```\n```sh\nmarrow check --strict-wiring\n```\n"
+        assert fs_write_text(pjoin(clean_root, "README.md"), clean_md)
+
+        let rep_ok: DocsVerifyReport = verify_docs_root(clean_root)
+        assert rep_ok.files == 2u64
+        assert rep_ok.blocks == 4u64
+        assert rep_ok.errors.len() == 0u64
+        assert cmd_docs(["docs", "--verify", "--root", clean_root.clone()]) == 0u8
+        assert cmd_docs(["docs", "--verify", "--root", clean_root.clone(), "--json"]) == 0u8
+
+        // Incompatible flag combination returns exit 2.
+        assert cmd_docs(["docs", "--verify", "--symbol", "Host"]) == 2u8
+
+        // 2. Dirty synthetic fixture catches every Blood and shell defect with exact line numbers.
+        let dirty_root: str = pjoin(base, "dirty")
+        let dirty_guides: str = pjoin(dirty_root, "site/src/data/guides")
+        assert fs_mkdir_all(dirty_guides)
+
+        let dirty_ts: std.bytes.Bytes = std.bytes.Bytes.new()
+        dirty_ts.push_str("export const B = [\n")                              // line 1
+        dirty_ts.push_str("  {\n")                                            // line 2
+        dirty_ts.push_str("    lang: \"blood\",\n")                           // line 3
+        dirty_ts.push_str("    code: `let mut x = 1\n")                       // line 4
+        dirty_ts.push_str("/* block */\n")                                    // line 5 (both /* and */)
+        dirty_ts.push_str("let y = x as u64\n")                               // line 6
+        dirty_ts.push_str("marrow.Sim.step()\n")                              // line 7
+        dirty_ts.push_str("marrow.Host.send(1)`,\n")                          // line 8
+        dirty_ts.push_str("  },\n")                                           // line 9
+        dirty_ts.push_str("];\n")                                             // line 10
+        assert fs_write_text(pjoin(dirty_guides, "bad.ts"), bytes_to_str_lossy(dirty_ts))
+
+        let dirty_md: std.bytes.Bytes = std.bytes.Bytes.new()
+        dirty_md.push_str("# Bad\n")                                          // line 1
+        dirty_md.push_str("```sh\n")                                          // line 2
+        dirty_md.push_str("marrow nope\n")                                    // line 3
+        dirty_md.push_str("blood --db /tmp/x build cli/main.blood\n")         // line 4
+        dirty_md.push_str("marrow drive bogus\n")                             // line 5
+        dirty_md.push_str("marrow drive shot --badflag\n")                    // line 6
+        dirty_md.push_str("marrow drive wait --frames abc\n")                 // line 7
+        dirty_md.push_str("marrow drive goto 0,64,0\n")                       // line 8
+        dirty_md.push_str("```\n")                                            // line 9
+        assert fs_write_text(pjoin(dirty_root, "README.md"), bytes_to_str_lossy(dirty_md))
+
+        let rep_bad: DocsVerifyReport = verify_docs_root(dirty_root)
+        assert rep_bad.errors.len() == 12u64
+        let has_ts4: bool = false
+        let has_ts5a: bool = false
+        let has_ts5b: bool = false
+        let has_ts6: bool = false
+        let has_ts7: bool = false
+        let has_ts8: bool = false
+        let has_md3: bool = false
+        let has_md4: bool = false
+        let has_md5: bool = false
+        let has_md6: bool = false
+        let has_md7: bool = false
+        let has_md8: bool = false
+        let ei: u64 = 0u64
+        while ei < rep_bad.errors.len() {
+            let f: str = rep_bad.errors[ei].file.clone()
+            let ln: u64 = rep_bad.errors[ei].line
+            let m: str = rep_bad.errors[ei].message.clone()
+            if f == "site/src/data/guides/bad.ts" && ln == 4u64 && m.contains("let mut") { has_ts4 = true }
+            if f == "site/src/data/guides/bad.ts" && ln == 5u64 && m.contains("/*") { has_ts5a = true }
+            if f == "site/src/data/guides/bad.ts" && ln == 5u64 && m.contains("*/") { has_ts5b = true }
+            if f == "site/src/data/guides/bad.ts" && ln == 6u64 && m.contains("as") { has_ts6 = true }
+            if f == "site/src/data/guides/bad.ts" && ln == 7u64 && m.contains("marrow.Sim") { has_ts7 = true }
+            if f == "site/src/data/guides/bad.ts" && ln == 8u64 && m.contains("marrow.Host.send(") { has_ts8 = true }
+            if f == "README.md" && ln == 3u64 && m.contains("marrow nope") { has_md3 = true }
+            if f == "README.md" && ln == 4u64 && m.contains("cli/main.blood") { has_md4 = true }
+            if f == "README.md" && ln == 5u64 && m.contains("bogus") { has_md5 = true }
+            if f == "README.md" && ln == 6u64 && m.contains("drive") { has_md6 = true }
+            if f == "README.md" && ln == 7u64 && m.contains("drive") { has_md7 = true }
+            if f == "README.md" && ln == 8u64 && m.contains("drive") { has_md8 = true }
+            ei += 1u64
+        }
+        assert has_ts4 && has_ts5a && has_ts5b && has_ts6 && has_ts7 && has_ts8
+        assert has_md3 && has_md4 && has_md5 && has_md6 && has_md7 && has_md8
+
+        assert cmd_docs(["docs", "--verify", "--root", dirty_root.clone()]) == 1u8
+        let js: str = format_docs_verify_json(rep_bad)
+        assert is_valid_json_text(js)
+        assert js.contains("\"ok\":false")
+        assert js.contains("\"errors\":12")
+    }
+}

@@ -1,0 +1,888 @@
+namespace component
+
+// Bidirectional canonical component interning table (`meta_id: u32 <-> canonical bytes`)
+// and zero-allocation `PacketArena` delta frame codec (`"MCD1"`).
+//
+// `META_ID_EMPTY` (`0`) permanently maps to the canonical 12-byte empty `"MCP1"` patch
+// and consumes zero tracked entry slots or live bytes. Non-zero IDs are reference-counted,
+// stored in a contiguous byte arena with open-addressed content and ID hash indices,
+// bounded by `(max_entries, max_bytes)` to prevent OOM DoS, and deterministically reused
+// in lowest-ID-first order after their reference count drops to zero.
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+/// Default maximum number of live non-empty interned component patches.
+pub const DEFAULT_MAX_ENTRIES: u64 = 65536u64
+
+/// Default maximum total canonical payload bytes stored across live entries (`16 MiB`).
+pub const DEFAULT_MAX_BYTES: u64 = 16_777_216u64
+
+/// Little-endian magic word `"MCD1"` (`[0x4D, 0x43, 0x44, 0x31]`) for delta frames.
+pub const DELTA_MAGIC: u32 = 0x3144434Du32
+
+/// Current `PacketArena` intern delta frame wire version.
+pub const DELTA_VERSION: u16 = 1u16
+
+/// Fixed byte size of an intern delta frame header.
+pub const DELTA_HEADER_BYTES: u64 = 24u64
+
+/// Maximum canonical patch payload length carried inside one `PacketArena` delta frame.
+pub const DELTA_MAX_PAYLOAD_BYTES: u64 = wire.PACKET_MAX_PAYLOAD_BYTES - DELTA_HEADER_BYTES
+
+/// Canonical `PacketArena` channel name for syncing component intern delta frames.
+pub const INTERN_DELTA_CHANNEL: str = "marrow:component_delta"
+
+priv const BUCKET_EMPTY: u32 = 0u32
+priv const BUCKET_TOMB: u32 = 0xFFFF_FFFFu32
+priv const U32_MAX: u32 = 0xFFFF_FFFFu32
+priv const U32_MAX_U64: u64 = 0xFFFF_FFFFu64
+priv const HARD_MAX_ENTRIES: u64 = 0xFFFF_FFFEu64
+priv const INITIAL_TABLE_CAP: u64 = 16u64
+priv const MAX_TABLE_CAP: u64 = 0x0000_0002_0000_0000u64
+priv const COMPACT_MIN_ARENA_BYTES: u64 = 4096u64
+priv const FREE_ID_PRUNE_SLACK: u64 = 64u64
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+priv fn next_pow2_min16(want: u64) -> u64 {
+    let cap: u64 = INITIAL_TABLE_CAP
+    while cap < want && cap < MAX_TABLE_CAP {
+        cap = cap * 2u64
+    }
+    cap
+}
+
+priv fn load_exceeds_70pct(used: u64, cap: u64) -> bool {
+    used * 10u64 > cap * 7u64
+}
+
+priv fn load_exceeds_30pct(live: u64, cap: u64) -> bool {
+    live * 10u64 > cap * 3u64
+}
+
+priv fn table_cap_for_70pct(live: u64) -> u64 {
+    if live == 0u64 {
+        return INITIAL_TABLE_CAP
+    }
+    let need: u64 = (live * 10u64) / 7u64 + 1u64
+    next_pow2_min16(need)
+}
+
+priv fn pop_u32(mut v: Vec<u32>) -> Option<u32> {
+    try {
+        .Some(v.pop()?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+}
+
+priv fn heap_push_u32(mut h: Vec<u32>, val: u32) {
+    let idx: u64 = h.len()
+    h.push(val)
+    while idx > 0u64 {
+        let parent: u64 = (idx - 1u64) / 2u64
+        if h[parent] <= h[idx] {
+            break
+        }
+        let tmp: u32 = h[parent]
+        h[parent] = h[idx]
+        h[idx] = tmp
+        idx = parent
+    }
+}
+
+priv fn heap_pop_u32(mut h: Vec<u32>) -> Option<u32> {
+    let n: u64 = h.len()
+    if n == 0u64 {
+        return .None
+    }
+    let top: u32 = h[0u64]
+    if n == 1u64 {
+        let _: Option<u32> = pop_u32(mut h)
+        return .Some(top)
+    }
+    let .Some(last) = pop_u32(mut h) else {
+        return .Some(top)
+    }
+    h[0u64] = last
+    let m: u64 = h.len()
+    let idx: u64 = 0u64
+    while idx * 2u64 + 1u64 < m {
+        let left: u64 = idx * 2u64 + 1u64
+        let smallest: u64 = idx
+        if h[left] < h[smallest] {
+            smallest = left
+        }
+        if left + 1u64 < m && h[left + 1u64] < h[smallest] {
+            smallest = left + 1u64
+        }
+        if smallest == idx {
+            break
+        }
+        let tmp: u32 = h[idx]
+        h[idx] = h[smallest]
+        h[smallest] = tmp
+        idx = smallest
+    }
+    .Some(top)
+}
+
+priv fn sift_down_u32_max(mut v: Vec<u32>, root_in: u64, count: u64) {
+    let root: u64 = root_in
+    while root * 2u64 + 1u64 < count {
+        let child: u64 = root * 2u64 + 1u64
+        let swap_idx: u64 = root
+        if v[swap_idx] < v[child] {
+            swap_idx = child
+        }
+        if child + 1u64 < count && v[swap_idx] < v[child + 1u64] {
+            swap_idx = child + 1u64
+        }
+        if swap_idx == root {
+            return
+        }
+        let tmp: u32 = v[root]
+        v[root] = v[swap_idx]
+        v[swap_idx] = tmp
+        root = swap_idx
+    }
+}
+
+priv fn sort_u32_asc(mut v: Vec<u32>) {
+    let n: u64 = v.len()
+    if n <= 1u64 {
+        return
+    }
+    let start: u64 = n / 2u64
+    while start > 0u64 {
+        start -= 1u64
+        sift_down_u32_max(mut v, start, n)
+    }
+    let end: u64 = n
+    while end > 1u64 {
+        end -= 1u64
+        let tmp: u32 = v[0u64]
+        v[0u64] = v[end]
+        v[end] = tmp
+        sift_down_u32_max(mut v, 0u64, end)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ComponentInternTable
+// ---------------------------------------------------------------------------
+
+/// Bidirectional, reference-counted, bounded canonical component patch interner.
+///
+/// Maps `meta_id: u32` (`META_ID_EMPTY = 0` for the empty patch) to `(hash: u64, canonical_bytes)`.
+/// Lookups by ID or hash run in expected `O(1)` time with zero heap allocations.
+pub struct ComponentInternTable {
+    priv arena: std.bytes.Bytes
+    priv empty_bytes: [u8; 12]
+    priv empty_hash: u64
+    priv entry_id: Vec<u32>
+    priv entry_hash: Vec<u64>
+    priv entry_off: Vec<u64>
+    priv entry_len: Vec<u32>
+    priv entry_ref: Vec<u32>
+    priv by_content: Vec<u32>
+    priv by_id: Vec<u32>
+    priv free_slots: Vec<u32>
+    priv free_ids: Vec<u32>
+    priv next_id: u32
+    priv content_tombs: u64
+    priv id_tombs: u64
+    priv live_count: u64
+    priv live_bytes: u64
+    priv max_entries: u64
+    priv max_bytes: u64
+}
+
+/// Creates an empty `ComponentInternTable` with default entry and byte limits
+/// (`DEFAULT_MAX_ENTRIES`, `DEFAULT_MAX_BYTES`).
+pub fn ComponentInternTable.new() -> ComponentInternTable {
+    ComponentInternTable.with_limits(DEFAULT_MAX_ENTRIES, DEFAULT_MAX_BYTES)
+}
+
+/// Creates an empty `ComponentInternTable` enforcing `max_entries` and `max_bytes`.
+pub fn ComponentInternTable.with_limits(max_entries: u64, max_bytes: u64) -> ComponentInternTable {
+    let eb: [u8; 12] = [0u8; 12]
+    write_empty_header(mut eb)
+    let eh: u64 = std.hash.xxh64(eb, 0u64)
+    let clamped_entries: u64 = if max_entries > HARD_MAX_ENTRIES { HARD_MAX_ENTRIES } else { max_entries }
+    ComponentInternTable {
+        arena: std.bytes.Bytes.new(),
+        empty_bytes: eb,
+        empty_hash: eh,
+        entry_id: Vec.new<u32>(),
+        entry_hash: Vec.new<u64>(),
+        entry_off: Vec.new<u64>(),
+        entry_len: Vec.new<u32>(),
+        entry_ref: Vec.new<u32>(),
+        by_content: Vec.filled<u32>(INITIAL_TABLE_CAP, BUCKET_EMPTY),
+        by_id: Vec.filled<u32>(INITIAL_TABLE_CAP, BUCKET_EMPTY),
+        free_slots: Vec.new<u32>(),
+        free_ids: Vec.new<u32>(),
+        next_id: 1u32,
+        content_tombs: 0u64,
+        id_tombs: 0u64,
+        live_count: 0u64,
+        live_bytes: 0u64,
+        max_entries: clamped_entries,
+        max_bytes: max_bytes,
+    }
+}
+
+/// Returns the number of live non-empty interned entries (excluding `META_ID_EMPTY`).
+pub fn ComponentInternTable.len(t: ComponentInternTable) -> u64 {
+    t.live_count
+}
+
+/// Returns `true` when no non-empty patches are currently interned.
+pub fn ComponentInternTable.is_empty(t: ComponentInternTable) -> bool {
+    t.live_count == 0u64
+}
+
+/// Returns the sum of canonical byte lengths across all live non-empty entries.
+pub fn ComponentInternTable.live_bytes(t: ComponentInternTable) -> u64 {
+    t.live_bytes
+}
+
+/// Returns the total byte length currently allocated inside the backing arena (including dead bytes).
+pub fn ComponentInternTable.arena_bytes(t: ComponentInternTable) -> u64 {
+    t.arena.len()
+}
+
+/// Returns the configured maximum number of live non-empty entries.
+pub fn ComponentInternTable.max_entries(t: ComponentInternTable) -> u64 {
+    t.max_entries
+}
+
+/// Returns the configured maximum total canonical payload bytes across live non-empty entries.
+pub fn ComponentInternTable.max_bytes(t: ComponentInternTable) -> u64 {
+    t.max_bytes
+}
+
+priv fn find_id_bucket(t: ComponentInternTable, meta_id: u32) -> Option<u64> {
+    if meta_id == META_ID_EMPTY {
+        return .None
+    }
+    let cap: u64 = t.by_id.len()
+    let mask: u64 = cap - 1u64
+    let slot: u64 = std.hash.mix64(meta_id.to_u64()) & mask
+    let step: u64 = 0u64
+    while step < cap {
+        let b: u32 = t.by_id[slot]
+        if b == BUCKET_EMPTY {
+            return .None
+        }
+        if b != BUCKET_TOMB {
+            let e: u64 = (b - 1u32).to_u64()
+            if t.entry_id[e] == meta_id && t.entry_ref[e] > 0u32 {
+                return .Some(slot)
+            }
+        }
+        slot = (slot + 1u64) & mask
+        step += 1u64
+    }
+    .None
+}
+
+priv fn find_id_entry(t: ComponentInternTable, meta_id: u32) -> Option<u64> {
+    match find_id_bucket(t, meta_id) {
+        .Some(slot) => .Some((t.by_id[slot] - 1u32).to_u64()),
+        .None => .None,
+    }
+}
+
+priv fn find_content_entry(t: ComponentInternTable, hash: u64, data: [u8]) -> Option<u64> {
+    let arena_view: [u8] = t.arena.view_of()
+    let cap: u64 = t.by_content.len()
+    let mask: u64 = cap - 1u64
+    let slot: u64 = std.hash.mix64(hash) & mask
+    let step: u64 = 0u64
+    while step < cap {
+        let b: u32 = t.by_content[slot]
+        if b == BUCKET_EMPTY {
+            return .None
+        }
+        if b != BUCKET_TOMB {
+            let e: u64 = (b - 1u32).to_u64()
+            if t.entry_ref[e] > 0u32 && t.entry_hash[e] == hash && t.entry_len[e].to_u64() == data.len() {
+                let off: u64 = t.entry_off[e]
+                if std.bytes.eq(arena_view[off..off + data.len()], data) {
+                    return .Some(e)
+                }
+            }
+        }
+        slot = (slot + 1u64) & mask
+        step += 1u64
+    }
+    .None
+}
+
+priv fn rebuild_indices(mut t: ComponentInternTable, new_cap: u64) {
+    let cap: u64 = next_pow2_min16(new_cap)
+    let mask: u64 = cap - 1u64
+    let nc: Vec<u32> = Vec.filled<u32>(cap, BUCKET_EMPTY)
+    let ni: Vec<u32> = Vec.filled<u32>(cap, BUCKET_EMPTY)
+    let n: u64 = t.entry_id.len()
+    let e: u64 = 0u64
+    while e < n {
+        let id: u32 = t.entry_id[e]
+        if id != META_ID_EMPTY && t.entry_ref[e] > 0u32 {
+            let tag: u32 = e.to_u32() + 1u32
+            let cs: u64 = std.hash.mix64(t.entry_hash[e]) & mask
+            while nc[cs] != BUCKET_EMPTY {
+                cs = (cs + 1u64) & mask
+            }
+            nc[cs] = tag
+
+            let islot: u64 = std.hash.mix64(id.to_u64()) & mask
+            while ni[islot] != BUCKET_EMPTY {
+                islot = (islot + 1u64) & mask
+            }
+            ni[islot] = tag
+        }
+        e += 1u64
+    }
+    t.by_content = move nc
+    t.by_id = move ni
+    t.content_tombs = 0u64
+    t.id_tombs = 0u64
+}
+
+priv fn prune_free_ids(mut t: ComponentInternTable) {
+    if t.free_ids.len() <= 1u64 {
+        return
+    }
+    sort_u32_asc(mut t.free_ids)
+    let cleaned: Vec<u32> = Vec.with_capacity<u32>(t.free_ids.len())
+    let prev: u32 = 0u32
+    let i: u64 = 0u64
+    while i < t.free_ids.len() {
+        let cand: u32 = t.free_ids[i]
+        if cand != META_ID_EMPTY && cand < t.next_id && cand != prev {
+            if find_id_entry(t, cand).is_none() {
+                cleaned.push(cand)
+            }
+            prev = cand
+        }
+        i += 1u64
+    }
+    // A sorted ascending array is already a valid binary min-heap.
+    t.free_ids = move cleaned
+}
+
+priv fn alloc_meta_id(mut t: ComponentInternTable) -> Option<u32> {
+    while t.free_ids.len() > 0u64 {
+        let .Some(cand) = heap_pop_u32(mut t.free_ids) else {
+            break
+        }
+        if cand != META_ID_EMPTY && cand < U32_MAX && find_id_entry(t, cand).is_none() {
+            return .Some(cand)
+        }
+    }
+    while t.next_id < U32_MAX {
+        let cand: u32 = t.next_id
+        t.next_id += 1u32
+        if find_id_entry(t, cand).is_none() {
+            return .Some(cand)
+        }
+    }
+    .None
+}
+
+priv fn ensure_index_room(mut t: ComponentInternTable) {
+    let cap: u64 = t.by_content.len()
+    let max_tombs: u64 = if t.content_tombs > t.id_tombs { t.content_tombs } else { t.id_tombs }
+    if load_exceeds_70pct(t.live_count + max_tombs + 1u64, cap) {
+        let next_cap: u64 = if load_exceeds_30pct(t.live_count, cap) && cap < MAX_TABLE_CAP {
+            cap * 2u64
+        } else {
+            cap
+        }
+        rebuild_indices(mut t, next_cap)
+    }
+}
+
+priv fn maybe_compact_before_append(mut t: ComponentInternTable, add_len: u64) {
+    let dead: u64 = t.arena.len() - t.live_bytes
+    if dead == 0u64 {
+        return
+    }
+    let would_exceed_cap: bool = t.max_bytes >= add_len && t.arena.len() > t.max_bytes - add_len
+    let mostly_dead: bool = t.arena.len() >= COMPACT_MIN_ARENA_BYTES && dead > t.live_bytes
+    if would_exceed_cap || mostly_dead {
+        ComponentInternTable.compact(mut t)
+    }
+}
+
+priv fn store_new_entry(mut t: ComponentInternTable, assigned: u32, hash: u64, data: [u8]) {
+    maybe_compact_before_append(mut t, data.len())
+    ensure_index_room(mut t)
+
+    let off: u64 = t.arena.len()
+    t.arena.push_bytes(data)
+
+    let e_idx: u64 = match pop_u32(mut t.free_slots) {
+        .Some(reused) => {
+            let ri: u64 = reused.to_u64()
+            t.entry_id[ri] = assigned
+            t.entry_hash[ri] = hash
+            t.entry_off[ri] = off
+            t.entry_len[ri] = data.len().to_u32()
+            t.entry_ref[ri] = 1u32
+            ri
+        },
+        .None => {
+            let ni: u64 = t.entry_id.len()
+            t.entry_id.push(assigned)
+            t.entry_hash.push(hash)
+            t.entry_off.push(off)
+            t.entry_len.push(data.len().to_u32())
+            t.entry_ref.push(1u32)
+            ni
+        },
+    }
+
+    let tag: u32 = e_idx.to_u32() + 1u32
+    let cap: u64 = t.by_content.len()
+    let mask: u64 = cap - 1u64
+
+    let cs: u64 = std.hash.mix64(hash) & mask
+    while t.by_content[cs] != BUCKET_EMPTY && t.by_content[cs] != BUCKET_TOMB {
+        cs = (cs + 1u64) & mask
+    }
+    if t.by_content[cs] == BUCKET_TOMB {
+        t.content_tombs -= 1u64
+    }
+    t.by_content[cs] = tag
+
+    let islot: u64 = std.hash.mix64(assigned.to_u64()) & mask
+    while t.by_id[islot] != BUCKET_EMPTY && t.by_id[islot] != BUCKET_TOMB {
+        islot = (islot + 1u64) & mask
+    }
+    if t.by_id[islot] == BUCKET_TOMB {
+        t.id_tombs -= 1u64
+    }
+    t.by_id[islot] = tag
+
+    t.live_count += 1u64
+    t.live_bytes += data.len()
+}
+
+/// Returns `true` when `meta_id` resolves to a live entry (`META_ID_EMPTY` is always live).
+pub fn ComponentInternTable.contains(t: ComponentInternTable, meta_id: u32) -> bool {
+    if meta_id == META_ID_EMPTY {
+        return true
+    }
+    find_id_entry(t, meta_id).is_some()
+}
+
+/// Returns the current reference count of `meta_id`, or `0` for absent entries and `META_ID_EMPTY`
+/// (which is permanently live and untracked).
+pub fn ComponentInternTable.refcount(t: ComponentInternTable, meta_id: u32) -> u32 {
+    if meta_id == META_ID_EMPTY {
+        return 0u32
+    }
+    match find_id_entry(t, meta_id) {
+        .Some(e) => t.entry_ref[e],
+        .None => 0u32,
+    }
+}
+
+/// Returns a zero-copy slice of the canonical `"MCP1"` bytes for `meta_id`, or `.None` if absent.
+///
+/// `META_ID_EMPTY` (`0`) always returns the canonical 12-byte empty `"MCP1"` patch.
+@budget(max_heap_allocs: 0)
+pub fn ComponentInternTable.lookup_by_id(t: ComponentInternTable, meta_id: u32) -> Option<[u8]> from { t } {
+    if meta_id == META_ID_EMPTY {
+        return .Some(t.empty_bytes[0u64..12u64])
+    }
+    match find_id_entry(t, meta_id) {
+        .Some(e) => {
+            let off: u64 = t.entry_off[e]
+            let len: u64 = t.entry_len[e].to_u64()
+            .Some(t.arena.view_of()[off..off + len])
+        },
+        .None => .None,
+    }
+}
+
+/// Returns an owned `(hash, canonical_bytes)` copy for `meta_id`, or `.None` if absent.
+pub fn ComponentInternTable.lookup_owned(t: ComponentInternTable, meta_id: u32) -> Option<(u64, Vec<u8>)> {
+    let .Some(bytes) = ComponentInternTable.lookup_by_id(t, meta_id) else {
+        return .None
+    }
+    let .Some(hash) = ComponentInternTable.hash_for_id(t, meta_id) else {
+        return .None
+    }
+    .Some((hash, clone_byte_slice(bytes)))
+}
+
+/// Decodes and returns the `ComponentPatch` stored under `meta_id`, or `.None` if absent.
+pub fn ComponentInternTable.lookup_patch(t: ComponentInternTable, meta_id: u32) -> Option<ComponentPatch> {
+    let .Some(bytes) = ComponentInternTable.lookup_by_id(t, meta_id) else {
+        return .None
+    }
+    decode_patch(bytes)
+}
+
+/// Returns the cached 64-bit `xxh64` hash of the canonical bytes for `meta_id`, or `.None` if absent.
+///
+/// `META_ID_EMPTY` (`0`) always returns the hash of the canonical 12-byte empty `"MCP1"` patch.
+@budget(max_heap_allocs: 0)
+pub fn ComponentInternTable.hash_for_id(t: ComponentInternTable, meta_id: u32) -> Option<u64> {
+    if meta_id == META_ID_EMPTY {
+        return .Some(t.empty_hash)
+    }
+    match find_id_entry(t, meta_id) {
+        .Some(e) => .Some(t.entry_hash[e]),
+        .None => .None,
+    }
+}
+
+/// Returns `true` when two items sharing the same item ID can stack under canonical `meta_id`s.
+@budget(max_heap_allocs: 0)
+pub fn can_stack(id_a: u32, id_b: u32) -> bool {
+    id_a == id_b
+}
+
+/// Returns `true` when two `(item_key, meta_id)` pairs match and may merge into one stack.
+@budget(max_heap_allocs: 0)
+pub fn can_stack_items(item_a: u64, meta_a: u32, item_b: u64, meta_b: u32) -> bool {
+    item_a == item_b && meta_a == meta_b
+}
+
+/// Looks up the `meta_id` for canonical `"MCP1"` bytes without mutating refcounts.
+///
+/// Returns `.Some(META_ID_EMPTY)` for an empty slice or the canonical 12-byte empty patch.
+pub fn ComponentInternTable.lookup_id_by_bytes(t: ComponentInternTable, canonical: [u8]) -> Option<u32> {
+    if canonical.len() == 0u64 || is_empty_canonical_patch(canonical) {
+        return .Some(META_ID_EMPTY)
+    }
+    let hash: u64 = std.hash.xxh64(canonical, 0u64)
+    match find_content_entry(t, hash, canonical) {
+        .Some(e) => .Some(t.entry_id[e]),
+        .None => .None,
+    }
+}
+
+/// Looks up the `meta_id` for `patch` without inserting it or mutating refcounts.
+pub fn ComponentInternTable.lookup_id_by_patch(t: ComponentInternTable, patch: ComponentPatch) -> Option<u32> {
+    let .Some(raw) = encode_patch_checked(patch) else {
+        return .None
+    }
+    ComponentInternTable.lookup_id_by_bytes(t, raw.view_of())
+}
+
+/// Interns validated canonical `"MCP1"` bytes, incrementing the refcount on hit.
+///
+/// Returns `.Some(META_ID_EMPTY)` for an empty slice or the canonical 12-byte empty patch.
+/// Returns `.None` if `canonical` is invalid/non-canonical, exceeds `max_entries`/`max_bytes`,
+/// or exhausts the `u32` ID space.
+pub fn ComponentInternTable.intern_canonical(mut t: ComponentInternTable, canonical: [u8]) -> Option<u32> {
+    if canonical.len() == 0u64 || is_empty_canonical_patch(canonical) {
+        return .Some(META_ID_EMPTY)
+    }
+    if canonical.len() > U32_MAX_U64 || !is_valid_canonical_patch(canonical) {
+        return .None
+    }
+    let hash: u64 = std.hash.xxh64(canonical, 0u64)
+    match find_content_entry(t, hash, canonical) {
+        .Some(e) => {
+            if t.entry_ref[e] < U32_MAX {
+                t.entry_ref[e] += 1u32
+            }
+            return .Some(t.entry_id[e])
+        },
+        .None => {},
+    }
+    if t.live_count >= t.max_entries {
+        return .None
+    }
+    if canonical.len() > t.max_bytes || t.max_bytes - t.live_bytes < canonical.len() {
+        return .None
+    }
+    let .Some(assigned) = alloc_meta_id(mut t) else {
+        return .None
+    }
+    store_new_entry(mut t, assigned, hash, canonical)
+    .Some(assigned)
+}
+
+/// Canonicalizes, encodes, and interns `patch`, returning its `meta_id` or `.None` on failure.
+pub fn ComponentInternTable.intern_patch(mut t: ComponentInternTable, patch: ComponentPatch) -> Option<u32> {
+    let .Some(raw) = encode_patch_checked(patch) else {
+        return .None
+    }
+    ComponentInternTable.intern_canonical(mut t, raw.view_of())
+}
+
+/// Registers an explicit `(meta_id, canonical)` binding received from a peer (for example over
+/// `PacketArena`), preserving bijectivity and table bounds.
+///
+/// Rejects `META_ID_EMPTY`, `0xFFFF_FFFF`, empty or invalid canonical patches, conflicts where
+/// `meta_id` is already bound to different bytes, conflicts where `canonical` is already bound
+/// to a different `meta_id`, and inserts that would exceed `max_entries` or `max_bytes`.
+/// Re-inserting an identical `(meta_id, canonical)` pair increments its reference count and
+/// returns `true`.
+pub fn ComponentInternTable.insert_with_id(mut t: ComponentInternTable, meta_id: u32, canonical: [u8]) -> bool {
+    if meta_id == META_ID_EMPTY || meta_id == U32_MAX {
+        return false
+    }
+    if canonical.len() == 0u64 || canonical.len() > U32_MAX_U64 || is_empty_canonical_patch(canonical) {
+        return false
+    }
+    if !is_valid_canonical_patch(canonical) {
+        return false
+    }
+    let hash: u64 = std.hash.xxh64(canonical, 0u64)
+    match find_id_entry(t, meta_id) {
+        .Some(e) => {
+            if t.entry_hash[e] != hash || t.entry_len[e].to_u64() != canonical.len() {
+                return false
+            }
+            let off: u64 = t.entry_off[e]
+            if !std.bytes.eq(t.arena.view_of()[off..off + canonical.len()], canonical) {
+                return false
+            }
+            if t.entry_ref[e] < U32_MAX {
+                t.entry_ref[e] += 1u32
+            }
+            return true
+        },
+        .None => {},
+    }
+    if find_content_entry(t, hash, canonical).is_some() {
+        return false
+    }
+    if t.live_count >= t.max_entries {
+        return false
+    }
+    if canonical.len() > t.max_bytes || t.max_bytes - t.live_bytes < canonical.len() {
+        return false
+    }
+    store_new_entry(mut t, meta_id, hash, canonical)
+    true
+}
+
+/// Increments the reference count of `meta_id`, saturating at `u32::MAX`.
+///
+/// Returns `true` for `META_ID_EMPTY` (always live) and live entries; `false` when absent.
+pub fn ComponentInternTable.retain(mut t: ComponentInternTable, meta_id: u32) -> bool {
+    if meta_id == META_ID_EMPTY {
+        return true
+    }
+    match find_id_entry(t, meta_id) {
+        .Some(e) => {
+            if t.entry_ref[e] < U32_MAX {
+                t.entry_ref[e] += 1u32
+            }
+            true
+        },
+        .None => false,
+    }
+}
+
+/// Decrements the reference count of `meta_id`, freeing the entry and queueing its ID for
+/// deterministic reuse when the count reaches `0`.
+///
+/// `META_ID_EMPTY` is immortal and returns `false` without modification. Saturated `u32::MAX`
+/// reference counts stay pinned and return `true`. Returns `false` if `meta_id` is absent.
+pub fn ComponentInternTable.release(mut t: ComponentInternTable, meta_id: u32) -> bool {
+    if meta_id == META_ID_EMPTY {
+        return false
+    }
+    let .Some(id_slot) = find_id_bucket(t, meta_id) else {
+        return false
+    }
+    let e: u64 = (t.by_id[id_slot] - 1u32).to_u64()
+    if t.entry_ref[e] == U32_MAX {
+        return true
+    }
+    if t.entry_ref[e] > 1u32 {
+        t.entry_ref[e] -= 1u32
+        return true
+    }
+
+    let hash: u64 = t.entry_hash[e]
+    let target_tag: u32 = e.to_u32() + 1u32
+    let cap: u64 = t.by_content.len()
+    let mask: u64 = cap - 1u64
+    let cs: u64 = std.hash.mix64(hash) & mask
+    let step: u64 = 0u64
+    while step < cap {
+        let b: u32 = t.by_content[cs]
+        if b == target_tag {
+            t.by_content[cs] = BUCKET_TOMB
+            t.content_tombs += 1u64
+            break
+        }
+        if b == BUCKET_EMPTY {
+            break
+        }
+        cs = (cs + 1u64) & mask
+        step += 1u64
+    }
+
+    t.by_id[id_slot] = BUCKET_TOMB
+    t.id_tombs += 1u64
+    t.live_bytes -= t.entry_len[e].to_u64()
+    t.live_count -= 1u64
+    t.entry_id[e] = META_ID_EMPTY
+    t.entry_hash[e] = 0u64
+    t.entry_len[e] = 0u32
+    t.entry_ref[e] = 0u32
+    t.free_slots.push(e.to_u32())
+
+    if meta_id < t.next_id {
+        heap_push_u32(mut t.free_ids, meta_id)
+        if t.free_ids.len() > t.max_entries + FREE_ID_PRUNE_SLACK {
+            prune_free_ids(mut t)
+        }
+    }
+    true
+}
+
+/// Reclaims dead arena bytes, dead entry slots, tombstones, and stale free-ID entries
+/// without changing any live `meta_id`.
+pub fn ComponentInternTable.compact(mut t: ComponentInternTable) {
+    let new_arena: std.bytes.Bytes = std.bytes.Bytes.with_capacity(t.live_bytes)
+    let new_id: Vec<u32> = Vec.with_capacity<u32>(t.live_count)
+    let new_hash: Vec<u64> = Vec.with_capacity<u64>(t.live_count)
+    let new_off: Vec<u64> = Vec.with_capacity<u64>(t.live_count)
+    let new_len: Vec<u32> = Vec.with_capacity<u32>(t.live_count)
+    let new_ref: Vec<u32> = Vec.with_capacity<u32>(t.live_count)
+
+    let old_view: [u8] = t.arena.view_of()
+    let n: u64 = t.entry_id.len()
+    let i: u64 = 0u64
+    while i < n {
+        let id: u32 = t.entry_id[i]
+        if id != META_ID_EMPTY && t.entry_ref[i] > 0u32 {
+            let len: u64 = t.entry_len[i].to_u64()
+            let old_off: u64 = t.entry_off[i]
+            let dst_off: u64 = new_arena.len()
+            if len > 0u64 {
+                new_arena.push_bytes(old_view[old_off..old_off + len])
+            }
+            new_id.push(id)
+            new_hash.push(t.entry_hash[i])
+            new_off.push(dst_off)
+            new_len.push(t.entry_len[i])
+            new_ref.push(t.entry_ref[i])
+        }
+        i += 1u64
+    }
+
+    t.arena = move new_arena
+    t.entry_id = move new_id
+    t.entry_hash = move new_hash
+    t.entry_off = move new_off
+    t.entry_len = move new_len
+    t.entry_ref = move new_ref
+    t.free_slots = Vec.new<u32>()
+    rebuild_indices(mut t, table_cap_for_70pct(t.live_count))
+    prune_free_ids(mut t)
+}
+
+// ---------------------------------------------------------------------------
+// PacketArena intern delta frame codec ("MCD1", zero-allocation)
+// ---------------------------------------------------------------------------
+
+/// Returns the canonical `xxh64` channel hash for `INTERN_DELTA_CHANNEL`.
+pub fn intern_delta_channel_hash() -> u64 {
+    std.hash.xxh64(INTERN_DELTA_CHANNEL, 0u64)
+}
+
+/// Encodes one `(meta_id, canonical_bytes)` definition frame into `out` for transmission
+/// over `wire.PacketArena`, returning the total number of bytes written (`0` on failure).
+///
+/// Leaves `out` untouched and returns `0` if `meta_id` is `META_ID_EMPTY` or `0xFFFF_FFFF`,
+/// `canonical_bytes` is empty, invalid, or exceeds `DELTA_MAX_PAYLOAD_BYTES`, or `out` is
+/// shorter than `DELTA_HEADER_BYTES + canonical_bytes.len()`.
+pub fn encode_intern_delta(meta_id: u32, canonical_bytes: [u8], mut out: [u8]) -> u64 {
+    if meta_id == META_ID_EMPTY || meta_id == U32_MAX {
+        return 0u64
+    }
+    let plen: u64 = canonical_bytes.len()
+    if plen == 0u64 || plen > DELTA_MAX_PAYLOAD_BYTES {
+        return 0u64
+    }
+    if is_empty_canonical_patch(canonical_bytes) || !is_valid_canonical_patch(canonical_bytes) {
+        return 0u64
+    }
+    let total: u64 = DELTA_HEADER_BYTES + plen
+    if out.len() < total {
+        return 0u64
+    }
+    let hash: u64 = std.hash.xxh64(canonical_bytes, 0u64)
+    wire.put_u32_le(mut out, 0u64, DELTA_MAGIC)
+    wire.put_u16_le(mut out, 4u64, DELTA_VERSION)
+    wire.put_u16_le(mut out, 6u64, 0u16)
+    wire.put_u32_le(mut out, 8u64, meta_id)
+    wire.put_u32_le(mut out, 12u64, plen.to_u32())
+    wire.put_u64_le(mut out, 16u64, hash)
+    copy_slice_into(mut out, DELTA_HEADER_BYTES, canonical_bytes)
+    total
+}
+
+/// Validates and decodes one `"MCD1"` intern delta frame without allocating.
+///
+/// Returns `.Some((meta_id, payload_offset, payload_len))` pointing directly into `raw`,
+/// or `.None` on bad magic/version/flags, `META_ID_EMPTY`/`0xFFFF_FFFF`, truncation,
+/// trailing bytes, checksum mismatch, or invalid/empty canonical patch payload.
+pub fn decode_intern_delta(raw: [u8]) -> Option<(u32, u64, u64)> {
+    let total: u64 = raw.len()
+    if total < DELTA_HEADER_BYTES || total > wire.PACKET_MAX_PAYLOAD_BYTES {
+        return .None
+    }
+    if wire.get_u32_le(raw, 0u64) != DELTA_MAGIC {
+        return .None
+    }
+    if wire.get_u16_le(raw, 4u64) != DELTA_VERSION {
+        return .None
+    }
+    if wire.get_u16_le(raw, 6u64) != 0u16 {
+        return .None
+    }
+    let meta_id: u32 = wire.get_u32_le(raw, 8u64)
+    if meta_id == META_ID_EMPTY || meta_id == U32_MAX {
+        return .None
+    }
+    let plen: u64 = wire.get_u32_le(raw, 12u64).to_u64()
+    if plen == 0u64 || plen > DELTA_MAX_PAYLOAD_BYTES {
+        return .None
+    }
+    if total - DELTA_HEADER_BYTES != plen {
+        return .None
+    }
+    let want_hash: u64 = wire.get_u64_le(raw, 16u64)
+    let payload: [u8] = raw[DELTA_HEADER_BYTES..DELTA_HEADER_BYTES + plen]
+    if std.hash.xxh64(payload, 0u64) != want_hash {
+        return .None
+    }
+    if is_empty_canonical_patch(payload) || !is_valid_canonical_patch(payload) {
+        return .None
+    }
+    .Some((meta_id, DELTA_HEADER_BYTES, plen))
+}
+
+/// Decodes a `"MCD1"` intern delta frame and inserts it into `t`, returning its `meta_id`
+/// on success or `.None` if the frame is invalid, conflicts, or exceeds table limits.
+pub fn ComponentInternTable.apply_intern_delta(mut t: ComponentInternTable, raw: [u8]) -> Option<u32> {
+    let .Some((meta_id, off, len)) = decode_intern_delta(raw) else {
+        return .None
+    }
+    if ComponentInternTable.insert_with_id(mut t, meta_id, raw[off..off + len]) {
+        .Some(meta_id)
+    } else {
+        .None
+    }
+}

@@ -1,0 +1,498 @@
+namespace bcfg
+
+// Comment- and order-preserving line parser and merger for `key:value`
+// (Minecraft `options.txt`) and `key=value` (`marrow.bcfg`) files (`caps: []`).
+//
+// Features:
+// - Preserves comments (`#`, `;`, `//`), blank lines, non-entry lines (such as
+//   `[section]` headers), and untouched `key<sep>value` lines verbatim.
+// - Updates existing keys in place while preserving indentation and separator
+//   spacing, and appends new keys cleanly at the end without disturbing
+//   surrounding lines.
+// - Strips a single leading UTF-8 BOM (`0xEF 0xBB 0xBF`) on parse and accepts
+//   both LF and CRLF line endings (emitting normalized LF on encode).
+// - Rejects NUL (`0x00`), CR (`\r`), LF (`\n`), separator, comment-prefix,
+//   surrounding-whitespace, empty, and BOM-containing keys, as well as NUL,
+//   CR, and LF in values.
+
+priv struct OptionsLine {
+    pub is_entry: bool
+    pub key: str
+    pub value: str
+    pub raw: str
+    pub prefix: str
+    pub dirty: bool
+}
+
+/// Comment- and order-preserving `key<sep>value` configuration document.
+///
+/// Created with `parse_options` or `OptionsDoc.new`. Untouched lines (including
+/// comments, blank lines, and existing entries) round-trip verbatim; `set`
+/// updates matching entries in place or appends new ones cleanly.
+pub struct OptionsDoc {
+    priv sep: u8
+    priv had_bom: bool
+    priv trailing_newline: bool
+    priv entry_count: u64
+    priv lines: Vec<OptionsLine>
+    /// Non-fatal diagnostics recorded while parsing malformed or unsafe lines.
+    pub warnings: Vec<BcfgError>
+}
+
+/// Returns `true` when `sep` is a printable, non-whitespace ASCII separator byte
+/// (`0x21..=0x7E`, such as `':'` or `'='`).
+pub fn is_valid_options_sep(sep: u8) -> bool {
+    sep >= 0x21u8 && sep <= 0x7Eu8
+}
+
+priv fn opt_has_bom_at(raw: [u8], at: u64, end: u64) -> bool {
+    end - at >= 3u64
+        && raw[at] == 0xEFu8
+        && raw[at + 1u64] == 0xBBu8
+        && raw[at + 2u64] == 0xBFu8
+}
+
+priv fn opt_contains_line_break_or_nul(raw: [u8], from: u64, to: u64) -> bool {
+    let i: u64 = from
+    while i < to {
+        let c: u8 = raw[i]
+        if c == 0u8 || c == '\r' || c == '\n' {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns `true` when `key` can be safely written and re-parsed with separator `sep`.
+///
+/// Rejects invalid separators, empty keys, keys longer than `4096` bytes, keys with
+/// leading or trailing horizontal whitespace, keys starting with `#`, `;`, or `//`,
+/// keys containing `sep`, NUL, CR, LF, or an embedded UTF-8 BOM (`0xEF 0xBB 0xBF`).
+pub fn is_valid_options_key(key: str, sep: u8) -> bool {
+    if !is_valid_options_sep(sep) {
+        return false
+    }
+    let raw: [u8] = key
+    let n: u64 = raw.len()
+    if n == 0u64 || n > MAX_KEY_LEN {
+        return false
+    }
+    if is_horiz_ws(raw[0u64]) || is_horiz_ws(raw[n - 1u64]) {
+        return false
+    }
+    if starts_comment(raw, 0u64, n) {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = raw[i]
+        if c == 0u8 || c == '\r' || c == '\n' || c == sep {
+            return false
+        }
+        if c == 0xEFu8 && opt_has_bom_at(raw, i, n) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Returns `true` when `val` contains no NUL, CR, or LF bytes and is at most 1 MiB.
+pub fn is_valid_options_value(val: str) -> bool {
+    let raw: [u8] = val
+    let n: u64 = raw.len()
+    if n > MAX_VALUE_LEN {
+        return false
+    }
+    !opt_contains_line_break_or_nul(raw, 0u64, n)
+}
+
+/// Creates a new empty `OptionsDoc` using `sep` (typically `':'` or `'='`).
+pub fn OptionsDoc.new(sep: u8) -> OptionsDoc {
+    OptionsDoc {
+        sep: sep
+        had_bom: false
+        trailing_newline: true
+        entry_count: 0u64
+        lines: Vec.new<OptionsLine>()
+        warnings: Vec.new<BcfgError>()
+    }
+}
+
+priv fn opt_make_raw_line(move text: str) -> OptionsLine {
+    OptionsLine {
+        is_entry: false
+        key: ""
+        value: ""
+        raw: move text
+        prefix: ""
+        dirty: false
+    }
+}
+
+priv fn opt_make_prefix(key: str, sep: u8) -> str {
+    let kb: [u8] = key
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(kb.len() + 1u64)
+    b.push_bytes(kb)
+    b.push_byte(sep)
+    bytes_to_str(b)
+}
+
+/// Parses `raw` into a comment- and order-preserving `OptionsDoc` split on the first `sep`.
+///
+/// Strips a single leading UTF-8 BOM (`0xEF 0xBB 0xBF`) and accepts LF or CRLF endings.
+/// Lines containing NUL bytes or bare CR bytes (not followed by LF) are skipped and
+/// recorded in `doc.warnings` so injected lines are never emitted by `OptionsDoc.encode`.
+///
+/// Blank lines, `#` / `;` / `//` comments, and lines without `sep` are preserved verbatim.
+/// For `':'` (Minecraft `options.txt`), everything after the first `':'` is kept verbatim
+/// as the value. For other separators such as `'='` (`marrow.bcfg`), horizontal whitespace
+/// around the value is trimmed on read while preserving the original raw line when untouched
+/// and the original separator spacing when updated in place.
+pub fn parse_options(raw: str, sep: u8) -> OptionsDoc {
+    let bytes: [u8] = raw
+    let n: u64 = bytes.len()
+    let doc: OptionsDoc = OptionsDoc.new(sep)
+    let pos: u64 = 0u64
+    if opt_has_bom_at(bytes, 0u64, n) {
+        doc.had_bom = true
+        pos = 3u64
+    }
+    let sep_ok: bool = is_valid_options_sep(sep)
+    if !sep_ok {
+        doc.warnings.push(BcfgError {
+            line: 0u64
+            msg: "invalid options separator byte"
+        })
+    }
+    if pos >= n {
+        doc.trailing_newline = true
+        return doc
+    }
+
+    let line_no: u64 = 1u64
+    let last_saw_lf: bool = false
+    while pos < n {
+        let line_from: u64 = pos
+        while pos < n && bytes[pos] != '\n' {
+            pos += 1u64
+        }
+        let line_to: u64 = pos
+        let saw_lf: bool = pos < n && bytes[pos] == '\n'
+        last_saw_lf = saw_lf
+        if saw_lf {
+            pos += 1u64
+        }
+        if saw_lf && line_to > line_from && bytes[line_to - 1u64] == '\r' {
+            line_to -= 1u64
+        }
+        if contains_nul(bytes, line_from, line_to) {
+            doc.warnings.push(BcfgError {
+                line: line_no
+                msg: "invalid NUL byte"
+            })
+            line_no += 1u64
+            continue
+        }
+        if contains_cr(bytes, line_from, line_to) {
+            doc.warnings.push(BcfgError {
+                line: line_no
+                msg: "invalid bare carriage return"
+            })
+            line_no += 1u64
+            continue
+        }
+
+        let raw_line: str = slice_to_str(bytes, line_from, line_to)
+        if !sep_ok {
+            doc.lines.push(opt_make_raw_line(move raw_line))
+            line_no += 1u64
+            continue
+        }
+
+        let start: u64 = skip_hws_left(bytes, line_from, line_to)
+        let trimmed_end: u64 = skip_hws_right(bytes, start, line_to)
+        if start >= trimmed_end || starts_comment(bytes, start, trimmed_end) {
+            doc.lines.push(opt_make_raw_line(move raw_line))
+            line_no += 1u64
+            continue
+        }
+
+        let sep_pos: u64 = line_to
+        let k: u64 = start
+        while k < line_to {
+            if bytes[k] == sep {
+                sep_pos = k
+                break
+            }
+            k += 1u64
+        }
+        if sep_pos == line_to {
+            doc.lines.push(opt_make_raw_line(move raw_line))
+            line_no += 1u64
+            continue
+        }
+
+        let k_to: u64 = skip_hws_right(bytes, start, sep_pos)
+        if k_to <= start {
+            doc.warnings.push(BcfgError {
+                line: line_no
+                msg: "empty option key"
+            })
+            doc.lines.push(opt_make_raw_line(move raw_line))
+            line_no += 1u64
+            continue
+        }
+
+        let key: str = slice_to_str(bytes, start, k_to)
+        if !is_valid_options_key(key, sep) {
+            doc.warnings.push(BcfgError {
+                line: line_no
+                msg: "invalid option key"
+            })
+            doc.lines.push(opt_make_raw_line(move raw_line))
+            line_no += 1u64
+            continue
+        }
+
+        let v_from: u64 = if sep == ':' {
+            sep_pos + 1u64
+        } else {
+            skip_hws_left(bytes, sep_pos + 1u64, line_to)
+        }
+        let v_to: u64 = if sep == ':' {
+            line_to
+        } else {
+            skip_hws_right(bytes, v_from, line_to)
+        }
+        if v_to - v_from > MAX_VALUE_LEN {
+            doc.warnings.push(BcfgError {
+                line: line_no
+                msg: "option value exceeds maximum length"
+            })
+            line_no += 1u64
+            continue
+        }
+
+        let val: str = slice_to_str(bytes, v_from, v_to)
+        let prefix: str = slice_to_str(bytes, line_from, v_from)
+        doc.lines.push(OptionsLine {
+            is_entry: true
+            key: move key
+            value: move val
+            raw: move raw_line
+            prefix: move prefix
+            dirty: false
+        })
+        doc.entry_count += 1u64
+        line_no += 1u64
+    }
+
+    doc.trailing_newline = last_saw_lf
+    doc
+}
+
+/// Returns the configured separator byte for `doc`.
+pub fn OptionsDoc.separator(doc: OptionsDoc) -> u8 {
+    doc.sep
+}
+
+/// Returns `true` when `parse_options` stripped a leading UTF-8 BOM from the input.
+pub fn OptionsDoc.has_bom(doc: OptionsDoc) -> bool {
+    doc.had_bom
+}
+
+/// Returns the number of parsed or inserted key-value entry lines in `doc`.
+pub fn OptionsDoc.len(doc: OptionsDoc) -> u64 {
+    doc.entry_count
+}
+
+/// Returns the total number of lines stored in `doc`, including comments and blank lines.
+pub fn OptionsDoc.line_count(doc: OptionsDoc) -> u64 {
+    doc.lines.len()
+}
+
+/// Returns `true` when `doc` contains no key-value entries.
+pub fn OptionsDoc.is_empty(doc: OptionsDoc) -> bool {
+    doc.entry_count == 0u64
+}
+
+/// Returns `true` when `doc` contains an entry for `key`.
+pub fn OptionsDoc.has(doc: OptionsDoc, key: str) -> bool {
+    let i: u64 = doc.lines.len()
+    while i > 0u64 {
+        i -= 1u64
+        if doc.lines[i].is_entry && doc.lines[i].key == key {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns the value stored for `key`, or `.None` if absent.
+///
+/// If a parsed document contained duplicate lines for `key`, the last occurrence wins.
+pub fn OptionsDoc.get(doc: OptionsDoc, key: str) -> Option<str> {
+    let i: u64 = doc.lines.len()
+    while i > 0u64 {
+        i -= 1u64
+        if doc.lines[i].is_entry && doc.lines[i].key == key {
+            return .Some(doc.lines[i].value.clone())
+        }
+    }
+    .None
+}
+
+/// Returns the value stored for `key`, or `default` if absent.
+pub fn OptionsDoc.get_or(doc: OptionsDoc, key: str, default: str) -> str {
+    match doc.get(key) {
+        .Some(v) => v,
+        .None => default.clone(),
+    }
+}
+
+/// Returns all distinct entry keys in `doc` in first-seen document order.
+pub fn OptionsDoc.keys(doc: OptionsDoc) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let seen: Set<str> = Set.new<str>()
+    let n: u64 = doc.lines.len()
+    let i: u64 = 0u64
+    while i < n {
+        if doc.lines[i].is_entry && !seen.contains(doc.lines[i].key) {
+            let _ins: bool = seen.insert(doc.lines[i].key.clone())
+            out.push(doc.lines[i].key.clone())
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn opt_remove_at(mut doc: OptionsDoc, idx: u64) {
+    let _ = try {
+        let removed: OptionsLine = doc.lines.remove(idx)?
+        let _ = removed
+        true
+    } catch {
+        std.NotFound { .. } => false,
+    }
+}
+
+/// Sets `key` to `val`, updating the first matching line in place or appending a new line.
+///
+/// Returns `true` on success. Returns `false` and leaves `doc` unchanged when `key` fails
+/// `is_valid_options_key` or `val` fails `is_valid_options_value` (including NUL, CR, or LF
+/// injection attempts). Any later duplicate lines for `key` from an unedited parsed input
+/// are removed so re-parsing always reads `val`.
+pub fn OptionsDoc.set(mut doc: OptionsDoc, key: str, val: str) -> bool {
+    if !is_valid_options_key(key, doc.sep) || !is_valid_options_value(val) {
+        return false
+    }
+    let n: u64 = doc.lines.len()
+    let first: u64 = n
+    let i: u64 = 0u64
+    while i < n {
+        if doc.lines[i].is_entry && doc.lines[i].key == key {
+            first = i
+            break
+        }
+        i += 1u64
+    }
+    if first < n {
+        doc.lines[first].value = val.clone()
+        doc.lines[first].dirty = true
+        let j: u64 = doc.lines.len()
+        while j > first + 1u64 {
+            j -= 1u64
+            if doc.lines[j].is_entry && doc.lines[j].key == key {
+                opt_remove_at(mut doc, j)
+                doc.entry_count -= 1u64
+            }
+        }
+        return true
+    }
+
+    let prefix: str = opt_make_prefix(key, doc.sep)
+    doc.lines.push(OptionsLine {
+        is_entry: true
+        key: key.clone()
+        value: val.clone()
+        raw: ""
+        prefix: move prefix
+        dirty: true
+    })
+    doc.entry_count += 1u64
+    true
+}
+
+/// Removes all entry lines matching `key` while keeping all other lines and comments intact.
+///
+/// Returns `true` if at least one matching entry was removed, or `false` otherwise.
+pub fn OptionsDoc.remove(mut doc: OptionsDoc, key: str) -> bool {
+    let removed_any: bool = false
+    let i: u64 = doc.lines.len()
+    while i > 0u64 {
+        i -= 1u64
+        if doc.lines[i].is_entry && doc.lines[i].key == key {
+            opt_remove_at(mut doc, i)
+            doc.entry_count -= 1u64
+            removed_any = true
+        }
+    }
+    removed_any
+}
+
+/// Atomically applies `(key, value)` overrides to `doc` in slice order.
+///
+/// Validates every pair before mutating `doc`. If any key or value is rejected (for example
+/// containing NUL, CR, LF, or an embedded separator in a key), returns `false` and leaves
+/// `doc` completely unchanged.
+pub fn OptionsDoc.merge_overrides(mut doc: OptionsDoc, overrides: [(str, str)]) -> bool {
+    let n: u64 = overrides.len()
+    let i: u64 = 0u64
+    while i < n {
+        if !is_valid_options_key(overrides[i].0, doc.sep)
+            || !is_valid_options_value(overrides[i].1)
+        {
+            return false
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < n {
+        let _ok: bool = doc.set(overrides[i].0, overrides[i].1)
+        i += 1u64
+    }
+    true
+}
+
+/// Serializes `doc` back to UTF-8 text (without BOM) using LF line endings.
+///
+/// Untouched lines are emitted verbatim; modified entries emit their preserved prefix
+/// followed by the updated value; newly appended entries emit `<key><sep><value>`.
+pub fn OptionsDoc.encode(doc: OptionsDoc) -> str {
+    let n: u64 = doc.lines.len()
+    if n == 0u64 {
+        return ""
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < n {
+        if !doc.lines[i].is_entry || !doc.lines[i].dirty {
+            out.push_str(doc.lines[i].raw)
+        } else {
+            out.push_str(doc.lines[i].prefix)
+            out.push_str(doc.lines[i].value)
+        }
+        if i + 1u64 < n || doc.trailing_newline {
+            out.push_byte('\n')
+        }
+        i += 1u64
+    }
+    bytes_to_str(out)
+}
+
+/// Free-function alias for `OptionsDoc.encode`.
+pub fn encode_options(doc: OptionsDoc) -> str {
+    doc.encode()
+}

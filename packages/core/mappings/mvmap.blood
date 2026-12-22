@@ -1,0 +1,1254 @@
+namespace mappings
+
+// Compact binary MVMAP v1 symbol-table codec for Minecraft obfuscation mappings.
+//
+// Layout (all multi-byte integers are little-endian, accessed via wire helpers):
+//   [0..32)                        Header (32 bytes):
+//     [0..8)                       Magic "MVMAP\0\0\1"
+//     [8..12)                      mc_code: u32 (e.g. wire.MC_1_21_1)
+//     [12..16)                     class_count: u32
+//     [16..20)                     field_count: u32
+//     [20..24)                     method_count: u32
+//     [24..28)                     pool_bytes: u32
+//     [28..32)                     header_flags: u32 (reserved, must be 0 in v1)
+//   [32..32 + total * 36)          Sorted entry table (36 bytes per entry):
+//     [0..8)                       key_hash: u64 (xxh64(canonical_key, 0))
+//     [8..12)                      key_off: u32 (offset into UTF-8 pool)
+//     [12..16)                     key_len: u32 (byte length of canonical key)
+//     [16..20)                     obf_name_off: u32 (offset into UTF-8 pool)
+//     [20..24)                     obf_name_len: u32 (byte length)
+//     [24..28)                     obf_desc_off: u32 (offset into UTF-8 pool)
+//     [28..32)                     obf_desc_len: u32 (byte length; 0 when omitted)
+//     [32..36)                     flags: u32 (bits 0..1 kind, 2..15 attrs, 16..31 reserved 0)
+//   [pool_start..pool_end)         UTF-8 string pool (pool_bytes bytes)
+//   [pool_end..pool_end + 32)      Trailing BLAKE3-256 checksum over [0..pool_end)
+//
+// Canonical keys use ASCII TAB (0x09) separators (illegal in JVM names/descriptors):
+//   class:  "C\t<mojang_internal_name>"
+//   field:  "F\t<owner_internal_name>\t<mojang_field_name>"
+//   method: "M\t<owner_internal_name>\t<mojang_method_name>\t<mojang_jvm_desc>"
+
+/// Binary format version encoded in byte 7 of the MVMAP magic header.
+pub const MVMAP_VERSION: u32 = 1u32
+
+/// Fixed byte length of the MVMAP v1 file header.
+pub const MVMAP_HEADER_BYTES: u64 = 32u64
+
+/// Fixed byte length of each sorted index entry in the MVMAP v1 key table.
+pub const MVMAP_ENTRY_BYTES: u64 = 36u64
+
+/// Fixed byte length of the trailing BLAKE3-256 integrity checksum.
+pub const MVMAP_CHECKSUM_BYTES: u64 = 32u64
+
+/// Minimum valid byte length of an MVMAP v1 image (header plus trailing checksum).
+pub const MVMAP_MIN_BYTES: u64 = MVMAP_HEADER_BYTES + MVMAP_CHECKSUM_BYTES
+
+/// Bitmask covering the 2-bit symbol kind tag inside `MvmapEntry.flags`.
+pub const MVMAP_KIND_MASK: u32 = 0x3u32
+
+/// Entry kind tag for a JVM class mapping.
+pub const MVMAP_KIND_CLASS: u32 = 0u32
+
+/// Entry kind tag for a JVM field mapping.
+pub const MVMAP_KIND_FIELD: u32 = 1u32
+
+/// Entry kind tag for a JVM method mapping.
+pub const MVMAP_KIND_METHOD: u32 = 2u32
+
+/// Symbol attribute flag set when the obfuscated target matches the canonical name and descriptor.
+pub const MVMAP_FLAG_IDENTITY: u32 = 1u32 << 2u32
+
+/// Symbol attribute flag marking a static field or method when recorded by the producer.
+pub const MVMAP_FLAG_STATIC: u32 = 1u32 << 3u32
+
+/// Symbol attribute flag marking a compiler-generated synthetic or bridge member.
+pub const MVMAP_FLAG_SYNTHETIC: u32 = 1u32 << 4u32
+
+/// Symbol attribute flag marking a symbol actively hooked by the Marrow host agent.
+pub const MVMAP_FLAG_HOOK: u32 = 1u32 << 5u32
+
+/// Symbol attribute flag marking an entry inserted or replaced by a version overlay.
+pub const MVMAP_FLAG_OVERLAY: u32 = 1u32 << 6u32
+
+/// Bitmask of caller-usable attribute bits inside `MvmapEntry.flags` (bits 2..15).
+pub const MVMAP_USER_FLAGS_MASK: u32 = 0x0000_FFFCu32
+
+/// Bitmask of reserved upper flag bits that must be zero in MVMAP v1.
+pub const MVMAP_RESERVED_FLAGS_MASK: u32 = 0xFFFF_0000u32
+
+priv const MVMAP_U32_MAX: u64 = 0xFFFF_FFFFu64
+priv const MVMAP_SEP: u8 = 0x09u8
+priv const MAGIC_0: u8 = 0x4Du8
+priv const MAGIC_1: u8 = 0x56u8
+priv const MAGIC_2: u8 = 0x4Du8
+priv const MAGIC_3: u8 = 0x41u8
+priv const MAGIC_4: u8 = 0x50u8
+priv const MAGIC_5: u8 = 0x00u8
+priv const MAGIC_6: u8 = 0x00u8
+priv const MAGIC_7: u8 = 0x01u8
+
+/// Validation errors returned when checking an MVMAP v1 binary image.
+@derive(Copy, Eq)
+pub enum MvmapError {
+    /// Input buffer is shorter than the fixed header, entry table, string pool, or checksum.
+    Truncated,
+    /// Leading 8-byte magic header does not equal `"MVMAP\0\0\1"`.
+    BadMagic,
+    /// Header flags or entry kind/reserved flag bits contain unsupported values.
+    BadFlags,
+    /// Input buffer contains extra bytes after the trailing checksum.
+    TrailingBytes,
+    /// Declared entry counts or pool length would overflow 32-bit or 64-bit bounds.
+    SizeOverflow,
+    /// Trailing BLAKE3-256 checksum does not match the image payload.
+    ChecksumMismatch,
+    /// String pool or an entry slice is not valid UTF-8.
+    InvalidUtf8,
+    /// Entry table is not sorted in non-decreasing `key_hash` order.
+    Unsorted,
+    /// An entry's stored `key_hash` does not match `xxh64(key, 0)`.
+    HashMismatch,
+    /// Two entries in the table share the exact same canonical key.
+    Duplicate,
+    /// An entry's string pool offset/length escapes the string pool bounds.
+    OutOfBounds,
+    /// An entry's canonical key prefix, separator count, or obfuscated name is invalid.
+    InvalidKey,
+    /// Per-kind header counts do not match the actual class, field, and method entries.
+    CountMismatch,
+}
+
+/// Decoded fixed 32-byte header of an MVMAP v1 binary symbol table.
+@derive(Copy, Eq)
+pub struct MvmapHeader {
+    /// Packed Minecraft version code (for example `10710`, `12101`, or `260102`).
+    pub mc_code: u32
+    /// Number of class entries in the sorted key table.
+    pub class_count: u32
+    /// Number of field entries in the sorted key table.
+    pub field_count: u32
+    /// Number of method entries in the sorted key table.
+    pub method_count: u32
+    /// Byte length of the UTF-8 string pool.
+    pub pool_bytes: u32
+    /// Reserved header flags word (always `0` in v1).
+    pub header_flags: u32
+}
+
+/// Decoded lookup payload for a single entry inside an MVMAP v1 table.
+///
+/// Offsets `obf_name_off` and `obf_desc_off` are relative to the start of the
+/// UTF-8 string pool. Use `mvmap_obf_name` and `mvmap_obf_desc` to borrow validated
+/// byte slices directly from the backing image without allocating.
+@derive(Copy, Eq)
+pub struct MvmapEntry {
+    /// Byte offset of the obfuscated symbol name inside the UTF-8 string pool.
+    pub obf_name_off: u32
+    /// Byte length of the obfuscated symbol name.
+    pub obf_name_len: u32
+    /// Byte offset of the obfuscated JVM descriptor inside the UTF-8 string pool.
+    pub obf_desc_off: u32
+    /// Byte length of the obfuscated JVM descriptor (`0` when omitted or for classes).
+    pub obf_desc_len: u32
+    /// Packed kind tag (bits `0..1`) and attribute bitflags (bits `2..15`).
+    pub flags: u32
+}
+
+@derive(Copy, Eq)
+priv struct BuildRec {
+    pub key_hash: u64
+    pub key_off: u32
+    pub key_len: u32
+    pub obf_name_off: u32
+    pub obf_name_len: u32
+    pub obf_desc_off: u32
+    pub obf_desc_len: u32
+    pub flags: u32
+    pub next_same_hash: u64
+}
+
+@derive(Copy, Eq)
+priv struct TableBounds {
+    pub header: MvmapHeader
+    pub total: u64
+    pub pool_start: u64
+    pub pool_len: u64
+    pub body_len: u64
+}
+
+/// Deterministic builder for compact, sorted, checksummed MVMAP v1 symbol tables.
+///
+/// Calls to `add_class`, `add_field`, and `add_method` strictly reject duplicate
+/// canonical keys (returning `false` and leaving the first entry intact). Use the
+/// `upsert_*` methods when applying version overlays that intentionally replace
+/// previously registered symbols.
+pub struct MvmapBuilder {
+    priv mc_code: u32
+    priv classes: u32
+    priv fields: u32
+    priv methods: u32
+    priv duplicates: u64
+    priv recs: Vec<BuildRec>
+    priv pool: std.bytes.Bytes
+    priv heads: Map<u64, u64>
+}
+
+/// Creates an empty `MvmapBuilder` targeting packed Minecraft version `mc_code`.
+pub fn MvmapBuilder.new(mc_code: u32) -> MvmapBuilder {
+    MvmapBuilder {
+        mc_code: mc_code,
+        classes: 0u32,
+        fields: 0u32,
+        methods: 0u32,
+        duplicates: 0u64,
+        recs: Vec.new<BuildRec>(),
+        pool: std.bytes.Bytes.new(),
+        heads: Map.new<u64, u64>(),
+    }
+}
+
+/// Returns the packed Minecraft version code currently configured on `b`.
+pub fn MvmapBuilder.mc_code(b: MvmapBuilder) -> u32 {
+    b.mc_code
+}
+
+/// Updates the packed Minecraft version code recorded in the emitted MVMAP header.
+pub fn MvmapBuilder.set_mc_code(mut b: MvmapBuilder, mc_code: u32) {
+    b.mc_code = mc_code
+}
+
+/// Returns the total number of class, field, and method entries stored in `b`.
+pub fn MvmapBuilder.len(b: MvmapBuilder) -> u64 {
+    b.recs.len()
+}
+
+/// Returns `true` when `b` contains zero entries.
+pub fn MvmapBuilder.is_empty(b: MvmapBuilder) -> bool {
+    b.recs.len() == 0u64
+}
+
+/// Returns the number of class entries stored in `b`.
+pub fn MvmapBuilder.class_count(b: MvmapBuilder) -> u32 {
+    b.classes
+}
+
+/// Returns the number of field entries stored in `b`.
+pub fn MvmapBuilder.field_count(b: MvmapBuilder) -> u32 {
+    b.fields
+}
+
+/// Returns the number of method entries stored in `b`.
+pub fn MvmapBuilder.method_count(b: MvmapBuilder) -> u32 {
+    b.methods
+}
+
+/// Returns how many duplicate inserts were rejected by `add_*` on `b`.
+pub fn MvmapBuilder.duplicate_count(b: MvmapBuilder) -> u64 {
+    b.duplicates
+}
+
+/// Computes the canonical 64-bit `xxh64` lookup hash for a class key.
+pub fn mvmap_key_hash_class(mojang_name: str) -> u64 {
+    let h: std.hash.Xxh64 = std.hash.Xxh64.new(0u64)
+    let pfx: [u8; 2] = ['C', MVMAP_SEP]
+    h.update(pfx)
+    h.update(mojang_name)
+    h.finish()
+}
+
+/// Computes the canonical 64-bit `xxh64` lookup hash for a field key.
+pub fn mvmap_key_hash_field(owner: str, mojang_name: str) -> u64 {
+    let h: std.hash.Xxh64 = std.hash.Xxh64.new(0u64)
+    let pfx: [u8; 2] = ['F', MVMAP_SEP]
+    let sep: [u8; 1] = [MVMAP_SEP]
+    h.update(pfx)
+    h.update(owner)
+    h.update(sep)
+    h.update(mojang_name)
+    h.finish()
+}
+
+/// Computes the canonical 64-bit `xxh64` lookup hash for a method key.
+pub fn mvmap_key_hash_method(owner: str, mojang_name: str, mojang_desc: str) -> u64 {
+    let h: std.hash.Xxh64 = std.hash.Xxh64.new(0u64)
+    let pfx: [u8; 2] = ['M', MVMAP_SEP]
+    let sep: [u8; 1] = [MVMAP_SEP]
+    h.update(pfx)
+    h.update(owner)
+    h.update(sep)
+    h.update(mojang_name)
+    h.update(sep)
+    h.update(mojang_desc)
+    h.finish()
+}
+
+/// Extracts the 2-bit symbol kind tag (`MVMAP_KIND_CLASS`, `FIELD`, or `METHOD`).
+pub fn mvmap_entry_kind(entry: MvmapEntry) -> u32 {
+    entry.flags & MVMAP_KIND_MASK
+}
+
+priv fn valid_token(s: str, allow_empty: bool) -> bool {
+    let raw: [u8] = s
+    let n: u64 = raw.len()
+    if n == 0u64 {
+        return allow_empty
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = raw[i]
+        if c == 0u8 || c == MVMAP_SEP || c == '\n' || c == '\r' {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn key_matches_parts(
+    key: [u8],
+    tag: u8,
+    p0: [u8],
+    has_p1: bool,
+    p1: [u8],
+    has_p2: bool,
+    p2: [u8],
+) -> bool {
+    let need: u64 = 2u64 + p0.len()
+    if has_p1 {
+        need += 1u64 + p1.len()
+    }
+    if has_p2 {
+        need += 1u64 + p2.len()
+    }
+    if key.len() != need {
+        return false
+    }
+    if key[0u64] != tag || key[1u64] != MVMAP_SEP {
+        return false
+    }
+    let pos: u64 = 2u64
+    if !std.bytes.eq(key[pos..pos + p0.len()], p0) {
+        return false
+    }
+    pos += p0.len()
+    if has_p1 {
+        if key[pos] != MVMAP_SEP {
+            return false
+        }
+        pos += 1u64
+        if !std.bytes.eq(key[pos..pos + p1.len()], p1) {
+            return false
+        }
+        pos += p1.len()
+    }
+    if has_p2 {
+        if key[pos] != MVMAP_SEP {
+            return false
+        }
+        pos += 1u64
+        if !std.bytes.eq(key[pos..pos + p2.len()], p2) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn find_existing_rec(
+    b: MvmapBuilder,
+    key_hash: u64,
+    tag: u8,
+    p0: [u8],
+    has_p1: bool,
+    p1: [u8],
+    has_p2: bool,
+    p2: [u8],
+) -> Option<u64> {
+    let head_plus: u64 = match b.heads.lookup(key_hash) {
+        .None => return .None,
+        .Some(v) => v,
+    }
+    let pv: [u8] = b.pool.view_of()
+    let cur: u64 = head_plus
+    while cur > 0u64 {
+        let idx: u64 = cur - 1u64
+        let rec: BuildRec = b.recs[idx]
+        let ko: u64 = rec.key_off.to_u64()
+        let kl: u64 = rec.key_len.to_u64()
+        if key_matches_parts(pv[ko..ko + kl], tag, p0, has_p1, p1, has_p2, p2) {
+            return .Some(idx)
+        }
+        cur = rec.next_same_hash
+    }
+    .None
+}
+
+priv fn insert_record(
+    mut b: MvmapBuilder,
+    kind: u32,
+    tag: u8,
+    key_hash: u64,
+    p0: str,
+    has_p1: bool,
+    p1: str,
+    has_p2: bool,
+    p2: str,
+    obf_name: str,
+    obf_desc: str,
+    user_flags: u32,
+    replace_existing: bool,
+) -> bool {
+    if !valid_token(p0, false) || !valid_token(obf_name, false) || !valid_token(obf_desc, true) {
+        return false
+    }
+    if has_p1 && !valid_token(p1, false) {
+        return false
+    }
+    if has_p2 && !valid_token(p2, false) {
+        return false
+    }
+    let existing: Option<u64> = find_existing_rec(b, key_hash, tag, p0, has_p1, p1, has_p2, p2)
+    let is_identity: bool = if kind == MVMAP_KIND_CLASS {
+        p0 == obf_name
+    } else if kind == MVMAP_KIND_FIELD {
+        p1 == obf_name
+    } else {
+        p1 == obf_name && p2 == obf_desc
+    }
+    let clean_flags: u32 = (user_flags & MVMAP_USER_FLAGS_MASK)
+        | (kind & MVMAP_KIND_MASK)
+        | (if is_identity { MVMAP_FLAG_IDENTITY } else { 0u32 })
+
+    if existing is .Some(idx) {
+        if !replace_existing {
+            b.duplicates += 1u64
+            return false
+        }
+        let no: u64 = b.pool.len()
+        let nl: u64 = obf_name.len()
+        let dl: u64 = obf_desc.len()
+        if nl > MVMAP_U32_MAX - no || dl > MVMAP_U32_MAX - no - nl {
+            return false
+        }
+        b.pool.push_str(obf_name)
+        let doff: u64 = if dl > 0u64 {
+            let start: u64 = b.pool.len()
+            b.pool.push_str(obf_desc)
+            start
+        } else {
+            0u64
+        }
+        let old: BuildRec = b.recs[idx]
+        b.recs[idx] = BuildRec {
+            key_hash: old.key_hash,
+            key_off: old.key_off,
+            key_len: old.key_len,
+            obf_name_off: no.to_u32(),
+            obf_name_len: nl.to_u32(),
+            obf_desc_off: doff.to_u32(),
+            obf_desc_len: dl.to_u32(),
+            flags: clean_flags,
+            next_same_hash: old.next_same_hash,
+        }
+        return true
+    }
+
+    let n_recs: u64 = b.recs.len()
+    if n_recs >= MVMAP_U32_MAX {
+        return false
+    }
+    let key_len: u64 = 2u64 + p0.len() + (if has_p1 { 1u64 + p1.len() } else { 0u64 }) + (if has_p2 { 1u64 + p2.len() } else { 0u64 })
+    let nl: u64 = obf_name.len()
+    let dl: u64 = obf_desc.len()
+    let cur_pool: u64 = b.pool.len()
+    if key_len > MVMAP_U32_MAX - cur_pool || nl > MVMAP_U32_MAX - cur_pool - key_len || dl > MVMAP_U32_MAX - cur_pool - key_len - nl {
+        return false
+    }
+    b.pool.push_byte(tag)
+    b.pool.push_byte(MVMAP_SEP)
+    b.pool.push_str(p0)
+    if has_p1 {
+        b.pool.push_byte(MVMAP_SEP)
+        b.pool.push_str(p1)
+    }
+    if has_p2 {
+        b.pool.push_byte(MVMAP_SEP)
+        b.pool.push_str(p2)
+    }
+    let no: u64 = b.pool.len()
+    b.pool.push_str(obf_name)
+    let doff: u64 = if dl > 0u64 {
+        let start: u64 = b.pool.len()
+        b.pool.push_str(obf_desc)
+        start
+    } else {
+        0u64
+    }
+    let prev_head: u64 = match b.heads.lookup(key_hash) {
+        .None => 0u64,
+        .Some(v) => v,
+    }
+    b.recs.push(BuildRec {
+        key_hash: key_hash,
+        key_off: cur_pool.to_u32(),
+        key_len: key_len.to_u32(),
+        obf_name_off: no.to_u32(),
+        obf_name_len: nl.to_u32(),
+        obf_desc_off: doff.to_u32(),
+        obf_desc_len: dl.to_u32(),
+        flags: clean_flags,
+        next_same_hash: prev_head,
+    })
+    b.heads.insert(key_hash, n_recs + 1u64)
+    if kind == MVMAP_KIND_CLASS {
+        b.classes += 1u32
+    } else if kind == MVMAP_KIND_FIELD {
+        b.fields += 1u32
+    } else {
+        b.methods += 1u32
+    }
+    true
+}
+
+/// Adds a class mapping (`mojang_name -> obf_name`) using JVM internal slash names.
+/// Returns `false` without mutating existing data if `mojang_name` is invalid or already present.
+pub fn MvmapBuilder.add_class(mut b: MvmapBuilder, mojang_name: str, obf_name: str) -> bool {
+    let h: u64 = mvmap_key_hash_class(mojang_name)
+    insert_record(mut b, MVMAP_KIND_CLASS, 'C', h, mojang_name, false, "", false, "", obf_name, "", 0u32, false)
+}
+
+/// Adds a class mapping with optional attribute bitflags (`MVMAP_USER_FLAGS_MASK`).
+/// Returns `false` if `mojang_name` is invalid or already present.
+pub fn MvmapBuilder.add_class_with_flags(mut b: MvmapBuilder, mojang_name: str, obf_name: str, flags: u32) -> bool {
+    let h: u64 = mvmap_key_hash_class(mojang_name)
+    insert_record(mut b, MVMAP_KIND_CLASS, 'C', h, mojang_name, false, "", false, "", obf_name, "", flags, false)
+}
+
+/// Inserts or replaces a class mapping, setting `MVMAP_FLAG_OVERLAY` alongside `flags`.
+pub fn MvmapBuilder.upsert_class(mut b: MvmapBuilder, mojang_name: str, obf_name: str, flags: u32) -> bool {
+    let h: u64 = mvmap_key_hash_class(mojang_name)
+    insert_record(mut b, MVMAP_KIND_CLASS, 'C', h, mojang_name, false, "", false, "", obf_name, "", flags | MVMAP_FLAG_OVERLAY, true)
+}
+
+/// Adds a field mapping (`owner`, `mojang_name -> obf_name`, optional `obf_desc`).
+/// Returns `false` if any required token is invalid or the key is already present.
+pub fn MvmapBuilder.add_field(
+    mut b: MvmapBuilder,
+    owner: str,
+    mojang_name: str,
+    obf_name: str,
+    obf_desc: str,
+) -> bool {
+    let h: u64 = mvmap_key_hash_field(owner, mojang_name)
+    insert_record(mut b, MVMAP_KIND_FIELD, 'F', h, owner, true, mojang_name, false, "", obf_name, obf_desc, 0u32, false)
+}
+
+/// Adds a field mapping with optional attribute bitflags (`MVMAP_USER_FLAGS_MASK`).
+/// Returns `false` if any required token is invalid or the key is already present.
+pub fn MvmapBuilder.add_field_with_flags(
+    mut b: MvmapBuilder,
+    owner: str,
+    mojang_name: str,
+    obf_name: str,
+    obf_desc: str,
+    flags: u32,
+) -> bool {
+    let h: u64 = mvmap_key_hash_field(owner, mojang_name)
+    insert_record(mut b, MVMAP_KIND_FIELD, 'F', h, owner, true, mojang_name, false, "", obf_name, obf_desc, flags, false)
+}
+
+/// Inserts or replaces a field mapping, setting `MVMAP_FLAG_OVERLAY` alongside `flags`.
+pub fn MvmapBuilder.upsert_field(
+    mut b: MvmapBuilder,
+    owner: str,
+    mojang_name: str,
+    obf_name: str,
+    obf_desc: str,
+    flags: u32,
+) -> bool {
+    let h: u64 = mvmap_key_hash_field(owner, mojang_name)
+    insert_record(mut b, MVMAP_KIND_FIELD, 'F', h, owner, true, mojang_name, false, "", obf_name, obf_desc, flags | MVMAP_FLAG_OVERLAY, true)
+}
+
+/// Adds a method mapping (`owner`, `mojang_name`, `mojang_desc -> obf_name`, `obf_desc`).
+/// Returns `false` if any required token is invalid or the key is already present.
+pub fn MvmapBuilder.add_method(
+    mut b: MvmapBuilder,
+    owner: str,
+    mojang_name: str,
+    mojang_desc: str,
+    obf_name: str,
+    obf_desc: str,
+) -> bool {
+    let h: u64 = mvmap_key_hash_method(owner, mojang_name, mojang_desc)
+    insert_record(mut b, MVMAP_KIND_METHOD, 'M', h, owner, true, mojang_name, true, mojang_desc, obf_name, obf_desc, 0u32, false)
+}
+
+/// Adds a method mapping with optional attribute bitflags (`MVMAP_USER_FLAGS_MASK`).
+/// Returns `false` if any required token is invalid or the key is already present.
+pub fn MvmapBuilder.add_method_with_flags(
+    mut b: MvmapBuilder,
+    owner: str,
+    mojang_name: str,
+    mojang_desc: str,
+    obf_name: str,
+    obf_desc: str,
+    flags: u32,
+) -> bool {
+    let h: u64 = mvmap_key_hash_method(owner, mojang_name, mojang_desc)
+    insert_record(mut b, MVMAP_KIND_METHOD, 'M', h, owner, true, mojang_name, true, mojang_desc, obf_name, obf_desc, flags, false)
+}
+
+/// Inserts or replaces a method mapping, setting `MVMAP_FLAG_OVERLAY` alongside `flags`.
+pub fn MvmapBuilder.upsert_method(
+    mut b: MvmapBuilder,
+    owner: str,
+    mojang_name: str,
+    mojang_desc: str,
+    obf_name: str,
+    obf_desc: str,
+    flags: u32,
+) -> bool {
+    let h: u64 = mvmap_key_hash_method(owner, mojang_name, mojang_desc)
+    insert_record(mut b, MVMAP_KIND_METHOD, 'M', h, owner, true, mojang_name, true, mojang_desc, obf_name, obf_desc, flags | MVMAP_FLAG_OVERLAY, true)
+}
+
+priv fn cmp_bytes_lex(a: [u8], b: [u8]) -> Ordering {
+    let an: u64 = a.len()
+    let bn: u64 = b.len()
+    let lim: u64 = if an < bn { an } else { bn }
+    let i: u64 = 0u64
+    while i < lim {
+        if a[i] < b[i] {
+            return Ordering.Less
+        } else if a[i] > b[i] {
+            return Ordering.Greater
+        }
+        i += 1u64
+    }
+    if an < bn {
+        Ordering.Less
+    } else if an > bn {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+priv fn copy_bytes(mut dst: [u8], at: u64, src: [u8]) {
+    let n: u64 = src.len()
+    let i: u64 = 0u64
+    while i < n {
+        dst[at + i] = src[i]
+        i += 1u64
+    }
+}
+
+/// Finalizes `b` into a deterministic, sorted, BLAKE3-256 checksummed MVMAP v1 image.
+///
+/// Entries are ordered by `(key_hash, canonical_key_bytes)` so output bytes are identical
+/// regardless of insertion order. Any dead strings left behind by `upsert_*` calls are
+/// compacted out of the emitted UTF-8 pool.
+pub fn MvmapBuilder.finish(move b: MvmapBuilder) -> Vec<u8> {
+    let n: u64 = b.recs.len()
+    let pv: [u8] = b.pool.view_of()
+
+    // Sort indices by (key_hash, canonical_key_bytes) for deterministic output.
+    let order: Vec<u64> = Vec.with_capacity<u64>(n)
+    let i: u64 = 0u64
+    while i < n {
+        order.push(i)
+        i += 1u64
+    }
+    if n > 1u64 {
+        let recs_view: [BuildRec] = b.recs.view_of()
+        let ord_mut = order.view_of_mut()
+        std.slice.sort_by(mut ord_mut, |ia: u64, ib: u64| -> Ordering {
+            let ra: BuildRec = recs_view[ia]
+            let rb: BuildRec = recs_view[ib]
+            if ra.key_hash < rb.key_hash {
+                Ordering.Less
+            } else if ra.key_hash > rb.key_hash {
+                Ordering.Greater
+            } else {
+                let ka: [u8] = pv[ra.key_off.to_u64()..ra.key_off.to_u64() + ra.key_len.to_u64()]
+                let kb: [u8] = pv[rb.key_off.to_u64()..rb.key_off.to_u64() + rb.key_len.to_u64()]
+                cmp_bytes_lex(ka, kb)
+            }
+        })
+    }
+
+    // Compact live strings into the output UTF-8 pool.
+    let out_pool: std.bytes.Bytes = std.bytes.Bytes.with_capacity(pv.len())
+    let packed: Vec<BuildRec> = Vec.with_capacity<BuildRec>(n)
+    i = 0u64
+    while i < n {
+        let r: BuildRec = b.recs[order[i]]
+        let new_ko: u64 = out_pool.len()
+        out_pool.push_bytes(pv[r.key_off.to_u64()..r.key_off.to_u64() + r.key_len.to_u64()])
+        let new_no: u64 = out_pool.len()
+        out_pool.push_bytes(pv[r.obf_name_off.to_u64()..r.obf_name_off.to_u64() + r.obf_name_len.to_u64()])
+        let new_do: u64 = if r.obf_desc_len > 0u32 {
+            let start: u64 = out_pool.len()
+            out_pool.push_bytes(pv[r.obf_desc_off.to_u64()..r.obf_desc_off.to_u64() + r.obf_desc_len.to_u64()])
+            start
+        } else {
+            0u64
+        }
+        packed.push(BuildRec {
+            key_hash: r.key_hash,
+            key_off: new_ko.to_u32(),
+            key_len: r.key_len,
+            obf_name_off: new_no.to_u32(),
+            obf_name_len: r.obf_name_len,
+            obf_desc_off: new_do.to_u32(),
+            obf_desc_len: r.obf_desc_len,
+            flags: r.flags,
+            next_same_hash: 0u64,
+        })
+        i += 1u64
+    }
+
+    let pool_len: u64 = out_pool.len()
+    let table_bytes: u64 = n * MVMAP_ENTRY_BYTES
+    let body_len: u64 = MVMAP_HEADER_BYTES + table_bytes + pool_len
+    let total_bytes: u64 = body_len + MVMAP_CHECKSUM_BYTES
+    let out: Vec<u8> = Vec.filled<u8>(total_bytes, 0u8)
+    let dst = out.view_of_mut()
+
+    dst[0u64] = MAGIC_0
+    dst[1u64] = MAGIC_1
+    dst[2u64] = MAGIC_2
+    dst[3u64] = MAGIC_3
+    dst[4u64] = MAGIC_4
+    dst[5u64] = MAGIC_5
+    dst[6u64] = MAGIC_6
+    dst[7u64] = MAGIC_7
+    wire.put_u32_le(mut dst, 8u64, b.mc_code)
+    wire.put_u32_le(mut dst, 12u64, b.classes)
+    wire.put_u32_le(mut dst, 16u64, b.fields)
+    wire.put_u32_le(mut dst, 20u64, b.methods)
+    wire.put_u32_le(mut dst, 24u64, pool_len.to_u32())
+    wire.put_u32_le(mut dst, 28u64, 0u32)
+
+    i = 0u64
+    while i < n {
+        let r: BuildRec = packed[i]
+        let off: u64 = MVMAP_HEADER_BYTES + i * MVMAP_ENTRY_BYTES
+        wire.put_u64_le(mut dst, off, r.key_hash)
+        wire.put_u32_le(mut dst, off + 8u64, r.key_off)
+        wire.put_u32_le(mut dst, off + 12u64, r.key_len)
+        wire.put_u32_le(mut dst, off + 16u64, r.obf_name_off)
+        wire.put_u32_le(mut dst, off + 20u64, r.obf_name_len)
+        wire.put_u32_le(mut dst, off + 24u64, r.obf_desc_off)
+        wire.put_u32_le(mut dst, off + 28u64, r.obf_desc_len)
+        wire.put_u32_le(mut dst, off + 32u64, r.flags)
+        i += 1u64
+    }
+
+    if pool_len > 0u64 {
+        copy_bytes(mut dst, MVMAP_HEADER_BYTES + table_bytes, out_pool.view_of())
+    }
+    let digest: [u8; 32] = std.hash.blake3(dst[0u64..body_len])
+    copy_bytes(mut dst, body_len, digest)
+    out
+}
+
+/// Finalizes `b` into an MVMAP v1 image, failing with `MvmapError.Duplicate` if any
+/// earlier `add_*` call encountered a duplicate canonical key.
+pub fn MvmapBuilder.finish_checked(move b: MvmapBuilder) -> Vec<u8> fails { MvmapError } {
+    if b.duplicates > 0u64 {
+        fail MvmapError.Duplicate
+    }
+    b.finish()
+}
+
+priv fn has_valid_magic(raw: [u8]) -> bool {
+    raw.len() >= 8u64
+        && raw[0u64] == MAGIC_0
+        && raw[1u64] == MAGIC_1
+        && raw[2u64] == MAGIC_2
+        && raw[3u64] == MAGIC_3
+        && raw[4u64] == MAGIC_4
+        && raw[5u64] == MAGIC_5
+        && raw[6u64] == MAGIC_6
+        && raw[7u64] == MAGIC_7
+}
+
+priv fn validate_bounds(raw: [u8]) -> TableBounds fails { MvmapError } {
+    let n: u64 = raw.len()
+    if n < MVMAP_MIN_BYTES {
+        fail MvmapError.Truncated
+    }
+    if !has_valid_magic(raw) {
+        fail MvmapError.BadMagic
+    }
+    let mc_code: u32 = wire.get_u32_le(raw, 8u64)
+    let class_count: u32 = wire.get_u32_le(raw, 12u64)
+    let field_count: u32 = wire.get_u32_le(raw, 16u64)
+    let method_count: u32 = wire.get_u32_le(raw, 20u64)
+    let pool_bytes: u32 = wire.get_u32_le(raw, 24u64)
+    let header_flags: u32 = wire.get_u32_le(raw, 28u64)
+    if header_flags != 0u32 {
+        fail MvmapError.BadFlags
+    }
+    let total: u64 = class_count.to_u64() + field_count.to_u64() + method_count.to_u64()
+    if total > MVMAP_U32_MAX {
+        fail MvmapError.SizeOverflow
+    }
+    let body_len: u64 = n - MVMAP_CHECKSUM_BYTES
+    let avail: u64 = body_len - MVMAP_HEADER_BYTES
+    if total > avail / MVMAP_ENTRY_BYTES {
+        fail MvmapError.Truncated
+    }
+    let table_bytes: u64 = total * MVMAP_ENTRY_BYTES
+    let pool_start: u64 = MVMAP_HEADER_BYTES + table_bytes
+    let rem: u64 = body_len - pool_start
+    let pool_len: u64 = pool_bytes.to_u64()
+    if pool_len > rem {
+        fail MvmapError.Truncated
+    }
+    if pool_len < rem {
+        fail MvmapError.TrailingBytes
+    }
+    TableBounds {
+        header: MvmapHeader {
+            mc_code: mc_code,
+            class_count: class_count,
+            field_count: field_count,
+            method_count: method_count,
+            pool_bytes: pool_bytes,
+            header_flags: header_flags,
+        },
+        total: total,
+        pool_start: pool_start,
+        pool_len: pool_len,
+        body_len: body_len,
+    }
+}
+
+priv fn validate_bounds_opt(raw: [u8]) -> Option<TableBounds> {
+    let n: u64 = raw.len()
+    if n < MVMAP_MIN_BYTES || !has_valid_magic(raw) {
+        return .None
+    }
+    let mc_code: u32 = wire.get_u32_le(raw, 8u64)
+    let class_count: u32 = wire.get_u32_le(raw, 12u64)
+    let field_count: u32 = wire.get_u32_le(raw, 16u64)
+    let method_count: u32 = wire.get_u32_le(raw, 20u64)
+    let pool_bytes: u32 = wire.get_u32_le(raw, 24u64)
+    let header_flags: u32 = wire.get_u32_le(raw, 28u64)
+    if header_flags != 0u32 {
+        return .None
+    }
+    let total: u64 = class_count.to_u64() + field_count.to_u64() + method_count.to_u64()
+    if total > MVMAP_U32_MAX {
+        return .None
+    }
+    let body_len: u64 = n - MVMAP_CHECKSUM_BYTES
+    let avail: u64 = body_len - MVMAP_HEADER_BYTES
+    if total > avail / MVMAP_ENTRY_BYTES {
+        return .None
+    }
+    let table_bytes: u64 = total * MVMAP_ENTRY_BYTES
+    let pool_start: u64 = MVMAP_HEADER_BYTES + table_bytes
+    let pool_len: u64 = pool_bytes.to_u64()
+    if pool_len != body_len - pool_start {
+        return .None
+    }
+    .Some(TableBounds {
+        header: MvmapHeader {
+            mc_code: mc_code,
+            class_count: class_count,
+            field_count: field_count,
+            method_count: method_count,
+            pool_bytes: pool_bytes,
+            header_flags: header_flags,
+        },
+        total: total,
+        pool_start: pool_start,
+        pool_len: pool_len,
+        body_len: body_len,
+    })
+}
+
+/// Parses and returns the `MvmapHeader` if `raw` passes framing and magic checks.
+/// Does not verify the trailing BLAKE3-256 digest; call `mvmap_verify` once on load.
+pub fn mvmap_header(raw: [u8]) -> Option<MvmapHeader> {
+    match validate_bounds_opt(raw) {
+        .None => .None,
+        .Some(b) => .Some(b.header),
+    }
+}
+
+priv fn count_seps(s: [u8]) -> u64 {
+    let n: u64 = s.len()
+    let c: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if s[i] == MVMAP_SEP {
+            c += 1u64
+        }
+        i += 1u64
+    }
+    c
+}
+
+priv fn key_segments_non_empty(s: [u8]) -> bool {
+    let n: u64 = s.len()
+    if n < 3u64 || s[n - 1u64] == MVMAP_SEP {
+        return false
+    }
+    let i: u64 = 1u64
+    while i + 1u64 < n {
+        if s[i] == MVMAP_SEP && s[i + 1u64] == MVMAP_SEP {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Fully validates an MVMAP v1 image with zero heap allocations, failing with the
+/// exact `MvmapError` on the first structural, integrity, ordering, or duplicate fault.
+pub fn mvmap_verify_checked(raw: [u8]) fails { MvmapError } {
+    let b: TableBounds = validate_bounds(raw)?
+    let digest: [u8; 32] = std.hash.blake3(raw[0u64..b.body_len])
+    let stored: [u8] = raw[b.body_len..b.body_len + MVMAP_CHECKSUM_BYTES]
+    if !std.bytes.eq(digest, stored) {
+        fail MvmapError.ChecksumMismatch
+    }
+    if b.total == 0u64 {
+        if b.pool_len != 0u64 {
+            fail MvmapError.OutOfBounds
+        }
+        return
+    }
+    if !std.bytes.is_valid_utf8(raw[b.pool_start..b.pool_start + b.pool_len]) {
+        fail MvmapError.InvalidUtf8
+    }
+
+    let seen_c: u32 = 0u32
+    let seen_f: u32 = 0u32
+    let seen_m: u32 = 0u32
+    let prev_hash: u64 = 0u64
+    let run_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < b.total {
+        let off: u64 = MVMAP_HEADER_BYTES + i * MVMAP_ENTRY_BYTES
+        let h: u64 = wire.get_u64_le(raw, off)
+        if i > 0u64 && h < prev_hash {
+            fail MvmapError.Unsorted
+        }
+        let ko: u64 = wire.get_u32_le(raw, off + 8u64).to_u64()
+        let kl: u64 = wire.get_u32_le(raw, off + 12u64).to_u64()
+        let no: u64 = wire.get_u32_le(raw, off + 16u64).to_u64()
+        let nl: u64 = wire.get_u32_le(raw, off + 20u64).to_u64()
+        let doff: u64 = wire.get_u32_le(raw, off + 24u64).to_u64()
+        let dl: u64 = wire.get_u32_le(raw, off + 28u64).to_u64()
+        let flags: u32 = wire.get_u32_le(raw, off + 32u64)
+
+        if (flags & MVMAP_RESERVED_FLAGS_MASK) != 0u32 {
+            fail MvmapError.BadFlags
+        }
+        let kind: u32 = flags & MVMAP_KIND_MASK
+        let want_tag: u8 = if kind == MVMAP_KIND_CLASS {
+            seen_c += 1u32
+            'C'
+        } else if kind == MVMAP_KIND_FIELD {
+            seen_f += 1u32
+            'F'
+        } else if kind == MVMAP_KIND_METHOD {
+            seen_m += 1u32
+            'M'
+        } else {
+            fail MvmapError.BadFlags
+        }
+        let want_seps: u64 = if kind == MVMAP_KIND_CLASS {
+            1u64
+        } else if kind == MVMAP_KIND_FIELD {
+            2u64
+        } else {
+            3u64
+        }
+
+        if kl == 0u64 || nl == 0u64 {
+            fail MvmapError.InvalidKey
+        }
+        if ko > b.pool_len || kl > b.pool_len - ko {
+            fail MvmapError.OutOfBounds
+        }
+        if no > b.pool_len || nl > b.pool_len - no {
+            fail MvmapError.OutOfBounds
+        }
+        if dl == 0u64 {
+            if doff != 0u64 && doff > b.pool_len {
+                fail MvmapError.OutOfBounds
+            }
+        } else if doff > b.pool_len || dl > b.pool_len - doff {
+            fail MvmapError.OutOfBounds
+        }
+
+        let ks: u64 = b.pool_start + ko
+        let ns: u64 = b.pool_start + no
+        let key_slice: [u8] = raw[ks..ks + kl]
+        let name_slice: [u8] = raw[ns..ns + nl]
+        if !std.bytes.is_valid_utf8(key_slice) || !std.bytes.is_valid_utf8(name_slice) {
+            fail MvmapError.InvalidUtf8
+        }
+        if dl > 0u64 {
+            let ds: u64 = b.pool_start + doff
+            if !std.bytes.is_valid_utf8(raw[ds..ds + dl]) {
+                fail MvmapError.InvalidUtf8
+            }
+        }
+        if kl < 3u64 || key_slice[0u64] != want_tag || key_slice[1u64] != MVMAP_SEP
+            || count_seps(key_slice) != want_seps || !key_segments_non_empty(key_slice) {
+            fail MvmapError.InvalidKey
+        }
+        if std.hash.xxh64(key_slice, 0u64) != h {
+            fail MvmapError.HashMismatch
+        }
+
+        if i == 0u64 || h != prev_hash {
+            run_start = i
+        } else {
+            let j: u64 = run_start
+            while j < i {
+                let poff: u64 = MVMAP_HEADER_BYTES + j * MVMAP_ENTRY_BYTES
+                let pko: u64 = wire.get_u32_le(raw, poff + 8u64).to_u64()
+                let pkl: u64 = wire.get_u32_le(raw, poff + 12u64).to_u64()
+                let pks: u64 = b.pool_start + pko
+                if std.bytes.eq(raw[pks..pks + pkl], key_slice) {
+                    fail MvmapError.Duplicate
+                }
+                j += 1u64
+            }
+        }
+        prev_hash = h
+        i += 1u64
+    }
+
+    if seen_c != b.header.class_count || seen_f != b.header.field_count || seen_m != b.header.method_count {
+        fail MvmapError.CountMismatch
+    }
+}
+
+/// Validates an MVMAP v1 image in full (magic, bounds, BLAKE3-256 digest, UTF-8,
+/// sorted hashes, exact hash agreement, kind counts, and duplicate rejection) with
+/// zero heap allocations.
+pub fn mvmap_verify(raw: [u8]) -> bool {
+    try {
+        mvmap_verify_checked(raw)?
+        true
+    } catch {
+        MvmapError.Truncated => false,
+        MvmapError.BadMagic => false,
+        MvmapError.BadFlags => false,
+        MvmapError.TrailingBytes => false,
+        MvmapError.SizeOverflow => false,
+        MvmapError.ChecksumMismatch => false,
+        MvmapError.InvalidUtf8 => false,
+        MvmapError.Unsorted => false,
+        MvmapError.HashMismatch => false,
+        MvmapError.Duplicate => false,
+        MvmapError.OutOfBounds => false,
+        MvmapError.InvalidKey => false,
+        MvmapError.CountMismatch => false,
+    }
+}
+
+priv fn lower_bound_entry(raw: [u8], total: u64, target: u64) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = total
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let h: u64 = wire.get_u64_le(raw, MVMAP_HEADER_BYTES + mid * MVMAP_ENTRY_BYTES)
+        if h < target {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn read_entry_at(raw: [u8], off: u64, pool_start: u64, pool_len: u64) -> Option<MvmapEntry> {
+    let no: u32 = wire.get_u32_le(raw, off + 16u64)
+    let nl: u32 = wire.get_u32_le(raw, off + 20u64)
+    let doff: u32 = wire.get_u32_le(raw, off + 24u64)
+    let dl: u32 = wire.get_u32_le(raw, off + 28u64)
+    let flags: u32 = wire.get_u32_le(raw, off + 32u64)
+    let no64: u64 = no.to_u64()
+    let nl64: u64 = nl.to_u64()
+    let do64: u64 = doff.to_u64()
+    let dl64: u64 = dl.to_u64()
+    if nl64 == 0u64 || no64 > pool_len || nl64 > pool_len - no64 {
+        return .None
+    }
+    if dl64 > 0u64 && (do64 > pool_len || dl64 > pool_len - do64) {
+        return .None
+    }
+    let ns: u64 = pool_start + no64
+    if !std.bytes.is_valid_utf8(raw[ns..ns + nl64]) {
+        return .None
+    }
+    if dl64 > 0u64 {
+        let ds: u64 = pool_start + do64
+        if !std.bytes.is_valid_utf8(raw[ds..ds + dl64]) {
+            return .None
+        }
+    }
+    .Some(MvmapEntry {
+        obf_name_off: no,
+        obf_name_len: nl,
+        obf_desc_off: doff,
+        obf_desc_len: dl,
+        flags: flags,
+    })
+}
+
+priv fn find_by_parts(
+    raw: [u8],
+    kind: u32,
+    tag: u8,
+    target: u64,
+    p0: [u8],
+    has_p1: bool,
+    p1: [u8],
+    has_p2: bool,
+    p2: [u8],
+) -> Option<MvmapEntry> {
+    let b: TableBounds = match validate_bounds_opt(raw) {
+        .None => return .None,
+        .Some(v) => v,
+    }
+    if b.total == 0u64 {
+        return .None
+    }
+    let pos: u64 = lower_bound_entry(raw, b.total, target)
+    while pos < b.total {
+        let off: u64 = MVMAP_HEADER_BYTES + pos * MVMAP_ENTRY_BYTES
+        if wire.get_u64_le(raw, off) != target {
+            break
+        }
+        let flags: u32 = wire.get_u32_le(raw, off + 32u64)
+        if (flags & MVMAP_KIND_MASK) == kind {
+            let ko: u64 = wire.get_u32_le(raw, off + 8u64).to_u64()
+            let kl: u64 = wire.get_u32_le(raw, off + 12u64).to_u64()
+            if ko <= b.pool_len && kl <= b.pool_len - ko {
+                let ks: u64 = b.pool_start + ko
+                if key_matches_parts(raw[ks..ks + kl], tag, p0, has_p1, p1, has_p2, p2) {
+                    return read_entry_at(raw, off, b.pool_start, b.pool_len)
+                }
+            }
+        }
+        pos += 1u64
+    }
+    .None
+}
+
+/// Looks up a class entry by JVM internal Mojang name (for example `"net/minecraft/client/Minecraft"`)
+/// using `O(log N)` binary search with exact canonical-key verification and zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn mvmap_find_class(raw: [u8], mojang_name: str) -> Option<MvmapEntry> {
+    let target: u64 = mvmap_key_hash_class(mojang_name)
+    find_by_parts(raw, MVMAP_KIND_CLASS, 'C', target, mojang_name, false, "", false, "")
+}
+
+/// Looks up a field entry by JVM internal owner class name and Mojang field name
+/// using `O(log N)` binary search with exact canonical-key verification and zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn mvmap_find_field(raw: [u8], owner: str, mojang_name: str) -> Option<MvmapEntry> {
+    let target: u64 = mvmap_key_hash_field(owner, mojang_name)
+    find_by_parts(raw, MVMAP_KIND_FIELD, 'F', target, owner, true, mojang_name, false, "")
+}
+
+/// Looks up a method entry by JVM internal owner class name, Mojang method name, and
+/// Mojang JVM descriptor using `O(log N)` binary search with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn mvmap_find_method(
+    raw: [u8],
+    owner: str,
+    mojang_name: str,
+    mojang_desc: str,
+) -> Option<MvmapEntry> {
+    let target: u64 = mvmap_key_hash_method(owner, mojang_name, mojang_desc)
+    find_by_parts(raw, MVMAP_KIND_METHOD, 'M', target, owner, true, mojang_name, true, mojang_desc)
+}
+
+/// Borrows the UTF-8 obfuscated name bytes referenced by `entry` from `raw`, or
+/// returns an empty slice if `raw` is malformed or the offset is out of bounds.
+pub fn mvmap_obf_name(raw: [u8], entry: MvmapEntry) -> [u8] from { raw } {
+    let b: TableBounds = match validate_bounds_opt(raw) {
+        .None => return raw[0u64..0u64],
+        .Some(v) => v,
+    }
+    let off: u64 = entry.obf_name_off.to_u64()
+    let len: u64 = entry.obf_name_len.to_u64()
+    if off > b.pool_len || len > b.pool_len - off {
+        return raw[0u64..0u64]
+    }
+    let s: u64 = b.pool_start + off
+    raw[s..s + len]
+}
+
+/// Borrows the UTF-8 obfuscated descriptor bytes referenced by `entry` from `raw`, or
+/// returns an empty slice if omitted, malformed, or out of bounds.
+pub fn mvmap_obf_desc(raw: [u8], entry: MvmapEntry) -> [u8] from { raw } {
+    let len: u64 = entry.obf_desc_len.to_u64()
+    if len == 0u64 {
+        return raw[0u64..0u64]
+    }
+    let b: TableBounds = match validate_bounds_opt(raw) {
+        .None => return raw[0u64..0u64],
+        .Some(v) => v,
+    }
+    let off: u64 = entry.obf_desc_off.to_u64()
+    if off > b.pool_len || len > b.pool_len - off {
+        return raw[0u64..0u64]
+    }
+    let s: u64 = b.pool_start + off
+    raw[s..s + len]
+}
+
+/// Convenience zero-alloc lookup returning the obfuscated class name bytes directly.
+pub fn mvmap_find_class_name(raw: [u8], mojang_name: str) -> Option<[u8]> from { raw } {
+    match mvmap_find_class(raw, mojang_name) {
+        .None => .None,
+        .Some(e) => .Some(mvmap_obf_name(raw, e)),
+    }
+}
+
+/// Convenience zero-alloc lookup returning the obfuscated field name bytes directly.
+pub fn mvmap_find_field_name(raw: [u8], owner: str, mojang_name: str) -> Option<[u8]> from { raw } {
+    match mvmap_find_field(raw, owner, mojang_name) {
+        .None => .None,
+        .Some(e) => .Some(mvmap_obf_name(raw, e)),
+    }
+}
+
+/// Convenience zero-alloc lookup returning the obfuscated method name bytes directly.
+pub fn mvmap_find_method_name(
+    raw: [u8],
+    owner: str,
+    mojang_name: str,
+    mojang_desc: str,
+) -> Option<[u8]> from { raw } {
+    match mvmap_find_method(raw, owner, mojang_name, mojang_desc) {
+        .None => .None,
+        .Some(e) => .Some(mvmap_obf_name(raw, e)),
+    }
+}
+
+/// Convenience zero-alloc lookup returning the obfuscated method descriptor bytes directly.
+pub fn mvmap_find_method_desc(
+    raw: [u8],
+    owner: str,
+    mojang_name: str,
+    mojang_desc: str,
+) -> Option<[u8]> from { raw } {
+    match mvmap_find_method(raw, owner, mojang_name, mojang_desc) {
+        .None => .None,
+        .Some(e) => .Some(mvmap_obf_desc(raw, e)),
+    }
+}

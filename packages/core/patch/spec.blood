@@ -1,0 +1,408 @@
+namespace patch
+
+// Declarative, mapping-neutral AOT JVM bytecode patch IR (`MCPT1`) for Marrow's
+// `.clot` `SECT_CLASS_PATCHES` section. All target identifiers use official
+// Mojang names and descriptors; `host-core` resolves them against `MVMAP` at
+// class-load time with zero inline obfuscated names, Mixin, or ASM.
+
+/// Little-endian magic word (`"MCPT"`, `0x4D435054`) stored at header offset `0x00`.
+pub const MCPT_MAGIC: u32 = 0x4D43_5054u32
+
+/// Binary format version stored at header offset `0x04`.
+pub const MCPT_VERSION: u32 = 1u32
+
+/// Fixed byte length of the `MCPT1` header (`24 B`, 8-byte aligned).
+///
+/// Layout (all multi-byte integers little-endian):
+/// - `0x00..0x04`: `magic: u32` (`MCPT_MAGIC`)
+/// - `0x04..0x08`: `version: u32` (`MCPT_VERSION`)
+/// - `0x08..0x0C`: `count: u32` (number of 64-byte entry records)
+/// - `0x0C..0x10`: `pool_bytes: u32` (UTF-8 string pool byte length)
+/// - `0x10..0x14`: `flags: u32` (reserved header flags; must be `0`)
+/// - `0x14..0x18`: `crc32: u32` (IEEE CRC-32 over `0x00..0x14` followed by `0x18..end`)
+pub const MCPT_HEADER_BYTES: u64 = 24u64
+
+/// Fixed byte stride of one `MCPT1` patch entry record (`64 B`, 8-byte aligned).
+///
+/// Layout (all multi-byte integers little-endian):
+/// - `0x00..0x08`: `owner` (`off: u32`, `len: u32`)
+/// - `0x08..0x10`: `member` (`off: u32`, `len: u32`)
+/// - `0x10..0x18`: `desc` (`off: u32`, `len: u32`)
+/// - `0x18..0x20`: `helper_class` (`off: u32`, `len: u32`)
+/// - `0x20..0x28`: `helper_method` (`off: u32`, `len: u32`)
+/// - `0x28..0x30`: `helper_desc` (`off: u32`, `len: u32`)
+/// - `0x30..0x34`: `mc_min: u32` (inclusive minimum Minecraft version code)
+/// - `0x34..0x38`: `mc_max: u32` (inclusive maximum Minecraft version code)
+/// - `0x38..0x3A`: `priority: i16` (signed two's-complement; lower runs earlier)
+/// - `0x3A..0x3C`: `flags: u16` (`PATCH_FLAG_*` bitmask)
+/// - `0x3C..0x3D`: `kind: u8` (`PatchKind` discriminant `0..=7`)
+/// - `0x3D..0x40`: `reserved: [u8; 3]` (must be zero)
+pub const MCPT_ENTRY_BYTES: u64 = 64u64
+
+/// Total number of valid `PatchKind` wire discriminants (`0..=7`).
+pub const MCPT_KIND_COUNT: u8 = 8u8
+
+/// Empty `PatchTarget.flags` bitmask.
+pub const PATCH_FLAG_NONE: u16 = 0u16
+
+/// Target may be skipped without error when absent on the active Minecraft build.
+pub const PATCH_FLAG_OPTIONAL: u16 = 1u16 << 0u16
+
+/// Target JVM method or field is `static`.
+pub const PATCH_FLAG_STATIC_TARGET: u16 = 1u16 << 1u16
+
+/// Apply the patch only on client distributions.
+pub const PATCH_FLAG_CLIENT_ONLY: u16 = 1u16 << 2u16
+
+/// Apply the patch only on dedicated server distributions.
+pub const PATCH_FLAG_SERVER_ONLY: u16 = 1u16 << 3u16
+
+/// Forward the receiver (`this`) as the leading helper argument.
+pub const PATCH_FLAG_PASS_THIS: u16 = 1u16 << 4u16
+
+/// Forward the target method's parameters to the helper method.
+pub const PATCH_FLAG_PASS_ARGS: u16 = 1u16 << 5u16
+
+/// Helper canonicalization pool is cleared when resource reload completes.
+pub const PATCH_FLAG_RELOAD_SCOPED: u16 = 1u16 << 6u16
+
+/// Strictly minimal, typed, auditable set of declarative AOT JVM bytecode patch operations.
+@derive(Copy, Eq)
+pub enum PatchKind {
+    /// Invoke the helper at method entry before original bytecode runs.
+    HeadHook,
+    /// Invoke the helper at method entry and return early when it vetoes execution.
+    HeadVeto,
+    /// Invoke the helper immediately before every normal method return.
+    TailHook,
+    /// Replace a field-backed lookup table inside the target method with a compact shared table.
+    ReplaceFieldTable,
+    /// Canonicalize the method's non-null return value through the helper method.
+    DeduplicateReturn,
+    /// Defer eager field initialization until first access through the helper.
+    LazyFieldInit,
+    /// Inject a synthetic cached reference field declared by `member_mojang` and `desc_mojang`.
+    InjectCachedField,
+    /// Redirect matching invoke instructions inside the target to the helper method.
+    RedirectInvoke,
+}
+
+/// Returns the canonical 1-byte wire tag (`0..=7`) for `kind`.
+pub fn PatchKind.tag(kind: PatchKind) -> u8 {
+    match kind {
+        .HeadHook => 0u8,
+        .HeadVeto => 1u8,
+        .TailHook => 2u8,
+        .ReplaceFieldTable => 3u8,
+        .DeduplicateReturn => 4u8,
+        .LazyFieldInit => 5u8,
+        .InjectCachedField => 6u8,
+        .RedirectInvoke => 7u8,
+    }
+}
+
+/// Decodes a 1-byte wire tag into a `PatchKind`, or `.None` when out of range.
+pub fn PatchKind.from_tag(tag: u8) -> Option<PatchKind> {
+    if tag == 0u8 {
+        .Some(.HeadHook)
+    } else if tag == 1u8 {
+        .Some(.HeadVeto)
+    } else if tag == 2u8 {
+        .Some(.TailHook)
+    } else if tag == 3u8 {
+        .Some(.ReplaceFieldTable)
+    } else if tag == 4u8 {
+        .Some(.DeduplicateReturn)
+    } else if tag == 5u8 {
+        .Some(.LazyFieldInit)
+    } else if tag == 6u8 {
+        .Some(.InjectCachedField)
+    } else if tag == 7u8 {
+        .Some(.RedirectInvoke)
+    } else {
+        .None
+    }
+}
+
+/// Returns `true` when two distinct patches of this kind cannot share
+/// `(owner_mojang, member_mojang, desc_mojang)`, equal `priority`, and overlapping
+/// `[mc_min, mc_max]` without ambiguity.
+pub fn PatchKind.is_exclusive(kind: PatchKind) -> bool {
+    match kind {
+        .ReplaceFieldTable => true,
+        .LazyFieldInit => true,
+        .InjectCachedField => true,
+        .RedirectInvoke => true,
+        .HeadHook => false,
+        .HeadVeto => false,
+        .TailHook => false,
+        .DeduplicateReturn => false,
+    }
+}
+
+/// Errors returned when validating or finalizing an `MCPT1` patch set.
+@derive(Copy, Eq)
+pub enum PatchError {
+    /// A required identifier (`owner_mojang`, `member_mojang`, `desc_mojang`, or a
+    /// helper field for a non-`InjectCachedField` patch) was empty.
+    EmptyField,
+    /// A target specified `mc_min > mc_max`.
+    InvalidVersionRange,
+    /// A string contained an embedded NUL byte, or an internal JVM class name contained `.`.
+    InvalidIdentifier,
+    /// Two distinct exclusive targets shared `(owner_mojang, member_mojang, desc_mojang)`,
+    /// equal `priority`, and overlapping `[mc_min, mc_max]`.
+    Conflict,
+    /// Entry count or UTF-8 string pool exceeded the 32-bit `MCPT1` limit.
+    TooLarge,
+}
+
+/// Declarative, mapping-neutral JVM bytecode patch target resolved against `MVMAP`
+/// inside `host-core` at class-load time. Contains zero inline obfuscated names.
+@derive(Eq)
+pub struct PatchTarget {
+    /// Mojang-mapped internal JVM class name (slash-separated, for example `net/minecraft/...`).
+    pub owner_mojang: str,
+    /// Mojang-mapped method or field name.
+    pub member_mojang: str,
+    /// Mojang-mapped JVM method or field descriptor.
+    pub desc_mojang: str,
+    /// Minimum inclusive Minecraft version code (for example `wire.MC_1_21_1`).
+    pub mc_min: u32,
+    /// Maximum inclusive Minecraft version code (for example `wire.MC_26_1_2`).
+    pub mc_max: u32,
+    /// Signed dispatch priority (lower values sort and apply earlier).
+    pub priority: i16,
+    /// Typed patch operation kind.
+    pub kind: PatchKind,
+    /// Internal JVM class name of the host helper (for example `com/marrow/bridge/MarrowBridge`).
+    pub helper_class: str,
+    /// Helper method name invoked or referenced by the patch.
+    pub helper_method: str,
+    /// Helper JVM method descriptor.
+    pub helper_desc: str,
+    /// Auxiliary `PATCH_FLAG_*` bitmask preserved verbatim in `MCPT1`.
+    pub flags: u16,
+}
+
+/// Byte range referencing a UTF-8 string inside an `MCPT1` string pool.
+@derive(Copy, Eq)
+pub struct PatchSpan {
+    /// Byte offset relative to the start of the `MCPT1` UTF-8 string pool.
+    pub off: u32,
+    /// Byte length of the UTF-8 string.
+    pub len: u32,
+}
+
+/// Zero-allocation decoded view of one `MCPT1` entry returned by `mcpt_read_entry`.
+@derive(Copy, Eq)
+pub struct PatchEntry {
+    /// Mojang-mapped internal JVM class name span.
+    pub owner: PatchSpan,
+    /// Mojang-mapped method or field name span.
+    pub member: PatchSpan,
+    /// Mojang-mapped JVM descriptor span.
+    pub desc: PatchSpan,
+    /// Minimum inclusive Minecraft version code.
+    pub mc_min: u32,
+    /// Maximum inclusive Minecraft version code.
+    pub mc_max: u32,
+    /// Signed dispatch priority (lower values sort and apply earlier).
+    pub priority: i16,
+    /// Typed patch operation kind.
+    pub kind: PatchKind,
+    /// Helper internal JVM class name span.
+    pub helper_class: PatchSpan,
+    /// Helper method name span.
+    pub helper_method: PatchSpan,
+    /// Helper JVM descriptor span.
+    pub helper_desc: PatchSpan,
+    /// Auxiliary `PATCH_FLAG_*` bitmask.
+    pub flags: u16,
+}
+
+/// Returns the built-in verified `Vessel` AOT patch descriptors for zero-FFM
+/// in-JVM memory, startup, renderer-lookup, and terrain-pass optimizations.
+///
+/// Covers five optimization groups with strict `1.21.1` and `26.1.2` version ranges:
+/// - `StateHolder` compact shared neighbor tables (`populateNeighbours` on `1.21.1`,
+///   `initializeNeighbors` on `26.1.2`).
+/// - `BakedQuad` (`FaceBakery.bakeQuad`) and `VoxelShape` (`Shapes.create`,
+///   `VoxelShape.optimize`) startup return-value canonicalization.
+/// - `DataFixers` lazy initialization (`createFixerUpper` on `1.21.1`, `DATA_FIXER`
+///   on `26.1.2`).
+/// - `EntityType` and `BlockEntityType` cached renderer field injection.
+/// - Terrain draw head-veto into `MarrowBridge.onTerrainDraw`
+///   (`LevelRenderer.renderSectionLayer` on `1.21.1`,
+///   `ChunkSectionsToRender.renderGroup` on `26.1.2`).
+pub fn vessel_aot_patch_set() -> Vec<PatchTarget> {
+    let out: Vec<PatchTarget> = Vec.with_capacity<PatchTarget>(12u64)
+
+    // (a) StateHolder compact shared neighbor table (1.21.1 and 26.1.2).
+    out.push(PatchTarget {
+        owner_mojang: "net/minecraft/world/level/block/state/StateHolder",
+        member_mojang: "populateNeighbours",
+        desc_mojang: "(Ljava/util/Map;)V",
+        mc_min: wire.MC_1_21_1,
+        mc_max: wire.MC_1_21_1,
+        priority: 100i16,
+        kind: PatchKind.ReplaceFieldTable,
+        helper_class: "com/marrow/bridge/VesselRuntime",
+        helper_method: "installCompactNeighbours",
+        helper_desc: "(Ljava/lang/Object;Ljava/util/Map;)V",
+        flags: PATCH_FLAG_PASS_THIS | PATCH_FLAG_PASS_ARGS,
+    })
+    out.push(PatchTarget {
+        owner_mojang: "net/minecraft/world/level/block/state/StateHolder",
+        member_mojang: "initializeNeighbors",
+        desc_mojang: "([[Ljava/lang/Object;)V",
+        mc_min: wire.MC_26_1_2,
+        mc_max: wire.MC_26_1_2,
+        priority: 100i16,
+        kind: PatchKind.ReplaceFieldTable,
+        helper_class: "com/marrow/bridge/VesselRuntime",
+        helper_method: "installCompactNeighborMatrix",
+        helper_desc: "(Ljava/lang/Object;[[Ljava/lang/Object;)V",
+        flags: PATCH_FLAG_PASS_THIS | PATCH_FLAG_PASS_ARGS | PATCH_FLAG_OPTIONAL,
+    })
+
+    // (b) BakedQuad and VoxelShape startup return-value canonicalization.
+    out.push(PatchTarget {
+        owner_mojang: "net/minecraft/client/renderer/block/model/FaceBakery",
+        member_mojang: "bakeQuad",
+        desc_mojang: "(Lorg/joml/Vector3f;Lorg/joml/Vector3f;Lnet/minecraft/client/renderer/block/model/BlockElementFace;Lnet/minecraft/client/renderer/texture/TextureAtlasSprite;Lnet/minecraft/core/Direction;Lnet/minecraft/client/resources/model/ModelState;Lnet/minecraft/client/renderer/block/model/BlockElementRotation;Z)Lnet/minecraft/client/renderer/block/model/BakedQuad;",
+        mc_min: wire.MC_1_21_1,
+        mc_max: wire.MC_1_21_1,
+        priority: 100i16,
+        kind: PatchKind.DeduplicateReturn,
+        helper_class: "com/marrow/bridge/VesselRuntime",
+        helper_method: "internBakedQuad",
+        helper_desc: "(Ljava/lang/Object;)Ljava/lang/Object;",
+        flags: PATCH_FLAG_CLIENT_ONLY | PATCH_FLAG_RELOAD_SCOPED,
+    })
+    out.push(PatchTarget {
+        owner_mojang: "net/minecraft/client/resources/model/cuboid/FaceBakery",
+        member_mojang: "bakeQuad",
+        desc_mojang: r"(Lnet/minecraft/client/resources/model/ModelBaker$Interner;Lorg/joml/Vector3fc;Lorg/joml/Vector3fc;Lnet/minecraft/client/resources/model/cuboid/CuboidFace$UVs;Lcom/mojang/math/Quadrant;Lnet/minecraft/client/resources/model/geometry/BakedQuad$MaterialInfo;Lnet/minecraft/core/Direction;Lnet/minecraft/client/renderer/block/dispatch/ModelState;Lnet/minecraft/client/resources/model/cuboid/CuboidRotation;)Lnet/minecraft/client/resources/model/geometry/BakedQuad;",
+        mc_min: wire.MC_26_1_2,
+        mc_max: wire.MC_26_1_2,
+        priority: 100i16,
+        kind: PatchKind.DeduplicateReturn,
+        helper_class: "com/marrow/bridge/VesselRuntime",
+        helper_method: "internBakedQuad",
+        helper_desc: "(Ljava/lang/Object;)Ljava/lang/Object;",
+        flags: PATCH_FLAG_STATIC_TARGET | PATCH_FLAG_CLIENT_ONLY | PATCH_FLAG_RELOAD_SCOPED,
+    })
+    out.push(PatchTarget {
+        owner_mojang: "net/minecraft/world/phys/shapes/Shapes",
+        member_mojang: "create",
+        desc_mojang: "(DDDDDD)Lnet/minecraft/world/phys/shapes/VoxelShape;",
+        mc_min: wire.MC_1_21_1,
+        mc_max: wire.MC_26_1_2,
+        priority: 100i16,
+        kind: PatchKind.DeduplicateReturn,
+        helper_class: "com/marrow/bridge/VesselRuntime",
+        helper_method: "internVoxelShape",
+        helper_desc: "(Ljava/lang/Object;)Ljava/lang/Object;",
+        flags: PATCH_FLAG_STATIC_TARGET,
+    })
+    out.push(PatchTarget {
+        owner_mojang: "net/minecraft/world/phys/shapes/VoxelShape",
+        member_mojang: "optimize",
+        desc_mojang: "()Lnet/minecraft/world/phys/shapes/VoxelShape;",
+        mc_min: wire.MC_1_21_1,
+        mc_max: wire.MC_26_1_2,
+        priority: 100i16,
+        kind: PatchKind.DeduplicateReturn,
+        helper_class: "com/marrow/bridge/VesselRuntime",
+        helper_method: "internVoxelShape",
+        helper_desc: "(Ljava/lang/Object;)Ljava/lang/Object;",
+        flags: PATCH_FLAG_NONE,
+    })
+
+    // (c) DataFixers lazy initialization.
+    out.push(PatchTarget {
+        owner_mojang: "net/minecraft/util/datafix/DataFixers",
+        member_mojang: "createFixerUpper",
+        desc_mojang: r"(Ljava/util/Set;)Lcom/mojang/datafixers/DataFixerBuilder$Result;",
+        mc_min: wire.MC_1_21_1,
+        mc_max: wire.MC_1_21_1,
+        priority: 50i16,
+        kind: PatchKind.LazyFieldInit,
+        helper_class: "com/marrow/bridge/VesselRuntime",
+        helper_method: "lazyDataFixer",
+        helper_desc: "(Ljava/util/Set;)Ljava/lang/Object;",
+        flags: PATCH_FLAG_STATIC_TARGET | PATCH_FLAG_PASS_ARGS,
+    })
+    out.push(PatchTarget {
+        owner_mojang: "net/minecraft/util/datafix/DataFixers",
+        member_mojang: "DATA_FIXER",
+        desc_mojang: r"Lcom/mojang/datafixers/DataFixerBuilder$Result;",
+        mc_min: wire.MC_26_1_2,
+        mc_max: wire.MC_26_1_2,
+        priority: 50i16,
+        kind: PatchKind.LazyFieldInit,
+        helper_class: "com/marrow/bridge/VesselRuntime",
+        helper_method: "lazyDataFixerResult",
+        helper_desc: "()Ljava/lang/Object;",
+        flags: PATCH_FLAG_STATIC_TARGET | PATCH_FLAG_OPTIONAL,
+    })
+
+    // (d) EntityType and BlockEntityType cached renderer field injection.
+    out.push(PatchTarget {
+        owner_mojang: "net/minecraft/world/entity/EntityType",
+        member_mojang: r"marrow$cachedRenderer",
+        desc_mojang: "Ljava/lang/Object;",
+        mc_min: wire.MC_1_21_1,
+        mc_max: wire.MC_26_1_2,
+        priority: 100i16,
+        kind: PatchKind.InjectCachedField,
+        helper_class: "com/marrow/bridge/VesselRuntime",
+        helper_method: "resolveEntityRenderer",
+        helper_desc: "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+        flags: PATCH_FLAG_CLIENT_ONLY,
+    })
+    out.push(PatchTarget {
+        owner_mojang: "net/minecraft/world/level/block/entity/BlockEntityType",
+        member_mojang: r"marrow$cachedRenderer",
+        desc_mojang: "Ljava/lang/Object;",
+        mc_min: wire.MC_1_21_1,
+        mc_max: wire.MC_26_1_2,
+        priority: 100i16,
+        kind: PatchKind.InjectCachedField,
+        helper_class: "com/marrow/bridge/VesselRuntime",
+        helper_method: "resolveBlockEntityRenderer",
+        helper_desc: "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+        flags: PATCH_FLAG_CLIENT_ONLY,
+    })
+
+    // (e) Terrain layer head-veto into MarrowBridge.onTerrainDraw.
+    out.push(PatchTarget {
+        owner_mojang: "net/minecraft/client/renderer/LevelRenderer",
+        member_mojang: "renderSectionLayer",
+        desc_mojang: "(Lnet/minecraft/client/renderer/RenderType;DDDLorg/joml/Matrix4f;Lorg/joml/Matrix4f;)V",
+        mc_min: wire.MC_1_21_1,
+        mc_max: wire.MC_1_21_1,
+        priority: 0i16,
+        kind: PatchKind.HeadVeto,
+        helper_class: "com/marrow/bridge/MarrowBridge",
+        helper_method: "onTerrainDraw",
+        helper_desc: "(Ljava/lang/Object;Ljava/lang/Object;DDDLjava/lang/Object;Ljava/lang/Object;I)Z",
+        flags: PATCH_FLAG_CLIENT_ONLY | PATCH_FLAG_PASS_THIS | PATCH_FLAG_PASS_ARGS,
+    })
+    out.push(PatchTarget {
+        owner_mojang: "net/minecraft/client/renderer/chunk/ChunkSectionsToRender",
+        member_mojang: "renderGroup",
+        desc_mojang: "(Lnet/minecraft/client/renderer/chunk/ChunkSectionLayerGroup;Lcom/mojang/blaze3d/textures/GpuSampler;)V",
+        mc_min: wire.MC_26_1_2,
+        mc_max: wire.MC_26_1_2,
+        priority: 0i16,
+        kind: PatchKind.HeadVeto,
+        helper_class: "com/marrow/bridge/MarrowBridge",
+        helper_method: "onTerrainDraw",
+        helper_desc: "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;I)Z",
+        flags: PATCH_FLAG_CLIENT_ONLY | PATCH_FLAG_PASS_THIS | PATCH_FLAG_PASS_ARGS,
+    })
+
+    out
+}

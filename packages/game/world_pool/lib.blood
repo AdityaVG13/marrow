@@ -1,0 +1,788 @@
+namespace world_pool
+
+// Tier-3 canonical dimension-aware spatial SoA pool and sparse-set handle table.
+//
+// External `WorldHandle` values stay valid across dense swap-remove compaction via a
+// generational sparse indirection table (`sparse_slot -> (dense_idx, gen)`). Spatial
+// lookups use an open-addressed `DimPos -> sparse_slot` hash table keyed by deterministic
+// 64-bit `xxh64` with tombstone-free backward-shift deletion.
+
+/// Format and contract version for `world_pool`.
+pub const WORLD_POOL_VERSION: u32 = 1u32
+
+/// Canonical face index for negative Y (down), matching `graph.DIR_DOWN`.
+pub const FACE_DOWN: u8 = graph.DIR_DOWN
+
+/// Canonical face index for positive Y (up), matching `graph.DIR_UP`.
+pub const FACE_UP: u8 = graph.DIR_UP
+
+/// Canonical face index for negative Z (north), matching `graph.DIR_NORTH`.
+pub const FACE_NORTH: u8 = graph.DIR_NORTH
+
+/// Canonical face index for positive Z (south), matching `graph.DIR_SOUTH`.
+pub const FACE_SOUTH: u8 = graph.DIR_SOUTH
+
+/// Canonical face index for negative X (west), matching `graph.DIR_WEST`.
+pub const FACE_WEST: u8 = graph.DIR_WEST
+
+/// Canonical face index for positive X (east), matching `graph.DIR_EAST`.
+pub const FACE_EAST: u8 = graph.DIR_EAST
+
+/// Total number of cardinal block faces (`6`), matching `graph.DIR_COUNT`.
+pub const FACE_COUNT: u8 = graph.DIR_COUNT
+
+priv const INVALID_SLOT: u32 = std.u32.MAX
+priv const INVALID_DENSE: u32 = std.u32.MAX
+priv const MIN_MAP_CAP: u64 = 16u64
+priv const MAX_MAP_CAP: u64 = 1u64 << 60u64
+priv const MAX_LIVE_ENTRIES: u64 = 0xFFFF_FFFEu64
+
+/// Generational sparse-set handle identifying a placed entry in a `WorldPool`.
+///
+/// The `slot` indexes the sparse indirection table and `gen` increments on every removal
+/// (skipping `0`) so stale handles from removed entries never alias recycled slots.
+@derive(Copy, Eq, Ord, Hash)
+pub struct WorldHandle {
+    /// Index into `WorldPool.sparse_dense` (`std.u32.MAX` for the invalid sentinel).
+    pub slot: u32
+    /// Non-zero generation counter for a live handle (`0` for the invalid sentinel).
+    pub gen: u32
+}
+
+/// Sentinel invalid `WorldHandle` (`slot = std.u32.MAX`, `gen = 0`).
+pub const WORLD_HANDLE_INVALID: WorldHandle = WorldHandle { slot: std.u32.MAX, gen: 0u32 }
+
+/// Associated sentinel invalid `WorldHandle` (`slot = std.u32.MAX`, `gen = 0`).
+pub const WorldHandle.INVALID: WorldHandle = WORLD_HANDLE_INVALID
+
+/// Returns the sentinel invalid `WorldHandle` (`slot = std.u32.MAX`, `gen = 0`).
+pub fn WorldHandle.invalid() -> WorldHandle {
+    WORLD_HANDLE_INVALID
+}
+
+/// Returns `true` when `h` is not the invalid sentinel (`slot != std.u32.MAX && gen != 0`).
+///
+/// Does not verify liveness against a specific `WorldPool`; call `WorldPool.is_alive` for that.
+pub fn WorldHandle.is_valid(h: WorldHandle) -> bool {
+    h.slot != INVALID_SLOT && h.gen != 0u32
+}
+
+/// Dimension-qualified 3D signed 32-bit block coordinate.
+///
+/// Unlike packed 64-bit `BlockPos` values, `DimPos` represents the full `i32` range on
+/// every axis without truncation.
+@derive(Copy, Eq, Ord, Hash)
+pub struct DimPos {
+    /// Dimension identifier (for example `0` overworld, `-1` nether, `1` end).
+    pub dim: i32
+    /// Signed 32-bit block X coordinate.
+    pub x: i32
+    /// Signed 32-bit block Y coordinate.
+    pub y: i32
+    /// Signed 32-bit block Z coordinate.
+    pub z: i32
+}
+
+/// Constructs a `DimPos` from dimension `dim` and block coordinates `(x, y, z)`.
+pub fn DimPos.new(dim: i32, x: i32, y: i32, z: i32) -> DimPos {
+    DimPos { dim: dim, x: x, y: y, z: z }
+}
+
+/// Returns `p` shifted by one block along cardinal `face` (`0..6`), or `.None` if `face >= 6`
+/// or if stepping would overflow `std.i32.MIN` / `std.i32.MAX`.
+pub fn DimPos.offset(p: DimPos, face: u8) -> Option<DimPos> {
+    if face == FACE_DOWN {
+        if p.y == std.i32.MIN {
+            return .None
+        }
+        .Some(DimPos { dim: p.dim, x: p.x, y: p.y - 1i32, z: p.z })
+    } else if face == FACE_UP {
+        if p.y == std.i32.MAX {
+            return .None
+        }
+        .Some(DimPos { dim: p.dim, x: p.x, y: p.y + 1i32, z: p.z })
+    } else if face == FACE_NORTH {
+        if p.z == std.i32.MIN {
+            return .None
+        }
+        .Some(DimPos { dim: p.dim, x: p.x, y: p.y, z: p.z - 1i32 })
+    } else if face == FACE_SOUTH {
+        if p.z == std.i32.MAX {
+            return .None
+        }
+        .Some(DimPos { dim: p.dim, x: p.x, y: p.y, z: p.z + 1i32 })
+    } else if face == FACE_WEST {
+        if p.x == std.i32.MIN {
+            return .None
+        }
+        .Some(DimPos { dim: p.dim, x: p.x - 1i32, y: p.y, z: p.z })
+    } else if face == FACE_EAST {
+        if p.x == std.i32.MAX {
+            return .None
+        }
+        .Some(DimPos { dim: p.dim, x: p.x + 1i32, y: p.y, z: p.z })
+    } else {
+        .None
+    }
+}
+
+/// Computes the deterministic 64-bit `xxh64` (seed `0`) digest of `p` encoded as four
+/// little-endian two's-complement `i32` values `(dim, x, y, z)`.
+pub fn DimPos.hash_u64(p: DimPos) -> u64 {
+    let buf: [u8; 16] = [0u8; 16]
+    wire.put_i32_le(mut buf, 0u64, p.dim)
+    wire.put_i32_le(mut buf, 4u64, p.x)
+    wire.put_i32_le(mut buf, 8u64, p.y)
+    wire.put_i32_le(mut buf, 12u64, p.z)
+    std.hash.xxh64(buf, 0u64)
+}
+
+/// Dimension-qualified 2D chunk coordinate `(dim, cx, cz)` emitted by dirty-chunk tracking.
+@derive(Copy, Eq, Ord, Hash)
+pub struct DimChunk {
+    /// Dimension identifier matching `DimPos.dim`.
+    pub dim: i32
+    /// Floor-divided chunk X coordinate (`floor(x / 16)`).
+    pub cx: i32
+    /// Floor-divided chunk Z coordinate (`floor(z / 16)`).
+    pub cz: i32
+}
+
+/// Constructs a `DimChunk` from dimension `dim` and chunk coordinates `(cx, cz)`.
+pub fn DimChunk.new(dim: i32, cx: i32, cz: i32) -> DimChunk {
+    DimChunk { dim: dim, cx: cx, cz: cz }
+}
+
+/// Returns the containing `DimChunk` for `p` using floor division on `x` and `z`.
+pub fn DimPos.chunk(p: DimPos) -> DimChunk {
+    DimChunk {
+        dim: p.dim,
+        cx: graph.block_to_chunk(p.x),
+        cz: graph.block_to_chunk(p.z),
+    }
+}
+
+/// Describes the dense-row compaction performed by `WorldPool.remove` or `remove_at`.
+///
+/// Callers storing parallel SoA columns (`Vec<T>`) pass this value to `swap_pop_*` or
+/// `SidePortTable.on_swap_remove` so every side column stays indexed identically to the pool.
+@derive(Copy, Eq)
+pub struct RemoveSwap {
+    /// Dense index that was removed (and overwritten by `moved_from_dense` when `has_moved`).
+    pub removed_dense: u32
+    /// Dense index of the former tail entry (equals `old_len - 1`).
+    pub moved_from_dense: u32
+    /// `true` when the former tail entry moved into `removed_dense`; `false` if the tail itself was removed.
+    pub has_moved: bool
+    /// Caller-defined `kind` tag carried by the removed entry.
+    pub removed_kind: u16
+}
+
+/// Applies `sw` to any lockstep `Copy` column `col` (`col[removed] = col[moved_from]`, then pop).
+///
+/// Returns without modifying `col` if `col.len()` does not match the pre-remove length implied
+/// by `sw` (`sw.moved_from_dense + 1`), preventing accidental double-removal or out-of-bounds traps.
+pub fn swap_pop<T: std.Copy>(mut col: Vec<T>, sw: RemoveSwap) {
+    let n: u64 = col.len()
+    if n == 0u64 {
+        return
+    }
+    let last: u64 = n - 1u64
+    let dst: u64 = sw.removed_dense.to_u64()
+    let src: u64 = sw.moved_from_dense.to_u64()
+    if sw.has_moved {
+        if dst >= last || src != last {
+            return
+        }
+    } else {
+        if dst != last || src != last {
+            return
+        }
+    }
+    let tail: T = try { col.pop()? } catch { std.NotFound { .. } => return }
+    if sw.has_moved {
+        col[dst] = tail
+    }
+}
+
+/// Applies `sw` to a lockstep `Vec<u8>` column.
+pub fn swap_pop_u8(mut col: Vec<u8>, sw: RemoveSwap) {
+    swap_pop<u8>(mut col, sw)
+}
+
+/// Applies `sw` to a lockstep `Vec<u16>` column.
+pub fn swap_pop_u16(mut col: Vec<u16>, sw: RemoveSwap) {
+    swap_pop<u16>(mut col, sw)
+}
+
+/// Applies `sw` to a lockstep `Vec<u32>` column.
+pub fn swap_pop_u32(mut col: Vec<u32>, sw: RemoveSwap) {
+    swap_pop<u32>(mut col, sw)
+}
+
+/// Applies `sw` to a lockstep `Vec<u64>` column.
+pub fn swap_pop_u64(mut col: Vec<u64>, sw: RemoveSwap) {
+    swap_pop<u64>(mut col, sw)
+}
+
+/// Applies `sw` to a lockstep `Vec<i32>` column.
+pub fn swap_pop_i32(mut col: Vec<i32>, sw: RemoveSwap) {
+    swap_pop<i32>(mut col, sw)
+}
+
+/// Applies `sw` to a lockstep `Vec<i64>` column.
+pub fn swap_pop_i64(mut col: Vec<i64>, sw: RemoveSwap) {
+    swap_pop<i64>(mut col, sw)
+}
+
+/// Applies `sw` to a lockstep `Vec<f32>` column.
+pub fn swap_pop_f32(mut col: Vec<f32>, sw: RemoveSwap) {
+    swap_pop<f32>(mut col, sw)
+}
+
+/// Applies `sw` to a lockstep `Vec<bool>` column.
+pub fn swap_pop_bool(mut col: Vec<bool>, sw: RemoveSwap) {
+    swap_pop<bool>(mut col, sw)
+}
+
+@overflow(wrap)
+priv fn next_gen(gen: u32) -> u32 {
+    let g: u32 = gen + 1u32
+    if g == 0u32 { 1u32 } else { g }
+}
+
+priv fn next_pow2(n: u64) -> u64 {
+    let cap: u64 = MIN_MAP_CAP
+    while cap < n && cap < MAX_MAP_CAP {
+        cap = cap << 1u64
+    }
+    cap
+}
+
+priv fn load_exceeds_70pct(used: u64, cap: u64) -> bool {
+    if cap == 0u64 {
+        return true
+    }
+    let limit: u64 = (cap / 10u64) * 7u64 + ((cap % 10u64) * 7u64) / 10u64
+    used > limit
+}
+
+priv fn table_cap_for(live: u64) -> u64 {
+    if live == 0u64 {
+        return MIN_MAP_CAP
+    }
+    let max_live: u64 = (MAX_MAP_CAP / 10u64) * 7u64
+    if live >= max_live {
+        return MAX_MAP_CAP
+    }
+    next_pow2((live * 10u64 + 6u64) / 7u64 + 1u64)
+}
+
+priv fn pop_copy<T: std.Copy>(mut v: Vec<T>, fallback: T) -> T {
+    try { v.pop()? } catch { std.NotFound { .. } => fallback }
+}
+
+priv fn chunk_hash(c: DimChunk) -> u64 {
+    graph.hash_chunk(c.dim, graph.pack_chunk(c.cx, c.cz))
+}
+
+priv fn zero_pos() -> DimPos {
+    DimPos { dim: 0i32, x: 0i32, y: 0i32, z: 0i32 }
+}
+
+priv fn zero_chunk() -> DimChunk {
+    DimChunk { dim: 0i32, cx: 0i32, cz: 0i32 }
+}
+
+/// Dimension-aware spatial SoA pool pairing a generational sparse-set with an open-addressed
+/// `DimPos -> sparse_slot` index and deduplicated dirty-chunk tracking.
+pub struct WorldPool {
+    /// Sparse table mapping `sparse_slot -> dense_idx` (`std.u32.MAX` when free).
+    pub sparse_dense: Vec<u32>
+    /// Sparse table holding the current generation per `sparse_slot` (always non-zero).
+    pub sparse_gen: Vec<u32>
+    /// Free list of recycled `sparse_slot` indices ready for reuse.
+    pub free_slots: Vec<u32>
+    /// Dense column mapping `dense_idx -> sparse_slot`.
+    pub dense_to_sparse: Vec<u32>
+    /// Dense column storing the `DimPos` of each live entry.
+    pub dense_pos: Vec<DimPos>
+    /// Dense column storing the caller-defined `kind` tag of each live entry.
+    pub dense_kind: Vec<u16>
+    /// Dense column storing the caller-defined `flags` bitmask of each live entry.
+    pub dense_flags: Vec<u16>
+    /// Dense column storing the multiblock controller handle (`WORLD_HANDLE_INVALID` if standalone).
+    pub dense_mb_root: Vec<WorldHandle>
+    /// Open-addressed `pos_map` occupancy flags (`0` empty, `1` occupied).
+    pub map_occ: Vec<u8>
+    /// Open-addressed `pos_map` keys (parallel to `map_occ`).
+    pub map_keys: Vec<DimPos>
+    /// Open-addressed `pos_map` values storing `sparse_slot` (parallel to `map_occ`).
+    pub map_vals: Vec<u32>
+    /// Number of occupied slots in `pos_map` (equals `dense_to_sparse.len()`).
+    pub map_count: u32
+    /// Deduplicated dirty-chunk set occupancy flags (`0` empty, `1` occupied).
+    pub dirty_occ: Vec<u8>
+    /// Deduplicated dirty-chunk set keys (parallel to `dirty_occ`).
+    pub dirty_keys: Vec<DimChunk>
+    /// Ordered queue of unique dirty chunks pending `drain_dirty`.
+    pub dirty_list: Vec<DimChunk>
+    /// Slot indices inside `dirty_occ` parallel to `dirty_list` for `O(k)` reset on drain.
+    pub dirty_slots: Vec<u64>
+}
+
+/// Creates an empty `WorldPool` pre-reserved for approximately `cap` entries.
+pub fn WorldPool.with_capacity(cap: u64) -> WorldPool {
+    let mcap: u64 = if cap == 0u64 { 0u64 } else { table_cap_for(cap) }
+    WorldPool {
+        sparse_dense: Vec.with_capacity<u32>(cap),
+        sparse_gen: Vec.with_capacity<u32>(cap),
+        free_slots: Vec.new<u32>(),
+        dense_to_sparse: Vec.with_capacity<u32>(cap),
+        dense_pos: Vec.with_capacity<DimPos>(cap),
+        dense_kind: Vec.with_capacity<u16>(cap),
+        dense_flags: Vec.with_capacity<u16>(cap),
+        dense_mb_root: Vec.with_capacity<WorldHandle>(cap),
+        map_occ: Vec.filled<u8>(mcap, 0u8),
+        map_keys: Vec.filled<DimPos>(mcap, zero_pos()),
+        map_vals: Vec.filled<u32>(mcap, 0u32),
+        map_count: 0u32,
+        dirty_occ: Vec.new<u8>(),
+        dirty_keys: Vec.new<DimChunk>(),
+        dirty_list: Vec.new<DimChunk>(),
+        dirty_slots: Vec.new<u64>(),
+    }
+}
+
+/// Creates an empty `WorldPool` with zero initial heap allocations.
+pub fn WorldPool.new() -> WorldPool {
+    WorldPool.with_capacity(0u64)
+}
+
+priv fn pos_map_rehash(mut pool: WorldPool, new_cap: u64) {
+    let cap: u64 = next_pow2(new_cap)
+    let mask: u64 = cap - 1u64
+    let new_occ: Vec<u8> = Vec.filled<u8>(cap, 0u8)
+    let new_keys: Vec<DimPos> = Vec.filled<DimPos>(cap, zero_pos())
+    let new_vals: Vec<u32> = Vec.filled<u32>(cap, 0u32)
+
+    let old_cap: u64 = pool.map_occ.len()
+    let i: u64 = 0u64
+    while i < old_cap {
+        if pool.map_occ[i] != 0u8 {
+            let k: DimPos = pool.map_keys[i]
+            let v: u32 = pool.map_vals[i]
+            let slot: u64 = DimPos.hash_u64(k) & mask
+            while new_occ[slot] != 0u8 {
+                slot = (slot + 1u64) & mask
+            }
+            new_occ[slot] = 1u8
+            new_keys[slot] = k
+            new_vals[slot] = v
+        }
+        i += 1u64
+    }
+    pool.map_occ = move new_occ
+    pool.map_keys = move new_keys
+    pool.map_vals = move new_vals
+}
+
+priv fn pos_map_find(pool: WorldPool, pos: DimPos) -> Option<u64> {
+    let cap: u64 = pool.map_occ.len()
+    if cap == 0u64 || pool.map_count == 0u32 {
+        return .None
+    }
+    let mask: u64 = cap - 1u64
+    let slot: u64 = DimPos.hash_u64(pos) & mask
+    while pool.map_occ[slot] != 0u8 {
+        if pool.map_keys[slot] == pos {
+            return .Some(slot)
+        }
+        slot = (slot + 1u64) & mask
+    }
+    .None
+}
+
+priv fn pos_map_remove_slot(mut pool: WorldPool, found_slot: u64) {
+    let cap: u64 = pool.map_occ.len()
+    let mask: u64 = cap - 1u64
+    // Tombstone-free backward-shift deletion keeps probe chains strictly intact.
+    let hole: u64 = found_slot
+    let cur: u64 = (hole + 1u64) & mask
+    while pool.map_occ[cur] != 0u8 {
+        let home: u64 = DimPos.hash_u64(pool.map_keys[cur]) & mask
+        let dist_cur: u64 = (cur + cap - home) & mask
+        let dist_hole: u64 = (hole + cap - home) & mask
+        if dist_hole < dist_cur {
+            pool.map_keys[hole] = pool.map_keys[cur]
+            pool.map_vals[hole] = pool.map_vals[cur]
+            pool.map_occ[hole] = 1u8
+            hole = cur
+        }
+        cur = (cur + 1u64) & mask
+    }
+    pool.map_occ[hole] = 0u8
+    pool.map_count -= 1u32
+}
+
+priv fn dirty_rehash(mut pool: WorldPool, new_cap: u64) {
+    let cap: u64 = next_pow2(new_cap)
+    let mask: u64 = cap - 1u64
+    let new_occ: Vec<u8> = Vec.filled<u8>(cap, 0u8)
+    let new_keys: Vec<DimChunk> = Vec.filled<DimChunk>(cap, zero_chunk())
+
+    let n: u64 = pool.dirty_list.len()
+    let i: u64 = 0u64
+    while i < n {
+        let ck: DimChunk = pool.dirty_list[i]
+        let slot: u64 = chunk_hash(ck) & mask
+        while new_occ[slot] != 0u8 {
+            slot = (slot + 1u64) & mask
+        }
+        new_occ[slot] = 1u8
+        new_keys[slot] = ck
+        pool.dirty_slots[i] = slot
+        i += 1u64
+    }
+    pool.dirty_occ = move new_occ
+    pool.dirty_keys = move new_keys
+}
+
+priv fn clear_dirty_set(mut pool: WorldPool) {
+    let n: u64 = pool.dirty_slots.len()
+    let i: u64 = 0u64
+    while i < n {
+        pool.dirty_occ[pool.dirty_slots[i]] = 0u8
+        i += 1u64
+    }
+    pool.dirty_list.clear()
+    pool.dirty_slots.clear()
+}
+
+/// Returns the number of live entries currently stored in `pool`.
+pub fn WorldPool.count(pool: WorldPool) -> u32 {
+    pool.dense_to_sparse.len().to_u32()
+}
+
+/// Resolves a live `WorldHandle` to its current dense SoA row index with zero allocations.
+///
+/// Returns `.None` if `handle` is invalid, out of range, or stale after removal or `clear`.
+pub fn WorldPool.dense_of(pool: WorldPool, handle: WorldHandle) -> Option<u32> {
+    if handle.slot == INVALID_SLOT || handle.gen == 0u32 {
+        return .None
+    }
+    let su: u64 = handle.slot.to_u64()
+    if su >= pool.sparse_dense.len() {
+        return .None
+    }
+    if pool.sparse_gen[su] != handle.gen {
+        return .None
+    }
+    let d: u32 = pool.sparse_dense[su]
+    if d == INVALID_DENSE {
+        return .None
+    }
+    .Some(d)
+}
+
+/// Returns the live `WorldHandle` currently occupying dense row `dense`, or `.None` if out of range.
+pub fn WorldPool.handle_of_dense(pool: WorldPool, dense: u32) -> Option<WorldHandle> {
+    let du: u64 = dense.to_u64()
+    if du >= pool.dense_to_sparse.len() {
+        return .None
+    }
+    let slot: u32 = pool.dense_to_sparse[du]
+    .Some(WorldHandle { slot: slot, gen: pool.sparse_gen[slot.to_u64()] })
+}
+
+/// Returns `true` when `handle` refers to a currently live entry in `pool` with zero allocations.
+pub fn WorldPool.is_alive(pool: WorldPool, handle: WorldHandle) -> bool {
+    WorldPool.dense_of(pool, handle).is_some()
+}
+
+/// Looks up the live `WorldHandle` occupying `pos` with zero allocations, or `.None` if empty.
+pub fn WorldPool.get_at(pool: WorldPool, pos: DimPos) -> Option<WorldHandle> {
+    let .Some(mslot) = pos_map_find(pool, pos) else {
+        return .None
+    }
+    let slot: u32 = pool.map_vals[mslot]
+    .Some(WorldHandle { slot: slot, gen: pool.sparse_gen[slot.to_u64()] })
+}
+
+/// Returns the `DimPos` of `handle`, or `.None` if `handle` is not alive.
+pub fn WorldPool.pos_of(pool: WorldPool, handle: WorldHandle) -> Option<DimPos> {
+    let .Some(d) = WorldPool.dense_of(pool, handle) else {
+        return .None
+    }
+    .Some(pool.dense_pos[d.to_u64()])
+}
+
+/// Returns the `kind` tag of `handle`, or `.None` if `handle` is not alive.
+pub fn WorldPool.kind_of(pool: WorldPool, handle: WorldHandle) -> Option<u16> {
+    let .Some(d) = WorldPool.dense_of(pool, handle) else {
+        return .None
+    }
+    .Some(pool.dense_kind[d.to_u64()])
+}
+
+/// Returns the `flags` bitmask of `handle`, or `.None` if `handle` is not alive.
+pub fn WorldPool.flags_of(pool: WorldPool, handle: WorldHandle) -> Option<u16> {
+    let .Some(d) = WorldPool.dense_of(pool, handle) else {
+        return .None
+    }
+    .Some(pool.dense_flags[d.to_u64()])
+}
+
+/// Updates `kind` and `flags` for `handle`. Returns `false` if `handle` is not alive.
+pub fn WorldPool.set_kind_flags(
+    mut pool: WorldPool,
+    handle: WorldHandle,
+    kind: u16,
+    flags: u16,
+) -> bool {
+    let .Some(d) = WorldPool.dense_of(pool, handle) else {
+        return false
+    }
+    let du: u64 = d.to_u64()
+    pool.dense_kind[du] = kind
+    pool.dense_flags[du] = flags
+    true
+}
+
+/// Inserts a new entry at `pos` with `kind` and `flags`, returning `.Some((handle, dense_idx))`.
+///
+/// Returns `.None` if `pos` is already occupied or the pool has reached `MAX_LIVE_ENTRIES`.
+pub fn WorldPool.insert(
+    mut pool: WorldPool,
+    pos: DimPos,
+    kind: u16,
+    flags: u16,
+) -> Option<(WorldHandle, u32)> {
+    if pool.dense_to_sparse.len() >= MAX_LIVE_ENTRIES {
+        return .None
+    }
+    if pos_map_find(pool, pos).is_some() {
+        return .None
+    }
+    let cur_cap: u64 = pool.map_occ.len()
+    if load_exceeds_70pct(pool.map_count.to_u64() + 1u64, cur_cap) {
+        let grow_to: u64 = if cur_cap == 0u64 { MIN_MAP_CAP } else { cur_cap << 1u64 }
+        pos_map_rehash(mut pool, grow_to)
+    }
+    let slot: u32 = if pool.free_slots.len() > 0u64 {
+        pop_copy<u32>(mut pool.free_slots, 0u32)
+    } else {
+        if pool.sparse_dense.len() >= MAX_LIVE_ENTRIES {
+            return .None
+        }
+        let fresh: u32 = pool.sparse_dense.len().to_u32()
+        pool.sparse_dense.push(INVALID_DENSE)
+        pool.sparse_gen.push(1u32)
+        fresh
+    }
+    let su: u64 = slot.to_u64()
+    let dense_idx: u32 = pool.dense_to_sparse.len().to_u32()
+    let gen: u32 = pool.sparse_gen[su]
+    pool.sparse_dense[su] = dense_idx
+    pool.dense_to_sparse.push(slot)
+    pool.dense_pos.push(pos)
+    pool.dense_kind.push(kind)
+    pool.dense_flags.push(flags)
+    pool.dense_mb_root.push(WORLD_HANDLE_INVALID)
+
+    let cap: u64 = pool.map_occ.len()
+    let mask: u64 = cap - 1u64
+    let mslot: u64 = DimPos.hash_u64(pos) & mask
+    while pool.map_occ[mslot] != 0u8 {
+        mslot = (mslot + 1u64) & mask
+    }
+    pool.map_occ[mslot] = 1u8
+    pool.map_keys[mslot] = pos
+    pool.map_vals[mslot] = slot
+    pool.map_count += 1u32
+
+    .Some((WorldHandle { slot: slot, gen: gen }, dense_idx))
+}
+
+/// Removes `handle` by swap-removing its dense row and bumping its sparse slot generation.
+///
+/// Surviving `WorldHandle` values remain valid and immediately map to their updated dense
+/// indices. Returns `.None` if `handle` is not alive.
+pub fn WorldPool.remove(mut pool: WorldPool, handle: WorldHandle) -> Option<RemoveSwap> {
+    let .Some(dense_idx) = WorldPool.dense_of(pool, handle) else {
+        return .None
+    }
+    let dense_u: u64 = dense_idx.to_u64()
+    let su: u64 = handle.slot.to_u64()
+    let pos: DimPos = pool.dense_pos[dense_u]
+    let removed_kind: u16 = pool.dense_kind[dense_u]
+
+    if pos_map_find(pool, pos) is .Some(mslot) {
+        pos_map_remove_slot(mut pool, mslot)
+    }
+
+    let last_u: u64 = pool.dense_to_sparse.len() - 1u64
+    let last_idx: u32 = last_u.to_u32()
+    let has_moved: bool = dense_u != last_u
+    if has_moved {
+        let moved_sparse: u32 = pool.dense_to_sparse[last_u]
+        pool.dense_to_sparse[dense_u] = moved_sparse
+        pool.dense_pos[dense_u] = pool.dense_pos[last_u]
+        pool.dense_kind[dense_u] = pool.dense_kind[last_u]
+        pool.dense_flags[dense_u] = pool.dense_flags[last_u]
+        pool.dense_mb_root[dense_u] = pool.dense_mb_root[last_u]
+        pool.sparse_dense[moved_sparse.to_u64()] = dense_idx
+    }
+    let _: u32 = pop_copy<u32>(mut pool.dense_to_sparse, 0u32)
+    let _: DimPos = pop_copy<DimPos>(mut pool.dense_pos, zero_pos())
+    let _: u16 = pop_copy<u16>(mut pool.dense_kind, 0u16)
+    let _: u16 = pop_copy<u16>(mut pool.dense_flags, 0u16)
+    let _: WorldHandle = pop_copy<WorldHandle>(mut pool.dense_mb_root, WORLD_HANDLE_INVALID)
+
+    pool.sparse_dense[su] = INVALID_DENSE
+    pool.sparse_gen[su] = next_gen(pool.sparse_gen[su])
+    pool.free_slots.push(handle.slot)
+
+    .Some(RemoveSwap {
+        removed_dense: dense_idx,
+        moved_from_dense: last_idx,
+        has_moved: has_moved,
+        removed_kind: removed_kind,
+    })
+}
+
+/// Removes the entry occupying `pos`, returning `.None` if `pos` is empty.
+pub fn WorldPool.remove_at(mut pool: WorldPool, pos: DimPos) -> Option<RemoveSwap> {
+    let .Some(handle) = WorldPool.get_at(pool, pos) else {
+        return .None
+    }
+    WorldPool.remove(mut pool, handle)
+}
+
+/// Looks up all 6 cardinal neighbors of `pos` in canonical order (`FACE_DOWN..FACE_EAST`)
+/// with zero heap allocations. Faces that would overflow `i32` yield `.None`.
+pub fn WorldPool.neighbors_6(pool: WorldPool, pos: DimPos) -> [Option<WorldHandle>; 6] {
+    let out: [Option<WorldHandle>; 6] = [.None, .None, .None, .None, .None, .None]
+    let f: u8 = 0u8
+    while f < FACE_COUNT {
+        if DimPos.offset(pos, f) is .Some(nb_pos) {
+            out[f.to_u64()] = WorldPool.get_at(pool, nb_pos)
+        }
+        f += 1u8
+    }
+    out
+}
+
+/// Returns the live multiblock root handle assigned to `handle`, or `WORLD_HANDLE_INVALID`
+/// if `handle` is dead, unassigned, or its stored root has since been removed.
+pub fn WorldPool.multiblock_root(pool: WorldPool, handle: WorldHandle) -> WorldHandle {
+    let .Some(d) = WorldPool.dense_of(pool, handle) else {
+        return WORLD_HANDLE_INVALID
+    }
+    let root: WorldHandle = pool.dense_mb_root[d.to_u64()]
+    if WorldPool.is_alive(pool, root) {
+        root
+    } else {
+        WORLD_HANDLE_INVALID
+    }
+}
+
+/// Sets the multiblock root handle for `handle` (pass `WORLD_HANDLE_INVALID` to clear).
+///
+/// Returns `false` if `handle` is dead or if `root` is a valid-shaped handle that is not alive.
+pub fn WorldPool.set_multiblock_root(
+    mut pool: WorldPool,
+    handle: WorldHandle,
+    root: WorldHandle,
+) -> bool {
+    let .Some(d) = WorldPool.dense_of(pool, handle) else {
+        return false
+    }
+    if WorldHandle.is_valid(root) && !WorldPool.is_alive(pool, root) {
+        return false
+    }
+    pool.dense_mb_root[d.to_u64()] = root
+    true
+}
+
+/// Queues `chunk` for the next `drain_dirty` call if it is not already queued.
+pub fn WorldPool.mark_dirty_chunk(mut pool: WorldPool, chunk: DimChunk) {
+    let cur_cap: u64 = pool.dirty_occ.len()
+    if cur_cap > 0u64 && pool.dirty_list.len() > 0u64 {
+        let mask: u64 = cur_cap - 1u64
+        let probe: u64 = chunk_hash(chunk) & mask
+        while pool.dirty_occ[probe] != 0u8 {
+            if pool.dirty_keys[probe] == chunk {
+                return
+            }
+            probe = (probe + 1u64) & mask
+        }
+    }
+    if load_exceeds_70pct(pool.dirty_list.len() + 1u64, cur_cap) {
+        let grow_to: u64 = if cur_cap == 0u64 { MIN_MAP_CAP } else { cur_cap << 1u64 }
+        dirty_rehash(mut pool, grow_to)
+    }
+    let cap: u64 = pool.dirty_occ.len()
+    let mask: u64 = cap - 1u64
+    let slot: u64 = chunk_hash(chunk) & mask
+    while pool.dirty_occ[slot] != 0u8 {
+        slot = (slot + 1u64) & mask
+    }
+    pool.dirty_occ[slot] = 1u8
+    pool.dirty_keys[slot] = chunk
+    pool.dirty_list.push(chunk)
+    pool.dirty_slots.push(slot)
+}
+
+/// Marks the chunk containing `handle` dirty (deduplicated). Returns `false` if `handle` is dead.
+pub fn WorldPool.mark_dirty(mut pool: WorldPool, handle: WorldHandle) -> bool {
+    let .Some(pos) = WorldPool.pos_of(pool, handle) else {
+        return false
+    }
+    WorldPool.mark_dirty_chunk(mut pool, DimPos.chunk(pos))
+    true
+}
+
+/// Appends all queued unique dirty chunks into `out`, clears the dirty queue while preserving
+/// buffer capacity, and returns the number of chunks appended.
+pub fn WorldPool.drain_dirty(mut pool: WorldPool, mut out: Vec<DimChunk>) -> u32 {
+    let n: u64 = pool.dirty_list.len()
+    let i: u64 = 0u64
+    while i < n {
+        out.push(pool.dirty_list[i])
+        i += 1u64
+    }
+    clear_dirty_set(mut pool)
+    n.to_u32()
+}
+
+/// Removes all live entries and pending dirty chunks while retaining buffer capacity.
+///
+/// Generations of all previously live sparse slots are bumped so every handle issued before
+/// `clear` remains stale across subsequent inserts.
+pub fn WorldPool.clear(mut pool: WorldPool) {
+    let n: u64 = pool.dense_to_sparse.len()
+    let i: u64 = 0u64
+    while i < n {
+        let s: u32 = pool.dense_to_sparse[i]
+        let su: u64 = s.to_u64()
+        pool.sparse_dense[su] = INVALID_DENSE
+        pool.sparse_gen[su] = next_gen(pool.sparse_gen[su])
+        pool.free_slots.push(s)
+        i += 1u64
+    }
+    pool.dense_to_sparse.clear()
+    pool.dense_pos.clear()
+    pool.dense_kind.clear()
+    pool.dense_flags.clear()
+    pool.dense_mb_root.clear()
+
+    let mcap: u64 = pool.map_occ.len()
+    let m: u64 = 0u64
+    while m < mcap {
+        pool.map_occ[m] = 0u8
+        m += 1u64
+    }
+    pool.map_count = 0u32
+    clear_dirty_set(mut pool)
+}

@@ -34,6 +34,29 @@ pub const BLOCK_SHAPE_MAGIC: u32 = 0x4D534850u32
 /// Fixed header size in bytes of the optional trailing `MSHP` block shape table (`16` bytes).
 pub const BLOCK_SHAPE_HEADER_BYTES: u64 = 16u64
 
+/// Header flag bit indicating an optional trailing `MSH2` multi-box block shape table is present.
+///
+/// When set, the reserved `u32` at byte offset `0x5C` (`TBL_ITEM` directory entry `+12`)
+/// holds the 8-byte-aligned byte offset of the embedded `MSH2` v1 table within `total_bytes`.
+/// When clear, no `MSH2` table is emitted alongside legacy `MSHP`.
+pub const CONTENT_FLAG_BLOCK_SHAPES_V2: u32 = 1u32 << 2u32
+
+/// Header flag bit indicating an optional trailing `MBSP` block-to-state-property linkage table is present.
+///
+/// When set, the reserved `u32` at byte offset `0x13C` (`TBL_STATE_PROP` directory entry `+12`)
+/// holds the 8-byte-aligned byte offset of the `MBSP` CSR table within `total_bytes`.
+/// When clear, no explicit `BlockDef` to `TBL_STATE_PROP` linkage rows are emitted.
+pub const CONTENT_FLAG_BLOCK_STATE_PROPS: u32 = 1u32 << 3u32
+
+/// Little-endian 4-byte magic word (`"MBSP"`, `0x5053424D`) starting the optional block state-property linkage table.
+pub const BLOCK_STATE_PROP_MAGIC: u32 = 0x5053424Du32
+
+/// Fixed header size in bytes of the optional trailing `MBSP` linkage table (`16` bytes).
+pub const BLOCK_STATE_PROP_HEADER_BYTES: u64 = 16u64
+
+/// Fixed byte stride of one sparse `MBSP` block-linkage record (`8` bytes: `block_idx`, `prop_start`, `prop_count`, `reserved`).
+pub const STRIDE_BLOCK_STATE_PROP: u32 = 8u32
+
 /// Total number of fixed-stride definition tables in an `MCNT` v1 blob.
 pub const TABLE_COUNT: u64 = 16u64
 
@@ -116,7 +139,7 @@ pub enum ContentError {
     BadTableCount
     /// A table directory entry reported a stride different from the canonical record stride.
     BadStride
-    /// A table directory entry or `MSHP` table was out of bounds, overlapping, unaligned, or had invalid indices.
+    /// A table directory entry or trailing extension table (`MSHP`, `MSH2`, `MBSP`) was out of bounds, overlapping, unaligned, or invalid.
     TableOutOfBounds
     /// The string pool or a record string span exceeded the valid bounds.
     PoolOutOfBounds
@@ -244,19 +267,72 @@ pub fn attach_clot_section(
     .Ok(finalize_clot(move out, base_clot, dir, new_count))
 }
 
+priv const CLOT_MRCP_MAGIC: u32 = 0x5043524Du32
+priv const CLOT_MMDL_MAGIC: u32 = 0x4C444D4Du32
+priv const CLOT_MLOC_MAGIC: u32 = 0x434F4C4Du32
+priv const CLOT_MRCP_MIN_BYTES: u64 = 12u64
+priv const CLOT_MMDL_HEADER_BYTES: u64 = 16u64
+priv const CLOT_MMDL_ENTRY_BYTES: u64 = 24u64
+priv const CLOT_MLOC_HEADER_BYTES: u64 = 16u64
+priv const CLOT_MLOC_ENTRY_BYTES: u64 = 24u64
+
+priv fn infer_clot_section_elem_count(slot: u64, payload: [u8]) -> u32 {
+    let len: u64 = payload.len()
+    if len == 0u64 {
+        return 0u32
+    }
+    if slot == SECT_CONTENT_DEFS {
+        return mcnt_total_record_count(payload)
+    }
+    if slot == SECT_RECIPE_GRAPH {
+        if len >= CLOT_MRCP_MIN_BYTES && wire.get_u32_le(payload, 0u64) == CLOT_MRCP_MAGIC {
+            return wire.get_u32_le(payload, 8u64)
+        }
+        return 0u32
+    }
+    if slot == SECT_MODELS_PACK {
+        if len >= CLOT_MMDL_HEADER_BYTES
+            && wire.get_u32_le(payload, 0u64) == CLOT_MMDL_MAGIC
+            && wire.get_u32_le(payload, 4u64) == 1u32
+        {
+            let cnt: u32 = wire.get_u32_le(payload, 8u64)
+            if cnt.to_u64() <= (len - CLOT_MMDL_HEADER_BYTES) / CLOT_MMDL_ENTRY_BYTES {
+                return cnt
+            }
+        }
+        return 0u32
+    }
+    if slot == SECT_LOCALIZATION {
+        if len >= CLOT_MLOC_HEADER_BYTES
+            && wire.get_u32_le(payload, 0u64) == CLOT_MLOC_MAGIC
+            && wire.get_u32_le(payload, 4u64) == 1u32
+        {
+            let cnt: u32 = wire.get_u32_le(payload, 8u64)
+            if cnt.to_u64() <= (len - CLOT_MLOC_HEADER_BYTES) / CLOT_MLOC_ENTRY_BYTES {
+                return cnt
+            }
+        }
+        return 0u32
+    }
+    0u32
+}
+
 /// Returns a new validated `.clot` image derived from `base_clot` with slots `10..=13`
-/// populated for any non-empty payload slice among `content_defs`, `recipe_graph`,
-/// `models_pack`, and `localization`.
+/// populated for any non-empty payload slice using caller-supplied `DirSlot.elem_count` values.
 ///
-/// Empty slices keep whatever data already existed in that slot of `base_clot` (zeroed
-/// for a fresh image built by `pack.ClotBuilder`). The resulting `section_count` is at
-/// least `14`, and the BLAKE3-256 digest is recomputed.
-pub fn attach_clot_sections(
+/// Empty payload slices keep whatever data and `elem_count` already existed in that slot of
+/// `base_clot` (zeroed for a fresh image built by `pack.ClotBuilder`). The resulting
+/// `section_count` is at least `14`, and the BLAKE3-256 digest is recomputed.
+pub fn attach_clot_sections_with_counts(
     base_clot: [u8],
     content_defs: [u8],
+    content_count: u32,
     recipe_graph: [u8],
+    recipe_count: u32,
     models_pack: [u8],
-    localization: [u8]
+    models_count: u32,
+    localization: [u8],
+    localization_count: u32
 ) -> Result<Vec<u8>, pack.ClotError> {
     match pack.verify_digest(base_clot) {
         .Err { error } => return .Err(error),
@@ -276,13 +352,13 @@ pub fn attach_clot_sections(
     let s: u64 = 0u64
     while s < new_count.to_u64() {
         if s == SECT_CONTENT_DEFS && content_defs.len() > 0u64 {
-            write_clot_slot(mut out, mut dir, s, content_defs.len().to_u32(), content_defs)
+            write_clot_slot(mut out, mut dir, s, content_count, content_defs)
         } else if s == SECT_RECIPE_GRAPH && recipe_graph.len() > 0u64 {
-            write_clot_slot(mut out, mut dir, s, recipe_graph.len().to_u32(), recipe_graph)
+            write_clot_slot(mut out, mut dir, s, recipe_count, recipe_graph)
         } else if s == SECT_MODELS_PACK && models_pack.len() > 0u64 {
-            write_clot_slot(mut out, mut dir, s, models_pack.len().to_u32(), models_pack)
+            write_clot_slot(mut out, mut dir, s, models_count, models_pack)
         } else if s == SECT_LOCALIZATION && localization.len() > 0u64 {
-            write_clot_slot(mut out, mut dir, s, localization.len().to_u32(), localization)
+            write_clot_slot(mut out, mut dir, s, localization_count, localization)
         } else {
             let sec: [u8] = pack.section_slice(base_clot, s)
             let cnt: u32 = pack.section_elem_count(base_clot, s)
@@ -291,6 +367,37 @@ pub fn attach_clot_sections(
         s += 1u64
     }
     .Ok(finalize_clot(move out, base_clot, dir, new_count))
+}
+
+/// Returns a new validated `.clot` image derived from `base_clot` with slots `10..=13`
+/// populated for any non-empty payload slice among `content_defs`, `recipe_graph`,
+/// `models_pack`, and `localization`.
+///
+/// Each populated slot records its actual parsed element count in `DirSlot.elem_count`
+/// (total records across all 16 `MCNT` tables, `MRCP` count, `MMDL` v1 entry count, or
+/// `MLOC` v1 entry count), or `0` for unrecognized or malformed headers. Use
+/// `attach_clot_sections_with_counts` to supply explicit counts for custom payloads.
+/// Empty slices keep whatever data already existed in that slot of `base_clot` (zeroed
+/// for a fresh image built by `pack.ClotBuilder`). The resulting `section_count` is at
+/// least `14`, and the BLAKE3-256 digest is recomputed.
+pub fn attach_clot_sections(
+    base_clot: [u8],
+    content_defs: [u8],
+    recipe_graph: [u8],
+    models_pack: [u8],
+    localization: [u8]
+) -> Result<Vec<u8>, pack.ClotError> {
+    attach_clot_sections_with_counts(
+        base_clot,
+        content_defs,
+        infer_clot_section_elem_count(SECT_CONTENT_DEFS, content_defs),
+        recipe_graph,
+        infer_clot_section_elem_count(SECT_RECIPE_GRAPH, recipe_graph),
+        models_pack,
+        infer_clot_section_elem_count(SECT_MODELS_PACK, models_pack),
+        localization,
+        infer_clot_section_elem_count(SECT_LOCALIZATION, localization)
+    )
 }
 
 /// Returns a zero-copy byte slice of `.clot` section 10 (`SECT_CONTENT_DEFS`), or empty on miss.

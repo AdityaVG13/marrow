@@ -1,0 +1,2392 @@
+namespace datapack
+
+// `MRCP` v2 (`MRC2`) recipe compiler, `1.21.1 -> 26.1.2` ingredient normalizer,
+// `neoforge:conditions` evaluator, and zero-allocation reverse-CSR lookup reader
+// (`.clot` section 11). Supports zero hardcoded mod identifiers: `mod_loaded`
+// conditions evaluate strictly against the caller-supplied `loaded_mods: [u64]` slice.
+
+/// Little-endian magic word `"MRC2"` (`0x3243524D`) for `MRCP` v2 recipe graphs.
+pub const MRCP2_MAGIC: u32 = 0x3243524Du32
+
+/// Binary format version emitted by `RecipeCompiler.finish`.
+pub const MRCP2_VERSION: u32 = 2u32
+
+/// Fixed header byte size of an `MRCP` v2 buffer (`64` bytes).
+pub const MRCP2_HEADER_BYTES: u64 = 64u64
+
+/// Fixed byte stride of one `RecipeRecord` (`56` bytes).
+pub const MRCP2_RECIPE_BYTES: u64 = 56u64
+
+/// Fixed byte stride of one `RecipeIngredientSlot` (`8` bytes).
+pub const MRCP2_SLOT_BYTES: u64 = 8u64
+
+/// Fixed byte stride of one `IngredientAtom` (`16` bytes).
+pub const MRCP2_ATOM_BYTES: u64 = 16u64
+
+/// Fixed byte stride of one `RecipeOutput` (`16` bytes).
+pub const MRCP2_OUTPUT_BYTES: u64 = 16u64
+
+/// Fixed byte stride of one `ShapedPattern` (`40` bytes).
+pub const MRCP2_SHAPED_BYTES: u64 = 40u64
+
+/// Sentinel slot value marking an empty cell inside `ShapedPattern.slots`.
+pub const SHAPED_EMPTY_SLOT: u32 = 0xFFFFFFFFu32
+
+/// Sentinel `RecipeRecord.shaped_idx` when a recipe is not `CraftingShaped`.
+pub const NO_SHAPED_PATTERN: u32 = 0xFFFFFFFFu32
+
+/// Fixed-point probability representing `100%` guaranteed output (`65535`).
+pub const CHANCE_FULL_Q16: u16 = 65535u16
+
+/// Header flag indicating input reverse CSR was expanded using an `MTAG` table.
+pub const MRCP2_FLAG_TAG_EXPANDED: u32 = 1u32 << 0u32
+
+/// Header flag indicating at least one recipe carries a preserved compact JSON payload.
+pub const MRCP2_FLAG_HAS_PAYLOADS: u32 = 1u32 << 1u32
+
+/// `RecipeRecord.flags` bit set when `payload_len > 0`.
+pub const REC_FLAG_HAS_PAYLOAD: u8 = 1u8 << 0u8
+
+/// `RecipeRecord.flags` bit set when `show_notification` is enabled (default `true`).
+pub const REC_FLAG_SHOW_NOTIFICATION: u8 = 1u8 << 1u8
+
+/// `RecipeRecord.flags` bit set when the recipe contains a non-vanilla custom ingredient.
+pub const REC_FLAG_HAS_CUSTOM_ING: u8 = 1u8 << 2u8
+
+/// `IngredientAtom.flags` bit set when the ingredient is non-consumed (catalyst).
+pub const ATOM_FLAG_CATALYST: u8 = 1u8 << 0u8
+
+/// `IngredientAtom.flags` bit set when the JSON ingredient carried extra components or NBT.
+pub const ATOM_FLAG_HAS_EXTRA: u8 = 1u8 << 1u8
+
+/// `RecipeIngredientSlot.flags` bit set when the slot is optional (for example smithing template).
+pub const SLOT_FLAG_OPTIONAL: u8 = 1u8 << 0u8
+
+priv const RC_ATOM_ITEM: u8 = 0u8
+priv const RC_ATOM_TAG: u8 = 1u8
+priv const RC_ATOM_FLUID: u8 = 2u8
+priv const RC_ATOM_CUSTOM: u8 = 3u8
+priv const RC_MAX_ING_DEPTH: u64 = 16u64
+priv const RC_MAX_COND_DEPTH: u64 = 64u64
+
+/// Discriminator for canonical `MRCP` v2 recipe kinds.
+@derive(Copy, Eq)
+pub enum RecipeKind {
+    /// `minecraft:crafting_shaped` (`0`).
+    CraftingShaped,
+    /// `minecraft:crafting_shapeless` (`1`).
+    CraftingShapeless,
+    /// `minecraft:smelting` (`2`).
+    Smelting,
+    /// `minecraft:blasting` (`3`).
+    Blasting,
+    /// `minecraft:smoking` (`4`).
+    Smoking,
+    /// `minecraft:campfire_cooking` (`5`).
+    CampfireCooking,
+    /// `minecraft:stonecutting` (`6`).
+    Stonecutting,
+    /// `minecraft:smithing_transform` (`7`).
+    SmithingTransform,
+    /// `minecraft:smithing_trim` (`8`).
+    SmithingTrim,
+    /// Any other serializer type, preserving `type_hash` and compact JSON payload (`9`).
+    Custom,
+}
+
+/// Converts a `RecipeKind` to its wire code (`0..=9`).
+pub fn recipe_kind_code(k: RecipeKind) -> u8 {
+    match k {
+        .CraftingShaped => 0u8,
+        .CraftingShapeless => 1u8,
+        .Smelting => 2u8,
+        .Blasting => 3u8,
+        .Smoking => 4u8,
+        .CampfireCooking => 5u8,
+        .Stonecutting => 6u8,
+        .SmithingTransform => 7u8,
+        .SmithingTrim => 8u8,
+        .Custom => 9u8,
+    }
+}
+
+/// Converts a wire code (`0..=9`) into a `RecipeKind`.
+pub fn recipe_kind_from_code(code: u8) -> Option<RecipeKind> {
+    match code {
+        0u8 => .Some(.CraftingShaped),
+        1u8 => .Some(.CraftingShapeless),
+        2u8 => .Some(.Smelting),
+        3u8 => .Some(.Blasting),
+        4u8 => .Some(.Smoking),
+        5u8 => .Some(.CampfireCooking),
+        6u8 => .Some(.Stonecutting),
+        7u8 => .Some(.SmithingTransform),
+        8u8 => .Some(.SmithingTrim),
+        9u8 => .Some(.Custom),
+        _ => .None,
+    }
+}
+
+/// Routing verdict for classifying whether a recipe JSON is vanilla-safe for `26.1.2`.
+@derive(Copy, Eq)
+pub enum RecipeRoute {
+    /// Compatible with vanilla `RecipeManager` after ingredient normalization.
+    VanillaOk,
+    /// Valid JSON routed to Marrow's native recipe engine (`data/<ns>/marrow_recipe/`).
+    MoveToMarrowRecipe,
+    /// Invalid UTF-8, malformed RFC 8259 JSON, excessive nesting, non-object root, or missing `type`.
+    Malformed,
+}
+
+/// Kind of canonical `IngredientAtom`.
+@derive(Copy, Eq)
+pub enum IngredientAtomKind {
+    /// Exact item identifier (`0`).
+    Item,
+    /// Tag identifier without leading `#` (`1`).
+    Tag,
+    /// Fluid identifier (`2`).
+    Fluid,
+    /// Custom ingredient object hashed from its compact JSON payload (`3`).
+    Custom,
+}
+
+/// Converts an `IngredientAtomKind` to its wire code (`0..=3`).
+pub fn atom_kind_code(k: IngredientAtomKind) -> u8 {
+    match k {
+        .Item => RC_ATOM_ITEM,
+        .Tag => RC_ATOM_TAG,
+        .Fluid => RC_ATOM_FLUID,
+        .Custom => RC_ATOM_CUSTOM,
+    }
+}
+
+/// Converts a wire code (`0..=3`) into an `IngredientAtomKind`.
+pub fn atom_kind_from_code(code: u8) -> Option<IngredientAtomKind> {
+    match code {
+        0u8 => .Some(.Item),
+        1u8 => .Some(.Tag),
+        2u8 => .Some(.Fluid),
+        3u8 => .Some(.Custom),
+        _ => .None,
+    }
+}
+
+/// One canonicalized ingredient alternative inside an `MRCP` v2 recipe slot (`16` bytes).
+@derive(Copy, Eq)
+pub struct IngredientAtom {
+    /// Canonical `xxh64(id, 0)` identifier hash (or `xxh64(compact_json, 0)` for `Custom`).
+    pub id_hash: u64,
+    /// Wire code of `IngredientAtomKind` (`0..=3`).
+    pub kind: u8,
+    /// Bitmask of `ATOM_FLAG_*`.
+    pub flags: u8,
+    /// Reserved padding (zero).
+    pub pad: u16,
+    /// Required stack count or fluid amount (`1` when omitted).
+    pub count: u32,
+}
+
+/// One logical input slot referencing a contiguous range of alternative `IngredientAtom`s (`8` bytes).
+@derive(Copy, Eq)
+pub struct RecipeIngredientSlot {
+    /// Start index into the global `MRCP` v2 `atoms` array.
+    pub atom_off: u32,
+    /// Number of alternative `IngredientAtom`s accepted by this slot.
+    pub atom_len: u16,
+    /// Recipe-local slot index (`0..in_len`).
+    pub slot_index: u8,
+    /// Bitmask of `SLOT_FLAG_*`.
+    pub flags: u8,
+}
+
+/// One recipe output entry (`16` bytes).
+@derive(Copy, Eq)
+pub struct RecipeOutput {
+    /// Canonical `xxh64(id, 0)` identifier hash of the produced item or fluid.
+    pub id_hash: u64,
+    /// Output stack count or fluid amount (`1` when omitted).
+    pub count: u32,
+    /// Output probability in `0..=65535` (`CHANCE_FULL_Q16` = 100%).
+    pub chance_q16: u16,
+    /// Wire code of `IngredientAtomKind` (`0=Item, 1=Tag, 2=Fluid, 3=Custom`).
+    pub kind: u8,
+    /// Reserved flags (zero).
+    pub flags: u8,
+}
+
+/// Trimmed crafting grid bounding box (`1..=3` by `1..=3`) for a `CraftingShaped` recipe.
+///
+/// Cells are stored in compact row-major order at `row * grid_w + col`. Each occupied cell
+/// holds the recipe-local ingredient slot index (`0..in_len`), and empty or unused cells
+/// hold `SHAPED_EMPTY_SLOT` (`0xFFFFFFFF`).
+@derive(Copy, Eq)
+pub struct ShapedPattern {
+    /// Trimmed bounding-box width in cells (`1..=3`).
+    pub grid_w: u8,
+    /// Trimmed bounding-box height in cells (`1..=3`).
+    pub grid_h: u8,
+    /// Compact row-major slot indices (`row * grid_w + col`, trailing cells `SHAPED_EMPTY_SLOT`).
+    pub slots: [u32; 9],
+}
+
+/// Returns the recipe-local slot index at `(row, col)` inside `p`, or `SHAPED_EMPTY_SLOT`
+/// when empty or out of bounds.
+pub fn ShapedPattern.slot_at(p: ShapedPattern, row: u8, col: u8) -> u32 {
+    if row >= p.grid_h || col >= p.grid_w {
+        return SHAPED_EMPTY_SLOT
+    }
+    let idx: u64 = row.to_u64() * p.grid_w.to_u64() + col.to_u64()
+    if idx >= 9u64 { SHAPED_EMPTY_SLOT } else { p.slots[idx] }
+}
+
+/// Fixed 56-byte recipe metadata record inside an `MRCP` v2 binary buffer.
+@derive(Copy, Eq)
+pub struct RecipeRecord {
+    /// `xxh64("ns:path", 0)` recipe identifier hash (table is sorted strictly ascending by this).
+    pub recipe_id_hash: u64,
+    /// `xxh64("ns:serializer", 0)` hash of the JSON `type` field.
+    pub type_hash: u64,
+    /// Start index into the global `slots` array.
+    pub in_off: u32,
+    /// Start index into the global `outputs` array.
+    pub out_off: u32,
+    /// Index into the global `shaped` array, or `NO_SHAPED_PATTERN` if not shaped.
+    pub shaped_idx: u32,
+    /// Processing duration in ticks (`0` for instant crafting).
+    pub duration_ticks: u32,
+    /// Machine energy cost when reported (`0` if omitted).
+    pub energy_cost: u32,
+    /// IEEE-754 `f32` bit pattern of recipe `experience`.
+    pub exp_bits: u32,
+    /// Byte offset inside the `payload_arena` (`0` when `payload_len == 0`).
+    pub payload_off: u32,
+    /// Byte length of the preserved compact JSON payload (`0` for plain vanilla recipes).
+    pub payload_len: u32,
+    /// Wire code of `RecipeKind` (`0..=9`).
+    pub kind: u8,
+    /// Number of input slots (`0..=255`).
+    pub in_len: u8,
+    /// Number of output records (`0..=255`).
+    pub out_len: u8,
+    /// Bitmask of `REC_FLAG_*`.
+    pub flags: u8,
+    /// Low 32 bits of `xxh64(group, 0)`, or `0` when `group` is absent.
+    pub group_hash_lo: u32,
+}
+
+// ---------------------------------------------------------------------------
+// Path parsing, `26.1.2` routing, and `1.21.1 -> 26.1.2` normalization
+// ---------------------------------------------------------------------------
+
+/// Returns `true` when `ty` is one of the 10 vanilla Minecraft `26.1.2` recipe types
+/// under the `minecraft:` namespace.
+pub fn is_vanilla_recipe_type(ty: str) -> bool {
+    let raw: [u8] = ty
+    if !std.bytes.starts_with(raw, "minecraft:") {
+        return false
+    }
+    let rest: [u8] = raw[10u64..raw.len()]
+    std.bytes.eq(rest, "crafting_shaped")
+        || std.bytes.eq(rest, "crafting_shapeless")
+        || std.bytes.eq(rest, "smelting")
+        || std.bytes.eq(rest, "blasting")
+        || std.bytes.eq(rest, "smoking")
+        || std.bytes.eq(rest, "campfire_cooking")
+        || std.bytes.eq(rest, "stonecutting")
+        || std.bytes.eq(rest, "smithing_transform")
+        || std.bytes.eq(rest, "smithing_trim")
+        || std.bytes.eq(rest, "crafting_transmute")
+}
+
+/// Parses a recipe JSON path into `"<ns>:<rest>"`.
+///
+/// Accepts `1.21+` singular `data/<ns>/recipe/<rest>.json`, `1.7.10..1.20` plural
+/// `data/<ns>/recipes/<rest>.json`, and `data/<ns>/marrow_recipe/<rest>.json`.
+pub fn parse_recipe_path(path: str) -> Option<str> {
+    let raw: [u8] = path
+    let n: u64 = raw.len()
+    if !std.bytes.starts_with(raw, "data/") || !std.bytes.ends_with(raw, ".json") {
+        return .None
+    }
+    let ns_end: u64 = match dp_find_byte_from(raw, 5u64, '/') {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if ns_end <= 5u64 {
+        return .None
+    }
+    let ns: [u8] = raw[5u64..ns_end]
+    if !dp_is_valid_ident_bytes(ns) {
+        return .None
+    }
+    let after_ns: u64 = ns_end + 1u64
+    let no_ext: u64 = n - 5u64
+    if after_ns >= no_ext {
+        return .None
+    }
+    let tail: [u8] = raw[after_ns..no_ext]
+    let skip: u64 = if std.bytes.starts_with(tail, "recipe/") {
+        7u64
+    } else if std.bytes.starts_with(tail, "recipes/") {
+        8u64
+    } else if std.bytes.starts_with(tail, "marrow_recipe/") {
+        14u64
+    } else {
+        return .None
+    }
+    if skip >= tail.len() {
+        return .None
+    }
+    let rest: [u8] = tail[skip..tail.len()]
+    if rest[0u64] == '/' || rest[rest.len() - 1u64] == '/' {
+        return .None
+    }
+    .Some(dp_make_ns_id(ns, rest))
+}
+
+/// Rewrites `data/<ns>/recipe/<rest>` or `data/<ns>/recipes/<rest>` to
+/// `data/<ns>/marrow_recipe/<rest>`. Non-matching paths are returned unchanged.
+pub fn remap_recipe_path_for_marrow(canon: str) -> str {
+    let raw: [u8] = canon
+    let n: u64 = raw.len()
+    if !std.bytes.starts_with(raw, "data/") {
+        return canon.clone()
+    }
+    let ns_end: u64 = match dp_find_byte_from(raw, 5u64, '/') {
+        .Some(v) => v,
+        .None => return canon.clone(),
+    }
+    if ns_end <= 5u64 {
+        return canon.clone()
+    }
+    let off: u64 = ns_end + 1u64
+    let tail: [u8] = raw[off..n]
+    let skip: u64 = if std.bytes.starts_with(tail, "recipe/") {
+        7u64
+    } else if std.bytes.starts_with(tail, "recipes/") {
+        8u64
+    } else {
+        return canon.clone()
+    }
+    if skip >= tail.len() {
+        return canon.clone()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 7u64)
+    out.push_bytes(raw[0u64..off])
+    out.push_str("marrow_recipe/")
+    out.push_bytes(raw[off + skip..n])
+    dp_bytes_to_str_lossy(out)
+}
+
+priv fn rc_is_neoforge_marker(raw: [u8]) -> bool {
+    std.bytes.eq(raw, "neoforge:ingredient_type") || std.bytes.eq(raw, "neoforge:difference")
+}
+
+priv fn rc_is_single_ingredient_key(key: [u8]) -> bool {
+    std.bytes.eq(key, "ingredient")
+        || std.bytes.eq(key, "template")
+        || std.bytes.eq(key, "base")
+        || std.bytes.eq(key, "addition")
+}
+
+priv fn rc_emit_ingredient_26(cur: std.json.Cursor, depth: u64, mut out: std.bytes.Bytes) -> bool {
+    if depth > DP_MAX_JSON_DEPTH {
+        return false
+    }
+    let kind: std.json.Kind = try { cur.kind()? } catch { std.json.Bad { .. } => return false }
+    if ((kind is .Array) || (kind is .Object)) && depth >= DP_MAX_JSON_DEPTH {
+        return false
+    }
+    if kind is .Object {
+        let it: std.json.Cursor = cur
+        let field_count: u64 = 0u64
+        let is_item: bool = false
+        let is_tag: bool = false
+        let val_str: str = ""
+        let val_is_str: bool = false
+        loop {
+            let f_opt: Option<std.json.Field> = try { it.next_field()? } catch { std.json.Bad { .. } => return false }
+            match f_opt {
+                .None => break,
+                .Some(f) => {
+                    field_count += 1u64
+                    if field_count != 1u64 { break }
+                    is_item = f.key_eq("item")
+                    is_tag = f.key_eq("tag")
+                    if !is_item && !is_tag { break }
+                    let vk: std.json.Kind = try { f.value.kind()? } catch { std.json.Bad { .. } => return false }
+                    if !(vk is .Str) { break }
+                    val_str = try { f.value.as_str()? } catch { std.json.Bad { .. } => return false }
+                    val_is_str = true
+                },
+            }
+        }
+        if field_count == 0u64 {
+            out.push_str("{}")
+            return true
+        }
+        if field_count == 1u64 && val_is_str && (is_item || is_tag) {
+            if is_item || std.bytes.starts_with(val_str, "#") {
+                dp_push_json_escaped(mut out, val_str)
+            } else {
+                let vb: [u8] = val_str
+                let tagged: std.bytes.Bytes = std.bytes.Bytes.with_capacity(vb.len() + 1u64)
+                tagged.push_byte('#')
+                tagged.push_bytes(vb)
+                dp_push_json_escaped(mut out, tagged.view_of())
+            }
+            return true
+        }
+        return dp_emit_minified(cur, depth, mut out)
+    }
+    if kind is .Array {
+        out.push_byte('[')
+        let it: std.json.Cursor = cur
+        let first: bool = true
+        loop {
+            let el_opt: Option<std.json.Cursor> = try { it.next_elem()? } catch { std.json.Bad { .. } => return false }
+            match el_opt {
+                .None => break,
+                .Some(el) => {
+                    if !first { out.push_byte(',') }
+                    first = false
+                    if !rc_emit_ingredient_26(el, depth + 1u64, mut out) { return false }
+                },
+            }
+        }
+        out.push_byte(']')
+        return true
+    }
+    dp_emit_minified(cur, depth, mut out)
+}
+
+/// Converts Minecraft `1.21.1` DFU ingredient objects inside a recipe JSON object into
+/// `26.1.2` inline string format and returns valid minified RFC 8259 JSON bytes.
+///
+/// Rewrites single-key `{"item":"<id>"}` to `"<id>"` and `{"tag":"<id>"}` to `"#<id>"`
+/// (including nested alternative arrays) inside top-level `key`, `ingredients`,
+/// `ingredient`, `template`, `base`, and `addition`. All other fields are preserved verbatim.
+pub fn normalize_recipe_json_121_to_26(raw: [u8]) -> Option<Vec<u8>> {
+    if !dp_is_valid_json_object(raw) {
+        return .None
+    }
+    let body: [u8] = dp_strip_utf8_bom(raw)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body.len())
+    out.push_byte('{')
+    let it: std.json.Cursor = std.json.Cursor.new(body)
+    let first: bool = true
+    loop {
+        let f_opt: Option<std.json.Field> = try { it.next_field()? } catch { std.json.Bad { .. } => return .None }
+        match f_opt {
+            .None => break,
+            .Some(f) => {
+                let k: str = try { f.key_str()? } catch { std.json.Bad { .. } => return .None }
+                if !first { out.push_byte(',') }
+                first = false
+                dp_push_json_escaped(mut out, k)
+                out.push_byte(':')
+                let ok: bool = if std.bytes.eq(k, "key") {
+                    let vk: std.json.Kind = try { f.value.kind()? } catch { std.json.Bad { .. } => return .None }
+                    if vk is .Object {
+                        out.push_byte('{')
+                        let kit: std.json.Cursor = f.value
+                        let kfirst: bool = true
+                        let kok: bool = true
+                        loop {
+                            let kf_opt: Option<std.json.Field> = try { kit.next_field()? } catch { std.json.Bad { .. } => { kok = false; break } }
+                            match kf_opt {
+                                .None => break,
+                                .Some(kf) => {
+                                    let sk: str = try { kf.key_str()? } catch { std.json.Bad { .. } => { kok = false; break } }
+                                    if !kfirst { out.push_byte(',') }
+                                    kfirst = false
+                                    dp_push_json_escaped(mut out, sk)
+                                    out.push_byte(':')
+                                    if !rc_emit_ingredient_26(kf.value, 2u64, mut out) { kok = false; break }
+                                },
+                            }
+                        }
+                        out.push_byte('}')
+                        kok
+                    } else {
+                        dp_emit_minified(f.value, 1u64, mut out)
+                    }
+                } else if std.bytes.eq(k, "ingredients") {
+                    let vk: std.json.Kind = try { f.value.kind()? } catch { std.json.Bad { .. } => return .None }
+                    if vk is .Array {
+                        rc_emit_ingredient_26(f.value, 1u64, mut out)
+                    } else {
+                        dp_emit_minified(f.value, 1u64, mut out)
+                    }
+                } else if rc_is_single_ingredient_key(k) {
+                    rc_emit_ingredient_26(f.value, 1u64, mut out)
+                } else {
+                    dp_emit_minified(f.value, 1u64, mut out)
+                }
+                if !ok { return .None }
+            },
+        }
+    }
+    out.push_byte('}')
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn rc_check_result_components(comps: std.json.Cursor) -> RecipeRoute {
+    let kind: std.json.Kind = try { comps.kind()? } catch { std.json.Bad { .. } => return .Malformed }
+    if !(kind is .Object) { return .MoveToMarrowRecipe }
+    let it: std.json.Cursor = comps
+    loop {
+        let f_opt: Option<std.json.Field> = try { it.next_field()? } catch { std.json.Bad { .. } => return .Malformed }
+        match f_opt {
+            .None => return .VanillaOk,
+            .Some(f) => {
+                let k: str = try { f.key_str()? } catch { std.json.Bad { .. } => return .Malformed }
+                let kb: [u8] = k
+                let comp: [u8] = if std.bytes.starts_with(kb, "!") { kb[1u64..kb.len()] } else { kb }
+                if !std.bytes.starts_with(comp, "minecraft:") {
+                    return .MoveToMarrowRecipe
+                }
+            },
+        }
+    }
+}
+
+priv fn rc_scan_route(cur: std.json.Cursor, depth: u64, in_ing: bool, loaded_mods: [u64]) -> RecipeRoute {
+    if depth > DP_MAX_JSON_DEPTH { return .Malformed }
+    let kind: std.json.Kind = try { cur.kind()? } catch { std.json.Bad { .. } => return .Malformed }
+    if ((kind is .Array) || (kind is .Object)) && depth >= DP_MAX_JSON_DEPTH { return .Malformed }
+    match kind {
+        .Null => .VanillaOk,
+        .Bool => .VanillaOk,
+        .Number => .VanillaOk,
+        .Str => {
+            let s: str = try { cur.as_str()? } catch { std.json.Bad { .. } => return .Malformed }
+            if rc_is_neoforge_marker(s) { .MoveToMarrowRecipe } else { .VanillaOk }
+        },
+        .Array => {
+            let it: std.json.Cursor = cur
+            let mv: bool = false
+            loop {
+                let el_opt: Option<std.json.Cursor> = try { it.next_elem()? } catch { std.json.Bad { .. } => return .Malformed }
+                match el_opt {
+                    .None => break,
+                    .Some(el) => {
+                        let sub: RecipeRoute = rc_scan_route(el, depth + 1u64, in_ing, loaded_mods)
+                        if sub == .Malformed { return .Malformed }
+                        if sub == .MoveToMarrowRecipe { mv = true }
+                    },
+                }
+            }
+            if mv { .MoveToMarrowRecipe } else { .VanillaOk }
+        },
+        .Object => {
+            let it: std.json.Cursor = cur
+            let mv: bool = false
+            let is_ml: bool = false
+            let has_modid: bool = false
+            let modid_ok: bool = true
+            loop {
+                let f_opt: Option<std.json.Field> = try { it.next_field()? } catch { std.json.Bad { .. } => return .Malformed }
+                match f_opt {
+                    .None => break,
+                    .Some(f) => {
+                        let k: str = try { f.key_str()? } catch { std.json.Bad { .. } => return .Malformed }
+                        if rc_is_neoforge_marker(k) || (in_ing && std.bytes.eq(k, "type")) {
+                            mv = true
+                        }
+                        if depth > 0u64 && std.bytes.eq(k, "type") {
+                            let vk: std.json.Kind = try { f.value.kind()? } catch { std.json.Bad { .. } => return .Malformed }
+                            if vk is .Str {
+                                let vs: str = try { f.value.as_str()? } catch { std.json.Bad { .. } => return .Malformed }
+                                if std.bytes.eq(vs, "neoforge:mod_loaded") || std.bytes.eq(vs, "forge:mod_loaded") {
+                                    is_ml = true
+                                } else if std.bytes.eq(vs, "neoforge:false") || std.bytes.eq(vs, "forge:false") {
+                                    mv = true
+                                }
+                            }
+                        } else if depth > 0u64 && std.bytes.eq(k, "modid") {
+                            has_modid = true
+                            let vk: std.json.Kind = try { f.value.kind()? } catch { std.json.Bad { .. } => return .Malformed }
+                            if vk is .Str {
+                                let vs: str = try { f.value.as_str()? } catch { std.json.Bad { .. } => return .Malformed }
+                                if !dp_contains_u64(loaded_mods, id_hash(vs)) {
+                                    modid_ok = false
+                                }
+                            } else {
+                                modid_ok = false
+                            }
+                        }
+                        let sub: RecipeRoute = rc_scan_route(f.value, depth + 1u64, in_ing, loaded_mods)
+                        if sub == .Malformed { return .Malformed }
+                        if sub == .MoveToMarrowRecipe { mv = true }
+                    },
+                }
+            }
+            if is_ml && (!has_modid || !modid_ok) { mv = true }
+            if mv { .MoveToMarrowRecipe } else { .VanillaOk }
+        },
+    }
+}
+
+/// Classifies a raw recipe JSON document for `26.1.2` routing, checking `mod_loaded`
+/// strictly against `loaded_mods` (with zero hardcoded mod identifiers).
+pub fn classify_recipe_route(raw: [u8], loaded_mods: [u64]) -> RecipeRoute {
+    if !dp_is_valid_json_object(raw) { return .Malformed }
+    let body: [u8] = dp_strip_utf8_bom(raw)
+    let it: std.json.Cursor = std.json.Cursor.new(body)
+    let has_type: bool = false
+    let mv: bool = false
+    loop {
+        let f_opt: Option<std.json.Field> = try { it.next_field()? } catch { std.json.Bad { .. } => return .Malformed }
+        match f_opt {
+            .None => break,
+            .Some(f) => {
+                let k: str = try { f.key_str()? } catch { std.json.Bad { .. } => return .Malformed }
+                if rc_is_neoforge_marker(k) { mv = true }
+                if std.bytes.eq(k, "type") {
+                    let vk: std.json.Kind = try { f.value.kind()? } catch { std.json.Bad { .. } => return .Malformed }
+                    if !(vk is .Str) { return .Malformed }
+                    let ty: str = try { f.value.as_str()? } catch { std.json.Bad { .. } => return .Malformed }
+                    has_type = true
+                    if !is_vanilla_recipe_type(ty) { mv = true }
+                } else if std.bytes.eq(k, "result") {
+                    let vk: std.json.Kind = try { f.value.kind()? } catch { std.json.Bad { .. } => return .Malformed }
+                    if vk is .Object {
+                        let rit: std.json.Cursor = f.value
+                        loop {
+                            let rf_opt: Option<std.json.Field> = try { rit.next_field()? } catch { std.json.Bad { .. } => return .Malformed }
+                            match rf_opt {
+                                .None => break,
+                                .Some(rf) => {
+                                    if rf.key_eq("components") {
+                                        let r: RecipeRoute = rc_check_result_components(rf.value)
+                                        if r == .Malformed { return .Malformed }
+                                        if r == .MoveToMarrowRecipe { mv = true }
+                                    }
+                                },
+                            }
+                        }
+                    }
+                    let sub: RecipeRoute = rc_scan_route(f.value, 1u64, false, loaded_mods)
+                    if sub == .Malformed { return .Malformed }
+                    if sub == .MoveToMarrowRecipe { mv = true }
+                } else if std.bytes.eq(k, "key") {
+                    let vk: std.json.Kind = try { f.value.kind()? } catch { std.json.Bad { .. } => return .Malformed }
+                    if vk is .Object {
+                        let kit: std.json.Cursor = f.value
+                        loop {
+                            let kf_opt: Option<std.json.Field> = try { kit.next_field()? } catch { std.json.Bad { .. } => return .Malformed }
+                            match kf_opt {
+                                .None => break,
+                                .Some(kf) => {
+                                    let sk: str = try { kf.key_str()? } catch { std.json.Bad { .. } => return .Malformed }
+                                    if rc_is_neoforge_marker(sk) { mv = true }
+                                    let sub: RecipeRoute = rc_scan_route(kf.value, 2u64, true, loaded_mods)
+                                    if sub == .Malformed { return .Malformed }
+                                    if sub == .MoveToMarrowRecipe { mv = true }
+                                },
+                            }
+                        }
+                    }
+                } else if std.bytes.eq(k, "ingredients") {
+                    let vk: std.json.Kind = try { f.value.kind()? } catch { std.json.Bad { .. } => return .Malformed }
+                    let sub: RecipeRoute = rc_scan_route(f.value, 1u64, vk is .Array, loaded_mods)
+                    if sub == .Malformed { return .Malformed }
+                    if sub == .MoveToMarrowRecipe { mv = true }
+                } else if rc_is_single_ingredient_key(k) {
+                    let sub: RecipeRoute = rc_scan_route(f.value, 1u64, true, loaded_mods)
+                    if sub == .Malformed { return .Malformed }
+                    if sub == .MoveToMarrowRecipe { mv = true }
+                } else {
+                    let sub: RecipeRoute = rc_scan_route(f.value, 1u64, false, loaded_mods)
+                    if sub == .Malformed { return .Malformed }
+                    if sub == .MoveToMarrowRecipe { mv = true }
+                }
+            },
+        }
+    }
+    if !has_type { .Malformed } else if mv { .MoveToMarrowRecipe } else { .VanillaOk }
+}
+
+// ---------------------------------------------------------------------------
+// `neoforge:conditions` evaluator (zero hardcoded mod IDs)
+// ---------------------------------------------------------------------------
+
+priv fn rc_strip_cond_ns(raw: [u8]) -> Option<[u8]> from { raw } {
+    if std.bytes.starts_with(raw, "neoforge:") {
+        .Some(raw[9u64..raw.len()])
+    } else if std.bytes.starts_with(raw, "forge:") {
+        .Some(raw[6u64..raw.len()])
+    } else {
+        .None
+    }
+}
+
+priv fn rc_parse_tag_registry(raw: [u8]) -> TagRegistryKind {
+    let body: [u8] = if std.bytes.starts_with(raw, "minecraft:") { raw[10u64..raw.len()] } else { raw }
+    if std.bytes.eq(body, "block") || std.bytes.eq(body, "blocks") {
+        .Block
+    } else if std.bytes.eq(body, "fluid") || std.bytes.eq(body, "fluids") {
+        .Fluid
+    } else if std.bytes.eq(body, "entity_type") || std.bytes.eq(body, "entity_types") {
+        .EntityType
+    } else if std.bytes.eq(body, "worldgen/biome") || std.bytes.eq(body, "biome") || std.bytes.eq(body, "biomes") {
+        .Biome
+    } else {
+        .Item
+    }
+}
+
+priv fn rc_eval_cond(
+    cur: std.json.Cursor,
+    depth: u64,
+    loaded_mods: [u64],
+    mtag: [u8],
+    recipe_id: str,
+    mut warnings: Vec<str>,
+) -> bool {
+    if depth >= RC_MAX_COND_DEPTH {
+        warnings.push(dp_concat("condition depth exceeded in ", recipe_id))
+        return false
+    }
+    let kind: std.json.Kind = try { cur.kind()? } catch { std.json.Bad { .. } => return false }
+    if !(kind is .Object) {
+        return false
+    }
+    let ty_opt: Option<str> = try { cur.opt_str("type")? } catch { std.json.Bad { .. } => return false }
+    let ty: str = match ty_opt {
+        .Some(s) => s,
+        .None => return false,
+    }
+    let tyb: [u8] = ty
+    let name: [u8] = match rc_strip_cond_ns(tyb) {
+        .Some(v) => v,
+        .None => {
+            warnings.push(dp_concat3("unknown condition type ", ty, dp_concat(" in ", recipe_id)))
+            return false
+        },
+    }
+    if std.bytes.eq(name, "true") {
+        return true
+    }
+    if std.bytes.eq(name, "false") {
+        return false
+    }
+    if std.bytes.eq(name, "mod_loaded") {
+        let mod_opt: Option<str> = try { cur.opt_str("modid")? } catch { std.json.Bad { .. } => return false }
+        return match mod_opt {
+            .Some(mid) => mid.len() > 0u64 && dp_contains_u64(loaded_mods, id_hash(mid)),
+            .None => false,
+        }
+    }
+    if std.bytes.eq(name, "tag_empty") {
+        let tag_opt: Option<str> = try { cur.opt_str("tag")? } catch { std.json.Bad { .. } => return false }
+        let tag_s: str = match tag_opt {
+            .Some(s) => s,
+            .None => return false,
+        }
+        let tb: [u8] = tag_s
+        let stripped: [u8] = if tb.len() > 0u64 && tb[0u64] == '#' { tb[1u64..tb.len()] } else { tb }
+        if stripped.len() == 0u64 { return true }
+        let reg_kind: TagRegistryKind = match (try { cur.opt_str("registry")? } catch { std.json.Bad { .. } => Option<str>.None }) {
+            .Some(rs) => rc_parse_tag_registry(rs),
+            .None => .Item,
+        }
+        return tag_is_empty(mtag, reg_kind, dp_hash_norm_id(stripped))
+    }
+    if std.bytes.eq(name, "not") {
+        let val_opt: Option<std.json.Cursor> = try { cur.opt_field("value")? } catch { std.json.Bad { .. } => return false }
+        return match val_opt {
+            .Some(vc) => !rc_eval_cond(vc, depth + 1u64, loaded_mods, mtag, recipe_id, mut warnings),
+            .None => false,
+        }
+    }
+    if std.bytes.eq(name, "and") {
+        let vals_opt: Option<std.json.Cursor> = try { cur.opt_field("values")? } catch { std.json.Bad { .. } => return false }
+        let vc: std.json.Cursor = match vals_opt { .Some(v) => v, .None => return false }
+        let vk: std.json.Kind = try { vc.kind()? } catch { std.json.Bad { .. } => return false }
+        if !(vk is .Array) { return false }
+        let it: std.json.Cursor = vc
+        loop {
+            let el_opt: Option<std.json.Cursor> = try { it.next_elem()? } catch { std.json.Bad { .. } => return false }
+            match el_opt {
+                .None => return true,
+                .Some(el) => {
+                    if !rc_eval_cond(el, depth + 1u64, loaded_mods, mtag, recipe_id, mut warnings) {
+                        return false
+                    }
+                },
+            }
+        }
+    }
+    if std.bytes.eq(name, "or") {
+        let vals_opt: Option<std.json.Cursor> = try { cur.opt_field("values")? } catch { std.json.Bad { .. } => return false }
+        let vc: std.json.Cursor = match vals_opt { .Some(v) => v, .None => return false }
+        let vk: std.json.Kind = try { vc.kind()? } catch { std.json.Bad { .. } => return false }
+        if !(vk is .Array) { return false }
+        let it: std.json.Cursor = vc
+        loop {
+            let el_opt: Option<std.json.Cursor> = try { it.next_elem()? } catch { std.json.Bad { .. } => return false }
+            match el_opt {
+                .None => return false,
+                .Some(el) => {
+                    if rc_eval_cond(el, depth + 1u64, loaded_mods, mtag, recipe_id, mut warnings) {
+                        return true
+                    }
+                },
+            }
+        }
+    }
+    warnings.push(dp_concat3("unknown condition type ", ty, dp_concat(" in ", recipe_id)))
+    false
+}
+
+priv fn rc_eval_cond_array(
+    arr: std.json.Cursor,
+    loaded_mods: [u64],
+    mtag: [u8],
+    recipe_id: str,
+    mut warnings: Vec<str>,
+) -> bool {
+    let kind: std.json.Kind = try { arr.kind()? } catch { std.json.Bad { .. } => return false }
+    if !(kind is .Array) {
+        return false
+    }
+    let it: std.json.Cursor = arr
+    loop {
+        let el_opt: Option<std.json.Cursor> = try { it.next_elem()? } catch { std.json.Bad { .. } => return false }
+        match el_opt {
+            .None => return true,
+            .Some(el) => {
+                if !rc_eval_cond(el, 0u64, loaded_mods, mtag, recipe_id, mut warnings) {
+                    return false
+                }
+            },
+        }
+    }
+}
+
+/// Evaluates a JSON array of `neoforge:conditions` (or `forge:conditions`) against
+/// `loaded_mods` and a compiled `MTAG` buffer. Returns `true` when all conditions hold.
+pub fn eval_conditions_json(raw_array: [u8], loaded_mods: [u64], mtag: [u8]) -> bool {
+    let body: [u8] = dp_strip_utf8_bom(raw_array)
+    if !std.bytes.is_valid_utf8(body) || !dp_json_within_depth(body, DP_MAX_JSON_DEPTH) {
+        return false
+    }
+    let c: std.json.Cursor = std.json.Cursor.new(body)
+    let kind: std.json.Kind = try { c.kind()? } catch { std.json.Bad { .. } => return false }
+    if !(kind is .Array) {
+        return false
+    }
+    let chk: std.json.Cursor = std.json.Cursor.new(body)
+    let valid_end: bool = try { chk.skip_value()?; chk.at_end() } catch { std.json.Bad { .. } => false }
+    if !valid_end {
+        return false
+    }
+    let dummy: Vec<str> = Vec.new<str>()
+    rc_eval_cond_array(c, loaded_mods, mtag, "", mut dummy)
+}
+
+// ---------------------------------------------------------------------------
+// Ingredient & output parsing
+// ---------------------------------------------------------------------------
+
+priv fn rc_push_custom_atom(cur: std.json.Cursor, count: u32, mut out: Vec<IngredientAtom>) {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    if dp_emit_minified(cur, 0u64, mut buf) && buf.len() > 0u64 {
+        out.push(IngredientAtom {
+            id_hash: std.hash.xxh64(buf.view_of(), 0u64),
+            kind: RC_ATOM_CUSTOM,
+            flags: 0u8,
+            pad: 0u16,
+            count: count,
+        })
+    }
+}
+
+/// Parses a `1.21.1` object, `26.1.2` string/array, or fluid/sized ingredient into atoms.
+/// Returns `true` when at least one `Custom` atom was emitted.
+priv fn rc_parse_ingredient(
+    cur: std.json.Cursor,
+    depth: u64,
+    default_count: u32,
+    mut out: Vec<IngredientAtom>,
+) -> bool {
+    if depth >= RC_MAX_ING_DEPTH {
+        return false
+    }
+    let kind: std.json.Kind = try { cur.kind()? } catch { std.json.Bad { .. } => return false }
+    if kind is .Str {
+        let s: str = try { cur.as_str()? } catch { std.json.Bad { .. } => return false }
+        let sb: [u8] = s
+        if sb.len() == 0u64 { return false }
+        if sb[0u64] == '#' {
+            let body: [u8] = sb[1u64..sb.len()]
+            if body.len() > 0u64 {
+                out.push(IngredientAtom {
+                    id_hash: dp_hash_norm_id(body),
+                    kind: RC_ATOM_TAG,
+                    flags: 0u8,
+                    pad: 0u16,
+                    count: default_count,
+                })
+            }
+        } else {
+            out.push(IngredientAtom {
+                id_hash: dp_hash_norm_id(sb),
+                kind: RC_ATOM_ITEM,
+                flags: 0u8,
+                pad: 0u16,
+                count: default_count,
+            })
+        }
+        return false
+    }
+    if kind is .Array {
+        let it: std.json.Cursor = cur
+        let has_custom: bool = false
+        loop {
+            let el_opt: Option<std.json.Cursor> = try { it.next_elem()? } catch { std.json.Bad { .. } => break }
+            match el_opt {
+                .None => break,
+                .Some(el) => {
+                    if rc_parse_ingredient(el, depth + 1u64, default_count, mut out) {
+                        has_custom = true
+                    }
+                },
+            }
+        }
+        return has_custom
+    }
+    if kind is .Object {
+        let it: std.json.Cursor = cur
+        let fcount: u64 = 0u64
+        let has_type: bool = false
+        let has_extra: bool = false
+        let has_item: bool = false
+        let has_tag: bool = false
+        let has_fluid: bool = false
+        let has_nested: bool = false
+        let val_s: str = ""
+        let cnt: u32 = default_count
+        loop {
+            let f_opt: Option<std.json.Field> = try { it.next_field()? } catch { std.json.Bad { .. } => break }
+            match f_opt {
+                .None => break,
+                .Some(f) => {
+                    fcount += 1u64
+                    if f.key_eq("type") || f.key_eq("neoforge:ingredient_type") || f.key_eq("fabric:type") {
+                        has_type = true
+                    } else if f.key_eq("item") || f.key_eq("id") {
+                        let vk: std.json.Kind = try { f.value.kind()? } catch { std.json.Bad { .. } => continue }
+                        if vk is .Str {
+                            val_s = try { f.value.as_str()? } catch { std.json.Bad { .. } => continue }
+                            has_item = val_s.len() > 0u64
+                        }
+                    } else if f.key_eq("tag") {
+                        let vk: std.json.Kind = try { f.value.kind()? } catch { std.json.Bad { .. } => continue }
+                        if vk is .Str {
+                            val_s = try { f.value.as_str()? } catch { std.json.Bad { .. } => continue }
+                            has_tag = val_s.len() > 0u64
+                        }
+                    } else if f.key_eq("fluid") {
+                        let vk: std.json.Kind = try { f.value.kind()? } catch { std.json.Bad { .. } => continue }
+                        if vk is .Str {
+                            val_s = try { f.value.as_str()? } catch { std.json.Bad { .. } => continue }
+                            has_fluid = val_s.len() > 0u64
+                        }
+                    } else if f.key_eq("count") || f.key_eq("amount") {
+                        let parsed: u32 = dp_cursor_as_u32_clamped(f.value, default_count)
+                        cnt = if parsed == 0u32 { 1u32 } else { parsed }
+                    } else if f.key_eq("ingredient") {
+                        has_nested = true
+                    } else if f.key_eq("components") || f.key_eq("nbt") {
+                        has_extra = true
+                    } else {
+                        has_extra = true
+                    }
+                },
+            }
+        }
+        if fcount == 0u64 {
+            return false
+        }
+        if has_type {
+            rc_push_custom_atom(cur, cnt, mut out)
+            return true
+        }
+        if has_nested && !has_item && !has_tag && !has_fluid {
+            if (try { cur.opt_field("ingredient")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(inner) {
+                return rc_parse_ingredient(inner, depth + 1u64, cnt, mut out)
+            }
+        }
+        let aflags: u8 = if has_extra { ATOM_FLAG_HAS_EXTRA } else { 0u8 }
+        if has_item {
+            out.push(IngredientAtom {
+                id_hash: dp_hash_norm_id(val_s),
+                kind: RC_ATOM_ITEM,
+                flags: aflags,
+                pad: 0u16,
+                count: cnt,
+            })
+            return has_extra
+        }
+        if has_tag {
+            let tb: [u8] = val_s
+            let stripped: [u8] = if tb.len() > 0u64 && tb[0u64] == '#' { tb[1u64..tb.len()] } else { tb }
+            if stripped.len() > 0u64 {
+                out.push(IngredientAtom {
+                    id_hash: dp_hash_norm_id(stripped),
+                    kind: RC_ATOM_TAG,
+                    flags: aflags,
+                    pad: 0u16,
+                    count: cnt,
+                })
+            }
+            return has_extra
+        }
+        if has_fluid {
+            out.push(IngredientAtom {
+                id_hash: dp_hash_norm_id(val_s),
+                kind: RC_ATOM_FLUID,
+                flags: aflags,
+                pad: 0u16,
+                count: cnt,
+            })
+            return has_extra
+        }
+        rc_push_custom_atom(cur, cnt, mut out)
+        return true
+    }
+    false
+}
+
+priv fn rc_chance_to_q16(c: std.json.Cursor) -> u16 {
+    let f: f32 = dp_cursor_as_f32_finite(c, 1.0f32)
+    if f <= 0.0f32 {
+        0u16
+    } else if f >= 1.0f32 {
+        CHANCE_FULL_Q16
+    } else {
+        let scaled: f32 = f * 65535.0f32 + 0.5f32
+        if scaled >= 65535.0f32 { CHANCE_FULL_Q16 } else { scaled.to_u16() }
+    }
+}
+
+priv fn rc_parse_output_one(cur: std.json.Cursor, mut out: Vec<RecipeOutput>) -> bool {
+    let kind: std.json.Kind = try { cur.kind()? } catch { std.json.Bad { .. } => return false }
+    if kind is .Str {
+        let s: str = try { cur.as_str()? } catch { std.json.Bad { .. } => return false }
+        if s.len() > 0u64 {
+            out.push(RecipeOutput {
+                id_hash: dp_hash_norm_id(s),
+                count: 1u32,
+                chance_q16: CHANCE_FULL_Q16,
+                kind: RC_ATOM_ITEM,
+                flags: 0u8,
+            })
+        }
+        return false
+    }
+    if !(kind is .Object) {
+        return false
+    }
+    let it: std.json.Cursor = cur
+    let id_s: str = ""
+    let has_id: bool = false
+    let okind: u8 = RC_ATOM_ITEM
+    let count: u32 = 1u32
+    let chance: u16 = CHANCE_FULL_Q16
+    let has_components: bool = false
+    let has_nested_result: bool = false
+    loop {
+        let f_opt: Option<std.json.Field> = try { it.next_field()? } catch { std.json.Bad { .. } => break }
+        match f_opt {
+            .None => break,
+            .Some(f) => {
+                if f.key_eq("id") || f.key_eq("item") {
+                    let vk: std.json.Kind = try { f.value.kind()? } catch { std.json.Bad { .. } => continue }
+                    if vk is .Str {
+                        id_s = try { f.value.as_str()? } catch { std.json.Bad { .. } => continue }
+                        has_id = id_s.len() > 0u64
+                        okind = RC_ATOM_ITEM
+                    } else if vk is .Object && f.key_eq("item") {
+                        has_nested_result = true
+                    }
+                } else if f.key_eq("fluid") {
+                    let vk: std.json.Kind = try { f.value.kind()? } catch { std.json.Bad { .. } => continue }
+                    if vk is .Str {
+                        id_s = try { f.value.as_str()? } catch { std.json.Bad { .. } => continue }
+                        has_id = id_s.len() > 0u64
+                        okind = RC_ATOM_FLUID
+                    }
+                } else if f.key_eq("count") || f.key_eq("amount") {
+                    let v: u32 = dp_cursor_as_u32_clamped(f.value, 1u32)
+                    count = if v == 0u32 { 1u32 } else { v }
+                } else if f.key_eq("chance") {
+                    chance = rc_chance_to_q16(f.value)
+                } else if f.key_eq("components") || f.key_eq("nbt") {
+                    has_components = true
+                } else if f.key_eq("result") || f.key_eq("item_stack") {
+                    has_nested_result = true
+                }
+            },
+        }
+    }
+    if has_id {
+        out.push(RecipeOutput {
+            id_hash: dp_hash_norm_id(id_s),
+            count: count,
+            chance_q16: chance,
+            kind: okind,
+            flags: 0u8,
+        })
+        return has_components
+    }
+    if has_nested_result {
+        let inner_opt: Option<std.json.Cursor> = match (try { cur.opt_field("result")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) {
+            .Some(v) => .Some(v),
+            .None => match (try { cur.opt_field("item")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) {
+                .Some(v) => .Some(v),
+                .None => try { cur.opt_field("item_stack")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None },
+            },
+        }
+        if inner_opt is .Some(inner) {
+            let before: u64 = out.len()
+            let hc: bool = rc_parse_output_one(inner, mut out)
+            let oi: u64 = before
+            while oi < out.len() {
+                if out[oi].chance_q16 == CHANCE_FULL_Q16 && chance != CHANCE_FULL_Q16 {
+                    out[oi].chance_q16 = chance
+                }
+                oi += 1u64
+            }
+            return hc || has_components
+        }
+    }
+    has_components
+}
+
+priv fn rc_parse_outputs_any(cur: std.json.Cursor, mut out: Vec<RecipeOutput>) -> bool {
+    let kind: std.json.Kind = try { cur.kind()? } catch { std.json.Bad { .. } => return false }
+    if kind is .Array {
+        let it: std.json.Cursor = cur
+        let hc: bool = false
+        loop {
+            let el_opt: Option<std.json.Cursor> = try { it.next_elem()? } catch { std.json.Bad { .. } => break }
+            match el_opt {
+                .None => break,
+                .Some(el) => {
+                    if rc_parse_output_one(el, mut out) { hc = true }
+                },
+            }
+        }
+        hc
+    } else {
+        rc_parse_output_one(cur, mut out)
+    }
+}
+
+priv fn rc_classify_kind(ty: [u8]) -> RecipeKind {
+    if !std.bytes.starts_with(ty, "minecraft:") {
+        return .Custom
+    }
+    let rest: [u8] = ty[10u64..ty.len()]
+    if std.bytes.eq(rest, "crafting_shaped") {
+        .CraftingShaped
+    } else if std.bytes.eq(rest, "crafting_shapeless") {
+        .CraftingShapeless
+    } else if std.bytes.eq(rest, "smelting") {
+        .Smelting
+    } else if std.bytes.eq(rest, "blasting") {
+        .Blasting
+    } else if std.bytes.eq(rest, "smoking") {
+        .Smoking
+    } else if std.bytes.eq(rest, "campfire_cooking") {
+        .CampfireCooking
+    } else if std.bytes.eq(rest, "stonecutting") {
+        .Stonecutting
+    } else if std.bytes.eq(rest, "smithing_transform") {
+        .SmithingTransform
+    } else if std.bytes.eq(rest, "smithing_trim") {
+        .SmithingTrim
+    } else {
+        .Custom
+    }
+}
+
+priv fn rc_default_cook_ticks(k: RecipeKind) -> u32 {
+    match k {
+        .Smelting => 200u32,
+        .Blasting => 100u32,
+        .Smoking => 100u32,
+        .CampfireCooking => 600u32,
+        _ => 0u32,
+    }
+}
+
+priv fn rc_is_custom_input_key(k: [u8]) -> bool {
+    std.bytes.eq(k, "ingredient")
+        || std.bytes.eq(k, "ingredients")
+        || std.bytes.eq(k, "input")
+        || std.bytes.eq(k, "inputs")
+        || std.bytes.eq(k, "item_input")
+        || std.bytes.eq(k, "main_input")
+        || std.bytes.eq(k, "extra_input")
+        || std.bytes.eq(k, "secondary_input")
+        || std.bytes.eq(k, "fluid_input")
+        || std.bytes.eq(k, "chemical_input")
+        || std.bytes.eq(k, "catalyst")
+}
+
+priv fn rc_is_custom_output_key(k: [u8]) -> bool {
+    std.bytes.eq(k, "result")
+        || std.bytes.eq(k, "results")
+        || std.bytes.eq(k, "output")
+        || std.bytes.eq(k, "outputs")
+        || std.bytes.eq(k, "item_output")
+        || std.bytes.eq(k, "main_output")
+        || std.bytes.eq(k, "secondary_output")
+        || std.bytes.eq(k, "fluid_output")
+        || std.bytes.eq(k, "chemical_output")
+        || std.bytes.eq(k, "left_output")
+        || std.bytes.eq(k, "right_output")
+}
+
+@derive(Copy, Eq)
+priv struct RcStage {
+    pub seq: u64,
+    pub rec: RecipeRecord,
+}
+
+/// Compiler turning Minecraft recipe JSON files (vanilla and arbitrary custom machine
+/// serializers) into an `MRCP` v2 (`MRC2`) binary graph with sorted reverse CSR indexes.
+pub struct RecipeCompiler {
+    priv mc_code: u32,
+    priv stages: Vec<RcStage>,
+    priv slots: Vec<RecipeIngredientSlot>,
+    priv atoms: Vec<IngredientAtom>,
+    priv outputs: Vec<RecipeOutput>,
+    priv shaped: Vec<ShapedPattern>,
+    priv payload: std.bytes.Bytes,
+    priv filtered: u32,
+    priv custom_n: u32,
+}
+
+/// Creates an empty `RecipeCompiler` targeting `mc_code` (for example `wire.MC_1_21_1`
+/// or `wire.MC_26_1_2`).
+pub fn RecipeCompiler.new(mc_code: u32) -> RecipeCompiler {
+    RecipeCompiler {
+        mc_code: mc_code,
+        stages: Vec.new<RcStage>(),
+        slots: Vec.new<RecipeIngredientSlot>(),
+        atoms: Vec.new<IngredientAtom>(),
+        outputs: Vec.new<RecipeOutput>(),
+        shaped: Vec.new<ShapedPattern>(),
+        payload: std.bytes.Bytes.new(),
+        filtered: 0u32,
+        custom_n: 0u32,
+    }
+}
+
+/// Returns the number of recipes skipped because `neoforge:conditions` evaluated to `false`.
+pub fn RecipeCompiler.filtered_count(c: RecipeCompiler) -> u32 {
+    c.filtered
+}
+
+/// Returns the number of `RecipeKind.Custom` recipes added so far.
+pub fn RecipeCompiler.custom_count(c: RecipeCompiler) -> u32 {
+    c.custom_n
+}
+
+priv fn rc_push_slot(
+    mut slots: Vec<RecipeIngredientSlot>,
+    mut atoms: Vec<IngredientAtom>,
+    cur: std.json.Cursor,
+    slot_idx: u8,
+    slot_flags: u8,
+) -> (bool, bool) {
+    let aoff: u64 = atoms.len()
+    let has_custom: bool = rc_parse_ingredient(cur, 0u64, 1u32, mut atoms)
+    let alen: u64 = atoms.len() - aoff
+    if alen == 0u64 {
+        return (false, has_custom)
+    }
+    slots.push(RecipeIngredientSlot {
+        atom_off: aoff.to_u32(),
+        atom_len: if alen > 65535u64 { 65535u16 } else { alen.to_u16() },
+        slot_index: slot_idx,
+        flags: slot_flags,
+    })
+    (true, has_custom)
+}
+
+/// Parses and compiles one recipe JSON file under `recipe_id` (`"<ns>:<rest>"`).
+///
+/// Evaluates `neoforge:conditions` and `forge:conditions` strictly against `loaded_mods`
+/// and `mtag`. Returns `true` when the recipe was compiled, or `false` when filtered out
+/// or skipped due to malformed JSON.
+pub fn RecipeCompiler.add_json(
+    mut c: RecipeCompiler,
+    recipe_id: str,
+    raw: [u8],
+    loaded_mods: [u64],
+    mtag: [u8],
+    mut warnings: Vec<str>,
+) -> bool {
+    if !dp_is_valid_json_object(raw) {
+        warnings.push(dp_concat("skipped malformed recipe JSON: ", recipe_id))
+        return false
+    }
+    let body: [u8] = dp_strip_utf8_bom(raw)
+    let root: std.json.Cursor = std.json.Cursor.new(body)
+
+    // Evaluate `neoforge:conditions` and `forge:conditions` first.
+    if (try { root.opt_field("neoforge:conditions")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(conds) {
+        if !rc_eval_cond_array(conds, loaded_mods, mtag, recipe_id, mut warnings) {
+            c.filtered += 1u32
+            return false
+        }
+    }
+    if (try { root.opt_field("forge:conditions")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(conds) {
+        if !rc_eval_cond_array(conds, loaded_mods, mtag, recipe_id, mut warnings) {
+            c.filtered += 1u32
+            return false
+        }
+    }
+
+    let ty_opt: Option<str> = try { root.opt_str("type")? } catch { std.json.Bad { .. } => Option<str>.None }
+    let ty_raw: str = match ty_opt {
+        .Some(s) => s,
+        .None => {
+            warnings.push(dp_concat("recipe missing string type: ", recipe_id))
+            return false
+        },
+    }
+    if ty_raw.len() == 0u64 {
+        warnings.push(dp_concat("recipe has empty type: ", recipe_id))
+        return false
+    }
+    let ty_norm: str = dp_norm_id(ty_raw)
+    let rkind: RecipeKind = rc_classify_kind(ty_norm)
+    let type_hash: u64 = id_hash(ty_norm)
+
+    let group_lo: u32 = match (try { root.opt_str("group")? } catch { std.json.Bad { .. } => Option<str>.None }) {
+        .Some(g) => if g.len() > 0u64 { (id_hash(g) & 0xFFFFFFFFu64).to_u32() } else { 0u32 },
+        .None => 0u32,
+    }
+    let show_notif: bool = try { root.bool_or("show_notification", true)? } catch { std.json.Bad { .. } => true }
+    let exp_f: f32 = match (try { root.opt_field("experience")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) {
+        .Some(ec) => dp_cursor_as_f32_finite(ec, 0.0f32),
+        .None => 0.0f32,
+    }
+    let duration: u32 = rc_default_cook_ticks(rkind)
+    if (try { root.opt_field("cookingtime")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(dc) {
+        duration = dp_cursor_as_u32_clamped(dc, duration)
+    } else if (try { root.opt_field("duration")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(dc) {
+        duration = dp_cursor_as_u32_clamped(dc, duration)
+    } else if (try { root.opt_field("ticks")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(dc) {
+        duration = dp_cursor_as_u32_clamped(dc, duration)
+    } else if (try { root.opt_field("time")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(dc) {
+        duration = dp_cursor_as_u32_clamped(dc, duration)
+    }
+    let energy: u32 = 0u32
+    if (try { root.opt_field("energy")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(ec) {
+        energy = dp_cursor_as_u32_clamped(ec, 0u32)
+    } else if (try { root.opt_field("energy_per_tick")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(ec) {
+        energy = dp_cursor_as_u32_clamped(ec, 0u32)
+    }
+
+    let in_off: u32 = c.slots.len().to_u32()
+    let out_off: u32 = c.outputs.len().to_u32()
+    let shaped_idx: u32 = NO_SHAPED_PATTERN
+    let has_custom_ing: bool = false
+    let need_payload: bool = rkind == .Custom
+
+    match rkind {
+        .CraftingShaped => {
+            let pat_opt: Option<std.json.Cursor> = try { root.opt_field("pattern")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
+            let key_opt: Option<std.json.Cursor> = try { root.opt_field("key")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
+            let pat_cur: std.json.Cursor = match pat_opt {
+                .Some(v) => v,
+                .None => {
+                    warnings.push(dp_concat("shaped recipe missing pattern: ", recipe_id))
+                    return false
+                },
+            }
+            let key_cur: std.json.Cursor = match key_opt {
+                .Some(v) => v,
+                .None => {
+                    warnings.push(dp_concat("shaped recipe missing key: ", recipe_id))
+                    return false
+                },
+            }
+            let pk: std.json.Kind = try { pat_cur.kind()? } catch { std.json.Bad { .. } => return false }
+            let kk: std.json.Kind = try { key_cur.kind()? } catch { std.json.Bad { .. } => return false }
+            if !(pk is .Array) || !(kk is .Object) {
+                warnings.push(dp_concat("shaped recipe invalid pattern/key: ", recipe_id))
+                return false
+            }
+
+            // Collect 1..=3 rows of 1..=3 bytes into a raw 3x3 grid.
+            let grid: [u8; 9] = [' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ']
+            let raw_rows: u64 = 0u64
+            let pit: std.json.Cursor = pat_cur
+            loop {
+                let el_opt: Option<std.json.Cursor> = try { pit.next_elem()? } catch { std.json.Bad { .. } => return false }
+                match el_opt {
+                    .None => break,
+                    .Some(el) => {
+                        if raw_rows >= 3u64 {
+                            warnings.push(dp_concat("shaped recipe pattern taller than 3: ", recipe_id))
+                            return false
+                        }
+                        let ek: std.json.Kind = try { el.kind()? } catch { std.json.Bad { .. } => return false }
+                        if !(ek is .Str) {
+                            warnings.push(dp_concat("shaped recipe pattern row not string: ", recipe_id))
+                            return false
+                        }
+                        let rs: str = try { el.as_str()? } catch { std.json.Bad { .. } => return false }
+                        let rb: [u8] = rs
+                        if rb.len() > 3u64 {
+                            warnings.push(dp_concat("shaped recipe pattern wider than 3: ", recipe_id))
+                            return false
+                        }
+                        let ci: u64 = 0u64
+                        while ci < rb.len() {
+                            grid[raw_rows * 3u64 + ci] = rb[ci]
+                            ci += 1u64
+                        }
+                        raw_rows += 1u64
+                    },
+                }
+            }
+
+            // Compute trimmed bounding box of non-space symbols.
+            let min_r: u64 = 3u64
+            let max_r: u64 = 0u64
+            let min_c: u64 = 3u64
+            let max_c: u64 = 0u64
+            let r: u64 = 0u64
+            while r < raw_rows {
+                let col: u64 = 0u64
+                while col < 3u64 {
+                    if grid[r * 3u64 + col] != ' ' {
+                        if r < min_r { min_r = r }
+                        if r > max_r { max_r = r }
+                        if col < min_c { min_c = col }
+                        if col > max_c { max_c = col }
+                    }
+                    col += 1u64
+                }
+                r += 1u64
+            }
+            if min_r > max_r || min_c > max_c {
+                warnings.push(dp_concat("shaped recipe pattern is empty: ", recipe_id))
+                return false
+            }
+            let gw: u64 = max_c - min_c + 1u64
+            let gh: u64 = max_r - min_r + 1u64
+
+            // Parse `key` map once (1-byte symbol -> recipe-local slot index).
+            let key_chars: Vec<u8> = Vec.new<u8>()
+            let key_slots: Vec<u32> = Vec.new<u32>()
+            let next_local: u8 = 0u8
+            let kit: std.json.Cursor = key_cur
+            loop {
+                let kf_opt: Option<std.json.Field> = try { kit.next_field()? } catch { std.json.Bad { .. } => return false }
+                match kf_opt {
+                    .None => break,
+                    .Some(kf) => {
+                        let ks: str = try { kf.key_str()? } catch { std.json.Bad { .. } => return false }
+                        let kb: [u8] = ks
+                        if kb.len() == 1u64 && kb[0u64] != ' ' && next_local < 254u8 {
+                            let res: (bool, bool) = rc_push_slot(mut c.slots, mut c.atoms, kf.value, next_local, 0u8)
+                            if res.1 { has_custom_ing = true; need_payload = true }
+                            if res.0 {
+                                key_chars.push(kb[0u64])
+                                key_slots.push(next_local.to_u32())
+                                next_local += 1u8
+                            }
+                        }
+                    },
+                }
+            }
+
+            let pat_slots: [u32; 9] = [
+                SHAPED_EMPTY_SLOT, SHAPED_EMPTY_SLOT, SHAPED_EMPTY_SLOT,
+                SHAPED_EMPTY_SLOT, SHAPED_EMPTY_SLOT, SHAPED_EMPTY_SLOT,
+                SHAPED_EMPTY_SLOT, SHAPED_EMPTY_SLOT, SHAPED_EMPTY_SLOT,
+            ]
+            r = 0u64
+            while r < gh {
+                let col: u64 = 0u64
+                while col < gw {
+                    let ch: u8 = grid[(min_r + r) * 3u64 + (min_c + col)]
+                    if ch != ' ' {
+                        let found_slot: u32 = SHAPED_EMPTY_SLOT
+                        let ki: u64 = 0u64
+                        while ki < key_chars.len() {
+                            if key_chars[ki] == ch {
+                                found_slot = key_slots[ki]
+                            }
+                            ki += 1u64
+                        }
+                        if found_slot == SHAPED_EMPTY_SLOT {
+                            warnings.push(dp_concat("shaped recipe undefined pattern symbol in ", recipe_id))
+                            return false
+                        }
+                        pat_slots[r * gw + col] = found_slot
+                    }
+                    col += 1u64
+                }
+                r += 1u64
+            }
+            shaped_idx = c.shaped.len().to_u32()
+            c.shaped.push(ShapedPattern {
+                grid_w: gw.to_u8(),
+                grid_h: gh.to_u8(),
+                slots: pat_slots,
+            })
+            if (try { root.opt_field("result")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(rc) {
+                if rc_parse_output_one(rc, mut c.outputs) { need_payload = true }
+            }
+        },
+        .CraftingShapeless => {
+            if (try { root.opt_field("ingredients")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(ic) {
+                let ik: std.json.Kind = try { ic.kind()? } catch { std.json.Bad { .. } => return false }
+                if ik is .Array {
+                    let iit: std.json.Cursor = ic
+                    let sidx: u8 = 0u8
+                    loop {
+                        let el_opt: Option<std.json.Cursor> = try { iit.next_elem()? } catch { std.json.Bad { .. } => break }
+                        match el_opt {
+                            .None => break,
+                            .Some(el) => {
+                                if sidx < 255u8 {
+                                    let res: (bool, bool) = rc_push_slot(mut c.slots, mut c.atoms, el, sidx, 0u8)
+                                    if res.1 { has_custom_ing = true; need_payload = true }
+                                    if res.0 { sidx += 1u8 }
+                                }
+                            },
+                        }
+                    }
+                }
+            }
+            if (try { root.opt_field("result")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(rc) {
+                if rc_parse_output_one(rc, mut c.outputs) { need_payload = true }
+            }
+        },
+        .Smelting | .Blasting | .Smoking | .CampfireCooking => {
+            if (try { root.opt_field("ingredient")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(ic) {
+                let res: (bool, bool) = rc_push_slot(mut c.slots, mut c.atoms, ic, 0u8, 0u8)
+                if res.1 { has_custom_ing = true; need_payload = true }
+            }
+            if (try { root.opt_field("result")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(rc) {
+                if rc_parse_output_one(rc, mut c.outputs) { need_payload = true }
+            }
+        },
+        .Stonecutting => {
+            if (try { root.opt_field("ingredient")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(ic) {
+                let res: (bool, bool) = rc_push_slot(mut c.slots, mut c.atoms, ic, 0u8, 0u8)
+                if res.1 { has_custom_ing = true; need_payload = true }
+            }
+            let out_before: u64 = c.outputs.len()
+            if (try { root.opt_field("result")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(rc) {
+                if rc_parse_output_one(rc, mut c.outputs) { need_payload = true }
+            }
+            // Support `1.20` stonecutting top-level `count` when `result` was a bare string.
+            if c.outputs.len() > out_before {
+                if (try { root.opt_field("count")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(cc) {
+                    let top_cnt: u32 = dp_cursor_as_u32_clamped(cc, 1u32)
+                    if top_cnt > 1u32 && c.outputs[out_before].count == 1u32 {
+                        c.outputs[out_before].count = top_cnt
+                    }
+                }
+            }
+        },
+        .SmithingTransform | .SmithingTrim => {
+            if (try { root.opt_field("template")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(tc) {
+                let res: (bool, bool) = rc_push_slot(mut c.slots, mut c.atoms, tc, 0u8, SLOT_FLAG_OPTIONAL)
+                if res.1 { has_custom_ing = true; need_payload = true }
+            }
+            if (try { root.opt_field("base")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(bc) {
+                let res: (bool, bool) = rc_push_slot(mut c.slots, mut c.atoms, bc, 1u8, 0u8)
+                if res.1 { has_custom_ing = true; need_payload = true }
+            }
+            if (try { root.opt_field("addition")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(ac) {
+                let res: (bool, bool) = rc_push_slot(mut c.slots, mut c.atoms, ac, 2u8, SLOT_FLAG_OPTIONAL)
+                if res.1 { has_custom_ing = true; need_payload = true }
+            }
+            if (try { root.opt_field("result")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(rc) {
+                if rc_parse_output_one(rc, mut c.outputs) { need_payload = true }
+            }
+            if rkind == .SmithingTrim {
+                if (try { root.opt_field("pattern")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(_) {
+                    need_payload = true
+                }
+            }
+        },
+        .Custom => {
+            // Best-effort extraction of common machine input/output keys for reverse CSR indexing,
+            // while always preserving the full compact JSON payload below.
+            let it: std.json.Cursor = root
+            let sidx: u8 = 0u8
+            loop {
+                let f_opt: Option<std.json.Field> = try { it.next_field()? } catch { std.json.Bad { .. } => break }
+                match f_opt {
+                    .None => break,
+                    .Some(f) => {
+                        let k: str = try { f.key_str()? } catch { std.json.Bad { .. } => continue }
+                        if rc_is_custom_input_key(k) {
+                            let vk: std.json.Kind = try { f.value.kind()? } catch { std.json.Bad { .. } => continue }
+                            if vk is .Array && (std.bytes.eq(k, "ingredients") || std.bytes.eq(k, "inputs")) {
+                                let ait: std.json.Cursor = f.value
+                                loop {
+                                    let el_opt: Option<std.json.Cursor> = try { ait.next_elem()? } catch { std.json.Bad { .. } => break }
+                                    match el_opt {
+                                        .None => break,
+                                        .Some(el) => {
+                                            if sidx < 255u8 {
+                                                let res: (bool, bool) = rc_push_slot(mut c.slots, mut c.atoms, el, sidx, 0u8)
+                                                if res.1 { has_custom_ing = true }
+                                                if res.0 { sidx += 1u8 }
+                                            }
+                                        },
+                                    }
+                                }
+                            } else if sidx < 255u8 {
+                                let res: (bool, bool) = rc_push_slot(mut c.slots, mut c.atoms, f.value, sidx, 0u8)
+                                if res.1 { has_custom_ing = true }
+                                if res.0 { sidx += 1u8 }
+                            }
+                        } else if rc_is_custom_output_key(k) {
+                            let _ = rc_parse_outputs_any(f.value, mut c.outputs)
+                        }
+                    },
+                }
+            }
+            c.custom_n += 1u32
+        },
+    }
+
+    let in_len: u64 = c.slots.len() - in_off.to_u64()
+    let out_len: u64 = c.outputs.len() - out_off.to_u64()
+
+    let payload_off: u32 = 0u32
+    let payload_len: u32 = 0u32
+    let rflags: u8 = 0u8
+    if show_notif { rflags = rflags | REC_FLAG_SHOW_NOTIFICATION }
+    if has_custom_ing { rflags = rflags | REC_FLAG_HAS_CUSTOM_ING }
+    if need_payload {
+        let pstart: u64 = c.payload.len()
+        if dp_emit_minified(root, 0u64, mut c.payload) {
+            let plen: u64 = c.payload.len() - pstart
+            if plen > 0u64 && pstart <= 0xFFFFFFFFu64 && plen <= 0xFFFFFFFFu64 {
+                payload_off = pstart.to_u32()
+                payload_len = plen.to_u32()
+                rflags = rflags | REC_FLAG_HAS_PAYLOAD
+            }
+        }
+    }
+
+    let seq: u64 = c.stages.len()
+    c.stages.push(RcStage {
+        seq: seq,
+        rec: RecipeRecord {
+            recipe_id_hash: id_hash(recipe_id),
+            type_hash: type_hash,
+            in_off: in_off,
+            out_off: out_off,
+            shaped_idx: shaped_idx,
+            duration_ticks: duration,
+            energy_cost: energy,
+            exp_bits: std.f32.to_bits(exp_f),
+            payload_off: payload_off,
+            payload_len: payload_len,
+            kind: recipe_kind_code(rkind),
+            in_len: if in_len > 255u64 { 255u8 } else { in_len.to_u8() },
+            out_len: if out_len > 255u64 { 255u8 } else { out_len.to_u8() },
+            flags: rflags,
+            group_hash_lo: group_lo,
+        },
+    })
+    true
+}
+
+/// Parses `path` via `parse_recipe_path` and compiles `raw` via `add_json`.
+pub fn RecipeCompiler.add_file(
+    mut c: RecipeCompiler,
+    path: str,
+    raw: [u8],
+    loaded_mods: [u64],
+    mtag: [u8],
+    mut warnings: Vec<str>,
+) -> bool {
+    match parse_recipe_path(path) {
+        .Some(rid) => c.add_json(rid, raw, loaded_mods, mtag, mut warnings),
+        .None => false,
+    }
+}
+
+priv fn rc_build_csr(
+    mut pairs: Vec<DpPair6432>,
+) -> (Vec<u64>, Vec<u32>, Vec<u32>) {
+    dp_sort_pairs_6432(mut pairs)
+    let keys: Vec<u64> = Vec.new<u64>()
+    let offs: Vec<u32> = Vec.new<u32>()
+    let edges: Vec<u32> = Vec.with_capacity<u32>(pairs.len())
+    let n: u64 = pairs.len()
+    let i: u64 = 0u64
+    while i < n {
+        let k: u64 = pairs[i].k
+        keys.push(k)
+        offs.push(edges.len().to_u32())
+        let has_prev: bool = false
+        let prev_v: u32 = 0u32
+        while i < n && pairs[i].k == k {
+            let v: u32 = pairs[i].v
+            if !has_prev || v != prev_v {
+                edges.push(v)
+                prev_v = v
+                has_prev = true
+            }
+            i += 1u64
+        }
+    }
+    offs.push(edges.len().to_u32())
+    (move keys, move offs, move edges)
+}
+
+/// Compiles all accumulated recipes into an `MRCP` v2 (`MRC2`) binary buffer without tag expansion.
+pub fn RecipeCompiler.finish(move c: RecipeCompiler) -> Vec<u8> {
+    let empty: Vec<u8> = Vec.new<u8>()
+    c.finish_with_tags(empty.view_of())
+}
+
+/// Compiles all accumulated recipes into an `MRCP` v2 (`MRC2`) binary buffer, expanding
+/// tag ingredient atoms against `mtag` inside the `csr_by_input` reverse lookup index.
+pub fn RecipeCompiler.finish_with_tags(move c: RecipeCompiler, mtag: [u8]) -> Vec<u8> {
+    let sn: u64 = c.stages.len()
+    if sn > 1u64 {
+        let ss = c.stages.view_of_mut()
+        std.slice.sort_by(mut ss, |a: RcStage, b: RcStage| -> Ordering {
+            if a.rec.recipe_id_hash < b.rec.recipe_id_hash {
+                Ordering.Less
+            } else if a.rec.recipe_id_hash > b.rec.recipe_id_hash {
+                Ordering.Greater
+            } else if a.seq < b.seq {
+                Ordering.Less
+            } else if a.seq > b.seq {
+                Ordering.Greater
+            } else {
+                Ordering.Equal
+            }
+        })
+    }
+
+    // Deduplicate by recipe_id_hash (last-write-wins) and compact sub-tables.
+    let recs: Vec<RecipeRecord> = Vec.with_capacity<RecipeRecord>(sn)
+    let out_slots: Vec<RecipeIngredientSlot> = Vec.with_capacity<RecipeIngredientSlot>(c.slots.len())
+    let out_atoms: Vec<IngredientAtom> = Vec.with_capacity<IngredientAtom>(c.atoms.len())
+    let out_outputs: Vec<RecipeOutput> = Vec.with_capacity<RecipeOutput>(c.outputs.len())
+    let out_shaped: Vec<ShapedPattern> = Vec.with_capacity<ShapedPattern>(c.shaped.len())
+    let out_payload: std.bytes.Bytes = std.bytes.Bytes.with_capacity(c.payload.len())
+    let src_payload: [u8] = c.payload.view_of()
+
+    let out_pairs: Vec<DpPair6432> = Vec.new<DpPair6432>()
+    let in_pairs: Vec<DpPair6432> = Vec.new<DpPair6432>()
+    let hflags: u32 = 0u32
+    let has_mtag: bool = mtag_tag_count(mtag) > 0u32
+
+    let i: u64 = 0u64
+    while i < sn {
+        if i + 1u64 == sn || c.stages[i + 1u64].rec.recipe_id_hash != c.stages[i].rec.recipe_id_hash {
+            let ridx: u32 = recs.len().to_u32()
+            let r: RecipeRecord = c.stages[i].rec
+
+            let new_io: u32 = out_slots.len().to_u32()
+            let si: u64 = r.in_off.to_u64()
+            let se: u64 = si + r.in_len.to_u64()
+            while si < se {
+                let sl: RecipeIngredientSlot = c.slots[si]
+                let new_ao: u32 = out_atoms.len().to_u32()
+                let ai: u64 = sl.atom_off.to_u64()
+                let ae: u64 = ai + sl.atom_len.to_u64()
+                while ai < ae {
+                    let at: IngredientAtom = c.atoms[ai]
+                    out_atoms.push(at)
+                    in_pairs.push(DpPair6432 { k: at.id_hash, v: ridx })
+                    if at.kind == RC_ATOM_TAG && has_mtag {
+                        let im_n: u32 = tag_member_count(mtag, .Item, at.id_hash)
+                        if im_n > 0u32 {
+                            hflags = hflags | MRCP2_FLAG_TAG_EXPANDED
+                            let mi: u32 = 0u32
+                            while mi < im_n {
+                                if tag_member_at(mtag, .Item, at.id_hash, mi) is .Some(mh) {
+                                    in_pairs.push(DpPair6432 { k: mh, v: ridx })
+                                }
+                                mi += 1u32
+                            }
+                        }
+                        let fm_n: u32 = tag_member_count(mtag, .Fluid, at.id_hash)
+                        if fm_n > 0u32 {
+                            hflags = hflags | MRCP2_FLAG_TAG_EXPANDED
+                            let fi: u32 = 0u32
+                            while fi < fm_n {
+                                if tag_member_at(mtag, .Fluid, at.id_hash, fi) is .Some(mh) {
+                                    in_pairs.push(DpPair6432 { k: mh, v: ridx })
+                                }
+                                fi += 1u32
+                            }
+                        }
+                    }
+                    ai += 1u64
+                }
+                sl.atom_off = new_ao
+                out_slots.push(sl)
+                si += 1u64
+            }
+            r.in_off = new_io
+
+            let new_oo: u32 = out_outputs.len().to_u32()
+            let oi: u64 = r.out_off.to_u64()
+            let oe: u64 = oi + r.out_len.to_u64()
+            while oi < oe {
+                let ov: RecipeOutput = c.outputs[oi]
+                out_outputs.push(ov)
+                out_pairs.push(DpPair6432 { k: ov.id_hash, v: ridx })
+                oi += 1u64
+            }
+            r.out_off = new_oo
+
+            if r.shaped_idx != NO_SHAPED_PATTERN {
+                let new_sh: u32 = out_shaped.len().to_u32()
+                out_shaped.push(c.shaped[r.shaped_idx.to_u64()])
+                r.shaped_idx = new_sh
+            }
+
+            if r.payload_len > 0u32 {
+                let new_po: u32 = out_payload.len().to_u32()
+                let po: u64 = r.payload_off.to_u64()
+                let pl: u64 = r.payload_len.to_u64()
+                out_payload.push_bytes(src_payload[po..po + pl])
+                r.payload_off = new_po
+                hflags = hflags | MRCP2_FLAG_HAS_PAYLOADS
+            }
+
+            recs.push(r)
+        }
+        i += 1u64
+    }
+
+    let (ok_keys, ok_offs, ok_edges): (Vec<u64>, Vec<u32>, Vec<u32>) = rc_build_csr(mut out_pairs)
+    let (ik_keys, ik_offs, ik_edges): (Vec<u64>, Vec<u32>, Vec<u32>) = rc_build_csr(mut in_pairs)
+
+    let rn: u64 = recs.len()
+    let sln: u64 = out_slots.len()
+    let an: u64 = out_atoms.len()
+    let on: u64 = out_outputs.len()
+    let shn: u64 = out_shaped.len()
+    let okn: u64 = ok_keys.len()
+    let oen: u64 = ok_edges.len()
+    let ikn: u64 = ik_keys.len()
+    let ien: u64 = ik_edges.len()
+    let pln: u64 = out_payload.len()
+
+    let payload_off: u64 = MRCP2_HEADER_BYTES
+        + rn * MRCP2_RECIPE_BYTES
+        + sln * MRCP2_SLOT_BYTES
+        + an * MRCP2_ATOM_BYTES
+        + on * MRCP2_OUTPUT_BYTES
+        + shn * MRCP2_SHAPED_BYTES
+        + okn * 8u64
+        + (okn + 1u64) * 4u64
+        + oen * 4u64
+        + ikn * 8u64
+        + (ikn + 1u64) * 4u64
+        + ien * 4u64
+    let total: u64 = payload_off + pln
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total)
+    out.push_u32_le(MRCP2_MAGIC)
+    out.push_u32_le(MRCP2_VERSION)
+    out.push_u32_le(rn.to_u32())
+    out.push_u32_le(sln.to_u32())
+    out.push_u32_le(an.to_u32())
+    out.push_u32_le(on.to_u32())
+    out.push_u32_le(shn.to_u32())
+    out.push_u32_le(okn.to_u32())
+    out.push_u32_le(oen.to_u32())
+    out.push_u32_le(ikn.to_u32())
+    out.push_u32_le(ien.to_u32())
+    out.push_u32_le(pln.to_u32())
+    out.push_u32_le(hflags)
+    out.push_u32_le(c.mc_code)
+    out.push_u32_le(MRCP2_HEADER_BYTES.to_u32())
+    out.push_u32_le(payload_off.to_u32())
+
+    i = 0u64
+    while i < rn {
+        let r: RecipeRecord = recs[i]
+        out.push_u64_le(r.recipe_id_hash)
+        out.push_u64_le(r.type_hash)
+        out.push_u32_le(r.in_off)
+        out.push_u32_le(r.out_off)
+        out.push_u32_le(r.shaped_idx)
+        out.push_u32_le(r.duration_ticks)
+        out.push_u32_le(r.energy_cost)
+        out.push_u32_le(r.exp_bits)
+        out.push_u32_le(r.payload_off)
+        out.push_u32_le(r.payload_len)
+        out.push_byte(r.kind)
+        out.push_byte(r.in_len)
+        out.push_byte(r.out_len)
+        out.push_byte(r.flags)
+        out.push_u32_le(r.group_hash_lo)
+        i += 1u64
+    }
+    i = 0u64
+    while i < sln {
+        let s: RecipeIngredientSlot = out_slots[i]
+        out.push_u32_le(s.atom_off)
+        out.push_u16_le(s.atom_len)
+        out.push_byte(s.slot_index)
+        out.push_byte(s.flags)
+        i += 1u64
+    }
+    i = 0u64
+    while i < an {
+        let a: IngredientAtom = out_atoms[i]
+        out.push_u64_le(a.id_hash)
+        out.push_byte(a.kind)
+        out.push_byte(a.flags)
+        out.push_u16_le(a.pad)
+        out.push_u32_le(a.count)
+        i += 1u64
+    }
+    i = 0u64
+    while i < on {
+        let o: RecipeOutput = out_outputs[i]
+        out.push_u64_le(o.id_hash)
+        out.push_u32_le(o.count)
+        out.push_u16_le(o.chance_q16)
+        out.push_byte(o.kind)
+        out.push_byte(o.flags)
+        i += 1u64
+    }
+    i = 0u64
+    while i < shn {
+        let p: ShapedPattern = out_shaped[i]
+        out.push_byte(p.grid_w)
+        out.push_byte(p.grid_h)
+        out.push_u16_le(0u16)
+        let k: u64 = 0u64
+        while k < 9u64 {
+            out.push_u32_le(p.slots[k])
+            k += 1u64
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < okn { out.push_u64_le(ok_keys[i]); i += 1u64 }
+    i = 0u64
+    while i <= okn { out.push_u32_le(ok_offs[i]); i += 1u64 }
+    i = 0u64
+    while i < oen { out.push_u32_le(ok_edges[i]); i += 1u64 }
+    i = 0u64
+    while i < ikn { out.push_u64_le(ik_keys[i]); i += 1u64 }
+    i = 0u64
+    while i <= ikn { out.push_u32_le(ik_offs[i]); i += 1u64 }
+    i = 0u64
+    while i < ien { out.push_u32_le(ik_edges[i]); i += 1u64 }
+    if pln > 0u64 {
+        out.push_bytes(out_payload.view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Zero-allocation `MRCP` v2 readers
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+priv struct RcLayout {
+    pub rn: u64,
+    pub sln: u64,
+    pub an: u64,
+    pub on: u64,
+    pub shn: u64,
+    pub okn: u64,
+    pub oen: u64,
+    pub ikn: u64,
+    pub ien: u64,
+    pub pln: u64,
+    pub slots_off: u64,
+    pub atoms_off: u64,
+    pub outputs_off: u64,
+    pub shaped_off: u64,
+    pub ok_keys_off: u64,
+    pub ok_offs_off: u64,
+    pub ok_edges_off: u64,
+    pub ik_keys_off: u64,
+    pub ik_offs_off: u64,
+    pub ik_edges_off: u64,
+    pub payload_off: u64,
+}
+
+priv fn rc_layout(raw: [u8]) -> Option<RcLayout> {
+    let n: u64 = raw.len()
+    if n < MRCP2_HEADER_BYTES { return .None }
+    if std.bytes.load_u32_le(raw, 0u64) != MRCP2_MAGIC { return .None }
+    if std.bytes.load_u32_le(raw, 4u64) != MRCP2_VERSION { return .None }
+    let rn: u64 = std.bytes.load_u32_le(raw, 8u64).to_u64()
+    let sln: u64 = std.bytes.load_u32_le(raw, 12u64).to_u64()
+    let an: u64 = std.bytes.load_u32_le(raw, 16u64).to_u64()
+    let on: u64 = std.bytes.load_u32_le(raw, 20u64).to_u64()
+    let shn: u64 = std.bytes.load_u32_le(raw, 24u64).to_u64()
+    let okn: u64 = std.bytes.load_u32_le(raw, 28u64).to_u64()
+    let oen: u64 = std.bytes.load_u32_le(raw, 32u64).to_u64()
+    let ikn: u64 = std.bytes.load_u32_le(raw, 36u64).to_u64()
+    let ien: u64 = std.bytes.load_u32_le(raw, 40u64).to_u64()
+    let pln: u64 = std.bytes.load_u32_le(raw, 44u64).to_u64()
+    if std.bytes.load_u32_le(raw, 56u64).to_u64() != MRCP2_HEADER_BYTES { return .None }
+
+    let cur: u64 = MRCP2_HEADER_BYTES
+    if rn > (n - cur) / MRCP2_RECIPE_BYTES { return .None }
+    let slots_off: u64 = cur + rn * MRCP2_RECIPE_BYTES
+    if sln > (n - slots_off) / MRCP2_SLOT_BYTES { return .None }
+    let atoms_off: u64 = slots_off + sln * MRCP2_SLOT_BYTES
+    if an > (n - atoms_off) / MRCP2_ATOM_BYTES { return .None }
+    let outputs_off: u64 = atoms_off + an * MRCP2_ATOM_BYTES
+    if on > (n - outputs_off) / MRCP2_OUTPUT_BYTES { return .None }
+    let shaped_off: u64 = outputs_off + on * MRCP2_OUTPUT_BYTES
+    if shn > (n - shaped_off) / MRCP2_SHAPED_BYTES { return .None }
+    let ok_keys_off: u64 = shaped_off + shn * MRCP2_SHAPED_BYTES
+    if okn > (n - ok_keys_off) / 8u64 { return .None }
+    let ok_offs_off: u64 = ok_keys_off + okn * 8u64
+    if okn + 1u64 > (n - ok_offs_off) / 4u64 { return .None }
+    let ok_edges_off: u64 = ok_offs_off + (okn + 1u64) * 4u64
+    if oen > (n - ok_edges_off) / 4u64 { return .None }
+    let ik_keys_off: u64 = ok_edges_off + oen * 4u64
+    if ikn > (n - ik_keys_off) / 8u64 { return .None }
+    let ik_offs_off: u64 = ik_keys_off + ikn * 8u64
+    if ikn + 1u64 > (n - ik_offs_off) / 4u64 { return .None }
+    let ik_edges_off: u64 = ik_offs_off + (ikn + 1u64) * 4u64
+    if ien > (n - ik_edges_off) / 4u64 { return .None }
+    let payload_off: u64 = ik_edges_off + ien * 4u64
+    if pln != n - payload_off { return .None }
+    if std.bytes.load_u32_le(raw, 60u64).to_u64() != payload_off { return .None }
+
+    .Some(RcLayout {
+        rn: rn, sln: sln, an: an, on: on, shn: shn,
+        okn: okn, oen: oen, ikn: ikn, ien: ien, pln: pln,
+        slots_off: slots_off, atoms_off: atoms_off, outputs_off: outputs_off, shaped_off: shaped_off,
+        ok_keys_off: ok_keys_off, ok_offs_off: ok_offs_off, ok_edges_off: ok_edges_off,
+        ik_keys_off: ik_keys_off, ik_offs_off: ik_offs_off, ik_edges_off: ik_edges_off,
+        payload_off: payload_off,
+    })
+}
+
+priv fn rc_verify_csr(raw: [u8], kn: u64, en: u64, rn: u64, keys_off: u64, offs_off: u64, edges_off: u64) -> bool {
+    if std.bytes.load_u32_le(raw, offs_off).to_u64() != 0u64 { return false }
+    let prev_k: u64 = 0u64
+    let prev_o: u64 = 0u64
+    let i: u64 = 0u64
+    while i < kn {
+        let k: u64 = std.bytes.load_u64_le(raw, keys_off + i * 8u64)
+        if i > 0u64 && k <= prev_k { return false }
+        prev_k = k
+        let next_o: u64 = std.bytes.load_u32_le(raw, offs_off + (i + 1u64) * 4u64).to_u64()
+        if next_o < prev_o || next_o > en { return false }
+        let prev_e: u32 = 0u32
+        let j: u64 = prev_o
+        while j < next_o {
+            let e: u32 = std.bytes.load_u32_le(raw, edges_off + j * 4u64)
+            if e.to_u64() >= rn || (j > prev_o && e <= prev_e) { return false }
+            prev_e = e
+            j += 1u64
+        }
+        prev_o = next_o
+        i += 1u64
+    }
+    prev_o == en
+}
+
+/// Validates an entire `MRCP` v2 (`MRC2`) buffer including both reverse CSR indexes
+/// with zero heap allocations.
+pub fn verify_mrcp2(raw: [u8]) -> bool {
+    let lay: RcLayout = match rc_layout(raw) { .Some(v) => v, .None => return false }
+    let prev_id: u64 = 0u64
+    let i: u64 = 0u64
+    while i < lay.rn {
+        let off: u64 = MRCP2_HEADER_BYTES + i * MRCP2_RECIPE_BYTES
+        let rid: u64 = std.bytes.load_u64_le(raw, off)
+        if i > 0u64 && rid <= prev_id { return false }
+        prev_id = rid
+        let io: u64 = std.bytes.load_u32_le(raw, off + 16u64).to_u64()
+        let oo: u64 = std.bytes.load_u32_le(raw, off + 20u64).to_u64()
+        let sh: u32 = std.bytes.load_u32_le(raw, off + 24u64)
+        let po: u64 = std.bytes.load_u32_le(raw, off + 40u64).to_u64()
+        let pl: u64 = std.bytes.load_u32_le(raw, off + 44u64).to_u64()
+        let rk: u8 = raw[off + 48u64]
+        let il: u64 = raw[off + 49u64].to_u64()
+        let ol: u64 = raw[off + 50u64].to_u64()
+        if rk > 9u8 || io > lay.sln || il > lay.sln - io || oo > lay.on || ol > lay.on - oo {
+            return false
+        }
+        if sh != NO_SHAPED_PATTERN && sh.to_u64() >= lay.shn { return false }
+        if po > lay.pln || pl > lay.pln - po { return false }
+        if pl > 0u64 && !std.bytes.is_valid_utf8(raw[lay.payload_off + po..lay.payload_off + po + pl]) {
+            return false
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < lay.sln {
+        let off: u64 = lay.slots_off + i * MRCP2_SLOT_BYTES
+        let ao: u64 = std.bytes.load_u32_le(raw, off).to_u64()
+        let al: u64 = std.bytes.load_u16_le(raw, off + 4u64).to_u64()
+        if ao > lay.an || al > lay.an - ao { return false }
+        i += 1u64
+    }
+    i = 0u64
+    while i < lay.shn {
+        let off: u64 = lay.shaped_off + i * MRCP2_SHAPED_BYTES
+        let gw: u8 = raw[off]
+        let gh: u8 = raw[off + 1u64]
+        if gw == 0u8 || gw > 3u8 || gh == 0u8 || gh > 3u8 { return false }
+        i += 1u64
+    }
+    if !rc_verify_csr(raw, lay.okn, lay.oen, lay.rn, lay.ok_keys_off, lay.ok_offs_off, lay.ok_edges_off) {
+        return false
+    }
+    rc_verify_csr(raw, lay.ikn, lay.ien, lay.rn, lay.ik_keys_off, lay.ik_offs_off, lay.ik_edges_off)
+}
+
+/// Returns the number of recipes stored in `raw`, or `0` if invalid.
+pub fn mrcp2_recipe_count(raw: [u8]) -> u32 {
+    match rc_layout(raw) { .Some(l) => l.rn.to_u32(), .None => 0u32 }
+}
+
+/// Returns the target Minecraft version code recorded in `raw`, or `0` if invalid.
+pub fn mrcp2_mc_code(raw: [u8]) -> u32 {
+    if rc_layout(raw) is .None { return 0u32 }
+    std.bytes.load_u32_le(raw, 52u64)
+}
+
+/// Returns the header flags word recorded in `raw`, or `0` if invalid.
+pub fn mrcp2_flags(raw: [u8]) -> u32 {
+    if rc_layout(raw) is .None { return 0u32 }
+    std.bytes.load_u32_le(raw, 48u64)
+}
+
+/// Reads the `RecipeRecord` at dense index `idx`.
+pub fn mrcp2_recipe_at(raw: [u8], idx: u32) -> Option<RecipeRecord> {
+    let lay: RcLayout = match rc_layout(raw) { .Some(v) => v, .None => return .None }
+    let i: u64 = idx.to_u64()
+    if i >= lay.rn { return .None }
+    let off: u64 = MRCP2_HEADER_BYTES + i * MRCP2_RECIPE_BYTES
+    .Some(RecipeRecord {
+        recipe_id_hash: std.bytes.load_u64_le(raw, off),
+        type_hash: std.bytes.load_u64_le(raw, off + 8u64),
+        in_off: std.bytes.load_u32_le(raw, off + 16u64),
+        out_off: std.bytes.load_u32_le(raw, off + 20u64),
+        shaped_idx: std.bytes.load_u32_le(raw, off + 24u64),
+        duration_ticks: std.bytes.load_u32_le(raw, off + 28u64),
+        energy_cost: std.bytes.load_u32_le(raw, off + 32u64),
+        exp_bits: std.bytes.load_u32_le(raw, off + 36u64),
+        payload_off: std.bytes.load_u32_le(raw, off + 40u64),
+        payload_len: std.bytes.load_u32_le(raw, off + 44u64),
+        kind: raw[off + 48u64],
+        in_len: raw[off + 49u64],
+        out_len: raw[off + 50u64],
+        flags: raw[off + 51u64],
+        group_hash_lo: std.bytes.load_u32_le(raw, off + 52u64),
+    })
+}
+
+/// Binary-searches for `recipe_id_hash` and returns its dense index (`0..recipe_count`).
+pub fn mrcp2_find_recipe(raw: [u8], recipe_id_hash: u64) -> Option<u32> {
+    let lay: RcLayout = match rc_layout(raw) { .Some(v) => v, .None => return .None }
+    let lo: u64 = 0u64
+    let hi: u64 = lay.rn
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let h: u64 = std.bytes.load_u64_le(raw, MRCP2_HEADER_BYTES + mid * MRCP2_RECIPE_BYTES)
+        if h < recipe_id_hash { lo = mid + 1u64 } else if h > recipe_id_hash { hi = mid } else { return .Some(mid.to_u32()) }
+    }
+    .None
+}
+
+/// Reads the `RecipeIngredientSlot` at global index `slot_idx`.
+pub fn mrcp2_slot_at(raw: [u8], slot_idx: u32) -> Option<RecipeIngredientSlot> {
+    let lay: RcLayout = match rc_layout(raw) { .Some(v) => v, .None => return .None }
+    let i: u64 = slot_idx.to_u64()
+    if i >= lay.sln { return .None }
+    let off: u64 = lay.slots_off + i * MRCP2_SLOT_BYTES
+    .Some(RecipeIngredientSlot {
+        atom_off: std.bytes.load_u32_le(raw, off),
+        atom_len: std.bytes.load_u16_le(raw, off + 4u64),
+        slot_index: raw[off + 6u64],
+        flags: raw[off + 7u64],
+    })
+}
+
+/// Reads the `IngredientAtom` at global index `atom_idx`.
+pub fn mrcp2_atom_at(raw: [u8], atom_idx: u32) -> Option<IngredientAtom> {
+    let lay: RcLayout = match rc_layout(raw) { .Some(v) => v, .None => return .None }
+    let i: u64 = atom_idx.to_u64()
+    if i >= lay.an { return .None }
+    let off: u64 = lay.atoms_off + i * MRCP2_ATOM_BYTES
+    .Some(IngredientAtom {
+        id_hash: std.bytes.load_u64_le(raw, off),
+        kind: raw[off + 8u64],
+        flags: raw[off + 9u64],
+        pad: std.bytes.load_u16_le(raw, off + 10u64),
+        count: std.bytes.load_u32_le(raw, off + 12u64),
+    })
+}
+
+/// Reads the `RecipeOutput` at global index `out_idx`.
+pub fn mrcp2_output_at(raw: [u8], out_idx: u32) -> Option<RecipeOutput> {
+    let lay: RcLayout = match rc_layout(raw) { .Some(v) => v, .None => return .None }
+    let i: u64 = out_idx.to_u64()
+    if i >= lay.on { return .None }
+    let off: u64 = lay.outputs_off + i * MRCP2_OUTPUT_BYTES
+    .Some(RecipeOutput {
+        id_hash: std.bytes.load_u64_le(raw, off),
+        count: std.bytes.load_u32_le(raw, off + 8u64),
+        chance_q16: std.bytes.load_u16_le(raw, off + 12u64),
+        kind: raw[off + 14u64],
+        flags: raw[off + 15u64],
+    })
+}
+
+/// Reads the `ShapedPattern` at index `shaped_idx`.
+pub fn mrcp2_shaped_at(raw: [u8], shaped_idx: u32) -> Option<ShapedPattern> {
+    let lay: RcLayout = match rc_layout(raw) { .Some(v) => v, .None => return .None }
+    let i: u64 = shaped_idx.to_u64()
+    if i >= lay.shn { return .None }
+    let off: u64 = lay.shaped_off + i * MRCP2_SHAPED_BYTES
+    let slots: [u32; 9] = [
+        std.bytes.load_u32_le(raw, off + 4u64),
+        std.bytes.load_u32_le(raw, off + 8u64),
+        std.bytes.load_u32_le(raw, off + 12u64),
+        std.bytes.load_u32_le(raw, off + 16u64),
+        std.bytes.load_u32_le(raw, off + 20u64),
+        std.bytes.load_u32_le(raw, off + 24u64),
+        std.bytes.load_u32_le(raw, off + 28u64),
+        std.bytes.load_u32_le(raw, off + 32u64),
+        std.bytes.load_u32_le(raw, off + 36u64),
+    ]
+    .Some(ShapedPattern {
+        grid_w: raw[off],
+        grid_h: raw[off + 1u64],
+        slots: slots,
+    })
+}
+
+/// Borrows the preserved compact UTF-8 JSON payload for `rec`, or returns `.None` if absent.
+pub fn mrcp2_payload(raw: [u8], rec: RecipeRecord) -> Option<[u8]> from { raw } {
+    if rec.payload_len == 0u32 { return .None }
+    let lay: RcLayout = match rc_layout(raw) { .Some(v) => v, .None => return .None }
+    let po: u64 = rec.payload_off.to_u64()
+    let pl: u64 = rec.payload_len.to_u64()
+    if po > lay.pln || pl > lay.pln - po { return .None }
+    .Some(raw[lay.payload_off + po..lay.payload_off + po + pl])
+}
+
+priv fn rc_csr_range(raw: [u8], kn: u64, en: u64, keys_off: u64, offs_off: u64, target: u64) -> Option<(u64, u64)> {
+    let lo: u64 = 0u64
+    let hi: u64 = kn
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let k: u64 = std.bytes.load_u64_le(raw, keys_off + mid * 8u64)
+        if k < target {
+            lo = mid + 1u64
+        } else if k > target {
+            hi = mid
+        } else {
+            let s: u64 = std.bytes.load_u32_le(raw, offs_off + mid * 4u64).to_u64()
+            let e: u64 = std.bytes.load_u32_le(raw, offs_off + (mid + 1u64) * 4u64).to_u64()
+            if s > e || e > en { return .None }
+            return .Some((s, e))
+        }
+    }
+    .None
+}
+
+/// Returns the number of recipes producing `item_hash` (for recipe-viewer `R` lookup).
+pub fn mrcp2_recipes_for_output_count(raw: [u8], item_hash: u64) -> u32 {
+    let lay: RcLayout = match rc_layout(raw) { .Some(v) => v, .None => return 0u32 }
+    match rc_csr_range(raw, lay.okn, lay.oen, lay.ok_keys_off, lay.ok_offs_off, item_hash) {
+        .Some((s, e)) => (e - s).to_u32(),
+        .None => 0u32,
+    }
+}
+
+/// Copies up to `out.len()` recipe indices producing `item_hash` (recipe-viewer `R` lookup)
+/// and returns the total matching recipe count.
+pub fn mrcp2_recipes_for_output_into(raw: [u8], item_hash: u64, mut out: [u32]) -> u32 {
+    let lay: RcLayout = match rc_layout(raw) { .Some(v) => v, .None => return 0u32 }
+    let (s, e): (u64, u64) = match rc_csr_range(raw, lay.okn, lay.oen, lay.ok_keys_off, lay.ok_offs_off, item_hash) {
+        .Some(v) => v,
+        .None => return 0u32,
+    }
+    let total: u64 = e - s
+    let copy_n: u64 = if total < out.len() { total } else { out.len() }
+    let i: u64 = 0u64
+    while i < copy_n {
+        out[i] = std.bytes.load_u32_le(raw, lay.ok_edges_off + (s + i) * 4u64)
+        i += 1u64
+    }
+    total.to_u32()
+}
+
+/// Returns the number of recipes consuming `item_or_tag_hash` (for recipe-viewer `U` lookup).
+pub fn mrcp2_recipes_for_input_count(raw: [u8], item_or_tag_hash: u64) -> u32 {
+    let lay: RcLayout = match rc_layout(raw) { .Some(v) => v, .None => return 0u32 }
+    match rc_csr_range(raw, lay.ikn, lay.ien, lay.ik_keys_off, lay.ik_offs_off, item_or_tag_hash) {
+        .Some((s, e)) => (e - s).to_u32(),
+        .None => 0u32,
+    }
+}
+
+/// Copies up to `out.len()` recipe indices consuming `item_or_tag_hash` (recipe-viewer `U` lookup)
+/// and returns the total matching recipe count. Includes tag-expanded hits when compiled with `mtag`.
+pub fn mrcp2_recipes_for_input_into(raw: [u8], item_or_tag_hash: u64, mut out: [u32]) -> u32 {
+    let lay: RcLayout = match rc_layout(raw) { .Some(v) => v, .None => return 0u32 }
+    let (s, e): (u64, u64) = match rc_csr_range(raw, lay.ikn, lay.ien, lay.ik_keys_off, lay.ik_offs_off, item_or_tag_hash) {
+        .Some(v) => v,
+        .None => return 0u32,
+    }
+    let total: u64 = e - s
+    let copy_n: u64 = if total < out.len() { total } else { out.len() }
+    let i: u64 = 0u64
+    while i < copy_n {
+        out[i] = std.bytes.load_u32_le(raw, lay.ik_edges_off + (s + i) * 4u64)
+        i += 1u64
+    }
+    total.to_u32()
+}
+
+/// Scans `raw` for all recipes matching serializer `type_hash`, copies up to `out.len()` indices,
+/// and returns the total match count.
+pub fn mrcp2_find_by_type_into(raw: [u8], type_hash: u64, mut out: [u32]) -> u32 {
+    let lay: RcLayout = match rc_layout(raw) { .Some(v) => v, .None => return 0u32 }
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < lay.rn {
+        let th: u64 = std.bytes.load_u64_le(raw, MRCP2_HEADER_BYTES + i * MRCP2_RECIPE_BYTES + 8u64)
+        if th == type_hash {
+            if total < out.len() {
+                out[total] = i.to_u32()
+            }
+            total += 1u64
+        }
+        i += 1u64
+    }
+    total.to_u32()
+}

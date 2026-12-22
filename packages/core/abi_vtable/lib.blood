@@ -1,0 +1,939 @@
+namespace abi_vtable
+
+// Cross-`--cdylib` C-ABI contract for dynamically loaded Marrow `.bmod` modules
+// (Tier 2, `caps: []`, depending only on `wire`).
+//
+// External user-compiled mods export a single symbol `bmod_entry` matching
+// `packages/engine/sys/c/dynload.c`:
+//
+//     typedef int64_t (*bmod_entry_fn)(uint64_t op, uint64_t a0, uint64_t a1);
+//
+// The host validates the mod's `@repr(C)` `BmodHeader` against approved hooks
+// and capabilities, then supplies a `@repr(C)` `MarrowServiceVtable` holding
+// fixed `u64` opcode-trampoline slots with C signature:
+//
+//     typedef int32_t (*marrow_svc_call_fn)(
+//         uint64_t host_ctx,
+//         uint32_t mod_slot,
+//         uint32_t op,
+//         uint64_t in_ptr,
+//         uint32_t in_len,
+//         uint64_t out_ptr,
+//         uint32_t out_cap
+//     );
+//
+// Opcode-based typed-buffer dispatch lets Marrow add SDK methods without
+// changing binary vtable slot offsets or size.
+
+// ---------------------------------------------------------------------------
+// ABI magic, version, and entry symbol
+// ---------------------------------------------------------------------------
+
+/// Four-byte magic tag `"MVT1"` (`0x4D565431`) identifying `BmodHeader` and `MarrowServiceVtable`.
+pub const ABI_VTABLE_MAGIC: u32 = 0x4D56_5431u32
+
+/// Current binary vtable ABI version (`1`, matching `wire.ABI_VERSION`).
+pub const ABI_VTABLE_VERSION: u32 = 1u32
+
+/// Exported C symbol name resolved by `msys_dyn_load_slot` in every `.bmod` library.
+pub const BMOD_ENTRY_SYMBOL: str = "bmod_entry"
+
+/// Canonical C signature of every capability-grouped service trampoline slot in `MarrowServiceVtable`.
+pub const SVC_TRAMPOLINE_SIG: str = "(host_ctx: u64, mod_slot: u32, op: u32, in_ptr: u64, in_len: u32, out_ptr: u64, out_cap: u32) -> i32"
+
+/// Bitmask covering all active lifecycle hooks defined by `wire.HOOK_ACTIVE_COUNT` (`0..44`).
+pub const VALID_HOOKS_MASK: u64 = (1u64 << wire.HOOK_ACTIVE_COUNT) - 1u64
+
+// ---------------------------------------------------------------------------
+// Service group IDs (0..10) matching the capability-split SDK
+// ---------------------------------------------------------------------------
+
+/// Service group ID 0: core `Host` frame timing, pose, dimension, config, and logging
+/// (`mc_version`, `frame`, `dt`, `time_ns`, `world_time`, `pos`, `angles`, `dim`, `cfg`, `set_cfg`, `log`).
+pub const SVC_CORE: u32 = 0u32
+
+/// Service group ID 1: `Host` keyboard, text input, pointer, scroll, and cursor grab
+/// (`key`, `tapped`, `key_mods`, `chars`, `pointer`, `mouse_down`, `scroll`, `cursor`).
+pub const SVC_INPUT: u32 = 1u32
+
+/// Service group ID 2: read-only pack asset reads (`Host.asset`).
+pub const SVC_ASSETS: u32 = 2u32
+
+/// Service group ID 3: framed channel messaging (`Host.send_to`, `send_all`, `send_tracking`, `send_server`, `recv`).
+pub const SVC_NET: u32 = 3u32
+
+/// Service group ID 4: privileged `Host` commands and mod-slot lifecycle control
+/// (`cmd`, `mod_count`, `mod_info`, `mod_id`, `mod_toggle`, `mod_reload`).
+pub const SVC_ADMIN: u32 = 4u32
+
+/// Service group ID 5: immediate-mode 2D `Ui` widgets and composition primitives.
+pub const SVC_UI: u32 = 5u32
+
+/// Service group ID 6: `Gpu` viewport, FOV, camera override, textures, instanced meshes, beams,
+/// dirty chunk marks, and material hints.
+pub const SVC_GPU: u32 = 6u32
+
+/// Service group ID 7: read-only `World` queries (`seed`, `get_block`, `raycast`, `redstone_get`,
+/// `biome_at`, `light_at`, `sees_sky`, `rain`, `thunder`, `time01`, `storage_list`, `player_*` reads, `entity_query_box`).
+pub const SVC_WORLD_READ: u32 = 7u32
+
+/// Service group ID 8: mutating `World` operations (`set_block`, `fill_box`, `redstone_set`,
+/// `chunk_force`, `emit_column`, `emit_ore`, `storage_transfer`, `player_*` writes, screens, entities,
+/// `item_drop`, `play_sound`, `spawn_particle`).
+pub const SVC_WORLD_WRITE: u32 = 8u32
+
+/// Service group ID 9: per-world opaque blob persistence (`World.save_blob`, `World.load_blob`).
+pub const SVC_SAVE: u32 = 9u32
+
+/// Service group ID 10: read-only `.clot` `Data` tables, tags, recipes, localization, and binary subtables.
+pub const SVC_DATA: u32 = 10u32
+
+/// Total number of capability-gated service groups (`SVC_CORE..=SVC_DATA`).
+pub const SVC_COUNT: u32 = 11u32
+
+// ---------------------------------------------------------------------------
+// Service capability bitmask constants (1 << SVC_*)
+// ---------------------------------------------------------------------------
+
+/// Capability bit granting access to `SVC_CORE`.
+pub const SVC_BIT_CORE: u64 = 1u64 << 0u32
+
+/// Capability bit granting access to `SVC_INPUT`.
+pub const SVC_BIT_INPUT: u64 = 1u64 << 1u32
+
+/// Capability bit granting access to `SVC_ASSETS`.
+pub const SVC_BIT_ASSETS: u64 = 1u64 << 2u32
+
+/// Capability bit granting access to `SVC_NET`.
+pub const SVC_BIT_NET: u64 = 1u64 << 3u32
+
+/// Capability bit granting access to `SVC_ADMIN`.
+pub const SVC_BIT_ADMIN: u64 = 1u64 << 4u32
+
+/// Capability bit granting access to `SVC_UI`.
+pub const SVC_BIT_UI: u64 = 1u64 << 5u32
+
+/// Capability bit granting access to `SVC_GPU`.
+pub const SVC_BIT_GPU: u64 = 1u64 << 6u32
+
+/// Capability bit granting access to `SVC_WORLD_READ`.
+pub const SVC_BIT_WORLD_READ: u64 = 1u64 << 7u32
+
+/// Capability bit granting access to `SVC_WORLD_WRITE`.
+pub const SVC_BIT_WORLD_WRITE: u64 = 1u64 << 8u32
+
+/// Capability bit granting access to `SVC_SAVE`.
+pub const SVC_BIT_SAVE: u64 = 1u64 << 9u32
+
+/// Capability bit granting access to `SVC_DATA`.
+pub const SVC_BIT_DATA: u64 = 1u64 << 10u32
+
+/// Bitmask covering all 11 service group capability bits (`0x07FF`).
+pub const SVC_ALL_MASK: u64 = 0x07FFu64
+
+// ---------------------------------------------------------------------------
+// Service trampoline return codes (i32)
+// ---------------------------------------------------------------------------
+
+/// Trampoline status: call succeeded.
+pub const SVC_ERR_OK: i32 = 0i32
+
+/// Trampoline status: mod lacks the capability bit required for this service.
+pub const SVC_ERR_DENIED: i32 = -1i32
+
+/// Trampoline status: opcode is unknown for the targeted service group.
+pub const SVC_ERR_UNKNOWN_OP: i32 = -2i32
+
+/// Trampoline status: null pointer, bad alignment, invalid length, or malformed input payload.
+pub const SVC_ERR_BAD_ARG: i32 = -3i32
+
+/// Trampoline status: caller-provided output buffer is smaller than the encoded result.
+pub const SVC_ERR_TOO_SMALL: i32 = -4i32
+
+/// Trampoline status: operation is unsupported on the active host or Minecraft version.
+pub const SVC_ERR_UNSUPPORTED: i32 = -5i32
+
+/// Trampoline status: callee trapped across the C-ABI boundary and was isolated.
+pub const SVC_ERR_TRAP: i32 = -6i32
+
+// ---------------------------------------------------------------------------
+// BmodHeader layout constants & @repr(C) struct (88 bytes, zero implicit pad)
+// ---------------------------------------------------------------------------
+
+/// Exact byte size of `BmodHeader` (`4 * 4 + 9 * 8 = 88` bytes, zero implicit padding).
+pub const BMOD_HEADER_BYTES: u64 = 88u64
+
+/// Required alignment in bytes of `BmodHeader` (`8`).
+pub const BMOD_HEADER_ALIGN: u64 = 8u64
+
+/// Byte offset of `BmodHeader.magic` (`u32`, `0x00`).
+pub const BMOD_OFF_MAGIC: u64 = 0u64
+
+/// Byte offset of `BmodHeader.abi_version` (`u32`, `0x04`).
+pub const BMOD_OFF_ABI_VERSION: u64 = 4u64
+
+/// Byte offset of `BmodHeader.struct_size` (`u32`, `0x08`).
+pub const BMOD_OFF_STRUCT_SIZE: u64 = 8u64
+
+/// Byte offset of `BmodHeader.reserved` (`u32`, `0x0C`, must be `0`).
+pub const BMOD_OFF_RESERVED: u64 = 12u64
+
+/// Byte offset of `BmodHeader.hooks_mask` (`u64`, `0x10`).
+pub const BMOD_OFF_HOOKS_MASK: u64 = 16u64
+
+/// Byte offset of `BmodHeader.caps_required` (`u64`, `0x18`).
+pub const BMOD_OFF_CAPS_REQUIRED: u64 = 24u64
+
+/// Byte offset of `BmodHeader.mod_id_hash` (`u64`, `0x20`).
+pub const BMOD_OFF_MOD_ID_HASH: u64 = 32u64
+
+/// Byte offset of `BmodHeader.fn_init` (`u64`, `0x28`).
+pub const BMOD_OFF_FN_INIT: u64 = 40u64
+
+/// Byte offset of `BmodHeader.fn_dispatch` (`u64`, `0x30`).
+pub const BMOD_OFF_FN_DISPATCH: u64 = 48u64
+
+/// Byte offset of `BmodHeader.fn_shutdown` (`u64`, `0x38`).
+pub const BMOD_OFF_FN_SHUTDOWN: u64 = 56u64
+
+/// Byte offset of `BmodHeader.fn_query` (`u64`, `0x40`).
+pub const BMOD_OFF_FN_QUERY: u64 = 64u64
+
+/// Byte offset of `BmodHeader.fn_save` (`u64`, `0x48`).
+pub const BMOD_OFF_FN_SAVE: u64 = 72u64
+
+/// Byte offset of `BmodHeader.fn_load` (`u64`, `0x50`).
+pub const BMOD_OFF_FN_LOAD: u64 = 80u64
+
+/// Static `@repr(C)` descriptor exported by a dynamically loaded `.bmod` library (`88` bytes).
+///
+/// Intentionally omits `@derive(Copy)` because its size exceeds the inline-copy threshold;
+/// pass by read borrow or duplicate explicitly with `bmod_header_clone`.
+@repr(C)
+@derive(Eq)
+pub struct BmodHeader {
+    /// Must equal `ABI_VTABLE_MAGIC` (`0x4D565431`, `"MVT1"`).
+    pub magic: u32
+    /// Must equal `ABI_VTABLE_VERSION` (`1`).
+    pub abi_version: u32
+    /// Must equal `BMOD_HEADER_BYTES` (`88`).
+    pub struct_size: u32
+    /// Explicit alignment padding; must be `0` in ABI v1.
+    pub reserved: u32
+    /// Bitmask of lifecycle hooks (`wire.HOOK_*`) subscribed to by this mod.
+    pub hooks_mask: u64
+    /// Bitmask of capabilities (`SVC_BIT_*`) requested by this mod at load time.
+    pub caps_required: u64
+    /// `xxh64(mod_id, 0)` identifying the mod without heap strings across FFI.
+    pub mod_id_hash: u64
+    /// Optional function pointer address for mod initialization (`0` if unused).
+    pub fn_init: u64
+    /// Required function pointer address for hook dispatch (must be non-zero).
+    pub fn_dispatch: u64
+    /// Optional function pointer address for graceful shutdown (`0` if unused).
+    pub fn_shutdown: u64
+    /// Optional function pointer address for structured mod queries (`0` if unused).
+    pub fn_query: u64
+    /// Optional function pointer address for hot-reload state serialization (`0` if unused).
+    pub fn_save: u64
+    /// Optional function pointer address for hot-reload state deserialization (`0` if unused).
+    pub fn_load: u64
+}
+
+// ---------------------------------------------------------------------------
+// MarrowServiceVtable layout constants & @repr(C) struct (152 bytes)
+// ---------------------------------------------------------------------------
+
+/// Exact byte size of `MarrowServiceVtable` (`4 * 4 + 3 * 8 + 2 * 4 + 13 * 8 = 152` bytes).
+pub const VTABLE_BYTES: u64 = 152u64
+
+/// Required alignment in bytes of `MarrowServiceVtable` (`8`).
+pub const VTABLE_ALIGN: u64 = 8u64
+
+/// Total number of `u64` function-pointer slots in `MarrowServiceVtable` (`11` services + `log` + `alloc_scratch`).
+pub const VTABLE_FN_SLOT_COUNT: u32 = 13u32
+
+/// Byte offset of `MarrowServiceVtable.magic` (`u32`, `0x00`).
+pub const VTABLE_OFF_MAGIC: u64 = 0u64
+
+/// Byte offset of `MarrowServiceVtable.abi_version` (`u32`, `0x04`).
+pub const VTABLE_OFF_ABI_VERSION: u64 = 4u64
+
+/// Byte offset of `MarrowServiceVtable.struct_size` (`u32`, `0x08`).
+pub const VTABLE_OFF_STRUCT_SIZE: u64 = 8u64
+
+/// Byte offset of `MarrowServiceVtable.mod_slot` (`u32`, `0x0C`).
+pub const VTABLE_OFF_MOD_SLOT: u64 = 12u64
+
+/// Byte offset of `MarrowServiceVtable.granted_caps` (`u64`, `0x10`).
+pub const VTABLE_OFF_GRANTED_CAPS: u64 = 16u64
+
+/// Byte offset of `MarrowServiceVtable.host_ctx` (`u64`, `0x18`).
+pub const VTABLE_OFF_HOST_CTX: u64 = 24u64
+
+/// Byte offset of `MarrowServiceVtable.host_caps_mask` (`u64`, `0x20`).
+pub const VTABLE_OFF_HOST_CAPS_MASK: u64 = 32u64
+
+/// Byte offset of `MarrowServiceVtable.mc_code` (`u32`, `0x28`).
+pub const VTABLE_OFF_MC_CODE: u64 = 40u64
+
+/// Byte offset of `MarrowServiceVtable.reserved` (`u32`, `0x2C`, must be `0`).
+pub const VTABLE_OFF_RESERVED: u64 = 44u64
+
+/// Byte offset of `MarrowServiceVtable.fn_core_call` (`u64`, `0x30`).
+pub const VTABLE_OFF_FN_CORE_CALL: u64 = 48u64
+
+/// Byte offset of `MarrowServiceVtable.fn_input_call` (`u64`, `0x38`).
+pub const VTABLE_OFF_FN_INPUT_CALL: u64 = 56u64
+
+/// Byte offset of `MarrowServiceVtable.fn_assets_call` (`u64`, `0x40`).
+pub const VTABLE_OFF_FN_ASSETS_CALL: u64 = 64u64
+
+/// Byte offset of `MarrowServiceVtable.fn_net_call` (`u64`, `0x48`).
+pub const VTABLE_OFF_FN_NET_CALL: u64 = 72u64
+
+/// Byte offset of `MarrowServiceVtable.fn_admin_call` (`u64`, `0x50`).
+pub const VTABLE_OFF_FN_ADMIN_CALL: u64 = 80u64
+
+/// Byte offset of `MarrowServiceVtable.fn_ui_call` (`u64`, `0x58`).
+pub const VTABLE_OFF_FN_UI_CALL: u64 = 88u64
+
+/// Byte offset of `MarrowServiceVtable.fn_gpu_call` (`u64`, `0x60`).
+pub const VTABLE_OFF_FN_GPU_CALL: u64 = 96u64
+
+/// Byte offset of `MarrowServiceVtable.fn_world_read_call` (`u64`, `0x68`).
+pub const VTABLE_OFF_FN_WORLD_READ_CALL: u64 = 104u64
+
+/// Byte offset of `MarrowServiceVtable.fn_world_write_call` (`u64`, `0x70`).
+pub const VTABLE_OFF_FN_WORLD_WRITE_CALL: u64 = 112u64
+
+/// Byte offset of `MarrowServiceVtable.fn_save_call` (`u64`, `0x78`).
+pub const VTABLE_OFF_FN_SAVE_CALL: u64 = 120u64
+
+/// Byte offset of `MarrowServiceVtable.fn_data_call` (`u64`, `0x80`).
+pub const VTABLE_OFF_FN_DATA_CALL: u64 = 128u64
+
+/// Byte offset of `MarrowServiceVtable.fn_log_call` (`u64`, `0x88`).
+pub const VTABLE_OFF_FN_LOG_CALL: u64 = 136u64
+
+/// Byte offset of `MarrowServiceVtable.fn_alloc_scratch` (`u64`, `0x90`).
+pub const VTABLE_OFF_FN_ALLOC_SCRATCH: u64 = 144u64
+
+/// Host-provided `@repr(C)` service dispatch table handed to a dynamic `.bmod` (`152` bytes).
+///
+/// Each `fn_*_call` slot holds the raw address of an opcode-based typed-buffer trampoline
+/// matching `SVC_TRAMPOLINE_SIG`:
+/// `(host_ctx: u64, mod_slot: u32, op: u32, in_ptr: u64, in_len: u32, out_ptr: u64, out_cap: u32) -> i32`.
+/// Adding SDK methods allocates a new `op` code instead of altering this struct's ABI layout.
+/// Intentionally omits `@derive(Copy)` because its size exceeds the inline-copy threshold.
+@repr(C)
+@derive(Eq)
+pub struct MarrowServiceVtable {
+    /// Must equal `ABI_VTABLE_MAGIC` (`0x4D565431`, `"MVT1"`).
+    pub magic: u32
+    /// Must equal `ABI_VTABLE_VERSION` (`1`).
+    pub abi_version: u32
+    /// Must equal `VTABLE_BYTES` (`152`).
+    pub struct_size: u32
+    /// Zero-based dynamic mod slot assigned by the runtime (`0..255` in `dynload.c`).
+    pub mod_slot: u32
+    /// Bitmask of service capabilities (`SVC_BIT_*`) granted to this mod instance.
+    pub granted_caps: u64
+    /// Opaque host runtime context pointer passed back as the first trampoline argument.
+    pub host_ctx: u64
+    /// Bitmask of service capabilities (`SVC_BIT_*`) supported by the active host runtime.
+    pub host_caps_mask: u64
+    /// Packed Minecraft version code (for example `wire.MC_1_7_10`, `MC_1_21_1`, `MC_26_1_2`).
+    pub mc_code: u32
+    /// Explicit alignment padding; must be `0` in ABI v1.
+    pub reserved: u32
+    /// Trampoline pointer for `SVC_CORE` calls (`0` if unavailable or denied).
+    pub fn_core_call: u64
+    /// Trampoline pointer for `SVC_INPUT` calls (`0` if unavailable or denied).
+    pub fn_input_call: u64
+    /// Trampoline pointer for `SVC_ASSETS` calls (`0` if unavailable or denied).
+    pub fn_assets_call: u64
+    /// Trampoline pointer for `SVC_NET` calls (`0` if unavailable or denied).
+    pub fn_net_call: u64
+    /// Trampoline pointer for `SVC_ADMIN` calls (`0` if unavailable or denied).
+    pub fn_admin_call: u64
+    /// Trampoline pointer for `SVC_UI` calls (`0` if unavailable or denied).
+    pub fn_ui_call: u64
+    /// Trampoline pointer for `SVC_GPU` calls (`0` if unavailable or denied).
+    pub fn_gpu_call: u64
+    /// Trampoline pointer for `SVC_WORLD_READ` calls (`0` if unavailable or denied).
+    pub fn_world_read_call: u64
+    /// Trampoline pointer for `SVC_WORLD_WRITE` calls (`0` if unavailable or denied).
+    pub fn_world_write_call: u64
+    /// Trampoline pointer for `SVC_SAVE` calls (`0` if unavailable or denied).
+    pub fn_save_call: u64
+    /// Trampoline pointer for `SVC_DATA` calls (`0` if unavailable or denied).
+    pub fn_data_call: u64
+    /// Direct host logging trampoline pointer for fast diagnostics (`0` if unavailable).
+    pub fn_log_call: u64
+    /// Direct host scratch-buffer allocator trampoline pointer (`0` if unavailable).
+    pub fn_alloc_scratch: u64
+}
+
+// ---------------------------------------------------------------------------
+// Validation errors and capability-check policy
+// ---------------------------------------------------------------------------
+
+/// Validation status returned by `check_bmod_load`, `check_service_vtable`, and byte validators.
+@derive(Copy, Eq)
+pub enum VtableErr {
+    /// Descriptor passed every structural, version, hook, and capability check.
+    Ok
+    /// Input buffer was shorter than `BMOD_HEADER_BYTES` or `VTABLE_BYTES`.
+    Truncated
+    /// `magic` did not match `ABI_VTABLE_MAGIC`.
+    BadMagic
+    /// `abi_version` did not match `ABI_VTABLE_VERSION`.
+    BadVersion
+    /// `struct_size` did not match `BMOD_HEADER_BYTES` or `VTABLE_BYTES`.
+    BadSize
+    /// `reserved` was non-zero.
+    ReservedNonZero
+    /// `BmodHeader.fn_dispatch` was null (`0`).
+    NullDispatch
+    /// `BmodHeader.hooks_mask` contained bits outside `valid_hooks`.
+    UnknownHooks
+    /// Requested or granted capabilities exceeded the allowed capability mask.
+    CapsDenied
+    /// A granted service bit in `MarrowServiceVtable` mapped to a null (`0`) trampoline pointer.
+    NullServiceSlot
+}
+
+/// Reusable capability and hook policy bound to a single host mod slot.
+@derive(Copy, Eq)
+pub struct VtableCapsCheck {
+    /// Maximum capability bitmask the host approves for this mod.
+    pub allowed_caps: u64
+    /// Bitmask of lifecycle hooks recognized by the active host runtime.
+    pub valid_hooks: u64
+    /// Effective capability bitmask currently granted to the loaded mod instance.
+    pub granted_caps: u64
+}
+
+/// Constructs a `VtableCapsCheck` policy from `allowed_caps`, `valid_hooks`, and `granted_caps`.
+pub fn vtable_caps_check(allowed_caps: u64, valid_hooks: u64, granted_caps: u64) -> VtableCapsCheck {
+    VtableCapsCheck { allowed_caps, valid_hooks, granted_caps }
+}
+
+/// Validates `hdr` against `policy.allowed_caps` and `policy.valid_hooks`.
+pub fn VtableCapsCheck.check_load(policy: VtableCapsCheck, hdr: BmodHeader) -> VtableErr {
+    check_bmod_load(hdr, policy.allowed_caps, policy.valid_hooks)
+}
+
+/// Returns `true` only when `svc_id` is authorized by both `policy.granted_caps` and `policy.allowed_caps`.
+pub fn VtableCapsCheck.allows_op(policy: VtableCapsCheck, svc_id: u32) -> bool {
+    op_is_allowed(svc_id, policy.granted_caps & policy.allowed_caps)
+}
+
+// ---------------------------------------------------------------------------
+// Service capability helpers
+// ---------------------------------------------------------------------------
+
+/// Returns the capability bitmask (`1 << svc_id`) for `svc_id` in `0..SVC_COUNT`, or `0` if unknown.
+pub fn svc_cap_bit(svc_id: u32) -> u64 {
+    if svc_id >= SVC_COUNT {
+        return 0u64
+    }
+    1u64 << svc_id.to_u64()
+}
+
+/// Returns the lowercase canonical name for `svc_id` in `0..SVC_COUNT`, or `""` if unknown.
+pub fn svc_name(svc_id: u32) -> str {
+    match svc_id {
+        0u32 => "core",
+        1u32 => "input",
+        2u32 => "assets",
+        3u32 => "net",
+        4u32 => "admin",
+        5u32 => "ui",
+        6u32 => "gpu",
+        7u32 => "world_read",
+        8u32 => "world_write",
+        9u32 => "save",
+        10u32 => "data",
+        _ => "",
+    }
+}
+
+/// Returns a stable short ASCII label for `err`.
+pub fn vtable_err_name(err: VtableErr) -> str {
+    match err {
+        .Ok => "ok",
+        .Truncated => "truncated",
+        .BadMagic => "bad_magic",
+        .BadVersion => "bad_version",
+        .BadSize => "bad_size",
+        .ReservedNonZero => "reserved_non_zero",
+        .NullDispatch => "null_dispatch",
+        .UnknownHooks => "unknown_hooks",
+        .CapsDenied => "caps_denied",
+        .NullServiceSlot => "null_service_slot",
+    }
+}
+
+/// Returns `true` when `svc_id` is a valid service group (`0..SVC_COUNT`) and its
+/// capability bit is present in `granted_caps`. Unknown service IDs always fail closed.
+pub fn op_is_allowed(svc_id: u32, granted_caps: u64) -> bool {
+    let bit: u64 = svc_cap_bit(svc_id)
+    bit != 0u64 && (granted_caps & bit) != 0u64
+}
+
+/// Validates a `BmodHeader` before admitting a dynamic `.bmod` library into a runtime slot.
+///
+/// Rejects bad `magic`, `abi_version`, or `struct_size`, non-zero `reserved`, null `fn_dispatch`,
+/// hook bits outside `valid_hooks`, and capability bits outside `allowed_caps`.
+pub fn check_bmod_load(hdr: BmodHeader, allowed_caps: u64, valid_hooks: u64) -> VtableErr {
+    if hdr.magic != ABI_VTABLE_MAGIC {
+        return .BadMagic
+    }
+    if hdr.abi_version != ABI_VTABLE_VERSION {
+        return .BadVersion
+    }
+    if hdr.struct_size.to_u64() != BMOD_HEADER_BYTES {
+        return .BadSize
+    }
+    if hdr.reserved != 0u32 {
+        return .ReservedNonZero
+    }
+    if hdr.fn_dispatch == 0u64 {
+        return .NullDispatch
+    }
+    if (hdr.hooks_mask & (~valid_hooks)) != 0u64 {
+        return .UnknownHooks
+    }
+    if (hdr.caps_required & (~allowed_caps)) != 0u64 {
+        return .CapsDenied
+    }
+    .Ok
+}
+
+// ---------------------------------------------------------------------------
+// BmodHeader constructors, clone, and little-endian wire codec
+// ---------------------------------------------------------------------------
+
+/// Returns a `BmodHeader` pre-filled with `ABI_VTABLE_MAGIC`, `ABI_VTABLE_VERSION`,
+/// `BMOD_HEADER_BYTES`, and all remaining fields zeroed.
+pub fn bmod_header_empty() -> BmodHeader {
+    BmodHeader {
+        magic: ABI_VTABLE_MAGIC
+        abi_version: ABI_VTABLE_VERSION
+        struct_size: BMOD_HEADER_BYTES.to_u32()
+        reserved: 0u32
+        hooks_mask: 0u64
+        caps_required: 0u64
+        mod_id_hash: 0u64
+        fn_init: 0u64
+        fn_dispatch: 0u64
+        fn_shutdown: 0u64
+        fn_query: 0u64
+        fn_save: 0u64
+        fn_load: 0u64
+    }
+}
+
+/// Returns an explicit copy of `hdr` without triggering implicit large-struct copies.
+pub fn bmod_header_clone(hdr: BmodHeader) -> BmodHeader {
+    BmodHeader {
+        magic: hdr.magic
+        abi_version: hdr.abi_version
+        struct_size: hdr.struct_size
+        reserved: hdr.reserved
+        hooks_mask: hdr.hooks_mask
+        caps_required: hdr.caps_required
+        mod_id_hash: hdr.mod_id_hash
+        fn_init: hdr.fn_init
+        fn_dispatch: hdr.fn_dispatch
+        fn_shutdown: hdr.fn_shutdown
+        fn_query: hdr.fn_query
+        fn_save: hdr.fn_save
+        fn_load: hdr.fn_load
+    }
+}
+
+/// Encodes `hdr` in little-endian wire order into the first `BMOD_HEADER_BYTES` of `out`
+/// using `wire` endian helpers. Returns `false` if `out.len() < BMOD_HEADER_BYTES`.
+pub fn bmod_header_encode(hdr: BmodHeader, mut out: [u8]) -> bool {
+    if out.len() < BMOD_HEADER_BYTES {
+        return false
+    }
+    wire.put_u32_le(mut out, BMOD_OFF_MAGIC, hdr.magic)
+    wire.put_u32_le(mut out, BMOD_OFF_ABI_VERSION, hdr.abi_version)
+    wire.put_u32_le(mut out, BMOD_OFF_STRUCT_SIZE, hdr.struct_size)
+    wire.put_u32_le(mut out, BMOD_OFF_RESERVED, hdr.reserved)
+    wire.put_u64_le(mut out, BMOD_OFF_HOOKS_MASK, hdr.hooks_mask)
+    wire.put_u64_le(mut out, BMOD_OFF_CAPS_REQUIRED, hdr.caps_required)
+    wire.put_u64_le(mut out, BMOD_OFF_MOD_ID_HASH, hdr.mod_id_hash)
+    wire.put_u64_le(mut out, BMOD_OFF_FN_INIT, hdr.fn_init)
+    wire.put_u64_le(mut out, BMOD_OFF_FN_DISPATCH, hdr.fn_dispatch)
+    wire.put_u64_le(mut out, BMOD_OFF_FN_SHUTDOWN, hdr.fn_shutdown)
+    wire.put_u64_le(mut out, BMOD_OFF_FN_QUERY, hdr.fn_query)
+    wire.put_u64_le(mut out, BMOD_OFF_FN_SAVE, hdr.fn_save)
+    wire.put_u64_le(mut out, BMOD_OFF_FN_LOAD, hdr.fn_load)
+    true
+}
+
+/// Decodes a little-endian `BmodHeader` from the first `BMOD_HEADER_BYTES` of `src`
+/// using `wire` endian helpers. Returns `.None` if `src.len() < BMOD_HEADER_BYTES`.
+///
+/// Call `check_bmod_load` on the decoded header (or use `bmod_header_validate_bytes`)
+/// before trusting any field.
+pub fn bmod_header_decode(src: [u8]) -> Option<BmodHeader> {
+    if src.len() < BMOD_HEADER_BYTES {
+        return .None
+    }
+    .Some(BmodHeader {
+        magic: wire.get_u32_le(src, BMOD_OFF_MAGIC)
+        abi_version: wire.get_u32_le(src, BMOD_OFF_ABI_VERSION)
+        struct_size: wire.get_u32_le(src, BMOD_OFF_STRUCT_SIZE)
+        reserved: wire.get_u32_le(src, BMOD_OFF_RESERVED)
+        hooks_mask: wire.get_u64_le(src, BMOD_OFF_HOOKS_MASK)
+        caps_required: wire.get_u64_le(src, BMOD_OFF_CAPS_REQUIRED)
+        mod_id_hash: wire.get_u64_le(src, BMOD_OFF_MOD_ID_HASH)
+        fn_init: wire.get_u64_le(src, BMOD_OFF_FN_INIT)
+        fn_dispatch: wire.get_u64_le(src, BMOD_OFF_FN_DISPATCH)
+        fn_shutdown: wire.get_u64_le(src, BMOD_OFF_FN_SHUTDOWN)
+        fn_query: wire.get_u64_le(src, BMOD_OFF_FN_QUERY)
+        fn_save: wire.get_u64_le(src, BMOD_OFF_FN_SAVE)
+        fn_load: wire.get_u64_le(src, BMOD_OFF_FN_LOAD)
+    })
+}
+
+/// Decodes and validates a little-endian `BmodHeader` directly from `src` with zero allocation.
+pub fn bmod_header_validate_bytes(src: [u8], allowed_caps: u64, valid_hooks: u64) -> VtableErr {
+    match bmod_header_decode(src) {
+        .Some(hdr) => check_bmod_load(hdr, allowed_caps, valid_hooks),
+        .None => .Truncated,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MarrowServiceVtable constructors, clone, slot lookup, and LE wire codec
+// ---------------------------------------------------------------------------
+
+/// Returns a `MarrowServiceVtable` pre-filled with `ABI_VTABLE_MAGIC`, `ABI_VTABLE_VERSION`,
+/// `VTABLE_BYTES`, and all remaining fields zeroed.
+pub fn vtable_empty() -> MarrowServiceVtable {
+    MarrowServiceVtable {
+        magic: ABI_VTABLE_MAGIC
+        abi_version: ABI_VTABLE_VERSION
+        struct_size: VTABLE_BYTES.to_u32()
+        mod_slot: 0u32
+        granted_caps: 0u64
+        host_ctx: 0u64
+        host_caps_mask: 0u64
+        mc_code: 0u32
+        reserved: 0u32
+        fn_core_call: 0u64
+        fn_input_call: 0u64
+        fn_assets_call: 0u64
+        fn_net_call: 0u64
+        fn_admin_call: 0u64
+        fn_ui_call: 0u64
+        fn_gpu_call: 0u64
+        fn_world_read_call: 0u64
+        fn_world_write_call: 0u64
+        fn_save_call: 0u64
+        fn_data_call: 0u64
+        fn_log_call: 0u64
+        fn_alloc_scratch: 0u64
+    }
+}
+
+/// Returns an explicit copy of `vt` without triggering implicit large-struct copies.
+pub fn vtable_clone(vt: MarrowServiceVtable) -> MarrowServiceVtable {
+    MarrowServiceVtable {
+        magic: vt.magic
+        abi_version: vt.abi_version
+        struct_size: vt.struct_size
+        mod_slot: vt.mod_slot
+        granted_caps: vt.granted_caps
+        host_ctx: vt.host_ctx
+        host_caps_mask: vt.host_caps_mask
+        mc_code: vt.mc_code
+        reserved: vt.reserved
+        fn_core_call: vt.fn_core_call
+        fn_input_call: vt.fn_input_call
+        fn_assets_call: vt.fn_assets_call
+        fn_net_call: vt.fn_net_call
+        fn_admin_call: vt.fn_admin_call
+        fn_ui_call: vt.fn_ui_call
+        fn_gpu_call: vt.fn_gpu_call
+        fn_world_read_call: vt.fn_world_read_call
+        fn_world_write_call: vt.fn_world_write_call
+        fn_save_call: vt.fn_save_call
+        fn_data_call: vt.fn_data_call
+        fn_log_call: vt.fn_log_call
+        fn_alloc_scratch: vt.fn_alloc_scratch
+    }
+}
+
+/// Returns the raw trampoline pointer stored for `svc_id` (`0..SVC_COUNT`), or `0` if out of range.
+pub fn vtable_slot_fn(vt: MarrowServiceVtable, svc_id: u32) -> u64 {
+    match svc_id {
+        0u32 => vt.fn_core_call,
+        1u32 => vt.fn_input_call,
+        2u32 => vt.fn_assets_call,
+        3u32 => vt.fn_net_call,
+        4u32 => vt.fn_admin_call,
+        5u32 => vt.fn_ui_call,
+        6u32 => vt.fn_gpu_call,
+        7u32 => vt.fn_world_read_call,
+        8u32 => vt.fn_world_write_call,
+        9u32 => vt.fn_save_call,
+        10u32 => vt.fn_data_call,
+        _ => 0u64,
+    }
+}
+
+/// Returns the trampoline pointer for `svc_id` only when `op_is_allowed(svc_id, vt.granted_caps)`
+/// is `true`; otherwise returns `0`.
+pub fn vtable_checked_fn(vt: MarrowServiceVtable, svc_id: u32) -> u64 {
+    if !op_is_allowed(svc_id, vt.granted_caps) {
+        return 0u64
+    }
+    vtable_slot_fn(vt, svc_id)
+}
+
+/// Validates a host-provided `MarrowServiceVtable`.
+///
+/// Rejects bad `magic`, `abi_version`, or `struct_size`, non-zero `reserved`, `granted_caps`
+/// bits outside `host_caps_mask`, and any granted service (`0..SVC_COUNT`) whose trampoline slot is `0`.
+pub fn check_service_vtable(vt: MarrowServiceVtable) -> VtableErr {
+    if vt.magic != ABI_VTABLE_MAGIC {
+        return .BadMagic
+    }
+    if vt.abi_version != ABI_VTABLE_VERSION {
+        return .BadVersion
+    }
+    if vt.struct_size.to_u64() != VTABLE_BYTES {
+        return .BadSize
+    }
+    if vt.reserved != 0u32 {
+        return .ReservedNonZero
+    }
+    if (vt.granted_caps & (~vt.host_caps_mask)) != 0u64 {
+        return .CapsDenied
+    }
+    let svc: u32 = 0u32
+    while svc < SVC_COUNT {
+        if op_is_allowed(svc, vt.granted_caps) && vtable_slot_fn(vt, svc) == 0u64 {
+            return .NullServiceSlot
+        }
+        svc += 1u32
+    }
+    .Ok
+}
+
+/// Encodes `vt` in little-endian wire order into the first `VTABLE_BYTES` of `out`
+/// using `wire` endian helpers. Returns `false` if `out.len() < VTABLE_BYTES`.
+pub fn vtable_encode(vt: MarrowServiceVtable, mut out: [u8]) -> bool {
+    if out.len() < VTABLE_BYTES {
+        return false
+    }
+    wire.put_u32_le(mut out, VTABLE_OFF_MAGIC, vt.magic)
+    wire.put_u32_le(mut out, VTABLE_OFF_ABI_VERSION, vt.abi_version)
+    wire.put_u32_le(mut out, VTABLE_OFF_STRUCT_SIZE, vt.struct_size)
+    wire.put_u32_le(mut out, VTABLE_OFF_MOD_SLOT, vt.mod_slot)
+    wire.put_u64_le(mut out, VTABLE_OFF_GRANTED_CAPS, vt.granted_caps)
+    wire.put_u64_le(mut out, VTABLE_OFF_HOST_CTX, vt.host_ctx)
+    wire.put_u64_le(mut out, VTABLE_OFF_HOST_CAPS_MASK, vt.host_caps_mask)
+    wire.put_u32_le(mut out, VTABLE_OFF_MC_CODE, vt.mc_code)
+    wire.put_u32_le(mut out, VTABLE_OFF_RESERVED, vt.reserved)
+    wire.put_u64_le(mut out, VTABLE_OFF_FN_CORE_CALL, vt.fn_core_call)
+    wire.put_u64_le(mut out, VTABLE_OFF_FN_INPUT_CALL, vt.fn_input_call)
+    wire.put_u64_le(mut out, VTABLE_OFF_FN_ASSETS_CALL, vt.fn_assets_call)
+    wire.put_u64_le(mut out, VTABLE_OFF_FN_NET_CALL, vt.fn_net_call)
+    wire.put_u64_le(mut out, VTABLE_OFF_FN_ADMIN_CALL, vt.fn_admin_call)
+    wire.put_u64_le(mut out, VTABLE_OFF_FN_UI_CALL, vt.fn_ui_call)
+    wire.put_u64_le(mut out, VTABLE_OFF_FN_GPU_CALL, vt.fn_gpu_call)
+    wire.put_u64_le(mut out, VTABLE_OFF_FN_WORLD_READ_CALL, vt.fn_world_read_call)
+    wire.put_u64_le(mut out, VTABLE_OFF_FN_WORLD_WRITE_CALL, vt.fn_world_write_call)
+    wire.put_u64_le(mut out, VTABLE_OFF_FN_SAVE_CALL, vt.fn_save_call)
+    wire.put_u64_le(mut out, VTABLE_OFF_FN_DATA_CALL, vt.fn_data_call)
+    wire.put_u64_le(mut out, VTABLE_OFF_FN_LOG_CALL, vt.fn_log_call)
+    wire.put_u64_le(mut out, VTABLE_OFF_FN_ALLOC_SCRATCH, vt.fn_alloc_scratch)
+    true
+}
+
+/// Decodes a little-endian `MarrowServiceVtable` from the first `VTABLE_BYTES` of `src`
+/// using `wire` endian helpers. Returns `.None` if `src.len() < VTABLE_BYTES`.
+pub fn vtable_decode(src: [u8]) -> Option<MarrowServiceVtable> {
+    if src.len() < VTABLE_BYTES {
+        return .None
+    }
+    .Some(MarrowServiceVtable {
+        magic: wire.get_u32_le(src, VTABLE_OFF_MAGIC)
+        abi_version: wire.get_u32_le(src, VTABLE_OFF_ABI_VERSION)
+        struct_size: wire.get_u32_le(src, VTABLE_OFF_STRUCT_SIZE)
+        mod_slot: wire.get_u32_le(src, VTABLE_OFF_MOD_SLOT)
+        granted_caps: wire.get_u64_le(src, VTABLE_OFF_GRANTED_CAPS)
+        host_ctx: wire.get_u64_le(src, VTABLE_OFF_HOST_CTX)
+        host_caps_mask: wire.get_u64_le(src, VTABLE_OFF_HOST_CAPS_MASK)
+        mc_code: wire.get_u32_le(src, VTABLE_OFF_MC_CODE)
+        reserved: wire.get_u32_le(src, VTABLE_OFF_RESERVED)
+        fn_core_call: wire.get_u64_le(src, VTABLE_OFF_FN_CORE_CALL)
+        fn_input_call: wire.get_u64_le(src, VTABLE_OFF_FN_INPUT_CALL)
+        fn_assets_call: wire.get_u64_le(src, VTABLE_OFF_FN_ASSETS_CALL)
+        fn_net_call: wire.get_u64_le(src, VTABLE_OFF_FN_NET_CALL)
+        fn_admin_call: wire.get_u64_le(src, VTABLE_OFF_FN_ADMIN_CALL)
+        fn_ui_call: wire.get_u64_le(src, VTABLE_OFF_FN_UI_CALL)
+        fn_gpu_call: wire.get_u64_le(src, VTABLE_OFF_FN_GPU_CALL)
+        fn_world_read_call: wire.get_u64_le(src, VTABLE_OFF_FN_WORLD_READ_CALL)
+        fn_world_write_call: wire.get_u64_le(src, VTABLE_OFF_FN_WORLD_WRITE_CALL)
+        fn_save_call: wire.get_u64_le(src, VTABLE_OFF_FN_SAVE_CALL)
+        fn_data_call: wire.get_u64_le(src, VTABLE_OFF_FN_DATA_CALL)
+        fn_log_call: wire.get_u64_le(src, VTABLE_OFF_FN_LOG_CALL)
+        fn_alloc_scratch: wire.get_u64_le(src, VTABLE_OFF_FN_ALLOC_SCRATCH)
+    })
+}
+
+/// Decodes and validates a little-endian `MarrowServiceVtable` directly from `src` with zero allocation.
+pub fn vtable_validate_bytes(src: [u8]) -> VtableErr {
+    match vtable_decode(src) {
+        .Some(vt) => check_service_vtable(vt),
+        .None => .Truncated,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Entrypoint boilerplate codegen helper
+// ---------------------------------------------------------------------------
+
+priv fn push_hex_u64(mut b: std.bytes.Bytes, val: u64) {
+    let hex: [u8] = "0123456789ABCDEF"
+    b.push_str("0x")
+    let shift: u32 = 60u32
+    loop {
+        let nib: u64 = (val >> shift.to_u64()) & 0xFu64
+        b.push_byte(hex[nib])
+        if shift == 0u32 {
+            break
+        }
+        shift -= 4u32
+    }
+}
+
+priv fn push_hex_u32(mut b: std.bytes.Bytes, val: u32) {
+    let hex: [u8] = "0123456789ABCDEF"
+    b.push_str("0x")
+    let shift: u32 = 28u32
+    loop {
+        let nib: u64 = ((val >> shift) & 0xFu32).to_u64()
+        b.push_byte(hex[nib])
+        if shift == 0u32 {
+            break
+        }
+        shift -= 4u32
+    }
+}
+
+priv fn finish_utf8(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "<invalid-utf8>",
+    }
+}
+
+/// Emits canonical Blood `@export("bmod_entry")` boilerplate matching `dynload.c`
+/// and `wire.BMOD_OP_*` (`0..7`) for use by `manifest` and `marrow new`.
+///
+/// The target mod's `package.blood` must declare `ffi: Ffi { symbols: ["bmod_entry"] }`,
+/// add `Dep { name: "abi_vtable", caps: [] }`, and build with
+/// `blood build <mod> --cdylib --rt-prefix bmod`.
+/// Falls back to namespace `"my_mod"` when `mod_ns` is empty.
+pub fn bmod_trampoline_doc(mod_ns: str, hooks_mask: u64, caps_required: u64) -> str {
+    let ns: str = if mod_ns.is_empty() { "my_mod" } else { mod_ns }
+    let id_hash: u64 = std.hash.xxh64(ns, 0u64)
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+
+    b.push_str("namespace ")
+    b.push_str(ns)
+    b.push_str("\n\n")
+    b.push_str("// Generated by abi_vtable.bmod_trampoline_doc (ABI v1).\n")
+    b.push_str("// Build with: blood build ")
+    b.push_str(ns)
+    b.push_str(" --cdylib --rt-prefix bmod\n")
+    b.push_str("// package.blood requires:\n")
+    b.push_str("//   deps: [Dep { name: \"abi_vtable\", caps: [] }, ...]\n")
+    b.push_str("//   ffi: Ffi { symbols: [\"bmod_entry\"] }\n")
+    b.push_str("// ABI magic: ")
+    push_hex_u32(mut b, ABI_VTABLE_MAGIC)
+    b.push_str("u32 (\"MVT1\"), version: 1u32, header bytes: 88u64, vtable bytes: 152u64.\n\n")
+
+    b.push_str("priv const BMOD_HOOKS_MASK: u64 = ")
+    push_hex_u64(mut b, hooks_mask)
+    b.push_str("u64\n")
+    b.push_str("priv const BMOD_CAPS_REQUIRED: u64 = ")
+    push_hex_u64(mut b, caps_required)
+    b.push_str("u64\n")
+    b.push_str("priv const BMOD_ID_HASH: u64 = ")
+    push_hex_u64(mut b, id_hash)
+    b.push_str("u64\n\n")
+
+    b.push_str("/// Builds the static `abi_vtable.BmodHeader` descriptor for this mod.\n")
+    b.push_str("pub fn bmod_header(fn_dispatch: u64) -> abi_vtable.BmodHeader {\n")
+    b.push_str("    abi_vtable.BmodHeader {\n")
+    b.push_str("        magic: abi_vtable.ABI_VTABLE_MAGIC\n")
+    b.push_str("        abi_version: abi_vtable.ABI_VTABLE_VERSION\n")
+    b.push_str("        struct_size: abi_vtable.BMOD_HEADER_BYTES.to_u32()\n")
+    b.push_str("        reserved: 0u32\n")
+    b.push_str("        hooks_mask: BMOD_HOOKS_MASK\n")
+    b.push_str("        caps_required: BMOD_CAPS_REQUIRED\n")
+    b.push_str("        mod_id_hash: BMOD_ID_HASH\n")
+    b.push_str("        fn_init: 0u64\n")
+    b.push_str("        fn_dispatch: fn_dispatch\n")
+    b.push_str("        fn_shutdown: 0u64\n")
+    b.push_str("        fn_query: 0u64\n")
+    b.push_str("        fn_save: 0u64\n")
+    b.push_str("        fn_load: 0u64\n")
+    b.push_str("    }\n")
+    b.push_str("}\n\n")
+
+    b.push_str("/// Dynamic `.bmod` C-ABI entrypoint resolved by `msys_dyn_load_slot`.\n")
+    b.push_str("@export(\"bmod_entry\")\n")
+    b.push_str("pub fn bmod_entry(op: u64, a0: u64, a1: u64) -> i64 {\n")
+    b.push_str("    match op {\n")
+    b.push_str("        // wire.BMOD_OP_ABI_VER (0): returns ABI_VTABLE_VERSION (== wire.ABI_VERSION).\n")
+    b.push_str("        0u64 => abi_vtable.ABI_VTABLE_VERSION.to_i64(),\n")
+    b.push_str("        // wire.BMOD_OP_INIT (1): a0 = frame_addr, a1 = optional MarrowServiceVtable addr.\n")
+    b.push_str("        1u64 => {\n")
+    b.push_str("            let _frame: u64 = a0\n")
+    b.push_str("            let _vtable: u64 = a1\n")
+    b.push_str("            abi_vtable.SVC_ERR_OK.to_i64()\n")
+    b.push_str("        },\n")
+    b.push_str("        // wire.BMOD_OP_SHUTDOWN (2): release mod state before handle retirement.\n")
+    b.push_str("        2u64 => abi_vtable.SVC_ERR_OK.to_i64(),\n")
+    b.push_str("        // wire.BMOD_OP_DISPATCH (3): a0 = frame_addr, a1 = hook_bit; returns out_flags.\n")
+    b.push_str("        3u64 => {\n")
+    b.push_str("            let _frame: u64 = a0\n")
+    b.push_str("            let _hook_bit: u64 = a1\n")
+    b.push_str("            0i64\n")
+    b.push_str("        },\n")
+    b.push_str("        // wire.BMOD_OP_SERIALIZE (4): a0 = buf_addr, a1 = cap; returns bytes written.\n")
+    b.push_str("        4u64 => {\n")
+    b.push_str("            let _buf: u64 = a0\n")
+    b.push_str("            let _cap: u64 = a1\n")
+    b.push_str("            0i64\n")
+    b.push_str("        },\n")
+    b.push_str("        // wire.BMOD_OP_DESERIALIZE (5): a0 = buf_addr, a1 = len; returns 0 on success.\n")
+    b.push_str("        5u64 => {\n")
+    b.push_str("            let _buf: u64 = a0\n")
+    b.push_str("            let _len: u64 = a1\n")
+    b.push_str("            abi_vtable.SVC_ERR_OK.to_i64()\n")
+    b.push_str("        },\n")
+    b.push_str("        // wire.BMOD_OP_HOOKS_MASK (6): returns subscribed wire.HOOK_* bitmask.\n")
+    b.push_str("        6u64 => BMOD_HOOKS_MASK.to_i64(),\n")
+    b.push_str("        // wire.BMOD_OP_EXPORT_VTBL (7): returns pointer to static BmodHeader (0 if absent).\n")
+    b.push_str("        7u64 => 0i64,\n")
+    b.push_str("        _ => abi_vtable.SVC_ERR_UNKNOWN_OP.to_i64(),\n")
+    b.push_str("    }\n")
+    b.push_str("}\n")
+
+    finish_utf8(b)
+}

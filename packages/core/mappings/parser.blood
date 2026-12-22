@@ -1,0 +1,1227 @@
+namespace mappings
+
+// Parsers for Mojang ProGuard (client.txt / server.txt), Tiny v2, and declarative
+// compact bcfg/line-table overlay formats into MvmapBuilder.
+
+priv const BOM_0: u8 = 0xEFu8
+priv const BOM_1: u8 = 0xBBu8
+priv const BOM_2: u8 = 0xBFu8
+
+/// Syntax or semantic error returned by the ProGuard, Tiny v2, and overlay parsers.
+@derive(Eq)
+pub struct ParseError {
+    /// 1-based source line number where the error occurred (`0` if unavailable).
+    pub line: u64
+    /// Short description of the failure.
+    pub msg: str
+}
+
+priv fn fail_parse(line: u64, msg: str) -> ParseError {
+    ParseError { line: line, msg: msg.clone() }
+}
+
+priv fn strip_bom(raw: [u8]) -> u64 {
+    if raw.len() >= 3u64 && raw[0u64] == BOM_0 && raw[1u64] == BOM_1 && raw[2u64] == BOM_2 {
+        3u64
+    } else {
+        0u64
+    }
+}
+
+priv fn is_ws(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\r'
+}
+
+priv fn is_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+priv fn bytes_to_str_checked(b: std.bytes.Bytes, line: u64) -> str fails { ParseError } {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => fail fail_parse(line, "invalid utf-8"),
+    }
+}
+
+priv fn slice_to_str_checked(s: [u8], line: u64) -> str fails { ParseError } {
+    try {
+        std.text.from_utf8_slice(s)?
+    } catch {
+        std.Malformed { .. } => fail fail_parse(line, "invalid utf-8"),
+    }
+}
+
+priv fn trim_span(raw: [u8], start: u64, end: u64) -> (u64, u64) {
+    let s: u64 = start
+    let e: u64 = end
+    while s < e && is_ws(raw[s]) {
+        s += 1u64
+    }
+    while e > s && is_ws(raw[e - 1u64]) {
+        e -= 1u64
+    }
+    (s, e)
+}
+
+priv fn next_line_end(raw: [u8], start: u64) -> u64 {
+    let n: u64 = raw.len()
+    let i: u64 = start
+    while i < n && raw[i] != '\n' {
+        i += 1u64
+    }
+    i
+}
+
+priv fn line_content_end(raw: [u8], start: u64, nl: u64) -> u64 {
+    if nl > start && raw[nl - 1u64] == '\r' {
+        nl - 1u64
+    } else {
+        nl
+    }
+}
+
+priv fn ascii_lower_str(s: [u8], line: u64) -> str fails { ParseError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        out.push_byte(text.ascii_lower(s[i]))
+        i += 1u64
+    }
+    bytes_to_str_checked(out, line)?
+}
+
+priv fn find_byte(raw: [u8], start: u64, end: u64, target: u8) -> Option<u64> {
+    let i: u64 = start
+    while i < end {
+        if raw[i] == target {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn rfind_byte(raw: [u8], start: u64, end: u64, target: u8) -> Option<u64> {
+    let i: u64 = end
+    while i > start {
+        i -= 1u64
+        if raw[i] == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_arrow(raw: [u8], start: u64, end: u64) -> Option<u64> {
+    if end <= start + 1u64 {
+        return .None
+    }
+    let i: u64 = start
+    let lim: u64 = end - 1u64
+    while i < lim {
+        if raw[i] == '-' && raw[i + 1u64] == '>' {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn rfind_arrow(raw: [u8], start: u64, end: u64) -> Option<u64> {
+    if end <= start + 1u64 {
+        return .None
+    }
+    let i: u64 = end - 1u64
+    while i > start {
+        i -= 1u64
+        if raw[i] == '-' && raw[i + 1u64] == '>' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn rfind_ws(raw: [u8], start: u64, end: u64) -> Option<u64> {
+    let i: u64 = end
+    while i > start {
+        i -= 1u64
+        if is_ws(raw[i]) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn dots_to_slashes(s: [u8], line: u64) -> str fails { ParseError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c: u8 = s[i]
+        out.push_byte(if c == '.' { '/' } else { c })
+        i += 1u64
+    }
+    bytes_to_str_checked(out, line)?
+}
+
+priv fn has_internal_ws(s: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        if is_ws(s[i]) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Parses a known Minecraft version string or packed decimal code into its `mc_code`.
+/// Accepts `"1.7.10"`, `"1.21.1"`, `"26.1.2"`, and unsigned decimal codes such as `"12101"`.
+pub fn parse_mc_version_code(s: str) -> Option<u32> {
+    let raw: [u8] = s
+    let sp: (u64, u64) = trim_span(raw, 0u64, raw.len())
+    let t: [u8] = raw[sp.0..sp.1]
+    if t.len() == 0u64 {
+        return .None
+    }
+    if std.bytes.eq(t, "1.7.10") {
+        return .Some(wire.MC_1_7_10)
+    }
+    if std.bytes.eq(t, "1.21.1") {
+        return .Some(wire.MC_1_21_1)
+    }
+    if std.bytes.eq(t, "26.1.2") {
+        return .Some(wire.MC_26_1_2)
+    }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < t.len() {
+        let c: u8 = t[i]
+        if !is_digit(c) {
+            return .None
+        }
+        acc = acc * 10u64 + (c - '0').to_u64()
+        if acc > 0xFFFF_FFFFu64 {
+            return .None
+        }
+        i += 1u64
+    }
+    .Some(acc.to_u32())
+}
+
+// ---------------------------------------------------------------------------
+// 1. Mojang ProGuard parser (client.txt / server.txt)
+// ---------------------------------------------------------------------------
+
+priv fn push_java_type_as_jvm(
+    mut out: std.bytes.Bytes,
+    raw: [u8],
+    start: u64,
+    end: u64,
+    remap: bool,
+    cls_map: Map<str, str>,
+    allow_void: bool,
+    line: u64,
+) fails { ParseError } {
+    let sp: (u64, u64) = trim_span(raw, start, end)
+    let s: u64 = sp.0
+    let e: u64 = sp.1
+    if s >= e {
+        fail fail_parse(line, "empty java type")
+    }
+    // Support trailing varargs "..." as a single array dimension.
+    if e - s >= 3u64 && raw[e - 3u64] == '.' && raw[e - 2u64] == '.' && raw[e - 1u64] == '.' {
+        out.push_byte('[')
+        e -= 3u64
+        while e > s && is_ws(raw[e - 1u64]) {
+            e -= 1u64
+        }
+    }
+    while e - s >= 2u64 && raw[e - 2u64] == '[' && raw[e - 1u64] == ']' {
+        out.push_byte('[')
+        e -= 2u64
+        while e > s && is_ws(raw[e - 1u64]) {
+            e -= 1u64
+        }
+    }
+    if s >= e {
+        fail fail_parse(line, "missing base type before array brackets")
+    }
+    let base: [u8] = raw[s..e]
+    if std.bytes.eq(base, "void") {
+        if !allow_void {
+            fail fail_parse(line, "void is only valid as a return type")
+        }
+        out.push_byte('V')
+        return
+    }
+    if std.bytes.eq(base, "boolean") {
+        out.push_byte('Z')
+        return
+    }
+    if std.bytes.eq(base, "byte") {
+        out.push_byte('B')
+        return
+    }
+    if std.bytes.eq(base, "short") {
+        out.push_byte('S')
+        return
+    }
+    if std.bytes.eq(base, "char") {
+        out.push_byte('C')
+        return
+    }
+    if std.bytes.eq(base, "int") {
+        out.push_byte('I')
+        return
+    }
+    if std.bytes.eq(base, "long") {
+        out.push_byte('J')
+        return
+    }
+    if std.bytes.eq(base, "float") {
+        out.push_byte('F')
+        return
+    }
+    if std.bytes.eq(base, "double") {
+        out.push_byte('D')
+        return
+    }
+    if has_internal_ws(base) {
+        fail fail_parse(line, "unexpected whitespace in java type")
+    }
+    let internal: str = dots_to_slashes(base, line)?
+    out.push_byte('L')
+    if remap {
+        match cls_map.lookup_str(internal) {
+            .Some(mapped) => out.push_str(mapped),
+            .None => out.push_str(internal),
+        }
+    } else {
+        out.push_str(internal)
+    }
+    out.push_byte(';')
+}
+
+priv fn build_pg_method_desc(
+    raw: [u8],
+    ret_s: u64,
+    ret_e: u64,
+    args_s: u64,
+    args_e: u64,
+    remap: bool,
+    cls_map: Map<str, str>,
+    line: u64,
+) -> str fails { ParseError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    out.push_byte('(')
+    let asp: (u64, u64) = trim_span(raw, args_s, args_e)
+    if asp.0 < asp.1 {
+        let cur: u64 = asp.0
+        while cur <= asp.1 {
+            let comma: u64 = match find_byte(raw, cur, asp.1, ',') {
+                .Some(idx) => idx,
+                .None => asp.1,
+            }
+            push_java_type_as_jvm(mut out, raw, cur, comma, remap, cls_map, false, line)?
+            if comma >= asp.1 {
+                break
+            }
+            cur = comma + 1u64
+        }
+    }
+    out.push_byte(')')
+    push_java_type_as_jvm(mut out, raw, ret_s, ret_e, remap, cls_map, true, line)?
+    bytes_to_str_checked(out, line)?
+}
+
+priv fn skip_pg_line_prefix(raw: [u8], start: u64, end: u64) -> u64 {
+    // Matches optional "digits:digits:" prefix used by ProGuard method entries.
+    let i: u64 = start
+    while i < end && is_digit(raw[i]) {
+        i += 1u64
+    }
+    if i == start || i >= end || raw[i] != ':' {
+        return start
+    }
+    i += 1u64
+    let d2: u64 = i
+    while i < end && is_digit(raw[i]) {
+        i += 1u64
+    }
+    if i == d2 || i >= end || raw[i] != ':' {
+        return start
+    }
+    i + 1u64
+}
+
+priv fn strip_pg_orig_line_suffix(raw: [u8], start: u64, end: u64) -> u64 {
+    // Matches optional trailing ":digits" or ":digits:digits" after ')'.
+    let e: u64 = end
+    let rounds: u32 = 0u32
+    while rounds < 2u32 {
+        let j: u64 = e
+        while j > start && is_digit(raw[j - 1u64]) {
+            j -= 1u64
+        }
+        if j < e && j > start && raw[j - 1u64] == ':' {
+            e = j - 1u64
+            rounds += 1u32
+        } else {
+            break
+        }
+    }
+    e
+}
+
+priv fn parse_pg_class_line(raw: [u8], start: u64, end: u64, line: u64) -> (str, str) fails { ParseError } {
+    if end <= start || raw[end - 1u64] != ':' {
+        fail fail_parse(line, "proguard class mapping must end with ':'")
+    }
+    let body_end: u64 = end - 1u64
+    let arrow: u64 = match find_arrow(raw, start, body_end) {
+        .Some(idx) => idx,
+        .None => fail fail_parse(line, "proguard class mapping missing '->'"),
+    }
+    let lhs: (u64, u64) = trim_span(raw, start, arrow)
+    let rhs: (u64, u64) = trim_span(raw, arrow + 2u64, body_end)
+    if lhs.0 >= lhs.1 || rhs.0 >= rhs.1 {
+        fail fail_parse(line, "empty class name in proguard mapping")
+    }
+    if has_internal_ws(raw[lhs.0..lhs.1]) || has_internal_ws(raw[rhs.0..rhs.1]) {
+        fail fail_parse(line, "unexpected whitespace in proguard class name")
+    }
+    (dots_to_slashes(raw[lhs.0..lhs.1], line)?, dots_to_slashes(raw[rhs.0..rhs.1], line)?)
+}
+
+/// Parses Mojang official ProGuard mappings (`client.txt` / `server.txt`) into `b`.
+///
+/// Runs two passes so field and method descriptors are remapped through the complete
+/// class table regardless of declaration order. Dotted class names are normalized to
+/// JVM internal slash names. Rejects malformed lines and duplicate keys.
+pub fn parse_proguard_into(mut b: MvmapBuilder, src: str) fails { ParseError } {
+    let raw: [u8] = src
+    let n: u64 = raw.len()
+    let bom: u64 = strip_bom(raw)
+
+    // Pass 1: collect all class mappings (internal mojang -> internal obf).
+    let cls_map: Map<str, str> = Map.new<str, str>()
+    let pos: u64 = bom
+    let line: u64 = 1u64
+    let has_class: bool = false
+    while pos < n {
+        let nl: u64 = next_line_end(raw, pos)
+        let ce: u64 = line_content_end(raw, pos, nl)
+        let ts: (u64, u64) = trim_span(raw, pos, ce)
+        if ts.0 < ts.1 && raw[ts.0] != '#' {
+            let indented: bool = raw[pos] == ' ' || raw[pos] == '\t'
+            if indented {
+                if !has_class {
+                    fail fail_parse(line, "proguard member before any class declaration")
+                }
+            } else {
+                let pair: (str, str) = parse_pg_class_line(raw, ts.0, ts.1, line)?
+                let moj: str = pair.0
+                let obf: str = pair.1
+                if cls_map.contains_str(moj) {
+                    fail fail_parse(line, "duplicate class mapping in proguard input")
+                }
+                if !b.add_class(moj, obf) {
+                    fail fail_parse(line, "duplicate or invalid class mapping")
+                }
+                cls_map.insert(move moj, move obf)
+                has_class = true
+            }
+        }
+        pos = if nl < n { nl + 1u64 } else { n }
+        line += 1u64
+    }
+
+    // Pass 2: emit fields and methods with exact JVM descriptors.
+    pos = bom
+    line = 1u64
+    let cur_owner: str = ""
+    while pos < n {
+        let nl: u64 = next_line_end(raw, pos)
+        let ce: u64 = line_content_end(raw, pos, nl)
+        let ts: (u64, u64) = trim_span(raw, pos, ce)
+        if ts.0 < ts.1 && raw[ts.0] != '#' {
+            let indented: bool = raw[pos] == ' ' || raw[pos] == '\t'
+            if !indented {
+                let pair: (str, str) = parse_pg_class_line(raw, ts.0, ts.1, line)?
+                cur_owner = pair.0
+            } else {
+                let arrow: u64 = match rfind_arrow(raw, ts.0, ts.1) {
+                    .Some(idx) => idx,
+                    .None => fail fail_parse(line, "proguard member missing '->'"),
+                }
+                let lhs_sp: (u64, u64) = trim_span(raw, ts.0, arrow)
+                let rhs_sp: (u64, u64) = trim_span(raw, arrow + 2u64, ts.1)
+                if lhs_sp.0 >= lhs_sp.1 || rhs_sp.0 >= rhs_sp.1 {
+                    fail fail_parse(line, "empty side in proguard member mapping")
+                }
+                let obf_slice: [u8] = raw[rhs_sp.0..rhs_sp.1]
+                if has_internal_ws(obf_slice) {
+                    fail fail_parse(line, "unexpected whitespace in obfuscated member name")
+                }
+                let obf_name: str = slice_to_str_checked(obf_slice, line)?
+                let lp: u64 = skip_pg_line_prefix(raw, lhs_sp.0, lhs_sp.1)
+                let lhs_clean: (u64, u64) = trim_span(raw, lp, lhs_sp.1)
+                if lhs_clean.0 >= lhs_clean.1 {
+                    fail fail_parse(line, "empty proguard member signature")
+                }
+                let open_opt: Option<u64> = find_byte(raw, lhs_clean.0, lhs_clean.1, '(')
+                if open_opt is .Some(open_p) {
+                    let tail_end: u64 = strip_pg_orig_line_suffix(raw, open_p + 1u64, lhs_clean.1)
+                    if tail_end <= open_p + 1u64 || raw[tail_end - 1u64] != ')' {
+                        fail fail_parse(line, "malformed proguard method parameter list")
+                    }
+                    let close_p: u64 = tail_end - 1u64
+                    let head_sp: (u64, u64) = trim_span(raw, lhs_clean.0, open_p)
+                    let ws_idx: u64 = match rfind_ws(raw, head_sp.0, head_sp.1) {
+                        .Some(idx) => idx,
+                        .None => fail fail_parse(line, "proguard method missing return type"),
+                    }
+                    let ret_sp: (u64, u64) = trim_span(raw, head_sp.0, ws_idx)
+                    let name_sp: (u64, u64) = trim_span(raw, ws_idx + 1u64, head_sp.1)
+                    if ret_sp.0 >= ret_sp.1 || name_sp.0 >= name_sp.1 {
+                        fail fail_parse(line, "empty return type or method name")
+                    }
+                    let mname: str = slice_to_str_checked(raw[name_sp.0..name_sp.1], line)?
+                    let moj_desc: str = build_pg_method_desc(raw, ret_sp.0, ret_sp.1, open_p + 1u64, close_p, false, cls_map, line)?
+                    let obf_desc: str = build_pg_method_desc(raw, ret_sp.0, ret_sp.1, open_p + 1u64, close_p, true, cls_map, line)?
+                    if !b.add_method(cur_owner, mname, moj_desc, obf_name, obf_desc) {
+                        fail fail_parse(line, "duplicate or invalid method mapping")
+                    }
+                } else {
+                    let ws_idx: u64 = match rfind_ws(raw, lhs_clean.0, lhs_clean.1) {
+                        .Some(idx) => idx,
+                        .None => fail fail_parse(line, "proguard field missing type"),
+                    }
+                    let ty_sp: (u64, u64) = trim_span(raw, lhs_clean.0, ws_idx)
+                    let name_sp: (u64, u64) = trim_span(raw, ws_idx + 1u64, lhs_clean.1)
+                    if ty_sp.0 >= ty_sp.1 || name_sp.0 >= name_sp.1 {
+                        fail fail_parse(line, "empty field type or name")
+                    }
+                    let fname: str = slice_to_str_checked(raw[name_sp.0..name_sp.1], line)?
+                    let desc_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+                    push_java_type_as_jvm(mut desc_buf, raw, ty_sp.0, ty_sp.1, true, cls_map, false, line)?
+                    let obf_desc: str = bytes_to_str_checked(desc_buf, line)?
+                    if !b.add_field(cur_owner, fname, obf_name, obf_desc) {
+                        fail fail_parse(line, "duplicate or invalid field mapping")
+                    }
+                }
+            }
+        }
+        pos = if nl < n { nl + 1u64 } else { n }
+        line += 1u64
+    }
+}
+
+/// Parses Mojang official ProGuard mappings into a new `MvmapBuilder` for `mc_code`.
+pub fn parse_proguard(mc_code: u32, src: str) -> MvmapBuilder fails { ParseError } {
+    let b: MvmapBuilder = MvmapBuilder.new(mc_code)
+    parse_proguard_into(mut b, src)?
+    b
+}
+
+// ---------------------------------------------------------------------------
+// 2. Tiny v2 parser (tiny	2	0	official	named)
+// ---------------------------------------------------------------------------
+
+priv fn split_tabs(raw: [u8], start: u64, end: u64) -> Vec<(u64, u64)> {
+    let parts: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
+    let cur: u64 = start
+    while cur <= end {
+        let tab: u64 = match find_byte(raw, cur, end, '\t') {
+            .Some(idx) => idx,
+            .None => end,
+        }
+        parts.push((cur, tab))
+        if tab >= end {
+            break
+        }
+        cur = tab + 1u64
+    }
+    parts
+}
+
+priv fn count_leading_tabs(raw: [u8], start: u64, end: u64) -> u64 {
+    let i: u64 = start
+    while i < end && raw[i] == '\t' {
+        i += 1u64
+    }
+    i - start
+}
+
+priv fn tiny_decode_field(raw: [u8], sp: (u64, u64), escaped: bool, line: u64) -> str fails { ParseError } {
+    let s: [u8] = raw[sp.0..sp.1]
+    if !escaped {
+        return slice_to_str_checked(s, line)?
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    let n: u64 = s.len()
+    while i < n {
+        let c: u8 = s[i]
+        if c != '\\' {
+            out.push_byte(c)
+            i += 1u64
+            continue
+        }
+        if i + 1u64 >= n {
+            fail fail_parse(line, "trailing backslash in tiny v2 escaped field")
+        }
+        let esc: u8 = s[i + 1u64]
+        if esc == '\\' {
+            out.push_byte('\\')
+        } else if esc == 'n' {
+            out.push_byte('\n')
+        } else if esc == 'r' {
+            out.push_byte('\r')
+        } else if esc == 't' {
+            out.push_byte('\t')
+        } else if esc == '0' {
+            out.push_byte(0u8)
+        } else {
+            fail fail_parse(line, "unknown escape sequence in tiny v2")
+        }
+        i += 2u64
+    }
+    bytes_to_str_checked(out, line)?
+}
+
+priv fn remap_jvm_desc(desc: str, cls_map: Map<str, str>, line: u64) -> str fails { ParseError } {
+    let raw: [u8] = desc
+    let n: u64 = raw.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 16u64)
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = raw[i]
+        if c == 'L' {
+            let semi: u64 = match find_byte(raw, i + 1u64, n, ';') {
+                .Some(idx) => idx,
+                .None => fail fail_parse(line, "unterminated class descriptor"),
+            }
+            if semi == i + 1u64 {
+                fail fail_parse(line, "empty class descriptor")
+            }
+            out.push_byte('L')
+            let name_slice: [u8] = raw[i + 1u64..semi]
+            match cls_map.lookup_bytes(name_slice) {
+                .Some(mapped) => out.push_str(mapped),
+                .None => out.push_bytes(name_slice),
+            }
+            out.push_byte(';')
+            i = semi + 1u64
+        } else {
+            out.push_byte(c)
+            i += 1u64
+        }
+    }
+    bytes_to_str_checked(out, line)?
+}
+
+priv fn tiny_pick_col(
+    raw: [u8],
+    parts: Vec<(u64, u64)>,
+    base: u64,
+    col: u64,
+    fallback: str,
+    escaped: bool,
+    line: u64,
+) -> str fails { ParseError } {
+    if base + col >= parts.len() {
+        return fallback.clone()
+    }
+    let sp: (u64, u64) = parts[base + col]
+    if sp.0 == sp.1 {
+        return fallback.clone()
+    }
+    tiny_decode_field(raw, sp, escaped, line)?
+}
+
+/// Parses a Tiny v2 mapping file (`tiny\t2\t<minor>\t<ns0>\t<ns1>...`) into `b`,
+/// selecting `obf_ns` as the target obfuscated namespace and `named_ns` as the
+/// canonical key namespace. Descriptors are always read in namespace column 0 and
+/// remapped into both `obf_ns` and `named_ns`.
+pub fn parse_tiny_v2_into(
+    mut b: MvmapBuilder,
+    src: str,
+    obf_ns: str,
+    named_ns: str,
+) fails { ParseError } {
+    let raw: [u8] = src
+    let n: u64 = raw.len()
+    let bom: u64 = strip_bom(raw)
+    if bom >= n {
+        fail fail_parse(1u64, "empty tiny v2 input")
+    }
+    let h_nl: u64 = next_line_end(raw, bom)
+    let h_end: u64 = line_content_end(raw, bom, h_nl)
+    let hdr: Vec<(u64, u64)> = split_tabs(raw, bom, h_end)
+    if hdr.len() < 5u64 {
+        fail fail_parse(1u64, "tiny v2 header requires at least 5 tab-separated fields")
+    }
+    let p0: (u64, u64) = hdr[0u64]
+    let p1: (u64, u64) = hdr[1u64]
+    if !std.bytes.eq(raw[p0.0..p0.1], "tiny") || !std.bytes.eq(raw[p1.0..p1.1], "2") {
+        fail fail_parse(1u64, "expected 'tiny\t2' header")
+    }
+    let p2: (u64, u64) = hdr[2u64]
+    if p2.0 == p2.1 {
+        fail fail_parse(1u64, "missing tiny v2 minor version")
+    }
+    let di: u64 = p2.0
+    while di < p2.1 {
+        if !is_digit(raw[di]) {
+            fail fail_parse(1u64, "non-numeric tiny v2 minor version")
+        }
+        di += 1u64
+    }
+
+    let ns_count: u64 = hdr.len() - 3u64
+    let obf_col: u64 = ns_count
+    let named_col: u64 = ns_count
+    let ci: u64 = 0u64
+    while ci < ns_count {
+        let sp: (u64, u64) = hdr[3u64 + ci]
+        let ns_slice: [u8] = raw[sp.0..sp.1]
+        if std.bytes.eq(ns_slice, obf_ns) {
+            obf_col = ci
+        }
+        if std.bytes.eq(ns_slice, named_ns) {
+            named_col = ci
+        }
+        ci += 1u64
+    }
+    if obf_col >= ns_count || named_col >= ns_count {
+        fail fail_parse(1u64, "requested tiny v2 namespace not found in header")
+    }
+
+    // Consume header property lines (1 leading tab immediately following the header).
+    let pos: u64 = if h_nl < n { h_nl + 1u64 } else { n }
+    let line: u64 = 2u64
+    let escaped: bool = false
+    while pos < n {
+        let nl: u64 = next_line_end(raw, pos)
+        let ce: u64 = line_content_end(raw, pos, nl)
+        if ce > pos && raw[pos] == '\t' {
+            let props: Vec<(u64, u64)> = split_tabs(raw, pos + 1u64, ce)
+            if props.len() > 0u64 {
+                let ksp: (u64, u64) = props[0u64]
+                if std.bytes.eq(raw[ksp.0..ksp.1], "escaped-names") {
+                    escaped = true
+                }
+            }
+            pos = if nl < n { nl + 1u64 } else { n }
+            line += 1u64
+        } else {
+            break
+        }
+    }
+    let body_start: u64 = pos
+    let body_line: u64 = line
+
+    // Pass 1: collect all class mappings keyed by namespace 0.
+    let ns0_to_obf: Map<str, str> = Map.new<str, str>()
+    let ns0_to_named: Map<str, str> = Map.new<str, str>()
+    let has_class: bool = false
+    while pos < n {
+        let nl: u64 = next_line_end(raw, pos)
+        let ce: u64 = line_content_end(raw, pos, nl)
+        if ce > pos {
+            let indent: u64 = count_leading_tabs(raw, pos, ce)
+            if indent == 0u64 {
+                let parts: Vec<(u64, u64)> = split_tabs(raw, pos, ce)
+                let tag_sp: (u64, u64) = parts[0u64]
+                if !std.bytes.eq(raw[tag_sp.0..tag_sp.1], "c") {
+                    fail fail_parse(line, "unexpected top-level tiny v2 record")
+                }
+                if parts.len() < 1u64 + ns_count {
+                    fail fail_parse(line, "tiny v2 class record missing columns")
+                }
+                let base_sp: (u64, u64) = parts[1u64]
+                if base_sp.0 == base_sp.1 {
+                    fail fail_parse(line, "empty base class name in tiny v2")
+                }
+                let base_name: str = tiny_decode_field(raw, base_sp, escaped, line)?
+                let obf_name: str = tiny_pick_col(raw, parts, 1u64, obf_col, base_name, escaped, line)?
+                let named_name: str = tiny_pick_col(raw, parts, 1u64, named_col, base_name, escaped, line)?
+                if !b.add_class(named_name, obf_name) {
+                    fail fail_parse(line, "duplicate or invalid class mapping in tiny v2")
+                }
+                let k1: str = base_name.clone()
+                ns0_to_obf.insert(move k1, move obf_name)
+                ns0_to_named.insert(move base_name, move named_name)
+                has_class = true
+            } else if !has_class {
+                fail fail_parse(line, "tiny v2 member or comment before any class")
+            } else if indent > 3u64 {
+                fail fail_parse(line, "tiny v2 indentation exceeds maximum depth 3")
+            }
+        }
+        pos = if nl < n { nl + 1u64 } else { n }
+        line += 1u64
+    }
+
+    // Pass 2: emit fields and methods with descriptors remapped from namespace 0.
+    pos = body_start
+    line = body_line
+    let cur_owner: str = ""
+    let in_method: bool = false
+    let in_param_or_var: bool = false
+    while pos < n {
+        let nl: u64 = next_line_end(raw, pos)
+        let ce: u64 = line_content_end(raw, pos, nl)
+        if ce > pos {
+            let indent: u64 = count_leading_tabs(raw, pos, ce)
+            let parts: Vec<(u64, u64)> = split_tabs(raw, pos + indent, ce)
+            let tag_sp: (u64, u64) = parts[0u64]
+            let tag: [u8] = raw[tag_sp.0..tag_sp.1]
+            if indent == 0u64 {
+                let base_name: str = tiny_decode_field(raw, parts[1u64], escaped, line)?
+                cur_owner = match ns0_to_named.lookup_str(base_name) {
+                    .Some(v) => v,
+                    .None => base_name,
+                }
+                in_method = false
+                in_param_or_var = false
+            } else if indent == 1u64 {
+                in_param_or_var = false
+                if std.bytes.eq(tag, "c") {
+                    in_method = false
+                } else if std.bytes.eq(tag, "f") || std.bytes.eq(tag, "m") {
+                    let is_method: bool = std.bytes.eq(tag, "m")
+                    if parts.len() < 2u64 + ns_count {
+                        fail fail_parse(line, "tiny v2 member record missing columns")
+                    }
+                    let desc_sp: (u64, u64) = parts[1u64]
+                    let base_sp: (u64, u64) = parts[2u64]
+                    if desc_sp.0 == desc_sp.1 || base_sp.0 == base_sp.1 {
+                        fail fail_parse(line, "empty descriptor or base name in tiny v2 member")
+                    }
+                    let desc0: str = tiny_decode_field(raw, desc_sp, escaped, line)?
+                    let base_name: str = tiny_decode_field(raw, base_sp, escaped, line)?
+                    let obf_name: str = tiny_pick_col(raw, parts, 2u64, obf_col, base_name, escaped, line)?
+                    let named_name: str = tiny_pick_col(raw, parts, 2u64, named_col, base_name, escaped, line)?
+                    let obf_desc: str = if obf_col == 0u64 {
+                        desc0.clone()
+                    } else {
+                        remap_jvm_desc(desc0, ns0_to_obf, line)?
+                    }
+                    if is_method {
+                        let named_desc: str = if named_col == 0u64 {
+                            desc0
+                        } else {
+                            remap_jvm_desc(desc0, ns0_to_named, line)?
+                        }
+                        if !b.add_method(cur_owner, named_name, named_desc, obf_name, obf_desc) {
+                            fail fail_parse(line, "duplicate or invalid method mapping in tiny v2")
+                        }
+                        in_method = true
+                    } else {
+                        if !b.add_field(cur_owner, named_name, obf_name, obf_desc) {
+                            fail fail_parse(line, "duplicate or invalid field mapping in tiny v2")
+                        }
+                        in_method = false
+                    }
+                } else {
+                    fail fail_parse(line, "unknown tiny v2 class-level record tag")
+                }
+            } else if indent == 2u64 {
+                if std.bytes.eq(tag, "c") {
+                    in_param_or_var = false
+                } else if (std.bytes.eq(tag, "p") || std.bytes.eq(tag, "v")) && in_method {
+                    in_param_or_var = true
+                } else {
+                    fail fail_parse(line, "unexpected tiny v2 level-2 record")
+                }
+            } else if indent == 3u64 {
+                if !(std.bytes.eq(tag, "c") && in_param_or_var) {
+                    fail fail_parse(line, "unexpected tiny v2 level-3 record")
+                }
+            }
+        }
+        pos = if nl < n { nl + 1u64 } else { n }
+        line += 1u64
+    }
+}
+
+/// Parses a Tiny v2 mapping file using the standard `"official"` -> `"named"`
+/// namespace pair into a new `MvmapBuilder` for `mc_code`.
+pub fn parse_tiny_v2(mc_code: u32, src: str) -> MvmapBuilder fails { ParseError } {
+    let b: MvmapBuilder = MvmapBuilder.new(mc_code)
+    parse_tiny_v2_into(mut b, src, "official", "named")?
+    b
+}
+
+// ---------------------------------------------------------------------------
+// 3. Declarative compact bcfg / line-table parser for version overlays
+// ---------------------------------------------------------------------------
+
+priv const SEC_NONE: u32 = 0u32
+priv const SEC_META: u32 = 1u32
+priv const SEC_CLASSES: u32 = 2u32
+priv const SEC_FIELDS: u32 = 3u32
+priv const SEC_METHODS: u32 = 4u32
+
+priv fn split_ws_tokens(raw: [u8], start: u64, end: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
+    let i: u64 = start
+    while i < end {
+        while i < end && is_ws(raw[i]) {
+            i += 1u64
+        }
+        if i >= end {
+            break
+        }
+        let s: u64 = i
+        while i < end && !is_ws(raw[i]) {
+            i += 1u64
+        }
+        out.push((s, i))
+    }
+    out
+}
+
+priv fn parse_u32_hex_or_dec(s: [u8], line: u64) -> u32 fails { ParseError } {
+    if s.len() == 0u64 {
+        fail fail_parse(line, "empty integer flag value")
+    }
+    let acc: u64 = 0u64
+    if s.len() > 2u64 && s[0u64] == '0' && (s[1u64] == 'x' || s[1u64] == 'X') {
+        let i: u64 = 2u64
+        while i < s.len() {
+            let c: u8 = s[i]
+            let d: u64 = if c >= '0' && c <= '9' {
+                (c - '0').to_u64()
+            } else if c >= 'a' && c <= 'f' {
+                (c - 'a').to_u64() + 10u64
+            } else if c >= 'A' && c <= 'F' {
+                (c - 'A').to_u64() + 10u64
+            } else {
+                fail fail_parse(line, "invalid hex digit in overlay flags")
+            }
+            acc = (acc << 4u64) | d
+            if acc > 0xFFFFu64 {
+                fail fail_parse(line, "overlay flag value exceeds 16-bit attribute mask")
+            }
+            i += 1u64
+        }
+        return acc.to_u32() & MVMAP_USER_FLAGS_MASK
+    }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c: u8 = s[i]
+        if !is_digit(c) {
+            fail fail_parse(line, "invalid integer in overlay flags")
+        }
+        acc = acc * 10u64 + (c - '0').to_u64()
+        if acc > 0xFFFFu64 {
+            fail fail_parse(line, "overlay flag value exceeds 16-bit attribute mask")
+        }
+        i += 1u64
+    }
+    acc.to_u32() & MVMAP_USER_FLAGS_MASK
+}
+
+priv fn parse_overlay_flags(raw: [u8], start: u64, end: u64, line: u64) -> u32 fails { ParseError } {
+    let sp: (u64, u64) = trim_span(raw, start, end)
+    if sp.0 >= sp.1 {
+        fail fail_parse(line, "empty flags clause after '|'")
+    }
+    let mask: u32 = 0u32
+    let cur: u64 = sp.0
+    while cur < sp.1 {
+        let sep: u64 = cur
+        while sep < sp.1 && raw[sep] != ',' && !is_ws(raw[sep]) {
+            sep += 1u64
+        }
+        if sep > cur {
+            let low: str = ascii_lower_str(raw[cur..sep], line)?
+            if low == "identity" {
+                mask = mask | MVMAP_FLAG_IDENTITY
+            } else if low == "static" {
+                mask = mask | MVMAP_FLAG_STATIC
+            } else if low == "synthetic" {
+                mask = mask | MVMAP_FLAG_SYNTHETIC
+            } else if low == "hook" {
+                mask = mask | MVMAP_FLAG_HOOK
+            } else if low == "overlay" {
+                mask = mask | MVMAP_FLAG_OVERLAY
+            } else {
+                mask = mask | parse_u32_hex_or_dec(raw[cur..sep], line)?
+            }
+        }
+        cur = sep + 1u64
+    }
+    mask
+}
+
+priv fn strip_quotes(raw: [u8], sp: (u64, u64)) -> (u64, u64) {
+    if sp.1 >= sp.0 + 2u64 && raw[sp.0] == '"' && raw[sp.1 - 1u64] == '"' {
+        (sp.0 + 1u64, sp.1 - 1u64)
+    } else {
+        sp
+    }
+}
+
+priv fn split_assign(raw: [u8], start: u64, end: u64) -> Option<((u64, u64), (u64, u64))> {
+    match find_arrow(raw, start, end) {
+        .Some(idx) => return .Some((trim_span(raw, start, idx), trim_span(raw, idx + 2u64, end))),
+        .None => (),
+    }
+    match find_byte(raw, start, end, '=') {
+        .Some(idx) => .Some((trim_span(raw, start, idx), trim_span(raw, idx + 1u64, end))),
+        .None => .None,
+    }
+}
+
+priv fn split_owner_member(raw: [u8], sp: (u64, u64), line: u64) -> (str, str) fails { ParseError } {
+    // Accepts "owner#member", "owner.member", or "owner member".
+    let sep_opt: Option<u64> = match rfind_byte(raw, sp.0, sp.1, '#') {
+        .Some(i) => .Some(i),
+        .None => match rfind_ws(raw, sp.0, sp.1) {
+            .Some(i) => .Some(i),
+            .None => rfind_byte(raw, sp.0, sp.1, '.'),
+        },
+    }
+    let sep: u64 = match sep_opt {
+        .Some(i) => i,
+        .None => fail fail_parse(line, "expected 'owner#member' or 'owner.member'"),
+    }
+    let osp: (u64, u64) = trim_span(raw, sp.0, sep)
+    let msp: (u64, u64) = trim_span(raw, sep + 1u64, sp.1)
+    if osp.0 >= osp.1 || msp.0 >= msp.1 {
+        fail fail_parse(line, "empty owner or member name in overlay")
+    }
+    (dots_to_slashes(raw[osp.0..osp.1], line)?, slice_to_str_checked(raw[msp.0..msp.1], line)?)
+}
+
+priv fn split_rhs_name_desc(raw: [u8], sp: (u64, u64), line: u64) -> (str, str) fails { ParseError } {
+    // Accepts "obf : desc", "obf desc", or "obf".
+    match find_byte(raw, sp.0, sp.1, ':') {
+        .Some(colon) => {
+            let nsp: (u64, u64) = strip_quotes(raw, trim_span(raw, sp.0, colon))
+            let dsp: (u64, u64) = strip_quotes(raw, trim_span(raw, colon + 1u64, sp.1))
+            if nsp.0 >= nsp.1 {
+                fail fail_parse(line, "empty obfuscated target before ':'")
+            }
+            return (slice_to_str_checked(raw[nsp.0..nsp.1], line)?, slice_to_str_checked(raw[dsp.0..dsp.1], line)?)
+        },
+        .None => (),
+    }
+    let toks: Vec<(u64, u64)> = split_ws_tokens(raw, sp.0, sp.1)
+    if toks.len() == 0u64 || toks.len() > 2u64 {
+        fail fail_parse(line, "expected '<obf>' or '<obf> <desc>' on right-hand side")
+    }
+    let nsp: (u64, u64) = strip_quotes(raw, toks[0u64])
+    let obf: str = slice_to_str_checked(raw[nsp.0..nsp.1], line)?
+    if toks.len() == 2u64 {
+        let dsp: (u64, u64) = strip_quotes(raw, toks[1u64])
+        (obf, slice_to_str_checked(raw[dsp.0..dsp.1], line)?)
+    } else {
+        (obf, "")
+    }
+}
+
+priv fn is_comment_line(raw: [u8], s: u64, e: u64) -> bool {
+    if s >= e {
+        return true
+    }
+    let c: u8 = raw[s]
+    c == '#' || c == ';' || (c == '/' && s + 1u64 < e && raw[s + 1u64] == '/')
+}
+
+/// Parses a declarative compact `bcfg` / line-table version overlay into `b`.
+///
+/// Supports `#`, `//`, and `;` comments, `[meta]` (`mc_code` / `mc`),
+/// `[classes]`, `[fields]`, `[methods]`, and flat compact tagged lines
+/// (`c <mojang> -> <obf>`, `f <owner> <name> -> <obf> [desc]`,
+/// `m <owner> <name> <desc> -> <obf> [obf_desc]`), plus optional trailing
+/// `| hook,static,0x...` attribute flags. When `allow_override` is `true`, matching
+/// keys are replaced via `upsert_*`; otherwise duplicates fail with `ParseError`.
+pub fn parse_overlay_into(
+    mut b: MvmapBuilder,
+    src: str,
+    allow_override: bool,
+) fails { ParseError } {
+    let raw: [u8] = src
+    let n: u64 = raw.len()
+    let pos: u64 = strip_bom(raw)
+    let line: u64 = 1u64
+    let sec: u32 = SEC_NONE
+
+    while pos < n {
+        let nl: u64 = next_line_end(raw, pos)
+        let ce: u64 = line_content_end(raw, pos, nl)
+        let ts: (u64, u64) = trim_span(raw, pos, ce)
+        if !is_comment_line(raw, ts.0, ts.1) {
+            if raw[ts.0] == '[' && ts.1 > ts.0 + 1u64 && raw[ts.1 - 1u64] == ']' {
+                let inner: (u64, u64) = trim_span(raw, ts.0 + 1u64, ts.1 - 1u64)
+                let sname: str = ascii_lower_str(raw[inner.0..inner.1], line)?
+                if sname == "meta" {
+                    sec = SEC_META
+                } else if sname == "classes" || sname == "class" {
+                    sec = SEC_CLASSES
+                } else if sname == "fields" || sname == "field" {
+                    sec = SEC_FIELDS
+                } else if sname == "methods" || sname == "method" {
+                    sec = SEC_METHODS
+                } else if sname == "entries" {
+                    sec = SEC_NONE
+                } else {
+                    fail fail_parse(line, "unknown overlay section header")
+                }
+            } else {
+                // Optional trailing "| <flags>" clause.
+                let body_end: u64 = ts.1
+                let flags: u32 = 0u32
+                if find_byte(raw, ts.0, ts.1, '|') is .Some(pipe) {
+                    flags = parse_overlay_flags(raw, pipe + 1u64, ts.1, line)?
+                    let trimmed_body: (u64, u64) = trim_span(raw, ts.0, pipe)
+                    body_end = trimmed_body.1
+                }
+                let lr: ((u64, u64), (u64, u64)) = match split_assign(raw, ts.0, body_end) {
+                    .Some(v) => v,
+                    .None => fail fail_parse(line, "overlay entry missing '=' or '->'"),
+                }
+                let lhs: (u64, u64) = lr.0
+                let rhs: (u64, u64) = lr.1
+                if lhs.0 >= lhs.1 || rhs.0 >= rhs.1 {
+                    fail fail_parse(line, "empty key or value in overlay entry")
+                }
+
+                if sec == SEC_META {
+                    let key_low: str = ascii_lower_str(raw[lhs.0..lhs.1], line)?
+                    let vsp: (u64, u64) = strip_quotes(raw, rhs)
+                    let val: str = slice_to_str_checked(raw[vsp.0..vsp.1], line)?
+                    if key_low == "mc_code" || key_low == "mc" || key_low == "version" {
+                        match parse_mc_version_code(val) {
+                            .Some(code) => b.set_mc_code(code),
+                            .None => fail fail_parse(line, "invalid mc version code in [meta]"),
+                        }
+                    } else {
+                        fail fail_parse(line, "unknown key in overlay [meta] section")
+                    }
+                } else if sec == SEC_CLASSES {
+                    let lsp: (u64, u64) = strip_quotes(raw, lhs)
+                    let rsp: (u64, u64) = strip_quotes(raw, rhs)
+                    let moj: str = dots_to_slashes(raw[lsp.0..lsp.1], line)?
+                    let obf: str = dots_to_slashes(raw[rsp.0..rsp.1], line)?
+                    let ok: bool = if allow_override {
+                        b.upsert_class(moj, obf, flags)
+                    } else {
+                        b.add_class_with_flags(moj, obf, flags)
+                    }
+                    if !ok {
+                        fail fail_parse(line, "duplicate or invalid class in overlay")
+                    }
+                } else if sec == SEC_FIELDS {
+                    let om: (str, str) = split_owner_member(raw, lhs, line)?
+                    let rd: (str, str) = split_rhs_name_desc(raw, rhs, line)?
+                    let ok: bool = if allow_override {
+                        b.upsert_field(om.0, om.1, rd.0, rd.1, flags)
+                    } else {
+                        b.add_field_with_flags(om.0, om.1, rd.0, rd.1, flags)
+                    }
+                    if !ok {
+                        fail fail_parse(line, "duplicate or invalid field in overlay")
+                    }
+                } else if sec == SEC_METHODS {
+                    let open_p: u64 = match find_byte(raw, lhs.0, lhs.1, '(') {
+                        .Some(i) => i,
+                        .None => fail fail_parse(line, "overlay method key missing '(' descriptor"),
+                    }
+                    let om: (str, str) = split_owner_member(raw, trim_span(raw, lhs.0, open_p), line)?
+                    let moj_desc: str = slice_to_str_checked(raw[open_p..lhs.1], line)?
+                    let rd: (str, str) = split_rhs_name_desc(raw, rhs, line)?
+                    let obf_desc: str = if rd.1.len() > 0u64 { rd.1 } else { moj_desc.clone() }
+                    let ok: bool = if allow_override {
+                        b.upsert_method(om.0, om.1, moj_desc, rd.0, obf_desc, flags)
+                    } else {
+                        b.add_method_with_flags(om.0, om.1, moj_desc, rd.0, obf_desc, flags)
+                    }
+                    if !ok {
+                        fail fail_parse(line, "duplicate or invalid method in overlay")
+                    }
+                } else {
+                    // Compact flat tagged line: c / f / m.
+                    let toks: Vec<(u64, u64)> = split_ws_tokens(raw, lhs.0, lhs.1)
+                    if toks.len() < 2u64 {
+                        fail fail_parse(line, "flat overlay entry requires tag and symbol")
+                    }
+                    let tsp: (u64, u64) = toks[0u64]
+                    let tag_low: str = ascii_lower_str(raw[tsp.0..tsp.1], line)?
+                    if tag_low == "c" || tag_low == "class" {
+                        if toks.len() != 2u64 {
+                            fail fail_parse(line, "flat class entry expects 'c <mojang> -> <obf>'")
+                        }
+                        let msp: (u64, u64) = strip_quotes(raw, toks[1u64])
+                        let rsp: (u64, u64) = strip_quotes(raw, rhs)
+                        let moj: str = dots_to_slashes(raw[msp.0..msp.1], line)?
+                        let obf: str = dots_to_slashes(raw[rsp.0..rsp.1], line)?
+                        let ok: bool = if allow_override {
+                            b.upsert_class(moj, obf, flags)
+                        } else {
+                            b.add_class_with_flags(moj, obf, flags)
+                        }
+                        if !ok {
+                            fail fail_parse(line, "duplicate or invalid class in flat overlay")
+                        }
+                    } else if tag_low == "f" || tag_low == "field" {
+                        if toks.len() != 3u64 {
+                            fail fail_parse(line, "flat field entry expects 'f <owner> <name> -> <obf> [desc]'")
+                        }
+                        let osp: (u64, u64) = toks[1u64]
+                        let nsp: (u64, u64) = toks[2u64]
+                        let owner: str = dots_to_slashes(raw[osp.0..osp.1], line)?
+                        let fname: str = slice_to_str_checked(raw[nsp.0..nsp.1], line)?
+                        let rd: (str, str) = split_rhs_name_desc(raw, rhs, line)?
+                        let ok: bool = if allow_override {
+                            b.upsert_field(owner, fname, rd.0, rd.1, flags)
+                        } else {
+                            b.add_field_with_flags(owner, fname, rd.0, rd.1, flags)
+                        }
+                        if !ok {
+                            fail fail_parse(line, "duplicate or invalid field in flat overlay")
+                        }
+                    } else if tag_low == "m" || tag_low == "method" {
+                        if toks.len() != 4u64 {
+                            fail fail_parse(line, "flat method entry expects 'm <owner> <name> <desc> -> <obf> [obf_desc]'")
+                        }
+                        let osp: (u64, u64) = toks[1u64]
+                        let nsp: (u64, u64) = toks[2u64]
+                        let dsp: (u64, u64) = toks[3u64]
+                        let owner: str = dots_to_slashes(raw[osp.0..osp.1], line)?
+                        let mname: str = slice_to_str_checked(raw[nsp.0..nsp.1], line)?
+                        let moj_desc: str = slice_to_str_checked(raw[dsp.0..dsp.1], line)?
+                        let rd: (str, str) = split_rhs_name_desc(raw, rhs, line)?
+                        let obf_desc: str = if rd.1.len() > 0u64 { rd.1 } else { moj_desc.clone() }
+                        let ok: bool = if allow_override {
+                            b.upsert_method(owner, mname, moj_desc, rd.0, obf_desc, flags)
+                        } else {
+                            b.add_method_with_flags(owner, mname, moj_desc, rd.0, obf_desc, flags)
+                        }
+                        if !ok {
+                            fail fail_parse(line, "duplicate or invalid method in flat overlay")
+                        }
+                    } else {
+                        fail fail_parse(line, "unknown flat overlay tag (expected c, f, or m)")
+                    }
+                }
+            }
+        }
+        pos = if nl < n { nl + 1u64 } else { n }
+        line += 1u64
+    }
+}
+
+/// Parses a declarative compact `bcfg` / line-table overlay into a new `MvmapBuilder`
+/// initialized with `default_mc_code` (strict duplicate rejection).
+pub fn parse_overlay(default_mc_code: u32, src: str) -> MvmapBuilder fails { ParseError } {
+    let b: MvmapBuilder = MvmapBuilder.new(default_mc_code)
+    parse_overlay_into(mut b, src, false)?
+    b
+}

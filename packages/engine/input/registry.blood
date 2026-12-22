@@ -6,6 +6,8 @@ pub const DOUBLE_TAP_MS: u64 = 300u64
 pub const REPEAT_DELAY_MS: u32 = 400u32
 /// Interval in milliseconds between subsequent `repeated` pulses while held.
 pub const REPEAT_INTERVAL_MS: u32 = 45u32
+/// Modifier mask excluding Shift when checking for unmodified Escape presses.
+priv const CMD_MOD_MASK: u8 = MOD_CTRL | MOD_ALT | MOD_SUPER
 
 /// Single registered keybind entry along with its current chord and per-frame edge flags.
 pub struct Keybind {
@@ -49,6 +51,10 @@ pub struct KeybindRegistry {
     pub repeat_accum_ms: Vec<u32>
     /// Most recent frame timestamp passed to `begin_frame`.
     pub now_ms: u64
+    /// `true` while the physical Escape key is held down (blocks repeat re-arming).
+    pub escape_down: bool
+    /// `true` on the frame an unmodified Escape press is waiting to be consumed.
+    pub escape_pending: bool
 }
 
 /// Creates an empty `KeybindRegistry`.
@@ -59,6 +65,8 @@ pub fn KeybindRegistry.new() -> KeybindRegistry {
         repeat_active: Vec.new<bool>(),
         repeat_accum_ms: Vec.new<u32>(),
         now_ms: 0u64,
+        escape_down: false,
+        escape_pending: false,
     }
 }
 
@@ -70,6 +78,8 @@ pub fn KeybindRegistry.with_capacity(cap: u64) -> KeybindRegistry {
         repeat_active: Vec.with_capacity<bool>(cap),
         repeat_accum_ms: Vec.with_capacity<u32>(cap),
         now_ms: 0u64,
+        escape_down: false,
+        escape_pending: false,
     }
 }
 
@@ -230,6 +240,7 @@ pub fn KeybindRegistry.release_all(mut reg: KeybindRegistry) {
         reg.tap_armed[i] = false
         i += 1u64
     }
+    reg.escape_down = false
 }
 
 /// Writes indices of bindings conflicting with `idx` into `out` and returns how many
@@ -273,11 +284,18 @@ priv fn sat_add_u32(cur: u32, dt: u32) -> u32 {
     if dt >= rem { 0xFFFF_FFFFu32 } else { cur + dt }
 }
 
+/// Returns `true` when binding `idx` conflicts with at least one other registered binding.
+pub fn KeybindRegistry.has_conflict(reg: KeybindRegistry, idx: u32) -> bool {
+    let one: [u32; 1] = [0u32]
+    KeybindRegistry.find_conflicts(reg, idx, mut one) > 0u32
+}
+
 /// Begins a new frame by clearing single-frame edge flags (`tapped`, `released`,
-/// `double_tapped`, `repeated`) and advancing hold and key-repeat timers by `dt_ms`
-/// for every currently held binding.
+/// `double_tapped`, `repeated`, and `escape_pending`) and advancing hold and key-repeat
+/// timers by `dt_ms` for every currently held binding.
 pub fn KeybindRegistry.begin_frame(mut reg: KeybindRegistry, dt_ms: u32, now_ms: u64) {
     reg.now_ms = now_ms
+    reg.escape_pending = false
     let i: u64 = 0u64
     let n: u64 = reg.bindings.len()
     while i < n {
@@ -328,6 +346,16 @@ pub fn KeybindRegistry.on_key_event(
     if key == KEY_UNBOUND {
         return
     }
+    if !is_mouse && key == KEY_ESCAPE {
+        if !pressed {
+            reg.escape_down = false
+        } else if !reg.escape_down {
+            reg.escape_down = true
+            if (mods & CMD_MOD_MASK) == 0u8 {
+                reg.escape_pending = true
+            }
+        }
+    }
     let n: u64 = reg.bindings.len()
     if !pressed {
         let i: u64 = 0u64
@@ -345,19 +373,7 @@ pub fn KeybindRegistry.on_key_event(
         return
     }
 
-    dispatch_press(mut reg, key, mods, is_mouse, active_ctx, false, now_ms)
-}
-
-/// Returns `true` when `binding_ctx` is eligible under `(active_ctx, any_only)`.
-priv fn binding_active(binding_ctx: KeyContext, active_ctx: KeyContext, any_only: bool) -> bool {
-    if any_only {
-        match binding_ctx {
-            KeyContext.Any => true,
-            _ => false,
-        }
-    } else {
-        context_overlaps(binding_ctx, active_ctx)
-    }
+    dispatch_press(mut reg, key, mods, is_mouse, active_ctx, now_ms)
 }
 
 /// Two-pass press dispatcher: finds the highest modifier specificity among active subset
@@ -368,7 +384,6 @@ priv fn dispatch_press(
     mods: u8,
     is_mouse: bool,
     active_ctx: KeyContext,
-    any_only: bool,
     now_ms: u64,
 ) {
     let n: u64 = reg.bindings.len()
@@ -377,7 +392,7 @@ priv fn dispatch_press(
     let i: u64 = 0u64
     while i < n {
         let c: KeyChord = reg.bindings[i].chord
-        if binding_active(reg.bindings[i].context, active_ctx, any_only) && chord_matches_subset(c, key, mods, is_mouse) {
+        if context_overlaps(reg.bindings[i].context, active_ctx) && chord_matches_subset(c, key, mods, is_mouse) {
             let spec: u8 = chord_specificity(c)
             if !found || spec > best_spec {
                 found = true
@@ -392,7 +407,7 @@ priv fn dispatch_press(
     let j: u64 = 0u64
     while j < n {
         let c: KeyChord = reg.bindings[j].chord
-        if binding_active(reg.bindings[j].context, active_ctx, any_only)
+        if context_overlaps(reg.bindings[j].context, active_ctx)
             && chord_matches_subset(c, key, mods, is_mouse)
             && chord_specificity(c) == best_spec
         {
@@ -417,7 +432,8 @@ priv fn dispatch_press(
 }
 
 /// Processes a key or mouse event while a text input field holds focus: only bindings with
-/// `KeyContext.Any` activate on press, while held bindings still release cleanly.
+/// `KeyContext.Any` or `KeyContext.TextInput` activate on press, while held bindings still
+/// release cleanly and Escape presses remain tracked for single-press consumption.
 pub fn KeybindRegistry.on_key_event_text_focused(
     mut reg: KeybindRegistry,
     key: u32,
@@ -426,14 +442,49 @@ pub fn KeybindRegistry.on_key_event_text_focused(
     pressed: bool,
     now_ms: u64,
 ) {
-    if key == KEY_UNBOUND {
-        return
+    KeybindRegistry.on_key_event(mut reg, key, mods, is_mouse, pressed, KeyContext.TextInput, now_ms)
+}
+
+/// Returns `true` when an unmodified Escape press is pending consumption on the current frame.
+pub fn KeybindRegistry.has_escape(reg: KeybindRegistry) -> bool {
+    reg.escape_pending
+}
+
+/// Consumes the single-frame unmodified Escape press edge at most once per physical press.
+/// Also clears `tapped` and `double_tapped` on registered unmodified Escape bindings so a
+/// second consumer or held key repeat cannot trigger on the same press.
+pub fn KeybindRegistry.consume_escape(mut reg: KeybindRegistry) -> bool {
+    if !reg.escape_pending {
+        return false
     }
-    if !pressed {
-        KeybindRegistry.on_key_event(mut reg, key, mods, is_mouse, false, KeyContext.Any, now_ms)
-        return
+    reg.escape_pending = false
+    let i: u64 = 0u64
+    let n: u64 = reg.bindings.len()
+    while i < n {
+        let c: KeyChord = reg.bindings[i].chord
+        if !c.is_mouse && c.key == KEY_ESCAPE && (c.mods & CMD_MOD_MASK) == 0u8 {
+            reg.bindings[i].tapped = false
+            reg.bindings[i].double_tapped = false
+        }
+        i += 1u64
     }
-    dispatch_press(mut reg, key, mods, is_mouse, KeyContext.Any, true, now_ms)
+    true
+}
+
+/// Consumes the single-frame rising-edge tap for binding `idx` at most once per press.
+/// Clears `tapped` and `double_tapped` (and `escape_pending` for unmodified Escape bindings).
+pub fn KeybindRegistry.consume_tap(mut reg: KeybindRegistry, idx: u32) -> bool {
+    let i: u64 = idx.to_u64()
+    if i >= reg.bindings.len() || !reg.bindings[i].tapped {
+        return false
+    }
+    reg.bindings[i].tapped = false
+    reg.bindings[i].double_tapped = false
+    let c: KeyChord = reg.bindings[i].chord
+    if !c.is_mouse && c.key == KEY_ESCAPE && (c.mods & CMD_MOD_MASK) == 0u8 {
+        reg.escape_pending = false
+    }
+    true
 }
 
 /// Returns `true` when binding `idx` is currently held down.

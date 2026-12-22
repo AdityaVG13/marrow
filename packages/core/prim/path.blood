@@ -1,0 +1,355 @@
+namespace prim
+
+// Strict cross-platform relative path validation and Windows device-name
+// confinement helpers. All predicates run with zero heap allocation.
+
+priv fn path_is_sep(c: u8) -> bool {
+    c == '/' || c == '\\'
+}
+
+priv fn path_is_ctrl(c: u8) -> bool {
+    c < 0x20u8 || c == 0x7Fu8
+}
+
+priv fn path_is_ascii_alpha(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+priv fn path_is_ascii_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+priv fn path_has_drive_prefix(s: [u8]) -> bool {
+    s.len() >= 2u64 && path_is_ascii_alpha(s[0u64]) && s[1u64] == ':'
+}
+
+priv fn path_is_unc(s: [u8]) -> bool {
+    s.len() >= 2u64 && path_is_sep(s[0u64]) && path_is_sep(s[1u64])
+}
+
+priv fn path_eq_lit3(s: [u8], a: u8, b: u8, c: u8) -> bool {
+    ascii_lower_byte(s[0u64]) == a
+        && ascii_lower_byte(s[1u64]) == b
+        && ascii_lower_byte(s[2u64]) == c
+}
+
+/// Returns `true` if `segment` matches a Windows reserved DOS device name
+/// (`CON`, `PRN`, `AUX`, `NUL`, `COM1`..`COM9`, `LPT1`..`LPT9`), compared
+/// ASCII case-insensitively on the stem before the first `.` (ignoring
+/// trailing ASCII spaces on the stem).
+pub fn is_windows_reserved_name(segment: [u8]) -> bool {
+    let n: u64 = segment.len()
+    let stem_end: u64 = 0u64
+    while stem_end < n && segment[stem_end] != '.' {
+        stem_end += 1u64
+    }
+    while stem_end > 0u64 && segment[stem_end - 1u64] == ' ' {
+        stem_end -= 1u64
+    }
+    if stem_end == 3u64 {
+        return path_eq_lit3(segment, 'c', 'o', 'n')
+            || path_eq_lit3(segment, 'p', 'r', 'n')
+            || path_eq_lit3(segment, 'a', 'u', 'x')
+            || path_eq_lit3(segment, 'n', 'u', 'l')
+    }
+    if stem_end == 4u64 {
+        let d: u8 = segment[3u64]
+        if d >= '1' && d <= '9' {
+            return path_eq_lit3(segment, 'c', 'o', 'm')
+                || path_eq_lit3(segment, 'l', 'p', 't')
+        }
+    }
+    false
+}
+
+priv fn path_check_segment(seg: [u8]) -> bool {
+    let n: u64 = seg.len()
+    if n == 0u64 {
+        return false
+    }
+    if n == 1u64 && seg[0u64] == '.' {
+        return false
+    }
+    if n == 2u64 && seg[0u64] == '.' && seg[1u64] == '.' {
+        return false
+    }
+    if is_windows_reserved_name(seg) {
+        return false
+    }
+    true
+}
+
+/// Validates a slash-delimited relative path for cross-platform safety.
+///
+/// Rejects empty paths, invalid UTF-8, leading `/` or `\`, any `\` separator,
+/// any `:` (Windows drive letters and NTFS alternate data streams), ASCII
+/// control bytes (`< 0x20` including NUL, and `0x7F`), empty interior segments
+/// (`a//b`), `.` or `..` segments, and Windows reserved device names. A single
+/// trailing `/` is permitted for directory entries.
+pub fn is_safe_rel_path(path: [u8]) -> bool {
+    let n: u64 = path.len()
+    if n == 0u64 {
+        return false
+    }
+    if path_is_sep(path[0u64]) {
+        return false
+    }
+    if !std.bytes.is_valid_utf8(path) {
+        return false
+    }
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = path[i]
+        if path_is_ctrl(c) || c == '\\' || c == ':' {
+            return false
+        }
+        if c == '/' {
+            if !path_check_segment(path[seg_start..i]) {
+                return false
+            }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    if seg_start < n {
+        if !path_check_segment(path[seg_start..n]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns `true` if `s` starts with an RFC-3986 URI scheme of length `>= 2`
+/// followed by `:` (for example `http:`, `https:`, `file:`, `data:`, `jar:`).
+///
+/// Single-letter prefixes such as Windows drive letters (`C:\`) return `false`.
+pub fn has_url_scheme(s: [u8]) -> bool {
+    let n: u64 = s.len()
+    if n < 3u64 || !path_is_ascii_alpha(s[0u64]) {
+        return false
+    }
+    let i: u64 = 1u64
+    while i < n {
+        let c: u8 = s[i]
+        if c == ':' {
+            return i >= 2u64
+        }
+        if !(path_is_ascii_alpha(c) || path_is_ascii_digit(c) || c == '+' || c == '-' || c == '.') {
+            return false
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns `true` if the final segment of `path` ends with `.ext` (ASCII
+/// case-insensitive). `ext` may be passed with or without a leading `.`.
+///
+/// Returns `false` for empty extensions or dotfiles with no basename (`.png`).
+pub fn has_ext_ci(path: [u8], ext: [u8]) -> bool {
+    let ext_start: u64 = if ext.len() > 0u64 && ext[0u64] == '.' { 1u64 } else { 0u64 }
+    let ext_len: u64 = ext.len() - ext_start
+    if ext_len == 0u64 {
+        return false
+    }
+    let n: u64 = path.len()
+    let seg_start: u64 = n
+    while seg_start > 0u64 && !path_is_sep(path[seg_start - 1u64]) {
+        seg_start -= 1u64
+    }
+    let seg_len: u64 = n - seg_start
+    // Require at least one basename byte plus '.' plus ext.
+    if seg_len <= ext_len + 1u64 {
+        return false
+    }
+    let dot_pos: u64 = n - ext_len - 1u64
+    if path[dot_pos] != '.' {
+        return false
+    }
+    ascii_eq_ignore_case(path[dot_pos + 1u64..n], ext[ext_start..ext.len()])
+}
+
+/// Checks a relative suffix allowing `/` or `\` separators (no `:`, no `..`/`.`,
+/// no empty interior segments, no Windows reserved names; single trailing slash ok).
+priv fn path_check_mixed_suffix(s: [u8]) -> bool {
+    let n: u64 = s.len()
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = s[i]
+        if path_is_ctrl(c) || c == ':' {
+            return false
+        }
+        if path_is_sep(c) {
+            if !path_check_segment(s[seg_start..i]) {
+                return false
+            }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    if seg_start < n {
+        if !path_check_segment(s[seg_start..n]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns `true` when `candidate` stays logically confined within (or equal to)
+/// `root`, accepting `/` and `\` separators interchangeably.
+///
+/// Enforces matching root kind (relative, POSIX `/`, Windows drive letter, or
+/// UNC), rejects control bytes, invalid UTF-8, `.` and `..` segments, empty
+/// interior segments, extra `:` characters, Windows reserved device names in the
+/// relative suffix, and sibling-prefix escapes (`/app` vs `/app2`).
+pub fn is_confined_subpath(root: [u8], candidate: [u8]) -> bool {
+    let rn: u64 = root.len()
+    let cn: u64 = candidate.len()
+    if rn == 0u64 || cn == 0u64 {
+        return false
+    }
+    if !std.bytes.is_valid_utf8(root) || !std.bytes.is_valid_utf8(candidate) {
+        return false
+    }
+    // Reject UNC and drive-relative ambiguity, require identical root kind.
+    let r_unc: bool = path_is_unc(root)
+    let c_unc: bool = path_is_unc(candidate)
+    if r_unc || c_unc {
+        return false
+    }
+    let r_drv: bool = path_has_drive_prefix(root)
+    let c_drv: bool = path_has_drive_prefix(candidate)
+    if r_drv != c_drv {
+        return false
+    }
+    let pfx: u64 = 0u64
+    if r_drv {
+        if ascii_lower_byte(root[0u64]) != ascii_lower_byte(candidate[0u64]) {
+            return false
+        }
+        // Require explicit separator after drive letter (reject drive-relative "C:foo").
+        if rn < 3u64 || cn < 3u64 || !path_is_sep(root[2u64]) || !path_is_sep(candidate[2u64]) {
+            return false
+        }
+        pfx = 3u64
+    } else {
+        let r_abs: bool = path_is_sep(root[0u64])
+        let c_abs: bool = path_is_sep(candidate[0u64])
+        if r_abs != c_abs {
+            return false
+        }
+        if r_abs {
+            pfx = 1u64
+        }
+    }
+    // Validate root remainder after prefix.
+    if pfx < rn {
+        if !path_check_mixed_suffix(root[pfx..rn]) {
+            return false
+        }
+    }
+    // Strip a single trailing separator from root when root is deeper than bare prefix.
+    let r_end: u64 = rn
+    if r_end > pfx && path_is_sep(root[r_end - 1u64]) {
+        r_end -= 1u64
+    }
+    if cn < r_end {
+        return false
+    }
+    let i: u64 = pfx
+    while i < r_end {
+        let rc: u8 = root[i]
+        let cc: u8 = candidate[i]
+        let r_is_s: bool = path_is_sep(rc)
+        let c_is_s: bool = path_is_sep(cc)
+        if r_is_s != c_is_s {
+            return false
+        }
+        if !r_is_s && rc != cc {
+            return false
+        }
+        i += 1u64
+    }
+    if cn == r_end {
+        return true
+    }
+    let tail_start: u64 = if r_end == pfx && pfx > 0u64 {
+        r_end
+    } else {
+        if !path_is_sep(candidate[r_end]) {
+            return false
+        }
+        r_end + 1u64
+    }
+    if tail_start >= cn {
+        return true
+    }
+    path_check_mixed_suffix(candidate[tail_start..cn])
+}
+
+/// Replaces every `\` with `/` and collapses consecutive `/` runs into a single `/`.
+///
+/// Does not strip leading `/` or resolve `..` segments so callers can still
+/// detect absolute or traversal paths with `is_safe_rel_path`.
+pub fn normalize_rel_slashes(path: str) -> str {
+    let raw: [u8] = path
+    let n: u64 = raw.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let prev_slash: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = raw[i]
+        if path_is_sep(c) {
+            if !prev_slash {
+                out.push_byte('/')
+                prev_slash = true
+            }
+        } else {
+            out.push_byte(c)
+            prev_slash = false
+        }
+        i += 1u64
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => std.text.from_utf8_lossy(out.view_of()),
+    }
+}
+
+/// Safely joins two relative paths `base` and `rel` with `/`.
+///
+/// If `base` is empty, validates and returns `rel`. Otherwise both `base` and
+/// `rel` must pass `is_safe_rel_path`. Strips a single trailing `/` on `base`
+/// before joining. Returns `.None` if either path is unsafe.
+pub fn join_rel_path(base: [u8], rel: [u8]) -> Option<str> {
+    if !is_safe_rel_path(rel) {
+        return .None
+    }
+    if base.len() == 0u64 {
+        return try {
+            .Some(std.bytes.to_str(rel)?)
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+    }
+    if !is_safe_rel_path(base) {
+        return .None
+    }
+    let b_end: u64 = if base[base.len() - 1u64] == '/' {
+        base.len() - 1u64
+    } else {
+        base.len()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b_end + 1u64 + rel.len())
+    out.push_bytes(base[0u64..b_end])
+    out.push_byte('/')
+    out.push_bytes(rel)
+    try {
+        .Some(out.to_str()?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}

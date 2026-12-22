@@ -1,0 +1,255 @@
+namespace layout
+
+// Pure-Blood layout cursor (`caps: []`) absorbed from `packages/engine/mui`.
+// Reuses `Rect`, `Edges`, `Constraint`, `FlexSpec`, `FlexItem`, `GridSpec`,
+// `solve_constraint`, `solve_flex_row`, `solve_flex_col`, `grid_spec_cell_rect`,
+// `inset`, `snap_rect`, and the existing `mc_*` sanitization helpers.
+
+/// Standard square Minecraft inventory slot pitch in logical pixels (`18x18`).
+pub const SLOT_PX: f32 = 18.0f32
+
+/// Lightweight stack-allocated parent-rectangle cursor over `layout` primitives.
+/// Keeps `bounds` snapped to whole logical pixels with non-negative dimensions.
+pub struct LayoutScope {
+    /// Current integer-snapped cursor rectangle in logical GUI pixels.
+    pub bounds: Rect
+    /// Enclosing parent rectangle in logical GUI pixels (equals `bounds` at the root).
+    pub parent_bounds: Rect
+    /// When `true`, callers should pick the dark-slate palette; otherwise light stone.
+    pub dark: bool
+    /// Optional slash-separated prefix prepended to widget IDs created within this scope.
+    pub id_prefix: str
+}
+
+/// Rounds a single logical coordinate to the nearest whole pixel (`0.0` for non-finite inputs).
+/// Clamps finite inputs to `[-1.0e30, 1.0e30]` and normalizes `-0.0` to `0.0`.
+pub fn snap_px(v: f32) -> f32 {
+    mc_no_neg_zero(std.f32.round(mc_coord(v)))
+}
+
+/// Shorthand for `Constraint.new().size(w, h)`.
+pub fn size(w: f32, h: f32) -> Constraint {
+    Constraint.new().size(w, h)
+}
+
+/// Shorthand for `Constraint.new().left(x).top(y).size(w, h)`.
+pub fn at(x: f32, y: f32, w: f32, h: f32) -> Constraint {
+    Constraint.new().left(x).top(y).size(w, h)
+}
+
+/// Shorthand for `Constraint.new().fill()`.
+pub fn fill() -> Constraint {
+    Constraint.new().fill()
+}
+
+/// Snaps all four edges of `r` to whole logical pixels with `NaN`/`Inf` sanitization,
+/// non-negative dimensions, and `-0.0` normalized to `0.0`.
+/// Delegates to the existing `layout.snap_rect` in `rect.blood` via `mc_snap_safe`.
+pub fn LayoutScope.snap_rect(r: Rect) -> Rect {
+    mc_snap_safe(r)
+}
+
+/// Creates a root `LayoutScope` covering `bounds` (snapped to whole logical pixels).
+pub fn LayoutScope.new(bounds: Rect, dark: bool) -> LayoutScope {
+    let sr: Rect = mc_snap_safe(bounds)
+    LayoutScope {
+        bounds: sr
+        parent_bounds: sr
+        dark: dark
+        id_prefix: ""
+    }
+}
+
+/// Creates a root `LayoutScope` at `(0, 0)` spanning `(width, height)` in logical pixels.
+/// Negative and non-finite dimensions clamp to `0.0`.
+pub fn LayoutScope.root(width: f32, height: f32, dark: bool) -> LayoutScope {
+    LayoutScope.new(rect(0.0f32, 0.0f32, width, height), dark)
+}
+
+/// Solves constraint `c` against `s.bounds` with zero heap allocations.
+pub fn LayoutScope.place(s: LayoutScope, c: Constraint) -> Rect {
+    solve_constraint(s.bounds, c)
+}
+
+/// Returns a child `LayoutScope` whose bounds are solved from `c` inside `s.bounds`.
+pub fn LayoutScope.child(s: LayoutScope, c: Constraint) -> LayoutScope {
+    LayoutScope {
+        bounds: LayoutScope.place(s, c)
+        parent_bounds: s.bounds
+        dark: s.dark
+        id_prefix: scope_clone_str(s.id_prefix)
+    }
+}
+
+/// Returns a child `LayoutScope` wrapping an explicit snapped rectangle `r` inside `s`.
+pub fn LayoutScope.sub(s: LayoutScope, r: Rect) -> LayoutScope {
+    LayoutScope {
+        bounds: mc_snap_safe(r)
+        parent_bounds: s.bounds
+        dark: s.dark
+        id_prefix: scope_clone_str(s.id_prefix)
+    }
+}
+
+/// Solves a horizontal flex row inside `s.bounds` with spacing `gap` into caller-owned `out`.
+/// Returns the number of rectangles written (`min(items.len(), out.len())`).
+/// Delegates directly to `solve_flex_row`, which solves in place using `out` with zero heap
+/// allocations for both `<= 64` and `> 64` items (no separate scratch copy needed).
+pub fn LayoutScope.row(
+    s: LayoutScope,
+    gap: f32,
+    items: [FlexItem],
+    mut out: [Rect],
+) -> u64 {
+    scope_solve_flex(s.bounds, gap, items, mut out, true)
+}
+
+/// Solves a vertical flex column inside `s.bounds` with spacing `gap` into caller-owned `out`.
+/// Returns the number of rectangles written (`min(items.len(), out.len())`).
+/// Delegates directly to `solve_flex_col`, which solves in place using `out` with zero heap
+/// allocations for both `<= 64` and `> 64` items (no separate scratch copy needed).
+pub fn LayoutScope.col(
+    s: LayoutScope,
+    gap: f32,
+    items: [FlexItem],
+    mut out: [Rect],
+) -> u64 {
+    scope_solve_flex(s.bounds, gap, items, mut out, false)
+}
+
+/// Returns the integer-snapped cell rectangle for zero-based index `idx` inside `s.bounds`.
+/// Delegates to `grid_spec_cell_rect` (treating `cols == 0` as `1`, clamping negative or
+/// non-finite sizes and gaps to `0.0`, and avoiding `u32`/`f32` overflow via `f64` math).
+pub fn LayoutScope.grid(
+    s: LayoutScope,
+    cols: u32,
+    cell_w: f32,
+    cell_h: f32,
+    gap_x: f32,
+    gap_y: f32,
+    idx: u32,
+) -> Rect {
+    let spec: GridSpec = GridSpec {
+        cols: cols
+        cell_w: cell_w
+        cell_h: cell_h
+        gap_x: gap_x
+        gap_y: gap_y
+        pad: edges_zero()
+    }
+    grid_spec_cell_rect(s.bounds, spec, idx)
+}
+
+/// Returns the integer-snapped rectangle for slot `idx` in a `cols x rows` Minecraft slot
+/// grid using the canonical `18x18` (`SLOT_PX`) stride and zero gap inside `s.bounds`.
+/// Returns `rect_zero()` when `cols == 0`, `rows == 0`, or `idx >= cols * rows` (checked in `u64`).
+pub fn LayoutScope.slot_grid(s: LayoutScope, cols: u32, rows: u32, idx: u32) -> Rect {
+    if cols == 0u32 || rows == 0u32 {
+        return rect_zero()
+    }
+    let total: u64 = cols.to_u64() * rows.to_u64()
+    if idx.to_u64() >= total {
+        return rect_zero()
+    }
+    LayoutScope.grid(s, cols, SLOT_PX, SLOT_PX, 0.0f32, 0.0f32, idx)
+}
+
+/// Returns a child `LayoutScope` inset uniformly on all four sides by `all`.
+/// Negative and non-finite insets clamp to `0.0`.
+pub fn LayoutScope.pad(s: LayoutScope, all: f32) -> LayoutScope {
+    scope_pad_edges(s, edges_all(mc_nonneg(all)))
+}
+
+/// Returns a child `LayoutScope` inset horizontally by `px` and vertically by `py`.
+/// Negative and non-finite insets clamp to `0.0`.
+pub fn LayoutScope.pad_xy(s: LayoutScope, px: f32, py: f32) -> LayoutScope {
+    scope_pad_edges(s, edges_xy(mc_nonneg(px), mc_nonneg(py)))
+}
+
+/// Returns a child `LayoutScope` inset on each side by `(left, top, right, bottom)`.
+/// Negative and non-finite insets clamp to `0.0`.
+pub fn LayoutScope.pad_ltrb(
+    s: LayoutScope,
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+) -> LayoutScope {
+    scope_pad_edges(
+        s,
+        edges(mc_nonneg(top), mc_nonneg(right), mc_nonneg(bottom), mc_nonneg(left)),
+    )
+}
+
+/// Returns a child `LayoutScope` of size `(w, h)` centered inside `s.bounds`.
+pub fn LayoutScope.center_child(s: LayoutScope, w: f32, h: f32) -> LayoutScope {
+    LayoutScope.child(s, size(w, h).center())
+}
+
+/// Returns a copy of `s` with `id_prefix` replaced by `p` (pass `s.id(sub)` to nest).
+pub fn LayoutScope.with_prefix(s: LayoutScope, p: str) -> LayoutScope {
+    LayoutScope {
+        bounds: s.bounds
+        parent_bounds: s.parent_bounds
+        dark: s.dark
+        id_prefix: scope_clone_str(p)
+    }
+}
+
+/// Joins `s.id_prefix` and `suffix` with `'/'` when both are non-empty.
+pub fn LayoutScope.id(s: LayoutScope, suffix: str) -> str {
+    if s.id_prefix.len() == 0u64 {
+        return scope_clone_str(suffix)
+    }
+    if suffix.len() == 0u64 {
+        return s.id_prefix.clone()
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.id_prefix.len() + suffix.len() + 1u64)
+    b.push_str(s.id_prefix)
+    b.push_byte('/')
+    b.push_str(suffix)
+    scope_finish_utf8(b)
+}
+
+priv fn scope_pad_edges(s: LayoutScope, e: Edges) -> LayoutScope {
+    let inner: Rect = inset(mc_clean_rect(s.bounds), e)
+    LayoutScope {
+        bounds: mc_snap_safe(inner)
+        parent_bounds: s.bounds
+        dark: s.dark
+        id_prefix: scope_clone_str(s.id_prefix)
+    }
+}
+
+priv fn scope_solve_flex(
+    bounds: Rect,
+    gap: f32,
+    items: [FlexItem],
+    mut out: [Rect],
+    is_row: bool,
+) -> u64 {
+    let n: u64 = min_u64(items.len(), out.len())
+    if n == 0u64 {
+        return 0u64
+    }
+    let spec: FlexSpec = FlexSpec.new()
+    spec.gap = mc_nonneg(gap)
+    let slice_items: [FlexItem] = items[0u64..n]
+    if is_row {
+        solve_flex_row(bounds, spec, slice_items, mut out)
+    } else {
+        solve_flex_col(bounds, spec, slice_items, mut out)
+    }
+}
+
+priv fn scope_clone_str(v: str) -> str {
+    if v.len() == 0u64 { "" } else { v.clone() }
+}
+
+priv fn scope_finish_utf8(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "<invalid-utf8>",
+    }
+}

@@ -33,14 +33,14 @@ export interface HeroSlide {
   caption: string;
 }
 
-export const HERO_SLIDES: readonly HeroSlide[] = [
+export const HERO_SLIDES: readonly HeroSlide[
   {
-    id: "bloodstream",
-    label: "Bloodstream presets",
-    tag: "LDR preset",
-    src: "/media/standalone-sunset-comp.webp",
-    alt: "Minecraft 26.1.2 sunset courtyard with Bloodstream built-in warm LDR grading preset",
-    caption: "Built-in single-pass LDR grading preset over standalone vanilla Minecraft 26.1.2.",
+    id: "native-ui",
+    label: "Native pixel UI",
+    tag: "Prototype",
+    src: "/media/standalone-showcase-dark.webp",
+    alt: "Static dark-slate Minecraft-native UI showcase with machine panel, probe plate, and inspector drawer",
+    caption: "Static UI showcase prototype; live profiler and keyboard input are in active build.",
   },
   {
     id: "laserio",
@@ -51,12 +51,12 @@ export const HERO_SLIDES: readonly HeroSlide[] = [
     caption: "Static prototype scene showing depth-occluded dual-core beams; live node wiring is in active build.",
   },
   {
-    id: "native-ui",
-    label: "Native pixel UI",
-    tag: "Prototype",
-    src: "/media/standalone-showcase-dark.webp",
-    alt: "Static dark-slate Minecraft-native UI showcase with machine panel, probe plate, and inspector drawer",
-    caption: "Static UI showcase prototype; live profiler and keyboard input are in active build.",
+    id: "bloodstream",
+    label: "Bloodstream presets",
+    tag: "LDR preset",
+    src: "/media/standalone-sunset-comp.webp",
+    alt: "Minecraft 26.1.2 sunset courtyard with Bloodstream built-in warm LDR grading preset",
+    caption: "Built-in single-pass LDR grading preset over standalone vanilla Minecraft 26.1.2.",
   },
 ];
 

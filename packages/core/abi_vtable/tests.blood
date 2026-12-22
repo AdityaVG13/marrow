@@ -1,0 +1,560 @@
+namespace abi_vtable
+
+// Layout, capability-gate, wire round-trip, tamper, codegen, and zero-alloc
+// tests for `packages/core/abi_vtable`.
+
+priv fn claim_disjoint(mut used: [u8], off: u64, size: u64, align: u64) -> u64 {
+    assert align > 0u64 && (align & (align - 1u64)) == 0u64
+    assert (off & (align - 1u64)) == 0u64
+    assert size > 0u64
+    assert off <= used.len() && size <= used.len() - off
+    let i: u64 = 0u64
+    while i < size {
+        assert used[off + i] == 0u8
+        used[off + i] = 1u8
+        i += 1u64
+    }
+    size
+}
+
+priv fn sample_bmod_header() -> BmodHeader {
+    BmodHeader {
+        magic: ABI_VTABLE_MAGIC
+        abi_version: ABI_VTABLE_VERSION
+        struct_size: BMOD_HEADER_BYTES.to_u32()
+        reserved: 0u32
+        hooks_mask: wire.HOOK_INIT | wire.HOOK_CLIENT_TICK | wire.HOOK_HUD_2D
+        caps_required: SVC_BIT_CORE | SVC_BIT_INPUT | SVC_BIT_UI
+        mod_id_hash: 0x0123_4567_89AB_CDEFu64
+        fn_init: 0x1112_1314_1516_1718u64
+        fn_dispatch: 0x2122_2324_2526_2728u64
+        fn_shutdown: 0x3132_3334_3536_3738u64
+        fn_query: 0x4142_4344_4546_4748u64
+        fn_save: 0x5152_5354_5556_5758u64
+        fn_load: 0x6162_6364_6566_6768u64
+    }
+}
+
+priv fn sample_vtable() -> MarrowServiceVtable {
+    MarrowServiceVtable {
+        magic: ABI_VTABLE_MAGIC
+        abi_version: ABI_VTABLE_VERSION
+        struct_size: VTABLE_BYTES.to_u32()
+        mod_slot: 7u32
+        granted_caps: SVC_ALL_MASK
+        host_ctx: 0xA0A1_A2A3_A4A5_A6A7u64
+        host_caps_mask: SVC_ALL_MASK
+        mc_code: wire.MC_26_1_2
+        reserved: 0u32
+        fn_core_call: 0x1001u64
+        fn_input_call: 0x1002u64
+        fn_assets_call: 0x1003u64
+        fn_net_call: 0x1004u64
+        fn_admin_call: 0x1005u64
+        fn_ui_call: 0x1006u64
+        fn_gpu_call: 0x1007u64
+        fn_world_read_call: 0x1008u64
+        fn_world_write_call: 0x1009u64
+        fn_save_call: 0x100Au64
+        fn_data_call: 0x100Bu64
+        fn_log_call: 0x100Cu64
+        fn_alloc_scratch: 0x100Du64
+    }
+}
+
+test "abi_vtable constants and error codes match contract" {
+    assert ABI_VTABLE_MAGIC == 0x4D56_5431u32
+    assert ((ABI_VTABLE_MAGIC >> 24u32) & 0xFFu32).to_u8() == 'M'
+    assert ((ABI_VTABLE_MAGIC >> 16u32) & 0xFFu32).to_u8() == 'V'
+    assert ((ABI_VTABLE_MAGIC >> 8u32) & 0xFFu32).to_u8() == 'T'
+    assert (ABI_VTABLE_MAGIC & 0xFFu32).to_u8() == '1'
+    assert ABI_VTABLE_VERSION == 1u32
+    assert ABI_VTABLE_VERSION.to_i32() == wire.ABI_VERSION
+    assert BMOD_ENTRY_SYMBOL == "bmod_entry"
+    assert VALID_HOOKS_MASK == 0x0000_1FFF_FFFF_FFFFu64
+    assert SVC_COUNT == 11u32
+    assert VTABLE_FN_SLOT_COUNT == 13u32
+
+    assert SVC_ERR_OK == 0i32
+    assert SVC_ERR_DENIED == -1i32
+    assert SVC_ERR_UNKNOWN_OP == -2i32
+    assert SVC_ERR_BAD_ARG == -3i32
+    assert SVC_ERR_TOO_SMALL == -4i32
+    assert SVC_ERR_UNSUPPORTED == -5i32
+    assert SVC_ERR_TRAP == -6i32
+
+    assert vtable_err_name(.Ok) == "ok"
+    assert vtable_err_name(.Truncated) == "truncated"
+    assert vtable_err_name(.BadMagic) == "bad_magic"
+    assert vtable_err_name(.BadVersion) == "bad_version"
+    assert vtable_err_name(.BadSize) == "bad_size"
+    assert vtable_err_name(.ReservedNonZero) == "reserved_non_zero"
+    assert vtable_err_name(.NullDispatch) == "null_dispatch"
+    assert vtable_err_name(.UnknownHooks) == "unknown_hooks"
+    assert vtable_err_name(.CapsDenied) == "caps_denied"
+    assert vtable_err_name(.NullServiceSlot) == "null_service_slot"
+}
+
+test "BmodHeader repr C size align and zero-padding offsets" {
+    assert BMOD_HEADER_BYTES == 88u64
+    assert BMOD_HEADER_ALIGN == 8u64
+    assert std.mem.size_of<BmodHeader>() == BMOD_HEADER_BYTES
+    assert std.mem.align_of<BmodHeader>() == BMOD_HEADER_ALIGN
+
+    assert BMOD_OFF_MAGIC == 0u64
+    assert BMOD_OFF_ABI_VERSION == 4u64
+    assert BMOD_OFF_STRUCT_SIZE == 8u64
+    assert BMOD_OFF_RESERVED == 12u64
+    assert BMOD_OFF_HOOKS_MASK == 16u64
+    assert BMOD_OFF_CAPS_REQUIRED == 24u64
+    assert BMOD_OFF_MOD_ID_HASH == 32u64
+    assert BMOD_OFF_FN_INIT == 40u64
+    assert BMOD_OFF_FN_DISPATCH == 48u64
+    assert BMOD_OFF_FN_SHUTDOWN == 56u64
+    assert BMOD_OFF_FN_QUERY == 64u64
+    assert BMOD_OFF_FN_SAVE == 72u64
+    assert BMOD_OFF_FN_LOAD == 80u64
+
+    let used: [u8; 88] = [0u8; 88]
+    let total: u64 = 0u64
+    total += claim_disjoint(mut used, BMOD_OFF_MAGIC, 4u64, 4u64)
+    total += claim_disjoint(mut used, BMOD_OFF_ABI_VERSION, 4u64, 4u64)
+    total += claim_disjoint(mut used, BMOD_OFF_STRUCT_SIZE, 4u64, 4u64)
+    total += claim_disjoint(mut used, BMOD_OFF_RESERVED, 4u64, 4u64)
+    total += claim_disjoint(mut used, BMOD_OFF_HOOKS_MASK, 8u64, 8u64)
+    total += claim_disjoint(mut used, BMOD_OFF_CAPS_REQUIRED, 8u64, 8u64)
+    total += claim_disjoint(mut used, BMOD_OFF_MOD_ID_HASH, 8u64, 8u64)
+    total += claim_disjoint(mut used, BMOD_OFF_FN_INIT, 8u64, 8u64)
+    total += claim_disjoint(mut used, BMOD_OFF_FN_DISPATCH, 8u64, 8u64)
+    total += claim_disjoint(mut used, BMOD_OFF_FN_SHUTDOWN, 8u64, 8u64)
+    total += claim_disjoint(mut used, BMOD_OFF_FN_QUERY, 8u64, 8u64)
+    total += claim_disjoint(mut used, BMOD_OFF_FN_SAVE, 8u64, 8u64)
+    total += claim_disjoint(mut used, BMOD_OFF_FN_LOAD, 8u64, 8u64)
+    assert total == BMOD_HEADER_BYTES
+}
+
+test "MarrowServiceVtable repr C size align and zero-padding offsets" {
+    assert VTABLE_BYTES == 152u64
+    assert VTABLE_ALIGN == 8u64
+    assert std.mem.size_of<MarrowServiceVtable>() == VTABLE_BYTES
+    assert std.mem.align_of<MarrowServiceVtable>() == VTABLE_ALIGN
+
+    assert VTABLE_OFF_MAGIC == 0u64
+    assert VTABLE_OFF_ABI_VERSION == 4u64
+    assert VTABLE_OFF_STRUCT_SIZE == 8u64
+    assert VTABLE_OFF_MOD_SLOT == 12u64
+    assert VTABLE_OFF_GRANTED_CAPS == 16u64
+    assert VTABLE_OFF_HOST_CTX == 24u64
+    assert VTABLE_OFF_HOST_CAPS_MASK == 32u64
+    assert VTABLE_OFF_MC_CODE == 40u64
+    assert VTABLE_OFF_RESERVED == 44u64
+    assert VTABLE_OFF_FN_CORE_CALL == 48u64
+    assert VTABLE_OFF_FN_INPUT_CALL == 56u64
+    assert VTABLE_OFF_FN_ASSETS_CALL == 64u64
+    assert VTABLE_OFF_FN_NET_CALL == 72u64
+    assert VTABLE_OFF_FN_ADMIN_CALL == 80u64
+    assert VTABLE_OFF_FN_UI_CALL == 88u64
+    assert VTABLE_OFF_FN_GPU_CALL == 96u64
+    assert VTABLE_OFF_FN_WORLD_READ_CALL == 104u64
+    assert VTABLE_OFF_FN_WORLD_WRITE_CALL == 112u64
+    assert VTABLE_OFF_FN_SAVE_CALL == 120u64
+    assert VTABLE_OFF_FN_DATA_CALL == 128u64
+    assert VTABLE_OFF_FN_LOG_CALL == 136u64
+    assert VTABLE_OFF_FN_ALLOC_SCRATCH == 144u64
+
+    let used: [u8; 152] = [0u8; 152]
+    let total: u64 = 0u64
+    total += claim_disjoint(mut used, VTABLE_OFF_MAGIC, 4u64, 4u64)
+    total += claim_disjoint(mut used, VTABLE_OFF_ABI_VERSION, 4u64, 4u64)
+    total += claim_disjoint(mut used, VTABLE_OFF_STRUCT_SIZE, 4u64, 4u64)
+    total += claim_disjoint(mut used, VTABLE_OFF_MOD_SLOT, 4u64, 4u64)
+    total += claim_disjoint(mut used, VTABLE_OFF_GRANTED_CAPS, 8u64, 8u64)
+    total += claim_disjoint(mut used, VTABLE_OFF_HOST_CTX, 8u64, 8u64)
+    total += claim_disjoint(mut used, VTABLE_OFF_HOST_CAPS_MASK, 8u64, 8u64)
+    total += claim_disjoint(mut used, VTABLE_OFF_MC_CODE, 4u64, 4u64)
+    total += claim_disjoint(mut used, VTABLE_OFF_RESERVED, 4u64, 4u64)
+    total += claim_disjoint(mut used, VTABLE_OFF_FN_CORE_CALL, 8u64, 8u64)
+    total += claim_disjoint(mut used, VTABLE_OFF_FN_INPUT_CALL, 8u64, 8u64)
+    total += claim_disjoint(mut used, VTABLE_OFF_FN_ASSETS_CALL, 8u64, 8u64)
+    total += claim_disjoint(mut used, VTABLE_OFF_FN_NET_CALL, 8u64, 8u64)
+    total += claim_disjoint(mut used, VTABLE_OFF_FN_ADMIN_CALL, 8u64, 8u64)
+    total += claim_disjoint(mut used, VTABLE_OFF_FN_UI_CALL, 8u64, 8u64)
+    total += claim_disjoint(mut used, VTABLE_OFF_FN_GPU_CALL, 8u64, 8u64)
+    total += claim_disjoint(mut used, VTABLE_OFF_FN_WORLD_READ_CALL, 8u64, 8u64)
+    total += claim_disjoint(mut used, VTABLE_OFF_FN_WORLD_WRITE_CALL, 8u64, 8u64)
+    total += claim_disjoint(mut used, VTABLE_OFF_FN_SAVE_CALL, 8u64, 8u64)
+    total += claim_disjoint(mut used, VTABLE_OFF_FN_DATA_CALL, 8u64, 8u64)
+    total += claim_disjoint(mut used, VTABLE_OFF_FN_LOG_CALL, 8u64, 8u64)
+    total += claim_disjoint(mut used, VTABLE_OFF_FN_ALLOC_SCRATCH, 8u64, 8u64)
+    assert total == VTABLE_BYTES
+}
+
+test "check_bmod_load rejects invalid magic version size reserved dispatch hooks and caps" {
+    let valid_caps: u64 = SVC_BIT_CORE | SVC_BIT_INPUT | SVC_BIT_UI
+    let valid_hooks: u64 = wire.HOOK_INIT | wire.HOOK_CLIENT_TICK | wire.HOOK_HUD_2D
+    let base: BmodHeader = sample_bmod_header()
+    assert check_bmod_load(base, valid_caps, valid_hooks) == .Ok
+
+    // Minimal valid header with zero hooks and zero caps, only fn_dispatch non-zero.
+    let minimal: BmodHeader = bmod_header_empty()
+    assert check_bmod_load(minimal, 0u64, 0u64) == .NullDispatch
+    minimal.fn_dispatch = 0x10u64
+    assert check_bmod_load(minimal, 0u64, 0u64) == .Ok
+
+    // Bad magic.
+    let bad_magic: BmodHeader = bmod_header_clone(base)
+    bad_magic.magic = 0u32
+    assert check_bmod_load(bad_magic, valid_caps, valid_hooks) == .BadMagic
+    bad_magic.magic = wire.FRAME_MAGIC
+    assert check_bmod_load(bad_magic, valid_caps, valid_hooks) == .BadMagic
+    bad_magic.magic = ABI_VTABLE_MAGIC ^ 1u32
+    assert check_bmod_load(bad_magic, valid_caps, valid_hooks) == .BadMagic
+
+    // Bad ABI version.
+    let bad_ver: BmodHeader = bmod_header_clone(base)
+    bad_ver.abi_version = 0u32
+    assert check_bmod_load(bad_ver, valid_caps, valid_hooks) == .BadVersion
+    bad_ver.abi_version = 2u32
+    assert check_bmod_load(bad_ver, valid_caps, valid_hooks) == .BadVersion
+    bad_ver.abi_version = 0xFFFF_FFFFu32
+    assert check_bmod_load(bad_ver, valid_caps, valid_hooks) == .BadVersion
+
+    // Bad struct size (including passing VTABLE_BYTES instead of BMOD_HEADER_BYTES).
+    let bad_sz: BmodHeader = bmod_header_clone(base)
+    bad_sz.struct_size = 0u32
+    assert check_bmod_load(bad_sz, valid_caps, valid_hooks) == .BadSize
+    bad_sz.struct_size = 84u32
+    assert check_bmod_load(bad_sz, valid_caps, valid_hooks) == .BadSize
+    bad_sz.struct_size = 87u32
+    assert check_bmod_load(bad_sz, valid_caps, valid_hooks) == .BadSize
+    bad_sz.struct_size = 89u32
+    assert check_bmod_load(bad_sz, valid_caps, valid_hooks) == .BadSize
+    bad_sz.struct_size = VTABLE_BYTES.to_u32()
+    assert check_bmod_load(bad_sz, valid_caps, valid_hooks) == .BadSize
+
+    // Reserved non-zero.
+    let bad_res: BmodHeader = bmod_header_clone(base)
+    bad_res.reserved = 1u32
+    assert check_bmod_load(bad_res, valid_caps, valid_hooks) == .ReservedNonZero
+    bad_res.reserved = 0x8000_0000u32
+    assert check_bmod_load(bad_res, valid_caps, valid_hooks) == .ReservedNonZero
+
+    // Null dispatch (even with non-zero fn_init).
+    let null_disp: BmodHeader = bmod_header_clone(base)
+    null_disp.fn_dispatch = 0u64
+    assert check_bmod_load(null_disp, valid_caps, valid_hooks) == .NullDispatch
+
+    // Unknown hook bits.
+    let bad_hooks: BmodHeader = bmod_header_clone(base)
+    bad_hooks.hooks_mask = valid_hooks | (1u64 << wire.HOOK_ACTIVE_COUNT)
+    assert check_bmod_load(bad_hooks, valid_caps, VALID_HOOKS_MASK) == .UnknownHooks
+    bad_hooks.hooks_mask = valid_hooks | (1u64 << 63u32)
+    assert check_bmod_load(bad_hooks, valid_caps, VALID_HOOKS_MASK) == .UnknownHooks
+    assert check_bmod_load(base, valid_caps, wire.HOOK_INIT) == .UnknownHooks
+
+    // Ungranted capabilities.
+    assert check_bmod_load(base, SVC_BIT_CORE | SVC_BIT_INPUT, valid_hooks) == .CapsDenied
+    assert check_bmod_load(base, 0u64, valid_hooks) == .CapsDenied
+    let extra_cap: BmodHeader = bmod_header_clone(base)
+    extra_cap.caps_required = SVC_ALL_MASK | (1u64 << 11u32)
+    assert check_bmod_load(extra_cap, SVC_ALL_MASK, valid_hooks) == .CapsDenied
+
+    // Precedence: magic -> version -> size -> reserved -> dispatch -> hooks -> caps.
+    let multi: BmodHeader = bmod_header_clone(base)
+    multi.magic = 0u32
+    multi.abi_version = 99u32
+    multi.struct_size = 0u32
+    multi.reserved = 1u32
+    multi.fn_dispatch = 0u64
+    assert check_bmod_load(multi, 0u64, 0u64) == .BadMagic
+    multi.magic = ABI_VTABLE_MAGIC
+    assert check_bmod_load(multi, 0u64, 0u64) == .BadVersion
+    multi.abi_version = ABI_VTABLE_VERSION
+    assert check_bmod_load(multi, 0u64, 0u64) == .BadSize
+    multi.struct_size = BMOD_HEADER_BYTES.to_u32()
+    assert check_bmod_load(multi, 0u64, 0u64) == .ReservedNonZero
+    multi.reserved = 0u32
+    assert check_bmod_load(multi, 0u64, 0u64) == .NullDispatch
+    multi.fn_dispatch = 1u64
+    assert check_bmod_load(multi, 0u64, 0u64) == .UnknownHooks
+    assert check_bmod_load(multi, 0u64, valid_hooks) == .CapsDenied
+}
+
+test "opcode-capability gate matrix across all 11 services" {
+    let ids: [u32; 11] = [
+        SVC_CORE, SVC_INPUT, SVC_ASSETS, SVC_NET, SVC_ADMIN,
+        SVC_UI, SVC_GPU, SVC_WORLD_READ, SVC_WORLD_WRITE, SVC_SAVE, SVC_DATA
+    ]
+    let bits: [u64; 11] = [
+        SVC_BIT_CORE, SVC_BIT_INPUT, SVC_BIT_ASSETS, SVC_BIT_NET, SVC_BIT_ADMIN,
+        SVC_BIT_UI, SVC_BIT_GPU, SVC_BIT_WORLD_READ, SVC_BIT_WORLD_WRITE, SVC_BIT_SAVE, SVC_BIT_DATA
+    ]
+    let union_bits: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 11u64 {
+        assert ids[i] == i.to_u32()
+        assert bits[i] == (1u64 << i)
+        assert svc_cap_bit(ids[i]) == bits[i]
+        assert !svc_name(ids[i]).is_empty()
+        assert (union_bits & bits[i]) == 0u64
+        union_bits = union_bits | bits[i]
+        i += 1u64
+    }
+    assert union_bits == SVC_ALL_MASK
+    assert SVC_ALL_MASK == 0x07FFu64
+    assert svc_name(SVC_COUNT) == ""
+    assert svc_cap_bit(SVC_COUNT) == 0u64
+
+    // 11x11 identity matrix: granting exactly one service denies the other 10.
+    let g: u32 = 0u32
+    while g < SVC_COUNT {
+        let granted: u64 = svc_cap_bit(g)
+        let s: u32 = 0u32
+        while s < SVC_COUNT {
+            assert op_is_allowed(s, granted) == (s == g)
+            s += 1u32
+        }
+        g += 1u32
+    }
+
+    // Empty mask denies all; full mask allows all; removing one bit denies only that service.
+    let s: u32 = 0u32
+    while s < SVC_COUNT {
+        assert !op_is_allowed(s, 0u64)
+        assert op_is_allowed(s, SVC_ALL_MASK)
+        assert !op_is_allowed(s, SVC_ALL_MASK & (~svc_cap_bit(s)))
+        s += 1u32
+    }
+
+    // Out-of-range service IDs fail closed even with every bit set.
+    assert !op_is_allowed(11u32, std.u64.MAX)
+    assert !op_is_allowed(12u32, std.u64.MAX)
+    assert !op_is_allowed(63u32, std.u64.MAX)
+    assert !op_is_allowed(64u32, std.u64.MAX)
+    assert !op_is_allowed(0xFFFF_FFFFu32, std.u64.MAX)
+
+    // VtableCapsCheck fails closed if granted_caps exceeds allowed_caps.
+    let policy: VtableCapsCheck = vtable_caps_check(
+        SVC_BIT_CORE | SVC_BIT_UI,
+        VALID_HOOKS_MASK,
+        SVC_BIT_CORE | SVC_BIT_ADMIN,
+    )
+    assert policy.allows_op(SVC_CORE)
+    assert !policy.allows_op(SVC_UI)
+    assert !policy.allows_op(SVC_ADMIN)
+    let hdr: BmodHeader = sample_bmod_header()
+    assert policy.check_load(hdr) == .CapsDenied
+    hdr.caps_required = SVC_BIT_CORE | SVC_BIT_UI
+    assert policy.check_load(hdr) == .Ok
+}
+
+test "BmodHeader encode decode round-trip and single-bit tamper checks" {
+    let orig: BmodHeader = sample_bmod_header()
+    let allowed: u64 = orig.caps_required
+    let hooks: u64 = orig.hooks_mask
+
+    // Short buffers fail cleanly for every length 0..87.
+    let short_backing: [u8; 88] = [0xAAu8; 88]
+    let n: u64 = 0u64
+    while n < BMOD_HEADER_BYTES {
+        assert !bmod_header_encode(orig, mut short_backing[0u64..n])
+        assert bmod_header_decode(short_backing[0u64..n]) is .None
+        assert bmod_header_validate_bytes(short_backing[0u64..n], allowed, hooks) == .Truncated
+        n += 1u64
+    }
+
+    // Encode into oversized buffer and confirm trailing sentinel bytes stay intact.
+    let buf: [u8; 128] = [0x5Au8; 128]
+    assert bmod_header_encode(orig, mut buf)
+    assert buf[0u64] == 0x31u8
+    assert buf[1u64] == 0x54u8
+    assert buf[2u64] == 0x56u8
+    assert buf[3u64] == 0x4Du8
+    assert buf[80u64] == 0x68u8
+    assert buf[87u64] == 0x61u8
+    let tail: u64 = BMOD_HEADER_BYTES
+    while tail < 128u64 {
+        assert buf[tail] == 0x5Au8
+        tail += 1u64
+    }
+
+    let decoded: BmodHeader = match bmod_header_decode(buf) {
+        .Some(h) => h,
+        .None => {
+            assert false
+            bmod_header_empty()
+        },
+    }
+    assert decoded == orig
+    assert bmod_header_validate_bytes(buf, allowed, hooks) == .Ok
+
+    // Flipping any single bit in magic, abi_version, struct_size, or reserved (bytes 0..16) rejects.
+    let byte_idx: u64 = 0u64
+    while byte_idx < 16u64 {
+        let bit_idx: u32 = 0u32
+        while bit_idx < 8u32 {
+            let mask: u8 = (1u32 << bit_idx).to_u8()
+            buf[byte_idx] = buf[byte_idx] ^ mask
+            assert bmod_header_validate_bytes(buf, allowed, hooks) != .Ok
+            buf[byte_idx] = buf[byte_idx] ^ mask
+            bit_idx += 1u32
+        }
+        byte_idx += 1u64
+    }
+    assert bmod_header_validate_bytes(buf, allowed, hooks) == .Ok
+
+    // Tampering any ungranted bit in hooks_mask or caps_required rejects.
+    buf[BMOD_OFF_HOOKS_MASK + 7u64] = buf[BMOD_OFF_HOOKS_MASK + 7u64] ^ 0x80u8
+    assert bmod_header_validate_bytes(buf, allowed, hooks) == .UnknownHooks
+    buf[BMOD_OFF_HOOKS_MASK + 7u64] = buf[BMOD_OFF_HOOKS_MASK + 7u64] ^ 0x80u8
+
+    buf[BMOD_OFF_CAPS_REQUIRED + 1u64] = buf[BMOD_OFF_CAPS_REQUIRED + 1u64] ^ 0x04u8
+    assert bmod_header_validate_bytes(buf, allowed, hooks) == .CapsDenied
+    buf[BMOD_OFF_CAPS_REQUIRED + 1u64] = buf[BMOD_OFF_CAPS_REQUIRED + 1u64] ^ 0x04u8
+
+    // Zeroing fn_dispatch rejects with NullDispatch.
+    wire.put_u64_le(mut buf, BMOD_OFF_FN_DISPATCH, 0u64)
+    assert bmod_header_validate_bytes(buf, allowed, hooks) == .NullDispatch
+}
+
+test "MarrowServiceVtable round-trip slot lookup and validation" {
+    let empty_vt: MarrowServiceVtable = vtable_empty()
+    assert check_service_vtable(empty_vt) == .Ok
+
+    let vt: MarrowServiceVtable = sample_vtable()
+    assert check_service_vtable(vt) == .Ok
+
+    let s: u32 = 0u32
+    while s < SVC_COUNT {
+        let expected: u64 = 0x1001u64 + s.to_u64()
+        assert vtable_slot_fn(vt, s) == expected
+        assert vtable_checked_fn(vt, s) == expected
+        s += 1u32
+    }
+    assert vtable_slot_fn(vt, SVC_COUNT) == 0u64
+    assert vtable_checked_fn(vt, SVC_COUNT) == 0u64
+
+    // Revoking SVC_NET hides its pointer through vtable_checked_fn even when slot is populated.
+    let gated: MarrowServiceVtable = vtable_clone(vt)
+    gated.granted_caps = SVC_ALL_MASK & (~SVC_BIT_NET)
+    assert vtable_slot_fn(gated, SVC_NET) == 0x1004u64
+    assert vtable_checked_fn(gated, SVC_NET) == 0u64
+    assert vtable_checked_fn(gated, SVC_CORE) == 0x1001u64
+
+    // Short buffers fail cleanly for 0..151.
+    let short_buf: [u8; 152] = [0u8; 152]
+    let n: u64 = 0u64
+    while n < VTABLE_BYTES {
+        assert !vtable_encode(vt, mut short_buf[0u64..n])
+        assert vtable_decode(short_buf[0u64..n]) is .None
+        assert vtable_validate_bytes(short_buf[0u64..n]) == .Truncated
+        n += 1u64
+    }
+
+    let buf: [u8; 160] = [0xC3u8; 160]
+    assert vtable_encode(vt, mut buf)
+    assert buf[152u64] == 0xC3u8
+    assert buf[159u64] == 0xC3u8
+    let dec: MarrowServiceVtable = match vtable_decode(buf) {
+        .Some(v) => v,
+        .None => {
+            assert false
+            vtable_empty()
+        },
+    }
+    assert dec == vt
+    assert vtable_validate_bytes(buf) == .Ok
+
+    // Rejection cases.
+    let bad: MarrowServiceVtable = vtable_clone(vt)
+    bad.magic = 0xDEAD_BEEFu32
+    assert check_service_vtable(bad) == .BadMagic
+    bad.magic = ABI_VTABLE_MAGIC
+    bad.abi_version = 2u32
+    assert check_service_vtable(bad) == .BadVersion
+    bad.abi_version = ABI_VTABLE_VERSION
+    bad.struct_size = BMOD_HEADER_BYTES.to_u32()
+    assert check_service_vtable(bad) == .BadSize
+    bad.struct_size = VTABLE_BYTES.to_u32()
+    bad.reserved = 1u32
+    assert check_service_vtable(bad) == .ReservedNonZero
+    bad.reserved = 0u32
+    bad.host_caps_mask = SVC_BIT_CORE
+    assert check_service_vtable(bad) == .CapsDenied
+    bad.host_caps_mask = SVC_ALL_MASK
+    bad.fn_gpu_call = 0u64
+    assert check_service_vtable(bad) == .NullServiceSlot
+}
+
+test "bmod_trampoline_doc emits matching entrypoint boilerplate" {
+    let hooks: u64 = wire.HOOK_INIT | wire.HOOK_CLIENT_TICK
+    let caps: u64 = SVC_BIT_CORE | SVC_BIT_UI
+    let code: str = bmod_trampoline_doc("sample_mod", hooks, caps)
+    assert code.contains("namespace sample_mod")
+    assert code.contains("@export(\"bmod_entry\")")
+    assert code.contains("pub fn bmod_entry(op: u64, a0: u64, a1: u64) -> i64")
+    assert code.contains("ffi: Ffi { symbols: [\"bmod_entry\"] }")
+    assert code.contains("0x4D565431u32")
+    assert code.contains("BMOD_HOOKS_MASK: u64 = 0x0000000000000005u64")
+    assert code.contains("BMOD_CAPS_REQUIRED: u64 = 0x0000000000000021u64")
+    assert code.contains("wire.BMOD_OP_ABI_VER")
+    assert code.contains("wire.BMOD_OP_INIT")
+    assert code.contains("wire.BMOD_OP_SHUTDOWN")
+    assert code.contains("wire.BMOD_OP_DISPATCH")
+    assert code.contains("wire.BMOD_OP_SERIALIZE")
+    assert code.contains("wire.BMOD_OP_DESERIALIZE")
+    assert code.contains("wire.BMOD_OP_HOOKS_MASK")
+    assert code.contains("wire.BMOD_OP_EXPORT_VTBL")
+    assert code.contains("abi_vtable.ABI_VTABLE_MAGIC")
+    assert code.contains("abi_vtable.SVC_ERR_UNKNOWN_OP")
+
+    // Empty namespace falls back cleanly.
+    let fallback: str = bmod_trampoline_doc("", 0u64, 0u64)
+    assert fallback.contains("namespace my_mod")
+    assert fallback.contains("@export(\"bmod_entry\")")
+
+    // Ensure zero UTF-8 em dashes (0xE2 0x80 0x94) appear in emitted boilerplate.
+    let raw: [u8] = code
+    let i: u64 = 0u64
+    while i + 2u64 < raw.len() {
+        assert !(raw[i] == 0xE2u8 && raw[i + 1u64] == 0x80u8 && raw[i + 2u64] == 0x94u8)
+        i += 1u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn probe_op_is_allowed_zero_alloc() -> bool {
+    let ok: bool = true
+    let s: u32 = 0u32
+    while s < SVC_COUNT {
+        let bit: u64 = 1u64 << s.to_u64()
+        if !op_is_allowed(s, bit) || op_is_allowed(s, 0u64) {
+            ok = false
+        }
+        s += 1u32
+    }
+    ok && !op_is_allowed(SVC_COUNT, std.u64.MAX)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn probe_check_bmod_load_zero_alloc(mut buf: [u8]) -> bool {
+    let hdr: BmodHeader = sample_bmod_header()
+    let caps: u64 = hdr.caps_required
+    let hooks: u64 = hdr.hooks_mask
+    if check_bmod_load(hdr, caps, hooks) != .Ok {
+        return false
+    }
+    if check_bmod_load(hdr, 0u64, hooks) != .CapsDenied {
+        return false
+    }
+    if !bmod_header_encode(hdr, mut buf) {
+        return false
+    }
+    bmod_header_validate_bytes(buf, caps, hooks) == .Ok
+}
+
+test "op_is_allowed and check_bmod_load allocate zero heap bytes" {
+    assert probe_op_is_allowed_zero_alloc()
+    let buf: [u8; 88] = [0u8; 88]
+    assert probe_check_bmod_load_zero_alloc(mut buf)
+}

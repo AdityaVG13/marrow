@@ -1,0 +1,666 @@
+namespace mappings
+
+// Round-trip, parser, tamper/truncation/duplicate rejection, built-in table
+// verification, and zero-allocation @budget probes for packages/core/mappings.
+
+priv fn reseal_mvmap(move buf: Vec<u8>) -> Vec<u8> {
+    let n: u64 = buf.len()
+    let body_len: u64 = n - MVMAP_CHECKSUM_BYTES
+    let v = buf.view_of_mut()
+    let digest: [u8; 32] = std.hash.blake3(v[0u64..body_len])
+    let i: u64 = 0u64
+    while i < 32u64 {
+        v[body_len + i] = digest[i]
+        i += 1u64
+    }
+    buf
+}
+
+priv fn assert_err_kind(raw: [u8], want: MvmapError) {
+    let got: Option<MvmapError> = try {
+        mvmap_verify_checked(raw)?
+        .None
+    } catch {
+        MvmapError.Truncated => .Some(MvmapError.Truncated),
+        MvmapError.BadMagic => .Some(MvmapError.BadMagic),
+        MvmapError.BadFlags => .Some(MvmapError.BadFlags),
+        MvmapError.TrailingBytes => .Some(MvmapError.TrailingBytes),
+        MvmapError.SizeOverflow => .Some(MvmapError.SizeOverflow),
+        MvmapError.ChecksumMismatch => .Some(MvmapError.ChecksumMismatch),
+        MvmapError.InvalidUtf8 => .Some(MvmapError.InvalidUtf8),
+        MvmapError.Unsorted => .Some(MvmapError.Unsorted),
+        MvmapError.HashMismatch => .Some(MvmapError.HashMismatch),
+        MvmapError.Duplicate => .Some(MvmapError.Duplicate),
+        MvmapError.OutOfBounds => .Some(MvmapError.OutOfBounds),
+        MvmapError.InvalidKey => .Some(MvmapError.InvalidKey),
+        MvmapError.CountMismatch => .Some(MvmapError.CountMismatch),
+    }
+    assert got == .Some(want)
+    assert !mvmap_verify(raw)
+}
+
+priv fn opt_bytes_eq(opt: Option<[u8]>, want: str) -> bool {
+    match opt {
+        .Some(s) => std.bytes.eq(s, want),
+        .None => false,
+    }
+}
+
+priv fn must_entry(opt: Option<MvmapEntry>) -> MvmapEntry {
+    match opt {
+        .Some(e) => e,
+        .None => {
+            assert false
+            MvmapEntry {
+                obf_name_off: 0u32,
+                obf_name_len: 0u32,
+                obf_desc_off: 0u32,
+                obf_desc_len: 0u32,
+                flags: 0u32,
+            }
+        },
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_lookup_probe(raw: [u8]) -> u64 {
+    let acc: u64 = 0u64
+    if mvmap_verify(raw) {
+        acc += 1u64
+    }
+    if mvmap_header(raw) is .Some(hdr) {
+        acc += hdr.mc_code.to_u64()
+        acc += hdr.class_count.to_u64()
+        acc += hdr.field_count.to_u64()
+        acc += hdr.method_count.to_u64()
+    }
+    if mvmap_find_class(raw, "net/minecraft/server/players/PlayerList") is .Some(e) {
+        acc += mvmap_obf_name(raw, e).len()
+        acc += mvmap_entry_kind(e).to_u64()
+    }
+    if mvmap_find_class_name(raw, "net/minecraft/server/network/ServerCommonPacketListenerImpl") is .Some(s) {
+        acc += s.len()
+    }
+    if mvmap_find_field(raw, "net/minecraft/client/Minecraft", "level") is .Some(e) {
+        acc += mvmap_obf_name(raw, e).len()
+        acc += mvmap_obf_desc(raw, e).len()
+    }
+    if mvmap_find_field_name(raw, "net/minecraft/world/entity/player/Inventory", "selected") is .Some(s) {
+        acc += s.len()
+    }
+    if mvmap_find_method(
+        raw,
+        "net/minecraft/server/players/PlayerList",
+        "placeNewPlayer",
+        "(Lnet/minecraft/network/Connection;Lnet/minecraft/server/level/ServerPlayer;Lnet/minecraft/server/network/CommonListenerCookie;)V",
+    ) is .Some(e) {
+        acc += mvmap_obf_name(raw, e).len()
+        acc += mvmap_obf_desc(raw, e).len()
+    }
+    if mvmap_find_method_name(
+        raw,
+        "net/minecraft/server/network/ServerCommonPacketListenerImpl",
+        "handleCustomPayload",
+        "(Lnet/minecraft/network/protocol/common/ServerboundCustomPayloadPacket;)V",
+    ) is .Some(s) {
+        acc += s.len()
+    }
+    if mvmap_find_method_desc(
+        raw,
+        "net/minecraft/client/Minecraft",
+        "runTick",
+        "(Z)V",
+    ) is .Some(s) {
+        acc += s.len()
+    }
+    if mvmap_find_class(raw, "net/minecraft/DoesNotExist").is_none() {
+        acc += 1u64
+    }
+    acc
+}
+
+test "mvmap_empty_and_roundtrip_determinism" {
+    let empty: Vec<u8> = MvmapBuilder.new(wire.MC_1_21_1).finish()
+    assert empty.len() == MVMAP_MIN_BYTES
+    assert mvmap_verify(empty)
+    assert empty[0u64] == 'M' && empty[1u64] == 'V' && empty[2u64] == 'M'
+    assert empty[3u64] == 'A' && empty[4u64] == 'P' && empty[5u64] == 0u8
+    assert empty[6u64] == 0u8 && empty[7u64] == 1u8
+    let eh: MvmapHeader = match mvmap_header(empty) {
+        .Some(h) => h,
+        .None => {
+            assert false
+            MvmapHeader { mc_code: 0u32, class_count: 0u32, field_count: 0u32, method_count: 0u32, pool_bytes: 0u32, header_flags: 0u32 }
+        },
+    }
+    assert eh.mc_code == wire.MC_1_21_1
+    assert eh.class_count == 0u32 && eh.field_count == 0u32 && eh.method_count == 0u32
+    assert eh.pool_bytes == 0u32 && eh.header_flags == 0u32
+    assert mvmap_find_class(empty, "a/B").is_none()
+
+    // Insert in two opposite orders; emitted bytes must be identical.
+    let b1: MvmapBuilder = MvmapBuilder.new(wire.MC_1_21_1)
+    assert b1.add_class("net/minecraft/client/Minecraft", "fgo")
+    assert b1.add_class_with_flags("net/minecraft/server/MinecraftServer", "net/minecraft/server/MinecraftServer", MVMAP_FLAG_HOOK)
+    assert b1.add_field("net/minecraft/client/Minecraft", "level", "r", "Lfzf;")
+    assert b1.add_method("net/minecraft/client/Minecraft", "runTick", "(Z)V", "c", "(Z)V")
+    assert b1.add_method_with_flags("net/minecraft/client/Minecraft", "tick", "()V", "t", "()V", MVMAP_FLAG_HOOK)
+
+    let b2: MvmapBuilder = MvmapBuilder.new(wire.MC_1_21_1)
+    assert b2.add_method_with_flags("net/minecraft/client/Minecraft", "tick", "()V", "t", "()V", MVMAP_FLAG_HOOK)
+    assert b2.add_method("net/minecraft/client/Minecraft", "runTick", "(Z)V", "c", "(Z)V")
+    assert b2.add_field("net/minecraft/client/Minecraft", "level", "r", "Lfzf;")
+    assert b2.add_class_with_flags("net/minecraft/server/MinecraftServer", "net/minecraft/server/MinecraftServer", MVMAP_FLAG_HOOK)
+    assert b2.add_class("net/minecraft/client/Minecraft", "fgo")
+
+    let r1: Vec<u8> = b1.finish()
+    let r2: Vec<u8> = b2.finish()
+    assert std.bytes.eq(r1.view_of(), r2.view_of())
+    assert mvmap_verify(r1)
+
+    // Verify exact lookup results and flags.
+    assert opt_bytes_eq(mvmap_find_class_name(r1, "net/minecraft/client/Minecraft"), "fgo")
+    let srv_e: MvmapEntry = must_entry(mvmap_find_class(r1, "net/minecraft/server/MinecraftServer"))
+    assert (srv_e.flags & MVMAP_FLAG_IDENTITY) != 0u32
+    assert (srv_e.flags & MVMAP_FLAG_HOOK) != 0u32
+    assert mvmap_entry_kind(srv_e) == MVMAP_KIND_CLASS
+    assert std.bytes.eq(mvmap_obf_desc(r1, srv_e), "")
+
+    let fld_e: MvmapEntry = must_entry(mvmap_find_field(r1, "net/minecraft/client/Minecraft", "level"))
+    assert mvmap_entry_kind(fld_e) == MVMAP_KIND_FIELD
+    assert std.bytes.eq(mvmap_obf_name(r1, fld_e), "r")
+    assert std.bytes.eq(mvmap_obf_desc(r1, fld_e), "Lfzf;")
+
+    // Wrong descriptor or wrong owner must not match.
+    assert mvmap_find_method(r1, "net/minecraft/client/Minecraft", "runTick", "()V").is_none()
+    assert mvmap_find_method(r1, "net/minecraft/client/Other", "runTick", "(Z)V").is_none()
+    assert opt_bytes_eq(mvmap_find_method_name(r1, "net/minecraft/client/Minecraft", "tick", "()V"), "t")
+}
+
+test "mvmap_builder_duplicate_and_upsert" {
+    let finish_err: bool = false
+    try {
+    let b: MvmapBuilder = MvmapBuilder.new(wire.MC_1_21_1)
+    assert b.add_class("a/Foo", "x")
+    assert !b.add_class("a/Foo", "y")
+    assert b.add_field("a/Foo", "bar", "f1", "I")
+    assert !b.add_field("a/Foo", "bar", "f2", "I")
+    assert b.add_method("a/Foo", "baz", "()V", "m1", "()V")
+    assert !b.add_method("a/Foo", "baz", "()V", "m2", "()V")
+    // Different method descriptor is distinct and allowed.
+    assert b.add_method("a/Foo", "baz", "(I)V", "m3", "(I)V")
+    // Invalid empty or separator tokens are rejected.
+    assert !b.add_class("", "z")
+    assert !b.add_class("a\tFoo", "z")
+    assert !b.add_field("a/Foo", "ok", "", "I")
+    assert b.duplicate_count() == 3u64
+    assert b.len() == 4u64
+
+    let checked_failed: bool = try {
+        let _ignored: Vec<u8> = b.finish_checked()?
+        false
+    } catch {
+        MvmapError.Duplicate => true,
+        _ => ?,
+    }
+    assert checked_failed
+
+    // Upsert replaces cleanly and sets MVMAP_FLAG_OVERLAY without incrementing duplicate_count.
+    let bo: MvmapBuilder = MvmapBuilder.new(wire.MC_1_21_1)
+    assert bo.add_class("a/Foo", "old_cls")
+    assert bo.upsert_class("a/Foo", "new_cls", MVMAP_FLAG_HOOK)
+    assert bo.duplicate_count() == 0u64
+    let raw: Vec<u8> = bo.finish_checked()?
+    assert mvmap_verify(raw)
+    let e: MvmapEntry = must_entry(mvmap_find_class(raw, "a/Foo"))
+    assert std.bytes.eq(mvmap_obf_name(raw, e), "new_cls")
+    assert (e.flags & MVMAP_FLAG_OVERLAY) != 0u32
+    assert (e.flags & MVMAP_FLAG_HOOK) != 0u32
+    } catch {
+        MvmapError.Truncated => { finish_err = true },
+        MvmapError.BadMagic => { finish_err = true },
+        MvmapError.BadFlags => { finish_err = true },
+        MvmapError.TrailingBytes => { finish_err = true },
+        MvmapError.SizeOverflow => { finish_err = true },
+        MvmapError.ChecksumMismatch => { finish_err = true },
+        MvmapError.InvalidUtf8 => { finish_err = true },
+        MvmapError.Unsorted => { finish_err = true },
+        MvmapError.HashMismatch => { finish_err = true },
+        MvmapError.Duplicate => { finish_err = true },
+        MvmapError.OutOfBounds => { finish_err = true },
+        MvmapError.InvalidKey => { finish_err = true },
+        MvmapError.CountMismatch => { finish_err = true },
+    }
+    assert !finish_err
+}
+
+test "mvmap_tamper_truncation_and_wire_duplicate_rejection" {
+    let b: MvmapBuilder = MvmapBuilder.new(wire.MC_1_21_1)
+    assert b.add_class("a/Alpha", "x")
+    assert b.add_class("a/Beta", "y")
+    assert b.add_field("a/Alpha", "count", "c", "I")
+    let good: Vec<u8> = b.finish()
+    let gn: u64 = good.len()
+    assert mvmap_verify(good)
+
+    // Truncated at multiple offsets.
+    assert_err_kind(good.view_of()[0u64..0u64], MvmapError.Truncated)
+    assert_err_kind(good.view_of()[0u64..10u64], MvmapError.Truncated)
+    assert_err_kind(good.view_of()[0u64..MVMAP_MIN_BYTES - 1u64], MvmapError.Truncated)
+    assert_err_kind(good.view_of()[0u64..gn - 1u64], MvmapError.Truncated)
+
+    // Trailing byte.
+    let extra: Vec<u8> = good.clone()
+    extra.push(0u8)
+    assert_err_kind(extra, MvmapError.TrailingBytes)
+
+    // Bad magic.
+    let bad_magic: Vec<u8> = good.clone()
+    bad_magic[7u64] = 2u8
+    assert_err_kind(bad_magic, MvmapError.BadMagic)
+
+    // Single-bit tamper in payload (checksum fails).
+    let tampered: Vec<u8> = good.clone()
+    tampered[MVMAP_HEADER_BYTES] = tampered[MVMAP_HEADER_BYTES] ^ 0x01u8
+    assert_err_kind(tampered, MvmapError.ChecksumMismatch)
+
+    // Single-bit tamper in checksum trailer.
+    let bad_ck: Vec<u8> = good.clone()
+    bad_ck[gn - 1u64] = bad_ck[gn - 1u64] ^ 0x80u8
+    assert_err_kind(bad_ck, MvmapError.ChecksumMismatch)
+
+    // Resealed duplicate entry (copy entry 0 over entry 1).
+    let dup: Vec<u8> = good.clone()
+    let dv = dup.view_of_mut()
+    let k: u64 = 0u64
+    while k < MVMAP_ENTRY_BYTES {
+        dv[MVMAP_HEADER_BYTES + MVMAP_ENTRY_BYTES + k] = dv[MVMAP_HEADER_BYTES + k]
+        k += 1u64
+    }
+    let dup_sealed: Vec<u8> = reseal_mvmap(move dup)
+    assert_err_kind(dup_sealed, MvmapError.Duplicate)
+
+    // Resealed unsorted entry table (swap entry 0 and entry 2).
+    let uns: Vec<u8> = good.clone()
+    let uv = uns.view_of_mut()
+    k = 0u64
+    while k < MVMAP_ENTRY_BYTES {
+        let tmp: u8 = uv[MVMAP_HEADER_BYTES + k]
+        uv[MVMAP_HEADER_BYTES + k] = uv[MVMAP_HEADER_BYTES + 2u64 * MVMAP_ENTRY_BYTES + k]
+        uv[MVMAP_HEADER_BYTES + 2u64 * MVMAP_ENTRY_BYTES + k] = tmp
+        k += 1u64
+    }
+    let uns_sealed: Vec<u8> = reseal_mvmap(move uns)
+    assert_err_kind(uns_sealed, MvmapError.Unsorted)
+
+    // Resealed count mismatch (claim 3 classes, 0 fields).
+    let bad_cnt: Vec<u8> = good.clone()
+    let cv = bad_cnt.view_of_mut()
+    wire.put_u32_le(mut cv, 12u64, 3u32)
+    wire.put_u32_le(mut cv, 16u64, 0u32)
+    let bad_cnt_sealed: Vec<u8> = reseal_mvmap(move bad_cnt)
+    assert_err_kind(bad_cnt_sealed, MvmapError.CountMismatch)
+
+    // Resealed reserved header flag.
+    let bad_hdr: Vec<u8> = good.clone()
+    let hv = bad_hdr.view_of_mut()
+    wire.put_u32_le(mut hv, 28u64, 1u32)
+    let bad_hdr_sealed: Vec<u8> = reseal_mvmap(move bad_hdr)
+    assert_err_kind(bad_hdr_sealed, MvmapError.BadFlags)
+
+    // Resealed out-of-bounds pool slice.
+    let oob: Vec<u8> = good.clone()
+    let ov = oob.view_of_mut()
+    wire.put_u32_le(mut ov, MVMAP_HEADER_BYTES + 16u64, 99999u32)
+    let oob_sealed: Vec<u8> = reseal_mvmap(move oob)
+    assert_err_kind(oob_sealed, MvmapError.OutOfBounds)
+}
+
+test "parser_proguard_roundtrip_and_errors" {
+    let ok: bool = true
+    try {
+    let pg: str = "# Mojang mapping sample\r\nnet.minecraft.server.players.PlayerList -> aur:\r\n    java.util.List players -> l\r\n    146:288:void placeNewPlayer(net.minecraft.network.Connection,net.minecraft.server.level.ServerPlayer,net.minecraft.server.network.CommonListenerCookie) -> a\r\n    381:406:void remove(net.minecraft.server.level.ServerPlayer):10:20 -> c\r\nnet.minecraft.network.Connection -> vt:\nnet.minecraft.server.level.ServerPlayer -> aqv:\n    int[] scores -> s\n    void <init>(java.lang.String...) -> <init>\nnet.minecraft.server.network.CommonListenerCookie -> arj:\n"
+    let b: MvmapBuilder = parse_proguard(wire.MC_1_21_1, pg)?
+    assert b.class_count() == 4u32
+    assert b.field_count() == 2u32
+    assert b.method_count() == 3u32
+    let raw: Vec<u8> = b.finish()
+    assert mvmap_verify(raw)
+    assert opt_bytes_eq(mvmap_find_class_name(raw, "net/minecraft/server/players/PlayerList"), "aur")
+    let pf: MvmapEntry = must_entry(mvmap_find_field(raw, "net/minecraft/server/players/PlayerList", "players"))
+    assert std.bytes.eq(mvmap_obf_name(raw, pf), "l")
+    assert std.bytes.eq(mvmap_obf_desc(raw, pf), "Ljava/util/List;")
+    let sf: MvmapEntry = must_entry(mvmap_find_field(raw, "net/minecraft/server/level/ServerPlayer", "scores"))
+    assert std.bytes.eq(mvmap_obf_desc(raw, sf), "[I")
+    let pm: MvmapEntry = must_entry(mvmap_find_method(
+        raw,
+        "net/minecraft/server/players/PlayerList",
+        "placeNewPlayer",
+        "(Lnet/minecraft/network/Connection;Lnet/minecraft/server/level/ServerPlayer;Lnet/minecraft/server/network/CommonListenerCookie;)V",
+    ))
+    assert std.bytes.eq(mvmap_obf_name(raw, pm), "a")
+    assert std.bytes.eq(mvmap_obf_desc(raw, pm), "(Lvt;Laqv;Larj;)V")
+    assert opt_bytes_eq(
+        mvmap_find_method_name(raw, "net/minecraft/server/players/PlayerList", "remove", "(Lnet/minecraft/server/level/ServerPlayer;)V"),
+        "c",
+    )
+    assert opt_bytes_eq(
+        mvmap_find_method_desc(raw, "net/minecraft/server/level/ServerPlayer", "<init>", "([Ljava/lang/String;)V"),
+        "([Ljava/lang/String;)V",
+    )
+
+    // Reject duplicate class and member-before-class.
+    let dup_ok: bool = try {
+        let _x: MvmapBuilder = parse_proguard(12101u32, "a.B -> x:\na.B -> y:\n")?
+        false
+    } catch {
+        ParseError { .. } => true,
+    }
+    assert dup_ok
+    let orphan_ok: bool = try {
+        let _x: MvmapBuilder = parse_proguard(12101u32, "    int x -> a\n")?
+        false
+    } catch {
+        ParseError { .. } => true,
+    }
+    assert orphan_ok
+    } catch {
+        ParseError { .. } => { ok = false },
+    }
+    assert ok
+}
+
+test "parser_tiny_v2_roundtrip_and_errors" {
+    let ok: bool = true
+    try {
+    let tiny: str = "tiny\t2\t0\tofficial\tnamed\n\tescaped-names\nc\tbao\tnet/minecraft/client/Minecraft\n\tc\tMain client class\n\tf\tLbjf;\tf\ttheWorld\n\tm\t(Lbdw;)V\ta\tdisplayGuiScreen\n\t\tp\t1\t\tscreen\n\t\t\tc\tTarget screen\nc\tbjf\tnet/minecraft/client/multiplayer/WorldClient\nc\tbdw\tnet/minecraft/client/gui/GuiScreen\n"
+    let b: MvmapBuilder = parse_tiny_v2(wire.MC_1_7_10, tiny)?
+    assert b.class_count() == 3u32
+    assert b.field_count() == 1u32
+    assert b.method_count() == 1u32
+    let raw: Vec<u8> = b.finish()
+    assert mvmap_verify(raw)
+    assert opt_bytes_eq(mvmap_find_class_name(raw, "net/minecraft/client/Minecraft"), "bao")
+    let wf: MvmapEntry = must_entry(mvmap_find_field(raw, "net/minecraft/client/Minecraft", "theWorld"))
+    assert std.bytes.eq(mvmap_obf_name(raw, wf), "f")
+    assert std.bytes.eq(mvmap_obf_desc(raw, wf), "Lbjf;")
+    let dm: MvmapEntry = must_entry(mvmap_find_method(
+        raw,
+        "net/minecraft/client/Minecraft",
+        "displayGuiScreen",
+        "(Lnet/minecraft/client/gui/GuiScreen;)V",
+    ))
+    assert std.bytes.eq(mvmap_obf_name(raw, dm), "a")
+    assert std.bytes.eq(mvmap_obf_desc(raw, dm), "(Lbdw;)V")
+
+    // Reject bad header and missing namespace.
+    let bad_hdr: bool = try {
+        let _x: MvmapBuilder = parse_tiny_v2(10710u32, "tiny\t1\t0\tofficial\tnamed\n")?
+        false
+    } catch {
+        ParseError { .. } => true,
+    }
+    assert bad_hdr
+    let bad_ns: bool = try {
+        let _x: MvmapBuilder = parse_tiny_v2(10710u32, "tiny\t2\t0\tsrg\tmcp\n")?
+        false
+    } catch {
+        ParseError { .. } => true,
+    }
+    assert bad_ns
+    } catch {
+        ParseError { .. } => { ok = false },
+    }
+    assert ok
+}
+
+test "parser_overlay_bcfg_and_line_table" {
+    let ok: bool = true
+    try {
+    let ov: str = "# overlay comment\n// another comment\n; third comment\nc net/minecraft/client/Minecraft -> fgo | hook\nf net/minecraft/client/Minecraft level -> r Lfzf;\nm net/minecraft/client/Minecraft tick ()V -> t ()V | hook,0x08\n[META]\nmc = 1.21.1\n[Classes]\nnet/minecraft/server/players/PlayerList = aur\n[fields]\nnet/minecraft/server/players/PlayerList#players = l : Ljava/util/List;\n[methods]\nnet/minecraft/server/players/PlayerList#remove(Lnet/minecraft/server/level/ServerPlayer;)V = c : (Laqv;)V\n"
+    let b: MvmapBuilder = parse_overlay(0u32, ov)?
+    assert b.mc_code() == wire.MC_1_21_1
+    assert b.class_count() == 2u32
+    assert b.field_count() == 2u32
+    assert b.method_count() == 2u32
+
+    // Strict overlay rejects duplicate; allow_override replaces it.
+    let strict_fail: bool = try {
+        parse_overlay_into(mut b, "c net/minecraft/client/Minecraft -> zzz\n", false)?
+        false
+    } catch {
+        ParseError { .. } => true,
+    }
+    assert strict_fail
+
+    parse_overlay_into(mut b, "c net/minecraft/client/Minecraft -> fgo_patched\n", true)?
+    let raw: Vec<u8> = b.finish()
+    assert mvmap_verify(raw)
+    assert opt_bytes_eq(mvmap_find_class_name(raw, "net/minecraft/client/Minecraft"), "fgo_patched")
+    assert opt_bytes_eq(mvmap_find_class_name(raw, "net/minecraft/server/players/PlayerList"), "aur")
+    let tick_e: MvmapEntry = must_entry(mvmap_find_method(raw, "net/minecraft/client/Minecraft", "tick", "()V"))
+    assert (tick_e.flags & MVMAP_FLAG_HOOK) != 0u32
+    assert (tick_e.flags & MVMAP_FLAG_STATIC) != 0u32
+    assert parse_mc_version_code("1.7.10") == .Some(wire.MC_1_7_10)
+    assert parse_mc_version_code("26.1.2") == .Some(wire.MC_26_1_2)
+    assert parse_mc_version_code("bogus").is_none()
+    } catch {
+        ParseError { .. } => { ok = false },
+    }
+    assert ok
+}
+
+test "builtin_tables_verified_and_zero_alloc_probe" {
+    let b17: MvmapBuilder = builtin_builder_1_7_10()
+    let b121: MvmapBuilder = builtin_builder_1_21_1()
+    let b26: MvmapBuilder = builtin_builder_26_1_2()
+    assert b17.duplicate_count() == 0u64 && b17.class_count() > 0u32 && b17.field_count() > 0u32 && b17.method_count() > 0u32
+    assert b121.duplicate_count() == 0u64 && b121.class_count() > 0u32 && b121.field_count() > 0u32 && b121.method_count() > 0u32
+    assert b26.duplicate_count() == 0u64 && b26.class_count() > 0u32 && b26.field_count() > 0u32 && b26.method_count() > 0u32
+
+    let r17: Vec<u8> = b17.finish()
+    let r121: Vec<u8> = b121.finish()
+    let r26: Vec<u8> = b26.finish()
+    assert mvmap_verify(r17)
+    assert mvmap_verify(r121)
+    assert mvmap_verify(r26)
+    assert builtin_mvmap_for(wire.MC_1_7_10).is_some()
+    assert builtin_mvmap_for(wire.MC_1_21_1).is_some()
+    assert builtin_mvmap_for(wire.MC_26_1_2).is_some()
+    assert builtin_mvmap_for(99999u32).is_none()
+
+    // Spot-check verified 1.7.10 entries.
+    assert opt_bytes_eq(mvmap_find_class_name(r17, "net/minecraft/client/Minecraft"), "bao")
+    assert opt_bytes_eq(mvmap_find_class_name(r17, "net/minecraft/server/management/ServerConfigurationManager"), "oi")
+    assert opt_bytes_eq(mvmap_find_field_name(r17, "net/minecraft/client/Minecraft", "framebufferMc"), "au")
+    assert opt_bytes_eq(mvmap_find_method_name(r17, "net/minecraft/client/Minecraft", "shutdownMinecraftApplet", "()V"), "e")
+    assert opt_bytes_eq(mvmap_find_method_name(r17, "net/minecraft/client/renderer/EntityRenderer", "updateFogColor", "(F)V"), "j")
+
+    // Spot-check verified 1.21.1 entries (all 16 key classes).
+    assert opt_bytes_eq(mvmap_find_class_name(r121, "net/minecraft/server/players/PlayerList"), "aur")
+    assert opt_bytes_eq(mvmap_find_class_name(r121, "net/minecraft/server/network/ServerCommonPacketListenerImpl"), "arr")
+    assert opt_bytes_eq(mvmap_find_class_name(r121, "net/minecraft/server/network/ServerGamePacketListenerImpl"), "aru")
+    assert opt_bytes_eq(mvmap_find_class_name(r121, "net/minecraft/client/Minecraft"), "fgo")
+    assert opt_bytes_eq(mvmap_find_class_name(r121, "net/minecraft/client/renderer/LevelRenderer"), "gex")
+    assert opt_bytes_eq(mvmap_find_class_name(r121, "net/minecraft/server/level/ServerLevel"), "aqu")
+    assert opt_bytes_eq(mvmap_find_class_name(r121, "net/minecraft/server/level/ServerPlayer"), "aqv")
+    assert opt_bytes_eq(mvmap_find_class_name(r121, "net/minecraft/world/item/ItemStack"), "cuq")
+    assert opt_bytes_eq(mvmap_find_class_name(r121, "net/minecraft/world/entity/player/Inventory"), "cmw")
+    assert opt_bytes_eq(mvmap_find_class_name(r121, "net/minecraft/world/inventory/AbstractContainerMenu"), "cpu")
+    assert opt_bytes_eq(mvmap_find_class_name(r121, "net/minecraft/world/level/block/Block"), "dfy")
+    assert opt_bytes_eq(mvmap_find_class_name(r121, "net/minecraft/world/item/Item"), "cul")
+    assert opt_bytes_eq(mvmap_find_class_name(r121, "net/minecraft/core/registries/BuiltInRegistries"), "lt")
+    assert opt_bytes_eq(mvmap_find_class_name(r121, "net/minecraft/client/MouseHandler"), "fgp")
+    assert opt_bytes_eq(mvmap_find_class_name(r121, "net/minecraft/client/KeyboardHandler"), "fgn")
+    assert opt_bytes_eq(mvmap_find_class_name(r121, "net/minecraft/client/gui/Gui"), "fhy")
+    assert opt_bytes_eq(
+        mvmap_find_method_desc(
+            r121,
+            "net/minecraft/server/players/PlayerList",
+            "placeNewPlayer",
+            "(Lnet/minecraft/network/Connection;Lnet/minecraft/server/level/ServerPlayer;Lnet/minecraft/server/network/CommonListenerCookie;)V",
+        ),
+        "(Lvt;Laqv;Larj;)V",
+    )
+    assert opt_bytes_eq(
+        mvmap_find_method_name(
+            r121,
+            "net/minecraft/server/network/ServerCommonPacketListenerImpl",
+            "handleCustomPayload",
+            "(Lnet/minecraft/network/protocol/common/ServerboundCustomPayloadPacket;)V",
+        ),
+        "a",
+    )
+    assert opt_bytes_eq(
+        mvmap_find_method_desc(
+            r121,
+            "net/minecraft/server/network/ServerCommonPacketListenerImpl",
+            "handleCustomPayload",
+            "(Lnet/minecraft/network/protocol/common/ServerboundCustomPayloadPacket;)V",
+        ),
+        "(Laab;)V",
+    )
+
+    // Spot-check verified 26.1.2 entries (identity Mojang-mapped, including inner-class dollar sign).
+    assert opt_bytes_eq(mvmap_find_class_name(r26, "net/minecraft/server/players/PlayerList"), "net/minecraft/server/players/PlayerList")
+    assert opt_bytes_eq(mvmap_find_class_name(r26, "net/minecraft/resources/Identifier"), "net/minecraft/resources/Identifier")
+    assert opt_bytes_eq(mvmap_find_class_name(r26, "net/minecraft/world/item/Item$$Properties"), "net/minecraft/world/item/Item$$Properties")
+    assert opt_bytes_eq(mvmap_find_method_name(r26, "net/minecraft/world/level/Level", "getDefaultClockTime", "()J"), "getDefaultClockTime")
+
+    // Zero-allocation @budget probe.
+    let probe: u64 = zero_alloc_lookup_probe(r121)
+    assert probe > 12101u64
+}
+
+test "mvmap_verify_extra_corruption_and_safe_lookup" {
+    let b: MvmapBuilder = MvmapBuilder.new(wire.MC_1_21_1)
+    assert b.add_class("a/One", "x")
+    let good: Vec<u8> = b.finish()
+
+    // Hash mismatch (flip key_hash while resealing checksum).
+    let hm: Vec<u8> = good.clone()
+    let hv = hm.view_of_mut()
+    let cur_h: u64 = wire.get_u64_le(hv, MVMAP_HEADER_BYTES)
+    wire.put_u64_le(mut hv, MVMAP_HEADER_BYTES, cur_h ^ 1u64)
+    assert_err_kind(reseal_mvmap(move hm), MvmapError.HashMismatch)
+
+    // Invalid entry key prefix (wrong kind tag bit: mark class entry as field).
+    let ik: Vec<u8> = good.clone()
+    let iv = ik.view_of_mut()
+    wire.put_u32_le(mut iv, MVMAP_HEADER_BYTES + 32u64, MVMAP_KIND_FIELD)
+    wire.put_u32_le(mut iv, 12u64, 0u32)
+    wire.put_u32_le(mut iv, 16u64, 1u32)
+    assert_err_kind(reseal_mvmap(move ik), MvmapError.InvalidKey)
+
+    // Invalid entry kind 3 and reserved flag bit.
+    let bf: Vec<u8> = good.clone()
+    let bv = bf.view_of_mut()
+    wire.put_u32_le(mut bv, MVMAP_HEADER_BYTES + 32u64, 3u32)
+    assert_err_kind(reseal_mvmap(move bf), MvmapError.BadFlags)
+
+    let br: Vec<u8> = good.clone()
+    let brv = br.view_of_mut()
+    wire.put_u32_le(mut brv, MVMAP_HEADER_BYTES + 32u64, 0x0001_0000u32)
+    assert_err_kind(reseal_mvmap(move br), MvmapError.BadFlags)
+
+    // Size overflow (class_count + field_count > u32::MAX).
+    let ovf: Vec<u8> = good.clone()
+    let ov = ovf.view_of_mut()
+    wire.put_u32_le(mut ov, 12u64, 0xFFFF_FFFFu32)
+    wire.put_u32_le(mut ov, 16u64, 1u32)
+    assert_err_kind(reseal_mvmap(move ovf), MvmapError.SizeOverflow)
+
+    // Invalid UTF-8 in pool (replace 'x' with 0xFF).
+    let iu: Vec<u8> = good.clone()
+    let iuv = iu.view_of_mut()
+    let pool_start: u64 = MVMAP_HEADER_BYTES + MVMAP_ENTRY_BYTES
+    let no: u64 = wire.get_u32_le(iuv, MVMAP_HEADER_BYTES + 16u64).to_u64()
+    iuv[pool_start + no] = 0xFFu8
+    let iu_sealed: Vec<u8> = reseal_mvmap(move iu)
+    assert_err_kind(iu_sealed, MvmapError.InvalidUtf8)
+    // Lookup must reject invalid UTF-8 cleanly without trapping.
+    assert mvmap_find_class(iu_sealed, "a/One").is_none()
+
+    // Empty table with non-empty pool rejected.
+    let ep: Vec<u8> = Vec.filled<u8>(MVMAP_MIN_BYTES + 1u64, 0u8)
+    let epv = ep.view_of_mut()
+    epv[0u64] = 'M'
+    epv[1u64] = 'V'
+    epv[2u64] = 'M'
+    epv[3u64] = 'A'
+    epv[4u64] = 'P'
+    epv[7u64] = 1u8
+    wire.put_u32_le(mut epv, 24u64, 1u32)
+    epv[MVMAP_HEADER_BYTES] = 'a'
+    assert_err_kind(reseal_mvmap(move ep), MvmapError.OutOfBounds)
+}
+
+test "parser_edge_cases_bom_3ns_and_upserts" {
+    let ok: bool = true
+    try {
+        // ProGuard with UTF-8 BOM, 2D array, and inner class.
+        let pg_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+        pg_bytes.push_byte(0xEFu8)
+        pg_bytes.push_byte(0xBBu8)
+        pg_bytes.push_byte(0xBFu8)
+        pg_bytes.push_str("a.Outer$$Inner -> z$$a:\n    byte[][] grid -> g\n    boolean check(byte[][],int) -> c\n")
+        let pg_str: str = pg_bytes.to_str()?
+        let pb: MvmapBuilder = parse_proguard(wire.MC_1_21_1, pg_str)?
+        let pr: Vec<u8> = pb.finish()
+        assert mvmap_verify(pr)
+        assert opt_bytes_eq(mvmap_find_class_name(pr, "a/Outer$$Inner"), "z$$a")
+        let gf: MvmapEntry = must_entry(mvmap_find_field(pr, "a/Outer$$Inner", "grid"))
+        assert std.bytes.eq(mvmap_obf_desc(pr, gf), "[[B")
+        assert opt_bytes_eq(mvmap_find_method_desc(pr, "a/Outer$$Inner", "check", "([[BI)Z"), "([[BI)Z")
+
+        // Void as parameter must be rejected.
+        let bad_void: bool = try {
+            let _x: MvmapBuilder = parse_proguard(wire.MC_1_21_1, "a.B -> x:\n    void f(void) -> a\n")?
+            false
+        } catch {
+            ParseError { .. } => true,
+        }
+        assert bad_void
+
+        // Tiny v2 with 3 namespaces (official, intermediary, named) and empty named fallback.
+        let t3: str = "tiny\t2\t0\tofficial\tintermediary\tnamed\nc\ta\tclass_1\tpkg/Named\n\tm\t(Lb;)V\tm1\tmethod_1\tdoWork\nc\tb\tclass_2\t\n"
+        let tb: MvmapBuilder = parse_tiny_v2(wire.MC_1_7_10, t3)?
+        let tr: Vec<u8> = tb.finish()
+        assert mvmap_verify(tr)
+        assert opt_bytes_eq(mvmap_find_class_name(tr, "pkg/Named"), "a")
+        assert opt_bytes_eq(mvmap_find_class_name(tr, "b"), "b")
+        assert opt_bytes_eq(mvmap_find_method_name(tr, "pkg/Named", "doWork", "(Lb;)V"), "m1")
+
+        // Overlay upsert_field, upsert_method, and omitted obf_desc defaulting to mojang_desc.
+        let ob: MvmapBuilder = parse_overlay(wire.MC_26_1_2, "[fields]\npkg.Foo.val = v1 : I\n[methods]\npkg.Foo.run(I)Z = r1\n")?
+        parse_overlay_into(mut ob, "[fields]\npkg.Foo.val = v2 : J\n[methods]\npkg.Foo.run(I)Z = r2\n", true)?
+        let oraw: Vec<u8> = ob.finish()
+        assert mvmap_verify(oraw)
+        let fe: MvmapEntry = must_entry(mvmap_find_field(oraw, "pkg/Foo", "val"))
+        assert std.bytes.eq(mvmap_obf_name(oraw, fe), "v2")
+        assert std.bytes.eq(mvmap_obf_desc(oraw, fe), "J")
+        assert (fe.flags & MVMAP_FLAG_OVERLAY) != 0u32
+        assert opt_bytes_eq(mvmap_find_method_name(oraw, "pkg/Foo", "run", "(I)Z"), "r2")
+        assert opt_bytes_eq(mvmap_find_method_desc(oraw, "pkg/Foo", "run", "(I)Z"), "(I)Z")
+
+        // Reject unknown overlay section and tag.
+        let bad_sec: bool = try {
+            let _x: MvmapBuilder = parse_overlay(0u32, "[nope]\na = b\n")?
+            false
+        } catch {
+            ParseError { .. } => true,
+        }
+        assert bad_sec
+        let bad_tag: bool = try {
+            let _x: MvmapBuilder = parse_overlay(0u32, "z a -> b\n")?
+            false
+        } catch {
+            ParseError { .. } => true,
+        }
+        assert bad_tag
+    } catch {
+        ParseError { .. } => { ok = false },
+        std.Malformed { .. } => { ok = false },
+    }
+    assert ok
+}

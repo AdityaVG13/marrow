@@ -1,0 +1,204 @@
+namespace prim
+
+// Exact Java Modified UTF-8 codec (JVM Spec 4.4.7 / DataInput / NBT strings).
+// Encodes U+0000 as 0xC0 0x80, BMP U+0001..=U+FFFF as 1..3 bytes, and
+// supplementary U+10000..=U+10FFFF as CESU-8 6-byte surrogate pairs.
+
+priv fn mutf8_is_cont(b: u8) -> bool {
+    (b & 0xC0u8) == 0x80u8
+}
+
+/// Validates Java Modified UTF-8 bytes and returns the exact decoded UTF-8 byte
+/// length, or `.None` if malformed.
+///
+/// Rejects raw `0x00`, overlong encodings (except `0xC0 0x80`), lone or
+/// reversed UTF-16 surrogates, 4-byte `0xF0..=0xF4` sequences, stray
+/// continuation bytes, and truncated sequences.
+pub fn mutf8_decoded_len(bytes: [u8]) -> Option<u64> {
+    let n: u64 = bytes.len()
+    let i: u64 = 0u64
+    let out_len: u64 = 0u64
+    while i < n {
+        let b0: u8 = bytes[i]
+        if b0 == 0x00u8 {
+            return .None
+        } else if b0 < 0x80u8 {
+            i += 1u64
+            out_len += 1u64
+        } else if b0 == 0xC0u8 {
+            if n - i < 2u64 || bytes[i + 1u64] != 0x80u8 {
+                return .None
+            }
+            i += 2u64
+            out_len += 1u64
+        } else if b0 >= 0xC2u8 && b0 <= 0xDFu8 {
+            if n - i < 2u64 || !mutf8_is_cont(bytes[i + 1u64]) {
+                return .None
+            }
+            i += 2u64
+            out_len += 2u64
+        } else if b0 >= 0xE0u8 && b0 <= 0xEFu8 {
+            if n - i < 3u64 {
+                return .None
+            }
+            let b1: u8 = bytes[i + 1u64]
+            let b2: u8 = bytes[i + 2u64]
+            if !mutf8_is_cont(b1) || !mutf8_is_cont(b2) {
+                return .None
+            }
+            if b0 == 0xE0u8 && b1 < 0xA0u8 {
+                return .None
+            }
+            if b0 == 0xEDu8 && b1 >= 0xA0u8 {
+                // High surrogate (0xED 0xA0..0xAF 0x80..0xBF) must pair with low surrogate.
+                if b1 > 0xAFu8 || n - i < 6u64 {
+                    return .None
+                }
+                let b3: u8 = bytes[i + 3u64]
+                let b4: u8 = bytes[i + 4u64]
+                let b5: u8 = bytes[i + 5u64]
+                if b3 != 0xEDu8 || b4 < 0xB0u8 || b4 > 0xBFu8 || !mutf8_is_cont(b5) {
+                    return .None
+                }
+                i += 6u64
+                out_len += 4u64
+            } else {
+                i += 3u64
+                out_len += 3u64
+            }
+        } else {
+            return .None
+        }
+    }
+    .Some(out_len)
+}
+
+/// Returns `true` if `bytes` is strictly valid Java Modified UTF-8 with paired surrogates.
+pub fn mutf8_validate(bytes: [u8]) -> bool {
+    mutf8_decoded_len(bytes).is_some()
+}
+
+/// Decodes Java Modified UTF-8 `bytes` into `out` without allocating.
+///
+/// Returns `.Some(written)` on success, or `.None` if `bytes` is malformed or
+/// `out` is smaller than `mutf8_decoded_len(bytes)`.
+pub fn mutf8_decode_into(bytes: [u8], mut out: [u8]) -> Option<u64> {
+    let .Some(need) = mutf8_decoded_len(bytes) else { return .None }
+    if out.len() < need {
+        return .None
+    }
+    let n: u64 = bytes.len()
+    let i: u64 = 0u64
+    let w: u64 = 0u64
+    while i < n {
+        let b0: u8 = bytes[i]
+        if b0 < 0x80u8 {
+            out[w] = b0
+            i += 1u64
+            w += 1u64
+        } else if b0 == 0xC0u8 {
+            out[w] = 0x00u8
+            i += 2u64
+            w += 1u64
+        } else if b0 <= 0xDFu8 {
+            out[w] = b0
+            out[w + 1u64] = bytes[i + 1u64]
+            i += 2u64
+            w += 2u64
+        } else if b0 == 0xEDu8 && bytes[i + 1u64] >= 0xA0u8 {
+            let b1: u32 = bytes[i + 1u64].to_u32()
+            let b2: u32 = bytes[i + 2u64].to_u32()
+            let b4: u32 = bytes[i + 4u64].to_u32()
+            let b5: u32 = bytes[i + 5u64].to_u32()
+            let hi: u32 = 0xD000u32 | ((b1 & 0x3Fu32) << 6u32) | (b2 & 0x3Fu32)
+            let lo: u32 = 0xD000u32 | ((b4 & 0x3Fu32) << 6u32) | (b5 & 0x3Fu32)
+            let cp: u32 = 0x10000u32 + ((hi - 0xD800u32) << 10u32) + (lo - 0xDC00u32)
+            out[w] = (0xF0u32 | (cp >> 18u32)).to_u8()
+            out[w + 1u64] = (0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8()
+            out[w + 2u64] = (0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8()
+            out[w + 3u64] = (0x80u32 | (cp & 0x3Fu32)).to_u8()
+            i += 6u64
+            w += 4u64
+        } else {
+            out[w] = b0
+            out[w + 1u64] = bytes[i + 1u64]
+            out[w + 2u64] = bytes[i + 2u64]
+            i += 3u64
+            w += 3u64
+        }
+    }
+    .Some(w)
+}
+
+/// Decodes Java Modified UTF-8 `bytes` into an owned UTF-8 `str`.
+///
+/// Embedded `0xC0 0x80` becomes `U+0000` (`0x00`), and 6-byte CESU-8 surrogate
+/// pairs become standard 4-byte UTF-8 sequences. Returns `.None` if malformed.
+pub fn mutf8_decode_to_utf8(bytes: [u8]) -> Option<str> {
+    let .Some(need) = mutf8_decoded_len(bytes) else { return .None }
+    if need == 0u64 {
+        return .Some("")
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(need, 0u8)
+    let .Some(_) = mutf8_decode_into(bytes, mut buf.view_of_mut()) else { return .None }
+    try {
+        .Some(std.bytes.to_str(buf.view_of())?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+/// Encodes strictly valid UTF-8 `bytes` into Java Modified UTF-8.
+///
+/// Returns `.None` if `bytes` is not valid UTF-8.
+pub fn utf8_bytes_encode_to_mutf8(bytes: [u8]) -> Option<Vec<u8>> {
+    if !std.bytes.is_valid_utf8(bytes) {
+        return .None
+    }
+    let n: u64 = bytes.len()
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b0: u8 = bytes[i]
+        if b0 == 0x00u8 {
+            out.push(0xC0u8)
+            out.push(0x80u8)
+            i += 1u64
+        } else if b0 < 0x80u8 {
+            out.push(b0)
+            i += 1u64
+        } else if b0 <= 0xDFu8 {
+            out.push(b0)
+            out.push(bytes[i + 1u64])
+            i += 2u64
+        } else if b0 <= 0xEFu8 {
+            out.push(b0)
+            out.push(bytes[i + 1u64])
+            out.push(bytes[i + 2u64])
+            i += 3u64
+        } else {
+            let cp: u32 = ((b0 & 0x07u8).to_u32() << 18u32)
+                | ((bytes[i + 1u64] & 0x3Fu8).to_u32() << 12u32)
+                | ((bytes[i + 2u64] & 0x3Fu8).to_u32() << 6u32)
+                | (bytes[i + 3u64] & 0x3Fu8).to_u32()
+            let u: u32 = cp - 0x10000u32
+            out.push(0xEDu8)
+            out.push((0xA0u32 | ((u >> 16u32) & 0x0Fu32)).to_u8())
+            out.push((0x80u32 | ((u >> 10u32) & 0x3Fu32)).to_u8())
+            out.push(0xEDu8)
+            out.push((0xB0u32 | ((u >> 6u32) & 0x0Fu32)).to_u8())
+            out.push((0x80u32 | (u & 0x3Fu32)).to_u8())
+            i += 4u64
+        }
+    }
+    .Some(out)
+}
+
+/// Encodes a UTF-8 `str` into Java Modified UTF-8 bytes.
+pub fn utf8_encode_to_mutf8(text: str) -> Vec<u8> {
+    let raw: [u8] = text
+    match utf8_bytes_encode_to_mutf8(raw) {
+        .Some(v) => v,
+        .None => [],
+    }
+}

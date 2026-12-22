@@ -1,0 +1,452 @@
+namespace content
+
+// Tests for `TOOL_*` canonical wire order, `attach_clot_sections` `elem_count`,
+// `CanonicalKey` (`reskey.blood`), and `BlockDef -> TBL_STATE_PROP` (`MBSP`) linkage.
+//
+// Private items use the `rkt_` / `RKT_` prefix.
+
+priv fn rkt_make_base_clot() -> Vec<u8> {
+    let cb: pack.ClotBuilder = pack.ClotBuilder.new()
+    let _ = cb.add_mod("marrow", "0.1.0", 2u8, 0u64, 0u64)
+    cb.add_asset("marrow:ok", "1")
+    cb.finish()
+}
+
+priv fn rkt_make_mrcp(count: u32) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_u32_le(0x5043524Du32)
+    out.push_u32_le(1u32)
+    out.push_u32_le(count)
+    out.push_u32_le(0u32)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn rkt_make_mmdl(count: u32, real_entries: u32) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_u32_le(0x4C444D4Du32)
+    out.push_u32_le(1u32)
+    out.push_u32_le(count)
+    out.push_u32_le(0u32)
+    let i: u32 = 0u32
+    while i < real_entries * 24u32 {
+        out.push_byte(0u8)
+        i += 1u32
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn rkt_make_mloc(count: u32, real_entries: u32) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_u32_le(0x434F4C4Du32)
+    out.push_u32_le(1u32)
+    out.push_u32_le(count)
+    out.push_u32_le(0u32)
+    let i: u32 = 0u32
+    while i < real_entries * 24u32 {
+        out.push_byte(0u8)
+        i += 1u32
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn rkt_pack_legacy_rk(kind: u8, id28: u32, meta: u32) -> u64 {
+    (kind.to_u64() << 60u64) | ((id28.to_u64() & 0x0FFF_FFFFu64) << 32u64) | meta.to_u64()
+}
+
+priv fn rkt_prop(kind: u8, bits: u8, count: u16, def_val: u16) -> StatePropSpec {
+    StatePropSpec {
+        id_hash: 0u64
+        name_off: 0u32
+        name_len: 0u32
+        values_off: 0u32
+        values_len: 0u32
+        kind: kind
+        bit_width: bits
+        value_count: count
+        min_val: 0i16
+        default_val: def_val
+    }
+}
+
+priv fn rkt_copy(src: [u8]) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(src.len())
+    out.push_bytes(src)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rkt_zero_alloc_probe(mcnt: [u8], mmdl: [u8], mloc: [u8], blk_hash: u64) -> u64 {
+    let acc: u64 = 0u64
+    let h1: u64 = canonical_item_hash("minecraft", "iron_ingot")
+    let h2: u64 = canonical_parse_hash("iron_ingot")
+    let h3: u64 = canonical_parse_hash(":iron_ingot")
+    if h1 == h2 && h2 == h3 { acc += 1u64 }
+    let k: CanonicalKey = CanonicalKey.item("minecraft", "iron_ingot")
+    acc += canonical_to_u64_id(k) & 0xFFu64
+    acc += canonical_key_hash(k) & 0xFFu64
+    if canonical_to_resource_key_bits(k, 77u32) is .Some(bits) {
+        if canonical_matches_resource_key(k, bits) { acc += 2u64 }
+        if canonical_from_resource_key_bridge(bits) is .Some(bk) {
+            acc += bk.kind.to_u64()
+        }
+        if canonical_from_resource_key_resolved(bits, h1) is .Some(rk) {
+            if rk == k { acc += 4u64 }
+        }
+    }
+    if find_block_state_props(mcnt, blk_hash) is .Some(sp) {
+        acc += sp.prop_count.to_u64() * 10u64
+        if block_state_prop_id_at(mcnt, sp, 0u8) is .Some(pid) {
+            acc += pid.to_u64()
+        }
+    }
+    if read_block_state_props(mcnt, 0u32) is .Some(sp0) {
+        acc += sp0.prop_count.to_u64()
+    }
+    if block_state_prop_at(mcnt, 0u32, 0u8) is .Some(spec) {
+        acc += spec.value_count.to_u64()
+    }
+    acc += block_state_prop_count(mcnt).to_u64()
+    acc += infer_clot_section_elem_count(SECT_CONTENT_DEFS, mcnt).to_u64()
+    acc += infer_clot_section_elem_count(SECT_MODELS_PACK, mmdl).to_u64()
+    acc += infer_clot_section_elem_count(SECT_LOCALIZATION, mloc).to_u64()
+    acc
+}
+
+test "canonical TOOL_* wire bit order is locked" {
+    assert TOOL_PICKAXE == 1u16
+    assert TOOL_AXE == 2u16
+    assert TOOL_SHOVEL == 4u16
+    assert TOOL_HOE == 8u16
+    assert TOOL_SHEARS == 16u16
+    assert TOOL_SWORD == 32u16
+    assert (TOOL_PICKAXE | TOOL_AXE | TOOL_SHOVEL | TOOL_HOE | TOOL_SHEARS | TOOL_SWORD) == 0x3Fu16
+}
+
+test "attach_clot_sections writes actual element counts not byte lengths" {
+    let base: Vec<u8> = rkt_make_base_clot()
+    let mcnt: Vec<u8> = build_full_pack(false)
+    let mrcp: Vec<u8> = rkt_make_mrcp(19u32)
+    let mmdl: Vec<u8> = rkt_make_mmdl(3u32, 3u32)
+    let mloc: Vec<u8> = rkt_make_mloc(4u32, 4u32)
+
+    let .Ok(fused) = attach_clot_sections(base, mcnt, mrcp, mmdl, mloc) else {
+        assert false
+        return
+    }
+    assert pack.verify_digest(fused).is_ok()
+    // build_full_pack emits 200+300+1+1+1+1+1+1+2+1+1+1+1+1+2+1 = 516 records (far less than byte length).
+    assert pack.section_elem_count(fused, SECT_CONTENT_DEFS) == 516u32
+    assert pack.section_elem_count(fused, SECT_CONTENT_DEFS).to_u64() != mcnt.len()
+    assert pack.section_elem_count(fused, SECT_RECIPE_GRAPH) == 19u32
+    assert pack.section_elem_count(fused, SECT_MODELS_PACK) == 3u32
+    assert pack.section_elem_count(fused, SECT_LOCALIZATION) == 4u32
+
+    // Empty MCNT has 320 bytes but 0 records.
+    let empty_mcnt: Vec<u8> = ContentPackBuilder.new().finish()
+    let empty_s: [u8] = ""
+    let .Ok(empty_fused) = attach_clot_sections(base, empty_mcnt, empty_s, empty_s, empty_s) else {
+        assert false
+        return
+    }
+    assert pack.verify_digest(empty_fused).is_ok()
+    assert clot_content_defs(empty_fused).len() == CONTENT_HEADER_AND_DIR_BYTES
+    assert pack.section_elem_count(empty_fused, SECT_CONTENT_DEFS) == 0u32
+
+    // Opaque non-magic payloads and truncated headers report 0 (never their raw byte length).
+    let bad_mmdl: Vec<u8> = rkt_make_mmdl(99u32, 1u32)
+    let bad_mloc: Vec<u8> = rkt_make_mloc(50u32, 0u32)
+    let .Ok(opaque) = attach_clot_sections(base, "RAW", "RCPDATA", bad_mmdl, bad_mloc) else {
+        assert false
+        return
+    }
+    assert pack.verify_digest(opaque).is_ok()
+    assert pack.section_elem_count(opaque, SECT_CONTENT_DEFS) == 0u32
+    assert pack.section_elem_count(opaque, SECT_RECIPE_GRAPH) == 0u32
+    assert pack.section_elem_count(opaque, SECT_MODELS_PACK) == 0u32
+    assert pack.section_elem_count(opaque, SECT_LOCALIZATION) == 0u32
+
+    // Explicit counts helper records exact caller-supplied counts, and empty slices keep prior counts.
+    let .Ok(explicit) = attach_clot_sections_with_counts(base, "A", 11u32, "BB", 22u32, "CCC", 33u32, "DDDD", 44u32) else {
+        assert false
+        return
+    }
+    assert pack.verify_digest(explicit).is_ok()
+    assert pack.section_elem_count(explicit, SECT_CONTENT_DEFS) == 11u32
+    assert pack.section_elem_count(explicit, SECT_RECIPE_GRAPH) == 22u32
+    assert pack.section_elem_count(explicit, SECT_MODELS_PACK) == 33u32
+    assert pack.section_elem_count(explicit, SECT_LOCALIZATION) == 44u32
+
+    let .Ok(partial) = attach_clot_sections(explicit, empty_s, mrcp, empty_s, empty_s) else {
+        assert false
+        return
+    }
+    assert pack.section_elem_count(partial, SECT_CONTENT_DEFS) == 11u32
+    assert pack.section_elem_count(partial, SECT_RECIPE_GRAPH) == 19u32
+    assert pack.section_elem_count(partial, SECT_MODELS_PACK) == 33u32
+    assert pack.section_elem_count(partial, SECT_LOCALIZATION) == 44u32
+}
+
+test "CanonicalKey kinds normalization and xxh64 vectors" {
+    assert RES_KIND_ITEM == 0u8
+    assert RES_KIND_BLOCK == 1u8
+    assert RES_KIND_FLUID == 2u8
+    assert RES_KIND_CHEMICAL == 3u8
+    assert RES_KIND_ENERGY == 4u8
+    assert RES_KIND_ENTITY == 5u8
+    assert RES_KIND_BIOME == 6u8
+    assert RES_KIND_COUNT == 7u8
+
+    let want_iron: u64 = std.hash.xxh64("minecraft:iron_ingot", 0u64)
+    assert canonical_item_hash("minecraft", "iron_ingot") == want_iron
+    assert canonical_item_hash("", "iron_ingot") == want_iron
+    assert canonical_parse_hash("minecraft:iron_ingot") == want_iron
+    assert canonical_parse_hash("iron_ingot") == want_iron
+    assert canonical_parse_hash(":iron_ingot") == want_iron
+
+    let want_osm: u64 = std.hash.xxh64("mekanism:ingot_osmium", 0u64)
+    assert canonical_item_hash("mekanism", "ingot_osmium") == want_osm
+    assert canonical_parse_hash("mekanism:ingot_osmium") == want_osm
+    assert canonical_parse_hash("mekanism:ingot_osmium") == id_hash("mekanism", "ingot_osmium")
+
+    // Empty identifiers map to the empty sentinel 0.
+    assert canonical_parse_hash("") == 0u64
+    assert canonical_parse_hash(":") == 0u64
+    let emp: CanonicalKey = CanonicalKey.empty()
+    assert CanonicalKey.is_empty(emp) && !CanonicalKey.is_valid(emp)
+    assert !CanonicalKey.is_valid(CanonicalKey.new(RES_KIND_COUNT, want_iron))
+
+    // Long (>512 B) bare identifier still normalizes to minecraft:<path> without truncation.
+    let lb: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < 600u64 {
+        lb.push_byte('a')
+        i += 1u64
+    }
+    let long_bare: str = std.text.from_utf8_lossy(lb.view_of())
+    let joined: std.bytes.Bytes = std.bytes.Bytes.new()
+    joined.push_str("minecraft:")
+    joined.push_bytes(lb.view_of())
+    let want_long: u64 = std.hash.xxh64(joined.view_of(), 0u64)
+    assert canonical_parse_hash(long_bare) == want_long
+    assert canonical_item_hash("", long_bare) == want_long
+
+    // Kind constructors and domain-separated map hash.
+    let k_item: CanonicalKey = CanonicalKey.item("minecraft", "stone")
+    let k_blk: CanonicalKey = CanonicalKey.block("minecraft", "stone")
+    assert CanonicalKey.is_valid(k_item) && CanonicalKey.is_valid(k_blk)
+    assert k_item.kind == RES_KIND_ITEM && k_blk.kind == RES_KIND_BLOCK
+    assert canonical_to_u64_id(k_item) == canonical_to_u64_id(k_blk)
+    assert k_item != k_blk
+    assert canonical_key_hash(k_item) != canonical_key_hash(k_blk)
+    assert CanonicalKey.parse(RES_KIND_ITEM, "iron_ingot") == CanonicalKey.item("minecraft", "iron_ingot")
+    assert CanonicalKey.fluid("minecraft", "water").kind == RES_KIND_FLUID
+    assert CanonicalKey.chemical("mekanism", "hydrogen").kind == RES_KIND_CHEMICAL
+    assert CanonicalKey.energy("marrow", "fe").kind == RES_KIND_ENERGY
+    assert CanonicalKey.entity("minecraft", "pig").kind == RES_KIND_ENTITY
+    assert CanonicalKey.biome("minecraft", "plains").kind == RES_KIND_BIOME
+}
+
+test "CanonicalKey ResourceKey bridge round-trip and rejection" {
+    assert canonical_fold_id28(0u64) == 1u32
+    assert canonical_fold_id28(0x1234_5678u64 << 56u64) == 1u32
+
+    let k_item: CanonicalKey = CanonicalKey.item("minecraft", "iron_ingot")
+    let k_fluid: CanonicalKey = CanonicalKey.fluid("minecraft", "water")
+    let k_chem: CanonicalKey = CanonicalKey.chemical("mekanism", "oxygen")
+    let k_energy: CanonicalKey = CanonicalKey.energy("marrow", "fe")
+
+    let .Some(bi) = canonical_to_resource_key_bits(k_item, 0xCAFE_BABEu32) else { assert false; return }
+    let .Some(bf) = canonical_to_resource_key_bits(k_fluid, 0u32) else { assert false; return }
+    let .Some(bc) = canonical_to_resource_key_bits(k_chem, 9u32) else { assert false; return }
+    let .Some(be) = canonical_to_resource_key_bits(k_energy, 0u32) else { assert false; return }
+
+    // Legacy ResourceKind nibble mapping: Item=0, Fluid=1, Chemical=2, Energy=3.
+    assert (bi >> 60u64) == 0u64 && (bi & 0xFFFF_FFFFu64) == 0xCAFE_BABEu64
+    assert (bf >> 60u64) == 1u64
+    assert (bc >> 60u64) == 2u64
+    assert (be >> 60u64) == 3u64
+
+    // Fold matches JEI/LaserIO formula: (h ^ (h >> 28)) & 0x0FFF_FFFF.
+    let expected_id28: u64 = (k_item.id_hash ^ (k_item.id_hash >> 28u64)) & 0x0FFF_FFFFu64
+    let .Some(bridged) = canonical_from_resource_key_bridge(bi) else { assert false; return }
+    assert bridged.kind == RES_KIND_ITEM
+    assert bridged.id_hash == expected_id28
+    assert canonical_matches_resource_key(k_item, bi)
+    assert !canonical_matches_resource_key(k_fluid, bi)
+
+    assert canonical_from_resource_key_resolved(bi, k_item.id_hash) == .Some(k_item)
+    assert canonical_from_resource_key_resolved(bf, k_fluid.id_hash) == .Some(k_fluid)
+    assert canonical_from_resource_key_resolved(bc, k_chem.id_hash) == .Some(k_chem)
+    assert canonical_from_resource_key_resolved(be, k_energy.id_hash) == .Some(k_energy)
+    assert canonical_from_resource_key_resolved(bi, k_fluid.id_hash).is_none()
+    assert canonical_from_resource_key_resolved(bi, 0u64).is_none()
+
+    // Unmapped RES_KIND_* (block, entity, biome) and empty key fail cleanly.
+    assert canonical_to_resource_key_bits(CanonicalKey.block("minecraft", "stone"), 0u32).is_none()
+    assert canonical_to_resource_key_bits(CanonicalKey.entity("minecraft", "pig"), 0u32).is_none()
+    assert canonical_to_resource_key_bits(CanonicalKey.biome("minecraft", "plains"), 0u32).is_none()
+    assert canonical_to_resource_key_bits(CanonicalKey.empty(), 0u32).is_none()
+
+    // Empty bits, zero id28, and unmapped legacy kinds (Heat=4, Redstone=5, Mana=6, Experience=7) return .None.
+    assert canonical_from_resource_key_bridge(0u64).is_none()
+    assert canonical_from_resource_key_bridge(rkt_pack_legacy_rk(0u8, 0u32, 123u32)).is_none()
+    assert canonical_from_resource_key_bridge(rkt_pack_legacy_rk(4u8, 1u32, 0u32)).is_none()
+    assert canonical_from_resource_key_bridge(rkt_pack_legacy_rk(5u8, 1u32, 0u32)).is_none()
+    assert canonical_from_resource_key_bridge(rkt_pack_legacy_rk(6u8, 1u32, 0u32)).is_none()
+    assert canonical_from_resource_key_bridge(rkt_pack_legacy_rk(7u8, 1u32, 0u32)).is_none()
+}
+
+test "MCNT BlockDef to TBL_STATE_PROP linkage round-trip determinism and validation" {
+    let h_active: u64 = id_hash("marrow", "active")
+    let h_dir: u64 = id_hash("marrow", "direction")
+    let h_energy: u64 = id_hash("marrow", "energy_type")
+    let h_tier: u64 = id_hash("marrow", "tier")
+    let h_missing: u64 = id_hash("marrow", "does_not_exist")
+
+    let grid_props: [u64; 5] = [h_active, h_dir, h_energy, h_active, h_missing]
+    let factory_props: [u64; 2] = [h_active, h_tier]
+    let node_box: BlockShapeBox = BlockShapeBox.new(3u8, 3u8, 3u8, 13u8, 13u8, 13u8)
+
+    // Forward order: link blocks BEFORE registering state props; combine with MSHP and MSH2.
+    let bf: ContentPackBuilder = ContentPackBuilder.new()
+    bf.add_block_with_state_props("rs", "grid", make_block_def(1u32), grid_props)
+    bf.add_block_with_state_props("mek", "factory", make_block_def(2u32), factory_props)
+    bf.add_block_with_shape("laserio", "node", make_block_def(3u32), node_box)
+    assert bf.set_block_shape_msh2("laserio", "node", MSH2_STATE_DEFAULT, [QuarterBox.from_block_shape(node_box)])
+    bf.add_block_with_state_props("marrow", "cleared", make_block_def(4u32), factory_props)
+    assert bf.set_block_state_props("marrow", "cleared", [])
+    assert !bf.set_block_state_props("marrow", "no_such_block", factory_props)
+    bf.add_state_prop("marrow", "active", "false,true", rkt_prop(PROP_BOOL, 1u8, 2u16, 0u16))
+    bf.add_state_prop("marrow", "direction", "north,south,east,west,up,down", rkt_prop(PROP_DIR, 3u8, 6u16, 0u16))
+    bf.add_state_prop("marrow", "energy_type", "off,nearly_off,nearly_on,on", rkt_prop(PROP_ENUM, 2u8, 4u16, 0u16))
+    bf.add_state_prop("marrow", "tier", "basic,advanced,elite,ultimate", rkt_prop(PROP_ENUM, 2u8, 4u16, 0u16))
+    let raw_f: Vec<u8> = bf.finish()
+
+    // Reverse order: register state props first, add blocks in reverse, overwrite via set_block_state_props.
+    let br: ContentPackBuilder = ContentPackBuilder.new()
+    br.add_state_prop("marrow", "tier", "basic,advanced,elite,ultimate", rkt_prop(PROP_ENUM, 2u8, 4u16, 0u16))
+    br.add_state_prop("marrow", "energy_type", "off,nearly_off,nearly_on,on", rkt_prop(PROP_ENUM, 2u8, 4u16, 0u16))
+    br.add_state_prop("marrow", "direction", "north,south,east,west,up,down", rkt_prop(PROP_DIR, 3u8, 6u16, 0u16))
+    br.add_state_prop("marrow", "active", "false,true", rkt_prop(PROP_BOOL, 1u8, 2u16, 0u16))
+    br.add_block("marrow", "cleared", make_block_def(4u32))
+    br.add_block_with_shape("laserio", "node", make_block_def(3u32), node_box)
+    assert br.set_block_shape_msh2("laserio", "node", MSH2_STATE_DEFAULT, [QuarterBox.from_block_shape(node_box)])
+    br.add_block_with_state_props("mek", "factory", make_block_def(2u32), [h_dir])
+    assert br.set_block_state_props("mek", "factory", factory_props)
+    br.add_block_with_state_props("rs", "grid", make_block_def(1u32), [h_active, h_dir, h_energy])
+    let raw_r: Vec<u8> = br.finish()
+
+    assert std.bytes.eq(raw_f, raw_r)
+    assert verify_header(raw_f).is_ok()
+    assert verify_digest(raw_f).is_ok()
+    let want_flags: u32 = CONTENT_FLAG_BLAKE3
+        | CONTENT_FLAG_BLOCK_SHAPES
+        | CONTENT_FLAG_BLOCK_SHAPES_V2
+        | CONTENT_FLAG_BLOCK_STATE_PROPS
+    assert wire.get_u32_le(raw_f, 8u64) == want_flags
+
+    // Check MBSP counts and spans.
+    assert block_state_prop_count(raw_f) == 2u32
+    let .Some(grid_idx) = find_index(raw_f, TBL_BLOCK, id_hash("rs", "grid")) else { assert false; return }
+    let .Some(fac_idx) = find_index(raw_f, TBL_BLOCK, id_hash("mek", "factory")) else { assert false; return }
+    let .Some(node_idx) = find_index(raw_f, TBL_BLOCK, id_hash("laserio", "node")) else { assert false; return }
+    let .Some(clr_idx) = find_index(raw_f, TBL_BLOCK, id_hash("marrow", "cleared")) else { assert false; return }
+
+    let .Some(g_span) = read_block_state_props(raw_f, grid_idx) else { assert false; return }
+    assert g_span.prop_count == 3u8
+    let .Some(f_span) = read_block_state_props(raw_f, fac_idx) else { assert false; return }
+    assert f_span.prop_count == 2u8
+    assert read_block_state_props(raw_f, node_idx).is_none()
+    assert read_block_state_props(raw_f, clr_idx).is_none()
+    assert read_block_state_props(raw_f, 99u32).is_none()
+    assert find_block_state_props(raw_f, id_hash("rs", "grid")) == .Some(g_span)
+
+    // Verify grid properties preserve first-seen deduplicated order: active, direction, energy_type.
+    let .Some(p0) = block_state_prop_at(raw_f, grid_idx, 0u8) else { assert false; return }
+    let .Some(p1) = block_state_prop_at(raw_f, grid_idx, 1u8) else { assert false; return }
+    let .Some(p2) = block_state_prop_at(raw_f, grid_idx, 2u8) else { assert false; return }
+    assert p0.id_hash == h_active && p0.kind == PROP_BOOL
+    assert p1.id_hash == h_dir && p1.kind == PROP_DIR && p1.value_count == 6u16
+    assert p2.id_hash == h_energy && p2.kind == PROP_ENUM && p2.value_count == 4u16
+    assert std.bytes.eq(read_str(raw_f, p2.values_off, p2.values_len), "off,nearly_off,nearly_on,on")
+    assert block_state_prop_at(raw_f, grid_idx, 3u8).is_none()
+    assert block_state_prop_id_at(raw_f, g_span, 3u8).is_none()
+
+    let .Some(id0) = block_state_prop_id_at(raw_f, g_span, 0u8) else { assert false; return }
+    assert state_prop_at(raw_f, id0) == .Some(p0)
+
+    // Verify factory properties: active, tier.
+    let .Some(fp0) = block_state_prop_at(raw_f, fac_idx, 0u8) else { assert false; return }
+    let .Some(fp1) = block_state_prop_at(raw_f, fac_idx, 1u8) else { assert false; return }
+    assert fp0.id_hash == h_active
+    assert fp1.id_hash == h_tier
+
+    // Plain MCNT with no linked props omits MBSP completely.
+    let plain: Vec<u8> = ContentPackBuilder.new().finish()
+    assert (wire.get_u32_le(plain, 8u64) & CONTENT_FLAG_BLOCK_STATE_PROPS) == 0u32
+    assert block_state_prop_count(plain) == 0u32
+
+    // Adversarial MBSP validation.
+    let mbsp_dir_off: u64 = CONTENT_HEADER_BYTES + TBL_STATE_PROP * 16u64 + 12u64
+    let mbsp_off: u64 = wire.get_u32_le(raw_f, mbsp_dir_off).to_u64()
+    assert (mbsp_off & 7u64) == 0u64
+
+    let bad_align: Vec<u8> = rkt_copy(raw_f)
+    wire.put_u32_le(mut bad_align.view_of_mut(), mbsp_dir_off, (mbsp_off + 2u64).to_u32())
+    resign_mcnt(mut bad_align)
+    assert verify_header(bad_align) is .Err(.TableOutOfBounds)
+    assert block_state_prop_count(bad_align) == 0u32
+
+    let bad_magic: Vec<u8> = rkt_copy(raw_f)
+    bad_magic[mbsp_off] = bad_magic[mbsp_off] ^ 0xFFu8
+    resign_mcnt(mut bad_magic)
+    assert verify_header(bad_magic) is .Err(.BadMagic)
+
+    let bad_stride: Vec<u8> = rkt_copy(raw_f)
+    wire.put_u32_le(mut bad_stride.view_of_mut(), mbsp_off + 8u64, 12u32)
+    resign_mcnt(mut bad_stride)
+    assert verify_header(bad_stride) is .Err(.BadStride)
+
+    let bad_res: Vec<u8> = rkt_copy(raw_f)
+    bad_res[mbsp_off + 16u64 + 7u64] = 1u8
+    assert verify_digest(bad_res) is .Err(.DigestMismatch)
+    resign_mcnt(mut bad_res)
+    assert verify_digest(bad_res) is .Err(.TableOutOfBounds)
+    assert read_block_state_props(bad_res, grid_idx).is_none()
+
+    let bad_dup_blk: Vec<u8> = rkt_copy(raw_f)
+    let b0_idx: u32 = wire.get_u32_le(raw_f, mbsp_off + 16u64)
+    wire.put_u32_le(mut bad_dup_blk.view_of_mut(), mbsp_off + 24u64, b0_idx)
+    resign_mcnt(mut bad_dup_blk)
+    assert verify_digest(bad_dup_blk) is .Err(.TableOutOfBounds)
+
+    let bad_pool_idx: Vec<u8> = rkt_copy(raw_f)
+    let pool_off: u64 = mbsp_off + 16u64 + 2u64 * 8u64
+    wire.put_u32_le(mut bad_pool_idx.view_of_mut(), pool_off, 4u32)
+    resign_mcnt(mut bad_pool_idx)
+    assert verify_digest(bad_pool_idx) is .Err(.TableOutOfBounds)
+
+    let bad_span_oob: Vec<u8> = rkt_copy(raw_f)
+    bad_span_oob[mbsp_off + 16u64 + 6u64] = 99u8
+    resign_mcnt(mut bad_span_oob)
+    assert verify_digest(bad_span_oob) is .Err(.TableOutOfBounds)
+
+    let bad_zero_start: Vec<u8> = rkt_copy(raw_f)
+    wire.put_u16_le(mut bad_zero_start.view_of_mut(), mbsp_off + 16u64 + 4u64, 1u16)
+    bad_zero_start[mbsp_off + 16u64 + 6u64] = 0u8
+    resign_mcnt(mut bad_zero_start)
+    assert verify_digest(bad_zero_start) is .Err(.TableOutOfBounds)
+
+    // Overlap MBSP with MSH2 rejected.
+    let msh2_off: u32 = wire.get_u32_le(raw_f, CONTENT_HEADER_BYTES + 16u64 + 12u64)
+    let bad_ov: Vec<u8> = rkt_copy(raw_f)
+    wire.put_u32_le(mut bad_ov.view_of_mut(), mbsp_dir_off, msh2_off)
+    resign_mcnt(mut bad_ov)
+    assert verify_header(bad_ov) is .Err(.BadMagic)
+
+    // Zero-allocation budget check covering CanonicalKey, MBSP, and elem_count helpers.
+    let mmdl: Vec<u8> = rkt_make_mmdl(2u32, 2u32)
+    let mloc: Vec<u8> = rkt_make_mloc(3u32, 3u32)
+    let acc: u64 = rkt_zero_alloc_probe(raw_f, mmdl, mloc, id_hash("rs", "grid"))
+    assert acc > 0u64
+}

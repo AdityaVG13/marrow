@@ -1,0 +1,932 @@
+namespace world_mirror
+
+// Compact flat descriptor arena (`PortMirrorArena`) of exposed block-entity
+// inventory, fluid, and energy slots keyed by `(dim, x, y, z, side)`.
+//
+// Designed so `host-core`'s `MarrowProxyBlock.getContainer`
+// (`WorldlyContainerHolder` / `1.7.10` `ISidedInventory`) serves real vanilla
+// hoppers and redstone comparators from a single flat, cache-friendly table.
+
+/// `PortSlotDesc.kind`: item slot (vanilla `Container` / `ISidedInventory`).
+pub const PORT_KIND_ITEM: u8 = 0u8
+
+/// `PortSlotDesc.kind`: fluid tank slot.
+pub const PORT_KIND_FLUID: u8 = 1u8
+
+/// `PortSlotDesc.kind`: energy buffer slot.
+pub const PORT_KIND_ENERGY: u8 = 2u8
+
+/// `PortDesc.kind_mask` bit for `PORT_KIND_ITEM`.
+pub const PORT_MASK_ITEM: u8 = 1u8 << 0u8
+
+/// `PortDesc.kind_mask` bit for `PORT_KIND_FLUID`.
+pub const PORT_MASK_FLUID: u8 = 1u8 << 1u8
+
+/// `PortDesc.kind_mask` bit for `PORT_KIND_ENERGY`.
+pub const PORT_MASK_ENERGY: u8 = 1u8 << 2u8
+
+/// `PortSlotDesc.access`: neither insertion nor extraction permitted.
+pub const PORT_DIR_NONE: u8 = 0u8
+
+/// `PortSlotDesc.access`: external hoppers/pipes may insert into this slot.
+pub const PORT_DIR_INSERT: u8 = 1u8 << 0u8
+
+/// `PortSlotDesc.access`: external hoppers/pipes may extract from this slot.
+pub const PORT_DIR_EXTRACT: u8 = 1u8 << 1u8
+
+/// `PortSlotDesc.access`: both insertion and extraction permitted.
+pub const PORT_DIR_BOTH: u8 = PORT_DIR_INSERT | PORT_DIR_EXTRACT
+
+/// `PortSlotDesc.flags`: slot only accepts its currently set filter `resource_hash` / `meta_id`.
+pub const PORT_SLOT_FILTERED: u32 = 1u32 << 0u32
+
+/// `PortSlotDesc.flags`: slot is locked against external modification.
+pub const PORT_SLOT_LOCKED: u32 = 1u32 << 1u32
+
+/// `PortDesc.flags`: port changed since the host last synchronized comparator/container state.
+pub const PORT_FLAG_DIRTY: u8 = 1u8 << 0u8
+
+/// Default initial port capacity for `PortMirrorArena.new()` (`128`).
+pub const DEFAULT_PORT_CAP: u64 = 128u64
+
+/// Default initial flat slot-descriptor capacity for `PortMirrorArena.new()` (`512`).
+pub const DEFAULT_PORT_SLOT_CAP: u64 = 512u64
+
+/// Maximum number of distinct `(dim, x, y, z, side)` ports (`65,536`).
+pub const MAX_PORTS: u64 = 65536u64
+
+/// Maximum number of exposed slots allowed on a single port (`1,024`).
+pub const MAX_SLOTS_PER_PORT: u64 = 1024u64
+
+/// Maximum total slot descriptors across the entire arena (`2,097,152`).
+pub const MAX_TOTAL_PORT_SLOTS: u64 = 2097152u64
+
+/// Serialized little-endian byte size of one `PortSlotDesc` record (`40` bytes).
+///
+/// Layout: `slot_index: u16 @ 0`, `kind: u8 @ 2`, `access: u8 @ 3`,
+/// `flags: u32 @ 4`, `resource_hash: u64 @ 8`, `amount: i64 @ 16`,
+/// `capacity: i64 @ 24`, `meta_id: u32 @ 32`, `generation: u32 @ 36`.
+pub const PORT_SLOT_LE_BYTES: u64 = 40u64
+
+/// Descriptor for one exposed item, fluid, or energy slot inside a mirrored port.
+@derive(Copy, Eq)
+pub struct PortSlotDesc {
+    /// Vanilla container slot index exposed through `WorldlyContainer` / `ISidedInventory`.
+    pub slot_index: u16
+    /// Resource kind (`PORT_KIND_ITEM`, `PORT_KIND_FLUID`, or `PORT_KIND_ENERGY`).
+    pub kind: u8
+    /// Transfer access bitmask (`PORT_DIR_NONE`, `PORT_DIR_INSERT`, `PORT_DIR_EXTRACT`, `PORT_DIR_BOTH`).
+    pub access: u8
+    /// Slot flag bitmask (`PORT_SLOT_FILTERED`, `PORT_SLOT_LOCKED`).
+    pub flags: u32
+    /// Canonical resource hash (item, fluid, or energy type; `0` when empty).
+    pub resource_hash: u64
+    /// Current stored quantity (clamped to `>= 0`).
+    pub amount: i64
+    /// Maximum capacity of this slot (clamped to `>= 0`).
+    pub capacity: i64
+    /// Interned component metadata ID (`0` when plain).
+    pub meta_id: u32
+    /// Monotonic non-zero slot revision counter.
+    pub generation: u32
+}
+
+/// Returns a zero-initialized empty `PortSlotDesc`.
+@budget(max_heap_allocs: 0)
+pub fn port_slot_empty() -> PortSlotDesc {
+    PortSlotDesc {
+        slot_index: 0u16,
+        kind: PORT_KIND_ITEM,
+        access: PORT_DIR_NONE,
+        flags: 0u32,
+        resource_hash: 0u64,
+        amount: 0i64,
+        capacity: 0i64,
+        meta_id: 0u32,
+        generation: 0u32,
+    }
+}
+
+/// Constructs an item-kind `PortSlotDesc` for hopper and comparator exposure.
+@budget(max_heap_allocs: 0)
+pub fn port_slot_item(
+    slot_index: u16,
+    access: u8,
+    item_hash: u64,
+    amount: i64,
+    capacity: i64,
+    meta_id: u32,
+) -> PortSlotDesc {
+    PortSlotDesc {
+        slot_index: slot_index,
+        kind: PORT_KIND_ITEM,
+        access: access,
+        flags: 0u32,
+        resource_hash: if amount <= 0i64 { 0u64 } else { item_hash },
+        amount: if amount < 0i64 { 0i64 } else { amount },
+        capacity: if capacity < 0i64 { 0i64 } else { capacity },
+        meta_id: if amount <= 0i64 { 0u32 } else { meta_id },
+        generation: 0u32,
+    }
+}
+
+/// Encodes one `PortSlotDesc` at `off` in `dst` as 40 little-endian bytes using `wire` helpers.
+/// Returns `false` without writing when `dst` cannot cover `off..off + 40`.
+@budget(max_heap_allocs: 0)
+pub fn encode_port_slot_le(mut dst: [u8], off: u64, s: PortSlotDesc) -> bool {
+    if dst.len() < PORT_SLOT_LE_BYTES || off > dst.len() - PORT_SLOT_LE_BYTES {
+        return false
+    }
+    wire.put_u16_le(mut dst, off + 0u64, s.slot_index)
+    dst[off + 2u64] = s.kind
+    dst[off + 3u64] = s.access
+    wire.put_u32_le(mut dst, off + 4u64, s.flags)
+    wire.put_u64_le(mut dst, off + 8u64, s.resource_hash)
+    wire.put_i64_le(mut dst, off + 16u64, s.amount)
+    wire.put_i64_le(mut dst, off + 24u64, s.capacity)
+    wire.put_u32_le(mut dst, off + 32u64, s.meta_id)
+    wire.put_u32_le(mut dst, off + 36u64, s.generation)
+    true
+}
+
+/// Decodes one 40-byte little-endian `PortSlotDesc` at `off` in `raw` using `wire` helpers.
+/// Returns `port_slot_empty()` when `raw` cannot cover `off..off + 40`.
+@budget(max_heap_allocs: 0)
+pub fn decode_port_slot_le(raw: [u8], off: u64) -> PortSlotDesc {
+    if raw.len() < PORT_SLOT_LE_BYTES || off > raw.len() - PORT_SLOT_LE_BYTES {
+        return port_slot_empty()
+    }
+    let raw_amt: i64 = wire.get_i64_le(raw, off + 16u64)
+    let raw_cap: i64 = wire.get_i64_le(raw, off + 24u64)
+    PortSlotDesc {
+        slot_index: wire.get_u16_le(raw, off + 0u64),
+        kind: raw[off + 2u64],
+        access: raw[off + 3u64],
+        flags: wire.get_u32_le(raw, off + 4u64),
+        resource_hash: wire.get_u64_le(raw, off + 8u64),
+        amount: if raw_amt < 0i64 { 0i64 } else { raw_amt },
+        capacity: if raw_cap < 0i64 { 0i64 } else { raw_cap },
+        meta_id: wire.get_u32_le(raw, off + 32u64),
+        generation: wire.get_u32_le(raw, off + 36u64),
+    }
+}
+
+/// Compact header descriptor for one exposed `(dim, x, y, z, side)` block-entity port.
+@derive(Copy, Eq)
+pub struct PortDesc {
+    /// Dimension identifier.
+    pub dim: i32
+    /// Block X coordinate.
+    pub x: i32
+    /// Block Y coordinate.
+    pub y: i32
+    /// Block Z coordinate.
+    pub z: i32
+    /// Exposed face (`FACE_DOWN..FACE_EAST`, or `FACE_NONE` for un-sided ports).
+    pub side: u8
+    /// Bitmask of `PORT_MASK_*` kinds present in this port's slots.
+    pub kind_mask: u8
+    /// Number of active exposed slots stored contiguously at `slot_offset`.
+    pub slot_count: u16
+    /// Start index inside `PortMirrorArena.slots`.
+    pub slot_offset: u32
+    /// Owning block-entity or mod handler identifier.
+    pub owner_id: u32
+    /// Cached vanilla redstone comparator signal (`0..=15`).
+    pub comparator_level: u8
+    /// Port flags (`PORT_FLAG_*`).
+    pub flags: u8
+    /// Monotonic non-zero revision counter.
+    pub generation: u32
+}
+
+priv fn empty_port_desc() -> PortDesc {
+    PortDesc {
+        dim: 0i32,
+        x: 0i32,
+        y: 0i32,
+        z: 0i32,
+        side: 0u8,
+        kind_mask: 0u8,
+        slot_count: 0u16,
+        slot_offset: 0u32,
+        owner_id: 0u32,
+        comparator_level: 0u8,
+        flags: 0u8,
+        generation: 0u32,
+    }
+}
+
+@derive(Copy, Eq)
+priv struct PortIndexSlot {
+    /// Dimension identifier.
+    pub dim: i32
+    /// Block X coordinate.
+    pub x: i32
+    /// Block Y coordinate.
+    pub y: i32
+    /// Block Z coordinate.
+    pub z: i32
+    /// Exposed side face.
+    pub side: u8
+    /// Occupancy flag (`0` empty, `1` occupied).
+    pub occupied: u8
+    /// Dense index inside `PortMirrorArena.ports[0..count]`.
+    pub dense_idx: u32
+}
+
+priv fn empty_port_index_slot() -> PortIndexSlot {
+    PortIndexSlot {
+        dim: 0i32,
+        x: 0i32,
+        y: 0i32,
+        z: 0i32,
+        side: 0u8,
+        occupied: 0u8,
+        dense_idx: 0u32,
+    }
+}
+
+@derive(Copy, Eq)
+priv struct FreeSlotSpan {
+    /// Start offset in `PortMirrorArena.slots`.
+    pub offset: u32
+    /// Length of the free span in slot descriptors.
+    pub len: u16
+}
+
+priv fn empty_free_span() -> FreeSlotSpan {
+    FreeSlotSpan { offset: 0u32, len: 0u16 }
+}
+
+/// Flat descriptor arena of exposed block-entity transfer ports keyed by `(dim, x, y, z, side)`.
+///
+/// Uses dense `ports`, a contiguous `slots` pool with in-place reuse and automatic
+/// compaction, and an open-addressed index table with tombstone-free backward-shift deletion.
+pub struct PortMirrorArena {
+    /// Dense live port headers in indices `0..count`.
+    priv ports: Vec<PortDesc>
+    /// Reserved span length in `slots` parallel to `ports[0..count]` (`>= slot_count`).
+    priv span_caps: Vec<u16>
+    /// Number of active ports.
+    priv count: u64
+    /// Contiguous flat pool of `PortSlotDesc` records (`0..slots_used` allocated).
+    priv slots: Vec<PortSlotDesc>
+    /// Bump watermark of allocated entries in `slots`.
+    priv slots_used: u64
+    /// Sum of freed slot entries awaiting reuse or compaction.
+    priv dead_slots: u64
+    /// Free spans recycled by `remove_port` or port replacement (`0..free_span_len`).
+    priv free_spans: Vec<FreeSlotSpan>
+    /// Active count of entries in `free_spans`.
+    priv free_span_len: u64
+    /// Open-addressed `(dim, x, y, z, side) -> dense_idx` table (power-of-two length).
+    priv index: Vec<PortIndexSlot>
+    /// Bitmask `index.len() - 1`.
+    priv index_mask: u64
+    /// Monotonic global revision counter (never `0` once incremented).
+    priv next_gen: u32
+}
+
+/// Creates an empty `PortMirrorArena` with default initial capacities.
+pub fn PortMirrorArena.new() -> PortMirrorArena {
+    PortMirrorArena.with_capacity(DEFAULT_PORT_CAP, DEFAULT_PORT_SLOT_CAP)
+}
+
+/// Creates an empty `PortMirrorArena` pre-sized for `port_cap` ports and `slot_cap`
+/// flat slot descriptors (clamped to `4..=MAX_PORTS` and `16..=MAX_TOTAL_PORT_SLOTS`).
+pub fn PortMirrorArena.with_capacity(port_cap: u64, slot_cap: u64) -> PortMirrorArena {
+    let pc: u64 = wm_clamp_u64(port_cap, 4u64, MAX_PORTS)
+    let sc: u64 = wm_clamp_u64(slot_cap, 16u64, MAX_TOTAL_PORT_SLOTS)
+    let ic: u64 = wm_next_pow2(pc * 2u64, 8u64, MAX_PORTS * 2u64)
+    PortMirrorArena {
+        ports: Vec.filled<PortDesc>(pc, empty_port_desc()),
+        span_caps: Vec.filled<u16>(pc, 0u16),
+        count: 0u64,
+        slots: Vec.filled<PortSlotDesc>(sc, port_slot_empty()),
+        slots_used: 0u64,
+        dead_slots: 0u64,
+        free_spans: Vec.filled<FreeSlotSpan>(pc, empty_free_span()),
+        free_span_len: 0u64,
+        index: Vec.filled<PortIndexSlot>(ic, empty_port_index_slot()),
+        index_mask: ic - 1u64,
+        next_gen: 0u32,
+    }
+}
+
+/// Returns the number of active ports in `arena`.
+@budget(max_heap_allocs: 0)
+pub fn port_count(arena: PortMirrorArena) -> u64 {
+    arena.count
+}
+
+priv fn port_valid_side(side: u8) -> bool {
+    side < FACE_COUNT || side == FACE_NONE
+}
+
+priv fn port_find_index(arena: PortMirrorArena, dim: i32, x: i32, y: i32, z: i32, side: u8) -> Option<u64> {
+    let cap: u64 = arena.index.len()
+    let mask: u64 = arena.index_mask
+    let idx: u64 = wm_hash5(dim, x, y, z, side) & mask
+    let probes: u64 = 0u64
+    while probes < cap {
+        let e: PortIndexSlot = arena.index[idx]
+        if e.occupied == 0u8 {
+            return .None
+        }
+        if e.dim == dim && e.x == x && e.y == y && e.z == z && e.side == side {
+            return .Some(idx)
+        }
+        idx = (idx + 1u64) & mask
+        probes += 1u64
+    }
+    .None
+}
+
+priv fn port_rehash_index(mut arena: PortMirrorArena, new_cap: u64) {
+    let new_mask: u64 = new_cap - 1u64
+    let next: Vec<PortIndexSlot> = Vec.filled<PortIndexSlot>(new_cap, empty_port_index_slot())
+    let old_cap: u64 = arena.index.len()
+    let i: u64 = 0u64
+    while i < old_cap {
+        let e: PortIndexSlot = arena.index[i]
+        if e.occupied != 0u8 {
+            let idx: u64 = wm_hash5(e.dim, e.x, e.y, e.z, e.side) & new_mask
+            while next[idx].occupied != 0u8 {
+                idx = (idx + 1u64) & new_mask
+            }
+            next[idx] = e
+        }
+        i += 1u64
+    }
+    arena.index = move next
+    arena.index_mask = new_mask
+}
+
+priv fn port_remove_index_at(mut arena: PortMirrorArena, hole: u64) {
+    let cap: u64 = arena.index.len()
+    let mask: u64 = arena.index_mask
+    let cur: u64 = hole
+    let next: u64 = (cur + 1u64) & mask
+    while arena.index[next].occupied != 0u8 {
+        let e: PortIndexSlot = arena.index[next]
+        let home: u64 = wm_hash5(e.dim, e.x, e.y, e.z, e.side) & mask
+        if wm_cyclic_dist(cur, home, cap, mask) < wm_cyclic_dist(next, home, cap, mask) {
+            arena.index[cur] = e
+            cur = next
+        }
+        next = (next + 1u64) & mask
+    }
+    arena.index[cur] = empty_port_index_slot()
+}
+
+priv fn port_push_free_span(mut arena: PortMirrorArena, offset: u32, len: u16) {
+    if len == 0u16 {
+        return
+    }
+    arena.dead_slots += len.to_u64()
+    if arena.free_span_len < arena.free_spans.len() {
+        arena.free_spans[arena.free_span_len] = FreeSlotSpan { offset: offset, len: len }
+        arena.free_span_len += 1u64
+    }
+    // If `free_spans` is already full, `dead_slots` still tracks the span so compaction reclaims it.
+}
+
+priv fn port_compact_slots(mut arena: PortMirrorArena) {
+    let live: u64 = 0u64
+    let i: u64 = 0u64
+    while i < arena.count {
+        live += arena.ports[i].slot_count.to_u64()
+        i += 1u64
+    }
+    let next_cap: u64 = if live > arena.slots.len() {
+        wm_clamp_u64(live, 16u64, MAX_TOTAL_PORT_SLOTS)
+    } else {
+        arena.slots.len()
+    }
+    let next: Vec<PortSlotDesc> = Vec.filled<PortSlotDesc>(next_cap, port_slot_empty())
+    let cursor: u64 = 0u64
+    let pi: u64 = 0u64
+    while pi < arena.count {
+        let d: PortDesc = arena.ports[pi]
+        let cnt: u64 = d.slot_count.to_u64()
+        let src_off: u64 = d.slot_offset.to_u64()
+        let k: u64 = 0u64
+        while k < cnt {
+            next[cursor + k] = arena.slots[src_off + k]
+            k += 1u64
+        }
+        arena.ports[pi].slot_offset = cursor.to_u32()
+        arena.span_caps[pi] = d.slot_count
+        cursor += cnt
+        pi += 1u64
+    }
+    arena.slots = move next
+    arena.slots_used = cursor
+    arena.dead_slots = 0u64
+    arena.free_span_len = 0u64
+}
+
+priv fn port_alloc_span(mut arena: PortMirrorArena, need: u16) -> Option<(u32, u16)> {
+    if need == 0u16 {
+        return .Some((0u32, 0u16))
+    }
+    let need_u: u64 = need.to_u64()
+    // First-fit reuse from recycled spans.
+    let fi: u64 = 0u64
+    while fi < arena.free_span_len {
+        let sp: FreeSlotSpan = arena.free_spans[fi]
+        if sp.len >= need {
+            let off: u32 = sp.offset
+            let rem: u16 = sp.len - need
+            arena.dead_slots -= need_u
+            if rem > 0u16 {
+                arena.free_spans[fi] = FreeSlotSpan { offset: off + need.to_u32(), len: rem }
+            } else {
+                arena.free_span_len -= 1u64
+                arena.free_spans[fi] = arena.free_spans[arena.free_span_len]
+            }
+            return .Some((off, need))
+        }
+        fi += 1u64
+    }
+    if arena.dead_slots * 2u64 > arena.slots_used && arena.slots_used > 256u64 {
+        port_compact_slots(mut arena)
+    }
+    if arena.slots_used + need_u > MAX_TOTAL_PORT_SLOTS {
+        if arena.dead_slots > 0u64 {
+            port_compact_slots(mut arena)
+        }
+        if arena.slots_used + need_u > MAX_TOTAL_PORT_SLOTS {
+            return .None
+        }
+    }
+    if arena.slots_used + need_u > arena.slots.len() {
+        let want: u64 = arena.slots_used + need_u
+        let doubled: u64 = arena.slots.len() * 2u64
+        let new_cap: u64 = wm_clamp_u64(if doubled > want { doubled } else { want }, 16u64, MAX_TOTAL_PORT_SLOTS)
+        let add: u64 = new_cap - arena.slots.len()
+        arena.slots.reserve(add)
+        let k: u64 = 0u64
+        while k < add {
+            arena.slots.push(port_slot_empty())
+            k += 1u64
+        }
+    }
+    let off: u32 = arena.slots_used.to_u32()
+    arena.slots_used += need_u
+    .Some((off, need))
+}
+
+priv fn port_recompute_summary(mut arena: PortMirrorArena, du: u64) {
+    let d: PortDesc = arena.ports[du]
+    let n: u64 = d.slot_count.to_u64()
+    if n == 0u64 {
+        arena.ports[du].kind_mask = 0u8
+        arena.ports[du].comparator_level = 0u8
+        return
+    }
+    let kmask: u8 = 0u8
+    let non_empty: u32 = 0u32
+    let sum_ratio: f64 = 0.0f64
+    let base: u64 = d.slot_offset.to_u64()
+    let i: u64 = 0u64
+    while i < n {
+        let s: PortSlotDesc = arena.slots[base + i]
+        if s.kind == PORT_KIND_ITEM {
+            kmask = kmask | PORT_MASK_ITEM
+        } else if s.kind == PORT_KIND_FLUID {
+            kmask = kmask | PORT_MASK_FLUID
+        } else if s.kind == PORT_KIND_ENERGY {
+            kmask = kmask | PORT_MASK_ENERGY
+        }
+        if s.resource_hash != 0u64 && s.amount > 0i64 && s.capacity > 0i64 {
+            let ratio: f64 = if s.amount >= s.capacity { 1.0f64 } else { s.amount.to_f64() / s.capacity.to_f64() }
+            sum_ratio += ratio
+            non_empty += 1u32
+        }
+        i += 1u64
+    }
+    let avg: f64 = sum_ratio / n.to_f64()
+    let scaled: u32 = std.f64.floor(avg * 14.0f64).to_u32()
+    let bonus: u32 = if non_empty > 0u32 { 1u32 } else { 0u32 }
+    let lvl: u32 = scaled + bonus
+    arena.ports[du].kind_mask = kmask
+    arena.ports[du].comparator_level = if lvl > REDSTONE_MAX.to_u32() { REDSTONE_MAX } else { lvl.to_u8() }
+}
+
+priv fn port_ensure_port_cap(mut arena: PortMirrorArena) {
+    if arena.count < arena.ports.len() {
+        return
+    }
+    let doubled: u64 = arena.ports.len() * 2u64
+    let new_cap: u64 = wm_clamp_u64(doubled, 4u64, MAX_PORTS)
+    let add: u64 = new_cap - arena.ports.len()
+    arena.ports.reserve(add)
+    arena.span_caps.reserve(add)
+    arena.free_spans.reserve(add)
+    let k: u64 = 0u64
+    while k < add {
+        arena.ports.push(empty_port_desc())
+        arena.span_caps.push(0u16)
+        arena.free_spans.push(empty_free_span())
+        k += 1u64
+    }
+}
+
+/// Inserts or replaces the port descriptor at `(dim, x, y, z, side)` with `slots`.
+///
+/// Reuses the existing contiguous slot span in place whenever `slots.len()` fits
+/// within the port's reserved span capacity. Recomputes `kind_mask` and vanilla
+/// `comparator_level` (`0..=15`) automatically.
+/// Rejects invalid `side` (outside `0..6` and `!= FACE_NONE`), `slots.len() > MAX_SLOTS_PER_PORT`,
+/// or arena capacity exhaustion.
+pub fn set_port(
+    mut arena: PortMirrorArena,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    side: u8,
+    owner_id: u32,
+    slots: [PortSlotDesc],
+) -> bool {
+    if !port_valid_side(side) || slots.len() > MAX_SLOTS_PER_PORT {
+        return false
+    }
+    let need: u16 = slots.len().to_u16()
+    arena.next_gen = wm_next_gen(arena.next_gen)
+    let gen: u32 = arena.next_gen
+
+    if port_find_index(arena, dim, x, y, z, side) is .Some(ii) {
+        let du: u64 = arena.index[ii].dense_idx.to_u64()
+        let old_off: u32 = arena.ports[du].slot_offset
+        let old_cap: u16 = arena.span_caps[du]
+        let dst_off: u32 = old_off
+        let dst_cap: u16 = old_cap
+        if need > old_cap {
+            let .Some(span) = port_alloc_span(mut arena, need) else {
+                return false
+            }
+            // Note: `port_alloc_span` may have compacted `slots`, so re-read `old_off`/`old_cap`.
+            let fresh_off: u32 = arena.ports[du].slot_offset
+            let fresh_cap: u16 = arena.span_caps[du]
+            port_push_free_span(mut arena, fresh_off, fresh_cap)
+            dst_off = span.0
+            dst_cap = span.1
+        }
+        let k: u64 = 0u64
+        while k < slots.len() {
+            let s: PortSlotDesc = slots[k]
+            s.amount = if s.amount < 0i64 { 0i64 } else { s.amount }
+            s.capacity = if s.capacity < 0i64 { 0i64 } else { s.capacity }
+            s.generation = gen
+            arena.slots[dst_off.to_u64() + k] = s
+            k += 1u64
+        }
+        arena.ports[du].owner_id = owner_id
+        arena.ports[du].slot_offset = dst_off
+        arena.ports[du].slot_count = need
+        arena.ports[du].flags = PORT_FLAG_DIRTY
+        arena.ports[du].generation = gen
+        arena.span_caps[du] = dst_cap
+        port_recompute_summary(mut arena, du)
+        return true
+    }
+
+    if arena.count >= MAX_PORTS {
+        return false
+    }
+    let .Some(span) = port_alloc_span(mut arena, need) else {
+        return false
+    }
+    port_ensure_port_cap(mut arena)
+    if (arena.count + 1u64) * 2u64 > arena.index.len() {
+        let new_ic: u64 = wm_next_pow2(arena.index.len() * 2u64, 8u64, MAX_PORTS * 2u64)
+        port_rehash_index(mut arena, new_ic)
+    }
+
+    let du: u64 = arena.count
+    arena.count += 1u64
+    let dst_off: u32 = span.0
+    let k: u64 = 0u64
+    while k < slots.len() {
+        let s: PortSlotDesc = slots[k]
+        s.amount = if s.amount < 0i64 { 0i64 } else { s.amount }
+        s.capacity = if s.capacity < 0i64 { 0i64 } else { s.capacity }
+        s.generation = gen
+        arena.slots[dst_off.to_u64() + k] = s
+        k += 1u64
+    }
+    arena.ports[du] = PortDesc {
+        dim: dim,
+        x: x,
+        y: y,
+        z: z,
+        side: side,
+        kind_mask: 0u8,
+        slot_count: need,
+        slot_offset: dst_off,
+        owner_id: owner_id,
+        comparator_level: 0u8,
+        flags: PORT_FLAG_DIRTY,
+        generation: gen,
+    }
+    arena.span_caps[du] = span.1
+    port_recompute_summary(mut arena, du)
+
+    let mask: u64 = arena.index_mask
+    let idx: u64 = wm_hash5(dim, x, y, z, side) & mask
+    while arena.index[idx].occupied != 0u8 {
+        idx = (idx + 1u64) & mask
+    }
+    arena.index[idx] = PortIndexSlot {
+        dim: dim,
+        x: x,
+        y: y,
+        z: z,
+        side: side,
+        occupied: 1u8,
+        dense_idx: du.to_u32(),
+    }
+    true
+}
+
+priv fn port_remove_dense(mut arena: PortMirrorArena, du: u64) {
+    let victim: PortDesc = arena.ports[du]
+    let victim_cap: u16 = arena.span_caps[du]
+    port_push_free_span(mut arena, victim.slot_offset, victim_cap)
+    if port_find_index(arena, victim.dim, victim.x, victim.y, victim.z, victim.side) is .Some(ii) {
+        port_remove_index_at(mut arena, ii)
+    }
+    arena.count -= 1u64
+    let last_u: u64 = arena.count
+    if du != last_u {
+        let moved: PortDesc = arena.ports[last_u]
+        arena.ports[du] = moved
+        arena.span_caps[du] = arena.span_caps[last_u]
+        if port_find_index(arena, moved.dim, moved.x, moved.y, moved.z, moved.side) is .Some(mii) {
+            arena.index[mii].dense_idx = du.to_u32()
+        }
+    }
+    arena.ports[last_u] = empty_port_desc()
+    arena.span_caps[last_u] = 0u16
+}
+
+/// Removes the port at `(dim, x, y, z, side)`. Returns `true` if a port existed.
+@budget(max_heap_allocs: 0)
+pub fn remove_port(mut arena: PortMirrorArena, dim: i32, x: i32, y: i32, z: i32, side: u8) -> bool {
+    let .Some(ii) = port_find_index(arena, dim, x, y, z, side) else {
+        return false
+    }
+    port_remove_dense(mut arena, arena.index[ii].dense_idx.to_u64())
+    true
+}
+
+/// Removes all ports (all 6 faces plus `FACE_NONE`) at block `(dim, x, y, z)` and returns the count removed.
+@budget(max_heap_allocs: 0)
+pub fn remove_ports_at_block(mut arena: PortMirrorArena, dim: i32, x: i32, y: i32, z: i32) -> u32 {
+    let removed: u32 = 0u32
+    let f: u8 = 0u8
+    while f < FACE_COUNT {
+        if remove_port(mut arena, dim, x, y, z, f) {
+            removed += 1u32
+        }
+        f += 1u8
+    }
+    if remove_port(mut arena, dim, x, y, z, FACE_NONE) {
+        removed += 1u32
+    }
+    removed
+}
+
+/// Removes all ports belonging to dimension `dim` and returns the count removed.
+@budget(max_heap_allocs: 0)
+pub fn clear_ports_dim(mut arena: PortMirrorArena, dim: i32) -> u32 {
+    let removed: u32 = 0u32
+    let i: u64 = 0u64
+    while i < arena.count {
+        if arena.ports[i].dim == dim {
+            port_remove_dense(mut arena, i)
+            removed += 1u32
+        } else {
+            i += 1u64
+        }
+    }
+    removed
+}
+
+/// Clears all ports across every dimension while preserving allocated storage.
+@budget(max_heap_allocs: 0)
+pub fn clear_ports_all(mut arena: PortMirrorArena) {
+    let i: u64 = 0u64
+    while i < arena.index.len() {
+        arena.index[i] = empty_port_index_slot()
+        i += 1u64
+    }
+    arena.count = 0u64
+    arena.slots_used = 0u64
+    arena.dead_slots = 0u64
+    arena.free_span_len = 0u64
+}
+
+/// Returns the `PortDesc` header for `(dim, x, y, z, side)`, or `.None` if absent.
+@budget(max_heap_allocs: 0)
+pub fn get_port(arena: PortMirrorArena, dim: i32, x: i32, y: i32, z: i32, side: u8) -> Option<PortDesc> {
+    let .Some(ii) = port_find_index(arena, dim, x, y, z, side) else {
+        return .None
+    }
+    .Some(arena.ports[arena.index[ii].dense_idx.to_u64()])
+}
+
+/// Returns the exposed slot count for `(dim, x, y, z, side)`, or `0` if absent.
+@budget(max_heap_allocs: 0)
+pub fn port_slot_count(arena: PortMirrorArena, dim: i32, x: i32, y: i32, z: i32, side: u8) -> u32 {
+    if get_port(arena, dim, x, y, z, side) is .Some(d) {
+        d.slot_count.to_u32()
+    } else {
+        0u32
+    }
+}
+
+/// Returns the `local_idx`-th `PortSlotDesc` of the port at `(dim, x, y, z, side)`, or `.None`.
+@budget(max_heap_allocs: 0)
+pub fn get_port_slot(
+    arena: PortMirrorArena,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    side: u8,
+    local_idx: u16,
+) -> Option<PortSlotDesc> {
+    let .Some(d) = get_port(arena, dim, x, y, z, side) else {
+        return .None
+    }
+    if local_idx >= d.slot_count {
+        return .None
+    }
+    .Some(arena.slots[d.slot_offset.to_u64() + local_idx.to_u64()])
+}
+
+/// Updates the `local_idx`-th `PortSlotDesc` of an existing port in place and recomputes
+/// `kind_mask`, `comparator_level`, and `generation`. Returns `false` if absent or out of range.
+@budget(max_heap_allocs: 0)
+pub fn set_port_slot(
+    mut arena: PortMirrorArena,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    side: u8,
+    local_idx: u16,
+    desc: PortSlotDesc,
+) -> bool {
+    let .Some(ii) = port_find_index(arena, dim, x, y, z, side) else {
+        return false
+    }
+    let du: u64 = arena.index[ii].dense_idx.to_u64()
+    if local_idx >= arena.ports[du].slot_count {
+        return false
+    }
+    arena.next_gen = wm_next_gen(arena.next_gen)
+    let gen: u32 = arena.next_gen
+    let clean: PortSlotDesc = desc
+    clean.amount = if clean.amount < 0i64 { 0i64 } else { clean.amount }
+    clean.capacity = if clean.capacity < 0i64 { 0i64 } else { clean.capacity }
+    clean.generation = gen
+    let off: u64 = arena.ports[du].slot_offset.to_u64() + local_idx.to_u64()
+    arena.slots[off] = clean
+    arena.ports[du].generation = gen
+    arena.ports[du].flags = arena.ports[du].flags | PORT_FLAG_DIRTY
+    port_recompute_summary(mut arena, du)
+    true
+}
+
+/// Copies up to `out.len()` slot descriptors for `(dim, x, y, z, side)` into `out`
+/// and returns the count written (`0` if the port is absent).
+@budget(max_heap_allocs: 0)
+pub fn copy_port_slots(
+    arena: PortMirrorArena,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    side: u8,
+    mut out: [PortSlotDesc],
+) -> u32 {
+    let .Some(d) = get_port(arena, dim, x, y, z, side) else {
+        return 0u32
+    }
+    let n: u64 = d.slot_count.to_u64()
+    let take: u64 = if n < out.len() { n } else { out.len() }
+    let base: u64 = d.slot_offset.to_u64()
+    let i: u64 = 0u64
+    while i < take {
+        out[i] = arena.slots[base + i]
+        i += 1u64
+    }
+    take.to_u32()
+}
+
+/// Returns `true` when an external hopper or pipe may insert `(kind, resource_hash, meta_id)`
+/// into slot `local_idx` of `(dim, x, y, z, side)`.
+@budget(max_heap_allocs: 0)
+pub fn port_can_insert(
+    arena: PortMirrorArena,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    side: u8,
+    local_idx: u16,
+    kind: u8,
+    resource_hash: u64,
+    meta_id: u32,
+) -> bool {
+    if resource_hash == 0u64 {
+        return false
+    }
+    let .Some(s) = get_port_slot(arena, dim, x, y, z, side, local_idx) else {
+        return false
+    }
+    if s.kind != kind || (s.access & PORT_DIR_INSERT) == 0u8 || (s.flags & PORT_SLOT_LOCKED) != 0u32 {
+        return false
+    }
+    if s.capacity <= 0i64 || s.amount >= s.capacity {
+        return false
+    }
+    if s.amount == 0i64 {
+        if (s.flags & PORT_SLOT_FILTERED) != 0u32 && s.resource_hash != 0u64 {
+            return s.resource_hash == resource_hash && s.meta_id == meta_id
+        }
+        return true
+    }
+    s.resource_hash == resource_hash && s.meta_id == meta_id
+}
+
+/// Returns `true` when an external hopper or pipe may extract from slot `local_idx`
+/// of `(dim, x, y, z, side)`.
+@budget(max_heap_allocs: 0)
+pub fn port_can_extract(
+    arena: PortMirrorArena,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    side: u8,
+    local_idx: u16,
+) -> bool {
+    let .Some(s) = get_port_slot(arena, dim, x, y, z, side, local_idx) else {
+        return false
+    }
+    if (s.access & PORT_DIR_EXTRACT) == 0u8 || (s.flags & PORT_SLOT_LOCKED) != 0u32 {
+        return false
+    }
+    s.resource_hash != 0u64 && s.amount > 0i64
+}
+
+/// Returns the cached vanilla comparator redstone level (`0..=15`) for `(dim, x, y, z, side)`,
+/// or `0` if the port is absent.
+@budget(max_heap_allocs: 0)
+pub fn port_comparator_level(arena: PortMirrorArena, dim: i32, x: i32, y: i32, z: i32, side: u8) -> u8 {
+    if get_port(arena, dim, x, y, z, side) is .Some(d) {
+        d.comparator_level
+    } else {
+        0u8
+    }
+}
+
+/// Internal invariant checker used by unit and fuzz tests.
+priv fn port_check_invariants(arena: PortMirrorArena) -> bool {
+    let cap: u64 = arena.index.len()
+    if cap == 0u64 || (cap & (cap - 1u64)) != 0u64 || arena.index_mask != cap - 1u64 {
+        return false
+    }
+    let seen: u64 = 0u64
+    let i: u64 = 0u64
+    while i < cap {
+        let e: PortIndexSlot = arena.index[i]
+        if e.occupied != 0u8 {
+            if e.dense_idx.to_u64() >= arena.count {
+                return false
+            }
+            let d: PortDesc = arena.ports[e.dense_idx.to_u64()]
+            if d.dim != e.dim || d.x != e.x || d.y != e.y || d.z != e.z || d.side != e.side {
+                return false
+            }
+            if d.slot_offset.to_u64() + arena.span_caps[e.dense_idx.to_u64()].to_u64() > arena.slots_used {
+                return false
+            }
+            let .Some(found) = port_find_index(arena, e.dim, e.x, e.y, e.z, e.side) else {
+                return false
+            }
+            if found != i {
+                return false
+            }
+            seen += 1u64
+        }
+        i += 1u64
+    }
+    seen == arena.count
+}

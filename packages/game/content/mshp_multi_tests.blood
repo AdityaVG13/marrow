@@ -1,0 +1,810 @@
+namespace content
+
+// Unit, round-trip, channel, 6-facing rotation, ContentPackBuilder integration,
+// adversarial corruption, 256-case seeded fuzz (`0x6D6172726F77u64`), and
+// `@budget(max_heap_allocs: 0)` tests for `packages/game/content/mshp_multi.blood`
+// and its `MCNT` integration in `codec.blood`.
+//
+// All private items use the `mm2_t_` / `MM2_T_` prefix (and `Mm2T` for private types).
+
+priv const MM2_T_SEED: u64 = 0x6D6172726F77u64
+
+priv fn mm2_t_copy(src: [u8]) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(src.len())
+    out.push_bytes(src)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn mm2_t_resign(mut buf: Vec<u8>) {
+    let n: u64 = buf.len()
+    assert n >= MSH2_CRC_BYTES
+    let crc_off: u64 = n - MSH2_CRC_BYTES
+    let crc: u32 = std.hash.crc32(buf.view_of()[0u64..crc_off])
+    wire.put_u32_le(mut buf.view_of_mut(), crc_off, crc)
+}
+
+// Reference integer quarter-pixel rotation matching `mesh/voxel.blood::aabb_rotate_dir`.
+priv fn mm2_t_rotate_dir(b: QuarterBox, dir: u8) -> QuarterBox {
+    let full: i16 = MSH2_UNITS_PER_BLOCK
+    if dir == FACE_EAST {
+        QuarterBox.new(full - b.max_z, b.min_y, b.min_x, full - b.min_z, b.max_y, b.max_x)
+    } else if dir == FACE_SOUTH {
+        QuarterBox.new(full - b.max_x, b.min_y, full - b.max_z, full - b.min_x, b.max_y, full - b.min_z)
+    } else if dir == FACE_WEST {
+        QuarterBox.new(b.min_z, b.min_y, full - b.max_x, b.max_z, b.max_y, full - b.min_x)
+    } else if dir == FACE_DOWN {
+        QuarterBox.new(b.min_x, b.min_z, full - b.max_y, b.max_x, b.max_z, full - b.min_y)
+    } else if dir == FACE_UP {
+        QuarterBox.new(b.min_x, full - b.max_z, b.min_y, b.max_x, full - b.min_z, b.max_y)
+    } else {
+        b
+    }
+}
+
+priv fn mm2_t_volume(b: QuarterBox) -> i64 {
+    let dx: i64 = (b.max_x.to_i64() - b.min_x.to_i64())
+    let dy: i64 = (b.max_y.to_i64() - b.min_y.to_i64())
+    let dz: i64 = (b.max_z.to_i64() - b.min_z.to_i64())
+    dx * dy * dz
+}
+
+// Exact 15 upstream `LaserConnector` NORTH cuboids in quarter-pixel units (`4 = 1.0px`).
+priv fn mm2_t_connector_north() -> [QuarterBox; 15] {
+    [
+        QuarterBox.new(20i16, 20i16, -8i16, 44i16, 44i16, -6i16),
+        QuarterBox.new(21i16, 21i16, -6i16, 43i16, 43i16, 0i16),
+        QuarterBox.new(20i16, 20i16, 0i16, 44i16, 44i16, 4i16),
+        QuarterBox.new(26i16, 26i16, 4i16, 38i16, 38i16, 5i16),
+        QuarterBox.new(27i16, 22i16, 4i16, 37i16, 26i16, 5i16),
+        QuarterBox.new(38i16, 27i16, 4i16, 42i16, 37i16, 5i16),
+        QuarterBox.new(27i16, 38i16, 4i16, 37i16, 42i16, 5i16),
+        QuarterBox.new(22i16, 27i16, 4i16, 26i16, 37i16, 5i16),
+        QuarterBox.new(28i16, 28i16, 4i16, 36i16, 36i16, 16i16),
+        QuarterBox.new(31i16, 31i16, 20i16, 33i16, 33i16, 30i16),
+        QuarterBox.new(27i16, 27i16, 16i16, 37i16, 37i16, 20i16),
+        QuarterBox.new(26i16, 26i16, 17i16, 38i16, 38i16, 19i16),
+        QuarterBox.new(29i16, 29i16, 20i16, 35i16, 35i16, 21i16),
+        QuarterBox.new(30i16, 30i16, 21i16, 34i16, 34i16, 22i16),
+        QuarterBox.new(30i16, 30i16, 30i16, 34i16, 34i16, 34i16),
+    ]
+}
+
+priv fn mm2_t_connector_rotated(dir: u8) -> [QuarterBox; 15] {
+    let base: [QuarterBox; 15] = mm2_t_connector_north()
+    let out: [QuarterBox; 15] = base
+    let i: u64 = 0u64
+    while i < 15u64 {
+        out[i] = quarter_box_rotate_facing(base[i], FACE_NORTH, dir)
+        i += 1u64
+    }
+    out
+}
+
+priv fn mm2_t_build_connector_table() -> Vec<u8> {
+    let b: Msh2Builder = Msh2Builder.new()
+    let dir: u8 = 0u8
+    while dir < 6u8 {
+        let boxes: [QuarterBox; 15] = mm2_t_connector_rotated(dir)
+        b.add_shape(7u32, dir.to_u16(), boxes)
+        dir += 1u8
+    }
+    b.finish()
+}
+
+priv fn mm2_t_conduit_bundle_boxes(mask: u8) -> Vec<QuarterBox> {
+    let out: Vec<QuarterBox> = Vec.new<QuarterBox>()
+    out.push(QuarterBox.new(20i16, 20i16, 20i16, 32i16, 32i16, 32i16))
+    out.push(QuarterBox.new(32i16, 20i16, 20i16, 44i16, 32i16, 32i16))
+    out.push(QuarterBox.new(20i16, 32i16, 20i16, 32i16, 44i16, 32i16))
+    out.push(QuarterBox.new(32i16, 32i16, 32i16, 44i16, 44i16, 44i16))
+    let dir: u8 = 0u8
+    while dir < 6u8 {
+        if ((mask >> dir) & 1u8) != 0u8 {
+            let arm: QuarterBox = QuarterBox.new(26i16, 26i16, 0i16, 38i16, 38i16, 20i16)
+            out.push(quarter_box_rotate_facing(arm, FACE_NORTH, dir))
+        }
+        dir += 1u8
+    }
+    out
+}
+
+priv fn mm2_t_assert_span_eq(raw: [u8], span: (u64, u32), expected: [QuarterBox]) {
+    assert span.1.to_u64() == expected.len()
+    let i: u64 = 0u64
+    while i < expected.len() {
+        let got: Option<QuarterBox> = msh2_read_box(raw, span.0, i.to_u32())
+        assert got == .Some(expected[i])
+        i += 1u64
+    }
+}
+
+priv fn mm2_t_rand_coord(mut rng: std.rand.Rng) -> i16 {
+    let mode: u64 = rng.below(10u64)
+    if mode == 0u64 {
+        (rng.next() & 0xFFFFu64).to_u16().to_i16()
+    } else {
+        (-32i32 + rng.below(129u64).to_i32()).to_i16()
+    }
+}
+
+priv fn mm2_t_rand_box(mut rng: std.rand.Rng) -> QuarterBox {
+    QuarterBox.new(
+        mm2_t_rand_coord(mut rng),
+        mm2_t_rand_coord(mut rng),
+        mm2_t_rand_coord(mut rng),
+        mm2_t_rand_coord(mut rng),
+        mm2_t_rand_coord(mut rng),
+        mm2_t_rand_coord(mut rng)
+    )
+}
+
+priv fn mm2_t_build_forged_hdr(
+    magic: u32,
+    version: u16,
+    flags: u16,
+    entry_count: u32,
+    box_count: u32
+) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_u32_le(magic)
+    out.push_u16_le(version)
+    out.push_u16_le(flags)
+    out.push_u32_le(entry_count)
+    out.push_u32_le(box_count)
+    let pad: u64 = entry_count.to_u64() * MSH2_INDEX_ENTRY_BYTES
+        + box_count.to_u64() * MSH2_BOX_BYTES
+    let i: u64 = 0u64
+    while i < pad {
+        out.push_byte(0u8)
+        i += 1u64
+    }
+    let crc: u32 = std.hash.crc32(out.view_of())
+    out.push_u32_le(crc)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv struct Mm2TFuzzCase {
+    pub block_idx: u32
+    pub state_key: u16
+    pub channel: u8
+    pub boxes: Vec<QuarterBox>
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mm2_t_zero_alloc_lookup_probe(
+    conn_raw: [u8],
+    def_raw: [u8],
+    empty_raw: [u8],
+    corrupt_raw: [u8],
+    mcnt_raw: [u8],
+    conn_hash: u64
+) -> u64 {
+    let acc: u64 = 0u64
+    let dir: u16 = 0u16
+    while dir < 6u16 {
+        if msh2_lookup(conn_raw, 7u32, dir) is .Some(span) {
+            acc += span.1.to_u64()
+            if msh2_read_box(conn_raw, span.0, 0u32) is .Some(b0) {
+                let rot: QuarterBox = quarter_box_rotate_facing(b0, dir.to_u8(), FACE_NORTH)
+                acc += (rot.min_x.to_i32() + 100i32).to_u64()
+            }
+        }
+        dir += 1u16
+    }
+    if msh2_lookup_channel(def_raw, 1u32, 0u16, MSH2_CH_COLLISION) is .Some(sc) {
+        acc += sc.1.to_u64() * 17u64
+    }
+    if msh2_lookup_channel(def_raw, 1u32, 0u16, MSH2_CH_RAYCAST).is_none() {
+        acc += 13u64
+    }
+    if msh2_lookup(conn_raw, 7u32, 9u16).is_none() {
+        acc += 1u64
+    }
+    if msh2_lookup(def_raw, 1u32, 42u16) is .Some(s_fb) {
+        acc += s_fb.1.to_u64() * 100u64
+    }
+    if msh2_lookup(def_raw, 2u32, 5u16) is .Some(s_empty) {
+        if s_empty.1 == 0u32 {
+            acc += 3u64
+        }
+    }
+    if msh2_lookup(empty_raw, 0u32, 0u16).is_none() {
+        acc += 5u64
+    }
+    if msh2_lookup(corrupt_raw, 0u32, 0u16).is_none() {
+        acc += 7u64
+    }
+    acc += mcnt_msh2_slice(mcnt_raw).len()
+    if find_block_shape_msh2_by_hash(mcnt_raw, conn_hash, FACE_NORTH.to_u16(), MSH2_CH_OUTLINE) is .Some(ms) {
+        acc += ms.1.to_u64()
+        if msh2_read_box(mcnt_raw, ms.0, 14u32) is .Some(b14) {
+            acc += b14.max_z.to_i32().to_u64()
+        }
+    }
+    if find_block_shape_msh2(mcnt_raw, 0u32, MSH2_STATE_DEFAULT, MSH2_CH_COLLISION) is .Some(cs) {
+        acc += cs.1.to_u64()
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mm2_t_zero_alloc_verify_probe(
+    conn_raw: [u8],
+    def_raw: [u8],
+    empty_raw: [u8],
+    corrupt_raw: [u8],
+    mcnt_raw: [u8]
+) -> u64 {
+    let acc: u64 = 0u64
+    if msh2_verify(conn_raw) { acc += 1u64 }
+    if msh2_verify(def_raw) { acc += 2u64 }
+    if msh2_verify(empty_raw) { acc += 4u64 }
+    if !msh2_verify(corrupt_raw) { acc += 8u64 }
+    if verify_digest(mcnt_raw).is_ok() { acc += 16u64 }
+    acc += msh2_entry_count(conn_raw).to_u64()
+    acc += msh2_box_count(conn_raw).to_u64()
+    acc += msh2_entry_count(corrupt_raw).to_u64()
+    acc += msh2_box_count(corrupt_raw).to_u64()
+    acc
+}
+
+test "msh2 empty table header magic version crc and lookup" {
+    let raw: Vec<u8> = Msh2Builder.new().finish()
+    assert raw.len() == MSH2_HEADER_BYTES + MSH2_CRC_BYTES
+    assert raw.len() == 20u64
+    assert raw[0u64] == 0x4Du8
+    assert raw[1u64] == 0x53u8
+    assert raw[2u64] == 0x48u8
+    assert raw[3u64] == 0x32u8
+    assert wire.get_u32_le(raw, 0u64) == MSH2_MAGIC
+    assert wire.get_u16_le(raw, 4u64) == MSH2_VERSION
+    assert wire.get_u16_le(raw, 6u64) == 0u16
+    assert wire.get_u32_le(raw, 8u64) == 0u32
+    assert wire.get_u32_le(raw, 12u64) == 0u32
+    assert wire.get_u32_le(raw, 16u64) == std.hash.crc32(raw.view_of()[0u64..16u64])
+    assert msh2_verify(raw)
+    assert msh2_entry_count(raw) == 0u32
+    assert msh2_box_count(raw) == 0u32
+    assert msh2_lookup(raw, 0u32, 0u16).is_none()
+    assert msh2_lookup_channel(raw, 0u32, MSH2_STATE_DEFAULT, MSH2_CH_COLLISION).is_none()
+}
+
+test "msh2 quarter_box_rotate_facing 6-facing groupoid invertibility and LaserConnector" {
+    assert FACE_DOWN == 0u8 && FACE_UP == 1u8 && FACE_NORTH == 2u8
+    assert FACE_SOUTH == 3u8 && FACE_WEST == 4u8 && FACE_EAST == 5u8
+
+    // Asymmetric box away from the center (32, 32, 32) to detect any reflection or axis swap.
+    let asym: QuarterBox = QuarterBox.new(4i16, 12i16, -8i16, 20i16, 28i16, 6i16)
+    let asym_vol: i64 = mm2_t_volume(asym)
+
+    // Matches mesh/voxel.blood::aabb_rotate_dir for every target face from FACE_NORTH.
+    let d: u8 = 0u8
+    while d < 6u8 {
+        let got: QuarterBox = quarter_box_rotate_facing(asym, FACE_NORTH, d)
+        assert got == mm2_t_rotate_dir(asym, d)
+        assert mm2_t_volume(got) == asym_vol
+        d += 1u8
+    }
+
+    // All 36 (a, b) pairs satisfy identity and exact round-trip invertibility; all 216 triples compose.
+    let a: u8 = 0u8
+    while a < 6u8 {
+        assert quarter_box_rotate_facing(asym, a, a) == asym
+        let b: u8 = 0u8
+        while b < 6u8 {
+            let ab: QuarterBox = quarter_box_rotate_facing(asym, a, b)
+            assert QuarterBox.is_valid(ab)
+            assert mm2_t_volume(ab) == asym_vol
+            assert quarter_box_rotate_facing(ab, b, a) == asym
+            let c: u8 = 0u8
+            while c < 6u8 {
+                assert quarter_box_rotate_facing(ab, b, c) == quarter_box_rotate_facing(asym, a, c)
+                c += 1u8
+            }
+            b += 1u8
+        }
+        a += 1u8
+    }
+
+    // All 15 LaserConnector boxes round-trip cleanly across all 6 facings and preserve the central crystal.
+    let north: [QuarterBox; 15] = mm2_t_connector_north()
+    let crystal: QuarterBox = QuarterBox.new(30i16, 30i16, 30i16, 34i16, 34i16, 34i16)
+    let dir: u8 = 0u8
+    while dir < 6u8 {
+        let i: u64 = 0u64
+        while i < 15u64 {
+            let r: QuarterBox = quarter_box_rotate_facing(north[i], FACE_NORTH, dir)
+            assert r == mm2_t_rotate_dir(north[i], dir)
+            assert quarter_box_rotate_facing(r, dir, FACE_NORTH) == north[i]
+            assert QuarterBox.is_in_range(r)
+            assert mm2_t_volume(r) == mm2_t_volume(north[i])
+            i += 1u64
+        }
+        assert quarter_box_rotate_facing(north[14u64], FACE_NORTH, dir) == crystal
+        dir += 1u8
+    }
+
+    // Invalid face indices and extreme i16 coordinates stay normalized and trap-free.
+    let inv: QuarterBox = QuarterBox.new(40i16, 20i16, 10i16, 8i16, 4i16, -2i16)
+    assert quarter_box_rotate_facing(inv, 6u8, FACE_NORTH) == QuarterBox.normalize(inv)
+    assert quarter_box_rotate_facing(inv, FACE_NORTH, 255u8) == QuarterBox.normalize(inv)
+    let extreme: QuarterBox = QuarterBox.new(std.i16.MIN, -100i16, std.i16.MIN, std.i16.MAX, 100i16, std.i16.MAX)
+    assert QuarterBox.is_valid(quarter_box_rotate_facing(extreme, FACE_NORTH, FACE_SOUTH))
+    assert QuarterBox.is_valid(quarter_box_rotate_facing(extreme, FACE_DOWN, FACE_UP))
+}
+
+test "msh2 laser connector 15 boxes x 6 facings lossless roundtrip" {
+    let raw: Vec<u8> = mm2_t_build_connector_table()
+    assert raw.len() == 16u64 + 6u64 * 16u64 + 90u64 * 12u64 + 4u64
+    assert msh2_verify(raw)
+    assert msh2_entry_count(raw) == 6u32
+    assert msh2_box_count(raw) == 90u32
+
+    let dir: u8 = 0u8
+    while dir < 6u8 {
+        let expected: [QuarterBox; 15] = mm2_t_connector_rotated(dir)
+        let .Some(span) = msh2_lookup(raw, 7u32, dir.to_u16()) else {
+            assert false
+            return
+        }
+        assert span.0 == 16u64 + 6u64 * 16u64 + dir.to_u64() * 15u64 * 12u64
+        mm2_t_assert_span_eq(raw, span, expected)
+        dir += 1u8
+    }
+
+    let .Some(north_span) = msh2_lookup(raw, 7u32, FACE_NORTH.to_u16()) else { assert false; return }
+    assert msh2_read_box(raw, north_span.0, 0u32) == .Some(QuarterBox.new(20i16, 20i16, -8i16, 44i16, 44i16, -6i16))
+    let .Some(south_span) = msh2_lookup(raw, 7u32, FACE_SOUTH.to_u16()) else { assert false; return }
+    assert msh2_read_box(raw, south_span.0, 0u32) == .Some(QuarterBox.new(20i16, 20i16, 70i16, 44i16, 44i16, 72i16))
+    let .Some(east_span) = msh2_lookup(raw, 7u32, FACE_EAST.to_u16()) else { assert false; return }
+    assert msh2_read_box(raw, east_span.0, 0u32) == .Some(QuarterBox.new(70i16, 20i16, 20i16, 72i16, 44i16, 44i16))
+    let .Some(west_span) = msh2_lookup(raw, 7u32, FACE_WEST.to_u16()) else { assert false; return }
+    assert msh2_read_box(raw, west_span.0, 0u32) == .Some(QuarterBox.new(-8i16, 20i16, 20i16, -6i16, 44i16, 44i16))
+    let .Some(down_span) = msh2_lookup(raw, 7u32, FACE_DOWN.to_u16()) else { assert false; return }
+    assert msh2_read_box(raw, down_span.0, 0u32) == .Some(QuarterBox.new(20i16, -8i16, 20i16, 44i16, -6i16, 44i16))
+    let .Some(up_span) = msh2_lookup(raw, 7u32, FACE_UP.to_u16()) else { assert false; return }
+    assert msh2_read_box(raw, up_span.0, 0u32) == .Some(QuarterBox.new(20i16, 70i16, 20i16, 44i16, 72i16, 44i16))
+}
+
+test "msh2 separate outline collision and raycast channels" {
+    assert MSH2_CH_OUTLINE == 0u8
+    assert MSH2_CH_COLLISION == 1u8
+    assert MSH2_CH_RAYCAST == 2u8
+    assert MSH2_CH_COUNT == 3u8
+
+    let outline_a: [QuarterBox; 2] = [
+        QuarterBox.from_pixels(2i16, 0i16, 2i16, 14i16, 12i16, 14i16),
+        QuarterBox.from_pixels(4i16, 12i16, 4i16, 12i16, 16i16, 12i16),
+    ]
+    let outline_def: [QuarterBox; 1] = [QuarterBox.from_pixels(1i16, 0i16, 1i16, 15i16, 15i16, 15i16)]
+    let col_a: [QuarterBox; 1] = [QuarterBox.from_pixels(3i16, 0i16, 3i16, 13i16, 10i16, 13i16)]
+    let col_def: [QuarterBox; 1] = [QuarterBox.from_pixels(0i16, 0i16, 0i16, 16i16, 8i16, 16i16)]
+    let ray_a: [QuarterBox; 1] = [QuarterBox.full_cube()]
+    let empty_vec: Vec<QuarterBox> = Vec.new<QuarterBox>()
+
+    let bf: Msh2Builder = Msh2Builder.new()
+    assert !bf.add_shape_channel(1u32, 0u16, MSH2_CH_COUNT, outline_a)
+    assert !bf.add_shape_channel(1u32, 0u16, 255u8, outline_a)
+    assert bf.add_shape_channel(1u32, 0u16, MSH2_CH_OUTLINE, outline_a)
+    assert bf.add_shape_channel(1u32, 0u16, MSH2_CH_COLLISION, col_a)
+    assert bf.add_shape_channel(1u32, 0u16, MSH2_CH_RAYCAST, ray_a)
+    assert bf.add_shape_channel(1u32, MSH2_STATE_DEFAULT, MSH2_CH_OUTLINE, outline_def)
+    assert bf.add_shape_channel(1u32, MSH2_STATE_DEFAULT, MSH2_CH_COLLISION, col_def)
+    // State 2 has explicit empty collision (walk-through) while inheriting outline default.
+    assert bf.add_shape_channel(1u32, 2u16, MSH2_CH_COLLISION, empty_vec.view_of())
+    let raw_f: Vec<u8> = bf.finish()
+
+    // Reverse channel insertion order produces byte-identical output.
+    let br: Msh2Builder = Msh2Builder.new()
+    assert br.add_shape_channel(1u32, 2u16, MSH2_CH_COLLISION, empty_vec.view_of())
+    assert br.add_shape_channel(1u32, MSH2_STATE_DEFAULT, MSH2_CH_COLLISION, col_def)
+    assert br.add_shape_channel(1u32, MSH2_STATE_DEFAULT, MSH2_CH_OUTLINE, outline_def)
+    assert br.add_shape_channel(1u32, 0u16, MSH2_CH_RAYCAST, ray_a)
+    assert br.add_shape_channel(1u32, 0u16, MSH2_CH_COLLISION, col_a)
+    assert br.add_shape_channel(1u32, 0u16, MSH2_CH_OUTLINE, outline_a)
+    assert std.bytes.eq(raw_f, br.finish())
+
+    assert msh2_verify(raw_f)
+    assert msh2_entry_count(raw_f) == 6u32
+
+    let .Some(so) = msh2_lookup_channel(raw_f, 1u32, 0u16, MSH2_CH_OUTLINE) else { assert false; return }
+    let .Some(sc) = msh2_lookup_channel(raw_f, 1u32, 0u16, MSH2_CH_COLLISION) else { assert false; return }
+    let .Some(sr) = msh2_lookup_channel(raw_f, 1u32, 0u16, MSH2_CH_RAYCAST) else { assert false; return }
+    mm2_t_assert_span_eq(raw_f, so, outline_a)
+    mm2_t_assert_span_eq(raw_f, sc, col_a)
+    mm2_t_assert_span_eq(raw_f, sr, ray_a)
+    assert msh2_lookup(raw_f, 1u32, 0u16) == .Some(so)
+
+    // State 2: explicit empty collision, default outline, absent raycast (no cross-channel fallback).
+    let .Some(s2c) = msh2_lookup_channel(raw_f, 1u32, 2u16, MSH2_CH_COLLISION) else { assert false; return }
+    assert s2c.1 == 0u32
+    let .Some(s2o) = msh2_lookup_channel(raw_f, 1u32, 2u16, MSH2_CH_OUTLINE) else { assert false; return }
+    mm2_t_assert_span_eq(raw_f, s2o, outline_def)
+    assert msh2_lookup_channel(raw_f, 1u32, 2u16, MSH2_CH_RAYCAST).is_none()
+
+    // Invalid channel query returns .None.
+    assert msh2_lookup_channel(raw_f, 1u32, 0u16, MSH2_CH_COUNT).is_none()
+}
+
+test "msh2 ContentPackBuilder integration alongside MSHP and determinism" {
+    let node_mshp: BlockShapeBox = BlockShapeBox.new(3u8, 3u8, 3u8, 13u8, 13u8, 13u8)
+    let col_box: [QuarterBox; 1] = [QuarterBox.from_pixels(5i16, 5i16, 0i16, 11i16, 11i16, 8i16)]
+    let node_outline: [QuarterBox; 1] = [QuarterBox.from_block_shape(node_mshp)]
+
+    // Plain/MSHP-only pack omits MSH2 and keeps CONTENT_FLAG_BLOCK_SHAPES_V2 clear.
+    let bp: ContentPackBuilder = ContentPackBuilder.new()
+    bp.add_block_with_shape("laserio", "laser_node", make_block_def(1u32), node_mshp)
+    let raw_plain: Vec<u8> = bp.finish()
+    assert (wire.get_u32_le(raw_plain, 8u64) & CONTENT_FLAG_BLOCK_SHAPES_V2) == 0u32
+    assert wire.get_u32_le(raw_plain, CONTENT_HEADER_BYTES + 16u64 + 12u64) == 0u32
+    assert mcnt_msh2_slice(raw_plain).len() == 0u64
+
+    // Forward vs reverse insertion order with MSHP + MSH2 (15-box LaserConnector x 6 facings).
+    let bf: ContentPackBuilder = ContentPackBuilder.new()
+    assert !bf.set_block_shape_msh2("laserio", "missing", 0u16, col_box)
+    bf.add_block_with_shape("laserio", "laser_node", make_block_def(1u32), node_mshp)
+    bf.add_block("laserio", "laser_connector", make_block_def(2u32))
+    bf.add_block("laserio", "plain_cube", make_block_def(3u32))
+    assert bf.set_block_shape_msh2("laserio", "laser_node", MSH2_STATE_DEFAULT, node_outline)
+    assert !bf.set_block_shape_msh2_channel("laserio", "laser_connector", 0u16, MSH2_CH_COUNT, col_box)
+    let dir: u8 = 0u8
+    while dir < 6u8 {
+        let boxes: [QuarterBox; 15] = mm2_t_connector_rotated(dir)
+        assert bf.set_block_shape_msh2("laserio", "laser_connector", dir.to_u16(), boxes)
+        let rot_col: [QuarterBox; 1] = [quarter_box_rotate_facing(col_box[0u64], FACE_NORTH, dir)]
+        assert bf.set_block_shape_msh2_channel("laserio", "laser_connector", dir.to_u16(), MSH2_CH_COLLISION, rot_col)
+        dir += 1u8
+    }
+    let raw_f: Vec<u8> = bf.finish()
+
+    let br: ContentPackBuilder = ContentPackBuilder.new()
+    br.add_block("laserio", "plain_cube", make_block_def(3u32))
+    br.add_block("laserio", "laser_connector", make_block_def(2u32))
+    br.add_block_with_shape("laserio", "laser_node", make_block_def(1u32), node_mshp)
+    let rdir: u8 = 6u8
+    while rdir > 0u8 {
+        rdir -= 1u8
+        let rot_col: [QuarterBox; 1] = [quarter_box_rotate_facing(col_box[0u64], FACE_NORTH, rdir)]
+        assert br.set_block_shape_msh2_channel("laserio", "laser_connector", rdir.to_u16(), MSH2_CH_COLLISION, rot_col)
+        let boxes: [QuarterBox; 15] = mm2_t_connector_rotated(rdir)
+        assert br.set_block_shape_msh2("laserio", "laser_connector", rdir.to_u16(), boxes)
+    }
+    assert br.set_block_shape_msh2("laserio", "laser_node", MSH2_STATE_DEFAULT, node_outline)
+    let raw_r: Vec<u8> = br.finish()
+
+    assert std.bytes.eq(raw_f, raw_r)
+    assert verify_header(raw_f).is_ok()
+    assert verify_digest(raw_f).is_ok()
+    let flags: u32 = wire.get_u32_le(raw_f, 8u64)
+    assert flags == (CONTENT_FLAG_BLAKE3 | CONTENT_FLAG_BLOCK_SHAPES | CONTENT_FLAG_BLOCK_SHAPES_V2)
+
+    // Both legacy MSHP and embedded MSH2 coexist cleanly and align to 8 bytes.
+    assert block_shape_count(raw_f) == 1u32
+    assert find_block_shape(raw_f, id_hash("laserio", "laser_node")) == .Some(node_mshp)
+    let msh2_off: u64 = wire.get_u32_le(raw_f, CONTENT_HEADER_BYTES + 16u64 + 12u64).to_u64()
+    assert (msh2_off & 7u64) == 0u64
+    let inner: [u8] = mcnt_msh2_slice(raw_f)
+    assert msh2_verify(inner)
+    assert msh2_entry_count(inner) == 13u32
+    assert msh2_box_count(inner) == (90u32 + 6u32 + 1u32)
+
+    let conn_h: u64 = id_hash("laserio", "laser_connector")
+    let .Some(conn_idx) = find_index(raw_f, TBL_BLOCK, conn_h) else { assert false; return }
+    dir = 0u8
+    while dir < 6u8 {
+        let expected: [QuarterBox; 15] = mm2_t_connector_rotated(dir)
+        let .Some(span) = find_block_shape_msh2(raw_f, conn_idx, dir.to_u16(), MSH2_CH_OUTLINE) else { assert false; return }
+        mm2_t_assert_span_eq(raw_f, span, expected)
+        assert find_block_shape_msh2_by_hash(raw_f, conn_h, dir.to_u16(), MSH2_CH_OUTLINE) == .Some(span)
+        let .Some(cspan) = find_block_shape_msh2_by_hash(raw_f, conn_h, dir.to_u16(), MSH2_CH_COLLISION) else { assert false; return }
+        assert cspan.1 == 1u32
+        assert msh2_read_box(raw_f, cspan.0, 0u32) == .Some(quarter_box_rotate_facing(col_box[0u64], FACE_NORTH, dir))
+        dir += 1u8
+    }
+
+    // Attach to a .clot image and verify digest + round-trip.
+    let cb: pack.ClotBuilder = pack.ClotBuilder.new()
+    let _ = cb.add_mod("laserio", "0.1.0", 2u8, 0u64, 0u64)
+    let base_clot: Vec<u8> = cb.finish()
+    let empty_b: [u8] = ""
+    let .Ok(clot) = attach_clot_sections(base_clot, raw_f, empty_b, empty_b, empty_b) else { assert false; return }
+    assert pack.verify_digest(clot).is_ok()
+    assert pack.section_elem_count(clot, SECT_CONTENT_DEFS) == 3u32
+    assert std.bytes.eq(clot_content_defs(clot), raw_f)
+
+    // Adversarial MCNT-embedded MSH2 checks: unaligned, overlap MSHP, bad magic, bad version, OOB block_idx.
+    let bad_align: Vec<u8> = mm2_t_copy(raw_f)
+    wire.put_u32_le(mut bad_align.view_of_mut(), CONTENT_HEADER_BYTES + 16u64 + 12u64, (msh2_off + 4u64).to_u32())
+    resign_mcnt(mut bad_align)
+    assert verify_header(bad_align) is .Err(.TableOutOfBounds)
+    assert mcnt_msh2_slice(bad_align).len() == 0u64
+
+    let mshp_off: u32 = wire.get_u32_le(raw_f, CONTENT_HEADER_BYTES + 12u64)
+    let bad_ov: Vec<u8> = mm2_t_copy(raw_f)
+    wire.put_u32_le(mut bad_ov.view_of_mut(), CONTENT_HEADER_BYTES + 16u64 + 12u64, mshp_off)
+    resign_mcnt(mut bad_ov)
+    assert verify_header(bad_ov) is .Err(.BadMagic)
+
+    let bad_magic: Vec<u8> = mm2_t_copy(raw_f)
+    bad_magic[msh2_off] = bad_magic[msh2_off] ^ 0xFFu8
+    resign_mcnt(mut bad_magic)
+    assert verify_header(bad_magic) is .Err(.BadMagic)
+    assert find_block_shape_msh2(bad_magic, conn_idx, 0u16, MSH2_CH_OUTLINE).is_none()
+
+    let bad_ver: Vec<u8> = mm2_t_copy(raw_f)
+    wire.put_u16_le(mut bad_ver.view_of_mut(), msh2_off + 4u64, 2u16)
+    resign_mcnt(mut bad_ver)
+    assert verify_header(bad_ver) is .Err(.BadVersion)
+
+    let bad_crc: Vec<u8> = mm2_t_copy(raw_f)
+    let last_i: u64 = bad_crc.len() - 1u64
+    bad_crc[last_i] = bad_crc[last_i] ^ 0x01u8
+    assert verify_digest(bad_crc) is .Err(.DigestMismatch)
+    resign_mcnt(mut bad_crc)
+    assert verify_digest(bad_crc) is .Err(.TableOutOfBounds)
+    assert mcnt_msh2_slice(bad_crc).len() == 0u64
+
+    // OOB block_idx inside re-signed MSH2 (and re-signed MCNT) is rejected.
+    let oob_blk: Vec<u8> = mm2_t_copy(raw_f)
+    let last_entry_off: u64 = msh2_off + MSH2_HEADER_BYTES + 12u64 * MSH2_INDEX_ENTRY_BYTES
+    wire.put_u32_le(mut oob_blk.view_of_mut(), last_entry_off, 99u32)
+    let msh2_len: u64 = inner.len()
+    let new_crc: u32 = std.hash.crc32(oob_blk.view_of()[msh2_off..msh2_off + msh2_len - MSH2_CRC_BYTES])
+    wire.put_u32_le(mut oob_blk.view_of_mut(), msh2_off + msh2_len - MSH2_CRC_BYTES, new_crc)
+    resign_mcnt(mut oob_blk)
+    assert verify_header(oob_blk) is .Err(.TableOutOfBounds)
+    assert verify_digest(oob_blk) is .Err(.TableOutOfBounds)
+    assert mcnt_msh2_slice(oob_blk).len() == 0u64
+
+    // Overlap MSHP tail with MSH2 start (extend MSHP entry off onto MSH2 magic).
+    let ov_real: Vec<u8> = mm2_t_copy(raw_f)
+    wire.put_u32_le(mut ov_real.view_of_mut(), mshp_off.to_u64() + 4u64, 3u32)
+    resign_mcnt(mut ov_real)
+    assert verify_header(ov_real) is .Err(.TableOutOfBounds)
+}
+
+test "msh2 default 0xFFFF fallback empty shapes and key helpers" {
+    let k_exact: ShapeKey = ShapeKey.new(1u32, 3u16)
+    let k_def: ShapeKey = ShapeKey.default_for(1u32)
+    assert k_exact.block_idx == 1u32 && k_exact.state_key == 3u16
+    assert !ShapeKey.is_default(k_exact)
+    assert k_def.block_idx == 1u32 && k_def.state_key == MSH2_STATE_DEFAULT
+    assert ShapeKey.is_default(k_def)
+
+    let b_exact: [QuarterBox; 1] = [QuarterBox.from_pixels(0i16, 0i16, 0i16, 16i16, 8i16, 16i16)]
+    let b_edge: [QuarterBox; 2] = [
+        QuarterBox.new(0i16, 0i16, 0i16, 32i16, 64i16, 64i16),
+        QuarterBox.new(32i16, 0i16, 0i16, 64i16, 32i16, 64i16),
+    ]
+    let b_default: [QuarterBox; 1] = [QuarterBox.full_cube()]
+    let b_only_def: [QuarterBox; 1] = [QuarterBox.new(12i16, 12i16, 12i16, 52i16, 52i16, 52i16)]
+    let empty_vec: Vec<QuarterBox> = Vec.new<QuarterBox>()
+    let empty_slice: [QuarterBox] = empty_vec.view_of()
+
+    let b: Msh2Builder = Msh2Builder.new()
+    b.add_shape(1u32, MSH2_STATE_DEFAULT, b_default)
+    b.add_shape(1u32, 0u16, b_exact)
+    b.add_shape(1u32, 4u16, empty_slice)
+    b.add_shape(1u32, MSH2_MAX_STATE_KEY, b_edge)
+    b.add_shape(2u32, 5u16, empty_slice)
+    b.add_shape(3u32, MSH2_STATE_DEFAULT, b_only_def)
+    let raw: Vec<u8> = b.finish()
+    assert msh2_verify(raw)
+    assert msh2_entry_count(raw) == 6u32
+    assert msh2_box_count(raw) == 5u32
+
+    let .Some(s0) = msh2_lookup(raw, 1u32, 0u16) else { assert false; return }
+    mm2_t_assert_span_eq(raw, s0, b_exact)
+    let .Some(s63) = msh2_lookup(raw, 1u32, MSH2_MAX_STATE_KEY) else { assert false; return }
+    mm2_t_assert_span_eq(raw, s63, b_edge)
+    let .Some(s4) = msh2_lookup(raw, 1u32, 4u16) else { assert false; return }
+    assert s4.1 == 0u32
+    let .Some(s1) = msh2_lookup(raw, 1u32, 1u16) else { assert false; return }
+    mm2_t_assert_span_eq(raw, s1, b_default)
+    let .Some(b2_5) = msh2_lookup(raw, 2u32, 5u16) else { assert false; return }
+    assert b2_5.1 == 0u32
+    assert msh2_lookup(raw, 2u32, 6u16).is_none()
+    let .Some(b3_19) = msh2_lookup(raw, 3u32, 19u16) else { assert false; return }
+    mm2_t_assert_span_eq(raw, b3_19, b_only_def)
+    assert msh2_lookup(raw, 0u32, 0u16).is_none()
+}
+
+test "msh2 determinism conduit bundles and duplicate last-write-wins" {
+    let c0: Vec<QuarterBox> = mm2_t_conduit_bundle_boxes(0x00u8)
+    let c1: Vec<QuarterBox> = mm2_t_conduit_bundle_boxes(0x15u8)
+    let c2: Vec<QuarterBox> = mm2_t_conduit_bundle_boxes(0x3Fu8)
+    let hi_box: [QuarterBox; 1] = [QuarterBox.new(-32i16, 0i16, -32i16, 96i16, 96i16, 96i16)]
+
+    let bf: Msh2Builder = Msh2Builder.new()
+    bf.add_shape(0u32, 0u16, c0)
+    bf.add_shape(0u32, 0x15u16, c1)
+    bf.add_shape(0u32, 0x3Fu16, c2)
+    bf.add_shape(0xFFFF_FFFFu32, MSH2_STATE_DEFAULT, hi_box)
+    let raw_f: Vec<u8> = bf.finish()
+
+    let br: Msh2Builder = Msh2Builder.new()
+    br.add_shape(0xFFFF_FFFFu32, MSH2_STATE_DEFAULT, hi_box)
+    br.add_shape(0u32, 0x3Fu16, c2)
+    br.add_shape(0u32, 0u16, c0)
+    br.add_shape(0u32, 0x15u16, c1)
+    assert std.bytes.eq(raw_f, br.finish())
+    assert msh2_entry_count(raw_f) == 4u32
+    assert msh2_box_count(raw_f) == 22u32
+
+    let bd: Msh2Builder = Msh2Builder.new()
+    bd.add_shape(5u32, 2u16, c2)
+    bd.add_shape(5u32, 2u16, c1)
+    bd.add_shape(5u32, 2u16, hi_box)
+    bd.add_shape(1u32, 0u16, c0)
+    let raw_d: Vec<u8> = bd.finish()
+    assert msh2_entry_count(raw_d) == 2u32
+    assert msh2_box_count(raw_d) == 5u32
+    let .Some(s5) = msh2_lookup(raw_d, 5u32, 2u16) else { assert false; return }
+    mm2_t_assert_span_eq(raw_d, s5, hi_box)
+}
+
+test "msh2 corruption tamper truncation and forged header rejection" {
+    let b: Msh2Builder = Msh2Builder.new()
+    assert b.add_shape_channel(1u32, 0u16, MSH2_CH_OUTLINE, [QuarterBox.new(0i16, 0i16, 0i16, 16i16, 16i16, 16i16)])
+    assert b.add_shape_channel(1u32, 0u16, MSH2_CH_COLLISION, [QuarterBox.new(4i16, 4i16, 4i16, 12i16, 12i16, 12i16)])
+    assert b.add_shape_channel(4u32, MSH2_STATE_DEFAULT, MSH2_CH_OUTLINE, [QuarterBox.full_cube()])
+    let valid: Vec<u8> = b.finish()
+    assert msh2_verify(valid)
+
+    let i: u64 = 0u64
+    while i < valid.len() {
+        let mut_buf: Vec<u8> = mm2_t_copy(valid)
+        mut_buf[i] = mut_buf[i] ^ 0x01u8
+        assert !msh2_verify(mut_buf)
+        i += 1u64
+    }
+
+    i = 0u64
+    while i < valid.len() {
+        let prefix: [u8] = valid.view_of()[0u64..i]
+        assert !msh2_verify(prefix)
+        assert msh2_lookup(prefix, 1u32, 0u16).is_none()
+        i += 1u64
+    }
+
+    let extra: std.bytes.Bytes = std.bytes.Bytes.new()
+    extra.push_bytes(valid)
+    extra.push_byte(0u8)
+    let extra_vec: Vec<u8> = std.bytes.Bytes.into_vec(move extra)
+    assert !msh2_verify(extra_vec)
+
+    assert !msh2_verify(mm2_t_build_forged_hdr(0x4D534850u32, 1u16, 0u16, 0u32, 0u32))
+    assert !msh2_verify(mm2_t_build_forged_hdr(MSH2_MAGIC, 2u16, 0u16, 0u32, 0u32))
+    assert !msh2_verify(mm2_t_build_forged_hdr(MSH2_MAGIC, 1u16, 1u16, 0u32, 0u32))
+
+    // Non-zero reserved byte (+7) rejected.
+    let bad_res: Vec<u8> = mm2_t_copy(valid)
+    bad_res[16u64 + 7u64] = 1u8
+    mm2_t_resign(mut bad_res)
+    assert !msh2_verify(bad_res)
+    assert msh2_lookup(bad_res, 1u32, 0u16).is_none()
+
+    // Invalid channel byte (+6 >= MSH2_CH_COUNT) rejected.
+    let bad_ch: Vec<u8> = mm2_t_copy(valid)
+    bad_ch[16u64 + 6u64] = MSH2_CH_COUNT
+    mm2_t_resign(mut bad_ch)
+    assert !msh2_verify(bad_ch)
+
+    // Duplicate (block_idx, state_key, channel) rejected.
+    let dup_ch: Vec<u8> = mm2_t_copy(valid)
+    dup_ch[16u64 + 16u64 + 6u64] = MSH2_CH_OUTLINE
+    mm2_t_resign(mut dup_ch)
+    assert !msh2_verify(dup_ch)
+
+    // Out-of-order channel rejected.
+    let ord_ch: Vec<u8> = mm2_t_copy(valid)
+    ord_ch[16u64 + 6u64] = MSH2_CH_RAYCAST
+    mm2_t_resign(mut ord_ch)
+    assert !msh2_verify(ord_ch)
+
+    // Out-of-bounds box span rejected.
+    let oob_first: Vec<u8> = mm2_t_copy(valid)
+    wire.put_u32_le(mut oob_first.view_of_mut(), 16u64 + 8u64, 4u32)
+    mm2_t_resign(mut oob_first)
+    assert !msh2_verify(oob_first)
+    assert msh2_lookup(oob_first, 1u32, 0u16).is_none()
+
+    // Inverted QuarterBox rejected.
+    let pool_off: u64 = 16u64 + 3u64 * 16u64
+    let inv_box: Vec<u8> = mm2_t_copy(valid)
+    wire.put_u16_le(mut inv_box.view_of_mut(), pool_off, 50i16.to_u16())
+    wire.put_u16_le(mut inv_box.view_of_mut(), pool_off + 6u64, (-4i16).to_u16())
+    mm2_t_resign(mut inv_box)
+    assert !msh2_verify(inv_box)
+
+    // Out-of-bounds read bounds.
+    assert msh2_read_box(valid, pool_off, 3u32).is_none()
+    assert msh2_read_box(valid, valid.len(), 0u32).is_none()
+}
+
+test "msh2 256-case seeded fuzz roundtrip channels and robustness" {
+    let rng: std.rand.Rng = std.rand.seeded(MM2_T_SEED)
+    let trial: u64 = 0u64
+    let exact_hits: u64 = 0u64
+    let fallback_hits: u64 = 0u64
+    let misses: u64 = 0u64
+    while trial < 256u64 {
+        let b: Msh2Builder = Msh2Builder.new()
+        let cases: Vec<Mm2TFuzzCase> = Vec.new<Mm2TFuzzCase>()
+        let n_entries: u64 = rng.below(18u64)
+        let e: u64 = 0u64
+        while e < n_entries {
+            let blk: u32 = rng.below(5u64).to_u32()
+            let st: u16 = if rng.below(4u64) == 0u64 { MSH2_STATE_DEFAULT } else { rng.below(16u64).to_u16() }
+            let ch: u8 = rng.below(MSH2_CH_COUNT.to_u64()).to_u8()
+            let n_boxes: u64 = rng.below(6u64)
+            let raw_boxes: Vec<QuarterBox> = Vec.new<QuarterBox>()
+            let norm_boxes: Vec<QuarterBox> = Vec.new<QuarterBox>()
+            let bi: u64 = 0u64
+            while bi < n_boxes {
+                let qb: QuarterBox = mm2_t_rand_box(mut rng)
+                raw_boxes.push(qb)
+                norm_boxes.push(QuarterBox.normalize(qb))
+                bi += 1u64
+            }
+            assert b.add_shape_channel(blk, st, ch, raw_boxes)
+            cases.push(Mm2TFuzzCase { block_idx: blk, state_key: st, channel: ch, boxes: norm_boxes })
+            e += 1u64
+        }
+        let raw: Vec<u8> = b.finish()
+        assert msh2_verify(raw)
+        let q: u64 = 0u64
+        while q < 10u64 {
+            let q_blk: u32 = rng.below(6u64).to_u32()
+            let q_st: u16 = if rng.below(4u64) == 0u64 { MSH2_STATE_DEFAULT } else { rng.below(16u64).to_u16() }
+            let q_ch: u8 = rng.below(MSH2_CH_COUNT.to_u64()).to_u8()
+            let exact_idx: u64 = n_entries
+            let def_idx: u64 = n_entries
+            let ci: u64 = 0u64
+            while ci < n_entries {
+                if cases[ci].block_idx == q_blk && cases[ci].channel == q_ch {
+                    if cases[ci].state_key == q_st { exact_idx = ci }
+                    if cases[ci].state_key == MSH2_STATE_DEFAULT { def_idx = ci }
+                }
+                ci += 1u64
+            }
+            let expected_idx: u64 = if exact_idx < n_entries { exact_idx } else { def_idx }
+            let got: Option<(u64, u32)> = msh2_lookup_channel(raw, q_blk, q_st, q_ch)
+            if expected_idx < n_entries {
+                let .Some(span) = got else { assert false; return }
+                mm2_t_assert_span_eq(raw, span, cases[expected_idx].boxes)
+                if exact_idx < n_entries { exact_hits += 1u64 } else { fallback_hits += 1u64 }
+            } else {
+                assert got.is_none()
+                misses += 1u64
+            }
+            q += 1u64
+        }
+        trial += 1u64
+    }
+    assert exact_hits > 0u64 && fallback_hits > 0u64 && misses > 0u64
+}
+
+test "msh2 zero-allocation lookup verify rotation and MCNT budget" {
+    let conn_raw: Vec<u8> = mm2_t_build_connector_table()
+    let b: Msh2Builder = Msh2Builder.new()
+    assert b.add_shape_channel(1u32, 0u16, MSH2_CH_COLLISION, [QuarterBox.from_pixels(0i16, 0i16, 0i16, 16i16, 8i16, 16i16)])
+    assert b.add_shape_channel(1u32, MSH2_STATE_DEFAULT, MSH2_CH_OUTLINE, [QuarterBox.full_cube()])
+    let empty_vec: Vec<QuarterBox> = Vec.new<QuarterBox>()
+    b.add_shape(2u32, 5u16, empty_vec.view_of())
+    let def_raw: Vec<u8> = b.finish()
+    let empty_raw: Vec<u8> = Msh2Builder.new().finish()
+    let corrupt_raw: Vec<u8> = mm2_t_copy(conn_raw)
+    corrupt_raw[0u64] = 0x00u8
+
+    let cb: ContentPackBuilder = ContentPackBuilder.new()
+    cb.add_block("laserio", "laser_connector", make_block_def(2u32))
+    assert cb.set_block_shape_msh2("laserio", "laser_connector", FACE_NORTH.to_u16(), mm2_t_connector_north())
+    assert cb.set_block_shape_msh2_channel("laserio", "laser_connector", MSH2_STATE_DEFAULT, MSH2_CH_COLLISION, [QuarterBox.full_cube()])
+    let mcnt_raw: Vec<u8> = cb.finish()
+
+    let acc_lookup: u64 = mm2_t_zero_alloc_lookup_probe(conn_raw, def_raw, empty_raw, corrupt_raw, mcnt_raw, id_hash("laserio", "laser_connector"))
+    assert acc_lookup > 0u64
+    let acc_verify: u64 = mm2_t_zero_alloc_verify_probe(conn_raw, def_raw, empty_raw, corrupt_raw, mcnt_raw)
+    assert acc_verify == (1u64 + 2u64 + 4u64 + 8u64 + 16u64 + 6u64 + 90u64)
+}

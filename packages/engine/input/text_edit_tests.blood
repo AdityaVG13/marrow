@@ -1,0 +1,746 @@
+namespace input
+
+@derive(Copy)
+priv struct TeTestRng {
+    /// Internal SplitMix64 state word for deterministic text-edit fuzzing.
+    pub state: u64
+}
+
+@overflow(wrap)
+priv fn te_test_rng_new(seed: u64) -> TeTestRng {
+    let r: TeTestRng = TeTestRng { state: seed ^ 0x9E37_79B9_7F4A_7C15u64 }
+    let _w: u64 = te_test_rng_next(mut r)
+    r
+}
+
+@overflow(wrap)
+priv fn te_test_rng_next(mut r: TeTestRng) -> u64 {
+    r.state = r.state + 0x9E37_79B9_7F4A_7C15u64
+    let z: u64 = r.state
+    z = (z ^ (z >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    z ^ (z >> 31u64)
+}
+
+priv fn te_test_rng_range(mut r: TeTestRng, lo: u64, hi_excl: u64) -> u64 {
+    if hi_excl <= lo {
+        return lo
+    }
+    lo + (te_test_rng_next(mut r) % (hi_excl - lo))
+}
+
+priv fn te_test_str_from_bytes(raw: [u8]) -> str {
+    std.text.from_utf8_lossy(raw)
+}
+
+priv fn te_test_assert_bytes(actual: [u8], expected: [u8]) {
+    assert actual.len() == expected.len()
+    let i: u64 = 0u64
+    while i < actual.len() {
+        assert actual[i] == expected[i]
+        i += 1u64
+    }
+}
+
+priv fn te_test_assert_invariants(t: TextEditController) {
+    assert std.bytes.is_valid_utf8(t.buf)
+    assert t.buf.len() <= t.max_bytes.to_u64()
+    let chars: u64 = te_char_count(t.buf)
+    assert chars <= t.max_chars.to_u64()
+    assert t.cursor <= t.buf.len()
+    assert t.anchor <= t.buf.len()
+    assert TextEditController.is_char_boundary(t, t.cursor)
+    assert TextEditController.is_char_boundary(t, t.anchor)
+    assert t.undo_stack.len <= TEXT_EDIT_MAX_HISTORY
+    assert t.redo_stack.len <= TEXT_EDIT_MAX_HISTORY
+    assert TextEditController.cursor_char_index(t) <= chars
+    if t.cursor == t.anchor {
+        assert !TextEditController.has_selection(t)
+    } else {
+        assert TextEditController.has_selection(t)
+        let sel: str = TextEditController.selected_text(t)
+        assert sel.len() > 0u64
+        assert std.bytes.is_valid_utf8(sel)
+    }
+    let i: u64 = 0u64
+    while i < t.buf.len() {
+        let b: u8 = t.buf[i]
+        assert b != 0u8
+        assert b != 0x7Fu8
+        assert b >= 0x20u8 || (!t.single_line && b == '\n')
+        i += 1u64
+    }
+}
+
+priv fn te_test_type_char(mut t: TextEditController, cp: u32, expect_ok: bool) {
+    let ok: bool = TextEditController.on_char(mut t, cp)
+    assert ok == expect_ok
+    te_test_assert_invariants(t)
+}
+
+priv fn te_test_press(mut t: TextEditController, key: u32, mods: u8) -> TextEditAction {
+    let act: TextEditAction = TextEditController.on_key(mut t, key, mods)
+    te_test_assert_invariants(t)
+    act
+}
+
+test "text_edit_utf8_typing_navigation_and_selection" {
+    let t: TextEditController = TextEditController.new()
+    te_test_assert_invariants(t)
+    assert t.single_line
+    assert t.max_bytes == TEXT_EDIT_DEFAULT_MAX_BYTES
+    assert t.max_chars == TEXT_EDIT_DEFAULT_MAX_CHARS
+    assert t.scroll_x_px == 0i32
+    assert TextEditController.text(t) == ""
+    assert TextEditController.selected_text(t) == ""
+    assert TextEditController.cursor_char_index(t) == 0u64
+
+    // Type ASCII + 2-byte (U+00E9, U+0416) + 3-byte (U+4E2D) + 4-byte (U+1F525) + '!'.
+    te_test_type_char(mut t, 0x0061u32, true)
+    assert t.cursor == 1u64 && TextEditController.cursor_char_index(t) == 1u64
+    te_test_type_char(mut t, 0x00E9u32, true)
+    assert t.cursor == 3u64 && TextEditController.cursor_char_index(t) == 2u64
+    te_test_type_char(mut t, 0x0416u32, true)
+    assert t.cursor == 5u64 && TextEditController.cursor_char_index(t) == 3u64
+    te_test_type_char(mut t, 0x4E2Du32, true)
+    assert t.cursor == 8u64 && TextEditController.cursor_char_index(t) == 4u64
+    te_test_type_char(mut t, 0x1F525u32, true)
+    assert t.cursor == 12u64 && TextEditController.cursor_char_index(t) == 5u64
+    te_test_type_char(mut t, 0x0021u32, true)
+    assert t.cursor == 13u64 && TextEditController.cursor_char_index(t) == 6u64
+
+    let expected_utf8: str = "a\u{00E9}\u{0416}\u{4E2D}\u{1F525}!"
+    assert TextEditController.text(t) == expected_utf8
+    te_test_assert_bytes(
+        t.buf,
+        [
+            0x61u8,
+            0xC3u8, 0xA9u8,
+            0xD0u8, 0x96u8,
+            0xE4u8, 0xB8u8, 0xADu8,
+            0xF0u8, 0x9Fu8, 0x94u8, 0xA5u8,
+            0x21u8,
+        ],
+    )
+
+    // Left/Right walk strictly along codepoint byte boundaries.
+    let offsets: [u64; 7] = [0u64, 1u64, 3u64, 5u64, 8u64, 12u64, 13u64]
+    let step: u64 = 6u64
+    while step > 0u64 {
+        assert te_test_press(mut t, KEY_LEFT, MOD_NONE) == TextEditAction.None
+        step -= 1u64
+        assert t.cursor == offsets[step]
+        assert t.anchor == offsets[step]
+        assert TextEditController.cursor_char_index(t) == step
+    }
+    assert te_test_press(mut t, KEY_LEFT, MOD_NONE) == TextEditAction.None
+    assert t.cursor == 0u64
+
+    let fwd: u64 = 0u64
+    while fwd < 6u64 {
+        assert te_test_press(mut t, KEY_RIGHT, MOD_NONE) == TextEditAction.None
+        fwd += 1u64
+        assert t.cursor == offsets[fwd]
+        assert TextEditController.cursor_char_index(t) == fwd
+    }
+    assert te_test_press(mut t, KEY_RIGHT, MOD_NONE) == TextEditAction.None
+    assert t.cursor == 13u64
+
+    // move_cursor_to_char and Shift selection across multi-byte sequences.
+    TextEditController.move_cursor_to_char(mut t, 2u64)
+    te_test_assert_invariants(t)
+    assert t.cursor == 3u64 && !TextEditController.has_selection(t)
+    assert te_test_press(mut t, KEY_RIGHT, MOD_SHIFT) == TextEditAction.None
+    assert te_test_press(mut t, KEY_RIGHT, MOD_SHIFT) == TextEditAction.None
+    assert te_test_press(mut t, KEY_RIGHT, MOD_SHIFT) == TextEditAction.None
+    assert TextEditController.has_selection(t)
+    assert TextEditController.selected_text(t) == "\u{0416}\u{4E2D}\u{1F525}"
+
+    // Plain Left collapses to selection start; plain Right after re-selecting collapses to end.
+    assert te_test_press(mut t, KEY_LEFT, MOD_NONE) == TextEditAction.None
+    assert t.cursor == 3u64 && !TextEditController.has_selection(t)
+    assert te_test_press(mut t, KEY_LEFT, MOD_SHIFT) == TextEditAction.None
+    assert TextEditController.selected_text(t) == "\u{00E9}"
+    assert te_test_press(mut t, KEY_RIGHT, MOD_NONE) == TextEditAction.None
+    assert t.cursor == 3u64 && !TextEditController.has_selection(t)
+
+    // Home / End and Shift+Home / Shift+End, plus clear_selection and clamp on move_cursor_to_char.
+    assert te_test_press(mut t, KEY_HOME, MOD_SHIFT) == TextEditAction.None
+    assert TextEditController.selected_text(t) == "a\u{00E9}"
+    TextEditController.clear_selection(mut t)
+    assert t.cursor == 0u64 && t.anchor == 0u64
+    assert te_test_press(mut t, KEY_END, MOD_SHIFT) == TextEditAction.None
+    assert TextEditController.selected_text(t) == expected_utf8
+    TextEditController.move_cursor_to_char(mut t, 999u64)
+    assert t.cursor == 13u64 && !TextEditController.has_selection(t)
+
+    // Replace active multi-byte selection via on_char.
+    TextEditController.move_cursor_to_char(mut t, 4u64)
+    let _sel: TextEditAction = te_test_press(mut t, KEY_RIGHT, MOD_SHIFT)
+    assert TextEditController.selected_text(t) == "\u{1F525}"
+    te_test_type_char(mut t, 0x0058u32, true)
+    assert TextEditController.text(t) == "a\u{00E9}\u{0416}\u{4E2D}X!"
+
+    // Backspace and Delete remove full multi-byte scalars.
+    assert te_test_press(mut t, KEY_BACKSPACE, MOD_NONE) == TextEditAction.Changed
+    assert te_test_press(mut t, KEY_BACKSPACE, MOD_NONE) == TextEditAction.Changed
+    assert TextEditController.text(t) == "a\u{00E9}\u{0416}!"
+    assert te_test_press(mut t, KEY_DELETE, MOD_NONE) == TextEditAction.Changed
+    assert TextEditController.text(t) == "a\u{00E9}\u{0416}"
+    assert te_test_press(mut t, KEY_DELETE, MOD_NONE) == TextEditAction.None
+
+    // Word navigation and word deletion with mixed ASCII, UTF-8, and punctuation.
+    TextEditController.set_text(mut t, "caf\u{00E9} \u{0416}ab \u{4E2D}\u{1F525}::end")
+    te_test_assert_invariants(t)
+    let _w1: TextEditAction = te_test_press(mut t, KEY_LEFT, MOD_CTRL)
+    assert TextEditController.cursor_char_index(t) == 13u64
+    let _w2: TextEditAction = te_test_press(mut t, KEY_LEFT, MOD_CTRL)
+    assert TextEditController.cursor_char_index(t) == 11u64
+    let _w3: TextEditAction = te_test_press(mut t, KEY_LEFT, MOD_CTRL | MOD_SHIFT)
+    assert TextEditController.selected_text(t) == "\u{4E2D}\u{1F525}"
+    assert te_test_press(mut t, KEY_HOME, MOD_NONE) == TextEditAction.None
+    let _wr1: TextEditAction = te_test_press(mut t, KEY_RIGHT, MOD_CTRL)
+    assert t.cursor == 5u64
+    assert te_test_press(mut t, KEY_DELETE, MOD_CTRL) == TextEditAction.Changed
+    assert TextEditController.text(t) == "caf\u{00E9} \u{4E2D}\u{1F525}::end"
+    assert te_test_press(mut t, KEY_END, MOD_NONE) == TextEditAction.None
+    assert te_test_press(mut t, KEY_BACKSPACE, MOD_CTRL) == TextEditAction.Changed
+    assert TextEditController.text(t) == "caf\u{00E9} \u{4E2D}\u{1F525}::"
+}
+
+test "text_edit_clipboard_shortcuts_and_undo_redo_ring" {
+    let t: TextEditController = TextEditController.new()
+    TextEditController.set_text(mut t, "hello \u{1F525} world")
+    te_test_assert_invariants(t)
+
+    // Ctrl+C / Ctrl+X with no selection are no-ops and do not touch history.
+    assert te_test_press(mut t, KEY_C, MOD_CTRL) == TextEditAction.None
+    assert te_test_press(mut t, KEY_X, MOD_CTRL) == TextEditAction.None
+    assert t.undo_stack.len == 0u64
+
+    // Ctrl+A selects all; Ctrl+C returns Copy payload.
+    assert te_test_press(mut t, KEY_A, MOD_CTRL) == TextEditAction.None
+    assert TextEditController.selected_text(t) == "hello \u{1F525} world"
+    assert te_test_press(mut t, KEY_C, MOD_CTRL) == TextEditAction.Copy("hello \u{1F525} world")
+
+    // Ctrl+X cuts selection and records undo snapshot.
+    TextEditController.move_cursor_to_char(mut t, 6u64)
+    let _s1: TextEditAction = te_test_press(mut t, KEY_RIGHT, MOD_SHIFT)
+    assert te_test_press(mut t, KEY_X, MOD_CTRL) == TextEditAction.Cut("\u{1F525}")
+    assert TextEditController.text(t) == "hello  world"
+    assert t.undo_stack.len == 1u64
+
+    // Ctrl+V requests paste; paste replaces selection and sanitizes CR/LF/NUL/controls/DEL.
+    assert te_test_press(mut t, KEY_V, MOD_CTRL) == TextEditAction.RequestPaste
+    assert te_test_press(mut t, KEY_A, MOD_CTRL) == TextEditAction.None
+    let dirty: str = te_test_str_from_bytes([
+        'a', '\r', '\n', 'b', '\n', 'c', '\r', 'd', 0x00u8, 'e', 0x07u8, 'f', 0x7Fu8, 'g',
+    ])
+    assert TextEditController.paste(mut t, dirty)
+    te_test_assert_invariants(t)
+    assert TextEditController.text(t) == "a b c defg"
+    assert !TextEditController.paste(mut t, "")
+    assert !TextEditController.paste(mut t, te_test_str_from_bytes([0x00u8, 0x01u8, 0x1Fu8, 0x7Fu8]))
+
+    // Enter -> Submit, Escape -> Cancel, Alt/Super/Ctrl+Escape ignored.
+    assert te_test_press(mut t, KEY_ENTER, MOD_NONE) == TextEditAction.Submit
+    assert te_test_press(mut t, KEY_KP_ENTER, MOD_NONE) == TextEditAction.Submit
+    assert te_test_press(mut t, KEY_ESCAPE, MOD_NONE) == TextEditAction.Cancel
+    assert te_test_press(mut t, KEY_ESCAPE, MOD_CTRL) == TextEditAction.None
+    assert te_test_press(mut t, KEY_A, MOD_SUPER) == TextEditAction.None
+    assert te_test_press(mut t, KEY_LEFT, MOD_ALT) == TextEditAction.None
+    assert te_test_press(mut t, KEY_C, MOD_CTRL | MOD_ALT) == TextEditAction.None
+
+    // Undo (Ctrl+Z) and redo (Ctrl+Y and Ctrl+Shift+Z); new edit clears redo.
+    assert te_test_press(mut t, KEY_Z, MOD_CTRL) == TextEditAction.Changed
+    assert TextEditController.text(t) == "hello  world"
+    assert te_test_press(mut t, KEY_Y, MOD_CTRL) == TextEditAction.Changed
+    assert TextEditController.text(t) == "a b c defg"
+    assert te_test_press(mut t, KEY_Z, MOD_CTRL) == TextEditAction.Changed
+    assert te_test_press(mut t, KEY_Z, MOD_CTRL | MOD_SHIFT) == TextEditAction.Changed
+    assert TextEditController.text(t) == "a b c defg"
+    assert te_test_press(mut t, KEY_Z, MOD_CTRL) == TextEditAction.Changed
+    te_test_type_char(mut t, 0x0021u32, true)
+    assert t.redo_stack.len == 0u64
+    assert te_test_press(mut t, KEY_Y, MOD_CTRL) == TextEditAction.None
+
+    // Bounded 32-entry undo ring evicts the oldest snapshots cleanly.
+    TextEditController.set_text(mut t, "")
+    t.scroll_x_px = 42i32
+    let k: u64 = 0u64
+    while k < 40u64 {
+        let cp: u32 = if k < 26u64 { 0x61u32 + k.to_u32() } else { 0x41u32 + (k - 26u64).to_u32() }
+        te_test_type_char(mut t, cp, true)
+        k += 1u64
+    }
+    assert t.buf.len() == 40u64
+    assert t.undo_stack.len == 32u64
+    let full_40: str = TextEditController.text(t)
+    let u: u64 = 0u64
+    while u < 32u64 {
+        assert te_test_press(mut t, KEY_Z, MOD_CTRL) == TextEditAction.Changed
+        u += 1u64
+    }
+    assert te_test_press(mut t, KEY_Z, MOD_CTRL) == TextEditAction.None
+    assert TextEditController.text(t) == "abcdefgh"
+    let r: u64 = 0u64
+    while r < 32u64 {
+        let act: TextEditAction = if (r % 2u64) == 0u64 {
+            te_test_press(mut t, KEY_Y, MOD_CTRL)
+        } else {
+            te_test_press(mut t, KEY_Z, MOD_CTRL | MOD_SHIFT)
+        }
+        assert act == TextEditAction.Changed
+        r += 1u64
+    }
+    assert TextEditController.text(t) == full_40
+    assert te_test_press(mut t, KEY_Y, MOD_CTRL) == TextEditAction.None
+
+    // set_text resets scroll_x_px and clears undo/redo history.
+    TextEditController.set_text(mut t, "reset")
+    assert t.scroll_x_px == 0i32
+    assert t.undo_stack.len == 0u64
+    assert t.redo_stack.len == 0u64
+
+    // Multiline mode: newline on Enter/on_char, CRLF normalization, line-local Home/End.
+    let ml: TextEditController = TextEditController.with_limits(64u32, 64u32, false)
+    assert TextEditController.paste(mut ml, "one\r\ntwo\rthree")
+    te_test_assert_invariants(ml)
+    assert TextEditController.text(ml) == "one\ntwo\nthree"
+    assert te_test_press(mut ml, KEY_HOME, MOD_NONE) == TextEditAction.None
+    assert ml.cursor == 8u64
+    assert te_test_press(mut ml, KEY_HOME, MOD_CTRL) == TextEditAction.None
+    assert ml.cursor == 0u64
+    assert te_test_press(mut ml, KEY_END, MOD_NONE) == TextEditAction.None
+    assert ml.cursor == 3u64
+    assert te_test_press(mut ml, KEY_ENTER, MOD_NONE) == TextEditAction.Changed
+    assert TextEditController.text(ml) == "one\n\ntwo\nthree"
+    assert te_test_press(mut ml, KEY_END, MOD_CTRL) == TextEditAction.None
+    assert ml.cursor == ml.buf.len()
+}
+
+test "text_edit_limits_and_codepoint_rejection" {
+    let t: TextEditController = TextEditController.with_limits(128u32, 128u32, true)
+
+    // Reject all C0 controls (0x00..=0x1F) and DEL (0x7F) in single-line mode.
+    let cp: u32 = 0u32
+    while cp < 0x20u32 {
+        te_test_type_char(mut t, cp, false)
+        cp += 1u32
+    }
+    te_test_type_char(mut t, 0x7Fu32, false)
+
+    // Reject UTF-16 surrogates and codepoints above U+10FFFF.
+    te_test_type_char(mut t, 0xD800u32, false)
+    te_test_type_char(mut t, 0xD9ABu32, false)
+    te_test_type_char(mut t, 0xDBFFu32, false)
+    te_test_type_char(mut t, 0xDC00u32, false)
+    te_test_type_char(mut t, 0xDFFFu32, false)
+    te_test_type_char(mut t, 0x11_0000u32, false)
+    te_test_type_char(mut t, 0x1F_FFFFu32, false)
+    te_test_type_char(mut t, 0xFFFF_FFFFu32, false)
+    assert t.buf.len() == 0u64
+
+    // Accept max valid Unicode scalar U+10FFFF and lowest printable U+0020.
+    te_test_type_char(mut t, 0x0020u32, true)
+    te_test_type_char(mut t, 0x10_FFFFu32, true)
+    assert t.buf.len() == 5u64
+
+    // Zero-cap controller rejects everything without mutating.
+    let z: TextEditController = TextEditController.with_limits(0u32, 0u32, true)
+    te_test_type_char(mut z, 0x0061u32, false)
+    assert !TextEditController.paste(mut z, "abc")
+    TextEditController.set_text(mut z, "abc")
+    assert z.buf.len() == 0u64 && z.cursor == 0u64 && z.anchor == 0u64
+
+    // max_bytes boundary clamping never splits a multi-byte UTF-8 sequence.
+    let bcap: TextEditController = TextEditController.with_limits(5u32, 32u32, true)
+    TextEditController.set_text(mut bcap, "a\u{00E9}\u{1F525}z")
+    te_test_assert_invariants(bcap)
+    assert TextEditController.text(bcap) == "a\u{00E9}"
+    assert bcap.buf.len() == 3u64
+    te_test_type_char(mut bcap, 0x4E2Du32, false)
+    te_test_type_char(mut bcap, 0x0416u32, true)
+    assert bcap.buf.len() == 5u64
+    assert TextEditController.text(bcap) == "a\u{00E9}\u{0416}"
+
+    // Rejecting an oversized paste preserves existing selection intact.
+    TextEditController.move_cursor_to_char(mut bcap, 0u64)
+    let _sel_a: TextEditAction = te_test_press(mut bcap, KEY_RIGHT, MOD_SHIFT)
+    assert !TextEditController.paste(mut bcap, "\u{1F525}")
+    assert TextEditController.text(bcap) == "a\u{00E9}\u{0416}"
+    assert TextEditController.selected_text(bcap) == "a"
+
+    // Replacing a 4-byte emoji with ASCII under max_bytes=4, max_chars=1 succeeds.
+    let exact: TextEditController = TextEditController.with_limits(4u32, 1u32, true)
+    te_test_type_char(mut exact, 0x1F525u32, true)
+    te_test_type_char(mut exact, 0x0078u32, false)
+    let _all: TextEditAction = te_test_press(mut exact, KEY_A, MOD_CTRL)
+    te_test_type_char(mut exact, 0x0078u32, true)
+    assert TextEditController.text(exact) == "x"
+
+    // max_chars boundary clamping with multi-byte paste.
+    let ccap: TextEditController = TextEditController.with_limits(64u32, 3u32, true)
+    assert TextEditController.paste(mut ccap, "\u{00E9}\u{4E2D}\u{1F525}extra")
+    te_test_assert_invariants(ccap)
+    assert TextEditController.text(ccap) == "\u{00E9}\u{4E2D}\u{1F525}"
+    assert ccap.buf.len() == 9u64
+    te_test_type_char(mut ccap, 0x0061u32, false)
+
+    // External mid-codepoint cursor/anchor tampering is clamped safely on next operation.
+    ccap.cursor = 4u64
+    ccap.anchor = 99u64
+    assert TextEditController.selection_range(ccap) == (2u64, 9u64)
+    TextEditController.clear_selection(mut ccap)
+    assert ccap.cursor == 2u64 && ccap.anchor == 2u64
+    te_test_assert_invariants(ccap)
+}
+
+test "text_edit_fuzz_256_cases_utf8_invariants" {
+    let rng: TeTestRng = te_test_rng_new(0x6D61_7272_6F77u64)
+    let cps: [u32; 22] = [
+        0x0000u32, 0x0007u32, 0x0009u32, 0x000Au32, 0x000Du32, 0x001Fu32,
+        0x0020u32, 0x003Au32, 0x005Fu32, 0x0061u32, 0x007Au32, 0x007Fu32,
+        0x00E9u32, 0x0416u32, 0x4E2Du32, 0x1F525u32, 0x10_FFFFu32,
+        0xD800u32, 0xDBFFu32, 0xDC00u32, 0xDFFFu32, 0x11_0000u32,
+    ]
+    let keys: [u32; 16] = [
+        KEY_LEFT, KEY_RIGHT, KEY_HOME, KEY_END,
+        KEY_BACKSPACE, KEY_DELETE, KEY_ENTER, KEY_KP_ENTER,
+        KEY_ESCAPE, KEY_A, KEY_C, KEY_X,
+        KEY_V, KEY_Z, KEY_Y, KEY_SPACE,
+    ]
+    let dirty_clip: str = te_test_str_from_bytes([
+        'x', 0x00u8, '\r', '\n', 0xC3u8, 0xA9u8, 0x7Fu8,
+        0xE4u8, 0xB8u8, 0xADu8, '\n', 0xF0u8, 0x9Fu8, 0x94u8, 0xA5u8,
+    ])
+    let clips: [str; 6] = [
+        "",
+        "hi ",
+        "\u{00E9}\u{0416}\u{4E2D}\u{1F525}",
+        "foo::bar\rbaz",
+        "   ",
+        dirty_clip,
+    ]
+
+    let total_events: u64 = 0u64
+    let total_changes: u64 = 0u64
+    let case_idx: u64 = 0u64
+    while case_idx < 256u64 {
+        let max_b: u32 = te_test_rng_range(mut rng, 0u64, 49u64).to_u32()
+        let max_c: u32 = te_test_rng_range(mut rng, 0u64, 33u64).to_u32()
+        let single: bool = (te_test_rng_next(mut rng) & 1u64) == 0u64
+        let t: TextEditController = TextEditController.with_limits(max_b, max_c, single)
+        te_test_assert_invariants(t)
+
+        let ev: u64 = 0u64
+        while ev < 64u64 {
+            let op: u64 = te_test_rng_range(mut rng, 0u64, 10u64)
+            if op < 4u64 {
+                let ci: u64 = te_test_rng_range(mut rng, 0u64, 22u64)
+                if TextEditController.on_char(mut t, cps[ci]) {
+                    total_changes += 1u64
+                }
+            } else if op < 7u64 {
+                let ki: u64 = te_test_rng_range(mut rng, 0u64, 16u64)
+                let mods: u8 = (te_test_rng_next(mut rng) & 0x3Fu64).to_u8()
+                let act: TextEditAction = TextEditController.on_key(mut t, keys[ki], mods)
+                match act {
+                    TextEditAction.Copy(s) => {
+                        assert s.len() > 0u64
+                        assert std.bytes.is_valid_utf8(s)
+                    },
+                    TextEditAction.Cut(s) => {
+                        assert s.len() > 0u64
+                        assert std.bytes.is_valid_utf8(s)
+                    },
+                    _ => {},
+                }
+            } else if op == 7u64 {
+                let pi: u64 = te_test_rng_range(mut rng, 0u64, 6u64)
+                let _ok: bool = TextEditController.paste(mut t, clips[pi])
+            } else if op == 8u64 {
+                let target: u64 = te_test_rng_range(mut rng, 0u64, 40u64)
+                TextEditController.move_cursor_to_char(mut t, target)
+            } else if (te_test_rng_next(mut rng) & 1u64) == 0u64 {
+                TextEditController.clear_selection(mut t)
+            } else {
+                let pi: u64 = te_test_rng_range(mut rng, 0u64, 6u64)
+                TextEditController.set_text(mut t, clips[pi])
+            }
+            te_test_assert_invariants(t)
+            let snap: str = TextEditController.text(t)
+            assert std.bytes.is_valid_utf8(snap)
+            total_events += 1u64
+            ev += 1u64
+        }
+        case_idx += 1u64
+    }
+    assert case_idx == 256u64
+    assert total_events == 256u64 * 64u64
+    assert total_changes > 0u64
+}
+
+test "keybind_registry_contexts_conflicts_and_escape_consume" {
+    // Full 6x6 symmetry and expected matrix for KeyContext.
+    let ctxs: [KeyContext; 6] = [
+        KeyContext.InGame,
+        KeyContext.Gui,
+        KeyContext.GuiOpen,
+        KeyContext.Universal,
+        KeyContext.TextInput,
+        KeyContext.Any,
+    ]
+    let expected: [bool; 36] = [
+        true,  false, false, true,  false, true,
+        false, true,  true,  true,  false, true,
+        false, true,  true,  true,  false, true,
+        true,  true,  true,  true,  false, true,
+        false, false, false, false, true,  true,
+        true,  true,  true,  true,  true,  true,
+    ]
+    let r: u64 = 0u64
+    while r < 6u64 {
+        let c: u64 = 0u64
+        while c < 6u64 {
+            assert context_overlaps(ctxs[r], ctxs[c]) == expected[r * 6u64 + c]
+            assert context_overlaps(ctxs[r], ctxs[c]) == context_overlaps(ctxs[c], ctxs[r])
+            c += 1u64
+        }
+        r += 1u64
+    }
+
+    let reg: KeybindRegistry = KeybindRegistry.with_capacity(12u64)
+    let k_r: u32 = KeybindRegistry.register(mut reg, "jei.recipes", "JEI", KeyContext.GuiOpen, KeyChord.from_key(KEY_R, MOD_NONE))
+    let k_u: u32 = KeybindRegistry.register(mut reg, "jei.uses", "JEI", KeyContext.Gui, KeyChord.from_key(KEY_U, MOD_NONE))
+    let k_a: u32 = KeybindRegistry.register(mut reg, "jei.bookmark", "JEI", KeyContext.Universal, KeyChord.from_key(KEY_A, MOD_NONE))
+    let k_e: u32 = KeybindRegistry.register(mut reg, "mc.inventory", "Core", KeyContext.InGame, KeyChord.from_key(KEY_E, MOD_NONE))
+    let k_co: u32 = KeybindRegistry.register(mut reg, "jei.toggle", "JEI", KeyContext.Any, KeyChord.from_key(KEY_O, MOD_CTRL))
+    let k_ti: u32 = KeybindRegistry.register(mut reg, "text.complete", "Text", KeyContext.TextInput, KeyChord.from_key(KEY_SPACE, MOD_CTRL))
+    let k_esc: u32 = KeybindRegistry.register(mut reg, "ui.close", "Core", KeyContext.Any, KeyChord.from_key(KEY_ESCAPE, MOD_NONE))
+
+    // InGame: E, A, Ctrl+O fire; R, U, Ctrl+Space suppressed.
+    KeybindRegistry.begin_frame(mut reg, 16u32, 100u64)
+    KeybindRegistry.on_key_event(mut reg, KEY_R, MOD_NONE, false, true, KeyContext.InGame, 100u64)
+    KeybindRegistry.on_key_event(mut reg, KEY_U, MOD_NONE, false, true, KeyContext.InGame, 100u64)
+    KeybindRegistry.on_key_event(mut reg, KEY_A, MOD_NONE, false, true, KeyContext.InGame, 100u64)
+    KeybindRegistry.on_key_event(mut reg, KEY_E, MOD_NONE, false, true, KeyContext.InGame, 100u64)
+    KeybindRegistry.on_key_event(mut reg, KEY_O, MOD_CTRL, false, true, KeyContext.InGame, 100u64)
+    KeybindRegistry.on_key_event(mut reg, KEY_SPACE, MOD_CTRL, false, true, KeyContext.InGame, 100u64)
+    assert !KeybindRegistry.was_tapped(reg, k_r)
+    assert !KeybindRegistry.was_tapped(reg, k_u)
+    assert KeybindRegistry.was_tapped(reg, k_a)
+    assert KeybindRegistry.was_tapped(reg, k_e)
+    assert KeybindRegistry.was_tapped(reg, k_co)
+    assert !KeybindRegistry.was_tapped(reg, k_ti)
+    KeybindRegistry.release_all(mut reg)
+
+    // GuiOpen: R, U, A, Ctrl+O fire; E, Ctrl+Space suppressed.
+    KeybindRegistry.begin_frame(mut reg, 16u32, 200u64)
+    KeybindRegistry.on_key_event(mut reg, KEY_R, MOD_NONE, false, true, KeyContext.GuiOpen, 200u64)
+    KeybindRegistry.on_key_event(mut reg, KEY_U, MOD_NONE, false, true, KeyContext.GuiOpen, 200u64)
+    KeybindRegistry.on_key_event(mut reg, KEY_A, MOD_NONE, false, true, KeyContext.GuiOpen, 200u64)
+    KeybindRegistry.on_key_event(mut reg, KEY_E, MOD_NONE, false, true, KeyContext.GuiOpen, 200u64)
+    KeybindRegistry.on_key_event(mut reg, KEY_O, MOD_CTRL, false, true, KeyContext.GuiOpen, 200u64)
+    KeybindRegistry.on_key_event(mut reg, KEY_SPACE, MOD_CTRL, false, true, KeyContext.GuiOpen, 200u64)
+    assert KeybindRegistry.was_tapped(reg, k_r)
+    assert KeybindRegistry.was_tapped(reg, k_u)
+    assert KeybindRegistry.was_tapped(reg, k_a)
+    assert !KeybindRegistry.was_tapped(reg, k_e)
+    assert KeybindRegistry.was_tapped(reg, k_co)
+    assert !KeybindRegistry.was_tapped(reg, k_ti)
+    KeybindRegistry.release_all(mut reg)
+
+    // TextInput: Ctrl+O and Ctrl+Space fire; R, U, A, E are suppressed.
+    KeybindRegistry.begin_frame(mut reg, 16u32, 300u64)
+    KeybindRegistry.on_key_event(mut reg, KEY_R, MOD_NONE, false, true, KeyContext.TextInput, 300u64)
+    KeybindRegistry.on_key_event(mut reg, KEY_U, MOD_NONE, false, true, KeyContext.TextInput, 300u64)
+    KeybindRegistry.on_key_event(mut reg, KEY_A, MOD_NONE, false, true, KeyContext.TextInput, 300u64)
+    KeybindRegistry.on_key_event(mut reg, KEY_E, MOD_NONE, false, true, KeyContext.TextInput, 300u64)
+    KeybindRegistry.on_key_event(mut reg, KEY_O, MOD_CTRL, false, true, KeyContext.TextInput, 300u64)
+    KeybindRegistry.on_key_event(mut reg, KEY_SPACE, MOD_CTRL, false, true, KeyContext.TextInput, 300u64)
+    assert !KeybindRegistry.was_tapped(reg, k_r)
+    assert !KeybindRegistry.was_tapped(reg, k_u)
+    assert !KeybindRegistry.was_tapped(reg, k_a)
+    assert !KeybindRegistry.was_tapped(reg, k_e)
+    assert KeybindRegistry.was_tapped(reg, k_co)
+    assert KeybindRegistry.was_tapped(reg, k_ti)
+    KeybindRegistry.release_all(mut reg)
+
+    // on_key_event_text_focused matches TextInput semantics.
+    KeybindRegistry.begin_frame(mut reg, 16u32, 350u64)
+    KeybindRegistry.on_key_event_text_focused(mut reg, KEY_R, MOD_NONE, false, true, 350u64)
+    KeybindRegistry.on_key_event_text_focused(mut reg, KEY_O, MOD_CTRL, false, true, 350u64)
+    KeybindRegistry.on_key_event_text_focused(mut reg, KEY_SPACE, MOD_CTRL, false, true, 350u64)
+    assert !KeybindRegistry.was_tapped(reg, k_r)
+    assert KeybindRegistry.was_tapped(reg, k_co)
+    assert KeybindRegistry.was_tapped(reg, k_ti)
+    KeybindRegistry.release_all(mut reg)
+
+    // Conflict queries across GuiOpen, Gui, InGame, TextInput, and Any.
+    let k_r_gui: u32 = KeybindRegistry.register(mut reg, "dup.r_gui", "X", KeyContext.Gui, KeyChord.from_key(KEY_R, MOD_NONE))
+    let k_r_game: u32 = KeybindRegistry.register(mut reg, "dup.r_game", "X", KeyContext.InGame, KeyChord.from_key(KEY_R, MOD_NONE))
+    let k_r_text: u32 = KeybindRegistry.register(mut reg, "dup.r_text", "X", KeyContext.TextInput, KeyChord.from_key(KEY_R, MOD_NONE))
+    let hits: [u32; 4] = [0u32; 4]
+    assert KeybindRegistry.find_conflicts(reg, k_r, mut hits) == 1u32 && hits[0u64] == k_r_gui
+    assert KeybindRegistry.has_conflict(reg, k_r)
+    assert !KeybindRegistry.has_conflict(reg, k_r_game)
+    assert !KeybindRegistry.has_conflict(reg, k_r_text)
+
+    // ESC single-press consume: once per physical press, ignores held repeats and Ctrl+ESC.
+    KeybindRegistry.begin_frame(mut reg, 16u32, 400u64)
+    assert !KeybindRegistry.has_escape(reg)
+    assert !KeybindRegistry.consume_escape(mut reg)
+    KeybindRegistry.on_key_event(mut reg, KEY_ESCAPE, MOD_CTRL, false, true, KeyContext.GuiOpen, 400u64)
+    assert !KeybindRegistry.consume_escape(mut reg)
+    KeybindRegistry.on_key_event(mut reg, KEY_ESCAPE, MOD_NONE, false, false, KeyContext.GuiOpen, 405u64)
+
+    KeybindRegistry.begin_frame(mut reg, 16u32, 420u64)
+    KeybindRegistry.on_key_event_text_focused(mut reg, KEY_ESCAPE, MOD_NONE, false, true, 420u64)
+    assert KeybindRegistry.has_escape(reg)
+    assert KeybindRegistry.consume_escape(mut reg)
+    assert !KeybindRegistry.has_escape(reg)
+    assert !KeybindRegistry.consume_escape(mut reg)
+    // Consuming escape also clears the registered unmodified ESC binding tap.
+    assert !KeybindRegistry.was_tapped(reg, k_esc)
+    // Repeated press while still held does not re-arm on same or next frame.
+    KeybindRegistry.on_key_event(mut reg, KEY_ESCAPE, MOD_NONE, false, true, KeyContext.GuiOpen, 430u64)
+    assert !KeybindRegistry.consume_escape(mut reg)
+    KeybindRegistry.begin_frame(mut reg, 16u32, 446u64)
+    KeybindRegistry.on_key_event(mut reg, KEY_ESCAPE, MOD_NONE, false, true, KeyContext.GuiOpen, 446u64)
+    assert !KeybindRegistry.consume_escape(mut reg)
+
+    // Releasing and pressing again re-arms; consume_tap also clears escape_pending.
+    KeybindRegistry.on_key_event(mut reg, KEY_ESCAPE, MOD_NONE, false, false, KeyContext.GuiOpen, 450u64)
+    KeybindRegistry.begin_frame(mut reg, 16u32, 466u64)
+    KeybindRegistry.on_key_event(mut reg, KEY_ESCAPE, MOD_NONE, false, true, KeyContext.GuiOpen, 466u64)
+    assert KeybindRegistry.consume_tap(mut reg, k_esc)
+    assert !KeybindRegistry.consume_tap(mut reg, k_esc)
+    assert !KeybindRegistry.consume_escape(mut reg)
+
+    // Unconsumed ESC expires at next begin_frame, and release_all resets escape_down.
+    KeybindRegistry.release_all(mut reg)
+    KeybindRegistry.begin_frame(mut reg, 16u32, 490u64)
+    KeybindRegistry.on_key_event(mut reg, KEY_ESCAPE, MOD_NONE, false, true, KeyContext.InGame, 490u64)
+    assert KeybindRegistry.has_escape(reg)
+    KeybindRegistry.begin_frame(mut reg, 16u32, 506u64)
+    assert !KeybindRegistry.has_escape(reg)
+    assert !KeybindRegistry.consume_escape(mut reg)
+}
+
+test "slot_gesture_all_nine_minecraft_actions" {
+    let g: SlotGesture = SlotGesture.new()
+
+    // 1. Left/right click (empty and held cursor).
+    SlotGesture.on_mouse_down(mut g, 2u32, MOUSE_BTN_LEFT, MOD_NONE, 0i64)
+    assert SlotGesture.on_mouse_up(mut g).kind == SlotActionKind.PickupAll
+    SlotGesture.on_mouse_down(mut g, 2u32, MOUSE_BTN_RIGHT, MOD_NONE, 0i64)
+    assert SlotGesture.on_mouse_up(mut g).kind == SlotActionKind.PickupHalf
+    SlotGesture.on_mouse_down(mut g, 2u32, MOUSE_BTN_LEFT, MOD_NONE, 8i64)
+    assert SlotGesture.on_mouse_up(mut g).kind == SlotActionKind.PlaceAll
+    SlotGesture.on_mouse_down(mut g, 2u32, MOUSE_BTN_RIGHT, MOD_NONE, 8i64)
+    assert SlotGesture.on_mouse_up(mut g).kind == SlotActionKind.PlaceOne
+
+    // 2. Shift-left and shift-right quick move.
+    SlotGesture.on_mouse_down(mut g, 5u32, MOUSE_BTN_LEFT, MOD_SHIFT, 0i64)
+    let qml: SlotAction = SlotGesture.on_mouse_up(mut g)
+    assert qml.valid && qml.kind == SlotActionKind.QuickMove && qml.button == MOUSE_BTN_LEFT
+    SlotGesture.on_mouse_down(mut g, 5u32, MOUSE_BTN_RIGHT, MOD_SHIFT, 4i64)
+    let qmr: SlotAction = SlotGesture.on_mouse_up(mut g)
+    assert qmr.valid && qmr.kind == SlotActionKind.QuickMove && qmr.button == MOUSE_BTN_RIGHT
+
+    // 3. Number key 1..9 hotbar swap.
+    let i: u32 = 0u32
+    while i < 9u32 {
+        let act: SlotAction = SlotGesture.on_key(14u32, KEY_1 + i, MOD_NONE)
+        assert act.valid && act.kind == SlotActionKind.SwapHotbar && act.slot == 14u32 && act.button == i
+        i += 1u32
+    }
+    assert !SlotGesture.on_key(SLOT_OUTSIDE, KEY_1, MOD_NONE).valid
+    assert !SlotGesture.on_key(14u32, KEY_0, MOD_NONE).valid
+    assert !SlotGesture.on_key(14u32, KEY_1, MOD_CTRL).valid
+
+    // 4. Offhand F swap.
+    let off_fn: SlotAction = SlotGesture.offhand_swap(14u32)
+    assert off_fn.valid && off_fn.kind == SlotActionKind.SwapOffhand && off_fn.button == OFFHAND_SLOT_BUTTON
+    let off_key: SlotAction = SlotGesture.on_key(14u32, KEY_F, MOD_NONE)
+    assert off_key.valid && off_key.kind == SlotActionKind.SwapOffhand && off_key.slot == 14u32 && off_key.button == 40u32
+    assert !SlotGesture.offhand_swap(SLOT_OUTSIDE).valid
+    assert !SlotGesture.on_key(SLOT_OUTSIDE, KEY_F, MOD_NONE).valid
+    assert !SlotGesture.on_key(14u32, KEY_F, MOD_CTRL).valid
+    assert !SlotGesture.on_key(14u32, KEY_F, MOD_ALT).valid
+
+    // 5. Middle-click clone.
+    SlotGesture.on_mouse_down(mut g, 6u32, MOUSE_BTN_MIDDLE, MOD_NONE, 0i64)
+    assert SlotGesture.on_mouse_up(mut g).kind == SlotActionKind.CloneCreative
+
+    // 6. Q / Ctrl+Q throw one / stack.
+    let q1: SlotAction = SlotGesture.on_key(9u32, KEY_Q, MOD_NONE)
+    assert q1.valid && q1.kind == SlotActionKind.DropOne && q1.slot == 9u32
+    let qs: SlotAction = SlotGesture.on_key(9u32, KEY_Q, MOD_CTRL)
+    assert qs.valid && qs.kind == SlotActionKind.DropStack && qs.slot == 9u32
+    assert !SlotGesture.on_key(9u32, KEY_Q, MOD_ALT).valid
+    assert !SlotGesture.on_key(9u32, KEY_Q, MOD_SUPER).valid
+    assert !SlotGesture.on_key(SLOT_OUTSIDE, KEY_Q, MOD_NONE).valid
+
+    // 7. Double-click collect (cancelled press disarms the latch).
+    SlotGesture.on_mouse_down(mut g, 7u32, MOUSE_BTN_LEFT, MOD_NONE, 0i64)
+    assert SlotGesture.on_mouse_up_at(mut g, 1000u64).kind == SlotActionKind.PickupAll
+    SlotGesture.on_mouse_down(mut g, 7u32, MOUSE_BTN_LEFT, MOD_NONE, 1i64)
+    assert SlotGesture.on_mouse_up_at(mut g, 1150u64).kind == SlotActionKind.PickupAllMatching
+    SlotGesture.on_mouse_down(mut g, 7u32, MOUSE_BTN_LEFT, MOD_NONE, 0i64)
+    assert SlotGesture.on_mouse_up_at(mut g, 2000u64).kind == SlotActionKind.PickupAll
+    SlotGesture.on_mouse_down(mut g, 7u32, MOUSE_BTN_LEFT, MOD_NONE, 0i64)
+    SlotGesture.cancel(mut g)
+    SlotGesture.on_mouse_down(mut g, 7u32, MOUSE_BTN_LEFT, MOD_NONE, 0i64)
+    assert SlotGesture.on_mouse_up_at(mut g, 2050u64).kind == SlotActionKind.PickupAll
+
+    // 8. Left-drag even split.
+    SlotGesture.on_mouse_down(mut g, 0u32, MOUSE_BTN_LEFT, MOD_NONE, 64i64)
+    assert SlotGesture.on_hover(mut g, 1u32, 36u32)
+    assert SlotGesture.on_hover(mut g, 2u32, 36u32)
+    let even: SlotAction = SlotGesture.on_mouse_up(mut g)
+    assert even.valid && even.kind == SlotActionKind.QuickCraft && even.drag_mode == DragMode.EvenSplit
+    assert even.per_slot == 21i64 && even.remainder == 1i64 && even.slots.len() == 3u64
+
+    // 9. Right-drag one-per-slot.
+    SlotGesture.on_mouse_down(mut g, 10u32, MOUSE_BTN_RIGHT, MOD_NONE, 10i64)
+    assert SlotGesture.on_hover(mut g, 11u32, 36u32)
+    assert SlotGesture.on_hover(mut g, 12u32, 36u32)
+    assert SlotGesture.on_hover(mut g, 13u32, 36u32)
+    let one: SlotAction = SlotGesture.on_mouse_up(mut g)
+    assert one.valid && one.kind == SlotActionKind.QuickCraft && one.drag_mode == DragMode.SingleEach
+    assert one.per_slot == 1i64 && one.remainder == 6i64 && one.slots.len() == 4u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn te_test_zero_alloc_kernel(mut t: TextEditController, mut reg: KeybindRegistry) -> u64 {
+    let acc: u64 = TextEditController.cursor_char_index(t)
+    TextEditController.move_cursor_to_char(mut t, 2u64)
+    if !TextEditController.has_selection(t) { acc += 1u64 }
+    let _a: TextEditAction = TextEditController.on_key(mut t, KEY_RIGHT, MOD_SHIFT | MOD_CTRL)
+    let _b: TextEditAction = TextEditController.on_key(mut t, KEY_LEFT, MOD_CTRL)
+    let _c: TextEditAction = TextEditController.on_key(mut t, KEY_HOME, MOD_NONE)
+    let _d: TextEditAction = TextEditController.on_key(mut t, KEY_END, MOD_NONE)
+    let _e: TextEditAction = TextEditController.on_key(mut t, KEY_A, MOD_CTRL)
+    TextEditController.clear_selection(mut t)
+
+    KeybindRegistry.begin_frame(mut reg, 16u32, 100u64)
+    KeybindRegistry.on_key_event(mut reg, KEY_ESCAPE, MOD_NONE, false, true, KeyContext.TextInput, 100u64)
+    if KeybindRegistry.consume_escape(mut reg) { acc += 2u64 }
+    KeybindRegistry.on_key_event(mut reg, KEY_ESCAPE, MOD_NONE, false, false, KeyContext.GuiOpen, 110u64)
+    if KeybindRegistry.has_conflict(reg, 0u32) { acc += 4u64 }
+    let off: SlotAction = SlotGesture.on_key(3u32, KEY_F, MOD_NONE)
+    if off.valid && off.kind == SlotActionKind.SwapOffhand { acc += 8u64 }
+    acc
+}
+
+test "text_edit_and_registry_zero_alloc_hot_paths" {
+    let t: TextEditController = TextEditController.new()
+    TextEditController.set_text(mut t, "alpha \u{00E9}\u{0416} \u{4E2D}\u{1F525} omega")
+    let reg: KeybindRegistry = KeybindRegistry.with_capacity(4u64)
+    let _a: u32 = KeybindRegistry.register(mut reg, "a", "Cat", KeyContext.Gui, KeyChord.from_key(KEY_R, MOD_NONE))
+    let _b: u32 = KeybindRegistry.register(mut reg, "b", "Cat", KeyContext.GuiOpen, KeyChord.from_key(KEY_R, MOD_NONE))
+    let res: u64 = te_test_zero_alloc_kernel(mut t, mut reg)
+    assert res > 0u64
+}

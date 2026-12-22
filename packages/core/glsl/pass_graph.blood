@@ -1,0 +1,750 @@
+namespace glsl
+
+// Canonical OptiFine/Iris shader stage discovery, dimension folder override lookup,
+// stage inheritance fallback resolution, lazy MRT usage masks, and ping-pong tracking.
+
+/// `used_shadow_mask` bit 0: `shadow` / `shadowtex0` / `watershadow` depth texture.
+pub const SHADOW_TEX0_BIT: u8 = 1u8
+/// `used_shadow_mask` bit 1: `shadowtex1` (no-translucent depth texture).
+pub const SHADOW_TEX1_BIT: u8 = 2u8
+/// `used_shadow_mask` bit 2: `shadowcolor` / `shadowcolor0` color attachment.
+pub const SHADOW_COLOR0_BIT: u8 = 4u8
+/// `used_shadow_mask` bit 3: `shadowcolor1` color attachment.
+pub const SHADOW_COLOR1_BIT: u8 = 8u8
+
+/// `used_depth_mask` bit 0: `depthtex0` (all geometry).
+pub const DEPTH_TEX0_BIT: u8 = 1u8
+/// `used_depth_mask` bit 1: `depthtex1` (pre-translucent geometry).
+pub const DEPTH_TEX1_BIT: u8 = 2u8
+/// `used_depth_mask` bit 2: `depthtex2` (pre-hand geometry).
+pub const DEPTH_TEX2_BIT: u8 = 4u8
+
+/// Coarse execution phase of a shader pass within the frame graph.
+@derive(Copy, Eq)
+pub enum PassKind {
+    /// Shadow-map geometry pass (`shadow`, `shadow_solid`, `shadow_cutout`, `shadow_water`).
+    Shadow,
+    /// Post-shadow fullscreen compute/composite pass (`shadowcomp`..`shadowcomp99`).
+    ShadowComp,
+    /// Pre-gbuffer fullscreen preparation pass (`prepare`..`prepare99`).
+    Prepare,
+    /// World/entity/sky/hand geometry pass (`gbuffers_*`).
+    Gbuffers,
+    /// Post-opaque fullscreen lighting pass (`deferred`..`deferred99`).
+    Deferred,
+    /// Post-translucent fullscreen post-processing pass (`composite`..`composite99`).
+    Composite,
+    /// Final tonemap/present pass writing to the host backbuffer (`final`).
+    Final,
+}
+
+/// Mapping from a canonical stage name to the concrete `ShaderPass` index that executes it.
+@derive(Eq)
+pub struct StageBinding {
+    /// Requested canonical stage name (for example `"gbuffers_terrain_solid"`).
+    pub stage: str,
+    /// Execution phase of `stage`.
+    pub kind: PassKind,
+    /// Index into `CompiledPassGraph.passes` for the resolved shader program.
+    pub pass_index: u32,
+    /// Concrete stage name providing the program (for example `"gbuffers_basic"`).
+    pub resolved_stage: str,
+    /// `true` when `stage` inherited its program via the fallback chain.
+    pub is_fallback: bool,
+}
+
+/// Single concrete shader pass ready for GPU compilation and frame-graph execution.
+pub struct ShaderPass {
+    /// Canonical stage name (for example `"gbuffers_terrain"`, `"composite1"`, `"final"`).
+    pub stage: str,
+    /// Execution phase classification.
+    pub kind: PassKind,
+    /// `true` when at least one shader source came from `shaders/world<dim_id>/`.
+    pub is_dim_override: bool,
+    /// Canonical pack path of the vertex shader (`.vsh`).
+    pub vertex_path: str,
+    /// Canonical pack path of the fragment shader (`.fsh`).
+    pub fragment_path: str,
+    /// Optional canonical pack path of the geometry shader (`.gsh`).
+    pub geometry_path: Option<str>,
+    /// Preprocessed vertex shader GLSL source with option overrides applied.
+    pub vertex_src: str,
+    /// Preprocessed fragment shader GLSL source with option overrides applied.
+    pub fragment_src: str,
+    /// Optional preprocessed geometry shader GLSL source with option overrides applied.
+    pub geometry_src: Option<str>,
+    /// `#line` source-string file table for `vertex_src`.
+    pub vertex_files: Vec<str>,
+    /// `#line` source-string file table for `fragment_src`.
+    pub fragment_files: Vec<str>,
+    /// Logical `colortex` (or `shadowcolor` for `Shadow`/`ShadowComp`) target per MRT slot, or `-1`.
+    pub draw_buffers: [i8; 8],
+    /// Number of active slots in `draw_buffers` (`0..=8`).
+    pub draw_buffer_count: u8,
+    /// Bitmask of `colortex0..15` flipped (`main <-> alt`) immediately after this pass runs.
+    pub flip_mask: u16,
+    /// Cumulative ping-pong parity bitmask before this pass executes (`0` = `main`, `1` = `alt`).
+    pub flip_state_before: u16,
+    /// Cumulative ping-pong parity bitmask after this pass executes (`flip_state_before ^ flip_mask`).
+    pub flip_state_after: u16,
+    /// Bitmask of `colortex0..15` sampled by this pass's shader stages.
+    pub read_colortex_mask: u16,
+    /// Bitmask of `colortex0..15` written by this pass's `draw_buffers`.
+    pub write_colortex_mask: u16,
+    /// Bitmask of shadow textures sampled or written (`SHADOW_*_BIT`).
+    pub shadow_mask: u8,
+    /// Bitmask of depth textures sampled (`DEPTH_*_BIT`).
+    pub depth_mask: u8,
+    /// Optional pass-level alpha test override from `shaders.properties`.
+    pub alpha_test: Option<PassAlphaTest>,
+    /// Optional pass-level blend override (`buffer == -1`) from `shaders.properties`.
+    pub blend: Option<PassBlend>,
+}
+
+/// Topologically ordered executable shaderpack pass graph for a single dimension and option set.
+pub struct CompiledPassGraph {
+    /// Target dimension ID (`0` Overworld, `-1` Nether, `1` End, or custom).
+    pub dim_id: i32,
+    /// Concrete shader passes actually provided by the pack, in canonical execution order.
+    pub passes: Vec<ShaderPass>,
+    /// Every canonical stage resolved through exact match or inheritance fallback, in execution order.
+    pub stage_bindings: Vec<StageBinding>,
+    /// Parsed `shaders/shaders.properties` settings.
+    pub props: ShaderProps,
+    /// Parsed `shaders/block.properties` `mc_Entity.x` table.
+    pub blocks: BlockIdTable,
+    /// Discovered configurable shaderpack options in deterministic path order.
+    pub options: Vec<ShaderOption>,
+    /// Extracted OptiFine/Iris `const` pipeline configuration directives.
+    pub consts: ConstDirectives,
+    /// Bitmask of `colortex0..15` actually read or written by at least one pass.
+    pub used_colortex_mask: u16,
+    /// Bitmask of `colortex0..15` flipped by at least one pass (requiring an `alt` texture).
+    pub any_flipped_mask: u16,
+    /// Bitmask of shadow textures used across the graph (`SHADOW_*_BIT`).
+    pub used_shadow_mask: u8,
+    /// Bitmask of depth textures used across the graph (`DEPTH_*_BIT`).
+    pub used_depth_mask: u8,
+    /// Resolved OpenGL internal format (`u16`) for `colortex0..15`.
+    pub colortex_formats: [u16; 16],
+}
+
+/// Returns the number of concrete shader passes in `graph`.
+pub fn CompiledPassGraph.pass_count(graph: CompiledPassGraph) -> u64 {
+    graph.passes.len()
+}
+
+/// Returns `true` when `graph` contains at least one `.Shadow` pass.
+pub fn CompiledPassGraph.has_shadow_pass(graph: CompiledPassGraph) -> bool {
+    let i: u64 = 0u64
+    while i < graph.passes.len() {
+        if graph.passes[i].kind == .Shadow {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns the index into `graph.passes` for an exact concrete `stage` match, or `.None`.
+pub fn CompiledPassGraph.find_exact_pass(graph: CompiledPassGraph, stage: str) -> Option<u32> {
+    let i: u64 = 0u64
+    while i < graph.passes.len() {
+        if graph.passes[i].stage == stage {
+            return .Some(i.to_u32())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Resolves `stage` to a concrete `graph.passes` index using the canonical OptiFine/Iris
+/// stage inheritance fallback chain (for example `gbuffers_terrain_solid -> gbuffers_terrain
+/// -> gbuffers_textured_lit -> gbuffers_textured -> gbuffers_basic`).
+pub fn CompiledPassGraph.resolve_stage(graph: CompiledPassGraph, stage: str) -> Option<u32> {
+    let cur: str = stage.clone()
+    let hops: u32 = 0u32
+    while hops < 16u32 {
+        if graph.find_exact_pass(cur) is .Some(idx) {
+            return .Some(idx)
+        }
+        match stage_fallback_name(cur) {
+            .Some(parent) => cur = move parent,
+            .None => return .None,
+        }
+        hops += 1u32
+    }
+    .None
+}
+
+/// Returns the cloned `StageBinding` for `stage` if it resolves to a concrete pass.
+pub fn CompiledPassGraph.resolve_stage_binding(
+    graph: CompiledPassGraph,
+    stage: str,
+) -> Option<StageBinding> {
+    let i: u64 = 0u64
+    while i < graph.stage_bindings.len() {
+        if graph.stage_bindings.get_view(i) is .Some(b) {
+            if b.stage == stage {
+                return .Some(StageBinding {
+                    stage: b.stage.clone(),
+                    kind: b.kind,
+                    pass_index: b.pass_index,
+                    resolved_stage: b.resolved_stage.clone(),
+                    is_fallback: b.is_fallback,
+                })
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Returns the immediate parent stage in the canonical OptiFine/Iris inheritance chain,
+/// or `.None` for root stages (`gbuffers_basic`, `shadow`, `shadowcomp*`, `prepare*`,
+/// `deferred*`, `composite*`, `final`).
+pub fn stage_fallback_name(stage: str) -> Option<str> {
+    if stage == "shadow_solid" || stage == "shadow_cutout" || stage == "shadow_water" {
+        .Some("shadow")
+    } else if stage == "gbuffers_terrain_solid"
+        || stage == "gbuffers_terrain_cutout_mip"
+        || stage == "gbuffers_terrain_cutout"
+        || stage == "gbuffers_damagedblock"
+        || stage == "gbuffers_block"
+    {
+        .Some("gbuffers_terrain")
+    } else if stage == "gbuffers_terrain"
+        || stage == "gbuffers_item"
+        || stage == "gbuffers_entities"
+        || stage == "gbuffers_hand"
+        || stage == "gbuffers_water"
+        || stage == "gbuffers_weather"
+    {
+        .Some("gbuffers_textured_lit")
+    } else if stage == "gbuffers_entities_glowing" {
+        .Some("gbuffers_entities")
+    } else if stage == "gbuffers_hand_water" {
+        .Some("gbuffers_water")
+    } else if stage == "gbuffers_beaconbeam"
+        || stage == "gbuffers_armor_glint"
+        || stage == "gbuffers_spidereyes"
+        || stage == "gbuffers_clouds"
+        || stage == "gbuffers_skytextured"
+        || stage == "gbuffers_textured_lit"
+    {
+        .Some("gbuffers_textured")
+    } else if stage == "gbuffers_textured" || stage == "gbuffers_skybasic" {
+        .Some("gbuffers_basic")
+    } else {
+        .None
+    }
+}
+
+/// Static stage candidate queued in canonical execution order.
+priv struct StageCandidate {
+    pub name: str,
+    pub kind: PassKind,
+}
+
+/// Appends `base`, `base1`, ..., `base99` candidates to `out` when present in `files`.
+priv fn push_numbered_stages(
+    files: SourceMap,
+    dim_prefix: str,
+    base: str,
+    kind: PassKind,
+    mut out: Vec<StageCandidate>,
+) {
+    if stage_pair_exists(files, dim_prefix, base) {
+        out.push(StageCandidate { name: base.clone(), kind: kind })
+    }
+    let i: u64 = 1u64
+    while i <= 99u64 {
+        let name: str = concat_str_u64(base, i)
+        if stage_pair_exists(files, dim_prefix, name) {
+            out.push(StageCandidate { name: move name, kind: kind })
+        }
+        i += 1u64
+    }
+}
+
+/// Returns `true` when both `<stage>.vsh` and `<stage>.fsh` exist in `dim_prefix` or `shaders/`.
+priv fn stage_pair_exists(files: SourceMap, dim_prefix: str, stage: str) -> bool {
+    let has_v: bool = files.contains(concat3(dim_prefix, stage, ".vsh"))
+        || files.contains(concat3("shaders/", stage, ".vsh"))
+    if !has_v {
+        return false
+    }
+    files.contains(concat3(dim_prefix, stage, ".fsh"))
+        || files.contains(concat3("shaders/", stage, ".fsh"))
+}
+
+/// Returns the ordered list of canonical stages (plus existing numbered stages `..99`).
+priv fn canonical_stage_order(files: SourceMap, dim_prefix: str) -> Vec<StageCandidate> {
+    let out: Vec<StageCandidate> = Vec.new<StageCandidate>()
+    out.push(StageCandidate { name: "shadow", kind: .Shadow })
+    out.push(StageCandidate { name: "shadow_solid", kind: .Shadow })
+    out.push(StageCandidate { name: "shadow_cutout", kind: .Shadow })
+    out.push(StageCandidate { name: "shadow_water", kind: .Shadow })
+
+    push_numbered_stages(files, dim_prefix, "shadowcomp", .ShadowComp, mut out)
+    push_numbered_stages(files, dim_prefix, "prepare", .Prepare, mut out)
+
+    out.push(StageCandidate { name: "gbuffers_basic", kind: .Gbuffers })
+    out.push(StageCandidate { name: "gbuffers_skybasic", kind: .Gbuffers })
+    out.push(StageCandidate { name: "gbuffers_skytextured", kind: .Gbuffers })
+    out.push(StageCandidate { name: "gbuffers_clouds", kind: .Gbuffers })
+    out.push(StageCandidate { name: "gbuffers_terrain", kind: .Gbuffers })
+    out.push(StageCandidate { name: "gbuffers_terrain_solid", kind: .Gbuffers })
+    out.push(StageCandidate { name: "gbuffers_terrain_cutout_mip", kind: .Gbuffers })
+    out.push(StageCandidate { name: "gbuffers_terrain_cutout", kind: .Gbuffers })
+    out.push(StageCandidate { name: "gbuffers_damagedblock", kind: .Gbuffers })
+    out.push(StageCandidate { name: "gbuffers_block", kind: .Gbuffers })
+    out.push(StageCandidate { name: "gbuffers_beaconbeam", kind: .Gbuffers })
+    out.push(StageCandidate { name: "gbuffers_item", kind: .Gbuffers })
+    out.push(StageCandidate { name: "gbuffers_entities", kind: .Gbuffers })
+    out.push(StageCandidate { name: "gbuffers_entities_glowing", kind: .Gbuffers })
+    out.push(StageCandidate { name: "gbuffers_armor_glint", kind: .Gbuffers })
+    out.push(StageCandidate { name: "gbuffers_spidereyes", kind: .Gbuffers })
+    out.push(StageCandidate { name: "gbuffers_textured", kind: .Gbuffers })
+    out.push(StageCandidate { name: "gbuffers_textured_lit", kind: .Gbuffers })
+
+    push_numbered_stages(files, dim_prefix, "deferred", .Deferred, mut out)
+
+    out.push(StageCandidate { name: "gbuffers_water", kind: .Gbuffers })
+    out.push(StageCandidate { name: "gbuffers_weather", kind: .Gbuffers })
+    out.push(StageCandidate { name: "gbuffers_hand", kind: .Gbuffers })
+    out.push(StageCandidate { name: "gbuffers_hand_water", kind: .Gbuffers })
+
+    push_numbered_stages(files, dim_prefix, "composite", .Composite, mut out)
+
+    out.push(StageCandidate { name: "final", kind: .Final })
+    out
+}
+
+/// Resolved file path with a flag indicating whether it came from the dimension override folder.
+priv struct ResolvedStageFile {
+    pub path: str,
+    pub from_dim: bool,
+}
+
+/// Looks up `<stage><ext>` in `dim_prefix` first, then falls back to `"shaders/"`.
+priv fn pick_stage_file(
+    files: SourceMap,
+    dim_prefix: str,
+    stage: str,
+    ext: str,
+) -> Option<ResolvedStageFile> {
+    let dp: str = concat3(dim_prefix, stage, ext)
+    if files.contains(dp) {
+        return .Some(ResolvedStageFile { path: move dp, from_dim: true })
+    }
+    let rp: str = concat3("shaders/", stage, ext)
+    if files.contains(rp) {
+        return .Some(ResolvedStageFile { path: move rp, from_dim: false })
+    }
+    .None
+}
+
+/// Accumulated sampler usage bitmasks for a single pass.
+@derive(Copy, Eq)
+priv struct SamplerMasks {
+    pub colortex: u16,
+    pub shadow: u8,
+    pub depth: u8,
+}
+
+/// Returns `true` when `ident` is a `sampler*` GLSL type keyword.
+priv fn is_sampler_type_ident(ident: [u8]) -> bool {
+    std.bytes.eq(ident, "sampler2D")
+        || std.bytes.eq(ident, "sampler2DShadow")
+        || std.bytes.eq(ident, "isampler2D")
+        || std.bytes.eq(ident, "usampler2D")
+        || std.bytes.eq(ident, "sampler2DArray")
+        || std.bytes.eq(ident, "sampler2DArrayShadow")
+        || std.bytes.eq(ident, "sampler3D")
+        || std.bytes.eq(ident, "sampler1D")
+        || std.bytes.eq(ident, "samplerCube")
+}
+
+/// Records an unambiguous or sampler-context identifier into `masks`.
+priv fn record_sampler_ident(ident: [u8], in_sampler_ctx: bool, mut masks: SamplerMasks) {
+    if starts_at(ident, 0u64, "colortex") && ident.len() > 8u64 {
+        if parse_u64_strict(ident[8u64..ident.len()]) is .Some(idx) {
+            if idx <= 15u64 {
+                masks.colortex = masks.colortex | (1u16 << idx.to_u16())
+            }
+        }
+        return
+    }
+    if std.bytes.eq(ident, "shadowtex0") {
+        masks.shadow = masks.shadow | SHADOW_TEX0_BIT
+    } else if std.bytes.eq(ident, "shadowtex1") {
+        masks.shadow = masks.shadow | SHADOW_TEX1_BIT
+    } else if std.bytes.eq(ident, "shadowcolor") || std.bytes.eq(ident, "shadowcolor0") {
+        masks.shadow = masks.shadow | SHADOW_COLOR0_BIT
+    } else if std.bytes.eq(ident, "shadowcolor1") {
+        masks.shadow = masks.shadow | SHADOW_COLOR1_BIT
+    } else if starts_at(ident, 0u64, "shadowcolor") && ident.len() > 11u64 {
+        if parse_u64_strict(ident[11u64..ident.len()]) is .Some(idx) {
+            if idx <= 5u64 {
+                masks.shadow = masks.shadow | (1u8 << (2u8 + idx.to_u8()))
+            }
+        }
+    } else if std.bytes.eq(ident, "depthtex0") {
+        masks.depth = masks.depth | DEPTH_TEX0_BIT
+    } else if std.bytes.eq(ident, "depthtex1") {
+        masks.depth = masks.depth | DEPTH_TEX1_BIT
+    } else if std.bytes.eq(ident, "depthtex2") {
+        masks.depth = masks.depth | DEPTH_TEX2_BIT
+    } else if std.bytes.eq(ident, "gaux1") {
+        masks.colortex = masks.colortex | (1u16 << 4u16)
+    } else if std.bytes.eq(ident, "gaux2") {
+        masks.colortex = masks.colortex | (1u16 << 5u16)
+    } else if std.bytes.eq(ident, "gaux3") {
+        masks.colortex = masks.colortex | (1u16 << 6u16)
+    } else if std.bytes.eq(ident, "gaux4") {
+        masks.colortex = masks.colortex | (1u16 << 7u16)
+    } else if in_sampler_ctx {
+        // Short legacy aliases can collide with local GLSL variables (for example `float shadow`).
+        if std.bytes.eq(ident, "shadow") || std.bytes.eq(ident, "watershadow") {
+            masks.shadow = masks.shadow | SHADOW_TEX0_BIT
+        } else if std.bytes.eq(ident, "gcolor") {
+            masks.colortex = masks.colortex | (1u16 << 0u16)
+        } else if std.bytes.eq(ident, "gdepth") {
+            masks.colortex = masks.colortex | (1u16 << 1u16)
+        } else if std.bytes.eq(ident, "gnormal") {
+            masks.colortex = masks.colortex | (1u16 << 2u16)
+        } else if std.bytes.eq(ident, "composite") {
+            masks.colortex = masks.colortex | (1u16 << 3u16)
+        }
+    }
+}
+
+/// Scans non-comment GLSL source `src` for `colortex`, `shadowtex`, `shadowcolor`, `depthtex`,
+/// and legacy OptiFine sampler references.
+priv fn scan_sampler_usage(src: str, mut masks: SamplerMasks) {
+    let raw: [u8] = src
+    let n: u64 = raw.len()
+    let i: u64 = 0u64
+    let in_block: bool = false
+    let expect_sampler_name: bool = false
+    let after_texture_call: bool = false
+
+    while i < n {
+        if in_block {
+            if is_block_close_at(raw, i, n) {
+                in_block = false
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        } else if is_line_comment_at(raw, i, n) {
+            let nl: u64 = std.bytes.find_byte(raw, i + 2u64, n, 10u8)
+            i = if nl < n { nl + 1u64 } else { n }
+        } else if is_block_open_at(raw, i, n) {
+            in_block = true
+            i += 2u64
+        } else if is_ident_start(raw[i]) {
+            let end: u64 = scan_ident_end(raw, i, n)
+            let ident: [u8] = raw[i..end]
+            if is_sampler_type_ident(ident) {
+                expect_sampler_name = true
+                after_texture_call = false
+            } else {
+                let in_ctx: bool = expect_sampler_name || after_texture_call
+                record_sampler_ident(ident, in_ctx, mut masks)
+                expect_sampler_name = false
+                after_texture_call = starts_at(ident, 0u64, "texture")
+                    || std.bytes.eq(ident, "texelFetch")
+                    || std.bytes.eq(ident, "shadow2D")
+                    || std.bytes.eq(ident, "shadow2DProj")
+            }
+            i = end
+        } else {
+            let c: u8 = raw[i]
+            if c == ';' || c == ')' || c == '{' || c == '}' {
+                expect_sampler_name = false
+                after_texture_call = false
+            } else if c != '(' && !is_ws(c) {
+                after_texture_call = false
+                if c != ',' {
+                    expect_sampler_name = false
+                }
+            }
+            i += 1u64
+        }
+    }
+}
+
+/// Returns the cloned pass-level `PassAlphaTest` for `stage`, or `.None`.
+priv fn find_pass_alpha_test(props: ShaderProps, stage: str) -> Option<PassAlphaTest> {
+    let i: u64 = 0u64
+    while i < props.alpha_tests.len() {
+        if props.alpha_tests.get_view(i) is .Some(a) {
+            if a.pass == stage {
+                return .Some(PassAlphaTest {
+                    pass: a.pass.clone(),
+                    func: a.func,
+                    reference: a.reference,
+                })
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Returns the cloned pass-level `PassBlend` (`buffer == -1`) for `stage`, or `.None`.
+priv fn find_pass_blend(props: ShaderProps, stage: str) -> Option<PassBlend> {
+    let i: u64 = 0u64
+    while i < props.blends.len() {
+        if props.blends.get_view(i) is .Some(b) {
+            if b.pass == stage && b.buffer == -1i8 {
+                return .Some(PassBlend {
+                    pass: b.pass.clone(),
+                    buffer: b.buffer,
+                    enabled: b.enabled,
+                    src_rgb: b.src_rgb,
+                    dst_rgb: b.dst_rgb,
+                    src_alpha: b.src_alpha,
+                    dst_alpha: b.dst_alpha,
+                })
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Returns `true` when `kind` flips its written `colortex` buffers by default after execution.
+priv fn kind_flips_by_default(kind: PassKind) -> bool {
+    kind == .Prepare || kind == .Deferred || kind == .Composite
+}
+
+/// Computes `flip_mask` for `stage` starting from default behavior and applying `flip.<pass>.*`.
+priv fn compute_flip_mask(
+    props: ShaderProps,
+    stage: str,
+    kind: PassKind,
+    write_colortex_mask: u16,
+) -> u16 {
+    let mask: u16 = if kind_flips_by_default(kind) { write_colortex_mask } else { 0u16 }
+    let i: u64 = 0u64
+    while i < props.flips.len() {
+        if props.flips[i].pass == stage {
+            let bit: u16 = 1u16 << props.flips[i].buffer.to_u16()
+            if props.flips[i].flip {
+                mask = mask | bit
+            } else {
+                mask = mask & (0xFFFFu16 ^ bit)
+            }
+        }
+        i += 1u64
+    }
+    mask
+}
+
+/// Builds a `CompiledPassGraph` from `files`, parsed properties/blocks/options, and merged overrides.
+pub fn build_pass_graph(
+    files: SourceMap,
+    dim_id: i32,
+    move props: ShaderProps,
+    move blocks: BlockIdTable,
+    move options: Vec<ShaderOption>,
+    overrides: [OptionOverride],
+) -> Result<CompiledPassGraph, GlslErr> {
+    let dim_prefix: str = concat3(concat_str_i32("shaders/world", dim_id), "", "/")
+    let candidates: Vec<StageCandidate> = canonical_stage_order(files, dim_prefix)
+    let passes: Vec<ShaderPass> = Vec.new<ShaderPass>()
+    let consts: ConstDirectives = ConstDirectives.defaults()
+    let used_colortex: u16 = 0u16
+    let any_flipped: u16 = 0u16
+    let used_shadow: u8 = 0u8
+    let used_depth: u8 = 0u8
+    let flip_state: u16 = 0u16
+
+    let ci: u64 = 0u64
+    while ci < candidates.len() {
+        let stage: str = candidates[ci].name.clone()
+        let kind: PassKind = candidates[ci].kind
+        let v_opt: Option<ResolvedStageFile> = pick_stage_file(files, dim_prefix, stage, ".vsh")
+        let f_opt: Option<ResolvedStageFile> = pick_stage_file(files, dim_prefix, stage, ".fsh")
+        if v_opt is .Some(vf) {
+            if f_opt is .Some(ff) {
+                let g_opt: Option<ResolvedStageFile> = pick_stage_file(files, dim_prefix, stage, ".gsh")
+                let is_dim: bool = vf.from_dim || ff.from_dim
+
+                let v_pre: PreprocOutput = match resolve_includes(files, vf.path) {
+                    .Ok(p) => move p,
+                    .Err(err) => return .Err(move err),
+                }
+                let f_pre: PreprocOutput = match resolve_includes(files, ff.path) {
+                    .Ok(p) => move p,
+                    .Err(err) => return .Err(move err),
+                }
+                let v_src: str = apply_option_overrides(v_pre.source, overrides)
+                let f_src: str = apply_option_overrides(f_pre.source, overrides)
+
+                let g_path: Option<str> = .None
+                let g_src: Option<str> = .None
+                if g_opt is .Some(gf) {
+                    if gf.from_dim {
+                        is_dim = true
+                    }
+                    let g_pre: PreprocOutput = match resolve_includes(files, gf.path) {
+                        .Ok(p) => move p,
+                        .Err(err) => return .Err(move err),
+                    }
+                    g_path = .Some(move gf.path)
+                    g_src = .Some(apply_option_overrides(g_pre.source, overrides))
+                }
+
+                // Extract `const` directives from overridden sources (so profile/user overrides take effect).
+                scan_const_directives(v_src, mut consts)
+                scan_const_directives(f_src, mut consts)
+                if g_src is .Some(gs) {
+                    scan_const_directives(gs, mut consts)
+                }
+
+                // Resolve draw buffers for this pass.
+                let db: DrawBufferDirective = if kind == .Final {
+                    DrawBufferDirective.empty()
+                } else {
+                    let parsed_db: DrawBufferDirective = parse_draw_buffers(f_src)
+                    if parsed_db.present {
+                        parsed_db
+                    } else if kind == .Shadow {
+                        let sd: DrawBufferDirective = DrawBufferDirective.empty()
+                        sd.count = 0u8
+                        sd
+                    } else {
+                        let def_db: DrawBufferDirective = DrawBufferDirective.empty()
+                        def_db.count = 1u8
+                        def_db.buffers[0u64] = 0i8
+                        def_db
+                    }
+                }
+
+                let sm: SamplerMasks = SamplerMasks { colortex: 0u16, shadow: 0u8, depth: 0u8 }
+                scan_sampler_usage(v_src, mut sm)
+                scan_sampler_usage(f_src, mut sm)
+                if g_src is .Some(gs) {
+                    scan_sampler_usage(gs, mut sm)
+                }
+
+                let write_colortex: u16 = 0u16
+                if kind == .Shadow || kind == .ShadowComp {
+                    if kind == .Shadow {
+                        sm.shadow = sm.shadow | SHADOW_TEX0_BIT
+                    }
+                    let bi: u8 = 0u8
+                    while bi < db.count {
+                        let slot: i8 = db.buffers[bi.to_u64()]
+                        if slot >= 0i8 && slot <= 5i8 {
+                            sm.shadow = sm.shadow | (1u8 << (2u8 + slot.to_u8()))
+                        }
+                        bi += 1u8
+                    }
+                } else if kind != .Final {
+                    let bi: u8 = 0u8
+                    while bi < db.count {
+                        let slot: i8 = db.buffers[bi.to_u64()]
+                        if slot >= 0i8 && slot <= 15i8 {
+                            write_colortex = write_colortex | (1u16 << slot.to_u16())
+                        }
+                        bi += 1u8
+                    }
+                }
+
+                let flip_mask: u16 = compute_flip_mask(props, stage, kind, write_colortex)
+                let flip_before: u16 = flip_state
+                let flip_after: u16 = flip_state ^ flip_mask
+                flip_state = flip_after
+
+                used_colortex = used_colortex | sm.colortex | write_colortex
+                any_flipped = any_flipped | flip_mask
+                used_shadow = used_shadow | sm.shadow
+                used_depth = used_depth | sm.depth
+
+                let alpha_test: Option<PassAlphaTest> = find_pass_alpha_test(props, stage)
+                let blend: Option<PassBlend> = find_pass_blend(props, stage)
+
+                passes.push(ShaderPass {
+                    stage: move stage,
+                    kind: kind,
+                    is_dim_override: is_dim,
+                    vertex_path: move vf.path,
+                    fragment_path: move ff.path,
+                    geometry_path: move g_path,
+                    vertex_src: move v_src,
+                    fragment_src: move f_src,
+                    geometry_src: move g_src,
+                    vertex_files: move v_pre.file_table,
+                    fragment_files: move f_pre.file_table,
+                    draw_buffers: db.buffers,
+                    draw_buffer_count: db.count,
+                    flip_mask: flip_mask,
+                    flip_state_before: flip_before,
+                    flip_state_after: flip_after,
+                    read_colortex_mask: sm.colortex,
+                    write_colortex_mask: write_colortex,
+                    shadow_mask: sm.shadow,
+                    depth_mask: sm.depth,
+                    alpha_test: move alpha_test,
+                    blend: move blend,
+                })
+            }
+        }
+        ci += 1u64
+    }
+
+    // Build stage inheritance bindings for every canonical stage in execution order.
+    let exact_idx: Map<str, u32> = Map.with_capacity<str, u32>(passes.len())
+    let pi: u64 = 0u64
+    while pi < passes.len() {
+        exact_idx.insert(passes[pi].stage.clone(), pi.to_u32())
+        pi += 1u64
+    }
+    let bindings: Vec<StageBinding> = Vec.new<StageBinding>()
+    ci = 0u64
+    while ci < candidates.len() {
+        let cname: str = candidates[ci].name.clone()
+        let ckind: PassKind = candidates[ci].kind
+        let cur: str = cname.clone()
+        let hops: u32 = 0u32
+        while hops < 16u32 {
+            if exact_idx.get_cloned_str(cur) is .Some(found_idx) {
+                bindings.push(StageBinding {
+                    stage: cname.clone(),
+                    kind: ckind,
+                    pass_index: found_idx,
+                    resolved_stage: move cur,
+                    is_fallback: hops > 0u32,
+                })
+                break
+            }
+            match stage_fallback_name(cur) {
+                .Some(parent) => cur = move parent,
+                .None => break,
+            }
+            hops += 1u32
+        }
+        ci += 1u64
+    }
+
+    let fmts: [u16; 16] = consts.colortex_formats
+    .Ok(CompiledPassGraph {
+        dim_id: dim_id,
+        passes: move passes,
+        stage_bindings: move bindings,
+        props: move props,
+        blocks: move blocks,
+        options: move options,
+        consts: move consts,
+        used_colortex_mask: used_colortex,
+        any_flipped_mask: any_flipped,
+        used_shadow_mask: used_shadow,
+        used_depth_mask: used_depth,
+        colortex_formats: fmts,
+    })
+}

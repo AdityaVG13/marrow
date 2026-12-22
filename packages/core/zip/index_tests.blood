@@ -1,0 +1,481 @@
+namespace zip
+
+// Unit, collision, scale, security, and `@budget(max_heap_allocs: 0)` tests for
+// `ZipIndex`, `verify_lfh_matches_cd`, `is_safe_zip_entry_name`, and `check_zip_bomb`.
+
+priv fn ix_clone_bytes(src: [u8]) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(src.len())
+    if src.len() > 0u64 {
+        b.push_bytes(src)
+    }
+    b.into_vec()
+}
+
+priv fn ix_open_ok(raw: [u8]) -> ZipArchive {
+    let res: Result<ZipArchive, ZipError> = try open_zip(raw, 65534u32, 100_000_000u64)
+    match res {
+        .Ok(a) => a,
+        .Err(_) => {
+            assert false
+            ZipArchive {
+                entries: Vec.new<ZipEntry>()
+                total_comp: 0u64
+                total_uncomp: 0u64
+            }
+        },
+    }
+}
+
+priv fn ix_build_ok(raw: [u8], arch: ZipArchive, reject_duplicates: bool) -> ZipIndex {
+    let res: Result<ZipIndex, ZipError> = try ZipIndex.build(raw, arch, reject_duplicates)
+    match res {
+        .Ok(idx) => idx,
+        .Err(_) => {
+            assert false
+            ZipIndex.empty()
+        },
+    }
+}
+
+priv fn ix_build_err(raw: [u8], arch: ZipArchive, reject_duplicates: bool) -> Option<ZipError> {
+    try {
+        let _idx: ZipIndex = ZipIndex.build(raw, arch, reject_duplicates)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+priv fn ix_str_with_nul() -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("assets/a")
+    b.push_byte(0u8)
+    b.push_str("b.png")
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn ix_str_with_byte(ch: u8) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("dir/x")
+    b.push_byte(ch)
+    b.push_str("y.txt")
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn ix_make_synthetic_name(i: u64) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    b.push_str("assets/mod/e_")
+    b.push_u64(i)
+    b.push_str(".png")
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn ix_make_synthetic_archive(names: [str]) -> (Vec<u8>, ZipArchive) {
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    let entries: Vec<ZipEntry> = Vec.with_capacity<ZipEntry>(names.len())
+    let i: u64 = 0u64
+    while i < names.len() {
+        let nb: [u8] = names[i]
+        let off: u64 = raw.len()
+        raw.push_bytes(nb)
+        entries.push(ZipEntry {
+            name_off: off
+            name_len: nb.len().to_u32()
+            method: 0u16
+            crc32: 0u32
+            comp_size: 0u64
+            uncomp_size: 0u64
+            local_hdr_off: 0u64
+            flags: 0u16
+            ext_attrs: 0u32
+            is_dir: false
+            is_symlink: false
+        })
+        i += 1u64
+    }
+    let arch: ZipArchive = ZipArchive {
+        entries: move entries
+        total_comp: 0u64
+        total_uncomp: 0u64
+    }
+    (raw.into_vec(), move arch)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ix_zero_alloc_probe(
+    idx: ZipIndex,
+    raw: [u8],
+    arch: ZipArchive,
+    entry: ZipEntry,
+    hit: str,
+    miss: str,
+    safe_name: str,
+    unsafe_name: str,
+) -> u64 {
+    let acc: u64 = 0u64
+    if idx.find(raw, arch, hit) is .Some(found) {
+        acc += found + 1u64
+    }
+    if idx.find(raw, arch, miss) is .None {
+        acc += 10u64
+    }
+    if verify_lfh_matches_cd(raw, entry) {
+        acc += 100u64
+    }
+    if is_safe_zip_entry_name(safe_name) {
+        acc += 1000u64
+    }
+    if !is_safe_zip_entry_name(unsafe_name) {
+        acc += 10000u64
+    }
+    if check_zip_bomb(10u64, 1000u64, 100u32, 1000u64) {
+        acc += 100000u64
+    }
+    if !check_zip_bomb(10u64, 1001u64, 100u32, 2000u64) {
+        acc += 1000000u64
+    }
+    acc
+}
+
+test "zip_index_empty_and_real_archive_lookup" {
+    let empty_idx: ZipIndex = ZipIndex.empty()
+    assert empty_idx.is_empty()
+    assert empty_idx.len() == 0u64
+    assert empty_idx.capacity() == 0u64
+    assert empty_idx.duplicate_count() == 0u64
+
+    let w_empty: ZipWriter = ZipWriter.new()
+    let raw_empty: Vec<u8> = w_empty.finish()
+    let arch_empty: ZipArchive = ix_open_ok(raw_empty.view_of())
+    let built_empty: ZipIndex = ix_build_ok(raw_empty.view_of(), arch_empty, true)
+    assert built_empty.is_empty()
+    assert built_empty.find(raw_empty.view_of(), arch_empty, "a.txt") is .None
+
+    let raw50: Vec<u8> = t_build_50(false)
+    let arch50: ZipArchive = ix_open_ok(raw50.view_of())
+    let idx50: ZipIndex = ix_build_ok(raw50.view_of(), arch50, true)
+    assert idx50.len() == 50u64
+    assert idx50.capacity() >= 128u64
+    assert idx50.duplicate_count() == 0u64
+
+    let i: u64 = 0u64
+    while i < 50u64 {
+        let name: str = t_file_name(i)
+        assert idx50.find(raw50.view_of(), arch50, name) == find_entry(raw50.view_of(), arch50, name)
+        assert idx50.contains(raw50.view_of(), arch50, name)
+        i += 1u64
+    }
+    assert idx50.find(raw50.view_of(), arch50, "does/not/exist.txt") is .None
+    assert !idx50.contains(raw50.view_of(), arch50, "does/not/exist.txt")
+
+    // Verify @budget(max_heap_allocs: 0) wrapper passes.
+    let target0: str = t_file_name(0u64)
+    let expected_idx: u64 = match find_entry(raw50.view_of(), arch50, target0) {
+        .Some(v) => v,
+        .None => 9999u64,
+    }
+    let got: u64 = ix_zero_alloc_probe(
+        idx50,
+        raw50.view_of(),
+        arch50,
+        arch50.entries[0u64],
+        target0,
+        "nope.txt",
+        "assets/marrow/icon.png",
+        "assets/CON.png",
+    )
+    assert got == (expected_idx + 1u64) + 10u64 + 100u64 + 1000u64 + 10000u64 + 100000u64 + 1000000u64
+}
+
+test "zip_index_case_sensitivity_duplicates_and_oob" {
+    let names: [str; 3] = ["README.md", "readme.md", "Readme.md"]
+    let (raw, arch) = ix_make_synthetic_archive(names)
+    let idx: ZipIndex = ix_build_ok(raw.view_of(), arch, true)
+    assert idx.len() == 3u64
+    assert idx.find(raw.view_of(), arch, "README.md") == .Some(0u64)
+    assert idx.find(raw.view_of(), arch, "readme.md") == .Some(1u64)
+    assert idx.find(raw.view_of(), arch, "Readme.md") == .Some(2u64)
+    assert idx.find(raw.view_of(), arch, "rEADME.md") is .None
+
+    let dup_names: [str; 4] = ["a.txt", "b.txt", "a.txt", "a.txt"]
+    let (dup_raw, dup_arch) = ix_make_synthetic_archive(dup_names)
+    assert ix_build_err(dup_raw.view_of(), dup_arch, true) == .Some(ZipError.DuplicateEntry)
+
+    let lenient: ZipIndex = ix_build_ok(dup_raw.view_of(), dup_arch, false)
+    assert lenient.len() == 2u64
+    assert lenient.duplicate_count() == 2u64
+    assert lenient.find(dup_raw.view_of(), dup_arch, "a.txt") == .Some(0u64)
+    assert lenient.find(dup_raw.view_of(), dup_arch, "b.txt") == .Some(1u64)
+
+    // Out-of-bounds CD filename offset is rejected at build time.
+    let bad_entries: Vec<ZipEntry> = Vec.new<ZipEntry>()
+    bad_entries.push(ZipEntry {
+        name_off: 999u64
+        name_len: 4u32
+        method: 0u16
+        crc32: 0u32
+        comp_size: 0u64
+        uncomp_size: 0u64
+        local_hdr_off: 0u64
+        flags: 0u16
+        ext_attrs: 0u32
+        is_dir: false
+        is_symlink: false
+    })
+    let bad_arch: ZipArchive = ZipArchive {
+        entries: move bad_entries
+        total_comp: 0u64
+        total_uncomp: 0u64
+    }
+    assert ix_build_err(raw.view_of(), bad_arch, false) == .Some(ZipError.BadCentralDir)
+}
+
+test "zip_index_forced_64bit_hash_collision_and_full_table_termination" {
+    let names: [str; 2] = ["alpha.txt", "beta.txt"]
+    let (raw, arch) = ix_make_synthetic_archive(names)
+    let forced_h: u64 = 0x1234_5678_9ABC_DEF3u64
+    let slots: Vec<u32> = Vec.filled<u32>(4u64, INDEX_EMPTY_SLOT)
+    let hashes: Vec<u64> = Vec.filled<u64>(4u64, 0u64)
+    // Place both entries at consecutive wrap-around slots (3 and 0) with identical 64-bit hash.
+    slots[3u64] = 0u32
+    hashes[3u64] = forced_h
+    slots[0u64] = 1u32
+    hashes[0u64] = forced_h
+    let colliding: ZipIndex = ZipIndex {
+        slots: move slots
+        hashes: move hashes
+        mask: 3u64
+        count: 2u64
+        duplicates: 0u64
+    }
+    assert zip_index_find_hashed(colliding, raw.view_of(), arch, b"alpha.txt", forced_h) == .Some(0u64)
+    assert zip_index_find_hashed(colliding, raw.view_of(), arch, b"beta.txt", forced_h) == .Some(1u64)
+    assert zip_index_find_hashed(colliding, raw.view_of(), arch, b"ALPHA.TXT", forced_h) is .None
+    assert zip_index_find_hashed(colliding, raw.view_of(), arch, b"gamma.txt", forced_h) is .None
+
+    // Full table with zero empty slots must terminate safely and return .None on miss.
+    let full_slots: Vec<u32> = Vec.filled<u32>(2u64, 0u32)
+    let full_hashes: Vec<u64> = Vec.filled<u64>(2u64, forced_h)
+    let full_idx: ZipIndex = ZipIndex {
+        slots: move full_slots
+        hashes: move full_hashes
+        mask: 1u64
+        count: 2u64
+        duplicates: 0u64
+    }
+    assert zip_index_find_hashed(full_idx, raw.view_of(), arch, b"missing.txt", forced_h) is .None
+}
+
+test "zip_index_10000_entries" {
+    let n: u64 = 10_000u64
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n * 24u64)
+    let entries: Vec<ZipEntry> = Vec.with_capacity<ZipEntry>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let name: str = ix_make_synthetic_name(i)
+        let nb: [u8] = name
+        let off: u64 = raw.len()
+        raw.push_bytes(nb)
+        entries.push(ZipEntry {
+            name_off: off
+            name_len: nb.len().to_u32()
+            method: 0u16
+            crc32: 0u32
+            comp_size: 0u64
+            uncomp_size: 0u64
+            local_hdr_off: 0u64
+            flags: 0u16
+            ext_attrs: 0u32
+            is_dir: false
+            is_symlink: false
+        })
+        i += 1u64
+    }
+    let raw_vec: Vec<u8> = raw.into_vec()
+    let arch: ZipArchive = ZipArchive {
+        entries: move entries
+        total_comp: 0u64
+        total_uncomp: 0u64
+    }
+    let idx: ZipIndex = ix_build_ok(raw_vec.view_of(), arch, true)
+    assert idx.len() == n
+    assert idx.capacity() == 32_768u64
+
+    i = 0u64
+    while i < n {
+        let name: str = ix_make_synthetic_name(i)
+        assert idx.find(raw_vec.view_of(), arch, name) == .Some(i)
+        i += 1u64
+    }
+    assert idx.find(raw_vec.view_of(), arch, "assets/mod/e_10000.png") is .None
+}
+
+test "verify_lfh_matches_cd_strict_checks" {
+    let payload: [u8; 5] = b"hello"
+    let crc: u32 = std.hash.crc32(payload)
+    let base: Vec<u8> = t_raw_single_zip(b"mod.json", 0u16, 0x0800u16, crc, payload, 5u32, 0u32, [])
+    let arch: ZipArchive = ix_open_ok(base.view_of())
+    let e: ZipEntry = arch.entries[0u64]
+    assert verify_lfh_matches_cd(base.view_of(), e)
+
+    // Wrong signature.
+    let bad_sig: Vec<u8> = ix_clone_bytes(base.view_of())
+    bad_sig[0u64] = 0x00u8
+    assert !verify_lfh_matches_cd(bad_sig.view_of(), e)
+
+    // Mismatched general-purpose bit flag (bit 11 cleared in LFH only).
+    let bad_flags: Vec<u8> = ix_clone_bytes(base.view_of())
+    bad_flags[7u64] = 0x00u8
+    assert !verify_lfh_matches_cd(bad_flags.view_of(), e)
+
+    // Mismatched compression method.
+    let bad_method: Vec<u8> = ix_clone_bytes(base.view_of())
+    bad_method[8u64] = 8u8
+    assert !verify_lfh_matches_cd(bad_method.view_of(), e)
+
+    // Mismatched CRC-32 when bit 3 is clear.
+    let bad_crc: Vec<u8> = ix_clone_bytes(base.view_of())
+    bad_crc[14u64] = bad_crc[14u64] ^ 0x01u8
+    assert !verify_lfh_matches_cd(bad_crc.view_of(), e)
+
+    // Mismatched compressed size when bit 3 is clear.
+    let bad_comp: Vec<u8> = ix_clone_bytes(base.view_of())
+    bad_comp[18u64] = 4u8
+    assert !verify_lfh_matches_cd(bad_comp.view_of(), e)
+
+    // Mismatched uncompressed size when bit 3 is clear.
+    let bad_uncomp: Vec<u8> = ix_clone_bytes(base.view_of())
+    bad_uncomp[22u64] = 6u8
+    assert !verify_lfh_matches_cd(bad_uncomp.view_of(), e)
+
+    // Mismatched filename byte (same length, polyglot spoof).
+    let bad_name: Vec<u8> = ix_clone_bytes(base.view_of())
+    bad_name[30u64] = 'M'
+    assert !verify_lfh_matches_cd(bad_name.view_of(), e)
+
+    // Truncated buffer fails closed.
+    assert !verify_lfh_matches_cd(base.view_of()[0u64..20u64], e)
+    assert !verify_lfh_matches_cd(base.view_of()[0u64..35u64], e)
+
+    // Data-descriptor bit 3 set: zeroed LFH CRC/sizes pass, exact match passes, spoofed fails.
+    let dd_zero: Vec<u8> = t_raw_single_zip(b"dd.txt", 0u16, 0x0808u16, crc, payload, 5u32, 0u32, [])
+    let dd_arch: ZipArchive = ix_open_ok(dd_zero.view_of())
+    let dd_e: ZipEntry = dd_arch.entries[0u64]
+    assert verify_lfh_matches_cd(dd_zero.view_of(), dd_e)
+
+    let dd_exact: Vec<u8> = ix_clone_bytes(dd_zero.view_of())
+    fz_put_u32_le(mut dd_exact, 14u64, crc)
+    fz_put_u32_le(mut dd_exact, 18u64, 5u32)
+    fz_put_u32_le(mut dd_exact, 22u64, 5u32)
+    assert verify_lfh_matches_cd(dd_exact.view_of(), dd_e)
+
+    let dd_spoof: Vec<u8> = ix_clone_bytes(dd_zero.view_of())
+    fz_put_u32_le(mut dd_spoof, 14u64, crc ^ 0xFFu32)
+    assert !verify_lfh_matches_cd(dd_spoof.view_of(), dd_e)
+
+    // Mismatched data-descriptor flag (bit 3 set in LFH, clear in CD).
+    let bad_dd_flag: Vec<u8> = ix_clone_bytes(dd_zero.view_of())
+    let mut_e: ZipEntry = dd_e
+    mut_e.flags = 0x0800u16
+    assert !verify_lfh_matches_cd(bad_dd_flag.view_of(), mut_e)
+
+    // Out-of-bounds payload relative to local header is rejected.
+    let oob_e: ZipEntry = e
+    oob_e.comp_size = 99999u64
+    assert !verify_lfh_matches_cd(base.view_of(), oob_e)
+
+    // Mismatched LFH filename length is rejected.
+    let bad_nlen: Vec<u8> = ix_clone_bytes(base.view_of())
+    fz_put_u16_le(mut bad_nlen, 26u64, 7u16)
+    assert !verify_lfh_matches_cd(bad_nlen.view_of(), e)
+
+    // ZIP64 sentinel in LFH compressed size is rejected.
+    let z64_sent: Vec<u8> = ix_clone_bytes(base.view_of())
+    fz_put_u32_le(mut z64_sent, 18u64, 0xFFFF_FFFFu32)
+    assert !verify_lfh_matches_cd(z64_sent.view_of(), e)
+
+    // ZIP64 extra field block (0x0001) in LFH is rejected.
+    let z64_extra: [u8; 4] = [0x01u8, 0x00u8, 0x00u8, 0x00u8]
+    let z64_zip: Vec<u8> = fz_build_zip_ex(b"mod.json", z64_extra, [], [], 0u16, 0x0800u16, crc, payload, 5u32, [])
+    let z64_arch: ZipArchive = ix_open_ok(z64_zip.view_of())
+    assert !verify_lfh_matches_cd(z64_zip.view_of(), z64_arch.entries[0u64])
+}
+
+test "is_safe_zip_entry_name_paths_and_windows_devices" {
+    assert is_safe_zip_entry_name("META-INF/MANIFEST.MF")
+    assert is_safe_zip_entry_name("assets/marrow/textures/block.png")
+    assert is_safe_zip_entry_name("assets/marrow/")
+    assert is_safe_zip_entry_name(".hidden")
+    assert is_safe_zip_entry_name("a..b/c...d")
+    assert is_safe_zip_entry_name("CONSOLE.txt")
+    assert is_safe_zip_entry_name("NULL")
+    assert is_safe_zip_entry_name("COM0")
+    assert is_safe_zip_entry_name("LPT0.log")
+    assert is_safe_zip_entry_name("COM10.txt")
+    assert is_safe_zip_entry_name("LPT10.txt")
+    assert is_safe_zip_entry_name("my_con/file.txt")
+    assert is_safe_zip_entry_name("prefix.CON")
+
+    // Traversal, absolute, separators, drive letters, controls.
+    assert !is_safe_zip_entry_name("")
+    assert !is_safe_zip_entry_name("/")
+    assert !is_safe_zip_entry_name("\\")
+    assert !is_safe_zip_entry_name("/etc/passwd")
+    assert !is_safe_zip_entry_name("\\Windows\\System32")
+    assert !is_safe_zip_entry_name("..")
+    assert !is_safe_zip_entry_name(".")
+    assert !is_safe_zip_entry_name("../evil.class")
+    assert !is_safe_zip_entry_name("a/../../b")
+    assert !is_safe_zip_entry_name("a/..")
+    assert !is_safe_zip_entry_name("./a")
+    assert !is_safe_zip_entry_name("a//b")
+    assert !is_safe_zip_entry_name("a\\b")
+    assert !is_safe_zip_entry_name("C:foo.txt")
+    assert !is_safe_zip_entry_name("C:/foo.txt")
+    assert !is_safe_zip_entry_name("file.txt:stream")
+    assert !is_safe_zip_entry_name(ix_str_with_nul())
+    assert !is_safe_zip_entry_name(ix_str_with_byte(0x0Au8))
+    assert !is_safe_zip_entry_name(ix_str_with_byte(0x1Fu8))
+    assert !is_safe_zip_entry_name(ix_str_with_byte(0x7Fu8))
+
+    // Windows reserved device names (case-insensitive, bare, extensions, trailing spaces, dirs).
+    let reserved: [str; 26] = [
+        "CON", "con", "Con.txt", "CON .txt", "CON ", "CON/", "dir/con/file.png",
+        "PRN", "prn.json", "AUX", "Aux.class", "NUL", "nul.dat", "assets/nul.tar.gz",
+        "COM1", "com2", "Com3.txt", "COM4", "com5", "COM6", "com7", "COM8", "com9.bin",
+        "LPT1", "lpt5.cfg", "LPT9/",
+    ]
+    let i: u64 = 0u64
+    while i < reserved.len() {
+        assert !is_safe_zip_entry_name(reserved[i])
+        i += 1u64
+    }
+    let lpt_rest: [str; 8] = ["LPT2", "LPT3", "LPT4", "LPT6", "LPT7", "LPT8", "CON.", "CON.."]
+    i = 0u64
+    while i < lpt_rest.len() {
+        assert !is_safe_zip_entry_name(lpt_rest[i])
+        i += 1u64
+    }
+
+    // ZIP filename length boundary (65535 allowed, 65536 rejected).
+    let max_ok: Vec<u8> = Vec.filled<u8>(65535u64, 'a')
+    assert is_safe_zip_entry_name(std.text.from_utf8_lossy(max_ok.view_of()))
+    let too_long: Vec<u8> = Vec.filled<u8>(65536u64, 'a')
+    assert !is_safe_zip_entry_name(std.text.from_utf8_lossy(too_long.view_of()))
+}
+
+test "check_zip_bomb_boundaries_and_overflow" {
+    assert check_zip_bomb(0u64, 0u64, 0u32, 0u64)
+    assert check_zip_bomb(2u64, 0u64, 100u32, 1024u64)
+    assert !check_zip_bomb(0u64, 1u64, 100u32, 1024u64)
+    assert !check_zip_bomb(10u64, 1u64, 0u32, 1024u64)
+    assert check_zip_bomb(10u64, 1000u64, 100u32, 1000u64)
+    assert !check_zip_bomb(10u64, 1001u64, 100u32, 2000u64)
+    assert !check_zip_bomb(10u64, 1000u64, 100u32, 999u64)
+    assert check_zip_bomb(100u64, 50u64, 1u32, 1000u64)
+    assert !check_zip_bomb(100u64, 101u64, 1u32, 1000u64)
+    // Overflow-safe boundary when comp_size * max_ratio exceeds u64 max.
+    assert check_zip_bomb(U64_MAX, U64_MAX, 2u32, U64_MAX)
+    assert !check_zip_bomb(U64_MAX / 2u64, U64_MAX, 2u32, U64_MAX)
+    assert check_zip_bomb(U64_MAX / 2u64, U64_MAX - 1u64, 2u32, U64_MAX)
+}

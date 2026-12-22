@@ -1,0 +1,363 @@
+namespace zip
+
+// Open-addressed `O(1)` ZIP Central Directory index (`xxh64(name, 0)`) and strict
+// security verification helpers (LFH vs CD cross-check, Windows-safe entry names,
+// and overflow-safe zip-bomb guard).
+
+priv const INDEX_EMPTY_SLOT: u32 = 0xFFFF_FFFFu32
+priv const INDEX_MIN_CAP: u64 = 8u64
+
+/// Open-addressed `xxh64(name, 0)` lookup index built over a parsed `ZipArchive`.
+///
+/// Maps exact, case-sensitive entry filenames to their zero-based indices inside
+/// `ZipArchive.entries` in expected `O(1)` time with zero heap allocations on lookup.
+pub struct ZipIndex {
+    priv slots: Vec<u32>
+    priv hashes: Vec<u64>
+    priv mask: u64
+    priv count: u64
+    priv duplicates: u64
+}
+
+/// Returns an empty `ZipIndex` matching no entries.
+pub fn ZipIndex.empty() -> ZipIndex {
+    ZipIndex {
+        slots: Vec.new<u32>()
+        hashes: Vec.new<u64>()
+        mask: 0u64
+        count: 0u64
+        duplicates: 0u64
+    }
+}
+
+/// Builds an open-addressed `xxh64(name, 0)` lookup table over `arch.entries`.
+///
+/// Uses a power-of-two slot table sized for load factor `<= 0.5` with linear probing.
+/// Fails with `ZipError.BadCentralDir` if any entry's filename slice falls outside `raw`,
+/// or `ZipError.TooManyEntries` if `arch.entries.len()` reaches `0xFFFFFFFF`.
+/// When `reject_duplicates` is `true`, fails with `ZipError.DuplicateEntry` if two entries
+/// share the exact same case-sensitive filename bytes. When `false`, retains the first
+/// matching entry (agreeing with `find_entry`) and increments `duplicate_count()`.
+pub fn ZipIndex.build(
+    raw: [u8],
+    arch: ZipArchive,
+    reject_duplicates: bool,
+) -> ZipIndex fails { ZipError } {
+    let total: u64 = arch.entries.len()
+    if total == 0u64 {
+        return ZipIndex.empty()
+    }
+    if total >= INDEX_EMPTY_SLOT.to_u64() {
+        fail .TooManyEntries
+    }
+
+    let min_slots: u64 = total * 2u64
+    let cap: u64 = INDEX_MIN_CAP
+    while cap < min_slots {
+        cap = cap * 2u64
+    }
+    let mask: u64 = cap - 1u64
+    let slots: Vec<u32> = Vec.filled<u32>(cap, INDEX_EMPTY_SLOT)
+    let hashes: Vec<u64> = Vec.filled<u64>(cap, 0u64)
+
+    let raw_len: u64 = raw.len()
+    let inserted: u64 = 0u64
+    let duplicates: u64 = 0u64
+    let i: u64 = 0u64
+    while i < total {
+        let e: ZipEntry = arch.entries[i]
+        let nlen: u64 = e.name_len.to_u64()
+        if e.name_off > raw_len || nlen > raw_len - e.name_off {
+            fail .BadCentralDir
+        }
+        let name: [u8] = raw[e.name_off..e.name_off + nlen]
+        let h: u64 = std.hash.xxh64(name, 0u64)
+        let pos: u64 = h & mask
+        loop {
+            let cur: u32 = slots[pos]
+            if cur == INDEX_EMPTY_SLOT {
+                slots[pos] = i.to_u32()
+                hashes[pos] = h
+                inserted += 1u64
+                break
+            }
+            if hashes[pos] == h {
+                let prev: ZipEntry = arch.entries[cur.to_u64()]
+                let prev_name: [u8] = raw[prev.name_off..prev.name_off + prev.name_len.to_u64()]
+                if bytes_eq(prev_name, name) {
+                    if reject_duplicates {
+                        fail .DuplicateEntry
+                    }
+                    duplicates += 1u64
+                    break
+                }
+            }
+            pos = (pos + 1u64) & mask
+        }
+        i += 1u64
+    }
+
+    ZipIndex {
+        slots: move slots
+        hashes: move hashes
+        mask: mask
+        count: inserted
+        duplicates: duplicates
+    }
+}
+
+/// Returns the number of unique indexed entries stored in `idx`.
+pub fn ZipIndex.len(idx: ZipIndex) -> u64 {
+    idx.count
+}
+
+/// Returns `true` when `idx` contains zero indexed entries.
+pub fn ZipIndex.is_empty(idx: ZipIndex) -> bool {
+    idx.count == 0u64
+}
+
+/// Returns the number of open-addressing hash slots allocated in `idx`.
+pub fn ZipIndex.capacity(idx: ZipIndex) -> u64 {
+    idx.slots.len()
+}
+
+/// Returns the number of duplicate entries skipped when built with `reject_duplicates = false`.
+pub fn ZipIndex.duplicate_count(idx: ZipIndex) -> u64 {
+    idx.duplicates
+}
+
+priv fn zip_index_find_hashed(
+    idx: ZipIndex,
+    raw: [u8],
+    arch: ZipArchive,
+    target: [u8],
+    h: u64,
+) -> Option<u64> {
+    let cap: u64 = idx.slots.len()
+    if cap == 0u64 || idx.hashes.len() != cap || idx.mask != cap - 1u64 {
+        return .None
+    }
+    let raw_len: u64 = raw.len()
+    let entry_count: u64 = arch.entries.len()
+    let pos: u64 = h & idx.mask
+    let probes: u64 = 0u64
+    while probes < cap {
+        let cur: u32 = idx.slots[pos]
+        if cur == INDEX_EMPTY_SLOT {
+            return .None
+        }
+        if idx.hashes[pos] == h {
+            let e_idx: u64 = cur.to_u64()
+            if e_idx < entry_count {
+                let e: ZipEntry = arch.entries[e_idx]
+                let nlen: u64 = e.name_len.to_u64()
+                if e.name_off <= raw_len && nlen <= raw_len - e.name_off {
+                    if bytes_eq(raw[e.name_off..e.name_off + nlen], target) {
+                        return .Some(e_idx)
+                    }
+                }
+            }
+        }
+        pos = (pos + 1u64) & idx.mask
+        probes += 1u64
+    }
+    .None
+}
+
+/// Returns the zero-based index in `arch.entries` matching `name` byte-for-byte, or `.None`.
+///
+/// Case-sensitive; verifies exact filename bytes on every hash match. Pass the same `raw`
+/// buffer and `arch` used to build `idx`. Performs zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn ZipIndex.find(idx: ZipIndex, raw: [u8], arch: ZipArchive, name: str) -> Option<u64> {
+    let target: [u8] = name
+    let h: u64 = std.hash.xxh64(target, 0u64)
+    zip_index_find_hashed(idx, raw, arch, target, h)
+}
+
+/// Returns `true` when `idx` contains an entry matching `name` byte-for-byte.
+pub fn ZipIndex.contains(idx: ZipIndex, raw: [u8], arch: ZipArchive, name: str) -> bool {
+    idx.find(raw, arch, name) is .Some(_)
+}
+
+/// Strictly cross-checks a Local File Header (`0x04034B50`) against its Central Directory
+/// `entry` inside `archive_bytes`.
+///
+/// Returns `true` only when the CD filename, 30-byte LFH, variable LFH fields, and
+/// compressed payload all lie in bounds, the LFH signature equals `0x04034B50`, no ZIP64
+/// sentinel or `0x0001` extra block is present, compression method and all general-purpose
+/// bit flags match `entry` exactly, CRC-32 and compressed/uncompressed sizes match `entry`
+/// when data-descriptor bit 3 (`0x0008`) is clear (or are either all zero or exact matches
+/// when bit 3 is set), and the LFH filename bytes match the CD filename bytes identically.
+/// Performs zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn verify_lfh_matches_cd(archive_bytes: [u8], entry: ZipEntry) -> bool {
+    let n: u64 = archive_bytes.len()
+    let cd_name_len: u64 = entry.name_len.to_u64()
+    if entry.name_off > n || cd_name_len > n - entry.name_off {
+        return false
+    }
+    if entry.comp_size >= ZIP64_SENTINEL_U64
+        || entry.uncomp_size >= ZIP64_SENTINEL_U64
+        || entry.local_hdr_off >= ZIP64_SENTINEL_U64
+    {
+        return false
+    }
+    let loff: u64 = entry.local_hdr_off
+    if loff > n || n - loff < LOCAL_HDR_LEN {
+        return false
+    }
+    if std.bytes.load_u32_le(archive_bytes, loff) != SIG_LOCAL {
+        return false
+    }
+
+    let l_flags: u16 = std.bytes.load_u16_le(archive_bytes, loff + 6u64)
+    let l_method: u16 = std.bytes.load_u16_le(archive_bytes, loff + 8u64)
+    let l_crc: u32 = std.bytes.load_u32_le(archive_bytes, loff + 14u64)
+    let l_comp32: u32 = std.bytes.load_u32_le(archive_bytes, loff + 18u64)
+    let l_uncomp32: u32 = std.bytes.load_u32_le(archive_bytes, loff + 22u64)
+    let l_name_len: u64 = std.bytes.load_u16_le(archive_bytes, loff + 26u64).to_u64()
+    let l_extra_len: u64 = std.bytes.load_u16_le(archive_bytes, loff + 28u64).to_u64()
+
+    if l_method != entry.method || l_flags != entry.flags {
+        return false
+    }
+    if l_comp32 == ZIP64_SENTINEL_U32 || l_uncomp32 == ZIP64_SENTINEL_U32 {
+        return false
+    }
+
+    let has_dd: bool = (entry.flags & FLAG_DATA_DESC) != 0u16
+    let sizes_match: bool = l_crc == entry.crc32
+        && l_comp32.to_u64() == entry.comp_size
+        && l_uncomp32.to_u64() == entry.uncomp_size
+    if !has_dd {
+        if !sizes_match {
+            return false
+        }
+    } else {
+        let zeroed: bool = l_crc == 0u32 && l_comp32 == 0u32 && l_uncomp32 == 0u32
+        if !zeroed && !sizes_match {
+            return false
+        }
+    }
+
+    let hdr_var: u64 = l_name_len + l_extra_len
+    if hdr_var > n - loff - LOCAL_HDR_LEN {
+        return false
+    }
+    if l_name_len != cd_name_len {
+        return false
+    }
+    let cd_name: [u8] = archive_bytes[entry.name_off..entry.name_off + cd_name_len]
+    let l_name: [u8] = archive_bytes[loff + LOCAL_HDR_LEN..loff + LOCAL_HDR_LEN + l_name_len]
+    if !bytes_eq(cd_name, l_name) {
+        return false
+    }
+
+    let l_extra_off: u64 = loff + LOCAL_HDR_LEN + l_name_len
+    if l_extra_len > 0u64 && has_zip64_extra(archive_bytes[l_extra_off..l_extra_off + l_extra_len]) {
+        return false
+    }
+
+    let data_off: u64 = loff + LOCAL_HDR_LEN + hdr_var
+    if entry.comp_size > n - data_off {
+        return false
+    }
+    true
+}
+
+priv fn zip_ascii_upper(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
+}
+
+priv fn zip_is_win_reserved_segment(raw: [u8], seg_start: u64, seg_end: u64) -> bool {
+    let stem_end: u64 = seg_end
+    let i: u64 = seg_start
+    while i < seg_end {
+        if raw[i] == '.' {
+            stem_end = i
+            break
+        }
+        i += 1u64
+    }
+    while stem_end > seg_start && raw[stem_end - 1u64] == ' ' {
+        stem_end -= 1u64
+    }
+    let slen: u64 = stem_end - seg_start
+    if slen == 3u64 {
+        let c0: u8 = zip_ascii_upper(raw[seg_start])
+        let c1: u8 = zip_ascii_upper(raw[seg_start + 1u64])
+        let c2: u8 = zip_ascii_upper(raw[seg_start + 2u64])
+        return (c0 == 'C' && c1 == 'O' && c2 == 'N')
+            || (c0 == 'P' && c1 == 'R' && c2 == 'N')
+            || (c0 == 'A' && c1 == 'U' && c2 == 'X')
+            || (c0 == 'N' && c1 == 'U' && c2 == 'L')
+    }
+    if slen == 4u64 {
+        let c0: u8 = zip_ascii_upper(raw[seg_start])
+        let c1: u8 = zip_ascii_upper(raw[seg_start + 1u64])
+        let c2: u8 = zip_ascii_upper(raw[seg_start + 2u64])
+        let c3: u8 = raw[seg_start + 3u64]
+        if c3 >= '1' && c3 <= '9' {
+            return (c0 == 'C' && c1 == 'O' && c2 == 'M')
+                || (c0 == 'L' && c1 == 'P' && c2 == 'T')
+        }
+    }
+    false
+}
+
+/// Returns `true` when `name` is a safe, cross-platform relative ZIP entry name.
+///
+/// Enforces all `is_safe_rel_path` checks (non-empty, no leading `/` or `\`, no `\`
+/// separator, no ASCII control bytes `< 0x20` including NUL or `0x7F` DEL, no `:` drive
+/// letters or NTFS alternate data streams, no empty `//` segments, no `.` or `..` segments),
+/// caps length at `65535` bytes, and rejects Windows reserved device names
+/// (`CON`, `PRN`, `AUX`, `NUL`, `COM1`..`COM9`, `LPT1`..`LPT9`, case-insensitive, bare or
+/// followed by trailing spaces or a `.` extension) in any path segment. A single trailing
+/// `/` is allowed for directory entries. Performs zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn is_safe_zip_entry_name(name: str) -> bool {
+    let raw: [u8] = name
+    let n: u64 = raw.len()
+    if n > MAX_NAME_LEN || !is_safe_rel_path(raw) {
+        return false
+    }
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if raw[i] == '/' {
+            if i > seg_start && zip_is_win_reserved_segment(raw, seg_start, i) {
+                return false
+            }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    if n > seg_start && zip_is_win_reserved_segment(raw, seg_start, n) {
+        return false
+    }
+    true
+}
+
+/// Returns `true` when `comp_size` and `uncomp_size` are within both `max_bytes` and
+/// `max_ratio`, or `false` when the entry triggers the zip-bomb guard.
+///
+/// Empty entries (`uncomp_size == 0`) always pass. Non-empty entries with `comp_size == 0`
+/// or `max_ratio == 0` return `false`. Uses overflow-safe arithmetic for
+/// `uncomp_size <= comp_size * max_ratio`.
+pub fn check_zip_bomb(comp_size: u64, uncomp_size: u64, max_ratio: u32, max_bytes: u64) -> bool {
+    if uncomp_size > max_bytes {
+        return false
+    }
+    if uncomp_size == 0u64 {
+        return true
+    }
+    let ratio: u64 = max_ratio.to_u64()
+    if comp_size == 0u64 || ratio == 0u64 {
+        return false
+    }
+    if comp_size <= U64_MAX / ratio && uncomp_size > comp_size * ratio {
+        return false
+    }
+    true
+}

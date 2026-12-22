@@ -98,40 +98,60 @@ priv fn fuse_mods_from_dir(mods_dir: str, allow_host_caps: bool) -> FusedPackSum
     fuse_mods_from_dir_opts(mods_dir, allow_host_caps, false).summary
 }
 
+priv fn fuse_load_mod_dir(
+    mdir: str,
+    mut mods: Vec<manifest.ModManifest>,
+    mut mod_dirs: Vec<str>,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let mp: str = pjoin(mdir, "marrow.blood")
+    match fs_read_text(mp) {
+        .Some(src) => {
+            try {
+                let parsed: manifest.ModManifest = manifest.parse_manifest(src)?
+                mods.push(move parsed)
+                mod_dirs.push(mdir.clone())
+                .Ok(())
+            } catch {
+                e => .Err("${mp}: ${format_manifest_err(e)}"),
+            }
+        },
+        .None => .Err("cannot read ${mp}"),
+    }
+}
+
 priv fn fuse_mods_from_dir_opts(mods_dir: str, allow_host_caps: bool, include_c_tags: bool) -> FuseRunResult needs { std.sys.Fs, std.sys.Clock } {
     if !fs_is_dir(mods_dir) {
         return empty_fuse_run_err("mods directory not found: ${mods_dir}")
     }
     let t_start: u64 = std.sys.Clock.now()
-    let subdirs: Vec<str> = fs_list_subdirs_sorted(mods_dir)
     let mods: Vec<manifest.ModManifest> = Vec.new<manifest.ModManifest>()
     let mod_dirs: Vec<str> = Vec.new<str>()
 
     let t_parse0: u64 = std.sys.Clock.now()
-    let i: u64 = 0u64
-    while i < subdirs.len() {
-        let mdir: str = pjoin(mods_dir, subdirs[i])
-        let mp: str = pjoin(mdir, "marrow.blood")
-        if fs_exists(mp) {
-            match fs_read_text(mp) {
-                .Some(src) => {
-                    try {
-                        let parsed: manifest.ModManifest = manifest.parse_manifest(src)?
-                        mods.push(move parsed)
-                        mod_dirs.push(move mdir)
-                    } catch {
-                        e => return empty_fuse_run_err("${mp}: ${format_manifest_err(e)}"),
-                    }
-                },
-                .None => return empty_fuse_run_err("cannot read ${mp}"),
-            }
+    let direct_mp: str = pjoin(mods_dir, "marrow.blood")
+    if fs_exists(direct_mp) {
+        match fuse_load_mod_dir(mods_dir, mut mods, mut mod_dirs) {
+            .Ok { .. } => (),
+            .Err { error } => return empty_fuse_run_err(error),
         }
-        i += 1u64
+    } else {
+        let subdirs: Vec<str> = fs_list_subdirs_sorted(mods_dir)
+        let i: u64 = 0u64
+        while i < subdirs.len() {
+            let mdir: str = pjoin(mods_dir, subdirs[i])
+            if fs_exists(pjoin(mdir, "marrow.blood")) {
+                match fuse_load_mod_dir(mdir, mut mods, mut mod_dirs) {
+                    .Ok { .. } => (),
+                    .Err { error } => return empty_fuse_run_err(error),
+                }
+            }
+            i += 1u64
+        }
     }
     let parse_ns: u64 = std.sys.Clock.now() - t_parse0
 
     if mods.len() == 0u64 {
-        return empty_fuse_run_err("no subdirectories containing marrow.blood found in ${mods_dir}")
+        return empty_fuse_run_err("no marrow.blood found in ${mods_dir} or its immediate subdirectories")
     }
     if mods.len() > 65535u64 {
         return empty_fuse_run_err("too many mods (${mods.len()}); .clot supports at most 65535")
@@ -333,7 +353,7 @@ priv fn format_fuse_json(
 
 priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     if args.len() < 2u64 {
-        err_line("usage: marrow fuse <mods-dir> -o <out.clot> [--lock <marrow.lock>] [--dispatch <generated_dispatch.blood>] [--allow-host-caps] [--include-c-tags] [--json] | marrow fuse --c-tags-only -o <out.clot> [--json]")
+        err_line("usage: marrow fuse <mod-or-mods-dir> -o <out.clot> [--lock <marrow.lock>] [--dispatch <generated_dispatch.blood>] [--allow-host-caps] [--include-c-tags] [--json] | marrow fuse --c-tags-only -o <out.clot> [--json]")
         return 2u8
     }
     let mods_dir: str = ""
@@ -736,8 +756,12 @@ priv fn assert_valid_json_str(s: str) {
 
 test "cli_fuse_include_and_only_c_tags" {
     let expected_tags: Vec<content.CTagEntry> = content.build_conventional_c_tags()
-    assert expected_tags.len() == 284u64
-    assert content.C_TAG_COUNT == 284u64
+    let expected_count: u64 = content.C_TAG_COUNT
+    let expected_plus_one: u64 = 1u64 + expected_count
+    let count_str: str = fmt_u64(expected_count)
+    let plus_one_str: str = fmt_u64(expected_plus_one)
+    assert expected_count > 0u64
+    assert expected_tags.len() == expected_count
 
     provide { std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemClock } {
         let base: str = pjoin(std.sys.temp_dir(), "marrow-fuse-ctags-unit-tmp")
@@ -768,15 +792,15 @@ test "cli_fuse_include_and_only_c_tags" {
 
         // 1. Standalone --c-tags-only builder and JSON output.
         let only_run: FuseRunResult = build_c_tags_only_clot()
-        assert only_run.c_tag_count == 284u64
+        assert only_run.c_tag_count == expected_count
         assert only_run.summary.mod_count == 1u64
-        assert only_run.summary.asset_count == 285u64
+        assert only_run.summary.asset_count == expected_plus_one
         assert only_run.summary.blake3_hex.len() == 64u64
         let only_json: str = format_fuse_json("c_tags.clot", "", "", only_run.summary, only_run.c_tag_count, true, 1.25f64, 0.001f64)
         assert_valid_json_str(only_json)
         assert only_json.contains("\"c_tags_only\":true")
-        assert only_json.contains("\"c_tags\":284")
-        assert only_json.contains("\"assets\":285")
+        assert only_json.contains("\"c_tags\":${count_str}")
+        assert only_json.contains("\"assets\":${plus_one_str}")
         assert !only_json.contains("\"lock\":")
 
         // 2. CLI --c-tags-only writes standalone signed .clot without lock/dispatch.
@@ -803,7 +827,7 @@ test "cli_fuse_include_and_only_c_tags" {
         assert pack.mod_entry(only_raw, 0u32).caps_mask == 0u64
         assert pack.mod_entry(only_raw, 0u32).hooks_mask == 0u64
         assert pack.read_topo_order_at(only_raw, 0u64) == .Some(0u16)
-        assert pack.asset_count(only_raw) == 285u32
+        assert pack.asset_count(only_raw).to_u64() == expected_plus_one
 
         let .Some(meta_raw) = pack.lookup_asset(only_raw, "pack.mcmeta") else {
             assert false
@@ -827,7 +851,7 @@ test "cli_fuse_include_and_only_c_tags" {
             }
             ti += 1u64
         }
-        assert found_only_tags == 284u64
+        assert found_only_tags == expected_count
 
         let .Some(iron_only) = pack.lookup_asset(only_raw, "data/c/tags/item/ingots/iron.json") else {
             assert false
@@ -835,7 +859,7 @@ test "cli_fuse_include_and_only_c_tags" {
         }
         assert std.bytes.eq(iron_only, "{\"replace\":false,\"values\":[\"minecraft:iron_ingot\"]}")
 
-        // 3. Default fuse omits c:* tags; --include-c-tags embeds all 284 alongside mod assets.
+        // 3. Default fuse omits c:* tags; --include-c-tags embeds content.C_TAG_COUNT alongside mod assets.
         let plain_path: str = pjoin(base, "plain.clot")
         let inc_path: str = pjoin(base, "inc.clot")
         let inc_lock: str = pjoin(base, "inc.lock")
@@ -849,11 +873,11 @@ test "cli_fuse_include_and_only_c_tags" {
         assert pack.lookup_asset(plain_bytes.view_of(), "data/c/tags/item/ingots/iron.json") is .None
 
         let inc_run: FuseRunResult = fuse_mods_from_dir_opts(mods_dir, false, true)
-        assert inc_run.c_tag_count == 284u64
-        assert inc_run.summary.asset_count == 285u64
+        assert inc_run.c_tag_count == expected_count
+        assert inc_run.summary.asset_count == expected_plus_one
         let inc_json: str = format_fuse_json("inc.clot", "inc.lock", "inc_dispatch.blood", inc_run.summary, inc_run.c_tag_count, false, 2.5f64, 0.002f64)
         assert_valid_json_str(inc_json)
-        assert inc_json.contains("\"c_tags\":284")
+        assert inc_json.contains("\"c_tags\":${count_str}")
         assert inc_json.contains("\"lock\":\"inc.lock\"")
         assert !inc_json.contains("c_tags_only")
 
@@ -870,7 +894,7 @@ test "cli_fuse_include_and_only_c_tags" {
         assert inc_digest_ok
         assert pack.mod_count(inc_raw) == 1u32
         assert slice_to_str_lossy(pack.mod_id_slice(inc_raw, 0u32)) == "demo"
-        assert pack.asset_count(inc_raw) == 285u32
+        assert pack.asset_count(inc_raw).to_u64() == expected_plus_one
         let .Some(hello_raw) = pack.lookup_asset(inc_raw, "demo:hello.txt") else {
             assert false
             return
@@ -891,6 +915,71 @@ test "cli_fuse_include_and_only_c_tags" {
             }
             tj += 1u64
         }
-        assert found_inc_tags == 284u64
+        assert found_inc_tags == expected_count
+    }
+}
+
+test "cli_fuse_single_mod_dir_and_multi_mod_dir" {
+    provide { std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemClock } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-fuse-single-unit-tmp")
+        let _pre_rm: bool = try { std.sys.Fs.remove_tree(base)?; true } catch { std.sys.IoError { .. } => false }
+        defer {
+            let _post_rm: bool = try { std.sys.Fs.remove_tree(base)?; true } catch { std.sys.IoError { .. } => false }
+        }
+        let solo_dir: str = pjoin(base, "solo")
+        let solo_assets: str = pjoin(pjoin(solo_dir, "assets"), "solo")
+        let empty_dir: str = pjoin(base, "empty")
+        assert fs_mkdir_all(solo_assets)
+        assert fs_mkdir_all(empty_dir)
+
+        let solo_manifest: str = "Mod {\n    id: \"solo\"\n    name: \"Solo\"\n    version: \"0.1.0\"\n    side: .Both\n    mc: [\"1.21.1\"]\n    caps: []\n    hooks: []\n    deps: []\n}\n"
+        assert fs_write_text(pjoin(solo_dir, "marrow.blood"), solo_manifest)
+        assert fs_write_text(pjoin(solo_assets, "note.txt"), "one-mod")
+
+        // Single mod directory directly containing marrow.blood.
+        let solo_out: str = pjoin(pjoin(base, "out-solo"), "solo.clot")
+        assert cmd_fuse(["fuse", solo_dir.clone(), "-o", solo_out.clone()]) == 0u8
+        let .Some(solo_bytes) = fs_read_bytes(solo_out) else {
+            assert false
+            return
+        }
+        let solo_raw: [u8] = solo_bytes.view_of()
+        assert pack.mod_count(solo_raw) == 1u32
+        assert slice_to_str_lossy(pack.mod_id_slice(solo_raw, 0u32)) == "solo"
+        assert pack.asset_count(solo_raw) == 1u32
+        let .Some(note_raw) = pack.lookup_asset(solo_raw, "solo:note.txt") else {
+            assert false
+            return
+        }
+        assert std.bytes.eq(note_raw, "one-mod")
+
+        // Single mod directory with --include-c-tags.
+        let solo_inc_out: str = pjoin(pjoin(base, "out-solo-inc"), "solo.clot")
+        assert cmd_fuse(["fuse", solo_dir.clone(), "-o", solo_inc_out.clone(), "--include-c-tags"]) == 0u8
+        let .Some(solo_inc_bytes) = fs_read_bytes(solo_inc_out) else {
+            assert false
+            return
+        }
+        assert pack.asset_count(solo_inc_bytes.view_of()).to_u64() == 1u64 + content.C_TAG_COUNT
+
+        // Multi-mod pack directory containing two immediate subdirectories.
+        let pack_dir: str = pjoin(base, "pack")
+        let a_dir: str = pjoin(pack_dir, "a")
+        let b_dir: str = pjoin(pack_dir, "b")
+        assert fs_mkdir_all(a_dir)
+        assert fs_mkdir_all(b_dir)
+        assert fs_write_text(pjoin(a_dir, "marrow.blood"), "Mod {\n    id: \"mod_a\"\n    name: \"A\"\n    version: \"0.1.0\"\n    side: .Both\n    mc: [\"1.21.1\"]\n    caps: []\n    hooks: []\n    deps: []\n}\n")
+        assert fs_write_text(pjoin(b_dir, "marrow.blood"), "Mod {\n    id: \"mod_b\"\n    name: \"B\"\n    version: \"0.1.0\"\n    side: .Both\n    mc: [\"1.21.1\"]\n    caps: []\n    hooks: []\n    deps: []\n}\n")
+        let pack_out: str = pjoin(pjoin(base, "out-pack"), "pack.clot")
+        assert cmd_fuse(["fuse", pack_dir.clone(), "-o", pack_out.clone()]) == 0u8
+        let .Some(pack_bytes) = fs_read_bytes(pack_out) else {
+            assert false
+            return
+        }
+        assert pack.mod_count(pack_bytes.view_of()) == 2u32
+
+        // Empty directory with neither direct nor child marrow.blood fails cleanly.
+        let empty_out: str = pjoin(pjoin(base, "out-empty"), "empty.clot")
+        assert cmd_fuse(["fuse", empty_dir, "-o", empty_out]) == 1u8
     }
 }

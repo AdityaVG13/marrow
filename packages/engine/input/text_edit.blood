@@ -1,0 +1,797 @@
+namespace input
+
+/// Maximum number of snapshots retained in each of `TextEditController`'s undo and redo rings.
+pub const TEXT_EDIT_MAX_HISTORY: u64 = 32u64
+/// Default maximum UTF-8 byte length for `TextEditController.new`.
+pub const TEXT_EDIT_DEFAULT_MAX_BYTES: u32 = 4096u32
+/// Default maximum Unicode scalar value count for `TextEditController.new`.
+pub const TEXT_EDIT_DEFAULT_MAX_CHARS: u32 = 4096u32
+
+/// Semantic outcome returned by `TextEditController.on_key`.
+@derive(Eq)
+pub enum TextEditAction {
+    /// Key was ignored or only moved the caret or selection without modifying the buffer.
+    None,
+    /// Key modified the text buffer (delete, backspace, newline insertion, undo, or redo).
+    Changed,
+    /// User pressed Enter in single-line mode to submit the field value.
+    Submit,
+    /// User pressed Escape to cancel editing.
+    Cancel,
+    /// User pressed `Ctrl+C` with an active selection; host should place the string on the clipboard.
+    Copy(str),
+    /// User pressed `Ctrl+X` with an active selection; text was removed and should be placed on the clipboard.
+    Cut(str),
+    /// User pressed `Ctrl+V`; host should read the clipboard and pass it to `TextEditController.paste`.
+    RequestPaste,
+}
+
+/// Saved buffer bytes and caret/selection offsets inside an undo or redo ring.
+pub struct TextEditSnapshot {
+    /// Copied UTF-8 buffer bytes at the time the snapshot was recorded.
+    pub buf: Vec<u8>
+    /// Caret byte offset (always a valid UTF-8 boundary `<= buf.len()`).
+    pub cursor: u64
+    /// Selection anchor byte offset (always a valid UTF-8 boundary `<= buf.len()`).
+    pub anchor: u64
+}
+
+/// Bounded ring buffer holding up to `TEXT_EDIT_MAX_HISTORY` (`32`) snapshots.
+/// Once full, pushing a new snapshot overwrites the oldest retained snapshot.
+pub struct TextEditRing {
+    /// Backing snapshot slots (at most `TEXT_EDIT_MAX_HISTORY` entries).
+    pub items: Vec<TextEditSnapshot>
+    /// Slot index of the oldest retained snapshot.
+    pub head: u64
+    /// Number of active snapshots currently stored (`0..=TEXT_EDIT_MAX_HISTORY`).
+    pub len: u64
+}
+
+/// UTF-8-aware text input controller with selection, word navigation, clipboard actions,
+/// byte and character limits, horizontal scroll offset state, and bounded 32-entry undo/redo.
+///
+/// Invariant: `buf` is always valid UTF-8, and `cursor` and `anchor` are always byte offsets
+/// `<= buf.len()` aligned on UTF-8 codepoint boundaries.
+pub struct TextEditController {
+    /// Current valid UTF-8 byte buffer (`buf.len() <= max_bytes`).
+    pub buf: Vec<u8>
+    /// Active caret byte offset (always `<= buf.len()` and on a UTF-8 codepoint boundary).
+    pub cursor: u64
+    /// Selection anchor byte offset (always `<= buf.len()` and on a UTF-8 codepoint boundary).
+    pub anchor: u64
+    /// Horizontal viewport scroll offset in pixels, managed by the rendering caller.
+    pub scroll_x_px: i32
+    /// Maximum allowed UTF-8 byte length of `buf`.
+    pub max_bytes: u32
+    /// Maximum allowed Unicode scalar value count of `buf`.
+    pub max_chars: u32
+    /// When `true`, rejects newlines on char input, converts `Enter` to `.Submit`,
+    /// and sanitizes `\r`/`\n` to spaces in `paste` and `set_text`.
+    pub single_line: bool
+    /// Bounded 32-entry undo history ring.
+    pub undo_stack: TextEditRing
+    /// Bounded 32-entry redo history ring (cleared on every new mutating edit).
+    pub redo_stack: TextEditRing
+}
+
+/// Converts a UTF-8 byte slice into an owned `str` (falling back to lossy UTF-8 if corrupted).
+priv fn te_slice_to_owned_str(raw: [u8]) -> str {
+    try {
+        std.text.from_utf8_slice(raw)?
+    } catch {
+        std.Malformed { .. } => std.text.from_utf8_lossy(raw),
+    }
+}
+
+/// Copies a byte slice into a newly allocated `Vec<u8>`.
+priv fn te_clone_bytes(src: [u8]) -> Vec<u8> {
+    let n: u64 = src.len()
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(src[i])
+        i += 1u64
+    }
+    out
+}
+
+/// Returns `true` when `b` is a UTF-8 continuation byte (`0b10xxxxxx`).
+priv fn te_is_utf8_cont(b: u8) -> bool {
+    (b & 0xC0u8) == 0x80u8
+}
+
+/// Clamps `pos` down to the nearest valid UTF-8 codepoint boundary `<= min(pos, b.len())`.
+priv fn te_clamp_boundary(b: [u8], pos: u64) -> u64 {
+    let n: u64 = b.len()
+    if pos >= n {
+        return n
+    }
+    let i: u64 = pos
+    while i > 0u64 && te_is_utf8_cont(b[i]) {
+        i -= 1u64
+    }
+    i
+}
+
+/// Returns `true` when `pos <= b.len()` and `pos` sits on a UTF-8 codepoint boundary.
+priv fn te_is_boundary(b: [u8], pos: u64) -> bool {
+    let n: u64 = b.len()
+    if pos > n {
+        return false
+    }
+    if pos == n {
+        return true
+    }
+    !te_is_utf8_cont(b[pos])
+}
+
+/// Returns the starting byte offset of the UTF-8 codepoint strictly preceding `pos`, or `0`.
+priv fn te_utf8_prev(b: [u8], pos: u64) -> u64 {
+    let n: u64 = b.len()
+    if n == 0u64 || pos == 0u64 {
+        return 0u64
+    }
+    let i: u64 = if pos > n { n } else { pos }
+    i -= 1u64
+    while i > 0u64 && te_is_utf8_cont(b[i]) {
+        i -= 1u64
+    }
+    i
+}
+
+/// Returns the byte offset immediately after the UTF-8 codepoint starting at `pos`, or `b.len()`.
+priv fn te_utf8_next(b: [u8], pos: u64) -> u64 {
+    let n: u64 = b.len()
+    if pos >= n {
+        return n
+    }
+    let i: u64 = pos + 1u64
+    while i < n && te_is_utf8_cont(b[i]) {
+        i += 1u64
+    }
+    i
+}
+
+/// Counts UTF-8 codepoints in `b` by counting non-continuation bytes.
+priv fn te_char_count(b: [u8]) -> u64 {
+    let n: u64 = b.len()
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if !te_is_utf8_cont(b[i]) {
+            count += 1u64
+        }
+        i += 1u64
+    }
+    count
+}
+
+/// Creates an empty `TextEditRing`.
+priv fn te_ring_new() -> TextEditRing {
+    TextEditRing {
+        items: Vec.new<TextEditSnapshot>(),
+        head: 0u64,
+        len: 0u64,
+    }
+}
+
+/// Removes all snapshots from `r` while retaining backing capacity.
+priv fn te_ring_clear(mut r: TextEditRing) {
+    r.items.clear()
+    r.head = 0u64
+    r.len = 0u64
+}
+
+/// Pushes a snapshot onto `r`, overwriting the oldest entry when `r.len == TEXT_EDIT_MAX_HISTORY`.
+priv fn te_ring_push(mut r: TextEditRing, buf: [u8], cursor: u64, anchor: u64) {
+    let snap: TextEditSnapshot = TextEditSnapshot {
+        buf: te_clone_bytes(buf),
+        cursor: cursor,
+        anchor: anchor,
+    }
+    if r.len == 0u64 {
+        r.head = 0u64
+    }
+    let cap: u64 = r.items.len()
+    if r.len < TEXT_EDIT_MAX_HISTORY {
+        let slot: u64 = (r.head + r.len) % TEXT_EDIT_MAX_HISTORY
+        if slot < cap {
+            r.items[slot] = move snap
+        } else {
+            r.items.push(move snap)
+        }
+        r.len += 1u64
+    } else if cap >= TEXT_EDIT_MAX_HISTORY {
+        let h: u64 = r.head % TEXT_EDIT_MAX_HISTORY
+        r.items[h] = move snap
+        r.head = (h + 1u64) % TEXT_EDIT_MAX_HISTORY
+    } else {
+        r.items.push(move snap)
+        r.len = r.items.len()
+    }
+}
+
+/// Pops the most recently pushed snapshot from `r`, returning `.None` when empty.
+priv fn te_ring_pop(mut r: TextEditRing) -> Option<TextEditSnapshot> {
+    if r.len == 0u64 || r.items.len() == 0u64 {
+        r.len = 0u64
+        r.head = 0u64
+        return .None
+    }
+    r.len -= 1u64
+    let cap: u64 = r.items.len()
+    let slot: u64 = (r.head + r.len) % cap
+    let copied: TextEditSnapshot = TextEditSnapshot {
+        buf: te_clone_bytes(r.items[slot].buf),
+        cursor: r.items[slot].cursor,
+        anchor: r.items[slot].anchor,
+    }
+    r.items[slot].buf.clear()
+    if r.len == 0u64 {
+        r.head = 0u64
+    }
+    .Some(move copied)
+}
+
+/// Validates and UTF-8 encodes `cp` into `dst` (length >= 4), returning `1..=4` bytes written
+/// or `0` when `cp` is a rejected control character, surrogate, or above `U+10FFFF`.
+priv fn te_encode_char(cp: u32, single_line: bool, mut dst: [u8]) -> u64 {
+    if cp == 0x0Au32 {
+        if single_line {
+            return 0u64
+        }
+        dst[0u64] = '\n'
+        return 1u64
+    }
+    if cp < 0x20u32 || cp == 0x7Fu32 {
+        return 0u64
+    }
+    if (cp >= 0xD800u32 && cp <= 0xDFFFu32) || cp > 0x10_FFFFu32 {
+        return 0u64
+    }
+    try {
+        std.bytes.encode_utf8_at(mut dst, 0u64, cp)?
+    } catch {
+        std.Malformed { .. } => 0u64,
+    }
+}
+
+/// Sanitizes `raw` bytes for insertion into a `TextEditController` and clamps to both
+/// `max_bytes` and `max_chars` without splitting any multi-byte UTF-8 sequence.
+/// Normalizes `\r\n` and lone `\r`/`\n` to `' '` when `single_line` is `true` (or `'\n'`
+/// otherwise), strips NUL, C0 controls, and DEL (`0x7F`), and skips invalid UTF-8 bytes.
+priv fn te_sanitize_and_clamp(raw: [u8], single_line: bool, max_bytes: u64, max_chars: u64) -> Vec<u8> {
+    let n: u64 = raw.len()
+    if n == 0u64 || max_bytes == 0u64 || max_chars == 0u64 {
+        return Vec.new<u8>()
+    }
+    let cap: u64 = if n < max_bytes { n } else { max_bytes }
+    let out: Vec<u8> = Vec.with_capacity<u8>(cap)
+    let chars: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n && chars < max_chars && out.len() < max_bytes {
+        let b: u8 = raw[i]
+        if b < 128u8 {
+            if b == '\r' || b == '\n' {
+                if b == '\r' && i + 1u64 < n && raw[i + 1u64] == '\n' {
+                    i += 2u64
+                } else {
+                    i += 1u64
+                }
+                let rep: u8 = if single_line { ' ' } else { '\n' }
+                out.push(rep)
+                chars += 1u64
+            } else if b >= 0x20u8 && b != 0x7Fu8 {
+                out.push(b)
+                chars += 1u64
+                i += 1u64
+            } else {
+                i += 1u64
+            }
+        } else {
+            let step: u64 = try {
+                std.bytes.utf8_step(raw, i)?
+            } catch {
+                std.Malformed { .. } => 0u64,
+            }
+            if step == 0u64 {
+                i += 1u64
+            } else if out.len() + step <= max_bytes {
+                let k: u64 = 0u64
+                while k < step {
+                    out.push(raw[i + k])
+                    k += 1u64
+                }
+                chars += 1u64
+                i += step
+            } else {
+                break
+            }
+        }
+    }
+    out
+}
+
+/// Returns `true` when `b` starts a word token (ASCII alphanumeric, `_`, or non-ASCII UTF-8).
+priv fn te_is_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b >= 128u8
+}
+
+/// Finds the previous word boundary strictly before `pos` (or `0`), always on a UTF-8 boundary.
+priv fn te_prev_word(b: [u8], pos: u64) -> u64 {
+    let i: u64 = te_clamp_boundary(b, pos)
+    while i > 0u64 {
+        let p: u64 = te_utf8_prev(b, i)
+        if is_ascii_ws(b[p]) {
+            i = p
+        } else {
+            break
+        }
+    }
+    if i == 0u64 {
+        return 0u64
+    }
+    let first: u64 = te_utf8_prev(b, i)
+    let want_word: bool = te_is_word_byte(b[first])
+    while i > 0u64 {
+        let p: u64 = te_utf8_prev(b, i)
+        if !is_ascii_ws(b[p]) && te_is_word_byte(b[p]) == want_word {
+            i = p
+        } else {
+            break
+        }
+    }
+    i
+}
+
+/// Finds the next word boundary strictly after `pos` (or `b.len()`), always on a UTF-8 boundary.
+priv fn te_next_word(b: [u8], pos: u64) -> u64 {
+    let n: u64 = b.len()
+    let i: u64 = te_clamp_boundary(b, pos)
+    while i < n && is_ascii_ws(b[i]) {
+        i = te_utf8_next(b, i)
+    }
+    if i >= n {
+        return n
+    }
+    let want_word: bool = te_is_word_byte(b[i])
+    while i < n && !is_ascii_ws(b[i]) && te_is_word_byte(b[i]) == want_word {
+        i = te_utf8_next(b, i)
+    }
+    i
+}
+
+/// Returns the byte offset of the start of the line containing `pos`.
+priv fn te_line_start(b: [u8], pos: u64) -> u64 {
+    let i: u64 = te_clamp_boundary(b, pos)
+    while i > 0u64 && b[i - 1u64] != '\n' {
+        i -= 1u64
+    }
+    i
+}
+
+/// Returns the byte offset of the end of the line containing `pos` (before `'\n'` or at `b.len()`).
+priv fn te_line_end(b: [u8], pos: u64) -> u64 {
+    let n: u64 = b.len()
+    let i: u64 = te_clamp_boundary(b, pos)
+    while i < n && b[i] != '\n' {
+        i += 1u64
+    }
+    i
+}
+
+/// Replaces `t.buf[lo..hi]` with `insert` (recording an undo snapshot and clearing redo).
+/// Caller must ensure `lo <= hi <= t.buf.len()` on UTF-8 boundaries and `insert` is valid UTF-8.
+priv fn te_replace_range(mut t: TextEditController, lo: u64, hi: u64, insert: [u8]) {
+    let cur_len: u64 = t.buf.len()
+    let start: u64 = te_clamp_boundary(t.buf, lo)
+    let end: u64 = te_clamp_boundary(t.buf, hi)
+    if start > end {
+        return
+    }
+    let del_len: u64 = end - start
+    let ins_len: u64 = insert.len()
+    if del_len == 0u64 && ins_len == 0u64 {
+        return
+    }
+    let snap_cursor: u64 = te_clamp_boundary(t.buf, t.cursor)
+    let snap_anchor: u64 = te_clamp_boundary(t.buf, t.anchor)
+    te_ring_push(mut t.undo_stack, t.buf, snap_cursor, snap_anchor)
+    te_ring_clear(mut t.redo_stack)
+
+    let next_len: u64 = cur_len - del_len + ins_len
+    let next_buf: Vec<u8> = Vec.with_capacity<u8>(next_len)
+    let i: u64 = 0u64
+    while i < start {
+        next_buf.push(t.buf[i])
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < ins_len {
+        next_buf.push(insert[j])
+        j += 1u64
+    }
+    let k: u64 = end
+    while k < cur_len {
+        next_buf.push(t.buf[k])
+        k += 1u64
+    }
+    t.buf = move next_buf
+    t.cursor = start + ins_len
+    t.anchor = t.cursor
+}
+
+/// Moves the caret left by one codepoint (or word when `word` is `true`).
+priv fn te_move_left(mut t: TextEditController, select: bool, word: bool) {
+    let cur: u64 = te_clamp_boundary(t.buf, t.cursor)
+    let anc: u64 = te_clamp_boundary(t.buf, t.anchor)
+    if !select && !word && cur != anc {
+        let lo: u64 = if cur <= anc { cur } else { anc }
+        t.cursor = lo
+        t.anchor = lo
+        return
+    }
+    let target: u64 = if word {
+        te_prev_word(t.buf, cur)
+    } else {
+        te_utf8_prev(t.buf, cur)
+    }
+    t.cursor = target
+    t.anchor = if select { anc } else { target }
+}
+
+/// Moves the caret right by one codepoint (or word when `word` is `true`).
+priv fn te_move_right(mut t: TextEditController, select: bool, word: bool) {
+    let cur: u64 = te_clamp_boundary(t.buf, t.cursor)
+    let anc: u64 = te_clamp_boundary(t.buf, t.anchor)
+    if !select && !word && cur != anc {
+        let hi: u64 = if cur >= anc { cur } else { anc }
+        t.cursor = hi
+        t.anchor = hi
+        return
+    }
+    let target: u64 = if word {
+        te_next_word(t.buf, cur)
+    } else {
+        te_utf8_next(t.buf, cur)
+    }
+    t.cursor = target
+    t.anchor = if select { anc } else { target }
+}
+
+/// Deletes the active selection or the codepoint/word immediately preceding the caret.
+priv fn te_backspace(mut t: TextEditController, word: bool) -> bool {
+    let empty: [u8; 0] = []
+    let (lo, hi): (u64, u64) = TextEditController.selection_range(t)
+    if lo != hi {
+        te_replace_range(mut t, lo, hi, empty)
+        return true
+    }
+    let cur: u64 = lo
+    if cur == 0u64 {
+        t.cursor = 0u64
+        t.anchor = 0u64
+        return false
+    }
+    let target: u64 = if word {
+        te_prev_word(t.buf, cur)
+    } else {
+        te_utf8_prev(t.buf, cur)
+    }
+    if target == cur {
+        return false
+    }
+    te_replace_range(mut t, target, cur, empty)
+    true
+}
+
+/// Deletes the active selection or the codepoint/word immediately following the caret.
+priv fn te_delete(mut t: TextEditController, word: bool) -> bool {
+    let empty: [u8; 0] = []
+    let (lo, hi): (u64, u64) = TextEditController.selection_range(t)
+    if lo != hi {
+        te_replace_range(mut t, lo, hi, empty)
+        return true
+    }
+    let cur: u64 = lo
+    if cur >= t.buf.len() {
+        t.cursor = t.buf.len()
+        t.anchor = t.cursor
+        return false
+    }
+    let target: u64 = if word {
+        te_next_word(t.buf, cur)
+    } else {
+        te_utf8_next(t.buf, cur)
+    }
+    if target == cur {
+        return false
+    }
+    te_replace_range(mut t, cur, target, empty)
+    true
+}
+
+/// Creates an empty single-line `TextEditController` with default limits (`4096` bytes and chars).
+pub fn TextEditController.new() -> TextEditController {
+    TextEditController.with_limits(TEXT_EDIT_DEFAULT_MAX_BYTES, TEXT_EDIT_DEFAULT_MAX_CHARS, true)
+}
+
+/// Creates an empty `TextEditController` with explicit `max_bytes`, `max_chars`, and `single_line`.
+pub fn TextEditController.with_limits(max_bytes: u32, max_chars: u32, single_line: bool) -> TextEditController {
+    TextEditController {
+        buf: Vec.new<u8>(),
+        cursor: 0u64,
+        anchor: 0u64,
+        scroll_x_px: 0i32,
+        max_bytes: max_bytes,
+        max_chars: max_chars,
+        single_line: single_line,
+        undo_stack: te_ring_new(),
+        redo_stack: te_ring_new(),
+    }
+}
+
+/// Returns `true` when `byte_offset <= t.buf.len()` and aligns on a UTF-8 codepoint boundary.
+pub fn TextEditController.is_char_boundary(t: TextEditController, byte_offset: u64) -> bool {
+    te_is_boundary(t.buf, byte_offset)
+}
+
+/// Returns the ordered, clamped, UTF-8-aligned byte range `(lo, hi)` of the active selection.
+pub fn TextEditController.selection_range(t: TextEditController) -> (u64, u64) {
+    let c: u64 = te_clamp_boundary(t.buf, t.cursor)
+    let a: u64 = te_clamp_boundary(t.buf, t.anchor)
+    if c <= a { (c, a) } else { (a, c) }
+}
+
+/// Returns `true` when an active non-empty selection exists.
+pub fn TextEditController.has_selection(t: TextEditController) -> bool {
+    let (lo, hi): (u64, u64) = TextEditController.selection_range(t)
+    lo != hi
+}
+
+/// Collapses any active selection onto the current (clamped, boundary-aligned) caret offset.
+pub fn TextEditController.clear_selection(mut t: TextEditController) {
+    let c: u64 = te_clamp_boundary(t.buf, t.cursor)
+    t.cursor = c
+    t.anchor = c
+}
+
+/// Returns the entire buffer contents as an owned UTF-8 `str`.
+pub fn TextEditController.text(t: TextEditController) -> str {
+    te_slice_to_owned_str(t.buf)
+}
+
+/// Returns the currently selected UTF-8 substring, or `""` when no selection is active.
+pub fn TextEditController.selected_text(t: TextEditController) -> str {
+    let (lo, hi): (u64, u64) = TextEditController.selection_range(t)
+    if lo == hi {
+        return ""
+    }
+    te_slice_to_owned_str(t.buf[lo..hi])
+}
+
+/// Replaces the buffer with `text` (sanitized and clamped to `max_bytes` and `max_chars` on a
+/// UTF-8 boundary), places `cursor` and `anchor` at the end, resets `scroll_x_px` to `0`, and
+/// clears both undo and redo history.
+pub fn TextEditController.set_text(mut t: TextEditController, text: str) {
+    let raw: [u8] = text
+    let clean: Vec<u8> = te_sanitize_and_clamp(raw, t.single_line, t.max_bytes.to_u64(), t.max_chars.to_u64())
+    let n: u64 = clean.len()
+    t.buf = move clean
+    t.cursor = n
+    t.anchor = n
+    t.scroll_x_px = 0i32
+    te_ring_clear(mut t.undo_stack)
+    te_ring_clear(mut t.redo_stack)
+}
+
+/// Returns the 0-based Unicode codepoint index of `cursor` inside `t.buf`.
+pub fn TextEditController.cursor_char_index(t: TextEditController) -> u64 {
+    let cur: u64 = te_clamp_boundary(t.buf, t.cursor)
+    te_char_count(t.buf[0u64..cur])
+}
+
+/// Moves `cursor` (and collapses `anchor`) to the `char_idx`-th Unicode codepoint,
+/// clamped to `t.buf.len()` when `char_idx` meets or exceeds the total character count.
+pub fn TextEditController.move_cursor_to_char(mut t: TextEditController, char_idx: u64) {
+    let n: u64 = t.buf.len()
+    let pos: u64 = 0u64
+    let seen: u64 = 0u64
+    while pos < n && seen < char_idx {
+        pos = te_utf8_next(t.buf, pos)
+        seen += 1u64
+    }
+    t.cursor = pos
+    t.anchor = pos
+}
+
+/// Inserts a single Unicode codepoint from `EV_CHAR`, replacing any active selection.
+/// Rejects control characters `< 0x20` (except `'\n'` when `!t.single_line`), `0x7F`,
+/// UTF-16 surrogates (`0xD800..=0xDFFF`), and values above `U+10FFFF`.
+/// Returns `true` if the buffer changed, or `false` if rejected or blocked by `max_bytes`/`max_chars`.
+pub fn TextEditController.on_char(mut t: TextEditController, codepoint: u32) -> bool {
+    let encoded: [u8; 4] = [0u8; 4]
+    let width: u64 = te_encode_char(codepoint, t.single_line, mut encoded)
+    if width == 0u64 {
+        return false
+    }
+    let (lo, hi): (u64, u64) = TextEditController.selection_range(t)
+    let kept_bytes: u64 = t.buf.len() - (hi - lo)
+    let limit_bytes: u64 = t.max_bytes.to_u64()
+    if limit_bytes < kept_bytes || (limit_bytes - kept_bytes) < width {
+        return false
+    }
+    let kept_chars: u64 = te_char_count(t.buf) - te_char_count(t.buf[lo..hi])
+    let limit_chars: u64 = t.max_chars.to_u64()
+    if limit_chars <= kept_chars {
+        return false
+    }
+    te_replace_range(mut t, lo, hi, encoded[0u64..width])
+    true
+}
+
+/// Sanitizes clipboard `text` (`\r`/`\n` -> space in `single_line`, strips NUL/controls/DEL),
+/// clamps on a UTF-8 boundary to remaining `max_bytes` and `max_chars` headroom, and replaces
+/// any active selection. Returns `true` if text was inserted, or `false` if nothing fit.
+pub fn TextEditController.paste(mut t: TextEditController, text: str) -> bool {
+    let (lo, hi): (u64, u64) = TextEditController.selection_range(t)
+    let kept_bytes: u64 = t.buf.len() - (hi - lo)
+    let limit_bytes: u64 = t.max_bytes.to_u64()
+    let avail_bytes: u64 = if limit_bytes > kept_bytes { limit_bytes - kept_bytes } else { 0u64 }
+    let kept_chars: u64 = te_char_count(t.buf) - te_char_count(t.buf[lo..hi])
+    let limit_chars: u64 = t.max_chars.to_u64()
+    let avail_chars: u64 = if limit_chars > kept_chars { limit_chars - kept_chars } else { 0u64 }
+    let raw: [u8] = text
+    let clean: Vec<u8> = te_sanitize_and_clamp(raw, t.single_line, avail_bytes, avail_chars)
+    if clean.len() == 0u64 {
+        return false
+    }
+    te_replace_range(mut t, lo, hi, clean)
+    true
+}
+
+/// Restores the previous snapshot from `undo_stack` and pushes the current state onto `redo_stack`.
+/// Returns `false` when `undo_stack` is empty.
+pub fn TextEditController.undo(mut t: TextEditController) -> bool {
+    let prev: TextEditSnapshot = match te_ring_pop(mut t.undo_stack) {
+        .None => return false,
+        .Some(s) => s,
+    }
+    let cur_c: u64 = te_clamp_boundary(t.buf, t.cursor)
+    let cur_a: u64 = te_clamp_boundary(t.buf, t.anchor)
+    te_ring_push(mut t.redo_stack, t.buf, cur_c, cur_a)
+    t.buf = move prev.buf
+    t.cursor = te_clamp_boundary(t.buf, prev.cursor)
+    t.anchor = te_clamp_boundary(t.buf, prev.anchor)
+    true
+}
+
+/// Re-applies the next snapshot from `redo_stack` and pushes the current state onto `undo_stack`.
+/// Returns `false` when `redo_stack` is empty.
+pub fn TextEditController.redo(mut t: TextEditController) -> bool {
+    let next: TextEditSnapshot = match te_ring_pop(mut t.redo_stack) {
+        .None => return false,
+        .Some(s) => s,
+    }
+    let cur_c: u64 = te_clamp_boundary(t.buf, t.cursor)
+    let cur_a: u64 = te_clamp_boundary(t.buf, t.anchor)
+    te_ring_push(mut t.undo_stack, t.buf, cur_c, cur_a)
+    t.buf = move next.buf
+    t.cursor = te_clamp_boundary(t.buf, next.cursor)
+    t.anchor = te_clamp_boundary(t.buf, next.anchor)
+    true
+}
+
+/// Processes a key-press event `(key, mods)` using GLFW key codes and `MOD_*` masks.
+/// Handles `Left`, `Right`, `Home`, `End` (with `Shift` extending selection and `Ctrl` jumping
+/// words), `Backspace`, `Delete` (with `Ctrl` deleting words), `Ctrl+A`, `Ctrl+C`, `Ctrl+X`,
+/// `Ctrl+V`, `Ctrl+Z`, `Ctrl+Y`, `Ctrl+Shift+Z`, `Enter`, and `Escape`.
+/// Events with `MOD_ALT` or `MOD_SUPER` held are ignored.
+pub fn TextEditController.on_key(mut t: TextEditController, key: u32, mods: u8) -> TextEditAction {
+    let m: u8 = mods & MOD_MASK
+    if (m & (MOD_ALT | MOD_SUPER)) != 0u8 {
+        return TextEditAction.None
+    }
+    let shift: bool = (m & MOD_SHIFT) != 0u8
+    let ctrl: bool = (m & MOD_CTRL) != 0u8
+
+    if key == KEY_ESCAPE {
+        if !ctrl && !shift {
+            return TextEditAction.Cancel
+        }
+        return TextEditAction.None
+    }
+    if key == KEY_ENTER || key == KEY_KP_ENTER {
+        if ctrl || shift {
+            return TextEditAction.None
+        }
+        if t.single_line {
+            return TextEditAction.Submit
+        }
+        if TextEditController.on_char(mut t, 0x0Au32) {
+            return TextEditAction.Changed
+        }
+        return TextEditAction.None
+    }
+    if key == KEY_LEFT {
+        te_move_left(mut t, shift, ctrl)
+        return TextEditAction.None
+    }
+    if key == KEY_RIGHT {
+        te_move_right(mut t, shift, ctrl)
+        return TextEditAction.None
+    }
+    if key == KEY_HOME {
+        let anc: u64 = te_clamp_boundary(t.buf, t.anchor)
+        let target: u64 = if t.single_line || ctrl {
+            0u64
+        } else {
+            te_line_start(t.buf, t.cursor)
+        }
+        t.cursor = target
+        t.anchor = if shift { anc } else { target }
+        return TextEditAction.None
+    }
+    if key == KEY_END {
+        let anc: u64 = te_clamp_boundary(t.buf, t.anchor)
+        let target: u64 = if t.single_line || ctrl {
+            t.buf.len()
+        } else {
+            te_line_end(t.buf, t.cursor)
+        }
+        t.cursor = target
+        t.anchor = if shift { anc } else { target }
+        return TextEditAction.None
+    }
+    if key == KEY_BACKSPACE {
+        if te_backspace(mut t, ctrl) {
+            return TextEditAction.Changed
+        }
+        return TextEditAction.None
+    }
+    if key == KEY_DELETE {
+        if te_delete(mut t, ctrl) {
+            return TextEditAction.Changed
+        }
+        return TextEditAction.None
+    }
+    if ctrl {
+        if key == KEY_A && !shift {
+            t.anchor = 0u64
+            t.cursor = t.buf.len()
+            return TextEditAction.None
+        }
+        if key == KEY_C && !shift {
+            if TextEditController.has_selection(t) {
+                return TextEditAction.Copy(TextEditController.selected_text(t))
+            }
+            return TextEditAction.None
+        }
+        if key == KEY_X && !shift {
+            if !TextEditController.has_selection(t) {
+                return TextEditAction.None
+            }
+            let cut: str = TextEditController.selected_text(t)
+            let (lo, hi): (u64, u64) = TextEditController.selection_range(t)
+            let empty: [u8; 0] = []
+            te_replace_range(mut t, lo, hi, empty)
+            return TextEditAction.Cut(cut)
+        }
+        if key == KEY_V && !shift {
+            return TextEditAction.RequestPaste
+        }
+        if key == KEY_Z && !shift {
+            if TextEditController.undo(mut t) {
+                return TextEditAction.Changed
+            }
+            return TextEditAction.None
+        }
+        if (key == KEY_Y && !shift) || (key == KEY_Z && shift) {
+            if TextEditController.redo(mut t) {
+                return TextEditAction.Changed
+            }
+            return TextEditAction.None
+        }
+    }
+    TextEditAction.None
+}

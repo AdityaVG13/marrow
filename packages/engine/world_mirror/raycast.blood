@@ -1,0 +1,721 @@
+namespace world_mirror
+
+// Exact Amanatides-Woo 3D DDA voxel raycaster with section-lookup caching,
+// overflow-safe direction normalization, fluid filtering, and optional
+// sub-voxel AABB intersection (both slice-based and callback-based) for
+// partial/custom block shapes (e.g. quarter-pixel `MSH2` models).
+
+/// Maximum supported raycast distance in blocks (`4,096`).
+pub const MAX_RAYCAST_DIST: f64 = 4096.0f64
+
+/// Maximum absolute ray-origin coordinate accepted to avoid `i32` overflow.
+pub const MAX_RAYCAST_ORIGIN: f64 = 1.0e9f64
+
+/// Maximum DDA voxel traversal steps per raycast (`16,384`).
+pub const MAX_RAYCAST_STEPS: u32 = 16384u32
+
+/// Maximum sub-voxel AABBs returned by one `raycast_with_fn` callback invocation.
+pub const MAX_SUB_BOXES_PER_VOXEL: u64 = 32u64
+
+/// Sentinel return value from a `raycast_with_fn` callback indicating a full `[0, 1]^3` cube.
+pub const SUB_BOX_FULL_CUBE: u32 = 0u32
+
+/// Sentinel return value from a `raycast_with_fn` callback indicating an empty/pass-through voxel.
+pub const SUB_BOX_PASS_THROUGH: u32 = 0xFFFF_FFFFu32
+
+priv const RAY_INF: f64 = 1.0e300f64
+
+/// Result of a voxel or sub-voxel ray intersection.
+@derive(Copy)
+pub struct WorldHit {
+    /// Struck block integer X coordinate.
+    pub x: i32
+    /// Struck block integer Y coordinate.
+    pub y: i32
+    /// Struck block integer Z coordinate.
+    pub z: i32
+    /// Canonical `FACE_*` entry face (`FACE_NONE` if the ray starts strictly inside the shape).
+    pub face: u8
+    /// Block-state ID of the struck voxel.
+    pub state_id: u32
+    /// Distance in blocks along the normalized ray from origin to the hit point (`0..=max_dist`).
+    pub hit_t: f64
+    /// World-space X coordinate of the hit point.
+    pub hit_x: f64
+    /// World-space Y coordinate of the hit point.
+    pub hit_y: f64
+    /// World-space Z coordinate of the hit point.
+    pub hit_z: f64
+}
+
+/// Block-local axis-aligned bounding box in voxel coordinates (typically `[0.0, 1.0]^3`).
+@derive(Copy)
+pub struct SubBox {
+    /// Minimum local X coordinate.
+    pub min_x: f64
+    /// Minimum local Y coordinate.
+    pub min_y: f64
+    /// Minimum local Z coordinate.
+    pub min_z: f64
+    /// Maximum local X coordinate.
+    pub max_x: f64
+    /// Maximum local Y coordinate.
+    pub max_y: f64
+    /// Maximum local Z coordinate.
+    pub max_z: f64
+}
+
+/// Associates a block-state ID with one block-local `SubBox`.
+/// Multiple entries sharing the same `state_id` form a union of sub-boxes.
+@derive(Copy)
+pub struct StateSubBox {
+    /// Block-state ID that uses `bounds`.
+    pub state_id: u32
+    /// Local-space AABB for `state_id`.
+    pub bounds: SubBox
+}
+
+/// Result of intersecting a normalized ray against one axis-aligned bounding box.
+@derive(Copy)
+pub struct SubHit {
+    /// Parametric distance along the normalized ray (`0.0` when starting inside).
+    pub t: f64
+    /// Canonical `FACE_*` entry face (`FACE_NONE` when starting strictly inside).
+    pub face: u8
+}
+
+/// Constructs a `SubBox` from `[min_x, min_y, min_z]` to `[max_x, max_y, max_z]`.
+@budget(max_heap_allocs: 0)
+pub fn sub_box(min_x: f64, min_y: f64, min_z: f64, max_x: f64, max_y: f64, max_z: f64) -> SubBox {
+    SubBox {
+        min_x: min_x,
+        min_y: min_y,
+        min_z: min_z,
+        max_x: max_x,
+        max_y: max_y,
+        max_z: max_z,
+    }
+}
+
+priv fn sub_box_empty() -> SubBox {
+    SubBox {
+        min_x: 0.0f64,
+        min_y: 0.0f64,
+        min_z: 0.0f64,
+        max_x: 0.0f64,
+        max_y: 0.0f64,
+        max_z: 0.0f64,
+    }
+}
+
+/// Intersects a ray starting at `(ox, oy, oz)` with normalized direction `(ndx, ndy, ndz)`
+/// against the axis-aligned box `[min, max]` up to `max_t` (inclusive).
+///
+/// Returns `.None` for degenerate, inverted, or non-finite boxes or misses.
+/// When the ray starts strictly inside the box, returns `t = 0.0` and `face = FACE_NONE`.
+/// When the ray starts on an entry face moving inward, returns `t = 0.0` and that face.
+@budget(max_heap_allocs: 0)
+pub fn intersect_ray_aabb(
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    ndx: f64,
+    ndy: f64,
+    ndz: f64,
+    max_t: f64,
+    box_b: SubBox,
+) -> Option<SubHit> {
+    if !std.f64.is_finite(box_b.min_x) || !std.f64.is_finite(box_b.max_x)
+        || !std.f64.is_finite(box_b.min_y) || !std.f64.is_finite(box_b.max_y)
+        || !std.f64.is_finite(box_b.min_z) || !std.f64.is_finite(box_b.max_z)
+        || box_b.min_x >= box_b.max_x
+        || box_b.min_y >= box_b.max_y
+        || box_b.min_z >= box_b.max_z
+    {
+        return .None
+    }
+
+    let t_near: f64 = -RAY_INF
+    let t_far: f64 = max_t
+    let face: u8 = FACE_NONE
+
+    if ndx == 0.0f64 {
+        if ox < box_b.min_x || ox > box_b.max_x {
+            return .None
+        }
+    } else if ndx > 0.0f64 {
+        let tn: f64 = (box_b.min_x - ox) / ndx
+        let tf: f64 = (box_b.max_x - ox) / ndx
+        if tn > t_near {
+            t_near = tn
+            face = FACE_WEST
+        }
+        if tf < t_far {
+            t_far = tf
+        }
+    } else {
+        let tn: f64 = (box_b.max_x - ox) / ndx
+        let tf: f64 = (box_b.min_x - ox) / ndx
+        if tn > t_near {
+            t_near = tn
+            face = FACE_EAST
+        }
+        if tf < t_far {
+            t_far = tf
+        }
+    }
+
+    if ndy == 0.0f64 {
+        if oy < box_b.min_y || oy > box_b.max_y {
+            return .None
+        }
+    } else if ndy > 0.0f64 {
+        let tn: f64 = (box_b.min_y - oy) / ndy
+        let tf: f64 = (box_b.max_y - oy) / ndy
+        if tn > t_near {
+            t_near = tn
+            face = FACE_DOWN
+        }
+        if tf < t_far {
+            t_far = tf
+        }
+    } else {
+        let tn: f64 = (box_b.max_y - oy) / ndy
+        let tf: f64 = (box_b.min_y - oy) / ndy
+        if tn > t_near {
+            t_near = tn
+            face = FACE_UP
+        }
+        if tf < t_far {
+            t_far = tf
+        }
+    }
+
+    if ndz == 0.0f64 {
+        if oz < box_b.min_z || oz > box_b.max_z {
+            return .None
+        }
+    } else if ndz > 0.0f64 {
+        let tn: f64 = (box_b.min_z - oz) / ndz
+        let tf: f64 = (box_b.max_z - oz) / ndz
+        if tn > t_near {
+            t_near = tn
+            face = FACE_NORTH
+        }
+        if tf < t_far {
+            t_far = tf
+        }
+    } else {
+        let tn: f64 = (box_b.max_z - oz) / ndz
+        let tf: f64 = (box_b.min_z - oz) / ndz
+        if tn > t_near {
+            t_near = tn
+            face = FACE_SOUTH
+        }
+        if tf < t_far {
+            t_far = tf
+        }
+    }
+
+    if t_near > t_far || t_far < 0.0f64 || t_near > max_t {
+        return .None
+    }
+    if t_near < 0.0f64 {
+        .Some(SubHit { t: 0.0f64, face: FACE_NONE })
+    } else {
+        let out_t: f64 = if t_near == 0.0f64 { 0.0f64 } else { t_near }
+        .Some(SubHit { t: out_t, face: face })
+    }
+}
+
+priv fn normalize_dir_f64(dx: f64, dy: f64, dz: f64) -> Option<(f64, f64, f64)> {
+    if !std.f64.is_finite(dx) || !std.f64.is_finite(dy) || !std.f64.is_finite(dz) {
+        return .None
+    }
+    let ax: f64 = std.f64.abs(dx)
+    let ay: f64 = std.f64.abs(dy)
+    let az: f64 = std.f64.abs(dz)
+    let scale: f64 = if ax >= ay && ax >= az { ax } else if ay >= az { ay } else { az }
+    if !(scale > 0.0f64) || !std.f64.is_finite(scale) {
+        return .None
+    }
+    let sx: f64 = dx / scale
+    let sy: f64 = dy / scale
+    let sz: f64 = dz / scale
+    let len: f64 = std.f64.sqrt(sx * sx + sy * sy + sz * sz)
+    if !(len > 0.0f64) || !std.f64.is_finite(len) {
+        return .None
+    }
+    let nx: f64 = sx / len
+    let ny: f64 = sy / len
+    let nz: f64 = sz / len
+    .Some((
+        if nx == 0.0f64 { 0.0f64 } else { nx },
+        if ny == 0.0f64 { 0.0f64 } else { ny },
+        if nz == 0.0f64 { 0.0f64 } else { nz },
+    ))
+}
+
+priv fn make_world_hit(bx: i32, by: i32, bz: i32, face: u8, st: u32, ox: f64, oy: f64, oz: f64, ndx: f64, ndy: f64, ndz: f64, t: f64) -> WorldHit {
+    WorldHit {
+        x: bx,
+        y: by,
+        z: bz,
+        face: face,
+        state_id: st,
+        hit_t: t,
+        hit_x: ox + ndx * t,
+        hit_y: oy + ndy * t,
+        hit_z: oz + ndz * t,
+    }
+}
+
+priv fn start_voxel_face(lox: f64, loy: f64, loz: f64, ndx: f64, ndy: f64, ndz: f64) -> u8 {
+    if lox == 0.0f64 && ndx > 0.0f64 {
+        FACE_WEST
+    } else if loy == 0.0f64 && ndy > 0.0f64 {
+        FACE_DOWN
+    } else if loz == 0.0f64 && ndz > 0.0f64 {
+        FACE_NORTH
+    } else {
+        FACE_NONE
+    }
+}
+
+priv fn test_sub_boxes_slice(
+    st: u32,
+    boxes: [StateSubBox],
+    lox: f64,
+    loy: f64,
+    loz: f64,
+    ndx: f64,
+    ndy: f64,
+    ndz: f64,
+    max_t: f64,
+    default_t: f64,
+    default_face: u8,
+) -> Option<SubHit> {
+    if boxes.len() == 0u64 {
+        return .Some(SubHit { t: default_t, face: default_face })
+    }
+    let matched_any: bool = false
+    let best_found: bool = false
+    let best_t: f64 = RAY_INF
+    let best_face: u8 = FACE_NONE
+    let i: u64 = 0u64
+    let n: u64 = boxes.len()
+    while i < n {
+        let entry: StateSubBox = boxes[i]
+        if entry.state_id == st {
+            matched_any = true
+            if intersect_ray_aabb(lox, loy, loz, ndx, ndy, ndz, max_t, entry.bounds) is .Some(sh) {
+                if !best_found || sh.t < best_t {
+                    best_found = true
+                    best_t = sh.t
+                    best_face = sh.face
+                }
+            }
+        }
+        i += 1u64
+    }
+    if !matched_any {
+        return .Some(SubHit { t: default_t, face: default_face })
+    }
+    if best_found {
+        .Some(SubHit { t: best_t, face: best_face })
+    } else {
+        .None
+    }
+}
+
+priv fn test_sub_boxes_buf(
+    buf: [SubBox],
+    count: u32,
+    lox: f64,
+    loy: f64,
+    loz: f64,
+    ndx: f64,
+    ndy: f64,
+    ndz: f64,
+    max_t: f64,
+    default_t: f64,
+    default_face: u8,
+) -> Option<SubHit> {
+    if count == SUB_BOX_FULL_CUBE {
+        return .Some(SubHit { t: default_t, face: default_face })
+    }
+    if count == SUB_BOX_PASS_THROUGH {
+        return .None
+    }
+    let n: u64 = if count.to_u64() > buf.len() { buf.len() } else { count.to_u64() }
+    let best_found: bool = false
+    let best_t: f64 = RAY_INF
+    let best_face: u8 = FACE_NONE
+    let i: u64 = 0u64
+    while i < n {
+        if intersect_ray_aabb(lox, loy, loz, ndx, ndy, ndz, max_t, buf[i]) is .Some(sh) {
+            if !best_found || sh.t < best_t {
+                best_found = true
+                best_t = sh.t
+                best_face = sh.face
+            }
+        }
+        i += 1u64
+    }
+    if best_found {
+        .Some(SubHit { t: best_t, face: best_face })
+    } else {
+        .None
+    }
+}
+
+priv fn compute_ray_limit_steps(max_dist: f64) -> (f64, u32) {
+    let limit: f64 = if max_dist > MAX_RAYCAST_DIST { MAX_RAYCAST_DIST } else { max_dist }
+    let est: u32 = (std.f64.ceil(limit * 3.0f64) + 8.0f64).to_u32()
+    let steps: u32 = if est > MAX_RAYCAST_STEPS { MAX_RAYCAST_STEPS } else { est }
+    (limit, steps)
+}
+
+/// Casts an exact Amanatides-Woo 3D DDA voxel ray through `mirror.chunks` in dimension `dim`.
+///
+/// The direction `(dx, dy, dz)` is normalized in `f64`, so `hit_t` is exact Euclidean
+/// distance in blocks (`0.0..=max_dist`). Unloaded sections are traversed as air.
+/// States flagged with `set_state_fluid` are skipped when `hit_fluids` is `false`.
+@budget(max_heap_allocs: 0)
+pub fn raycast(
+    mirror: WorldMirror,
+    dim: i32,
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+    max_dist: f64,
+    hit_fluids: bool,
+) -> Option<WorldHit> {
+    let empty: [StateSubBox; 0] = []
+    raycast_chunks_with_boxes(mirror.chunks, dim, ox, oy, oz, dx, dy, dz, max_dist, hit_fluids, empty)
+}
+
+/// Casts an exact 3D DDA voxel ray directly against a `ChunkMirror` without sub-voxel boxes.
+@budget(max_heap_allocs: 0)
+pub fn raycast_chunks(
+    cm: ChunkMirror,
+    dim: i32,
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+    max_dist: f64,
+    hit_fluids: bool,
+) -> Option<WorldHit> {
+    let empty: [StateSubBox; 0] = []
+    raycast_chunks_with_boxes(cm, dim, ox, oy, oz, dx, dy, dz, max_dist, hit_fluids, empty)
+}
+
+/// Casts an exact 3D DDA voxel ray through `mirror.chunks`, testing any voxel whose
+/// `state_id` appears in `custom_boxes` against the union of its local `SubBox` bounds.
+@budget(max_heap_allocs: 0)
+pub fn raycast_with_boxes(
+    mirror: WorldMirror,
+    dim: i32,
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+    max_dist: f64,
+    hit_fluids: bool,
+    custom_boxes: [StateSubBox],
+) -> Option<WorldHit> {
+    raycast_chunks_with_boxes(mirror.chunks, dim, ox, oy, oz, dx, dy, dz, max_dist, hit_fluids, custom_boxes)
+}
+
+/// Casts an exact 3D DDA voxel ray against `cm` with an optional slice of `StateSubBox` shapes.
+@budget(max_heap_allocs: 0)
+pub fn raycast_chunks_with_boxes(
+    cm: ChunkMirror,
+    dim: i32,
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+    max_dist: f64,
+    hit_fluids: bool,
+    custom_boxes: [StateSubBox],
+) -> Option<WorldHit> {
+    if !(max_dist >= 0.0f64) || !std.f64.is_finite(max_dist) {
+        return .None
+    }
+    if !std.f64.is_finite(ox) || !std.f64.is_finite(oy) || !std.f64.is_finite(oz) {
+        return .None
+    }
+    if std.f64.abs(ox) >= MAX_RAYCAST_ORIGIN
+        || std.f64.abs(oy) >= MAX_RAYCAST_ORIGIN
+        || std.f64.abs(oz) >= MAX_RAYCAST_ORIGIN
+    {
+        return .None
+    }
+    let .Some(nd) = normalize_dir_f64(dx, dy, dz) else {
+        return .None
+    }
+    let ndx: f64 = nd.0
+    let ndy: f64 = nd.1
+    let ndz: f64 = nd.2
+    let ls: (f64, u32) = compute_ray_limit_steps(max_dist)
+    let limit: f64 = ls.0
+    let max_steps: u32 = ls.1
+
+    let bx: i32 = std.f64.floor(ox).to_i32()
+    let by: i32 = std.f64.floor(oy).to_i32()
+    let bz: i32 = std.f64.floor(oz).to_i32()
+
+    let csx: i32 = coord_to_section(bx)
+    let csy: i32 = coord_to_section(by)
+    let csz: i32 = coord_to_section(bz)
+    let cslot: u32 = chunk_find_slot(cm, dim, csx, csy, csz)
+    let cnon_air: u16 = if cslot != WM_NONE_U32 { chunk_slot_non_air(cm, cslot) } else { 0u16 }
+
+    if cslot != WM_NONE_U32 && cnon_air > 0u16 {
+        let st0: u32 = chunk_read_slot_state(cm, cslot, coord_to_local(bx), coord_to_local(by), coord_to_local(bz))
+        if st0 != 0u32 && (hit_fluids || !is_state_fluid(cm, st0)) {
+            let lox: f64 = ox - bx.to_f64()
+            let loy: f64 = oy - by.to_f64()
+            let loz: f64 = oz - bz.to_f64()
+            let f0: u8 = start_voxel_face(lox, loy, loz, ndx, ndy, ndz)
+            if test_sub_boxes_slice(st0, custom_boxes, lox, loy, loz, ndx, ndy, ndz, limit, 0.0f64, f0) is .Some(sh) {
+                return .Some(make_world_hit(bx, by, bz, sh.face, st0, ox, oy, oz, ndx, ndy, ndz, sh.t))
+            }
+        }
+    }
+
+    let step_x: i32 = if ndx > 0.0f64 { 1i32 } else if ndx < 0.0f64 { -1i32 } else { 0i32 }
+    let step_y: i32 = if ndy > 0.0f64 { 1i32 } else if ndy < 0.0f64 { -1i32 } else { 0i32 }
+    let step_z: i32 = if ndz > 0.0f64 { 1i32 } else if ndz < 0.0f64 { -1i32 } else { 0i32 }
+
+    let t_delta_x: f64 = if step_x != 0i32 { std.f64.abs(1.0f64 / ndx) } else { RAY_INF }
+    let t_delta_y: f64 = if step_y != 0i32 { std.f64.abs(1.0f64 / ndy) } else { RAY_INF }
+    let t_delta_z: f64 = if step_z != 0i32 { std.f64.abs(1.0f64 / ndz) } else { RAY_INF }
+
+    let t_max_x: f64 = if step_x > 0i32 {
+        ((bx.to_f64() + 1.0f64) - ox) * t_delta_x
+    } else if step_x < 0i32 {
+        (ox - bx.to_f64()) * t_delta_x
+    } else {
+        RAY_INF
+    }
+    let t_max_y: f64 = if step_y > 0i32 {
+        ((by.to_f64() + 1.0f64) - oy) * t_delta_y
+    } else if step_y < 0i32 {
+        (oy - by.to_f64()) * t_delta_y
+    } else {
+        RAY_INF
+    }
+    let t_max_z: f64 = if step_z > 0i32 {
+        ((bz.to_f64() + 1.0f64) - oz) * t_delta_z
+    } else if step_z < 0i32 {
+        (oz - bz.to_f64()) * t_delta_z
+    } else {
+        RAY_INF
+    }
+
+    let steps: u32 = 0u32
+    while steps < max_steps {
+        let t: f64 = 0.0f64
+        let face: u8 = FACE_NONE
+        if t_max_x <= t_max_y && t_max_x <= t_max_z {
+            t = t_max_x
+            t_max_x += t_delta_x
+            bx += step_x
+            face = if step_x > 0i32 { FACE_WEST } else { FACE_EAST }
+        } else if t_max_y <= t_max_z {
+            t = t_max_y
+            t_max_y += t_delta_y
+            by += step_y
+            face = if step_y > 0i32 { FACE_DOWN } else { FACE_UP }
+        } else {
+            t = t_max_z
+            t_max_z += t_delta_z
+            bz += step_z
+            face = if step_z > 0i32 { FACE_NORTH } else { FACE_SOUTH }
+        }
+        if t > limit {
+            return .None
+        }
+        let nsx: i32 = coord_to_section(bx)
+        let nsy: i32 = coord_to_section(by)
+        let nsz: i32 = coord_to_section(bz)
+        if nsx != csx || nsy != csy || nsz != csz {
+            csx = nsx
+            csy = nsy
+            csz = nsz
+            cslot = chunk_find_slot(cm, dim, csx, csy, csz)
+            cnon_air = if cslot != WM_NONE_U32 { chunk_slot_non_air(cm, cslot) } else { 0u16 }
+        }
+        if cslot != WM_NONE_U32 && cnon_air > 0u16 {
+            let st: u32 = chunk_read_slot_state(cm, cslot, coord_to_local(bx), coord_to_local(by), coord_to_local(bz))
+            if st != 0u32 && (hit_fluids || !is_state_fluid(cm, st)) {
+                let lox: f64 = ox - bx.to_f64()
+                let loy: f64 = oy - by.to_f64()
+                let loz: f64 = oz - bz.to_f64()
+                if test_sub_boxes_slice(st, custom_boxes, lox, loy, loz, ndx, ndy, ndz, limit, t, face) is .Some(sh) {
+                    return .Some(make_world_hit(bx, by, bz, sh.face, st, ox, oy, oz, ndx, ndy, ndz, sh.t))
+                }
+            }
+        }
+        steps += 1u32
+    }
+    .None
+}
+
+/// Casts an exact 3D DDA voxel ray through `mirror.chunks` using a caller-supplied
+/// sub-voxel shape callback `shape_fn(state_id, mut out_boxes) -> u32`.
+///
+/// The callback writes up to `MAX_SUB_BOXES_PER_VOXEL` (`32`) local-space `SubBox`
+/// entries into `out_boxes` and returns their count, or `SUB_BOX_FULL_CUBE` (`0`)
+/// to treat the voxel as a full unit cube, or `SUB_BOX_PASS_THROUGH` to skip it.
+pub fn raycast_with_fn(
+    mirror: WorldMirror,
+    dim: i32,
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+    max_dist: f64,
+    hit_fluids: bool,
+    shape_fn: |u32, mut [SubBox]| -> u32,
+) -> Option<WorldHit> {
+    if !(max_dist >= 0.0f64) || !std.f64.is_finite(max_dist) {
+        return .None
+    }
+    if !std.f64.is_finite(ox) || !std.f64.is_finite(oy) || !std.f64.is_finite(oz) {
+        return .None
+    }
+    if std.f64.abs(ox) >= MAX_RAYCAST_ORIGIN
+        || std.f64.abs(oy) >= MAX_RAYCAST_ORIGIN
+        || std.f64.abs(oz) >= MAX_RAYCAST_ORIGIN
+    {
+        return .None
+    }
+    let .Some(nd) = normalize_dir_f64(dx, dy, dz) else {
+        return .None
+    }
+    let ndx: f64 = nd.0
+    let ndy: f64 = nd.1
+    let ndz: f64 = nd.2
+    let ls: (f64, u32) = compute_ray_limit_steps(max_dist)
+    let limit: f64 = ls.0
+    let max_steps: u32 = ls.1
+    let scratch: [SubBox; 32] = [sub_box_empty(); 32]
+
+    let bx: i32 = std.f64.floor(ox).to_i32()
+    let by: i32 = std.f64.floor(oy).to_i32()
+    let bz: i32 = std.f64.floor(oz).to_i32()
+
+    let csx: i32 = coord_to_section(bx)
+    let csy: i32 = coord_to_section(by)
+    let csz: i32 = coord_to_section(bz)
+    let cslot: u32 = chunk_find_slot(mirror.chunks, dim, csx, csy, csz)
+    let cnon_air: u16 = if cslot != WM_NONE_U32 { chunk_slot_non_air(mirror.chunks, cslot) } else { 0u16 }
+
+    if cslot != WM_NONE_U32 && cnon_air > 0u16 {
+        let st0: u32 = chunk_read_slot_state(mirror.chunks, cslot, coord_to_local(bx), coord_to_local(by), coord_to_local(bz))
+        if st0 != 0u32 && (hit_fluids || !is_state_fluid(mirror.chunks, st0)) {
+            let lox: f64 = ox - bx.to_f64()
+            let loy: f64 = oy - by.to_f64()
+            let loz: f64 = oz - bz.to_f64()
+            let f0: u8 = start_voxel_face(lox, loy, loz, ndx, ndy, ndz)
+            let cnt: u32 = shape_fn(st0, mut scratch)
+            if test_sub_boxes_buf(scratch, cnt, lox, loy, loz, ndx, ndy, ndz, limit, 0.0f64, f0) is .Some(sh) {
+                return .Some(make_world_hit(bx, by, bz, sh.face, st0, ox, oy, oz, ndx, ndy, ndz, sh.t))
+            }
+        }
+    }
+
+    let step_x: i32 = if ndx > 0.0f64 { 1i32 } else if ndx < 0.0f64 { -1i32 } else { 0i32 }
+    let step_y: i32 = if ndy > 0.0f64 { 1i32 } else if ndy < 0.0f64 { -1i32 } else { 0i32 }
+    let step_z: i32 = if ndz > 0.0f64 { 1i32 } else if ndz < 0.0f64 { -1i32 } else { 0i32 }
+
+    let t_delta_x: f64 = if step_x != 0i32 { std.f64.abs(1.0f64 / ndx) } else { RAY_INF }
+    let t_delta_y: f64 = if step_y != 0i32 { std.f64.abs(1.0f64 / ndy) } else { RAY_INF }
+    let t_delta_z: f64 = if step_z != 0i32 { std.f64.abs(1.0f64 / ndz) } else { RAY_INF }
+
+    let t_max_x: f64 = if step_x > 0i32 {
+        ((bx.to_f64() + 1.0f64) - ox) * t_delta_x
+    } else if step_x < 0i32 {
+        (ox - bx.to_f64()) * t_delta_x
+    } else {
+        RAY_INF
+    }
+    let t_max_y: f64 = if step_y > 0i32 {
+        ((by.to_f64() + 1.0f64) - oy) * t_delta_y
+    } else if step_y < 0i32 {
+        (oy - by.to_f64()) * t_delta_y
+    } else {
+        RAY_INF
+    }
+    let t_max_z: f64 = if step_z > 0i32 {
+        ((bz.to_f64() + 1.0f64) - oz) * t_delta_z
+    } else if step_z < 0i32 {
+        (oz - bz.to_f64()) * t_delta_z
+    } else {
+        RAY_INF
+    }
+
+    let steps: u32 = 0u32
+    while steps < max_steps {
+        let t: f64 = 0.0f64
+        let face: u8 = FACE_NONE
+        if t_max_x <= t_max_y && t_max_x <= t_max_z {
+            t = t_max_x
+            t_max_x += t_delta_x
+            bx += step_x
+            face = if step_x > 0i32 { FACE_WEST } else { FACE_EAST }
+        } else if t_max_y <= t_max_z {
+            t = t_max_y
+            t_max_y += t_delta_y
+            by += step_y
+            face = if step_y > 0i32 { FACE_DOWN } else { FACE_UP }
+        } else {
+            t = t_max_z
+            t_max_z += t_delta_z
+            bz += step_z
+            face = if step_z > 0i32 { FACE_NORTH } else { FACE_SOUTH }
+        }
+        if t > limit {
+            return .None
+        }
+        let nsx: i32 = coord_to_section(bx)
+        let nsy: i32 = coord_to_section(by)
+        let nsz: i32 = coord_to_section(bz)
+        if nsx != csx || nsy != csy || nsz != csz {
+            csx = nsx
+            csy = nsy
+            csz = nsz
+            cslot = chunk_find_slot(mirror.chunks, dim, csx, csy, csz)
+            cnon_air = if cslot != WM_NONE_U32 { chunk_slot_non_air(mirror.chunks, cslot) } else { 0u16 }
+        }
+        if cslot != WM_NONE_U32 && cnon_air > 0u16 {
+            let st: u32 = chunk_read_slot_state(mirror.chunks, cslot, coord_to_local(bx), coord_to_local(by), coord_to_local(bz))
+            if st != 0u32 && (hit_fluids || !is_state_fluid(mirror.chunks, st)) {
+                let lox: f64 = ox - bx.to_f64()
+                let loy: f64 = oy - by.to_f64()
+                let loz: f64 = oz - bz.to_f64()
+                let cnt: u32 = shape_fn(st, mut scratch)
+                if test_sub_boxes_buf(scratch, cnt, lox, loy, loz, ndx, ndy, ndz, limit, t, face) is .Some(sh) {
+                    return .Some(make_world_hit(bx, by, bz, sh.face, st, ox, oy, oz, ndx, ndy, ndz, sh.t))
+                }
+            }
+        }
+        steps += 1u32
+    }
+    .None
+}

@@ -1,0 +1,845 @@
+namespace wire
+
+// Verification tests for the declarative Marrow ABI schema (`abi_schema.blood`)
+// and Blood/Java 8/manifest code generators (`abi_codegen.blood`).
+//
+// All `priv` items are prefixed `as_t_` / `AS_T_`.
+
+priv fn as_t_expect_ok(res: Result<u64, str>) -> u64 {
+    match res {
+        .Ok(h) => h,
+        .Err(msg) => {
+            assert false && msg.len() == 0u64
+            0u64
+        }
+    }
+}
+
+priv fn as_t_err_msg(res: Result<u64, str>) -> str {
+    match res {
+        .Ok(_) => "<unexpected-ok>",
+        .Err(msg) => msg.clone(),
+    }
+}
+
+priv fn as_t_has_no_em_dash(s: str) -> bool {
+    let raw: [u8] = s
+    if raw.len() < 3u64 {
+        return true
+    }
+    let i: u64 = 0u64
+    while i + 2u64 < raw.len() {
+        if raw[i] == 0xE2u8 && raw[i + 1u64] == 0x80u8 && raw[i + 2u64] == 0x94u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn as_t_has_no_detached_blood_doc(s: str) -> bool {
+    let raw: [u8] = s
+    let i: u64 = 0u64
+    let prev_was_doc: bool = false
+    while i < raw.len() {
+        let start: u64 = i
+        while i < raw.len() && raw[i] != '\n' {
+            i += 1u64
+        }
+        let line: [u8] = raw[start..i]
+        if i < raw.len() && raw[i] == '\n' {
+            i += 1u64
+        }
+        let is_blank: bool = true
+        let j: u64 = 0u64
+        while j < line.len() {
+            if line[j] != ' ' && line[j] != '\t' && line[j] != '\r' {
+                is_blank = false
+                break
+            }
+            j += 1u64
+        }
+        if prev_was_doc && is_blank {
+            return false
+        }
+        prev_was_doc = line.len() >= 3u64 && line[0u64] == '/' && line[1u64] == '/' && line[2u64] == '/'
+    }
+    true
+}
+
+priv fn as_t_extract_hash_after(src: str, needle: str) -> str {
+    let a: [u8] = src
+    let b: [u8] = needle
+    if b.len() == 0u64 || a.len() < b.len() + 18u64 {
+        return ""
+    }
+    let i: u64 = 0u64
+    while i + b.len() + 18u64 <= a.len() {
+        if std.bytes.eq(a[i..i + b.len()], b) {
+            let slice: [u8] = a[i + b.len()..i + b.len() + 18u64]
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            out.push_bytes(slice)
+            return as_finish_utf8(out)
+        }
+        i += 1u64
+    }
+    ""
+}
+
+priv fn as_t_hex3(val: u32) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("0x")
+    out.push_hex(val.to_u64(), 3u64, std.enc.Case.Upper)
+    as_finish_utf8(out)
+}
+
+priv fn as_t_u64_dec(val: u64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_u64(val)
+    as_finish_utf8(out)
+}
+
+test "validates canonical ABI schema and deterministic hash" {
+    let s1: AbiSchema = canonical_abi_schema()
+    let h1: u64 = as_t_expect_ok(validate_abi_schema(s1))
+    assert h1 != 0u64
+
+    let s2: AbiSchema = canonical_abi_schema()
+    let h2: u64 = as_t_expect_ok(validate_abi_schema(s2))
+    assert h1 == h2
+
+    // Doc-only changes must not perturb the binary ABI schema hash.
+    let s_doc: AbiSchema = canonical_abi_schema()
+    s_doc.fields[0u64].doc = "Updated documentation wording without changing layout."
+    let h_doc: u64 = as_t_expect_ok(validate_abi_schema(s_doc))
+    assert h_doc == h1
+
+    // Structural changes (adding a valid field in a spare slot) must change the hash.
+    let s_add: AbiSchema = canonical_abi_schema()
+    s_add.fields.push(AbiFieldSpec {
+        name: "HF_SPARE_PROBE",
+        offset: 0x3F8u32,
+        size: 8u32,
+        ty: .U64,
+        domain: .Shared,
+        since_abi: 2u16,
+        doc: "Valid probe field occupying spare slot 0x3F8.",
+    })
+    let h_add: u64 = as_t_expect_ok(validate_abi_schema(s_add))
+    assert h_add != h1
+
+    // Changing a hook required_caps mask changes the hash.
+    let s_cap: AbiSchema = canonical_abi_schema()
+    s_cap.hooks[0u64].required_caps = ABI_CAP_HOST
+    let h_cap: u64 = as_t_expect_ok(validate_abi_schema(s_cap))
+    assert h_cap != h1
+
+    // Hex formatting covers full 64-bit unsigned range including bit 63 set.
+    assert format_abi_hash_hex(0u64) == "0x0000000000000000"
+    assert format_abi_hash_hex(0x0123_4567_89AB_CDEFu64) == "0x0123456789ABCDEF"
+    assert format_abi_hash_hex(0xFFFF_FFFF_FFFF_FFFFu64) == "0xFFFFFFFFFFFFFFFF"
+    assert format_abi_hash_hex(h1).len() == 18u64
+}
+
+test "checks DualRingHeader layout and HostCapabilityMask bits" {
+    assert RING_CACHE_LINE_BYTES == 64u64
+    assert RING_OFF_HEAD == 0u64
+    assert RING_OFF_TAIL == 64u64
+    assert RING_OFF_CAP == 128u64
+    assert RING_OFF_DROPPED == 136u64
+    assert RING_HEADER_BYTES == 192u64
+    assert RING_OFF_TAIL - RING_OFF_HEAD == 64u64
+    assert RING_OFF_CAP - RING_OFF_TAIL == 64u64
+    assert RING_OFF_DROPPED - RING_OFF_CAP == 8u64
+    assert RING_OFF_DROPPED + 8u64 <= RING_HEADER_BYTES
+
+    let hdr: DualRingHeader = DualRingHeader {
+        head: 1u64,
+        pad_head: [0u8; 56],
+        tail: 0u64,
+        pad_tail: [0u8; 56],
+        cap: 4096u64,
+        dropped: 0u64,
+        pad_meta: [0u8; 48],
+    }
+    assert hdr.head == 1u64 && hdr.cap == 4096u64
+
+    let hcaps: [u64; 11] = [
+        HCAP_TERRAIN_HOOK, HCAP_SHADOW_PASS, HCAP_MRT_GBUFFER, HCAP_PLAYER_INV,
+        HCAP_MULTIPLAYER, HCAP_SOUND_OPENAL, HCAP_GL_43_MDI, HCAP_GL_41_MDEBV,
+        HCAP_FFM_25, HCAP_JNI_8, HCAP_AOT_PATCHES
+    ]
+    let union_mask: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 11u64 {
+        let bit: u64 = hcaps[i]
+        assert bit == (1u64 << i)
+        assert (union_mask & bit) == 0u64
+        union_mask = union_mask | bit
+        i += 1u64
+    }
+    assert union_mask == HCAP_VALID_MASK
+
+    let m: HostCapabilityMask = HostCapabilityMask { bits: HCAP_FFM_25 | HCAP_GL_43_MDI | HCAP_SOUND_OPENAL }
+    assert host_cap_is_valid(m)
+    assert host_cap_has(m, HCAP_FFM_25)
+    assert host_cap_has(m, HCAP_FFM_25 | HCAP_SOUND_OPENAL)
+    assert !host_cap_has(m, HCAP_JNI_8)
+    assert !host_cap_is_valid(HostCapabilityMask { bits: 1u64 << 11u64 })
+    assert !host_cap_is_valid(HostCapabilityMask { bits: 1u64 << 63u64 })
+}
+
+test "cross-checks every wire/lib.blood constant, hook 0..44, and v2 additions" {
+    let s: AbiSchema = canonical_abi_schema()
+    assert s.abi_version == 2u16
+    assert s.frame_bytes == 4096u32
+    assert s.fields.len() == 137u64
+    assert s.field_aliases.len() == 3u64
+    assert s.hooks.len() == 45u64
+    assert s.cmds.len() == 36u64
+    assert s.events.len() == 23u64
+    assert s.host_caps.len() == 11u64
+    assert s.host_flags.len() == 8u64
+    assert s.out_flags.len() == 12u64
+    assert s.bmod_ops.len() == 8u64
+    assert s.queries.len() == 12u64
+
+    // Total canonical field bytes = 4096 - 29 reserved bytes (0x1F3, 0x1F8..0x1FF, 0x3A8..0x3AF, 0x3CC..0x3CF, 0x3F8..0x3FF).
+    let total_bytes: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.fields.len() {
+        total_bytes += s.fields[i].size.to_u64()
+        i += 1u64
+    }
+    assert total_bytes == 4067u64
+
+    // Required v1 + v2 HostFrame fields called out in the schema contract.
+    assert find_field_offset(s, "HF_TERRAIN_ATLAS_TEX") == .Some(HF_TERRAIN_ATLAS_TEX.to_u32())
+    assert find_field_offset(s, "HF_LIGHTMAP_TEX_ID") == .Some(HF_LIGHTMAP_TEX_ID.to_u32())
+    assert find_field_offset(s, "HF_KEY_MODS_MASK") == .Some(HF_KEY_MODS_MASK.to_u32())
+    assert find_field_offset(s, "HF_EYE_IN_WATER") == .Some(HF_EYE_IN_WATER.to_u32())
+    assert find_field_offset(s, "HF_DEPTH_FAR") == .Some(HF_DEPTH_FAR.to_u32())
+    assert find_field_offset(s, "HF_GUI_SCALE_F32") == .Some(HF_GUI_SCALE.to_u32())
+    assert find_field_offset(s, "HF_HOST_CAPS_MASK") == .Some(HF_HOST_CAPS_MASK.to_u32())
+    assert find_field_offset(s, "HF_CLIENT_EVENT_RING_ADDR") == .Some(HF_CLIENT_EVENT_RING_ADDR.to_u32())
+    assert find_field_offset(s, "HF_SERVER_EVENT_RING_ADDR") == .Some(HF_SERVER_EVENT_RING_ADDR.to_u32())
+    assert find_field_offset(s, "HF_CLIENT_CMD_RING_ADDR") == .Some(HF_CLIENT_CMD_RING_ADDR.to_u32())
+    assert find_field_offset(s, "HF_SERVER_CMD_RING_ADDR") == .Some(HF_SERVER_CMD_RING_ADDR.to_u32())
+    assert find_field_offset(s, "HF_DIAG_RING_ADDR") == .Some(HF_DIAG_RING_ADDR.to_u32())
+
+    // Explicit alias offsets match wire/lib.blood.
+    assert find_field_offset(s, "HF_OUT_MOVE_BLOCK") == .Some(HF_OUT_MOVE_BLOCK.to_u32())
+    assert find_field_offset(s, "HF_COMBAT_LOOT_MAILBOX") == .Some(HF_COMBAT_LOOT_MAILBOX.to_u32())
+    assert find_field_offset(s, "HF_DOES_NOT_EXIST") is .None
+
+    // Verify all 45 hooks 0..44 against wire/lib.blood masks.
+    let lib_hooks: [u64; 45] = [
+        HOOK_INIT, HOOK_SHUTDOWN, HOOK_CLIENT_TICK, HOOK_SERVER_TICK,
+        HOOK_FRAME_BEGIN, HOOK_WORLD_POST, HOOK_HUD_2D, HOOK_FRAME_END,
+        HOOK_INPUT, HOOK_RESIZE, HOOK_CHUNK_GEN, HOOK_PLAYER_JOIN,
+        HOOK_PLAYER_LEAVE, HOOK_NET_C2S, HOOK_NET_S2C, HOOK_WORLD_SHADOW,
+        HOOK_WORLD_GBUFFER, HOOK_WORLD_DEFERRED, HOOK_WORLD_TRANSLUCENT, HOOK_REGISTER_CONTENT,
+        HOOK_BLOCK_PLACE, HOOK_BLOCK_BREAK, HOOK_BLOCK_INTERACT, HOOK_CHUNK_LOAD,
+        HOOK_CHUNK_UNLOAD, HOOK_WORLD_LOAD, HOOK_WORLD_SAVE, HOOK_WORLD_RENDER_INSTANCED,
+        HOOK_CHUNK_NOISE, HOOK_CHUNK_SURFACE, HOOK_CHUNK_CARVE, HOOK_CHUNK_DECORATE,
+        HOOK_PORTAL_IGNITE, HOOK_ENTITY_TICK, HOOK_COMBAT_DAMAGE, HOOK_ITEM_ACTION,
+        HOOK_EFFECT_TICK, HOOK_LOOT_MODIFY, HOOK_CONFIG_RELOAD, HOOK_COMMAND_EXEC,
+        HOOK_VESSEL_TERRAIN_REBUILD, HOOK_VESSEL_TERRAIN_DRAW, HOOK_VESSEL_ENTITY_CULL,
+        HOOK_VESSEL_HUD_CACHE, HOOK_VESSEL_STATE_DEDUP
+    ]
+    i = 0u64
+    while i < 45u64 {
+        assert s.hooks[i].bit.to_u64() == i
+        assert (1u64 << s.hooks[i].bit.to_u64()) == lib_hooks[i]
+        i += 1u64
+    }
+
+    // Generic renames for hooks 40..44 with HOOK_VESSEL_* legacy aliases.
+    assert HOOK_TERRAIN_REBUILD == HOOK_VESSEL_TERRAIN_REBUILD
+    assert HOOK_TERRAIN_DRAW == HOOK_VESSEL_TERRAIN_DRAW
+    assert HOOK_ENTITY_CULL == HOOK_VESSEL_ENTITY_CULL
+    assert HOOK_HUD_CACHE == HOOK_VESSEL_HUD_CACHE
+    assert HOOK_STATE_DEDUP == HOOK_VESSEL_STATE_DEDUP
+    assert s.hooks[40u64].name == "HOOK_TERRAIN_REBUILD" && s.hooks[40u64].legacy_alias == "HOOK_VESSEL_TERRAIN_REBUILD"
+    assert s.hooks[41u64].name == "HOOK_TERRAIN_DRAW" && s.hooks[41u64].legacy_alias == "HOOK_VESSEL_TERRAIN_DRAW"
+    assert s.hooks[42u64].name == "HOOK_ENTITY_CULL" && s.hooks[42u64].legacy_alias == "HOOK_VESSEL_ENTITY_CULL"
+    assert s.hooks[43u64].name == "HOOK_HUD_CACHE" && s.hooks[43u64].legacy_alias == "HOOK_VESSEL_HUD_CACHE"
+    assert s.hooks[44u64].name == "HOOK_STATE_DEDUP" && s.hooks[44u64].legacy_alias == "HOOK_VESSEL_STATE_DEDUP"
+
+    assert hook_variant_name("HOOK_HUD_2D") == "Hud2d"
+    assert hook_variant_name("HOOK_NET_C2S") == "NetC2s"
+    assert hook_variant_name("HOOK_TERRAIN_REBUILD") == "TerrainRebuild"
+    assert hook_variant_name("HOOK_VESSEL_TERRAIN_REBUILD") == "VesselTerrainRebuild"
+    assert hook_callback_name("HOOK_TERRAIN_REBUILD") == "on_terrain_rebuild"
+
+    // Domain masks strictly partition all 45 hooks.
+    let dm_shared: u64 = schema_hook_domain_mask(s, .Shared)
+    let dm_client: u64 = schema_hook_domain_mask(s, .Client)
+    let dm_server: u64 = schema_hook_domain_mask(s, .Server)
+    assert (dm_shared & dm_client) == 0u64
+    assert (dm_shared & dm_server) == 0u64
+    assert (dm_client & dm_server) == 0u64
+    assert (dm_shared | dm_client | dm_server) == ((1u64 << 45u64) - 1u64)
+
+    // Key hook required_caps gates match WAVE5_MASTER_ABI.
+    assert s.hooks[0u64].required_caps == ABI_CAP_NONE
+    assert s.hooks[4u64].required_caps == ABI_CAP_RENDER
+    assert s.hooks[6u64].required_caps == ABI_CAP_HUD
+    assert s.hooks[8u64].required_caps == ABI_CAP_INPUT
+    assert s.hooks[10u64].required_caps == ABI_CAP_GEN
+    assert s.hooks[13u64].required_caps == ABI_CAP_NET
+    assert s.hooks[20u64].required_caps == ABI_CAP_WORLD_WRITE
+    assert s.hooks[22u64].required_caps == ABI_CAP_WORLD_READ
+    assert s.hooks[38u64].required_caps == ABI_CAP_NONE
+    assert s.hooks[43u64].required_caps == (ABI_CAP_RENDER | ABI_CAP_HUD)
+
+    // Key v2 command payloads and new opcodes 32..35.
+    assert s.cmds[0u64].opcode == CMD_SET_BLOCK && s.cmds[0u64].payload_bytes == 20u16 && s.cmds[0u64].doc.contains("dim:i32")
+    assert s.cmds[7u64].opcode == CMD_BLOCK_BATCH && s.cmds[7u64].payload_bytes == 16u16 && s.cmds[7u64].doc.contains("dim:i32")
+    assert s.cmds[23u64].opcode == CMD_STORAGE_TRANSFER && s.cmds[23u64].payload_bytes == 40u16 && s.cmds[23u64].doc.contains("player_entity_id:u64") && s.cmds[23u64].doc.contains("meta_id:u32")
+    assert s.cmds[25u64].opcode == CMD_SET_PLAYER_SLOT && s.cmds[25u64].payload_bytes == 28u16 && s.cmds[25u64].doc.contains("player_entity_id:u64") && s.cmds[25u64].doc.contains("meta_id:u32")
+    assert s.cmds[26u64].opcode == CMD_SET_CARRIED && s.cmds[26u64].payload_bytes == 24u16 && s.cmds[26u64].doc.contains("player_entity_id:u64") && s.cmds[26u64].doc.contains("meta_id:u32")
+    assert s.cmds[28u64].opcode == CMD_DROP_ITEM && s.cmds[28u64].payload_bytes == 24u16 && s.cmds[28u64].doc.contains("player_entity_id:u64") && s.cmds[28u64].doc.contains("meta_id:u32")
+    assert find_cmd_opcode(s, "CMD_PLAY_SOUND_OGG") == .Some(32u16)
+    assert find_cmd_opcode(s, "CMD_WORLD_MIRROR_SYNC") == .Some(33u16)
+    assert find_cmd_opcode(s, "CMD_COMPONENT_INTERN") == .Some(34u16)
+    assert find_cmd_opcode(s, "CMD_PORT_MIRROR_SYNC") == .Some(35u16)
+    assert find_cmd_opcode(s, "CMD_WRAP") == .Some(0xFFFFu16)
+
+    // Events 1..23 including EV_CHAR (UTF-32 + mods) and EV_SCROLL (dx_f32, dy_f32).
+    assert s.events[1u64].opcode == EV_CHAR && s.events[1u64].domain == .Client && s.events[1u64].doc.contains("UTF-32") && s.events[1u64].doc.contains("mods")
+    assert s.events[3u64].opcode == EV_SCROLL && s.events[3u64].domain == .Client && s.events[3u64].doc.contains("dx_f32") && s.events[3u64].doc.contains("dy_f32")
+    assert find_event_opcode(s, "EV_LOOT_ROLL") == .Some(EV_LOOT_ROLL)
+
+    // Cross-check all 132 existing HF_* offsets explicitly against wire/lib.blood.
+    assert find_field_offset(s, "HF_MAGIC") == .Some(HF_MAGIC.to_u32())
+    assert find_field_offset(s, "HF_ABI_VERSION") == .Some(HF_ABI_VERSION.to_u32())
+    assert find_field_offset(s, "HF_MC_VERSION_ID") == .Some(HF_MC_VERSION_ID.to_u32())
+    assert find_field_offset(s, "HF_HOST_FLAGS") == .Some(HF_HOST_FLAGS.to_u32())
+    assert find_field_offset(s, "HF_ACTIVE_HOOKS_MASK") == .Some(HF_ACTIVE_HOOKS_MASK.to_u32())
+    assert find_field_offset(s, "HF_OUT_FLAGS") == .Some(HF_OUT_FLAGS.to_u32())
+    assert find_field_offset(s, "HF_TRAP_COUNT") == .Some(HF_TRAP_COUNT.to_u32())
+    assert find_field_offset(s, "HF_FRAME_INDEX") == .Some(HF_FRAME_INDEX.to_u32())
+    assert find_field_offset(s, "HF_SERVER_TICK") == .Some(HF_SERVER_TICK.to_u32())
+    assert find_field_offset(s, "HF_WALL_TIME_NS") == .Some(HF_WALL_TIME_NS.to_u32())
+    assert find_field_offset(s, "HF_DT_SEC") == .Some(HF_DT_SEC.to_u32())
+    assert find_field_offset(s, "HF_PARTIAL_TICK") == .Some(HF_PARTIAL_TICK.to_u32())
+    assert find_field_offset(s, "HF_FB_WIDTH") == .Some(HF_FB_WIDTH.to_u32())
+    assert find_field_offset(s, "HF_FB_HEIGHT") == .Some(HF_FB_HEIGHT.to_u32())
+    assert find_field_offset(s, "HF_WIN_WIDTH") == .Some(HF_WIN_WIDTH.to_u32())
+    assert find_field_offset(s, "HF_WIN_HEIGHT") == .Some(HF_WIN_HEIGHT.to_u32())
+    assert find_field_offset(s, "HF_GUI_SCALE") == .Some(HF_GUI_SCALE.to_u32())
+    assert find_field_offset(s, "HF_FOV_DEG") == .Some(HF_FOV_DEG.to_u32())
+    assert find_field_offset(s, "HF_MAIN_FBO_ID") == .Some(HF_MAIN_FBO_ID.to_u32())
+    assert find_field_offset(s, "HF_MAIN_COLOR_TEX") == .Some(HF_MAIN_COLOR_TEX.to_u32())
+    assert find_field_offset(s, "HF_MAIN_DEPTH_TEX") == .Some(HF_MAIN_DEPTH_TEX.to_u32())
+    assert find_field_offset(s, "HF_DEPTH_IS_RBO") == .Some(HF_DEPTH_IS_RBO.to_u32())
+    assert find_field_offset(s, "HF_EVENT_RING_ADDR") == .Some(HF_EVENT_RING_ADDR.to_u32())
+    assert find_field_offset(s, "HF_CMD_RING_ADDR") == .Some(HF_CMD_RING_ADDR.to_u32())
+    assert find_field_offset(s, "HF_PACKET_ARENA_ADDR") == .Some(HF_PACKET_ARENA_ADDR.to_u32())
+    assert find_field_offset(s, "HF_GBUFFER_FBO") == .Some(HF_GBUFFER_FBO.to_u32())
+    assert find_field_offset(s, "HF_COLORTEX0") == .Some(HF_COLORTEX0.to_u32())
+    assert find_field_offset(s, "HF_COLORTEX1") == .Some(HF_COLORTEX1.to_u32())
+    assert find_field_offset(s, "HF_COLORTEX2") == .Some(HF_COLORTEX2.to_u32())
+    assert find_field_offset(s, "HF_DEPTHTEX1") == .Some(HF_DEPTHTEX1.to_u32())
+    assert find_field_offset(s, "HF_SHADOW_FBO") == .Some(HF_SHADOW_FBO.to_u32())
+    assert find_field_offset(s, "HF_SHADOW_TEX") == .Some(HF_SHADOW_TEX.to_u32())
+    assert find_field_offset(s, "HF_HDR_COPY_TEX") == .Some(HF_HDR_COPY_TEX.to_u32())
+    assert find_field_offset(s, "HF_ACTIVE_PACK_IDX") == .Some(HF_ACTIVE_PACK_IDX.to_u32())
+    assert find_field_offset(s, "HF_DRAWER_OPEN") == .Some(HF_DRAWER_OPEN.to_u32())
+    assert find_field_offset(s, "HF_ITEM_SHEET_TEX") == .Some(HF_ITEM_SHEET_TEX.to_u32())
+    assert find_field_offset(s, "HF_ITEM_SHEET_GEN") == .Some(HF_ITEM_SHEET_GEN.to_u32())
+    assert find_field_offset(s, "HF_LIGHTMAP_TEX_ID") == .Some(HF_LIGHTMAP_TEX_ID.to_u32())
+    assert find_field_offset(s, "HF_TERRAIN_ATLAS_TEX") == .Some(HF_TERRAIN_ATLAS_TEX.to_u32())
+    assert find_field_offset(s, "HF_MC_CONTAINER_RECT") == .Some(HF_MC_CONTAINER_RECT.to_u32())
+    assert find_field_offset(s, "HF_MAIN_CHUNK_BUF_ADDR") == .Some(HF_MAIN_CHUNK_BUF_ADDR.to_u32())
+    assert find_field_offset(s, "HF_BAKE_ICON_COUNT") == .Some(HF_BAKE_ICON_COUNT.to_u32())
+    assert find_field_offset(s, "HF_BAKE_ICON_CAP") == .Some(HF_BAKE_ICON_CAP.to_u32())
+    assert find_field_offset(s, "HF_CFG_GENERATION") == .Some(HF_CFG_GENERATION.to_u32())
+    assert find_field_offset(s, "HF_HELD_ITEM_HASH") == .Some(HF_HELD_ITEM_HASH.to_u32())
+    assert find_field_offset(s, "HF_HELD_ITEM_COUNT") == .Some(HF_HELD_ITEM_COUNT.to_u32())
+    assert find_field_offset(s, "HF_CLICKED_FACE") == .Some(HF_CLICKED_FACE.to_u32())
+    assert find_field_offset(s, "HF_PLAYER_INV_ADDR") == .Some(HF_PLAYER_INV_ADDR.to_u32())
+    assert find_field_offset(s, "HF_PLAYER_INV_GEN") == .Some(HF_PLAYER_INV_GEN.to_u32())
+    assert find_field_offset(s, "HF_INTERACT_FLAGS") == .Some(HF_INTERACT_FLAGS.to_u32())
+    assert find_field_offset(s, "HF_CAM_POS") == .Some(HF_CAM_POS.to_u32())
+    assert find_field_offset(s, "HF_PREV_CAM_POS") == .Some(HF_PREV_CAM_POS.to_u32())
+    assert find_field_offset(s, "HF_CAM_YAW") == .Some(HF_CAM_YAW.to_u32())
+    assert find_field_offset(s, "HF_CAM_PITCH") == .Some(HF_CAM_PITCH.to_u32())
+    assert find_field_offset(s, "HF_CAM_ROLL") == .Some(HF_CAM_ROLL.to_u32())
+    assert find_field_offset(s, "HF_SUN_ANGLE_RAD") == .Some(HF_SUN_ANGLE_RAD.to_u32())
+    assert find_field_offset(s, "HF_WORLD_TIME_TICKS") == .Some(HF_WORLD_TIME_TICKS.to_u32())
+    assert find_field_offset(s, "HF_RAIN_STRENGTH") == .Some(HF_RAIN_STRENGTH.to_u32())
+    assert find_field_offset(s, "HF_THUNDER_STRENGTH") == .Some(HF_THUNDER_STRENGTH.to_u32())
+    assert find_field_offset(s, "HF_DIMENSION_ID") == .Some(HF_DIMENSION_ID.to_u32())
+    assert find_field_offset(s, "HF_EYE_IN_WATER") == .Some(HF_EYE_IN_WATER.to_u32())
+    assert find_field_offset(s, "HF_EYE_BLOCK_LIGHT") == .Some(HF_EYE_BLOCK_LIGHT.to_u32())
+    assert find_field_offset(s, "HF_EYE_SKY_LIGHT") == .Some(HF_EYE_SKY_LIGHT.to_u32())
+    assert find_field_offset(s, "HF_NIGHT_VISION") == .Some(HF_NIGHT_VISION.to_u32())
+    assert find_field_offset(s, "HF_HELD_LIGHT") == .Some(HF_HELD_LIGHT.to_u32())
+    assert find_field_offset(s, "HF_PLAYER_HEALTH") == .Some(HF_PLAYER_HEALTH.to_u32())
+    assert find_field_offset(s, "HF_PLAYER_FOOD") == .Some(HF_PLAYER_FOOD.to_u32())
+    assert find_field_offset(s, "HF_MOUSE_X") == .Some(HF_MOUSE_X.to_u32())
+    assert find_field_offset(s, "HF_MOUSE_Y") == .Some(HF_MOUSE_Y.to_u32())
+    assert find_field_offset(s, "HF_SCROLL_DX") == .Some(HF_SCROLL_DX.to_u32())
+    assert find_field_offset(s, "HF_SCROLL_DY") == .Some(HF_SCROLL_DY.to_u32())
+    assert find_field_offset(s, "HF_MOUSE_BUTTONS") == .Some(HF_MOUSE_BUTTONS.to_u32())
+    assert find_field_offset(s, "HF_CURSOR_GRABBED") == .Some(HF_CURSOR_GRABBED.to_u32())
+    assert find_field_offset(s, "HF_MC_SCREEN_OPEN") == .Some(HF_MC_SCREEN_OPEN.to_u32())
+    assert find_field_offset(s, "HF_CHUNK_DIRTY") == .Some(HF_CHUNK_DIRTY.to_u32())
+    assert find_field_offset(s, "HF_KEY_BITMAP") == .Some(HF_KEY_BITMAP.to_u32())
+    assert find_field_offset(s, "HF_PLAYER_BLOCK_POS") == .Some(HF_PLAYER_BLOCK_POS.to_u32())
+    assert find_field_offset(s, "HF_TARGET_BLOCK_ID") == .Some(HF_TARGET_BLOCK_ID.to_u32())
+    assert find_field_offset(s, "HF_LOCAL_PLAYER_ENTITY") == .Some(HF_LOCAL_PLAYER_ENTITY.to_u32())
+    assert find_field_offset(s, "HF_TARGET_ENTITY_ID") == .Some(HF_TARGET_ENTITY_ID.to_u32())
+    assert find_field_offset(s, "HF_TARGET_BLOCK_FACE") == .Some(HF_TARGET_BLOCK_FACE.to_u32())
+    assert find_field_offset(s, "HF_KEY_MODS_MASK") == .Some(HF_KEY_MODS_MASK.to_u32())
+    assert find_field_offset(s, "HF_PERM_LEVEL") == .Some(HF_PERM_LEVEL.to_u32())
+    assert find_field_offset(s, "HF_GBUFFER_MV") == .Some(HF_GBUFFER_MV.to_u32())
+    assert find_field_offset(s, "HF_GBUFFER_PROJ") == .Some(HF_GBUFFER_PROJ.to_u32())
+    assert find_field_offset(s, "HF_GBUFFER_MV_INV") == .Some(HF_GBUFFER_MV_INV.to_u32())
+    assert find_field_offset(s, "HF_GBUFFER_PROJ_INV") == .Some(HF_GBUFFER_PROJ_INV.to_u32())
+    assert find_field_offset(s, "HF_FRUSTUM_PLANES") == .Some(HF_FRUSTUM_PLANES.to_u32())
+    assert find_field_offset(s, "HF_OUT_FOV_SCALE") == .Some(HF_OUT_FOV_SCALE.to_u32())
+    assert find_field_offset(s, "HF_OUT_FREECAM_ACTIVE") == .Some(HF_OUT_FREECAM_ACTIVE.to_u32())
+    assert find_field_offset(s, "HF_OUT_FREECAM_POS") == .Some(HF_OUT_FREECAM_POS.to_u32())
+    assert find_field_offset(s, "HF_OUT_FREECAM_YAW_PITCH") == .Some(HF_OUT_FREECAM_YAW_PITCH.to_u32())
+    assert find_field_offset(s, "HF_OUT_MOVE_FLAGS") == .Some(HF_OUT_MOVE_FLAGS.to_u32())
+    assert find_field_offset(s, "HF_OUT_MOVE_FLY_SPEED") == .Some(HF_OUT_MOVE_FLY_SPEED.to_u32())
+    assert find_field_offset(s, "HF_OUT_MOVE_WALK_MULT") == .Some(HF_OUT_MOVE_WALK_MULT.to_u32())
+    assert find_field_offset(s, "HF_OUT_MOVE_STEP_H") == .Some(HF_OUT_MOVE_STEP_H.to_u32())
+    assert find_field_offset(s, "HF_OUT_MOVE_THRUST") == .Some(HF_OUT_MOVE_THRUST.to_u32())
+    assert find_field_offset(s, "HF_OUT_MOVE_GRAV_MULT") == .Some(HF_OUT_MOVE_GRAV_MULT.to_u32())
+    assert find_field_offset(s, "HF_OUT_BREAK_SPEED") == .Some(HF_OUT_BREAK_SPEED.to_u32())
+    assert find_field_offset(s, "HF_HELD_SLOT_FLAGS") == .Some(HF_HELD_SLOT_FLAGS.to_u32())
+    assert find_field_offset(s, "HF_HELD_STACK") == .Some(HF_HELD_STACK.to_u32())
+    assert find_field_offset(s, "HF_OUT_FOG_RGBA") == .Some(HF_OUT_FOG_RGBA.to_u32())
+    assert find_field_offset(s, "HF_BOOT_US") == .Some(HF_BOOT_US.to_u32())
+    assert find_field_offset(s, "HF_CLOT_MMAP_US") == .Some(HF_CLOT_MMAP_US.to_u32())
+    assert find_field_offset(s, "HF_DISPATCH_NS") == .Some(HF_DISPATCH_NS.to_u32())
+    assert find_field_offset(s, "HF_GPU_PASS_NS") == .Some(HF_GPU_PASS_NS.to_u32())
+    assert find_field_offset(s, "HF_MOD_COUNT") == .Some(HF_MOD_COUNT.to_u32())
+    assert find_field_offset(s, "HF_QUARANTINED_COUNT") == .Some(HF_QUARANTINED_COUNT.to_u32())
+    assert find_field_offset(s, "HF_CLOCK_MODE") == .Some(HF_CLOCK_MODE.to_u32())
+    assert find_field_offset(s, "HF_STEP_REMAINING") == .Some(HF_STEP_REMAINING.to_u32())
+    assert find_field_offset(s, "HF_VIRTUAL_TIME_NS") == .Some(HF_VIRTUAL_TIME_NS.to_u32())
+    assert find_field_offset(s, "HF_CONTROL_PORT") == .Some(HF_CONTROL_PORT.to_u32())
+    assert find_field_offset(s, "HF_FPS_EWMA") == .Some(HF_FPS_EWMA.to_u32())
+    assert find_field_offset(s, "HF_PER_MOD_US_TOP32") == .Some(HF_PER_MOD_US_TOP32.to_u32())
+    assert find_field_offset(s, "HF_COMBAT_LOOT_ACTOR") == .Some(HF_COMBAT_LOOT_ACTOR.to_u32())
+    assert find_field_offset(s, "HF_COMBAT_LOOT_TARGET") == .Some(HF_COMBAT_LOOT_TARGET.to_u32())
+    assert find_field_offset(s, "HF_COMBAT_LOOT_HASH") == .Some(HF_COMBAT_LOOT_HASH.to_u32())
+    assert find_field_offset(s, "HF_COMBAT_LOOT_IN_AMT") == .Some(HF_COMBAT_LOOT_IN_AMT.to_u32())
+    assert find_field_offset(s, "HF_COMBAT_LOOT_OUT_AMT") == .Some(HF_COMBAT_LOOT_OUT_AMT.to_u32())
+    assert find_field_offset(s, "HF_COMBAT_LOOT_POS64") == .Some(HF_COMBAT_LOOT_POS64.to_u32())
+    assert find_field_offset(s, "HF_COMBAT_LOOT_LOOTING") == .Some(HF_COMBAT_LOOT_LOOTING.to_u32())
+    assert find_field_offset(s, "HF_COMBAT_LOOT_FORTUNE") == .Some(HF_COMBAT_LOOT_FORTUNE.to_u32())
+    assert find_field_offset(s, "HF_COMBAT_LOOT_FLAGS") == .Some(HF_COMBAT_LOOT_FLAGS.to_u32())
+    assert find_field_offset(s, "HF_COMBAT_LOOT_DROP_COUNT") == .Some(HF_COMBAT_LOOT_DROP_COUNT.to_u32())
+    assert find_field_offset(s, "HF_COMBAT_LOOT_TICKS_HELD") == .Some(HF_COMBAT_LOOT_TICKS_HELD.to_u32())
+    assert find_field_offset(s, "HF_COMBAT_LOOT_ACTION_RES") == .Some(HF_COMBAT_LOOT_ACTION_RES.to_u32())
+    assert find_field_offset(s, "HF_COMBAT_LOOT_DROPS") == .Some(HF_COMBAT_LOOT_DROPS.to_u32())
+    assert find_field_offset(s, "HF_UBO") == .Some(HF_UBO.to_u32())
+    assert find_field_offset(s, "HF_STATUS_LEN") == .Some(HF_STATUS_LEN.to_u32())
+    assert find_field_offset(s, "HF_STATUS_DATA") == .Some(HF_STATUS_DATA.to_u32())
+    assert find_field_offset(s, "HF_OUT_MOVE_BLOCK") == .Some(HF_OUT_MOVE_BLOCK.to_u32())
+    assert find_field_offset(s, "HF_COMBAT_LOOT_MAILBOX") == .Some(HF_COMBAT_LOOT_MAILBOX.to_u32())
+}
+
+test "checks emit_blood_abi, emit_java_host_abi, and emit_manifest_hooks determinism and parity" {
+    let s: AbiSchema = canonical_abi_schema()
+    let hash: u64 = as_t_expect_ok(validate_abi_schema(s))
+    let want_hex: str = format_abi_hash_hex(hash)
+
+    let b1: str = emit_blood_abi(s)
+    let b2: str = emit_blood_abi(s)
+    assert b1 == b2
+    assert b1.len() > 20000u64
+
+    let j1: str = emit_java_host_abi(s)
+    let j2: str = emit_java_host_abi(s)
+    assert j1 == j2
+    assert j1.len() > 20000u64
+
+    let m1: str = emit_manifest_hooks(s)
+    let m2: str = emit_manifest_hooks(s)
+    assert m1 == m2
+    assert m1.len() > 5000u64
+
+    // Exact ABI_SCHEMA_HASH string match across Blood and Java.
+    let blood_hash: str = as_t_extract_hash_after(b1, "pub const ABI_SCHEMA_HASH: u64 = ")
+    let java_hash: str = as_t_extract_hash_after(j1, "public static final long ABI_SCHEMA_HASH = ")
+    assert blood_hash == want_hex
+    assert java_hash == want_hex
+    assert blood_hash == java_hash
+
+    // Zero em dashes and zero detached doc comments in generated outputs.
+    assert as_t_has_no_em_dash(b1)
+    assert as_t_has_no_em_dash(j1)
+    assert as_t_has_no_em_dash(m1)
+    assert as_t_has_no_detached_blood_doc(b1)
+    assert as_t_has_no_detached_blood_doc(m1)
+
+    // Java 8 compatibility checks (no FFM import, no switch arrows, no text blocks).
+    assert j1.contains("package com.marrow.host;")
+    assert j1.contains("public final class HostAbi {")
+    assert j1.contains("public static void verifySchemaHash(long nativeHash)")
+    assert !j1.contains("java.lang.foreign")
+    assert !j1.contains(" -> ")
+    assert !j1.contains("\"\"\"")
+
+    // Blood emitter includes required functions and new v2 symbols.
+    assert b1.contains("pub fn hook_required_caps(bit: u32) -> u64")
+    assert b1.contains("pub fn hook_name(bit: u32) -> str")
+    assert b1.contains("pub const HOOK_VESSEL_TERRAIN_REBUILD: u64 = HOOK_TERRAIN_REBUILD")
+    assert b1.contains("pub const RING_OFF_TAIL: u64 = 64u64")
+    assert b1.contains("pub const HCAP_AOT_PATCHES: u64 = 1u64 << 10u64")
+    assert b1.contains("pub const CMD_PORT_MIRROR_SYNC: u16 = 35u16")
+
+    // Java emitter includes matching legacy aliases and v2 symbols.
+    assert j1.contains("public static final long HOOK_VESSEL_TERRAIN_REBUILD = HOOK_TERRAIN_REBUILD;")
+    assert j1.contains("public static final long RING_HEADER_BYTES = 192L;")
+    assert j1.contains("public static final long HCAP_AOT_PATCHES = 1L << 10;")
+    assert j1.contains("public static final int CMD_PLAY_SOUND_OGG = 32;")
+
+    // Manifest hook fragment includes canonical and legacy lookups.
+    assert m1.contains("pub const HOOK_COUNT: u32 = 45u32")
+    assert m1.contains("pub fn hook_from_name(name: str) -> Option<u64>")
+    assert m1.contains("\"TerrainRebuild\"")
+    assert m1.contains("\"VesselTerrainRebuild\"")
+    assert m1.contains("pub fn hook_required_caps(bit: u32) -> u64")
+
+    // Every canonical HostFrame field offset appears identically in both Blood and Java outputs.
+    let i: u64 = 0u64
+    while i < s.fields.len() {
+        let hx: str = as_t_hex3(s.fields[i].offset)
+        let b_needle: str = "pub const ${s.fields[i].name}: u64 = ${hx}u64"
+        let j_needle: str = "public static final long ${s.fields[i].name} = ${hx}L;"
+        assert b1.contains(b_needle)
+        assert j1.contains(j_needle)
+        i += 1u64
+    }
+
+    // Every hook bit appears identically in Blood, Java, and manifest outputs.
+    i = 0u64
+    while i < s.hooks.len() {
+        let bs: str = as_t_u64_dec(s.hooks[i].bit.to_u64())
+        assert b1.contains("pub const ${s.hooks[i].name}: u64 = 1u64 << ${bs}u64")
+        assert j1.contains("public static final long ${s.hooks[i].name} = 1L << ${bs};")
+        assert m1.contains("pub const ${s.hooks[i].name}: u64 = 1u64 << ${bs}u64")
+        i += 1u64
+    }
+
+    // Every command opcode appears identically in Blood and Java outputs.
+    i = 0u64
+    while i < s.cmds.len() {
+        if s.cmds[i].opcode == 0xFFFFu16 {
+            assert b1.contains("pub const CMD_WRAP: u16 = 0xFFFFu16")
+            assert j1.contains("public static final int CMD_WRAP = 0xFFFF;")
+        } else {
+            let os: str = as_t_u64_dec(s.cmds[i].opcode.to_u64())
+            assert b1.contains("pub const ${s.cmds[i].name}: u16 = ${os}u16")
+            assert j1.contains("public static final int ${s.cmds[i].name} = ${os};")
+        }
+        i += 1u64
+    }
+
+    // Every event opcode appears identically in Blood and Java outputs.
+    i = 0u64
+    while i < s.events.len() {
+        let os: str = as_t_u64_dec(s.events[i].opcode.to_u64())
+        assert b1.contains("pub const ${s.events[i].name}: u16 = ${os}u16")
+        assert j1.contains("public static final int ${s.events[i].name} = ${os};")
+        i += 1u64
+    }
+}
+
+test "rejects overlapping, misaligned, duplicate, and drifted mutated schemas" {
+    // 1. Overlapping canonical field inside HF_MAGIC (0x000..0x004).
+    let s1: AbiSchema = canonical_abi_schema()
+    s1.fields.push(AbiFieldSpec {
+        name: "HF_BAD_OVERLAP",
+        offset: 0x002u32,
+        size: 2u32,
+        ty: .U16,
+        domain: .Shared,
+        since_abi: 2u16,
+        doc: "Overlaps HF_MAGIC.",
+    })
+    assert as_t_err_msg(validate_abi_schema(s1)).contains("overlapping")
+
+    // 2. Partial overlap inside HF_UBO.
+    let s2: AbiSchema = canonical_abi_schema()
+    s2.fields.push(AbiFieldSpec {
+        name: "HF_BAD_UBO_OVERLAP",
+        offset: 0x604u32,
+        size: 4u32,
+        ty: .U32,
+        domain: .Client,
+        since_abi: 2u16,
+        doc: "Overlaps HF_UBO.",
+    })
+    assert as_t_err_msg(validate_abi_schema(s2)).contains("overlapping")
+
+    // 3. Valid explicit union alias is accepted.
+    let s3: AbiSchema = canonical_abi_schema()
+    s3.field_aliases.push(AbiFieldAlias {
+        name: "HF_MAGIC_ALIAS",
+        target: "HF_MAGIC",
+        offset: 0x000u32,
+        size: 4u32,
+        ty: .U32,
+        domain: .Shared,
+        since_abi: 2u16,
+        doc: "Valid explicit union alias of HF_MAGIC.",
+    })
+    let _h3: u64 = as_t_expect_ok(validate_abi_schema(s3))
+
+    // 4. Duplicate field name (even at a non-overlapping spare slot).
+    let s4: AbiSchema = canonical_abi_schema()
+    s4.fields.push(AbiFieldSpec {
+        name: "HF_MAGIC",
+        offset: 0x3F8u32,
+        size: 4u32,
+        ty: .U32,
+        domain: .Shared,
+        since_abi: 2u16,
+        doc: "Duplicate name.",
+    })
+    assert as_t_err_msg(validate_abi_schema(s4)).contains("duplicate field name")
+
+    // 5. Misaligned field offsets (non-overlapping u32 at 0x1F9 and u64 at 0x3CC).
+    let s5: AbiSchema = canonical_abi_schema()
+    s5.fields.push(AbiFieldSpec {
+        name: "HF_UNALIGNED_U32",
+        offset: 0x1F9u32,
+        size: 4u32,
+        ty: .U32,
+        domain: .Shared,
+        since_abi: 2u16,
+        doc: "Misaligned u32 inside free 0x1F8..0x1FF slot.",
+    })
+    assert as_t_err_msg(validate_abi_schema(s5)).contains("misaligned")
+
+    let s5b: AbiSchema = canonical_abi_schema()
+    s5b.fields.push(AbiFieldSpec {
+        name: "HF_UNALIGNED_U64",
+        offset: 0x3CCu32,
+        size: 8u32,
+        ty: .U64,
+        domain: .Shared,
+        since_abi: 2u16,
+        doc: "Misaligned u64.",
+    })
+    assert as_t_err_msg(validate_abi_schema(s5b)).contains("misaligned")
+
+    // 6. Invalid field size for type.
+    let s6: AbiSchema = canonical_abi_schema()
+    s6.fields.push(AbiFieldSpec {
+        name: "HF_BAD_SIZE",
+        offset: 0x3F8u32,
+        size: 4u32,
+        ty: .U64,
+        domain: .Shared,
+        since_abi: 2u16,
+        doc: "Wrong byte size for U64.",
+    })
+    assert as_t_err_msg(validate_abi_schema(s6)).contains("invalid byte size")
+
+    // 7. Out-of-bounds field (straddling and strictly past 4096).
+    let s7: AbiSchema = canonical_abi_schema()
+    s7.fields.push(AbiFieldSpec {
+        name: "HF_OOB",
+        offset: 0xFF8u32,
+        size: 16u32,
+        ty: .U64Array,
+        domain: .Shared,
+        since_abi: 2u16,
+        doc: "Exceeds 4096 bytes.",
+    })
+    assert as_t_err_msg(validate_abi_schema(s7)).contains("exceeds HostFrame bounds")
+
+    let s7b: AbiSchema = canonical_abi_schema()
+    s7b.fields.push(AbiFieldSpec {
+        name: "HF_OOB_END",
+        offset: 0x1000u32,
+        size: 8u32,
+        ty: .U64,
+        domain: .Shared,
+        since_abi: 2u16,
+        doc: "Strictly past 4096 bytes.",
+    })
+    assert as_t_err_msg(validate_abi_schema(s7b)).contains("exceeds HostFrame bounds")
+
+    // 8. Alias errors: missing target, offset mismatch, too small, name collision.
+    let s8a: AbiSchema = canonical_abi_schema()
+    s8a.field_aliases.push(AbiFieldAlias {
+        name: "HF_BAD_ALIAS",
+        target: "HF_NO_SUCH_FIELD",
+        offset: 0x000u32,
+        size: 4u32,
+        ty: .U32,
+        domain: .Shared,
+        since_abi: 2u16,
+        doc: "Missing target.",
+    })
+    assert as_t_err_msg(validate_abi_schema(s8a)).contains("alias target does not exist")
+
+    let s8b: AbiSchema = canonical_abi_schema()
+    s8b.field_aliases.push(AbiFieldAlias {
+        name: "HF_BAD_ALIAS_OFF",
+        target: "HF_MAGIC",
+        offset: 0x004u32,
+        size: 4u32,
+        ty: .U32,
+        domain: .Shared,
+        since_abi: 2u16,
+        doc: "Wrong offset.",
+    })
+    assert as_t_err_msg(validate_abi_schema(s8b)).contains("alias offset mismatch")
+
+    let s8c: AbiSchema = canonical_abi_schema()
+    s8c.field_aliases.push(AbiFieldAlias {
+        name: "HF_BAD_ALIAS_SMALL",
+        target: "HF_ACTIVE_HOOKS_MASK",
+        offset: 0x010u32,
+        size: 4u32,
+        ty: .U32,
+        domain: .Shared,
+        since_abi: 2u16,
+        doc: "Smaller than target.",
+    })
+    assert as_t_err_msg(validate_abi_schema(s8c)).contains("alias smaller than target")
+
+    let s8d: AbiSchema = canonical_abi_schema()
+    s8d.field_aliases.push(AbiFieldAlias {
+        name: "HF_MAGIC",
+        target: "HF_MAGIC",
+        offset: 0x000u32,
+        size: 4u32,
+        ty: .U32,
+        domain: .Shared,
+        since_abi: 2u16,
+        doc: "Duplicates field.",
+    })
+    assert as_t_err_msg(validate_abi_schema(s8d)).contains("alias name duplicates canonical field")
+
+    // 9. Hook errors: duplicate bit, duplicate name, legacy collision, out of range, unknown cap.
+    let s9a: AbiSchema = canonical_abi_schema()
+    s9a.hooks.push(AbiHookSpec {
+        bit: 0u8,
+        name: "HOOK_DUP_BIT",
+        legacy_alias: "",
+        fn_name: "on_dup_bit",
+        domain: .Shared,
+        required_caps: ABI_CAP_NONE,
+        doc: "Duplicates bit 0.",
+    })
+    assert as_t_err_msg(validate_abi_schema(s9a)).contains("duplicate hook bit")
+
+    let s9b: AbiSchema = canonical_abi_schema()
+    s9b.hooks.push(AbiHookSpec {
+        bit: 45u8,
+        name: "HOOK_INIT",
+        legacy_alias: "",
+        fn_name: "on_init_2",
+        domain: .Shared,
+        required_caps: ABI_CAP_NONE,
+        doc: "Duplicates name.",
+    })
+    assert as_t_err_msg(validate_abi_schema(s9b)).contains("duplicate hook name")
+
+    let s9c: AbiSchema = canonical_abi_schema()
+    s9c.hooks.push(AbiHookSpec {
+        bit: 45u8,
+        name: "HOOK_NEW_45",
+        legacy_alias: "HOOK_VESSEL_TERRAIN_REBUILD",
+        fn_name: "on_new_45",
+        domain: .Client,
+        required_caps: ABI_CAP_RENDER,
+        doc: "Duplicates legacy alias.",
+    })
+    assert as_t_err_msg(validate_abi_schema(s9c)).contains("duplicate hook legacy_alias")
+
+    let s9d: AbiSchema = canonical_abi_schema()
+    s9d.hooks.push(AbiHookSpec {
+        bit: 64u8,
+        name: "HOOK_TOO_HIGH",
+        legacy_alias: "",
+        fn_name: "on_too_high",
+        domain: .Shared,
+        required_caps: ABI_CAP_NONE,
+        doc: "Bit 64 out of range.",
+    })
+    assert as_t_err_msg(validate_abi_schema(s9d)).contains("hook bit out of range")
+
+    let s9e: AbiSchema = canonical_abi_schema()
+    s9e.hooks[0u64].required_caps = 1u64 << 63u64
+    assert as_t_err_msg(validate_abi_schema(s9e)).contains("unknown capability bit in hook")
+
+    // 10. Command and event duplicates + zero opcode.
+    let s10a: AbiSchema = canonical_abi_schema()
+    s10a.cmds.push(AbiCmdSpec {
+        opcode: 1u16,
+        name: "CMD_DUP_OP",
+        payload_bytes: 0u16,
+        domain: .Server,
+        required_cap: ABI_CAP_NONE,
+        doc: "Duplicate opcode.",
+    })
+    assert as_t_err_msg(validate_abi_schema(s10a)).contains("duplicate command opcode")
+
+    let s10b: AbiSchema = canonical_abi_schema()
+    s10b.cmds.push(AbiCmdSpec {
+        opcode: 0u16,
+        name: "CMD_ZERO",
+        payload_bytes: 0u16,
+        domain: .Server,
+        required_cap: ABI_CAP_NONE,
+        doc: "Zero opcode.",
+    })
+    assert as_t_err_msg(validate_abi_schema(s10b)).contains("command opcode must be non-zero")
+
+    let s10c: AbiSchema = canonical_abi_schema()
+    s10c.events.push(AbiEventSpec {
+        opcode: 1u16,
+        name: "EV_DUP_OP",
+        payload_bytes: 12u16,
+        domain: .Client,
+        doc: "Duplicate event opcode.",
+    })
+    assert as_t_err_msg(validate_abi_schema(s10c)).contains("duplicate event opcode")
+
+    let s10d: AbiSchema = canonical_abi_schema()
+    s10d.host_caps.push(AbiFlagSpec { bit: 0u8, name: "HCAP_DUP", doc: "Dup bit." })
+    assert as_t_err_msg(validate_abi_schema(s10d)).contains("duplicate flag bit")
+
+    // 11. Drift against wire/lib.blood (moved into free slot so no overlap/alignment failure).
+    let s11a: AbiSchema = canonical_abi_schema()
+    s11a.fields[0u64].offset = 0x3F8u32
+    assert as_t_err_msg(validate_abi_schema(s11a)).contains("offset drift")
+
+    let s11b: AbiSchema = canonical_abi_schema()
+    s11b.hooks[0u64].bit = 50u8
+    assert as_t_err_msg(validate_abi_schema(s11b)).contains("hook bit drift")
+
+    let s11c: AbiSchema = canonical_abi_schema()
+    s11c.hooks[40u64].legacy_alias = ""
+    assert as_t_err_msg(validate_abi_schema(s11c)).contains("missing legacy hook")
+
+    let s11d: AbiSchema = canonical_abi_schema()
+    s11d.cmds[0u64].opcode = 99u16
+    assert as_t_err_msg(validate_abi_schema(s11d)).contains("command opcode drift")
+
+    let s11e: AbiSchema = canonical_abi_schema()
+    s11e.events[0u64].opcode = 99u16
+    assert as_t_err_msg(validate_abi_schema(s11e)).contains("event opcode drift")
+
+    let s11f: AbiSchema = canonical_abi_schema()
+    s11f.frame_bytes = 8192u32
+    assert as_t_err_msg(validate_abi_schema(s11f)).contains("HOST_FRAME_BYTES")
+
+    let s11g: AbiSchema = canonical_abi_schema()
+    s11g.abi_version = 0u16
+    assert as_t_err_msg(validate_abi_schema(s11g)).contains("abi_version")
+}

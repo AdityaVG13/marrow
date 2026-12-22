@@ -1,19 +1,93 @@
-import { useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { HERO_SLIDES } from "../data/siteData";
 import { useStore } from "../lib/store";
+
+const SLIDE_DURATION_MS = 4500;
 
 export function HeroComparator() {
   const { playNonce } = useStore();
   const shellRef = useRef<HTMLDivElement | null>(null);
   const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  const fillRefs = useRef<(HTMLSpanElement | null)[]>([]);
   const lastNonceRef = useRef(playNonce);
+  const hoveredRef = useRef(false);
+  const focusedRef = useRef(false);
+  const hiddenRef = useRef(false);
+  const elapsedRef = useRef(0);
+  const lastTickRef = useRef<number | null>(null);
   const [activeIdx, setActiveIdx] = useState(0);
+
+  const selectSlide = useCallback((idx: number) => {
+    elapsedRef.current = 0;
+    lastTickRef.current = null;
+    setActiveIdx(idx);
+  }, []);
 
   useEffect(() => {
     if (playNonce === 0 || playNonce === lastNonceRef.current) return;
     lastNonceRef.current = playNonce;
     shellRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
   }, [playNonce]);
+
+  useEffect(() => {
+    const mq =
+      typeof window !== "undefined" && typeof window.matchMedia === "function"
+        ? window.matchMedia("(prefers-reduced-motion: reduce)")
+        : null;
+    const reduced = mq?.matches ?? false;
+
+    for (let i = 0; i < HERO_SLIDES.length; i++) {
+      const el = fillRefs.current[i];
+      if (!el) continue;
+      el.style.transform = i === activeIdx ? (reduced ? "scaleX(1)" : "scaleX(0)") : "scaleX(0)";
+    }
+
+    if (reduced || HERO_SLIDES.length <= 1) return;
+
+    elapsedRef.current = 0;
+    lastTickRef.current = null;
+    let rafId = 0;
+    let cancelled = false;
+
+    const onVis = () => {
+      hiddenRef.current = document.visibilityState === "hidden";
+      if (hiddenRef.current) lastTickRef.current = null;
+    };
+    hiddenRef.current = typeof document !== "undefined" && document.visibilityState === "hidden";
+    document.addEventListener("visibilitychange", onVis);
+
+    const step = (now: number) => {
+      if (cancelled) return;
+      const paused = hoveredRef.current || focusedRef.current || hiddenRef.current;
+      if (paused) {
+        lastTickRef.current = null;
+      } else {
+        if (lastTickRef.current !== null) {
+          elapsedRef.current += Math.min(now - lastTickRef.current, 100);
+        }
+        lastTickRef.current = now;
+        const progress = Math.min(1, elapsedRef.current / SLIDE_DURATION_MS);
+        const fill = fillRefs.current[activeIdx];
+        if (fill) {
+          fill.style.transform = `scaleX(${progress.toFixed(4)})`;
+        }
+        if (elapsedRef.current >= SLIDE_DURATION_MS) {
+          elapsedRef.current = 0;
+          lastTickRef.current = null;
+          setActiveIdx((cur) => (cur + 1) % HERO_SLIDES.length);
+          return;
+        }
+      }
+      rafId = window.requestAnimationFrame(step);
+    };
+
+    rafId = window.requestAnimationFrame(step);
+    return () => {
+      cancelled = true;
+      window.cancelAnimationFrame(rafId);
+      document.removeEventListener("visibilitychange", onVis);
+    };
+  }, [activeIdx]);
 
   const onTabKeyDown = (e: KeyboardEvent<HTMLButtonElement>, idx: number) => {
     let next: number | null = null;
@@ -23,13 +97,31 @@ export function HeroComparator() {
     else if (e.key === "End") next = HERO_SLIDES.length - 1;
     if (next !== null) {
       e.preventDefault();
-      setActiveIdx(next);
+      selectSlide(next);
       tabRefs.current[next]?.focus();
     }
   };
 
   return (
-    <div ref={shellRef} className="stage-shell hero-stage-shell" id="demo">
+    <div
+      ref={shellRef}
+      className="stage-shell hero-stage-shell"
+      id="demo"
+      onMouseEnter={() => {
+        hoveredRef.current = true;
+      }}
+      onMouseLeave={() => {
+        hoveredRef.current = false;
+      }}
+      onFocusCapture={() => {
+        focusedRef.current = true;
+      }}
+      onBlurCapture={(e) => {
+        if (!shellRef.current?.contains(e.relatedTarget as Node | null)) {
+          focusedRef.current = false;
+        }
+      }}
+    >
       <div className="stage-frame hero-stage-frame">
         <div className="media-stack">
           {HERO_SLIDES.map((slide, idx) => {
@@ -46,8 +138,8 @@ export function HeroComparator() {
                   alt={slide.alt}
                   width={1280}
                   height={720}
-                  loading={idx === 0 ? "eager" : "lazy"}
-                  fetchPriority={idx === 0 ? "high" : undefined}
+                  loading="eager"
+                  fetchPriority={idx === 0 ? "high" : "low"}
                   decoding={idx === 0 ? "sync" : "async"}
                 />
               </div>
@@ -71,11 +163,16 @@ export function HeroComparator() {
               className="hero-chapter"
               aria-selected={isActive}
               data-active={isActive || undefined}
-              onClick={() => setActiveIdx(idx)}
+              onClick={() => selectSlide(idx)}
               onKeyDown={(e) => onTabKeyDown(e, idx)}
             >
               <span className="hero-chapter-track" aria-hidden="true">
-                <span className="hero-chapter-fill" />
+                <span
+                  ref={(el) => {
+                    fillRefs.current[idx] = el;
+                  }}
+                  className="hero-chapter-fill"
+                />
               </span>
               <span className="hero-chapter-row">
                 <span className="hero-chapter-label">{slide.label}</span>
@@ -86,7 +183,7 @@ export function HeroComparator() {
         })}
       </div>
 
-      <div className="hero-caption-stack" aria-live="polite">
+      <div className="hero-caption-stack" aria-live="off">
         {HERO_SLIDES.map((slide, idx) => {
           const isActive = idx === activeIdx;
           return (

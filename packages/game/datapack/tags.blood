@@ -1,0 +1,1226 @@
+namespace datapack
+
+// Cycle-safe Minecraft tag compiler and zero-allocation binary `MTAG` / `TBL_TAG`
+// CSR reader (`.clot` section 10). Supports `1.21+` singular and `1.7.10..1.20`
+// plural tag registry directories, `replace`, `#nested:tag` expansion, optional
+// `{"id":"...","required":false}` entries, and `1.7.10` `OreDictionary` alias
+// derivation (for example `c:ingots/iron -> ingotIron`).
+
+/// Little-endian magic word `"MTAG"` (`0x4741544D`) for binary tag CSR tables.
+pub const MTAG_MAGIC: u32 = 0x4741544Du32
+
+/// Binary format version emitted by `TagCompiler.finish`.
+pub const MTAG_VERSION: u32 = 1u32
+
+/// Fixed header byte size of an `MTAG` v1 table (`48` bytes, 8-byte aligned).
+pub const MTAG_HEADER_BYTES: u64 = 48u64
+
+/// Fixed record byte size of one `TagDef` entry (`16` bytes).
+pub const MTAG_DEF_BYTES: u64 = 16u64
+
+/// Number of supported tag registry kinds (`0..=4`).
+pub const MTAG_KIND_COUNT: u64 = 5u64
+
+/// Header flag indicating derived `1.7.10` `OreDictionary` alias tags are present.
+pub const MTAG_FLAG_OREDICT: u32 = 1u32 << 0u32
+
+/// Header flag indicating at least one optional (`required: false`) entry was compiled.
+pub const MTAG_FLAG_OPTIONAL: u32 = 1u32 << 1u32
+
+/// Registry namespace separating Minecraft tag tables.
+@derive(Copy, Eq)
+pub enum TagRegistryKind {
+    /// Block tags (`data/<ns>/tags/block/` or `blocks/`).
+    Block,
+    /// Item tags (`data/<ns>/tags/item/` or `items/`).
+    Item,
+    /// Fluid tags (`data/<ns>/tags/fluid/` or `fluids/`).
+    Fluid,
+    /// Entity type tags (`data/<ns>/tags/entity_type/` or `entity_types/`).
+    EntityType,
+    /// Biome tags (`data/<ns>/tags/worldgen/biome/`, `biome/`, or `biomes/`).
+    Biome,
+}
+
+/// Converts a `TagRegistryKind` to its compact wire code (`0..=4`).
+pub fn tag_kind_code(kind: TagRegistryKind) -> u8 {
+    match kind {
+        .Block => 0u8,
+        .Item => 1u8,
+        .Fluid => 2u8,
+        .EntityType => 3u8,
+        .Biome => 4u8,
+    }
+}
+
+/// Converts a wire code (`0..=4`) back into a `TagRegistryKind`.
+pub fn tag_kind_from_code(code: u8) -> Option<TagRegistryKind> {
+    match code {
+        0u8 => .Some(.Block),
+        1u8 => .Some(.Item),
+        2u8 => .Some(.Fluid),
+        3u8 => .Some(.EntityType),
+        4u8 => .Some(.Biome),
+        _ => .None,
+    }
+}
+
+/// Parses a data-pack tag file path (for example `data/c/tags/item/ingots/iron.json`
+/// or `data/c/tags/items/ingots/iron.json`) into its `(TagRegistryKind, "ns:path")`.
+pub fn parse_tag_path(path: str) -> Option<(TagRegistryKind, str)> {
+    let raw: [u8] = path
+    let n: u64 = raw.len()
+    if !std.bytes.starts_with(raw, "data/") || !std.bytes.ends_with(raw, ".json") {
+        return .None
+    }
+    let ns_end: u64 = match dp_find_byte_from(raw, 5u64, '/') {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if ns_end <= 5u64 {
+        return .None
+    }
+    let ns: [u8] = raw[5u64..ns_end]
+    if !dp_is_valid_ident_bytes(ns) {
+        return .None
+    }
+    let after_ns: u64 = ns_end + 1u64
+    let no_ext_len: u64 = n - 5u64
+    if after_ns >= no_ext_len {
+        return .None
+    }
+    let tail: [u8] = raw[after_ns..no_ext_len]
+    if !std.bytes.starts_with(tail, "tags/") {
+        return .None
+    }
+    let sub: [u8] = tail[5u64..tail.len()]
+    let (kind, skip): (TagRegistryKind, u64) = if std.bytes.starts_with(sub, "block/") {
+        (.Block, 6u64)
+    } else if std.bytes.starts_with(sub, "blocks/") {
+        (.Block, 7u64)
+    } else if std.bytes.starts_with(sub, "item/") {
+        (.Item, 5u64)
+    } else if std.bytes.starts_with(sub, "items/") {
+        (.Item, 6u64)
+    } else if std.bytes.starts_with(sub, "fluid/") {
+        (.Fluid, 6u64)
+    } else if std.bytes.starts_with(sub, "fluids/") {
+        (.Fluid, 7u64)
+    } else if std.bytes.starts_with(sub, "entity_type/") {
+        (.EntityType, 12u64)
+    } else if std.bytes.starts_with(sub, "entity_types/") {
+        (.EntityType, 13u64)
+    } else if std.bytes.starts_with(sub, "worldgen/biome/") {
+        (.Biome, 15u64)
+    } else if std.bytes.starts_with(sub, "worldgen/biomes/") {
+        (.Biome, 16u64)
+    } else if std.bytes.starts_with(sub, "biome/") {
+        (.Biome, 6u64)
+    } else if std.bytes.starts_with(sub, "biomes/") {
+        (.Biome, 7u64)
+    } else {
+        return .None
+    }
+    if skip >= sub.len() {
+        return .None
+    }
+    let rest: [u8] = sub[skip..sub.len()]
+    if rest[0u64] == '/' || rest[rest.len() - 1u64] == '/' {
+        return .None
+    }
+    .Some((kind, dp_make_ns_id(ns, rest)))
+}
+
+priv fn tg_push_pascal(mut out: std.bytes.Bytes, raw: [u8]) {
+    let cap_next: bool = true
+    let i: u64 = 0u64
+    let n: u64 = raw.len()
+    while i < n {
+        let c: u8 = raw[i]
+        if c == '_' || c == '/' || c == '-' {
+            cap_next = true
+        } else if cap_next {
+            out.push_byte(dp_ascii_upper(c))
+            cap_next = false
+        } else {
+            out.push_byte(text.ascii_lower(c))
+        }
+        i += 1u64
+    }
+}
+
+priv fn tg_prefix_pascal(prefix: str, mat: [u8]) -> Option<str> {
+    if mat.len() == 0u64 {
+        return .None
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(prefix.len() + mat.len())
+    out.push_str(prefix)
+    tg_push_pascal(mut out, mat)
+    if out.len() <= prefix.len() {
+        return .None
+    }
+    .Some(dp_bytes_to_str_lossy(out))
+}
+
+priv fn tg_oredict_cat_prefix(cat: [u8]) -> Option<str> {
+    if std.bytes.eq(cat, "ingots") {
+        .Some("ingot")
+    } else if std.bytes.eq(cat, "nuggets") {
+        .Some("nugget")
+    } else if std.bytes.eq(cat, "dusts") {
+        .Some("dust")
+    } else if std.bytes.eq(cat, "gems") {
+        .Some("gem")
+    } else if std.bytes.eq(cat, "ores") {
+        .Some("ore")
+    } else if std.bytes.eq(cat, "storage_blocks") {
+        .Some("block")
+    } else if std.bytes.eq(cat, "plates") {
+        .Some("plate")
+    } else if std.bytes.eq(cat, "gears") {
+        .Some("gear")
+    } else if std.bytes.eq(cat, "rods") {
+        .Some("rod")
+    } else if std.bytes.eq(cat, "wires") {
+        .Some("wire")
+    } else if std.bytes.eq(cat, "raw_materials") {
+        .Some("raw")
+    } else if std.bytes.eq(cat, "dyes") {
+        .Some("dye")
+    } else if std.bytes.eq(cat, "crops") {
+        .Some("crop")
+    } else if std.bytes.eq(cat, "seeds") {
+        .Some("seed")
+    } else if std.bytes.eq(cat, "glass_blocks") {
+        .Some("blockGlass")
+    } else if std.bytes.eq(cat, "glass_panes") {
+        .Some("paneGlass")
+    } else if std.bytes.eq(cat, "chests") {
+        .Some("chest")
+    } else if std.bytes.eq(cat, "cobblestones") {
+        .Some("cobblestone")
+    } else if std.bytes.eq(cat, "sands") {
+        .Some("sand")
+    } else if std.bytes.eq(cat, "foods") {
+        .Some("food")
+    } else {
+        .None
+    }
+}
+
+/// Derives a Minecraft `1.7.10` `OreDictionary` alias name from a conventional `c:*` tag ID
+/// (for example `"c:ingots/iron"` -> `"ingotIron"`, `"c:storage_blocks/gold"` -> `"blockGold"`,
+/// `"c:ingots/dark_steel"` -> `"ingotDarkSteel"`).
+///
+/// Returns `.None` when `tag_id` has no conventional `OreDictionary` mapping.
+pub fn derive_oredict_alias(tag_id: str) -> Option<str> {
+    let raw: [u8] = tag_id
+    if !std.bytes.starts_with(raw, "c:") || raw.len() <= 2u64 {
+        return .None
+    }
+    let body: [u8] = raw[2u64..raw.len()]
+    if std.bytes.eq(body, "bricks/normal") {
+        return .Some("ingotBrick")
+    }
+    if std.bytes.eq(body, "bricks/nether") {
+        return .Some("ingotBrickNether")
+    }
+    if std.bytes.eq(body, "rods/wooden") {
+        return .Some("stickWood")
+    }
+    if std.bytes.eq(body, "planks") {
+        return .Some("plankWood")
+    }
+    if std.bytes.eq(body, "cobblestones") {
+        return .Some("cobblestone")
+    }
+    if std.bytes.eq(body, "stones") {
+        return .Some("stone")
+    }
+    if std.bytes.eq(body, "sands") {
+        return .Some("sand")
+    }
+    if std.bytes.eq(body, "gravels") {
+        return .Some("gravel")
+    }
+    if std.bytes.eq(body, "netherracks") {
+        return .Some("netherrack")
+    }
+    if std.bytes.eq(body, "end_stones") {
+        return .Some("endstone")
+    }
+    if std.bytes.eq(body, "obsidians") {
+        return .Some("obsidian")
+    }
+    if std.bytes.eq(body, "glass_blocks") {
+        return .Some("blockGlass")
+    }
+    if std.bytes.eq(body, "glass_panes") {
+        return .Some("paneGlass")
+    }
+    if std.bytes.eq(body, "chests") {
+        return .Some("chest")
+    }
+    if std.bytes.eq(body, "ender_pearls") {
+        return .Some("enderpearl")
+    }
+    if std.bytes.eq(body, "leathers") {
+        return .Some("leather")
+    }
+    if std.bytes.eq(body, "feathers") {
+        return .Some("feather")
+    }
+    if std.bytes.eq(body, "strings") {
+        return .Some("string")
+    }
+    if std.bytes.eq(body, "slime_balls") {
+        return .Some("slimeball")
+    }
+    if std.bytes.eq(body, "gunpowders") {
+        return .Some("gunpowder")
+    }
+    if std.bytes.eq(body, "bones") {
+        return .Some("bone")
+    }
+    if std.bytes.eq(body, "eggs") {
+        return .Some("egg")
+    }
+    if std.bytes.eq(body, "bookshelves") {
+        return .Some("bookshelf")
+    }
+    if std.bytes.eq(body, "silicon") {
+        return .Some("itemSilicon")
+    }
+    if std.bytes.eq(body, "dyes") {
+        return .Some("dye")
+    }
+    if std.bytes.eq(body, "fences") {
+        return .Some("fenceWood")
+    }
+    if std.bytes.eq(body, "fence_gates") {
+        return .Some("fenceGateWood")
+    }
+    if std.bytes.eq(body, "mushrooms") {
+        return .Some("mushroom")
+    }
+    if std.bytes.eq(body, "nether_stars") {
+        return .Some("netherStar")
+    }
+    match dp_find_byte_from(body, 0u64, '/') {
+        .None => .None,
+        .Some(slash) => {
+            let cat: [u8] = body[0u64..slash]
+            let mat: [u8] = body[slash + 1u64..body.len()]
+            match tg_oredict_cat_prefix(cat) {
+                .Some(pref) => tg_prefix_pascal(pref, mat),
+                .None => .None,
+            }
+        },
+    }
+}
+
+@derive(Copy, Eq)
+priv struct TgValRaw {
+    pub entry_hash: u64,
+    pub is_tag: bool,
+    pub required: bool,
+}
+
+priv struct TgBatch {
+    pub kind_code: u8,
+    pub tag_hash: u64,
+    pub tag_id: str,
+    pub is_replace: bool,
+    pub is_builtin: bool,
+    pub vals_off: u32,
+    pub vals_len: u32,
+}
+
+@derive(Copy, Eq)
+priv struct TgDefRec {
+    pub tag_hash: u64,
+    pub member_off: u32,
+    pub member_len: u32,
+}
+
+/// Deterministic Minecraft tag compiler producing an `MTAG` v1 CSR binary table.
+///
+/// Supports `replace`, `#nested:tag` references with cycle-safe iterative resolution,
+/// optional `{"id":"...","required":false}` entries, optional known-entry filtering,
+/// and `1.7.10` `OreDictionary` alias derivation.
+pub struct TagCompiler {
+    priv batches: Vec<TgBatch>,
+    priv vals: Vec<TgValRaw>,
+    priv include_oredict: bool,
+    priv known_block: Vec<u64>,
+    priv known_item: Vec<u64>,
+    priv known_fluid: Vec<u64>,
+    priv known_entity: Vec<u64>,
+    priv known_biome: Vec<u64>,
+}
+
+/// Creates an empty `TagCompiler` with `OreDictionary` alias derivation enabled.
+pub fn TagCompiler.new() -> TagCompiler {
+    TagCompiler {
+        batches: Vec.new<TgBatch>(),
+        vals: Vec.new<TgValRaw>(),
+        include_oredict: true,
+        known_block: Vec.new<u64>(),
+        known_item: Vec.new<u64>(),
+        known_fluid: Vec.new<u64>(),
+        known_entity: Vec.new<u64>(),
+        known_biome: Vec.new<u64>(),
+    }
+}
+
+/// Creates a `TagCompiler` pre-seeded with the 296 verified conventional `c:*` tags.
+pub fn TagCompiler.with_conventional() -> TagCompiler {
+    let c: TagCompiler = TagCompiler.new()
+    let _ = seed_conventional_c_tags(mut c)
+    c
+}
+
+/// Enables or disables `1.7.10` `OreDictionary` alias derivation for `c:*` block and item tags.
+pub fn TagCompiler.set_oredict_aliases(mut c: TagCompiler, enabled: bool) {
+    c.include_oredict = enabled
+}
+
+/// Registers a known concrete entry hash for `kind`.
+///
+/// When at least one known entry is registered for `kind`, optional (`required: false`)
+/// direct members absent from the known set are omitted from that kind's compiled CSR.
+/// When no known entries are registered for `kind`, all optional direct members are retained.
+pub fn TagCompiler.add_known_entry(mut c: TagCompiler, kind: TagRegistryKind, entry_hash: u64) {
+    match kind {
+        .Block => c.known_block.push(entry_hash),
+        .Item => c.known_item.push(entry_hash),
+        .Fluid => c.known_fluid.push(entry_hash),
+        .EntityType => c.known_entity.push(entry_hash),
+        .Biome => c.known_biome.push(entry_hash),
+    }
+}
+
+/// Adds a single direct member to `(kind, tag_id)` without replacing existing entries.
+pub fn TagCompiler.add_member(
+    mut c: TagCompiler,
+    kind: TagRegistryKind,
+    tag_id: str,
+    entry_id: str,
+    required: bool,
+) {
+    let off: u32 = c.vals.len().to_u32()
+    c.vals.push(TgValRaw {
+        entry_hash: dp_hash_norm_id(entry_id),
+        is_tag: false,
+        required: required,
+    })
+    c.batches.push(TgBatch {
+        kind_code: tag_kind_code(kind),
+        tag_hash: id_hash(tag_id),
+        tag_id: tag_id.clone(),
+        is_replace: false,
+        is_builtin: false,
+        vals_off: off,
+        vals_len: 1u32,
+    })
+}
+
+/// Adds a single `#child_tag_id` reference to `(kind, tag_id)` without replacing existing entries.
+pub fn TagCompiler.add_subtag(
+    mut c: TagCompiler,
+    kind: TagRegistryKind,
+    tag_id: str,
+    child_tag_id: str,
+    required: bool,
+) {
+    let child_raw: [u8] = child_tag_id
+    let stripped: [u8] = if child_raw.len() > 0u64 && child_raw[0u64] == '#' {
+        child_raw[1u64..child_raw.len()]
+    } else {
+        child_raw
+    }
+    let off: u32 = c.vals.len().to_u32()
+    c.vals.push(TgValRaw {
+        entry_hash: dp_hash_norm_id(stripped),
+        is_tag: true,
+        required: required,
+    })
+    c.batches.push(TgBatch {
+        kind_code: tag_kind_code(kind),
+        tag_hash: id_hash(tag_id),
+        tag_id: tag_id.clone(),
+        is_replace: false,
+        is_builtin: false,
+        vals_off: off,
+        vals_len: 1u32,
+    })
+}
+
+priv fn tg_push_raw_entry(mut c: TagCompiler, raw_str: [u8], required: bool) -> bool {
+    if raw_str.len() == 0u64 {
+        return false
+    }
+    let is_tag: bool = raw_str[0u64] == '#'
+    let body: [u8] = if is_tag { raw_str[1u64..raw_str.len()] } else { raw_str }
+    if body.len() == 0u64 {
+        return false
+    }
+    c.vals.push(TgValRaw {
+        entry_hash: dp_hash_norm_id(body),
+        is_tag: is_tag,
+        required: required,
+    })
+    true
+}
+
+priv fn tg_parse_value_elem(
+    mut c: TagCompiler,
+    el: std.json.Cursor,
+) -> Option<bool> {
+    let kind: std.json.Kind = try {
+        el.kind()?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    if kind is .Str {
+        let s: str = try {
+            el.as_str()?
+        } catch {
+            std.json.Bad { .. } => return .None,
+        }
+        return .Some(tg_push_raw_entry(mut c, s, true))
+    }
+    if kind is .Object {
+        let it: std.json.Cursor = el
+        let has_id: bool = false
+        let id_str: str = ""
+        let required: bool = true
+        loop {
+            let f_opt: Option<std.json.Field> = try {
+                it.next_field()?
+            } catch {
+                std.json.Bad { .. } => return .None,
+            }
+            match f_opt {
+                .None => break,
+                .Some(f) => {
+                    if f.key_eq("id") {
+                        let vk: std.json.Kind = try {
+                            f.value.kind()?
+                        } catch {
+                            std.json.Bad { .. } => return .None,
+                        }
+                        if !(vk is .Str) {
+                            return .None
+                        }
+                        id_str = try {
+                            f.value.as_str()?
+                        } catch {
+                            std.json.Bad { .. } => return .None,
+                        }
+                        has_id = true
+                    } else if f.key_eq("required") {
+                        let vk: std.json.Kind = try {
+                            f.value.kind()?
+                        } catch {
+                            std.json.Bad { .. } => return .None,
+                        }
+                        if !(vk is .Bool) {
+                            return .None
+                        }
+                        required = try {
+                            f.value.as_bool()?
+                        } catch {
+                            std.json.Bad { .. } => return .None,
+                        }
+                    }
+                },
+            }
+        }
+        if !has_id {
+            return .None
+        }
+        return .Some(tg_push_raw_entry(mut c, id_str, required))
+    }
+    .None
+}
+
+priv fn tg_add_json_inner(
+    mut c: TagCompiler,
+    kind: TagRegistryKind,
+    tag_id: str,
+    raw: [u8],
+    is_builtin: bool,
+    mut warnings: Vec<str>,
+) -> bool {
+    if !dp_is_valid_json_object(raw) {
+        if !is_builtin {
+            warnings.push(dp_concat("skipped malformed tag JSON: ", tag_id))
+        }
+        return false
+    }
+    let body: [u8] = dp_strip_utf8_bom(raw)
+    let it: std.json.Cursor = std.json.Cursor.new(body)
+    let is_replace: bool = false
+    let vals_start: u64 = c.vals.len()
+    let has_values: bool = false
+    loop {
+        let f_opt: Option<std.json.Field> = try {
+            it.next_field()?
+        } catch {
+            std.json.Bad { .. } => {
+                tg_truncate_vals(mut c.vals, vals_start)
+                if !is_builtin {
+                    warnings.push(dp_concat("skipped invalid tag JSON: ", tag_id))
+                }
+                return false
+            },
+        }
+        match f_opt {
+            .None => break,
+            .Some(f) => {
+                if f.key_eq("replace") {
+                    let vk: std.json.Kind = try {
+                        f.value.kind()?
+                    } catch {
+                        std.json.Bad { .. } => return false,
+                    }
+                    if vk is .Bool {
+                        is_replace = try {
+                            f.value.as_bool()?
+                        } catch {
+                            std.json.Bad { .. } => false,
+                        }
+                    }
+                } else if f.key_eq("values") {
+                    let vk: std.json.Kind = try {
+                        f.value.kind()?
+                    } catch {
+                        std.json.Bad { .. } => {
+                            tg_truncate_vals(mut c.vals, vals_start)
+                            return false
+                        },
+                    }
+                    if !(vk is .Array) {
+                        tg_truncate_vals(mut c.vals, vals_start)
+                        if !is_builtin {
+                            warnings.push(dp_concat("tag values must be an array: ", tag_id))
+                        }
+                        return false
+                    }
+                    has_values = true
+                    let ait: std.json.Cursor = f.value
+                    loop {
+                        let el_opt: Option<std.json.Cursor> = try {
+                            ait.next_elem()?
+                        } catch {
+                            std.json.Bad { .. } => {
+                                tg_truncate_vals(mut c.vals, vals_start)
+                                return false
+                            },
+                        }
+                        match el_opt {
+                            .None => break,
+                            .Some(el) => {
+                                match tg_parse_value_elem(mut c, el) {
+                                    .Some(_) => {},
+                                    .None => {
+                                        if !is_builtin {
+                                            warnings.push(dp_concat("skipped invalid tag value in ", tag_id))
+                                        }
+                                    },
+                                }
+                            },
+                        }
+                    }
+                }
+            },
+        }
+    }
+    if !has_values && !is_builtin {
+        warnings.push(dp_concat("tag missing values array: ", tag_id))
+    }
+    let vals_len: u64 = c.vals.len() - vals_start
+    c.batches.push(TgBatch {
+        kind_code: tag_kind_code(kind),
+        tag_hash: id_hash(tag_id),
+        tag_id: tag_id.clone(),
+        is_replace: is_replace,
+        is_builtin: is_builtin,
+        vals_off: vals_start.to_u32(),
+        vals_len: vals_len.to_u32(),
+    })
+    true
+}
+
+priv fn tg_truncate_vals(mut v: Vec<TgValRaw>, keep: u64) {
+    while v.len() > keep {
+        try {
+            let _ = v.pop()?
+        } catch {
+            std.NotFound { .. } => break,
+        }
+    }
+}
+
+/// Internal helper used by `seed_conventional_c_tags` to ingest built-in tags without
+/// emitting missing-vanilla-subtag warnings.
+priv fn tg_add_builtin_json(
+    mut c: TagCompiler,
+    kind: TagRegistryKind,
+    tag_id: str,
+    raw: [u8],
+) -> bool {
+    let dummy: Vec<str> = Vec.new<str>()
+    tg_add_json_inner(mut c, kind, tag_id, raw, true, mut dummy)
+}
+
+/// Parses and merges one Minecraft tag JSON file into `(kind, tag_id)`.
+///
+/// Returns `true` when the JSON object was accepted, or `false` after recording a warning.
+pub fn TagCompiler.add_json(
+    mut c: TagCompiler,
+    kind: TagRegistryKind,
+    tag_id: str,
+    raw: [u8],
+    mut warnings: Vec<str>,
+) -> bool {
+    tg_add_json_inner(mut c, kind, tag_id, raw, false, mut warnings)
+}
+
+/// Parses `path` with `parse_tag_path` and merges `raw` into the matching registry.
+pub fn TagCompiler.add_file(
+    mut c: TagCompiler,
+    path: str,
+    raw: [u8],
+    mut warnings: Vec<str>,
+) -> bool {
+    match parse_tag_path(path) {
+        .Some((kind, tag_id)) => c.add_json(kind, tag_id, raw, mut warnings),
+        .None => false,
+    }
+}
+
+priv fn tg_compile_kind(
+    kind_code: u8,
+    batches: Vec<TgBatch>,
+    vals: [TgValRaw],
+    known_sorted: [u64],
+    include_oredict: bool,
+    mut out_defs: Vec<TgDefRec>,
+    mut out_members: Vec<u64>,
+    mut warnings: Vec<str>,
+) -> (bool, bool) {
+    let bn: u64 = batches.len()
+    let ids: Vec<u64> = Vec.new<u64>()
+    let alias_edges: Vec<DpPair64> = Vec.new<DpPair64>()
+    let has_oredict: bool = false
+    let has_optional: bool = false
+    let allow_oredict: bool = include_oredict && (kind_code == 0u8 || kind_code == 1u8)
+
+    let bi: u64 = 0u64
+    while bi < bn {
+        if batches.get_view(bi) is .Some(b) {
+            if b.kind_code == kind_code {
+                ids.push(b.tag_hash)
+                if allow_oredict {
+                    if derive_oredict_alias(b.tag_id) is .Some(alias) {
+                        let ah: u64 = id_hash(alias)
+                        if ah != b.tag_hash {
+                            ids.push(ah)
+                            alias_edges.push(DpPair64 { k: ah, v: b.tag_hash })
+                            has_oredict = true
+                        }
+                    }
+                }
+            }
+        }
+        bi += 1u64
+    }
+    dp_sort_dedup_u64(mut ids)
+    let tcount: u64 = ids.len()
+    if tcount == 0u64 {
+        return (false, false)
+    }
+
+    // Track last 1-based batch index that set `replace: true` for each tag slot.
+    let last_replace: Vec<u64> = Vec.filled<u64>(tcount, 0u64)
+    bi = 0u64
+    while bi < bn {
+        if batches.get_view(bi) is .Some(b) {
+            if b.kind_code == kind_code && b.is_replace {
+                if dp_bsearch_u64(ids.view_of(), b.tag_hash) is .Some(slot) {
+                    last_replace[slot] = bi + 1u64
+                }
+            }
+        }
+        bi += 1u64
+    }
+
+    let filter_known: bool = known_sorted.len() > 0u64
+    let dm_pairs: Vec<DpPair64> = Vec.new<DpPair64>()
+    let se_pairs: Vec<DpPair6432> = Vec.new<DpPair6432>()
+    bi = 0u64
+    while bi < bn {
+        if batches.get_view(bi) is .Some(b) {
+            if b.kind_code == kind_code {
+                if dp_bsearch_u64(ids.view_of(), b.tag_hash) is .Some(slot) {
+                    if bi + 1u64 >= last_replace[slot] {
+                        let v_start: u64 = b.vals_off.to_u64()
+                        let v_end: u64 = v_start + b.vals_len.to_u64()
+                        let vi: u64 = v_start
+                        while vi < v_end {
+                            let v: TgValRaw = vals[vi]
+                            if !v.required {
+                                has_optional = true
+                            }
+                            if v.is_tag {
+                                match dp_bsearch_u64(ids.view_of(), v.entry_hash) {
+                                    .Some(cslot) => {
+                                        se_pairs.push(DpPair6432 { k: slot, v: cslot.to_u32() })
+                                    },
+                                    .None => {
+                                        if v.required && !b.is_builtin {
+                                            warnings.push(dp_concat("missing required subtag referenced by ", b.tag_id))
+                                        }
+                                    },
+                                }
+                            } else {
+                                let keep: bool = if !v.required && filter_known {
+                                    dp_bsearch_u64(known_sorted, v.entry_hash) is .Some(_)
+                                } else {
+                                    true
+                                }
+                                if keep {
+                                    dm_pairs.push(DpPair64 { k: slot, v: v.entry_hash })
+                                }
+                            }
+                            vi += 1u64
+                        }
+                    }
+                }
+            }
+        }
+        bi += 1u64
+    }
+
+    // Attach derived OreDictionary alias edges (`alias -> c:*`).
+    let ai: u64 = 0u64
+    while ai < alias_edges.len() {
+        let ae: DpPair64 = alias_edges[ai]
+        if dp_bsearch_u64(ids.view_of(), ae.k) is .Some(pslot) {
+            if dp_bsearch_u64(ids.view_of(), ae.v) is .Some(cslot) {
+                se_pairs.push(DpPair6432 { k: pslot, v: cslot.to_u32() })
+            }
+        }
+        ai += 1u64
+    }
+
+    // Build direct member CSR indexed by dense slot.
+    dp_sort_pairs_64(mut dm_pairs)
+    let dir_offs: Vec<u32> = Vec.filled<u32>(tcount + 1u64, 0u32)
+    let dir_keys: Vec<u64> = Vec.with_capacity<u64>(dm_pairs.len())
+    let cur: u64 = 0u64
+    let t: u64 = 0u64
+    while t < tcount {
+        dir_offs[t] = dir_keys.len().to_u32()
+        let has_prev: bool = false
+        let prev_k: u64 = 0u64
+        while cur < dm_pairs.len() && dm_pairs[cur].k == t {
+            let mk: u64 = dm_pairs[cur].v
+            if !has_prev || mk != prev_k {
+                dir_keys.push(mk)
+                prev_k = mk
+                has_prev = true
+            }
+            cur += 1u64
+        }
+        t += 1u64
+    }
+    dir_offs[tcount] = dir_keys.len().to_u32()
+
+    // Build direct subtag CSR indexed by dense slot.
+    dp_sort_pairs_6432(mut se_pairs)
+    let sub_offs: Vec<u32> = Vec.filled<u32>(tcount + 1u64, 0u32)
+    let sub_children: Vec<u32> = Vec.with_capacity<u32>(se_pairs.len())
+    cur = 0u64
+    t = 0u64
+    while t < tcount {
+        sub_offs[t] = sub_children.len().to_u32()
+        let has_prev: bool = false
+        let prev_c: u32 = 0u32
+        while cur < se_pairs.len() && se_pairs[cur].k == t {
+            let ch: u32 = se_pairs[cur].v
+            if !has_prev || ch != prev_c {
+                sub_children.push(ch)
+                prev_c = ch
+                has_prev = true
+            }
+            cur += 1u64
+        }
+        t += 1u64
+    }
+    sub_offs[tcount] = sub_children.len().to_u32()
+
+    // Cycle-safe iterative DFS expansion with generation stamps.
+    let seen_gen: Vec<u64> = Vec.filled<u64>(tcount, 0u64)
+    let stack: Vec<u32> = Vec.new<u32>()
+    let acc: Vec<u64> = Vec.new<u64>()
+    t = 0u64
+    while t < tcount {
+        let gen: u64 = t + 1u64
+        stack.clear()
+        acc.clear()
+        seen_gen[t] = gen
+        stack.push(t.to_u32())
+        while stack.len() > 0u64 {
+            let node: u64 = try {
+                stack.pop()?.to_u64()
+            } catch {
+                std.NotFound { .. } => break,
+            }
+            let ds: u64 = dir_offs[node].to_u64()
+            let de: u64 = dir_offs[node + 1u64].to_u64()
+            let di: u64 = ds
+            while di < de {
+                acc.push(dir_keys[di])
+                di += 1u64
+            }
+            let ss: u64 = sub_offs[node].to_u64()
+            let se: u64 = sub_offs[node + 1u64].to_u64()
+            let si: u64 = ss
+            while si < se {
+                let nxt: u32 = sub_children[si]
+                let nxu: u64 = nxt.to_u64()
+                if seen_gen[nxu] != gen {
+                    seen_gen[nxu] = gen
+                    stack.push(nxt)
+                }
+                si += 1u64
+            }
+        }
+        dp_sort_dedup_u64(mut acc)
+        let m_off: u32 = out_members.len().to_u32()
+        let m_len: u32 = acc.len().to_u32()
+        let mi: u64 = 0u64
+        while mi < acc.len() {
+            out_members.push(acc[mi])
+            mi += 1u64
+        }
+        out_defs.push(TgDefRec {
+            tag_hash: ids[t],
+            member_off: m_off,
+            member_len: m_len,
+        })
+        t += 1u64
+    }
+    (has_oredict, has_optional)
+}
+
+/// Compiles all accumulated tags into a flat, deterministic `MTAG` v1 CSR binary table.
+pub fn TagCompiler.finish(move c: TagCompiler, mut warnings: Vec<str>) -> Vec<u8> {
+    dp_sort_dedup_u64(mut c.known_block)
+    dp_sort_dedup_u64(mut c.known_item)
+    dp_sort_dedup_u64(mut c.known_fluid)
+    dp_sort_dedup_u64(mut c.known_entity)
+    dp_sort_dedup_u64(mut c.known_biome)
+
+    let all_defs: Vec<TgDefRec> = Vec.new<TgDefRec>()
+    let all_members: Vec<u64> = Vec.new<u64>()
+    let kind_offs: [u32; 6] = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+    let flags: u32 = 0u32
+
+    let v_view: [TgValRaw] = c.vals.view_of()
+
+    let r0: (bool, bool) = tg_compile_kind(0u8, c.batches, v_view, c.known_block.view_of(), c.include_oredict, mut all_defs, mut all_members, mut warnings)
+    kind_offs[1u64] = all_defs.len().to_u32()
+    let r1: (bool, bool) = tg_compile_kind(1u8, c.batches, v_view, c.known_item.view_of(), c.include_oredict, mut all_defs, mut all_members, mut warnings)
+    kind_offs[2u64] = all_defs.len().to_u32()
+    let r2: (bool, bool) = tg_compile_kind(2u8, c.batches, v_view, c.known_fluid.view_of(), c.include_oredict, mut all_defs, mut all_members, mut warnings)
+    kind_offs[3u64] = all_defs.len().to_u32()
+    let r3: (bool, bool) = tg_compile_kind(3u8, c.batches, v_view, c.known_entity.view_of(), c.include_oredict, mut all_defs, mut all_members, mut warnings)
+    kind_offs[4u64] = all_defs.len().to_u32()
+    let r4: (bool, bool) = tg_compile_kind(4u8, c.batches, v_view, c.known_biome.view_of(), c.include_oredict, mut all_defs, mut all_members, mut warnings)
+    kind_offs[5u64] = all_defs.len().to_u32()
+
+    if r0.0 || r1.0 || r2.0 || r3.0 || r4.0 {
+        flags = flags | MTAG_FLAG_OREDICT
+    }
+    if r0.1 || r1.1 || r2.1 || r3.1 || r4.1 {
+        flags = flags | MTAG_FLAG_OPTIONAL
+    }
+
+    let tag_n: u64 = all_defs.len()
+    let mem_n: u64 = all_members.len()
+    let total: u64 = MTAG_HEADER_BYTES + tag_n * MTAG_DEF_BYTES + mem_n * 8u64
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total)
+    out.push_u32_le(MTAG_MAGIC)
+    out.push_u32_le(MTAG_VERSION)
+    out.push_u32_le(tag_n.to_u32())
+    out.push_u32_le(mem_n.to_u32())
+    let ki: u64 = 0u64
+    while ki < 6u64 {
+        out.push_u32_le(kind_offs[ki])
+        ki += 1u64
+    }
+    out.push_u32_le(flags)
+    out.push_u32_le(0u32)
+
+    let di: u64 = 0u64
+    while di < tag_n {
+        let d: TgDefRec = all_defs[di]
+        out.push_u64_le(d.tag_hash)
+        out.push_u32_le(d.member_off)
+        out.push_u32_le(d.member_len)
+        di += 1u64
+    }
+    let mi: u64 = 0u64
+    while mi < mem_n {
+        out.push_u64_le(all_members[mi])
+        mi += 1u64
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Zero-allocation `MTAG` v1 readers
+// ---------------------------------------------------------------------------
+
+priv fn tg_validate_header(raw: [u8]) -> Option<(u64, u64, u64)> {
+    let n: u64 = raw.len()
+    if n < MTAG_HEADER_BYTES {
+        return .None
+    }
+    if std.bytes.load_u32_le(raw, 0u64) != MTAG_MAGIC {
+        return .None
+    }
+    if std.bytes.load_u32_le(raw, 4u64) != MTAG_VERSION {
+        return .None
+    }
+    let tag_n: u64 = std.bytes.load_u32_le(raw, 8u64).to_u64()
+    let mem_n: u64 = std.bytes.load_u32_le(raw, 12u64).to_u64()
+    let avail: u64 = n - MTAG_HEADER_BYTES
+    if tag_n > avail / MTAG_DEF_BYTES {
+        return .None
+    }
+    let defs_bytes: u64 = tag_n * MTAG_DEF_BYTES
+    let mem_base: u64 = MTAG_HEADER_BYTES + defs_bytes
+    let rem: u64 = n - mem_base
+    if mem_n > rem / 8u64 || mem_n * 8u64 != rem {
+        return .None
+    }
+    .Some((tag_n, mem_n, mem_base))
+}
+
+priv fn tg_find_def_range(
+    raw: [u8],
+    kind: TagRegistryKind,
+    tag_hash: u64,
+) -> Option<(u64, u64, u64)> {
+    let hdr: (u64, u64, u64) = match tg_validate_header(raw) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let tag_n: u64 = hdr.0
+    let mem_n: u64 = hdr.1
+    let mem_base: u64 = hdr.2
+    let k: u64 = tag_kind_code(kind).to_u64()
+    let start: u64 = std.bytes.load_u32_le(raw, 16u64 + k * 4u64).to_u64()
+    let end: u64 = std.bytes.load_u32_le(raw, 20u64 + k * 4u64).to_u64()
+    if start > end || end > tag_n {
+        return .None
+    }
+    let lo: u64 = start
+    let hi: u64 = end
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let off: u64 = MTAG_HEADER_BYTES + mid * MTAG_DEF_BYTES
+        let h: u64 = std.bytes.load_u64_le(raw, off)
+        if h < tag_hash {
+            lo = mid + 1u64
+        } else if h > tag_hash {
+            hi = mid
+        } else {
+            let m_off: u64 = std.bytes.load_u32_le(raw, off + 8u64).to_u64()
+            let m_len: u64 = std.bytes.load_u32_le(raw, off + 12u64).to_u64()
+            if m_off > mem_n || m_len > mem_n - m_off {
+                return .None
+            }
+            return .Some((mem_base, m_off, m_len))
+        }
+    }
+    .None
+}
+
+/// Returns `true` when `entry_hash` is a direct or transitive member of `(kind, tag_hash)`
+/// inside `raw` (`MTAG` v1 CSR table), performing `O(log T + log M)` binary search with
+/// zero heap allocations. Returns `false` on missing, truncated, or corrupt buffers.
+@budget(max_heap_allocs: 0)
+pub fn tag_has(raw: [u8], kind: TagRegistryKind, tag_hash: u64, entry_hash: u64) -> bool {
+    let info: (u64, u64, u64) = match tg_find_def_range(raw, kind, tag_hash) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let mem_base: u64 = info.0
+    let m_off: u64 = info.1
+    let m_len: u64 = info.2
+    let lo: u64 = 0u64
+    let hi: u64 = m_len
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let v: u64 = std.bytes.load_u64_le(raw, mem_base + (m_off + mid) * 8u64)
+        if v < entry_hash {
+            lo = mid + 1u64
+        } else if v > entry_hash {
+            hi = mid
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns `true` when `(kind, tag_hash)` exists in `raw` (even if it has zero members).
+pub fn tag_exists(raw: [u8], kind: TagRegistryKind, tag_hash: u64) -> bool {
+    tg_find_def_range(raw, kind, tag_hash) is .Some(_)
+}
+
+/// Returns the number of resolved unique members in `(kind, tag_hash)`, or `0` if absent.
+pub fn tag_member_count(raw: [u8], kind: TagRegistryKind, tag_hash: u64) -> u32 {
+    match tg_find_def_range(raw, kind, tag_hash) {
+        .Some(info) => info.2.to_u32(),
+        .None => 0u32,
+    }
+}
+
+/// Returns `true` when `(kind, tag_hash)` is absent or has zero resolved members.
+pub fn tag_is_empty(raw: [u8], kind: TagRegistryKind, tag_hash: u64) -> bool {
+    tag_member_count(raw, kind, tag_hash) == 0u32
+}
+
+/// Returns the `idx`-th sorted member hash of `(kind, tag_hash)`, or `.None` if out of range.
+pub fn tag_member_at(raw: [u8], kind: TagRegistryKind, tag_hash: u64, idx: u32) -> Option<u64> {
+    let info: (u64, u64, u64) = match tg_find_def_range(raw, kind, tag_hash) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let i: u64 = idx.to_u64()
+    if i >= info.2 {
+        return .None
+    }
+    .Some(std.bytes.load_u64_le(raw, info.0 + (info.1 + i) * 8u64))
+}
+
+/// Copies up to `out.len()` sorted member hashes of `(kind, tag_hash)` into `out` and
+/// returns the total member count (which may exceed `out.len()`).
+pub fn tag_members_into(
+    raw: [u8],
+    kind: TagRegistryKind,
+    tag_hash: u64,
+    mut out: [u64],
+) -> u32 {
+    let info: (u64, u64, u64) = match tg_find_def_range(raw, kind, tag_hash) {
+        .Some(v) => v,
+        .None => return 0u32,
+    }
+    let mem_base: u64 = info.0
+    let m_off: u64 = info.1
+    let m_len: u64 = info.2
+    let copy_n: u64 = if m_len < out.len() { m_len } else { out.len() }
+    let i: u64 = 0u64
+    while i < copy_n {
+        out[i] = std.bytes.load_u64_le(raw, mem_base + (m_off + i) * 8u64)
+        i += 1u64
+    }
+    m_len.to_u32()
+}
+
+/// Returns the total number of tags across all 5 registry kinds in `raw`, or `0` if invalid.
+pub fn mtag_tag_count(raw: [u8]) -> u32 {
+    match tg_validate_header(raw) {
+        .Some(hdr) => hdr.0.to_u32(),
+        .None => 0u32,
+    }
+}
+
+/// Returns the number of tags for `kind` in `raw`, or `0` if invalid.
+pub fn mtag_kind_tag_count(raw: [u8], kind: TagRegistryKind) -> u32 {
+    let hdr: (u64, u64, u64) = match tg_validate_header(raw) {
+        .Some(v) => v,
+        .None => return 0u32,
+    }
+    let k: u64 = tag_kind_code(kind).to_u64()
+    let start: u64 = std.bytes.load_u32_le(raw, 16u64 + k * 4u64).to_u64()
+    let end: u64 = std.bytes.load_u32_le(raw, 20u64 + k * 4u64).to_u64()
+    if start > end || end > hdr.0 {
+        return 0u32
+    }
+    (end - start).to_u32()
+}
+
+/// Returns the total number of member hash entries in `raw`, or `0` if invalid.
+pub fn mtag_member_count(raw: [u8]) -> u32 {
+    match tg_validate_header(raw) {
+        .Some(hdr) => hdr.1.to_u32(),
+        .None => 0u32,
+    }
+}
+
+/// Returns the header `flags` word of `raw`, or `0` if invalid.
+pub fn mtag_flags(raw: [u8]) -> u32 {
+    if tg_validate_header(raw) is .None {
+        return 0u32
+    }
+    std.bytes.load_u32_le(raw, 40u64)
+}
+
+/// Validates an entire `MTAG` v1 CSR buffer with zero heap allocations.
+pub fn verify_mtag(raw: [u8]) -> bool {
+    let hdr: (u64, u64, u64) = match tg_validate_header(raw) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let tag_n: u64 = hdr.0
+    let mem_n: u64 = hdr.1
+    let mem_base: u64 = hdr.2
+    let prev_ko: u64 = std.bytes.load_u32_le(raw, 16u64).to_u64()
+    if prev_ko != 0u64 {
+        return false
+    }
+    let k: u64 = 0u64
+    while k < MTAG_KIND_COUNT {
+        let next_ko: u64 = std.bytes.load_u32_le(raw, 20u64 + k * 4u64).to_u64()
+        if next_ko < prev_ko || next_ko > tag_n {
+            return false
+        }
+        let prev_th: u64 = 0u64
+        let i: u64 = prev_ko
+        while i < next_ko {
+            let off: u64 = MTAG_HEADER_BYTES + i * MTAG_DEF_BYTES
+            let th: u64 = std.bytes.load_u64_le(raw, off)
+            if i > prev_ko && th <= prev_th {
+                return false
+            }
+            prev_th = th
+            let m_off: u64 = std.bytes.load_u32_le(raw, off + 8u64).to_u64()
+            let m_len: u64 = std.bytes.load_u32_le(raw, off + 12u64).to_u64()
+            if m_off > mem_n || m_len > mem_n - m_off {
+                return false
+            }
+            let prev_m: u64 = 0u64
+            let j: u64 = 0u64
+            while j < m_len {
+                let mv: u64 = std.bytes.load_u64_le(raw, mem_base + (m_off + j) * 8u64)
+                if j > 0u64 && mv <= prev_m {
+                    return false
+                }
+                prev_m = mv
+                j += 1u64
+            }
+            i += 1u64
+        }
+        prev_ko = next_ko
+        k += 1u64
+    }
+    prev_ko == tag_n
+}

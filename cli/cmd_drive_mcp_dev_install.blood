@@ -135,12 +135,165 @@ priv fn is_valid_json_number(s: str) -> bool {
     i == n
 }
 
+priv const DRIVE_USAGE: str = "usage: marrow drive <state|tree|act|wait|shot|bench|logs|cmd|look|goto|place|interact> [args...] [--game-dir <dir>] [--json]"
+
+/// Validated HTTP request plan parsed from `marrow drive ...` arguments.
+pub struct DrivePlan {
+    /// Target game directory containing `.marrow/control.json`.
+    pub game_dir: str
+    /// HTTP method (`"GET"` or `"POST"`).
+    pub method: str
+    /// Origin-form request path (including optional query string).
+    pub path: str
+    /// UTF-8 JSON request body for `POST`, or empty string for `GET`.
+    pub body: str
+    /// True when the verb fetches a PNG screenshot from `/screenshot`.
+    pub is_shot: bool
+    /// Destination file path for `shot` (from `-o`/`--out` or positional arg), or empty.
+    pub out_path: str
+    /// True when `--json` was passed.
+    pub as_json: bool
+    /// Maximum accepted HTTP response byte length.
+    pub max_resp: u64
+    /// Loopback HTTP socket timeout in milliseconds.
+    pub timeout_ms: u32
+}
+
+priv fn is_complete_json_object(s: str) -> bool {
+    let t: str = s.trim()
+    if t.len() < 2u64 || t.byte(0u64) != '{' {
+        return false
+    }
+    let cur: std.json.Cursor = std.json.Cursor.new(t)
+    try {
+        let raw: [u8] = cur.raw()?
+        raw.len() == t.len()
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+priv fn is_valid_i32_token(s: str) -> bool {
+    let n: u64 = s.len()
+    if n == 0u64 {
+        return false
+    }
+    let neg: bool = s.byte(0u64) == '-'
+    let digits: str = if neg {
+        if n == 1u64 { return false }
+        s[1u64..n].clone()
+    } else {
+        s.clone()
+    }
+    if digits.len() > 1u64 && digits.byte(0u64) == '0' {
+        return false
+    }
+    let mag: u64 = match parse_u64_dec_opt(digits) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    if neg {
+        mag > 0u64 && mag <= 2147483648u64
+    } else {
+        mag <= 2147483647u64
+    }
+}
+
+priv fn build_cmd_act_json(parts: Vec<str>, start_idx: u64) -> Result<str, str> {
+    if start_idx >= parts.len() {
+        return .Err("usage: marrow drive cmd <slash-cmd>")
+    }
+    let tb: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = start_idx
+    while i < parts.len() {
+        if i > start_idx {
+            tb.push_byte(' ')
+        }
+        tb.push_str(parts[i])
+        i += 1u64
+    }
+    let cmd_text: str = bytes_to_str_lossy(tb)
+    if cmd_text.len() == 0u64 {
+        return .Err("usage: marrow drive cmd <slash-cmd>")
+    }
+    let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+    jb.push_str("{\"type\":\"cmd\",\"text\":")
+    json_push_str(mut jb, cmd_text)
+    jb.push_byte('}')
+    .Ok(bytes_to_str_lossy(jb))
+}
+
+priv fn build_look_act_json(yaw_raw: str, pitch_raw: str) -> Result<str, str> {
+    let yaw: str = yaw_raw.trim()
+    let pitch: str = pitch_raw.trim()
+    if !is_valid_json_number(yaw) {
+        return .Err("invalid yaw '${yaw_raw}' (expected finite JSON number)")
+    }
+    if !is_valid_json_number(pitch) {
+        return .Err("invalid pitch '${pitch_raw}' (expected finite JSON number)")
+    }
+    let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+    jb.push_str("{\"type\":\"look\",\"yaw\":")
+    jb.push_str(yaw)
+    jb.push_str(",\"pitch\":")
+    jb.push_str(pitch)
+    jb.push_byte('}')
+    .Ok(bytes_to_str_lossy(jb))
+}
+
+priv struct DriveCoords {
+    priv x: str
+    priv y: str
+    priv z: str
+}
+
+priv fn build_xyz_act_json(kind: str, coords: DriveCoords, face_opt: Option<str>) -> Result<str, str> {
+    let x: str = coords.x.trim()
+    let y: str = coords.y.trim()
+    let z: str = coords.z.trim()
+    if !is_valid_i32_token(x) || !is_valid_i32_token(y) || !is_valid_i32_token(z) {
+        return .Err("invalid coordinates '${coords.x} ${coords.y} ${coords.z}' (expected signed 32-bit integers)")
+    }
+    let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+    jb.push_str("{\"type\":")
+    json_push_str(mut jb, kind)
+    jb.push_str(",\"x\":")
+    jb.push_str(x)
+    jb.push_str(",\"y\":")
+    jb.push_str(y)
+    jb.push_str(",\"z\":")
+    jb.push_str(z)
+    match face_opt {
+        .Some(raw_face) => {
+            let f: str = raw_face.trim()
+            if f == "down" || f == "up" || f == "north" || f == "south" || f == "west" || f == "east" {
+                jb.push_str(",\"face\":")
+                json_push_str(mut jb, f)
+            } else if f.len() == 1u64 && f.byte(0u64) >= '0' && f.byte(0u64) <= '5' {
+                jb.push_str(",\"face\":")
+                jb.push_str(f)
+            } else {
+                return .Err("invalid face '${raw_face}' (expected down|up|north|south|west|east or 0..5)")
+            }
+        },
+        .None => (),
+    }
+    jb.push_byte('}')
+    .Ok(bytes_to_str_lossy(jb))
+}
+
 priv fn build_act_payload(pos: Vec<str>) -> Result<str, str> {
     if pos.len() == 0u64 {
-        return .Err("missing action payload (pass JSON like '{\"type\":\"click\",\"id\":\"...\"}' or shorthand: key/click/slider/toggle/cmd/reload)")
+        return .Err("missing action payload (pass JSON like '{\"type\":\"click\",\"id\":\"...\"}' or shorthand: key/click/slider/toggle/cmd/look/goto/place/interact/reload)")
     }
     let first: str = pos[0u64].trim()
     if first.len() > 0u64 && first.byte(0u64) == '{' {
+        if pos.len() > 1u64 {
+            return .Err("unexpected extra argument after JSON object: '${pos[1u64]}'")
+        }
+        if !is_complete_json_object(first) {
+            return .Err("invalid JSON action object")
+        }
         return .Ok(first)
     }
     let jb: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -155,10 +308,16 @@ priv fn build_act_payload(pos: Vec<str>) -> Result<str, str> {
         jb.push_byte('}')
         return .Ok(bytes_to_str_lossy(jb))
     } else if first == "cmd" && pos.len() >= 2u64 {
-        jb.push_str("{\"type\":\"cmd\",\"text\":")
-        json_push_str(mut jb, pos[1u64])
-        jb.push_byte('}')
-        return .Ok(bytes_to_str_lossy(jb))
+        return build_cmd_act_json(pos, 1u64)
+    } else if first == "look" && pos.len() == 3u64 {
+        return build_look_act_json(pos[1u64], pos[2u64])
+    } else if first == "goto" && pos.len() == 4u64 {
+        return build_xyz_act_json("goto", DriveCoords { x: pos[1u64].clone(), y: pos[2u64].clone(), z: pos[3u64].clone() }, .None)
+    } else if first == "place" && pos.len() == 4u64 {
+        return build_xyz_act_json("place", DriveCoords { x: pos[1u64].clone(), y: pos[2u64].clone(), z: pos[3u64].clone() }, .None)
+    } else if first == "interact" && (pos.len() == 4u64 || pos.len() == 5u64) {
+        let face_opt: Option<str> = if pos.len() == 5u64 { .Some(pos[4u64].clone()) } else { .None }
+        return build_xyz_act_json("interact", DriveCoords { x: pos[1u64].clone(), y: pos[2u64].clone(), z: pos[3u64].clone() }, face_opt)
     } else if first == "slider" && pos.len() >= 3u64 {
         let sval: str = pos[2u64].trim()
         if !is_valid_json_number(sval) {
@@ -194,27 +353,53 @@ priv fn build_act_payload(pos: Vec<str>) -> Result<str, str> {
     .Err("unrecognized act shorthand '${first}'; pass a JSON object starting with '{'")
 }
 
-priv fn cmd_drive(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, sys.SysC } {
+/// Returns `true` when `verb` is a supported `marrow drive` subcommand.
+pub fn is_valid_drive_verb(verb: str) -> bool {
+    verb == "state"
+        || verb == "tree"
+        || verb == "act"
+        || verb == "wait"
+        || verb == "shot"
+        || verb == "screenshot"
+        || verb == "bench"
+        || verb == "logs"
+        || verb == "cmd"
+        || verb == "look"
+        || verb == "goto"
+        || verb == "place"
+        || verb == "interact"
+}
+
+/// Parses `marrow drive <verb> ...` arguments into a validated `DrivePlan`.
+pub fn parse_drive_args(args: Vec<str>, default_gdir: str) -> Result<DrivePlan, str> {
     if args.len() < 2u64 {
-        err_line("usage: marrow drive <state|tree|act|wait|shot|bench|logs> [args...] [--game-dir <dir>] [--json]")
-        return 2u8
+        return .Err(DRIVE_USAGE)
     }
     let sub: str = args[1u64].clone()
-    let game_dir: str = default_game_dir()
+    let game_dir: str = default_gdir.clone()
     let as_json: bool = false
     let stage: str = ""
     let crop_region: str = ""
     let since: str = ""
+    let out_opt: Option<str> = .None
+    let frames_opt: Option<str> = .None
     let timeout_ms: u32 = 5000u32
     let pos: Vec<str> = Vec.new<str>()
 
     let i: u64 = 2u64
     while i < args.len() {
         let a: str = args[i].clone()
-        if a == "--game-dir" || a == "--stage" || a == "--region" || a == "--since" || a == "--timeout-ms" {
+        if a == "--game-dir"
+            || a == "--stage"
+            || a == "--region"
+            || a == "--since"
+            || a == "--timeout-ms"
+            || a == "-o"
+            || a == "--out"
+            || a == "--frames"
+        {
             if i + 1u64 >= args.len() {
-                err_line("error: missing value for ${a}")
-                return 2u8
+                return .Err("missing value for ${a}")
             }
             i += 1u64
             let v: str = args[i].clone()
@@ -226,8 +411,18 @@ priv fn cmd_drive(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
                 crop_region = move v
             } else if a == "--since" {
                 since = move v
+            } else if a == "-o" || a == "--out" {
+                if v.len() == 0u64 {
+                    return .Err("missing value for ${a}")
+                }
+                out_opt = .Some(move v)
+            } else if a == "--frames" {
+                frames_opt = .Some(move v)
             } else {
-                timeout_ms = parse_u32_or(v, 5000u32)
+                match parse_u32_dec_opt(v) {
+                    .Some(tv) => timeout_ms = tv,
+                    .None => return .Err("invalid --timeout-ms value '${v}' (expected non-negative integer)"),
+                }
             }
         } else if a == "--json" {
             as_json = true
@@ -237,25 +432,38 @@ priv fn cmd_drive(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
         i += 1u64
     }
 
+    let is_shot_verb: bool = sub == "shot" || sub == "screenshot"
+    if out_opt is .Some && !is_shot_verb {
+        return .Err("-o/--out is only valid with 'marrow drive shot'")
+    }
+    if frames_opt is .Some && sub != "wait" {
+        return .Err("--frames is only valid with 'marrow drive wait'")
+    }
+
     let method: str = "GET"
     let path: str = "/state"
     let body: str = ""
     let is_shot: bool = false
+    let out_path: str = ""
     let max_resp: u64 = 1048576u64
 
-    if sub == "state" {
-        path = "/state"
-    } else if sub == "tree" {
-        path = "/tree"
-    } else if sub == "bench" {
-        path = "/bench"
+    if sub == "state" || sub == "tree" || sub == "bench" {
+        if pos.len() > 0u64 {
+            return .Err("unexpected argument '${pos[0u64]}' for 'marrow drive ${sub}'")
+        }
+        path = "/${sub}"
     } else if sub == "logs" {
         if since.len() > 0u64 {
+            if pos.len() > 0u64 {
+                return .Err("unexpected argument '${pos[0u64]}' for 'marrow drive logs'")
+            }
             path = "/logs?since="
             path.push(url_encode_query(since))
-        } else if pos.len() > 0u64 && is_all_digits(pos[0u64]) {
+        } else if pos.len() == 1u64 && is_all_digits(pos[0u64]) {
             path = "/logs?since="
             path.push(pos[0u64])
+        } else if pos.len() > 0u64 {
+            return .Err("unexpected argument '${pos[0u64]}' for 'marrow drive logs'")
         } else {
             path = "/logs"
         }
@@ -264,34 +472,125 @@ priv fn cmd_drive(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
         path = "/act"
         body = match build_act_payload(pos) {
             .Ok { value } => move value,
-            .Err { error } => {
-                err_line("error: ${error}")
-                return 2u8
-            },
+            .Err { error } => return .Err(move error),
+        }
+    } else if sub == "cmd" {
+        method = "POST"
+        path = "/act"
+        body = match build_cmd_act_json(pos, 0u64) {
+            .Ok { value } => move value,
+            .Err { error } => return .Err(move error),
+        }
+    } else if sub == "look" {
+        if pos.len() != 2u64 {
+            return .Err("usage: marrow drive look <yaw> <pitch>")
+        }
+        method = "POST"
+        path = "/act"
+        body = match build_look_act_json(pos[0u64], pos[1u64]) {
+            .Ok { value } => move value,
+            .Err { error } => return .Err(move error),
+        }
+    } else if sub == "goto" {
+        if pos.len() != 3u64 {
+            return .Err("usage: marrow drive goto <x> <y> <z>")
+        }
+        method = "POST"
+        path = "/act"
+        body = match build_xyz_act_json("goto", DriveCoords { x: pos[0u64].clone(), y: pos[1u64].clone(), z: pos[2u64].clone() }, .None) {
+            .Ok { value } => move value,
+            .Err { error } => return .Err(move error),
+        }
+    } else if sub == "place" {
+        if pos.len() != 3u64 {
+            return .Err("usage: marrow drive place <x> <y> <z>")
+        }
+        method = "POST"
+        path = "/act"
+        body = match build_xyz_act_json("place", DriveCoords { x: pos[0u64].clone(), y: pos[1u64].clone(), z: pos[2u64].clone() }, .None) {
+            .Ok { value } => move value,
+            .Err { error } => return .Err(move error),
+        }
+    } else if sub == "interact" {
+        if pos.len() != 3u64 && pos.len() != 4u64 {
+            return .Err("usage: marrow drive interact <x> <y> <z> [face]")
+        }
+        let face_opt: Option<str> = if pos.len() == 4u64 { .Some(pos[3u64].clone()) } else { .None }
+        method = "POST"
+        path = "/act"
+        body = match build_xyz_act_json("interact", DriveCoords { x: pos[0u64].clone(), y: pos[1u64].clone(), z: pos[2u64].clone() }, face_opt) {
+            .Ok { value } => move value,
+            .Err { error } => return .Err(move error),
         }
     } else if sub == "wait" {
         method = "POST"
         path = "/wait"
         timeout_ms = if timeout_ms < 15000u32 { 15000u32 } else { timeout_ms }
-        if pos.len() == 0u64 {
-            body = "{\"frames\":1}"
-        } else {
-            let w0: str = pos[0u64].trim()
-            if w0.len() > 0u64 && w0.byte(0u64) == '{' {
-                body = move w0
-            } else {
-                let frames: u64 = parse_u64_or(w0, 1u64)
+        match frames_opt {
+            .Some(fs) => {
+                if pos.len() > 0u64 {
+                    return .Err("unexpected positional argument '${pos[0u64]}' with --frames")
+                }
+                let frames: u64 = match parse_u64_dec_opt(fs.trim()) {
+                    .Some(v) => v,
+                    .None => return .Err("invalid --frames value '${fs}' (expected non-negative integer)"),
+                }
                 let jb: std.bytes.Bytes = std.bytes.Bytes.new()
                 jb.push_str("{\"frames\":")
                 jb.push_u64(frames)
                 jb.push_byte('}')
                 body = bytes_to_str_lossy(jb)
-            }
+            },
+            .None => {
+                if pos.len() == 0u64 {
+                    body = "{\"frames\":1}"
+                } else if pos.len() > 1u64 {
+                    return .Err("unexpected argument '${pos[1u64]}' for 'marrow drive wait'")
+                } else {
+                    let w0: str = pos[0u64].trim()
+                    if w0.len() > 0u64 && w0.byte(0u64) == '{' {
+                        if !is_complete_json_object(w0) {
+                            return .Err("invalid JSON wait payload")
+                        }
+                        body = move w0
+                    } else {
+                        let frames: u64 = match parse_u64_dec_opt(w0) {
+                            .Some(v) => v,
+                            .None => return .Err("invalid wait argument '${pos[0u64]}' (expected frame count, --frames <n>, or JSON object)"),
+                        }
+                        let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+                        jb.push_str("{\"frames\":")
+                        jb.push_u64(frames)
+                        jb.push_byte('}')
+                        body = bytes_to_str_lossy(jb)
+                    }
+                }
+            },
         }
-    } else if sub == "shot" || sub == "screenshot" {
+    } else if is_shot_verb {
         is_shot = true
         max_resp = 16777216u64
         timeout_ms = if timeout_ms < 10000u32 { 10000u32 } else { timeout_ms }
+        match out_opt {
+            .Some(op) => {
+                if pos.len() > 0u64 {
+                    return .Err("unexpected argument '${pos[0u64]}' when -o/--out is already set")
+                }
+                out_path = move op
+            },
+            .None => {
+                if pos.len() > 1u64 {
+                    return .Err("unexpected argument '${pos[1u64]}' for 'marrow drive shot'")
+                }
+                if pos.len() == 1u64 {
+                    let p0: str = pos[0u64].clone()
+                    if p0.len() > 0u64 && p0.byte(0u64) == '-' {
+                        return .Err("unknown flag '${p0}' for 'marrow drive shot'")
+                    }
+                    out_path = move p0
+                }
+            },
+        }
         let pb: std.bytes.Bytes = std.bytes.Bytes.new()
         pb.push_str("/screenshot")
         let has_q: bool = false
@@ -307,11 +606,36 @@ priv fn cmd_drive(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
         }
         path = bytes_to_str_lossy(pb)
     } else {
-        err_line("error: unknown drive verb '${sub}' (expected state|tree|act|wait|shot|bench|logs)")
-        return 2u8
+        return .Err("unknown drive verb '${sub}' (expected state|tree|act|wait|shot|bench|logs|cmd|look|goto|place|interact)")
     }
 
-    let ci: ControlInfo = match load_control(game_dir) {
+    .Ok(DrivePlan {
+        game_dir: move game_dir
+        method: move method
+        path: move path
+        body: move body
+        is_shot: is_shot
+        out_path: move out_path
+        as_json: as_json
+        max_resp: max_resp
+        timeout_ms: timeout_ms
+    })
+}
+
+priv fn cmd_drive(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, sys.SysC } {
+    if args.len() >= 2u64 && (args[1u64] == "-h" || args[1u64] == "--help") {
+        out_line(DRIVE_USAGE)
+        return 0u8
+    }
+    let plan: DrivePlan = match parse_drive_args(args, default_game_dir()) {
+        .Ok { value } => move value,
+        .Err { error } => {
+            err_line("error: ${error}")
+            return 2u8
+        },
+    }
+
+    let ci: ControlInfo = match load_control(plan.game_dir) {
         .Ok { value } => move value,
         .Err { error } => {
             err_line("error: ${error}")
@@ -319,7 +643,7 @@ priv fn cmd_drive(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
         },
     }
 
-    let resp: HttpResp = match http_local_request(ci.port, ci.token, method, path, body, max_resp, timeout_ms) {
+    let resp: HttpResp = match http_local_request(ci.port, ci.token, plan.method, plan.path, plan.body, plan.max_resp, plan.timeout_ms) {
         .Ok { value } => move value,
         .Err { error } => {
             err_line("error: ${error}")
@@ -333,9 +657,10 @@ priv fn cmd_drive(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
         return 1u8
     }
 
-    if is_shot {
-        if pos.len() > 0u64 {
-            let out_png: str = pos[0u64].clone()
+    let as_json: bool = plan.as_json
+    if plan.is_shot {
+        if plan.out_path.len() > 0u64 {
+            let out_png: str = plan.out_path
             if !fs_write_bytes(out_png, resp.body.view_of()) {
                 err_line("error: failed to write ${out_png}")
                 return 1u8
@@ -559,10 +884,8 @@ priv fn default_prism_dir() -> str needs { std.sys.Env } {
 priv fn lwjgl_version_for_mc(mc_ver: str) -> str {
     if launcher.is_mc_1_7_10(mc_ver) {
         launcher.LWJGL_1_7_10_VERSION
-    } else if mc_ver == "26.1.2" {
-        "3.4.1"
     } else {
-        "3.3.3"
+        launcher.LWJGL_JAVA25_VERSION
     }
 }
 
@@ -582,12 +905,145 @@ priv fn prism_patch_filename(mc_ver: str) -> str {
     }
 }
 
-priv fn prism_default_agent_jar(mc_ver: str) -> str {
-    if launcher.is_mc_1_7_10(mc_ver) {
-        PRISM_AGENT17_DEFAULT_JAR
-    } else {
-        PRISM_AGENT_DEFAULT_JAR
+priv fn prism_is_abs_path(p: str) -> bool {
+    if p.len() == 0u64 {
+        return false
     }
+    if p.byte(0u64) == '/' {
+        return true
+    }
+    if p.len() >= 2u64 && p.byte(0u64) == '\\' && p.byte(1u64) == '\\' {
+        return true
+    }
+    p.len() >= 3u64
+        && cli_ascii_is_alpha(p.byte(0u64))
+        && p.byte(1u64) == ':'
+        && (p.byte(2u64) == '\\' || p.byte(2u64) == '/')
+}
+
+priv fn prism_strip_win_verbatim(p: str) -> str {
+    if p.len() >= 6u64
+        && p.byte(0u64) == '\\'
+        && p.byte(1u64) == '\\'
+        && p.byte(2u64) == '?'
+        && p.byte(3u64) == '\\'
+        && cli_ascii_is_alpha(p.byte(4u64))
+        && p.byte(5u64) == ':'
+    {
+        p[4u64..p.len()].clone()
+    } else {
+        p.clone()
+    }
+}
+
+priv fn prism_to_abs_path(p: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if fs_exists(p) {
+        let resolved: str = try {
+            std.path.resolve(p)?
+        } catch {
+            std.sys.IoError { .. } => p.clone(),
+        }
+        return prism_strip_win_verbatim(resolved)
+    }
+    if prism_is_abs_path(p) {
+        return prism_strip_win_verbatim(p)
+    }
+    let cwd: str = try {
+        prism_strip_win_verbatim(std.path.resolve(".")?)
+    } catch {
+        std.sys.IoError { .. } => ".",
+    }
+    let joined: str = if cwd == "." { p.clone() } else { pjoin_os(cwd, p) }
+    if is_win() {
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(joined.len())
+        let i: u64 = 0u64
+        while i < joined.len() {
+            let c: u8 = joined.byte(i)
+            b.push_byte(if c == '/' { '\\' } else { c })
+            i += 1u64
+        }
+        bytes_to_str_lossy(b)
+    } else {
+        joined
+    }
+}
+
+priv fn resolve_and_stage_prism_agent_jar(
+    mc_ver: str,
+    explicit_jar: str,
+    inst_dir: str,
+    dry_run: bool,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
+    let is_1710: bool = launcher.is_mc_1_7_10(mc_ver)
+    let jar_name: str = if is_1710 { "marrow-agent17.jar" } else { PRISM_AGENT_DEFAULT_JAR }
+    let dest_jar: str = pjoin_os(pjoin_os(pjoin_os(inst_dir, "libraries"), "com.marrow"), jar_name)
+
+    if explicit_jar.len() > 0u64 {
+        if fs_exists(explicit_jar) && !fs_is_dir(explicit_jar) {
+            let src_abs: str = prism_to_abs_path(explicit_jar)
+            let dest_abs: str = prism_to_abs_path(dest_jar)
+            if !dry_run && src_abs != dest_abs {
+                let bytes: Vec<u8> = match fs_read_bytes(explicit_jar) {
+                    .Some(v) => move v,
+                    .None => return .Err("failed to read agent JAR ${explicit_jar}"),
+                }
+                if !fs_write_bytes(dest_jar, bytes.view_of()) {
+                    return .Err("failed to copy agent JAR to ${dest_jar}")
+                }
+                return .Ok(prism_to_abs_path(dest_jar))
+            }
+            return .Ok(move dest_abs)
+        }
+        return .Ok(prism_to_abs_path(explicit_jar))
+    }
+
+    if is_1710 {
+        return .Ok(PRISM_AGENT17_DEFAULT_JAR)
+    }
+
+    let cands: Vec<str> = Vec.new<str>()
+    cands.push("host/build/marrow-agent.jar")
+    cands.push(PRISM_AGENT_DEFAULT_JAR.clone())
+    match std.sys.home_dir() {
+        .Some(home) => {
+            if home.len() > 0u64 {
+                cands.push(pjoin(home, ".local/share/marrow/marrow-agent.jar"))
+            }
+        },
+        .None => (),
+    }
+    match std.sys.Env.var("LOCALAPPDATA") {
+        .Some(la) => {
+            if la.len() > 0u64 {
+                cands.push(pjoin_os(pjoin_os(la, "marrow"), PRISM_AGENT_DEFAULT_JAR))
+            }
+        },
+        .None => (),
+    }
+    cands.push(dest_jar.clone())
+
+    let i: u64 = 0u64
+    while i < cands.len() {
+        let c: str = cands[i].clone()
+        if fs_exists(c) && !fs_is_dir(c) {
+            let src_abs: str = prism_to_abs_path(c)
+            let dest_abs: str = prism_to_abs_path(dest_jar)
+            if !dry_run && src_abs != dest_abs {
+                let bytes: Vec<u8> = match fs_read_bytes(c) {
+                    .Some(v) => move v,
+                    .None => return .Err("failed to read agent JAR ${c}"),
+                }
+                if !fs_write_bytes(dest_jar, bytes.view_of()) {
+                    return .Err("failed to copy agent JAR to ${dest_jar}")
+                }
+                return .Ok(prism_to_abs_path(dest_jar))
+            }
+            return .Ok(move dest_abs)
+        }
+        i += 1u64
+    }
+
+    .Ok(prism_to_abs_path(dest_jar))
 }
 
 priv fn is_safe_cfg_value(v: str) -> bool {
@@ -674,7 +1130,7 @@ pub fn gen_prism_patch_json(mc_ver: str, agent_jar: str, dll_path: str) -> str {
         json_push_str(mut b, jar_arg)
     }
     if dll_path.len() > 0u64 {
-        let dll_arg: str = if is_1710 { "-Dmarrow.dll=" } else { "-Dmarrow.native=" }
+        let dll_arg: str = "-Dmarrow.dll="
         dll_arg.push(dll_path)
         b.push_str(",\n        ")
         json_push_str(mut b, dll_arg)
@@ -684,9 +1140,90 @@ pub fn gen_prism_patch_json(mc_ver: str, agent_jar: str, dll_path: str) -> str {
     bytes_to_str_lossy(b)
 }
 
+priv fn upgrade_lwjgl3_in_mmc_pack(src: str) -> str {
+    // Replace `"3.3.3"` with `launcher.LWJGL_JAVA25_VERSION` (`"3.4.1"`) only inside
+    // component objects whose `"uid"` is `"org.lwjgl3"` (BLK-008: Java 25 requires 3.4.1).
+    let n: u64 = src.len()
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    let depth: u32 = 0u32
+    let in_str: bool = false
+    let esc: bool = false
+    let obj_start: u64 = 0u64
+    let in_comp_obj: bool = false
+    while i < n {
+        let c: u8 = src.byte(i)
+        if in_str {
+            if !in_comp_obj { b.push_byte(c) }
+            if esc { esc = false }
+            else if c == '\\' { esc = true }
+            else if c == '"' { in_str = false }
+            i += 1u64
+        } else if c == '"' {
+            if !in_comp_obj { b.push_byte(c) }
+            in_str = true
+            i += 1u64
+        } else if c == '{' {
+            depth += 1u32
+            if depth == 2u32 {
+                obj_start = i
+                in_comp_obj = true
+            } else if !in_comp_obj {
+                b.push_byte(c)
+            }
+            i += 1u64
+        } else if c == '}' {
+            if depth == 2u32 && in_comp_obj {
+                let obj: str = src[obj_start..i + 1u64].clone()
+                if obj.contains("\"org.lwjgl3\"") && obj.contains("\"3.3.3\"") {
+                    let pos: u64 = 0u64
+                    while pos < obj.len() {
+                        if pos + 7u64 <= obj.len() && obj[pos..pos + 7u64] == "\"3.3.3\"" {
+                            b.push_byte('"')
+                            b.push_str(launcher.LWJGL_JAVA25_VERSION)
+                            b.push_byte('"')
+                            pos += 7u64
+                        } else {
+                            b.push_byte(obj.byte(pos))
+                            pos += 1u64
+                        }
+                    }
+                } else {
+                    b.push_str(obj)
+                }
+                in_comp_obj = false
+                depth -= 1u32
+                i += 1u64
+                continue
+            }
+            if depth > 0u32 {
+                depth -= 1u32
+            }
+            if !in_comp_obj {
+                b.push_byte(c)
+            }
+            i += 1u64
+        } else {
+            if !in_comp_obj {
+                b.push_byte(c)
+            }
+            i += 1u64
+        }
+    }
+    if in_comp_obj && obj_start < n {
+        b.push_str(src[obj_start..n])
+    }
+    bytes_to_str_lossy(b)
+}
+
 /// Safely creates or updates a PrismLauncher `mmc-pack.json` to reference `com.marrow.agent`
 /// (or `com.marrow.host17` with `org.lwjgl` for standalone Minecraft `1.7.10`).
-pub fn merge_mmc_pack_json(existing: str, mc_ver: str) -> str {
+pub fn merge_mmc_pack_json(existing_raw: str, mc_ver: str) -> str {
+    let existing: str = if !launcher.is_mc_1_7_10(mc_ver) && existing_raw.contains("\"org.lwjgl3\"") {
+        upgrade_lwjgl3_in_mmc_pack(existing_raw)
+    } else {
+        existing_raw.clone()
+    }
     let uid: str = prism_patch_uid(mc_ver)
     if existing.trim().len() == 0u64 {
         let lwjgl: str = lwjgl_version_for_mc(mc_ver)
@@ -851,9 +1388,6 @@ priv fn cmd_install(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
         err_line("note: attaches directly to unmodified vanilla Minecraft (standalone host, zero third-party loaders)")
         return 2u8
     }
-    if agent_jar.len() == 0u64 {
-        agent_jar = prism_default_agent_jar(mc_ver)
-    }
     if !is_safe_cfg_value(agent_jar) || !is_safe_cfg_value(dll_path) {
         err_line("error: --agent-jar and --dll cannot contain NUL or newline characters")
         return 2u8
@@ -869,6 +1403,20 @@ priv fn cmd_install(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
         return 2u8
     }
     let inst_dir: str = pjoin_os(pjoin_os(prism_dir, "instances"), inst_name)
+    agent_jar = match resolve_and_stage_prism_agent_jar(mc_ver, agent_jar, inst_dir, dry_run) {
+        .Ok { value } => move value,
+        .Err { error } => {
+            err_line("error: ${error}")
+            return 1u8
+        },
+    }
+    if dll_path.len() > 0u64 && !prism_is_abs_path(dll_path) {
+        dll_path = prism_to_abs_path(dll_path)
+    }
+    if !is_safe_cfg_value(agent_jar) || !is_safe_cfg_value(dll_path) {
+        err_line("error: resolved --agent-jar or --dll contains invalid characters")
+        return 2u8
+    }
     let patch_path: str = pjoin_os(pjoin_os(inst_dir, "patches"), prism_patch_filename(mc_ver))
     let pack_path: str = pjoin_os(inst_dir, "mmc-pack.json")
     let cfg_path: str = pjoin_os(inst_dir, "instance.cfg")
@@ -1347,4 +1895,203 @@ test "cli_mcp_and_drive_hardening" {
     assert wrapped.contains("&lt;/untrusted_mod_data&gt;")
     let clean: str = mcp_tool_text_result("{\"ok\":true}", false, true)
     assert clean.contains("<untrusted_mod_data>") && clean.contains("</untrusted_mod_data>")
+}
+
+test "cli_install_prism_1_21_1_dll_lwjgl_341_and_abs_jar" {
+    // 1. Patch JSON emits -Dmarrow.dll= (never -Dmarrow.native=) for 1.21.1 and 26.1.2.
+    let p121: str = gen_prism_patch_json("1.21.1", "/opt/marrow/marrow-agent.jar", "/opt/marrow/libmarrow.so")
+    assert p121.contains("-Dmarrow.dll=/opt/marrow/libmarrow.so")
+    assert !p121.contains("-Dmarrow.native=")
+    assert p121.contains("--enable-native-access=ALL-UNNAMED")
+
+    // 2. Fresh 1.21.1 mmc-pack.json uses LWJGL 3.4.1 (BLK-008) instead of 3.3.3.
+    let fresh121: str = merge_mmc_pack_json("", "1.21.1")
+    assert fresh121.contains("\"uid\": \"org.lwjgl3\"")
+    assert fresh121.contains("\"version\": \"3.4.1\"")
+    assert fresh121.contains("\"cachedVersion\": \"3.4.1\"")
+    assert !fresh121.contains("\"3.3.3\"")
+    assert merge_mmc_pack_json(fresh121, "1.21.1") == fresh121
+
+    // 3. Existing 1.21.1 mmc-pack.json with org.lwjgl3 3.3.3 is upgraded to 3.4.1 cleanly.
+    let old121: str = "{\n    \"components\": [\n        {\n            \"cachedVersion\": \"3.3.3\",\n            \"uid\": \"org.lwjgl3\",\n            \"version\": \"3.3.3\"\n        },\n        {\n            \"uid\": \"net.minecraft\",\n            \"version\": \"1.21.1\"\n        }\n    ],\n    \"formatVersion\": 1\n}\n"
+    let up121: str = merge_mmc_pack_json(old121, "1.21.1")
+    assert is_valid_json_text(up121)
+    assert up121.contains("\"3.4.1\"")
+    assert !up121.contains("\"3.3.3\"")
+    assert up121.contains("\"com.marrow.agent\"")
+    assert merge_mmc_pack_json(up121, "1.21.1") == up121
+
+    // 4. End-to-end cmd_install copies marrow-agent.jar into instance libraries/ and writes absolute paths.
+    provide { std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-install-1211-unit-tmp")
+        let _pre_rm: bool = try { std.sys.Fs.remove_tree(base)?; true } catch { std.sys.IoError { .. } => false }
+        defer {
+            let _post_rm: bool = try { std.sys.Fs.remove_tree(base)?; true } catch { std.sys.IoError { .. } => false }
+        }
+        let src_dir: str = pjoin(base, "src")
+        let src_jar: str = pjoin(src_dir, "marrow-agent.jar")
+        let src_dll: str = pjoin(src_dir, "marrow.dll")
+        let prism_root: str = pjoin(base, "prism")
+        assert fs_mkdir_all(src_dir)
+        assert fs_write_text(src_jar, "PK-dummy-agent-jar")
+        assert fs_write_text(src_dll, "MZ-dummy-dll")
+
+        let rc: u8 = cmd_install([
+            "install", "--prism", "1.21.1",
+            "--prism-dir", prism_root.clone(),
+            "--name", "Marrow 1.21.1 Test",
+            "--agent-jar", src_jar.clone(),
+            "--dll", src_dll.clone(),
+        ])
+        assert rc == 0u8
+
+        let inst_dir: str = pjoin_os(pjoin_os(prism_root, "instances"), "Marrow 1.21.1 Test")
+        let copied_jar: str = pjoin_os(pjoin_os(pjoin_os(inst_dir, "libraries"), "com.marrow"), "marrow-agent.jar")
+        assert fs_exists(copied_jar)
+        assert match fs_read_text(copied_jar) { .Some(t) => t == "PK-dummy-agent-jar", .None => false }
+
+        let pack_disk: str = match fs_read_text(pjoin_os(inst_dir, "mmc-pack.json")) { .Some(t) => t, .None => "" }
+        assert is_valid_json_text(pack_disk)
+        assert pack_disk.contains("\"3.4.1\"")
+        assert !pack_disk.contains("\"3.3.3\"")
+
+        let patch_disk: str = match fs_read_text(pjoin_os(pjoin_os(inst_dir, "patches"), "com.marrow.agent.json")) { .Some(t) => t, .None => "" }
+        assert is_valid_json_text(patch_disk)
+        assert patch_disk.contains("-Dmarrow.dll=")
+        assert !patch_disk.contains("-Dmarrow.native=")
+        assert !patch_disk.contains("\"-javaagent:marrow-agent.jar\"")
+        let copied_abs: str = prism_to_abs_path(copied_jar)
+        assert prism_is_abs_path(copied_abs)
+        let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+        let expected_arg: str = "-javaagent:"
+        expected_arg.push(copied_abs)
+        json_push_str(mut jb, expected_arg)
+        assert patch_disk.contains(bytes_to_str_lossy(jb))
+
+        let cfg_disk: str = match fs_read_text(pjoin_os(inst_dir, "instance.cfg")) { .Some(t) => t, .None => "" }
+        assert cfg_disk.contains("InstanceType=OneSix\n")
+        assert cfg_disk.contains("name=Marrow 1.21.1 Test\n")
+    }
+}
+
+test "cli_drive_arg_parsing_and_http_utf8_framing" {
+    // shot -o / --out / positional / rejected unknown flag
+    match parse_drive_args(["drive", "shot", "-o", "frame.png"], "/gd") {
+        .Ok { value } => {
+            assert value.method == "GET" && value.path == "/screenshot"
+            assert value.is_shot && value.out_path == "frame.png" && value.game_dir == "/gd"
+        },
+        .Err { .. } => assert false,
+    }
+    match parse_drive_args(["drive", "shot", "--stage", "final", "--out", "a/b.png", "--json"], ".") {
+        .Ok { value } => {
+            assert value.path == "/screenshot?stage=final"
+            assert value.out_path == "a/b.png" && value.as_json
+        },
+        .Err { .. } => assert false,
+    }
+    match parse_drive_args(["drive", "shot", "pos.png"], ".") {
+        .Ok { value } => assert value.out_path == "pos.png",
+        .Err { .. } => assert false,
+    }
+    assert parse_drive_args(["drive", "shot", "-o"], ".") is .Err { .. }
+    assert parse_drive_args(["drive", "shot", "--bogus"], ".") is .Err { .. }
+    assert parse_drive_args(["drive", "shot", "-o", "a.png", "b.png"], ".") is .Err { .. }
+
+    // wait --frames / positional / JSON / invalid
+    match parse_drive_args(["drive", "wait", "--frames", "20"], ".") {
+        .Ok { value } => assert value.method == "POST" && value.path == "/wait" && value.body == "{\"frames\":20}",
+        .Err { .. } => assert false,
+    }
+    match parse_drive_args(["drive", "wait", "5"], ".") {
+        .Ok { value } => assert value.body == "{\"frames\":5}",
+        .Err { .. } => assert false,
+    }
+    match parse_drive_args(["drive", "wait"], ".") {
+        .Ok { value } => assert value.body == "{\"frames\":1}",
+        .Err { .. } => assert false,
+    }
+    assert parse_drive_args(["drive", "wait", "--frames", "abc"], ".") is .Err { .. }
+    assert parse_drive_args(["drive", "wait", "--frames"], ".") is .Err { .. }
+    assert parse_drive_args(["drive", "wait", "nope"], ".") is .Err { .. }
+
+    // cmd (single arg and multi-arg join)
+    match parse_drive_args(["drive", "cmd", "/time set 6000"], ".") {
+        .Ok { value } => assert value.method == "POST" && value.path == "/act" && value.body == "{\"type\":\"cmd\",\"text\":\"/time set 6000\"}",
+        .Err { .. } => assert false,
+    }
+    match parse_drive_args(["drive", "cmd", "/tp", "@s", "-10", "64", "-20"], ".") {
+        .Ok { value } => assert value.body == "{\"type\":\"cmd\",\"text\":\"/tp @s -10 64 -20\"}",
+        .Err { .. } => assert false,
+    }
+    assert parse_drive_args(["drive", "cmd"], ".") is .Err { .. }
+
+    // look (including negative angles)
+    match parse_drive_args(["drive", "look", "-90.5", "15"], ".") {
+        .Ok { value } => assert value.method == "POST" && value.path == "/act" && value.body == "{\"type\":\"look\",\"yaw\":-90.5,\"pitch\":15}",
+        .Err { .. } => assert false,
+    }
+    assert parse_drive_args(["drive", "look", "0"], ".") is .Err { .. }
+    assert parse_drive_args(["drive", "look", "at", "0,64,2"], ".") is .Err { .. }
+
+    // goto, place, interact (with optional face)
+    match parse_drive_args(["drive", "goto", "-10", "64", "20"], ".") {
+        .Ok { value } => assert value.body == "{\"type\":\"goto\",\"x\":-10,\"y\":64,\"z\":20}",
+        .Err { .. } => assert false,
+    }
+    assert parse_drive_args(["drive", "goto", "0,64,0"], ".") is .Err { .. }
+    assert parse_drive_args(["drive", "goto", "1.5", "64", "0"], ".") is .Err { .. }
+
+    match parse_drive_args(["drive", "place", "1", "64", "2"], ".") {
+        .Ok { value } => assert value.body == "{\"type\":\"place\",\"x\":1,\"y\":64,\"z\":2}",
+        .Err { .. } => assert false,
+    }
+    match parse_drive_args(["drive", "interact", "1", "64", "2"], ".") {
+        .Ok { value } => assert value.body == "{\"type\":\"interact\",\"x\":1,\"y\":64,\"z\":2}",
+        .Err { .. } => assert false,
+    }
+    match parse_drive_args(["drive", "interact", "1", "64", "2", "north"], ".") {
+        .Ok { value } => assert value.body == "{\"type\":\"interact\",\"x\":1,\"y\":64,\"z\":2,\"face\":\"north\"}",
+        .Err { .. } => assert false,
+    }
+    match parse_drive_args(["drive", "interact", "1", "64", "2", "1"], ".") {
+        .Ok { value } => assert value.body == "{\"type\":\"interact\",\"x\":1,\"y\":64,\"z\":2,\"face\":1}",
+        .Err { .. } => assert false,
+    }
+    assert parse_drive_args(["drive", "interact", "1", "64", "2", "sideways"], ".") is .Err { .. }
+
+    // act raw JSON object and invalid JSON rejection
+    match parse_drive_args(["drive", "act", "{\"type\":\"click\",\"id\":\"ok\"}"], ".") {
+        .Ok { value } => assert value.body == "{\"type\":\"click\",\"id\":\"ok\"}",
+        .Err { .. } => assert false,
+    }
+    assert parse_drive_args(["drive", "act", "{broken"], ".") is .Err { .. }
+    assert parse_drive_args(["drive", "bogus"], ".") is .Err { .. }
+    assert parse_drive_args(["drive", "state", "-o", "x.png"], ".") is .Err { .. }
+    assert parse_drive_args(["drive", "state", "--frames", "2"], ".") is .Err { .. }
+
+    // HTTP/1.1 framing emits strict CRLF and exact UTF-8 byte Content-Length (e.g. "cafe" + U+00E9 = 2 bytes).
+    let utf8_body_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    utf8_body_b.push_str("/say caf")
+    utf8_body_b.push_byte(0xC3u8)
+    utf8_body_b.push_byte(0xA9u8)
+    let utf8_cmd: str = bytes_to_str_lossy(utf8_body_b)
+    match parse_drive_args(["drive", "cmd", utf8_cmd], ".") {
+        .Ok { value } => {
+            let expected_len: u64 = value.body.len()
+            let len_str: str = fmt_u64(expected_len)
+            match build_strict_http_local_request(LocalHttpRequest {
+                port: 48123u32, token: "tok", method: value.method, path: value.path, body: value.body,
+            }) {
+                .Ok { value: req_bytes } => {
+                    let req_str: str = slice_to_str_lossy(req_bytes.view_of())
+                    assert req_str.starts_with("POST /act HTTP/1.1\r\n")
+                    assert req_str.contains("\r\nContent-Length: ${len_str}\r\n")
+                    assert req_str.contains("\r\n\r\n")
+                },
+                .Err { .. } => assert false,
+            }
+        },
+        .Err { .. } => assert false,
+    }
 }
