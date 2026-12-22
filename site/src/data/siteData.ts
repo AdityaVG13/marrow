@@ -71,7 +71,7 @@ export const HERO_SLIDES: readonly HeroSlide[] = [
 // packages/core/mappings/builtin.blood (MVMAP entries), host/src/build-core.ps1 (host-core suites),
 // packages/core/pack/lib.blood (MAX_SECTIONS), and packages/game/datapack/c_tags.blood (C_TAG_COUNT).
 export const SITE_COUNTS = {
-  cliCommands: 40,
+  cliCommands: 41,
   workspacePackages: 84,
   hooks: 45,
   sdkV2Opcodes: 118,

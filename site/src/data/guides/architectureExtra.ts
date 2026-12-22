@@ -354,7 +354,7 @@ test "minimal shaderpack resolves fallback and formats" {
         type: "callout",
         tone: "status",
         title: "Build and benchmark status",
-        text: "`mods/vessel`, `packages/core/patch` (`MCPT1`, `20` targets), and `packages/core/mappings` (`MVMAP`) compile and pass unit and property tests today, and `marrow fuse --compile` embeds `MCPT1` (`marrow/mcpt1`) directly into `.clot`. The unified multi-release `host-core` agent (`marrow-agent-core.jar`) passes all **39/39** registered `host-core` suites (`0` unregistered, `d38db65`) across all 3 Minecraft versions (`1.7.10`, `1.21.1`, `26.1.2`, including `VesselLightSimTest` `260/260`, `VesselServerAccelTest` `583/583`, `VesselPerfBenchTest`, the 20-target `PatcherV2Test` golden, `ShaderGbufferBridgeTest`, `ShaderShadowPassDriverTest`, and `VanillaPortBusBridgeTest`; 39 on JDK 25 with **0** `sun.misc.Unsafe` warnings, 3 repeated with forced JNI, 39 on JRE 8 when available), backed by byte-exact `CrossLangWireTest` checks (`526/526`) and **2,425** `javap`-verified `MVMAP` entries (`587` `1.7.10` + `895` `1.21.1` + `943` `26.1.2`, `0` JAR errors, `907c5a1`). Live JVM/OpenGL hookup and multi-machine hardware A/B parity runs are still pending, so no FPS or heap-reduction numbers are published yet.",
+        text: "`mods/vessel`, `packages/core/patch` (`MCPT1`, `20` targets, `cd244f4`), and `packages/core/mappings` (`MVMAP`) compile and pass unit and property tests today, and `marrow fuse --compile` embeds `MCPT1` (`marrow/mcpt1`) directly into `.clot`. The unified multi-release `host-core` agent (`marrow-agent-core.jar`) passes all **39/39** registered `host-core` suites (`0` unregistered, `39/39` since `d38db65`) across all 3 Minecraft versions (`1.7.10`, `1.21.1`, `26.1.2`, including `VesselLightSimTest` `260/260`, `VesselServerAccelTest` `583/583`, `VesselPerfBenchTest`, the 20-target `PatcherV2Test` golden in `cd244f4`, `ShaderGbufferBridgeTest`, `ShaderShadowPassDriverTest`, and `VanillaPortBusBridgeTest`; 39 on JDK 25 with **0** `sun.misc.Unsafe` warnings, 3 repeated with forced JNI, 39 on JRE 8 when available), backed by byte-exact `CrossLangWireTest` checks (`526/526`) and **2,425** `javap`-verified `MVMAP` entries (`587` `1.7.10` + `895` `1.21.1` + `943` `26.1.2`, `0` JAR errors, `907c5a1`). Live JVM/OpenGL hookup and multi-machine hardware A/B parity runs are still pending, so no FPS or heap-reduction numbers are published yet.",
       },
       {
         type: "h2",
@@ -651,7 +651,7 @@ test "vessel vanilla parity disables all ten modules" {
             "Tier 5",
             "`4`",
             "Kits, headless test agent, and native CLI",
-            "`agent`, `kit_studio`, `kit_vanilla`, `cli` (40 CLI commands)",
+            "`agent`, `kit_studio`, `kit_vanilla`, `cli` (41 CLI commands)",
           ],
           [
             "Tier 6",
@@ -714,7 +714,7 @@ marrow check --strict-wiring --json`,
         rows: [
           ["Workspace DAG", "`84` packages (`Tier 0..7`), `408` edges, `0` cycles, `0` upward deps"],
           ["Test suite & strict wiring", "`0` refused tests; `0` strict-wiring violations (all 6 legacy harness scripts retired); `8` `marrow prop` suites"],
-          ["Single native CLI", "`40` CLI commands (including `e2e`, `record`, `mc-driver`, `test-tiers`, `bench-ab`, `bench-all`, `mod-parity`, `capture-site`, `extract-baselines`, `prop`, `parity`, `snapshot`, `sdk install`, `audit-mods`, `gen-200-mods`)"],
+          ["Single native CLI", "`41` CLI commands (including `mvmap`, `e2e`, `record`, `mc-driver`, `test-tiers`, `bench-ab`, `bench-all`, `mod-parity`, `capture-site`, `extract-baselines`, `prop`, `parity`, `snapshot`, `sdk install`, `audit-mods`, `gen-200-mods`)"],
           ["OpenGL dispatch & shaders", "`101` `GlDispatch` GL 3.3/4.1 Core ops; `4,096`-slot lazy multi-layer item icon atlas; zero-GL empty `HOOK_HUD_2D`; `1,200/1,200` pass pairs (`2,400/2,400` stages) pass `glslangValidator -l` across 5 packs x 3 dimensions at GLSL 330/410 Core; `100%` of live `gbuffers_*` + `shadow` stages compile and link (`22/22` geometry stages behind opt-in `bloodstream.gbuffers_enabled`; live G-buffer/shadow frame wiring in progress)"],
           ["MVMAP mappings", "`2,425` `javap`-verified entries across `1.7.10` (`587`), `1.21.1` (`895`), and `26.1.2` (`943`), `0` JAR errors (`907c5a1`)"],
           ["Vanilla recipes & fonts", "`2,805/2,805` vanilla `1.21.1` + `26.1.2` recipes compiled (`0` dropped); active `ascii.png`, `nonlatin_european.png`, and `default.json` fonts from `ResourceManager` / JAR"],
