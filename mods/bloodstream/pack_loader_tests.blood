@@ -3175,3 +3175,74 @@ test "optional real shaderpacks compile all geometry stages and export stage_pro
     }
     assert checked == found
 }
+
+test "apply_host_zip_config defers to legacy_on_world_post and zip path ignores orphan host inverses" {
+    let raw: Vec<u8> = pl_build_rich_uniforms_pack_zip("", true)
+    let pack_path: str = "shaderpacks/deferred-zip-f2fd.zip"
+    let s = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move s)
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    let g: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+    g.width = 640i32
+    g.height = 360i32
+
+    let nan32: f32 = std.f32.NAN
+    let bad_fwd: math.M4 = math.m4_identity()
+    bad_fwd.m[0u64] = nan32
+    let stale_mv: math.M4 = math.m4_translate(math.v3(9.0f32, -4.0f32, 2.0f32))
+    let stale_proj: math.M4 = math.m4_translate(math.v3(-3.0f32, 8.0f32, -1.0f32))
+
+    let frame: [u8; 4096] = [0u8; 4096]
+    wire.put_i32_le(mut frame, wire.HF_FB_WIDTH, 640i32)
+    wire.put_i32_le(mut frame, wire.HF_FB_HEIGHT, 360i32)
+    math.m4_write_le(bad_fwd, mut frame, wire.UBO_OFFSET + wire.UBO_GBUFFER_MV)
+    math.m4_write_le(stale_mv, mut frame, wire.HF_GBUFFER_MV_INV)
+    math.m4_write_le(bad_fwd, mut frame, wire.UBO_OFFSET + wire.UBO_GBUFFER_PROJ)
+    math.m4_write_le(stale_proj, mut frame, wire.HF_GBUFFER_PROJ_INV)
+
+    provide { gl_api.MockGlDispatch(s), std.sys.MemFs(), marrow.SimHostV2(sim) } {
+        std.sys.Fs.make_dir_all("shaderpacks")?
+        std.sys.Fs.write_atomic(pack_path, raw.view_of())?
+
+        let v2: BloodstreamV2State = BloodstreamV2State.new()
+        init_v2(mut v2)
+        assert apply_host_zip_config(mut v2.bs, pack_path)
+        assert v2.bs.pending_zip_pack_id == pack_path
+        assert v2.bs.active_zip_pack.is_none()
+
+        // SDK v2 world_post_v2 (forwarded by on_world_post) does not activate pending_zip_pack_id.
+        assert world_post_v2(mut v2) == 1u64
+        assert v2.bs.pending_zip_pack_id == pack_path
+        assert !v2.bs.pass_rt.ready
+
+        // legacy_on_world_post activates the deferred ZIP and runs without MSFU override.
+        let _ = legacy_on_world_post(mut v2.bs, mut g, frame, 0u32, 800u32, 801u32)
+        assert v2.bs.pass_rt.ready && v2.bs.pending_zip_pack_id.is_empty()
+        assert active_source_kind(v2.bs) == .ExternalZipPack
+        assert v2.bs.pass_rt.pool.iris_ubo != 0u32
+
+        let ubo_bytes: Vec<u8> = gl_api.mock_gl_read_buffer(s, v2.bs.pass_rt.pool.iris_ubo, 0u64, 256u64)
+        assert ubo_bytes.len() == 256u64
+        bs_t_assert_m4_identity(math.m4_read_le(ubo_bytes.view_of(), gpu.IRIS_UBO_OFF_GBUFFER_MODEL_VIEW))
+        bs_t_assert_m4_identity(math.m4_read_le(ubo_bytes.view_of(), gpu.IRIS_UBO_OFF_GBUFFER_MODEL_VIEW_INV))
+        bs_t_assert_m4_identity(math.m4_read_le(ubo_bytes.view_of(), gpu.IRIS_UBO_OFF_GBUFFER_PROJECTION))
+        bs_t_assert_m4_identity(math.m4_read_le(ubo_bytes.view_of(), gpu.IRIS_UBO_OFF_GBUFFER_PROJECTION_INV))
+
+        // NaN host forwards paired with stale host inverses also upload identity pairs.
+        math.m4_write_le(bad_fwd, mut frame, wire.HF_GBUFFER_MV)
+        math.m4_write_le(bad_fwd, mut frame, wire.HF_GBUFFER_PROJ)
+        let _ = legacy_on_world_post(mut v2.bs, mut g, frame, 0u32, 800u32, 801u32)
+        let ubo_nan: Vec<u8> = gl_api.mock_gl_read_buffer(s, v2.bs.pass_rt.pool.iris_ubo, 0u64, 256u64)
+        assert ubo_nan.len() == 256u64
+        bs_t_assert_m4_identity(math.m4_read_le(ubo_nan.view_of(), gpu.IRIS_UBO_OFF_GBUFFER_MODEL_VIEW))
+        bs_t_assert_m4_identity(math.m4_read_le(ubo_nan.view_of(), gpu.IRIS_UBO_OFF_GBUFFER_MODEL_VIEW_INV))
+        bs_t_assert_m4_identity(math.m4_read_le(ubo_nan.view_of(), gpu.IRIS_UBO_OFF_GBUFFER_PROJECTION))
+        bs_t_assert_m4_identity(math.m4_read_le(ubo_nan.view_of(), gpu.IRIS_UBO_OFF_GBUFFER_PROJECTION_INV))
+
+        destroy(mut v2.bs)
+        shutdown_v2(mut v2)
+    }
+    assert gl_api.mock_gl_is_clean(s)
+}
