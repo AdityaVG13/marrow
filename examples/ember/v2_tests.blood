@@ -1081,3 +1081,689 @@ test "ember_v2_panel_offset_middot_and_live_cfg_overrides" {
         assert live_state_snapshot().slash_rgba == DEFAULT_SLASH_RGBA
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn v2t_budget_on_world_render_idle() -> u32 needs { marrow.Core, marrow.GpuV2 } {
+    on_world_render_instanced()
+}
+
+priv fn v2t_bones_all_finite(s: marrow.SimState) -> bool {
+    let i: u64 = 0u64
+    while i < s.bone_uploads.len() {
+        let m = s.bone_uploads[i].mats_3x4
+        let j: u64 = 0u64
+        while j < m.len() {
+            if !std.f32.is_finite(m[j]) {
+                return false
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn v2t_particles_all_finite(s: marrow.SimState) -> (bool, u64) {
+    let total: u64 = 0u64
+    let bi: u64 = 0u64
+    while bi < s.particle_draws.len() {
+        let raw: [u8] = s.particle_draws[bi].instances_32b.view_of()
+        if raw.len() == 0u64 || (raw.len() % particle.PARTICLE_INSTANCE_BYTES) != 0u64 {
+            return (false, 0u64)
+        }
+        let n: u64 = raw.len() / particle.PARTICLE_INSTANCE_BYTES
+        let pi: u64 = 0u64
+        while pi < n {
+            match particle.read_instance_le(raw, pi * particle.PARTICLE_INSTANCE_BYTES) {
+                .Some(inst) => {
+                    if !std.f32.is_finite(inst.rel_x)
+                        || !std.f32.is_finite(inst.rel_y)
+                        || !std.f32.is_finite(inst.rel_z)
+                        || !std.f32.is_finite(inst.size)
+                        || inst.size < 0.0f32
+                        || !std.f32.is_finite(inst.rot)
+                    {
+                        return (false, 0u64)
+                    }
+                }
+                .None => return (false, 0u64),
+            }
+            pi += 1u64
+        }
+        total += n
+        bi += 1u64
+    }
+    (true, total)
+}
+
+priv fn v2t_nodes_unique_non_empty(s: marrow.SimState) -> bool {
+    let i: u64 = 0u64
+    while i < s.tree.len() {
+        if s.tree[i].id.len() == 0u64 {
+            return false
+        }
+        let j: u64 = i + 1u64
+        while j < s.tree.len() {
+            if s.tree[i].id == s.tree[j].id {
+                return false
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn v2t_glyph_text(s: marrow.SimState, id: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < s.glyphs.len() {
+        if s.glyphs[i].id == id {
+            return .Some(s.glyphs[i].content.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+test "ember_v2_demo_scenes_lifecycle_nan_guards_and_idle_budget" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer {
+        provide { marrow.SimHostV2(sim) } { on_shutdown() }
+        marrow.sim_close(move sim)
+    }
+
+    let cam: marrow.CameraPose = marrow.CameraPose {
+        x: 0.0f64, y: 65.0f64, z: 0.0f64,
+        yaw: 0.0f32, pitch: 0.0f32, partial_tick: 0.0f32,
+        dim: 0i32, pad: 0u64,
+    }
+    marrow.sim_set_camera_pose(sim, cam)
+
+    // Unanchored empty ember.scene: 0 draws, 0 allocs, does not allocate live box.
+    provide { marrow.SimHostV2(sim) } {
+        assert v2t_budget_on_world_render_idle() == 0u32
+        assert marrow.Core.state_handle_get() == 0u64
+    }
+
+    // Anchored warmup uploads only forge and pedestal (2 meshes); subsequent idle ticks/renders are 0 allocs.
+    provide { marrow.SimHostV2(sim) } {
+        on_init()
+        assert on_world_render_instanced() == 0u32
+        assert !v2t_budget_on_client_tick()
+        assert v2t_budget_on_world_render_idle() == 0u32
+    }
+    let idle_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        s.mesh_uploads.len() == 2u64
+            && s.mesh_draws.len() == 0u64
+            && s.bone_uploads.len() == 0u64
+            && s.particle_draws.len() == 0u64
+    })
+    assert idle_ok
+
+    // Relic scene: uploads skinned mesh, 4 bones (48 floats), finite instance; stays alive on hud.hidden = 1.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let _ = s.config.insert(EMBER_SCENE_CFG_KEY.clone(), "relic")
+        let _ = s.config.insert(HUD_HIDDEN_CFG_KEY.clone(), "1")
+    })
+    provide { marrow.SimHostV2(sim) } {
+        let ti: u32 = 0u32
+        while ti < 10u32 {
+            let _: bool = on_client_tick()
+            ti += 1u32
+        }
+        assert on_world_render_instanced() == 1u32
+    }
+    let (relic_ok, relic_mid, relic_m00): (bool, u32, f32) = std.sync.Shared.with_mutex<marrow.SimState, (bool, u32, f32)>(sim, |mut s: marrow.SimState| -> (bool, u32, f32) {
+        if s.mesh_uploads.len() != 3u64 || s.mesh_draws.len() != 1u64 || s.bone_uploads.len() != 1u64 {
+            return (false, 0u32, 0.0f32)
+        }
+        let mid: u32 = s.mesh_draws[0u64].mesh_id
+        let inst: marrow.MeshInstance = s.mesh_draws[0u64].instances[0u64]
+        let skinned: bool = (inst.meta[2u64] & 1u16) != 0u16
+        let pos_ok: bool = std.f32.is_finite(inst.rel_pos_sx[0u64])
+            && std.f32.is_finite(inst.rel_pos_sx[1u64])
+            && std.f32.is_finite(inst.rel_pos_sx[2u64])
+        let bones_ok: bool = s.bone_uploads[0u64].mats_3x4.len() == RELIC_BONES * 12u64 && v2t_bones_all_finite(s)
+        let m00: f32 = if bones_ok { s.bone_uploads[0u64].mats_3x4[12u64] } else { 0.0f32 }
+        (skinned && pos_ok && bones_ok, mid, m00)
+    })
+    assert relic_ok && relic_mid != 0u32
+
+    // Switching to relic_fast keeps the same mesh handle and changes ring bone transform.
+    marrow.sim_advance_frame(sim)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let _ = s.config.insert(EMBER_SCENE_CFG_KEY.clone(), "relic_fast")
+        let _ = s.config.remove(HUD_HIDDEN_CFG_KEY)
+    })
+    provide { marrow.SimHostV2(sim) } {
+        assert on_world_render_instanced() == 1u32
+    }
+    let fast_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        s.mesh_draws.len() == 1u64
+            && s.mesh_draws[0u64].mesh_id == relic_mid
+            && s.bone_uploads.len() == 1u64
+            && v2t_bones_all_finite(s)
+            && std.f32.abs(s.bone_uploads[0u64].mats_3x4[12u64] - relic_m00) > 0.25f32
+    })
+    assert fast_ok
+
+    // Switching to wisp releases relic mesh handle and uploads wisp mesh (3 bones = 36 floats).
+    marrow.sim_advance_frame(sim)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let _ = s.config.insert(EMBER_SCENE_CFG_KEY.clone(), "wisp")
+    })
+    provide { marrow.SimHostV2(sim) } {
+        let _: bool = on_client_tick()
+        let _: bool = on_client_tick()
+        assert on_world_render_instanced() == 1u32
+        assert !marrow.GpuV2.mesh_unregister(relic_mid)
+    }
+    let (wisp_ok, wisp_mid, wisp_m00): (bool, u32, f32) = std.sync.Shared.with_mutex<marrow.SimState, (bool, u32, f32)>(sim, |mut s: marrow.SimState| -> (bool, u32, f32) {
+        if s.mesh_draws.len() != 1u64 || s.bone_uploads.len() != 1u64 {
+            return (false, 0u32, 0.0f32)
+        }
+        let bones_ok: bool = s.bone_uploads[0u64].mats_3x4.len() == WISP_BONE_COUNT * 12u64 && v2t_bones_all_finite(s)
+        let m00: f32 = if bones_ok { s.bone_uploads[0u64].mats_3x4[12u64] } else { 0.0f32 }
+        (bones_ok && s.mesh_draws[0u64].mesh_id != relic_mid, s.mesh_draws[0u64].mesh_id, m00)
+    })
+    assert wisp_ok && wisp_mid != 0u32
+
+    // wisp_fast with explicit ember.speed multiplier changes halo bone rotation cleanly.
+    marrow.sim_advance_frame(sim)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let _ = s.config.insert(EMBER_SCENE_CFG_KEY.clone(), "wisp_fast")
+        let _ = s.config.insert(EMBER_SPEED_CFG_KEY.clone(), "2.0")
+    })
+    provide { marrow.SimHostV2(sim) } {
+        let _: bool = on_client_tick()
+        let _: bool = on_client_tick()
+        let _: bool = on_client_tick()
+        assert on_world_render_instanced() == 1u32
+    }
+    let wisp_fast_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        s.bone_uploads.len() == 1u64
+            && v2t_bones_all_finite(s)
+            && std.f32.abs(s.bone_uploads[0u64].mats_3x4[12u64] - wisp_m00) > 0.01f32
+    })
+    assert wisp_fast_ok
+
+    // Dimension change releases the active scene mesh handle and re-uploads cleanly on the new dim.
+    let nether_cam: marrow.CameraPose = cam
+    nether_cam.dim = -1i32
+    marrow.sim_set_camera_pose(sim, nether_cam)
+    marrow.sim_advance_frame(sim)
+    provide { marrow.SimHostV2(sim) } {
+        assert on_world_render_instanced() == 1u32
+        assert !marrow.GpuV2.mesh_unregister(wisp_mid)
+    }
+    let wisp_mid2: u32 = std.sync.Shared.with_mutex<marrow.SimState, u32>(sim, |mut s: marrow.SimState| -> u32 {
+        if s.mesh_draws.len() == 1u64 { s.mesh_draws[0u64].mesh_id } else { 0u32 }
+    })
+    assert wisp_mid2 != 0u32
+
+    // sparks vs sparks_dense: releases wisp mesh, emits finite particles, dense > normal.
+    marrow.sim_set_camera_pose(sim, cam)
+    marrow.sim_advance_frame(sim)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let _ = s.config.insert(EMBER_SCENE_CFG_KEY.clone(), "sparks")
+        let _ = s.config.remove(EMBER_SPEED_CFG_KEY)
+    })
+    let sparks_n: u32 = provide { marrow.SimHostV2(sim) } {
+        let n: u32 = on_world_render_instanced()
+        assert !marrow.GpuV2.mesh_unregister(wisp_mid2)
+        n
+    }
+    let (sp_fin, sp_cnt): (bool, u64) = std.sync.Shared.with_mutex<marrow.SimState, (bool, u64)>(sim, |mut s: marrow.SimState| -> (bool, u64) {
+        v2t_particles_all_finite(s)
+    })
+    assert sp_fin && sp_cnt > 0u64 && sparks_n.to_u64() == sp_cnt
+
+    marrow.sim_advance_frame(sim)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let _ = s.config.insert(EMBER_SCENE_CFG_KEY.clone(), "sparks_dense")
+    })
+    provide { marrow.SimHostV2(sim) } { let _: u32 = on_world_render_instanced() }
+    let (spd_fin, spd_cnt): (bool, u64) = std.sync.Shared.with_mutex<marrow.SimState, (bool, u64)>(sim, |mut s: marrow.SimState| -> (bool, u64) {
+        v2t_particles_all_finite(s)
+    })
+    assert spd_fin && spd_cnt > sp_cnt
+
+    // burn vs burn_intense: 16 vs 40 finite additive particles.
+    marrow.sim_advance_frame(sim)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let _ = s.config.insert(EMBER_SCENE_CFG_KEY.clone(), "burn")
+    })
+    provide { marrow.SimHostV2(sim) } { let _: u32 = on_world_render_instanced() }
+    let (b0_fin, b0_cnt): (bool, u64) = std.sync.Shared.with_mutex<marrow.SimState, (bool, u64)>(sim, |mut s: marrow.SimState| -> (bool, u64) {
+        v2t_particles_all_finite(s)
+    })
+    assert b0_fin && b0_cnt == 16u64
+
+    marrow.sim_advance_frame(sim)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let _ = s.config.insert(EMBER_SCENE_CFG_KEY.clone(), "burn_intense")
+    })
+    provide { marrow.SimHostV2(sim) } { let _: u32 = on_world_render_instanced() }
+    let (b2_fin, b2_cnt): (bool, u64) = std.sync.Shared.with_mutex<marrow.SimState, (bool, u64)>(sim, |mut s: marrow.SimState| -> (bool, u64) {
+        v2t_particles_all_finite(s)
+    })
+    assert b2_fin && b2_cnt == 40u64
+
+    // slash scene emits real slash burst tinted with ember.slash_color.
+    marrow.sim_advance_frame(sim)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let _ = s.config.insert(EMBER_SCENE_CFG_KEY.clone(), "slash")
+        let _ = s.config.insert(EMBER_COLOR_CFG_KEY.clone(), "0x38BDF8FF")
+    })
+    let slash_n: u32 = provide { marrow.SimHostV2(sim) } { on_world_render_instanced() }
+    assert slash_n == DEFAULT_PARTICLE_COUNT.to_u32()
+    let slash_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        let (fin, cnt): (bool, u64) = v2t_particles_all_finite(s)
+        if !fin || cnt == 0u64 { return false }
+        match particle.read_instance_le(s.particle_draws[0u64].instances_32b.view_of(), 0u64) {
+            .Some(inst) => inst.rgba_le == particle.pack_rgba_le(0x38BDF8FFu32),
+            .None => false,
+        }
+    })
+    assert slash_ok
+
+    // NaN/Inf/extreme speed, rate, and camera values stay finite and safe.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let _ = s.config.insert(EMBER_SPEED_CFG_KEY.clone(), "NaN")
+        let _ = s.config.insert(EMBER_RATE_CFG_KEY.clone(), "Inf")
+    })
+    provide { marrow.SimHostV2(sim) } {
+        assert v2_read_speed_cfg() == 1.0f32
+        assert v2_read_rate_cfg() == 1.0f32
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let _ = s.config.insert(EMBER_SPEED_CFG_KEY.clone(), "1e308")
+        let _ = s.config.insert(EMBER_RATE_CFG_KEY.clone(), "-99")
+    })
+    provide { marrow.SimHostV2(sim) } {
+        assert v2_read_speed_cfg() == 16.0f32
+        assert v2_read_rate_cfg() == 0.1f32
+    }
+
+    let bad_cam: marrow.CameraPose = marrow.CameraPose {
+        x: std.f64.NAN, y: 65.0f64, z: 0.0f64,
+        yaw: std.f32.INFINITY, pitch: 0.0f32, partial_tick: std.f32.NAN,
+        dim: 0i32, pad: 0u64,
+    }
+    marrow.sim_set_camera_pose(sim, bad_cam)
+    marrow.sim_advance_frame(sim)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let _ = s.config.insert(EMBER_SCENE_CFG_KEY.clone(), "relic")
+    })
+    provide { marrow.SimHostV2(sim) } {
+        assert on_world_render_instanced() == 0u32
+    }
+
+    // Re-enable relic with valid cam, then verify on_shutdown releases the uploaded GPU handle.
+    let yaw_nan_cam: marrow.CameraPose = cam
+    yaw_nan_cam.yaw = std.f32.NAN
+    yaw_nan_cam.partial_tick = std.f32.INFINITY
+    marrow.sim_set_camera_pose(sim, yaw_nan_cam)
+    marrow.sim_advance_frame(sim)
+    provide { marrow.SimHostV2(sim) } {
+        assert on_world_render_instanced() >= 1u32
+    }
+    let final_relic_mid: u32 = std.sync.Shared.with_mutex<marrow.SimState, u32>(sim, |mut s: marrow.SimState| -> u32 {
+        if s.mesh_draws.len() >= 1u64 && v2t_bones_all_finite(s) { s.mesh_draws[0u64].mesh_id } else { 0u32 }
+    })
+    assert final_relic_mid != 0u32
+    provide { marrow.SimHostV2(sim) } {
+        on_shutdown()
+        assert !marrow.GpuV2.mesh_unregister(final_relic_mid)
+    }
+}
+
+test "ember_v2_pedestal_relic_showcase_and_smelting_forge_sparks" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer {
+        provide { marrow.SimHostV2(sim) } { on_shutdown() }
+        marrow.sim_close(move sim)
+    }
+    let cam: marrow.CameraPose = marrow.CameraPose {
+        x: 0.0f64, y: 65.0f64, z: 0.0f64,
+        yaw: 0.0f32, pitch: 0.0f32, partial_tick: 0.2f32,
+        dim: 0i32, pad: 0u64,
+    }
+    marrow.sim_set_camera_pose(sim, cam)
+    let ev: marrow.EventContext = marrow.event_context_empty()
+    ev.hook_id = 20u16
+    ev.dim = 0i32
+    ev.x = 0i32
+    ev.y = 64i32
+    ev.z = 3i32
+    ev.block_hash = pedestal_id()
+    marrow.sim_set_event_context(sim, ev)
+    provide { marrow.SimHostV2(sim) } {
+        on_init()
+        assert on_block_place()
+        assert on_world_render_instanced() == 2u32
+    }
+    let ped_relic_mid: u32 = std.sync.Shared.with_mutex<marrow.SimState, u32>(sim, |mut s: marrow.SimState| -> u32 {
+        if s.mesh_draws.len() == 2u64 && s.bone_uploads.len() == 1u64 {
+            s.mesh_draws[1u64].mesh_id
+        } else {
+            0u32
+        }
+    })
+    assert ped_relic_mid != 0u32
+
+    // Interacting toggles the floating relic off and releases its mesh handle.
+    let ev_use: marrow.EventContext = ev
+    ev_use.hook_id = 22u16
+    marrow.sim_set_event_context(sim, ev_use)
+    marrow.sim_advance_frame(sim)
+    provide { marrow.SimHostV2(sim) } {
+        assert on_block_interact()
+        assert on_world_render_instanced() == 1u32
+        assert !marrow.GpuV2.mesh_unregister(ped_relic_mid)
+    }
+
+    // Breaking pedestal clears it (0 draws).
+    let ev_brk: marrow.EventContext = ev
+    ev_brk.hook_id = 21u16
+    marrow.sim_set_event_context(sim, ev_brk)
+    marrow.sim_advance_frame(sim)
+    provide { marrow.SimHostV2(sim) } {
+        assert on_block_break()
+        assert on_world_render_instanced() == 0u32
+    }
+
+    // Actively smelting EmberForge emits finite spark particles even with empty ember.scene.
+    let ev_f: marrow.EventContext = ev
+    ev_f.hook_id = 20u16
+    ev_f.x = 2i32
+    ev_f.block_hash = forge_id()
+    marrow.sim_set_event_context(sim, ev_f)
+    marrow.sim_advance_frame(sim)
+    provide { marrow.SimHostV2(sim) } {
+        assert on_block_place()
+        assert marrow.WorldWrite.port_insert(0i32, 2i32, 64i32, 3i32, mesh.FACE_NONE, marrow.PORT_DOMAIN_ENERGY, ember_energy_port_hash(), 0u32, FORGE_SMELT_ENERGY, false) == FORGE_SMELT_ENERGY
+        assert marrow.WorldWrite.port_insert(0i32, 2i32, 64i32, 3i32, mesh.FACE_UP, marrow.PORT_DOMAIN_ITEM, emberite_ore_id(), 0u32, 1i64, false) == 1i64
+        let _: u64 = on_server_tick()
+        let drawn: u32 = on_world_render_instanced()
+        assert drawn > 1u32
+    }
+    let (fin, cnt): (bool, u64) = std.sync.Shared.with_mutex<marrow.SimState, (bool, u64)>(sim, |mut s: marrow.SimState| -> (bool, u64) {
+        v2t_particles_all_finite(s)
+    })
+    assert fin && cnt > 0u64
+}
+
+test "ember_v2_inspector_modes_layout_uniqueness_and_hud_hidden" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer {
+        provide { marrow.SimHostV2(sim) } { on_shutdown() }
+        marrow.sim_close(move sim)
+    }
+
+    // Idle default: 0 surfaces, 0 glyphs, 0 nodes, 0 allocs.
+    provide { marrow.SimHostV2(sim) } {
+        v2t_budget_hud_2d_suppressed()
+    }
+    let empty0: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        s.surfaces.len() == 0u64 && s.glyphs.len() == 0u64 && s.tree.len() == 0u64
+    })
+    assert empty0
+
+    // Hidden on hud.hidden = 1 with 0 allocs across every inspector mode.
+    let modes: [str; 4] = ["config", "sync", "save_v1", "save_v2"]
+    let mi: u64 = 0u64
+    while mi < 4u64 {
+        let mode_s: str = modes[mi]
+        marrow.sim_advance_frame(sim)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            let _ = s.config.insert(HUD_HIDDEN_CFG_KEY.clone(), "1")
+            let _ = s.config.insert(EMBER_INSPECTOR_CFG_KEY.clone(), mode_s.clone())
+        })
+        provide { marrow.SimHostV2(sim) } {
+            v2t_budget_hud_2d_suppressed()
+        }
+        let hid: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+            s.surfaces.len() == 0u64 && s.glyphs.len() == 0u64 && s.tree.len() == 0u64
+        })
+        assert hid
+        mi += 1u64
+    }
+
+    // Config mode alongside open ember.panel: positioned at (8, 100), zero overlap, unique IDs, live overrides.
+    marrow.sim_advance_frame(sim)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let _ = s.config.insert(HUD_HIDDEN_CFG_KEY.clone(), "0")
+        let _ = s.config.insert(EMBER_HUD_OPEN_CFG_KEY.clone(), "1")
+        let _ = s.config.insert(EMBER_INSPECTOR_CFG_KEY.clone(), "config")
+        let _ = s.config.insert(EMBER_CFG_KEY.clone(), "client.hud_theme = Slate\nserver.kiln_speed = 7\n")
+        let _ = s.config.insert(EMBER_KEYS_KEY.clone(), "ember.ping_kiln = G\n")
+    })
+    provide { marrow.SimHostV2(sim) } {
+        on_init()
+        on_hud_2d()
+    }
+    let cfg_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        if !v2t_nodes_unique_non_empty(s) { return false }
+        let si: u64 = 0u64
+        while si < s.surfaces.len() {
+            let (_l, r, st) = s.surfaces[si]
+            if st.radius_px != 0u8 || !v2t_whole(r.x) || !v2t_whole(r.y) || !v2t_whole(r.w) || !v2t_whole(r.h) {
+                return false
+            }
+            si += 1u64
+        }
+        let saw_plate: bool = false
+        let panel_bottom: f32 = 0.0f32
+        let ti: u64 = 0u64
+        while ti < s.tree.len() {
+            if s.tree[ti].id == "ember.panel" {
+                panel_bottom = s.tree[ti].bounds.y + s.tree[ti].bounds.h
+            }
+            if s.tree[ti].id == "ember.inspector.plate"
+                && s.tree[ti].bounds.x == 8.0f32
+                && s.tree[ti].bounds.y == 100.0f32
+            {
+                saw_plate = true
+            }
+            ti += 1u64
+        }
+        let l0: str = v2t_glyph_text(s, "ember.inspector.line0") ?? ""
+        let l1: str = v2t_glyph_text(s, "ember.inspector.line1") ?? ""
+        let l2: str = v2t_glyph_text(s, "ember.inspector.line2") ?? ""
+        let ttl: str = v2t_glyph_text(s, "ember.inspector.title") ?? ""
+        saw_plate
+            && panel_bottom < 100.0f32
+            && ttl == "Ember \u{00B7} Config"
+            && l0.contains("Slate")
+            && l1.contains("7x")
+            && l2.contains("1 conflict")
+    })
+    assert cfg_ok
+
+    // Sync mode: displays 200 OK for valid click and 403 for stale replay.
+    marrow.sim_advance_frame(sim)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let _ = s.config.insert(EMBER_INSPECTOR_CFG_KEY.clone(), "sync")
+    })
+    provide { marrow.SimHostV2(sim) } { on_hud_2d() }
+    let sync_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        let l0: str = v2t_glyph_text(s, "ember.inspector.line0") ?? ""
+        let l1: str = v2t_glyph_text(s, "ember.inspector.line1") ?? ""
+        let l2: str = v2t_glyph_text(s, "ember.inspector.line2") ?? ""
+        v2t_nodes_unique_non_empty(s)
+            && l0.contains("200 OK")
+            && l1.contains("403")
+            && l2.contains("Viewers 1")
+    })
+    assert sync_ok
+
+    // Save v1 mode: displays Schema v1, 12 B raw, 1 step migration plan.
+    marrow.sim_advance_frame(sim)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let _ = s.config.insert(EMBER_INSPECTOR_CFG_KEY.clone(), "save_v1")
+    })
+    provide { marrow.SimHostV2(sim) } { on_hud_2d() }
+    let sv1_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        let l0: str = v2t_glyph_text(s, "ember.inspector.line0") ?? ""
+        let l2: str = v2t_glyph_text(s, "ember.inspector.line2") ?? ""
+        v2t_nodes_unique_non_empty(s)
+            && l0.contains("Schema v1")
+            && l0.contains("12 B raw")
+            && l2.contains("v1 -> v2")
+    })
+    assert sv1_ok
+
+    // Save v2 mode: displays migrated Schema v1 -> v2, 16 B raw, Peak == Heat, BLAKE3 OK.
+    marrow.sim_advance_frame(sim)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let _ = s.config.insert(EMBER_INSPECTOR_CFG_KEY.clone(), "save_v2")
+    })
+    provide { marrow.SimHostV2(sim) } { on_hud_2d() }
+    let sv2_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        let l0: str = v2t_glyph_text(s, "ember.inspector.line0") ?? ""
+        let l1: str = v2t_glyph_text(s, "ember.inspector.line1") ?? ""
+        let l2: str = v2t_glyph_text(s, "ember.inspector.line2") ?? ""
+        v2t_nodes_unique_non_empty(s)
+            && l0.contains("Schema v1 -> v2")
+            && l0.contains("16 B raw")
+            && l1.contains("Peak 650")
+            && l2.contains("BLAKE3 OK")
+    })
+    assert sv2_ok
+
+    // Corrupt saved blob at WORLD_SCHEMA_HASH shows BLAKE3 ERR cleanly.
+    let bad_blob: [u8; 8] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+    marrow.sim_advance_frame(sim)
+    provide { marrow.SimHostV2(sim) } {
+        assert marrow.Save.save_blob(WORLD_SCHEMA_HASH, bad_blob)
+        on_hud_2d()
+    }
+    let err_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        (v2t_glyph_text(s, "ember.inspector.line2") ?? "").contains("BLAKE3 ERR")
+    })
+    assert err_ok
+}
+
+test "ember_v2_forge_energy_paid_conservation_and_fluid_refill_demand" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer {
+        provide { marrow.SimHostV2(sim) } { on_shutdown() }
+        marrow.sim_close(move sim)
+    }
+
+    let ev_p: marrow.EventContext = marrow.event_context_empty()
+    ev_p.hook_id = 20u16
+    ev_p.dim = 0i32
+    ev_p.x = 6i32
+    ev_p.y = 64i32
+    ev_p.z = 6i32
+    ev_p.player_id = 1u32
+    ev_p.block_hash = forge_id()
+    marrow.sim_set_event_context(sim, ev_p)
+
+    // Mid-smelt shrink 80 -> 40 at tick 40: must charge remaining 800 E before completing (exact 1,600 E).
+    provide { marrow.SimHostV2(sim) } {
+        on_init()
+        assert on_block_place()
+        assert marrow.WorldWrite.port_insert(0i32, 6i32, 64i32, 6i32, mesh.FACE_NONE, marrow.PORT_DOMAIN_ENERGY, ember_energy_port_hash(), 0u32, 800i64, false) == 800i64
+        assert marrow.WorldWrite.port_insert(0i32, 6i32, 64i32, 6i32, mesh.FACE_UP, marrow.PORT_DOMAIN_ITEM, emberite_ore_id(), 0u32, 1i64, false) == 1i64
+        let t: u32 = 0u32
+        while t < 40u32 {
+            let _: u64 = on_server_tick()
+            t += 1u32
+        }
+        let s40: EmberLiveSnapshot = live_state_snapshot()
+        assert s40.forge_progress == 40u32
+        assert s40.forge_energy == 0i64 && s40.smelted_total == 0u64
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let _ = s.config.insert(EMBER_FORGE_SMELT_TICKS_CFG_KEY.clone(), "40")
+    })
+    provide { marrow.SimHostV2(sim) } {
+        let _: u64 = on_server_tick()
+        assert live_state_snapshot().smelted_total == 0u64
+        assert marrow.WorldWrite.port_insert(0i32, 6i32, 64i32, 6i32, mesh.FACE_NONE, marrow.PORT_DOMAIN_ENERGY, ember_energy_port_hash(), 0u32, 799i64, false) == 799i64
+        let _: u64 = on_server_tick()
+        assert live_state_snapshot().smelted_total == 0u64
+        assert marrow.WorldWrite.port_insert(0i32, 6i32, 64i32, 6i32, mesh.FACE_NONE, marrow.PORT_DOMAIN_ENERGY, ember_energy_port_hash(), 0u32, 1i64, false) == 1i64
+        let _: u64 = on_server_tick()
+        let done: EmberLiveSnapshot = live_state_snapshot()
+        assert done.smelted_total == 1u64 && done.forge_energy == 0i64
+    }
+
+    // Mid-smelt shrink below progress (80 -> 20 at tick 40) and encode/decode preserves energy_paid.
+    let recipes: craft.RecipeIndex = build_recipe_index()
+    let f: EmberForge = EmberForge.new()
+    let _: i64 = EmberForge.insert_input(mut f, emberite_ore_key(), 1i64)
+    let _: i64 = EmberForge.insert_energy(mut f, 2000i64)
+    let k: u32 = 0u32
+    while k < 40u32 {
+        assert EmberForge.tick(mut f, recipes) == ForgeTick.Working
+        k += 1u32
+    }
+    assert f.energy_paid == 800i64
+    f.total_ticks = 20u32
+    f.progress = 20u32
+    let enc: Vec<u8> = EmberForge.encode(f)
+    let dec: EmberForge = match (try EmberForge.decode(enc.view_of())) {
+        .Ok { value } => value,
+        .Err { .. } => {
+            assert false
+            EmberForge.new()
+        }
+    }
+    assert dec.energy_paid == 800i64
+    assert EmberForge.tick(mut dec, recipes) == ForgeTick.Completed
+    assert EmberForge.energy_stored(dec) == 400i64 && dec.energy_paid == 0i64
+
+    // Mid-smelt stretch 80 -> 200 at tick 40 consumes exact 1,600 E total (no overcharge).
+    let f2: EmberForge = EmberForge.new()
+    let _: i64 = EmberForge.insert_input(mut f2, emberite_ore_key(), 1i64)
+    let _: i64 = EmberForge.insert_energy(mut f2, 2000i64)
+    let k2: u32 = 0u32
+    while k2 < 40u32 {
+        assert EmberForge.tick(mut f2, recipes) == ForgeTick.Working
+        k2 += 1u32
+    }
+    f2.total_ticks = 200u32
+    let rem_i: u32 = 0u32
+    while rem_i < 159u32 {
+        assert EmberForge.tick(mut f2, recipes) == ForgeTick.Working
+        rem_i += 1u32
+    }
+    assert EmberForge.tick(mut f2, recipes) == ForgeTick.Completed
+    assert EmberForge.energy_stored(f2) == 400i64 && f2.energy_paid == 0i64
+
+    // Fluid-only 5-tick smelt (320 E/t) refills enough from Molten Ember instead of stalling at 20 E.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let _ = s.config.insert(EMBER_FORGE_SMELT_TICKS_CFG_KEY.clone(), "5")
+    })
+    provide { marrow.SimHostV2(sim) } {
+        assert marrow.WorldWrite.port_insert(0i32, 6i32, 64i32, 6i32, mesh.FACE_NONE, marrow.PORT_DOMAIN_FLUID, ember_fluid_port_hash(), 0u32, 100i64, false) == 100i64
+        assert marrow.WorldWrite.port_insert(0i32, 6i32, 64i32, 6i32, mesh.FACE_UP, marrow.PORT_DOMAIN_ITEM, emberite_ore_id(), 0u32, 1i64, false) == 1i64
+        let fi: u32 = 0u32
+        while fi < 5u32 {
+            let _: u64 = on_server_tick()
+            fi += 1u32
+        }
+        let s5: EmberLiveSnapshot = live_state_snapshot()
+        assert s5.smelted_total == 2u64 && s5.forge_fluid_mb == 20i64 && s5.forge_energy == 0i64
+    }
+
+    // Fluid-only 3-tick smelt (533/533/534 E/t) also finishes cleanly in 3 ticks with exact 80 mB (1,600 E).
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let _ = s.config.insert(EMBER_FORGE_SMELT_TICKS_CFG_KEY.clone(), "3")
+    })
+    provide { marrow.SimHostV2(sim) } {
+        assert marrow.WorldWrite.port_insert(0i32, 6i32, 64i32, 6i32, mesh.FACE_NONE, marrow.PORT_DOMAIN_FLUID, ember_fluid_port_hash(), 0u32, 80i64, false) == 80i64
+        assert marrow.WorldWrite.port_insert(0i32, 6i32, 64i32, 6i32, mesh.FACE_UP, marrow.PORT_DOMAIN_ITEM, emberite_ore_id(), 0u32, 1i64, false) == 1i64
+        let fi: u32 = 0u32
+        while fi < 3u32 {
+            let _: u64 = on_server_tick()
+            fi += 1u32
+        }
+        let s3: EmberLiveSnapshot = live_state_snapshot()
+        assert s3.smelted_total == 3u64 && s3.forge_fluid_mb == 20i64 && s3.forge_energy == 0i64
+    }
+}

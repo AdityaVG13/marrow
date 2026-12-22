@@ -133,6 +133,8 @@ pub struct EmberForge {
     pub total_ticks: u32
     /// Three-slot resource inventory (`SLOT_INPUT`, `SLOT_OUTPUT`, `SLOT_ENERGY`).
     pub inv: resource.Inventory
+    /// Total energy (`E`) already consumed toward `active_recipe` (`0` when idle).
+    pub energy_paid: i64 = 0i64
 }
 
 /// Creates a new empty `EmberForge` configured for `forge_machine_type()` at `20 E/t`.
@@ -146,6 +148,7 @@ pub fn EmberForge.new() -> EmberForge {
         progress: 0u32
         total_ticks: 0u32
         inv: move inv
+        energy_paid: 0i64
     }
 }
 
@@ -188,6 +191,7 @@ priv fn clear_active(mut forge: EmberForge) {
     forge.active_recipe = NO_RECIPE
     forge.progress = 0u32
     forge.total_ticks = 0u32
+    forge.energy_paid = 0i64
 }
 
 priv fn can_consume_recipe(inv: resource.Inventory, recipes: craft.RecipeIndex, r: craft.RecipeDef) -> bool {
@@ -251,6 +255,40 @@ priv fn tick_energy_need(total_energy: i64, progress: u32, total_ticks: u32) -> 
     (q + extra).to_i64()
 }
 
+priv fn forge_step_energy_need(total_energy: i64, energy_paid: i64, progress: u32, total_ticks: u32) -> i64 {
+    if total_energy <= 0i64 {
+        return 0i64
+    }
+    let paid: i64 = if energy_paid > 0i64 { energy_paid } else { 0i64 }
+    if paid >= total_energy {
+        return 0i64
+    }
+    let rem_energy: i64 = total_energy - paid
+    if total_ticks == 0u32 || progress >= total_ticks {
+        return rem_energy
+    }
+    let rem_ticks: u32 = total_ticks - progress
+    tick_energy_need(rem_energy, 0u32, rem_ticks)
+}
+
+priv fn forge_next_tick_energy_need(mut forge: EmberForge, recipes: craft.RecipeIndex) -> i64 {
+    if forge.active_recipe >= 0i32 && forge.active_recipe.to_u64() < recipes.recipes.len() {
+        let r: craft.RecipeDef = recipes.recipes[forge.active_recipe.to_u64()]
+        if !can_consume_recipe(forge.inv, recipes, r) {
+            return 0i64
+        }
+        return forge_step_energy_need(r.energy_cost, forge.energy_paid, forge.progress, forge.total_ticks)
+    }
+    match find_matching_recipe(mut forge, recipes) {
+        .Some(r_idx) => {
+            let r: craft.RecipeDef = recipes.recipes[r_idx.to_u64()]
+            let dur: u32 = if r.duration_ticks == 0u32 { 1u32 } else { r.duration_ticks }
+            forge_step_energy_need(r.energy_cost, 0i64, 0u32, dur)
+        }
+        .None => 0i64,
+    }
+}
+
 priv fn complete_recipe(mut forge: EmberForge, recipes: craft.RecipeIndex, r: craft.RecipeDef) -> ForgeTick {
     if !can_consume_recipe(forge.inv, recipes, r) {
         clear_active(mut forge)
@@ -285,6 +323,7 @@ pub fn EmberForge.tick(mut forge: EmberForge, recipes: craft.RecipeIndex) -> For
                 forge.active_recipe = r_idx.to_i32()
                 forge.progress = 0u32
                 forge.total_ticks = if r.duration_ticks == 0u32 { 1u32 } else { r.duration_ticks }
+                forge.energy_paid = 0i64
             }
             .None => return ForgeTick.Idle
         }
@@ -296,15 +335,24 @@ pub fn EmberForge.tick(mut forge: EmberForge, recipes: craft.RecipeIndex) -> For
         return ForgeTick.Idle
     }
     if forge.progress >= forge.total_ticks {
+        let final_need: i64 = forge_step_energy_need(r.energy_cost, forge.energy_paid, forge.progress, forge.total_ticks)
+        if EmberForge.energy_stored(forge) < final_need {
+            return ForgeTick.NoEnergy
+        }
+        if final_need > 0i64 {
+            let _: resource.ResourceStack = resource.Inventory.extract_at(mut forge.inv, SLOT_ENERGY, final_need, false)
+            forge.energy_paid += final_need
+        }
         return complete_recipe(mut forge, recipes, r)
     }
 
-    let need: i64 = tick_energy_need(r.energy_cost, forge.progress, forge.total_ticks)
+    let need: i64 = forge_step_energy_need(r.energy_cost, forge.energy_paid, forge.progress, forge.total_ticks)
     if EmberForge.energy_stored(forge) < need {
         return ForgeTick.NoEnergy
     }
     if need > 0i64 {
         let _: resource.ResourceStack = resource.Inventory.extract_at(mut forge.inv, SLOT_ENERGY, need, false)
+        forge.energy_paid += need
     }
     forge.progress += 1u32
     if forge.progress >= forge.total_ticks {
@@ -317,7 +365,7 @@ pub fn EmberForge.tick(mut forge: EmberForge, recipes: craft.RecipeIndex) -> For
 pub fn EmberForge.encode(forge: EmberForge) -> Vec<u8> {
     let inv_bytes: Vec<u8> = resource.Inventory.serialize_bin(forge.inv)
     let inv_len: u64 = inv_bytes.len()
-    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(FORGE_HEADER_BYTES + inv_len)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(FORGE_HEADER_BYTES + inv_len + 8u64)
     buf.push_u32_le(FORGE_PAYLOAD_MAGIC)
     buf.push_u32_le(forge.machine_type)
     buf.push_u32_le(forge.active_recipe.to_u32())
@@ -326,6 +374,7 @@ pub fn EmberForge.encode(forge: EmberForge) -> Vec<u8> {
     buf.push_u64_le(forge.energy_rate.to_u64())
     buf.push_u32_le(inv_len.to_u32())
     buf.push_bytes(inv_bytes.view_of())
+    buf.push_u64_le(forge.energy_paid.to_u64())
     let payload: Vec<u8> = std.bytes.Bytes.into_vec(move buf)
     save.encode_blob(FORGE_SCHEMA_HASH, FORGE_SCHEMA_VERSION, payload.view_of(), true)
 }
@@ -352,7 +401,9 @@ pub fn EmberForge.decode(raw: [u8]) -> EmberForge fails { save.SaveError } {
     let total_ticks: u32 = wire.get_u32_le(data, 16u64)
     let energy_rate: i64 = wire.get_i64_le(data, 20u64)
     let inv_len: u64 = wire.get_u32_le(data, 28u64).to_u64()
-    if data.len() != FORGE_HEADER_BYTES + inv_len {
+    let rem_len: u64 = data.len() - FORGE_HEADER_BYTES
+    let has_paid_trailer: bool = inv_len <= std.u64.MAX - 8u64 && rem_len == inv_len + 8u64
+    if rem_len != inv_len && !has_paid_trailer {
         fail save.SaveError.BadHeader
     }
     if active_recipe < NO_RECIPE || progress > total_ticks || energy_rate < 0i64 {
@@ -362,6 +413,16 @@ pub fn EmberForge.decode(raw: [u8]) -> EmberForge fails { save.SaveError } {
         fail save.SaveError.BadHeader
     }
     if active_recipe >= 0i32 && total_ticks == 0u32 {
+        fail save.SaveError.BadHeader
+    }
+    let energy_paid: i64 = if has_paid_trailer {
+        wire.get_i64_le(data, FORGE_HEADER_BYTES + inv_len)
+    } else if active_recipe >= 0i32 && progress > 0u32 && energy_rate > 0i64 && progress.to_i64() <= std.i64.MAX / energy_rate {
+        progress.to_i64() * energy_rate
+    } else {
+        0i64
+    }
+    if energy_paid < 0i64 || (active_recipe == NO_RECIPE && energy_paid != 0i64) {
         fail save.SaveError.BadHeader
     }
     let inv_opt: Option<resource.Inventory> = resource.Inventory.deserialize_bin(
@@ -380,5 +441,6 @@ pub fn EmberForge.decode(raw: [u8]) -> EmberForge fails { save.SaveError } {
         progress: progress
         total_ticks: total_ticks
         inv: move inv
+        energy_paid: energy_paid
     }
 }
