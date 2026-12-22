@@ -1988,6 +1988,7 @@ priv fn ehk_ensure_world_hydrated(mut box_val: EhkLiveBox) -> bool needs { marro
         match ehk_load_world_blob_full_status_remap(mut box_val.live, mut extras, mut load_remap) {
             .Loaded => {
                 ehk_install_extras(mut box_val, move extras)
+                ehk_mark_alive_bundle_chunks_loaded(mut box_val.live.state.conduits)
                 box_val.has_world = true
                 box_val.world_checked = true
                 box_val.world_status = EhkWorldStatus.Loaded
@@ -10205,6 +10206,20 @@ pub fn on_block_interact() -> bool needs { marrow.Core, marrow.WorldRead, marrow
             }
             let hydrate_bhash: u64 = if from_live { live_ev.block_hash } else { ev.block_hash }
             let can_reach: bool = eio_can_reach_block(ev.player_dim, ev.px, ev.py, ev.pz, ev.dim, ev.x, ev.y, ev.z)
+            if ev.sneaking {
+                let h_air: u64 = content.id_hash_full("minecraft:air")
+                let has_held_item: bool = ev.held_item_hash != 0u64 && ev.held_item_hash != h_air
+                let is_wrench: bool = ev.held_item_hash == h_wrench
+                let is_coord_tool: bool = ev.held_item_hash == content.id_hash_full("enderio:coordinate_selector")
+                    || ev.held_item_hash == content.id_hash_full("enderio:location_printout")
+                let is_enderface: bool = hydrate_bhash == content.id_hash_full("enderio:enderface")
+                    || ehk_wp_dense_at(box_val.ext.enderfaces_pos, ev.dim, ev.x, ev.y, ev.z).is_some()
+                // Let vanilla handle sneak-placing blocks (conduits, hoppers, importers) against
+                // Ender IO machines without opening a GUI or cancelling the interaction event.
+                if !is_wrench && !(is_coord_tool && is_enderface) && (has_held_item || !is_enderface) {
+                    return false
+                }
+            }
             if ehk_ext_interact(mut box_val, ev, pid, h_wrench, interact_meta, interact_hand) is .Some(ext_ok) {
                 if ext_ok {
                     box_val.has_world = true
@@ -10403,6 +10418,23 @@ pub fn on_chunk_unload() -> bool needs { marrow.Core, marrow.WorldRead, marrow.S
     ehk_handle_chunk_event(EIO_CHUNK_OP_UNLOAD, false)
 }
 
+// Clears stale shutdown chunk-unload flags on alive bundles after world load so
+// saved conduits render and emit connecting arms immediately on rejoin.
+priv fn ehk_mark_alive_bundle_chunks_loaded(mut cw: ConduitWorld) {
+    let i: u64 = 0u64
+    while i < cw.bundles.len() {
+        let b: ConduitBundle = cw.bundles[i]
+        if bundle_is_alive(b) && !bundle_is_loaded(b) {
+            let (bx, _, bz): (i32, i32, i32) = graph.unpack_pos(b.pos)
+            ConduitWorld.on_chunk_loaded(mut cw, b.dim, graph.block_to_chunk(bx), graph.block_to_chunk(bz), true)
+        }
+        i += 1u64
+    }
+    if cw.dirty {
+        let _: bool = ConduitWorld.rebuild_if_dirty(mut cw)
+    }
+}
+
 /// Canonical 0-argument entrypoint for `HOOK_WORLD_LOAD`.
 /// Reloads the stored `WorldSaveEnvelope` (including `MCP1` components, `CreativePowerPool`, and
 /// `StoneworksFactory`), enables 8.2.12 conduit rates, lazily hydrates `MRC2`/`MTAG` recipes via
@@ -10487,7 +10519,12 @@ pub fn on_world_load() -> bool needs { marrow.Core, marrow.WorldRead, marrow.Wor
                 ehk_hydrate_clot_content(mut box_val)
                 let _: u32 = ehk_hydrate_clot_recipes(mut box_val)
                 ehk_register_extras_ports(mut box_val)
+                ehk_mark_alive_bundle_chunks_loaded(mut box_val.live.state.conduits)
                 ehk_portbus_sync_endpoints(mut box_val)
+                if box_val.live.state.conduits.dirty {
+                    let _: bool = ConduitWorld.rebuild_if_dirty(mut box_val.live.state.conduits)
+                }
+                EioRenderCache.invalidate_all(mut box_val.render_cache)
                 if box_val.pending_reclaim.len() > 0u64 && ehk_drain_pending_reclaim(mut box_val, true) {
                     box_val.live.dirty = true
                 }

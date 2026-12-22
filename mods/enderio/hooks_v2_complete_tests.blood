@@ -3812,3 +3812,129 @@ test "hv2_shared_wrapper_and_unsorted_custom_data_canonicalization" {
     has_shared_cd.push_byte(0u8)
     assert elh_encode_custom_data_nbt(fe_raw.view_of(), .Some(has_shared_cd.view_of())).is_none()
 }
+
+test "hv2_sneak_interact_pass_conduit_rejoin_and_stirling_reclaim" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+
+    marrow.sim_set_active_mod_slot(s, HV2_SLOT_EIO)
+    let _peid: ai.EntityId = marrow.sim_add_player(s, HV2_PID, 0i32, marrow.Vec3d { x: 13.5f64, y: 110.0f64, z: -86.5f64 })
+    marrow.sim_set_camera_pose(s, hv2_cam(0i32, 13.5f64, 111.5f64, -85.0f64, 0.0f32, 0.0f32))
+
+    provide { marrow.SimHostV2(s) } { on_init() }
+    assert hv2_place(s, 12i32, 110i32, -88i32, "enderio:stirling_generator")
+    assert hv2_place(s, 14i32, 110i32, -88i32, "enderio:alloy_smelter")
+
+    // Place an energy conduit between Stirling (x=12) and Alloy Smelter (x=14).
+    marrow.sim_set_event_context(
+        s,
+        hv2_ev(
+            HV2_HOOK_PLACE, 0i32, 13i32, 110i32, -88i32, FACE_UP, HV2_PID,
+            content.id_hash_full("enderio:conduit"), content.id_hash_full("enderio:energy_conduit"), 0u32, 0u32,
+        ),
+    )
+    assert provide { marrow.SimHostV2(s) } { on_block_place() }
+    marrow.sim_set_event_context(s, marrow.event_context_empty())
+
+    // 1. Sneak-interact against Alloy Smelter and Stirling Generator must return false,
+    //    leave no active screen open, and never cancel the event (even with unsynced item_hash=0).
+    let sneak_items: [str; 4] = [
+        "refinedstorage:importer",
+        "enderio:energy_conduit",
+        "minecraft:hopper",
+        "",
+    ]
+    let si: u64 = 0u64
+    while si < 4u64 {
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st_m: marrow.SimState| {
+            st_m.event_cancelled = false
+        })
+        assert !hv2_interact(s, 14i32, 110i32, -88i32, sneak_items[si], FACE_EAST, EHK_EV_FLAG_SNEAK)
+        assert !hv2_interact(s, 12i32, 110i32, -88i32, sneak_items[si], FACE_WEST, EHK_EV_FLAG_SNEAK)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st_m: marrow.SimState| {
+            assert !st_m.event_cancelled
+        })
+        assert provide { marrow.SimHostV2(s) } { ehk_read_active_session().is_none() }
+        si += 1u64
+    }
+    // Non-sneak still opens Alloy Smelter GUI.
+    assert hv2_interact(s, 14i32, 110i32, -88i32, "", FACE_EAST, 0u32)
+    assert provide { marrow.SimHostV2(s) } { ehk_read_active_session().is_some() }
+
+    // 2. Simulate shutdown chunk unload of chunk (0, -6) before on_world_save, then reset + on_world_load.
+    let cu: marrow.EventContext = marrow.event_context_empty()
+    cu.hook_id = HV2_HOOK_CHUNK_UNLOAD
+    cu.dim = 0i32
+    cu.cx = 0i32
+    cu.cz = -6i32
+    marrow.sim_set_event_context(s, cu)
+    assert provide { marrow.SimHostV2(s) } { on_chunk_unload() }
+    marrow.sim_set_event_context(s, marrow.event_context_empty())
+    assert provide { marrow.SimHostV2(s) } { on_world_save() }
+
+    provide { marrow.SimHostV2(s) } {
+        reset_eio_live_state()
+        assert on_world_load()
+    }
+    let h_after: u64 = hv2_read_box_handle(s)
+    match std.hot.try_box_claim<EhkLiveBox>(h_after) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            let .Some(b) = ConduitWorld.bundle_at(bv.live.state.conduits, 0i32, graph.pack_pos(13i32, 110i32, -88i32)) else {
+                assert false
+                let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h_after, move bv)
+                return
+            }
+            assert bundle_is_loaded(b)
+            let want_mask: u8 = (1u8 << FACE_WEST) | (1u8 << FACE_EAST)
+            assert (b.end_masks[COND_ENERGY.to_u64()] & want_mask) == want_mask
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h_after, move bv)
+        },
+        _ => { assert false; return },
+    }
+    let insts: u32 = provide { marrow.SimHostV2(s) } { on_world_render_instanced() }
+    assert insts > 0u32
+
+    // 3. Stage FE on Stirling's PortBus endpoint and verify on_hud_2d reclaims it back into Stirling.
+    let h_st: u64 = hv2_read_box_handle(s)
+    match std.hot.try_box_claim<EhkLiveBox>(h_st) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            let .Some(sg_idx) = eio_machine_index_at(bv.live.state, 0i32, 12i32, 110i32, -88i32) else {
+                assert false
+                let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h_st, move bv)
+                return
+            }
+            bv.live.state.world.machines.energy_cap[sg_idx] = 100_000i64
+            bv.live.state.world.machines.energy[sg_idx] = 500i64
+            provide { marrow.SimHostV2(s) } {
+                ehk_portbus_sync_endpoints(mut bv)
+                ehk_portbus_stage_all(mut bv)
+            }
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h_st, move bv)
+        },
+        _ => { assert false; return },
+    }
+    hv2_set_viewport(s, 640i32, 360i32)
+    assert hv2_interact(s, 12i32, 110i32, -88i32, "", FACE_WEST, 0u32)
+    marrow.sim_advance_frame(s)
+    provide { marrow.SimHostV2(s) } {
+        let _: (f32, f32) = on_hud_2d()
+    }
+    let h_st2: u64 = hv2_read_box_handle(s)
+    match std.hot.try_box_claim<EhkLiveBox>(h_st2) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            let .Some(sg_idx) = eio_machine_index_at(bv.live.state, 0i32, 12i32, 110i32, -88i32) else {
+                assert false
+                let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h_st2, move bv)
+                return
+            }
+            assert bv.live.state.world.machines.energy[sg_idx] == 500i64
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h_st2, move bv)
+        },
+        _ => { assert false; return },
+    }
+
+    provide { marrow.SimHostV2(s) } { on_shutdown() }
+}

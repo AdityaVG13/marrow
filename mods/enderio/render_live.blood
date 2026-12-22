@@ -351,6 +351,8 @@ priv struct ErwTextureAssetEntry {
     pub tex: EioSpriteTexture
     /// Canonical VFS asset path (`""` when omitted from the manifest).
     pub asset_path: str
+    /// `true` when promoted from an atlas page exceeding `marrow.GPU_TEX_MAX_DIM`.
+    pub from_oversized_page: bool
 }
 
 @derive(Copy, Eq)
@@ -587,10 +589,11 @@ priv fn erw_resolve_textures(
     }
 }
 
-priv fn erw_register_texture_asset(
+priv fn erw_register_texture_asset_ex(
     mut list: Vec<ErwTextureAssetEntry>,
     tex: EioSpriteTexture,
     asset_path: str,
+    from_oversized_page: bool,
 ) {
     if EioSpriteTexture.is_default(tex) {
         return
@@ -601,11 +604,26 @@ priv fn erw_register_texture_asset(
             if list[i].asset_path.len() == 0u64 && asset_path.len() > 0u64 {
                 list[i].asset_path = asset_path.clone()
             }
+            if !from_oversized_page {
+                list[i].from_oversized_page = false
+            }
             return
         }
         i += 1u64
     }
-    list.push(ErwTextureAssetEntry { tex: tex, asset_path: asset_path.clone() })
+    list.push(ErwTextureAssetEntry {
+        tex: tex,
+        asset_path: asset_path.clone(),
+        from_oversized_page: from_oversized_page,
+    })
+}
+
+priv fn erw_register_texture_asset(
+    mut list: Vec<ErwTextureAssetEntry>,
+    tex: EioSpriteTexture,
+    asset_path: str,
+) {
+    erw_register_texture_asset_ex(mut list, tex, asset_path, false)
 }
 
 /// Creates an `EioRenderAtlas` initialized with full `[0.0, 1.0]^2` UVs and empty facade tables.
@@ -885,11 +903,40 @@ priv fn erw_parse_page_dims(el: std.json.Cursor, fallback_idx: u64) -> Option<(u
     }
 }
 
+priv fn erw_promote_oversized_sprite(
+    sh: u64,
+    move path: str,
+    wv: u64,
+    hv: u64,
+    has_wh: bool,
+    is_eio: bool,
+) -> Option<(EioSpriteUvEntry, EioSpriteTexture, str, bool, bool)> {
+    if has_wh && (wv == 0u64 || hv == 0u64 || wv > ERW_U32_MAX_U64 || hv > ERW_U32_MAX_U64) {
+        return .None
+    }
+    let v1: f32 = if has_wh && hv > wv {
+        wv.to_u32().to_f32() / hv.to_u32().to_f32()
+    } else {
+        1.0f32
+    }
+    if !erw_valid_uv_unit(0.0f32, 0.0f32, 1.0f32, v1) {
+        return .None
+    }
+    let stex: EioSpriteTexture = EioSpriteTexture.standalone(marrow.channel_hash(path))
+    .Some((
+        EioSpriteUvEntry { sprite_hash: sh, uv: mesh.SpriteUv.new(0.0f32, 0.0f32, 1.0f32, v1) },
+        stex,
+        move path,
+        is_eio,
+        true,
+    ))
+}
+
 priv fn erw_parse_sprite_obj(
     el: std.json.Cursor,
     page_dims: [(u32, u32)],
     page_assets: [str],
-) -> Option<(EioSpriteUvEntry, EioSpriteTexture, bool)> {
+) -> Option<(EioSpriteUvEntry, EioSpriteTexture, str, bool, bool)> {
     try {
         if el.kind()? != .Object {
             return .None
@@ -903,6 +950,8 @@ priv fn erw_parse_sprite_obj(
         if pidx >= ERW_MAX_ATLAS_PAGES {
             return .None
         }
+        let dims: (u32, u32) = if pidx < page_dims.len() { page_dims[pidx] } else { (0u32, 0u32) }
+        let oversized: bool = dims.0 > marrow.GPU_TEX_MAX_DIM || dims.1 > marrow.GPU_TEX_MAX_DIM
         let ahash: u64 = if pidx < page_assets.len() && page_assets[pidx].len() > 0u64 {
             marrow.channel_hash(page_assets[pidx])
         } else {
@@ -914,14 +963,24 @@ priv fn erw_parse_sprite_obj(
         let u1_o: Option<f32> = erw_opt_f32_field(el, "u1")?
         let v1_o: Option<f32> = erw_opt_f32_field(el, "v1")?
         if u0_o is .Some(u0) && v0_o is .Some(v0) && u1_o is .Some(u1) && v1_o is .Some(v1) {
-            if erw_valid_uv_unit(u0, v0, u1, v1) {
-                return .Some((
-                    EioSpriteUvEntry { sprite_hash: sh, uv: mesh.SpriteUv.new(u0, v0, u1, v1) },
-                    tex,
-                    is_eio,
-                ))
+            if !erw_valid_uv_unit(u0, v0, u1, v1) {
+                return .None
             }
-            return .None
+            if oversized {
+                let w_o: Option<u64> = el.opt_u64("w")?
+                let h_o: Option<u64> = el.opt_u64("h")?
+                if w_o is .Some(wv) && h_o is .Some(hv) {
+                    return erw_promote_oversized_sprite(sh, move path, wv, hv, true, is_eio)
+                }
+                return erw_promote_oversized_sprite(sh, move path, 0u64, 0u64, false, is_eio)
+            }
+            return .Some((
+                EioSpriteUvEntry { sprite_hash: sh, uv: mesh.SpriteUv.new(u0, v0, u1, v1) },
+                tex,
+                "",
+                is_eio,
+                false,
+            ))
         }
         let .Some(xv) = el.opt_u64("x")? else { return .None }
         let .Some(yv) = el.opt_u64("y")? else { return .None }
@@ -930,7 +989,6 @@ priv fn erw_parse_sprite_obj(
         if wv == 0u64 || hv == 0u64 || pidx >= page_dims.len() {
             return .None
         }
-        let dims: (u32, u32) = page_dims[pidx]
         if dims.0 == 0u32 || dims.1 == 0u32 {
             return .None
         }
@@ -940,11 +998,14 @@ priv fn erw_parse_sprite_obj(
         if yv > dims.1.to_u64() || hv > dims.1.to_u64() - yv {
             return .None
         }
+        if oversized {
+            return erw_promote_oversized_sprite(sh, move path, wv, hv, true, is_eio)
+        }
         let uv: mesh.SpriteUv = mesh.SpriteUv.from_px(xv.to_u32(), yv.to_u32(), wv.to_u32(), hv.to_u32(), dims.0, dims.1)
         if !erw_valid_uv_unit(uv.u0, uv.v0, uv.u1, uv.v1) {
             return .None
         }
-        .Some((EioSpriteUvEntry { sprite_hash: sh, uv: uv }, tex, is_eio))
+        .Some((EioSpriteUvEntry { sprite_hash: sh, uv: uv }, tex, "", is_eio, false))
     } catch {
         std.json.Bad { .. } => .None,
     }
@@ -1088,14 +1149,18 @@ priv fn erw_parse_manifest_inner(raw: [u8], fallback: mesh.SpriteUv) -> Option<E
             match it.next_elem()? {
                 .None => break,
                 .Some(el) => {
-                    if erw_parse_sprite_obj(el, page_dims.view_of(), page_assets.view_of()) is .Some((entry, tex, is_eio)) {
+                    if erw_parse_sprite_obj(el, page_dims.view_of(), page_assets.view_of()) is .Some((entry, tex, sp_asset, is_eio, from_oversized)) {
                         if seen.lookup(entry.sprite_hash).is_none() {
                             seen.insert(entry.sprite_hash, true)
                             entries.push(entry)
                             entry_textures.push(tex)
-                            let pu: u64 = tex.page.to_u64()
-                            let ap: str = if pu < page_assets.len() { page_assets[pu].clone() } else { "" }
-                            erw_register_texture_asset(mut tex_assets, tex, ap)
+                            if from_oversized {
+                                erw_register_texture_asset_ex(mut tex_assets, tex, sp_asset, true)
+                            } else {
+                                let pu: u64 = tex.page.to_u64()
+                                let ap: str = if pu < page_assets.len() { page_assets[pu].clone() } else { "" }
+                                erw_register_texture_asset(mut tex_assets, tex, ap)
+                            }
                             if is_eio {
                                 has_eio = true
                             }
@@ -1492,10 +1557,12 @@ pub fn eio_upload_atlas_textures_from_assets(
                 let pb: [u8] = asset_path
                 let is_png: bool = erw_bytes_ends_with_ci(pb, ".png")
                 let direct: bool = erw_resolved_tex_contains(atlas.resolved_tex, tex)
+                let from_oversized: bool = i < atlas.texture_assets.len() && atlas.texture_assets[i].from_oversized_page
+                let skip_oversized_unused: bool = !direct && from_oversized
                 let skip_non_world: bool = !direct
                     && tex.kind == .Standalone
                     && (erw_bytes_contains(pb, "/textures/gui/") || erw_bytes_contains(pb, "/textures/item/"))
-                if is_png && !skip_non_world {
+                if is_png && !skip_non_world && !skip_oversized_unused {
                     if erw_read_asset_bounded(asset_path, ERW_MAX_ATLAS_TEXTURE_BYTES) is .Found { bytes, len } {
                         let raw: [u8] = bytes.view_of()[0u64..len]
                         let decoded: Option<image.RgbaImage> = try {
