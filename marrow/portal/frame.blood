@@ -1,0 +1,299 @@
+namespace portal
+
+/// Maximum supported hollow interior width or height of a planar portal frame (in blocks).
+pub const MAX_PORTAL_DIM: u8 = 21u8
+
+/// Default minimum hollow interior width of a portal frame (in blocks).
+pub const DEFAULT_MIN_WIDTH: u8 = 2u8
+
+/// Default minimum hollow interior height of a portal frame (in blocks).
+pub const DEFAULT_MIN_HEIGHT: u8 = 3u8
+
+/// Default horizontal destination search radius when linking portals (in blocks).
+pub const DEFAULT_SEARCH_RADIUS: i32 = 128i32
+
+/// Default survival portal charge duration before teleporting (in ticks).
+pub const DEFAULT_CHARGE_TICKS: u16 = 80u16
+
+/// Default cooldown ticks spent outside a portal after teleporting before re-triggering.
+pub const DEFAULT_COOLDOWN_TICKS: u16 = 10u16
+
+/// 2D slice cell value representing open interior air (ignitable portal space).
+pub const CELL_AIR: u8 = 0u8
+
+/// 2D slice cell value representing a valid portal frame block.
+pub const CELL_FRAME: u8 = 1u8
+
+/// 2D slice cell value representing any obstructing non-air, non-frame block.
+pub const CELL_OTHER: u8 = 2u8
+
+priv const MAX_I32_U64: u64 = 2147483647u64
+
+/// Horizontal span axis of a planar vertical portal frame.
+@derive(Copy, Eq)
+pub enum Axis {
+    /// Interior rectangle spans along the world X axis (`x..x + width`, constant `z`).
+    X,
+    /// Interior rectangle spans along the world Z axis (`z..z + width`, constant `x`).
+    Z,
+}
+
+/// Declarative sizing, dimension-link, and timing rules for a custom planar portal type.
+@derive(Copy)
+pub struct PortalSpec {
+    /// Numeric portal definition identifier shared with `PortalRecord.spec_id`.
+    pub id: u16
+    /// Minimum hollow interior width in blocks (default `2`, must be `>= 1`).
+    pub min_w: u8
+    /// Maximum hollow interior width in blocks (default `21`, clamped to `MAX_PORTAL_DIM`).
+    pub max_w: u8
+    /// Minimum hollow interior height in blocks (default `3`, must be `>= 1`).
+    pub min_h: u8
+    /// Maximum hollow interior height in blocks (default `21`, clamped to `MAX_PORTAL_DIM`).
+    pub max_h: u8
+    /// When `true`, all four outer corner blocks of the frame must be `CELL_FRAME`.
+    pub require_corners: bool
+    /// Source dimension numeric identifier.
+    pub src_dim: i32
+    /// Destination dimension numeric identifier.
+    pub dst_dim: i32
+    /// Coordinate scale of `src_dim` (for example `1.0` for Overworld).
+    pub src_scale: f64
+    /// Coordinate scale of `dst_dim` (for example `8.0` for Nether).
+    pub dst_scale: f64
+    /// Horizontal destination search radius (in blocks) for linking to an existing portal.
+    pub search_radius: i32
+    /// Ticks an entity must remain inside the portal before teleporting (default `80`).
+    pub charge_ticks: u16
+    /// Ticks an entity must remain outside a portal after teleporting before re-triggering (default `10`).
+    pub cooldown_ticks: u16
+}
+
+/// Constructs a `PortalSpec` using standard `2..=21` by `3..=21` bounds, optional corners,
+/// `1:1` coordinate scaling, `128`-block search radius, `80`-tick charge, and `10`-tick cooldown.
+pub fn PortalSpec.default(id: u16, src_dim: i32, dst_dim: i32) -> PortalSpec {
+    PortalSpec {
+        id: id
+        min_w: DEFAULT_MIN_WIDTH
+        max_w: MAX_PORTAL_DIM
+        min_h: DEFAULT_MIN_HEIGHT
+        max_h: MAX_PORTAL_DIM
+        require_corners: false
+        src_dim: src_dim
+        dst_dim: dst_dim
+        src_scale: 1.0f64
+        dst_scale: 1.0f64
+        search_radius: DEFAULT_SEARCH_RADIUS
+        charge_ticks: DEFAULT_CHARGE_TICKS
+        cooldown_ticks: DEFAULT_COOLDOWN_TICKS
+    }
+}
+
+/// Result returned by `match_frame_slice` describing the hollow interior of a matched portal.
+@derive(Copy, Eq)
+pub struct PortalMatch {
+    /// `true` when a valid frame satisfying all `PortalSpec` bounds and borders was found.
+    pub valid: bool
+    /// Horizontal axis along which the matched 2D slice is oriented.
+    pub axis: Axis
+    /// Minimum horizontal (`u`) slice coordinate of the hollow interior rectangle.
+    pub min_u: i32
+    /// Minimum vertical (`y`) slice coordinate of the hollow interior rectangle.
+    pub min_y: i32
+    /// Hollow interior width in blocks (`0` when `valid == false`).
+    pub width: u8
+    /// Hollow interior height in blocks (`0` when `valid == false`).
+    pub height: u8
+}
+
+/// Constructs an invalid (`valid == false`) `PortalMatch` carrying `axis`.
+pub fn PortalMatch.invalid(axis: Axis) -> PortalMatch {
+    PortalMatch {
+        valid: false
+        axis: axis
+        min_u: 0i32
+        min_y: 0i32
+        width: 0u8
+        height: 0u8
+    }
+}
+
+/// Computes the row-major 2D slice index `y * gw + u` used by `match_frame_slice`.
+pub fn slice_index(u: u32, y: u32, gw: u32) -> u64 {
+    y.to_u64() * gw.to_u64() + u.to_u64()
+}
+
+priv fn cell_at(grid: [u8], gw: u64, u: u64, y: u64) -> u8 {
+    grid[y * gw + u]
+}
+
+priv fn clamp_max_dim(v: u8) -> u8 {
+    if v > MAX_PORTAL_DIM { MAX_PORTAL_DIM } else { v }
+}
+
+/// Matches a hollow planar rectangular portal frame around `(seed_u, seed_y)` inside a 2D slice.
+///
+/// The slice `grid` is indexed in row-major order `grid[y * gw + u]` where `u in 0..gw` runs
+/// horizontally along `axis` and `y in 0..gh` runs vertically upward. Each byte holds `CELL_AIR`,
+/// `CELL_FRAME`, or `CELL_OTHER` (any other byte is treated as neither air nor frame).
+///
+/// Starting from an air seed cell, this function scans left and then down to locate the bottom-left
+/// interior corner, measures interior width and height bounded by `spec` (capped at
+/// `MAX_PORTAL_DIM = 21`), verifies that every interior cell is `CELL_AIR`, verifies that all four
+/// border edges are `CELL_FRAME`, and when `spec.require_corners` is `true` verifies that all four
+/// outer corners are `CELL_FRAME`.
+///
+/// Strictly zero-allocation and `O(max_w * max_h)` bounded. Returns `PortalMatch.invalid(axis)` on
+/// any size mismatch, missing border, interior obstruction, invalid spec, or out-of-bounds input.
+pub fn match_frame_slice(
+    grid: [u8],
+    gw: u32,
+    gh: u32,
+    seed_u: u32,
+    seed_y: u32,
+    spec: PortalSpec,
+    axis: Axis,
+) -> PortalMatch {
+    let invalid: PortalMatch = PortalMatch.invalid(axis)
+    if gw < 3u32 || gh < 3u32 || seed_u >= gw || seed_y >= gh {
+        return invalid
+    }
+
+    let gw64: u64 = gw.to_u64()
+    let gh64: u64 = gh.to_u64()
+    if gw64 * gh64 > grid.len() {
+        return invalid
+    }
+
+    let eff_max_w: u8 = clamp_max_dim(spec.max_w)
+    let eff_max_h: u8 = clamp_max_dim(spec.max_h)
+    if spec.min_w == 0u8 || spec.min_h == 0u8 || spec.min_w > eff_max_w || spec.min_h > eff_max_h {
+        return invalid
+    }
+
+    let min_w: u64 = spec.min_w.to_u64()
+    let max_w: u64 = eff_max_w.to_u64()
+    let min_h: u64 = spec.min_h.to_u64()
+    let max_h: u64 = eff_max_h.to_u64()
+
+    let su: u64 = seed_u.to_u64()
+    let sy: u64 = seed_y.to_u64()
+    if cell_at(grid, gw64, su, sy) != CELL_AIR {
+        return invalid
+    }
+
+    // Scan left to find the leftmost interior column along `sy`.
+    let min_u: u64 = su
+    let left_steps: u64 = 0u64
+    while min_u > 0u64 && cell_at(grid, gw64, min_u - 1u64, sy) == CELL_AIR {
+        if left_steps >= max_w {
+            return invalid
+        }
+        min_u -= 1u64
+        left_steps += 1u64
+    }
+    if min_u == 0u64 || cell_at(grid, gw64, min_u - 1u64, sy) != CELL_FRAME {
+        return invalid
+    }
+
+    // Scan down from `(min_u, sy)` to find the lowest interior row.
+    let min_y: u64 = sy
+    let down_steps: u64 = 0u64
+    while min_y > 0u64 && cell_at(grid, gw64, min_u, min_y - 1u64) == CELL_AIR {
+        if down_steps >= max_h {
+            return invalid
+        }
+        min_y -= 1u64
+        down_steps += 1u64
+    }
+    if min_y == 0u64 || cell_at(grid, gw64, min_u, min_y - 1u64) != CELL_FRAME {
+        return invalid
+    }
+    if min_u > MAX_I32_U64 || min_y > MAX_I32_U64 {
+        return invalid
+    }
+
+    // Measure interior width along `min_y`.
+    let w: u64 = 0u64
+    while min_u + w < gw64 && cell_at(grid, gw64, min_u + w, min_y) == CELL_AIR {
+        w += 1u64
+        if w > max_w {
+            return invalid
+        }
+    }
+    if w < min_w || min_u + w >= gw64 {
+        return invalid
+    }
+
+    // Measure interior height along `min_u`.
+    let h: u64 = 0u64
+    while min_y + h < gh64 && cell_at(grid, gw64, min_u, min_y + h) == CELL_AIR {
+        h += 1u64
+        if h > max_h {
+            return invalid
+        }
+    }
+    if h < min_h || min_y + h >= gh64 {
+        return invalid
+    }
+
+    let right_u: u64 = min_u + w
+    let top_y: u64 = min_y + h
+    let left_u: u64 = min_u - 1u64
+    let bot_y: u64 = min_y - 1u64
+
+    // Verify the entire hollow interior rectangle contains only `CELL_AIR`.
+    let iy: u64 = min_y
+    while iy < top_y {
+        let iu: u64 = min_u
+        while iu < right_u {
+            if cell_at(grid, gw64, iu, iy) != CELL_AIR {
+                return invalid
+            }
+            iu += 1u64
+        }
+        iy += 1u64
+    }
+
+    // Verify bottom and top horizontal frame edges.
+    let eu: u64 = min_u
+    while eu < right_u {
+        if cell_at(grid, gw64, eu, bot_y) != CELL_FRAME
+            || cell_at(grid, gw64, eu, top_y) != CELL_FRAME
+        {
+            return invalid
+        }
+        eu += 1u64
+    }
+
+    // Verify left and right vertical frame edges.
+    let ey: u64 = min_y
+    while ey < top_y {
+        if cell_at(grid, gw64, left_u, ey) != CELL_FRAME
+            || cell_at(grid, gw64, right_u, ey) != CELL_FRAME
+        {
+            return invalid
+        }
+        ey += 1u64
+    }
+
+    // Verify the four outer corners when required by the spec.
+    if spec.require_corners {
+        if cell_at(grid, gw64, left_u, bot_y) != CELL_FRAME
+            || cell_at(grid, gw64, right_u, bot_y) != CELL_FRAME
+            || cell_at(grid, gw64, left_u, top_y) != CELL_FRAME
+            || cell_at(grid, gw64, right_u, top_y) != CELL_FRAME
+        {
+            return invalid
+        }
+    }
+
+    PortalMatch {
+        valid: true
+        axis: axis
+        min_u: min_u.to_i32()
+        min_y: min_y.to_i32()
+        width: w.to_u8()
+        height: h.to_u8()
+    }
+}

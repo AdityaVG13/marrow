@@ -1,0 +1,194 @@
+namespace audio
+
+priv const WAV_FMT_PCM: u16 = 1u16
+priv const WAV_BITS_PER_SAMPLE: u16 = 16u16
+priv const WAV_BYTES_PER_SAMPLE: u64 = 2u64
+priv const WAV_MIN_CHANNELS: u16 = 1u16
+priv const WAV_MAX_CHANNELS: u16 = 2u16
+priv const WAV_RIFF_PREFIX: u64 = 12u64
+priv const WAV_CHUNK_HDR: u64 = 8u64
+priv const WAV_FMT_MIN_BYTES: u64 = 16u64
+priv const U32_MAX_U64: u64 = 0xFFFF_FFFFu64
+priv const U16_MAX_U64: u64 = 0xFFFFu64
+
+/// Validation errors returned when decoding a RIFF/WAVE PCM16LE byte buffer.
+@derive(Copy, Eq)
+pub enum AudioError {
+    /// Input ended before a required header or chunk payload completed.
+    Truncated
+    /// Outer `RIFF` or `WAVE` four-character magic identifier did not match.
+    BadMagic
+    /// Format chunk is not PCM (`1`), 16-bit, 1–2 channels, or 8,000–96,000 Hz.
+    UnsupportedFormat
+    /// Chunk layout, size, or alignment is malformed, duplicated, or missing `fmt `/`data`.
+    BadChunk
+}
+
+priv fn tag_eq(raw: [u8], at: u64, tag: [u8]) -> bool {
+    raw[at] == tag[0]
+        && raw[at + 1u64] == tag[1]
+        && raw[at + 2u64] == tag[2]
+        && raw[at + 3u64] == tag[3]
+}
+
+priv fn f32_to_pcm16_u16(x: f32) -> u16 {
+    if is_nan_f32(x) {
+        return 0u16
+    }
+    let si: i32 = if x >= 1.0f32 {
+        32767i32
+    } else if x <= -1.0f32 {
+        -32768i32
+    } else if x >= 0.0f32 {
+        let v: i32 = std.f32.round(x * 32767.0f32).to_i32()
+        if v > 32767i32 { 32767i32 } else { v }
+    } else {
+        let v: i32 = std.f32.round(x * 32768.0f32).to_i32()
+        if v < -32768i32 { -32768i32 } else { v }
+    }
+    if si < 0i32 { (si + 65536i32).to_u16() } else { si.to_u16() }
+}
+
+priv fn pcm16_u16_to_f32(u: u16) -> f32 {
+    let si: i32 = if u >= 32768u16 { u.to_i32() - 65536i32 } else { u.to_i32() }
+    if si >= 0i32 {
+        si.to_f32() / 32767.0f32
+    } else {
+        si.to_f32() / 32768.0f32
+    }
+}
+
+/// Encodes `clip` as a canonical RIFF/WAVE file with an exact 44-byte header and
+/// clamped signed 16-bit little-endian PCM samples (`NaN` encodes as `0`).
+pub fn encode_wav_pcm16(clip: AudioClip) -> Vec<u8> {
+    let max_samples: u64 = (U32_MAX_U64 - 36u64) / WAV_BYTES_PER_SAMPLE
+    let raw_count: u64 = clip.samples.len()
+    let count: u64 = if raw_count > max_samples { max_samples } else { raw_count }
+    let data_bytes: u64 = count * WAV_BYTES_PER_SAMPLE
+    let riff_size: u64 = 36u64 + data_bytes
+    let ch64: u64 = clip.channels.to_u64()
+    let sr64: u64 = clip.sample_rate.to_u64()
+    let ba64: u64 = ch64 * WAV_BYTES_PER_SAMPLE
+    let block_align: u16 = if ba64 > U16_MAX_U64 { U16_MAX_U64.to_u16() } else { ba64.to_u16() }
+    let br64: u64 = sr64 * ba64
+    let byte_rate: u32 = if br64 > U32_MAX_U64 { U32_MAX_U64.to_u32() } else { br64.to_u32() }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(WAV_HEADER_BYTES + data_bytes)
+    out.push_bytes(b"RIFF")
+    out.push_u32_le(riff_size.to_u32())
+    out.push_bytes(b"WAVE")
+    out.push_bytes(b"fmt ")
+    out.push_u32_le(WAV_FMT_MIN_BYTES.to_u32())
+    out.push_u16_le(WAV_FMT_PCM)
+    out.push_u16_le(clip.channels)
+    out.push_u32_le(clip.sample_rate)
+    out.push_u32_le(byte_rate)
+    out.push_u16_le(block_align)
+    out.push_u16_le(WAV_BITS_PER_SAMPLE)
+    out.push_bytes(b"data")
+    out.push_u32_le(data_bytes.to_u32())
+
+    for i in 0..count {
+        out.push_u16_le(f32_to_pcm16_u16(clip.samples[i]))
+    }
+    out.into_vec()
+}
+
+/// Decodes a RIFF/WAVE PCM16LE buffer into an `AudioClip` with samples in `[-1, 1]`.
+/// Skips unknown subchunks (such as `LIST` and `JUNK`, respecting RIFF even-byte
+/// padding) and requires uncompressed PCM (`1`), 16-bit width, 1–2 channels, and a
+/// sample rate in `8000..=96000` Hz.
+pub fn decode_wav_pcm16(raw: [u8]) -> AudioClip fails { AudioError } {
+    let total: u64 = raw.len()
+    if total < WAV_RIFF_PREFIX {
+        fail AudioError.Truncated
+    }
+    if !tag_eq(raw, 0u64, b"RIFF") || !tag_eq(raw, 8u64, b"WAVE") {
+        fail AudioError.BadMagic
+    }
+    let riff_size: u64 = std.bytes.load_u32_le(raw, 4u64).to_u64()
+    if riff_size < 4u64 {
+        fail AudioError.BadChunk
+    }
+    let riff_end: u64 = 8u64 + riff_size
+    if riff_end > total {
+        fail AudioError.Truncated
+    }
+
+    let has_fmt: bool = false
+    let has_data: bool = false
+    let channels: u16 = 0u16
+    let sample_rate: u32 = 0u32
+    let data_off: u64 = 0u64
+    let data_len: u64 = 0u64
+
+    let pos: u64 = WAV_RIFF_PREFIX
+    while pos < riff_end {
+        if riff_end - pos < WAV_CHUNK_HDR {
+            fail AudioError.BadChunk
+        }
+        let size: u64 = std.bytes.load_u32_le(raw, pos + 4u64).to_u64()
+        let body: u64 = pos + WAV_CHUNK_HDR
+        if size > riff_end - body {
+            fail AudioError.BadChunk
+        }
+
+        if tag_eq(raw, pos, b"fmt ") {
+            if has_fmt || size < WAV_FMT_MIN_BYTES {
+                fail AudioError.BadChunk
+            }
+            let fmt_tag: u16 = std.bytes.load_u16_le(raw, body)
+            let ch: u16 = std.bytes.load_u16_le(raw, body + 2u64)
+            let sr: u32 = std.bytes.load_u32_le(raw, body + 4u64)
+            let byte_rate: u32 = std.bytes.load_u32_le(raw, body + 8u64)
+            let block_align: u16 = std.bytes.load_u16_le(raw, body + 12u64)
+            let bits: u16 = std.bytes.load_u16_le(raw, body + 14u64)
+
+            if fmt_tag != WAV_FMT_PCM
+                || bits != WAV_BITS_PER_SAMPLE
+                || ch < WAV_MIN_CHANNELS
+                || ch > WAV_MAX_CHANNELS
+                || sr < MIN_SAMPLE_RATE
+                || sr > MAX_SAMPLE_RATE
+            {
+                fail AudioError.UnsupportedFormat
+            }
+            let expect_align: u16 = ch * WAV_BYTES_PER_SAMPLE.to_u16()
+            let expect_rate: u32 = sr * expect_align.to_u32()
+            if block_align != expect_align || byte_rate != expect_rate {
+                fail AudioError.BadChunk
+            }
+            channels = ch
+            sample_rate = sr
+            has_fmt = true
+        } else if tag_eq(raw, pos, b"data") {
+            if has_data {
+                fail AudioError.BadChunk
+            }
+            data_off = body
+            data_len = size
+            has_data = true
+        }
+
+        pos = body + size
+        if (size & 1u64) == 1u64 && pos < riff_end {
+            pos += 1u64
+        }
+    }
+
+    if !has_fmt || !has_data {
+        fail AudioError.BadChunk
+    }
+    let frame_bytes: u64 = channels.to_u64() * WAV_BYTES_PER_SAMPLE
+    if (data_len % frame_bytes) != 0u64 {
+        fail AudioError.BadChunk
+    }
+
+    let sample_count: u64 = data_len / WAV_BYTES_PER_SAMPLE
+    let samples: Vec<f32> = Vec.with_capacity(sample_count)
+    for i in 0..sample_count {
+        let u: u16 = std.bytes.load_u16_le(raw, data_off + i * WAV_BYTES_PER_SAMPLE)
+        samples.push(pcm16_u16_to_f32(u))
+    }
+    AudioClip { sample_rate: sample_rate, channels: channels, samples: samples }
+}

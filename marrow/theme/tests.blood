@@ -1,0 +1,431 @@
+namespace theme
+
+priv fn approx(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+priv fn read_px(buf: Vec<u8>, x: u32, y: u32) -> u32 {
+    let off: u64 = (y.to_u64() * ATLAS_DIM.to_u64() + x.to_u64()) * 4u64
+    (buf[off].to_u32() << 24u32)
+        | (buf[off + 1u64].to_u32() << 16u32)
+        | (buf[off + 2u64].to_u32() << 8u32)
+        | buf[off + 3u64].to_u32()
+}
+
+priv fn assert_quads_partition(quads: [SliceQuad; 9], count: u32, rx: f32, ry: f32, rw: f32, rh: f32) {
+    assert count > 0u32 && count <= 9u32
+    let area: f32 = 0.0f32
+    let min_x: f32 = quads[0u64].x
+    let min_y: f32 = quads[0u64].y
+    let max_x: f32 = quads[0u64].x + quads[0u64].w
+    let max_y: f32 = quads[0u64].y + quads[0u64].h
+    let i: u32 = 0u32
+    while i < count {
+        let a: SliceQuad = quads[i.to_u64()]
+        assert std.f32.is_finite(a.x) && std.f32.is_finite(a.y)
+        assert std.f32.is_finite(a.w) && std.f32.is_finite(a.h)
+        assert a.w > 0.0f32
+        assert a.h > 0.0f32
+        assert a.u0 <= a.u1
+        assert a.v0 <= a.v1
+        if a.x < min_x { min_x = a.x }
+        if a.y < min_y { min_y = a.y }
+        if a.x + a.w > max_x { max_x = a.x + a.w }
+        if a.y + a.h > max_y { max_y = a.y + a.h }
+        area += a.w * a.h
+        let j: u32 = i + 1u32
+        while j < count {
+            let b: SliceQuad = quads[j.to_u64()]
+            let overlap_x: f32 = min_f32(a.x + a.w, b.x + b.w) - max_f32(a.x, b.x)
+            let overlap_y: f32 = min_f32(a.y + a.h, b.y + b.h) - max_f32(a.y, b.y)
+            assert !(overlap_x > 0.0005f32 && overlap_y > 0.0005f32)
+            j += 1u32
+        }
+        i += 1u32
+    }
+    assert approx(min_x, rx, 0.001f32)
+    assert approx(min_y, ry, 0.001f32)
+    assert approx(max_x, rx + rw, 0.001f32)
+    assert approx(max_y, ry + rh, 0.001f32)
+    assert approx(area, rw * rh, 0.01f32)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_hot_paths() -> u64 {
+    let acc: u64 = 0u64
+    let vl: ThemeTokens = resolve_theme(KitStyle.Vanilla, ThemeMode.Light)
+    let vd: ThemeTokens = resolve_theme(KitStyle.Vanilla, ThemeMode.Dark)
+    let vh: ThemeTokens = resolve_theme(KitStyle.Vanilla, ThemeMode.HighContrast)
+    let sd: ThemeTokens = resolve_theme(KitStyle.Studio, ThemeMode.Dark)
+    let sh: ThemeTokens = resolve_theme(KitStyle.Studio, ThemeMode.HighContrast)
+    acc += (vl.surface_bg & 0xFFu32).to_u64()
+    acc += (vd.surface_bg & 0xFFu32).to_u64()
+    acc += (vh.border_focus & 0xFFu32).to_u64()
+    acc += (sd.accent & 0xFFu32).to_u64()
+    acc += (sh.text_primary & 0xFFu32).to_u64()
+
+    let out: [SliceQuad; 9] = [slice_quad_zero(); 9]
+    let id: u32 = 0u32
+    while id <= SPRITE_COUNT {
+        let ns: NineSlice = sprite_slice(id)
+        let n_big: u32 = tessellate_nine_slice(ns, ATLAS_DIM, ATLAS_DIM, 10.0f32, 20.0f32, 120.0f32, 64.0f32, 1.0f32, mut out)
+        let n_tiny: u32 = tessellate_nine_slice(ns, ATLAS_DIM, ATLAS_DIM, 0.0f32, 0.0f32, 3.0f32, 2.0f32, 2.0f32, mut out)
+        acc += n_big.to_u64() + n_tiny.to_u64()
+        if n_tiny > 0u32 {
+            acc += out[0u64].u1.to_u64()
+        }
+        id += 1u32
+    }
+    if atlas_sprites_disjoint() {
+        acc += 1u64
+    }
+    acc
+}
+
+test "atlas_disjoint_and_all_sprites_non_empty" {
+    assert THEME_VERSION == 1u32
+    assert atlas_sprites_disjoint()
+    let atlas: Vec<u8> = build_kit_atlas_rgba8()
+    assert atlas.len() == 262144u64
+    assert atlas.len() == ATLAS_BYTES
+
+    let id: u32 = 0u32
+    while id < SPRITE_COUNT {
+        let ns: NineSlice = sprite_slice(id)
+        assert ns.w > 0u16 && ns.h > 0u16
+        let opaque_count: u32 = 0u32
+        let ly: u32 = 0u32
+        while ly < ns.h.to_u32() {
+            let lx: u32 = 0u32
+            while lx < ns.w.to_u32() {
+                let px: u32 = read_px(atlas, ns.x.to_u32() + lx, ns.y.to_u32() + ly)
+                if (px & 0xFFu32) > 0u32 {
+                    opaque_count += 1u32
+                }
+                lx += 1u32
+            }
+            ly += 1u32
+        }
+        assert opaque_count > 0u32
+        id += 1u32
+    }
+
+    // Determinism & zero out-of-bounds bleed outside declared sprite rectangles.
+    let atlas2: Vec<u8> = build_kit_atlas_rgba8()
+    assert std.bytes.eq(atlas, atlas2)
+    let py: u32 = 0u32
+    while py < ATLAS_DIM {
+        let px: u32 = 0u32
+        while px < ATLAS_DIM {
+            let alpha: u32 = read_px(atlas, px, py) & 0xFFu32
+            if alpha > 0u32 {
+                let inside: bool = false
+                let sid: u32 = 0u32
+                while sid < SPRITE_COUNT {
+                    let r: NineSlice = sprite_slice(sid)
+                    let rx0: u32 = r.x.to_u32()
+                    let ry0: u32 = r.y.to_u32()
+                    if px >= rx0 && px < rx0 + r.w.to_u32() && py >= ry0 && py < ry0 + r.h.to_u32() {
+                        inside = true
+                        break
+                    }
+                    sid += 1u32
+                }
+                assert inside
+            }
+            px += 1u32
+        }
+        py += 1u32
+    }
+
+    // Out-of-range sprite ID returns empty descriptor without trapping.
+    let missing: NineSlice = sprite_slice(SPRITE_COUNT)
+    assert missing.w == 0u16 && missing.h == 0u16
+}
+
+test "slot_light_pixel_exact_bevels_and_panel_notch" {
+    let atlas: Vec<u8> = build_kit_atlas_rgba8()
+    let s: NineSlice = sprite_slice(SPR_SLOT_LIGHT)
+    assert s.w == 18u16 && s.h == 18u16
+    let ox: u32 = s.x.to_u32()
+    let oy: u32 = s.y.to_u32()
+
+    // Top-left corner and edges: #373737FF
+    assert read_px(atlas, ox, oy) == 0x373737FFu32
+    assert read_px(atlas, ox + 9u32, oy) == 0x373737FFu32
+    assert read_px(atlas, ox, oy + 9u32) == 0x373737FFu32
+    // Bottom-right corner and edges: #FFFFFFFF
+    assert read_px(atlas, ox + 17u32, oy + 17u32) == 0xFFFFFFFFu32
+    assert read_px(atlas, ox + 9u32, oy + 17u32) == 0xFFFFFFFFu32
+    assert read_px(atlas, ox + 17u32, oy + 9u32) == 0xFFFFFFFFu32
+    // Bottom-left and top-right neutral corner blend: #555555FF
+    assert read_px(atlas, ox, oy + 17u32) == 0x555555FFu32
+    assert read_px(atlas, ox + 17u32, oy) == 0x555555FFu32
+    // Interior center: #8B8B8BFF
+    assert read_px(atlas, ox + 1u32, oy + 1u32) == 0x8B8B8BFFu32
+    assert read_px(atlas, ox + 8u32, oy + 8u32) == 0x8B8B8BFFu32
+    assert read_px(atlas, ox + 16u32, oy + 16u32) == 0x8B8B8BFFu32
+
+    // Light panel outer 1px corner notch is transparent; border/bevel/body match spec.
+    let p: NineSlice = sprite_slice(SPR_PANEL_LIGHT)
+    let px: u32 = p.x.to_u32()
+    let py: u32 = p.y.to_u32()
+    let pw: u32 = p.w.to_u32()
+    let ph: u32 = p.h.to_u32()
+    assert (read_px(atlas, px, py) & 0xFFu32) == 0u32
+    assert (read_px(atlas, px + pw - 1u32, py) & 0xFFu32) == 0u32
+    assert (read_px(atlas, px, py + ph - 1u32) & 0xFFu32) == 0u32
+    assert (read_px(atlas, px + pw - 1u32, py + ph - 1u32) & 0xFFu32) == 0u32
+    assert read_px(atlas, px + 1u32, py) == 0x000000FFu32
+    assert read_px(atlas, px + 1u32, py + 1u32) == 0xFFFFFFFFu32
+    assert read_px(atlas, px + 2u32, py + 2u32) == 0xFFFFFFFFu32
+    assert read_px(atlas, px + pw - 2u32, py + ph - 2u32) == 0x555555FFu32
+    assert read_px(atlas, px + 12u32, py + 12u32) == 0xC6C6C6FFu32
+
+    // Active tabs have open joining edge matching panel body.
+    let top_on: NineSlice = sprite_slice(SPR_TAB_TOP_ON)
+    assert read_px(atlas, top_on.x.to_u32() + 13u32, top_on.y.to_u32() + top_on.h.to_u32() - 1u32) == 0xC6C6C6FFu32
+    let side_on: NineSlice = sprite_slice(SPR_TAB_SIDE_ON)
+    assert read_px(atlas, side_on.x.to_u32() + side_on.w.to_u32() - 1u32, side_on.y.to_u32() + 13u32) == 0xC6C6C6FFu32
+
+    // Arrow and flame dimensions match spec.
+    let arr: NineSlice = sprite_slice(SPR_ARROW_BG)
+    assert arr.w == 24u16 && arr.h == 17u16
+    let flm: NineSlice = sprite_slice(SPR_FLAME_FILL)
+    assert flm.w == 14u16 && flm.h == 14u16
+
+    // Dark slot, large slot, dark panel, and tooltip gradient checks.
+    let sd: NineSlice = sprite_slice(SPR_SLOT_DARK)
+    assert sd.w == 18u16 && sd.h == 18u16
+    assert read_px(atlas, sd.x.to_u32(), sd.y.to_u32()) == 0x121316FFu32
+    assert read_px(atlas, sd.x.to_u32() + 8u32, sd.y.to_u32() + 8u32) == 0x1F2024FFu32
+    assert read_px(atlas, sd.x.to_u32() + 17u32, sd.y.to_u32() + 17u32) == 0x4A4D54FFu32
+
+    let sl: NineSlice = sprite_slice(SPR_SLOT_LARGE)
+    assert sl.w == 26u16 && sl.h == 26u16
+    assert read_px(atlas, sl.x.to_u32(), sl.y.to_u32()) == 0x373737FFu32
+    assert read_px(atlas, sl.x.to_u32() + 13u32, sl.y.to_u32() + 13u32) == 0x8B8B8BFFu32
+    assert read_px(atlas, sl.x.to_u32() + 25u32, sl.y.to_u32() + 25u32) == 0xFFFFFFFFu32
+
+    let pd: NineSlice = sprite_slice(SPR_PANEL_DARK)
+    assert read_px(atlas, pd.x.to_u32() + 12u32, pd.y.to_u32() + 12u32) == 0x2D2F33FFu32
+    assert read_px(atlas, pd.x.to_u32() + 1u32, pd.y.to_u32()) == 0x0A0B0DFFu32
+
+    let tt: NineSlice = sprite_slice(SPR_TOOLTIP)
+    assert (read_px(atlas, tt.x.to_u32(), tt.y.to_u32()) & 0xFFu32) == 0u32
+    assert read_px(atlas, tt.x.to_u32() + 8u32, tt.y.to_u32() + 8u32) == 0x100010F0u32
+    let tt_top: u32 = read_px(atlas, tt.x.to_u32() + 8u32, tt.y.to_u32() + 1u32)
+    let tt_bot: u32 = read_px(atlas, tt.x.to_u32() + 8u32, tt.y.to_u32() + 14u32)
+    assert tt_top != tt_bot
+    assert tt_top != 0x100010F0u32
+    assert tt_bot != 0x100010F0u32
+}
+
+test "tessellate_nine_slice_normal_tiny_and_degenerate" {
+    let out: [SliceQuad; 9] = [slice_quad_zero(); 9]
+    let panel: NineSlice = sprite_slice(SPR_PANEL_LIGHT)
+
+    // Normal rect emits 9 contiguous non-overlapping quads covering [rx, rx+rw] x [ry, ry+rh].
+    let n9: u32 = tessellate_nine_slice(panel, ATLAS_DIM, ATLAS_DIM, 12.5f32, 24.0f32, 176.0f32, 166.0f32, 1.0f32, mut out)
+    assert n9 == 9u32
+    assert_quads_partition(out, n9, 12.5f32, 24.0f32, 176.0f32, 166.0f32)
+    // Corner and center sizes match 4px insets at scale 1.
+    assert approx(out[0u64].w, 4.0f32, 0.0001f32)
+    assert approx(out[0u64].h, 4.0f32, 0.0001f32)
+    assert approx(out[4u64].w, 168.0f32, 0.0001f32)
+    assert approx(out[4u64].h, 158.0f32, 0.0001f32)
+    assert approx(out[8u64].w, 4.0f32, 0.0001f32)
+    assert approx(out[8u64].h, 4.0f32, 0.0001f32)
+
+    // Scaled borders (2x) give 8px corners.
+    let n_sc: u32 = tessellate_nine_slice(panel, ATLAS_DIM, ATLAS_DIM, 0.0f32, 0.0f32, 100.0f32, 50.0f32, 2.0f32, mut out)
+    assert n_sc == 9u32
+    assert approx(out[0u64].w, 8.0f32, 0.0001f32)
+    assert approx(out[4u64].w, 84.0f32, 0.0001f32)
+    assert_quads_partition(out, n_sc, 0.0f32, 0.0f32, 100.0f32, 50.0f32)
+
+    // Tiny collapsed rect shrinks borders proportionally without negative widths or overlap.
+    let n_tiny: u32 = tessellate_nine_slice(panel, ATLAS_DIM, ATLAS_DIM, 5.0f32, 7.0f32, 4.0f32, 2.0f32, 1.0f32, mut out)
+    assert n_tiny == 4u32
+    assert_quads_partition(out, n_tiny, 5.0f32, 7.0f32, 4.0f32, 2.0f32)
+    assert approx(out[0u64].w, 2.0f32, 0.001f32)
+    assert approx(out[0u64].h, 1.0f32, 0.001f32)
+
+    // Asymmetric inset collapse preserves ratio (left=3, right=3, top=3, bottom=4 on height 3.5 -> 1.5 and 2.0).
+    let btn: NineSlice = sprite_slice(SPR_BTN_IDLE)
+    let n_asym: u32 = tessellate_nine_slice(btn, ATLAS_DIM, ATLAS_DIM, 0.0f32, 0.0f32, 3.0f32, 3.5f32, 1.0f32, mut out)
+    assert n_asym == 4u32
+    assert approx(out[0u64].h, 1.5f32, 0.001f32)
+    assert approx(out[2u64].h, 2.0f32, 0.001f32)
+    assert_quads_partition(out, n_asym, 0.0f32, 0.0f32, 3.0f32, 3.5f32)
+
+    // Zero-inset icon emits exactly 1 quad.
+    let gear: NineSlice = sprite_slice(SPR_GEAR)
+    let n1: u32 = tessellate_nine_slice(gear, ATLAS_DIM, ATLAS_DIM, 4.0f32, 8.0f32, 12.0f32, 12.0f32, 1.0f32, mut out)
+    assert n1 == 1u32
+    assert_quads_partition(out, n1, 4.0f32, 8.0f32, 12.0f32, 12.0f32)
+
+    // Oversized source insets are safely clamped without panic or overlap.
+    let weird: NineSlice = NineSlice { x: 0u16, y: 0u16, w: 10u16, h: 10u16, left: 8u8, right: 8u8, top: 7u8, bottom: 9u8 }
+    let n_w: u32 = tessellate_nine_slice(weird, ATLAS_DIM, ATLAS_DIM, 0.0f32, 0.0f32, 20.0f32, 20.0f32, 1.0f32, mut out)
+    assert_quads_partition(out, n_w, 0.0f32, 0.0f32, 20.0f32, 20.0f32)
+
+    // Degenerate / non-finite inputs emit 0 quads.
+    assert tessellate_nine_slice(panel, 0u32, ATLAS_DIM, 0.0f32, 0.0f32, 10.0f32, 10.0f32, 1.0f32, mut out) == 0u32
+    assert tessellate_nine_slice(panel, ATLAS_DIM, 0u32, 0.0f32, 0.0f32, 10.0f32, 10.0f32, 1.0f32, mut out) == 0u32
+    assert tessellate_nine_slice(nine_slice_empty(), ATLAS_DIM, ATLAS_DIM, 0.0f32, 0.0f32, 10.0f32, 10.0f32, 1.0f32, mut out) == 0u32
+    assert tessellate_nine_slice(panel, ATLAS_DIM, ATLAS_DIM, 0.0f32, 0.0f32, 0.0f32, 10.0f32, 1.0f32, mut out) == 0u32
+    assert tessellate_nine_slice(panel, ATLAS_DIM, ATLAS_DIM, 0.0f32, 0.0f32, -5.0f32, 10.0f32, 1.0f32, mut out) == 0u32
+    assert tessellate_nine_slice(panel, ATLAS_DIM, ATLAS_DIM, 0.0f32, 0.0f32, 10.0f32, 10.0f32, 0.0f32, mut out) == 0u32
+    let nan_v: f32 = 0.0f32 / 0.0f32
+    assert tessellate_nine_slice(panel, ATLAS_DIM, ATLAS_DIM, nan_v, 0.0f32, 10.0f32, 10.0f32, 1.0f32, mut out) == 0u32
+
+    // Sweep every canonical sprite across tiny, exact, and expanded rect sizes.
+    let sizes: [f32; 4] = [0.5f32, 3.0f32, 18.0f32, 144.0f32]
+    let sid: u32 = 0u32
+    while sid < SPRITE_COUNT {
+        let ns: NineSlice = sprite_slice(sid)
+        let wi: u64 = 0u64
+        while wi < 4u64 {
+            let hi: u64 = 0u64
+            while hi < 4u64 {
+                let rw: f32 = sizes[wi]
+                let rh: f32 = sizes[hi]
+                let cnt: u32 = tessellate_nine_slice(ns, ATLAS_DIM, ATLAS_DIM, 3.0f32, 5.0f32, rw, rh, 1.5f32, mut out)
+                assert_quads_partition(out, cnt, 3.0f32, 5.0f32, rw, rh)
+                hi += 1u64
+            }
+            wi += 1u64
+        }
+        sid += 1u32
+    }
+}
+
+test "presets_and_bcfg_round_trip" {
+    let vl: ThemeTokens = vanilla_light()
+    let vd: ThemeTokens = vanilla_dark()
+    let vh: ThemeTokens = vanilla_high_contrast()
+    let sd: ThemeTokens = studio_dark()
+    let sh: ThemeTokens = studio_high_contrast()
+
+    assert vl == resolve_theme(KitStyle.Vanilla, ThemeMode.Light)
+    assert vd == resolve_theme(KitStyle.Vanilla, ThemeMode.Dark)
+    assert vh == resolve_theme(KitStyle.Vanilla, ThemeMode.HighContrast)
+    assert sd == resolve_theme(KitStyle.Studio, ThemeMode.Dark)
+    assert sd == resolve_theme(KitStyle.Studio, ThemeMode.Light)
+    assert sh == resolve_theme(KitStyle.Studio, ThemeMode.HighContrast)
+
+    // Key spec color anchors.
+    assert vl.surface_bg == 0xC6C6C6FFu32
+    assert vl.text_primary == 0x404040FFu32
+    assert vl.slot_bg == 0x8B8B8BFFu32
+    assert vl.slot_bevel_dark == 0x373737FFu32
+    assert vl.slot_bevel_light == 0xFFFFFFFFu32
+    assert vl.tooltip_bg == 0x100010F0u32
+    assert vl.tooltip_border_top == 0x5000FF50u32
+    assert vl.tooltip_border_bottom == 0x28007F50u32
+    assert vl.slot_px == 18u8
+    assert vl.use_bevels
+
+    assert vd.surface_bg == 0x2D2F33FFu32
+    assert vd.bevel_light == 0x454950FFu32
+    assert vd.bevel_dark == 0x17181BFFu32
+    assert vd.border_outer == 0x0A0B0DFFu32
+    assert vd.text_primary == 0xE6E8ECFFu32
+    assert vd.slot_bg == 0x1F2024FFu32
+    assert vd.slot_bevel_light == 0x4A4D54FFu32
+
+    assert sd.surface_bg == 0x161616F2u32
+    assert sd.surface_1 == 0x242424FFu32
+    assert sd.surface_2 == 0x2E2E2EFFu32
+    assert sd.surface_3 == 0x3A3A3AFFu32
+    assert sd.accent == 0xDC1F3AFFu32
+    assert sd.border_focus == 0x3B5CF6FFu32
+    assert sd.radius_sm == 3u8 && sd.radius_md == 6u8 && sd.radius_lg == 8u8
+    assert sd.row_h == 28u8
+    assert !sd.use_bevels
+    // Studio contains zero pure #000000 panel/slot voids.
+    assert (sd.surface_bg >> 8u32) != 0u32
+    assert (sd.slot_bg >> 8u32) != 0u32
+    assert (sh.surface_bg >> 8u32) != 0u32
+    assert (sh.slot_bg >> 8u32) != 0u32
+
+    // Lossless encode -> decode round-trip across all 5 presets (starting from a different base).
+    assert decode_theme_bcfg(sd, encode_theme_bcfg(vl)) == vl
+    assert decode_theme_bcfg(vl, encode_theme_bcfg(vd)) == vd
+    assert decode_theme_bcfg(vl, encode_theme_bcfg(vh)) == vh
+    assert decode_theme_bcfg(vl, encode_theme_bcfg(sd)) == sd
+    assert decode_theme_bcfg(vl, encode_theme_bcfg(sh)) == sh
+
+    // Partial overrides + invalid hex/int/bool lines are safely ignored.
+    let patch: str = "# comment\r\n// slash comment\r\n\r\naccent = #112233\r\nsurface_bg=44556677\r\ntext_primary=#GGGGGG\r\nsurface_1=#12345\r\nsurface_2=#123456789\r\nsurface_3=nothex\r\nslot_px=20\r\npad_md=999\r\npad_lg=-4\r\nuse_bevels=false\r\nunknown_key=#AABBCC\r\nmalformed_no_equals\r\n"
+    let patched: ThemeTokens = decode_theme_bcfg(vl, patch)
+    assert patched.accent == 0x112233FFu32
+    assert patched.surface_bg == 0x44556677u32
+    assert patched.text_primary == vl.text_primary
+    assert patched.surface_1 == vl.surface_1
+    assert patched.surface_2 == vl.surface_2
+    assert patched.surface_3 == vl.surface_3
+    assert patched.slot_px == 20u8
+    assert patched.pad_md == vl.pad_md
+    assert patched.pad_lg == vl.pad_lg
+    assert !patched.use_bevels
+    assert patched.tooltip_bg == vl.tooltip_bg
+
+    // Distinct-value round-trip verifies every single key maps to its own distinct field.
+    let unique: ThemeTokens = ThemeTokens {
+        surface_bg: 0x01020304u32,
+        surface_1: 0x05060708u32,
+        surface_2: 0x090A0B0Cu32,
+        surface_3: 0x0D0E0F10u32,
+        bevel_light: 0x11121314u32,
+        bevel_dark: 0x15161718u32,
+        border_outer: 0x191A1B1Cu32,
+        border_inner: 0x1D1E1F20u32,
+        border_focus: 0x21222324u32,
+        text_primary: 0x25262728u32,
+        text_secondary: 0x292A2B2Cu32,
+        text_muted: 0x2D2E2F30u32,
+        text_disabled: 0x31323334u32,
+        text_shadow: 0x35363738u32,
+        accent: 0x393A3B3Cu32,
+        accent_hover: 0x3D3E3F40u32,
+        accent_text: 0x41424344u32,
+        success: 0x45464748u32,
+        warning: 0x494A4B4Cu32,
+        danger: 0x4D4E4F50u32,
+        slot_bg: 0x51525354u32,
+        slot_hover: 0x55565758u32,
+        slot_bevel_dark: 0x595A5B5Cu32,
+        slot_bevel_light: 0x5D5E5F60u32,
+        tooltip_bg: 0x61626364u32,
+        tooltip_border_top: 0x65666768u32,
+        tooltip_border_bottom: 0x696A6B6Cu32,
+        gauge_energy: 0x6D6E6F70u32,
+        gauge_heat: 0x71727374u32,
+        gauge_water: 0x75767778u32,
+        gauge_steam: 0x797A7B7Cu32,
+        radius_sm: 1u8,
+        radius_md: 2u8,
+        radius_lg: 3u8,
+        slot_px: 19u8,
+        pad_sm: 5u8,
+        pad_md: 6u8,
+        pad_lg: 7u8,
+        row_h: 29u8,
+        use_bevels: false,
+    }
+    assert decode_theme_bcfg(vl, encode_theme_bcfg(unique)) == unique
+
+    // Invalid boolean value is ignored.
+    let bad_bool: ThemeTokens = decode_theme_bcfg(vl, "use_bevels=maybe\n")
+    assert bad_bool.use_bevels == vl.use_bevels
+
+    // pack_rgba_le check.
+    assert pack_rgba_le(0x11223344u32) == 0x44332211u32
+}
+
+test "zero_alloc_hot_paths_budget" {
+    let checksum: u64 = zero_alloc_hot_paths()
+    assert checksum > 0u64
+}

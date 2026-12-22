@@ -1,0 +1,470 @@
+namespace input
+
+/// 0-based mouse button index for primary / left click (matches `marrow.Host.mouse_down`).
+pub const MOUSE_BTN_LEFT: u32 = 0u32
+/// 0-based mouse button index for secondary / right click.
+pub const MOUSE_BTN_RIGHT: u32 = 1u32
+/// 0-based mouse button index for middle click.
+pub const MOUSE_BTN_MIDDLE: u32 = 2u32
+/// Sentinel slot index indicating a pointer click outside all container slots.
+pub const SLOT_OUTSIDE: u32 = 0xFFFF_FFFFu32
+/// Number of vanilla Minecraft hotbar slots (`0..9`).
+pub const HOTBAR_SLOTS: u32 = 9u32
+
+/// Semantic Minecraft container slot interaction emitted by `SlotGesture`.
+@derive(Copy, Eq)
+pub enum SlotActionKind {
+    /// Left-click a slot with an empty cursor to pick up its entire stack.
+    PickupAll,
+    /// Right-click a slot with an empty cursor to pick up half of its stack (rounded up).
+    PickupHalf,
+    /// Left-click a slot with a held stack to place all items (or swap with the slot).
+    PlaceAll,
+    /// Right-click a slot with a held stack to place one item.
+    PlaceOne,
+    /// Shift-click a slot to quick-move its stack to the opposite inventory section.
+    QuickMove,
+    /// Swap the hovered slot with a numbered hotbar slot (`0..8`).
+    SwapHotbar,
+    /// Middle-click a slot in creative mode to clone a full stack onto the cursor.
+    CloneCreative,
+    /// Drop a single item from the hovered slot (or right-click outside with a held stack).
+    DropOne,
+    /// Drop an entire stack (`Ctrl+Q` on a slot, or left-click outside with a held stack).
+    DropStack,
+    /// Drag-distribute the cursor stack across two or more deduplicated visited slots.
+    QuickCraft,
+    /// Double-left-click a slot to gather all matching stacks into the cursor.
+    PickupAllMatching,
+}
+
+/// Active drag distribution mode during a `SlotGesture`.
+@derive(Copy, Eq)
+pub enum DragMode {
+    /// No drag gesture is active.
+    None,
+    /// Left-drag: split the cursor stack evenly across all visited slots.
+    EvenSplit,
+    /// Right-drag: place exactly `1` item into each visited slot (capped at `cursor_amt`).
+    SingleEach,
+    /// Middle-drag (creative): place a full clone of the cursor stack into each visited slot.
+    Clone,
+}
+
+/// Resolved container slot action returned when a gesture completes.
+pub struct SlotAction {
+    /// `true` when the gesture produced an executable container action (`false` on no-op/cancel).
+    pub valid: bool
+    /// Kind of container slot action to perform.
+    pub kind: SlotActionKind
+    /// Primary slot index targeted (`SLOT_OUTSIDE` when clicking outside the container).
+    pub slot: u32
+    /// 0-based mouse button index (`0` left, `1` right, `2` middle), or hotbar index (`0..8`) for `SwapHotbar`.
+    pub button: u32
+    /// Drag distribution mode when `kind == SlotActionKind.QuickCraft` (`DragMode.None` otherwise).
+    pub drag_mode: DragMode
+    /// Deduplicated slot indices visited during a `QuickCraft` drag (in visit order).
+    pub slots: Vec<u32>
+    /// Items allocated per slot for `QuickCraft` (`0` for non-drag actions).
+    pub per_slot: i64
+    /// Items remaining on the cursor after `QuickCraft` (`cursor_amt` for non-drag actions).
+    pub remainder: i64
+}
+
+/// Returns an invalid/no-op `SlotAction`.
+priv fn invalid_action() -> SlotAction {
+    SlotAction {
+        valid: false,
+        kind: SlotActionKind.PickupAll,
+        slot: SLOT_OUTSIDE,
+        button: 0u32,
+        drag_mode: DragMode.None,
+        slots: Vec.new<u32>(),
+        per_slot: 0i64,
+        remainder: 0i64,
+    }
+}
+
+/// Computes `(per_slot, remainder)` for distributing `cursor_amt` across `slot_count` slots.
+/// For conservative modes (`DragMode.EvenSplit`, `DragMode.SingleEach`, `DragMode.None`),
+/// strictly satisfies `per_slot * slot_count + remainder == cursor_amt` (with `per_slot >= 0`
+/// and `remainder >= 0` whenever `cursor_amt >= 0`). For `DragMode.SingleEach`, when
+/// `slot_count > cursor_amt`, returns `(0, cursor_amt)` so the invariant holds without a
+/// negative remainder (`SlotGesture.on_hover` also caps `visited_slots` at `cursor_amt`).
+/// For creative `DragMode.Clone`, returns `(cursor_amt, cursor_amt)` when both are positive
+/// (cloning does not consume the cursor stack).
+pub fn compute_split(cursor_amt: i64, slot_count: u32, mode: DragMode) -> (i64, i64) {
+    if slot_count == 0u32 || cursor_amt <= 0i64 {
+        return (0i64, cursor_amt)
+    }
+    let cnt: i64 = slot_count.to_i64()
+    match mode {
+        DragMode.None => (0i64, cursor_amt),
+        DragMode.EvenSplit => {
+            let per: i64 = cursor_amt / cnt
+            let rem: i64 = cursor_amt - per * cnt
+            (per, rem)
+        },
+        DragMode.SingleEach => {
+            if cursor_amt >= cnt {
+                (1i64, cursor_amt - cnt)
+            } else {
+                (0i64, cursor_amt)
+            }
+        },
+        DragMode.Clone => (cursor_amt, cursor_amt),
+    }
+}
+
+/// Stateful Minecraft container slot click and drag-split gesture state machine.
+pub struct SlotGesture {
+    /// `true` while a drag gesture is actively tracking hovered slots.
+    pub dragging: bool
+    /// Current drag distribution mode (`DragMode.None` when not dragging).
+    pub mode: DragMode
+    /// Deduplicated slot indices visited during the active drag, in visit order.
+    pub visited_slots: Vec<u32>
+    /// `true` between `on_mouse_down` and `on_mouse_up` / `cancel`.
+    pub pressed: bool
+    /// Initial slot pressed on `on_mouse_down`.
+    pub start_slot: u32
+    /// 0-based mouse button pressed on `on_mouse_down`.
+    pub button: u32
+    /// Modifier bitmask (`MOD_*`) captured on `on_mouse_down`.
+    pub mods: u8
+    /// Cursor stack amount captured on `on_mouse_down` (clamped `>= 0`).
+    pub cursor_amt: i64
+    /// Slot index of the most recent completed single left-click (for double-click gather).
+    pub last_click_slot: u32
+    /// Timestamp in milliseconds of the most recent completed single left-click.
+    pub last_click_ms: u64
+    /// Whether `last_click_slot` / `last_click_ms` is armed for `PickupAllMatching`.
+    pub has_last_click: bool
+}
+
+/// Creates an idle `SlotGesture` with no active press or drag.
+pub fn SlotGesture.new() -> SlotGesture {
+    SlotGesture {
+        dragging: false,
+        mode: DragMode.None,
+        visited_slots: Vec.new<u32>(),
+        pressed: false,
+        start_slot: SLOT_OUTSIDE,
+        button: 0u32,
+        mods: MOD_NONE,
+        cursor_amt: 0i64,
+        last_click_slot: SLOT_OUTSIDE,
+        last_click_ms: 0u64,
+        has_last_click: false,
+    }
+}
+
+/// Returns `true` when `slot` is already present in `g.visited_slots`.
+priv fn contains_slot(visited: Vec<u32>, slot: u32) -> bool {
+    let i: u64 = 0u64
+    let n: u64 = visited.len()
+    while i < n {
+        if visited[i] == slot {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Cancels any active press or drag gesture without producing a `SlotAction`.
+/// Preserves the backing capacity of `visited_slots` for subsequent drags.
+pub fn SlotGesture.cancel(mut g: SlotGesture) {
+    g.dragging = false
+    g.mode = DragMode.None
+    g.pressed = false
+    g.cursor_amt = 0i64
+    g.visited_slots.clear()
+}
+
+/// Begins a container mouse gesture on `slot` with 0-based button `btn`, modifier mask `mods`,
+/// and current cursor stack count `cursor_amt`.
+/// When `slot != SLOT_OUTSIDE`, `cursor_amt > 0`, and Shift is not held, initiates drag
+/// tracking (`EvenSplit` for left, `SingleEach` for right, `Clone` for middle) with `slot`
+/// recorded as the first visited slot.
+pub fn SlotGesture.on_mouse_down(mut g: SlotGesture, slot: u32, btn: u32, mods: u8, cursor_amt: i64) {
+    g.visited_slots.clear()
+    let clamped_amt: i64 = if cursor_amt < 0i64 { 0i64 } else { cursor_amt }
+    let masked_mods: u8 = mods & MOD_MASK
+    g.pressed = true
+    g.start_slot = slot
+    g.button = btn
+    g.mods = masked_mods
+    g.cursor_amt = clamped_amt
+    if slot != SLOT_OUTSIDE && clamped_amt > 0i64 && (masked_mods & MOD_SHIFT) == 0u8 {
+        if btn == MOUSE_BTN_LEFT {
+            g.dragging = true
+            g.mode = DragMode.EvenSplit
+            g.visited_slots.push(slot)
+            return
+        }
+        if btn == MOUSE_BTN_RIGHT {
+            g.dragging = true
+            g.mode = DragMode.SingleEach
+            g.visited_slots.push(slot)
+            return
+        }
+        if btn == MOUSE_BTN_MIDDLE {
+            g.dragging = true
+            g.mode = DragMode.Clone
+            g.visited_slots.push(slot)
+            return
+        }
+    }
+    g.dragging = false
+    g.mode = DragMode.None
+}
+
+/// Records `slot` as visited during an active drag, returning `true` if `slot` was newly added.
+/// Returns `false` when not dragging, when `slot == SLOT_OUTSIDE`, when `slot` was already
+/// visited, when `visited_slots.len() >= max_slots`, or (for `DragMode.SingleEach`) when
+/// `visited_slots.len() >= cursor_amt`.
+pub fn SlotGesture.on_hover(mut g: SlotGesture, slot: u32, max_slots: u32) -> bool {
+    if !g.dragging || g.mode == DragMode.None || slot == SLOT_OUTSIDE {
+        return false
+    }
+    let cur_len: u64 = g.visited_slots.len()
+    if cur_len >= max_slots.to_u64() {
+        return false
+    }
+    if g.mode == DragMode.SingleEach && (g.cursor_amt <= 0i64 || cur_len >= g.cursor_amt.to_u64()) {
+        return false
+    }
+    if contains_slot(g.visited_slots, slot) {
+        return false
+    }
+    g.visited_slots.push(slot)
+    true
+}
+
+/// Copies all elements of `src` into a fresh `Vec<u32>`.
+priv fn copy_slots(src: Vec<u32>) -> Vec<u32> {
+    let n: u64 = src.len()
+    let out: Vec<u32> = Vec.with_capacity<u32>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(src[i])
+        i += 1u64
+    }
+    out
+}
+
+/// Completes the active mouse gesture (optionally tracking double-click timing when
+/// `check_double` is `true`) and resets `g` back to idle.
+priv fn finish_mouse_up(mut g: SlotGesture, check_double: bool, now_ms: u64) -> SlotAction {
+    if !g.pressed {
+        g.dragging = false
+        g.mode = DragMode.None
+        g.visited_slots.clear()
+        return invalid_action()
+    }
+    let dragging: bool = g.dragging
+    let mode: DragMode = g.mode
+    let slot: u32 = g.start_slot
+    let btn: u32 = g.button
+    let mods: u8 = g.mods
+    let amt: i64 = g.cursor_amt
+
+    if dragging && g.visited_slots.len() >= 2u64 && mode != DragMode.None {
+        let count: u32 = g.visited_slots.len().to_u32()
+        let (per, rem): (i64, i64) = compute_split(amt, count, mode)
+        let slots: Vec<u32> = copy_slots(g.visited_slots)
+        g.dragging = false
+        g.mode = DragMode.None
+        g.pressed = false
+        g.cursor_amt = 0i64
+        g.visited_slots.clear()
+        g.has_last_click = false
+        return SlotAction {
+            valid: true,
+            kind: SlotActionKind.QuickCraft,
+            slot: slot,
+            button: btn,
+            drag_mode: mode,
+            slots: move slots,
+            per_slot: per,
+            remainder: rem,
+        }
+    }
+
+    g.dragging = false
+    g.mode = DragMode.None
+    g.pressed = false
+    g.cursor_amt = 0i64
+    g.visited_slots.clear()
+
+    if slot == SLOT_OUTSIDE {
+        g.has_last_click = false
+        if amt <= 0i64 {
+            return invalid_action()
+        }
+        if btn == MOUSE_BTN_LEFT {
+            return SlotAction {
+                valid: true,
+                kind: SlotActionKind.DropStack,
+                slot: SLOT_OUTSIDE,
+                button: btn,
+                drag_mode: DragMode.None,
+                slots: Vec.new<u32>(),
+                per_slot: 0i64,
+                remainder: 0i64,
+            }
+        }
+        if btn == MOUSE_BTN_RIGHT {
+            return SlotAction {
+                valid: true,
+                kind: SlotActionKind.DropOne,
+                slot: SLOT_OUTSIDE,
+                button: btn,
+                drag_mode: DragMode.None,
+                slots: Vec.new<u32>(),
+                per_slot: 0i64,
+                remainder: amt - 1i64,
+            }
+        }
+        return invalid_action()
+    }
+
+    if (mods & MOD_SHIFT) != 0u8 && (btn == MOUSE_BTN_LEFT || btn == MOUSE_BTN_RIGHT) {
+        g.has_last_click = false
+        return SlotAction {
+            valid: true,
+            kind: SlotActionKind.QuickMove,
+            slot: slot,
+            button: btn,
+            drag_mode: DragMode.None,
+            slots: Vec.new<u32>(),
+            per_slot: 0i64,
+            remainder: amt,
+        }
+    }
+
+    if btn == MOUSE_BTN_MIDDLE {
+        g.has_last_click = false
+        return SlotAction {
+            valid: true,
+            kind: SlotActionKind.CloneCreative,
+            slot: slot,
+            button: btn,
+            drag_mode: DragMode.None,
+            slots: Vec.new<u32>(),
+            per_slot: 0i64,
+            remainder: amt,
+        }
+    }
+
+    if btn == MOUSE_BTN_LEFT {
+        if check_double {
+            if g.has_last_click
+                && g.last_click_slot == slot
+                && now_ms >= g.last_click_ms
+                && (now_ms - g.last_click_ms) <= DOUBLE_TAP_MS
+            {
+                g.has_last_click = false
+                g.last_click_slot = slot
+                g.last_click_ms = now_ms
+                return SlotAction {
+                    valid: true,
+                    kind: SlotActionKind.PickupAllMatching,
+                    slot: slot,
+                    button: btn,
+                    drag_mode: DragMode.None,
+                    slots: Vec.new<u32>(),
+                    per_slot: 0i64,
+                    remainder: amt,
+                }
+            }
+            g.has_last_click = true
+            g.last_click_slot = slot
+            g.last_click_ms = now_ms
+        }
+        let kind: SlotActionKind = if amt > 0i64 { SlotActionKind.PlaceAll } else { SlotActionKind.PickupAll }
+        return SlotAction {
+            valid: true,
+            kind: kind,
+            slot: slot,
+            button: btn,
+            drag_mode: DragMode.None,
+            slots: Vec.new<u32>(),
+            per_slot: 0i64,
+            remainder: amt,
+        }
+    }
+
+    if btn == MOUSE_BTN_RIGHT {
+        g.has_last_click = false
+        let kind: SlotActionKind = if amt > 0i64 { SlotActionKind.PlaceOne } else { SlotActionKind.PickupHalf }
+        return SlotAction {
+            valid: true,
+            kind: kind,
+            slot: slot,
+            button: btn,
+            drag_mode: DragMode.None,
+            slots: Vec.new<u32>(),
+            per_slot: 0i64,
+            remainder: amt,
+        }
+    }
+
+    g.has_last_click = false
+    invalid_action()
+}
+
+/// Finishes the active mouse gesture, resetting `g` to idle and returning the resolved `SlotAction`.
+/// If two or more slots were visited during a drag, emits `SlotActionKind.QuickCraft` with
+/// `per_slot` and `remainder` from `compute_split`; otherwise resolves the single-slot click.
+pub fn SlotGesture.on_mouse_up(mut g: SlotGesture) -> SlotAction {
+    finish_mouse_up(mut g, false, 0u64)
+}
+
+/// Finishes the active mouse gesture at timestamp `now_ms`, additionally promoting two rapid
+/// single left-clicks on the same slot (within `DOUBLE_TAP_MS`) to `PickupAllMatching`.
+pub fn SlotGesture.on_mouse_up_at(mut g: SlotGesture, now_ms: u64) -> SlotAction {
+    finish_mouse_up(mut g, true, now_ms)
+}
+
+/// Builds a `SwapHotbar` action for swapping `slot` with 0-based `hotbar_idx` (`0..9`).
+/// Returns an action with `valid = false` if `slot == SLOT_OUTSIDE` or `hotbar_idx >= HOTBAR_SLOTS`.
+pub fn SlotGesture.hotbar_swap(slot: u32, hotbar_idx: u32) -> SlotAction {
+    if slot == SLOT_OUTSIDE || hotbar_idx >= HOTBAR_SLOTS {
+        return invalid_action()
+    }
+    SlotAction {
+        valid: true,
+        kind: SlotActionKind.SwapHotbar,
+        slot: slot,
+        button: hotbar_idx,
+        drag_mode: DragMode.None,
+        slots: Vec.new<u32>(),
+        per_slot: 0i64,
+        remainder: 0i64,
+    }
+}
+
+/// Builds a drop action for the drop key (`Q`) pressed over `slot`: `DropStack` when
+/// `MOD_CTRL` is set in `mods`, otherwise `DropOne`.
+pub fn SlotGesture.drop_key(slot: u32, mods: u8) -> SlotAction {
+    if slot == SLOT_OUTSIDE {
+        return invalid_action()
+    }
+    let kind: SlotActionKind = if (mods & MOD_CTRL) != 0u8 {
+        SlotActionKind.DropStack
+    } else {
+        SlotActionKind.DropOne
+    }
+    SlotAction {
+        valid: true,
+        kind: kind,
+        slot: slot,
+        button: 0u32,
+        drag_mode: DragMode.None,
+        slots: Vec.new<u32>(),
+        per_slot: 0i64,
+        remainder: 0i64,
+    }
+}

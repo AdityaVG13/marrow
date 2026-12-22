@@ -1,0 +1,177 @@
+namespace anim
+
+/// Static definition of one bone in a strictly topologically ordered `Skeleton`.
+/// Root bones set `parent = -1`; child bones must satisfy `0 <= parent < i`.
+@derive(Copy)
+pub struct BoneDef {
+    /// `XXH64` (seed `0`) hash of the bone name.
+    pub name_hash: u64
+    /// Parent bone index (`-1` for roots; strictly less than this bone's index otherwise).
+    pub parent: i16
+    /// Model-space pivot X coordinate (joint rotation and scale center).
+    pub pivot_x: f32
+    /// Model-space pivot Y coordinate (joint rotation and scale center).
+    pub pivot_y: f32
+    /// Model-space pivot Z coordinate (joint rotation and scale center).
+    pub pivot_z: f32
+    /// Default bind-pose rotation quaternion around the pivot.
+    pub bind_rot: Quat
+    /// Default bind-pose scale `(sx, sy, sz)` around the pivot.
+    pub bind_scale: (f32, f32, f32)
+}
+
+/// Hierarchical skeletal rig containing up to `MAX_BONES` (`256`) bones in topological order.
+pub struct Skeleton {
+    /// Bone definitions ordered so every parent precedes its children (`parent < i`).
+    pub bones: Vec<BoneDef>
+}
+
+/// Structure-of-arrays local pose buffer holding per-bone translation, rotation, and scale.
+/// Translation is an offset added after rotating and scaling around each bone's pivot.
+pub struct Pose {
+    /// Per-bone translation offset `[dx, dy, dz]`.
+    pub pos: Vec<[f32; 3]>
+    /// Per-bone local rotation quaternion around its pivot.
+    pub rot: Vec<Quat>
+    /// Per-bone local scale `[sx, sy, sz]` around its pivot.
+    pub scale: Vec<[f32; 3]>
+}
+
+/// Returns the minimum of two `u64` values.
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+/// Returns the minimum shared length across a `Pose`'s three SoA buffers.
+priv fn pose_len(p: Pose) -> u64 {
+    min_u64(p.pos.len(), min_u64(p.rot.len(), p.scale.len()))
+}
+
+/// Returns `true` when `skel` has at most `MAX_BONES` bones and strictly valid parent
+/// links (`parent == -1` or `0 <= parent < i`) for every bone `i`.
+pub fn skeleton_is_valid(skel: Skeleton) -> bool {
+    let n: u64 = skel.bones.len()
+    if n > MAX_BONES {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let p: i16 = skel.bones[i].parent
+        if p < -1i16 || (p >= 0i16 && p.to_u64() >= i) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Looks up the first bone index in `skel` matching `name_hash`, or `.None` if absent.
+pub fn skeleton_find_bone(skel: Skeleton, name_hash: u64) -> Option<u32> {
+    let n: u64 = skel.bones.len()
+    let i: u64 = 0u64
+    while i < n {
+        if skel.bones[i].name_hash == name_hash {
+            return .Some(i.to_u32())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Allocates a `Pose` sized to `skel.bones.len()` and initialized to its bind transforms
+/// (`pos = [0, 0, 0]`, `rot = bind_rot`, `scale = bind_scale`).
+pub fn pose_bind(skel: Skeleton) -> Pose {
+    let n: u64 = skel.bones.len()
+    let pos: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(n)
+    let rot: Vec<Quat> = Vec.with_capacity<Quat>(n)
+    let scale: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b: BoneDef = skel.bones[i]
+        pos.push([0.0f32, 0.0f32, 0.0f32])
+        rot.push(b.bind_rot)
+        scale.push([b.bind_scale.0, b.bind_scale.1, b.bind_scale.2])
+        i += 1u64
+    }
+    Pose { pos: pos, rot: rot, scale: scale }
+}
+
+/// Resets an existing `Pose` in place to `skel`'s bind transforms with zero heap allocations.
+pub fn pose_reset_bind(skel: Skeleton, mut out: Pose) {
+    let n: u64 = min_u64(skel.bones.len(), pose_len(out))
+    let i: u64 = 0u64
+    while i < n {
+        let b: BoneDef = skel.bones[i]
+        out.pos[i] = [0.0f32, 0.0f32, 0.0f32]
+        out.rot[i] = b.bind_rot
+        out.scale[i] = [b.bind_scale.0, b.bind_scale.1, b.bind_scale.2]
+        i += 1u64
+    }
+}
+
+/// Evaluates world/model-space skinning matrices for `skel` under `pose` into `out_mats`
+/// and returns the number of bones written.
+///
+/// For each bone `i`, computes the pivot-relative local transform
+/// `L_i = T(pivot + pos) * R(rot) * S(scale) * T(-pivot)` and chains `out_mats[parent] * L_i`
+/// in a single flat topological loop (zero recursion, zero heap allocations). Populate `pose`
+/// via `pose_bind` or `pose_reset_bind` when starting from `bind_rot` and `bind_scale`.
+pub fn solve_world_palette(skel: Skeleton, pose: Pose, mut out_mats: [Mat3x4]) -> u32 {
+    let count: u64 = min_u64(
+        min_u64(skel.bones.len(), pose_len(pose)),
+        min_u64(out_mats.len(), MAX_BONES),
+    )
+    let i: u64 = 0u64
+    while i < count {
+        let b: BoneDef = skel.bones[i]
+        let t: [f32; 3] = pose.pos[i]
+        let s: [f32; 3] = pose.scale[i]
+        let rs: Mat3x4 = mat3x4_from_trs(0.0f32, 0.0f32, 0.0f32, pose.rot[i], s[0], s[1], s[2])
+        let px: f32 = b.pivot_x
+        let py: f32 = b.pivot_y
+        let pz: f32 = b.pivot_z
+        let tx: f32 = px + t[0] - (rs.r0[0] * px + rs.r0[1] * py + rs.r0[2] * pz)
+        let ty: f32 = py + t[1] - (rs.r1[0] * px + rs.r1[1] * py + rs.r1[2] * pz)
+        let tz: f32 = pz + t[2] - (rs.r2[0] * px + rs.r2[1] * py + rs.r2[2] * pz)
+        let local: Mat3x4 = Mat3x4 {
+            r0: [rs.r0[0], rs.r0[1], rs.r0[2], tx]
+            r1: [rs.r1[0], rs.r1[1], rs.r1[2], ty]
+            r2: [rs.r2[0], rs.r2[1], rs.r2[2], tz]
+        }
+        let parent: i16 = b.parent
+        if parent >= 0i16 && parent.to_u64() < i {
+            out_mats[i] = mat3x4_mul(out_mats[parent.to_u64()], local)
+        } else {
+            out_mats[i] = local
+        }
+        i += 1u64
+    }
+    count.to_u32()
+}
+
+/// Blends poses `a` (`alpha = 0`) and `b` (`alpha = 1`) into `out` in place with zero heap
+/// allocations, using linear interpolation for position/scale and shortest-arc `quat_slerp`
+/// for rotation. Clamps `alpha` to `[0.0, 1.0]`.
+pub fn blend_poses(a: Pose, b: Pose, alpha: f32, mut out: Pose) {
+    let t: f32 = math.clamp01(alpha)
+    let count: u64 = min_u64(pose_len(a), min_u64(pose_len(b), pose_len(out)))
+    let i: u64 = 0u64
+    while i < count {
+        let pa: [f32; 3] = a.pos[i]
+        let pb: [f32; 3] = b.pos[i]
+        let sa: [f32; 3] = a.scale[i]
+        let sb: [f32; 3] = b.scale[i]
+        out.pos[i] = [
+            math.lerp(pa[0], pb[0], t),
+            math.lerp(pa[1], pb[1], t),
+            math.lerp(pa[2], pb[2], t),
+        ]
+        out.rot[i] = quat_slerp(a.rot[i], b.rot[i], t)
+        out.scale[i] = [
+            math.lerp(sa[0], sb[0], t),
+            math.lerp(sa[1], sb[1], t),
+            math.lerp(sa[2], sb[2], t),
+        ]
+        i += 1u64
+    }
+}

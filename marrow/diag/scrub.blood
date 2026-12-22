@@ -1,0 +1,393 @@
+namespace diag
+
+priv const REDACTED_TOKEN: str = "<redacted>"
+priv const REDACTED_USER: str = "<user>"
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || (b >= 48u8 && b <= 57u8)
+}
+
+priv fn is_ident_char(b: u8) -> bool {
+    is_ascii_alnum(b) || b == '_'
+}
+
+priv fn is_hspace(b: u8) -> bool {
+    b == 32u8 || b == 9u8
+}
+
+priv fn is_token_char(b: u8) -> bool {
+    if b <= 32u8 || b == 127u8 {
+        return false
+    }
+    b != 34u8
+        && b != 39u8
+        && b != ','
+        && b != ';'
+        && b != ')'
+        && b != ']'
+        && b != '}'
+        && b != '<'
+        && b != '>'
+        && b != 92u8
+}
+
+priv fn is_path_user_char(b: u8) -> bool {
+    if b <= 32u8 || b == 127u8 {
+        return false
+    }
+    b != '/'
+        && b != 92u8
+        && b != ':'
+        && b != '*'
+        && b != '?'
+        && b != 34u8
+        && b != 39u8
+        && b != '<'
+        && b != '>'
+        && b != '|'
+        && b != ','
+        && b != ';'
+        && b != ')'
+        && b != ']'
+        && b != '}'
+}
+
+priv fn is_word_boundary_before(raw: [u8], i: u64) -> bool {
+    i == 0u64 || !is_ident_char(raw[i - 1u64])
+}
+
+priv fn is_root_path_boundary_before(raw: [u8], i: u64) -> bool {
+    if i == 0u64 {
+        return true
+    }
+    let prev: u8 = raw[i - 1u64]
+    !is_ascii_alnum(prev) && prev != '_' && prev != '-' && prev != '.'
+}
+
+priv fn matches_lit_icase(raw: [u8], pos: u64, lit: [u8]) -> bool {
+    let m: u64 = lit.len()
+    if pos + m > raw.len() {
+        return false
+    }
+    let j: u64 = 0u64
+    while j < m {
+        if ascii_lower(raw[pos + j]) != ascii_lower(lit[j]) {
+            return false
+        }
+        j += 1u64
+    }
+    true
+}
+
+priv fn matches_lit_exact(raw: [u8], pos: u64, lit: [u8]) -> bool {
+    let m: u64 = lit.len()
+    if pos + m > raw.len() {
+        return false
+    }
+    let j: u64 = 0u64
+    while j < m {
+        if raw[pos + j] != lit[j] {
+            return false
+        }
+        j += 1u64
+    }
+    true
+}
+
+priv fn try_scrub_bearer(raw: [u8], i: u64, mut out: std.bytes.Bytes) -> u64 {
+    let lit: [u8] = "bearer"
+    if !is_word_boundary_before(raw, i) || !matches_lit_icase(raw, i, lit) {
+        return 0u64
+    }
+    let n: u64 = raw.len()
+    let p: u64 = i + 6u64
+    if p >= n || !is_hspace(raw[p]) {
+        return 0u64
+    }
+    while p < n && is_hspace(raw[p]) {
+        p += 1u64
+    }
+    let tok_end: u64 = p
+    while tok_end < n && is_token_char(raw[tok_end]) {
+        tok_end += 1u64
+    }
+    if tok_end == p {
+        return 0u64
+    }
+    out.push_bytes(raw[i..p])
+    out.push_str(REDACTED_TOKEN)
+    tok_end - i
+}
+
+priv fn try_scrub_access_token(raw: [u8], i: u64, mut out: std.bytes.Bytes) -> u64 {
+    let lit: [u8] = "accesstoken"
+    if !is_word_boundary_before(raw, i) || !matches_lit_icase(raw, i, lit) {
+        return 0u64
+    }
+    let n: u64 = raw.len()
+    let p: u64 = i + 11u64
+    if p >= n {
+        return 0u64
+    }
+    if raw[p] == '=' {
+        p += 1u64
+    } else if is_hspace(raw[p]) {
+        while p < n && is_hspace(raw[p]) {
+            p += 1u64
+        }
+    } else {
+        return 0u64
+    }
+    if p >= n {
+        return 0u64
+    }
+    if raw[p] == 34u8 || raw[p] == 39u8 {
+        let quote: u8 = raw[p]
+        let vstart: u64 = p + 1u64
+        let vend: u64 = vstart
+        while vend < n && raw[vend] != quote && raw[vend] != 10u8 && raw[vend] != 13u8 {
+            if raw[vend] == 92u8 && vend + 1u64 < n {
+                vend += 2u64
+            } else {
+                vend += 1u64
+            }
+        }
+        if vend == vstart || vend >= n || raw[vend] != quote {
+            return 0u64
+        }
+        let red_bytes: [u8] = REDACTED_TOKEN
+        if vend - vstart == red_bytes.len() && matches_lit_exact(raw, vstart, red_bytes) {
+            return 0u64
+        }
+        out.push_bytes(raw[i..vstart])
+        out.push_str(REDACTED_TOKEN)
+        out.push_byte(quote)
+        return (vend + 1u64) - i
+    }
+    let tok_end: u64 = p
+    while tok_end < n && is_token_char(raw[tok_end]) {
+        tok_end += 1u64
+    }
+    if tok_end == p {
+        return 0u64
+    }
+    out.push_bytes(raw[i..p])
+    out.push_str(REDACTED_TOKEN)
+    tok_end - i
+}
+
+priv fn try_scrub_json_token(raw: [u8], i: u64, mut out: std.bytes.Bytes) -> u64 {
+    let lit: [u8] = "token"
+    if !matches_lit_icase(raw, i, lit) {
+        return 0u64
+    }
+    let n: u64 = raw.len()
+    let p: u64 = i + 5u64
+    if p >= n || raw[p] != 34u8 {
+        return 0u64
+    }
+    p += 1u64
+    while p < n && is_hspace(raw[p]) {
+        p += 1u64
+    }
+    if p >= n || raw[p] != ':' {
+        return 0u64
+    }
+    p += 1u64
+    while p < n && is_hspace(raw[p]) {
+        p += 1u64
+    }
+    if p >= n || raw[p] != 34u8 {
+        return 0u64
+    }
+    let vstart: u64 = p + 1u64
+    let vend: u64 = vstart
+    while vend < n && raw[vend] != 34u8 && raw[vend] != 10u8 && raw[vend] != 13u8 {
+        if raw[vend] == 92u8 && vend + 1u64 < n {
+            vend += 2u64
+        } else {
+            vend += 1u64
+        }
+    }
+    if vend == vstart || vend >= n || raw[vend] != 34u8 {
+        return 0u64
+    }
+    let red_bytes: [u8] = REDACTED_TOKEN
+    if vend - vstart == red_bytes.len() && matches_lit_exact(raw, vstart, red_bytes) {
+        return 0u64
+    }
+    out.push_bytes(raw[i..vstart])
+    out.push_str(REDACTED_TOKEN)
+    out.push_byte(34u8)
+    (vend + 1u64) - i
+}
+
+priv fn try_scrub_prefixed_secret(raw: [u8], i: u64, mut out: std.bytes.Bytes) -> u64 {
+    if !is_word_boundary_before(raw, i) {
+        return 0u64
+    }
+    if i > 0u64 && raw[i - 1u64] == '-' {
+        return 0u64
+    }
+    let ghp: [u8] = "ghp_"
+    let gho: [u8] = "gho_"
+    let sk: [u8] = "sk-"
+    let prefix_len: u64 = 0u64
+    let min_body: u64 = 1u64
+    if matches_lit_exact(raw, i, ghp) || matches_lit_exact(raw, i, gho) {
+        prefix_len = 4u64
+        min_body = 1u64
+    } else if matches_lit_exact(raw, i, sk) {
+        prefix_len = 3u64
+        min_body = 3u64
+    } else {
+        return 0u64
+    }
+    let n: u64 = raw.len()
+    let body_start: u64 = i + prefix_len
+    let end: u64 = body_start
+    while end < n && is_token_char(raw[end]) {
+        end += 1u64
+    }
+    if end - body_start < min_body {
+        return 0u64
+    }
+    out.push_str(REDACTED_TOKEN)
+    end - i
+}
+
+priv fn try_scrub_win_home(raw: [u8], i: u64, mut out: std.bytes.Bytes) -> u64 {
+    let n: u64 = raw.len()
+    if i + 9u64 > n || !is_ascii_alpha(raw[i]) || raw[i + 1u64] != ':' {
+        return 0u64
+    }
+    if i > 0u64 && is_ascii_alnum(raw[i - 1u64]) {
+        return 0u64
+    }
+    let users: [u8] = "users"
+    let sep: u8 = raw[i + 2u64]
+    if sep == 92u8 && i + 11u64 <= n && raw[i + 3u64] == 92u8 {
+        // Pre-escaped Windows path: `C:\\Users\\<name>\\`
+        if matches_lit_icase(raw, i + 4u64, users)
+            && raw[i + 9u64] == 92u8
+            && raw[i + 10u64] == 92u8
+        {
+            let ustart: u64 = i + 11u64
+            let uend: u64 = ustart
+            while uend < n && is_path_user_char(raw[uend]) {
+                uend += 1u64
+            }
+            if uend > ustart {
+                out.push_bytes(raw[i..ustart])
+                out.push_str(REDACTED_USER)
+                return uend - i
+            }
+        }
+        return 0u64
+    }
+    if sep != 92u8 && sep != '/' {
+        return 0u64
+    }
+    if !matches_lit_icase(raw, i + 3u64, users) || raw[i + 8u64] != sep {
+        return 0u64
+    }
+    let ustart: u64 = i + 9u64
+    let uend: u64 = ustart
+    while uend < n && is_path_user_char(raw[uend]) {
+        uend += 1u64
+    }
+    if uend == ustart {
+        return 0u64
+    }
+    out.push_bytes(raw[i..ustart])
+    out.push_str(REDACTED_USER)
+    uend - i
+}
+
+priv fn try_scrub_unix_home(raw: [u8], i: u64, mut out: std.bytes.Bytes) -> u64 {
+    if !is_root_path_boundary_before(raw, i) || raw[i] != '/' {
+        return 0u64
+    }
+    let mac_lit: [u8] = "/Users/"
+    let lin_lit: [u8] = "/home/"
+    let prefix_len: u64 = 0u64
+    if matches_lit_exact(raw, i, mac_lit) {
+        prefix_len = 7u64
+    } else if matches_lit_exact(raw, i, lin_lit) {
+        prefix_len = 6u64
+    } else {
+        return 0u64
+    }
+    let n: u64 = raw.len()
+    let ustart: u64 = i + prefix_len
+    let uend: u64 = ustart
+    while uend < n && is_path_user_char(raw[uend]) {
+        uend += 1u64
+    }
+    if uend == ustart {
+        return 0u64
+    }
+    if uend < n && raw[uend] == ':' {
+        return 0u64
+    }
+    out.push_bytes(raw[i..ustart])
+    out.push_str(REDACTED_USER)
+    uend - i
+}
+
+/// Redacts credentials and OS home-directory usernames from `src` in a single pass
+/// while preserving benign text and valid UTF-8 boundaries.
+///
+/// Redacts:
+/// - `Bearer <token>` (case-insensitive) -> `Bearer <redacted>`
+/// - JSON-quoted `token":"<val>"` (and optional whitespace around `:`) -> `token":"<redacted>"`
+/// - `accessToken <val>` / `--accessToken <val>` / `accessToken=<val>` -> `... <redacted>`
+/// - Tokens prefixed with `ghp_`, `gho_`, or `sk-` -> `<redacted>`
+/// - Home paths `C:\Users\<name>\`, `C:/Users/<name>/`, `/Users/<name>/`, and `/home/<name>/`
+///   (including any Windows drive letter and double-escaped `C:\\Users\\<name>\\`) -> `<user>`
+pub fn scrub_secrets(src: str) -> str {
+    let raw: [u8] = src
+    let n: u64 = raw.len()
+    if n == 0u64 {
+        return ""
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 16u64)
+    let i: u64 = 0u64
+    while i < n {
+        let consumed: u64 = try_scrub_win_home(raw, i, mut out)
+        if consumed == 0u64 {
+            consumed = try_scrub_unix_home(raw, i, mut out)
+        }
+        if consumed == 0u64 {
+            consumed = try_scrub_bearer(raw, i, mut out)
+        }
+        if consumed == 0u64 {
+            consumed = try_scrub_access_token(raw, i, mut out)
+        }
+        if consumed == 0u64 {
+            consumed = try_scrub_json_token(raw, i, mut out)
+        }
+        if consumed == 0u64 {
+            consumed = try_scrub_prefixed_secret(raw, i, mut out)
+        }
+        if consumed > 0u64 {
+            i += consumed
+        } else {
+            out.push_byte(raw[i])
+            i += 1u64
+        }
+    }
+    finish_utf8(out)
+}

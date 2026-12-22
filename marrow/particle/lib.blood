@@ -1,0 +1,343 @@
+namespace particle
+
+/// Maximum supported particle slot capacity for a single `ParticlePool` (`131,072`).
+pub const MAX_PARTICLES: u32 = 131072u32
+
+/// Compact `u8` discriminant for `BlendKind.Cutout`.
+pub const BLEND_CUTOUT: u8 = 0u8
+
+/// Compact `u8` discriminant for `BlendKind.Alpha`.
+pub const BLEND_ALPHA: u8 = 1u8
+
+/// Compact `u8` discriminant for `BlendKind.Additive`.
+pub const BLEND_ADDITIVE: u8 = 2u8
+
+/// Compact `u8` discriminant for `EmitterShape.Point`.
+pub const SHAPE_POINT: u8 = 0u8
+
+/// Compact `u8` discriminant for `EmitterShape.Box`.
+pub const SHAPE_BOX: u8 = 1u8
+
+/// Compact `u8` discriminant for `EmitterShape.Sphere`.
+pub const SHAPE_SPHERE: u8 = 2u8
+
+/// Compact `u8` discriminant for `EmitterShape.Cone`.
+pub const SHAPE_CONE: u8 = 3u8
+
+/// Compact `u8` discriminant for `EmitterShape.Ring`.
+pub const SHAPE_RING: u8 = 4u8
+
+/// Render blend bucket assigned to each particle for batched draw-call packing.
+@derive(Copy, Eq)
+pub enum BlendKind {
+    /// Alpha-tested opaque cutout sprite (e.g. debris, ash).
+    Cutout
+    /// Standard or premultiplied alpha-blended sprite (e.g. smoke, steam, drips).
+    Alpha
+    /// Additive HDR-glowing sprite (e.g. sparks, flame, radiation, ender).
+    Additive
+}
+
+/// Converts a `BlendKind` into its compact `u8` SoA column discriminant (`BLEND_*`).
+pub fn BlendKind.to_u8(kind: BlendKind) -> u8 {
+    match kind {
+        BlendKind.Cutout => BLEND_CUTOUT
+        BlendKind.Alpha => BLEND_ALPHA
+        BlendKind.Additive => BLEND_ADDITIVE
+    }
+}
+
+/// Converts a raw `u8` discriminant (`BLEND_*`) into a `BlendKind`, or `.None` if out of range.
+pub fn BlendKind.from_u8(raw: u8) -> Option<BlendKind> {
+    if raw == BLEND_CUTOUT {
+        .Some(BlendKind.Cutout)
+    } else if raw == BLEND_ALPHA {
+        .Some(BlendKind.Alpha)
+    } else if raw == BLEND_ADDITIVE {
+        .Some(BlendKind.Additive)
+    } else {
+        .None
+    }
+}
+
+/// Volumetric or surface geometry used by `emit_burst` to place new particles.
+@derive(Copy, Eq)
+pub enum EmitterShape {
+    /// Single origin point `(ox, oy, oz)` with isotropic outward direction.
+    Point
+    /// Axis-aligned box `[-half_x, half_x] x [-half_y, half_y] x [-half_z, half_z]`.
+    Box
+    /// Solid sphere of radius `radius` with radially outward direction.
+    Sphere
+    /// Upward `+Y` cone frustum with base disk `radius`, half-angle `cone_angle`, and length `cone_height`.
+    Cone
+    /// Horizontal XZ-plane circle of exact radius `radius` with radially outward direction.
+    Ring
+}
+
+/// Converts an `EmitterShape` into its compact `u8` discriminant (`SHAPE_*`).
+pub fn EmitterShape.to_u8(shape: EmitterShape) -> u8 {
+    match shape {
+        EmitterShape.Point => SHAPE_POINT
+        EmitterShape.Box => SHAPE_BOX
+        EmitterShape.Sphere => SHAPE_SPHERE
+        EmitterShape.Cone => SHAPE_CONE
+        EmitterShape.Ring => SHAPE_RING
+    }
+}
+
+/// Converts a raw `u8` discriminant (`SHAPE_*`) into an `EmitterShape`, or `.None` if out of range.
+pub fn EmitterShape.from_u8(raw: u8) -> Option<EmitterShape> {
+    if raw == SHAPE_POINT {
+        .Some(EmitterShape.Point)
+    } else if raw == SHAPE_BOX {
+        .Some(EmitterShape.Box)
+    } else if raw == SHAPE_SPHERE {
+        .Some(EmitterShape.Sphere)
+    } else if raw == SHAPE_CONE {
+        .Some(EmitterShape.Cone)
+    } else if raw == SHAPE_RING {
+        .Some(EmitterShape.Ring)
+    } else {
+        .None
+    }
+}
+
+/// Returns `v` when finite, or `0.0` otherwise.
+priv fn finite_or_zero_f32(v: f32) -> f32 {
+    if std.f32.is_finite(v) { v } else { 0.0f32 }
+}
+
+/// Returns `v` when strictly positive and finite, or `0.0` otherwise.
+priv fn non_neg_f32(v: f32) -> f32 {
+    if v > 0.0f32 && std.f32.is_finite(v) { v } else { 0.0f32 }
+}
+
+/// Pre-allocated, contiguous Structure-of-Arrays (SoA) GPU-ready particle pool.
+///
+/// Live particles always occupy the dense prefix `0..alive_count`. Expired
+/// particles (`age >= max_age`) are evicted via O(1) swap-remove inside
+/// `ParticlePool.step`, keeping simulation and instance packing strictly
+/// allocation-free and cache-friendly.
+///
+/// World positions (`px`, `py`, `pz`) are stored as `f64` (matching `marrow/ai`)
+/// so camera-relative subtraction in `pack_instances` preserves sub-millimeter
+/// precision far from the world origin (for example at `x = 1_000_000.0`).
+pub struct ParticlePool {
+    /// World-space X coordinate per slot.
+    pub px: Vec<f64>
+    /// World-space Y coordinate per slot.
+    pub py: Vec<f64>
+    /// World-space Z coordinate per slot.
+    pub pz: Vec<f64>
+    /// Velocity X component in blocks per second per slot.
+    pub vx: Vec<f32>
+    /// Velocity Y component in blocks per second per slot.
+    pub vy: Vec<f32>
+    /// Velocity Z component in blocks per second per slot.
+    pub vz: Vec<f32>
+    /// Elapsed particle age in seconds per slot.
+    pub age: Vec<f32>
+    /// Total particle lifetime in seconds per slot (expires when `age >= max_age`).
+    pub max_age: Vec<f32>
+    /// Billboard size at spawn (`age == 0`) per slot.
+    pub size_start: Vec<f32>
+    /// Billboard size at expiration (`age == max_age`) per slot.
+    pub size_end: Vec<f32>
+    /// Downward gravitational acceleration in blocks per second squared per slot.
+    pub gravity: Vec<f32>
+    /// Exponential velocity damping rate (`1/s`, non-negative; `0` = no drag) per slot.
+    pub drag: Vec<f32>
+    /// Current 2D billboard roll angle in radians per slot.
+    pub rot: Vec<f32>
+    /// Angular velocity in radians per second per slot.
+    pub rot_vel: Vec<f32>
+    /// Canonical `0xRRGGBBAA` color at spawn per slot (see `math.pack_rgba8`).
+    pub col_start: Vec<u32>
+    /// Canonical `0xRRGGBBAA` color at expiration per slot (see `math.pack_rgba8`).
+    pub col_end: Vec<u32>
+    /// Atlas sprite identifier per slot.
+    pub sprite_id: Vec<u16>
+    /// Blend bucket discriminant (`BLEND_*`) per slot.
+    pub blend: Vec<u8>
+    /// Emissive intensity in `0..=255` (`255` = fullbright) per slot.
+    pub emissive: Vec<u8>
+    /// Count of currently live particles stored contiguously in `0..alive_count`.
+    pub alive_count: u32
+    /// Maximum slot capacity of this pool (clamped to `MAX_PARTICLES`).
+    pub cap: u32
+}
+
+/// Allocates a new `ParticlePool` pre-sized for `cap` particles (clamped to `MAX_PARTICLES`).
+///
+/// All SoA backing arrays are allocated upfront so subsequent `spawn`, `step`,
+/// `clear`, `emit_burst`, and `pack_instances` calls perform zero heap allocations.
+pub fn ParticlePool.new(cap: u32) -> ParticlePool {
+    let clamped: u32 = if cap > MAX_PARTICLES { MAX_PARTICLES } else { cap }
+    let n: u64 = clamped.to_u64()
+    ParticlePool {
+        px: Vec.filled<f64>(n, 0.0f64)
+        py: Vec.filled<f64>(n, 0.0f64)
+        pz: Vec.filled<f64>(n, 0.0f64)
+        vx: Vec.filled<f32>(n, 0.0f32)
+        vy: Vec.filled<f32>(n, 0.0f32)
+        vz: Vec.filled<f32>(n, 0.0f32)
+        age: Vec.filled<f32>(n, 0.0f32)
+        max_age: Vec.filled<f32>(n, 0.0f32)
+        size_start: Vec.filled<f32>(n, 0.0f32)
+        size_end: Vec.filled<f32>(n, 0.0f32)
+        gravity: Vec.filled<f32>(n, 0.0f32)
+        drag: Vec.filled<f32>(n, 0.0f32)
+        rot: Vec.filled<f32>(n, 0.0f32)
+        rot_vel: Vec.filled<f32>(n, 0.0f32)
+        col_start: Vec.filled<u32>(n, 0u32)
+        col_end: Vec.filled<u32>(n, 0u32)
+        sprite_id: Vec.filled<u16>(n, 0u16)
+        blend: Vec.filled<u8>(n, BLEND_ALPHA)
+        emissive: Vec.filled<u8>(n, 0u8)
+        alive_count: 0u32
+        cap: clamped
+    }
+}
+
+/// Spawns one particle into the next contiguous slot and returns `true`.
+///
+/// Returns `false` without overwriting any existing slot when the pool is full
+/// (`alive_count >= cap`), when `max_age` is not strictly positive and finite,
+/// or when `(px, py, pz)` contains a non-finite coordinate. Performs zero heap
+/// allocations.
+pub fn ParticlePool.spawn(
+    mut pool: ParticlePool,
+    px: f64,
+    py: f64,
+    pz: f64,
+    vx: f32,
+    vy: f32,
+    vz: f32,
+    max_age: f32,
+    size_start: f32,
+    size_end: f32,
+    gravity: f32,
+    drag: f32,
+    rot: f32,
+    rot_vel: f32,
+    col_start: u32,
+    col_end: u32,
+    sprite_id: u16,
+    blend: BlendKind,
+    emissive: u8,
+) -> bool {
+    if pool.alive_count >= pool.cap {
+        return false
+    }
+    if !(max_age > 0.0f32) || !std.f32.is_finite(max_age) {
+        return false
+    }
+    if !std.f64.is_finite(px) || !std.f64.is_finite(py) || !std.f64.is_finite(pz) {
+        return false
+    }
+    let idx: u64 = pool.alive_count.to_u64()
+    pool.px[idx] = px
+    pool.py[idx] = py
+    pool.pz[idx] = pz
+    pool.vx[idx] = finite_or_zero_f32(vx)
+    pool.vy[idx] = finite_or_zero_f32(vy)
+    pool.vz[idx] = finite_or_zero_f32(vz)
+    pool.age[idx] = 0.0f32
+    pool.max_age[idx] = max_age
+    pool.size_start[idx] = non_neg_f32(size_start)
+    pool.size_end[idx] = non_neg_f32(size_end)
+    pool.gravity[idx] = finite_or_zero_f32(gravity)
+    pool.drag[idx] = non_neg_f32(drag)
+    pool.rot[idx] = finite_or_zero_f32(rot)
+    pool.rot_vel[idx] = finite_or_zero_f32(rot_vel)
+    pool.col_start[idx] = col_start
+    pool.col_end[idx] = col_end
+    pool.sprite_id[idx] = sprite_id
+    pool.blend[idx] = blend.to_u8()
+    pool.emissive[idx] = emissive
+    pool.alive_count = pool.alive_count + 1u32
+    true
+}
+
+/// Copies all SoA fields from slot `src` into slot `dst` during swap-remove.
+priv fn copy_slot(mut pool: ParticlePool, dst: u64, src: u64) {
+    pool.px[dst] = pool.px[src]
+    pool.py[dst] = pool.py[src]
+    pool.pz[dst] = pool.pz[src]
+    pool.vx[dst] = pool.vx[src]
+    pool.vy[dst] = pool.vy[src]
+    pool.vz[dst] = pool.vz[src]
+    pool.age[dst] = pool.age[src]
+    pool.max_age[dst] = pool.max_age[src]
+    pool.size_start[dst] = pool.size_start[src]
+    pool.size_end[dst] = pool.size_end[src]
+    pool.gravity[dst] = pool.gravity[src]
+    pool.drag[dst] = pool.drag[src]
+    pool.rot[dst] = pool.rot[src]
+    pool.rot_vel[dst] = pool.rot_vel[src]
+    pool.col_start[dst] = pool.col_start[src]
+    pool.col_end[dst] = pool.col_end[src]
+    pool.sprite_id[dst] = pool.sprite_id[src]
+    pool.blend[dst] = pool.blend[src]
+    pool.emissive[dst] = pool.emissive[src]
+}
+
+/// Advances all live particles in `pool` by `dt_s` seconds using semi-implicit
+/// Euler integration (gravity, exponential drag, position, rotation, and age)
+/// and swap-removes every particle whose updated `age >= max_age`.
+///
+/// No-op when `dt_s <= 0.0` or non-finite. Strictly zero heap allocations.
+pub fn ParticlePool.step(mut pool: ParticlePool, dt_s: f32) {
+    if !(dt_s > 0.0f32) || !std.f32.is_finite(dt_s) {
+        return
+    }
+    let dt64: f64 = dt_s.to_f64()
+    let alive: u64 = pool.alive_count.to_u64()
+    let i: u64 = 0u64
+    while i < alive {
+        let next_age: f32 = pool.age[i] + dt_s
+        if !(next_age < pool.max_age[i]) {
+            alive = alive - 1u64
+            if i != alive {
+                copy_slot(mut pool, i, alive)
+            }
+        } else {
+            let vx: f32 = pool.vx[i]
+            let vy: f32 = pool.vy[i] - pool.gravity[i] * dt_s
+            let vz: f32 = pool.vz[i]
+            let d: f32 = pool.drag[i]
+            if d > 0.0f32 {
+                let k: f32 = d * dt_s
+                let damp: f32 = if std.f32.is_finite(k) {
+                    std.f32.exp(-k)
+                } else {
+                    0.0f32
+                }
+                vx = vx * damp
+                vy = vy * damp
+                vz = vz * damp
+            }
+            pool.vx[i] = vx
+            pool.vy[i] = vy
+            pool.vz[i] = vz
+            pool.px[i] = pool.px[i] + vx.to_f64() * dt64
+            pool.py[i] = pool.py[i] + vy.to_f64() * dt64
+            pool.pz[i] = pool.pz[i] + vz.to_f64() * dt64
+            pool.rot[i] = pool.rot[i] + pool.rot_vel[i] * dt_s
+            pool.age[i] = next_age
+            i = i + 1u64
+        }
+    }
+    pool.alive_count = alive.to_u32()
+}
+
+/// Free-function alias for `ParticlePool.step(mut pool, dt_s)`.
+pub fn step(mut pool: ParticlePool, dt_s: f32) {
+    ParticlePool.step(mut pool, dt_s)
+}
+
+/// Removes all live particles in O(1) while retaining pre-allocated backing arrays.
+pub fn ParticlePool.clear(mut pool: ParticlePool) {
+    pool.alive_count = 0u32
+}

@@ -1,0 +1,749 @@
+namespace portal
+
+/// Standard Minecraft world-border half-width in blocks (`29,999,984.0`).
+pub const DEFAULT_BORDER_HALF: f64 = 29999984.0f64
+
+/// Horizontal edge length (in blocks) of each spatial hash cell inside `PortalCache`.
+pub const PORTAL_CELL_SIZE: i64 = 64i64
+
+priv const NO_SLOT: u32 = 0xFFFF_FFFFu32
+priv const MAX_RECORDS: u64 = 0xFFFF_FFFFu64
+priv const MIN_BUCKETS: u64 = 64u64
+priv const MAX_BUCKETS: u64 = 1u64 << 28u64
+priv const U64_MAX_VAL: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+priv const I32_MIN_F64: f64 = -2147483648.0f64
+priv const I32_MAX_F64: f64 = 2147483647.0f64
+
+priv fn is_nan_f64(v: f64) -> bool {
+    !(v == v)
+}
+
+priv fn strict_border_limit(border_half: f64) -> f64 {
+    let lim: f64 = border_half - border_half * 1.0e-12f64
+    if lim < border_half && lim >= 0.0f64 {
+        lim
+    } else {
+        border_half * 0.5f64
+    }
+}
+
+priv fn scale_axis(v: f64, src_scale: f64, dst_scale: f64, ratio: f64, limit: f64) -> f64 {
+    if is_nan_f64(v) || v == 0.0f64 {
+        return 0.0f64
+    }
+    if !std.f64.is_finite(v) {
+        return if v > 0.0f64 { limit } else { -limit }
+    }
+    let scaled: f64 = if src_scale == dst_scale {
+        v
+    } else if std.f64.is_finite(ratio) {
+        v * ratio
+    } else {
+        if v > 0.0f64 { limit } else { -limit }
+    }
+    if is_nan_f64(scaled) {
+        return 0.0f64
+    }
+    math.clamp_f64(scaled, -limit, limit)
+}
+
+/// Scales horizontal coordinates `(x, z)` from a dimension with `src_scale` to one with
+/// `dst_scale` (`coord * src_scale / dst_scale`) and clamps each result strictly inside the open
+/// world-border interval `(-border_half, +border_half)`.
+///
+/// For example, moving from Overworld (`src_scale = 1.0`) to Nether (`dst_scale = 8.0`) divides
+/// coordinates by `8.0`; returning from Nether to Overworld multiplies by `8.0`.
+///
+/// `NaN`-safe:
+/// - Returns `(0.0, 0.0)` when `border_half`, `src_scale`, or `dst_scale` is non-finite, `NaN`, or `<= 0.0`.
+/// - Maps any `NaN` coordinate component independently to `0.0`.
+/// - Clamps `+Inf` / `-Inf` and overflowing products to the strict interior positive/negative limit.
+pub fn scale_coords(
+    x: f64,
+    z: f64,
+    src_scale: f64,
+    dst_scale: f64,
+    border_half: f64,
+) -> (f64, f64) {
+    if !std.f64.is_finite(border_half)
+        || !(border_half > 0.0f64)
+        || !std.f64.is_finite(src_scale)
+        || !(src_scale > 0.0f64)
+        || !std.f64.is_finite(dst_scale)
+        || !(dst_scale > 0.0f64)
+    {
+        return (0.0f64, 0.0f64)
+    }
+    let limit: f64 = strict_border_limit(border_half)
+    let ratio: f64 = if src_scale == dst_scale { 1.0f64 } else { src_scale / dst_scale }
+    (
+        scale_axis(x, src_scale, dst_scale, ratio, limit),
+        scale_axis(z, src_scale, dst_scale, ratio, limit),
+    )
+}
+
+/// Cached metadata for a single active planar portal anchored at its minimum interior block `(x, y, z)`.
+@derive(Copy, Eq)
+pub struct PortalRecord {
+    /// Unique caller-assigned portal identifier inside `PortalCache`.
+    pub id: u32
+    /// Portal definition identifier matching `PortalSpec.id`.
+    pub spec_id: u16
+    /// Numeric dimension identifier containing this portal.
+    pub dim: i32
+    /// Horizontal span axis of the portal interior.
+    pub axis: Axis
+    /// Minimum world block X coordinate of the hollow interior rectangle.
+    pub x: i32
+    /// Minimum world block Y coordinate of the hollow interior rectangle.
+    pub y: i32
+    /// Minimum world block Z coordinate of the hollow interior rectangle.
+    pub z: i32
+    /// Hollow interior width along `axis` in blocks.
+    pub width: u8
+    /// Hollow interior height along `Y` in blocks.
+    pub height: u8
+}
+
+/// Returns `true` when world block `(bx, by, bz)` in dimension `dim` lies inside `rec`'s hollow
+/// interior rectangle `[min_u, min_u + width) x [y, y + height)` on the portal's plane.
+pub fn PortalRecord.contains(rec: PortalRecord, dim: i32, bx: i32, by: i32, bz: i32) -> bool {
+    if rec.dim != dim || rec.width == 0u8 || rec.height == 0u8 {
+        return false
+    }
+    let rx: i64 = rec.x.to_i64()
+    let ry: i64 = rec.y.to_i64()
+    let rz: i64 = rec.z.to_i64()
+    let px: i64 = bx.to_i64()
+    let py: i64 = by.to_i64()
+    let pz: i64 = bz.to_i64()
+    if py < ry || py >= ry + rec.height.to_i64() {
+        return false
+    }
+    match rec.axis {
+        .X => pz == rz && px >= rx && px < rx + rec.width.to_i64(),
+        .Z => px == rx && pz >= rz && pz < rz + rec.width.to_i64(),
+    }
+}
+
+priv fn cell_coord(v: i64) -> i64 {
+    let q: i64 = v / PORTAL_CELL_SIZE
+    let r: i64 = v % PORTAL_CELL_SIZE
+    if r < 0i64 { q - 1i64 } else { q }
+}
+
+priv fn next_pow2(min_val: u64) -> u64 {
+    let p: u64 = MIN_BUCKETS
+    while p < min_val && p < MAX_BUCKETS {
+        p = p * 2u64
+    }
+    p
+}
+
+@overflow(wrap)
+priv fn mix64(x: u64) -> u64 {
+    let z: u64 = x + 0x9E37_79B9_7F4A_7C15u64
+    let z2: u64 = (z ^ (z >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    let z3: u64 = (z2 ^ (z2 >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    z3 ^ (z3 >> 31u64)
+}
+
+@overflow(wrap)
+priv fn hash_spatial(dim: i32, cx: i64, cz: i64) -> u64 {
+    let ud: u64 = dim.to_i64().to_u64()
+    let ux: u64 = cx.to_u64()
+    let uz: u64 = cz.to_u64()
+    mix64(
+        (ux * 0x9E37_79B1_85EB_CA87u64)
+            ^ (uz * 0xC2B2_AE3D_27D4_EB4Fu64)
+            ^ (ud * 0x1656_67B1_9E37_79F9u64),
+    )
+}
+
+@overflow(wrap)
+priv fn hash_id(id: u32) -> u64 {
+    mix64(id.to_u64() * 0x9E37_79B1_85EB_CA87u64)
+}
+
+priv fn spatial_bucket_of(rec: PortalRecord, mask: u64) -> u64 {
+    hash_spatial(rec.dim, cell_coord(rec.x.to_i64()), cell_coord(rec.z.to_i64())) & mask
+}
+
+priv fn id_bucket_of(id: u32, mask: u64) -> u64 {
+    hash_id(id) & mask
+}
+
+priv fn link_slot(mut buckets: Vec<u32>, mut next: Vec<u32>, bucket: u64, slot: u32) {
+    let s: u64 = slot.to_u64()
+    next[s] = buckets[bucket]
+    buckets[bucket] = slot
+}
+
+priv fn unlink_slot(mut buckets: Vec<u32>, mut next: Vec<u32>, bucket: u64, slot: u32) {
+    let cur: u32 = buckets[bucket]
+    let prev: u32 = NO_SLOT
+    while cur != NO_SLOT {
+        let c: u64 = cur.to_u64()
+        if cur == slot {
+            let after: u32 = next[c]
+            if prev == NO_SLOT {
+                buckets[bucket] = after
+            } else {
+                next[prev.to_u64()] = after
+            }
+            next[c] = NO_SLOT
+            return
+        }
+        prev = cur
+        cur = next[c]
+    }
+}
+
+priv fn pop_u32_discard(mut v: Vec<u32>) {
+    let _: Option<u32> = try {
+        .Some(v.pop()?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+}
+
+priv fn pop_record_discard(mut v: Vec<PortalRecord>) {
+    let _: Option<PortalRecord> = try {
+        .Some(v.pop()?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+}
+
+/// Intrusive-chained 2D spatial hash cache mapping active `PortalRecord`s by `(dim, cell_x, cell_z)`
+/// and by unique `id` for `O(1)` amortized insert/remove and zero-allocation `find_closest` queries.
+pub struct PortalCache {
+    /// Packed live portal records (maintained compact via swap-remove).
+    pub records: Vec<PortalRecord>
+    /// Power-of-two head indices (`NO_SLOT` = empty) hashed by `(dim, cell_x, cell_z)`.
+    pub spatial_buckets: Vec<u32>
+    /// Intrusive singly-linked next pointers parallel to `records` for `spatial_buckets`.
+    pub spatial_next: Vec<u32>
+    /// Power-of-two head indices (`NO_SLOT` = empty) hashed by `PortalRecord.id`.
+    pub id_buckets: Vec<u32>
+    /// Intrusive singly-linked next pointers parallel to `records` for `id_buckets`.
+    pub id_next: Vec<u32>
+    /// Bitmask `bucket_count - 1` shared by `spatial_buckets` and `id_buckets`.
+    pub bucket_mask: u64
+    /// Maximum `width` ever inserted (used to bound cell scans in `remove_containing`).
+    pub max_width: u8
+}
+
+/// Allocates an empty `PortalCache` with default bucket capacity.
+pub fn PortalCache.new() -> PortalCache {
+    PortalCache.with_capacity(0u64)
+}
+
+/// Allocates an empty `PortalCache` with backing storage pre-reserved for `cap` portals.
+pub fn PortalCache.with_capacity(cap: u64) -> PortalCache {
+    let nb: u64 = next_pow2(cap)
+    PortalCache {
+        records: Vec.with_capacity<PortalRecord>(cap)
+        spatial_buckets: Vec.filled<u32>(nb, NO_SLOT)
+        spatial_next: Vec.with_capacity<u32>(cap)
+        id_buckets: Vec.filled<u32>(nb, NO_SLOT)
+        id_next: Vec.with_capacity<u32>(cap)
+        bucket_mask: nb - 1u64
+        max_width: 0u8
+    }
+}
+
+/// Returns the number of active portal records stored in `cache`.
+pub fn PortalCache.len(cache: PortalCache) -> u64 {
+    cache.records.len()
+}
+
+/// Returns `true` when `cache` holds zero portal records.
+pub fn PortalCache.is_empty(cache: PortalCache) -> bool {
+    cache.records.len() == 0u64
+}
+
+/// Removes all portal records from `cache` while retaining allocated bucket and record capacity.
+pub fn PortalCache.clear(mut cache: PortalCache) {
+    cache.records.clear()
+    cache.spatial_next.clear()
+    cache.id_next.clear()
+    let nb: u64 = cache.spatial_buckets.len()
+    let i: u64 = 0u64
+    while i < nb {
+        cache.spatial_buckets[i] = NO_SLOT
+        i += 1u64
+    }
+    let ni: u64 = cache.id_buckets.len()
+    let j: u64 = 0u64
+    while j < ni {
+        cache.id_buckets[j] = NO_SLOT
+        j += 1u64
+    }
+    cache.max_width = 0u8
+}
+
+priv fn find_slot_by_id(cache: PortalCache, id: u32) -> u32 {
+    if cache.id_buckets.len() == 0u64 {
+        return NO_SLOT
+    }
+    let b: u64 = id_bucket_of(id, cache.bucket_mask)
+    let cur: u32 = cache.id_buckets[b]
+    while cur != NO_SLOT {
+        let c: u64 = cur.to_u64()
+        if cache.records[c].id == id {
+            return cur
+        }
+        cur = cache.id_next[c]
+    }
+    NO_SLOT
+}
+
+priv fn rebuild_buckets(mut cache: PortalCache, new_buckets: u64) {
+    let nb: u64 = next_pow2(new_buckets)
+    let mask: u64 = nb - 1u64
+    cache.spatial_buckets = Vec.filled<u32>(nb, NO_SLOT)
+    cache.id_buckets = Vec.filled<u32>(nb, NO_SLOT)
+    cache.bucket_mask = mask
+
+    let n: u64 = cache.records.len()
+    let i: u64 = 0u64
+    while i < n {
+        let rec: PortalRecord = cache.records[i]
+        let slot: u32 = i.to_u32()
+        let sb: u64 = spatial_bucket_of(rec, mask)
+        let ib: u64 = id_bucket_of(rec.id, mask)
+        link_slot(mut cache.spatial_buckets, mut cache.spatial_next, sb, slot)
+        link_slot(mut cache.id_buckets, mut cache.id_next, ib, slot)
+        i += 1u64
+    }
+}
+
+priv fn remove_at_slot(mut cache: PortalCache, slot: u32) {
+    let n: u64 = cache.records.len()
+    let last_u64: u64 = n - 1u64
+    let last: u32 = last_u64.to_u32()
+    let s: u64 = slot.to_u64()
+    let mask: u64 = cache.bucket_mask
+
+    let old_rec: PortalRecord = cache.records[s]
+    unlink_slot(
+        mut cache.spatial_buckets,
+        mut cache.spatial_next,
+        spatial_bucket_of(old_rec, mask),
+        slot,
+    )
+    unlink_slot(
+        mut cache.id_buckets,
+        mut cache.id_next,
+        id_bucket_of(old_rec.id, mask),
+        slot,
+    )
+
+    if slot != last {
+        let moved: PortalRecord = cache.records[last_u64]
+        unlink_slot(
+            mut cache.spatial_buckets,
+            mut cache.spatial_next,
+            spatial_bucket_of(moved, mask),
+            last,
+        )
+        unlink_slot(
+            mut cache.id_buckets,
+            mut cache.id_next,
+            id_bucket_of(moved.id, mask),
+            last,
+        )
+        cache.records[s] = moved
+        link_slot(
+            mut cache.spatial_buckets,
+            mut cache.spatial_next,
+            spatial_bucket_of(moved, mask),
+            slot,
+        )
+        link_slot(
+            mut cache.id_buckets,
+            mut cache.id_next,
+            id_bucket_of(moved.id, mask),
+            slot,
+        )
+    }
+
+    pop_record_discard(mut cache.records)
+    pop_u32_discard(mut cache.spatial_next)
+    pop_u32_discard(mut cache.id_next)
+}
+
+/// Inserts `rec` into `cache`, replacing the existing record in place if `rec.id` is already
+/// present. Returns `true` when a new record was inserted, or `false` when an existing record was
+/// updated or the 32-bit slot table is full.
+pub fn PortalCache.insert(mut cache: PortalCache, rec: PortalRecord) -> bool {
+    if rec.width > cache.max_width {
+        cache.max_width = rec.width
+    }
+    let existing: u32 = find_slot_by_id(cache, rec.id)
+    if existing != NO_SLOT {
+        let s: u64 = existing.to_u64()
+        let mask: u64 = cache.bucket_mask
+        let old_rec: PortalRecord = cache.records[s]
+        let old_sb: u64 = spatial_bucket_of(old_rec, mask)
+        let new_sb: u64 = spatial_bucket_of(rec, mask)
+        cache.records[s] = rec
+        if old_sb != new_sb {
+            unlink_slot(mut cache.spatial_buckets, mut cache.spatial_next, old_sb, existing)
+            link_slot(mut cache.spatial_buckets, mut cache.spatial_next, new_sb, existing)
+        }
+        return false
+    }
+
+    let n: u64 = cache.records.len()
+    if n >= MAX_RECORDS {
+        return false
+    }
+    let cur_buckets: u64 = cache.spatial_buckets.len()
+    if cur_buckets == 0u64 || (n + 1u64) > cur_buckets * 2u64 {
+        let target: u64 = if cur_buckets == 0u64 { MIN_BUCKETS } else { cur_buckets * 2u64 }
+        rebuild_buckets(mut cache, target)
+    }
+
+    let slot: u32 = n.to_u32()
+    let mask: u64 = cache.bucket_mask
+    cache.records.push(rec)
+    cache.spatial_next.push(NO_SLOT)
+    cache.id_next.push(NO_SLOT)
+    link_slot(
+        mut cache.spatial_buckets,
+        mut cache.spatial_next,
+        spatial_bucket_of(rec, mask),
+        slot,
+    )
+    link_slot(
+        mut cache.id_buckets,
+        mut cache.id_next,
+        id_bucket_of(rec.id, mask),
+        slot,
+    )
+    true
+}
+
+/// Removes the portal record with identifier `id` from `cache`.
+/// Returns `true` if a record was found and removed, or `false` otherwise.
+pub fn PortalCache.remove(mut cache: PortalCache, id: u32) -> bool {
+    let slot: u32 = find_slot_by_id(cache, id)
+    if slot == NO_SLOT {
+        return false
+    }
+    remove_at_slot(mut cache, slot)
+    true
+}
+
+/// Removes every portal record whose hollow interior contains world block `(bx, by, bz)` in
+/// dimension `dim`, returning the number of removed records.
+pub fn PortalCache.remove_containing(
+    mut cache: PortalCache,
+    dim: i32,
+    bx: i32,
+    by: i32,
+    bz: i32,
+) -> u32 {
+    if cache.records.len() == 0u64 || cache.spatial_buckets.len() == 0u64 || cache.max_width == 0u8 {
+        return 0u32
+    }
+    let span: i64 = cache.max_width.to_i64() - 1i64
+    let bx64: i64 = bx.to_i64()
+    let bz64: i64 = bz.to_i64()
+    let min_cx: i64 = cell_coord(bx64 - span)
+    let max_cx: i64 = cell_coord(bx64)
+    let min_cz: i64 = cell_coord(bz64 - span)
+    let max_cz: i64 = cell_coord(bz64)
+    let mask: u64 = cache.bucket_mask
+    let removed: u32 = 0u32
+
+    let cx: i64 = min_cx
+    while cx <= max_cx {
+        let cz: i64 = min_cz
+        while cz <= max_cz {
+            let b: u64 = hash_spatial(dim, cx, cz) & mask
+            let cur: u32 = cache.spatial_buckets[b]
+            while cur != NO_SLOT {
+                let c: u64 = cur.to_u64()
+                let rec: PortalRecord = cache.records[c]
+                if PortalRecord.contains(rec, dim, bx, by, bz) {
+                    remove_at_slot(mut cache, cur)
+                    removed += 1u32
+                    // Restart the bucket scan because swap-remove can move a queued slot.
+                    cur = cache.spatial_buckets[b]
+                } else {
+                    cur = cache.spatial_next[c]
+                }
+            }
+            cz += 1i64
+        }
+        cx += 1i64
+    }
+    removed
+}
+
+priv fn is_tie_better(cand: PortalRecord, best: PortalRecord) -> bool {
+    if cand.y != best.y {
+        return cand.y < best.y
+    }
+    if cand.x != best.x {
+        return cand.x < best.x
+    }
+    if cand.z != best.z {
+        return cand.z < best.z
+    }
+    cand.id < best.id
+}
+
+priv fn empty_record() -> PortalRecord {
+    PortalRecord {
+        id: 0u32
+        spec_id: 0u16
+        dim: 0i32
+        axis: .X
+        x: 0i32
+        y: 0i32
+        z: 0i32
+        width: 0u8
+        height: 0u8
+    }
+}
+
+priv fn is_better_candidate(
+    cand: PortalRecord,
+    tx: f64,
+    ty: f64,
+    tz: f64,
+    r: f64,
+    has_best: bool,
+    best: PortalRecord,
+    best_d2: f64,
+) -> (bool, f64) {
+    let dx: f64 = cand.x.to_f64() - tx
+    let dz: f64 = cand.z.to_f64() - tz
+    if std.f64.abs(dx) > r || std.f64.abs(dz) > r {
+        return (false, best_d2)
+    }
+    let dy: f64 = cand.y.to_f64() - ty
+    let d2: f64 = dx * dx + dy * dy + dz * dz
+    if !has_best || d2 < best_d2 || (d2 == best_d2 && is_tie_better(cand, best)) {
+        (true, d2)
+    } else {
+        (false, best_d2)
+    }
+}
+
+/// Finds the closest active portal matching `spec_id` and `dim` within the horizontal square
+/// `|x - tx| <= radius` and `|z - tz| <= radius` (searching the full vertical Y column, matching
+/// Minecraft portal linking).
+///
+/// Candidates are ranked by exact 3D Euclidean squared distance from `(tx, ty, tz)` to each
+/// record's anchor `(x, y, z)`, tie-broken by lowest `y`, then lowest `x`, then lowest `z`, then
+/// lowest `id`.
+///
+/// Strictly zero-allocation. Returns `.None` when `radius < 0`, any target coordinate is
+/// non-finite, or no matching portal lies within the search square.
+pub fn PortalCache.find_closest(
+    cache: PortalCache,
+    spec_id: u16,
+    dim: i32,
+    tx: f64,
+    ty: f64,
+    tz: f64,
+    radius: i32,
+) -> Option<PortalRecord> {
+    let n: u64 = cache.records.len()
+    if n == 0u64
+        || radius < 0i32
+        || !std.f64.is_finite(tx)
+        || !std.f64.is_finite(ty)
+        || !std.f64.is_finite(tz)
+    {
+        return .None
+    }
+
+    let r: f64 = radius.to_f64()
+    let min_xf: f64 = tx - r
+    let max_xf: f64 = tx + r
+    let min_zf: f64 = tz - r
+    let max_zf: f64 = tz + r
+    if min_xf > I32_MAX_F64 || max_xf < I32_MIN_F64 || min_zf > I32_MAX_F64 || max_zf < I32_MIN_F64 {
+        return .None
+    }
+
+    let has_best: bool = false
+    let best: PortalRecord = empty_record()
+    let best_d2: f64 = 0.0f64
+
+    let lo_x: i64 = std.f64.floor(math.clamp_f64(min_xf, I32_MIN_F64, I32_MAX_F64)).to_i64()
+    let hi_x: i64 = std.f64.floor(math.clamp_f64(max_xf, I32_MIN_F64, I32_MAX_F64)).to_i64() + 1i64
+    let lo_z: i64 = std.f64.floor(math.clamp_f64(min_zf, I32_MIN_F64, I32_MAX_F64)).to_i64()
+    let hi_z: i64 = std.f64.floor(math.clamp_f64(max_zf, I32_MIN_F64, I32_MAX_F64)).to_i64() + 1i64
+
+    let min_cx: i64 = cell_coord(lo_x)
+    let max_cx: i64 = cell_coord(hi_x)
+    let min_cz: i64 = cell_coord(lo_z)
+    let max_cz: i64 = cell_coord(hi_z)
+    let nx: u64 = (max_cx - min_cx + 1i64).to_u64()
+    let nz: u64 = (max_cz - min_cz + 1i64).to_u64()
+
+    let use_grid: bool = cache.spatial_buckets.len() > 0u64 && nx <= n && nz <= n / nx
+    if use_grid {
+        let mask: u64 = cache.bucket_mask
+        let cx: i64 = min_cx
+        while cx <= max_cx {
+            let cz: i64 = min_cz
+            while cz <= max_cz {
+                let b: u64 = hash_spatial(dim, cx, cz) & mask
+                let cur: u32 = cache.spatial_buckets[b]
+                while cur != NO_SLOT {
+                    let c: u64 = cur.to_u64()
+                    let rec: PortalRecord = cache.records[c]
+                    if rec.dim == dim
+                        && rec.spec_id == spec_id
+                        && cell_coord(rec.x.to_i64()) == cx
+                        && cell_coord(rec.z.to_i64()) == cz
+                    {
+                        let (better, d2): (bool, f64) =
+                            is_better_candidate(rec, tx, ty, tz, r, has_best, best, best_d2)
+                        if better {
+                            has_best = true
+                            best = rec
+                            best_d2 = d2
+                        }
+                    }
+                    cur = cache.spatial_next[c]
+                }
+                cz += 1i64
+            }
+            cx += 1i64
+        }
+    } else {
+        let i: u64 = 0u64
+        while i < n {
+            let rec: PortalRecord = cache.records[i]
+            if rec.dim == dim && rec.spec_id == spec_id {
+                let (better, d2): (bool, f64) =
+                    is_better_candidate(rec, tx, ty, tz, r, has_best, best, best_d2)
+                if better {
+                    has_best = true
+                    best = rec
+                    best_d2 = d2
+                }
+            }
+            i += 1u64
+        }
+    }
+
+    if has_best { .Some(best) } else { .None }
+}
+
+/// Computes the flattened YZX voxel index `((y * sz) + z) * sx + x` used by `find_safe_pad`
+/// (matching `marrow/ai` and Minecraft section layout).
+pub fn voxel_index_yzx(x: u32, y: u32, z: u32, sx: u32, sz: u32) -> u64 {
+    (y.to_u64() * sz.to_u64() + z.to_u64()) * sx.to_u64() + x.to_u64()
+}
+
+priv fn abs_diff_u32(a: u32, b: u32) -> u64 {
+    if a >= b { (a - b).to_u64() } else { (b - a).to_u64() }
+}
+
+@overflow(wrap)
+priv fn dist_sq_wide(x: u32, y: u32, z: u32, px: u32, py: u32, pz: u32) -> (u64, u64) {
+    let dx: u64 = abs_diff_u32(x, px)
+    let dy: u64 = abs_diff_u32(y, py)
+    let dz: u64 = abs_diff_u32(z, pz)
+    let dx2: u64 = dx * dx
+    let dy2: u64 = dy * dy
+    let dz2: u64 = dz * dz
+    let c1: u64 = if dx2 > U64_MAX_VAL - dy2 { 1u64 } else { 0u64 }
+    let s1: u64 = dx2 + dy2
+    let c2: u64 = if s1 > U64_MAX_VAL - dz2 { 1u64 } else { 0u64 }
+    let s2: u64 = s1 + dz2
+    (c1 + c2, s2)
+}
+
+/// Searches a local YZX solidity volume of size `(sx, sy, sz)` for a safe standing pad `(x, y, z)`
+/// where `(x, y - 1, z)` is solid (`!= 0`), `(x, y, z)` is air (`== 0`), and `(x, y + 1, z)` is
+/// air (`== 0`), with `y` constrained to the inclusive range `[min_y_pad, max_y_pad]` clamped to
+/// `[1, sy - 2]`.
+///
+/// Returns the candidate minimizing exact 3D Euclidean squared distance to
+/// `(prefer_x, prefer_y, prefer_z)`, tie-broken by lowest `y`, then lowest `x`, then lowest `z`.
+/// Strictly zero-allocation. Returns `.None` if no valid pad exists or `solid` is too short.
+pub fn find_safe_pad(
+    solid: [u8],
+    sx: u32,
+    sy: u32,
+    sz: u32,
+    prefer_x: u32,
+    prefer_y: u32,
+    prefer_z: u32,
+    min_y_pad: u32,
+    max_y_pad: u32,
+) -> Option<(u32, u32, u32)> {
+    if sx == 0u32 || sy < 3u32 || sz == 0u32 || min_y_pad > max_y_pad {
+        return .None
+    }
+    let sx64: u64 = sx.to_u64()
+    let sz64: u64 = sz.to_u64()
+    let plane: u64 = sx64 * sz64
+    if plane == 0u64 || sy.to_u64() > solid.len() / plane {
+        return .None
+    }
+
+    let y_lo: u32 = if min_y_pad < 1u32 { 1u32 } else { min_y_pad }
+    let max_valid_y: u32 = sy - 2u32
+    let y_hi: u32 = if max_y_pad > max_valid_y { max_valid_y } else { max_y_pad }
+    if y_lo > y_hi {
+        return .None
+    }
+
+    let found: bool = false
+    let best_hi: u64 = 0u64
+    let best_lo: u64 = 0u64
+    let best_x: u32 = 0u32
+    let best_y: u32 = 0u32
+    let best_z: u32 = 0u32
+
+    let y: u32 = y_lo
+    while y <= y_hi {
+        let base_y: u64 = y.to_u64() * plane
+        let base_floor: u64 = base_y - plane
+        let base_head: u64 = base_y + plane
+        let x: u32 = 0u32
+        while x < sx {
+            let x64: u64 = x.to_u64()
+            let z: u32 = 0u32
+            while z < sz {
+                let row: u64 = z.to_u64() * sx64 + x64
+                if solid[base_floor + row] != 0u8
+                    && solid[base_y + row] == 0u8
+                    && solid[base_head + row] == 0u8
+                {
+                    let (d_hi, d_lo): (u64, u64) =
+                        dist_sq_wide(x, y, z, prefer_x, prefer_y, prefer_z)
+                    let is_closer: bool = !found
+                        || d_hi < best_hi
+                        || (d_hi == best_hi && d_lo < best_lo)
+                    // Loop order (y asc, x asc, z asc) guarantees deterministic lowest-y/x/z ties.
+                    if is_closer {
+                        found = true
+                        best_hi = d_hi
+                        best_lo = d_lo
+                        best_x = x
+                        best_y = y
+                        best_z = z
+                    }
+                }
+                z += 1u32
+            }
+            x += 1u32
+        }
+        y += 1u32
+    }
+
+    if found { .Some((best_x, best_y, best_z)) } else { .None }
+}

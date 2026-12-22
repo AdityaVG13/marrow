@@ -1,0 +1,303 @@
+namespace theme
+
+// Nine-slice sprite descriptors, canonical kit atlas sprite IDs, and a strictly
+// zero-allocation CPU 9-slice quad tessellator.
+
+/// Pixel-space 9-slice sprite descriptor inside a texture atlas.
+@repr(C) @derive(Copy, Eq)
+pub struct NineSlice {
+    /// Left origin of the sprite in atlas texels.
+    pub x: u16,
+    /// Top origin of the sprite in atlas texels.
+    pub y: u16,
+    /// Total sprite width in atlas texels.
+    pub w: u16,
+    /// Total sprite height in atlas texels.
+    pub h: u16,
+    /// Unstretched left border inset in texels.
+    pub left: u8,
+    /// Unstretched right border inset in texels.
+    pub right: u8,
+    /// Unstretched top border inset in texels.
+    pub top: u8,
+    /// Unstretched bottom border inset in texels.
+    pub bottom: u8,
+}
+
+/// One emitted 9-slice quad in logical destination pixels with normalized `u16` UVs.
+@derive(Copy)
+pub struct SliceQuad {
+    /// Left destination edge in logical pixels.
+    pub x: f32,
+    /// Top destination edge in logical pixels.
+    pub y: f32,
+    /// Destination quad width in logical pixels.
+    pub w: f32,
+    /// Destination quad height in logical pixels.
+    pub h: f32,
+    /// Normalized left atlas UV in `0..65535`.
+    pub u0: u16,
+    /// Normalized top atlas UV in `0..65535`.
+    pub v0: u16,
+    /// Normalized right atlas UV in `0..65535`.
+    pub u1: u16,
+    /// Normalized bottom atlas UV in `0..65535`.
+    pub v1: u16,
+}
+
+/// Returns a zero-initialized `SliceQuad` suitable for caller-owned scratch arrays.
+pub fn slice_quad_zero() -> SliceQuad {
+    SliceQuad {
+        x: 0.0f32,
+        y: 0.0f32,
+        w: 0.0f32,
+        h: 0.0f32,
+        u0: 0u16,
+        v0: 0u16,
+        u1: 0u16,
+        v1: 0u16,
+    }
+}
+
+/// Returns an empty zero-sized `NineSlice` descriptor.
+pub fn nine_slice_empty() -> NineSlice {
+    NineSlice {
+        x: 0u16,
+        y: 0u16,
+        w: 0u16,
+        h: 0u16,
+        left: 0u8,
+        right: 0u8,
+        top: 0u8,
+        bottom: 0u8,
+    }
+}
+
+priv fn norm_uv_u16(texel: u32, dim: u32) -> u16 {
+    let clamped: u64 = if texel > dim { dim.to_u64() } else { texel.to_u64() }
+    let d: u64 = dim.to_u64()
+    ((clamped * 65535u64 + (d / 2u64)) / d).to_u16()
+}
+
+/// Tessellates `ns` (from an atlas of size `atlas_w x atlas_h`) into up to 9 contiguous,
+/// non-overlapping quads inside `[rx, rx + rw] x [ry, ry + rh]` at border `scale`.
+///
+/// Borders shrink proportionally whenever `rw < (left + right) * scale` or
+/// `rh < (top + bottom) * scale` so tiny rectangles never produce negative sizes or
+/// overlapping quads. Zero-area bands are skipped. Returns the number of quads written
+/// to `out` (`0..=9`). Strictly zero heap allocations.
+pub fn tessellate_nine_slice(
+    ns: NineSlice,
+    atlas_w: u32,
+    atlas_h: u32,
+    rx: f32,
+    ry: f32,
+    rw: f32,
+    rh: f32,
+    scale: f32,
+    mut out: [SliceQuad; 9],
+) -> u32 {
+    if atlas_w == 0u32 || atlas_h == 0u32 || ns.w == 0u16 || ns.h == 0u16 {
+        return 0u32
+    }
+    if !std.f32.is_finite(rx) || !std.f32.is_finite(ry) || !std.f32.is_finite(rw) || !std.f32.is_finite(rh) || !std.f32.is_finite(scale) {
+        return 0u32
+    }
+    if !(rw > 0.0f32) || !(rh > 0.0f32) || !(scale > 0.0f32) {
+        return 0u32
+    }
+
+    let sw: u32 = ns.w.to_u32()
+    let sh: u32 = ns.h.to_u32()
+    let sl: u32 = ns.left.to_u32()
+    let sr: u32 = ns.right.to_u32()
+    let st: u32 = ns.top.to_u32()
+    let sb: u32 = ns.bottom.to_u32()
+
+    if sl + sr > sw {
+        let sum_x: u32 = sl + sr
+        sl = (sl * sw) / sum_x
+        sr = sw - sl
+    }
+    if st + sb > sh {
+        let sum_y: u32 = st + sb
+        st = (st * sh) / sum_y
+        sb = sh - st
+    }
+
+    let dl: f32 = sl.to_f32() * scale
+    let dr: f32 = sr.to_f32() * scale
+    let dt: f32 = st.to_f32() * scale
+    let db: f32 = sb.to_f32() * scale
+
+    let collapsed_x: bool = false
+    let dsum_x: f32 = dl + dr
+    if !std.f32.is_finite(dsum_x) || dsum_x >= rw {
+        if sl + sr > 0u32 {
+            let ratio_l: f32 = sl.to_f32() / (sl + sr).to_f32()
+            dl = min_f32(max_f32(rw * ratio_l, 0.0f32), rw)
+            dr = rw - dl
+            collapsed_x = true
+        } else {
+            dl = 0.0f32
+            dr = 0.0f32
+        }
+    }
+
+    let collapsed_y: bool = false
+    let dsum_y: f32 = dt + db
+    if !std.f32.is_finite(dsum_y) || dsum_y >= rh {
+        if st + sb > 0u32 {
+            let ratio_t: f32 = st.to_f32() / (st + sb).to_f32()
+            dt = min_f32(max_f32(rh * ratio_t, 0.0f32), rh)
+            db = rh - dt
+            collapsed_y = true
+        } else {
+            dt = 0.0f32
+            db = 0.0f32
+        }
+    }
+
+    let x0: f32 = rx
+    let x3: f32 = rx + rw
+    let x1: f32 = min_f32(max_f32(rx + dl, x0), x3)
+    let x2: f32 = if collapsed_x { x1 } else { max_f32(min_f32(x3 - dr, x3), x1) }
+
+    let y0: f32 = ry
+    let y3: f32 = ry + rh
+    let y1: f32 = min_f32(max_f32(ry + dt, y0), y3)
+    let y2: f32 = if collapsed_y { y1 } else { max_f32(min_f32(y3 - db, y3), y1) }
+
+    let xs: [f32; 4] = [x0, x1, x2, x3]
+    let ys: [f32; 4] = [y0, y1, y2, y3]
+
+    let sx: u32 = ns.x.to_u32()
+    let sy: u32 = ns.y.to_u32()
+    let us: [u16; 4] = [
+        norm_uv_u16(sx, atlas_w),
+        norm_uv_u16(sx + sl, atlas_w),
+        norm_uv_u16(sx + sw - sr, atlas_w),
+        norm_uv_u16(sx + sw, atlas_w),
+    ]
+    let vs: [u16; 4] = [
+        norm_uv_u16(sy, atlas_h),
+        norm_uv_u16(sy + st, atlas_h),
+        norm_uv_u16(sy + sh - sb, atlas_h),
+        norm_uv_u16(sy + sh, atlas_h),
+    ]
+
+    let count: u32 = 0u32
+    let row: u64 = 0u64
+    while row < 3u64 {
+        let qy: f32 = ys[row]
+        let qh: f32 = ys[row + 1u64] - qy
+        if qh > 0.0f32 {
+            let col: u64 = 0u64
+            while col < 3u64 {
+                let qx: f32 = xs[col]
+                let qw: f32 = xs[col + 1u64] - qx
+                if qw > 0.0f32 {
+                    out[count.to_u64()] = SliceQuad {
+                        x: qx,
+                        y: qy,
+                        w: qw,
+                        h: qh,
+                        u0: us[col],
+                        v0: vs[row],
+                        u1: us[col + 1u64],
+                        v1: vs[row + 1u64],
+                    }
+                    count += 1u32
+                }
+                col += 1u64
+            }
+        }
+        row += 1u64
+    }
+    count
+}
+
+// ---------------------------------------------------------------------------
+// Canonical Kit Atlas Sprite IDs
+// ---------------------------------------------------------------------------
+
+/// Classic light beveled Minecraft container panel (`24x24`, `4px` insets).
+pub const SPR_PANEL_LIGHT: u32 = 0u32
+/// Modern dark-slate beveled container panel (`24x24`, `4px` insets).
+pub const SPR_PANEL_DARK: u32 = 1u32
+/// Classic light-kit stone push button in idle state (`32x20`).
+pub const SPR_BTN_IDLE: u32 = 2u32
+/// Classic light-kit push button in hovered/focused state (`32x20`).
+pub const SPR_BTN_HOVER: u32 = 3u32
+/// Classic light-kit push button in disabled state (`32x20`).
+pub const SPR_BTN_DISABLED: u32 = 4u32
+/// Dark-slate push button in idle state (`32x20`).
+pub const SPR_BTN_DARK_IDLE: u32 = 5u32
+/// Dark-slate push button in hovered/focused state (`32x20`).
+pub const SPR_BTN_DARK_HOVER: u32 = 6u32
+/// Classic light `18x18` recessed inventory slot (`#373737` / `#8B8B8B` / `#FFFFFF`).
+pub const SPR_SLOT_LIGHT: u32 = 7u32
+/// Dark-slate `18x18` recessed inventory slot.
+pub const SPR_SLOT_DARK: u32 = 8u32
+/// Classic light `26x26` recessed large output slot.
+pub const SPR_SLOT_LARGE: u32 = 9u32
+/// Inactive top-attached container tab (`26x24`).
+pub const SPR_TAB_TOP_OFF: u32 = 10u32
+/// Active top-attached container tab with open bottom edge (`26x28`).
+pub const SPR_TAB_TOP_ON: u32 = 11u32
+/// Inactive left-side-attached machine tab (`24x26`).
+pub const SPR_TAB_SIDE_OFF: u32 = 12u32
+/// Active left-side-attached machine tab with open right edge (`28x26`).
+pub const SPR_TAB_SIDE_ON: u32 = 13u32
+/// Empty recessed crafting/smelting progress arrow (`24x17`).
+pub const SPR_ARROW_BG: u32 = 14u32
+/// Filled bright crafting/smelting progress arrow (`24x17`).
+pub const SPR_ARROW_FILL: u32 = 15u32
+/// Empty recessed furnace burn flame (`14x14`).
+pub const SPR_FLAME_BG: u32 = 16u32
+/// Lit multi-tone orange/yellow furnace burn flame (`14x14`).
+pub const SPR_FLAME_FILL: u32 = 17u32
+/// Transparent overlay with horizontal tank/gauge graduation tick marks (`16x52`).
+pub const SPR_GAUGE_MARKS: u32 = 18u32
+/// Recessed vertical scrollbar track (`14x32`).
+pub const SPR_SCROLL_TRACK: u32 = 19u32
+/// Raised vertical scrollbar thumb with grip ridges (`12x15`).
+pub const SPR_SCROLL_THUMB: u32 = 20u32
+/// Unchecked recessed checkbox (`16x16`).
+pub const SPR_CHECK_OFF: u32 = 21u32
+/// Checked recessed checkbox with green checkmark (`16x16`).
+pub const SPR_CHECK_ON: u32 = 22u32
+/// Classic dark-violet translucent tooltip frame (`16x16`, `3px` insets).
+pub const SPR_TOOLTIP: u32 = 23u32
+/// Dark charcoal hairline tooltip frame (`16x16`, `3px` insets).
+pub const SPR_TOOLTIP_DARK: u32 = 24u32
+/// Unlocked padlock icon (`12x12`).
+pub const SPR_LOCK_OPEN: u32 = 25u32
+/// Locked padlock icon (`12x12`).
+pub const SPR_LOCK_CLOSED: u32 = 26u32
+/// Redstone mode icon: active on high signal (`12x12`).
+pub const SPR_REDSTONE_HIGH: u32 = 27u32
+/// Redstone mode icon: active on low signal (`12x12`).
+pub const SPR_REDSTONE_LOW: u32 = 28u32
+/// Redstone mode icon: ignore redstone signal (`12x12`).
+pub const SPR_REDSTONE_IGNORE: u32 = 29u32
+/// Side-config face icon: disabled / none (`12x12`).
+pub const SPR_SIDE_NONE: u32 = 30u32
+/// Side-config face icon: input (`#3B82F6` blue, `12x12`).
+pub const SPR_SIDE_IN: u32 = 31u32
+/// Side-config face icon: output (`#F97316` orange, `12x12`).
+pub const SPR_SIDE_OUT: u32 = 32u32
+/// Side-config face icon: input + output (`#A855F7` purple, `12x12`).
+pub const SPR_SIDE_BOTH: u32 = 33u32
+/// Side-config face icon: energy (`#22C55E` green, `12x12`).
+pub const SPR_SIDE_ENERGY: u32 = 34u32
+/// Settings gear icon (`12x12`).
+pub const SPR_GEAR: u32 = 35u32
+/// Search magnifying-glass icon (`12x12`).
+pub const SPR_SEARCH: u32 = 36u32
+/// Sort up/down arrows icon (`12x12`).
+pub const SPR_SORT: u32 = 37u32
+/// Close `X` icon (`12x12`).
+pub const SPR_CLOSE: u32 = 38u32
+/// Total number of canonical sprites packed into the procedural kit atlas.
+pub const SPRITE_COUNT: u32 = 39u32

@@ -1,0 +1,418 @@
+namespace diag
+
+/// Nearest-rank percentile and range statistics computed over a `RingStats` window.
+/// Percentiles use `idx = ceil(p * count / 100) - 1` on the sorted sample window.
+@derive(Copy, Eq)
+pub struct StatSummary {
+    /// Number of valid samples included in this summary (`0..=128`).
+    pub count: u32
+    /// Minimum observed duration in microseconds (`0` when empty).
+    pub min_us: u32
+    /// 50th percentile (median) duration in microseconds (`0` when empty).
+    pub p50_us: u32
+    /// 95th percentile duration in microseconds (`0` when empty).
+    pub p95_us: u32
+    /// 99th percentile duration in microseconds (`0` when empty).
+    pub p99_us: u32
+    /// Maximum observed duration in microseconds (`0` when empty).
+    pub max_us: u32
+    /// Arithmetic mean duration in microseconds, truncated toward zero (`0` when empty).
+    pub avg_us: u32
+}
+
+/// Fixed-capacity 128-sample circular buffer of microsecond timing samples.
+@derive(Eq)
+pub struct RingStats {
+    /// Circular storage of raw durations in microseconds.
+    pub samples: [u32; 128]
+    /// Next write index (`0..128`).
+    pub head: u32
+    /// Number of populated samples (`0..=128`).
+    pub count: u32
+}
+
+/// Creates an empty, zero-initialized `RingStats` buffer.
+pub fn RingStats.new() -> RingStats {
+    RingStats {
+        samples: [0u32; 128],
+        head: 0u32,
+        count: 0u32,
+    }
+}
+
+/// Clears all recorded samples from `r` without heap allocation.
+pub fn RingStats.reset(mut r: RingStats) {
+    let i: u64 = 0u64
+    while i < RING_CAP {
+        r.samples[i] = 0u32
+        i += 1u64
+    }
+    r.head = 0u32
+    r.count = 0u32
+}
+
+/// Appends one duration sample `us` (in microseconds) to `r`, overwriting the oldest
+/// entry once `RING_CAP` (`128`) samples have been recorded. Zero heap allocation.
+pub fn RingStats.record(mut r: RingStats, us: u32) {
+    let cap32: u32 = RING_CAP.to_u32()
+    let idx: u32 = r.head % cap32
+    r.samples[idx.to_u64()] = us
+    r.head = (idx + 1u32) % cap32
+    if r.count < cap32 {
+        r.count += 1u32
+    }
+}
+
+/// Returns the most recently recorded sample in `r`, or `0` when `r` is empty.
+pub fn RingStats.latest(r: RingStats) -> u32 {
+    if r.count == 0u32 {
+        return 0u32
+    }
+    let cap32: u32 = RING_CAP.to_u32()
+    let h: u32 = r.head % cap32
+    let last: u32 = (h + cap32 - 1u32) % cap32
+    r.samples[last.to_u64()]
+}
+
+priv fn percentile_index(n: u64, pct: u64) -> u64 {
+    let rank: u64 = (pct * n + 99u64) / 100u64
+    if rank == 0u64 {
+        0u64
+    } else if rank >= n {
+        n - 1u64
+    } else {
+        rank - 1u64
+    }
+}
+
+/// Computes `min`, `p50`, `p95`, `p99`, `max`, and `avg` across all active samples in `r`
+/// using an in-place stack insertion sort (zero heap allocation).
+/// Percentiles follow the nearest-rank definition `ceil(p * count / 100) - 1`.
+pub fn RingStats.summary(r: RingStats) -> StatSummary {
+    let raw_n: u64 = r.count.to_u64()
+    let n: u64 = if raw_n > RING_CAP { RING_CAP } else { raw_n }
+    if n == 0u64 {
+        return StatSummary {
+            count: 0u32,
+            min_us: 0u32,
+            p50_us: 0u32,
+            p95_us: 0u32,
+            p99_us: 0u32,
+            max_us: 0u32,
+            avg_us: 0u32,
+        }
+    }
+    let h: u64 = (r.head % RING_CAP.to_u32()).to_u64()
+    let start: u64 = (h + RING_CAP - n) % RING_CAP
+    let sorted: [u32; 128] = [0u32; 128]
+    let sum: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let v: u32 = r.samples[(start + i) % RING_CAP]
+        sorted[i] = v
+        sum += v.to_u64()
+        i += 1u64
+    }
+    // Insertion sort on the 128-element stack array.
+    let j: u64 = 1u64
+    while j < n {
+        let key: u32 = sorted[j]
+        let k: u64 = j
+        while k > 0u64 && sorted[k - 1u64] > key {
+            sorted[k] = sorted[k - 1u64]
+            k -= 1u64
+        }
+        sorted[k] = key
+        j += 1u64
+    }
+    StatSummary {
+        count: n.to_u32(),
+        min_us: sorted[0u64],
+        p50_us: sorted[percentile_index(n, 50u64)],
+        p95_us: sorted[percentile_index(n, 95u64)],
+        p99_us: sorted[percentile_index(n, 99u64)],
+        max_us: sorted[n - 1u64],
+        avg_us: (sum / n).to_u32(),
+    }
+}
+
+/// Copies the active samples of `r` into `out[0..count]` ordered from oldest to newest
+/// and returns the number of samples copied (`0..=128`). Zero heap allocation.
+pub fn RingStats.copy_chronological(r: RingStats, mut out: [u32; 128]) -> u32 {
+    let raw_n: u64 = r.count.to_u64()
+    let n: u64 = if raw_n > RING_CAP { RING_CAP } else { raw_n }
+    if n == 0u64 {
+        return 0u32
+    }
+    let h: u64 = (r.head % RING_CAP.to_u32()).to_u64()
+    let start: u64 = (h + RING_CAP - n) % RING_CAP
+    let i: u64 = 0u64
+    while i < n {
+        out[i] = r.samples[(start + i) % RING_CAP]
+        i += 1u64
+    }
+    n.to_u32()
+}
+
+/// Per-frame, GPU, server-tick, and 256-slot per-mod timing profiler with active-slot
+/// crash attribution.
+@derive(Eq)
+pub struct FrameProfiler {
+    /// Recent total client frame durations in microseconds (128-sample ring).
+    pub frame_us: RingStats
+    /// Recent GPU pass durations in microseconds (128-sample ring).
+    pub gpu_us: RingStats
+    /// Recent server tick (MSPT) durations in microseconds (128-sample ring).
+    pub server_tick_us: RingStats
+    /// Most recent recorded hook duration for each mod slot (`0..256`), in microseconds.
+    pub slot_last_us: [u32; 256]
+    /// Peak observed hook duration for each mod slot (`0..256`), in microseconds.
+    pub slot_max_us: [u32; 256]
+    /// Exponentially weighted moving average duration per mod slot (`0..256`), in microseconds.
+    pub slot_ewma_us: [u32; 256]
+    /// Saturating cumulative trap count recorded for each mod slot (`0..256`).
+    pub slot_traps: [u16; 256]
+    /// Currently executing mod slot (`0..255`), or `-1` (`NO_ACTIVE_SLOT`) when idle.
+    pub active_slot: i32
+}
+
+/// Creates a zero-initialized `FrameProfiler` with `active_slot = -1`.
+pub fn FrameProfiler.new() -> FrameProfiler {
+    FrameProfiler {
+        frame_us: RingStats.new(),
+        gpu_us: RingStats.new(),
+        server_tick_us: RingStats.new(),
+        slot_last_us: [0u32; 256],
+        slot_max_us: [0u32; 256],
+        slot_ewma_us: [0u32; 256],
+        slot_traps: [0u16; 256],
+        active_slot: NO_ACTIVE_SLOT,
+    }
+}
+
+/// Records a hook duration `us` (in microseconds) for mod `slot`, updating `slot_last_us`,
+/// `slot_max_us`, and the `alpha = 1/8` integer EWMA in `slot_ewma_us`.
+/// Out-of-range slots (`>= MAX_SLOTS`) are ignored. Zero heap allocation.
+pub fn FrameProfiler.record_slot(mut p: FrameProfiler, slot: u32, us: u32) {
+    let s: u64 = slot.to_u64()
+    if s >= MAX_SLOTS {
+        return
+    }
+    let prev_ewma: u32 = p.slot_ewma_us[s]
+    let prev_max: u32 = p.slot_max_us[s]
+    p.slot_last_us[s] = us
+    if us > prev_max {
+        p.slot_max_us[s] = us
+    }
+    if prev_max == 0u32 && prev_ewma == 0u32 {
+        p.slot_ewma_us[s] = us
+    } else {
+        let next: u64 = (prev_ewma.to_u64() * 7u64 + us.to_u64()) >> 3u64
+        p.slot_ewma_us[s] = next.to_u32()
+    }
+}
+
+/// Increments the saturating trap counter for mod `slot`.
+/// Out-of-range slots (`>= MAX_SLOTS`) are ignored. Zero heap allocation.
+pub fn FrameProfiler.record_trap(mut p: FrameProfiler, slot: u32) {
+    let s: u64 = slot.to_u64()
+    if s >= MAX_SLOTS {
+        return
+    }
+    let cur: u16 = p.slot_traps[s]
+    if cur < 65535u16 {
+        p.slot_traps[s] = cur + 1u16
+    }
+}
+
+/// Sets `active_slot` to `slot` for crash attribution and returns the prior `active_slot`
+/// so callers can restore nested scopes cleanly. Zero heap allocation.
+pub fn FrameProfiler.begin_slot(mut p: FrameProfiler, slot: i32) -> i32 {
+    let prev: i32 = p.active_slot
+    p.active_slot = slot
+    prev
+}
+
+/// Restores `active_slot` to the value previously returned by `FrameProfiler.begin_slot`.
+/// Zero heap allocation.
+pub fn FrameProfiler.end_slot(mut p: FrameProfiler, prev_slot: i32) {
+    p.active_slot = prev_slot
+}
+
+/// Writes the heaviest non-zero mod slots in `0..min(mod_count, 256)` into `out_slots`
+/// and `out_us`, ordered by `slot_last_us` descending (ties broken by `slot_ewma_us`
+/// descending, then `slot` ascending). Returns the number of entries written (at most
+/// `min(out_slots.len(), out_us.len())`). Zero heap allocation.
+pub fn top_slots(p: FrameProfiler, mod_count: u32, mut out_slots: [u32], mut out_us: [u32]) -> u32 {
+    let cap: u64 = if out_slots.len() < out_us.len() { out_slots.len() } else { out_us.len() }
+    if cap == 0u64 {
+        return 0u32
+    }
+    let raw_limit: u64 = mod_count.to_u64()
+    let limit: u64 = if raw_limit > MAX_SLOTS { MAX_SLOTS } else { raw_limit }
+    let written: u64 = 0u64
+    let i: u64 = 0u64
+    while i < limit {
+        let us: u32 = p.slot_last_us[i]
+        if us > 0u32 {
+            let ewma: u32 = p.slot_ewma_us[i]
+            let pos: u64 = written
+            while pos > 0u64 {
+                let prev_us: u32 = out_us[pos - 1u64]
+                let prev_slot: u64 = out_slots[pos - 1u64].to_u64()
+                let prev_ewma: u32 = p.slot_ewma_us[prev_slot]
+                let better: bool = us > prev_us || (us == prev_us && ewma > prev_ewma)
+                if !better {
+                    break
+                }
+                if pos < cap {
+                    out_slots[pos] = out_slots[pos - 1u64]
+                    out_us[pos] = prev_us
+                }
+                pos -= 1u64
+            }
+            if pos < cap {
+                out_slots[pos] = i.to_u32()
+                out_us[pos] = us
+                if written < cap {
+                    written += 1u64
+                }
+            }
+        }
+        i += 1u64
+    }
+    written.to_u32()
+}
+
+/// Copies the top 32 heaviest mod `(slot, us)` pairs into `frame_bytes` at
+/// `wire.HF_PER_MOD_US_TOP32`, zero-filling any unused trailing pairs.
+/// Returns the number of populated pairs, or `0` when `frame_bytes` is too small.
+pub fn write_top32_to_frame(p: FrameProfiler, mod_count: u32, mut frame_bytes: [u8]) -> u32 {
+    let table_bytes: u64 = TOP32_COUNT.to_u64() * 8u64
+    if frame_bytes.len() < wire.HF_PER_MOD_US_TOP32 + table_bytes {
+        return 0u32
+    }
+    let slots: [u32; 32] = [0u32; 32]
+    let times: [u32; 32] = [0u32; 32]
+    let count: u32 = top_slots(p, mod_count, mut slots, mut times)
+    let i: u64 = 0u64
+    let max_i: u64 = TOP32_COUNT.to_u64()
+    while i < max_i {
+        let off: u64 = wire.HF_PER_MOD_US_TOP32 + i * 8u64
+        if i < count.to_u64() {
+            wire.put_u32_le(mut frame_bytes, off, slots[i])
+            wire.put_u32_le(mut frame_bytes, off + 4u64, times[i])
+        } else {
+            wire.put_u32_le(mut frame_bytes, off, 0u32)
+            wire.put_u32_le(mut frame_bytes, off + 4u64, 0u32)
+        }
+        i += 1u64
+    }
+    count
+}
+
+priv fn push_summary_json(mut out: std.bytes.Bytes, s: StatSummary) {
+    out.push_str("{\"count\":")
+    push_dec_u64(mut out, s.count.to_u64())
+    out.push_str(",\"min_us\":")
+    push_dec_u64(mut out, s.min_us.to_u64())
+    out.push_str(",\"p50_us\":")
+    push_dec_u64(mut out, s.p50_us.to_u64())
+    out.push_str(",\"p95_us\":")
+    push_dec_u64(mut out, s.p95_us.to_u64())
+    out.push_str(",\"p99_us\":")
+    push_dec_u64(mut out, s.p99_us.to_u64())
+    out.push_str(",\"max_us\":")
+    push_dec_u64(mut out, s.max_us.to_u64())
+    out.push_str(",\"avg_us\":")
+    push_dec_u64(mut out, s.avg_us.to_u64())
+    out.push_byte('}')
+}
+
+priv fn push_sparkline_json(mut out: std.bytes.Bytes, r: RingStats) {
+    let chrono: [u32; 128] = [0u32; 128]
+    let n: u64 = RingStats.copy_chronological(r, mut chrono).to_u64()
+    out.push_byte('[')
+    let i: u64 = 0u64
+    while i < n {
+        if i > 0u64 {
+            out.push_byte(',')
+        }
+        push_dec_u64(mut out, chrono[i].to_u64())
+        i += 1u64
+    }
+    out.push_byte(']')
+}
+
+/// Encodes `p` and optional per-slot `mod_ids` as compact, RFC 8259 valid JSON matching
+/// Marrow's `GET /bench` MSPT, histogram summary, sparkline, and per-mod shape.
+pub fn encode_profiler_json(p: FrameProfiler, mod_ids: [str]) -> str {
+    let fs: StatSummary = RingStats.summary(p.frame_us)
+    let gs: StatSummary = RingStats.summary(p.gpu_us)
+    let ts: StatSummary = RingStats.summary(p.server_tick_us)
+    let fps_milli: u64 = if fs.avg_us > 0u32 {
+        1_000_000_000u64 / fs.avg_us.to_u64()
+    } else {
+        0u64
+    }
+    let last_frame_us: u64 = RingStats.latest(p.frame_us).to_u64()
+    let last_gpu_us: u64 = RingStats.latest(p.gpu_us).to_u64()
+    let capped_ids: u64 = if mod_ids.len() > MAX_SLOTS { MAX_SLOTS } else { mod_ids.len() }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64 + capped_ids * 80u64)
+    out.push_str("{\"fps\":")
+    push_fixed_millis(mut out, fps_milli)
+    out.push_str(",\"frame_ms\":")
+    push_fixed_millis(mut out, last_frame_us)
+    out.push_str(",\"gpu_ms\":")
+    push_fixed_millis(mut out, last_gpu_us)
+    out.push_str(",\"mspt\":")
+    push_fixed_millis(mut out, ts.avg_us.to_u64())
+    out.push_str(",\"active_slot\":")
+    push_dec_i64(mut out, p.active_slot.to_i64())
+    out.push_str(",\"frame_us\":")
+    push_summary_json(mut out, fs)
+    out.push_str(",\"gpu_us\":")
+    push_summary_json(mut out, gs)
+    out.push_str(",\"server_tick_us\":")
+    push_summary_json(mut out, ts)
+    out.push_str(",\"frame_sparkline_us\":")
+    push_sparkline_json(mut out, p.frame_us)
+    out.push_str(",\"server_tick_sparkline_us\":")
+    push_sparkline_json(mut out, p.server_tick_us)
+    out.push_str(",\"mods\":[")
+
+    let emitted: u64 = 0u64
+    let i: u64 = 0u64
+    while i < MAX_SLOTS {
+        let active: bool = i < capped_ids
+            || p.slot_last_us[i] > 0u32
+            || p.slot_max_us[i] > 0u32
+            || p.slot_ewma_us[i] > 0u32
+            || p.slot_traps[i] > 0u16
+        if active {
+            if emitted > 0u64 {
+                out.push_byte(',')
+            }
+            out.push_str("{\"slot\":")
+            push_dec_u64(mut out, i)
+            if i < capped_ids && mod_ids[i].len() > 0u64 {
+                out.push_str(",\"id\":")
+                push_json_str(mut out, mod_ids[i])
+            }
+            out.push_str(",\"last_us\":")
+            push_dec_u64(mut out, p.slot_last_us[i].to_u64())
+            out.push_str(",\"max_us\":")
+            push_dec_u64(mut out, p.slot_max_us[i].to_u64())
+            out.push_str(",\"ewma_us\":")
+            push_dec_u64(mut out, p.slot_ewma_us[i].to_u64())
+            out.push_str(",\"traps\":")
+            push_dec_u64(mut out, p.slot_traps[i].to_u64())
+            out.push_byte('}')
+            emitted += 1u64
+        }
+        i += 1u64
+    }
+    out.push_str("]}")
+    finish_utf8(out)
+}

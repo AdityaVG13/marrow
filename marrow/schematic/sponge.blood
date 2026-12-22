@@ -1,0 +1,302 @@
+namespace schematic
+
+// Sponge Schematic Specification v2 and v3 codec.
+//
+// - v2 stores `Version = 2`, `Width`, `Height`, `Length`, optional `Offset`,
+//   optional `DataVersion`, optional `PaletteMax`, `Palette`, and VarInt-encoded
+//   `BlockData` directly inside the root compound.
+// - v3 nests the schematic compound under `"Schematic"` with `Version = 3` and
+//   places `Palette` and `Data` inside `Blocks`.
+
+priv const SPONGE_V2: i64 = 2i64
+priv const SPONGE_V3: i64 = 3i64
+
+priv fn read_pos_dim(doc: nbt.NbtDoc, container: u32, field: str) -> u16 fails { SchemError } {
+    let .Some(node) = doc.get_field(container, field) else {
+        fail SchemError.MissingField
+    }
+    let .Some(val) = doc.as_i64(node) else {
+        fail SchemError.BadDimensions
+    }
+    if val <= 0i64 || val > U16_MAX_I64 {
+        fail SchemError.BadDimensions
+    }
+    val.to_u16()
+}
+
+priv fn read_optional_offset(doc: nbt.NbtDoc, container: u32) -> (i32, i32, i32) fails { SchemError } {
+    let .Some(node) = doc.get_field(container, "Offset") else {
+        return (0i32, 0i32, 0i32)
+    }
+    let .Some(vals) = doc.as_ints(node) else {
+        fail SchemError.BadDimensions
+    }
+    if vals.len() != 3u64 {
+        fail SchemError.BadDimensions
+    }
+    (vals[0u64], vals[1u64], vals[2u64])
+}
+
+priv fn read_optional_data_version(doc: nbt.NbtDoc, container: u32, field: str) -> i32 fails { SchemError } {
+    let .Some(node) = doc.get_field(container, field) else {
+        return 0i32
+    }
+    let .Some(val) = doc.as_i64(node) else {
+        fail SchemError.BadVersion
+    }
+    if val < I32_MIN_I64 || val > I32_MAX_I64 {
+        fail SchemError.BadVersion
+    }
+    val.to_i32()
+}
+
+priv fn push_varint_u32(mut out: std.bytes.Bytes, value: u32) {
+    let v: u32 = value
+    while v >= 0x80u32 {
+        out.push_byte(((v & 0x7Fu32) | 0x80u32).to_u8())
+        v = v >> 7u32
+    }
+    out.push_byte(v.to_u8())
+}
+
+// Decodes one non-negative 32-bit VarInt (at most 5 bytes, rejecting overflow
+// and negative signed 32-bit bit patterns).
+priv fn read_varint_u32(data: [u8], pos_in: u64) -> (u32, u64) fails { SchemError } {
+    let pos: u64 = pos_in
+    let val: u32 = 0u32
+    let shift: u32 = 0u32
+    loop {
+        if pos >= data.len() {
+            fail SchemError.BadBlockData
+        }
+        let b: u8 = data[pos]
+        pos += 1u64
+        if shift == 28u32 && (b & 0xF8u8) != 0u8 {
+            fail SchemError.BadBlockData
+        }
+        val = val | ((b & 0x7Fu8).to_u32() << shift)
+        if (b & 0x80u8) == 0u8 {
+            return (val, pos)
+        }
+        shift += 7u32
+    }
+}
+
+/// Decodes a Sponge `.schem` v2 or v3 document from an already-parsed `nbt.NbtDoc`.
+pub fn decode_sponge_doc(doc: nbt.NbtDoc, max_voxels: u64) -> Schematic fails { SchemError } {
+    let root: u32 = doc.root
+    if doc.tag_of(root) != nbt.TAG_COMPOUND {
+        fail SchemError.MissingField
+    }
+
+    let container: u32 = root
+    let wrapped: bool = false
+    if doc.get_field(root, "Version").is_none() {
+        let .Some(inner) = doc.get_field(root, "Schematic") else {
+            fail SchemError.MissingField
+        }
+        if doc.tag_of(inner) != nbt.TAG_COMPOUND {
+            fail SchemError.MissingField
+        }
+        container = inner
+        wrapped = true
+    }
+
+    let .Some(ver_node) = doc.get_field(container, "Version") else {
+        fail SchemError.MissingField
+    }
+    let .Some(version) = doc.as_i64(ver_node) else {
+        fail SchemError.BadVersion
+    }
+    if version != SPONGE_V2 && version != SPONGE_V3 {
+        fail SchemError.BadVersion
+    }
+    if wrapped && version != SPONGE_V3 {
+        fail SchemError.BadVersion
+    }
+
+    let width: u16 = read_pos_dim(doc, container, "Width")?
+    let height: u16 = read_pos_dim(doc, container, "Height")?
+    let length: u16 = read_pos_dim(doc, container, "Length")?
+    let total: u64 = checked_voxel_count(width, height, length, max_voxels)?
+    let off: (i32, i32, i32) = read_optional_offset(doc, container)?
+    let data_version: i32 = read_optional_data_version(doc, container, "DataVersion")?
+
+    let pal_node: u32 = nbt.NO_NODE
+    let data_node: u32 = nbt.NO_NODE
+    if version == SPONGE_V2 {
+        if doc.get_field(container, "PaletteMax") is .Some(pm_node) {
+            let .Some(pm_val) = doc.as_i64(pm_node) else {
+                fail SchemError.BadPalette
+            }
+            if pm_val < 0i64 || pm_val.to_u64() > MAX_PALETTE_ENTRIES {
+                fail SchemError.BadPalette
+            }
+        }
+        let .Some(pn) = doc.get_field(container, "Palette") else {
+            fail SchemError.MissingField
+        }
+        let .Some(dn) = doc.get_field(container, "BlockData") else {
+            fail SchemError.MissingField
+        }
+        pal_node = pn
+        data_node = dn
+    } else {
+        let .Some(blocks_node) = doc.get_field(container, "Blocks") else {
+            fail SchemError.MissingField
+        }
+        if doc.tag_of(blocks_node) != nbt.TAG_COMPOUND {
+            fail SchemError.MissingField
+        }
+        let .Some(pn) = doc.get_field(blocks_node, "Palette") else {
+            fail SchemError.MissingField
+        }
+        let .Some(dn) = doc.get_field(blocks_node, "Data") else {
+            fail SchemError.MissingField
+        }
+        pal_node = pn
+        data_node = dn
+    }
+
+    if doc.tag_of(pal_node) != nbt.TAG_COMPOUND {
+        fail SchemError.BadPalette
+    }
+    let pal_count: u64 = doc.nodes[pal_node.to_u64()].count.to_u64()
+    if pal_count == 0u64 || pal_count > MAX_PALETTE_ENTRIES {
+        fail SchemError.BadPalette
+    }
+
+    // Pass 1: validate palette IDs and find `max_id`.
+    let max_id: u64 = 0u64
+    let cur: u32 = doc.nodes[pal_node.to_u64()].first_child
+    while cur != nbt.NO_NODE {
+        let ch: nbt.NbtChild = doc.children[cur.to_u64()]
+        if ch.name_len == 0u32 {
+            fail SchemError.BadPalette
+        }
+        let .Some(raw_id) = doc.as_i64(ch.node) else {
+            fail SchemError.BadPalette
+        }
+        if raw_id < 0i64 || raw_id > U16_MAX_I64 {
+            fail SchemError.BadPalette
+        }
+        let uid: u64 = raw_id.to_u64()
+        if uid > max_id {
+            max_id = uid
+        }
+        cur = ch.next
+    }
+
+    // Pass 2: record each palette ID -> child link index and reject duplicates.
+    let id_to_child: Vec<u32> = Vec.filled<u32>(max_id + 1u64, NO_SLOT)
+    cur = doc.nodes[pal_node.to_u64()].first_child
+    while cur != nbt.NO_NODE {
+        let ch: nbt.NbtChild = doc.children[cur.to_u64()]
+        let uid: u64 = (doc.as_i64(ch.node) ?? 0i64).to_u64()
+        if id_to_child[uid] != NO_SLOT {
+            fail SchemError.BadPalette
+        }
+        id_to_child[uid] = cur
+        cur = ch.next
+    }
+
+    // Compact into ascending-ID order (preserves exact indices for dense palettes).
+    let pool: [u8] = doc.strings.view_of()
+    let id_to_slot: Vec<u32> = Vec.filled<u32>(max_id + 1u64, NO_SLOT)
+    let palette: Vec<str> = Vec.with_capacity<str>(pal_count)
+    let uid: u64 = 0u64
+    while uid <= max_id {
+        let link: u32 = id_to_child[uid]
+        if link != NO_SLOT {
+            let ch: nbt.NbtChild = doc.children[link.to_u64()]
+            let nlen: u64 = ch.name_len.to_u64()
+            if ch.name_off > pool.len() || nlen > pool.len() - ch.name_off {
+                fail SchemError.BadPalette
+            }
+            let st: str = bytes_to_str_checked(pool[ch.name_off..ch.name_off + nlen])?
+            id_to_slot[uid] = palette.len().to_u32()
+            palette.push(move st)
+        }
+        uid += 1u64
+    }
+
+    let .Some(bdata) = doc.as_bytes(data_node) else {
+        fail SchemError.BadBlockData
+    }
+    let blocks: Vec<u16> = Vec.with_capacity<u16>(total)
+    let pos: u64 = 0u64
+    let i: u64 = 0u64
+    while i < total {
+        let pair: (u32, u64) = read_varint_u32(bdata, pos)?
+        let raw_id: u64 = pair.0.to_u64()
+        pos = pair.1
+        if raw_id > max_id {
+            fail SchemError.BadPalette
+        }
+        let slot: u32 = id_to_slot[raw_id]
+        if slot == NO_SLOT {
+            fail SchemError.BadPalette
+        }
+        blocks.push(slot.to_u16())
+        i += 1u64
+    }
+    if pos != bdata.len() {
+        fail SchemError.BadBlockData
+    }
+
+    Schematic {
+        width: width,
+        height: height,
+        length: length,
+        offset_x: off.0,
+        offset_y: off.1,
+        offset_z: off.2,
+        palette: move palette,
+        blocks: move blocks,
+        data_version: data_version,
+    }
+}
+
+/// Decodes a Sponge `.schem` v2 or v3 byte slice (raw, gzip, or zlib) enforcing `max_voxels`.
+pub fn decode_sponge(raw: [u8], max_voxels: u64) -> Schematic fails { SchemError } {
+    let doc: nbt.NbtDoc = decode_nbt_checked(raw, max_voxels)?
+    decode_sponge_doc(doc, max_voxels)?
+}
+
+/// Encodes `s` as an uncompressed Sponge `.schem` v2 named NBT document.
+///
+/// Dimensions are written as Sponge `TAG_SHORT` fields (standard positive range `1..=32767`).
+/// Callers may wrap the returned bytes with gzip or pass them straight to `decode_sponge`.
+pub fn encode_sponge_v2(s: Schematic) -> Vec<u8> {
+    let doc: nbt.NbtDoc = nbt.NbtDoc.new()
+    doc.root_name = "Schematic"
+    let r: u32 = doc.root
+    let _: u32 = doc.put_int(r, "Version", 2i32)
+    let _: u32 = doc.put_int(r, "DataVersion", s.data_version)
+    let _: u32 = doc.put_short(r, "Width", s.width.to_i16())
+    let _: u32 = doc.put_short(r, "Height", s.height.to_i16())
+    let _: u32 = doc.put_short(r, "Length", s.length.to_i16())
+    let off_arr: [i32; 3] = [s.offset_x, s.offset_y, s.offset_z]
+    let _: u32 = doc.put_int_array(r, "Offset", off_arr)
+
+    let pal: u32 = doc.new_compound()
+    let plen: u64 = s.palette.len()
+    let p: u64 = 0u64
+    while p < plen {
+        let _: u32 = doc.put_int(pal, s.palette[p], p.to_i32())
+        p += 1u64
+    }
+    let _: u32 = doc.put_int(r, "PaletteMax", plen.to_i32())
+    let _: bool = doc.put_child(r, "Palette", pal)
+
+    let total: u64 = s.width.to_u64() * s.height.to_u64() * s.length.to_u64()
+    let bbuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total)
+    let i: u64 = 0u64
+    while i < total {
+        let idx: u16 = if i < s.blocks.len() { s.blocks[i] } else { 0u16 }
+        push_varint_u32(mut bbuf, idx.to_u32())
+        i += 1u64
+    }
+    let _: u32 = doc.put_byte_array(r, "BlockData", bbuf.view_of())
+    nbt.encode_nbt(doc)
+}

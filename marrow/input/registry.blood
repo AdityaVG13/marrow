@@ -1,0 +1,586 @@
+namespace input
+
+/// Maximum interval in milliseconds between two rising edges to trigger `double_tapped`.
+pub const DOUBLE_TAP_MS: u64 = 300u64
+/// Initial hold duration in milliseconds before the first `repeated` pulse fires.
+pub const REPEAT_DELAY_MS: u32 = 400u32
+/// Interval in milliseconds between subsequent `repeated` pulses while held.
+pub const REPEAT_INTERVAL_MS: u32 = 45u32
+
+/// Single registered keybind entry along with its current chord and per-frame edge flags.
+pub struct Keybind {
+    /// Deterministic `xxh64` hash of `name` (seed `0`).
+    pub id_hash: u64
+    /// Stable binding identifier used as the key in `keybinds.bcfg`.
+    pub name: str
+    /// Category label used to group related bindings in settings UIs.
+    pub category: str
+    /// Context in which this binding activates and participates in conflict detection.
+    pub context: KeyContext
+    /// Default chord assigned at registration time.
+    pub default_chord: KeyChord
+    /// Active user chord (`key == 0` when unbound).
+    pub chord: KeyChord
+    /// `true` while the bound key or mouse button is currently held down.
+    pub down: bool
+    /// `true` only on the frame the binding transitioned from up to down.
+    pub tapped: bool
+    /// `true` only on the frame the binding transitioned from down to up.
+    pub released: bool
+    /// `true` only on the frame a second press occurred within `DOUBLE_TAP_MS` (`300 ms`).
+    pub double_tapped: bool
+    /// `true` on frames where key-repeat fires (at `400 ms` hold, then every `45 ms`).
+    pub repeated: bool
+    /// Continuous duration in milliseconds this binding has been held down (`0` when up).
+    pub hold_ms: u32
+    /// Timestamp in milliseconds of the most recent rising-edge press (`0` before first press).
+    pub last_tap_ms: u64
+}
+
+/// Keybind registry, conflict detector, edge/repeat tracker, and `.bcfg` override store.
+pub struct KeybindRegistry {
+    /// Registered keybind entries in insertion order.
+    pub bindings: Vec<Keybind>
+    /// Internal per-binding flag indicating the previous tap can pair into a double-tap.
+    pub tap_armed: Vec<bool>
+    /// Internal per-binding flag indicating `REPEAT_DELAY_MS` has elapsed on the current hold.
+    pub repeat_active: Vec<bool>
+    /// Internal per-binding repeat accumulator in milliseconds since the last repeat pulse.
+    pub repeat_accum_ms: Vec<u32>
+    /// Most recent frame timestamp passed to `begin_frame`.
+    pub now_ms: u64
+}
+
+/// Creates an empty `KeybindRegistry`.
+pub fn KeybindRegistry.new() -> KeybindRegistry {
+    KeybindRegistry {
+        bindings: Vec.new<Keybind>(),
+        tap_armed: Vec.new<bool>(),
+        repeat_active: Vec.new<bool>(),
+        repeat_accum_ms: Vec.new<u32>(),
+        now_ms: 0u64,
+    }
+}
+
+/// Creates an empty `KeybindRegistry` with pre-reserved storage for `cap` bindings.
+pub fn KeybindRegistry.with_capacity(cap: u64) -> KeybindRegistry {
+    KeybindRegistry {
+        bindings: Vec.with_capacity<Keybind>(cap),
+        tap_armed: Vec.with_capacity<bool>(cap),
+        repeat_active: Vec.with_capacity<bool>(cap),
+        repeat_accum_ms: Vec.with_capacity<u32>(cap),
+        now_ms: 0u64,
+    }
+}
+
+/// Returns the total number of registered keybinds.
+pub fn KeybindRegistry.len(reg: KeybindRegistry) -> u32 {
+    reg.bindings.len().to_u32()
+}
+
+/// Finds the index of a registered keybind matching `name` exactly, or `.None`.
+pub fn KeybindRegistry.find_by_name(reg: KeybindRegistry, name: str) -> Option<u32> {
+    let target_hash: u64 = hash_keybind_id(name)
+    let i: u64 = 0u64
+    let n: u64 = reg.bindings.len()
+    while i < n {
+        if reg.bindings[i].id_hash == target_hash && reg.bindings[i].name == name {
+            return .Some(i.to_u32())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Finds the index of the first registered keybind matching `id_hash`, or `.None`.
+pub fn KeybindRegistry.find_by_hash(reg: KeybindRegistry, id_hash: u64) -> Option<u32> {
+    let i: u64 = 0u64
+    let n: u64 = reg.bindings.len()
+    while i < n {
+        if reg.bindings[i].id_hash == id_hash {
+            return .Some(i.to_u32())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Clears transient hold, edge, and repeat state on binding index `i`.
+priv fn clear_binding_state(mut reg: KeybindRegistry, i: u64) {
+    reg.bindings[i].down = false
+    reg.bindings[i].tapped = false
+    reg.bindings[i].released = false
+    reg.bindings[i].double_tapped = false
+    reg.bindings[i].repeated = false
+    reg.bindings[i].hold_ms = 0u32
+    reg.tap_armed[i] = false
+    reg.repeat_active[i] = false
+    reg.repeat_accum_ms[i] = 0u32
+}
+
+/// Registers a keybind and returns its stable slot index.
+/// If a binding with the same `name` already exists, its `category`, `context`, and
+/// `default_chord` are updated in place (preserving any user override) and its index is returned.
+pub fn KeybindRegistry.register(
+    mut reg: KeybindRegistry,
+    name: str,
+    category: str,
+    context: KeyContext,
+    default_chord: KeyChord,
+) -> u32 {
+    let norm_def: KeyChord = normalize_chord(default_chord)
+    if KeybindRegistry.find_by_name(reg, name) is .Some(existing) {
+        let i: u64 = existing.to_u64()
+        let was_default: bool = normalize_chord(reg.bindings[i].chord) == normalize_chord(reg.bindings[i].default_chord)
+        reg.bindings[i].category = category.clone()
+        reg.bindings[i].context = context
+        reg.bindings[i].default_chord = norm_def
+        if was_default {
+            reg.bindings[i].chord = norm_def
+            clear_binding_state(mut reg, i)
+        }
+        return existing
+    }
+    let idx: u32 = reg.bindings.len().to_u32()
+    let kb: Keybind = Keybind {
+        id_hash: hash_keybind_id(name),
+        name: name.clone(),
+        category: category.clone(),
+        context: context,
+        default_chord: norm_def,
+        chord: norm_def,
+        down: false,
+        tapped: false,
+        released: false,
+        double_tapped: false,
+        repeated: false,
+        hold_ms: 0u32,
+        last_tap_ms: 0u64,
+    }
+    reg.bindings.push(move kb)
+    reg.tap_armed.push(false)
+    reg.repeat_active.push(false)
+    reg.repeat_accum_ms.push(0u32)
+    idx
+}
+
+/// Changes the active chord of binding `idx` to `normalize_chord(chord)` and clears its
+/// active hold/repeat state so the previous key cannot remain stuck.
+/// Returns `false` if `idx` is out of bounds.
+pub fn KeybindRegistry.rebind(mut reg: KeybindRegistry, idx: u32, chord: KeyChord) -> bool {
+    let i: u64 = idx.to_u64()
+    if i >= reg.bindings.len() {
+        return false
+    }
+    reg.bindings[i].chord = normalize_chord(chord)
+    clear_binding_state(mut reg, i)
+    true
+}
+
+/// Unbinds binding `idx` (sets its chord to `KeyChord.unbound()`).
+/// Returns `false` if `idx` is out of bounds.
+pub fn KeybindRegistry.unbind(mut reg: KeybindRegistry, idx: u32) -> bool {
+    KeybindRegistry.rebind(mut reg, idx, KeyChord.unbound())
+}
+
+/// Restores binding `idx` back to its `default_chord`.
+/// Returns `false` if `idx` is out of bounds.
+pub fn KeybindRegistry.reset_one(mut reg: KeybindRegistry, idx: u32) -> bool {
+    let i: u64 = idx.to_u64()
+    if i >= reg.bindings.len() {
+        return false
+    }
+    let def: KeyChord = reg.bindings[i].default_chord
+    KeybindRegistry.rebind(mut reg, idx, def)
+}
+
+/// Restores every registered binding back to its `default_chord`.
+pub fn KeybindRegistry.reset_all(mut reg: KeybindRegistry) {
+    let i: u64 = 0u64
+    let n: u64 = reg.bindings.len()
+    while i < n {
+        let def: KeyChord = reg.bindings[i].default_chord
+        let _ok: bool = KeybindRegistry.rebind(mut reg, i.to_u32(), def)
+        i += 1u64
+    }
+}
+
+/// Returns `true` if binding `idx` exists and differs from its `default_chord`.
+pub fn KeybindRegistry.is_modified(reg: KeybindRegistry, idx: u32) -> bool {
+    let i: u64 = idx.to_u64()
+    if i >= reg.bindings.len() {
+        return false
+    }
+    normalize_chord(reg.bindings[i].chord) != normalize_chord(reg.bindings[i].default_chord)
+}
+
+/// Releases all currently held bindings (for example when the game window loses focus),
+/// emitting `released = true` on each binding that was down.
+pub fn KeybindRegistry.release_all(mut reg: KeybindRegistry) {
+    let i: u64 = 0u64
+    let n: u64 = reg.bindings.len()
+    while i < n {
+        if reg.bindings[i].down {
+            reg.bindings[i].down = false
+            reg.bindings[i].released = true
+            reg.bindings[i].hold_ms = 0u32
+            reg.repeat_active[i] = false
+            reg.repeat_accum_ms[i] = 0u32
+        }
+        i += 1u64
+    }
+}
+
+/// Writes indices of bindings conflicting with `idx` into `out` and returns how many
+/// indices were written (at most `out.len()`).
+/// Two distinct bindings conflict when both have equal non-zero normalized `KeyChord`s
+/// and overlapping `KeyContext`s (`InGame` vs `Gui` never conflict). Zero heap allocations.
+pub fn KeybindRegistry.find_conflicts(reg: KeybindRegistry, idx: u32, mut out: [u32]) -> u32 {
+    let n: u64 = reg.bindings.len()
+    let target_i: u64 = idx.to_u64()
+    if target_i >= n {
+        return 0u32
+    }
+    let target_chord: KeyChord = normalize_chord(reg.bindings[target_i].chord)
+    if target_chord.key == KEY_UNBOUND {
+        return 0u32
+    }
+    let target_ctx: KeyContext = reg.bindings[target_i].context
+    let cap: u64 = out.len()
+    let written: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if i != target_i {
+            let other_chord: KeyChord = normalize_chord(reg.bindings[i].chord)
+            if other_chord == target_chord && context_overlaps(target_ctx, reg.bindings[i].context) {
+                if written < cap {
+                    out[written] = i.to_u32()
+                    written += 1u64
+                } else {
+                    break
+                }
+            }
+        }
+        i += 1u64
+    }
+    written.to_u32()
+}
+
+/// Adds `dt` to `cur` with saturation at `u32` maximum.
+priv fn sat_add_u32(cur: u32, dt: u32) -> u32 {
+    let rem: u32 = 0xFFFF_FFFFu32 - cur
+    if dt >= rem { 0xFFFF_FFFFu32 } else { cur + dt }
+}
+
+/// Begins a new frame by clearing single-frame edge flags (`tapped`, `released`,
+/// `double_tapped`, `repeated`) and advancing hold and key-repeat timers by `dt_ms`
+/// for every currently held binding.
+pub fn KeybindRegistry.begin_frame(mut reg: KeybindRegistry, dt_ms: u32, now_ms: u64) {
+    reg.now_ms = now_ms
+    let i: u64 = 0u64
+    let n: u64 = reg.bindings.len()
+    while i < n {
+        reg.bindings[i].tapped = false
+        reg.bindings[i].released = false
+        reg.bindings[i].double_tapped = false
+        reg.bindings[i].repeated = false
+        if reg.bindings[i].down {
+            let prev_hold: u32 = reg.bindings[i].hold_ms
+            let next_hold: u32 = sat_add_u32(prev_hold, dt_ms)
+            reg.bindings[i].hold_ms = next_hold
+            if !reg.repeat_active[i] {
+                if next_hold >= REPEAT_DELAY_MS {
+                    reg.repeat_active[i] = true
+                    reg.bindings[i].repeated = true
+                    let overflow: u64 = (prev_hold.to_u64() + dt_ms.to_u64()) - REPEAT_DELAY_MS.to_u64()
+                    reg.repeat_accum_ms[i] = (overflow % REPEAT_INTERVAL_MS.to_u64()).to_u32()
+                }
+            } else {
+                let total: u64 = reg.repeat_accum_ms[i].to_u64() + dt_ms.to_u64()
+                if total >= REPEAT_INTERVAL_MS.to_u64() {
+                    reg.bindings[i].repeated = true
+                    reg.repeat_accum_ms[i] = (total % REPEAT_INTERVAL_MS.to_u64()).to_u32()
+                } else {
+                    reg.repeat_accum_ms[i] = total.to_u32()
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Processes a key or mouse button event in `active_ctx` at timestamp `now_ms`.
+/// When `pressed` is `true`, only active bindings matching `chord_matches_subset` with the
+/// highest modifier specificity (`chord_specificity`) activate, so `Ctrl+Shift+R` beats
+/// `Ctrl+R` and `Ctrl+R` beats bare `R`. When `pressed` is `false`, any held binding using
+/// `(key, is_mouse)` is released regardless of current modifiers or context to prevent
+/// stuck keys.
+pub fn KeybindRegistry.on_key_event(
+    mut reg: KeybindRegistry,
+    key: u32,
+    mods: u8,
+    is_mouse: bool,
+    pressed: bool,
+    active_ctx: KeyContext,
+    now_ms: u64,
+) {
+    if key == KEY_UNBOUND {
+        return
+    }
+    let n: u64 = reg.bindings.len()
+    if !pressed {
+        let i: u64 = 0u64
+        while i < n {
+            let c: KeyChord = reg.bindings[i].chord
+            if reg.bindings[i].down && c.key == key && c.is_mouse == is_mouse {
+                reg.bindings[i].down = false
+                reg.bindings[i].released = true
+                reg.bindings[i].hold_ms = 0u32
+                reg.repeat_active[i] = false
+                reg.repeat_accum_ms[i] = 0u32
+            }
+            i += 1u64
+        }
+        return
+    }
+
+    dispatch_press(mut reg, key, mods, is_mouse, active_ctx, false, now_ms)
+}
+
+/// Returns `true` when `binding_ctx` is eligible under `(active_ctx, any_only)`.
+priv fn binding_active(binding_ctx: KeyContext, active_ctx: KeyContext, any_only: bool) -> bool {
+    if any_only {
+        match binding_ctx {
+            KeyContext.Any => true,
+            _ => false,
+        }
+    } else {
+        context_overlaps(binding_ctx, active_ctx)
+    }
+}
+
+/// Two-pass press dispatcher: finds the highest modifier specificity among active subset
+/// matches, then fires rising-edge transitions only for bindings tied at that specificity.
+priv fn dispatch_press(
+    mut reg: KeybindRegistry,
+    key: u32,
+    mods: u8,
+    is_mouse: bool,
+    active_ctx: KeyContext,
+    any_only: bool,
+    now_ms: u64,
+) {
+    let n: u64 = reg.bindings.len()
+    let found: bool = false
+    let best_spec: u8 = 0u8
+    let i: u64 = 0u64
+    while i < n {
+        let c: KeyChord = reg.bindings[i].chord
+        if binding_active(reg.bindings[i].context, active_ctx, any_only) && chord_matches_subset(c, key, mods, is_mouse) {
+            let spec: u8 = chord_specificity(c)
+            if !found || spec > best_spec {
+                found = true
+                best_spec = spec
+            }
+        }
+        i += 1u64
+    }
+    if !found {
+        return
+    }
+    let j: u64 = 0u64
+    while j < n {
+        let c: KeyChord = reg.bindings[j].chord
+        if binding_active(reg.bindings[j].context, active_ctx, any_only)
+            && chord_matches_subset(c, key, mods, is_mouse)
+            && chord_specificity(c) == best_spec
+        {
+            if !reg.bindings[j].down {
+                reg.bindings[j].down = true
+                reg.bindings[j].tapped = true
+                reg.bindings[j].hold_ms = 0u32
+                reg.repeat_active[j] = false
+                reg.repeat_accum_ms[j] = 0u32
+                let prev: u64 = reg.bindings[j].last_tap_ms
+                if reg.tap_armed[j] && now_ms >= prev && (now_ms - prev) <= DOUBLE_TAP_MS {
+                    reg.bindings[j].double_tapped = true
+                    reg.tap_armed[j] = false
+                } else {
+                    reg.tap_armed[j] = true
+                }
+                reg.bindings[j].last_tap_ms = now_ms
+            }
+        }
+        j += 1u64
+    }
+}
+
+/// Processes a key or mouse event while a text input field holds focus: only bindings with
+/// `KeyContext.Any` activate on press, while held bindings still release cleanly.
+pub fn KeybindRegistry.on_key_event_text_focused(
+    mut reg: KeybindRegistry,
+    key: u32,
+    mods: u8,
+    is_mouse: bool,
+    pressed: bool,
+    now_ms: u64,
+) {
+    if key == KEY_UNBOUND {
+        return
+    }
+    if !pressed {
+        KeybindRegistry.on_key_event(mut reg, key, mods, is_mouse, false, KeyContext.Any, now_ms)
+        return
+    }
+    dispatch_press(mut reg, key, mods, is_mouse, KeyContext.Any, true, now_ms)
+}
+
+/// Returns `true` when binding `idx` is currently held down.
+pub fn KeybindRegistry.is_down(reg: KeybindRegistry, idx: u32) -> bool {
+    let i: u64 = idx.to_u64()
+    i < reg.bindings.len() && reg.bindings[i].down
+}
+
+/// Returns `true` when binding `idx` fired a rising-edge tap on the current frame.
+pub fn KeybindRegistry.was_tapped(reg: KeybindRegistry, idx: u32) -> bool {
+    let i: u64 = idx.to_u64()
+    i < reg.bindings.len() && reg.bindings[i].tapped
+}
+
+/// Returns `true` when binding `idx` fired a falling-edge release on the current frame.
+pub fn KeybindRegistry.was_released(reg: KeybindRegistry, idx: u32) -> bool {
+    let i: u64 = idx.to_u64()
+    i < reg.bindings.len() && reg.bindings[i].released
+}
+
+/// Returns `true` when binding `idx` fired a double-tap on the current frame.
+pub fn KeybindRegistry.was_double_tapped(reg: KeybindRegistry, idx: u32) -> bool {
+    let i: u64 = idx.to_u64()
+    i < reg.bindings.len() && reg.bindings[i].double_tapped
+}
+
+/// Returns `true` when binding `idx` fired a key-repeat pulse on the current frame.
+pub fn KeybindRegistry.was_repeated(reg: KeybindRegistry, idx: u32) -> bool {
+    let i: u64 = idx.to_u64()
+    i < reg.bindings.len() && reg.bindings[i].repeated
+}
+
+/// Returns `true` when `name` contains no characters forbidden in a `.bcfg` line key.
+priv fn is_valid_bcfg_key(name: str) -> bool {
+    let raw: [u8] = name
+    if raw.len() == 0u64 {
+        return false
+    }
+    if is_ascii_ws(raw[0u64]) || is_ascii_ws(raw[raw.len() - 1u64]) || raw[0u64] == '#' {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let c: u8 = raw[i]
+        if c == '=' || c == '\n' || c == '\r' {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Encodes only non-default keybind overrides into canonical `key=value` `.bcfg` text.
+/// Bindings still equal to `default_chord` are omitted; bindings explicitly cleared from a
+/// non-empty default are written as `<name>=Unbound`.
+pub fn encode_bcfg(reg: KeybindRegistry) -> str {
+    encode_bcfg_inner(reg)
+}
+
+priv fn encode_bcfg_inner(reg: KeybindRegistry) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    let n: u64 = reg.bindings.len()
+    while i < n {
+        let cur: KeyChord = normalize_chord(reg.bindings[i].chord)
+        let def: KeyChord = normalize_chord(reg.bindings[i].default_chord)
+        if cur != def && is_valid_bcfg_key(reg.bindings[i].name) {
+            b.push_str(reg.bindings[i].name)
+            b.push_byte('=')
+            b.push_str(format_chord(cur))
+            b.push_byte('\n')
+        }
+        i += 1u64
+    }
+    bytes_to_owned_str(b)
+}
+
+/// Applies `key=value` `.bcfg` keybind overrides onto `reg`, returning the number of
+/// overrides applied. Blank lines, `#` / `//` comments, unknown binding names, and malformed
+/// chord values are safely ignored (only explicit `"Unbound"` / `"None"` unbinds a key).
+pub fn decode_bcfg(mut reg: KeybindRegistry, src: str) -> u32 {
+    decode_bcfg_inner(mut reg, src)
+}
+
+priv fn decode_bcfg_inner(mut reg: KeybindRegistry, src: str) -> u32 {
+    let raw: [u8] = src
+    let n: u64 = raw.len()
+    let pos: u64 = 0u64
+    let applied: u32 = 0u32
+    while pos < n {
+        let start: u64 = pos
+        while pos < n && raw[pos] != '\n' {
+            pos += 1u64
+        }
+        let end: u64 = pos
+        if pos < n && raw[pos] == '\n' {
+            pos += 1u64
+        }
+        if end > start && raw[end - 1u64] == '\r' {
+            end -= 1u64
+        }
+        let line: str = src[start..end].trim()
+        let lb: [u8] = line
+        if lb.len() == 0u64 || lb[0u64] == '#' {
+            continue
+        }
+        if lb.len() >= 2u64 && lb[0u64] == '/' && lb[1u64] == '/' {
+            continue
+        }
+        let eq_pos: u64 = lb.len()
+        let k: u64 = 0u64
+        while k < lb.len() {
+            if lb[k] == '=' {
+                eq_pos = k
+                break
+            }
+            k += 1u64
+        }
+        if eq_pos == lb.len() {
+            continue
+        }
+        let key: str = line[0u64..eq_pos].trim()
+        let val: str = line[eq_pos + 1u64..lb.len()].trim()
+        if key.is_empty() || val.is_empty() {
+            continue
+        }
+        if KeybindRegistry.find_by_name(reg, key) is .Some(idx) {
+            if is_unbound_label(val) {
+                let _ok: bool = KeybindRegistry.unbind(mut reg, idx)
+                applied += 1u32
+            } else {
+                let parsed: KeyChord = parse_chord(val)
+                if parsed.key != KEY_UNBOUND {
+                    let _ok: bool = KeybindRegistry.rebind(mut reg, idx, parsed)
+                    applied += 1u32
+                }
+            }
+        }
+    }
+    applied
+}
+
+/// Method alias for `encode_bcfg(reg)`.
+pub fn KeybindRegistry.encode_bcfg(reg: KeybindRegistry) -> str {
+    encode_bcfg_inner(reg)
+}
+
+/// Method alias for `decode_bcfg(mut reg, src)`.
+pub fn KeybindRegistry.decode_bcfg(mut reg: KeybindRegistry, src: str) -> u32 {
+    decode_bcfg_inner(mut reg, src)
+}

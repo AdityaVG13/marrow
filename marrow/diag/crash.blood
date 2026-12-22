@@ -1,0 +1,151 @@
+namespace diag
+
+/// Schema version emitted in serialized `crash-<ts>.json` receipts.
+pub const CRASH_SCHEMA_VERSION: u32 = 1u32
+
+/// Snapshot of a single loaded mod recorded inside a `CrashReport`.
+pub struct CrashModEntry {
+    /// Runtime mod slot index (`0..255`).
+    pub slot: u32
+    /// Canonical mod identifier (for example `"siphon"`).
+    pub id: str
+    /// Mod version string (for example `"0.2.0"`).
+    pub version: str
+    /// Approved capability bitmask (`CAP_*`) assigned to this mod.
+    pub caps_mask: u64
+    /// Cumulative trap count recorded for this mod slot.
+    pub traps: u16
+    /// `true` when this mod has been quarantined after repeated traps.
+    pub quarantined: bool
+    /// Most recent hook duration in microseconds.
+    pub last_us: u32
+}
+
+/// Structured, local-only crash or quarantine report serialized to `crash-<ts>.json`.
+/// Marrow never transmits crash reports over the network.
+pub struct CrashReport {
+    /// Unix epoch timestamp in seconds when the crash report was captured.
+    pub timestamp_s: u64
+    /// Minecraft version string (for example `"1.21.1"`).
+    pub mc_version: str
+    /// Host operating system label (for example `"windows"`, `"macos"`, `"linux"`).
+    pub os_name: str
+    /// OpenGL/GPU vendor or renderer string reported by the host driver.
+    pub gpu_vendor: str
+    /// Monotonic client frame index at the time of failure.
+    pub frame_idx: u64
+    /// Attributed culprit mod slot (`0..255`), or `-1` when no mod was active.
+    pub blamed_slot: i32
+    /// Identifier of the attributed culprit mod (empty when no mod was active).
+    pub blamed_mod: str
+    /// Active `wire.HOOK_*` bitmask during which the fault occurred (`0` if outside a hook).
+    pub hook_bit: u64
+    /// Raw diagnostic or trap message (scrubbed before serialization).
+    pub message: str
+    /// Loaded mod entries included in the receipt for reproduction and blame context.
+    pub mods: Vec<CrashModEntry>
+    /// Recent diagnostic log lines (each line is scrubbed before serialization).
+    pub recent_logs: Vec<str>
+    /// Active block-entity count at the time of the fault.
+    pub active_block_entities: u32
+    /// Frame draw-call count at the time of the fault.
+    pub draw_calls: u32
+}
+
+/// Creates an empty `CrashReport` with `blamed_slot = -1` and no mods or logs.
+pub fn CrashReport.new() -> CrashReport {
+    let empty_mods: Vec<CrashModEntry> = []
+    let empty_logs: Vec<str> = []
+    CrashReport {
+        timestamp_s: 0u64,
+        mc_version: "",
+        os_name: "",
+        gpu_vendor: "",
+        frame_idx: 0u64,
+        blamed_slot: NO_ACTIVE_SLOT,
+        blamed_mod: "",
+        hook_bit: 0u64,
+        message: "",
+        mods: empty_mods,
+        recent_logs: empty_logs,
+        active_block_entities: 0u32,
+        draw_calls: 0u32,
+    }
+}
+
+/// Encodes `rep` into compact, RFC 8259 valid JSON for `<gameDir>/.marrow/crash-<ts>.json`.
+/// Applies `scrub_secrets` to `rep.message` and every entry in `rep.recent_logs`.
+/// Pure and capability-free: performs zero background telemetry or I/O.
+pub fn encode_crash_json(rep: CrashReport) -> str {
+    let clean_msg: str = scrub_secrets(rep.message)
+    let est: u64 = 256u64 + clean_msg.len() + rep.mods.len() * 112u64 + rep.recent_logs.len() * 64u64
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(est)
+
+    out.push_str("{\"schema_version\":")
+    push_dec_u64(mut out, CRASH_SCHEMA_VERSION.to_u64())
+    out.push_str(",\"timestamp_s\":")
+    push_dec_u64(mut out, rep.timestamp_s)
+    out.push_str(",\"mc_version\":")
+    push_json_str(mut out, rep.mc_version)
+    out.push_str(",\"os_name\":")
+    push_json_str(mut out, rep.os_name)
+    out.push_str(",\"gpu_vendor\":")
+    push_json_str(mut out, rep.gpu_vendor)
+    out.push_str(",\"frame_idx\":")
+    push_dec_u64(mut out, rep.frame_idx)
+    out.push_str(",\"blamed_slot\":")
+    push_dec_i64(mut out, rep.blamed_slot.to_i64())
+    out.push_str(",\"blamed_mod\":")
+    push_json_str(mut out, rep.blamed_mod)
+    out.push_str(",\"hook_bit\":")
+    push_dec_u64(mut out, rep.hook_bit)
+    out.push_str(",\"hook\":")
+    push_json_str(mut out, hook_name(rep.hook_bit))
+    out.push_str(",\"message\":")
+    push_json_str(mut out, clean_msg)
+    out.push_str(",\"active_block_entities\":")
+    push_dec_u64(mut out, rep.active_block_entities.to_u64())
+    out.push_str(",\"draw_calls\":")
+    push_dec_u64(mut out, rep.draw_calls.to_u64())
+
+    out.push_str(",\"mods\":[")
+    let mi: u64 = 0u64
+    let mn: u64 = rep.mods.len()
+    while mi < mn {
+        if mi > 0u64 {
+            out.push_byte(',')
+        }
+        let m: CrashModEntry = rep.mods[mi]
+        out.push_str("{\"slot\":")
+        push_dec_u64(mut out, m.slot.to_u64())
+        out.push_str(",\"id\":")
+        push_json_str(mut out, m.id)
+        out.push_str(",\"version\":")
+        push_json_str(mut out, m.version)
+        out.push_str(",\"caps_mask\":")
+        push_dec_u64(mut out, m.caps_mask)
+        out.push_str(",\"traps\":")
+        push_dec_u64(mut out, m.traps.to_u64())
+        out.push_str(",\"quarantined\":")
+        out.push_str(if m.quarantined { "true" } else { "false" })
+        out.push_str(",\"last_us\":")
+        push_dec_u64(mut out, m.last_us.to_u64())
+        out.push_byte('}')
+        mi += 1u64
+    }
+
+    out.push_str("],\"recent_logs\":[")
+    let li: u64 = 0u64
+    let ln: u64 = rep.recent_logs.len()
+    while li < ln {
+        if li > 0u64 {
+            out.push_byte(',')
+        }
+        let clean_line: str = scrub_secrets(rep.recent_logs[li])
+        push_json_str(mut out, clean_line)
+        li += 1u64
+    }
+
+    out.push_str("]}")
+    finish_utf8(out)
+}

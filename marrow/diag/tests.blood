@@ -1,0 +1,710 @@
+namespace diag
+
+priv fn json_is_complete(s: str) -> bool {
+    let raw: [u8] = s
+    if raw.len() == 0u64 {
+        return false
+    }
+    let c: std.json.Cursor = std.json.Cursor.new(raw)
+    try {
+        let span: [u8] = c.raw()?
+        span.len() == raw.len()
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+priv fn has_no_raw_control_bytes(s: str) -> bool {
+    let raw: [u8] = s
+    let i: u64 = 0u64
+    while i < raw.len() {
+        if raw[i] < 32u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// RingStats tests
+// ---------------------------------------------------------------------------
+
+test "ring_stats_empty_and_single_sample" {
+    let r: RingStats = RingStats.new()
+    let empty: StatSummary = RingStats.summary(r)
+    assert empty.count == 0u32
+    assert empty.min_us == 0u32
+    assert empty.p50_us == 0u32
+    assert empty.p95_us == 0u32
+    assert empty.p99_us == 0u32
+    assert empty.max_us == 0u32
+    assert empty.avg_us == 0u32
+    assert RingStats.latest(r) == 0u32
+
+    let buf: [u32; 128] = [99u32; 128]
+    assert RingStats.copy_chronological(r, mut buf) == 0u32
+
+    RingStats.record(mut r, 4200u32)
+    let one: StatSummary = RingStats.summary(r)
+    assert one.count == 1u32
+    assert one.min_us == 4200u32
+    assert one.p50_us == 4200u32
+    assert one.p95_us == 4200u32
+    assert one.p99_us == 4200u32
+    assert one.max_us == 4200u32
+    assert one.avg_us == 4200u32
+    assert RingStats.latest(r) == 4200u32
+
+    assert RingStats.copy_chronological(r, mut buf) == 1u32
+    assert buf[0u64] == 4200u32
+}
+
+test "ring_stats_ten_unsorted_samples_exact_percentiles_and_order" {
+    let r: RingStats = RingStats.new()
+    let vals: [u32; 10] = [70u32, 10u32, 100u32, 40u32, 20u32, 90u32, 50u32, 80u32, 30u32, 60u32]
+    let i: u64 = 0u64
+    while i < 10u64 {
+        RingStats.record(mut r, vals[i])
+        i += 1u64
+    }
+    let s: StatSummary = RingStats.summary(r)
+    assert s.count == 10u32
+    assert s.min_us == 10u32
+    assert s.p50_us == 50u32
+    assert s.p95_us == 100u32
+    assert s.p99_us == 100u32
+    assert s.max_us == 100u32
+    assert s.avg_us == 55u32
+    assert RingStats.latest(r) == 60u32
+
+    // summary() must not mutate the underlying ring order.
+    let buf: [u32; 128] = [0u32; 128]
+    assert RingStats.copy_chronological(r, mut buf) == 10u32
+    let j: u64 = 0u64
+    while j < 10u64 {
+        assert buf[j] == vals[j]
+        j += 1u64
+    }
+}
+
+test "ring_stats_hundred_and_two_hundred_wrapped_samples" {
+    let r100: RingStats = RingStats.new()
+    let k: u32 = 1u32
+    while k <= 100u32 {
+        RingStats.record(mut r100, k)
+        k += 1u32
+    }
+    let s100: StatSummary = RingStats.summary(r100)
+    assert s100.count == 100u32
+    assert s100.min_us == 1u32
+    assert s100.p50_us == 50u32
+    assert s100.p95_us == 95u32
+    assert s100.p99_us == 99u32
+    assert s100.max_us == 100u32
+    assert s100.avg_us == 50u32
+
+    // Push 200 samples (1..=200); retained window is 73..=200 (128 samples).
+    let r: RingStats = RingStats.new()
+    let v: u32 = 1u32
+    while v <= 200u32 {
+        RingStats.record(mut r, v)
+        v += 1u32
+    }
+    let s: StatSummary = RingStats.summary(r)
+    assert s.count == 128u32
+    assert s.min_us == 73u32
+    // Nearest-rank for n=128: ceil(0.50*128)-1=63 -> 73+63=136
+    assert s.p50_us == 136u32
+    // ceil(0.95*128)-1=121 -> 73+121=194
+    assert s.p95_us == 194u32
+    // ceil(0.99*128)-1=126 -> 73+126=199
+    assert s.p99_us == 199u32
+    assert s.max_us == 200u32
+    // sum(73..=200) = 128 * 273 / 2 = 17472; 17472 / 128 = 136
+    assert s.avg_us == 136u32
+    assert RingStats.latest(r) == 200u32
+
+    let chrono: [u32; 128] = [0u32; 128]
+    assert RingStats.copy_chronological(r, mut chrono) == 128u32
+    let i: u64 = 0u64
+    while i < 128u64 {
+        assert chrono[i] == 73u32 + i.to_u32()
+        i += 1u64
+    }
+
+    // Overflow-safe average with u32.MAX across all 128 slots.
+    RingStats.reset(mut r)
+    assert RingStats.summary(r).count == 0u32
+    let m: u64 = 0u64
+    while m < 128u64 {
+        RingStats.record(mut r, std.u32.MAX)
+        m += 1u64
+    }
+    let smax: StatSummary = RingStats.summary(r)
+    assert smax.avg_us == std.u32.MAX
+    assert smax.min_us == std.u32.MAX
+    assert smax.max_us == std.u32.MAX
+}
+
+// ---------------------------------------------------------------------------
+// FrameProfiler tests
+// ---------------------------------------------------------------------------
+
+test "frame_profiler_top_slots_ordering_and_bounds" {
+    let p: FrameProfiler = FrameProfiler.new()
+    assert p.active_slot == -1i32
+
+    // Nested active-slot tracking.
+    let prev0: i32 = FrameProfiler.begin_slot(mut p, 4i32)
+    assert prev0 == -1i32
+    assert p.active_slot == 4i32
+    let prev1: i32 = FrameProfiler.begin_slot(mut p, 9i32)
+    assert prev1 == 4i32
+    assert p.active_slot == 9i32
+    FrameProfiler.end_slot(mut p, prev1)
+    assert p.active_slot == 4i32
+    FrameProfiler.end_slot(mut p, prev0)
+    assert p.active_slot == -1i32
+
+    // Out-of-range slot writes are ignored safely.
+    FrameProfiler.record_slot(mut p, 256u32, 99999u32)
+    FrameProfiler.record_trap(mut p, 256u32)
+
+    // Populate slots with distinct values and a tie broken by EWMA then slot index.
+    FrameProfiler.record_slot(mut p, 0u32, 120u32)
+    FrameProfiler.record_slot(mut p, 1u32, 800u32)
+    FrameProfiler.record_slot(mut p, 2u32, 400u32)
+    FrameProfiler.record_slot(mut p, 3u32, 400u32)
+    // Bump slot 3's prior EWMA so slot 3 loses or wins tie predictably:
+    // Actually give slot 3 a spike then return to 400 so ewma(3) > ewma(2).
+    FrameProfiler.record_slot(mut p, 3u32, 2000u32)
+    FrameProfiler.record_slot(mut p, 3u32, 400u32)
+    FrameProfiler.record_slot(mut p, 4u32, 1500u32)
+    FrameProfiler.record_slot(mut p, 5u32, 0u32)
+    FrameProfiler.record_slot(mut p, 6u32, 9999u32) // beyond mod_count=6
+
+    let out_s: [u32; 3] = [0u32; 3]
+    let out_u: [u32; 3] = [0u32; 3]
+    let n3: u32 = top_slots(p, 6u32, mut out_s, mut out_u)
+    assert n3 == 3u32
+    assert out_s[0u64] == 4u32 && out_u[0u64] == 1500u32
+    assert out_s[1u64] == 1u32 && out_u[1u64] == 800u32
+    assert out_s[2u64] == 3u32 && out_u[2u64] == 400u32
+
+    // Full list for mod_count=6 skips zero-us slot 5 and keeps deterministic order.
+    let all_s: [u32; 8] = [0u32; 8]
+    let all_u: [u32; 8] = [0u32; 8]
+    let n_all: u32 = top_slots(p, 6u32, mut all_s, mut all_u)
+    assert n_all == 5u32
+    assert all_s[0u64] == 4u32
+    assert all_s[1u64] == 1u32
+    assert all_s[2u64] == 3u32
+    assert all_s[3u64] == 2u32
+    assert all_s[4u64] == 0u32
+
+    // Mismatched output slice lengths cap at the shorter slice.
+    let short_u: [u32; 2] = [0u32; 2]
+    assert top_slots(p, 6u32, mut all_s, mut short_u) == 2u32
+
+    // Verify wire.HF_PER_MOD_US_TOP32 writer populates table and clears tail.
+    let frame: wire.HostFrame = wire.HostFrame { bytes: [0xAAu8; 4096] }
+    let written: u32 = write_top32_to_frame(p, 6u32, mut frame.bytes)
+    assert written == 5u32
+    assert wire.get_u32_le(frame.bytes, wire.HF_PER_MOD_US_TOP32) == 4u32
+    assert wire.get_u32_le(frame.bytes, wire.HF_PER_MOD_US_TOP32 + 4u64) == 1500u32
+    assert wire.get_u32_le(frame.bytes, wire.HF_PER_MOD_US_TOP32 + 5u64 * 8u64) == 0u32
+
+    // Undersized frame buffer returns 0 safely.
+    let tiny: [u8; 16] = [0u8; 16]
+    assert write_top32_to_frame(p, 6u32, mut tiny) == 0u32
+}
+
+test "frame_profiler_ewma_traps_and_json" {
+    let p: FrameProfiler = FrameProfiler.new()
+    RingStats.record(mut p.frame_us, 10000u32)
+    RingStats.record(mut p.frame_us, 10000u32)
+    RingStats.record(mut p.gpu_us, 2500u32)
+    RingStats.record(mut p.server_tick_us, 4000u32)
+    RingStats.record(mut p.server_tick_us, 6000u32)
+
+    FrameProfiler.record_slot(mut p, 0u32, 100u32)
+    assert p.slot_ewma_us[0u64] == 100u32
+    FrameProfiler.record_slot(mut p, 0u32, 900u32)
+    // (100 * 7 + 900) >> 3 = 1600 >> 3 = 200
+    assert p.slot_ewma_us[0u64] == 200u32
+    assert p.slot_max_us[0u64] == 900u32
+    assert p.slot_last_us[0u64] == 900u32
+
+    FrameProfiler.record_slot(mut p, 1u32, 42u32)
+    FrameProfiler.record_trap(mut p, 1u32)
+    FrameProfiler.record_trap(mut p, 1u32)
+    p.active_slot = 1i32
+
+    // Saturating trap increment.
+    p.slot_traps[2u64] = 65535u16
+    FrameProfiler.record_trap(mut p, 2u32)
+    assert p.slot_traps[2u64] == 65535u16
+    p.slot_traps[2u64] = 0u16
+
+    let ids: [str; 2] = ["bloodstream", "siphon"]
+    let js: str = encode_profiler_json(p, ids)
+    assert json_is_complete(js)
+    assert has_no_raw_control_bytes(js)
+
+    let c: std.json.Cursor = std.json.Cursor.new(js)
+    let ok: bool = try {
+        c.field("fps")?.as_f64()? == 100.0f64
+            && c.field("frame_ms")?.as_f64()? == 10.0f64
+            && c.field("gpu_ms")?.as_f64()? == 2.5f64
+            && c.field("mspt")?.as_f64()? == 5.0f64
+            && c.field("active_slot")?.as_i64()? == 1i64
+            && c.field("frame_us")?.field("count")?.as_u64()? == 2u64
+            && c.field("server_tick_us")?.field("avg_us")?.as_u64()? == 5000u64
+            && c.field("server_tick_sparkline_us")?.index(0u64)?.as_u64()? == 4000u64
+            && c.field("server_tick_sparkline_us")?.index(1u64)?.as_u64()? == 6000u64
+            && c.field("mods")?.index(0u64)?.field("id")?.as_str()? == "bloodstream"
+            && c.field("mods")?.index(0u64)?.field("last_us")?.as_u64()? == 900u64
+            && c.field("mods")?.index(0u64)?.field("max_us")?.as_u64()? == 900u64
+            && c.field("mods")?.index(0u64)?.field("ewma_us")?.as_u64()? == 200u64
+            && c.field("mods")?.index(1u64)?.field("id")?.as_str()? == "siphon"
+            && c.field("mods")?.index(1u64)?.field("traps")?.as_u64()? == 2u64
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    assert ok
+}
+
+// ---------------------------------------------------------------------------
+// scrub_secrets tests
+// ---------------------------------------------------------------------------
+
+test "scrub_secrets_redacts_tokens_and_paths_and_preserves_benign_text" {
+    assert scrub_secrets("") == ""
+
+    // Bearer header (mixed case and JWT-like characters).
+    let b1: str = scrub_secrets("Authorization: Bearer eyJhbGci.OiJIUzI1NiJ9.sig==")
+    assert b1 == "Authorization: Bearer <redacted>"
+    let b2: str = scrub_secrets("bearer deadbeef01234567 ok")
+    assert b2 == "bearer <redacted> ok"
+
+    // JSON token field (with and without spaces around colon).
+    let j1: str = scrub_secrets("{\"token\":\"0123456789abcdef\",\"port\":41234}")
+    assert j1 == "{\"token\":\"<redacted>\",\"port\":41234}"
+    let j2: str = scrub_secrets("{\"access_token\": \"aabbccdd\", \"token_type\": \"Bearer\"}")
+    assert j2 == "{\"access_token\": \"<redacted>\", \"token_type\": \"Bearer\"}"
+    assert scrub_secrets("{\"token\":\"\"}") == "{\"token\":\"\"}"
+
+    // CLI / key-value accessToken flags.
+    let a1: str = scrub_secrets("java --username Alex --accessToken mySecretVal99 --uuid 1234")
+    assert a1 == "java --username Alex --accessToken <redacted> --uuid 1234"
+    let a2: str = scrub_secrets("accessToken=rawTok_42")
+    assert a2 == "accessToken=<redacted>"
+    let a3: str = scrub_secrets("accessToken plain_tok")
+    assert a3 == "accessToken <redacted>"
+    let a4: str = scrub_secrets("accessToken=\"quoted_tok\"")
+    assert a4 == "accessToken=\"<redacted>\""
+
+    // Prefixed API tokens.
+    let p1: str = scrub_secrets("key=ghp_1234567890ABCDEFGH done")
+    assert p1 == "key=<redacted> done"
+    let p2: str = scrub_secrets("oauth gho_AbCdEf998877")
+    assert p2 == "oauth <redacted>"
+    let p3: str = scrub_secrets("api sk-proj-secretKeyValue123")
+    assert p3 == "api <redacted>"
+
+    // Windows, macOS, and Linux home paths (plus escaped Windows path and forward slash).
+    assert scrub_secrets("C:\\Users\\Alice\\AppData\\.marrow") == "C:\\Users\\<user>\\AppData\\.marrow"
+    assert scrub_secrets("D:\\users\\Bob.Smith\\mods") == "D:\\users\\<user>\\mods"
+    assert scrub_secrets("C:/Users/Carol/game") == "C:/Users/<user>/game"
+    assert scrub_secrets("C:\\\\Users\\\\Dave\\\\log.txt") == "C:\\\\Users\\\\<user>\\\\log.txt"
+    assert scrub_secrets("/Users/eve/Library/Application Support") == "/Users/<user>/Library/Application Support"
+    assert scrub_secrets("file:///Users/frank/pack.clot") == "file:///Users/<user>/pack.clot"
+    assert scrub_secrets("/home/grace/.marrow/credentials") == "/home/<user>/.marrow/credentials"
+
+    // Idempotence: scrubbing twice produces the exact same string.
+    let combo: str = "Bearer tok123 ghp_xyz /home/grace/x C:\\Users\\Alice\\y {\"token\":\"ff\"}"
+    let once: str = scrub_secrets(combo)
+    assert scrub_secrets(once) == once
+
+    // Benign text must remain completely untouched.
+    let benign: str = "Loaded 14 mods in 3.2 ms; task-7 disk-0 sk-SK token_count=5 ringBearer ok Bearer-less /usr/local/bin/blood C:\\Windows\\System32"
+    assert scrub_secrets(benign) == benign
+}
+
+// ---------------------------------------------------------------------------
+// CrashReport tests
+// ---------------------------------------------------------------------------
+
+test "crash_report_json_scrubs_secrets_and_records_blame" {
+    let mods: Vec<CrashModEntry> = [
+        CrashModEntry {
+            slot: 0u32,
+            id: "bloodstream",
+            version: "0.1.0",
+            caps_mask: 0x05u64,
+            traps: 0u16,
+            quarantined: false,
+            last_us: 310u32,
+        },
+        CrashModEntry {
+            slot: 4u32,
+            id: "siphon",
+            version: "0.2.0",
+            caps_mask: 0x1C0u64,
+            traps: 3u16,
+            quarantined: true,
+            last_us: 1420u32,
+        },
+    ]
+    let logs: Vec<str> = [
+        "auth header Bearer supersecret999 rejected",
+        "loaded C:\\Users\\Hannah\\pack.clot with token ghp_LeakMe1234",
+        "line with \"quotes\" and\nnewline and /home/ian/save",
+    ]
+    let rep: CrashReport = CrashReport {
+        timestamp_s: 1766400000u64,
+        mc_version: "1.21.1",
+        os_name: "windows",
+        gpu_vendor: "NVIDIA",
+        frame_idx: 4096u64,
+        blamed_slot: 4i32,
+        blamed_mod: "siphon",
+        hook_bit: wire.HOOK_SERVER_TICK,
+        message: "panic at /Users/hannah/src --accessToken mcTok777 {\"token\":\"cafe0123\"}",
+        mods: move mods,
+        recent_logs: move logs,
+        active_block_entities: 10000u32,
+        draw_calls: 128u32,
+    }
+    let js: str = encode_crash_json(rep)
+    assert json_is_complete(js)
+    assert has_no_raw_control_bytes(js)
+    assert !js.contains("supersecret999")
+    assert !js.contains("Hannah")
+    assert !js.contains("hannah")
+    assert !js.contains("ghp_LeakMe1234")
+    assert !js.contains("mcTok777")
+    assert !js.contains("cafe0123")
+    assert !js.contains("/home/ian/")
+
+    let c: std.json.Cursor = std.json.Cursor.new(js)
+    let ok: bool = try {
+        let msg: str = c.field("message")?.as_str()?
+        let l0: str = c.field("recent_logs")?.index(0u64)?.as_str()?
+        let l1: str = c.field("recent_logs")?.index(1u64)?.as_str()?
+        let l2: str = c.field("recent_logs")?.index(2u64)?.as_str()?
+        let m1: std.json.Cursor = c.field("mods")?.index(1u64)?
+        c.field("schema_version")?.as_u64()? == 1u64
+            && c.field("timestamp_s")?.as_u64()? == 1766400000u64
+            && c.field("mc_version")?.as_str()? == "1.21.1"
+            && c.field("os_name")?.as_str()? == "windows"
+            && c.field("gpu_vendor")?.as_str()? == "NVIDIA"
+            && c.field("frame_idx")?.as_u64()? == 4096u64
+            && c.field("blamed_slot")?.as_i64()? == 4i64
+            && c.field("blamed_mod")?.as_str()? == "siphon"
+            && c.field("hook_bit")?.as_u64()? == wire.HOOK_SERVER_TICK
+            && c.field("hook")?.as_str()? == "ServerTick"
+            && c.field("active_block_entities")?.as_u64()? == 10000u32.to_u64()
+            && c.field("draw_calls")?.as_u64()? == 128u64
+            && msg == "panic at /Users/<user>/src --accessToken <redacted> {\"token\":\"<redacted>\"}"
+            && l0 == "auth header Bearer <redacted> rejected"
+            && l1 == "loaded C:\\Users\\<user>\\pack.clot with token <redacted>"
+            && l2 == "line with \"quotes\" and\nnewline and /home/<user>/save"
+            && m1.field("slot")?.as_u64()? == 4u64
+            && m1.field("id")?.as_str()? == "siphon"
+            && m1.field("caps_mask")?.as_u64()? == 0x1C0u64
+            && m1.field("traps")?.as_u64()? == 3u64
+            && m1.field("quarantined")?.as_bool()?
+            && m1.field("last_us")?.as_u64()? == 1420u64
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    assert ok
+
+    // Empty crash report encodes `-1` blamed_slot and `"None"` hook.
+    let empty_js: str = encode_crash_json(CrashReport.new())
+    assert json_is_complete(empty_js)
+    let ce: std.json.Cursor = std.json.Cursor.new(empty_js)
+    let empty_ok: bool = try {
+        ce.field("blamed_slot")?.as_i64()? == -1i64
+            && ce.field("hook")?.as_str()? == "None"
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    assert empty_ok
+}
+
+// ---------------------------------------------------------------------------
+// TraceRing tests
+// ---------------------------------------------------------------------------
+
+test "trace_ring_wrap_around_and_chrome_json" {
+    let tr: TraceRing = TraceRing.new()
+    assert TraceRing.len(tr) == 0u32
+    assert TraceRing.dropped(tr) == 0u64
+    assert TraceRing.get_chronological(tr, 0u32) == .None
+    assert encode_trace_json(tr) == "{\"traceEvents\":[]}"
+
+    // Push 600 events (past 512 capacity); oldest 88 dropped, 88..599 retained.
+    let i: u64 = 0u64
+    while i < 600u64 {
+        TraceRing.push(mut tr, TraceEvent {
+            ts_us: i * 10u64,
+            dur_us: (i % 50u64 + 1u64).to_u32(),
+            slot: (i % 8u64).to_u16(),
+            kind: (i % 5u64).to_u16(),
+        })
+        i += 1u64
+    }
+    assert TraceRing.len(tr) == 512u32
+    assert tr.total_pushed == 600u64
+    assert TraceRing.dropped(tr) == 88u64
+    assert TraceRing.get_chronological(tr, 512u32) == .None
+
+    let j: u32 = 0u32
+    while j < 512u32 {
+        let orig: u64 = 88u64 + j.to_u64()
+        match TraceRing.get_chronological(tr, j) {
+            .Some(ev) => {
+                assert ev.ts_us == orig * 10u64
+                assert ev.dur_us == (orig % 50u64 + 1u64).to_u32()
+                assert ev.slot == (orig % 8u64).to_u16()
+                assert ev.kind == (orig % 5u64).to_u16()
+            },
+            .None => assert false,
+        }
+        j += 1u32
+    }
+
+    let js: str = encode_trace_json(tr)
+    assert json_is_complete(js)
+    let c: std.json.Cursor = std.json.Cursor.new(js)
+    let ok: bool = try {
+        let evs: std.json.Cursor = c.field("traceEvents")?
+        let first: std.json.Cursor = evs.index(0u64)?
+        let last: std.json.Cursor = evs.index(511u64)?
+        first.field("ph")?.as_str()? == "X"
+            && first.field("ts")?.as_u64()? == 880u64
+            && first.field("dur")?.as_u64()? == 39u64
+            && first.field("tid")?.as_u64()? == 0u64
+            && first.field("name")?.as_str()? == "tick"
+            && last.field("ts")?.as_u64()? == 5990u64
+            && last.field("dur")?.as_u64()? == 50u64
+            && last.field("args")?.field("slot")?.as_u64()? == 7u64
+            && last.field("args")?.field("kind")?.as_u64()? == 4u64
+            && last.field("name")?.as_str()? == "net"
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    assert ok
+
+    TraceRing.clear(mut tr)
+    assert TraceRing.len(tr) == 0u32
+    assert tr.total_pushed == 0u64
+}
+
+@derive(Copy)
+priv struct SplitMix {
+    /// Current 64-bit SplitMix64 generator state.
+    pub state: u64
+}
+
+@overflow(wrap)
+priv fn sm_next(mut rng: SplitMix) -> u64 {
+    rng.state = rng.state + 0x9E37_79B9_7F4A_7C15u64
+    let z: u64 = rng.state
+    z = (z ^ (z >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    z ^ (z >> 31u64)
+}
+
+test "ring_stats_property_monotonic_and_exact_128_boundary" {
+    let rng: SplitMix = SplitMix { state: 0xD1A6_5EED_0000_0001u64 }
+    let r: RingStats = RingStats.new()
+    let step: u32 = 0u32
+    while step < 260u32 {
+        let sample: u32 = (sm_next(mut rng) % 100_000u64).to_u32()
+        RingStats.record(mut r, sample)
+        let s: StatSummary = RingStats.summary(r)
+        let expected_n: u32 = if step + 1u32 > 128u32 { 128u32 } else { step + 1u32 }
+        assert s.count == expected_n
+        assert s.min_us <= s.p50_us
+        assert s.p50_us <= s.p95_us
+        assert s.p95_us <= s.p99_us
+        assert s.p99_us <= s.max_us
+        assert s.min_us <= s.avg_us
+        assert s.avg_us <= s.max_us
+        assert RingStats.latest(r) == sample
+        step += 1u32
+    }
+
+    // Exact 128-sample (no wrap yet) and 129-sample (first wrap) chronological order.
+    let rb: RingStats = RingStats.new()
+    let i: u32 = 0u32
+    while i < 128u32 {
+        RingStats.record(mut rb, i + 10u32)
+        i += 1u32
+    }
+    let out: [u32; 128] = [0u32; 128]
+    assert RingStats.copy_chronological(rb, mut out) == 128u32
+    assert out[0u64] == 10u32
+    assert out[127u64] == 137u32
+    RingStats.record(mut rb, 999u32)
+    assert RingStats.copy_chronological(rb, mut out) == 128u32
+    assert out[0u64] == 11u32
+    assert out[126u64] == 137u32
+    assert out[127u64] == 999u32
+}
+
+test "scrub_secrets_edge_cases_and_utf8" {
+    // Unprefixed JSON token literal, camelCase accessToken JSON, and escaped quote in value.
+    assert scrub_secrets("token\":\"deadbeef\"") == "token\":\"<redacted>\""
+    assert scrub_secrets("{\"accessToken\":\"mc_secret\"}") == "{\"accessToken\":\"<redacted>\"}"
+    assert scrub_secrets("{\"token\":\"a\\\"b\",\"ok\":1}") == "{\"token\":\"<redacted>\",\"ok\":1}"
+    assert scrub_secrets("{\"token\":\"unclosed") == "{\"token\":\"unclosed"
+    assert scrub_secrets("{\"token\":\"<redacted>\"}") == "{\"token\":\"<redacted>\"}"
+    assert scrub_secrets("accessToken=\"<redacted>\"") == "accessToken=\"<redacted>\""
+
+    // Empty/truncated markers and short/hyphen-prefixed sk- remain untouched.
+    assert scrub_secrets("Bearer ") == "Bearer "
+    assert scrub_secrets("Bearer \nnext") == "Bearer \nnext"
+    assert scrub_secrets("--accessToken") == "--accessToken"
+    assert scrub_secrets("--accessToken ") == "--accessToken "
+    assert scrub_secrets("ghp_") == "ghp_"
+    assert scrub_secrets("gho_") == "gho_"
+    assert scrub_secrets("sk-") == "sk-"
+    assert scrub_secrets("sk-ab") == "sk-ab"
+    assert scrub_secrets("foo-sk-12345") == "foo-sk-12345"
+    assert scrub_secrets("sk-123") == "<redacted>"
+    assert scrub_secrets("C:\\Users\\") == "C:\\Users\\"
+    assert scrub_secrets("C:\\Users\\<user>\\x") == "C:\\Users\\<user>\\x"
+    assert scrub_secrets("/Users/<user>/x") == "/Users/<user>/x"
+    assert scrub_secrets("/var/home/bob/x") == "/var/home/bob/x"
+    assert scrub_secrets("/opt/Users/bob/x") == "/opt/Users/bob/x"
+
+    // Multi-byte UTF-8 usernames and surrounding text stay valid UTF-8.
+    assert scrub_secrets("/home/jos\u{00E9}/saves") == "/home/<user>/saves"
+    assert scrub_secrets("C:\\Users\\m\u{00FC}ller\\pack") == "C:\\Users\\<user>\\pack"
+    assert scrub_secrets("caf\u{00E9} Bearer tok123 r\u{00E9}sum\u{00E9}") == "caf\u{00E9} Bearer <redacted> r\u{00E9}sum\u{00E9}"
+    assert scrub_secrets("file:///home/alice/a.json") == "file:///home/<user>/a.json"
+}
+
+test "hook_names_and_empty_profiler_and_control_bytes" {
+    assert hook_name(0u64) == "None"
+    assert hook_name(wire.HOOK_INIT) == "Init"
+    assert hook_name(wire.HOOK_SHUTDOWN) == "Shutdown"
+    assert hook_name(wire.HOOK_CLIENT_TICK) == "ClientTick"
+    assert hook_name(wire.HOOK_SERVER_TICK) == "ServerTick"
+    assert hook_name(wire.HOOK_FRAME_BEGIN) == "FrameBegin"
+    assert hook_name(wire.HOOK_WORLD_POST) == "WorldPost"
+    assert hook_name(wire.HOOK_HUD_2D) == "Hud2d"
+    assert hook_name(wire.HOOK_FRAME_END) == "FrameEnd"
+    assert hook_name(wire.HOOK_INPUT) == "Input"
+    assert hook_name(wire.HOOK_RESIZE) == "Resize"
+    assert hook_name(wire.HOOK_CHUNK_GEN) == "ChunkGen"
+    assert hook_name(wire.HOOK_PLAYER_JOIN) == "PlayerJoin"
+    assert hook_name(wire.HOOK_PLAYER_LEAVE) == "PlayerLeave"
+    assert hook_name(wire.HOOK_NET_C2S) == "NetC2s"
+    assert hook_name(wire.HOOK_NET_S2C) == "NetS2c"
+    assert hook_name(HOOK_CONFIG_RELOAD) == "ConfigReload"
+    assert hook_name(wire.HOOK_INIT | wire.HOOK_SHUTDOWN) == "Unknown"
+    assert hook_name(1u64 << 60u64) == "Unknown"
+
+    // Empty profiler JSON is valid with active_slot = -1 and zero rates.
+    let empty_p: FrameProfiler = FrameProfiler.new()
+    let empty_ids: [str; 0] = []
+    let pjs: str = encode_profiler_json(empty_p, empty_ids)
+    assert json_is_complete(pjs)
+    let cp: std.json.Cursor = std.json.Cursor.new(pjs)
+    let p_ok: bool = try {
+        cp.field("fps")?.as_f64()? == 0.0f64
+            && cp.field("mspt")?.as_f64()? == 0.0f64
+            && cp.field("active_slot")?.as_i64()? == -1i64
+            && cp.field("frame_us")?.field("count")?.as_u64()? == 0u64
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    assert p_ok
+
+    // Control characters (0x00..0x1F) in crash message escape cleanly per RFC 8259.
+    let ctrl_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let cb: u8 = 0u8
+    while cb < 32u8 {
+        ctrl_b.push_byte(cb)
+        cb += 1u8
+    }
+    let ctrl_s: str = finish_utf8(ctrl_b)
+    let rep: CrashReport = CrashReport.new()
+    rep.message = ctrl_s.clone()
+    let cjs: str = encode_crash_json(rep)
+    assert json_is_complete(cjs)
+    assert has_no_raw_control_bytes(cjs)
+    let cc: std.json.Cursor = std.json.Cursor.new(cjs)
+    let c_ok: bool = try {
+        cc.field("message")?.as_str()? == ctrl_s
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    assert c_ok
+}
+
+// ---------------------------------------------------------------------------
+// Zero-allocation budget guard
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_diag_hot_paths(
+    mut ring: RingStats,
+    mut prof: FrameProfiler,
+    mut tr: TraceRing,
+    mut chrono: [u32; 128],
+    mut out_slots: [u32],
+    mut out_us: [u32],
+    iters: u32,
+) -> u64 {
+    let acc: u64 = 0u64
+    let i: u32 = 0u32
+    while i < iters {
+        let us: u32 = (i * 37u32 + 13u32) % 4096u32 + 1u32
+        let slot: u32 = i % 32u32
+        RingStats.record(mut ring, us)
+        let s: StatSummary = RingStats.summary(ring)
+        let cn: u32 = RingStats.copy_chronological(ring, mut chrono)
+        FrameProfiler.record_slot(mut prof, slot, us)
+        let tn: u32 = top_slots(prof, 32u32, mut out_slots, mut out_us)
+        TraceRing.push(mut tr, TraceEvent {
+            ts_us: i.to_u64() * 100u64,
+            dur_us: us,
+            slot: slot.to_u16(),
+            kind: TRACE_KIND_HOOK,
+        })
+        acc += s.p95_us.to_u64() + cn.to_u64() + tn.to_u64()
+        i += 1u32
+    }
+    acc
+}
+
+test "hot_paths_zero_heap_allocations" {
+    let ring: RingStats = RingStats.new()
+    let prof: FrameProfiler = FrameProfiler.new()
+    let tr: TraceRing = TraceRing.new()
+    let chrono: [u32; 128] = [0u32; 128]
+    let out_slots: [u32; 16] = [0u32; 16]
+    let out_us: [u32; 16] = [0u32; 16]
+    // 600 iterations exceeds both RingStats (128) and TraceRing (512) capacities.
+    let acc: u64 = zero_alloc_diag_hot_paths(
+        mut ring,
+        mut prof,
+        mut tr,
+        mut chrono,
+        mut out_slots,
+        mut out_us,
+        600u32,
+    )
+    assert acc > 0u64
+    assert ring.count == 128u32
+    assert tr.count == 512u32
+    assert out_slots[0u64] < 32u32
+    assert out_us[0u64] > 0u32
+}

@@ -1,0 +1,719 @@
+namespace schematic
+
+// Pure-Blood 3D voxel schematic representation and shared helpers for Sponge
+// `.schem` (v2/v3), Minecraft vanilla structure `.nbt`, and Litematica
+// `.litematic` files.
+//
+// Voxels are stored densely in YZX order: `(y * length + z) * width + x`,
+// indexed by `u16` handles into `Schematic.palette`.
+
+/// Default maximum voxel count (`256 * 256 * 256`) enforced by `Schematic.new`.
+pub const DEFAULT_MAX_VOXELS: u64 = 16_777_216u64
+
+/// Maximum number of distinct blockstate entries supported by a `u16` palette.
+pub const MAX_PALETTE_ENTRIES: u64 = 65_536u64
+
+/// Default uncompressed NBT byte ceiling passed to `nbt.decode_nbt_auto`.
+pub const DEFAULT_MAX_RAW_BYTES: u64 = 67_108_864u64
+
+/// Default NBT container nesting depth cap used when decoding schematics.
+pub const DEFAULT_MAX_DEPTH: u32 = 512u32
+
+/// Default NBT node count cap used when decoding schematics.
+pub const DEFAULT_MAX_NODES: u32 = 8_388_608u32
+
+/// Canonical Minecraft air blockstate identifier.
+pub const AIR_STATE: str = "minecraft:air"
+
+priv const U16_MAX_I64: i64 = 65_535i64
+priv const I32_MIN_I64: i64 = -2_147_483_648i64
+priv const I32_MAX_I64: i64 = 2_147_483_647i64
+priv const NO_SLOT: u32 = 0xFFFF_FFFFu32
+
+/// Errors returned by schematic constructors, codecs, and format detection.
+@derive(Copy, Eq)
+pub enum SchemError {
+    /// Underlying NBT decoding, decompression, or checksum verification failed.
+    NbtErr
+    /// Schematic format version is unknown or unsupported.
+    BadVersion
+    /// A required NBT field or nested compound/list is absent or has the wrong tag.
+    MissingField
+    /// Dimensions, offsets, or sub-volume bounds are missing, negative, zero, or inconsistent.
+    BadDimensions
+    /// Total voxel count (`width * height * length`) exceeds `max_voxels`.
+    TooLarge
+    /// Blockstate palette is empty, oversized, malformed, has duplicate IDs, or a voxel index is out of range.
+    BadPalette
+    /// Encoded block payload is truncated, oversized, has trailing bytes, overflows VarInt, or has invalid coords.
+    BadBlockData
+    /// Decoded NBT document does not match Sponge, vanilla structure, or Litematica layout.
+    UnsupportedFormat
+}
+
+/// Dense YZX-ordered 3D voxel schematic backed by a `u16` blockstate palette.
+pub struct Schematic {
+    /// Extent along the X axis (east-west).
+    pub width: u16
+    /// Extent along the Y axis (vertical).
+    pub height: u16
+    /// Extent along the Z axis (north-south).
+    pub length: u16
+    /// World/origin X offset of voxel `(0, 0, 0)`.
+    pub offset_x: i32
+    /// World/origin Y offset of voxel `(0, 0, 0)`.
+    pub offset_y: i32
+    /// World/origin Z offset of voxel `(0, 0, 0)`.
+    pub offset_z: i32
+    /// Distinct blockstate strings referenced by `blocks` (`"minecraft:air"` at index `0` by default).
+    pub palette: Vec<str>
+    /// Flat YZX-ordered palette indices: `(y * length + z) * width + x`.
+    pub blocks: Vec<u16>
+    /// Minecraft `DataVersion` (or `0` when unspecified).
+    pub data_version: i32
+}
+
+@derive(Copy, Eq)
+priv struct PropSpan {
+    pub key_off: u64
+    pub key_len: u32
+    pub val_off: u64
+    pub val_len: u32
+}
+
+priv fn clone_str(s: str) -> str {
+    let raw: [u8] = s
+    try {
+        std.text.from_utf8_slice(raw)?
+    } catch {
+        std.Malformed { .. } => std.text.from_utf8_lossy(raw),
+    }
+}
+
+priv fn bytes_to_str_checked(raw: [u8]) -> str fails { SchemError } {
+    try {
+        std.text.from_utf8_slice(raw)?
+    } catch {
+        std.Malformed { .. } => fail SchemError.NbtErr,
+    }
+}
+
+priv fn finish_bytes_str(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => std.text.from_utf8_lossy(b.view_of()),
+    }
+}
+
+priv fn is_air_bytes(raw: [u8]) -> bool {
+    std.bytes.eq(raw, b"minecraft:air")
+}
+
+priv fn is_air_str(s: str) -> bool {
+    let raw: [u8] = s
+    std.bytes.eq(raw, b"minecraft:air")
+}
+
+priv fn clamp_i32(v: i64) -> i32 {
+    if v < I32_MIN_I64 {
+        return I32_MIN_I64.to_i32()
+    }
+    if v > I32_MAX_I64 {
+        return I32_MAX_I64.to_i32()
+    }
+    v.to_i32()
+}
+
+priv fn clone_palette(src: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(src.len())
+    let i: u64 = 0u64
+    while i < src.len() {
+        out.push(clone_str(src[i]))
+        i += 1u64
+    }
+    out
+}
+
+priv fn checked_voxel_count(w: u16, h: u16, l: u16, max_voxels: u64) -> u64 fails { SchemError } {
+    // `65535^3 = 281_462_092_005_375`, which fits comfortably inside `u64`.
+    let total: u64 = w.to_u64() * h.to_u64() * l.to_u64()
+    if total > max_voxels {
+        fail SchemError.TooLarge
+    }
+    total
+}
+
+priv fn decode_nbt_checked(raw: [u8], max_voxels: u64) -> nbt.NbtDoc fails { SchemError } {
+    let raw_cap: u64 = DEFAULT_MAX_RAW_BYTES
+    if max_voxels > 67_108_864u64 {
+        raw_cap = 268_435_456u64
+    } else if max_voxels > DEFAULT_MAX_RAW_BYTES / 4u64 {
+        raw_cap = max_voxels * 4u64
+    }
+    try {
+        nbt.decode_nbt_auto(raw, raw_cap, DEFAULT_MAX_DEPTH, DEFAULT_MAX_NODES)?
+    } catch {
+        _ => fail SchemError.NbtErr,
+    }
+}
+
+priv fn cmp_bytes_lex(a: [u8], b: [u8]) -> i32 {
+    let n: u64 = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0u64
+    while i < n {
+        if a[i] < b[i] {
+            return -1i32
+        }
+        if a[i] > b[i] {
+            return 1i32
+        }
+        i += 1u64
+    }
+    if a.len() < b.len() {
+        return -1i32
+    }
+    if a.len() > b.len() {
+        return 1i32
+    }
+    0i32
+}
+
+priv fn cmp_prop_span(a: PropSpan, b: PropSpan, pool: [u8]) -> i32 {
+    let sa: [u8] = pool[a.key_off..a.key_off + a.key_len.to_u64()]
+    let sb: [u8] = pool[b.key_off..b.key_off + b.key_len.to_u64()]
+    cmp_bytes_lex(sa, sb)
+}
+
+priv fn sift_down_props(mut items: Vec<PropSpan>, root_in: u64, count: u64, pool: [u8]) {
+    let root: u64 = root_in
+    while root * 2u64 + 1u64 < count {
+        let child: u64 = root * 2u64 + 1u64
+        let swap_idx: u64 = root
+        if cmp_prop_span(items[swap_idx], items[child], pool) < 0i32 {
+            swap_idx = child
+        }
+        if child + 1u64 < count && cmp_prop_span(items[swap_idx], items[child + 1u64], pool) < 0i32 {
+            swap_idx = child + 1u64
+        }
+        if swap_idx == root {
+            return
+        }
+        let tmp: PropSpan = items[root]
+        items[root] = items[swap_idx]
+        items[swap_idx] = tmp
+        root = swap_idx
+    }
+}
+
+priv fn sort_prop_spans(mut items: Vec<PropSpan>, pool: [u8]) {
+    let n: u64 = items.len()
+    if n <= 1u64 {
+        return
+    }
+    let start: u64 = n / 2u64
+    while start > 0u64 {
+        start -= 1u64
+        sift_down_props(mut items, start, n, pool)
+    }
+    let end: u64 = n
+    while end > 1u64 {
+        end -= 1u64
+        let tmp: PropSpan = items[0u64]
+        items[0u64] = items[end]
+        items[end] = tmp
+        sift_down_props(mut items, 0u64, end, pool)
+    }
+}
+
+// Formats a `{Name, Properties?}` NBT palette compound (used by both vanilla
+// structure `.nbt` and Litematica `.litematic`) into canonical blockstate text
+// such as `"minecraft:furnace[facing=north,lit=true]"`.
+priv fn canonicalize_palette_entry(doc: nbt.NbtDoc, entry: u32) -> str fails { SchemError } {
+    if doc.tag_of(entry) != nbt.TAG_COMPOUND {
+        fail SchemError.BadPalette
+    }
+    let .Some(name_node) = doc.get_field(entry, "Name") else {
+        fail SchemError.BadPalette
+    }
+    let .Some(name_bytes) = doc.as_str_bytes(name_node) else {
+        fail SchemError.BadPalette
+    }
+    if name_bytes.len() == 0u64 {
+        fail SchemError.BadPalette
+    }
+    let props_opt: Option<u32> = doc.get_field(entry, "Properties")
+    let .Some(props_node) = props_opt else {
+        return bytes_to_str_checked(name_bytes)?
+    }
+    if doc.tag_of(props_node) != nbt.TAG_COMPOUND {
+        fail SchemError.BadPalette
+    }
+    let pcount: u32 = doc.nodes[props_node.to_u64()].count
+    if pcount == 0u32 {
+        return bytes_to_str_checked(name_bytes)?
+    }
+    let pool: [u8] = doc.strings.view_of()
+    let spans: Vec<PropSpan> = Vec.with_capacity<PropSpan>(pcount.to_u64())
+    let total_prop_bytes: u64 = 0u64
+    let cur: u32 = doc.nodes[props_node.to_u64()].first_child
+    while cur != nbt.NO_NODE {
+        let ch: nbt.NbtChild = doc.children[cur.to_u64()]
+        let vi: u64 = ch.node.to_u64()
+        if vi >= doc.nodes.len() || doc.nodes[vi].tag != nbt.TAG_STRING {
+            fail SchemError.BadPalette
+        }
+        let klen: u64 = ch.name_len.to_u64()
+        if klen == 0u64 || ch.name_off > pool.len() || klen > pool.len() - ch.name_off {
+            fail SchemError.BadPalette
+        }
+        let voff: u64 = doc.nodes[vi].data
+        let vlen: u64 = doc.nodes[vi].count.to_u64()
+        if voff > pool.len() || vlen > pool.len() - voff {
+            fail SchemError.BadPalette
+        }
+        spans.push(PropSpan {
+            key_off: ch.name_off,
+            key_len: ch.name_len,
+            val_off: voff,
+            val_len: doc.nodes[vi].count,
+        })
+        total_prop_bytes += klen + vlen + 2u64
+        cur = ch.next
+    }
+    sort_prop_spans(mut spans, pool)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(name_bytes.len() + 2u64 + total_prop_bytes)
+    out.push_bytes(name_bytes)
+    out.push_byte('[')
+    let i: u64 = 0u64
+    while i < spans.len() {
+        let sp: PropSpan = spans[i]
+        let kbytes: [u8] = pool[sp.key_off..sp.key_off + sp.key_len.to_u64()]
+        if i > 0u64 {
+            let prev: PropSpan = spans[i - 1u64]
+            let pbytes: [u8] = pool[prev.key_off..prev.key_off + prev.key_len.to_u64()]
+            if std.bytes.eq(pbytes, kbytes) {
+                fail SchemError.BadPalette
+            }
+            out.push_byte(',')
+        }
+        out.push_bytes(kbytes)
+        out.push_byte('=')
+        out.push_bytes(pool[sp.val_off..sp.val_off + sp.val_len.to_u64()])
+        i += 1u64
+    }
+    out.push_byte(']')
+    bytes_to_str_checked(out.view_of())?
+}
+
+priv fn make_empty_schematic(w: u16, h: u16, l: u16, total: u64) -> Schematic {
+    let pal: Vec<str> = Vec.with_capacity<str>(16u64)
+    pal.push(clone_str(AIR_STATE))
+    Schematic {
+        width: w,
+        height: h,
+        length: l,
+        offset_x: 0i32,
+        offset_y: 0i32,
+        offset_z: 0i32,
+        palette: move pal,
+        blocks: Vec.filled<u16>(total, 0u16),
+        data_version: 0i32,
+    }
+}
+
+/// Allocates a new air-filled `Schematic` of dimensions `width x height x length`
+/// enforcing `DEFAULT_MAX_VOXELS`.
+pub fn Schematic.new(width: u16, height: u16, length: u16) -> Schematic fails { SchemError } {
+    let total: u64 = checked_voxel_count(width, height, length, DEFAULT_MAX_VOXELS)?
+    make_empty_schematic(width, height, length, total)
+}
+
+/// Allocates a new air-filled `Schematic` enforcing an explicit `max_voxels` ceiling.
+pub fn Schematic.with_limit(
+    width: u16,
+    height: u16,
+    length: u16,
+    max_voxels: u64,
+) -> Schematic fails { SchemError } {
+    let total: u64 = checked_voxel_count(width, height, length, max_voxels)?
+    make_empty_schematic(width, height, length, total)
+}
+
+/// Returns the total voxel count `width * height * length`.
+pub fn Schematic.voxel_count(s: Schematic) -> u64 {
+    s.width.to_u64() * s.height.to_u64() * s.length.to_u64()
+}
+
+/// Interns `state_str` into `s.palette` and returns its `u16` index.
+///
+/// Fails with `SchemError.BadPalette` if adding a new entry would exceed `65_536` entries.
+pub fn Schematic.intern_state(mut s: Schematic, state_str: str) -> u16 fails { SchemError } {
+    let needle: [u8] = state_str
+    let i: u64 = 0u64
+    while i < s.palette.len() {
+        let existing: [u8] = s.palette[i]
+        if std.bytes.eq(existing, needle) {
+            return i.to_u16()
+        }
+        i += 1u64
+    }
+    if s.palette.len() >= MAX_PALETTE_ENTRIES {
+        fail SchemError.BadPalette
+    }
+    let idx: u16 = s.palette.len().to_u16()
+    s.palette.push(clone_str(state_str))
+    idx
+}
+
+/// Writes palette index `idx` at `(x, y, z)` in YZX order.
+///
+/// Out-of-bounds coordinates or palette indices `>= s.palette.len()` are ignored safely.
+pub fn Schematic.set(mut s: Schematic, x: u16, y: u16, z: u16, idx: u16) {
+    if x >= s.width || y >= s.height || z >= s.length {
+        return
+    }
+    if idx.to_u64() >= s.palette.len() {
+        return
+    }
+    let pos: u64 = (y.to_u64() * s.length.to_u64() + z.to_u64()) * s.width.to_u64() + x.to_u64()
+    if pos < s.blocks.len() {
+        s.blocks[pos] = idx
+    }
+}
+
+/// Reads the palette index at `(x, y, z)` in YZX order with zero heap allocations.
+///
+/// Returns `0` when `(x, y, z)` is out of bounds.
+pub fn Schematic.get(s: Schematic, x: u16, y: u16, z: u16) -> u16 {
+    if x >= s.width || y >= s.height || z >= s.length {
+        return 0u16
+    }
+    let pos: u64 = (y.to_u64() * s.length.to_u64() + z.to_u64()) * s.width.to_u64() + x.to_u64()
+    if pos >= s.blocks.len() {
+        return 0u16
+    }
+    s.blocks[pos]
+}
+
+/// Returns the blockstate string at `(x, y, z)`, or `"minecraft:air"` when out of bounds.
+pub fn Schematic.state_at(s: Schematic, x: u16, y: u16, z: u16) -> str {
+    if x >= s.width || y >= s.height || z >= s.length {
+        return AIR_STATE
+    }
+    let idx: u64 = Schematic.get(s, x, y, z).to_u64()
+    if idx >= s.palette.len() {
+        return AIR_STATE
+    }
+    clone_str(s.palette[idx])
+}
+
+/// Counts all voxels whose blockstate string is not `"minecraft:air"`.
+pub fn Schematic.non_air_count(s: Schematic) -> u64 {
+    let plen: u64 = s.palette.len()
+    if plen == 0u64 {
+        return 0u64
+    }
+    let count: u64 = 0u64
+    if plen <= 64u64 {
+        let air_mask: u64 = 0u64
+        let p: u64 = 0u64
+        while p < plen {
+            if is_air_str(s.palette[p]) {
+                air_mask = air_mask | (1u64 << p)
+            }
+            p += 1u64
+        }
+        let i: u64 = 0u64
+        while i < s.blocks.len() {
+            let idx: u64 = s.blocks[i].to_u64()
+            if idx < plen && ((air_mask >> idx) & 1u64) == 0u64 {
+                count += 1u64
+            }
+            i += 1u64
+        }
+        return count
+    }
+    let is_air: Vec<u8> = Vec.filled<u8>(plen, 0u8)
+    let p: u64 = 0u64
+    while p < plen {
+        if is_air_str(s.palette[p]) {
+            is_air[p] = 1u8
+        }
+        p += 1u64
+    }
+    let i: u64 = 0u64
+    while i < s.blocks.len() {
+        let idx: u64 = s.blocks[i].to_u64()
+        if idx < plen && is_air[idx] == 0u8 {
+            count += 1u64
+        }
+        i += 1u64
+    }
+    count
+}
+
+/// Rotates `s` clockwise around the `+Y` axis by `steps_90` quarter-turns (negative allowed).
+///
+/// Palette strings are preserved verbatim; four consecutive quarter-turns yield an exact identity.
+pub fn Schematic.rotate_y(s: Schematic, steps_90: i32) -> Schematic {
+    let rem: i32 = steps_90 % 4i32
+    let k: u32 = (if rem < 0i32 { rem + 4i32 } else { rem }).to_u32()
+    let w: u16 = s.width
+    let h: u16 = s.height
+    let l: u16 = s.length
+    let nw: u16 = if k == 1u32 || k == 3u32 { l } else { w }
+    let nl: u16 = if k == 1u32 || k == 3u32 { w } else { l }
+    let total: u64 = w.to_u64() * h.to_u64() * l.to_u64()
+    let out_blocks: Vec<u16> = Vec.filled<u16>(total, 0u16)
+
+    let ox: i64 = s.offset_x.to_i64()
+    let oz: i64 = s.offset_z.to_i64()
+    let wm1: i64 = if w > 0u16 { w.to_i64() - 1i64 } else { 0i64 }
+    let lm1: i64 = if l > 0u16 { l.to_i64() - 1i64 } else { 0i64 }
+    let nox: i64 = ox
+    let noz: i64 = oz
+    if k == 1u32 {
+        nox = -oz - lm1
+        noz = ox
+    } else if k == 2u32 {
+        nox = -ox - wm1
+        noz = -oz - lm1
+    } else if k == 3u32 {
+        nox = oz
+        noz = -ox - wm1
+    }
+
+    if k == 0u32 {
+        let i: u64 = 0u64
+        let n: u64 = if s.blocks.len() < total { s.blocks.len() } else { total }
+        while i < n {
+            out_blocks[i] = s.blocks[i]
+            i += 1u64
+        }
+    } else {
+        let wu: u64 = w.to_u64()
+        let hu: u64 = h.to_u64()
+        let lu: u64 = l.to_u64()
+        let nwu: u64 = nw.to_u64()
+        let nlu: u64 = nl.to_u64()
+        let y: u64 = 0u64
+        while y < hu {
+            let z: u64 = 0u64
+            while z < lu {
+                let x: u64 = 0u64
+                while x < wu {
+                    let src_pos: u64 = (y * lu + z) * wu + x
+                    let val: u16 = if src_pos < s.blocks.len() { s.blocks[src_pos] } else { 0u16 }
+                    let nx: u64 = x
+                    let nz: u64 = z
+                    if k == 1u32 {
+                        nx = (lu - 1u64) - z
+                        nz = x
+                    } else if k == 2u32 {
+                        nx = (wu - 1u64) - x
+                        nz = (lu - 1u64) - z
+                    } else {
+                        nx = z
+                        nz = (wu - 1u64) - x
+                    }
+                    let dst_pos: u64 = (y * nlu + nz) * nwu + nx
+                    out_blocks[dst_pos] = val
+                    x += 1u64
+                }
+                z += 1u64
+            }
+            y += 1u64
+        }
+    }
+
+    Schematic {
+        width: nw,
+        height: h,
+        length: nl,
+        offset_x: clamp_i32(nox),
+        offset_y: s.offset_y,
+        offset_z: clamp_i32(noz),
+        palette: clone_palette(s.palette),
+        blocks: move out_blocks,
+        data_version: s.data_version,
+    }
+}
+
+/// Mirrors `s` across the X axis (`nx = width - 1 - x`).
+///
+/// Palette strings are preserved verbatim; applying `mirror_x` twice yields an exact identity.
+pub fn Schematic.mirror_x(s: Schematic) -> Schematic {
+    let wu: u64 = s.width.to_u64()
+    let hu: u64 = s.height.to_u64()
+    let lu: u64 = s.length.to_u64()
+    let total: u64 = wu * hu * lu
+    let out_blocks: Vec<u16> = Vec.filled<u16>(total, 0u16)
+    let wm1: i64 = if s.width > 0u16 { s.width.to_i64() - 1i64 } else { 0i64 }
+    let nox: i64 = -s.offset_x.to_i64() - wm1
+
+    let y: u64 = 0u64
+    while y < hu {
+        let z: u64 = 0u64
+        while z < lu {
+            let row_base: u64 = (y * lu + z) * wu
+            let x: u64 = 0u64
+            while x < wu {
+                let src_pos: u64 = row_base + x
+                let val: u16 = if src_pos < s.blocks.len() { s.blocks[src_pos] } else { 0u16 }
+                out_blocks[row_base + ((wu - 1u64) - x)] = val
+                x += 1u64
+            }
+            z += 1u64
+        }
+        y += 1u64
+    }
+
+    Schematic {
+        width: s.width,
+        height: s.height,
+        length: s.length,
+        offset_x: clamp_i32(nox),
+        offset_y: s.offset_y,
+        offset_z: s.offset_z,
+        palette: clone_palette(s.palette),
+        blocks: move out_blocks,
+        data_version: s.data_version,
+    }
+}
+
+/// Counts voxel coordinates where `a` and `b` hold different blockstate strings.
+///
+/// Compares by blockstate string (independent of palette ordering) and treats coordinates
+/// outside either schematic's bounds as `"minecraft:air"`.
+pub fn Schematic.diff_count(a: Schematic, b: Schematic) -> u64 {
+    let ap: u64 = a.palette.len()
+    let bp: u64 = b.palette.len()
+
+    // Map each palette index to the earliest equal entry (handles duplicate strings and air).
+    let a_canon: Vec<u32> = Vec.filled<u32>(ap, NO_SLOT)
+    let a_air: u32 = NO_SLOT
+    let i: u64 = 0u64
+    while i < ap {
+        let si: [u8] = a.palette[i]
+        let found: u32 = NO_SLOT
+        let j: u64 = 0u64
+        while j < i {
+            let sj: [u8] = a.palette[j]
+            if std.bytes.eq(si, sj) {
+                found = j.to_u32()
+                break
+            }
+            j += 1u64
+        }
+        let cid: u32 = if found != NO_SLOT { found } else { i.to_u32() }
+        a_canon[i] = cid
+        if a_air == NO_SLOT && is_air_bytes(si) {
+            a_air = cid
+        }
+        i += 1u64
+    }
+
+    // Map each `b` palette entry to its matching `a` canonical ID, or `NO_SLOT` on miss.
+    let b_to_a: Vec<u32> = Vec.filled<u32>(bp, NO_SLOT)
+    let b_is_air: Vec<u8> = Vec.filled<u8>(bp, 0u8)
+    let bi: u64 = 0u64
+    while bi < bp {
+        let sb: [u8] = b.palette[bi]
+        if is_air_bytes(sb) {
+            b_is_air[bi] = 1u8
+        }
+        let j: u64 = 0u64
+        while j < ap {
+            let sa: [u8] = a.palette[j]
+            if std.bytes.eq(sb, sa) {
+                b_to_a[bi] = a_canon[j]
+                break
+            }
+            j += 1u64
+        }
+        bi += 1u64
+    }
+
+    let aw: u64 = a.width.to_u64()
+    let ah: u64 = a.height.to_u64()
+    let al: u64 = a.length.to_u64()
+    let bw: u64 = b.width.to_u64()
+    let bh: u64 = b.height.to_u64()
+    let bl: u64 = b.length.to_u64()
+    let iw: u64 = if aw < bw { aw } else { bw }
+    let ih: u64 = if ah < bh { ah } else { bh }
+    let il: u64 = if al < bl { al } else { bl }
+
+    let diffs: u64 = 0u64
+    let overlap_a_non_air: u64 = 0u64
+    let overlap_b_non_air: u64 = 0u64
+
+    let y: u64 = 0u64
+    while y < ih {
+        let z: u64 = 0u64
+        while z < il {
+            let abase: u64 = (y * al + z) * aw
+            let bbase: u64 = (y * bl + z) * bw
+            let x: u64 = 0u64
+            while x < iw {
+                let apos: u64 = abase + x
+                let bpos: u64 = bbase + x
+                let ai: u64 = if apos < a.blocks.len() { a.blocks[apos].to_u64() } else { ap }
+                let bidx: u64 = if bpos < b.blocks.len() { b.blocks[bpos].to_u64() } else { bp }
+                let ac: u32 = if ai < ap { a_canon[ai] } else { a_air }
+                let a_is_air_v: bool = ai >= ap || ac == a_air
+                let b_is_air_v: bool = bidx >= bp || b_is_air[bidx] != 0u8
+                if !a_is_air_v {
+                    overlap_a_non_air += 1u64
+                }
+                if !b_is_air_v {
+                    overlap_b_non_air += 1u64
+                }
+                if a_is_air_v && b_is_air_v {
+                    // Both air.
+                } else if a_is_air_v != b_is_air_v {
+                    diffs += 1u64
+                } else if b_to_a[bidx] != ac {
+                    diffs += 1u64
+                }
+                x += 1u64
+            }
+            z += 1u64
+        }
+        y += 1u64
+    }
+
+    if aw != bw || ah != bh || al != bl {
+        let total_a_non_air: u64 = Schematic.non_air_count(a)
+        let total_b_non_air: u64 = Schematic.non_air_count(b)
+        if total_a_non_air > overlap_a_non_air {
+            diffs += total_a_non_air - overlap_a_non_air
+        }
+        if total_b_non_air > overlap_b_non_air {
+            diffs += total_b_non_air - overlap_b_non_air
+        }
+    }
+    diffs
+}
+
+/// Auto-detects gzip/zlib/raw NBT and schematic format (Litematica, vanilla structure,
+/// or Sponge v2/v3) and decodes `raw` enforcing `max_voxels`.
+pub fn decode_schematic_auto(raw: [u8], max_voxels: u64) -> Schematic fails { SchemError } {
+    let doc: nbt.NbtDoc = decode_nbt_checked(raw, max_voxels)?
+    let root: u32 = doc.root
+    if doc.get_field(root, "Regions") is .Some(rn) && doc.tag_of(rn) == nbt.TAG_COMPOUND {
+        return decode_litematic_doc(doc, max_voxels)?
+    }
+    if doc.get_field(root, "size") is .Some(sn) && doc.tag_of(sn) == nbt.TAG_LIST {
+        let has_pal: bool = doc.get_field(root, "palette").is_some()
+            || doc.get_field(root, "palettes").is_some()
+        if has_pal {
+            return decode_structure_doc(doc, max_voxels)?
+        }
+    }
+    if doc.get_field(root, "Version").is_some() || doc.get_field(root, "Schematic").is_some() {
+        return decode_sponge_doc(doc, max_voxels)?
+    }
+    fail SchemError.UnsupportedFormat
+}

@@ -1,0 +1,144 @@
+namespace diag
+
+/// Sentinel `TraceEvent.slot` representing host/engine spans outside any mod slot.
+pub const TRACE_SLOT_HOST: u16 = 0xFFFFu16
+
+/// Trace event kind for a full client frame span.
+pub const TRACE_KIND_FRAME: u16 = 0u16
+
+/// Trace event kind for a mod hook dispatch span.
+pub const TRACE_KIND_HOOK: u16 = 1u16
+
+/// Trace event kind for a GPU render pass span.
+pub const TRACE_KIND_GPU: u16 = 2u16
+
+/// Trace event kind for a server tick span.
+pub const TRACE_KIND_TICK: u16 = 3u16
+
+/// Trace event kind for a network packet dispatch span.
+pub const TRACE_KIND_NET: u16 = 4u16
+
+/// Lightweight complete-span (`ph: "X"`) event stored inside a `TraceRing`.
+@derive(Copy, Eq)
+pub struct TraceEvent {
+    /// Span start timestamp in microseconds.
+    pub ts_us: u64
+    /// Span duration in microseconds.
+    pub dur_us: u32
+    /// Mod slot index (`0..255`), or `TRACE_SLOT_HOST` (`0xFFFF`) for engine spans.
+    pub slot: u16
+    /// Event category discriminant (`TRACE_KIND_*` or caller-defined).
+    pub kind: u16
+}
+
+/// Fixed-capacity 512-slot circular buffer of Chrome-trace-compatible span events.
+@derive(Eq)
+pub struct TraceRing {
+    /// Circular storage of recorded span events.
+    pub events: [TraceEvent; 512]
+    /// Next write index (`0..512`).
+    pub head: u32
+    /// Number of retained events (`0..=512`).
+    pub count: u32
+    /// Total number of events pushed since creation or clear, including overwritten ones.
+    pub total_pushed: u64
+}
+
+/// Returns a human-readable Chrome-trace event name for `kind`.
+pub fn trace_kind_name(kind: u16) -> str {
+    if kind == TRACE_KIND_FRAME { return "frame" }
+    if kind == TRACE_KIND_HOOK { return "hook" }
+    if kind == TRACE_KIND_GPU { return "gpu" }
+    if kind == TRACE_KIND_TICK { return "tick" }
+    if kind == TRACE_KIND_NET { return "net" }
+    "event"
+}
+
+/// Creates an empty, zero-initialized 512-slot `TraceRing`.
+pub fn TraceRing.new() -> TraceRing {
+    let zero: TraceEvent = TraceEvent { ts_us: 0u64, dur_us: 0u32, slot: 0u16, kind: 0u16 }
+    TraceRing {
+        events: [zero; 512],
+        head: 0u32,
+        count: 0u32,
+        total_pushed: 0u64,
+    }
+}
+
+/// Resets `r` to empty without heap allocation.
+pub fn TraceRing.clear(mut r: TraceRing) {
+    r.head = 0u32
+    r.count = 0u32
+    r.total_pushed = 0u64
+}
+
+/// Appends `ev` to `r`, overwriting the oldest retained event once `TRACE_CAP` (`512`)
+/// entries have been recorded. Zero heap allocation.
+pub fn TraceRing.push(mut r: TraceRing, ev: TraceEvent) {
+    let cap32: u32 = TRACE_CAP.to_u32()
+    let idx: u32 = r.head % cap32
+    r.events[idx.to_u64()] = ev
+    r.head = (idx + 1u32) % cap32
+    if r.count < cap32 {
+        r.count += 1u32
+    }
+    r.total_pushed += 1u64
+}
+
+/// Returns the number of events currently retained in `r` (`0..=512`).
+pub fn TraceRing.len(r: TraceRing) -> u32 {
+    let cap32: u32 = TRACE_CAP.to_u32()
+    if r.count > cap32 { cap32 } else { r.count }
+}
+
+/// Returns the total number of overwritten events dropped from `r`.
+pub fn TraceRing.dropped(r: TraceRing) -> u64 {
+    let kept: u64 = TraceRing.len(r).to_u64()
+    if r.total_pushed > kept { r.total_pushed - kept } else { 0u64 }
+}
+
+/// Returns the retained event at chronological offset `idx` (`0` = oldest retained),
+/// or `.None` when `idx >= TraceRing.len(r)`. Zero heap allocation.
+pub fn TraceRing.get_chronological(r: TraceRing, idx: u32) -> Option<TraceEvent> {
+    let n: u64 = TraceRing.len(r).to_u64()
+    let pos: u64 = idx.to_u64()
+    if pos >= n {
+        return .None
+    }
+    let h: u64 = (r.head % TRACE_CAP.to_u32()).to_u64()
+    let start: u64 = (h + TRACE_CAP - n) % TRACE_CAP
+    .Some(r.events[(start + pos) % TRACE_CAP])
+}
+
+/// Encodes all retained events in `r` (oldest to newest) as Chrome Trace Event Format JSON
+/// (`{"traceEvents":[...]}`) using complete (`"ph":"X"`) microsecond events.
+pub fn encode_trace_json(r: TraceRing) -> str {
+    let n: u64 = TraceRing.len(r).to_u64()
+    let h: u64 = (r.head % TRACE_CAP.to_u32()).to_u64()
+    let start: u64 = (h + TRACE_CAP - n) % TRACE_CAP
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24u64 + n * 104u64)
+    out.push_str("{\"traceEvents\":[")
+    let i: u64 = 0u64
+    while i < n {
+        if i > 0u64 {
+            out.push_byte(',')
+        }
+        let ev: TraceEvent = r.events[(start + i) % TRACE_CAP]
+        out.push_str("{\"name\":")
+        push_json_str(mut out, trace_kind_name(ev.kind))
+        out.push_str(",\"cat\":\"marrow\",\"ph\":\"X\",\"ts\":")
+        push_dec_u64(mut out, ev.ts_us)
+        out.push_str(",\"dur\":")
+        push_dec_u64(mut out, ev.dur_us.to_u64())
+        out.push_str(",\"pid\":1,\"tid\":")
+        push_dec_u64(mut out, ev.slot.to_u64())
+        out.push_str(",\"args\":{\"slot\":")
+        push_dec_u64(mut out, ev.slot.to_u64())
+        out.push_str(",\"kind\":")
+        push_dec_u64(mut out, ev.kind.to_u64())
+        out.push_str("}}")
+        i += 1u64
+    }
+    out.push_str("]}")
+    finish_utf8(out)
+}

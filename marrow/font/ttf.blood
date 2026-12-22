@@ -1,0 +1,887 @@
+namespace font
+
+priv const SFNT_TRUETYPE: u32 = 0x0001_0000u32
+priv const SFNT_APPLE_TRUE: u32 = 0x7472_7565u32
+priv const HEAD_MAGIC: u32 = 0x5F0F_3CF5u32
+
+priv const TAG_HEAD: u32 = 0x6865_6164u32
+priv const TAG_HHEA: u32 = 0x6868_6561u32
+priv const TAG_MAXP: u32 = 0x6D61_7870u32
+priv const TAG_CMAP: u32 = 0x636D_6170u32
+priv const TAG_HMTX: u32 = 0x686D_7478u32
+priv const TAG_LOCA: u32 = 0x6C6F_6361u32
+priv const TAG_GLYF: u32 = 0x676C_7966u32
+priv const TAG_KERN: u32 = 0x6B65_726Eu32
+
+priv const MAX_GLYPH_CONTOURS: u64 = 4096u64
+priv const MAX_GLYPH_POINTS: u64 = 65535u64
+priv const MAX_COMPOUND_DEPTH: u32 = 8u32
+priv const MAX_COMPOUND_COMPONENTS: u32 = 256u32
+
+priv const FLAG_ON_CURVE: u8 = 0x01u8
+priv const FLAG_X_SHORT: u8 = 0x02u8
+priv const FLAG_Y_SHORT: u8 = 0x04u8
+priv const FLAG_REPEAT: u8 = 0x08u8
+priv const FLAG_X_SAME_OR_POS: u8 = 0x10u8
+priv const FLAG_Y_SAME_OR_POS: u8 = 0x20u8
+
+priv const COMP_ARGS_ARE_WORDS: u16 = 0x0001u16
+priv const COMP_ARGS_ARE_XY: u16 = 0x0002u16
+priv const COMP_HAVE_SCALE: u16 = 0x0008u16
+priv const COMP_MORE: u16 = 0x0020u16
+priv const COMP_HAVE_XY_SCALE: u16 = 0x0040u16
+priv const COMP_HAVE_TWO_BY_TWO: u16 = 0x0080u16
+
+/// Errors returned while validating or decoding TrueType (`sfnt`) font data.
+@derive(Copy, Eq)
+pub enum FontError {
+    /// Input buffer ended before the expected table header, record, or glyph payload.
+    Truncated,
+    /// SFNT scaler tag, `head.magicNumber`, `unitsPerEm`, or `indexToLocFormat` is invalid.
+    BadMagic,
+    /// A required SFNT table (`head`, `hhea`, `maxp`, `cmap`, `hmtx`, `loca`, or `glyf`) is absent.
+    MissingTable,
+    /// No supported `cmap` encoding subtable (format 4 or format 12) was found.
+    UnsupportedCmap,
+    /// Glyph record contains malformed contour end indices, repeat counts, or component references.
+    UnsupportedGlyph,
+    /// Glyph index is out of range or its `loca` byte range is inverted.
+    BadIndex,
+    /// Glyph exceeds safety bounds on contour count, point count, component count, or recursion depth.
+    TooComplex,
+}
+
+/// Byte offset and length of a single SFNT table directory entry inside a raw font buffer.
+@derive(Copy, Eq)
+pub struct TableSpan {
+    /// Byte offset from the start of the font buffer.
+    pub offset: u32
+    /// Byte length of the table payload.
+    pub length: u32
+}
+
+/// Parsed TrueType (`sfnt`) header metrics and validated table directory spans.
+@derive(Eq)
+pub struct TtfInfo {
+    /// Font design units per em square from `head` (non-zero).
+    pub units_per_em: u16
+    /// `loca` entry format from `head` (`0` = short `u16` half-offsets, `1` = long `u32` offsets).
+    pub index_to_loc_format: i16
+    /// Minimum X coordinate across all glyph bounding boxes from `head`.
+    pub xmin: i16
+    /// Minimum Y coordinate across all glyph bounding boxes from `head`.
+    pub ymin: i16
+    /// Maximum X coordinate across all glyph bounding boxes from `head`.
+    pub xmax: i16
+    /// Maximum Y coordinate across all glyph bounding boxes from `head`.
+    pub ymax: i16
+    /// Typographic ascender in font design units from `hhea`.
+    pub ascent: i16
+    /// Typographic descender in font design units from `hhea` (typically negative).
+    pub descent: i16
+    /// Typographic line gap in font design units from `hhea`.
+    pub line_gap: i16
+    /// Number of full `(advanceWidth, lsb)` records in `hmtx` from `hhea`.
+    pub num_hmetrics: u16
+    /// Total number of glyphs declared in `maxp`.
+    pub num_glyphs: u16
+    /// Validated byte span of the `cmap` table.
+    pub cmap: TableSpan
+    /// Validated byte span of the `hmtx` table.
+    pub hmtx: TableSpan
+    /// Validated byte span of the `loca` table.
+    pub loca: TableSpan
+    /// Validated byte span of the `glyf` table.
+    pub glyf: TableSpan
+    /// Validated byte span of the optional `kern` table (`length == 0` when absent).
+    pub kern: TableSpan
+    /// Byte offset from the start of `raw` to the selected `cmap` subtable.
+    pub cmap_subtable_off: u32
+    /// Format identifier of the selected `cmap` subtable (`4` or `12`).
+    pub cmap_format: u16
+}
+
+/// Decoded glyph outline stored as parallel SoA point arrays in font design units (Y-up).
+///
+/// `contour_ends[c]` holds the inclusive index of the final point in closed contour `c`.
+/// Contours returned by `load_glyph_outline` have implied on-curve midpoints materialized
+/// so every contour starts on-curve with no consecutive off-curve points.
+pub struct Outline {
+    /// X coordinates of outline points in font design units.
+    pub points_x: Vec<f32>
+    /// Y coordinates of outline points in font design units.
+    pub points_y: Vec<f32>
+    /// On-curve flags (`1` = on-curve vertex, `0` = off-curve quadratic Bezier control point).
+    pub on_curve: Vec<u8>
+    /// Inclusive end-point index for each closed contour.
+    pub contour_ends: Vec<u32>
+    /// Minimum X of the glyph header bounding box in font design units.
+    pub xmin: f32
+    /// Minimum Y of the glyph header bounding box in font design units.
+    pub ymin: f32
+    /// Maximum X of the glyph header bounding box in font design units.
+    pub xmax: f32
+    /// Maximum Y of the glyph header bounding box in font design units.
+    pub ymax: f32
+}
+
+/// Returns an empty `Outline` with a zeroed bounding box.
+pub fn empty_outline() -> Outline {
+    Outline {
+        points_x: Vec.new<f32>(),
+        points_y: Vec.new<f32>(),
+        on_curve: Vec.new<u8>(),
+        contour_ends: Vec.new<u32>(),
+        xmin: 0.0f32,
+        ymin: 0.0f32,
+        xmax: 0.0f32,
+        ymax: 0.0f32,
+    }
+}
+
+priv fn zero_span() -> TableSpan {
+    TableSpan { offset: 0u32, length: 0u32 }
+}
+
+priv fn span_fits(span: TableSpan, total: u64) -> bool {
+    let off: u64 = span.offset.to_u64()
+    let len: u64 = span.length.to_u64()
+    off <= total && len <= total - off
+}
+
+priv fn cmap_priority(platform: u16, encoding: u16, format: u16) -> u8 {
+    if format == 12u16 {
+        if (platform == 3u16 && encoding == 10u16)
+            || (platform == 0u16 && (encoding == 4u16 || encoding == 6u16))
+        {
+            return 6u8
+        }
+        return 5u8
+    }
+    if format == 4u16 {
+        if platform == 3u16 && encoding == 1u16 {
+            return 4u8
+        }
+        if platform == 0u16 {
+            return 3u8
+        }
+        if platform == 3u16 && encoding == 0u16 {
+            return 2u8
+        }
+        return 1u8
+    }
+    0u8
+}
+
+priv fn select_cmap_subtable(raw: [u8], cmap: TableSpan) -> (u32, u16) fails { FontError } {
+    let cmap_off: u64 = cmap.offset.to_u64()
+    let cmap_len: u64 = cmap.length.to_u64()
+    if cmap_len < 4u64 {
+        fail FontError.Truncated
+    }
+    let num_tables: u64 = read_u16_be(raw, cmap_off + 2u64).to_u64()
+    if cmap_len < 4u64 + num_tables * 8u64 {
+        fail FontError.Truncated
+    }
+
+    let best_prio: u8 = 0u8
+    let best_off: u32 = 0u32
+    let best_fmt: u16 = 0u16
+
+    for i in 0u64..num_tables {
+        let rec: u64 = cmap_off + 4u64 + i * 8u64
+        let platform: u16 = read_u16_be(raw, rec)
+        let encoding: u16 = read_u16_be(raw, rec + 2u64)
+        let sub_rel: u64 = read_u32_be(raw, rec + 4u64).to_u64()
+        if sub_rel + 2u64 > cmap_len {
+            fail FontError.Truncated
+        }
+        let sub_abs: u64 = cmap_off + sub_rel
+        let fmt: u16 = read_u16_be(raw, sub_abs)
+        let prio: u8 = cmap_priority(platform, encoding, fmt)
+        if prio == 0u8 {
+            continue
+        }
+        if fmt == 4u16 {
+            if sub_rel + 16u64 > cmap_len {
+                fail FontError.Truncated
+            }
+            let sub_len: u64 = read_u16_be(raw, sub_abs + 2u64).to_u64()
+            let seg_x2: u64 = read_u16_be(raw, sub_abs + 6u64).to_u64()
+            if (seg_x2 & 1u64) != 0u64 || seg_x2 == 0u64 {
+                fail FontError.UnsupportedCmap
+            }
+            if sub_len < 16u64 + seg_x2 * 4u64 || sub_rel + sub_len > cmap_len {
+                fail FontError.Truncated
+            }
+        } else {
+            if sub_rel + 16u64 > cmap_len {
+                fail FontError.Truncated
+            }
+            let sub_len: u64 = read_u32_be(raw, sub_abs + 4u64).to_u64()
+            let num_groups: u64 = read_u32_be(raw, sub_abs + 12u64).to_u64()
+            if sub_len < 16u64 + num_groups * 12u64 || sub_rel + sub_len > cmap_len {
+                fail FontError.Truncated
+            }
+        }
+        if prio > best_prio {
+            if sub_abs > 0xFFFF_FFFFu64 {
+                fail FontError.TooComplex
+            }
+            best_prio = prio
+            best_off = sub_abs.to_u32()
+            best_fmt = fmt
+        }
+    }
+
+    if best_prio == 0u8 {
+        fail FontError.UnsupportedCmap
+    }
+    (best_off, best_fmt)
+}
+
+/// Validates and parses the SFNT offset table, required table directory spans (`head`, `hhea`,
+/// `maxp`, `cmap`, `hmtx`, `loca`, `glyf`), optional `kern` span, font metrics, and best
+/// Unicode `cmap` subtable (preferring format 12 over format 4).
+pub fn parse_ttf_info(raw: [u8]) -> TtfInfo fails { FontError } {
+    let total: u64 = raw.len()
+    if total < 12u64 {
+        fail FontError.Truncated
+    }
+    let scaler: u32 = read_u32_be(raw, 0u64)
+    if scaler != SFNT_TRUETYPE && scaler != SFNT_APPLE_TRUE {
+        fail FontError.BadMagic
+    }
+    let num_tables: u64 = read_u16_be(raw, 4u64).to_u64()
+    if num_tables == 0u64 {
+        fail FontError.MissingTable
+    }
+    if total < 12u64 + num_tables * 16u64 {
+        fail FontError.Truncated
+    }
+
+    let head: TableSpan = zero_span()
+    let hhea: TableSpan = zero_span()
+    let maxp: TableSpan = zero_span()
+    let cmap: TableSpan = zero_span()
+    let hmtx: TableSpan = zero_span()
+    let loca: TableSpan = zero_span()
+    let glyf: TableSpan = zero_span()
+    let kern: TableSpan = zero_span()
+
+    let has_head: bool = false
+    let has_hhea: bool = false
+    let has_maxp: bool = false
+    let has_cmap: bool = false
+    let has_hmtx: bool = false
+    let has_loca: bool = false
+    let has_glyf: bool = false
+
+    for i in 0u64..num_tables {
+        let rec: u64 = 12u64 + i * 16u64
+        let tag: u32 = read_u32_be(raw, rec)
+        let span: TableSpan = TableSpan {
+            offset: read_u32_be(raw, rec + 8u64),
+            length: read_u32_be(raw, rec + 12u64),
+        }
+        if !span_fits(span, total) {
+            fail FontError.Truncated
+        }
+        if tag == TAG_HEAD {
+            head = span
+            has_head = true
+        } else if tag == TAG_HHEA {
+            hhea = span
+            has_hhea = true
+        } else if tag == TAG_MAXP {
+            maxp = span
+            has_maxp = true
+        } else if tag == TAG_CMAP {
+            cmap = span
+            has_cmap = true
+        } else if tag == TAG_HMTX {
+            hmtx = span
+            has_hmtx = true
+        } else if tag == TAG_LOCA {
+            loca = span
+            has_loca = true
+        } else if tag == TAG_GLYF {
+            glyf = span
+            has_glyf = true
+        } else if tag == TAG_KERN {
+            kern = span
+        }
+    }
+
+    if !has_head || !has_hhea || !has_maxp || !has_cmap || !has_hmtx || !has_loca || !has_glyf {
+        fail FontError.MissingTable
+    }
+    if head.length < 54u32 || hhea.length < 36u32 || maxp.length < 6u32 {
+        fail FontError.Truncated
+    }
+
+    let head_off: u64 = head.offset.to_u64()
+    if read_u32_be(raw, head_off + 12u64) != HEAD_MAGIC {
+        fail FontError.BadMagic
+    }
+    let units_per_em: u16 = read_u16_be(raw, head_off + 18u64)
+    if units_per_em == 0u16 {
+        fail FontError.BadMagic
+    }
+    let xmin: i16 = read_i16_be(raw, head_off + 36u64)
+    let ymin: i16 = read_i16_be(raw, head_off + 38u64)
+    let xmax: i16 = read_i16_be(raw, head_off + 40u64)
+    let ymax: i16 = read_i16_be(raw, head_off + 42u64)
+    let index_to_loc_format: i16 = read_i16_be(raw, head_off + 50u64)
+    if index_to_loc_format != 0i16 && index_to_loc_format != 1i16 {
+        fail FontError.BadMagic
+    }
+
+    let hhea_off: u64 = hhea.offset.to_u64()
+    let ascent: i16 = read_i16_be(raw, hhea_off + 4u64)
+    let descent: i16 = read_i16_be(raw, hhea_off + 6u64)
+    let line_gap: i16 = read_i16_be(raw, hhea_off + 8u64)
+    let num_hmetrics: u16 = read_u16_be(raw, hhea_off + 34u64)
+
+    let maxp_off: u64 = maxp.offset.to_u64()
+    let num_glyphs: u16 = read_u16_be(raw, maxp_off + 4u64)
+    if (num_glyphs > 0u16 && num_hmetrics == 0u16) || num_hmetrics > num_glyphs {
+        fail FontError.BadIndex
+    }
+
+    let loca_entries: u64 = num_glyphs.to_u64() + 1u64
+    let loca_need: u64 = if index_to_loc_format == 0i16 {
+        loca_entries * 2u64
+    } else {
+        loca_entries * 4u64
+    }
+    if loca.length.to_u64() < loca_need {
+        fail FontError.Truncated
+    }
+
+    let trailing_lsbs: u64 = (num_glyphs - num_hmetrics).to_u64()
+    let hmtx_need: u64 = num_hmetrics.to_u64() * 4u64 + trailing_lsbs * 2u64
+    if hmtx.length.to_u64() < hmtx_need {
+        fail FontError.Truncated
+    }
+
+    let (cmap_subtable_off, cmap_format) = select_cmap_subtable(raw, cmap)?
+
+    TtfInfo {
+        units_per_em: units_per_em,
+        index_to_loc_format: index_to_loc_format,
+        xmin: xmin,
+        ymin: ymin,
+        xmax: xmax,
+        ymax: ymax,
+        ascent: ascent,
+        descent: descent,
+        line_gap: line_gap,
+        num_hmetrics: num_hmetrics,
+        num_glyphs: num_glyphs,
+        cmap: cmap,
+        hmtx: hmtx,
+        loca: loca,
+        glyf: glyf,
+        kern: kern,
+        cmap_subtable_off: cmap_subtable_off,
+        cmap_format: cmap_format,
+    }
+}
+
+/// Maps a Unicode scalar value `codepoint` to its glyph index via the selected `cmap`
+/// format 4 (BMP) or format 12 (full Unicode) subtable using zero heap allocations.
+///
+/// Returns `0` (`.notdef`) when the code point is unmapped, exceeds the subtable range,
+/// or resolves out of bounds.
+pub fn lookup_glyph_id(raw: [u8], info: TtfInfo, codepoint: u32) -> u16 {
+    if !span_fits(info.cmap, raw.len()) {
+        return 0u16
+    }
+    let cmap_start: u64 = info.cmap.offset.to_u64()
+    let cmap_end: u64 = cmap_start + info.cmap.length.to_u64()
+    let base: u64 = info.cmap_subtable_off.to_u64()
+    if base < cmap_start || base >= cmap_end || cmap_end - base < 16u64 {
+        return 0u16
+    }
+
+    if info.cmap_format == 4u16 {
+        if codepoint > 0xFFFFu32 {
+            return 0u16
+        }
+        let seg_x2: u64 = read_u16_be(raw, base + 6u64).to_u64()
+        if (seg_x2 & 1u64) != 0u64 || seg_x2 == 0u64 {
+            return 0u16
+        }
+        let seg_count: u64 = seg_x2 >> 1u64
+        if cmap_end - base < 16u64 + seg_x2 * 4u64 {
+            return 0u16
+        }
+        let end_codes: u64 = base + 14u64
+        let start_codes: u64 = end_codes + seg_x2 + 2u64
+        let id_deltas: u64 = start_codes + seg_x2
+        let id_range_offs: u64 = id_deltas + seg_x2
+
+        let lo: u64 = 0u64
+        let hi: u64 = seg_count
+        while lo < hi {
+            let mid: u64 = lo + ((hi - lo) >> 1u64)
+            let ec: u32 = read_u16_be(raw, end_codes + mid * 2u64).to_u32()
+            if ec < codepoint {
+                lo = mid + 1u64
+            } else {
+                hi = mid
+            }
+        }
+        if lo >= seg_count {
+            return 0u16
+        }
+        let sc: u32 = read_u16_be(raw, start_codes + lo * 2u64).to_u32()
+        if codepoint < sc {
+            return 0u16
+        }
+        let delta: u32 = read_u16_be(raw, id_deltas + lo * 2u64).to_u32()
+        let ro_pos: u64 = id_range_offs + lo * 2u64
+        let ro: u64 = read_u16_be(raw, ro_pos).to_u64()
+        let gid: u16 = if ro == 0u64 {
+            ((codepoint + delta) & 0xFFFFu32).to_u16()
+        } else {
+            let step: u64 = (codepoint - sc).to_u64() * 2u64
+            if ro > cmap_end - ro_pos || step + 2u64 > cmap_end - (ro_pos + ro) {
+                return 0u16
+            }
+            let raw_gid: u16 = read_u16_be(raw, ro_pos + ro + step)
+            if raw_gid == 0u16 {
+                return 0u16
+            }
+            ((raw_gid.to_u32() + delta) & 0xFFFFu32).to_u16()
+        }
+        if gid >= info.num_glyphs {
+            return 0u16
+        }
+        return gid
+    }
+
+    if info.cmap_format == 12u16 {
+        let num_groups: u64 = read_u32_be(raw, base + 12u64).to_u64()
+        if (cmap_end - base - 16u64) / 12u64 < num_groups {
+            return 0u16
+        }
+        let groups_off: u64 = base + 16u64
+        let lo: u64 = 0u64
+        let hi: u64 = num_groups
+        while lo < hi {
+            let mid: u64 = lo + ((hi - lo) >> 1u64)
+            let ec: u32 = read_u32_be(raw, groups_off + mid * 12u64 + 4u64)
+            if ec < codepoint {
+                lo = mid + 1u64
+            } else {
+                hi = mid
+            }
+        }
+        if lo >= num_groups {
+            return 0u16
+        }
+        let g_at: u64 = groups_off + lo * 12u64
+        let sc: u32 = read_u32_be(raw, g_at)
+        if codepoint < sc {
+            return 0u16
+        }
+        let start_gid: u64 = read_u32_be(raw, g_at + 8u64).to_u64()
+        let gid_u64: u64 = start_gid + (codepoint - sc).to_u64()
+        if gid_u64 >= info.num_glyphs.to_u64() {
+            return 0u16
+        }
+        return gid_u64.to_u16()
+    }
+
+    0u16
+}
+
+/// Returns `(advance_width, lsb)` in font design units for `gid` from `hmtx`.
+///
+/// Glyphs at `gid >= info.num_hmetrics` inherit the final `advance_width` and read their
+/// own left side bearing from the trailing `i16` array. Returns `(0, 0)` if `gid` is out
+/// of range or `hmtx` does not fit inside `raw`.
+pub fn glyph_hmetric(raw: [u8], info: TtfInfo, gid: u16) -> (u16, i16) {
+    if info.num_hmetrics == 0u16 || gid >= info.num_glyphs || !span_fits(info.hmtx, raw.len()) {
+        return (0u16, 0i16)
+    }
+    let base: u64 = info.hmtx.offset.to_u64()
+    let end: u64 = base + info.hmtx.length.to_u64()
+    let nhm: u64 = info.num_hmetrics.to_u64()
+    let g: u64 = gid.to_u64()
+    if g < nhm {
+        let at: u64 = base + g * 4u64
+        if at + 4u64 > end {
+            return (0u16, 0i16)
+        }
+        return (read_u16_be(raw, at), read_i16_be(raw, at + 2u64))
+    }
+    let last_at: u64 = base + (nhm - 1u64) * 4u64
+    let lsb_at: u64 = base + nhm * 4u64 + (g - nhm) * 2u64
+    if last_at + 2u64 > end || lsb_at + 2u64 > end {
+        return (0u16, 0i16)
+    }
+    (read_u16_be(raw, last_at), read_i16_be(raw, lsb_at))
+}
+
+priv fn push_outline_pt(mut out: Outline, x: f32, y: f32, on: u8) fails { FontError } {
+    if out.points_x.len() >= MAX_GLYPH_POINTS {
+        fail FontError.TooComplex
+    }
+    out.points_x.push(x)
+    out.points_y.push(y)
+    out.on_curve.push(on)
+}
+
+priv fn load_glyph_range(raw: [u8], info: TtfInfo, gid: u16) -> (u64, u64) fails { FontError } {
+    if gid >= info.num_glyphs {
+        fail FontError.BadIndex
+    }
+    if !span_fits(info.loca, raw.len()) || !span_fits(info.glyf, raw.len()) {
+        fail FontError.Truncated
+    }
+    let loca_off: u64 = info.loca.offset.to_u64()
+    let loca_len: u64 = info.loca.length.to_u64()
+    let g: u64 = gid.to_u64()
+    let (g0, g1) = if info.index_to_loc_format == 0i16 {
+        if (g + 2u64) * 2u64 > loca_len {
+            fail FontError.Truncated
+        }
+        let a: u64 = read_u16_be(raw, loca_off + g * 2u64).to_u64() * 2u64
+        let b: u64 = read_u16_be(raw, loca_off + (g + 1u64) * 2u64).to_u64() * 2u64
+        (a, b)
+    } else if info.index_to_loc_format == 1i16 {
+        if (g + 2u64) * 4u64 > loca_len {
+            fail FontError.Truncated
+        }
+        let a: u64 = read_u32_be(raw, loca_off + g * 4u64).to_u64()
+        let b: u64 = read_u32_be(raw, loca_off + (g + 1u64) * 4u64).to_u64()
+        (a, b)
+    } else {
+        fail FontError.BadMagic
+    }
+    if g0 > g1 {
+        fail FontError.BadIndex
+    }
+    if g1 > info.glyf.length.to_u64() {
+        fail FontError.Truncated
+    }
+    let glyf_off: u64 = info.glyf.offset.to_u64()
+    (glyf_off + g0, glyf_off + g1)
+}
+
+priv fn decode_simple_glyph(
+    raw: [u8],
+    start: u64,
+    end: u64,
+    num_contours: u64,
+    mut out: Outline,
+) fails { FontError } {
+    if num_contours > MAX_GLYPH_CONTOURS || out.contour_ends.len() + num_contours > MAX_GLYPH_CONTOURS {
+        fail FontError.TooComplex
+    }
+    let pos: u64 = start + 10u64
+    if end - pos < num_contours * 2u64 {
+        fail FontError.Truncated
+    }
+    let end_pts: Vec<u16> = Vec.with_capacity<u16>(num_contours)
+    for i in 0u64..num_contours {
+        let ep: u16 = read_u16_be(raw, pos + i * 2u64)
+        if i > 0u64 && ep <= end_pts[i - 1u64] {
+            fail FontError.UnsupportedGlyph
+        }
+        end_pts.push(ep)
+    }
+    pos += num_contours * 2u64
+    let num_pts: u64 = end_pts[num_contours - 1u64].to_u64() + 1u64
+    if num_pts > MAX_GLYPH_POINTS {
+        fail FontError.TooComplex
+    }
+
+    if end - pos < 2u64 {
+        fail FontError.Truncated
+    }
+    let instr_len: u64 = read_u16_be(raw, pos).to_u64()
+    pos += 2u64
+    if end - pos < instr_len {
+        fail FontError.Truncated
+    }
+    pos += instr_len
+
+    let flags: Vec<u8> = Vec.with_capacity<u8>(num_pts)
+    while flags.len() < num_pts {
+        if pos >= end {
+            fail FontError.Truncated
+        }
+        let f: u8 = raw[pos]
+        pos += 1u64
+        flags.push(f)
+        if (f & FLAG_REPEAT) != 0u8 {
+            if pos >= end {
+                fail FontError.Truncated
+            }
+            let rep: u64 = raw[pos].to_u64()
+            pos += 1u64
+            if rep > num_pts - flags.len() {
+                fail FontError.UnsupportedGlyph
+            }
+            for _ in 0u64..rep {
+                flags.push(f)
+            }
+        }
+    }
+
+    let xs: Vec<i32> = Vec.with_capacity<i32>(num_pts)
+    let x_cur: i32 = 0i32
+    for i in 0u64..num_pts {
+        let f: u8 = flags[i]
+        let is_short: bool = (f & FLAG_X_SHORT) != 0u8
+        let same_or_pos: bool = (f & FLAG_X_SAME_OR_POS) != 0u8
+        if is_short {
+            if pos >= end {
+                fail FontError.Truncated
+            }
+            let dx: i32 = raw[pos].to_i32()
+            pos += 1u64
+            x_cur += if same_or_pos { dx } else { -dx }
+        } else if !same_or_pos {
+            if end - pos < 2u64 {
+                fail FontError.Truncated
+            }
+            let dx: i32 = read_i16_be(raw, pos).to_i32()
+            pos += 2u64
+            x_cur += dx
+        }
+        xs.push(x_cur)
+    }
+
+    let ys: Vec<i32> = Vec.with_capacity<i32>(num_pts)
+    let y_cur: i32 = 0i32
+    for i in 0u64..num_pts {
+        let f: u8 = flags[i]
+        let is_short: bool = (f & FLAG_Y_SHORT) != 0u8
+        let same_or_pos: bool = (f & FLAG_Y_SAME_OR_POS) != 0u8
+        if is_short {
+            if pos >= end {
+                fail FontError.Truncated
+            }
+            let dy: i32 = raw[pos].to_i32()
+            pos += 1u64
+            y_cur += if same_or_pos { dy } else { -dy }
+        } else if !same_or_pos {
+            if end - pos < 2u64 {
+                fail FontError.Truncated
+            }
+            let dy: i32 = read_i16_be(raw, pos).to_i32()
+            pos += 2u64
+            y_cur += dy
+        }
+        ys.push(y_cur)
+    }
+
+    // Materialize implied on-curve midpoints between consecutive off-curve points and
+    // ensure every emitted contour begins on an on-curve point while keeping winding order.
+    let c_start: u64 = 0u64
+    for c in 0u64..num_contours {
+        let c_end: u64 = end_pts[c].to_u64()
+        let m: u64 = c_end - c_start + 1u64
+        if m == 1u64 {
+            let on: u8 = flags[c_start] & FLAG_ON_CURVE
+            push_outline_pt(mut out, xs[c_start].to_f32(), ys[c_start].to_f32(), on)?
+        } else {
+            let first_on: bool = (flags[c_start] & FLAG_ON_CURVE) != 0u8
+            let last_on: bool = (flags[c_end] & FLAG_ON_CURVE) != 0u8
+            let rot: u64 = 0u64
+            let prepended_wrap_mid: bool = false
+            if !first_on && last_on {
+                rot = m - 1u64
+            } else if !first_on && !last_on {
+                let mx: f32 = 0.5f32 * (xs[c_end].to_f32() + xs[c_start].to_f32())
+                let my: f32 = 0.5f32 * (ys[c_end].to_f32() + ys[c_start].to_f32())
+                push_outline_pt(mut out, mx, my, 1u8)?
+                prepended_wrap_mid = true
+            }
+            for k in 0u64..m {
+                let cur_idx: u64 = c_start + ((rot + k) % m)
+                let cur_on: u8 = flags[cur_idx] & FLAG_ON_CURVE
+                let cx: f32 = xs[cur_idx].to_f32()
+                let cy: f32 = ys[cur_idx].to_f32()
+                push_outline_pt(mut out, cx, cy, cur_on)?
+                let is_last_edge: bool = k + 1u64 == m
+                if !(prepended_wrap_mid && is_last_edge) {
+                    let nxt_idx: u64 = c_start + ((rot + k + 1u64) % m)
+                    let nxt_on: u8 = flags[nxt_idx] & FLAG_ON_CURVE
+                    if cur_on == 0u8 && nxt_on == 0u8 {
+                        let mx: f32 = 0.5f32 * (cx + xs[nxt_idx].to_f32())
+                        let my: f32 = 0.5f32 * (cy + ys[nxt_idx].to_f32())
+                        push_outline_pt(mut out, mx, my, 1u8)?
+                    }
+                }
+            }
+        }
+        out.contour_ends.push((out.points_x.len() - 1u64).to_u32())
+        c_start = c_end + 1u64
+    }
+}
+
+priv fn load_glyph_recursive(
+    raw: [u8],
+    info: TtfInfo,
+    gid: u16,
+    depth: u32,
+) -> Outline fails { FontError } {
+    let (start, end) = load_glyph_range(raw, info, gid)?
+    if start == end {
+        return empty_outline()
+    }
+    if end - start < 10u64 {
+        fail FontError.Truncated
+    }
+    let num_contours: i16 = read_i16_be(raw, start)
+    let out: Outline = Outline {
+        points_x: Vec.new<f32>(),
+        points_y: Vec.new<f32>(),
+        on_curve: Vec.new<u8>(),
+        contour_ends: Vec.new<u32>(),
+        xmin: read_i16_be(raw, start + 2u64).to_f32(),
+        ymin: read_i16_be(raw, start + 4u64).to_f32(),
+        xmax: read_i16_be(raw, start + 6u64).to_f32(),
+        ymax: read_i16_be(raw, start + 8u64).to_f32(),
+    }
+    if num_contours == 0i16 {
+        return out
+    }
+    if num_contours > 0i16 {
+        decode_simple_glyph(raw, start, end, num_contours.to_u64(), mut out)?
+        return out
+    }
+
+    // Compound glyph (num_contours < 0).
+    if depth >= MAX_COMPOUND_DEPTH {
+        fail FontError.TooComplex
+    }
+    let pos: u64 = start + 10u64
+    let comp_count: u32 = 0u32
+    loop {
+        if comp_count >= MAX_COMPOUND_COMPONENTS {
+            fail FontError.TooComplex
+        }
+        if end - pos < 4u64 {
+            fail FontError.Truncated
+        }
+        let cflags: u16 = read_u16_be(raw, pos)
+        let comp_gid: u16 = read_u16_be(raw, pos + 2u64)
+        pos += 4u64
+
+        let args_are_xy: bool = (cflags & COMP_ARGS_ARE_XY) != 0u16
+        let arg1_i: i32 = 0i32
+        let arg2_i: i32 = 0i32
+        let arg1_u: u64 = 0u64
+        let arg2_u: u64 = 0u64
+        if (cflags & COMP_ARGS_ARE_WORDS) != 0u16 {
+            if end - pos < 4u64 {
+                fail FontError.Truncated
+            }
+            if args_are_xy {
+                arg1_i = read_i16_be(raw, pos).to_i32()
+                arg2_i = read_i16_be(raw, pos + 2u64).to_i32()
+            } else {
+                arg1_u = read_u16_be(raw, pos).to_u64()
+                arg2_u = read_u16_be(raw, pos + 2u64).to_u64()
+            }
+            pos += 4u64
+        } else {
+            if end - pos < 2u64 {
+                fail FontError.Truncated
+            }
+            if args_are_xy {
+                arg1_i = u8_to_i32_signed(raw[pos])
+                arg2_i = u8_to_i32_signed(raw[pos + 1u64])
+            } else {
+                arg1_u = raw[pos].to_u64()
+                arg2_u = raw[pos + 1u64].to_u64()
+            }
+            pos += 2u64
+        }
+
+        let m_a: f32 = 1.0f32
+        let m_b: f32 = 0.0f32
+        let m_c: f32 = 0.0f32
+        let m_d: f32 = 1.0f32
+        if (cflags & COMP_HAVE_SCALE) != 0u16 {
+            if end - pos < 2u64 {
+                fail FontError.Truncated
+            }
+            let s: f32 = read_i16_be(raw, pos).to_f32() / 16384.0f32
+            m_a = s
+            m_d = s
+            pos += 2u64
+        } else if (cflags & COMP_HAVE_XY_SCALE) != 0u16 {
+            if end - pos < 4u64 {
+                fail FontError.Truncated
+            }
+            m_a = read_i16_be(raw, pos).to_f32() / 16384.0f32
+            m_d = read_i16_be(raw, pos + 2u64).to_f32() / 16384.0f32
+            pos += 4u64
+        } else if (cflags & COMP_HAVE_TWO_BY_TWO) != 0u16 {
+            if end - pos < 8u64 {
+                fail FontError.Truncated
+            }
+            m_a = read_i16_be(raw, pos).to_f32() / 16384.0f32
+            m_b = read_i16_be(raw, pos + 2u64).to_f32() / 16384.0f32
+            m_c = read_i16_be(raw, pos + 4u64).to_f32() / 16384.0f32
+            m_d = read_i16_be(raw, pos + 6u64).to_f32() / 16384.0f32
+            pos += 8u64
+        }
+
+        let sub: Outline = load_glyph_recursive(raw, info, comp_gid, depth + 1u32)?
+        let sub_pts: u64 = sub.points_x.len()
+        let base_pts: u64 = out.points_x.len()
+        if sub_pts > MAX_GLYPH_POINTS - base_pts {
+            fail FontError.TooComplex
+        }
+        if sub.contour_ends.len() > MAX_GLYPH_CONTOURS - out.contour_ends.len() {
+            fail FontError.TooComplex
+        }
+
+        let (dx, dy) = if args_are_xy {
+            (arg1_i.to_f32(), arg2_i.to_f32())
+        } else {
+            if arg1_u >= base_pts || arg2_u >= sub_pts {
+                fail FontError.UnsupportedGlyph
+            }
+            let cx: f32 = sub.points_x[arg2_u]
+            let cy: f32 = sub.points_y[arg2_u]
+            let tx: f32 = m_a * cx + m_c * cy
+            let ty: f32 = m_b * cx + m_d * cy
+            (out.points_x[arg1_u] - tx, out.points_y[arg1_u] - ty)
+        }
+
+        for i in 0u64..sub_pts {
+            let sx: f32 = sub.points_x[i]
+            let sy: f32 = sub.points_y[i]
+            out.points_x.push(m_a * sx + m_c * sy + dx)
+            out.points_y.push(m_b * sx + m_d * sy + dy)
+            out.on_curve.push(sub.on_curve[i])
+        }
+        let base_u32: u32 = base_pts.to_u32()
+        for c in 0u64..sub.contour_ends.len() {
+            out.contour_ends.push(sub.contour_ends[c] + base_u32)
+        }
+
+        comp_count += 1u32
+        if (cflags & COMP_MORE) == 0u16 {
+            break
+        }
+    }
+    out
+}
+
+/// Decodes the `glyf` outline for glyph index `gid`, supporting empty glyphs, simple glyphs
+/// (full TrueType flag decoding and implied on-curve midpoints), and bounded-depth compound
+/// glyph expansion (up to depth `8`).
+pub fn load_glyph_outline(raw: [u8], info: TtfInfo, gid: u16) -> Outline fails { FontError } {
+    load_glyph_recursive(raw, info, gid, 0u32)?
+}

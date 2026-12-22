@@ -54,14 +54,14 @@ export const DOC_PAGES: DocPage[] = [
             lang: "shell",
             code: `git clone https://github.com/Hona/marrow.git
 cd marrow
-blood build cli.main -o marrow.exe --release`,
+blood build cli.main -o marrow.exe --opt=2`,
           },
           {
             label: "macOS / Linux",
             lang: "shell",
             code: `git clone https://github.com/Hona/marrow.git
 cd marrow
-blood build cli.main -o marrow --release`,
+blood build cli.main -o marrow --opt=2`,
           },
         ],
       },

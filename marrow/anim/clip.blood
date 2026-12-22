@@ -1,0 +1,765 @@
+namespace anim
+
+/// Interpolation curve applied across the interval from a keyframe to the next keyframe.
+@derive(Copy, Eq)
+pub enum InterpMode {
+    /// Holds the left keyframe value until the next keyframe timestamp.
+    Step
+    /// Linearly interpolates between adjacent keyframes.
+    Linear
+    /// Smooth cubic Catmull-Rom spline using adjacent neighbor keyframes (clamped at ends).
+    CatmullRom
+}
+
+/// Bone transform channel targeted by an animation `Track`.
+@derive(Copy, Eq)
+pub enum ChannelKind {
+    /// Translation offset `[dx, dy, dz]` applied around the bone pivot.
+    Position
+    /// Intrinsic ZYX Euler rotation `[rx, ry, rz]` stored in **radians**.
+    Rotation
+    /// Scale multiplier `[sx, sy, sz]` applied around the bone pivot.
+    Scale
+}
+
+/// Playback behavior when an animation sample timestamp moves past `AnimClip.length_s`.
+@derive(Copy, Eq)
+pub enum LoopMode {
+    /// Plays once over `[0, length_s]`, returning the skeleton to bind pose once past `length_s`.
+    Once
+    /// Wraps timestamps cyclically into `[0, length_s)` via Euclidean remainder.
+    Loop
+    /// Clamps timestamps to `[0, length_s]` and holds the final pose indefinitely.
+    Hold
+}
+
+/// Single sampled keyframe in a `Track` (rotations are stored in radians).
+@derive(Copy)
+pub struct Keyframe {
+    /// Keyframe timestamp in seconds (`>= 0`).
+    pub time_s: f32
+    /// X channel component (translation offset, Euler X radians, or scale X).
+    pub x: f32
+    /// Y channel component (translation offset, Euler Y radians, or scale Y).
+    pub y: f32
+    /// Z channel component (translation offset, Euler Z radians, or scale Z).
+    pub z: f32
+    /// Outgoing interpolation mode used between this keyframe and its successor.
+    pub interp: InterpMode
+}
+
+/// Contiguous slice of sorted `Keyframe` entries targeting one `(bone, channel)` pair.
+@derive(Copy, Eq)
+pub struct Track {
+    /// `XXH64` (seed `0`) hash of the target bone name.
+    pub bone_hash: u64
+    /// Target transform channel (`Position`, `Rotation`, or `Scale`).
+    pub kind: ChannelKind
+    /// Starting index inside `AnimClip.keyframes`.
+    pub kf_off: u32
+    /// Number of keyframes belonging to this track (sorted ascending by `time_s`).
+    pub kf_len: u32
+}
+
+/// Parsed or authored skeletal animation clip with flat track and keyframe storage.
+pub struct AnimClip {
+    /// `XXH64` (seed `0`) hash of the animation clip name.
+    pub name_hash: u64
+    /// Clip duration in seconds (`>= 0`).
+    pub length_s: f32
+    /// Loop behavior when sampling past `length_s`.
+    pub loop_mode: LoopMode
+    /// Track descriptors referencing contiguous ranges in `keyframes`.
+    pub tracks: Vec<Track>
+    /// Flat keyframe pool shared across all `tracks`.
+    pub keyframes: Vec<Keyframe>
+}
+
+/// Lightweight animation playback and linear crossfade controller.
+/// Clip indices are caller-owned (`-1` means no active or previous clip).
+@derive(Copy)
+pub struct AnimPlayer {
+    /// Index of the active clip (`-1` when stopped).
+    pub cur_clip: i32
+    /// Current playback time of `cur_clip` in seconds.
+    pub cur_time: f32
+    /// Index of the outgoing clip during a crossfade (`-1` when not blending).
+    pub prev_clip: i32
+    /// Current playback time of `prev_clip` in seconds.
+    pub prev_time: f32
+    /// Elapsed crossfade time in seconds.
+    pub blend_t: f32
+    /// Total crossfade duration in seconds (`0` when not blending).
+    pub blend_dur: f32
+    /// Playback speed multiplier applied to `cur_time` and `prev_time` (default `1.0`).
+    pub speed: f32
+}
+
+/// Creates a stopped `AnimPlayer` with `speed = 1.0` and no active or previous clip.
+pub fn AnimPlayer.new() -> AnimPlayer {
+    AnimPlayer {
+        cur_clip: -1i32
+        cur_time: 0.0f32
+        prev_clip: -1i32
+        prev_time: 0.0f32
+        blend_t: 0.0f32
+        blend_dur: 0.0f32
+        speed: 1.0f32
+    }
+}
+
+/// Transitions playback to `clip` starting at `0.0` seconds.
+/// When `crossfade_s > 0` and a different clip is already playing (`cur_clip >= 0`),
+/// retains the previous clip as `prev_clip` for a linear crossfade of `crossfade_s` seconds.
+pub fn AnimPlayer.play(mut p: AnimPlayer, clip: i32, crossfade_s: f32) {
+    if crossfade_s > 0.0f32 && std.f32.is_finite(crossfade_s) && p.cur_clip >= 0i32 && clip != p.cur_clip {
+        p.prev_clip = p.cur_clip
+        p.prev_time = p.cur_time
+        p.blend_t = 0.0f32
+        p.blend_dur = crossfade_s
+    } else {
+        p.prev_clip = -1i32
+        p.prev_time = 0.0f32
+        p.blend_t = 0.0f32
+        p.blend_dur = 0.0f32
+    }
+    p.cur_clip = clip
+    p.cur_time = 0.0f32
+}
+
+/// Advances playback clocks by `dt_s * speed` and any active crossfade by `dt_s` seconds.
+/// Clears `prev_clip` once the crossfade completes. Ignores non-positive or non-finite `dt_s`.
+pub fn AnimPlayer.advance(mut p: AnimPlayer, dt_s: f32) {
+    if !(dt_s > 0.0f32) || !std.f32.is_finite(dt_s) {
+        return
+    }
+    let scaled: f32 = if std.f32.is_finite(p.speed) { dt_s * p.speed } else { 0.0f32 }
+    if p.cur_clip >= 0i32 {
+        p.cur_time += scaled
+    }
+    if p.prev_clip >= 0i32 {
+        p.prev_time += scaled
+        p.blend_t += dt_s
+        if !(p.blend_dur > 0.0f32) || p.blend_t >= p.blend_dur {
+            p.prev_clip = -1i32
+            p.prev_time = 0.0f32
+            p.blend_t = 0.0f32
+            p.blend_dur = 0.0f32
+        }
+    }
+}
+
+/// Returns the current crossfade weight `[0.0, 1.0]` favoring `cur_clip` (`1.0` when idle).
+pub fn AnimPlayer.blend_alpha(p: AnimPlayer) -> f32 {
+    if p.prev_clip < 0i32 || !(p.blend_dur > 0.0f32) {
+        1.0f32
+    } else {
+        math.clamp01(p.blend_t / p.blend_dur)
+    }
+}
+
+priv fn catmull_rom(p0: f32, p1: f32, p2: f32, p3: f32, t: f32) -> f32 {
+    let t2: f32 = t * t
+    let t3: f32 = t2 * t
+    0.5f32 * (
+        (2.0f32 * p1)
+        + (-p0 + p2) * t
+        + (2.0f32 * p0 - 5.0f32 * p1 + 4.0f32 * p2 - p3) * t2
+        + (-p0 + 3.0f32 * p1 - 3.0f32 * p2 + p3) * t3
+    )
+}
+
+priv fn eval_track(kfs: [Keyframe], off: u64, klen: u64, t: f32) -> (f32, f32, f32) {
+    let first: Keyframe = kfs[off]
+    if klen == 1u64 || t <= first.time_s {
+        return (first.x, first.y, first.z)
+    }
+    let last: Keyframe = kfs[off + klen - 1u64]
+    if t >= last.time_s {
+        return (last.x, last.y, last.z)
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = klen - 1u64
+    while lo + 1u64 < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        if kfs[off + mid].time_s <= t {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    let k1: Keyframe = kfs[off + lo]
+    let k2: Keyframe = kfs[off + lo + 1u64]
+    let span: f32 = k2.time_s - k1.time_s
+    let u: f32 = if span > 1.0e-12f32 {
+        math.clamp01((t - k1.time_s) / span)
+    } else {
+        0.0f32
+    }
+    match k1.interp {
+        .Step => (k1.x, k1.y, k1.z),
+        .Linear => (
+            math.lerp(k1.x, k2.x, u),
+            math.lerp(k1.y, k2.y, u),
+            math.lerp(k1.z, k2.z, u),
+        ),
+        .CatmullRom => {
+            let k0: Keyframe = if lo > 0u64 { kfs[off + lo - 1u64] } else { k1 }
+            let k3: Keyframe = if lo + 2u64 < klen { kfs[off + lo + 2u64] } else { k2 }
+            (
+                catmull_rom(k0.x, k1.x, k2.x, k3.x, u),
+                catmull_rom(k0.y, k1.y, k2.y, k3.y, u),
+                catmull_rom(k0.z, k1.z, k2.z, k3.z, u),
+            )
+        },
+    }
+}
+
+/// Samples `clip` at `time_s` seconds into `out_pose` for `skel` with zero heap allocations.
+///
+/// Resets `out_pose` to `skel`'s bind pose first, applies `clip.loop_mode` (`Once` leaves
+/// the bind pose when `length_s > 0` and `time_s > length_s`), binary-searches each track's
+/// bracketing keyframes, and converts `Rotation` keyframes (radians) via `quat_from_euler_zyx`.
+pub fn sample_clip(skel: Skeleton, clip: AnimClip, time_s: f32, mut out_pose: Pose) {
+    pose_reset_bind(skel, mut out_pose)
+    let raw_t: f32 = if std.f32.is_finite(time_s) { time_s } else { 0.0f32 }
+    let len: f32 = if std.f32.is_finite(clip.length_s) && clip.length_s > 0.0f32 {
+        clip.length_s
+    } else {
+        0.0f32
+    }
+    let eff_t: f32 = match clip.loop_mode {
+        .Once => {
+            if len > 0.0f32 && raw_t > len {
+                return
+            }
+            if raw_t < 0.0f32 { 0.0f32 } else { raw_t }
+        },
+        .Loop => {
+            if len > 0.0f32 {
+                math.rem_euclid_f32(raw_t, len)
+            } else {
+                0.0f32
+            }
+        },
+        .Hold => {
+            if len > 0.0f32 {
+                math.clamp_f32(raw_t, 0.0f32, len)
+            } else if raw_t < 0.0f32 {
+                0.0f32
+            } else {
+                raw_t
+            }
+        },
+    }
+    let kfs: [Keyframe] = clip.keyframes.view_of()
+    let total_kfs: u64 = kfs.len()
+    let max_pose: u64 = min_u64(
+        out_pose.pos.len(),
+        min_u64(out_pose.rot.len(), out_pose.scale.len()),
+    )
+    let t_count: u64 = clip.tracks.len()
+    let ti: u64 = 0u64
+    while ti < t_count {
+        let tr: Track = clip.tracks[ti]
+        let off: u64 = tr.kf_off.to_u64()
+        let klen: u64 = tr.kf_len.to_u64()
+        if klen > 0u64 && off < total_kfs && klen <= total_kfs - off {
+            let found: Option<u32> = skeleton_find_bone(skel, tr.bone_hash)
+            match found {
+                .Some(bi_u32) => {
+                    let bi: u64 = bi_u32.to_u64()
+                    if bi < max_pose {
+                        let val: (f32, f32, f32) = eval_track(kfs, off, klen, eff_t)
+                        match tr.kind {
+                            .Position => {
+                                out_pose.pos[bi] = [val.0, val.1, val.2]
+                            },
+                            .Rotation => {
+                                out_pose.rot[bi] = quat_from_euler_zyx(val.0, val.1, val.2)
+                            },
+                            .Scale => {
+                                out_pose.scale[bi] = [val.0, val.1, val.2]
+                            },
+                        }
+                    }
+                },
+                .None => {},
+            }
+        }
+        ti += 1u64
+    }
+}
+
+/// Evaluates `player` against `clips` into `out_pose` with zero heap allocations, using
+/// `scratch` to hold the outgoing clip pose during an active crossfade.
+/// Out-of-range clip indices fall back to the skeleton's bind pose.
+pub fn sample_player(skel: Skeleton, clips: [AnimClip], player: AnimPlayer, mut scratch: Pose, mut out_pose: Pose) {
+    let n: u64 = clips.len()
+    if player.cur_clip < 0i32 || player.cur_clip.to_u64() >= n {
+        pose_reset_bind(skel, mut out_pose)
+        return
+    }
+    let ci: u64 = player.cur_clip.to_u64()
+    if player.prev_clip >= 0i32 && player.prev_clip.to_u64() < n && player.blend_dur > 0.0f32 {
+        let pi: u64 = player.prev_clip.to_u64()
+        sample_clip(skel, clips[pi], player.prev_time, mut scratch)
+        sample_clip(skel, clips[ci], player.cur_time, mut out_pose)
+        let alpha: f32 = player.blend_alpha()
+        let count: u64 = min_u64(pose_len(scratch), pose_len(out_pose))
+        let i: u64 = 0u64
+        while i < count {
+            let pa: [f32; 3] = scratch.pos[i]
+            let pb: [f32; 3] = out_pose.pos[i]
+            let sa: [f32; 3] = scratch.scale[i]
+            let sb: [f32; 3] = out_pose.scale[i]
+            out_pose.pos[i] = [
+                math.lerp(pa[0], pb[0], alpha),
+                math.lerp(pa[1], pb[1], alpha),
+                math.lerp(pa[2], pb[2], alpha),
+            ]
+            out_pose.rot[i] = quat_slerp(scratch.rot[i], out_pose.rot[i], alpha)
+            out_pose.scale[i] = [
+                math.lerp(sa[0], sb[0], alpha),
+                math.lerp(sa[1], sb[1], alpha),
+                math.lerp(sa[2], sb[2], alpha),
+            ]
+            i += 1u64
+        }
+    } else {
+        sample_clip(skel, clips[ci], player.cur_time, mut out_pose)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bedrock `*.animation.json` parser (`std.json.Cursor`)
+// ---------------------------------------------------------------------------
+
+priv fn cursor_kind(c: std.json.Cursor) -> std.json.Kind fails { AnimError } {
+    try { c.kind()? } catch { std.json.Bad { .. } => fail AnimError.InvalidJson { offset: c.offset() } }
+}
+
+priv fn cursor_f64(c: std.json.Cursor) -> f64 fails { AnimError } {
+    try { c.as_f64()? } catch { std.json.Bad { .. } => fail AnimError.InvalidJson { offset: c.offset() } }
+}
+
+priv fn cursor_str(c: std.json.Cursor) -> str fails { AnimError } {
+    try { c.as_str()? } catch { std.json.Bad { .. } => fail AnimError.InvalidJson { offset: c.offset() } }
+}
+
+priv fn cursor_bool(c: std.json.Cursor) -> bool fails { AnimError } {
+    try { c.as_bool()? } catch { std.json.Bad { .. } => fail AnimError.InvalidJson { offset: c.offset() } }
+}
+
+priv fn field_key(f: std.json.Field) -> str fails { AnimError } {
+    try { f.key_str()? } catch { std.json.Bad { .. } => fail AnimError.InvalidJson { offset: f.value.offset() } }
+}
+
+priv fn next_obj_field(mut c: std.json.Cursor) -> Option<std.json.Field> fails { AnimError } {
+    try { c.next_field()? } catch { std.json.Bad { .. } => fail AnimError.InvalidJson { offset: c.offset() } }
+}
+
+priv fn next_arr_elem(mut c: std.json.Cursor) -> Option<std.json.Cursor> fails { AnimError } {
+    try { c.next_elem()? } catch { std.json.Bad { .. } => fail AnimError.InvalidJson { offset: c.offset() } }
+}
+
+priv fn parse_vec3_array(c: std.json.Cursor) -> (f32, f32, f32) fails { AnimError } {
+    let it: std.json.Cursor = c
+    let vals: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let idx: u64 = 0u64
+    loop {
+        let elem_opt: Option<std.json.Cursor> = next_arr_elem(mut it)?
+        match elem_opt {
+            .None => break,
+            .Some(ec) => {
+                if idx >= 3u64 {
+                    fail AnimError.InvalidValue { offset: ec.offset() }
+                }
+                let k: std.json.Kind = cursor_kind(ec)?
+                if !(k is .Number) {
+                    fail AnimError.InvalidType { offset: ec.offset() }
+                }
+                let fv: f64 = cursor_f64(ec)?
+                let f: f32 = fv.to_f32()
+                if !std.f32.is_finite(f) {
+                    fail AnimError.InvalidValue { offset: ec.offset() }
+                }
+                vals[idx] = f
+                idx += 1u64
+            },
+        }
+    }
+    if idx != 3u64 {
+        fail AnimError.InvalidValue { offset: c.offset() }
+    }
+    (vals[0], vals[1], vals[2])
+}
+
+priv fn parse_vec3_or_scale(c: std.json.Cursor, kind: ChannelKind) -> (f32, f32, f32) fails { AnimError } {
+    let k: std.json.Kind = cursor_kind(c)?
+    match k {
+        .Array => parse_vec3_array(c)?,
+        .Number => {
+            if kind is .Scale {
+                let fv: f64 = cursor_f64(c)?
+                let f: f32 = fv.to_f32()
+                if !std.f32.is_finite(f) {
+                    fail AnimError.InvalidValue { offset: c.offset() }
+                }
+                (f, f, f)
+            } else {
+                fail AnimError.InvalidType { offset: c.offset() }
+            }
+        },
+        _ => fail AnimError.InvalidType { offset: c.offset() },
+    }
+}
+
+priv fn parse_keyframe_obj(c: std.json.Cursor, kind: ChannelKind) -> ((f32, f32, f32), InterpMode) fails { AnimError } {
+    let it: std.json.Cursor = c
+    let has_post: bool = false
+    let post: (f32, f32, f32) = (0.0f32, 0.0f32, 0.0f32)
+    let has_pre: bool = false
+    let pre: (f32, f32, f32) = (0.0f32, 0.0f32, 0.0f32)
+    let interp: InterpMode = InterpMode.Linear
+    loop {
+        let f_opt: Option<std.json.Field> = next_obj_field(mut it)?
+        match f_opt {
+            .None => break,
+            .Some(f) => {
+                if f.key_eq("post") {
+                    post = parse_vec3_or_scale(f.value, kind)?
+                    has_post = true
+                } else if f.key_eq("pre") {
+                    pre = parse_vec3_or_scale(f.value, kind)?
+                    has_pre = true
+                } else if f.key_eq("lerp_mode") {
+                    let lk: std.json.Kind = cursor_kind(f.value)?
+                    if !(lk is .Str) {
+                        fail AnimError.InvalidType { offset: f.value.offset() }
+                    }
+                    let mode_s: str = cursor_str(f.value)?
+                    if mode_s == "linear" {
+                        interp = InterpMode.Linear
+                    } else if mode_s == "catmullrom" {
+                        interp = InterpMode.CatmullRom
+                    } else if mode_s == "step" {
+                        interp = InterpMode.Step
+                    } else {
+                        fail AnimError.InvalidValue { offset: f.value.offset() }
+                    }
+                }
+            },
+        }
+    }
+    if has_post {
+        (post, interp)
+    } else if has_pre {
+        (pre, interp)
+    } else {
+        fail AnimError.MissingField { offset: c.offset() }
+    }
+}
+
+priv fn parse_timestamp(s: str, off: u64) -> f32 fails { AnimError } {
+    if s.is_empty() {
+        fail AnimError.InvalidValue { offset: off }
+    }
+    let ts: f32 = try {
+        std.num.parse_f32(s)?
+    } catch {
+        std.Malformed { .. } => fail AnimError.InvalidValue { offset: off },
+    }
+    if !std.f32.is_finite(ts) || ts < 0.0f32 {
+        fail AnimError.InvalidValue { offset: off }
+    }
+    ts
+}
+
+priv fn sort_keyframes_range(mut kfs: Vec<Keyframe>, start: u64, count: u64) {
+    let i: u64 = 1u64
+    while i < count {
+        let key: Keyframe = kfs[start + i]
+        let j: u64 = i
+        while j > 0u64 && kfs[start + j - 1u64].time_s > key.time_s {
+            kfs[start + j] = kfs[start + j - 1u64]
+            j -= 1u64
+        }
+        kfs[start + j] = key
+        i += 1u64
+    }
+}
+
+priv fn scale_channel(v: (f32, f32, f32), factor: f32) -> (f32, f32, f32) {
+    (v.0 * factor, v.1 * factor, v.2 * factor)
+}
+
+priv fn parse_channel(
+    c: std.json.Cursor,
+    bone_hash: u64,
+    kind: ChannelKind,
+    mut tracks: Vec<Track>,
+    mut keyframes: Vec<Keyframe>,
+) -> f32 fails { AnimError } {
+    let factor: f32 = if kind is .Rotation { math.DEG_TO_RAD } else { 1.0f32 }
+    let start: u64 = keyframes.len()
+    let k: std.json.Kind = cursor_kind(c)?
+    match k {
+        .Array => {
+            let v: (f32, f32, f32) = scale_channel(parse_vec3_array(c)?, factor)
+            keyframes.push(Keyframe {
+                time_s: 0.0f32
+                x: v.0
+                y: v.1
+                z: v.2
+                interp: InterpMode.Linear
+            })
+        },
+        .Number => {
+            let v: (f32, f32, f32) = scale_channel(parse_vec3_or_scale(c, kind)?, factor)
+            keyframes.push(Keyframe {
+                time_s: 0.0f32
+                x: v.0
+                y: v.1
+                z: v.2
+                interp: InterpMode.Linear
+            })
+        },
+        .Object => {
+            let it: std.json.Cursor = c
+            loop {
+                let f_opt: Option<std.json.Field> = next_obj_field(mut it)?
+                match f_opt {
+                    .None => break,
+                    .Some(f) => {
+                        let ts_s: str = field_key(f)?
+                        let ts: f32 = parse_timestamp(ts_s, f.value.offset())?
+                        let vk: std.json.Kind = cursor_kind(f.value)?
+                        let decoded: ((f32, f32, f32), InterpMode) = match vk {
+                            .Object => parse_keyframe_obj(f.value, kind)?,
+                            .Array => (parse_vec3_array(f.value)?, InterpMode.Linear),
+                            .Number => (parse_vec3_or_scale(f.value, kind)?, InterpMode.Linear),
+                            _ => fail AnimError.InvalidType { offset: f.value.offset() },
+                        }
+                        let v: (f32, f32, f32) = scale_channel(decoded.0, factor)
+                        keyframes.push(Keyframe {
+                            time_s: ts
+                            x: v.0
+                            y: v.1
+                            z: v.2
+                            interp: decoded.1
+                        })
+                    },
+                }
+            }
+        },
+        _ => fail AnimError.InvalidType { offset: c.offset() },
+    }
+    let count: u64 = keyframes.len() - start
+    if count == 0u64 {
+        return 0.0f32
+    }
+    if start > std.u32.MAX.to_u64() || count > std.u32.MAX.to_u64() {
+        fail AnimError.LimitExceeded
+    }
+    if count > 1u64 {
+        sort_keyframes_range(mut keyframes, start, count)
+    }
+    tracks.push(Track {
+        bone_hash: bone_hash
+        kind: kind
+        kf_off: start.to_u32()
+        kf_len: count.to_u32()
+    })
+    keyframes[start + count - 1u64].time_s
+}
+
+priv fn parse_loop_mode(c: std.json.Cursor) -> LoopMode fails { AnimError } {
+    let k: std.json.Kind = cursor_kind(c)?
+    match k {
+        .Bool => {
+            let b: bool = cursor_bool(c)?
+            if b { LoopMode.Loop } else { LoopMode.Once }
+        },
+        .Str => {
+            let s: str = cursor_str(c)?
+            if s == "hold_on_last_frame" {
+                LoopMode.Hold
+            } else {
+                fail AnimError.InvalidValue { offset: c.offset() }
+            }
+        },
+        _ => fail AnimError.InvalidType { offset: c.offset() },
+    }
+}
+
+priv fn parse_bones(
+    c: std.json.Cursor,
+    mut tracks: Vec<Track>,
+    mut keyframes: Vec<Keyframe>,
+) -> f32 fails { AnimError } {
+    let bk: std.json.Kind = cursor_kind(c)?
+    if !(bk is .Object) {
+        fail AnimError.InvalidType { offset: c.offset() }
+    }
+    let max_t: f32 = 0.0f32
+    let bit: std.json.Cursor = c
+    loop {
+        let bf_opt: Option<std.json.Field> = next_obj_field(mut bit)?
+        match bf_opt {
+            .None => break,
+            .Some(bf) => {
+                let bone_name: str = field_key(bf)?
+                let b_hash: u64 = hash_name(bone_name)
+                let ck: std.json.Kind = cursor_kind(bf.value)?
+                if !(ck is .Object) {
+                    fail AnimError.InvalidType { offset: bf.value.offset() }
+                }
+                let cit: std.json.Cursor = bf.value
+                loop {
+                    let cf_opt: Option<std.json.Field> = next_obj_field(mut cit)?
+                    match cf_opt {
+                        .None => break,
+                        .Some(cf) => {
+                            let ch_end: f32 = if cf.key_eq("position") {
+                                parse_channel(cf.value, b_hash, ChannelKind.Position, mut tracks, mut keyframes)?
+                            } else if cf.key_eq("rotation") {
+                                parse_channel(cf.value, b_hash, ChannelKind.Rotation, mut tracks, mut keyframes)?
+                            } else if cf.key_eq("scale") {
+                                parse_channel(cf.value, b_hash, ChannelKind.Scale, mut tracks, mut keyframes)?
+                            } else {
+                                0.0f32
+                            }
+                            if ch_end > max_t {
+                                max_t = ch_end
+                            }
+                        },
+                    }
+                }
+            },
+        }
+    }
+    max_t
+}
+
+priv fn parse_single_animation(name: str, c: std.json.Cursor) -> AnimClip fails { AnimError } {
+    let ak: std.json.Kind = cursor_kind(c)?
+    if !(ak is .Object) {
+        fail AnimError.InvalidType { offset: c.offset() }
+    }
+    let loop_mode: LoopMode = LoopMode.Once
+    let has_length: bool = false
+    let length_s: f32 = 0.0f32
+    let max_kf_t: f32 = 0.0f32
+    let tracks: Vec<Track> = Vec.new<Track>()
+    let keyframes: Vec<Keyframe> = Vec.new<Keyframe>()
+    let it: std.json.Cursor = c
+    loop {
+        let f_opt: Option<std.json.Field> = next_obj_field(mut it)?
+        match f_opt {
+            .None => break,
+            .Some(f) => {
+                if f.key_eq("loop") {
+                    loop_mode = parse_loop_mode(f.value)?
+                } else if f.key_eq("animation_length") {
+                    let lk: std.json.Kind = cursor_kind(f.value)?
+                    if !(lk is .Number) {
+                        fail AnimError.InvalidType { offset: f.value.offset() }
+                    }
+                    let lv: f64 = cursor_f64(f.value)?
+                    let lf: f32 = lv.to_f32()
+                    if !std.f32.is_finite(lf) || lf < 0.0f32 {
+                        fail AnimError.InvalidValue { offset: f.value.offset() }
+                    }
+                    length_s = lf
+                    has_length = true
+                } else if f.key_eq("bones") {
+                    let bt: f32 = parse_bones(f.value, mut tracks, mut keyframes)?
+                    if bt > max_kf_t {
+                        max_kf_t = bt
+                    }
+                }
+            },
+        }
+    }
+    AnimClip {
+        name_hash: hash_name(name)
+        length_s: if has_length { length_s } else { max_kf_t }
+        loop_mode: loop_mode
+        tracks: tracks
+        keyframes: keyframes
+    }
+}
+
+/// Parses a Bedrock `*.animation.json` document using `std.json.Cursor`.
+///
+/// Validates strict RFC 8259 JSON with no trailing bytes, verifies `format_version` (when
+/// present) is a non-empty string, requires a top-level `animations` object, and parses
+/// each clip's `loop` (`true`, `false`, or `"hold_on_last_frame"`), `animation_length`
+/// (defaulting to the maximum keyframe timestamp), and `bones.<bone>.{position, rotation,
+/// scale}` tracks. Supports static `[x, y, z]` arrays, uniform numeric `scale`, timestamped
+/// keyframe maps (`{"0.0": [0, 0, 0], "0.5": [0, 90, 0]}`), and extended keyframe objects
+/// (`{"post": [...], "pre": [...], "lerp_mode": "linear" | "catmullrom" | "step"}`).
+///
+/// Bedrock `rotation` values are converted directly from degrees to radians (no axis flip),
+/// and each track's keyframes are sorted ascending by `time_s`.
+pub fn parse_bedrock_animations(json: str) -> Vec<AnimClip> fails { AnimError } {
+    let raw: [u8] = json
+    let root: std.json.Cursor = std.json.Cursor.new(raw)
+    let verify: std.json.Cursor = root
+    try {
+        verify.skip_value()?
+    } catch {
+        std.json.Bad { .. } => fail AnimError.InvalidJson { offset: verify.offset() },
+    }
+    if !verify.at_end() {
+        fail AnimError.InvalidJson { offset: verify.offset() }
+    }
+    let rk: std.json.Kind = cursor_kind(root)?
+    if !(rk is .Object) {
+        fail AnimError.InvalidType { offset: root.offset() }
+    }
+    let has_anims: bool = false
+    let clips: Vec<AnimClip> = Vec.new<AnimClip>()
+    let it: std.json.Cursor = root
+    loop {
+        let f_opt: Option<std.json.Field> = next_obj_field(mut it)?
+        match f_opt {
+            .None => break,
+            .Some(f) => {
+                if f.key_eq("format_version") {
+                    let vk: std.json.Kind = cursor_kind(f.value)?
+                    if !(vk is .Str) {
+                        fail AnimError.InvalidType { offset: f.value.offset() }
+                    }
+                    let ver: str = cursor_str(f.value)?
+                    if ver.is_empty() {
+                        fail AnimError.InvalidValue { offset: f.value.offset() }
+                    }
+                } else if f.key_eq("animations") {
+                    let ak: std.json.Kind = cursor_kind(f.value)?
+                    if !(ak is .Object) {
+                        fail AnimError.InvalidType { offset: f.value.offset() }
+                    }
+                    let ait: std.json.Cursor = f.value
+                    loop {
+                        let af_opt: Option<std.json.Field> = next_obj_field(mut ait)?
+                        match af_opt {
+                            .None => break,
+                            .Some(af) => {
+                                let name: str = field_key(af)?
+                                let clip: AnimClip = parse_single_animation(name, af.value)?
+                                clips.push(clip)
+                            },
+                        }
+                    }
+                    has_anims = true
+                }
+            },
+        }
+    }
+    if !has_anims {
+        fail AnimError.MissingField { offset: 0u64 }
+    }
+    clips
+}

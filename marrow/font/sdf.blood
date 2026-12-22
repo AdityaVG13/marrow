@@ -1,0 +1,315 @@
+namespace font
+
+priv const MIN_FLATNESS: f32 = 0.001f32
+priv const DEFAULT_FLATNESS: f32 = 0.25f32
+priv const MAX_QUAD_DEPTH: u32 = 10u32
+priv const MAX_FLAT_SEGMENTS: u64 = 1_000_000u64
+priv const MAX_RASTER_PIXELS: u64 = 16_777_216u64
+
+priv fn emit_segment(x0: f32, y0: f32, x1: f32, y1: f32, mut out: Vec<(f32, f32, f32, f32)>) {
+    if out.len() >= MAX_FLAT_SEGMENTS {
+        return
+    }
+    let dx: f32 = x1 - x0
+    let dy: f32 = y1 - y0
+    if dx * dx + dy * dy > 0.0f32 {
+        out.push((x0, y0, x1, y1))
+    }
+}
+
+priv fn subdivide_quad(
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    x2: f32,
+    y2: f32,
+    tol16_sq: f32,
+    depth: u32,
+    mut out: Vec<(f32, f32, f32, f32)>,
+) {
+    // Midpoint sagitta is 0.25 * |P0 - 2*P1 + P2|, so |d|^2 <= 16 * flatness^2.
+    let dx: f32 = x0 - 2.0f32 * x1 + x2
+    let dy: f32 = y0 - 2.0f32 * y1 + y2
+    if depth >= MAX_QUAD_DEPTH || dx * dx + dy * dy <= tol16_sq || out.len() >= MAX_FLAT_SEGMENTS {
+        emit_segment(x0, y0, x2, y2, mut out)
+        return
+    }
+    let x01: f32 = 0.5f32 * (x0 + x1)
+    let y01: f32 = 0.5f32 * (y0 + y1)
+    let x12: f32 = 0.5f32 * (x1 + x2)
+    let y12: f32 = 0.5f32 * (y1 + y2)
+    let x012: f32 = 0.5f32 * (x01 + x12)
+    let y012: f32 = 0.5f32 * (y01 + y12)
+    subdivide_quad(x0, y0, x01, y01, x012, y012, tol16_sq, depth + 1u32, mut out)
+    subdivide_quad(x012, y012, x12, y12, x2, y2, tol16_sq, depth + 1u32, mut out)
+}
+
+/// Flattens every closed contour of `outline` into line segments `(x0, y0, x1, y1)` in the
+/// same coordinate space, recursively subdividing quadratic Bezier spans until their midpoint
+/// sagitta is at most `flatness` (clamped to `>= 0.001`; non-positive or `NaN` defaults to `0.25`).
+///
+/// Consecutive off-curve points (including all-off-curve contours) are handled cleanly via
+/// implied on-curve midpoints.
+pub fn flatten_outline(outline: Outline, flatness: f32) -> Vec<(f32, f32, f32, f32)> {
+    let out: Vec<(f32, f32, f32, f32)> = Vec.new<(f32, f32, f32, f32)>()
+    let nx: u64 = outline.points_x.len()
+    let ny: u64 = outline.points_y.len()
+    let no: u64 = outline.on_curve.len()
+    let n_pts: u64 = if nx < ny { nx } else { ny }
+    let n_valid: u64 = if no < n_pts { no } else { n_pts }
+    if n_valid == 0u64 || outline.contour_ends.len() == 0u64 {
+        return out
+    }
+    let flat: f32 = if !std.f32.is_finite(flatness) || flatness <= 0.0f32 {
+        DEFAULT_FLATNESS
+    } else if flatness < MIN_FLATNESS {
+        MIN_FLATNESS
+    } else {
+        flatness
+    }
+    let tol16_sq: f32 = 16.0f32 * flat * flat
+
+    let c_start: u64 = 0u64
+    let nc: u64 = outline.contour_ends.len()
+    for c in 0u64..nc {
+        let c_end: u64 = outline.contour_ends[c].to_u64()
+        if c_end >= n_valid || c_end < c_start {
+            break
+        }
+        let m: u64 = c_end - c_start + 1u64
+        if m >= 2u64 {
+            let first_on: bool = outline.on_curve[c_start] != 0u8
+            let last_on: bool = outline.on_curve[c_end] != 0u8
+            let (sx, sy, start_k, steps) = if first_on {
+                (outline.points_x[c_start], outline.points_y[c_start], 1u64, m - 1u64)
+            } else if last_on {
+                (outline.points_x[c_end], outline.points_y[c_end], 0u64, m - 1u64)
+            } else {
+                let mx: f32 = 0.5f32 * (outline.points_x[c_end] + outline.points_x[c_start])
+                let my: f32 = 0.5f32 * (outline.points_y[c_end] + outline.points_y[c_start])
+                (mx, my, 0u64, m)
+            }
+            let cur_x: f32 = sx
+            let cur_y: f32 = sy
+            let has_ctrl: bool = false
+            let ctrl_x: f32 = 0.0f32
+            let ctrl_y: f32 = 0.0f32
+
+            for s in 0u64..steps {
+                let idx: u64 = c_start + ((start_k + s) % m)
+                let px: f32 = outline.points_x[idx]
+                let py: f32 = outline.points_y[idx]
+                if outline.on_curve[idx] != 0u8 {
+                    if has_ctrl {
+                        subdivide_quad(cur_x, cur_y, ctrl_x, ctrl_y, px, py, tol16_sq, 0u32, mut out)
+                        has_ctrl = false
+                    } else {
+                        emit_segment(cur_x, cur_y, px, py, mut out)
+                    }
+                    cur_x = px
+                    cur_y = py
+                } else {
+                    if has_ctrl {
+                        let mx: f32 = 0.5f32 * (ctrl_x + px)
+                        let my: f32 = 0.5f32 * (ctrl_y + py)
+                        subdivide_quad(cur_x, cur_y, ctrl_x, ctrl_y, mx, my, tol16_sq, 0u32, mut out)
+                        cur_x = mx
+                        cur_y = my
+                    }
+                    ctrl_x = px
+                    ctrl_y = py
+                    has_ctrl = true
+                }
+            }
+            if has_ctrl {
+                subdivide_quad(cur_x, cur_y, ctrl_x, ctrl_y, sx, sy, tol16_sq, 0u32, mut out)
+            } else {
+                emit_segment(cur_x, cur_y, sx, sy, mut out)
+            }
+        }
+        c_start = c_end + 1u64
+    }
+    out
+}
+
+priv fn point_to_seg_dist_sq(qx: f32, qy: f32, x0: f32, y0: f32, x1: f32, y1: f32) -> f32 {
+    let vx: f32 = x1 - x0
+    let vy: f32 = y1 - y0
+    let wx: f32 = qx - x0
+    let wy: f32 = qy - y0
+    let len_sq: f32 = vx * vx + vy * vy
+    let t: f32 = if len_sq > 0.0f32 {
+        clamp_f32((wx * vx + wy * vy) / len_sq, 0.0f32, 1.0f32)
+    } else {
+        0.0f32
+    }
+    let dx: f32 = wx - t * vx
+    let dy: f32 = wy - t * vy
+    dx * dx + dy * dy
+}
+
+priv fn winding_step(qx: f32, qy: f32, x0: f32, y0: f32, x1: f32, y1: f32) -> i32 {
+    if y0 <= qy {
+        if y1 > qy && (x1 - x0) * (qy - y0) - (qx - x0) * (y1 - y0) > 0.0f32 {
+            return 1i32
+        }
+    } else if y1 <= qy && (x1 - x0) * (qy - y0) - (qx - x0) * (y1 - y0) < 0.0f32 {
+        return -1i32
+    }
+    0i32
+}
+
+/// Rasterizes flattened segments `(x0, y0, x1, y1)` into an exact single-channel `w x h`
+/// signed distance field (SDF) using point-to-segment distance and the non-zero winding rule.
+///
+/// Pixel center `(px + 0.5, py + 0.5)` maps to font-space
+/// `((px + 0.5 - ox) / scale, (oy - (py + 0.5)) / scale)`, flipping TrueType Y-up outlines
+/// into top-down bitmap rows (`oy` is the baseline Y coordinate in bitmap pixels).
+/// Signed pixel distances in `[-spread_px, +spread_px]` map linearly to `[0, 255]` with
+/// `128` on the exact edge, values `> 128` inside, and values `< 128` outside.
+pub fn rasterize_sdf(
+    segments: [(f32, f32, f32, f32)],
+    w: u32,
+    h: u32,
+    ox: f32,
+    oy: f32,
+    scale: f32,
+    spread_px: f32,
+) -> Vec<u8> {
+    if w == 0u32 || h == 0u32 {
+        return Vec.new<u8>()
+    }
+    let wu: u64 = w.to_u64()
+    let hu: u64 = h.to_u64()
+    let total: u64 = wu * hu
+    if total > MAX_RASTER_PIXELS {
+        return Vec.new<u8>()
+    }
+    let out: Vec<u8> = Vec.filled<u8>(total, 0u8)
+    let n_seg: u64 = segments.len()
+    if n_seg == 0u64
+        || !(scale > 0.0f32)
+        || !std.f32.is_finite(scale)
+        || !(spread_px > 0.0f32)
+        || !std.f32.is_finite(spread_px)
+    {
+        return out
+    }
+    let inv_scale: f32 = 1.0f32 / scale
+    let dist_to_byte: f32 = (scale * 128.0f32) / spread_px
+    let dst: [u8] = out.items.slice_mut(0u64, total)
+
+    for py in 0u64..hu {
+        let qy: f32 = (oy - (py.to_f32() + 0.5f32)) * inv_scale
+        let row_off: u64 = py * wu
+        for px in 0u64..wu {
+            let qx: f32 = (px.to_f32() + 0.5f32 - ox) * inv_scale
+            let s0: (f32, f32, f32, f32) = segments[0u64]
+            let min_d_sq: f32 = point_to_seg_dist_sq(qx, qy, s0.0, s0.1, s0.2, s0.3)
+            let winding: i32 = winding_step(qx, qy, s0.0, s0.1, s0.2, s0.3)
+            for i in 1u64..n_seg {
+                let seg: (f32, f32, f32, f32) = segments[i]
+                let d_sq: f32 = point_to_seg_dist_sq(qx, qy, seg.0, seg.1, seg.2, seg.3)
+                if d_sq < min_d_sq {
+                    min_d_sq = d_sq
+                }
+                winding += winding_step(qx, qy, seg.0, seg.1, seg.2, seg.3)
+            }
+            let dist_units: f32 = std.f32.sqrt(min_d_sq)
+            let signed_delta: f32 = if winding != 0i32 {
+                dist_units * dist_to_byte
+            } else {
+                -dist_units * dist_to_byte
+            }
+            let encoded: f32 = std.f32.round(clamp_f32(128.0f32 + signed_delta, 0.0f32, 255.0f32))
+            dst[row_off + px] = encoded.to_u8()
+        }
+    }
+    out
+}
+
+/// Rasterizes flattened segments `(x0, y0, x1, y1)` into a 4x4 supersampled anti-aliased
+/// single-channel `w x h` alpha coverage bitmap (`0` = outside, `255` = fully inside).
+///
+/// Uses the same top-down pixel mapping as `rasterize_sdf`:
+/// `((sx - ox) / scale, (oy - sy) / scale)` and the non-zero winding rule.
+pub fn rasterize_alpha(
+    segments: [(f32, f32, f32, f32)],
+    w: u32,
+    h: u32,
+    ox: f32,
+    oy: f32,
+    scale: f32,
+) -> Vec<u8> {
+    if w == 0u32 || h == 0u32 {
+        return Vec.new<u8>()
+    }
+    let wu: u64 = w.to_u64()
+    let hu: u64 = h.to_u64()
+    let total: u64 = wu * hu
+    if total > MAX_RASTER_PIXELS {
+        return Vec.new<u8>()
+    }
+    let out: Vec<u8> = Vec.filled<u8>(total, 0u8)
+    let n_seg: u64 = segments.len()
+    if n_seg == 0u64 || !(scale > 0.0f32) || !std.f32.is_finite(scale) {
+        return out
+    }
+
+    // Compute pixel-space bounding box to skip empty pixels cheaply.
+    let s0: (f32, f32, f32, f32) = segments[0u64]
+    let min_x: f32 = if s0.0 < s0.2 { s0.0 } else { s0.2 }
+    let max_x: f32 = if s0.0 > s0.2 { s0.0 } else { s0.2 }
+    let min_y: f32 = if s0.1 < s0.3 { s0.1 } else { s0.3 }
+    let max_y: f32 = if s0.1 > s0.3 { s0.1 } else { s0.3 }
+    for i in 1u64..n_seg {
+        let seg: (f32, f32, f32, f32) = segments[i]
+        if seg.0 < min_x { min_x = seg.0 }
+        if seg.2 < min_x { min_x = seg.2 }
+        if seg.0 > max_x { max_x = seg.0 }
+        if seg.2 > max_x { max_x = seg.2 }
+        if seg.1 < min_y { min_y = seg.1 }
+        if seg.3 < min_y { min_y = seg.3 }
+        if seg.1 > max_y { max_y = seg.1 }
+        if seg.3 > max_y { max_y = seg.3 }
+    }
+
+    let inv_scale: f32 = 1.0f32 / scale
+    let dst: [u8] = out.items.slice_mut(0u64, total)
+
+    for py in 0u64..hu {
+        let py_f: f32 = py.to_f32()
+        let gy_hi: f32 = (oy - py_f) * inv_scale
+        let gy_lo: f32 = (oy - (py_f + 1.0f32)) * inv_scale
+        if gy_hi < min_y || gy_lo > max_y {
+            continue
+        }
+        let row_off: u64 = py * wu
+        for px in 0u64..wu {
+            let px_f: f32 = px.to_f32()
+            let gx_lo: f32 = (px_f - ox) * inv_scale
+            let gx_hi: f32 = (px_f + 1.0f32 - ox) * inv_scale
+            if gx_hi < min_x || gx_lo > max_x {
+                continue
+            }
+            let hits: u32 = 0u32
+            for sy in 0u32..4u32 {
+                let qy: f32 = (oy - (py_f + (sy.to_f32() + 0.5f32) * 0.25f32)) * inv_scale
+                for sx in 0u32..4u32 {
+                    let qx: f32 = (px_f + (sx.to_f32() + 0.5f32) * 0.25f32 - ox) * inv_scale
+                    let winding: i32 = 0i32
+                    for i in 0u64..n_seg {
+                        let seg: (f32, f32, f32, f32) = segments[i]
+                        winding += winding_step(qx, qy, seg.0, seg.1, seg.2, seg.3)
+                    }
+                    if winding != 0i32 {
+                        hits += 1u32
+                    }
+                }
+            }
+            dst[row_off + px] = ((hits * 255u32 + 8u32) / 16u32).to_u8()
+        }
+    }
+    out
+}

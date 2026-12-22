@@ -1,0 +1,505 @@
+namespace audio
+
+priv fn t_approx(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.is_finite(a) && std.f32.is_finite(b) && std.f32.abs(a - b) <= eps
+}
+
+priv fn t_decode_err(raw: [u8]) -> Option<AudioError> {
+    try {
+        let _c: AudioClip = decode_wav_pcm16(raw)?
+        .None
+    } catch {
+        AudioError.Truncated => .Some(AudioError.Truncated),
+        AudioError.BadMagic => .Some(AudioError.BadMagic),
+        AudioError.UnsupportedFormat => .Some(AudioError.UnsupportedFormat),
+        AudioError.BadChunk => .Some(AudioError.BadChunk),
+    }
+}
+
+priv fn t_check_clip(clip: AudioClip, want_sr: u32, is_loop: bool) {
+    assert clip.sample_rate == want_sr
+    assert clip.channels == 1u16
+    let n: u64 = clip.samples.len()
+    assert n >= 4u64
+    let peak: f32 = 0.0f32
+    let sum_sq: f64 = 0.0f64
+    for i in 0..n {
+        let s: f32 = clip.samples[i]
+        assert std.f32.is_finite(s)
+        assert s >= -1.0f32 && s <= 1.0f32
+        let a: f32 = std.f32.abs(s)
+        if a > peak {
+            peak = a
+        }
+        let sd: f64 = s.to_f64()
+        sum_sq += sd * sd
+    }
+    assert peak > 0.1f32
+    let rms: f64 = std.f64.sqrt(sum_sq / n.to_f64())
+    assert rms > 0.005f64
+    if is_loop {
+        let seam: f32 = std.f32.abs(clip.samples[0u64] - clip.samples[n - 1u64])
+        assert seam < 1.0e-5f32
+    }
+}
+
+priv fn t_push_chunk(mut o: std.bytes.Bytes, tag: [u8], payload: [u8]) {
+    o.push_bytes(tag)
+    o.push_u32_le(payload.len().to_u32())
+    if payload.len() > 0u64 {
+        o.push_bytes(payload)
+    }
+    if (payload.len() & 1u64) == 1u64 {
+        o.push_byte(0u8)
+    }
+}
+
+priv fn t_make_fmt(fmt_tag: u16, ch: u16, sr: u32, byte_rate: u32, block_align: u16, bits: u16) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    b.push_u16_le(fmt_tag)
+    b.push_u16_le(ch)
+    b.push_u32_le(sr)
+    b.push_u32_le(byte_rate)
+    b.push_u16_le(block_align)
+    b.push_u16_le(bits)
+    b.into_vec()
+}
+
+priv fn t_wrap_riff(body: [u8]) -> Vec<u8> {
+    let o: std.bytes.Bytes = std.bytes.Bytes.with_capacity(12u64 + body.len())
+    o.push_bytes(b"RIFF")
+    o.push_u32_le((4u64 + body.len()).to_u32())
+    o.push_bytes(b"WAVE")
+    if body.len() > 0u64 {
+        o.push_bytes(body)
+    }
+    o.into_vec()
+}
+
+test "oscillators range wrapping and determinism" {
+    let nan32: f32 = 0.0f32 / 0.0f32
+    let inf32: f32 = 1.0f32 / 0.0f32
+    let rng: u64 = 12345u64
+    let phases: [f32; 12] = [
+        -10.25f32, -0.5f32, -1.0e-7f32, 0.0f32, 0.25f32, 0.5f32,
+        0.75f32, 0.9999f32, 1.0f32, 42.3f32, nan32, inf32,
+    ]
+    let kinds: [OscKind; 5] = [OscKind.Sine, OscKind.Square, OscKind.Saw, OscKind.Triangle, OscKind.Noise]
+    for ki in 0..5u64 {
+        let kind: OscKind = kinds[ki]
+        for pi in 0..12u64 {
+            let v: f32 = osc_sample(kind, phases[pi], mut rng)
+            assert std.f32.is_finite(v)
+            assert v >= -1.0f32 && v <= 1.0f32
+        }
+        let vn: f32 = osc_sample(kind, -inf32, mut rng)
+        assert std.f32.is_finite(vn) && vn >= -1.0f32 && vn <= 1.0f32
+    }
+
+    // Known waveform anchors and untouched RNG for deterministic tonal oscillators.
+    let saved: u64 = 999u64
+    assert t_approx(osc_sample(OscKind.Sine, 0.0f32, mut saved), 0.0f32, 1.0e-5f32)
+    assert t_approx(osc_sample(OscKind.Sine, 0.25f32, mut saved), 1.0f32, 1.0e-5f32)
+    assert t_approx(osc_sample(OscKind.Sine, 0.5f32, mut saved), 0.0f32, 1.0e-5f32)
+    assert t_approx(osc_sample(OscKind.Sine, -0.25f32, mut saved), -1.0f32, 1.0e-5f32)
+    assert osc_sample(OscKind.Square, 0.1f32, mut saved) == 1.0f32
+    assert osc_sample(OscKind.Square, 0.6f32, mut saved) == -1.0f32
+    assert t_approx(osc_sample(OscKind.Saw, 0.0f32, mut saved), -1.0f32, 1.0e-6f32)
+    assert t_approx(osc_sample(OscKind.Saw, 0.5f32, mut saved), 0.0f32, 1.0e-6f32)
+    assert t_approx(osc_sample(OscKind.Triangle, 0.0f32, mut saved), 0.0f32, 1.0e-6f32)
+    assert t_approx(osc_sample(OscKind.Triangle, 0.25f32, mut saved), 1.0f32, 1.0e-6f32)
+    assert t_approx(osc_sample(OscKind.Triangle, 0.5f32, mut saved), 0.0f32, 1.0e-6f32)
+    assert t_approx(osc_sample(OscKind.Triangle, 0.75f32, mut saved), -1.0f32, 1.0e-6f32)
+    assert saved == 999u64
+
+    // Noise determinism and zero-seed progress.
+    let r1: u64 = 0u64
+    let r2: u64 = 0u64
+    let nonzero: bool = false
+    for _ in 0..32u64 {
+        let a: f32 = osc_sample(OscKind.Noise, 0.0f32, mut r1)
+        let b: f32 = osc_sample(OscKind.Noise, 0.0f32, mut r2)
+        assert a == b
+        if std.f32.abs(a) > 0.01f32 {
+            nonzero = true
+        }
+    }
+    assert nonzero
+    assert r1 != 0u64
+}
+
+test "adsr envelope stages and edge bounds" {
+    let env: Adsr = Adsr { attack_s: 0.1f32, decay_s: 0.2f32, sustain: 0.5f32, release_s: 0.4f32 }
+    assert adsr_gain(env, -0.1f32, 0.5f32) == 0.0f32
+    assert t_approx(adsr_gain(env, 0.0f32, 0.5f32), 0.0f32, 1.0e-6f32)
+    assert t_approx(adsr_gain(env, 0.05f32, 0.5f32), 0.5f32, 1.0e-5f32)
+    assert t_approx(adsr_gain(env, 0.1f32, 0.5f32), 1.0f32, 1.0e-5f32)
+    assert t_approx(adsr_gain(env, 0.2f32, 0.5f32), 0.75f32, 1.0e-5f32)
+    assert t_approx(adsr_gain(env, 0.4f32, 0.5f32), 0.5f32, 1.0e-5f32)
+    assert t_approx(adsr_gain(env, 0.5f32, 0.5f32), 0.5f32, 1.0e-5f32)
+    assert t_approx(adsr_gain(env, 0.7f32, 0.5f32), 0.25f32, 1.0e-5f32)
+    assert t_approx(adsr_gain(env, 0.9f32, 0.5f32), 0.0f32, 1.0e-6f32)
+    assert adsr_gain(env, 0.901f32, 0.5f32) == 0.0f32
+    assert adsr_gain(env, 5.0f32, 0.5f32) == 0.0f32
+
+    // Early release during attack starts cleanly from the partial attack level.
+    let pre: f32 = adsr_gain(env, 0.0499f32, 0.05f32)
+    let at_rel: f32 = adsr_gain(env, 0.05f32, 0.05f32)
+    assert t_approx(pre, at_rel, 2.0e-3f32)
+    assert t_approx(adsr_gain(env, 0.25f32, 0.05f32), 0.25f32, 1.0e-5f32)
+
+    // Instant attack and release, plus NaN/Inf/negative inputs.
+    let instant: Adsr = Adsr { attack_s: 0.0f32, decay_s: 0.0f32, sustain: 0.8f32, release_s: 0.0f32 }
+    assert t_approx(adsr_gain(instant, 0.0f32, 0.2f32), 0.8f32, 1.0e-6f32)
+    assert adsr_gain(instant, 0.2f32, 0.2f32) == 0.0f32
+    let exact: Adsr = Adsr { attack_s: 0.25f32, decay_s: 0.25f32, sustain: 0.5f32, release_s: 0.5f32 }
+    assert adsr_gain(exact, 1.0f32, 0.5f32) == 0.0f32
+
+    let nan32: f32 = 0.0f32 / 0.0f32
+    let inf32: f32 = 1.0f32 / 0.0f32
+    let weird: Adsr = Adsr { attack_s: nan32, decay_s: -1.0f32, sustain: 9.0f32, release_s: inf32 }
+    let g1: f32 = adsr_gain(weird, 0.5f32, 1.0f32)
+    let g2: f32 = adsr_gain(weird, 2.0f32, 1.0f32)
+    let g3: f32 = adsr_gain(weird, nan32, 1.0f32)
+    let g4: f32 = adsr_gain(weird, 0.5f32, nan32)
+    let g5: f32 = adsr_gain(weird, inf32, inf32)
+    let g6: f32 = adsr_gain(env, 0.0f32, -1.0f32)
+    let g7: f32 = adsr_gain(env, 0.0f32, 0.0f32)
+    assert std.f32.is_finite(g1) && g1 >= 0.0f32 && g1 <= 1.0f32
+    assert std.f32.is_finite(g2) && g2 >= 0.0f32 && g2 <= 1.0f32
+    assert g3 == 0.0f32 && g4 == 0.0f32 && g5 == 0.0f32 && g6 == 0.0f32 && g7 == 0.0f32
+}
+
+priv fn t_measure_tone_rms(mut b: Biquad, sr: f32, freq: f32) -> f32 {
+    let rng: u64 = 1u64
+    let sum: f64 = 0.0f64
+    for i in 0..1024u64 {
+        let x: f32 = osc_sample(OscKind.Sine, (i.to_f32() * freq) / sr, mut rng)
+        let y: f32 = Biquad.process(mut b, x)
+        if i >= 256u64 {
+            let yd: f64 = y.to_f64()
+            sum += yd * yd
+        }
+    }
+    std.f64.sqrt(sum / 768.0f64).to_f32()
+}
+
+test "biquad frequency response and degenerate safety" {
+    let sr: f32 = 44100.0f32
+    let lp_lo: Biquad = Biquad.lowpass(sr, 600.0f32, 0.7071f32)
+    let lp_hi: Biquad = Biquad.lowpass(sr, 600.0f32, 0.7071f32)
+    assert t_measure_tone_rms(mut lp_lo, sr, 100.0f32) > 0.65f32
+    assert t_measure_tone_rms(mut lp_hi, sr, 8000.0f32) < 0.05f32
+
+    let hp_lo: Biquad = Biquad.highpass(sr, 2000.0f32, 0.7071f32)
+    let hp_hi: Biquad = Biquad.highpass(sr, 2000.0f32, 0.7071f32)
+    assert t_measure_tone_rms(mut hp_lo, sr, 100.0f32) < 0.02f32
+    assert t_measure_tone_rms(mut hp_hi, sr, 10000.0f32) > 0.65f32
+
+    let bp_lo: Biquad = Biquad.bandpass(sr, 1500.0f32, 2.0f32)
+    let bp_mid: Biquad = Biquad.bandpass(sr, 1500.0f32, 2.0f32)
+    let bp_hi: Biquad = Biquad.bandpass(sr, 1500.0f32, 2.0f32)
+    let r_mid: f32 = t_measure_tone_rms(mut bp_mid, sr, 1500.0f32)
+    assert r_mid > 0.65f32
+    assert t_measure_tone_rms(mut bp_lo, sr, 120.0f32) < r_mid * 0.15f32
+    assert t_measure_tone_rms(mut bp_hi, sr, 12000.0f32) < r_mid * 0.15f32
+
+    // Edge cases: q=0, freq=0, freq > sr/2, negative sr, NaN/Inf inputs.
+    let nan32: f32 = 0.0f32 / 0.0f32
+    let inf32: f32 = 1.0f32 / 0.0f32
+    let freqs: [f32; 6] = [0.0f32, -50.0f32, sr * 0.5f32, sr * 2.0f32, nan32, inf32]
+    let qs: [f32; 5] = [0.0f32, -2.0f32, 0.7071f32, nan32, inf32]
+    for fi in 0..6u64 {
+        for qi in 0..5u64 {
+            let f1: Biquad = Biquad.lowpass(sr, freqs[fi], qs[qi])
+            let f2: Biquad = Biquad.highpass(sr, freqs[fi], qs[qi])
+            let f3: Biquad = Biquad.bandpass(sr, freqs[fi], qs[qi])
+            for k in 0..64u64 {
+                let x: f32 = if k == 3u64 { nan32 } else if k == 4u64 { inf32 } else { 0.5f32 }
+                assert std.f32.is_finite(Biquad.process(mut f1, x))
+                assert std.f32.is_finite(Biquad.process(mut f2, x))
+                assert std.f32.is_finite(Biquad.process(mut f3, x))
+            }
+        }
+    }
+    let bad_sr: Biquad = Biquad.lowpass(0.0f32, 440.0f32, 0.7071f32)
+    assert Biquad.process(mut bad_sr, 1.0f32) == 0.0f32
+
+    let id: Biquad = Biquad.identity()
+    assert Biquad.process(mut id, 0.37f32) == 0.37f32
+    Biquad.reset(mut lp_lo)
+    assert lp_lo.z1 == 0.0f32 && lp_lo.z2 == 0.0f32
+}
+
+test "soft_clip normalize_peak fade_loop_seam and mix_into" {
+    let nan32: f32 = 0.0f32 / 0.0f32
+    let inf32: f32 = 1.0f32 / 0.0f32
+    assert soft_clip(0.0f32) == 0.0f32
+    assert soft_clip(nan32) == 0.0f32
+    assert soft_clip(inf32) == 1.0f32
+    assert soft_clip(-inf32) == -1.0f32
+    assert t_approx(soft_clip(0.5f32), -soft_clip(-0.5f32), 1.0e-6f32)
+    assert soft_clip(100.0f32) <= 1.0f32 && soft_clip(-100.0f32) >= -1.0f32
+
+    let buf: [f32; 5] = [0.2f32, -0.4f32, nan32, 0.1f32, inf32]
+    normalize_peak(mut buf, 0.8f32)
+    assert t_approx(buf[0], 0.4f32, 1.0e-6f32)
+    assert t_approx(buf[1], -0.8f32, 1.0e-6f32)
+    assert buf[2] == 0.0f32
+    assert t_approx(buf[3], 0.2f32, 1.0e-6f32)
+    assert buf[4] == 0.0f32
+
+    let zero_buf: [f32; 3] = [0.5f32, -0.5f32, 0.2f32]
+    normalize_peak(mut zero_buf, 0.0f32)
+    assert zero_buf[0] == 0.0f32 && zero_buf[1] == 0.0f32 && zero_buf[2] == 0.0f32
+
+    // fade_loop_seam closes a sharp sawtooth discontinuity cleanly.
+    let saw: Vec<f32> = Vec.with_capacity(64u64)
+    for i in 0..64u64 {
+        saw.push(2.0f32 * (i.to_f32() / 63.0f32) - 1.0f32)
+    }
+    let mid_before: f32 = saw[32u64]
+    fade_loop_seam(mut saw.view_of_mut(), 12u64)
+    assert saw[0u64] == saw[63u64]
+    assert saw[32u64] == mid_before
+
+    // Constant buffer stays constant without a notch.
+    let dc: [f32; 16] = [0.75f32; 16]
+    fade_loop_seam(mut dc, 6u64)
+    for i in 0..16u64 {
+        assert t_approx(dc[i], 0.75f32, 1.0e-6f32)
+    }
+
+    // mix_into respects gain, offset, and bounds.
+    let dst: [f32; 6] = [0.1f32, 0.2f32, 0.3f32, 0.4f32, 0.5f32, 0.6f32]
+    let src: [f32; 4] = [1.0f32, -0.5f32, 0.25f32, 1.0f32]
+    mix_into(mut dst, src, 0.5f32, 3u64)
+    assert t_approx(dst[2], 0.3f32, 1.0e-6f32)
+    assert t_approx(dst[3], 0.9f32, 1.0e-6f32)
+    assert t_approx(dst[4], 0.25f32, 1.0e-6f32)
+    assert t_approx(dst[5], 0.725f32, 1.0e-6f32)
+    mix_into(mut dst, src, 0.5f32, 99u64)
+    mix_into(mut dst, src, nan32, 0u64)
+    assert t_approx(dst[0], 0.1f32, 1.0e-6f32)
+}
+
+test "all ten clean-room presets bounded non-silent and deterministic" {
+    let rates: [u32; 2] = [DEFAULT_SAMPLE_RATE, CD_SAMPLE_RATE]
+    for ri in 0..2u64 {
+        let sr: u32 = rates[ri]
+        t_check_clip(synth_ui_click(sr), sr, false)
+        t_check_clip(synth_wrench_click(sr), sr, false)
+        t_check_clip(synth_machine_hum(sr, 0.5f32, 60.0f32), sr, true)
+        t_check_clip(synth_reactor_alarm(sr, 0.6f32), sr, false)
+        t_check_clip(synth_energy_zap(sr), sr, false)
+        t_check_clip(synth_conduit_connect(sr), sr, false)
+        t_check_clip(synth_sag_mill(sr, 0.5f32), sr, true)
+        t_check_clip(synth_alloy_smelter(sr, 0.5f32), sr, true)
+        t_check_clip(synth_generator_loop(sr, 0.5f32), sr, true)
+        t_check_clip(synth_teleport_whoosh(sr), sr, false)
+    }
+
+    // Determinism check across two calls.
+    let a: AudioClip = synth_energy_zap(DEFAULT_SAMPLE_RATE)
+    let b: AudioClip = synth_energy_zap(DEFAULT_SAMPLE_RATE)
+    assert a.samples.len() == b.samples.len()
+    for i in 0..a.samples.len() {
+        assert a.samples[i] == b.samples[i]
+    }
+
+    // Edge inputs on machine hum clamp safely without NaN.
+    let nan32: f32 = 0.0f32 / 0.0f32
+    t_check_clip(synth_machine_hum(100u32, 0.0f32, nan32), MIN_SAMPLE_RATE, true)
+}
+
+test "wav pcm16 encode decode roundtrip and clamping" {
+    // Mono round-trip including exact endpoints and clamping/NaN.
+    let nan32: f32 = 0.0f32 / 0.0f32
+    let inf32: f32 = 1.0f32 / 0.0f32
+    let mono_in: Vec<f32> = Vec.new()
+    mono_in.push(0.0f32)
+    mono_in.push(1.0f32)
+    mono_in.push(-1.0f32)
+    mono_in.push(0.5f32)
+    mono_in.push(-0.25f32)
+    mono_in.push(nan32)
+    mono_in.push(inf32)
+    mono_in.push(-inf32)
+    mono_in.push(3.5f32)
+    mono_in.push(-4.2f32)
+    let clip: AudioClip = AudioClip { sample_rate: 22050u32, channels: 1u16, samples: mono_in }
+    let enc: Vec<u8> = encode_wav_pcm16(clip)
+    assert enc.len() == WAV_HEADER_BYTES + 20u64
+    let raw: [u8] = enc.view_of()
+    assert raw[0] == 0x52u8 && raw[1] == 0x49u8 && raw[2] == 0x46u8 && raw[3] == 0x46u8
+    assert std.bytes.load_u32_le(raw, 4u64) == 56u32
+    assert std.bytes.load_u16_le(raw, 20u64) == 1u16
+    assert std.bytes.load_u16_le(raw, 22u64) == 1u16
+    assert std.bytes.load_u32_le(raw, 24u64) == 22050u32
+    assert std.bytes.load_u32_le(raw, 28u64) == 44100u32
+    assert std.bytes.load_u16_le(raw, 32u64) == 2u16
+    assert std.bytes.load_u16_le(raw, 34u64) == 16u16
+    assert std.bytes.load_u32_le(raw, 40u64) == 20u32
+
+    let dec: AudioClip = decode_wav_pcm16(raw)?
+    assert dec.sample_rate == 22050u32
+    assert dec.channels == 1u16
+    assert dec.samples.len() == 10u64
+    assert dec.samples[0] == 0.0f32
+    assert dec.samples[1] == 1.0f32
+    assert dec.samples[2] == -1.0f32
+    assert t_approx(dec.samples[3], 0.5f32, 2.0e-5f32)
+    assert t_approx(dec.samples[4], -0.25f32, 2.0e-5f32)
+    assert dec.samples[5] == 0.0f32
+    assert dec.samples[6] == 1.0f32
+    assert dec.samples[7] == -1.0f32
+    assert dec.samples[8] == 1.0f32
+    assert dec.samples[9] == -1.0f32
+
+    // Stereo round-trip.
+    let st: Vec<f32> = Vec.with_capacity(64u64)
+    let rng: u64 = 77u64
+    for i in 0..32u64 {
+        st.push(osc_sample(OscKind.Sine, i.to_f32() / 32.0f32, mut rng))
+        st.push(osc_sample(OscKind.Triangle, i.to_f32() / 16.0f32, mut rng))
+    }
+    let st_clip: AudioClip = AudioClip { sample_rate: 44100u32, channels: 2u16, samples: st }
+    let st_enc: Vec<u8> = encode_wav_pcm16(st_clip)
+    let st_dec: AudioClip = decode_wav_pcm16(st_enc.view_of())?
+    assert st_dec.sample_rate == 44100u32 && st_dec.channels == 2u16
+    assert st_dec.samples.len() == 64u64
+    for i in 0..64u64 {
+        assert t_approx(st_dec.samples[i], st_clip.samples[i], 2.0e-5f32)
+    }
+
+    // Empty clip round-trip (44 bytes exact).
+    let empty_clip: AudioClip = AudioClip { sample_rate: 48000u32, channels: 2u16, samples: Vec.new() }
+    let empty_enc: Vec<u8> = encode_wav_pcm16(empty_clip)
+    assert empty_enc.len() == 44u64
+    let empty_dec: AudioClip = decode_wav_pcm16(empty_enc.view_of())?
+    assert empty_dec.sample_rate == 48000u32 && empty_dec.channels == 2u16 && empty_dec.samples.len() == 0u64
+}
+
+test "wav skips unknown chunks including odd-sized padding" {
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    // Odd-sized JUNK chunk before fmt (tests RIFF 1-byte pad alignment).
+    t_push_chunk(mut body, b"JUNK", [1u8, 2u8, 3u8])
+    let fmt: Vec<u8> = t_make_fmt(1u16, 1u16, 16000u32, 32000u32, 2u16, 16u16)
+    t_push_chunk(mut body, b"fmt ", fmt.view_of())
+    // Even-sized LIST metadata chunk between fmt and data.
+    t_push_chunk(mut body, b"LIST", b"INFOINAMtest")
+    // Two PCM16 samples: 0 and 32767.
+    t_push_chunk(mut body, b"data", [0x00u8, 0x00u8, 0xFFu8, 0x7Fu8])
+    // Trailing JUNK chunk.
+    t_push_chunk(mut body, b"JUNK", [9u8, 8u8])
+    let wav: Vec<u8> = t_wrap_riff(body.view_of())
+    let dec: AudioClip = decode_wav_pcm16(wav.view_of())?
+    assert dec.sample_rate == 16000u32 && dec.channels == 1u16 && dec.samples.len() == 2u64
+    assert dec.samples[0] == 0.0f32 && dec.samples[1] == 1.0f32
+}
+
+test "wav rejects truncations bad magic unsupported formats and bad chunks" {
+    let sample_clip: AudioClip = synth_ui_click(8000u32)
+    let valid: Vec<u8> = encode_wav_pcm16(sample_clip)
+    let valid_view: [u8] = valid.view_of()
+    // Every single prefix truncation must fail with Truncated.
+    for cut in 0..valid_view.len() {
+        assert t_decode_err(valid_view[0..cut]) is .Some(AudioError.Truncated)
+    }
+
+    // Bad RIFF and WAVE magic.
+    let bad_riff: Vec<u8> = Vec.with_capacity(valid_view.len())
+    for i in 0..valid_view.len() {
+        bad_riff.push(valid_view[i])
+    }
+    bad_riff[3u64] = 0x58u8
+    assert t_decode_err(bad_riff.view_of()) is .Some(AudioError.BadMagic)
+
+    bad_riff[3u64] = 0x46u8
+    bad_riff[8u64] = 0x41u8
+    assert t_decode_err(bad_riff.view_of()) is .Some(AudioError.BadMagic)
+
+    // Unsupported formats: IEEE float, 8-bit, 3 channels, 0 channels, low/high sample rates.
+    let bad_fmts: [Vec<u8>; 6] = [
+        t_make_fmt(3u16, 1u16, 44100u32, 88200u32, 2u16, 16u16),
+        t_make_fmt(1u16, 1u16, 44100u32, 44100u32, 1u16, 8u16),
+        t_make_fmt(1u16, 3u16, 44100u32, 264600u32, 6u16, 16u16),
+        t_make_fmt(1u16, 0u16, 44100u32, 0u32, 0u16, 16u16),
+        t_make_fmt(1u16, 1u16, 4000u32, 8000u32, 2u16, 16u16),
+        t_make_fmt(1u16, 1u16, 192000u32, 384000u32, 2u16, 16u16),
+    ]
+    for i in 0..6u64 {
+        let b: std.bytes.Bytes = std.bytes.Bytes.new()
+        t_push_chunk(mut b, b"fmt ", bad_fmts[i].view_of())
+        t_push_chunk(mut b, b"data", [])
+        assert t_decode_err(t_wrap_riff(b.view_of()).view_of()) is .Some(AudioError.UnsupportedFormat)
+    }
+
+    // Missing data chunk.
+    let no_data: std.bytes.Bytes = std.bytes.Bytes.new()
+    let good_fmt: Vec<u8> = t_make_fmt(1u16, 1u16, 44100u32, 88200u32, 2u16, 16u16)
+    t_push_chunk(mut no_data, b"fmt ", good_fmt.view_of())
+    assert t_decode_err(t_wrap_riff(no_data.view_of()).view_of()) is .Some(AudioError.BadChunk)
+
+    // Missing fmt chunk.
+    let no_fmt: std.bytes.Bytes = std.bytes.Bytes.new()
+    t_push_chunk(mut no_fmt, b"data", [0u8, 0u8])
+    assert t_decode_err(t_wrap_riff(no_fmt.view_of()).view_of()) is .Some(AudioError.BadChunk)
+
+    // Odd data chunk byte count (unaligned to 16-bit sample).
+    let odd_data: std.bytes.Bytes = std.bytes.Bytes.new()
+    t_push_chunk(mut odd_data, b"fmt ", good_fmt.view_of())
+    t_push_chunk(mut odd_data, b"data", [1u8, 2u8, 3u8])
+    assert t_decode_err(t_wrap_riff(odd_data.view_of()).view_of()) is .Some(AudioError.BadChunk)
+
+    // Short fmt chunk (< 16 bytes).
+    let short_fmt: std.bytes.Bytes = std.bytes.Bytes.new()
+    t_push_chunk(mut short_fmt, b"fmt ", [1u8, 0u8, 1u8, 0u8])
+    t_push_chunk(mut short_fmt, b"data", [])
+    assert t_decode_err(t_wrap_riff(short_fmt.view_of()).view_of()) is .Some(AudioError.BadChunk)
+
+    // Mismatched byte_rate.
+    let bad_br: std.bytes.Bytes = std.bytes.Bytes.new()
+    let br_fmt: Vec<u8> = t_make_fmt(1u16, 1u16, 44100u32, 12345u32, 2u16, 16u16)
+    t_push_chunk(mut bad_br, b"fmt ", br_fmt.view_of())
+    t_push_chunk(mut bad_br, b"data", [])
+    assert t_decode_err(t_wrap_riff(bad_br.view_of()).view_of()) is .Some(AudioError.BadChunk)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_audio_kernel() -> f32 {
+    let rng: u64 = 0xCAFE_BABEu64
+    let env: Adsr = Adsr { attack_s: 0.01f32, decay_s: 0.02f32, sustain: 0.6f32, release_s: 0.05f32 }
+    let lp: Biquad = Biquad.lowpass(44100.0f32, 1200.0f32, 0.8f32)
+    let hp: Biquad = Biquad.highpass(44100.0f32, 80.0f32, 0.7071f32)
+    let bp: Biquad = Biquad.bandpass(44100.0f32, 900.0f32, 1.5f32)
+    let src: [f32; 64] = [0.0f32; 64]
+    let dst: [f32; 64] = [0.0f32; 64]
+    for i in 0..64u64 {
+        let p: f32 = i.to_f32() / 16.0f32
+        let t: f32 = i.to_f32() / 44100.0f32
+        let s: f32 = osc_sample(OscKind.Sine, p, mut rng) * 0.2f32
+            + osc_sample(OscKind.Square, p, mut rng) * 0.2f32
+            + osc_sample(OscKind.Saw, p, mut rng) * 0.2f32
+            + osc_sample(OscKind.Triangle, p, mut rng) * 0.2f32
+            + osc_sample(OscKind.Noise, p, mut rng) * 0.2f32
+        let g: f32 = adsr_gain(env, t, 0.04f32)
+        let f: f32 = Biquad.process(mut hp, Biquad.process(mut lp, s * g))
+            + Biquad.process(mut bp, s) * 0.1f32
+        src[i] = soft_clip(f)
+    }
+    mix_into(mut dst, src, 0.75f32, 0u64)
+    mix_into(mut dst, src, 0.25f32, 16u64)
+    fade_loop_seam(mut dst, 8u64)
+    normalize_peak(mut dst, 0.9f32)
+    let acc: f32 = 0.0f32
+    for i in 0..64u64 {
+        acc += dst[i]
+    }
+    acc
+}
+
+test "zero heap allocations across dsp and mixer hot path" {
+    let checksum: f32 = zero_alloc_audio_kernel()
+    assert std.f32.is_finite(checksum)
+}

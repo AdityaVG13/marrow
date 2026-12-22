@@ -1,0 +1,157 @@
+namespace diag
+
+// Diagnostics primitives for Marrow (Tier 1, `caps: []`, dep `wire`):
+// - `profiler.blood`: zero-allocation `RingStats` (128 samples), `StatSummary`,
+//   and 256-slot `FrameProfiler` with `top_slots` and `/bench`-compatible JSON.
+// - `scrub.blood`: `scrub_secrets` single-pass redactor for tokens and home paths.
+// - `crash.blood`: `CrashModEntry`, `CrashReport`, and RFC 8259 `encode_crash_json`
+//   with zero background telemetry.
+// - `trace.blood`: zero-allocation 512-slot Chrome-trace-compatible `TraceRing`.
+
+/// Fixed sample capacity of a `RingStats` circular buffer.
+pub const RING_CAP: u64 = 128u64
+
+/// Fixed mod-slot capacity tracked by `FrameProfiler`.
+pub const MAX_SLOTS: u64 = 256u64
+
+/// Fixed event capacity of a `TraceRing` circular buffer.
+pub const TRACE_CAP: u64 = 512u64
+
+/// Number of `(slot, us)` pairs written to `wire.HF_PER_MOD_US_TOP32`.
+pub const TOP32_COUNT: u32 = 32u32
+
+/// Sentinel value for `FrameProfiler.active_slot` and `CrashReport.blamed_slot` when idle.
+pub const NO_ACTIVE_SLOT: i32 = -1i32
+
+/// Hook bit reserved for live configuration reloads (`1 << 19`).
+pub const HOOK_CONFIG_RELOAD: u64 = 1u64 << 19u64
+
+/// Maps a single `wire.HOOK_*` bitmask value to its canonical human-readable name.
+/// Returns `"None"` for `0` and `"Unknown"` for unrecognized or multi-bit values.
+pub fn hook_name(hook_bit: u64) -> str {
+    if hook_bit == 0u64 { return "None" }
+    if hook_bit == wire.HOOK_INIT { return "Init" }
+    if hook_bit == wire.HOOK_SHUTDOWN { return "Shutdown" }
+    if hook_bit == wire.HOOK_CLIENT_TICK { return "ClientTick" }
+    if hook_bit == wire.HOOK_SERVER_TICK { return "ServerTick" }
+    if hook_bit == wire.HOOK_FRAME_BEGIN { return "FrameBegin" }
+    if hook_bit == wire.HOOK_WORLD_POST { return "WorldPost" }
+    if hook_bit == wire.HOOK_HUD_2D { return "Hud2d" }
+    if hook_bit == wire.HOOK_FRAME_END { return "FrameEnd" }
+    if hook_bit == wire.HOOK_INPUT { return "Input" }
+    if hook_bit == wire.HOOK_RESIZE { return "Resize" }
+    if hook_bit == wire.HOOK_CHUNK_GEN { return "ChunkGen" }
+    if hook_bit == wire.HOOK_PLAYER_JOIN { return "PlayerJoin" }
+    if hook_bit == wire.HOOK_PLAYER_LEAVE { return "PlayerLeave" }
+    if hook_bit == wire.HOOK_NET_C2S { return "NetC2s" }
+    if hook_bit == wire.HOOK_NET_S2C { return "NetS2c" }
+    if hook_bit == HOOK_CONFIG_RELOAD { return "ConfigReload" }
+    "Unknown"
+}
+
+// ---------------------------------------------------------------------------
+// Internal RFC 8259 JSON and UTF-8 formatting helpers
+// ---------------------------------------------------------------------------
+
+priv fn hex_digit_lower(v: u8) -> u8 {
+    let d: u8 = v & 0x0Fu8
+    if d < 10u8 {
+        48u8 + d
+    } else {
+        87u8 + d
+    }
+}
+
+priv fn push_dec_u64(mut out: std.bytes.Bytes, val: u64) {
+    if val == 0u64 {
+        out.push_byte('0')
+        return
+    }
+    let buf: [u8; 20] = [0u8; 20]
+    let n: u64 = 0u64
+    let v: u64 = val
+    while v > 0u64 {
+        buf[n] = (48u64 + (v % 10u64)).to_u8()
+        v = v / 10u64
+        n += 1u64
+    }
+    while n > 0u64 {
+        n -= 1u64
+        out.push_byte(buf[n])
+    }
+}
+
+priv fn push_dec_i64(mut out: std.bytes.Bytes, val: i64) {
+    if val < 0i64 {
+        out.push_byte('-')
+        let mag: u64 = if val == (-9223372036854775807i64 - 1i64) {
+            9223372036854775808u64
+        } else {
+            (0i64 - val).to_u64()
+        }
+        push_dec_u64(mut out, mag)
+    } else {
+        push_dec_u64(mut out, val.to_u64())
+    }
+}
+
+priv fn push_fixed_millis(mut out: std.bytes.Bytes, thousandths: u64) {
+    let whole: u64 = thousandths / 1000u64
+    let frac: u64 = thousandths % 1000u64
+    push_dec_u64(mut out, whole)
+    if frac == 0u64 {
+        return
+    }
+    out.push_byte('.')
+    let d0: u8 = (48u64 + (frac / 100u64)).to_u8()
+    let d1: u8 = (48u64 + ((frac / 10u64) % 10u64)).to_u8()
+    let d2: u8 = (48u64 + (frac % 10u64)).to_u8()
+    out.push_byte(d0)
+    if d2 != '0' || d1 != '0' {
+        out.push_byte(d1)
+    }
+    if d2 != '0' {
+        out.push_byte(d2)
+    }
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    let raw: [u8] = s
+    let n: u64 = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = raw[i]
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 8u8 {
+            out.push_str("\\b")
+        } else if b == 12u8 {
+            out.push_str("\\f")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(hex_digit_lower(b >> 4u8))
+            out.push_byte(hex_digit_lower(b))
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.push_byte('"')
+}
+
+priv fn finish_utf8(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "<invalid-utf8>",
+    }
+}

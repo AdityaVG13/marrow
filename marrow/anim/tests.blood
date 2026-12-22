@@ -1,0 +1,485 @@
+namespace anim
+
+priv fn approx(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.is_finite(a) && std.f32.is_finite(b) && std.f32.abs(a - b) <= eps
+}
+
+priv fn approx_v3(a: math.V3, b: math.V3, eps: f32) -> bool {
+    approx(a.x, b.x, eps) && approx(a.y, b.y, eps) && approx(a.z, b.z, eps)
+}
+
+priv fn approx_arr3(a: [f32; 3], b: [f32; 3], eps: f32) -> bool {
+    approx(a[0], b[0], eps) && approx(a[1], b[1], eps) && approx(a[2], b[2], eps)
+}
+
+priv fn approx_quat_same_rot(a: Quat, b: Quat, eps: f32) -> bool {
+    let d: f32 = std.f32.abs(quat_dot(quat_norm(a), quat_norm(b)))
+    std.f32.abs(1.0f32 - d) <= eps
+}
+
+priv fn read_f32_le(buf: [u8], off: u64) -> f32 {
+    let bits: u32 = buf[off].to_u32()
+        | (buf[off + 1u64].to_u32() << 8u32)
+        | (buf[off + 2u64].to_u32() << 16u32)
+        | (buf[off + 3u64].to_u32() << 24u32)
+    std.f32.from_bits(bits)
+}
+
+priv fn expect_parse_err(src: str) {
+    let failed: bool = try {
+        let parsed: Vec<AnimClip> = parse_bedrock_animations(src)?
+        let n: u64 = parsed.len()
+        n == std.u64.MAX
+    } catch {
+        AnimError.InvalidJson { .. } => true,
+        AnimError.MissingField { .. } => true,
+        AnimError.InvalidType { .. } => true,
+        AnimError.InvalidValue { .. } => true,
+        AnimError.LimitExceeded => true,
+    }
+    assert failed
+}
+
+test "struct sizes match BonePaletteUbo contract" {
+    assert std.mem.size_of<Quat>() == 16u64
+    assert std.mem.size_of<Mat3x4>() == BONE_MAT_BYTES
+    assert std.mem.size_of<Mat3x4>() == 48u64
+    assert MAX_BONES * std.mem.size_of<Mat3x4>() == BONE_PALETTE_BYTES
+    assert BONE_PALETTE_BYTES == 12288u64
+}
+
+test "quat identity norm axis-angle mul and rotation" {
+    let id: Quat = quat_identity()
+    assert approx(id.x, 0.0f32, 1.0e-6f32)
+    assert approx(id.y, 0.0f32, 1.0e-6f32)
+    assert approx(id.z, 0.0f32, 1.0e-6f32)
+    assert approx(id.w, 1.0f32, 1.0e-6f32)
+
+    // Normalization handles zero and non-finite safely.
+    let zero_n: Quat = quat_norm(Quat { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 0.0f32 })
+    assert approx(zero_n.w, 1.0f32, 1.0e-6f32)
+    let scaled: Quat = quat_norm(Quat { x: 0.0f32, y: 3.0f32, z: 0.0f32, w: 4.0f32 })
+    assert approx(std.f32.sqrt(quat_dot(scaled, scaled)), 1.0f32, 1.0e-6f32)
+    assert approx(scaled.y, 0.6f32, 1.0e-6f32)
+    assert approx(scaled.w, 0.8f32, 1.0e-6f32)
+
+    // Axis-angle cardinal 90-degree right-handed rotations.
+    let qx: Quat = quat_from_axis_angle(math.v3(1.0f32, 0.0f32, 0.0f32), math.HALF_PI)
+    let qy: Quat = quat_from_axis_angle(math.v3(0.0f32, 1.0f32, 0.0f32), math.HALF_PI)
+    let qz: Quat = quat_from_axis_angle(math.v3(0.0f32, 0.0f32, 1.0f32), math.HALF_PI)
+    assert approx_v3(quat_rotate_vec(qx, math.v3(0.0f32, 1.0f32, 0.0f32)), math.v3(0.0f32, 0.0f32, 1.0f32), 1.0e-5f32)
+    assert approx_v3(quat_rotate_vec(qy, math.v3(0.0f32, 0.0f32, 1.0f32)), math.v3(1.0f32, 0.0f32, 0.0f32), 1.0e-5f32)
+    assert approx_v3(quat_rotate_vec(qz, math.v3(1.0f32, 0.0f32, 0.0f32)), math.v3(0.0f32, 1.0f32, 0.0f32), 1.0e-5f32)
+
+    // Zero axis returns identity.
+    let bad_axis: Quat = quat_from_axis_angle(math.v3(0.0f32, 0.0f32, 0.0f32), math.HALF_PI)
+    assert approx(bad_axis.w, 1.0f32, 1.0e-6f32)
+
+    // Composition order: quat_mul(a, b) applies b then a.
+    let qxy: Quat = quat_mul(qx, qy)
+    let p: math.V3 = math.v3(1.0f32, 2.0f32, 3.0f32)
+    let seq: math.V3 = quat_rotate_vec(qx, quat_rotate_vec(qy, p))
+    assert approx_v3(quat_rotate_vec(qxy, p), seq, 1.0e-5f32)
+}
+
+test "quat euler ZYX matches Rz * Ry * Rx and math M4" {
+    let rx: f32 = 0.35f32
+    let ry: f32 = -0.7f32
+    let rz: f32 = 1.1f32
+    let qe: Quat = quat_from_euler_zyx(rx, ry, rz)
+    assert approx(std.f32.sqrt(quat_dot(qe, qe)), 1.0f32, 1.0e-6f32)
+
+    let qx: Quat = quat_from_axis_angle(math.v3(1.0f32, 0.0f32, 0.0f32), rx)
+    let qy: Quat = quat_from_axis_angle(math.v3(0.0f32, 1.0f32, 0.0f32), ry)
+    let qz: Quat = quat_from_axis_angle(math.v3(0.0f32, 0.0f32, 1.0f32), rz)
+    let qref: Quat = quat_mul(quat_mul(qz, qy), qx)
+    assert approx_quat_same_rot(qe, qref, 1.0e-6f32)
+
+    let m: math.M4 = math.m4_mul(math.m4_mul(math.m4_rotate_z(rz), math.m4_rotate_y(ry)), math.m4_rotate_x(rx))
+    let p: math.V3 = math.v3(0.7f32, -1.3f32, 2.2f32)
+    let mp: math.V4 = math.m4_mul_v4(m, math.v4(p.x, p.y, p.z, 1.0f32))
+    let qp: math.V3 = quat_rotate_vec(qe, p)
+    assert approx_v3(qp, math.v3(mp.x, mp.y, mp.z), 1.0e-5f32)
+}
+
+test "quat slerp endpoints shortest-arc antipodal and nlerp fallback" {
+    let a: Quat = quat_identity()
+    let b: Quat = quat_from_axis_angle(math.v3(0.0f32, 1.0f32, 0.0f32), math.HALF_PI)
+    assert approx_quat_same_rot(quat_slerp(a, b, 0.0f32), a, 1.0e-6f32)
+    assert approx_quat_same_rot(quat_slerp(a, b, 1.0f32), b, 1.0e-6f32)
+
+    let mid: Quat = quat_slerp(a, b, 0.5f32)
+    let mid_ref: Quat = quat_from_axis_angle(math.v3(0.0f32, 1.0f32, 0.0f32), math.HALF_PI * 0.5f32)
+    assert approx(std.f32.sqrt(quat_dot(mid, mid)), 1.0f32, 1.0e-6f32)
+    assert approx_quat_same_rot(mid, mid_ref, 1.0e-6f32)
+
+    // Negated b represents the same rotation; shortest-arc must NOT spin the long way.
+    let neg_b: Quat = Quat { x: -b.x, y: -b.y, z: -b.z, w: -b.w }
+    let mid_anti: Quat = quat_slerp(a, neg_b, 0.5f32)
+    assert approx_quat_same_rot(mid_anti, mid_ref, 1.0e-6f32)
+
+    // Nearly identical quaternions exercise the dot > 0.9995 nlerp path.
+    let tiny: Quat = quat_from_axis_angle(math.v3(1.0f32, 0.0f32, 0.0f32), 0.005f32)
+    let near_mid: Quat = quat_slerp(a, tiny, 0.5f32)
+    let near_ref: Quat = quat_from_axis_angle(math.v3(1.0f32, 0.0f32, 0.0f32), 0.0025f32)
+    assert approx(std.f32.sqrt(quat_dot(near_mid, near_mid)), 1.0f32, 1.0e-6f32)
+    assert approx_quat_same_rot(near_mid, near_ref, 1.0e-6f32)
+
+    // Unit-length invariant across dense sweep.
+    for i in 0..21u64 {
+        let u: f32 = i.to_f32() / 20.0f32
+        let s: Quat = quat_slerp(a, neg_b, u)
+        assert approx(std.f32.sqrt(quat_dot(s, s)), 1.0f32, 1.0e-6f32)
+    }
+}
+
+test "mat3x4 identity TRS mul and 48-byte LE layout" {
+    let id: Mat3x4 = mat3x4_identity()
+    let p: math.V3 = math.v3(2.0f32, -3.0f32, 5.0f32)
+    assert approx_v3(mat3x4_transform_point(id, p), p, 1.0e-6f32)
+
+    // Scale (2, 1, 1) -> Rotate +90 deg around Z -> Translate (10, 20, 30).
+    let qz: Quat = quat_from_axis_angle(math.v3(0.0f32, 0.0f32, 1.0f32), math.HALF_PI)
+    let trs: Mat3x4 = mat3x4_from_trs(10.0f32, 20.0f32, 30.0f32, qz, 2.0f32, 1.0f32, 1.0f32)
+    let tp: math.V3 = mat3x4_transform_point(trs, math.v3(1.0f32, 0.0f32, 0.0f32))
+    assert approx_v3(tp, math.v3(10.0f32, 22.0f32, 30.0f32), 1.0e-5f32)
+
+    // Composition: (a * b) * p == a * (b * p).
+    let qx: Quat = quat_from_axis_angle(math.v3(1.0f32, 0.0f32, 0.0f32), math.HALF_PI)
+    let ma: Mat3x4 = mat3x4_from_trs(1.0f32, -2.0f32, 3.0f32, qx, 1.0f32, 2.0f32, 1.0f32)
+    let mb: Mat3x4 = mat3x4_mul(ma, trs)
+    let q_pt: math.V3 = math.v3(0.5f32, -1.5f32, 2.0f32)
+    assert approx_v3(mat3x4_transform_point(mb, q_pt), mat3x4_transform_point(ma, mat3x4_transform_point(trs, q_pt)), 1.0e-4f32)
+
+    // Check 48-byte LE layout at non-zero offset (row-major r0, r1, r2).
+    let m: Mat3x4 = Mat3x4 {
+        r0: [1.0f32, 2.0f32, 3.0f32, 4.0f32]
+        r1: [5.0f32, 6.0f32, 7.0f32, 8.0f32]
+        r2: [9.0f32, -10.5f32, 11.25f32, 12.0f32]
+    }
+    let buf: [u8; 64] = [0xAAu8; 64]
+    mat3x4_write_le(m, mut buf, 8u64)
+    assert buf[7] == 0xAAu8
+    assert buf[56] == 0xAAu8
+    // 1.0f32 == 0x3F800000 -> LE bytes [0x00, 0x00, 0x80, 0x3F].
+    assert buf[8] == 0x00u8
+    assert buf[9] == 0x00u8
+    assert buf[10] == 0x80u8
+    assert buf[11] == 0x3Fu8
+    assert approx(read_f32_le(buf, 8u64 + 12u64), 4.0f32, 0.0f32)
+    assert approx(read_f32_le(buf, 8u64 + 16u64), 5.0f32, 0.0f32)
+    assert approx(read_f32_le(buf, 8u64 + 36u64), -10.5f32, 0.0f32)
+    assert approx(read_f32_le(buf, 8u64 + 40u64), 11.25f32, 0.0f32)
+    assert approx(read_f32_le(buf, 8u64 + 44u64), 12.0f32, 0.0f32)
+}
+
+priv fn make_arm_skeleton() -> Skeleton {
+    let bones: Vec<BoneDef> = Vec.with_capacity<BoneDef>(3u64)
+    bones.push(BoneDef {
+        name_hash: hash_name("shoulder")
+        parent: -1i16
+        pivot_x: 0.0f32
+        pivot_y: 0.0f32
+        pivot_z: 0.0f32
+        bind_rot: quat_identity()
+        bind_scale: (1.0f32, 1.0f32, 1.0f32)
+    })
+    bones.push(BoneDef {
+        name_hash: hash_name("elbow")
+        parent: 0i16
+        pivot_x: 1.0f32
+        pivot_y: 0.0f32
+        pivot_z: 0.0f32
+        bind_rot: quat_identity()
+        bind_scale: (1.0f32, 1.0f32, 1.0f32)
+    })
+    bones.push(BoneDef {
+        name_hash: hash_name("hand")
+        parent: 1i16
+        pivot_x: 2.0f32
+        pivot_y: 0.0f32
+        pivot_z: 0.0f32
+        bind_rot: quat_identity()
+        bind_scale: (1.0f32, 1.0f32, 1.0f32)
+    })
+    Skeleton { bones: bones }
+}
+
+test "3-bone hierarchical arm chain rotated 90 degrees around pivots" {
+    let skel: Skeleton = make_arm_skeleton()
+    assert skeleton_is_valid(skel)
+    assert skeleton_find_bone(skel, hash_name("elbow")) == .Some(1u32)
+    assert skeleton_find_bone(skel, hash_name("missing")) == .None
+
+    let pose: Pose = pose_bind(skel)
+    let mats: [Mat3x4; 3] = [mat3x4_identity(); 3]
+
+    // Bind pose leaves every model-space vertex unchanged.
+    assert solve_world_palette(skel, pose, mut mats) == 3u32
+    assert approx_v3(mat3x4_transform_point(mats[2], math.v3(3.0f32, 0.0f32, 0.0f32)), math.v3(3.0f32, 0.0f32, 0.0f32), 1.0e-5f32)
+
+    // Rotate shoulder, elbow, and hand each +90 deg around +Z:
+    // shoulder pivot (0,0) -> (0,0)
+    // elbow pivot    (1,0) -> (0,1)
+    // hand pivot     (2,0) -> (-1,1)
+    // fingertip      (3,0) -> (-1,0)
+    let q90: Quat = quat_from_axis_angle(math.v3(0.0f32, 0.0f32, 1.0f32), math.HALF_PI)
+    pose.rot[0] = q90
+    pose.rot[1] = q90
+    pose.rot[2] = q90
+    assert solve_world_palette(skel, pose, mut mats) == 3u32
+    assert approx_v3(mat3x4_transform_point(mats[0], math.v3(0.0f32, 0.0f32, 0.0f32)), math.v3(0.0f32, 0.0f32, 0.0f32), 1.0e-5f32)
+    assert approx_v3(mat3x4_transform_point(mats[1], math.v3(1.0f32, 0.0f32, 0.0f32)), math.v3(0.0f32, 1.0f32, 0.0f32), 1.0e-5f32)
+    assert approx_v3(mat3x4_transform_point(mats[2], math.v3(2.0f32, 0.0f32, 0.0f32)), math.v3(-1.0f32, 1.0f32, 0.0f32), 1.0e-5f32)
+    assert approx_v3(mat3x4_transform_point(mats[2], math.v3(3.0f32, 0.0f32, 0.0f32)), math.v3(-1.0f32, 0.0f32, 0.0f32), 1.0e-5f32)
+}
+
+test "skeleton_is_valid rejects bad parent ordering" {
+    let bad: Vec<BoneDef> = Vec.new<BoneDef>()
+    bad.push(BoneDef {
+        name_hash: 1u64
+        parent: 0i16
+        pivot_x: 0.0f32
+        pivot_y: 0.0f32
+        pivot_z: 0.0f32
+        bind_rot: quat_identity()
+        bind_scale: (1.0f32, 1.0f32, 1.0f32)
+    })
+    assert !skeleton_is_valid(Skeleton { bones: bad })
+
+    // Over-MAX_BONES skeleton is rejected by skeleton_is_valid and clamped by solve_world_palette.
+    let many: Vec<BoneDef> = Vec.with_capacity<BoneDef>(MAX_BONES + 2u64)
+    for i in 0..(MAX_BONES + 2u64) {
+        many.push(BoneDef {
+            name_hash: i + 1u64
+            parent: -1i16
+            pivot_x: 0.0f32
+            pivot_y: 0.0f32
+            pivot_z: 0.0f32
+            bind_rot: quat_identity()
+            bind_scale: (1.0f32, 1.0f32, 1.0f32)
+        })
+    }
+    let big_skel: Skeleton = Skeleton { bones: many }
+    assert !skeleton_is_valid(big_skel)
+    let big_pose: Pose = pose_bind(big_skel)
+    let big_mats: [Mat3x4; 260] = [mat3x4_identity(); 260]
+    assert solve_world_palette(big_skel, big_pose, mut big_mats) == MAX_BONES.to_u32()
+}
+
+test "sample_clip step linear catmull-rom and loop modes" {
+    let skel: Skeleton = make_arm_skeleton()
+    let kfs: Vec<Keyframe> = Vec.new<Keyframe>()
+    // Track 0 (shoulder pos): Step 0 -> 10
+    kfs.push(Keyframe { time_s: 0.0f32, x: 0.0f32, y: 0.0f32, z: 0.0f32, interp: InterpMode.Step })
+    kfs.push(Keyframe { time_s: 1.0f32, x: 10.0f32, y: 0.0f32, z: 0.0f32, interp: InterpMode.Step })
+    // Track 1 (elbow pos): Linear 0 -> 4
+    kfs.push(Keyframe { time_s: 0.0f32, x: 0.0f32, y: 0.0f32, z: 0.0f32, interp: InterpMode.Linear })
+    kfs.push(Keyframe { time_s: 1.0f32, x: 4.0f32, y: 2.0f32, z: -2.0f32, interp: InterpMode.Linear })
+    // Track 2 (hand pos): CatmullRom [0, 0, 1, 0] at t=[0, 1, 2, 3]; at t=1.5 value is 0.5625
+    kfs.push(Keyframe { time_s: 0.0f32, x: 0.0f32, y: 0.0f32, z: 0.0f32, interp: InterpMode.CatmullRom })
+    kfs.push(Keyframe { time_s: 1.0f32, x: 0.0f32, y: 0.0f32, z: 0.0f32, interp: InterpMode.CatmullRom })
+    kfs.push(Keyframe { time_s: 2.0f32, x: 1.0f32, y: 0.0f32, z: 0.0f32, interp: InterpMode.CatmullRom })
+    kfs.push(Keyframe { time_s: 3.0f32, x: 0.0f32, y: 0.0f32, z: 0.0f32, interp: InterpMode.CatmullRom })
+
+    let tracks: Vec<Track> = Vec.new<Track>()
+    tracks.push(Track { bone_hash: hash_name("shoulder"), kind: ChannelKind.Position, kf_off: 0u32, kf_len: 2u32 })
+    tracks.push(Track { bone_hash: hash_name("elbow"), kind: ChannelKind.Position, kf_off: 2u32, kf_len: 2u32 })
+    tracks.push(Track { bone_hash: hash_name("hand"), kind: ChannelKind.Position, kf_off: 4u32, kf_len: 4u32 })
+
+    let clip: AnimClip = AnimClip {
+        name_hash: hash_name("test")
+        length_s: 3.0f32
+        loop_mode: LoopMode.Hold
+        tracks: tracks
+        keyframes: kfs
+    }
+    let out: Pose = pose_bind(skel)
+
+    sample_clip(skel, clip, 0.5f32, mut out)
+    assert approx(out.pos[0][0], 0.0f32, 1.0e-5f32)
+    assert approx_arr3(out.pos[1], [2.0f32, 1.0f32, -1.0f32], 1.0e-5f32)
+
+    sample_clip(skel, clip, 1.5f32, mut out)
+    assert approx(out.pos[0][0], 10.0f32, 1.0e-5f32)
+    assert approx(out.pos[2][0], 0.5625f32, 1.0e-5f32)
+
+    // Hold past length keeps final values.
+    sample_clip(skel, clip, 5.0f32, mut out)
+    assert approx(out.pos[0][0], 10.0f32, 1.0e-5f32)
+    assert approx(out.pos[1][0], 4.0f32, 1.0e-5f32)
+
+    // Loop wraps modulo length_s (3.5 -> 0.5, -2.5 -> 0.5).
+    clip.loop_mode = LoopMode.Loop
+    sample_clip(skel, clip, 3.5f32, mut out)
+    assert approx(out.pos[0][0], 0.0f32, 1.0e-5f32)
+    assert approx(out.pos[1][0], 2.0f32, 1.0e-5f32)
+    sample_clip(skel, clip, -2.5f32, mut out)
+    assert approx(out.pos[1][0], 2.0f32, 1.0e-5f32)
+
+    // Once returns bind pose strictly past length_s, and evaluates exact end at length_s.
+    clip.loop_mode = LoopMode.Once
+    sample_clip(skel, clip, 3.0f32, mut out)
+    assert approx(out.pos[0][0], 10.0f32, 1.0e-5f32)
+    sample_clip(skel, clip, 3.1f32, mut out)
+    assert approx(out.pos[0][0], 0.0f32, 1.0e-5f32)
+    assert approx(out.pos[1][0], 0.0f32, 1.0e-5f32)
+}
+
+test "blend_poses and AnimPlayer crossfade" {
+    let skel: Skeleton = make_arm_skeleton()
+    let a: Pose = pose_bind(skel)
+    let b: Pose = pose_bind(skel)
+    let out: Pose = pose_bind(skel)
+    a.pos[0] = [0.0f32, 0.0f32, 0.0f32]
+    b.pos[0] = [10.0f32, -4.0f32, 2.0f32]
+    a.scale[0] = [1.0f32, 1.0f32, 1.0f32]
+    b.scale[0] = [3.0f32, 5.0f32, 1.0f32]
+    let qb: Quat = quat_from_axis_angle(math.v3(0.0f32, 1.0f32, 0.0f32), math.HALF_PI)
+    b.rot[0] = Quat { x: -qb.x, y: -qb.y, z: -qb.z, w: -qb.w }
+
+    blend_poses(a, b, 0.25f32, mut out)
+    assert approx_arr3(out.pos[0], [2.5f32, -1.0f32, 0.5f32], 1.0e-5f32)
+    assert approx_arr3(out.scale[0], [1.5f32, 2.0f32, 1.0f32], 1.0e-5f32)
+    let qref: Quat = quat_from_axis_angle(math.v3(0.0f32, 1.0f32, 0.0f32), math.HALF_PI * 0.25f32)
+    assert approx_quat_same_rot(out.rot[0], qref, 1.0e-6f32)
+
+    let pl: AnimPlayer = AnimPlayer.new()
+    assert pl.cur_clip == -1i32
+    assert approx(pl.blend_alpha(), 1.0f32, 1.0e-6f32)
+    pl.play(0i32, 0.5f32)
+    assert pl.cur_clip == 0i32
+    assert pl.prev_clip == -1i32
+    pl.advance(0.4f32)
+    assert approx(pl.cur_time, 0.4f32, 1.0e-5f32)
+    pl.play(1i32, 0.5f32)
+    assert pl.cur_clip == 1i32
+    assert pl.prev_clip == 0i32
+    assert approx(pl.prev_time, 0.4f32, 1.0e-5f32)
+    assert approx(pl.blend_alpha(), 0.0f32, 1.0e-6f32)
+    pl.advance(0.25f32)
+    assert approx(pl.blend_alpha(), 0.5f32, 1.0e-5f32)
+    pl.advance(0.3f32)
+    assert pl.prev_clip == -1i32
+    assert approx(pl.blend_alpha(), 1.0f32, 1.0e-6f32)
+}
+
+test "parse_bedrock_animations valid multi-bone json and rejections" {
+    let doc: str = "{\n  \"format_version\": \"1.8.0\",\n  \"animations\": {\n    \"animation.robit.walk\": {\n      \"loop\": true,\n      \"animation_length\": 1.0,\n      \"bones\": {\n        \"shoulder\": {\n          \"rotation\": {\n            \"0.5\": [0, 90, 0],\n            \"0.0\": [0, 0, 0]\n          },\n          \"position\": [1, 2, 3]\n        },\n        \"elbow\": {\n          \"scale\": 2.0,\n          \"rotation\": {\n            \"0.0\": [0, 0, 0],\n            \"0.5\": { \"post\": [0, 0, 90], \"lerp_mode\": \"catmullrom\" },\n            \"1.0\": { \"post\": [0, 0, 180], \"lerp_mode\": \"step\" }\n          }\n        }\n      }\n    },\n    \"animation.robit.salute\": {\n      \"loop\": \"hold_on_last_frame\",\n      \"bones\": {\n        \"hand\": {\n          \"position\": {\n            \"0.0\": [0, 0, 0],\n            \"0.25\": [0, 1.5, 0]\n          }\n        }\n      }\n    }\n  }\n}"
+    let clips: Vec<AnimClip> = try {
+        parse_bedrock_animations(doc)?
+    } catch {
+        AnimError.InvalidJson { .. } => { assert false; Vec.new<AnimClip>() },
+        AnimError.MissingField { .. } => { assert false; Vec.new<AnimClip>() },
+        AnimError.InvalidType { .. } => { assert false; Vec.new<AnimClip>() },
+        AnimError.InvalidValue { .. } => { assert false; Vec.new<AnimClip>() },
+        AnimError.LimitExceeded => { assert false; Vec.new<AnimClip>() },
+    }
+    assert clips.len() == 2u64
+    let walk: AnimClip = clips[0]
+    let salute: AnimClip = clips[1]
+    assert walk.name_hash == hash_name("animation.robit.walk")
+    assert walk.loop_mode == LoopMode.Loop
+    assert approx(walk.length_s, 1.0f32, 1.0e-6f32)
+    assert salute.name_hash == hash_name("animation.robit.salute")
+    assert salute.loop_mode == LoopMode.Hold
+    assert approx(salute.length_s, 0.25f32, 1.0e-6f32)
+
+    let skel: Skeleton = make_arm_skeleton()
+    let pose: Pose = pose_bind(skel)
+    sample_clip(skel, walk, 0.5f32, mut pose)
+    assert approx_arr3(pose.pos[0], [1.0f32, 2.0f32, 3.0f32], 1.0e-5f32)
+    assert approx_arr3(pose.scale[1], [2.0f32, 2.0f32, 2.0f32], 1.0e-5f32)
+    let rot_y90: Quat = quat_from_euler_zyx(0.0f32, math.HALF_PI, 0.0f32)
+    assert approx_quat_same_rot(pose.rot[0], rot_y90, 1.0e-5f32)
+    // Verify extended keyframe lerp_mode values and out-of-order sorting were preserved.
+    let saw_catmull: bool = false
+    let saw_step: bool = false
+    for ki in 0..walk.keyframes.len() {
+        if walk.keyframes[ki].interp == InterpMode.CatmullRom { saw_catmull = true }
+        if walk.keyframes[ki].interp == InterpMode.Step { saw_step = true }
+    }
+    assert saw_catmull
+    assert saw_step
+
+    // Hold clip keeps final offset well past 0.25s.
+    sample_clip(skel, salute, 2.0f32, mut pose)
+    assert approx_arr3(pose.pos[2], [0.0f32, 1.5f32, 0.0f32], 1.0e-5f32)
+
+    // Crossfade via sample_player between walk and salute.
+    let scratch: Pose = pose_bind(skel)
+    let pl: AnimPlayer = AnimPlayer.new()
+    pl.play(0i32, 0.0f32)
+    pl.advance(0.5f32)
+    pl.play(1i32, 1.0f32)
+    pl.advance(0.5f32)
+    sample_player(skel, clips.view_of(), pl, mut scratch, mut pose)
+    assert approx(pose.pos[0][0], 0.5f32, 1.0e-5f32)
+    assert approx(pose.pos[2][1], 0.75f32, 1.0e-5f32)
+
+    // Malformed & invalid inputs must be rejected cleanly.
+    expect_parse_err("")
+    expect_parse_err("{not json}")
+    expect_parse_err("[]")
+    expect_parse_err("{\"format_version\": \"1.8.0\"}")
+    expect_parse_err("{\"animations\": {}} trailing")
+    expect_parse_err("{\"format_version\": 18, \"animations\": {}}")
+    expect_parse_err("{\"animations\": {\"a\": {\"loop\": \"bogus\"}}}")
+    expect_parse_err("{\"animations\": {\"a\": {\"animation_length\": -1.0}}}")
+    expect_parse_err("{\"animations\": {\"a\": {\"bones\": {\"b\": {\"position\": [1, 2]}}}}}")
+    expect_parse_err("{\"animations\": {\"a\": {\"bones\": {\"b\": {\"position\": [1, 2, 3, 4]}}}}}")
+    expect_parse_err("{\"animations\": {\"a\": {\"bones\": {\"b\": {\"position\": {\"abc\": [1, 2, 3]}}}}}}")
+    expect_parse_err("{\"animations\": {\"a\": {\"bones\": {\"b\": {\"position\": {\"-0.5\": [1, 2, 3]}}}}}}")
+    expect_parse_err("{\"animations\": {\"a\": {\"bones\": {\"b\": {\"rotation\": {\"0.0\": {\"lerp_mode\": \"linear\"}}}}}}}")
+    expect_parse_err("{\"animations\": {\"a\": {\"bones\": {\"b\": {\"rotation\": {\"0.0\": {\"post\": [0, 0, 0], \"lerp_mode\": \"spline\"}}}}}}}")
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_anim_kernel(
+    skel: Skeleton,
+    clip: AnimClip,
+    pose_a: Pose,
+    pose_b: Pose,
+    mut out_pose: Pose,
+    mut mats: [Mat3x4],
+    mut ubo: [u8],
+) -> f32 {
+    sample_clip(skel, clip, 0.25f32, mut out_pose)
+    blend_poses(pose_a, pose_b, 0.5f32, mut out_pose)
+    let written: u32 = solve_world_palette(skel, out_pose, mut mats)
+    mat3x4_write_le(mats[0], mut ubo, 0u64)
+    mat3x4_write_le(mats[1], mut ubo, BONE_MAT_BYTES)
+    mat3x4_write_le(mats[2], mut ubo, BONE_MAT_BYTES * 2u64)
+    let pt: math.V3 = mat3x4_transform_point(mats[2], math.v3(3.0f32, 0.0f32, 0.0f32))
+    let q: Quat = quat_slerp(
+        quat_from_euler_zyx(0.1f32, 0.2f32, 0.3f32),
+        quat_from_axis_angle(math.v3(0.0f32, 1.0f32, 0.0f32), 0.7f32),
+        0.5f32,
+    )
+    let rv: math.V3 = quat_rotate_vec(q, pt)
+    written.to_f32() + rv.x + rv.y + rv.z + ubo[0].to_f32()
+}
+
+test "zero heap allocations across sample blend solve and write" {
+    let skel: Skeleton = make_arm_skeleton()
+    let kfs: Vec<Keyframe> = Vec.new<Keyframe>()
+    kfs.push(Keyframe { time_s: 0.0f32, x: 0.0f32, y: 0.0f32, z: 0.0f32, interp: InterpMode.Linear })
+    kfs.push(Keyframe { time_s: 1.0f32, x: 0.0f32, y: math.HALF_PI, z: 0.0f32, interp: InterpMode.Linear })
+    let tracks: Vec<Track> = Vec.new<Track>()
+    tracks.push(Track { bone_hash: hash_name("shoulder"), kind: ChannelKind.Rotation, kf_off: 0u32, kf_len: 2u32 })
+    let clip: AnimClip = AnimClip {
+        name_hash: hash_name("hot")
+        length_s: 1.0f32
+        loop_mode: LoopMode.Loop
+        tracks: tracks
+        keyframes: kfs
+    }
+    let pose_a: Pose = pose_bind(skel)
+    let pose_b: Pose = pose_bind(skel)
+    pose_b.rot[1] = quat_from_axis_angle(math.v3(0.0f32, 0.0f32, 1.0f32), math.HALF_PI)
+    let out_pose: Pose = pose_bind(skel)
+    let mats: [Mat3x4; 3] = [mat3x4_identity(); 3]
+    let ubo: [u8; 144] = [0u8; 144]
+    let checksum: f32 = zero_alloc_anim_kernel(skel, clip, pose_a, pose_b, mut out_pose, mut mats, mut ubo)
+    assert std.f32.is_finite(checksum)
+}

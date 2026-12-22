@@ -1,0 +1,604 @@
+namespace expr
+
+priv fn approx(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+priv fn must_compile(src: str) -> Program {
+    let res: Result<Program, ExprError> = try compile(src)
+    let .Ok(p) = res else {
+        assert false
+        return Program.constant(0.0f64)
+    }
+    p
+}
+
+priv fn must_eval(src: str, vars: [VarBinding]) -> f64 {
+    let p: Program = must_compile(src)
+    let res: Result<f64, ExprError> = try eval(p, vars, DEFAULT_MAX_STEPS)
+    let .Ok(v) = res else {
+        assert false
+        return 0.0f64
+    }
+    v
+}
+
+priv fn compile_err(src: str) -> Option<ExprError> {
+    let res: Result<Program, ExprError> = try compile(src)
+    match res {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e),
+    }
+}
+
+priv fn eval_err(prog: Program, vars: [VarBinding], max_steps: u32) -> Option<ExprError> {
+    let res: Result<f64, ExprError> = try eval(prog, vars, max_steps)
+    match res {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e),
+    }
+}
+
+priv fn eval_strict_err(prog: Program, vars: [VarBinding], max_steps: u32) -> Option<ExprError> {
+    let res: Result<f64, ExprError> = try eval_strict(prog, vars, max_steps)
+    match res {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e),
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_eval_probe(prog: Program, vars: [VarBinding], roll_prog: Program) -> f64 {
+    let acc: f64 = 0.0f64
+    let i: u32 = 0u32
+    while i < 16u32 {
+        let r: Result<f64, ExprError> = try eval(prog, vars, DEFAULT_MAX_STEPS)
+        if r is .Ok(v) {
+            acc += v
+        }
+        let rr: Result<f64, ExprError> = try eval(roll_prog, vars, DEFAULT_MAX_STEPS)
+        if rr is .Ok(rv) {
+            acc += rv
+        }
+        i += 1u32
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_hash_probe(name: str) -> u64 {
+    var_hash(name)
+}
+
+test "precedence, associativity, and unary chains" {
+    let none: [VarBinding] = []
+    assert must_eval("1 + 2 * 3", none) == 7.0f64
+    assert must_eval("(1 + 2) * 3", none) == 9.0f64
+    assert must_eval("10 - 3 - 2", none) == 5.0f64
+    assert must_eval("24 / 6 / 2", none) == 2.0f64
+    assert must_eval("17 % 5", none) == 2.0f64
+    assert must_eval("-17 % 5", none) == -2.0f64
+    assert approx(must_eval("1e-3 + .5 + 5.", none), 5.501f64, 1.0e-12f64)
+    assert must_eval("--5", none) == 5.0f64
+    assert must_eval("---5", none) == -5.0f64
+    assert must_eval("+-+7", none) == -7.0f64
+    assert must_eval("!0", none) == 1.0f64
+    assert must_eval("!42", none) == 0.0f64
+    assert must_eval("!!42", none) == 1.0f64
+    assert must_eval("!false && true", none) == 1.0f64
+    assert must_eval("!-0", none) == 1.0f64
+    assert must_eval("-2 * 3", none) == -6.0f64
+    assert must_eval("2 * -3", none) == -6.0f64
+    assert must_eval("1 + 2 == 3 && 4 < 5 && 5 <= 5 && 6 > 5 && 6 >= 6 && 1 != 2", none) == 1.0f64
+    assert must_eval("1 || 0 && 0", none) == 1.0f64
+    assert must_eval("(1 || 0) && 0", none) == 0.0f64
+    assert must_eval("1 < 2 < 3", none) == 1.0f64
+    assert must_eval("0 == 0 == 1", none) == 1.0f64
+    assert must_eval("true == 1 && false == 0", none) == 1.0f64
+    assert must_eval("TRUE && !False", none) == 1.0f64
+}
+
+test "nested ternary and right associativity" {
+    let p: Program = must_compile("a ? 10 : b ? 20 : 30")
+    let h_a: u64 = var_hash("a")
+    let h_b: u64 = var_hash("b")
+    assert eval(p, [VarBinding { hash: h_a, val: 1.0f64 }, VarBinding { hash: h_b, val: 0.0f64 }], 64u32)? == 10.0f64
+    assert eval(p, [VarBinding { hash: h_a, val: 0.0f64 }, VarBinding { hash: h_b, val: 1.0f64 }], 64u32)? == 20.0f64
+    assert eval(p, [VarBinding { hash: h_a, val: 0.0f64 }, VarBinding { hash: h_b, val: 0.0f64 }], 64u32)? == 30.0f64
+
+    let p2: Program = must_compile("a ? b ? 1 : 2 : 3")
+    assert eval(p2, [VarBinding { hash: h_a, val: 1.0f64 }, VarBinding { hash: h_b, val: 1.0f64 }], 64u32)? == 1.0f64
+    assert eval(p2, [VarBinding { hash: h_a, val: 1.0f64 }, VarBinding { hash: h_b, val: 0.0f64 }], 64u32)? == 2.0f64
+    assert eval(p2, [VarBinding { hash: h_a, val: 0.0f64 }, VarBinding { hash: h_b, val: 1.0f64 }], 64u32)? == 3.0f64
+}
+
+test "short-circuit skips right-hand side and untaken ternary branch" {
+    let h_x: u64 = var_hash("x")
+    let p_and: Program = must_compile("x && (1 / 0)")
+    assert !p_and.is_const
+    let r_and: Result<f64, ExprError> = try eval_strict(p_and, [VarBinding { hash: h_x, val: 0.0f64 }], 64u32)
+    assert r_and == .Ok(0.0f64)
+    assert eval_strict_err(p_and, [VarBinding { hash: h_x, val: 1.0f64 }], 64u32) == .Some(ExprError.DivByZero)
+
+    let p_or: Program = must_compile("x || (1 / 0)")
+    let r_or: Result<f64, ExprError> = try eval_strict(p_or, [VarBinding { hash: h_x, val: 5.0f64 }], 64u32)
+    assert r_or == .Ok(1.0f64)
+    assert eval_strict_err(p_or, [VarBinding { hash: h_x, val: 0.0f64 }], 64u32) == .Some(ExprError.DivByZero)
+
+    // Verify untaken right side also skips step consumption (cannot trigger StepLimit).
+    let p_steps: Program = must_compile("x && (1 + 2 + 3 + 4 + 5 + 6 + 7 + 8)")
+    let r_fast: Result<f64, ExprError> = try eval(p_steps, [VarBinding { hash: h_x, val: 0.0f64 }], 4u32)
+    assert r_fast == .Ok(0.0f64)
+    assert eval_err(p_steps, [VarBinding { hash: h_x, val: 1.0f64 }], 4u32) == .Some(ExprError.StepLimit)
+
+    // Ternary untaken branch skipped under eval_strict.
+    let p_tern: Program = must_compile("x ? 99 : (1 / 0)")
+    assert (try eval_strict(p_tern, [VarBinding { hash: h_x, val: 1.0f64 }], 64u32)) == .Ok(99.0f64)
+    assert eval_strict_err(p_tern, [VarBinding { hash: h_x, val: 0.0f64 }], 64u32) == .Some(ExprError.DivByZero)
+}
+
+test "real Bedrock Molang expressions and math built-ins" {
+    let none: [VarBinding] = []
+
+    // Animation curve (degrees!)
+    let p_anim: Program = must_compile("math.sin(query.anim_time * 360) * 15")
+    assert !p_anim.is_const
+    let v_anim: [VarBinding; 1] = [VarBinding.new("Query.Anim_Time", 0.25f64)]
+    assert approx(eval(p_anim, v_anim, DEFAULT_MAX_STEPS)?, 15.0f64, 1.0e-12f64)
+
+    // Clamp & missing variable defaults to 0.0
+    let p_clamp: Program = must_compile("math.clamp(v.rpm / 1000, 0, 1)")
+    assert approx(eval(p_clamp, [VarBinding.new("v.rpm", 2500.0f64)], 64u32)?, 1.0f64, 1.0e-12f64)
+    assert approx(eval(p_clamp, [VarBinding.new("v.rpm", -50.0f64)], 64u32)?, 0.0f64, 1.0e-12f64)
+    assert approx(eval(p_clamp, [VarBinding.new("v.rpm", 400.0f64)], 64u32)?, 0.4f64, 1.0e-12f64)
+    assert eval(p_clamp, none, 64u32)? == 0.0f64
+
+    // Grounded ternary
+    let p_gnd: Program = must_compile("q.is_on_ground ? 0 : -45")
+    assert eval(p_gnd, [VarBinding.new("q.is_on_ground", 1.0f64)], 64u32)? == 0.0f64
+    assert eval(p_gnd, [VarBinding.new("q.is_on_ground", 0.0f64)], 64u32)? == -45.0f64
+    assert eval(p_gnd, none, 64u32)? == -45.0f64
+
+    // Remaining math built-ins (case-insensitive)
+    assert approx(must_eval("Math.Sin(30)", none), 0.5f64, 1.0e-12f64)
+    assert approx(must_eval("math.cos(60)", none), 0.5f64, 1.0e-12f64)
+    assert approx(must_eval("math.tan(45)", none), 1.0f64, 1.0e-12f64)
+    assert approx(must_eval("math.sin_rad(math.pi / 2)", none), 1.0f64, 1.0e-12f64)
+    assert approx(must_eval("math.cos_rad(MATH.PI)", none), -1.0f64, 1.0e-12f64)
+    assert approx(must_eval("math.pi()", none), std.f64.PI, 1.0e-15f64)
+    assert must_eval("math.abs(-9.5)", none) == 9.5f64
+    assert must_eval("math.floor(2.9)", none) == 2.0f64
+    assert must_eval("math.ceil(2.1)", none) == 3.0f64
+    assert must_eval("math.round(2.6)", none) == 3.0f64
+    assert must_eval("math.sqrt(81)", none) == 9.0f64
+    assert std.f64.is_nan(must_eval("math.sqrt(-1)", none))
+    assert must_eval("math.min(3, 7)", none) == 3.0f64
+    assert must_eval("math.max(3, 7)", none) == 7.0f64
+    assert approx(must_eval("math.lerp(10, 20, 0.25)", none), 12.5f64, 1.0e-12f64)
+    assert must_eval("math.mod(10, 3)", none) == 1.0f64
+    assert must_eval("math.mod(-10, 3)", none) == -1.0f64
+    assert must_eval("math.pow(2, 10)", none) == 1024.0f64
+    assert approx(must_eval("math.exp(1)", none), std.f64.exp(1.0f64), 1.0e-12f64)
+    assert approx(must_eval("math.ln(math.exp(3.5))", none), 3.5f64, 1.0e-12f64)
+    assert must_eval("math.hermite_blend(0)", none) == 0.0f64
+    assert must_eval("math.hermite_blend(0.5)", none) == 0.5f64
+    assert must_eval("math.hermite_blend(1)", none) == 1.0f64
+    assert approx(must_eval("math.hermite_blend(0.25)", none), 0.15625f64, 1.0e-12f64)
+}
+
+test "math.die_roll_integer is deterministic via context.rng and step-bounded" {
+    let p: Program = must_compile("math.die_roll_integer(4, 1, 6)")
+    assert !p.is_const
+    let seed1: [VarBinding; 1] = [VarBinding.new(RNG_SEED_VAR, 12345.0f64)]
+    let seed2: [VarBinding; 1] = [VarBinding.new(RNG_SEED_VAR, 99999.0f64)]
+    let a1: f64 = eval(p, seed1, 64u32)?
+    let a2: f64 = eval(p, seed1, 64u32)?
+    assert a1 == a2
+    assert a1 >= 4.0f64 && a1 <= 24.0f64
+    assert std.f64.floor(a1) == a1
+
+    // Different seeds vary across many samples and stay within [4, 24].
+    let saw_diff: bool = false
+    let s: u32 = 0u32
+    while s < 32u32 {
+        let v: f64 = eval(p, [VarBinding.new("context.rng", s.to_f64())], 64u32)?
+        assert v >= 4.0f64 && v <= 24.0f64
+        if v != a1 { saw_diff = true }
+        s += 1u32
+    }
+    assert saw_diff
+
+    // Reversed bounds, equal bounds, non-positive count, and huge count step cap.
+    let none: [VarBinding] = []
+    assert eval(must_compile("math.die_roll_integer(3, 5, 5)"), none, 64u32)? == 15.0f64
+    let rev: f64 = eval(must_compile("math.die_roll_integer(2, 6, 1)"), seed2, 64u32)?
+    assert rev >= 2.0f64 && rev <= 12.0f64
+    assert eval(must_compile("math.die_roll_integer(0, 1, 6)"), none, 64u32)? == 0.0f64
+    assert eval(must_compile("math.die_roll_integer(-3, 1, 6)"), none, 64u32)? == 0.0f64
+    assert eval_err(must_compile("math.die_roll_integer(1000000, 1, 6)"), none, 64u32) == .Some(ExprError.StepLimit)
+}
+
+test "constant folding and division-by-zero preservation" {
+    let p: Program = must_compile("1 + 2 * 3")
+    assert p.is_const
+    assert p.const_val == 7.0f64
+    assert p.var_hashes.len() == 0u64
+
+    let p_sc: Program = must_compile("false && (1 / 0)")
+    assert p_sc.is_const
+    assert p_sc.const_val == 0.0f64
+
+    // Division by zero does not fold away so eval_strict still reports DivByZero.
+    let p_div: Program = must_compile("1 / 0")
+    assert !p_div.is_const
+    let none: [VarBinding] = []
+    assert eval(p_div, none, 64u32)? == 0.0f64
+    assert eval_strict_err(p_div, none, 64u32) == .Some(ExprError.DivByZero)
+
+    let p_mod: Program = must_compile("math.mod(5, 0)")
+    assert !p_mod.is_const
+    assert eval(p_mod, none, 64u32)? == 0.0f64
+    assert eval_strict_err(p_mod, none, 64u32) == .Some(ExprError.DivByZero)
+}
+
+test "var_hash matches lowercase xxh64 including long names" {
+    let raw: [u8] = "query.anim_time"
+    assert var_hash("query.anim_time") == std.hash.xxh64(raw, 0u64)
+    assert var_hash("QUERY.ANIM_TIME") == var_hash("query.anim_time")
+    assert var_hash("Q.Life_Time") == var_hash("q.life_time")
+
+    // Name longer than the 64-byte internal streaming buffer.
+    let long_lo: str = "query.very_long_segment_one.very_long_segment_two.very_long_segment_three_99"
+    let long_hi: str = "QUERY.VERY_LONG_SEGMENT_ONE.very_long_segment_two.VERY_LONG_SEGMENT_THREE_99"
+    let long_raw: [u8] = long_lo
+    assert var_hash(long_lo) == std.hash.xxh64(long_raw, 0u64)
+    assert var_hash(long_hi) == var_hash(long_lo)
+}
+
+test "compile errors, arity, depth, and bytecode complexity caps" {
+    assert compile_err("") == .Some(ExprError.Syntax)
+    assert compile_err("   \t\n ") == .Some(ExprError.Syntax)
+    assert compile_err("1 +") == .Some(ExprError.Syntax)
+    assert compile_err("1e") == .Some(ExprError.Syntax)
+    assert compile_err("1e+") == .Some(ExprError.Syntax)
+    assert compile_err("1 ? 2") == .Some(ExprError.Syntax)
+    assert compile_err("1e999") == .Some(ExprError.Syntax)
+
+    assert compile_err("(1 + 2") == .Some(ExprError.UnclosedParen)
+    assert compile_err("math.sin(1") == .Some(ExprError.UnclosedParen)
+    assert compile_err("math.sin(") == .Some(ExprError.UnclosedParen)
+
+    assert compile_err("1 + 2)") == .Some(ExprError.UnexpectedToken)
+    assert compile_err("1 2") == .Some(ExprError.UnexpectedToken)
+    assert compile_err("1 = 2") == .Some(ExprError.UnexpectedToken)
+    assert compile_err("1 & 2") == .Some(ExprError.UnexpectedToken)
+    assert compile_err("1 | 2") == .Some(ExprError.UnexpectedToken)
+    assert compile_err("1 @ 2") == .Some(ExprError.UnexpectedToken)
+    assert compile_err("a.") == .Some(ExprError.UnexpectedToken)
+    assert compile_err("a..b") == .Some(ExprError.UnexpectedToken)
+    assert compile_err("a.1") == .Some(ExprError.UnexpectedToken)
+    assert compile_err("1.2.3") == .Some(ExprError.UnexpectedToken)
+    assert compile_err("()") == .Some(ExprError.UnexpectedToken)
+    assert compile_err("math.sin(1, )") == .Some(ExprError.UnexpectedToken)
+    assert compile_err("1 : 2") == .Some(ExprError.UnexpectedToken)
+    assert compile_err("123abc") == .Some(ExprError.UnexpectedToken)
+
+    assert compile_err("math.nope(1)") == .Some(ExprError.UnknownFn)
+    assert compile_err("foo()") == .Some(ExprError.UnknownFn)
+
+    assert compile_err("math.sin()") == .Some(ExprError.BadArity)
+    assert compile_err("math.sin(1, 2)") == .Some(ExprError.BadArity)
+    assert compile_err("math.min(1)") == .Some(ExprError.BadArity)
+    assert compile_err("math.clamp(1, 2)") == .Some(ExprError.BadArity)
+    assert compile_err("math.clamp(1, 2, 3, 4)") == .Some(ExprError.BadArity)
+    assert compile_err("math.pi(1)") == .Some(ExprError.BadArity)
+
+    // Exact MAX_DEPTH (32) succeeds; 33 fails with TooComplex.
+    let ok_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u32 = 0u32
+    while i < MAX_DEPTH {
+        ok_buf.push_byte('(')
+        i += 1u32
+    }
+    ok_buf.push_byte('7')
+    let j: u32 = 0u32
+    while j < MAX_DEPTH {
+        ok_buf.push_byte(')')
+        j += 1u32
+    }
+    let ok_src: str = ok_buf.to_str()?
+    assert must_eval(ok_src, []) == 7.0f64
+
+    let deep_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let k: u32 = 0u32
+    while k < MAX_DEPTH + 1u32 {
+        deep_buf.push_byte('(')
+        k += 1u32
+    }
+    deep_buf.push_byte('7')
+    let m: u32 = 0u32
+    while m < MAX_DEPTH + 1u32 {
+        deep_buf.push_byte(')')
+        m += 1u32
+    }
+    let deep_src: str = deep_buf.to_str()?
+    assert compile_err(deep_src) == .Some(ExprError.TooComplex)
+
+    // Unary depth cap: 32 succeeds, 33 fails with TooComplex.
+    let u_ok: std.bytes.Bytes = std.bytes.Bytes.new()
+    let ui: u32 = 0u32
+    while ui < MAX_DEPTH {
+        u_ok.push_byte('-')
+        ui += 1u32
+    }
+    u_ok.push_byte('1')
+    assert must_eval(u_ok.to_str()?, []) == 1.0f64
+
+    let u_bad: std.bytes.Bytes = std.bytes.Bytes.new()
+    let uj: u32 = 0u32
+    while uj < MAX_DEPTH + 1u32 {
+        u_bad.push_byte('-')
+        uj += 1u32
+    }
+    u_bad.push_byte('1')
+    assert compile_err(u_bad.to_str()?) == .Some(ExprError.TooComplex)
+
+    // Non-ASCII bytes rejected cleanly without slicing inside a code point.
+    assert compile_err("1 + \u{00E9}") == .Some(ExprError.UnexpectedToken)
+
+    // Huge flat sum exceeds MAX_OPS (512 bytes) -> TooComplex.
+    let big_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    big_buf.push_byte('x')
+    let t: u32 = 0u32
+    while t < 160u32 {
+        big_buf.push_str("+x")
+        t += 1u32
+    }
+    let big_src: str = big_buf.to_str()?
+    assert compile_err(big_src) == .Some(ExprError.TooComplex)
+}
+
+test "opcode encode/decode round-trip and corrupt bytecode safety" {
+    let ops: Vec<u8> = Vec.new<u8>()
+    encode_op(mut ops, Op.PushConst(3u16))
+    encode_op(mut ops, Op.LoadVar(7u16))
+    encode_op(mut ops, Op.Add)
+    encode_op(mut ops, Op.JumpIfFalse(12u16))
+    encode_op(mut ops, Op.Jump(4u16))
+    encode_op(mut ops, Op.Call1(FN_SIN))
+    encode_op(mut ops, Op.Call2(FN_POW))
+    encode_op(mut ops, Op.Call3(FN_CLAMP))
+
+    let pc: u64 = 0u64
+    let (o0, p0) = decode_op(ops.view_of(), pc)?
+    assert o0 == Op.PushConst(3u16)
+    let (o1, p1) = decode_op(ops.view_of(), p0)?
+    assert o1 == Op.LoadVar(7u16)
+    let (o2, p2) = decode_op(ops.view_of(), p1)?
+    assert o2 == Op.Add
+    let (o3, p3) = decode_op(ops.view_of(), p2)?
+    assert o3 == Op.JumpIfFalse(12u16)
+    let (o4, p4) = decode_op(ops.view_of(), p3)?
+    assert o4 == Op.Jump(4u16)
+    let (o5, p5) = decode_op(ops.view_of(), p4)?
+    assert o5 == Op.Call1(FN_SIN)
+    let (o6, p6) = decode_op(ops.view_of(), p5)?
+    assert o6 == Op.Call2(FN_POW)
+    let (o7, p7) = decode_op(ops.view_of(), p6)?
+    assert o7 == Op.Call3(FN_CLAMP)
+    assert p7 == ops.len()
+
+    let none: [VarBinding] = []
+    // Empty program -> StackUnderflow
+    let empty_prog: Program = Program {
+        ops: Vec.new<u8>(),
+        consts: Vec.new<f64>(),
+        var_hashes: Vec.new<u64>(),
+        max_stack: 0u16,
+        is_const: false,
+        const_val: 0.0f64,
+    }
+    assert eval_err(empty_prog, none, 64u32) == .Some(ExprError.StackUnderflow)
+
+    // Stack overflow (65 pushes)
+    let ov_ops: Vec<u8> = Vec.new<u8>()
+    let ov_c: Vec<f64> = Vec.new<f64>()
+    ov_c.push(1.0f64)
+    let i: u32 = 0u32
+    while i < 65u32 {
+        encode_op(mut ov_ops, Op.PushConst(0u16))
+        i += 1u32
+    }
+    let ov_prog: Program = Program {
+        ops: move ov_ops,
+        consts: move ov_c,
+        var_hashes: Vec.new<u64>(),
+        max_stack: 65u16,
+        is_const: false,
+        const_val: 0.0f64,
+    }
+    assert eval_err(ov_prog, none, 128u32) == .Some(ExprError.StackOverflow)
+
+    // Extra value left on stack -> StackOverflow
+    let two_ops: Vec<u8> = Vec.new<u8>()
+    let two_c: Vec<f64> = Vec.new<f64>()
+    two_c.push(1.0f64)
+    encode_op(mut two_ops, Op.PushConst(0u16))
+    encode_op(mut two_ops, Op.PushConst(0u16))
+    let two_prog: Program = Program {
+        ops: move two_ops,
+        consts: move two_c,
+        var_hashes: Vec.new<u64>(),
+        max_stack: 2u16,
+        is_const: false,
+        const_val: 0.0f64,
+    }
+    assert eval_err(two_prog, none, 64u32) == .Some(ExprError.StackOverflow)
+
+    // Out-of-bounds jump & unknown opcode & bad const index -> Syntax
+    let bad_jmp_ops: Vec<u8> = Vec.new<u8>()
+    encode_op(mut bad_jmp_ops, Op.Jump(999u16))
+    let bad_jmp: Program = Program {
+        ops: move bad_jmp_ops,
+        consts: Vec.new<f64>(),
+        var_hashes: Vec.new<u64>(),
+        max_stack: 1u16,
+        is_const: false,
+        const_val: 0.0f64,
+    }
+    assert eval_err(bad_jmp, none, 64u32) == .Some(ExprError.Syntax)
+
+    let bad_fn_ops: Vec<u8> = Vec.new<u8>()
+    let bad_fn_c: Vec<f64> = Vec.new<f64>()
+    bad_fn_c.push(1.0f64)
+    encode_op(mut bad_fn_ops, Op.PushConst(0u16))
+    encode_op(mut bad_fn_ops, Op.Call1(200u8))
+    let bad_fn: Program = Program {
+        ops: move bad_fn_ops,
+        consts: move bad_fn_c,
+        var_hashes: Vec.new<u64>(),
+        max_stack: 1u16,
+        is_const: false,
+        const_val: 0.0f64,
+    }
+    assert eval_err(bad_fn, none, 64u32) == .Some(ExprError.UnknownFn)
+
+    // Compile-time stack overflow via deeply nested 3rd arg of clamp (32 * 2 + 1 = 65 > 64).
+    let cl_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let ci: u32 = 0u32
+    while ci < 32u32 {
+        cl_buf.push_str("math.clamp(0,1,")
+        ci += 1u32
+    }
+    cl_buf.push_byte('x')
+    let cj: u32 = 0u32
+    while cj < 32u32 {
+        cl_buf.push_byte(')')
+        cj += 1u32
+    }
+    let cl_src: str = cl_buf.to_str()?
+    assert compile_err(cl_src) == .Some(ExprError.StackOverflow)
+}
+
+test "zero-allocation eval budget on compiled Molang animation" {
+    let anim: Program = must_compile("math.sin(query.anim_time * 360) * 15 + math.clamp(v.rpm / 1000, 0, 1)")
+    let roll: Program = must_compile("math.die_roll_integer(2, 1, 6)")
+    let vars: [VarBinding; 3] = [
+        VarBinding.new("query.anim_time", 0.25f64),
+        VarBinding.new("v.rpm", 500.0f64),
+        VarBinding.new(RNG_SEED_VAR, 42.0f64),
+    ]
+    let total: f64 = zero_alloc_eval_probe(anim, vars, roll)
+    assert std.f64.is_finite(total)
+    assert total > 0.0f64
+    assert zero_alloc_hash_probe("Query.Anim_Time") == var_hash("query.anim_time")
+}
+
+test "deterministic 200-case fuzz test never panics" {
+    let alphabet: [u8] = "0123456789.eE+-*/%!&|<>=?:(), xyz.qvmmath.sin()_@# \t"
+    let alen: u64 = alphabet.len()
+    let vars: [VarBinding; 2] = [
+        VarBinding.new("x", 1.5f64),
+        VarBinding.new("y", 0.0f64),
+    ]
+    let seed: u64 = 0xCAFE_BABE_1234_5678u64
+    let case_idx: u32 = 0u32
+    let compiled_ok: u32 = 0u32
+    while case_idx < 250u32 {
+        let len: u64 = splitmix64_next(mut seed) % 48u64
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+        let j: u64 = 0u64
+        while j < len {
+            let pick: u64 = splitmix64_next(mut seed) % alen
+            buf.push_byte(alphabet[pick])
+            j += 1u64
+        }
+        let src: str = buf.to_str()?
+        let res: Result<Program, ExprError> = try compile(src)
+        if res is .Ok(p) {
+            compiled_ok += 1u32
+            assert p.ops.len() <= MAX_OPS.to_u64()
+            assert p.max_stack <= MAX_STACK
+            let _: Result<f64, ExprError> = try eval(p, vars, 256u32)
+            let _: Result<f64, ExprError> = try eval_strict(p, vars, 256u32)
+        }
+        case_idx += 1u32
+    }
+    // Sanity check: at least a few random strings formed valid programs (e.g. single digits/vars).
+    assert compiled_ok > 0u32
+
+    // Also fuzz 100 random raw bytecode buffers through the VM (must never trap).
+    let raw_idx: u32 = 0u32
+    while raw_idx < 100u32 {
+        let blen: u64 = splitmix64_next(mut seed) % 32u64
+        let bops: Vec<u8> = Vec.with_capacity<u8>(blen)
+        let bi: u64 = 0u64
+        while bi < blen {
+            bops.push((splitmix64_next(mut seed) & 0xFFu64).to_u8())
+            bi += 1u64
+        }
+        let bconsts: Vec<f64> = Vec.with_capacity<f64>(2u64)
+        bconsts.push(1.0f64)
+        bconsts.push(0.0f64)
+        let bvars: Vec<u64> = Vec.with_capacity<u64>(1u64)
+        bvars.push(var_hash("x"))
+        let bp: Program = Program {
+            ops: move bops,
+            consts: move bconsts,
+            var_hashes: move bvars,
+            max_stack: 0u16,
+            is_const: false,
+            const_val: 0.0f64,
+        }
+        let _: Result<f64, ExprError> = try eval(bp, vars, 64u32)
+        let _: Result<f64, ExprError> = try eval_strict(bp, vars, 64u32)
+        raw_idx += 1u32
+    }
+}
+
+test "max_stack accuracy, pool dedup, clone, NaN truthiness, and full opcode round-trip" {
+    assert must_compile("x").max_stack == 1u16
+    assert must_compile("x + y").max_stack == 2u16
+    assert must_compile("x ? y : z").max_stack == 1u16
+    assert must_compile("x && y").max_stack == 1u16
+    assert must_compile("x || y").max_stack == 1u16
+    assert must_compile("math.clamp(x, y, z)").max_stack == 3u16
+
+    // Pool deduplication (case-insensitive variables and bit-identical constants).
+    let p_dedup: Program = must_compile("x + X + 7 + 7")
+    assert p_dedup.var_hashes.len() == 1u64
+    assert p_dedup.consts.len() == 1u64
+    let cloned: Program = Program.clone_program(p_dedup)
+    assert eval(cloned, [VarBinding.new("x", 3.0f64)], 64u32)? == 20.0f64
+
+    // NaN is falsy under Molang semantics.
+    let none: [VarBinding] = []
+    assert must_eval("!math.sqrt(-1)", none) == 1.0f64
+    assert must_eval("math.sqrt(-1) ? 1 : 2", none) == 2.0f64
+    assert eval(must_compile("math.die_roll_integer(math.sqrt(-1), 1, 6)"), none, 64u32)? == 0.0f64
+
+    // Two die-roll sites in one expression use distinct call-site mixing.
+    let p_two: Program = must_compile("math.die_roll_integer(1, 1, 1000000) != math.die_roll_integer(1, 1, 1000000)")
+    assert eval(p_two, [VarBinding.new(RNG_SEED_VAR, 7.0f64)], 64u32)? == 1.0f64
+
+    // Verify remaining opcodes round-trip through encode_op / decode_op.
+    let ops: Vec<u8> = Vec.new<u8>()
+    let expected: [Op; 13] = [
+        Op.Neg, Op.Not, Op.Sub, Op.Mul, Op.Div, Op.Mod,
+        Op.Eq, Op.Ne, Op.Lt, Op.Le, Op.Gt, Op.Ge, Op.Add,
+    ]
+    let i: u64 = 0u64
+    while i < 13u64 {
+        encode_op(mut ops, expected[i])
+        i += 1u64
+    }
+    let pc: u64 = 0u64
+    let j: u64 = 0u64
+    while j < 13u64 {
+        let (op, next_pc) = decode_op(ops.view_of(), pc)?
+        assert op == expected[j]
+        pc = next_pc
+        j += 1u64
+    }
+    assert pc == ops.len()
+}

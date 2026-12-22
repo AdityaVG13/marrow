@@ -1,0 +1,598 @@
+namespace input
+
+@derive(Copy)
+priv struct Rng {
+    /// Internal SplitMix64 state word.
+    pub state: u64
+}
+
+@overflow(wrap)
+priv fn rng_new(seed: u64) -> Rng {
+    let r: Rng = Rng { state: seed ^ 0x9E37_79B9_7F4A_7C15u64 }
+    let _w: u64 = rng_next(mut r)
+    r
+}
+
+@overflow(wrap)
+priv fn rng_next(mut r: Rng) -> u64 {
+    r.state = r.state + 0x9E37_79B9_7F4A_7C15u64
+    let z: u64 = r.state
+    z = (z ^ (z >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    z ^ (z >> 31u64)
+}
+
+priv fn rng_range(mut r: Rng, lo: u64, hi_excl: u64) -> u64 {
+    if hi_excl <= lo {
+        return lo
+    }
+    lo + (rng_next(mut r) % (hi_excl - lo))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_hot_paths(mut reg: KeybindRegistry, mut out: [u32]) -> u64 {
+    let acc: u64 = 0u64
+    if context_overlaps(KeyContext.InGame, KeyContext.Universal) { acc += 1u64 }
+    if !context_overlaps(KeyContext.InGame, KeyContext.Gui) { acc += 2u64 }
+    if context_overlaps(KeyContext.Any, KeyContext.Gui) { acc += 4u64 }
+
+    let c: KeyChord = KeyChord.from_key(KEY_B, MOD_CTRL | MOD_SHIFT)
+    if chord_matches(c, KEY_B, MOD_CTRL | MOD_SHIFT, false) { acc += 8u64 }
+    if !chord_matches(c, KEY_B, MOD_CTRL, false) { acc += 16u64 }
+    if !chord_matches(KeyChord.unbound(), 0u32, 0u8, false) { acc += 32u64 }
+
+    let conflicts: u32 = KeybindRegistry.find_conflicts(reg, 0u32, mut out)
+    acc += conflicts.to_u64() * 64u64
+
+    let (p1, r1): (i64, i64) = compute_split(64i64, 3u32, DragMode.EvenSplit)
+    let (p2, r2): (i64, i64) = compute_split(10i64, 4u32, DragMode.SingleEach)
+    let (p3, r3): (i64, i64) = compute_split(2i64, 5u32, DragMode.SingleEach)
+    let (p4, r4): (i64, i64) = compute_split(64i64, 3u32, DragMode.Clone)
+    acc += (p1 + r1 + p2 + r2 + p3 + r3 + p4 + r4).to_u64()
+
+    KeybindRegistry.begin_frame(mut reg, 16u32, 1000u64)
+    KeybindRegistry.on_key_event(mut reg, KEY_B, MOD_CTRL | MOD_SHIFT, false, true, KeyContext.InGame, 1000u64)
+    KeybindRegistry.on_key_event(mut reg, KEY_B, 0u8, false, false, KeyContext.InGame, 1010u64)
+    acc
+}
+
+test "format_and_parse_chord_round_trip" {
+    assert INPUT_VERSION == 1u32
+
+    let samples: Vec<(KeyChord, str)> = [
+        (KeyChord.unbound(), "Unbound"),
+        (KeyChord { key: 0u32, mods: MOD_CTRL, is_mouse: true }, "Unbound"),
+        (KeyChord.from_key(KEY_B, MOD_NONE), "B"),
+        (KeyChord.from_key(KEY_B, MOD_CTRL | MOD_SHIFT), "Ctrl+Shift+B"),
+        (KeyChord.from_key(KEY_F8, MOD_CTRL | MOD_SHIFT | MOD_ALT | MOD_SUPER), "Ctrl+Shift+Alt+Super+F8"),
+        (KeyChord.from_key(KEY_SPACE, MOD_ALT), "Alt+Space"),
+        (KeyChord.from_key(KEY_ESCAPE, MOD_NONE), "Escape"),
+        (KeyChord.from_key(KEY_LEFT_BRACKET, MOD_CTRL), "Ctrl+LeftBracket"),
+        (KeyChord.from_key(KEY_KP_ADD, MOD_SHIFT), "Shift+KPAdd"),
+        (KeyChord.from_key(KEY_KP_0 + 7u32, MOD_NONE), "KP7"),
+        (KeyChord.from_key(KEY_F1, MOD_NONE), "F1"),
+        (KeyChord.from_key(KEY_F25, MOD_SUPER), "Super+F25"),
+        (KeyChord.from_key(KEY_LEFT_CONTROL, MOD_NONE), "LeftCtrl"),
+        (KeyChord.from_key(KEY_0, MOD_NONE), "0"),
+        (KeyChord.from_key(999u32, MOD_ALT), "Alt+Key 999"),
+        (KeyChord.from_mouse(MOUSE_4, MOD_NONE), "Mouse 4"),
+        (KeyChord.from_mouse(MOUSE_1, MOD_SHIFT), "Shift+Mouse 1"),
+        (KeyChord.from_mouse_index(3u32, MOD_CTRL), "Ctrl+Mouse 4"),
+    ]
+    let i: u64 = 0u64
+    while i < samples.len() {
+        let (chord, expected): (KeyChord, str) = samples[i]
+        let formatted: str = format_chord(chord)
+        assert formatted == expected
+        let parsed: KeyChord = parse_chord(formatted)
+        assert parsed == normalize_chord(chord)
+        i += 1u64
+    }
+
+    // Aliases, whitespace, case-insensitivity, and arbitrary modifier order.
+    assert parse_chord("shift + control + b") == KeyChord.from_key(KEY_B, MOD_CTRL | MOD_SHIFT)
+    assert parse_chord("  cmd + option + esc ") == KeyChord.from_key(KEY_ESCAPE, MOD_SUPER | MOD_ALT)
+    assert parse_chord("KeyR") == KeyChord.from_key(KEY_R, MOD_NONE)
+    assert parse_chord("Digit5") == KeyChord.from_key(KEY_5, MOD_NONE)
+    assert parse_chord("ArrowUp") == KeyChord.from_key(KEY_UP, MOD_NONE)
+    assert parse_chord("LMB") == KeyChord.from_mouse(MOUSE_1, MOD_NONE)
+    assert parse_chord("rmb") == KeyChord.from_mouse(MOUSE_2, MOD_NONE)
+    assert parse_chord("MMB") == KeyChord.from_mouse(MOUSE_3, MOD_NONE)
+    assert parse_chord("Button 5") == KeyChord.from_mouse(MOUSE_5, MOD_NONE)
+    assert parse_chord("mouse4") == KeyChord.from_mouse(MOUSE_4, MOD_NONE)
+    assert parse_chord("Numpad3") == KeyChord.from_key(KEY_KP_0 + 3u32, MOD_NONE)
+    assert parse_chord("Return") == KeyChord.from_key(KEY_ENTER, MOD_NONE)
+    assert parse_chord("Backquote") == KeyChord.from_key(KEY_GRAVE_ACCENT, MOD_NONE)
+    assert parse_chord("none") == KeyChord.unbound()
+    assert parse_chord("UNBOUND") == KeyChord.unbound()
+
+    // Malformed strings yield unbound cleanly.
+    assert parse_chord("") == KeyChord.unbound()
+    assert parse_chord("   ") == KeyChord.unbound()
+    assert parse_chord("Ctrl+") == KeyChord.unbound()
+    assert parse_chord("+B") == KeyChord.unbound()
+    assert parse_chord("Ctrl++B") == KeyChord.unbound()
+    assert parse_chord("Bogus+B") == KeyChord.unbound()
+    assert parse_chord("B+Ctrl") == KeyChord.unbound()
+    assert parse_chord("Ctrl") == KeyChord.unbound()
+    assert parse_chord("Mouse 0") == KeyChord.unbound()
+    assert parse_chord("Key 0") == KeyChord.unbound()
+    assert parse_chord("F0") == KeyChord.unbound()
+    assert parse_chord("F26") == KeyChord.unbound()
+    assert parse_chord("Mouse 99999999999999") == KeyChord.unbound()
+    assert parse_chord("NotAKey") == KeyChord.unbound()
+
+    // Exact chord_matches ignores unbound and upper modifier bits.
+    let cb: KeyChord = KeyChord.from_key(KEY_B, MOD_CTRL | 0xF0u8)
+    assert cb.mods == MOD_CTRL
+    assert chord_matches(cb, KEY_B, MOD_CTRL | 0xA0u8, false)
+    assert !chord_matches(cb, KEY_B, MOD_NONE, false)
+    assert !chord_matches(cb, KEY_B, MOD_CTRL | MOD_SHIFT, false)
+    assert !chord_matches(cb, KEY_B, MOD_CTRL, true)
+    assert !chord_matches(KeyChord.unbound(), 0u32, 0u8, false)
+    assert chord_matches_subset(KeyChord.from_key(KEY_W, MOD_NONE), KEY_W, MOD_SHIFT, false)
+    assert !chord_matches_subset(cb, KEY_B, MOD_NONE, false)
+}
+
+test "context_overlaps_full_4x4_matrix" {
+    let ctxs: [KeyContext; 4] = [
+        KeyContext.InGame,
+        KeyContext.Gui,
+        KeyContext.Universal,
+        KeyContext.Any,
+    ]
+    let expected: [bool; 16] = [
+        true,  false, true, true,
+        false, true,  true, true,
+        true,  true,  true, true,
+        true,  true,  true, true,
+    ]
+    let checked: u64 = 0u64
+    let r: u64 = 0u64
+    while r < 4u64 {
+        let c: u64 = 0u64
+        while c < 4u64 {
+            assert context_overlaps(ctxs[r], ctxs[c]) == expected[r * 4u64 + c]
+            checked += 1u64
+            c += 1u64
+        }
+        r += 1u64
+    }
+    assert checked == 16u64
+}
+
+test "find_conflicts_respects_context_and_unbound" {
+    let reg: KeybindRegistry = KeybindRegistry.new()
+    let g_r: u32 = KeybindRegistry.register(mut reg, "game.reload", "Game", KeyContext.InGame, KeyChord.from_key(KEY_R, MOD_NONE))
+    let ui_r: u32 = KeybindRegistry.register(mut reg, "gui.recipe", "JEI", KeyContext.Gui, KeyChord.from_key(KEY_R, MOD_NONE))
+    let uni_r: u32 = KeybindRegistry.register(mut reg, "uni.refresh", "Core", KeyContext.Universal, KeyChord.from_key(KEY_R, MOD_NONE))
+    let any_r: u32 = KeybindRegistry.register(mut reg, "any.reset", "Debug", KeyContext.Any, KeyChord.from_key(KEY_R, MOD_NONE))
+    let ctrl_r: u32 = KeybindRegistry.register(mut reg, "game.hard_reload", "Game", KeyContext.InGame, KeyChord.from_key(KEY_R, MOD_CTRL))
+    let unb_a: u32 = KeybindRegistry.register(mut reg, "unb.a", "Misc", KeyContext.Any, KeyChord.unbound())
+    let _unb_b: u32 = KeybindRegistry.register(mut reg, "unb.b", "Misc", KeyContext.Any, KeyChord.unbound())
+
+    let out: [u32; 8] = [0u32; 8]
+
+    // `InGame` conflicts with `Universal` and `Any`, NOT `Gui` or `Ctrl+R`.
+    let n_game: u32 = KeybindRegistry.find_conflicts(reg, g_r, mut out)
+    assert n_game == 2u32
+    assert out[0u64] == uni_r
+    assert out[1u64] == any_r
+
+    // `Gui` conflicts with `Universal` and `Any`, NOT `InGame`.
+    let n_gui: u32 = KeybindRegistry.find_conflicts(reg, ui_r, mut out)
+    assert n_gui == 2u32
+    assert out[0u64] == uni_r
+    assert out[1u64] == any_r
+
+    // `Universal` conflicts with `InGame`, `Gui`, and `Any`.
+    let n_uni: u32 = KeybindRegistry.find_conflicts(reg, uni_r, mut out)
+    assert n_uni == 3u32
+    assert out[0u64] == g_r
+    assert out[1u64] == ui_r
+    assert out[2u64] == any_r
+
+    // Different modifiers do not conflict.
+    assert KeybindRegistry.find_conflicts(reg, ctrl_r, mut out) == 0u32
+
+    // Unbound bindings never conflict with each other.
+    assert KeybindRegistry.find_conflicts(reg, unb_a, mut out) == 0u32
+
+    // Small output buffer truncates cleanly without overflow.
+    let small: [u32; 1] = [99u32; 1]
+    assert KeybindRegistry.find_conflicts(reg, uni_r, mut small) == 1u32
+    assert small[0u64] == g_r
+
+    // Out-of-bounds index returns 0.
+    assert KeybindRegistry.find_conflicts(reg, 999u32, mut out) == 0u32
+
+    // After unbinding `uni_r` and `any_r`, `InGame` vs `Gui` have zero conflicts.
+    assert KeybindRegistry.unbind(mut reg, uni_r)
+    assert KeybindRegistry.unbind(mut reg, any_r)
+    assert KeybindRegistry.find_conflicts(reg, g_r, mut out) == 0u32
+    assert KeybindRegistry.find_conflicts(reg, ui_r, mut out) == 0u32
+}
+
+test "edge_tracker_tap_hold_release_double_tap_and_repeat" {
+    let reg: KeybindRegistry = KeybindRegistry.new()
+    let k: u32 = KeybindRegistry.register(mut reg, "move.forward", "Move", KeyContext.InGame, KeyChord.from_key(KEY_W, MOD_NONE))
+    let gui_k: u32 = KeybindRegistry.register(mut reg, "gui.only", "UI", KeyContext.Gui, KeyChord.from_key(KEY_W, MOD_NONE))
+
+    // Initial tap at t = 100 ms (must NOT trigger double-tap).
+    KeybindRegistry.begin_frame(mut reg, 16u32, 100u64)
+    KeybindRegistry.on_key_event(mut reg, KEY_W, MOD_NONE, false, true, KeyContext.InGame, 100u64)
+    assert reg.bindings[0u64].down
+    assert reg.bindings[0u64].tapped
+    assert !reg.bindings[0u64].double_tapped
+    assert !reg.bindings[0u64].released
+    assert !reg.bindings[0u64].repeated
+    assert reg.bindings[0u64].hold_ms == 0u32
+    assert reg.bindings[0u64].last_tap_ms == 100u64
+    // Gui-only bind did not activate in InGame context.
+    assert !KeybindRegistry.is_down(reg, gui_k)
+
+    // Duplicate OS key-down while already held does not re-fire tapped.
+    KeybindRegistry.begin_frame(mut reg, 10u32, 110u64)
+    assert !KeybindRegistry.was_tapped(reg, k)
+    KeybindRegistry.on_key_event(mut reg, KEY_W, MOD_NONE, false, true, KeyContext.InGame, 110u64)
+    assert !KeybindRegistry.was_tapped(reg, k)
+    assert reg.bindings[0u64].hold_ms == 10u32
+
+    // Release at t = 150 ms (even if active context switched to Gui — no stuck key).
+    KeybindRegistry.begin_frame(mut reg, 40u32, 150u64)
+    KeybindRegistry.on_key_event(mut reg, KEY_W, MOD_NONE, false, false, KeyContext.Gui, 150u64)
+    assert !KeybindRegistry.is_down(reg, k)
+    assert KeybindRegistry.was_released(reg, k)
+    assert reg.bindings[0u64].hold_ms == 0u32
+
+    // Second tap at t = 350 ms (250 ms after first tap at 100 ms -> double_tapped!).
+    KeybindRegistry.begin_frame(mut reg, 200u32, 350u64)
+    assert !KeybindRegistry.was_released(reg, k)
+    KeybindRegistry.on_key_event(mut reg, KEY_W, MOD_NONE, false, true, KeyContext.InGame, 350u64)
+    assert KeybindRegistry.was_tapped(reg, k)
+    assert KeybindRegistry.was_double_tapped(reg, k)
+    KeybindRegistry.on_key_event(mut reg, KEY_W, MOD_NONE, false, false, KeyContext.InGame, 370u64)
+
+    // Third tap at t = 450 ms (100 ms after consumed double-tap -> starts fresh pair, NOT double-tap).
+    KeybindRegistry.begin_frame(mut reg, 100u32, 450u64)
+    KeybindRegistry.on_key_event(mut reg, KEY_W, MOD_NONE, false, true, KeyContext.InGame, 450u64)
+    assert KeybindRegistry.was_tapped(reg, k)
+    assert !KeybindRegistry.was_double_tapped(reg, k)
+    KeybindRegistry.on_key_event(mut reg, KEY_W, MOD_NONE, false, false, KeyContext.InGame, 460u64)
+
+    // Fourth tap at t = 900 ms (450 ms after 450 ms -> NO double-tap).
+    KeybindRegistry.begin_frame(mut reg, 450u32, 900u64)
+    KeybindRegistry.on_key_event(mut reg, KEY_W, MOD_NONE, false, true, KeyContext.InGame, 900u64)
+    assert KeybindRegistry.was_tapped(reg, k)
+    assert !KeybindRegistry.was_double_tapped(reg, k)
+
+    // Key repeat: delay 400 ms, then interval 45 ms.
+    KeybindRegistry.begin_frame(mut reg, 399u32, 1299u64)
+    assert reg.bindings[0u64].hold_ms == 399u32
+    assert !KeybindRegistry.was_repeated(reg, k)
+
+    KeybindRegistry.begin_frame(mut reg, 1u32, 1300u64)
+    assert reg.bindings[0u64].hold_ms == 400u32
+    assert KeybindRegistry.was_repeated(reg, k)
+
+    KeybindRegistry.begin_frame(mut reg, 44u32, 1344u64)
+    assert !KeybindRegistry.was_repeated(reg, k)
+
+    KeybindRegistry.begin_frame(mut reg, 1u32, 1345u64)
+    assert KeybindRegistry.was_repeated(reg, k)
+
+    KeybindRegistry.begin_frame(mut reg, 20u32, 1365u64)
+    assert !KeybindRegistry.was_repeated(reg, k)
+
+    KeybindRegistry.begin_frame(mut reg, 30u32, 1395u64)
+    assert KeybindRegistry.was_repeated(reg, k)
+
+    // Remainder 5 ms carried forward -> next pulse fires in 40 ms (at 1435 ms).
+    KeybindRegistry.begin_frame(mut reg, 39u32, 1434u64)
+    assert !KeybindRegistry.was_repeated(reg, k)
+    KeybindRegistry.begin_frame(mut reg, 1u32, 1435u64)
+    assert KeybindRegistry.was_repeated(reg, k)
+
+    // Release clears repeat and `release_all` releases held keys cleanly.
+    KeybindRegistry.release_all(mut reg)
+    assert !KeybindRegistry.is_down(reg, k)
+    assert KeybindRegistry.was_released(reg, k)
+}
+
+test "modifier_specificity_and_text_focus" {
+    let reg: KeybindRegistry = KeybindRegistry.new()
+    let bare_r: u32 = KeybindRegistry.register(mut reg, "jei.recipe", "JEI", KeyContext.Gui, KeyChord.from_key(KEY_R, MOD_NONE))
+    let ctrl_r: u32 = KeybindRegistry.register(mut reg, "jei.reload", "JEI", KeyContext.Gui, KeyChord.from_key(KEY_R, MOD_CTRL))
+    let cs_r: u32 = KeybindRegistry.register(mut reg, "jei.hard", "JEI", KeyContext.Universal, KeyChord.from_key(KEY_R, MOD_CTRL | MOD_SHIFT))
+    let any_f8: u32 = KeybindRegistry.register(mut reg, "probe.toggle", "Probe", KeyContext.Any, KeyChord.from_key(KEY_F8, MOD_NONE))
+
+    // Pressing Ctrl+R activates `ctrl_r` and suppresses bare `R`.
+    KeybindRegistry.begin_frame(mut reg, 16u32, 100u64)
+    KeybindRegistry.on_key_event(mut reg, KEY_R, MOD_CTRL, false, true, KeyContext.Gui, 100u64)
+    assert !KeybindRegistry.was_tapped(reg, bare_r)
+    assert KeybindRegistry.was_tapped(reg, ctrl_r)
+    assert !KeybindRegistry.was_tapped(reg, cs_r)
+
+    // Releasing R after releasing Ctrl still releases `ctrl_r` (no stuck key).
+    KeybindRegistry.on_key_event(mut reg, KEY_R, MOD_NONE, false, false, KeyContext.Gui, 120u64)
+    assert !KeybindRegistry.is_down(reg, ctrl_r)
+    assert KeybindRegistry.was_released(reg, ctrl_r)
+
+    // Pressing Ctrl+Shift+R activates `cs_r` and suppresses both `ctrl_r` and `bare_r`.
+    KeybindRegistry.begin_frame(mut reg, 16u32, 200u64)
+    KeybindRegistry.on_key_event(mut reg, KEY_R, MOD_CTRL | MOD_SHIFT, false, true, KeyContext.Gui, 200u64)
+    assert !KeybindRegistry.was_tapped(reg, bare_r)
+    assert !KeybindRegistry.was_tapped(reg, ctrl_r)
+    assert KeybindRegistry.was_tapped(reg, cs_r)
+    KeybindRegistry.on_key_event(mut reg, KEY_R, MOD_NONE, false, false, KeyContext.Gui, 220u64)
+
+    // Pressing bare R activates only `bare_r`.
+    KeybindRegistry.begin_frame(mut reg, 16u32, 300u64)
+    KeybindRegistry.on_key_event(mut reg, KEY_R, MOD_NONE, false, true, KeyContext.Gui, 300u64)
+    assert KeybindRegistry.was_tapped(reg, bare_r)
+    assert !KeybindRegistry.was_tapped(reg, ctrl_r)
+    KeybindRegistry.on_key_event(mut reg, KEY_R, MOD_NONE, false, false, KeyContext.Gui, 320u64)
+
+    // While text input holds focus, only `KeyContext.Any` activates.
+    KeybindRegistry.begin_frame(mut reg, 16u32, 400u64)
+    KeybindRegistry.on_key_event_text_focused(mut reg, KEY_R, MOD_NONE, false, true, 400u64)
+    KeybindRegistry.on_key_event_text_focused(mut reg, KEY_R, MOD_CTRL | MOD_SHIFT, false, true, 400u64)
+    KeybindRegistry.on_key_event_text_focused(mut reg, KEY_F8, MOD_NONE, false, true, 400u64)
+    assert !KeybindRegistry.was_tapped(reg, bare_r)
+    assert !KeybindRegistry.was_tapped(reg, cs_r)
+    assert KeybindRegistry.was_tapped(reg, any_f8)
+
+    // An inactive Gui Ctrl+K does not suppress an active InGame bare K; mouse chord triggers separately.
+    let game_k: u32 = KeybindRegistry.register(mut reg, "game.k", "Game", KeyContext.InGame, KeyChord.from_key(KEY_K, MOD_NONE))
+    let gui_ck: u32 = KeybindRegistry.register(mut reg, "gui.ck", "Gui", KeyContext.Gui, KeyChord.from_key(KEY_K, MOD_CTRL))
+    let mouse4: u32 = KeybindRegistry.register(mut reg, "game.m4", "Game", KeyContext.InGame, KeyChord.from_mouse(MOUSE_4, MOD_NONE))
+    KeybindRegistry.begin_frame(mut reg, 16u32, 0u64)
+    KeybindRegistry.on_key_event(mut reg, KEY_K, MOD_CTRL, false, true, KeyContext.InGame, 0u64)
+    KeybindRegistry.on_key_event(mut reg, MOUSE_4, MOD_NONE, true, true, KeyContext.InGame, 0u64)
+    assert KeybindRegistry.was_tapped(reg, game_k)
+    assert !KeybindRegistry.was_double_tapped(reg, game_k)
+    assert !KeybindRegistry.was_tapped(reg, gui_ck)
+    assert KeybindRegistry.was_tapped(reg, mouse4)
+    KeybindRegistry.on_key_event(mut reg, KEY_K, MOD_NONE, false, false, KeyContext.InGame, 10u64)
+    KeybindRegistry.begin_frame(mut reg, 200u32, 200u64)
+    KeybindRegistry.on_key_event(mut reg, KEY_K, MOD_NONE, false, true, KeyContext.InGame, 200u64)
+    assert KeybindRegistry.was_double_tapped(reg, game_k)
+}
+
+test "bcfg_round_trip_sparse_overrides_and_unbound" {
+    let reg: KeybindRegistry = KeybindRegistry.new()
+    let b_open: u32 = KeybindRegistry.register(mut reg, "bloodstream.open", "Shaders", KeyContext.InGame, KeyChord.from_key(KEY_B, MOD_NONE))
+    let _b_zoom: u32 = KeybindRegistry.register(mut reg, "optic.zoom", "Optic", KeyContext.InGame, KeyChord.from_key(KEY_C, MOD_NONE))
+    let b_free: u32 = KeybindRegistry.register(mut reg, "optic.freecam", "Optic", KeyContext.InGame, KeyChord.from_key(KEY_F7, MOD_NONE))
+    let b_opt: u32 = KeybindRegistry.register(mut reg, "probe.extra", "Probe", KeyContext.Any, KeyChord.unbound())
+    assert KeybindRegistry.len(reg) == 4u32
+
+    // Default registry encodes nothing.
+    assert encode_bcfg(reg) == ""
+    assert !KeybindRegistry.is_modified(reg, b_open)
+
+    // Override `open` -> Ctrl+Shift+B, unbind `freecam`, bind previously-unbound `extra` -> Mouse 4.
+    assert KeybindRegistry.rebind(mut reg, b_open, KeyChord.from_key(KEY_B, MOD_CTRL | MOD_SHIFT))
+    assert KeybindRegistry.unbind(mut reg, b_free)
+    assert KeybindRegistry.rebind(mut reg, b_opt, KeyChord.from_mouse(MOUSE_4, MOD_NONE))
+
+    let encoded: str = KeybindRegistry.encode_bcfg(reg)
+    assert encoded.contains("bloodstream.open=Ctrl+Shift+B\n")
+    assert encoded.contains("optic.freecam=Unbound\n")
+    assert encoded.contains("probe.extra=Mouse 4\n")
+    assert !encoded.contains("optic.zoom")
+
+    // Decode into a fresh registry, plus verify comments, unknown keys, and malformed values are ignored.
+    let fresh: KeybindRegistry = KeybindRegistry.new()
+    let f_open: u32 = KeybindRegistry.register(mut fresh, "bloodstream.open", "Shaders", KeyContext.InGame, KeyChord.from_key(KEY_B, MOD_NONE))
+    let f_zoom: u32 = KeybindRegistry.register(mut fresh, "optic.zoom", "Optic", KeyContext.InGame, KeyChord.from_key(KEY_C, MOD_NONE))
+    let f_free: u32 = KeybindRegistry.register(mut fresh, "optic.freecam", "Optic", KeyContext.InGame, KeyChord.from_key(KEY_F7, MOD_NONE))
+    let f_opt: u32 = KeybindRegistry.register(mut fresh, "probe.extra", "Probe", KeyContext.Any, KeyChord.unbound())
+
+    let payload: std.bytes.Bytes = std.bytes.Bytes.new()
+    payload.push_str("# comment line\r\n")
+    payload.push_str("// slash comment\n")
+    payload.push_str("\n")
+    payload.push_str("unknown.mod=F12\n")
+    payload.push_str("optic.zoom=NotARealKey\n")
+    payload.push_str("malformed_no_equals\n")
+    payload.push_str(encoded)
+    let src: str = bytes_to_owned_str(payload)
+
+    let applied: u32 = KeybindRegistry.decode_bcfg(mut fresh, src)
+    assert applied == 3u32
+    assert fresh.bindings[f_open.to_u64()].chord == KeyChord.from_key(KEY_B, MOD_CTRL | MOD_SHIFT)
+    assert fresh.bindings[f_zoom.to_u64()].chord == KeyChord.from_key(KEY_C, MOD_NONE)
+    assert fresh.bindings[f_free.to_u64()].chord == KeyChord.unbound()
+    assert fresh.bindings[f_opt.to_u64()].chord == KeyChord.from_mouse(MOUSE_4, MOD_NONE)
+    assert KeybindRegistry.find_by_hash(fresh, hash_keybind_id("probe.extra")) == .Some(f_opt)
+
+    // `reset_one` and `reset_all` restore defaults cleanly.
+    assert KeybindRegistry.reset_one(mut fresh, f_open)
+    assert !KeybindRegistry.is_modified(fresh, f_open)
+    assert KeybindRegistry.is_modified(fresh, f_free)
+    KeybindRegistry.reset_all(mut fresh)
+    assert encode_bcfg(fresh) == ""
+
+    // Free-function decode_bcfg matches method alias.
+    assert decode_bcfg(mut fresh, "bloodstream.open = F10\n") == 1u32
+    assert fresh.bindings[f_open.to_u64()].chord == KeyChord.from_key(KEY_F10, MOD_NONE)
+    KeybindRegistry.reset_all(mut fresh)
+
+    // Re-registering an existing name updates metadata without duplicating or clobbering overrides.
+    assert KeybindRegistry.rebind(mut fresh, f_zoom, KeyChord.from_key(KEY_V, MOD_NONE))
+    let again: u32 = KeybindRegistry.register(mut fresh, "optic.zoom", "Optic v2", KeyContext.Universal, KeyChord.from_key(KEY_Z, MOD_NONE))
+    assert again == f_zoom
+    assert KeybindRegistry.len(fresh) == 4u32
+    assert fresh.bindings[f_zoom.to_u64()].chord == KeyChord.from_key(KEY_V, MOD_NONE)
+    assert fresh.bindings[f_zoom.to_u64()].default_chord == KeyChord.from_key(KEY_Z, MOD_NONE)
+}
+
+test "slot_gesture_drag_split_and_clicks" {
+    let g: SlotGesture = SlotGesture.new()
+    assert !g.dragging && g.mode == DragMode.None
+
+    // Spurious mouse-up yields invalid action.
+    let noop: SlotAction = SlotGesture.on_mouse_up(mut g)
+    assert !noop.valid
+
+    // Left-drag even split: 64 across 3 -> 21 each + 1 rem; duplicate hover ignored.
+    SlotGesture.on_mouse_down(mut g, 0u32, MOUSE_BTN_LEFT, MOD_NONE, 64i64)
+    assert g.dragging && g.mode == DragMode.EvenSplit
+    assert !SlotGesture.on_hover(mut g, 0u32, 36u32)
+    assert SlotGesture.on_hover(mut g, 1u32, 36u32)
+    assert !SlotGesture.on_hover(mut g, 1u32, 36u32)
+    assert SlotGesture.on_hover(mut g, 2u32, 36u32)
+    assert g.visited_slots.len() == 3u64
+    let act_even: SlotAction = SlotGesture.on_mouse_up(mut g)
+    assert act_even.valid
+    assert act_even.kind == SlotActionKind.QuickCraft
+    assert act_even.drag_mode == DragMode.EvenSplit
+    assert act_even.slots.len() == 3u64
+    assert act_even.slots[0u64] == 0u32 && act_even.slots[1u64] == 1u32 && act_even.slots[2u64] == 2u32
+    assert act_even.per_slot == 21i64 && act_even.remainder == 1i64
+    assert !g.dragging && g.mode == DragMode.None
+
+    // Right-drag 1-each capped at `cursor_amt` (3 items across 5 attempted slots -> 3 visited, 1 each, 0 rem).
+    SlotGesture.on_mouse_down(mut g, 10u32, MOUSE_BTN_RIGHT, MOD_NONE, 3i64)
+    assert g.dragging && g.mode == DragMode.SingleEach
+    assert SlotGesture.on_hover(mut g, 11u32, 36u32)
+    assert SlotGesture.on_hover(mut g, 12u32, 36u32)
+    assert !SlotGesture.on_hover(mut g, 13u32, 36u32)
+    assert !SlotGesture.on_hover(mut g, 14u32, 36u32)
+    let act_single: SlotAction = SlotGesture.on_mouse_up(mut g)
+    assert act_single.valid && act_single.kind == SlotActionKind.QuickCraft
+    assert act_single.drag_mode == DragMode.SingleEach
+    assert act_single.slots.len() == 3u64
+    assert act_single.per_slot == 1i64 && act_single.remainder == 0i64
+
+    // `max_slots` cap stops adding slots during even split.
+    SlotGesture.on_mouse_down(mut g, 20u32, MOUSE_BTN_LEFT, MOD_NONE, 64i64)
+    assert SlotGesture.on_hover(mut g, 21u32, 2u32)
+    assert !SlotGesture.on_hover(mut g, 22u32, 2u32)
+    let act_cap: SlotAction = SlotGesture.on_mouse_up(mut g)
+    assert act_cap.slots.len() == 2u64 && act_cap.per_slot == 32i64 && act_cap.remainder == 0i64
+
+    // Middle-drag creative clone across 4 slots.
+    SlotGesture.on_mouse_down(mut g, 0u32, MOUSE_BTN_MIDDLE, MOD_NONE, 64i64)
+    assert g.mode == DragMode.Clone
+    assert SlotGesture.on_hover(mut g, 1u32, 36u32)
+    assert SlotGesture.on_hover(mut g, 2u32, 36u32)
+    assert SlotGesture.on_hover(mut g, 3u32, 36u32)
+    let act_clone: SlotAction = SlotGesture.on_mouse_up(mut g)
+    assert act_clone.kind == SlotActionKind.QuickCraft && act_clone.drag_mode == DragMode.Clone
+    assert act_clone.slots.len() == 4u64 && act_clone.per_slot == 64i64 && act_clone.remainder == 64i64
+
+    // Single clicks without dragging onto a second slot.
+    SlotGesture.on_mouse_down(mut g, 4u32, MOUSE_BTN_LEFT, MOD_NONE, 16i64)
+    assert SlotGesture.on_mouse_up(mut g).kind == SlotActionKind.PlaceAll
+    SlotGesture.on_mouse_down(mut g, 4u32, MOUSE_BTN_RIGHT, MOD_NONE, 16i64)
+    assert SlotGesture.on_mouse_up(mut g).kind == SlotActionKind.PlaceOne
+    SlotGesture.on_mouse_down(mut g, 4u32, MOUSE_BTN_LEFT, MOD_NONE, 0i64)
+    assert SlotGesture.on_mouse_up(mut g).kind == SlotActionKind.PickupAll
+    SlotGesture.on_mouse_down(mut g, 4u32, MOUSE_BTN_RIGHT, MOD_NONE, 0i64)
+    assert SlotGesture.on_mouse_up(mut g).kind == SlotActionKind.PickupHalf
+    SlotGesture.on_mouse_down(mut g, 4u32, MOUSE_BTN_LEFT, MOD_SHIFT, 16i64)
+    assert !g.dragging
+    assert SlotGesture.on_mouse_up(mut g).kind == SlotActionKind.QuickMove
+    SlotGesture.on_mouse_down(mut g, 4u32, MOUSE_BTN_MIDDLE, MOD_NONE, 0i64)
+    assert SlotGesture.on_mouse_up(mut g).kind == SlotActionKind.CloneCreative
+
+    // Double-click gather via `on_mouse_up_at`.
+    SlotGesture.on_mouse_down(mut g, 7u32, MOUSE_BTN_LEFT, MOD_NONE, 0i64)
+    assert SlotGesture.on_mouse_up_at(mut g, 100u64).kind == SlotActionKind.PickupAll
+    SlotGesture.on_mouse_down(mut g, 7u32, MOUSE_BTN_LEFT, MOD_NONE, 1i64)
+    assert SlotGesture.on_mouse_up_at(mut g, 300u64).kind == SlotActionKind.PickupAllMatching
+
+    // Drop outside container, `cancel`, hotbar swap, and drop key.
+    SlotGesture.on_mouse_down(mut g, SLOT_OUTSIDE, MOUSE_BTN_LEFT, MOD_NONE, 10i64)
+    assert SlotGesture.on_mouse_up(mut g).kind == SlotActionKind.DropStack
+    SlotGesture.on_mouse_down(mut g, SLOT_OUTSIDE, MOUSE_BTN_RIGHT, MOD_NONE, 10i64)
+    let drop_one: SlotAction = SlotGesture.on_mouse_up(mut g)
+    assert drop_one.kind == SlotActionKind.DropOne && drop_one.remainder == 9i64
+    SlotGesture.on_mouse_down(mut g, SLOT_OUTSIDE, MOUSE_BTN_LEFT, MOD_NONE, 0i64)
+    assert !SlotGesture.on_mouse_up(mut g).valid
+
+    SlotGesture.on_mouse_down(mut g, 0u32, MOUSE_BTN_LEFT, MOD_NONE, 64i64)
+    let _added: bool = SlotGesture.on_hover(mut g, 1u32, 36u32)
+    SlotGesture.cancel(mut g)
+    assert !g.dragging && !g.pressed && g.visited_slots.len() == 0u64
+    assert !SlotGesture.on_mouse_up(mut g).valid
+
+    assert SlotGesture.hotbar_swap(12u32, 0u32).kind == SlotActionKind.SwapHotbar
+    assert !SlotGesture.hotbar_swap(12u32, 9u32).valid
+    assert SlotGesture.drop_key(5u32, MOD_NONE).kind == SlotActionKind.DropOne
+    assert SlotGesture.drop_key(5u32, MOD_CTRL).kind == SlotActionKind.DropStack
+}
+
+test "compute_split_200_case_randomized_property" {
+    // Explicit boundary checks.
+    assert compute_split(0i64, 0u32, DragMode.EvenSplit) == (0i64, 0i64)
+    assert compute_split(64i64, 0u32, DragMode.EvenSplit) == (0i64, 64i64)
+    assert compute_split(0i64, 5u32, DragMode.SingleEach) == (0i64, 0i64)
+    assert compute_split(3i64, 5u32, DragMode.SingleEach) == (0i64, 3i64)
+    assert compute_split(3i64, 5u32, DragMode.EvenSplit) == (0i64, 3i64)
+    assert compute_split(64i64, 3u32, DragMode.EvenSplit) == (21i64, 1i64)
+    assert compute_split(64i64, 3u32, DragMode.None) == (0i64, 64i64)
+    assert compute_split(64i64, 3u32, DragMode.Clone) == (64i64, 64i64)
+
+    let rng: Rng = rng_new(0x51A7_5EED_0000_0200u64)
+    let case_idx: u64 = 0u64
+    while case_idx < 200u64 {
+        let amt: i64 = rng_range(mut rng, 0u64, 1_000_000u64).to_i64()
+        let count: u32 = rng_range(mut rng, 0u64, 128u64).to_u32()
+        let cnt_i64: i64 = count.to_i64()
+        let pick: u64 = rng_next(mut rng) % 3u64
+        let mode: DragMode = if pick == 0u64 {
+            DragMode.EvenSplit
+        } else if pick == 1u64 {
+            DragMode.SingleEach
+        } else {
+            DragMode.None
+        }
+
+        let (per, rem): (i64, i64) = compute_split(amt, count, mode)
+        assert per >= 0i64
+        assert rem >= 0i64
+        assert per * cnt_i64 + rem == amt
+
+        if mode == DragMode.EvenSplit && count > 0u32 {
+            assert rem < cnt_i64
+        } else if mode == DragMode.SingleEach {
+            if count > 0u32 && amt >= cnt_i64 {
+                assert per == 1i64
+                assert rem == amt - cnt_i64
+            } else {
+                assert per == 0i64
+                assert rem == amt
+            }
+        } else if mode == DragMode.None {
+            assert per == 0i64 && rem == amt
+        }
+
+        // Creative clone doubles down without consuming cursor when non-empty.
+        let (c_per, c_rem): (i64, i64) = compute_split(amt, count, DragMode.Clone)
+        if count > 0u32 && amt > 0i64 {
+            assert c_per == amt && c_rem == amt
+        } else {
+            assert c_per == 0i64 && c_rem == amt
+        }
+
+        case_idx += 1u64
+    }
+}
+
+test "zero_alloc_hot_paths_budget" {
+    let reg: KeybindRegistry = KeybindRegistry.with_capacity(4u64)
+    let _a: u32 = KeybindRegistry.register(mut reg, "a", "Cat", KeyContext.InGame, KeyChord.from_key(KEY_B, MOD_CTRL | MOD_SHIFT))
+    let _b: u32 = KeybindRegistry.register(mut reg, "b", "Cat", KeyContext.Universal, KeyChord.from_key(KEY_B, MOD_CTRL | MOD_SHIFT))
+    let _c: u32 = KeybindRegistry.register(mut reg, "c", "Cat", KeyContext.Gui, KeyChord.from_key(KEY_B, MOD_CTRL | MOD_SHIFT))
+    let out: [u32; 8] = [0u32; 8]
+
+    let acc: u64 = zero_alloc_hot_paths(mut reg, mut out)
+    // 1 + 2 + 4 + 8 + 16 + 32 + 1*64 + (21+1 + 1+6 + 0+2 + 64+64) = 127 + 159 = 286
+    assert acc == 286u64
+    assert out[0u64] == 1u32
+    assert KeybindRegistry.was_released(reg, 0u32)
+    assert KeybindRegistry.was_released(reg, 1u32)
+}

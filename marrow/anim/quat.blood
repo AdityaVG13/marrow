@@ -1,0 +1,249 @@
+namespace anim
+
+/// Unit orientation quaternion `(x, y, z, w)` matching GLSL `vec4` layout (`16 B`).
+@repr(C) @derive(Copy)
+pub struct Quat {
+    /// Imaginary `i` (X) component.
+    pub x: f32
+    /// Imaginary `j` (Y) component.
+    pub y: f32
+    /// Imaginary `k` (Z) component.
+    pub z: f32
+    /// Real scalar (W) component.
+    pub w: f32
+}
+
+/// Row-major 3x4 affine bone matrix (`3 x vec4`, `48 B` exact).
+/// Implicit fourth row is `[0, 0, 0, 1]`. Matches `BonePaletteUbo` (`uBones[idx * 3 + 0..2]`).
+@repr(C) @derive(Copy)
+pub struct Mat3x4 {
+    /// First affine row `[m00, m01, m02, tx]`.
+    pub r0: [f32; 4]
+    /// Second affine row `[m10, m11, m12, ty]`.
+    pub r1: [f32; 4]
+    /// Third affine row `[m20, m21, m22, tz]`.
+    pub r2: [f32; 4]
+}
+
+/// Returns the identity quaternion `(0, 0, 0, 1)`.
+pub fn quat_identity() -> Quat {
+    Quat { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 }
+}
+
+/// Returns the 4D dot product of quaternions `a` and `b`.
+pub fn quat_dot(a: Quat, b: Quat) -> f32 {
+    a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w
+}
+
+/// Returns the unit-length quaternion parallel to `q`, or identity when zero or non-finite.
+pub fn quat_norm(q: Quat) -> Quat {
+    let len: f32 = std.f32.sqrt(quat_dot(q, q))
+    if len > 1.0e-20f32 && std.f32.is_finite(len) {
+        let inv: f32 = 1.0f32 / len
+        Quat { x: q.x * inv, y: q.y * inv, z: q.z * inv, w: q.w * inv }
+    } else {
+        quat_identity()
+    }
+}
+
+/// Returns the Hamilton product `a * b` (rotates by `b` first, then by `a`).
+pub fn quat_mul(a: Quat, b: Quat) -> Quat {
+    Quat {
+        x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y
+        y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x
+        z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w
+        w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z
+    }
+}
+
+/// Builds a right-handed unit quaternion rotating by `angle_rad` radians around `axis`.
+/// Returns identity when `axis` is zero or either argument is non-finite.
+pub fn quat_from_axis_angle(axis: math.V3, angle_rad: f32) -> Quat {
+    if !std.f32.is_finite(angle_rad) {
+        return quat_identity()
+    }
+    let len: f32 = math.v3_len(axis)
+    if !(len > 1.0e-20f32) || !std.f32.is_finite(len) {
+        return quat_identity()
+    }
+    let inv: f32 = 1.0f32 / len
+    let half: f32 = angle_rad * 0.5f32
+    let s: f32 = std.f32.sin(half) * inv
+    Quat {
+        x: axis.x * s
+        y: axis.y * s
+        z: axis.z * s
+        w: std.f32.cos(half)
+    }
+}
+
+/// Builds a unit quaternion from Euler angles `(rx, ry, rz)` in radians using Bedrock/Minecraft
+/// intrinsic ZYX (extrinsic XYZ) composition `Rz(rz) * Ry(ry) * Rx(rx)`.
+/// Returns identity if any input angle is non-finite.
+pub fn quat_from_euler_zyx(rx: f32, ry: f32, rz: f32) -> Quat {
+    if !std.f32.is_finite(rx) || !std.f32.is_finite(ry) || !std.f32.is_finite(rz) {
+        return quat_identity()
+    }
+    let hx: f32 = rx * 0.5f32
+    let hy: f32 = ry * 0.5f32
+    let hz: f32 = rz * 0.5f32
+    let cx: f32 = std.f32.cos(hx)
+    let sx: f32 = std.f32.sin(hx)
+    let cy: f32 = std.f32.cos(hy)
+    let sy: f32 = std.f32.sin(hy)
+    let cz: f32 = std.f32.cos(hz)
+    let sz: f32 = std.f32.sin(hz)
+    quat_norm(Quat {
+        x: cz * cy * sx - sz * sy * cx
+        y: cz * sy * cx + sz * cy * sx
+        z: sz * cy * cx - cz * sy * sx
+        w: cz * cy * cx + sz * sy * sx
+    })
+}
+
+priv fn quat_nlerp(qa: Quat, qb: Quat, u: f32) -> Quat {
+    quat_norm(Quat {
+        x: qa.x + (qb.x - qa.x) * u
+        y: qa.y + (qb.y - qa.y) * u
+        z: qa.z + (qb.z - qa.z) * u
+        w: qa.w + (qb.w - qa.w) * u
+    })
+}
+
+/// Shortest-arc spherical linear interpolation from `a` (`t = 0`) to `b` (`t = 1`).
+/// Clamps `t` to `[0.0, 1.0]`, normalizes inputs, flips `b` when `dot < 0`, and falls back
+/// to normalized linear interpolation when `dot > 0.9995`.
+pub fn quat_slerp(a: Quat, b: Quat, t: f32) -> Quat {
+    let u: f32 = math.clamp01(t)
+    let qa: Quat = quat_norm(a)
+    let qb_raw: Quat = quat_norm(b)
+    let dot_raw: f32 = quat_dot(qa, qb_raw)
+    let qb: Quat = if dot_raw < 0.0f32 {
+        Quat { x: -qb_raw.x, y: -qb_raw.y, z: -qb_raw.z, w: -qb_raw.w }
+    } else {
+        qb_raw
+    }
+    let dot: f32 = if dot_raw < 0.0f32 { -dot_raw } else { dot_raw }
+    if dot > 0.9995f32 {
+        return quat_nlerp(qa, qb, u)
+    }
+    let theta: f32 = std.f32.acos(math.clamp_f32(dot, -1.0f32, 1.0f32))
+    let sin_theta: f32 = std.f32.sin(theta)
+    if !(sin_theta > 1.0e-6f32) || !std.f32.is_finite(sin_theta) {
+        return quat_nlerp(qa, qb, u)
+    }
+    let inv_sin: f32 = 1.0f32 / sin_theta
+    let w0: f32 = std.f32.sin((1.0f32 - u) * theta) * inv_sin
+    let w1: f32 = std.f32.sin(u * theta) * inv_sin
+    quat_norm(Quat {
+        x: w0 * qa.x + w1 * qb.x
+        y: w0 * qa.y + w1 * qb.y
+        z: w0 * qa.z + w1 * qb.z
+        w: w0 * qa.w + w1 * qb.w
+    })
+}
+
+/// Rotates 3D vector `v` by unit quaternion `q` (matches `qrot` in `VSH_MESH`).
+pub fn quat_rotate_vec(q: Quat, v: math.V3) -> math.V3 {
+    let qv: math.V3 = math.v3(q.x, q.y, q.z)
+    let uv: math.V3 = math.v3_scale(math.v3_cross(qv, v), 2.0f32)
+    math.v3_add(v, math.v3_add(math.v3_scale(uv, q.w), math.v3_cross(qv, uv)))
+}
+
+/// Returns the 3x4 affine identity matrix.
+pub fn mat3x4_identity() -> Mat3x4 {
+    Mat3x4 {
+        r0: [1.0f32, 0.0f32, 0.0f32, 0.0f32]
+        r1: [0.0f32, 1.0f32, 0.0f32, 0.0f32]
+        r2: [0.0f32, 0.0f32, 1.0f32, 0.0f32]
+    }
+}
+
+/// Constructs an affine `Mat3x4` for `T(px, py, pz) * R(rot) * S(sx, sy, sz)`.
+pub fn mat3x4_from_trs(px: f32, py: f32, pz: f32, rot: Quat, sx: f32, sy: f32, sz: f32) -> Mat3x4 {
+    let q: Quat = quat_norm(rot)
+    let xx: f32 = q.x * q.x
+    let yy: f32 = q.y * q.y
+    let zz: f32 = q.z * q.z
+    let xy: f32 = q.x * q.y
+    let xz: f32 = q.x * q.z
+    let yz: f32 = q.y * q.z
+    let wx: f32 = q.w * q.x
+    let wy: f32 = q.w * q.y
+    let wz: f32 = q.w * q.z
+    Mat3x4 {
+        r0: [
+            (1.0f32 - 2.0f32 * (yy + zz)) * sx,
+            2.0f32 * (xy - wz) * sy,
+            2.0f32 * (xz + wy) * sz,
+            px,
+        ]
+        r1: [
+            2.0f32 * (xy + wz) * sx,
+            (1.0f32 - 2.0f32 * (xx + zz)) * sy,
+            2.0f32 * (yz - wx) * sz,
+            py,
+        ]
+        r2: [
+            2.0f32 * (xz - wy) * sx,
+            2.0f32 * (yz + wx) * sz,
+            (1.0f32 - 2.0f32 * (xx + yy)) * sz,
+            pz,
+        ]
+    }
+}
+
+/// Multiplies two affine 3x4 matrices `a * b` (points undergo `b` first, then `a`).
+pub fn mat3x4_mul(a: Mat3x4, b: Mat3x4) -> Mat3x4 {
+    Mat3x4 {
+        r0: [
+            a.r0[0] * b.r0[0] + a.r0[1] * b.r1[0] + a.r0[2] * b.r2[0],
+            a.r0[0] * b.r0[1] + a.r0[1] * b.r1[1] + a.r0[2] * b.r2[1],
+            a.r0[0] * b.r0[2] + a.r0[1] * b.r1[2] + a.r0[2] * b.r2[2],
+            a.r0[0] * b.r0[3] + a.r0[1] * b.r1[3] + a.r0[2] * b.r2[3] + a.r0[3],
+        ]
+        r1: [
+            a.r1[0] * b.r0[0] + a.r1[1] * b.r1[0] + a.r1[2] * b.r2[0],
+            a.r1[0] * b.r0[1] + a.r1[1] * b.r1[1] + a.r1[2] * b.r2[1],
+            a.r1[0] * b.r0[2] + a.r1[1] * b.r1[2] + a.r1[2] * b.r2[2],
+            a.r1[0] * b.r0[3] + a.r1[1] * b.r1[3] + a.r1[2] * b.r2[3] + a.r1[3],
+        ]
+        r2: [
+            a.r2[0] * b.r0[0] + a.r2[1] * b.r1[0] + a.r2[2] * b.r2[0],
+            a.r2[0] * b.r0[1] + a.r2[1] * b.r1[1] + a.r2[2] * b.r2[1],
+            a.r2[0] * b.r0[2] + a.r2[1] * b.r1[2] + a.r2[2] * b.r2[2],
+            a.r2[0] * b.r0[3] + a.r2[1] * b.r1[3] + a.r2[2] * b.r2[3] + a.r2[3],
+        ]
+    }
+}
+
+/// Transforms homogeneous 3D point `(p.x, p.y, p.z, 1.0)` by affine matrix `m`.
+pub fn mat3x4_transform_point(m: Mat3x4, p: math.V3) -> math.V3 {
+    math.v3(
+        m.r0[0] * p.x + m.r0[1] * p.y + m.r0[2] * p.z + m.r0[3],
+        m.r1[0] * p.x + m.r1[1] * p.y + m.r1[2] * p.z + m.r1[3],
+        m.r2[0] * p.x + m.r2[1] * p.y + m.r2[2] * p.z + m.r2[3],
+    )
+}
+
+priv fn put_f32_le(mut out: [u8], off: u64, v: f32) {
+    std.bytes.store_u32_le_slice(mut out, off, v.to_bits())
+}
+
+/// Writes `m` as 12 little-endian IEEE-754 `f32` values (`r0`, `r1`, `r2`) into
+/// `out[off .. off + 48]`. Matches `std140` `BonePaletteUbo` row order.
+/// Traps if `off + 48 > out.len()`.
+pub fn mat3x4_write_le(m: Mat3x4, mut out: [u8], off: u64) {
+    put_f32_le(mut out, off, m.r0[0])
+    put_f32_le(mut out, off + 4u64, m.r0[1])
+    put_f32_le(mut out, off + 8u64, m.r0[2])
+    put_f32_le(mut out, off + 12u64, m.r0[3])
+    put_f32_le(mut out, off + 16u64, m.r1[0])
+    put_f32_le(mut out, off + 20u64, m.r1[1])
+    put_f32_le(mut out, off + 24u64, m.r1[2])
+    put_f32_le(mut out, off + 28u64, m.r1[3])
+    put_f32_le(mut out, off + 32u64, m.r2[0])
+    put_f32_le(mut out, off + 36u64, m.r2[1])
+    put_f32_le(mut out, off + 40u64, m.r2[2])
+    put_f32_le(mut out, off + 44u64, m.r2[3])
+}

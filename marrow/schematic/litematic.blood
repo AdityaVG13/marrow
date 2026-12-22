@@ -1,0 +1,374 @@
+namespace schematic
+
+// Litematica `.litematic` reader supporting single-area and merged multi-area
+// schematics, negative `Size` axes, and cross-word tightly bit-packed 64-bit
+// `BlockStates` arrays (`bits = max(2, ceil_log2(palette.len()))`).
+//
+// Note: identifiers avoid the Blood keyword `region` (using `area` / `subvol`).
+
+priv const LITEMATIC_MIN_VERSION: i64 = 4i64
+priv const LITEMATIC_MAX_VERSION: i64 = 7i64
+
+@derive(Copy, Eq)
+priv struct AreaMeta {
+    pub node: u32
+    pub min_x: i64
+    pub min_y: i64
+    pub min_z: i64
+    pub abs_x: u64
+    pub abs_y: u64
+    pub abs_z: u64
+}
+
+priv fn read_xyz_compound(doc: nbt.NbtDoc, comp: u32) -> Option<(i64, i64, i64)> {
+    if doc.tag_of(comp) != nbt.TAG_COMPOUND {
+        return .None
+    }
+    let .Some(nx) = doc.get_field(comp, "x") else {
+        return .None
+    }
+    let .Some(ny) = doc.get_field(comp, "y") else {
+        return .None
+    }
+    let .Some(nz) = doc.get_field(comp, "z") else {
+        return .None
+    }
+    let .Some(x) = doc.as_i64(nx) else {
+        return .None
+    }
+    let .Some(y) = doc.as_i64(ny) else {
+        return .None
+    }
+    let .Some(z) = doc.as_i64(nz) else {
+        return .None
+    }
+    .Some((x, y, z))
+}
+
+priv fn axis_min_and_abs(pos: i64, size: i64) -> Option<(i64, u64)> {
+    if pos < I32_MIN_I64 || pos > I32_MAX_I64 {
+        return .None
+    }
+    if size == 0i64 || size > U16_MAX_I64 || size < -U16_MAX_I64 {
+        return .None
+    }
+    if size > 0i64 {
+        return .Some((pos, size.to_u64()))
+    }
+    // Negative `Size` extends downward from `pos` to `pos + size + 1` inclusive.
+    let abs_sz: u64 = (-size).to_u64()
+    .Some((pos + size + 1i64, abs_sz))
+}
+
+/// Computes the Litematica bit width `max(2, ceil_log2(palette_len))`.
+pub fn litematic_bits_per_entry(palette_len: u64) -> u32 {
+    if palette_len <= 4u64 {
+        return 2u32
+    }
+    let bits: u32 = 2u32
+    let cap: u64 = 4u64
+    while cap < palette_len && bits < 32u32 {
+        cap = cap << 1u64
+        bits += 1u32
+    }
+    bits
+}
+
+/// Extracts one tightly packed `bits_per_entry`-bit unsigned entry at `index`
+/// from a Litematica `BlockStates` `LongArray` with zero heap allocations.
+///
+/// Entries are packed LSB-first and may span across adjacent 64-bit longs.
+/// Returns `0` when `bits_per_entry` is `0`, `> 32`, or `index` is out of range.
+pub fn unpack_litematic_bits(longs: [i64], bits_per_entry: u32, index: u64) -> u32 {
+    if bits_per_entry == 0u32 || bits_per_entry > 32u32 {
+        return 0u32
+    }
+    let bw: u64 = bits_per_entry.to_u64()
+    if index > 0xFFFF_FFFF_FFFF_FFFFu64 / bw {
+        return 0u32
+    }
+    let bit_offset: u64 = index * bw
+    let word_idx: u64 = bit_offset >> 6u64
+    if word_idx >= longs.len() {
+        return 0u32
+    }
+    let bit_in_word: u32 = (bit_offset & 63u64).to_u32()
+    let mask: u64 = if bits_per_entry == 32u32 {
+        0xFFFF_FFFFu64
+    } else {
+        (1u64 << bw) - 1u64
+    }
+    let lo: u64 = longs[word_idx].to_u64()
+    if bit_in_word + bits_per_entry <= 64u32 {
+        return ((lo >> bit_in_word.to_u64()) & mask).to_u32()
+    }
+    let low_bits: u32 = 64u32 - bit_in_word
+    let low_part: u64 = lo >> bit_in_word.to_u64()
+    if word_idx + 1u64 >= longs.len() {
+        return (low_part & mask).to_u32()
+    }
+    let hi: u64 = longs[word_idx + 1u64].to_u64()
+    ((low_part | (hi << low_bits.to_u64())) & mask).to_u32()
+}
+
+/// Packs `indices` into a Litematica-format tightly packed 64-bit `LongArray`
+/// using `bits_per_entry` bits per entry (LSB-first, spanning 64-bit word boundaries).
+pub fn pack_litematic_bits(indices: [u32], bits_per_entry: u32) -> Vec<i64> {
+    if bits_per_entry == 0u32 || bits_per_entry > 32u32 || indices.len() == 0u64 {
+        return Vec.new<i64>()
+    }
+    let bw: u64 = bits_per_entry.to_u64()
+    let total_bits: u64 = indices.len() * bw
+    let word_count: u64 = (total_bits + 63u64) / 64u64
+    let out: Vec<i64> = Vec.filled<i64>(word_count, 0i64)
+    let mask: u64 = if bits_per_entry == 32u32 {
+        0xFFFF_FFFFu64
+    } else {
+        (1u64 << bw) - 1u64
+    }
+    let i: u64 = 0u64
+    while i < indices.len() {
+        let val: u64 = indices[i].to_u64() & mask
+        let bit_offset: u64 = i * bw
+        let word_idx: u64 = bit_offset >> 6u64
+        let bit_in_word: u32 = (bit_offset & 63u64).to_u32()
+        let cur_lo: u64 = out[word_idx].to_u64()
+        out[word_idx] = (cur_lo | (val << bit_in_word.to_u64())).to_i64()
+        if bit_in_word + bits_per_entry > 64u32 {
+            let low_bits: u32 = 64u32 - bit_in_word
+            let cur_hi: u64 = out[word_idx + 1u64].to_u64()
+            out[word_idx + 1u64] = (cur_hi | (val >> low_bits.to_u64())).to_i64()
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Decodes a Litematica `.litematic` document from an already-parsed `nbt.NbtDoc`,
+/// merging all sub-volumes inside `Regions` into a single `Schematic`.
+pub fn decode_litematic_doc(doc: nbt.NbtDoc, max_voxels: u64) -> Schematic fails { SchemError } {
+    let root: u32 = doc.root
+    if doc.tag_of(root) != nbt.TAG_COMPOUND {
+        fail SchemError.MissingField
+    }
+    let .Some(ver_node) = doc.get_field(root, "Version") else {
+        fail SchemError.MissingField
+    }
+    let .Some(version) = doc.as_i64(ver_node) else {
+        fail SchemError.BadVersion
+    }
+    if version < LITEMATIC_MIN_VERSION || version > LITEMATIC_MAX_VERSION {
+        fail SchemError.BadVersion
+    }
+    let data_version: i32 = read_optional_data_version(doc, root, "MinecraftDataVersion")?
+
+    let .Some(meta_node) = doc.get_field(root, "Metadata") else {
+        fail SchemError.MissingField
+    }
+    if doc.tag_of(meta_node) != nbt.TAG_COMPOUND {
+        fail SchemError.MissingField
+    }
+    let .Some(enc_node) = doc.get_field(meta_node, "EnclosingSize") else {
+        fail SchemError.MissingField
+    }
+    let .Some(enc) = read_xyz_compound(doc, enc_node) else {
+        fail SchemError.BadDimensions
+    }
+    if enc.0 <= 0i64 || enc.0 > U16_MAX_I64
+        || enc.1 <= 0i64 || enc.1 > U16_MAX_I64
+        || enc.2 <= 0i64 || enc.2 > U16_MAX_I64
+    {
+        fail SchemError.BadDimensions
+    }
+    let width: u16 = enc.0.to_u16()
+    let height: u16 = enc.1.to_u16()
+    let length: u16 = enc.2.to_u16()
+    let total: u64 = checked_voxel_count(width, height, length, max_voxels)?
+
+    let .Some(areas_node) = doc.get_field(root, "Regions") else {
+        fail SchemError.MissingField
+    }
+    if doc.tag_of(areas_node) != nbt.TAG_COMPOUND {
+        fail SchemError.MissingField
+    }
+
+    // Pass 1: inspect every sub-volume to validate sizes and compute merged origin.
+    let area_count: u64 = doc.nodes[areas_node.to_u64()].count.to_u64()
+    let areas: Vec<AreaMeta> = Vec.with_capacity<AreaMeta>(area_count)
+    let have_bounds: bool = false
+    let global_min_x: i64 = 0i64
+    let global_min_y: i64 = 0i64
+    let global_min_z: i64 = 0i64
+    let global_max_x: i64 = 0i64
+    let global_max_y: i64 = 0i64
+    let global_max_z: i64 = 0i64
+
+    let cur: u32 = doc.nodes[areas_node.to_u64()].first_child
+    while cur != nbt.NO_NODE {
+        let ch: nbt.NbtChild = doc.children[cur.to_u64()]
+        let anode: u32 = ch.node
+        if doc.tag_of(anode) != nbt.TAG_COMPOUND {
+            fail SchemError.BadDimensions
+        }
+        let .Some(pos_node) = doc.get_field(anode, "Position") else {
+            fail SchemError.MissingField
+        }
+        let .Some(sz_node) = doc.get_field(anode, "Size") else {
+            fail SchemError.MissingField
+        }
+        let .Some(apos) = read_xyz_compound(doc, pos_node) else {
+            fail SchemError.BadDimensions
+        }
+        let .Some(asz) = read_xyz_compound(doc, sz_node) else {
+            fail SchemError.BadDimensions
+        }
+        let .Some(ax) = axis_min_and_abs(apos.0, asz.0) else {
+            fail SchemError.BadDimensions
+        }
+        let .Some(ay) = axis_min_and_abs(apos.1, asz.1) else {
+            fail SchemError.BadDimensions
+        }
+        let .Some(az) = axis_min_and_abs(apos.2, asz.2) else {
+            fail SchemError.BadDimensions
+        }
+        if ax.1 > enc.0.to_u64() || ay.1 > enc.1.to_u64() || az.1 > enc.2.to_u64() {
+            fail SchemError.BadDimensions
+        }
+        let max_x: i64 = ax.0 + (ax.1 - 1u64).to_i64()
+        let max_y: i64 = ay.0 + (ay.1 - 1u64).to_i64()
+        let max_z: i64 = az.0 + (az.1 - 1u64).to_i64()
+        if !have_bounds {
+            global_min_x = ax.0
+            global_min_y = ay.0
+            global_min_z = az.0
+            global_max_x = max_x
+            global_max_y = max_y
+            global_max_z = max_z
+            have_bounds = true
+        } else {
+            if ax.0 < global_min_x { global_min_x = ax.0 }
+            if ay.0 < global_min_y { global_min_y = ay.0 }
+            if az.0 < global_min_z { global_min_z = az.0 }
+            if max_x > global_max_x { global_max_x = max_x }
+            if max_y > global_max_y { global_max_y = max_y }
+            if max_z > global_max_z { global_max_z = max_z }
+        }
+        areas.push(AreaMeta {
+            node: anode,
+            min_x: ax.0,
+            min_y: ay.0,
+            min_z: az.0,
+            abs_x: ax.1,
+            abs_y: ay.1,
+            abs_z: az.1,
+        })
+        cur = ch.next
+    }
+
+    let origin_x: i64 = 0i64
+    let origin_y: i64 = 0i64
+    let origin_z: i64 = 0i64
+    if have_bounds {
+        if (global_max_x - global_min_x) + 1i64 > enc.0
+            || (global_max_y - global_min_y) + 1i64 > enc.1
+            || (global_max_z - global_min_z) + 1i64 > enc.2
+        {
+            fail SchemError.BadDimensions
+        }
+        origin_x = if global_min_x >= 0i64 && global_max_x < enc.0 { 0i64 } else { global_min_x }
+        origin_y = if global_min_y >= 0i64 && global_max_y < enc.1 { 0i64 } else { global_min_y }
+        origin_z = if global_min_z >= 0i64 && global_max_z < enc.2 { 0i64 } else { global_min_z }
+    }
+
+    let s: Schematic = make_empty_schematic(width, height, length, total)
+    s.offset_x = clamp_i32(origin_x)
+    s.offset_y = clamp_i32(origin_y)
+    s.offset_z = clamp_i32(origin_z)
+    s.data_version = data_version
+
+    // Pass 2: decode each sub-volume's palette and tightly bit-packed block states.
+    let ai: u64 = 0u64
+    while ai < areas.len() {
+        let subvol: AreaMeta = areas[ai]
+        let .Some(pal_list) = doc.get_field(subvol.node, "BlockStatePalette") else {
+            fail SchemError.MissingField
+        }
+        if doc.tag_of(pal_list) != nbt.TAG_LIST {
+            fail SchemError.BadPalette
+        }
+        let pal_count: u64 = doc.nodes[pal_list.to_u64()].count.to_u64()
+        if pal_count == 0u64 || pal_count > MAX_PALETTE_ENTRIES {
+            fail SchemError.BadPalette
+        }
+        if doc.nodes[pal_list.to_u64()].elem_tag != nbt.TAG_COMPOUND {
+            fail SchemError.BadPalette
+        }
+        let local_to_global: Vec<u16> = Vec.with_capacity<u16>(pal_count)
+        let local_is_air: Vec<u8> = Vec.filled<u8>(pal_count, 0u8)
+        let pcur: u32 = doc.nodes[pal_list.to_u64()].first_child
+        let pi: u64 = 0u64
+        while pcur != nbt.NO_NODE {
+            let pch: nbt.NbtChild = doc.children[pcur.to_u64()]
+            let canon: str = canonicalize_palette_entry(doc, pch.node)?
+            if is_air_str(canon) {
+                local_is_air[pi] = 1u8
+            }
+            let gid: u16 = Schematic.intern_state(mut s, canon)?
+            local_to_global.push(gid)
+            pi += 1u64
+            pcur = pch.next
+        }
+
+        let .Some(states_node) = doc.get_field(subvol.node, "BlockStates") else {
+            fail SchemError.MissingField
+        }
+        let .Some(longs) = doc.as_longs(states_node) else {
+            fail SchemError.BadBlockData
+        }
+        let bits: u32 = litematic_bits_per_entry(local_to_global.len())
+        let area_voxels: u64 = subvol.abs_x * subvol.abs_y * subvol.abs_z
+        let expected_longs: u64 = (area_voxels * bits.to_u64() + 63u64) / 64u64
+        if longs.len() != expected_longs {
+            fail SchemError.BadBlockData
+        }
+
+        let base_x: u64 = (subvol.min_x - origin_x).to_u64()
+        let base_y: u64 = (subvol.min_y - origin_y).to_u64()
+        let base_z: u64 = (subvol.min_z - origin_z).to_u64()
+        let idx: u64 = 0u64
+        let ly: u64 = 0u64
+        while ly < subvol.abs_y {
+            let lz: u64 = 0u64
+            while lz < subvol.abs_z {
+                let lx: u64 = 0u64
+                while lx < subvol.abs_x {
+                    let raw_id: u64 = unpack_litematic_bits(longs, bits, idx).to_u64()
+                    if raw_id >= local_to_global.len() {
+                        fail SchemError.BadPalette
+                    }
+                    if local_is_air[raw_id] == 0u8 {
+                        Schematic.set(
+                            mut s,
+                            (base_x + lx).to_u16(),
+                            (base_y + ly).to_u16(),
+                            (base_z + lz).to_u16(),
+                            local_to_global[raw_id],
+                        )
+                    }
+                    idx += 1u64
+                    lx += 1u64
+                }
+                lz += 1u64
+            }
+            ly += 1u64
+        }
+        ai += 1u64
+    }
+    s
+}
+
+/// Decodes a Litematica `.litematic` byte slice (raw, gzip, or zlib) enforcing `max_voxels`.
+pub fn decode_litematic(raw: [u8], max_voxels: u64) -> Schematic fails { SchemError } {
+    let doc: nbt.NbtDoc = decode_nbt_checked(raw, max_voxels)?
+    decode_litematic_doc(doc, max_voxels)?
+}

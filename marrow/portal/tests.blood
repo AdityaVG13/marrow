@@ -1,0 +1,616 @@
+namespace portal
+
+@derive(Copy)
+priv struct Rng {
+    pub state: u64
+}
+
+@overflow(wrap)
+priv fn rng_next(mut r: Rng) -> u64 {
+    r.state = r.state + 0x9E37_79B9_7F4A_7C15u64
+    let z: u64 = r.state
+    let z2: u64 = (z ^ (z >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    let z3: u64 = (z2 ^ (z2 >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    z3 ^ (z3 >> 31u64)
+}
+
+priv fn rng_range_i32(mut r: Rng, lo: i32, hi: i32) -> i32 {
+    let span: u64 = (hi.to_i64() - lo.to_i64() + 1i64).to_u64()
+    (lo.to_i64() + (rng_next(mut r) % span).to_i64()).to_i32()
+}
+
+priv fn approx_f64(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+priv fn make_frame_grid(
+    gw: u32,
+    gh: u32,
+    ox: u32,
+    oy: u32,
+    w: u32,
+    h: u32,
+    with_corners: bool,
+) -> Vec<u8> {
+    let g: Vec<u8> = Vec.filled<u8>(gw.to_u64() * gh.to_u64(), CELL_AIR)
+    let u: u32 = 0u32
+    while u < w {
+        g[slice_index(ox + u, oy - 1u32, gw)] = CELL_FRAME
+        g[slice_index(ox + u, oy + h, gw)] = CELL_FRAME
+        u += 1u32
+    }
+    let y: u32 = 0u32
+    while y < h {
+        g[slice_index(ox - 1u32, oy + y, gw)] = CELL_FRAME
+        g[slice_index(ox + w, oy + y, gw)] = CELL_FRAME
+        y += 1u32
+    }
+    if with_corners {
+        g[slice_index(ox - 1u32, oy - 1u32, gw)] = CELL_FRAME
+        g[slice_index(ox + w, oy - 1u32, gw)] = CELL_FRAME
+        g[slice_index(ox - 1u32, oy + h, gw)] = CELL_FRAME
+        g[slice_index(ox + w, oy + h, gw)] = CELL_FRAME
+    }
+    g
+}
+
+priv fn nether_spec(require_corners: bool) -> PortalSpec {
+    let s: PortalSpec = PortalSpec.default(1u16, 0i32, -1i32)
+    s.dst_scale = 8.0f64
+    s.require_corners = require_corners
+    s
+}
+
+priv fn mk_rec(id: u32, spec_id: u16, dim: i32, axis: Axis, x: i32, y: i32, z: i32) -> PortalRecord {
+    PortalRecord {
+        id: id
+        spec_id: spec_id
+        dim: dim
+        axis: axis
+        x: x
+        y: y
+        z: z
+        width: 2u8
+        height: 3u8
+    }
+}
+
+priv fn brute_find_closest(
+    recs: [PortalRecord],
+    spec_id: u16,
+    dim: i32,
+    tx: f64,
+    ty: f64,
+    tz: f64,
+    radius: i32,
+) -> Option<PortalRecord> {
+    if radius < 0i32 {
+        return .None
+    }
+    let r: f64 = radius.to_f64()
+    let has_best: bool = false
+    let best: PortalRecord = mk_rec(0u32, 0u16, 0i32, .X, 0i32, 0i32, 0i32)
+    let best_d2: f64 = 0.0f64
+    let i: u64 = 0u64
+    while i < recs.len() {
+        let rec: PortalRecord = recs[i]
+        if rec.spec_id == spec_id && rec.dim == dim {
+            let dx: f64 = rec.x.to_f64() - tx
+            let dz: f64 = rec.z.to_f64() - tz
+            if std.f64.abs(dx) <= r && std.f64.abs(dz) <= r {
+                let dy: f64 = rec.y.to_f64() - ty
+                let d2: f64 = dx * dx + dy * dy + dz * dz
+                let tie: bool = d2 == best_d2 && (
+                    rec.y < best.y
+                        || (rec.y == best.y && rec.x < best.x)
+                        || (rec.y == best.y && rec.x == best.x && rec.z < best.z)
+                        || (rec.y == best.y && rec.x == best.x && rec.z == best.z && rec.id < best.id)
+                )
+                if !has_best || d2 < best_d2 || tie {
+                    has_best = true
+                    best = rec
+                    best_d2 = d2
+                }
+            }
+        }
+        i += 1u64
+    }
+    if has_best { .Some(best) } else { .None }
+}
+
+priv fn assert_opt_rec_eq(a: Option<PortalRecord>, b: Option<PortalRecord>) {
+    match (a, b) {
+        (.None, .None) => {},
+        (.Some(ra), .Some(rb)) => assert ra == rb,
+        _ => assert false,
+    }
+}
+
+test "frame_classic_4x5_with_and_without_corners" {
+    let spec_opt: PortalSpec = nether_spec(false)
+    let spec_req: PortalSpec = nether_spec(true)
+
+    let with_c: Vec<u8> = make_frame_grid(4u32, 5u32, 1u32, 1u32, 2u32, 3u32, true)
+    let no_c: Vec<u8> = make_frame_grid(4u32, 5u32, 1u32, 1u32, 2u32, 3u32, false)
+
+    // Every interior cell must resolve to the same (1, 1) 2x3 rectangle.
+    let seed_checks: u32 = 0u32
+    let y: u32 = 1u32
+    while y <= 3u32 {
+        let u: u32 = 1u32
+        while u <= 2u32 {
+            seed_checks += 1u32
+            let m1: PortalMatch = match_frame_slice(with_c.view_of(), 4u32, 5u32, u, y, spec_opt, .X)
+            assert m1.valid && m1.axis == .X && m1.min_u == 1i32 && m1.min_y == 1i32
+            assert m1.width == 2u8 && m1.height == 3u8
+
+            let m2: PortalMatch = match_frame_slice(with_c.view_of(), 4u32, 5u32, u, y, spec_req, .Z)
+            assert m2.valid && m2.axis == .Z && m2.min_u == 1i32 && m2.min_y == 1i32
+            assert m2.width == 2u8 && m2.height == 3u8
+
+            let m3: PortalMatch = match_frame_slice(no_c.view_of(), 4u32, 5u32, u, y, spec_opt, .X)
+            assert m3.valid && m3.width == 2u8 && m3.height == 3u8
+
+            let m4: PortalMatch = match_frame_slice(no_c.view_of(), 4u32, 5u32, u, y, spec_req, .X)
+            assert !m4.valid && m4.width == 0u8 && m4.height == 0u8
+            u += 1u32
+        }
+        y += 1u32
+    }
+
+    assert seed_checks == 6u32
+
+    // Missing any single corner fails when `require_corners == true`, passes when `false`.
+    let corners: [(u32, u32); 4] = [(0u32, 0u32), (3u32, 0u32), (0u32, 4u32), (3u32, 4u32)]
+    let ci: u64 = 0u64
+    while ci < 4u64 {
+        let g: Vec<u8> = make_frame_grid(4u32, 5u32, 1u32, 1u32, 2u32, 3u32, true)
+        let (cu, cy): (u32, u32) = corners[ci]
+        g[slice_index(cu, cy, 4u32)] = CELL_OTHER
+        assert !match_frame_slice(g.view_of(), 4u32, 5u32, 1u32, 2u32, spec_req, .X).valid
+        assert match_frame_slice(g.view_of(), 4u32, 5u32, 1u32, 2u32, spec_opt, .X).valid
+        ci += 1u64
+    }
+    assert ci == 4u64
+}
+
+test "frame_size_bounds_max_21_and_rejections" {
+    let spec: PortalSpec = nether_spec(true)
+
+    // 21x21 maximum interior (offset inside a 27x27 grid).
+    let max_g: Vec<u8> = make_frame_grid(27u32, 27u32, 3u32, 4u32, 21u32, 21u32, true)
+    let m_max: PortalMatch = match_frame_slice(max_g.view_of(), 27u32, 27u32, 15u32, 18u32, spec, .Z)
+    assert m_max.valid && m_max.axis == .Z
+    assert m_max.min_u == 3i32 && m_max.min_y == 4i32
+    assert m_max.width == 21u8 && m_max.height == 21u8
+
+    // 22x3 rejected both under default max_w=21 and oversized max_w=25 (clamped to MAX_PORTAL_DIM).
+    let wide_g: Vec<u8> = make_frame_grid(24u32, 5u32, 1u32, 1u32, 22u32, 3u32, true)
+    assert !match_frame_slice(wide_g.view_of(), 24u32, 5u32, 10u32, 2u32, spec, .X).valid
+    let big_spec: PortalSpec = nether_spec(true)
+    big_spec.max_w = 25u8
+    big_spec.max_h = 25u8
+    assert !match_frame_slice(wide_g.view_of(), 24u32, 5u32, 10u32, 2u32, big_spec, .X).valid
+
+    // 3x22 rejected.
+    let tall_g: Vec<u8> = make_frame_grid(5u32, 24u32, 1u32, 1u32, 3u32, 22u32, true)
+    assert !match_frame_slice(tall_g.view_of(), 5u32, 24u32, 2u32, 10u32, spec, .X).valid
+    assert !match_frame_slice(tall_g.view_of(), 5u32, 24u32, 2u32, 10u32, big_spec, .X).valid
+
+    // 1x3 and 2x2 rejected (below min_w=2, min_h=3).
+    let narrow_g: Vec<u8> = make_frame_grid(3u32, 5u32, 1u32, 1u32, 1u32, 3u32, true)
+    assert !match_frame_slice(narrow_g.view_of(), 3u32, 5u32, 1u32, 2u32, spec, .X).valid
+
+    let short_g: Vec<u8> = make_frame_grid(4u32, 4u32, 1u32, 1u32, 2u32, 2u32, true)
+    assert !match_frame_slice(short_g.view_of(), 4u32, 4u32, 1u32, 1u32, spec, .X).valid
+
+    // Invalid spec bounds.
+    let bad_spec: PortalSpec = nether_spec(false)
+    bad_spec.min_w = 0u8
+    let ok_g: Vec<u8> = make_frame_grid(4u32, 5u32, 1u32, 1u32, 2u32, 3u32, true)
+    assert !match_frame_slice(ok_g.view_of(), 4u32, 5u32, 1u32, 1u32, bad_spec, .X).valid
+    bad_spec.min_w = 10u8
+    bad_spec.max_w = 5u8
+    assert !match_frame_slice(ok_g.view_of(), 4u32, 5u32, 1u32, 1u32, bad_spec, .X).valid
+    bad_spec.min_w = 22u8
+    bad_spec.max_w = 25u8
+    assert !match_frame_slice(ok_g.view_of(), 4u32, 5u32, 1u32, 1u32, bad_spec, .X).valid
+}
+
+test "frame_broken_borders_obstacles_and_bounds" {
+    let spec: PortalSpec = nether_spec(false)
+
+    // Breaking top, bottom, left, or right edge rejects the portal.
+    let breaks: [(u32, u32); 4] = [(2u32, 4u32), (1u32, 0u32), (0u32, 2u32), (3u32, 3u32)]
+    let bi: u64 = 0u64
+    while bi < 4u64 {
+        let g: Vec<u8> = make_frame_grid(4u32, 5u32, 1u32, 1u32, 2u32, 3u32, false)
+        let (bu, by): (u32, u32) = breaks[bi]
+        g[slice_index(bu, by, 4u32)] = CELL_AIR
+        assert !match_frame_slice(g.view_of(), 4u32, 5u32, 1u32, 1u32, spec, .X).valid
+        g[slice_index(bu, by, 4u32)] = CELL_OTHER
+        assert !match_frame_slice(g.view_of(), 4u32, 5u32, 1u32, 1u32, spec, .X).valid
+        bi += 1u64
+    }
+
+    // Obstacle inside interior (5x5 interior) rejected regardless of seed side.
+    let obs_other: Vec<u8> = make_frame_grid(7u32, 7u32, 1u32, 1u32, 5u32, 5u32, false)
+    obs_other[slice_index(3u32, 3u32, 7u32)] = CELL_OTHER
+    assert !match_frame_slice(obs_other.view_of(), 7u32, 7u32, 1u32, 1u32, spec, .X).valid
+    assert !match_frame_slice(obs_other.view_of(), 7u32, 7u32, 4u32, 3u32, spec, .X).valid
+    assert !match_frame_slice(obs_other.view_of(), 7u32, 7u32, 5u32, 5u32, spec, .X).valid
+
+    let obs_frame: Vec<u8> = make_frame_grid(7u32, 7u32, 1u32, 1u32, 5u32, 5u32, false)
+    obs_frame[slice_index(3u32, 3u32, 7u32)] = CELL_FRAME
+    assert !match_frame_slice(obs_frame.view_of(), 7u32, 7u32, 4u32, 3u32, spec, .X).valid
+    assert !match_frame_slice(obs_frame.view_of(), 7u32, 7u32, 2u32, 2u32, spec, .X).valid
+
+    // Unknown cell byte (99) inside interior rejected.
+    let obs_unk: Vec<u8> = make_frame_grid(4u32, 5u32, 1u32, 1u32, 2u32, 3u32, false)
+    obs_unk[slice_index(2u32, 2u32, 4u32)] = 99u8
+    assert !match_frame_slice(obs_unk.view_of(), 4u32, 5u32, 1u32, 1u32, spec, .X).valid
+
+    // Non-air seed, out-of-bounds seed, truncated slice, tiny grid.
+    let ok: Vec<u8> = make_frame_grid(4u32, 5u32, 1u32, 1u32, 2u32, 3u32, true)
+    assert !match_frame_slice(ok.view_of(), 4u32, 5u32, 0u32, 0u32, spec, .X).valid
+    assert !match_frame_slice(ok.view_of(), 4u32, 5u32, 4u32, 1u32, spec, .X).valid
+    assert !match_frame_slice(ok.view_of(), 4u32, 5u32, 1u32, 5u32, spec, .X).valid
+    assert !match_frame_slice(ok.view_of(), 10u32, 10u32, 1u32, 1u32, spec, .X).valid
+    assert !match_frame_slice(ok.view_of(), 2u32, 5u32, 1u32, 1u32, spec, .X).valid
+}
+
+test "scale_coords_ratios_clamp_and_nan_safety" {
+    // 1:8 Overworld <-> Nether.
+    let (nx, nz): (f64, f64) = scale_coords(800.0f64, -160.0f64, 1.0f64, 8.0f64, DEFAULT_BORDER_HALF)
+    assert approx_f64(nx, 100.0f64, 1.0e-12f64)
+    assert approx_f64(nz, -20.0f64, 1.0e-12f64)
+
+    let (ox, oz): (f64, f64) = scale_coords(nx, nz, 8.0f64, 1.0f64, DEFAULT_BORDER_HALF)
+    assert approx_f64(ox, 800.0f64, 1.0e-12f64)
+    assert approx_f64(oz, -160.0f64, 1.0e-12f64)
+
+    // Custom 1:100.
+    let (cx, cz): (f64, f64) = scale_coords(12500.0f64, -50.0f64, 1.0f64, 100.0f64, DEFAULT_BORDER_HALF)
+    assert approx_f64(cx, 125.0f64, 1.0e-12f64)
+    assert approx_f64(cz, -0.5f64, 1.0e-12f64)
+
+    let (rx, rz): (f64, f64) = scale_coords(cx, cz, 100.0f64, 1.0f64, DEFAULT_BORDER_HALF)
+    assert approx_f64(rx, 12500.0f64, 1.0e-9f64)
+    assert approx_f64(rz, -50.0f64, 1.0e-9f64)
+
+    // World-border strict interior clamp (`-border < out < +border`).
+    let (bx, bz): (f64, f64) = scale_coords(10000.0f64, -10000.0f64, 8.0f64, 1.0f64, 1000.0f64)
+    assert bx < 1000.0f64 && bx > 999.0f64
+    assert bz > -1000.0f64 && bz < -999.0f64
+
+    // Exact boundary clamps strictly inside; interior value near border stays intact.
+    let (ex, ez): (f64, f64) = scale_coords(100.0f64, 99.5f64, 1.0f64, 1.0f64, 100.0f64)
+    assert ex < 100.0f64 && ex > 99.9f64
+    assert ez == 99.5f64
+
+    // NaN / Inf / invalid scale / invalid border safety.
+    let nan: f64 = 0.0f64 / 0.0f64
+    let pinf: f64 = 1.0f64 / 0.0f64
+    let ninf: f64 = -1.0f64 / 0.0f64
+
+    let (ax, az): (f64, f64) = scale_coords(nan, 80.0f64, 1.0f64, 8.0f64, 1000.0f64)
+    assert ax == 0.0f64 && approx_f64(az, 10.0f64, 1.0e-12f64)
+
+    let (ix, iz): (f64, f64) = scale_coords(pinf, ninf, 1.0f64, 1.0f64, 500.0f64)
+    assert std.f64.is_finite(ix) && ix < 500.0f64 && ix > 499.0f64
+    assert std.f64.is_finite(iz) && iz > -500.0f64 && iz < -499.0f64
+
+    assert scale_coords(10.0f64, 20.0f64, nan, 1.0f64, 100.0f64) == (0.0f64, 0.0f64)
+    assert scale_coords(10.0f64, 20.0f64, 1.0f64, 0.0f64, 100.0f64) == (0.0f64, 0.0f64)
+    assert scale_coords(10.0f64, 20.0f64, -1.0f64, 1.0f64, 100.0f64) == (0.0f64, 0.0f64)
+    assert scale_coords(10.0f64, 20.0f64, 1.0f64, 1.0f64, 0.0f64) == (0.0f64, 0.0f64)
+    assert scale_coords(10.0f64, 20.0f64, 1.0f64, 1.0f64, nan) == (0.0f64, 0.0f64)
+    assert scale_coords(10.0f64, 20.0f64, 1.0f64, 1.0f64, pinf) == (0.0f64, 0.0f64)
+
+    // Overflowing scale ratio clamps cleanly without NaN.
+    let (ox2, oz2): (f64, f64) = scale_coords(1.0f64, 0.0f64, 1.0e300f64, 1.0e-300f64, 250.0f64)
+    assert std.f64.is_finite(ox2) && ox2 < 250.0f64 && ox2 > 249.0f64
+    assert oz2 == 0.0f64
+}
+
+test "portal_cache_closest_tie_break_and_remove_containing" {
+    let cache: PortalCache = PortalCache.new()
+    assert PortalCache.is_empty(cache)
+    assert PortalCache.find_closest(cache, 1u16, 0i32, 0.0f64, 64.0f64, 0.0f64, 128i32) is .None
+
+    // Tie-break by lowest y first (both distance 4 from (10, 64, 20)).
+    assert PortalCache.insert(mut cache, mk_rec(1u32, 1u16, 0i32, .X, 10i32, 68i32, 20i32))
+    assert PortalCache.insert(mut cache, mk_rec(2u32, 1u16, 0i32, .X, 10i32, 60i32, 20i32))
+    // Wrong spec and wrong dim closer to origin must be ignored.
+    assert PortalCache.insert(mut cache, mk_rec(3u32, 2u16, 0i32, .X, 10i32, 64i32, 20i32))
+    assert PortalCache.insert(mut cache, mk_rec(4u32, 1u16, -1i32, .X, 10i32, 64i32, 20i32))
+
+    let best_y: Option<PortalRecord> = PortalCache.find_closest(cache, 1u16, 0i32, 10.0f64, 64.0f64, 20.0f64, 16i32)
+    match best_y {
+        .Some(r) => assert r.id == 2u32,
+        .None => assert false,
+    }
+
+    // Tie-break by lowest x, then lowest z when y matches.
+    assert PortalCache.insert(mut cache, mk_rec(10u32, 5u16, 0i32, .X, 104i32, 60i32, 0i32))
+    assert PortalCache.insert(mut cache, mk_rec(11u32, 5u16, 0i32, .X, 96i32, 60i32, 0i32))
+    match PortalCache.find_closest(cache, 5u16, 0i32, 100.0f64, 60.0f64, 0.0f64, 16i32) {
+        .Some(r) => assert r.id == 11u32,
+        .None => assert false,
+    }
+
+    assert PortalCache.insert(mut cache, mk_rec(12u32, 6u16, 0i32, .Z, 0i32, 60i32, 5i32))
+    assert PortalCache.insert(mut cache, mk_rec(13u32, 6u16, 0i32, .Z, 0i32, 60i32, -5i32))
+    match PortalCache.find_closest(cache, 6u16, 0i32, 0.0f64, 60.0f64, 0.0f64, 16i32) {
+        .Some(r) => assert r.id == 13u32,
+        .None => assert false,
+    }
+
+    // Horizontal radius square includes corners and far Y, rejects outside XZ.
+    assert PortalCache.insert(mut cache, mk_rec(20u32, 7u16, 0i32, .X, 16i32, 200i32, -16i32))
+    assert PortalCache.find_closest(cache, 7u16, 0i32, 0.0f64, 64.0f64, 0.0f64, 16i32) is .Some(_)
+    assert PortalCache.find_closest(cache, 7u16, 0i32, 0.0f64, 64.0f64, 0.0f64, 15i32) is .None
+    assert PortalCache.find_closest(cache, 7u16, 0i32, 0.0f64, 64.0f64, 0.0f64, -1i32) is .None
+    let nan: f64 = 0.0f64 / 0.0f64
+    assert PortalCache.find_closest(cache, 7u16, 0i32, nan, 64.0f64, 0.0f64, 16i32) is .None
+
+    // Updating an existing id moves it cleanly across spatial cells.
+    assert !PortalCache.insert(mut cache, mk_rec(20u32, 7u16, 0i32, .X, -300i32, 64i32, -300i32))
+    assert PortalCache.find_closest(cache, 7u16, 0i32, 0.0f64, 64.0f64, 0.0f64, 32i32) is .None
+    assert PortalCache.find_closest(cache, 7u16, 0i32, -295.0f64, 64.0f64, -295.0f64, 16i32) is .Some(_)
+
+    // remove_containing checks exact interior bounds (X and Z axes) and leaves adjacent portals intact.
+    assert PortalCache.insert(mut cache, mk_rec(30u32, 8u16, 0i32, .X, 63i32, 10i32, 5i32)) // crosses cell 0 -> 1
+    assert PortalCache.insert(mut cache, mk_rec(31u32, 8u16, 0i32, .X, 66i32, 10i32, 5i32)) // shares frame col 65
+    assert PortalCache.insert(mut cache, mk_rec(32u32, 8u16, 0i32, .Z, -65i32, 10i32, -65i32)) // crosses -2 -> -1
+
+    // Frame block at x=65 is outside both 30 ([63,65)) and 31 ([66,68)).
+    assert PortalCache.remove_containing(mut cache, 0i32, 65i32, 11i32, 5i32) == 0u32
+    // Wrong dim and wrong plane.
+    assert PortalCache.remove_containing(mut cache, -1i32, 64i32, 11i32, 5i32) == 0u32
+    assert PortalCache.remove_containing(mut cache, 0i32, 64i32, 11i32, 6i32) == 0u32
+    // Interior block in cell 1 removes portal 30 anchored in cell 0, leaving 31 intact.
+    assert PortalCache.remove_containing(mut cache, 0i32, 64i32, 12i32, 5i32) == 1u32
+    assert PortalCache.find_closest(cache, 8u16, 0i32, 66.0f64, 10.0f64, 5.0f64, 4i32) is .Some(_)
+    // Z-axis portal spanning cell boundary in negative coordinates.
+    assert PortalCache.remove_containing(mut cache, 0i32, -65i32, 10i32, -64i32) == 1u32
+    // Direct remove returns false when already gone.
+    assert !PortalCache.remove(mut cache, 30u32)
+    assert PortalCache.remove(mut cache, 31u32)
+}
+
+test "portal_cache_rehash_and_oracle_property" {
+    let cache: PortalCache = PortalCache.new()
+    let oracle: Vec<PortalRecord> = Vec.new<PortalRecord>()
+    let rng: Rng = Rng { state: 0xC0FFEE_1234_5678u64 }
+
+    // Insert 220 portals (forcing multiple bucket rehashes) and mix updates/removals.
+    let step: u32 = 0u32
+    while step < 300u32 {
+        let op: u64 = rng_next(mut rng) % 10u64
+        if op < 6u64 {
+            let id: u32 = (rng_next(mut rng) % 240u64).to_u32()
+            let spec: u16 = (rng_next(mut rng) % 3u64).to_u16()
+            let dim: i32 = rng_range_i32(mut rng, -1i32, 1i32)
+            let axis: Axis = if (rng_next(mut rng) & 1u64) == 0u64 { .X } else { .Z }
+            let x: i32 = rng_range_i32(mut rng, -400i32, 400i32)
+            let y: i32 = rng_range_i32(mut rng, -64i32, 128i32)
+            let z: i32 = rng_range_i32(mut rng, -400i32, 400i32)
+            let rec: PortalRecord = PortalRecord {
+                id: id
+                spec_id: spec
+                dim: dim
+                axis: axis
+                x: x
+                y: y
+                z: z
+                width: (2u64 + rng_next(mut rng) % 5u64).to_u8()
+                height: (3u64 + rng_next(mut rng) % 4u64).to_u8()
+            }
+            let _ins: bool = PortalCache.insert(mut cache, rec)
+            let found: bool = false
+            let i: u64 = 0u64
+            while i < oracle.len() {
+                if oracle[i].id == id {
+                    oracle[i] = rec
+                    found = true
+                }
+                i += 1u64
+            }
+            if !found {
+                oracle.push(rec)
+            }
+        } else if op < 8u64 && oracle.len() > 0u64 {
+            let idx: u64 = rng_next(mut rng) % oracle.len()
+            let id: u32 = oracle[idx].id
+            assert PortalCache.remove(mut cache, id)
+            let last: u64 = oracle.len() - 1u64
+            oracle[idx] = oracle[last]
+            let _: Option<PortalRecord> = try { .Some(oracle.pop()?) } catch { std.NotFound { .. } => .None }
+        } else if oracle.len() > 0u64 {
+            let pick: PortalRecord = oracle[rng_next(mut rng) % oracle.len()]
+            let bx: i32 = match pick.axis {
+                .X => pick.x + (rng_next(mut rng) % pick.width.to_u64()).to_i32(),
+                .Z => pick.x,
+            }
+            let by: i32 = pick.y + (rng_next(mut rng) % pick.height.to_u64()).to_i32()
+            let bz: i32 = match pick.axis {
+                .X => pick.z,
+                .Z => pick.z + (rng_next(mut rng) % pick.width.to_u64()).to_i32(),
+            }
+            let got: u32 = PortalCache.remove_containing(mut cache, pick.dim, bx, by, bz)
+            let exp: u32 = 0u32
+            let i: u64 = 0u64
+            while i < oracle.len() {
+                if PortalRecord.contains(oracle[i], pick.dim, bx, by, bz) {
+                    let last: u64 = oracle.len() - 1u64
+                    oracle[i] = oracle[last]
+                    let _: Option<PortalRecord> = try { .Some(oracle.pop()?) } catch { std.NotFound { .. } => .None }
+                    exp += 1u32
+                } else {
+                    i += 1u64
+                }
+            }
+            assert got == exp
+        }
+        assert PortalCache.len(cache) == oracle.len()
+        step += 1u32
+    }
+
+    // Verify 60 queries across small (grid walk) and huge (linear fallback) radii.
+    let q: u32 = 0u32
+    while q < 60u32 {
+        let spec: u16 = (rng_next(mut rng) % 3u64).to_u16()
+        let dim: i32 = rng_range_i32(mut rng, -1i32, 1i32)
+        let tx: f64 = rng_range_i32(mut rng, -420i32, 420i32).to_f64()
+        let ty: f64 = rng_range_i32(mut rng, -64i32, 128i32).to_f64()
+        let tz: f64 = rng_range_i32(mut rng, -420i32, 420i32).to_f64()
+        let rad: i32 = if q < 45u32 { rng_range_i32(mut rng, 0i32, 180i32) } else { 100000i32 }
+        let a: Option<PortalRecord> = PortalCache.find_closest(cache, spec, dim, tx, ty, tz, rad)
+        let b: Option<PortalRecord> = brute_find_closest(oracle.view_of(), spec, dim, tx, ty, tz, rad)
+        assert_opt_rec_eq(a, b)
+        q += 1u32
+    }
+
+    PortalCache.clear(mut cache)
+    assert PortalCache.is_empty(cache)
+}
+
+test "find_safe_pad_selection_and_edges" {
+    let sx: u32 = 6u32
+    let sy: u32 = 6u32
+    let sz: u32 = 6u32
+    let solid: Vec<u8> = Vec.filled<u8>((sx * sy * sz).to_u64(), 0u8)
+
+    // No floor anywhere -> None.
+    assert find_safe_pad(solid.view_of(), sx, sy, sz, 3u32, 2u32, 3u32, 0u32, 5u32) is .None
+
+    // Place a floor at (2, 1, 2) with ceiling at (2, 3, 2) -> only 1-tall air gap -> rejected.
+    solid[voxel_index_yzx(2u32, 1u32, 2u32, sx, sz)] = 1u8
+    solid[voxel_index_yzx(2u32, 3u32, 2u32, sx, sz)] = 1u8
+    // Note: above (2, 3, 2) is (2, 4, 2) and (2, 5, 2) air, so cap max_y_pad = 3 to test rejection!
+    assert find_safe_pad(solid.view_of(), sx, sy, sz, 2u32, 2u32, 2u32, 1u32, 3u32) is .None
+
+    // Valid pad at (2, 4, 2) when max_y_pad allows 4.
+    assert find_safe_pad(solid.view_of(), sx, sy, sz, 2u32, 2u32, 2u32, 1u32, 5u32) is .Some((2u32, 4u32, 2u32))
+
+    // Two equidistant valid pads at (1, 1, 3) and (5, 1, 3) from prefer (3, 1, 3) -> lowest x wins.
+    solid[voxel_index_yzx(1u32, 0u32, 3u32, sx, sz)] = 1u8
+    solid[voxel_index_yzx(5u32, 0u32, 3u32, sx, sz)] = 1u8
+    assert find_safe_pad(solid.view_of(), sx, sy, sz, 3u32, 1u32, 3u32, 0u32, 3u32) is .Some((1u32, 1u32, 3u32))
+
+    // Closer pad at (5, 1, 3) when prefer is (4, 1, 3).
+    assert find_safe_pad(solid.view_of(), sx, sy, sz, 4u32, 1u32, 3u32, 0u32, 3u32) is .Some((5u32, 1u32, 3u32))
+
+    // Inverted y bounds, truncated slice, tiny sy, and huge out-of-box prefer coords (no overflow).
+    assert find_safe_pad(solid.view_of(), sx, sy, sz, 3u32, 1u32, 3u32, 4u32, 2u32) is .None
+    assert find_safe_pad(solid.view_of(), sx, 2u32, sz, 3u32, 1u32, 3u32, 0u32, 1u32) is .None
+    assert find_safe_pad(solid.view_of(), 10u32, 10u32, 10u32, 0u32, 1u32, 0u32, 0u32, 9u32) is .None
+    assert find_safe_pad(solid.view_of(), sx, sy, sz, 0xFFFF_FFFFu32, 1u32, 0xFFFF_FFFFu32, 0u32, 3u32) is .Some((5u32, 1u32, 3u32))
+}
+
+test "portal_rider_charge_creative_and_ping_pong" {
+    // Survival 80-tick charge.
+    let r: PortalRider = PortalRider.new()
+    let t: u16 = 1u16
+    while t < 80u16 {
+        assert !step_rider(mut r, true, 1u16, 80u16, 10u16, false)
+        assert r.in_portal && r.charge == t && r.cooldown == 0u16 && r.last_spec == 1u16
+        t += 1u16
+    }
+    assert step_rider(mut r, true, 1u16, 80u16, 10u16, false)
+    assert r.in_portal && r.charge == 0u16 && r.cooldown == 10u16
+
+    // Staying inside exit portal never triggers and never drains cooldown.
+    let stay: u32 = 0u32
+    while stay < 200u32 {
+        assert !step_rider(mut r, true, 1u16, 80u16, 10u16, false)
+        assert !step_rider(mut r, true, 1u16, 80u16, 10u16, true)
+        assert r.cooldown == 10u16 && r.charge == 0u16
+        stay += 1u32
+    }
+
+    // Leave for 9 ticks -> cooldown reaches 1; briefly stepping back in pauses cooldown.
+    let out: u16 = 0u16
+    while out < 9u16 {
+        assert !step_rider(mut r, false, 1u16, 80u16, 10u16, false)
+        out += 1u16
+    }
+    assert !r.in_portal && r.cooldown == 1u16
+    assert !step_rider(mut r, true, 1u16, 80u16, 10u16, true)
+    assert r.in_portal && r.cooldown == 1u16 && r.charge == 0u16
+
+    // 10th tick outside clears cooldown; creative mode then triggers on the very first tick inside.
+    assert !step_rider(mut r, false, 1u16, 80u16, 10u16, false)
+    assert r.cooldown == 0u16
+    assert step_rider(mut r, true, 1u16, 80u16, 10u16, true)
+    assert r.cooldown == 10u16 && r.charge == 0u16
+
+    // Stepping out mid-charge resets charge.
+    let r2: PortalRider = PortalRider.new()
+    assert !step_rider(mut r2, true, 1u16, 80u16, 10u16, false)
+    assert !step_rider(mut r2, true, 1u16, 80u16, 10u16, false)
+    assert r2.charge == 2u16
+    assert !step_rider(mut r2, false, 1u16, 80u16, 10u16, false)
+    assert !r2.in_portal && r2.charge == 0u16
+
+    // Switching portal spec mid-charge resets accumulated charge.
+    assert !step_rider(mut r2, true, 1u16, 80u16, 10u16, false)
+    assert !step_rider(mut r2, true, 1u16, 80u16, 10u16, false)
+    assert r2.charge == 2u16
+    assert !step_rider(mut r2, true, 2u16, 80u16, 10u16, false)
+    assert r2.last_spec == 2u16 && r2.charge == 1u16
+
+    // charge_ticks = 0 triggers on tick 1; u16::MAX does not overflow.
+    let r3: PortalRider = PortalRider.new()
+    assert step_rider(mut r3, true, 3u16, 0u16, 5u16, false)
+    assert r3.cooldown == 5u16
+
+    let r4: PortalRider = PortalRider { in_portal: true, charge: 65534u16, cooldown: 0u16, last_spec: 1u16 }
+    assert step_rider(mut r4, true, 1u16, 65535u16, 10u16, false)
+    assert r4.charge == 0u16 && r4.cooldown == 10u16
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_hot_paths(
+    frame: [u8],
+    spec: PortalSpec,
+    cache: PortalCache,
+    solid: [u8],
+    mut rider: PortalRider,
+) -> (bool, f64, bool, bool, bool) {
+    let m: PortalMatch = match_frame_slice(frame, 4u32, 5u32, 1u32, 2u32, spec, .X)
+    let (sx, _sz): (f64, f64) = scale_coords(800.0f64, -160.0f64, 1.0f64, 8.0f64, DEFAULT_BORDER_HALF)
+    let found_grid: bool =
+        PortalCache.find_closest(cache, 1u16, -1i32, 98.0f64, 64.0f64, -22.0f64, 16i32) is .Some(_)
+    let found_portal: bool = found_grid
+        && PortalCache.find_closest(cache, 1u16, -1i32, 98.0f64, 64.0f64, -22.0f64, 10000i32) is .Some(_)
+    let found_pad: bool =
+        find_safe_pad(solid, 3u32, 3u32, 3u32, 1u32, 1u32, 1u32, 1u32, 1u32) is .Some(_)
+    let triggered: bool = step_rider(mut rider, true, 1u16, 80u16, 10u16, true)
+    (m.valid, sx, found_portal, found_pad, triggered)
+}
+
+test "zero_alloc_hot_path_budget" {
+    let frame: Vec<u8> = make_frame_grid(4u32, 5u32, 1u32, 1u32, 2u32, 3u32, true)
+    let spec: PortalSpec = nether_spec(true)
+    let cache: PortalCache = PortalCache.new()
+    assert PortalCache.insert(mut cache, mk_rec(1u32, 1u16, -1i32, .X, 100i32, 64i32, -20i32))
+    let k: u32 = 2u32
+    while k <= 12u32 {
+        assert PortalCache.insert(mut cache, mk_rec(k, 1u16, -1i32, .X, (k * 100u32).to_i32(), 64i32, -20i32))
+        k += 1u32
+    }
+    let solid: Vec<u8> = Vec.filled<u8>(27u64, 0u8)
+    solid[voxel_index_yzx(1u32, 0u32, 1u32, 3u32, 3u32)] = 1u8
+    let rider: PortalRider = PortalRider.new()
+
+    let (ok_frame, sx, ok_portal, ok_pad, ok_trig): (bool, f64, bool, bool, bool) =
+        zero_alloc_hot_paths(frame.view_of(), spec, cache, solid.view_of(), mut rider)
+    assert ok_frame
+    assert approx_f64(sx, 100.0f64, 1.0e-12f64)
+    assert ok_portal
+    assert ok_pad
+    assert ok_trig
+    assert rider.cooldown == 10u16
+}

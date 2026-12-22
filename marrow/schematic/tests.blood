@@ -1,0 +1,708 @@
+namespace schematic
+
+priv fn push_u16_le(mut o: std.bytes.Bytes, v: u16) {
+    o.push_byte((v & 0xFFu16).to_u8())
+    o.push_byte((v >> 8u16).to_u8())
+}
+
+priv fn push_u32_le(mut o: std.bytes.Bytes, v: u32) {
+    o.push_byte((v & 0xFFu32).to_u8())
+    o.push_byte(((v >> 8u32) & 0xFFu32).to_u8())
+    o.push_byte(((v >> 16u32) & 0xFFu32).to_u8())
+    o.push_byte(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn wrap_gzip_stored(src: [u8]) -> Vec<u8> {
+    let o: std.bytes.Bytes = std.bytes.Bytes.new()
+    o.push_byte(0x1Fu8)
+    o.push_byte(0x8Bu8)
+    o.push_byte(8u8)
+    o.push_byte(0u8)
+    push_u32_le(mut o, 0u32)
+    o.push_byte(0u8)
+    o.push_byte(255u8)
+    let n: u64 = src.len()
+    let i: u64 = 0u64
+    loop {
+        let rem: u64 = n - i
+        let take: u64 = if rem > 65535u64 { 65535u64 } else { rem }
+        let last: bool = i + take >= n
+        o.push_byte(if last { 1u8 } else { 0u8 })
+        let tl: u16 = take.to_u16()
+        push_u16_le(mut o, tl)
+        push_u16_le(mut o, ~tl)
+        if take > 0u64 {
+            o.push_bytes(src[i..i + take])
+        }
+        i += take
+        if last { break }
+    }
+    push_u32_le(mut o, std.hash.crc32_from(0u32, src))
+    push_u32_le(mut o, (src.len() & 0xFFFF_FFFFu64).to_u32())
+    o.into_vec()
+}
+
+priv fn make_numbered_state(n: u32) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("marrow:block_")
+    let digits: Vec<u8> = Vec.new<u8>()
+    let v: u32 = n
+    if v == 0u32 {
+        digits.push('0')
+    } else {
+        while v > 0u32 {
+            digits.push((48u32 + (v % 10u32)).to_u8())
+            v = v / 10u32
+        }
+    }
+    let i: u64 = digits.len()
+    while i > 0u64 {
+        i -= 1u64
+        b.push_byte(digits[i])
+    }
+    finish_bytes_str(b)
+}
+
+priv fn sponge_err(raw: [u8], max_voxels: u64) -> Option<SchemError> {
+    try {
+        let _: Schematic = decode_sponge(raw, max_voxels)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+priv fn structure_err(raw: [u8], max_voxels: u64) -> Option<SchemError> {
+    try {
+        let _: Schematic = decode_structure_nbt(raw, max_voxels)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+priv fn litematic_err(raw: [u8], max_voxels: u64) -> Option<SchemError> {
+    try {
+        let _: Schematic = decode_litematic(raw, max_voxels)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+priv fn auto_err(raw: [u8], max_voxels: u64) -> Option<SchemError> {
+    try {
+        let _: Schematic = decode_schematic_auto(raw, max_voxels)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+priv fn new_err(w: u16, h: u16, l: u16, max_voxels: u64) -> Option<SchemError> {
+    try {
+        let _: Schematic = Schematic.with_limit(w, h, l, max_voxels)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+priv fn put_xyz(mut doc: nbt.NbtDoc, parent: u32, key: str, x: i32, y: i32, z: i32) {
+    let c: u32 = doc.new_compound()
+    let _: u32 = doc.put_int(c, "x", x)
+    let _: u32 = doc.put_int(c, "y", y)
+    let _: u32 = doc.put_int(c, "z", z)
+    let _: bool = doc.put_child(parent, key, c)
+}
+
+test "sponge v2 round-trip including multi-byte varint palette indices and gzip" {
+    // 10 * 4 * 5 = 200 voxels, 160 distinct palette entries (indices >= 128 use 2-byte VarInts).
+    let s: Schematic = Schematic.new(10u16, 4u16, 5u16)?
+    s.offset_x = -3i32
+    s.offset_y = 12i32
+    s.offset_z = 7i32
+    s.data_version = 3953i32
+
+    let k: u32 = 1u32
+    while k < 160u32 {
+        let st: str = make_numbered_state(k)
+        let id: u16 = s.intern_state(st)?
+        assert id == k.to_u16()
+        k += 1u32
+    }
+    // Re-interning an existing state returns the same index.
+    assert s.intern_state("marrow:block_159")? == 159u16
+    assert s.intern_state("minecraft:air")? == 0u16
+
+    // Populate in YZX order across indices 0..159.
+    let y: u16 = 0u16
+    while y < 4u16 {
+        let z: u16 = 0u16
+        while z < 5u16 {
+            let x: u16 = 0u16
+            while x < 10u16 {
+                let lin: u32 = (y.to_u32() * 5u32 + z.to_u32()) * 10u32 + x.to_u32()
+                let pid: u16 = (lin % 160u32).to_u16()
+                s.set(x, y, z, pid)
+                x += 1u16
+            }
+            z += 1u16
+        }
+        y += 1u16
+    }
+    // Out-of-bounds set ignored; out-of-bounds get returns 0 / air.
+    s.set(10u16, 0u16, 0u16, 1u16)
+    s.set(0u16, 0u16, 0u16, 999u16)
+    assert s.get(10u16, 0u16, 0u16) == 0u16
+    assert s.state_at(10u16, 0u16, 0u16) == "minecraft:air"
+    assert s.non_air_count() == 198u64
+
+    let raw: Vec<u8> = encode_sponge_v2(s)
+    let dec: Schematic = decode_sponge(raw.view_of(), 1000u64)?
+    assert dec.width == 10u16 && dec.height == 4u16 && dec.length == 5u16
+    assert dec.offset_x == -3i32 && dec.offset_y == 12i32 && dec.offset_z == 7i32
+    assert dec.data_version == 3953i32
+    assert dec.palette.len() == 160u64
+    assert dec.non_air_count() == 198u64
+    assert Schematic.diff_count(s, dec) == 0u64
+    // Spot-check indices 128 and 159 (multi-byte VarInts).
+    assert dec.state_at(8u16, 2u16, 2u16) == "marrow:block_128"
+    assert dec.state_at(9u16, 3u16, 0u16) == "marrow:block_159"
+
+    // Gzip-wrapped decode via `decode_sponge` and `decode_schematic_auto`.
+    let gz: Vec<u8> = wrap_gzip_stored(raw.view_of())
+    let dec_gz: Schematic = decode_schematic_auto(gz.view_of(), 1000u64)?
+    assert Schematic.diff_count(s, dec_gz) == 0u64
+}
+
+test "sponge v3 nested schematic decode with sparse palette" {
+    let doc: nbt.NbtDoc = nbt.NbtDoc.new()
+    let inner: u32 = doc.new_compound()
+    let _: u32 = doc.put_int(inner, "Version", 3i32)
+    let _: u32 = doc.put_int(inner, "DataVersion", 4082i32)
+    let _: u32 = doc.put_short(inner, "Width", 2i16)
+    let _: u32 = doc.put_short(inner, "Height", 2i16)
+    let _: u32 = doc.put_short(inner, "Length", 1i16)
+    let off: [i32; 3] = [4i32, -2i32, 9i32]
+    let _: u32 = doc.put_int_array(inner, "Offset", off)
+
+    let blocks: u32 = doc.new_compound()
+    let pal: u32 = doc.new_compound()
+    let _: u32 = doc.put_int(pal, "minecraft:air", 0i32)
+    let _: u32 = doc.put_int(pal, "minecraft:obsidian", 5i32)
+    let _: u32 = doc.put_int(pal, "minecraft:diamond_block", 200i32)
+    let _: bool = doc.put_child(blocks, "Palette", pal)
+
+    // YZX: (0,0,0)=0, (1,0,0)=5, (0,1,0)=200 (0xC8 0x01), (1,1,0)=0
+    let bdata: [u8; 5] = [0u8, 5u8, 0xC8u8, 0x01u8, 0u8]
+    let _: u32 = doc.put_byte_array(blocks, "Data", bdata)
+    let _: bool = doc.put_child(inner, "Blocks", blocks)
+    let _: bool = doc.put_child(doc.root, "Schematic", inner)
+
+    let raw: Vec<u8> = nbt.encode_nbt(doc)
+    let s: Schematic = decode_schematic_auto(raw.view_of(), 64u64)?
+    assert s.width == 2u16 && s.height == 2u16 && s.length == 1u16
+    assert s.offset_x == 4i32 && s.offset_y == -2i32 && s.offset_z == 9i32
+    assert s.data_version == 4082i32
+    assert s.palette.len() == 3u64
+    assert s.state_at(0u16, 0u16, 0u16) == "minecraft:air"
+    assert s.state_at(1u16, 0u16, 0u16) == "minecraft:obsidian"
+    assert s.state_at(0u16, 1u16, 0u16) == "minecraft:diamond_block"
+    assert s.state_at(1u16, 1u16, 0u16) == "minecraft:air"
+    assert s.non_air_count() == 2u64
+
+    // 3-byte VarInt (20000 = 0x4E20 -> [0xA0, 0x9C, 0x01])
+    let d3: nbt.NbtDoc = nbt.NbtDoc.new()
+    let in3: u32 = d3.new_compound()
+    let _: u32 = d3.put_int(in3, "Version", 3i32)
+    let _: u32 = d3.put_short(in3, "Width", 1i16)
+    let _: u32 = d3.put_short(in3, "Height", 1i16)
+    let _: u32 = d3.put_short(in3, "Length", 1i16)
+    let b3: u32 = d3.new_compound()
+    let p3: u32 = d3.new_compound()
+    let _: u32 = d3.put_int(p3, "minecraft:emerald_block", 20000i32)
+    let _: bool = d3.put_child(b3, "Palette", p3)
+    let _: u32 = d3.put_byte_array(b3, "Data", [0xA0u8, 0x9Cu8, 0x01u8])
+    let _: bool = d3.put_child(in3, "Blocks", b3)
+    let _: bool = d3.put_child(d3.root, "Schematic", in3)
+    let s3: Schematic = decode_sponge(nbt.encode_nbt(d3).view_of(), 16u64)?
+    assert s3.state_at(0u16, 0u16, 0u16) == "minecraft:emerald_block"
+}
+
+test "vanilla structure nbt round-trip with canonicalized sorted properties and air skip" {
+    let s: Schematic = Schematic.new(3u16, 2u16, 4u16)?
+    s.data_version = 3953i32
+    // Deliberately supply unsorted properties to verify canonicalization.
+    let furnace: u16 = s.intern_state("minecraft:furnace[lit=true,facing=north]")?
+    let stairs: u16 = s.intern_state("minecraft:oak_stairs[waterlogged=false,shape=straight,half=bottom,facing=east]")?
+    let stone: u16 = s.intern_state("minecraft:stone")?
+    s.set(0u16, 0u16, 0u16, stone)
+    s.set(2u16, 1u16, 3u16, furnace)
+    s.set(1u16, 0u16, 2u16, stairs)
+
+    let encoded: Vec<u8> = encode_structure_nbt(s)
+    // Verify `blocks` list omitted `minecraft:air` (only 3 entries, not 24).
+    let raw_doc: nbt.NbtDoc = nbt.decode_nbt(encoded.view_of(), 64u32, 4096u32)?
+    let blist: u32 = raw_doc.get_field(raw_doc.root, "blocks") ?? nbt.NO_NODE
+    assert raw_doc.list_len(blist) == 3u32
+
+    let dec: Schematic = decode_schematic_auto(encoded.view_of(), 256u64)?
+    assert dec.width == 3u16 && dec.height == 2u16 && dec.length == 4u16
+    assert dec.data_version == 3953i32
+    assert dec.non_air_count() == 3u64
+    assert dec.state_at(0u16, 0u16, 0u16) == "minecraft:stone"
+    assert dec.state_at(2u16, 1u16, 3u16) == "minecraft:furnace[facing=north,lit=true]"
+    assert dec.state_at(1u16, 0u16, 2u16) == "minecraft:oak_stairs[facing=east,half=bottom,shape=straight,waterlogged=false]"
+    assert dec.state_at(1u16, 1u16, 1u16) == "minecraft:air"
+
+    // Re-encode after canonicalization and verify exact diff_count == 0.
+    let re: Vec<u8> = encode_structure_nbt(dec)
+    let dec2: Schematic = decode_structure_nbt(re.view_of(), 256u64)?
+    assert Schematic.diff_count(dec, dec2) == 0u64
+
+    // All-air structure round-trip (empty `palette` and `blocks`).
+    let empty: Schematic = Schematic.new(2u16, 2u16, 2u16)?
+    let empty_enc: Vec<u8> = encode_structure_nbt(empty)
+    let empty_dec: Schematic = decode_structure_nbt(empty_enc.view_of(), 64u64)?
+    assert empty_dec.width == 2u16 && empty_dec.height == 2u16 && empty_dec.length == 2u16
+    assert empty_dec.non_air_count() == 0u64
+    assert Schematic.diff_count(empty, empty_dec) == 0u64
+}
+
+priv fn add_litematic_area(
+    mut doc: nbt.NbtDoc,
+    areas_comp: u32,
+    name: str,
+    px: i32,
+    py: i32,
+    pz: i32,
+    sx: i32,
+    sy: i32,
+    sz: i32,
+    pal_count: u32,
+    packed: [i64],
+) {
+    let area: u32 = doc.new_compound()
+    put_xyz(mut doc, area, "Position", px, py, pz)
+    put_xyz(mut doc, area, "Size", sx, sy, sz)
+    let pal: u32 = doc.new_list(nbt.TAG_COMPOUND)
+    let i: u32 = 0u32
+    while i < pal_count {
+        let entry: u32 = doc.new_compound()
+        if i == 0u32 {
+            let _: u32 = doc.put_string(entry, "Name", "minecraft:air")
+        } else {
+            let st: str = make_numbered_state(i)
+            let _: u32 = doc.put_string(entry, "Name", st)
+        }
+        let _: bool = doc.list_push(pal, entry)
+        i += 1u32
+    }
+    let _: bool = doc.put_child(area, "BlockStatePalette", pal)
+    let _: u32 = doc.put_long_array(area, "BlockStates", packed)
+    let _: bool = doc.put_child(areas_comp, name, area)
+}
+
+test "litematic odd bit widths 3 5 7 crossing 64-bit word boundaries and negative size" {
+    assert litematic_bits_per_entry(1u64) == 2u32
+    assert litematic_bits_per_entry(4u64) == 2u32
+    assert litematic_bits_per_entry(5u64) == 3u32
+    assert litematic_bits_per_entry(8u64) == 3u32
+    assert litematic_bits_per_entry(17u64) == 5u32
+    assert litematic_bits_per_entry(32u64) == 5u32
+    assert litematic_bits_per_entry(65u64) == 7u32
+    assert litematic_bits_per_entry(128u64) == 7u32
+
+    // Hand-computed cross-word vectors including negative `i64` (bit 63 = sign bit set).
+    let sign_bit: i64 = (1u64 << 63u64).to_i64()
+    assert unpack_litematic_bits([sign_bit, 2i64], 3u32, 21u64) == 5u32
+    assert unpack_litematic_bits([sign_bit, 2i64], 3u32, 22u64) == 0u32
+    assert unpack_litematic_bits([(0xBu64 << 60u64).to_i64(), 1i64], 5u32, 12u64) == 27u32
+    assert unpack_litematic_bits([sign_bit, 42i64], 7u32, 9u64) == 85u32
+    assert unpack_litematic_bits([0i64], 0u32, 0u64) == 0u32
+    assert unpack_litematic_bits([0i64], 33u32, 0u64) == 0u32
+    assert unpack_litematic_bits([0i64], 3u32, 999u64) == 0u32
+
+    // Test exact pack/unpack + full decode for odd bit widths 3 (pal=6), 5 (pal=20), 7 (pal=90).
+    // Each area has 5 * 3 * 5 = 75 voxels -> 225, 375, 525 bits (all cross multiple 64-bit boundaries).
+    let pal_sizes: [u32; 3] = [6u32, 20u32, 90u32]
+    let exp_bits: [u32; 3] = [3u32, 5u32, 7u32]
+    let c: u64 = 0u64
+    while c < 3u64 {
+        let pcnt: u32 = pal_sizes[c]
+        let bits: u32 = exp_bits[c]
+        let vals: Vec<u32> = Vec.with_capacity<u32>(75u64)
+        let i: u32 = 0u32
+        while i < 75u32 {
+            vals.push((i * 13u32 + 3u32) % pcnt)
+            i += 1u32
+        }
+        let packed: Vec<i64> = pack_litematic_bits(vals.view_of(), bits)
+        assert packed.len() == (75u64 * bits.to_u64() + 63u64) / 64u64
+        let j: u64 = 0u64
+        while j < 75u64 {
+            assert unpack_litematic_bits(packed.view_of(), bits, j) == vals[j]
+            j += 1u64
+        }
+
+        let doc: nbt.NbtDoc = nbt.NbtDoc.new()
+        let _: u32 = doc.put_int(doc.root, "Version", 6i32)
+        let _: u32 = doc.put_int(doc.root, "MinecraftDataVersion", 3465i32)
+        let meta: u32 = doc.new_compound()
+        put_xyz(mut doc, meta, "EnclosingSize", 5i32, 3i32, 5i32)
+        let _: bool = doc.put_child(doc.root, "Metadata", meta)
+        let areas: u32 = doc.new_compound()
+        add_litematic_area(mut doc, areas, "Main", 0i32, 0i32, 0i32, 5i32, 3i32, 5i32, pcnt, packed.view_of())
+        let _: bool = doc.put_child(doc.root, "Regions", areas)
+
+        let raw: Vec<u8> = nbt.encode_nbt(doc)
+        let s: Schematic = decode_litematic(raw.view_of(), 512u64)?
+        assert s.width == 5u16 && s.height == 3u16 && s.length == 5u16
+        assert s.data_version == 3465i32
+        let y: u16 = 0u16
+        while y < 3u16 {
+            let z: u16 = 0u16
+            while z < 5u16 {
+                let x: u16 = 0u16
+                while x < 5u16 {
+                    let lin: u64 = (y.to_u64() * 5u64 + z.to_u64()) * 5u64 + x.to_u64()
+                    let want: u32 = vals[lin]
+                    let want_str: str = if want == 0u32 { "minecraft:air" } else { make_numbered_state(want) }
+                    assert s.state_at(x, y, z) == want_str
+                    x += 1u16
+                }
+                z += 1u16
+            }
+            y += 1u16
+        }
+        c += 1u64
+    }
+
+    // Negative `Size` axes + multi-area merge:
+    // Area A: Position (0, 0, 0), Size (-3, 2, -2) -> min (-2, 0, -1), abs (3, 2, 2), max (0, 1, 0)
+    // Area B: Position (1, 0, -1), Size (2, 1, 2) -> min (1, 0, -1), abs (2, 1, 2), max (2, 0, 0)
+    // Merged global bounds: min (-2, 0, -1), max (2, 1, 0), EnclosingSize (5, 2, 2).
+    let a_vals: Vec<u32> = Vec.filled<u32>(12u64, 0u32)
+    // (lx=0, ly=0, lz=0) -> local index 0 -> world (-2, 0, -1) -> schem (0, 0, 0)
+    a_vals[0u64] = 1u32
+    // (lx=2, ly=1, lz=1) -> (1*2 + 1)*3 + 2 = 11 -> world (0, 1, 0) -> schem (2, 1, 1)
+    a_vals[11u64] = 2u32
+    let a_packed: Vec<i64> = pack_litematic_bits(a_vals.view_of(), 2u32)
+
+    let b_vals: Vec<u32> = Vec.filled<u32>(4u64, 0u32)
+    // (lx=1, ly=0, lz=1) -> (0*2 + 1)*2 + 1 = 3 -> world (2, 0, 0) -> schem (4, 0, 1)
+    b_vals[3u64] = 1u32
+    let b_packed: Vec<i64> = pack_litematic_bits(b_vals.view_of(), 2u32)
+
+    let mdoc: nbt.NbtDoc = nbt.NbtDoc.new()
+    let _: u32 = mdoc.put_int(mdoc.root, "Version", 7i32)
+    let mmeta: u32 = mdoc.new_compound()
+    put_xyz(mut mdoc, mmeta, "EnclosingSize", 5i32, 2i32, 2i32)
+    let _: bool = mdoc.put_child(mdoc.root, "Metadata", mmeta)
+    let mareas: u32 = mdoc.new_compound()
+    add_litematic_area(mut mdoc, mareas, "West", 0i32, 0i32, 0i32, -3i32, 2i32, -2i32, 3u32, a_packed.view_of())
+    add_litematic_area(mut mdoc, mareas, "East", 1i32, 0i32, -1i32, 2i32, 1i32, 2i32, 2u32, b_packed.view_of())
+    let _: bool = mdoc.put_child(mdoc.root, "Regions", mareas)
+
+    let mraw: Vec<u8> = wrap_gzip_stored(nbt.encode_nbt(mdoc).view_of())
+    let ms: Schematic = decode_schematic_auto(mraw.view_of(), 512u64)?
+    assert ms.width == 5u16 && ms.height == 2u16 && ms.length == 2u16
+    assert ms.offset_x == -2i32 && ms.offset_y == 0i32 && ms.offset_z == -1i32
+    assert ms.non_air_count() == 3u64
+    assert ms.state_at(0u16, 0u16, 0u16) == "marrow:block_1"
+    assert ms.state_at(2u16, 1u16, 1u16) == "marrow:block_2"
+    assert ms.state_at(4u16, 0u16, 1u16) == "marrow:block_1"
+}
+
+test "rotate_y 4x identity mirror_x 2x identity and diff_count" {
+    let s: Schematic = Schematic.new(3u16, 2u16, 5u16)?
+    s.offset_x = -4i32
+    s.offset_y = 6i32
+    s.offset_z = 2i32
+    s.data_version = 3953i32
+    let st1: u16 = s.intern_state("minecraft:stone")?
+    let st2: u16 = s.intern_state("minecraft:gold_block")?
+    let st3: u16 = s.intern_state("minecraft:iron_block")?
+    s.set(0u16, 0u16, 0u16, st1)
+    s.set(2u16, 1u16, 0u16, st2)
+    s.set(1u16, 0u16, 4u16, st3)
+
+    let r1: Schematic = s.rotate_y(1i32)
+    assert r1.width == 5u16 && r1.height == 2u16 && r1.length == 3u16
+    // (x=2, y=1, z=0) with (w=3, l=5) -> (nx = 5-1-0 = 4, y=1, nz = 2)
+    assert r1.state_at(4u16, 1u16, 2u16) == "minecraft:gold_block"
+    // (x=1, y=0, z=4) -> (nx = 0, y=0, nz = 1)
+    assert r1.state_at(0u16, 0u16, 1u16) == "minecraft:iron_block"
+
+    let r2: Schematic = r1.rotate_y(1i32)
+    let r3: Schematic = r2.rotate_y(1i32)
+    let r4: Schematic = r3.rotate_y(1i32)
+    assert r4.width == s.width && r4.height == s.height && r4.length == s.length
+    assert r4.offset_x == s.offset_x && r4.offset_y == s.offset_y && r4.offset_z == s.offset_z
+    assert r4.data_version == s.data_version
+    assert Schematic.diff_count(s, r4) == 0u64
+
+    // Negative rotation: `rotate_y(-1)` equals `rotate_y(3)`.
+    let rm1: Schematic = s.rotate_y(-1i32)
+    assert Schematic.diff_count(r3, rm1) == 0u64
+    assert Schematic.diff_count(s, r1.rotate_y(-1i32)) == 0u64
+
+    // `mirror_x` 2x == identity.
+    let m1: Schematic = s.mirror_x()
+    assert m1.state_at(2u16, 0u16, 0u16) == "minecraft:stone"
+    assert m1.state_at(0u16, 1u16, 0u16) == "minecraft:gold_block"
+    assert m1.state_at(1u16, 0u16, 4u16) == "minecraft:iron_block"
+    let m2: Schematic = m1.mirror_x()
+    assert m2.offset_x == s.offset_x && m2.offset_y == s.offset_y && m2.offset_z == s.offset_z
+    assert Schematic.diff_count(s, m2) == 0u64
+
+    // `diff_count` ignores palette permutation and counts different blocks and non-air outside bounds.
+    let other: Schematic = Schematic.new(4u16, 2u16, 5u16)?
+    let o_iron: u16 = other.intern_state("minecraft:iron_block")?
+    let o_gold: u16 = other.intern_state("minecraft:gold_block")?
+    let o_stone: u16 = other.intern_state("minecraft:stone")?
+    other.set(0u16, 0u16, 0u16, o_stone)
+    other.set(2u16, 1u16, 0u16, o_gold)
+    other.set(1u16, 0u16, 4u16, o_iron)
+    assert Schematic.diff_count(s, other) == 0u64
+    // Flip one block inside overlap and add one non-air block outside `s`'s width.
+    other.set(0u16, 0u16, 0u16, o_iron)
+    other.set(3u16, 1u16, 2u16, o_stone)
+    assert Schematic.diff_count(s, other) == 2u64
+    assert Schematic.diff_count(other, s) == 2u64
+}
+
+test "max_voxels bomb guard out-of-range palette varint overflow and malformed inputs" {
+    // Constructor `max_voxels` guard.
+    assert new_err(100u16, 100u16, 100u16, 999_999u64) == .Some(SchemError.TooLarge)
+
+    // Sponge v2 bomb guard: declares 500 x 500 x 500 = 125M voxels in tiny NBT.
+    let bomb: nbt.NbtDoc = nbt.NbtDoc.new()
+    let _: u32 = bomb.put_int(bomb.root, "Version", 2i32)
+    let _: u32 = bomb.put_short(bomb.root, "Width", 500i16)
+    let _: u32 = bomb.put_short(bomb.root, "Height", 500i16)
+    let _: u32 = bomb.put_short(bomb.root, "Length", 500i16)
+    let bpal: u32 = bomb.new_compound()
+    let _: u32 = bomb.put_int(bpal, "minecraft:air", 0i32)
+    let _: bool = bomb.put_child(bomb.root, "Palette", bpal)
+    let _: u32 = bomb.put_byte_array(bomb.root, "BlockData", [])
+    assert sponge_err(nbt.encode_nbt(bomb).view_of(), 1_000_000u64) == .Some(SchemError.TooLarge)
+
+    // Sponge v2 bad version, negative dimension, and out-of-range palette index.
+    let bad_ver: nbt.NbtDoc = nbt.NbtDoc.new()
+    let _: u32 = bad_ver.put_int(bad_ver.root, "Version", 9i32)
+    assert sponge_err(nbt.encode_nbt(bad_ver).view_of(), 100u64) == .Some(SchemError.BadVersion)
+
+    let bad_dim: nbt.NbtDoc = nbt.NbtDoc.new()
+    let _: u32 = bad_dim.put_int(bad_dim.root, "Version", 2i32)
+    let _: u32 = bad_dim.put_short(bad_dim.root, "Width", -1i16)
+    let _: u32 = bad_dim.put_short(bad_dim.root, "Height", 1i16)
+    let _: u32 = bad_dim.put_short(bad_dim.root, "Length", 1i16)
+    assert sponge_err(nbt.encode_nbt(bad_dim).view_of(), 100u64) == .Some(SchemError.BadDimensions)
+
+    let oob_pal: nbt.NbtDoc = nbt.NbtDoc.new()
+    let _: u32 = oob_pal.put_int(oob_pal.root, "Version", 2i32)
+    let _: u32 = oob_pal.put_short(oob_pal.root, "Width", 1i16)
+    let _: u32 = oob_pal.put_short(oob_pal.root, "Height", 1i16)
+    let _: u32 = oob_pal.put_short(oob_pal.root, "Length", 1i16)
+    let opal: u32 = oob_pal.new_compound()
+    let _: u32 = oob_pal.put_int(opal, "minecraft:air", 0i32)
+    let _: bool = oob_pal.put_child(oob_pal.root, "Palette", opal)
+    let _: u32 = oob_pal.put_byte_array(oob_pal.root, "BlockData", [5u8])
+    assert sponge_err(nbt.encode_nbt(oob_pal).view_of(), 100u64) == .Some(SchemError.BadPalette)
+
+    // Sponge v2 VarInt overflow (5th byte has continuation / overflow bits) and trailing byte.
+    let vovf: nbt.NbtDoc = nbt.NbtDoc.new()
+    let _: u32 = vovf.put_int(vovf.root, "Version", 2i32)
+    let _: u32 = vovf.put_short(vovf.root, "Width", 1i16)
+    let _: u32 = vovf.put_short(vovf.root, "Height", 1i16)
+    let _: u32 = vovf.put_short(vovf.root, "Length", 1i16)
+    let vpal: u32 = vovf.new_compound()
+    let _: u32 = vovf.put_int(vpal, "minecraft:air", 0i32)
+    let _: bool = vovf.put_child(vovf.root, "Palette", vpal)
+    let _: u32 = vovf.put_byte_array(vovf.root, "BlockData", [0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x10u8])
+    assert sponge_err(nbt.encode_nbt(vovf).view_of(), 100u64) == .Some(SchemError.BadBlockData)
+
+    let vtrail: nbt.NbtDoc = nbt.NbtDoc.new()
+    let _: u32 = vtrail.put_int(vtrail.root, "Version", 2i32)
+    let _: u32 = vtrail.put_short(vtrail.root, "Width", 1i16)
+    let _: u32 = vtrail.put_short(vtrail.root, "Height", 1i16)
+    let _: u32 = vtrail.put_short(vtrail.root, "Length", 1i16)
+    let tpal: u32 = vtrail.new_compound()
+    let _: u32 = vtrail.put_int(tpal, "minecraft:air", 0i32)
+    let _: bool = vtrail.put_child(vtrail.root, "Palette", tpal)
+    let _: u32 = vtrail.put_byte_array(vtrail.root, "BlockData", [0u8, 0u8])
+    assert sponge_err(nbt.encode_nbt(vtrail).view_of(), 100u64) == .Some(SchemError.BadBlockData)
+
+    // Structure out-of-range palette index and max_voxels guard.
+    let sbad: nbt.NbtDoc = nbt.NbtDoc.new()
+    let slist: u32 = sbad.new_list(nbt.TAG_INT)
+    let _1: u32 = sbad.new_int(2i32)
+    let _2: u32 = sbad.new_int(2i32)
+    let _3: u32 = sbad.new_int(2i32)
+    let _: bool = sbad.list_push(slist, _1)
+    let _: bool = sbad.list_push(slist, _2)
+    let _: bool = sbad.list_push(slist, _3)
+    let _: bool = sbad.put_child(sbad.root, "size", slist)
+    let spal: u32 = sbad.new_list(nbt.TAG_COMPOUND)
+    let spe: u32 = sbad.new_compound()
+    let _: u32 = sbad.put_string(spe, "Name", "minecraft:stone")
+    let _: bool = sbad.list_push(spal, spe)
+    let _: bool = sbad.put_child(sbad.root, "palette", spal)
+    let sblks: u32 = sbad.new_list(nbt.TAG_COMPOUND)
+    let sb: u32 = sbad.new_compound()
+    let spos: u32 = sbad.new_list(nbt.TAG_INT)
+    let _p0: u32 = sbad.new_int(0i32)
+    let _p1: u32 = sbad.new_int(0i32)
+    let _p2: u32 = sbad.new_int(0i32)
+    let _: bool = sbad.list_push(spos, _p0)
+    let _: bool = sbad.list_push(spos, _p1)
+    let _: bool = sbad.list_push(spos, _p2)
+    let _: bool = sbad.put_child(sb, "pos", spos)
+    let _: u32 = sbad.put_int(sb, "state", 1i32)
+    let _: bool = sbad.list_push(sblks, sb)
+    let _: bool = sbad.put_child(sbad.root, "blocks", sblks)
+    let sbad_raw: Vec<u8> = nbt.encode_nbt(sbad)
+    assert structure_err(sbad_raw.view_of(), 100u64) == .Some(SchemError.BadPalette)
+    assert structure_err(sbad_raw.view_of(), 4u64) == .Some(SchemError.TooLarge)
+
+    // Litematic out-of-range palette index (pal_count = 3 -> 2 bits; value 3 is out of range).
+    let lbad: nbt.NbtDoc = nbt.NbtDoc.new()
+    let _: u32 = lbad.put_int(lbad.root, "Version", 6i32)
+    let lmeta: u32 = lbad.new_compound()
+    put_xyz(mut lbad, lmeta, "EnclosingSize", 1i32, 1i32, 1i32)
+    let _: bool = lbad.put_child(lbad.root, "Metadata", lmeta)
+    let lareas: u32 = lbad.new_compound()
+    add_litematic_area(mut lbad, lareas, "A", 0i32, 0i32, 0i32, 1i32, 1i32, 1i32, 3u32, [3i64])
+    let _: bool = lbad.put_child(lbad.root, "Regions", lareas)
+    assert litematic_err(nbt.encode_nbt(lbad).view_of(), 100u64) == .Some(SchemError.BadPalette)
+
+    // Litematic wrong BlockStates length (2 longs when 1 is expected) & bad version.
+    let llen: nbt.NbtDoc = nbt.NbtDoc.new()
+    let _: u32 = llen.put_int(llen.root, "Version", 6i32)
+    let llm: u32 = llen.new_compound()
+    put_xyz(mut llen, llm, "EnclosingSize", 1i32, 1i32, 1i32)
+    let _: bool = llen.put_child(llen.root, "Metadata", llm)
+    let lla: u32 = llen.new_compound()
+    add_litematic_area(mut llen, lla, "A", 0i32, 0i32, 0i32, 1i32, 1i32, 1i32, 2u32, [0i64, 0i64])
+    let _: bool = llen.put_child(llen.root, "Regions", lla)
+    assert litematic_err(nbt.encode_nbt(llen).view_of(), 100u64) == .Some(SchemError.BadBlockData)
+
+    let lver: nbt.NbtDoc = nbt.NbtDoc.new()
+    let _: u32 = lver.put_int(lver.root, "Version", 2i32)
+    assert litematic_err(nbt.encode_nbt(lver).view_of(), 100u64) == .Some(SchemError.BadVersion)
+
+    // Sponge truncated VarInt, 6-byte VarInt, duplicate palette ID, sparse palette hole, negative ID.
+    let vtrunc: nbt.NbtDoc = nbt.NbtDoc.new()
+    let _: u32 = vtrunc.put_int(vtrunc.root, "Version", 2i32)
+    let _: u32 = vtrunc.put_short(vtrunc.root, "Width", 1i16)
+    let _: u32 = vtrunc.put_short(vtrunc.root, "Height", 1i16)
+    let _: u32 = vtrunc.put_short(vtrunc.root, "Length", 1i16)
+    let vtpal: u32 = vtrunc.new_compound()
+    let _: u32 = vtrunc.put_int(vtpal, "minecraft:air", 0i32)
+    let _: bool = vtrunc.put_child(vtrunc.root, "Palette", vtpal)
+    let _: u32 = vtrunc.put_byte_array(vtrunc.root, "BlockData", [0x80u8])
+    assert sponge_err(nbt.encode_nbt(vtrunc).view_of(), 100u64) == .Some(SchemError.BadBlockData)
+
+    let vdup: nbt.NbtDoc = nbt.NbtDoc.new()
+    let _: u32 = vdup.put_int(vdup.root, "Version", 2i32)
+    let _: u32 = vdup.put_short(vdup.root, "Width", 1i16)
+    let _: u32 = vdup.put_short(vdup.root, "Height", 1i16)
+    let _: u32 = vdup.put_short(vdup.root, "Length", 1i16)
+    let vdpal: u32 = vdup.new_compound()
+    let _: u32 = vdup.put_int(vdpal, "minecraft:air", 0i32)
+    let _: u32 = vdup.put_int(vdpal, "minecraft:stone", 0i32)
+    let _: bool = vdup.put_child(vdup.root, "Palette", vdpal)
+    let _: u32 = vdup.put_byte_array(vdup.root, "BlockData", [0u8])
+    assert sponge_err(nbt.encode_nbt(vdup).view_of(), 100u64) == .Some(SchemError.BadPalette)
+
+    let vhole: nbt.NbtDoc = nbt.NbtDoc.new()
+    let _: u32 = vhole.put_int(vhole.root, "Version", 2i32)
+    let _: u32 = vhole.put_short(vhole.root, "Width", 1i16)
+    let _: u32 = vhole.put_short(vhole.root, "Height", 1i16)
+    let _: u32 = vhole.put_short(vhole.root, "Length", 1i16)
+    let vhpal: u32 = vhole.new_compound()
+    let _: u32 = vhole.put_int(vhpal, "minecraft:air", 0i32)
+    let _: u32 = vhole.put_int(vhpal, "minecraft:stone", 5i32)
+    let _: bool = vhole.put_child(vhole.root, "Palette", vhpal)
+    let _: u32 = vhole.put_byte_array(vhole.root, "BlockData", [2u8])
+    assert sponge_err(nbt.encode_nbt(vhole).view_of(), 100u64) == .Some(SchemError.BadPalette)
+
+    // Structure out-of-bounds block coordinate.
+    let soob: nbt.NbtDoc = nbt.NbtDoc.new()
+    let szl: u32 = soob.new_list(nbt.TAG_INT)
+    let _sx: u32 = soob.new_int(1i32)
+    let _sy: u32 = soob.new_int(1i32)
+    let _sz: u32 = soob.new_int(1i32)
+    let _: bool = soob.list_push(szl, _sx)
+    let _: bool = soob.list_push(szl, _sy)
+    let _: bool = soob.list_push(szl, _sz)
+    let _: bool = soob.put_child(soob.root, "size", szl)
+    let sopal: u32 = soob.new_list(nbt.TAG_COMPOUND)
+    let sope: u32 = soob.new_compound()
+    let _: u32 = soob.put_string(sope, "Name", "minecraft:stone")
+    let _: bool = soob.list_push(sopal, sope)
+    let _: bool = soob.put_child(soob.root, "palette", sopal)
+    let soblks: u32 = soob.new_list(nbt.TAG_COMPOUND)
+    let sob: u32 = soob.new_compound()
+    let sopos: u32 = soob.new_list(nbt.TAG_INT)
+    let _op0: u32 = soob.new_int(1i32)
+    let _op1: u32 = soob.new_int(0i32)
+    let _op2: u32 = soob.new_int(0i32)
+    let _: bool = soob.list_push(sopos, _op0)
+    let _: bool = soob.list_push(sopos, _op1)
+    let _: bool = soob.list_push(sopos, _op2)
+    let _: bool = soob.put_child(sob, "pos", sopos)
+    let _: u32 = soob.put_int(sob, "state", 0i32)
+    let _: bool = soob.list_push(soblks, sob)
+    let _: bool = soob.put_child(soob.root, "blocks", soblks)
+    assert structure_err(nbt.encode_nbt(soob).view_of(), 100u64) == .Some(SchemError.BadBlockData)
+
+    // Unsupported root compound & truncated raw bytes.
+    let unk: nbt.NbtDoc = nbt.NbtDoc.new()
+    let _: u32 = unk.put_string(unk.root, "hello", "world")
+    assert auto_err(nbt.encode_nbt(unk).view_of(), 100u64) == .Some(SchemError.UnsupportedFormat)
+    assert auto_err([0x0Au8], 100u64) == .Some(SchemError.NbtErr)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_hot_probe(s: Schematic, longs: [i64], count: u64) -> u64 {
+    let acc: u64 = 0u64
+    let y: u16 = 0u16
+    while y < s.height {
+        let z: u16 = 0u16
+        while z < s.length {
+            let x: u16 = 0u16
+            while x < s.width {
+                acc += Schematic.get(s, x, y, z).to_u64()
+                x += 1u16
+            }
+            z += 1u16
+        }
+        y += 1u16
+    }
+    let i: u64 = 0u64
+    while i < count {
+        acc += unpack_litematic_bits(longs, 5u32, i).to_u64()
+        i += 1u64
+    }
+    acc
+}
+
+test "zero alloc budget for Schematic.get and unpack_litematic_bits" {
+    let s: Schematic = Schematic.new(4u16, 4u16, 4u16)?
+    let st: u16 = s.intern_state("minecraft:stone")?
+    s.set(1u16, 2u16, 3u16, st)
+    s.set(3u16, 0u16, 2u16, st)
+
+    let vals: Vec<u32> = Vec.with_capacity<u32>(32u64)
+    let i: u32 = 0u32
+    while i < 32u32 {
+        vals.push(i % 27u32)
+        i += 1u32
+    }
+    let packed: Vec<i64> = pack_litematic_bits(vals.view_of(), 5u32)
+    let sum: u64 = zero_alloc_hot_probe(s, packed.view_of(), 32u64)
+    assert sum == 2u64 + 351u64 + 10u64
+}

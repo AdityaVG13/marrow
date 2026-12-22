@@ -1,0 +1,297 @@
+namespace schematic
+
+// Vanilla Minecraft Structure Block `.nbt` codec.
+//
+// Reads and writes `size: [x, y, z]`, `palette: [{Name, Properties?}]`
+// (canonicalized with lexicographically sorted property keys), and sparse
+// `blocks: [{pos: [x, y, z], state}]` (omitting `minecraft:air` on encode).
+
+priv fn read_int_triple_list(doc: nbt.NbtDoc, list_node: u32) -> Option<(i64, i64, i64)> {
+    if doc.tag_of(list_node) != nbt.TAG_LIST || doc.nodes[list_node.to_u64()].count != 3u32 {
+        return .None
+    }
+    let c0: u32 = doc.nodes[list_node.to_u64()].first_child
+    if c0 == nbt.NO_NODE {
+        return .None
+    }
+    let ch0: nbt.NbtChild = doc.children[c0.to_u64()]
+    if ch0.next == nbt.NO_NODE {
+        return .None
+    }
+    let ch1: nbt.NbtChild = doc.children[ch0.next.to_u64()]
+    if ch1.next == nbt.NO_NODE {
+        return .None
+    }
+    let ch2: nbt.NbtChild = doc.children[ch1.next.to_u64()]
+    let .Some(v0) = doc.as_i64(ch0.node) else {
+        return .None
+    }
+    let .Some(v1) = doc.as_i64(ch1.node) else {
+        return .None
+    }
+    let .Some(v2) = doc.as_i64(ch2.node) else {
+        return .None
+    }
+    .Some((v0, v1, v2))
+}
+
+priv fn find_byte(raw: [u8], needle: u8, start: u64) -> Option<u64> {
+    let i: u64 = start
+    while i < raw.len() {
+        if raw[i] == needle {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn build_palette_compound(mut doc: nbt.NbtDoc, state_str: str) -> u32 {
+    let raw: [u8] = state_str
+    let comp: u32 = doc.new_compound()
+    let .Some(open_idx) = find_byte(raw, '[', 0u64) else {
+        let _: u32 = doc.put_string(comp, "Name", state_str)
+        return comp
+    }
+    if open_idx == 0u64 || raw.len() < open_idx + 2u64 || raw[raw.len() - 1u64] != ']' {
+        let _: u32 = doc.put_string(comp, "Name", state_str)
+        return comp
+    }
+    let name_str: str = std.text.from_utf8_lossy(raw[0u64..open_idx])
+    let _: u32 = doc.put_string(comp, "Name", name_str)
+
+    let inner_start: u64 = open_idx + 1u64
+    let inner_end: u64 = raw.len() - 1u64
+    if inner_start >= inner_end {
+        return comp
+    }
+    let spans: Vec<PropSpan> = Vec.new<PropSpan>()
+    let cur: u64 = inner_start
+    while cur < inner_end {
+        let seg_end: u64 = match find_byte(raw, ',', cur) {
+            .Some(ci) => if ci < inner_end { ci } else { inner_end },
+            .None => inner_end,
+        }
+        if find_byte(raw, '=', cur) is .Some(eq) && eq > cur && eq < seg_end {
+            spans.push(PropSpan {
+                key_off: cur,
+                key_len: (eq - cur).to_u32(),
+                val_off: eq + 1u64,
+                val_len: (seg_end - (eq + 1u64)).to_u32(),
+            })
+        }
+        if seg_end >= inner_end {
+            break
+        }
+        cur = seg_end + 1u64
+    }
+    if spans.len() == 0u64 {
+        return comp
+    }
+    sort_prop_spans(mut spans, raw)
+    let props: u32 = doc.new_compound()
+    let i: u64 = 0u64
+    while i < spans.len() {
+        let sp: PropSpan = spans[i]
+        let k: str = std.text.from_utf8_lossy(raw[sp.key_off..sp.key_off + sp.key_len.to_u64()])
+        let v: str = std.text.from_utf8_lossy(raw[sp.val_off..sp.val_off + sp.val_len.to_u64()])
+        let _: u32 = doc.put_string(props, k, v)
+        i += 1u64
+    }
+    let _: bool = doc.put_child(comp, "Properties", props)
+    comp
+}
+
+/// Decodes a vanilla Minecraft structure `.nbt` document from an already-parsed `nbt.NbtDoc`.
+pub fn decode_structure_doc(doc: nbt.NbtDoc, max_voxels: u64) -> Schematic fails { SchemError } {
+    let root: u32 = doc.root
+    if doc.tag_of(root) != nbt.TAG_COMPOUND {
+        fail SchemError.MissingField
+    }
+    let .Some(size_node) = doc.get_field(root, "size") else {
+        fail SchemError.MissingField
+    }
+    let .Some(dims) = read_int_triple_list(doc, size_node) else {
+        fail SchemError.BadDimensions
+    }
+    if dims.0 <= 0i64 || dims.0 > U16_MAX_I64
+        || dims.1 <= 0i64 || dims.1 > U16_MAX_I64
+        || dims.2 <= 0i64 || dims.2 > U16_MAX_I64
+    {
+        fail SchemError.BadDimensions
+    }
+    let width: u16 = dims.0.to_u16()
+    let height: u16 = dims.1.to_u16()
+    let length: u16 = dims.2.to_u16()
+    let total: u64 = checked_voxel_count(width, height, length, max_voxels)?
+    let data_version: i32 = read_optional_data_version(doc, root, "DataVersion")?
+
+    let pal_list: u32 = nbt.NO_NODE
+    if doc.get_field(root, "palette") is .Some(pn) {
+        pal_list = pn
+    } else if doc.get_field(root, "palettes") is .Some(pns) {
+        if doc.tag_of(pns) != nbt.TAG_LIST {
+            fail SchemError.BadPalette
+        }
+        let .Some(first_pal) = doc.list_at(pns, 0u32) else {
+            fail SchemError.BadPalette
+        }
+        pal_list = first_pal
+    } else {
+        fail SchemError.MissingField
+    }
+
+    if doc.tag_of(pal_list) != nbt.TAG_LIST {
+        fail SchemError.BadPalette
+    }
+    let .Some(blocks_list) = doc.get_field(root, "blocks") else {
+        fail SchemError.MissingField
+    }
+    if doc.tag_of(blocks_list) != nbt.TAG_LIST {
+        fail SchemError.BadBlockData
+    }
+
+    let s: Schematic = make_empty_schematic(width, height, length, total)
+    s.data_version = data_version
+
+    let pal_count: u64 = doc.nodes[pal_list.to_u64()].count.to_u64()
+    if pal_count > 0u64 && doc.nodes[pal_list.to_u64()].elem_tag != nbt.TAG_COMPOUND {
+        fail SchemError.BadPalette
+    }
+    let local_to_global: Vec<u16> = Vec.with_capacity<u16>(pal_count)
+    let cur: u32 = doc.nodes[pal_list.to_u64()].first_child
+    while cur != nbt.NO_NODE {
+        let ch: nbt.NbtChild = doc.children[cur.to_u64()]
+        let canon: str = canonicalize_palette_entry(doc, ch.node)?
+        let gid: u16 = Schematic.intern_state(mut s, canon)?
+        local_to_global.push(gid)
+        cur = ch.next
+    }
+
+    let blk_count: u64 = doc.nodes[blocks_list.to_u64()].count.to_u64()
+    if blk_count > 0u64 && doc.nodes[blocks_list.to_u64()].elem_tag != nbt.TAG_COMPOUND {
+        fail SchemError.BadBlockData
+    }
+    let bcur: u32 = doc.nodes[blocks_list.to_u64()].first_child
+    while bcur != nbt.NO_NODE {
+        let ch: nbt.NbtChild = doc.children[bcur.to_u64()]
+        let bnode: u32 = ch.node
+        if doc.tag_of(bnode) != nbt.TAG_COMPOUND {
+            fail SchemError.BadBlockData
+        }
+        let .Some(pos_node) = doc.get_field(bnode, "pos") else {
+            fail SchemError.BadBlockData
+        }
+        let .Some(xyz) = read_int_triple_list(doc, pos_node) else {
+            fail SchemError.BadBlockData
+        }
+        if xyz.0 < 0i64 || xyz.0 >= width.to_i64()
+            || xyz.1 < 0i64 || xyz.1 >= height.to_i64()
+            || xyz.2 < 0i64 || xyz.2 >= length.to_i64()
+        {
+            fail SchemError.BadBlockData
+        }
+        let .Some(st_node) = doc.get_field(bnode, "state") else {
+            fail SchemError.BadBlockData
+        }
+        let .Some(st_val) = doc.as_i64(st_node) else {
+            fail SchemError.BadPalette
+        }
+        if st_val < 0i64 || st_val.to_u64() >= local_to_global.len() {
+            fail SchemError.BadPalette
+        }
+        Schematic.set(
+            mut s,
+            xyz.0.to_u16(),
+            xyz.1.to_u16(),
+            xyz.2.to_u16(),
+            local_to_global[st_val.to_u64()],
+        )
+        bcur = ch.next
+    }
+    s
+}
+
+/// Decodes a vanilla Minecraft structure `.nbt` byte slice (raw, gzip, or zlib)
+/// enforcing `max_voxels`.
+pub fn decode_structure_nbt(raw: [u8], max_voxels: u64) -> Schematic fails { SchemError } {
+    let doc: nbt.NbtDoc = decode_nbt_checked(raw, max_voxels)?
+    decode_structure_doc(doc, max_voxels)?
+}
+
+/// Encodes `s` as an uncompressed vanilla Minecraft structure `.nbt` document,
+/// skipping `"minecraft:air"` entries and splitting canonical `name[k=v,...]` properties.
+pub fn encode_structure_nbt(s: Schematic) -> Vec<u8> {
+    let doc: nbt.NbtDoc = nbt.NbtDoc.new()
+    let r: u32 = doc.root
+    let _: u32 = doc.put_int(r, "DataVersion", s.data_version)
+
+    let size_list: u32 = doc.new_list(nbt.TAG_INT)
+    let sx: u32 = doc.new_int(s.width.to_i32())
+    let sy: u32 = doc.new_int(s.height.to_i32())
+    let sz: u32 = doc.new_int(s.length.to_i32())
+    let _: bool = doc.list_push(size_list, sx)
+    let _: bool = doc.list_push(size_list, sy)
+    let _: bool = doc.list_push(size_list, sz)
+    let _: bool = doc.put_child(r, "size", size_list)
+
+    // Remap non-air palette entries sequentially; `"minecraft:air"` maps to `NO_SLOT`.
+    let plen: u64 = s.palette.len()
+    let remap: Vec<u32> = Vec.filled<u32>(plen, NO_SLOT)
+    let pal_list: u32 = doc.new_list(nbt.TAG_END)
+    let next_id: u32 = 0u32
+    let p: u64 = 0u64
+    while p < plen {
+        if !is_air_str(s.palette[p]) {
+            let entry: u32 = build_palette_compound(mut doc, s.palette[p])
+            let _: bool = doc.list_push(pal_list, entry)
+            remap[p] = next_id
+            next_id += 1u32
+        }
+        p += 1u64
+    }
+    let _: bool = doc.put_child(r, "palette", pal_list)
+
+    let blocks_list: u32 = doc.new_list(nbt.TAG_END)
+    let wu: u64 = s.width.to_u64()
+    let hu: u64 = s.height.to_u64()
+    let lu: u64 = s.length.to_u64()
+    let y: u64 = 0u64
+    while y < hu {
+        let z: u64 = 0u64
+        while z < lu {
+            let row_base: u64 = (y * lu + z) * wu
+            let x: u64 = 0u64
+            while x < wu {
+                let pos: u64 = row_base + x
+                if pos < s.blocks.len() {
+                    let old_idx: u64 = s.blocks[pos].to_u64()
+                    if old_idx < plen {
+                        let mapped: u32 = remap[old_idx]
+                        if mapped != NO_SLOT {
+                            let blk: u32 = doc.new_compound()
+                            let plist: u32 = doc.new_list(nbt.TAG_INT)
+                            let px: u32 = doc.new_int(x.to_i32())
+                            let py: u32 = doc.new_int(y.to_i32())
+                            let pz: u32 = doc.new_int(z.to_i32())
+                            let _: bool = doc.list_push(plist, px)
+                            let _: bool = doc.list_push(plist, py)
+                            let _: bool = doc.list_push(plist, pz)
+                            let _: bool = doc.put_child(blk, "pos", plist)
+                            let _: u32 = doc.put_int(blk, "state", mapped.to_i32())
+                            let _: bool = doc.list_push(blocks_list, blk)
+                        }
+                    }
+                }
+                x += 1u64
+            }
+            z += 1u64
+        }
+        y += 1u64
+    }
+    let _: bool = doc.put_child(r, "blocks", blocks_list)
+
+    let entities_list: u32 = doc.new_list(nbt.TAG_END)
+    let _: bool = doc.put_child(r, "entities", entities_list)
+    nbt.encode_nbt(doc)
+}

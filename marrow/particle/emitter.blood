@@ -1,0 +1,611 @@
+namespace particle
+
+priv const GOLDEN_RATIO_64: u64 = 0x9E37_79B9_7F4A_7C15u64
+priv const STAFFORD_13_MUL1: u64 = 0xBF58_476D_1CE4_E5B9u64
+priv const STAFFORD_13_MUL2: u64 = 0x94D0_49BB_1331_11EBu64
+priv const FLOAT_UNIT: f32 = 5.9604645e-8f32
+priv const ONE_THIRD: f32 = 0.33333334f32
+priv const MAX_EMIT_PER_TICK_F32: f32 = 131072.0f32
+
+/// Advances a `SplitMix64` state `rng` in place and returns the next 64-bit word.
+@overflow(wrap)
+pub fn splitmix64_next(mut rng: u64) -> u64 {
+    rng = rng + GOLDEN_RATIO_64
+    let z: u64 = rng
+    z = (z ^ (z >> 30u64)) * STAFFORD_13_MUL1
+    z = (z ^ (z >> 27u64)) * STAFFORD_13_MUL2
+    z ^ (z >> 31u64)
+}
+
+priv fn rng_unit_f32(mut rng: u64) -> f32 {
+    (splitmix64_next(mut rng) >> 40u64).to_f32() * FLOAT_UNIT
+}
+
+priv fn rng_range_f32(mut rng: u64, lo: f32, hi: f32) -> f32 {
+    if !std.f32.is_finite(lo) {
+        return if std.f32.is_finite(hi) { hi } else { 0.0f32 }
+    }
+    if !std.f32.is_finite(hi) || hi <= lo {
+        return lo
+    }
+    lo + (hi - lo) * rng_unit_f32(mut rng)
+}
+
+priv fn sample_unit_sphere(mut rng: u64) -> (f32, f32, f32) {
+    let z: f32 = math.clamp_f32(2.0f32 * rng_unit_f32(mut rng) - 1.0f32, -1.0f32, 1.0f32)
+    let phi: f32 = math.TAU * rng_unit_f32(mut rng)
+    let s2: f32 = 1.0f32 - z * z
+    let s: f32 = if s2 > 0.0f32 { std.f32.sqrt(s2) } else { 0.0f32 }
+    (s * std.f32.cos(phi), z, s * std.f32.sin(phi))
+}
+
+/// Sampled local offset and unit launch direction from an `EmitterShape`.
+@derive(Copy)
+priv struct ShapeSample {
+    pub ox: f32
+    pub oy: f32
+    pub oz: f32
+    pub dx: f32
+    pub dy: f32
+    pub dz: f32
+}
+
+priv fn sample_shape(def: EmitterDef, mut rng: u64) -> ShapeSample {
+    match def.shape {
+        EmitterShape.Point => {
+            let (dx, dy, dz): (f32, f32, f32) = sample_unit_sphere(mut rng)
+            ShapeSample { ox: 0.0f32, oy: 0.0f32, oz: 0.0f32, dx: dx, dy: dy, dz: dz }
+        }
+        EmitterShape.Box => {
+            let hx: f32 = non_neg_f32(def.half_x)
+            let hy: f32 = non_neg_f32(def.half_y)
+            let hz: f32 = non_neg_f32(def.half_z)
+            let ox: f32 = rng_range_f32(mut rng, -hx, hx)
+            let oy: f32 = rng_range_f32(mut rng, -hy, hy)
+            let oz: f32 = rng_range_f32(mut rng, -hz, hz)
+            let (dx, dy, dz): (f32, f32, f32) = sample_unit_sphere(mut rng)
+            ShapeSample { ox: ox, oy: oy, oz: oz, dx: dx, dy: dy, dz: dz }
+        }
+        EmitterShape.Sphere => {
+            let r_max: f32 = non_neg_f32(def.radius)
+            let (dx, dy, dz): (f32, f32, f32) = sample_unit_sphere(mut rng)
+            let u: f32 = rng_unit_f32(mut rng)
+            let frac: f32 = if u > 0.0f32 {
+                math.clamp01(std.f32.pow(u, ONE_THIRD))
+            } else {
+                0.0f32
+            }
+            let r: f32 = r_max * frac
+            ShapeSample { ox: dx * r, oy: dy * r, oz: dz * r, dx: dx, dy: dy, dz: dz }
+        }
+        EmitterShape.Cone => {
+            let r_base: f32 = non_neg_f32(def.radius)
+            let h_max: f32 = non_neg_f32(def.cone_height)
+            let alpha: f32 = math.clamp_f32(def.cone_angle, 0.0f32, math.PI)
+            let cos_max: f32 = std.f32.cos(alpha)
+            let u_theta: f32 = rng_unit_f32(mut rng)
+            let cos_theta: f32 = math.clamp_f32(
+                1.0f32 - u_theta * (1.0f32 - cos_max),
+                cos_max,
+                1.0f32,
+            )
+            let sin2: f32 = 1.0f32 - cos_theta * cos_theta
+            let sin_theta: f32 = if sin2 > 0.0f32 { std.f32.sqrt(sin2) } else { 0.0f32 }
+            let phi: f32 = math.TAU * rng_unit_f32(mut rng)
+            let cp: f32 = std.f32.cos(phi)
+            let sp: f32 = std.f32.sin(phi)
+            let dx: f32 = sin_theta * cp
+            let dy: f32 = cos_theta
+            let dz: f32 = sin_theta * sp
+            let br: f32 = if r_base > 0.0f32 {
+                r_base * std.f32.sqrt(rng_unit_f32(mut rng))
+            } else {
+                0.0f32
+            }
+            let dist: f32 = if h_max > 0.0f32 {
+                h_max * rng_unit_f32(mut rng)
+            } else {
+                0.0f32
+            }
+            ShapeSample {
+                ox: br * cp + dx * dist
+                oy: dy * dist
+                oz: br * sp + dz * dist
+                dx: dx
+                dy: dy
+                dz: dz
+            }
+        }
+        EmitterShape.Ring => {
+            let r: f32 = non_neg_f32(def.radius)
+            let phi: f32 = math.TAU * rng_unit_f32(mut rng)
+            let cp: f32 = std.f32.cos(phi)
+            let sp: f32 = std.f32.sin(phi)
+            ShapeSample {
+                ox: r * cp
+                oy: 0.0f32
+                oz: r * sp
+                dx: cp
+                dy: 0.0f32
+                dz: sp
+            }
+        }
+    }
+}
+
+/// Configuration describing an emitter's spawn shape, timing, and initial
+/// particle attributes.
+///
+/// Intentionally non-`Copy` (`116 B`) so function calls borrow by default; call
+/// `EmitterDef.duplicate` when an explicit duplicate is needed.
+pub struct EmitterDef {
+    /// Emission geometry (`Point`, `Box`, `Sphere`, `Cone`, or `Ring`).
+    pub shape: EmitterShape
+    /// Half-extent along X for `EmitterShape.Box` (clamped to `>= 0`).
+    pub half_x: f32
+    /// Half-extent along Y for `EmitterShape.Box` (clamped to `>= 0`).
+    pub half_y: f32
+    /// Half-extent along Z for `EmitterShape.Box` (clamped to `>= 0`).
+    pub half_z: f32
+    /// Radius for `Sphere`, `Ring`, and the base disk of `Cone` (clamped to `>= 0`).
+    pub radius: f32
+    /// Cone half-angle in radians around `+Y` for `EmitterShape.Cone` (clamped to `[0, PI]`).
+    pub cone_angle: f32
+    /// Ray length from the base disk for `EmitterShape.Cone` (clamped to `>= 0`).
+    pub cone_height: f32
+    /// Minimum initial speed along the sampled shape direction (blocks per second).
+    pub speed_min: f32
+    /// Maximum initial speed along the sampled shape direction (blocks per second).
+    pub speed_max: f32
+    /// Constant velocity bias X added to emitted particles (blocks per second).
+    pub vel_x: f32
+    /// Constant velocity bias Y added to emitted particles (blocks per second).
+    pub vel_y: f32
+    /// Constant velocity bias Z added to emitted particles (blocks per second).
+    pub vel_z: f32
+    /// Minimum particle lifetime in seconds.
+    pub life_min: f32
+    /// Maximum particle lifetime in seconds.
+    pub life_max: f32
+    /// Starting billboard size at spawn.
+    pub size_start: f32
+    /// Ending billboard size at expiration.
+    pub size_end: f32
+    /// Downward gravitational acceleration (blocks per second squared).
+    pub gravity: f32
+    /// Exponential velocity damping rate (`1/s`, clamped to `>= 0`).
+    pub drag: f32
+    /// Minimum initial roll angle in radians.
+    pub rot_min: f32
+    /// Maximum initial roll angle in radians.
+    pub rot_max: f32
+    /// Minimum angular velocity in radians per second.
+    pub rot_vel_min: f32
+    /// Maximum angular velocity in radians per second.
+    pub rot_vel_max: f32
+    /// Canonical `0xRRGGBBAA` color at spawn.
+    pub col_start: u32
+    /// Canonical `0xRRGGBBAA` color at expiration.
+    pub col_end: u32
+    /// Atlas sprite identifier assigned to emitted particles.
+    pub sprite_id: u16
+    /// Render blend bucket assigned to emitted particles.
+    pub blend: BlendKind
+    /// Emissive intensity in `0..=255`.
+    pub emissive: u8
+    /// Continuous spawn rate in particles per second (clamped to `>= 0`).
+    pub rate: f32
+    /// Particle count emitted per burst (`0` disables bursts).
+    pub burst_count: u32
+    /// Interval in seconds between bursts (`<= 0` fires a single burst on the first tick).
+    pub burst_interval: f32
+    /// Total emitter lifetime in seconds (`< 0` = infinite; `0` = single-tick burst only).
+    pub duration: f32
+}
+
+/// Returns a sensible default `EmitterDef` (white alpha point emitter, `1.0 s`
+/// particle lifetime, zero gravity/drag, infinite duration, zero rate/burst).
+pub fn EmitterDef.default() -> EmitterDef {
+    EmitterDef {
+        shape: EmitterShape.Point
+        half_x: 0.0f32
+        half_y: 0.0f32
+        half_z: 0.0f32
+        radius: 0.0f32
+        cone_angle: 0.5f32
+        cone_height: 0.0f32
+        speed_min: 0.0f32
+        speed_max: 0.0f32
+        vel_x: 0.0f32
+        vel_y: 0.0f32
+        vel_z: 0.0f32
+        life_min: 1.0f32
+        life_max: 1.0f32
+        size_start: 0.25f32
+        size_end: 0.25f32
+        gravity: 0.0f32
+        drag: 0.0f32
+        rot_min: 0.0f32
+        rot_max: 0.0f32
+        rot_vel_min: 0.0f32
+        rot_vel_max: 0.0f32
+        col_start: 0xFFFF_FFFFu32
+        col_end: 0xFFFF_FFFFu32
+        sprite_id: 0u16
+        blend: BlendKind.Alpha
+        emissive: 0u8
+        rate: 0.0f32
+        burst_count: 0u32
+        burst_interval: 0.0f32
+        duration: -1.0f32
+    }
+}
+
+/// Returns an explicit field-by-field copy of `def`. Zero heap allocations.
+pub fn EmitterDef.duplicate(def: EmitterDef) -> EmitterDef {
+    EmitterDef {
+        shape: def.shape
+        half_x: def.half_x
+        half_y: def.half_y
+        half_z: def.half_z
+        radius: def.radius
+        cone_angle: def.cone_angle
+        cone_height: def.cone_height
+        speed_min: def.speed_min
+        speed_max: def.speed_max
+        vel_x: def.vel_x
+        vel_y: def.vel_y
+        vel_z: def.vel_z
+        life_min: def.life_min
+        life_max: def.life_max
+        size_start: def.size_start
+        size_end: def.size_end
+        gravity: def.gravity
+        drag: def.drag
+        rot_min: def.rot_min
+        rot_max: def.rot_max
+        rot_vel_min: def.rot_vel_min
+        rot_vel_max: def.rot_vel_max
+        col_start: def.col_start
+        col_end: def.col_end
+        sprite_id: def.sprite_id
+        blend: def.blend
+        emissive: def.emissive
+        rate: def.rate
+        burst_count: def.burst_count
+        burst_interval: def.burst_interval
+        duration: def.duration
+    }
+}
+
+/// Spawns up to `count` particles from `def` centered at `(ox, oy, oz)` using
+/// deterministic `SplitMix64` state `rng`.
+///
+/// Stops immediately if `pool` reaches capacity (or if lifetime/origin inputs
+/// are invalid) and returns the exact number of particles spawned. Strictly
+/// zero heap allocations.
+pub fn emit_burst(
+    mut pool: ParticlePool,
+    def: EmitterDef,
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    count: u32,
+    mut rng: u64,
+) -> u32 {
+    if count == 0u32 || pool.alive_count >= pool.cap {
+        return 0u32
+    }
+    if !std.f64.is_finite(ox) || !std.f64.is_finite(oy) || !std.f64.is_finite(oz) {
+        return 0u32
+    }
+    let spawned: u32 = 0u32
+    while spawned < count && pool.alive_count < pool.cap {
+        let s: ShapeSample = sample_shape(def, mut rng)
+        let speed: f32 = rng_range_f32(mut rng, def.speed_min, def.speed_max)
+        let vx: f32 = def.vel_x + s.dx * speed
+        let vy: f32 = def.vel_y + s.dy * speed
+        let vz: f32 = def.vel_z + s.dz * speed
+        let life: f32 = rng_range_f32(mut rng, def.life_min, def.life_max)
+        let rot: f32 = rng_range_f32(mut rng, def.rot_min, def.rot_max)
+        let rot_vel: f32 = rng_range_f32(mut rng, def.rot_vel_min, def.rot_vel_max)
+        let ok: bool = ParticlePool.spawn(
+            mut pool,
+            ox + s.ox.to_f64(),
+            oy + s.oy.to_f64(),
+            oz + s.oz.to_f64(),
+            vx,
+            vy,
+            vz,
+            life,
+            def.size_start,
+            def.size_end,
+            def.gravity,
+            def.drag,
+            rot,
+            rot_vel,
+            def.col_start,
+            def.col_end,
+            def.sprite_id,
+            def.blend,
+            def.emissive,
+        )
+        if !ok {
+            return spawned
+        }
+        spawned = spawned + 1u32
+    }
+    spawned
+}
+
+/// Active emitter instance tracked inside an `EmitterPool`.
+///
+/// Intentionally non-`Copy` (`160 B`) so `tick_emitters` mutates slots in place
+/// without implicit full-struct copies.
+pub struct EmitterInstance {
+    /// Emitter configuration.
+    pub def: EmitterDef
+    /// World-space emitter origin X.
+    pub ox: f64
+    /// World-space emitter origin Y.
+    pub oy: f64
+    /// World-space emitter origin Z.
+    pub oz: f64
+    /// Elapsed active lifetime in seconds (tracked for finite emitters).
+    pub elapsed: f32
+    /// Fractional emission accumulator for continuous `rate` spawning.
+    pub accum: f32
+    /// Elapsed time since the previous periodic burst in seconds.
+    pub burst_timer: f32
+    /// Whether the initial `t = 0` burst has already been emitted.
+    pub burst_fired: bool
+}
+
+priv fn empty_emitter_instance() -> EmitterInstance {
+    EmitterInstance {
+        def: EmitterDef.default()
+        ox: 0.0f64
+        oy: 0.0f64
+        oz: 0.0f64
+        elapsed: 0.0f32
+        accum: 0.0f32
+        burst_timer: 0.0f32
+        burst_fired: false
+    }
+}
+
+priv fn copy_emitter_slot(mut emitters: EmitterPool, dst: u64, src: u64) {
+    let copied: EmitterDef = EmitterDef.duplicate(emitters.items[src].def)
+    let ox: f64 = emitters.items[src].ox
+    let oy: f64 = emitters.items[src].oy
+    let oz: f64 = emitters.items[src].oz
+    let elapsed: f32 = emitters.items[src].elapsed
+    let accum: f32 = emitters.items[src].accum
+    let burst_timer: f32 = emitters.items[src].burst_timer
+    let burst_fired: bool = emitters.items[src].burst_fired
+    emitters.items[dst] = EmitterInstance {
+        def: copied
+        ox: ox
+        oy: oy
+        oz: oz
+        elapsed: elapsed
+        accum: accum
+        burst_timer: burst_timer
+        burst_fired: burst_fired
+    }
+}
+
+/// Pre-allocated contiguous pool of active particle emitters.
+///
+/// Live emitters occupy `0..alive_count`; expired finite emitters are evicted
+/// via O(1) swap-remove during `tick_emitters` with zero heap allocations.
+pub struct EmitterPool {
+    /// Dense backing storage of emitter slots.
+    pub items: Vec<EmitterInstance>
+    /// Number of currently active emitters in `0..alive_count`.
+    pub alive_count: u32
+    /// Maximum emitter capacity of this pool.
+    pub cap: u32
+}
+
+/// Allocates a new `EmitterPool` pre-sized for `cap` active emitters.
+pub fn EmitterPool.new(cap: u32) -> EmitterPool {
+    let n: u64 = cap.to_u64()
+    let items: Vec<EmitterInstance> = Vec.with_capacity<EmitterInstance>(n)
+    let i: u64 = 0u64
+    while i < n {
+        items.push(empty_emitter_instance())
+        i = i + 1u64
+    }
+    EmitterPool {
+        items: items
+        alive_count: 0u32
+        cap: cap
+    }
+}
+
+/// Adds a new active emitter configured by `def` at `(ox, oy, oz)`.
+///
+/// Returns `false` without overwriting any slot when the pool is full or when
+/// `(ox, oy, oz)` contains a non-finite coordinate. A `NaN` duration is clamped
+/// to `0.0` (single-tick burst only). Zero heap allocations.
+pub fn EmitterPool.add(
+    mut emitters: EmitterPool,
+    def: EmitterDef,
+    ox: f64,
+    oy: f64,
+    oz: f64,
+) -> bool {
+    if emitters.alive_count >= emitters.cap {
+        return false
+    }
+    if !std.f64.is_finite(ox) || !std.f64.is_finite(oy) || !std.f64.is_finite(oz) {
+        return false
+    }
+    let clean_def: EmitterDef = EmitterDef.duplicate(def)
+    if !(clean_def.duration == clean_def.duration) {
+        clean_def.duration = 0.0f32
+    }
+    let idx: u64 = emitters.alive_count.to_u64()
+    emitters.items[idx] = EmitterInstance {
+        def: clean_def
+        ox: ox
+        oy: oy
+        oz: oz
+        elapsed: 0.0f32
+        accum: 0.0f32
+        burst_timer: 0.0f32
+        burst_fired: false
+    }
+    emitters.alive_count = emitters.alive_count + 1u32
+    true
+}
+
+/// Swap-removes the active emitter at slot `idx`, returning `false` if out of range.
+pub fn EmitterPool.remove(mut emitters: EmitterPool, idx: u32) -> bool {
+    if idx >= emitters.alive_count {
+        return false
+    }
+    let last: u32 = emitters.alive_count - 1u32
+    if idx != last {
+        copy_emitter_slot(mut emitters, idx.to_u64(), last.to_u64())
+    }
+    emitters.alive_count = last
+    true
+}
+
+/// Removes all active emitters in O(1) while retaining backing storage.
+pub fn EmitterPool.clear(mut emitters: EmitterPool) {
+    emitters.alive_count = 0u32
+}
+
+priv fn sat_mul_cap_u32(a: u32, b: u32, limit: u32) -> u32 {
+    let prod: u64 = a.to_u64() * b.to_u64()
+    let lim: u64 = limit.to_u64()
+    if prod > lim { limit } else { prod.to_u32() }
+}
+
+/// Advances every active emitter in `emitters` by `dt_s` seconds, spawning
+/// continuous-rate and burst particles into `pool` using `SplitMix64` state
+/// `rng`, and swap-removing finite emitters whose duration has elapsed.
+///
+/// No-op when `dt_s <= 0.0` or non-finite. Strictly zero heap allocations.
+pub fn tick_emitters(
+    mut emitters: EmitterPool,
+    mut pool: ParticlePool,
+    dt_s: f32,
+    mut rng: u64,
+) {
+    if !(dt_s > 0.0f32) || !std.f32.is_finite(dt_s) {
+        return
+    }
+    let alive: u64 = emitters.alive_count.to_u64()
+    let i: u64 = 0u64
+    while i < alive {
+        let duration: f32 = emitters.items[i].def.duration
+        let elapsed: f32 = emitters.items[i].elapsed
+        let finite: bool = duration >= 0.0f32
+        let active_dt: f32 = dt_s
+        let finished: bool = false
+        if finite {
+            let rem: f32 = duration - elapsed
+            if rem <= 0.0f32 {
+                active_dt = 0.0f32
+                finished = true
+            } else if dt_s >= rem {
+                active_dt = rem
+                finished = true
+            }
+        }
+
+        let ox: f64 = emitters.items[i].ox
+        let oy: f64 = emitters.items[i].oy
+        let oz: f64 = emitters.items[i].oz
+        let burst_count: u32 = emitters.items[i].def.burst_count
+        let burst_interval: f32 = emitters.items[i].def.burst_interval
+        let rate: f32 = emitters.items[i].def.rate
+
+        // Initial and periodic bursts.
+        if burst_count > 0u32 {
+            let burst_total: u32 = 0u32
+            if !emitters.items[i].burst_fired {
+                emitters.items[i].burst_fired = true
+                burst_total = burst_count
+                emitters.items[i].burst_timer = 0.0f32
+            }
+            if burst_interval > 0.0f32
+                && std.f32.is_finite(burst_interval)
+                && active_dt > 0.0f32
+            {
+                let timer: f32 = emitters.items[i].burst_timer + active_dt
+                if timer >= burst_interval {
+                    let ratio: f32 = timer / burst_interval
+                    let cycles: u32 = 0u32
+                    if !std.f32.is_finite(ratio) || ratio >= MAX_EMIT_PER_TICK_F32 {
+                        cycles = MAX_PARTICLES
+                        emitters.items[i].burst_timer = 0.0f32
+                    } else {
+                        cycles = std.f32.floor(ratio).to_u32()
+                        let next_timer: f32 = timer - cycles.to_f32() * burst_interval
+                        emitters.items[i].burst_timer = if next_timer > 0.0f32 {
+                            next_timer
+                        } else {
+                            0.0f32
+                        }
+                    }
+                    let extra: u32 = sat_mul_cap_u32(cycles, burst_count, MAX_PARTICLES)
+                    let sum: u64 = burst_total.to_u64() + extra.to_u64()
+                    burst_total = if sum > MAX_PARTICLES.to_u64() {
+                        MAX_PARTICLES
+                    } else {
+                        sum.to_u32()
+                    }
+                } else {
+                    emitters.items[i].burst_timer = timer
+                }
+            }
+            if burst_total > 0u32 {
+                let _: u32 = emit_burst(
+                    mut pool, emitters.items[i].def, ox, oy, oz, burst_total, mut rng,
+                )
+            }
+        }
+
+        // Continuous rate accumulator.
+        if rate > 0.0f32 && std.f32.is_finite(rate) && active_dt > 0.0f32 {
+            let next_acc: f32 = emitters.items[i].accum + rate * active_dt
+            if !std.f32.is_finite(next_acc) {
+                emitters.items[i].accum = 0.0f32
+                let _: u32 = emit_burst(
+                    mut pool, emitters.items[i].def, ox, oy, oz, MAX_PARTICLES, mut rng,
+                )
+            } else if next_acc >= 1.0f32 {
+                let to_emit: u32 = if next_acc >= MAX_EMIT_PER_TICK_F32 {
+                    MAX_PARTICLES
+                } else {
+                    std.f32.floor(next_acc).to_u32()
+                }
+                let rem_acc: f32 = next_acc - to_emit.to_f32()
+                emitters.items[i].accum = if rem_acc > 0.0f32 { rem_acc } else { 0.0f32 }
+                let _: u32 = emit_burst(
+                    mut pool, emitters.items[i].def, ox, oy, oz, to_emit, mut rng,
+                )
+            } else {
+                emitters.items[i].accum = if next_acc > 0.0f32 { next_acc } else { 0.0f32 }
+            }
+        }
+
+        if finished {
+            alive = alive - 1u64
+            if i != alive {
+                copy_emitter_slot(mut emitters, i, alive)
+            }
+        } else {
+            if finite {
+                emitters.items[i].elapsed = elapsed + active_dt
+            }
+            i = i + 1u64
+        }
+    }
+    emitters.alive_count = alive.to_u32()
+}

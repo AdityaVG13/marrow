@@ -1,0 +1,408 @@
+namespace expr
+
+// Zero-allocation fixed-stack bytecode VM and canonical variable hashing.
+
+/// Single variable binding pairing a lowercase-normalized `xxh64` hash with its value.
+@derive(Copy)
+pub struct VarBinding {
+    /// Canonical lowercase `xxh64` hash of the variable name (from `var_hash`).
+    pub hash: u64
+    /// Numeric value exposed to the expression (`0.0` is used when a variable is absent).
+    pub val: f64
+}
+
+/// Constructs a `VarBinding` by hashing `name` with `var_hash`.
+pub fn VarBinding.new(name: str, val: f64) -> VarBinding {
+    VarBinding { hash: var_hash(name), val: val }
+}
+
+/// Division-by-zero behavior for VM execution.
+@derive(Copy, Eq)
+priv enum EvalMode {
+    Molang
+    Strict
+}
+
+/// Maximum die-roll bound magnitude converted to `i64` in `math.die_roll_integer`.
+priv const DIE_BOUND_MAX: f64 = 1_000_000_000.0f64
+
+/// Computes the canonical lowercase-normalized `xxh64` hash (seed `0`) of `name`.
+/// Performs zero heap allocations by streaming chunks through a stack buffer.
+pub fn var_hash_bytes(name: [u8]) -> u64 {
+    let h: std.hash.Xxh64 = std.hash.Xxh64.new(0u64)
+    let buf: [u8; 64] = [0u8; 64]
+    let n: u64 = name.len()
+    let i: u64 = 0u64
+    while i < n {
+        let rem: u64 = n - i
+        let take: u64 = if rem > 64u64 { 64u64 } else { rem }
+        let j: u64 = 0u64
+        while j < take {
+            buf[j] = ascii_lower(name[i + j])
+            j += 1u64
+        }
+        std.hash.Xxh64.update(mut h, buf[0u64..take])
+        i += take
+    }
+    std.hash.Xxh64.finish(h)
+}
+
+/// Computes the canonical lowercase-normalized `xxh64` hash (seed `0`) of `name`.
+pub fn var_hash(name: str) -> u64 {
+    let raw: [u8] = name
+    var_hash_bytes(raw)
+}
+
+/// Looks up `hash` in `vars`, returning `0.0` when absent (per Molang specification).
+priv fn lookup_var(vars: [VarBinding], hash: u64) -> f64 {
+    let n: u64 = vars.len()
+    let i: u64 = 0u64
+    while i < n {
+        if vars[i].hash == hash {
+            return vars[i].val
+        }
+        i += 1u64
+    }
+    0.0f64
+}
+
+/// Computes `a / b`, yielding `0.0` in Molang mode or `ExprError.DivByZero` in strict mode.
+priv fn div_checked(a: f64, b: f64, mode: EvalMode) -> f64 fails { ExprError } {
+    if b == 0.0f64 {
+        if mode == EvalMode.Strict {
+            fail ExprError.DivByZero
+        }
+        return 0.0f64
+    }
+    a / b
+}
+
+/// Computes truncated floating-point remainder (`a - trunc(a / b) * b`), matching `fmod`.
+priv fn mod_checked(a: f64, b: f64, mode: EvalMode) -> f64 fails { ExprError } {
+    if b == 0.0f64 {
+        if mode == EvalMode.Strict {
+            fail ExprError.DivByZero
+        }
+        return 0.0f64
+    }
+    if !std.f64.is_finite(a) || std.f64.is_nan(b) {
+        return std.f64.NAN
+    }
+    if std.f64.is_infinite(b) {
+        return a
+    }
+    let q: f64 = a / b
+    if !std.f64.is_finite(q) {
+        return std.f64.NAN
+    }
+    a - std.f64.trunc(q) * b
+}
+
+/// Single SplitMix64 mixing round for deterministic `math.die_roll_integer`.
+@overflow(wrap)
+priv fn splitmix64(x: u64) -> u64 {
+    let z: u64 = (x ^ (x >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    let z2: u64 = (z ^ (z >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    z2 ^ (z2 >> 31u64)
+}
+
+/// Mixes a 64-bit seed with a bytecode call-site offset using wrapping arithmetic.
+@overflow(wrap)
+priv fn mix_die_seed(seed_bits: u64, site_pc: u64) -> u64 {
+    splitmix64(seed_bits ^ (site_pc * 0x9E37_79B9_7F4A_7C15u64))
+}
+
+/// Advances a SplitMix64 generator state and returns the next pseudo-random `u64`.
+@overflow(wrap)
+priv fn splitmix64_next(mut state: u64) -> u64 {
+    state = state + 0x9E37_79B9_7F4A_7C15u64
+    splitmix64(state)
+}
+
+/// Executes unary built-in `fid` on `a`.
+priv fn eval_call1(fid: u8, a: f64) -> f64 fails { ExprError } {
+    if fid == FN_SIN { return std.f64.sin(a * DEG_TO_RAD_F64) }
+    if fid == FN_COS { return std.f64.cos(a * DEG_TO_RAD_F64) }
+    if fid == FN_TAN { return std.f64.tan(a * DEG_TO_RAD_F64) }
+    if fid == FN_SIN_RAD { return std.f64.sin(a) }
+    if fid == FN_COS_RAD { return std.f64.cos(a) }
+    if fid == FN_ABS { return std.f64.abs(a) }
+    if fid == FN_FLOOR { return std.f64.floor(a) }
+    if fid == FN_CEIL { return std.f64.ceil(a) }
+    if fid == FN_ROUND { return std.f64.round(a) }
+    if fid == FN_SQRT { return std.f64.sqrt(a) }
+    if fid == FN_EXP { return std.f64.exp(a) }
+    if fid == FN_LN { return std.f64.ln(a) }
+    if fid == FN_HERMITE_BLEND { return a * a * (3.0f64 - 2.0f64 * a) }
+    fail ExprError.UnknownFn
+}
+
+/// Executes binary built-in `fid` on `(a, b)`.
+priv fn eval_call2(fid: u8, a: f64, b: f64, mode: EvalMode) -> f64 fails { ExprError } {
+    if fid == FN_MIN { return std.f64.min(a, b) }
+    if fid == FN_MAX { return std.f64.max(a, b) }
+    if fid == FN_MOD { return mod_checked(a, b, mode)? }
+    if fid == FN_POW { return std.f64.pow(a, b) }
+    fail ExprError.UnknownFn
+}
+
+/// Clamps `x` to `[lo, hi]`, returning `hi` when `lo > hi` and `lo` when `x` is `NaN`.
+priv fn clamp_f64_safe(x: f64, lo: f64, hi: f64) -> f64 {
+    if lo > hi {
+        return hi
+    }
+    if !(x >= lo) {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    x
+}
+
+/// Deterministically evaluates `math.die_roll_integer(num, low, high)` using `RNG_SEED_VAR`.
+/// Each roll consumes one VM step against `max_steps`.
+priv fn eval_die_roll_integer(
+    num: f64,
+    low: f64,
+    high: f64,
+    vars: [VarBinding],
+    site_pc: u64,
+    mut steps: u32,
+    max_steps: u32,
+) -> f64 fails { ExprError } {
+    if !std.f64.is_finite(num) || !std.f64.is_finite(low) || !std.f64.is_finite(high) {
+        return 0.0f64
+    }
+    let nf: f64 = std.f64.floor(num)
+    if !(nf > 0.0f64) {
+        return 0.0f64
+    }
+    let remaining: u32 = max_steps - steps
+    if nf > remaining.to_f64() {
+        fail ExprError.StepLimit
+    }
+    let count: u32 = nf.to_u32()
+    let lo_c: f64 = clamp_f64_safe(std.f64.floor(low), -DIE_BOUND_MAX, DIE_BOUND_MAX)
+    let hi_c: f64 = clamp_f64_safe(std.f64.floor(high), -DIE_BOUND_MAX, DIE_BOUND_MAX)
+    let lo_i: i64 = lo_c.to_i64()
+    let hi_i: i64 = hi_c.to_i64()
+    let min_i: i64 = if lo_i <= hi_i { lo_i } else { hi_i }
+    let max_i: i64 = if lo_i <= hi_i { hi_i } else { lo_i }
+    let span: u64 = (max_i - min_i).to_u64() + 1u64
+    let seed_val: f64 = lookup_var(vars, var_hash(RNG_SEED_VAR))
+    let seed_bits: u64 = if seed_val == 0.0f64 { 0u64 } else { std.f64.to_bits(seed_val) }
+    let state: u64 = mix_die_seed(seed_bits, site_pc)
+    let sum: f64 = 0.0f64
+    let i: u32 = 0u32
+    while i < count {
+        steps += 1u32
+        let r: u64 = splitmix64_next(mut state)
+        let face: i64 = min_i + (r % span).to_i64()
+        sum += face.to_f64()
+        i += 1u32
+    }
+    sum
+}
+
+/// Executes ternary built-in `fid` on `(a, b, c)`.
+priv fn eval_call3(
+    fid: u8,
+    a: f64,
+    b: f64,
+    c: f64,
+    vars: [VarBinding],
+    site_pc: u64,
+    mut steps: u32,
+    max_steps: u32,
+) -> f64 fails { ExprError } {
+    if fid == FN_CLAMP { return clamp_f64_safe(a, b, c) }
+    if fid == FN_LERP { return a + (b - a) * c }
+    if fid == FN_DIE_ROLL_INTEGER {
+        return eval_die_roll_integer(a, b, c, vars, site_pc, mut steps, max_steps)?
+    }
+    fail ExprError.UnknownFn
+}
+
+/// Core VM execution loop shared by `eval` and `eval_strict`.
+priv fn eval_impl(
+    prog: Program,
+    vars: [VarBinding],
+    max_steps: u32,
+    mode: EvalMode,
+) -> f64 fails { ExprError } {
+    if prog.is_const {
+        return prog.const_val
+    }
+    let ops: [u8] = prog.ops.view_of()
+    let consts: [f64] = prog.consts.view_of()
+    let var_hashes: [u64] = prog.var_hashes.view_of()
+    let n: u64 = ops.len()
+    let stack: [f64; 64] = [0.0f64; 64]
+    let sp: u64 = 0u64
+    let pc: u64 = 0u64
+    let steps: u32 = 0u32
+    while pc < n {
+        if steps >= max_steps {
+            fail ExprError.StepLimit
+        }
+        steps += 1u32
+        let tag: u8 = ops[pc]
+        pc += 1u64
+        if tag == OP_PUSH_CONST {
+            if pc + 2u64 > n { fail ExprError.Syntax }
+            let idx: u64 = read_u16_le(ops, pc).to_u64()
+            pc += 2u64
+            if idx >= consts.len() { fail ExprError.Syntax }
+            if sp >= 64u64 { fail ExprError.StackOverflow }
+            stack[sp] = consts[idx]
+            sp += 1u64
+        } else if tag == OP_LOAD_VAR {
+            if pc + 2u64 > n { fail ExprError.Syntax }
+            let idx: u64 = read_u16_le(ops, pc).to_u64()
+            pc += 2u64
+            if idx >= var_hashes.len() { fail ExprError.Syntax }
+            if sp >= 64u64 { fail ExprError.StackOverflow }
+            stack[sp] = lookup_var(vars, var_hashes[idx])
+            sp += 1u64
+        } else if tag == OP_NEG {
+            if sp < 1u64 { fail ExprError.StackUnderflow }
+            stack[sp - 1u64] = -stack[sp - 1u64]
+        } else if tag == OP_NOT {
+            if sp < 1u64 { fail ExprError.StackUnderflow }
+            stack[sp - 1u64] = if is_truthy(stack[sp - 1u64]) { 0.0f64 } else { 1.0f64 }
+        } else if tag == OP_ADD {
+            if sp < 2u64 { fail ExprError.StackUnderflow }
+            let b: f64 = stack[sp - 1u64]
+            let a: f64 = stack[sp - 2u64]
+            sp -= 1u64
+            stack[sp - 1u64] = a + b
+        } else if tag == OP_SUB {
+            if sp < 2u64 { fail ExprError.StackUnderflow }
+            let b: f64 = stack[sp - 1u64]
+            let a: f64 = stack[sp - 2u64]
+            sp -= 1u64
+            stack[sp - 1u64] = a - b
+        } else if tag == OP_MUL {
+            if sp < 2u64 { fail ExprError.StackUnderflow }
+            let b: f64 = stack[sp - 1u64]
+            let a: f64 = stack[sp - 2u64]
+            sp -= 1u64
+            stack[sp - 1u64] = a * b
+        } else if tag == OP_DIV {
+            if sp < 2u64 { fail ExprError.StackUnderflow }
+            let b: f64 = stack[sp - 1u64]
+            let a: f64 = stack[sp - 2u64]
+            let q: f64 = div_checked(a, b, mode)?
+            sp -= 1u64
+            stack[sp - 1u64] = q
+        } else if tag == OP_MOD {
+            if sp < 2u64 { fail ExprError.StackUnderflow }
+            let b: f64 = stack[sp - 1u64]
+            let a: f64 = stack[sp - 2u64]
+            let r: f64 = mod_checked(a, b, mode)?
+            sp -= 1u64
+            stack[sp - 1u64] = r
+        } else if tag == OP_EQ {
+            if sp < 2u64 { fail ExprError.StackUnderflow }
+            let b: f64 = stack[sp - 1u64]
+            let a: f64 = stack[sp - 2u64]
+            sp -= 1u64
+            stack[sp - 1u64] = if a == b { 1.0f64 } else { 0.0f64 }
+        } else if tag == OP_NE {
+            if sp < 2u64 { fail ExprError.StackUnderflow }
+            let b: f64 = stack[sp - 1u64]
+            let a: f64 = stack[sp - 2u64]
+            sp -= 1u64
+            stack[sp - 1u64] = if a != b { 1.0f64 } else { 0.0f64 }
+        } else if tag == OP_LT {
+            if sp < 2u64 { fail ExprError.StackUnderflow }
+            let b: f64 = stack[sp - 1u64]
+            let a: f64 = stack[sp - 2u64]
+            sp -= 1u64
+            stack[sp - 1u64] = if a < b { 1.0f64 } else { 0.0f64 }
+        } else if tag == OP_LE {
+            if sp < 2u64 { fail ExprError.StackUnderflow }
+            let b: f64 = stack[sp - 1u64]
+            let a: f64 = stack[sp - 2u64]
+            sp -= 1u64
+            stack[sp - 1u64] = if a <= b { 1.0f64 } else { 0.0f64 }
+        } else if tag == OP_GT {
+            if sp < 2u64 { fail ExprError.StackUnderflow }
+            let b: f64 = stack[sp - 1u64]
+            let a: f64 = stack[sp - 2u64]
+            sp -= 1u64
+            stack[sp - 1u64] = if a > b { 1.0f64 } else { 0.0f64 }
+        } else if tag == OP_GE {
+            if sp < 2u64 { fail ExprError.StackUnderflow }
+            let b: f64 = stack[sp - 1u64]
+            let a: f64 = stack[sp - 2u64]
+            sp -= 1u64
+            stack[sp - 1u64] = if a >= b { 1.0f64 } else { 0.0f64 }
+        } else if tag == OP_JUMP_IF_FALSE {
+            if pc + 2u64 > n { fail ExprError.Syntax }
+            let off: u64 = read_u16_le(ops, pc).to_u64()
+            pc += 2u64
+            if sp < 1u64 { fail ExprError.StackUnderflow }
+            sp -= 1u64
+            if !is_truthy(stack[sp]) {
+                if off > n - pc { fail ExprError.Syntax }
+                pc += off
+            }
+        } else if tag == OP_JUMP {
+            if pc + 2u64 > n { fail ExprError.Syntax }
+            let off: u64 = read_u16_le(ops, pc).to_u64()
+            pc += 2u64
+            if off > n - pc { fail ExprError.Syntax }
+            pc += off
+        } else if tag == OP_CALL1 {
+            if pc + 1u64 > n { fail ExprError.Syntax }
+            let fid: u8 = ops[pc]
+            pc += 1u64
+            if sp < 1u64 { fail ExprError.StackUnderflow }
+            stack[sp - 1u64] = eval_call1(fid, stack[sp - 1u64])?
+        } else if tag == OP_CALL2 {
+            if pc + 1u64 > n { fail ExprError.Syntax }
+            let fid: u8 = ops[pc]
+            pc += 1u64
+            if sp < 2u64 { fail ExprError.StackUnderflow }
+            let b: f64 = stack[sp - 1u64]
+            let a: f64 = stack[sp - 2u64]
+            let res: f64 = eval_call2(fid, a, b, mode)?
+            sp -= 1u64
+            stack[sp - 1u64] = res
+        } else if tag == OP_CALL3 {
+            if pc + 1u64 > n { fail ExprError.Syntax }
+            let fid: u8 = ops[pc]
+            pc += 1u64
+            if sp < 3u64 { fail ExprError.StackUnderflow }
+            let c: f64 = stack[sp - 1u64]
+            let b: f64 = stack[sp - 2u64]
+            let a: f64 = stack[sp - 3u64]
+            let res: f64 = eval_call3(fid, a, b, c, vars, pc, mut steps, max_steps)?
+            sp -= 2u64
+            stack[sp - 1u64] = res
+        } else {
+            fail ExprError.Syntax
+        }
+    }
+    if sp == 0u64 {
+        fail ExprError.StackUnderflow
+    }
+    if sp > 1u64 {
+        fail ExprError.StackOverflow
+    }
+    stack[0u64]
+}
+
+/// Evaluates `prog` with Molang semantics (missing variables read `0.0`, division or modulo by
+/// zero yields `0.0`) using a fixed 64-slot stack and zero heap allocations.
+/// Pre-folded programs (`prog.is_const == true`) return `prog.const_val` in zero steps.
+pub fn eval(prog: Program, vars: [VarBinding], max_steps: u32) -> f64 fails { ExprError } {
+    eval_impl(prog, vars, max_steps, EvalMode.Molang)?
+}
+
+/// Evaluates `prog` like `eval`, except division or modulo by zero fails with `ExprError.DivByZero`.
+pub fn eval_strict(prog: Program, vars: [VarBinding], max_steps: u32) -> f64 fails { ExprError } {
+    eval_impl(prog, vars, max_steps, EvalMode.Strict)?
+}

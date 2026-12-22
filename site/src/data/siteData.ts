@@ -103,7 +103,7 @@ export function getInstallCommand(mc: McVersion, os: OsId): { cmd: string; label
       label: "PowerShell",
       cmd: `git clone https://github.com/Hona/marrow.git
 cd marrow
-blood build cli.main -o marrow.exe --release
+blood build cli.main -o marrow.exe --opt=2
 .\\marrow.exe install --prism ${mc}
 .\\marrow.exe new my-mod && .\\marrow.exe test my-mod`,
     };
@@ -112,7 +112,7 @@ blood build cli.main -o marrow.exe --release
     label: os === "mac" ? "macOS" : "Linux",
     cmd: `git clone https://github.com/Hona/marrow.git
 cd marrow
-blood build cli.main -o marrow --release
+blood build cli.main -o marrow --opt=2
 ./marrow install --prism ${mc}
 ./marrow new my-mod && ./marrow test my-mod`,
   };

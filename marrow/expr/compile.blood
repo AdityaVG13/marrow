@@ -1,0 +1,823 @@
+namespace expr
+
+// Strictly iterative Pratt/precedence-climbing compiler with jump backpatching,
+// compile-time abstract stack verification, and automatic constant folding.
+
+priv const TERNARY_L_BP: u8 = 1u8
+priv const TERNARY_R_BP: u8 = 1u8
+priv const UNARY_BP: u8 = 14u8
+priv const OP_NONE: u8 = 0xFFu8
+priv const FN_PI_CONST: u8 = 0xFEu8
+priv const MAX_FRAMES: u64 = 256u64
+priv const UNVISITED_DEPTH: u8 = 0xFFu8
+
+@derive(Copy, Eq)
+priv enum TokKind {
+    Eof
+    Num
+    Ident
+    LParen
+    RParen
+    Comma
+    Question
+    Colon
+    Plus
+    Minus
+    Star
+    Slash
+    Percent
+    Bang
+    EqEq
+    BangEq
+    Lt
+    LtEq
+    Gt
+    GtEq
+    AndAnd
+    OrOr
+}
+
+@derive(Copy, Eq)
+priv struct Tok {
+    pub kind: TokKind
+    pub start: u64
+    pub end: u64
+}
+
+@derive(Copy, Eq)
+priv struct FnInfo {
+    pub id: u8
+    pub arity: u8
+}
+
+@derive(Copy, Eq)
+priv enum FrameKind {
+    BinOp
+    AndRhs
+    OrRhs
+    Unary
+    Paren
+    CallArg
+    TernThen
+    TernElse
+}
+
+@derive(Copy, Eq)
+priv struct Frame {
+    pub kind: FrameKind
+    pub op_tag: u8
+    pub aux: u8
+    pub argc: u16
+    pub patch_at: u16
+    pub min_bp: u8
+}
+
+priv struct Compiler {
+    pub ops: std.bytes.Bytes
+    pub consts: Vec<f64>
+    pub var_hashes: Vec<u64>
+    pub syntax_depth: u32
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || is_digit(b)
+}
+
+priv fn lex_next(raw: [u8], mut pos: u64) -> Tok fails { ExprError } {
+    let n: u64 = raw.len()
+    let i: u64 = pos
+    while i < n && is_ws(raw[i]) {
+        i += 1u64
+    }
+    if i >= n {
+        pos = i
+        return Tok { kind: TokKind.Eof, start: i, end: i }
+    }
+    let start: u64 = i
+    let c: u8 = raw[i]
+
+    // Numeric literal: `42`, `3.14`, `.5`, `5.`, `1e-3`, `2.5E+2`
+    if is_digit(c) || (c == '.' && i + 1u64 < n && is_digit(raw[i + 1u64])) {
+        while i < n && is_digit(raw[i]) {
+            i += 1u64
+        }
+        if i < n && raw[i] == '.' {
+            i += 1u64
+            while i < n && is_digit(raw[i]) {
+                i += 1u64
+            }
+        }
+        if i < n && (raw[i] == 'e' || raw[i] == 'E') {
+            i += 1u64
+            if i < n && (raw[i] == '+' || raw[i] == '-') {
+                i += 1u64
+            }
+            let exp_start: u64 = i
+            while i < n && is_digit(raw[i]) {
+                i += 1u64
+            }
+            if i == exp_start {
+                fail ExprError.Syntax
+            }
+        }
+        pos = i
+        return Tok { kind: TokKind.Num, start: start, end: i }
+    }
+
+    // Dotted identifier: `query.anim_time`, `math.sin`, `v.x`, `true`
+    if is_ident_start(c) {
+        i += 1u64
+        while i < n && is_ident_cont(raw[i]) {
+            i += 1u64
+        }
+        while i + 1u64 < n && raw[i] == '.' && is_ident_start(raw[i + 1u64]) {
+            i += 2u64
+            while i < n && is_ident_cont(raw[i]) {
+                i += 1u64
+            }
+        }
+        pos = i
+        return Tok { kind: TokKind.Ident, start: start, end: i }
+    }
+
+    // Two-character operators
+    if i + 1u64 < n {
+        let c2: u8 = raw[i + 1u64]
+        if c == '=' && c2 == '=' {
+            pos = i + 2u64
+            return Tok { kind: TokKind.EqEq, start: start, end: pos }
+        }
+        if c == '!' && c2 == '=' {
+            pos = i + 2u64
+            return Tok { kind: TokKind.BangEq, start: start, end: pos }
+        }
+        if c == '<' && c2 == '=' {
+            pos = i + 2u64
+            return Tok { kind: TokKind.LtEq, start: start, end: pos }
+        }
+        if c == '>' && c2 == '=' {
+            pos = i + 2u64
+            return Tok { kind: TokKind.GtEq, start: start, end: pos }
+        }
+        if c == '&' && c2 == '&' {
+            pos = i + 2u64
+            return Tok { kind: TokKind.AndAnd, start: start, end: pos }
+        }
+        if c == '|' && c2 == '|' {
+            pos = i + 2u64
+            return Tok { kind: TokKind.OrOr, start: start, end: pos }
+        }
+    }
+
+    // Single-character punctuation and operators
+    pos = i + 1u64
+    if c == '(' { return Tok { kind: TokKind.LParen, start: start, end: pos } }
+    if c == ')' { return Tok { kind: TokKind.RParen, start: start, end: pos } }
+    if c == ',' { return Tok { kind: TokKind.Comma, start: start, end: pos } }
+    if c == '?' { return Tok { kind: TokKind.Question, start: start, end: pos } }
+    if c == ':' { return Tok { kind: TokKind.Colon, start: start, end: pos } }
+    if c == '+' { return Tok { kind: TokKind.Plus, start: start, end: pos } }
+    if c == '-' { return Tok { kind: TokKind.Minus, start: start, end: pos } }
+    if c == '*' { return Tok { kind: TokKind.Star, start: start, end: pos } }
+    if c == '/' { return Tok { kind: TokKind.Slash, start: start, end: pos } }
+    if c == '%' { return Tok { kind: TokKind.Percent, start: start, end: pos } }
+    if c == '!' { return Tok { kind: TokKind.Bang, start: start, end: pos } }
+    if c == '<' { return Tok { kind: TokKind.Lt, start: start, end: pos } }
+    if c == '>' { return Tok { kind: TokKind.Gt, start: start, end: pos } }
+
+    fail ExprError.UnexpectedToken
+}
+
+priv fn lex_peek(raw: [u8], pos: u64) -> Tok fails { ExprError } {
+    let tmp: u64 = pos
+    lex_next(raw, mut tmp)?
+}
+
+priv fn peek_is_lparen(raw: [u8], pos: u64) -> bool {
+    let n: u64 = raw.len()
+    let i: u64 = pos
+    while i < n && is_ws(raw[i]) {
+        i += 1u64
+    }
+    i < n && raw[i] == '('
+}
+
+priv fn slice_eq_ci(raw: [u8], start: u64, end: u64, lower_lit: str) -> bool {
+    let len: u64 = end - start
+    if len != lower_lit.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < len {
+        if ascii_lower(raw[start + i]) != lower_lit.byte(i) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn lookup_fn(raw: [u8], start: u64, end: u64) -> FnInfo fails { ExprError } {
+    if slice_eq_ci(raw, start, end, "math.sin") { return FnInfo { id: FN_SIN, arity: 1u8 } }
+    if slice_eq_ci(raw, start, end, "math.cos") { return FnInfo { id: FN_COS, arity: 1u8 } }
+    if slice_eq_ci(raw, start, end, "math.tan") { return FnInfo { id: FN_TAN, arity: 1u8 } }
+    if slice_eq_ci(raw, start, end, "math.sin_rad") { return FnInfo { id: FN_SIN_RAD, arity: 1u8 } }
+    if slice_eq_ci(raw, start, end, "math.cos_rad") { return FnInfo { id: FN_COS_RAD, arity: 1u8 } }
+    if slice_eq_ci(raw, start, end, "math.abs") { return FnInfo { id: FN_ABS, arity: 1u8 } }
+    if slice_eq_ci(raw, start, end, "math.floor") { return FnInfo { id: FN_FLOOR, arity: 1u8 } }
+    if slice_eq_ci(raw, start, end, "math.ceil") { return FnInfo { id: FN_CEIL, arity: 1u8 } }
+    if slice_eq_ci(raw, start, end, "math.round") { return FnInfo { id: FN_ROUND, arity: 1u8 } }
+    if slice_eq_ci(raw, start, end, "math.sqrt") { return FnInfo { id: FN_SQRT, arity: 1u8 } }
+    if slice_eq_ci(raw, start, end, "math.exp") { return FnInfo { id: FN_EXP, arity: 1u8 } }
+    if slice_eq_ci(raw, start, end, "math.ln") { return FnInfo { id: FN_LN, arity: 1u8 } }
+    if slice_eq_ci(raw, start, end, "math.hermite_blend") {
+        return FnInfo { id: FN_HERMITE_BLEND, arity: 1u8 }
+    }
+    if slice_eq_ci(raw, start, end, "math.min") { return FnInfo { id: FN_MIN, arity: 2u8 } }
+    if slice_eq_ci(raw, start, end, "math.max") { return FnInfo { id: FN_MAX, arity: 2u8 } }
+    if slice_eq_ci(raw, start, end, "math.mod") { return FnInfo { id: FN_MOD, arity: 2u8 } }
+    if slice_eq_ci(raw, start, end, "math.pow") { return FnInfo { id: FN_POW, arity: 2u8 } }
+    if slice_eq_ci(raw, start, end, "math.clamp") { return FnInfo { id: FN_CLAMP, arity: 3u8 } }
+    if slice_eq_ci(raw, start, end, "math.lerp") { return FnInfo { id: FN_LERP, arity: 3u8 } }
+    if slice_eq_ci(raw, start, end, "math.die_roll_integer") {
+        return FnInfo { id: FN_DIE_ROLL_INTEGER, arity: 3u8 }
+    }
+    if slice_eq_ci(raw, start, end, "math.pi") { return FnInfo { id: FN_PI_CONST, arity: 0u8 } }
+    fail ExprError.UnknownFn
+}
+
+priv fn parse_number(src: str, start: u64, end: u64) -> f64 fails { ExprError } {
+    // Span is pure ASCII (digits, '.', 'e'/'E', '+'/'-'), so slice boundaries are always valid UTF-8.
+    let tok: str = src[start..end].clone()
+    let v: f64 = try {
+        std.num.parse_f64(tok)?
+    } catch {
+        std.Malformed { .. } => fail ExprError.Syntax,
+    }
+    if !std.f64.is_finite(v) {
+        fail ExprError.Syntax
+    }
+    v
+}
+
+priv fn reserve_ops(c: Compiler, extra: u64) fails { ExprError } {
+    if c.ops.len() + extra > MAX_OPS.to_u64() {
+        fail ExprError.TooComplex
+    }
+}
+
+priv fn emit_byte(mut c: Compiler, b: u8) fails { ExprError } {
+    reserve_ops(c, 1u64)?
+    c.ops.push_byte(b)
+}
+
+priv fn emit_u16_le(mut c: Compiler, v: u16) fails { ExprError } {
+    reserve_ops(c, 2u64)?
+    c.ops.push_byte((v & 0xFFu16).to_u8())
+    c.ops.push_byte((v >> 8u16).to_u8())
+}
+
+priv fn intern_const(mut c: Compiler, val: f64) -> u16 fails { ExprError } {
+    let bits: u64 = std.f64.to_bits(val)
+    let n: u64 = c.consts.len()
+    let i: u64 = 0u64
+    while i < n {
+        if std.f64.to_bits(c.consts[i]) == bits {
+            return i.to_u16()
+        }
+        i += 1u64
+    }
+    if n >= MAX_OPS.to_u64() {
+        fail ExprError.TooComplex
+    }
+    c.consts.push(val)
+    n.to_u16()
+}
+
+priv fn intern_var(mut c: Compiler, hash: u64) -> u16 fails { ExprError } {
+    let n: u64 = c.var_hashes.len()
+    let i: u64 = 0u64
+    while i < n {
+        if c.var_hashes[i] == hash {
+            return i.to_u16()
+        }
+        i += 1u64
+    }
+    if n >= MAX_OPS.to_u64() {
+        fail ExprError.TooComplex
+    }
+    c.var_hashes.push(hash)
+    n.to_u16()
+}
+
+priv fn emit_push_const(mut c: Compiler, val: f64) fails { ExprError } {
+    reserve_ops(c, 3u64)?
+    let idx: u16 = intern_const(mut c, val)?
+    c.ops.push_byte(OP_PUSH_CONST)
+    emit_u16_le(mut c, idx)?
+}
+
+priv fn emit_ident(mut c: Compiler, raw: [u8], start: u64, end: u64) fails { ExprError } {
+    if slice_eq_ci(raw, start, end, "true") {
+        emit_push_const(mut c, 1.0f64)?
+        return
+    }
+    if slice_eq_ci(raw, start, end, "false") {
+        emit_push_const(mut c, 0.0f64)?
+        return
+    }
+    if slice_eq_ci(raw, start, end, "math.pi") {
+        emit_push_const(mut c, std.f64.PI)?
+        return
+    }
+    reserve_ops(c, 3u64)?
+    let h: u64 = var_hash_bytes(raw[start..end])
+    let idx: u16 = intern_var(mut c, h)?
+    c.ops.push_byte(OP_LOAD_VAR)
+    emit_u16_le(mut c, idx)?
+}
+
+priv fn emit_fn_call(mut c: Compiler, info: FnInfo) fails { ExprError } {
+    if info.id == FN_PI_CONST {
+        emit_push_const(mut c, std.f64.PI)?
+        return
+    }
+    if info.id == FN_DIE_ROLL_INTEGER {
+        // Record `context.rng` so constant folding is bypassed and callers see the dependency.
+        let _: u16 = intern_var(mut c, var_hash(RNG_SEED_VAR))?
+    }
+    reserve_ops(c, 2u64)?
+    let tag: u8 = if info.arity == 1u8 {
+        OP_CALL1
+    } else if info.arity == 2u8 {
+        OP_CALL2
+    } else {
+        OP_CALL3
+    }
+    c.ops.push_byte(tag)
+    c.ops.push_byte(info.id)
+}
+
+priv fn emit_jump_placeholder(mut c: Compiler, tag: u8) -> u16 fails { ExprError } {
+    reserve_ops(c, 3u64)?
+    c.ops.push_byte(tag)
+    let patch_at: u16 = c.ops.len().to_u16()
+    c.ops.push_byte(0u8)
+    c.ops.push_byte(0u8)
+    patch_at
+}
+
+priv fn patch_jump(mut c: Compiler, patch_at: u16) fails { ExprError } {
+    let at: u64 = patch_at.to_u64()
+    let after_instr: u64 = at + 2u64
+    let target: u64 = c.ops.len()
+    if target < after_instr {
+        fail ExprError.Syntax
+    }
+    let rel: u64 = target - after_instr
+    if rel > 0xFFFFu64 {
+        fail ExprError.TooComplex
+    }
+    let slot: [u8] = c.ops.slice_mut(at, after_instr)
+    slot[0u64] = (rel & 0xFFu64).to_u8()
+    slot[1u64] = ((rel >> 8u64) & 0xFFu64).to_u8()
+}
+
+priv fn push_syntax_depth(mut c: Compiler) fails { ExprError } {
+    c.syntax_depth += 1u32
+    if c.syntax_depth > MAX_DEPTH {
+        fail ExprError.TooComplex
+    }
+}
+
+priv fn push_frame(mut frames: Vec<Frame>, fr: Frame) fails { ExprError } {
+    if frames.len() >= MAX_FRAMES {
+        fail ExprError.TooComplex
+    }
+    frames.push(fr)
+}
+
+priv fn pop_frame(mut frames: Vec<Frame>) -> Frame fails { ExprError } {
+    try {
+        frames.pop()?
+    } catch {
+        std.NotFound { .. } => fail ExprError.Syntax,
+    }
+}
+
+priv fn infix_bp(kind: TokKind) -> (u8, u8) {
+    match kind {
+        .Question => (TERNARY_L_BP, TERNARY_R_BP),
+        .OrOr => (2u8, 3u8),
+        .AndAnd => (4u8, 5u8),
+        .EqEq => (6u8, 7u8),
+        .BangEq => (6u8, 7u8),
+        .Lt => (8u8, 9u8),
+        .LtEq => (8u8, 9u8),
+        .Gt => (8u8, 9u8),
+        .GtEq => (8u8, 9u8),
+        .Plus => (10u8, 11u8),
+        .Minus => (10u8, 11u8),
+        .Star => (12u8, 13u8),
+        .Slash => (12u8, 13u8),
+        .Percent => (12u8, 13u8),
+        _ => (0u8, 0u8),
+    }
+}
+
+priv fn binop_tag(kind: TokKind) -> u8 {
+    match kind {
+        .EqEq => OP_EQ,
+        .BangEq => OP_NE,
+        .Lt => OP_LT,
+        .LtEq => OP_LE,
+        .Gt => OP_GT,
+        .GtEq => OP_GE,
+        .Plus => OP_ADD,
+        .Minus => OP_SUB,
+        .Star => OP_MUL,
+        .Slash => OP_DIV,
+        .Percent => OP_MOD,
+        _ => OP_NONE,
+    }
+}
+
+priv fn op_stack_effect(op: Op) -> (u8, u8) {
+    match op {
+        Op.PushConst(_) => (0u8, 1u8),
+        Op.LoadVar(_) => (0u8, 1u8),
+        Op.Neg => (1u8, 1u8),
+        Op.Not => (1u8, 1u8),
+        Op.JumpIfFalse(_) => (1u8, 0u8),
+        Op.Jump(_) => (0u8, 0u8),
+        Op.Call1(_) => (1u8, 1u8),
+        Op.Call2(_) => (2u8, 1u8),
+        Op.Call3(_) => (3u8, 1u8),
+        _ => (2u8, 1u8),
+    }
+}
+
+priv fn record_depth(mut depth_at: [u8; 513], target: u64, n: u64, d: u8) fails { ExprError } {
+    if target > n {
+        fail ExprError.Syntax
+    }
+    let prev: u8 = depth_at[target]
+    if prev == UNVISITED_DEPTH {
+        depth_at[target] = d
+    } else if prev != d {
+        fail ExprError.Syntax
+    }
+}
+
+/// Computes exact peak stack depth across all forward-only control-flow paths in `ops`.
+priv fn compute_max_stack(ops: [u8]) -> u16 fails { ExprError } {
+    let n: u64 = ops.len()
+    if n == 0u64 {
+        fail ExprError.StackUnderflow
+    }
+    if n > MAX_OPS.to_u64() {
+        fail ExprError.TooComplex
+    }
+    let depth_at: [u8; 513] = [UNVISITED_DEPTH; 513]
+    depth_at[0u64] = 0u8
+    let max_d: u8 = 0u8
+    let pc: u64 = 0u64
+    while pc < n {
+        let (op, next_pc) = decode_op(ops, pc)?
+        let cur: u8 = depth_at[pc]
+        if cur != UNVISITED_DEPTH {
+            let (pops, pushes) = op_stack_effect(op)
+            if cur < pops {
+                fail ExprError.StackUnderflow
+            }
+            let after: u8 = cur - pops + pushes
+            if after.to_u16() > MAX_STACK {
+                fail ExprError.StackOverflow
+            }
+            if after > max_d {
+                max_d = after
+            }
+            match op {
+                Op.Jump(off) => {
+                    record_depth(mut depth_at, next_pc + off.to_u64(), n, after)?
+                },
+                Op.JumpIfFalse(off) => {
+                    record_depth(mut depth_at, next_pc, n, after)?
+                    record_depth(mut depth_at, next_pc + off.to_u64(), n, after)?
+                },
+                _ => {
+                    record_depth(mut depth_at, next_pc, n, after)?
+                },
+            }
+        }
+        pc = next_pc
+    }
+    let final_d: u8 = depth_at[n]
+    if final_d == UNVISITED_DEPTH || final_d == 0u8 {
+        fail ExprError.StackUnderflow
+    }
+    if final_d > 1u8 {
+        fail ExprError.StackOverflow
+    }
+    max_d.to_u16()
+}
+
+/// Compiles a Molang or C-style expression `src` into a verified bytecode `Program`.
+/// Uses strictly iterative parsing (zero recursion), enforces `MAX_DEPTH`, `MAX_OPS`, and
+/// `MAX_STACK`, and automatically constant-folds variable-free expressions when they do not
+/// trap under `eval_strict`.
+pub fn compile(src: str) -> Program fails { ExprError } {
+    let raw: [u8] = src
+    let pos: u64 = 0u64
+    let c: Compiler = Compiler {
+        ops: std.bytes.Bytes.with_capacity(32u64),
+        consts: Vec.new<f64>(),
+        var_hashes: Vec.new<u64>(),
+        syntax_depth: 0u32,
+    }
+    let frames: Vec<Frame> = Vec.with_capacity<Frame>(16u64)
+    let want_value: bool = true
+
+    loop {
+        if want_value {
+            let tok: Tok = lex_next(raw, mut pos)?
+            match tok.kind {
+                .Num => {
+                    let val: f64 = parse_number(src, tok.start, tok.end)?
+                    emit_push_const(mut c, val)?
+                    want_value = false
+                },
+                .Ident => {
+                    if peek_is_lparen(raw, pos) {
+                        let _: Tok = lex_next(raw, mut pos)?
+                        push_syntax_depth(mut c)?
+                        let info: FnInfo = lookup_fn(raw, tok.start, tok.end)?
+                        let next_tok: Tok = lex_peek(raw, pos)?
+                        if next_tok.kind == TokKind.RParen {
+                            let _: Tok = lex_next(raw, mut pos)?
+                            c.syntax_depth -= 1u32
+                            if info.arity != 0u8 {
+                                fail ExprError.BadArity
+                            }
+                            emit_fn_call(mut c, info)?
+                            want_value = false
+                        } else if next_tok.kind == TokKind.Eof {
+                            fail ExprError.UnclosedParen
+                        } else {
+                            push_frame(mut frames, Frame {
+                                kind: FrameKind.CallArg,
+                                op_tag: info.id,
+                                aux: info.arity,
+                                argc: 0u16,
+                                patch_at: 0u16,
+                                min_bp: 0u8,
+                            })?
+                            want_value = true
+                        }
+                    } else {
+                        emit_ident(mut c, raw, tok.start, tok.end)?
+                        want_value = false
+                    }
+                },
+                .LParen => {
+                    push_syntax_depth(mut c)?
+                    push_frame(mut frames, Frame {
+                        kind: FrameKind.Paren,
+                        op_tag: OP_NONE,
+                        aux: 0u8,
+                        argc: 0u16,
+                        patch_at: 0u16,
+                        min_bp: 0u8,
+                    })?
+                    want_value = true
+                },
+                .Plus => {
+                    push_syntax_depth(mut c)?
+                    push_frame(mut frames, Frame {
+                        kind: FrameKind.Unary,
+                        op_tag: OP_NONE,
+                        aux: 0u8,
+                        argc: 0u16,
+                        patch_at: 0u16,
+                        min_bp: UNARY_BP,
+                    })?
+                    want_value = true
+                },
+                .Minus => {
+                    push_syntax_depth(mut c)?
+                    push_frame(mut frames, Frame {
+                        kind: FrameKind.Unary,
+                        op_tag: OP_NEG,
+                        aux: 0u8,
+                        argc: 0u16,
+                        patch_at: 0u16,
+                        min_bp: UNARY_BP,
+                    })?
+                    want_value = true
+                },
+                .Bang => {
+                    push_syntax_depth(mut c)?
+                    push_frame(mut frames, Frame {
+                        kind: FrameKind.Unary,
+                        op_tag: OP_NOT,
+                        aux: 0u8,
+                        argc: 0u16,
+                        patch_at: 0u16,
+                        min_bp: UNARY_BP,
+                    })?
+                    want_value = true
+                },
+                .Eof => fail ExprError.Syntax,
+                _ => fail ExprError.UnexpectedToken,
+            }
+        } else {
+            let min_bp: u8 = if frames.len() > 0u64 {
+                frames[frames.len() - 1u64].min_bp
+            } else {
+                0u8
+            }
+            let peek: Tok = lex_peek(raw, pos)?
+            let (l_bp, r_bp) = infix_bp(peek.kind)
+            if l_bp > 0u8 && l_bp >= min_bp {
+                let _: Tok = lex_next(raw, mut pos)?
+                if peek.kind == TokKind.AndAnd {
+                    let j_false: u16 = emit_jump_placeholder(mut c, OP_JUMP_IF_FALSE)?
+                    push_frame(mut frames, Frame {
+                        kind: FrameKind.AndRhs,
+                        op_tag: OP_NONE,
+                        aux: 0u8,
+                        argc: 0u16,
+                        patch_at: j_false,
+                        min_bp: r_bp,
+                    })?
+                    want_value = true
+                } else if peek.kind == TokKind.OrOr {
+                    let j_rhs: u16 = emit_jump_placeholder(mut c, OP_JUMP_IF_FALSE)?
+                    emit_push_const(mut c, 1.0f64)?
+                    let j_end: u16 = emit_jump_placeholder(mut c, OP_JUMP)?
+                    patch_jump(mut c, j_rhs)?
+                    push_frame(mut frames, Frame {
+                        kind: FrameKind.OrRhs,
+                        op_tag: OP_NONE,
+                        aux: 0u8,
+                        argc: 0u16,
+                        patch_at: j_end,
+                        min_bp: r_bp,
+                    })?
+                    want_value = true
+                } else if peek.kind == TokKind.Question {
+                    push_syntax_depth(mut c)?
+                    let j_else: u16 = emit_jump_placeholder(mut c, OP_JUMP_IF_FALSE)?
+                    push_frame(mut frames, Frame {
+                        kind: FrameKind.TernThen,
+                        op_tag: OP_NONE,
+                        aux: 0u8,
+                        argc: 0u16,
+                        patch_at: j_else,
+                        min_bp: 0u8,
+                    })?
+                    want_value = true
+                } else {
+                    let tag: u8 = binop_tag(peek.kind)
+                    push_frame(mut frames, Frame {
+                        kind: FrameKind.BinOp,
+                        op_tag: tag,
+                        aux: 0u8,
+                        argc: 0u16,
+                        patch_at: 0u16,
+                        min_bp: r_bp,
+                    })?
+                    want_value = true
+                }
+            } else {
+                if frames.len() == 0u64 {
+                    if peek.kind != TokKind.Eof {
+                        fail ExprError.UnexpectedToken
+                    }
+                    break
+                }
+                let fr: Frame = pop_frame(mut frames)?
+                match fr.kind {
+                    .BinOp => {
+                        emit_byte(mut c, fr.op_tag)?
+                    },
+                    .Unary => {
+                        c.syntax_depth -= 1u32
+                        if fr.op_tag != OP_NONE {
+                            emit_byte(mut c, fr.op_tag)?
+                        }
+                    },
+                    .AndRhs => {
+                        emit_byte(mut c, OP_NOT)?
+                        emit_byte(mut c, OP_NOT)?
+                        let j_end: u16 = emit_jump_placeholder(mut c, OP_JUMP)?
+                        patch_jump(mut c, fr.patch_at)?
+                        emit_push_const(mut c, 0.0f64)?
+                        patch_jump(mut c, j_end)?
+                    },
+                    .OrRhs => {
+                        emit_byte(mut c, OP_NOT)?
+                        emit_byte(mut c, OP_NOT)?
+                        patch_jump(mut c, fr.patch_at)?
+                    },
+                    .Paren => {
+                        c.syntax_depth -= 1u32
+                        if peek.kind == TokKind.RParen {
+                            let _: Tok = lex_next(raw, mut pos)?
+                        } else if peek.kind == TokKind.Eof {
+                            fail ExprError.UnclosedParen
+                        } else {
+                            fail ExprError.UnexpectedToken
+                        }
+                    },
+                    .CallArg => {
+                        let next_argc: u16 = fr.argc + 1u16
+                        if peek.kind == TokKind.Comma {
+                            let _: Tok = lex_next(raw, mut pos)?
+                            if next_argc >= 64u16 {
+                                fail ExprError.BadArity
+                            }
+                            push_frame(mut frames, Frame {
+                                kind: FrameKind.CallArg,
+                                op_tag: fr.op_tag,
+                                aux: fr.aux,
+                                argc: next_argc,
+                                patch_at: 0u16,
+                                min_bp: 0u8,
+                            })?
+                            want_value = true
+                        } else if peek.kind == TokKind.RParen {
+                            let _: Tok = lex_next(raw, mut pos)?
+                            c.syntax_depth -= 1u32
+                            if next_argc != fr.aux.to_u16() {
+                                fail ExprError.BadArity
+                            }
+                            emit_fn_call(mut c, FnInfo { id: fr.op_tag, arity: fr.aux })?
+                        } else if peek.kind == TokKind.Eof {
+                            fail ExprError.UnclosedParen
+                        } else {
+                            fail ExprError.UnexpectedToken
+                        }
+                    },
+                    .TernThen => {
+                        if peek.kind == TokKind.Colon {
+                            let _: Tok = lex_next(raw, mut pos)?
+                            let j_end: u16 = emit_jump_placeholder(mut c, OP_JUMP)?
+                            patch_jump(mut c, fr.patch_at)?
+                            push_frame(mut frames, Frame {
+                                kind: FrameKind.TernElse,
+                                op_tag: OP_NONE,
+                                aux: 0u8,
+                                argc: 0u16,
+                                patch_at: j_end,
+                                min_bp: TERNARY_R_BP,
+                            })?
+                            want_value = true
+                        } else if peek.kind == TokKind.Eof {
+                            fail ExprError.Syntax
+                        } else {
+                            fail ExprError.UnexpectedToken
+                        }
+                    },
+                    .TernElse => {
+                        c.syntax_depth -= 1u32
+                        patch_jump(mut c, fr.patch_at)?
+                    },
+                }
+            }
+        }
+    }
+
+    let max_stack: u16 = compute_max_stack(c.ops.view_of())?
+    let prog: Program = Program {
+        ops: std.bytes.Bytes.into_vec(move c.ops),
+        consts: move c.consts,
+        var_hashes: move c.var_hashes,
+        max_stack: max_stack,
+        is_const: false,
+        const_val: 0.0f64,
+    }
+
+    // Constant-fold variable-free expressions under strict mode so `DivByZero` stays observable.
+    if prog.var_hashes.len() == 0u64 {
+        let empty: [VarBinding] = []
+        let folded: Result<f64, ExprError> = try eval_strict(prog, empty, 2048u32)
+        if folded is .Ok(v) {
+            return Program.constant(v)
+        }
+    }
+
+    prog
+}

@@ -1,4 +1,3 @@
-import { useEffect, useRef, useState } from "react";
 import { CodeBlock, StatusTag } from "../components/Primitives";
 import { DOC_BY_SLUG, DOC_PAGES, type DocBlock } from "../data/docsData";
 import { Link } from "../lib/router";
@@ -72,33 +71,15 @@ export function DocsPage({ slug }: { slug?: string }) {
   const prev = curIdx > 0 ? DOC_PAGES[curIdx - 1] : null;
   const next = curIdx < DOC_PAGES.length - 1 ? DOC_PAGES[curIdx + 1] : null;
 
-  const navRef = useRef<HTMLElement | null>(null);
-  const linkRefs = useRef<Record<string, HTMLAnchorElement | null>>({});
-  const [indicatorY, setIndicatorY] = useState<number | null>(null);
-
-  useEffect(() => {
-    const el = linkRefs.current[doc.slug];
-    const nav = navRef.current;
-    if (el && nav) {
-      setIndicatorY(el.offsetTop);
-    }
-  }, [doc.slug]);
 
   const groups = Array.from(new Set(DOC_PAGES.map((d) => d.group)));
 
   return (
     <div className="wrap docs-frame">
       <aside className="docs-rail" aria-label="Documentation">
-        <nav className="docs-nav" ref={navRef}>
-          {indicatorY !== null && (
-            <div
-              className="docs-rail-indicator"
-              style={{ transform: `translateY(${indicatorY}px)` }}
-              aria-hidden="true"
-            />
-          )}
+        <nav className="docs-nav">
           {groups.map((group) => (
-            <div key={group} style={{ display: "contents" }}>
+            <div key={group} className="docs-group">
               <div className="docs-group-lbl">{group}</div>
               {DOC_PAGES.filter((d) => d.group === group).map((page) => (
                 <Link
@@ -106,9 +87,6 @@ export function DocsPage({ slug }: { slug?: string }) {
                   href={`/docs/${page.slug}`}
                   className="docs-link"
                   data-active={page.slug === doc.slug}
-                  ref={(el) => {
-                    linkRefs.current[page.slug] = el;
-                  }}
                 >
                   {page.short}
                 </Link>

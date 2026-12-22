@@ -1,0 +1,636 @@
+namespace http
+
+/// Errors returned while parsing HTTP/1.1 frames, percent-encoded strings,
+/// Base64 payloads, or JSON-RPC 2.0 envelopes.
+@derive(Copy, Eq)
+pub enum HttpError {
+    /// Input ended before the terminating `\r\n\r\n` header boundary was reached.
+    Incomplete
+    /// Request start-line is malformed or specifies an unsupported HTTP version.
+    BadRequestLine
+    /// Response status-line is malformed or carries an invalid status code or version.
+    BadStatusLine
+    /// Header line is malformed, contains illegal bytes, or exceeds `max_hdrs` or `u32` offsets.
+    BadHeader
+    /// Header uses obsolete line-folding (`obs-fold`) or whitespace before `:`.
+    SmugglingWhitespace
+    /// Multiple `Content-Length` headers were supplied with conflicting numeric values.
+    DuplicateContentLength
+    /// Declared `Content-Length` exceeds `max_body` or overflows `u64`.
+    BodyTooLarge
+    /// Percent-encoded sequence is truncated, has non-hex digits, or yields invalid UTF-8.
+    BadPercent
+    /// Base64 input has invalid length, characters, padding, or non-zero trailing pad bits.
+    BadBase64
+    /// JSON-RPC 2.0 envelope or field is malformed.
+    BadJsonRpc
+}
+
+/// Zero-copy half-open byte range `[off, off + len)` inside a source buffer.
+@derive(Copy, Eq)
+pub struct Span {
+    /// Inclusive starting byte offset within the backing buffer.
+    pub off: u32
+    /// Length of the span in bytes.
+    pub len: u32
+}
+
+/// Zero-copy name and trimmed value spans for a single parsed HTTP header field.
+@derive(Copy, Eq)
+pub struct HeaderSpan {
+    /// Header field name span with original case preserved.
+    pub name: Span
+    /// Header field value span with leading and trailing ASCII OWS trimmed.
+    pub val: Span
+}
+
+/// Parsed HTTP/1.1 request head referencing byte spans in the caller's buffer.
+pub struct ParsedReq {
+    /// HTTP request method span (for example `GET` or `POST`).
+    pub method: Span
+    /// Request target path span prior to `?`.
+    pub path: Span
+    /// Request target query span following `?` (empty when absent).
+    pub query: Span
+    /// Parsed header fields in wire order.
+    pub hdrs: Vec<HeaderSpan>
+    /// Byte offset where the message body starts (immediately after `\r\n\r\n`).
+    pub body_off: u32
+    /// Validated `Content-Length` value (`0` when no `Content-Length` header is present).
+    pub content_len: u64
+    /// Byte offset where the terminating `\r\n\r\n` sequence begins.
+    pub hdr_end: u32
+}
+
+/// Parsed HTTP/1.1 response head referencing byte spans in the caller's buffer.
+pub struct ParsedResp {
+    /// Three-digit HTTP status code (for example `200` or `404`).
+    pub status: u16
+    /// Reason phrase span (empty when omitted).
+    pub reason: Span
+    /// Parsed header fields in wire order.
+    pub hdrs: Vec<HeaderSpan>
+    /// Byte offset where the message body starts (immediately after `\r\n\r\n`).
+    pub body_off: u32
+    /// Validated `Content-Length` value (`0` when `has_content_len` is `false`).
+    pub content_len: u64
+    /// `true` when at least one `Content-Length` header was present.
+    pub has_content_len: bool
+}
+
+priv struct ParsedHeaders {
+    pub hdrs: Vec<HeaderSpan>
+    pub content_len: u64
+    pub has_content_len: bool
+}
+
+priv const MAX_U32_U64: u64 = 4294967295u64
+priv const MAX_U64_DIV_10: u64 = 1844674407370955161u64
+priv const MAX_U64_MOD_10: u64 = 5u64
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn is_tchar(b: u8) -> bool {
+    if (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') {
+        return true
+    }
+    b == '!' || b == '#' || b == '$' || b == '%' || b == '&'
+        || b == '\'' || b == '*' || b == '+' || b == '-' || b == '.'
+        || b == '^' || b == '_' || b == '`' || b == '|' || b == '~'
+}
+
+priv fn is_ows(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+priv fn is_field_value_byte(b: u8) -> bool {
+    b == '\t' || (b >= 32u8 && b != 127u8)
+}
+
+priv fn eq_bytes_exact(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn is_supported_http_version(v: [u8]) -> bool {
+    let v11: [u8] = "HTTP/1.1"
+    let v10: [u8] = "HTTP/1.0"
+    eq_bytes_exact(v, v11) || eq_bytes_exact(v, v10)
+}
+
+priv fn find_header_end(raw: [u8]) -> Option<u64> {
+    let n: u64 = raw.len()
+    let i: u64 = 0u64
+    while i + 3u64 < n {
+        if raw[i] == 13u8
+            && raw[i + 1u64] == 10u8
+            && raw[i + 2u64] == 13u8
+            && raw[i + 3u64] == 10u8
+        {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn scan_crlf_line(raw: [u8], start: u64, limit: u64, bad_err: HttpError) -> u64 fails { HttpError } {
+    let i: u64 = start
+    while i < limit {
+        let b: u8 = raw[i]
+        if b == 13u8 {
+            if i + 1u64 < limit && raw[i + 1u64] == 10u8 {
+                return i
+            }
+            fail bad_err
+        }
+        if b == 10u8 {
+            fail bad_err
+        }
+        i += 1u64
+    }
+    limit
+}
+
+priv fn parse_content_length(val: [u8]) -> u64 fails { HttpError } {
+    let n: u64 = val.len()
+    if n == 0u64 {
+        fail HttpError.BadHeader
+    }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = val[i]
+        if b < '0' || b > '9' {
+            fail HttpError.BadHeader
+        }
+        let d: u64 = (b - '0').to_u64()
+        if acc > MAX_U64_DIV_10 || (acc == MAX_U64_DIV_10 && d > MAX_U64_MOD_10) {
+            fail HttpError.BodyTooLarge
+        }
+        acc = acc * 10u64 + d
+        i += 1u64
+    }
+    acc
+}
+
+priv fn parse_headers_block(
+    raw: [u8],
+    start: u64,
+    hdr_end: u64,
+    max_hdrs: u32,
+) -> ParsedHeaders fails { HttpError } {
+    let hdrs: Vec<HeaderSpan> = Vec.new<HeaderSpan>()
+    let content_len: u64 = 0u64
+    let has_content_len: bool = false
+    let cl_name: [u8] = "content-length"
+    let max_h: u64 = max_hdrs.to_u64()
+    let pos: u64 = start
+
+    while pos < hdr_end {
+        let line_end: u64 = scan_crlf_line(raw, pos, hdr_end, HttpError.BadHeader)?
+        if line_end == pos {
+            fail HttpError.BadHeader
+        }
+        let first: u8 = raw[pos]
+        if first == ' ' || first == '\t' || first == 11u8 || first == 12u8 {
+            fail HttpError.SmugglingWhitespace
+        }
+
+        let colon: u64 = pos
+        while colon < line_end && raw[colon] != ':' {
+            colon += 1u64
+        }
+        if colon == pos || colon >= line_end {
+            fail HttpError.BadHeader
+        }
+
+        let ni: u64 = pos
+        while ni < colon {
+            let nb: u8 = raw[ni]
+            if nb == ' ' || nb == '\t' || nb == 11u8 || nb == 12u8 {
+                fail HttpError.SmugglingWhitespace
+            }
+            if !is_tchar(nb) {
+                fail HttpError.BadHeader
+            }
+            ni += 1u64
+        }
+
+        if hdrs.len() >= max_h {
+            fail HttpError.BadHeader
+        }
+
+        let vs: u64 = colon + 1u64
+        let ve: u64 = line_end
+        while vs < ve && is_ows(raw[vs]) {
+            vs += 1u64
+        }
+        while ve > vs && is_ows(raw[ve - 1u64]) {
+            ve -= 1u64
+        }
+
+        let vi: u64 = vs
+        while vi < ve {
+            if !is_field_value_byte(raw[vi]) {
+                fail HttpError.BadHeader
+            }
+            vi += 1u64
+        }
+
+        let name_slice: [u8] = raw[pos..colon]
+        let val_slice: [u8] = raw[vs..ve]
+        if eq_ascii_ci(name_slice, cl_name) {
+            let parsed_cl: u64 = parse_content_length(val_slice)?
+            if has_content_len {
+                if parsed_cl != content_len {
+                    fail HttpError.DuplicateContentLength
+                }
+            } else {
+                has_content_len = true
+                content_len = parsed_cl
+            }
+        }
+
+        hdrs.push(HeaderSpan {
+            name: Span { off: pos.to_u32(), len: (colon - pos).to_u32() }
+            val: Span { off: vs.to_u32(), len: (ve - vs).to_u32() }
+        })
+
+        if line_end < hdr_end {
+            pos = line_end + 2u64
+        } else {
+            pos = hdr_end
+        }
+    }
+
+    ParsedHeaders {
+        hdrs: move hdrs
+        content_len: content_len
+        has_content_len: has_content_len
+    }
+}
+
+/// Parses an HTTP/1.1 (or HTTP/1.0) request head from `raw` without copying header bytes.
+///
+/// Rejects missing `\r\n\r\n` (`Incomplete`), malformed request lines (`BadRequestLine`),
+/// obsolete line-folding or whitespace before `:` (`SmugglingWhitespace`), conflicting
+/// duplicate `Content-Length` headers (`DuplicateContentLength`), headers exceeding
+/// `max_hdrs` or containing illegal bytes (`BadHeader`), and `Content-Length > max_body`
+/// (`BodyTooLarge`).
+pub fn parse_request(raw: [u8], max_hdrs: u32, max_body: u64) -> ParsedReq fails { HttpError } {
+    let .Some(hdr_end) = find_header_end(raw) else {
+        fail HttpError.Incomplete
+    }
+    let body_off: u64 = hdr_end + 4u64
+    if body_off > MAX_U32_U64 {
+        fail HttpError.BadHeader
+    }
+    if hdr_end == 0u64 {
+        fail HttpError.BadRequestLine
+    }
+
+    let rl_end: u64 = scan_crlf_line(raw, 0u64, hdr_end, HttpError.BadRequestLine)?
+    let sp1: u64 = 0u64
+    while sp1 < rl_end && raw[sp1] != ' ' {
+        if !is_tchar(raw[sp1]) {
+            fail HttpError.BadRequestLine
+        }
+        sp1 += 1u64
+    }
+    if sp1 == 0u64 || sp1 >= rl_end {
+        fail HttpError.BadRequestLine
+    }
+
+    let tgt_start: u64 = sp1 + 1u64
+    let sp2: u64 = tgt_start
+    while sp2 < rl_end && raw[sp2] != ' ' {
+        let tb: u8 = raw[sp2]
+        if tb <= 32u8 || tb >= 127u8 {
+            fail HttpError.BadRequestLine
+        }
+        sp2 += 1u64
+    }
+    if sp2 == tgt_start || sp2 >= rl_end {
+        fail HttpError.BadRequestLine
+    }
+
+    let ver_start: u64 = sp2 + 1u64
+    if !is_supported_http_version(raw[ver_start..rl_end]) {
+        fail HttpError.BadRequestLine
+    }
+
+    let qpos: u64 = tgt_start
+    while qpos < sp2 && raw[qpos] != '?' {
+        qpos += 1u64
+    }
+    let path_len: u64 = qpos - tgt_start
+    if path_len == 0u64 {
+        fail HttpError.BadRequestLine
+    }
+    let query_span: Span = if qpos < sp2 {
+        Span { off: (qpos + 1u64).to_u32(), len: (sp2 - qpos - 1u64).to_u32() }
+    } else {
+        Span { off: sp2.to_u32(), len: 0u32 }
+    }
+
+    let hdr_start: u64 = if rl_end < hdr_end { rl_end + 2u64 } else { hdr_end }
+    let ph: ParsedHeaders = parse_headers_block(raw, hdr_start, hdr_end, max_hdrs)?
+    if ph.has_content_len && ph.content_len > max_body {
+        fail HttpError.BodyTooLarge
+    }
+
+    ParsedReq {
+        method: Span { off: 0u32, len: sp1.to_u32() }
+        path: Span { off: tgt_start.to_u32(), len: path_len.to_u32() }
+        query: query_span
+        hdrs: move ph.hdrs
+        body_off: body_off.to_u32()
+        content_len: ph.content_len
+        hdr_end: hdr_end.to_u32()
+    }
+}
+
+/// Parses an HTTP/1.1 (or HTTP/1.0) response head from `raw` without copying header bytes.
+///
+/// Rejects missing `\r\n\r\n` (`Incomplete`), malformed status lines (`BadStatusLine`),
+/// obs-fold or whitespace before `:` (`SmugglingWhitespace`), conflicting duplicate
+/// `Content-Length` headers (`DuplicateContentLength`), and illegal or excessive headers
+/// (`BadHeader`).
+pub fn parse_response(raw: [u8], max_hdrs: u32) -> ParsedResp fails { HttpError } {
+    let .Some(hdr_end) = find_header_end(raw) else {
+        fail HttpError.Incomplete
+    }
+    let body_off: u64 = hdr_end + 4u64
+    if body_off > MAX_U32_U64 {
+        fail HttpError.BadHeader
+    }
+    if hdr_end == 0u64 {
+        fail HttpError.BadStatusLine
+    }
+
+    let sl_end: u64 = scan_crlf_line(raw, 0u64, hdr_end, HttpError.BadStatusLine)?
+    if sl_end < 12u64 {
+        fail HttpError.BadStatusLine
+    }
+    if !is_supported_http_version(raw[0u64..8u64]) || raw[8u64] != ' ' {
+        fail HttpError.BadStatusLine
+    }
+
+    let d0: u8 = raw[9u64]
+    let d1: u8 = raw[10u64]
+    let d2: u8 = raw[11u64]
+    if d0 < '0' || d0 > '9' || d1 < '0' || d1 > '9' || d2 < '0' || d2 > '9' {
+        fail HttpError.BadStatusLine
+    }
+    let status: u16 = (d0 - '0').to_u16() * 100u16
+        + (d1 - '0').to_u16() * 10u16
+        + (d2 - '0').to_u16()
+    if status < 100u16 {
+        fail HttpError.BadStatusLine
+    }
+
+    let reason: Span = if sl_end == 12u64 {
+        Span { off: 12u32, len: 0u32 }
+    } else if raw[12u64] == ' ' {
+        let ri: u64 = 13u64
+        while ri < sl_end {
+            if !is_field_value_byte(raw[ri]) {
+                fail HttpError.BadStatusLine
+            }
+            ri += 1u64
+        }
+        Span { off: 13u32, len: (sl_end - 13u64).to_u32() }
+    } else {
+        fail HttpError.BadStatusLine
+    }
+
+    let hdr_start: u64 = if sl_end < hdr_end { sl_end + 2u64 } else { hdr_end }
+    let ph: ParsedHeaders = parse_headers_block(raw, hdr_start, hdr_end, max_hdrs)?
+
+    ParsedResp {
+        status: status
+        reason: reason
+        hdrs: move ph.hdrs
+        body_off: body_off.to_u32()
+        content_len: ph.content_len
+        has_content_len: ph.has_content_len
+    }
+}
+
+/// Returns `true` when byte slices `a` and `b` match under ASCII case-insensitive equality.
+pub fn eq_ascii_ci(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if ascii_lower(a[i]) != ascii_lower(b[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn span_in_bounds(raw_len: u64, s: Span) -> bool {
+    let off: u64 = s.off.to_u64()
+    let len: u64 = s.len.to_u64()
+    off <= raw_len && len <= raw_len - off
+}
+
+/// Returns the first header value slice in `raw` matching `name_ci` (ASCII case-insensitive),
+/// without allocating heap memory.
+pub fn find_header(raw: [u8], hdrs: [HeaderSpan], name_ci: str) -> Option<[u8]> from { raw } {
+    let target: [u8] = name_ci
+    let raw_len: u64 = raw.len()
+    let i: u64 = 0u64
+    while i < hdrs.len() {
+        let h: HeaderSpan = hdrs[i]
+        if span_in_bounds(raw_len, h.name) && span_in_bounds(raw_len, h.val) {
+            let no: u64 = h.name.off.to_u64()
+            let nl: u64 = h.name.len.to_u64()
+            if eq_ascii_ci(raw[no..(no + nl)], target) {
+                let vo: u64 = h.val.off.to_u64()
+                let vl: u64 = h.val.len.to_u64()
+                return .Some(raw[vo..(vo + vl)])
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Counts how many entries in `hdrs` have a name matching `name_ci` (ASCII case-insensitive).
+pub fn count_header(raw: [u8], hdrs: [HeaderSpan], name_ci: str) -> u32 {
+    let target: [u8] = name_ci
+    let raw_len: u64 = raw.len()
+    let count: u32 = 0u32
+    let i: u64 = 0u64
+    while i < hdrs.len() {
+        let h: HeaderSpan = hdrs[i]
+        if span_in_bounds(raw_len, h.name) {
+            let no: u64 = h.name.off.to_u64()
+            let nl: u64 = h.name.len.to_u64()
+            if eq_ascii_ci(raw[no..(no + nl)], target) {
+                count += 1u32
+            }
+        }
+        i += 1u64
+    }
+    count
+}
+
+/// Returns the canonical HTTP reason phrase for `code`, or `"Error"` for unrecognized codes.
+pub fn status_reason(code: u16) -> str {
+    match code {
+        100u16 => "Continue",
+        101u16 => "Switching Protocols",
+        200u16 => "OK",
+        201u16 => "Created",
+        202u16 => "Accepted",
+        204u16 => "No Content",
+        206u16 => "Partial Content",
+        301u16 => "Moved Permanently",
+        302u16 => "Found",
+        304u16 => "Not Modified",
+        307u16 => "Temporary Redirect",
+        308u16 => "Permanent Redirect",
+        400u16 => "Bad Request",
+        401u16 => "Unauthorized",
+        403u16 => "Forbidden",
+        404u16 => "Not Found",
+        405u16 => "Method Not Allowed",
+        408u16 => "Request Timeout",
+        409u16 => "Conflict",
+        410u16 => "Gone",
+        411u16 => "Length Required",
+        413u16 => "Content Too Large",
+        414u16 => "URI Too Long",
+        415u16 => "Unsupported Media Type",
+        422u16 => "Unprocessable Content",
+        426u16 => "Upgrade Required",
+        429u16 => "Too Many Requests",
+        431u16 => "Request Header Fields Too Large",
+        500u16 => "Internal Server Error",
+        501u16 => "Not Implemented",
+        502u16 => "Bad Gateway",
+        503u16 => "Service Unavailable",
+        504u16 => "Gateway Timeout",
+        _ => "Error",
+    }
+}
+
+priv fn push_header_safe(mut out: std.bytes.Bytes, s: str) {
+    let raw: [u8] = s
+    let n: u64 = raw.len()
+    let i: u64 = 0u64
+    let start: u64 = 0u64
+    while i < n {
+        let b: u8 = raw[i]
+        if b == 13u8 || b == 10u8 || b == 0u8 {
+            if i > start {
+                out.push_bytes(raw[start..i])
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < n {
+        out.push_bytes(raw[start..n])
+    }
+}
+
+priv fn push_token_safe(mut out: std.bytes.Bytes, s: str) {
+    let raw: [u8] = s
+    let n: u64 = raw.len()
+    let i: u64 = 0u64
+    let start: u64 = 0u64
+    while i < n {
+        let b: u8 = raw[i]
+        if b <= 32u8 || b == 127u8 {
+            if i > start {
+                out.push_bytes(raw[start..i])
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < n {
+        out.push_bytes(raw[start..n])
+    }
+}
+
+/// Serializes an HTTP/1.1 response with `Content-Type` (when non-empty), `Content-Length`,
+/// `Connection: close`, and `body`. Strips any CR, LF, or NUL bytes from `content_type`.
+pub fn format_response(status: u16, content_type: str, body: [u8]) -> Vec<u8> {
+    let reason: str = status_reason(status)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(
+        96u64 + reason.len() + content_type.len() + body.len()
+    )
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(status.to_u64())
+    out.push_byte(' ')
+    out.push_str(reason)
+    out.push_str("\r\n")
+    if content_type.len() > 0u64 {
+        out.push_str("Content-Type: ")
+        push_header_safe(mut out, content_type)
+        out.push_str("\r\n")
+    }
+    out.push_str("Content-Length: ")
+    out.push_u64(body.len())
+    out.push_str("\r\nConnection: close\r\n\r\n")
+    if body.len() > 0u64 {
+        out.push_bytes(body)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Serializes an HTTP/1.1 request with `Host`, optional `Authorization: Bearer <bearer>`
+/// (omitted when `bearer` is empty), `Connection: close`, `Content-Length` (when `body` is
+/// non-empty or `method` is `POST`, `PUT`, or `PATCH`), and `body`. Strips CR, LF, and NUL
+/// bytes from header fields (and control, space, and DEL bytes from `method` and `target`).
+pub fn format_request(method: str, target: str, host: str, bearer: str, body: [u8]) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(
+        128u64 + method.len() + target.len() + host.len() + bearer.len() + body.len()
+    )
+    push_token_safe(mut out, method)
+    out.push_byte(' ')
+    push_token_safe(mut out, target)
+    out.push_str(" HTTP/1.1\r\nHost: ")
+    push_header_safe(mut out, host)
+    out.push_str("\r\n")
+    if bearer.len() > 0u64 {
+        out.push_str("Authorization: Bearer ")
+        push_header_safe(mut out, bearer)
+        out.push_str("\r\n")
+    }
+    out.push_str("Connection: close\r\n")
+    let needs_cl: bool = body.len() > 0u64
+        || eq_ascii_ci(method, "POST")
+        || eq_ascii_ci(method, "PUT")
+        || eq_ascii_ci(method, "PATCH")
+    if needs_cl {
+        out.push_str("Content-Length: ")
+        out.push_u64(body.len())
+        out.push_str("\r\n")
+    }
+    out.push_str("\r\n")
+    if body.len() > 0u64 {
+        out.push_bytes(body)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

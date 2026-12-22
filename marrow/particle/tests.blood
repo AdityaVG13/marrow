@@ -1,0 +1,855 @@
+namespace particle
+
+priv fn approx_f32(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+priv fn approx_f64(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_hot_paths(
+    mut pool: ParticlePool,
+    mut emitters: EmitterPool,
+    def: EmitterDef,
+    mut out_bytes: [u8],
+    seed: u64,
+) -> (bool, u32, u32, u32) {
+    let rng: u64 = seed
+    let ok: bool = ParticlePool.spawn(
+        mut pool,
+        10.0f64,
+        20.0f64,
+        30.0f64,
+        1.0f32,
+        2.0f32,
+        -1.0f32,
+        2.0f32,
+        0.5f32,
+        0.1f32,
+        9.81f32,
+        0.5f32,
+        0.25f32,
+        1.5f32,
+        0xFF80_00FFu32,
+        0x00FF_8000u32,
+        7u16,
+        BlendKind.Additive,
+        200u8,
+    )
+    let bursted: u32 = emit_burst(mut pool, def, 100.0f64, 64.0f64, -50.0f64, 16u32, mut rng)
+    tick_emitters(mut emitters, mut pool, 0.05f32, mut rng)
+    ParticlePool.step(mut pool, 0.05f32)
+    let packed: u32 = pack_instances(
+        pool,
+        100.0f64,
+        64.0f64,
+        -50.0f64,
+        BLEND_ADDITIVE,
+        mut out_bytes,
+    )
+    (ok, bursted, packed, pool.alive_count)
+}
+
+test "enum_roundtrips_and_constants" {
+    assert MAX_PARTICLES == 131072u32
+    assert PARTICLE_INSTANCE_BYTES == 32u64
+
+    assert BlendKind.Cutout.to_u8() == BLEND_CUTOUT
+    assert BlendKind.Alpha.to_u8() == BLEND_ALPHA
+    assert BlendKind.Additive.to_u8() == BLEND_ADDITIVE
+    assert BlendKind.from_u8(BLEND_CUTOUT) == .Some(BlendKind.Cutout)
+    assert BlendKind.from_u8(BLEND_ALPHA) == .Some(BlendKind.Alpha)
+    assert BlendKind.from_u8(BLEND_ADDITIVE) == .Some(BlendKind.Additive)
+    assert BlendKind.from_u8(3u8) == .None
+    assert BlendKind.from_u8(255u8) == .None
+
+    assert EmitterShape.Point.to_u8() == SHAPE_POINT
+    assert EmitterShape.Box.to_u8() == SHAPE_BOX
+    assert EmitterShape.Sphere.to_u8() == SHAPE_SPHERE
+    assert EmitterShape.Cone.to_u8() == SHAPE_CONE
+    assert EmitterShape.Ring.to_u8() == SHAPE_RING
+    assert EmitterShape.from_u8(SHAPE_POINT) == .Some(EmitterShape.Point)
+    assert EmitterShape.from_u8(SHAPE_BOX) == .Some(EmitterShape.Box)
+    assert EmitterShape.from_u8(SHAPE_SPHERE) == .Some(EmitterShape.Sphere)
+    assert EmitterShape.from_u8(SHAPE_CONE) == .Some(EmitterShape.Cone)
+    assert EmitterShape.from_u8(SHAPE_RING) == .Some(EmitterShape.Ring)
+    assert EmitterShape.from_u8(5u8) == .None
+}
+
+test "spawn_up_to_cap_reject_overflow_and_clear" {
+    // Zero-cap pool safely rejects spawns and accepts step/clear.
+    let zero: ParticlePool = ParticlePool.new(0u32)
+    assert zero.cap == 0u32
+    assert zero.alive_count == 0u32
+    assert !ParticlePool.spawn(
+        mut zero, 0.0f64, 0.0f64, 0.0f64, 0.0f32, 0.0f32, 0.0f32,
+        1.0f32, 1.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0u32, 0u32, 0u16, BlendKind.Cutout, 0u8,
+    )
+    ParticlePool.step(mut zero, 0.05f32)
+    ParticlePool.clear(mut zero)
+
+    // Cap clamping to MAX_PARTICLES.
+    let capped: ParticlePool = ParticlePool.new(MAX_PARTICLES + 500u32)
+    assert capped.cap == MAX_PARTICLES
+
+    // Fill to cap = 8, verify every slot, then reject overflow without mutating any slot.
+    let pool: ParticlePool = ParticlePool.new(8u32)
+    // Reject invalid max_age and non-finite origin.
+    assert !ParticlePool.spawn(
+        mut pool, 0.0f64, 0.0f64, 0.0f64, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0u32, 0u32, 1u16, BlendKind.Alpha, 0u8,
+    )
+    assert !ParticlePool.spawn(
+        mut pool, 0.0f64, 0.0f64, 0.0f64, 0.0f32, 0.0f32, 0.0f32,
+        -1.0f32, 1.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0u32, 0u32, 1u16, BlendKind.Alpha, 0u8,
+    )
+    assert !ParticlePool.spawn(
+        mut pool, 0.0f64, 0.0f64, 0.0f64, 0.0f32, 0.0f32, 0.0f32,
+        std.f32.NAN, 1.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0u32, 0u32, 1u16, BlendKind.Alpha, 0u8,
+    )
+    assert !ParticlePool.spawn(
+        mut pool, std.f64.NAN, 0.0f64, 0.0f64, 0.0f32, 0.0f32, 0.0f32,
+        1.0f32, 1.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0u32, 0u32, 1u16, BlendKind.Alpha, 0u8,
+    )
+    assert pool.alive_count == 0u32
+
+    let i: u32 = 0u32
+    while i < 8u32 {
+        let ok: bool = ParticlePool.spawn(
+            mut pool,
+            i.to_f64() * 10.0f64,
+            1.0f64,
+            -i.to_f64(),
+            0.0f32,
+            0.0f32,
+            0.0f32,
+            5.0f32,
+            1.0f32,
+            2.0f32,
+            0.0f32,
+            0.0f32,
+            0.0f32,
+            0.0f32,
+            0xAA00_0000u32 | i,
+            0xBB00_0000u32 | i,
+            (100u32 + i).to_u16(),
+            BlendKind.Alpha,
+            i.to_u8(),
+        )
+        assert ok
+        i = i + 1u32
+    }
+    assert pool.alive_count == 8u32
+
+    // Overflow attempts must return false and overwrite nothing.
+    let k: u32 = 0u32
+    while k < 4u32 {
+        assert !ParticlePool.spawn(
+            mut pool,
+            9999.0f64,
+            9999.0f64,
+            9999.0f64,
+            9.0f32,
+            9.0f32,
+            9.0f32,
+            1.0f32,
+            9.0f32,
+            9.0f32,
+            0.0f32,
+            0.0f32,
+            0.0f32,
+            0.0f32,
+            0xDEAD_BEEFu32,
+            0xDEAD_BEEFu32,
+            999u16,
+            BlendKind.Additive,
+            255u8,
+        )
+        k = k + 1u32
+    }
+    assert pool.alive_count == 8u32
+    let j: u64 = 0u64
+    while j < 8u64 {
+        assert pool.px[j] == j.to_f64() * 10.0f64
+        assert pool.sprite_id[j] == (100u64 + j).to_u16()
+        assert pool.col_start[j] == (0xAA00_0000u32 | j.to_u32())
+        j = j + 1u64
+    }
+
+    // Clear resets count and allows refilling.
+    ParticlePool.clear(mut pool)
+    assert pool.alive_count == 0u32
+    assert ParticlePool.spawn(
+        mut pool, 42.0f64, 0.0f64, 0.0f64, 0.0f32, 0.0f32, 0.0f32,
+        1.0f32, 1.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        1u32, 2u32, 77u16, BlendKind.Cutout, 12u8,
+    )
+    assert pool.alive_count == 1u32
+    assert pool.sprite_id[0] == 77u16
+}
+
+test "step_kinematics_gravity_drag_and_rotation" {
+    let pool: ParticlePool = ParticlePool.new(4u32)
+    assert ParticlePool.spawn(
+        mut pool,
+        1.0f64, 2.0f64, 3.0f64,
+        10.0f32, 0.0f32, -4.0f32,
+        10.0f32,
+        1.0f32, 1.0f32,
+        10.0f32, // gravity
+        0.0f32,  // no drag
+        0.5f32,  // rot
+        2.0f32,  // rot_vel
+        0xFFFF_FFFFu32, 0xFFFF_FFFFu32,
+        1u16, BlendKind.Alpha, 0u8,
+    )
+    // Particle with exponential drag = 1.0/s, no gravity.
+    assert ParticlePool.spawn(
+        mut pool,
+        0.0f64, 0.0f64, 0.0f64,
+        10.0f32, 0.0f32, 0.0f32,
+        10.0f32,
+        1.0f32, 1.0f32,
+        0.0f32,
+        1.0f32,
+        0.0f32,
+        0.0f32,
+        0xFFFF_FFFFu32, 0xFFFF_FFFFu32,
+        2u16, BlendKind.Alpha, 0u8,
+    )
+
+    // Non-positive and NaN dt are no-ops.
+    step(mut pool, 0.0f32)
+    step(mut pool, -0.5f32)
+    step(mut pool, std.f32.NAN)
+    assert approx_f64(pool.px[0], 1.0f64, 1e-12f64)
+    assert approx_f32(pool.age[0], 0.0f32, 1e-6f32)
+
+    // 0.1 s step: semi-implicit Euler.
+    step(mut pool, 0.1f32)
+    assert approx_f32(pool.vx[0], 10.0f32, 1e-5f32)
+    assert approx_f32(pool.vy[0], -1.0f32, 1e-5f32)
+    assert approx_f32(pool.vz[0], -4.0f32, 1e-5f32)
+    assert approx_f64(pool.px[0], 2.0f64, 1e-5f64)
+    assert approx_f64(pool.py[0], 1.9f64, 1e-5f64)
+    assert approx_f64(pool.pz[0], 2.6f64, 1e-5f64)
+    assert approx_f32(pool.rot[0], 0.7f32, 1e-5f32)
+    assert approx_f32(pool.age[0], 0.1f32, 1e-6f32)
+
+    // Drag particle velocity decays by exp(-0.1).
+    let expected_vx: f32 = 10.0f32 * std.f32.exp(-0.1f32)
+    assert approx_f32(pool.vx[1], expected_vx, 1e-4f32)
+}
+
+test "swap_remove_expiration_preserves_all_survivors_1000_ticks" {
+    let total: u32 = 500u32
+    let pool: ParticlePool = ParticlePool.new(total)
+    let dt: f32 = 0.05f32
+
+    // Spawn 500 particles with unique sprite_id `id in 0..500`.
+    // Each particle gets a staggered lifetime `(id + 1) * 2` ticks,
+    // except ids with `id % 7 == 0` which survive beyond 1000 ticks (lifetime 2000 ticks).
+    // Tag unique color `0x1000_0000 | id` and unique initial x `id.to_f64()`.
+    let exp_tick: Vec<u32> = Vec.filled<u32>(total.to_u64(), 0u32)
+    let seen: Vec<u8> = Vec.filled<u8>(total.to_u64(), 0u8)
+
+    let id: u32 = 0u32
+    while id < total {
+        let death: u32 = if (id % 7u32) == 0u32 {
+            2000u32
+        } else {
+            ((id * 37u32) % 990u32) + 1u32
+        }
+        exp_tick[id.to_u64()] = death
+        // Choose max_age halfway between tick `death - 1` and tick `death` to avoid FP boundary drift.
+        let max_age: f32 = (death.to_f32() - 0.5f32) * dt
+        assert ParticlePool.spawn(
+            mut pool,
+            id.to_f64(),
+            (id * 2u32).to_f64(),
+            -(id.to_f64()),
+            0.0f32,
+            0.0f32,
+            0.0f32,
+            max_age,
+            (id + 1u32).to_f32() * 0.25f32,
+            (id + 1u32).to_f32() * 0.5f32,
+            0.0f32,
+            (id % 5u32).to_f32(),
+            id.to_f32() * 0.01f32,
+            0.0f32,
+            0x1000_0000u32 | id,
+            0x2000_0000u32 | id,
+            id.to_u16(),
+            if (id % 3u32) == 0u32 { BlendKind.Cutout } else if (id % 3u32) == 1u32 { BlendKind.Alpha } else { BlendKind.Additive },
+            (id % 256u32).to_u8(),
+        )
+        id = id + 1u32
+    }
+
+    let tick: u32 = 1u32
+    while tick <= 1000u32 {
+        ParticlePool.step(mut pool, dt)
+        let alive_u64: u64 = pool.alive_count.to_u64()
+
+        // Verify exact survivor set every 25 ticks and on tick 1 and 1000.
+        if tick == 1u32 || tick == 1000u32 || (tick % 25u32) == 0u32 {
+            let r: u64 = 0u64
+            while r < total.to_u64() {
+                seen[r] = 0u8
+                r = r + 1u64
+            }
+            let s: u64 = 0u64
+            while s < alive_u64 {
+                let sid: u32 = pool.sprite_id[s].to_u32()
+                assert sid < total
+                assert seen[sid.to_u64()] == 0u8
+                seen[sid.to_u64()] = 1u8
+                // Verify all SoA columns moved together on swap-remove.
+                assert pool.px[s] == sid.to_f64()
+                assert pool.py[s] == (sid * 2u32).to_f64()
+                assert pool.pz[s] == -(sid.to_f64())
+                assert pool.size_start[s] == (sid + 1u32).to_f32() * 0.25f32
+                assert pool.size_end[s] == (sid + 1u32).to_f32() * 0.5f32
+                assert pool.drag[s] == (sid % 5u32).to_f32()
+                assert pool.rot[s] == sid.to_f32() * 0.01f32
+                assert pool.blend[s] == (sid % 3u32).to_u8()
+                assert pool.col_start[s] == (0x1000_0000u32 | sid)
+                assert pool.col_end[s] == (0x2000_0000u32 | sid)
+                assert pool.emissive[s] == (sid % 256u32).to_u8()
+                assert pool.age[s] < pool.max_age[s]
+                assert exp_tick[sid.to_u64()] > tick
+                s = s + 1u64
+            }
+            let expected_alive: u32 = 0u32
+            let c: u64 = 0u64
+            while c < total.to_u64() {
+                if exp_tick[c] > tick {
+                    assert seen[c] == 1u8
+                    expected_alive = expected_alive + 1u32
+                } else {
+                    assert seen[c] == 0u8
+                }
+                c = c + 1u64
+            }
+            assert pool.alive_count == expected_alive
+        }
+        tick = tick + 1u32
+    }
+
+    // After 1000 ticks, exactly the multiples of 7 in 0..500 (72 particles) remain.
+    assert pool.alive_count == 72u32
+}
+
+test "emit_burst_shape_bounds_all_five_shapes_and_determinism" {
+    let n: u32 = 1024u32
+    let ox: f64 = 10.0f64
+    let oy: f64 = -5.0f64
+    let oz: f64 = 20.0f64
+
+    // 1. Point
+    let p_pt: ParticlePool = ParticlePool.new(n)
+    let d_pt: EmitterDef = EmitterDef.default()
+    d_pt.shape = EmitterShape.Point
+    let rng1: u64 = 0x1234_5678_9ABC_DEF0u64
+    assert emit_burst(mut p_pt, d_pt, ox, oy, oz, n, mut rng1) == n
+    assert rng1 != 0x1234_5678_9ABC_DEF0u64
+    let i: u64 = 0u64
+    while i < n.to_u64() {
+        assert p_pt.px[i] == ox
+        assert p_pt.py[i] == oy
+        assert p_pt.pz[i] == oz
+        i = i + 1u64
+    }
+
+    // 2. Box
+    let p_box: ParticlePool = ParticlePool.new(n)
+    let d_box: EmitterDef = EmitterDef.default()
+    d_box.shape = EmitterShape.Box
+    d_box.half_x = 2.0f32
+    d_box.half_y = 0.5f32
+    d_box.half_z = 3.5f32
+    let rng_box: u64 = 42u64
+    assert emit_burst(mut p_box, d_box, ox, oy, oz, n, mut rng_box) == n
+    let saw_neg_x: bool = false
+    let saw_pos_x: bool = false
+    i = 0u64
+    while i < n.to_u64() {
+        let dx: f64 = p_box.px[i] - ox
+        let dy: f64 = p_box.py[i] - oy
+        let dz: f64 = p_box.pz[i] - oz
+        assert std.f64.abs(dx) <= 2.0f64 + 1e-6f64
+        assert std.f64.abs(dy) <= 0.5f64 + 1e-6f64
+        assert std.f64.abs(dz) <= 3.5f64 + 1e-6f64
+        if dx < 0.0f64 { saw_neg_x = true }
+        if dx > 0.0f64 { saw_pos_x = true }
+        i = i + 1u64
+    }
+    assert saw_neg_x && saw_pos_x
+
+    // 3. Sphere
+    let p_sph: ParticlePool = ParticlePool.new(n)
+    let d_sph: EmitterDef = EmitterDef.default()
+    d_sph.shape = EmitterShape.Sphere
+    d_sph.radius = 4.0f32
+    d_sph.speed_min = 3.0f32
+    d_sph.speed_max = 3.0f32
+    let rng_sph: u64 = 99u64
+    assert emit_burst(mut p_sph, d_sph, ox, oy, oz, n, mut rng_sph) == n
+    let saw_inner: bool = false
+    let saw_outer: bool = false
+    i = 0u64
+    while i < n.to_u64() {
+        let dx: f64 = p_sph.px[i] - ox
+        let dy: f64 = p_sph.py[i] - oy
+        let dz: f64 = p_sph.pz[i] - oz
+        let dist: f64 = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+        assert dist <= 4.0f64 + 1e-5f64
+        if dist < 2.0f64 { saw_inner = true }
+        if dist > 3.2f64 { saw_outer = true }
+        let spd: f32 = std.f32.sqrt(
+            p_sph.vx[i] * p_sph.vx[i] + p_sph.vy[i] * p_sph.vy[i] + p_sph.vz[i] * p_sph.vz[i]
+        )
+        assert approx_f32(spd, 3.0f32, 1e-4f32)
+        i = i + 1u64
+    }
+    assert saw_inner && saw_outer
+
+    // 4. Cone (apex cone: radius = 0, cone_angle = PI/6, cone_height = 5.0, speed = 2.0)
+    let p_cone: ParticlePool = ParticlePool.new(n)
+    let d_cone: EmitterDef = EmitterDef.default()
+    d_cone.shape = EmitterShape.Cone
+    d_cone.radius = 0.0f32
+    d_cone.cone_angle = math.PI / 6.0f32
+    d_cone.cone_height = 5.0f32
+    d_cone.speed_min = 2.0f32
+    d_cone.speed_max = 2.0f32
+    let cos_lim: f64 = std.f64.cos((math.PI / 6.0f32).to_f64())
+    let rng_cone: u64 = 777u64
+    assert emit_burst(mut p_cone, d_cone, ox, oy, oz, n, mut rng_cone) == n
+    i = 0u64
+    while i < n.to_u64() {
+        let dx: f64 = p_cone.px[i] - ox
+        let dy: f64 = p_cone.py[i] - oy
+        let dz: f64 = p_cone.pz[i] - oz
+        let dist: f64 = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+        assert dist <= 5.0f64 + 1e-5f64
+        assert dy >= -1e-6f64
+        if dist > 1e-4f64 {
+            assert (dy / dist) >= cos_lim - 1e-5f64
+        }
+        let spd: f32 = std.f32.sqrt(
+            p_cone.vx[i] * p_cone.vx[i] + p_cone.vy[i] * p_cone.vy[i] + p_cone.vz[i] * p_cone.vz[i]
+        )
+        assert approx_f32(spd, 2.0f32, 1e-4f32)
+        assert (p_cone.vy[i] / spd).to_f64() >= cos_lim - 1e-5f64
+        i = i + 1u64
+    }
+
+    // 5. Ring (XZ plane circle of radius 2.5)
+    let p_ring: ParticlePool = ParticlePool.new(n)
+    let d_ring: EmitterDef = EmitterDef.default()
+    d_ring.shape = EmitterShape.Ring
+    d_ring.radius = 2.5f32
+    d_ring.speed_min = 1.0f32
+    d_ring.speed_max = 1.0f32
+    let rng_ring: u64 = 2026u64
+    assert emit_burst(mut p_ring, d_ring, ox, oy, oz, n, mut rng_ring) == n
+    i = 0u64
+    while i < n.to_u64() {
+        let dx: f64 = p_ring.px[i] - ox
+        let dy: f64 = p_ring.py[i] - oy
+        let dz: f64 = p_ring.pz[i] - oz
+        assert dy == 0.0f64
+        let rho: f64 = std.f64.sqrt(dx * dx + dz * dz)
+        assert approx_f64(rho, 2.5f64, 1e-5f64)
+        assert p_ring.vy[i] == 0.0f32
+        i = i + 1u64
+    }
+
+    // Determinism: identical seed produces bit-identical ring burst.
+    let p_ring2: ParticlePool = ParticlePool.new(n)
+    let rng_ring2: u64 = 2026u64
+    assert emit_burst(mut p_ring2, d_ring, ox, oy, oz, n, mut rng_ring2) == n
+    assert rng_ring == rng_ring2
+    i = 0u64
+    while i < n.to_u64() {
+        assert p_ring.px[i] == p_ring2.px[i]
+        assert p_ring.pz[i] == p_ring2.pz[i]
+        assert p_ring.vx[i].to_bits() == p_ring2.vx[i].to_bits()
+        assert p_ring.vz[i].to_bits() == p_ring2.vz[i].to_bits()
+        i = i + 1u64
+    }
+
+    // Respects remaining pool capacity.
+    let tiny: ParticlePool = ParticlePool.new(5u32)
+    let rng_t: u64 = 1u64
+    assert emit_burst(mut tiny, d_sph, 0.0f64, 0.0f64, 0.0f64, 20u32, mut rng_t) == 5u32
+    assert tiny.alive_count == 5u32
+}
+
+test "tick_emitters_rate_burst_finite_and_infinite" {
+    let pool: ParticlePool = ParticlePool.new(1024u32)
+    let emitters: EmitterPool = EmitterPool.new(4u32)
+    let rng: u64 = 55u64
+
+    // Finite continuous emitter: 10/s for 1.0 s -> 10 particles total even if stepped for 1.5 s.
+    let d_fin: EmitterDef = EmitterDef.default()
+    d_fin.rate = 10.0f32
+    d_fin.duration = 1.0f32
+    d_fin.life_min = 100.0f32
+    d_fin.life_max = 100.0f32
+    assert EmitterPool.add(mut emitters, d_fin, 0.0f64, 0.0f64, 0.0f64)
+
+    // One-shot burst emitter (duration = 0, burst_count = 7).
+    let d_one: EmitterDef = EmitterDef.default()
+    d_one.burst_count = 7u32
+    d_one.burst_interval = 0.0f32
+    d_one.duration = 0.0f32
+    d_one.life_min = 100.0f32
+    d_one.life_max = 100.0f32
+    assert EmitterPool.add(mut emitters, d_one, 1.0f64, 0.0f64, 0.0f64)
+
+    // Periodic finite burst emitter: burst 3 at t=0, t=0.5, t=1.0 -> duration 0.9 s fires at t=0 and t=0.5 (6 total).
+    let d_per: EmitterDef = EmitterDef.default()
+    d_per.burst_count = 3u32
+    d_per.burst_interval = 0.5f32
+    d_per.duration = 0.9f32
+    d_per.life_min = 100.0f32
+    d_per.life_max = 100.0f32
+    assert EmitterPool.add(mut emitters, d_per, 2.0f64, 0.0f64, 0.0f64)
+
+    // Infinite rate emitter: 2/s (1 particle every 0.5 s).
+    let d_inf: EmitterDef = EmitterDef.default()
+    d_inf.rate = 2.0f32
+    d_inf.duration = -1.0f32
+    d_inf.life_min = 100.0f32
+    d_inf.life_max = 100.0f32
+    assert EmitterPool.add(mut emitters, d_inf, 3.0f64, 0.0f64, 0.0f64)
+
+    // Full emitter pool rejects 5th emitter.
+    assert !EmitterPool.add(mut emitters, d_inf, 4.0f64, 0.0f64, 0.0f64)
+    assert emitters.alive_count == 4u32
+
+    // Step 6 ticks of 0.25 s (total 1.5 s).
+    let t: u32 = 0u32
+    while t < 6u32 {
+        tick_emitters(mut emitters, mut pool, 0.25f32, mut rng)
+        t = t + 1u32
+    }
+
+    // Only the infinite emitter survives.
+    assert emitters.alive_count == 1u32
+    // Total: 10 (d_fin) + 7 (d_one) + 6 (d_per) + 3 (d_inf at 1.5s) = 26.
+    assert pool.alive_count == 26u32
+
+    // Remove the remaining emitter.
+    assert EmitterPool.remove(mut emitters, 0u32)
+    assert !EmitterPool.remove(mut emitters, 0u32)
+    assert emitters.alive_count == 0u32
+}
+
+test "pack_instances_layout_precision_at_one_million_and_blend_buckets" {
+    let pool: ParticlePool = ParticlePool.new(64u32)
+    let cam_x: f64 = 1000000.0f64
+    let cam_y: f64 = 64.0f64
+    let cam_z: f64 = -1000000.0f64
+
+    // Spawn at `1_000_000.005` (sub-ULP in f32 where ULP is 0.0625; exact via f64 -> f32).
+    assert ParticlePool.spawn(
+        mut pool,
+        1000000.005f64,
+        65.25f64,
+        -1000000.0125f64,
+        0.0f32, 0.0f32, 0.0f32,
+        2.0f32,
+        1.0f32, // size_start
+        3.0f32, // size_end
+        0.0f32, 0.0f32,
+        1.5f32, // rot
+        0.0f32,
+        math.pack_rgba8(0x10u8, 0x20u8, 0x30u8, 0x40u8),
+        math.pack_rgba8(0x30u8, 0x60u8, 0x90u8, 0xC0u8),
+        0x1234u16,
+        BlendKind.Alpha,
+        0xABu8,
+    )
+    // Advance to t = 0.5 (age = 1.0 / max_age = 2.0).
+    ParticlePool.step(mut pool, 1.0f32)
+
+    let buf: Vec<u8> = Vec.filled<u8>(64u64, 0xEEu8)
+    let count: u32 = pack_instances(pool, cam_x, cam_y, cam_z, BLEND_ALPHA, mut buf)
+    assert count == 1u32
+
+    // Verify exact 32-byte little-endian layout.
+    let rx: f32 = std.f32.from_bits(std.bytes.load_u32_le(buf, 0u64))
+    let ry: f32 = std.f32.from_bits(std.bytes.load_u32_le(buf, 4u64))
+    let rz: f32 = std.f32.from_bits(std.bytes.load_u32_le(buf, 8u64))
+    let sz: f32 = std.f32.from_bits(std.bytes.load_u32_le(buf, 12u64))
+    let rt: f32 = std.f32.from_bits(std.bytes.load_u32_le(buf, 16u64))
+    assert approx_f32(rx, 0.005f32, 1e-6f32)
+    assert approx_f32(ry, 1.25f32, 1e-6f32)
+    assert approx_f32(rz, -0.0125f32, 1e-6f32)
+    assert approx_f32(sz, 2.0f32, 1e-6f32)
+    assert approx_f32(rt, 1.5f32, 1e-6f32)
+    // sprite_id = 0x1234 LE
+    assert buf[20] == 0x34u8
+    assert buf[21] == 0x12u8
+    assert buf[22] == 0u8
+    assert buf[23] == 0u8
+    // Interpolated RGBA at t = 0.5 stored as [r, g, b, a].
+    assert buf[24] == 0x20u8
+    assert buf[25] == 0x40u8
+    assert buf[26] == 0x60u8
+    assert buf[27] == 0x80u8
+    assert buf[28] == 0xABu8
+    assert buf[29] == BLEND_ALPHA
+    assert buf[30] == 0u8
+    assert buf[31] == 0u8
+    // Trailing sentinel byte untouched.
+    assert buf[32] == 0xEEu8
+
+    // Roundtrip helper check.
+    match read_instance_le(buf, 0u64) {
+        .Some(inst) => {
+            assert approx_f32(inst.rel_x, 0.005f32, 1e-6f32)
+            assert inst.sprite_id == 0x1234u16
+            assert inst.emissive == 0xABu8
+            assert inst.blend == BLEND_ALPHA
+            assert inst.rgba_le == 0x8060_4020u32
+        }
+        .None => assert false
+    }
+    assert read_instance_le(buf, 33u64) is .None
+
+    // Undersized buffer (< 32 bytes) writes 0 and touches nothing.
+    let small: Vec<u8> = Vec.filled<u8>(31u64, 0xCCu8)
+    assert pack_instances(pool, cam_x, cam_y, cam_z, BLEND_ALPHA, mut small) == 0u32
+    assert small[0] == 0xCCu8
+
+    // Blend-bucket partitioning: Cutout + Alpha + Additive == alive_count.
+    ParticlePool.clear(mut pool)
+    let i: u32 = 0u32
+    while i < 37u32 {
+        let kind: BlendKind = if (i % 5u32) == 0u32 {
+            BlendKind.Cutout
+        } else if (i % 2u32) == 0u32 {
+            BlendKind.Alpha
+        } else {
+            BlendKind.Additive
+        }
+        assert ParticlePool.spawn(
+            mut pool,
+            i.to_f64(), 0.0f64, 0.0f64,
+            0.0f32, 0.0f32, 0.0f32,
+            5.0f32, 1.0f32, 1.0f32,
+            0.0f32, 0.0f32, 0.0f32, 0.0f32,
+            0xFFFF_FFFFu32, 0xFFFF_FFFFu32,
+            i.to_u16(), kind, 0u8,
+        )
+        i = i + 1u32
+    }
+    assert pool.alive_count == 37u32
+
+    let out: Vec<u8> = Vec.filled<u8>(37u64 * PARTICLE_INSTANCE_BYTES, 0u8)
+    let n_cut: u32 = pack_instances(pool, 0.0f64, 0.0f64, 0.0f64, BLEND_CUTOUT, mut out)
+    let n_alp: u32 = pack_instances(pool, 0.0f64, 0.0f64, 0.0f64, BLEND_ALPHA, mut out)
+    let n_add: u32 = pack_instances(pool, 0.0f64, 0.0f64, 0.0f64, BLEND_ADDITIVE, mut out)
+    let n_unk: u32 = pack_instances(pool, 0.0f64, 0.0f64, 0.0f64, 99u8, mut out)
+    assert n_cut > 0u32 && n_alp > 0u32 && n_add > 0u32
+    assert n_cut + n_alp + n_add == pool.alive_count
+    assert n_unk == 0u32
+
+    // Verify every packed record matches the requested blend filter.
+    let n_chk: u32 = pack_instances(pool, 0.0f64, 0.0f64, 0.0f64, BLEND_CUTOUT, mut out)
+    let k: u64 = 0u64
+    while k < n_chk.to_u64() {
+        assert out[k * PARTICLE_INSTANCE_BYTES + INST_OFF_BLEND] == BLEND_CUTOUT
+        k = k + 1u64
+    }
+
+    // Truncated output slice packs exact floor(len / 32) records.
+    let partial: Vec<u8> = Vec.filled<u8>(95u64, 0u8) // fits 2 records (64 B)
+    let n_part: u32 = pack_instances(pool, 0.0f64, 0.0f64, 0.0f64, BLEND_ADDITIVE, mut partial)
+    assert n_part == 2u32
+}
+
+test "zero_alloc_hot_paths_budget" {
+    let pool: ParticlePool = ParticlePool.new(128u32)
+    let emitters: EmitterPool = EmitterPool.new(4u32)
+    let def: EmitterDef = EmitterDef.default()
+    def.shape = EmitterShape.Cone
+    def.radius = 0.5f32
+    def.cone_angle = 0.4f32
+    def.cone_height = 1.0f32
+    def.speed_min = 1.0f32
+    def.speed_max = 3.0f32
+    def.blend = BlendKind.Additive
+    def.rate = 40.0f32
+    def.burst_count = 4u32
+    def.burst_interval = 0.02f32
+    def.duration = 2.0f32
+    assert EmitterPool.add(mut emitters, def, 100.0f64, 64.0f64, -50.0f64)
+
+    let out: Vec<u8> = Vec.filled<u8>(128u64 * PARTICLE_INSTANCE_BYTES, 0u8)
+    let (ok, bursted, packed, alive): (bool, u32, u32, u32) =
+        zero_alloc_hot_paths(mut pool, mut emitters, def, mut out, 0xCAFE_BABEu64)
+    assert ok
+    assert bursted == 16u32
+    assert alive > 17u32
+    assert packed == alive
+}
+
+test "cone_frustum_degenerate_shapes_and_nan_sanitization" {
+    let n: u32 = 512u32
+
+    // Cone frustum: radius = 1.5, cone_angle = PI/4, cone_height = 4.0.
+    let p_fr: ParticlePool = ParticlePool.new(n)
+    let d_fr: EmitterDef = EmitterDef.default()
+    d_fr.shape = EmitterShape.Cone
+    d_fr.radius = 1.5f32
+    d_fr.cone_angle = math.PI / 4.0f32
+    d_fr.cone_height = 4.0f32
+    d_fr.speed_min = 1.0f32
+    d_fr.speed_max = 1.0f32
+    let rng: u64 = 31415u64
+    assert emit_burst(mut p_fr, d_fr, 0.0f64, 0.0f64, 0.0f64, n, mut rng) == n
+    let max_rho: f64 = 1.5f64 + 4.0f64 * std.f64.sin((math.PI / 4.0f32).to_f64())
+    let cos_lim: f64 = std.f64.cos((math.PI / 4.0f32).to_f64())
+    let i: u64 = 0u64
+    while i < n.to_u64() {
+        let rho: f64 = std.f64.sqrt(p_fr.px[i] * p_fr.px[i] + p_fr.pz[i] * p_fr.pz[i])
+        assert rho <= max_rho + 1e-5f64
+        assert p_fr.py[i] >= -1e-6f64 && p_fr.py[i] <= 4.0f64 + 1e-5f64
+        assert p_fr.vy[i].to_f64() >= cos_lim - 1e-5f64
+        i = i + 1u64
+    }
+
+    // Degenerate zero-angle cone shoots straight along +Y.
+    let p_ray: ParticlePool = ParticlePool.new(16u32)
+    let d_ray: EmitterDef = EmitterDef.default()
+    d_ray.shape = EmitterShape.Cone
+    d_ray.radius = 0.0f32
+    d_ray.cone_angle = 0.0f32
+    d_ray.cone_height = 0.0f32
+    d_ray.speed_min = 5.0f32
+    d_ray.speed_max = 5.0f32
+    assert emit_burst(mut p_ray, d_ray, 0.0f64, 0.0f64, 0.0f64, 16u32, mut rng) == 16u32
+    i = 0u64
+    while i < 16u64 {
+        assert approx_f32(p_ray.vx[i], 0.0f32, 1e-5f32)
+        assert approx_f32(p_ray.vy[i], 5.0f32, 1e-5f32)
+        assert approx_f32(p_ray.vz[i], 0.0f32, 1e-5f32)
+        i = i + 1u64
+    }
+
+    // Zero-radius sphere collapses to origin; zero-life emitter returns 0.
+    let d_z: EmitterDef = EmitterDef.default()
+    d_z.shape = EmitterShape.Sphere
+    d_z.radius = 0.0f32
+    let p_z: ParticlePool = ParticlePool.new(4u32)
+    assert emit_burst(mut p_z, d_z, 3.0f64, 4.0f64, 5.0f64, 4u32, mut rng) == 4u32
+    assert p_z.px[0] == 3.0f64 && p_z.py[0] == 4.0f64 && p_z.pz[0] == 5.0f64
+    let d_dead: EmitterDef = EmitterDef.duplicate(d_z)
+    d_dead.life_min = 0.0f32
+    d_dead.life_max = 0.0f32
+    ParticlePool.clear(mut p_z)
+    assert emit_burst(mut p_z, d_dead, 0.0f64, 0.0f64, 0.0f64, 4u32, mut rng) == 0u32
+    assert emit_burst(mut p_z, d_z, std.f64.NAN, 0.0f64, 0.0f64, 4u32, mut rng) == 0u32
+
+    // Spawn sanitizes non-finite scalar fields and negative size/drag.
+    assert ParticlePool.spawn(
+        mut p_z, 1.0f64, 2.0f64, 3.0f64,
+        std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY,
+        1.0f32,
+        -2.0f32, std.f32.NAN,
+        std.f32.NAN, -5.0f32,
+        std.f32.NAN, std.f32.INFINITY,
+        0u32, 0u32, 0u16, BlendKind.Cutout, 0u8,
+    )
+    assert p_z.vx[0] == 0.0f32 && p_z.vy[0] == 0.0f32 && p_z.vz[0] == 0.0f32
+    assert p_z.size_start[0] == 0.0f32 && p_z.size_end[0] == 0.0f32
+    assert p_z.gravity[0] == 0.0f32 && p_z.drag[0] == 0.0f32
+    assert p_z.rot[0] == 0.0f32 && p_z.rot_vel[0] == 0.0f32
+}
+
+test "far_world_sub_ulp_motion_and_lerp_rgba_bounds" {
+    // At x = 1_000_000.0, f32 ULP is 0.0625; step of 0.01/tick for 50 ticks = 0.50 exact.
+    let pool: ParticlePool = ParticlePool.new(1u32)
+    assert ParticlePool.spawn(
+        mut pool, 1000000.0f64, 0.0f64, 0.0f64,
+        0.2f32, 0.0f32, 0.0f32,
+        10.0f32, 0.5f32, 1.5f32,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0x00FF_0080u32, 0xFF00_FFFFu32,
+        1u16, BlendKind.Additive, 255u8,
+    )
+    let t: u32 = 0u32
+    while t < 50u32 {
+        ParticlePool.step(mut pool, 0.05f32)
+        t = t + 1u32
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(32u64, 0u8)
+    assert pack_instances(pool, 1000000.0f64, 0.0f64, 0.0f64, BLEND_ADDITIVE, mut buf) == 1u32
+    let rx: f32 = std.f32.from_bits(std.bytes.load_u32_le(buf, 0u64))
+    assert approx_f32(rx, 0.5f32, 1e-4f32)
+
+    // Empty pool packs 0 instances.
+    ParticlePool.clear(mut pool)
+    assert pack_instances(pool, 0.0f64, 0.0f64, 0.0f64, BLEND_ADDITIVE, mut buf) == 0u32
+
+    // lerp_rgba endpoint, clamping, and NaN handling.
+    let c0: u32 = math.pack_rgba8(10u8, 20u8, 30u8, 40u8)
+    let c1: u32 = math.pack_rgba8(210u8, 120u8, 230u8, 240u8)
+    assert lerp_rgba(c0, c1, 0.0f32) == c0
+    assert lerp_rgba(c0, c1, 1.0f32) == c1
+    assert lerp_rgba(c0, c1, -5.0f32) == c0
+    assert lerp_rgba(c0, c1, 5.0f32) == c1
+    assert lerp_rgba(c0, c1, std.f32.NAN) == c0
+    assert lerp_rgba(c0, c1, 0.5f32) == math.pack_rgba8(110u8, 70u8, 130u8, 140u8)
+}
+
+test "emitter_edge_cases_tiny_interval_nan_duration_and_clear" {
+    let pool: ParticlePool = ParticlePool.new(32u32)
+    let emitters: EmitterPool = EmitterPool.new(4u32)
+    let rng: u64 = 7u64
+
+    // Reject non-finite emitter origin.
+    let d_ok: EmitterDef = EmitterDef.default()
+    assert !EmitterPool.add(mut emitters, d_ok, std.f64.INFINITY, 0.0f64, 0.0f64)
+
+    // NaN duration clamps to 0.0 (fires once and expires on first tick).
+    let d_nan: EmitterDef = EmitterDef.default()
+    d_nan.duration = std.f32.NAN
+    d_nan.burst_count = 3u32
+    assert EmitterPool.add(mut emitters, d_nan, 0.0f64, 0.0f64, 0.0f64)
+
+    // Subnormal/tiny burst_interval must saturate in O(1) without hanging.
+    let d_tiny: EmitterDef = EmitterDef.default()
+    d_tiny.burst_count = 2u32
+    d_tiny.burst_interval = 1.0e-30f32
+    d_tiny.duration = -1.0f32
+    assert EmitterPool.add(mut emitters, d_tiny, 0.0f64, 0.0f64, 0.0f64)
+
+    // Non-positive and NaN dt are no-ops.
+    tick_emitters(mut emitters, mut pool, 0.0f32, mut rng)
+    tick_emitters(mut emitters, mut pool, -1.0f32, mut rng)
+    tick_emitters(mut emitters, mut pool, std.f32.NAN, mut rng)
+    assert pool.alive_count == 0u32
+    assert emitters.alive_count == 2u32
+
+    tick_emitters(mut emitters, mut pool, 1.0f32, mut rng)
+    assert pool.alive_count == 32u32
+    assert emitters.alive_count == 1u32
+    assert emitters.items[0].burst_timer == 0.0f32
+
+    EmitterPool.clear(mut emitters)
+    assert emitters.alive_count == 0u32
+}

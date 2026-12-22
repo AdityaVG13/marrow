@@ -1,0 +1,178 @@
+namespace http
+
+priv fn is_unreserved(c: u8) -> bool {
+    (c >= 'a' && c <= 'z')
+        || (c >= 'A' && c <= 'Z')
+        || (c >= '0' && c <= '9')
+        || c == '-' || c == '.' || c == '_' || c == '~'
+}
+
+priv fn percent_decode_bytes_opt(raw: [u8]) -> Option<str> {
+    let n: u64 = raw.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = raw[i]
+        if b == '%' {
+            if i + 2u64 >= n {
+                return .None
+            }
+            let .Some(hi) = hex_val(raw[i + 1u64]) else {
+                return .None
+            }
+            let .Some(lo) = hex_val(raw[i + 2u64]) else {
+                return .None
+            }
+            out.push_byte((hi << 4u8) | lo)
+            i += 3u64
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    try {
+        .Some(out.to_str()?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn slice_contains_byte(raw: [u8], needle: u8) -> bool {
+    let i: u64 = 0u64
+    while i < raw.len() {
+        if raw[i] == needle {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Decodes an RFC 3986 percent-encoded UTF-8 string (`%XX`).
+///
+/// Fails with `HttpError.BadPercent` if any `%` escape is truncated, contains non-hex
+/// characters, or produces an invalid UTF-8 byte sequence. Literal `+` bytes are preserved.
+pub fn percent_decode(s: str) -> str fails { HttpError } {
+    let raw: [u8] = s
+    if !slice_contains_byte(raw, '%') {
+        return s.clone()
+    }
+    let .Some(decoded) = percent_decode_bytes_opt(raw) else {
+        fail HttpError.BadPercent
+    }
+    decoded
+}
+
+/// Percent-encodes `s` per RFC 3986, keeping unreserved bytes (`A-Z`, `a-z`, `0-9`, `-`,
+/// `.`, `_`, `~`) intact and encoding all other UTF-8 bytes as uppercase `%XX`.
+pub fn percent_encode(s: str) -> str {
+    let raw: [u8] = s
+    let n: u64 = raw.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = raw[i]
+        if is_unreserved(c) {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_nibble_upper(c >> 4u8))
+            out.push_byte(hex_nibble_upper(c))
+        }
+        i += 1u64
+    }
+    finish_utf8_unchecked(out)
+}
+
+/// Returns the first percent-decoded query parameter value matching `key` inside `query`
+/// (with or without a leading `?`).
+///
+/// Parameters without `=` yield `.Some("")`. Returns `.None` when `key` is absent or when
+/// the matching value contains invalid percent-encoding or UTF-8.
+pub fn query_get(query: str, key: str) -> Option<str> {
+    let qb: [u8] = query
+    let kb: [u8] = key
+    let n: u64 = qb.len()
+    let pos: u64 = if n > 0u64 && qb[0u64] == '?' { 1u64 } else { 0u64 }
+
+    while pos < n {
+        let end: u64 = pos
+        while end < n && qb[end] != '&' {
+            end += 1u64
+        }
+        if end > pos {
+            let eq: u64 = pos
+            while eq < end && qb[eq] != '=' {
+                eq += 1u64
+            }
+            let raw_k: [u8] = qb[pos..eq]
+            let key_matches: bool = if slice_contains_byte(raw_k, '%') {
+                match percent_decode_bytes_opt(raw_k) {
+                    .Some(dec_k) => dec_k == key,
+                    .None => false,
+                }
+            } else {
+                eq_bytes_exact(raw_k, kb)
+            }
+            if key_matches {
+                if eq >= end {
+                    return .Some("")
+                }
+                return percent_decode_bytes_opt(qb[(eq + 1u64)..end])
+            }
+        }
+        pos = if end < n { end + 1u64 } else { n }
+    }
+    .None
+}
+
+/// Returns the MIME content type for the file extension of `path` (ASCII case-insensitive),
+/// ignoring any `?query` or `#fragment` suffix, without allocating heap memory.
+///
+/// Defaults to `"application/octet-stream"` when the extension is absent or unrecognized.
+pub fn mime_for_ext(path: str) -> str {
+    let raw: [u8] = path
+    let end: u64 = raw.len()
+    let q: u64 = 0u64
+    while q < end {
+        if raw[q] == '?' || raw[q] == '#' {
+            end = q
+            break
+        }
+        q += 1u64
+    }
+
+    let i: u64 = end
+    let dot: u64 = end
+    while i > 0u64 {
+        i -= 1u64
+        let c: u8 = raw[i]
+        if c == '.' {
+            dot = i
+            break
+        }
+        if c == '/' || c == '\\' {
+            break
+        }
+    }
+
+    if dot >= end || dot + 1u64 >= end {
+        return "application/octet-stream"
+    }
+    let ext: [u8] = raw[(dot + 1u64)..end]
+    if eq_ascii_ci(ext, "html") { return "text/html; charset=utf-8" }
+    if eq_ascii_ci(ext, "js") { return "text/javascript; charset=utf-8" }
+    if eq_ascii_ci(ext, "css") { return "text/css; charset=utf-8" }
+    if eq_ascii_ci(ext, "json") { return "application/json" }
+    if eq_ascii_ci(ext, "png") { return "image/png" }
+    if eq_ascii_ci(ext, "webp") { return "image/webp" }
+    if eq_ascii_ci(ext, "svg") { return "image/svg+xml" }
+    if eq_ascii_ci(ext, "mp4") { return "video/mp4" }
+    if eq_ascii_ci(ext, "ogg") { return "audio/ogg" }
+    if eq_ascii_ci(ext, "wav") { return "audio/wav" }
+    if eq_ascii_ci(ext, "wasm") { return "application/wasm" }
+    if eq_ascii_ci(ext, "woff2") { return "font/woff2" }
+    if eq_ascii_ci(ext, "txt") { return "text/plain; charset=utf-8" }
+    if eq_ascii_ci(ext, "xml") { return "application/xml" }
+    "application/octet-stream"
+}

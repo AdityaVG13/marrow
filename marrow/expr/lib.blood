@@ -1,0 +1,346 @@
+namespace expr
+
+// Sandboxed, zero-allocation bytecode expression and Molang evaluator for Marrow.
+//
+// Tier-0 package (`caps: []`, zero dependencies beyond `std`):
+// - `lib.blood`: constants, `ExprError`, `Op`, opcode/built-in tags, `Program`, and codecs.
+// - `compile.blood`: strictly iterative Pratt compiler, stack verifier, and constant folder.
+// - `eval.blood`: `VarBinding`, `var_hash`, and fixed-stack zero-allocation VM.
+
+/// Maximum syntactic nesting depth (parentheses, calls, ternaries, and unary chains).
+pub const MAX_DEPTH: u32 = 32u32
+
+/// Maximum encoded bytecode length in bytes accepted by `compile`.
+pub const MAX_OPS: u32 = 512u32
+
+/// Fixed operand stack capacity (in `f64` slots) inside the VM.
+pub const MAX_STACK: u16 = 64u16
+
+/// Default instruction step budget suitable for typical animation and loot expressions.
+pub const DEFAULT_MAX_STEPS: u32 = 1024u32
+
+/// Canonical variable name used to deterministically seed `math.die_roll_integer`.
+pub const RNG_SEED_VAR: str = "context.rng"
+
+/// Opcode tag for `Op.PushConst(u16)` (1-byte tag + 2-byte little-endian pool index).
+pub const OP_PUSH_CONST: u8 = 0u8
+/// Opcode tag for `Op.LoadVar(u16)` (1-byte tag + 2-byte little-endian variable index).
+pub const OP_LOAD_VAR: u8 = 1u8
+/// Opcode tag for `Op.Neg`.
+pub const OP_NEG: u8 = 2u8
+/// Opcode tag for `Op.Not`.
+pub const OP_NOT: u8 = 3u8
+/// Opcode tag for `Op.Add`.
+pub const OP_ADD: u8 = 4u8
+/// Opcode tag for `Op.Sub`.
+pub const OP_SUB: u8 = 5u8
+/// Opcode tag for `Op.Mul`.
+pub const OP_MUL: u8 = 6u8
+/// Opcode tag for `Op.Div`.
+pub const OP_DIV: u8 = 7u8
+/// Opcode tag for `Op.Mod`.
+pub const OP_MOD: u8 = 8u8
+/// Opcode tag for `Op.Eq`.
+pub const OP_EQ: u8 = 9u8
+/// Opcode tag for `Op.Ne`.
+pub const OP_NE: u8 = 10u8
+/// Opcode tag for `Op.Lt`.
+pub const OP_LT: u8 = 11u8
+/// Opcode tag for `Op.Le`.
+pub const OP_LE: u8 = 12u8
+/// Opcode tag for `Op.Gt`.
+pub const OP_GT: u8 = 13u8
+/// Opcode tag for `Op.Ge`.
+pub const OP_GE: u8 = 14u8
+/// Opcode tag for `Op.JumpIfFalse(u16)` (1-byte tag + 2-byte little-endian forward byte offset).
+pub const OP_JUMP_IF_FALSE: u8 = 15u8
+/// Opcode tag for `Op.Jump(u16)` (1-byte tag + 2-byte little-endian forward byte offset).
+pub const OP_JUMP: u8 = 16u8
+/// Opcode tag for `Op.Call1(u8)` (1-byte tag + 1-byte built-in ID).
+pub const OP_CALL1: u8 = 17u8
+/// Opcode tag for `Op.Call2(u8)` (1-byte tag + 1-byte built-in ID).
+pub const OP_CALL2: u8 = 18u8
+/// Opcode tag for `Op.Call3(u8)` (1-byte tag + 1-byte built-in ID).
+pub const OP_CALL3: u8 = 19u8
+
+/// Built-in ID for `math.sin(deg)` (Molang degrees).
+pub const FN_SIN: u8 = 0u8
+/// Built-in ID for `math.cos(deg)` (Molang degrees).
+pub const FN_COS: u8 = 1u8
+/// Built-in ID for `math.tan(deg)` (Molang degrees).
+pub const FN_TAN: u8 = 2u8
+/// Built-in ID for `math.sin_rad(rad)` (radians).
+pub const FN_SIN_RAD: u8 = 3u8
+/// Built-in ID for `math.cos_rad(rad)` (radians).
+pub const FN_COS_RAD: u8 = 4u8
+/// Built-in ID for `math.abs(x)`.
+pub const FN_ABS: u8 = 5u8
+/// Built-in ID for `math.floor(x)`.
+pub const FN_FLOOR: u8 = 6u8
+/// Built-in ID for `math.ceil(x)`.
+pub const FN_CEIL: u8 = 7u8
+/// Built-in ID for `math.round(x)`.
+pub const FN_ROUND: u8 = 8u8
+/// Built-in ID for `math.sqrt(x)`.
+pub const FN_SQRT: u8 = 9u8
+/// Built-in ID for `math.exp(x)`.
+pub const FN_EXP: u8 = 10u8
+/// Built-in ID for `math.ln(x)`.
+pub const FN_LN: u8 = 11u8
+/// Built-in ID for `math.hermite_blend(t)`.
+pub const FN_HERMITE_BLEND: u8 = 12u8
+/// Built-in ID for `math.min(a, b)`.
+pub const FN_MIN: u8 = 13u8
+/// Built-in ID for `math.max(a, b)`.
+pub const FN_MAX: u8 = 14u8
+/// Built-in ID for `math.mod(a, b)`.
+pub const FN_MOD: u8 = 15u8
+/// Built-in ID for `math.pow(base, exp)`.
+pub const FN_POW: u8 = 16u8
+/// Built-in ID for `math.clamp(x, lo, hi)`.
+pub const FN_CLAMP: u8 = 17u8
+/// Built-in ID for `math.lerp(start, end, t)`.
+pub const FN_LERP: u8 = 18u8
+/// Built-in ID for `math.die_roll_integer(num, low, high)` seeded via `RNG_SEED_VAR`.
+pub const FN_DIE_ROLL_INTEGER: u8 = 19u8
+
+/// Internal multiplier converting degrees to radians (`PI / 180`).
+priv const DEG_TO_RAD_F64: f64 = std.f64.PI / 180.0f64
+
+/// Errors produced while compiling, decoding, or evaluating a bytecode expression.
+@derive(Copy, Eq)
+pub enum ExprError {
+    /// Expression is empty, truncated, or grammatically invalid.
+    Syntax
+    /// Encountered an unexpected byte, operator, or trailing token.
+    UnexpectedToken
+    /// Opening parenthesis or argument list reached end-of-input without `)`.
+    UnclosedParen
+    /// Invoked function name or built-in ID is not recognized.
+    UnknownFn
+    /// Built-in function was called with the wrong number of arguments.
+    BadArity
+    /// Operand stack exceeded `MAX_STACK` (64 slots) or ended with extra values.
+    StackOverflow
+    /// Opcode popped from an empty operand stack or program ended with no result.
+    StackUnderflow
+    /// Evaluation exceeded the caller-supplied `max_steps` instruction limit.
+    StepLimit
+    /// Expression exceeded `MAX_DEPTH`, `MAX_OPS`, frame depth, or pool limits.
+    TooComplex
+    /// Division or modulo by zero occurred under `eval_strict`.
+    DivByZero
+}
+
+/// Decoded bytecode instruction for the expression stack VM.
+@derive(Copy, Eq)
+pub enum Op {
+    /// Push `Program.consts[idx]` onto the operand stack.
+    PushConst(u16)
+    /// Load the variable bound to `Program.var_hashes[idx]` (or `0.0` if absent).
+    LoadVar(u16)
+    /// Unary arithmetic negation: pops `a`, pushes `-a`.
+    Neg
+    /// Unary logical negation: pops `a`, pushes `0.0` if truthy else `1.0`.
+    Not
+    /// Addition: pops `b`, `a`, pushes `a + b`.
+    Add
+    /// Subtraction: pops `b`, `a`, pushes `a - b`.
+    Sub
+    /// Multiplication: pops `b`, `a`, pushes `a * b`.
+    Mul
+    /// Division: pops `b`, `a`, pushes `a / b` (or `0.0` / `DivByZero` when `b == 0.0`).
+    Div
+    /// Truncated remainder: pops `b`, `a`, pushes `a mod b` (or `0.0` / `DivByZero` when `b == 0.0`).
+    Mod
+    /// Equality: pops `b`, `a`, pushes `1.0` if `a == b` else `0.0`.
+    Eq
+    /// Inequality: pops `b`, `a`, pushes `1.0` if `a != b` else `0.0`.
+    Ne
+    /// Less-than: pops `b`, `a`, pushes `1.0` if `a < b` else `0.0`.
+    Lt
+    /// Less-than-or-equal: pops `b`, `a`, pushes `1.0` if `a <= b` else `0.0`.
+    Le
+    /// Greater-than: pops `b`, `a`, pushes `1.0` if `a > b` else `0.0`.
+    Gt
+    /// Greater-than-or-equal: pops `b`, `a`, pushes `1.0` if `a >= b` else `0.0`.
+    Ge
+    /// Pops `cond`; if falsy, skips `off` bytes forward from the end of this instruction.
+    JumpIfFalse(u16)
+    /// Unconditionally skips `off` bytes forward from the end of this instruction.
+    Jump(u16)
+    /// Calls unary built-in `fn_id`: pops `a`, pushes result.
+    Call1(u8)
+    /// Calls binary built-in `fn_id`: pops `b`, `a`, pushes result.
+    Call2(u8)
+    /// Calls ternary built-in `fn_id`: pops `c`, `b`, `a`, pushes result.
+    Call3(u8)
+}
+
+/// Compiled bytecode expression program ready for repeated zero-allocation evaluation.
+pub struct Program {
+    /// Encoded bytecode instruction stream (at most `MAX_OPS` bytes when produced by `compile`).
+    pub ops: Vec<u8>
+    /// Constant `f64` pool indexed by `Op.PushConst`.
+    pub consts: Vec<f64>
+    /// Lowercase-normalized `xxh64` variable hashes indexed by `Op.LoadVar`.
+    pub var_hashes: Vec<u64>
+    /// Peak VM operand stack depth required to execute `ops` (at most `MAX_STACK`).
+    pub max_stack: u16
+    /// `true` when the expression has no variables and folded cleanly to `const_val`.
+    pub is_const: bool
+    /// Pre-evaluated constant result when `is_const` is `true` (`0.0` otherwise).
+    pub const_val: f64
+}
+
+/// Appends the little-endian wire encoding of `op` to `out`.
+pub fn encode_op(mut out: Vec<u8>, op: Op) {
+    match op {
+        Op.PushConst(idx) => {
+            out.push(OP_PUSH_CONST)
+            out.push((idx & 0xFFu16).to_u8())
+            out.push((idx >> 8u16).to_u8())
+        },
+        Op.LoadVar(idx) => {
+            out.push(OP_LOAD_VAR)
+            out.push((idx & 0xFFu16).to_u8())
+            out.push((idx >> 8u16).to_u8())
+        },
+        Op.Neg => out.push(OP_NEG),
+        Op.Not => out.push(OP_NOT),
+        Op.Add => out.push(OP_ADD),
+        Op.Sub => out.push(OP_SUB),
+        Op.Mul => out.push(OP_MUL),
+        Op.Div => out.push(OP_DIV),
+        Op.Mod => out.push(OP_MOD),
+        Op.Eq => out.push(OP_EQ),
+        Op.Ne => out.push(OP_NE),
+        Op.Lt => out.push(OP_LT),
+        Op.Le => out.push(OP_LE),
+        Op.Gt => out.push(OP_GT),
+        Op.Ge => out.push(OP_GE),
+        Op.JumpIfFalse(off) => {
+            out.push(OP_JUMP_IF_FALSE)
+            out.push((off & 0xFFu16).to_u8())
+            out.push((off >> 8u16).to_u8())
+        },
+        Op.Jump(off) => {
+            out.push(OP_JUMP)
+            out.push((off & 0xFFu16).to_u8())
+            out.push((off >> 8u16).to_u8())
+        },
+        Op.Call1(fid) => {
+            out.push(OP_CALL1)
+            out.push(fid)
+        },
+        Op.Call2(fid) => {
+            out.push(OP_CALL2)
+            out.push(fid)
+        },
+        Op.Call3(fid) => {
+            out.push(OP_CALL3)
+            out.push(fid)
+        },
+    }
+}
+
+/// Reads a little-endian `u16` from `ops[at..at + 2]`.
+priv fn read_u16_le(ops: [u8], at: u64) -> u16 {
+    ops[at].to_u16() | (ops[at + 1u64].to_u16() << 8u16)
+}
+
+/// Decodes the instruction at byte offset `pc` in `ops`, returning `(op, next_pc)`.
+pub fn decode_op(ops: [u8], pc: u64) -> (Op, u64) fails { ExprError } {
+    let n: u64 = ops.len()
+    if pc >= n {
+        fail ExprError.Syntax
+    }
+    let tag: u8 = ops[pc]
+    if tag == OP_PUSH_CONST {
+        if pc + 3u64 > n { fail ExprError.Syntax }
+        return (Op.PushConst(read_u16_le(ops, pc + 1u64)), pc + 3u64)
+    }
+    if tag == OP_LOAD_VAR {
+        if pc + 3u64 > n { fail ExprError.Syntax }
+        return (Op.LoadVar(read_u16_le(ops, pc + 1u64)), pc + 3u64)
+    }
+    if tag == OP_NEG { return (Op.Neg, pc + 1u64) }
+    if tag == OP_NOT { return (Op.Not, pc + 1u64) }
+    if tag == OP_ADD { return (Op.Add, pc + 1u64) }
+    if tag == OP_SUB { return (Op.Sub, pc + 1u64) }
+    if tag == OP_MUL { return (Op.Mul, pc + 1u64) }
+    if tag == OP_DIV { return (Op.Div, pc + 1u64) }
+    if tag == OP_MOD { return (Op.Mod, pc + 1u64) }
+    if tag == OP_EQ { return (Op.Eq, pc + 1u64) }
+    if tag == OP_NE { return (Op.Ne, pc + 1u64) }
+    if tag == OP_LT { return (Op.Lt, pc + 1u64) }
+    if tag == OP_LE { return (Op.Le, pc + 1u64) }
+    if tag == OP_GT { return (Op.Gt, pc + 1u64) }
+    if tag == OP_GE { return (Op.Ge, pc + 1u64) }
+    if tag == OP_JUMP_IF_FALSE {
+        if pc + 3u64 > n { fail ExprError.Syntax }
+        return (Op.JumpIfFalse(read_u16_le(ops, pc + 1u64)), pc + 3u64)
+    }
+    if tag == OP_JUMP {
+        if pc + 3u64 > n { fail ExprError.Syntax }
+        return (Op.Jump(read_u16_le(ops, pc + 1u64)), pc + 3u64)
+    }
+    if tag == OP_CALL1 {
+        if pc + 2u64 > n { fail ExprError.Syntax }
+        return (Op.Call1(ops[pc + 1u64]), pc + 2u64)
+    }
+    if tag == OP_CALL2 {
+        if pc + 2u64 > n { fail ExprError.Syntax }
+        return (Op.Call2(ops[pc + 1u64]), pc + 2u64)
+    }
+    if tag == OP_CALL3 {
+        if pc + 2u64 > n { fail ExprError.Syntax }
+        return (Op.Call3(ops[pc + 1u64]), pc + 2u64)
+    }
+    fail ExprError.Syntax
+}
+
+/// Converts an ASCII uppercase byte (`A..=Z`) to lowercase; leaves other bytes unchanged.
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+/// Returns `true` when `x` is truthy under Molang semantics (non-zero and not `NaN`).
+priv fn is_truthy(x: f64) -> bool {
+    x != 0.0f64 && !std.f64.is_nan(x)
+}
+
+/// Creates a `Program` pre-folded to a single constant `val`.
+pub fn Program.constant(val: f64) -> Program {
+    let ops: Vec<u8> = Vec.with_capacity<u8>(3u64)
+    encode_op(mut ops, Op.PushConst(0u16))
+    let consts: Vec<f64> = Vec.with_capacity<f64>(1u64)
+    consts.push(val)
+    Program {
+        ops: move ops,
+        consts: move consts,
+        var_hashes: Vec.new<u64>(),
+        max_stack: 1u16,
+        is_const: true,
+        const_val: val,
+    }
+}
+
+/// Returns a deep copy of `prog`.
+pub fn Program.clone_program(prog: Program) -> Program {
+    let ops: Vec<u8> = prog.ops.slice(0u64, prog.ops.len())
+    let consts: Vec<f64> = prog.consts.slice(0u64, prog.consts.len())
+    let var_hashes: Vec<u64> = prog.var_hashes.slice(0u64, prog.var_hashes.len())
+    Program {
+        ops: move ops,
+        consts: move consts,
+        var_hashes: move var_hashes,
+        max_stack: prog.max_stack,
+        is_const: prog.is_const,
+        const_val: prog.const_val,
+    }
+}
