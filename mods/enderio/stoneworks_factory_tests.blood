@@ -19,6 +19,25 @@ priv const SWFT_SLOT_STONEWORKS: u16 = 9u16
 priv const SWFT_SLOT_CONSUMER: u16 = 10u16
 priv const SWFT_DISK_CAP: i64 = 64_000i64
 
+priv fn swft_wire_cobble_equiv(h: StoneworksHashes, wire_hash: u64) -> i64 {
+    if wire_hash == 0u64 {
+        0i64
+    } else if wire_hash == stoneworks_item_port_key(h.sandstone).bits
+        || wire_hash == stoneworks_item_port_key(h.smooth_sandstone).bits
+        || wire_hash == stoneworks_item_port_key(h.cut_sandstone).bits
+    {
+        4i64
+    } else if wire_hash == stoneworks_item_port_key(h.compressed_cobblestone).bits
+        || wire_hash == stoneworks_item_port_key(h.compressed_gravel).bits
+        || wire_hash == stoneworks_item_port_key(h.compressed_sand).bits
+        || wire_hash == stoneworks_item_port_key(h.compressed_stone).bits
+    {
+        9i64
+    } else {
+        1i64
+    }
+}
+
 priv fn swft_port_equiv(
     s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
     h: StoneworksHashes,
@@ -27,7 +46,7 @@ priv fn swft_port_equiv(
     match marrow.sim_port_get(s, key) {
         .Some(v) => {
             if v.present && v.amount > 0i64 && v.resource_hash != 0u64 {
-                v.amount * stoneworks_cobble_equiv(h, v.resource_hash)
+                v.amount * swft_wire_cobble_equiv(h, v.resource_hash)
             } else {
                 0i64
             }
@@ -138,6 +157,7 @@ priv fn swft_run_500_tick_pipeline_with(
     assert vsi.owner_mod_slot == SWFT_SLOT_STONEWORKS
     assert vco.owner_mod_slot == SWFT_SLOT_CONSUMER
 
+    let want_wire: u64 = stoneworks_item_port_key(want_hash).bits
     let disk_count: i64 = 0i64
     let disk_equiv: i64 = 0i64
     let total_fe_pushed: i64 = 0i64
@@ -171,7 +191,7 @@ priv fn swft_run_500_tick_pipeline_with(
         let (pull_ok, got_items): (bool, i64) = provide { marrow.SimHostV2(s) } {
             if use_auto_eject {
                 let got: i64 = marrow.WorldWrite.port_extract(
-                    SWFT_DIM, 2i32, 64i32, 0i32, FACE_WEST, marrow.PORT_DOMAIN_ITEM, want_hash, 0u32, room, false,
+                    SWFT_DIM, 2i32, 64i32, 0i32, FACE_WEST, marrow.PORT_DOMAIN_ITEM, want_wire, 0u32, room, false,
                 )
                 (true, got)
             } else {
@@ -179,7 +199,7 @@ priv fn swft_run_500_tick_pipeline_with(
                     SWFT_DIM, 2i32, 64i32, 0i32, FACE_WEST, marrow.PORT_DOMAIN_ITEM,
                 )
                 if nb.present && nb.amount > 0i64 && nb.resource_hash != 0u64 {
-                    if nb.owner_mod_slot != SWFT_SLOT_STONEWORKS || nb.resource_hash != want_hash {
+                    if nb.owner_mod_slot != SWFT_SLOT_STONEWORKS || nb.resource_hash != want_wire {
                         (false, 0i64)
                     } else {
                         let xfer: i64 = marrow.WorldWrite.port_transfer(
@@ -190,7 +210,7 @@ priv fn swft_run_500_tick_pipeline_with(
                         if xfer > 0i64 {
                             let got: i64 = marrow.WorldWrite.port_extract(
                                 SWFT_DIM, 2i32, 64i32, 0i32, FACE_WEST,
-                                marrow.PORT_DOMAIN_ITEM, want_hash, 0u32, xfer, false,
+                                marrow.PORT_DOMAIN_ITEM, want_wire, 0u32, xfer, false,
                             )
                             (got == xfer, got)
                         } else {
@@ -523,7 +543,10 @@ test "creative power pool CRUD portbus filters neighbor pull and direct machines
     let .Some(vn) = marrow.sim_port_get(s, k_north) else { assert false; return }
     let .Some(vs) = marrow.sim_port_get(s, k_south) else { assert false; return }
     let .Some(vd) = marrow.sim_port_get(s, k_down) else { assert false; return }
-    assert ve.amount == 1_000_000_000i64 && ve.resource_hash == creative_power_energy_hash()
+    assert creative_power_energy_hash() == resource.key_new(.Energy, 1u32, 0u32).bits
+    assert creative_power_energy_hash() == 0x3000_0001_0000_0000u64
+    assert creative_power_energy_hash() == eio_port_energy_key()
+    assert ve.amount == 1_000_000_000i64 && ve.resource_hash == 0x3000_0001_0000_0000u64
     assert vw.amount == 500i64 && vw.resource_hash == custom_fe
     assert vu.amount == 0i64 && vn.amount == 0i64 && vs.amount == 0i64 && vd.amount == 0i64
 
@@ -590,4 +613,57 @@ test "stoneworks step_stoneworks_factory zero heap alloc budget" {
     sw_c.fe_stored = 100_000i64
     assert swft_zero_alloc_step_loop(mut sw_c, 64u32) == 64u32
     assert StoneworksFactory.count_output(sw_c, sw_c.hashes.stone_bricks) == 64i64
+}
+
+test "stoneworks portbus canonical wire keys and creative power populated adoption" {
+    let h: StoneworksHashes = stoneworks_hashes()
+    assert stoneworks_item_port_key(0u64) == resource.key_empty()
+
+    // Matches packed ResourceKey.bits produced by content.canonical_to_resource_key_bits and eio_item_key.
+    let ck_cobble: content.CanonicalKey = content.CanonicalKey.item("minecraft", "cobblestone")
+    let ck_sil: content.CanonicalKey = content.CanonicalKey.item("enderio", "silicon")
+    assert h.cobblestone == ck_cobble.id_hash
+    assert h.silicon == ck_sil.id_hash
+    assert stoneworks_item_port_key(h.cobblestone).bits == (content.canonical_to_resource_key_bits(ck_cobble, 0u32) ?? 0u64)
+    assert stoneworks_item_port_key(h.cobblestone).bits == eio_item_key(ID_MC_COBBLESTONE).bits
+    assert stoneworks_item_port_key(h.silicon).bits == (content.canonical_to_resource_key_bits(ck_sil, 0u32) ?? 0u64)
+    assert stoneworks_item_port_key(h.silicon).bits == eio_item_key(ID_ITEM_SILICON).bits
+
+    // All 16 Stoneworks wire keys are valid packed .Item ResourceKeys with meta 0 and mutually distinct.
+    let all: [u64; 16] = [
+        h.cobblestone, h.gravel, h.sand, h.glass,
+        h.stone, h.smooth_stone, h.stone_bricks, h.cracked_stone_bricks,
+        h.sandstone, h.smooth_sandstone, h.cut_sandstone, h.silicon,
+        h.compressed_cobblestone, h.compressed_gravel, h.compressed_sand, h.compressed_stone,
+    ]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let ki: resource.ResourceKey = stoneworks_item_port_key(all[i])
+        assert resource.key_is_valid(ki)
+        assert resource.key_kind(ki) == .Some(.Item)
+        assert resource.key_meta_hash(ki) == 0u32
+        let j: u64 = i + 1u64
+        while j < 16u64 {
+            assert ki.bits != stoneworks_item_port_key(all[j]).bits
+            j += 1u64
+        }
+        i += 1u64
+    }
+
+    // CreativePower adopts an existing populated target key hash and meta_id, and uses canonical FE on empty unfiltered.
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let cp: CreativePowerPool = CreativePowerPool.new(1u64)
+    let _: u64 = CreativePowerPool.place(mut cp, SWFT_DIM, 0i32, 64i32, 0i32, 500i64, true, prim.FACE_ALL_MASK)
+    let k_pop: marrow.PortEndpointKey = marrow.port_endpoint_key(SWFT_DIM, 1i32, 64i32, 0i32, FACE_WEST, marrow.PORT_DOMAIN_ENERGY)
+    let k_emp: marrow.PortEndpointKey = marrow.port_endpoint_key(SWFT_DIM, -1i32, 64i32, 0i32, FACE_EAST, marrow.PORT_DOMAIN_ENERGY)
+    let pop_hash: u64 = 0x3000_0007_0000_0005u64
+    assert marrow.sim_port_register_full(s, k_pop, 2u16, marrow.PORT_ACCESS_INSERT, pop_hash, 5u32, 100i64, 1_000i64, 0u32)
+    assert marrow.sim_port_register_full(s, k_emp, 2u16, marrow.PORT_ACCESS_INSERT, 0u64, 0u32, 0i64, 1_000i64, 0u32)
+    marrow.sim_set_active_mod_slot(s, SWFT_SLOT_CREATIVE)
+    assert provide { marrow.SimHostV2(s) } { step_creative_power_portbus(cp) } == 1_000i64
+    let .Some(vp) = marrow.sim_port_get(s, k_pop) else { assert false; return }
+    let .Some(ve) = marrow.sim_port_get(s, k_emp) else { assert false; return }
+    assert vp.amount == 600i64 && vp.resource_hash == pop_hash && vp.meta_id == 5u32
+    assert ve.amount == 500i64 && ve.resource_hash == 0x3000_0001_0000_0000u64 && ve.meta_id == 0u32
 }

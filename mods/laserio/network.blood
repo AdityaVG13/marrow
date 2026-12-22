@@ -1295,8 +1295,66 @@ pub fn LaserWorld.redstone_face_changed(w: LaserWorld, node: u32, face: u8) -> b
     (w.face_rs_changed[node.to_u64()] & (1u8 << face)) != 0u8
 }
 
+/// Returns the total unrouted FE currently queued in Phase 4 for `(node, face)`.
+pub fn LaserWorld.queued_push_energy(w: LaserWorld, node: u32, face: u8) -> i64 {
+    if !LaserWorld.is_alive(w, node) || face >= graph.DIR_COUNT {
+        return 0i64
+    }
+    let total: i64 = 0i64
+    let i: u64 = 0u64
+    while i < w.push_nodes.len() {
+        if w.push_nodes[i] == node && w.push_faces[i] == face && w.push_amounts[i] > 0i64 {
+            total = resource.sat_add_i64(total, w.push_amounts[i])
+        }
+        i += 1u64
+    }
+    total
+}
+
+/// Returns the total unrouted FE currently queued in Phase 4 across all alive nodes.
+pub fn LaserWorld.queued_push_energy_total(w: LaserWorld) -> i64 {
+    let total: i64 = 0i64
+    let i: u64 = 0u64
+    while i < w.push_nodes.len() {
+        let amt: i64 = w.push_amounts[i]
+        if amt > 0i64 && LaserWorld.is_alive(w, w.push_nodes[i]) {
+            total = resource.sat_add_i64(total, amt)
+        }
+        i += 1u64
+    }
+    total
+}
+
+/// Compacts the Phase 4 direct push-through energy queue to its first `keep` entries.
+priv fn compact_push_queue(mut w: LaserWorld, keep: u64) {
+    while w.push_nodes.len() > keep {
+        let _: u32 = try { w.push_nodes.pop()? } catch { std.NotFound { .. } => 0u32 }
+        let _: u8 = try { w.push_faces.pop()? } catch { std.NotFound { .. } => 0u8 }
+        let _: i64 = try { w.push_amounts.pop()? } catch { std.NotFound { .. } => 0i64 }
+    }
+}
+
+/// Resolves the adjacent source inventory ID touching `(node, face)` on the opposite side.
+priv fn find_face_source_inv(w: LaserWorld, node: u32, face: u8) -> u32 {
+    let nu: u64 = node.to_u64()
+    let dim: i32 = w.grid.node_dim[nu]
+    let tpos: u64 = graph.offset_pos(w.grid.node_pos[nu], face)
+    let tside: u8 = graph.dir_opposite(face)
+    let dp: world_pool.DimPos = dim_pos_from_packed(dim, tpos)
+    match world_pool.WorldPool.get_at(w.ext_port_pool, dp) {
+        .Some(h) => match world_pool.WorldPool.dense_of(w.ext_port_pool, h) {
+            .Some(pi) => if tside < graph.DIR_COUNT { w.port_sides[pi.to_u64()][tside.to_u64()] } else { PORT_NONE },
+            .None => PORT_NONE,
+        },
+        .None => PORT_NONE,
+    }
+}
+
 /// Queues direct push-through FE from an adjacent generator into `(node, face)` for Phase 4.
-/// Only accepts FE when at least one enabled `Extract` `CardEnergy` sits on `(node, face)`.
+/// Only accepts FE when at least one enabled `Extract` `CardEnergy` sits on `(node, face)`,
+/// bounded by the remaining face extract capacity after subtracting any already-queued FE.
+/// Unaccepted remainder during Phase 4 is returned to the adjacent source when possible or
+/// retained in the queue for subsequent ticks rather than voided.
 pub fn LaserWorld.push_energy_to_face(mut w: LaserWorld, node: u32, face: u8, amount: i64) -> i64 {
     if amount <= 0i64 || !LaserWorld.is_loaded(w, node) || face >= graph.DIR_COUNT {
         return 0i64
@@ -1310,7 +1368,7 @@ pub fn LaserWorld.push_energy_to_face(mut w: LaserWorld, node: u32, face: u8, am
     let s: u64 = 0u64
     while s < SLOTS_PER_FACE {
         let c: CardConfig = w.cards[fbase + s]
-        if c.kind == CARD_ENERGY && c.mode == MODE_EXTRACT && c.enabled != 0u8 {
+        if c.kind == CARD_ENERGY && c.mode == MODE_EXTRACT && c.enabled != 0u8 && c.extract_amt > 0i64 {
             cap = resource.sat_add_i64(cap, c.extract_amt)
         }
         s += 1u64
@@ -1318,10 +1376,30 @@ pub fn LaserWorld.push_energy_to_face(mut w: LaserWorld, node: u32, face: u8, am
     if cap <= 0i64 {
         return 0i64
     }
-    let accept: i64 = if amount < cap { amount } else { cap }
-    w.push_nodes.push(node)
-    w.push_faces.push(face)
-    w.push_amounts.push(accept)
+    let already: i64 = 0i64
+    let existing_idx: u64 = w.push_nodes.len()
+    let qi: u64 = 0u64
+    while qi < w.push_nodes.len() {
+        if w.push_nodes[qi] == node && w.push_faces[qi] == face && w.push_amounts[qi] > 0i64 {
+            if existing_idx == w.push_nodes.len() {
+                existing_idx = qi
+            }
+            already = resource.sat_add_i64(already, w.push_amounts[qi])
+        }
+        qi += 1u64
+    }
+    if already >= cap {
+        return 0i64
+    }
+    let room: i64 = cap - already
+    let accept: i64 = if amount < room { amount } else { room }
+    if existing_idx < w.push_nodes.len() {
+        w.push_amounts[existing_idx] = resource.sat_add_i64(w.push_amounts[existing_idx], accept)
+    } else {
+        w.push_nodes.push(node)
+        w.push_faces.push(face)
+        w.push_amounts.push(accept)
+    }
     accept
 }
 
@@ -3025,97 +3103,113 @@ pub fn LaserWorld.step(
 
     // Phase 4: Flush direct push-through FE received on faces with enabled Extract CardEnergy.
     let pn: u64 = w.push_nodes.len()
+    let keep_i: u64 = 0u64
     let pi: u64 = 0u64
     while pi < pn {
         let pnode: u32 = w.push_nodes[pi]
         let pface: u8 = w.push_faces[pi]
         let pamt: i64 = w.push_amounts[pi]
-        if pamt > 0i64 && LaserWorld.is_loaded(w, pnode) && pface < graph.DIR_COUNT {
-            let cid: u32 = graph.GridManager.component_of(w.grid, pnode)
-            let base: u32 = w.node_card_base[pnode.to_u64()]
-            if cid != graph.COMP_NONE && base != NODE_NONE {
-                let cu: u64 = cid.to_u64()
-                let rem: i64 = pamt
-                let fbase: u64 = base.to_u64() + pface.to_u64() * SLOTS_PER_FACE
-                let s: u64 = 0u64
-                while s < SLOTS_PER_FACE && rem > 0i64 {
-                    let c: CardConfig = w.cards[fbase + s]
-                    if c.kind == CARD_ENERGY && c.mode == MODE_EXTRACT && c.enabled != 0u8 && c.router_ep != ROUTER_EP_NONE {
-                        let ch_u: u64 = c.channel.to_u64()
-                        let ch_lo: u32 = w.routers[DOMAIN_ENERGY].comps[cu].router.chan_ptr[ch_u]
-                        let ch_hi: u32 = w.routers[DOMAIN_ENERGY].comps[cu].router.chan_ptr[ch_u + 1u64]
-                        if ch_lo < ch_hi {
-                            let nu64: u64 = pnode.to_u64()
-                            let rcnt: u64 = collect_routes_for_channel(
-                                w.grid,
-                                mut w.routers[DOMAIN_ENERGY].comps[cu],
-                                c.router_ep,
-                                w.grid.node_dim[nu64],
-                                w.grid.node_pos[nu64],
-                                c.round_robin,
-                                c.rr_cursor,
-                                mut routes,
-                            )
-                            let (tdim, tpos, tside, tid) = resolve_target(
-                                w.grid,
-                                w.ext_port_pool,
-                                w.port_sides.view_of(),
-                                pnode,
-                                pface,
-                                c,
-                            )
-                            let ask: i64 = if rem < c.extract_amt { rem } else { c.extract_amt }
-                            let ek: resource.ResourceKey = energy_key()
-                            let planned: i64 = plan_push_targets(
-                                w.grid,
-                                w.ext_port_pool,
-                                w.port_sides.view_of(),
-                                w.cards.view_of(),
-                                w.filters,
-                                w.catalog,
-                                meta,
-                                w.routers[DOMAIN_ENERGY].comps[cu],
-                                mut invs,
-                                tdim,
-                                tpos,
-                                tside,
-                                tid,
-                                CARD_ENERGY,
-                                c.round_robin,
-                                ek,
-                                ask,
-                                routes,
-                                rcnt,
-                                mut plan_inv,
-                                mut plan_amt,
-                            )
-                            if planned > 0i64 {
-                                let p4_adv: u32 = rr_advance_for_plan(w.routers[DOMAIN_ENERGY].comps[cu], routes, rcnt, plan_amt)
-                                let put: i64 = commit_insert_into_plan(mut invs, ek, rcnt, plan_inv, plan_amt)
-                                rem -= put
-                                stats.units_moved = resource.sat_add_i64(stats.units_moved, put)
-                                if put > 0i64 {
-                                    if c.round_robin != RR_FALSE {
-                                        let next_c: u32 = wrap_add_u32(c.rr_cursor, p4_adv)
-                                        w.cards[fbase + s].rr_cursor = next_c
-                                        if c.router_ep.to_u64() < w.routers[DOMAIN_ENERGY].comps[cu].router.rr_cursor.len() {
-                                            w.routers[DOMAIN_ENERGY].comps[cu].router.rr_cursor[c.router_ep.to_u64()] = next_c
+        if pamt > 0i64 && LaserWorld.is_alive(w, pnode) && pface < graph.DIR_COUNT {
+            let rem: i64 = pamt
+            if LaserWorld.is_loaded(w, pnode) {
+                let ek: resource.ResourceKey = energy_key()
+                let cid: u32 = graph.GridManager.component_of(w.grid, pnode)
+                let base: u32 = w.node_card_base[pnode.to_u64()]
+                if cid != graph.COMP_NONE && base != NODE_NONE {
+                    let cu: u64 = cid.to_u64()
+                    let fbase: u64 = base.to_u64() + pface.to_u64() * SLOTS_PER_FACE
+                    let s: u64 = 0u64
+                    while s < SLOTS_PER_FACE && rem > 0i64 {
+                        let c: CardConfig = w.cards[fbase + s]
+                        if c.kind == CARD_ENERGY && c.mode == MODE_EXTRACT && c.enabled != 0u8 && c.router_ep != ROUTER_EP_NONE {
+                            let ch_u: u64 = c.channel.to_u64()
+                            let ch_lo: u32 = w.routers[DOMAIN_ENERGY].comps[cu].router.chan_ptr[ch_u]
+                            let ch_hi: u32 = w.routers[DOMAIN_ENERGY].comps[cu].router.chan_ptr[ch_u + 1u64]
+                            if ch_lo < ch_hi {
+                                let nu64: u64 = pnode.to_u64()
+                                let rcnt: u64 = collect_routes_for_channel(
+                                    w.grid,
+                                    mut w.routers[DOMAIN_ENERGY].comps[cu],
+                                    c.router_ep,
+                                    w.grid.node_dim[nu64],
+                                    w.grid.node_pos[nu64],
+                                    c.round_robin,
+                                    c.rr_cursor,
+                                    mut routes,
+                                )
+                                let (tdim, tpos, tside, tid) = resolve_target(
+                                    w.grid,
+                                    w.ext_port_pool,
+                                    w.port_sides.view_of(),
+                                    pnode,
+                                    pface,
+                                    c,
+                                )
+                                let ask: i64 = if rem < c.extract_amt { rem } else { c.extract_amt }
+                                let planned: i64 = plan_push_targets(
+                                    w.grid,
+                                    w.ext_port_pool,
+                                    w.port_sides.view_of(),
+                                    w.cards.view_of(),
+                                    w.filters,
+                                    w.catalog,
+                                    meta,
+                                    w.routers[DOMAIN_ENERGY].comps[cu],
+                                    mut invs,
+                                    tdim,
+                                    tpos,
+                                    tside,
+                                    tid,
+                                    CARD_ENERGY,
+                                    c.round_robin,
+                                    ek,
+                                    ask,
+                                    routes,
+                                    rcnt,
+                                    mut plan_inv,
+                                    mut plan_amt,
+                                )
+                                if planned > 0i64 {
+                                    let p4_adv: u32 = rr_advance_for_plan(w.routers[DOMAIN_ENERGY].comps[cu], routes, rcnt, plan_amt)
+                                    let put_raw: i64 = commit_insert_into_plan(mut invs, ek, rcnt, plan_inv, plan_amt)
+                                    let put: i64 = if put_raw <= 0i64 { 0i64 } else if put_raw < rem { put_raw } else { rem }
+                                    rem -= put
+                                    stats.units_moved = resource.sat_add_i64(stats.units_moved, put)
+                                    if put > 0i64 {
+                                        if c.round_robin != RR_FALSE {
+                                            let next_c: u32 = wrap_add_u32(c.rr_cursor, p4_adv)
+                                            w.cards[fbase + s].rr_cursor = next_c
+                                            if c.router_ep.to_u64() < w.routers[DOMAIN_ENERGY].comps[cu].router.rr_cursor.len() {
+                                                w.routers[DOMAIN_ENERGY].comps[cu].router.rr_cursor[c.router_ep.to_u64()] = next_c
+                                            }
                                         }
+                                        stats.transfers_done += 1u32
                                     }
-                                    stats.transfers_done += 1u32
                                 }
                             }
                         }
+                        s += 1u64
                     }
-                    s += 1u64
                 }
+                if rem > 0i64 {
+                    let src_inv: u32 = find_face_source_inv(w, pnode, pface)
+                    if src_inv != PORT_NONE && src_inv.to_u64() < invs.len() {
+                        let back_raw: i64 = resource.Inventory.insert(mut invs[src_inv.to_u64()], ek, rem, false)
+                        let back: i64 = if back_raw <= 0i64 { 0i64 } else if back_raw < rem { back_raw } else { rem }
+                        rem -= back
+                    }
+                }
+            }
+            if rem > 0i64 {
+                w.push_nodes[keep_i] = pnode
+                w.push_faces[keep_i] = pface
+                w.push_amounts[keep_i] = rem
+                keep_i += 1u64
             }
         }
         pi += 1u64
     }
-    w.push_nodes.clear()
-    w.push_faces.clear()
-    w.push_amounts.clear()
+    compact_push_queue(mut w, keep_i)
 
     w.tick_count += 1u64
     stats
@@ -4545,76 +4639,95 @@ pub fn LaserWorld.step_live(mut w: LaserWorld, meta: component.ComponentInternTa
     }
 
     // Phase 4: Flush queued direct energy push-through transfers.
+    let pn: u64 = w.push_nodes.len()
+    let keep_i: u64 = 0u64
     let pi: u64 = 0u64
-    while pi < w.push_nodes.len() {
+    while pi < pn {
         let pnode: u32 = w.push_nodes[pi]
         let pface: u8 = w.push_faces[pi]
         let pamt: i64 = w.push_amounts[pi]
-        if pamt > 0i64 && LaserWorld.is_loaded(w, pnode) && pface < graph.DIR_COUNT {
-            let cid: u32 = graph.GridManager.component_of(w.grid, pnode)
-            let base: u32 = w.node_card_base[pnode.to_u64()]
-            if cid != graph.COMP_NONE && base != NODE_NONE {
-                let cu: u64 = cid.to_u64()
-                let rem: i64 = pamt
-                let fbase: u64 = base.to_u64() + pface.to_u64() * SLOTS_PER_FACE
-                let s: u64 = 0u64
-                while s < SLOTS_PER_FACE && rem > 0i64 {
-                    let c: CardConfig = w.cards[fbase + s]
-                    if c.kind == CARD_ENERGY && c.mode == MODE_EXTRACT && c.enabled != 0u8 && c.router_ep != ROUTER_EP_NONE {
-                        let nu64: u64 = pnode.to_u64()
-                        let rcnt: u64 = collect_routes_for_channel(
-                            w.grid, mut w.routers[DOMAIN_ENERGY].comps[cu], c.router_ep,
-                            w.grid.node_dim[nu64], w.grid.node_pos[nu64], c.round_robin, c.rr_cursor, mut routes,
-                        )
-                        let sdim: i32 = w.grid.node_dim[nu64]
-                        let spos: u64 = graph.offset_pos(w.grid.node_pos[nu64], pface)
-                        let sside: u8 = CardConfig.effective_target_side(c, pface)
-                        let ask: i64 = if rem < c.extract_amt { rem } else { c.extract_amt }
-                        let ek: resource.ResourceKey = energy_key()
-                        let planned: i64 = live_plan_push_targets(
-                            w, meta, DOMAIN_ENERGY, cu, sdim, spos, sside,
-                            CARD_ENERGY, c.round_robin, ek, ask, routes, rcnt,
-                            mut plan_dim, mut plan_pos, mut plan_side, mut plan_amt,
-                        )
-                        if planned > 0i64 {
-                            let p4_adv: u32 = rr_advance_for_plan(w.routers[DOMAIN_ENERGY].comps[cu], routes, rcnt, plan_amt)
-                            let p4_moved: i64 = 0i64
-                            let ri: u64 = 0u64
-                            while ri < rcnt && ri < MAX_PLANNED_ROUTES && rem > 0i64 {
-                                let pa: i64 = plan_amt[ri]
-                                if pa > 0i64 {
-                                    let send: i64 = if pa < rem { pa } else { rem }
-                                    let (dx, dy, dz) = graph.unpack_pos(plan_pos[ri])
-                                    let put: marrow.TransferResult = marrow.World.storage_transfer(
-                                        plan_dim[ri], dx, dy, dz, plan_side[ri], ek, send, false,
-                                    )
-                                    if put.moved > 0i64 {
-                                        rem -= put.moved
-                                        p4_moved += put.moved
-                                        stats.units_moved = resource.sat_add_i64(stats.units_moved, put.moved)
-                                        stats.transfers_done += 1u32
+        if pamt > 0i64 && LaserWorld.is_alive(w, pnode) && pface < graph.DIR_COUNT {
+            let rem: i64 = pamt
+            if LaserWorld.is_loaded(w, pnode) {
+                let nu64: u64 = pnode.to_u64()
+                let sdim: i32 = w.grid.node_dim[nu64]
+                let spos: u64 = graph.offset_pos(w.grid.node_pos[nu64], pface)
+                let ek: resource.ResourceKey = energy_key()
+                let cid: u32 = graph.GridManager.component_of(w.grid, pnode)
+                let base: u32 = w.node_card_base[nu64]
+                if cid != graph.COMP_NONE && base != NODE_NONE {
+                    let cu: u64 = cid.to_u64()
+                    let fbase: u64 = base.to_u64() + pface.to_u64() * SLOTS_PER_FACE
+                    let s: u64 = 0u64
+                    while s < SLOTS_PER_FACE && rem > 0i64 {
+                        let c: CardConfig = w.cards[fbase + s]
+                        if c.kind == CARD_ENERGY && c.mode == MODE_EXTRACT && c.enabled != 0u8 && c.router_ep != ROUTER_EP_NONE {
+                            let rcnt: u64 = collect_routes_for_channel(
+                                w.grid, mut w.routers[DOMAIN_ENERGY].comps[cu], c.router_ep,
+                                sdim, w.grid.node_pos[nu64], c.round_robin, c.rr_cursor, mut routes,
+                            )
+                            let sside: u8 = CardConfig.effective_target_side(c, pface)
+                            let ask: i64 = if rem < c.extract_amt { rem } else { c.extract_amt }
+                            let planned: i64 = live_plan_push_targets(
+                                w, meta, DOMAIN_ENERGY, cu, sdim, spos, sside,
+                                CARD_ENERGY, c.round_robin, ek, ask, routes, rcnt,
+                                mut plan_dim, mut plan_pos, mut plan_side, mut plan_amt,
+                            )
+                            if planned > 0i64 {
+                                let p4_adv: u32 = rr_advance_for_plan(w.routers[DOMAIN_ENERGY].comps[cu], routes, rcnt, plan_amt)
+                                let p4_moved: i64 = 0i64
+                                let ri: u64 = 0u64
+                                while ri < rcnt && ri < MAX_PLANNED_ROUTES && rem > 0i64 {
+                                    let pa: i64 = plan_amt[ri]
+                                    if pa > 0i64 {
+                                        let send: i64 = if pa < rem { pa } else { rem }
+                                        let (dx, dy, dz) = graph.unpack_pos(plan_pos[ri])
+                                        let put: marrow.TransferResult = marrow.World.storage_transfer(
+                                            plan_dim[ri], dx, dy, dz, plan_side[ri], ek, send, false,
+                                        )
+                                        if put.moved > 0i64 {
+                                            let moved: i64 = if put.moved < rem { put.moved } else { rem }
+                                            rem -= moved
+                                            p4_moved += moved
+                                            stats.units_moved = resource.sat_add_i64(stats.units_moved, moved)
+                                            stats.transfers_done += 1u32
+                                        }
                                     }
+                                    ri += 1u64
                                 }
-                                ri += 1u64
-                            }
-                            if p4_moved > 0i64 && c.round_robin != RR_FALSE {
-                                let next_c: u32 = wrap_add_u32(c.rr_cursor, p4_adv)
-                                w.cards[fbase + s].rr_cursor = next_c
-                                if c.router_ep.to_u64() < w.routers[DOMAIN_ENERGY].comps[cu].router.rr_cursor.len() {
-                                    w.routers[DOMAIN_ENERGY].comps[cu].router.rr_cursor[c.router_ep.to_u64()] = next_c
+                                if p4_moved > 0i64 && c.round_robin != RR_FALSE {
+                                    let next_c: u32 = wrap_add_u32(c.rr_cursor, p4_adv)
+                                    w.cards[fbase + s].rr_cursor = next_c
+                                    if c.router_ep.to_u64() < w.routers[DOMAIN_ENERGY].comps[cu].router.rr_cursor.len() {
+                                        w.routers[DOMAIN_ENERGY].comps[cu].router.rr_cursor[c.router_ep.to_u64()] = next_c
+                                    }
                                 }
                             }
                         }
+                        s += 1u64
                     }
-                    s += 1u64
                 }
+                if rem > 0i64 {
+                    let (sx, sy, sz) = graph.unpack_pos(spos)
+                    let ret: marrow.TransferResult = marrow.World.storage_transfer(
+                        sdim, sx, sy, sz, graph.dir_opposite(pface), ek, rem, false,
+                    )
+                    if ret.moved > 0i64 {
+                        let back: i64 = if ret.moved < rem { ret.moved } else { rem }
+                        rem -= back
+                    }
+                }
+            }
+            if rem > 0i64 {
+                w.push_nodes[keep_i] = pnode
+                w.push_faces[keep_i] = pface
+                w.push_amounts[keep_i] = rem
+                keep_i += 1u64
             }
         }
         pi += 1u64
     }
-    w.push_nodes.clear()
-    w.push_faces.clear()
-    w.push_amounts.clear()
+    compact_push_queue(mut w, keep_i)
 
     w.tick_count += 1u64
     stats

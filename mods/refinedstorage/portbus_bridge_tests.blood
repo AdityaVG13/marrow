@@ -935,3 +935,185 @@ test "portbus_bridge_shared_crafters_ext_void_fluid_and_iface_clear" {
     assert pbt_port_amt(sim, k_bl) == 0i64
     assert storage.StorageNetwork.get(w.storage, stone) == 18i64
 }
+
+test "portbus_bridge_ext_storage_split_domain_permissions" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    let iron: resource.ResourceKey = pbt_item(70u32)
+    let water: resource.ResourceKey = pbt_fluid(71u32)
+    let bkt: i64 = resource.FLUID_UNITS_PER_BUCKET
+    let (w, _, _): (RsWorld, u32, u32) = pbt_basic_world(1000i64, 16i64 * bkt)
+
+    // Same neighbor block at (1, 64, 90): insert-only item port beside extract-only fluid port.
+    let k_item: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 1i32, 64i32, 90i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ITEM)
+    let k_fluid: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 1i32, 64i32, 90i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_FLUID)
+    assert marrow.sim_port_register_full(sim, k_item, SLOT_EIO, marrow.PORT_ACCESS_INSERT, iron.bits, 0u32, 20i64, 64i64, 0u32)
+    assert marrow.sim_port_register_full(sim, k_fluid, SLOT_MEK, marrow.PORT_ACCESS_EXTRACT, water.bits, 0u32, 4i64 * bkt, 8i64 * bkt, 0u32)
+
+    let ext: u32 = RsNodePool.add_external_storage(mut w.nodes, 0i32, 0i32, 64i32, 90i32, RS_COLOR_GRAY, RS_NO_PAYLOAD, RS_NO_PAYLOAD, 50i32, storage.ACCESS_BOTH)
+    assert RsNodePool.set_node_facing(mut w.nodes, ext, world_pool.FACE_EAST)
+
+    let sync: RsPortBusSync = RsPortBusSync.new()
+    marrow.sim_set_active_mod_slot(sim, SLOT_RS2)
+    let _ = provide { marrow.SimHostV2(sim) } { rs_step_portbus_io(mut w, mut sync) }
+
+    // Item port is insert-only: must NOT become extractable just because fluid is extractable.
+    assert storage.StorageNetwork.get(w.storage, iron) == 20i64
+    assert storage.StorageNetwork.extract(mut w.storage, iron, 5i64, true, false) == 0i64
+    assert storage.StorageNetwork.insert(mut w.storage, iron, 10i64, false) == 10i64
+
+    // Fluid port is extract-only: extractable, and inserts must NOT enter the fluid port (go to disk).
+    assert storage.StorageNetwork.get(w.storage, water) == 4i64 * bkt
+    assert storage.StorageNetwork.extract(mut w.storage, water, bkt, true, false) == bkt
+    assert storage.StorageNetwork.insert(mut w.storage, water, 2i64 * bkt, false) == 2i64 * bkt
+
+    let _ = provide { marrow.SimHostV2(sim) } { rs_step_portbus_io(mut w, mut sync) }
+    assert pbt_port_amt(sim, k_item) == 30i64
+    assert pbt_port_amt(sim, k_fluid) == 3i64 * bkt
+
+    // Intersecting with node ACCESS_INSERT_ONLY turns fluid effective access to 0 (neither insert nor extract).
+    assert RsWorld.set_external_storage_access(mut w, ext, storage.ACCESS_INSERT_ONLY)
+    let _ = provide { marrow.SimHostV2(sim) } { rs_step_portbus_io(mut w, mut sync) }
+    assert storage.StorageNetwork.extract(mut w.storage, iron, 1i64, true, false) == 0i64
+    // Only the 2 buckets on the disk are extractable, not the 3 buckets in the external tank.
+    assert storage.StorageNetwork.extract(mut w.storage, water, 10i64 * bkt, true, false) == 2i64 * bkt
+    let _ = provide { marrow.SimHostV2(sim) } { rs_step_portbus_io(mut w, mut sync) }
+    assert pbt_port_amt(sim, k_fluid) == 3i64 * bkt
+
+    // Removing ExternalStorage unmounts BOTH domain ExternalSources cleanly (no ghost items/fluids).
+    assert RsNodePool.remove_node(mut w.nodes, ext)
+    let _ = provide { marrow.SimHostV2(sim) } { rs_step_portbus_io(mut w, mut sync) }
+    assert storage.StorageNetwork.get(w.storage, iron) == 0i64
+    assert storage.StorageNetwork.get(w.storage, water) == 0i64
+    assert w.storage.ext_sources.len() == 0u64
+}
+
+test "portbus_bridge_confirmed_physical_debits_no_dupes" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    let copper: resource.ResourceKey = pbt_item(72u32)
+    let brine: resource.ResourceKey = pbt_fluid(73u32)
+    let bkt: i64 = resource.FLUID_UNITS_PER_BUCKET
+    let (w, _, _): (RsWorld, u32, u32) = pbt_basic_world(1000i64, 16i64 * bkt)
+
+    // Seed disk with 2 copper; external barrel holds 10 copper (higher priority, so extracted first/shared).
+    assert storage.StorageNetwork.insert(mut w.storage, copper, 2i64, false) == 2i64
+    let k_src: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 1i32, 64i32, 95i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ITEM)
+    let k_fsrc: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 1i32, 64i32, 95i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_FLUID)
+    assert marrow.sim_port_register_full(sim, k_src, SLOT_EIO, marrow.PORT_ACCESS_BOTH, copper.bits, 0u32, 10i64, 64i64, 0u32)
+    assert marrow.sim_port_register_full(sim, k_fsrc, SLOT_MEK, marrow.PORT_ACCESS_BOTH, brine.bits, 0u32, 5i64 * bkt, 8i64 * bkt, 0u32)
+
+    let ext: u32 = RsNodePool.add_external_storage(mut w.nodes, 0i32, 0i32, 64i32, 95i32, RS_COLOR_GRAY, RS_NO_PAYLOAD, RS_NO_PAYLOAD, 50i32, storage.ACCESS_BOTH)
+    assert RsNodePool.set_node_facing(mut w.nodes, ext, world_pool.FACE_EAST)
+
+    // Exporter facing an empty sink at (1, 64, 96).
+    let k_dst: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 1i32, 64i32, 96i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ITEM)
+    assert marrow.sim_port_register_full(sim, k_dst, SLOT_MEK, marrow.PORT_ACCESS_BOTH, 0u64, 0u32, 0i64, 64i64, 0u32)
+    let exp: u32 = RsNodePool.add_exporter(mut w.nodes, 0i32, 0i32, 64i32, 96i32, RS_COLOR_GRAY, RS_NO_PAYLOAD)
+    assert RsNodePool.set_node_facing(mut w.nodes, exp, world_pool.FACE_EAST)
+    let ef: resource.ResourceFilter = resource.ResourceFilter.new(resource.FilterMode.Whitelist)
+    resource.ResourceFilter.add_key(mut ef, copper)
+    assert RsNodePool.set_exporter_filter(mut w.nodes, exp, move ef)
+    let up: UpgradeSet = UpgradeSet.empty()
+    up.stack = true
+    assert RsWorld.apply_node_upgrades(mut w, exp, up)
+
+    let sync: RsPortBusSync = RsPortBusSync.new()
+    marrow.sim_set_active_mod_slot(sim, SLOT_RS2)
+    // Sync snapshot without running exporter yet.
+    provide { marrow.SimHostV2(sim) } {
+        rpb_ensure_sync_capacities(mut sync, w.nodes)
+        let st0: RsPortBusTickStats = RsPortBusTickStats.empty()
+        rpb_sync_external_storages(mut w, mut sync, mut st0)
+    }
+    assert storage.StorageNetwork.get(w.storage, copper) == 12i64
+
+    // Simulate external mod draining 7 of 10 copper before exporter executes (only 3 left physically).
+    assert marrow.sim_port_register_full(sim, k_src, SLOT_EIO, marrow.PORT_ACCESS_BOTH, copper.bits, 0u32, 3i64, 64i64, 0u32)
+    let st_exp: RsPortBusTickStats = RsPortBusTickStats.empty()
+    provide { marrow.SimHostV2(sim) } {
+        rpb_step_exporters(mut w, mut sync, mut st_exp)
+    }
+    // Only physically confirmed debit (2 disk + 3 barrel = 5) is exported, never 12!
+    assert st_exp.items_exported == 5i64
+    assert pbt_port_amt(sim, k_dst) == 5i64
+    assert pbt_port_amt(sim, k_src) == 0i64
+    assert storage.StorageNetwork.get(w.storage, copper) == 0i64
+
+    // Zero-debit case: fluid source becomes locked mid-tick -> 0 confirmed debit and snapshot reconciled.
+    assert marrow.sim_port_register_full(sim, k_fsrc, SLOT_MEK, marrow.PORT_ACCESS_BOTH, brine.bits, 0u32, 5i64 * bkt, 8i64 * bkt, marrow.PORT_FLAG_LOCKED)
+    let got_f: i64 = provide { marrow.SimHostV2(sim) } {
+        let stf: RsPortBusTickStats = RsPortBusTickStats.empty()
+        rpb_extract_confirmed(mut w, mut sync, brine, 4i64 * bkt, mut stf)
+    }
+    assert got_f == 0i64
+    assert pbt_port_amt(sim, k_fsrc) == 5i64 * bkt
+    // Snapshot was refreshed on 0 debit, clamping locked port to non-extractable while keeping count visible.
+    assert storage.StorageNetwork.get(w.storage, brine) == 5i64 * bkt
+    assert storage.StorageNetwork.extract(mut w.storage, brine, bkt, true, false) == 0i64
+}
+
+test "portbus_bridge_interface_break_rescues_actual_external_deposits" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    let diamond: resource.ResourceKey = pbt_item(74u32)
+    let coal: resource.ResourceKey = pbt_item(75u32)
+    let lava: resource.ResourceKey = pbt_fluid(76u32)
+    let bkt: i64 = resource.FLUID_UNITS_PER_BUCKET
+    let (w, _, _): (RsWorld, u32, u32) = pbt_basic_world(1000i64, 16i64 * bkt)
+    assert storage.StorageNetwork.insert(mut w.storage, coal, 10i64, false) == 10i64
+
+    let iface: u32 = RsNodePool.add_interface(mut w.nodes, 0i32, 0i32, 64i32, 99i32)
+    assert RsNodePool.set_interface_export_slot(mut w.nodes, iface, 0u64, .Some(resource.stack_new(coal, 4i64)))
+    let k_if_i: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 0i32, 64i32, 99i32, RS_PORT_ENDPOINT_FACE, marrow.PORT_DOMAIN_ITEM)
+    let k_if_f: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 0i32, 64i32, 99i32, RS_PORT_ENDPOINT_FACE, marrow.PORT_DOMAIN_FLUID)
+
+    let sync: RsPortBusSync = RsPortBusSync.new()
+    marrow.sim_set_active_mod_slot(sim, SLOT_RS2)
+    let _ = provide { marrow.SimHostV2(sim) } { rs_step_portbus_io(mut w, mut sync) }
+    assert pbt_port_amt(sim, k_if_i) == 4i64
+    assert storage.StorageNetwork.get(w.storage, coal) == 6i64
+
+    // External mod pushes 9 extra coal on top of the 4 locally staged (13 total) AND 3 buckets lava
+    // into the previously empty fluid endpoint right before the Interface is broken!
+    marrow.sim_set_active_mod_slot(sim, SLOT_MEK)
+    provide { marrow.SimHostV2(sim) } {
+        assert marrow.WorldWrite.port_insert(0i32, 0i32, 64i32, 99i32, RS_PORT_ENDPOINT_FACE, marrow.PORT_DOMAIN_ITEM, coal.bits, 0u32, 9i64, false) == 9i64
+        assert marrow.WorldWrite.port_insert(0i32, 0i32, 64i32, 99i32, RS_PORT_ENDPOINT_FACE, marrow.PORT_DOMAIN_FLUID, lava.bits, 0u32, 3i64 * bkt, false) == 3i64 * bkt
+    }
+    assert RsNodePool.remove_node(mut w.nodes, iface)
+
+    marrow.sim_set_active_mod_slot(sim, SLOT_RS2)
+    let sb: RsPortBusTickStats = provide { marrow.SimHostV2(sim) } { rs_step_portbus_io(mut w, mut sync) }
+    assert sb.endpoints_unregistered == 2u32
+    assert marrow.sim_port_get(sim, k_if_i).is_none()
+    assert marrow.sim_port_get(sim, k_if_f).is_none()
+    // All 13 coal (6 remaining + 4 staged + 9 external) and 3 buckets lava rescued!
+    assert storage.StorageNetwork.get(w.storage, coal) == 19i64
+    assert storage.StorageNetwork.get(w.storage, lava) == 3i64 * bkt
+
+    // A brand-new foreign barrel placed at the old coordinates afterwards must NOT be drained.
+    assert marrow.sim_port_register_full(sim, k_if_i, SLOT_EIO, marrow.PORT_ACCESS_BOTH, diamond.bits, 0u32, 12i64, 64i64, 0u32)
+    let _ = provide { marrow.SimHostV2(sim) } { rs_step_portbus_io(mut w, mut sync) }
+    assert pbt_port_amt(sim, k_if_i) == 12i64
+    assert storage.StorageNetwork.get(w.storage, diamond) == 0i64
+
+    // Empty Interface with a different-item external deposit right before break (even while network inactive).
+    let iface2: u32 = RsNodePool.add_interface(mut w.nodes, 0i32, 0i32, 64i32, 100i32)
+    let k_if2: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 0i32, 64i32, 100i32, RS_PORT_ENDPOINT_FACE, marrow.PORT_DOMAIN_ITEM)
+    let _ = provide { marrow.SimHostV2(sim) } { rs_sync_portbus_endpoints(mut sync, w) }
+    marrow.sim_set_active_mod_slot(sim, SLOT_EIO)
+    provide { marrow.SimHostV2(sim) } {
+        assert marrow.WorldWrite.port_insert(0i32, 0i32, 64i32, 100i32, RS_PORT_ENDPOINT_FACE, marrow.PORT_DOMAIN_ITEM, diamond.bits, 0u32, 7i64, false) == 7i64
+    }
+    w.network_active = false
+    assert RsNodePool.remove_node(mut w.nodes, iface2)
+    marrow.sim_set_active_mod_slot(sim, SLOT_RS2)
+    let sb2: RsPortBusTickStats = provide { marrow.SimHostV2(sim) } { rs_step_portbus_io(mut w, mut sync) }
+    assert sb2.endpoints_unregistered == 2u32
+    assert marrow.sim_port_get(sim, k_if2).is_none()
+    assert storage.StorageNetwork.get(w.storage, diamond) == 7i64
+}

@@ -1044,14 +1044,10 @@ pub fn encode_card_component_inline(
     meta.intern_patch(patch)
 }
 
-/// Encodes and interns a live `CardConfig` (resolving `card.filter_id` from `pool`) into
-/// `meta` under canonical `MCP1` key `COMP_KEY_CARD_DATA`.
-pub fn encode_card_component(
-    mut meta: component.ComponentInternTable,
-    card: CardConfig,
-    pool: FilterPool,
-) -> Option<u32> {
-    let flt: Option<FilterDef> = if card_supports_filter(card.kind)
+priv const LC_META_MAX_LIVE_IDS: u64 = 0xFFFF_FFFEu64
+
+priv fn lc_resolve_card_filter(card: CardConfig, pool: FilterPool) -> Option<FilterDef> {
+    if card_supports_filter(card.kind)
         && card.filter_id != FILTER_NONE_ID
         && card.filter_id.to_u64() < pool.items.len()
     {
@@ -1060,6 +1056,148 @@ pub fn encode_card_component(
     } else {
         .None
     }
+}
+
+priv fn lc_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Non-destructive batch preflight tracker for `ComponentInternTable` capacity,
+/// accounting for deduplication both against `meta` and within the pending batch.
+priv struct LcMetaPreflight {
+    pub pending: Vec<Vec<u8>>
+    pub add_entries: u64
+    pub add_bytes: u64
+}
+
+priv fn lc_meta_preflight_new() -> LcMetaPreflight {
+    LcMetaPreflight {
+        pending: Vec.new<Vec<u8>>()
+        add_entries: 0u64
+        add_bytes: 0u64
+    }
+}
+
+priv fn lc_meta_preflight_patch(
+    mut pf: LcMetaPreflight,
+    meta: component.ComponentInternTable,
+    patch: component.ComponentPatch,
+) -> bool {
+    let .Some(raw) = component.encode_patch_checked(patch) else {
+        return false
+    }
+    let view: [u8] = raw.view_of()
+    if meta.lookup_id_by_bytes(view).is_some() {
+        return true
+    }
+    let i: u64 = 0u64
+    while i < pf.pending.len() {
+        if lc_bytes_eq(pf.pending[i].view_of(), view) {
+            return true
+        }
+        i += 1u64
+    }
+    let cur_len: u64 = meta.len()
+    let max_entries: u64 = meta.max_entries()
+    let cur_bytes: u64 = meta.live_bytes()
+    let max_bytes: u64 = meta.max_bytes()
+    let need_bytes: u64 = view.len()
+    if cur_len > max_entries || cur_bytes > max_bytes || need_bytes > max_bytes - cur_bytes {
+        return false
+    }
+    if pf.add_entries >= max_entries - cur_len || pf.add_entries >= LC_META_MAX_LIVE_IDS - cur_len {
+        return false
+    }
+    if pf.add_bytes > (max_bytes - cur_bytes) - need_bytes {
+        return false
+    }
+    pf.add_entries += 1u64
+    pf.add_bytes += need_bytes
+    pf.pending.push(move raw)
+    true
+}
+
+priv fn lc_meta_preflight_filter(
+    mut pf: LcMetaPreflight,
+    meta: component.ComponentInternTable,
+    fdef: FilterDef,
+) -> bool {
+    if fdef.kind == FILTER_NONE || fdef.kind > FILTER_KIND_COUNT || lc_filter_is_default(fdef) {
+        return true
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(420u64)
+    lc_write_filter_payload(fdef, mut buf)
+    let patch: component.ComponentPatch = component.ComponentPatch.new()
+    patch.set_key(COMP_KEY_FILTER_DATA, buf.view_of())
+    lc_meta_preflight_patch(mut pf, meta, patch)
+}
+
+priv fn lc_meta_preflight_card_inline(
+    mut pf: LcMetaPreflight,
+    meta: component.ComponentInternTable,
+    card: CardConfig,
+    filter: Option<FilterDef>,
+) -> bool {
+    if CardConfig.is_empty(card) || card.kind > CARD_KIND_COUNT || card_is_default_unconfigured(card, filter) {
+        return true
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    lc_write_card_inline_bytes(card, filter, mut buf)
+    let patch: component.ComponentPatch = component.ComponentPatch.new()
+    patch.set_key(COMP_KEY_CARD_DATA, buf.view_of())
+    lc_meta_preflight_patch(mut pf, meta, patch)
+}
+
+priv fn lc_meta_preflight_card(
+    mut pf: LcMetaPreflight,
+    meta: component.ComponentInternTable,
+    card: CardConfig,
+    pool: FilterPool,
+) -> bool {
+    let flt: Option<FilterDef> = lc_resolve_card_filter(card, pool)
+    lc_meta_preflight_card_inline(mut pf, meta, card, flt)
+}
+
+/// Non-destructively checks whether `fdef` can be encoded and interned into `meta` without
+/// exceeding `ComponentInternTable` limits or mutating `meta`.
+pub fn can_encode_filter_component(
+    meta: component.ComponentInternTable,
+    fdef: FilterDef,
+) -> bool {
+    let pf: LcMetaPreflight = lc_meta_preflight_new()
+    lc_meta_preflight_filter(mut pf, meta, fdef)
+}
+
+/// Non-destructively checks whether `card` (resolving `card.filter_id` from `pool`) can be
+/// encoded and interned into `meta` without exceeding `ComponentInternTable` limits or
+/// mutating `meta`.
+pub fn can_encode_card_component(
+    meta: component.ComponentInternTable,
+    card: CardConfig,
+    pool: FilterPool,
+) -> bool {
+    let pf: LcMetaPreflight = lc_meta_preflight_new()
+    lc_meta_preflight_card(mut pf, meta, card, pool)
+}
+
+/// Encodes and interns a live `CardConfig` (resolving `card.filter_id` from `pool`) into
+/// `meta` under canonical `MCP1` key `COMP_KEY_CARD_DATA`.
+pub fn encode_card_component(
+    mut meta: component.ComponentInternTable,
+    card: CardConfig,
+    pool: FilterPool,
+) -> Option<u32> {
+    let flt: Option<FilterDef> = lc_resolve_card_filter(card, pool)
     encode_card_component_inline(mut meta, card, flt)
 }
 
@@ -1596,15 +1734,72 @@ pub fn sync_node_session_to_world_with_meta(
     let _: bool = LaserWorld.set_face_overclockers(mut w, node, face, oc_cnt)
 }
 
-/// Converts `RemovedNodeDrops` from breaking a `LaserNode` (or connector) into `SlotStack`s
-/// with full `MCP1` `meta_id` payloads for every installed card (preserving settings,
-/// embedded filters, and `OverclockerCard`s) plus the block item and `OverclockerNode`s.
-pub fn encode_removed_node_drops(
+/// Non-destructively checks whether every configured card in `drops` can be encoded and
+/// interned into `meta` without loss (accounting for deduplication against `meta` and within
+/// `drops`). Never mutates `meta`.
+pub fn can_encode_removed_node_drops(
+    drops: RemovedNodeDrops,
+    pool: FilterPool,
+    meta: component.ComponentInternTable,
+) -> bool {
+    let pf: LcMetaPreflight = lc_meta_preflight_new()
+    let i: u64 = 0u64
+    while i < drops.cards.len() {
+        let c: CardConfig = drops.cards[i]
+        if card_item_id_for_kind(c.kind) != 0u32 {
+            if !lc_meta_preflight_card(mut pf, meta, c, pool) {
+                return false
+            }
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Non-destructively checks whether every configured card currently installed on `node` in `w`
+/// can be encoded and interned into `meta` before calling destructive `LaserWorld.remove_node`.
+/// Returns `false` if `node` is not alive or if `meta` lacks capacity.
+pub fn can_encode_node_drops(
+    w: LaserWorld,
+    node: u32,
+    meta: component.ComponentInternTable,
+) -> bool {
+    if !LaserWorld.is_alive(w, node) {
+        return false
+    }
+    let pf: LcMetaPreflight = lc_meta_preflight_new()
+    let f: u8 = 0u8
+    while f < graph.DIR_COUNT {
+        let s: u64 = 0u64
+        while s < SLOTS_PER_FACE {
+            let c: CardConfig = LaserWorld.get_card(w, node, f, s)
+            if card_item_id_for_kind(c.kind) != 0u32 {
+                if !lc_meta_preflight_card(mut pf, meta, c, w.filters) {
+                    return false
+                }
+            }
+            s += 1u64
+        }
+        f += 1u8
+    }
+    true
+}
+
+/// Atomically converts `RemovedNodeDrops` into `SlotStack`s with full `MCP1` `meta_id` payloads
+/// for every installed card plus the block item and `OverclockerNode`s.
+///
+/// Returns `.None` and rolls back any newly interned/retained IDs if any configured card fails
+/// to encode or `meta` lacks capacity, never converting a configured card into a blank card.
+pub fn encode_removed_node_drops_checked(
     drops: RemovedNodeDrops,
     pool: FilterPool,
     mut meta: component.ComponentInternTable,
-) -> Vec<storage.SlotStack> {
+) -> Option<Vec<storage.SlotStack>> {
+    if !can_encode_removed_node_drops(drops, pool, meta) {
+        return .None
+    }
     let out: Vec<storage.SlotStack> = Vec.new<storage.SlotStack>()
+    let interned: Vec<u32> = Vec.new<u32>()
     let blk_hash: u64 = mod_block_hash(drops.block_kind.to_u32())
     if blk_hash != 0u64 {
         out.push(storage.SlotStack.new(blk_hash, 1i32, 64i32, component.META_ID_EMPTY))
@@ -1614,9 +1809,16 @@ pub fn encode_removed_node_drops(
         let c: CardConfig = drops.cards[i]
         let iid: u32 = card_item_id_for_kind(c.kind)
         if iid != 0u32 {
-            let mid: u32 = match encode_card_component(mut meta, c, pool) {
-                .Some(id) => id,
-                .None => component.META_ID_EMPTY,
+            let .Some(mid) = encode_card_component(mut meta, c, pool) else {
+                let ri: u64 = 0u64
+                while ri < interned.len() {
+                    let _: bool = meta.release(interned[ri])
+                    ri += 1u64
+                }
+                return .None
+            }
+            if mid != component.META_ID_EMPTY {
+                interned.push(mid)
             }
             out.push(storage.SlotStack.new(mod_item_hash(iid), 1i32, 1i32, mid))
         }
@@ -1635,7 +1837,25 @@ pub fn encode_removed_node_drops(
         }
         f += 1u64
     }
-    out
+    .Some(move out)
+}
+
+/// Converts `RemovedNodeDrops` from breaking a `LaserNode` (or connector) into `SlotStack`s
+/// with full `MCP1` `meta_id` payloads for every installed card (preserving settings,
+/// embedded filters, and `OverclockerCard`s) plus the block item and `OverclockerNode`s.
+///
+/// Returns an empty `Vec` without mutating `meta` if `meta` lacks capacity (never downgrading
+/// a configured card to an unconfigured blank card). Callers performing destructive node removal
+/// should preflight with `can_encode_node_drops` and use `encode_removed_node_drops_checked`.
+pub fn encode_removed_node_drops(
+    drops: RemovedNodeDrops,
+    pool: FilterPool,
+    mut meta: component.ComponentInternTable,
+) -> Vec<storage.SlotStack> {
+    match encode_removed_node_drops_checked(drops, pool, mut meta) {
+        .Some(out) => out,
+        .None => Vec.new<storage.SlotStack>(),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2852,6 +3072,11 @@ pub fn cloner_paste_single_from_holder(
                 return lc_cloner_fail(false)
             }
         }
+        if have_fkind != FILTER_NONE && have_fkind != want_fkind {
+            if !can_encode_filter_component(meta, w.filters.items[have_fid.to_u64()]) {
+                return lc_cloner_fail(false)
+            }
+        }
     }
 
     // Phase 2: commit withdrawal/refund and update target card.
@@ -3015,6 +3240,40 @@ priv fn lc_apply_multi_face_paste(
                 }
             }
             fk += 1u8
+        }
+        let pf: LcMetaPreflight = lc_meta_preflight_new()
+        let pfi: u8 = 0u8
+        while pfi < face_count {
+            let pf_face: u8 = start_face + pfi
+            let psi: u64 = 0u64
+            while psi < SLOTS_PER_FACE {
+                let wc: CardConfig = tpl_cards[pfi.to_u64() * SLOTS_PER_FACE + psi]
+                let hc: CardConfig = LaserWorld.get_card(w, node, pf_face, psi)
+                let same_card: bool = !CardConfig.is_empty(hc) && !CardConfig.is_empty(wc) && hc.kind == wc.kind
+                if !CardConfig.is_empty(hc) && !same_card {
+                    if card_supports_filter(hc.kind) && lc_pool_filter_kind(w.filters, hc.filter_id) != FILTER_NONE {
+                        if !lc_meta_preflight_filter(mut pf, meta, w.filters.items[hc.filter_id.to_u64()]) {
+                            return lc_cloner_fail(false)
+                        }
+                    }
+                    let shell: CardConfig = hc
+                    shell.overclockers = 0u8
+                    shell.filter_id = FILTER_NONE_ID
+                    if !lc_meta_preflight_card_inline(mut pf, meta, shell, .None) {
+                        return lc_cloner_fail(false)
+                    }
+                } else if same_card && card_supports_filter(hc.kind) {
+                    let wf: u8 = if card_supports_filter(wc.kind) { lc_pool_filter_kind(tpl_filters, wc.filter_id) } else { FILTER_NONE }
+                    let hf: u8 = lc_pool_filter_kind(w.filters, hc.filter_id)
+                    if hf != FILTER_NONE && wf != hf {
+                        if !lc_meta_preflight_filter(mut pf, meta, w.filters.items[hc.filter_id.to_u64()]) {
+                            return lc_cloner_fail(false)
+                        }
+                    }
+                }
+                psi += 1u64
+            }
+            pfi += 1u8
         }
     }
 

@@ -1208,3 +1208,58 @@ test "parity_rr_distance_node_oc_stock_exact_chem_and_gating" {
     assert drops.cards.len() == 1u64
     assert drops.face_overclockers[graph.DIR_EAST.to_u64()] == 5u8
 }
+
+test "regression_push_energy_retains_unrouted_and_returns_excess_without_void" {
+    let meta: component.ComponentInternTable = component.ComponentInternTable.new()
+    let w: LaserWorld = LaserWorld.new(4u64)
+    let pa: u64 = graph.pack_pos(0i32, 64i32, 0i32)
+    let pb: u64 = graph.pack_pos(2i32, 64i32, 0i32)
+    let na: u32 = LaserWorld.add_node(mut w, 0i32, pa, .Node, graph.DIR_DOWN)
+    let nb: u32 = LaserWorld.add_node(mut w, 0i32, pb, .Node, graph.DIR_DOWN)
+    assert link_two(mut w, 0i32, pa, 0i32, pb) == .LinkedLocal
+
+    let e_ext: CardConfig = CardConfig.new(CARD_ENERGY)
+    e_ext.mode = MODE_EXTRACT
+    e_ext.extract_amt = 500i64
+    e_ext.tick_speed = 1u16
+    assert LaserWorld.set_card(mut w, na, graph.DIR_WEST, 0u64, e_ext)
+
+    // 1. Offline step: no destination and no source port -> FE stays queued, not cleared; backpressure caps at 500.
+    let invs: Vec<resource.Inventory> = Vec.new<resource.Inventory>()
+    invs.push(resource.Inventory.new(1u64, 1_000i64))
+    invs.push(resource.Inventory.new(1u64, 300i64))
+    assert LaserWorld.push_energy_to_face(mut w, na, graph.DIR_WEST, 400i64) == 400i64
+    let _ = LaserWorld.step(mut w, mut invs, meta)
+    assert LaserWorld.queued_push_energy(w, na, graph.DIR_WEST) == 400i64
+    assert LaserWorld.queued_push_energy_total(w) == 400i64
+    // Only 100 FE headroom remains before hitting extract_amt = 500.
+    assert LaserWorld.push_energy_to_face(mut w, na, graph.DIR_WEST, 300i64) == 100i64
+    assert LaserWorld.queued_push_energy(w, na, graph.DIR_WEST) == 500i64
+
+    // Attach destination with cap 300 -> receives 300, remaining 200 stays queued.
+    let e_ins: CardConfig = CardConfig.new(CARD_ENERGY)
+    e_ins.mode = MODE_INSERT
+    assert LaserWorld.set_card(mut w, nb, graph.DIR_EAST, 0u64, e_ins)
+    assert LaserWorld.set_port(mut w, 0i32, graph.offset_pos(pb, graph.DIR_EAST), 1u32)
+    let _ = LaserWorld.step(mut w, mut invs, meta)
+    assert resource.Inventory.count_of(invs[1u64], energy_key(), true) == 300i64
+    assert LaserWorld.queued_push_energy(w, na, graph.DIR_WEST) == 200i64
+
+    // Attach source port (invs[0], cap 1000) -> excess 200 FE returns to source; total conserved (300 + 200 = 500).
+    assert LaserWorld.set_port(mut w, 0i32, graph.offset_pos(pa, graph.DIR_WEST), 0u32)
+    let _ = LaserWorld.step(mut w, mut invs, meta)
+    assert resource.Inventory.count_of(invs[0u64], energy_key(), true) == 200i64
+    assert resource.Inventory.count_of(invs[1u64], energy_key(), true) == 300i64
+    assert LaserWorld.queued_push_energy(w, na, graph.DIR_WEST) == 0i64
+
+    // 2. Live step_live: unrouted FE is retained when no destination accepts and no source absorbs it.
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let wl: LaserWorld = LaserWorld.new(4u64)
+    let lna: u32 = LaserWorld.add_node(mut wl, 0i32, pa, .Node, graph.DIR_DOWN)
+    assert LaserWorld.set_card(mut wl, lna, graph.DIR_WEST, 0u64, e_ext)
+    assert LaserWorld.push_energy_to_face(mut wl, lna, graph.DIR_WEST, 250i64) == 250i64
+    let _ = provide { marrow.SimHost(sim) } { LaserWorld.step_live(mut wl, meta) }
+    assert LaserWorld.queued_push_energy(wl, lna, graph.DIR_WEST) == 250i64
+    assert LaserWorld.queued_push_energy_total(wl) == 250i64
+}

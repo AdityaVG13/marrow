@@ -712,3 +712,62 @@ test "p0_models_25_18_msh2_64_hooks_mask_card_modes_and_95_key_locale" {
     let .Some(v_wa) = text.locale_get(loc.view_of(), "screen.laserio.wrench") else { assert false; return }
     assert std.bytes.eq(v_wa, "Wrench Alpha")
 }
+
+test "p0_mcp1_full_table_preflight_and_atomic_drop_encoding" {
+    let w: LaserWorld = LaserWorld.new(2u64)
+    let pos: u64 = graph.pack_pos(0i32, 64i32, 0i32)
+    let nid: u32 = LaserWorld.add_node(mut w, 0i32, pos, .Node, graph.DIR_DOWN)
+
+    let c1: CardConfig = CardConfig.new(CARD_ITEM)
+    c1.channel = 5u8
+    c1.priority = 12i16
+    CardConfig.set_overclockers(mut c1, 2u8, DEFAULT_MAX_FE_TICK)
+    let c2: CardConfig = CardConfig.new(CARD_ITEM)
+    c2.channel = 6u8
+    c2.priority = -3i16
+    CardConfig.set_overclockers(mut c2, 1u8, DEFAULT_MAX_FE_TICK)
+    assert LaserWorld.set_card(mut w, nid, graph.DIR_NORTH, 0u64, c1)
+    assert LaserWorld.set_card(mut w, nid, graph.DIR_NORTH, 1u64, c2)
+
+    // Table with room for only 1 entry: single card fits, 2 distinct configured cards do not.
+    let small: component.ComponentInternTable = component.ComponentInternTable.with_limits(1u64, 65_536u64)
+    assert can_encode_card_component(small, c1, w.filters)
+    assert !can_encode_node_drops(w, nid, small)
+    assert small.len() == 0u64
+    assert small.live_bytes() == 0u64
+
+    // Duplicate configured cards share one intern entry and fit in capacity 1.
+    let wd: LaserWorld = LaserWorld.new(2u64)
+    let nd: u32 = LaserWorld.add_node(mut wd, 0i32, pos, .Node, graph.DIR_DOWN)
+    assert LaserWorld.set_card(mut wd, nd, graph.DIR_NORTH, 0u64, c1)
+    assert LaserWorld.set_card(mut wd, nd, graph.DIR_NORTH, 1u64, c1)
+    assert can_encode_node_drops(wd, nd, small)
+    assert small.len() == 0u64
+
+    // Tiny byte cap also fails preflight without mutating meta.
+    let tiny_bytes: component.ComponentInternTable = component.ComponentInternTable.with_limits(16u64, 16u64)
+    assert !can_encode_node_drops(w, nid, tiny_bytes)
+    assert tiny_bytes.len() == 0u64
+
+    // Encoding drops on a table that lacks room returns .None (and empty Vec on unchecked wrapper)
+    // instead of silently stripping card configuration to META_ID_EMPTY, and leaves meta unchanged.
+    let drops: RemovedNodeDrops = LaserWorld.remove_node(mut w, nid)
+    assert !can_encode_removed_node_drops(drops, w.filters, small)
+    assert encode_removed_node_drops_checked(drops, w.filters, mut small).is_none()
+    assert small.len() == 0u64
+    assert small.live_bytes() == 0u64
+    assert encode_removed_node_drops(drops, w.filters, mut small).len() == 0u64
+    assert small.len() == 0u64
+
+    // With capacity 2, checked encoding succeeds and preserves both configured cards.
+    let ok_meta: component.ComponentInternTable = component.ComponentInternTable.with_limits(2u64, 65_536u64)
+    assert can_encode_removed_node_drops(drops, w.filters, ok_meta)
+    let .Some(stacks) = encode_removed_node_drops_checked(drops, w.filters, mut ok_meta) else {
+        assert false
+        return
+    }
+    assert stacks.len() == 3u64
+    assert ok_meta.len() == 2u64
+    assert stacks[1u64].meta_id != component.META_ID_EMPTY
+    assert stacks[2u64].meta_id != component.META_ID_EMPTY
+}
