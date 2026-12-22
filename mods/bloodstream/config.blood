@@ -1,9 +1,10 @@
 namespace bloodstream
 
-// Instant persistent key=value configuration codec (`marrow.bcfg`).
-// Encodes the committed preset (never an uncommitted hover preview), knob
-// multipliers, FX toggles, and transition preferences, and safely ignores
-// unknown, blank, comment, or malformed lines while clamping all values.
+// Instant persistent key=value configuration codec (`bloodstream.bcfg` / `marrow.bcfg`).
+// Encodes the committed preset or external `.zip` shaderpack selection (`source_kind`,
+// never an uncommitted hover preview), GLSL Core target version, profile/option overrides,
+// knob multipliers, FX toggles, and transition preferences, and safely ignores unknown,
+// blank, comment, or malformed lines while clamping all values (last valid value wins).
 
 priv fn clamp_exposure(v: f32) -> f32 { math.clamp_f32(v, 0.25f32, 3.0f32) }
 priv fn clamp_bloom(v: f32) -> f32 { math.clamp_f32(v, 0.0f32, 3.0f32) }
@@ -15,6 +16,32 @@ priv fn clamp_transition_ms(v: f32) -> f32 { math.clamp_f32(v, 150.0f32, 900.0f3
 
 priv fn clamp_pack_idx(idx: u32) -> u32 {
     if idx >= PACK_COUNT { PACK_COUNT - 1u32 } else { idx }
+}
+
+priv fn clamp_target_version(ver: u16) -> u16 {
+    if ver == 0u16 || ver < CORE_GLSL_DEFAULT_VERSION {
+        CORE_GLSL_DEFAULT_VERSION
+    } else if ver > 460u16 {
+        CORE_GLSL_MACOS_VERSION
+    } else {
+        ver
+    }
+}
+
+priv fn is_safe_cfg_token(s: str) -> bool {
+    let raw: [u8] = s
+    if raw.len() == 0u64 || raw.len() > 256u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let c: u8 = raw[i]
+        if c < 0x20u8 || c == 0x7Fu8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
 }
 
 priv fn push_f32_fixed4(mut b: std.bytes.Bytes, raw: f32) {
@@ -58,6 +85,13 @@ priv fn push_kv_bool(mut b: std.bytes.Bytes, key: str, val: bool) {
     b.push_byte('\n')
 }
 
+priv fn push_kv_str(mut b: std.bytes.Bytes, key: str, val: str) {
+    b.push_str(key)
+    b.push_byte('=')
+    b.push_str(val)
+    b.push_byte('\n')
+}
+
 priv fn ascii_lower_byte(c: u8) -> u8 {
     if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
 }
@@ -79,13 +113,7 @@ priv fn eq_icase_lower(a: str, lower_b: str) -> bool {
 }
 
 priv fn parse_bool_opt(raw: str) -> Option<bool> {
-    if eq_icase_lower(raw, "true") || eq_icase_lower(raw, "1") || eq_icase_lower(raw, "yes") || eq_icase_lower(raw, "on") {
-        .Some(true)
-    } else if eq_icase_lower(raw, "false") || eq_icase_lower(raw, "0") || eq_icase_lower(raw, "no") || eq_icase_lower(raw, "off") {
-        .Some(false)
-    } else {
-        .None
-    }
+    bcfg.parse_bool_scalar(raw)
 }
 
 priv fn parse_finite_f32_opt(raw: str) -> Option<f32> {
@@ -106,12 +134,49 @@ priv fn parse_u64_opt(raw: str) -> Option<u64> {
     }
 }
 
-/// Encodes `st`'s persistent settings into canonical `marrow.bcfg` `key=value` text.
-/// Writes `st.committed_pack` as `active_pack` so uncommitted hover previews are not saved.
+priv fn committed_zip_id_for_cfg(st: BloodstreamState) -> str {
+    if st.committed_zip_pack is .Some(zidx) && zidx.to_u64() < st.zip_packs.len() {
+        st.zip_packs[zidx.to_u64()].id.clone()
+    } else if !st.pending_zip_pack_id.is_empty() && st.committed_pack == 0u32 {
+        st.pending_zip_pack_id.clone()
+    } else {
+        ""
+    }
+}
+
+/// Encodes `st`'s persistent settings into canonical `bloodstream.bcfg` / `marrow.bcfg` `key=value` text.
+/// Writes `st.committed_pack` and `committed_source_kind(st)` so uncommitted hover previews are not saved.
 pub fn encode_config(st: BloodstreamState) -> str {
-    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(320u64)
-    b.push_str("# Bloodstream config (marrow.bcfg)\n")
-    push_kv_u64(mut b, "active_pack", clamp_pack_idx(st.committed_pack).to_u64())
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(420u64)
+    b.push_str("# Bloodstream config (bloodstream.bcfg)\n")
+    let kind: PackSourceKind = committed_source_kind(st)
+    let committed_preset: u32 = if kind == .BuiltinLdrPreset { clamp_pack_idx(st.committed_pack) } else { 0u32 }
+    push_kv_u64(mut b, "active_pack", committed_preset.to_u64())
+    push_kv_str(mut b, "source_kind", pack_source_kind_label(kind))
+    if kind == .ExternalZipPack {
+        let zid: str = committed_zip_id_for_cfg(st)
+        if is_safe_cfg_token(zid) {
+            push_kv_str(mut b, "zip_pack_id", zid)
+        }
+    }
+    let prof: str = st.zip_options.profile.trim().clone()
+    if is_safe_cfg_token(prof) && !eq_icase_lower(prof, "default") {
+        push_kv_str(mut b, "zip_profile", prof)
+    }
+    push_kv_u64(mut b, "zip_target_version", clamp_target_version(st.zip_target_version).to_u64())
+    let oi: u64 = 0u64
+    while oi < st.zip_options.overrides.len() {
+        let oname: str = st.zip_options.overrides[oi].name.clone()
+        let oval: str = match st.zip_options.overrides[oi].action {
+            .Enable => "true",
+            .Disable => "false",
+            .SetValue => st.zip_options.overrides[oi].value.clone(),
+        }
+        if is_safe_cfg_token(oname) && is_safe_cfg_token(oval) && find_byte_in_str(oname, '=') >= oname.len() {
+            push_kv_str(mut b, "zip_opt.${oname}", oval)
+        }
+        oi += 1u64
+    }
     push_kv_f32(mut b, "exposure_mul", clamp_exposure(st.exposure_mul))
     push_kv_f32(mut b, "bloom_mul", clamp_bloom(st.bloom_mul))
     push_kv_f32(mut b, "sat_mul", clamp_sat(st.sat_mul))
@@ -129,8 +194,19 @@ pub fn encode_config(st: BloodstreamState) -> str {
     std.text.from_utf8_lossy(b.view_of())
 }
 
-/// Parses `marrow.bcfg` `key=value` lines into `st`, clamping every recognized field
-/// to its valid range and safely ignoring blank, comment, unknown, or malformed lines.
+priv fn reset_cfg_transition_and_hover(mut st: BloodstreamState) {
+    st.hover_pack = -1i32
+    st.hover_dwell_sec = 0.0f32
+    st.last_hover_preview = -1i32
+    st.transition = gpu.TransitionState.new()
+    st.trans_progress = 1.0f32
+    st.pending_gpu_retarget = false
+    st.trans_needs_capture = false
+}
+
+/// Parses `bloodstream.bcfg` / `marrow.bcfg` `key=value` lines into `st`, clamping every
+/// recognized field to its valid range and safely ignoring blank, comment, unknown, or
+/// malformed lines. Does not set `st.dirty_config`.
 pub fn decode_config(mut st: BloodstreamState, src: str) {
     let raw: [u8] = src
     let n: u64 = raw.len()
@@ -139,6 +215,10 @@ pub fn decode_config(mut st: BloodstreamState, src: str) {
     } else {
         0u64
     }
+    let saw_active_pack: bool = false
+    let saw_source_kind: Option<PackSourceKind> = .None
+    let saw_zip_id: Option<str> = .None
+
     while pos < n {
         let start: u64 = pos
         while pos < n && raw[pos] != '\n' {
@@ -153,7 +233,7 @@ pub fn decode_config(mut st: BloodstreamState, src: str) {
         }
         let line: str = src[start..end].trim()
         let lb: [u8] = line
-        if lb.len() == 0u64 || lb[0u64] == '#' {
+        if lb.len() == 0u64 || lb[0u64] == '#' || lb[0u64] == ';' {
             continue
         }
         if lb.len() >= 2u64 && lb[0u64] == '/' && lb[1u64] == '/' {
@@ -185,13 +265,31 @@ pub fn decode_config(mut st: BloodstreamState, src: str) {
                 st.prev_pack = capped
                 st.active_zip_pack = .None
                 st.committed_zip_pack = .None
-                st.hover_pack = -1i32
-                st.hover_dwell_sec = 0.0f32
-                st.last_hover_preview = -1i32
-                st.transition = gpu.TransitionState.new()
-                st.trans_progress = 1.0f32
-                st.pending_gpu_retarget = false
-                st.trans_needs_capture = false
+                st.pending_zip_pack_id = ""
+                reset_cfg_transition_and_hover(mut st)
+                saw_active_pack = true
+            }
+        } else if key == "source_kind" {
+            if parse_pack_source_kind(val) is .Some(sk) {
+                saw_source_kind = .Some(sk)
+            }
+        } else if key == "zip_pack_id" {
+            if is_safe_cfg_token(val) {
+                saw_zip_id = .Some(val.clone())
+            }
+        } else if key == "zip_profile" {
+            if is_safe_cfg_token(val) {
+                ShaderPackOptions.set_profile(mut st.zip_options, val)
+            }
+        } else if key == "zip_target_version" {
+            if parse_u64_opt(val) is .Some(v) && v >= CORE_GLSL_DEFAULT_VERSION.to_u64() && v <= 460u64 {
+                st.zip_target_version = v.to_u16()
+            }
+        } else if key.starts_with("zip_opt.") && key.len() > 8u64 {
+            let opt_name: str = key[8u64..key.len()].trim().clone()
+            if is_safe_cfg_token(opt_name) && is_safe_cfg_token(val) {
+                let empty_opts: Vec<glsl.ShaderOption> = Vec.new<glsl.ShaderOption>()
+                let _ok: bool = set_option_kv(mut st.zip_options, empty_opts.view_of(), opt_name, val)
             }
         } else if key == "exposure_mul" {
             if parse_finite_f32_opt(val) is .Some(v) { st.exposure_mul = clamp_exposure(v) }
@@ -222,5 +320,54 @@ pub fn decode_config(mut st: BloodstreamState, src: str) {
         } else if key == "fx_vignette" {
             if parse_bool_opt(val) is .Some(v) { st.fx_vignette = v }
         }
+    }
+
+    match saw_source_kind {
+        .Some(.Off) => {
+            st.active_pack = 0u32
+            st.committed_pack = 0u32
+            st.prev_pack = 0u32
+            st.active_zip_pack = .None
+            st.committed_zip_pack = .None
+            st.pending_zip_pack_id = ""
+            reset_cfg_transition_and_hover(mut st)
+        },
+        .Some(.BuiltinLdrPreset) => {
+            st.active_zip_pack = .None
+            st.committed_zip_pack = .None
+            st.pending_zip_pack_id = ""
+        },
+        .Some(.ExternalZipPack) => {
+            apply_decoded_zip_selection(mut st, saw_zip_id)
+        },
+        .None => {
+            if !saw_active_pack && saw_zip_id.is_some() {
+                apply_decoded_zip_selection(mut st, saw_zip_id)
+            }
+        },
+    }
+}
+
+priv fn apply_decoded_zip_selection(mut st: BloodstreamState, saw_zip_id: Option<str>) {
+    st.active_pack = 0u32
+    st.committed_pack = 0u32
+    st.prev_pack = 0u32
+    reset_cfg_transition_and_hover(mut st)
+    let id: str = match saw_zip_id {
+        .Some(v) => v.clone(),
+        .None => "",
+    }
+    if id.is_empty() {
+        st.active_zip_pack = .None
+        st.committed_zip_pack = .None
+        st.pending_zip_pack_id = ""
+    } else if find_zip_pack(st, id) is .Some(zidx) {
+        st.active_zip_pack = .Some(zidx)
+        st.committed_zip_pack = .Some(zidx)
+        st.pending_zip_pack_id = ""
+    } else {
+        st.active_zip_pack = .None
+        st.committed_zip_pack = .None
+        st.pending_zip_pack_id = move id
     }
 }

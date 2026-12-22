@@ -122,6 +122,19 @@ pub struct BloodstreamState {
     pub active_zip_pack: Option<u32>
     /// Index into `zip_packs` for the last user-committed `.zip` shaderpack, or `.None`.
     pub committed_zip_pack: Option<u32>
+    /// Most recent external `.zip` shaderpack load, upgrade, or GPU compile error (empty when clean).
+    pub last_pack_error: str
+    /// Target OpenGL Core GLSL version for external `.zip` shaderpacks (`330` default, `410` macOS Core).
+    pub zip_target_version: u16
+    /// Active profile and user option overrides for the external `.zip` shaderpack.
+    pub zip_options: ShaderPackOptions
+    /// `true` when `zip_options` or `zip_target_version` changed and requires recompiling the active `.zip` pack.
+    pub pending_zip_recompile: bool
+    /// Deferred `.zip` pack slug restored from `bloodstream.bcfg` before the host registers archives.
+    pub pending_zip_pack_id: str
+    /// Active GPU runtime for the currently loaded external `.zip` shaderpack.
+    pub pass_rt: PassGraphRuntime
+    priv active_compiled_pack: Option<CompiledZipPack>
     priv prev_pack: u32
     priv trans_progress: f32
     priv pending_gpu_retarget: bool
@@ -174,6 +187,13 @@ pub fn BloodstreamState.new() -> BloodstreamState {
         zip_packs: Vec.new<ZipPackMeta>(),
         active_zip_pack: .None,
         committed_zip_pack: .None,
+        last_pack_error: "",
+        zip_target_version: CORE_GLSL_DEFAULT_VERSION,
+        zip_options: ShaderPackOptions.new(),
+        pending_zip_recompile: false,
+        pending_zip_pack_id: "",
+        pass_rt: PassGraphRuntime.new(),
+        active_compiled_pack: .None,
         prev_pack: 0u32,
         trans_progress: 1.0f32,
         pending_gpu_retarget: false,
@@ -215,8 +235,14 @@ pub fn select_pack_logical(mut st: BloodstreamState, idx: u32, commit: bool, ins
         }
         st.committed_pack = target
         st.committed_zip_pack = .None
+        if !st.pending_zip_pack_id.is_empty() {
+            st.pending_zip_pack_id = ""
+        }
     }
     st.active_zip_pack = .None
+    if target > 0u32 && !st.last_pack_error.is_empty() {
+        st.last_pack_error = ""
+    }
     if target == st.active_pack {
         return
     }
@@ -261,8 +287,14 @@ pub fn select_pack(
         }
         st.committed_pack = target
         st.committed_zip_pack = .None
+        if !st.pending_zip_pack_id.is_empty() {
+            st.pending_zip_pack_id = ""
+        }
     }
     st.active_zip_pack = .None
+    if target > 0u32 && !st.last_pack_error.is_empty() {
+        st.last_pack_error = ""
+    }
     if target == st.active_pack {
         return
     }
@@ -698,10 +730,10 @@ priv fn upload_capture_ubo(
     st.trans_progress = saved_prog
 }
 
-/// Returns `true` when `on_world_post` skips post-processing because preset `0`
-/// (`Off`) is active with no in-flight transition sweep.
+/// Returns `true` when `on_world_post` skips rendering because preset `0` (`Off`) is
+/// active with no in-flight transition sweep and no GPU-ready external `.zip` runtime.
 pub fn should_skip_world_post(st: BloodstreamState) -> bool {
-    st.active_pack == 0u32 && !st.transition.active
+    st.active_pack == 0u32 && !st.transition.active && !(st.active_zip_pack.is_some() && st.pass_rt.ready)
 }
 
 /// Executes Bloodstream's Tier A post-world pass: ensures programs, flushes any queued
@@ -731,6 +763,41 @@ pub fn on_world_post(
             gpu.retarget_transition(mut st.transition, mut g, target, dur, mode)
             st.trans_progress = if st.transition.active { 0.0f32 } else { 1.0f32 }
         }
+    }
+
+    if st.active_zip_pack.is_none() && st.committed_zip_pack.is_none() && st.pass_rt.ready {
+        PassGraphRuntime.destroy(mut st.pass_rt)
+        st.active_compiled_pack = .None
+    }
+
+    if active_source_kind(st) == .ExternalZipPack && st.pass_rt.ready {
+        st.trans_needs_capture = false
+        if g.width > 0i32 && g.height > 0i32 {
+            let gw: u32 = g.width.to_u32()
+            let gh: u32 = g.height.to_u32()
+            if gw != st.pass_rt.view_w || gh != st.pass_rt.view_h {
+                let resize_err: Option<str> = .None
+                if st.active_compiled_pack is .Some(cp) {
+                    if PassGraphRuntime.init(mut st.pass_rt, cp, gw, gh) is .Err(diag) {
+                        resize_err = .Some(format_stage_diagnostic(diag))
+                    }
+                }
+                if resize_err is .Some(msg) {
+                    quarantine_to_off_gpu(mut st, msg)
+                    return g.last_gpu_ns
+                }
+            }
+        }
+        let uniforms: gpu.IrisUniformBlock = build_iris_uniforms_from_frame(frame_bytes, st.pass_rt.view_w, st.pass_rt.view_h)
+        if !PassGraphRuntime.execute(mut st.pass_rt, uniforms, main_fbo) {
+            let err_msg: str = if st.pass_rt.last_error.is_empty() {
+                "external shaderpack pass execution failed"
+            } else {
+                st.pass_rt.last_error.clone()
+            }
+            quarantine_to_off_gpu(mut st, err_msg)
+        }
+        return g.last_gpu_ns
     }
 
     if should_skip_world_post(st) {
@@ -888,8 +955,19 @@ priv fn pt_in_rect(px: f32, py: f32, r: marrow.Rect) -> bool {
 }
 
 priv fn persist_pack_cfg(idx: u32, instant: bool) needs { marrow.Host } {
+    let kind: PackSourceKind = if idx == 0u32 { .Off } else { .BuiltinLdrPreset }
     marrow.Host.set_cfg("bloodstream.pack", "${idx}")
+    marrow.Host.set_cfg("bloodstream.source_kind", pack_source_kind_label(kind))
+    marrow.Host.set_cfg("bloodstream.zip_pack", "")
     marrow.Host.set_cfg("bloodstream.pack_instant", if instant { "true" } else { "false" })
+}
+
+priv fn persist_zip_cfg(st: BloodstreamState, zidx: u32) needs { marrow.Host } {
+    let zid: str = if zidx.to_u64() < st.zip_packs.len() { st.zip_packs[zidx.to_u64()].id.clone() } else { "" }
+    marrow.Host.set_cfg("bloodstream.pack", "0")
+    marrow.Host.set_cfg("bloodstream.source_kind", pack_source_kind_label(.ExternalZipPack))
+    marrow.Host.set_cfg("bloodstream.zip_pack", zid)
+    marrow.Host.set_cfg("bloodstream.zip_profile", st.zip_options.profile)
 }
 
 priv fn persist_knob_cfg(name: str, val: f32) needs { marrow.Host } {
@@ -996,6 +1074,7 @@ priv fn render_packs_tab(mut st: BloodstreamState, area: marrow.Rect) needs { ma
             let zslug: str = st.zip_packs[zidx.to_u64()].id.clone()
             if marrow.Ui.button("bloodstream.pack.zip.${zslug}", "${prefix}${zname} [ZIP]", row_rect) {
                 let _: bool = select_zip_pack(mut st, zidx, true)
+                persist_zip_cfg(st, zidx)
                 st.hover_pack = -1i32
                 st.hover_dwell_sec = 0.0f32
                 st.last_hover_preview = -1i32
@@ -1015,10 +1094,12 @@ priv fn render_packs_tab(mut st: BloodstreamState, area: marrow.Rect) needs { ma
     step_hover_dwell(mut st, hovered_idx, clicked_any)
 
     let status_y: f32 = y + 4.0f32
-    if st.active_zip_pack is .Some(zidx) && zidx < zip_count {
+    if active_source_kind(st) == .ExternalZipPack && st.active_zip_pack is .Some(zidx) && zidx < zip_count {
         marrow.Ui.text("bloodstream.packs.status", zip_pack_status_text(st.zip_packs[zidx.to_u64()]), x, status_y, ui.COLOR_TEXT_SEC)
     } else if st.active_pack != st.committed_pack || st.active_zip_pack != st.committed_zip_pack {
         marrow.Ui.text("bloodstream.packs.status", "Preview: ${pack_name(st.active_pack)}", x, status_y, ui.COLOR_CRIMSON)
+    } else if !st.last_pack_error.is_empty() {
+        marrow.Ui.text("bloodstream.packs.status", "Err: ${st.last_pack_error}", x, status_y, ui.COLOR_CRIMSON)
     } else {
         marrow.Ui.text("bloodstream.packs.status", preset_status_text(st.active_pack, zip_count, query.is_empty(), match_count), x, status_y, ui.COLOR_TEXT_SEC)
     }
@@ -1028,7 +1109,76 @@ priv fn knob_changed(a: f32, b: f32) -> bool {
     std.f32.abs(a - b) > 0.0001f32
 }
 
+priv fn render_zip_options_tab(mut st: BloodstreamState, zidx: u32, area: marrow.Rect) needs { marrow.Host, marrow.Ui } {
+    let x: f32 = area.x
+    let y: f32 = area.y + 4.0f32
+    let w: f32 = area.w
+    let meta: ZipPackMeta = clone_zip_pack_meta(st.zip_packs[zidx.to_u64()])
+    let props: glsl.ShaderProps = active_zip_props(st)
+    marrow.Ui.text("bloodstream.zip.header", "External ZIP · ${meta.name}", x, y + 4.0f32, ui.COLOR_TEXT_SEC)
+    y += ui.ROW_H
+
+    if meta.profiles.len() > 0u64 {
+        let shown_prof: str = if st.zip_options.profile.is_empty() { "Default" } else { st.zip_options.profile.clone() }
+        if marrow.Ui.button("bloodstream.zip.profile", "Profile: ${shown_prof}", marrow.rect(x, y, w, ui.ROW_H - 2.0f32)) {
+            let next_p: str = cycle_pack_profile(meta.profiles.view_of(), st.zip_options.profile)
+            ShaderPackOptions.set_profile(mut st.zip_options, next_p)
+            st.pending_zip_recompile = true
+            st.dirty_config = true
+            marrow.Host.set_cfg("bloodstream.zip_profile", st.zip_options.profile)
+        }
+        y += ui.ROW_H + 2.0f32
+    }
+
+    let cur_ver: u16 = clamp_target_version(st.zip_target_version)
+    if marrow.Ui.button("bloodstream.zip.target", "GLSL: ${cur_ver} core", marrow.rect(x, y, w, ui.ROW_H - 2.0f32)) {
+        st.zip_target_version = if cur_ver == CORE_GLSL_MACOS_VERSION { CORE_GLSL_DEFAULT_VERSION } else { CORE_GLSL_MACOS_VERSION }
+        st.pending_zip_recompile = true
+        st.dirty_config = true
+    }
+    y += ui.ROW_H + 4.0f32
+
+    let shown: u64 = 0u64
+    let max_rows: u64 = 8u64
+    while shown < meta.options.len() && shown < max_rows {
+        let oname: str = meta.options[shown].name.clone()
+        let okind: glsl.OptionKind = meta.options[shown].kind
+        let row_r: marrow.Rect = marrow.rect(x, y, w, ui.ROW_H - 4.0f32)
+        if okind == .Toggle {
+            let cur_on: bool = match effective_option_enabled(meta.options.view_of(), props, st.zip_options, oname) {
+                .Some(bv) => bv,
+                .None => meta.options[shown].enabled,
+            }
+            let next_on: bool = marrow.Ui.toggle("bloodstream.zip.opt.${oname}", oname, cur_on, row_r)
+            if next_on != cur_on {
+                ShaderPackOptions.set_toggle(mut st.zip_options, oname, next_on)
+                st.pending_zip_recompile = true
+                st.dirty_config = true
+            }
+        } else {
+            let cur_v: str = match effective_option_value(meta.options.view_of(), props, st.zip_options, oname) {
+                .Some(sv) => move sv,
+                .None => meta.options[shown].default_value.clone(),
+            }
+            if marrow.Ui.button("bloodstream.zip.opt.${oname}", "${oname}: ${cur_v}", row_r) {
+                let _ov: Option<glsl.OptionOverride> = toggle_shader_option(mut st.zip_options, meta.options.view_of(), props, oname)
+                st.pending_zip_recompile = true
+                st.dirty_config = true
+            }
+        }
+        y += ui.ROW_H
+        shown += 1u64
+    }
+    if st.pending_zip_recompile {
+        marrow.Ui.text("bloodstream.zip.pending", "Pending recompile", x, y + 4.0f32, ui.COLOR_CRIMSON)
+    }
+}
+
 priv fn render_knobs_tab(mut st: BloodstreamState, area: marrow.Rect) needs { marrow.Host, marrow.Ui } {
+    if active_source_kind(st) == .ExternalZipPack && st.active_zip_pack is .Some(zidx) && zidx.to_u64() < st.zip_packs.len() {
+        render_zip_options_tab(mut st, zidx, area)
+        return
+    }
     let x: f32 = area.x
     let y: f32 = area.y + 4.0f32
     let w: f32 = area.w
@@ -1430,6 +1580,7 @@ priv fn render_packs_tab_ui(mut st: BloodstreamState, mut ctx: ui.UiContext, are
             )
             if clicked {
                 let _: bool = select_zip_pack(mut st, zidx, true)
+                persist_zip_cfg(st, zidx)
                 st.hover_pack = -1i32
                 st.hover_dwell_sec = 0.0f32
                 st.last_hover_preview = -1i32
@@ -1449,19 +1600,97 @@ priv fn render_packs_tab_ui(mut st: BloodstreamState, mut ctx: ui.UiContext, are
 
     let status_y: f32 = well_y + well_h + footer_gap + std.f32.floor((footer_h - ui.FONT_CAP_H * s) * 0.5f32)
     let status_w: f32 = if w > s * 2.0f32 { w - s * 2.0f32 } else { 0.0f32 }
-    if st.active_zip_pack is .Some(zidx) && zidx < zip_count {
+    if active_source_kind(st) == .ExternalZipPack && st.active_zip_pack is .Some(zidx) && zidx < zip_count {
         let ztxt: str = zip_pack_status_text(st.zip_packs[zidx.to_u64()])
         ui.text(mut ctx, "bloodstream.packs.status", ui.truncate_text(ztxt, status_w, s), x + s, status_y, 0xB4BAC8FFu32)
     } else if st.active_pack != st.committed_pack || st.active_zip_pack != st.committed_zip_pack {
         let preview_txt: str = ui.truncate_text("Preview: ${pack_name(st.active_pack)}", status_w, s)
         ui.text(mut ctx, "bloodstream.packs.status", preview_txt, x + s, status_y, 0xF2CF76FFu32)
+    } else if !st.last_pack_error.is_empty() {
+        let err_txt: str = ui.truncate_text("Err: ${st.last_pack_error}", status_w, s)
+        ui.text(mut ctx, "bloodstream.packs.status", err_txt, x + s, status_y, 0xF87171FFu32)
     } else {
         let status_txt: str = preset_status_text(st.active_pack, zip_count, query.is_empty(), match_count)
         ui.text(mut ctx, "bloodstream.packs.status", ui.truncate_text(status_txt, status_w, s), x + s, status_y, 0xB4BAC8FFu32)
     }
 }
 
+priv fn render_zip_options_tab_ui(mut st: BloodstreamState, zidx: u32, mut ctx: ui.UiContext, area: marrow.Rect) needs { marrow.Host } {
+    let s: f32 = ui.ui_scale(ctx)
+    let x: f32 = area.x
+    let y: f32 = area.y + s
+    let w: f32 = area.w
+    let row_h: f32 = 13.0f32 * s
+    let ctrl_h: f32 = if s >= 2.0f32 { 28.0f32 } else { 15.0f32 }
+    let meta: ZipPackMeta = clone_zip_pack_meta(st.zip_packs[zidx.to_u64()])
+    let props: glsl.ShaderProps = active_zip_props(st)
+
+    let hdr: str = ui.truncate_text("External ZIP · ${meta.name}", w, s)
+    ui.text(mut ctx, "bloodstream.zip.header", hdr, x, y + s * 2.0f32, 0xB4BAC8FFu32)
+    y += row_h + s * 2.0f32
+
+    if meta.profiles.len() > 0u64 {
+        let shown_prof: str = if st.zip_options.profile.is_empty() { "Default" } else { st.zip_options.profile.clone() }
+        if ui.button(mut ctx, "bloodstream.zip.profile", "Profile: ${shown_prof}", marrow.rect(x, y, w, ctrl_h)) {
+            let next_p: str = cycle_pack_profile(meta.profiles.view_of(), st.zip_options.profile)
+            ShaderPackOptions.set_profile(mut st.zip_options, next_p)
+            st.pending_zip_recompile = true
+            st.dirty_config = true
+            marrow.Host.set_cfg("bloodstream.zip_profile", st.zip_options.profile)
+        }
+        y += ctrl_h + s * 2.0f32
+    }
+
+    let cur_ver: u16 = clamp_target_version(st.zip_target_version)
+    if ui.button(mut ctx, "bloodstream.zip.target", "GLSL: ${cur_ver} core", marrow.rect(x, y, w, ctrl_h)) {
+        st.zip_target_version = if cur_ver == CORE_GLSL_MACOS_VERSION { CORE_GLSL_DEFAULT_VERSION } else { CORE_GLSL_MACOS_VERSION }
+        st.pending_zip_recompile = true
+        st.dirty_config = true
+    }
+    y += ctrl_h + s * 3.0f32
+
+    let shown: u64 = 0u64
+    let max_rows: u64 = 8u64
+    while shown < meta.options.len() && shown < max_rows {
+        let oname: str = meta.options[shown].name.clone()
+        let okind: glsl.OptionKind = meta.options[shown].kind
+        if okind == .Toggle {
+            let cur_on: bool = match effective_option_enabled(meta.options.view_of(), props, st.zip_options, oname) {
+                .Some(bv) => bv,
+                .None => meta.options[shown].enabled,
+            }
+            let next_on: bool = ui.toggle(mut ctx, "bloodstream.zip.opt.${oname}", oname, cur_on, marrow.rect(x, y, w, row_h))
+            if next_on != cur_on {
+                ShaderPackOptions.set_toggle(mut st.zip_options, oname, next_on)
+                st.pending_zip_recompile = true
+                st.dirty_config = true
+            }
+            y += row_h + s * 2.0f32
+        } else {
+            let cur_v: str = match effective_option_value(meta.options.view_of(), props, st.zip_options, oname) {
+                .Some(sv) => move sv,
+                .None => meta.options[shown].default_value.clone(),
+            }
+            let lbl: str = ui.truncate_text("${oname}: ${cur_v}", if w > s * 6.0f32 { w - s * 6.0f32 } else { 0.0f32 }, s)
+            if ui.button(mut ctx, "bloodstream.zip.opt.${oname}", lbl, marrow.rect(x, y, w, ctrl_h)) {
+                let _ov: Option<glsl.OptionOverride> = toggle_shader_option(mut st.zip_options, meta.options.view_of(), props, oname)
+                st.pending_zip_recompile = true
+                st.dirty_config = true
+            }
+            y += ctrl_h + s * 2.0f32
+        }
+        shown += 1u64
+    }
+    if st.pending_zip_recompile {
+        ui.text(mut ctx, "bloodstream.zip.pending", "Pending recompile", x, y + s * 2.0f32, 0xF2CF76FFu32)
+    }
+}
+
 priv fn render_knobs_tab_ui(mut st: BloodstreamState, mut ctx: ui.UiContext, area: marrow.Rect) needs { marrow.Host } {
+    if active_source_kind(st) == .ExternalZipPack && st.active_zip_pack is .Some(zidx) && zidx.to_u64() < st.zip_packs.len() {
+        render_zip_options_tab_ui(mut st, zidx, mut ctx, area)
+        return
+    }
     let s: f32 = ui.ui_scale(ctx)
     let x: f32 = area.x
     let y: f32 = area.y + s
@@ -1718,6 +1947,8 @@ pub fn destroy(mut st: BloodstreamState) needs { gl_api.GlDispatch } {
     if st.prog_bloom_up != 0u32 { gl_api.GlDispatch.delete_program(st.prog_bloom_up) }
     if st.prog_final != 0u32 { gl_api.GlDispatch.delete_program(st.prog_final) }
     if st.prog_trans != 0u32 { gl_api.GlDispatch.delete_program(st.prog_trans) }
+    PassGraphRuntime.destroy(mut st.pass_rt)
+    st.active_compiled_pack = .None
     st.prog_composite = 0u32
     st.prog_bloom_down = 0u32
     st.prog_bloom_up = 0u32
