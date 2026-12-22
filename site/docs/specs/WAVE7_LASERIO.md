@@ -421,7 +421,7 @@ pub struct LaserWorld {
 Executed against the real compiled artifacts (`marrow.dll`/`.dylib`/`.so`, `marrow-agent.jar`, `pack.clot`) inside isolated temporary `--gameDir` folders (`PrismLauncher` read-only) via `packages/agent/agent`:
 
 1. **Stage 1: Vertical-Slice Laser Link, Stone-Wall Depth Occlusion & Vanilla Chest Logistics:**
-   - Boot standalone vanilla `1.21.1` and `26.1.2` headlessly (`bun tests/e2e/run.ts --tier mc --versions 26.1.2,1.21.1 --headless --require-runtime`).
+   - Boot standalone vanilla `1.21.1` and `26.1.2` headlessly (`marrow test-tiers --tier 3 --versions 26.1.2,1.21.1 --headless --require-runtime`).
    - Place `LaserNode` **A** at `(0, 65, 0)` adjacent to vanilla `minecraft:chest` `src` at `(-1, 65, 0)` (loaded with `64 x minecraft:diamond`) and `LaserNode` **B** at `(6, 65, 0)` adjacent to empty vanilla `minecraft:chest` `dst` at `(7, 65, 0)`.
    - Equip `laserio:laser_wrench`: `Shift + Right-Click` Node **A** (verify green selection box overlay on **A**), then `Right-Click` Node **B**. Capture keyframe `laserio_beam_open.png` and assert glowing red beam pixels `(R > 200, G < 40, B < 40)` along the ray midpoint `(3.5, 65.5, 0.5)`.
    - **Depth-Occlusion Proof:** Place a `3x3` opaque `minecraft:stone` wall at `x = 3, y = 64..66, z = -1..1` directly intersecting the beam between **A** and **B**. Position camera at `(1.5, 65.6, 3.5)` viewing the stone wall with both endpoints visible on the flanks; capture `laserio_beam_occluded.png` and assert **100% stone-gray occlusion across the wall center (`0` red beam bleed through opaque stone)** while both flanking beam segments remain visible!
