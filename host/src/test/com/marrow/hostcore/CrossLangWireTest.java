@@ -1378,6 +1378,24 @@ public final class CrossLangWireTest {
             "C7 HF_OUT_RIGHT_EXCL_X disjoint from HF_RENDER_DISTANCE");
         check(!rangesOverlap(HostAbi.HF_OUT_RIGHT_EXCL_X, 4L, HostAbi.HF_DEPTHTEX1_FBO, 4L),
             "C7 HF_OUT_RIGHT_EXCL_X disjoint from HF_DEPTHTEX1_FBO");
+        checkEq(le64(c, p), HostAbi.HF_TERRAIN_REQ_PASS_MASK, "C7 HF_TERRAIN_REQ_PASS_MASK"); p += 8;
+        checkEq(0x1F3L, HostAbi.HF_TERRAIN_REQ_PASS_MASK, "C7 HF_TERRAIN_REQ_PASS_MASK == 0x1F3");
+        checkEq(HostAbi.HF_PERM_LEVEL + 1L, HostAbi.HF_TERRAIN_REQ_PASS_MASK,
+            "C7 HF_TERRAIN_REQ_PASS_MASK follows HF_PERM_LEVEL");
+        checkEq(HostAbi.HF_DEPTH_FAR, HostAbi.HF_TERRAIN_REQ_PASS_MASK + 1L,
+            "C7 HF_TERRAIN_REQ_PASS_MASK ends at HF_DEPTH_FAR");
+        check(HostAbi.HF_TERRAIN_REQ_PASS_MASK + 1L <= HostAbi.HOST_FRAME_BYTES,
+            "C7 HF_TERRAIN_REQ_PASS_MASK within HOST_FRAME_BYTES");
+        check(!rangesOverlap(HostAbi.HF_TERRAIN_REQ_PASS_MASK, 1L, 0x1FCL, 4L),
+            "C7 HF_TERRAIN_REQ_PASS_MASK disjoint from reserved 0x1FC..0x1FF");
+        check(!rangesOverlap(HostAbi.HF_TERRAIN_REQ_PASS_MASK, 1L, HostAbi.HF_RENDER_DISTANCE, 4L),
+            "C7 HF_TERRAIN_REQ_PASS_MASK disjoint from HF_RENDER_DISTANCE");
+        check(!rangesOverlap(HostAbi.HF_TERRAIN_REQ_PASS_MASK, 1L, HostAbi.HF_DEPTHTEX1_FBO, 4L),
+            "C7 HF_TERRAIN_REQ_PASS_MASK disjoint from HF_DEPTHTEX1_FBO");
+        check(!rangesOverlap(HostAbi.HF_TERRAIN_REQ_PASS_MASK, 1L, HostAbi.HF_OUT_RIGHT_EXCL_X, 4L),
+            "C7 HF_TERRAIN_REQ_PASS_MASK disjoint from HF_OUT_RIGHT_EXCL_X");
+        check(!rangesOverlap(HostAbi.HF_TERRAIN_REQ_PASS_MASK, 1L, HostAbi.HF_TERRAIN_DRAW_PASS_MASK, 4L),
+            "C7 HF_TERRAIN_REQ_PASS_MASK disjoint from HF_TERRAIN_DRAW_PASS_MASK");
         checkEq(le64(c, p), HostAbi.HF_TERRAIN_DRAW_PASS_MASK, "C7 HF_TERRAIN_DRAW_PASS_MASK"); p += 8;
         checkEq(0x3FCL, HostAbi.HF_TERRAIN_DRAW_PASS_MASK, "C7 HF_TERRAIN_DRAW_PASS_MASK == 0x3FC");
         checkEq(0L, HostAbi.HF_TERRAIN_DRAW_PASS_MASK & 3L, "C7 HF_TERRAIN_DRAW_PASS_MASK 4-byte aligned");
@@ -1463,6 +1481,8 @@ public final class CrossLangWireTest {
             long sz = le32(hfRanges, rp) & 0xFFFFFFFFL; rp += 4;
             check(!rangesOverlap(HostAbi.HF_OUT_RIGHT_EXCL_X, 4L, off, sz),
                 "C7 HF_OUT_RIGHT_EXCL_X disjoint from canonical field #" + i);
+            check(!rangesOverlap(HostAbi.HF_TERRAIN_REQ_PASS_MASK, 1L, off, sz),
+                "C7 HF_TERRAIN_REQ_PASS_MASK disjoint from canonical field #" + i);
             check(!rangesOverlap(HostAbi.HF_TERRAIN_DRAW_PASS_MASK, 4L, off, sz),
                 "C7 HF_TERRAIN_DRAW_PASS_MASK disjoint from canonical field #" + i);
         }
@@ -1470,6 +1490,8 @@ public final class CrossLangWireTest {
         for (long i = 0; i < aliasCount; i++) {
             long off = le32(hfRanges, rp) & 0xFFFFFFFFL; rp += 4;
             long sz = le32(hfRanges, rp) & 0xFFFFFFFFL; rp += 4;
+            check(!rangesOverlap(HostAbi.HF_TERRAIN_REQ_PASS_MASK, 1L, off, sz),
+                "C7 HF_TERRAIN_REQ_PASS_MASK disjoint from alias #" + i);
             check(!rangesOverlap(HostAbi.HF_OUT_RIGHT_EXCL_X, 4L, off, sz),
                 "C7 HF_OUT_RIGHT_EXCL_X disjoint from alias #" + i);
             check(!rangesOverlap(HostAbi.HF_TERRAIN_DRAW_PASS_MASK, 4L, off, sz),
@@ -1555,6 +1577,16 @@ public final class CrossLangWireTest {
         checkEq(1L, countOccurrences(javaAbiQCol, "public static final long QUERY_OTHER_15"),
             "C7 emit_java_host_abi emits QUERY_OTHER_15 at opcode 15");
 
+        String reqDoc = "terrain_req_pass_mask: u8 (bitmask of TERRAIN_PASS_BIT_* requested by host for HOOK_TERRAIN_DRAW; reserved slot 0x1F3, additive).";
+        check(bloodAbiCanon.contains("pub const HF_PERM_LEVEL: u64 = 0x1F2u64\n/// " + reqDoc + "\npub const HF_TERRAIN_REQ_PASS_MASK: u64 = 0x1F3u64\n"),
+            "C7 emit_blood_abi emits HF_TERRAIN_REQ_PASS_MASK = 0x1F3u64 after HF_PERM_LEVEL");
+        check(javaAbiCanon.contains("    public static final long HF_PERM_LEVEL = 0x1F2L;\n    /** " + reqDoc + " */\n    public static final long HF_TERRAIN_REQ_PASS_MASK = 0x1F3L;\n"),
+            "C7 emit_java_host_abi emits HF_TERRAIN_REQ_PASS_MASK = 0x1F3L after HF_PERM_LEVEL");
+        checkEq(1L, countOccurrences(bloodAbiCanon, "pub const HF_TERRAIN_REQ_PASS_MASK"),
+            "C7 emit_blood_abi canonical HF_TERRAIN_REQ_PASS_MASK count");
+        checkEq(1L, countOccurrences(javaAbiCanon, "public static final long HF_TERRAIN_REQ_PASS_MASK"),
+            "C7 emit_java_host_abi canonical HF_TERRAIN_REQ_PASS_MASK count");
+
         String tmDoc = "terrain_draw_pass_mask: u32 (bitmask of active terrain render passes for HOOK_TERRAIN_DRAW; aligned reserved slot 0x3FC..0x3FF, additive).";
         check(bloodAbiCanon.contains("pub const HF_OUT_RIGHT_EXCL_X: u64 = 0x3F8u64\n/// " + tmDoc + "\npub const HF_TERRAIN_DRAW_PASS_MASK: u64 = 0x3FCu64\n"),
             "C7 emit_blood_abi emits HF_TERRAIN_DRAW_PASS_MASK = 0x3FCu64 after HF_OUT_RIGHT_EXCL_X");
@@ -1617,6 +1649,20 @@ public final class CrossLangWireTest {
             "C7 emit_blood_abi emits HF_OTHER_TM_PART at 0x3FA");
         checkEq(1L, countOccurrences(javaAbiTmPart, "public static final long HF_OTHER_TM_PART"),
             "C7 emit_java_host_abi emits HF_OTHER_TM_PART at 0x3FA");
+
+        String bloodAbiReqExt = new String(Files.readAllBytes(ioDir.resolve("c7_abi_blood_req_ext.txt")), StandardCharsets.UTF_8);
+        String javaAbiReqExt = new String(Files.readAllBytes(ioDir.resolve("c7_abi_java_req_ext.txt")), StandardCharsets.UTF_8);
+        checkEq(1L, countOccurrences(bloodAbiReqExt, "pub const HF_TERRAIN_REQ_PASS_MASK"),
+            "C7 emit_blood_abi extended HF_TERRAIN_REQ_PASS_MASK count (no duplicate)");
+        checkEq(1L, countOccurrences(javaAbiReqExt, "public static final long HF_TERRAIN_REQ_PASS_MASK"),
+            "C7 emit_java_host_abi extended HF_TERRAIN_REQ_PASS_MASK count (no duplicate)");
+
+        String bloodAbiReqOcc = new String(Files.readAllBytes(ioDir.resolve("c7_abi_blood_req_occ.txt")), StandardCharsets.UTF_8);
+        String javaAbiReqOcc = new String(Files.readAllBytes(ioDir.resolve("c7_abi_java_req_occ.txt")), StandardCharsets.UTF_8);
+        checkEq(0L, countOccurrences(bloodAbiReqOcc, "HF_TERRAIN_REQ_PASS_MASK"),
+            "C7 emit_blood_abi suppresses HF_TERRAIN_REQ_PASS_MASK when 0x1F3 (1 B) is occupied");
+        checkEq(0L, countOccurrences(javaAbiReqOcc, "HF_TERRAIN_REQ_PASS_MASK"),
+            "C7 emit_java_host_abi suppresses HF_TERRAIN_REQ_PASS_MASK when 0x1F3 (1 B) is occupied");
 
         String outDropDoc = "Request that the host suppress vanilla drops for the current event (additive).";
         String cfCmdDoc = "16 B: dim:i32@0, cx:i32@4, cz:i32@8, force:u8@12, pad:[u8;3]@13 (opcode 37, additive).";
@@ -2504,6 +2550,7 @@ public final class CrossLangWireTest {
         s.append("    prim.push_u64_le(mut c7, wire.SHADER_STATE_OFF_STAGE_PROGRAMS)\n");
         s.append("    prim.push_u64_le(mut c7, wire.HF_DEPTHTEX1_FBO)\n");
         s.append("    prim.push_u64_le(mut c7, wire.HF_OUT_RIGHT_EXCL_X)\n");
+        s.append("    prim.push_u64_le(mut c7, wire.HF_TERRAIN_REQ_PASS_MASK)\n");
         s.append("    prim.push_u64_le(mut c7, wire.HF_TERRAIN_DRAW_PASS_MASK)\n");
         s.append("    prim.push_u32_le(mut c7, wire.TERRAIN_PASS_BIT_SOLID)\n");
         s.append("    prim.push_u32_le(mut c7, wire.TERRAIN_PASS_BIT_CUTOUT)\n");
@@ -2612,6 +2659,23 @@ public final class CrossLangWireTest {
         s.append("    let aj_tmp_b: [u8] = aj_tmp_s\n");
         s.append("    std.sys.Fs.write_atomic(\"io/c7_abi_java_tm_part.txt\", aj_tmp_b)?\n");
 
+        s.append("    let ext7_req: wire.AbiSchema = wire.canonical_abi_schema()\n");
+        s.append("    ext7_req.fields.push(wire.AbiFieldSpec { name: \"HF_TERRAIN_REQ_PASS_MASK\", offset: wire.HF_TERRAIN_REQ_PASS_MASK.to_u32(), size: 1u32, ty: .U8, domain: .Client, since_abi: 2u16, doc: \"terrain_req_pass_mask: u8 (extended schema definition).\" })\n");
+        s.append("    let ab_req_s: str = wire.emit_blood_abi(ext7_req)\n");
+        s.append("    let ab_req_b: [u8] = ab_req_s\n");
+        s.append("    std.sys.Fs.write_atomic(\"io/c7_abi_blood_req_ext.txt\", ab_req_b)?\n");
+        s.append("    let aj_req_s: str = wire.emit_java_host_abi(ext7_req)\n");
+        s.append("    let aj_req_b: [u8] = aj_req_s\n");
+        s.append("    std.sys.Fs.write_atomic(\"io/c7_abi_java_req_ext.txt\", aj_req_b)?\n");
+        s.append("    let ext7_req_occ: wire.AbiSchema = wire.canonical_abi_schema()\n");
+        s.append("    ext7_req_occ.fields.push(wire.AbiFieldSpec { name: \"HF_OTHER_1F3\", offset: 0x1F3u32, size: 1u32, ty: .U8, domain: .Client, since_abi: 2u16, doc: \"other_1f3: u8 (extended schema occupying 0x1F3).\" })\n");
+        s.append("    let ab_rqo_s: str = wire.emit_blood_abi(ext7_req_occ)\n");
+        s.append("    let ab_rqo_b: [u8] = ab_rqo_s\n");
+        s.append("    std.sys.Fs.write_atomic(\"io/c7_abi_blood_req_occ.txt\", ab_rqo_b)?\n");
+        s.append("    let aj_rqo_s: str = wire.emit_java_host_abi(ext7_req_occ)\n");
+        s.append("    let aj_rqo_b: [u8] = aj_rqo_s\n");
+        s.append("    std.sys.Fs.write_atomic(\"io/c7_abi_java_req_occ.txt\", aj_rqo_b)?\n");
+        s.append("\n");
         s.append("    let mb_all: [u8; 48] = [0xAAu8; 48]\n");
         s.append("    let _ = wire.encode_cmd_synth_mouse(wire.SynthMouseCmd { x: 128.0f32, y: 256.5f32, button: 0u8, action: 1u8, flags: 0u32 }, mut mb_all[0u64..16u64])\n");
         s.append("    let _ = wire.encode_cmd_synth_mouse(wire.SynthMouseCmd { x: std.f32.from_bits(0x8000_0000u32), y: -12.5f32, button: 1u8, action: 0u8, flags: 0xA55A0001u32 }, mut mb_all[16u64..32u64])\n");

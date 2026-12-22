@@ -3564,6 +3564,18 @@ priv fn rt_bloodstream_shader_host_active(core: RuntimeCore) -> bool needs { sys
     false
 }
 
+// Returns true when Bloodstream is active and currently running or transitioning a shader pack.
+// Phase 1 Vessel MDI bypasses terrain replacement while a shader pack owns the G-buffer or world pass.
+priv fn rt_shader_pack_active(core: RuntimeCore, bs: bloodstream.BloodstreamState) -> bool needs { sys.SysC, RtC } {
+    if !rt_bloodstream_shader_host_active(core) {
+        return false
+    }
+    bloodstream.bs_active_pack_effective(bs) != 0u32
+        || bs.active_zip_pack.is_some()
+        || bs.transition.active
+        || (bs.pass_rt.ready && bs.pass_rt.gbuffers_enabled && bs.pass_rt.gbuffer_ready)
+}
+
 priv fn rt_compute_active_hooks(core: RuntimeCore, mods_meta: Vec<ModMeta>) -> u64 needs { sys.SysC, RtC } {
     let mask: u64 = compute_active_hooks(core, mods_meta)
     if (core.host_flags & wire.HOST_FLAG_SERVER) == 0u32 && rt_bloodstream_shader_host_active(core) {
@@ -6522,12 +6534,14 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
         drain_event_ring(mut core)
         sync_frame_keys(mut core)
     }
+    let terrain_hook_on: bool = (core.active_hooks_mask & wire.HOOK_VESSEL_TERRAIN_DRAW) != 0u64
     if hook_bit == wire.HOOK_FRAME_BEGIN || hook_bit == wire.HOOK_CLIENT_TICK || hook_bit == wire.HOOK_SERVER_TICK {
         let ingest_addr: u64 = wire.get_u64_le(core.frame.bytes, wire.HF_MAIN_CHUNK_BUF_ADDR)
         if ingest_addr != 0u64 {
             if hook_bit == wire.HOOK_FRAME_BEGIN
                 && !core.gl_ready
                 && !core.gl_attempted
+                && terrain_hook_on
                 && rt_gl_aux_has_pending_mmdl2()
             {
                 maybe_init_gl(mut core, false)
@@ -6537,14 +6551,14 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
                 mut core.world_mirror.chunks,
                 ingest_addr,
                 CHUNK_INGEST_MAX_BATCH,
-                true,
+                terrain_hook_on,
                 mut unloaded_terrain,
             )
             if hook_bit == wire.HOOK_CLIENT_TICK && core.gl_ready {
                 if rt_gl_aux_terrain_flush_if_live(mut unloaded_terrain) && unloaded_terrain {
                     rt_set_bridge_terrain_host_pass_active(
                         bridge_handle(),
-                        rt_gl_aux_terrain_pipe_active(core.gl_ready),
+                        terrain_hook_on && rt_gl_aux_terrain_pipe_active(core.gl_ready),
                     )
                 }
             }
@@ -6559,24 +6573,30 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
     if hook_bit == wire.HOOK_FRAME_BEGIN {
         rt_reset_gbuffer_frame_flags()
         write_terrain_draw_pass_mask(mut core, frame_addr, 0u32)
+        rt_gl_aux_reset_terrain_frame()
         core.frame_begin_ns = t_start
         core.agent.draw_calls = 0u32
         maybe_init_gl(mut core, false)
-        let allow_tp_fb: bool = core.gl_ready && rt_gl_aux_has_pending_mmdl2()
-        let fb_cam_x: f64 = wire.get_f64_le(core.frame.bytes, wire.HF_CAM_POS)
-        let fb_cam_y: f64 = wire.get_f64_le(core.frame.bytes, wire.HF_CAM_POS + 8u64)
-        let fb_cam_z: f64 = wire.get_f64_le(core.frame.bytes, wire.HF_CAM_POS + 16u64)
-        rt_set_bridge_terrain_host_pass_active(
-            bh,
-            rt_gl_aux_terrain_pipe_sync_and_rebuild(
-                core.gl_ready,
-                allow_tp_fb,
-                fb_cam_x,
-                fb_cam_y,
-                fb_cam_z,
-                RT_TERRAIN_REBUILD_BUDGET,
-            ),
-        )
+        if terrain_hook_on {
+            let allow_tp_fb: bool = core.gl_ready && rt_gl_aux_has_pending_mmdl2()
+            let fb_cam_x: f64 = wire.get_f64_le(core.frame.bytes, wire.HF_CAM_POS)
+            let fb_cam_y: f64 = wire.get_f64_le(core.frame.bytes, wire.HF_CAM_POS + 8u64)
+            let fb_cam_z: f64 = wire.get_f64_le(core.frame.bytes, wire.HF_CAM_POS + 16u64)
+            rt_set_bridge_terrain_host_pass_active(
+                bh,
+                rt_gl_aux_terrain_pipe_sync_and_rebuild_frame(
+                    core.gl_ready,
+                    allow_tp_fb,
+                    fb_cam_x,
+                    fb_cam_y,
+                    fb_cam_z,
+                    RT_TERRAIN_REBUILD_BUDGET,
+                    true,
+                ),
+            )
+        } else {
+            rt_set_bridge_terrain_host_pass_active(bh, false)
+        }
         let dt_frame: f32 = wire.get_f32_le(core.frame.bytes, wire.HF_DT_SEC)
         if builtin_active(core, 1u32) {
             vitals.record_frame(mut mods.vitals, dt_frame)
@@ -6920,78 +6940,115 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
         }
         record_trace_span(mut core, t_start, std.sys.Clock.now(), diag.TRACE_SLOT_HOST, diag.TRACE_KIND_GPU)
     } else if hook_bit == wire.HOOK_VESSEL_TERRAIN_DRAW {
-        maybe_init_gl(mut core, false)
-        let cam_x: f64 = wire.get_f64_le(core.frame.bytes, wire.HF_CAM_POS)
-        let cam_y: f64 = wire.get_f64_le(core.frame.bytes, wire.HF_CAM_POS + 8u64)
-        let cam_z: f64 = wire.get_f64_le(core.frame.bytes, wire.HF_CAM_POS + 16u64)
-        let allow_tp_draw: bool = core.gl_ready && rt_gl_aux_has_pending_mmdl2()
-        let tp_active: bool = rt_gl_aux_terrain_pipe_sync_and_rebuild(
-            core.gl_ready,
-            allow_tp_draw,
-            cam_x,
-            cam_y,
-            cam_z,
-            RT_TERRAIN_REBUILD_BUDGET,
-        )
-        rt_set_bridge_terrain_host_pass_active(bh, tp_active)
-        let has_dyn: bool = has_subscribed_dyn_mods_with(core, hook_bit)
-        if has_dyn {
-            sync_bridge_from_core(mut core, false, false, frame_addr)
-            out_flags = out_flags | dispatch_dynamic_mods_with(mut core, frame_addr, hook_bit)
-        }
-        dyn_dispatched = true
-        let b_tp: HostBridge = std.hot.box_take<HostBridge>(bh)
-        let req_mask: u32 = b_tp.pending_terrain_host_pass_mask.to_u32()
-        b_tp.pending_terrain_host_pass_mask = 0u8
-        b_tp.out_flags = b_tp.out_flags & (~wire.OUT_CANCEL_EVENT)
-        if b_tp.pending_terrain_regions.len() > 0u64 {
-            b_tp.pending_terrain_regions.clear()
-        }
-        std.hot.box_put<HostBridge>(bh, move b_tp)
-        let terrain_drew: bool = false
-        if req_mask != 0u32 && tp_active {
-            let atlas_tex: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_TERRAIN_ATLAS_TEX)
-            let lightmap_tex: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_LIGHTMAP_TEX_ID)
-            let dim: i32 = wire.get_i32_le(core.frame.bytes, wire.HF_DIMENSION_ID)
-            let raw_mv: math.M4 = math.m4_read_le(core.frame.bytes, wire.HF_GBUFFER_MV)
-            let raw_proj: math.M4 = math.m4_read_le(core.frame.bytes, wire.HF_GBUFFER_PROJ)
-            let mv_ok: bool = rt_m4_is_finite(raw_mv) && !rt_is_zero_mat4(raw_mv)
-            let proj_ok: bool = rt_m4_is_finite(raw_proj) && !rt_is_zero_mat4(raw_proj)
-            let mv_mat: math.M4 = if mv_ok { raw_mv } else { math.m4_identity() }
-            let proj_mat: math.M4 = if proj_ok { raw_proj } else { math.m4_identity() }
-            let frustum: math.Frustum = if mv_ok && proj_ok {
-                math.frustum_from_vp(math.m4_mul(proj_mat, mv_mat))
-            } else {
-                gpu.frustum_open_all()
+        let shader_active: bool = rt_shader_pack_active(core, mods.bloodstream)
+        if !terrain_hook_on || shader_active {
+            dyn_dispatched = true
+            if bh != 0u64 {
+                let b_skip: HostBridge = std.hot.box_take<HostBridge>(bh)
+                b_skip.terrain_host_pass_active = false
+                b_skip.pending_terrain_host_pass_mask = 0u8
+                b_skip.out_flags = b_skip.out_flags & (~wire.OUT_CANCEL_EVENT)
+                if b_skip.pending_terrain_regions.len() > 0u64 {
+                    b_skip.pending_terrain_regions.clear()
+                }
+                std.hot.box_put<HostBridge>(bh, move b_skip)
             }
-            let (drawn_mask, total_draws): (u32, u32) = rt_gl_aux_render_terrain_passes(
-                req_mask,
-                dim,
+        } else {
+            maybe_init_gl(mut core, false)
+            let cam_x: f64 = wire.get_f64_le(core.frame.bytes, wire.HF_CAM_POS)
+            let cam_y: f64 = wire.get_f64_le(core.frame.bytes, wire.HF_CAM_POS + 8u64)
+            let cam_z: f64 = wire.get_f64_le(core.frame.bytes, wire.HF_CAM_POS + 16u64)
+            let allow_tp_draw: bool = core.gl_ready && rt_gl_aux_has_pending_mmdl2()
+            let tp_active: bool = rt_gl_aux_terrain_pipe_sync_and_rebuild_frame(
+                core.gl_ready,
+                allow_tp_draw,
                 cam_x,
                 cam_y,
                 cam_z,
-                frustum,
-                mv_mat,
-                proj_mat,
-                atlas_tex,
-                lightmap_tex,
+                RT_TERRAIN_REBUILD_BUDGET,
+                false,
             )
-            if drawn_mask != 0u32 {
-                let prev_mask: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_TERRAIN_DRAW_PASS_MASK)
-                write_terrain_draw_pass_mask(mut core, frame_addr, prev_mask | drawn_mask)
+            rt_set_bridge_terrain_host_pass_active(bh, tp_active)
+            let has_dyn: bool = has_subscribed_dyn_mods_with(core, hook_bit)
+            if has_dyn {
+                let host_req_mask: u32 = core.frame.bytes[wire.HF_TERRAIN_REQ_PASS_MASK].to_u32() & 0x1Fu32
+                let ev_ctx: marrow.EventContext = marrow.event_context_empty()
+                ev_ctx.hook_id = 41u16
+                ev_ctx.flags = host_req_mask
+                ev_ctx.dim = wire.get_i32_le(core.frame.bytes, wire.HF_DIMENSION_ID)
+                sync_bridge_from_core(mut core, false, false, frame_addr)
+                rt_set_bridge_current_event(ev_ctx)
+                out_flags = out_flags | dispatch_dynamic_mods_with(mut core, frame_addr, hook_bit)
+                rt_set_bridge_current_event(marrow.event_context_empty())
             }
-            if total_draws > 0u32 {
-                agent.record_draw_calls(mut core.agent, total_draws)
-                terrain_drew = true
+            dyn_dispatched = true
+            let b_tp: HostBridge = std.hot.box_take<HostBridge>(bh)
+            let req_mask: u32 = b_tp.pending_terrain_host_pass_mask.to_u32()
+            b_tp.pending_terrain_host_pass_mask = 0u8
+            b_tp.out_flags = b_tp.out_flags & (~wire.OUT_CANCEL_EVENT)
+            if b_tp.pending_terrain_regions.len() > 0u64 {
+                b_tp.pending_terrain_regions.clear()
             }
-        }
-        if has_dyn {
-            out_flags = out_flags | flush_bridge_outputs(mut core, mut mods, frame_addr)
-        }
-        // Ignore mod-supplied OUT_CANCEL_EVENT here; cancel vanilla terrain only after real draws.
-        out_flags = out_flags & (~wire.OUT_CANCEL_EVENT)
-        if terrain_drew {
-            out_flags = out_flags | wire.OUT_CANCEL_EVENT
+            std.hot.box_put<HostBridge>(bh, move b_tp)
+            let terrain_drew: bool = false
+            let prev_frame_mask: u32 = 0u32
+            if req_mask != 0u32 && tp_active {
+                let atlas_tex: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_TERRAIN_ATLAS_TEX)
+                let lightmap_tex: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_LIGHTMAP_TEX_ID)
+                let dim: i32 = wire.get_i32_le(core.frame.bytes, wire.HF_DIMENSION_ID)
+                let raw_mv: math.M4 = math.m4_read_le(core.frame.bytes, wire.HF_GBUFFER_MV)
+                let raw_proj: math.M4 = math.m4_read_le(core.frame.bytes, wire.HF_GBUFFER_PROJ)
+                let mv_ok: bool = rt_m4_is_finite(raw_mv) && !rt_is_zero_mat4(raw_mv)
+                let proj_ok: bool = rt_m4_is_finite(raw_proj) && !rt_is_zero_mat4(raw_proj)
+                let mv_mat: math.M4 = if mv_ok { raw_mv } else { math.m4_identity() }
+                let proj_mat: math.M4 = if proj_ok { raw_proj } else { math.m4_identity() }
+                let frustum: math.Frustum = if mv_ok && proj_ok {
+                    math.frustum_from_vp(math.m4_mul(proj_mat, mv_mat))
+                } else {
+                    gpu.frustum_open_all()
+                }
+                let fog_params: gpu.TerrainFogParams = rt_decode_terrain_fog_params(core.frame.bytes)
+                let (drawn_mask, total_draws, prev_mask): (u32, u32, u32) = rt_gl_aux_render_terrain_passes(
+                    req_mask,
+                    dim,
+                    cam_x,
+                    cam_y,
+                    cam_z,
+                    frustum,
+                    mv_mat,
+                    proj_mat,
+                    fog_params,
+                    atlas_tex,
+                    lightmap_tex,
+                )
+                prev_frame_mask = prev_mask
+                if drawn_mask != 0u32 {
+                    write_terrain_draw_pass_mask(mut core, frame_addr, prev_mask | drawn_mask)
+                }
+                if total_draws > 0u32 {
+                    agent.record_draw_calls(mut core.agent, total_draws)
+                    terrain_drew = true
+                }
+            }
+            if has_dyn {
+                out_flags = out_flags | flush_bridge_outputs(mut core, mut mods, frame_addr)
+            }
+            let handled_pass_mask: u32 = wire.TERRAIN_PASS_BIT_SOLID
+                | wire.TERRAIN_PASS_BIT_CUTOUT
+                | wire.TERRAIN_PASS_BIT_CUTOUT_MIPPED
+                | wire.TERRAIN_PASS_BIT_TRANSLUCENT
+            let post_solid_empty_cancel: bool = !terrain_drew
+                && tp_active
+                && (prev_frame_mask & wire.TERRAIN_PASS_BIT_SOLID) != 0u32
+                && req_mask != 0u32
+                && (req_mask & (~handled_pass_mask)) == 0u32
+                && (req_mask & wire.TERRAIN_PASS_BIT_SOLID) == 0u32
+            // Ignore mod-supplied OUT_CANCEL_EVENT here; cancel vanilla terrain only after real
+            // draws or on an empty handled non-Solid pass after Solid already drew this frame.
+            out_flags = out_flags & (~wire.OUT_CANCEL_EVENT)
+            if terrain_drew || post_solid_empty_cancel {
+                out_flags = out_flags | wire.OUT_CANCEL_EVENT
+            }
         }
     } else if hook_bit == wire.HOOK_WORLD_SHADOW {
         if rt_bloodstream_gbuffer_active(core, mods.bloodstream) {

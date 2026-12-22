@@ -4549,6 +4549,30 @@ pub fn VesselTerrainPipeline.rebuild_and_upload_mmdl2_budgeted(
     mut pipe: VesselTerrainPipeline,
     max_sections: u32,
 ) -> u32 needs { gl_api.GlDispatch } {
+    vtp_rebuild_and_upload_mmdl2_inner(mut pipe, max_sections, true)
+}
+
+/// Resets `pipe.budget` once at the start of a rendered frame so subsequent
+/// `rebuild_and_upload_mmdl2_continue` calls in the same frame share one upload cap.
+pub fn VesselTerrainPipeline.begin_upload_frame(mut pipe: VesselTerrainPipeline) {
+    pipe.budget.begin_frame()
+}
+
+/// Rebuilds and uploads up to `max_sections` queued dirty sections from `pipe`'s internal
+/// staged store using the active `MMDL2` pack without resetting `pipe.budget`. Call
+/// `begin_upload_frame` once per frame before invoking this across multiple render passes.
+pub fn VesselTerrainPipeline.rebuild_and_upload_mmdl2_continue(
+    mut pipe: VesselTerrainPipeline,
+    max_sections: u32,
+) -> u32 needs { gl_api.GlDispatch } {
+    vtp_rebuild_and_upload_mmdl2_inner(mut pipe, max_sections, false)
+}
+
+priv fn vtp_rebuild_and_upload_mmdl2_inner(
+    mut pipe: VesselTerrainPipeline,
+    max_sections: u32,
+    reset_budget: bool,
+) -> u32 needs { gl_api.GlDispatch } {
     if !pipe.initialized
         || pipe.shared_ebo.buf == 0u32
         || !VesselTerrainPipeline.has_mmdl2_pack(pipe)
@@ -4561,7 +4585,9 @@ pub fn VesselTerrainPipeline.rebuild_and_upload_mmdl2_budgeted(
     if pipe.scheduler.stats.queued_immediate == 0u64 && pipe.scheduler.stats.queued_async == 0u64 {
         return 0u32
     }
-    pipe.budget.begin_frame()
+    if reset_budget {
+        pipe.budget.begin_frame()
+    }
     let .Some(scratch_val) = pipe.scratch_pool.acquire() else {
         return 0u32
     }
@@ -5564,6 +5590,7 @@ priv fn vtp_flush_render_chunk(
     if !exec.gl_begun {
         let depth_write: i32 = if pass.depth_write() { 1i32 } else { 0i32 }
         gl_api.GlDispatch.set_depth_state(1i32, depth_write)
+        gl_api.GlDispatch.set_cull_face(1i32)
         if pass.blend_enabled() {
             gl_api.GlDispatch.set_blend(
                 1i32,
@@ -5637,12 +5664,12 @@ priv fn vtp_flush_render_chunk(
                         vtp_upload_region_origin_uniforms(pipe.locs, rel)
                     }
                     let lo: u64 = batch.first_cmd.to_u64()
+                    let index_type: u32 = if use_tl_ebo || pipe.shared_ebo.index_bytes != 2u32 {
+                        gl_api.GL_UNSIGNED_INT
+                    } else {
+                        gl_api.GL_UNSIGNED_SHORT
+                    }
                     let submitted: i32 = if use_indirect {
-                        let index_type: u32 = if use_tl_ebo || pipe.shared_ebo.index_bytes != 2u32 {
-                            gl_api.GL_UNSIGNED_INT
-                        } else {
-                            gl_api.GL_UNSIGNED_SHORT
-                        }
                         gl_api.GlDispatch.multi_draw_elements_indirect(
                             vao,
                             active_ebo,
@@ -5655,15 +5682,28 @@ priv fn vtp_flush_render_chunk(
                         )
                     } else {
                         let hi: u64 = lo + batch.cmd_count.to_u64()
-                        gl_api.GlDispatch.multi_draw_elements_base_vertex(
-                            vao,
-                            active_ebo,
-                            gl_api.GL_TRIANGLES,
-                            pipe.encoder.counts.view_of()[lo..hi],
-                            pipe.encoder.first_index_bytes.view_of()[lo..hi],
-                            pipe.encoder.base_vertices.view_of()[lo..hi],
-                            batch.cmd_count.to_i32(),
-                        )
+                        if index_type == gl_api.GL_UNSIGNED_INT {
+                            gl_api.GlDispatch.multi_draw_elements_base_vertex(
+                                vao,
+                                active_ebo,
+                                gl_api.GL_TRIANGLES,
+                                pipe.encoder.counts.view_of()[lo..hi],
+                                pipe.encoder.first_index_bytes.view_of()[lo..hi],
+                                pipe.encoder.base_vertices.view_of()[lo..hi],
+                                batch.cmd_count.to_i32(),
+                            )
+                        } else {
+                            gl_api.GlDispatch.multi_draw_elements_base_vertex_typed(
+                                vao,
+                                active_ebo,
+                                gl_api.GL_TRIANGLES,
+                                index_type,
+                                pipe.encoder.counts.view_of()[lo..hi],
+                                pipe.encoder.first_index_bytes.view_of()[lo..hi],
+                                pipe.encoder.base_vertices.view_of()[lo..hi],
+                                batch.cmd_count.to_i32(),
+                            )
+                        }
                     }
                     if submitted > 0i32 {
                         exec.draws += 1u32

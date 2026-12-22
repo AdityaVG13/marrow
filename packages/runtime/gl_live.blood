@@ -56,6 +56,10 @@ pub layer LiveGlDispatch: gl_api.GlDispatch needs { sys.SysC, RtC } {
         sys.SysC.msys_gl_set_depth_state(test_enabled, write_mask)
     }
 
+    fn set_cull_face(enable: i32) {
+        sys.SysC.msys_gl_set_cull_face(enable)
+    }
+
     fn set_color_mask(r: bool, g: bool, b: bool, a: bool) {
         sys.SysC.msys_gl_color_mask(r, g, b, a)
     }
@@ -580,6 +584,28 @@ pub layer LiveGlDispatch: gl_api.GlDispatch needs { sys.SysC, RtC } {
         sys.SysC.msys_gl_multi_draw_elements_base_vertex(vao, ebo, mode, counts, indices_u32, base_verts, draw_count)
     }
 
+    fn multi_draw_elements_base_vertex_typed(
+        vao: u32,
+        ebo: u32,
+        mode: u32,
+        index_type: u32,
+        counts: [i32],
+        indices: [u64],
+        base_verts: [i32],
+        draw_count: i32,
+    ) -> i32 {
+        sys.SysC.msys_gl_multi_draw_elements_base_vertex_typed(
+            vao,
+            ebo,
+            mode,
+            index_type,
+            counts,
+            indices,
+            base_verts,
+            draw_count,
+        )
+    }
+
     // --- Fences ---
 
     fn fence_create() -> u64 {
@@ -1094,6 +1120,12 @@ priv struct RtGlAux {
     pub terrain_pending_resync: bool
     /// Distinct dimensions ingested into `terrain_pipe` since the last full unload or reset.
     pub terrain_seen_dims: Vec<i32>
+    /// `true` once `VesselTerrainPipeline.begin_upload_frame` ran for the active frame.
+    pub terrain_budget_begun: bool
+    /// Total terrain sections rebuilt across `HOOK_FRAME_BEGIN` and `HOOK_VESSEL_TERRAIN_DRAW` this frame.
+    pub terrain_rebuilt_this_frame: u32
+    /// Runtime-tracked union of `wire.TERRAIN_PASS_BIT_*` passes with `> 0` draws on the active frame.
+    pub terrain_drawn_pass_mask_frame: u32
     pub icon_atlas_bound: bool
     pub icon_sheet_gen: u32
     pub last_terrain_atlas_tex: u32
@@ -1220,6 +1252,9 @@ priv fn RtGlAux.new() -> RtGlAux {
         terrain_pending_clear: false,
         terrain_pending_resync: false,
         terrain_seen_dims: Vec.new<i32>(),
+        terrain_budget_begun: false,
+        terrain_rebuilt_this_frame: 0u32,
+        terrain_drawn_pass_mask_frame: 0u32,
         icon_atlas_bound: false,
         icon_sheet_gen: 0u32,
         last_terrain_atlas_tex: 0u32,
@@ -1475,6 +1510,9 @@ priv fn rt_gl_aux_reset_cpu(mut aux: RtGlAux) {
     aux.terrain_pending_clear = false
     aux.terrain_pending_resync = false
     aux.terrain_seen_dims.clear()
+    aux.terrain_budget_begun = false
+    aux.terrain_rebuilt_this_frame = 0u32
+    aux.terrain_drawn_pass_mask_frame = 0u32
     aux.icon_atlas_bound = false
     aux.icon_sheet_gen = 0u32
     aux.last_terrain_atlas_tex = 0u32
@@ -3621,6 +3659,18 @@ priv fn rt_gl_aux_terrain_flush_if_live(mut unloaded_terrain: bool) -> bool need
     did_unload
 }
 
+priv fn rt_gl_aux_reset_terrain_frame() needs { RtC } {
+    let h: u64 = RtC.mrt_slot_get(SLOT_GL_AUX)
+    if h == 0u64 {
+        return
+    }
+    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
+    aux.terrain_budget_begun = false
+    aux.terrain_rebuilt_this_frame = 0u32
+    aux.terrain_drawn_pass_mask_frame = 0u32
+    std.hot.box_put<RtGlAux>(h, move aux)
+}
+
 priv fn rt_gl_aux_terrain_pipe_sync_and_rebuild(
     gl_ready: bool,
     allow_lazy_init: bool,
@@ -3628,6 +3678,26 @@ priv fn rt_gl_aux_terrain_pipe_sync_and_rebuild(
     cam_y: f64,
     cam_z: f64,
     max_rebuild_sections: u32,
+) -> bool needs { gl_api.GlDispatch, RtC } {
+    rt_gl_aux_terrain_pipe_sync_and_rebuild_frame(
+        gl_ready,
+        allow_lazy_init,
+        cam_x,
+        cam_y,
+        cam_z,
+        max_rebuild_sections,
+        true,
+    )
+}
+
+priv fn rt_gl_aux_terrain_pipe_sync_and_rebuild_frame(
+    gl_ready: bool,
+    allow_lazy_init: bool,
+    cam_x: f64,
+    cam_y: f64,
+    cam_z: f64,
+    max_rebuild_sections: u32,
+    begin_frame: bool,
 ) -> bool needs { gl_api.GlDispatch, RtC } {
     if !gl_ready {
         return false
@@ -3638,6 +3708,10 @@ priv fn rt_gl_aux_terrain_pipe_sync_and_rebuild(
     }
     let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
     defer std.hot.box_put<RtGlAux>(h, move aux)
+    if begin_frame {
+        aux.terrain_budget_begun = false
+        aux.terrain_rebuilt_this_frame = 0u32
+    }
     if aux.terrain_pipe.is_none() {
         if !allow_lazy_init || aux.pending_mmdl2_bytes.len() == 0u64 {
             return false
@@ -3670,6 +3744,10 @@ priv fn rt_gl_aux_terrain_pipe_sync_and_rebuild(
             }
         }
         if !blocked {
+            if tp.initialized && !aux.terrain_budget_begun {
+                gpu.VesselTerrainPipeline.begin_upload_frame(mut tp)
+                aux.terrain_budget_begun = true
+            }
             if tp.initialized && aux.pending_mmdl2_bytes.len() > 0u64 {
                 rt_gl_aux_apply_pending_mmdl2(mut aux, mut tp)
             }
@@ -3693,15 +3771,24 @@ priv fn rt_gl_aux_terrain_pipe_sync_and_rebuild(
                     rt_floor_section_coord(cam_y),
                     rt_floor_section_coord(cam_z),
                 )
-                if tp.initialized && max_rebuild_sections > 0u32 {
+                let remaining_rebuild: u32 = if max_rebuild_sections > aux.terrain_rebuilt_this_frame {
+                    max_rebuild_sections - aux.terrain_rebuilt_this_frame
+                } else {
+                    0u32
+                }
+                if tp.initialized && remaining_rebuild > 0u32 {
                     if !gl_checked {
                         gl_ok = gl_api.GlDispatch.ready()
                         gl_checked = true
                     }
                     if gl_ok {
-                        let _rebuilt: u32 = gpu.VesselTerrainPipeline.rebuild_and_upload_mmdl2_budgeted(
+                        let rebuilt: u32 = gpu.VesselTerrainPipeline.rebuild_and_upload_mmdl2_continue(
                             mut tp,
-                            max_rebuild_sections,
+                            remaining_rebuild,
+                        )
+                        aux.terrain_rebuilt_this_frame = std.u32.saturating_add(
+                            aux.terrain_rebuilt_this_frame,
+                            rebuilt,
                         )
                     }
                 }
@@ -3822,6 +3909,7 @@ priv fn rt_gl_aux_terrain_on_world_unload(
     defer std.hot.box_put<RtGlAux>(h, move aux)
     rt_gl_aux_clear_pending_terrain_ops(mut aux)
     aux.terrain_pending_resync = false
+    aux.terrain_drawn_pass_mask_frame = 0u32
     if aux.terrain_pipe.is_none() {
         aux.terrain_pending_clear = false
         aux.terrain_seen_dims.clear()
@@ -3856,6 +3944,50 @@ priv fn rt_gl_aux_terrain_on_world_unload(
     active_after
 }
 
+// Decodes live vanilla linear fog from `BloodUbo.extra[22..23]` (`0xCE0..0xCFF`).
+// Returns `TerrainFogParams.none()` when `fog_valid == 0` or any float is non-finite.
+priv fn rt_decode_terrain_fog_params(frame_bytes: [u8]) -> gpu.TerrainFogParams {
+    let col_off: u64 = wire.HF_UBO + wire.UBO_EXTRA_TERRAIN_FOG_COLOR
+    let rng_off: u64 = wire.HF_UBO + wire.UBO_EXTRA_TERRAIN_FOG_RANGE
+    if frame_bytes.len() < rng_off + 16u64 {
+        return gpu.TerrainFogParams.none()
+    }
+    let valid: u32 = wire.get_u32_le(frame_bytes, rng_off + 12u64)
+    if valid == 0u32 {
+        return gpu.TerrainFogParams.none()
+    }
+    let r: f32 = wire.get_f32_le(frame_bytes, col_off)
+    let g: f32 = wire.get_f32_le(frame_bytes, col_off + 4u64)
+    let b: f32 = wire.get_f32_le(frame_bytes, col_off + 8u64)
+    let a: f32 = wire.get_f32_le(frame_bytes, col_off + 12u64)
+    let start: f32 = wire.get_f32_le(frame_bytes, rng_off)
+    let end: f32 = wire.get_f32_le(frame_bytes, rng_off + 4u64)
+    let raw_shape: i32 = wire.get_i32_le(frame_bytes, rng_off + 8u64)
+    if !std.f32.is_finite(r)
+        || !std.f32.is_finite(g)
+        || !std.f32.is_finite(b)
+        || !std.f32.is_finite(a)
+        || !std.f32.is_finite(start)
+        || !std.f32.is_finite(end)
+    {
+        return gpu.TerrainFogParams.none()
+    }
+    let shape: i32 = if raw_shape == gpu.TERRAIN_FOG_SHAPE_CYLINDRICAL {
+        gpu.TERRAIN_FOG_SHAPE_CYLINDRICAL
+    } else {
+        gpu.TERRAIN_FOG_SHAPE_SPHERICAL
+    }
+    gpu.TerrainFogParams.linear(
+        math.clamp_f32(r, 0.0f32, 1.0f32),
+        math.clamp_f32(g, 0.0f32, 1.0f32),
+        math.clamp_f32(b, 0.0f32, 1.0f32),
+        math.clamp_f32(a, 0.0f32, 1.0f32),
+        start,
+        end,
+        shape,
+    )
+}
+
 priv fn rt_gl_aux_render_one_terrain_pass(
     mut tp: gpu.VesselTerrainPipeline,
     req_mask: u32,
@@ -3868,6 +4000,7 @@ priv fn rt_gl_aux_render_one_terrain_pass(
     frustum: math.Frustum,
     mv_mat: math.M4,
     proj_mat: math.M4,
+    fog_params: gpu.TerrainFogParams,
     atlas_tex: u32,
     lightmap_tex: u32,
     mut drawn_mask: u32,
@@ -3886,7 +4019,7 @@ priv fn rt_gl_aux_render_one_terrain_pass(
         frustum,
         mv_mat,
         proj_mat,
-        gpu.TerrainFogParams.none(),
+        fog_params,
         atlas_tex,
         lightmap_tex,
     )
@@ -3897,7 +4030,8 @@ priv fn rt_gl_aux_render_one_terrain_pass(
 }
 
 // Executes requested `wire.TERRAIN_PASS_BIT_*` passes on `RtGlAux.terrain_pipe` in canonical
-// order (Solid, CutoutMipped, Cutout, Translucent) and returns `(drawn_mask, total_draws)`.
+// order (Solid, CutoutMipped, Cutout, Translucent) and returns
+// `(drawn_mask, total_draws, prev_frame_drawn_mask)`.
 // `TERRAIN_PASS_BIT_TRIPWIRE` has no distinct `TerrainRenderPass` in the 4-pass pipeline and
 // is left unset so vanilla terrain renders tripwire without double-drawing `Cutout`.
 priv fn rt_gl_aux_render_terrain_passes(
@@ -3909,20 +4043,22 @@ priv fn rt_gl_aux_render_terrain_passes(
     frustum: math.Frustum,
     mv_mat: math.M4,
     proj_mat: math.M4,
+    fog_params: gpu.TerrainFogParams,
     atlas_tex: u32,
     lightmap_tex: u32,
-) -> (u32, u32) needs { gl_api.GlDispatch, RtC } {
+) -> (u32, u32, u32) needs { gl_api.GlDispatch, RtC } {
     if req_mask == 0u32 {
-        return (0u32, 0u32)
+        return (0u32, 0u32, 0u32)
     }
     let h: u64 = RtC.mrt_slot_get(SLOT_GL_AUX)
     if h == 0u64 {
-        return (0u32, 0u32)
+        return (0u32, 0u32, 0u32)
     }
     let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
     defer std.hot.box_put<RtGlAux>(h, move aux)
+    let prev_frame_mask: u32 = aux.terrain_drawn_pass_mask_frame
     if aux.terrain_pending_clear || aux.terrain_pipe.is_none() {
-        return (0u32, 0u32)
+        return (0u32, 0u32, prev_frame_mask)
     }
     let opt: Option<gpu.VesselTerrainPipeline> = std.mem.replace<Option<gpu.VesselTerrainPipeline>>(
         mut aux.terrain_pipe,
@@ -3944,6 +4080,7 @@ priv fn rt_gl_aux_render_terrain_passes(
                 frustum,
                 mv_mat,
                 proj_mat,
+                fog_params,
                 atlas_tex,
                 lightmap_tex,
                 mut drawn_mask,
@@ -3961,6 +4098,7 @@ priv fn rt_gl_aux_render_terrain_passes(
                 frustum,
                 mv_mat,
                 proj_mat,
+                fog_params,
                 atlas_tex,
                 lightmap_tex,
                 mut drawn_mask,
@@ -3978,6 +4116,7 @@ priv fn rt_gl_aux_render_terrain_passes(
                 frustum,
                 mv_mat,
                 proj_mat,
+                fog_params,
                 atlas_tex,
                 lightmap_tex,
                 mut drawn_mask,
@@ -3995,6 +4134,7 @@ priv fn rt_gl_aux_render_terrain_passes(
                 frustum,
                 mv_mat,
                 proj_mat,
+                fog_params,
                 atlas_tex,
                 lightmap_tex,
                 mut drawn_mask,
@@ -4003,7 +4143,10 @@ priv fn rt_gl_aux_render_terrain_passes(
         }
         aux.terrain_pipe = .Some(move tp)
     }
-    (drawn_mask, total_draws)
+    if drawn_mask != 0u32 {
+        aux.terrain_drawn_pass_mask_frame = prev_frame_mask | drawn_mask
+    }
+    (drawn_mask, total_draws, prev_frame_mask)
 }
 
 priv const RT_KEY_F1: u32 = 290u32

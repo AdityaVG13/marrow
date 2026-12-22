@@ -3711,6 +3711,11 @@ void msys_gl_set_depth_state(int32_t test_enabled, int32_t write_mask) {
     msys_cache_depth_mask(write_mask != 0 ? GL_TRUE : GL_FALSE);
 }
 
+void msys_gl_set_cull_face(int32_t enabled) {
+    if (!g_gl.ready) return;
+    msys_cache_set_cap(GL_CULL_FACE, enabled != 0 ? GL_TRUE : GL_FALSE);
+}
+
 void msys_gl_color_mask(bool r, bool g, bool b, bool a) {
     if (!g_gl.ready) return;
     msys_cache_color_mask(
@@ -7122,7 +7127,7 @@ static uint64_t msys_index_type_size(uint32_t index_type) {
 uint32_t msys_gl_caps_mask(void) {
     if (!g_gl.ready) return 0u;
     uint32_t mask = 0u;
-    if (g_gl.MultiDrawElementsBaseVertex) {
+    if (g_gl.MultiDrawElementsBaseVertex || g_gl.DrawElementsBaseVertex) {
         mask |= MSYS_GL_CAP_MULTI_DRAW_ELEMENTS_BASE_VERTEX;
     }
     if (g_gl.MultiDrawArraysIndirect) {
@@ -7325,7 +7330,7 @@ static int32_t msys_multi_draw_elements_bv_impl(
     const int32_t *base_verts, size_t base_verts_len,
     int32_t draw_count
 ) {
-    if (!g_gl.ready || !g_gl.MultiDrawElementsBaseVertex ||
+    if (!g_gl.ready || (!g_gl.MultiDrawElementsBaseVertex && !g_gl.DrawElementsBaseVertex) ||
         !g_gl.BindVertexArray || !g_gl.BindBuffer) {
         return 0;
     }
@@ -7366,14 +7371,28 @@ static int32_t msys_multi_draw_elements_bv_impl(
     msys_cache_bind_vao((GLuint)vao);
     msys_cache_bind_buffer(GL_ELEMENT_ARRAY_BUFFER, (GLuint)ebo);
     msys_state_apply_baseline_if_pending();
-    g_gl.MultiDrawElementsBaseVertex(
-        (GLenum)mode,
-        (const GLsizei *)counts,
-        (GLenum)index_type,
-        ptrs,
-        (GLsizei)draw_count,
-        (const GLint *)base_verts
-    );
+    if (g_gl.MultiDrawElementsBaseVertex) {
+        g_gl.MultiDrawElementsBaseVertex(
+            (GLenum)mode,
+            (const GLsizei *)counts,
+            (GLenum)index_type,
+            ptrs,
+            (GLsizei)draw_count,
+            (const GLint *)base_verts
+        );
+    } else {
+        for (size_t i = 0u; i < n; i++) {
+            if (counts[i] > 0) {
+                g_gl.DrawElementsBaseVertex(
+                    (GLenum)mode,
+                    (GLsizei)counts[i],
+                    (GLenum)index_type,
+                    ptrs[i],
+                    (GLint)base_verts[i]
+                );
+            }
+        }
+    }
 
     if (ptrs != stack_ptrs) {
         free(ptrs);

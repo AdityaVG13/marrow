@@ -56,6 +56,8 @@ pub enum GlCallTag {
     SetBlend,
     /// `GlDispatch.set_depth_state`
     SetDepthState,
+    /// `GlDispatch.set_cull_face`
+    SetCullFace,
     /// `GlDispatch.set_color_mask`
     SetColorMask,
     /// `GlDispatch.set_draw_buffer_blend`
@@ -222,6 +224,8 @@ pub enum GlCallTag {
     MultiDrawArraysFallback,
     /// `GlDispatch.multi_draw_elements_base_vertex`
     MultiDrawElementsBaseVertex,
+    /// `GlDispatch.multi_draw_elements_base_vertex_typed`
+    MultiDrawElementsBaseVertexTyped,
     /// `GlDispatch.fence_create`
     FenceCreate,
     /// `GlDispatch.fence_wait`
@@ -269,6 +273,8 @@ pub struct SavedGlState {
     pub depth_test_enabled: bool,
     /// Saved depth buffer write mask flag.
     pub depth_write_mask: bool,
+    /// Saved `GL_CULL_FACE` enable flag.
+    pub cull_face_enabled: bool,
     /// Saved global color write mask `(r, g, b, a)`.
     pub color_mask: [bool; 4],
     /// Saved active texture unit index (`GL_TEXTURE0 + unit`).
@@ -596,6 +602,14 @@ pub struct MockGlState {
     pub depth_test_enabled: bool,
     /// Whether depth buffer writes are currently enabled.
     pub depth_write_mask: bool,
+    /// Whether `GL_CULL_FACE` is currently enabled.
+    pub cull_face_enabled: bool,
+    /// Total number of accepted `set_cull_face` calls issued while ready.
+    pub cull_face_count: u64,
+    /// Total number of accepted `set_cull_face` calls with `enable != 0` issued while ready.
+    pub cull_face_enable_count: u64,
+    /// Most recent `index_type` passed to a successful `multi_draw_elements_base_vertex*` call.
+    pub last_base_vertex_index_type: u32,
     /// Active global color write mask `(r, g, b, a)`.
     pub color_mask: [bool; 4],
     /// Currently active texture unit index (`GL_TEXTURE0 + unit`).
@@ -733,6 +747,10 @@ pub fn MockGlState.with_caps(caps_mask: u32) -> MockGlState {
         blend_dst_alpha: GL_ZERO,
         depth_test_enabled: false,
         depth_write_mask: true,
+        cull_face_enabled: false,
+        cull_face_count: 0u64,
+        cull_face_enable_count: 0u64,
+        last_base_vertex_index_type: 0u32,
         color_mask: [true; 4],
         active_texture_unit: 0u32,
         color_mask_count: 0u64,
@@ -1372,6 +1390,7 @@ pub layer MockGlDispatch(s: std.sync.Shared<std.sync.Mutex<MockGlState>>): GlDis
                 blend_dst_alpha: st.blend_dst_alpha,
                 depth_test_enabled: st.depth_test_enabled,
                 depth_write_mask: st.depth_write_mask,
+                cull_face_enabled: st.cull_face_enabled,
                 color_mask: st.color_mask,
                 active_texture_unit: st.active_texture_unit,
                 bound_fbo: st.bound_fbo,
@@ -1388,8 +1407,9 @@ pub layer MockGlDispatch(s: std.sync.Shared<std.sync.Mutex<MockGlState>>): GlDis
             if st.state_depth > st.max_state_depth {
                 st.max_state_depth = st.state_depth
             }
-            // Match `msys_gl_save_state`: disable `GL_BLEND` on baseline entry.
+            // Match `msys_gl_save_state`: disable `GL_BLEND` and `GL_CULL_FACE` on baseline entry.
             st.blend_enabled = false
+            st.cull_face_enabled = false
         })
     }
 
@@ -1419,6 +1439,7 @@ pub layer MockGlDispatch(s: std.sync.Shared<std.sync.Mutex<MockGlState>>): GlDis
             st.blend_dst_alpha = popped.blend_dst_alpha
             st.depth_test_enabled = popped.depth_test_enabled
             st.depth_write_mask = popped.depth_write_mask
+            st.cull_face_enabled = popped.cull_face_enabled
             st.color_mask = popped.color_mask
             st.active_texture_unit = popped.active_texture_unit
             st.bound_fbo = popped.bound_fbo
@@ -1473,6 +1494,21 @@ pub layer MockGlDispatch(s: std.sync.Shared<std.sync.Mutex<MockGlState>>): GlDis
             }
             st.depth_test_enabled = test_enabled != 0i32
             st.depth_write_mask = write_mask != 0i32
+        })
+    }
+
+    fn set_cull_face(enable: i32) {
+        std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
+            st.call_log.push(GlCallTag.SetCullFace)
+            if !st.is_ready {
+                return
+            }
+            let on: bool = enable != 0i32
+            st.cull_face_enabled = on
+            st.cull_face_count += 1u64
+            if on {
+                st.cull_face_enable_count += 1u64
+            }
         })
     }
 
@@ -2706,6 +2742,40 @@ pub layer MockGlDispatch(s: std.sync.Shared<std.sync.Mutex<MockGlState>>): GlDis
             if !st.is_ready || !args_ok || (st.caps_mask & GL_CAP_MULTI_DRAW_ELEMENTS_BASE_VERTEX) == 0u32 {
                 return 0i32
             }
+            st.last_base_vertex_index_type = GL_UNSIGNED_INT
+            st.draw_count += 1u64
+            draw_count
+        })
+    }
+
+    fn multi_draw_elements_base_vertex_typed(
+        vao: u32,
+        ebo: u32,
+        _mode: u32,
+        index_type: u32,
+        counts: [i32],
+        indices: [u64],
+        base_verts: [i32],
+        draw_count: i32,
+    ) -> i32 {
+        let type_ok: bool = index_type == GL_UNSIGNED_BYTE
+            || index_type == GL_UNSIGNED_SHORT
+            || index_type == GL_UNSIGNED_INT
+        let args_ok: bool = if !type_ok || vao == 0u32 || ebo == 0u32 || draw_count <= 0i32 {
+            false
+        } else {
+            let n: u64 = draw_count.to_u64()
+            counts.len() >= n
+                && indices.len() >= n
+                && base_verts.len() >= n
+                && check_all_non_negative(counts, n)
+        }
+        std.sync.Shared.with_mutex<MockGlState, i32>(s, |mut st: MockGlState| -> i32 {
+            st.call_log.push(GlCallTag.MultiDrawElementsBaseVertexTyped)
+            if !st.is_ready || !args_ok || (st.caps_mask & GL_CAP_MULTI_DRAW_ELEMENTS_BASE_VERTEX) == 0u32 {
+                return 0i32
+            }
+            st.last_base_vertex_index_type = index_type
             st.draw_count += 1u64
             draw_count
         })

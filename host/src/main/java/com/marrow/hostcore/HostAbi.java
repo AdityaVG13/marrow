@@ -446,6 +446,8 @@ public final class HostAbi {
     public static final long HF_KEY_MODS_MASK = 0x1F1L;
     /** perm_level: u8 (local player command permission level 0..4). */
     public static final long HF_PERM_LEVEL = 0x1F2L;
+    /** terrain_req_pass_mask: u8 (bitmask of TERRAIN_PASS_BIT_* requested by host for HOOK_TERRAIN_DRAW; reserved slot 0x1F3, additive). */
+    public static final long HF_TERRAIN_REQ_PASS_MASK = 0x1F3L;
     /** depth_far: f32 (camera far clip plane distance in blocks). */
     public static final long HF_DEPTH_FAR = 0x1F4L;
     /** render_distance: f32 (chunk render distance in blocks, chunks * 16.0; aligned reserved slot 0x1F8..0x1FB, additive). */

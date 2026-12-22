@@ -6523,3 +6523,78 @@ test "VesselTerrainPipeline guards generation exhaustion and blocks aliased edit
     gl_api.mock_gl_close(move s)
 }
 
+test "VesselTerrainPipeline enables cull_face, honors typed base-vertex index_type, and shares upload frame budget" {
+    let raw_pack: Vec<u8> = vtp_t_encode_mmdl2(vtp_t_make_baked_cube_mmdl2_pack())
+    let crc_pack: u32 = std.hash.crc32(raw_pack.view_of())
+    let palette: [u16; 2] = [0u16, 1u16]
+    let empty_u8: [u8; 0] = []
+    let empty_u32: [u32; 0] = []
+    let vox_mid: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+    vox_mid[(8u64 << 8u64) | (8u64 << 4u64) | 8u64] = 1u8
+    let packed_mid: Vec<u64> = vtp_t_pack_mc21_bpe4(vox_mid.view_of())
+
+    let s = gl_api.mock_gl_with_caps(gl_api.GL_CAP_MULTI_DRAW_ELEMENTS_BASE_VERTEX)
+    provide { gl_api.MockGlDispatch(s) } {
+        let pipe: VesselTerrainPipeline = VesselTerrainPipeline.with_config(vtp_t_small_cfg())
+        assert pipe.init(false)
+        assert pipe.set_mmdl2_bytes_with_crc32(raw_pack.view_of(), crc_pack)
+        pipe.set_camera(0i32, 0i32, 0i32)
+
+        // Queue 6 async sections and cap upload budget to 2 async sections/frame.
+        let sx: i32 = 0i32
+        while sx < 6i32 {
+            assert pipe.ingest_section_mc21_raw(
+                0i32, sx, 0i32, 0i32,
+                4u8, packed_mid.view_of(), 2u32, palette,
+                empty_u8, empty_u8, 0u8, 0u8, empty_u32, false,
+            ) > 0u64
+            sx += 1i32
+        }
+        pipe.budget = chunk.UploadBudget.new(65_536u64, 2u32)
+        pipe.begin_upload_frame()
+        assert pipe.rebuild_and_upload_mmdl2_continue(8u32) == 2u32
+        // Repeated continue calls in the same frame do not reset pipe.budget.
+        assert pipe.rebuild_and_upload_mmdl2_continue(8u32) == 0u32
+        assert pipe.rebuild_and_upload_mmdl2_continue(8u32) == 0u32
+        assert pipe.active_sections == 2u32
+
+        // Calling begin_upload_frame once opens the next frame's budget.
+        pipe.begin_upload_frame()
+        assert pipe.rebuild_and_upload_mmdl2_continue(8u32) == 2u32
+        assert pipe.rebuild_and_upload_mmdl2_continue(8u32) == 0u32
+        assert pipe.active_sections == 4u32
+
+        // Rendering enables GL_CULL_FACE inside save_state and restores caller state (false).
+        let cam: (math.M4, math.M4, math.Frustum) = vtp_t_build_frustum(0.5f32, 256.0f32)
+        let st_u32: TerrainPipelineStats = pipe.render_pass(
+            .Solid, 0i32, 8.0f64, 8.0f64, -16.0f64,
+            frustum_open_all(), cam.0, cam.1, TerrainFogParams.none(),
+        )
+        assert st_u32.draw_calls > 0u32
+        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut mst: gl_api.MockGlState| {
+            assert mst.cull_face_enable_count >= 1u64
+            assert !mst.cull_face_enabled
+            assert mst.last_base_vertex_index_type == gl_api.GL_UNSIGNED_INT
+        })
+
+        // Switching shared_ebo.index_bytes to 2 routes non-MDI draws through typed GL_UNSIGNED_SHORT.
+        pipe.shared_ebo.index_bytes = 2u32
+        pipe.encoder.index_bytes = 2u32
+        let st_u16: TerrainPipelineStats = pipe.render_pass(
+            .Solid, 0i32, 8.0f64, 8.0f64, -16.0f64,
+            frustum_open_all(), cam.0, cam.1, TerrainFogParams.none(),
+        )
+        assert st_u16.draw_calls > 0u32
+        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut mst: gl_api.MockGlState| {
+            assert mst.last_base_vertex_index_type == gl_api.GL_UNSIGNED_SHORT
+        })
+        pipe.shared_ebo.index_bytes = 4u32
+        pipe.encoder.index_bytes = 4u32
+
+        pipe.destroy()
+        assert gl_api.mock_gl_live_count(s) == 0u64
+    }
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}
+
