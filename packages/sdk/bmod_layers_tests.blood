@@ -513,6 +513,11 @@ priv fn mock_dispatch(
         // 9: Save
         0x0901u32 => { let _ = encode_bool_resp(mut out, true); mock_finish(lm, 1u64) },
         0x0902u32 => {
+            if absent {
+                wire.put_i64_le(mut out, 0u64, -1i64)
+                wire.put_u32_le(mut out, 8u64, 0u32)
+                return mock_finish(lm, 12u64)
+            }
             let blob: [u8] = "save!"
             let max_b: u32 = prim.read_u32_le(in_bytes, 8u64) ?? 0u32
             let copy_n: u64 = if max_b.to_u64() < blob.len() { max_b.to_u64() } else { blob.len() }
@@ -1064,7 +1069,7 @@ test "bmod_layers_reject_ungranted_and_unbound_without_calling_trampoline" {
                     9u32 => {
                         let b: [u8; 8] = [0u8; 8]
                         assert !Save.save_blob(1u64, "x")
-                        assert Save.load_blob(1u64, mut b) == -1i64
+                        assert Save.load_blob(1u64, mut b) == -2i64
                         assert Save.cfg_get("k", "fallback") == "fallback"
                     },
                     10u32 => {
@@ -1093,7 +1098,9 @@ test "bmod_layers_reject_ungranted_and_unbound_without_calling_trampoline" {
     }
     provide { marrow.VtableInvoker = MockVtableInvoker(s) } {
         provide { marrow.Core = BmodCoreLayer(unbound), marrow.Save = BmodSaveLayer(unbound) } {
+            let ub: [u8; 8] = [0u8; 8]
             assert Core.tick() == 0u64
+            assert Save.load_blob(1u64, mut ub) == -2i64
             assert Save.cfg_get("k", "fb") == "fb"
         }
     }
@@ -1221,6 +1228,7 @@ test "bmod_layers_host_errors_truncation_dyn_growth_and_large_buffers" {
             assert Net.recv(1u64, mut b).is_none()
             assert UiV2.hovered_ingredient().is_none()
             assert WorldRead.raycast(0i32, v0, v0, 1.0f32).is_none()
+            assert Save.load_blob(1u64, mut b) == -1i64
             assert Save.cfg_get("missing", "def") == "def"
             assert DataV2.find_def_id(0u8, 1u64).is_none()
             assert DataV2.canonical_hash(0u8, 1u32).is_none()
@@ -2078,6 +2086,7 @@ test "bmod_layers_cfg_str_stack_boundaries_and_parity" {
 
     // 4. Truncated framing, unknown tag, negative rc, and OOB positive rc return default.
     let bad_empty: [u8; 0] = []
+    assert bmod_decode_opt_str_or_fallback(bad_empty, "fb") == "fb"
     let bad_tag_only: [u8; 1] = [1u8]
     let bad_tag_val: [u8; 5] = [2u8, 0u8, 0u8, 0u8, 0u8]
     let bad_short_pay: [u8; 6] = [1u8, 4u8, 0u8, 0u8, 0u8, 'a']
@@ -2152,4 +2161,346 @@ test "bmod_layers_cfg_str_stack_boundaries_and_parity" {
 
     // 6. Verify static fallback > 23 B behavior.
     assert bmod_zero_alloc_long_static_fb_probe()
+}
+
+priv struct DynRetryProbeState {
+    priv caps: Vec<u64>
+    priv reply: Vec<u8>
+    priv retry_rc: i32
+}
+
+priv layer DynRetryProbeInvoker(state: std.sync.Shared<std.sync.Mutex<DynRetryProbeState>>): VtableInvoker {
+    fn call(_ctx: VtableCallCtx, _svc_id: u32, _op: u32, _in_bytes: [u8], mut out: [u8]) -> i32 {
+        let cap: u64 = out.len()
+        let (rep, rc): (Vec<u8>, i32) = std.sync.Shared.with_mutex<DynRetryProbeState, (Vec<u8>, i32)>(
+            state,
+            |mut st: DynRetryProbeState| -> (Vec<u8>, i32) {
+                st.caps.push(cap)
+                (copy_slice_to_vec(st.reply.view_of()), st.retry_rc)
+            },
+        )
+        if cap == 517u64 {
+            return abi_vtable.SVC_ERR_TOO_SMALL
+        }
+        let _: u64 = copy_bytes_into(rep.view_of(), mut out)
+        rc
+    }
+}
+
+test "bmod_call_dyn_retry_rejects_oob_and_honors_short_rc" {
+    let ctx: VtableCallCtx = mock_ctx(abi_vtable.SVC_ALL_MASK)
+
+    // OOB positive count on the 1024 B heap retry must be rejected even with a valid payload in buffer.
+    let valid_oob: Vec<u8> = encode_opt_str_resp(.Some("oversized_ok"))
+    let s1 = std.sync.Shared.new_mutex<DynRetryProbeState>(DynRetryProbeState {
+        caps: Vec.new<u64>()
+        reply: move valid_oob
+        retry_rc: 1025i32
+    })
+    defer std.sync.Shared.release_mutex(move s1)
+    provide { marrow.VtableInvoker = DynRetryProbeInvoker(s1) } {
+        provide { marrow.Core = BmodCoreLayer(ctx) } {
+            assert Core.cfg_get_str("k", "retry_oob_fb") == "retry_oob_fb"
+        }
+    }
+    let ok1: bool = std.sync.Shared.with_mutex<DynRetryProbeState, bool>(s1, |mut st: DynRetryProbeState| -> bool {
+        st.caps.len() == 2u64 && st.caps[0u64] == 517u64 && st.caps[1u64] == 1024u64
+    })
+    assert ok1
+
+    // Short positive count on the 1024 B heap retry limits decoding to the reported byte count.
+    let valid_short: Vec<u8> = encode_opt_str_resp(.Some("abcdef"))
+    assert valid_short.len() == 11u64
+    let s2 = std.sync.Shared.new_mutex<DynRetryProbeState>(DynRetryProbeState {
+        caps: Vec.new<u64>()
+        reply: move valid_short
+        retry_rc: 7i32
+    })
+    defer std.sync.Shared.release_mutex(move s2)
+    provide { marrow.VtableInvoker = DynRetryProbeInvoker(s2) } {
+        provide { marrow.Core = BmodCoreLayer(ctx) } {
+            assert Core.cfg_get_str("k", "retry_short_fb") == "retry_short_fb"
+        }
+    }
+    let ok2: bool = std.sync.Shared.with_mutex<DynRetryProbeState, bool>(s2, |mut st: DynRetryProbeState| -> bool {
+        st.caps.len() == 2u64 && st.caps[0u64] == 517u64 && st.caps[1u64] == 1024u64
+    })
+    assert ok2
+}
+
+priv fn make_read_i64_reply(total: i64, copied: u32, payload: [u8]) -> Vec<u8> {
+    let w: prim.ByteWriter = prim.ByteWriter.with_capacity(12u64 + payload.len())
+    w.push_i64_le(total)
+    w.push_u32_le(copied)
+    w.push_bytes(payload)
+    w.into_vec()
+}
+
+priv fn bytes_all_eq(buf: [u8], want: u8) -> bool {
+    let i: u64 = 0u64
+    while i < buf.len() {
+        if buf[i] != want {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+test "bmod_save_load_blob_distinguishes_absent_from_errors" {
+    let s = probe_state_new()
+    defer std.sync.Shared.release_mutex(move s)
+    let ctx: VtableCallCtx = mock_ctx(abi_vtable.SVC_ALL_MASK)
+    let sentinel: u8 = 0xCCu8
+
+    // 1. Confirmed absent (-1, copied = 0) returns -1 in both len and OK modes (stack and heap).
+    let absent_rep: Vec<u8> = make_read_i64_reply(-1i64, 0u32, "")
+    let modes: [bool; 2] = [true, false]
+    let mi: u64 = 0u64
+    while mi < 2u64 {
+        let lm: bool = modes[mi]
+        probe_reset(s, absent_rep.view_of(), lm, true)
+        provide { marrow.VtableInvoker = ProbeInvoker(s) } {
+            provide { marrow.Save = BmodSaveLayer(ctx) } {
+                let out: [u8; 8] = [sentinel; 8]
+                assert Save.load_blob(1u64, mut out) == -1i64
+                assert bytes_all_eq(out, sentinel)
+                let big: [u8; 300] = [sentinel; 300]
+                assert Save.load_blob(1u64, mut big) == -1i64
+                assert bytes_all_eq(big, sentinel)
+            }
+        }
+        mi += 1u64
+    }
+
+    // Explicit host negative error code (<= -2, copied = 0) is preserved.
+    let err_rep: Vec<u8> = make_read_i64_reply(-5i64, 0u32, "")
+    probe_reset(s, err_rep.view_of(), true, false)
+    provide { marrow.VtableInvoker = ProbeInvoker(s) } {
+        provide { marrow.Save = BmodSaveLayer(ctx) } {
+            let out: [u8; 8] = [sentinel; 8]
+            assert Save.load_blob(1u64, mut out) == -5i64
+            assert bytes_all_eq(out, sentinel)
+        }
+    }
+
+    // Negative total with non-zero copied count is malformed -> -2 (never -1).
+    let bad_neg: Vec<u8> = make_read_i64_reply(-1i64, 1u32, "x")
+    probe_reset(s, bad_neg.view_of(), true, false)
+    provide { marrow.VtableInvoker = ProbeInvoker(s) } {
+        provide { marrow.Save = BmodSaveLayer(ctx) } {
+            let out: [u8; 8] = [sentinel; 8]
+            assert Save.load_blob(1u64, mut out) == -2i64
+            assert bytes_all_eq(out, sentinel)
+        }
+    }
+
+    // 2. Denied capability and unbound vtable_addr return -2 without invoking VtableInvoker.
+    probe_reset(s, absent_rep.view_of(), true, false)
+    let denied_ctx: VtableCallCtx = mock_ctx(abi_vtable.SVC_ALL_MASK & (~abi_vtable.SVC_BIT_SAVE))
+    let unbound_ctx: VtableCallCtx = VtableCallCtx {
+        vtable_addr: 0u64
+        host_ctx: 1u64
+        mod_slot: 0u32
+        granted_caps: abi_vtable.SVC_ALL_MASK
+    }
+    provide { marrow.VtableInvoker = ProbeInvoker(s) } {
+        provide { marrow.Save = BmodSaveLayer(denied_ctx) } {
+            let out: [u8; 8] = [sentinel; 8]
+            assert Save.load_blob(1u64, mut out) == -2i64
+            assert bytes_all_eq(out, sentinel)
+        }
+        provide { marrow.Save = BmodSaveLayer(unbound_ctx) } {
+            let out: [u8; 8] = [sentinel; 8]
+            assert Save.load_blob(1u64, mut out) == -2i64
+            assert bytes_all_eq(out, sentinel)
+        }
+    }
+    assert probe_call_count(s) == 0u64
+
+    // 3. Negative VtableInvoker return codes and OOB positive length return -2 (stack and heap).
+    let neg_rcs: [i32; 6] = [
+        abi_vtable.SVC_ERR_DENIED,
+        abi_vtable.SVC_ERR_UNKNOWN_OP,
+        abi_vtable.SVC_ERR_BAD_ARG,
+        abi_vtable.SVC_ERR_TOO_SMALL,
+        abi_vtable.SVC_ERR_UNSUPPORTED,
+        abi_vtable.SVC_ERR_TRAP,
+    ]
+    let ri: u64 = 0u64
+    while ri < 6u64 {
+        probe_set_rc(s, true, neg_rcs[ri], false)
+        provide { marrow.VtableInvoker = ProbeInvoker(s) } {
+            provide { marrow.Save = BmodSaveLayer(ctx) } {
+                let out: [u8; 8] = [sentinel; 8]
+                assert Save.load_blob(1u64, mut out) == -2i64
+                assert bytes_all_eq(out, sentinel)
+                let big: [u8; 300] = [sentinel; 300]
+                assert Save.load_blob(1u64, mut big) == -2i64
+                assert bytes_all_eq(big, sentinel)
+            }
+        }
+        ri += 1u64
+    }
+    probe_set_rc(s, false, 0i32, true)
+    provide { marrow.VtableInvoker = ProbeInvoker(s) } {
+        provide { marrow.Save = BmodSaveLayer(ctx) } {
+            let out: [u8; 8] = [sentinel; 8]
+            assert Save.load_blob(1u64, mut out) == -2i64
+            assert bytes_all_eq(out, sentinel)
+            let big: [u8; 300] = [sentinel; 300]
+            assert Save.load_blob(1u64, mut big) == -2i64
+            assert bytes_all_eq(big, sentinel)
+        }
+    }
+
+    // 4. Empty slice and malformed/truncated headers (< 12 B) return -2 (even 8 B of 0xFF).
+    let empty_src: [u8; 0] = []
+    let empty_out: [u8; 8] = [sentinel; 8]
+    assert bmod_decode_read_i64_slice(empty_src, mut empty_out, -2i64, 0u64) == -2i64
+    assert bytes_all_eq(empty_out, sentinel)
+
+    let all_ff: [u8; 11] = [0xFFu8; 11]
+    let trunc_lens: [u64; 4] = [1u64, 7u64, 8u64, 11u64]
+    let ti: u64 = 0u64
+    while ti < 4u64 {
+        probe_reset(s, all_ff[0u64..trunc_lens[ti]], true, true)
+        provide { marrow.VtableInvoker = ProbeInvoker(s) } {
+            provide { marrow.Save = BmodSaveLayer(ctx) } {
+                let out: [u8; 8] = [sentinel; 8]
+                assert Save.load_blob(1u64, mut out) == -2i64
+                assert bytes_all_eq(out, sentinel)
+            }
+        }
+        ti += 1u64
+    }
+
+    // 5. copied_u32 > avail, copied_u32 > total, and short reads return -2 without writing partial bytes.
+    let over_avail: Vec<u8> = make_read_i64_reply(5i64, 5u32, "sa")
+    probe_reset(s, over_avail.view_of(), true, false)
+    provide { marrow.VtableInvoker = ProbeInvoker(s) } {
+        provide { marrow.Save = BmodSaveLayer(ctx), marrow.Assets = BmodAssetsLayer(ctx), marrow.DataV2 = BmodDataLayer(ctx) } {
+            let out: [u8; 8] = [sentinel; 8]
+            assert Save.load_blob(1u64, mut out) == -2i64
+            assert bytes_all_eq(out, sentinel)
+            assert Assets.read_asset(1u64, mut out) == -1i64
+            assert bytes_all_eq(out, sentinel)
+            assert DataV2.read_clot_section(10u8, mut out) == -1i64
+            assert bytes_all_eq(out, sentinel)
+        }
+    }
+
+    let over_total: Vec<u8> = make_read_i64_reply(3i64, 5u32, "save!")
+    probe_reset(s, over_total.view_of(), true, false)
+    provide { marrow.VtableInvoker = ProbeInvoker(s) } {
+        provide { marrow.Save = BmodSaveLayer(ctx) } {
+            let out: [u8; 8] = [sentinel; 8]
+            assert Save.load_blob(1u64, mut out) == -2i64
+            assert bytes_all_eq(out, sentinel)
+        }
+    }
+
+    let short_full: Vec<u8> = make_read_i64_reply(5i64, 3u32, "sav")
+    probe_reset(s, short_full.view_of(), true, false)
+    provide { marrow.VtableInvoker = ProbeInvoker(s) } {
+        provide { marrow.Save = BmodSaveLayer(ctx), marrow.Assets = BmodAssetsLayer(ctx), marrow.DataV2 = BmodDataLayer(ctx) } {
+            let out: [u8; 8] = [sentinel; 8]
+            assert Save.load_blob(1u64, mut out) == -2i64
+            assert bytes_all_eq(out, sentinel)
+            assert Assets.read_asset(1u64, mut out) == -1i64
+            assert bytes_all_eq(out, sentinel)
+            assert DataV2.read_clot_section(10u8, mut out) == -1i64
+            assert bytes_all_eq(out, sentinel)
+        }
+    }
+
+    let short_probe: Vec<u8> = make_read_i64_reply(20i64, 2u32, "ab")
+    probe_reset(s, short_probe.view_of(), true, false)
+    provide { marrow.VtableInvoker = ProbeInvoker(s) } {
+        provide { marrow.Save = BmodSaveLayer(ctx) } {
+            let out: [u8; 4] = [sentinel; 4]
+            assert Save.load_blob(1u64, mut out) == -2i64
+            assert bytes_all_eq(out, sentinel)
+        }
+    }
+
+    let heap_short_pay: Vec<u8> = Vec.filled<u8>(299u64, 0x42u8)
+    let heap_short: Vec<u8> = make_read_i64_reply(300i64, 299u32, heap_short_pay.view_of())
+    probe_reset(s, heap_short.view_of(), true, false)
+    provide { marrow.VtableInvoker = ProbeInvoker(s) } {
+        provide { marrow.Save = BmodSaveLayer(ctx) } {
+            let big: [u8; 300] = [sentinel; 300]
+            assert Save.load_blob(1u64, mut big) == -2i64
+            assert bytes_all_eq(big, sentinel)
+        }
+    }
+
+    // DataV2 oversized zero-copy header contract stays intact.
+    let over_hdr: Vec<u8> = make_read_i64_reply(1064i64, 0u32, "")
+    let over_out: [u8; 16] = [sentinel; 16]
+    assert bmod_decode_read_i64_slice(over_hdr.view_of(), mut over_out, -1i64, 1024u64) == 1064i64
+    assert bytes_all_eq(over_out, sentinel)
+    assert bmod_decode_read_i64_slice(over_hdr.view_of(), mut over_out, -2i64, 0u64) == -2i64
+
+    // 6. Valid full reads (stack and heap), empty blob, and zero/prefix probes succeed cleanly.
+    let full_rep: Vec<u8> = make_read_i64_reply(5i64, 5u32, "save!")
+    mi = 0u64
+    while mi < 2u64 {
+        probe_reset(s, full_rep.view_of(), modes[mi], true)
+        provide { marrow.VtableInvoker = ProbeInvoker(s) } {
+            provide { marrow.Save = BmodSaveLayer(ctx) } {
+                let out: [u8; 8] = [sentinel; 8]
+                assert Save.load_blob(1u64, mut out) == 5i64
+                assert std.slice.eq<u8>(out[0u64..5u64], "save!")
+                assert bytes_all_eq(out[5u64..8u64], sentinel)
+            }
+        }
+        mi += 1u64
+    }
+
+    let zero_rep: Vec<u8> = make_read_i64_reply(0i64, 0u32, "")
+    probe_reset(s, zero_rep.view_of(), true, false)
+    provide { marrow.VtableInvoker = ProbeInvoker(s) } {
+        provide { marrow.Save = BmodSaveLayer(ctx) } {
+            let out: [u8; 8] = [sentinel; 8]
+            assert Save.load_blob(1u64, mut out) == 0i64
+            assert bytes_all_eq(out, sentinel)
+        }
+    }
+
+    let probe0_rep: Vec<u8> = make_read_i64_reply(42i64, 0u32, "")
+    probe_reset(s, probe0_rep.view_of(), true, false)
+    provide { marrow.VtableInvoker = ProbeInvoker(s) } {
+        provide { marrow.Save = BmodSaveLayer(ctx) } {
+            let out0: [u8; 0] = []
+            assert Save.load_blob(1u64, mut out0) == 42i64
+        }
+    }
+
+    let probe4_rep: Vec<u8> = make_read_i64_reply(20i64, 4u32, "abcd")
+    probe_reset(s, probe4_rep.view_of(), true, false)
+    provide { marrow.VtableInvoker = ProbeInvoker(s) } {
+        provide { marrow.Save = BmodSaveLayer(ctx) } {
+            let out4: [u8; 4] = [sentinel; 4]
+            assert Save.load_blob(1u64, mut out4) == 20i64
+            assert std.slice.eq<u8>(out4, "abcd")
+        }
+    }
+
+    let heap_pay: Vec<u8> = Vec.filled<u8>(300u64, 0u8)
+    let hi: u64 = 0u64
+    while hi < 300u64 {
+        heap_pay[hi] = ((hi * 7u64 + 3u64) & 0xFFu64).to_u8()
+        hi += 1u64
+    }
+    let heap_rep: Vec<u8> = make_read_i64_reply(300i64, 300u32, heap_pay.view_of())
+    probe_reset(s, heap_rep.view_of(), true, true)
+    provide { marrow.VtableInvoker = ProbeInvoker(s) } {
+        provide { marrow.Save = BmodSaveLayer(ctx) } {
+            let big: [u8; 320] = [sentinel; 320]
+            assert Save.load_blob(1u64, mut big) == 300i64
+            assert std.slice.eq<u8>(big[0u64..300u64], heap_pay.view_of())
+            assert bytes_all_eq(big[300u64..320u64], sentinel)
+        }
+    }
 }

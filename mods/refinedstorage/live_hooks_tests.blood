@@ -4141,3 +4141,255 @@ test "rs_v47_jei_fuzzy_preserves_metadata_on_short_and_rollback" {
     }
     assert resource.Inventory.count_of(st_r.player_inv, x2, true) == 0i64
 }
+
+@derive(Copy)
+priv struct RlhBmodSaveFaultState {
+    priv fail_world_load: bool
+    priv truncate_world_load: bool
+    priv load_err_rc: i32
+    priv world_load_calls: u64
+    priv world_save_calls: u64
+}
+
+priv layer RlhBmodSaveFaultInvoker(
+    sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    f: std.sync.Shared<std.sync.Mutex<RlhBmodSaveFaultState>>,
+): marrow.VtableInvoker {
+    fn call(_ctx: marrow.VtableCallCtx, _svc_id: u32, op: u32, in_bytes: [u8], mut out_buf: [u8]) -> i32 {
+        let wkey: u64 = rhk_world_blob_key()
+        if op == marrow.OP_SAVE_LOAD_BLOB {
+            if in_bytes.len() != 12u64 || out_buf.len() < 12u64 {
+                return -3i32
+            }
+            let key: u64 = wire.get_u64_le(in_bytes, 0u64)
+            let max_b: u32 = wire.get_u32_le(in_bytes, 8u64)
+            let (fail_load, trunc_load, err_rc): (bool, bool, i32) =
+                std.sync.Shared.with_mutex<RlhBmodSaveFaultState, (bool, bool, i32)>(
+                    f,
+                    |mut c: RlhBmodSaveFaultState| -> (bool, bool, i32) {
+                        if key == wkey {
+                            c.world_load_calls += 1u64
+                        }
+                        (c.fail_world_load, c.truncate_world_load, c.load_err_rc)
+                    },
+                )
+            if key == wkey && fail_load {
+                return err_rc
+            }
+            let found: Option<Vec<u8>> = std.sync.Shared.with_mutex<marrow.SimState, Option<Vec<u8>>>(
+                sim,
+                |mut st: marrow.SimState| -> Option<Vec<u8>> {
+                    if st.save_blobs.get_view(key) is .Some(data) {
+                        .Some(rlh_t_v38_copy_vec(data.view_of()))
+                    } else {
+                        .None
+                    }
+                },
+            )
+            match found {
+                .Some(data) => {
+                    let total: u64 = data.len()
+                    let cap: u64 = if max_b.to_u64() < out_buf.len() - 12u64 {
+                        max_b.to_u64()
+                    } else {
+                        out_buf.len() - 12u64
+                    }
+                    let copy_n: u64 = if total < cap { total } else { cap }
+                    wire.put_i64_le(mut out_buf, 0u64, total.to_i64())
+                    wire.put_u32_le(mut out_buf, 8u64, copy_n.to_u32())
+                    if key == wkey && trunc_load && copy_n > 2u64 {
+                        out_buf[12u64] = data[0u64]
+                        out_buf[13u64] = data[1u64]
+                        return 14i32
+                    }
+                    let i: u64 = 0u64
+                    while i < copy_n {
+                        out_buf[12u64 + i] = data[i]
+                        i += 1u64
+                    }
+                    (12u64 + copy_n).to_i32()
+                },
+                .None => {
+                    wire.put_i64_le(mut out_buf, 0u64, -1i64)
+                    wire.put_u32_le(mut out_buf, 8u64, 0u32)
+                    12i32
+                },
+            }
+        } else if op == marrow.OP_SAVE_SAVE_BLOB {
+            let .Some((key, data)) = marrow.decode_channel_payload_req(in_bytes) else {
+                return -3i32
+            }
+            std.sync.Shared.with_mutex<RlhBmodSaveFaultState, ()>(f, |mut c: RlhBmodSaveFaultState| {
+                if key == wkey {
+                    c.world_save_calls += 1u64
+                }
+            })
+            std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+                st.save_blobs.insert(key, move data)
+                st.save_dirty = true
+            })
+            if marrow.encode_bool_resp(mut out_buf, true) { 1i32 } else { -4i32 }
+        } else if op == marrow.OP_SAVE_MARK_DIRTY {
+            std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+                st.save_dirty = true
+            })
+            0i32
+        } else if op == marrow.OP_SAVE_CFG_GET {
+            let .Some((key, _fallback)) = marrow.decode_str_pair_req(in_bytes) else {
+                return -3i32
+            }
+            let found: Option<str> = std.sync.Shared.with_mutex<marrow.SimState, Option<str>>(
+                sim,
+                |mut st: marrow.SimState| -> Option<str> { st.config.lookup(key) },
+            )
+            let resp: Vec<u8> = marrow.encode_opt_str_resp(found)
+            if out_buf.len() < resp.len() {
+                return -4i32
+            }
+            let i: u64 = 0u64
+            while i < resp.len() {
+                out_buf[i] = resp[i]
+                i += 1u64
+            }
+            resp.len().to_i32()
+        } else if op == marrow.OP_SAVE_CFG_SET {
+            let .Some((key, val)) = marrow.decode_str_pair_req(in_bytes) else {
+                return -3i32
+            }
+            std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+                st.config.insert(move key, move val)
+            })
+            0i32
+        } else {
+            -2i32
+        }
+    }
+}
+
+test "rs_bmod_save_layer_transport_error_preserves_world_save" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let fstate = std.sync.Shared.new_mutex<RlhBmodSaveFaultState>(RlhBmodSaveFaultState {
+        fail_world_load: false
+        truncate_world_load: false
+        load_err_rc: -5i32
+        world_load_calls: 0u64
+        world_save_calls: 0u64
+    })
+    defer std.sync.Shared.release_mutex(move fstate)
+
+    let pid: u32 = 1u32
+    let _peid = marrow.sim_add_player(sim, pid, 0i32, marrow.Vec3d { x: 5.5f64, y: 65.0f64, z: 5.5f64 })
+    let h_grid: u64 = rs_canonical_block_key(RS_GRID, RS_COLOR_DEFAULT_NETWORK).id_hash
+    let wkey: u64 = rhk_world_blob_key()
+
+    let seed: RsLiveState = RsLiveState.new()
+    let _: u32 = RsNodePool.add_controller(mut seed.world.nodes, 0i32, 0i32, 64i32, 0i32, RS_COLOR_LIGHT_BLUE, 10_000i64, 10_000i64)
+    assert rs_handle_block_place(mut seed, 0i32, 1i32, 64i32, 0i32, RS_GRID, RS_COLOR_LIGHT_BLUE)
+
+    let ctx_save: marrow.VtableCallCtx = marrow.VtableCallCtx {
+        vtable_addr: 0x1000_0000u64
+        host_ctx: 1u64
+        mod_slot: 0u32
+        granted_caps: 1u64 << 9u32
+    }
+    let ctx_denied: marrow.VtableCallCtx = marrow.VtableCallCtx {
+        vtable_addr: 0x1000_0000u64
+        host_ctx: 1u64
+        mod_slot: 0u32
+        granted_caps: 0u64
+    }
+
+    provide { marrow.SimHostV2(sim) } {
+        provide { marrow.VtableInvoker = RlhBmodSaveFaultInvoker(sim, fstate) } {
+            provide { marrow.Save = marrow.BmodSaveLayer(ctx_save) } {
+                reset_rs_live_state()
+                assert rs_hooks_world_save(seed)
+            }
+        }
+        let orig_blob: Vec<u8> = rlh_t_v38_blob_snapshot(sim, wkey)
+        assert orig_blob.len() > 0u64
+
+        // 1. Transport error through BmodSaveLayer produces -2; placement and save refuse to overwrite.
+        std.sync.Shared.with_mutex<RlhBmodSaveFaultState, ()>(fstate, |mut c: RlhBmodSaveFaultState| {
+            c.fail_world_load = true
+            c.truncate_world_load = false
+            c.load_err_rc = -5i32
+            c.world_load_calls = 0u64
+            c.world_save_calls = 0u64
+        })
+        provide { marrow.VtableInvoker = RlhBmodSaveFaultInvoker(sim, fstate) } {
+            provide { marrow.Save = marrow.BmodSaveLayer(ctx_save) } {
+                reset_rs_live_state()
+                let probe: [u8; 4] = [0u8; 4]
+                assert marrow.Save.load_blob(wkey, mut probe) == -2i64
+                marrow.sim_set_event_context(sim, rlh_t_v28_ev(20u16, 0i32, 6i32, 64i32, 6i32, 0u32, pid, h_grid, 0u64, 0u32))
+                assert !on_block_place()
+                let snap: RsLiveSnapshot = rs_live_state_snapshot()
+                assert snap.present && !snap.has_world && !snap.dirty && snap.node_count == 0u32
+                assert !on_world_save()
+            }
+        }
+        let saves_after_err: u64 = std.sync.Shared.with_mutex<RlhBmodSaveFaultState, u64>(
+            fstate,
+            |mut c: RlhBmodSaveFaultState| -> u64 { c.world_save_calls },
+        )
+        assert saves_after_err == 0u64
+        assert std.bytes.eq(orig_blob.view_of(), rlh_t_v38_blob_snapshot(sim, wkey).view_of())
+
+        // Restoring transport retries hydration on save and preserves the 2-node world without overwriting.
+        std.sync.Shared.with_mutex<RlhBmodSaveFaultState, ()>(fstate, |mut c: RlhBmodSaveFaultState| {
+            c.fail_world_load = false
+        })
+        provide { marrow.VtableInvoker = RlhBmodSaveFaultInvoker(sim, fstate) } {
+            provide { marrow.Save = marrow.BmodSaveLayer(ctx_save) } {
+                assert on_world_save()
+                assert rs_live_state_snapshot().node_count == 2u32
+            }
+        }
+        let saves_after_recover: u64 = std.sync.Shared.with_mutex<RlhBmodSaveFaultState, u64>(
+            fstate,
+            |mut c: RlhBmodSaveFaultState| -> u64 { c.world_save_calls },
+        )
+        assert saves_after_recover == 0u64
+        assert std.bytes.eq(orig_blob.view_of(), rlh_t_v38_blob_snapshot(sim, wkey).view_of())
+
+        // 2. Truncated reply (copied_u32 > avail) through BmodSaveLayer also prevents overwrite.
+        std.sync.Shared.with_mutex<RlhBmodSaveFaultState, ()>(fstate, |mut c: RlhBmodSaveFaultState| {
+            c.fail_world_load = false
+            c.truncate_world_load = true
+            c.world_save_calls = 0u64
+        })
+        provide { marrow.VtableInvoker = RlhBmodSaveFaultInvoker(sim, fstate) } {
+            provide { marrow.Save = marrow.BmodSaveLayer(ctx_save) } {
+                reset_rs_live_state()
+                marrow.sim_set_event_context(sim, rlh_t_v28_ev(20u16, 0i32, 7i32, 64i32, 7i32, 0u32, pid, h_grid, 0u64, 0u32))
+                assert !on_block_place()
+                assert !on_world_save()
+            }
+        }
+        assert std.bytes.eq(orig_blob.view_of(), rlh_t_v38_blob_snapshot(sim, wkey).view_of())
+
+        // 3. Denied SVC_SAVE capability returns -2 and never marks the world absent.
+        std.sync.Shared.with_mutex<RlhBmodSaveFaultState, ()>(fstate, |mut c: RlhBmodSaveFaultState| {
+            c.truncate_world_load = false
+            c.world_load_calls = 0u64
+            c.world_save_calls = 0u64
+        })
+        reset_rs_live_state()
+        provide { marrow.VtableInvoker = RlhBmodSaveFaultInvoker(sim, fstate) } {
+            provide { marrow.Save = marrow.BmodSaveLayer(ctx_denied) } {
+                marrow.sim_set_event_context(sim, rlh_t_v28_ev(20u16, 0i32, 8i32, 64i32, 8i32, 0u32, pid, h_grid, 0u64, 0u32))
+                assert !on_block_place()
+                assert !on_world_save()
+            }
+        }
+        let denied_calls: u64 = std.sync.Shared.with_mutex<RlhBmodSaveFaultState, u64>(
+            fstate,
+            |mut c: RlhBmodSaveFaultState| -> u64 { c.world_load_calls + c.world_save_calls },
+        )
+        assert denied_calls == 0u64
+        assert std.bytes.eq(orig_blob.view_of(), rlh_t_v38_blob_snapshot(sim, wkey).view_of())
+        on_shutdown()
+    }
+}

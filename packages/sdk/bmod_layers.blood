@@ -23,7 +23,7 @@ pub const BMOD_MAX_RESP_BYTES: u64 = 16u64 * 1024u64 * 1024u64
 /// Hard upper bound in bytes for `DataV2.read_clot_section` vtable responses (`32 MiB` payload + `12` B header).
 pub const BMOD_MAX_CLOT_SECTION_RESP_BYTES: u64 = (32u64 * 1024u64 * 1024u64) + 12u64
 
-/// Initial response buffer size in bytes for variable-length UI and config replies (`256` bytes).
+/// Extra initial response buffer capacity in bytes reserved by `UiV2.text_edit` beyond the input value length (`256` bytes).
 pub const BMOD_DYN_INIT_BYTES: u64 = 256u64
 
 /// Encoded byte length of `SurfaceStyle` in little-endian wire format (`24` bytes).
@@ -862,16 +862,33 @@ priv fn bmod_call_u32_list(ctx: VtableCallCtx, svc_id: u32, op: u32, mut out: [u
     bmod_decode_u32_list_slice(resp.view_of()[0u64..n], max_out, mut out)
 }
 
-priv fn bmod_decode_read_i64_slice(src: [u8], mut out: [u8]) -> i64 {
-    let .Some(total) = prim.read_i64_le(src, 0u64) else { return -1i64 }
+priv fn bmod_decode_read_i64_slice(
+    src: [u8],
+    mut out: [u8],
+    fail_code: i64,
+    oversized_zero_copy_limit: u64,
+) -> i64 {
+    let .Some(total) = prim.read_i64_le(src, 0u64) else { return fail_code }
+    let .Some(copied_u32) = prim.read_u32_le(src, 8u64) else { return fail_code }
     if total < 0i64 {
-        return total
+        return if copied_u32 == 0u32 { total } else { fail_code }
     }
-    let .Some(copied_u32) = prim.read_u32_le(src, 8u64) else { return -1i64 }
+    let total_u: u64 = total.to_u64()
     let avail: u64 = src.len() - 12u64
     let c: u64 = copied_u32.to_u64()
-    let copy_n: u64 = if c < avail { c } else { avail }
-    let _w: u64 = copy_bytes_into(src[12u64..(12u64 + copy_n)], mut out)
+    let expected: u64 = if total_u < out.len() { total_u } else { out.len() }
+    if c > avail || c > expected {
+        return fail_code
+    }
+    if c < expected {
+        if oversized_zero_copy_limit > 0u64 && total_u > oversized_zero_copy_limit && c == 0u64 {
+            return total
+        }
+        return fail_code
+    }
+    if c > 0u64 {
+        let _w: u64 = copy_bytes_into(src[12u64..(12u64 + c)], mut out)
+    }
     total
 }
 
@@ -905,9 +922,10 @@ priv fn bmod_call_read_i64_bytes(
     op: u32,
     key: u64,
     mut out: [u8],
+    fail_code: i64,
 ) -> i64 needs { VtableInvoker } {
     if !bmod_can_call(ctx, svc_id) {
-        return -1i64
+        return fail_code
     }
     let max_bytes: u64 = bmod_clamp_items(out.len(), 12u64, 1u64)
     let req: [u8; 12] = [0u8; 12]
@@ -916,12 +934,12 @@ priv fn bmod_call_read_i64_bytes(
     let need: u64 = 12u64 + max_bytes
     if max_bytes <= 256u64 {
         let resp: [u8; 268] = [0u8; 268]
-        let .Some(n) = bmod_call_fixed(ctx, svc_id, op, req, mut resp[0u64..need]) else { return -1i64 }
-        return bmod_decode_read_i64_slice(resp[0u64..n], mut out)
+        let .Some(n) = bmod_call_fixed(ctx, svc_id, op, req, mut resp[0u64..need]) else { return fail_code }
+        return bmod_decode_read_i64_slice(resp[0u64..n], mut out, fail_code, 0u64)
     }
     let resp: Vec<u8> = Vec.filled<u8>(need, 0u8)
-    let .Some(n) = bmod_call_fixed(ctx, svc_id, op, req, mut resp.view_of_mut()) else { return -1i64 }
-    bmod_decode_read_i64_slice(resp.view_of()[0u64..n], mut out)
+    let .Some(n) = bmod_call_fixed(ctx, svc_id, op, req, mut resp.view_of_mut()) else { return fail_code }
+    bmod_decode_read_i64_slice(resp.view_of()[0u64..n], mut out, fail_code, 0u64)
 }
 
 priv fn bmod_encode_str_only(s: str) -> Vec<u8> {
@@ -1149,7 +1167,7 @@ pub layer BmodInputLayer(ctx: VtableCallCtx): Input needs { VtableInvoker } {
 /// Capability-checked vtable proxy layer implementing `Assets` (`abi_vtable.SVC_ASSETS`).
 pub layer BmodAssetsLayer(ctx: VtableCallCtx): Assets needs { VtableInvoker } {
     fn read_asset(path_hash: u64, mut out: [u8]) -> i64 {
-        bmod_call_read_i64_bytes(ctx, abi_vtable.SVC_ASSETS, OP_ASSETS_READ_ASSET, path_hash, mut out)
+        bmod_call_read_i64_bytes(ctx, abi_vtable.SVC_ASSETS, OP_ASSETS_READ_ASSET, path_hash, mut out, -1i64)
     }
     fn localize(key_hash: u64, mut out: [u8]) -> u32 {
         if !bmod_can_call(ctx, abi_vtable.SVC_ASSETS) {
@@ -2385,7 +2403,7 @@ pub layer BmodSaveLayer(ctx: VtableCallCtx): Save needs { VtableInvoker } {
         bmod_call_bool(ctx, abi_vtable.SVC_SAVE, OP_SAVE_SAVE_BLOB, req.view_of())
     }
     fn load_blob(key: u64, mut out: [u8]) -> i64 {
-        bmod_call_read_i64_bytes(ctx, abi_vtable.SVC_SAVE, OP_SAVE_LOAD_BLOB, key, mut out)
+        bmod_call_read_i64_bytes(ctx, abi_vtable.SVC_SAVE, OP_SAVE_LOAD_BLOB, key, mut out, -2i64)
     }
     fn mark_dirty() {
         if !bmod_can_call(ctx, abi_vtable.SVC_SAVE) {
@@ -2474,12 +2492,12 @@ pub layer BmodDataLayer(ctx: VtableCallCtx): DataV2 needs { VtableInvoker } {
             let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_DATA, OP_DATA_READ_CLOT_SECTION, req, mut resp[0u64..need]) else {
                 return -1i64
             }
-            return bmod_decode_read_i64_slice(resp[0u64..n], mut out)
+            return bmod_decode_read_i64_slice(resp[0u64..n], mut out, -1i64, max_payload)
         }
         let resp: Vec<u8> = Vec.filled<u8>(need, 0u8)
         let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_DATA, OP_DATA_READ_CLOT_SECTION, req, mut resp.view_of_mut()) else {
             return -1i64
         }
-        bmod_decode_read_i64_slice(resp.view_of()[0u64..n], mut out)
+        bmod_decode_read_i64_slice(resp.view_of()[0u64..n], mut out, -1i64, max_payload)
     }
 }
