@@ -158,6 +158,100 @@ pub fn pack_litematic_bits(indices: [u32], bits_per_entry: u32) -> Vec<i64> {
     out
 }
 
+priv fn write_xyz_compound(mut doc: nbt.NbtDoc, parent: u32, key: str, x: i32, y: i32, z: i32) {
+    let comp: u32 = doc.new_compound()
+    let _: u32 = doc.put_int(comp, "x", x)
+    let _: u32 = doc.put_int(comp, "y", y)
+    let _: u32 = doc.put_int(comp, "z", z)
+    let _: bool = doc.put_child(parent, key, comp)
+}
+
+priv fn append_litematic_tile_entities(
+    doc: nbt.NbtDoc,
+    list_node: u32,
+    shift_x: i64,
+    shift_y: i64,
+    shift_z: i64,
+    mut out: Vec<SavedBlockEntity>,
+    mut budget: u64,
+) fails { SchemError } {
+    let count: u64 = validate_compound_list(doc, list_node)?
+    let clen: u64 = doc.children.len()
+    let cur: u32 = doc.nodes[list_node.to_u64()].first_child
+    let steps: u64 = 0u64
+    while cur != nbt.NO_NODE {
+        if cur.to_u64() >= clen || steps >= clen {
+            fail SchemError.BadBlockData
+        }
+        steps += 1u64
+        let ch: nbt.NbtChild = doc.children[cur.to_u64()]
+        let entry: u32 = ch.node
+        let .Some(xyz) = read_xyz_compound(doc, entry) else {
+            fail SchemError.BadBlockData
+        }
+        let id_str: str = read_optional_str_field(doc, entry, "id")? ?? ""
+        let payload: Vec<u8> = encode_compound_excluding(doc, entry, SkipKeys.SkipXyzIdLower, mut budget)?
+        out.push(SavedBlockEntity {
+            x: clamp_i32(xyz.0 + shift_x),
+            y: clamp_i32(xyz.1 + shift_y),
+            z: clamp_i32(xyz.2 + shift_z),
+            id: move id_str,
+            nbt_bytes: move payload,
+        })
+        cur = ch.next
+    }
+    if steps != count {
+        fail SchemError.BadBlockData
+    }
+}
+
+priv fn append_litematic_entities(
+    doc: nbt.NbtDoc,
+    list_node: u32,
+    shift_x: i64,
+    shift_y: i64,
+    shift_z: i64,
+    mut out: Vec<SavedEntity>,
+    mut budget: u64,
+) fails { SchemError } {
+    let count: u64 = validate_compound_list(doc, list_node)?
+    let clen: u64 = doc.children.len()
+    let sx: f64 = shift_x.to_f64()
+    let sy: f64 = shift_y.to_f64()
+    let sz: f64 = shift_z.to_f64()
+    let cur: u32 = doc.nodes[list_node.to_u64()].first_child
+    let steps: u64 = 0u64
+    while cur != nbt.NO_NODE {
+        if cur.to_u64() >= clen || steps >= clen {
+            fail SchemError.BadBlockData
+        }
+        steps += 1u64
+        let ch: nbt.NbtChild = doc.children[cur.to_u64()]
+        let entry: u32 = ch.node
+        if doc.tag_of(entry) != nbt.TAG_COMPOUND {
+            fail SchemError.BadBlockData
+        }
+        let .Some(pos_node) = doc.get_field(entry, "Pos") else {
+            fail SchemError.BadBlockData
+        }
+        let .Some(epos) = read_double_triple_list(doc, pos_node) else {
+            fail SchemError.BadBlockData
+        }
+        let id_str: str = read_optional_str_field(doc, entry, "id")? ?? ""
+        let payload: Vec<u8> = encode_compound_excluding(doc, entry, SkipKeys.SkipPosIdLower, mut budget)?
+        out.push(SavedEntity {
+            x: epos.0 + sx,
+            y: epos.1 + sy,
+            z: epos.2 + sz,
+            id: move id_str,
+            nbt_bytes: move payload,
+        })
+        cur = ch.next
+    }
+    if steps != count {
+        fail SchemError.BadBlockData
+    }
+}
 /// Decodes a Litematica `.litematic` document from an already-parsed `nbt.NbtDoc`,
 /// merging all sub-volumes inside `Regions` into a single `Schematic`.
 pub fn decode_litematic_doc(doc: nbt.NbtDoc, max_voxels: u64) -> Schematic fails { SchemError } {
@@ -333,6 +427,7 @@ pub fn decode_litematic_doc(doc: nbt.NbtDoc, max_voxels: u64) -> Schematic fails
     s.offset_z = clamp_i32(origin_z)
     s.data_version = data_version
     let pal_index: Map<str, u16> = new_palette_index(16u64)
+    let budget: u64 = DEFAULT_MAX_NODES.to_u64()
 
     // Pass 2: decode each sub-volume's palette and tightly bit-packed block states.
     let ai: u64 = 0u64
@@ -399,6 +494,15 @@ pub fn decode_litematic_doc(doc: nbt.NbtDoc, max_voxels: u64) -> Schematic fails
             }
             ly += 1u64
         }
+        let shift_x: i64 = subvol.min_x - origin_x
+        let shift_y: i64 = subvol.min_y - origin_y
+        let shift_z: i64 = subvol.min_z - origin_z
+        if doc.get_field(subvol.node, "TileEntities") is .Some(te_list) {
+            append_litematic_tile_entities(doc, te_list, shift_x, shift_y, shift_z, mut s.block_entities, mut budget)?
+        }
+        if doc.get_field(subvol.node, "Entities") is .Some(ent_list) {
+            append_litematic_entities(doc, ent_list, shift_x, shift_y, shift_z, mut s.entities, mut budget)?
+        }
         ai += 1u64
     }
     s
@@ -408,4 +512,105 @@ pub fn decode_litematic_doc(doc: nbt.NbtDoc, max_voxels: u64) -> Schematic fails
 pub fn decode_litematic(raw: [u8], max_voxels: u64) -> Schematic fails { SchemError } {
     let doc: nbt.NbtDoc = decode_nbt_checked(raw, max_voxels)?
     decode_litematic_doc(doc, max_voxels)?
+}
+
+/// Encodes `s` as an uncompressed single-area Litematica `.litematic` (v6) NBT document.
+///
+/// Preserves block entities under `Regions.Main.TileEntities` and entities under
+/// `Regions.Main.Entities`.
+pub fn encode_litematic(s: Schematic) -> Vec<u8> {
+    let doc: nbt.NbtDoc = nbt.NbtDoc.new()
+    let r: u32 = doc.root
+    let _: u32 = doc.put_int(r, "Version", 6i32)
+    let _: u32 = doc.put_int(r, "SubVersion", 1i32)
+    let _: u32 = doc.put_int(r, "MinecraftDataVersion", s.data_version)
+
+    let total: u64 = s.width.to_u64() * s.height.to_u64() * s.length.to_u64()
+    let meta: u32 = doc.new_compound()
+    write_xyz_compound(mut doc, meta, "EnclosingSize", s.width.to_i32(), s.height.to_i32(), s.length.to_i32())
+    let _: u32 = doc.put_string(meta, "Name", "Schematic")
+    let _: u32 = doc.put_string(meta, "Author", "")
+    let _: u32 = doc.put_int(meta, "RegionCount", 1i32)
+    let _: u32 = doc.put_int(meta, "TotalVolume", clamp_i32(total.to_i64()))
+    let _: u32 = doc.put_int(meta, "TotalBlocks", clamp_i32(Schematic.non_air_count(s).to_i64()))
+    let _: bool = doc.put_child(r, "Metadata", meta)
+
+    let subvol: u32 = doc.new_compound()
+    write_xyz_compound(mut doc, subvol, "Position", s.offset_x, s.offset_y, s.offset_z)
+    write_xyz_compound(mut doc, subvol, "Size", s.width.to_i32(), s.height.to_i32(), s.length.to_i32())
+
+    let pal_list: u32 = doc.new_list(nbt.TAG_COMPOUND)
+    let pal_len: u64 = if s.palette.len() > 0u64 { s.palette.len() } else { 1u64 }
+    if s.palette.len() == 0u64 {
+        let entry: u32 = build_palette_compound(mut doc, AIR_STATE)
+        let _: bool = doc.list_push(pal_list, entry)
+    } else {
+        let p: u64 = 0u64
+        while p < s.palette.len() {
+            let entry: u32 = build_palette_compound(mut doc, s.palette[p])
+            let _: bool = doc.list_push(pal_list, entry)
+            p += 1u64
+        }
+    }
+    let _: bool = doc.put_child(subvol, "BlockStatePalette", pal_list)
+
+    let indices: Vec<u32> = Vec.with_capacity<u32>(total)
+    let i: u64 = 0u64
+    while i < total {
+        let raw_idx: u64 = if i < s.blocks.len() { s.blocks[i].to_u64() } else { 0u64 }
+        indices.push(if raw_idx < pal_len { raw_idx.to_u32() } else { 0u32 })
+        i += 1u64
+    }
+    let bits: u32 = litematic_bits_per_entry(pal_len)
+    let packed: Vec<i64> = pack_litematic_bits(indices.view_of(), bits)
+    let _: u32 = doc.put_long_array(subvol, "BlockStates", packed.view_of())
+
+    let te_list: u32 = doc.new_list(if s.block_entities.len() > 0u64 { nbt.TAG_COMPOUND } else { nbt.TAG_END })
+    let bi: u64 = 0u64
+    while bi < s.block_entities.len() {
+        let entry: u32 = doc.new_compound()
+        let _: u32 = doc.put_int(entry, "x", s.block_entities[bi].x)
+        let _: u32 = doc.put_int(entry, "y", s.block_entities[bi].y)
+        let _: u32 = doc.put_int(entry, "z", s.block_entities[bi].z)
+        if s.block_entities[bi].id.len() > 0u64 {
+            let _: u32 = doc.put_string(entry, "id", s.block_entities[bi].id)
+        }
+        let _: u32 = copy_nbt_bytes_into(
+            s.block_entities[bi].nbt_bytes.view_of(),
+            mut doc,
+            entry,
+            SkipKeys.SkipXyzIdLower,
+        )
+        let _: bool = doc.list_push(te_list, entry)
+        bi += 1u64
+    }
+    let _: bool = doc.put_child(subvol, "TileEntities", te_list)
+
+    let ent_list: u32 = doc.new_list(if s.entities.len() > 0u64 { nbt.TAG_COMPOUND } else { nbt.TAG_END })
+    let ei: u64 = 0u64
+    while ei < s.entities.len() {
+        let entry: u32 = doc.new_compound()
+        write_double_triple_list(mut doc, entry, "Pos", s.entities[ei].x, s.entities[ei].y, s.entities[ei].z)
+        if s.entities[ei].id.len() > 0u64 {
+            let _: u32 = doc.put_string(entry, "id", s.entities[ei].id)
+        }
+        let _: u32 = copy_nbt_bytes_into(
+            s.entities[ei].nbt_bytes.view_of(),
+            mut doc,
+            entry,
+            SkipKeys.SkipPosIdLower,
+        )
+        let _: bool = doc.list_push(ent_list, entry)
+        ei += 1u64
+    }
+    let _: bool = doc.put_child(subvol, "Entities", ent_list)
+    let pbt: u32 = doc.new_list(nbt.TAG_END)
+    let _: bool = doc.put_child(subvol, "PendingBlockTicks", pbt)
+    let pft: u32 = doc.new_list(nbt.TAG_END)
+    let _: bool = doc.put_child(subvol, "PendingFluidTicks", pft)
+
+    let areas: u32 = doc.new_compound()
+    let _: bool = doc.put_child(areas, "Main", subvol)
+    let _: bool = doc.put_child(r, "Regions", areas)
+    nbt.encode_nbt(doc)
 }

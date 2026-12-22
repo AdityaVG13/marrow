@@ -82,6 +82,207 @@ priv fn read_varint_u32(data: [u8], pos_in: u64) -> (u32, u64) fails { SchemErro
     }
 }
 
+priv fn read_sponge_id(doc: nbt.NbtDoc, entry: u32) -> (str, bool) fails { SchemError } {
+    if read_optional_str_field(doc, entry, "Id")? is .Some(id_upper) {
+        return (move id_upper, true)
+    }
+    if read_optional_str_field(doc, entry, "id")? is .Some(id_lower) {
+        return (move id_lower, false)
+    }
+    ("", true)
+}
+
+priv fn decode_sponge_block_entities(
+    doc: nbt.NbtDoc,
+    list_node: u32,
+    is_v3: bool,
+    mut budget: u64,
+) -> Vec<SavedBlockEntity> fails { SchemError } {
+    let count: u64 = validate_compound_list(doc, list_node)?
+    let out: Vec<SavedBlockEntity> = Vec.with_capacity<SavedBlockEntity>(count)
+    let clen: u64 = doc.children.len()
+    let cur: u32 = doc.nodes[list_node.to_u64()].first_child
+    let steps: u64 = 0u64
+    while cur != nbt.NO_NODE {
+        if cur.to_u64() >= clen || steps >= clen {
+            fail SchemError.BadBlockData
+        }
+        steps += 1u64
+        let ch: nbt.NbtChild = doc.children[cur.to_u64()]
+        let entry: u32 = ch.node
+        if doc.tag_of(entry) != nbt.TAG_COMPOUND {
+            fail SchemError.BadBlockData
+        }
+        let .Some(pos_node) = doc.get_field(entry, "Pos") else {
+            fail SchemError.BadBlockData
+        }
+        let .Some(pos_vals) = doc.as_ints(pos_node) else {
+            fail SchemError.BadBlockData
+        }
+        if pos_vals.len() != 3u64 {
+            fail SchemError.BadBlockData
+        }
+        let id_pair: (str, bool) = read_sponge_id(doc, entry)?
+        let payload: Vec<u8> = if is_v3 {
+            if doc.get_field(entry, "Data") is .Some(data_node) {
+                encode_compound_excluding(doc, data_node, SkipKeys.SkipNone, mut budget)?
+            } else {
+                empty_compound_nbt()
+            }
+        } else {
+            let skip: SkipKeys = if id_pair.1 { SkipKeys.SkipPosIdUpper } else { SkipKeys.SkipPosIdLower }
+            encode_compound_excluding(doc, entry, skip, mut budget)?
+        }
+        out.push(SavedBlockEntity {
+            x: pos_vals[0u64],
+            y: pos_vals[1u64],
+            z: pos_vals[2u64],
+            id: move id_pair.0,
+            nbt_bytes: move payload,
+        })
+        cur = ch.next
+    }
+    if steps != count {
+        fail SchemError.BadBlockData
+    }
+    out
+}
+
+priv fn decode_sponge_entities(
+    doc: nbt.NbtDoc,
+    list_node: u32,
+    is_v3: bool,
+    mut budget: u64,
+) -> Vec<SavedEntity> fails { SchemError } {
+    let count: u64 = validate_compound_list(doc, list_node)?
+    let out: Vec<SavedEntity> = Vec.with_capacity<SavedEntity>(count)
+    let clen: u64 = doc.children.len()
+    let cur: u32 = doc.nodes[list_node.to_u64()].first_child
+    let steps: u64 = 0u64
+    while cur != nbt.NO_NODE {
+        if cur.to_u64() >= clen || steps >= clen {
+            fail SchemError.BadBlockData
+        }
+        steps += 1u64
+        let ch: nbt.NbtChild = doc.children[cur.to_u64()]
+        let entry: u32 = ch.node
+        if doc.tag_of(entry) != nbt.TAG_COMPOUND {
+            fail SchemError.BadBlockData
+        }
+        let .Some(pos_node) = doc.get_field(entry, "Pos") else {
+            fail SchemError.BadBlockData
+        }
+        let .Some(pos_vals) = read_double_triple_list(doc, pos_node) else {
+            fail SchemError.BadBlockData
+        }
+        let id_pair: (str, bool) = read_sponge_id(doc, entry)?
+        let payload: Vec<u8> = if is_v3 {
+            if doc.get_field(entry, "Data") is .Some(data_node) {
+                encode_compound_excluding(doc, data_node, SkipKeys.SkipNone, mut budget)?
+            } else {
+                empty_compound_nbt()
+            }
+        } else {
+            let skip: SkipKeys = if id_pair.1 { SkipKeys.SkipPosIdUpper } else { SkipKeys.SkipPosIdLower }
+            encode_compound_excluding(doc, entry, skip, mut budget)?
+        }
+        out.push(SavedEntity {
+            x: pos_vals.0,
+            y: pos_vals.1,
+            z: pos_vals.2,
+            id: move id_pair.0,
+            nbt_bytes: move payload,
+        })
+        cur = ch.next
+    }
+    if steps != count {
+        fail SchemError.BadBlockData
+    }
+    out
+}
+
+priv fn write_sponge_block_entities(mut doc: nbt.NbtDoc, parent: u32, items: Vec<SavedBlockEntity>, is_v3: bool) {
+    if items.len() == 0u64 {
+        return
+    }
+    let list: u32 = doc.new_list(nbt.TAG_COMPOUND)
+    let i: u64 = 0u64
+    while i < items.len() {
+        let entry: u32 = doc.new_compound()
+        let pos_arr: [i32; 3] = [items[i].x, items[i].y, items[i].z]
+        let _: u32 = doc.put_int_array(entry, "Pos", pos_arr)
+        let _: u32 = doc.put_string(entry, "Id", items[i].id)
+        if is_v3 {
+            let data_comp: u32 = doc.new_compound()
+            let added: u32 = copy_nbt_bytes_into(
+                items[i].nbt_bytes.view_of(),
+                mut doc,
+                data_comp,
+                SkipKeys.SkipNone,
+            )
+            if added > 0u32 {
+                let _: bool = doc.put_child(entry, "Data", data_comp)
+            }
+        } else {
+            let _: u32 = copy_nbt_bytes_into(
+                items[i].nbt_bytes.view_of(),
+                mut doc,
+                entry,
+                SkipKeys.SkipPosIdUpper,
+            )
+        }
+        let _: bool = doc.list_push(list, entry)
+        i += 1u64
+    }
+    let _: bool = doc.put_child(parent, "BlockEntities", list)
+}
+
+priv fn write_sponge_entities(mut doc: nbt.NbtDoc, parent: u32, items: Vec<SavedEntity>, is_v3: bool) {
+    if items.len() == 0u64 {
+        return
+    }
+    let list: u32 = doc.new_list(nbt.TAG_COMPOUND)
+    let i: u64 = 0u64
+    while i < items.len() {
+        let entry: u32 = doc.new_compound()
+        write_double_triple_list(mut doc, entry, "Pos", items[i].x, items[i].y, items[i].z)
+        let _: u32 = doc.put_string(entry, "Id", items[i].id)
+        if is_v3 {
+            let data_comp: u32 = doc.new_compound()
+            let added: u32 = copy_nbt_bytes_into(
+                items[i].nbt_bytes.view_of(),
+                mut doc,
+                data_comp,
+                SkipKeys.SkipNone,
+            )
+            if added > 0u32 {
+                let _: bool = doc.put_child(entry, "Data", data_comp)
+            }
+        } else {
+            let _: u32 = copy_nbt_bytes_into(
+                items[i].nbt_bytes.view_of(),
+                mut doc,
+                entry,
+                SkipKeys.SkipPosIdUpper,
+            )
+        }
+        let _: bool = doc.list_push(list, entry)
+        i += 1u64
+    }
+    let _: bool = doc.put_child(parent, "Entities", list)
+}
+
+priv fn encode_sponge_varint_blocks(s: Schematic) -> std.bytes.Bytes {
+    let total: u64 = s.width.to_u64() * s.height.to_u64() * s.length.to_u64()
+    let bbuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total)
+    let i: u64 = 0u64
+    while i < total {
+        let idx: u16 = if i < s.blocks.len() { s.blocks[i] } else { 0u16 }
+        push_varint_u32(mut bbuf, idx.to_u32())
+        i += 1u64
+    }
+    bbuf
+}
 /// Decodes a Sponge `.schem` v2 or v3 document from an already-parsed `nbt.NbtDoc`.
 pub fn decode_sponge_doc(doc: nbt.NbtDoc, max_voxels: u64) -> Schematic fails { SchemError } {
     let root: u32 = doc.root
@@ -124,6 +325,7 @@ pub fn decode_sponge_doc(doc: nbt.NbtDoc, max_voxels: u64) -> Schematic fails { 
 
     let pal_node: u32 = nbt.NO_NODE
     let data_node: u32 = nbt.NO_NODE
+    let v3_blocks_node: u32 = nbt.NO_NODE
     if version == SPONGE_V2 {
         if doc.get_field(container, "PaletteMax") is .Some(pm_node) {
             let .Some(pm_val) = doc.as_i64(pm_node) else {
@@ -156,6 +358,7 @@ pub fn decode_sponge_doc(doc: nbt.NbtDoc, max_voxels: u64) -> Schematic fails { 
         }
         pal_node = pn
         data_node = dn
+        v3_blocks_node = blocks_node
     }
 
     if doc.tag_of(pal_node) != nbt.TAG_COMPOUND {
@@ -259,6 +462,20 @@ pub fn decode_sponge_doc(doc: nbt.NbtDoc, max_voxels: u64) -> Schematic fails { 
         fail SchemError.BadBlockData
     }
 
+    let budget: u64 = DEFAULT_MAX_NODES.to_u64()
+    let is_v3: bool = version == SPONGE_V3
+    let be_parent: u32 = if is_v3 { v3_blocks_node } else { container }
+    let block_entities: Vec<SavedBlockEntity> = if doc.get_field(be_parent, "BlockEntities") is .Some(be_list) {
+        decode_sponge_block_entities(doc, be_list, is_v3, mut budget)?
+    } else {
+        Vec.new<SavedBlockEntity>()
+    }
+    let entities: Vec<SavedEntity> = if doc.get_field(container, "Entities") is .Some(ent_list) {
+        decode_sponge_entities(doc, ent_list, is_v3, mut budget)?
+    } else {
+        Vec.new<SavedEntity>()
+    }
+
     Schematic {
         width: width,
         height: height,
@@ -269,6 +486,8 @@ pub fn decode_sponge_doc(doc: nbt.NbtDoc, max_voxels: u64) -> Schematic fails { 
         palette: move palette,
         blocks: move blocks,
         data_version: data_version,
+        block_entities: move block_entities,
+        entities: move entities,
     }
 }
 
@@ -304,14 +523,42 @@ pub fn encode_sponge_v2(s: Schematic) -> Vec<u8> {
     let _: u32 = doc.put_int(r, "PaletteMax", plen.to_i32())
     let _: bool = doc.put_child(r, "Palette", pal)
 
-    let total: u64 = s.width.to_u64() * s.height.to_u64() * s.length.to_u64()
-    let bbuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total)
-    let i: u64 = 0u64
-    while i < total {
-        let idx: u16 = if i < s.blocks.len() { s.blocks[i] } else { 0u16 }
-        push_varint_u32(mut bbuf, idx.to_u32())
-        i += 1u64
-    }
+    let bbuf: std.bytes.Bytes = encode_sponge_varint_blocks(s)
     let _: u32 = doc.put_byte_array(r, "BlockData", bbuf.view_of())
+    write_sponge_block_entities(mut doc, r, s.block_entities, false)
+    write_sponge_entities(mut doc, r, s.entities, false)
+    nbt.encode_nbt(doc)
+}
+
+/// Encodes `s` as an uncompressed Sponge `.schem` v3 named NBT document wrapped under `"Schematic"`.
+///
+/// Preserves block entities under `Blocks.BlockEntities` and entities under `Entities`.
+pub fn encode_sponge_v3(s: Schematic) -> Vec<u8> {
+    let doc: nbt.NbtDoc = nbt.NbtDoc.new()
+    let inner: u32 = doc.new_compound()
+    let _: u32 = doc.put_int(inner, "Version", 3i32)
+    let _: u32 = doc.put_int(inner, "DataVersion", s.data_version)
+    let _: u32 = doc.put_short(inner, "Width", s.width.to_i16())
+    let _: u32 = doc.put_short(inner, "Height", s.height.to_i16())
+    let _: u32 = doc.put_short(inner, "Length", s.length.to_i16())
+    let off_arr: [i32; 3] = [s.offset_x, s.offset_y, s.offset_z]
+    let _: u32 = doc.put_int_array(inner, "Offset", off_arr)
+
+    let blocks_comp: u32 = doc.new_compound()
+    let pal: u32 = doc.new_compound()
+    let plen: u64 = s.palette.len()
+    let p: u64 = 0u64
+    while p < plen {
+        let _: u32 = doc.put_int(pal, s.palette[p], p.to_i32())
+        p += 1u64
+    }
+    let _: bool = doc.put_child(blocks_comp, "Palette", pal)
+    let bbuf: std.bytes.Bytes = encode_sponge_varint_blocks(s)
+    let _: u32 = doc.put_byte_array(blocks_comp, "Data", bbuf.view_of())
+    write_sponge_block_entities(mut doc, blocks_comp, s.block_entities, true)
+    let _: bool = doc.put_child(inner, "Blocks", blocks_comp)
+
+    write_sponge_entities(mut doc, inner, s.entities, true)
+    let _: bool = doc.put_child(doc.root, "Schematic", inner)
     nbt.encode_nbt(doc)
 }

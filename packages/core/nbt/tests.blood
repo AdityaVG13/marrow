@@ -1462,6 +1462,7 @@ priv fn zero_alloc_nbt_early_reject_probe(
     if decode_err_of([TAG_COMPOUND, 0u8], 16u32, 16u32) == .Some(NbtError.Truncated) { hits += 1u64 }
     if decode_err_of([TAG_COMPOUND, 0u8, 5u8, 'a'], 16u32, 16u32) == .Some(NbtError.Truncated) { hits += 1u64 }
     if decode_err_of(mod_utf8_root, 16u32, 16u32) == .Some(NbtError.BadUtf8) { hits += 1u64 }
+    if decode_err_of([TAG_COMPOUND, 0u8, 1u8, 0x00u8, TAG_END], 16u32, 16u32) == .Some(NbtError.BadUtf8) { hits += 1u64 }
     // Long valid root name rejected before allocating `doc.root_name` when depth or nodes is 0.
     if decode_err_of(long_root, 0u32, 16u32) == .Some(NbtError.MaxDepth) { hits += 1u64 }
     if decode_err_of(long_root, 16u32, 0u32) == .Some(NbtError.MaxNodes) { hits += 1u64 }
@@ -1504,15 +1505,22 @@ priv fn zero_alloc_nbt_early_reject_probe(
 }
 
 test "adversarial nbt modified utf8, list min bytes, cyclic doc, snbt extremes, and zero-alloc probe" {
-    // Reject modified UTF-8, overlongs, surrogates, CESU-8 pairs, >U+10FFFF, and cut sequences.
-    assert_bad_utf8_everywhere([0xC0u8, 0x80u8])
+    // Reject raw NUL, overlongs, lone/reversed surrogates, 4-byte UTF-8, >U+10FFFF, and cuts.
+    assert_bad_utf8_everywhere([0x00u8])
+    assert_bad_utf8_everywhere([0xC0u8, 0x81u8])
     assert_bad_utf8_everywhere([0xC1u8, 0xBFu8])
     assert_bad_utf8_everywhere([0xE0u8, 0x80u8, 0xAFu8])
     assert_bad_utf8_everywhere([0xF0u8, 0x80u8, 0x80u8, 0xAFu8])
+    assert_bad_utf8_everywhere([0xF0u8, 0x90u8, 0x80u8, 0x80u8])
+    assert_bad_utf8_everywhere([0xF0u8, 0x9Fu8, 0x8Cu8, 0x8Du8])
+    assert_bad_utf8_everywhere([0xF4u8, 0x8Fu8, 0xBFu8, 0xBFu8])
     assert_bad_utf8_everywhere([0xEDu8, 0xA0u8, 0x80u8])
     assert_bad_utf8_everywhere([0xEDu8, 0xBFu8, 0xBFu8])
-    assert_bad_utf8_everywhere([0xEDu8, 0xA0u8, 0x80u8, 0xEDu8, 0xB0u8, 0x80u8])
+    assert_bad_utf8_everywhere([0xEDu8, 0xA0u8, 0x80u8, 0xEDu8, 0xA0u8, 0x80u8])
+    assert_bad_utf8_everywhere([0xEDu8, 0xB0u8, 0x80u8, 0xEDu8, 0xA0u8, 0x80u8])
+    assert_bad_utf8_everywhere([0xEDu8, 0xA0u8, 0x80u8, 0xEDu8, 0xB0u8])
     assert_bad_utf8_everywhere([0xF4u8, 0x90u8, 0x80u8, 0x80u8])
+    assert_bad_utf8_everywhere([0xC0u8])
     assert_bad_utf8_everywhere([0xC2u8])
     assert_bad_utf8_everywhere([0xE2u8, 0x82u8])
     assert_bad_utf8_everywhere([0xF0u8, 0x9Fu8, 0x98u8])
@@ -1674,7 +1682,7 @@ test "adversarial nbt modified utf8, list min bytes, cyclic doc, snbt extremes, 
         assert false
     }
 
-    let mod_utf8_root: Vec<u8> = make_root_named_raw([0xC0u8, 0x80u8])
+    let mod_utf8_root: Vec<u8> = make_root_named_raw([0xF0u8, 0x9Fu8, 0x8Cu8, 0x8Du8])
     let hits: u64 = zero_alloc_nbt_early_reject_probe(
         long_root.view_of(),
         mod_utf8_root.view_of(),
@@ -1691,7 +1699,7 @@ test "adversarial nbt modified utf8, list min bytes, cyclic doc, snbt extremes, 
         mca.view_of(),
         cdoc,
     )
-    assert hits == 38u64
+    assert hits == 39u64
 }
 
 test "seeded_256_case_adversarial_nbt_snbt_mca_fuzz" {
@@ -1851,4 +1859,191 @@ test "seeded_256_case_adversarial_nbt_snbt_mca_fuzz" {
     assert trial == 256u64
     assert nbt_rejected > 150u64
     assert snbt_rejected > 100u64
+}
+
+priv fn assert_mutf8_roundtrip_one(wire: [u8], expected_utf8: [u8]) {
+    let raw_r: Vec<u8> = make_root_named_raw(wire)
+    let dr: Result<NbtDoc, NbtError> = try decode_nbt(raw_r.view_of(), 16u32, 16u32)
+    if dr is .Ok(doc_r) {
+        let rbytes: [u8] = doc_r.root_name
+        assert std.bytes.eq(rbytes, expected_utf8)
+        let re_r: Vec<u8> = encode_nbt(doc_r)
+        assert std.bytes.eq(re_r.view_of(), raw_r.view_of())
+    } else {
+        assert false
+    }
+
+    let raw_k: Vec<u8> = make_key_named_raw(wire)
+    let dk: Result<NbtDoc, NbtError> = try decode_nbt(raw_k.view_of(), 16u32, 16u32)
+    if dk is .Ok(doc_k) {
+        if NbtDoc.compound_entry_at(doc_k, doc_k.root, 0u32) is .Some(pair) {
+            let kbytes: [u8] = pair.0
+            assert std.bytes.eq(kbytes, expected_utf8)
+            assert NbtDoc.get_field(doc_k, doc_k.root, pair.0) == .Some(pair.1)
+        } else {
+            assert false
+        }
+        let re_k: Vec<u8> = encode_nbt(doc_k)
+        assert std.bytes.eq(re_k.view_of(), raw_k.view_of())
+    } else {
+        assert false
+    }
+
+    let raw_v: Vec<u8> = make_str_val_raw(wire)
+    let dv: Result<NbtDoc, NbtError> = try decode_nbt(raw_v.view_of(), 16u32, 16u32)
+    if dv is .Ok(doc_v) {
+        let sn: u32 = NbtDoc.get_field(doc_v, doc_v.root, "s") ?? NO_NODE
+        if NbtDoc.as_str_bytes(doc_v, sn) is .Some(vb) {
+            assert std.bytes.eq(vb, expected_utf8)
+        } else {
+            assert false
+        }
+        if NbtDoc.as_str(doc_v, sn) is .Some(vs) {
+            let vs_bytes: [u8] = vs
+            assert std.bytes.eq(vs_bytes, expected_utf8)
+        } else {
+            assert false
+        }
+        let re_v: Vec<u8> = encode_nbt(doc_v)
+        assert std.bytes.eq(re_v.view_of(), raw_v.view_of())
+    } else {
+        assert false
+    }
+}
+
+priv fn assert_mutf8_roundtrip_everywhere(wire: [u8], expected_utf8: [u8]) {
+    assert_mutf8_roundtrip_one(wire, expected_utf8)
+    // Pad past 23-byte SSO inline threshold to exercise heap-allocated `str` paths.
+    let long_wire: Vec<u8> = build_padded_bytes(48u64, wire)
+    let long_utf8: Vec<u8> = build_padded_bytes(48u64, expected_utf8)
+    assert_mutf8_roundtrip_one(long_wire.view_of(), long_utf8.view_of())
+}
+
+priv fn bytes_contains(hay: [u8], needle: [u8]) -> bool {
+    if needle.len() == 0u64 {
+        return true
+    }
+    if hay.len() < needle.len() {
+        return false
+    }
+    let lim: u64 = hay.len() - needle.len()
+    let i: u64 = 0u64
+    while i <= lim {
+        if std.bytes.eq(hay[i..i + needle.len()], needle) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+test "java modified utf8 round-trip, embedded nul, cesu8 surrogates, section sign, and mutf8 clamp" {
+    // Embedded NUL `0xC0 0x80` <-> `0x00` (alone and mixed with ASCII).
+    assert_mutf8_roundtrip_everywhere([0xC0u8, 0x80u8], [0x00u8])
+    assert_mutf8_roundtrip_everywhere(
+        ['a', 0xC0u8, 0x80u8, 'b', 0xC0u8, 0x80u8],
+        ['a', 0x00u8, 'b', 0x00u8],
+    )
+
+    // 1.7.10 formatting code section sign `0xC2 0xA7` (`U+00A7`).
+    assert_mutf8_roundtrip_everywhere(
+        [0xC2u8, 0xA7u8, '6', 'G', 'o', 'l', 'd', 0xC2u8, 0xA7u8, 'r'],
+        "§6Gold§r",
+    )
+
+    // 2-byte and 3-byte BMP boundaries.
+    assert_mutf8_roundtrip_everywhere([0xC2u8, 0x80u8], [0xC2u8, 0x80u8])
+    assert_mutf8_roundtrip_everywhere([0xDFu8, 0xBFu8], [0xDFu8, 0xBFu8])
+    assert_mutf8_roundtrip_everywhere([0xE0u8, 0xA0u8, 0x80u8], [0xE0u8, 0xA0u8, 0x80u8])
+    assert_mutf8_roundtrip_everywhere([0xEDu8, 0x9Fu8, 0xBFu8], [0xEDu8, 0x9Fu8, 0xBFu8])
+    assert_mutf8_roundtrip_everywhere([0xEEu8, 0x80u8, 0x80u8], [0xEEu8, 0x80u8, 0x80u8])
+    assert_mutf8_roundtrip_everywhere([0xEFu8, 0xBFu8, 0xBFu8], [0xEFu8, 0xBFu8, 0xBFu8])
+
+    // 6-byte CESU-8 surrogate pairs: U+10000, U+1F30D, and U+10FFFF.
+    assert_mutf8_roundtrip_everywhere(
+        [0xEDu8, 0xA0u8, 0x80u8, 0xEDu8, 0xB0u8, 0x80u8],
+        [0xF0u8, 0x90u8, 0x80u8, 0x80u8],
+    )
+    assert_mutf8_roundtrip_everywhere(
+        [0xEDu8, 0xA0u8, 0xBCu8, 0xEDu8, 0xBCu8, 0x8Du8],
+        [0xF0u8, 0x9Fu8, 0x8Cu8, 0x8Du8],
+    )
+    assert_mutf8_roundtrip_everywhere(
+        [0xEDu8, 0xAFu8, 0xBFu8, 0xEDu8, 0xBFu8, 0xBFu8],
+        [0xF4u8, 0x8Fu8, 0xBFu8, 0xBFu8],
+    )
+
+    // Mixed ASCII, section sign, embedded NUL, and astral emoji in one string.
+    assert_mutf8_roundtrip_everywhere(
+        ['H', 'i', 0xC2u8, 0xA7u8, 'e', 0xC0u8, 0x80u8, 0xEDu8, 0xA0u8, 0xBCu8, 0xEDu8, 0xBCu8, 0x8Du8, '!'],
+        ['H', 'i', 0xC2u8, 0xA7u8, 'e', 0x00u8, 0xF0u8, 0x9Fu8, 0x8Cu8, 0x8Du8, '!'],
+    )
+
+    // Encoding a Blood UTF-8 emoji string emits 6-byte CESU-8 (no raw 0xF0 on the wire).
+    let edoc: NbtDoc = NbtDoc.new()
+    edoc.root_name = "Book 🔥"
+    let _: u32 = edoc.put_string(edoc.root, "k_🌍", "Sword 🔥")
+    let ewire: Vec<u8> = encode_nbt(edoc)
+    let fire_cesu8: [u8; 6] = [0xEDu8, 0xA0u8, 0xBDu8, 0xEDu8, 0xB4u8, 0xA5u8]
+    assert bytes_contains(ewire.view_of(), fire_cesu8)
+    assert !bytes_contains(ewire.view_of(), [0xF0u8])
+    let edec: NbtDoc = decode_nbt(ewire.view_of(), 16u32, 16u32)?
+    assert edec.root_name == "Book 🔥"
+    assert edec.as_str(edec.get_field(edec.root, "k_🌍") ?? NO_NODE) == .Some("Sword 🔥")
+
+    // Encode checks expanded MUTF-8 length <= 65535 without splitting NUL or surrogate pairs.
+    let nul_fit: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65534u64)
+    let i: u64 = 0u64
+    while i < 65533u64 {
+        nul_fit.push_byte('a')
+        i += 1u64
+    }
+    nul_fit.push_byte(0u8)
+    let nd1: NbtDoc = NbtDoc.new()
+    let _: u32 = nd1.put_string(nd1.root, "s", std.text.from_utf8_slice(nul_fit.view_of()) ?? "")
+    let nw1: Vec<u8> = encode_nbt(nd1)
+    // Header: TAG_COMPOUND(1) + root_len(2) + TAG_STRING(1) + key_len(2) + 's'(1) = 7, then u16 len = 65535.
+    assert read_u16_be(nw1.view_of(), 7u64) == 65535u16
+    let ndec1: NbtDoc = decode_nbt(nw1.view_of(), 16u32, 16u32)?
+    if ndec1.as_str_bytes(ndec1.get_field(ndec1.root, "s") ?? NO_NODE) is .Some(b1) {
+        assert b1.len() == 65534u64 && b1[65533u64] == 0u8
+    } else {
+        assert false
+    }
+
+    let nul_over: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65535u64)
+    let j: u64 = 0u64
+    while j < 65534u64 {
+        nul_over.push_byte('a')
+        j += 1u64
+    }
+    nul_over.push_byte(0u8)
+    let nd2: NbtDoc = NbtDoc.new()
+    let _: u32 = nd2.put_string(nd2.root, "s", std.text.from_utf8_slice(nul_over.view_of()) ?? "")
+    let nw2: Vec<u8> = encode_nbt(nd2)
+    assert read_u16_be(nw2.view_of(), 7u64) == 65534u16
+    let ndec2: NbtDoc = decode_nbt(nw2.view_of(), 16u32, 16u32)?
+    if ndec2.as_str_bytes(ndec2.get_field(ndec2.root, "s") ?? NO_NODE) is .Some(b2) {
+        assert b2.len() == 65534u64 && b2[65533u64] == 'a'
+    } else {
+        assert false
+    }
+
+    // 10922 * 6 = 65532 MUTF-8 bytes; the 10923rd emoji would reach 65538 and must be dropped whole.
+    let em_over: std.bytes.Bytes = std.bytes.Bytes.with_capacity(43692u64)
+    let k: u64 = 0u64
+    while k < 10923u64 {
+        em_over.push_str("🌍")
+        k += 1u64
+    }
+    let ed3: NbtDoc = NbtDoc.new()
+    let _: u32 = ed3.put_string(ed3.root, "s", std.text.from_utf8_slice(em_over.view_of()) ?? "")
+    let ew3: Vec<u8> = encode_nbt(ed3)
+    assert read_u16_be(ew3.view_of(), 7u64) == 65532u16
+    let edec3: NbtDoc = decode_nbt(ew3.view_of(), 16u32, 16u32)?
+    if edec3.as_str_bytes(edec3.get_field(edec3.root, "s") ?? NO_NODE) is .Some(b3) {
+        assert b3.len() == 43688u64
+    } else {
+        assert false
+    }
 }

@@ -454,7 +454,7 @@ Captured directly from **standalone Marrow on unmodified vanilla Minecraft `26.1
 - **Track `LIO-C` (Root Mod Lifecycle, C2S/S2C Sync, Live Vanilla E2E, Golden Keyframes & Website Media):** **Pending** - `mods/laserio/{lib,net,e2e_tests}.blood`, golden PNG snapshots, and `tests/bench/receipts/laserio_vs_java.json` remain to be implemented.
 
 **Pre-Flight Frozen Seed (Orchestrator Commits Before Fan-Out):**
-Commit `mods/laserio/package.blood`, `mods/laserio/marrow.blood`, and `mods/laserio/ids.blood` (defining canonical `BlockId`, `ItemId`, `CardConfig`, `FilterSlotEntry`, `C2sAction` wire tags, and `CHANNEL_RGB[16]` constants) plus add `"mods/laserio"` to `workspace.blood`. All 3 builders then run concurrently in isolated worktrees with private `--db C:\Users\Lukem\AppData\Local\Temp\opencode\db-lio-<track>` and **zero overlapping file edits**:
+Commit `mods/laserio/package.blood`, `mods/laserio/marrow.blood`, and `mods/laserio/ids.blood` (defining canonical `BlockId`, `ItemId`, `CardConfig`, `FilterSlotEntry`, `C2sAction` wire tags, and `CHANNEL_RGB[16]` constants) plus add `"mods/laserio"` to `workspace.blood`. All 3 builders then run concurrently in isolated worktrees with private `--db %TEMP%\opencode\db-lio-<track>` and **zero overlapping file edits**:
 
 | Track | Vertical Subsystem Scope | Exclusive File Ownership (Zero Overlap) | Mandatory Verification & Definition of Done |
 |---|---|---|---|

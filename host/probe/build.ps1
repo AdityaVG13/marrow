@@ -1,10 +1,11 @@
 $ErrorActionPreference = "Stop"
-$ProbeDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$ProbeDir = $PSScriptRoot
 $HostDir = Split-Path -Parent $ProbeDir
 $BuildDir = Join-Path $HostDir "build"
 
-$JdkBin = "C:\Users\Lukem\AppData\Roaming\PrismLauncher\java\java-runtime-epsilon\bin"
-if (-not (Test-Path (Join-Path $JdkBin "javac.exe"))) {
+$PrismRoot = if ($env:MARROW_PRISM_DIR) { $env:MARROW_PRISM_DIR } elseif ($env:APPDATA) { Join-Path $env:APPDATA "PrismLauncher" } else { "" }
+$JdkBin = if ($PrismRoot) { Join-Path $PrismRoot "java\java-runtime-epsilon\bin" } else { "" }
+if (-not $JdkBin -or -not (Test-Path (Join-Path $JdkBin "javac.exe"))) {
     if ($env:JAVA_HOME) { $JdkBin = Join-Path $env:JAVA_HOME "bin" } else { $JdkBin = "" }
 }
 $Javac = if ($JdkBin) { Join-Path $JdkBin "javac.exe" } else { "javac" }
@@ -80,8 +81,8 @@ public final class ProbeSmoke {
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $Runtimes = @($Java)
-$Java21 = "C:\Users\Lukem\AppData\Roaming\PrismLauncher\java\java-runtime-delta\bin\java.exe"
-if ((Test-Path $Java21) -and ($Java21 -ne $Java)) { $Runtimes += $Java21 }
+$Java21 = if ($PrismRoot) { Join-Path $PrismRoot "java\java-runtime-delta\bin\java.exe" } else { "" }
+if ($Java21 -and (Test-Path $Java21) -and ($Java21 -ne $Java)) { $Runtimes += $Java21 }
 foreach ($rt in $Runtimes) {
     $ver = (& $rt -version 2>&1 | Select-Object -First 1)
     $trialOut = Join-Path $SmokeDir ("trial-" + [IO.Path]::GetRandomFileName() + ".json")

@@ -51,6 +51,42 @@ pub enum SchemError {
     UnsupportedFormat
 }
 
+/// One preserved block entity (tile entity) entry in schematic-local block coordinates.
+///
+/// `nbt_bytes` stores the encoded named-root NBT compound of all payload tags
+/// excluding the format envelope coordinates (`Pos` or `x`/`y`/`z`) and type
+/// identifier (`Id` or `id`), which are stored in `x`, `y`, `z`, and `id`.
+pub struct SavedBlockEntity {
+    /// Block X coordinate relative to the schematic origin `(0, 0, 0)`.
+    pub x: i32
+    /// Block Y coordinate relative to the schematic origin `(0, 0, 0)`.
+    pub y: i32
+    /// Block Z coordinate relative to the schematic origin `(0, 0, 0)`.
+    pub z: i32
+    /// Block entity type identifier (for example `"minecraft:chest"`), or `""` when absent.
+    pub id: str
+    /// Encoded named-root NBT compound bytes for the remaining block entity payload fields.
+    pub nbt_bytes: Vec<u8>
+}
+
+/// One preserved entity entry in schematic-local floating-point coordinates.
+///
+/// `nbt_bytes` stores the encoded named-root NBT compound of all payload tags
+/// excluding the format envelope position (`Pos`/`pos`) and type identifier
+/// (`Id`/`id`), which are stored in `x`, `y`, `z`, and `id`.
+pub struct SavedEntity {
+    /// Entity X coordinate relative to the schematic origin.
+    pub x: f64
+    /// Entity Y coordinate relative to the schematic origin.
+    pub y: f64
+    /// Entity Z coordinate relative to the schematic origin.
+    pub z: f64
+    /// Entity type identifier (for example `"minecraft:armor_stand"`), or `""` when absent.
+    pub id: str
+    /// Encoded named-root NBT compound bytes for the remaining entity payload fields.
+    pub nbt_bytes: Vec<u8>
+}
+
 /// Dense YZX-ordered 3D voxel schematic backed by a `u16` blockstate palette.
 pub struct Schematic {
     /// Extent along the X axis (east-west).
@@ -71,6 +107,395 @@ pub struct Schematic {
     pub blocks: Vec<u16>
     /// Minecraft `DataVersion` (or `0` when unspecified).
     pub data_version: i32
+    /// Preserved block entity payloads (chests, signs, furnaces, and similar).
+    pub block_entities: Vec<SavedBlockEntity> = []
+    /// Preserved entity payloads (armor stands, item frames, mobs, and similar).
+    pub entities: Vec<SavedEntity> = []
+}
+
+@derive(Copy, Eq)
+priv enum SkipKeys {
+    SkipNone
+    SkipIdLower
+    SkipPosIdUpper
+    SkipPosIdLower
+    SkipXyzIdLower
+}
+
+@derive(Copy, Eq)
+priv struct CopyFrame {
+    /// Source container node index (used for cycle detection).
+    pub src_node: u32
+    /// Next child link index inside `src.children`, or `nbt.NO_NODE`.
+    pub src_next: u32
+    /// Destination container node index inside `dst.nodes`.
+    pub dst_parent: u32
+    /// `true` when copying elements of a `TAG_LIST`.
+    pub is_list: bool
+    /// Declared element tag for `TAG_LIST` frames.
+    pub elem_tag: u8
+    /// Remaining traversal steps guarding against cyclic `children` chains.
+    pub rem_steps: u64
+    /// `true` only for the outermost compound whose envelope keys are filtered.
+    pub is_root: bool
+}
+
+priv fn should_skip_key(mode: SkipKeys, key: [u8]) -> bool {
+    match mode {
+        SkipKeys.SkipNone => false,
+        SkipKeys.SkipIdLower => std.bytes.eq(key, b"id"),
+        SkipKeys.SkipPosIdUpper => std.bytes.eq(key, b"Pos") || std.bytes.eq(key, b"Id"),
+        SkipKeys.SkipPosIdLower => std.bytes.eq(key, b"Pos") || std.bytes.eq(key, b"id"),
+        SkipKeys.SkipXyzIdLower => {
+            std.bytes.eq(key, b"x")
+                || std.bytes.eq(key, b"y")
+                || std.bytes.eq(key, b"z")
+                || std.bytes.eq(key, b"id")
+        }
+    }
+}
+
+priv fn clone_u8_slice(src: [u8]) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(src.len())
+    if src.len() > 0u64 {
+        out.push_bytes(src)
+    }
+    out.into_vec()
+}
+
+priv fn empty_compound_nbt() -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
+    out.push_byte(nbt.TAG_COMPOUND)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(nbt.TAG_END)
+    out.into_vec()
+}
+
+priv fn append_raw_str(mut dst: nbt.NbtDoc, raw: [u8]) -> (u64, u32) {
+    let off: u64 = dst.strings.len()
+    if raw.len() > 0u64 {
+        dst.strings.push_bytes(raw)
+    }
+    (off, raw.len().to_u32())
+}
+
+priv fn append_dst_node(mut dst: nbt.NbtDoc, tag: u8, elem_tag: u8, count: u32, data: u64) -> u32 {
+    let id: u32 = dst.nodes.len().to_u32()
+    dst.nodes.push(nbt.NbtNode {
+        tag: tag,
+        elem_tag: elem_tag,
+        count: count,
+        data: data,
+        first_child: nbt.NO_NODE,
+        last_child: nbt.NO_NODE,
+    })
+    id
+}
+
+priv fn link_dst_child(
+    mut dst: nbt.NbtDoc,
+    parent: u32,
+    name_off: u64,
+    name_len: u32,
+    child: u32,
+) {
+    let link_id: u32 = dst.children.len().to_u32()
+    dst.children.push(nbt.NbtChild {
+        name_off: name_off,
+        name_len: name_len,
+        node: child,
+        next: nbt.NO_NODE,
+    })
+    let pi: u64 = parent.to_u64()
+    let prev_tail: u32 = dst.nodes[pi].last_child
+    if prev_tail == nbt.NO_NODE || prev_tail.to_u64() >= link_id.to_u64() {
+        dst.nodes[pi].first_child = link_id
+    } else {
+        dst.children[prev_tail.to_u64()].next = link_id
+    }
+    dst.nodes[pi].last_child = link_id
+    dst.nodes[pi].count += 1u32
+}
+
+priv fn node_on_copy_stack(stack: Vec<CopyFrame>, target: u32) -> bool {
+    let i: u64 = 0u64
+    while i < stack.len() {
+        if stack[i].src_node == target {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn pop_copy_frame(mut stack: Vec<CopyFrame>) -> bool {
+    (try stack.pop()).is_ok()
+}
+
+// Iteratively copies all children of `src_comp` into `dst_comp`, preserving exact
+// tag types, insertion order, IEEE-754 float/double bit patterns, raw UTF-8 string
+// bytes, and empty list element types while guarding against cycles and DAG blowup.
+priv fn copy_compound_children(
+    src: nbt.NbtDoc,
+    src_comp: u32,
+    mut dst: nbt.NbtDoc,
+    dst_comp: u32,
+    skip: SkipKeys,
+    mut budget: u64,
+) fails { SchemError } {
+    if src_comp.to_u64() >= src.nodes.len() || src.nodes[src_comp.to_u64()].tag != nbt.TAG_COMPOUND {
+        fail SchemError.BadBlockData
+    }
+    if dst_comp.to_u64() >= dst.nodes.len() || dst.nodes[dst_comp.to_u64()].tag != nbt.TAG_COMPOUND {
+        return
+    }
+    let total_children: u64 = src.children.len()
+    let src_strings: [u8] = src.strings.view_of()
+    let src_bytes: [u8] = src.bytes.view_of()
+    let stack: Vec<CopyFrame> = Vec.new<CopyFrame>()
+    stack.push(CopyFrame {
+        src_node: src_comp,
+        src_next: src.nodes[src_comp.to_u64()].first_child,
+        dst_parent: dst_comp,
+        is_list: false,
+        elem_tag: nbt.TAG_END,
+        rem_steps: total_children,
+        is_root: true,
+    })
+
+    while stack.len() > 0u64 {
+        let top: u64 = stack.len() - 1u64
+        let next_ch: u32 = stack[top].src_next
+        if next_ch == nbt.NO_NODE || stack[top].rem_steps == 0u64 || next_ch.to_u64() >= total_children {
+            if !pop_copy_frame(mut stack) {
+                break
+            }
+            continue
+        }
+        let ch: nbt.NbtChild = src.children[next_ch.to_u64()]
+        stack[top].src_next = ch.next
+        stack[top].rem_steps -= 1u64
+        let cni: u64 = ch.node.to_u64()
+        if cni >= src.nodes.len() {
+            continue
+        }
+        let nd: nbt.NbtNode = src.nodes[cni]
+        let is_list: bool = stack[top].is_list
+        let dst_parent: u32 = stack[top].dst_parent
+        let is_root: bool = stack[top].is_root
+        let name_off: u64 = 0u64
+        let name_len: u32 = 0u32
+        if is_list {
+            if nd.tag != stack[top].elem_tag || nd.tag == nbt.TAG_END || nd.tag > nbt.TAG_LONG_ARRAY {
+                continue
+            }
+        } else {
+            if nd.tag == nbt.TAG_END || nd.tag > nbt.TAG_LONG_ARRAY {
+                continue
+            }
+            let klen: u64 = ch.name_len.to_u64()
+            if ch.name_off > src_strings.len() || klen > src_strings.len() - ch.name_off {
+                fail SchemError.BadBlockData
+            }
+            let kslice: [u8] = src_strings[ch.name_off..ch.name_off + klen]
+            if is_root && should_skip_key(skip, kslice) {
+                continue
+            }
+            let span: (u64, u32) = append_raw_str(mut dst, kslice)
+            name_off = span.0
+            name_len = span.1
+        }
+        if budget == 0u64 {
+            fail SchemError.BadBlockData
+        }
+        budget -= 1u64
+
+        if nd.tag == nbt.TAG_BYTE
+            || nd.tag == nbt.TAG_SHORT
+            || nd.tag == nbt.TAG_INT
+            || nd.tag == nbt.TAG_LONG
+            || nd.tag == nbt.TAG_FLOAT
+            || nd.tag == nbt.TAG_DOUBLE
+        {
+            let cid: u32 = append_dst_node(mut dst, nd.tag, nbt.TAG_END, 0u32, nd.data)
+            link_dst_child(mut dst, dst_parent, name_off, name_len, cid)
+        } else if nd.tag == nbt.TAG_STRING {
+            let slen: u64 = nd.count.to_u64()
+            if nd.data > src_strings.len() || slen > src_strings.len() - nd.data {
+                fail SchemError.BadBlockData
+            }
+            let span: (u64, u32) = append_raw_str(mut dst, src_strings[nd.data..nd.data + slen])
+            let cid: u32 = append_dst_node(mut dst, nbt.TAG_STRING, nbt.TAG_END, span.1, span.0)
+            link_dst_child(mut dst, dst_parent, name_off, name_len, cid)
+        } else if nd.tag == nbt.TAG_BYTE_ARRAY {
+            let blen: u64 = nd.count.to_u64()
+            if nd.data > src_bytes.len() || blen > src_bytes.len() - nd.data {
+                fail SchemError.BadBlockData
+            }
+            let cid: u32 = dst.new_byte_array(src_bytes[nd.data..nd.data + blen])
+            link_dst_child(mut dst, dst_parent, name_off, name_len, cid)
+        } else if nd.tag == nbt.TAG_INT_ARRAY {
+            let ilen: u64 = nd.count.to_u64()
+            if nd.data > src.ints.len() || ilen > src.ints.len() - nd.data {
+                fail SchemError.BadBlockData
+            }
+            let cid: u32 = dst.new_int_array(src.ints.view_of()[nd.data..nd.data + ilen])
+            link_dst_child(mut dst, dst_parent, name_off, name_len, cid)
+        } else if nd.tag == nbt.TAG_LONG_ARRAY {
+            let llen: u64 = nd.count.to_u64()
+            if nd.data > src.longs.len() || llen > src.longs.len() - nd.data {
+                fail SchemError.BadBlockData
+            }
+            let cid: u32 = dst.new_long_array(src.longs.view_of()[nd.data..nd.data + llen])
+            link_dst_child(mut dst, dst_parent, name_off, name_len, cid)
+        } else if nd.tag == nbt.TAG_LIST || nd.tag == nbt.TAG_COMPOUND {
+            if node_on_copy_stack(stack, ch.node) {
+                fail SchemError.BadBlockData
+            }
+            if stack.len() >= DEFAULT_MAX_DEPTH.to_u64() {
+                fail SchemError.BadBlockData
+            }
+            let etag: u8 = if nd.tag == nbt.TAG_LIST { nd.elem_tag } else { nbt.TAG_END }
+            let cid: u32 = append_dst_node(mut dst, nd.tag, etag, 0u32, 0u64)
+            link_dst_child(mut dst, dst_parent, name_off, name_len, cid)
+            stack.push(CopyFrame {
+                src_node: ch.node,
+                src_next: nd.first_child,
+                dst_parent: cid,
+                is_list: nd.tag == nbt.TAG_LIST,
+                elem_tag: etag,
+                rem_steps: total_children,
+                is_root: false,
+            })
+        }
+    }
+}
+
+priv fn encode_compound_excluding(
+    src: nbt.NbtDoc,
+    src_comp: u32,
+    skip: SkipKeys,
+    mut budget: u64,
+) -> Vec<u8> fails { SchemError } {
+    let out_doc: nbt.NbtDoc = nbt.NbtDoc.new()
+    copy_compound_children(src, src_comp, mut out_doc, out_doc.root, skip, mut budget)?
+    nbt.encode_nbt(out_doc)
+}
+
+priv fn copy_nbt_bytes_into(
+    raw: [u8],
+    mut dst: nbt.NbtDoc,
+    dst_comp: u32,
+    skip: SkipKeys,
+) -> u32 {
+    if raw.len() == 0u64 || dst_comp.to_u64() >= dst.nodes.len() {
+        return 0u32
+    }
+    let before: u32 = dst.nodes[dst_comp.to_u64()].count
+    let parsed: Result<nbt.NbtDoc, nbt.NbtError> = try nbt.decode_nbt(
+        raw,
+        DEFAULT_MAX_DEPTH,
+        DEFAULT_MAX_NODES,
+    )
+    let .Ok(src) = parsed else {
+        return 0u32
+    }
+    let budget: u64 = DEFAULT_MAX_NODES.to_u64()
+    let copy_res: Result<(), SchemError> = try copy_compound_children(src, src.root, mut dst, dst_comp, skip, mut budget)
+    if copy_res is .Err(_) {
+        return 0u32
+    }
+    let after: u32 = dst.nodes[dst_comp.to_u64()].count
+    if after >= before { after - before } else { 0u32 }
+}
+
+priv fn validate_compound_list(doc: nbt.NbtDoc, list_node: u32) -> u64 fails { SchemError } {
+    if doc.tag_of(list_node) != nbt.TAG_LIST {
+        fail SchemError.BadBlockData
+    }
+    let clen: u64 = doc.children.len()
+    let count: u64 = doc.nodes[list_node.to_u64()].count.to_u64()
+    if count > clen {
+        fail SchemError.BadBlockData
+    }
+    if count > 0u64 && doc.nodes[list_node.to_u64()].elem_tag != nbt.TAG_COMPOUND {
+        fail SchemError.BadBlockData
+    }
+    count
+}
+
+priv fn read_optional_str_field(doc: nbt.NbtDoc, comp: u32, key: str) -> Option<str> fails { SchemError } {
+    let .Some(node) = doc.get_field(comp, key) else {
+        return .None
+    }
+    if doc.tag_of(node) != nbt.TAG_STRING {
+        fail SchemError.BadBlockData
+    }
+    let .Some(val) = doc.as_str(node) else {
+        fail SchemError.BadBlockData
+    }
+    .Some(move val)
+}
+
+priv fn read_double_triple_list(doc: nbt.NbtDoc, list_node: u32) -> Option<(f64, f64, f64)> {
+    if doc.tag_of(list_node) != nbt.TAG_LIST || doc.nodes[list_node.to_u64()].count != 3u32 {
+        return .None
+    }
+    let clen: u64 = doc.children.len()
+    let c0: u32 = doc.nodes[list_node.to_u64()].first_child
+    if c0 == nbt.NO_NODE || c0.to_u64() >= clen {
+        return .None
+    }
+    let ch0: nbt.NbtChild = doc.children[c0.to_u64()]
+    let c1: u32 = ch0.next
+    if c1 == nbt.NO_NODE || c1.to_u64() >= clen || c1 == c0 {
+        return .None
+    }
+    let ch1: nbt.NbtChild = doc.children[c1.to_u64()]
+    let c2: u32 = ch1.next
+    if c2 == nbt.NO_NODE || c2.to_u64() >= clen || c2 == c0 || c2 == c1 {
+        return .None
+    }
+    let ch2: nbt.NbtChild = doc.children[c2.to_u64()]
+    if ch2.next != nbt.NO_NODE {
+        return .None
+    }
+    let .Some(v0) = doc.as_f64(ch0.node) else {
+        return .None
+    }
+    let .Some(v1) = doc.as_f64(ch1.node) else {
+        return .None
+    }
+    let .Some(v2) = doc.as_f64(ch2.node) else {
+        return .None
+    }
+    .Some((v0, v1, v2))
+}
+
+priv fn write_double_triple_list(mut doc: nbt.NbtDoc, parent: u32, key: str, x: f64, y: f64, z: f64) {
+    let plist: u32 = doc.new_list(nbt.TAG_DOUBLE)
+    let px: u32 = doc.new_double(x)
+    let py: u32 = doc.new_double(y)
+    let pz: u32 = doc.new_double(z)
+    let _: bool = doc.list_push(plist, px)
+    let _: bool = doc.list_push(plist, py)
+    let _: bool = doc.list_push(plist, pz)
+    let _: bool = doc.put_child(parent, key, plist)
+}
+
+priv fn floor_to_i32(v: f64) -> i32 {
+    if std.f64.is_nan(v) {
+        return 0i32
+    }
+    let f: f64 = std.f64.floor(v)
+    if f <= -2147483648.0f64 {
+        return -2147483647i32 - 1i32
+    }
+    if f >= 2147483647.0f64 {
+        return 2147483647i32
+    }
+    f.to_i32()
 }
 
 @derive(Copy, Eq)
@@ -333,7 +758,131 @@ priv fn make_empty_schematic(w: u16, h: u16, l: u16, total: u64) -> Schematic {
         palette: move pal,
         blocks: Vec.filled<u16>(total, 0u16),
         data_version: 0i32,
+        block_entities: Vec.new<SavedBlockEntity>(),
+        entities: Vec.new<SavedEntity>(),
     }
+}
+
+/// Appends a preserved block entity entry to `s.block_entities`.
+pub fn Schematic.add_block_entity(mut s: Schematic, move entry: SavedBlockEntity) {
+    s.block_entities.push(move entry)
+}
+
+/// Appends a preserved entity entry to `s.entities`.
+pub fn Schematic.add_entity(mut s: Schematic, move entry: SavedEntity) {
+    s.entities.push(move entry)
+}
+
+priv fn rotate_block_entities_y(
+    src: Vec<SavedBlockEntity>,
+    k: u32,
+    wm1: i64,
+    lm1: i64,
+) -> Vec<SavedBlockEntity> {
+    if src.len() == 0u64 {
+        return Vec.new<SavedBlockEntity>()
+    }
+    let out: Vec<SavedBlockEntity> = Vec.with_capacity<SavedBlockEntity>(src.len())
+    let i: u64 = 0u64
+    while i < src.len() {
+        let bx: i64 = src[i].x.to_i64()
+        let bz: i64 = src[i].z.to_i64()
+        let nx: i64 = bx
+        let nz: i64 = bz
+        if k == 1u32 {
+            nx = lm1 - bz
+            nz = bx
+        } else if k == 2u32 {
+            nx = wm1 - bx
+            nz = lm1 - bz
+        } else if k == 3u32 {
+            nx = bz
+            nz = wm1 - bx
+        }
+        out.push(SavedBlockEntity {
+            x: clamp_i32(nx),
+            y: src[i].y,
+            z: clamp_i32(nz),
+            id: clone_str(src[i].id),
+            nbt_bytes: clone_u8_slice(src[i].nbt_bytes.view_of()),
+        })
+        i += 1u64
+    }
+    out
+}
+
+priv fn rotate_entities_y(src: Vec<SavedEntity>, k: u32, w: u16, l: u16) -> Vec<SavedEntity> {
+    if src.len() == 0u64 {
+        return Vec.new<SavedEntity>()
+    }
+    let wf: f64 = w.to_f64()
+    let lf: f64 = l.to_f64()
+    let out: Vec<SavedEntity> = Vec.with_capacity<SavedEntity>(src.len())
+    let i: u64 = 0u64
+    while i < src.len() {
+        let ex: f64 = src[i].x
+        let ez: f64 = src[i].z
+        let nx: f64 = ex
+        let nz: f64 = ez
+        if k == 1u32 {
+            nx = lf - ez
+            nz = ex
+        } else if k == 2u32 {
+            nx = wf - ex
+            nz = lf - ez
+        } else if k == 3u32 {
+            nx = ez
+            nz = wf - ex
+        }
+        out.push(SavedEntity {
+            x: nx,
+            y: src[i].y,
+            z: nz,
+            id: clone_str(src[i].id),
+            nbt_bytes: clone_u8_slice(src[i].nbt_bytes.view_of()),
+        })
+        i += 1u64
+    }
+    out
+}
+
+priv fn mirror_block_entities_x(src: Vec<SavedBlockEntity>, wm1: i64) -> Vec<SavedBlockEntity> {
+    if src.len() == 0u64 {
+        return Vec.new<SavedBlockEntity>()
+    }
+    let out: Vec<SavedBlockEntity> = Vec.with_capacity<SavedBlockEntity>(src.len())
+    let i: u64 = 0u64
+    while i < src.len() {
+        out.push(SavedBlockEntity {
+            x: clamp_i32(wm1 - src[i].x.to_i64()),
+            y: src[i].y,
+            z: src[i].z,
+            id: clone_str(src[i].id),
+            nbt_bytes: clone_u8_slice(src[i].nbt_bytes.view_of()),
+        })
+        i += 1u64
+    }
+    out
+}
+
+priv fn mirror_entities_x(src: Vec<SavedEntity>, w: u16) -> Vec<SavedEntity> {
+    if src.len() == 0u64 {
+        return Vec.new<SavedEntity>()
+    }
+    let wf: f64 = w.to_f64()
+    let out: Vec<SavedEntity> = Vec.with_capacity<SavedEntity>(src.len())
+    let i: u64 = 0u64
+    while i < src.len() {
+        out.push(SavedEntity {
+            x: wf - src[i].x,
+            y: src[i].y,
+            z: src[i].z,
+            id: clone_str(src[i].id),
+            nbt_bytes: clone_u8_slice(src[i].nbt_bytes.view_of()),
+        })
+        i += 1u64
+    }
+    out
 }
 
 /// Allocates a new air-filled `Schematic` of dimensions `width x height x length`
@@ -586,6 +1135,8 @@ pub fn Schematic.rotate_y(s: Schematic, steps_90: i32) -> Schematic {
         palette: clone_palette(s.palette),
         blocks: move out_blocks,
         data_version: s.data_version,
+        block_entities: rotate_block_entities_y(s.block_entities, k, wm1, lm1),
+        entities: rotate_entities_y(s.entities, k, w, l),
     }
 }
 
@@ -628,6 +1179,8 @@ pub fn Schematic.mirror_x(s: Schematic) -> Schematic {
         palette: clone_palette(s.palette),
         blocks: move out_blocks,
         data_version: s.data_version,
+        block_entities: mirror_block_entities_x(s.block_entities, wm1),
+        entities: mirror_entities_x(s.entities, s.width),
     }
 }
 

@@ -202,7 +202,10 @@ pub fn decode_structure_doc(doc: nbt.NbtDoc, max_voxels: u64) -> Schematic fails
         palette: move pal,
         blocks: Vec.filled<u16>(total, 0u16),
         data_version: data_version,
+        block_entities: Vec.new<SavedBlockEntity>(),
+        entities: Vec.new<SavedEntity>(),
     }
+    let budget: u64 = DEFAULT_MAX_NODES.to_u64()
     let bcur: u32 = doc.nodes[blocks_list.to_u64()].first_child
     let bsteps: u64 = 0u64
     while bcur != nbt.NO_NODE {
@@ -243,7 +246,70 @@ pub fn decode_structure_doc(doc: nbt.NbtDoc, max_voxels: u64) -> Schematic fails
             xyz.2.to_u16(),
             local_to_global[st_val.to_u64()],
         )
+        if doc.get_field(bnode, "nbt") is .Some(nbt_node) {
+            if doc.tag_of(nbt_node) != nbt.TAG_COMPOUND {
+                fail SchemError.BadBlockData
+            }
+            let id_str: str = read_optional_str_field(doc, nbt_node, "id")? ?? ""
+            let payload: Vec<u8> = encode_compound_excluding(
+                doc,
+                nbt_node,
+                SkipKeys.SkipIdLower,
+                mut budget,
+            )?
+            s.block_entities.push(SavedBlockEntity {
+                x: xyz.0.to_i32(),
+                y: xyz.1.to_i32(),
+                z: xyz.2.to_i32(),
+                id: move id_str,
+                nbt_bytes: move payload,
+            })
+        }
         bcur = ch.next
+    }
+
+    if doc.get_field(root, "entities") is .Some(ent_list) {
+        let ecount: u64 = validate_compound_list(doc, ent_list)?
+        let ecur: u32 = doc.nodes[ent_list.to_u64()].first_child
+        let esteps: u64 = 0u64
+        while ecur != nbt.NO_NODE {
+            if ecur.to_u64() >= clen || esteps >= clen {
+                fail SchemError.BadBlockData
+            }
+            esteps += 1u64
+            let ech: nbt.NbtChild = doc.children[ecur.to_u64()]
+            let enode: u32 = ech.node
+            if doc.tag_of(enode) != nbt.TAG_COMPOUND {
+                fail SchemError.BadBlockData
+            }
+            let .Some(epos_node) = doc.get_field(enode, "pos") else {
+                fail SchemError.BadBlockData
+            }
+            let .Some(epos) = read_double_triple_list(doc, epos_node) else {
+                fail SchemError.BadBlockData
+            }
+            let id_str: str = ""
+            let payload: Vec<u8> = if doc.get_field(enode, "nbt") is .Some(enbt_node) {
+                if doc.tag_of(enbt_node) != nbt.TAG_COMPOUND {
+                    fail SchemError.BadBlockData
+                }
+                id_str = read_optional_str_field(doc, enbt_node, "id")? ?? ""
+                encode_compound_excluding(doc, enbt_node, SkipKeys.SkipIdLower, mut budget)?
+            } else {
+                empty_compound_nbt()
+            }
+            s.entities.push(SavedEntity {
+                x: epos.0,
+                y: epos.1,
+                z: epos.2,
+                id: move id_str,
+                nbt_bytes: move payload,
+            })
+            ecur = ech.next
+        }
+        if esteps != ecount {
+            fail SchemError.BadBlockData
+        }
     }
     s
 }
@@ -286,12 +352,46 @@ pub fn encode_structure_nbt(s: Schematic) -> Vec<u8> {
         }
         p += 1u64
     }
-    let _: bool = doc.put_child(r, "palette", pal_list)
-
-    let blocks_list: u32 = doc.new_list(nbt.TAG_END)
     let wu: u64 = s.width.to_u64()
     let hu: u64 = s.height.to_u64()
     let lu: u64 = s.length.to_u64()
+    let has_be: bool = s.block_entities.len() > 0u64
+    let be_map: Map<u64, u64> = if has_be {
+        Map.with_capacity<u64, u64>(s.block_entities.len())
+    } else {
+        Map.new<u64, u64>()
+    }
+    let air_mapped: u32 = NO_SLOT
+    if has_be {
+        let bi: u64 = 0u64
+        let wi: i32 = s.width.to_i32()
+        let hi: i32 = s.height.to_i32()
+        let li: i32 = s.length.to_i32()
+        while bi < s.block_entities.len() {
+            let bx: i32 = s.block_entities[bi].x
+            let by: i32 = s.block_entities[bi].y
+            let bz: i32 = s.block_entities[bi].z
+            if bx >= 0i32 && bx < wi && by >= 0i32 && by < hi && bz >= 0i32 && bz < li {
+                let lin: u64 = (by.to_u64() * lu + bz.to_u64()) * wu + bx.to_u64()
+                be_map.insert(move lin, move bi)
+                let cur_mapped: u32 = if lin < s.blocks.len() && s.blocks[lin].to_u64() < plen {
+                    remap[s.blocks[lin].to_u64()]
+                } else {
+                    NO_SLOT
+                }
+                if cur_mapped == NO_SLOT && air_mapped == NO_SLOT {
+                    let air_entry: u32 = build_palette_compound(mut doc, AIR_STATE)
+                    let _: bool = doc.list_push(pal_list, air_entry)
+                    air_mapped = next_id
+                    next_id += 1u32
+                }
+            }
+            bi += 1u64
+        }
+    }
+    let _: bool = doc.put_child(r, "palette", pal_list)
+
+    let blocks_list: u32 = doc.new_list(nbt.TAG_END)
     let y: u64 = 0u64
     while y < hu {
         let z: u64 = 0u64
@@ -300,24 +400,44 @@ pub fn encode_structure_nbt(s: Schematic) -> Vec<u8> {
             let x: u64 = 0u64
             while x < wu {
                 let pos: u64 = row_base + x
-                if pos < s.blocks.len() {
-                    let old_idx: u64 = s.blocks[pos].to_u64()
-                    if old_idx < plen {
-                        let mapped: u32 = remap[old_idx]
-                        if mapped != NO_SLOT {
-                            let blk: u32 = doc.new_compound()
-                            let plist: u32 = doc.new_list(nbt.TAG_INT)
-                            let px: u32 = doc.new_int(x.to_i32())
-                            let py: u32 = doc.new_int(y.to_i32())
-                            let pz: u32 = doc.new_int(z.to_i32())
-                            let _: bool = doc.list_push(plist, px)
-                            let _: bool = doc.list_push(plist, py)
-                            let _: bool = doc.list_push(plist, pz)
-                            let _: bool = doc.put_child(blk, "pos", plist)
-                            let _: u32 = doc.put_int(blk, "state", mapped.to_i32())
-                            let _: bool = doc.list_push(blocks_list, blk)
+                let mapped: u32 = if pos < s.blocks.len() && s.blocks[pos].to_u64() < plen {
+                    remap[s.blocks[pos].to_u64()]
+                } else {
+                    NO_SLOT
+                }
+                let be_opt: Option<u64> = if has_be { be_map.get_cloned(pos) } else { .None }
+                let emit_state: u32 = if mapped != NO_SLOT {
+                    mapped
+                } else if be_opt.is_some() {
+                    air_mapped
+                } else {
+                    NO_SLOT
+                }
+                if emit_state != NO_SLOT {
+                    let blk: u32 = doc.new_compound()
+                    let plist: u32 = doc.new_list(nbt.TAG_INT)
+                    let px: u32 = doc.new_int(x.to_i32())
+                    let py: u32 = doc.new_int(y.to_i32())
+                    let pz: u32 = doc.new_int(z.to_i32())
+                    let _: bool = doc.list_push(plist, px)
+                    let _: bool = doc.list_push(plist, py)
+                    let _: bool = doc.list_push(plist, pz)
+                    let _: bool = doc.put_child(blk, "pos", plist)
+                    let _: u32 = doc.put_int(blk, "state", emit_state.to_i32())
+                    if be_opt is .Some(bidx) {
+                        let be_comp: u32 = doc.new_compound()
+                        if s.block_entities[bidx].id.len() > 0u64 {
+                            let _: u32 = doc.put_string(be_comp, "id", s.block_entities[bidx].id)
                         }
+                        let _: u32 = copy_nbt_bytes_into(
+                            s.block_entities[bidx].nbt_bytes.view_of(),
+                            mut doc,
+                            be_comp,
+                            SkipKeys.SkipIdLower,
+                        )
+                        let _: bool = doc.put_child(blk, "nbt", be_comp)
                     }
+                    let _: bool = doc.list_push(blocks_list, blk)
                 }
                 x += 1u64
             }
@@ -328,6 +448,35 @@ pub fn encode_structure_nbt(s: Schematic) -> Vec<u8> {
     let _: bool = doc.put_child(r, "blocks", blocks_list)
 
     let entities_list: u32 = doc.new_list(nbt.TAG_END)
+    let ei: u64 = 0u64
+    while ei < s.entities.len() {
+        let ecomp: u32 = doc.new_compound()
+        let ex: f64 = s.entities[ei].x
+        let ey: f64 = s.entities[ei].y
+        let ez: f64 = s.entities[ei].z
+        write_double_triple_list(mut doc, ecomp, "pos", ex, ey, ez)
+        let bplist: u32 = doc.new_list(nbt.TAG_INT)
+        let bpx: u32 = doc.new_int(floor_to_i32(ex))
+        let bpy: u32 = doc.new_int(floor_to_i32(ey))
+        let bpz: u32 = doc.new_int(floor_to_i32(ez))
+        let _: bool = doc.list_push(bplist, bpx)
+        let _: bool = doc.list_push(bplist, bpy)
+        let _: bool = doc.list_push(bplist, bpz)
+        let _: bool = doc.put_child(ecomp, "blockPos", bplist)
+        let enbt: u32 = doc.new_compound()
+        if s.entities[ei].id.len() > 0u64 {
+            let _: u32 = doc.put_string(enbt, "id", s.entities[ei].id)
+        }
+        let _: u32 = copy_nbt_bytes_into(
+            s.entities[ei].nbt_bytes.view_of(),
+            mut doc,
+            enbt,
+            SkipKeys.SkipIdLower,
+        )
+        let _: bool = doc.put_child(ecomp, "nbt", enbt)
+        let _: bool = doc.list_push(entities_list, ecomp)
+        ei += 1u64
+    }
     let _: bool = doc.put_child(r, "entities", entities_list)
     nbt.encode_nbt(doc)
 }

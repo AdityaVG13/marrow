@@ -284,7 +284,7 @@ priv fn step_rs_megabase_no_alloc(mut state: RsWorldState) {
 
 **Hard Swarm Rules:**
 - **Zero-Overlap Law:** Disjoint file ownership across all 6 tracks (and disjoint from `WAVE5_CONTENT_BRIDGE.md` Wave 5A files). Only Track `W5-RS-A` edits `workspace.blood`.
-- **Private Blood DB:** Pass `--db C:\Users\Lukem\AppData\Local\Temp\opencode\db-w5-<track>` on Windows (`/tmp/opencode-db-w5-<track>` on POSIX).
+- **Private Blood DB:** Pass `--db %TEMP%\opencode\db-w5-<track>` on Windows (`/tmp/opencode-db-w5-<track>` on POSIX).
 - **Blood-First Tooling:** Zero JS/TS/Bun scripts outside `site/`; asset/recipe baking, headless E2E, PNG snapshot diffing, and benchmarks are 100% pure Blood.
 - **Stop-and-Log Contract:** Log any Marrow SDK/host gap in `site/docs/ledgers/BLOCKERS.md` (`BLK-XXX`) and any Blood toolchain quirk in `site/docs/ledgers/BLOOD_FEEDBACK.md` (`BLD-XXX`) immediately without fragile workarounds.
 

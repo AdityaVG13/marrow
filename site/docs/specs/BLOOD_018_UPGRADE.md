@@ -38,7 +38,7 @@ Dispatch `windows.yml` pinned to tag `v0.0.18` (`a0633a5c86fa`) after explicit u
 
 ```powershell
 gh workflow run windows.yml -R anomalyco/blood-private --ref v0.0.18 -f cold_bootstrap=true
-gh run download <run-id> -R anomalyco/blood-private -n blood-windows-x86_64-cold-bootstrap -D C:\Users\Lukem\AppData\Local\Temp\opencode\blood-018-win
+gh run download <run-id> -R anomalyco/blood-private -n blood-windows-x86_64-cold-bootstrap -D %TEMP%\opencode\blood-018-win
 ```
 
 ### 1.4 Option B: Local Mesh Cross-Emit (`vps` Linux `0.0.18` -> `adais` Windows `clang` + `lld-link`)
@@ -254,7 +254,7 @@ tar -xzf "/tmp/blood-018/blood-0.0.18-${OS_ARCH}.tar.gz" --strip-components=1 -C
 - Produce `blood-0.0.18-windows-x86_64.zip` + `SHA256SUMS.txt` via **Option A** (section 1.3 `windows.yml` `cold_bootstrap=true` at `--ref v0.0.18`, once approved) or **Option B** (section 1.4 `vps --emit-ir` -> `adais clang/lld-link`).
 - Install into `.toolchain\blood-win\` and verify K2 `sysroot.k2` auto-discovery without `BLOOD_STD_STORE`:
   ```powershell
-  $dl = "C:\Users\Lukem\AppData\Local\Temp\opencode\blood-018-win"
+  $dl = "%TEMP%\opencode\blood-018-win"
   Remove-Item Env:BLOOD_STD_STORE -ErrorAction SilentlyContinue
   if (Test-Path .toolchain\blood-win) { Remove-Item .toolchain\blood-win -Recurse -Force }
   pwsh -NoProfile -File <blood-private>\tools\install\install.ps1 `

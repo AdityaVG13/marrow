@@ -1279,15 +1279,39 @@ public final class HostSelfTest {
 
         // Real PrismLauncher JAR read-only verification if installed
         MarrowAgent.Transformer trHeadless = new MarrowAgent.Transformer(null, null, null, true);
-        verifyRealJar(trHeadless, Path.of("C:\\Users\\Lukem\\AppData\\Roaming\\PrismLauncher\\libraries\\com\\mojang\\minecraft\\26.1.2\\minecraft-26.1.2-client.jar"),
+        verifyRealJar(trHeadless, prismClientJar("26.1.2"),
             new String[] { "com/mojang/blaze3d/platform/Window", "net/minecraft/client/Minecraft", "net/minecraft/client/renderer/GameRenderer", "com/mojang/blaze3d/pipeline/RenderTarget",
                 "net/minecraft/core/registries/BuiltInRegistries", "net/minecraft/server/packs/repository/PackRepository",
                 "net/minecraft/server/MinecraftServer", "net/minecraft/server/level/ServerLevel", "net/minecraft/client/multiplayer/ClientLevel",
                 "net/minecraft/server/level/ServerPlayerGameMode", "net/minecraft/world/item/BlockItem", "net/minecraft/commands/Commands",
                 "net/minecraft/client/gui/screens/Screen", "net/minecraft/client/renderer/fog/FogRenderer", "net/minecraft/client/renderer/chunk/SectionCompiler",
                 "net/minecraft/server/players/PlayerList", "net/minecraft/server/network/ServerCommonPacketListenerImpl" });
-        verifyRealJar(trHeadless, Path.of("C:\\Users\\Lukem\\AppData\\Roaming\\PrismLauncher\\libraries\\com\\mojang\\minecraft\\1.21.1\\minecraft-1.21.1-client.jar"),
+        verifyRealJar(trHeadless, prismClientJar("1.21.1"),
             new String[] { "fam", "fgo", "ezv", "ger", "gex", "lt", "atp", "aqu", "fzf", "aqw", "cso", "eu", "fod", "net/minecraft/server/MinecraftServer" });
+    }
+
+    private static Path prismRoot() {
+        String env = System.getenv("MARROW_PRISM_DIR");
+        if (env != null && !env.isBlank()) return Path.of(env);
+        String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
+        if (os.contains("win")) {
+            String appData = System.getenv("APPDATA");
+            if (appData != null && !appData.isBlank()) return Path.of(appData, "PrismLauncher");
+        } else {
+            String home = System.getenv("HOME");
+            if (home == null || home.isBlank()) home = System.getProperty("user.home", "");
+            if (!home.isBlank()) {
+                return os.contains("mac")
+                    ? Path.of(home, "Library", "Application Support", "PrismLauncher")
+                    : Path.of(home, ".local", "share", "PrismLauncher");
+            }
+        }
+        return Path.of(System.getProperty("java.io.tmpdir", "."), "PrismLauncher");
+    }
+
+    private static Path prismClientJar(String version) {
+        return prismRoot().resolve("libraries").resolve("com").resolve("mojang")
+            .resolve("minecraft").resolve(version).resolve("minecraft-" + version + "-client.jar");
     }
 
     private static void verifyRealJar(MarrowAgent.Transformer tr, Path jar, String[] targets) throws Exception {
@@ -2674,7 +2698,7 @@ public final class HostSelfTest {
 
     private static void testMcAssetStreaming(Path tmp) throws Throwable {
         // 1. Real PrismLauncher 26.1.2 and 1.21.1 JAR descriptors (read-only if installed)
-        Path j26 = Path.of("C:\\Users\\Lukem\\AppData\\Roaming\\PrismLauncher\\libraries\\com\\mojang\\minecraft\\26.1.2\\minecraft-26.1.2-client.jar");
+        Path j26 = prismClientJar("26.1.2");
         if (Files.isRegularFile(j26)) try (JarFile jf = new JarFile(j26.toFile())) {
             checkJarMethod(jf, "26.1.2", "net/minecraft/client/Minecraft", "getResourceManager", "()Lnet/minecraft/server/packs/resources/ResourceManager;");
             checkJarMethod(jf, "26.1.2", "net/minecraft/resources/Identifier", "fromNamespaceAndPath", "(Ljava/lang/String;Ljava/lang/String;)Lnet/minecraft/resources/Identifier;");
@@ -2684,7 +2708,7 @@ public final class HostSelfTest {
             checkJarFont(jf, "26.1.2", "ascii.png");
             checkJarFont(jf, "26.1.2", "nonlatin_european.png");
         }
-        Path j121 = Path.of("C:\\Users\\Lukem\\AppData\\Roaming\\PrismLauncher\\libraries\\com\\mojang\\minecraft\\1.21.1\\minecraft-1.21.1-client.jar");
+        Path j121 = prismClientJar("1.21.1");
         if (Files.isRegularFile(j121)) try (JarFile jf = new JarFile(j121.toFile())) {
             checkJarMethod(jf, "1.21.1", "fgo", "ab", "()Laue;");
             checkJarMethod(jf, "1.21.1", "akr", "a", "(Ljava/lang/String;Ljava/lang/String;)Lakr;");

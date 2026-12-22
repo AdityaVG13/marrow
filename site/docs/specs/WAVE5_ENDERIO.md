@@ -271,7 +271,7 @@ priv fn zero_alloc_enderio_tick(mut world: EnderIoWorld) needs { marrow.Host, ma
 
 ## 5. Parallel Builder Swarm Split (6 Disjoint Vertical Tracks)
 
-**Swarm Rules:** Every builder uses a private Blood DB (`blood --db C:\Users\Lukem\AppData\Local\Temp\opencode\db-eio-<track> test`), builds all tooling in pure Blood / `marrow` CLI (zero JS/Bun scripts outside `site/`), puts `///` doc comments directly above every `pub` item, owns unit + property + `@budget(max_heap_allocs: 0)` tests + E2E scenario + keyframe snapshot spec, and **stops immediately to log `BLK-XXX` in `site/docs/ledgers/BLOCKERS.md`** (or `BLD-XXX` in `site/docs/ledgers/BLOOD_FEEDBACK.md`) if any Marrow SDK/host/E2E primitive is missing, never inventing fragile stubs or editing sibling tracks' files.
+**Swarm Rules:** Every builder uses a private Blood DB (`blood --db %TEMP%\opencode\db-eio-<track> test`), builds all tooling in pure Blood / `marrow` CLI (zero JS/Bun scripts outside `site/`), puts `///` doc comments directly above every `pub` item, owns unit + property + `@budget(max_heap_allocs: 0)` tests + E2E scenario + keyframe snapshot spec, and **stops immediately to log `BLK-XXX` in `site/docs/ledgers/BLOCKERS.md`** (or `BLD-XXX` in `site/docs/ledgers/BLOOD_FEEDBACK.md`) if any Marrow SDK/host/E2E primitive is missing, never inventing fragile stubs or editing sibling tracks' files.
 
 | Track | Exclusive File Ownership (`mods/enderio/...`) | Vertical Scope, Tests, `@budget` & E2E / Snapshot Gate |
 |---|---|---|

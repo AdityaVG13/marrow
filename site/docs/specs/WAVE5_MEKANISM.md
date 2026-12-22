@@ -337,7 +337,7 @@ Per `AGENTS.md` (*Blood-First & Single CLI*) and `BLK-006`, asset ingestion live
 
 ## 5. Parallel Swarm Builder Plan (7 Autonomous Vertical Tracks, Disjoint Files)
 
-**Pre-Flight Seed (Orchestrator Gate Before Fan-Out):** Confirm Wave 5 host primitive `BLK-004` (`RegisterBlock`, `BlockPlaced`, `BlockInteract`, `ChunkUnload`, instanced mesh submit) is landed in `packages/sdk` + `host`, then commit the frozen 70-line seed (`mods/mekanism/{package.blood, marrow.blood, ids.blood}`) so all 7 builders run concurrently with **zero shared file edits** and isolated `--db C:\Users\Lukem\AppData\Local\Temp\opencode\db-mek-b<N>`:
+**Pre-Flight Seed (Orchestrator Gate Before Fan-Out):** Confirm Wave 5 host primitive `BLK-004` (`RegisterBlock`, `BlockPlaced`, `BlockInteract`, `ChunkUnload`, instanced mesh submit) is landed in `packages/sdk` + `host`, then commit the frozen 70-line seed (`mods/mekanism/{package.blood, marrow.blood, ids.blood}`) so all 7 builders run concurrently with **zero shared file edits** and isolated `--db %TEMP%\opencode\db-mek-b<N>`:
 
 | Builder | Subsystem Scope (End-to-End Vertical Ownership) | Exclusive File Ownership (Zero Overlap) | Required `@budget`, `SimHost` Property Tests, E2E & Keyframe Deliverable |
 |---|---|---|---|

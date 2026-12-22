@@ -181,7 +181,7 @@ pub fn emit_f7_spawn_overlay(
 
 ## 3. Parallel Builder Tracks & Acceptance Criteria
 
-All three builder tracks compile concurrently using private `--db` directories (`C:\Users\Lukem\AppData\Local\Temp\opencode\db-jei-7a`, `-7b`, `-7c`) and touch strictly disjoint source files prior to final `mods/jei/lib.blood` wiring.
+All three builder tracks compile concurrently using private `--db` directories (`%TEMP%\opencode\db-jei-7a`, `-7b`, `-7c`) and touch strictly disjoint source files prior to final `mods/jei/lib.blood` wiring.
 
 ### Track 7A: Shared Query Upgrade, Variant Folding & Recipe-Chain Solver Bridge (`P0` + `P1` Data)
 - **Owned files:** `packages/game/storage/query.blood`, `packages/game/craft/autocraft.blood`, `mods/jei/catalog.blood`, `mods/jei/bookmarks.blood`.

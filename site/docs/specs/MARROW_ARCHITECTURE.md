@@ -21,7 +21,7 @@ Every Blood file in this repository MUST compile cleanly without edits on both t
 
 - **Windows (`x86_64`):** `.toolchain\blood-win\bin\blood.exe` (`blood 0.0.12`, store vintage `#6d46aeab`). Set `BLOOD_STD_STORE=<repo>\.toolchain\blood-win\share\blood\std-store`. Auto-discovers VS2022 `clang 19.1.5` (no `VsDevShell` needed).
 - **macOS (`arm64`):** `/Users/hona/repos/blood-shaders/.toolchain/blood/blood` (`blood 0.0.13`, store vintage `#6d46aeab`).
-- **Concurrent builder database isolation (MANDATORY):** Always pass a private `--db` per builder task (`blood --db C:\Users\Lukem\AppData\Local\Temp\opencode\db-<pkg> test` on Windows; `/tmp/opencode-db-<pkg>` on POSIX). Never share `--db` across concurrent processes or checkout roots.
+- **Concurrent builder database isolation (MANDATORY):** Always pass a private `--db` per builder task (`blood --db %TEMP%\opencode\db-<pkg> test` on Windows; `/tmp/opencode-db-<pkg>` on POSIX). Never share `--db` across concurrent processes or checkout roots.
 - **Zero symlinks/junctions:** Never create symlinks or directory junctions inside the workspace; `blood` rejects symlinked workspace members.
 
 | Forbidden (fails on `0.0.12`, `0.0.13`, or runtime) | Mandatory Portable Idiom |
