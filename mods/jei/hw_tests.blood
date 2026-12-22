@@ -56,15 +56,29 @@ priv fn jhw_t_tree_label(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, 
 
 priv fn jhw_t_tree_ids_unique_non_empty(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> bool {
     std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
-        let seen: Map<str, bool> = Map.new<str, bool>()
+        let seen_tree: Map<str, bool> = Map.new<str, bool>()
+        let seen_non_slot: Map<str, bool> = Map.new<str, bool>()
         let i: u64 = 0u64
         while i < s.tree.len() {
             let nid: str = s.tree[i].id
-            if nid.len() == 0u64 || seen.get_view(nid).is_some() {
+            if nid.len() == 0u64 || seen_tree.get_view(nid).is_some() {
                 return false
             }
-            seen.insert(nid.clone(), true)
+            seen_tree.insert(nid.clone(), true)
+            if s.tree[i].role != marrow.UiRole.Slot {
+                seen_non_slot.insert(nid.clone(), true)
+            }
             i += 1u64
+        }
+        let seen_items: Map<str, bool> = Map.new<str, bool>()
+        let j: u64 = 0u64
+        while j < s.item_draws.len() {
+            let iid: str = s.item_draws[j].id
+            if iid.len() == 0u64 || seen_items.get_view(iid).is_some() || seen_non_slot.get_view(iid).is_some() {
+                return false
+            }
+            seen_items.insert(iid.clone(), true)
+            j += 1u64
         }
         true
     })
@@ -202,6 +216,7 @@ test "jei_hw_hud_screen_gate_and_gui_sdk_interactions" {
         assert jhw_t_tree_has(sim, "jei.recipe.close")
         assert jhw_t_tree_has(sim, "jei.recipe.title")
         assert jhw_t_tree_has(sim, "jei.recipe.page")
+        assert jhw_t_tree_ids_unique_non_empty(sim)
         marrow.sim_click(sim, "jei.recipe.close")
         jhw_t_clear_frame(sim)
         on_hud_2d()
@@ -373,6 +388,175 @@ test "jei_hw_net_c2s_executes_transfer_v2_and_cheat_policy" {
             .Some(r) => r.status == .Ok && r.craft_count == 1u32 && r.missing_mask == 0u64
             .None => false
         }
+
+        on_shutdown()
+    }
+}
+
+priv fn jhw_t_frame_draw_count(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> u64 {
+    std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 {
+        s.tree.len() + s.surfaces.len() + s.nine_slice_draws.len() + s.sprite_draws.len() + s.exclusions.len() + s.item_draws.len()
+    })
+}
+
+priv fn jhw_t_near_f32(a: f32, b: f32) -> bool {
+    let d: f32 = a - b
+    d >= -0.05f32 && d <= 0.05f32
+}
+
+priv fn jhw_t_clear_beams(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.beam_draws.clear()
+    })
+}
+
+test "jei_hw_live_gui_screen_gate_and_camera_pose" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = jhw_t_make_sim()
+    defer marrow.sim_close(move sim)
+
+    provide { marrow.SimHostV2(sim) } {
+        reset_jei_live_state()
+        on_init()
+
+        // Default: both `Core.gui_screen_open()` and `snap.screen_open` are false -> hidden.
+        marrow.sim_set_gui_screen(sim, false, 0u32)
+        jhw_t_clear_frame(sim)
+        on_hud_2d()
+        assert jhw_t_frame_draw_count(sim) == 0u64
+
+        // `sim_set_gui_screen(true, 1)` shows JEI overlay with `snap.screen_open == false`.
+        marrow.sim_set_gui_screen(sim, true, 1u32)
+        jhw_t_clear_frame(sim)
+        on_hud_2d()
+        assert jhw_t_tree_has(sim, "jei.overlay")
+        assert jhw_t_tree_has(sim, "jei.overlay.slot.0")
+        assert jhw_t_tree_ids_unique_non_empty(sim)
+
+        // Open `RecipesGui` via slot click while host screen is open; `on_client_tick` also
+        // sees `Core.gui_screen_open() == true` so pressing `A` bookmarks hovered item.
+        let k_bone: u64 = vanilla_item_key("bone_meal")
+        let s_hov: JeiLiveSnapshot = jei_load_live_snapshot()
+        s_hov.screen_open = false
+        s_hov.hovered_key = k_bone
+        assert jei_save_live_snapshot(s_hov)
+        marrow.sim_set_key(sim, marrow.KEY_A, true)
+        on_client_tick()
+        marrow.sim_set_key(sim, marrow.KEY_A, false)
+        on_client_tick()
+        assert jei_hot_box_snapshot().bookmark_count >= 1u32
+
+        marrow.sim_click(sim, "jei.overlay.slot.0")
+        jhw_t_clear_frame(sim)
+        on_hud_2d()
+        assert jhk_inspect_hw_counts().modal_open
+
+        // Closing the host screen keeps an open `RecipesGui` visible with zero empty IDs.
+        marrow.sim_set_gui_screen(sim, false, 0u32)
+        jhw_t_clear_frame(sim)
+        on_hud_2d()
+        assert jhw_t_tree_has(sim, "jei.recipe.close")
+        assert jhw_t_tree_ids_unique_non_empty(sim)
+
+        // Once `RecipesGui` is closed, `sim_set_gui_screen(false, 0)` hides JEI cleanly.
+        marrow.sim_click(sim, "jei.recipe.close")
+        jhw_t_clear_frame(sim)
+        on_hud_2d()
+        assert !jhk_inspect_hw_counts().modal_open
+        jhw_t_clear_frame(sim)
+        on_hud_2d()
+        assert jhw_t_frame_draw_count(sim) == 0u64
+
+        // Toggle F7 spawn light and F9 chunk borders on without staging `JEI_SAVE_KEY_CAMERA`.
+        marrow.sim_set_key(sim, marrow.KEY_F7, true)
+        marrow.sim_set_key(sim, marrow.KEY_F9, true)
+        on_client_tick()
+        marrow.sim_set_key(sim, marrow.KEY_F7, false)
+        marrow.sim_set_key(sim, marrow.KEY_F9, false)
+        on_client_tick()
+        let ov_snap: JeiLiveSnapshot = jei_load_live_snapshot()
+        assert ov_snap.spawn_overlay && ov_snap.chunk_overlay != ChunkOverlayMode.Off
+
+        // Place a single spawnable solid block at (100, 63, -50) in dim 0 (air at y=64).
+        marrow.WorldWrite.set_block(0i32, 100i32, 63i32, -50i32, 1u32)
+        marrow.sim_set_camera_pose(sim, marrow.CameraPose {
+            x: 100.5f64
+            y: 65.0f64
+            z: -49.5f64
+            yaw: 0.0f32
+            pitch: 0.0f32
+            partial_tick: 0.0f32
+            dim: 0i32
+            pad: 0u64
+        })
+        jhw_t_clear_beams(sim)
+        on_world_render_instanced()
+        let at_block_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+            if s.beam_draws.len() != 2u64 {
+                return false
+            }
+            let f7_segs: [marrow.BeamSegment] = s.beam_draws[0u64].segments.view_of()
+            let f9_segs: [marrow.BeamSegment] = s.beam_draws[1u64].segments.view_of()
+            if f7_segs.len() == 0u64 || f9_segs.len() == 0u64 {
+                return false
+            }
+            // F7 marker at (100..101, 64.02, -50..-49) minus cam (100.5, 65.0, -49.5).
+            let f7_ok: bool = jhw_t_near_f32(f7_segs[0u64].rel_start[1u64], -0.98f32)
+                && f7_segs[0u64].rel_start[0u64] >= -0.6f32
+                && f7_segs[0u64].rel_start[0u64] <= 0.6f32
+            // F9 chunk for bx0=100 is cx=6 (x in [96, 112]); rel_x hits -4.5 or 11.5.
+            let found_cx6: bool = false
+            let i: u64 = 0u64
+            while i < f9_segs.len() {
+                let rx: f32 = f9_segs[i].rel_start[0u64]
+                if jhw_t_near_f32(rx, -4.5f32) || jhw_t_near_f32(rx, 11.5f32) {
+                    found_cx6 = true
+                }
+                i += 1u64
+            }
+            f7_ok && found_cx6
+        })
+        assert at_block_ok
+
+        // Move live camera far away to (200.5, 80.0, 4.5): F7 emits 0 lines, F9 shifts to cx=12 (x in [192, 208]).
+        marrow.sim_set_camera_pose(sim, marrow.CameraPose {
+            x: 200.5f64
+            y: 80.0f64
+            z: 4.5f64
+            yaw: 0.0f32
+            pitch: 0.0f32
+            partial_tick: 0.0f32
+            dim: 0i32
+            pad: 0u64
+        })
+        jhw_t_clear_beams(sim)
+        on_world_render_instanced()
+        let moved_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+            if s.beam_draws.len() != 1u64 {
+                return false
+            }
+            let f9_segs: [marrow.BeamSegment] = s.beam_draws[0u64].segments.view_of()
+            let found_cx12: bool = false
+            let i: u64 = 0u64
+            while i < f9_segs.len() {
+                let rx: f32 = f9_segs[i].rel_start[0u64]
+                if jhw_t_near_f32(rx, -8.5f32) || jhw_t_near_f32(rx, 7.5f32) {
+                    found_cx12 = true
+                }
+                i += 1u64
+            }
+            found_cx12
+        })
+        assert moved_ok
+
+        // Staging `JEI_SAVE_KEY_CAMERA` still overrides live `Core.camera_pose()` when present.
+        let staged_cam: [u8; 28] = jei_encode_camera_pose(0i32, 100.5f64, 65.0f64, -49.5f64)
+        assert marrow.Save.save_blob(JEI_SAVE_KEY_CAMERA, staged_cam)
+        jhw_t_clear_beams(sim)
+        on_world_render_instanced()
+        let override_batches: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 {
+            s.beam_draws.len()
+        })
+        assert override_batches == 2u64
 
         on_shutdown()
     }

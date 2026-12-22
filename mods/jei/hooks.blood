@@ -411,7 +411,7 @@ pub fn jei_decode_live_snapshot(raw: [u8]) -> Option<JeiLiveSnapshot> {
 }
 
 /// Encodes a staged camera pose `(dim, x, y, z)` into `JEI_CAMERA_BLOB_BYTES` (`28`) bytes
-/// for `on_world_render_instanced` (since `marrow.Core` v2 does not expose pose yet).
+/// for `on_world_render_instanced`, overriding live `marrow.Core.camera_pose()` when present.
 pub fn jei_encode_camera_pose(dim: i32, x: f64, y: f64, z: f64) -> [u8; 28] {
     let out: [u8; 28] = [0u8; 28]
     std.bytes.store_u32_le_slice(mut out, 0u64, dim.to_u32())
@@ -1479,11 +1479,15 @@ priv fn jhk_read_auth() -> JeiNetAuth needs { marrow.Save } {
     }
 }
 
-priv fn jhk_read_camera() -> (i32, marrow.Vec3d) needs { marrow.Save } {
+priv fn jhk_read_camera() -> (i32, marrow.Vec3d) needs { marrow.Core, marrow.Save } {
     let buf: [u8; 28] = [0u8; 28]
     let got: i64 = marrow.Save.load_blob(JEI_SAVE_KEY_CAMERA, mut buf)
     if got < JEI_CAMERA_BLOB_BYTES.to_i64() {
-        return (0i32, marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 })
+        let cam: marrow.CameraPose = marrow.Core.camera_pose()
+        let cx: f64 = if std.f64.is_finite(cam.x) { cam.x } else { 0.0f64 }
+        let cy: f64 = if std.f64.is_finite(cam.y) { cam.y } else { 0.0f64 }
+        let cz: f64 = if std.f64.is_finite(cam.z) { cam.z } else { 0.0f64 }
+        return (cam.dim, marrow.Vec3d { x: cx, y: cy, z: cz })
     }
     let dim: i32 = std.bytes.load_u32_le(buf, 0u64).to_i32()
     let x: f64 = std.f64.from_bits(std.bytes.load_u64_le(buf, 4u64))
@@ -1804,6 +1808,7 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Input, marrow.Assets, marrow
             defer jhk_release_live_box(handle, persisted, move box_val)
             jhk_ensure_hydrated(mut box_val)
             box_val.client_ticks += 1u64
+            let host_screen_open: bool = marrow.Core.gui_screen_open() || box_val.snap.screen_open
 
             let cur_mask: u16 = jhk_read_keys_mask()
             let rising: u16 = cur_mask & (box_val.prev_keys_mask ^ 0xFFFFu16)
@@ -1818,7 +1823,7 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Input, marrow.Assets, marrow
             if rising == 0u16 && cn == 0u32 {
                 if cur_mask != box_val.prev_keys_mask {
                     box_val.state.last_now_ms = now_ms
-                    jhk_release_falling_keys(mut box_val.state, falling, mods, box_val.snap.screen_open)
+                    jhk_release_falling_keys(mut box_val.state, falling, mods, host_screen_open)
                     box_val.prev_keys_mask = cur_mask
                     box_val.snap.prev_keys_mask = cur_mask
                     box_val.snap.last_now_ms = now_ms
@@ -1835,7 +1840,7 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Input, marrow.Assets, marrow
             }
             box_val.state.last_now_ms = now_ms
             if falling != 0u16 {
-                jhk_release_falling_keys(mut box_val.state, falling, mods, box_val.snap.screen_open)
+                jhk_release_falling_keys(mut box_val.state, falling, mods, host_screen_open)
             }
 
             let ci: u64 = 0u64
@@ -1850,7 +1855,7 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Input, marrow.Assets, marrow
             let prev_bmk_vis: bool = box_val.state.bookmarks_visible
             let prev_focus: KeyFocus = box_val.state.key_focus
             let hovered: u64 = box_val.state.state.hovered_key
-            let scr_open: bool = box_val.snap.screen_open
+            let scr_open: bool = host_screen_open
 
             if (rising & JEI_KEY_BIT_O) != 0u16 {
                 let _: bool = jei_handle_key(mut box_val.state, marrow.KEY_O, mods, true, scr_open, hovered)
@@ -2787,7 +2792,13 @@ priv fn jhk_apply_sdk_action(
             }
         }
         .SelectCategory => {
-            if jei_select_category_tab(mut box_val.state, act.category_hash) {
+            let switched: bool = if act.recipe_id != 0u32 {
+                jei_open_category(mut box_val.state, act.category_hash)
+                    || jei_select_category_tab(mut box_val.state, act.category_hash)
+            } else {
+                jei_select_category_tab(mut box_val.state, act.category_hash)
+            }
+            if switched {
                 box_val.recipe_modal_page = 0u32
                 changed = true
             }
@@ -3125,8 +3136,9 @@ priv fn jhk_render_hud_frame(
 /// Renders JEI's full SDK v2 HUD (`render_jei_hud_sdk`: ingredient overlay, bookmark rail,
 /// stacked `RecipesGui` modal, inventory highlights), `LookupHistoryOverlay`, edit-mode
 /// banner, and in-game `render_config_screen_sdk` against the resident `std.hot` box.
-/// Gated on `snap.screen_open` (or `jei.always_show = "1"`) so it never covers the bare
-/// 3D world HUD while walking around.
+/// Gated on `marrow.Core.gui_screen_open()` or `snap.screen_open` (unless
+/// `jei.always_show = "1"`, `config_screen.open`, or `recipe_modal.visible`) so it never
+/// covers the bare 3D world HUD while walking around.
 pub fn on_hud_2d() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.Assets, marrow.DataV2, marrow.Net, marrow.Save } {
     let cur_tick: u64 = marrow.Core.tick()
     let mods: u8 = marrow.Input.mods_mask()
@@ -3146,10 +3158,10 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.Assets
                 return
             }
             jhk_ensure_assets_loaded(mut box_val)
-            // TODO(W6-SDK-LIVE-EVENTS): replace `box_val.snap.screen_open` with `marrow.Core.gui_screen_open()`.
+            let host_screen_open: bool = marrow.Core.gui_screen_open() || box_val.snap.screen_open
             let always_show: bool = jhk_read_always_show(box_val.always_show)
             box_val.always_show = always_show
-            if !box_val.snap.screen_open && !always_show && !box_val.config_screen.open {
+            if !host_screen_open && !always_show && !box_val.config_screen.open && !box_val.state.recipe_modal.visible {
                 return
             }
             box_val.state.last_now_ms = marrow.Core.wall_time_ns() / 1_000_000u64
@@ -3647,7 +3659,7 @@ pub fn on_world_save() needs { marrow.Core, marrow.Save } {
 /// Canonical 0-argument hook entrypoint for `HOOK_WORLD_RENDER_INSTANCED`.
 /// Emits `F7` mob-spawn light-level `X` markers and `F9` chunk-boundary grid lines via
 /// `jei_hooks_world_render_instanced` reading overlay flags directly from the resident
-/// `std.hot` box and the optional 28-byte staged camera pose in `JEI_SAVE_KEY_CAMERA`.
+/// `std.hot` box and live `marrow.Core.camera_pose()` (overridden by `JEI_SAVE_KEY_CAMERA` when staged).
 /// Performs zero `WorldRead` or `GpuV2` calls when both overlays are off.
 pub fn on_world_render_instanced() needs { marrow.Core, marrow.WorldRead, marrow.GpuV2, marrow.Save } {
     match jhk_acquire_live_box() {
