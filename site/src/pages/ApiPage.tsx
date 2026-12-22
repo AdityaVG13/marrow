@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { IconChevron, IconMenu, IconSearch } from "../components/Icons";
 import { CopyButton, Keycap, StatusTag } from "../components/Primitives";
 import {
@@ -25,6 +25,7 @@ import "../styles/api-v2.css";
 const DEFAULT_VISIBLE = 120;
 const INITIAL_USED_BY_LIMIT = 10;
 const TIER_FOLD_STORAGE_KEY = "marrow:api-tiers";
+const useIsomorphicLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
 const FALLBACK_TIER_META: readonly TierMeta[] = [
   { tier: 0, short: "Bedrock", label: "Universal Bedrock", desc: "Zero-dependency primitives and zero-allocation helpers (caps: [], deps: [])." },
@@ -92,6 +93,65 @@ function parseQueryParams(routePath: string): URLSearchParams {
   if (qIdx >= 0) return new URLSearchParams(routePath.slice(qIdx + 1));
   if (typeof window !== "undefined") return new URLSearchParams(window.location.search);
   return new URLSearchParams();
+}
+
+interface InitialApiSelection {
+  pkg: string;
+  selectedTier: number | null;
+  expandedTiers: Record<number, boolean>;
+  pendingTargetId: string | null;
+  activeTier: number | null;
+}
+
+function resolveInitialApiSelection(routePath: string, routeHash: string): InitialApiSelection {
+  const expandedTiers: Record<number, boolean> = { 3: true };
+  const effectiveHash = routeHash || (typeof window !== "undefined" ? window.location.hash : "");
+  const targetId = decodeHashId(effectiveHash);
+  if (targetId && targetId.includes(":")) {
+    const colonIdx = targetId.indexOf(":");
+    const targetPkg = targetId.slice(0, colonIdx);
+    const meta = PKG_BY_NAME.get(targetPkg);
+    if (meta) {
+      expandedTiers[meta.tier] = true;
+      return {
+        pkg: meta.pkg,
+        selectedTier: null,
+        expandedTiers,
+        pendingTargetId: targetId,
+        activeTier: meta.tier,
+      };
+    }
+  }
+
+  const params = parseQueryParams(routePath);
+  const qPkg = params.get("pkg");
+  const qTier = params.get("tier");
+  let pkg = "marrow";
+  let selectedTier: number | null = null;
+  let activeTier: number | null = null;
+
+  if (qPkg === "all") {
+    pkg = "all";
+  } else if (qPkg && PKG_BY_NAME.has(qPkg)) {
+    const meta = PKG_BY_NAME.get(qPkg)!;
+    pkg = meta.pkg;
+    expandedTiers[meta.tier] = true;
+    activeTier = meta.tier;
+  }
+
+  if (qTier !== null && qTier.trim() !== "") {
+    const parsedTier = Number(qTier);
+    if (Number.isInteger(parsedTier) && parsedTier >= 0 && parsedTier <= 7) {
+      selectedTier = parsedTier;
+      expandedTiers[parsedTier] = true;
+      activeTier = parsedTier;
+      if (!qPkg) {
+        pkg = "all";
+      }
+    }
+  }
+
+  return { pkg, selectedTier, expandedTiers, pendingTargetId: null, activeTier };
 }
 
 function normalizeApiTarget(url: string): string {
@@ -334,13 +394,19 @@ export function ApiPage() {
     [navigate]
   );
 
-  // Deterministic SSR initial state: default package "marrow" is synchronously seeded.
-  const [pkg, setPkg] = useState<string>("marrow");
-  const [selectedTier, setSelectedTier] = useState<number | null>(null);
+  // Deterministic SSR initial state ("marrow" on /api); deep links (?pkg=, ?tier=, #pkg:...)
+  // initialize directly on fresh client mount (main.tsx uses createRoot for non-default API URLs).
+  const [initialSelection] = useState<InitialApiSelection>(() =>
+    resolveInitialApiSelection(routePath, routeHash)
+  );
+  const [pkg, setPkg] = useState<string>(initialSelection.pkg);
+  const [selectedTier, setSelectedTier] = useState<number | null>(initialSelection.selectedTier);
   const [kind, setKind] = useState<ApiKind | "all">("all");
   const [query, setQuery] = useState("");
   const [pkgFilter, setPkgFilter] = useState("");
-  const [expandedTiers, setExpandedTiers] = useState<Record<number, boolean>>({ 3: true });
+  const [expandedTiers, setExpandedTiers] = useState<Record<number, boolean>>(() => ({
+    ...initialSelection.expandedTiers,
+  }));
   const [visibleLimit, setVisibleLimit] = useState(DEFAULT_VISIBLE);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [showAllUsedBy, setShowAllUsedBy] = useState(false);
@@ -355,7 +421,7 @@ export function ApiPage() {
   const [searchError, setSearchError] = useState<string | null>(null);
 
   // Hash deep-link target state.
-  const [pendingTargetId, setPendingTargetId] = useState<string | null>(null);
+  const [pendingTargetId, setPendingTargetId] = useState<string | null>(initialSelection.pendingTargetId);
   const [highlightedId, setHighlightedId] = useState<string | null>(null);
   const [missingAnchorId, setMissingAnchorId] = useState<string | null>(null);
 
@@ -382,23 +448,32 @@ export function ApiPage() {
     tierRef.current = selectedTier;
   }, [selectedTier]);
 
-  // Restore saved collapsed/expanded tier groups on client only (avoids SSR mismatch).
-  useEffect(() => {
+  // Restore saved collapsed/expanded tier groups before paint and reveal non-default API deep links.
+  useIsomorphicLayoutEffect(() => {
     try {
       const raw = window.sessionStorage.getItem(TIER_FOLD_STORAGE_KEY);
-      if (!raw) return;
-      const parsed = JSON.parse(raw) as Record<string, boolean>;
-      if (parsed && typeof parsed === "object") {
-        const next: Record<number, boolean> = {};
-        for (let t = 0; t <= 7; t++) {
-          if (typeof parsed[String(t)] === "boolean") next[t] = parsed[String(t)];
+      if (raw) {
+        const parsed = JSON.parse(raw) as Record<string, boolean>;
+        if (parsed && typeof parsed === "object") {
+          const next: Record<number, boolean> = {};
+          for (let t = 0; t <= 7; t++) {
+            if (typeof parsed[String(t)] === "boolean") next[t] = parsed[String(t)];
+          }
+          if (Object.keys(next).length > 0) {
+            if (initialSelection.activeTier !== null) {
+              next[initialSelection.activeTier] = true;
+            }
+            setExpandedTiers(next);
+          }
         }
-        if (Object.keys(next).length > 0) setExpandedTiers(next);
       }
     } catch {
       // Ignore storage errors.
     }
-  }, []);
+    if (document.documentElement.getAttribute("data-api-pending") === "1") {
+      document.documentElement.removeAttribute("data-api-pending");
+    }
+  }, [initialSelection.activeTier]);
 
   const persistTiers = useCallback((next: Record<number, boolean>) => {
     try {
@@ -485,7 +560,7 @@ export function ApiPage() {
         }
       }
 
-      if (qTier !== null) {
+      if (qTier !== null && qTier.trim() !== "") {
         const parsedTier = Number(qTier);
         if (Number.isInteger(parsedTier) && parsedTier >= 0 && parsedTier <= 7) {
           setSelectedTier(parsedTier);
@@ -901,6 +976,13 @@ export function ApiPage() {
   );
 
   const isPackageLoading = !hasQuery && pkg !== "all" && activePkgItems === undefined && !pkgError && (pkgLoading === pkg || PKG_BY_NAME.has(pkg));
+  const expectedPkgCount = activePkgMeta
+    ? kind === "all"
+      ? activePkgMeta.itemCount
+      : (activePkgMeta.kinds[kind] ?? 0)
+    : 0;
+  const pkgCountTotal = isPackageLoading ? expectedPkgCount : filteredPkgItems.length;
+  const pkgCountShown = isPackageLoading ? Math.min(visibleLimit, expectedPkgCount) : visiblePkgItems.length;
 
   return (
     <div className="wrap">
@@ -1219,13 +1301,11 @@ export function ApiPage() {
                     </div>
                   </div>
                   <span className="mono tnum api-pkg-count">
-                    {isPackageLoading
-                      ? "Loading..."
-                      : pkgError && !activePkgItems
-                        ? "Load failed"
-                        : visiblePkgItems.length < filteredPkgItems.length
-                          ? `${visiblePkgItems.length} of ${filteredPkgItems.length} shown`
-                          : `${filteredPkgItems.length} shown`}
+                    {pkgError && !activePkgItems
+                      ? "Load failed"
+                      : pkgCountShown < pkgCountTotal
+                        ? `${pkgCountShown} of ${pkgCountTotal} shown`
+                        : `${pkgCountTotal} shown`}
                   </span>
                 </div>
 

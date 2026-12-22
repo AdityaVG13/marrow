@@ -22,6 +22,23 @@ const DEFAULT_OG_IMAGE = "/media/standalone-sunset-comp.webp";
 const LCP_HERO_IMAGE = HERO_SLIDES[0]?.src ?? DEFAULT_OG_IMAGE;
 // React 19 renderToString hoists <link rel="preload" as="image"> for every eager <img>.
 const IMAGE_PRELOAD_LINK_RE = /<link\b(?=[^>]*\brel=["']preload["'])(?=[^>]*\bas=["']image["'])[^>]*\/?>/gi;
+const ROOT_PLACEHOLDER = '<div id="root"><!--app-html--></div>';
+// Runs before <body> parses on /api/index.html so non-default deep links (?pkg=..., ?tier=...,
+// or #otherPkg:...) keep <main> and <footer> hidden until ApiPage mounts with that selection.
+const API_PENDING_BOOT_SCRIPT = [
+  "(function(){try{",
+  'var p=new URLSearchParams(window.location.search);',
+  'var k=p.get("pkg");',
+  'var t=p.get("tier");',
+  'var h=window.location.hash?window.location.hash.slice(1):"";',
+  "if(h){try{h=decodeURIComponent(h);}catch(_e){}}",
+  'var c=h.indexOf(":");',
+  'var hp=c>0?h.slice(0,c):"";',
+  'if((k!==null&&k!==""&&k!=="marrow")||(t!==null&&t.trim()!=="")||(hp!==""&&hp!=="marrow")){',
+  'document.documentElement.setAttribute("data-api-pending","1");',
+  "}",
+  "}catch(_e){}})();",
+].join("");
 const MAX_CF_ASSET_BYTES = 25 * 1024 * 1024;
 const MIN_API_PACKAGE_CHUNKS = 80;
 // Matches cli/main.blood print_usage() order and registered_cli_subcommands().
@@ -438,6 +455,9 @@ async function findApiRouteHeadTags(template: string): Promise<string> {
 
 async function main() {
   const template = await Bun.file(join(DIST_DIR, "index.html")).text();
+  if (!template.includes(ROOT_PLACEHOLDER)) {
+    throw new Error(`Prerender template is missing ${ROOT_PLACEHOLDER}.`);
+  }
   const ssrEntry = await import(join(SSR_DIR, "entry-server.js"));
   const render: (url: string) => string = ssrEntry.render;
   const apiHeadTags = await findApiRouteHeadTags(template);
@@ -483,18 +503,24 @@ async function main() {
         `<meta name="twitter:image" content="${escapeAttr(ogImg)}" />`,
       ].join("\n    ");
 
+      const ssrPath = withTrailingSlash(route.url);
       let html = template
-        .replace(/<!--title-->[\s\S]*?<!--\/title-->/, escapeAttr(route.title))
-        .replace(/<meta name="description" content="[^"]*"\s*\/>/, `<meta name="description" content="${escapeAttr(route.description)}" />`)
-        .replace("<!--meta-->", metaTags)
-        .replace("<!--app-html-->", appHtml);
+        .replace(/<!--title-->[\s\S]*?<!--\/title-->/, () => escapeAttr(route.title))
+        .replace(
+          /<meta name="description" content="[^"]*"\s*\/>/,
+          () => `<meta name="description" content="${escapeAttr(route.description)}" />`
+        )
+        .replace("<!--meta-->", () => metaTags)
+        .replace(ROOT_PLACEHOLDER, () => `<div id="root" data-ssr-path="${escapeAttr(ssrPath)}">${appHtml}</div>`);
 
       if (route.url === "/" && !hasImagePreload(template, LCP_HERO_IMAGE)) {
         const lcpTag = `<link rel="preload" as="image" href="${escapeAttr(LCP_HERO_IMAGE)}" fetchpriority="high" />`;
-        html = html.replace("</head>", `    ${lcpTag}\n  </head>`);
+        html = html.replace("</head>", () => `    ${lcpTag}\n  </head>`);
       }
-      if (route.url === "/api" && apiHeadTags) {
-        html = html.replace("</head>", `    ${apiHeadTags}\n  </head>`);
+      if (route.url === "/api") {
+        const apiScriptTag = `<script>${API_PENDING_BOOT_SCRIPT}</script>`;
+        const extraHead = apiHeadTags ? `    ${apiHeadTags}\n    ${apiScriptTag}` : `    ${apiScriptTag}`;
+        html = html.replace("</head>", () => `${extraHead}\n  </head>`);
       }
 
       await Bun.write(join(DIST_DIR, route.outFile), html);
