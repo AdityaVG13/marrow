@@ -1215,12 +1215,15 @@ test "optional smoke test compiles local PrismLauncher shaderpacks when present"
                 assert rt.ready && rt.passes.len() == c410.passes.len()
                 assert rt.truncated_mrt_passes == 0u32
                 assert rt.shadow_sampler_pcf != 0u32 && rt.shadow_sampler_raw != 0u32
-                if contains_icase(fp, "bsl") || contains_icase(fp, "complementary") {
+                // Complementary enables 4+ active MRT slots by default (RP_MODE=1, BLOCK_REFLECT_QUALITY=3);
+                // BSL defaults to ADVANCED_MATERIALS disabled, so its active maximum is 3 (deferred1: 045).
+                if contains_icase(fp, "complementary") || contains_icase(fp, "bsl") {
+                    let min_cols: u32 = if contains_icase(fp, "complementary") { 4u32 } else { 3u32 }
                     let wide_mrt: u32 = std.sync.Shared.with_mutex<gl_api.MockGlState, u32>(s, |mut st: gl_api.MockGlState| -> u32 {
                         let cnt: u32 = 0u32
                         let mi: u64 = 0u64
                         while mi < st.mrt_fbos.len() {
-                            if st.mrt_fbos[mi].color_count > 3u32 {
+                            if st.mrt_fbos[mi].color_count >= min_cols {
                                 cnt += 1u32
                             }
                             mi += 1u64
@@ -1240,7 +1243,20 @@ test "optional smoke test compiles local PrismLauncher shaderpacks when present"
                 let bc0: u64 = pl_count_gl_calls(s, gl_api.GlCallTag.BlitColor)
                 let bd0: u64 = pl_count_gl_calls(s, gl_api.GlCallTag.BlitDepth)
                 assert PassGraphRuntime.execute_with_targets(mut rt, u, 42u32, 100u32, 101u32, false)
-                assert pl_count_gl_calls(s, gl_api.GlCallTag.BlitColor) == bc0 + 1u64
+                // 1 host seed blit plus 1 alt->main sync per persistent (!clear) odd-parity colortex1..15.
+                let expected_sync: u64 = 0u64
+                let sc_i: u64 = 1u64
+                while sc_i < 16u64 {
+                    if !rt.colortex_clear[sc_i].clear
+                        && (rt.last_flip_state & (1u16 << sc_i.to_u16())) != 0u16
+                        && rt.pool.alt_tex[sc_i] != 0u32
+                        && rt.pool.main_tex[sc_i] != 0u32
+                    {
+                        expected_sync += 1u64
+                    }
+                    sc_i += 1u64
+                }
+                assert pl_count_gl_calls(s, gl_api.GlCallTag.BlitColor) == bc0 + 1u64 + expected_sync
                 assert pl_count_gl_calls(s, gl_api.GlCallTag.BlitDepth) >= bd0 + 1u64
                 let q_after: u64 = pl_count_gl_calls(s, gl_api.GlCallTag.QueryUniformLoc)
                     + pl_count_gl_calls(s, gl_api.GlCallTag.QueryUboIndex)
@@ -1625,7 +1641,7 @@ test "multi-pass synthetic shaderpack prepare+composite+composite1+final with cu
 
     // Fullscreen vertex shaders synthesize the oversized triangle via gl_VertexID (no unbound VBO attribute).
     let comp_v: str = cp.passes[1].vertex.source.clone()
-    assert comp_v.contains("marrow_QuadVerts[gl_VertexID]")
+    assert comp_v.contains("#define marrow_QuadPos") && comp_v.contains("gl_VertexID")
     assert !comp_v.contains("in vec2 marrow_QuadPos;")
     assert comp_v.contains("#define texelFetch2D texelFetch")
     assert comp_v.contains("#define MC_HAND_DEPTH 0.125")
@@ -1757,4 +1773,445 @@ test "scan_shaderpacks_dir and compile_folder_pack load zip and unpacked shaderp
         destroy(mut st)
     }
     assert gl_api.mock_gl_is_clean(s)
+}
+test "conditional GLSL directives pick active DRAWBUFFERS, RENDERTARGETS, and shadowMapResolution" {
+    let w: zip.ZipWriter = zip.ZipWriter.new()
+    let vsh: str = "#version 130\nvoid main() { gl_Position = ftransform(); }\n"
+
+    // MakeUp-like nested #if shadowMapResolution (active 840, inactive #else 100) and BLOOM DRAWBUFFERS.
+    let cfg: std.bytes.Bytes = std.bytes.Bytes.new()
+    cfg.push_str("#define SHADOW_CASTING\n")
+    cfg.push_str("#define SHADOW_DISTANCE_SLIDER 1 // [0 1 2]\n")
+    cfg.push_str("#define SHADOW_QTY_SLIDER 2 // [1 2 3]\n")
+    cfg.push_str("#define BLOOM\n")
+    cfg.push_str("#define AA_TYPE 2 // [0 1 2 3]\n")
+    cfg.push_str("#define MOTION_BLUR_EFFECT -1 // [-1 1]\n")
+    cfg.push_str("#define RP_MODE 1\n")
+    cfg.push_str("#define BLOCK_REFLECT_QUALITY 3\n")
+    cfg.push_str("#ifdef SHADOW_CASTING\n")
+    cfg.push_str("  #ifndef NO_SHADOWS\n")
+    cfg.push_str("    #if SHADOW_DISTANCE_SLIDER == 0\n")
+    cfg.push_str("      const int shadowMapResolution = 600;\n")
+    cfg.push_str("    #elif SHADOW_DISTANCE_SLIDER == 1\n")
+    cfg.push_str("      #if SHADOW_QTY_SLIDER == 2\n")
+    cfg.push_str("        const int shadowMapResolution = 840;\n")
+    cfg.push_str("        const float shadowDistance = 105.0;\n")
+    cfg.push_str("      #elif SHADOW_QTY_SLIDER == 3\n")
+    cfg.push_str("        const int shadowMapResolution = 1680;\n")
+    cfg.push_str("      #endif\n")
+    cfg.push_str("    #else\n")
+    cfg.push_str("      const int shadowMapResolution = 4080;\n")
+    cfg.push_str("    #endif\n")
+    cfg.push_str("  #endif\n")
+    cfg.push_str("#else\n")
+    cfg.push_str("  const int shadowMapResolution = 100;\n")
+    cfg.push_str("  const float shadowDistance = 60.0;\n")
+    cfg.push_str("#endif\n")
+    cfg.push_str("#if MC_VERSION >= 11400\n")
+    cfg.push_str("  #define SELECTIVE_TAA_V2\n")
+    cfg.push_str("#endif\n")
+    cfg.push_str("#ifdef DOF\n")
+    cfg.push_str(pl_block_comment("const int colortex1Format = RGBA16F;"))
+    cfg.push_str("\n#else\n")
+    cfg.push_str(pl_block_comment("const int colortex1Format = R11F_G11F_B10F;"))
+    cfg.push_str("\n#endif\n")
+    pl_add_text(mut w, "shaders/lib/config.glsl", std.text.from_utf8_lossy(cfg.view_of()), true)
+
+    pl_add_text(mut w, "shaders/shaders.properties", "profile.NO_SHADOW = !SHADOW_CASTING !BLOOM AA_TYPE=0\nprofile.HIGH = SHADOW_CASTING SHADOW_DISTANCE_SLIDER=1 SHADOW_QTY_SLIDER=3 MOTION_BLUR_EFFECT=1\n#if AA_TYPE > 0\nif.taaEnabled = true\n#else\nif.taaEnabled = false\n#endif\n", true)
+
+    pl_add_text(mut w, "shaders/world0/shadow.vsh", vsh, false)
+    pl_add_text(mut w, "shaders/world0/shadow.fsh", "#version 130\n#include \"/lib/config.glsl\"\nvoid main() {}\n", false)
+
+    // Complementary-like deferred1: active DRAWBUFFERS:054 vs inactive #elif defined VOXY RENDERTARGETS:0,5,19,18.
+    let def1: std.bytes.Bytes = std.bytes.Bytes.new()
+    def1.push_str("#version 130\n#define NO_SHADOWS\n#include \"/lib/config.glsl\"\nvoid main() {\n")
+    def1.push_str(pl_block_comment("DRAWBUFFERS:05"))
+    def1.push_str("\n#if BLOCK_REFLECT_QUALITY >= 2 && RP_MODE >= 1\n")
+    def1.push_str(pl_block_comment("DRAWBUFFERS:054"))
+    def1.push_str("\n#ifdef VOXY\n")
+    def1.push_str(pl_block_comment("RENDERTARGETS: 0,5,4,19,18"))
+    def1.push_str("\n#endif\n#elif defined VOXY\n")
+    def1.push_str(pl_block_comment("RENDERTARGETS: 0,5,19,18"))
+    def1.push_str("\n#endif\n}\n")
+    pl_add_text(mut w, "shaders/world0/deferred1.vsh", vsh, false)
+    pl_add_text(mut w, "shaders/world0/deferred1.fsh", std.text.from_utf8_lossy(def1.view_of()), true)
+
+    // MakeUp-like composite: active BLOOM -> DRAWBUFFERS:016, inactive #else -> DRAWBUFFERS:16.
+    let c0: std.bytes.Bytes = std.bytes.Bytes.new()
+    c0.push_str("#version 130\n#include \"/lib/config.glsl\"\nvoid main() {\n#ifdef BLOOM\n")
+    c0.push_str(pl_block_comment("DRAWBUFFERS:016"))
+    c0.push_str("\n#else\n")
+    c0.push_str(pl_block_comment("DRAWBUFFERS:16"))
+    c0.push_str("\n#endif\n}\n")
+    pl_add_text(mut w, "shaders/world0/composite.vsh", vsh, false)
+    pl_add_text(mut w, "shaders/world0/composite.fsh", std.text.from_utf8_lossy(c0.view_of()), true)
+
+    // MakeUp-like composite2: active AA_TYPE=2 + SELECTIVE_TAA_V2 -> DRAWBUFFERS:135.
+    let c2: std.bytes.Bytes = std.bytes.Bytes.new()
+    c2.push_str("#version 130\n#include \"/lib/config.glsl\"\nvoid main() {\n#if AA_TYPE > 0\n#ifdef SELECTIVE_TAA_V2\n")
+    c2.push_str(pl_block_comment("DRAWBUFFERS:135"))
+    c2.push_str("\n#else\n")
+    c2.push_str(pl_block_comment("DRAWBUFFERS:13"))
+    c2.push_str("\n#endif\n#else\n")
+    c2.push_str(pl_block_comment("DRAWBUFFERS:1"))
+    c2.push_str("\n#endif\n}\n")
+    pl_add_text(mut w, "shaders/world0/composite2.vsh", vsh, false)
+    pl_add_text(mut w, "shaders/world0/composite2.fsh", std.text.from_utf8_lossy(c2.view_of()), true)
+
+    // Complementary-like composite4: active DRAWBUFFERS:3, inactive MOTION_BLUR_EFFECT==1 -> DRAWBUFFERS:30.
+    let c4: std.bytes.Bytes = std.bytes.Bytes.new()
+    c4.push_str("#version 130\n#include \"/lib/config.glsl\"\nuniform sampler2D colortex0;\nvoid main() {\n")
+    c4.push_str(pl_block_comment("DRAWBUFFERS:3"))
+    c4.push_str("\n#if MOTION_BLUR_EFFECT == 1\n")
+    c4.push_str(pl_block_comment("DRAWBUFFERS:30"))
+    c4.push_str("\n#endif\n}\n")
+    pl_add_text(mut w, "shaders/world0/composite4.vsh", vsh, false)
+    pl_add_text(mut w, "shaders/world0/composite4.fsh", std.text.from_utf8_lossy(c4.view_of()), true)
+
+    // Numeric ordering check: composite10 must follow composite4 and composite2.
+    let db_c10: str = pl_block_comment("DRAWBUFFERS:0")
+    let rt_c10: str = pl_block_comment("RENDERTARGETS: 3, 12")
+    pl_add_text(mut w, "shaders/world0/composite10.vsh", vsh, false)
+    pl_add_text(mut w, "shaders/world0/composite10.fsh", "#version 130\n${db_c10}\n${rt_c10}\nvoid main() {}\n", false)
+
+    pl_add_text(mut w, "shaders/world0/final.vsh", vsh, false)
+    pl_add_text(mut w, "shaders/world0/final.fsh", "#version 130\nuniform sampler2D colortex3;\nvoid main() { gl_FragData[0] = vec4(1.0); }\n", false)
+
+    let raw_zip: Vec<u8> = w.finish()
+    let no_ov: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
+    let cp: CompiledZipPack = match compile_zip_pack("CondPack", "shaderpacks/CondPack.zip", raw_zip.view_of(), 0i32, "", no_ov.view_of(), CoreUpgradeConfig.default_330()) {
+        .Ok(c) => move c,
+        .Err(_) => { assert false; return },
+    }
+    assert cp.meta.shadow_map_resolution == 840i32
+    assert cp.meta.shadow_distance > 104.0f32 && cp.meta.shadow_distance < 106.0f32
+    assert cp.graph.colortex_formats[1] == glsl.FMT_R11F_G11F_B10F
+    assert cp.prop_conditions.get_cloned_str("taaEnabled") == .Some(true)
+
+    let i_def1: u64 = pl_find_pass_idx(cp, "deferred1")
+    let i_c0: u64 = pl_find_pass_idx(cp, "composite")
+    let i_c2: u64 = pl_find_pass_idx(cp, "composite2")
+    let i_c4: u64 = pl_find_pass_idx(cp, "composite4")
+    let i_c10: u64 = pl_find_pass_idx(cp, "composite10")
+    assert i_c0 < i_c2 && i_c2 < i_c4 && i_c4 < i_c10
+
+    assert cp.passes[i_def1].draw_buffer_count == 3u8
+    assert cp.passes[i_def1].draw_buffers[0] == 0i8 && cp.passes[i_def1].draw_buffers[1] == 5i8 && cp.passes[i_def1].draw_buffers[2] == 4i8
+
+    assert cp.passes[i_c0].draw_buffer_count == 3u8
+    assert cp.passes[i_c0].draw_buffers[0] == 0i8 && cp.passes[i_c0].draw_buffers[1] == 1i8 && cp.passes[i_c0].draw_buffers[2] == 6i8
+
+    assert cp.passes[i_c2].draw_buffer_count == 3u8
+    assert cp.passes[i_c2].draw_buffers[0] == 1i8 && cp.passes[i_c2].draw_buffers[1] == 3i8 && cp.passes[i_c2].draw_buffers[2] == 5i8
+
+    // composite4 must NOT write or flip colortex0 when MOTION_BLUR_EFFECT == -1.
+    assert cp.passes[i_c4].draw_buffer_count == 1u8
+    assert cp.passes[i_c4].draw_buffers[0] == 3i8
+    assert (cp.passes[i_c4].bindings.flip_mask & 1u16) == 0u16
+    assert (cp.passes[i_c4].bindings.flip_mask & (1u16 << 3u16)) != 0u16
+    assert (cp.passes[i_c4].bindings.flip_state_after & 1u16) == (cp.passes[i_c4].bindings.flip_state_before & 1u16)
+
+    // Active RENDERTARGETS takes precedence over active DRAWBUFFERS.
+    assert cp.passes[i_c10].draw_buffer_count == 2u8
+    assert cp.passes[i_c10].draw_buffers[0] == 3i8 && cp.passes[i_c10].draw_buffers[1] == 12i8
+
+    // Switching profile to NO_SHADOW activates the #else branch (100px, DRAWBUFFERS:16, DRAWBUFFERS:1).
+    let cp_ns: CompiledZipPack = match compile_zip_pack("CondPack", "shaderpacks/CondPack.zip", raw_zip.view_of(), 0i32, "NO_SHADOW", no_ov.view_of(), CoreUpgradeConfig.default_330()) {
+        .Ok(c) => move c,
+        .Err(_) => { assert false; return },
+    }
+    assert cp_ns.meta.shadow_map_resolution == 100i32
+    assert cp_ns.prop_conditions.get_cloned_str("taaEnabled") == .Some(false)
+    let ns_c0: u64 = pl_find_pass_idx(cp_ns, "composite")
+    let ns_c2: u64 = pl_find_pass_idx(cp_ns, "composite2")
+    assert cp_ns.passes[ns_c0].draw_buffer_count == 2u8
+    assert cp_ns.passes[ns_c0].draw_buffers[0] == 1i8 && cp_ns.passes[ns_c0].draw_buffers[1] == 6i8
+    assert cp_ns.passes[ns_c2].draw_buffer_count == 1u8 && cp_ns.passes[ns_c2].draw_buffers[0] == 1i8
+
+    // Switching profile to HIGH activates 1680px and composite4 DRAWBUFFERS:30.
+    let cp_hi: CompiledZipPack = match compile_zip_pack("CondPack", "shaderpacks/CondPack.zip", raw_zip.view_of(), 0i32, "HIGH", no_ov.view_of(), CoreUpgradeConfig.default_330()) {
+        .Ok(c) => move c,
+        .Err(_) => { assert false; return },
+    }
+    assert cp_hi.meta.shadow_map_resolution == 1680i32
+    let hi_c4: u64 = pl_find_pass_idx(cp_hi, "composite4")
+    assert cp_hi.passes[hi_c4].draw_buffer_count == 2u8
+    assert cp_hi.passes[hi_c4].draw_buffers[0] == 3i8 && cp_hi.passes[hi_c4].draw_buffers[1] == 0i8
+    assert (cp_hi.passes[hi_c4].bindings.flip_mask & 1u16) != 0u16
+}
+
+test "PassGraphRuntime evaluates custom uniforms, legacy gaux clear persistence, and colortex override phase scope" {
+    let w: zip.ZipWriter = zip.ZipWriter.new()
+    let props: std.bytes.Bytes = std.bytes.Bytes.new()
+    props.push_str("texture.composite.colortex6 = tex/blue.png\n")
+    props.push_str("flip.world0/composite.gaux1 = false\n")
+    props.push_str("variable.float.texelSizeX = 1.0 / viewWidth\n")
+    props.push_str("variable.float.texelSizeY = 1.0 / viewHeight\n")
+    props.push_str("uniform.vec2.texelSize = vec2(texelSizeX, texelSizeY)\n")
+    props.push_str("uniform.float.pixelSizeX = 1.0 / viewWidth;\n")
+    props.push_str("uniform.int.framemod8 = frameCounter % 8\n")
+    props.push_str("uniform.float.dayMoment = worldTime * 0.001 * 0.04166666666666667\n")
+    props.push_str("uniform.float.dayMixer = clamp(-((dayMoment - 0.25) * (dayMoment - 0.25)) * 20.0 + 1.25, 0.0, 1.0)\n")
+    props.push_str("uniform.float.picked = if(framemod8 == 0, 1.0, framemod8 == 3, 7.5, -2.0)\n")
+    props.push_str("uniform.float.sm = smooth(42, rainStrength, 2.0, 2.0)\n")
+    props.push_str("uniform.float.projY = gbufferProjection.1.1\n")
+    pl_add_text(mut w, "shaders/shaders.properties", std.text.from_utf8_lossy(props.view_of()), true)
+
+    let blue_png: Vec<u8> = image.encode_png_rgba8(1u32, 1u32, [10u8, 20u8, 30u8, 255u8], false)
+    w.add_file("shaders/tex/blue.png", blue_png.view_of(), false)?
+
+    let db4: str = pl_block_comment("DRAWBUFFERS:4")
+    let db46: str = pl_block_comment("DRAWBUFFERS:46")
+    let db0: str = pl_block_comment("DRAWBUFFERS:0")
+    let vsh: str = "#version 330 core\nvoid main() { gl_Position = vec4(0.0); }\n"
+    pl_add_text(mut w, "shaders/world0/deferred.vsh", vsh, false)
+    pl_add_text(mut w, "shaders/world0/deferred.fsh", "#version 330 core\nuniform sampler2D colortex6;\n${db4}\nvoid main() { gl_FragData[0] = texture(colortex6, vec2(0.5)); }\n", false)
+
+    pl_add_text(mut w, "shaders/world0/composite.vsh", vsh, false)
+    pl_add_text(mut w, "shaders/world0/composite.fsh", "#version 330 core\n#define KEEP_MASK\nconst bool gaux3Clear = false;\nconst bool gaux1MipmapEnabled = true;\n#ifdef KEEP_MASK\nconst bool colortex2Clear = true;\n#else\nconst bool colortex2Clear = false;\n#endif\nuniform sampler2D colortex4;\nuniform sampler2D colortex6;\nuniform vec2 texelSize;\nuniform float pixelSizeX;\nuniform int framemod8;\nuniform float picked;\nuniform float dayMixer;\nuniform float sm;\nuniform float projY;\n${db46}\nvoid main() { gl_FragData[0] = texture(colortex4, texelSize); gl_FragData[1] = texture(colortex6, vec2(pixelSizeX)); }\n", false)
+
+    pl_add_text(mut w, "shaders/world0/composite1.vsh", vsh, false)
+    pl_add_text(mut w, "shaders/world0/composite1.fsh", "#version 330 core\nuniform sampler2D colortex6;\n${db0}\nvoid main() { gl_FragData[0] = texture(colortex6, vec2(0.5)); }\n", false)
+
+    pl_add_text(mut w, "shaders/world0/final.vsh", vsh, false)
+    pl_add_text(mut w, "shaders/world0/final.fsh", "#version 330 core\nuniform sampler2D colortex0;\nvoid main() { gl_FragColor = texture(colortex0, vec2(0.5)); }\n", false)
+
+    let raw_zip: Vec<u8> = w.finish()
+    let no_ov: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
+    let cp: CompiledZipPack = match compile_zip_pack("CustomUni", "shaderpacks/CustomUni.zip", raw_zip.view_of(), 0i32, "", no_ov.view_of(), CoreUpgradeConfig.default_330()) {
+        .Ok(c) => move c,
+        .Err(_) => { assert false; return },
+    }
+    // flip.world0/composite.gaux1 = false disables flipping colortex4 and sets feedback avoidance.
+    let ci0: u64 = pl_find_pass_idx(cp, "composite")
+    assert (cp.passes[ci0].bindings.flip_mask & (1u16 << 4u16)) == 0u16
+    assert (cp.passes[ci0].bindings.feedback_avoided_mask & (1u16 << 4u16)) != 0u16
+
+    let s = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move s)
+    let pid: u32 = 1u32
+    while pid <= 16u32 {
+        gl_api.mock_gl_set_uniform_loc(s, pid, "texelSize", 101i32)
+        gl_api.mock_gl_set_uniform_loc(s, pid, "pixelSizeX", 102i32)
+        gl_api.mock_gl_set_uniform_loc(s, pid, "framemod8", 103i32)
+        gl_api.mock_gl_set_uniform_loc(s, pid, "picked", 104i32)
+        gl_api.mock_gl_set_uniform_loc(s, pid, "dayMixer", 105i32)
+        gl_api.mock_gl_set_uniform_loc(s, pid, "sm", 106i32)
+        gl_api.mock_gl_set_uniform_loc(s, pid, "projY", 107i32)
+        pid += 1u32
+    }
+
+    let rt: PassGraphRuntime = PassGraphRuntime.new()
+    provide { gl_api.MockGlDispatch(s) } {
+        assert PassGraphRuntime.init(mut rt, cp, 800u32, 400u32) is .Ok(_)
+        // texture.composite.colortex6 must NOT apply to deferred (wrong phase),
+        // MUST apply to composite (before write), and must NOT apply to composite1 (after composite wrote colortex6).
+        assert rt.passes[0].colortex_custom_overrides[6] == -1i16
+        assert rt.passes[1].colortex_custom_overrides[6] >= 0i16
+        assert rt.passes[2].colortex_custom_overrides[6] == -1i16
+
+        // Legacy gaux3Clear = false sets colortex6 clear = false; active colortex2Clear stays true.
+        assert !rt.colortex_clear[6].clear
+        assert rt.colortex_clear[2].clear
+        assert (rt.mipmaps.colortex_mask & (1u16 << 4u16)) != 0u16
+
+        let q_before: u64 = pl_count_gl_calls(s, gl_api.GlCallTag.QueryUniformLoc)
+        let bc_before: u64 = pl_count_gl_calls(s, gl_api.GlCallTag.BlitColor)
+        let mm_before: u64 = pl_count_gl_calls(s, gl_api.GlCallTag.GenerateMipmap2d)
+        let u: gpu.IrisUniformBlock = gpu.IrisUniformBlock.defaults()
+        u.view_width = 800.0f32
+        u.view_height = 400.0f32
+        u.frame_counter = 11i32
+        u.world_time = 6000i32
+        u.rain_strength = 0.8f32
+        u.gbuffer_projection = math.m4_perspective(1.0f32, 2.0f32, 0.05f32, 256.0f32)
+        assert PassGraphRuntime.execute_with_targets(mut rt, u, 5u32, 10u32, 11u32, false)
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.QueryUniformLoc) == q_before
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.Uniform1i) == 0u64
+        // 1 host seed blit + 1 feedback-avoided copy (colortex4) + 1 persistent odd-parity copy (colortex6).
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.BlitColor) == bc_before + 3u64
+        // Feedback-avoided copy-back also regenerates mipmap on readable side of colortex4.
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.GenerateMipmap2d) >= mm_before + 2u64
+
+        // Verify evaluated custom uniform values.
+        let got_ts: [f32; 4] = [0.0f32; 4]
+        let got_px: f32 = 0.0f32
+        let got_fm: f32 = 0.0f32
+        let got_pk: f32 = 0.0f32
+        let got_dm: f32 = 0.0f32
+        let got_sm: f32 = 0.0f32
+        let got_py: f32 = 0.0f32
+        let ui: u64 = 0u64
+        while ui < rt.custom_uniforms.len() {
+            let nm: str = rt.custom_uniforms[ui].name.clone()
+            let vv: [f32; 4] = rt.custom_uniform_vals[ui]
+            if nm == "texelSize" { got_ts = vv }
+            else if nm == "pixelSizeX" { got_px = vv[0] }
+            else if nm == "framemod8" { got_fm = vv[0] }
+            else if nm == "picked" { got_pk = vv[0] }
+            else if nm == "dayMixer" { got_dm = vv[0] }
+            else if nm == "sm" { got_sm = vv[0] }
+            else if nm == "projY" { got_py = vv[0] }
+            ui += 1u64
+        }
+        assert std.f32.abs(got_ts[0] - 0.00125f32) < 1.0e-5f32
+        assert std.f32.abs(got_ts[1] - 0.0025f32) < 1.0e-5f32
+        assert std.f32.abs(got_px - 0.00125f32) < 1.0e-5f32
+        assert std.f32.abs(got_fm - 3.0f32) < 1.0e-4f32
+        assert std.f32.abs(got_pk - 7.5f32) < 1.0e-4f32
+        assert std.f32.abs(got_dm - 1.0f32) < 1.0e-4f32
+        assert std.f32.abs(got_sm - 0.8f32) < 1.0e-4f32
+        assert std.f32.abs(got_py - u.gbuffer_projection.m[5]) < 1.0e-4f32
+
+        PassGraphRuntime.destroy(mut rt)
+    }
+    assert gl_api.mock_gl_is_clean(s)
+}
+
+test "optional live-shader-v2 regression verifies MakeUp, Complementary, Bliss, and BSL packs when present" {
+    let base: str = "C:/Users/Lukem/AppData/Local/Temp/opencode/live-shader-v2/gamedir/shaderpacks"
+    let no_ov: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
+    let found_packs: u32 = 0u32
+    let checked_packs: u32 = 0u32
+
+    let mu_opt: Option<Vec<u8>> = provide { std.sys.SystemFs } {
+        try { .Some(std.sys.Fs.read("${base}/MakeUp-UltraFast-9.6b.zip")?) } catch { std.sys.IoError { .. } => .None }
+    }
+    if mu_opt is .Some(mu_bytes) {
+        let mu: CompiledZipPack = match compile_zip_pack("", "MakeUp-UltraFast-9.6b.zip", mu_bytes.view_of(), 0i32, "", no_ov.view_of(), CoreUpgradeConfig.default_330()) {
+            .Ok(c) => move c,
+            .Err(_) => { assert false; return },
+        }
+        assert mu.meta.shadow_map_resolution == 840i32
+        assert mu.meta.shadow_distance > 104.0f32 && mu.meta.shadow_distance < 106.0f32
+        let mp: u64 = pl_find_pass_idx(mu, "prepare")
+        let mc0: u64 = pl_find_pass_idx(mu, "composite")
+        let mc2: u64 = pl_find_pass_idx(mu, "composite2")
+        assert mu.passes[mp].draw_buffer_count == 2u8 && mu.passes[mp].draw_buffers[0] == 1i8 && mu.passes[mp].draw_buffers[1] == 7i8
+        assert mu.passes[mc0].draw_buffer_count == 3u8 && mu.passes[mc0].draw_buffers[0] == 0i8 && mu.passes[mc0].draw_buffers[1] == 1i8 && mu.passes[mc0].draw_buffers[2] == 6i8
+        assert mu.passes[mc2].draw_buffer_count == 3u8 && mu.passes[mc2].draw_buffers[0] == 1i8 && mu.passes[mc2].draw_buffers[1] == 3i8 && mu.passes[mc2].draw_buffers[2] == 5i8
+        let s = gl_api.mock_gl_new()
+        defer gl_api.mock_gl_close(move s)
+        let rt: PassGraphRuntime = PassGraphRuntime.new()
+        provide { gl_api.MockGlDispatch(s) } {
+            assert PassGraphRuntime.init(mut rt, mu, 1280u32, 720u32) is .Ok(_)
+            assert !rt.colortex_clear[6].clear
+            assert rt.colortex_clear[2].clear
+            assert rt.custom_uniforms.len() >= 10u64
+            let u: gpu.IrisUniformBlock = gpu.IrisUniformBlock.defaults()
+            u.view_width = 1280.0f32
+            u.view_height = 720.0f32
+            u.aspect_ratio = 1280.0f32 / 720.0f32
+            u.world_time = 4500i32
+            u.gbuffer_projection = math.m4_perspective(1.22f32, 1280.0f32 / 720.0f32, 0.05f32, 256.0f32)
+            assert PassGraphRuntime.execute_with_targets(mut rt, u, 0u32, 100u32, 101u32, false)
+            let saw_px: bool = false
+            let saw_taa: bool = false
+            let saw_sl: bool = false
+            let saw_dm: bool = false
+            let ui: u64 = 0u64
+            while ui < rt.custom_uniforms.len() {
+                let nm: str = rt.custom_uniforms[ui].name.clone()
+                if nm == "pixelSizeX" {
+                    assert std.f32.abs(rt.custom_uniform_vals[ui][0] - (1.0f32 / 1280.0f32)) < 1.0e-5f32
+                    saw_px = true
+                } else if nm == "taaOffset" {
+                    assert rt.custom_uniform_vals[ui][0] != 0.0f32
+                    saw_taa = true
+                } else if nm == "softLod" {
+                    assert rt.custom_uniform_vals[ui][0] > 2.0f32 && rt.custom_uniform_vals[ui][0] < 3.0f32
+                    saw_sl = true
+                } else if nm == "dayMixer" {
+                    assert rt.custom_uniform_vals[ui][0] > 0.5f32
+                    saw_dm = true
+                }
+                ui += 1u64
+            }
+            assert saw_px && saw_taa && saw_sl && saw_dm
+            PassGraphRuntime.destroy(mut rt)
+        }
+        assert gl_api.mock_gl_is_clean(s)
+    }
+
+    let cr_opt: Option<Vec<u8>> = provide { std.sys.SystemFs } {
+        try { .Some(std.sys.Fs.read("${base}/ComplementaryReimagined_r5.9.3.zip")?) } catch { std.sys.IoError { .. } => .None }
+    }
+    if cr_opt is .Some(cr_bytes) {
+        let cr: CompiledZipPack = match compile_zip_pack("", "ComplementaryReimagined_r5.9.3.zip", cr_bytes.view_of(), 0i32, "", no_ov.view_of(), CoreUpgradeConfig.default_330()) {
+            .Ok(c) => move c,
+            .Err(_) => { assert false; return },
+        }
+        assert cr.meta.shadow_map_resolution == 2048i32
+        let cd1: u64 = pl_find_pass_idx(cr, "deferred1")
+        let cc4: u64 = pl_find_pass_idx(cr, "composite4")
+        assert cr.passes[cd1].draw_buffer_count == 3u8 && cr.passes[cd1].draw_buffers[0] == 0i8 && cr.passes[cd1].draw_buffers[1] == 5i8 && cr.passes[cd1].draw_buffers[2] == 4i8
+        assert cr.passes[cc4].draw_buffer_count == 1u8 && cr.passes[cc4].draw_buffers[0] == 3i8
+        assert (cr.passes[cc4].bindings.flip_mask & 1u16) == 0u16
+    }
+
+    let bl_opt: Option<Vec<u8>> = provide { std.sys.SystemFs } {
+        try { .Some(std.sys.Fs.read("${base}/Bliss_v2.1.2_(Chocapic13_Shaders_edit).zip")?) } catch { std.sys.IoError { .. } => .None }
+    }
+    if bl_opt is .Some(bl_bytes) {
+        let bl: CompiledZipPack = match compile_zip_pack("", "Bliss_v2.1.2_(Chocapic13_Shaders_edit).zip", bl_bytes.view_of(), 0i32, "", no_ov.view_of(), CoreUpgradeConfig.default_330()) {
+            .Ok(c) => move c,
+            .Err(_) => { assert false; return },
+        }
+        assert bl.meta.shadow_map_resolution == 2048i32
+        assert bl.graph.colortex_formats[5] == glsl.FMT_R11F_G11F_B10F
+        let bc2: u64 = pl_find_pass_idx(bl, "composite2")
+        let bc5: u64 = pl_find_pass_idx(bl, "composite5")
+        let bc6: u64 = pl_find_pass_idx(bl, "composite6")
+        let bc10: u64 = pl_find_pass_idx(bl, "composite10")
+        let bc13: u64 = pl_find_pass_idx(bl, "composite13")
+        assert bc2 < bc5 && bc5 < bc6 && bc6 < bc10 && bc10 < bc13
+        let bd0: u64 = pl_find_pass_idx(bl, "deferred")
+        let s = gl_api.mock_gl_new()
+        defer gl_api.mock_gl_close(move s)
+        let rt: PassGraphRuntime = PassGraphRuntime.new()
+        provide { gl_api.MockGlDispatch(s) } {
+            assert PassGraphRuntime.init(mut rt, bl, 1280u32, 720u32) is .Ok(_)
+            // deferred must not get texture.composite.colortex6, and composite6 must not after composite5 writes colortex6.
+            assert rt.passes[bd0].colortex_custom_overrides[6] == -1i16
+            assert rt.passes[bc6].colortex_custom_overrides[6] == -1i16
+            assert rt.custom_uniforms.len() >= 15u64
+            let u: gpu.IrisUniformBlock = gpu.IrisUniformBlock.defaults()
+            u.view_width = 1280.0f32
+            u.view_height = 720.0f32
+            u.world_time = 4500i32
+            assert PassGraphRuntime.execute_with_targets(mut rt, u, 0u32, 100u32, 101u32, false)
+            let found_ts: bool = false
+            let ui: u64 = 0u64
+            while ui < rt.custom_uniforms.len() {
+                if rt.custom_uniforms[ui].name == "texelSize" {
+                    assert std.f32.abs(rt.custom_uniform_vals[ui][0] - (1.0f32 / 1280.0f32)) < 1.0e-5f32
+                    assert std.f32.abs(rt.custom_uniform_vals[ui][1] - (1.0f32 / 720.0f32)) < 1.0e-5f32
+                    found_ts = true
+                }
+                ui += 1u64
+            }
+            assert found_ts
+            PassGraphRuntime.destroy(mut rt)
+        }
+        assert gl_api.mock_gl_is_clean(s)
+    }
+
+    let bsl_opt: Option<Vec<u8>> = provide { std.sys.SystemFs } {
+        try { .Some(std.sys.Fs.read("${base}/BSL_v10.1.1.zip")?) } catch { std.sys.IoError { .. } => .None }
+    }
+    if bsl_opt is .Some(bsl_bytes) {
+        let bsl: CompiledZipPack = match compile_zip_pack("", "BSL_v10.1.1.zip", bsl_bytes.view_of(), 0i32, "", no_ov.view_of(), CoreUpgradeConfig.default_330()) {
+            .Ok(c) => move c,
+            .Err(_) => { assert false; return },
+        }
+        assert bsl.meta.shadow_map_resolution == 2048i32
+        let b4: u64 = pl_find_pass_idx(bsl, "composite4")
+        assert bsl.passes[b4].draw_buffer_count == 1u8 && bsl.passes[b4].draw_buffers[0] == 1i8
+        found_packs += 1u32
+        checked_packs += 1u32
+    }
+    if mu_opt is .Some(_) { found_packs += 1u32; checked_packs += 1u32 }
+    if cr_opt is .Some(_) { found_packs += 1u32; checked_packs += 1u32 }
+    if bl_opt is .Some(_) { found_packs += 1u32; checked_packs += 1u32 }
+    assert checked_packs == found_packs && found_packs <= 4u32
 }

@@ -2061,6 +2061,622 @@ priv fn parse_iris_custom_textures(props: glsl.ShaderProps, mut out: Vec<glsl.Cu
     }
 }
 
+// Preprocessor-conditional active-branch filtering for OptiFine/Iris directive scanning.
+// Evaluates `#define`, `#undef`, `#if`, `#ifdef`, `#ifndef`, `#elif`, `#else`, and `#endif`
+// while respecting C-style block comments and trailing-backslash continuations so
+// `DRAWBUFFERS`, `RENDERTARGETS`, `const shadowMapResolution`, `colortex*Format`,
+// `colortex*Clear`, and `colortex*MipmapEnabled` only reflect branches active for the
+// target GLSL/MC environment and active option overrides.
+
+@derive(Copy, Eq)
+priv struct PlCondFrame {
+    pub parent_active: bool
+    pub branch_taken: bool
+    pub cur_active: bool
+    pub saw_else: bool
+}
+
+priv fn pl_is_hspace(b: u8) -> bool {
+    b == 32u8 || b == 9u8
+}
+
+priv fn pl_skip_hspace(raw: [u8], start: u64, end: u64) -> u64 {
+    let p: u64 = start
+    while p < end && pl_is_hspace(raw[p]) {
+        p += 1u64
+    }
+    p
+}
+
+priv fn pl_scan_ident_end(raw: [u8], start: u64, end: u64) -> u64 {
+    let p: u64 = start
+    if p < end && is_glsl_ident_start(raw[p]) {
+        p += 1u64
+        while p < end && is_glsl_ident_cont(raw[p]) {
+            p += 1u64
+        }
+    }
+    p
+}
+
+priv fn pl_is_line_comment(raw: [u8], i: u64, n: u64) -> bool {
+    i + 1u64 < n && raw[i] == 47u8 && raw[i + 1u64] == 47u8
+}
+
+priv fn pl_is_block_open(raw: [u8], i: u64, n: u64) -> bool {
+    i + 1u64 < n && raw[i] == 47u8 && raw[i + 1u64] == 42u8
+}
+
+priv fn pl_is_block_close(raw: [u8], i: u64, n: u64) -> bool {
+    i + 1u64 < n && raw[i] == 42u8 && raw[i + 1u64] == 47u8
+}
+
+priv fn pl_advance_block_state(raw: [u8], start_in_block: bool) -> bool {
+    let n: u64 = raw.len()
+    let i: u64 = 0u64
+    let in_block: bool = start_in_block
+    while i < n {
+        if in_block {
+            if pl_is_block_close(raw, i, n) {
+                in_block = false
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        } else if pl_is_line_comment(raw, i, n) {
+            break
+        } else if pl_is_block_open(raw, i, n) {
+            in_block = true
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    in_block
+}
+
+priv fn pl_strip_directive_comments(raw: [u8]) -> (str, bool) {
+    let n: u64 = raw.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    let in_block: bool = false
+    while i < n {
+        if in_block {
+            if pl_is_block_close(raw, i, n) {
+                in_block = false
+                out.push_byte(32u8)
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        } else if pl_is_line_comment(raw, i, n) {
+            break
+        } else if pl_is_block_open(raw, i, n) {
+            in_block = true
+            i += 2u64
+        } else {
+            out.push_byte(raw[i])
+            i += 1u64
+        }
+    }
+    (std.text.from_utf8_lossy(std.bytes.trim_ascii(out.view_of())), in_block)
+}
+
+priv fn pl_seed_builtin_pp_macros(mut env: Map<str, str>, eff_ver: u16) {
+    let ver_u: u16 = if eff_ver < CORE_GLSL_DEFAULT_VERSION { CORE_GLSL_DEFAULT_VERSION } else { eff_ver }
+    env.insert("MC_VERSION", "12101")
+    env.insert("MC_GL_VERSION", "${ver_u}")
+    env.insert("MC_GLSL_VERSION", "${ver_u}")
+    env.insert("MC_RENDER_QUALITY", "1.0")
+    env.insert("MC_SHADOW_QUALITY", "1.0")
+    env.insert("MC_HAND_DEPTH", "0.125")
+    env.insert("MC_NORMAL_MAP", "1")
+    env.insert("MC_SPECULAR_MAP", "1")
+    env.insert("GL_core_profile", "1")
+}
+
+priv fn pl_is_simple_numeric_or_bool(val: str) -> bool {
+    let raw: [u8] = std.bytes.trim_ascii(val)
+    let n: u64 = raw.len()
+    if n == 0u64 || n > 48u64 {
+        return false
+    }
+    if str_eq_ascii_ci(std.text.from_utf8_lossy(raw), "true")
+        || str_eq_ascii_ci(std.text.from_utf8_lossy(raw), "false")
+    {
+        return true
+    }
+    let i: u64 = 0u64
+    if raw[i] == '-' || raw[i] == '+' {
+        i += 1u64
+        if i >= n {
+            return false
+        }
+    }
+    let saw_digit: bool = false
+    let saw_dot: bool = false
+    if raw[i] == '0' && i + 1u64 < n && (raw[i + 1u64] == 'x' || raw[i + 1u64] == 'X') {
+        i += 2u64
+        while i < n {
+            let c: u8 = raw[i]
+            let is_h: bool = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+            if !is_h {
+                return false
+            }
+            saw_digit = true
+            i += 1u64
+        }
+        return saw_digit
+    }
+    while i < n {
+        let c: u8 = raw[i]
+        if c >= '0' && c <= '9' {
+            saw_digit = true
+        } else if c == '.' && !saw_dot {
+            saw_dot = true
+        } else if (c == 'f' || c == 'F' || c == 'u' || c == 'U') && i + 1u64 == n && saw_digit {
+            return true
+        } else {
+            return false
+        }
+        i += 1u64
+    }
+    saw_digit
+}
+
+priv fn pl_seed_props_env_from_sources(files: glsl.SourceMap, mut env: Map<str, str>) {
+    let n: u64 = files.len()
+    let fi: u64 = 0u64
+    while fi < n {
+        let p: str = files.path_at(fi)
+        if !p.ends_with(".properties") && !p.ends_with(".lang") && !p.ends_with(".txt") {
+            let opts: Vec<glsl.ShaderOption> = glsl.scan_options(files.content_at(fi))
+            let oi: u64 = 0u64
+            while oi < opts.len() {
+                if !env.contains_str(opts[oi].name) {
+                    match opts[oi].kind {
+                        glsl.OptionKind.Toggle => {
+                            if opts[oi].enabled {
+                                env.insert(opts[oi].name.clone(), "true")
+                            } else {
+                                env.insert(opts[oi].name.clone(), glsl.PROFILE_OPT_DISABLED.clone())
+                            }
+                        },
+                        glsl.OptionKind.Slider | glsl.OptionKind.ConstSlider => {
+                            if pl_is_simple_numeric_or_bool(opts[oi].default_value) {
+                                env.insert(opts[oi].name.clone(), opts[oi].default_value.trim().clone())
+                            }
+                        },
+                    }
+                }
+                oi += 1u64
+            }
+        }
+        fi += 1u64
+    }
+}
+
+priv fn pl_val_needs_parens(val: [u8]) -> bool {
+    if val.len() == 0u64 {
+        return false
+    }
+    if val[0u64] == '-' || val[0u64] == '+' || val[0u64] == '!' {
+        return true
+    }
+    let i: u64 = 0u64
+    while i < val.len() {
+        if pl_is_hspace(val[i]) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn pl_expand_pp_expr(expr: str, macros: Map<str, str>) -> str {
+    let cur: str = expr.clone()
+    let round: u32 = 0u32
+    while round < 16u32 {
+        let raw: [u8] = cur
+        let n: u64 = raw.len()
+        if n == 0u64 || n > 8192u64 {
+            break
+        }
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 32u64)
+        let i: u64 = 0u64
+        let changed: bool = false
+        let after_defined: bool = false
+        while i < n && out.len() <= 8192u64 {
+            let c: u8 = raw[i]
+            if is_glsl_ident_start(c) {
+                let end: u64 = pl_scan_ident_end(raw, i, n)
+                if after_defined {
+                    out.push_bytes(raw[i..end])
+                    after_defined = false
+                } else if bytes_match_str(raw, i, end, "defined") {
+                    out.push_bytes(raw[i..end])
+                    after_defined = true
+                } else if bytes_match_str(raw, i, end, "true") || bytes_match_str(raw, i, end, "false") {
+                    out.push_bytes(raw[i..end])
+                } else {
+                    let id: str = std.text.from_utf8_lossy(raw[i..end])
+                    match macros.get_cloned_str(id) {
+                        .Some(val) if val != glsl.PROFILE_OPT_DISABLED && !val.is_empty() && val != id => {
+                            let vb: [u8] = val
+                            if pl_val_needs_parens(vb) {
+                                out.push_byte('(')
+                                out.push_bytes(vb)
+                                out.push_byte(')')
+                            } else {
+                                out.push_bytes(vb)
+                            }
+                            changed = true
+                        },
+                        _ => {
+                            out.push_bytes(raw[i..end])
+                        },
+                    }
+                }
+                i = end
+            } else {
+                if after_defined && !pl_is_hspace(c) && c != '(' {
+                    after_defined = false
+                }
+                out.push_byte(c)
+                i += 1u64
+            }
+        }
+        if !changed {
+            break
+        }
+        cur = std.text.from_utf8_lossy(out.view_of())
+        round += 1u32
+    }
+    cur
+}
+
+priv fn pl_eval_pp_cond(expr: str, macros: Map<str, str>) -> bool {
+    let trimmed: str = expr.trim().clone()
+    if trimmed.is_empty() {
+        return false
+    }
+    let expanded: str = pl_expand_pp_expr(trimmed, macros)
+    match glsl.eval_prop_expr(expanded, macros) {
+        .Ok(b) => b,
+        .Err(_) => false,
+    }
+}
+
+priv fn pl_macro_is_defined(macros: Map<str, str>, name: str) -> bool {
+    match macros.get_cloned_str(name) {
+        .Some(v) => v != glsl.PROFILE_OPT_DISABLED,
+        .None => false,
+    }
+}
+
+/// Filters `src` to only lines belonging to active GLSL preprocessor branches under the
+/// built-in `MC_*` environment for `eff_ver`, tracking `#define` and `#undef` sequentially.
+/// Block comments (`DRAWBUFFERS`, `RENDERTARGETS`, `const int colortex*Format`) in active
+/// branches are preserved untouched.
+priv fn pl_filter_active_glsl(src: str, eff_ver: u16) -> str {
+    let raw: [u8] = src
+    let n: u64 = raw.len()
+    if n == 0u64 {
+        return ""
+    }
+    let macros: Map<str, str> = Map.with_capacity<str, str>(64u64)
+    pl_seed_builtin_pp_macros(mut macros, eff_ver)
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let stack: Vec<PlCondFrame> = Vec.with_capacity<PlCondFrame>(16u64)
+    let joined: std.bytes.Bytes = std.bytes.Bytes.new()
+    let pos: u64 = 0u64
+    let in_block: bool = false
+
+    while pos < n {
+        let nl: u64 = std.bytes.find_byte(raw, pos, n, 10u8)
+        let line_end: u64 = if nl > pos && raw[nl - 1u64] == 13u8 { nl - 1u64 } else { nl }
+        let line: [u8] = raw[pos..line_end]
+        let active: bool = if stack.len() == 0u64 {
+            true
+        } else {
+            stack[stack.len() - 1u64].cur_active
+        }
+
+        if in_block {
+            if active && line.len() > 0u64 {
+                out.push_bytes(line)
+            }
+            out.push_byte(10u8)
+            in_block = pl_advance_block_state(line, true)
+            if nl >= n {
+                break
+            }
+            pos = nl + 1u64
+            continue
+        }
+
+        let ls: u64 = pl_skip_hspace(line, 0u64, line.len())
+        if ls < line.len() && line[ls] == '#' {
+            // Join trailing-backslash line continuations for preprocessor directives.
+            let dir_slice: [u8] = line[ls..line.len()]
+            let cur_nl: u64 = nl
+            let has_cont: bool = dir_slice.len() > 0u64 && dir_slice[dir_slice.len() - 1u64] == '\\'
+            if has_cont {
+                joined.clear()
+                let seg: [u8] = dir_slice
+                loop {
+                    if seg.len() > 0u64 && seg[seg.len() - 1u64] == '\\' {
+                        if seg.len() > 1u64 {
+                            joined.push_bytes(seg[0u64..seg.len() - 1u64])
+                        }
+                        if cur_nl >= n {
+                            break
+                        }
+                        let np: u64 = cur_nl + 1u64
+                        cur_nl = std.bytes.find_byte(raw, np, n, 10u8)
+                        let ne: u64 = if cur_nl > np && raw[cur_nl - 1u64] == 13u8 { cur_nl - 1u64 } else { cur_nl }
+                        seg = raw[np..ne]
+                    } else {
+                        if seg.len() > 0u64 {
+                            joined.push_bytes(seg)
+                        }
+                        break
+                    }
+                }
+            }
+            let dbytes: [u8] = if has_cont { joined.view_of() } else { dir_slice }
+            let dn: u64 = dbytes.len()
+            let kw_s: u64 = pl_skip_hspace(dbytes, 1u64, dn)
+            let kw_e: u64 = pl_scan_ident_end(dbytes, kw_s, dn)
+            let rest: [u8] = dbytes[kw_e..dn]
+            let (clean_rest, opened_block): (str, bool) = pl_strip_directive_comments(rest)
+            in_block = opened_block
+
+            if bytes_match_str(dbytes, kw_s, kw_e, "if") {
+                let take: bool = if active { pl_eval_pp_cond(clean_rest, macros) } else { false }
+                if stack.len() < 128u64 {
+                    stack.push(PlCondFrame {
+                        parent_active: active,
+                        branch_taken: take,
+                        cur_active: active && take,
+                        saw_else: false,
+                    })
+                }
+            } else if bytes_match_str(dbytes, kw_s, kw_e, "ifdef") || bytes_match_str(dbytes, kw_s, kw_e, "ifndef") {
+                let invert: bool = bytes_match_str(dbytes, kw_s, kw_e, "ifndef")
+                let cb: [u8] = clean_rest
+                let id_s: u64 = pl_skip_hspace(cb, 0u64, cb.len())
+                let id_e: u64 = pl_scan_ident_end(cb, id_s, cb.len())
+                let take: bool = false
+                if active && id_e > id_s {
+                    let is_def: bool = pl_macro_is_defined(macros, std.text.from_utf8_lossy(cb[id_s..id_e]))
+                    take = if invert { !is_def } else { is_def }
+                }
+                if stack.len() < 128u64 {
+                    stack.push(PlCondFrame {
+                        parent_active: active,
+                        branch_taken: take,
+                        cur_active: active && take,
+                        saw_else: false,
+                    })
+                }
+            } else if bytes_match_str(dbytes, kw_s, kw_e, "elif") {
+                if stack.len() > 0u64 {
+                    let ti: u64 = stack.len() - 1u64
+                    let top: PlCondFrame = stack[ti]
+                    if !top.saw_else {
+                        let take: bool = if top.parent_active && !top.branch_taken {
+                            pl_eval_pp_cond(clean_rest, macros)
+                        } else {
+                            false
+                        }
+                        stack[ti] = PlCondFrame {
+                            parent_active: top.parent_active,
+                            branch_taken: top.branch_taken || take,
+                            cur_active: top.parent_active && !top.branch_taken && take,
+                            saw_else: false,
+                        }
+                    }
+                }
+            } else if bytes_match_str(dbytes, kw_s, kw_e, "else") {
+                if stack.len() > 0u64 {
+                    let ti: u64 = stack.len() - 1u64
+                    let top: PlCondFrame = stack[ti]
+                    if !top.saw_else {
+                        stack[ti] = PlCondFrame {
+                            parent_active: top.parent_active,
+                            branch_taken: true,
+                            cur_active: top.parent_active && !top.branch_taken,
+                            saw_else: true,
+                        }
+                    }
+                }
+            } else if bytes_match_str(dbytes, kw_s, kw_e, "endif") {
+                if stack.len() > 0u64 {
+                    stack.truncate(stack.len() - 1u64)
+                }
+            } else if active && bytes_match_str(dbytes, kw_s, kw_e, "define") {
+                let ns: u64 = pl_skip_hspace(rest, 0u64, rest.len())
+                let ne: u64 = pl_scan_ident_end(rest, ns, rest.len())
+                if ne > ns {
+                    let mname: str = std.text.from_utf8_lossy(rest[ns..ne])
+                    let is_fn_macro: bool = ne < rest.len() && rest[ne] == '('
+                    if is_fn_macro {
+                        // Record function-like macros as defined for `defined(X)` without substituting body.
+                        macros.insert(move mname, "")
+                    } else {
+                        let (body, _): (str, bool) = pl_strip_directive_comments(rest[ne..rest.len()])
+                        // In GLSL `#define FOO false` is still defined (`0` numerically); avoid
+                        // colliding with `glsl.PROFILE_OPT_DISABLED` (`"false"`).
+                        let stored: str = if body == glsl.PROFILE_OPT_DISABLED {
+                            "0"
+                        } else if body == "true" {
+                            "1"
+                        } else {
+                            move body
+                        }
+                        macros.insert(move mname, move stored)
+                    }
+                }
+            } else if active && bytes_match_str(dbytes, kw_s, kw_e, "undef") {
+                let cb: [u8] = clean_rest
+                let ns: u64 = pl_skip_hspace(cb, 0u64, cb.len())
+                let ne: u64 = pl_scan_ident_end(cb, ns, cb.len())
+                if ne > ns {
+                    macros.insert(std.text.from_utf8_lossy(cb[ns..ne]), glsl.PROFILE_OPT_DISABLED.clone())
+                }
+            }
+
+            out.push_byte(10u8)
+            if cur_nl >= n {
+                break
+            }
+            pos = cur_nl + 1u64
+            continue
+        }
+
+        if active && line.len() > 0u64 {
+            out.push_bytes(line)
+        }
+        out.push_byte(10u8)
+        in_block = pl_advance_block_state(line, false)
+        if nl >= n {
+            break
+        }
+        pos = nl + 1u64
+    }
+
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn pl_compute_flip_mask_for_pass(
+    flips: [glsl.FlipOverride],
+    dim_id: i32,
+    stage: str,
+    kind: glsl.PassKind,
+    write_colortex_mask: u16,
+) -> u16 {
+    let default_flips: bool = kind == .Prepare || kind == .Deferred || kind == .Composite
+    let mask: u16 = if default_flips { write_colortex_mask } else { 0u16 }
+    let dim_stage: str = "world${dim_id}/${stage}"
+    let i: u64 = 0u64
+    while i < flips.len() {
+        if flips[i].pass == stage || flips[i].pass == dim_stage {
+            if flips[i].buffer < 16u8 {
+                let bit: u16 = 1u16 << flips[i].buffer.to_u16()
+                if flips[i].flip {
+                    mask = mask | bit
+                } else {
+                    mask = mask & (0xFFFFu16 ^ bit)
+                }
+            }
+        }
+        i += 1u64
+    }
+    mask
+}
+
+/// Re-scans `const` directives and `DRAWBUFFERS`/`RENDERTARGETS` on active preprocessor
+/// branches only, refreshing `graph.consts`, `graph.colortex_formats`, per-pass
+/// `draw_buffers`, `write_colortex_mask`, `flip_mask`, `flip_state_*`, and aggregate masks.
+priv fn pl_refresh_graph_active_directives(mut graph: glsl.CompiledPassGraph, eff_ver: u16) {
+    let new_consts: glsl.ConstDirectives = glsl.ConstDirectives.defaults()
+    let used_colortex: u16 = 0u16
+    let any_flipped: u16 = 0u16
+    let used_shadow: u8 = 0u8
+    let flip_state: u16 = 0u16
+
+    let pi: u64 = 0u64
+    while pi < graph.passes.len() {
+        let active_v: str = pl_filter_active_glsl(graph.passes[pi].vertex_src, eff_ver)
+        let active_f: str = pl_filter_active_glsl(graph.passes[pi].fragment_src, eff_ver)
+        glsl.scan_const_directives(active_v, mut new_consts)
+        glsl.scan_const_directives(active_f, mut new_consts)
+        if graph.passes[pi].geometry_src is .Some(gs) {
+            let active_g: str = pl_filter_active_glsl(gs, eff_ver)
+            glsl.scan_const_directives(active_g, mut new_consts)
+        }
+
+        let kind: glsl.PassKind = graph.passes[pi].kind
+        let stage: str = graph.passes[pi].stage.clone()
+        let db: glsl.DrawBufferDirective = if kind == .Final {
+            glsl.DrawBufferDirective.empty()
+        } else {
+            let parsed: glsl.DrawBufferDirective = glsl.parse_draw_buffers(active_f)
+            if parsed.present {
+                parsed
+            } else if kind == .Shadow {
+                let sd: glsl.DrawBufferDirective = glsl.DrawBufferDirective.empty()
+                sd.count = 0u8
+                sd
+            } else {
+                let def_db: glsl.DrawBufferDirective = glsl.DrawBufferDirective.empty()
+                def_db.count = 1u8
+                def_db.buffers[0u64] = 0i8
+                def_db
+            }
+        }
+
+        let write_colortex: u16 = 0u16
+        let sh_mask: u8 = graph.passes[pi].shadow_mask
+        if kind == .Shadow || kind == .ShadowComp {
+            if kind == .Shadow {
+                sh_mask = sh_mask | glsl.SHADOW_TEX0_BIT
+            }
+            let bi: u8 = 0u8
+            while bi < db.count && bi < 8u8 {
+                let slot: i8 = db.buffers[bi.to_u64()]
+                if slot >= 0i8 && slot <= 5i8 {
+                    sh_mask = sh_mask | (1u8 << (2u8 + slot.to_u8()))
+                }
+                bi += 1u8
+            }
+        } else if kind != .Final {
+            let bi: u8 = 0u8
+            while bi < db.count && bi < 8u8 {
+                let slot: i8 = db.buffers[bi.to_u64()]
+                if slot >= 0i8 && slot <= 15i8 {
+                    write_colortex = write_colortex | (1u16 << slot.to_u16())
+                }
+                bi += 1u8
+            }
+        }
+
+        let flip_mask: u16 = pl_compute_flip_mask_for_pass(
+            graph.props.flips.view_of(),
+            graph.dim_id,
+            stage,
+            kind,
+            write_colortex,
+        )
+        let flip_before: u16 = flip_state
+        let flip_after: u16 = flip_state ^ flip_mask
+        flip_state = flip_after
+
+        graph.passes[pi].draw_buffers = db.buffers
+        graph.passes[pi].draw_buffer_count = db.count
+        graph.passes[pi].write_colortex_mask = write_colortex
+        graph.passes[pi].flip_mask = flip_mask
+        graph.passes[pi].flip_state_before = flip_before
+        graph.passes[pi].flip_state_after = flip_after
+        graph.passes[pi].shadow_mask = sh_mask
+
+        used_colortex = used_colortex | graph.passes[pi].read_colortex_mask | write_colortex
+        any_flipped = any_flipped | flip_mask
+        used_shadow = used_shadow | sh_mask
+        pi += 1u64
+    }
+
+    if gpu.parse_shadow_hw_filter_props(graph.props) is .Some(hwf) {
+        new_consts.shadow_hardware_filtering = hwf
+    }
+    graph.colortex_formats = new_consts.colortex_formats
+    graph.consts = move new_consts
+    graph.used_colortex_mask = used_colortex
+    graph.any_flipped_mask = any_flipped
+    graph.used_shadow_mask = used_shadow
+}
 priv fn compile_source_map_pack(
     name: str,
     path: str,
@@ -2092,8 +2708,8 @@ priv fn compile_source_map_pack(
     }
 
     let env: Map<str, str> = Map.new<str, str>()
-    env.insert("MC_GL_VERSION", "${eff_ver}")
-    env.insert("MC_VERSION", "12101")
+    pl_seed_props_env_from_sources(files, mut env)
+    pl_seed_builtin_pp_macros(mut env, eff_ver)
     let merged_overrides: Vec<glsl.OptionOverride> = Vec.with_capacity<glsl.OptionOverride>(overrides.len())
     if !req_profile.is_empty() {
         let pmap: Map<str, str> = match glsl.resolve_profile_map(props_raw, req_profile) {
@@ -2443,6 +3059,7 @@ priv fn upgrade_compiled_graph(
         }
     }
 
+    pl_refresh_graph_active_directives(mut graph, eff_cfg.target_version)
     let resolved_bindings: Vec<gpu.PassBindingPlan> = gpu.resolve_graph_bindings(graph)
     let raw_passes: u64 = graph.passes.len()
     let upgraded_passes: Vec<UpgradedPass> = Vec.with_capacity<UpgradedPass>(raw_passes)

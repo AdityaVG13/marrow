@@ -48,6 +48,7 @@ public final class Mc21PatchPlan {
     public static final String MOJANG_GAME_RENDERER = "net/minecraft/client/renderer/GameRenderer";
     public static final String MOJANG_LIGHT_TEXTURE = "net/minecraft/client/renderer/LightTexture";
     public static final String MOJANG_RENDER_TYPE = "net/minecraft/client/renderer/RenderType";
+    public static final String MOJANG_POSE_STACK = "com/mojang/blaze3d/vertex/PoseStack";
     public static final String MOJANG_RENDER_TARGET = "com/mojang/blaze3d/pipeline/RenderTarget";
     public static final String MOJANG_WINDOW = "com/mojang/blaze3d/platform/Window";
     public static final String MOJANG_WINDOW_EVENT_HANDLER = "com/mojang/blaze3d/platform/WindowEventHandler";
@@ -102,6 +103,10 @@ public final class Mc21PatchPlan {
             + ";L" + MOJANG_LIGHT_TEXTURE + ";Lorg/joml/Matrix4f;Lorg/joml/Matrix4f;)V";
     private static final String DESC_RENDER_SECTION_LAYER =
         "(L" + MOJANG_RENDER_TYPE + ";DDDLorg/joml/Matrix4f;Lorg/joml/Matrix4f;)V";
+    private static final String DESC_RENDER_SKY =
+        "(Lorg/joml/Matrix4f;Lorg/joml/Matrix4f;FL" + MOJANG_CAMERA + ";ZLjava/lang/Runnable;)V";
+    private static final String DESC_RENDER_CLOUDS =
+        "(L" + MOJANG_POSE_STACK + ";Lorg/joml/Matrix4f;Lorg/joml/Matrix4f;FDDD)V";
     private static final String DESC_GUI_RENDER =
         "(L" + MOJANG_GUI_GRAPHICS + ";L" + MOJANG_DELTA_TRACKER + ";)V";
     private static final String DESC_SCREEN_RENDER = "(L" + MOJANG_GUI_GRAPHICS + ";IIF)V";
@@ -485,6 +490,25 @@ public final class Mc21PatchPlan {
             "(Ljava/lang/Object;Ljava/lang/Object;DDDLjava/lang/Object;Ljava/lang/Object;I)Z",
             Arg.ALOAD_0, Arg.ALOAD_1, Arg.dload(2), Arg.dload(4), Arg.dload(6),
             Arg.aload(8), Arg.aload(9), MC_VER_ARG);
+        // Optional G-buffer stage hooks (ordered after HEAD_VETO so vetoed draws never enter a stage).
+        b.head(false, true, MOJANG_LEVEL_RENDERER, "renderSectionLayer", DESC_RENDER_SECTION_LAYER,
+            BRIDGE_CLASS, "onGbufferRenderType", "(Ljava/lang/Object;Z)V",
+            Arg.ALOAD_1, Arg.intConst(1));
+        b.tail(false, true, MOJANG_LEVEL_RENDERER, "renderSectionLayer", DESC_RENDER_SECTION_LAYER,
+            BRIDGE_CLASS, "onGbufferRenderType", "(Ljava/lang/Object;Z)V",
+            Arg.ALOAD_1, Arg.intConst(0));
+        b.head(false, true, MOJANG_LEVEL_RENDERER, "renderSky", DESC_RENDER_SKY,
+            BRIDGE_CLASS, "onGbufferPhase", "(IZ)V",
+            Arg.intConst(ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC), Arg.intConst(1));
+        b.tail(false, true, MOJANG_LEVEL_RENDERER, "renderSky", DESC_RENDER_SKY,
+            BRIDGE_CLASS, "onGbufferPhase", "(IZ)V",
+            Arg.intConst(ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC), Arg.intConst(0));
+        b.head(false, true, MOJANG_LEVEL_RENDERER, "renderClouds", DESC_RENDER_CLOUDS,
+            BRIDGE_CLASS, "onGbufferPhase", "(IZ)V",
+            Arg.intConst(ShaderGbufferBridge.STAGE_GBUFFERS_CLOUDS), Arg.intConst(1));
+        b.tail(false, true, MOJANG_LEVEL_RENDERER, "renderClouds", DESC_RENDER_CLOUDS,
+            BRIDGE_CLASS, "onGbufferPhase", "(IZ)V",
+            Arg.intConst(ShaderGbufferBridge.STAGE_GBUFFERS_CLOUDS), Arg.intConst(0));
         b.tail(true, true, MOJANG_LEVEL_RENDERER, "setSectionDirty", "(III)V",
             BRIDGE_CLASS, "onSectionDirty", "(Ljava/lang/Object;IIII)V",
             Arg.ALOAD_0, Arg.ILOAD_1, Arg.ILOAD_2, Arg.ILOAD_3, MC_VER_ARG);

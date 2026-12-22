@@ -652,6 +652,38 @@ public final class Mc17PatchPlan {
             "onNetC2S", "(Ljava/lang/Object;)V",
             Arg.ALOAD_1));
 
+        // 12. Optional G-buffer stage hooks (single volatile null check when shaders are off).
+        list.add(head(
+            "rg.sortAndRender.gbufferHead", MC_RENDER_GLOBAL, "sortAndRender",
+            "(Lnet/minecraft/entity/EntityLivingBase;ID)I", true, true,
+            "onGbufferTerrainPass", "(IZ)V",
+            Arg.ILOAD_2, Arg.intConst(1)));
+        list.add(tail(
+            "rg.sortAndRender.gbufferTail", MC_RENDER_GLOBAL, "sortAndRender",
+            "(Lnet/minecraft/entity/EntityLivingBase;ID)I", true, true,
+            "onGbufferTerrainPass", "(IZ)V",
+            Arg.ILOAD_2, Arg.intConst(0)));
+        list.add(head(
+            "rg.renderSky.gbufferHead", MC_RENDER_GLOBAL, "renderSky",
+            "(F)V", true, true,
+            "onGbufferPhase", "(IZ)V",
+            Arg.intConst(ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC), Arg.intConst(1)));
+        list.add(tail(
+            "rg.renderSky.gbufferTail", MC_RENDER_GLOBAL, "renderSky",
+            "(F)V", true, true,
+            "onGbufferPhase", "(IZ)V",
+            Arg.intConst(ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC), Arg.intConst(0)));
+        list.add(head(
+            "rg.renderClouds.gbufferHead", MC_RENDER_GLOBAL, "renderClouds",
+            "(F)V", true, true,
+            "onGbufferPhase", "(IZ)V",
+            Arg.intConst(ShaderGbufferBridge.STAGE_GBUFFERS_CLOUDS), Arg.intConst(1)));
+        list.add(tail(
+            "rg.renderClouds.gbufferTail", MC_RENDER_GLOBAL, "renderClouds",
+            "(F)V", true, true,
+            "onGbufferPhase", "(IZ)V",
+            Arg.intConst(ShaderGbufferBridge.STAGE_GBUFFERS_CLOUDS), Arg.intConst(0)));
+
         return list;
     }
 

@@ -236,8 +236,19 @@ public final class MinecraftAdapter17Test {
         addMethod(optEntries, Mc17PatchPlan.MC_GUI_SCREEN, "handleKeyboardInput", "()V", "l", "()V");
         SymbolTable optTable = buildMvmap(HostAbi.MC_1_7_10, optEntries);
         Mc17PatchPlan optPlan = Mc17PatchPlan.resolve(optTable, false, false, new HostDiagRing());
-        checkEq(4, optPlan.totalResolvedHooks(), "4 optional overlay hooks resolved");
-        checkEq(1, optPlan.optionalUnresolved().size(), "1 optional hook still unresolved");
+        checkEq(6, optPlan.totalResolvedHooks(), "6 optional overlay hooks resolved (incl. sortAndRender gbuffer head/tail)");
+        checkEq(5, optPlan.optionalUnresolved().size(), "5 optional hooks still unresolved (packet + renderSky/renderClouds gbuffer)");
+
+        // Real builtin 1.7.10 MVMAP resolves all 6 optional G-buffer hooks on RenderGlobal (client-only).
+        int gbufferResolved17 = 0;
+        for (Mc17PatchPlan.HookSpec s : clientPlan.allSpecs()) {
+            if (s.id.startsWith("rg.") && s.id.contains(".gbuffer") && s.isResolved()) {
+                gbufferResolved17++;
+            }
+        }
+        checkEq(6, gbufferResolved17, "client plan resolves all 6 RenderGlobal gbuffer hooks");
+        check(!serverPlan.targetsClass(real17.findClass(Mc17PatchPlan.MC_RENDER_GLOBAL)),
+            "dedicated server excludes RenderGlobal gbuffer hooks");
 
         // PlanTransformer uses TransformCache and ignores java/ classes.
         TransformCache cache = new TransformCache(
@@ -330,6 +341,8 @@ public final class MinecraftAdapter17Test {
             addClass(ovEntries, Mc17PatchPlan.MC_GUI_SCREEN, real17.findClass(Mc17PatchPlan.MC_GUI_SCREEN));
             addMethod(ovEntries, Mc17PatchPlan.MC_RENDER_GLOBAL, "sortAndRender",
                 "(Lnet/minecraft/entity/EntityLivingBase;ID)I", "a", "(Lsv;ID)I");
+            addMethod(ovEntries, Mc17PatchPlan.MC_RENDER_GLOBAL, "renderSky", "(F)V", "a", "(F)V");
+            addMethod(ovEntries, Mc17PatchPlan.MC_RENDER_GLOBAL, "renderClouds", "(F)V", "b", "(F)V");
             addMethod(ovEntries, Mc17PatchPlan.MC_CHUNK_PROVIDER_SERVER, "populate",
                 "(Lnet/minecraft/world/chunk/IChunkProvider;II)V", "a", "(Lapu;II)V");
             addMethod(ovEntries, Mc17PatchPlan.MC_GUI_SCREEN, "handleKeyboardInput", "()V", "l", "()V");
@@ -338,6 +351,10 @@ public final class MinecraftAdapter17Test {
                 byte[] orig = readJarEntry(jf, ovCls + ".class");
                 byte[] patched = ovPlan.patchClass(ovCls, orig);
                 check(patched != null, "patched optional " + ovCls);
+                if (patched != null && ovCls.equals(real17.findClass(Mc17PatchPlan.MC_RENDER_GLOBAL))) {
+                    check(containsAscii(patched, "onGbufferTerrainPass"), "RenderGlobal calls onGbufferTerrainPass");
+                    check(containsAscii(patched, "onGbufferPhase"), "RenderGlobal calls onGbufferPhase");
+                }
                 if (verifier != null) {
                     verifier.verifyStrict(patched, "optional " + ovCls + " v50");
                 }

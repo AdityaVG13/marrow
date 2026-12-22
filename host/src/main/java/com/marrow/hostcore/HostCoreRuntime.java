@@ -237,6 +237,11 @@ public final class HostCoreRuntime {
     private final PortMirrorContainer.Store portStore;
     private final InputDpiNormalizer inputNormalizer;
     private final RenderFrameSync renderFrameSync;
+    private final LazyGbufferGlCallbacks gbufferGl;
+    private final ShaderGbufferBridge gbufferBridge;
+    private volatile int gbufferMainColorTex;
+    private volatile int gbufferMainDepthTex;
+    private volatile int gbufferDepthTex1;
     private final SoundCommandQueue soundQueue;
     private final VesselAotRuntime.StartupDeduplicator startupDeduplicator;
     private final VirtualPackV2 virtualPack;
@@ -456,6 +461,10 @@ public final class HostCoreRuntime {
         this.worldIdMap17 = new WorldIdMap17();
         this.inputNormalizer = new InputDpiNormalizer();
         this.renderFrameSync = new RenderFrameSync();
+        this.gbufferGl = new LazyGbufferGlCallbacks(mcVersion, this.diagRing);
+        this.gbufferBridge = new ShaderGbufferBridge(
+            this.gbufferGl, new ShaderGbufferBridge.ShaderFrameUniforms(), this.diagRing
+        );
         this.soundQueue = new SoundCommandQueue(this.diagRing);
         this.startupDeduplicator = new VesselAotRuntime.StartupDeduplicator();
         this.virtualPack = new VirtualPackV2(mcVersion);
@@ -2378,6 +2387,7 @@ public final class HostCoreRuntime {
             return;
         }
         shutdownDone = true;
+        disableGbufferBridgeLocked(true, true);
         startupDeduplicator.endReload();
         if (vesselReloadActive) {
             vesselReloadActive = false;
@@ -3097,6 +3107,78 @@ public final class HostCoreRuntime {
         }
     }
 
+    /**
+     * Enables or disables standalone OptiFine/Iris G-buffer and shadow stage switching.
+     *
+     * <p>When {@code enabled} is {@code false} (or after {@link #shutdown()}), the bridge listener
+     * is detached ({@code null}) so patched render hooks incur a single volatile null branch.
+     */
+    public synchronized void setGbufferShaderPrograms(
+        boolean enabled,
+        int[] stagePrograms,
+        int gbufferFbo,
+        int shadowFbo,
+        int shadowRes,
+        int mainColorTex,
+        int mainDepthTex,
+        int depthTex1
+    ) {
+        if (!enabled || shutdownDone) {
+            disableGbufferBridgeLocked(false, !shutdownDone);
+            return;
+        }
+        gbufferGl.ensureBound(this.lastClientInstance);
+        int resolvedGbufferFbo = Math.max(0, gbufferFbo);
+        int resolvedShadowFbo = Math.max(0, shadowFbo);
+        int resolvedShadowRes = shadowRes > 0
+            ? Math.min(shadowRes, ShaderGbufferBridge.MAX_SHADOW_RESOLUTION)
+            : ShaderGbufferBridge.DEFAULT_SHADOW_RESOLUTION;
+        // depthTex1 is a texture name rather than an FBO; keep depthtex1Fbo at 0 unless bound explicitly.
+        gbufferBridge.configureFramebuffers(resolvedGbufferFbo, 0, resolvedShadowFbo, resolvedShadowRes);
+        gbufferBridge.setStagePrograms(stagePrograms);
+        gbufferMainColorTex = Math.max(0, mainColorTex);
+        gbufferMainDepthTex = Math.max(0, mainDepthTex);
+        gbufferDepthTex1 = Math.max(0, depthTex1);
+        if (hostFrame != null && hostFrame.address() != 0L) {
+            hostFrame.putInt(HostAbi.HF_GBUFFER_FBO, resolvedGbufferFbo);
+            hostFrame.putInt(HostAbi.HF_SHADOW_FBO, resolvedShadowFbo);
+            hostFrame.putInt(HostAbi.HF_DEPTHTEX1, gbufferDepthTex1);
+            if (gbufferMainColorTex > 0) {
+                hostFrame.putInt(HostAbi.HF_MAIN_COLOR_TEX, gbufferMainColorTex);
+            }
+            if (gbufferMainDepthTex > 0) {
+                hostFrame.putInt(HostAbi.HF_MAIN_DEPTH_TEX, gbufferMainDepthTex);
+            }
+        }
+        gbufferBridge.setEnabled(true);
+        syncGbufferBridgeListener(true);
+    }
+
+    private void disableGbufferBridgeLocked(boolean resetGl, boolean clearFrame) {
+        gbufferBridge.setEnabled(false);
+        gbufferBridge.clearStagePrograms();
+        gbufferBridge.configureFramebuffers(0, 0, 0, ShaderGbufferBridge.DEFAULT_SHADOW_RESOLUTION);
+        gbufferMainColorTex = 0;
+        gbufferMainDepthTex = 0;
+        gbufferDepthTex1 = 0;
+        if (resetGl) {
+            gbufferGl.reset();
+        }
+        if (clearFrame && hostFrame != null && hostFrame.address() != 0L) {
+            hostFrame.putInt(HostAbi.HF_GBUFFER_FBO, 0);
+            hostFrame.putInt(HostAbi.HF_SHADOW_FBO, 0);
+            hostFrame.putInt(HostAbi.HF_DEPTHTEX1, 0);
+        }
+        syncGbufferBridgeListener(false);
+    }
+
+    private void syncGbufferBridgeListener(boolean enabled) {
+        Object adapter = this.bridgeAdapter;
+        if (bridgeInstalled && adapter instanceof BridgeAdapter) {
+            ((BridgeAdapter) adapter).setGbufferEnabled(enabled);
+        }
+    }
+
     /** Serializes a compact RFC 8259 JSON snapshot of this runtime's state. */
     public String toStatusJson() {
         StringBuilder sb = new StringBuilder(384);
@@ -3270,6 +3352,7 @@ public final class HostCoreRuntime {
     public WorldIdMap17 worldIdMap17() { return worldIdMap17; }
     public InputDpiNormalizer inputNormalizer() { return inputNormalizer; }
     public RenderFrameSync renderFrameSync() { return renderFrameSync; }
+    public ShaderGbufferBridge gbufferBridge() { return gbufferBridge; }
     public SoundCommandQueue soundQueue() { return soundQueue; }
     public SoundCommandQueue.SoundPlayer soundPlayer() { return soundPlayer; }
     public int activeScreenPlayer() { return activeScreenPlayer; }
@@ -3424,7 +3507,135 @@ public final class HostCoreRuntime {
      * {@link HostCoreRuntime} can be loaded (for example during {@code --self-test})
      * before the bridge JAR is linked onto the bootstrap classpath.
      */
-    private static final class BridgeAdapter implements MarrowBridge.Dispatcher, MarrowBridge.Hooks17, MarrowBridge.ErrorSink {
+    private static final class LazyGbufferGlCallbacks implements ShaderGbufferBridge.GlCallbacks {
+        private final int mcVersion;
+        private final HostDiagRing diag;
+        private volatile ShaderGbufferBridge.GlCallbacks delegate;
+        private boolean bindAttempted;
+        private boolean boundWithClient;
+
+        LazyGbufferGlCallbacks(int mcVersion, HostDiagRing diag) {
+            this.mcVersion = mcVersion;
+            this.diag = diag;
+        }
+
+        synchronized void ensureBound(Object clientInstance) {
+            boolean hasClient = clientInstance != null;
+            if (delegate != null && boundWithClient) {
+                return;
+            }
+            if (bindAttempted && (!hasClient || boundWithClient)) {
+                return;
+            }
+            bindAttempted = true;
+            if (hasClient) {
+                boundWithClient = true;
+            }
+            ClassLoader cl = hasClient
+                ? clientInstance.getClass().getClassLoader()
+                : Thread.currentThread().getContextClassLoader();
+            ShaderGbufferBridge.GlCallbacks bound = mcVersion == HostAbi.MC_1_7_10
+                ? ShaderGbufferBridge.Lwjgl2GlCallbacks.bind(cl, diag)
+                : ShaderGbufferBridge.Lwjgl3GlCallbacks.bind(cl, diag);
+            if (bound != null) {
+                delegate = bound;
+            }
+        }
+
+        synchronized void reset() {
+            delegate = null;
+            bindAttempted = false;
+            boundWithClient = false;
+        }
+
+        @Override
+        public void bindFramebuffer(int target, int framebuffer) {
+            ShaderGbufferBridge.GlCallbacks d = delegate;
+            if (d != null) {
+                d.bindFramebuffer(target, framebuffer);
+            }
+        }
+
+        @Override
+        public void drawBuffers(int[] buffers) {
+            ShaderGbufferBridge.GlCallbacks d = delegate;
+            if (d != null) {
+                d.drawBuffers(buffers);
+            }
+        }
+
+        @Override
+        public void useProgram(int program) {
+            ShaderGbufferBridge.GlCallbacks d = delegate;
+            if (d != null) {
+                d.useProgram(program);
+            }
+        }
+
+        @Override
+        public void viewport(int x, int y, int width, int height) {
+            ShaderGbufferBridge.GlCallbacks d = delegate;
+            if (d != null) {
+                d.viewport(x, y, width, height);
+            }
+        }
+
+        @Override
+        public void activeTexture(int textureUnit) {
+            ShaderGbufferBridge.GlCallbacks d = delegate;
+            if (d != null) {
+                d.activeTexture(textureUnit);
+            }
+        }
+
+        @Override
+        public void bindTexture2D(int texture) {
+            ShaderGbufferBridge.GlCallbacks d = delegate;
+            if (d != null) {
+                d.bindTexture2D(texture);
+            }
+        }
+
+        @Override
+        public void blitDepth(int srcFbo, int dstFbo, int srcWidth, int srcHeight, int dstWidth, int dstHeight) {
+            ShaderGbufferBridge.GlCallbacks d = delegate;
+            if (d != null) {
+                d.blitDepth(srcFbo, dstFbo, srcWidth, srcHeight, dstWidth, dstHeight);
+            }
+        }
+
+        @Override
+        public int getBoundFramebuffer() {
+            ShaderGbufferBridge.GlCallbacks d = delegate;
+            return d != null ? d.getBoundFramebuffer() : 0;
+        }
+
+        @Override
+        public int getBoundProgram() {
+            ShaderGbufferBridge.GlCallbacks d = delegate;
+            return d != null ? d.getBoundProgram() : 0;
+        }
+
+        @Override
+        public boolean getViewport(int[] out4) {
+            ShaderGbufferBridge.GlCallbacks d = delegate;
+            return d != null && d.getViewport(out4);
+        }
+    }
+
+    private static int classifyGbufferRenderType(Object renderTypeOrName, boolean shadowPass) {
+        String name = String.valueOf(renderTypeOrName);
+        int stage = ShaderGbufferBridge.classifyRenderTypeName(name, shadowPass);
+        if (stage == ShaderGbufferBridge.STAGE_NONE && "OPAQUE".equalsIgnoreCase(name.trim())) {
+            return shadowPass
+                ? ShaderGbufferBridge.STAGE_SHADOW_SOLID
+                : ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN;
+        }
+        return stage;
+    }
+
+    private static final class BridgeAdapter
+        implements MarrowBridge.Dispatcher, MarrowBridge.Hooks17, MarrowBridge.GbufferListener, MarrowBridge.ErrorSink {
         private final HostCoreRuntime rt;
 
         BridgeAdapter(HostCoreRuntime rt) {
@@ -3435,9 +3646,23 @@ public final class HostCoreRuntime {
             MarrowBridge.errorSink = this;
             MarrowBridge.dispatcher = this;
             MarrowBridge.hooks17 = this;
+            if (rt.gbufferBridge.isEnabled()) {
+                MarrowBridge.setGbufferListener(this);
+            }
+        }
+
+        void setGbufferEnabled(boolean enabled) {
+            if (enabled) {
+                MarrowBridge.setGbufferListener(this);
+            } else if (MarrowBridge.gbufferListener == this) {
+                MarrowBridge.setGbufferListener(null);
+            }
         }
 
         void uninstall() {
+            if (MarrowBridge.gbufferListener == this) {
+                MarrowBridge.setGbufferListener(null);
+            }
             if (MarrowBridge.dispatcher == this) {
                 MarrowBridge.dispatcher = null;
             }
@@ -3448,6 +3673,31 @@ public final class HostCoreRuntime {
                 MarrowBridge.errorSink = null;
             }
             MarrowBridge.activeHooksMask = 0L;
+        }
+
+        @Override
+        public void onGbufferPhase(int stage, boolean enter) {
+            if (enter) {
+                rt.gbufferBridge.beginStage(stage);
+            } else {
+                rt.gbufferBridge.endStage();
+            }
+        }
+
+        @Override
+        public void onGbufferRenderType(Object renderTypeOrName, boolean enter) {
+            if (renderTypeOrName == null) {
+                return;
+            }
+            int stage = classifyGbufferRenderType(renderTypeOrName, rt.gbufferBridge.isInShadowPass());
+            if (stage == ShaderGbufferBridge.STAGE_NONE) {
+                return;
+            }
+            if (enter) {
+                rt.gbufferBridge.beginStage(stage);
+            } else {
+                rt.gbufferBridge.endStage();
+            }
         }
 
         static void publishAddresses(long frameAddr, DualSpscRing.DualDomainRings rings, long activeMask) {
@@ -3493,6 +3743,9 @@ public final class HostCoreRuntime {
         public void onInit(Object mc, int versionTag) {
             if (mc != null) {
                 rt.lastClientInstance = mc;
+                if (rt.gbufferBridge.isEnabled()) {
+                    rt.gbufferGl.ensureBound(mc);
+                }
             }
             if (rt.backend.isBound() && !rt.initialized) {
                 rt.init(0L);

@@ -95,6 +95,7 @@ public final class MinecraftAdapter26Test {
                 cur.uninstall();
             }
             MarrowBridge.setBridge26(null);
+            MarrowBridge.setGbufferListener(null);
             MarrowBridge.fogOverrideRgba = 0;
         }
         System.out.println("[MinecraftAdapter26Test] passed=" + passed + " failed=" + failed
@@ -131,6 +132,8 @@ public final class MinecraftAdapter26Test {
             Mc26PatchPlan.CLS_BUILT_IN_REGISTRIES,
             Mc26PatchPlan.CLS_MODEL_MANAGER,
             Mc26PatchPlan.CLS_FOG_RENDERER,
+            Mc26PatchPlan.CLS_SKY_RENDERER,
+            Mc26PatchPlan.CLS_CLOUD_RENDERER,
             Mc26PatchPlan.CLS_PACK_REPOSITORY
         ));
         check(Mc26PatchPlan.targetClasses().containsAll(expectedOwners), "all expected vanilla 26.1.2 owners present");
@@ -160,6 +163,15 @@ public final class MinecraftAdapter26Test {
         Set<String> serverTargets = Mc26PatchPlan.targetClasses(true);
         check(!serverTargets.contains(Mc26PatchPlan.CLS_MINECRAFT), "server plan excludes Minecraft");
         check(!serverTargets.contains(Mc26PatchPlan.CLS_CHUNK_SECTIONS_TO_RENDER), "server plan excludes ChunkSectionsToRender");
+        check(!serverTargets.contains(Mc26PatchPlan.CLS_SKY_RENDERER), "server plan excludes SkyRenderer");
+        check(!serverTargets.contains(Mc26PatchPlan.CLS_CLOUD_RENDERER), "server plan excludes CloudRenderer");
+        checkEq(6, Mc26PatchPlan.gbufferHooks().size(), "Mc26PatchPlan declares 6 client-only gbuffer hooks");
+        List<MethodHook> csrHooks = Mc26PatchPlan.hooksFor(Mc26PatchPlan.CLS_CHUNK_SECTIONS_TO_RENDER, false, false, false);
+        checkEq(3, csrHooks.size(), "ChunkSectionsToRender has HEAD_VETO + 2 gbuffer hooks");
+        check(csrHooks.get(0).point == Point.HEAD_VETO
+            && csrHooks.get(1).point == Point.HEAD && Mc26PatchPlan.isGbufferHook(csrHooks.get(1))
+            && csrHooks.get(2).point == Point.TAIL && Mc26PatchPlan.isGbufferHook(csrHooks.get(2)),
+            "ChunkSectionsToRender gbuffer HEAD/TAIL follow HEAD_VETO");
         check(serverTargets.contains(Mc26PatchPlan.CLS_MINECRAFT_SERVER), "server plan includes MinecraftServer");
         check(serverTargets.contains(Mc26PatchPlan.CLS_SERVER_LEVEL), "server plan includes ServerLevel");
         check(serverTargets.contains(Mc26PatchPlan.CLS_LEVEL), "server plan includes Level");
@@ -306,6 +318,9 @@ public final class MinecraftAdapter26Test {
                             check(Mc26PatchPlan.BRIDGE_OWNER.equals(dh.targetOwner)
                                 && Mc26PatchPlan.BRIDGE_OWNER.equals(bh.targetOwner),
                                 "PackRepository hook targets bootstrap MarrowBridge in both modes");
+                        } else if (Mc26PatchPlan.isGbufferHook(dh)) {
+                            check(Mc26PatchPlan.isGbufferHook(bh),
+                                "G-buffer hook targets bootstrap MarrowBridge in both modes: " + dh.targetName);
                         } else {
                             check(Mc26PatchPlan.ADAPTER_OWNER.equals(dh.targetOwner),
                                 "direct hook targets ADAPTER_OWNER: " + dh.targetName);
@@ -1057,6 +1072,31 @@ public final class MinecraftAdapter26Test {
                 }
                 realHooksChecked++;
             }
+
+            // Verify every client-only G-buffer hook individually against its real 26.1.2 owner class.
+            String[] gbOwners = {
+                Mc26PatchPlan.CLS_CHUNK_SECTIONS_TO_RENDER,
+                Mc26PatchPlan.CLS_SKY_RENDERER,
+                Mc26PatchPlan.CLS_CLOUD_RENDERER
+            };
+            int gbMatched = 0;
+            for (String gbOwner : gbOwners) {
+                byte[] orig = origByOwner.get(gbOwner);
+                check(orig != null, "real 26.1.2 jar contains " + gbOwner);
+                if (orig == null) {
+                    continue;
+                }
+                for (MethodHook h : Mc26PatchPlan.hooksFor(gbOwner, false, false, false)) {
+                    if (!Mc26PatchPlan.isGbufferHook(h)) {
+                        continue;
+                    }
+                    byte[] single = ClassFilePatcherV2.patch(orig, Collections.singletonList(h));
+                    check(single != null && single.length > orig.length - 16,
+                        "single gbuffer hook patches " + gbOwner + "." + h.methodName + " (" + h.point + ")");
+                    gbMatched++;
+                }
+            }
+            checkEq(6, gbMatched, "all 6 real 26.1.2 gbuffer hooks matched individually");
 
             // Patch every target class with the full client/combined hook list and verify with ClassFile.of().verify().
             for (Map.Entry<String, byte[]> e : origByOwner.entrySet()) {

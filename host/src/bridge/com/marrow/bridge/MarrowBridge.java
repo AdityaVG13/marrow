@@ -36,6 +36,7 @@ public final class MarrowBridge {
     public static volatile ExtraDispatcher extraDispatcher;
     public static volatile Bridge26 bridge26;
     public static volatile Hooks17 hooks17;
+    public static volatile GbufferListener gbufferListener;
     public static volatile ErrorSink errorSink;
 
     private static final AtomicLong ERROR_COUNT = new AtomicLong();
@@ -253,6 +254,12 @@ public final class MarrowBridge {
         }
     }
 
+    /** Optional listener for G-buffer and render-type stage transitions. */
+    public interface GbufferListener {
+        default void onGbufferPhase(int stage, boolean enter) {}
+        default void onGbufferRenderType(Object renderTypeOrName, boolean enter) {}
+    }
+
     private MarrowBridge() {}
 
     public static boolean isInteractCancelled(int outFlags) {
@@ -270,6 +277,48 @@ public final class MarrowBridge {
     public static void resetErrorsForTest() {
         ERROR_COUNT.set(0L);
         lastError = null;
+    }
+
+    /** Installs or clears the optional {@link GbufferListener} (leave {@code null} when shaders are off). */
+    public static void setGbufferListener(GbufferListener listener) {
+        gbufferListener = listener;
+    }
+
+    /** Bootstrap trampoline for canonical G-buffer and shadow stage transitions. */
+    public static void onGbufferPhase(int stage, boolean enter) {
+        GbufferListener l = gbufferListener;
+        if (l == null) {
+            return;
+        }
+        try {
+            l.onGbufferPhase(stage, enter);
+        } catch (Throwable t) {
+            reportError("onGbufferPhase", t);
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+        }
+    }
+
+    /** Bootstrap trampoline for Minecraft 1.7.10 terrain render pass ({@code 0 -> 14}, non-zero {@code -> 23}). */
+    public static void onGbufferTerrainPass(int pass, boolean enter) {
+        onGbufferPhase(pass == 0 ? 14 : 23, enter);
+    }
+
+    /** Bootstrap trampoline for dynamic {@code RenderType} or {@code ChunkSectionLayerGroup} stage transitions. */
+    public static void onGbufferRenderType(Object renderTypeOrName, boolean enter) {
+        GbufferListener l = gbufferListener;
+        if (l == null) {
+            return;
+        }
+        try {
+            l.onGbufferRenderType(renderTypeOrName, enter);
+        } catch (Throwable t) {
+            reportError("onGbufferRenderType", t);
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+        }
     }
 
     /** Installs or clears the optional {@link ExtraDispatcher} for render and input callbacks. */

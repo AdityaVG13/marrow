@@ -17,6 +17,1497 @@ priv const PR_GL_NEAREST: i32 = 0x2600i32
 priv const PR_GL_LINEAR: i32 = 0x2601i32
 priv const PR_GL_CLAMP_TO_EDGE: i32 = 0x812Fi32
 priv const PR_GL_REPEAT: i32 = 0x2901i32
+priv const PR_GL_LINEAR_MIPMAP_LINEAR: i32 = 0x2703i32
+
+// Custom `uniform.*` / `variable.*` bytecode evaluator (parsed once in `init`, zero per-frame
+// string parsing or heap allocation, matching OptiFine/Iris `shaders.properties` expressions).
+
+priv const PR_CU_TY_FLOAT: u8 = 0u8
+priv const PR_CU_TY_INT: u8 = 1u8
+priv const PR_CU_TY_BOOL: u8 = 2u8
+priv const PR_CU_TY_VEC2: u8 = 3u8
+priv const PR_CU_TY_VEC3: u8 = 4u8
+priv const PR_CU_TY_VEC4: u8 = 5u8
+
+priv const PR_CU_OP_CONST: u8 = 1u8
+priv const PR_CU_OP_SLOT: u8 = 2u8
+priv const PR_CU_OP_BUILTIN: u8 = 3u8
+priv const PR_CU_OP_MAT4: u8 = 4u8
+priv const PR_CU_OP_NEG: u8 = 10u8
+priv const PR_CU_OP_NOT: u8 = 11u8
+priv const PR_CU_OP_ADD: u8 = 12u8
+priv const PR_CU_OP_SUB: u8 = 13u8
+priv const PR_CU_OP_MUL: u8 = 14u8
+priv const PR_CU_OP_DIV: u8 = 15u8
+priv const PR_CU_OP_MOD: u8 = 16u8
+priv const PR_CU_OP_LT: u8 = 17u8
+priv const PR_CU_OP_LE: u8 = 18u8
+priv const PR_CU_OP_GT: u8 = 19u8
+priv const PR_CU_OP_GE: u8 = 20u8
+priv const PR_CU_OP_EQ: u8 = 21u8
+priv const PR_CU_OP_NE: u8 = 22u8
+priv const PR_CU_OP_AND: u8 = 23u8
+priv const PR_CU_OP_OR: u8 = 24u8
+priv const PR_CU_OP_CALL: u8 = 30u8
+
+priv const PR_CU_FN_VEC2: u32 = 0u32
+priv const PR_CU_FN_VEC3: u32 = 1u32
+priv const PR_CU_FN_VEC4: u32 = 2u32
+priv const PR_CU_FN_CLAMP: u32 = 3u32
+priv const PR_CU_FN_MIN: u32 = 4u32
+priv const PR_CU_FN_MAX: u32 = 5u32
+priv const PR_CU_FN_ABS: u32 = 6u32
+priv const PR_CU_FN_FLOOR: u32 = 7u32
+priv const PR_CU_FN_CEIL: u32 = 8u32
+priv const PR_CU_FN_FRACT: u32 = 9u32
+priv const PR_CU_FN_SQRT: u32 = 10u32
+priv const PR_CU_FN_POW: u32 = 11u32
+priv const PR_CU_FN_EXP: u32 = 12u32
+priv const PR_CU_FN_LOG: u32 = 13u32
+priv const PR_CU_FN_LOG2: u32 = 14u32
+priv const PR_CU_FN_LOG10: u32 = 15u32
+priv const PR_CU_FN_SIN: u32 = 16u32
+priv const PR_CU_FN_COS: u32 = 17u32
+priv const PR_CU_FN_TAN: u32 = 18u32
+priv const PR_CU_FN_ASIN: u32 = 19u32
+priv const PR_CU_FN_ACOS: u32 = 20u32
+priv const PR_CU_FN_ATAN: u32 = 21u32
+priv const PR_CU_FN_FMOD: u32 = 22u32
+priv const PR_CU_FN_SIGN: u32 = 23u32
+priv const PR_CU_FN_ROUND: u32 = 24u32
+priv const PR_CU_FN_MIX: u32 = 25u32
+priv const PR_CU_FN_SMOOTHSTEP: u32 = 26u32
+priv const PR_CU_FN_EQUALS: u32 = 27u32
+priv const PR_CU_FN_IN: u32 = 28u32
+priv const PR_CU_FN_IF: u32 = 29u32
+priv const PR_CU_FN_SMOOTH: u32 = 30u32
+priv const PR_CU_FN_RANDOM: u32 = 31u32
+priv const PR_CU_FN_TORAD: u32 = 32u32
+priv const PR_CU_FN_TODEG: u32 = 33u32
+priv const PR_CU_FN_STEP: u32 = 34u32
+priv const PR_CU_FN_LENGTH: u32 = 35u32
+priv const PR_CU_FN_DOT: u32 = 36u32
+priv const PR_CU_FN_NORMALIZE: u32 = 37u32
+
+@derive(Copy)
+priv struct PrCuOp {
+    pub tag: u8
+    pub a: u32
+    pub b: u32
+    pub val: f64
+}
+
+@derive(Copy)
+priv struct PrCuVal {
+    pub v: [f64; 4]
+    pub dims: u8
+}
+
+priv struct PrCustomUniform {
+    pub name: str
+    pub kind: u8
+    pub is_uniform: bool
+    pub is_last_def: bool
+    pub ops: Vec<PrCuOp>
+}
+
+@derive(Copy, Eq)
+priv struct PrCuParser {
+    pub pos: u64
+    pub depth: u32
+    pub next_anon_smooth: i32
+    pub ok: bool
+}
+
+priv fn pr_cu_scalar(x: f64) -> PrCuVal {
+    let sx: f64 = if std.f64.is_finite(x) { x } else { 0.0f64 }
+    PrCuVal { v: [sx, sx, sx, sx], dims: 1u8 }
+}
+
+priv fn pr_cu_vec(x: f64, y: f64, z: f64, w: f64, dims: u8) -> PrCuVal {
+    PrCuVal {
+        v: [
+            if std.f64.is_finite(x) { x } else { 0.0f64 },
+            if std.f64.is_finite(y) { y } else { 0.0f64 },
+            if std.f64.is_finite(z) { z } else { 0.0f64 },
+            if std.f64.is_finite(w) { w } else { 0.0f64 },
+        ],
+        dims: dims,
+    }
+}
+
+priv fn pr_cu_comp(val: PrCuVal, c: u8) -> f64 {
+    if val.dims <= 1u8 {
+        val.v[0u64]
+    } else if c < 4u8 {
+        val.v[c.to_u64()]
+    } else {
+        0.0f64
+    }
+}
+
+priv fn pr_cu_skip_ws(raw: [u8], mut p: PrCuParser) {
+    while p.pos < raw.len() {
+        let c: u8 = raw[p.pos]
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            p.pos += 1u64
+        } else {
+            break
+        }
+    }
+}
+
+priv fn pr_cu_is_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+priv fn pr_cu_parse_number(raw: [u8], mut p: PrCuParser) -> f64 {
+    let n: u64 = raw.len()
+    let start: u64 = p.pos
+    let int_part: f64 = 0.0f64
+    let saw_digit: bool = false
+    while p.pos < n && pr_cu_is_digit(raw[p.pos]) {
+        int_part = int_part * 10.0f64 + (raw[p.pos] - '0').to_f64()
+        saw_digit = true
+        p.pos += 1u64
+    }
+    let frac_part: f64 = 0.0f64
+    if p.pos < n && raw[p.pos] == '.' {
+        p.pos += 1u64
+        let scale: f64 = 0.1f64
+        while p.pos < n && pr_cu_is_digit(raw[p.pos]) {
+            frac_part += (raw[p.pos] - '0').to_f64() * scale
+            scale *= 0.1f64
+            saw_digit = true
+            p.pos += 1u64
+        }
+    }
+    if !saw_digit || p.pos == start {
+        p.ok = false
+        return 0.0f64
+    }
+    let out: f64 = int_part + frac_part
+    if p.pos < n && (raw[p.pos] == 'e' || raw[p.pos] == 'E') {
+        p.pos += 1u64
+        let exp_neg: bool = false
+        if p.pos < n && (raw[p.pos] == '-' || raw[p.pos] == '+') {
+            exp_neg = raw[p.pos] == '-'
+            p.pos += 1u64
+        }
+        let exp_val: f64 = 0.0f64
+        let saw_e: bool = false
+        while p.pos < n && pr_cu_is_digit(raw[p.pos]) {
+            exp_val = exp_val * 10.0f64 + (raw[p.pos] - '0').to_f64()
+            saw_e = true
+            p.pos += 1u64
+        }
+        if saw_e && exp_val <= 300.0f64 {
+            let signed_e: f64 = if exp_neg { 0.0f64 - exp_val } else { exp_val }
+            out *= std.f64.pow(10.0f64, signed_e)
+        }
+    }
+    if p.pos < n && (raw[p.pos] == 'f' || raw[p.pos] == 'F' || raw[p.pos] == 'u' || raw[p.pos] == 'U') {
+        p.pos += 1u64
+    }
+    if std.f64.is_finite(out) { out } else { 0.0f64 }
+}
+
+priv fn pr_cu_lookup_fn(name: str) -> Option<u32> {
+    if name == "vec2" { .Some(PR_CU_FN_VEC2) }
+    else if name == "vec3" { .Some(PR_CU_FN_VEC3) }
+    else if name == "vec4" { .Some(PR_CU_FN_VEC4) }
+    else if name == "clamp" { .Some(PR_CU_FN_CLAMP) }
+    else if name == "min" { .Some(PR_CU_FN_MIN) }
+    else if name == "max" { .Some(PR_CU_FN_MAX) }
+    else if name == "abs" { .Some(PR_CU_FN_ABS) }
+    else if name == "floor" { .Some(PR_CU_FN_FLOOR) }
+    else if name == "ceil" { .Some(PR_CU_FN_CEIL) }
+    else if name == "fract" || name == "frac" { .Some(PR_CU_FN_FRACT) }
+    else if name == "sqrt" { .Some(PR_CU_FN_SQRT) }
+    else if name == "pow" { .Some(PR_CU_FN_POW) }
+    else if name == "exp" { .Some(PR_CU_FN_EXP) }
+    else if name == "log" || name == "ln" { .Some(PR_CU_FN_LOG) }
+    else if name == "log2" { .Some(PR_CU_FN_LOG2) }
+    else if name == "log10" { .Some(PR_CU_FN_LOG10) }
+    else if name == "sin" { .Some(PR_CU_FN_SIN) }
+    else if name == "cos" { .Some(PR_CU_FN_COS) }
+    else if name == "tan" { .Some(PR_CU_FN_TAN) }
+    else if name == "asin" { .Some(PR_CU_FN_ASIN) }
+    else if name == "acos" { .Some(PR_CU_FN_ACOS) }
+    else if name == "atan" || name == "atan2" { .Some(PR_CU_FN_ATAN) }
+    else if name == "fmod" || name == "mod" { .Some(PR_CU_FN_FMOD) }
+    else if name == "sign" { .Some(PR_CU_FN_SIGN) }
+    else if name == "round" { .Some(PR_CU_FN_ROUND) }
+    else if name == "mix" || name == "lerp" { .Some(PR_CU_FN_MIX) }
+    else if name == "smoothstep" { .Some(PR_CU_FN_SMOOTHSTEP) }
+    else if name == "equals" { .Some(PR_CU_FN_EQUALS) }
+    else if name == "in" { .Some(PR_CU_FN_IN) }
+    else if name == "if" { .Some(PR_CU_FN_IF) }
+    else if name == "smooth" { .Some(PR_CU_FN_SMOOTH) }
+    else if name == "random" { .Some(PR_CU_FN_RANDOM) }
+    else if name == "torad" || name == "radians" { .Some(PR_CU_FN_TORAD) }
+    else if name == "todeg" || name == "degrees" { .Some(PR_CU_FN_TODEG) }
+    else if name == "step" { .Some(PR_CU_FN_STEP) }
+    else if name == "length" { .Some(PR_CU_FN_LENGTH) }
+    else if name == "dot" { .Some(PR_CU_FN_DOT) }
+    else if name == "normalize" { .Some(PR_CU_FN_NORMALIZE) }
+    else { .None }
+}
+
+priv fn pr_cu_lookup_mat4(name: str) -> Option<u32> {
+    if name == "gbufferModelView" { .Some(0u32) }
+    else if name == "gbufferModelViewInverse" { .Some(1u32) }
+    else if name == "gbufferProjection" { .Some(2u32) }
+    else if name == "gbufferProjectionInverse" { .Some(3u32) }
+    else if name == "gbufferPreviousModelView" { .Some(4u32) }
+    else if name == "gbufferPreviousProjection" { .Some(5u32) }
+    else if name == "shadowModelView" { .Some(6u32) }
+    else if name == "shadowModelViewInverse" { .Some(7u32) }
+    else if name == "shadowProjection" { .Some(8u32) }
+    else if name == "shadowProjectionInverse" { .Some(9u32) }
+    else { .None }
+}
+
+priv fn pr_cu_lookup_builtin(name: str) -> u32 {
+    if name == "viewWidth" { 1u32 }
+    else if name == "viewHeight" { 2u32 }
+    else if name == "aspectRatio" { 3u32 }
+    else if name == "frameTime" { 4u32 }
+    else if name == "frameTimeCounter" { 5u32 }
+    else if name == "frameCounter" { 6u32 }
+    else if name == "worldTime" { 7u32 }
+    else if name == "worldDay" { 8u32 }
+    else if name == "rainStrength" { 9u32 }
+    else if name == "wetness" { 10u32 }
+    else if name == "nightVision" { 11u32 }
+    else if name == "blindness" { 12u32 }
+    else if name == "darknessFactor" { 13u32 }
+    else if name == "sunAngle" { 14u32 }
+    else if name == "shadowAngle" { 15u32 }
+    else if name == "eyeAltitude" { 16u32 }
+    else if name == "centerDepthSmooth" { 17u32 }
+    else if name == "near" { 18u32 }
+    else if name == "far" { 19u32 }
+    else if name == "isEyeInWater" { 20u32 }
+    else if name == "moonPhase" { 21u32 }
+    else if name == "sunPosition" { 22u32 }
+    else if name == "moonPosition" { 23u32 }
+    else if name == "shadowLightPosition" { 24u32 }
+    else if name == "upPosition" { 25u32 }
+    else if name == "cameraPosition" { 26u32 }
+    else if name == "previousCameraPosition" { 27u32 }
+    else if name == "fogColor" { 28u32 }
+    else if name == "skyColor" { 29u32 }
+    else if name == "eyeBrightness" { 30u32 }
+    else if name == "eyeBrightnessSmooth" { 31u32 }
+    else if name == "is_alive" { 32u32 }
+    else if name == "currentPlayerHealth" { 33u32 }
+    else if name == "maxPlayerHealth" { 34u32 }
+    else if name == "biome_precipitation" { 35u32 }
+    else if name == "screenBrightness" { 36u32 }
+    else { 0u32 }
+}
+
+priv fn pr_cu_find_slot(defs: [PrCustomUniform], name: str) -> Option<u32> {
+    let i: u64 = defs.len()
+    while i > 0u64 {
+        i -= 1u64
+        if defs[i].name == name {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+priv fn pr_cu_swizzle_index(c: u8) -> u32 {
+    if c == 'x' || c == 'r' || c == 's' { 0u32 }
+    else if c == 'y' || c == 'g' || c == 't' { 1u32 }
+    else if c == 'z' || c == 'b' || c == 'p' { 2u32 }
+    else if c == 'w' || c == 'a' || c == 'q' { 3u32 }
+    else { 255u32 }
+}
+
+priv fn pr_cu_parse_primary(
+    raw: [u8],
+    defs: [PrCustomUniform],
+    mut p: PrCuParser,
+    mut ops: Vec<PrCuOp>,
+) {
+    if !p.ok {
+        return
+    }
+    pr_cu_skip_ws(raw, mut p)
+    let n: u64 = raw.len()
+    if p.pos >= n {
+        p.ok = false
+        return
+    }
+    let c: u8 = raw[p.pos]
+    if c == '(' {
+        if p.depth >= 48u32 {
+            p.ok = false
+            return
+        }
+        p.pos += 1u64
+        p.depth += 1u32
+        pr_cu_parse_or(raw, defs, mut p, mut ops)
+        p.depth -= 1u32
+        pr_cu_skip_ws(raw, mut p)
+        if p.pos >= n || raw[p.pos] != ')' {
+            p.ok = false
+            return
+        }
+        p.pos += 1u64
+        return
+    }
+    if pr_cu_is_digit(c) || (c == '.' && p.pos + 1u64 < n && pr_cu_is_digit(raw[p.pos + 1u64])) {
+        let num: f64 = pr_cu_parse_number(raw, mut p)
+        ops.push(PrCuOp { tag: PR_CU_OP_CONST, a: 0u32, b: 0u32, val: num })
+        return
+    }
+    if is_glsl_ident_start(c) {
+        let start: u64 = p.pos
+        let end: u64 = pl_scan_ident_end(raw, start, n)
+        p.pos = end
+        let name: str = std.text.from_utf8_lossy(raw[start..end])
+        if name == "true" {
+            ops.push(PrCuOp { tag: PR_CU_OP_CONST, a: 0u32, b: 0u32, val: 1.0f64 })
+            return
+        }
+        if name == "false" {
+            ops.push(PrCuOp { tag: PR_CU_OP_CONST, a: 0u32, b: 0u32, val: 0.0f64 })
+            return
+        }
+        if name == "pi" || name == "PI" {
+            ops.push(PrCuOp { tag: PR_CU_OP_CONST, a: 0u32, b: 0u32, val: std.f64.PI })
+            return
+        }
+        pr_cu_skip_ws(raw, mut p)
+        if p.pos < n && raw[p.pos] == '(' {
+            let fn_id: u32 = match pr_cu_lookup_fn(name) {
+                .Some(fid) => fid,
+                .None => {
+                    p.ok = false
+                    return
+                },
+            }
+            if p.depth >= 48u32 {
+                p.ok = false
+                return
+            }
+            p.pos += 1u64
+            p.depth += 1u32
+            let argc: u32 = 0u32
+            pr_cu_skip_ws(raw, mut p)
+            if p.pos < n && raw[p.pos] != ')' {
+                loop {
+                    if argc >= 64u32 {
+                        p.ok = false
+                        break
+                    }
+                    pr_cu_parse_or(raw, defs, mut p, mut ops)
+                    argc += 1u32
+                    if !p.ok {
+                        break
+                    }
+                    pr_cu_skip_ws(raw, mut p)
+                    if p.pos < n && raw[p.pos] == ',' {
+                        p.pos += 1u64
+                    } else {
+                        break
+                    }
+                }
+            }
+            p.depth -= 1u32
+            pr_cu_skip_ws(raw, mut p)
+            if p.pos >= n || raw[p.pos] != ')' {
+                p.ok = false
+                return
+            }
+            p.pos += 1u64
+            let extra_val: f64 = 0.0f64
+            if fn_id == PR_CU_FN_SMOOTH && argc == 3u32 {
+                extra_val = p.next_anon_smooth.to_f64()
+                p.next_anon_smooth -= 1i32
+            }
+            ops.push(PrCuOp { tag: PR_CU_OP_CALL, a: fn_id, b: argc, val: extra_val })
+            return
+        }
+
+        // Optional `.col.row` matrix indexing (for example `gbufferProjection.1.1`).
+        if pr_cu_lookup_mat4(name) is .Some(mid) {
+            let elem: u32 = 0u32
+            if p.pos + 3u64 < n && raw[p.pos] == '.' && pr_cu_is_digit(raw[p.pos + 1u64])
+                && raw[p.pos + 2u64] == '.' && pr_cu_is_digit(raw[p.pos + 3u64])
+            {
+                let col: u32 = (raw[p.pos + 1u64] - '0').to_u32()
+                let row: u32 = (raw[p.pos + 3u64] - '0').to_u32()
+                p.pos += 4u64
+                if col < 4u32 && row < 4u32 {
+                    elem = col * 4u32 + row
+                }
+            }
+            ops.push(PrCuOp { tag: PR_CU_OP_MAT4, a: mid, b: elem, val: 0.0f64 })
+            return
+        }
+
+        // Optional single-component swizzle (`.x`, `.y`, `.z`, `.w`, `.r`, `.g`, `.b`, `.a`).
+        let comp: u32 = 255u32
+        if p.pos + 1u64 < n && raw[p.pos] == '.' && is_glsl_ident_start(raw[p.pos + 1u64]) {
+            let se: u64 = pl_scan_ident_end(raw, p.pos + 1u64, n)
+            if se == p.pos + 2u64 {
+                comp = pr_cu_swizzle_index(raw[p.pos + 1u64])
+            }
+            p.pos = se
+        }
+        if pr_cu_find_slot(defs, name) is .Some(slot) {
+            ops.push(PrCuOp { tag: PR_CU_OP_SLOT, a: slot, b: comp, val: 0.0f64 })
+        } else {
+            let bid: u32 = pr_cu_lookup_builtin(name)
+            ops.push(PrCuOp { tag: PR_CU_OP_BUILTIN, a: bid, b: comp, val: 0.0f64 })
+        }
+        return
+    }
+    p.ok = false
+}
+
+priv fn pr_cu_parse_unary(raw: [u8], defs: [PrCustomUniform], mut p: PrCuParser, mut ops: Vec<PrCuOp>) {
+    pr_cu_skip_ws(raw, mut p)
+    if !p.ok || p.pos >= raw.len() {
+        p.ok = false
+        return
+    }
+    let c: u8 = raw[p.pos]
+    if c == '-' || c == '+' || c == '!' {
+        if p.depth >= 48u32 {
+            p.ok = false
+            return
+        }
+        p.pos += 1u64
+        p.depth += 1u32
+        pr_cu_parse_unary(raw, defs, mut p, mut ops)
+        p.depth -= 1u32
+        if c == '-' {
+            ops.push(PrCuOp { tag: PR_CU_OP_NEG, a: 0u32, b: 0u32, val: 0.0f64 })
+        } else if c == '!' {
+            ops.push(PrCuOp { tag: PR_CU_OP_NOT, a: 0u32, b: 0u32, val: 0.0f64 })
+        }
+        return
+    }
+    pr_cu_parse_primary(raw, defs, mut p, mut ops)
+}
+
+priv fn pr_cu_parse_mul(raw: [u8], defs: [PrCustomUniform], mut p: PrCuParser, mut ops: Vec<PrCuOp>) {
+    pr_cu_parse_unary(raw, defs, mut p, mut ops)
+    while p.ok {
+        pr_cu_skip_ws(raw, mut p)
+        if p.pos >= raw.len() { break }
+        let c: u8 = raw[p.pos]
+        let tag: u8 = if c == '*' { PR_CU_OP_MUL }
+            else if c == '/' { PR_CU_OP_DIV }
+            else if c == '%' { PR_CU_OP_MOD }
+            else { 0u8 }
+        if tag == 0u8 { break }
+        p.pos += 1u64
+        pr_cu_parse_unary(raw, defs, mut p, mut ops)
+        ops.push(PrCuOp { tag: tag, a: 0u32, b: 0u32, val: 0.0f64 })
+    }
+}
+
+priv fn pr_cu_parse_add(raw: [u8], defs: [PrCustomUniform], mut p: PrCuParser, mut ops: Vec<PrCuOp>) {
+    pr_cu_parse_mul(raw, defs, mut p, mut ops)
+    while p.ok {
+        pr_cu_skip_ws(raw, mut p)
+        if p.pos >= raw.len() { break }
+        let c: u8 = raw[p.pos]
+        let tag: u8 = if c == '+' { PR_CU_OP_ADD } else if c == '-' { PR_CU_OP_SUB } else { 0u8 }
+        if tag == 0u8 { break }
+        p.pos += 1u64
+        pr_cu_parse_mul(raw, defs, mut p, mut ops)
+        ops.push(PrCuOp { tag: tag, a: 0u32, b: 0u32, val: 0.0f64 })
+    }
+}
+
+priv fn pr_cu_parse_rel(raw: [u8], defs: [PrCustomUniform], mut p: PrCuParser, mut ops: Vec<PrCuOp>) {
+    pr_cu_parse_add(raw, defs, mut p, mut ops)
+    let n: u64 = raw.len()
+    while p.ok {
+        pr_cu_skip_ws(raw, mut p)
+        if p.pos >= n { break }
+        let tag: u8 = 0u8
+        if p.pos + 1u64 < n && raw[p.pos] == '<' && raw[p.pos + 1u64] == '=' {
+            tag = PR_CU_OP_LE
+            p.pos += 2u64
+        } else if p.pos + 1u64 < n && raw[p.pos] == '>' && raw[p.pos + 1u64] == '=' {
+            tag = PR_CU_OP_GE
+            p.pos += 2u64
+        } else if raw[p.pos] == '<' {
+            tag = PR_CU_OP_LT
+            p.pos += 1u64
+        } else if raw[p.pos] == '>' {
+            tag = PR_CU_OP_GT
+            p.pos += 1u64
+        } else {
+            break
+        }
+        pr_cu_parse_add(raw, defs, mut p, mut ops)
+        ops.push(PrCuOp { tag: tag, a: 0u32, b: 0u32, val: 0.0f64 })
+    }
+}
+
+priv fn pr_cu_parse_eq(raw: [u8], defs: [PrCustomUniform], mut p: PrCuParser, mut ops: Vec<PrCuOp>) {
+    pr_cu_parse_rel(raw, defs, mut p, mut ops)
+    let n: u64 = raw.len()
+    while p.ok {
+        pr_cu_skip_ws(raw, mut p)
+        if p.pos + 1u64 >= n { break }
+        let tag: u8 = if raw[p.pos] == '=' && raw[p.pos + 1u64] == '=' { PR_CU_OP_EQ }
+            else if raw[p.pos] == '!' && raw[p.pos + 1u64] == '=' { PR_CU_OP_NE }
+            else { 0u8 }
+        if tag == 0u8 { break }
+        p.pos += 2u64
+        pr_cu_parse_rel(raw, defs, mut p, mut ops)
+        ops.push(PrCuOp { tag: tag, a: 0u32, b: 0u32, val: 0.0f64 })
+    }
+}
+
+priv fn pr_cu_parse_and(raw: [u8], defs: [PrCustomUniform], mut p: PrCuParser, mut ops: Vec<PrCuOp>) {
+    pr_cu_parse_eq(raw, defs, mut p, mut ops)
+    let n: u64 = raw.len()
+    while p.ok {
+        pr_cu_skip_ws(raw, mut p)
+        if p.pos + 1u64 < n && raw[p.pos] == '&' && raw[p.pos + 1u64] == '&' {
+            p.pos += 2u64
+            pr_cu_parse_eq(raw, defs, mut p, mut ops)
+            ops.push(PrCuOp { tag: PR_CU_OP_AND, a: 0u32, b: 0u32, val: 0.0f64 })
+        } else {
+            break
+        }
+    }
+}
+
+priv fn pr_cu_parse_or(raw: [u8], defs: [PrCustomUniform], mut p: PrCuParser, mut ops: Vec<PrCuOp>) {
+    pr_cu_parse_and(raw, defs, mut p, mut ops)
+    let n: u64 = raw.len()
+    while p.ok {
+        pr_cu_skip_ws(raw, mut p)
+        if p.pos + 1u64 < n && raw[p.pos] == '|' && raw[p.pos + 1u64] == '|' {
+            p.pos += 2u64
+            pr_cu_parse_and(raw, defs, mut p, mut ops)
+            ops.push(PrCuOp { tag: PR_CU_OP_OR, a: 0u32, b: 0u32, val: 0.0f64 })
+        } else {
+            break
+        }
+    }
+}
+
+priv fn pr_cu_parse_type(ty: str) -> Option<u8> {
+    if ty == "float" { .Some(PR_CU_TY_FLOAT) }
+    else if ty == "int" { .Some(PR_CU_TY_INT) }
+    else if ty == "bool" { .Some(PR_CU_TY_BOOL) }
+    else if ty == "vec2" { .Some(PR_CU_TY_VEC2) }
+    else if ty == "vec3" { .Some(PR_CU_TY_VEC3) }
+    else if ty == "vec4" { .Some(PR_CU_TY_VEC4) }
+    else { .None }
+}
+
+priv fn pr_parse_custom_uniforms(extras: [glsl.PropEntry]) -> Vec<PrCustomUniform> {
+    let out: Vec<PrCustomUniform> = Vec.new<PrCustomUniform>()
+    let next_anon: i32 = -1i32
+    let i: u64 = 0u64
+    while i < extras.len() {
+        let key: str = extras[i].key.clone()
+        let is_uni: bool = key.starts_with("uniform.")
+        let is_var: bool = !is_uni && key.starts_with("variable.")
+        if is_uni || is_var {
+            let prefix_len: u64 = if is_uni { 8u64 } else { 9u64 }
+            let kb: [u8] = key
+            if kb.len() > prefix_len {
+                let rest: [u8] = kb[prefix_len..kb.len()]
+                let dot: u64 = std.bytes.find_byte(rest, 0u64, rest.len(), '.')
+                if dot > 0u64 && dot + 1u64 < rest.len() {
+                    let ty_str: str = std.text.from_utf8_lossy(rest[0u64..dot])
+                    let uname: str = std.text.from_utf8_lossy(std.bytes.trim_ascii(rest[dot + 1u64..rest.len()]))
+                    if pr_cu_parse_type(ty_str) is .Some(kind) && !uname.is_empty() {
+                        let raw_val: [u8] = std.bytes.trim_ascii(extras[i].value)
+                        // Strip optional trailing `;` (for example Bliss `uniform.float.snowStorm = 0.0;`).
+                        let vn: u64 = raw_val.len()
+                        while vn > 0u64 && raw_val[vn - 1u64] == ';' {
+                            vn -= 1u64
+                        }
+                        let expr_bytes: [u8] = std.bytes.trim_ascii(raw_val[0u64..vn])
+                        let parser: PrCuParser = PrCuParser {
+                            pos: 0u64,
+                            depth: 0u32,
+                            next_anon_smooth: next_anon,
+                            ok: true,
+                        }
+                        let ops: Vec<PrCuOp> = Vec.new<PrCuOp>()
+                        if expr_bytes.len() > 0u64 {
+                            pr_cu_parse_or(expr_bytes, out.view_of(), mut parser, mut ops)
+                            pr_cu_skip_ws(expr_bytes, mut parser)
+                            if parser.pos != expr_bytes.len() {
+                                parser.ok = false
+                            }
+                        } else {
+                            parser.ok = false
+                        }
+                        next_anon = parser.next_anon_smooth
+                        if parser.ok && ops.len() > 0u64 {
+                            out.push(PrCustomUniform {
+                                name: move uname,
+                                kind: kind,
+                                is_uniform: is_uni,
+                                is_last_def: true,
+                                ops: move ops,
+                            })
+                        }
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    // Mark only the final declaration of each uniform name for GPU upload.
+    let j: u64 = 0u64
+    while j < out.len() {
+        if out[j].is_uniform {
+            let k: u64 = j + 1u64
+            while k < out.len() {
+                if out[k].is_uniform && out[k].name == out[j].name {
+                    out[j].is_last_def = false
+                    break
+                }
+                k += 1u64
+            }
+        }
+        j += 1u64
+    }
+    out
+}
+
+priv fn pr_cu_eval_mat4(frame: gpu.StdUniformFrame, mid: u32, elem: u32) -> f64 {
+    let idx: u64 = if elem < 16u32 { elem.to_u64() } else { 0u64 }
+    let v: f32 = if mid == 0u32 { frame.gbuffer_model_view.m[idx] }
+        else if mid == 1u32 { frame.gbuffer_model_view_inverse.m[idx] }
+        else if mid == 2u32 { frame.gbuffer_projection.m[idx] }
+        else if mid == 3u32 { frame.gbuffer_projection_inverse.m[idx] }
+        else if mid == 4u32 { frame.gbuffer_previous_model_view.m[idx] }
+        else if mid == 5u32 { frame.gbuffer_previous_projection.m[idx] }
+        else if mid == 6u32 { frame.shadow_model_view.m[idx] }
+        else if mid == 7u32 { frame.shadow_model_view_inverse.m[idx] }
+        else if mid == 8u32 { frame.shadow_projection.m[idx] }
+        else if mid == 9u32 { frame.shadow_projection_inverse.m[idx] }
+        else { 0.0f32 }
+    v.to_f64()
+}
+
+priv fn pr_cu_eval_builtin(frame: gpu.StdUniformFrame, bid: u32, comp: u32) -> PrCuVal {
+    let full: PrCuVal = if bid == 1u32 { pr_cu_scalar(frame.view_width.to_f64()) }
+        else if bid == 2u32 { pr_cu_scalar(frame.view_height.to_f64()) }
+        else if bid == 3u32 { pr_cu_scalar(frame.aspect_ratio.to_f64()) }
+        else if bid == 4u32 { pr_cu_scalar(frame.frame_time.to_f64()) }
+        else if bid == 5u32 { pr_cu_scalar(frame.frame_time_counter.to_f64()) }
+        else if bid == 6u32 { pr_cu_scalar(frame.frame_counter.to_f64()) }
+        else if bid == 7u32 { pr_cu_scalar(frame.world_time.to_f64()) }
+        else if bid == 8u32 { pr_cu_scalar(frame.world_day.to_f64()) }
+        else if bid == 9u32 { pr_cu_scalar(frame.rain_strength.to_f64()) }
+        else if bid == 10u32 { pr_cu_scalar(frame.wetness.to_f64()) }
+        else if bid == 11u32 { pr_cu_scalar(frame.night_vision.to_f64()) }
+        else if bid == 12u32 { pr_cu_scalar(frame.blindness.to_f64()) }
+        else if bid == 13u32 { pr_cu_scalar(frame.darkness_factor.to_f64()) }
+        else if bid == 14u32 { pr_cu_scalar(frame.sun_angle.to_f64()) }
+        else if bid == 15u32 { pr_cu_scalar(frame.shadow_angle.to_f64()) }
+        else if bid == 16u32 { pr_cu_scalar(frame.eye_altitude.to_f64()) }
+        else if bid == 17u32 { pr_cu_scalar(frame.center_depth_smooth.to_f64()) }
+        else if bid == 18u32 { pr_cu_scalar(frame.near.to_f64()) }
+        else if bid == 19u32 { pr_cu_scalar(frame.far.to_f64()) }
+        else if bid == 20u32 { pr_cu_scalar(frame.is_eye_in_water.to_f64()) }
+        else if bid == 21u32 { pr_cu_scalar((((frame.world_day % 8i32) + 8i32) % 8i32).to_f64()) }
+        else if bid == 22u32 { pr_cu_vec(frame.sun_position.x.to_f64(), frame.sun_position.y.to_f64(), frame.sun_position.z.to_f64(), 0.0f64, 3u8) }
+        else if bid == 23u32 { pr_cu_vec(frame.moon_position.x.to_f64(), frame.moon_position.y.to_f64(), frame.moon_position.z.to_f64(), 0.0f64, 3u8) }
+        else if bid == 24u32 { pr_cu_vec(frame.shadow_light_position.x.to_f64(), frame.shadow_light_position.y.to_f64(), frame.shadow_light_position.z.to_f64(), 0.0f64, 3u8) }
+        else if bid == 25u32 { pr_cu_vec(frame.up_position.x.to_f64(), frame.up_position.y.to_f64(), frame.up_position.z.to_f64(), 0.0f64, 3u8) }
+        else if bid == 26u32 { pr_cu_vec(frame.camera_position.x.to_f64(), frame.camera_position.y.to_f64(), frame.camera_position.z.to_f64(), 0.0f64, 3u8) }
+        else if bid == 27u32 { pr_cu_vec(frame.previous_camera_position.x.to_f64(), frame.previous_camera_position.y.to_f64(), frame.previous_camera_position.z.to_f64(), 0.0f64, 3u8) }
+        else if bid == 28u32 { pr_cu_vec(frame.fog_color.x.to_f64(), frame.fog_color.y.to_f64(), frame.fog_color.z.to_f64(), 1.0f64, 3u8) }
+        else if bid == 29u32 { pr_cu_vec(frame.sky_color.x.to_f64(), frame.sky_color.y.to_f64(), frame.sky_color.z.to_f64(), 1.0f64, 3u8) }
+        else if bid == 30u32 { pr_cu_vec(frame.eye_brightness[0].to_f64(), frame.eye_brightness[1].to_f64(), 0.0f64, 0.0f64, 2u8) }
+        else if bid == 31u32 { pr_cu_vec(frame.eye_brightness_smooth[0].to_f64(), frame.eye_brightness_smooth[1].to_f64(), 0.0f64, 0.0f64, 2u8) }
+        else if bid == 32u32 { pr_cu_scalar(1.0f64) }
+        else if bid == 33u32 { pr_cu_scalar(1.0f64) }
+        else if bid == 34u32 { pr_cu_scalar(20.0f64) }
+        else if bid == 35u32 { pr_cu_scalar(1.0f64) }
+        else if bid == 36u32 { pr_cu_scalar(0.5f64) }
+        else { pr_cu_scalar(0.0f64) }
+    if comp < 4u32 {
+        pr_cu_scalar(pr_cu_comp(full, comp.to_u8()))
+    } else {
+        full
+    }
+}
+
+priv fn pr_cu_smooth_step(
+    key: i32,
+    target: f64,
+    up_hl: f64,
+    down_hl: f64,
+    dt: f32,
+    mut ids: Vec<i32>,
+    mut vals: Vec<f32>,
+    mut inited: Vec<bool>,
+) -> f64 {
+    let idx: u64 = 0u64
+    let found: bool = false
+    while idx < ids.len() {
+        if ids[idx] == key {
+            found = true
+            break
+        }
+        idx += 1u64
+    }
+    let t32: f32 = if std.f64.is_finite(target) { target.to_f32() } else { 0.0f32 }
+    if !found {
+        ids.push(key)
+        vals.push(t32)
+        inited.push(true)
+        return t32.to_f64()
+    }
+    if !inited[idx] {
+        vals[idx] = t32
+        inited[idx] = true
+        return t32.to_f64()
+    }
+    let cur: f32 = vals[idx]
+    let hl: f32 = if t32 >= cur { up_hl.to_f32() } else { down_hl.to_f32() }
+    let next: f32 = pr_smooth_toward(cur, t32, dt, hl)
+    vals[idx] = next
+    next.to_f64()
+}
+
+priv fn pr_cu_eval_unary_fn(fn_id: u32, x: f64) -> f64 {
+    let r: f64 = if fn_id == PR_CU_FN_ABS { std.f64.abs(x) }
+        else if fn_id == PR_CU_FN_FLOOR { std.f64.floor(x) }
+        else if fn_id == PR_CU_FN_CEIL { std.f64.ceil(x) }
+        else if fn_id == PR_CU_FN_FRACT { std.f64.fract(x) }
+        else if fn_id == PR_CU_FN_SQRT { if x > 0.0f64 { std.f64.sqrt(x) } else { 0.0f64 } }
+        else if fn_id == PR_CU_FN_EXP { std.f64.exp(x) }
+        else if fn_id == PR_CU_FN_LOG { if x > 0.0f64 { std.f64.ln(x) } else { 0.0f64 } }
+        else if fn_id == PR_CU_FN_LOG2 { if x > 0.0f64 { std.f64.log2(x) } else { 0.0f64 } }
+        else if fn_id == PR_CU_FN_LOG10 { if x > 0.0f64 { std.f64.log10(x) } else { 0.0f64 } }
+        else if fn_id == PR_CU_FN_SIN { std.f64.sin(x) }
+        else if fn_id == PR_CU_FN_COS { std.f64.cos(x) }
+        else if fn_id == PR_CU_FN_TAN { std.f64.tan(x) }
+        else if fn_id == PR_CU_FN_ASIN { std.f64.asin(std.f64.max(-1.0f64, std.f64.min(1.0f64, x))) }
+        else if fn_id == PR_CU_FN_ACOS { std.f64.acos(std.f64.max(-1.0f64, std.f64.min(1.0f64, x))) }
+        else if fn_id == PR_CU_FN_ATAN { std.f64.atan(x) }
+        else if fn_id == PR_CU_FN_SIGN { if x > 0.0f64 { 1.0f64 } else if x < 0.0f64 { -1.0f64 } else { 0.0f64 } }
+        else if fn_id == PR_CU_FN_ROUND { std.f64.round(x) }
+        else if fn_id == PR_CU_FN_TORAD { x * (std.f64.PI / 180.0f64) }
+        else if fn_id == PR_CU_FN_TODEG { x * (180.0f64 / std.f64.PI) }
+        else { x }
+    if std.f64.is_finite(r) { r } else { 0.0f64 }
+}
+
+priv fn pr_cu_safe_div(a: f64, b: f64) -> f64 {
+    if b == 0.0f64 || !std.f64.is_finite(b) {
+        return 0.0f64
+    }
+    let r: f64 = a / b
+    if std.f64.is_finite(r) { r } else { 0.0f64 }
+}
+
+priv fn pr_cu_safe_mod(a: f64, b: f64) -> f64 {
+    if b == 0.0f64 || !std.f64.is_finite(b) {
+        return 0.0f64
+    }
+    let r: f64 = a - std.f64.floor(a / b) * b
+    if std.f64.is_finite(r) { r } else { 0.0f64 }
+}
+
+priv fn pr_cu_eval_call(
+    fn_id: u32,
+    args: [PrCuVal],
+    anon_smooth: f64,
+    frame: gpu.StdUniformFrame,
+    mut smooth_ids: Vec<i32>,
+    mut smooth_vals: Vec<f32>,
+    mut smooth_inited: Vec<bool>,
+) -> PrCuVal {
+    let ac: u64 = args.len()
+    if fn_id == PR_CU_FN_VEC2 || fn_id == PR_CU_FN_VEC3 || fn_id == PR_CU_FN_VEC4 {
+        let want: u8 = if fn_id == PR_CU_FN_VEC2 { 2u8 } else if fn_id == PR_CU_FN_VEC3 { 3u8 } else { 4u8 }
+        if ac == 1u64 && args[0u64].dims == 1u8 {
+            let s: f64 = args[0u64].v[0u64]
+            return pr_cu_vec(s, s, s, s, want)
+        }
+        let out: [f64; 4] = [0.0f64; 4]
+        let dst: u64 = 0u64
+        let ai: u64 = 0u64
+        while ai < ac && dst < want.to_u64() {
+            let d: u64 = if args[ai].dims == 0u8 { 1u64 } else { args[ai].dims.to_u64() }
+            let ci: u64 = 0u64
+            while ci < d && dst < want.to_u64() {
+                out[dst] = args[ai].v[ci]
+                dst += 1u64
+                ci += 1u64
+            }
+            ai += 1u64
+        }
+        return pr_cu_vec(out[0], out[1], out[2], out[3], want)
+    }
+    if fn_id == PR_CU_FN_IF {
+        let i: u64 = 0u64
+        while i + 1u64 < ac {
+            if args[i].v[0u64] != 0.0f64 {
+                return args[i + 1u64]
+            }
+            i += 2u64
+        }
+        if ac > 0u64 && (ac % 2u64) == 1u64 {
+            return args[ac - 1u64]
+        }
+        return pr_cu_scalar(0.0f64)
+    }
+    if fn_id == PR_CU_FN_IN {
+        if ac < 2u64 {
+            return pr_cu_scalar(0.0f64)
+        }
+        let needle: f64 = args[0u64].v[0u64]
+        let i: u64 = 1u64
+        while i < ac {
+            if std.f64.abs(needle - args[i].v[0u64]) < 1.0e-6f64 {
+                return pr_cu_scalar(1.0f64)
+            }
+            i += 1u64
+        }
+        return pr_cu_scalar(0.0f64)
+    }
+    if fn_id == PR_CU_FN_EQUALS && ac >= 3u64 {
+        let ok: bool = std.f64.abs(args[0u64].v[0u64] - args[1u64].v[0u64]) <= args[2u64].v[0u64]
+        return pr_cu_scalar(if ok { 1.0f64 } else { 0.0f64 })
+    }
+    if fn_id == PR_CU_FN_SMOOTH {
+        if ac == 4u64 {
+            let key: i32 = args[0u64].v[0u64].to_i32()
+            let r: f64 = pr_cu_smooth_step(
+                key,
+                args[1u64].v[0u64],
+                args[2u64].v[0u64],
+                args[3u64].v[0u64],
+                frame.frame_time,
+                mut smooth_ids,
+                mut smooth_vals,
+                mut smooth_inited,
+            )
+            return pr_cu_scalar(r)
+        } else if ac == 3u64 {
+            let key: i32 = anon_smooth.to_i32()
+            let r: f64 = pr_cu_smooth_step(
+                key,
+                args[0u64].v[0u64],
+                args[1u64].v[0u64],
+                args[2u64].v[0u64],
+                frame.frame_time,
+                mut smooth_ids,
+                mut smooth_vals,
+                mut smooth_inited,
+            )
+            return pr_cu_scalar(r)
+        } else if ac == 1u64 {
+            return args[0u64]
+        }
+        return pr_cu_scalar(0.0f64)
+    }
+    if fn_id == PR_CU_FN_RANDOM {
+        let seed: f64 = if ac >= 1u64 { args[0u64].v[0u64] } else { frame.frame_counter.to_f64() }
+        let h: f64 = std.f64.fract(std.f64.sin(seed * 12.9898f64 + 78.233f64) * 43758.5453f64)
+        return pr_cu_scalar(h)
+    }
+    if fn_id == PR_CU_FN_CLAMP && ac >= 3u64 {
+        let d: u8 = args[0u64].dims
+        let r: [f64; 4] = [0.0f64; 4]
+        let c: u8 = 0u8
+        while c < 4u8 {
+            let xv: f64 = pr_cu_comp(args[0u64], c)
+            let lo: f64 = pr_cu_comp(args[1u64], c)
+            let hi: f64 = pr_cu_comp(args[2u64], c)
+            r[c.to_u64()] = std.f64.max(lo, std.f64.min(hi, xv))
+            c += 1u8
+        }
+        return pr_cu_vec(r[0], r[1], r[2], r[3], d)
+    }
+    if (fn_id == PR_CU_FN_MIN || fn_id == PR_CU_FN_MAX) && ac >= 1u64 {
+        let acc: PrCuVal = args[0u64]
+        let i: u64 = 1u64
+        while i < ac {
+            let d: u8 = if args[i].dims > acc.dims { args[i].dims } else { acc.dims }
+            let r: [f64; 4] = [0.0f64; 4]
+            let c: u8 = 0u8
+            while c < 4u8 {
+                let a: f64 = pr_cu_comp(acc, c)
+                let b: f64 = pr_cu_comp(args[i], c)
+                r[c.to_u64()] = if fn_id == PR_CU_FN_MIN { std.f64.min(a, b) } else { std.f64.max(a, b) }
+                c += 1u8
+            }
+            acc = pr_cu_vec(r[0], r[1], r[2], r[3], d)
+            i += 1u64
+        }
+        return acc
+    }
+    if fn_id == PR_CU_FN_POW && ac >= 2u64 {
+        let d: u8 = if args[1u64].dims > args[0u64].dims { args[1u64].dims } else { args[0u64].dims }
+        let r: [f64; 4] = [0.0f64; 4]
+        let c: u8 = 0u8
+        while c < 4u8 {
+            let a: f64 = pr_cu_comp(args[0u64], c)
+            let b: f64 = pr_cu_comp(args[1u64], c)
+            r[c.to_u64()] = if a == 0.0f64 && b <= 0.0f64 { 0.0f64 }
+                else if a < 0.0f64 && std.f64.floor(b) != b { 0.0f64 }
+                else { std.f64.pow(a, b) }
+            c += 1u8
+        }
+        return pr_cu_vec(r[0], r[1], r[2], r[3], d)
+    }
+    if fn_id == PR_CU_FN_FMOD && ac >= 2u64 {
+        let a: f64 = args[0u64].v[0u64]
+        let b: f64 = args[1u64].v[0u64]
+        if b == 0.0f64 { return pr_cu_scalar(0.0f64) }
+        return pr_cu_scalar(a - std.f64.trunc(a / b) * b)
+    }
+    if fn_id == PR_CU_FN_ATAN && ac >= 2u64 {
+        return pr_cu_scalar(std.f64.atan2(args[0u64].v[0u64], args[1u64].v[0u64]))
+    }
+    if fn_id == PR_CU_FN_MIX && ac >= 3u64 {
+        let d: u8 = if args[1u64].dims > args[0u64].dims { args[1u64].dims } else { args[0u64].dims }
+        let r: [f64; 4] = [0.0f64; 4]
+        let c: u8 = 0u8
+        while c < 4u8 {
+            let a: f64 = pr_cu_comp(args[0u64], c)
+            let b: f64 = pr_cu_comp(args[1u64], c)
+            let t: f64 = pr_cu_comp(args[2u64], c)
+            r[c.to_u64()] = a + (b - a) * t
+            c += 1u8
+        }
+        return pr_cu_vec(r[0], r[1], r[2], r[3], d)
+    }
+    if fn_id == PR_CU_FN_SMOOTHSTEP && ac >= 3u64 {
+        let e0: f64 = args[0u64].v[0u64]
+        let e1: f64 = args[1u64].v[0u64]
+        let x: f64 = args[2u64].v[0u64]
+        let t: f64 = if e1 == e0 { 0.0f64 } else { std.f64.max(0.0f64, std.f64.min(1.0f64, (x - e0) / (e1 - e0))) }
+        return pr_cu_scalar(t * t * (3.0f64 - 2.0f64 * t))
+    }
+    if fn_id == PR_CU_FN_STEP && ac >= 2u64 {
+        return pr_cu_scalar(if args[1u64].v[0u64] < args[0u64].v[0u64] { 0.0f64 } else { 1.0f64 })
+    }
+    if fn_id == PR_CU_FN_LENGTH && ac >= 1u64 {
+        let d: u8 = args[0u64].dims
+        let s: f64 = 0.0f64
+        let c: u8 = 0u8
+        while c < d && c < 4u8 {
+            let x: f64 = args[0u64].v[c.to_u64()]
+            s += x * x
+            c += 1u8
+        }
+        return pr_cu_scalar(if s > 0.0f64 { std.f64.sqrt(s) } else { 0.0f64 })
+    }
+    if fn_id == PR_CU_FN_DOT && ac >= 2u64 {
+        let d: u8 = if args[1u64].dims > args[0u64].dims { args[1u64].dims } else { args[0u64].dims }
+        let s: f64 = 0.0f64
+        let c: u8 = 0u8
+        while c < d && c < 4u8 {
+            s += pr_cu_comp(args[0u64], c) * pr_cu_comp(args[1u64], c)
+            c += 1u8
+        }
+        return pr_cu_scalar(s)
+    }
+    if fn_id == PR_CU_FN_NORMALIZE && ac >= 1u64 {
+        let d: u8 = args[0u64].dims
+        let s: f64 = 0.0f64
+        let c: u8 = 0u8
+        while c < d && c < 4u8 {
+            let x: f64 = args[0u64].v[c.to_u64()]
+            s += x * x
+            c += 1u8
+        }
+        if s <= 0.0f64 {
+            return pr_cu_vec(0.0f64, 0.0f64, 0.0f64, 0.0f64, d)
+        }
+        let inv: f64 = 1.0f64 / std.f64.sqrt(s)
+        return pr_cu_vec(args[0u64].v[0] * inv, args[0u64].v[1] * inv, args[0u64].v[2] * inv, args[0u64].v[3] * inv, d)
+    }
+    if ac >= 1u64 {
+        let d: u8 = args[0u64].dims
+        return pr_cu_vec(
+            pr_cu_eval_unary_fn(fn_id, args[0u64].v[0]),
+            pr_cu_eval_unary_fn(fn_id, args[0u64].v[1]),
+            pr_cu_eval_unary_fn(fn_id, args[0u64].v[2]),
+            pr_cu_eval_unary_fn(fn_id, args[0u64].v[3]),
+            d,
+        )
+    }
+    pr_cu_scalar(0.0f64)
+}
+
+priv fn pr_eval_custom_uniforms(mut rt: PassGraphRuntime, frame: gpu.StdUniformFrame) {
+    let n: u64 = rt.custom_uniforms.len()
+    if n == 0u64 {
+        return
+    }
+    let stack: [PrCuVal; 96] = [pr_cu_scalar(0.0f64); 96]
+    let ui: u64 = 0u64
+    while ui < n {
+        let sp: u64 = 0u64
+        let oi: u64 = 0u64
+        let ops_len: u64 = rt.custom_uniforms[ui].ops.len()
+        while oi < ops_len {
+            let op: PrCuOp = rt.custom_uniforms[ui].ops[oi]
+            if op.tag == PR_CU_OP_CONST {
+                if sp < 96u64 {
+                    stack[sp] = pr_cu_scalar(op.val)
+                    sp += 1u64
+                }
+            } else if op.tag == PR_CU_OP_SLOT {
+                if sp < 96u64 {
+                    let sv: [f32; 4] = if op.a.to_u64() < rt.custom_uniform_vals.len() {
+                        rt.custom_uniform_vals[op.a.to_u64()]
+                    } else {
+                        [0.0f32; 4]
+                    }
+                    let sk: u8 = if op.a.to_u64() < n { rt.custom_uniforms[op.a.to_u64()].kind } else { PR_CU_TY_FLOAT }
+                    let dims: u8 = if sk == PR_CU_TY_VEC2 { 2u8 } else if sk == PR_CU_TY_VEC3 { 3u8 } else if sk == PR_CU_TY_VEC4 { 4u8 } else { 1u8 }
+                    let fv: PrCuVal = if dims == 1u8 {
+                        pr_cu_scalar(sv[0].to_f64())
+                    } else {
+                        pr_cu_vec(sv[0].to_f64(), sv[1].to_f64(), sv[2].to_f64(), sv[3].to_f64(), dims)
+                    }
+                    stack[sp] = if op.b < 4u32 { pr_cu_scalar(pr_cu_comp(fv, op.b.to_u8())) } else { fv }
+                    sp += 1u64
+                }
+            } else if op.tag == PR_CU_OP_BUILTIN {
+                if sp < 96u64 {
+                    stack[sp] = pr_cu_eval_builtin(frame, op.a, op.b)
+                    sp += 1u64
+                }
+            } else if op.tag == PR_CU_OP_MAT4 {
+                if sp < 96u64 {
+                    stack[sp] = pr_cu_scalar(pr_cu_eval_mat4(frame, op.a, op.b))
+                    sp += 1u64
+                }
+            } else if op.tag == PR_CU_OP_NEG && sp >= 1u64 {
+                let x: PrCuVal = stack[sp - 1u64]
+                stack[sp - 1u64] = pr_cu_vec(0.0f64 - x.v[0], 0.0f64 - x.v[1], 0.0f64 - x.v[2], 0.0f64 - x.v[3], x.dims)
+            } else if op.tag == PR_CU_OP_NOT && sp >= 1u64 {
+                let x: PrCuVal = stack[sp - 1u64]
+                stack[sp - 1u64] = pr_cu_scalar(if x.v[0] == 0.0f64 { 1.0f64 } else { 0.0f64 })
+            } else if op.tag >= PR_CU_OP_ADD && op.tag <= PR_CU_OP_OR && sp >= 2u64 {
+                let b: PrCuVal = stack[sp - 1u64]
+                let a: PrCuVal = stack[sp - 2u64]
+                sp -= 1u64
+                if op.tag <= PR_CU_OP_MOD {
+                    let d: u8 = if b.dims > a.dims { b.dims } else { a.dims }
+                    let r: [f64; 4] = [0.0f64; 4]
+                    let c: u8 = 0u8
+                    while c < 4u8 {
+                        let av: f64 = pr_cu_comp(a, c)
+                        let bv: f64 = pr_cu_comp(b, c)
+                        r[c.to_u64()] = if op.tag == PR_CU_OP_ADD { av + bv }
+                            else if op.tag == PR_CU_OP_SUB { av - bv }
+                            else if op.tag == PR_CU_OP_MUL { av * bv }
+                            else if op.tag == PR_CU_OP_DIV { pr_cu_safe_div(av, bv) }
+                            else { pr_cu_safe_mod(av, bv) }
+                        c += 1u8
+                    }
+                    stack[sp - 1u64] = pr_cu_vec(r[0], r[1], r[2], r[3], d)
+                } else {
+                    let av: f64 = a.v[0]
+                    let bv: f64 = b.v[0]
+                    let cond: bool = if op.tag == PR_CU_OP_LT { av < bv }
+                        else if op.tag == PR_CU_OP_LE { av <= bv }
+                        else if op.tag == PR_CU_OP_GT { av > bv }
+                        else if op.tag == PR_CU_OP_GE { av >= bv }
+                        else if op.tag == PR_CU_OP_EQ { av == bv }
+                        else if op.tag == PR_CU_OP_NE { av != bv }
+                        else if op.tag == PR_CU_OP_AND { av != 0.0f64 && bv != 0.0f64 }
+                        else { av != 0.0f64 || bv != 0.0f64 }
+                    stack[sp - 1u64] = pr_cu_scalar(if cond { 1.0f64 } else { 0.0f64 })
+                }
+            } else if op.tag == PR_CU_OP_CALL {
+                let argc: u64 = op.b.to_u64()
+                if argc <= sp {
+                    let base: u64 = sp - argc
+                    let res: PrCuVal = pr_cu_eval_call(
+                        op.a,
+                        stack[base..sp],
+                        op.val,
+                        frame,
+                        mut rt.smooth_ids,
+                        mut rt.smooth_vals,
+                        mut rt.smooth_inited,
+                    )
+                    sp = base
+                    if sp < 96u64 {
+                        stack[sp] = res
+                        sp += 1u64
+                    }
+                }
+            }
+            oi += 1u64
+        }
+        let final_v: PrCuVal = if sp > 0u64 { stack[sp - 1u64] } else { pr_cu_scalar(0.0f64) }
+        if ui < rt.custom_uniform_vals.len() {
+            rt.custom_uniform_vals[ui] = [
+                if std.f64.is_finite(final_v.v[0]) { final_v.v[0].to_f32() } else { 0.0f32 },
+                if std.f64.is_finite(final_v.v[1]) { final_v.v[1].to_f32() } else { 0.0f32 },
+                if std.f64.is_finite(final_v.v[2]) { final_v.v[2].to_f32() } else { 0.0f32 },
+                if std.f64.is_finite(final_v.v[3]) { final_v.v[3].to_f32() } else { 0.0f32 },
+            ]
+        }
+        ui += 1u64
+    }
+}
+
+priv fn pr_upload_pass_custom_uniforms(
+    prog: u32,
+    locs: [(u32, i32)],
+    defs: [PrCustomUniform],
+    vals: [[f32; 4]],
+) needs { gl_api.GlDispatch } {
+    if prog == 0u32 || locs.len() == 0u64 {
+        return
+    }
+    let i: u64 = 0u64
+    while i < locs.len() {
+        let uidx: u64 = locs[i].0.to_u64()
+        let loc: i32 = locs[i].1
+        if loc >= 0i32 && uidx < defs.len() && uidx < vals.len() {
+            let kind: u8 = defs[uidx].kind
+            let v: [f32; 4] = vals[uidx]
+            if kind == PR_CU_TY_FLOAT {
+                gl_api.GlDispatch.uniform_1f(prog, defs[uidx].name, v[0])
+            } else if kind == PR_CU_TY_INT {
+                gpu.upload_cached_uniform_1i(loc, v[0].to_i32())
+            } else if kind == PR_CU_TY_BOOL {
+                gpu.upload_cached_uniform_1i(loc, if v[0] != 0.0f32 { 1i32 } else { 0i32 })
+            } else if kind == PR_CU_TY_VEC2 {
+                let b2: [f32; 2] = [v[0], v[1]]
+                gl_api.GlDispatch.uniform_2fv(loc, b2)
+            } else if kind == PR_CU_TY_VEC3 {
+                let b3: [f32; 3] = [v[0], v[1], v[2]]
+                gl_api.GlDispatch.uniform_3fv(loc, b3)
+            } else if kind == PR_CU_TY_VEC4 {
+                gl_api.GlDispatch.uniform_4fv(loc, v)
+            }
+        }
+        i += 1u64
+    }
+}
+
+// Active-branch mipmap and clear directive scanners (including legacy `gcolor`/`gaux1..4`).
+
+priv fn pr_parse_bool_lit(raw: [u8]) -> Option<bool> {
+    let s: str = std.text.from_utf8_lossy(std.bytes.trim_ascii(raw))
+    if str_eq_ascii_ci(s, "true") || s == "1" {
+        .Some(true)
+    } else if str_eq_ascii_ci(s, "false") || s == "0" {
+        .Some(false)
+    } else {
+        .None
+    }
+}
+
+priv fn pr_parse_vec4_clear(raw: [u8]) -> Option<(f32, f32, f32, f32)> {
+    let trimmed: [u8] = std.bytes.trim_ascii(raw)
+    let lp: u64 = std.bytes.find_byte(trimmed, 0u64, trimmed.len(), '(')
+    let rp: u64 = std.bytes.find_byte(trimmed, 0u64, trimmed.len(), ')')
+    if lp >= trimmed.len() || rp <= lp + 1u64 || rp >= trimmed.len() {
+        return .None
+    }
+    let inner: [u8] = trimmed[lp + 1u64..rp]
+    let p: PrCuParser = PrCuParser { pos: 0u64, depth: 0u32, next_anon_smooth: -1i32, ok: true }
+    let vals: [f32; 4] = [0.0f32; 4]
+    let cnt: u64 = 0u64
+    while cnt < 4u64 {
+        pr_cu_skip_ws(inner, mut p)
+        if p.pos >= inner.len() { break }
+        let neg: bool = false
+        if inner[p.pos] == '-' {
+            neg = true
+            p.pos += 1u64
+        } else if inner[p.pos] == '+' {
+            p.pos += 1u64
+        }
+        let num: f64 = pr_cu_parse_number(inner, mut p)
+        if !p.ok { return .None }
+        vals[cnt] = if neg { (0.0f64 - num).to_f32() } else { num.to_f32() }
+        cnt += 1u64
+        pr_cu_skip_ws(inner, mut p)
+        if p.pos < inner.len() && inner[p.pos] == ',' {
+            p.pos += 1u64
+        } else {
+            break
+        }
+    }
+    if cnt == 1u64 {
+        .Some((vals[0], vals[0], vals[0], vals[0]))
+    } else if cnt == 4u64 {
+        .Some((vals[0], vals[1], vals[2], vals[3]))
+    } else {
+        .None
+    }
+}
+
+priv fn pr_apply_active_directive(
+    key: [u8],
+    val: [u8],
+    mut mipmaps: gpu.MipmapConfig,
+    mut clears: [gpu.BufferClearSpec; 16],
+) {
+    let ks: str = std.text.from_utf8_lossy(std.bytes.trim_ascii(key))
+    let kn: u64 = ks.len()
+    if str_eq_ascii_ci(ks, "generateShadowMipmap") || str_eq_ascii_ci(ks, "shadowtexMipmap") {
+        if pr_parse_bool_lit(val) is .Some(b) {
+            mipmaps.shadow_depth_mask = if b { mipmaps.shadow_depth_mask | 0x03u8 } else { mipmaps.shadow_depth_mask & 0xFCu8 }
+        }
+        return
+    }
+    if str_eq_ascii_ci(ks, "shadowtex0Mipmap") || str_eq_ascii_ci(ks, "shadowMipmap") || str_eq_ascii_ci(ks, "watershadowMipmap") {
+        if pr_parse_bool_lit(val) is .Some(b) {
+            mipmaps.shadow_depth_mask = if b { mipmaps.shadow_depth_mask | 0x01u8 } else { mipmaps.shadow_depth_mask & 0xFEu8 }
+        }
+        return
+    }
+    if str_eq_ascii_ci(ks, "shadowtex1Mipmap") {
+        if pr_parse_bool_lit(val) is .Some(b) {
+            mipmaps.shadow_depth_mask = if b { mipmaps.shadow_depth_mask | 0x02u8 } else { mipmaps.shadow_depth_mask & 0xFDu8 }
+        }
+        return
+    }
+    if str_eq_ascii_ci(ks, "generateShadowColorMipmap") || str_eq_ascii_ci(ks, "shadowcolorMipmap") {
+        if pr_parse_bool_lit(val) is .Some(b) {
+            mipmaps.shadow_color_mask = if b { mipmaps.shadow_color_mask | 0x03u8 } else { mipmaps.shadow_color_mask & 0xFCu8 }
+        }
+        return
+    }
+    if str_eq_ascii_ci(ks, "shadowcolor0Mipmap") {
+        if pr_parse_bool_lit(val) is .Some(b) {
+            mipmaps.shadow_color_mask = if b { mipmaps.shadow_color_mask | 0x01u8 } else { mipmaps.shadow_color_mask & 0xFEu8 }
+        }
+        return
+    }
+    if str_eq_ascii_ci(ks, "shadowcolor1Mipmap") {
+        if pr_parse_bool_lit(val) is .Some(b) {
+            mipmaps.shadow_color_mask = if b { mipmaps.shadow_color_mask | 0x02u8 } else { mipmaps.shadow_color_mask & 0xFDu8 }
+        }
+        return
+    }
+    let kb: [u8] = ks
+    if kn > 13u64 && str_eq_ascii_ci(std.text.from_utf8_lossy(kb[kn - 13u64..kn]), "MipmapEnabled") {
+        let stem: str = std.text.from_utf8_lossy(kb[0u64..kn - 13u64])
+        if glsl.parse_colortex_index(stem) is .Some(cidx) && cidx < 16u8 {
+            if pr_parse_bool_lit(val) is .Some(b) {
+                let bit: u16 = 1u16 << cidx.to_u16()
+                mipmaps.colortex_mask = if b { mipmaps.colortex_mask | bit } else { mipmaps.colortex_mask & (0xFFFFu16 ^ bit) }
+            }
+        }
+        return
+    }
+    if kn > 10u64 && str_eq_ascii_ci(std.text.from_utf8_lossy(kb[kn - 10u64..kn]), "ClearColor") {
+        let stem: str = std.text.from_utf8_lossy(kb[0u64..kn - 10u64])
+        if glsl.parse_colortex_index(stem) is .Some(cidx) && cidx < 16u8 {
+            if pr_parse_vec4_clear(val) is .Some(rgba) {
+                let s: u64 = cidx.to_u64()
+                clears[s].r = rgba.0
+                clears[s].g = rgba.1
+                clears[s].b = rgba.2
+                clears[s].a = rgba.3
+            }
+        }
+        return
+    }
+    if kn > 5u64 && str_eq_ascii_ci(std.text.from_utf8_lossy(kb[kn - 5u64..kn]), "Clear") {
+        let stem: str = std.text.from_utf8_lossy(kb[0u64..kn - 5u64])
+        if glsl.parse_colortex_index(stem) is .Some(cidx) && cidx < 16u8 {
+            if pr_parse_bool_lit(val) is .Some(b) {
+                clears[cidx.to_u64()].clear = b
+            }
+        }
+    }
+}
+
+priv fn pr_scan_const_mipmaps_and_clears(
+    src: str,
+    mut mipmaps: gpu.MipmapConfig,
+    mut clears: [gpu.BufferClearSpec; 16],
+) {
+    let raw: [u8] = src
+    let n: u64 = raw.len()
+    let p: u64 = 0u64
+    while p < n {
+        p = skip_glsl_ws_and_comments(raw, p)
+        if p >= n { break }
+        if is_glsl_ident_start(raw[p]) {
+            let e: u64 = pl_scan_ident_end(raw, p, n)
+            if bytes_match_str(raw, p, e, "const") {
+                let tp: u64 = skip_glsl_ws_and_comments(raw, e)
+                let te: u64 = pl_scan_ident_end(raw, tp, n)
+                if te > tp && (bytes_match_str(raw, tp, te, "bool") || bytes_match_str(raw, tp, te, "vec4")) {
+                    let np: u64 = skip_glsl_ws_and_comments(raw, te)
+                    let ne: u64 = pl_scan_ident_end(raw, np, n)
+                    let eqp: u64 = skip_glsl_ws_and_comments(raw, ne)
+                    if ne > np && eqp < n && raw[eqp] == '=' {
+                        let vp: u64 = eqp + 1u64
+                        let ve: u64 = std.bytes.find_byte(raw, vp, n, ';')
+                        if ve < n {
+                            pr_apply_active_directive(raw[np..ne], raw[vp..ve], mut mipmaps, mut clears)
+                            p = ve + 1u64
+                            continue
+                        }
+                    }
+                }
+            }
+            p = e
+        } else {
+            p += 1u64
+        }
+    }
+}
+
+priv fn pr_scan_active_mipmaps_and_clears(
+    pack: CompiledZipPack,
+) -> (gpu.MipmapConfig, [gpu.BufferClearSpec; 16]) {
+    let mipmaps: gpu.MipmapConfig = gpu.MipmapConfig.empty()
+    let clears: [gpu.BufferClearSpec; 16] = [gpu.BufferClearSpec.default_colortex(); 16]
+    if pack.graph.consts.generate_shadow_mipmap {
+        mipmaps.shadow_depth_mask = 0x03u8
+    }
+    let ei: u64 = 0u64
+    while ei < pack.graph.props.extras.len() {
+        pr_apply_active_directive(
+            pack.graph.props.extras[ei].key,
+            pack.graph.props.extras[ei].value,
+            mut mipmaps,
+            mut clears,
+        )
+        ei += 1u64
+    }
+    let eff_ver: u16 = if pack.upgrade_cfg.target_version == 0u16 {
+        CORE_GLSL_DEFAULT_VERSION
+    } else {
+        pack.upgrade_cfg.target_version
+    }
+    let pi: u64 = 0u64
+    while pi < pack.graph.passes.len() {
+        let av: str = pl_filter_active_glsl(pack.graph.passes[pi].vertex_src, eff_ver)
+        let af: str = pl_filter_active_glsl(pack.graph.passes[pi].fragment_src, eff_ver)
+        pr_scan_const_mipmaps_and_clears(av, mut mipmaps, mut clears)
+        pr_scan_const_mipmaps_and_clears(af, mut mipmaps, mut clears)
+        if pack.graph.passes[pi].geometry_src is .Some(gs) {
+            let ag: str = pl_filter_active_glsl(gs, eff_ver)
+            pr_scan_const_mipmaps_and_clears(ag, mut mipmaps, mut clears)
+        }
+        pi += 1u64
+    }
+    (mipmaps, clears)
+}
+
+priv fn pr_upgrade_mipmapped_colortex_filters(
+    mut pool: gpu.TargetPool,
+    mipmaps: gpu.MipmapConfig,
+) -> bool needs { gl_api.GlDispatch } {
+    if mipmaps.colortex_mask == 0u16 {
+        return true
+    }
+    let c: u8 = 0u8
+    while c < 16u8 {
+        let bit: u16 = 1u16 << c.to_u16()
+        if (mipmaps.colortex_mask & bit) != 0u16 {
+            let i: u64 = c.to_u64()
+            let fmt: u16 = pool.formats[i]
+            let (gl_fmt, gl_ty, is_int): (u32, u32, bool) = gpu.colortex_format_upload_info(fmt)
+            let w: i32 = pool.widths[i].to_i32()
+            let h: i32 = pool.heights[i].to_i32()
+            if !is_int && w > 0i32 && h > 0i32 {
+                if pool.main_tex[i] != 0u32 {
+                    let old_m: u32 = pool.main_tex[i]
+                    let new_m: u32 = gl_api.GlDispatch.create_tex2d(
+                        w,
+                        h,
+                        fmt.to_u32(),
+                        gl_fmt,
+                        gl_ty,
+                        PR_GL_LINEAR_MIPMAP_LINEAR,
+                        PR_GL_CLAMP_TO_EDGE,
+                    )
+                    if new_m == 0u32 {
+                        return false
+                    }
+                    pool.main_tex[i] = new_m
+                    gl_api.GlDispatch.delete_tex2d(old_m)
+                    let _: i32 = gl_api.GlDispatch.generate_mipmap_2d(new_m)
+                }
+                if pool.alt_tex[i] != 0u32 {
+                    let old_a: u32 = pool.alt_tex[i]
+                    let new_a: u32 = gl_api.GlDispatch.create_tex2d(
+                        w,
+                        h,
+                        fmt.to_u32(),
+                        gl_fmt,
+                        gl_ty,
+                        PR_GL_LINEAR_MIPMAP_LINEAR,
+                        PR_GL_CLAMP_TO_EDGE,
+                    )
+                    if new_a == 0u32 {
+                        return false
+                    }
+                    pool.alt_tex[i] = new_a
+                    gl_api.GlDispatch.delete_tex2d(old_a)
+                    let _: i32 = gl_api.GlDispatch.generate_mipmap_2d(new_a)
+                }
+            }
+        }
+        c += 1u8
+    }
+    true
+}
+
+priv fn pr_colortex_override_stage_matches(rule_stage: str, pass_stage: str, kind: glsl.PassKind) -> bool {
+    if rule_stage.is_empty() || str_eq_ascii_ci(rule_stage, "all") || rule_stage == pass_stage {
+        return true
+    }
+    match kind {
+        .Shadow => str_eq_ascii_ci(rule_stage, "shadow"),
+        .ShadowComp => str_eq_ascii_ci(rule_stage, "shadowcomp"),
+        .Prepare => str_eq_ascii_ci(rule_stage, "prepare"),
+        .Gbuffers => str_eq_ascii_ci(rule_stage, "gbuffers"),
+        .Deferred => str_eq_ascii_ci(rule_stage, "deferred"),
+        .Composite => str_eq_ascii_ci(rule_stage, "composite"),
+        .Final => str_eq_ascii_ci(rule_stage, "final"),
+    }
+}
+
+priv fn pr_regen_cleared_mipmaps(
+    pool: gpu.TargetPool,
+    mipmaps: gpu.MipmapConfig,
+    cleared_mask: u16,
+    both_sides: bool,
+) needs { gl_api.GlDispatch } {
+    let todo: u16 = cleared_mask & mipmaps.colortex_mask
+    if todo == 0u16 {
+        return
+    }
+    let c: u8 = 1u8
+    while c < 16u8 {
+        if (todo & (1u16 << c.to_u16())) != 0u16 {
+            let _: bool = gpu.generate_colortex_mipmap(pool, mipmaps, c, false)
+            if both_sides && pool.alt_tex[c.to_u64()] != 0u32 {
+                let _: bool = gpu.generate_colortex_mipmap(pool, mipmaps, c, true)
+            }
+        }
+        c += 1u8
+    }
+}
 
 /// Cached link-time sampler uniform or UBO binding entry for `CompiledPassGpu`.
 @derive(Eq)
@@ -157,6 +1648,12 @@ pub struct PassGraphRuntime {
     priv last_flip_state: u16
     priv colortex_clear: [gpu.BufferClearSpec; 16]
     priv aux_cleared_once: bool
+    priv custom_uniforms: Vec<PrCustomUniform>
+    priv custom_uniform_vals: Vec<[f32; 4]>
+    priv pass_custom_uniform_locs: Vec<Vec<(u32, i32)>>
+    priv smooth_ids: Vec<i32>
+    priv smooth_vals: Vec<f32>
+    priv smooth_inited: Vec<bool>
 }
 
 /// Creates an empty, uninitialized `PassGraphRuntime` with zero OpenGL handles.
@@ -203,6 +1700,12 @@ pub fn PassGraphRuntime.new() -> PassGraphRuntime {
         last_flip_state: 0u16,
         colortex_clear: [gpu.BufferClearSpec.default_colortex(); 16],
         aux_cleared_once: false,
+        custom_uniforms: Vec.new<PrCustomUniform>(),
+        custom_uniform_vals: Vec.new<[f32; 4]>(),
+        pass_custom_uniform_locs: Vec.new<Vec<(u32, i32)>>(),
+        smooth_ids: Vec.new<i32>(),
+        smooth_vals: Vec.new<f32>(),
+        smooth_inited: Vec.new<bool>(),
     }
 }
 
@@ -276,6 +1779,12 @@ pub fn PassGraphRuntime.destroy(mut rt: PassGraphRuntime) needs { gl_api.GlDispa
     rt.last_flip_state = 0u16
     rt.colortex_clear = [gpu.BufferClearSpec.default_colortex(); 16]
     rt.aux_cleared_once = false
+    rt.custom_uniforms = Vec.new<PrCustomUniform>()
+    rt.custom_uniform_vals = Vec.new<[f32; 4]>()
+    rt.pass_custom_uniform_locs = Vec.new<Vec<(u32, i32)>>()
+    rt.smooth_ids.clear()
+    rt.smooth_vals.clear()
+    rt.smooth_inited.clear()
 }
 
 priv fn cstr_bytes_to_str(buf: [u8]) -> str {
@@ -758,9 +2267,6 @@ priv fn apply_program_bindings(
             uses_noisetex = true
             push_cached_sampler(prog, dname, UNIT_NOISETEX, false, mut cached_out)
         } else if colortex_index_for_name(dname) is .Some(cidx) {
-            if find_matching_custom_tex(custom_textures, dname, pass_stage, pass_kind) is .Some(ct_idx) && ct_idx <= 32767u32 {
-                colortex_overrides[cidx.to_u64()] = ct_idx.to_i16()
-            }
             push_cached_sampler(prog, dname, cidx.to_u32(), false, mut cached_out)
         } else if std_sampler_unit_for_name(dname) is .Some(unit) {
             push_cached_sampler(prog, dname, unit, false, mut cached_out)
@@ -1018,13 +2524,26 @@ pub fn PassGraphRuntime.init(
         tai += 1u64
     }
 
-    let mipmaps: gpu.MipmapConfig = gpu.scan_mipmap_directives(pack.graph)
+    let (mipmaps, clear_specs): (gpu.MipmapConfig, [gpu.BufferClearSpec; 16]) = pr_scan_active_mipmaps_and_clears(pack)
+    if !pr_upgrade_mipmapped_colortex_filters(mut rt.pool, mipmaps) {
+        return fail_rt_init(mut rt, StageDiagnostic {
+            stage: "",
+            shader_kind: "runtime",
+            file: pack.meta.path.clone(),
+            line: 0u32,
+            message: "failed to allocate mipmapped colortex render targets",
+        })
+    }
+    let custom_uniforms: Vec<PrCustomUniform> = pr_parse_custom_uniforms(pack.graph.props.extras.view_of())
     let default_shadow_pcf: bool = shadow_pcf
     let declared_buf: Vec<gpu.DeclaredSampler> = Vec.new<gpu.DeclaredSampler>()
     let truncated_mrt: u32 = 0u32
     let need_std_ubo: bool = false
     let has_final_pass: bool = false
     let last_flip_state: u16 = 0u16
+    let has_prev_phase: bool = false
+    let prev_phase_kind: glsl.PassKind = .Shadow
+    let phase_written_mask: u16 = 0u16
     let pi: u64 = 0u64
     while pi < pack.passes.len() {
         let err_buf: [u8; 2048] = [0u8; 2048]
@@ -1091,17 +2610,40 @@ pub fn PassGraphRuntime.init(
             has_final_pass = true
         }
         last_flip_state = bplan.flip_state_after
-        // Ensure custom colortexN overrides also apply if a shader wrote `colortexN` without declaring the alias.
+        if !has_prev_phase || pack.passes[pi].kind != prev_phase_kind {
+            has_prev_phase = true
+            prev_phase_kind = pack.passes[pi].kind
+            phase_written_mask = 0u16
+        }
+        // Apply custom colortexN overrides strictly within their matching stage phase and only
+        // before an earlier pass in that phase writes to the same colortexN buffer.
         let ovi: u64 = 0u64
         while ovi < rt.custom_textures.len() {
             if rt.custom_textures[ovi].tex != 0u32
-                && gpu.stage_group_matches(rt.custom_textures[ovi].stage, pack.passes[pi].stage, pack.passes[pi].kind)
+                && pr_colortex_override_stage_matches(rt.custom_textures[ovi].stage, pack.passes[pi].stage, pack.passes[pi].kind)
             {
                 if colortex_index_for_name(rt.custom_textures[ovi].sampler) is .Some(cidx) && ovi <= 32767u64 {
-                    colortex_overrides[cidx.to_u64()] = ovi.to_i16()
+                    let cbit: u16 = 1u16 << cidx.to_u16()
+                    if (phase_written_mask & cbit) == 0u16 {
+                        colortex_overrides[cidx.to_u64()] = ovi.to_i16()
+                    }
                 }
             }
             ovi += 1u64
+        }
+        if !bplan.writes_backbuffer && !bplan.writes_shadow_color {
+            phase_written_mask = phase_written_mask | bplan.write_main_mask | bplan.write_alt_mask
+        }
+        let cu_locs: Vec<(u32, i32)> = Vec.new<(u32, i32)>()
+        let cui: u64 = 0u64
+        while cui < custom_uniforms.len() {
+            if custom_uniforms[cui].is_uniform && custom_uniforms[cui].is_last_def {
+                let loc: i32 = gl_api.GlDispatch.query_uniform_loc(prog, custom_uniforms[cui].name)
+                if loc >= 0i32 {
+                    cu_locs.push((cui.to_u32(), loc))
+                }
+            }
+            cui += 1u64
         }
 
         let pass_fbo: u32 = 0u32
@@ -1203,6 +2745,7 @@ pub fn PassGraphRuntime.init(
             custom_binds: move custom_binds,
             colortex_custom_overrides: colortex_overrides,
         })
+        rt.pass_custom_uniform_locs.push(move cu_locs)
         pi += 1u64
     }
 
@@ -1242,8 +2785,16 @@ pub fn PassGraphRuntime.init(
     rt.eye_brightness_halflife = pack.graph.consts.eye_brightness_halflife
     rt.has_final_pass = has_final_pass
     rt.last_flip_state = last_flip_state
-    rt.colortex_clear = gpu.scan_colortex_clear_specs(pack.graph)
+    rt.colortex_clear = clear_specs
     rt.aux_cleared_once = false
+    let cu_vals: Vec<[f32; 4]> = Vec.with_capacity<[f32; 4]>(custom_uniforms.len())
+    let cvi: u64 = 0u64
+    while cvi < custom_uniforms.len() {
+        cu_vals.push([0.0f32; 4])
+        cvi += 1u64
+    }
+    rt.custom_uniforms = move custom_uniforms
+    rt.custom_uniform_vals = move cu_vals
     rt.ready = true
     rt.pack_id = pack.meta.id.clone()
     rt.target_version = pack.meta.target_version
@@ -1527,6 +3078,17 @@ pub fn PassGraphRuntime.execute_with_targets(
             std_frame.camera_position.y.to_f64(),
             std_frame.camera_position.z.to_f64(),
         )
+    } else {
+        let cel_ang: (math.V3, math.V3, math.V3, math.V3, f32, f32) = gpu.compute_celestial_positions(
+            std_frame.world_time,
+            rt.sun_path_rotation,
+            std_frame.gbuffer_model_view,
+        )
+        std_frame.sun_angle = cel_ang.4
+        std_frame.shadow_angle = cel_ang.5
+    }
+    if rt.custom_uniforms.len() > 0u64 {
+        pr_eval_custom_uniforms(mut rt, std_frame)
     }
     let iris_eff: gpu.IrisUniformBlock = gpu.StdUniformFrame.to_iris(std_frame)
     if !gpu.TargetPool.upload_iris_ubo(mut rt.pool, iris_eff, gpu.IRIS_UBO_SLOT) {
@@ -1546,6 +3108,13 @@ pub fn PassGraphRuntime.execute_with_targets(
     rt.last_seeded_depth = false
     let did_shadow_mipmap: bool = false
     let did_host_seed: bool = false
+    let did_initial_aux_clear: bool = false
+    if !geom_done && !rt.aux_cleared_once {
+        let cleared0: u16 = gpu.TargetPool.clear_aux_colortex(mut rt.pool, rt.colortex_clear, 1u16, true)
+        pr_regen_cleared_mipmaps(rt.pool, rt.mipmaps, cleared0, true)
+        rt.aux_cleared_once = true
+        did_initial_aux_clear = true
+    }
     let pre_seed_written_mask: u16 = 0u16
     let active_shadow_mask: u8 = 0u8
     let active_layout_units: Vec<u32> = Vec.new<u32>()
@@ -1580,13 +3149,15 @@ pub fn PassGraphRuntime.execute_with_targets(
                 if sc {
                     let _: bool = gpu.generate_colortex_mipmap(rt.pool, rt.mipmaps, 0u8, c0_alt && rt.pool.alt_tex[0] != 0u32)
                 }
-                let _: u16 = gpu.TargetPool.clear_aux_colortex(
-                    mut rt.pool,
-                    rt.colortex_clear,
-                    pre_seed_written_mask | 1u16,
-                    !rt.aux_cleared_once,
-                )
-                rt.aux_cleared_once = true
+                if !did_initial_aux_clear {
+                    let cleared_f: u16 = gpu.TargetPool.clear_aux_colortex(
+                        mut rt.pool,
+                        rt.colortex_clear,
+                        pre_seed_written_mask | 1u16,
+                        false,
+                    )
+                    pr_regen_cleared_mipmaps(rt.pool, rt.mipmaps, cleared_f, false)
+                }
                 did_host_seed = true
             }
 
@@ -1613,6 +3184,14 @@ pub fn PassGraphRuntime.execute_with_targets(
             )
             gl_api.GlDispatch.use_program(rt.passes[i].program)
             gpu.PassUniformCache.upload_frame_for_program(rt.passes[i].uniform_locs, rt.passes[i].program, std_frame)
+            if i < rt.pass_custom_uniform_locs.len() {
+                pr_upload_pass_custom_uniforms(
+                    rt.passes[i].program,
+                    rt.pass_custom_uniform_locs[i].view_of(),
+                    rt.custom_uniforms.view_of(),
+                    rt.custom_uniform_vals.view_of(),
+                )
+            }
             if rt.passes[i].buffer_blends.len() > 0u64 {
                 if rt.passes[i].blend is .Some(bl) && bl.enabled {
                     gl_api.GlDispatch.set_blend(
@@ -1653,7 +3232,9 @@ pub fn PassGraphRuntime.execute_with_targets(
                         let bit: u16 = 1u16 << fb_c.to_u16()
                         if (plan.feedback_avoided_mask & bit) != 0u16 {
                             let cur_alt: bool = (plan.flip_state_before & bit) != 0u16
-                            let _: bool = gpu.TargetPool.copy_colortex_side(mut rt.pool, fb_c, !cur_alt)
+                            if gpu.TargetPool.copy_colortex_side(mut rt.pool, fb_c, !cur_alt) {
+                                let _: bool = gpu.generate_colortex_mipmap(rt.pool, rt.mipmaps, fb_c, cur_alt)
+                            }
                         }
                         fb_c += 1u8
                     }
@@ -1677,6 +3258,27 @@ pub fn PassGraphRuntime.execute_with_targets(
         }
         let final_c0_alt: bool = (rt.last_flip_state & 1u16) != 0u16 && rt.pool.alt_tex[0] != 0u32
         let _: bool = gpu.TargetPool.blit_colortex_to_fbo(mut rt.pool, 0u8, final_c0_alt, present_fbo, rt.view_w, rt.view_h)
+    }
+
+    // Preserve persistent (`colortexNClear = false`) buffers with odd end-of-frame flip
+    // parity by syncing `alt -> main` so next frame's static `flip_state = 0` reads stay fresh.
+    if executed > 0u32 && rt.last_flip_state != 0u16 {
+        let pc: u8 = 0u8
+        while pc < 16u8 {
+            let bit: u16 = 1u16 << pc.to_u16()
+            let pi_u: u64 = pc.to_u64()
+            if (pc > 0u8 || geom_done)
+                && !rt.colortex_clear[pi_u].clear
+                && (rt.last_flip_state & bit) != 0u16
+                && rt.pool.alt_tex[pi_u] != 0u32
+                && rt.pool.main_tex[pi_u] != 0u32
+            {
+                if gpu.TargetPool.copy_colortex_side(mut rt.pool, pc, true) {
+                    let _: bool = gpu.generate_colortex_mipmap(rt.pool, rt.mipmaps, pc, false)
+                }
+            }
+            pc += 1u8
+        }
     }
 
     unbind_active_shadow_samplers(mut active_shadow_mask, mut active_layout_units)

@@ -58,6 +58,8 @@ public final class Mc26PatchPlan {
     public static final String CLS_LEVEL_RENDERER = "net/minecraft/client/renderer/LevelRenderer";
     public static final String CLS_CHUNK_SECTIONS_TO_RENDER =
         "net/minecraft/client/renderer/chunk/ChunkSectionsToRender";
+    public static final String CLS_SKY_RENDERER = "net/minecraft/client/renderer/SkyRenderer";
+    public static final String CLS_CLOUD_RENDERER = "net/minecraft/client/renderer/CloudRenderer";
     public static final String CLS_GAME_RENDERER = "net/minecraft/client/renderer/GameRenderer";
     public static final String CLS_CAMERA = "net/minecraft/client/Camera";
     public static final String CLS_PROJECTION = "net/minecraft/client/renderer/Projection";
@@ -98,6 +100,9 @@ public final class Mc26PatchPlan {
     public static final String DESC_CHUNK_RENDER_GROUP =
         "(Lnet/minecraft/client/renderer/chunk/ChunkSectionLayerGroup;"
             + "Lcom/mojang/blaze3d/textures/GpuSampler;)V";
+    public static final String DESC_SKY_RENDER_DISC = "(I)V";
+    public static final String DESC_CLOUD_RENDER =
+        "(ILnet/minecraft/client/CloudStatus;FILnet/minecraft/world/phys/Vec3;JF)V";
     public static final String DESC_GAME_RENDERER_RENDER_LEVEL =
         "(Lnet/minecraft/client/DeltaTracker;)V";
     public static final String DESC_GAME_RENDERER_EXTRACT_CAMERA =
@@ -231,6 +236,7 @@ public final class Mc26PatchPlan {
     private static final MethodHook HEADLESS_WINDOW_HOOK;
     private static final MethodHook PACK_REPOSITORY_HOOK;
     private static final List<MethodHook> PACK_REPOSITORY_HOOKS;
+    private static final List<MethodHook> GBUFFER_HOOKS;
     private static final List<MethodHook> CLIENT_WINDOW_HEADLESS_HOOKS;
     private static final List<MethodHook> BRIDGE_CLIENT_WINDOW_HEADLESS_HOOKS;
     private static final Set<String> TARGET_CLASSES;
@@ -594,6 +600,54 @@ public final class Mc26PatchPlan {
         for (Map.Entry<String, List<HookSpec>> e : byOwner.entrySet()) {
             frozenSpecs.put(e.getKey(), Collections.unmodifiableList(e.getValue()));
         }
+        // Client-only bootstrap G-buffer stage hooks. Kept outside ALL_SPECS so ALL_SPECS stays
+        // strictly 1-to-1 with Bridge26 (54 specs), and appended after HEAD_VETO on renderGroup
+        // so vetoed terrain draws never enter a stage.
+        MethodHook gbRenderGroupHead = MethodHook.head(
+            "renderGroup", DESC_CHUNK_RENDER_GROUP,
+            BRIDGE_OWNER, "onGbufferRenderType", "(Ljava/lang/Object;Z)V",
+            Arg.ALOAD_1, Arg.intConst(1));
+        MethodHook gbRenderGroupTail = MethodHook.tail(
+            "renderGroup", DESC_CHUNK_RENDER_GROUP,
+            BRIDGE_OWNER, "onGbufferRenderType", "(Ljava/lang/Object;Z)V",
+            Arg.ALOAD_1, Arg.intConst(0));
+        MethodHook gbSkyHead = MethodHook.head(
+            "renderSkyDisc", DESC_SKY_RENDER_DISC,
+            BRIDGE_OWNER, "onGbufferPhase", "(IZ)V",
+            Arg.intConst(ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC), Arg.intConst(1));
+        MethodHook gbSkyTail = MethodHook.tail(
+            "renderSkyDisc", DESC_SKY_RENDER_DISC,
+            BRIDGE_OWNER, "onGbufferPhase", "(IZ)V",
+            Arg.intConst(ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC), Arg.intConst(0));
+        MethodHook gbCloudsHead = MethodHook.head(
+            "render", DESC_CLOUD_RENDER,
+            BRIDGE_OWNER, "onGbufferPhase", "(IZ)V",
+            Arg.intConst(ShaderGbufferBridge.STAGE_GBUFFERS_CLOUDS), Arg.intConst(1));
+        MethodHook gbCloudsTail = MethodHook.tail(
+            "render", DESC_CLOUD_RENDER,
+            BRIDGE_OWNER, "onGbufferPhase", "(IZ)V",
+            Arg.intConst(ShaderGbufferBridge.STAGE_GBUFFERS_CLOUDS), Arg.intConst(0));
+        appendHook(hooksByOwner, CLS_CHUNK_SECTIONS_TO_RENDER, gbRenderGroupHead);
+        appendHook(hooksByOwner, CLS_CHUNK_SECTIONS_TO_RENDER, gbRenderGroupTail);
+        appendHook(hooksByOwner, CLS_SKY_RENDERER, gbSkyHead);
+        appendHook(hooksByOwner, CLS_SKY_RENDERER, gbSkyTail);
+        appendHook(hooksByOwner, CLS_CLOUD_RENDERER, gbCloudsHead);
+        appendHook(hooksByOwner, CLS_CLOUD_RENDERER, gbCloudsTail);
+        appendHook(bridgeHooksByOwner, CLS_CHUNK_SECTIONS_TO_RENDER, gbRenderGroupHead);
+        appendHook(bridgeHooksByOwner, CLS_CHUNK_SECTIONS_TO_RENDER, gbRenderGroupTail);
+        appendHook(bridgeHooksByOwner, CLS_SKY_RENDERER, gbSkyHead);
+        appendHook(bridgeHooksByOwner, CLS_SKY_RENDERER, gbSkyTail);
+        appendHook(bridgeHooksByOwner, CLS_CLOUD_RENDERER, gbCloudsHead);
+        appendHook(bridgeHooksByOwner, CLS_CLOUD_RENDERER, gbCloudsTail);
+        List<MethodHook> gbufferList = new ArrayList<MethodHook>(6);
+        gbufferList.add(gbRenderGroupHead);
+        gbufferList.add(gbRenderGroupTail);
+        gbufferList.add(gbSkyHead);
+        gbufferList.add(gbSkyTail);
+        gbufferList.add(gbCloudsHead);
+        gbufferList.add(gbCloudsTail);
+        GBUFFER_HOOKS = Collections.unmodifiableList(gbufferList);
+
         Map<String, List<MethodHook>> frozenHooks = freezeHookMap(hooksByOwner);
         Map<String, List<MethodHook>> frozenServerHooks = freezeHookMap(serverHooksByOwner);
         Map<String, List<MethodHook>> frozenBridgeHooks = freezeHookMap(bridgeHooksByOwner);
@@ -782,6 +836,17 @@ public final class Mc26PatchPlan {
     /** Returns the bootstrap {@code PackRepository.<init>} argument-wrap hook descriptor. */
     public static MethodHook packRepositoryHook() {
         return PACK_REPOSITORY_HOOK;
+    }
+
+    /** Returns the client-only bootstrap {@code MarrowBridge} G-buffer hooks (kept outside {@link #allSpecs()}). */
+    public static List<MethodHook> gbufferHooks() {
+        return GBUFFER_HOOKS;
+    }
+
+    /** Returns {@code true} when {@code hook} is one of the client-only bootstrap G-buffer hooks. */
+    public static boolean isGbufferHook(MethodHook hook) {
+        return hook != null && BRIDGE_OWNER.equals(hook.targetOwner)
+            && ("onGbufferPhase".equals(hook.targetName) || "onGbufferRenderType".equals(hook.targetName));
     }
 
     /**

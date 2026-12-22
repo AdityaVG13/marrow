@@ -91,6 +91,7 @@ public final class MinecraftAdapter21Test {
         testEmptyMvmapFailsClosed();
         testStaticHelpers();
         testAdapterRuntimeIntegration();
+        testGbufferBridgeAndRuntimeWiring();
         testPackRepositoryWrapExecution();
         testRealMvmapAndJarVerification(repoRoot, explicitMvmap, requireReal);
 
@@ -146,6 +147,123 @@ public final class MinecraftAdapter21Test {
         check(plan.hasMissingRequired(), "empty MVMAP reports missing required hooks");
         check(plan.unresolvedRequired().size() >= 25, "empty MVMAP lists all missing required hooks");
         check(diag.totalRecorded() > 0L, "empty MVMAP logs unresolved entries to HostDiagRing");
+    }
+
+    private static void testGbufferBridgeAndRuntimeWiring() throws Exception {
+        MarrowBridge.GbufferListener prev = MarrowBridge.gbufferListener;
+        MarrowBridge.resetErrorsForTest();
+        Path tmp = Files.createTempDirectory("marrow-gb-rt-");
+        HostCoreRuntime rt = null;
+        try {
+            MarrowBridge.setGbufferListener(null);
+            MarrowBridge.onGbufferPhase(ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC, true);
+            MarrowBridge.onGbufferTerrainPass(0, true);
+            MarrowBridge.onGbufferRenderType("solid", true);
+            checkEq(0L, MarrowBridge.errorCount(), "null gbufferListener records 0 errors");
+
+            final List<String> events = new ArrayList<String>();
+            MarrowBridge.setGbufferListener(new MarrowBridge.GbufferListener() {
+                @Override
+                public void onGbufferPhase(int stage, boolean enter) {
+                    events.add("P:" + stage + ":" + enter);
+                }
+                @Override
+                public void onGbufferRenderType(Object renderTypeOrName, boolean enter) {
+                    events.add("R:" + renderTypeOrName + ":" + enter);
+                }
+            });
+            MarrowBridge.onGbufferTerrainPass(0, true);
+            MarrowBridge.onGbufferTerrainPass(1, false);
+            MarrowBridge.onGbufferRenderType("translucent", true);
+            checkEq("P:14:true", events.get(0), "pass 0 maps to STAGE_GBUFFERS_TERRAIN (14)");
+            checkEq("P:23:false", events.get(1), "pass 1 maps to STAGE_GBUFFERS_WATER (23)");
+            checkEq("R:translucent:true", events.get(2), "onGbufferRenderType forwards object");
+
+            MarrowBridge.setGbufferListener(new MarrowBridge.GbufferListener() {
+                @Override
+                public void onGbufferPhase(int stage, boolean enter) {
+                    throw new IllegalStateException("synthetic gbuffer failure");
+                }
+            });
+            MarrowBridge.onGbufferPhase(11, true);
+            checkEq(1L, MarrowBridge.errorCount(), "gbuffer RuntimeException reported via reportError");
+
+            MarrowBridge.setGbufferListener(new MarrowBridge.GbufferListener() {
+                @Override
+                public void onGbufferRenderType(Object obj, boolean enter) {
+                    throw new OutOfMemoryError("synthetic vm error");
+                }
+            });
+            boolean vmThrown = false;
+            try {
+                MarrowBridge.onGbufferRenderType("solid", true);
+            } catch (VirtualMachineError expected) {
+                vmThrown = true;
+            }
+            check(vmThrown, "gbuffer VirtualMachineError is rethrown");
+            MarrowBridge.setGbufferListener(null);
+
+            MockBackend backend = new MockBackend();
+            rt = new HostCoreRuntime(backend, tmp, HostAbi.MC_1_21_1, true, false, false);
+            rt.installIntoBridge();
+            check(!rt.gbufferBridge().isEnabled(), "gbufferBridge starts disabled");
+            check(MarrowBridge.gbufferListener == null, "gbufferListener stays null while disabled");
+
+            int[] progs = new int[ShaderGbufferBridge.STAGE_TABLE_SIZE];
+            progs[ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN] = 101;
+            progs[ShaderGbufferBridge.STAGE_GBUFFERS_WATER] = 102;
+            progs[ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC] = 103;
+            rt.setGbufferShaderPrograms(true, progs, 10, 20, 2048, 30, 31, 32);
+            check(rt.gbufferBridge().isEnabled(), "gbufferBridge enabled via setGbufferShaderPrograms");
+            checkEq(2048, rt.gbufferBridge().getShadowResolution(), "shadow resolution propagated");
+            checkEq(101, rt.gbufferBridge().getResolvedProgramId(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN),
+                "terrain program propagated");
+            check(MarrowBridge.gbufferListener != null, "gbufferListener attached when enabled");
+            checkEq(10, rt.hostFrame().getInt(HostAbi.HF_GBUFFER_FBO), "HF_GBUFFER_FBO updated");
+            checkEq(20, rt.hostFrame().getInt(HostAbi.HF_SHADOW_FBO), "HF_SHADOW_FBO updated");
+            checkEq(32, rt.hostFrame().getInt(HostAbi.HF_DEPTHTEX1), "HF_DEPTHTEX1 updated");
+
+            MarrowBridge.onGbufferPhase(ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC, true);
+            checkEq(ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC, rt.gbufferBridge().getCurrentStage(),
+                "onGbufferPhase enter sets current stage");
+            MarrowBridge.onGbufferPhase(ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC, false);
+            checkEq(ShaderGbufferBridge.STAGE_NONE, rt.gbufferBridge().getCurrentStage(),
+                "onGbufferPhase exit restores STAGE_NONE");
+
+            MarrowBridge.onGbufferRenderType("OPAQUE", true);
+            checkEq(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN, rt.gbufferBridge().getCurrentStage(),
+                "OPAQUE group maps to STAGE_GBUFFERS_TERRAIN");
+            MarrowBridge.onGbufferRenderType("OPAQUE", false);
+            MarrowBridge.onGbufferRenderType("TRANSLUCENT", true);
+            checkEq(ShaderGbufferBridge.STAGE_GBUFFERS_WATER, rt.gbufferBridge().getCurrentStage(),
+                "TRANSLUCENT group maps to STAGE_GBUFFERS_WATER");
+            MarrowBridge.onGbufferRenderType("TRANSLUCENT", false);
+            MarrowBridge.onGbufferRenderType(null, true);
+            checkEq(ShaderGbufferBridge.STAGE_NONE, rt.gbufferBridge().getCurrentStage(),
+                "null render type is ignored");
+
+            rt.setGbufferShaderPrograms(false, null, 0, 0, 0, 0, 0, 0);
+            check(!rt.gbufferBridge().isEnabled(), "gbufferBridge disabled when Off");
+            check(MarrowBridge.gbufferListener == null, "gbufferListener cleared when Off");
+            checkEq(30, rt.hostFrame().getInt(HostAbi.HF_MAIN_COLOR_TEX),
+                "main color tex not cleared when shaderpack disabled");
+
+            rt.setGbufferShaderPrograms(true, progs, 10, 20, 1024, 0, 0, 0);
+            check(MarrowBridge.gbufferListener != null, "gbufferListener re-attached");
+            rt.shutdown();
+            check(!rt.gbufferBridge().isEnabled(), "gbufferBridge disabled on shutdown");
+            check(MarrowBridge.gbufferListener == null, "gbufferListener cleared on shutdown");
+            rt.setGbufferShaderPrograms(true, progs, 10, 20, 1024, 0, 0, 0);
+            check(!rt.gbufferBridge().isEnabled(), "gbufferBridge stays disabled after shutdown");
+            check(MarrowBridge.gbufferListener == null, "gbufferListener stays null after shutdown");
+        } finally {
+            if (rt != null) {
+                rt.shutdown();
+            }
+            MarrowBridge.setGbufferListener(prev);
+            MarrowBridge.resetErrorsForTest();
+            deleteRecursive(tmp);
+        }
     }
 
     private static void testStaticHelpers() {
@@ -245,6 +363,31 @@ public final class MinecraftAdapter21Test {
         check(fullPlan.unresolvedOptional().isEmpty(),
             "full plan 0 unresolved optional"
                 + (fullPlan.unresolvedOptional().isEmpty() ? "" : ": " + fullPlan.unresolvedOptional()));
+        Mc21PatchPlan.ClassPlan lrPlan = fullPlan.classPlanByMojang(Mc21PatchPlan.MOJANG_LEVEL_RENDERER);
+        check(lrPlan != null, "full plan includes LevelRenderer");
+        if (lrPlan != null) {
+            int vetoIdx = -1;
+            int gbHeadIdx = -1;
+            int gbCount = 0;
+            List<Mc21PatchPlan.ResolvedHook> lrHooks = lrPlan.hooks();
+            for (int i = 0; i < lrHooks.size(); i++) {
+                Mc21PatchPlan.ResolvedHook rh = lrHooks.get(i);
+                String tn = rh.hook().targetName;
+                if ("onTerrainDraw".equals(tn) && rh.hook().point == ClassFilePatcherV2.Point.HEAD_VETO) {
+                    vetoIdx = i;
+                } else if ("onGbufferRenderType".equals(tn)) {
+                    gbCount++;
+                    if (rh.hook().point == ClassFilePatcherV2.Point.HEAD) {
+                        gbHeadIdx = i;
+                    }
+                } else if ("onGbufferPhase".equals(tn)) {
+                    gbCount++;
+                }
+            }
+            checkEq(6, gbCount, "LevelRenderer has 6 gbuffer hooks (renderSectionLayer/renderSky/renderClouds)");
+            check(vetoIdx >= 0 && gbHeadIdx > vetoIdx,
+                "renderSectionLayer gbuffer HEAD ordered after HEAD_VETO");
+        }
 
         String[] expectedRuntimeClasses = {
             "fgo", "gex", "ges", "ezv", "fhy", "fod", "fgn", "fgp", "fam", "ger",
@@ -533,12 +676,25 @@ public final class MinecraftAdapter21Test {
             "(Ljava/util/Map;)V",
             "a",
             "(Ljava/util/Map;)V"));
+        out.add(rawClass(Mc21PatchPlan.MOJANG_POSE_STACK, "fbi"));
         out.add(rawMethod(
             Mc21PatchPlan.MOJANG_LEVEL_RENDERER,
             "renderSectionLayer",
             "(Lnet/minecraft/client/renderer/RenderType;DDDLorg/joml/Matrix4f;Lorg/joml/Matrix4f;)V",
             "a",
             "(Lgfh;DDDLorg/joml/Matrix4f;Lorg/joml/Matrix4f;)V"));
+        out.add(rawMethod(
+            Mc21PatchPlan.MOJANG_LEVEL_RENDERER,
+            "renderSky",
+            "(Lorg/joml/Matrix4f;Lorg/joml/Matrix4f;FLnet/minecraft/client/Camera;ZLjava/lang/Runnable;)V",
+            "a",
+            "(Lorg/joml/Matrix4f;Lorg/joml/Matrix4f;FLffy;ZLjava/lang/Runnable;)V"));
+        out.add(rawMethod(
+            Mc21PatchPlan.MOJANG_LEVEL_RENDERER,
+            "renderClouds",
+            "(Lcom/mojang/blaze3d/vertex/PoseStack;Lorg/joml/Matrix4f;Lorg/joml/Matrix4f;FDDD)V",
+            "a",
+            "(Lfbi;Lorg/joml/Matrix4f;Lorg/joml/Matrix4f;FDDD)V"));
         out.add(rawClass(Mc21PatchPlan.MOJANG_WINDOW_EVENT_HANDLER, "fan"));
         out.add(rawClass(Mc21PatchPlan.MOJANG_SCREEN_MANAGER, "fak"));
         out.add(rawClass(Mc21PatchPlan.MOJANG_DISPLAY_DATA, "faa"));
