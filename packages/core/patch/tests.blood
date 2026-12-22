@@ -717,9 +717,15 @@ test "vessel_aot_patch_set builds, verifies, and covers all five groups with Moj
             match_26 += 1u32
         }
 
-        if t.member_mojang == "populateNeighbours" && t.kind == PatchKind.ReplaceFieldTable {
+        if t.member_mojang == "populateNeighbours"
+            && t.kind == PatchKind.ReplaceFieldTable
+            && t.flags == (PATCH_FLAG_PASS_THIS | PATCH_FLAG_PASS_ARGS)
+        {
             seen_state_121 = true
-        } else if t.member_mojang == "initializeNeighbors" && t.kind == PatchKind.ReplaceFieldTable {
+        } else if t.member_mojang == "initializeNeighbors"
+            && t.kind == PatchKind.ReplaceFieldTable
+            && t.flags == (PATCH_FLAG_PASS_THIS | PATCH_FLAG_PASS_ARGS | PATCH_FLAG_OPTIONAL | PATCH_FLAG_GATED_BOTH_SIDES)
+        {
             seen_state_26 = true
         } else if t.owner_mojang == "net/minecraft/client/renderer/block/model/FaceBakery" && t.kind == PatchKind.DeduplicateReturn {
             seen_quad_121 = true
@@ -884,4 +890,126 @@ test "mcpt_verify, mcpt_read_entry, mcpt_span_bytes, and mcpt_matches_mc perform
     let empty: Vec<u8> = Vec.new<u8>()
     assert zero_alloc_mcpt_verify(valid.view_of(), bad_crc.view_of(), empty.view_of())
     assert zero_alloc_mcpt_matches(valid.view_of(), bad_magic.view_of()) == 20u32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_count_active_side(raw: [u8], invalid: [u8], mc_code: u32, dedicated_server: bool) -> u32 {
+    let n: u32 = mcpt_count(raw)
+    let active: u32 = 0u32
+    let i: u32 = 0u32
+    while i < n {
+        if mcpt_matches_mc(raw, i, mc_code) && mcpt_matches_side(raw, i, dedicated_server) {
+            active += 1u32
+        }
+        i += 1u32
+    }
+    if mcpt_matches_side(raw, n, dedicated_server)
+        || mcpt_matches_side(raw, 0xFFFF_FFFFu32, dedicated_server)
+        || mcpt_matches_side(invalid, 0u32, dedicated_server)
+    {
+        return 0xFFFF_FFFFu32
+    }
+    active
+}
+
+test "mcpt_matches_side handles all four side-flag masks and bounds cleanly" {
+    assert PATCH_FLAG_GATED_BOTH_SIDES == (PATCH_FLAG_CLIENT_ONLY | PATCH_FLAG_SERVER_ONLY)
+    assert (PATCH_FLAG_GATED_BOTH_SIDES & 0xFF80u16) == 0u16
+
+    let b: PatchSetBuilder = PatchSetBuilder.new()
+    b.add(make_target("net/minecraft/Side", "both", "()V", 1u32, 1u32, 0i16, PatchKind.HeadHook, "endReload", PATCH_FLAG_NONE))
+    b.add(make_target("net/minecraft/Side", "client", "()V", 1u32, 1u32, 0i16, PatchKind.HeadHook, "endReload", PATCH_FLAG_CLIENT_ONLY))
+    b.add(make_target("net/minecraft/Side", "gated", "()V", 1u32, 1u32, 0i16, PatchKind.HeadHook, "endReload", PATCH_FLAG_GATED_BOTH_SIDES))
+    b.add(make_target("net/minecraft/Side", "server", "()V", 1u32, 1u32, 0i16, PatchKind.HeadHook, "endReload", PATCH_FLAG_SERVER_ONLY))
+    let bytes: Vec<u8> = b.finish() catch { _ => { assert false; Vec.new<u8>() } }
+    let raw: [u8] = bytes.view_of()
+    assert mcpt_verify(raw)
+    assert mcpt_count(raw) == 4u32
+
+    // Sorted by member name: 0=both, 1=client, 2=gated, 3=server.
+    assert mcpt_matches_side(raw, 0u32, false)
+    assert mcpt_matches_side(raw, 0u32, true)
+    assert mcpt_matches_side(raw, 1u32, false)
+    assert !mcpt_matches_side(raw, 1u32, true)
+    assert !mcpt_matches_side(raw, 2u32, false)
+    assert !mcpt_matches_side(raw, 2u32, true)
+    assert !mcpt_matches_side(raw, 3u32, false)
+    assert mcpt_matches_side(raw, 3u32, true)
+
+    // Out-of-bounds and truncated/invalid buffers always return false.
+    assert !mcpt_matches_side(raw, 4u32, false)
+    assert !mcpt_matches_side(raw, 4u32, true)
+    assert !mcpt_matches_side(raw[0u64..12u64], 0u32, false)
+    assert !mcpt_matches_side(raw[0u64..raw.len() - 1u64], 0u32, true)
+}
+
+test "vessel_aot_patch_set gates 26.1.2 initializeNeighbors regression and keeps CRC deterministic" {
+    let targets: Vec<PatchTarget> = vessel_aot_patch_set()
+    let b1: PatchSetBuilder = PatchSetBuilder.new()
+    b1.add_all(targets.view_of())
+    let bytes1: Vec<u8> = b1.finish() catch { _ => { assert false; Vec.new<u8>() } }
+    let raw: [u8] = bytes1.view_of()
+    assert mcpt_verify(raw)
+    assert bytes1.len() == 3725u64
+    assert mcpt_count(raw) == 15u32
+
+    let bad_magic: Vec<u8> = bytes1.clone()
+    bad_magic[0u64] = 0u8
+    let empty: Vec<u8> = Vec.new<u8>()
+
+    // Active counts per (mc_version, side) match McptLowerer.lowerEntry.
+    assert zero_alloc_count_active_side(raw, empty.view_of(), wire.MC_1_7_10, false) == 0u32
+    assert zero_alloc_count_active_side(raw, empty.view_of(), wire.MC_1_7_10, true) == 0u32
+    assert zero_alloc_count_active_side(raw, bad_magic.view_of(), wire.MC_1_21_1, false) == 10u32
+    assert zero_alloc_count_active_side(raw, bad_magic.view_of(), wire.MC_1_21_1, true) == 5u32
+    assert zero_alloc_count_active_side(raw, bad_magic.view_of(), wire.MC_26_1_2, false) == 9u32
+    assert zero_alloc_count_active_side(raw, bad_magic.view_of(), wire.MC_26_1_2, true) == 4u32
+
+    // Locate StateHolder.initializeNeighbors and verify both-side gating + CRC protection.
+    let found_idx: u32 = 0xFFFF_FFFFu32
+    let found_pop: bool = false
+    let i: u32 = 0u32
+    while i < 15u32 {
+        let t: PatchTarget = match mcpt_decode_target(raw, i) { .Some(v) => v, .None => { assert false; return } }
+        if t.owner_mojang == "net/minecraft/world/level/block/state/StateHolder" {
+            if t.member_mojang == "initializeNeighbors" {
+                found_idx = i
+                assert (t.flags & PATCH_FLAG_GATED_BOTH_SIDES) == PATCH_FLAG_GATED_BOTH_SIDES
+                assert !mcpt_matches_side(raw, i, false)
+                assert !mcpt_matches_side(raw, i, true)
+            } else if t.member_mojang == "populateNeighbours" {
+                found_pop = true
+                assert (t.flags & PATCH_FLAG_GATED_BOTH_SIDES) == 0u16
+                assert mcpt_matches_side(raw, i, false)
+                assert mcpt_matches_side(raw, i, true)
+            }
+        }
+        i += 1u32
+    }
+    assert found_idx < 15u32
+    assert found_pop
+
+    // Reversing input order produces byte-identical output and CRC-32.
+    let b2: PatchSetBuilder = PatchSetBuilder.new()
+    let r: u64 = targets.len()
+    while r > 0u64 {
+        r -= 1u64
+        b2.add(targets[r])
+    }
+    let bytes2: Vec<u8> = b2.finish() catch { _ => { assert false; Vec.new<u8>() } }
+    assert std.bytes.eq(raw, bytes2.view_of())
+
+    // Tampering the flags word of initializeNeighbors without updating CRC-32 is rejected.
+    let flags_off: u64 = MCPT_HEADER_BYTES + found_idx.to_u64() * MCPT_ENTRY_BYTES + 58u64
+    let tampered: Vec<u8> = bytes1.clone()
+    let orig_flags: u16 = wire.get_u16_le(tampered.view_of(), flags_off)
+    wire.put_u16_le(mut tampered.view_of_mut(), flags_off, orig_flags & (0xFFFFu16 ^ PATCH_FLAG_GATED_BOTH_SIDES))
+    assert !mcpt_verify(tampered.view_of())
+
+    // Resealing after removing the gate restores 10 client / 5 server on 26.1.2.
+    let ungated: Vec<u8> = reseal_crc(move tampered)
+    assert mcpt_verify(ungated.view_of())
+    assert wire.get_u32_le(ungated.view_of(), MCPT_CRC_OFF) != wire.get_u32_le(raw, MCPT_CRC_OFF)
+    assert zero_alloc_count_active_side(ungated.view_of(), empty.view_of(), wire.MC_26_1_2, false) == 10u32
+    assert zero_alloc_count_active_side(ungated.view_of(), empty.view_of(), wire.MC_26_1_2, true) == 5u32
 }
