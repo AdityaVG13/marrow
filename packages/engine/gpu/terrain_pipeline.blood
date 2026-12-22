@@ -720,6 +720,29 @@ priv fn vtp_deferred_remove_world(mut list: Vec<VtpDeferredJob>, dim: i32) {
     }
 }
 
+priv fn vtp_is_generation_parked(
+    oversized: [VtpParkedSection],
+    region_waiters: [VtpDeferredJob],
+    key: chunk.SectionKey,
+    generation: u64,
+) -> bool {
+    let i: u64 = 0u64
+    while i < oversized.len() {
+        if oversized[i].key == key && oversized[i].generation >= generation {
+            return true
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < region_waiters.len() {
+        if region_waiters[i].key == key && region_waiters[i].generation >= generation {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
 /// Lazily allocated open-addressed set of live `chunk.SectionKey` entries tracked in `scheduler`.
 priv struct VtpKeySet {
     /// Dense array of distinct tracked section keys.
@@ -761,6 +784,10 @@ priv fn vtp_key_set_find_bucket(set: VtpKeySet, key: chunk.SectionKey) -> u64 {
         probes += 1u64
     }
     VTP_RAW_NONE
+}
+
+priv fn vtp_key_set_contains(set: VtpKeySet, key: chunk.SectionKey) -> bool {
+    vtp_key_set_find_bucket(set, key) != VTP_RAW_NONE
 }
 
 priv fn vtp_key_set_rehash(mut set: VtpKeySet, target_cap: u64) {
@@ -1584,6 +1611,8 @@ pub struct VesselTerrainPipeline {
     priv raw_sections: VtpRawSectionStore,
     /// Lazily populated set of distinct section keys currently tracked in `scheduler`.
     priv sched_keys: VtpKeySet,
+    /// Lazily populated set of provider- or direct-supplied section keys tracked in `scheduler`.
+    priv provider_keys: VtpKeySet,
     /// Oversized async raw sections parked outside `scheduler` until data, pack, or budget changes.
     priv parked_oversized: Vec<VtpParkedSection>,
     /// Raw sections parked outside `scheduler` after region-capacity exhaustion until a region frees or their target region exists.
@@ -1974,6 +2003,7 @@ pub fn VesselTerrainPipeline.with_config(raw_cfg: TerrainPipelineConfig) -> Vess
         mmdl2_table: chunk.BlockModelTable.new(),
         raw_sections: vtp_raw_store_new(),
         sched_keys: vtp_key_set_new(),
+        provider_keys: vtp_key_set_new(),
         parked_oversized: Vec.new<VtpParkedSection>(),
         parked_region: Vec.new<VtpDeferredJob>(),
         retry_jobs: Vec.new<VtpDeferredJob>(),
@@ -2207,6 +2237,7 @@ pub fn VesselTerrainPipeline.destroy(mut pipe: VesselTerrainPipeline) needs { gl
     pipe.scheduler = chunk.MeshScheduler.new(cfg.max_sections)
     vtp_raw_clear(mut pipe.raw_sections)
     vtp_key_set_clear(mut pipe.sched_keys)
+    vtp_key_set_clear(mut pipe.provider_keys)
     pipe.parked_oversized.clear()
     pipe.parked_region.clear()
     pipe.retry_jobs.clear()
@@ -2388,10 +2419,11 @@ priv fn vtp_mark_raw_neighbors_dirty(
                                         },
                                         .None => false,
                                     }
-                                    let _: u64 = VesselTerrainPipeline.ingest_section_data(
+                                    let _: u64 = vtp_ingest_section_data_inner(
                                         mut pipe,
                                         nb_key,
                                         immediate || parked_imm,
+                                        false,
                                     )
                                 }
                             }
@@ -2470,6 +2502,7 @@ pub fn VesselTerrainPipeline.clear_mmdl2_pack(mut pipe: VesselTerrainPipeline) {
             si += 1u64
         } else {
             vtp_key_set_swap_remove(mut pipe.sched_keys, si)
+            vtp_key_set_remove_key(mut pipe.provider_keys, key)
             pruned = true
         }
     }
@@ -2613,13 +2646,11 @@ pub fn VesselTerrainPipeline.set_world_textures(
     pipe.lightmap_tex = lightmap_tex
 }
 
-/// Marks section `key` dirty in `pipe.scheduler` (immediate lane when `immediate` is `true`
-/// and within `chunk.IMMEDIATE_CHEBYSHEV_RADIUS`, otherwise async). Returns the assigned
-/// monotonic generation, or `0` when the scheduler is full.
-pub fn VesselTerrainPipeline.ingest_section_data(
+priv fn vtp_ingest_section_data_inner(
     mut pipe: VesselTerrainPipeline,
     key: chunk.SectionKey,
     immediate: bool,
+    is_provider: bool,
 ) -> u64 {
     let gen: u64 = if immediate {
         chunk.mark_dirty_immediate(mut pipe.scheduler, key)
@@ -2628,8 +2659,24 @@ pub fn VesselTerrainPipeline.ingest_section_data(
     }
     if gen > 0u64 {
         vtp_key_set_insert(mut pipe.sched_keys, key)
+        if is_provider {
+            vtp_key_set_insert(mut pipe.provider_keys, key)
+        } else {
+            vtp_key_set_remove_key(mut pipe.provider_keys, key)
+        }
     }
     gen
+}
+
+/// Marks section `key` dirty in `pipe.scheduler` (immediate lane when `immediate` is `true`
+/// and within `chunk.IMMEDIATE_CHEBYSHEV_RADIUS`, otherwise async). Returns the assigned
+/// monotonic generation, or `0` when the scheduler is full.
+pub fn VesselTerrainPipeline.ingest_section_data(
+    mut pipe: VesselTerrainPipeline,
+    key: chunk.SectionKey,
+    immediate: bool,
+) -> u64 {
+    vtp_ingest_section_data_inner(mut pipe, key, immediate, true)
 }
 
 /// Unpacks a uniform single-value section into `dst` via `chunk.unpack_section_single_val`
@@ -2767,9 +2814,7 @@ pub fn VesselTerrainPipeline.ingest_section_mc17_raw(
     )
     let empty_tints: [u32; 0] = []
     scratch_vec[0u64].clear()
-    let gen: u64 = VesselTerrainPipeline.ingest_section_mc17(
-        mut pipe,
-        key,
+    let gen: u64 = if chunk.unpack_section_mc17(
         mut scratch_vec[0u64],
         lsb_4096,
         meta_2048,
@@ -2779,8 +2824,11 @@ pub fn VesselTerrainPipeline.ingest_section_mc17_raw(
         palette_lut,
         flags_lut.view_of(),
         empty_tints,
-        immediate,
-    )
+    ) {
+        vtp_ingest_section_data_inner(mut pipe, key, immediate, false)
+    } else {
+        0u64
+    }
     pipe.mmdl2_flags_lut = move flags_lut
     if gen > 0u64 {
         vtp_parked_remove_key(mut pipe.parked_oversized, key)
@@ -2867,16 +2915,14 @@ pub fn VesselTerrainPipeline.ingest_section_mc21_raw(
             uniform_block_light & 0x0Fu8,
             uniform_sky_light & 0x0Fu8,
         )
-        let g: u64 = VesselTerrainPipeline.ingest_section_single_val(
-            mut pipe,
-            key,
+        chunk.unpack_section_single_val(
             mut scratch_vec[0u64],
             state_id,
             fl,
             uni_light,
             chunk.TINT_WHITE,
-            immediate,
         )
+        let g: u64 = vtp_ingest_section_data_inner(mut pipe, key, immediate, false)
         if g > 0u64 {
             vtp_apply_uniform_section_light(
                 mut scratch_vec[0u64],
@@ -2889,9 +2935,7 @@ pub fn VesselTerrainPipeline.ingest_section_mc21_raw(
         g
     } else {
         let empty_tints: [u32; 0] = []
-        VesselTerrainPipeline.ingest_section_mc21(
-            mut pipe,
-            key,
+        if chunk.unpack_section_mc21(
             mut scratch_vec[0u64],
             bits_per_entry,
             data_u64,
@@ -2903,8 +2947,11 @@ pub fn VesselTerrainPipeline.ingest_section_mc21_raw(
             uniform_block_light,
             uniform_sky_light,
             empty_tints,
-            immediate,
-        )
+        ) {
+            vtp_ingest_section_data_inner(mut pipe, key, immediate, false)
+        } else {
+            0u64
+        }
     }
     pipe.mmdl2_flags_lut = move flags_lut
     if gen > 0u64 {
@@ -3818,6 +3865,18 @@ pub fn VesselTerrainPipeline.commit_section_mesh(
     vis_mask_36: u64,
     scratch: chunk.MesherScratch,
 ) -> (bool, u64, u32, u32, bool) needs { gl_api.GlDispatch } {
+    let is_raw: bool = vtp_raw_find(pipe.raw_sections, key) != VTP_RAW_NONE
+    vtp_commit_section_mesh_inner(mut pipe, key, generation, vis_mask_36, scratch, is_raw)
+}
+
+priv fn vtp_commit_section_mesh_inner(
+    mut pipe: VesselTerrainPipeline,
+    key: chunk.SectionKey,
+    generation: u64,
+    vis_mask_36: u64,
+    scratch: chunk.MesherScratch,
+    is_raw: bool,
+) -> (bool, u64, u32, u32, bool) needs { gl_api.GlDispatch } {
     if !pipe.initialized || pipe.shared_ebo.buf == 0u32 {
         return (false, 0u64, 0u32, 0u32, false)
     }
@@ -3844,8 +3903,22 @@ pub fn VesselTerrainPipeline.commit_section_mesh(
         }
     }
 
+    if vtp_is_generation_parked(
+        pipe.parked_oversized.view_of(),
+        pipe.parked_region.view_of(),
+        key,
+        generation,
+    ) || (!pipe.scheduler.is_queued(key) && !pipe.scheduler.is_in_flight(key)) {
+        let _: bool = chunk.commit_result(mut pipe.scheduler, key, generation, 0u64, 0u32)
+        pipe.stats.stale_dropped = prim.sat_add_u64(pipe.stats.stale_dropped, 1u64)
+        return (false, 0u64, 0u32, 0u32, true)
+    }
+
     if scratch.overflowed {
         vtp_key_set_insert(mut pipe.sched_keys, key)
+        if !is_raw {
+            vtp_key_set_insert(mut pipe.provider_keys, key)
+        }
         vtp_retire_parked_job(mut pipe.scheduler, key, generation)
         vtp_parked_upsert(mut pipe.parked_oversized, key, generation, VTP_PARKED_OVERFLOW_BYTES)
         return (false, 0u64, 0u32, 0u32, false)
@@ -3878,6 +3951,9 @@ pub fn VesselTerrainPipeline.commit_section_mesh(
             return (false, 0u64, 0u32, 0u32, true)
         }
         vtp_key_set_insert(mut pipe.sched_keys, key)
+        if !is_raw {
+            vtp_key_set_insert(mut pipe.provider_keys, key)
+        }
         pipe.cull_grid_dirty = true
         vtp_sync_vram_stats(mut pipe)
         return (true, 0u64, 0u32, 0u32, false)
@@ -3947,6 +4023,9 @@ pub fn VesselTerrainPipeline.commit_section_mesh(
     }
 
     vtp_key_set_insert(mut pipe.sched_keys, key)
+    if !is_raw {
+        vtp_key_set_insert(mut pipe.provider_keys, key)
+    }
     pipe.stats.bytes_uploaded = prim.sat_add_u64(pipe.stats.bytes_uploaded, total_bytes)
     pipe.cull_grid_dirty = true
     vtp_sync_vram_stats(mut pipe)
@@ -4096,9 +4175,15 @@ pub fn VesselTerrainPipeline.rebuild_and_upload_budgeted_with_mmdl2(
                 if !vtp_is_section_tracked(pipe, job.key) {
                     let _: bool = chunk.on_section_unload(mut pipe.scheduler, job.key)
                     vtp_key_set_remove_key(mut pipe.sched_keys, job.key)
+                    vtp_key_set_remove_key(mut pipe.provider_keys, job.key)
                 }
                 ji += 1u64
                 continue
+            }
+            let imm_is_raw: bool = vtp_raw_find(pipe.raw_sections, job.key) != VTP_RAW_NONE
+            if !imm_is_raw {
+                vtp_key_set_insert(mut pipe.sched_keys, job.key)
+                vtp_key_set_insert(mut pipe.provider_keys, job.key)
             }
             let quads: u32 = vtp_mesh_job_section(
                 pipe.section_scratch[0u64],
@@ -4121,12 +4206,13 @@ pub fn VesselTerrainPipeline.rebuild_and_upload_budgeted_with_mmdl2(
             let vis: u64 = chunk.compute_cave_visibility_36bit(pipe.section_scratch[0u64])
             let bytes: u64 = scratch.total_bytes()
             let _: bool = pipe.budget.try_consume(bytes, true)
-            let cres: (bool, u64, u32, u32, bool) = VesselTerrainPipeline.commit_section_mesh(
+            let cres: (bool, u64, u32, u32, bool) = vtp_commit_section_mesh_inner(
                 mut pipe,
                 job.key,
                 job.generation,
                 vis,
                 scratch,
+                imm_is_raw,
             )
             rstats.regions_grown += cres.2
             rstats.copy_ops_applied += cres.3
@@ -4181,8 +4267,14 @@ pub fn VesselTerrainPipeline.rebuild_and_upload_budgeted_with_mmdl2(
             if !vtp_is_section_tracked(pipe, job.key) {
                 let _: bool = chunk.on_section_unload(mut pipe.scheduler, job.key)
                 vtp_key_set_remove_key(mut pipe.sched_keys, job.key)
+                vtp_key_set_remove_key(mut pipe.provider_keys, job.key)
             }
             continue
+        }
+        let async_is_raw: bool = vtp_raw_find(pipe.raw_sections, job.key) != VTP_RAW_NONE
+        if !async_is_raw {
+            vtp_key_set_insert(mut pipe.sched_keys, job.key)
+            vtp_key_set_insert(mut pipe.provider_keys, job.key)
         }
         let quads: u32 = vtp_mesh_job_section(
             pipe.section_scratch[0u64],
@@ -4208,12 +4300,13 @@ pub fn VesselTerrainPipeline.rebuild_and_upload_budgeted_with_mmdl2(
             break
         }
         let vis: u64 = chunk.compute_cave_visibility_36bit(pipe.section_scratch[0u64])
-        let cres: (bool, u64, u32, u32, bool) = VesselTerrainPipeline.commit_section_mesh(
+        let cres: (bool, u64, u32, u32, bool) = vtp_commit_section_mesh_inner(
             mut pipe,
             job.key,
             job.generation,
             vis,
             scratch,
+            async_is_raw,
         )
         rstats.regions_grown += cres.2
         rstats.copy_ops_applied += cres.3
@@ -4328,15 +4421,23 @@ pub fn VesselTerrainPipeline.rebuild_and_upload_mmdl2_budgeted(
             break
         }
         let job: chunk.MeshJob = one[0u64]
-        tried += 1u32
         let raw_idx: u64 = vtp_raw_find(raw_store, job.key)
         if raw_idx == VTP_RAW_NONE {
-            if !vtp_is_section_tracked(pipe, job.key) {
+            if vtp_is_section_tracked(pipe, job.key) || vtp_key_set_contains(pipe.provider_keys, job.key) {
+                retry_jobs.push(VtpDeferredJob {
+                    key: job.key,
+                    generation: job.generation,
+                    immediate: job.immediate,
+                })
+            } else {
                 let _: bool = chunk.on_section_unload(mut pipe.scheduler, job.key)
                 vtp_key_set_remove_key(mut pipe.sched_keys, job.key)
+                vtp_key_set_remove_key(mut pipe.provider_keys, job.key)
+                tried += 1u32
             }
             continue
         }
+        tried += 1u32
         pipe.section_scratch[0u64].clear()
         vtp_raw_fill_padded_with_halos(
             raw_store,
@@ -4398,12 +4499,13 @@ pub fn VesselTerrainPipeline.rebuild_and_upload_mmdl2_budgeted(
             break
         }
         let vis: u64 = chunk.compute_cave_visibility_36bit(pipe.section_scratch[0u64])
-        let cres: (bool, u64, u32, u32, bool) = VesselTerrainPipeline.commit_section_mesh(
+        let cres: (bool, u64, u32, u32, bool) = vtp_commit_section_mesh_inner(
             mut pipe,
             job.key,
             job.generation,
             vis,
             scratch,
+            true,
         )
         if cres.0 {
             if job.immediate {
@@ -4467,6 +4569,7 @@ pub fn VesselTerrainPipeline.on_section_unload(
     let key: chunk.SectionKey = chunk.SectionKey.new(dim, sx, sy, sz)
     let sched_removed: bool = chunk.on_section_unload(mut pipe.scheduler, key)
     vtp_key_set_remove_key(mut pipe.sched_keys, key)
+    vtp_key_set_remove_key(mut pipe.provider_keys, key)
     let prev_po: u64 = pipe.parked_oversized.len()
     vtp_parked_remove_key(mut pipe.parked_oversized, key)
     let po_removed: bool = pipe.parked_oversized.len() < prev_po
@@ -4542,6 +4645,7 @@ pub fn VesselTerrainPipeline.on_chunk_unload(
 ) -> u32 needs { gl_api.GlDispatch } {
     let sched_removed: u32 = chunk.on_chunk_unload(mut pipe.scheduler, dim, cx, cz)
     vtp_key_set_remove_chunk(mut pipe.sched_keys, dim, cx, cz)
+    vtp_key_set_remove_chunk(mut pipe.provider_keys, dim, cx, cz)
     vtp_parked_remove_chunk(mut pipe.parked_oversized, dim, cx, cz)
     vtp_deferred_remove_chunk(mut pipe.parked_region, dim, cx, cz)
     let removed_halos: Vec<VtpRemovedSectionHalo> = Vec.new<VtpRemovedSectionHalo>()
@@ -4632,6 +4736,7 @@ pub fn VesselTerrainPipeline.on_world_unload(
 ) -> u32 needs { gl_api.GlDispatch } {
     let sched_removed: u32 = chunk.on_world_unload(mut pipe.scheduler, dim)
     vtp_key_set_remove_world(mut pipe.sched_keys, dim)
+    vtp_key_set_remove_world(mut pipe.provider_keys, dim)
     vtp_parked_remove_world(mut pipe.parked_oversized, dim)
     vtp_deferred_remove_world(mut pipe.parked_region, dim)
     let raw_removed: u32 = vtp_raw_remove_world(mut pipe.raw_sections, dim)

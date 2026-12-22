@@ -4995,3 +4995,170 @@ test "VesselTerrainPipeline overflowed rebuild preserves previous mesh and parks
     gl_api.mock_gl_close(move s)
 }
 
+test "VesselTerrainPipeline raw rebuild preserves provider section after pack clear while dropping absent halo" {
+    let raw_pack_a: Vec<u8> = vtp_t_encode_mmdl2(vtp_t_make_mmdl2_pack())
+    let crc_a: u32 = std.hash.crc32(raw_pack_a.view_of())
+    let raw_pack_b: Vec<u8> = vtp_t_encode_mmdl2(vtp_t_make_baked_cube_mmdl2_pack())
+    let crc_b: u32 = std.hash.crc32(raw_pack_b.view_of())
+
+    let tbl: chunk.BlockModelTable = vtp_t_make_table()
+    let sec_ok: chunk.PaddedSection18 = chunk.PaddedSection18.new()
+    sec_ok.fill_light(0u8, 15u8)
+    sec_ok.set(8i32, 8i32, 8i32, VTP_T_STONE, VTP_T_F_STONE, 0xF0u8, chunk.TINT_WHITE)
+
+    let palette: [u16; 2] = [0u16, 1u16]
+    let empty_u8: [u8; 0] = []
+    let empty_u32: [u32; 0] = []
+    let vox_mid: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+    vox_mid[(8u64 << 8u64) | (8u64 << 4u64) | 8u64] = 1u8
+    let packed_mid: Vec<u64> = vtp_t_pack_mc21_bpe4(vox_mid.view_of())
+
+    let k_prov: chunk.SectionKey = chunk.SectionKey.new(0i32, 0i32, 0i32, 0i32)
+    let k_raw: chunk.SectionKey = chunk.SectionKey.new(0i32, 1i32, 0i32, 0i32)
+    let k_halo: chunk.SectionKey = chunk.SectionKey.new(0i32, -1i32, 0i32, 0i32)
+
+    let s = gl_api.mock_gl_new()
+    provide { gl_api.MockGlDispatch(s) } {
+        let pipe: VesselTerrainPipeline = VesselTerrainPipeline.with_config(vtp_t_small_cfg())
+        assert pipe.init(true)
+        assert pipe.set_mmdl2_bytes_with_crc32(raw_pack_a.view_of(), crc_a)
+        pipe.set_camera(0i32, 0i32, 0i32)
+
+        assert pipe.ingest_section_data(k_prov, true) > 0u64
+        let r0: TerrainRebuildStats = pipe.rebuild_and_upload_budgeted(
+            0i32, 0i32, 0i32, 4u32, tbl,
+            |k: chunk.SectionKey, mut dst: chunk.PaddedSection18| -> bool {
+                if k == k_prov {
+                    vtp_t_copy_section_into(sec_ok, mut dst)
+                    true
+                } else {
+                    false
+                }
+            },
+        )
+        assert r0.immediate_rebuilt == 1u32
+        assert pipe.ingest_section_mc21_raw(
+            0i32, 1i32, 0i32, 0i32,
+            4u8, packed_mid.view_of(), 2u32, palette,
+            empty_u8, empty_u8, 0u8, 0u8, empty_u32, true,
+        ) > 0u64
+        assert pipe.rebuild_and_upload_mmdl2_budgeted(4u32) == 1u32
+        assert pipe.active_sections == 2u32
+
+        // Mark a boundary block to also schedule an absent halo neighbor at (-1, 0, 0).
+        assert pipe.mark_block_dirty(0i32, 0i32, 8i32, 8i32, false) == 2u32
+        assert pipe.scheduler.contains(k_halo)
+
+        pipe.clear_mmdl2_pack()
+        assert pipe.set_mmdl2_bytes_with_crc32(raw_pack_b.view_of(), crc_b)
+
+        // Running raw rebuild first with room for all jobs rebuilds k_raw, drops absent k_halo, and keeps k_prov queued.
+        assert pipe.rebuild_and_upload_mmdl2_budgeted(8u32) == 1u32
+        assert pipe.active_sections == 1u32
+        assert pipe.scheduler.contains(k_prov) && pipe.scheduler.is_queued(k_prov) && !pipe.scheduler.is_in_flight(k_prov)
+        assert !pipe.scheduler.contains(k_halo)
+
+        // Subsequent provider rebuild still receives k_prov and restores both sections.
+        let r1: TerrainRebuildStats = pipe.rebuild_and_upload_budgeted(
+            0i32, 0i32, 0i32, 8u32, tbl,
+            |k: chunk.SectionKey, mut dst: chunk.PaddedSection18| -> bool {
+                if k == k_prov {
+                    vtp_t_copy_section_into(sec_ok, mut dst)
+                    true
+                } else {
+                    false
+                }
+            },
+        )
+        assert r1.async_rebuilt == 1u32 && pipe.active_sections == 2u32
+        assert pipe.scheduler.quad_count_of(k_prov) == 6u32
+        assert pipe.scheduler.quad_count_of(k_raw) == 6u32
+
+        // Even with max_sections == 1 and closer k_prov, raw rebuild still finishes k_raw and preserves k_prov.
+        pipe.clear_mmdl2_pack()
+        assert pipe.set_mmdl2_bytes_with_crc32(raw_pack_a.view_of(), crc_a)
+        assert pipe.rebuild_and_upload_mmdl2_budgeted(1u32) == 1u32
+        assert pipe.active_sections == 1u32
+        assert pipe.scheduler.contains(k_prov) && pipe.scheduler.is_queued(k_prov)
+
+        pipe.destroy()
+        assert gl_api.mock_gl_live_count(s) == 0u64
+    }
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}
+
+test "VesselTerrainPipeline retrying overflowed generation preserves prior mesh" {
+    let tbl: chunk.BlockModelTable = vtp_t_make_table()
+    let sec_ok: chunk.PaddedSection18 = chunk.PaddedSection18.new()
+    sec_ok.fill_light(0u8, 15u8)
+    sec_ok.set(8i32, 8i32, 8i32, VTP_T_STONE, VTP_T_F_STONE, 0xF0u8, chunk.TINT_WHITE)
+
+    let sc_ok: chunk.MesherScratch = chunk.MesherScratch.new()
+    chunk.mesh_section_fast(sec_ok, tbl, 0u16, mut sc_ok)
+    assert sc_ok.total_quads == 6u32
+    let sc_empty: chunk.MesherScratch = chunk.MesherScratch.new()
+    let sc_ov: chunk.MesherScratch = chunk.MesherScratch.new()
+    sc_ov.overflowed = true
+
+    let k1: chunk.SectionKey = chunk.SectionKey.new(0i32, 0i32, 0i32, 0i32)
+    let k2: chunk.SectionKey = chunk.SectionKey.new(0i32, 1i32, 0i32, 0i32)
+
+    let s = gl_api.mock_gl_new()
+    provide { gl_api.MockGlDispatch(s) } {
+        let pipe: VesselTerrainPipeline = VesselTerrainPipeline.with_config(vtp_t_small_cfg())
+        assert pipe.init(true)
+
+        // Commit generation 1, then park generation 2 with overflowed scratch.
+        let g1: u64 = pipe.ingest_section_data(k1, true)
+        assert pipe.commit_section_mesh(k1, g1, CAVE_VIS_ALL, sc_ok).0
+        let bytes_after_g1: u64 = pipe.stats.bytes_uploaded
+        let slot1: u64 = chunk.region_section_slot(0i32, 0i32, 0i32).to_u64()
+        assert pipe.active_sections == 1u32 && pipe.scheduler.quad_count_of(k1) == 6u32
+        assert pipe.regions[0u64].sec_has_mesh[slot1] && pipe.regions[0u64].sec_gen[slot1] == g1
+
+        let g2: u64 = pipe.ingest_section_data(k1, true)
+        let c_ov: (bool, u64, u32, u32, bool) = pipe.commit_section_mesh(k1, g2, CAVE_VIS_ALL, sc_ov)
+        assert !c_ov.0 && !c_ov.4
+        assert pipe.active_sections == 1u32 && pipe.regions[0u64].sec_has_mesh[slot1]
+
+        // Retrying generation 2 (valid, empty, or overflowed) must reject as stale before mutating region state.
+        let stale0: u64 = pipe.stats.stale_dropped
+        let c_dup_ok: (bool, u64, u32, u32, bool) = pipe.commit_section_mesh(k1, g2, CAVE_VIS_ALL, sc_ok)
+        assert !c_dup_ok.0 && c_dup_ok.4
+        let c_dup_empty: (bool, u64, u32, u32, bool) = pipe.commit_section_mesh(k1, g2, CAVE_VIS_ALL, sc_empty)
+        assert !c_dup_empty.0 && c_dup_empty.4
+        let c_dup_ov: (bool, u64, u32, u32, bool) = pipe.commit_section_mesh(k1, g2, CAVE_VIS_ALL, sc_ov)
+        assert !c_dup_ov.0 && c_dup_ov.4
+        assert pipe.stats.stale_dropped == stale0 + 3u64
+        assert pipe.stats.bytes_uploaded == bytes_after_g1
+        assert pipe.active_sections == 1u32 && pipe.is_ready_to_render()
+        assert pipe.regions[0u64].sec_has_mesh[slot1] && pipe.regions[0u64].sec_gen[slot1] == g1
+        assert pipe.scheduler.quad_count_of(k1) == 6u32
+
+        // Also reject when an older generation remains in flight while the parked generation is retried.
+        let g2_0: u64 = pipe.ingest_section_data(k2, true)
+        assert g2_0 > 0u64
+        let one: [chunk.MeshJob; 1] = [chunk.MeshJob.empty()]
+        assert chunk.pop_next_batch(mut pipe.scheduler, 0i32, 0i32, 0i32, 1u32, mut one) == 1u32
+        let g2_1: u64 = pipe.ingest_section_data(k2, true)
+        assert pipe.commit_section_mesh(k2, g2_1, CAVE_VIS_ALL, sc_ok).0
+        let slot2: u64 = chunk.region_section_slot(1i32, 0i32, 0i32).to_u64()
+        let g2_2: u64 = pipe.ingest_section_data(k2, true)
+        assert !pipe.commit_section_mesh(k2, g2_2, CAVE_VIS_ALL, sc_ov).0
+        assert pipe.scheduler.is_in_flight(k2)
+        let bytes_before_dup2: u64 = pipe.stats.bytes_uploaded
+        let c_dup2: (bool, u64, u32, u32, bool) = pipe.commit_section_mesh(k2, g2_2, CAVE_VIS_ALL, sc_ok)
+        assert !c_dup2.0 && c_dup2.4
+        assert pipe.stats.bytes_uploaded == bytes_before_dup2
+        assert pipe.active_sections == 2u32
+        assert pipe.regions[0u64].sec_has_mesh[slot2] && pipe.regions[0u64].sec_gen[slot2] == g2_1
+        assert pipe.scheduler.quad_count_of(k2) == 6u32
+
+        pipe.destroy()
+        assert gl_api.mock_gl_live_count(s) == 0u64
+    }
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}
+
