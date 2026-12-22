@@ -1227,3 +1227,344 @@ test "ChunkRenderer tracks sections with zero allocs and matches VSH_CHUNK_QUAD 
     assert FSH_CHUNK_QUAD.contains("textureGrad")
     assert FSH_CHUNK_QUAD.contains("if (uChunkPass == 1 && albedo.a < 0.1)")
 }
+
+test "ChunkRenderer edge cases: empty state, overwrite, growth, and extreme coords" {
+    let empty: ChunkRenderer = ChunkRenderer.with_capacity(0u64)
+    assert empty.section_count() == 0u32
+    assert empty.buckets.len() == 0u64
+    assert empty.sections.len() == 0u64
+    assert !empty.has_section(0i32, 0i32, 0i32)
+    assert empty.get_section(0i32, 0i32, 0i32) is .None
+    assert chunk_remove_slot(mut empty, 0i32, 0i32, 0i32) is .None
+
+    // Grid clamping and dirty-flag tracking when overwriting with same vs new dims.
+    assert empty.grid_dirty
+    empty.set_atlas_grid(0u32, 0u32)
+    assert empty.atlas_cols == 1u32 && empty.atlas_rows == 1u32
+    empty.grid_dirty = false
+    empty.set_atlas_grid(1u32, 1u32)
+    assert !empty.grid_dirty
+    empty.set_atlas_grid(0u32, 8u32)
+    assert empty.grid_dirty && empty.atlas_cols == 1u32 && empty.atlas_rows == 8u32
+    empty.grid_dirty = false
+    empty.set_atlas_grid(4u32, 0u32)
+    assert empty.grid_dirty && empty.atlas_cols == 4u32 && empty.atlas_rows == 1u32
+
+    // Overwrite at exact 50% load factor (8 live in 16 buckets) must not rehash or grow slots.
+    let cr: ChunkRenderer = ChunkRenderer.new()
+    let i: i32 = 0i32
+    while i < 8i32 {
+        let id: u32 = chunk_upsert_slot(mut cr, GpuChunkSection {
+            sx: i,
+            sy: 0i32,
+            sz: -i,
+            vbo: (i + 1i32).to_u32(),
+            vao: (i + 11i32).to_u32(),
+            quad_count: 10u32,
+            byte_capacity: 160u64,
+            alive: true,
+        })
+        assert id == (i + 1i32).to_u32()
+        i += 1i32
+    }
+    assert cr.section_count() == 8u32
+    assert cr.buckets.len() == 16u64
+    let overwrite_id: u32 = chunk_upsert_slot(mut cr, GpuChunkSection {
+        sx: 3i32,
+        sy: 0i32,
+        sz: -3i32,
+        vbo: 44u32,
+        vao: 55u32,
+        quad_count: 24u32,
+        byte_capacity: 384u64,
+        alive: true,
+    })
+    assert overwrite_id == 4u32
+    assert cr.section_count() == 8u32
+    assert cr.sections.len() == 8u64
+    assert cr.buckets.len() == 16u64
+    let .Some(updated) = cr.get_section(3i32, 0i32, -3i32) else { assert false; return }
+    assert updated.vbo == 44u32 && updated.vao == 55u32
+    assert updated.quad_count == 24u32 && updated.byte_capacity == 384u64
+
+    // Empty-upload eviction removes the entry; removing again returns None.
+    assert chunk_remove_slot(mut cr, 3i32, 0i32, -3i32) is .Some(_)
+    assert chunk_remove_slot(mut cr, 3i32, 0i32, -3i32) is .None
+    assert cr.section_count() == 7u32
+    assert !cr.has_section(3i32, 0i32, -3i32)
+
+    // Extreme i32 coordinates hash, grow buckets, overwrite, and compute finite origins.
+    let min_i: i32 = -2147483647i32 - 1i32
+    let max_i: i32 = 2147483647i32
+    let id_ext: u32 = chunk_upsert_slot(mut cr, GpuChunkSection {
+        sx: min_i,
+        sy: max_i,
+        sz: min_i,
+        vbo: 70u32,
+        vao: 71u32,
+        quad_count: 2u32,
+        byte_capacity: 32u64,
+        alive: true,
+    })
+    assert id_ext > 0u32
+    assert cr.has_section(min_i, max_i, min_i)
+    let ext_rel: [f32; 3] = chunk_section_origin_rel(min_i, max_i, 0i32, [0.0f64, 0.0f64, 0.0f64])
+    assert std.f32.is_finite(ext_rel[0]) && std.f32.is_finite(ext_rel[1]) && ext_rel[2] == 0.0f32
+
+    // Capacity growth across multiple power-of-two rehashes (16 -> 32 -> 64 -> 128 -> 256).
+    let g: i32 = 0i32
+    while g < 100i32 {
+        let _ = chunk_upsert_slot(mut cr, GpuChunkSection {
+            sx: 500i32 + g,
+            sy: (g & 7i32) - 4i32,
+            sz: -500i32 - g * 2i32,
+            vbo: (g + 100i32).to_u32(),
+            vao: (g + 200i32).to_u32(),
+            quad_count: (g + 1i32).to_u32(),
+            byte_capacity: 128u64,
+            alive: true,
+        })
+        assert cr.buckets.len() >= cr.section_count().to_u64() * 2u64
+        g += 1i32
+    }
+    assert cr.section_count() == 108u32
+    assert cr.buckets.len() == 256u64
+    assert cr.has_section(min_i, max_i, min_i)
+    let v: i32 = 0i32
+    while v < 100i32 {
+        let .Some(sec) = cr.get_section(500i32 + v, (v & 7i32) - 4i32, -500i32 - v * 2i32) else {
+            assert false
+            return
+        }
+        assert sec.quad_count == (v + 1i32).to_u32()
+        v += 1i32
+    }
+}
+
+test "MeshRenderer edge cases: empty, overwrite, post-group push, growth, zero scale" {
+    let mr: MeshRenderer = MeshRenderer.with_capacity(0u64)
+    assert mr.count() == 0u32
+    assert mr.mesh_count() == 0u32
+    assert mr.get_mesh(0u32) is .None
+    assert mr.get_mesh(1u32) is .None
+    assert mr.get_mesh(0xFFFF_FFFFu32) is .None
+    assert mr.batch.group() == 0u32
+    assert mr.batch.bytes.is_empty()
+    assert mr.batch.groups.is_empty()
+    mr.clear()
+    mr.clear()
+    assert mr.count() == 0u32
+
+    // Incremental push_rel after group() without clear() must re-sort when mesh_id < max.
+    let base: MeshInstance = MeshInstance.identity()
+    let m20: MeshInstance = MeshInstance {
+        rel_pos_sx: base.rel_pos_sx,
+        quat: base.quat,
+        scale_yz: base.scale_yz,
+        uv_rect: base.uv_rect,
+        rgba_le: 20u32,
+        light_mat: base.light_mat,
+        meta: base.meta,
+    }
+    let m5a: MeshInstance = MeshInstance {
+        rel_pos_sx: base.rel_pos_sx,
+        quat: base.quat,
+        scale_yz: base.scale_yz,
+        uv_rect: base.uv_rect,
+        rgba_le: 51u32,
+        light_mat: base.light_mat,
+        meta: base.meta,
+    }
+    let m10: MeshInstance = MeshInstance {
+        rel_pos_sx: base.rel_pos_sx,
+        quat: base.quat,
+        scale_yz: base.scale_yz,
+        uv_rect: base.uv_rect,
+        rgba_le: 10u32,
+        light_mat: base.light_mat,
+        meta: base.meta,
+    }
+    let m5b: MeshInstance = MeshInstance {
+        rel_pos_sx: base.rel_pos_sx,
+        quat: base.quat,
+        scale_yz: base.scale_yz,
+        uv_rect: base.uv_rect,
+        rgba_le: 52u32,
+        light_mat: base.light_mat,
+        meta: base.meta,
+    }
+    mr.push_rel(20u32, m20)
+    mr.push_rel(5u32, m5a)
+    assert mr.batch.group() == 2u32
+    assert mr.batch.groups[0].mesh_id == 5u32 && mr.batch.groups[1].mesh_id == 20u32
+    // Idempotent repeat group() before pushing more.
+    assert mr.batch.group() == 2u32
+    mr.push_rel(10u32, m10)
+    mr.push_rel(5u32, m5b)
+    assert mr.batch.group() == 3u32
+    assert mr.batch.groups[0] == MeshDrawGroup { mesh_id: 5u32, byte_offset: 0u64, instance_count: 2u32 }
+    assert mr.batch.groups[1] == MeshDrawGroup { mesh_id: 10u32, byte_offset: 128u64, instance_count: 1u32 }
+    assert mr.batch.groups[2] == MeshDrawGroup { mesh_id: 20u32, byte_offset: 192u64, instance_count: 1u32 }
+    let .Some(s0) = read_mesh_instance_le(mr.batch.bytes.view_of(), 0u64) else { assert false; return }
+    let .Some(s1) = read_mesh_instance_le(mr.batch.bytes.view_of(), 64u64) else { assert false; return }
+    assert s0.rgba_le == 51u32 && s1.rgba_le == 52u32
+
+    // Overwrite across frames via clear() drops all prior bytes and groups.
+    mr.clear()
+    let zero_all: MeshInstance = MeshInstance {
+        rel_pos_sx: [1.5f32, -2.0f32, 3.25f32, 0.0f32],
+        quat: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+        scale_yz: [0.0f32, -0.0f32],
+        uv_rect: base.uv_rect,
+        rgba_le: pack_rgba_le(0xDC1F3AFFu32),
+        light_mat: [240u8, 240u8, 180u8, 255u8],
+        meta: [0u16, 0u16, MESH_FLAG_SKINNED, 0u16],
+    }
+    let zero_part: MeshInstance = MeshInstance {
+        rel_pos_sx: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+        quat: base.quat,
+        scale_yz: [2.0f32, 0.0f32],
+        uv_rect: base.uv_rect,
+        rgba_le: 0xFFFFFFFFu32,
+        light_mat: [240u8, 240u8, 0u8, 255u8],
+        meta: [0u16, 0u16, 0u16, 0u16],
+    }
+    mr.push_rel(1u32, zero_all)
+    mr.push(1u32, zero_part, [10.0f64, 20.0f64, 30.0f64], [10.0f64, 19.0f64, 28.0f64])
+    assert mr.count() == 2u32
+    assert mr.batch.group() == 1u32
+    assert mr.batch.bytes.len() == 2u64 * MESH_INSTANCE_BYTES
+    let .Some(z0) = read_mesh_instance_le(mr.batch.bytes.view_of(), 0u64) else { assert false; return }
+    let .Some(z1) = read_mesh_instance_le(mr.batch.bytes.view_of(), 64u64) else { assert false; return }
+    assert approx_eq(z0.rel_pos_sx[0], 1.5f32, 0.0001f32)
+    assert z0.rel_pos_sx[3] == 0.0f32 && z0.scale_yz[0] == 0.0f32 && z0.scale_yz[1] == 0.0f32
+    assert z0.quat[0] == 0.0f32 && z0.quat[3] == 0.0f32
+    assert z1.rel_pos_sx[3] == 0.0f32 && approx_eq(z1.scale_yz[0], 2.0f32, 0.0001f32) && z1.scale_yz[1] == 0.0f32
+    assert approx_eq(z1.rel_pos_sx[1], 1.0f32, 0.0001f32) && approx_eq(z1.rel_pos_sx[2], 2.0f32, 0.0001f32)
+    assert VSH_INSTANCED_MESH.contains("vec3 safeScale = vec3(")
+    assert VSH_INSTANCED_MESH.contains("safeNormalize(qrot(aQuat, localN / safeScale)")
+
+    // Capacity growth from empty across 150 interleaved instances (including mesh_id 0).
+    mr.clear()
+    let k: u32 = 0u32
+    while k < 150u32 {
+        let mid: u32 = (149u32 - k) % 7u32
+        let inst: MeshInstance = MeshInstance {
+            rel_pos_sx: [k.to_f32(), 0.0f32, 0.0f32, 1.0f32],
+            quat: base.quat,
+            scale_yz: [1.0f32, 1.0f32],
+            uv_rect: base.uv_rect,
+            rgba_le: k,
+            light_mat: base.light_mat,
+            meta: base.meta,
+        }
+        mr.push_rel(mid, inst)
+        k += 1u32
+    }
+    assert mr.count() == 150u32
+    let gc: u32 = mr.batch.group()
+    assert gc == 7u32
+    assert mr.batch.bytes.len() == 150u64 * MESH_INSTANCE_BYTES
+    let gi: u64 = 0u64
+    let seen_total: u32 = 0u32
+    while gi < 7u64 {
+        let grp: MeshDrawGroup = mr.batch.groups[gi]
+        assert grp.mesh_id == gi.to_u32()
+        assert grp.byte_offset == seen_total.to_u64() * MESH_INSTANCE_BYTES
+        seen_total += grp.instance_count
+        gi += 1u64
+    }
+    assert seen_total == 150u32
+
+    // Verify 1-based get_mesh lookup bounds and in-place slot overwrite.
+    mr.meshes.push(GpuMesh { vert_vbo: 1u32, idx_ebo: 2u32, vao: 3u32, idx_count: 36u32 })
+    assert mr.mesh_count() == 1u32
+    assert mr.get_mesh(0u32) is .None
+    assert mr.get_mesh(2u32) is .None
+    mr.meshes[0] = GpuMesh { vert_vbo: 4u32, idx_ebo: 5u32, vao: 6u32, idx_count: 72u32 }
+    let .Some(gm) = mr.get_mesh(1u32) else { assert false; return }
+    assert gm.vao == 6u32 && gm.idx_count == 72u32
+
+    // Empty and truncated readers return None safely.
+    let short63: [u8; 63] = [0u8; 63]
+    assert read_mesh_instance_le(short63[0u64..0u64], 0u64) is .None
+    assert read_mesh_instance_le(short63, 0u64) is .None
+    assert read_mesh_vertex_le(short63[0u64..31u64], 0u64) is .None
+    assert read_beam_segment_le(short63[0u64..47u64], 0u64) is .None
+    assert read_material_hint_le(short63[0u64..15u64], 0u64) is .None
+}
+
+test "ParticleRenderer edge cases: empty, partial staging, overwrite, and growth" {
+    let pr: ParticleRenderer = ParticleRenderer.with_capacity(0u64)
+    assert pr.staging_capacity() == 0u32
+    assert pr.staging.is_empty()
+    assert pr.atlas_cols == 1u32 && pr.atlas_rows == 1u32
+    assert pr.grid_dirty
+
+    // Grid overwrite: same values keep grid_dirty false; changed or zero-clamped values dirty it.
+    pr.grid_dirty = false
+    pr.set_atlas_grid(1u32, 1u32)
+    assert !pr.grid_dirty
+    pr.set_atlas_grid(0u32, 0u32)
+    assert !pr.grid_dirty && pr.atlas_cols == 1u32 && pr.atlas_rows == 1u32
+    pr.set_atlas_grid(0u32, 6u32)
+    assert pr.grid_dirty && pr.atlas_cols == 1u32 && pr.atlas_rows == 6u32
+    pr.grid_dirty = false
+    pr.set_atlas_grid(6u32, 0u32)
+    assert pr.grid_dirty && pr.atlas_cols == 6u32 && pr.atlas_rows == 1u32
+
+    // Partial record staging floors to whole 32-byte ParticleInstance records.
+    let b: u64 = 0u64
+    while b < 31u64 {
+        pr.staging.push(0xAAu8)
+        b += 1u64
+    }
+    assert pr.staging_capacity() == 0u32
+    pr.staging.push(0xBBu8)
+    assert pr.staging_capacity() == 1u32
+    while b < 62u64 {
+        pr.staging.push(0xCCu8)
+        b += 1u64
+    }
+    assert pr.staging.len() == 63u64
+    assert pr.staging_capacity() == 1u32
+    pr.staging.push(0xDDu8)
+    assert pr.staging_capacity() == 2u32
+
+    // Overwrite and capacity growth across 2 -> 64 -> 256 -> 0 records.
+    pr.staging[0] = 0x11u8
+    pr.staging[32] = 0x22u8
+    assert pr.staging[0] == 0x11u8 && pr.staging[32] == 0x22u8
+    pr.staging = Vec.filled<u8>(64u64 * PARTICLE_INSTANCE_BYTES, 0u8)
+    assert pr.staging_capacity() == 64u32
+    pr.staging = Vec.filled<u8>(256u64 * PARTICLE_INSTANCE_BYTES, 0u8)
+    assert pr.staging_capacity() == 256u32
+    pr.staging.clear()
+    assert pr.staging_capacity() == 0u32
+}
+
+test "3D shader polish contracts: mesh lighting, beam radial vUv.y, particle additive" {
+    // VSH/FSH_INSTANCED_MESH: hemisphere, directional key/fill, Fresnel rim, emissive boost.
+    assert VSH_INSTANCED_MESH.contains("out vec3 vWorldRel;")
+    assert VSH_INSTANCED_MESH.contains("flat out vec3 vKeyDir;")
+    assert VSH_INSTANCED_MESH.contains("shadowLightDirWorld")
+    assert VSH_INSTANCED_MESH.contains("sunDirWorld")
+    assert FSH_INSTANCED_MESH.contains("in vec3 vWorldRel;")
+    assert FSH_INSTANCED_MESH.contains("flat in vec3 vKeyDir;")
+    assert FSH_INSTANCED_MESH.contains("vec3 hemi = mix(groundHemi, skyHemi, hemiT);")
+    assert FSH_INSTANCED_MESH.contains("float rim = fres * fres * fres;")
+    assert FSH_INSTANCED_MESH.contains("float emissive = clamp(vLightMat.z, 0.0, 1.0);")
+    assert FSH_INSTANCED_MESH.contains("textureSize(uLightmap, 0)")
+
+    // FSH_BEAM: smooth radial falloff across vUv.y and vibrant HDR core without harsh edge.
+    assert FSH_BEAM.contains("abs(vUv.y * 2.0 - 1.0)")
+    assert FSH_BEAM.contains("smoothstep(0.15, 1.0, r)")
+    assert FSH_BEAM.contains("exp(-r * r * 10.0)")
+    assert FSH_BEAM.contains("bool isHdr = (vFlags & 4u) != 0u;")
+    assert VSH_BEAM.contains("if (p0.z > nearZ && p1.z > nearZ)")
+
+    // FSH_PARTICLE: crisp cutout and premultiplied additive output paired with GL_ONE / GL_ONE.
+    assert FSH_PARTICLE.contains("if (vBlend == 0u && col.a < 0.1)")
+    assert FSH_PARTICLE.contains("if (vBlend == 2u)")
+    assert FSH_PARTICLE.contains("fragColor = vec4(rgb * col.a, col.a);")
+}

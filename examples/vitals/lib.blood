@@ -18,14 +18,23 @@ priv const COL_TRAP: u32 = 0xF17471FFu32
 
 /// Persistent client state for the Vitals telemetry HUD.
 pub struct VitalsState {
+    /// Whether the HUD plate is currently visible (`F6` toggles this flag).
     pub visible: bool
+    /// Whether the 120-frame sparkline and per-mod breakdown card is expanded.
     pub expanded: bool
+    /// Rolling ring buffer of recorded frame durations in milliseconds.
     pub samples_ms: [f32; 120]
+    /// Next write index into `samples_ms` modulo `WINDOW_FRAMES`.
     pub sample_head: u32
+    /// Number of valid samples currently stored in `samples_ms` (`0..=WINDOW_FRAMES`).
     pub sample_count: u32
+    /// Exponentially weighted moving average frame rate in frames per second.
     pub fps_ewma: f32
+    /// 95th-percentile frame duration in milliseconds across the active window.
     pub p95_ms: f32
+    /// 1%-low frame rate (`1000 / p99_ms`) across the active window.
     pub p1_low_fps: f32
+    /// Measured Marrow bootstrap duration in microseconds.
     pub boot_us: u64
 }
 
@@ -440,5 +449,66 @@ test "vitals_hud_ui_auto_sizes_sharp_plate" {
     ui.set_owner_mod(mut ctx, "vitals")
     provide { marrow.SimHost(sim) } { on_hud_ui(mut st, mut ctx) }
     assert st.expanded
+    marrow.sim_close(move sim)
+}
+
+priv fn is_whole_px(v: f32) -> bool {
+    std.f32.is_finite(v) && v == std.f32.floor(v)
+}
+
+priv fn assert_ctx_sharp_and_snapped(mut ctx: ui.UiContext) {
+    ui.assemble_layers(mut ctx)
+    assert ctx.inst_count > 0u32
+    let raw: [u8] = ctx.inst_bytes.view_of()
+    assert raw.len() == ctx.inst_count.to_u64() * ui.UI_INSTANCE_BYTES
+    for i in 0u64..ctx.inst_count.to_u64() {
+        let base: u64 = i * ui.UI_INSTANCE_BYTES
+        let x: f32 = std.f32.from_bits(std.bytes.load_u32_le(raw, base))
+        let y: f32 = std.f32.from_bits(std.bytes.load_u32_le(raw, base + 4u64))
+        let w: f32 = std.f32.from_bits(std.bytes.load_u32_le(raw, base + 8u64))
+        let h: f32 = std.f32.from_bits(std.bytes.load_u32_le(raw, base + 12u64))
+        assert is_whole_px(x) && is_whole_px(y) && is_whole_px(w) && is_whole_px(h)
+        assert raw[base + 28u64] == 0u8
+    }
+    for i in 0u64..ctx.nodes.len() {
+        let b: marrow.Rect = ctx.nodes[i].bounds
+        assert is_whole_px(b.x) && is_whole_px(b.y) && is_whole_px(b.w) && is_whole_px(b.h)
+    }
+}
+
+test "vitals_hud_ui_sharp_radius_and_integer_snap" {
+    let sim = marrow.sim_new()
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let times: [u32; 5] = [115u32, 76u32, 2u32, 1u32, 0u32]
+        let names: [str; 5] = ["bloodstream", "vitals", "optic", "probe", "siphon"]
+        for k in 0u64..5u64 {
+            s.mods.push(marrow.ModInfo { slot: k.to_u32(), caps_mask: 0u64, hooks_mask: 0u64, traps: 0u32, enabled: true, last_us: times[k] })
+            s.mod_ids.push(names[k].clone())
+        }
+    })
+    let st: VitalsState = VitalsState.new()
+    st.boot_us = 1200u64
+    for i in 0u32..40u32 { record_frame(mut st, 0.008f32 + (i % 7u32).to_f32() * 0.001f32) }
+
+    let scales: [f32; 4] = [1.0f32, 1.25f32, 1.5f32, 2.0f32]
+    let ctx: ui.UiContext = ui.UiContext.new()
+    for si in 0u64..4u64 {
+        st.expanded = false
+        ui.begin_frame(mut ctx, 1280i32, 720i32, scales[si], 0.0f32, 0.0f32, false, false, 0.0f32)
+        ui.set_owner_mod(mut ctx, "vitals")
+        provide { marrow.SimHost(sim) } { on_hud_ui(mut st, mut ctx) }
+        assert_ctx_sharp_and_snapped(mut ctx)
+
+        st.expanded = true
+        ui.begin_frame(mut ctx, 1280i32, 720i32, scales[si], 0.0f32, 0.0f32, false, false, 0.0f32)
+        ui.set_owner_mod(mut ctx, "vitals")
+        provide { marrow.SimHost(sim) } { on_hud_ui(mut st, mut ctx) }
+        assert_ctx_sharp_and_snapped(mut ctx)
+        assert ctx.nodes.len() == 10u64
+        assert ctx.nodes[6u64].label == "bloodstream · 115 us"
+        assert ctx.nodes[7u64].label == "vitals · 76 us"
+        assert ctx.nodes[8u64].label == "optic · 2 us"
+        assert ctx.nodes[9u64].label == "probe · 1 us"
+    }
     marrow.sim_close(move sim)
 }

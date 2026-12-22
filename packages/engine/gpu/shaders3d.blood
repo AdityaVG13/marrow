@@ -83,10 +83,14 @@ layout(std140) uniform BonePaletteUbo {
 
 out vec2 vUv;
 out vec3 vWorldNorm;
+out vec3 vWorldRel;
 out vec4 vColor;
 out vec4 vLightMat;
 flat out uint vMatHint;
 flat out uint vFlags;
+flat out vec3 vKeyDir;
+
+const vec3 DEFAULT_KEY_DIR = vec3(0.459908, 0.719856, 0.519896);
 
 vec3 safeNormalize(vec3 v, vec3 fallback) {
     float lenSq = dot(v, v);
@@ -128,7 +132,7 @@ void main() {
         if (aWeights.z > 0.0) { skinBone(base + aJoints.z, hp, localN, aWeights.z, sp, sn); wSum += aWeights.z; }
         if (aWeights.w > 0.0) { skinBone(base + aJoints.w, hp, localN, aWeights.w, sp, sn); wSum += aWeights.w; }
         if (wSum > 1e-6) {
-            localP = sp;
+            localP = sp / wSum;
             localN = safeNormalize(sn, localN);
         }
     }
@@ -140,7 +144,7 @@ void main() {
         vec3 camRight = gbufferModelViewInverse[0].xyz;
         vec3 camUp = ((aMeta.z & 4u) != 0u) ? vec3(0.0, 1.0, 0.0) : gbufferModelViewInverse[1].xyz;
         worldRel = aRelPosSx.xyz + camRight * scaledP.x + camUp * scaledP.y;
-        vWorldNorm = safeNormalize(-gbufferModelViewInverse[2].xyz, vec3(0.0, 1.0, 0.0));
+        vWorldNorm = safeNormalize(gbufferModelViewInverse[2].xyz, vec3(0.0, 0.0, 1.0));
     } else {
         worldRel = aRelPosSx.xyz + qrot(aQuat, scaledP);
         vec3 safeScale = vec3(
@@ -151,18 +155,31 @@ void main() {
         vWorldNorm = safeNormalize(qrot(aQuat, localN / safeScale), vec3(0.0, 1.0, 0.0));
     }
 
+    vec3 rawKey = (dot(shadowLightDirWorld.xyz, shadowLightDirWorld.xyz) > 1e-4)
+        ? shadowLightDirWorld.xyz
+        : sunDirWorld.xyz;
+    vec3 keyDir = safeNormalize(rawKey, DEFAULT_KEY_DIR);
+    if (keyDir.y < 0.15) {
+        keyDir = safeNormalize(vec3(keyDir.x, max(-keyDir.y, 0.30), keyDir.z), DEFAULT_KEY_DIR);
+    }
+
     vUv = mix(aUvRect.xy, aUvRect.zw, aUv);
+    vWorldRel = worldRel;
     vColor = aColor;
     vLightMat = aLightMat;
     vMatHint = aMeta.y;
     vFlags = aMeta.z;
+    vKeyDir = keyDir;
     gl_Position = gbufferProjection * (gbufferModelView * vec4(worldRel, 1.0));
 }
 """
 
 /// `#version 330 core` forward fragment shader for `VSH_INSTANCED_MESH`.
 /// Reads `uAtlas` (unit `0`), `uMatLut` (unit `1`, 4 contiguous `RGBA8` texels per
-/// `MaterialHint`), and `uLightmap` (unit `2`, `16x16` block/sky lightmap).
+/// `MaterialHint`), and `uLightmap` (unit `2`, `16x16` block/sky lightmap, with an
+/// analytic fallback when unbound). Shades meshes with hemisphere lighting, a subtle
+/// directional key and cool fill light, Fresnel rim highlight, and `light_mat.z`
+/// emissive glow boost so shadowed and backlit facets stay readable.
 pub const FSH_INSTANCED_MESH: str = """
 #version 330 core
 uniform sampler2D uAtlas;
@@ -171,12 +188,22 @@ uniform sampler2D uLightmap;
 
 in vec2 vUv;
 in vec3 vWorldNorm;
+in vec3 vWorldRel;
 in vec4 vColor;
 in vec4 vLightMat;
 flat in uint vMatHint;
 flat in uint vFlags;
+flat in vec3 vKeyDir;
 
 layout(location = 0) out vec4 fragColor;
+
+const vec3 DEFAULT_KEY_DIR = vec3(0.459908, 0.719856, 0.519896);
+const vec3 DEFAULT_FILL_DIR = vec3(-0.59202, 0.42287, -0.68608);
+
+vec3 safeNormalize(vec3 v, vec3 fallback) {
+    float lenSq = dot(v, v);
+    return (lenSq > 1e-8) ? (v * inversesqrt(lenSq)) : fallback;
+}
 
 void main() {
     vec4 albedo = texture(uAtlas, vUv) * vColor;
@@ -199,21 +226,60 @@ void main() {
         }
     }
 
-    vec2 lmUv = clamp(vLightMat.xy, vec2(0.5 / 16.0), vec2(15.5 / 16.0));
-    vec3 lm = ((matFlags & 128u) != 0u) ? vec3(1.0) : texture(uLightmap, lmUv).rgb;
-    vec3 irr = max(lm, vec3(vLightMat.z));
-
-    float faceShade = 1.0;
-    if ((vFlags & 16u) == 0u && (matFlags & 128u) == 0u) {
-        float nLenSq = dot(vWorldNorm, vWorldNorm);
-        vec3 n = (nLenSq > 1e-8) ? (vWorldNorm * inversesqrt(nLenSq)) : vec3(0.0, 1.0, 0.0);
-        float yShade = (n.y >= 0.0) ? 1.0 : 0.6;
-        faceShade = n.x * n.x * 0.6 + n.y * n.y * yShade + n.z * n.z * 0.8;
+    vec3 lm = vec3(1.0);
+    if ((matFlags & 128u) == 0u) {
+        ivec2 lmSz = textureSize(uLightmap, 0);
+        if (lmSz.x > 0 && lmSz.y > 0) {
+            vec2 halfLm = vec2(0.5) / vec2(lmSz);
+            vec2 lmUv = clamp(vLightMat.xy, halfLm, vec2(1.0) - halfLm);
+            lm = texture(uLightmap, lmUv).rgb;
+        } else {
+            float blk = clamp(vLightMat.x, 0.0, 1.0);
+            float sky = clamp(vLightMat.y, 0.0, 1.0);
+            float blkC = blk / ((1.0 - blk) * 3.0 + 1.0);
+            float skyC = sky / ((1.0 - sky) * 3.0 + 1.0);
+            lm = max(vec3(0.12), max(vec3(1.0, 0.91, 0.76) * blkC, vec3(0.92, 0.96, 1.0) * skyC));
+        }
     }
 
+    float emissive = clamp(vLightMat.z, 0.0, 1.0);
+    vec3 irr = max(lm, vec3(emissive));
     float ao = mix(1.0, vLightMat.w, 0.5);
+
+    vec3 shade = vec3(1.0);
+    vec3 rimCol = vec3(0.0);
+    float emMod = 1.0;
+    if ((vFlags & 16u) == 0u && (matFlags & 128u) == 0u) {
+        vec3 n = safeNormalize(vWorldNorm, vec3(0.0, 1.0, 0.0));
+        vec3 v = safeNormalize(-vWorldRel, vec3(0.0, 0.0, 1.0));
+        vec3 k = safeNormalize(vKeyDir, DEFAULT_KEY_DIR);
+
+        float hemiT = n.y * 0.5 + 0.5;
+        vec3 skyHemi = vec3(0.64, 0.68, 0.74);
+        vec3 groundHemi = vec3(0.32, 0.31, 0.36);
+        vec3 hemi = mix(groundHemi, skyHemi, hemiT);
+
+        float ndl = dot(n, k);
+        float key = max(ndl, 0.0);
+        vec3 fillDir = safeNormalize(vec3(-k.x, 0.32, -k.z), DEFAULT_FILL_DIR);
+        float fill = max(dot(n, fillDir), 0.0);
+        shade = hemi + vec3(1.05, 0.99, 0.91) * (key * 0.38) + vec3(0.82, 0.90, 1.04) * (fill * 0.14);
+
+        float ndv = clamp(dot(n, v), 0.0, 1.0);
+        float fres = 1.0 - ndv;
+        float rim = fres * fres * fres;
+        float rimGate = (0.50 + 0.50 * clamp(-ndl, 0.0, 1.0)) * (0.60 + 0.40 * hemiT);
+        vec3 neutralRim = irr * vec3(0.88, 0.94, 1.04);
+        vec3 glowRim = mix(albedo.rgb, vec3(1.0, 0.93, 0.85), 0.45);
+        vec3 rimTint = mix(neutralRim, glowRim, emissive);
+        rimCol = rimTint * (rim * rimGate * (0.24 + 0.58 * emissive));
+
+        emMod = 0.65 + 0.25 * hemiT + 0.10 * key;
+    }
+
     float hdrEmissive = emTex.a * (255.0 / 32.0);
-    vec3 lit = albedo.rgb * irr * faceShade * ao + albedo.rgb * emTex.rgb * hdrEmissive;
+    vec3 emBoost = albedo.rgb * (emissive * 0.35 * emMod) + albedo.rgb * emTex.rgb * hdrEmissive;
+    vec3 lit = albedo.rgb * irr * shade * ao + emBoost + rimCol;
     fragColor = vec4(lit, albedo.a);
 }
 """
@@ -284,6 +350,17 @@ void main() {
     vec4 p1 = gbufferModelView * vec4(aEndGlow.xyz, 1.0);
 
     float nearZ = -max(clipPlanes.x, 0.01);
+    if (p0.z > nearZ && p1.z > nearZ) {
+        gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+        vColor = vec4(0.0);
+        vUv = vec2(0.0);
+        vAcross = 0.0;
+        vAlong = 0.0;
+        vHalfWidth = 0.0;
+        vGlowOrDash = 0.0;
+        vFlags = flags;
+        return;
+    }
     if ((p0.z > nearZ) != (p1.z > nearZ)) {
         float denom = p1.z - p0.z;
         float t = (abs(denom) > 1e-6) ? clamp((nearZ - p0.z) / denom, 0.0, 1.0) : 0.5;
@@ -347,7 +424,8 @@ void main() {
 """
 
 /// `#version 330 core` fragment shader for `VSH_BEAM`, rendering analytical-SDF
-/// anti-aliased wireframes (with optional dash stipple) and HDR laser beams.
+/// anti-aliased wireframes (with optional dash stipple) and smooth radial HDR
+/// laser beams across `vUv.y`.
 pub const FSH_BEAM: str = """
 #version 330 core
 in vec4 vColor;
@@ -376,16 +454,33 @@ void main() {
         return;
     }
 
-    float r = clamp(abs(vAcross), 0.0, 1.0);
-    float edge = 1.0 - smoothstep(0.65, 1.0, r);
-    float core = exp(-r * r * 6.0);
+    float r = clamp(abs(vUv.y * 2.0 - 1.0), 0.0, 1.0);
+    float edge = 1.0 - smoothstep(0.15, 1.0, r);
+    float dash = 1.0;
     if ((vFlags & 2u) != 0u) {
         float period = max(vGlowOrDash, 0.25);
-        edge *= 1.0 - smoothstep(0.45, 0.55, fract(vAlong / period));
+        dash = 1.0 - smoothstep(0.45, 0.55, fract(vAlong / period));
     }
-    float glow = ((vFlags & 4u) != 0u || (vFlags & 2u) == 0u) ? max(vGlowOrDash, 0.0) : 0.0;
-    vec3 rgb = vColor.rgb * (1.0 + core * glow) + vec3(core * core * glow * 0.5);
-    float alpha = vColor.a * edge;
+
+    bool isHdr = (vFlags & 4u) != 0u;
+    float glow = (isHdr || (vFlags & 2u) == 0u) ? max(vGlowOrDash, 0.0) : 0.0;
+    float inner = exp(-r * r * 3.5) * edge;
+    float core = exp(-r * r * 10.0) * edge;
+    float hot = core * core;
+
+    vec3 rgb;
+    float falloff;
+    if (isHdr) {
+        vec3 hotTint = mix(vColor.rgb, vec3(1.0), 0.72);
+        rgb = vColor.rgb * (1.0 + (inner + core) * glow * 0.8) + hotTint * (hot * (0.45 + glow * 0.65));
+        falloff = edge * (0.35 + 0.65 * edge);
+    } else {
+        vec3 hotTint = mix(vColor.rgb, vec3(1.0), 0.45);
+        rgb = vColor.rgb * (1.0 + inner * glow * 0.75) + hotTint * (hot * glow * 0.35);
+        falloff = edge * edge;
+    }
+
+    float alpha = vColor.a * falloff * dash;
     if (alpha <= 0.002) {
         discard;
     }

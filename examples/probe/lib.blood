@@ -43,6 +43,10 @@ pub fn ProbeState.new() -> ProbeState {
     ProbeState { open: false, selected_slot: -1i32, reloads_triggered: 0u32, search: "" }
 }
 
+priv fn snap_px(v: f32) -> f32 {
+    if std.f32.is_finite(v) { std.f32.floor(v + 0.5f32) } else { 0.0f32 }
+}
+
 priv fn to_ascii_lower(c: u8) -> u8 {
     if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
 }
@@ -163,8 +167,8 @@ pub fn on_hud(mut st: ProbeState) needs { marrow.Host, marrow.Ui } {
     // Probe omits `.Render` and cannot call `Gpu.viewport()`; read optional logical bounds.
     let vw: f32 = marrow.cfg_f32("ui.viewport_w", DEFAULT_VIEW_W)
     let vh: f32 = marrow.cfg_f32("ui.viewport_h", DEFAULT_VIEW_H)
-    let px: f32 = if vw > PANEL_W + PANEL_MARGIN * 2.0f32 { vw - PANEL_W - PANEL_MARGIN } else { PANEL_MARGIN }
-    let ph: f32 = if vh > 160.0f32 { vh - PANEL_MARGIN - PANEL_BOTTOM_MARGIN } else { 160.0f32 }
+    let px: f32 = snap_px(if vw > PANEL_W + PANEL_MARGIN * 2.0f32 { vw - PANEL_W - PANEL_MARGIN } else { PANEL_MARGIN })
+    let ph: f32 = snap_px(if vh > 160.0f32 { vh - PANEL_MARGIN - PANEL_BOTTOM_MARGIN } else { 160.0f32 })
     if marrow.Ui.panel("probe.drawer", "Probe", marrow.rect(px, PANEL_MARGIN, PANEL_W, ph)) {
         render_mods_tab(mut st, marrow.rect(px + 4.0f32, PANEL_MARGIN + PANEL_HEADER_H, PANEL_W - 8.0f32, ph - PANEL_HEADER_H - 6.0f32))
     } else {
@@ -189,9 +193,12 @@ pub fn render_mods_tab_ui(mut st: ProbeState, mut ctx: ui.UiContext, area: marro
         i += 1u32
     }
 
-    let x: f32 = area.x
-    let y: f32 = area.y
-    let w: f32 = area.w
+    let x: f32 = snap_px(area.x)
+    let y: f32 = snap_px(area.y)
+    let sw: f32 = snap_px(area.w)
+    let sh: f32 = snap_px(area.h)
+    let w: f32 = if sw > 0.0f32 { sw } else { 0.0f32 }
+    let h: f32 = if sh > 0.0f32 { sh } else { 0.0f32 }
     let gap: f32 = s * 3.0f32
     let summary_h: f32 = if s >= 2.0f32 { 16.0f32 } else { 11.0f32 }
     let search_h: f32 = if s >= 2.0f32 { 28.0f32 } else { 20.0f32 }
@@ -207,7 +214,7 @@ pub fn render_mods_tab_ui(mut st: ProbeState, mut ctx: ui.UiContext, area: marro
     let query: str = st.search.trim()
 
     let well_y: f32 = search_y + search_h + gap
-    let well_h: f32 = if area.y + area.h > well_y + 24.0f32 { area.y + area.h - well_y } else { 24.0f32 }
+    let well_h: f32 = if y + h > well_y + 24.0f32 { y + h - well_y } else { 24.0f32 }
     ui.inset_well(mut ctx, marrow.rect(x, well_y, w, well_h))
 
     let inset: f32 = s * 2.0f32
@@ -504,4 +511,64 @@ test "probe_host_caps_and_status_badges" {
     let m: manifest.ModManifest = manifest.parse_manifest("Mod { id: \"probe\", name: \"Probe\", version: \"0.1.0\", side: .Client, mc: [\"1.7.10\", \"1.21.1\", \"26.1.2\"], caps: [.Host, .Hud, .Input], hooks: [.ClientTick, .Hud2d], deps: [] }")?
     assert m.id == "probe" && m.caps_mask == (manifest.CAP_HOST | manifest.CAP_HUD | manifest.CAP_INPUT)
     assert m.hooks_mask == (manifest.HOOK_CLIENT_TICK | manifest.HOOK_HUD_2D)
+}
+
+priv fn is_whole_px(v: f32) -> bool {
+    std.f32.is_finite(v) && v == std.f32.floor(v)
+}
+
+priv fn assert_ctx_sharp_and_snapped(mut ctx: ui.UiContext) {
+    ui.assemble_layers(mut ctx)
+    assert ctx.inst_count > 0u32
+    let raw: [u8] = ctx.inst_bytes.view_of()
+    assert raw.len() == ctx.inst_count.to_u64() * ui.UI_INSTANCE_BYTES
+    for i in 0u64..ctx.inst_count.to_u64() {
+        let base: u64 = i * ui.UI_INSTANCE_BYTES
+        let x: f32 = std.f32.from_bits(std.bytes.load_u32_le(raw, base))
+        let y: f32 = std.f32.from_bits(std.bytes.load_u32_le(raw, base + 4u64))
+        let w: f32 = std.f32.from_bits(std.bytes.load_u32_le(raw, base + 8u64))
+        let h: f32 = std.f32.from_bits(std.bytes.load_u32_le(raw, base + 12u64))
+        assert is_whole_px(x) && is_whole_px(y) && is_whole_px(w) && is_whole_px(h)
+        assert raw[base + 28u64] == 0u8
+    }
+    for i in 0u64..ctx.nodes.len() {
+        let b: marrow.Rect = ctx.nodes[i].bounds
+        assert is_whole_px(b.x) && is_whole_px(b.y) && is_whole_px(b.w) && is_whole_px(b.h)
+    }
+}
+
+priv fn ctx_node_label(ctx: ui.UiContext, target: str) -> str {
+    let i: u64 = 0u64
+    while i < ctx.nodes.len() {
+        if ctx.nodes[i].id == target { return ctx.nodes[i].label.clone() }
+        i += 1u64
+    }
+    ""
+}
+
+test "probe_hud_ui_sharp_radius_and_integer_snap" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    seed_sample_mods(sim)
+    let st: ProbeState = ProbeState.new()
+    st.open = true
+
+    let scales: [f32; 4] = [1.0f32, 1.25f32, 1.5f32, 2.0f32]
+    let ctx: ui.UiContext = ui.UiContext.new()
+    for si in 0u64..4u64 {
+        ui.begin_frame(mut ctx, 1280i32, 720i32, scales[si], 0.0f32, 0.0f32, false, false, 0.0f32)
+        ui.set_owner_mod(mut ctx, "probe")
+        provide { marrow.SimHost(sim) } { on_hud_ui(mut st, mut ctx) }
+        assert_ctx_sharp_and_snapped(mut ctx)
+        assert ctx_node_label(ctx, "mod:probe/probe.mod.vitals.us") == "18us"
+        assert ctx_node_label(ctx, "mod:probe/probe.mod.faulty.us") == "2t · 42us"
+
+        // Embedded tab with fractional bounds must still emit integer-snapped, radius-0 instances.
+        ui.begin_frame(mut ctx, 1280i32, 720i32, scales[si], 0.0f32, 0.0f32, false, false, 0.0f32)
+        ui.set_owner_mod(mut ctx, "bloodstream")
+        provide { marrow.SimHost(sim) } {
+            render_mods_tab_ui(mut st, mut ctx, marrow.rect(11.3f32, 23.7f32, 290.6f32, 340.4f32))
+        }
+        assert_ctx_sharp_and_snapped(mut ctx)
+    }
+    marrow.sim_close(move sim)
 }
