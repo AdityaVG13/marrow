@@ -31,6 +31,7 @@ public final class HostDiagRing {
 
     private static final int MAX_MESSAGE_CHARS = 4096;
     private static final int MAX_ECHOED_ERROR_CODES = 4096;
+    static final int MAX_INITIAL_JSON_CAPACITY = 1_048_576;
     private static final char[] HEX = "0123456789abcdef".toCharArray();
 
     /** Diagnostic severity level. */
@@ -368,13 +369,11 @@ public final class HostDiagRing {
             return Collections.emptyList();
         }
         List<Entry> out = new ArrayList<Entry>(count);
-        int start = count < slots.length ? 0 : head;
+        int cap = slots.length;
+        int idx = count < cap ? 0 : head;
         for (int i = 0; i < count; i++) {
-            int idx = start + i;
-            if (idx >= slots.length) {
-                idx -= slots.length;
-            }
             Slot s = slots[idx];
+            idx = nextIndex(idx, cap);
             if (s.seq >= sinceSeq) {
                 out.add(new Entry(s.seq, s.timestampMs, s.severity, s.code, s.modSlot, s.message, s.suppressed));
             }
@@ -389,7 +388,7 @@ public final class HostDiagRing {
 
     /** Serializes the ring metadata and entries with {@code seq >= sinceSeq} as JSON. */
     public synchronized String toJsonSince(long sinceSeq) {
-        StringBuilder sb = new StringBuilder(128 + count * 96);
+        StringBuilder sb = new StringBuilder(estimateJsonCapacity(count));
         sb.append("{\"capacity\":").append(slots.length)
             .append(",\"size\":").append(count)
             .append(",\"nextSeq\":").append(lastSeq + 1L)
@@ -397,14 +396,12 @@ public final class HostDiagRing {
             .append(",\"suppressed\":").append(totalSuppressed)
             .append(",\"dropped\":").append(totalDropped)
             .append(",\"entries\":[");
-        int start = count < slots.length ? 0 : head;
+        int cap = slots.length;
+        int idx = count < cap ? 0 : head;
         int emitted = 0;
         for (int i = 0; i < count; i++) {
-            int idx = start + i;
-            if (idx >= slots.length) {
-                idx -= slots.length;
-            }
             Slot s = slots[idx];
+            idx = nextIndex(idx, cap);
             if (s.seq < sinceSeq) {
                 continue;
             }
@@ -425,6 +422,18 @@ public final class HostDiagRing {
         }
         sb.append("]}");
         return sb.toString();
+    }
+
+    static int nextIndex(int idx, int cap) {
+        if (++idx == cap) {
+            idx = 0;
+        }
+        return idx;
+    }
+
+    static int estimateJsonCapacity(int entryCount) {
+        long est = 128L + (long) Math.max(0, entryCount) * 96L;
+        return (int) Math.min(est, MAX_INITIAL_JSON_CAPACITY);
     }
 
     private static String truncateMessage(String s) {

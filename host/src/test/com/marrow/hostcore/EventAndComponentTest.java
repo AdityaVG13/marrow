@@ -56,6 +56,7 @@ public final class EventAndComponentTest {
         testPlayerInvSyncInvGenDiffing();
         testPlayerInvSyncTwoPlayerIsolationAndCommands();
         testPlayerInvSyncCommandValidationEdgeCases();
+        testHostDiagRingOverflowGuards();
 
         System.out.println("[EventAndComponentTest] PASS (" + checks + " checks)");
     }
@@ -358,7 +359,10 @@ public final class EventAndComponentTest {
             threwNpe = true;
         }
         check(threwNpe, "xxh64(null, ...) throws NPE");
-        int[][] badSlices = { { Integer.MAX_VALUE, 1 }, { -1, 1 }, { 0, -1 }, { padded.length + 1, 0 }, { padded.length, 1 } };
+        int[][] badSlices = {
+            { Integer.MAX_VALUE, 1 }, { Integer.MAX_VALUE - 1, 0 }, { Integer.MAX_VALUE - 7, 8 },
+            { -1, 1 }, { 0, -1 }, { padded.length + 1, 0 }, { padded.length, 1 }
+        };
         for (int i = 0; i < badSlices.length; i++) {
             boolean threwOob = false;
             try {
@@ -368,6 +372,55 @@ public final class EventAndComponentTest {
             }
             check(threwOob, "xxh64 rejects bad slice (" + badSlices[i][0] + "," + badSlices[i][1] + ")");
         }
+
+        // Tail-length parity across 0..64 bytes at non-zero offsets and empty tail slice.
+        eq(ComponentInternBridge.xxh64(padded, padded.length, 0, 0L), 0xEF46DB3751D8E999L, "xxh64 empty end slice");
+        byte[] sample = new byte[96];
+        for (int i = 0; i < sample.length; i++) {
+            sample[i] = (byte) (i * 31 + 7);
+        }
+        int[] offsets = { 0, 1, 3, 7, 8, 15, 16, 31 };
+        for (int oi = 0; oi < offsets.length; oi++) {
+            int off = offsets[oi];
+            for (int len = 0; len <= 64; len++) {
+                byte[] copy = Arrays.copyOfRange(sample, off, off + len);
+                eq(ComponentInternBridge.xxh64(sample, off, len, 0x1234L),
+                        ComponentInternBridge.xxh64(copy, 0, len, 0x1234L),
+                        "xxh64 slice parity off=" + off + " len=" + len);
+            }
+        }
+    }
+
+    private static void testHostDiagRingOverflowGuards() {
+        eq(HostDiagRing.nextIndex(0, 1), 0, "HostDiagRing.nextIndex wraps cap=1");
+        eq(HostDiagRing.nextIndex(2, 3), 0, "HostDiagRing.nextIndex wraps cap=3");
+        eq(HostDiagRing.nextIndex(1, 3), 2, "HostDiagRing.nextIndex advances");
+        eq(HostDiagRing.nextIndex(Integer.MAX_VALUE - 2, Integer.MAX_VALUE), Integer.MAX_VALUE - 1,
+                "HostDiagRing.nextIndex near INT_MAX");
+        eq(HostDiagRing.nextIndex(Integer.MAX_VALUE - 1, Integer.MAX_VALUE), 0,
+                "HostDiagRing.nextIndex wraps at INT_MAX without negative overflow");
+
+        eq(HostDiagRing.estimateJsonCapacity(0), 128, "estimateJsonCapacity(0) == 128");
+        eq(HostDiagRing.estimateJsonCapacity(-10), 128, "estimateJsonCapacity(-10) == 128");
+        eq(HostDiagRing.estimateJsonCapacity(10), 128 + 960, "estimateJsonCapacity(10)");
+        eq(HostDiagRing.estimateJsonCapacity(30_000_000), HostDiagRing.MAX_INITIAL_JSON_CAPACITY,
+                "estimateJsonCapacity caps int-overflowing count");
+        eq(HostDiagRing.estimateJsonCapacity(Integer.MAX_VALUE), HostDiagRing.MAX_INITIAL_JSON_CAPACITY,
+                "estimateJsonCapacity caps Integer.MAX_VALUE");
+
+        // Wrapped ring snapshotSince and toJsonSince preserve order and advance index past skipped entries.
+        HostDiagRing ring = new HostDiagRing(4, 0L, () -> 1000L, () -> 1000L);
+        for (int i = 1; i <= 10; i++) {
+            ring.info("C" + i, "msg" + i);
+        }
+        List<HostDiagRing.Entry> snap = ring.snapshotSince(9L);
+        eq(snap.size(), 2, "wrapped snapshotSince returns 2 newest entries");
+        check("C9".equals(snap.get(0).code()) && "C10".equals(snap.get(1).code()),
+                "wrapped snapshotSince preserves oldest-to-newest order");
+        String json = ring.toJsonSince(9L);
+        check(!json.contains("C7") && !json.contains("C8")
+                && json.indexOf("C9") > 0 && json.indexOf("C10") > json.indexOf("C9"),
+                "wrapped toJsonSince skips older entries and preserves order");
     }
 
     private static void testMcp1EmptyAndByteParity() {

@@ -51,6 +51,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.stream.IntStream;
+import java.util.stream.LongStream;
 
 /**
  * Standalone pure-Java-8 verification suite for {@link JavaNbtMutf8} and
@@ -79,6 +81,7 @@ public final class McComponentSerializersTest {
         testModernTombstonesAndEnchantmentFormats();
         testModernSymbolTableMethodHandleAndNbtOpsCodec();
         testModernHostPatchScalarTypesAndNoTagLeak();
+        testCumulativeByteBudgetAndPrebuiltTagTraversal();
         testFailurePathsAndFailClosedBehavior();
 
         if (args != null && args.length > 0 && "--dump-vector".equals(args[0])) {
@@ -1372,6 +1375,166 @@ public final class McComponentSerializersTest {
         check(dataOnly != null && dataOnly.hostPatch() == null && dataOnly.hostStack() == null
                 && dataOnly.isPresent(ComponentInternBridge.KEY_DAMAGE),
                 "unbound ModernComponentSerializer decodes entries with null host objects");
+    }
+
+    private static void expectEncodeIae(
+            ModernComponentSerializer ser, Map<String, Optional<Object>> entries, String label) {
+        boolean threw = false;
+        try {
+            ser.encodeEntries(entries);
+        } catch (IllegalArgumentException expected) {
+            threw = true;
+        }
+        check(threw, label);
+    }
+
+    private static void expectDfuNbtFormat(Object value, int maxBytes, String label) {
+        boolean threw = false;
+        try {
+            McComponentSerializers.DfuCodecSupport.dfuJavaToTag(
+                    value, 0, McComponentSerializers.NbtBudget.forMaxBytes(maxBytes));
+        } catch (NbtFormatException expected) {
+            threw = true;
+        }
+        check(threw, label);
+    }
+
+    private static void testCumulativeByteBudgetAndPrebuiltTagTraversal() throws Exception {
+        HostDiagRing diag = new HostDiagRing();
+        ModernComponentSerializer ser = new ModernComponentSerializer(NbtOpsCodec.DEFAULT, null, diag);
+
+        // 1,024 shared references to one 1 MiB byte[] fail immediately (no 1 GiB allocation).
+        byte[] oneMib = new byte[ComponentInternBridge.MAX_PATCH_BYTES];
+        List<byte[]> shared1GiB = Collections.nCopies(1024, oneMib);
+        expectEncodeIae(ser, Collections.singletonMap("mymod:bytes", Optional.<Object>of(shared1GiB)),
+                "1024x shared 1 MiB byte[] rejected without copying 1 GiB");
+        boolean threwDefaultBytes = false;
+        try {
+            NbtOpsCodec.DEFAULT.encodeToNbt("mymod:bytes", shared1GiB);
+        } catch (NbtFormatException expected) {
+            threwDefaultBytes = true;
+        }
+        check(threwDefaultBytes, "DefaultNbtOpsCodec rejects 1024x shared 1 MiB byte[]");
+
+        // Shared int[], long[], and String exceeding MAX_PATCH_BYTES fail fast.
+        expectEncodeIae(ser, Collections.singletonMap("mymod:ints",
+                Optional.<Object>of(Collections.nCopies(1024, new int[262_144]))),
+                "1024x shared 1 MiB int[] rejected");
+        expectEncodeIae(ser, Collections.singletonMap("mymod:longs",
+                Optional.<Object>of(Collections.nCopies(1024, new long[131_072]))),
+                "1024x shared 1 MiB long[] rejected");
+        char[] bigChars = new char[4096];
+        Arrays.fill(bigChars, 'a');
+        String fourKibStr = new String(bigChars);
+        expectEncodeIae(ser, Collections.singletonMap("mymod:strs",
+                Optional.<Object>of(Collections.nCopies(512, fourKibStr))),
+                "512x shared 4 KiB String (2 MiB) rejected");
+        expectEncodeIae(ser, Collections.singletonMap("mymod:smallbytes",
+                Optional.<Object>of(Collections.nCopies(512, new byte[4096]))),
+                "512x shared 4 KiB byte[] (2 MiB) rejected");
+        byte[] okSmall = ser.encodeEntries(Collections.singletonMap("mymod:smallbytes",
+                Optional.<Object>of(Collections.nCopies(2, new byte[4096]))));
+        check(okSmall != null && okSmall.length > 8192, "2x shared 4 KiB byte[] succeeds");
+
+        // Cumulative byte budget across multiple entries and RawPayload values.
+        byte[] halfMib = new byte[500_000];
+        Map<String, Optional<Object>> multiEntry = new LinkedHashMap<String, Optional<Object>>();
+        multiEntry.put("mymod:a", Optional.<Object>of(halfMib));
+        multiEntry.put("mymod:b", Optional.<Object>of(halfMib));
+        multiEntry.put("mymod:c", Optional.<Object>of(halfMib));
+        expectEncodeIae(ser, multiEntry, "3x 500 KB entries exceed MAX_PATCH_BYTES");
+
+        RawPayload raw600k = RawPayload.of(new byte[600_000]);
+        Map<String, Optional<Object>> multiRaw = new LinkedHashMap<String, Optional<Object>>();
+        multiRaw.put("mymod:ra", Optional.<Object>of(raw600k));
+        multiRaw.put("mymod:rb", Optional.<Object>of(raw600k));
+        expectEncodeIae(ser, multiRaw, "2x 600 KB RawPayload entries exceed MAX_PATCH_BYTES");
+
+        // DfuCodecSupport cumulative budgets for ByteBuffer, IntStream, and LongStream.
+        ByteBuffer oneMibBuf = ByteBuffer.allocate(ComponentInternBridge.MAX_PATCH_BYTES);
+        expectDfuNbtFormat(Collections.nCopies(1024, oneMibBuf), ComponentInternBridge.MAX_PATCH_BYTES,
+                "DFU rejects 1024x shared 1 MiB ByteBuffer");
+        ByteBuffer fourKibBuf = ByteBuffer.allocate(4096);
+        expectDfuNbtFormat(Collections.nCopies(512, fourKibBuf), ComponentInternBridge.MAX_PATCH_BYTES,
+                "DFU rejects 512x shared 4 KiB ByteBuffer");
+        List<Object> twoIntStreams = Arrays.<Object>asList(IntStream.range(0, 200_000), IntStream.range(0, 200_000));
+        expectDfuNbtFormat(twoIntStreams, ComponentInternBridge.MAX_PATCH_BYTES,
+                "DFU rejects cumulative IntStream > MAX_PATCH_BYTES");
+        List<Object> twoLongStreams = Arrays.<Object>asList(LongStream.range(0, 100_000), LongStream.range(0, 100_000));
+        expectDfuNbtFormat(twoLongStreams, ComponentInternBridge.MAX_PATCH_BYTES,
+                "DFU rejects cumulative LongStream > MAX_PATCH_BYTES");
+
+        // Prebuilt CompoundTag with 4,096 children (4,097 total nodes) fails DefaultNbtOpsCodec and custom codec.
+        CompoundTag exact4095 = new CompoundTag();
+        for (int i = 0; i < 4095; i++) {
+            exact4095.putByte("k" + i, (byte) 1);
+        }
+        byte[] ok4095 = ser.encodeEntries(Collections.singletonMap(
+                ComponentInternBridge.KEY_CUSTOM_DATA, Optional.<Object>of(exact4095)));
+        Map<String, Optional<Object>> dec4095 = ser.decodeEntries(ok4095);
+        check(dec4095 != null && dec4095.get(ComponentInternBridge.KEY_CUSTOM_DATA).isPresent(),
+                "4,095-child custom_data CompoundTag (4,096 nodes) encodes and round-trips");
+
+        CompoundTag over4096 = new CompoundTag();
+        for (int i = 0; i < 4096; i++) {
+            over4096.putByte("k" + i, (byte) 1);
+        }
+        expectEncodeIae(ser, Collections.singletonMap(
+                ComponentInternBridge.KEY_CUSTOM_DATA, Optional.<Object>of(over4096)),
+                "4,096-child custom_data CompoundTag (4,097 nodes) rejected via DefaultNbtOpsCodec");
+
+        ModernComponentSerializer customSer = new ModernComponentSerializer(new NbtOpsCodec() {
+            @Override public Tag encodeToNbt(String keyId, Object value) { return (Tag) value; }
+            @Override public Object decodeFromNbt(String keyId, Tag tag) { return tag; }
+        }, null, diag);
+        expectEncodeIae(customSer, Collections.singletonMap(
+                ComponentInternBridge.KEY_CUSTOM_DATA, Optional.<Object>of(over4096)),
+                "4,096-child custom_data CompoundTag rejected via custom NbtOpsCodec");
+
+        // Prebuilt DAG (2x shared 2,048-child CompoundTag = 4,099 nodes), depth 33, and shared prebuilt ByteArrayTag.
+        CompoundTag half = new CompoundTag();
+        for (int i = 0; i < 2048; i++) {
+            half.putByte("h" + i, (byte) 1);
+        }
+        expectEncodeIae(ser, Collections.singletonMap("mymod:dagtag",
+                Optional.<Object>of(Arrays.<Object>asList(half, half))),
+                "shared prebuilt CompoundTag DAG counts every occurrence");
+
+        CompoundTag deep = new CompoundTag();
+        CompoundTag cursor = deep;
+        for (int i = 0; i < JavaNbtMutf8.DEFAULT_MAX_DEPTH; i++) {
+            CompoundTag next = new CompoundTag();
+            cursor.put("n", next);
+            cursor = next;
+        }
+        expectEncodeIae(ser, Collections.singletonMap(
+                ComponentInternBridge.KEY_CUSTOM_DATA, Optional.<Object>of(deep)),
+                "prebuilt CompoundTag exceeding DEFAULT_MAX_DEPTH rejected");
+
+        ByteArrayTag bat4k = ByteArrayTag.of(new byte[4096]);
+        ListTag listBat = ListTag.of(JavaNbtMutf8.TAG_BYTE_ARRAY, Collections.nCopies(512, bat4k));
+        expectEncodeIae(ser, Collections.singletonMap("mymod:batlist", Optional.<Object>of(listBat)),
+                "prebuilt ListTag of 512x shared 4 KiB ByteArrayTag rejected");
+
+        // Exact framing boundary for minecraft:custom_data compound with single byte[].
+        String ck = ComponentInternBridge.KEY_CUSTOM_DATA;
+        int overhead = ComponentInternBridge.PATCH_HEADER_BYTES
+                + ComponentInternBridge.PATCH_ENTRY_HEADER_BYTES
+                + ck.length()
+                + 3 // named compound header (TAG_COMPOUND + empty root name len)
+                + 1 // child tagId (TAG_BYTE_ARRAY)
+                + 3 // child key "b" (2-byte len + 1)
+                + 4 // byte array length prefix
+                + 1; // trailing TAG_END
+        int maxArr = ComponentInternBridge.MAX_PATCH_BYTES - overhead;
+        CompoundTag exactFit = new CompoundTag();
+        exactFit.putByteArray("b", new byte[maxArr]);
+        byte[] fitBytes = ser.encodeEntries(Collections.singletonMap(ck, Optional.<Object>of(exactFit)));
+        eq(fitBytes.length, ComponentInternBridge.MAX_PATCH_BYTES, "exact MAX_PATCH_BYTES custom_data fits");
+        CompoundTag oneOver = new CompoundTag();
+        oneOver.putByteArray("b", new byte[maxArr + 1]);
+        expectEncodeIae(ser, Collections.singletonMap(ck, Optional.<Object>of(oneOver)),
+                "MAX_PATCH_BYTES + 1 custom_data rejected");
     }
 
     // 10. Failure paths and fail-closed behavior

@@ -1595,11 +1595,11 @@ public final class ComponentInternBridge {
             h = seed + XXH_P5;
         }
         h += len;
-        while (i + 8 <= end) {
+        while (end - i >= 8) {
             h = Long.rotateLeft(h ^ xxhRound(0L, getI64Le(data, i)), 27) * XXH_P1 + XXH_P4;
             i += 8;
         }
-        while (i + 4 <= end) {
+        while (end - i >= 4) {
             h = Long.rotateLeft(h ^ (Integer.toUnsignedLong(getI32Le(data, i)) * XXH_P1), 23) * XXH_P2 + XXH_P3;
             i += 4;
         }

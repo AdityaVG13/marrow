@@ -809,7 +809,7 @@ public final class ProxyFactoryTest {
     // 7. Full 88-byte ItemDef88 binding
     // -----------------------------------------------------------------------
 
-    private static void testItemDef88All88BytesBinding() {
+    private static void testItemDef88All88BytesBinding() throws Exception {
         long hash = Xxh64.hash("mekanism:mekasuit_helmet", 0L);
         ItemDef88 full = new ItemDef88(
                 42, "mekanism:mekasuit_helmet", hash,
@@ -897,6 +897,25 @@ public final class ProxyFactoryTest {
         eq(99, ProxyItemFactory.bindSpec(overStack, MC_1_21_1).effectiveMaxStack, "1.21.1 maxStack 200 clamped to 99");
         eq(64, ProxyItemFactory.bindSpec(overStack, MC_1_7_10).effectiveMaxStack, "1.7.10 maxStack 200 clamped to 64");
         check(bo26.food != null && Float.isFinite(bo26.food.effectiveSaturation), "food effectiveSaturation stays finite");
+        check(bo26.food != null && Float.isFinite(bo26.food.nutrition * bo26.food.saturationModifier * 2.0f),
+                "food saturationModifier clamped so nutrition * modifier * 2 stays finite");
+        check(ProxyItemFactory.clampSaturationModifier(6, 0.8f) == 0.8f, "normal saturationModifier preserved");
+        check(ProxyItemFactory.clampSaturationModifier(10, Float.NaN) == 0.0f, "NaN saturationModifier -> 0");
+        check(ProxyItemFactory.clampSaturationModifier(10, Float.POSITIVE_INFINITY) == 0.0f, "+Inf saturationModifier -> 0");
+        check(ProxyItemFactory.clampSaturationModifier(10, -2.0f) == 0.0f, "negative saturationModifier -> 0");
+        check(ProxyItemFactory.clampSaturationModifier(0, Float.MAX_VALUE) == Float.MAX_VALUE,
+                "nutrition=0 leaves finite saturationModifier finite");
+        int[] bigNuts = { 1, 2, 10, 20, Integer.MAX_VALUE, Integer.MIN_VALUE };
+        for (int ni = 0; ni < bigNuts.length; ni++) {
+            int nut = bigNuts[ni];
+            float clamped = ProxyItemFactory.clampSaturationModifier(nut, Float.MAX_VALUE);
+            long absNut = Math.abs((long) nut);
+            check(clamped > 0.0f && Float.isFinite(clamped), "clamped modifier positive finite for nut=" + nut);
+            check(Float.isFinite(((float) absNut * clamped) * 2.0f)
+                    && Float.isFinite(((float) absNut * 2.0f) * clamped),
+                    "clamped modifier prevents overflow for nut=" + nut);
+        }
+        verifyFoodBuilderReceivesClampedModifier();
 
         // applyPropertiesToTarget delivers every section
         final List<String> log = new ArrayList<String>();
@@ -916,6 +935,44 @@ public final class ProxyFactoryTest {
                 && log.contains("fire") && log.contains("glint:true") && log.contains("attr:5")
                 && log.contains("tool:12.5") && log.contains("food:6") && log.contains("eq:HEAD"),
                 "applyPropertiesToTarget delivered all components: " + log);
+    }
+
+    private static void verifyFoodBuilderReceivesClampedModifier() throws Exception {
+        final String self = "net/minecraft/world/food/FoodProperties$Builder";
+        ClassWriter8 cw = new ClassWriter8(self, "java/lang/Object", null,
+                ClassWriter8.ACC_PUBLIC | ClassWriter8.ACC_SUPER);
+        cw.addField(ClassWriter8.ACC_PUBLIC, "lastNutrition", "I");
+        cw.addField(ClassWriter8.ACC_PUBLIC, "lastMod", "F");
+        cw.method(ClassWriter8.ACC_PUBLIC, "<init>", "()V")
+                .aload(0).invokespecial("java/lang/Object", "<init>", "()V").vreturn().finish();
+        cw.method(ClassWriter8.ACC_PUBLIC, "nutrition", "(I)L" + self + ";")
+                .aload(0).iload(1).putfield(self, "lastNutrition", "I").aload(0).areturn().finish();
+        cw.method(ClassWriter8.ACC_PUBLIC, "saturationModifier", "(F)L" + self + ";")
+                .aload(0).fload(1).putfield(self, "lastMod", "F").aload(0).areturn().finish();
+        cw.method(ClassWriter8.ACC_PUBLIC, "build", "()Ljava/lang/Object;")
+                .aload(0).areturn().finish();
+        final byte[] bytes = cw.toByteArray();
+        ClassLoader cl = new ClassLoader(null) {
+            @Override
+            protected Class<?> findClass(String name) throws ClassNotFoundException {
+                if ("net.minecraft.world.food.FoodProperties$Builder".equals(name)) {
+                    return defineClass(name, bytes, 0, bytes.length);
+                }
+                throw new ClassNotFoundException(name);
+            }
+        };
+        int[] nuts = { 10, Integer.MAX_VALUE };
+        for (int i = 0; i < nuts.length; i++) {
+            int nut = nuts[i];
+            FoodSpec raw = new FoodSpec(nut, Float.MAX_VALUE, Float.MAX_VALUE, false);
+            Object built = ProxyItemFactory.buildVanillaFood(cl, false, raw);
+            check(built != null, "buildVanillaFood returned stub for nut=" + nut);
+            float passedMod = built.getClass().getField("lastMod").getFloat(built);
+            int passedNut = built.getClass().getField("lastNutrition").getInt(built);
+            eq(nut, passedNut, "buildVanillaFood forwarded nutrition=" + nut);
+            check(passedMod < Float.MAX_VALUE && Float.isFinite(passedNut * passedMod * 2.0f),
+                    "buildVanillaFood clamped raw FoodSpec modifier for nut=" + nut);
+        }
     }
 
     // -----------------------------------------------------------------------

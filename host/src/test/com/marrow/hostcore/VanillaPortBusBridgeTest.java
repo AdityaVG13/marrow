@@ -2276,5 +2276,352 @@ public final class VanillaPortBusBridgeTest {
         TransferResult skipRes = fullBridge.extractItem(metaChest, VanillaPortBusBridge.FACE_DOWN, "minecraft:paper", 0, 3L, false, false);
         eq(0L, skipRes.moved, "un-internable stack skipped on real !exactMeta extract");
         eq(3, metaChest.get(0).count, "un-internable stack remains intact in chest");
+
+        testReflectiveReadFailurePropagation();
+        testSetItemFailureReconciliationAndResync();
+    }
+
+    public static final class FaultyObfStack {
+        public static final FaultyObfStack NONE = new FaultyObfStack(null, 0);
+        final ObfItem item;
+        int count;
+        boolean throwEmpty;
+        boolean throwCount;
+        int emptyCalls;
+        int countCalls;
+        int throwEmptyOnCall;
+        int throwCountOnCall;
+        public FaultyObfStack(ObfItem item, int count) { this.item = item; this.count = count; }
+        public boolean mEmpty() {
+            emptyCalls++;
+            if (throwEmpty || (throwEmptyOnCall > 0 && emptyCalls == throwEmptyOnCall)) {
+                throw new RuntimeException("simulated isEmpty failure");
+            }
+            return item == null || count <= 0;
+        }
+        public int mCnt() {
+            countCalls++;
+            if (throwCount || (throwCountOnCall > 0 && countCalls == throwCountOnCall)) {
+                throw new RuntimeException("simulated getCount failure");
+            }
+            return count;
+        }
+        public void mSetCnt(int c) { this.count = c; }
+        public FaultyObfStack mCopy() { return new FaultyObfStack(item, count); }
+        public int mMax() { return item != null ? item.maxStack : 64; }
+        public ObfItem mItem() { return item; }
+    }
+
+    public static final class FaultyObfCont {
+        final FaultyObfStack[] slots;
+        int failGetSlot = -1;
+        int failGetOnCall;
+        int getCalls;
+        int setCalls;
+        FaultyObfCont(int n) {
+            slots = new FaultyObfStack[n];
+            Arrays.fill(slots, FaultyObfStack.NONE);
+        }
+        public int mSz() { return slots.length; }
+        public FaultyObfStack mGet(int s) {
+            if (s == failGetSlot) {
+                getCalls++;
+                if (failGetOnCall == 0 || getCalls == failGetOnCall) {
+                    throw new RuntimeException("simulated getItem failure on slot " + s);
+                }
+            }
+            return slots[s];
+        }
+        public void mSet(int s, FaultyObfStack st) {
+            setCalls++;
+            slots[s] = st != null ? st : FaultyObfStack.NONE;
+        }
+        public int mMax() { return 64; }
+        public boolean mCanPlace(int s, FaultyObfStack st) { return true; }
+        public void mChanged() {}
+    }
+
+    private static void testReflectiveReadFailurePropagation() throws Throwable {
+        // 1. Unbound getItem and getStackCount throw IllegalStateException; null stack remains empty/0.
+        ReflectiveContainerOps unbound = VanillaPortBusBridge.bindReflective(
+            HostAbi.MC_26_1_2, SymbolTable.identity(HostAbi.MC_26_1_2),
+            VanillaPortBusBridgeTest.class.getClassLoader(), null, new HostDiagRing());
+        boolean threwGet = false;
+        try { unbound.getItem(new Object(), 0); } catch (IllegalStateException e) { threwGet = true; }
+        check(threwGet, "unbound ReflectiveContainerOps.getItem throws IllegalStateException");
+        boolean threwCnt = false;
+        try { unbound.getStackCount(new Object()); } catch (IllegalStateException e) { threwCnt = true; }
+        check(threwCnt, "unbound ReflectiveContainerOps.getStackCount throws IllegalStateException");
+        boolean threwEmpty = false;
+        try { unbound.isStackEmpty(new Object()); } catch (IllegalStateException e) { threwEmpty = true; }
+        check(threwEmpty, "unbound ReflectiveContainerOps.isStackEmpty(nonNull) throws IllegalStateException");
+        check(unbound.isStackEmpty(null), "isStackEmpty(null) returns true");
+        eq(0, unbound.getStackCount(null), "getStackCount(null) returns 0");
+
+        List<RawSym> syms = new ArrayList<RawSym>();
+        addClass(syms, "net/minecraft/world/Container", FaultyObfCont.class);
+        addClass(syms, "net/minecraft/world/item/ItemStack", FaultyObfStack.class);
+        addClass(syms, "net/minecraft/world/item/Item", ObfItem.class);
+        addMethod(syms, "net/minecraft/world/Container", "getContainerSize", "()I", "mSz", "()I");
+        addMethod(syms, "net/minecraft/world/Container", "getItem", "(I)Lnet/minecraft/world/item/ItemStack;", "mGet", "(I)" + desc(FaultyObfStack.class));
+        addMethod(syms, "net/minecraft/world/Container", "setItem", "(ILnet/minecraft/world/item/ItemStack;)V", "mSet", "(I" + desc(FaultyObfStack.class) + ")V");
+        addMethod(syms, "net/minecraft/world/Container", "getMaxStackSize", "()I", "mMax", "()I");
+        addMethod(syms, "net/minecraft/world/Container", "canPlaceItem", "(ILnet/minecraft/world/item/ItemStack;)Z", "mCanPlace", "(I" + desc(FaultyObfStack.class) + ")Z");
+        addMethod(syms, "net/minecraft/world/Container", "setChanged", "()V", "mChanged", "()V");
+        addField(syms, "net/minecraft/world/item/ItemStack", "EMPTY", "NONE", desc(FaultyObfStack.class));
+        addMethod(syms, "net/minecraft/world/item/ItemStack", "isEmpty", "()Z", "mEmpty", "()Z");
+        addMethod(syms, "net/minecraft/world/item/ItemStack", "getCount", "()I", "mCnt", "()I");
+        addMethod(syms, "net/minecraft/world/item/ItemStack", "setCount", "(I)V", "mSetCnt", "(I)V");
+        addMethod(syms, "net/minecraft/world/item/ItemStack", "copy", "()Lnet/minecraft/world/item/ItemStack;", "mCopy", "()" + desc(FaultyObfStack.class));
+        addMethod(syms, "net/minecraft/world/item/ItemStack", "getMaxStackSize", "()I", "mMax", "()I");
+        addMethod(syms, "net/minecraft/world/item/ItemStack", "getItem", "()Lnet/minecraft/world/item/Item;", "mItem", "()" + desc(ObfItem.class));
+
+        final ObfItem iron = new ObfItem("minecraft:iron_ingot", 64);
+        final ObfItem diamond = new ObfItem("minecraft:diamond", 64);
+        ItemResolver res = new ItemResolver() {
+            @Override public String getItemId(Object item) { return ((ObfItem) item).id; }
+            @Override public Object resolveItem(String id) {
+                if ("minecraft:iron_ingot".equals(id)) return iron;
+                if ("minecraft:diamond".equals(id)) return diamond;
+                return null;
+            }
+        };
+        VanillaPortBusBridge bridge = VanillaPortBusBridge.createReflective(
+            HostAbi.MC_1_21_1, buildSymbolTable(HostAbi.MC_1_21_1, syms),
+            VanillaPortBusBridgeTest.class.getClassLoader(), res, null, null, new HostDiagRing());
+
+        // 2. getItem throwing during empty-slot pass (2nd call on slot 0) never overwrites occupied diamonds.
+        FaultyObfCont cGet = new FaultyObfCont(2);
+        cGet.slots[0] = new FaultyObfStack(diamond, 32);
+        cGet.failGetSlot = 0;
+        cGet.failGetOnCall = 2; // Pass 0 sees diamond, Pass 1 throws.
+        TransferResult rGet = bridge.insertItem(cGet, VanillaPortBusBridge.FACE_UP, "minecraft:iron_ingot", 0, 8L, false, true);
+        eq(0L, rGet.moved, "getItem throw in Pass 1 aborts insert with moved == 0");
+        eq(RejectReason.CONTAINER_ERROR, rGet.rejectReason, "getItem throw returns CONTAINER_ERROR");
+        eq(0, cGet.setCalls, "getItem throw performs 0 setItem writes");
+        check(cGet.slots[0].item == diamond && cGet.slots[0].count == 32, "occupied diamond slot preserved");
+
+        // 3. isEmpty throwing during Pass 1 never treats an occupied slot as empty.
+        FaultyObfCont cEmpty = new FaultyObfCont(1);
+        FaultyObfStack dEmpty = new FaultyObfStack(diamond, 16);
+        dEmpty.throwEmptyOnCall = 2; // Pass 0 ok, Pass 1 throws.
+        cEmpty.slots[0] = dEmpty;
+        TransferResult rEmpty = bridge.insertItem(cEmpty, VanillaPortBusBridge.FACE_UP, "minecraft:iron_ingot", 0, 4L, false, true);
+        eq(0L, rEmpty.moved, "isEmpty throw aborts insert with moved == 0");
+        eq(RejectReason.CONTAINER_ERROR, rEmpty.rejectReason, "isEmpty throw returns CONTAINER_ERROR");
+        eq(0, cEmpty.setCalls, "isEmpty throw performs 0 setItem writes");
+        check(cEmpty.slots[0] == dEmpty && dEmpty.count == 16, "occupied slot preserved when isEmpty throws");
+
+        // 4. getCount throwing propagates in isStackEmpty (after mEmpty returns false) and in merge/extract.
+        FaultyObfCont cCnt = new FaultyObfCont(1);
+        FaultyObfStack iCnt = new FaultyObfStack(iron, 10);
+        iCnt.throwCount = true;
+        cCnt.slots[0] = iCnt;
+        TransferResult rCntIn = bridge.insertItem(cCnt, VanillaPortBusBridge.FACE_UP, "minecraft:iron_ingot", 0, 5L, false, true);
+        eq(0L, rCntIn.moved, "getCount throw aborts insert");
+        eq(RejectReason.CONTAINER_ERROR, rCntIn.rejectReason, "getCount throw insert returns CONTAINER_ERROR");
+        eq(0, cCnt.setCalls, "getCount throw performs 0 setItem writes");
+        TransferResult rCntOut = bridge.extractItem(cCnt, VanillaPortBusBridge.FACE_DOWN, "minecraft:iron_ingot", 0, 5L, false, true);
+        eq(0L, rCntOut.moved, "getCount throw aborts extract");
+        eq(RejectReason.CONTAINER_ERROR, rCntOut.rejectReason, "getCount throw extract returns CONTAINER_ERROR");
+        eq(10, iCnt.count, "occupied slot count unchanged when getCount throws");
+    }
+
+    private static final class ReconcileOps implements ContainerOps {
+        final ObfStack[] slots;
+        int getCalls;
+        int setCalls;
+        boolean inPlaceCopy;
+        boolean throwOnGet;
+        int throwOnGetAfterSet = -1;
+        int failSetSlot = -1;
+        boolean storeBeforeThrow;
+        boolean throwOnceOnSet;
+        boolean restoreReturnsNull;
+        boolean restoreReturnsDetached;
+        boolean restoreThrows;
+        ObfStack replaceOnThrow;
+        final ObfItem iron = new ObfItem("minecraft:iron_ingot", 64);
+
+        ReconcileOps(int n) {
+            this.slots = new ObfStack[n];
+            Arrays.fill(this.slots, ObfStack.NONE);
+        }
+
+        @Override public boolean isProxy(Object o) { return false; }
+        @Override public Object resolveContainer(Object l, int x, int y, int z) { return null; }
+        @Override public boolean isSided(Object c) { return false; }
+        @Override public int getContainerSize(Object c) { return slots.length; }
+        @Override public int[] getSlotsForFace(Object c, int f) { return null; }
+        @Override public Object getItem(Object c, int s) {
+            getCalls++;
+            if (throwOnGet || (throwOnGetAfterSet >= 0 && setCalls >= throwOnGetAfterSet)) {
+                throw new IllegalStateException("simulated getItem failure");
+            }
+            return slots[s];
+        }
+        @Override public void setItem(Object c, int s, Object st) {
+            setCalls++;
+            if (s == failSetSlot) {
+                if (throwOnceOnSet) {
+                    failSetSlot = -1;
+                }
+                if (replaceOnThrow != null) {
+                    slots[s] = replaceOnThrow;
+                } else if (storeBeforeThrow) {
+                    slots[s] = st != null ? (ObfStack) st : ObfStack.NONE;
+                }
+                throw new IllegalStateException("simulated setItem failure on slot " + s);
+            }
+            slots[s] = st != null ? (ObfStack) st : ObfStack.NONE;
+        }
+        @Override public int getMaxStackSize(Object c) { return 64; }
+        @Override public boolean canPlaceItem(Object c, int s, Object st) { return true; }
+        @Override public boolean canPlaceItemThroughFace(Object c, int s, Object st, int f) { return true; }
+        @Override public boolean canTakeItemThroughFace(Object c, int s, Object st, int f) { return true; }
+        @Override public void setChanged(Object c) {}
+        @Override public boolean isStackEmpty(Object s) { return s == null || ((ObfStack) s).mEmpty(); }
+        @Override public int getStackCount(Object s) { return s == null ? 0 : ((ObfStack) s).count; }
+        @Override public int getStackMaxSize(Object s) { return 64; }
+        @Override public Object copyStackWithCount(Object s, int n) {
+            ObfStack os = (ObfStack) s;
+            if (inPlaceCopy) {
+                if (setCalls > 0) {
+                    if (restoreThrows) {
+                        throw new IllegalStateException("simulated restore failure");
+                    }
+                    if (restoreReturnsNull) {
+                        return null;
+                    }
+                    if (restoreReturnsDetached) {
+                        return new ObfStack(os.item, n, os.patch);
+                    }
+                }
+                os.count = n;
+                return os;
+            }
+            return new ObfStack(os.item, n, os.patch);
+        }
+        @Override public String getStackItemId(Object s) { return s == null || ((ObfStack) s).item == null ? null : ((ObfStack) s).item.id; }
+        @Override public Object emptyStack() { return ObfStack.NONE; }
+        @Override public Object createStack(String id, int n, int m, byte[] p) { return new ObfStack(iron, n, p); }
+    }
+
+    private static void testSetItemFailureReconciliationAndResync() {
+        Object chest = new Object();
+
+        // 1. Insert Pass 1 (empty slot): stores stack then throws -> accounts for 64, stops before slot 1.
+        ReconcileOps o1 = new ReconcileOps(2);
+        o1.failSetSlot = 0;
+        o1.storeBeforeThrow = true;
+        VanillaPortBusBridge b1 = new VanillaPortBusBridge(o1);
+        TransferResult r1 = b1.insertItem(chest, VanillaPortBusBridge.FACE_UP, "minecraft:iron_ingot", 0, 100L, false, true);
+        eq(64L, r1.moved, "Pass 1 store-then-throw accounts for committed 64");
+        eq(64, o1.slots[0].count, "slot 0 holds 64");
+        check(o1.slots[1].mEmpty(), "slot 1 untouched after Pass 1 throw");
+        check(!r1.indeterminate && !b1.needsResync(chest), "verified commit is not indeterminate");
+        check(b1.errorCount() > 0L, "store-then-throw recorded error");
+
+        // 2. Insert Pass 0 (merge): stores detached copy then throws -> accounts for 10, skips Pass 1.
+        ReconcileOps o2 = new ReconcileOps(2);
+        o2.slots[0] = new ObfStack(o2.iron, 10);
+        o2.failSetSlot = 0;
+        o2.storeBeforeThrow = true;
+        VanillaPortBusBridge b2 = new VanillaPortBusBridge(o2);
+        TransferResult r2 = b2.insertItem(chest, VanillaPortBusBridge.FACE_UP, "minecraft:iron_ingot", 0, 50L, false, true);
+        eq(50L, r2.moved, "Pass 0 store-then-throw accounts for committed 50");
+        eq(60, o2.slots[0].count, "slot 0 holds 60");
+        check(o2.slots[1].mEmpty(), "Pass 1 skipped after Pass 0 throw");
+        check(!r2.indeterminate && !b2.needsResync(chest), "Pass 0 verified commit is not indeterminate");
+
+        // 3. Extract partial shrink & full clear: store-then-throw accounts for removed count and stops.
+        ReconcileOps o3 = new ReconcileOps(2);
+        o3.slots[0] = new ObfStack(o3.iron, 20);
+        o3.slots[1] = new ObfStack(o3.iron, 20);
+        o3.failSetSlot = 0;
+        o3.storeBeforeThrow = true;
+        VanillaPortBusBridge b3 = new VanillaPortBusBridge(o3);
+        TransferResult r3p = b3.extractItem(chest, VanillaPortBusBridge.FACE_DOWN, "minecraft:iron_ingot", 0, 5L, false, true);
+        eq(5L, r3p.moved, "partial extract store-then-throw accounts for 5");
+        eq(15, o3.slots[0].count, "slot 0 now 15");
+        check(!r3p.indeterminate, "partial extract verified commit not indeterminate");
+        TransferResult r3f = b3.extractItem(chest, VanillaPortBusBridge.FACE_DOWN, "minecraft:iron_ingot", 0, 30L, false, true);
+        eq(15L, r3f.moved, "full-slot clear store-then-throw accounts for 15");
+        check(o3.slots[0].mEmpty(), "slot 0 cleared");
+        eq(20, o3.slots[1].count, "slot 1 untouched after slot 0 clear-then-throw");
+        check(!r3f.indeterminate, "full-slot clear verified commit not indeterminate");
+
+        // 4. In-place live stack where restore returns null, throws, or returns detached (while setItem throws) -> indeterminate.
+        for (int mode = 0; mode < 3; mode++) {
+            ReconcileOps oi = new ReconcileOps(1);
+            oi.slots[0] = new ObfStack(oi.iron, 10);
+            oi.inPlaceCopy = true;
+            oi.failSetSlot = 0;
+            if (mode == 0) oi.restoreReturnsNull = true;
+            if (mode == 1) oi.restoreThrows = true;
+            if (mode == 2) oi.restoreReturnsDetached = true;
+            HostDiagRing diag = new HostDiagRing();
+            VanillaPortBusBridge bi = new VanillaPortBusBridge(oi, new ComponentInternBridge(), null, diag);
+            TransferResult ri = bi.insertItem(chest, VanillaPortBusBridge.FACE_UP, "minecraft:iron_ingot", 0, 5L, false, true);
+            eq(0L, ri.moved, "in-place failed restore mode=" + mode + " moved == 0");
+            eq(RejectReason.CONTAINER_ERROR, ri.rejectReason, "in-place failed restore mode=" + mode + " CONTAINER_ERROR");
+            check(ri.indeterminate && bi.needsResync(chest), "in-place failed restore mode=" + mode + " flags indeterminate");
+            check(bi.indeterminateCount() == 1L, "indeterminateCount incremented for mode=" + mode);
+            check(diag.toJson().contains(VanillaPortBusBridge.DIAG_INDETERMINATE_STATE), "DIAG_INDETERMINATE_STATE emitted");
+            int getsBefore = oi.getCalls;
+            int setsBefore = oi.setCalls;
+            TransferResult blocked = bi.extractItem(chest, VanillaPortBusBridge.FACE_DOWN, "minecraft:iron_ingot", 0, 1L, false, true);
+            check(blocked.moved == 0L && blocked.indeterminate && blocked.rejectReason == RejectReason.CONTAINER_ERROR,
+                "subsequent transfer blocked while pending resync mode=" + mode);
+            eq(getsBefore, oi.getCalls, "blocked transfer performs 0 getItem calls");
+            eq(setsBefore, oi.setCalls, "blocked transfer performs 0 setItem calls");
+            check(bi.clearResync(chest) && !bi.clearResync(chest), "clearResync clears once");
+        }
+
+        // 5. In-place live stack where restore returns detached and transient setItem succeeds -> verified rollback.
+        ReconcileOps od = new ReconcileOps(1);
+        od.slots[0] = new ObfStack(od.iron, 10);
+        od.inPlaceCopy = true;
+        od.failSetSlot = 0;
+        od.throwOnceOnSet = true;
+        od.restoreReturnsDetached = true;
+        VanillaPortBusBridge bd = new VanillaPortBusBridge(od);
+        TransferResult rd = bd.insertItem(chest, VanillaPortBusBridge.FACE_UP, "minecraft:iron_ingot", 0, 5L, false, true);
+        eq(0L, rd.moved, "detached restore with succeeding setItem moved == 0");
+        check(!rd.indeterminate && !bd.needsResync(chest), "verified detached rollback is not indeterminate");
+        eq(10, od.slots[0].count, "slot restored to 10 via detached copy");
+
+        // 6. Callback replaces slot during in-place throw with unrelated item -> indeterminate (does not clobber).
+        ReconcileOps oc = new ReconcileOps(1);
+        oc.slots[0] = new ObfStack(oc.iron, 10);
+        oc.inPlaceCopy = true;
+        oc.failSetSlot = 0;
+        ObfStack swapped = new ObfStack(new ObfItem("minecraft:diamond", 64), 3);
+        oc.replaceOnThrow = swapped;
+        VanillaPortBusBridge bc = new VanillaPortBusBridge(oc);
+        TransferResult rc = bc.insertItem(chest, VanillaPortBusBridge.FACE_UP, "minecraft:iron_ingot", 0, 5L, false, true);
+        eq(0L, rc.moved, "callback slot swap on throw moved == 0");
+        check(rc.indeterminate && bc.needsResync(chest), "callback slot swap on throw marks indeterminate");
+        check(oc.slots[0] == swapped, "unrelated replacement stack preserved");
+
+        // 7. Re-read failure after setItem throw -> indeterminate; pollEndpoint resync clears only once readable.
+        ReconcileOps or = new ReconcileOps(1);
+        or.failSetSlot = 0;
+        or.throwOnGetAfterSet = 1;
+        VanillaPortBusBridge br = new VanillaPortBusBridge(or);
+        EndpointKey ep = new EndpointKey(0, 1, 2, 3, VanillaPortBusBridge.FACE_UP);
+        br.pollEndpoint(ep, chest);
+        TransferResult rr = br.insertItem(ep, chest, "minecraft:iron_ingot", 0, 4L, false, true);
+        check(rr.indeterminate && br.needsResync(chest), "re-read failure marks indeterminate");
+        br.pollEndpoint(ep, chest);
+        check(br.needsResync(chest), "pollEndpoint while still unreadable keeps needsResync true");
+        or.throwOnGetAfterSet = -1;
+        or.failSetSlot = -1;
+        or.slots[0] = new ObfStack(or.iron, 4);
+        InventoryDelta resyncDelta = br.pollEndpoint(ep, chest);
+        check(resyncDelta != null && !br.needsResync(chest), "successful pollEndpoint resyncs and clears needsResync");
+        TransferResult afterResync = br.insertItem(chest, VanillaPortBusBridge.FACE_UP, "minecraft:iron_ingot", 0, 2L, false, true);
+        eq(2L, afterResync.moved, "transfers resume after resync");
+        eq(6, or.slots[0].count, "slot now 6 after resumed transfer");
     }
 }

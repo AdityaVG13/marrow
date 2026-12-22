@@ -568,6 +568,7 @@ public final class ProxyItemFactory {
         boolean hasFood = (def.category == ItemDef88.ITEM_FOOD) || def.nutrition > 0 || satMod > 0.0f;
         FoodSpec food = null;
         if (hasFood) {
+            satMod = clampSaturationModifier(def.nutrition, satMod);
             float effSat = def.nutrition * satMod * 2.0f;
             if (!Float.isFinite(effSat)) {
                 effSat = Float.MAX_VALUE;
@@ -1353,14 +1354,14 @@ public final class ProxyItemFactory {
     // Vanilla component reflective builders
     // -----------------------------------------------------------------------
 
-    private static Object buildVanillaFood(ClassLoader cl, boolean is121, FoodSpec food)
+    static Object buildVanillaFood(ClassLoader cl, boolean is121, FoodSpec food)
             throws ReflectiveOperationException {
         Class<?> bldC = tryLoad(cl, is121 ? "cpr$a" : "net.minecraft.world.food.FoodProperties$Builder");
         if (bldC != null) {
             Object b = bldC.getDeclaredConstructor().newInstance();
             b = bldC.getMethod(is121 ? "a" : "nutrition", int.class).invoke(b, Integer.valueOf(food.nutrition));
             b = bldC.getMethod(is121 ? "a" : "saturationModifier", float.class)
-                    .invoke(b, Float.valueOf(food.saturationModifier));
+                    .invoke(b, Float.valueOf(clampSaturationModifier(food.nutrition, food.saturationModifier)));
             if (food.canAlwaysEat) {
                 invokeIfPresent(bldC, b, is121 ? "a" : "alwaysEdible", new Class<?>[0], new Object[0]);
             }
@@ -1494,6 +1495,24 @@ public final class ProxyItemFactory {
 
     private static float sanitizeFinite(float v) {
         return Float.isFinite(v) ? v : 0.0f;
+    }
+
+    static float clampSaturationModifier(int nutrition, float modifier) {
+        float mod = Math.max(0.0f, sanitizeFinite(modifier));
+        long absNut = Math.abs((long) nutrition);
+        if (absNut == 0L || mod == 0.0f) {
+            return mod;
+        }
+        float maxMod = (float) ((double) Float.MAX_VALUE / ((double) absNut * 2.0d));
+        if (mod > maxMod) {
+            mod = maxMod;
+        }
+        while (mod > 0.0f
+                && (!Float.isFinite(((float) absNut * mod) * 2.0f)
+                || !Float.isFinite(((float) absNut * 2.0f) * mod))) {
+            mod = Math.nextDown(mod);
+        }
+        return mod;
     }
 
     private static float clamp(float v, float lo, float hi) {

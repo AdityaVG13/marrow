@@ -837,67 +837,83 @@ public final class McComponentSerializers {
         }
 
         static Tag javaValueToTag(Object value, int depth) throws NbtFormatException {
-            return javaValueToTag(value, depth, new int[1]);
+            return javaValueToTag(value, depth, NbtBudget.forMaxBytes(ComponentInternBridge.MAX_PATCH_BYTES));
         }
 
-        static Tag javaValueToTag(Object value, int depth, int[] nodes) throws NbtFormatException {
+        static Tag javaValueToTag(Object value, int depth, NbtBudget budget) throws NbtFormatException {
             if (value == null) {
                 return null;
             }
-            if (++nodes[0] > JavaNbtMutf8.DEFAULT_MAX_NODES) {
-                throw new NbtFormatException(
-                        "Component value exceeds max node count " + JavaNbtMutf8.DEFAULT_MAX_NODES);
-            }
             if (value instanceof Tag) {
-                return (Tag) value;
+                Tag tag = (Tag) value;
+                chargeTagTree(tag, depth, budget);
+                return tag;
             }
+            if (value instanceof EnergyValue) {
+                Tag tag = ((EnergyValue) value).toTag();
+                chargeTagTree(tag, depth, budget);
+                return tag;
+            }
+            budget.chargeNode();
             if (value instanceof Boolean) {
+                budget.chargeBytes(1L);
                 return ByteTag.of(((Boolean) value).booleanValue());
             }
             if (value instanceof Byte) {
+                budget.chargeBytes(1L);
                 return ByteTag.of(((Byte) value).byteValue());
             }
             if (value instanceof Short) {
+                budget.chargeBytes(2L);
                 return ShortTag.of(((Short) value).shortValue());
             }
             if (value instanceof Integer) {
+                budget.chargeBytes(4L);
                 return IntTag.of(((Integer) value).intValue());
             }
             if (value instanceof Long) {
+                budget.chargeBytes(8L);
                 return LongTag.of(((Long) value).longValue());
             }
             if (value instanceof Float) {
+                budget.chargeBytes(4L);
                 return FloatTag.of(((Float) value).floatValue());
             }
             if (value instanceof Double) {
+                budget.chargeBytes(8L);
                 return DoubleTag.of(((Double) value).doubleValue());
             }
             if (value instanceof String) {
-                return StringTag.of((String) value);
+                String s = (String) value;
+                budget.chargeStringBytes(s, true);
+                return StringTag.of(s);
             }
             if (value instanceof byte[]) {
-                return ByteArrayTag.of((byte[]) value);
+                byte[] arr = (byte[]) value;
+                budget.chargeBytes(4L + arr.length);
+                return ByteArrayTag.of(arr);
             }
             if (value instanceof int[]) {
-                return IntArrayTag.of((int[]) value);
+                int[] arr = (int[]) value;
+                budget.chargeBytes(4L + 4L * arr.length);
+                return IntArrayTag.of(arr);
             }
             if (value instanceof long[]) {
-                return LongArrayTag.of((long[]) value);
-            }
-            if (value instanceof EnergyValue) {
-                return ((EnergyValue) value).toTag();
+                long[] arr = (long[]) value;
+                budget.chargeBytes(4L + 8L * arr.length);
+                return LongArrayTag.of(arr);
             }
             if (value instanceof List<?>) {
-                if (depth >= JavaNbtMutf8.DEFAULT_MAX_DEPTH) {
-                    throw new NbtFormatException("Component value nesting exceeds depth " + depth);
-                }
+                budget.checkContainerDepth(depth);
+                budget.chargeBytes(5L);
                 List<?> src = (List<?>) value;
                 if (src.isEmpty()) {
                     return ListTag.empty(JavaNbtMutf8.TAG_END);
                 }
+                budget.requireChildCapacity(src.size());
                 ListTag out = ListTag.empty(JavaNbtMutf8.TAG_END);
                 for (int i = 0; i < src.size(); i++) {
-                    Tag elem = javaValueToTag(src.get(i), depth + 1, nodes);
+                    Tag elem = javaValueToTag(src.get(i), depth + 1, budget);
                     if (elem == null || elem.tagId() == JavaNbtMutf8.TAG_END) {
                         return null;
                     }
@@ -909,20 +925,23 @@ public final class McComponentSerializers {
                 return out;
             }
             if (value instanceof Map<?, ?>) {
-                if (depth >= JavaNbtMutf8.DEFAULT_MAX_DEPTH) {
-                    throw new NbtFormatException("Component value nesting exceeds depth " + depth);
-                }
+                budget.checkContainerDepth(depth);
+                budget.chargeBytes(1L);
                 Map<?, ?> src = (Map<?, ?>) value;
+                budget.requireChildCapacity(src.size());
                 CompoundTag out = new CompoundTag();
                 for (Map.Entry<?, ?> e : src.entrySet()) {
                     if (!(e.getKey() instanceof String)) {
                         return null;
                     }
-                    Tag child = javaValueToTag(e.getValue(), depth + 1, nodes);
+                    String key = (String) e.getKey();
+                    budget.chargeBytes(1L);
+                    budget.chargeStringBytes(key, true);
+                    Tag child = javaValueToTag(e.getValue(), depth + 1, budget);
                     if (child == null || child.tagId() == JavaNbtMutf8.TAG_END) {
                         return null;
                     }
-                    out.put((String) e.getKey(), child);
+                    out.put(key, child);
                 }
                 return out;
             }
@@ -1223,11 +1242,15 @@ public final class McComponentSerializers {
         }
 
         Tag encodeHostValue(String keyId, Object value) {
+            return encodeHostValue(keyId, value, NbtBudget.forMaxBytes(ComponentInternBridge.MAX_PATCH_BYTES));
+        }
+
+        Tag encodeHostValue(String keyId, Object value, NbtBudget budget) {
             if (dfuCodec == null || keyId == null || value == null) {
                 return null;
             }
             Object type = typeResolver.typeForKey(keyId);
-            return type == null ? null : dfuCodec.encode(type, keyId, value, diag);
+            return type == null ? null : dfuCodec.encode(type, keyId, value, diag, budget);
         }
 
         @Override
@@ -1355,7 +1378,7 @@ public final class McComponentSerializers {
      * decode to their exact vanilla runtime types {@code T} (and encode back to {@link Tag})
      * without hardcoding any obfuscated literals.
      */
-    private static final class DfuCodecSupport {
+    static final class DfuCodecSupport {
         private static final String CLS_CODEC = "com.mojang.serialization.Codec";
         private static final String CLS_DYNAMIC_OPS = "com.mojang.serialization.DynamicOps";
         private static final String CLS_JAVA_OPS = "com.mojang.serialization.JavaOps";
@@ -1497,6 +1520,11 @@ public final class McComponentSerializers {
         }
 
         Tag encode(Object componentType, String keyId, Object value, HostDiagRing diag) {
+            return encode(componentType, keyId, value, diag,
+                    NbtBudget.forMaxBytes(ComponentInternBridge.MAX_PATCH_BYTES));
+        }
+
+        Tag encode(Object componentType, String keyId, Object value, HostDiagRing diag, NbtBudget budget) {
             if (componentType == null || value == null) {
                 return null;
             }
@@ -1510,7 +1538,7 @@ public final class McComponentSerializers {
                 if (opt == null || !opt.isPresent()) {
                     return null;
                 }
-                return dfuJavaToTag(opt.get(), 0, new int[1]);
+                return dfuJavaToTag(opt.get(), 0, budget);
             } catch (Error err) {
                 throw err;
             } catch (Throwable t) {
@@ -1615,39 +1643,52 @@ public final class McComponentSerializers {
             }
         }
 
-        private static Tag dfuJavaToTag(Object value, int depth, int[] nodes) throws NbtFormatException {
-            if (value == null || depth > JavaNbtMutf8.DEFAULT_MAX_DEPTH
-                    || nodes[0] >= JavaNbtMutf8.DEFAULT_MAX_NODES) {
+        static Tag dfuJavaToTag(Object value, int depth, NbtBudget budget) throws NbtFormatException {
+            if (value == null) {
                 return null;
             }
             if (value instanceof ByteBuffer) {
-                nodes[0]++;
+                budget.chargeNode();
                 ByteBuffer dup = ((ByteBuffer) value).slice();
-                if (dup.remaining() > ComponentInternBridge.MAX_PATCH_BYTES) {
-                    return null;
-                }
+                budget.chargeBytes(4L + dup.remaining());
                 byte[] copy = new byte[dup.remaining()];
                 dup.get(copy);
-                return ByteArrayTag.of(copy);
+                return ByteArrayTag.wrapOwned(copy);
             }
             if (value instanceof IntStream) {
-                nodes[0]++;
-                int maxInts = ComponentInternBridge.MAX_PATCH_BYTES / 4;
-                int[] arr = ((IntStream) value).limit((long) maxInts + 1L).toArray();
-                return arr.length > maxInts ? null : IntArrayTag.of(arr);
+                budget.chargeNode();
+                budget.chargeBytes(4L);
+                long maxInts = budget.remainingBytes() / 4L;
+                int[] arr = ((IntStream) value).limit(maxInts + 1L).toArray();
+                if (arr.length > maxInts) {
+                    throw new NbtFormatException("Component IntStream exceeds max byte budget " + budget.maxBytes);
+                }
+                budget.chargeBytes(4L * arr.length);
+                return IntArrayTag.wrapOwned(arr);
             }
             if (value instanceof LongStream) {
-                nodes[0]++;
-                int maxLongs = ComponentInternBridge.MAX_PATCH_BYTES / 8;
-                long[] arr = ((LongStream) value).limit((long) maxLongs + 1L).toArray();
-                return arr.length > maxLongs ? null : LongArrayTag.of(arr);
+                budget.chargeNode();
+                budget.chargeBytes(4L);
+                long maxLongs = budget.remainingBytes() / 8L;
+                long[] arr = ((LongStream) value).limit(maxLongs + 1L).toArray();
+                if (arr.length > maxLongs) {
+                    throw new NbtFormatException("Component LongStream exceeds max byte budget " + budget.maxBytes);
+                }
+                budget.chargeBytes(8L * arr.length);
+                return LongArrayTag.wrapOwned(arr);
             }
             if (value instanceof List<?>) {
-                nodes[0]++;
+                budget.checkContainerDepth(depth);
+                budget.chargeNode();
+                budget.chargeBytes(5L);
                 List<?> src = (List<?>) value;
+                if (src.isEmpty()) {
+                    return ListTag.empty(JavaNbtMutf8.TAG_END);
+                }
+                budget.requireChildCapacity(src.size());
                 ListTag out = ListTag.empty(JavaNbtMutf8.TAG_END);
                 for (int i = 0; i < src.size(); i++) {
-                    Tag elem = dfuJavaToTag(src.get(i), depth + 1, nodes);
+                    Tag elem = dfuJavaToTag(src.get(i), depth + 1, budget);
                     if (elem == null || elem.tagId() == JavaNbtMutf8.TAG_END) {
                         return null;
                     }
@@ -1659,22 +1700,28 @@ public final class McComponentSerializers {
                 return out;
             }
             if (value instanceof Map<?, ?>) {
-                nodes[0]++;
+                budget.checkContainerDepth(depth);
+                budget.chargeNode();
+                budget.chargeBytes(1L);
                 Map<?, ?> src = (Map<?, ?>) value;
+                budget.requireChildCapacity(src.size());
                 CompoundTag out = new CompoundTag();
                 for (Map.Entry<?, ?> e : src.entrySet()) {
                     if (!(e.getKey() instanceof String)) {
                         return null;
                     }
-                    Tag child = dfuJavaToTag(e.getValue(), depth + 1, nodes);
+                    String key = (String) e.getKey();
+                    budget.chargeBytes(1L);
+                    budget.chargeStringBytes(key, true);
+                    Tag child = dfuJavaToTag(e.getValue(), depth + 1, budget);
                     if (child == null || child.tagId() == JavaNbtMutf8.TAG_END) {
                         return null;
                     }
-                    out.put((String) e.getKey(), child);
+                    out.put(key, child);
                 }
                 return out;
             }
-            return DefaultNbtOpsCodec.javaValueToTag(value, depth, nodes);
+            return DefaultNbtOpsCodec.javaValueToTag(value, depth, budget);
         }
     }
 
@@ -2018,21 +2065,37 @@ public final class McComponentSerializers {
                 throw new IllegalArgumentException(
                         "Modern component patch exceeds MAX_PATCH_ENTRIES: " + entries.size());
             }
+            int remainingBytes = ComponentInternBridge.MAX_PATCH_BYTES - ComponentInternBridge.PATCH_HEADER_BYTES;
             List<ComponentEntry> out = new ArrayList<ComponentEntry>(entries.size());
             for (Map.Entry<String, Optional<Object>> e : entries.entrySet()) {
                 String keyId = e.getKey();
                 if (keyId == null || keyId.isEmpty()) {
                     throw new IllegalArgumentException("Component key must be non-null and non-empty");
                 }
+                int keyBytes = boundedUtf8Length(keyId, ComponentInternBridge.MAX_KEY_BYTES);
+                if (keyBytes < 0) {
+                    throw new IllegalArgumentException("Component key exceeds MAX_KEY_BYTES: " + keyId.length());
+                }
+                int entryOverhead = ComponentInternBridge.PATCH_ENTRY_HEADER_BYTES + keyBytes;
+                if (entryOverhead > remainingBytes) {
+                    throw new IllegalArgumentException("Encoded modern component patch exceeds MAX_PATCH_BYTES");
+                }
+                remainingBytes -= entryOverhead;
                 Optional<Object> opt = e.getValue();
                 if (opt == null || !opt.isPresent()) {
                     out.add(ComponentEntry.removed(keyId));
                 } else {
-                    byte[] payload = encodeValuePayload(keyId, opt.get());
+                    Object rawVal = opt.get();
+                    byte[] payload = encodeValuePayload(keyId, rawVal, remainingBytes);
                     if (payload == null) {
                         throw new IllegalArgumentException(
-                                "Failed to encode component '" + keyId + "' value: " + opt.get());
+                                "Failed to encode component '" + keyId + "' value of type "
+                                        + rawVal.getClass().getName());
                     }
+                    if (payload.length > remainingBytes) {
+                        throw new IllegalArgumentException("Encoded modern component patch exceeds MAX_PATCH_BYTES");
+                    }
+                    remainingBytes -= payload.length;
                     out.add(ComponentEntry.present(keyId, payload));
                 }
             }
@@ -2123,28 +2186,53 @@ public final class McComponentSerializers {
             return ModernStack.decoded(itemHash, count, entries, hostPatch, hostStack);
         }
 
-        private byte[] encodeValuePayload(String keyId, Object value) {
+        private byte[] encodeValuePayload(String keyId, Object value, int maxPayloadBytes) {
+            if (maxPayloadBytes < 0) {
+                return null;
+            }
             if (value instanceof RawPayload) {
-                return ((RawPayload) value).bytes();
+                RawPayload rp = (RawPayload) value;
+                return rp.length() > maxPayloadBytes ? null : rp.bytes();
             }
             if (ComponentInternBridge.KEY_ENCHANTMENTS.equals(keyId)
                     || ComponentInternBridge.KEY_STORED_ENCHANTMENTS.equals(keyId)) {
                 byte[] direct = tryEncodeEnchantmentEntryList(value);
                 if (direct != null) {
-                    return direct;
+                    return direct.length > maxPayloadBytes ? null : direct;
                 }
             }
             if (ComponentInternBridge.KEY_ENERGY.equals(keyId) && value instanceof EnergyValue) {
+                if (maxPayloadBytes < ENERGY_TYPED_BYTES) {
+                    return null;
+                }
                 EnergyValue ev = (EnergyValue) value;
                 return encodeEnergyTyped(ev.nbtTag(), ev.rawBits());
             }
+            if (ComponentInternBridge.KEY_CUSTOM_NAME.equals(keyId)
+                    && nbtOpsCodec == NbtOpsCodec.DEFAULT
+                    && (value instanceof String || value instanceof StringTag)) {
+                String name = (value instanceof String) ? (String) value : ((StringTag) value).value();
+                if (boundedUtf8Length(name, maxPayloadBytes) < 0) {
+                    return null;
+                }
+                return encodeCustomNamePayload(name);
+            }
 
+            NbtBudget budget = NbtBudget.forMaxBytes(maxPayloadBytes);
+            boolean tagBudgeted = false;
             Tag tag;
             try {
-                tag = nbtOpsCodec.encodeToNbt(keyId, value);
-                if (tag == null && nbtOpsCodec == NbtOpsCodec.DEFAULT
-                        && patchBridge instanceof SymbolTablePatchBridge) {
-                    tag = ((SymbolTablePatchBridge) patchBridge).encodeHostValue(keyId, value);
+                if (nbtOpsCodec == NbtOpsCodec.DEFAULT) {
+                    tag = DefaultNbtOpsCodec.javaValueToTag(value, 0, budget);
+                    if (tag != null) {
+                        tagBudgeted = true;
+                    } else if (patchBridge instanceof SymbolTablePatchBridge) {
+                        budget = NbtBudget.forMaxBytes(maxPayloadBytes);
+                        tag = ((SymbolTablePatchBridge) patchBridge).encodeHostValue(keyId, value, budget);
+                        tagBudgeted = (tag != null);
+                    }
+                } else {
+                    tag = nbtOpsCodec.encodeToNbt(keyId, value);
                 }
             } catch (IOException e) {
                 warn(diag, "comp.modern.encode_io", "NbtOpsCodec failed for '" + keyId + "': " + e.getMessage());
@@ -2152,6 +2240,21 @@ public final class McComponentSerializers {
             }
             if (tag == null) {
                 return null;
+            }
+            if (!tagBudgeted) {
+                if (ComponentInternBridge.KEY_CUSTOM_NAME.equals(keyId) && tag.tagId() == JavaNbtMutf8.TAG_STRING) {
+                    if (boundedUtf8Length(((StringTag) tag).value(), maxPayloadBytes) < 0) {
+                        return null;
+                    }
+                } else {
+                    try {
+                        chargeTagTree(tag, 0, budget);
+                    } catch (NbtFormatException e) {
+                        warn(diag, "comp.modern.encode_budget",
+                                "Component '" + keyId + "' exceeds NBT budget: " + e.getMessage());
+                        return null;
+                    }
+                }
             }
 
             if (ComponentInternBridge.KEY_DAMAGE.equals(keyId)) {
@@ -2168,7 +2271,7 @@ public final class McComponentSerializers {
                     if (c.isEmpty()) {
                         return ComponentInternBridge.encodeBoolPayload(true);
                     }
-                    return encodeCompoundCanonicalOrNull(c, diag);
+                    return encodeCompoundCanonicalBudgetedOrNull(c, budget, diag);
                 }
                 return null;
             }
@@ -2189,7 +2292,7 @@ public final class McComponentSerializers {
                     if (c.isEmpty()) {
                         return null;
                     }
-                    return encodeCompoundCanonicalOrNull(c, diag);
+                    return encodeCompoundCanonicalBudgetedOrNull(c, budget, diag);
                 }
                 return null;
             }
@@ -2204,13 +2307,17 @@ public final class McComponentSerializers {
                     || ComponentInternBridge.KEY_BLOCK_ENTITY_DATA.equals(keyId)
                     || ComponentInternBridge.KEY_CUSTOM_DATA.equals(keyId)) {
                 return tag.tagId() == JavaNbtMutf8.TAG_COMPOUND
-                        ? encodeCompoundCanonicalOrNull((CompoundTag) tag, diag)
+                        ? encodeCompoundCanonicalBudgetedOrNull((CompoundTag) tag, budget, diag)
                         : null;
             }
 
             // All other modern components: canonical named compound for TAG_COMPOUND, tagged NBT otherwise.
             if (tag.tagId() == JavaNbtMutf8.TAG_COMPOUND) {
-                return encodeCompoundCanonicalOrNull((CompoundTag) tag, diag);
+                return encodeCompoundCanonicalBudgetedOrNull((CompoundTag) tag, budget, diag);
+            }
+            if (budget.remainingBytes() < 1L) {
+                warn(diag, "comp.modern.encode_tag", "Tagged NBT for '" + keyId + "' exceeds max byte budget");
+                return null;
             }
             try {
                 return JavaNbtMutf8.writeTagged(tag, true);
@@ -2629,8 +2736,198 @@ public final class McComponentSerializers {
         return ComponentInternBridge.encodeEnchantmentsPayload(items);
     }
 
-    private static byte[] encodeCompoundCanonicalOrNull(CompoundTag compound, HostDiagRing diag) {
+    static final class NbtBudget {
+        final int maxNodes;
+        final long maxBytes;
+        final int maxDepth;
+        private int nodes;
+        private long bytes;
+
+        NbtBudget(int maxNodes, long maxBytes, int maxDepth) {
+            this.maxNodes = maxNodes;
+            this.maxBytes = Math.max(0L, maxBytes);
+            this.maxDepth = maxDepth;
+        }
+
+        static NbtBudget forMaxBytes(long maxBytes) {
+            return new NbtBudget(JavaNbtMutf8.DEFAULT_MAX_NODES, maxBytes, JavaNbtMutf8.DEFAULT_MAX_DEPTH);
+        }
+
+        long remainingBytes() {
+            return maxBytes - bytes;
+        }
+
+        void chargeNode() throws NbtFormatException {
+            if (nodes >= maxNodes) {
+                throw new NbtFormatException("Component value exceeds max node count " + maxNodes);
+            }
+            nodes++;
+        }
+
+        void chargeBytes(long count) throws NbtFormatException {
+            if (count < 0L || count > maxBytes - bytes) {
+                throw new NbtFormatException("Component value exceeds max byte budget " + maxBytes);
+            }
+            bytes += count;
+        }
+
+        void chargeStringBytes(String s, boolean includeLengthPrefix) throws NbtFormatException {
+            if (includeLengthPrefix) {
+                chargeBytes(2L);
+            }
+            long len = boundedMutf8Length(s, maxBytes - bytes);
+            if (len < 0L) {
+                throw new NbtFormatException("Component value exceeds max byte budget " + maxBytes);
+            }
+            bytes += len;
+        }
+
+        void checkContainerDepth(int depth) throws NbtFormatException {
+            if (depth >= maxDepth) {
+                throw new NbtFormatException("Component value nesting exceeds depth " + maxDepth);
+            }
+        }
+
+        void requireChildCapacity(int childCount) throws NbtFormatException {
+            if (childCount < 0 || childCount > maxNodes - nodes) {
+                throw new NbtFormatException("Component value exceeds max node count " + maxNodes);
+            }
+        }
+    }
+
+    static void chargeTagTree(Tag tag, int depth, NbtBudget budget) throws NbtFormatException {
+        if (tag == null) {
+            return;
+        }
+        budget.chargeNode();
+        switch (tag.tagId()) {
+            case JavaNbtMutf8.TAG_END:
+                return;
+            case JavaNbtMutf8.TAG_BYTE:
+                budget.chargeBytes(1L);
+                return;
+            case JavaNbtMutf8.TAG_SHORT:
+                budget.chargeBytes(2L);
+                return;
+            case JavaNbtMutf8.TAG_INT:
+            case JavaNbtMutf8.TAG_FLOAT:
+                budget.chargeBytes(4L);
+                return;
+            case JavaNbtMutf8.TAG_LONG:
+            case JavaNbtMutf8.TAG_DOUBLE:
+                budget.chargeBytes(8L);
+                return;
+            case JavaNbtMutf8.TAG_BYTE_ARRAY:
+                budget.chargeBytes(4L + ((ByteArrayTag) tag).length());
+                return;
+            case JavaNbtMutf8.TAG_INT_ARRAY:
+                budget.chargeBytes(4L + 4L * ((IntArrayTag) tag).length());
+                return;
+            case JavaNbtMutf8.TAG_LONG_ARRAY:
+                budget.chargeBytes(4L + 8L * ((LongArrayTag) tag).length());
+                return;
+            case JavaNbtMutf8.TAG_STRING:
+                budget.chargeStringBytes(((StringTag) tag).value(), true);
+                return;
+            case JavaNbtMutf8.TAG_LIST: {
+                budget.checkContainerDepth(depth);
+                budget.chargeBytes(5L);
+                ListTag lt = (ListTag) tag;
+                int sz = lt.size();
+                budget.requireChildCapacity(sz);
+                for (int i = 0; i < sz; i++) {
+                    chargeTagTree(lt.get(i), depth + 1, budget);
+                }
+                return;
+            }
+            case JavaNbtMutf8.TAG_COMPOUND: {
+                budget.checkContainerDepth(depth);
+                budget.chargeBytes(1L);
+                CompoundTag ct = (CompoundTag) tag;
+                budget.requireChildCapacity(ct.size());
+                for (Map.Entry<String, Tag> e : ct.entries().entrySet()) {
+                    String k = e.getKey();
+                    Tag v = e.getValue();
+                    if (k == null || v == null) {
+                        throw new NbtFormatException("Null key or value in CompoundTag");
+                    }
+                    budget.chargeBytes(1L);
+                    budget.chargeStringBytes(k, true);
+                    chargeTagTree(v, depth + 1, budget);
+                }
+                return;
+            }
+            default:
+                throw new NbtFormatException("Unknown NBT tag id: " + tag.tagId());
+        }
+    }
+
+    private static long boundedMutf8Length(String s, long limit) {
+        int n = s.length();
+        if (n > limit) {
+            return -1L;
+        }
+        long total = 0L;
+        for (int i = 0; i < n; i++) {
+            char c = s.charAt(i);
+            if (c >= 0x0001 && c <= 0x007F) {
+                total += 1L;
+            } else if (c == 0x0000 || c <= 0x07FF) {
+                total += 2L;
+            } else {
+                total += 3L;
+            }
+            if (total > limit) {
+                return -1L;
+            }
+        }
+        return total;
+    }
+
+    private static int boundedUtf8Length(String s, int limit) {
+        int n = s.length();
+        if (n > limit) {
+            return -1;
+        }
+        int total = 0;
+        for (int i = 0; i < n; i++) {
+            char c = s.charAt(i);
+            if (c <= 0x7F) {
+                total += 1;
+            } else if (c <= 0x7FF) {
+                total += 2;
+            } else if (Character.isHighSurrogate(c) && i + 1 < n && Character.isLowSurrogate(s.charAt(i + 1))) {
+                total += 4;
+                i++;
+            } else {
+                total += 3;
+            }
+            if (total > limit) {
+                return -1;
+            }
+        }
+        return total;
+    }
+
+    private static byte[] encodeCompoundCanonicalBudgetedOrNull(
+            CompoundTag compound, NbtBudget budget, HostDiagRing diag) {
+        if (budget.remainingBytes() < 3L) {
+            warn(diag, "comp.nbt.encode", "Canonical NBT compound exceeds max byte budget");
+            return null;
+        }
         try {
+            return JavaNbtMutf8.writeNamedCompoundCanonical(compound);
+        } catch (NbtFormatException e) {
+            warn(diag, "comp.nbt.encode", "Failed to encode canonical NBT compound: " + e.getMessage());
+            return null;
+        }
+    }
+
+    private static byte[] encodeCompoundCanonicalOrNull(CompoundTag compound, HostDiagRing diag) {
+        NbtBudget budget = NbtBudget.forMaxBytes(ComponentInternBridge.MAX_PAYLOAD_BYTES);
+        try {
+            budget.chargeBytes(3L);
+            chargeTagTree(compound, 0, budget);
             return JavaNbtMutf8.writeNamedCompoundCanonical(compound);
         } catch (NbtFormatException e) {
             warn(diag, "comp.nbt.encode", "Failed to encode canonical NBT compound: " + e.getMessage());

@@ -3,6 +3,9 @@ package com.marrow.hostcore;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
+import java.lang.ref.Reference;
+import java.lang.ref.ReferenceQueue;
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -14,11 +17,13 @@ import java.util.BitSet;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -71,6 +76,8 @@ public final class VanillaPortBusBridge {
     public static final String DIAG_BIND_MISSING = "VPBUS_BIND_MISSING";
     /** Diagnostic code emitted when a reflective container or stack invocation throws. */
     public static final String DIAG_INVOKE_ERROR = "VPBUS_INVOKE_ERROR";
+    /** Diagnostic code emitted when a failed slot write leaves indeterminate state requiring resync. */
+    public static final String DIAG_INDETERMINATE_STATE = "VPBUS_INDETERMINATE_STATE";
     /** Diagnostic code emitted when {@link ComponentInternBridge} fails to intern a stack's metadata. */
     public static final String DIAG_META_INTERN_FAIL = "VPBUS_META_INTERN_FAIL";
     /** Diagnostic code emitted when a stack cannot be constructed for insertion. */
@@ -158,6 +165,9 @@ public final class VanillaPortBusBridge {
     private final LinkedHashMap<EndpointKey, TrackedEndpoint> tracked =
         new LinkedHashMap<EndpointKey, TrackedEndpoint>();
     private final AtomicLong errorCount = new AtomicLong();
+    private final AtomicLong indeterminateCount = new AtomicLong();
+    private final ReferenceQueue<Object> indeterminateQueue = new ReferenceQueue<Object>();
+    private final Set<WeakIdentityKey> indeterminateContainers = new HashSet<WeakIdentityKey>();
     private volatile DeltaListener deltaListener;
 
     // -------------------------------------------------------------------------
@@ -255,26 +265,35 @@ public final class VanillaPortBusBridge {
             if (take <= 0) {
                 return 0;
             }
+            String origId = normalizeItemId(getStackItemId(currentStack));
             int left = have - take;
             if (left <= 0) {
-                setItem(container, slot, emptyStack());
+                try {
+                    setItem(container, slot, emptyStack());
+                } catch (Throwable setErr) {
+                    rethrowIfFatal(setErr);
+                    SlotWriteOutcome outcome = reconcileSlotWrite(
+                        this, null, container, slot, currentStack, have, false,
+                        origId, ComponentInternBridge.META_ID_EMPTY, 0, true, false, setErr);
+                    throw new SlotWriteException(outcome,
+                        "shrinkSlot(" + slot + ") clear failed (" + outcome + "): " + setErr, setErr);
+                }
                 return take;
             }
             Object updated = copyStackWithCount(currentStack, left);
             if (updated == null) {
                 return 0;
             }
+            boolean inPlace = (updated == currentStack);
             try {
                 setItem(container, slot, updated);
-            } catch (RuntimeException setErr) {
-                if (updated == currentStack) {
-                    try {
-                        copyStackWithCount(currentStack, have);
-                    } catch (RuntimeException restoreErr) {
-                        setErr.addSuppressed(restoreErr);
-                    }
-                }
-                throw setErr;
+            } catch (Throwable setErr) {
+                rethrowIfFatal(setErr);
+                SlotWriteOutcome outcome = reconcileSlotWrite(
+                    this, null, container, slot, currentStack, have, false,
+                    origId, ComponentInternBridge.META_ID_EMPTY, left, false, inPlace, setErr);
+                throw new SlotWriteException(outcome,
+                    "shrinkSlot(" + slot + ") failed (" + outcome + "): " + setErr, setErr);
             }
             return take;
         }
@@ -615,6 +634,7 @@ public final class VanillaPortBusBridge {
         public final int metaId;
         public final int slotsTouched;
         public final RejectReason rejectReason;
+        public final boolean indeterminate;
         private final List<StackEntry> extractedStacks;
 
         TransferResult(
@@ -628,6 +648,22 @@ public final class VanillaPortBusBridge {
             RejectReason rejectReason,
             List<StackEntry> extractedStacks
         ) {
+            this(requested, moved, simulate, itemId, itemHash, metaId, slotsTouched,
+                rejectReason, extractedStacks, false);
+        }
+
+        TransferResult(
+            long requested,
+            long moved,
+            boolean simulate,
+            String itemId,
+            long itemHash,
+            int metaId,
+            int slotsTouched,
+            RejectReason rejectReason,
+            List<StackEntry> extractedStacks,
+            boolean indeterminate
+        ) {
             this.requested = Math.max(0L, requested);
             this.moved = Math.max(0L, moved);
             this.remaining = Math.max(0L, this.requested - this.moved);
@@ -639,6 +675,7 @@ public final class VanillaPortBusBridge {
             this.metaId = metaId;
             this.slotsTouched = slotsTouched;
             this.rejectReason = this.moved > 0L ? RejectReason.NONE : rejectReason;
+            this.indeterminate = indeterminate;
             this.extractedStacks = (extractedStacks == null || extractedStacks.isEmpty())
                 ? EMPTY_ENTRIES
                 : Collections.unmodifiableList(extractedStacks);
@@ -646,7 +683,14 @@ public final class VanillaPortBusBridge {
 
         static TransferResult reject(long requested, boolean simulate, String itemId, long itemHash, int metaId,
                 RejectReason reason) {
-            return new TransferResult(requested, 0L, simulate, itemId, itemHash, metaId, 0, reason, EMPTY_ENTRIES);
+            return new TransferResult(requested, 0L, simulate, itemId, itemHash, metaId, 0,
+                reason, EMPTY_ENTRIES, false);
+        }
+
+        static TransferResult rejectIndeterminate(long requested, boolean simulate, String itemId,
+                long itemHash, int metaId) {
+            return new TransferResult(requested, 0L, simulate, itemId, itemHash, metaId, 0,
+                RejectReason.CONTAINER_ERROR, EMPTY_ENTRIES, true);
         }
 
         /** Returns the signed count moved ({@code +moved} for insert, {@code -moved} for extract). */
@@ -1037,6 +1081,21 @@ public final class VanillaPortBusBridge {
         return errorCount.get();
     }
 
+    /** Returns the total number of indeterminate slot-write events recorded for resync. */
+    public long indeterminateCount() {
+        return indeterminateCount.get();
+    }
+
+    /** Returns {@code true} when {@code container} is paused pending resync after an indeterminate write failure. */
+    public boolean needsResync(Object container) {
+        return isIndeterminate(container);
+    }
+
+    /** Clears the pending-resync flag for {@code container}. Returns {@code true} if it was flagged. */
+    public boolean clearResync(Object container) {
+        return clearIndeterminate(container);
+    }
+
     /**
      * Resolves a vanilla container at {@code (level, x, y, z)}, returning {@code null} when none
      * exists or when the target is a Marrow proxy block or tile.
@@ -1094,6 +1153,11 @@ public final class VanillaPortBusBridge {
         if (ops.isProxy(container) || isMarrowProxy(container)) {
             return TransferResult.reject(amount, simulate, normId, itemHash, metaId, RejectReason.PROXY_SKIPPED);
         }
+        if (isIndeterminate(container)) {
+            recordError(DIAG_INDETERMINATE_STATE,
+                "insertItem(" + normId + ", face=" + face + ") blocked: container requires resync");
+            return TransferResult.rejectIndeterminate(amount, simulate, normId, itemHash, metaId);
+        }
         if (normId.isEmpty() || AIR_ITEM_ID.equals(normId)) {
             return TransferResult.reject(amount, simulate, normId, itemHash, metaId, RejectReason.EMPTY_OR_AIR_ITEM);
         }
@@ -1120,6 +1184,8 @@ public final class VanillaPortBusBridge {
         long moved = 0L;
         int slotsTouched = 0;
         boolean errored = false;
+        boolean aborted = false;
+        boolean indeterminate = false;
         try {
             int size = ops.getContainerSize(container);
             if (size <= 0) {
@@ -1176,17 +1242,31 @@ public final class VanillaPortBusBridge {
                                 "Could not copy stack for merge into slot " + slot + " (" + normId + ")");
                             continue;
                         }
+                        boolean inPlace = (updated == cur);
                         try {
                             ops.setItem(container, slot, updated);
-                        } catch (RuntimeException setErr) {
-                            if (updated == cur) {
-                                try {
-                                    ops.copyStackWithCount(cur, have);
-                                } catch (RuntimeException restoreErr) {
-                                    setErr.addSuppressed(restoreErr);
-                                }
+                        } catch (Throwable setErr) {
+                            rethrowIfFatal(setErr);
+                            SlotWriteOutcome outcome = reconcileSlotWrite(
+                                ops, this, container, slot, cur, have, false,
+                                normId, effectiveMeta, have + add, false, inPlace, setErr);
+                            if (outcome == SlotWriteOutcome.COMMITTED) {
+                                moved = satAdd(moved, add);
+                                rem -= add;
+                                slotsTouched++;
+                            } else if (outcome == SlotWriteOutcome.INDETERMINATE) {
+                                indeterminate = true;
+                                markIndeterminate(container);
                             }
-                            throw setErr;
+                            errored = true;
+                            aborted = true;
+                            recordError(
+                                outcome == SlotWriteOutcome.INDETERMINATE
+                                    ? DIAG_INDETERMINATE_STATE
+                                    : DIAG_INVOKE_ERROR,
+                                "insertItem(" + normId + ", slot=" + slot + ", face=" + face
+                                    + ") failed (" + outcome + "): " + setErr);
+                            break;
                         }
                     }
                     moved = satAdd(moved, add);
@@ -1195,7 +1275,7 @@ public final class VanillaPortBusBridge {
                 }
 
                 // Pass 1: fill empty allowed slots.
-                for (int i = 0; i < slots.length && rem > 0L; i++) {
+                for (int i = 0; i < slots.length && rem > 0L && !aborted; i++) {
                     int slot = slots[i];
                     Object cur = skipLootReads ? ops.emptyStack() : ops.getItem(container, slot);
                     if (!ops.isStackEmpty(cur)) {
@@ -1215,7 +1295,31 @@ public final class VanillaPortBusBridge {
                                 "Could not construct stack of count " + add + " for " + normId + " metaId=" + effectiveMeta);
                             break;
                         }
-                        ops.setItem(container, slot, created);
+                        try {
+                            ops.setItem(container, slot, created);
+                        } catch (Throwable setErr) {
+                            rethrowIfFatal(setErr);
+                            SlotWriteOutcome outcome = reconcileSlotWrite(
+                                ops, this, container, slot, cur, 0, true,
+                                normId, effectiveMeta, add, false, false, setErr);
+                            if (outcome == SlotWriteOutcome.COMMITTED) {
+                                moved = satAdd(moved, add);
+                                rem -= add;
+                                slotsTouched++;
+                            } else if (outcome == SlotWriteOutcome.INDETERMINATE) {
+                                indeterminate = true;
+                                markIndeterminate(container);
+                            }
+                            errored = true;
+                            aborted = true;
+                            recordError(
+                                outcome == SlotWriteOutcome.INDETERMINATE
+                                    ? DIAG_INDETERMINATE_STATE
+                                    : DIAG_INVOKE_ERROR,
+                                "insertItem(" + normId + ", slot=" + slot + ", face=" + face
+                                    + ") failed (" + outcome + "): " + setErr);
+                            break;
+                        }
                     }
                     moved = satAdd(moved, add);
                     rem -= add;
@@ -1223,7 +1327,7 @@ public final class VanillaPortBusBridge {
                 }
             }
 
-            if (moved == 0L) {
+            if (!aborted && moved == 0L) {
                 RejectReason reason = anySlotAllowsInsert(container, slots, probe, face, sidedFace)
                     ? RejectReason.FULL
                     : RejectReason.ITEM_NOT_ALLOWED;
@@ -1235,12 +1339,12 @@ public final class VanillaPortBusBridge {
             recordError(DIAG_INVOKE_ERROR, "insertItem(" + normId + ", face=" + face + ") failed: " + t);
         }
 
-        if (!simulate && moved > 0L) {
+        if (!simulate && (moved > 0L || indeterminate)) {
             markContainerChanged(container);
         }
         return new TransferResult(
             amount, moved, simulate, normId, itemHash, effectiveMeta, slotsTouched,
-            errored ? RejectReason.CONTAINER_ERROR : RejectReason.NONE, null);
+            errored ? RejectReason.CONTAINER_ERROR : RejectReason.NONE, null, indeterminate);
     }
 
     /**
@@ -1259,7 +1363,7 @@ public final class VanillaPortBusBridge {
     ) {
         Objects.requireNonNull(key, "key");
         TransferResult res = insertItem(container, key.face, itemId, metaId, amount, simulate, exactMeta);
-        if (res.mutated) {
+        if (res.mutated && !res.indeterminate) {
             refreshTrackedBaseline(key, container);
         }
         return res;
@@ -1300,6 +1404,11 @@ public final class VanillaPortBusBridge {
         if (ops.isProxy(container) || isMarrowProxy(container)) {
             return TransferResult.reject(amount, simulate, normId, itemHash, metaId, RejectReason.PROXY_SKIPPED);
         }
+        if (isIndeterminate(container)) {
+            recordError(DIAG_INDETERMINATE_STATE,
+                "extractItem(" + normId + ", face=" + face + ") blocked: container requires resync");
+            return TransferResult.rejectIndeterminate(amount, simulate, normId, itemHash, metaId);
+        }
         if (AIR_ITEM_ID.equals(normId)) {
             return TransferResult.reject(amount, simulate, normId, itemHash, metaId, RejectReason.EMPTY_OR_AIR_ITEM);
         }
@@ -1314,6 +1423,8 @@ public final class VanillaPortBusBridge {
         long moved = 0L;
         int slotsTouched = 0;
         boolean errored = false;
+        boolean aborted = false;
+        boolean indeterminate = false;
         boolean sawBlockedMatch = false;
         List<StackEntry> extracted = new ArrayList<StackEntry>(2);
 
@@ -1361,7 +1472,62 @@ public final class VanillaPortBusBridge {
                 if (want <= 0) {
                     continue;
                 }
-                int taken = simulate ? want : ops.shrinkSlot(container, slot, cur, want);
+                int taken;
+                if (simulate) {
+                    taken = want;
+                } else {
+                    try {
+                        taken = ops.shrinkSlot(container, slot, cur, want);
+                    } catch (Throwable shrinkErr) {
+                        rethrowIfFatal(shrinkErr);
+                        int targetCount = have - want;
+                        boolean targetEmpty = targetCount <= 0;
+                        SlotWriteOutcome outcome;
+                        if (shrinkErr instanceof SlotWriteException) {
+                            SlotWriteException swe = (SlotWriteException) shrinkErr;
+                            outcome = swe.outcome;
+                            if (stackSerializer != null && outcome != SlotWriteOutcome.INDETERMINATE) {
+                                int expectedCount = (outcome == SlotWriteOutcome.COMMITTED) ? targetCount : have;
+                                boolean expectedEmpty = (outcome == SlotWriteOutcome.COMMITTED) && targetEmpty;
+                                if (!verifySlotMatches(
+                                        container, slot, curId, curMeta, expectedCount, expectedEmpty, swe)) {
+                                    outcome = SlotWriteOutcome.INDETERMINATE;
+                                }
+                            }
+                        } else {
+                            outcome = reconcileSlotWrite(
+                                ops, this, container, slot, cur, have, false,
+                                curId, curMeta, targetCount, targetEmpty, false, shrinkErr);
+                        }
+                        if (outcome == SlotWriteOutcome.COMMITTED) {
+                            if (lockedId.isEmpty()) {
+                                lockedId = curId;
+                                lockedHash = Xxh64.hash(curId);
+                            }
+                            if (!hasFirstMeta) {
+                                firstMeta = curMeta;
+                                hasFirstMeta = true;
+                            }
+                            accumulateExtracted(extracted, lockedId, lockedHash, curMeta, want);
+                            moved = satAdd(moved, want);
+                            rem = want >= rem ? 0L : (rem - want);
+                            slotsTouched++;
+                        } else if (outcome == SlotWriteOutcome.INDETERMINATE) {
+                            indeterminate = true;
+                            markIndeterminate(container);
+                        }
+                        errored = true;
+                        aborted = true;
+                        recordError(
+                            outcome == SlotWriteOutcome.INDETERMINATE
+                                ? DIAG_INDETERMINATE_STATE
+                                : DIAG_INVOKE_ERROR,
+                            "extractItem(" + (lockedId.isEmpty() ? curId : lockedId)
+                                + ", slot=" + slot + ", face=" + face
+                                + ") failed (" + outcome + "): " + shrinkErr);
+                        break;
+                    }
+                }
                 if (taken <= 0) {
                     continue;
                 }
@@ -1379,7 +1545,7 @@ public final class VanillaPortBusBridge {
                 slotsTouched++;
             }
 
-            if (moved == 0L) {
+            if (!aborted && moved == 0L) {
                 RejectReason reason = sawBlockedMatch ? RejectReason.ITEM_NOT_ALLOWED : RejectReason.NOT_FOUND;
                 return TransferResult.reject(amount, simulate, lockedId, lockedHash, firstMeta, reason);
             }
@@ -1389,12 +1555,12 @@ public final class VanillaPortBusBridge {
             recordError(DIAG_INVOKE_ERROR, "extractItem(" + lockedId + ", face=" + face + ") failed: " + t);
         }
 
-        if (!simulate && moved > 0L) {
+        if (!simulate && (moved > 0L || indeterminate)) {
             markContainerChanged(container);
         }
         return new TransferResult(
             amount, moved, simulate, lockedId, lockedHash, firstMeta, slotsTouched,
-            errored ? RejectReason.CONTAINER_ERROR : RejectReason.NONE, extracted);
+            errored ? RejectReason.CONTAINER_ERROR : RejectReason.NONE, extracted, indeterminate);
     }
 
     /**
@@ -1413,7 +1579,7 @@ public final class VanillaPortBusBridge {
     ) {
         Objects.requireNonNull(key, "key");
         TransferResult res = extractItem(container, key.face, itemId, metaId, amount, simulate, exactMeta);
-        if (res.mutated) {
+        if (res.mutated && !res.indeterminate) {
             refreshTrackedBaseline(key, container);
         }
         return res;
@@ -1567,6 +1733,9 @@ public final class VanillaPortBusBridge {
         if (summary != null && !summary.present) {
             summary = null;
         }
+        if (summary != null) {
+            clearIndeterminate(container);
+        }
 
         InventoryDelta delta = null;
         boolean overflow = false;
@@ -1691,6 +1860,9 @@ public final class VanillaPortBusBridge {
         ContainerSummary summary = absent ? null : querySummary(container, key.face);
         if (summary != null && !summary.present) {
             summary = null;
+        }
+        if (summary != null) {
+            clearIndeterminate(container);
         }
         synchronized (trackerLock) {
             TrackedEndpoint prev = tracked.get(key);
@@ -1867,6 +2039,197 @@ public final class VanillaPortBusBridge {
             }
         }
         return ops.createStack(normItemId, count, metaId, canonicalMcp1);
+    }
+
+    private enum SlotWriteOutcome {
+        COMMITTED,
+        ROLLED_BACK,
+        INDETERMINATE
+    }
+
+    private static final class SlotWriteException extends IllegalStateException {
+        private static final long serialVersionUID = 1L;
+        final SlotWriteOutcome outcome;
+
+        SlotWriteException(SlotWriteOutcome outcome, String message, Throwable cause) {
+            super(message, cause);
+            this.outcome = outcome;
+        }
+    }
+
+    private static final class WeakIdentityKey extends WeakReference<Object> {
+        private final int hash;
+
+        WeakIdentityKey(Object referent, ReferenceQueue<Object> queue) {
+            super(referent, queue);
+            this.hash = System.identityHashCode(referent);
+        }
+
+        @Override
+        public int hashCode() {
+            return hash;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) {
+                return true;
+            }
+            if (!(o instanceof WeakIdentityKey)) {
+                return false;
+            }
+            Object a = get();
+            Object b = ((WeakIdentityKey) o).get();
+            return a != null && a == b;
+        }
+    }
+
+    private void expungeStaleIndeterminateLocked() {
+        Reference<?> ref;
+        while ((ref = indeterminateQueue.poll()) != null) {
+            indeterminateContainers.remove(ref);
+        }
+    }
+
+    private void markIndeterminate(Object container) {
+        indeterminateCount.incrementAndGet();
+        if (container == null) {
+            return;
+        }
+        synchronized (trackerLock) {
+            expungeStaleIndeterminateLocked();
+            indeterminateContainers.add(new WeakIdentityKey(container, indeterminateQueue));
+        }
+    }
+
+    private boolean isIndeterminate(Object container) {
+        if (container == null) {
+            return false;
+        }
+        synchronized (trackerLock) {
+            expungeStaleIndeterminateLocked();
+            if (indeterminateContainers.isEmpty()) {
+                return false;
+            }
+            return indeterminateContainers.contains(new WeakIdentityKey(container, null));
+        }
+    }
+
+    private boolean clearIndeterminate(Object container) {
+        if (container == null) {
+            return false;
+        }
+        synchronized (trackerLock) {
+            expungeStaleIndeterminateLocked();
+            if (indeterminateContainers.isEmpty()) {
+                return false;
+            }
+            return indeterminateContainers.remove(new WeakIdentityKey(container, null));
+        }
+    }
+
+    private boolean verifySlotMatches(
+        Object container,
+        int slot,
+        String expectedId,
+        int expectedMeta,
+        int expectedCount,
+        boolean expectedEmpty,
+        Throwable setErr
+    ) {
+        try {
+            Object after = ops.getItem(container, slot);
+            return matchesSlot(ops, this, after, expectedId, expectedMeta, expectedCount, expectedEmpty);
+        } catch (Throwable probeErr) {
+            rethrowIfFatal(probeErr);
+            if (setErr != null && probeErr != setErr) {
+                setErr.addSuppressed(probeErr);
+            }
+            return false;
+        }
+    }
+
+    private static boolean matchesSlot(
+        ContainerOps ops,
+        VanillaPortBusBridge metaOwner,
+        Object stack,
+        String expectedId,
+        int expectedMeta,
+        int expectedCount,
+        boolean expectedEmpty
+    ) {
+        if (expectedEmpty) {
+            return ops.isStackEmpty(stack);
+        }
+        if (ops.isStackEmpty(stack)) {
+            return false;
+        }
+        if (ops.getStackCount(stack) != expectedCount) {
+            return false;
+        }
+        String id = normalizeItemId(ops.getStackItemId(stack));
+        if (!expectedId.equals(id)) {
+            return false;
+        }
+        if (metaOwner != null && metaOwner.stackSerializer != null) {
+            return metaOwner.resolveStackMeta(stack, true) == expectedMeta;
+        }
+        return true;
+    }
+
+    private static SlotWriteOutcome reconcileSlotWrite(
+        ContainerOps ops,
+        VanillaPortBusBridge metaOwner,
+        Object container,
+        int slot,
+        Object origStack,
+        int origCount,
+        boolean origEmpty,
+        String itemId,
+        int itemMeta,
+        int targetCount,
+        boolean targetEmpty,
+        boolean inPlace,
+        Throwable setErr
+    ) {
+        try {
+            Object after = ops.getItem(container, slot);
+            if (inPlace && after == origStack) {
+                if (matchesSlot(ops, metaOwner, after, itemId, itemMeta, origCount, false)) {
+                    return SlotWriteOutcome.ROLLED_BACK;
+                }
+                Object restored = ops.copyStackWithCount(origStack, origCount);
+                Object verify = ops.getItem(container, slot);
+                if (restored == origStack
+                        && verify == origStack
+                        && matchesSlot(ops, metaOwner, verify, itemId, itemMeta, origCount, false)) {
+                    return SlotWriteOutcome.ROLLED_BACK;
+                }
+                if (restored != null
+                        && restored != origStack
+                        && matchesSlot(ops, metaOwner, restored, itemId, itemMeta, origCount, false)) {
+                    ops.setItem(container, slot, restored);
+                    verify = ops.getItem(container, slot);
+                    if (matchesSlot(ops, metaOwner, verify, itemId, itemMeta, origCount, false)) {
+                        return SlotWriteOutcome.ROLLED_BACK;
+                    }
+                }
+                return SlotWriteOutcome.INDETERMINATE;
+            }
+            if (matchesSlot(ops, metaOwner, after, itemId, itemMeta, targetCount, targetEmpty)) {
+                return SlotWriteOutcome.COMMITTED;
+            }
+            if (matchesSlot(ops, metaOwner, after, itemId, itemMeta, origCount, origEmpty)) {
+                return SlotWriteOutcome.ROLLED_BACK;
+            }
+            return SlotWriteOutcome.INDETERMINATE;
+        } catch (Throwable probeErr) {
+            rethrowIfFatal(probeErr);
+            if (setErr != null && probeErr != setErr) {
+                setErr.addSuppressed(probeErr);
+            }
+            return SlotWriteOutcome.INDETERMINATE;
+        }
     }
 
     private void markContainerChanged(Object container) {
@@ -2874,14 +3237,17 @@ public final class VanillaPortBusBridge {
         public Object getItem(Object container, int slot) {
             MethodHandle mh = legacy17 ? mInvGetSlot17 : mContGetItem;
             if (container == null || mh == null) {
-                return null;
+                String msg = "getItem(" + slot + ") failed: container or getItem handle is unavailable";
+                warn(DIAG_INVOKE_ERROR, msg);
+                throw new IllegalStateException(msg);
             }
             try {
                 return mh.invoke(container, slot);
             } catch (Throwable t) {
                 rethrowIfFatal(t);
-                warn(DIAG_INVOKE_ERROR, "getItem(" + slot + ") failed: " + t);
-                return null;
+                String msg = "getItem(" + slot + ") failed: " + t;
+                warn(DIAG_INVOKE_ERROR, msg);
+                throw new IllegalStateException(msg, t);
             }
         }
 
@@ -3032,8 +3398,9 @@ public final class VanillaPortBusBridge {
                     }
                 } catch (Throwable t) {
                     rethrowIfFatal(t);
-                    warn(DIAG_INVOKE_ERROR, "ItemStack.isEmpty failed: " + t);
-                    return true;
+                    String msg = "ItemStack.isEmpty failed: " + t;
+                    warn(DIAG_INVOKE_ERROR, msg);
+                    throw new IllegalStateException(msg, t);
                 }
             }
             return getStackCount(stack) <= 0;
@@ -3046,14 +3413,17 @@ public final class VanillaPortBusBridge {
             }
             MethodHandle mh = legacy17 ? fStackSizeGet17 : mStackGetCount;
             if (mh == null) {
-                return 0;
+                String msg = "getStackCount failed: stack count handle is unavailable";
+                warn(DIAG_INVOKE_ERROR, msg);
+                throw new IllegalStateException(msg);
             }
             try {
                 return (int) mh.invoke(stack);
             } catch (Throwable t) {
                 rethrowIfFatal(t);
-                warn(DIAG_INVOKE_ERROR, "getStackCount failed: " + t);
-                return 0;
+                String msg = "getStackCount failed: " + t;
+                warn(DIAG_INVOKE_ERROR, msg);
+                throw new IllegalStateException(msg, t);
             }
         }
 
@@ -3133,8 +3503,9 @@ public final class VanillaPortBusBridge {
                     return isStackEmpty(removed) ? 0 : getStackCount(removed);
                 } catch (Throwable t) {
                     rethrowIfFatal(t);
-                    warn(DIAG_INVOKE_ERROR, "removeItem/decrStackSize failed: " + t);
-                    return 0;
+                    String msg = "removeItem/decrStackSize(" + slot + ") failed: " + t;
+                    warn(DIAG_INVOKE_ERROR, msg);
+                    throw new IllegalStateException(msg, t);
                 }
             }
             return ContainerOps.super.shrinkSlot(container, slot, currentStack, amount);
