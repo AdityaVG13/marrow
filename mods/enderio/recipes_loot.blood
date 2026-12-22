@@ -35,6 +35,10 @@ pub const EIO_WEATHER_THUNDER: u8 = 2u8
 pub const EIO_SOUL_KIND_SPAWNER: u8 = 0u8
 /// `eio_soul` registry kind: Soul Engine / generator mob entry (`data/enderio/eio_soul/engine/*.json`).
 pub const EIO_SOUL_KIND_ENGINE: u8 = 1u8
+/// `eio_soul` registry kind: Farming Station mob entry (`data/enderio/eio_soul/farm/*.json`).
+pub const EIO_SOUL_KIND_FARM: u8 = 2u8
+/// `eio_soul` registry kind: Photovoltaic / solar mob entry (`data/enderio/eio_soul/solar/*.json`).
+pub const EIO_SOUL_KIND_SOLAR: u8 = 3u8
 
 /// Target upstream Ender IO recipe count compiled into `MRCP` v2 (`1,238` core + `11` modded conduits).
 pub const EIO_UPSTREAM_RECIPE_COUNT_TARGET: u32 = 1249u32
@@ -1978,9 +1982,9 @@ pub struct EioWeatherRecipe {
 pub struct EioSoulDef {
     /// Canonical `xxh64("ns:entity", 0)` entity type hash.
     pub entity_hash: u64
-    /// Power cost or generation value in Forge Energy (`power`).
+    /// Power cost or generation value (`power` for spawner, `power/mb` for engine, or milli-scaled float for farm).
     pub power: i64
-    /// Registry kind (`EIO_SOUL_KIND_SPAWNER` or `EIO_SOUL_KIND_ENGINE`).
+    /// Registry kind (`EIO_SOUL_KIND_*`).
     pub kind: u8
 }
 
@@ -2151,6 +2155,7 @@ pub fn eio_recipe_machine_type_for_serializer(type_hash: u64) -> Option<u32> {
     else if type_hash == content.id_hash_full("enderio:shaped_entity_storage") { .Some(RECIPE_SHAPED_ENTITY) }
     else if type_hash == content.id_hash_full("minecraft:crafting_shaped")
         || type_hash == content.id_hash_full("minecraft:crafting_shapeless")
+        || type_hash == content.id_hash_full("enderio:dark_steel_upgrade")
     {
         .Some(craft.MRCP_MACHINE_CRAFTING)
     } else if type_hash == content.id_hash_full("minecraft:smelting") { .Some(RECIPE_FURNACE) }
@@ -2178,15 +2183,9 @@ pub fn build_enderio_core_mrcp() -> Vec<u8> {
 /// Validates whether `raw` is a well-formed `MRCP` v2 (`MRC2`) binary recipe graph
 /// in either `craft.MrcpBuilder` (128-byte BLAKE3-signed) or `datapack.RecipeCompiler`
 /// (64-byte payload-arena) format with zero heap allocations.
-///
-/// Delegates the 64-byte compact format directly to `datapack.verify_mrcp2` (switch to
-/// `craft.MrcpView.open_any` once `W4-DATAPACK-AUDIT` lands in `packages/game/craft`).
 @budget(max_heap_allocs: 0)
 pub fn eio_mrcp_is_valid(raw: [u8]) -> bool {
-    if craft.MrcpView.open(raw).is_ok() {
-        return true
-    }
-    datapack.verify_mrcp2(raw)
+    craft.MrcpView.open_any(raw).is_ok()
 }
 
 priv fn erl_hash_to_item_bits(h: u64) -> u64 {
@@ -2205,13 +2204,29 @@ priv fn erl_hash_to_fluid_bits(h: u64) -> u64 {
     }
 }
 
-priv fn erl_atom_key(id_hash: u64, kind: u8) -> (u64, bool) {
-    match datapack.atom_kind_from_code(kind) {
-        .Some(.Tag) => (id_hash, true),
-        .Some(.Fluid) => (erl_hash_to_fluid_bits(id_hash), false),
-        .Some(.Item) => (erl_hash_to_item_bits(id_hash), false),
-        _ => (id_hash, false),
+priv fn erl_resolve_tag_first_key(tags: craft.TagStore, tag_h: u64, is_fluid: bool) -> u64 {
+    if tag_h == 0u64 {
+        return 0u64
     }
+    let (lo, hi): (u32, u32) = craft.TagStore.members_range(tags, tag_h)
+    if lo >= hi {
+        return 0u64
+    }
+    let mem_h: u64 = craft.TagStore.member_at(tags, lo)
+    if is_fluid { erl_hash_to_fluid_bits(mem_h) } else { erl_hash_to_item_bits(mem_h) }
+}
+
+priv fn erl_strip_tag_hash(s: str) -> u64 {
+    let b: [u8] = s
+    if b.len() > 1u64 && b[0u64] == '#' {
+        let tail: str = try {
+            std.bytes.to_str(b[1u64..b.len()])?
+        } catch {
+            std.Malformed { .. } => return 0u64,
+        }
+        return content.canonical_parse_hash(tail)
+    }
+    content.canonical_parse_hash(s)
 }
 
 priv fn erl_json_opt_str(c: std.json.Cursor, key: str) -> Option<str> {
@@ -2247,18 +2262,18 @@ priv fn erl_json_opt_f64(c: std.json.Cursor, key: str, fallback: f64) -> f64 {
     if std.f64.is_finite(v) { v } else { fallback }
 }
 
+priv fn erl_parse_chance_bps(c: std.json.Cursor) -> u16 {
+    let ch_f: f64 = std.num.clamp<f64>(erl_json_opt_f64(c, "chance", 1.0f64), 0.0f64, 1.0f64)
+    (ch_f * 10000.0f64 + 0.5f64).to_u16()
+}
+
 priv fn erl_json_parse_item_or_tag(c: std.json.Cursor, is_fluid: bool) -> (u64, bool, i64) {
     let k: std.json.Kind = try { c.kind()? } catch { std.json.Bad { .. } => return (0u64, false, 1i64) }
     if k is .Str {
         let s: str = try { c.as_str()? } catch { std.json.Bad { .. } => return (0u64, false, 1i64) }
         let b: [u8] = s
         if b.len() > 1u64 && b[0u64] == '#' {
-            let tail: str = try {
-                std.bytes.to_str(b[1u64..b.len()])?
-            } catch {
-                std.Malformed { .. } => return (0u64, false, 1i64),
-            }
-            return (content.canonical_parse_hash(tail), true, 1i64)
+            return (erl_strip_tag_hash(s), true, 1i64)
         }
         let h: u64 = content.canonical_parse_hash(s)
         return (if is_fluid { erl_hash_to_fluid_bits(h) } else { erl_hash_to_item_bits(h) }, false, 1i64)
@@ -2274,7 +2289,7 @@ priv fn erl_json_parse_item_or_tag(c: std.json.Cursor, is_fluid: bool) -> (u64, 
         cnt = 1i64
     }
     if erl_json_opt_str(c, "tag") is .Some(ts) {
-        return (content.canonical_parse_hash(ts), true, cnt)
+        return (erl_strip_tag_hash(ts), true, cnt)
     }
     if erl_json_opt_str(c, "fluid") is .Some(fs) {
         return (erl_hash_to_fluid_bits(content.canonical_parse_hash(fs)), false, cnt)
@@ -2291,7 +2306,209 @@ priv fn erl_json_parse_item_or_tag(c: std.json.Cursor, is_fluid: bool) -> (u64, 
         let res: (u64, bool, i64) = erl_json_parse_item_or_tag(ic, is_fluid)
         return (res.0, res.1, cnt)
     }
+    // Support `neoforge:compound` (`{"type":"neoforge:compound","children":[...]}`).
+    let ch_opt: Option<std.json.Cursor> = try { c.opt_field("children")? } catch { std.json.Bad { .. } => .None }
+    if ch_opt is .Some(cc) {
+        let ck: std.json.Kind = try { cc.kind()? } catch { std.json.Bad { .. } => return (0u64, false, cnt) }
+        if ck is .Array {
+            let it: std.json.Cursor = cc
+            loop {
+                let el_opt: Option<std.json.Cursor> = try { it.next_elem()? } catch { std.json.Bad { .. } => break }
+                match el_opt {
+                    .None => break,
+                    .Some(el) => {
+                        let res: (u64, bool, i64) = erl_json_parse_item_or_tag(el, is_fluid)
+                        if res.0 != 0u64 {
+                            return (res.0, res.1, cnt)
+                        }
+                    },
+                }
+            }
+        }
+    }
     (0u64, false, cnt)
+}
+
+priv fn erl_make_ingredient(pair: (u64, bool, i64)) -> craft.Ingredient {
+    craft.Ingredient {
+        key_or_tag: pair.0,
+        is_tag: pair.1,
+        match_meta: false,
+        reusable: false,
+        count: if pair.2 <= 0i64 { 1i64 } else { pair.2 },
+    }
+}
+
+priv fn erl_json_parse_ingredient_array(
+    root: std.json.Cursor,
+    key: str,
+    is_fluid: bool,
+    mut dst: Vec<craft.Ingredient>,
+) -> bool {
+    let f_opt: Option<std.json.Cursor> = try { root.opt_field(key)? } catch { std.json.Bad { .. } => return false }
+    let .Some(fc) = f_opt else { return false }
+    let fk: std.json.Kind = try { fc.kind()? } catch { std.json.Bad { .. } => return false }
+    if !(fk is .Array) {
+        return false
+    }
+    let before: u64 = dst.len()
+    let it: std.json.Cursor = fc
+    loop {
+        let el_opt: Option<std.json.Cursor> = try { it.next_elem()? } catch { std.json.Bad { .. } => break }
+        match el_opt {
+            .None => break,
+            .Some(el) => {
+                let p: (u64, bool, i64) = erl_json_parse_item_or_tag(el, is_fluid)
+                if p.0 != 0u64 {
+                    dst.push(erl_make_ingredient(p))
+                }
+            },
+        }
+    }
+    dst.len() > before
+}
+
+priv fn erl_json_parse_sag_outputs(
+    root: std.json.Cursor,
+    tags: craft.TagStore,
+    mut dst: Vec<craft.Output>,
+) -> bool {
+    let f_opt: Option<std.json.Cursor> = try { root.opt_field("outputs")? } catch { std.json.Bad { .. } => return false }
+    let .Some(fc) = f_opt else { return false }
+    let fk: std.json.Kind = try { fc.kind()? } catch { std.json.Bad { .. } => return false }
+    if !(fk is .Array) {
+        return false
+    }
+    let before: u64 = dst.len()
+    let it: std.json.Cursor = fc
+    loop {
+        let el_opt: Option<std.json.Cursor> = try { it.next_elem()? } catch { std.json.Bad { .. } => break }
+        match el_opt {
+            .None => break,
+            .Some(el) => {
+                let bps: u16 = erl_parse_chance_bps(el)
+                let target: std.json.Cursor = match (try { el.opt_field("item")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) {
+                    .Some(ic) => ic,
+                    .None => match (try { el.opt_field("result")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) {
+                        .Some(rc) => rc,
+                        .None => el,
+                    },
+                }
+                let p: (u64, bool, i64) = erl_json_parse_item_or_tag(target, false)
+                if p.0 != 0u64 {
+                    let okey: u64 = if p.1 {
+                        erl_resolve_tag_first_key(tags, p.0, false)
+                    } else {
+                        p.0
+                    }
+                    if okey != 0u64 {
+                        dst.push(craft.Output.chance(okey, p.2, bps))
+                    }
+                }
+            },
+        }
+    }
+    dst.len() > before
+}
+
+priv fn erl_json_parse_fire_outputs(root: std.json.Cursor, mut dst: Vec<craft.Output>) -> bool {
+    let f_opt: Option<std.json.Cursor> = try { root.opt_field("results")? } catch { std.json.Bad { .. } => return false }
+    let .Some(fc) = f_opt else { return false }
+    let fk: std.json.Kind = try { fc.kind()? } catch { std.json.Bad { .. } => return false }
+    if !(fk is .Array) {
+        return false
+    }
+    let before: u64 = dst.len()
+    let it: std.json.Cursor = fc
+    loop {
+        let el_opt: Option<std.json.Cursor> = try { it.next_elem()? } catch { std.json.Bad { .. } => break }
+        match el_opt {
+            .None => break,
+            .Some(el) => {
+                let bps: u16 = erl_parse_chance_bps(el)
+                let mn: i64 = erl_json_opt_i64(el, "min_count", 1i64)
+                let ro_opt: Option<std.json.Cursor> = try { el.opt_field("result")? } catch { std.json.Bad { .. } => .None }
+                let target: std.json.Cursor = match ro_opt {
+                    .Some(rc) => rc,
+                    .None => el,
+                }
+                let p: (u64, bool, i64) = erl_json_parse_item_or_tag(target, false)
+                if p.0 != 0u64 && !p.1 {
+                    let cnt: i64 = if mn > 0i64 { mn } else { p.2 }
+                    dst.push(craft.Output.chance(p.0, cnt, bps))
+                }
+            },
+        }
+    }
+    dst.len() > before
+}
+
+priv fn erl_json_parse_shaped_inputs(root: std.json.Cursor, mut dst: Vec<craft.Ingredient>) -> bool {
+    let pat_opt: Option<std.json.Cursor> = try { root.opt_field("pattern")? } catch { std.json.Bad { .. } => return false }
+    let key_opt: Option<std.json.Cursor> = try { root.opt_field("key")? } catch { std.json.Bad { .. } => return false }
+    let .Some(pat_c) = pat_opt else { return false }
+    let .Some(key_c) = key_opt else { return false }
+    let pk: std.json.Kind = try { pat_c.kind()? } catch { std.json.Bad { .. } => return false }
+    let kk: std.json.Kind = try { key_c.kind()? } catch { std.json.Bad { .. } => return false }
+    if !(pk is .Array) || !(kk is .Object) {
+        return false
+    }
+    let counts: [u32; 128] = [0u32; 128]
+    let order: [u8; 16] = [0u8; 16]
+    let order_n: u64 = 0u64
+    let pit: std.json.Cursor = pat_c
+    loop {
+        let el_opt: Option<std.json.Cursor> = try { pit.next_elem()? } catch { std.json.Bad { .. } => break }
+        match el_opt {
+            .None => break,
+            .Some(el) => {
+                let row_s: str = try { el.as_str()? } catch { std.json.Bad { .. } => continue }
+                let rb: [u8] = row_s
+                let ci: u64 = 0u64
+                while ci < rb.len() {
+                    let ch: u8 = rb[ci]
+                    if ch != ' ' && ch < 128u8 {
+                        let cu: u64 = ch.to_u64()
+                        if counts[cu] == 0u32 && order_n < 16u64 {
+                            order[order_n] = ch
+                            order_n += 1u64
+                        }
+                        counts[cu] += 1u32
+                    }
+                    ci += 1u64
+                }
+            },
+        }
+    }
+    if order_n == 0u64 {
+        return false
+    }
+    let before: u64 = dst.len()
+    let oi: u64 = 0u64
+    while oi < order_n {
+        let want: u8 = order[oi]
+        let kit: std.json.Cursor = key_c
+        loop {
+            let f_opt: Option<std.json.Field> = try { kit.next_field()? } catch { std.json.Bad { .. } => break }
+            match f_opt {
+                .None => break,
+                .Some(f) => {
+                    let ks: str = try { f.key_str()? } catch { std.json.Bad { .. } => continue }
+                    let kb: [u8] = ks
+                    if kb.len() == 1u64 && kb[0u64] == want {
+                        let p: (u64, bool, i64) = erl_json_parse_item_or_tag(f.value, false)
+                        if p.0 != 0u64 {
+                            let mult: i64 = counts[want.to_u64()].to_i64()
+                            dst.push(erl_make_ingredient((p.0, p.1, p.2 * mult)))
+                        }
+                        break
+                    }
+                },
+            }
+        }
+        oi += 1u64
+    }
+    dst.len() > before
 }
 
 priv fn erl_json_first_str_in_array(c: std.json.Cursor, key: str) -> u64 {
@@ -2326,14 +2543,6 @@ priv fn erl_parse_weather_mode(s: str) -> u8 {
     } else {
         EIO_WEATHER_CLEAR
     }
-}
-
-priv fn erl_q16_to_bps(q16: u16) -> u16 {
-    if q16 == 65535u16 {
-        return 10000u16
-    }
-    let scaled: u64 = (q16.to_u64() * 10000u64 + 32767u64) / 65535u64
-    if scaled > 10000u64 { 10000u16 } else { scaled.to_u16() }
 }
 
 priv fn erl_energy_to_ticks(energy: i64, duration_ticks: u32) -> u32 {
@@ -2427,12 +2636,20 @@ priv fn erl_record_typed_recipe(
         let copy_c: bool = false
         if has_pay {
             e_val = erl_json_opt_i64(root, "energy", energy)
-            let xpi: i64 = erl_json_opt_i64(root, "experience", xp_lvl.to_i64())
+            let xpi: i64 = erl_json_opt_i64(root, "experience", -1i64)
+            if xpi < 0i64 {
+                let xpf: f64 = erl_json_opt_f64(root, "experience", -1.0f64)
+                xpi = if xpf >= 0.0f64 { (xpf + 0.5f64).to_i64() } else { xp_lvl.to_i64() }
+            }
             xp_lvl = if xpi < 0i64 { 0i32 } else if xpi > 10000i64 { 10000i32 } else { xpi.to_i32() }
             if erl_json_opt_str(root, "entity_type") is .Some(es) {
                 ent_h = content.canonical_parse_hash(es)
             }
-            copy_c = erl_json_opt_bool(root, "copy_input_components", false)
+            copy_c = erl_json_opt_bool(
+                root,
+                "copyInputComponents",
+                erl_json_opt_bool(root, "copy_input_components", false),
+            )
             let in_opt: Option<std.json.Cursor> = try { root.opt_field("input")? } catch { std.json.Bad { .. } => .None }
             if in_opt is .Some(ic) { in_pair = erl_json_parse_item_or_tag(ic, false) }
             let out_opt: Option<std.json.Cursor> = try { root.opt_field("output")? } catch { std.json.Bad { .. } => .None }
@@ -2498,9 +2715,19 @@ priv fn erl_record_typed_recipe(
         })
     } else if mtype == RECIPE_SLICE_N_SPLICE || type_hash == content.id_hash_full("enderio:slicing") {
         let e_val: i64 = if has_pay { erl_json_opt_i64(root, "energy", energy) } else { energy }
+        let out_pair: (u64, i64) = first_out
+        if has_pay {
+            let out_opt: Option<std.json.Cursor> = try { root.opt_field("output")? } catch { std.json.Bad { .. } => .None }
+            if out_opt is .Some(oc) {
+                let op: (u64, bool, i64) = erl_json_parse_item_or_tag(oc, false)
+                if op.0 != 0u64 && !op.1 {
+                    out_pair = (op.0, op.2)
+                }
+            }
+        }
         tables.slicing.push(EioSlicingRecipe {
             recipe_id: rid, recipe_hash: recipe_hash, energy: e_val,
-            output_key: first_out.0, output_count: first_out.1,
+            output_key: out_pair.0, output_count: out_pair.1,
         })
     } else if mtype == RECIPE_FIRE_CRAFTING || type_hash == content.id_hash_full("enderio:fire_crafting") {
         let base_h: u64 = 0u64
@@ -2521,8 +2748,7 @@ priv fn erl_record_typed_recipe(
                 let it: std.json.Cursor = rc
                 let first_el: Option<std.json.Cursor> = try { it.next_elem()? } catch { std.json.Bad { .. } => .None }
                 if first_el is .Some(el) {
-                    let ch_f: f64 = std.num.clamp<f64>(erl_json_opt_f64(el, "chance", 1.0f64), 0.0f64, 1.0f64)
-                    ch_bps = (ch_f * 10000.0f64 + 0.5f64).to_u16()
+                    ch_bps = erl_parse_chance_bps(el)
                     let mn: i64 = erl_json_opt_i64(el, "min_count", 1i64)
                     let mx: i64 = erl_json_opt_i64(el, "max_count", mn)
                     min_c = if mn < 0i64 { 0u32 } else { mn.to_u32() }
@@ -2565,88 +2791,382 @@ priv fn erl_record_typed_recipe(
     }
 }
 
-priv fn erl_load_datapack_mrcp2_into(raw: [u8], mut tables: EioRecipeTables) -> u32 {
-    let loaded: u32 = 0u32
+priv fn erl_hydrate_eio_io_from_payload(
+    mtype: u32,
+    pay: [u8],
+    tags: craft.TagStore,
+    mut ins_buf: Vec<craft.Ingredient>,
+    mut outs_buf: Vec<craft.Output>,
+    mut tmp_ins: Vec<craft.Ingredient>,
+    mut tmp_outs: Vec<craft.Output>,
+    mut energy_i64: i64,
+    mut dur_ticks: u32,
+) {
+    let root: std.json.Cursor = std.json.Cursor.new(pay)
+    let rk: std.json.Kind = try { root.kind()? } catch { std.json.Bad { .. } => return }
+    if !(rk is .Object) {
+        return
+    }
+    tmp_ins.clear()
+    tmp_outs.clear()
+    if mtype == RECIPE_ALLOY_SMELTER || mtype == RECIPE_SLICE_N_SPLICE {
+        energy_i64 = erl_json_opt_i64(root, "energy", energy_i64)
+        if erl_json_parse_ingredient_array(root, "inputs", false, mut tmp_ins) {
+            ins_buf.clear()
+            let i: u64 = 0u64
+            while i < tmp_ins.len() { ins_buf.push(tmp_ins[i]); i += 1u64 }
+        }
+        let out_opt: Option<std.json.Cursor> = try { root.opt_field("output")? } catch { std.json.Bad { .. } => .None }
+        if out_opt is .Some(oc) {
+            let op: (u64, bool, i64) = erl_json_parse_item_or_tag(oc, false)
+            if op.0 != 0u64 && !op.1 {
+                outs_buf.clear()
+                outs_buf.push(craft.Output.guaranteed(op.0, op.2))
+            }
+        }
+    } else if mtype == RECIPE_SAG_MILL {
+        energy_i64 = erl_json_opt_i64(root, "energy", energy_i64)
+        let in_opt: Option<std.json.Cursor> = try { root.opt_field("input")? } catch { std.json.Bad { .. } => .None }
+        if in_opt is .Some(ic) {
+            let ip: (u64, bool, i64) = erl_json_parse_item_or_tag(ic, false)
+            if ip.0 != 0u64 {
+                ins_buf.clear()
+                ins_buf.push(erl_make_ingredient(ip))
+            }
+        }
+        if erl_json_parse_sag_outputs(root, tags, mut tmp_outs) {
+            outs_buf.clear()
+            let i: u64 = 0u64
+            while i < tmp_outs.len() { outs_buf.push(tmp_outs[i]); i += 1u64 }
+        }
+    } else if mtype == RECIPE_ENCHANTER {
+        let in_opt: Option<std.json.Cursor> = try { root.opt_field("input")? } catch { std.json.Bad { .. } => .None }
+        if in_opt is .Some(ic) {
+            let ip: (u64, bool, i64) = erl_json_parse_item_or_tag(ic, false)
+            if ip.0 != 0u64 {
+                ins_buf.clear()
+                ins_buf.push(erl_make_ingredient(ip))
+            }
+        }
+    } else if mtype == RECIPE_PAINTING {
+        let in_opt: Option<std.json.Cursor> = try { root.opt_field("input")? } catch { std.json.Bad { .. } => .None }
+        if in_opt is .Some(ic) {
+            let ip: (u64, bool, i64) = erl_json_parse_item_or_tag(ic, false)
+            if ip.0 != 0u64 {
+                ins_buf.clear()
+                ins_buf.push(erl_make_ingredient(ip))
+            }
+        }
+        let out_opt: Option<std.json.Cursor> = try { root.opt_field("output")? } catch { std.json.Bad { .. } => .None }
+        if out_opt is .Some(oc) {
+            let op: (u64, bool, i64) = erl_json_parse_item_or_tag(oc, false)
+            if op.0 != 0u64 && !op.1 {
+                outs_buf.clear()
+                outs_buf.push(craft.Output.guaranteed(op.0, op.2))
+            }
+        }
+    } else if mtype == RECIPE_SOUL_BINDER {
+        energy_i64 = erl_json_opt_i64(root, "energy", energy_i64)
+        let ent_h: u64 = match erl_json_opt_str(root, "entity_type") {
+            .Some(es) => content.canonical_parse_hash(es),
+            .None => 0u64,
+        }
+        let in_opt: Option<std.json.Cursor> = try { root.opt_field("input")? } catch { std.json.Bad { .. } => .None }
+        if in_opt is .Some(ic) {
+            let ip: (u64, bool, i64) = erl_json_parse_item_or_tag(ic, false)
+            if ip.0 != 0u64 {
+                ins_buf.clear()
+                ins_buf.push(craft.Ingredient {
+                    key_or_tag: eio_canonical_soul_vial_key(ent_h).bits,
+                    is_tag: false,
+                    match_meta: ent_h != 0u64,
+                    reusable: false,
+                    count: 1i64,
+                })
+                ins_buf.push(erl_make_ingredient(ip))
+            }
+        }
+        let out_opt: Option<std.json.Cursor> = try { root.opt_field("output")? } catch { std.json.Bad { .. } => .None }
+        if out_opt is .Some(oc) {
+            let op: (u64, bool, i64) = erl_json_parse_item_or_tag(oc, false)
+            if op.0 != 0u64 && !op.1 {
+                outs_buf.clear()
+                outs_buf.push(craft.Output.guaranteed(op.0, op.2))
+                outs_buf.push(erl_out_item(ID_ITEM_SOUL_VIAL_EMPTY, 1i64))
+            }
+        }
+    } else if mtype == RECIPE_TANK {
+        let is_fill: bool = match erl_json_opt_str(root, "mode") {
+            .Some(ms) => !std.bytes.eq(ms, "empty"),
+            .None => true,
+        }
+        let in_opt: Option<std.json.Cursor> = try { root.opt_field("input")? } catch { std.json.Bad { .. } => .None }
+        let fl_opt: Option<std.json.Cursor> = try { root.opt_field("fluid")? } catch { std.json.Bad { .. } => .None }
+        let out_opt: Option<std.json.Cursor> = try { root.opt_field("output")? } catch { std.json.Bad { .. } => .None }
+        let fl_p: (u64, bool, i64) = match fl_opt {
+            .Some(fc) => erl_json_parse_item_or_tag(fc, true),
+            .None => (0u64, false, BUCKET_VOLUME_MB),
+        }
+        if in_opt is .Some(ic) {
+            let ip: (u64, bool, i64) = erl_json_parse_item_or_tag(ic, false)
+            if ip.0 != 0u64 {
+                tmp_ins.push(erl_make_ingredient(ip))
+            }
+        }
+        if is_fill && fl_p.0 != 0u64 {
+            tmp_ins.push(erl_make_ingredient(fl_p))
+        }
+        if tmp_ins.len() > 0u64 {
+            ins_buf.clear()
+            let i: u64 = 0u64
+            while i < tmp_ins.len() { ins_buf.push(tmp_ins[i]); i += 1u64 }
+        }
+        if out_opt is .Some(oc) {
+            let op: (u64, bool, i64) = erl_json_parse_item_or_tag(oc, false)
+            if op.0 != 0u64 && !op.1 {
+                tmp_outs.push(craft.Output.guaranteed(op.0, op.2))
+            }
+        }
+        if !is_fill && fl_p.0 != 0u64 {
+            let fkey: u64 = if fl_p.1 {
+                erl_resolve_tag_first_key(tags, fl_p.0, true)
+            } else {
+                fl_p.0
+            }
+            if fkey != 0u64 {
+                tmp_outs.push(craft.Output.guaranteed(fkey, fl_p.2))
+            }
+        }
+        if tmp_outs.len() > 0u64 {
+            outs_buf.clear()
+            let i: u64 = 0u64
+            while i < tmp_outs.len() { outs_buf.push(tmp_outs[i]); i += 1u64 }
+        }
+    } else if mtype == RECIPE_VAT {
+        let tk_i: i64 = erl_json_opt_i64(root, "ticks", -1i64)
+        if tk_i > 0i64 {
+            dur_ticks = if tk_i > 1_000_000i64 { 1_000_000u32 } else { tk_i.to_u32() }
+        }
+        let in_opt: Option<std.json.Cursor> = try { root.opt_field("input")? } catch { std.json.Bad { .. } => .None }
+        if in_opt is .Some(ic) {
+            let ifl: (u64, bool, i64) = erl_json_parse_item_or_tag(ic, true)
+            if ifl.0 != 0u64 {
+                tmp_ins.push(erl_make_ingredient(ifl))
+            }
+        }
+        if erl_json_opt_str(root, "left_reagent") is .Some(ls) {
+            let lh: u64 = erl_strip_tag_hash(ls)
+            if lh != 0u64 { tmp_ins.push(craft.Ingredient.tag(lh, 1i64)) }
+        }
+        if erl_json_opt_str(root, "right_reagent") is .Some(rs) {
+            let rh: u64 = erl_strip_tag_hash(rs)
+            if rh != 0u64 { tmp_ins.push(craft.Ingredient.tag(rh, 1i64)) }
+        }
+        if tmp_ins.len() > 0u64 {
+            ins_buf.clear()
+            let i: u64 = 0u64
+            while i < tmp_ins.len() { ins_buf.push(tmp_ins[i]); i += 1u64 }
+        }
+        let out_opt: Option<std.json.Cursor> = try { root.opt_field("output")? } catch { std.json.Bad { .. } => .None }
+        if out_opt is .Some(oc) {
+            let ofl: (u64, bool, i64) = erl_json_parse_item_or_tag(oc, true)
+            if ofl.0 != 0u64 && !ofl.1 {
+                outs_buf.clear()
+                outs_buf.push(craft.Output.guaranteed(ofl.0, ofl.2))
+            }
+        }
+    } else if mtype == RECIPE_FIRE_CRAFTING {
+        if erl_json_parse_fire_outputs(root, mut tmp_outs) {
+            outs_buf.clear()
+            let i: u64 = 0u64
+            while i < tmp_outs.len() { outs_buf.push(tmp_outs[i]); i += 1u64 }
+        }
+    } else if mtype == RECIPE_WEATHER_CHANGE {
+        let fl_opt: Option<std.json.Cursor> = try { root.opt_field("fluid")? } catch { std.json.Bad { .. } => .None }
+        if fl_opt is .Some(fc) {
+            let fl_p: (u64, bool, i64) = erl_json_parse_item_or_tag(fc, true)
+            if fl_p.0 != 0u64 {
+                ins_buf.clear()
+                ins_buf.push(erl_make_ingredient(fl_p))
+            }
+        }
+    } else if mtype == RECIPE_SHAPED_ENTITY {
+        if erl_json_parse_shaped_inputs(root, mut tmp_ins) {
+            ins_buf.clear()
+            let i: u64 = 0u64
+            while i < tmp_ins.len() { ins_buf.push(tmp_ins[i]); i += 1u64 }
+        }
+        let out_opt: Option<std.json.Cursor> = match (try { root.opt_field("result")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) {
+            .Some(rc) => .Some(rc),
+            .None => try { root.opt_field("output")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None },
+        }
+        if out_opt is .Some(oc) {
+            let op: (u64, bool, i64) = erl_json_parse_item_or_tag(oc, false)
+            if op.0 != 0u64 && !op.1 {
+                outs_buf.clear()
+                outs_buf.push(craft.Output.guaranteed(op.0, op.2))
+            }
+        }
+    }
+}
+
+/// Loads all recipes from an `MRCP` v2 (`MRC2`) binary buffer into `tables`.
+///
+/// Opens both `craft.MrcpBuilder` (128-byte BLAKE3-verified) and `datapack.RecipeCompiler`
+/// (64-byte payload-arena) blobs through `craft.MrcpView.open_any` and reads preserved
+/// compact JSON payloads through `craft.MrcpView.recipe_payload_bytes`, decoding Ender IO
+/// custom serializer fields (`energy`, `experience`, `bonus`, `is_smelting`, `enchantment`,
+/// `cost_multiplier`, `entity_type`, `copyInputComponents`, `mode`, `left_reagent`,
+/// `right_reagent`, `ticks`, `base_blocks`, `results`) into typed `EioRecipeTables` vectors
+/// and hydrating canonical `RecipeIndex` inputs/outputs (including compound inputs, tag
+/// outputs resolved against `tables.tags`, fluid keys, and shaped entity storage).
+/// Call `EioRecipeTables.finalize` after loading all sections.
+///
+/// Returns `.Some(loaded_count)` on success, or `.None` if `raw` is invalid/corrupt.
+pub fn load_enderio_mrcp_into(raw: [u8], mut tables: EioRecipeTables) -> Option<u32> {
+    if raw.len() == 0u64 {
+        return .Some(0u32)
+    }
+    let .Ok(view) = craft.MrcpView.open_any(raw) else {
+        return .None
+    }
+    let is_compact: bool = craft.MrcpView.is_compact(view)
+    let cnt: u32 = craft.MrcpView.recipe_count(view)
+    if is_compact && cnt > 0u32 {
+        craft.TagStore.build(mut tables.tags)
+    }
     let ins_buf: Vec<craft.Ingredient> = Vec.with_capacity<craft.Ingredient>(16u64)
     let outs_buf: Vec<craft.Output> = Vec.with_capacity<craft.Output>(8u64)
-    let empty_pay: [u8; 0] = []
-    let rn: u32 = datapack.mrcp2_recipe_count(raw)
-
-    let ri_idx: u32 = 0u32
-    while ri_idx < rn {
-        let .Some(rec) = datapack.mrcp2_recipe_at(raw, ri_idx) else {
-            break
+    let tmp_ins: Vec<craft.Ingredient> = Vec.with_capacity<craft.Ingredient>(16u64)
+    let tmp_outs: Vec<craft.Output> = Vec.with_capacity<craft.Output>(8u64)
+    let ri: u32 = 0u32
+    while ri < cnt {
+        let .Some(rec) = craft.MrcpView.recipe_at(view, raw, ri) else {
+            return .None
         }
+        let mtype: u32 = if is_compact {
+            match eio_recipe_machine_type_for_serializer(rec.cat_hash) {
+                .Some(mt) => mt,
+                .None => if rec.recipe_type == craft.MRCP_TYPE_SHAPED
+                    || rec.recipe_type == craft.MRCP_TYPE_SHAPELESS
+                {
+                    craft.MRCP_MACHINE_CRAFTING
+                } else if rec.recipe_type == craft.MRCP_TYPE_SMELTING {
+                    RECIPE_FURNACE
+                } else if rec.recipe_type == craft.MRCP_TYPE_CUSTOM {
+                    craft.MRCP_MACHINE_PROCESSING
+                } else {
+                    rec.machine_type
+                },
+            }
+        } else {
+            rec.machine_type
+        }
+        let ckind: craft.RecipeKind = if is_compact {
+            if mtype == RECIPE_SHAPED_ENTITY {
+                craft.RecipeKind.Shaped
+            } else if rec.recipe_type == craft.MRCP_TYPE_CUSTOM {
+                craft.RecipeKind.Processing
+            } else {
+                rec.kind
+            }
+        } else {
+            rec.kind
+        }
+
         ins_buf.clear()
-        let first_in: (u64, bool, i64) = (0u64, false, 1i64)
-        let si: u32 = 0u32
-        while si < rec.in_len.to_u32() {
-            if datapack.mrcp2_slot_at(raw, rec.in_off + si) is .Some(slot) {
-                if slot.atom_len > 0u16 {
-                    if datapack.mrcp2_atom_at(raw, slot.atom_off) is .Some(atom) {
-                        let cnt: i64 = if atom.count == 0u32 { 1i64 } else { atom.count.to_i64() }
-                        let (key_bits, is_tag): (u64, bool) = erl_atom_key(atom.id_hash, atom.kind)
-                        let ing: craft.Ingredient = craft.Ingredient {
-                            key_or_tag: key_bits,
-                            is_tag: is_tag,
-                            match_meta: false,
-                            reusable: (atom.flags & datapack.ATOM_FLAG_CATALYST) != 0u8,
-                            count: cnt,
-                        }
-                        if si == 0u32 {
-                            first_in = (key_bits, is_tag, cnt)
-                        }
-                        ins_buf.push(ing)
+        let ii: u32 = 0u32
+        let in_len: u32 = rec.in_len.to_u32()
+        while ii < in_len {
+            if craft.MrcpView.ingredient_at(view, raw, rec.in_off + ii) is .Some(ing) {
+                if is_compact {
+                    let icnt: i64 = if ing.count <= 0i64 { 1i64 } else { ing.count }
+                    let ikey: u64 = if ing.is_tag {
+                        ing.key_or_tag
+                    } else if mtype == RECIPE_VAT {
+                        erl_hash_to_fluid_bits(ing.key_or_tag)
+                    } else {
+                        erl_hash_to_item_bits(ing.key_or_tag)
                     }
+                    ins_buf.push(craft.Ingredient {
+                        key_or_tag: ikey,
+                        is_tag: ing.is_tag,
+                        match_meta: false,
+                        reusable: ing.reusable,
+                        count: icnt,
+                    })
+                } else {
+                    ins_buf.push(craft.MrcpIngredient.to_ingredient(ing))
                 }
             }
-            si += 1u32
+            ii += 1u32
         }
 
         outs_buf.clear()
-        let first_out: (u64, i64) = (0u64, 1i64)
         let oi: u32 = 0u32
-        while oi < rec.out_len.to_u32() {
-            if datapack.mrcp2_output_at(raw, rec.out_off + oi) is .Some(out_rec) {
-                let cnt: i64 = if out_rec.count == 0u32 { 1i64 } else { out_rec.count.to_i64() }
-                let okey: u64 = if datapack.atom_kind_from_code(out_rec.kind) is .Some(.Fluid) {
-                    erl_hash_to_fluid_bits(out_rec.id_hash)
+        let out_len: u32 = rec.out_len.to_u32()
+        while oi < out_len {
+            if craft.MrcpView.output_at(view, raw, rec.out_off + oi) is .Some(o) {
+                if is_compact {
+                    let ocnt: i64 = if o.count <= 0i64 { 1i64 } else { o.count }
+                    let okey: u64 = if mtype == RECIPE_VAT {
+                        erl_hash_to_fluid_bits(o.key)
+                    } else {
+                        erl_hash_to_item_bits(o.key)
+                    }
+                    outs_buf.push(craft.Output.chance(okey, ocnt, o.chance_bps))
                 } else {
-                    erl_hash_to_item_bits(out_rec.id_hash)
+                    outs_buf.push(o)
                 }
-                if oi == 0u32 {
-                    first_out = (okey, cnt)
-                }
-                outs_buf.push(craft.Output.chance(okey, cnt, erl_q16_to_bps(out_rec.chance_q16)))
             }
             oi += 1u32
         }
 
-        let rk: u8 = rec.kind
-        let mtype: u32 = match eio_recipe_machine_type_for_serializer(rec.type_hash) {
-            .Some(mt) => mt,
-            .None => if rk == 0u8 || rk == 1u8 {
-                craft.MRCP_MACHINE_CRAFTING
-            } else if rk == 2u8 {
-                RECIPE_FURNACE
-            } else {
-                craft.MRCP_MACHINE_PROCESSING
-            },
+        let pay: [u8] = craft.MrcpView.recipe_payload_bytes(view, raw, ri)
+        let energy_i64: i64 = rec.energy_cost
+        let exp_f: f32 = rec.experience_x1000.to_f32() * 0.001f32
+        let dur_raw: u32 = rec.duration_ticks
+        if is_compact && pay.len() > 0u64 {
+            erl_hydrate_eio_io_from_payload(
+                mtype, pay, tables.tags, mut ins_buf, mut outs_buf,
+                mut tmp_ins, mut tmp_outs, mut energy_i64, mut dur_raw,
+            )
         }
-        let ckind: craft.RecipeKind = if rk == 9u8 {
-            craft.RecipeKind.Processing
+        let eff_dur: u32 = if is_compact { erl_energy_to_ticks(energy_i64, dur_raw) } else { dur_raw }
+        let rid: u32 = if is_compact {
+            let assigned: u32 = tables.next_recipe_id
+            if tables.next_recipe_id < 0xFFFF_FFFFu32 {
+                tables.next_recipe_id += 1u32
+            }
+            assigned
         } else {
-            match craft.mrcp_type_to_recipe_kind(rk) {
-                .Some(k) => k,
-                .None => craft.RecipeKind.Processing,
+            if rec.id >= tables.next_recipe_id && rec.id < 0xFFFF_FFFFu32 {
+                tables.next_recipe_id = rec.id + 1u32
+            }
+            rec.id
+        }
+        let recipe_hash: u64 = if is_compact {
+            let rec_off: u64 = datapack.MRCP2_HEADER_BYTES + ri.to_u64() * datapack.MRCP2_RECIPE_BYTES
+            if rec_off + 8u64 <= raw.len() {
+                std.bytes.load_u64_le(raw, rec_off)
+            } else {
+                ri.to_u64()
+            }
+        } else {
+            rec.id.to_u64()
+        }
+        let priority: i16 = if is_compact { 0i16 } else { rec.priority }
+
+        let name_bytes: [u8] = craft.MrcpView.recipe_name_bytes(view, raw, ri)
+        let name_str: str = if name_bytes.len() == 0u64 {
+            ""
+        } else {
+            try {
+                std.bytes.to_str(name_bytes)?
+            } catch {
+                std.Malformed { .. } => return .None,
             }
         }
-        let energy_i64: i64 = rec.energy_cost.to_i64()
-        let exp_f32: f32 = std.f32.from_bits(rec.exp_bits)
-        let eff_dur: u32 = erl_energy_to_ticks(energy_i64, rec.duration_ticks)
-        let rid: u32 = tables.next_recipe_id
-        tables.next_recipe_id += 1u32
-
         let _: u32 = craft.RecipeIndex.add_recipe(
             mut tables.index,
             rid,
@@ -2654,90 +3174,35 @@ priv fn erl_load_datapack_mrcp2_into(raw: [u8], mut tables: EioRecipeTables) -> 
             mtype,
             eff_dur,
             energy_i64,
-            0i16,
+            priority,
             ins_buf.view_of(),
             outs_buf.view_of(),
-            "",
+            name_str,
         )
 
-        let pay: [u8] = if (rec.flags & datapack.REC_FLAG_HAS_PAYLOAD) != 0u8 {
-            match datapack.mrcp2_payload(raw, rec) {
-                .Some(p) => p,
-                .None => empty_pay,
-            }
+        let first_in: (u64, bool, i64) = if ins_buf.len() > 0u64 {
+            let fi: craft.Ingredient = ins_buf[0u64]
+            (fi.key_or_tag, fi.is_tag, fi.count)
         } else {
-            empty_pay
+            (0u64, false, 1i64)
+        }
+        let first_out: (u64, i64) = if outs_buf.len() > 0u64 {
+            let fo: craft.Output = outs_buf[0u64]
+            (fo.key, fo.count)
+        } else {
+            (0u64, 1i64)
         }
         erl_record_typed_recipe(
-            mut tables, rid, rec.recipe_id_hash, rec.type_hash, mtype, energy_i64, exp_f32, eff_dur,
-            first_in, first_out, pay,
+            mut tables, rid, recipe_hash, rec.cat_hash, mtype,
+            energy_i64, exp_f, eff_dur, first_in, first_out, pay,
         )
-        loaded += 1u32
         tables.total_loaded += 1u32
-        ri_idx += 1u32
+        ri += 1u32
     }
-    loaded
-}
-
-/// Loads all recipes from an `MRCP` v2 (`MRC2`) binary buffer into `tables`.
-///
-/// Accepts both `craft.MrcpBuilder` (128-byte BLAKE3-verified) blobs via
-/// `craft.MrcpView.open` / `craft.mrcp_load_into` and `datapack.RecipeCompiler`
-/// (64-byte payload-arena, via `datapack.verify_mrcp2` / `datapack.mrcp2_*`) blobs
-/// emitted by `marrow fuse` into `SECT_RECIPE_GRAPH`
-/// (`11`), decoding custom JSON payloads (`energy`, `experience`, `bonus`,
-/// `is_smelting`, `enchantment`, `cost_multiplier`, `entity_type`, `mode`,
-/// `left_reagent`, `right_reagent`, `ticks`, `base_blocks`, `results`) into typed
-/// `EioRecipeTables` vectors. Call `EioRecipeTables.finalize` after loading all sections.
-///
-/// Returns `.Some(loaded_count)` on success, or `.None` if `raw` is invalid/corrupt.
-pub fn load_enderio_mrcp_into(raw: [u8], mut tables: EioRecipeTables) -> Option<u32> {
-    if raw.len() == 0u64 {
-        return .Some(0u32)
+    if !is_compact {
+        craft.RecipeIndex.build(mut tables.index)
     }
-    if craft.MrcpView.open(raw) is .Ok(view) {
-        let .Ok(_) = craft.MrcpView.load_into(view, raw, mut tables.index) else {
-            return .None
-        }
-        let cnt: u32 = craft.MrcpView.recipe_count(view)
-        let empty_pay: [u8; 0] = []
-        let ri: u32 = 0u32
-        while ri < cnt {
-            if craft.MrcpView.recipe_at(view, raw, ri) is .Some(rec) {
-                let first_in: (u64, bool, i64) = if rec.in_len > 0u16 {
-                    match craft.MrcpView.ingredient_at(view, raw, rec.in_off) {
-                        .Some(ing) => (ing.key_or_tag, ing.is_tag, ing.count),
-                        .None => (0u64, false, 1i64),
-                    }
-                } else {
-                    (0u64, false, 1i64)
-                }
-                let first_out: (u64, i64) = if rec.out_len > 0u16 {
-                    match craft.MrcpView.output_at(view, raw, rec.out_off) {
-                        .Some(o) => (o.key, o.count),
-                        .None => (0u64, 1i64),
-                    }
-                } else {
-                    (0u64, 1i64)
-                }
-                let exp_f: f32 = rec.experience_x1000.to_f32() * 0.001f32
-                erl_record_typed_recipe(
-                    mut tables, rec.id, rec.id.to_u64(), rec.cat_hash, rec.machine_type,
-                    rec.energy_cost, exp_f, rec.duration_ticks, first_in, first_out, empty_pay,
-                )
-                if rec.id >= tables.next_recipe_id && rec.id < 0xFFFF_FFFFu32 {
-                    tables.next_recipe_id = rec.id + 1u32
-                }
-                tables.total_loaded += 1u32
-            }
-            ri += 1u32
-        }
-        return .Some(cnt)
-    }
-    if datapack.verify_mrcp2(raw) {
-        return .Some(erl_load_datapack_mrcp2_into(raw, mut tables))
-    }
-    .None
+    .Some(cnt)
 }
 
 /// Returns the number of tag definitions stored in a structurally valid `MTAG` v1 buffer,
@@ -2794,6 +3259,7 @@ pub fn load_enderio_mtag_into(mtag_raw: [u8], mut store: craft.TagStore) -> Opti
         }
         di += 1u64
     }
+    craft.TagStore.build(mut store)
     .Some(tag_n.to_u32())
 }
 
@@ -2815,10 +3281,17 @@ pub fn parse_eio_soul_json(raw: [u8], kind: u8) -> Option<EioSoulDef> {
     if ent_h == 0u64 {
         return .None
     }
-    let power: i64 = erl_json_opt_i64(root, "power", 0i64)
+    let power: i64 = erl_json_opt_i64(root, "power", -1i64)
+    if power < 0i64 {
+        power = erl_json_opt_i64(root, "power/mb", -1i64)
+    }
+    if power < 0i64 {
+        let pf: f64 = erl_json_opt_f64(root, "power", 0.0f64)
+        power = if pf > 0.0f64 { (pf * 1000.0f64 + 0.5f64).to_i64() } else { 0i64 }
+    }
     .Some(EioSoulDef {
         entity_hash: ent_h,
-        power: if power < 0i64 { 0i64 } else { power },
+        power: power,
         kind: kind,
     })
 }
@@ -2853,6 +3326,10 @@ pub fn load_enderio_clot_souls(clot_raw: [u8], mut tables: EioRecipeTables) -> u
             {
                 let kind: u8 = if std.bytes.starts_with(path_b, "data/enderio/eio_soul/engine/") {
                     EIO_SOUL_KIND_ENGINE
+                } else if std.bytes.starts_with(path_b, "data/enderio/eio_soul/farm/") {
+                    EIO_SOUL_KIND_FARM
+                } else if std.bytes.starts_with(path_b, "data/enderio/eio_soul/solar/") {
+                    EIO_SOUL_KIND_SOLAR
                 } else {
                     EIO_SOUL_KIND_SPAWNER
                 }

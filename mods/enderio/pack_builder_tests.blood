@@ -738,3 +738,75 @@ test "epb_11_tinted_buckets_io_overlays_enchanter_book_and_mrcp_section" {
     assert pack.section_elem_count(full.view_of(), pack.SECT_RECIPE_GRAPH) == EIO_RECIPE_CORE_COUNT
     assert std.bytes.eq(pack.section_slice(full.view_of(), pack.SECT_RECIPE_GRAPH), mrcp.view_of())
 }
+
+test "epb_mcnt_clot_with_recipes_embeds_complete_mcnt_msh2_mbsp_and_mrc2" {
+    let signed_mrcp: Vec<u8> = build_enderio_core_mrcp()
+    let clot_a: Vec<u8> = build_enderio_mcnt_clot_with_recipes(signed_mrcp.view_of(), 0u32)
+    let clot_b: Vec<u8> = build_enderio_mcnt_clot_with_recipes(signed_mrcp.view_of(), EIO_RECIPE_CORE_COUNT)
+    let raw: [u8] = clot_a.view_of()
+
+    // Determinism, alignment, and BLAKE3 verification (including `recipe_count == 0` auto-derivation).
+    assert std.bytes.eq(raw, clot_b.view_of())
+    assert raw.len() % 64u64 == 0u64
+    assert pack.verify_header(raw).is_ok()
+    assert pack.verify_digest(raw).is_ok()
+
+    // Complete `MCNT` + `MSH2` + `MBSP` in `SECT_CONTENT_DEFS` (10).
+    let mcnt: [u8] = content.clot_content_defs(raw)
+    assert content.verify_digest(mcnt).is_ok()
+    assert content.count_of(mcnt, content.TBL_BLOCK) == EIO_BLOCK_COUNT
+    assert content.count_of(mcnt, content.TBL_ITEM) == EIO_ITEM_COUNT
+    assert content.count_of(mcnt, content.TBL_FLUID) == EIO_FLUID_COUNT
+    assert content.count_of(mcnt, content.TBL_STATE_PROP) == EIO_STATE_PROP_COUNT
+    assert content.block_state_prop_count(mcnt) == EIO_MBSP_LINKED_BLOCK_COUNT
+
+    let msh2: [u8] = content.mcnt_msh2_slice(mcnt)
+    assert content.msh2_verify(msh2)
+    assert content.msh2_entry_count(msh2) > 0u32
+    assert content.find_block_shape_msh2_by_hash(
+        mcnt,
+        content.id_hash(EIO_MOD_ID, "enchanter"),
+        content.FACE_NORTH.to_u16(),
+        content.MSH2_CH_OUTLINE,
+    ).is_some()
+    assert content.find_block_shape_msh2_by_hash(
+        mcnt,
+        content.id_hash(EIO_MOD_ID, "conduit_bundle"),
+        content.MSH2_STATE_DEFAULT,
+        content.MSH2_CH_OUTLINE,
+    ).is_some()
+
+    // 128-byte signed `MRC2` in `SECT_RECIPE_GRAPH` (11).
+    assert pack.section_elem_count(raw, pack.SECT_RECIPE_GRAPH) == EIO_RECIPE_CORE_COUNT
+    let emb_signed: [u8] = pack.section_slice(raw, pack.SECT_RECIPE_GRAPH)
+    assert craft.MrcpView.open_any(emb_signed).is_ok()
+    let t_signed: EioRecipeTables = EioRecipeTables.new()
+    assert load_enderio_clot_recipes(raw, mut t_signed) == EIO_RECIPE_CORE_COUNT
+
+    // 64-byte compact `datapack` `MRC2` also embeds and loads cleanly with `recipe_count == 0`.
+    let comp: datapack.RecipeCompiler = datapack.RecipeCompiler.new(prim.MC_CODE_1_21_1)
+    let mods: [u64; 0] = []
+    let empty_mtag: [u8; 0] = []
+    let warns: Vec<str> = Vec.new<str>()
+    let j: str = "{\"type\":\"enderio:weather_change\",\"mode\":\"rain\",\"fluid\":{\"amount\":1000,\"id\":\"enderio:fluid_cloud_seed_still\"}}"
+    assert datapack.RecipeCompiler.add_json(mut comp, "enderio:rain", j, mods, empty_mtag, mut warns)
+    let compact_mrcp: Vec<u8> = datapack.RecipeCompiler.finish(move comp)
+    let c_clot: Vec<u8> = build_enderio_mcnt_clot_with_recipes(compact_mrcp.view_of(), 0u32)
+    let craw: [u8] = c_clot.view_of()
+    assert pack.verify_digest(craw).is_ok()
+    assert pack.section_elem_count(craw, pack.SECT_RECIPE_GRAPH) == 1u32
+    let emb_c: [u8] = pack.section_slice(craw, pack.SECT_RECIPE_GRAPH)
+    assert craft.MrcpView.open_any(emb_c).is_ok()
+    let t_c: EioRecipeTables = EioRecipeTables.new()
+    assert load_enderio_clot_recipes(craw, mut t_c) == 1u32
+    assert t_c.weather_change.len() == 1u64 && t_c.weather_change[0u64].weather_mode == EIO_WEATHER_RAIN
+
+    // Empty and corrupt `MRC2` slices omit `SECT_RECIPE_GRAPH` without poisoning the `.clot`.
+    let base: Vec<u8> = build_enderio_mcnt_clot()
+    let empty_s: [u8; 0] = []
+    let with_empty: Vec<u8> = build_enderio_mcnt_clot_with_recipes(empty_s, 0u32)
+    assert std.bytes.eq(with_empty.view_of(), base.view_of())
+    let with_bad: Vec<u8> = build_enderio_mcnt_clot_with_recipes([0u8; 8], 5u32)
+    assert pack.verify_digest(with_bad.view_of()).is_ok()
+    assert pack.section_slice(with_bad.view_of(), pack.SECT_RECIPE_GRAPH).len() == 0u64
+}
