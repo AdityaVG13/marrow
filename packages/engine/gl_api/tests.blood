@@ -48,6 +48,10 @@ test "gl_api_constants_match_opengl_spec" {
     assert GL_ONE_MINUS_SRC_ALPHA == 0x0303u32
     assert GL_UNSIGNED_SHORT == 0x1403u32
     assert GL_UNSIGNED_INT == 0x1405u32
+    assert GL_CLAMP_TO_BORDER == 0x812Di32
+    assert GL_DEPTH_COMPONENT24 == 0x81A6u32
+    assert GL_DEPTH_COMPONENT32F == 0x8CACu32
+    assert GL_DEPTH24_STENCIL8 == 0x88F0u32
     assert GL_ARRAY_BUFFER == 0x8892u32
     assert GL_ELEMENT_ARRAY_BUFFER == 0x8893u32
     assert GL_PIXEL_PACK_BUFFER == 0x88EBu32
@@ -865,6 +869,116 @@ test "gl_api_copy_fbo_to_tex2d_array_and_ui_vao_48" {
         GlDispatch.delete_vao(vao48)
         GlDispatch.delete_buffer(vbo)
         GlDispatch.delete_tex2d(dst)
+    }
+    assert mock_gl_is_clean(s)
+    mock_gl_close(move s)
+}
+
+test "gl_api_depth_tex_mipmap_blend_i_terrain_vao_and_geom_program" {
+    let s: std.sync.Shared<std.sync.Mutex<MockGlState>> = mock_gl_uninitialized(0u32)
+    provide { MockGlDispatch(s) } {
+        let log_buf: [u8; 64] = [0x5Au8; 64]
+        // Uninitialized fail-closed checks (including log_out[0] clearing).
+        assert GlDispatch.create_depth_tex2d(64i32, 64i32, GL_DEPTH_COMPONENT24, 0i32) == 0u32
+        assert GlDispatch.generate_mipmap_2d(1u32) == -1i32
+        assert GlDispatch.set_draw_buffer_blend(0u32, 1i32, GL_ONE, GL_ZERO, GL_ONE, GL_ZERO) == -1i32
+        assert GlDispatch.create_terrain_region_vao(1u32, 2u32) == 0u32
+        assert GlDispatch.compile_program_geom("vs", "gs", "fs", mut log_buf) == 0u32
+        assert log_buf[0u64] == 0u8
+
+        assert GlDispatch.init(0u64) == 0i32
+
+        // create_depth_tex2d rejects invalid dims and formats without consuming fail_next_alloc.
+        mock_gl_fail_next_alloc(s)
+        assert GlDispatch.create_depth_tex2d(0i32, 32i32, GL_DEPTH_COMPONENT24, 0i32) == 0u32
+        assert GlDispatch.create_depth_tex2d(32i32, -4i32, GL_DEPTH_COMPONENT32F, 1i32) == 0u32
+        assert GlDispatch.create_depth_tex2d(32i32, 32i32, GL_RGBA8, 0i32) == 0u32
+        assert GlDispatch.create_depth_tex2d(32i32, 32i32, GL_DEPTH_COMPONENT24, 0i32) == 0u32
+
+        let d24: u32 = GlDispatch.create_depth_tex2d(1024i32, 1024i32, GL_DEPTH_COMPONENT24, 0i32)
+        let d32f: u32 = GlDispatch.create_depth_tex2d(2048i32, 2048i32, GL_DEPTH_COMPONENT32F, 1i32)
+        let d24s8: u32 = GlDispatch.create_depth_tex2d(640i32, 360i32, GL_DEPTH24_STENCIL8, 0i32)
+        assert d24 != 0u32 && d32f != 0u32 && d24s8 != 0u32
+
+        // generate_mipmap_2d rejects tex == 0 and accepts non-zero textures.
+        assert GlDispatch.generate_mipmap_2d(0u32) == -1i32
+        let color_tex: u32 = GlDispatch.create_tex2d(64i32, 64i32, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, GL_LINEAR, GL_CLAMP_TO_EDGE)
+        assert color_tex != 0u32
+        assert GlDispatch.generate_mipmap_2d(color_tex) == 0i32
+
+        // set_draw_buffer_blend rejects buf_slot >= 8 and records valid slots 0..7.
+        assert GlDispatch.set_draw_buffer_blend(8u32, 1i32, GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ZERO) == -1i32
+        assert GlDispatch.set_draw_buffer_blend(99u32, 0i32, GL_ONE, GL_ZERO, GL_ONE, GL_ZERO) == -1i32
+        assert GlDispatch.set_draw_buffer_blend(0u32, 1i32, GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA) == 0i32
+        assert GlDispatch.set_draw_buffer_blend(7u32, 0i32, GL_ONE, GL_ZERO, GL_ONE, GL_ZERO) == 0i32
+
+        // create_terrain_region_vao rejects zero vbo/ebo without consuming fail_next_alloc.
+        let vbo: u32 = GlDispatch.create_buffer(256u64, GL_STATIC_DRAW)
+        let ebo: u32 = GlDispatch.create_buffer(96u64, GL_STATIC_DRAW)
+        assert vbo != 0u32 && ebo != 0u32
+        mock_gl_fail_next_alloc(s)
+        assert GlDispatch.create_terrain_region_vao(0u32, ebo) == 0u32
+        assert GlDispatch.create_terrain_region_vao(vbo, 0u32) == 0u32
+        assert GlDispatch.create_terrain_region_vao(vbo, ebo) == 0u32
+        let tvao: u32 = GlDispatch.create_terrain_region_vao(vbo, ebo)
+        assert tvao != 0u32
+
+        // compile_program_geom rejects empty vsh/fsh without consuming fail_next_alloc,
+        // accepts optional empty gsh, and writes a NUL-terminated log on injected failure.
+        mock_gl_fail_next_alloc(s)
+        assert GlDispatch.compile_program_geom("", "gs", "fs", mut log_buf) == 0u32
+        assert GlDispatch.compile_program_geom("vs", "gs", "", mut log_buf) == 0u32
+        assert GlDispatch.compile_program_geom("vs", "gs", "fs", mut log_buf) == 0u32
+        assert log_buf[0u64] != 0u8
+        let p_nogs: u32 = GlDispatch.compile_program_geom("vs", "", "fs!", mut log_buf)
+        assert log_buf[0u64] == 0u8
+        let p_gs: u32 = GlDispatch.compile_program_geom("vsh", "gsh", "fsh", mut log_buf)
+        assert p_nogs != 0u32 && p_gs != 0u32
+        let tiny_log: [u8; 0] = []
+        let p_empty_log: u32 = GlDispatch.compile_program_geom("v", "", "f", mut tiny_log)
+        assert p_empty_log != 0u32
+
+        std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
+            assert st.depth_textures.len() == 3u64
+            let r0: MockDepthTexRecord = st.depth_textures[0u64]
+            assert r0.tex == d24 && r0.w == 1024i32 && r0.h == 1024i32 && r0.internal_fmt == GL_DEPTH_COMPONENT24 && !r0.linear
+            let r1: MockDepthTexRecord = st.depth_textures[1u64]
+            assert r1.tex == d32f && r1.internal_fmt == GL_DEPTH_COMPONENT32F && r1.linear
+            let r2: MockDepthTexRecord = st.depth_textures[2u64]
+            assert r2.tex == d24s8 && r2.internal_fmt == GL_DEPTH24_STENCIL8 && !r2.linear
+
+            assert st.generated_mipmaps.len() == 1u64 && st.generated_mipmaps[0u64] == color_tex
+
+            assert st.draw_buffer_blends.len() == 2u64
+            let b0: MockDrawBufferBlendRecord = st.draw_buffer_blends[0u64]
+            assert b0.buf_slot == 0u32 && b0.enabled && b0.src_rgb == GL_SRC_ALPHA && b0.dst_rgb == GL_ONE_MINUS_SRC_ALPHA
+            assert b0.src_a == GL_ONE && b0.dst_a == GL_ONE_MINUS_SRC_ALPHA
+            let b1: MockDrawBufferBlendRecord = st.draw_buffer_blends[1u64]
+            assert b1.buf_slot == 7u32 && !b1.enabled
+
+            assert st.terrain_region_vaos.len() == 1u64
+            let tv: MockTerrainVaoRecord = st.terrain_region_vaos[0u64]
+            assert tv.vao == tvao && tv.vbo == vbo && tv.ebo == ebo
+            assert st.live_vaos.contains(tvao)
+
+            assert st.compiled_geom_programs.len() == 3u64
+            let pg0: MockProgramGeomRecord = st.compiled_geom_programs[0u64]
+            assert pg0.prog == p_nogs && pg0.vsh_len == 2u64 && pg0.gsh_len == 0u64 && pg0.fsh_len == 3u64 && !pg0.has_geom
+            let pg1: MockProgramGeomRecord = st.compiled_geom_programs[1u64]
+            assert pg1.prog == p_gs && pg1.vsh_len == 3u64 && pg1.gsh_len == 3u64 && pg1.fsh_len == 3u64 && pg1.has_geom
+            assert st.call_log[st.call_log.len() - 1u64] == GlCallTag.CompileProgramGeom
+        })
+
+        GlDispatch.delete_program(p_empty_log)
+        GlDispatch.delete_program(p_gs)
+        GlDispatch.delete_program(p_nogs)
+        GlDispatch.delete_vao(tvao)
+        GlDispatch.delete_buffer(ebo)
+        GlDispatch.delete_buffer(vbo)
+        GlDispatch.delete_tex2d(color_tex)
+        GlDispatch.delete_tex2d(d24s8)
+        GlDispatch.delete_tex2d(d32f)
+        GlDispatch.delete_tex2d(d24)
     }
     assert mock_gl_is_clean(s)
     mock_gl_close(move s)

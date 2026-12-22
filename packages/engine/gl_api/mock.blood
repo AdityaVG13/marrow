@@ -47,12 +47,16 @@ pub enum GlCallTag {
     Viewport,
     /// `GlDispatch.set_blend`
     SetBlend,
+    /// `GlDispatch.set_draw_buffer_blend`
+    SetDrawBufferBlend,
     /// `GlDispatch.clear_color`
     ClearColor,
     /// `GlDispatch.clear_depth`
     ClearDepth,
     /// `GlDispatch.compile_program`
     CompileProgram,
+    /// `GlDispatch.compile_program_geom`
+    CompileProgramGeom,
     /// `GlDispatch.get_prog_binary`
     GetProgBinary,
     /// `GlDispatch.load_prog_binary`
@@ -89,6 +93,10 @@ pub enum GlCallTag {
     UniformMat4fv,
     /// `GlDispatch.create_tex2d`
     CreateTex2d,
+    /// `GlDispatch.create_depth_tex2d`
+    CreateDepthTex2d,
+    /// `GlDispatch.generate_mipmap_2d`
+    GenerateMipmap2d,
     /// `GlDispatch.upload_tex2d`
     UploadTex2d,
     /// `GlDispatch.sub_tex2d`
@@ -165,6 +173,8 @@ pub enum GlCallTag {
     CreateParticleVao,
     /// `GlDispatch.create_chunk_vao`
     CreateChunkVao,
+    /// `GlDispatch.create_terrain_region_vao`
+    CreateTerrainRegionVao,
     /// `GlDispatch.draw_fullscreen`
     DrawFullscreen,
     /// `GlDispatch.draw_fullscreen_blended`
@@ -351,6 +361,69 @@ pub struct MockFboCopyRecord {
     pub h: i32,
 }
 
+/// Recorded validated per-draw-buffer blend call from
+/// `GlDispatch.set_draw_buffer_blend`.
+@derive(Copy, Eq)
+pub struct MockDrawBufferBlendRecord {
+    /// Target MRT draw-buffer slot (`0..7`).
+    pub buf_slot: u32,
+    /// Whether blending was enabled (`enabled != 0`).
+    pub enabled: bool,
+    /// Source RGB blend factor.
+    pub src_rgb: u32,
+    /// Destination RGB blend factor.
+    pub dst_rgb: u32,
+    /// Source alpha blend factor.
+    pub src_a: u32,
+    /// Destination alpha blend factor.
+    pub dst_a: u32,
+}
+
+/// Recorded successful depth texture allocation from
+/// `GlDispatch.create_depth_tex2d`.
+@derive(Copy, Eq)
+pub struct MockDepthTexRecord {
+    /// Allocated texture handle.
+    pub tex: u32,
+    /// Texture width in texels.
+    pub w: i32,
+    /// Texture height in texels.
+    pub h: i32,
+    /// Validated sized internal format (`GL_DEPTH_COMPONENT24`,
+    /// `GL_DEPTH_COMPONENT32F`, or `GL_DEPTH24_STENCIL8`).
+    pub internal_fmt: u32,
+    /// Whether linear filtering (`linear != 0`) was requested.
+    pub linear: bool,
+}
+
+/// Recorded successful shader program compilation from
+/// `GlDispatch.compile_program_geom`.
+@derive(Copy, Eq)
+pub struct MockProgramGeomRecord {
+    /// Allocated program handle.
+    pub prog: u32,
+    /// Vertex shader source length in bytes.
+    pub vsh_len: u64,
+    /// Optional geometry shader source length in bytes (`0` when omitted).
+    pub gsh_len: u64,
+    /// Fragment shader source length in bytes.
+    pub fsh_len: u64,
+    /// `true` when `gsh_len > 0`.
+    pub has_geom: bool,
+}
+
+/// Recorded successful terrain-region VAO creation from
+/// `GlDispatch.create_terrain_region_vao`.
+@derive(Copy, Eq)
+pub struct MockTerrainVaoRecord {
+    /// Allocated VAO handle.
+    pub vao: u32,
+    /// Vertex buffer handle holding 16-byte `TerrainVertex` records.
+    pub vbo: u32,
+    /// Element buffer handle bound to `GL_ELEMENT_ARRAY_BUFFER`.
+    pub ebo: u32,
+}
+
 /// Mutable state recorded and enforced by `MockGlDispatch`.
 pub struct MockGlState {
     /// Currently allocated shader program handles.
@@ -447,6 +520,16 @@ pub struct MockGlState {
     pub uniform_uploads: Vec<MockUniformUpload>,
     /// Recorded validated framebuffer-to-texture-array copies.
     pub fbo_copies: Vec<MockFboCopyRecord>,
+    /// Recorded validated `set_draw_buffer_blend` calls (`buf_slot < 8`).
+    pub draw_buffer_blends: Vec<MockDrawBufferBlendRecord>,
+    /// Recorded successful `create_depth_tex2d` allocations.
+    pub depth_textures: Vec<MockDepthTexRecord>,
+    /// Texture handles passed to validated `generate_mipmap_2d` calls.
+    pub generated_mipmaps: Vec<u32>,
+    /// Recorded successful `compile_program_geom` compilations.
+    pub compiled_geom_programs: Vec<MockProgramGeomRecord>,
+    /// Recorded successful `create_terrain_region_vao` creations.
+    pub terrain_region_vaos: Vec<MockTerrainVaoRecord>,
     /// Internal stack of saved state snapshots.
     priv state_stack: Vec<SavedGlState>,
     /// Internal stack of saved tracked sampler bindings (`0..15`) paired with `state_stack`.
@@ -513,6 +596,11 @@ pub fn MockGlState.with_caps(caps_mask: u32) -> MockGlState {
         name_queries: Vec.new<MockNameQuery>(),
         uniform_uploads: Vec.new<MockUniformUpload>(),
         fbo_copies: Vec.new<MockFboCopyRecord>(),
+        draw_buffer_blends: Vec.new<MockDrawBufferBlendRecord>(),
+        depth_textures: Vec.new<MockDepthTexRecord>(),
+        generated_mipmaps: Vec.new<u32>(),
+        compiled_geom_programs: Vec.new<MockProgramGeomRecord>(),
+        terrain_region_vaos: Vec.new<MockTerrainVaoRecord>(),
         state_stack: Vec.new<SavedGlState>(),
         sampler_stack: Vec.new<[u32; 16]>(),
         pending_pbo: 0u32,
@@ -1031,6 +1119,31 @@ pub layer MockGlDispatch(s: std.sync.Shared<std.sync.Mutex<MockGlState>>): GlDis
         })
     }
 
+    fn set_draw_buffer_blend(
+        buf_slot: u32,
+        enabled: i32,
+        src_rgb: u32,
+        dst_rgb: u32,
+        src_a: u32,
+        dst_a: u32,
+    ) -> i32 {
+        std.sync.Shared.with_mutex<MockGlState, i32>(s, |mut st: MockGlState| -> i32 {
+            st.call_log.push(GlCallTag.SetDrawBufferBlend)
+            if !st.is_ready || buf_slot.to_u64() >= MOCK_MAX_DRAW_BUFFERS {
+                return -1i32
+            }
+            st.draw_buffer_blends.push(MockDrawBufferBlendRecord {
+                buf_slot: buf_slot,
+                enabled: enabled != 0i32,
+                src_rgb: src_rgb,
+                dst_rgb: dst_rgb,
+                src_a: src_a,
+                dst_a: dst_a,
+            })
+            0i32
+        })
+    }
+
     fn clear_color(_r: f32, _g: f32, _b: f32, _a: f32) {
         std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
             st.call_log.push(GlCallTag.ClearColor)
@@ -1060,6 +1173,46 @@ pub layer MockGlDispatch(s: std.sync.Shared<std.sync.Mutex<MockGlState>>): GlDis
         )
         if id == 0u32 && was_injected {
             copy_cstr_into(MOCK_ALLOC_FAIL_LOG, mut err_out)
+        }
+        id
+    }
+
+    fn compile_program_geom(vsh: [u8], gsh: [u8], fsh: [u8], mut log_out: [u8]) -> u32 {
+        if log_out.len() > 0u64 {
+            log_out[0u64] = 0u8
+        }
+        let vsh_len: u64 = vsh.len()
+        let gsh_len: u64 = gsh.len()
+        let fsh_len: u64 = fsh.len()
+        let lens_ok: bool = vsh_len > 0u64
+            && fsh_len > 0u64
+            && vsh_len <= MOCK_I32_MAX_U64
+            && gsh_len <= MOCK_I32_MAX_U64
+            && fsh_len <= MOCK_I32_MAX_U64
+        let (id, was_injected): (u32, bool) = std.sync.Shared.with_mutex<MockGlState, (u32, bool)>(
+            s,
+            |mut st: MockGlState| -> (u32, bool) {
+                st.call_log.push(GlCallTag.CompileProgramGeom)
+                if !lens_ok {
+                    return (0u32, false)
+                }
+                let injected: bool = st.is_ready && st.fail_next_alloc
+                let h: u32 = alloc_handle_u32(mut st)
+                if h != 0u32 {
+                    let _: bool = st.live_programs.insert(h)
+                    st.compiled_geom_programs.push(MockProgramGeomRecord {
+                        prog: h,
+                        vsh_len: vsh_len,
+                        gsh_len: gsh_len,
+                        fsh_len: fsh_len,
+                        has_geom: gsh_len > 0u64,
+                    })
+                }
+                (h, injected)
+            },
+        )
+        if id == 0u32 && was_injected {
+            copy_cstr_into(MOCK_ALLOC_FAIL_LOG, mut log_out)
         }
         id
     }
@@ -1222,6 +1375,41 @@ pub layer MockGlDispatch(s: std.sync.Shared<std.sync.Mutex<MockGlState>>): GlDis
                 let _: bool = st.live_textures.insert(id)
             }
             id
+        })
+    }
+
+    fn create_depth_tex2d(w: i32, h: i32, internal_fmt: u32, linear: i32) -> u32 {
+        let fmt_ok: bool = internal_fmt == GL_DEPTH_COMPONENT24
+            || internal_fmt == GL_DEPTH_COMPONENT32F
+            || internal_fmt == GL_DEPTH24_STENCIL8
+        std.sync.Shared.with_mutex<MockGlState, u32>(s, |mut st: MockGlState| -> u32 {
+            st.call_log.push(GlCallTag.CreateDepthTex2d)
+            if w <= 0i32 || h <= 0i32 || !fmt_ok {
+                return 0u32
+            }
+            let id: u32 = alloc_handle_u32(mut st)
+            if id != 0u32 {
+                let _: bool = st.live_textures.insert(id)
+                st.depth_textures.push(MockDepthTexRecord {
+                    tex: id,
+                    w: w,
+                    h: h,
+                    internal_fmt: internal_fmt,
+                    linear: linear != 0i32,
+                })
+            }
+            id
+        })
+    }
+
+    fn generate_mipmap_2d(tex: u32) -> i32 {
+        std.sync.Shared.with_mutex<MockGlState, i32>(s, |mut st: MockGlState| -> i32 {
+            st.call_log.push(GlCallTag.GenerateMipmap2d)
+            if !st.is_ready || tex == 0u32 {
+                return -1i32
+            }
+            st.generated_mipmaps.push(tex)
+            0i32
         })
     }
 
@@ -1746,6 +1934,25 @@ pub layer MockGlDispatch(s: std.sync.Shared<std.sync.Mutex<MockGlState>>): GlDis
             let id: u32 = alloc_handle_u32(mut st)
             if id != 0u32 {
                 let _: bool = st.live_vaos.insert(id)
+            }
+            id
+        })
+    }
+
+    fn create_terrain_region_vao(vbo: u32, ebo: u32) -> u32 {
+        std.sync.Shared.with_mutex<MockGlState, u32>(s, |mut st: MockGlState| -> u32 {
+            st.call_log.push(GlCallTag.CreateTerrainRegionVao)
+            if vbo == 0u32 || ebo == 0u32 {
+                return 0u32
+            }
+            let id: u32 = alloc_handle_u32(mut st)
+            if id != 0u32 {
+                let _: bool = st.live_vaos.insert(id)
+                st.terrain_region_vaos.push(MockTerrainVaoRecord {
+                    vao: id,
+                    vbo: vbo,
+                    ebo: ebo,
+                })
             }
             id
         })
