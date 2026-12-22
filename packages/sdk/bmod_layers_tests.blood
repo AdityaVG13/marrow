@@ -1651,3 +1651,505 @@ test "bmod_layers_narrow_provide_matches_emit_bmod_entry_shim_syntax" {
     assert mock_call_count(s) == 2u64
     std.sync.Shared.release_mutex(move s)
 }
+
+// ---------------------------------------------------------------------------
+// 7. Stack-backed cfg_str, string-pair, and hovered_ingredient paths & parity
+// ---------------------------------------------------------------------------
+
+priv fn za_write_opt_str_bytes(data: [u8], mut out: [u8]) -> i32 {
+    let need: u64 = 5u64 + data.len()
+    if out.len() < need {
+        return abi_vtable.SVC_ERR_TOO_SMALL
+    }
+    out[0u64] = 1u8
+    wire.put_u32_le(mut out, 1u64, data.len().to_u32())
+    if data.len() > 0u64 {
+        let _: u64 = copy_bytes_into(data, mut out[5u64..need])
+    }
+    need.to_i32()
+}
+
+priv layer ZeroAllocCfgInvoker(): VtableInvoker {
+    fn call(_ctx: VtableCallCtx, _svc_id: u32, op: u32, in_bytes: [u8], mut out: [u8]) -> i32 {
+        if op == OP_SAVE_CFG_SET || op == OP_UI_TOOLTIP {
+            return abi_vtable.SVC_ERR_OK
+        }
+        if op == OP_UI_HOVERED_INGREDIENT || op == OP_CORE_COMMAND_TEXT {
+            if out.len() < 1u64 {
+                return abi_vtable.SVC_ERR_TOO_SMALL
+            }
+            out[0u64] = 0u8
+            return 1i32
+        }
+        if op != OP_CORE_CFG_GET_STR && op != OP_SAVE_CFG_GET {
+            return abi_vtable.SVC_ERR_UNKNOWN_OP
+        }
+        let .Some(klen_u32) = prim.read_u32_le(in_bytes, 0u64) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let klen: u64 = klen_u32.to_u64()
+        if !prim.has_range(in_bytes.len(), 4u64, klen) {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let key: [u8] = in_bytes[4u64..(4u64 + klen)]
+        if klen == 256u64 {
+            return za_write_opt_str_bytes("1", mut out)
+        }
+        if std.slice.eq<u8>(key, "k.missing") {
+            out[0u64] = 0u8
+            return 1i32
+        }
+        if std.slice.eq<u8>(key, "k.empty") {
+            return za_write_opt_str_bytes("", mut out)
+        }
+        if std.slice.eq<u8>(key, "k.zero") {
+            return za_write_opt_str_bytes("0", mut out)
+        }
+        if std.slice.eq<u8>(key, "k.one") {
+            return za_write_opt_str_bytes("1", mut out)
+        }
+        if std.slice.eq<u8>(key, "k.true") {
+            return za_write_opt_str_bytes("true", mut out)
+        }
+        if std.slice.eq<u8>(key, "k.false") {
+            return za_write_opt_str_bytes("false", mut out)
+        }
+        if std.slice.eq<u8>(key, "k.same") {
+            return za_write_opt_str_bytes("en_us", mut out)
+        }
+        if std.slice.eq<u8>(key, "k.same_long") {
+            return za_write_opt_str_bytes("a_static_fallback_string_exceeding_twenty_three_bytes", mut out)
+        }
+        if std.slice.eq<u8>(key, "k.short_utf8") {
+            let raw: [u8; 5] = ['o', 'k', 0xE2u8, 0x98u8, 0x83u8]
+            return za_write_opt_str_bytes(raw, mut out)
+        }
+        if std.slice.eq<u8>(key, "k.bad_utf8") {
+            let raw: [u8; 2] = [0xFFu8, 0xFEu8]
+            return za_write_opt_str_bytes(raw, mut out)
+        }
+        out[0u64] = 0u8
+        1i32
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bmod_zero_alloc_cfg_paths(key_256: str) -> bool {
+    let ctx: VtableCallCtx = mock_ctx(abi_vtable.SVC_ALL_MASK)
+    let ok: bool = true
+    provide { marrow.VtableInvoker = ZeroAllocCfgInvoker() } {
+        provide {
+            marrow.Core = BmodCoreLayer(ctx),
+            marrow.UiV2 = BmodUiLayer(ctx),
+            marrow.Save = BmodSaveLayer(ctx),
+        } {
+            if Core.cfg_get_str("k.missing", "") != "" { ok = false }
+            if Core.cfg_get_str("k.missing", "en_us") != "en_us" { ok = false }
+            if Core.cfg_get_str("k.empty", "fallback") != "" { ok = false }
+            if Core.cfg_get_str("k.zero", "1") != "0" { ok = false }
+            if Core.cfg_get_str("k.one", "0") != "1" { ok = false }
+            if Core.cfg_get_str("k.true", "false") != "true" { ok = false }
+            if Core.cfg_get_str("k.false", "true") != "false" { ok = false }
+            if Core.cfg_get_str("k.same", "en_us") != "en_us" { ok = false }
+            if Core.cfg_get_str("k.short_utf8", "fb") != "ok\u{2603}" { ok = false }
+            if Core.cfg_get_str("k.bad_utf8", "safe_fb") != "safe_fb" { ok = false }
+            if Core.cfg_get_str(key_256, "") != "1" { ok = false }
+            if Save.cfg_get("k.missing", "0") != "0" { ok = false }
+            if Save.cfg_get("k.true", "false") != "true" { ok = false }
+            Save.cfg_set("hud.hidden", "1")
+            UiV2.tooltip("tip.id", "Iron Ingot")
+            if UiV2.hovered_ingredient().is_some() { ok = false }
+            if Core.command_text() != "" { ok = false }
+        }
+    }
+    ok
+}
+
+test "bmod_layers_cfg_str_zero_alloc_hot_paths" {
+    let key_256: str = make_repeated_str("k", 256u64)
+    assert bmod_zero_alloc_cfg_paths(key_256)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bmod_zero_alloc_long_static_fb_probe() -> bool {
+    let ctx: VtableCallCtx = mock_ctx(abi_vtable.SVC_ALL_MASK)
+    let long_lit: str = "a_static_fallback_string_exceeding_twenty_three_bytes"
+    provide { marrow.VtableInvoker = ZeroAllocCfgInvoker() } {
+        provide { marrow.Core = BmodCoreLayer(ctx) } {
+            Core.cfg_get_str("k.missing", long_lit) == long_lit
+                && Core.cfg_get_str("k.same_long", long_lit) == long_lit
+        }
+    }
+}
+
+priv struct ProbeCall {
+    priv in_bytes: Vec<u8>
+    priv out_cap: u64
+}
+
+priv struct ProbeState {
+    priv calls: Vec<ProbeCall>
+    priv reply: Vec<u8>
+    priv return_len_mode: bool
+    priv poison_tail: bool
+    priv use_force_rc: bool
+    priv force_rc: i32
+    priv force_oob_rc: bool
+}
+
+priv fn probe_state_new() -> std.sync.Shared<std.sync.Mutex<ProbeState>> {
+    std.sync.Shared.new_mutex<ProbeState>(ProbeState {
+        calls: Vec.new<ProbeCall>()
+        reply: Vec.new<u8>()
+        return_len_mode: true
+        poison_tail: false
+        use_force_rc: false
+        force_rc: abi_vtable.SVC_ERR_OK
+        force_oob_rc: false
+    })
+}
+
+priv fn probe_reset(s: std.sync.Shared<std.sync.Mutex<ProbeState>>, reply: [u8], len_mode: bool, poison: bool) {
+    std.sync.Shared.with_mutex<ProbeState, ()>(s, |mut st: ProbeState| {
+        st.calls.clear()
+        st.reply = copy_slice_to_vec(reply)
+        st.return_len_mode = len_mode
+        st.poison_tail = poison
+        st.use_force_rc = false
+        st.force_rc = abi_vtable.SVC_ERR_OK
+        st.force_oob_rc = false
+    })
+}
+
+priv fn probe_set_rc(s: std.sync.Shared<std.sync.Mutex<ProbeState>>, use_force: bool, rc: i32, oob: bool) {
+    std.sync.Shared.with_mutex<ProbeState, ()>(s, |mut st: ProbeState| {
+        st.calls.clear()
+        st.use_force_rc = use_force
+        st.force_rc = rc
+        st.force_oob_rc = oob
+    })
+}
+
+priv fn probe_call_count(s: std.sync.Shared<std.sync.Mutex<ProbeState>>) -> u64 {
+    std.sync.Shared.with_mutex<ProbeState, u64>(s, |mut st: ProbeState| -> u64 {
+        st.calls.len()
+    })
+}
+
+priv fn probe_out_cap(s: std.sync.Shared<std.sync.Mutex<ProbeState>>, idx: u64) -> u64 {
+    std.sync.Shared.with_mutex<ProbeState, u64>(s, |mut st: ProbeState| -> u64 {
+        st.calls[idx].out_cap
+    })
+}
+
+priv fn probe_req_matches(s: std.sync.Shared<std.sync.Mutex<ProbeState>>, idx: u64, expected: [u8]) -> bool {
+    std.sync.Shared.with_mutex<ProbeState, bool>(s, |mut st: ProbeState| -> bool {
+        std.slice.eq<u8>(st.calls[idx].in_bytes.view_of(), expected)
+    })
+}
+
+priv struct ProbePlan {
+    priv reply: Vec<u8>
+    priv return_len_mode: bool
+    priv poison_tail: bool
+    priv use_force_rc: bool
+    priv force_rc: i32
+    priv force_oob_rc: bool
+}
+
+priv layer ProbeInvoker(state: std.sync.Shared<std.sync.Mutex<ProbeState>>): VtableInvoker {
+    fn call(_ctx: VtableCallCtx, _svc_id: u32, _op: u32, in_bytes: [u8], mut out: [u8]) -> i32 {
+        let cap: u64 = out.len()
+        let req_copy: Vec<u8> = copy_slice_to_vec(in_bytes)
+        let plan: ProbePlan = std.sync.Shared.with_mutex<ProbeState, ProbePlan>(state, |mut st: ProbeState| -> ProbePlan {
+            st.calls.push(ProbeCall {
+                in_bytes: copy_slice_to_vec(req_copy.view_of())
+                out_cap: cap
+            })
+            ProbePlan {
+                reply: copy_slice_to_vec(st.reply.view_of())
+                return_len_mode: st.return_len_mode
+                poison_tail: st.poison_tail
+                use_force_rc: st.use_force_rc
+                force_rc: st.force_rc
+                force_oob_rc: st.force_oob_rc
+            }
+        })
+        if plan.use_force_rc {
+            return plan.force_rc
+        }
+        if plan.force_oob_rc {
+            return (cap + 1u64).to_i32()
+        }
+        if cap < plan.reply.len() {
+            return abi_vtable.SVC_ERR_TOO_SMALL
+        }
+        let n: u64 = copy_bytes_into(plan.reply.view_of(), mut out)
+        if plan.poison_tail {
+            let i: u64 = n
+            while i < cap {
+                out[i] = 0xABu8
+                i += 1u64
+            }
+        }
+        if plan.return_len_mode { n.to_i32() } else { abi_vtable.SVC_ERR_OK }
+    }
+}
+
+priv fn make_raw_opt_str_reply(raw: [u8]) -> Vec<u8> {
+    let w: prim.ByteWriter = prim.ByteWriter.with_capacity(5u64 + raw.len())
+    w.push_u8(1u8)
+    w.push_u32_le(raw.len().to_u32())
+    w.push_bytes(raw)
+    w.into_vec()
+}
+
+priv fn make_probe_item(id: str) -> ItemView {
+    ItemView {
+        id: id.clone()
+        nbt_hash: 0u64
+        count: 1u32
+        max_damage: 0u32
+        damage: 0u32
+        cooldown01: 0.0f32
+        glint: false
+        is_fluid: false
+        key: 0u64
+        count_i64: 1i64
+    }
+}
+
+test "bmod_layers_cfg_str_stack_boundaries_and_parity" {
+    let s = probe_state_new()
+    defer std.sync.Shared.release_mutex(move s)
+    let ctx: VtableCallCtx = mock_ctx(abi_vtable.SVC_ALL_MASK)
+
+    // 1. Exact request byte-for-byte parity across stack (<= 264 B) and heap (> 264 B) paths.
+    let key_256: str = make_repeated_str("a", 256u64)
+    let key_257: str = make_repeated_str("b", 257u64)
+    let key_600: str = make_repeated_str("c", 600u64)
+    let fb_300: str = make_repeated_str("d", 300u64)
+    let pair_keys: [str; 7] = ["", "hud.hidden", "utf8.\u{2603}", key_256.clone(), key_256.clone(), key_257.clone(), key_600.clone()]
+    let pair_fbs: [str; 7] = ["", "0", "fb.\u{00E9}", "", "fb", "", fb_300.clone()]
+    let absent_rep: Vec<u8> = encode_opt_str_resp(.None)
+    let pi: u64 = 0u64
+    while pi < 7u64 {
+        let k: str = pair_keys[pi].clone()
+        let fb: str = pair_fbs[pi].clone()
+        let expected: Vec<u8> = encode_str_pair_req(k, fb)
+        probe_reset(s, absent_rep.view_of(), true, false)
+        provide { marrow.VtableInvoker = ProbeInvoker(s) } {
+            provide { marrow.Core = BmodCoreLayer(ctx) } {
+                assert Core.cfg_get_str(k, fb) == fb
+            }
+        }
+        assert probe_call_count(s) == 1u64
+        assert probe_out_cap(s, 0u64) == 517u64
+        assert probe_req_matches(s, 0u64, expected.view_of())
+
+        probe_reset(s, absent_rep.view_of(), true, false)
+        provide { marrow.VtableInvoker = ProbeInvoker(s) } {
+            provide { marrow.Save = BmodSaveLayer(ctx) } {
+                assert Save.cfg_get(k, fb) == fb
+            }
+        }
+        assert probe_call_count(s) == 1u64
+        assert probe_req_matches(s, 0u64, expected.view_of())
+
+        probe_reset(s, "", true, false)
+        provide { marrow.VtableInvoker = ProbeInvoker(s) } {
+            provide { marrow.Save = BmodSaveLayer(ctx), marrow.UiV2 = BmodUiLayer(ctx) } {
+                Save.cfg_set(k, fb)
+                UiV2.tooltip(k, fb)
+            }
+        }
+        assert probe_call_count(s) == 2u64
+        assert probe_req_matches(s, 0u64, expected.view_of())
+        assert probe_req_matches(s, 1u64, expected.view_of())
+        pi += 1u64
+    }
+
+    // 2. Response stack boundaries: 507 B, 512 B (exact 517 B wire fit), 513 B (overflow -> 1024 B), 1100 B (-> 2048 B).
+    let v_utf8: str = "caf\u{00E9}-\u{2603}-\u{1F525}-value"
+    let v_507: str = make_repeated_str("x", 507u64)
+    let v_512: str = make_repeated_str("y", 512u64)
+    let v_513: str = make_repeated_str("z", 513u64)
+    let v_1100: str = make_repeated_str("w", 1100u64)
+    let r507: Vec<u8> = encode_opt_str_resp(.Some(v_507.clone()))
+    let r512: Vec<u8> = encode_opt_str_resp(.Some(v_512.clone()))
+    let r513: Vec<u8> = encode_opt_str_resp(.Some(v_513.clone()))
+    let r1100: Vec<u8> = encode_opt_str_resp(.Some(v_1100.clone()))
+    let static_vals: [str; 6] = ["", "0", "1", "true", "false", v_utf8]
+    let mi: u64 = 0u64
+    while mi < 2u64 {
+        let len_mode: bool = mi == 0u64
+        let poison: bool = !len_mode
+        let si: u64 = 0u64
+        while si < 6u64 {
+            let want: str = static_vals[si].clone()
+            let rep: Vec<u8> = encode_opt_str_resp(.Some(want.clone()))
+            probe_reset(s, rep.view_of(), len_mode, poison)
+            provide { marrow.VtableInvoker = ProbeInvoker(s) } {
+                provide { marrow.Core = BmodCoreLayer(ctx) } {
+                    assert Core.cfg_get_str("k", "other_default") == want
+                }
+            }
+            assert probe_call_count(s) == 1u64
+            assert probe_out_cap(s, 0u64) == 517u64
+            si += 1u64
+        }
+
+        // Absent with poisoned tail in SVC_ERR_OK mode.
+        probe_reset(s, absent_rep.view_of(), len_mode, poison)
+        provide { marrow.VtableInvoker = ProbeInvoker(s) } {
+            provide { marrow.Core = BmodCoreLayer(ctx) } {
+                assert Core.cfg_get_str("k", "fb_val") == "fb_val"
+            }
+        }
+        assert probe_call_count(s) == 1u64
+
+        // 507 B payload (512 B wire) -> single stack call.
+        probe_reset(s, r507.view_of(), len_mode, poison)
+        provide { marrow.VtableInvoker = ProbeInvoker(s) } {
+            provide { marrow.Core = BmodCoreLayer(ctx) } {
+                assert Core.cfg_get_str("k", "fb") == v_507
+            }
+        }
+        assert probe_call_count(s) == 1u64
+        assert probe_out_cap(s, 0u64) == 517u64
+
+        // 512 B payload (517 B wire) -> exact stack boundary, single call.
+        probe_reset(s, r512.view_of(), len_mode, poison)
+        provide { marrow.VtableInvoker = ProbeInvoker(s) } {
+            provide { marrow.Core = BmodCoreLayer(ctx) } {
+                assert Core.cfg_get_str("k", "fb") == v_512
+            }
+        }
+        assert probe_call_count(s) == 1u64
+        assert probe_out_cap(s, 0u64) == 517u64
+
+        // 513 B payload (518 B wire) -> overflows stack (517), retries on heap (1024).
+        probe_reset(s, r513.view_of(), len_mode, poison)
+        provide { marrow.VtableInvoker = ProbeInvoker(s) } {
+            provide { marrow.Core = BmodCoreLayer(ctx) } {
+                assert Core.cfg_get_str("k", "fb") == v_513
+            }
+        }
+        assert probe_call_count(s) == 2u64
+        assert probe_out_cap(s, 0u64) == 517u64
+        assert probe_out_cap(s, 1u64) == 1024u64
+
+        // 1100 B payload (1105 B wire) -> 517 -> 1024 -> 2048.
+        probe_reset(s, r1100.view_of(), len_mode, poison)
+        provide { marrow.VtableInvoker = ProbeInvoker(s) } {
+            provide { marrow.Save = BmodSaveLayer(ctx) } {
+                assert Save.cfg_get("k", "fb") == v_1100
+            }
+        }
+        assert probe_call_count(s) == 3u64
+        assert probe_out_cap(s, 0u64) == 517u64
+        assert probe_out_cap(s, 1u64) == 1024u64
+        assert probe_out_cap(s, 2u64) == 2048u64
+
+        mi += 1u64
+    }
+
+    // 3. Invalid UTF-8 (short stack path and overflowing heap path) returns default safely.
+    let bad_ff: [u8; 2] = [0xFFu8, 0xFEu8]
+    let bad_overlong: [u8; 2] = [0xC0u8, 0xAFu8]
+    let bad_trunc3: [u8; 2] = [0xE2u8, 0x98u8]
+    let bad_long: Vec<u8> = Vec.filled<u8>(600u64, 'a')
+    bad_long[599u64] = 0xFFu8
+    let r_bad_ff: Vec<u8> = make_raw_opt_str_reply(bad_ff)
+    let r_bad_ov: Vec<u8> = make_raw_opt_str_reply(bad_overlong)
+    let r_bad_t3: Vec<u8> = make_raw_opt_str_reply(bad_trunc3)
+    let r_bad_lg: Vec<u8> = make_raw_opt_str_reply(bad_long.view_of())
+    let bad_replies: [Vec<u8>; 4] = [move r_bad_ff, move r_bad_ov, move r_bad_t3, move r_bad_lg]
+    let bi: u64 = 0u64
+    while bi < 4u64 {
+        probe_reset(s, bad_replies[bi].view_of(), true, false)
+        provide { marrow.VtableInvoker = ProbeInvoker(s) } {
+            provide { marrow.Core = BmodCoreLayer(ctx) } {
+                assert Core.cfg_get_str("k", "utf8_fb") == "utf8_fb"
+            }
+        }
+        bi += 1u64
+    }
+
+    // 4. Truncated framing, unknown tag, negative rc, and OOB positive rc return default.
+    let bad_empty: [u8; 0] = []
+    let bad_tag_only: [u8; 1] = [1u8]
+    let bad_tag_val: [u8; 5] = [2u8, 0u8, 0u8, 0u8, 0u8]
+    let bad_short_pay: [u8; 6] = [1u8, 4u8, 0u8, 0u8, 0u8, 'a']
+    probe_reset(s, bad_empty, true, false)
+    provide { marrow.VtableInvoker = ProbeInvoker(s) } {
+        provide { marrow.Core = BmodCoreLayer(ctx) } {
+            assert Core.cfg_get_str("k", "fb") == "fb"
+        }
+    }
+    probe_reset(s, bad_tag_only, true, false)
+    provide { marrow.VtableInvoker = ProbeInvoker(s) } {
+        provide { marrow.Core = BmodCoreLayer(ctx) } {
+            assert Core.cfg_get_str("k", "fb") == "fb"
+        }
+    }
+    probe_reset(s, bad_tag_val, true, false)
+    provide { marrow.VtableInvoker = ProbeInvoker(s) } {
+        provide { marrow.Core = BmodCoreLayer(ctx) } {
+            assert Core.cfg_get_str("k", "fb") == "fb"
+        }
+    }
+    probe_reset(s, bad_short_pay, true, false)
+    provide { marrow.VtableInvoker = ProbeInvoker(s) } {
+        provide { marrow.Core = BmodCoreLayer(ctx) } {
+            assert Core.cfg_get_str("k", "fb") == "fb"
+        }
+    }
+    probe_set_rc(s, true, abi_vtable.SVC_ERR_BAD_ARG, false)
+    provide { marrow.VtableInvoker = ProbeInvoker(s) } {
+        provide { marrow.Core = BmodCoreLayer(ctx) } {
+            assert Core.cfg_get_str("k", "err_fb") == "err_fb"
+        }
+    }
+    probe_set_rc(s, false, 0i32, true)
+    provide { marrow.VtableInvoker = ProbeInvoker(s) } {
+        provide { marrow.Core = BmodCoreLayer(ctx) } {
+            assert Core.cfg_get_str("k", "oob_fb") == "oob_fb"
+        }
+    }
+
+    // 5. UiV2.hovered_ingredient stack boundary: 209 B ID (1 + 46 + 209 = 256 B) vs 210 B ID (257 B -> 512 B).
+    let item_209: ItemView = make_probe_item(make_repeated_str("i", 209u64))
+    let enc_209: Vec<u8> = encode_opt_item_view_resp(.Some(item_209))
+    assert enc_209.len() == 256u64
+    probe_reset(s, enc_209.view_of(), true, false)
+    provide { marrow.VtableInvoker = ProbeInvoker(s) } {
+        provide { marrow.UiV2 = BmodUiLayer(ctx) } {
+            match UiV2.hovered_ingredient() {
+                .Some(got) => { assert got.id.len() == 209u64 },
+                .None => { assert false },
+            }
+        }
+    }
+    assert probe_call_count(s) == 1u64
+    assert probe_out_cap(s, 0u64) == 256u64
+
+    let item_210: ItemView = make_probe_item(make_repeated_str("j", 210u64))
+    let enc_210: Vec<u8> = encode_opt_item_view_resp(.Some(item_210))
+    assert enc_210.len() == 257u64
+    probe_reset(s, enc_210.view_of(), true, false)
+    provide { marrow.VtableInvoker = ProbeInvoker(s) } {
+        provide { marrow.UiV2 = BmodUiLayer(ctx) } {
+            match UiV2.hovered_ingredient() {
+                .Some(got) => { assert got.id.len() == 210u64 },
+                .None => { assert false },
+            }
+        }
+    }
+    assert probe_call_count(s) == 2u64
+    assert probe_out_cap(s, 0u64) == 256u64
+    assert probe_out_cap(s, 1u64) == 512u64
+
+    // 6. Verify static fallback > 23 B behavior.
+    assert bmod_zero_alloc_long_static_fb_probe()
+}

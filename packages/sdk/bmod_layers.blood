@@ -602,10 +602,8 @@ priv fn bmod_call_dyn(
             if written > buf.len() {
                 return .None
             }
-            if written == buf.len() {
-                return .Some(move buf)
-            }
-            return .Some(copy_slice_to_vec(buf.view_of()[0u64..written]))
+            buf.truncate(written)
+            return .Some(move buf)
         }
     }
     .None
@@ -635,6 +633,104 @@ priv fn bmod_call_i64(ctx: VtableCallCtx, svc_id: u32, op: u32, in_bytes: [u8]) 
     decode_i64_resp(out[0u64..n]) ?? 0i64
 }
 
+priv fn bmod_encode_str_pair_into(mut dst: [u8], a: str, b: str) -> Option<u64> {
+    let ba: [u8] = a
+    let bb: [u8] = b
+    if dst.len() < 8u64 || ba.len() > dst.len() - 8u64 || bb.len() > dst.len() - 8u64 - ba.len() {
+        return .None
+    }
+    let a_len: u64 = ba.len()
+    let b_len: u64 = bb.len()
+    wire.put_u32_le(mut dst, 0u64, a_len.to_u32())
+    if a_len > 0u64 {
+        let _: u64 = copy_bytes_into(ba, mut dst[4u64..(4u64 + a_len)])
+    }
+    let b_off: u64 = 4u64 + a_len
+    wire.put_u32_le(mut dst, b_off, b_len.to_u32())
+    if b_len > 0u64 {
+        let _: u64 = copy_bytes_into(bb, mut dst[(b_off + 4u64)..(b_off + 4u64 + b_len)])
+    }
+    .Some(b_off + 4u64 + b_len)
+}
+
+priv fn bmod_call_void_str_pair(
+    ctx: VtableCallCtx,
+    svc_id: u32,
+    op: u32,
+    a: str,
+    b: str,
+) needs { VtableInvoker } {
+    if !bmod_can_call(ctx, svc_id) {
+        return
+    }
+    // Fits two 4-byte length headers plus 256 payload bytes on the stack without heap allocation.
+    let stack_req: [u8; 264] = [0u8; 264]
+    match bmod_encode_str_pair_into(mut stack_req, a, b) {
+        .Some(req_len) => bmod_call_void(ctx, svc_id, op, stack_req[0u64..req_len]),
+        .None => {
+            let req: Vec<u8> = encode_str_pair_req(a, b)
+            bmod_call_void(ctx, svc_id, op, req.view_of())
+        },
+    }
+}
+
+priv fn bmod_decode_opt_str_or_fallback(src: [u8], fallback: str) -> str {
+    let r: prim.ByteReader = prim.ByteReader.new(src)
+    let .Some(tag) = r.read_u8() else { return fallback.clone() }
+    if tag != 1u8 {
+        return fallback.clone()
+    }
+    let .Some(n_u32) = r.read_u32_le() else { return fallback.clone() }
+    let .Some(raw) = r.take(n_u32.to_u64()) else { return fallback.clone() }
+    let n: u64 = raw.len()
+    if n == 0u64 {
+        return ""
+    }
+    if n == 1u64 {
+        if raw[0u64] == '0' {
+            return "0"
+        }
+        if raw[0u64] == '1' {
+            return "1"
+        }
+    } else if n == 4u64 && std.slice.eq<u8>(raw, "true") {
+        return "true"
+    } else if n == 5u64 && std.slice.eq<u8>(raw, "false") {
+        return "false"
+    }
+    let fb: [u8] = fallback
+    if n == fb.len() && std.slice.eq<u8>(raw, fb) {
+        return fallback.clone()
+    }
+    utf8_from_slice(raw) ?? fallback.clone()
+}
+
+priv fn bmod_call_opt_str_with_buf(
+    ctx: VtableCallCtx,
+    svc_id: u32,
+    op: u32,
+    req_bytes: [u8],
+    fallback: str,
+    mut stack_out: [u8],
+    retry_cap: u64,
+) -> str needs { VtableInvoker } {
+    let rc: i32 = bmod_invoke(ctx, svc_id, op, req_bytes, mut stack_out)
+    if rc == abi_vtable.SVC_ERR_TOO_SMALL {
+        let .Some(resp) = bmod_call_dyn(ctx, svc_id, op, req_bytes, retry_cap) else {
+            return fallback.clone()
+        }
+        return bmod_decode_opt_str_or_fallback(resp.view_of(), fallback)
+    }
+    if rc < 0i32 {
+        return fallback.clone()
+    }
+    let used: u64 = if rc == 0i32 { stack_out.len() } else { rc.to_u64() }
+    if used > stack_out.len() {
+        return fallback.clone()
+    }
+    bmod_decode_opt_str_or_fallback(stack_out[0u64..used], fallback)
+}
+
 priv fn bmod_call_cfg_str(
     ctx: VtableCallCtx,
     svc_id: u32,
@@ -645,14 +741,32 @@ priv fn bmod_call_cfg_str(
     if !bmod_can_call(ctx, svc_id) {
         return fallback.clone()
     }
-    let req: Vec<u8> = encode_str_pair_req(key, fallback)
-    let .Some(resp) = bmod_call_dyn(ctx, svc_id, op, req.view_of(), BMOD_DYN_INIT_BYTES) else {
-        return fallback.clone()
-    }
-    let .Some(inner) = decode_opt_str_resp(resp.view_of()) else { return fallback.clone() }
-    match inner {
-        .Some(v) => v,
-        .None => fallback.clone(),
+    // Fits two 4-byte length headers plus 256 request bytes on the stack (264 B total).
+    let stack_req: [u8; 264] = [0u8; 264]
+    // Fits 1-byte tag + 4-byte length + 512 value bytes on the stack (517 B total).
+    let stack_out: [u8; 517] = [0u8; 517]
+    match bmod_encode_str_pair_into(mut stack_req, key, fallback) {
+        .Some(req_len) => bmod_call_opt_str_with_buf(
+            ctx,
+            svc_id,
+            op,
+            stack_req[0u64..req_len],
+            fallback,
+            mut stack_out,
+            1024u64,
+        ),
+        .None => {
+            let req: Vec<u8> = encode_str_pair_req(key, fallback)
+            bmod_call_opt_str_with_buf(
+                ctx,
+                svc_id,
+                op,
+                req.view_of(),
+                fallback,
+                mut stack_out,
+                1024u64,
+            )
+        },
     }
 }
 
@@ -973,27 +1087,7 @@ pub layer BmodCoreLayer(ctx: VtableCallCtx): Core needs { VtableInvoker } {
         }
         // Fits 1-byte tag + 4-byte length + full wire.STATUS_MAX_BYTES (764 B) without heap allocation.
         let stack_out: [u8; 769] = [0u8; 769]
-        let rc: i32 = bmod_invoke(ctx, abi_vtable.SVC_CORE, OP_CORE_COMMAND_TEXT, "", mut stack_out)
-        if rc == abi_vtable.SVC_ERR_TOO_SMALL {
-            let .Some(resp) = bmod_call_dyn(ctx, abi_vtable.SVC_CORE, OP_CORE_COMMAND_TEXT, "", 1024u64) else {
-                return ""
-            }
-            return match decode_opt_str_resp(resp.view_of()) {
-                .Some(.Some(v)) => v,
-                _ => "",
-            }
-        }
-        if rc < 0i32 {
-            return ""
-        }
-        let used: u64 = if rc == 0i32 { stack_out.len() } else { rc.to_u64() }
-        if used > stack_out.len() {
-            return ""
-        }
-        match decode_opt_str_resp(stack_out[0u64..used]) {
-            .Some(.Some(v)) => v,
-            _ => "",
-        }
+        bmod_call_opt_str_with_buf(ctx, abi_vtable.SVC_CORE, OP_CORE_COMMAND_TEXT, "", "", mut stack_out, 1024u64)
     }
     fn cancel_event() {
         if !bmod_can_call(ctx, abi_vtable.SVC_CORE) {
@@ -1436,11 +1530,23 @@ pub layer BmodUiLayer(ctx: VtableCallCtx): UiV2 needs { VtableInvoker } {
         if !bmod_can_call(ctx, abi_vtable.SVC_UI) {
             return .None
         }
-        let .Some(resp) = bmod_call_dyn(ctx, abi_vtable.SVC_UI, OP_UI_HOVERED_INGREDIENT, "", BMOD_DYN_INIT_BYTES) else {
+        // Fits absent replies (1 B) and ItemView replies with IDs up to 209 B on the stack.
+        let stack_out: [u8; 256] = [0u8; 256]
+        let rc: i32 = bmod_invoke(ctx, abi_vtable.SVC_UI, OP_UI_HOVERED_INGREDIENT, "", mut stack_out)
+        if rc == abi_vtable.SVC_ERR_TOO_SMALL {
+            let .Some(resp) = bmod_call_dyn(ctx, abi_vtable.SVC_UI, OP_UI_HOVERED_INGREDIENT, "", 512u64) else {
+                return .None
+            }
+            return decode_opt_item_view_resp(resp.view_of()) ?? .None
+        }
+        if rc < 0i32 {
             return .None
         }
-        let .Some(inner) = decode_opt_item_view_resp(resp.view_of()) else { return .None }
-        inner
+        let used: u64 = if rc == 0i32 { stack_out.len() } else { rc.to_u64() }
+        if used > stack_out.len() {
+            return .None
+        }
+        decode_opt_item_view_resp(stack_out[0u64..used]) ?? .None
     }
     fn exclusions(mut out: [Rect]) -> u32 {
         if !bmod_can_call(ctx, abi_vtable.SVC_UI) || out.len() == 0u64 {
@@ -1562,11 +1668,7 @@ pub layer BmodUiLayer(ctx: VtableCallCtx): UiV2 needs { VtableInvoker } {
         decode_rect(out[0u64..n]) ?? bmod_rect_zero()
     }
     fn tooltip(id: str, text: str) {
-        if !bmod_can_call(ctx, abi_vtable.SVC_UI) {
-            return
-        }
-        let req: Vec<u8> = encode_str_pair_req(id, text)
-        bmod_call_void(ctx, abi_vtable.SVC_UI, OP_UI_TOOLTIP, req.view_of())
+        bmod_call_void_str_pair(ctx, abi_vtable.SVC_UI, OP_UI_TOOLTIP, id, text)
     }
     fn scroll_offset(id: str, area: Rect, content_h: f32, view_h: f32, step_px: f32) -> f32 {
         if !bmod_can_call(ctx, abi_vtable.SVC_UI) {
@@ -2295,11 +2397,7 @@ pub layer BmodSaveLayer(ctx: VtableCallCtx): Save needs { VtableInvoker } {
         bmod_call_cfg_str(ctx, abi_vtable.SVC_SAVE, OP_SAVE_CFG_GET, key, fallback)
     }
     fn cfg_set(key: str, val: str) {
-        if !bmod_can_call(ctx, abi_vtable.SVC_SAVE) {
-            return
-        }
-        let req: Vec<u8> = encode_str_pair_req(key, val)
-        bmod_call_void(ctx, abi_vtable.SVC_SAVE, OP_SAVE_CFG_SET, req.view_of())
+        bmod_call_void_str_pair(ctx, abi_vtable.SVC_SAVE, OP_SAVE_CFG_SET, key, val)
     }
 }
 
