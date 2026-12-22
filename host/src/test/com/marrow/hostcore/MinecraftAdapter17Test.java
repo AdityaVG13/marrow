@@ -187,6 +187,7 @@ public final class MinecraftAdapter17Test {
             testV15CloudsF1LatchAndHideGuiRetry(tmpRoot);
             testV20JeiDefaultsSenderDeferralAndServerRef(tmpRoot);
             testV29VesselReadersRenderDistAndCleanup(tmpRoot);
+            testV46CommandExecAndEffectSync(tmpRoot);
 
             System.out.println("[MinecraftAdapter17Test] ALL PASS (" + checks + " checks, java="
                 + System.getProperty("java.version") + ")");
@@ -3153,6 +3154,181 @@ public final class MinecraftAdapter17Test {
             throw new AssertionError(label + ": expected " + expected.getName() + ", got " + t, t);
         }
         throw new AssertionError(label + ": expected " + expected.getName() + " but nothing thrown");
+    }
+
+    public static final class V46Potion17 {
+        public static final V46Potion17[] potionTypes = new V46Potion17[32];
+        static {
+            potionTypes[1] = new V46Potion17(1);
+            potionTypes[24] = new V46Potion17(24);
+        }
+        public final int id;
+        public V46Potion17(int id) { this.id = id; }
+    }
+
+    public static final class V46PotionEffect17 {
+        public final int id;
+        public final int duration;
+        public final int amplifier;
+        public final boolean ambient;
+        public V46PotionEffect17(int id, int duration, int amplifier, boolean ambient) {
+            this.id = id;
+            this.duration = duration;
+            this.amplifier = amplifier;
+            this.ambient = ambient;
+        }
+    }
+
+    public static class V46Entity17 {
+        public final int entityId;
+        public V46Entity17(int entityId) { this.entityId = entityId; }
+        public int getEntityId() { return entityId; }
+    }
+
+    public static final class V46Living17 extends V46Entity17 {
+        public final List<V46PotionEffect17> added = new ArrayList<V46PotionEffect17>();
+        public final List<Integer> removed = new ArrayList<Integer>();
+        public V46Living17(int entityId) { super(entityId); }
+        public void addPotionEffect(V46PotionEffect17 eff) { added.add(eff); }
+        public void removePotionEffect(int id) { removed.add(Integer.valueOf(id)); }
+    }
+
+    public static final class V46World17 {
+        public final List<V46Entity17> entities = new ArrayList<V46Entity17>();
+        public V46Entity17 getEntityByID(int id) {
+            for (int i = 0; i < entities.size(); i++) {
+                V46Entity17 e = entities.get(i);
+                if (e.entityId == id) { return e; }
+            }
+            return null;
+        }
+    }
+
+    public static final class V46Server17 {
+        public final V46World17[] worldServers;
+        public V46Server17(V46World17 world) { this.worldServers = new V46World17[] { world }; }
+    }
+
+    private static byte[] encodeEffectSync17(int entityId, int effectId, int amp, int flags, int duration) {
+        byte[] p = new byte[HostCoreRuntime.CMD_EFFECT_SYNC_BYTES];
+        Xxh64.putLe32(p, 0, entityId);
+        p[4] = (byte) (effectId & 0xFF);
+        p[5] = (byte) ((effectId >>> 8) & 0xFF);
+        p[6] = (byte) (amp & 0xFF);
+        p[7] = (byte) (flags & 0xFF);
+        Xxh64.putLe32(p, 8, duration);
+        return p;
+    }
+
+    private static void testV46CommandExecAndEffectSync(Path tmpRoot) throws Exception {
+        // 1. Unbound mappings: CMD_EFFECT_SYNC is handled (returns true, no CMD_SERVER_UNHANDLED).
+        MockBackend bEmpty = new MockBackend();
+        HostCoreRuntime rtEmpty = new HostCoreRuntime(bEmpty, tmpRoot.resolve("v46-17-empty"), HostAbi.MC_1_7_10, true, false, false);
+        try {
+            rtEmpty.loadMappings(encodeMvmap(HostAbi.MC_1_7_10, Collections.<RawEntry>emptyList()));
+            MinecraftAdapter17 adEmpty = new MinecraftAdapter17(rtEmpty);
+            rtEmpty.setServerCommandListener(adEmpty);
+            byte[] payload = encodeEffectSync17(42, 1, 0, 3, 200);
+            byte[] rec = HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_EFFECT_SYNC, 0, payload, 0, payload.length);
+            check(rtEmpty.rings().serverCmd.tryPush(rec, 0, rec.length), "v46-17: push CMD_EFFECT_SYNC");
+            rtEmpty.drainServerCommands();
+            boolean sawUnhandled = false;
+            for (HostDiagRing.Entry e : rtEmpty.diagnostics().snapshot()) {
+                if ("CMD_SERVER_UNHANDLED".equals(e.code())) { sawUnhandled = true; }
+            }
+            check(!sawUnhandled, "v46-17: CMD_EFFECT_SYNC handled without CMD_SERVER_UNHANDLED");
+            check(!adEmpty.onServerCommand(HostAbi.CMD_EFFECT_SYNC, 0, new byte[4], 0, 4),
+                "v46-17: short CMD_EFFECT_SYNC rejected");
+        } finally {
+            rtEmpty.shutdown();
+        }
+
+        // 2. Bound synthetic 1.7.10 stubs: add/remove vanilla & custom effects + onCommandExec.
+        String cEnt = V46Entity17.class.getName().replace('.', '/');
+        String cLiv = V46Living17.class.getName().replace('.', '/');
+        String cPot = V46Potion17.class.getName().replace('.', '/');
+        String cPe = V46PotionEffect17.class.getName().replace('.', '/');
+        String cWld = V46World17.class.getName().replace('.', '/');
+        String cSrv = V46Server17.class.getName().replace('.', '/');
+        List<RawEntry> es = new ArrayList<RawEntry>();
+        addClass(es, "net/minecraft/entity/Entity", cEnt);
+        addClass(es, "net/minecraft/entity/EntityLivingBase", cLiv);
+        addClass(es, "net/minecraft/potion/Potion", cPot);
+        addClass(es, "net/minecraft/potion/PotionEffect", cPe);
+        addClass(es, "net/minecraft/world/World", cWld);
+        addClass(es, "net/minecraft/server/MinecraftServer", cSrv);
+        addMethod(es, "net/minecraft/entity/Entity", "getEntityId", "()I", "getEntityId", "()I");
+        addMethod(es, "net/minecraft/entity/EntityLivingBase", "addPotionEffect",
+            "(Lnet/minecraft/potion/PotionEffect;)V", "addPotionEffect", "(L" + cPe + ";)V");
+        addMethod(es, "net/minecraft/entity/EntityLivingBase", "removePotionEffect", "(I)V", "removePotionEffect", "(I)V");
+        addField(es, "net/minecraft/potion/Potion", "potionTypes", "potionTypes", "[L" + cPot + ";");
+        addField(es, "net/minecraft/potion/Potion", "id", "id", "I");
+        addField(es, "net/minecraft/server/MinecraftServer", "worldServers", "worldServers", "[L" + cWld + ";");
+        addMethod(es, "net/minecraft/world/World", "getEntityByID",
+            "(I)Lnet/minecraft/entity/Entity;", "getEntityByID", "(I)L" + cEnt + ";");
+
+        MockBackend b = new MockBackend();
+        b.hooksMask = HostAbi.HOOK_COMMAND_EXEC;
+        final String[] seenCmd = { null };
+        final long[] seenActor = { -1L };
+        b.onDispatch = new MockBackend.DispatchCallback() {
+            @Override public int onDispatch(OffHeapRegion frame, long hookBit) {
+                if (hookBit == HostAbi.HOOK_COMMAND_EXEC) {
+                    seenActor[0] = frame.getLong(HostAbi.HF_COMBAT_LOOT_ACTOR);
+                    int n = frame.getInt(HostAbi.HF_STATUS_LEN);
+                    byte[] raw = new byte[n];
+                    frame.getBytes(HostAbi.HF_STATUS_DATA, raw, 0, n);
+                    seenCmd[0] = new String(raw, StandardCharsets.UTF_8);
+                }
+                return 0;
+            }
+        };
+        HostCoreRuntime rt = new HostCoreRuntime(b, tmpRoot.resolve("v46-17-bound"), HostAbi.MC_1_7_10, true, false, false);
+        try {
+            rt.loadMappings(encodeMvmap(HostAbi.MC_1_7_10, es));
+            rt.init(0L);
+            MinecraftAdapter17 ad = new MinecraftAdapter17(rt);
+            V46World17 world = new V46World17();
+            V46Living17 living = new V46Living17(77);
+            world.entities.add(living);
+            V46Server17 srv = new V46Server17(world);
+            ad.onServerTick(srv);
+
+            // Vanilla add (id=1, amp=2, ambient=1, dur=120)
+            byte[] addVan = encodeEffectSync17(77, 1, 2, 1, 120);
+            check(ad.onServerCommand(HostAbi.CMD_EFFECT_SYNC, 0, addVan, 0, addVan.length), "v46-17: vanilla add handled");
+            checkEq(1, living.added.size(), "v46-17: 1 potion added");
+            checkEq(1, living.added.get(0).id, "v46-17: added id=1");
+            checkEq(120, living.added.get(0).duration, "v46-17: added dur=120");
+            checkEq(2, living.added.get(0).amplifier, "v46-17: added amp=2");
+            check(living.added.get(0).ambient, "v46-17: added ambient=true");
+
+            // Custom add (wireId=1000 -> slot 24)
+            ad.registerCustomEffect(1000, V46Potion17.potionTypes[24]);
+            byte[] addCus = encodeEffectSync17(77, 1000, 1, 0, 60);
+            check(ad.onServerCommand(HostAbi.CMD_EFFECT_SYNC, 0, addCus, 0, addCus.length), "v46-17: custom add handled");
+            checkEq(2, living.added.size(), "v46-17: 2 potions added");
+            checkEq(24, living.added.get(1).id, "v46-17: custom mapped to slot 24");
+
+            // Remove (dur=0)
+            byte[] remVan = encodeEffectSync17(77, 1, 0, 0, 0);
+            check(ad.onServerCommand(HostAbi.CMD_EFFECT_SYNC, 0, remVan, 0, remVan.length), "v46-17: remove handled");
+            checkEq(1, living.removed.size(), "v46-17: 1 potion removed");
+            checkEq(1, living.removed.get(0).intValue(), "v46-17: removed id=1");
+
+            // Missing entity fails closed cleanly.
+            byte[] miss = encodeEffectSync17(999, 1, 0, 0, 50);
+            check(ad.onServerCommand(HostAbi.CMD_EFFECT_SYNC, 0, miss, 0, miss.length), "v46-17: missing entity handled");
+            checkEq(2, living.added.size(), "v46-17: missing entity did not add");
+
+            // onCommandExec strips '/' and zeroes HF_STATUS_LEN.
+            ad.onCommandExec(living, "/ember ping", HostAbi.MC_1_7_10);
+            checkEq(77L, seenActor[0], "v46-17: command senderId == 77");
+            check("ember ping".equals(seenCmd[0]), "v46-17: command text stripped '/'");
+            checkEq(0, rt.hostFrame().getInt(HostAbi.HF_STATUS_LEN), "v46-17: HF_STATUS_LEN zeroed");
+        } finally {
+            rt.shutdown();
+        }
     }
 
     private static void deleteRecursive(Path root) throws IOException {

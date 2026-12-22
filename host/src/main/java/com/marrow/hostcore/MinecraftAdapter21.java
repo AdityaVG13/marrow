@@ -325,6 +325,7 @@ public final class MinecraftAdapter21
     private volatile boolean reloadOverlayActive;
 
     private final ConcurrentHashMap<Integer, Object> registeredBlocksByDef = new ConcurrentHashMap<Integer, Object>();
+    private final ConcurrentHashMap<Integer, Object> registeredEffectsByWireId = new ConcurrentHashMap<Integer, Object>();
     private final ConcurrentHashMap<String, Object> registeredBlocksById = new ConcurrentHashMap<String, Object>();
     private final ConcurrentHashMap<String, Object> registeredItemsById = new ConcurrentHashMap<String, Object>();
     private final Map<Object, Integer> blockRenderLayers =
@@ -2544,7 +2545,48 @@ public final class MinecraftAdapter21
 
     @Override
     public void onCommandExec(Object source, String cmd, int tag) {
-        runtime.dispatchIfActive(HostAbi.HOOK_COMMAND_EXEC);
+        long senderId = 0L;
+        if (source != null) {
+            Handles hnd = ensureHandles(source);
+            if (hnd != null) {
+                Object css = unwrapCommandSourceStack(source, hnd);
+                Object entity = null;
+                if (css != null && hnd.clsCommandSourceStack != null
+                    && hnd.clsCommandSourceStack.isInstance(css) && hnd.mCssGetEntity != null) {
+                    try {
+                        entity = hnd.mCssGetEntity.invoke(css);
+                    } catch (Throwable t) {
+                        handleInvokeError("CommandSourceStack.getEntity", t);
+                    }
+                } else if (hnd.clsEntity != null && hnd.clsEntity.isInstance(source)) {
+                    entity = source;
+                }
+                if (entity != null) {
+                    senderId = readEntityId(hnd, entity);
+                }
+            }
+        }
+        runtime.dispatchCommandExec(senderId, cmd);
+    }
+
+    private Object unwrapCommandSourceStack(Object source, Handles hnd) {
+        if (hnd.clsCommandSourceStack != null && hnd.clsCommandSourceStack.isInstance(source)) {
+            return source;
+        }
+        if (source.getClass().getName().endsWith("ParseResults")) {
+            try {
+                Method getCtx = source.getClass().getMethod("getContext");
+                Object ctx = getCtx.invoke(source);
+                if (ctx != null) {
+                    Method getSrc = ctx.getClass().getMethod("getSource");
+                    return getSrc.invoke(ctx);
+                }
+            } catch (ReflectiveOperationException e) {
+                logOnceInfo("MC21_CMD_SRC_UNWRAP", "ParseResults source lookup failed: " + e);
+                return null;
+            }
+        }
+        return source;
     }
 
     @Override
@@ -2609,9 +2651,16 @@ public final class MinecraftAdapter21
         boolean clientSide = isClientSide(hnd, level);
         int dim = readDimensionId(hnd, level);
         long pos64 = readBlockPos64(hnd, pos);
-        runtime.onBlockEvent(clientSide, false, HostAbi.EV_BLOCK_BREAK, 0L, dim,
+        boolean fromPassive = runtime.worldEventGate().isInPlayerDestroy();
+        int out = runtime.onBlockEvent(clientSide, fromPassive, HostAbi.EV_BLOCK_BREAK, 0L, dim,
             WorldEventGate.unpackX(pos64), WorldEventGate.unpackY(pos64), WorldEventGate.unpackZ(pos64),
             0, state, 0, false, null);
+        if (WorldEventGate.isVetoed(out)) {
+            diag.warn("MC21_BLOCK_REMOVE_VETOED",
+                "EV_BLOCK_BREAK vetoed during passive Block.onRemove (defId=" + defId
+                    + ", dim=" + dim + ", pos64=0x" + Long.toHexString(pos64)
+                    + ", out=0x" + Integer.toHexString(out) + "); onRemove cannot cancel vanilla removal");
+        }
     }
 
     @Override
@@ -2888,9 +2937,189 @@ public final class MinecraftAdapter21
                 return handleDropItems(payload, offset, length);
             case HostAbi.CMD_TELEPORT:
                 return handleTeleport(flags, payload, offset, length);
+            case HostAbi.CMD_EFFECT_SYNC:
+                return handleEffectSync(payload, offset, length);
             default:
                 return false;
         }
+    }
+
+    /** Registers a custom 1.21.1 {@code MobEffect} or {@code Holder<MobEffect>} for {@link HostAbi#CMD_EFFECT_SYNC}. */
+    void registerCustomEffect(int wireId, Object effectOrHolder) {
+        if (wireId >= ProxyEntityFactory.EFFECT_WIRE_ID_BASE && effectOrHolder != null) {
+            registeredEffectsByWireId.put(Integer.valueOf(wireId), effectOrHolder);
+        }
+    }
+
+    private boolean handleEffectSync(byte[] payload, int offset, int length) {
+        if (payload == null || offset < 0 || length < HostCoreRuntime.CMD_EFFECT_SYNC_BYTES
+            || offset > payload.length - length) {
+            diag.warn("MC21_EFFECT_SYNC_SHORT", "CMD_EFFECT_SYNC too short: " + length);
+            return false;
+        }
+        final long entityId = Integer.toUnsignedLong(Xxh64.le32(payload, offset));
+        final int effectId = (payload[offset + 4] & 0xFF) | ((payload[offset + 5] & 0xFF) << 8);
+        final int amplifier = payload[offset + 6] & 0xFF;
+        final int effFlags = payload[offset + 7] & 0xFF;
+        final boolean ambient = (effFlags & 1) != 0;
+        final boolean showParticles = (effFlags & 2) != 0;
+        final int durationTicks = Xxh64.le32(payload, offset + 8);
+        Object seed = activeServerOrMc();
+        if (seed == null) {
+            seed = playersById.get(Long.valueOf(entityId));
+        }
+        final Handles hnd = ensureHandles(seed);
+        final Object srv = activeServer(hnd);
+        if (hnd == null) {
+            logOnceInfo("MC21_EFFECT_SYNC_UNBOUND", "CMD_EFFECT_SYNC skipped: handles unavailable");
+            return true;
+        }
+        Runnable task = new Runnable() {
+            @Override
+            public void run() {
+                applyEffectSync(hnd, srv, entityId, effectId, amplifier, ambient, showParticles, durationTicks);
+            }
+        };
+        if (srv != null) {
+            runOnServer(hnd, srv, task);
+        } else {
+            task.run();
+        }
+        return true;
+    }
+
+    private void applyEffectSync(
+        Handles hnd, Object srv, long entityId, int effectId, int amplifier,
+        boolean ambient, boolean showParticles, int durationTicks
+    ) {
+        if (hnd.clsLivingEntity == null) {
+            logOnceInfo("MC21_EFFECT_SYNC_UNBOUND", "CMD_EFFECT_SYNC skipped: LivingEntity class unbound");
+            return;
+        }
+        Object entity = findLivingEntityById(hnd, srv, entityId);
+        if (entity == null) {
+            logOnceInfo("MC21_EFFECT_ENTITY_MISS_" + entityId, "CMD_EFFECT_SYNC target LivingEntity missing: " + entityId);
+            return;
+        }
+        Object holder = resolveEffectHolder(hnd, effectId);
+        if (holder == null) {
+            logOnceInfo("MC21_EFFECT_MISS_" + effectId, "CMD_EFFECT_SYNC unresolved MobEffect id=" + effectId);
+            return;
+        }
+        try {
+            if (durationTicks > 0) {
+                if (hnd.mLivingAddEffect == null || (hnd.mEffectCtor5 == null && hnd.mEffectCtor3 == null)) {
+                    logOnceInfo("MC21_EFFECT_ADD_UNBOUND", "CMD_EFFECT_SYNC skipped: addEffect/MobEffectInstance ctor unbound");
+                    return;
+                }
+                Object inst = hnd.mEffectCtor5 != null
+                    ? hnd.mEffectCtor5.invoke(holder, durationTicks, amplifier, ambient, showParticles)
+                    : hnd.mEffectCtor3.invoke(holder, durationTicks, amplifier);
+                if (inst != null) {
+                    hnd.mLivingAddEffect.invoke(entity, inst);
+                }
+            } else {
+                if (hnd.mLivingRemoveEffect == null) {
+                    logOnceInfo("MC21_EFFECT_REM_UNBOUND", "CMD_EFFECT_SYNC skipped: removeEffect unbound");
+                    return;
+                }
+                hnd.mLivingRemoveEffect.invoke(entity, holder);
+            }
+        } catch (Throwable t) {
+            handleInvokeError("applyEffectSync", t);
+        }
+    }
+
+    private Object findLivingEntityById(Handles hnd, Object srv, long entityId) {
+        if (entityId == 0L) {
+            return null;
+        }
+        Object target = playersById.get(Long.valueOf(entityId));
+        if (target == null && srv != null) {
+            try {
+                if (hnd.mSrvPlayerList != null && hnd.mPlGetPlayers != null) {
+                    Object plist = hnd.mSrvPlayerList.invoke(srv);
+                    Object listObj = plist != null ? hnd.mPlGetPlayers.invoke(plist) : null;
+                    if (listObj instanceof List<?>) {
+                        List<?> list = (List<?>) listObj;
+                        for (int i = 0; i < list.size(); i++) {
+                            Object p = list.get(i);
+                            if (p != null && readEntityId(hnd, p) == entityId) {
+                                target = p;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (target == null && hnd.mLevelGetEntity != null) {
+                    int id32 = (int) entityId;
+                    if (hnd.mSrvAllLevels != null) {
+                        Object all = hnd.mSrvAllLevels.invoke(srv);
+                        if (all instanceof Iterable<?>) {
+                            for (Object lvl : (Iterable<?>) all) {
+                                if (lvl != null) {
+                                    target = hnd.mLevelGetEntity.invoke(lvl, id32);
+                                    if (target != null) {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    } else if (hnd.mSrvOverworld != null) {
+                        Object ow = hnd.mSrvOverworld.invoke(srv);
+                        if (ow != null) {
+                            target = hnd.mLevelGetEntity.invoke(ow, id32);
+                        }
+                    }
+                }
+            } catch (Throwable t) {
+                handleInvokeError("findLivingEntityById", t);
+                return null;
+            }
+        }
+        return (target != null && hnd.clsLivingEntity.isInstance(target)) ? target : null;
+    }
+
+    private Object resolveEffectHolder(Handles hnd, int effectId) {
+        try {
+            Object reg = hnd.gMobEffectRegistry != null ? hnd.gMobEffectRegistry.invoke() : null;
+            if (effectId >= ProxyEntityFactory.EFFECT_WIRE_ID_BASE) {
+                Object custom = registeredEffectsByWireId.get(Integer.valueOf(effectId));
+                return wrapEffectHolder(hnd, reg, custom);
+            }
+            if (reg == null) {
+                return null;
+            }
+            if (hnd.mRegGetHolderById != null) {
+                Object opt = hnd.mRegGetHolderById.invoke(reg, effectId);
+                if (opt instanceof Optional<?> && ((Optional<?>) opt).isPresent()) {
+                    return ((Optional<?>) opt).get();
+                }
+            }
+            if (hnd.mIdMapById != null) {
+                Object eff = hnd.mIdMapById.invoke(reg, effectId);
+                return wrapEffectHolder(hnd, reg, eff);
+            }
+        } catch (Throwable t) {
+            handleInvokeError("resolveEffectHolder", t);
+        }
+        return null;
+    }
+
+    private static Object wrapEffectHolder(Handles hnd, Object reg, Object eff) throws Throwable {
+        if (eff == null) {
+            return null;
+        }
+        if (hnd.clsHolder != null && hnd.clsHolder.isInstance(eff)) {
+            return eff;
+        }
+        if (reg != null && hnd.mRegWrapAsHolder != null) {
+            return hnd.mRegWrapAsHolder.invoke(reg, eff);
+        }
+        if (hnd.mHolderDirect != null) {
+            return hnd.mHolderDirect.invoke(eff);
+        }
+        return null;
     }
 
     @Override
@@ -5481,16 +5710,11 @@ public final class MinecraftAdapter21
             "()L" + MOJANG_BLOCK_STATE + ";", false);
         MethodHandle mGetSd = bindMethod(cl, sym, MOJANG_BLOCK, "getStateDefinition",
             "()L" + MOJANG_STATE_DEFINITION + ";", false);
-        MethodHandle mRegDef = bindMethod(cl, sym, MOJANG_BLOCK, "registerDefaultState",
-            "(L" + MOJANG_BLOCK_STATE + ";)V", false);
         MethodHandle mPoss = bindMethod(cl, sym, MOJANG_STATE_DEFINITION, "getPossibleStates",
             "()Lcom/google/common/collect/ImmutableList;", false);
         MethodHandle mInitCache = bindMethod(cl, sym, MOJANG_BLOCK_STATE_BASE, "initCache", "()V", false);
-        MethodHandle mSetVal = bindMethod(cl, sym, clsSh, "setValue",
-            "(L" + clsProp + ";Ljava/lang/Comparable;)Ljava/lang/Object;", false);
         final MethodHandle mGetVal = bindMethod(cl, sym, clsSh, "getValue",
             "(L" + clsProp + ";)Ljava/lang/Comparable;", false);
-        MethodHandle mHasProp = bindMethod(cl, sym, clsSh, "hasProperty", "(L" + clsProp + ";)Z", false);
         MethodHandle mStGetId = bindMethod(cl, sym, MOJANG_ID_MAP, "getId", "(Ljava/lang/Object;)I", false);
         MethodHandle mStAdd = bindMethod(cl, sym, clsIdMapper, "add", "(Ljava/lang/Object;)V", false);
         if (mStAdd == null && stMap != null) {
@@ -5498,12 +5722,7 @@ public final class MinecraftAdapter21
         }
         MethodHandle mIpCtor = bindMethod(cl, sym, clsIp, "<init>", "()V", false);
 
-        Object propFacing6 = readStaticField(cl, sym, clsBsp, "FACING");
-        Object propFacing4 = readStaticField(cl, sym, clsBsp, "HORIZONTAL_FACING");
         final Object propLit = readStaticField(cl, sym, clsBsp, "LIT");
-        Object propPowered = readStaticField(cl, sym, clsBsp, "POWERED");
-        Object propWaterlogged = readStaticField(cl, sym, clsBsp, "WATERLOGGED");
-        Object dirNorth = readStaticField(cl, sym, MOJANG_DIRECTION, "NORTH");
 
         int nBlk = 0;
         int nItm = 0;
@@ -5655,15 +5874,6 @@ public final class MinecraftAdapter21
                         blk = ctor.newInstance(props, Integer.valueOf(b.defId));
                     } finally {
                         ProxyBlockFactory.endBlockInit();
-                    }
-                    if (sb != 0 && mDefState != null && mSetVal != null && mRegDef != null) {
-                        Object ds = mDefState.invoke(blk);
-                        ds = applyDefaultProp(ds, propFacing6, dirNorth, (sb & ProxyBlockFactory.STATE_FACING_6) != 0, mHasProp, mSetVal);
-                        ds = applyDefaultProp(ds, propFacing4, dirNorth, (sb & ProxyBlockFactory.STATE_FACING) != 0, mHasProp, mSetVal);
-                        ds = applyDefaultProp(ds, propLit, Boolean.FALSE, (sb & ProxyBlockFactory.STATE_LIT) != 0, mHasProp, mSetVal);
-                        ds = applyDefaultProp(ds, propPowered, Boolean.FALSE, (sb & ProxyBlockFactory.STATE_POWERED) != 0, mHasProp, mSetVal);
-                        ds = applyDefaultProp(ds, propWaterlogged, Boolean.FALSE, (sb & ProxyBlockFactory.STATE_WATERLOGGED) != 0, mHasProp, mSetVal);
-                        mRegDef.invoke(blk, ds);
                     }
                     if (mRegRl != null) {
                         mRegRl.invoke(blkReg, rid, blk);
@@ -6143,18 +6353,6 @@ public final class MinecraftAdapter21
         }
     }
 
-    private static Object applyDefaultProp(
-        Object state, Object prop, Object val, boolean enabled, MethodHandle mHasProp, MethodHandle mSetVal
-    ) throws Throwable {
-        if (!enabled || state == null || prop == null || val == null) {
-            return state;
-        }
-        if (mHasProp != null && !(boolean) mHasProp.invoke(state, prop)) {
-            return state;
-        }
-        return mSetVal.invoke(state, prop, val);
-    }
-
     private static final class CachedDimId {
         final Object key;
         final int dimId;
@@ -6274,7 +6472,7 @@ public final class MinecraftAdapter21
             Object title = mLit.invoke(VirtualPackV2.DEFAULT_DESCRIPTION);
             Object builtIn = readStaticField(cl, sym, "net/minecraft/server/packs/repository/PackSource", "BUILT_IN");
             Object loc = locC.getConstructor(String.class, compC, psC, Optional.class)
-                .newInstance(VIRTUAL_PACK_ID, title, builtIn, Optional.empty());
+                .newInstance(VIRTUAL_PACK_ID, title, builtIn, ProxyEntityFactory.createKnownPack(sym, cl));
             final Object resources = buildVirtualPackResources(cl, sym, vpack, loc, title, packType, ptC, locC);
             if (resources == null) {
                 return null;
@@ -8177,6 +8375,9 @@ public final class MinecraftAdapter21
         final Class<?> clsServerLevel;
         final Class<?> clsChunkPos;
         final Class<?> clsEntity;
+        final Class<?> clsLivingEntity;
+        final Class<?> clsCommandSourceStack;
+        final Class<?> clsHolder;
         final Class<?> clsBlockEntity;
 
         // Minecraft
@@ -8274,6 +8475,7 @@ public final class MinecraftAdapter21
         final MethodHandle mSrvGetCommands;
         final MethodHandle mSrvCreateCmdSource;
         final MethodHandle mCssWithSuppressed;
+        final MethodHandle mCssGetEntity;
         final MethodHandle mCmdPerformPrefixed;
         final MethodHandle mLoopIsSameThread;
         final MethodHandle mPlGetPlayers;
@@ -8286,6 +8488,7 @@ public final class MinecraftAdapter21
         final MethodHandle mLevelSetBlock;
         final MethodHandle mLevelRemoveBlock;
         final MethodHandle mLevelGetBlockState;
+        final MethodHandle mLevelGetEntity;
         final MethodHandle gLevelClientSide;
         final MethodHandle mRkLocation;
         final MethodHandle mChunkGetPos;
@@ -8327,7 +8530,15 @@ public final class MinecraftAdapter21
         final MethodHandle mEffectGetBlendFactor;
         final MethodHandle mLivingHasEffect;
         final MethodHandle mLivingGetEffect;
+        final MethodHandle mLivingAddEffect;
+        final MethodHandle mLivingRemoveEffect;
         final MethodHandle mEffectGetDuration;
+        final MethodHandle mEffectCtor5;
+        final MethodHandle mEffectCtor3;
+        final MethodHandle gMobEffectRegistry;
+        final MethodHandle mRegGetHolderById;
+        final MethodHandle mRegWrapAsHolder;
+        final MethodHandle mHolderDirect;
         final MethodHandle mLivingMainHand;
         final MethodHandle mLivingOffhand;
         final MethodHandle mPlayerGetInv;
@@ -8470,6 +8681,9 @@ public final class MinecraftAdapter21
             clsServerLevel = a.resolveClass(cl, s, Mc21PatchPlan.MOJANG_SERVER_LEVEL);
             clsChunkPos = a.resolveClass(cl, s, Mc21PatchPlan.MOJANG_CHUNK_POS);
             clsEntity = a.resolveClass(cl, s, MOJANG_ENTITY);
+            clsLivingEntity = a.resolveClass(cl, s, MOJANG_LIVING_ENTITY);
+            clsCommandSourceStack = a.resolveClass(cl, s, MOJANG_COMMAND_SOURCE_STACK);
+            clsHolder = a.resolveClass(cl, s, MOJANG_HOLDER);
             clsBlockEntity = a.resolveClass(cl, s, MOJANG_BLOCK_ENTITY);
 
             gMcLevelRenderer = a.bindFieldGetter(cl, s, Mc21PatchPlan.MOJANG_MINECRAFT, "levelRenderer", false);
@@ -8659,6 +8873,8 @@ public final class MinecraftAdapter21
                 "createCommandSourceStack", "()L" + MOJANG_COMMAND_SOURCE_STACK + ";", false);
             mCssWithSuppressed = a.bindMethod(cl, s, MOJANG_COMMAND_SOURCE_STACK, "withSuppressedOutput",
                 "()L" + MOJANG_COMMAND_SOURCE_STACK + ";", false);
+            mCssGetEntity = a.bindMethod(cl, s, MOJANG_COMMAND_SOURCE_STACK, "getEntity",
+                "()L" + MOJANG_ENTITY + ";", false);
             mCmdPerformPrefixed = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_COMMANDS, "performPrefixedCommand",
                 "(L" + MOJANG_COMMAND_SOURCE_STACK + ";Ljava/lang/String;)V", false);
             mLoopIsSameThread = a.bindMethod(cl, s, MOJANG_BLOCKABLE_EVENT_LOOP, "isSameThread", "()Z", false);
@@ -8678,6 +8894,11 @@ public final class MinecraftAdapter21
                 "(L" + Mc21PatchPlan.MOJANG_BLOCK_POS + ";Z)Z", false);
             mLevelGetBlockState = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_LEVEL, "getBlockState",
                 "(L" + Mc21PatchPlan.MOJANG_BLOCK_POS + ";)L" + MOJANG_BLOCK_STATE + ";", false);
+            MethodHandle lvlEnt = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_LEVEL, "getEntity",
+                "(I)L" + MOJANG_ENTITY + ";", false);
+            mLevelGetEntity = lvlEnt != null ? lvlEnt
+                : a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_SERVER_LEVEL, "getEntity",
+                    "(I)L" + MOJANG_ENTITY + ";", false);
             gLevelClientSide = a.bindFieldGetter(cl, s, Mc21PatchPlan.MOJANG_LEVEL, "isClientSide", false);
             mRkLocation = a.bindMethod(cl, s, MOJANG_RESOURCE_KEY, "location",
                 "()L" + MOJANG_RESOURCE_LOCATION + ";", false);
@@ -8728,7 +8949,21 @@ public final class MinecraftAdapter21
                 "(L" + MOJANG_HOLDER + ";)Z", false);
             mLivingGetEffect = a.bindMethod(cl, s, MOJANG_LIVING_ENTITY, "getEffect",
                 "(L" + MOJANG_HOLDER + ";)L" + MOJANG_MOB_EFFECT_INSTANCE + ";", false);
+            mLivingAddEffect = a.bindMethod(cl, s, MOJANG_LIVING_ENTITY, "addEffect",
+                "(L" + MOJANG_MOB_EFFECT_INSTANCE + ";)Z", false);
+            mLivingRemoveEffect = a.bindMethod(cl, s, MOJANG_LIVING_ENTITY, "removeEffect",
+                "(L" + MOJANG_HOLDER + ";)Z", false);
             mEffectGetDuration = a.bindMethod(cl, s, MOJANG_MOB_EFFECT_INSTANCE, "getDuration", "()I", false);
+            mEffectCtor5 = a.bindMethod(cl, s, MOJANG_MOB_EFFECT_INSTANCE, "<init>",
+                "(L" + MOJANG_HOLDER + ";IIZZ)V", false);
+            mEffectCtor3 = a.bindMethod(cl, s, MOJANG_MOB_EFFECT_INSTANCE, "<init>",
+                "(L" + MOJANG_HOLDER + ";II)V", false);
+            gMobEffectRegistry = a.bindFieldGetter(cl, s, Mc21PatchPlan.MOJANG_BUILT_IN_REGISTRIES, "MOB_EFFECT", true);
+            mRegGetHolderById = a.bindMethod(cl, s, MOJANG_REGISTRY, "getHolder", "(I)Ljava/util/Optional;", false);
+            mRegWrapAsHolder = a.bindMethod(cl, s, MOJANG_REGISTRY, "wrapAsHolder",
+                "(Ljava/lang/Object;)L" + MOJANG_HOLDER + ";", false);
+            mHolderDirect = a.bindMethod(cl, s, MOJANG_HOLDER, "direct",
+                "(Ljava/lang/Object;)L" + MOJANG_HOLDER + ";", true);
             mLivingMainHand = a.bindMethod(cl, s, MOJANG_LIVING_ENTITY, "getMainHandItem",
                 "()L" + Mc21PatchPlan.MOJANG_ITEM_STACK + ";", false);
             mLivingOffhand = a.bindMethod(cl, s, MOJANG_LIVING_ENTITY, "getOffhandItem",

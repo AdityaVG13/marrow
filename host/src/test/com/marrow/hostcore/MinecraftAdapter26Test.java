@@ -96,6 +96,7 @@ public final class MinecraftAdapter26Test {
             testV15CloudsRetargetF1DropsAndHeldItem(tmp);
             testV20JeiDefaultsUninstallAndSenderDeferral(tmp);
             testV29VesselReadersMouseButtonsCommandExecAndCleanup(tmp);
+            testV46DefaultsKnownPackCommandExecAndEffectSync(tmp);
         } finally {
             deleteRecursive(tmp);
             MinecraftAdapter26 cur = MinecraftAdapter26.active();
@@ -4430,6 +4431,379 @@ public final class MinecraftAdapter26Test {
             ad.uninstall();
             rt.shutdown();
             suite.resetForTest();
+        }
+    }
+
+    public static final class V46KnownPack26 {
+        public final String ns, id, ver;
+        public V46KnownPack26(String ns, String id, String ver) { this.ns = ns; this.id = id; this.ver = ver; }
+    }
+    public static final class V46Comp26 {
+        public final String text;
+        public V46Comp26(String text) { this.text = text; }
+        public static V46Comp26 literal(String s) { return new V46Comp26(s); }
+    }
+    public static final class V46PackSrc26 { public static final V46PackSrc26 BUILT_IN = new V46PackSrc26(); }
+    public static final class V46PackLoc26 {
+        public static volatile java.util.Optional<?> lastKnown;
+        public V46PackLoc26(String id, V46Comp26 title, V46PackSrc26 src, java.util.Optional<?> known) {
+            lastKnown = known;
+        }
+    }
+    public interface V46PackSup26 { Object openPrimary(V46PackLoc26 loc); }
+    public static final class V46PackPos26 { public static final V46PackPos26 TOP = new V46PackPos26(); }
+    public static final class V46PackSel26 {
+        public V46PackSel26(boolean req, V46PackPos26 pos, boolean fixed) {}
+    }
+    public static final class V46PackType26 { public static final V46PackType26 SERVER_DATA = new V46PackType26(); }
+    public static final class V46Pack26 {
+        public static V46Pack26 readMetaAndCreate(V46PackLoc26 loc, V46PackSup26 sup, V46PackType26 pt, V46PackSel26 sel) {
+            return new V46Pack26();
+        }
+    }
+    public static final class V46Prop26 { public final String name; public V46Prop26(String n) { this.name = n; } }
+    public static final class V46Bsp26 { public static final V46Prop26 LIT = new V46Prop26("lit"); }
+    public static final class V46State26 {
+        public final boolean lit;
+        public V46State26(boolean lit) { this.lit = lit; }
+        public boolean hasProperty(V46Prop26 p) { return p == V46Bsp26.LIT; }
+        public Comparable<?> getValue(V46Prop26 p) { return Boolean.valueOf(lit); }
+        public Object setValue(V46Prop26 p, Comparable<?> v) { return new V46State26(Boolean.TRUE.equals(v)); }
+    }
+    public static class V46Blk26 {
+        public V46State26 defState = new V46State26(false);
+        public int regCalls;
+        public V46Blk26(W8Bp26 p) {}
+        public V46State26 defaultBlockState() { return defState; }
+        public void registerDefaultState(V46State26 s) { this.defState = s; this.regCalls++; }
+    }
+    public static final class V46ProxyBlk26 extends V46Blk26 {
+        public V46ProxyBlk26(W8Bp26 p, int defId) {
+            super(p);
+            // Simulate ProxyBlockFactory constructor applying explicit MBSP lit default=1 (true).
+            this.defState = new V46State26(true);
+        }
+    }
+    public static final class V46Holder26 {
+        public final Object val;
+        public V46Holder26(Object v) { this.val = v; }
+        public static V46Holder26 direct(Object v) { return new V46Holder26(v); }
+    }
+    public static final class V46Mei26 {
+        public final V46Holder26 holder;
+        public final int duration, amp;
+        public final boolean ambient, visible;
+        public V46Mei26(V46Holder26 h, int d, int a, boolean amb, boolean vis) {
+            this.holder = h; this.duration = d; this.amp = a; this.ambient = amb; this.visible = vis;
+        }
+    }
+    public static class V46Ent26 {
+        public final int id;
+        public V46Ent26(int id) { this.id = id; }
+        public int getId() { return id; }
+    }
+    public static final class V46Liv26 extends V46Ent26 {
+        public final List<V46Mei26> added = new ArrayList<V46Mei26>();
+        public final List<V46Holder26> removed = new ArrayList<V46Holder26>();
+        public V46Liv26(int id) { super(id); }
+        public boolean addEffect(V46Mei26 inst) { added.add(inst); return true; }
+        public boolean removeEffect(V46Holder26 h) { removed.add(h); return true; }
+    }
+    public static final class V46EffReg26 {
+        public static final V46EffReg26 MOB_EFFECT = new V46EffReg26();
+        public final Map<Integer, Object> byIdMap = new HashMap<Integer, Object>();
+        public Object byId(int id) { return byIdMap.get(Integer.valueOf(id)); }
+        public java.util.Optional<V46Holder26> get(int id) {
+            Object v = byIdMap.get(Integer.valueOf(id));
+            return v != null ? java.util.Optional.of(new V46Holder26(v)) : java.util.Optional.<V46Holder26>empty();
+        }
+        public V46Holder26 wrapAsHolder(Object v) { return new V46Holder26(v); }
+    }
+    public static final class V46Lvl26 {
+        public final List<V46Ent26> ents = new ArrayList<V46Ent26>();
+        public V46Ent26 getEntity(int id) {
+            for (V46Ent26 e : ents) { if (e.id == id) { return e; } }
+            return null;
+        }
+    }
+    public static final class V46Srv26 {
+        public final V46Lvl26 level;
+        public V46Srv26(V46Lvl26 level) { this.level = level; }
+        public Iterable<V46Lvl26> getAllLevels() { return Collections.singletonList(level); }
+    }
+    public static final class V46Css26 {
+        public final V46Ent26 entity;
+        public V46Css26(V46Ent26 entity) { this.entity = entity; }
+        public V46Ent26 getEntity() { return entity; }
+    }
+
+    private static void testV46DefaultsKnownPackCommandExecAndEffectSync(Path tmp) throws Exception {
+        // 1. Confirm applyDefaultProp was removed and explicit MBSP lit default=1 is preserved.
+        boolean hasApplyDefault = false;
+        for (Method m : MinecraftAdapter26.class.getDeclaredMethods()) {
+            if ("applyDefaultProp".equals(m.getName())) { hasApplyDefault = true; }
+        }
+        check(!hasApplyDefault, "v46-26: duplicate applyDefaultProp helper removed");
+
+        W8Reg26.reset();
+        byte[] mcnt = buildMcnt26(new String[] { "v46:lamp" }, new String[0]);
+        int blkOff = ItemDef88.MCNT_HEADER_AND_DIR_BYTES;
+        mcnt[blkOff + 30] = (byte) (ProxyBlockFactory.STATE_LIT & 0xFF);
+        mcnt[blkOff + 31] = (byte) ((ProxyBlockFactory.STATE_LIT >>> 8) & 0xFF);
+        Path clot = writeClot26(tmp.resolve("v46_lamp26.clot"), mcnt);
+
+        String cReg = W8Reg26.class.getName().replace('.', '/');
+        String cRegs = W8Regs26.class.getName().replace('.', '/');
+        String cId = W8Id26.class.getName().replace('.', '/');
+        String cRk = W8Rk26.class.getName().replace('.', '/');
+        String cBlk = V46Blk26.class.getName().replace('.', '/');
+        String cBp = W8Bp26.class.getName().replace('.', '/');
+        String cSt = V46State26.class.getName().replace('.', '/');
+        String cPr = V46Prop26.class.getName().replace('.', '/');
+        String cBsp = V46Bsp26.class.getName().replace('.', '/');
+        String cItm = W8Itm26.class.getName().replace('.', '/');
+        String cIp = W8Ip26.class.getName().replace('.', '/');
+        byte[] mvReg = buildV13Mvmap26(
+            new String[][] {
+                { Mc26PatchPlan.CLS_BUILT_IN_REGISTRIES, cReg },
+                { "net/minecraft/core/registries/Registries", cRegs },
+                { "net/minecraft/core/Registry", cReg },
+                { "net/minecraft/resources/Identifier", cId },
+                { "net/minecraft/resources/ResourceKey", cRk },
+                { "net/minecraft/world/level/block/Block", cBlk },
+                { "net/minecraft/world/level/block/state/BlockBehaviour$Properties", cBp },
+                { "net/minecraft/world/level/block/state/BlockState", cSt },
+                { "net/minecraft/world/level/block/state/StateHolder", cSt },
+                { "net/minecraft/world/level/block/state/properties/Property", cPr },
+                { "net/minecraft/world/level/block/state/properties/BlockStateProperties", cBsp },
+                { "net/minecraft/world/item/Item", cItm },
+                { "net/minecraft/world/item/Item$Properties", cIp },
+            },
+            new String[][] {
+                { Mc26PatchPlan.CLS_BUILT_IN_REGISTRIES, "BLOCK", "BLOCK", "L" + cReg + ";" },
+                { Mc26PatchPlan.CLS_BUILT_IN_REGISTRIES, "ITEM", "ITEM", "L" + cReg + ";" },
+                { "net/minecraft/core/registries/Registries", "BLOCK", "BLOCK", "L" + cRk + ";" },
+                { "net/minecraft/core/registries/Registries", "ITEM", "ITEM", "L" + cRk + ";" },
+                { "net/minecraft/world/level/block/state/properties/BlockStateProperties", "LIT", "LIT", "L" + cPr + ";" },
+            },
+            new String[][] {
+                { "net/minecraft/resources/Identifier", "tryParse", "(Ljava/lang/String;)Lnet/minecraft/resources/Identifier;", "tryParse", "(Ljava/lang/String;)L" + cId + ";" },
+                { "net/minecraft/core/Registry", "containsKey", "(Lnet/minecraft/resources/Identifier;)Z", "containsKey", "(L" + cId + ";)Z" },
+                { "net/minecraft/resources/ResourceKey", "create", "(Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/resources/Identifier;)Lnet/minecraft/resources/ResourceKey;", "create", "(L" + cRk + ";L" + cId + ";)L" + cRk + ";" },
+                { "net/minecraft/core/Registry", "register", "(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/ResourceKey;Ljava/lang/Object;)Ljava/lang/Object;", "register", "(L" + cReg + ";L" + cRk + ";Ljava/lang/Object;)Ljava/lang/Object;" },
+                { "net/minecraft/world/level/block/state/BlockBehaviour$Properties", "of", "()Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;", "of", "()L" + cBp + ";" },
+                { "net/minecraft/world/level/block/Block", "defaultBlockState", "()Lnet/minecraft/world/level/block/state/BlockState;", "defaultBlockState", "()L" + cSt + ";" },
+                { "net/minecraft/world/level/block/Block", "registerDefaultState", "(Lnet/minecraft/world/level/block/state/BlockState;)V", "registerDefaultState", "(L" + cSt + ";)V" },
+                { "net/minecraft/world/level/block/state/StateHolder", "setValue", "(Lnet/minecraft/world/level/block/state/properties/Property;Ljava/lang/Comparable;)Ljava/lang/Object;", "setValue", "(L" + cPr + ";Ljava/lang/Comparable;)Ljava/lang/Object;" },
+                { "net/minecraft/world/level/block/state/StateHolder", "hasProperty", "(Lnet/minecraft/world/level/block/state/properties/Property;)Z", "hasProperty", "(L" + cPr + ";)Z" },
+                { "net/minecraft/world/level/block/state/StateHolder", "getValue", "(Lnet/minecraft/world/level/block/state/properties/Property;)Ljava/lang/Comparable;", "getValue", "(L" + cPr + ";)Ljava/lang/Comparable;" },
+                { "net/minecraft/world/item/Item$Properties", "<init>", "()V", "<init>", "()V" },
+            }
+        );
+        HostCoreRuntime rtReg = new HostCoreRuntime(new MockBackend(), tmp.resolve("v46-reg"), HostAbi.MC_26_1_2, true, false, false);
+        try {
+            rtReg.loadMappings(mvReg);
+            rtReg.mountClots(Collections.singletonList(clot));
+            MinecraftAdapter26 adReg = new MinecraftAdapter26(rtReg);
+            adReg.install();
+            try {
+                ClassLoader tcl = MinecraftAdapter26Test.class.getClassLoader();
+                Field fPcl = MinecraftAdapter26.class.getDeclaredField("proxyClassLoader");
+                Field fPbc = MinecraftAdapter26.class.getDeclaredField("proxyBlockClass");
+                fPcl.setAccessible(true); fPbc.setAccessible(true);
+                fPcl.set(adReg, new ProxyBlockFactory.ProxyChildClassLoader(tcl, tcl));
+                fPbc.set(adReg, V46ProxyBlk26.class);
+                adReg.onRegisterContent(HostAbi.MC_26_1_2);
+                Object regObj = W8Reg26.BLOCK.byId.get("v46:lamp");
+                check(regObj instanceof V46ProxyBlk26, "v46-26: lamp registered");
+                if (regObj instanceof V46ProxyBlk26) {
+                    V46ProxyBlk26 lamp = (V46ProxyBlk26) regObj;
+                    check(lamp.defState.lit, "v46-26: explicit MBSP lit default=1 not overwritten to false");
+                    checkEq(0L, lamp.regCalls, "v46-26: registerDefaultState not called redundantly by adapter");
+                }
+            } finally {
+                adReg.uninstall();
+            }
+        } finally {
+            rtReg.shutdown();
+        }
+
+        // 2. KnownPack in buildVirtualPack (mapped vs unmapped).
+        String cComp = V46Comp26.class.getName().replace('.', '/');
+        String cPs = V46PackSrc26.class.getName().replace('.', '/');
+        String cLoc = V46PackLoc26.class.getName().replace('.', '/');
+        String cSup = V46PackSup26.class.getName().replace('.', '/');
+        String cPos = V46PackPos26.class.getName().replace('.', '/');
+        String cSel = V46PackSel26.class.getName().replace('.', '/');
+        String cPt = V46PackType26.class.getName().replace('.', '/');
+        String cPk = V46Pack26.class.getName().replace('.', '/');
+        String cKp = V46KnownPack26.class.getName().replace('.', '/');
+        String[][] kpF = new String[][] {
+            { "net/minecraft/server/packs/repository/PackSource", "BUILT_IN", "BUILT_IN", "L" + cPs + ";" },
+            { "net/minecraft/server/packs/repository/Pack$Position", "TOP", "TOP", "L" + cPos + ";" },
+        };
+        String[][] kpM = new String[][] {
+            { "net/minecraft/network/chat/Component", "literal", "(Ljava/lang/String;)Lnet/minecraft/network/chat/MutableComponent;", "literal", "(Ljava/lang/String;)L" + cComp + ";" },
+            { "net/minecraft/server/packs/repository/Pack", "readMetaAndCreate",
+                "(Lnet/minecraft/server/packs/PackLocationInfo;Lnet/minecraft/server/packs/repository/Pack$ResourcesSupplier;"
+                    + "Lnet/minecraft/server/packs/PackType;Lnet/minecraft/server/packs/PackSelectionConfig;)"
+                    + "Lnet/minecraft/server/packs/repository/Pack;",
+                "readMetaAndCreate", "(L" + cLoc + ";L" + cSup + ";L" + cPt + ";L" + cSel + ";)L" + cPk + ";" },
+        };
+        SymbolTable symNoKp = SymbolTable.parse(buildV13Mvmap26(new String[][] {
+            { "net/minecraft/network/chat/Component", cComp },
+            { "net/minecraft/network/chat/MutableComponent", cComp },
+            { "net/minecraft/server/packs/repository/PackSource", cPs },
+            { "net/minecraft/server/packs/PackLocationInfo", cLoc },
+            { "net/minecraft/server/packs/repository/Pack$ResourcesSupplier", cSup },
+            { "net/minecraft/server/packs/repository/Pack$Position", cPos },
+            { "net/minecraft/server/packs/PackSelectionConfig", cSel },
+            { "net/minecraft/server/packs/PackType", cPt },
+            { "net/minecraft/server/packs/repository/Pack", cPk },
+        }, kpF, kpM));
+        SymbolTable symWithKp = SymbolTable.parse(buildV13Mvmap26(new String[][] {
+            { "net/minecraft/network/chat/Component", cComp },
+            { "net/minecraft/network/chat/MutableComponent", cComp },
+            { "net/minecraft/server/packs/repository/PackSource", cPs },
+            { "net/minecraft/server/packs/PackLocationInfo", cLoc },
+            { "net/minecraft/server/packs/repository/Pack$ResourcesSupplier", cSup },
+            { "net/minecraft/server/packs/repository/Pack$Position", cPos },
+            { "net/minecraft/server/packs/PackSelectionConfig", cSel },
+            { "net/minecraft/server/packs/PackType", cPt },
+            { "net/minecraft/server/packs/repository/Pack", cPk },
+            { "net/minecraft/server/packs/repository/KnownPack", cKp },
+        }, kpF, kpM));
+        HostCoreRuntime rtKp = new HostCoreRuntime(new MockBackend(), tmp.resolve("v46-kp"), HostAbi.MC_26_1_2, true, false, false);
+        try {
+            MinecraftAdapter26 adKp = new MinecraftAdapter26(rtKp);
+            Method bvp = MinecraftAdapter26.class.getDeclaredMethod(
+                "buildVirtualPack", ClassLoader.class, SymbolTable.class, VirtualPackV2.class, Object.class);
+            bvp.setAccessible(true);
+            ClassLoader tcl = MinecraftAdapter26Test.class.getClassLoader();
+            V46PackLoc26.lastKnown = null;
+            bvp.invoke(adKp, tcl, symNoKp, rtKp.getVirtualPack(), V46PackType26.SERVER_DATA);
+            check(V46PackLoc26.lastKnown != null && !V46PackLoc26.lastKnown.isPresent(),
+                "v46-26: unmapped KnownPack yields Optional.empty()");
+            V46PackLoc26.lastKnown = null;
+            bvp.invoke(adKp, tcl, symWithKp, rtKp.getVirtualPack(), V46PackType26.SERVER_DATA);
+            check(V46PackLoc26.lastKnown != null && V46PackLoc26.lastKnown.isPresent(),
+                "v46-26: mapped KnownPack populated in PackLocationInfo");
+            V46KnownPack26 got = (V46KnownPack26) V46PackLoc26.lastKnown.get();
+            check("marrow".equals(got.ns) && "virtual".equals(got.id) && "1.0".equals(got.ver),
+                "v46-26: KnownPack equals marrow:virtual:1.0");
+        } finally {
+            rtKp.shutdown();
+        }
+
+        // 3. onCommandExec + CMD_EFFECT_SYNC.
+        String cEnt = V46Ent26.class.getName().replace('.', '/');
+        String cLiv = V46Liv26.class.getName().replace('.', '/');
+        String cHol = V46Holder26.class.getName().replace('.', '/');
+        String cMei = V46Mei26.class.getName().replace('.', '/');
+        String cEreg = V46EffReg26.class.getName().replace('.', '/');
+        String cLvl = V46Lvl26.class.getName().replace('.', '/');
+        String cSrv = V46Srv26.class.getName().replace('.', '/');
+        String cCss = V46Css26.class.getName().replace('.', '/');
+        byte[] mvEff = buildV13Mvmap26(
+            new String[][] {
+                { "net/minecraft/world/entity/Entity", cEnt },
+                { "net/minecraft/world/entity/LivingEntity", cLiv },
+                { "net/minecraft/core/Holder", cHol },
+                { "net/minecraft/world/effect/MobEffectInstance", cMei },
+                { Mc26PatchPlan.CLS_BUILT_IN_REGISTRIES, cEreg },
+                { "net/minecraft/core/Registry", cEreg },
+                { "net/minecraft/core/IdMap", cEreg },
+                { Mc26PatchPlan.CLS_LEVEL, cLvl },
+                { Mc26PatchPlan.CLS_SERVER_LEVEL, cLvl },
+                { Mc26PatchPlan.CLS_MINECRAFT_SERVER, cSrv },
+                { "net/minecraft/commands/CommandSourceStack", cCss },
+            },
+            new String[][] {
+                { Mc26PatchPlan.CLS_BUILT_IN_REGISTRIES, "MOB_EFFECT", "MOB_EFFECT", "L" + cEreg + ";" },
+            },
+            new String[][] {
+                { "net/minecraft/world/entity/Entity", "getId", "()I", "getId", "()I" },
+                { "net/minecraft/world/entity/LivingEntity", "addEffect", "(Lnet/minecraft/world/effect/MobEffectInstance;)Z", "addEffect", "(L" + cMei + ";)Z" },
+                { "net/minecraft/world/entity/LivingEntity", "removeEffect", "(Lnet/minecraft/core/Holder;)Z", "removeEffect", "(L" + cHol + ";)Z" },
+                { "net/minecraft/core/Registry", "get", "(I)Ljava/util/Optional;", "get", "(I)Ljava/util/Optional;" },
+                { "net/minecraft/core/IdMap", "byId", "(I)Ljava/lang/Object;", "byId", "(I)Ljava/lang/Object;" },
+                { "net/minecraft/core/Registry", "wrapAsHolder", "(Ljava/lang/Object;)Lnet/minecraft/core/Holder;", "wrapAsHolder", "(Ljava/lang/Object;)L" + cHol + ";" },
+                { "net/minecraft/core/Holder", "direct", "(Ljava/lang/Object;)Lnet/minecraft/core/Holder;", "direct", "(Ljava/lang/Object;)L" + cHol + ";" },
+                { Mc26PatchPlan.CLS_LEVEL, "getEntity", "(I)Lnet/minecraft/world/entity/Entity;", "getEntity", "(I)L" + cEnt + ";" },
+                { Mc26PatchPlan.CLS_MINECRAFT_SERVER, "getAllLevels", "()Ljava/lang/Iterable;", "getAllLevels", "()Ljava/lang/Iterable;" },
+                { "net/minecraft/commands/CommandSourceStack", "getEntity", "()Lnet/minecraft/world/entity/Entity;", "getEntity", "()L" + cEnt + ";" },
+            }
+        );
+        MockBackend b = new MockBackend();
+        b.hooksMask = HostAbi.HOOK_COMMAND_EXEC;
+        final String[] seenCmd = { null };
+        final long[] seenActor = { -1L };
+        b.onDispatch = new MockBackend.DispatchCallback() {
+            @Override public int onDispatch(OffHeapRegion frame, long hookBit) {
+                if (hookBit == HostAbi.HOOK_COMMAND_EXEC) {
+                    seenActor[0] = frame.getLong(HostAbi.HF_COMBAT_LOOT_ACTOR);
+                    int n = frame.getInt(HostAbi.HF_STATUS_LEN);
+                    byte[] raw = new byte[n];
+                    frame.getBytes(HostAbi.HF_STATUS_DATA, raw, 0, n);
+                    seenCmd[0] = new String(raw, StandardCharsets.UTF_8);
+                }
+                return 0;
+            }
+        };
+        HostCoreRuntime rt = new HostCoreRuntime(b, tmp.resolve("v46-eff"), HostAbi.MC_26_1_2, true, false, false);
+        try {
+            rt.loadMappings(mvEff);
+            rt.init(0L);
+            MinecraftAdapter26 ad = new MinecraftAdapter26(rt);
+            rt.setServerCommandListener(ad);
+            V46Lvl26 lvl = new V46Lvl26();
+            V46Liv26 liv = new V46Liv26(88);
+            lvl.ents.add(liv);
+            Field fSrv = MinecraftAdapter26.class.getDeclaredField("serverInstance");
+            fSrv.setAccessible(true);
+            fSrv.set(ad, new V46Srv26(lvl));
+
+            ad.onCommandExec(new V46Css26(liv), "/ember status", HostAbi.MC_26_1_2);
+            checkEq(88L, seenActor[0], "v46-26: CommandSourceStack senderId == 88");
+            check("ember status".equals(seenCmd[0]), "v46-26: command text stripped '/'");
+            checkEq(0L, rt.hostFrame().getInt(HostAbi.HF_STATUS_LEN), "v46-26: HF_STATUS_LEN zeroed");
+
+            V46EffReg26.MOB_EFFECT.byIdMap.clear();
+            Object hasteObj = "haste";
+            Object wardObj = "ward";
+            V46EffReg26.MOB_EFFECT.byIdMap.put(Integer.valueOf(2), hasteObj);
+            ad.registerCustomEffect(1005, wardObj);
+
+            byte[] pAdd = new byte[16];
+            Xxh64.putLe32(pAdd, 0, 88);
+            pAdd[4] = 2; pAdd[5] = 0; pAdd[6] = 3; pAdd[7] = 1;
+            Xxh64.putLe32(pAdd, 8, 150);
+            byte[] rAdd = HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_EFFECT_SYNC, 0, pAdd, 0, 16);
+            rt.rings().serverCmd.tryPush(rAdd, 0, rAdd.length);
+            rt.drainServerCommands();
+            checkEq(0L, countDiag26(rt.diagnostics(), "CMD_SERVER_UNHANDLED"), "v46-26: CMD_EFFECT_SYNC not unhandled");
+            checkEq(1L, liv.added.size(), "v46-26: vanilla effect added");
+            check(hasteObj.equals(liv.added.get(0).holder.val), "v46-26: vanilla effect value");
+            check(liv.added.get(0).ambient && !liv.added.get(0).visible, "v46-26: flags ambient=1, visible=0");
+
+            byte[] pCus = new byte[16];
+            Xxh64.putLe32(pCus, 0, 88);
+            pCus[4] = (byte) (1005 & 0xFF); pCus[5] = (byte) ((1005 >>> 8) & 0xFF);
+            pCus[6] = 0; pCus[7] = 3;
+            Xxh64.putLe32(pCus, 8, 90);
+            check(ad.onServerCommand(HostAbi.CMD_EFFECT_SYNC, 0, pCus, 0, 16), "v46-26: custom effect handled");
+            checkEq(2L, liv.added.size(), "v46-26: custom effect added");
+            check(wardObj.equals(liv.added.get(1).holder.val), "v46-26: custom effect value");
+
+            byte[] pRem = new byte[16];
+            Xxh64.putLe32(pRem, 0, 88);
+            pRem[4] = 2; pRem[5] = 0;
+            Xxh64.putLe32(pRem, 8, -1);
+            check(ad.onServerCommand(HostAbi.CMD_EFFECT_SYNC, 0, pRem, 0, 16), "v46-26: remove effect handled");
+            checkEq(1L, liv.removed.size(), "v46-26: effect removed");
+            check(hasteObj.equals(liv.removed.get(0).val), "v46-26: removed haste");
+        } finally {
+            rt.shutdown();
         }
     }
 

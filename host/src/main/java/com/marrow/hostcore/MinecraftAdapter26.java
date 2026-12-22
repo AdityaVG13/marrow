@@ -538,6 +538,7 @@ public final class MinecraftAdapter26
     private volatile long soundsDispatched;
     private final SoundCommandQueue.SoundPlayer soundPlayer = new AdapterSoundPlayer();
     private final ConcurrentHashMap<Integer, Object> registeredBlocksByDef = new ConcurrentHashMap<Integer, Object>();
+    private final ConcurrentHashMap<Integer, Object> registeredEffectsByWireId = new ConcurrentHashMap<Integer, Object>();
     private final ConcurrentHashMap<String, Object> registeredBlocksById = new ConcurrentHashMap<String, Object>();
     private final ConcurrentHashMap<String, Object> registeredItemsById = new ConcurrentHashMap<String, Object>();
     private final Map<Object, Integer> blockRenderLayers =
@@ -4173,7 +4174,6 @@ public final class MinecraftAdapter26
         String clsSh = "net/minecraft/world/level/block/state/StateHolder";
         String clsProp = "net/minecraft/world/level/block/state/properties/Property";
         String clsBsp = "net/minecraft/world/level/block/state/properties/BlockStateProperties";
-        String clsDir = "net/minecraft/core/Direction";
         String clsIp = "net/minecraft/world/item/Item$Properties";
         String clsIdMap = "net/minecraft/core/IdMap";
         String clsIdMapper = "net/minecraft/core/IdMapper";
@@ -4231,18 +4231,11 @@ public final class MinecraftAdapter26
             "()L" + clsBs + ";", false, MT_O_O, false);
         MethodHandle mGetSd = bindMethod(sym, cl, pub, diag, clsBlk, "getStateDefinition",
             "()L" + clsSd + ";", false, MT_O_O, false);
-        MethodHandles.Lookup blkPriv = privateLookupFor(sym, cl, clsBlk, diag);
-        MethodHandle mRegDef = bindMethod(sym, cl, blkPriv, diag, clsBlk, "registerDefaultState",
-            "(L" + clsBs + ";)V", false, MT_V_OO, false);
         MethodHandle mPoss = bindMethod(sym, cl, pub, diag, clsSd, "getPossibleStates",
             "()Lcom/google/common/collect/ImmutableList;", false, MT_O_O, false);
         MethodHandle mInitCache = bindMethod(sym, cl, pub, diag, clsBsb, "initCache", "()V", false, MT_V_O, false);
-        final MethodHandle mSetVal = bindMethod(sym, cl, pub, diag, clsSh, "setValue",
-            "(L" + clsProp + ";Ljava/lang/Comparable;)Ljava/lang/Object;", false, MT_O_OOO, false);
         final MethodHandle mGetVal = bindMethod(sym, cl, pub, diag, clsSh, "getValue",
             "(L" + clsProp + ";)Ljava/lang/Comparable;", false, MT_O_OO, false);
-        MethodHandle mHasProp = bindMethod(sym, cl, pub, diag, clsSh, "hasProperty",
-            "(L" + clsProp + ";)Z", false, MT_Z_OO, false);
         MethodHandle mStGetId = bindMethod(sym, cl, pub, diag, clsIdMap, "getId",
             "(Ljava/lang/Object;)I", false, MT_I_OO, false);
         MethodHandle mStAdd = bindMethod(sym, cl, pub, diag, clsIdMapper, "add",
@@ -4254,12 +4247,7 @@ public final class MinecraftAdapter26
         MethodHandle mIpUseBlockDesc = bindMethod(sym, cl, pub, diag, clsIp, "useBlockDescriptionPrefix",
             "()L" + clsIp + ";", false, MT_O_O, false);
 
-        Object propFacing6 = readStaticOpt(sym, cl, diag, clsBsp, "FACING");
-        Object propFacing4 = readStaticOpt(sym, cl, diag, clsBsp, "HORIZONTAL_FACING");
         final Object propLit = readStaticOpt(sym, cl, diag, clsBsp, "LIT");
-        Object propPowered = readStaticOpt(sym, cl, diag, clsBsp, "POWERED");
-        Object propWaterlogged = readStaticOpt(sym, cl, diag, clsBsp, "WATERLOGGED");
-        Object dirNorth = readStaticOpt(sym, cl, diag, clsDir, "NORTH");
 
         int nBlk = 0;
         int nItm = 0;
@@ -4414,15 +4402,6 @@ public final class MinecraftAdapter26
                         blk = ctor.newInstance(props, Integer.valueOf(b.defId));
                     } finally {
                         ProxyBlockFactory.endBlockInit();
-                    }
-                    if (sb != 0 && mDefState != null && mSetVal != null && mRegDef != null) {
-                        Object ds = mDefState.invokeExact(blk);
-                        ds = applyDefaultProp(ds, propFacing6, dirNorth, (sb & ProxyBlockFactory.STATE_FACING_6) != 0, mHasProp, mSetVal);
-                        ds = applyDefaultProp(ds, propFacing4, dirNorth, (sb & ProxyBlockFactory.STATE_FACING) != 0, mHasProp, mSetVal);
-                        ds = applyDefaultProp(ds, propLit, Boolean.FALSE, (sb & ProxyBlockFactory.STATE_LIT) != 0, mHasProp, mSetVal);
-                        ds = applyDefaultProp(ds, propPowered, Boolean.FALSE, (sb & ProxyBlockFactory.STATE_POWERED) != 0, mHasProp, mSetVal);
-                        ds = applyDefaultProp(ds, propWaterlogged, Boolean.FALSE, (sb & ProxyBlockFactory.STATE_WATERLOGGED) != 0, mHasProp, mSetVal);
-                        mRegDef.invokeExact(blk, ds);
                     }
                     Object ignoredReg = mRegKey.invokeExact(blkReg, key, blk);
                     if (ignoredReg == null) {
@@ -4789,18 +4768,6 @@ public final class MinecraftAdapter26
             }
             diag.warn("AD26_BY_BLOCK_PUT_FAIL", "Item.BY_BLOCK.put failed for " + id + ": " + t);
         }
-    }
-
-    private static Object applyDefaultProp(
-        Object state, Object prop, Object val, boolean enabled, MethodHandle mHasProp, MethodHandle mSetVal
-    ) throws Throwable {
-        if (!enabled || state == null || prop == null || val == null) {
-            return state;
-        }
-        if (mHasProp != null && !(boolean) mHasProp.invokeExact(state, prop)) {
-            return state;
-        }
-        return mSetVal.invokeExact(state, prop, val);
     }
 
     private static int normalizeStateBits(int sb) {
@@ -5293,6 +5260,8 @@ public final class MinecraftAdapter26
                     HostWorldActions hwa = ensureWorldActions(srv != null ? srv : minecraftInstance);
                     return hwa != null && hwa.handleTeleport(srv, flags, payload, offset, length);
                 }
+                case HostAbi.CMD_EFFECT_SYNC:
+                    return handleCmdEffectSync(payload, offset, length);
                 default:
                     return false;
             }
@@ -7381,9 +7350,216 @@ public final class MinecraftAdapter26
         }
     }
 
+    /** Registers a custom 26.1.2 {@code MobEffect} or {@code Holder<MobEffect>} for {@link HostAbi#CMD_EFFECT_SYNC}. */
+    void registerCustomEffect(int wireId, Object effectOrHolder) {
+        if (wireId >= ProxyEntityFactory.EFFECT_WIRE_ID_BASE && effectOrHolder != null) {
+            registeredEffectsByWireId.put(Integer.valueOf(wireId), effectOrHolder);
+        }
+    }
+
+    private boolean handleCmdEffectSync(byte[] payload, int offset, int length) {
+        if (payload == null || offset < 0 || length < HostCoreRuntime.CMD_EFFECT_SYNC_BYTES
+            || offset > payload.length - length) {
+            diag.warn("AD26_EFFECT_SYNC_SHORT", "CMD_EFFECT_SYNC too short: " + length);
+            return false;
+        }
+        final long entityId = Integer.toUnsignedLong(Xxh64.le32(payload, offset));
+        final int effectId = (payload[offset + 4] & 0xFF) | ((payload[offset + 5] & 0xFF) << 8);
+        final int amplifier = payload[offset + 6] & 0xFF;
+        final int effFlags = payload[offset + 7] & 0xFF;
+        final boolean ambient = (effFlags & 1) != 0;
+        final boolean showParticles = (effFlags & 2) != 0;
+        final int durationTicks = Xxh64.le32(payload, offset + 8);
+        final Object srv = resolveActiveServer();
+        Object seed = srv != null ? srv : (minecraftInstance != null ? minecraftInstance : serverPlayers.get(Long.valueOf(entityId)));
+        final ServerHandles sh = seed != null ? ensureServerHandles(seed) : null;
+        if (sh == null) {
+            logOnceInfo("AD26_EFFECT_SYNC_UNBOUND", "CMD_EFFECT_SYNC skipped: server handles unavailable");
+            return true;
+        }
+        Runnable task = new Runnable() {
+            @Override
+            public void run() {
+                applyEffectSync26(sh, srv, entityId, effectId, amplifier, ambient, showParticles, durationTicks);
+            }
+        };
+        if (srv != null && !isSameServerThread26(sh, srv) && srv instanceof Executor) {
+            ((Executor) srv).execute(task);
+        } else {
+            task.run();
+        }
+        return true;
+    }
+
+    private void applyEffectSync26(
+        ServerHandles sh, Object srv, long entityId, int effectId, int amplifier,
+        boolean ambient, boolean showParticles, int durationTicks
+    ) {
+        if (sh.clsLivingEntity == null) {
+            logOnceInfo("AD26_EFFECT_SYNC_UNBOUND", "CMD_EFFECT_SYNC skipped: LivingEntity class unbound");
+            return;
+        }
+        Object entity = findLivingEntityById26(sh, srv, entityId);
+        if (entity == null) {
+            logOnceInfo("AD26_EFFECT_ENTITY_MISS_" + entityId, "CMD_EFFECT_SYNC target LivingEntity missing: " + entityId);
+            return;
+        }
+        Object holder = resolveEffectHolder26(sh, effectId);
+        if (holder == null) {
+            logOnceInfo("AD26_EFFECT_MISS_" + effectId, "CMD_EFFECT_SYNC unresolved MobEffect id=" + effectId);
+            return;
+        }
+        try {
+            if (durationTicks > 0) {
+                if (sh.livingAddEffect == null || (sh.effectCtor5 == null && sh.effectCtor3 == null)) {
+                    logOnceInfo("AD26_EFFECT_ADD_UNBOUND", "CMD_EFFECT_SYNC skipped: addEffect/MobEffectInstance ctor unbound");
+                    return;
+                }
+                Object inst = sh.effectCtor5 != null
+                    ? sh.effectCtor5.invokeExact(holder, durationTicks, amplifier, ambient, showParticles)
+                    : sh.effectCtor3.invokeExact(holder, durationTicks, amplifier);
+                if (inst != null) {
+                    boolean added = (boolean) sh.livingAddEffect.invokeExact(entity, inst);
+                    if (!added) {
+                        logOnceInfo("AD26_EFFECT_ADD_FALSE_" + effectId, "LivingEntity.addEffect returned false for id=" + effectId);
+                    }
+                }
+            } else {
+                if (sh.livingRemoveEffect == null) {
+                    logOnceInfo("AD26_EFFECT_REM_UNBOUND", "CMD_EFFECT_SYNC skipped: removeEffect unbound");
+                    return;
+                }
+                boolean removed = (boolean) sh.livingRemoveEffect.invokeExact(entity, holder);
+                if (!removed) {
+                    logOnceInfo("AD26_EFFECT_REM_FALSE_" + effectId, "LivingEntity.removeEffect returned false for id=" + effectId);
+                }
+            }
+        } catch (Throwable t) {
+            reportHookError("applyEffectSync26", t);
+        }
+    }
+
+    private Object findLivingEntityById26(ServerHandles sh, Object srv, long entityId) {
+        if (entityId == 0L) {
+            return null;
+        }
+        Object target = serverPlayers.get(Long.valueOf(entityId));
+        if (target == null && srv != null) {
+            try {
+                if (sh.serverGetPlayerList != null && sh.playerListGetPlayers != null) {
+                    Object plist = sh.serverGetPlayerList.invokeExact(srv);
+                    Object listObj = plist != null ? sh.playerListGetPlayers.invokeExact(plist) : null;
+                    if (listObj instanceof List<?>) {
+                        List<?> list = (List<?>) listObj;
+                        for (int i = 0; i < list.size(); i++) {
+                            Object p = list.get(i);
+                            if (p != null && readEntityId(sh, p) == entityId) {
+                                target = p;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (target == null && sh.levelGetEntity != null) {
+                    int id32 = (int) entityId;
+                    if (sh.serverGetAllLevels != null) {
+                        Object all = sh.serverGetAllLevels.invokeExact(srv);
+                        if (all instanceof Iterable<?>) {
+                            for (Object lvl : (Iterable<?>) all) {
+                                if (lvl != null) {
+                                    target = sh.levelGetEntity.invokeExact(lvl, id32);
+                                    if (target != null) {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    } else if (sh.serverOverworld != null) {
+                        Object ow = sh.serverOverworld.invokeExact(srv);
+                        if (ow != null) {
+                            target = sh.levelGetEntity.invokeExact(ow, id32);
+                        }
+                    }
+                }
+            } catch (Throwable t) {
+                reportHookError("findLivingEntityById26", t);
+                return null;
+            }
+        }
+        return (target != null && sh.clsLivingEntity.isInstance(target)) ? target : null;
+    }
+
+    private Object resolveEffectHolder26(ServerHandles sh, int effectId) {
+        try {
+            Object reg = sh.mobEffectRegistry != null ? sh.mobEffectRegistry.invokeExact() : null;
+            if (effectId >= ProxyEntityFactory.EFFECT_WIRE_ID_BASE) {
+                Object custom = registeredEffectsByWireId.get(Integer.valueOf(effectId));
+                return wrapEffectHolder26(sh, reg, custom);
+            }
+            if (reg == null) {
+                return null;
+            }
+            if (sh.registryGetById != null) {
+                Object opt = sh.registryGetById.invokeExact(reg, effectId);
+                if (opt instanceof Optional<?> && ((Optional<?>) opt).isPresent()) {
+                    return ((Optional<?>) opt).get();
+                }
+            }
+            if (sh.registryGetHolderById != null) {
+                Object opt = sh.registryGetHolderById.invokeExact(reg, effectId);
+                if (opt instanceof Optional<?> && ((Optional<?>) opt).isPresent()) {
+                    return ((Optional<?>) opt).get();
+                }
+            }
+            if (sh.idMapById != null) {
+                Object eff = sh.idMapById.invokeExact(reg, effectId);
+                return wrapEffectHolder26(sh, reg, eff);
+            }
+        } catch (Throwable t) {
+            reportHookError("resolveEffectHolder26", t);
+        }
+        return null;
+    }
+
+    private static Object wrapEffectHolder26(ServerHandles sh, Object reg, Object eff) throws Throwable {
+        if (eff == null) {
+            return null;
+        }
+        if (sh.clsHolder != null && sh.clsHolder.isInstance(eff)) {
+            return eff;
+        }
+        if (reg != null && sh.registryWrapAsHolder != null) {
+            return sh.registryWrapAsHolder.invokeExact(reg, eff);
+        }
+        if (sh.holderDirect != null) {
+            return sh.holderDirect.invokeExact(eff);
+        }
+        return null;
+    }
+
     @Override
     public void onCommandExec(Object source, String cmd, int tag) {
-        runtime.dispatchIfActive(HostAbi.HOOK_COMMAND_EXEC);
+        long senderId = 0L;
+        if (source != null) {
+            ServerHandles sh = ensureServerHandles(source);
+            if (sh != null) {
+                try {
+                    Object entity = null;
+                    if (sh.clsCommandSourceStack != null && sh.clsCommandSourceStack.isInstance(source)
+                        && sh.cssGetEntity != null) {
+                        entity = sh.cssGetEntity.invokeExact(source);
+                    } else if (sh.clsEntity != null && sh.clsEntity.isInstance(source)) {
+                        entity = source;
+                    }
+                    if (entity != null) {
+                        senderId = readEntityId(sh, entity);
+                    }
+                } catch (Throwable t) {
+                    reportHookError("onCommandExec.sender", t);
+                }
+            }
+        }
+        runtime.dispatchCommandExec(senderId, cmd);
     }
 
     @Override
@@ -7640,7 +7816,7 @@ public final class MinecraftAdapter26
             Object title = mLit.invokeExact((Object) VirtualPackV2.DEFAULT_DESCRIPTION);
             Object builtIn = readStaticOpt(sym, cl, diag, "net/minecraft/server/packs/repository/PackSource", "BUILT_IN");
             Object loc = locC.getConstructor(String.class, compC, psC, Optional.class)
-                .newInstance(VIRTUAL_PACK_ID, title, builtIn, Optional.empty());
+                .newInstance(VIRTUAL_PACK_ID, title, builtIn, ProxyEntityFactory.createKnownPack(sym, cl));
             final Object resources = buildVirtualPackResources(cl, sym, vpack, loc, title, packType, ptC, locC);
             if (resources == null) {
                 return null;
@@ -9296,6 +9472,17 @@ public final class MinecraftAdapter26
         }
     }
 
+    private static MethodHandle bindPublicCtorOpt(
+        MethodHandles.Lookup pub, HostDiagRing diag, Class<?> ownerCls, MethodType ctorType, MethodType adapted
+    ) {
+        try {
+            return pub.findConstructor(ownerCls, ctorType).asType(adapted);
+        } catch (ReflectiveOperationException | IllegalArgumentException | LinkageError e) {
+            diag.info("AD26_BIND_MISS", "Optional constructor " + ownerCls.getName() + ctorType + ": " + e.getMessage());
+            return null;
+        }
+    }
+
     private static Class<?> loadClassOpt(SymbolTable sym, ClassLoader loader, String mojangInternal, HostDiagRing diag) {
         String mapped = sym.findClass(mojangInternal);
         if (mapped == null) {
@@ -9987,6 +10174,11 @@ public final class MinecraftAdapter26
         final MethodHandle serverGetCommands;
         final MethodHandle serverCreateCmdSource;
         final MethodHandle cssWithSuppressed;
+        final MethodHandle cssGetEntity;
+        final Class<?> clsEntity;
+        final Class<?> clsLivingEntity;
+        final Class<?> clsCommandSourceStack;
+        final Class<?> clsHolder;
         final MethodHandle commandsPerformPrefixed;
         final MethodHandle loopIsSameThread;
         final Object levelResourceRoot;
@@ -9996,6 +10188,7 @@ public final class MinecraftAdapter26
         final MethodHandle levelIsClientSide;
         final MethodHandle levelDimension;
         final MethodHandle levelGetBlockState;
+        final MethodHandle levelGetEntity;
         final MethodHandle levelSetBlock3;
         final MethodHandle levelRemoveBlock;
         final MethodHandle levelGetDefaultClockTime;
@@ -10017,6 +10210,16 @@ public final class MinecraftAdapter26
         final MethodHandle stateDefPossibleStates;
         final Object blockRegistry;
         final Object itemRegistry;
+        final MethodHandle mobEffectRegistry;
+        final MethodHandle registryGetById;
+        final MethodHandle registryGetHolderById;
+        final MethodHandle idMapById;
+        final MethodHandle registryWrapAsHolder;
+        final MethodHandle holderDirect;
+        final MethodHandle livingAddEffect;
+        final MethodHandle livingRemoveEffect;
+        final MethodHandle effectCtor5;
+        final MethodHandle effectCtor3;
         final MethodHandle idTryParse;
         final MethodHandle registryContainsKey;
         final MethodHandle registryGetValue;
@@ -10161,6 +10364,12 @@ public final class MinecraftAdapter26
                 "()L" + cssCls + ";", false, MT_O_O, false);
             cssWithSuppressed = bindMethod(sym, cl, pub, diag, cssCls, "withSuppressedOutput",
                 "()L" + cssCls + ";", false, MT_O_O, false);
+            cssGetEntity = bindMethod(sym, cl, pub, diag, cssCls, "getEntity",
+                "()Lnet/minecraft/world/entity/Entity;", false, MT_O_O, false);
+            clsEntity = loadClassOpt(sym, cl, "net/minecraft/world/entity/Entity", diag);
+            clsLivingEntity = loadClassOpt(sym, cl, "net/minecraft/world/entity/LivingEntity", diag);
+            clsCommandSourceStack = loadClassOpt(sym, cl, cssCls, diag);
+            clsHolder = loadClassOpt(sym, cl, "net/minecraft/core/Holder", diag);
             commandsPerformPrefixed = bindMethod(sym, cl, pub, diag, cmdsCls, "performPrefixedCommand",
                 "(L" + cssCls + ";Ljava/lang/String;)V", false, MT_V_OOO, false);
             loopIsSameThread = bindMethod(sym, cl, pub, diag, "net/minecraft/util/thread/BlockableEventLoop",
@@ -10187,6 +10396,11 @@ public final class MinecraftAdapter26
             levelGetBlockState = bindMethod(sym, cl, pub, diag, lvl, "getBlockState",
                 "(Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/level/block/state/BlockState;",
                 false, MT_O_OO, false);
+            MethodHandle lvlEnt = bindMethod(sym, cl, pub, diag, lvl, "getEntity",
+                "(I)Lnet/minecraft/world/entity/Entity;", false, MT_O_OI, false);
+            levelGetEntity = lvlEnt != null ? lvlEnt
+                : bindMethod(sym, cl, pub, diag, Mc26PatchPlan.CLS_SERVER_LEVEL, "getEntity",
+                    "(I)Lnet/minecraft/world/entity/Entity;", false, MT_O_OI, false);
             levelSetBlock3 = bindMethod(sym, cl, pub, diag, lvl, "setBlock",
                 "(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;I)Z",
                 false, MT_Z_OOOI, false);
@@ -10225,6 +10439,49 @@ public final class MinecraftAdapter26
 
             blockRegistry = readStaticOpt(sym, cl, diag, Mc26PatchPlan.CLS_BUILT_IN_REGISTRIES, "BLOCK");
             itemRegistry = readStaticOpt(sym, cl, diag, Mc26PatchPlan.CLS_BUILT_IN_REGISTRIES, "ITEM");
+            mobEffectRegistry = bindGetter(sym, cl, pub, diag, Mc26PatchPlan.CLS_BUILT_IN_REGISTRIES,
+                "MOB_EFFECT", true, MT_O_, false);
+            String regCls = "net/minecraft/core/Registry";
+            String holderCls = "net/minecraft/core/Holder";
+            String meiCls = "net/minecraft/world/effect/MobEffectInstance";
+            String livCls = "net/minecraft/world/entity/LivingEntity";
+            registryGetById = bindMethod(sym, cl, pub, diag, regCls, "get",
+                "(I)Ljava/util/Optional;", false, MT_O_OI, false);
+            registryGetHolderById = bindMethod(sym, cl, pub, diag, regCls, "getHolder",
+                "(I)Ljava/util/Optional;", false, MT_O_OI, false);
+            idMapById = bindMethod(sym, cl, pub, diag, "net/minecraft/core/IdMap", "byId",
+                "(I)Ljava/lang/Object;", false, MT_O_OI, false);
+            registryWrapAsHolder = bindMethod(sym, cl, pub, diag, regCls, "wrapAsHolder",
+                "(Ljava/lang/Object;)L" + holderCls + ";", false, MT_O_OO, false);
+            holderDirect = bindMethod(sym, cl, pub, diag, holderCls, "direct",
+                "(Ljava/lang/Object;)L" + holderCls + ";", true, MT_O_O, false);
+            livingAddEffect = bindMethod(sym, cl, pub, diag, livCls, "addEffect",
+                "(L" + meiCls + ";)Z", false, MT_Z_OO, false);
+            livingRemoveEffect = bindMethod(sym, cl, pub, diag, livCls, "removeEffect",
+                "(L" + holderCls + ";)Z", false, MT_Z_OO, false);
+            MethodType mtMei5 = MethodType.methodType(
+                Object.class, Object.class, int.class, int.class, boolean.class, boolean.class);
+            MethodHandle cMei5 = bindMethod(sym, cl, pub, diag, meiCls, "<init>",
+                "(L" + holderCls + ";IIZZ)V", false, mtMei5, false);
+            MethodHandle cMei3 = bindMethod(sym, cl, pub, diag, meiCls, "<init>",
+                "(L" + holderCls + ";II)V", false, MT_O_OII, false);
+            if ((cMei5 == null || cMei3 == null) && clsHolder != null) {
+                Class<?> clsMei = loadClassOpt(sym, cl, meiCls, diag);
+                if (clsMei != null) {
+                    if (cMei5 == null) {
+                        cMei5 = bindPublicCtorOpt(pub, diag, clsMei,
+                            MethodType.methodType(void.class, clsHolder, int.class, int.class, boolean.class, boolean.class),
+                            mtMei5);
+                    }
+                    if (cMei3 == null) {
+                        cMei3 = bindPublicCtorOpt(pub, diag, clsMei,
+                            MethodType.methodType(void.class, clsHolder, int.class, int.class),
+                            MT_O_OII);
+                    }
+                }
+            }
+            effectCtor5 = cMei5;
+            effectCtor3 = cMei3;
             idTryParse = bindMethod(sym, cl, pub, diag, "net/minecraft/resources/Identifier", "tryParse",
                 "(Ljava/lang/String;)Lnet/minecraft/resources/Identifier;", true, MT_O_O, false);
             String reg = "net/minecraft/core/Registry";

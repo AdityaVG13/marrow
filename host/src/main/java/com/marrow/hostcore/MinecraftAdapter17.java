@@ -409,6 +409,7 @@ public final class MinecraftAdapter17 implements
     private final Map<Object, String> itemObjToName =
         Collections.synchronizedMap(new IdentityHashMap<Object, String>());
     private final Map<Long, Object> trackedPlayers = new ConcurrentHashMap<Long, Object>();
+    private final Map<Integer, Object> registeredEffectsByWireId = new ConcurrentHashMap<Integer, Object>();
     private final Map<PortMirrorContainer.PortKey, Integer> appliedPortGenerations =
         new ConcurrentHashMap<PortMirrorContainer.PortKey, Integer>();
     private final Set<Long> seenPlayerIdsScratch = new HashSet<Long>();
@@ -5152,17 +5153,15 @@ public final class MinecraftAdapter17 implements
 
     @Override
     public void onCommandExec(Object source, String cmd, int versionTag) {
-        byte[] b = cmd != null ? cmd.getBytes(StandardCharsets.UTF_8) : new byte[0];
-        int n = Math.min(b.length, (int) HostAbi.STATUS_MAX_BYTES);
-        OffHeapRegion frame = rt.hostFrame();
-        frame.putInt(HostAbi.HF_STATUS_LEN, n);
-        if (n > 0) {
-            frame.putBytes(HostAbi.HF_STATUS_DATA, b, 0, n);
+        if (source != null) {
+            ensureHandles(source.getClass().getClassLoader());
         }
-        int senderId = source != null ? (int) readEntityId(source) : 0;
-        int cmdHash = (int) Xxh64.hash(cmd != null ? cmd : "");
-        pushServerEvent(HostAbi.EV_COMMAND_EXEC, 0, senderId, cmdHash, (int) HostAbi.HF_STATUS_DATA);
-        applyServerOut(rt.dispatchIfActive(HostAbi.HOOK_COMMAND_EXEC));
+        SymHandles sh = this.h;
+        long senderId = 0L;
+        if (source != null && (sh.clsEntity == null || sh.clsEntity.isInstance(source))) {
+            senderId = readEntityId(source);
+        }
+        applyServerOut(rt.dispatchCommandExecRaw(senderId, cmd));
     }
 
     @Override
@@ -7795,9 +7794,173 @@ public final class MinecraftAdapter17 implements
                 rt.hostFrame().putInt(HostAbi.HF_CHUNK_DIRTY, 1);
                 return true;
             }
+            case HostAbi.CMD_EFFECT_SYNC:
+                return handleEffectSync(srv, payload, offset, length);
             default:
                 return false;
         }
+    }
+
+    /** Registers a custom 1.7.10 {@code Potion} instance for {@link HostAbi#CMD_EFFECT_SYNC} wire routing. */
+    void registerCustomEffect(int wireId, Object potion) {
+        if (wireId >= ProxyEntityFactory.EFFECT_WIRE_ID_BASE && potion != null) {
+            registeredEffectsByWireId.put(Integer.valueOf(wireId), potion);
+        }
+    }
+
+    private boolean handleEffectSync(Object srv, byte[] payload, int offset, int length) {
+        if (payload == null || offset < 0 || length < HostCoreRuntime.CMD_EFFECT_SYNC_BYTES
+            || offset > payload.length - length) {
+            diag.warn("MC17_EFFECT_SYNC_SHORT", "CMD_EFFECT_SYNC too short: " + length);
+            return false;
+        }
+        long entityId = Integer.toUnsignedLong(Xxh64.le32(payload, offset));
+        int effectId = (payload[offset + 4] & 0xFF) | ((payload[offset + 5] & 0xFF) << 8);
+        int amplifier = payload[offset + 6] & 0xFF;
+        int effFlags = payload[offset + 7] & 0xFF;
+        boolean ambient = (effFlags & 1) != 0;
+        int durationTicks = Xxh64.le32(payload, offset + 8);
+        Object seed = srv != null ? srv : (this.mc != null ? this.mc : trackedPlayers.get(Long.valueOf(entityId)));
+        SymHandles sh = seed != null ? ensureHandles(seed.getClass().getClassLoader()) : this.h;
+        if (sh == null || sh.clsEntityLiving == null) {
+            logOnce("effectSync.unbound", "CMD_EFFECT_SYNC skipped: EntityLivingBase handles unbound");
+            return true;
+        }
+        Object entity = findLivingEntityById17(sh, srv, entityId);
+        if (entity == null) {
+            logOnce("effectSync.miss." + entityId, "CMD_EFFECT_SYNC target EntityLivingBase missing: " + entityId);
+            return true;
+        }
+        int potionId = resolvePotionId17(sh, effectId);
+        if (potionId < 0) {
+            logOnce("effectSync.eff." + effectId, "CMD_EFFECT_SYNC unresolved Potion effect_id=" + effectId);
+            return true;
+        }
+        try {
+            if (durationTicks > 0) {
+                if (sh.livingAddPotionEffect == null
+                    || (sh.potionEffectCtor4 == null && sh.potionEffectCtor3 == null)) {
+                    logOnce("effectSync.addUnbound", "CMD_EFFECT_SYNC skipped: addPotionEffect/PotionEffect ctor unbound");
+                    return true;
+                }
+                Object inst = sh.potionEffectCtor4 != null
+                    ? sh.potionEffectCtor4.invoke(potionId, durationTicks, amplifier, ambient)
+                    : sh.potionEffectCtor3.invoke(potionId, durationTicks, amplifier);
+                if (inst != null) {
+                    sh.livingAddPotionEffect.invoke(entity, inst);
+                }
+            } else {
+                if (sh.livingRemovePotionEffect == null) {
+                    logOnce("effectSync.remUnbound", "CMD_EFFECT_SYNC skipped: removePotionEffect unbound");
+                    return true;
+                }
+                sh.livingRemovePotionEffect.invoke(entity, potionId);
+            }
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            reportInvokeErrorOnce("handleEffectSync17", t);
+        }
+        return true;
+    }
+
+    private Object findLivingEntityById17(SymHandles sh, Object srv, long entityId) {
+        if (entityId == 0L) {
+            return null;
+        }
+        Object target = trackedPlayers.get(Long.valueOf(entityId));
+        if (target == null && srv != null) {
+            target = findOnlinePlayerById(srv, entityId);
+        }
+        if (target == null && srv != null) {
+            try {
+                Object[] worlds = null;
+                if (sh.srvWorldServers != null) {
+                    Object raw = sh.srvWorldServers.invoke(srv);
+                    if (raw instanceof Object[]) {
+                        worlds = (Object[]) raw;
+                    }
+                } else if (sh.srvWorldForDim != null) {
+                    Object ow = sh.srvWorldForDim.invoke(srv, 0);
+                    if (ow != null) {
+                        worlds = new Object[] { ow };
+                    }
+                }
+                if (worlds != null) {
+                    int id32 = (int) entityId;
+                    for (int i = 0; i < worlds.length && target == null; i++) {
+                        Object w = worlds[i];
+                        if (w == null) {
+                            continue;
+                        }
+                        if (sh.worldGetEntityById != null) {
+                            target = sh.worldGetEntityById.invoke(w, id32);
+                        } else if (sh.worldLoadedEntityList != null) {
+                            Object listObj = sh.worldLoadedEntityList.invoke(w);
+                            if (listObj instanceof List<?>) {
+                                List<?> list = (List<?>) listObj;
+                                for (int j = 0; j < list.size(); j++) {
+                                    Object e = list.get(j);
+                                    if (e != null && readEntityId(e) == entityId) {
+                                        target = e;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                reportInvokeErrorOnce("findLivingEntityById17", t);
+                return null;
+            }
+        }
+        return (target != null && sh.clsEntityLiving.isInstance(target)) ? target : null;
+    }
+
+    private int resolvePotionId17(SymHandles sh, int effectId) {
+        Object[] potionTypes = null;
+        if (sh.potionTypesGet != null) {
+            Object raw = readStaticObj(sh.potionTypesGet);
+            if (raw instanceof Object[]) {
+                potionTypes = (Object[]) raw;
+            }
+        }
+        if (effectId >= ProxyEntityFactory.EFFECT_WIRE_ID_BASE) {
+            Object custom = registeredEffectsByWireId.get(Integer.valueOf(effectId));
+            if (custom != null) {
+                if (sh.potionIdField != null) {
+                    int pid = readIntField(sh.potionIdField, custom, -1);
+                    if (pid > 0) {
+                        return pid;
+                    }
+                }
+                if (potionTypes != null) {
+                    for (int i = 0; i < potionTypes.length; i++) {
+                        if (potionTypes[i] == custom) {
+                            return i;
+                        }
+                    }
+                }
+            }
+            int slot = ProxyEntityFactory.POTION_17_MIN_SLOT + (effectId - ProxyEntityFactory.EFFECT_WIRE_ID_BASE);
+            if (potionTypes != null
+                && slot >= ProxyEntityFactory.POTION_17_MIN_SLOT
+                && slot <= ProxyEntityFactory.POTION_17_MAX_SLOT
+                && slot < potionTypes.length
+                && potionTypes[slot] != null) {
+                return slot;
+            }
+            return -1;
+        }
+        if (effectId <= 0 || potionTypes == null || effectId >= potionTypes.length || potionTypes[effectId] == null) {
+            return -1;
+        }
+        return effectId;
     }
 
     @Override
@@ -8803,7 +8966,7 @@ public final class MinecraftAdapter17 implements
         final MethodHandles.Lookup lookup = MethodHandles.lookup();
 
         Class<?> clsBlock, clsItemBlock, clsItemStack, clsMaterial, clsArmorMaterial;
-        Class<?> clsEntity, clsTileEntity, clsIInventory, clsISidedInventory, clsISaveHandler;
+        Class<?> clsEntity, clsEntityLiving, clsTileEntity, clsIInventory, clsISidedInventory, clsISaveHandler;
         Class<?> clsIResourcePack, clsReloadListener, clsResourceLocation, clsMetadataSerializer;
         Object matRock, matGlass, matWater, matLava, tabBlock, tabMisc, tabTools, tabCombat;
 
@@ -8844,7 +9007,7 @@ public final class MinecraftAdapter17 implements
         MethodHandle worldProvider, providerDimId, providerHasNoSky, worldIsRemote;
         MethodHandle worldGetBlock, worldSetBlock, worldGetTime, worldGetRain, worldGetThunder, worldLastLightningBolt;
         MethodHandle worldGetCelestialAngleRad, worldGetCelestialAngle;
-        MethodHandle worldGetTileEntity, worldGetChunkFromChunkCoords;
+        MethodHandle worldGetTileEntity, worldGetChunkFromChunkCoords, worldGetEntityById, worldLoadedEntityList;
         MethodHandle worldGetSaveHandler, worldSaveHandlerField, saveHandlerGetWorldDir;
         MethodHandle chunkWorldObj, chunkX, chunkZ, chunkGetStorageArrays, chunkStorageArrays;
         MethodHandle chunkGetBiomeArray, chunkBiomeArray;
@@ -8856,7 +9019,7 @@ public final class MinecraftAdapter17 implements
         MethodHandle invGetSize, invGetSlot, invSetSlot, invMarkDirty;
         MethodHandle sidedGetSlots;
 
-        MethodHandle srvInitiateShutdown, srvWorldForDim, srvGetCommandManager, srvGetConfigManager, srvAnvilFile;
+        MethodHandle srvInitiateShutdown, srvWorldForDim, srvWorldServers, srvGetCommandManager, srvGetConfigManager, srvAnvilFile;
         MethodHandle scmPlayerList, scmTransferDim, cmdExecute;
 
         MethodHandle entWorldObj, entPrevX, entPrevY, entPrevZ, entPosX, entPosY, entPosZ;
@@ -8868,7 +9031,9 @@ public final class MinecraftAdapter17 implements
         MethodHandle entBoundingBox, entIgnoreFrustumCheck;
         MethodHandle aabbMinX, aabbMinY, aabbMinZ, aabbMaxX, aabbMaxY, aabbMaxZ;
         MethodHandle livingGetHealth, livingSetYawHead, livingGetHeldItem;
-        MethodHandle potionNightVisionGet, livingIsPotionActive, livingGetActivePotionEffect, potionEffectGetDuration;
+        MethodHandle potionNightVisionGet, potionTypesGet, potionIdField;
+        MethodHandle livingIsPotionActive, livingGetActivePotionEffect, livingAddPotionEffect, livingRemovePotionEffect;
+        MethodHandle potionEffectGetDuration, potionEffectCtor4, potionEffectCtor3;
         MethodHandle playerInventory, playerCapabilities, playerGetEquipped, playerGetFoodStats;
         MethodHandle playerGetGameProfile, playerGetName, playerDropItem;
         MethodHandle playerInvContainer, playerOpenContainer, containerDetectChanges, containerCanInteractWith;
@@ -8910,6 +9075,7 @@ public final class MinecraftAdapter17 implements
             clsMaterial = loadMappedClass(cl, MC_MATERIAL, false);
             clsArmorMaterial = loadMappedOrFallbackClass(cl, MC_ITEM_ARMOR_MATERIAL, isyms.armorMaterial17);
             clsEntity = loadMappedClass(cl, MC_ENTITY, false);
+            clsEntityLiving = loadMappedClass(cl, MC_ENTITY_LIVING, false);
             clsTileEntity = loadMappedClass(cl, MC_TILE_ENTITY, false);
             clsIInventory = loadMappedClass(cl, MC_IINVENTORY, false);
             clsISidedInventory = loadMappedOrFallbackClass(cl, MC_ISIDED_INVENTORY, bsyms.sidedInventory17);
@@ -9158,6 +9324,9 @@ public final class MinecraftAdapter17 implements
 
             srvInitiateShutdown = method(cl, MC_MINECRAFT_SERVER, "initiateShutdown", "()V", false);
             srvWorldForDim = method(cl, MC_MINECRAFT_SERVER, "worldServerForDimension", "(I)L" + MC_WORLD_SERVER + ";", false);
+            srvWorldServers = fieldGet(cl, MC_MINECRAFT_SERVER, "worldServers", false);
+            worldGetEntityById = method(cl, MC_WORLD, "getEntityByID", "(I)L" + MC_ENTITY + ";", false);
+            worldLoadedEntityList = fieldGet(cl, MC_WORLD, "loadedEntityList", false);
             srvGetCommandManager = method(cl, MC_MINECRAFT_SERVER, "getCommandManager", "()L" + MC_CMD_MANAGER + ";", false);
             srvGetConfigManager = method(cl, MC_MINECRAFT_SERVER, "getConfigurationManager", "()L" + MC_SCM + ";", false);
             srvAnvilFile = fieldGet(cl, MC_MINECRAFT_SERVER, "anvilFile", false);
@@ -9209,10 +9378,17 @@ public final class MinecraftAdapter17 implements
             livingSetYawHead = method(cl, MC_ENTITY_LIVING, "setRotationYawHead", "(F)V", false);
             livingGetHeldItem = method(cl, MC_ENTITY_LIVING, "getHeldItem", "()L" + MC_ITEM_STACK + ";", false);
             potionNightVisionGet = fieldGet(cl, MC_POTION, "nightVision", true);
+            potionTypesGet = fieldGet(cl, MC_POTION, "potionTypes", true);
+            potionIdField = fieldGet(cl, MC_POTION, "id", false);
             livingIsPotionActive = method(cl, MC_ENTITY_LIVING, "isPotionActive", "(L" + MC_POTION + ";)Z", false);
             livingGetActivePotionEffect = method(
                 cl, MC_ENTITY_LIVING, "getActivePotionEffect", "(L" + MC_POTION + ";)L" + MC_POTION_EFFECT + ";", false);
+            livingAddPotionEffect = method(
+                cl, MC_ENTITY_LIVING, "addPotionEffect", "(L" + MC_POTION_EFFECT + ";)V", false);
+            livingRemovePotionEffect = method(cl, MC_ENTITY_LIVING, "removePotionEffect", "(I)V", false);
             potionEffectGetDuration = method(cl, MC_POTION_EFFECT, "getDuration", "()I", false);
+            potionEffectCtor4 = ctor(cl, MC_POTION_EFFECT, "(IIIZ)V");
+            potionEffectCtor3 = ctor(cl, MC_POTION_EFFECT, "(III)V");
 
             playerInventory = fieldGet(cl, MC_ENTITY_PLAYER, "inventory", false);
             playerCapabilities = fieldGet(cl, MC_ENTITY_PLAYER, "capabilities", false);

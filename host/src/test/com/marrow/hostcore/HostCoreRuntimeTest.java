@@ -63,6 +63,7 @@ public final class HostCoreRuntimeTest {
             testV15GbufferInterceptPropsAndPacketArena(tmp);
             testV20ProductionFixes(tmp);
             testV29VesselShaderUniformsRenderDistAndMrcpAtomic(tmp);
+            testV46StageFbosGeomDrawnCommandExecAndInPlaceRebind(tmp);
             System.out.println("[HostCoreRuntimeTest] PASS (" + passed + " checks)");
         } finally {
             deleteRecursive(tmp);
@@ -528,6 +529,7 @@ public final class HostCoreRuntimeTest {
                 "no MSFU upload while gbufferProjection is still identity");
             NativeShaderBridge nsb = rt.nativeShaderBridge();
             check(nsb != null, "nativeShaderBridge lazily created");
+            check(nsb.isRequirePopulatedProjection(), "nativeShaderBridge enables requirePopulatedProjection");
             checkEq(1L, nsb.stateApplyCount(), "state applied once");
             rt.onShaderFrameEnd();
 
@@ -557,6 +559,9 @@ public final class HostCoreRuntimeTest {
             rt.hostFrame().putInt(HostAbi.HF_DIMENSION_ID, -1);
             rt.onFrameBegin(null);
             rt.onShaderFrameBegin(addr);
+            check(!b.configs.containsKey(NativeShaderBridge.CFG_SHADER_MSFU_HEX),
+                "onShaderFrameBegin does not prematurely upload MSFU before syncShaderUniforms");
+            check(rt.syncShaderUniforms(), "syncShaderUniforms uploads MSFU once projection is populated");
             String hex = b.configs.get(NativeShaderBridge.CFG_SHADER_MSFU_HEX);
             check(hex != null && hex.length() == NativeShaderBridge.MSFU_HEX_CHARS, "MSFU hex uploaded (1984 chars)");
             ShaderGbufferBridge.ShaderFrameUniforms su = rt.gbufferBridge().getUniforms();
@@ -1442,7 +1447,7 @@ public final class HostCoreRuntimeTest {
     }
 
     private static final class HeapRegion implements OffHeapRegion {
-        private final long addr;
+        private volatile long addr;
         private final byte[] data;
         private final ByteBuffer buf;
         HeapRegion(long addr, int size) {
@@ -1485,6 +1490,9 @@ public final class HostCoreRuntimeTest {
         volatile boolean bound = true;
         volatile byte[] shaderStateResponse;
         final AtomicInteger shaderStateQueries = new AtomicInteger();
+        volatile byte[] shaderStageFbosResponse;
+        final AtomicInteger shaderStageFbosQueries = new AtomicInteger();
+        volatile RuntimeException dispatchThrow;
         volatile byte[] clotSectionResponse;
         volatile String rejectConfigKey;
         volatile int rejectConfigRc = -2;
@@ -1517,6 +1525,10 @@ public final class HostCoreRuntimeTest {
             Runnable cb = onDispatch;
             if (cb != null) {
                 cb.run();
+            }
+            RuntimeException ex = dispatchThrow;
+            if (ex != null) {
+                throw ex;
             }
             return nextDispatchRc;
         }
@@ -1556,6 +1568,18 @@ public final class HostCoreRuntimeTest {
             if (kind == HostAbi.QUERY_SHADER_STATE) {
                 shaderStateQueries.incrementAndGet();
                 byte[] resp = shaderStateResponse;
+                if (resp == null) {
+                    return 0L;
+                }
+                HeapRegion dst = regions.get(Long.valueOf(outAddr));
+                if (dst != null && outCap >= resp.length) {
+                    dst.putBytes(0L, resp, 0, resp.length);
+                }
+                return resp.length;
+            }
+            if (kind == HostAbi.QUERY_SHADER_STAGE_FBOS) {
+                shaderStageFbosQueries.incrementAndGet();
+                byte[] resp = shaderStageFbosResponse;
                 if (resp == null) {
                     return 0L;
                 }
@@ -2968,6 +2992,317 @@ public final class HostCoreRuntimeTest {
             }
         } finally {
             suite.resetForTest();
+        }
+    }
+
+    private static byte[] encodeStageFbos(int[] fbos) {
+        byte[] raw = new byte[HostAbi.SHADER_STAGE_FBOS_BYTES];
+        for (int i = 0; i < HostAbi.SHADER_STAGE_FBOS_COUNT; i++) {
+            Xxh64.putLe32(raw, i * 4, (fbos != null && i < fbos.length) ? fbos[i] : 0);
+        }
+        return raw;
+    }
+
+    private static void testV46StageFbosGeomDrawnCommandExecAndInPlaceRebind(Path tmp) throws Exception {
+        // 1. QUERY_SHADER_STAGE_FBOS (15, 108 B -> setStageFbos, skip unchanged, clear on rc <= 0 & disable),
+        //    no premature frame-A MSFU push on frame-B begin, and bloodstream.geom_drawn on onWorldPost.
+        MockBackend b = new MockBackend();
+        HostCoreRuntime rt = new HostCoreRuntime(b, tmp.resolve("v46-shader"), HostAbi.MC_1_21_1, true, false, false);
+        try {
+            StubGl gl = new StubGl() {
+                @Override public boolean hasExtendedGlOps() { return true; }
+            };
+            rt.setGbufferGlCallbacksForTest(gl);
+            rt.init(0x1234L);
+            long addr = rt.hostFrame().address();
+
+            int[] progs = new int[ShaderGbufferBridge.STAGE_TABLE_SIZE];
+            progs[ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN] = 66;
+            progs[ShaderGbufferBridge.STAGE_GBUFFERS_WATER] = 67;
+            byte[] gbufState = new byte[NativeShaderBridge.SHADER_STATE_BYTES];
+            NativeShaderBridge.ShaderState.encode(
+                true, HostAbi.SHADER_STATE_FLAG_GBUFFERS, 1024, 12, 0, 0, progs, gbufState, 0);
+            b.shaderStateResponse = gbufState;
+
+            int[] fbos1 = new int[HostAbi.SHADER_STAGE_FBOS_COUNT];
+            fbos1[ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN] = 42;
+            fbos1[ShaderGbufferBridge.STAGE_GBUFFERS_WATER] = 77;
+            b.shaderStageFbosResponse = encodeStageFbos(fbos1);
+
+            float[] projA = new float[] {
+                1.0f, 0.0f, 0.0f, 0.0f,
+                0.0f, 1.5f, 0.0f, 0.0f,
+                0.0f, 0.0f, -1.001f, -1.0f,
+                0.0f, 0.0f, -0.1f, 0.0f
+            };
+            float[] mvA = new float[] {
+                1.0f, 0.0f, 0.0f, 0.0f,
+                0.0f, 1.0f, 0.0f, 0.0f,
+                0.0f, 0.0f, 1.0f, 0.0f,
+                1.0f, 2.0f, 3.0f, 1.0f
+            };
+            float[] mvB = new float[] {
+                1.0f, 0.0f, 0.0f, 0.0f,
+                0.0f, 1.0f, 0.0f, 0.0f,
+                0.0f, 0.0f, 1.0f, 0.0f,
+                4.0f, 5.0f, 6.0f, 1.0f
+            };
+            rt.renderFrameSync().setProjection(projA);
+            rt.renderFrameSync().setModelView(mvA);
+            rt.flushRenderToHostFrame();
+
+            rt.onFrameBegin(null);
+            rt.onShaderFrameBegin(addr);
+            checkEq(1, b.shaderStageFbosQueries.get(), "v46: queried QUERY_SHADER_STAGE_FBOS on frame 1");
+            checkEq(42, rt.gbufferBridge().getStageFbo(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN), "v46: terrain FBO 42");
+            checkEq(77, rt.gbufferBridge().getStageFbo(ShaderGbufferBridge.STAGE_GBUFFERS_WATER), "v46: water FBO 77");
+            checkEq(0L, rt.nativeShaderBridge().uniformPushCount(), "v46: no premature MSFU push inside onShaderFrameBegin");
+            check(rt.nativeShaderBridge().isRequirePopulatedProjection(), "v46: requirePopulatedProjection is true");
+            check(rt.syncShaderUniforms(), "v46: frame A syncShaderUniforms pushes MSFU");
+            checkEq(1L, rt.nativeShaderBridge().uniformPushCount(), "v46: frame A pushCount == 1");
+            rt.onShaderFrameEnd();
+
+            // Unchanged 108 B stage FBO table skips setStageFbos, and frame B begin does not push stale frame A.
+            rt.gbufferBridge().setStageFbo(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN, 999);
+            rt.onFrameBegin(null);
+            rt.onShaderFrameBegin(addr);
+            checkEq(2, b.shaderStageFbosQueries.get(), "v46: polled stage FBOs on frame 2");
+            checkEq(999, rt.gbufferBridge().getStageFbo(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN),
+                "v46: unchanged stage FBO array skipped setStageFbos");
+            checkEq(1L, rt.nativeShaderBridge().uniformPushCount(),
+                "v46: frame B onShaderFrameBegin did not prematurely push stale frame A MSFU");
+            rt.renderFrameSync().setModelView(mvB);
+            rt.flushRenderToHostFrame();
+            check(rt.syncShaderUniforms(), "v46: frame B syncShaderUniforms pushes mvB");
+            checkEq(2L, rt.nativeShaderBridge().uniformPushCount(), "v46: frame B pushCount == 2");
+            ShaderGbufferBridge.ShaderFrameUniforms dec = new ShaderGbufferBridge.ShaderFrameUniforms();
+            dec.deserializeFromLittleEndian(
+                NativeShaderBridge.decodeHex(b.configs.get(NativeShaderBridge.CFG_SHADER_MSFU_HEX)), 0);
+            check(Arrays.equals(mvB, dec.gbufferModelView), "v46: uploaded MSFU contains mvB");
+            rt.onShaderFrameEnd();
+
+            // Changed stage FBO table applies new handles.
+            fbos1[ShaderGbufferBridge.STAGE_GBUFFERS_WATER] = 88;
+            b.shaderStageFbosResponse = encodeStageFbos(fbos1);
+            rt.onFrameBegin(null);
+            rt.onShaderFrameBegin(addr);
+            checkEq(42, rt.gbufferBridge().getStageFbo(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN), "v46: terrain FBO restored to 42");
+            checkEq(88, rt.gbufferBridge().getStageFbo(ShaderGbufferBridge.STAGE_GBUFFERS_WATER), "v46: water FBO updated to 88");
+            rt.onShaderFrameEnd();
+
+            // rc <= 0 clears stage FBOs.
+            b.shaderStageFbosResponse = null;
+            rt.onFrameBegin(null);
+            rt.onShaderFrameBegin(addr);
+            checkEq(0, rt.gbufferBridge().getStageFbo(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN), "v46: rc<=0 clears terrain FBO");
+            checkEq(0, rt.gbufferBridge().getStageFbo(ShaderGbufferBridge.STAGE_GBUFFERS_WATER), "v46: rc<=0 clears water FBO");
+            rt.onShaderFrameEnd();
+
+            // Draw-scoped bloodstream.geom_drawn: "0" on zero draws, "1" after one draw, untouched when disabled.
+            b.shaderStageFbosResponse = encodeStageFbos(fbos1);
+            rt.gbufferBridge().setDrawScopedSwap(true);
+            rt.onFrameBegin(null);
+            rt.onShaderFrameBegin(addr);
+            rt.onShaderGbufferStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+            rt.onShaderGbufferStage(ShaderGbufferBridge.STAGE_NONE);
+            rt.onWorldPost();
+            checkEq("0", b.configs.get(HostCoreRuntime.CFG_BLOODSTREAM_GEOM_DRAWN), "v46: geom_drawn=0 with zero draws");
+            rt.onShaderFrameEnd();
+
+            rt.onFrameBegin(null);
+            rt.onShaderFrameBegin(addr);
+            rt.onShaderGbufferStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+            rt.gbufferBridge().onBeforeDraw();
+            rt.gbufferBridge().onAfterDraw();
+            rt.onShaderGbufferStage(ShaderGbufferBridge.STAGE_NONE);
+            rt.onWorldPost();
+            checkEq("1", b.configs.get(HostCoreRuntime.CFG_BLOODSTREAM_GEOM_DRAWN), "v46: geom_drawn=1 after one draw");
+            rt.onShaderFrameEnd();
+
+            b.configs.remove(HostCoreRuntime.CFG_BLOODSTREAM_GEOM_DRAWN);
+            rt.gbufferBridge().setDrawScopedSwap(false);
+            rt.onFrameBegin(null);
+            rt.onShaderFrameBegin(addr);
+            rt.onWorldPost();
+            check(!b.configs.containsKey(HostCoreRuntime.CFG_BLOODSTREAM_GEOM_DRAWN),
+                "v46: geom_drawn not emitted when draw-scoped swap is off");
+            rt.onShaderFrameEnd();
+
+            // Disable shaders clears stage FBOs.
+            checkEq(42, rt.gbufferBridge().getStageFbo(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN), "v46: terrain FBO active before disable");
+            b.shaderStateResponse = null;
+            rt.onFrameBegin(null);
+            rt.onShaderFrameBegin(addr);
+            check(!rt.gbufferBridge().isEnabled(), "v46: gbufferBridge disabled");
+            checkEq(0, rt.gbufferBridge().getStageFbo(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN), "v46: disable clears terrain FBO");
+            checkEq(0, rt.gbufferBridge().getStageFbo(ShaderGbufferBridge.STAGE_GBUFFERS_WATER), "v46: disable clears water FBO");
+            rt.onShaderFrameEnd();
+        } finally {
+            rt.shutdown();
+        }
+
+        // 2. Shared dispatchCommandExec: UTF-8 boundary clamp (763 ASCII + 3-byte -> 763), leading '/',
+        //    mailbox fields, EV_COMMAND_EXEC push, server command drain, cancel flag, and finally zeroing.
+        MockBackend bc = new MockBackend();
+        bc.hooksMask = HostAbi.HOOK_COMMAND_EXEC;
+        final HostCoreRuntime rtc = new HostCoreRuntime(bc, tmp.resolve("v46-cmd"), HostAbi.MC_1_21_1, true, false, false);
+        try {
+            rtc.init(0L);
+            StringBuilder sb = new StringBuilder(770);
+            sb.append('/');
+            for (int i = 0; i < 763; i++) {
+                sb.append('a');
+            }
+            String expected763 = sb.substring(1);
+            sb.append('\u2603'); // 3-byte UTF-8: total 766 bytes after stripping '/'
+            final int[] seenLen = { -1 };
+            final long[] seenActor = { -1L };
+            final long[] seenHash = { 0L };
+            final String[] seenText = { null };
+            final AtomicInteger drainedChat = new AtomicInteger();
+            rtc.setServerCommandListener(new HostCoreRuntime.ServerCommandListener() {
+                @Override public boolean onServerCommand(int opcode, int flags, byte[] payload, int off, int len) {
+                    if (opcode == HostAbi.CMD_CHAT) {
+                        drainedChat.incrementAndGet();
+                        return true;
+                    }
+                    return false;
+                }
+            });
+            bc.onDispatch = new Runnable() {
+                @Override public void run() {
+                    OffHeapRegion f = rtc.hostFrame();
+                    seenActor[0] = f.getLong(HostAbi.HF_COMBAT_LOOT_ACTOR);
+                    seenHash[0] = f.getLong(HostAbi.HF_COMBAT_LOOT_HASH);
+                    int n = f.getInt(HostAbi.HF_STATUS_LEN);
+                    seenLen[0] = n;
+                    byte[] raw = new byte[Math.max(0, n)];
+                    if (n > 0) {
+                        f.getBytes(HostAbi.HF_STATUS_DATA, raw, 0, n);
+                    }
+                    seenText[0] = new String(raw, StandardCharsets.UTF_8);
+                    byte[] cmdRec = HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_CHAT, 0, new byte[] { 'o', 'k' }, 0, 2);
+                    rtc.rings().serverCmd.tryPush(cmdRec, 0, cmdRec.length);
+                }
+            };
+            bc.nextDispatchRc = HostAbi.OUT_CANCEL_EVENT;
+            boolean cancelled = rtc.dispatchCommandExec(9001L, sb.toString());
+            check(cancelled, "v46: dispatchCommandExec returns true on OUT_CANCEL_EVENT");
+            checkEq(9001L, seenActor[0], "v46: HF_COMBAT_LOOT_ACTOR set to senderEntityId");
+            checkEq(763, seenLen[0], "v46: 763 ASCII + 3-byte char clamped to exact 763 bytes");
+            check(expected763.equals(seenText[0]), "v46: HF_STATUS_DATA matches stripped 763-byte prefix");
+            checkEq(Xxh64.hash(expected763), seenHash[0], "v46: HF_COMBAT_LOOT_HASH matches Xxh64 of clamped bytes");
+            checkEq(0, rtc.hostFrame().getInt(HostAbi.HF_STATUS_LEN), "v46: HF_STATUS_LEN zeroed after dispatch");
+            checkEq(1, drainedChat.get(), "v46: dispatchCommandExec drained server commands");
+            byte[] ev = rtc.rings().serverEvent.tryPop();
+            check(ev != null && ev.length == HostAbi.EVENT_RECORD_BYTES, "v46: 16 B EV_COMMAND_EXEC pushed");
+            int evKind = (ev[0] & 0xFF) | ((ev[1] & 0xFF) << 8);
+            checkEq(HostAbi.EV_COMMAND_EXEC, evKind, "v46: event kind == EV_COMMAND_EXEC");
+            checkEq(9001, Xxh64.le32(ev, 4), "v46: event a == senderEntityId");
+            checkEq((int) Xxh64.hash(expected763), Xxh64.le32(ev, 8), "v46: event b == low32 hash");
+            checkEq((int) HostAbi.HF_STATUS_DATA, Xxh64.le32(ev, 12), "v46: event c == HF_STATUS_DATA");
+
+            // Non-cancelled command + exception in dispatch still zeroes HF_STATUS_LEN.
+            bc.nextDispatchRc = 0;
+            bc.onDispatch = null;
+            check(!rtc.dispatchCommandExec(7L, "ping"), "v46: dispatchCommandExec returns false without OUT_CANCEL_EVENT");
+            checkEq(0, rtc.hostFrame().getInt(HostAbi.HF_STATUS_LEN), "v46: HF_STATUS_LEN zeroed after non-cancel");
+
+            bc.dispatchThrow = new IllegalStateException("boom");
+            boolean threw = false;
+            try {
+                rtc.dispatchCommandExec(7L, "/fail");
+            } catch (IllegalStateException expected) {
+                threw = true;
+            } finally {
+                bc.dispatchThrow = null;
+            }
+            check(threw, "v46: dispatch exception propagates");
+            checkEq(0, rtc.hostFrame().getInt(HostAbi.HF_STATUS_LEN), "v46: HF_STATUS_LEN zeroed in finally on throw");
+
+            // Additional UTF-8 boundary cases.
+            byte[] fit3 = (expected763.substring(0, 761) + "\u2603z").getBytes(StandardCharsets.UTF_8);
+            checkEq(764, HostCoreRuntime.clampUtf8Boundary(fit3, 764), "v46: 761 + 3-byte fits exactly at 764");
+            byte[] split3 = (expected763.substring(0, 762) + "\u2603").getBytes(StandardCharsets.UTF_8);
+            checkEq(762, HostCoreRuntime.clampUtf8Boundary(split3, 764), "v46: 762 + 3-byte clamps to 762");
+            byte[] split4 = (expected763.substring(0, 761) + "\uD83D\uDE00").getBytes(StandardCharsets.UTF_8);
+            checkEq(761, HostCoreRuntime.clampUtf8Boundary(split4, 764), "v46: 761 + 4-byte clamps to 761");
+            byte[] split2 = (expected763 + "\u00E9").getBytes(StandardCharsets.UTF_8);
+            checkEq(763, HostCoreRuntime.clampUtf8Boundary(split2, 764), "v46: 763 + 2-byte clamps to 763");
+        } finally {
+            rtc.shutdown();
+        }
+
+        // 3. In-place JNI address resolution in ensureOffHeapAddressesBound() republishes addresses even when reboundAny == false.
+        final List<HeapRegion> allocated = new ArrayList<HeapRegion>();
+        final boolean[] inPlaceBound = { false };
+        final long[] inPlaceNext = { 0x70000000L };
+        NativeBackend inPlaceBackend = new NativeBackend() {
+            @Override public String backendName() { return "in-place-jni"; }
+            @Override public long hostCapBit() { return HostAbi.HCAP_JNI_8; }
+            @Override public synchronized boolean bind(String absDllPath) {
+                inPlaceBound[0] = true;
+                for (HeapRegion r : allocated) {
+                    if (r.addr == 0L) {
+                        r.addr = inPlaceNext[0];
+                        inPlaceNext[0] += ((r.byteSize() + 127L) / 128L) * 128L;
+                    }
+                }
+                return true;
+            }
+            @Override public boolean isBound() { return inPlaceBound[0]; }
+            @Override public synchronized OffHeapRegion allocAligned(long bytes, long align) {
+                long addr = 0L;
+                if (inPlaceBound[0]) {
+                    addr = inPlaceNext[0];
+                    inPlaceNext[0] += ((bytes + align - 1L) / align) * align;
+                }
+                HeapRegion r = new HeapRegion(addr, (int) bytes);
+                allocated.add(r);
+                return r;
+            }
+            @Override public int abiVersion() { return HostAbi.ABI_VERSION; }
+            @Override public int init(long frameAddr, long glLoaderAddr) { return 0; }
+            @Override public void shutdown() {}
+            @Override public int dispatch(long frameAddr, long hookBit) { return 0; }
+            @Override public int pollControl(long frameAddr) { return 0; }
+            @Override public void onResize(long frameAddr, int width, int height) {}
+            @Override public long mmapClot(long slot, String clotPath) { return 0L; }
+            @Override public int reloadMod(long slot, String dllPath, String shadowDir) { return 0; }
+            @Override public int setConfig(long flags, String key, String val) { return 0; }
+            @Override public long query(long kind, long arg, long outAddr, long outCap) { return -1L; }
+            @Override public int threadEnter() { return 0; }
+            @Override public void threadLeave() {}
+            @Override public int lastTrap() { return 0; }
+            @Override public void releaseFence() {}
+            @Override public void acquireFence() {}
+            @Override public long loadLongAcquire(long addr) { return 0L; }
+            @Override public void storeLongRelease(long addr, long value) {}
+        };
+        HostCoreRuntime rtIp = new HostCoreRuntime(inPlaceBackend, tmp.resolve("v46-inplace"), HostAbi.MC_1_21_1, true, false, false);
+        try {
+            OffHeapRegion arenaBefore = rtIp.packetArena();
+            OffHeapRegion chunkBefore = rtIp.chunkIngestRing();
+            OffHeapRegion frameBefore = rtIp.hostFrame();
+            checkEq(0L, arenaBefore.address(), "v46: pre-bind arena addr == 0");
+            checkEq(0L, chunkBefore.address(), "v46: pre-bind chunk addr == 0");
+            checkEq(0L, frameBefore.getLong(HostAbi.HF_PACKET_ARENA_ADDR), "v46: pre-bind HF_PACKET_ARENA_ADDR == 0");
+            checkEq(0L, frameBefore.getLong(HostAbi.HF_MAIN_CHUNK_BUF_ADDR), "v46: pre-bind HF_MAIN_CHUNK_BUF_ADDR == 0");
+            inPlaceBackend.bind("marrow.dll");
+            check(arenaBefore.address() != 0L, "v46: arena resolved in place during bind");
+            rtIp.ensureOffHeapAddressesBound();
+            check(rtIp.packetArena() == arenaBefore, "v46: same PacketArena instance retained");
+            check(rtIp.chunkIngestRingIfAllocated() == chunkBefore, "v46: same chunkIngestRing instance retained");
+            checkEq(arenaBefore.address(), frameBefore.getLong(HostAbi.HF_PACKET_ARENA_ADDR),
+                "v46: HF_PACKET_ARENA_ADDR published after in-place bind");
+            checkEq(chunkBefore.address(), frameBefore.getLong(HostAbi.HF_MAIN_CHUNK_BUF_ADDR),
+                "v46: HF_MAIN_CHUNK_BUF_ADDR published after in-place bind");
+            checkEq(rtIp.rings().clientEvent.address(), frameBefore.getLong(HostAbi.HF_CLIENT_EVENT_RING_ADDR),
+                "v46: clientEvent ring address published after in-place bind");
+            checkEq(0, countDiag(rtIp.diagnostics(), "OFFHEAP_REBOUND"),
+                "v46: OFFHEAP_REBOUND not logged when no region was replaced");
+        } finally {
+            rtIp.shutdown();
         }
     }
 

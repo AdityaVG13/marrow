@@ -87,6 +87,9 @@ public final class HostCoreRuntime {
     /** Native config key carrying the absolute path of the running {@code minecraft-*.jar}. */
     public static final String CFG_MC_JAR_PATH = "ui.mc_jar_path";
 
+    /** Native config key reporting whether draw-scoped G-buffer geometry rendered this frame. */
+    public static final String CFG_BLOODSTREAM_GEOM_DRAWN = "bloodstream.geom_drawn";
+
     private static final String FONT_ASCII_REL_PATH = "textures/font/ascii.png";
     private static final String FONT_ASCII_FULL_PATH = "assets/minecraft/" + FONT_ASCII_REL_PATH;
     private static final String FONT_NONLATIN_REL_PATH = "textures/font/nonlatin_european.png";
@@ -150,6 +153,9 @@ public final class HostCoreRuntime {
 
     /** Fixed 16-byte payload length for {@link HostAbi#CMD_OPEN_SCREEN}: player:u16, screen:u16, dim:i32, pos64:u64. */
     public static final int CMD_OPEN_SCREEN_BYTES = 16;
+
+    /** Fixed 16-byte payload length for {@link HostAbi#CMD_EFFECT_SYNC}. */
+    public static final int CMD_EFFECT_SYNC_BYTES = 16;
 
     /** Flag bit on {@link HostAbi#CMD_OPEN_SCREEN} selecting open ({@code 1}) vs close ({@code 0}). */
     public static final int OPEN_SCREEN_FLAG_OPEN = 1 << 0;
@@ -304,6 +310,10 @@ public final class HostCoreRuntime {
     private volatile int gbufferDepthTex1;
     private volatile NativeShaderBridge nativeShaderBridge;
     private long lastNativeShaderSyncFrame = Long.MIN_VALUE;
+    private final byte[] shaderStageFbosBytesScratch = new byte[HostAbi.SHADER_STAGE_FBOS_BYTES];
+    private final int[] shaderStageFbosScratch = new int[HostAbi.SHADER_STAGE_FBOS_COUNT];
+    private final int[] lastShaderStageFbos = new int[HostAbi.SHADER_STAGE_FBOS_COUNT];
+    private boolean hasShaderStageFbos;
     private volatile Thread shaderRenderThread;
     private volatile boolean pendingShaderDisable;
     private volatile boolean pendingShaderDisableResetGl;
@@ -328,6 +338,7 @@ public final class HostCoreRuntime {
     private final byte[] clientCmdScratch = new byte[SCRATCH_CMD_BYTES];
     private final byte[] serverCmdScratch = new byte[SCRATCH_CMD_BYTES];
     private final byte[] serverEventScratch = new byte[(int) HostAbi.EVENT_RECORD_BYTES];
+    private final byte[] cmdEventScratch = new byte[(int) HostAbi.EVENT_RECORD_BYTES];
     private final Object diagDrainLock = new Object();
     private final byte[] diagScratch = new byte[4096];
 
@@ -946,9 +957,8 @@ public final class HostCoreRuntime {
                         allNonZero = false;
                     }
                 }
-                if (reboundAny) {
-                    curFrame.storeLongRelease(HostAbi.HF_PACKET_ARENA_ADDR, packetArenaAddress());
-                }
+                // Always publish after resolution so in-place JNI address fills do not leave 0 in HostFrame.
+                curFrame.storeLongRelease(HostAbi.HF_PACKET_ARENA_ADDR, packetArenaAddress());
             }
         }
 
@@ -964,16 +974,14 @@ public final class HostCoreRuntime {
                     allNonZero = false;
                 }
             }
-            if (reboundAny) {
-                curFrame.storeLongRelease(HostAbi.HF_MAIN_CHUNK_BUF_ADDR, chunkIngestRingAddress());
-            }
+            curFrame.storeLongRelease(HostAbi.HF_MAIN_CHUNK_BUF_ADDR, chunkIngestRingAddress());
         }
 
+        curRings.bindToHostFrame(curFrame);
+        if (bridgeInstalled) {
+            publishBridgeAddresses();
+        }
         if (reboundAny) {
-            curRings.bindToHostFrame(curFrame);
-            if (bridgeInstalled) {
-                publishBridgeAddresses();
-            }
             diagRing.info(
                 "OFFHEAP_REBOUND",
                 "Re-resolved off-heap addresses after native bind: frame=0x"
@@ -2965,6 +2973,9 @@ public final class HostCoreRuntime {
         flushRenderToHostFrame();
         if (gbufferBridge.isEnabled()) {
             syncShaderUniforms();
+            if (gbufferBridge.isDrawScopedSwap() && backend.isBound()) {
+                setConfig(CFG_BLOODSTREAM_GEOM_DRAWN, gbufferBridge.hasRenderedGbufferThisFrame() ? "1" : "0");
+            }
         }
         int out = dispatchClientHookWithDimension(HostAbi.HOOK_WORLD_POST);
         syncClientOutputs(out);
@@ -3709,6 +3720,82 @@ public final class HostCoreRuntime {
             }
         }
         return (activeHooksMask & hookBit) == 0L ? 0 : dispatch(hookBit);
+    }
+
+    /**
+     * Dispatches {@link HostAbi#HOOK_COMMAND_EXEC} after stripping an optional leading {@code '/'},
+     * clamping the UTF-8 payload to {@link HostAbi#STATUS_MAX_BYTES} on a complete codepoint
+     * boundary, populating {@code HF_COMBAT_LOOT_ACTOR}, {@code HF_COMBAT_LOOT_HASH},
+     * {@code HF_STATUS_LEN}, and {@code HF_STATUS_DATA}, pushing {@link HostAbi#EV_COMMAND_EXEC},
+     * clearing {@code HF_STATUS_LEN} in {@code finally}, and draining server commands.
+     *
+     * @return {@code true} when {@link HostAbi#OUT_CANCEL_EVENT} is set on the dispatch output
+     */
+    public boolean dispatchCommandExec(long senderEntityId, String rawCommand) {
+        return (dispatchCommandExecRaw(senderEntityId, rawCommand) & HostAbi.OUT_CANCEL_EVENT) != 0;
+    }
+
+    int dispatchCommandExecRaw(long senderEntityId, String rawCommand) {
+        if (shutdownDone) {
+            return 0;
+        }
+        if (dedicatedServer && !initialized) {
+            ensureServerInitialized();
+        }
+        String text = rawCommand != null ? rawCommand : "";
+        if (!text.isEmpty() && text.charAt(0) == '/') {
+            text = text.substring(1);
+        }
+        byte[] utf8 = text.getBytes(StandardCharsets.UTF_8);
+        int n = clampUtf8Boundary(utf8, (int) HostAbi.STATUS_MAX_BYTES);
+        long cmdHash = Xxh64.hash(utf8, 0, n, 0L);
+        int out;
+        synchronized (eventContextLock) {
+            OffHeapRegion frame = this.hostFrame;
+            if (frame == null) {
+                return 0;
+            }
+            frame.putLong(HostAbi.HF_COMBAT_LOOT_ACTOR, senderEntityId);
+            frame.putLong(HostAbi.HF_COMBAT_LOOT_HASH, cmdHash);
+            frame.putInt(HostAbi.HF_STATUS_LEN, n);
+            if (n > 0) {
+                frame.putBytes(HostAbi.HF_STATUS_DATA, utf8, 0, n);
+            }
+            encodeEventRecord(
+                cmdEventScratch, 0,
+                HostAbi.EV_COMMAND_EXEC, 0,
+                (int) senderEntityId, (int) cmdHash, (int) HostAbi.HF_STATUS_DATA
+            );
+            if (!tryPushEventRing(false, cmdEventScratch, 0, cmdEventScratch.length)) {
+                diagRing.warn(
+                    "SERVER_EVENT_RING_FULL",
+                    "Dropped server event kind=" + HostAbi.EV_COMMAND_EXEC
+                        + " dropped=" + rings.serverEvent.dropped()
+                );
+            }
+            try {
+                out = dispatchIfActive(HostAbi.HOOK_COMMAND_EXEC);
+            } finally {
+                frame.putInt(HostAbi.HF_STATUS_LEN, 0);
+            }
+        }
+        drainServerCommands();
+        return out;
+    }
+
+    /** Returns the largest byte prefix length {@code <= maxLen} ending on a complete UTF-8 codepoint boundary. */
+    static int clampUtf8Boundary(byte[] bytes, int maxLen) {
+        if (bytes == null || bytes.length == 0 || maxLen <= 0) {
+            return 0;
+        }
+        if (bytes.length <= maxLen) {
+            return bytes.length;
+        }
+        int end = maxLen;
+        while (end > 0 && (bytes[end] & 0xC0) == 0x80) {
+            end--;
+        }
+        return end;
     }
 
     /** Pushes a 16-byte client-domain event record into {@code rings.clientEvent} (client thread only). */
@@ -4481,6 +4568,7 @@ public final class HostCoreRuntime {
             }
             if (this.nativeShaderBridge == null) {
                 this.nativeShaderBridge = new NativeShaderBridge(this.diagRing);
+                this.nativeShaderBridge.setRequirePopulatedProjection(true);
             }
             return this.nativeShaderBridge;
         }
@@ -4498,8 +4586,9 @@ public final class HostCoreRuntime {
      * Begins a shader-wrapped frame on {@link ShaderGbufferBridge} using {@code frameAddr} to sync
      * fallback framebuffer dimensions when matching {@link #hostFrame()}. When the client OpenGL
      * runtime is live ({@code gl_loader != 0}, or {@code 1.7.10} with a client instance attached),
-     * polls {@link NativeShaderBridge#syncShaderState(HostCoreRuntime)} once per frame and pushes
-     * the deduplicated 992-byte {@code MSFU} uniform packet whenever shaders are enabled.
+     * polls {@link NativeShaderBridge#syncShaderState(HostCoreRuntime)} and
+     * {@link HostAbi#QUERY_SHADER_STAGE_FBOS} once per frame. Uniform {@code MSFU} packets are
+     * pushed via {@link #syncShaderUniforms()} once the current frame's world matrices are flushed.
      */
     public void onShaderFrameBegin(long frameAddr) {
         if (shutdownDone) {
@@ -4509,7 +4598,6 @@ public final class HostCoreRuntime {
             finishPendingShaderDisableIfNeeded();
         }
         NativeShaderBridge nsb = null;
-        boolean syncThisCall = false;
         if (!gbufferBridge.isInFrame() && canSyncNativeShaderState()) {
             long curFrame = this.frameCount;
             if (curFrame == 0L || curFrame != lastNativeShaderSyncFrame) {
@@ -4520,10 +4608,11 @@ public final class HostCoreRuntime {
                             lastNativeShaderSyncFrame = lockedFrame;
                             if (this.nativeShaderBridge == null) {
                                 this.nativeShaderBridge = new NativeShaderBridge(this.diagRing);
+                                this.nativeShaderBridge.setRequirePopulatedProjection(true);
                             }
                             nsb = this.nativeShaderBridge;
                             nsb.syncShaderState(this);
-                            syncThisCall = true;
+                            syncShaderStageFbosLocked(nsb);
                         }
                     }
                 }
@@ -4575,12 +4664,6 @@ public final class HostCoreRuntime {
                 } else {
                     gbufferBridge.beginFrame();
                 }
-                if (syncThisCall && nsb != null && !shutdownDone && gbufferBridge.isEnabled()) {
-                    if (this.nativeShaderBridge == nsb
-                        && isPopulatedProjectionMatrix(gbufferBridge.getUniforms().gbufferProjection)) {
-                        nsb.pushUniforms(this);
-                    }
-                }
             } finally {
                 syncGbufferInterceptActive();
             }
@@ -4605,6 +4688,71 @@ public final class HostCoreRuntime {
                 this.shaderRenderThread = null;
             }
             syncGbufferInterceptActive();
+        }
+    }
+
+    private void syncShaderStageFbosLocked(NativeShaderBridge nsb) {
+        if (shutdownDone || nsb == null || !nsb.isGbuffersActive() || !gbufferBridge.isEnabled()) {
+            clearShaderStageFbosLocked();
+            return;
+        }
+        if (!backend.isBound()) {
+            clearShaderStageFbosLocked();
+            return;
+        }
+        if (!offHeapAddressesReady && !offHeapRebindFailed) {
+            ensureOffHeapAddressesBound();
+        }
+        long rc;
+        synchronized (queryLock) {
+            if (queryBuf.address() == 0L || queryBuf.byteSize() < HostAbi.SHADER_STAGE_FBOS_BYTES) {
+                return;
+            }
+            rc = backend.query(
+                HostAbi.QUERY_SHADER_STAGE_FBOS, 0L, queryBuf.address(), HostAbi.SHADER_STAGE_FBOS_BYTES);
+            if (rc == HostAbi.SHADER_STAGE_FBOS_BYTES) {
+                backend.acquireFence();
+                queryBuf.getBytes(0L, shaderStageFbosBytesScratch, 0, HostAbi.SHADER_STAGE_FBOS_BYTES);
+            }
+        }
+        if (rc <= 0L) {
+            clearShaderStageFbosLocked();
+            return;
+        }
+        if (rc != HostAbi.SHADER_STAGE_FBOS_BYTES) {
+            diagRing.warn(
+                "SHADER_STAGE_FBOS_BAD_LENGTH",
+                "QUERY_SHADER_STAGE_FBOS returned " + rc + " bytes (expected "
+                    + HostAbi.SHADER_STAGE_FBOS_BYTES + ")");
+            clearShaderStageFbosLocked();
+            return;
+        }
+        for (int i = 0; i < HostAbi.SHADER_STAGE_FBOS_COUNT; i++) {
+            int fbo = Xxh64.le32(shaderStageFbosBytesScratch, i * 4);
+            if (i == ShaderGbufferBridge.STAGE_NONE) {
+                shaderStageFbosScratch[i] = 0;
+            } else if (fbo < 0) {
+                diagRing.warn(
+                    "SHADER_STAGE_FBO_NEGATIVE",
+                    "Ignoring negative stage FBO handle stage=" + i + " fbo=" + fbo);
+                shaderStageFbosScratch[i] = 0;
+            } else {
+                shaderStageFbosScratch[i] = fbo;
+            }
+        }
+        if (!hasShaderStageFbos || !Arrays.equals(shaderStageFbosScratch, lastShaderStageFbos)) {
+            gbufferBridge.setStageFbos(shaderStageFbosScratch);
+            System.arraycopy(
+                shaderStageFbosScratch, 0, lastShaderStageFbos, 0, HostAbi.SHADER_STAGE_FBOS_COUNT);
+            hasShaderStageFbos = true;
+        }
+    }
+
+    private void clearShaderStageFbosLocked() {
+        gbufferBridge.clearStageFbos();
+        if (hasShaderStageFbos) {
+            Arrays.fill(lastShaderStageFbos, 0);
+            hasShaderStageFbos = false;
         }
     }
 
@@ -4941,6 +5089,7 @@ public final class HostCoreRuntime {
         this.shaderRenderThread = null;
         gbufferBridge.setEnabled(false);
         gbufferBridge.clearStagePrograms();
+        clearShaderStageFbosLocked();
         gbufferBridge.releaseGlResources();
         gbufferBridge.setDepthtex1Texture(0);
         gbufferBridge.configureFramebuffers(0, 0, 0, ShaderGbufferBridge.DEFAULT_SHADOW_RESOLUTION);
