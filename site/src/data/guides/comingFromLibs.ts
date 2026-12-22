@@ -1284,7 +1284,7 @@ curl -X POST http://127.0.0.1:40104/config \\
   -d '{"key":"server.kiln_speed","value":"6"}'
 
 # Watch, rebuild, and hot-reload *.blood changes:
-marrow dev ./mods/ember --game-dir ./run`,
+marrow dev ./examples/ember --game-dir ./run`,
           },
         ],
       },

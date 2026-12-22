@@ -74,10 +74,10 @@ export const HERO_SLIDES: readonly HeroSlide[] = [
 export const SITE_COUNTS = {
   cliCommands: 41,
   workspacePackages: 84,
-  workspaceEdges: 410,
+  workspaceEdges: 412,
   hooks: 45,
-  sdkV2Opcodes: 118,
-  mvmapEntries: 2990,
+  sdkV2Opcodes: 136,
+  mvmapEntries: 2996,
   mcptTargets: 34,
   hostCoreSuites: 41,
   crossLangWireChecks: 952,
@@ -145,7 +145,7 @@ export const SAMPLE_TEST_CODE = `namespace coords
 test "draws coordinates" {
     let sim = marrow.sim_new()
     provide { marrow.SimHostV2(sim) } {
-        on_hud(.None)
+        on_hud_2d()
     }
     let ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(
         sim,
@@ -590,7 +590,7 @@ export const GAMEPLAY_SWIPE_PAIRS: readonly GameplaySwipePair[] = [
     rightLabel: "Formed controller",
     rightAlt: "Camera-locked superflat arena showing the formed and lit Ember 3x3x3 multiblock controller",
     caption: "Identical-camera capture of a 3x3x3 brick shell snapping into a formed Ember multiblock controller.",
-    packages: ["packages/game/content", "packages/engine/world_pool"],
+    packages: ["packages/game/content", "packages/game/world_pool"],
     guideSlug: "first-multiblock",
     guideLabel: "First multiblock guide",
   },
@@ -772,8 +772,8 @@ Mod {
     hooks: [.Init, .ServerTick, .Hud2d]
 }
 
-pub fn register_kiln(mut b: content.ContentPackBuilder) {
-    let _id: u32 = b.add_block("ember:kiln", 3.5f32, 12u8)
+pub fn register_kiln(mut b: content.ContentPackBuilder, def: content.BlockDef) {
+    b.add_block("ember", "kiln", def)
 }`,
     delta: "Zero IEventBus · zero reflection",
     summary: "Replace DeferredRegister, annotation scanning, and event bus wiring with one declarative manifest and flat content builder.",
@@ -804,7 +804,7 @@ public class CompassClient implements ClientModInitializer {
     bloodCode: `namespace compass
 
 /// Draws the compass header directly in the Hud2d hook.
-pub fn on_hud() needs { marrow.Ui } {
+pub fn on_hud_2d() needs { marrow.Ui } {
     marrow.Ui.text("compass.title", "Compass", 16.0f32, 16.0f32, 0xF2F2EFFFu32)
 }
 
@@ -855,8 +855,24 @@ Mod {
     hooks: [.RegisterContent, .ServerTick]
 }
 
-pub fn on_register(mut b: content.ContentPackBuilder) {
-    let _id: u32 = b.add_block("ember:kiln", 3.5f32, 0u8)
+pub fn on_register_content(mut b: content.ContentPackBuilder) {
+    let def: content.BlockDef = content.BlockDef {
+        id_hash: 0u64
+        name_off: 0u32
+        name_len: 0u32
+        hardness: 3.5f32
+        blast_res: 6.0f32
+        light_level: 0u8
+        min_tool_tier: 1u8
+        tool_kind_mask: content.TOOL_PICKAXE
+        render_layer: content.RENDER_SOLID
+        flags: content.BLK_REQUIRES_TOOL | content.BLK_OPAQUE | content.BLK_TICKLESS
+        state_bits: 0u16
+        model_id: 1u32
+        loot_table_id: 1u32
+        map_color: 0xFF707070u32
+    }
+    b.add_block("ember", "kiln", def)
 }`,
     delta: "No Forge · no TileEntity subclasses",
     summary: "Attach to unmodified vanilla 1.7.10 on Java 8 + LWJGL 2 without subclassing legacy Block or TileEntity internals.",
@@ -922,8 +938,8 @@ pub fn on_block_break(x: i32, y: i32, z: i32) -> u32 needs { marrow.Host } {
     bloodTitle: "Marrow (Blood)",
     bloodCode: `namespace forge
 
-/// Draws the Ember Forge panel on the integer pixel grid.
-pub fn on_hud(mut dark: bool) -> bool needs { marrow.Ui } {
+/// Draws the Ember Forge panel on the integer pixel grid (called from on_hud_2d).
+pub fn draw_forge_panel(mut dark: bool) -> bool needs { marrow.Ui } {
     let r: marrow.Rect = marrow.rect(90.0f32, 108.0f32, 216.0f32, 192.0f32)
     if marrow.Ui.panel("machine_panel", "Ember Forge", r) {
         let lbl: str = if dark { "Dark" } else { "Light" }
@@ -1270,7 +1286,7 @@ export interface EraComparison {
 }
 
 // Mapping counts verified directly against packages/core/mappings/builtin.blood
-// (2,990 javap-verified MVMAP entries total: 650 + 1,123 + 1,217; 412,510 B; 0 JAR errors, 4a361d74).
+// (2,996 javap-verified MVMAP entries total: 650 + 1,129 + 1,217; 413,273 B; 0 JAR errors, 412b72bb).
 export const ERA_COMPARISONS: readonly EraComparison[] = [
   {
     version: "1.7.10",
@@ -1291,7 +1307,7 @@ export const ERA_COMPARISONS: readonly EraComparison[] = [
     adapter: "host-core (versions/25)",
     status: "Runtime live",
     tone: "live",
-    mappings: { classes: 271, fields: 221, methods: 631 },
+    mappings: { classes: 273, fields: 223, methods: 633 },
     note: "Java 25 ClassFile API + FFM bridge; enters a real world live with 17 mods, 0 traps, and 0 tag or model load errors.",
   },
   {

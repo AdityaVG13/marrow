@@ -29,7 +29,7 @@ export const ARCHITECTURE_EXTRA_GUIDES: DocPage[] = [
         rows: [
           [
             "Bloodstream presets",
-            "Default `Off` (`0`) plus `30` built-in `PackParams` entries in `mods/bloodstream/presets.blood`",
+            "Default `Off` (`0`) plus `30` built-in `PackParams` entries (`pack_params` in `packages/engine/gpu/shader_presets.blood:281`)",
             "Single-pass LDR grading via a 28-float `BloodUbo` upload (instant swap, no recompile; not `.zip` packs)",
             "Live on standalone vanilla `1.21.1` and `26.1.2`",
           ],
@@ -354,7 +354,7 @@ test "minimal shaderpack resolves fallback and formats" {
         type: "callout",
         tone: "status",
         title: "Build and benchmark status",
-        text: "`mods/vessel`, `packages/core/patch` (`MCPT1`, `34` targets, `7,670 B`, `c4f3765`), and `packages/core/mappings` (`MVMAP`) compile and pass unit and property tests today, and `marrow fuse --compile` embeds `MCPT1` (`marrow/mcpt1`) directly into `.clot`. The unified multi-release `host-core` agent (`marrow-agent-core.jar`) passes all **41/41** registered `host-core` suites (`cfc5057a`, `0` warnings, `0` unregistered, registering `NativeShaderBridgeTest` `315` checks alongside `ProxyEntityFactoryTest`, `VesselLightSimTest`, `VesselServerAccelTest`, `VesselPerfBenchTest`, the prior 29-entry embedded `PatcherV2Test` golden (`ce20bb5`), `ShaderGbufferBridgeTest`, `ShaderShadowPassDriverTest`, and `VanillaPortBusBridgeTest`; 41 on JDK 25 with **0** `sun.misc.Unsafe` warnings, 3 repeated with forced JNI, 41 on JRE 8 when available) across all 3 Minecraft versions (`1.7.10`, `1.21.1`, `26.1.2`), backed by byte-exact `CrossLangWireTest` checks (**952/952** on JDK 25 FFM, forced JNI, and JRE 8) and **2,990** `javap`-verified `MVMAP` entries (`650` `1.7.10` + `1,123` `1.21.1` + `1,217` `26.1.2`, `412,510 B` total, `0` JAR errors, `4a361d74`). Full 3-trial idle `bench-ab` runs across all three machines are still in progress, so no FPS or RSS numbers are published yet.",
+        text: "`mods/vessel`, `packages/core/patch` (`MCPT1`, `34` targets, `7,670 B`, `c4f3765`), and `packages/core/mappings` (`MVMAP`) compile and pass unit and property tests today, and `marrow fuse --compile` embeds `MCPT1` (`marrow/mcpt1`) directly into `.clot`. The unified multi-release `host-core` agent (`marrow-agent-core.jar`) passes all **41/41** registered `host-core` suites (`cfc5057a`, `0` warnings, `0` unregistered, registering `NativeShaderBridgeTest` `315` checks alongside `ProxyEntityFactoryTest`, `VesselLightSimTest`, `VesselServerAccelTest`, `VesselPerfBenchTest`, the prior 29-entry embedded `PatcherV2Test` golden (`ce20bb5`), `ShaderGbufferBridgeTest`, `ShaderShadowPassDriverTest`, and `VanillaPortBusBridgeTest`; 41 on JDK 25 with **0** `sun.misc.Unsafe` warnings, 3 repeated with forced JNI, 41 on JRE 8 when available) across all 3 Minecraft versions (`1.7.10`, `1.21.1`, `26.1.2`), backed by byte-exact `CrossLangWireTest` checks (**952/952** on JDK 25 FFM, forced JNI, and JRE 8) and **2,996** `javap`-verified `MVMAP` entries (`650` `1.7.10` + `1,129` `1.21.1` + `1,217` `26.1.2`, `413,273 B` total, `0` JAR errors, `412b72bb`). Full 3-trial idle `bench-ab` runs across all three machines are still in progress, so no FPS or RSS numbers are published yet.",
       },
       {
         type: "h2",
@@ -476,7 +476,7 @@ pub fn build_patch_table() -> Vec<u8> fails { patch.PatchError } {
       },
       {
         type: "p",
-        text: "`MCPT1` always records Mojang internal names (slash-separated, never `.`-separated). To rewrite obfuscated targets without shipping text parsers inside `marrow-agent-core.jar`, `packages/core/mappings` (`mvmap.blood`, Tier 2) compiles mappings into the compact `MVMAP` v1 binary table: an 8-byte magic header (`\"MVMAP\\0\\0\\1\"`), a `32 B` `MVMAP_HEADER_BYTES` header, `36 B` `MVMAP_ENTRY_BYTES` records sorted by `xxh64(canonical_key, 0)` for `O(log N)` binary search, a UTF-8 string pool, and a trailing `32 B` `MVMAP_CHECKSUM_BYTES` BLAKE3-256 digest. Built-in tables (`packages/core/mappings/builtin.blood`) ship **2,990** `javap`-verified entries across `1.7.10` (`650`, `70,626 B`), `1.21.1` (`1,123`, `138,830 B`), and `26.1.2` (`1,217`, `203,054 B`), `412,510 B` total, with `0` JAR errors (`4a361d74`).",
+        text: "`MCPT1` always records Mojang internal names (slash-separated, never `.`-separated). To rewrite obfuscated targets without shipping text parsers inside `marrow-agent-core.jar`, `packages/core/mappings` (`mvmap.blood`, Tier 2) compiles mappings into the compact `MVMAP` v1 binary table: an 8-byte magic header (`\"MVMAP\\0\\0\\1\"`), a `32 B` `MVMAP_HEADER_BYTES` header, `36 B` `MVMAP_ENTRY_BYTES` records sorted by `xxh64(canonical_key, 0)` for `O(log N)` binary search, a UTF-8 string pool, and a trailing `32 B` `MVMAP_CHECKSUM_BYTES` BLAKE3-256 digest. Built-in tables (`packages/core/mappings/builtin.blood`) ship **2,996** `javap`-verified entries across `1.7.10` (`650`, `70,626 B`), `1.21.1` (`1,129`, `139,593 B`), and `26.1.2` (`1,217`, `203,054 B`), `413,273 B` total, with `0` JAR errors (`412b72bb`).",
       },
       {
         type: "p",
@@ -602,11 +602,11 @@ test "vessel vanilla parity disables all ten modules" {
     short: "Multi-tier packages",
     readTime: "6 min",
     summary:
-      "How Marrow's 84-package strict DAG (410 edges, Tier 0 prim through Tier 7 runtime), marrow check --strict-wiring, manifest v2 capability-scoped provide, and the MVT1 abi_vtable boundary keep builds acyclic and sandboxed.",
+      "How Marrow's 84-package strict DAG (412 edges, Tier 0 prim through Tier 7 runtime), marrow check --strict-wiring, manifest v2 capability-scoped provide, and the MVT1 abi_vtable boundary keep builds acyclic and sandboxed.",
     blocks: [
       {
         type: "p",
-        text: "Marrow organizes all **84** workspace members declared in `workspace.blood` (**410** dependency edges, **0** cycles, **0** upward deps, **0** refused tests, **0** strict-wiring violations, `e7092bd` dropping `probe` from `mods/bloodstream`) into **8** numbered tiers (`0` through `7`), enforced by `package_tier` and `find_workspace_dag_violation` in `cli/cmd_new_check.blood`. A strict upward-only graph stops circular imports, keeps OS and GPU symbols out of pure game math, and prevents every package from reinventing endian or hashing helpers.",
+        text: "Marrow organizes all **84** workspace members declared in `workspace.blood` (**412** dependency edges, **0** cycles, **0** upward deps, **0** refused tests, **0** strict-wiring violations) into **8** numbered tiers (`0` through `7`), enforced by `package_tier` and `find_workspace_dag_violation` in `cli/cmd_new_check.blood`. A strict upward-only graph stops circular imports, keeps OS and GPU symbols out of pure game math, and prevents every package from reinventing endian or hashing helpers.",
       },
       {
         type: "h2",
@@ -639,7 +639,7 @@ test "vessel vanilla parity disables all ten modules" {
             "Tier 3",
             "`9`",
             "Mod SDK, storage, GPU renderer, and world runtime",
-            "`marrow` (11-service capability-split mod SDK v2, 118 opcodes across `Core`, `Input`, `Assets`, `Net`, `Admin`, `UiV2`, `GpuV2`, `WorldRead`, `WorldWrite`, `Save`, `DataV2`, including `PortBus`, `Core.state_handle_{get,set}`, `Core.cfg_get_str`, `Core.event_context`, `Core.gui_screen_open/id`, `Core.camera_pose`, `WorldWrite.port_sync_state`, `WorldWrite.close_screen`, `DataV2.read_clot_section`, and `GpuV2.mesh_upload_v32/unregister`; plus deprecated v1 compatibility wrappers), `storage`, `progress`, `worldgen`, `bot`, `importer`, `gpu`, `world_mirror`, `world_pool`",
+            "`marrow` (11-service capability-split mod SDK v2, 136 opcodes across `Core`, `Input`, `Assets`, `Net`, `Admin`, `UiV2`, `GpuV2`, `WorldRead`, `WorldWrite`, `Save`, `DataV2`, including `PortBus`, `Core.state_handle_{get,set}`, `Core.cfg_get_str`, `Core.event_context`, `Core.gui_screen_open/id`, `Core.camera_pose`, `WorldWrite.port_sync_state`, `WorldWrite.close_screen`, `DataV2.read_clot_section`, and `GpuV2.mesh_upload_v32/unregister`; plus deprecated v1 compatibility wrappers), `storage`, `progress`, `worldgen`, `bot`, `importer`, `gpu`, `world_mirror`, `world_pool`",
           ],
           [
             "Tier 4",
@@ -712,11 +712,11 @@ marrow check --strict-wiring --json`,
         type: "table",
         headers: ["Verified check", "Result"],
         rows: [
-          ["Workspace DAG", "`84` packages (`Tier 0..7`), `410` edges, `0` cycles, `0` upward deps, `0` strict-wiring violations (`e7092bd`)"],
+          ["Workspace DAG", "`84` packages (`Tier 0..7`), `412` edges, `0` cycles, `0` upward deps, `0` strict-wiring violations"],
           ["Test suite & strict wiring", "`0` refused tests; `0` strict-wiring violations (all 6 legacy harness scripts retired); `8` `marrow prop` suites (`800/800` property checks)"],
           ["Single native CLI", "`41` CLI commands (including `mvmap`, `e2e`, `record`, `mc-driver`, `test-tiers`, `bench-ab`, `bench-all`, `mod-parity`, `capture-site`, `extract-baselines`, `prop`, `parity`, `snapshot`, `sdk install`, `audit-mods`, `gen-200-mods`)"],
           ["OpenGL dispatch & shaders", "`101` `GlDispatch` GL 3.3/4.1 Core ops; `4,096`-slot lazy multi-layer item icon atlas; zero-GL empty `HOOK_HUD_2D`; `1,200/1,200` pass pairs (`2,400/2,400` stages) pass `glslangValidator -l` across 5 packs x 3 dimensions at GLSL 330/410 Core; `100%` of live `gbuffers_*` + `shadow` stages compile and link (`22/22` geometry stages behind opt-in `bloodstream.gbuffers_enabled`; live G-buffer/shadow frame wiring in progress)"],
-          ["MVMAP mappings", "`2,990` `javap`-verified entries across `1.7.10` (`650`: `128/188/334`, `70,626 B`), `1.21.1` (`1,123`: `271/221/631`, `138,830 B`), and `26.1.2` (`1,217`: `326/241/650`, `203,054 B`), `412,510 B` total, `0` JAR errors (`4a361d74`)"],
+          ["MVMAP mappings", "`2,996` `javap`-verified entries across `1.7.10` (`650`: `128/188/334`, `70,626 B`), `1.21.1` (`1,129`: `273/223/633`, `139,593 B`), and `26.1.2` (`1,217`: `326/241/650`, `203,054 B`), `413,273 B` total, `0` JAR errors (`412b72bb`)"],
           ["Vanilla recipes & fonts", "`2,805/2,805` vanilla `1.21.1` + `26.1.2` recipes compiled (`0` dropped); active `ascii.png`, `nonlatin_european.png`, and `default.json` fonts from `ResourceManager` / JAR"],
           ["Host bridge & wire ABI", "`41/41` registered `host-core` suites (`marrow-agent-core.jar`, `0` unregistered, `0` warnings, `cfc5057a`, registering `NativeShaderBridgeTest` `315` checks alongside `ProxyEntityFactoryTest` `183/183`, `VesselLightSimTest` `260/260`, `VesselServerAccelTest` `583/583`, `VesselPerfBenchTest`, and `CrossLangWireTest` `952/952` on JDK 25 FFM, forced JNI, and JRE 8; 41 on JDK 25 with `0` `sun.misc.Unsafe` warnings, 3 repeated with forced JNI, 41 on JRE 8 when available) across all 3 MC versions (legacy `host/agent*` retired)"],
           ["Live 3-version world entry", "All `3/3` vanilla versions (`1.7.10`, `1.21.1`, `26.1.2`) enter a real world live with `17` mods (`0` traps); `0` tag/model load errors on `1.21.1`/`26.1.2`; `1.7.10` `a1d67353` resolved all `34/34` newly added Ender IO block fallback textures and filtered `5` missing `.ogg` `sounds.json` entries in `VirtualPackV2` (verified `34/34 ok` against `all17-v6-1.7.10.clot`); `176/176` JEI page-1 and page-2 icons filled (`all18-v5`; live `all18-v7` re-verification running alongside `8fb31cc9` `DefaultAttributes` fix)"],
