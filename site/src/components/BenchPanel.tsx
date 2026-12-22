@@ -30,8 +30,8 @@ export function BenchPanel() {
     <div className="bench-layout">
       <article className="bench-card bench-hero">
         <div className="bench-card-top">
-          <span className="bench-kicker">Frame rate · {group.label}</span>
-          <div className="whispers" role="group" aria-label="Hardware">
+          <span className="bench-kicker">Frame rate</span>
+          <div className="whispers bench-hw-tabs" role="group" aria-label="Hardware">
             {FPS_GROUPS.map((g) => (
               <button
                 key={g.id}
@@ -49,19 +49,22 @@ export function BenchPanel() {
 
         <div className="bench-hero-body">
           <div className="bench-hero-lead">
-            <div className={`bench-big tnum ${activeRow.caveat ? "is-warn" : ""}`}>
-              <span>{fmtRatio(activeRow.ratio)}</span>
-              <span className="bench-big-unit">{activeRow.caveat ? "vs Iris" : "faster"}</span>
-            </div>
+            <div className="bench-hero-stack">
+              <div className={`bench-big tnum ${activeRow.caveat ? "is-warn" : ""}`}>
+                <span>{fmtRatio(activeRow.ratio)}</span>
+                <span className="bench-big-unit">{activeRow.caveat ? "vs Iris" : "faster"}</span>
+              </div>
 
-            <div className="bench-hero-pack">
-              <strong className="bench-pack-title">{activeRow.pack}</strong>
-              <p className="bench-fps-line tnum">
-                <span className="bench-fps-main">{fmtFps(activeRow.marrow)} FPS</span>
-                <span className="bench-fps-sep">vs</span>
-                <span className="bench-fps-base">{fmtFps(activeRow.iris)} FPS on Iris</span>
-              </p>
-              {activeRow.note && <p className="bench-pack-note">{activeRow.note}</p>}
+              <div className="bench-hero-pack">
+                <strong className="bench-pack-title">{activeRow.pack}</strong>
+                <p className="bench-fps-line tnum">
+                  <span className="is-strong">{fmtFps(activeRow.marrow)} FPS</span>
+                  <span className="bench-fps-sep">vs</span>
+                  <span className="is-muted">{fmtFps(activeRow.iris)} FPS</span>
+                  <span className="bench-fps-sep">on Iris</span>
+                </p>
+                {activeRow.note && <p className="bench-pack-note">{activeRow.note}</p>}
+              </div>
             </div>
 
             <p className="bench-card-foot">{group.meta} · Prototype baseline</p>
@@ -82,15 +85,15 @@ export function BenchPanel() {
             <div className="bench-bar-list" role="listbox" aria-label="Shader packs">
               {group.rows.map((row) => {
                 const isSelected = row.pack === activeRow.pack;
-                const marrowPct = Math.max(4, (row.marrow / maxFps) * 100);
-                const irisPct = Math.max(4, (row.iris / maxFps) * 100);
+                const marrowPct = Math.max(3, (row.marrow / maxFps) * 100);
+                const irisPct = Math.max(3, (row.iris / maxFps) * 100);
                 return (
                   <button
                     key={row.pack}
                     type="button"
                     role="option"
                     aria-selected={isSelected}
-                    className={`bench-bar-row ${isSelected ? "is-selected" : ""}`}
+                    className={`bench-bar-row ${isSelected ? "is-selected" : ""} ${row.caveat ? "is-caveat" : ""}`}
                     onClick={() => setSelectedPack(row.pack)}
                   >
                     <div className="bench-bar-head">
@@ -99,20 +102,26 @@ export function BenchPanel() {
                         {row.caveat && <span className="bench-bar-sub">2560×1664</span>}
                       </span>
                       <span className="bench-bar-vals tnum">
-                        <span className={row.caveat ? "is-warn" : "is-strong"}>{fmtFps(row.marrow)}</span>
-                        <span className="bench-bar-slash">/</span>
-                        <span className="is-muted">{fmtFps(row.iris)}</span>
-                        <span className={`bench-bar-ratio ${row.caveat ? "is-warn" : "is-accent"}`}>
+                        <span className={`bench-col-num ${row.caveat ? "is-warn" : "is-strong"}`}>
+                          {fmtFps(row.marrow)}
+                        </span>
+                        <span className="bench-col-slash">/</span>
+                        <span className="bench-col-num is-muted">{fmtFps(row.iris)}</span>
+                        <span className={`bench-col-ratio ${row.caveat ? "is-warn" : "is-accent"}`}>
                           {fmtRatio(row.ratio)}
                         </span>
                       </span>
                     </div>
                     <div className="bench-tracks" aria-hidden="true">
-                      <div
-                        className={`bench-track-fill ${row.caveat ? "is-warn" : "is-accent"}`}
-                        style={{ width: `${marrowPct.toFixed(1)}%` }}
-                      />
-                      <div className="bench-track-fill is-base" style={{ width: `${irisPct.toFixed(1)}%` }} />
+                      <div className="bench-rail">
+                        <div
+                          className={`bench-fill ${row.caveat ? "is-warn" : "is-accent"}`}
+                          style={{ width: `${marrowPct.toFixed(1)}%` }}
+                        />
+                      </div>
+                      <div className="bench-rail">
+                        <div className="bench-fill is-base" style={{ width: `${irisPct.toFixed(1)}%` }} />
+                      </div>
                     </div>
                   </button>
                 );
@@ -133,19 +142,19 @@ export function BenchPanel() {
             Same 7,500-edge graph, bit-exact results. Zero heap allocations and zero GC pauses.
           </p>
 
-          <div className="bench-mini-bars">
+          <div className="bench-viz bench-mini-bars">
             {TICK_BARS.map((bar) => (
               <div key={bar.label} className="bench-mini-row">
                 <div className="bench-mini-head">
-                  <span className={bar.accent ? "is-strong" : "is-muted"}>{bar.label}</span>
-                  <span className="tnum">
-                    <span className={bar.accent ? "is-strong" : "is-muted"}>{bar.us.toFixed(1)} µs</span>
+                  <span className="bench-mini-label">
+                    <span className={bar.accent ? "is-strong" : "is-muted"}>{bar.label}</span>
                     <span className="bench-mini-meta">{bar.detail}</span>
                   </span>
+                  <span className={`tnum ${bar.accent ? "is-strong" : "is-muted"}`}>{bar.us.toFixed(1)} µs</span>
                 </div>
-                <div className="bench-mini-rail" aria-hidden="true">
+                <div className="bench-rail" aria-hidden="true">
                   <div
-                    className={`bench-mini-fill ${bar.accent ? "is-accent" : "is-base"}`}
+                    className={`bench-fill ${bar.accent ? "is-accent" : "is-base"}`}
                     style={{ width: `${Math.max(4, (bar.us / maxTickUs) * 100).toFixed(1)}%` }}
                   />
                 </div>
@@ -158,7 +167,7 @@ export function BenchPanel() {
 
         <article className="bench-card">
           <span className="bench-kicker">macOS shader support</span>
-          <div className="bench-stat tnum">
+          <div className="bench-stat bench-stat-tight tnum">
             <span>30</span>
             <span className="bench-stat-unit">/ 30</span>
           </div>
@@ -166,9 +175,9 @@ export function BenchPanel() {
             All 30 top shader packs run on Apple Silicon OpenGL 4.1, compared to 15 of 30 on Iris.
           </p>
 
-          <div className="bench-slots" aria-label="30 of 30 packs run on Bloodstream versus 15 of 30 on Iris">
+          <div className="bench-viz bench-slots" aria-label="30 of 30 packs run on Bloodstream versus 15 of 30 on Iris">
             <div className="bench-slot-group">
-              <div className="bench-slot-head">
+              <div className="bench-mini-head">
                 <span className="is-strong">Bloodstream</span>
                 <span className="tnum is-strong">30 / 30</span>
               </div>
@@ -179,7 +188,7 @@ export function BenchPanel() {
               </div>
             </div>
             <div className="bench-slot-group">
-              <div className="bench-slot-head">
+              <div className="bench-mini-head">
                 <span className="is-muted">Iris</span>
                 <span className="tnum is-muted">15 / 30</span>
               </div>
@@ -196,7 +205,7 @@ export function BenchPanel() {
 
         <article className="bench-card">
           <span className="bench-kicker">Live reload</span>
-          <div className="bench-stat tnum">
+          <div className="bench-stat bench-stat-tight tnum">
             <span>292</span>
             <span className="bench-stat-unit">ms</span>
           </div>
@@ -204,7 +213,7 @@ export function BenchPanel() {
             Save a file to compile and swap a mod while the world stays running.
           </p>
 
-          <dl className="bench-kv">
+          <dl className="bench-viz bench-kv">
             <div className="bench-kv-row">
               <dt>Incremental rebuild</dt>
               <dd className="tnum">292 ms</dd>
@@ -225,8 +234,8 @@ export function BenchPanel() {
 
       <p className="bench-footnote">
         Frame rate and macOS shader compatibility are from the pre-Marrow Bloodstream prototype and will be re-run on
-        standalone Marrow before release. Head-to-head startup and reload baselines are omitted until measured on the
-        exact same modpack.
+        standalone Marrow before release. Startup and reload comparisons stay hidden until measured head-to-head on
+        the same modpack.
       </p>
     </div>
   );

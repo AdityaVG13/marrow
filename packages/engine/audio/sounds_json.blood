@@ -1,0 +1,340 @@
+namespace audio
+
+// Pure-Blood deterministic Minecraft `sounds.json` generator and virtual-pack
+// WAV bundling helper. Zero dependencies, `caps: []`.
+
+/// Minimum playback volume written by `build_sounds_json`.
+pub const MIN_SOUND_VOLUME: f32 = 0.0f32
+
+/// Maximum playback volume written by `build_sounds_json`.
+pub const MAX_SOUND_VOLUME: f32 = 1.0f32
+
+/// Minimum playback pitch multiplier written by `build_sounds_json`.
+pub const MIN_SOUND_PITCH: f32 = 0.5f32
+
+/// Maximum playback pitch multiplier written by `build_sounds_json`.
+pub const MAX_SOUND_PITCH: f32 = 2.0f32
+
+/// Fallback playback pitch multiplier used when `SoundEventSpec.pitch` is `NaN`.
+pub const DEFAULT_SOUND_PITCH: f32 = 1.0f32
+
+/// Specification for one Minecraft `assets/<ns>/sounds.json` sound entry.
+pub struct SoundEventSpec {
+    /// Event key inside `assets/<ns>/sounds.json` (for example `"machine.sag_mill"`).
+    pub event_name: str
+    /// Backing sound resource identifier (for example `"enderio:machine/sag_mill"`).
+    pub sound_id: str
+    /// Playback gain clamped to `MIN_SOUND_VOLUME..=MAX_SOUND_VOLUME` (`0.0` for `NaN`).
+    pub volume: f32
+    /// Playback pitch clamped to `MIN_SOUND_PITCH..=MAX_SOUND_PITCH` (`1.0` for `NaN`).
+    pub pitch: f32
+    /// Whether the client streams this sound from storage instead of buffering it in RAM.
+    pub stream: bool
+    /// Optional subtitle translation key; omitted from the emitted object when empty.
+    pub subtitle_key: str
+}
+
+/// One PCM16 sound clip paired with its `sounds.json` event metadata for pack bundling.
+pub struct SoundClipSpec {
+    /// Event metadata emitted into `assets/<ns>/sounds.json`.
+    pub event: SoundEventSpec
+    /// Sample rate in Hz (clamped to `MIN_SAMPLE_RATE..=MAX_SAMPLE_RATE` on WAV encode).
+    pub sample_rate: u32
+    /// Channel count (`1` mono or `2` stereo; clamped to `1..=2` on WAV encode).
+    pub channels: u16
+    /// Interleaved signed 16-bit PCM sample buffer.
+    pub samples: Vec<i16>
+}
+
+/// Constructs a `SoundClipSpec` from a floating-point `AudioClip` by quantizing each sample
+/// through `f32_to_pcm16`.
+pub fn SoundClipSpec.from_clip(move event: SoundEventSpec, clip: AudioClip) -> SoundClipSpec {
+    let n: u64 = clip.samples.len()
+    let pcm: Vec<i16> = Vec.with_capacity(n)
+    for i in 0..n {
+        pcm.push(f32_to_pcm16(clip.samples[i]))
+    }
+    SoundClipSpec {
+        event: move event
+        sample_rate: clip.sample_rate
+        channels: clip.channels
+        samples: move pcm
+    }
+}
+
+/// One virtual-pack sound asset entry ready to insert into a `.clot` `VirtualPack`.
+pub struct SoundPackAsset {
+    /// Canonical resource path (for example `"assets/enderio/sounds.json"`).
+    pub path: str
+    /// File payload bytes (UTF-8 JSON or canonical 44-byte-header RIFF/WAVE PCM16LE).
+    pub data: Vec<u8>
+}
+
+priv fn clamp_sound_volume(volume: f32) -> f32 {
+    if is_nan_f32(volume) || volume <= MIN_SOUND_VOLUME {
+        return MIN_SOUND_VOLUME
+    }
+    if !std.f32.is_finite(volume) || volume >= MAX_SOUND_VOLUME {
+        return MAX_SOUND_VOLUME
+    }
+    volume
+}
+
+priv fn clamp_sound_pitch(pitch: f32) -> f32 {
+    if is_nan_f32(pitch) {
+        return DEFAULT_SOUND_PITCH
+    }
+    if pitch <= MIN_SOUND_PITCH {
+        return MIN_SOUND_PITCH
+    }
+    if !std.f32.is_finite(pitch) || pitch >= MAX_SOUND_PITCH {
+        return MAX_SOUND_PITCH
+    }
+    pitch
+}
+
+priv fn cmp_u64(a: u64, b: u64) -> Ordering {
+    if a < b {
+        Ordering.Less
+    } else if a > b {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+priv fn cmp_u32(a: u32, b: u32) -> Ordering {
+    if a < b {
+        Ordering.Less
+    } else if a > b {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+priv fn cmp_bool(a: bool, b: bool) -> Ordering {
+    if a == b {
+        Ordering.Equal
+    } else if !a {
+        Ordering.Less
+    } else {
+        Ordering.Greater
+    }
+}
+
+priv fn cmp_event_idx(events: [SoundEventSpec], a: u64, b: u64) -> Ordering {
+    let c0: Ordering = std.text.cmp(events[a].event_name, events[b].event_name)
+    if !(c0 is Ordering.Equal) { return c0 }
+    let c1: Ordering = std.text.cmp(events[a].sound_id, events[b].sound_id)
+    if !(c1 is Ordering.Equal) { return c1 }
+    let c2: Ordering = cmp_bool(events[a].stream, events[b].stream)
+    if !(c2 is Ordering.Equal) { return c2 }
+    let c3: Ordering = cmp_u32(
+        clamp_sound_volume(events[a].volume).to_bits(),
+        clamp_sound_volume(events[b].volume).to_bits()
+    )
+    if !(c3 is Ordering.Equal) { return c3 }
+    let c4: Ordering = cmp_u32(
+        clamp_sound_pitch(events[a].pitch).to_bits(),
+        clamp_sound_pitch(events[b].pitch).to_bits()
+    )
+    if !(c4 is Ordering.Equal) { return c4 }
+    let c5: Ordering = std.text.cmp(events[a].subtitle_key, events[b].subtitle_key)
+    if !(c5 is Ordering.Equal) { return c5 }
+    cmp_u64(a, b)
+}
+
+/// Emits a valid, compact, deterministic, RFC 8259 JSON-escaped Minecraft `sounds.json` document.
+/// Events are sorted by `event_name` (with duplicate event names grouped under one key so every
+/// emitted JSON object key is unique), empty `subtitle_key` values are omitted, and `volume` and
+/// `pitch` are clamped to safe finite ranges (`0.0..=1.0` and `0.5..=2.0`).
+pub fn build_sounds_json(events: [SoundEventSpec]) -> str {
+    let n: u64 = events.len()
+    let order: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        order.push(i)
+    }
+    if n > 1u64 {
+        let slice: [u64] = order.view_of_mut()
+        std.slice.sort_by(mut slice, |a: u64, b: u64| -> Ordering {
+            cmp_event_idx(events, a, b)
+        })
+    }
+
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    let i: u64 = 0u64
+    while i < n {
+        let head: u64 = order[i]
+        let group_end: u64 = i + 1u64
+        while group_end < n && events[order[group_end]].event_name == events[head].event_name {
+            group_end += 1u64
+        }
+        w.key(events[head].event_name)
+        w.begin_object()
+
+        let sub_idx: Option<u64> = .None
+        for j in i..group_end {
+            if sub_idx is .None && events[order[j]].subtitle_key.len() > 0u64 {
+                sub_idx = .Some(order[j])
+            }
+        }
+        if sub_idx is .Some(si) {
+            w.field_str("subtitle", events[si].subtitle_key)
+        }
+
+        w.key("sounds")
+        w.begin_array()
+        for j in i..group_end {
+            let idx: u64 = order[j]
+            w.begin_object()
+            w.field_str("name", events[idx].sound_id)
+            w.field_f32("volume", clamp_sound_volume(events[idx].volume))
+            w.field_f32("pitch", clamp_sound_pitch(events[idx].pitch))
+            w.field_bool("stream", events[idx].stream)
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+        i = group_end
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Returns the canonical virtual-pack path `"assets/<namespace_id>/sounds.json"`.
+pub fn sounds_json_path(namespace_id: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(namespace_id.len() + 19u64)
+    out.push_str("assets/")
+    out.push_str(namespace_id)
+    out.push_str("/sounds.json")
+    out.to_str() ?? ""
+}
+
+priv fn ends_with_wav(raw: [u8]) -> bool {
+    let n: u64 = raw.len()
+    if n < 4u64 {
+        return false
+    }
+    let b0: u8 = raw[n - 4u64]
+    let b1: u8 = raw[n - 3u64]
+    let b2: u8 = raw[n - 2u64]
+    let b3: u8 = raw[n - 1u64]
+    b0 == '.'
+        && (b1 == 'w' || b1 == 'W')
+        && (b2 == 'a' || b2 == 'A')
+        && (b3 == 'v' || b3 == 'V')
+}
+
+/// Returns the canonical virtual-pack WAV path `"assets/<ns>/sounds/<rel>.wav"` for `sound_id`.
+/// Uses the prefix before `:` when `sound_id` is namespaced and non-empty, otherwise falls back
+/// to `namespace_id`. Leading `/` bytes on the relative path are stripped and an existing `.wav`
+/// suffix is not duplicated.
+pub fn sound_asset_path(namespace_id: str, sound_id: str) -> str {
+    let ns_bytes: [u8] = namespace_id
+    let raw: [u8] = sound_id
+    let colon: Option<u64> = .None
+    for i in 0..raw.len() {
+        if raw[i] == ':' {
+            colon = .Some(i)
+            break
+        }
+    }
+    let id_ns: [u8] = ns_bytes
+    let rel_start: u64 = 0u64
+    if colon is .Some(ci) {
+        if ci > 0u64 {
+            id_ns = raw[0..ci]
+        }
+        rel_start = ci + 1u64
+    }
+    while rel_start < raw.len() && raw[rel_start] == '/' {
+        rel_start += 1u64
+    }
+    let rel: [u8] = raw[rel_start..]
+    let has_ext: bool = ends_with_wav(rel)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(id_ns.len() + rel.len() + 20u64)
+    out.push_str("assets/")
+    out.push_bytes(id_ns)
+    out.push_str("/sounds/")
+    out.push_bytes(rel)
+    if !has_ext {
+        out.push_str(".wav")
+    }
+    out.to_str() ?? ""
+}
+
+priv fn str_to_utf8_vec(s: str) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    out.push_str(s)
+    out.into_vec()
+}
+
+/// Bundles `clips` into deterministic `SoundPackAsset` entries sorted by `path`, ready to insert
+/// into a `.clot` `VirtualPack`. Emits `assets/<namespace_id>/sounds.json` alongside one encoded
+/// canonical RIFF/WAVE PCM16LE file per unique resolved sound asset path.
+pub fn bundle_sound_pack(namespace_id: str, clips: [SoundClipSpec]) -> Vec<SoundPackAsset> {
+    let n: u64 = clips.len()
+    let events: Vec<SoundEventSpec> = Vec.with_capacity(n)
+    let wav_paths: Vec<str> = Vec.with_capacity(n)
+    let order: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        events.push(SoundEventSpec {
+            event_name: clips[i].event.event_name.clone()
+            sound_id: clips[i].event.sound_id.clone()
+            volume: clips[i].event.volume
+            pitch: clips[i].event.pitch
+            stream: clips[i].event.stream
+            subtitle_key: clips[i].event.subtitle_key.clone()
+        })
+        wav_paths.push(sound_asset_path(namespace_id, clips[i].event.sound_id))
+        order.push(i)
+    }
+
+    if n > 1u64 {
+        let idx_slice: [u64] = order.view_of_mut()
+        let path_slice: [str] = wav_paths.view_of()
+        let ev_slice: [SoundEventSpec] = events.view_of()
+        std.slice.sort_by(mut idx_slice, |a: u64, b: u64| -> Ordering {
+            let cp: Ordering = std.text.cmp(path_slice[a], path_slice[b])
+            if !(cp is Ordering.Equal) { return cp }
+            cmp_event_idx(ev_slice, a, b)
+        })
+    }
+
+    let assets: Vec<SoundPackAsset> = Vec.with_capacity(n + 1u64)
+    let json_text: str = build_sounds_json(events.view_of())
+    assets.push(SoundPackAsset {
+        path: sounds_json_path(namespace_id)
+        data: str_to_utf8_vec(json_text)
+    })
+
+    let i: u64 = 0u64
+    while i < n {
+        let idx: u64 = order[i]
+        let wav_path: str = wav_paths[idx].clone()
+        let wav_data: Vec<u8> = encode_wav_pcm16_i16(
+            clips[idx].sample_rate,
+            clips[idx].channels,
+            clips[idx].samples.view_of()
+        )
+        assets.push(SoundPackAsset {
+            path: wav_path
+            data: move wav_data
+        })
+        let next: u64 = i + 1u64
+        while next < n && wav_paths[order[next]] == wav_paths[idx] {
+            next += 1u64
+        }
+        i = next
+    }
+
+    if assets.len() > 1u64 {
+        let asset_slice: [SoundPackAsset] = assets.view_of_mut()
+        std.slice.sort_by(mut asset_slice, |a: SoundPackAsset, b: SoundPackAsset| -> Ordering {
+            std.text.cmp(a.path, b.path)
+        })
+    }
+    assets
+}

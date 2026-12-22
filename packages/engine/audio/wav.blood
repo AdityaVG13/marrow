@@ -31,22 +31,34 @@ priv fn tag_eq(raw: [u8], at: u64, tag: [u8]) -> bool {
         && raw[at + 3u64] == tag[3]
 }
 
-priv fn f32_to_pcm16_u16(x: f32) -> u16 {
+/// Converts one normalized floating-point sample in `[-1.0, 1.0]` to signed 16-bit PCM.
+/// Maps `NaN` to `0` and clamps out-of-range inputs to `[-32768, 32767]` without allocating.
+pub fn f32_to_pcm16(x: f32) -> i16 {
     if is_nan_f32(x) {
-        return 0u16
+        return 0i16
     }
-    let si: i32 = if x >= 1.0f32 {
-        32767i32
-    } else if x <= -1.0f32 {
-        -32768i32
-    } else if x >= 0.0f32 {
+    if x >= 1.0f32 {
+        return 32767i16
+    }
+    if x <= -1.0f32 {
+        return -32768i16
+    }
+    if x >= 0.0f32 {
         let v: i32 = std.f32.round(x * 32767.0f32).to_i32()
-        if v > 32767i32 { 32767i32 } else { v }
+        if v > 32767i32 { 32767i16 } else { v.to_i16() }
     } else {
         let v: i32 = std.f32.round(x * 32768.0f32).to_i32()
-        if v < -32768i32 { -32768i32 } else { v }
+        if v < -32768i32 { -32768i16 } else { v.to_i16() }
     }
+}
+
+priv fn i16_to_le_u16(s: i16) -> u16 {
+    let si: i32 = s.to_i32()
     if si < 0i32 { (si + 65536i32).to_u16() } else { si.to_u16() }
+}
+
+priv fn f32_to_pcm16_u16(x: f32) -> u16 {
+    i16_to_le_u16(f32_to_pcm16(x))
 }
 
 priv fn pcm16_u16_to_f32(u: u16) -> f32 {
@@ -58,38 +70,116 @@ priv fn pcm16_u16_to_f32(u: u16) -> f32 {
     }
 }
 
-/// Encodes `clip` as a canonical RIFF/WAVE file with an exact 44-byte header and
-/// clamped signed 16-bit little-endian PCM samples (`NaN` encodes as `0`).
-pub fn encode_wav_pcm16(clip: AudioClip) -> Vec<u8> {
-    let max_samples: u64 = (U32_MAX_U64 - 36u64) / WAV_BYTES_PER_SAMPLE
-    let raw_count: u64 = clip.samples.len()
-    let count: u64 = if raw_count > max_samples { max_samples } else { raw_count }
+priv fn wav_max_samples() -> u64 {
+    (U32_MAX_U64 - 36u64) / WAV_BYTES_PER_SAMPLE
+}
+
+priv fn write_tag4(mut out: [u8], at: u64, tag: [u8]) {
+    out[at] = tag[0]
+    out[at + 1u64] = tag[1]
+    out[at + 2u64] = tag[2]
+    out[at + 3u64] = tag[3]
+}
+
+priv fn push_wav_header(mut out: std.bytes.Bytes, sample_rate: u32, channels: u16, count: u64) {
     let data_bytes: u64 = count * WAV_BYTES_PER_SAMPLE
     let riff_size: u64 = 36u64 + data_bytes
-    let ch64: u64 = clip.channels.to_u64()
-    let sr64: u64 = clip.sample_rate.to_u64()
+    let ch64: u64 = channels.to_u64()
+    let sr64: u64 = sample_rate.to_u64()
     let ba64: u64 = ch64 * WAV_BYTES_PER_SAMPLE
     let block_align: u16 = if ba64 > U16_MAX_U64 { U16_MAX_U64.to_u16() } else { ba64.to_u16() }
     let br64: u64 = sr64 * ba64
     let byte_rate: u32 = if br64 > U32_MAX_U64 { U32_MAX_U64.to_u32() } else { br64.to_u32() }
 
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(WAV_HEADER_BYTES + data_bytes)
     out.push_bytes(b"RIFF")
     out.push_u32_le(riff_size.to_u32())
     out.push_bytes(b"WAVE")
     out.push_bytes(b"fmt ")
     out.push_u32_le(WAV_FMT_MIN_BYTES.to_u32())
     out.push_u16_le(WAV_FMT_PCM)
-    out.push_u16_le(clip.channels)
-    out.push_u32_le(clip.sample_rate)
+    out.push_u16_le(channels)
+    out.push_u32_le(sample_rate)
     out.push_u32_le(byte_rate)
     out.push_u16_le(block_align)
     out.push_u16_le(WAV_BITS_PER_SAMPLE)
     out.push_bytes(b"data")
     out.push_u32_le(data_bytes.to_u32())
+}
+
+/// Writes a canonical 44-byte RIFF/WAVE PCM16LE header into the front of `out` without allocating.
+/// Returns `false` and leaves `out` untouched if `out` is shorter than `WAV_HEADER_BYTES`,
+/// `channels` is outside `1..=2`, `sample_rate` is outside `MIN_SAMPLE_RATE..=MAX_SAMPLE_RATE`,
+/// `sample_count` exceeds the 32-bit RIFF payload limit, or `sample_count` is not frame-aligned.
+pub fn write_wav_header(mut out: [u8], sample_rate: u32, channels: u16, sample_count: u64) -> bool {
+    if out.len() < WAV_HEADER_BYTES
+        || channels < WAV_MIN_CHANNELS
+        || channels > WAV_MAX_CHANNELS
+        || sample_rate < MIN_SAMPLE_RATE
+        || sample_rate > MAX_SAMPLE_RATE
+        || sample_count > wav_max_samples()
+        || (sample_count % channels.to_u64()) != 0u64
+    {
+        return false
+    }
+    let data_bytes: u64 = sample_count * WAV_BYTES_PER_SAMPLE
+    let riff_size: u32 = (36u64 + data_bytes).to_u32()
+    let block_align: u16 = channels * WAV_BYTES_PER_SAMPLE.to_u16()
+    let byte_rate: u32 = sample_rate * block_align.to_u32()
+    write_tag4(mut out, 0u64, b"RIFF")
+    std.bytes.store_u32_le_slice(mut out, 4u64, riff_size)
+    write_tag4(mut out, 8u64, b"WAVE")
+    write_tag4(mut out, 12u64, b"fmt ")
+    std.bytes.store_u32_le_slice(mut out, 16u64, WAV_FMT_MIN_BYTES.to_u32())
+    std.bytes.store_u16_le_slice(mut out, 20u64, WAV_FMT_PCM)
+    std.bytes.store_u16_le_slice(mut out, 22u64, channels)
+    std.bytes.store_u32_le_slice(mut out, 24u64, sample_rate)
+    std.bytes.store_u32_le_slice(mut out, 28u64, byte_rate)
+    std.bytes.store_u16_le_slice(mut out, 32u64, block_align)
+    std.bytes.store_u16_le_slice(mut out, 34u64, WAV_BITS_PER_SAMPLE)
+    write_tag4(mut out, 36u64, b"data")
+    std.bytes.store_u32_le_slice(mut out, 40u64, data_bytes.to_u32())
+    true
+}
+
+/// Encodes `clip` as a canonical RIFF/WAVE file with an exact 44-byte header and
+/// clamped signed 16-bit little-endian PCM samples (`NaN` encodes as `0`).
+pub fn encode_wav_pcm16(clip: AudioClip) -> Vec<u8> {
+    let max_samples: u64 = wav_max_samples()
+    let raw_count: u64 = clip.samples.len()
+    let count: u64 = if raw_count > max_samples { max_samples } else { raw_count }
+    let data_bytes: u64 = count * WAV_BYTES_PER_SAMPLE
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(WAV_HEADER_BYTES + data_bytes)
+    push_wav_header(mut out, clip.sample_rate, clip.channels, count)
 
     for i in 0..count {
         out.push_u16_le(f32_to_pcm16_u16(clip.samples[i]))
+    }
+    out.into_vec()
+}
+
+/// Encodes signed 16-bit PCM `samples` as a canonical RIFF/WAVE PCM16LE byte buffer.
+/// Clamps `sample_rate` to `MIN_SAMPLE_RATE..=MAX_SAMPLE_RATE`, clamps `channels` to `1..=2`,
+/// and trims any incomplete trailing frame so the output always decodes via `decode_wav_pcm16`.
+pub fn encode_wav_pcm16_i16(sample_rate: u32, channels: u16, samples: [i16]) -> Vec<u8> {
+    let rate: u32 = safe_preset_sr(sample_rate)
+    let ch: u16 = if channels < WAV_MIN_CHANNELS {
+        WAV_MIN_CHANNELS
+    } else if channels > WAV_MAX_CHANNELS {
+        WAV_MAX_CHANNELS
+    } else {
+        channels
+    }
+    let ch64: u64 = ch.to_u64()
+    let max_samples: u64 = (wav_max_samples() / ch64) * ch64
+    let raw_count: u64 = (samples.len() / ch64) * ch64
+    let count: u64 = if raw_count > max_samples { max_samples } else { raw_count }
+    let data_bytes: u64 = count * WAV_BYTES_PER_SAMPLE
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(WAV_HEADER_BYTES + data_bytes)
+    push_wav_header(mut out, rate, ch, count)
+    for i in 0..count {
+        out.push_u16_le(i16_to_le_u16(samples[i]))
     }
     out.into_vec()
 }

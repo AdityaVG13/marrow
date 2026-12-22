@@ -13,6 +13,9 @@ priv const SEED_SAG_MILL: u64 = 0x4D41_5252_4F57_0107u64
 priv const SEED_ALLOY_SMELTER: u64 = 0x4D41_5252_4F57_0108u64
 priv const SEED_GENERATOR_LOOP: u64 = 0x4D41_5252_4F57_0109u64
 priv const SEED_TELEPORT_WHOOSH: u64 = 0x4D41_5252_4F57_010Au64
+priv const SEED_LASER_ZAP: u64 = 0x4D41_5252_4F57_010Bu64
+priv const MAX_LASER_ZAP_MS: u32 = 2000u32
+priv const LASER_ZAP_PEAK: f32 = 0.90f32
 
 /// Interleaved floating-point PCM audio buffer with normalized samples in `[-1, 1]`.
 pub struct AudioClip {
@@ -480,4 +483,73 @@ pub fn synth_teleport_whoosh(sr: u32) -> AudioClip {
         out.push((whoosh * 0.85f32 + shimmer * (0.4f32 + 0.6f32 * arch)) * g)
     }
     finalize_oneshot(rate, out, 1.35f32, 0.88f32)
+}
+
+/// Evaluates one raw floating-point sample of the LaserIO frequency-sweep zap at normalized
+/// progress `u01` in `[0, 1]`, advancing oscillator `phase` and `rng` in place without allocating.
+/// Always returns a finite value in `[-1.0, 1.0]`.
+pub fn laser_zap_sample(
+    u01: f32,
+    sample_rate: f32,
+    start_hz: f32,
+    end_hz: f32,
+    mut phase: f32,
+    mut rng: u64
+) -> f32 {
+    if !(sample_rate > 0.0f32) || !std.f32.is_finite(sample_rate) {
+        return 0.0f32
+    }
+    let u: f32 = clamp01(u01)
+    let lo: f32 = if end_hz > 20.0f32 && std.f32.is_finite(end_hz) { end_hz } else { 360.0f32 }
+    let hi: f32 = if start_hz > lo && std.f32.is_finite(start_hz) { start_hz } else { lo + 1800.0f32 }
+    let sweep: f32 = std.f32.exp(-u * 4.8f32)
+    let freq: f32 = lo + (hi - lo) * sweep
+    phase = wrap_phase01(phase + freq / sample_rate)
+    let body: f32 = osc_sample(OscKind.Sine, phase, mut rng) * 0.62f32
+        + osc_sample(OscKind.Triangle, wrap_phase01(phase * 1.5f32), mut rng) * 0.24f32
+        + osc_sample(OscKind.Saw, phase, mut rng) * (0.18f32 * sweep)
+    let attack: f32 = if u < 0.02f32 { u / 0.02f32 } else { 1.0f32 }
+    let decay: f32 = std.f32.exp(-u * 3.6f32)
+    let tail: f32 = if u > 0.90f32 { (1.0f32 - u) / 0.10f32 } else { 1.0f32 }
+    let env: f32 = clamp01(attack * decay * tail)
+    let spark_env: f32 = std.f32.exp(-u * 22.0f32)
+    let spark: f32 = osc_sample(OscKind.Noise, 0.0f32, mut rng) * 0.22f32 * spark_env
+    soft_clip((body * env + spark * attack) * 1.35f32)
+}
+
+/// Synthesizes a crisp, deterministic downward frequency-sweep mono PCM16 zap for LaserIO
+/// wrench linking. Returns an empty buffer when `duration_ms == 0`, clamps `sample_rate` to
+/// `MIN_SAMPLE_RATE..=MAX_SAMPLE_RATE`, clamps `duration_ms` to `2000` ms, and peak-normalizes
+/// safely below full scale so output samples never clip.
+pub fn synth_laser_zap(sample_rate: u32, duration_ms: u32, seed: u64) -> Vec<i16> {
+    if duration_ms == 0u32 {
+        return Vec.new()
+    }
+    let rate: u32 = safe_preset_sr(sample_rate)
+    let clamped_ms: u32 = if duration_ms > MAX_LASER_ZAP_MS { MAX_LASER_ZAP_MS } else { duration_ms }
+    let frames: u64 = (rate.to_u64() * clamped_ms.to_u64() + 500u64) / 1000u64
+    if frames == 0u64 {
+        return Vec.new()
+    }
+    let sr_f: f32 = rate.to_f32()
+    let frames_f: f32 = frames.to_f32()
+    let rng: u64 = seed ^ SEED_LASER_ZAP
+    let jitter: f32 = rng_next_bipolar(mut rng)
+    let start_hz: f32 = 2400.0f32 * (1.0f32 + jitter * 0.04f32)
+    let end_hz: f32 = 360.0f32 * (1.0f32 + jitter * 0.03f32)
+    let phase: f32 = 0.0f32
+
+    let raw: Vec<f32> = Vec.with_capacity(frames)
+    for i in 0..frames {
+        let u: f32 = (i.to_f32() + 0.5f32) / frames_f
+        raw.push(laser_zap_sample(u, sr_f, start_hz, end_hz, mut phase, mut rng))
+    }
+    let view: [f32] = raw.view_of_mut()
+    normalize_peak(mut view, LASER_ZAP_PEAK)
+
+    let out: Vec<i16> = Vec.with_capacity(frames)
+    for i in 0..frames {
+        out.push(f32_to_pcm16(clamp_sample(raw[i])))
+    }
+    out
 }
