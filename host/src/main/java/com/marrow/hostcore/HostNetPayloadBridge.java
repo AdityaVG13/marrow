@@ -6,12 +6,23 @@ import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.util.AbstractMap;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.BiConsumer;
+import java.util.function.BiFunction;
+import java.util.function.Function;
+import java.util.stream.Stream;
 
 /**
  * Pure Java 8, {@link SymbolTable}-driven custom payload networking bridge wiring
@@ -73,6 +84,18 @@ public final class HostNetPayloadBridge {
     /** Maximum raw payload length in bytes, matching {@link MarrowPayloadFactory#MAX_PAYLOAD_BYTES}. */
     public static final int MAX_PAYLOAD_BYTES = MarrowPayloadFactory.MAX_PAYLOAD_BYTES;
 
+    /** Canonical raw custom payload channel carrying 16-byte framed Marrow wire payloads. */
+    public static final String CHANNEL_MARROW_RAW = "marrow:raw";
+
+    /**
+     * Built-in Marrow channels eagerly registered when wrapping a vanilla
+     * {@code CustomPacketPayload.codec} lookup map via {@link #wrapVanillaCodecMap}.
+     */
+    public static final List<String> DEFAULT_CHANNELS = Collections.unmodifiableList(Arrays.asList(
+            CHANNEL_MARROW_RAW,
+            VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL,
+            VanillaJeiTransferBridge.UTILITY_CHANNEL));
+
     /** Canonical Mojang internal name for {@code ResourceLocation} ({@code 1.21.1}). */
     public static final String MOJANG_RESOURCE_LOCATION = "net/minecraft/resources/ResourceLocation";
     /** Canonical Mojang internal name for {@code Identifier} ({@code 26.1.2}). */
@@ -88,6 +111,9 @@ public final class HostNetPayloadBridge {
     /** Canonical Mojang internal name for {@code CustomPacketPayload$TypeAndCodec}. */
     public static final String MOJANG_CUSTOM_PACKET_PAYLOAD_TYPE_AND_CODEC =
             "net/minecraft/network/protocol/common/custom/CustomPacketPayload$TypeAndCodec";
+    /** Canonical Mojang internal name for {@code CustomPacketPayload$FallbackProvider}. */
+    public static final String MOJANG_CUSTOM_PACKET_PAYLOAD_FALLBACK_PROVIDER =
+            "net/minecraft/network/protocol/common/custom/CustomPacketPayload$FallbackProvider";
     /** Canonical Mojang internal name for {@code ClientboundCustomPayloadPacket}. */
     public static final String MOJANG_CLIENTBOUND_CUSTOM_PAYLOAD_PACKET =
             "net/minecraft/network/protocol/common/ClientboundCustomPayloadPacket";
@@ -142,6 +168,354 @@ public final class HostNetPayloadBridge {
                     return new WeakHashMap<HostNetPayloadBridge, Object>(2);
                 }
             };
+
+    /**
+     * Predicate authorizing lazy codec synthesis on {@link CustomPayloadCodecMap#get(Object)}
+     * misses for registered channels mounted after {@code CustomPacketPayload.codec} runs.
+     */
+    @FunctionalInterface
+    public interface ChannelPredicate {
+        /**
+         * Returns {@code true} when {@code channelId} (a validated {@code namespace:path} string)
+         * is authorized for lazy {@code StreamCodec} synthesis.
+         */
+        boolean test(String channelId);
+    }
+
+    /**
+     * Externally unmodifiable, thread-safe {@link Map} replacing the map captured inside
+     * {@code CustomPacketPayload.codec(FallbackProvider, List)} without {@code sun.misc.Unsafe} or
+     * reflective {@code static final} field mutation.
+     *
+     * <p>All non-null vanilla entries are copied into a {@link ConcurrentHashMap} and never
+     * overwritten. When a bound {@link HostNetPayloadBridge} is supplied, {@link #DEFAULT_CHANNELS}
+     * and any caller-staged channel identifiers are eagerly inserted, and subsequent
+     * {@link #get(Object)} misses for {@code ResourceLocation}/{@code Identifier} keys authorized
+     * by the {@link ChannelPredicate} lazily synthesize and cache a {@code StreamCodec} via
+     * {@code putIfAbsent}, strictly capped at {@link #MAX_CHANNELS} ({@code 256}) custom channels.
+     * Unknown or unauthorized channels return {@code null} so vanilla falls through to
+     * {@code DiscardedPayload}. {@link #containsKey(Object)} and collection views reflect only
+     * currently materialized entries without synthesizing new codecs.
+     */
+    public static final class CustomPayloadCodecMap extends AbstractMap<Object, Object> {
+        private final ConcurrentHashMap<Object, Object> backing;
+        private final Map<Object, Object> unmodifiableView;
+        private final HostNetPayloadBridge bridge;
+        private final ChannelPredicate allowDynamicChannel;
+        private final WeakReference<ClassLoader> resolvedLoaderRef;
+        private final int vanillaChannelCount;
+        private final int maxCustomChannels;
+        private final Object lazyLock = new Object();
+        private int customChannelCount;
+        private boolean limitWarned;
+
+        CustomPayloadCodecMap(
+                Map<?, ?> vanillaMap,
+                HostNetPayloadBridge bridge,
+                Collection<String> stagedChannels,
+                ChannelPredicate allowDynamicChannel,
+                ClassLoader resolvedLoader,
+                int maxCustomChannels) {
+            int initialCap = vanillaMap != null
+                    ? Math.max(16, vanillaMap.size() + DEFAULT_CHANNELS.size() + 4)
+                    : 16;
+            this.backing = new ConcurrentHashMap<Object, Object>(initialCap);
+            this.bridge = bridge;
+            this.allowDynamicChannel = allowDynamicChannel;
+            this.resolvedLoaderRef = new WeakReference<ClassLoader>(resolvedLoader);
+            this.maxCustomChannels = Math.max(0, maxCustomChannels);
+
+            Set<String> vanillaChannelIds = null;
+            if (vanillaMap != null) {
+                for (Map.Entry<?, ?> entry : vanillaMap.entrySet()) {
+                    Object key = entry.getKey();
+                    Object value = entry.getValue();
+                    if (key == null || value == null) {
+                        if (bridge != null) {
+                            warn(bridge.diag, DIAG_CODEC_MAP_FAIL,
+                                    "Skipped null key/value entry while wrapping vanilla codec map");
+                        }
+                        continue;
+                    }
+                    this.backing.put(key, value);
+                    if (bridge != null && bridge.isIdInstance(key)) {
+                        String idStr = bridge.extractChannelIdSafe(key);
+                        if (idStr != null) {
+                            if (vanillaChannelIds == null) {
+                                vanillaChannelIds = new HashSet<String>();
+                            }
+                            vanillaChannelIds.add(idStr);
+                        }
+                    }
+                }
+            }
+            this.vanillaChannelCount = this.backing.size();
+            this.unmodifiableView = Collections.unmodifiableMap(this.backing);
+
+            if (bridge != null) {
+                synchronized (lazyLock) {
+                    for (int i = 0; i < DEFAULT_CHANNELS.size(); i++) {
+                        registerEagerChannel(DEFAULT_CHANNELS.get(i), vanillaChannelIds);
+                    }
+                    if (stagedChannels != null) {
+                        for (String channelId : stagedChannels) {
+                            registerEagerChannel(channelId, vanillaChannelIds);
+                        }
+                    }
+                }
+            }
+        }
+
+        private void registerEagerChannel(String channelId, Set<String> vanillaChannelIds) {
+            if (!isValidChannelId(channelId)) {
+                warn(bridge.diag, DIAG_INVALID_CHANNEL,
+                        "Rejected invalid staged custom payload channel identifier: " + channelId);
+                return;
+            }
+            if (vanillaChannelIds != null && vanillaChannelIds.contains(channelId)) {
+                return;
+            }
+            ChannelEntry cached = bridge.findCachedChannel(channelId);
+            if (cached != null && backing.containsKey(cached.idObj)) {
+                return;
+            }
+            if (customChannelCount >= maxCustomChannels) {
+                warnLimitOnce(channelId);
+                return;
+            }
+            ChannelEntry entry = bridge.resolveChannel(channelId);
+            if (entry == null || backing.containsKey(entry.idObj)) {
+                return;
+            }
+            Object codec = bridge.newCodecForEntry(channelId, entry);
+            if (codec == null) {
+                return;
+            }
+            if (backing.putIfAbsent(entry.idObj, codec) == null) {
+                customChannelCount++;
+            }
+        }
+
+        private Object resolveLazy(Object idKey) {
+            if (bridge == null || allowDynamicChannel == null || !bridge.isIdInstance(idKey)) {
+                return null;
+            }
+            String channelId = bridge.extractChannelIdSafe(idKey);
+            if (!isValidChannelId(channelId)) {
+                return null;
+            }
+            if (!isChannelAllowed(channelId)) {
+                return null;
+            }
+            synchronized (lazyLock) {
+                Object again = backing.get(idKey);
+                if (again != null) {
+                    return again;
+                }
+                if (customChannelCount >= maxCustomChannels) {
+                    warnLimitOnce(channelId);
+                    return null;
+                }
+                ChannelEntry entry = bridge.resolveChannel(channelId);
+                if (entry == null) {
+                    return null;
+                }
+                if (!idKey.equals(entry.idObj)) {
+                    warn(bridge.diag, DIAG_CODEC_MAP_FAIL,
+                            "Rejected lazy codec lookup with mismatched identifier for channel '"
+                                    + channelId + "'");
+                    return null;
+                }
+                Object againCanon = backing.get(entry.idObj);
+                if (againCanon != null) {
+                    return againCanon;
+                }
+                Object codec = bridge.newCodecForEntry(channelId, entry);
+                if (codec == null) {
+                    return null;
+                }
+                Object raced = backing.putIfAbsent(entry.idObj, codec);
+                if (raced != null) {
+                    return raced;
+                }
+                customChannelCount++;
+                return codec;
+            }
+        }
+
+        private boolean isChannelAllowed(String channelId) {
+            try {
+                return allowDynamicChannel.test(channelId);
+            } catch (Throwable t) {
+                rethrowIfFatal(t);
+                warn(bridge.diag, DIAG_CODEC_MAP_FAIL,
+                        "ChannelPredicate threw for channel '" + channelId + "': " + t);
+                return false;
+            }
+        }
+
+        private void warnLimitOnce(String channelId) {
+            if (!limitWarned) {
+                limitWarned = true;
+                warn(bridge.diag, DIAG_CHANNEL_LIMIT,
+                        "CustomPayloadCodecMap rejected channel '" + channelId
+                                + "': reached MAX_CHANNELS (" + maxCustomChannels + ")");
+            }
+        }
+
+        /** Returns the number of vanilla entries copied when this map was created. */
+        public int vanillaChannelCount() {
+            return vanillaChannelCount;
+        }
+
+        /** Returns the number of non-vanilla custom channel codecs currently materialized. */
+        public int customChannelCount() {
+            synchronized (lazyLock) {
+                return customChannelCount;
+            }
+        }
+
+        /** Returns the maximum number of non-vanilla custom channels allowed in this map. */
+        public int maxCustomChannels() {
+            return maxCustomChannels;
+        }
+
+        /**
+         * Returns the {@link ClassLoader} resolved when wrapping the vanilla map, or {@code null}
+         * if none was discovered or it has since been collected.
+         */
+        public ClassLoader resolvedClassLoader() {
+            return resolvedLoaderRef.get();
+        }
+
+        @Override
+        public Object get(Object key) {
+            if (key == null) {
+                return null;
+            }
+            Object existing = backing.get(key);
+            if (existing != null) {
+                return existing;
+            }
+            return resolveLazy(key);
+        }
+
+        @Override
+        public Object getOrDefault(Object key, Object defaultValue) {
+            Object value = get(key);
+            return value != null ? value : defaultValue;
+        }
+
+        @Override
+        public boolean containsKey(Object key) {
+            return key != null && backing.containsKey(key);
+        }
+
+        @Override
+        public boolean containsValue(Object value) {
+            return value != null && backing.containsValue(value);
+        }
+
+        @Override
+        public int size() {
+            return backing.size();
+        }
+
+        @Override
+        public boolean isEmpty() {
+            return backing.isEmpty();
+        }
+
+        @Override
+        public void forEach(BiConsumer<? super Object, ? super Object> action) {
+            unmodifiableView.forEach(action);
+        }
+
+        @Override
+        public Set<Entry<Object, Object>> entrySet() {
+            return unmodifiableView.entrySet();
+        }
+
+        @Override
+        public Set<Object> keySet() {
+            return unmodifiableView.keySet();
+        }
+
+        @Override
+        public Collection<Object> values() {
+            return unmodifiableView.values();
+        }
+
+        @Override
+        public Object put(Object key, Object value) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public void putAll(Map<?, ?> m) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public Object remove(Object key) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public boolean remove(Object key, Object value) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public void clear() {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public Object putIfAbsent(Object key, Object value) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public Object replace(Object key, Object value) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public boolean replace(Object key, Object oldValue, Object newValue) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public void replaceAll(BiFunction<? super Object, ? super Object, ?> function) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public Object computeIfAbsent(Object key, Function<? super Object, ?> mappingFunction) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public Object computeIfPresent(
+                Object key, BiFunction<? super Object, ? super Object, ?> remappingFunction) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public Object compute(
+                Object key, BiFunction<? super Object, ? super Object, ?> remappingFunction) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public Object merge(
+                Object key,
+                Object value,
+                BiFunction<? super Object, ? super Object, ?> remappingFunction) {
+            throw new UnsupportedOperationException();
+        }
+    }
 
     /** Immutable decoded Marrow custom payload returned by {@link #unwrapPacket(Object)}. */
     public static final class DecodedPayload {
@@ -593,6 +967,69 @@ public final class HostNetPayloadBridge {
     }
 
     /**
+     * Resolves the game {@link ClassLoader} for a vanilla {@code CustomPacketPayload.codec} map.
+     *
+     * <p>Inspects the first non-null key with a non-bootstrap {@link ClassLoader} (for example,
+     * {@code BrandPayload}'s {@code ResourceLocation} or {@code Identifier}). When
+     * {@code vanillaMap} is {@code null}, empty, or keyed solely by bootstrap classes, walks the
+     * call stack (via reflective {@code StackWalker} on Java 9+ or {@code SecurityManager}
+     * class context on Java 8) skipping JDK and Marrow trampoline frames, and finally falls back
+     * to the current thread's context {@link ClassLoader}.
+     */
+    public static ClassLoader resolveCodecMapClassLoader(Map<?, ?> vanillaMap) {
+        if (vanillaMap != null && !vanillaMap.isEmpty()) {
+            for (Object key : vanillaMap.keySet()) {
+                if (key != null) {
+                    ClassLoader cl = key.getClass().getClassLoader();
+                    if (cl != null) {
+                        return cl;
+                    }
+                }
+            }
+        }
+        ClassLoader caller = CallerClassLoaderResolver.findCallerClassLoader();
+        if (caller != null) {
+            return caller;
+        }
+        return Thread.currentThread().getContextClassLoader();
+    }
+
+    /**
+     * Wraps the vanilla map produced inside {@code CustomPacketPayload.codec} in a thread-safe,
+     * externally unmodifiable {@link CustomPayloadCodecMap}.
+     *
+     * <p>Eagerly registers {@link #DEFAULT_CHANNELS} without overwriting vanilla entries and
+     * lazily synthesizes codecs for {@code ResourceLocation}/{@code Identifier} keys approved by
+     * {@code allowDynamicChannel}, up to {@link #MAX_CHANNELS} ({@code 256}) custom channels.
+     * Unknown channels return {@code null} so vanilla falls back to {@code DiscardedPayload}.
+     * When {@code bridge} is {@code null}, returns an externally unmodifiable copy of the
+     * non-null vanilla entries with no custom codec synthesis.
+     */
+    public static Map<Object, Object> wrapVanillaCodecMap(
+            Map<?, ?> vanillaMap,
+            HostNetPayloadBridge bridge,
+            ChannelPredicate allowDynamicChannel) {
+        return wrapVanillaCodecMap(vanillaMap, bridge, null, allowDynamicChannel);
+    }
+
+    /**
+     * Wraps the vanilla map produced inside {@code CustomPacketPayload.codec} in a thread-safe,
+     * externally unmodifiable {@link CustomPayloadCodecMap}, eagerly registering
+     * {@link #DEFAULT_CHANNELS} followed by any valid {@code stagedChannels} without overwriting
+     * vanilla entries, and lazily synthesizing codecs for keys approved by
+     * {@code allowDynamicChannel} up to {@link #MAX_CHANNELS} ({@code 256}) custom channels.
+     */
+    public static Map<Object, Object> wrapVanillaCodecMap(
+            Map<?, ?> vanillaMap,
+            HostNetPayloadBridge bridge,
+            Collection<String> stagedChannels,
+            ChannelPredicate allowDynamicChannel) {
+        ClassLoader resolved = resolveCodecMapClassLoader(vanillaMap);
+        return new CustomPayloadCodecMap(
+                vanillaMap, bridge, stagedChannels, allowDynamicChannel, resolved, MAX_CHANNELS);
+    }
+
+    /**
      * Wraps {@code data} in a {@code ClientboundCustomPayloadPacket} carrying a generated
      * {@link MarrowPayloadFactory} payload for {@code channelId}.
      *
@@ -788,6 +1225,170 @@ public final class HostNetPayloadBridge {
                         "Failed constructing CustomPacketPayload$Type for channel '" + channelId + "': " + t);
                 return null;
             }
+        }
+    }
+
+    private boolean isIdInstance(Object key) {
+        return key != null && clsId.isInstance(key);
+    }
+
+    private ChannelEntry findCachedChannel(String channelId) {
+        return channelId != null ? channels.get(channelId) : null;
+    }
+
+    private Object newCodecForEntry(String channelId, ChannelEntry entry) {
+        try {
+            Object codec = payloadClasses.newCodec(entry.typeObj);
+            if (codec == null) {
+                warn(diag, DIAG_CODEC_MAP_FAIL,
+                        "Cannot create codec for channel '" + channelId + "': newCodec returned null");
+                return null;
+            }
+            return codec;
+        } catch (Throwable t) {
+            rethrowIfFatal(t);
+            warn(diag, DIAG_CODEC_MAP_FAIL,
+                    "Failed creating codec for channel '" + channelId + "': " + t);
+            return null;
+        }
+    }
+
+    private String extractChannelIdSafe(Object idObj) {
+        try {
+            return extractChannelId(idObj);
+        } catch (Throwable t) {
+            rethrowIfFatal(t);
+            warn(diag, DIAG_CODEC_MAP_FAIL,
+                    "Failed extracting channel identifier from " + idObj.getClass().getName() + ": " + t);
+            return null;
+        }
+    }
+
+    private static final class CallerClassLoaderResolver {
+        private static final class Java8CallerContext extends SecurityManager {
+            Class<?>[] stack() {
+                return getClassContext();
+            }
+        }
+
+        private static final String SELF = HostNetPayloadBridge.class.getName();
+        private static final String BRIDGE = "com.marrow.bridge.MarrowBridge";
+        private static final String AGENT = "com.marrow.hostcore.HostCoreAgent";
+        private static final String RUNTIME = "com.marrow.hostcore.HostCoreRuntime";
+
+        private static final Object STACK_WALKER;
+        private static final Method WALK_METHOD;
+        private static final Method FRAME_GET_CLASS;
+        private static final Java8CallerContext JAVA8_CTX;
+        private static final Function<Stream<?>, ClassLoader> WALKER_FN =
+                new Function<Stream<?>, ClassLoader>() {
+                    @Override
+                    public ClassLoader apply(Stream<?> stream) {
+                        Iterator<?> it = stream.iterator();
+                        while (it.hasNext()) {
+                            Object frame = it.next();
+                            try {
+                                Class<?> cls = (Class<?>) FRAME_GET_CLASS.invoke(frame);
+                                ClassLoader cl = acceptFrame(cls);
+                                if (cl != null) {
+                                    return cl;
+                                }
+                            } catch (ReflectiveOperationException | RuntimeException ignored) {
+                                // Fall through to next strategy if frame inspection fails.
+                                return null;
+                            }
+                        }
+                        return null;
+                    }
+                };
+
+        static {
+            Object walker = null;
+            Method walk = null;
+            Method getCls = null;
+            try {
+                Class<?> swCls = Class.forName("java.lang.StackWalker");
+                Class<?> optCls = Class.forName("java.lang.StackWalker$Option");
+                Object retain = optCls.getField("RETAIN_CLASS_REFERENCE").get(null);
+                walker = swCls.getMethod("getInstance", optCls).invoke(null, retain);
+                walk = swCls.getMethod("walk", Function.class);
+                Class<?> frameCls = Class.forName("java.lang.StackWalker$StackFrame");
+                getCls = frameCls.getMethod("getDeclaringClass");
+            } catch (ReflectiveOperationException | RuntimeException | LinkageError ignored) {
+                // Java 8 runtime or restricted stack walker; fall back to getClassContext/TCCL.
+                walker = null;
+                walk = null;
+                getCls = null;
+            }
+            STACK_WALKER = walker;
+            WALK_METHOD = walk;
+            FRAME_GET_CLASS = getCls;
+
+            Java8CallerContext ctx = null;
+            if (walker == null) {
+                try {
+                    ctx = new Java8CallerContext();
+                } catch (RuntimeException ignored) {
+                    // SecurityManager creation blocked; fall back to TCCL.
+                    ctx = null;
+                }
+            }
+            JAVA8_CTX = ctx;
+        }
+
+        private CallerClassLoaderResolver() {}
+
+        static ClassLoader findCallerClassLoader() {
+            if (STACK_WALKER != null) {
+                try {
+                    return (ClassLoader) WALK_METHOD.invoke(STACK_WALKER, WALKER_FN);
+                } catch (ReflectiveOperationException | RuntimeException ignored) {
+                    // Fall through to TCCL.
+                    return null;
+                }
+            }
+            if (JAVA8_CTX != null) {
+                Class<?>[] stack = JAVA8_CTX.stack();
+                if (stack != null) {
+                    for (int i = 0; i < stack.length; i++) {
+                        ClassLoader cl = acceptFrame(stack[i]);
+                        if (cl != null) {
+                            return cl;
+                        }
+                    }
+                }
+            }
+            return null;
+        }
+
+        private static ClassLoader acceptFrame(Class<?> cls) {
+            if (cls == null) {
+                return null;
+            }
+            String name = cls.getName();
+            if (isSkippedFrame(name)) {
+                return null;
+            }
+            return cls.getClassLoader();
+        }
+
+        private static boolean isSkippedFrame(String name) {
+            return isClassOrNested(name, SELF)
+                    || isClassOrNested(name, BRIDGE)
+                    || isClassOrNested(name, AGENT)
+                    || isClassOrNested(name, RUNTIME)
+                    || name.startsWith("java.")
+                    || name.startsWith("javax.")
+                    || name.startsWith("jdk.")
+                    || name.startsWith("sun.")
+                    || name.startsWith("com.sun.");
+        }
+
+        private static boolean isClassOrNested(String name, String base) {
+            return name.equals(base)
+                    || (name.length() > base.length()
+                            && name.startsWith(base)
+                            && name.charAt(base.length()) == '$');
         }
     }
 

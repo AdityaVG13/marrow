@@ -1,7 +1,12 @@
 package com.marrow.hostcore;
 
 import com.marrow.bridge.MarrowBridge;
+import java.io.BufferedInputStream;
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.io.PrintStream;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
@@ -9,15 +14,32 @@ import java.lang.invoke.MethodType;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.Enumeration;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiConsumer;
+import java.util.function.BiFunction;
+import java.util.function.Function;
+import java.util.jar.JarEntry;
+import java.util.jar.JarFile;
 
 /**
  * Pure Java 8 verification suite for {@code com.marrow.hostcore} (runs on JDK 25 FFM,
@@ -66,6 +88,7 @@ public final class HostCoreRingTest {
         testPlayerInvSyncInterruptedScanPreservesDelta();
         testPlayerInvSyncRejectsNestedScan();
         testPlayerInvSyncAbortsCommitWhenRemovedOrReplacedDuringScan();
+        testCustomPayloadCodecMap();
 
         backend.shutdown();
         System.out.println("[HostCoreRingTest] ALL PASS (" + backend.backendName() + ")");
@@ -2271,6 +2294,1365 @@ public final class HostCoreRingTest {
             "A slot 0 commits after swap-remove");
         checkEq(1, sync.getInvGen(playerA), "A invGen bumped once");
         check(sync.isInvDirty(playerA), "A marked dirty");
+    }
+
+    // -----------------------------------------------------------------------
+    // CustomPayloadCodecMap & HostNetPayloadBridge.wrapVanillaCodecMap tests
+    // -----------------------------------------------------------------------
+
+    public static final class CpLoc21 {
+        private final String ns;
+        private final String path;
+
+        private CpLoc21(String ns, String path) {
+            this.ns = ns;
+            this.path = path;
+        }
+
+        public static CpLoc21 ofPair(String ns, String path) {
+            return new CpLoc21(ns, path);
+        }
+
+        public String nsPart() { return ns; }
+        public String pathPart() { return path; }
+
+        @Override
+        public boolean equals(Object o) {
+            if (!(o instanceof CpLoc21)) return false;
+            CpLoc21 other = (CpLoc21) o;
+            return ns.equals(other.ns) && path.equals(other.path);
+        }
+
+        @Override
+        public int hashCode() { return 31 * ns.hashCode() + path.hashCode(); }
+
+        @Override
+        public String toString() { return ns + ":" + path; }
+    }
+
+    public static final class CpType21 {
+        private final CpLoc21 loc;
+        public CpType21(CpLoc21 loc) { this.loc = loc; }
+        public CpLoc21 loc() { return loc; }
+    }
+
+    public interface CpPayload21 {
+        CpType21 kind();
+    }
+
+    public interface CpCodec21 {
+        Object decode(Object buf);
+        void encode(Object buf, Object value);
+    }
+
+    public interface CpFallback21 {
+        CpCodec21 create(CpLoc21 id);
+    }
+
+    public static final class CpBuf21 {
+        private final ByteArrayOutputStream out = new ByteArrayOutputStream();
+        private byte[] in = new byte[0];
+        private int rpos;
+
+        void flip() {
+            in = out.toByteArray();
+            rpos = 0;
+        }
+
+        void writeId(CpLoc21 id) {
+            byte[] utf = id.toString().getBytes(StandardCharsets.UTF_8);
+            out.write((utf.length >>> 8) & 0xFF);
+            out.write(utf.length & 0xFF);
+            out.write(utf, 0, utf.length);
+        }
+
+        CpLoc21 readId() {
+            int len = ((in[rpos++] & 0xFF) << 8) | (in[rpos++] & 0xFF);
+            String s = new String(in, rpos, len, StandardCharsets.UTF_8);
+            rpos += len;
+            int c = s.indexOf(':');
+            return CpLoc21.ofPair(s.substring(0, c), s.substring(c + 1));
+        }
+
+        public int readableBytes() { return in.length - rpos; }
+
+        public CpBuf21 pull(byte[] dst) {
+            System.arraycopy(in, rpos, dst, 0, dst.length);
+            rpos += dst.length;
+            return this;
+        }
+
+        public CpBuf21 push(byte[] src) {
+            out.write(src, 0, src.length);
+            return this;
+        }
+    }
+
+    public interface CpPacket21 {}
+
+    public static final class CpCb21 implements CpPacket21 {
+        private final CpPayload21 inner;
+        public CpCb21(CpPayload21 inner) { this.inner = inner; }
+        public CpPayload21 body() { return inner; }
+    }
+
+    public static final class CpSb21 implements CpPacket21 {
+        private final CpPayload21 inner;
+        public CpSb21(CpPayload21 inner) { this.inner = inner; }
+        public CpPayload21 body() { return inner; }
+    }
+
+    public static final class CpDiscarded21 implements CpPayload21 {
+        private final CpType21 type;
+        CpDiscarded21(CpLoc21 id) { this.type = new CpType21(id); }
+        @Override public CpType21 kind() { return type; }
+    }
+
+    public static final class CpBrand21 implements CpPayload21 {
+        private final CpType21 type;
+        final String brand;
+        CpBrand21(CpLoc21 id, String brand) {
+            this.type = new CpType21(id);
+            this.brand = brand;
+        }
+        @Override public CpType21 kind() { return type; }
+    }
+
+    public static final class CpId26 {
+        private final String ns;
+        private final String path;
+
+        private CpId26(String ns, String path) {
+            this.ns = ns;
+            this.path = path;
+        }
+
+        public static CpId26 fromNamespaceAndPath(String ns, String path) {
+            return new CpId26(ns, path);
+        }
+
+        public String getNamespace() { return ns; }
+        public String getPath() { return path; }
+
+        @Override
+        public boolean equals(Object o) {
+            if (!(o instanceof CpId26)) return false;
+            CpId26 other = (CpId26) o;
+            return ns.equals(other.ns) && path.equals(other.path);
+        }
+
+        @Override
+        public int hashCode() { return 31 * ns.hashCode() + path.hashCode(); }
+
+        @Override
+        public String toString() { return ns + ":" + path; }
+    }
+
+    public static final class CpType26 {
+        private final CpId26 id;
+        public CpType26(CpId26 id) { this.id = id; }
+        public CpId26 id() { return id; }
+    }
+
+    public interface CpPayload26 {
+        CpType26 type();
+    }
+
+    public interface CpCodec26 {
+        Object decode(Object buf);
+        void encode(Object buf, Object value);
+    }
+
+    public interface CpFallback26 {
+        CpCodec26 create(CpId26 id);
+    }
+
+    public static final class CpBuf26 {
+        private final ByteArrayOutputStream out = new ByteArrayOutputStream();
+        private byte[] in = new byte[0];
+        private int rpos;
+
+        void flip() {
+            in = out.toByteArray();
+            rpos = 0;
+        }
+
+        void writeId(CpId26 id) {
+            byte[] utf = id.toString().getBytes(StandardCharsets.UTF_8);
+            out.write((utf.length >>> 8) & 0xFF);
+            out.write(utf.length & 0xFF);
+            out.write(utf, 0, utf.length);
+        }
+
+        CpId26 readId() {
+            int len = ((in[rpos++] & 0xFF) << 8) | (in[rpos++] & 0xFF);
+            String s = new String(in, rpos, len, StandardCharsets.UTF_8);
+            rpos += len;
+            int c = s.indexOf(':');
+            return CpId26.fromNamespaceAndPath(s.substring(0, c), s.substring(c + 1));
+        }
+
+        public int readableBytes() { return in.length - rpos; }
+
+        public CpBuf26 readBytes(byte[] dst) {
+            System.arraycopy(in, rpos, dst, 0, dst.length);
+            rpos += dst.length;
+            return this;
+        }
+
+        public CpBuf26 writeBytes(byte[] src) {
+            out.write(src, 0, src.length);
+            return this;
+        }
+    }
+
+    public interface CpPacket26 {}
+
+    public static final class CpCb26 implements CpPacket26 {
+        private final CpPayload26 payload;
+        public CpCb26(CpPayload26 payload) { this.payload = payload; }
+        public CpPayload26 payload() { return payload; }
+    }
+
+    public static final class CpSb26 implements CpPacket26 {
+        private final CpPayload26 payload;
+        public CpSb26(CpPayload26 payload) { this.payload = payload; }
+        public CpPayload26 payload() { return payload; }
+    }
+
+    public static final class CpDiscarded26 implements CpPayload26 {
+        private final CpType26 type;
+        CpDiscarded26(CpId26 id) { this.type = new CpType26(id); }
+        @Override public CpType26 type() { return type; }
+    }
+
+    /** Public probe instantiated inside a child ClassLoader for key-based loader resolution. */
+    public static final class CpChildKeyProbe {
+        public CpChildKeyProbe() {}
+    }
+
+    /** Public probe instantiated inside a child ClassLoader for stack-based loader resolution. */
+    public static final class CpChildCallerProbe implements Callable<ClassLoader> {
+        public CpChildCallerProbe() {}
+
+        @Override
+        public ClassLoader call() {
+            return HostNetPayloadBridge.resolveCodecMapClassLoader(Collections.<Object, Object>emptyMap());
+        }
+    }
+
+    private static final class CpChildFirstLoader extends ClassLoader {
+        private final String targetBinary;
+
+        CpChildFirstLoader(ClassLoader parent, Class<?> target) {
+            super(parent);
+            this.targetBinary = target.getName();
+        }
+
+        @Override
+        protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+            if (targetBinary.equals(name)) {
+                Class<?> loaded = findLoadedClass(name);
+                if (loaded == null) {
+                    String res = name.replace('.', '/') + ".class";
+                    try (InputStream in = getParent().getResourceAsStream(res)) {
+                        if (in == null) {
+                            throw new ClassNotFoundException(name);
+                        }
+                        byte[] bytes = readAllStreamBytes(in);
+                        loaded = defineClass(name, bytes, 0, bytes.length);
+                    } catch (IOException e) {
+                        throw new ClassNotFoundException(name, e);
+                    }
+                }
+                if (resolve) {
+                    resolveClass(loaded);
+                }
+                return loaded;
+            }
+            return super.loadClass(name, resolve);
+        }
+    }
+
+    private static final class CpMvEntry {
+        final long hash;
+        final String key;
+        final String obfName;
+        final String obfDesc;
+        final int flags;
+
+        CpMvEntry(String key, String obfName, String obfDesc, int flags) {
+            this.hash = Xxh64.hash(key);
+            this.key = key;
+            this.obfName = obfName;
+            this.obfDesc = obfDesc;
+            this.flags = flags;
+        }
+    }
+
+    private static SymbolTable buildCpSymbols(boolean is26, boolean includeIdGetters) throws IOException {
+        String idCls = (is26 ? CpId26.class : CpLoc21.class).getName().replace('.', '/');
+        String typCls = (is26 ? CpType26.class : CpType21.class).getName().replace('.', '/');
+        String payCls = (is26 ? CpPayload26.class : CpPayload21.class).getName().replace('.', '/');
+        String codCls = (is26 ? CpCodec26.class : CpCodec21.class).getName().replace('.', '/');
+        String bufCls = (is26 ? CpBuf26.class : CpBuf21.class).getName().replace('.', '/');
+        String pktCls = (is26 ? CpPacket26.class : CpPacket21.class).getName().replace('.', '/');
+        String cbCls = (is26 ? CpCb26.class : CpCb21.class).getName().replace('.', '/');
+        String sbCls = (is26 ? CpSb26.class : CpSb21.class).getName().replace('.', '/');
+
+        String mId = is26 ? HostNetPayloadBridge.MOJANG_IDENTIFIER : HostNetPayloadBridge.MOJANG_RESOURCE_LOCATION;
+        String mPay = HostNetPayloadBridge.MOJANG_CUSTOM_PACKET_PAYLOAD;
+        String mTyp = HostNetPayloadBridge.MOJANG_CUSTOM_PACKET_PAYLOAD_TYPE;
+        String mCod = MarrowPayloadFactory.MOJANG_STREAM_CODEC;
+        String mBuf = MarrowPayloadFactory.MOJANG_FRIENDLY_BYTE_BUF;
+        String mPkt = HostNetPayloadBridge.MOJANG_PACKET;
+        String mCb = HostNetPayloadBridge.MOJANG_CLIENTBOUND_CUSTOM_PAYLOAD_PACKET;
+        String mSb = HostNetPayloadBridge.MOJANG_SERVERBOUND_CUSTOM_PAYLOAD_PACKET;
+
+        List<CpMvEntry> e = new ArrayList<CpMvEntry>();
+        e.add(new CpMvEntry("C\t" + mId, idCls, "", SymbolTable.KIND_CLASS));
+        e.add(new CpMvEntry("C\t" + mPay, payCls, "", SymbolTable.KIND_CLASS));
+        e.add(new CpMvEntry("C\t" + mTyp, typCls, "", SymbolTable.KIND_CLASS));
+        e.add(new CpMvEntry("C\t" + mCod, codCls, "", SymbolTable.KIND_CLASS));
+        e.add(new CpMvEntry("C\t" + mBuf, bufCls, "", SymbolTable.KIND_CLASS));
+        e.add(new CpMvEntry("C\t" + mPkt, pktCls, "", SymbolTable.KIND_CLASS));
+        e.add(new CpMvEntry("C\t" + mCb, cbCls, "", SymbolTable.KIND_CLASS));
+        e.add(new CpMvEntry("C\t" + mSb, sbCls, "", SymbolTable.KIND_CLASS));
+
+        e.add(new CpMvEntry("M\t" + mId + "\tfromNamespaceAndPath\t(Ljava/lang/String;Ljava/lang/String;)L" + mId + ";",
+                is26 ? "fromNamespaceAndPath" : "ofPair",
+                "(Ljava/lang/String;Ljava/lang/String;)L" + idCls + ";", SymbolTable.KIND_METHOD));
+        if (includeIdGetters) {
+            e.add(new CpMvEntry("M\t" + mId + "\tgetNamespace\t()Ljava/lang/String;",
+                    is26 ? "getNamespace" : "nsPart", "()Ljava/lang/String;", SymbolTable.KIND_METHOD));
+            e.add(new CpMvEntry("M\t" + mId + "\tgetPath\t()Ljava/lang/String;",
+                    is26 ? "getPath" : "pathPart", "()Ljava/lang/String;", SymbolTable.KIND_METHOD));
+        }
+        e.add(new CpMvEntry("M\t" + mPay + "\ttype\t()L" + mTyp + ";",
+                is26 ? "type" : "kind", "()L" + typCls + ";", SymbolTable.KIND_METHOD));
+        e.add(new CpMvEntry("M\t" + mTyp + "\t<init>\t(L" + mId + ";)V",
+                "<init>", "(L" + idCls + ";)V", SymbolTable.KIND_METHOD));
+        e.add(new CpMvEntry("M\t" + mTyp + "\tid\t()L" + mId + ";",
+                is26 ? "id" : "loc", "()L" + idCls + ";", SymbolTable.KIND_METHOD));
+        e.add(new CpMvEntry("M\t" + mCb + "\t<init>\t(L" + mPay + ";)V",
+                "<init>", "(L" + payCls + ";)V", SymbolTable.KIND_METHOD));
+        e.add(new CpMvEntry("M\t" + mCb + "\tpayload\t()L" + mPay + ";",
+                is26 ? "payload" : "body", "()L" + payCls + ";", SymbolTable.KIND_METHOD));
+        e.add(new CpMvEntry("M\t" + mSb + "\t<init>\t(L" + mPay + ";)V",
+                "<init>", "(L" + payCls + ";)V", SymbolTable.KIND_METHOD));
+        e.add(new CpMvEntry("M\t" + mSb + "\tpayload\t()L" + mPay + ";",
+                is26 ? "payload" : "body", "()L" + payCls + ";", SymbolTable.KIND_METHOD));
+        if (!is26) {
+            e.add(new CpMvEntry("M\t" + mBuf + "\treadBytes\t([B)L" + mBuf + ";",
+                    "pull", "([B)L" + bufCls + ";", SymbolTable.KIND_METHOD));
+            e.add(new CpMvEntry("M\t" + mBuf + "\twriteBytes\t([B)L" + mBuf + ";",
+                    "push", "([B)L" + bufCls + ";", SymbolTable.KIND_METHOD));
+        }
+
+        Collections.sort(e, new Comparator<CpMvEntry>() {
+            @Override
+            public int compare(CpMvEntry a, CpMvEntry b) {
+                int c = Long.compareUnsigned(a.hash, b.hash);
+                return c != 0 ? c : a.key.compareTo(b.key);
+            }
+        });
+        ByteArrayOutputStream pool = new ByteArrayOutputStream();
+        int n = e.size();
+        int[] ko = new int[n], kl = new int[n], no = new int[n], nl = new int[n], doff = new int[n], dl = new int[n];
+        int cc = 0, mc = 0;
+        for (int i = 0; i < n; i++) {
+            CpMvEntry item = e.get(i);
+            byte[] kb = item.key.getBytes(StandardCharsets.UTF_8);
+            byte[] nb = item.obfName.getBytes(StandardCharsets.UTF_8);
+            byte[] db = item.obfDesc.getBytes(StandardCharsets.UTF_8);
+            ko[i] = pool.size(); kl[i] = kb.length; pool.write(kb);
+            no[i] = pool.size(); nl[i] = nb.length; pool.write(nb);
+            if (db.length > 0) { doff[i] = pool.size(); dl[i] = db.length; pool.write(db); }
+            if ((item.flags & SymbolTable.KIND_MASK) == SymbolTable.KIND_CLASS) cc++; else mc++;
+        }
+        byte[] poolBytes = pool.toByteArray();
+        int bodyLen = SymbolTable.HEADER_BYTES + n * SymbolTable.ENTRY_BYTES + poolBytes.length;
+        byte[] out = new byte[bodyLen + SymbolTable.CHECKSUM_BYTES];
+        byte[] magic = { 'M', 'V', 'M', 'A', 'P', 0, 0, 1 };
+        System.arraycopy(magic, 0, out, 0, 8);
+        Xxh64.putLe32(out, 8, is26 ? HostAbi.MC_26_1_2 : HostAbi.MC_1_21_1);
+        Xxh64.putLe32(out, 12, cc);
+        Xxh64.putLe32(out, 16, 0);
+        Xxh64.putLe32(out, 20, mc);
+        Xxh64.putLe32(out, 24, poolBytes.length);
+        for (int i = 0; i < n; i++) {
+            CpMvEntry item = e.get(i);
+            int off = SymbolTable.HEADER_BYTES + i * SymbolTable.ENTRY_BYTES;
+            Xxh64.putLe32(out, off, (int) item.hash);
+            Xxh64.putLe32(out, off + 4, (int) (item.hash >>> 32));
+            Xxh64.putLe32(out, off + 8, ko[i]);
+            Xxh64.putLe32(out, off + 12, kl[i]);
+            Xxh64.putLe32(out, off + 16, no[i]);
+            Xxh64.putLe32(out, off + 20, nl[i]);
+            Xxh64.putLe32(out, off + 24, doff[i]);
+            Xxh64.putLe32(out, off + 28, dl[i]);
+            Xxh64.putLe32(out, off + 32, item.flags);
+        }
+        System.arraycopy(poolBytes, 0, out, SymbolTable.HEADER_BYTES + n * SymbolTable.ENTRY_BYTES, poolBytes.length);
+        byte[] digest = Blake3.hash(out, 0, bodyLen);
+        System.arraycopy(digest, 0, out, bodyLen, SymbolTable.CHECKSUM_BYTES);
+        return SymbolTable.parse(out);
+    }
+
+    /** Mirrors CustomPacketPayload$1.findCodec / encode / decode bytecode for 1.21.1 stubs. */
+    private static CpCodec21 makeDispatcher21(final Map<Object, Object> idToType, final CpFallback21 fallback) {
+        return new CpCodec21() {
+            private CpCodec21 findCodec(CpLoc21 id) {
+                CpCodec21 codec = (CpCodec21) idToType.get(id);
+                return codec != null ? codec : fallback.create(id);
+            }
+
+            @Override
+            public void encode(Object rawBuf, Object rawPayload) {
+                CpBuf21 buf = (CpBuf21) rawBuf;
+                CpPayload21 payload = (CpPayload21) rawPayload;
+                CpLoc21 id = payload.kind().loc();
+                buf.writeId(id);
+                findCodec(id).encode(buf, payload);
+            }
+
+            @Override
+            public Object decode(Object rawBuf) {
+                CpBuf21 buf = (CpBuf21) rawBuf;
+                CpLoc21 id = buf.readId();
+                return findCodec(id).decode(buf);
+            }
+        };
+    }
+
+    /** Mirrors CustomPacketPayload$1.findCodec / encode / decode bytecode for 26.1.2 stubs. */
+    private static CpCodec26 makeDispatcher26(final Map<Object, Object> idToType, final CpFallback26 fallback) {
+        return new CpCodec26() {
+            private CpCodec26 findCodec(CpId26 id) {
+                CpCodec26 codec = (CpCodec26) idToType.get(id);
+                return codec != null ? codec : fallback.create(id);
+            }
+
+            @Override
+            public void encode(Object rawBuf, Object rawPayload) {
+                CpBuf26 buf = (CpBuf26) rawBuf;
+                CpPayload26 payload = (CpPayload26) rawPayload;
+                CpId26 id = payload.type().id();
+                buf.writeId(id);
+                findCodec(id).encode(buf, payload);
+            }
+
+            @Override
+            public Object decode(Object rawBuf) {
+                CpBuf26 buf = (CpBuf26) rawBuf;
+                CpId26 id = buf.readId();
+                return findCodec(id).decode(buf);
+            }
+        };
+    }
+
+    private static boolean hasDiagCode(HostDiagRing diag, String code) {
+        for (HostDiagRing.Entry entry : diag.snapshot()) {
+            if (code.equals(entry.code())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static long readLe64(byte[] b, int off) {
+        return ((long) b[off] & 0xFFL)
+                | (((long) b[off + 1] & 0xFFL) << 8)
+                | (((long) b[off + 2] & 0xFFL) << 16)
+                | (((long) b[off + 3] & 0xFFL) << 24)
+                | (((long) b[off + 4] & 0xFFL) << 32)
+                | (((long) b[off + 5] & 0xFFL) << 40)
+                | (((long) b[off + 6] & 0xFFL) << 48)
+                | (((long) b[off + 7] & 0xFFL) << 56);
+    }
+
+    private static int readLe32(byte[] b, int off) {
+        return (b[off] & 0xFF)
+                | ((b[off + 1] & 0xFF) << 8)
+                | ((b[off + 2] & 0xFF) << 16)
+                | ((b[off + 3] & 0xFF) << 24);
+    }
+
+    private static void testCustomPayloadCodecMap() throws Exception {
+        ClassLoader cl = HostCoreRingTest.class.getClassLoader();
+        SymbolTable sym21 = buildCpSymbols(false, true);
+        SymbolTable sym26 = buildCpSymbols(true, true);
+        SymbolTable sym26Str = buildCpSymbols(true, false);
+
+        // 1. Default constants and null-bridge / null-map fail-closed behavior.
+        checkEq("marrow:raw", HostNetPayloadBridge.CHANNEL_MARROW_RAW, "CHANNEL_MARROW_RAW value");
+        checkEq(3L, HostNetPayloadBridge.DEFAULT_CHANNELS.size(), "DEFAULT_CHANNELS has 3 entries");
+        check(HostNetPayloadBridge.DEFAULT_CHANNELS.contains("marrow:raw"), "default raw channel");
+        check(HostNetPayloadBridge.DEFAULT_CHANNELS.contains("marrow:recipe_transfer"), "default recipe_transfer");
+        check(HostNetPayloadBridge.DEFAULT_CHANNELS.contains("marrow:jei_utility"), "default jei_utility");
+
+        final CpLoc21 brandId21 = CpLoc21.ofPair("minecraft", "brand");
+        final CpCodec21 brandCodec21 = new CpCodec21() {
+            @Override
+            public void encode(Object rawBuf, Object rawPayload) {
+                CpBrand21 bp = (CpBrand21) rawPayload;
+                ((CpBuf21) rawBuf).push(bp.brand.getBytes(StandardCharsets.UTF_8));
+            }
+            @Override
+            public Object decode(Object rawBuf) {
+                CpBuf21 buf = (CpBuf21) rawBuf;
+                byte[] bytes = new byte[buf.readableBytes()];
+                buf.pull(bytes);
+                return new CpBrand21(brandId21, new String(bytes, StandardCharsets.UTF_8));
+            }
+        };
+
+        Map<Object, Object> nullBridgeMap = HostNetPayloadBridge.wrapVanillaCodecMap(
+                Collections.singletonMap(brandId21, brandCodec21), null, new HostNetPayloadBridge.ChannelPredicate() {
+                    @Override public boolean test(String channelId) { return true; }
+                });
+        check(nullBridgeMap instanceof HostNetPayloadBridge.CustomPayloadCodecMap, "returns CustomPayloadCodecMap");
+        HostNetPayloadBridge.CustomPayloadCodecMap nullBridgeTyped =
+                (HostNetPayloadBridge.CustomPayloadCodecMap) nullBridgeMap;
+        checkEq(1L, nullBridgeTyped.vanillaChannelCount(), "null bridge keeps vanilla count");
+        checkEq(0L, nullBridgeTyped.customChannelCount(), "null bridge has 0 custom channels");
+        check(nullBridgeMap.get(brandId21) == brandCodec21, "null bridge returns vanilla codec");
+        check(nullBridgeMap.get(CpLoc21.ofPair("marrow", "raw")) == null, "null bridge returns null for raw");
+        check(nullBridgeMap.get(null) == null, "get(null) returns null");
+        check(!nullBridgeMap.containsKey(null), "containsKey(null) is false");
+        check(!nullBridgeMap.containsValue(null), "containsValue(null) is false");
+
+        Map<Object, Object> nullBothMap = HostNetPayloadBridge.wrapVanillaCodecMap(null, null, null);
+        check(nullBothMap.isEmpty(), "null vanilla + null bridge is empty");
+
+        // 2. Eager defaults + staged channels + vanilla preservation + null entry skip + 1.21.1 round-trip.
+        HostDiagRing diag21 = new HostDiagRing();
+        HostNetPayloadBridge b21 = HostNetPayloadBridge.bind(HostAbi.MC_1_21_1, sym21, cl, diag21);
+        check(b21 != null, "1.21.1 bridge bound");
+
+        Map<Object, Object> vanilla21 = new LinkedHashMap<Object, Object>();
+        vanilla21.put(brandId21, brandCodec21);
+        vanilla21.put(null, brandCodec21);
+        vanilla21.put(CpLoc21.ofPair("minecraft", "null_val"), null);
+        final Set<String> dynamicAllowed = Collections.synchronizedSet(new HashSet<String>());
+        final AtomicBoolean throwInPredicate = new AtomicBoolean(false);
+        final AtomicInteger predicateCalls = new AtomicInteger();
+
+        Map<Object, Object> wrapped21 = HostNetPayloadBridge.wrapVanillaCodecMap(
+                vanilla21,
+                b21,
+                Arrays.asList("mymod:staged", "mymod:staged", null, "Bad:Chan"),
+                new HostNetPayloadBridge.ChannelPredicate() {
+                    @Override
+                    public boolean test(String channelId) {
+                        predicateCalls.incrementAndGet();
+                        if (throwInPredicate.get()) {
+                            throw new IllegalStateException("predicate boom");
+                        }
+                        return dynamicAllowed.contains(channelId);
+                    }
+                });
+        HostNetPayloadBridge.CustomPayloadCodecMap cm21 = (HostNetPayloadBridge.CustomPayloadCodecMap) wrapped21;
+        checkEq(1L, cm21.vanillaChannelCount(), "1.21.1 skipped null entries leaving 1 vanilla");
+        checkEq(4L, cm21.customChannelCount(), "1.21.1 has 3 defaults + 1 staged");
+        checkEq(5L, cm21.size(), "1.21.1 total size 5");
+        checkEq(256L, cm21.maxCustomChannels(), "maxCustomChannels is 256");
+        check(hasDiagCode(diag21, HostNetPayloadBridge.DIAG_CODEC_MAP_FAIL), "null vanilla entry logged");
+        check(hasDiagCode(diag21, HostNetPayloadBridge.DIAG_INVALID_CHANNEL), "invalid staged channel logged");
+        checkEq(0L, predicateCalls.get(), "eager channels do not call predicate");
+
+        CpLoc21 rawId21 = CpLoc21.ofPair("marrow", "raw");
+        CpLoc21 jeiTxId21 = CpLoc21.ofPair("marrow", "recipe_transfer");
+        CpLoc21 jeiUtilId21 = CpLoc21.ofPair("marrow", "jei_utility");
+        CpLoc21 stagedId21 = CpLoc21.ofPair("mymod", "staged");
+        check(wrapped21.get(brandId21) == brandCodec21, "vanilla brand preserved");
+        check(wrapped21.get(rawId21) instanceof CpCodec21, "marrow:raw eagerly registered");
+        check(wrapped21.get(jeiTxId21) instanceof CpCodec21, "marrow:recipe_transfer eagerly registered");
+        check(wrapped21.get(jeiUtilId21) instanceof CpCodec21, "marrow:jei_utility eagerly registered");
+        check(wrapped21.get(stagedId21) instanceof CpCodec21, "mymod:staged eagerly registered");
+        checkEq(0L, predicateCalls.get(), "O(1) hits never call predicate");
+
+        // Vanilla key matching marrow:raw or staged must never be overwritten or consume a custom slot.
+        HostNetPayloadBridge bPreserve = HostNetPayloadBridge.bind(HostAbi.MC_1_21_1, sym21, cl, null);
+        check(bPreserve != null, "preserve bridge bound");
+        CpCodec21 vanillaRawSentinel = new CpCodec21() {
+            @Override public Object decode(Object buf) { return null; }
+            @Override public void encode(Object buf, Object value) {}
+        };
+        Map<Object, Object> rawCollision = new HashMap<Object, Object>();
+        rawCollision.put(rawId21, vanillaRawSentinel);
+        rawCollision.put(stagedId21, vanillaRawSentinel);
+        HostNetPayloadBridge.CustomPayloadCodecMap cmPreserve =
+                (HostNetPayloadBridge.CustomPayloadCodecMap) HostNetPayloadBridge.wrapVanillaCodecMap(
+                        rawCollision, bPreserve, Collections.singletonList("mymod:staged"), null);
+        check(cmPreserve.get(rawId21) == vanillaRawSentinel, "vanilla marrow:raw key never overwritten");
+        check(cmPreserve.get(stagedId21) == vanillaRawSentinel, "vanilla staged key never overwritten");
+        checkEq(2L, cmPreserve.vanillaChannelCount(), "2 vanilla entries counted");
+        checkEq(2L, cmPreserve.customChannelCount(), "only 2 non-colliding JEI channels added");
+        checkEq(2L, bPreserve.cachedChannelCount(), "colliding vanilla keys consume zero bridge slots");
+
+        // Double-wrapping preserves all existing entries without overwriting.
+        Object rawCodecBefore = wrapped21.get(rawId21);
+        Map<Object, Object> doubleWrapped = HostNetPayloadBridge.wrapVanillaCodecMap(wrapped21, b21, null);
+        check(doubleWrapped.get(rawId21) == rawCodecBefore, "double-wrap preserves existing raw codec");
+        check(doubleWrapped.get(brandId21) == brandCodec21, "double-wrap preserves vanilla brand codec");
+
+        // 3. StreamCodec dispatcher round-trip + marrow:raw 16 B header (0 B, sample, max body).
+        final AtomicInteger fallbackCount21 = new AtomicInteger();
+        CpCodec21 dispatcher21 = makeDispatcher21(wrapped21, new CpFallback21() {
+            @Override
+            public CpCodec21 create(final CpLoc21 id) {
+                fallbackCount21.incrementAndGet();
+                return new CpCodec21() {
+                    @Override public void encode(Object buf, Object value) {}
+                    @Override public Object decode(Object rawBuf) {
+                        CpBuf21 buf = (CpBuf21) rawBuf;
+                        byte[] drop = new byte[buf.readableBytes()];
+                        buf.pull(drop);
+                        return new CpDiscarded21(id);
+                    }
+                };
+            }
+        });
+
+        // Vanilla brand round-trip.
+        CpBuf21 brandBuf = new CpBuf21();
+        dispatcher21.encode(brandBuf, new CpBrand21(brandId21, "vanilla"));
+        brandBuf.flip();
+        CpBrand21 decodedBrand = (CpBrand21) dispatcher21.decode(brandBuf);
+        checkEq("vanilla", decodedBrand.brand, "vanilla brand round-trips through dispatcher");
+        checkEq(0L, fallbackCount21.get(), "brand does not hit fallback");
+
+        // marrow:raw 16 B header round-trip (0 B, 137 B, max 130,784 B body).
+        int maxBody = HostNetPayloadBridge.MAX_PAYLOAD_BYTES - (int) HostAbi.PACKET_HEADER_BYTES;
+        byte[] sampleBody = new byte[137];
+        for (int i = 0; i < sampleBody.length; i++) {
+            sampleBody[i] = (byte) ((i * 73 + 19) & 0xFF);
+        }
+        byte[] maxBodyBytes = new byte[maxBody];
+        for (int i = 0; i < maxBodyBytes.length; i++) {
+            maxBodyBytes[i] = (byte) ((i * 29 + 7) & 0xFF);
+        }
+        byte[][] bodies = { new byte[0], sampleBody, maxBodyBytes };
+        long[] hashes = { 0L, 0x9E3779B97F4A7C15L, Xxh64.hash("mymod:sync/state") };
+        int[] targets = { 0, HostCoreRuntime.NET_TARGET_BROADCAST, 0x12345678 };
+        for (int i = 0; i < bodies.length; i++) {
+            byte[] frame = HostCoreRuntime.encodeMarrowRawFrame(hashes[i], targets[i], bodies[i]);
+            check(frame != null, "encodeMarrowRawFrame succeeds for len=" + bodies[i].length);
+            checkEq(16L + bodies[i].length, frame.length, "marrow:raw frame length is 16 + bodyLen");
+            CpCb21 pkt = (CpCb21) b21.wrapClientboundPacket("marrow:raw", frame);
+            CpBuf21 wire = new CpBuf21();
+            dispatcher21.encode(wire, pkt.body());
+            wire.flip();
+            CpPayload21 decPay = (CpPayload21) dispatcher21.decode(wire);
+            HostNetPayloadBridge.DecodedPayload dec = b21.unwrapPacket(new CpSb21(decPay));
+            check(dec != null, "marrow:raw decoded payload non-null for len=" + bodies[i].length);
+            checkEq("marrow:raw", dec.channelId(), "marrow:raw channelId preserved");
+            byte[] got = dec.data();
+            checkEq(frame.length, got.length, "marrow:raw wire length preserved");
+            checkEq(hashes[i], readLe64(got, 0), "marrow:raw chanHash LE64 preserved");
+            checkEq(targets[i], readLe32(got, 8), "marrow:raw peerOrTarget LE32 preserved");
+            checkEq(bodies[i].length, readLe32(got, 12), "marrow:raw bodyLen LE32 preserved");
+            check(Arrays.equals(frame, got), "marrow:raw bytes exact for len=" + bodies[i].length);
+        }
+        checkEq(0L, fallbackCount21.get(), "marrow:raw never hits DiscardedPayload fallback");
+        check(HostCoreRuntime.encodeMarrowRawFrame(1L, 0, new byte[maxBody + 1]) == null,
+                "marrow:raw rejects body exceeding MAX_PAYLOAD_BYTES - 16");
+
+        // 4. Lazy lookup, unknown channel fallback, hostile flood, throwing predicate, wrong key type.
+        CpLoc21 lazyId21 = CpLoc21.ofPair("mymod", "lazy_after_clinit");
+        check(!wrapped21.containsKey(lazyId21), "lazy channel absent before get");
+        check(wrapped21.get(lazyId21) == null, "unauthorized lazy channel returns null");
+        check(!wrapped21.containsKey(lazyId21), "unauthorized channel not inserted");
+
+        // Simulate inbound unknown packet -> falls back to DiscardedPayload without storing anything.
+        CpBuf21 unkWire = new CpBuf21();
+        unkWire.writeId(CpLoc21.ofPair("evil", "unknown"));
+        unkWire.push(new byte[] { 1, 2, 3, 4 });
+        unkWire.flip();
+        Object unkDecoded = dispatcher21.decode(unkWire);
+        check(unkDecoded instanceof CpDiscarded21, "unknown channel falls back to DiscardedPayload");
+        checkEq(1L, fallbackCount21.get(), "fallback invoked once for unknown channel");
+
+        // Hostile flood of 500 unknown channels causes zero growth and zero diagnostic spam.
+        int diagBeforeFlood = diag21.size();
+        for (int i = 0; i < 500; i++) {
+            check(wrapped21.get(CpLoc21.ofPair("flood", "k_" + i)) == null, "unknown flood returns null");
+        }
+        checkEq(4L, cm21.customChannelCount(), "unknown flood does not grow customChannelCount");
+        checkEq(4L, b21.cachedChannelCount(), "unknown flood does not grow bridge cache");
+        checkEq(diagBeforeFlood, diag21.size(), "unknown flood emits zero diagnostics");
+
+        // Throwing predicate fails closed without crashing.
+        throwInPredicate.set(true);
+        check(wrapped21.get(CpLoc21.ofPair("mymod", "boom")) == null, "throwing predicate returns null");
+        throwInPredicate.set(false);
+        checkEq(4L, cm21.customChannelCount(), "throwing predicate consumes no slot");
+
+        // Wrong key types (String / spoofed Object) never trigger lazy insertion or match ResourceLocation.
+        dynamicAllowed.add("mymod:lazy_after_clinit");
+        int predBeforeWrong = predicateCalls.get();
+        check(wrapped21.get("marrow:raw") == null, "String key returns null");
+        check(wrapped21.get("mymod:lazy_after_clinit") == null, "String lazy key returns null");
+        check(wrapped21.get(new Object() {
+            @Override public String toString() { return "mymod:lazy_after_clinit"; }
+        }) == null, "non-ID Object key with matching toString returns null");
+        checkEq(predBeforeWrong, predicateCalls.get(), "non-ID key never invokes predicate");
+        check(!wrapped21.containsKey(lazyId21), "wrong key type does not materialize lazy channel");
+
+        // Invalid channel string inside ID object rejected before predicate.
+        check(wrapped21.get(CpLoc21.ofPair("Bad", "Upper")) == null, "invalid ID rejected");
+        checkEq(predBeforeWrong, predicateCalls.get(), "invalid ID never invokes predicate");
+
+        // Authorize and lazily materialize.
+        Object lazyCodecA = wrapped21.get(lazyId21);
+        check(lazyCodecA instanceof CpCodec21, "authorized lazy channel creates codec");
+        check(wrapped21.containsKey(lazyId21), "lazy channel now cached");
+        check(wrapped21.get(lazyId21) == lazyCodecA, "lazy channel returns identical cached codec");
+        check(wrapped21.getOrDefault(lazyId21, "def") == lazyCodecA, "getOrDefault returns cached codec");
+        checkEq("def", wrapped21.getOrDefault(CpLoc21.ofPair("nope", "x"), "def"), "getOrDefault returns default");
+        checkEq(5L, cm21.customChannelCount(), "customChannelCount incremented to 5");
+
+        // Round-trip over lazy channel via dispatcher.
+        byte[] lazyData = "hello-lazy-channel".getBytes(StandardCharsets.UTF_8);
+        CpSb21 lazyPkt = (CpSb21) b21.wrapServerboundPacket("mymod:lazy_after_clinit", lazyData);
+        CpBuf21 lazyWire = new CpBuf21();
+        dispatcher21.encode(lazyWire, lazyPkt.body());
+        lazyWire.flip();
+        CpPayload21 lazyDecPay = (CpPayload21) dispatcher21.decode(lazyWire);
+        HostNetPayloadBridge.DecodedPayload lazyDec = b21.unwrapPacket(new CpCb21(lazyDecPay));
+        check(lazyDec != null && Arrays.equals(lazyData, lazyDec.data()), "lazy channel round-trip exact");
+        checkEq("mymod:lazy_after_clinit", lazyDec.channelId(), "lazy channelId exact");
+
+        // 5. External unmodifiability across all Java 8 Map mutators and collection views.
+        assertThrowsUoe("put", () -> wrapped21.put(brandId21, brandCodec21));
+        assertThrowsUoe("putAll", () -> wrapped21.putAll(Collections.singletonMap(brandId21, brandCodec21)));
+        assertThrowsUoe("remove(k)", () -> wrapped21.remove(brandId21));
+        assertThrowsUoe("remove(k,v) present", () -> wrapped21.remove(brandId21, brandCodec21));
+        assertThrowsUoe("remove(k,v) absent", () -> wrapped21.remove(CpLoc21.ofPair("x", "y"), brandCodec21));
+        assertThrowsUoe("clear", () -> wrapped21.clear());
+        assertThrowsUoe("putIfAbsent present", () -> wrapped21.putIfAbsent(brandId21, brandCodec21));
+        assertThrowsUoe("putIfAbsent absent", () -> wrapped21.putIfAbsent(CpLoc21.ofPair("x", "y"), brandCodec21));
+        assertThrowsUoe("replace(k,v)", () -> wrapped21.replace(brandId21, brandCodec21));
+        assertThrowsUoe("replace(k,o,n)", () -> wrapped21.replace(brandId21, brandCodec21, brandCodec21));
+        assertThrowsUoe("replaceAll", () -> wrapped21.replaceAll(new BiFunction<Object, Object, Object>() {
+            @Override public Object apply(Object k, Object v) { return v; }
+        }));
+        assertThrowsUoe("computeIfAbsent present", () -> wrapped21.computeIfAbsent(brandId21, new Function<Object, Object>() {
+            @Override public Object apply(Object k) { return brandCodec21; }
+        }));
+        assertThrowsUoe("computeIfPresent", () -> wrapped21.computeIfPresent(brandId21, new BiFunction<Object, Object, Object>() {
+            @Override public Object apply(Object k, Object v) { return v; }
+        }));
+        assertThrowsUoe("compute", () -> wrapped21.compute(brandId21, new BiFunction<Object, Object, Object>() {
+            @Override public Object apply(Object k, Object v) { return v; }
+        }));
+        assertThrowsUoe("merge", () -> wrapped21.merge(brandId21, brandCodec21, new BiFunction<Object, Object, Object>() {
+            @Override public Object apply(Object a, Object b) { return a; }
+        }));
+        assertThrowsUoe("entrySet.clear", () -> wrapped21.entrySet().clear());
+        assertThrowsUoe("entry.setValue", () -> wrapped21.entrySet().iterator().next().setValue(brandCodec21));
+        assertThrowsUoe("keySet.remove", () -> wrapped21.keySet().remove(brandId21));
+        assertThrowsUoe("values.clear", () -> wrapped21.values().clear());
+        final AtomicInteger visited = new AtomicInteger();
+        wrapped21.forEach(new BiConsumer<Object, Object>() {
+            @Override public void accept(Object k, Object v) { visited.incrementAndGet(); }
+        });
+        checkEq(wrapped21.size(), visited.get(), "forEach visits all materialized entries");
+
+        // 6. 26.1.2 Identifier round-trip (with and without getNamespace/getPath).
+        for (int mode = 0; mode < 2; mode++) {
+            HostNetPayloadBridge b26 = HostNetPayloadBridge.bind(
+                    HostAbi.MC_26_1_2, mode == 0 ? sym26 : sym26Str, cl, null);
+            check(b26 != null, "26.1.2 bridge bound mode=" + mode);
+            Map<Object, Object> w26 = HostNetPayloadBridge.wrapVanillaCodecMap(
+                    Collections.<Object, Object>emptyMap(), b26, new HostNetPayloadBridge.ChannelPredicate() {
+                        @Override public boolean test(String channelId) { return "mymod:v26".equals(channelId); }
+                    });
+            CpCodec26 d26 = makeDispatcher26(w26, new CpFallback26() {
+                @Override
+                public CpCodec26 create(final CpId26 id) {
+                    return new CpCodec26() {
+                        @Override public void encode(Object buf, Object value) {}
+                        @Override public Object decode(Object rawBuf) {
+                            CpBuf26 buf = (CpBuf26) rawBuf;
+                            buf.readBytes(new byte[buf.readableBytes()]);
+                            return new CpDiscarded26(id);
+                        }
+                    };
+                }
+            });
+            byte[] frame26 = HostCoreRuntime.encodeMarrowRawFrame(0xCAFEBABE12345678L, 42, sampleBody);
+            CpCb26 p26 = (CpCb26) b26.wrapClientboundPacket("marrow:raw", frame26);
+            CpBuf26 buf26 = new CpBuf26();
+            d26.encode(buf26, p26.payload());
+            buf26.flip();
+            HostNetPayloadBridge.DecodedPayload dec26 = b26.unwrapPacket(new CpSb26((CpPayload26) d26.decode(buf26)));
+            check(dec26 != null && Arrays.equals(frame26, dec26.data()), "26.1.2 raw round-trip mode=" + mode);
+
+            CpSb26 p26Lazy = (CpSb26) b26.wrapServerboundPacket("mymod:v26", lazyData);
+            CpBuf26 buf26Lazy = new CpBuf26();
+            d26.encode(buf26Lazy, p26Lazy.payload());
+            buf26Lazy.flip();
+            HostNetPayloadBridge.DecodedPayload dec26Lazy =
+                    b26.unwrapPacket(new CpCb26((CpPayload26) d26.decode(buf26Lazy)));
+            check(dec26Lazy != null && Arrays.equals(lazyData, dec26Lazy.data()),
+                    "26.1.2 lazy round-trip mode=" + mode);
+
+            CpBuf26 buf26Unk = new CpBuf26();
+            buf26Unk.writeId(CpId26.fromNamespaceAndPath("other", "drop"));
+            buf26Unk.writeBytes(new byte[] { 9, 8, 7 });
+            buf26Unk.flip();
+            check(d26.decode(buf26Unk) instanceof CpDiscarded26, "26.1.2 unknown falls back to DiscardedPayload");
+        }
+
+        // 7. Bounded MAX_CHANNELS = 256 cap (vanilla entries excluded from cap; shared bridge across 2 maps).
+        HostDiagRing capDiag = new HostDiagRing();
+        HostNetPayloadBridge capBridge = HostNetPayloadBridge.bind(HostAbi.MC_1_21_1, sym21, cl, capDiag);
+        check(capBridge != null, "cap bridge bound");
+        Map<Object, Object> twentyVanilla = new LinkedHashMap<Object, Object>();
+        for (int i = 0; i < 20; i++) {
+            twentyVanilla.put(CpLoc21.ofPair("minecraft", "v_" + i), brandCodec21);
+        }
+        HostNetPayloadBridge.ChannelPredicate allowAll = new HostNetPayloadBridge.ChannelPredicate() {
+            @Override public boolean test(String channelId) { return true; }
+        };
+        Map<Object, Object> capMap1 = HostNetPayloadBridge.wrapVanillaCodecMap(twentyVanilla, capBridge, allowAll);
+        HostNetPayloadBridge.CustomPayloadCodecMap cmCap1 = (HostNetPayloadBridge.CustomPayloadCodecMap) capMap1;
+        checkEq(20L, cmCap1.vanillaChannelCount(), "20 vanilla entries preserved");
+        checkEq(3L, cmCap1.customChannelCount(), "3 eager custom channels");
+
+        int remaining = HostNetPayloadBridge.MAX_CHANNELS - 3;
+        Object firstLazy = null;
+        Object lastLazy = null;
+        for (int i = 0; i < remaining; i++) {
+            Object c = capMap1.get(CpLoc21.ofPair("marrow", "cap_" + i));
+            check(c instanceof CpCodec21, "cap channel " + i + " accepted");
+            if (i == 0) firstLazy = c;
+            if (i == remaining - 1) lastLazy = c;
+        }
+        checkEq(256L, cmCap1.customChannelCount(), "customChannelCount capped at 256");
+        checkEq(276L, cmCap1.size(), "size is 20 vanilla + 256 custom");
+        check(capMap1.get(CpLoc21.ofPair("marrow", "cap_overflow")) == null, "257th channel returns null");
+        check(hasDiagCode(capDiag, HostNetPayloadBridge.DIAG_CHANNEL_LIMIT), "257th logs DIAG_CHANNEL_LIMIT");
+        checkEq(256L, cmCap1.customChannelCount(), "customChannelCount stays 256 after overflow");
+        check(capMap1.get(CpLoc21.ofPair("marrow", "cap_0")) == firstLazy, "cap_0 still intact at cap");
+        check(capMap1.get(CpLoc21.ofPair("marrow", "cap_" + (remaining - 1))) == lastLazy, "last cap channel intact");
+        check(capMap1.get(CpLoc21.ofPair("minecraft", "v_19")) == brandCodec21, "vanilla v_19 intact at cap");
+
+        // Second map sharing the full bridge can still materialize already-cached channels, not a 257th.
+        Map<Object, Object> capMap2 = HostNetPayloadBridge.wrapVanillaCodecMap(
+                Collections.<Object, Object>emptyMap(), capBridge, allowAll);
+        check(capMap2.get(CpLoc21.ofPair("marrow", "cap_0")) instanceof CpCodec21,
+                "shared bridge exposes existing channel cap_0 in map2");
+        check(capMap2.get(CpLoc21.ofPair("marrow", "cap_overflow_2")) == null,
+                "shared bridge rejects 257th channel in map2");
+        checkEq(256L, capBridge.cachedChannelCount(), "bridge cache stays 256 across shared maps");
+
+        // Pre-staged overflow (> 256 staged channels) stops cleanly at 256.
+        HostNetPayloadBridge stagedCapBridge = HostNetPayloadBridge.bind(HostAbi.MC_1_21_1, sym21, cl, null);
+        check(stagedCapBridge != null, "staged cap bridge bound");
+        List<String> manyStaged = new ArrayList<String>(300);
+        for (int i = 0; i < 300; i++) {
+            manyStaged.add("mymod:st_" + i);
+        }
+        HostNetPayloadBridge.CustomPayloadCodecMap cmStagedCap =
+                (HostNetPayloadBridge.CustomPayloadCodecMap) HostNetPayloadBridge.wrapVanillaCodecMap(
+                        Collections.<Object, Object>emptyMap(), stagedCapBridge, manyStaged, null);
+        checkEq(256L, cmStagedCap.customChannelCount(), "staged overflow stops at 256");
+
+        // 8. Concurrent thread-safety (same-channel race + 600-channel cap race, zero Thread.sleep).
+        testCustomPayloadCodecMapConcurrency(sym21, cl);
+
+        // 9. ClassLoader resolution (key-based and empty-map stack-based).
+        CpChildFirstLoader keyLoader = new CpChildFirstLoader(cl, CpChildKeyProbe.class);
+        Object childKey = keyLoader.loadClass(CpChildKeyProbe.class.getName()).getDeclaredConstructor().newInstance();
+        check(HostNetPayloadBridge.resolveCodecMapClassLoader(
+                Collections.singletonMap(childKey, new Object())) == keyLoader,
+                "resolveCodecMapClassLoader returns first non-bootstrap key loader");
+        HostNetPayloadBridge.CustomPayloadCodecMap cmLoader =
+                (HostNetPayloadBridge.CustomPayloadCodecMap) HostNetPayloadBridge.wrapVanillaCodecMap(
+                        Collections.singletonMap(childKey, new Object()), null, null);
+        check(cmLoader.resolvedClassLoader() == keyLoader, "CustomPayloadCodecMap stores resolved loader");
+
+        CpChildFirstLoader callerLoader = new CpChildFirstLoader(cl, CpChildCallerProbe.class);
+        @SuppressWarnings("unchecked")
+        Callable<ClassLoader> callerProbe = (Callable<ClassLoader>) callerLoader
+                .loadClass(CpChildCallerProbe.class.getName()).getDeclaredConstructor().newInstance();
+        check(callerProbe.call() == callerLoader,
+                "resolveCodecMapClassLoader falls back to caller ClassLoader on empty map");
+        check(HostNetPayloadBridge.resolveCodecMapClassLoader(null) != null,
+                "resolveCodecMapClassLoader(null) returns non-null loader");
+
+        // 10. Real local 1.21.1 and 26.1.2 CustomPacketPayload.codec signature & bytecode compatibility.
+        testCustomPacketPayloadRealJarSignatures();
+    }
+
+    private static void testCustomPayloadCodecMapConcurrency(SymbolTable sym21, ClassLoader cl) throws Exception {
+        final int threads = 8;
+        final HostNetPayloadBridge raceBridge = HostNetPayloadBridge.bind(HostAbi.MC_1_21_1, sym21, cl, null);
+        check(raceBridge != null, "race bridge bound");
+        final Map<Object, Object> raceMap = HostNetPayloadBridge.wrapVanillaCodecMap(
+                Collections.<Object, Object>emptyMap(), raceBridge, new HostNetPayloadBridge.ChannelPredicate() {
+                    @Override public boolean test(String channelId) { return true; }
+                });
+        final HostNetPayloadBridge.CustomPayloadCodecMap cmRace =
+                (HostNetPayloadBridge.CustomPayloadCodecMap) raceMap;
+
+        // Same-channel race: all threads must observe the identical StreamCodec instance.
+        final CpLoc21 sharedId = CpLoc21.ofPair("mymod", "shared_race");
+        final Object[] observed = new Object[threads];
+        final AtomicReference<Throwable> err = new AtomicReference<Throwable>();
+        final CountDownLatch ready1 = new CountDownLatch(threads);
+        final CountDownLatch go1 = new CountDownLatch(1);
+        final CountDownLatch done1 = new CountDownLatch(threads);
+        for (int t = 0; t < threads; t++) {
+            final int idx = t;
+            Thread th = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    ready1.countDown();
+                    try {
+                        go1.await();
+                        observed[idx] = raceMap.get(sharedId);
+                    } catch (Throwable ex) {
+                        err.compareAndSet(null, ex);
+                    } finally {
+                        done1.countDown();
+                    }
+                }
+            }, "codec-map-same-" + t);
+            th.setDaemon(true);
+            th.start();
+        }
+        check(ready1.await(10L, TimeUnit.SECONDS), "same-channel threads ready");
+        go1.countDown();
+        check(done1.await(10L, TimeUnit.SECONDS), "same-channel threads done");
+        check(err.get() == null, "same-channel race had no error: " + err.get());
+        check(observed[0] instanceof CpCodec21, "same-channel race produced codec");
+        for (int t = 1; t < threads; t++) {
+            check(observed[t] == observed[0], "same-channel race returned identical codec to thread " + t);
+        }
+        checkEq(4L, cmRace.customChannelCount(), "same-channel race incremented count once");
+
+        // 600-channel cap race across 8 threads.
+        final int total = 600;
+        final Object[] results = new Object[total];
+        final CountDownLatch ready2 = new CountDownLatch(threads);
+        final CountDownLatch go2 = new CountDownLatch(1);
+        final CountDownLatch done2 = new CountDownLatch(threads);
+        for (int t = 0; t < threads; t++) {
+            final int tid = t;
+            Thread th = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    ready2.countDown();
+                    try {
+                        go2.await();
+                        for (int i = tid; i < total; i += threads) {
+                            results[i] = raceMap.get(CpLoc21.ofPair("race", "c_" + i));
+                        }
+                    } catch (Throwable ex) {
+                        err.compareAndSet(null, ex);
+                    } finally {
+                        done2.countDown();
+                    }
+                }
+            }, "codec-map-cap-" + t);
+            th.setDaemon(true);
+            th.start();
+        }
+        check(ready2.await(10L, TimeUnit.SECONDS), "cap-race threads ready");
+        go2.countDown();
+        check(done2.await(10L, TimeUnit.SECONDS), "cap-race threads done");
+        check(err.get() == null, "cap race had no error: " + err.get());
+        checkEq(256L, cmRace.customChannelCount(), "cap race customChannelCount is strictly 256");
+        checkEq(256L, raceBridge.cachedChannelCount(), "cap race bridge cache is strictly 256");
+        int nonNull = 0;
+        for (int i = 0; i < total; i++) {
+            Object now = raceMap.get(CpLoc21.ofPair("race", "c_" + i));
+            check(results[i] == now, "cap race result consistent for race:c_" + i);
+            if (results[i] != null) {
+                nonNull++;
+            }
+        }
+        checkEq(256 - 4, nonNull, "cap race accepted exactly 252 additional channels");
+    }
+
+    private static void assertThrowsUoe(String label, Runnable r) {
+        try {
+            r.run();
+        } catch (UnsupportedOperationException expected) {
+            return;
+        }
+        throw new AssertionError("FAIL: expected UnsupportedOperationException for " + label);
+    }
+
+    private static Path discoverPrismRoot() {
+        String env = System.getenv("MARROW_PRISM_DIR");
+        if (env != null && !env.trim().isEmpty()) {
+            Path p = Paths.get(env.trim());
+            if (Files.isDirectory(p)) return p;
+        }
+        String appData = System.getenv("APPDATA");
+        if (appData != null && !appData.trim().isEmpty()) {
+            Path p = Paths.get(appData.trim(), "PrismLauncher");
+            if (Files.isDirectory(p)) return p;
+        }
+        String home = System.getenv("HOME");
+        if (home != null && !home.trim().isEmpty()) {
+            Path h = Paths.get(home.trim());
+            Path[] candidates = {
+                h.resolve(".local").resolve("share").resolve("PrismLauncher"),
+                h.resolve("Library").resolve("Application Support").resolve("PrismLauncher"),
+                h.resolve("AppData").resolve("Roaming").resolve("PrismLauncher")
+            };
+            for (int i = 0; i < candidates.length; i++) {
+                if (Files.isDirectory(candidates[i])) return candidates[i];
+            }
+        }
+        return null;
+    }
+
+    private static void testCustomPacketPayloadRealJarSignatures() throws IOException {
+        Path prism = discoverPrismRoot();
+        if (prism == null) {
+            System.out.println("[HostCoreRingTest] SKIP CustomPacketPayload real-JAR probe (PrismLauncher not found)");
+            return;
+        }
+        Path libs = prism.resolve("libraries").resolve("com").resolve("mojang").resolve("minecraft");
+        Path jar21 = libs.resolve("1.21.1").resolve("minecraft-1.21.1-client.jar");
+        if (Files.isRegularFile(jar21)) {
+            byte[] needle = "toUnmodifiableMap".getBytes(StandardCharsets.UTF_8);
+            String foundIface = null;
+            try (JarFile jf = new JarFile(jar21.toFile())) {
+                Enumeration<JarEntry> entries = jf.entries();
+                while (entries.hasMoreElements()) {
+                    JarEntry je = entries.nextElement();
+                    String name = je.getName();
+                    if (!name.endsWith(".class") || name.indexOf('/') >= 0 || name.indexOf('$') >= 0
+                            || je.getSize() <= 0 || je.getSize() > 8192) {
+                        continue;
+                    }
+                    byte[] raw = readJarBytes(jf, je);
+                    if (indexOfBytes(raw, needle) < 0) {
+                        continue;
+                    }
+                    String candidate = name.substring(0, name.length() - 6);
+                    if (verifyCustomPacketPayloadClass(jf, candidate, raw, false)) {
+                        foundIface = candidate;
+                        break;
+                    }
+                }
+            }
+            check(foundIface != null, "1.21.1 JAR contains CustomPacketPayload.codec matching expected bytecode");
+            System.out.println("[HostCoreRingTest] verified 1.21.1 CustomPacketPayload.codec contract (" + foundIface + ")");
+        }
+
+        Path jar26 = libs.resolve("26.1.2").resolve("minecraft-26.1.2-client.jar");
+        if (Files.isRegularFile(jar26)) {
+            try (JarFile jf = new JarFile(jar26.toFile())) {
+                String iface = HostNetPayloadBridge.MOJANG_CUSTOM_PACKET_PAYLOAD;
+                JarEntry je = jf.getJarEntry(iface + ".class");
+                check(je != null, "26.1.2 JAR contains CustomPacketPayload.class");
+                byte[] raw = readJarBytes(jf, je);
+                check(verifyCustomPacketPayloadClass(jf, iface, raw, true),
+                        "26.1.2 JAR CustomPacketPayload.codec matches expected bytecode");
+            }
+            System.out.println("[HostCoreRingTest] verified 26.1.2 CustomPacketPayload.codec contract");
+        }
+    }
+
+    private static boolean verifyCustomPacketPayloadClass(
+            JarFile jf, String ifaceInternal, byte[] raw, boolean requireNamedCodec) throws IOException {
+        MiniCp cp = MiniCp.parse(raw);
+        // Require ACC_INTERFACE (0x0200).
+        if ((cp.accessFlags & 0x0200) == 0) {
+            return false;
+        }
+        String prefix = "(L" + ifaceInternal + "$";
+        String mid = ";Ljava/util/List;)L";
+        for (int i = 0; i < cp.methods.size(); i++) {
+            MiniMethod m = cp.methods.get(i);
+            // Require ACC_PUBLIC (0x0001) | ACC_STATIC (0x0008).
+            if ((m.accessFlags & 0x0009) != 0x0009 || m.code == null) {
+                continue;
+            }
+            if (requireNamedCodec && !"codec".equals(m.name)) {
+                continue;
+            }
+            if (!m.desc.startsWith(prefix) || !m.desc.endsWith(";")) {
+                continue;
+            }
+            int midIdx = m.desc.indexOf(mid);
+            if (midIdx < 0) {
+                continue;
+            }
+            String fbInternal = m.desc.substring(2, midIdx);
+            String codecInternal = m.desc.substring(midIdx + mid.length(), m.desc.length() - 1);
+            String innerInternal = ifaceInternal + "$1";
+            if (!verifyCodecMethodBytecode(cp, m.code, fbInternal, innerInternal)) {
+                continue;
+            }
+            JarEntry innerEntry = jf.getJarEntry(innerInternal + ".class");
+            if (innerEntry == null) {
+                return false;
+            }
+            MiniCp innerCp = MiniCp.parse(readJarBytes(jf, innerEntry));
+            check(innerCp.interfaces.contains(codecInternal),
+                    ifaceInternal + "$1 implements StreamCodec " + codecInternal);
+            check(innerCp.hasFieldDesc("Ljava/util/Map;"),
+                    ifaceInternal + "$1 stores java/util/Map field");
+            String expectedCtorDesc = "(Ljava/util/Map;L" + fbInternal + ";)V";
+            boolean hasCtor = false;
+            for (int j = 0; j < innerCp.methods.size(); j++) {
+                MiniMethod im = innerCp.methods.get(j);
+                if ("<init>".equals(im.name) && expectedCtorDesc.equals(im.desc)) {
+                    hasCtor = true;
+                    break;
+                }
+            }
+            check(hasCtor, ifaceInternal + "$1 has <init>" + expectedCtorDesc);
+            check(innerCp.hasMemberRef(11, "java/util/Map", "get", "(Ljava/lang/Object;)Ljava/lang/Object;"),
+                    ifaceInternal + "$1 invokes Map.get(Object)Object");
+            check(innerCp.hasMemberRef(11, codecInternal, "encode", "(Ljava/lang/Object;Ljava/lang/Object;)V"),
+                    ifaceInternal + "$1 invokes StreamCodec.encode");
+            check(innerCp.hasMemberRef(11, codecInternal, "decode", "(Ljava/lang/Object;)Ljava/lang/Object;"),
+                    ifaceInternal + "$1 invokes StreamCodec.decode");
+            check(innerCp.hasFallbackCreateRef(fbInternal, codecInternal),
+                    ifaceInternal + "$1 invokes FallbackProvider.create");
+            return true;
+        }
+        return false;
+    }
+
+    private static boolean verifyCodecMethodBytecode(
+            MiniCp cp, byte[] code, String fbInternal, String innerInternal) {
+        boolean sawToUnmod = false;
+        boolean sawCollectThenCheckcast = false;
+        boolean sawInnerCtor = false;
+        int pc = 0;
+        while (pc < code.length) {
+            int op = code[pc] & 0xFF;
+            if (op == 0x2A || op == 0x2B || op == 0x2C || op == 0x4D || op == 0x59 || op == 0xB0) {
+                pc += 1;
+            } else if (op == 0xB8) { // invokestatic
+                int idx = u2(code, pc + 1);
+                if ("java/util/stream/Collectors.toUnmodifiableMap:(Ljava/util/function/Function;Ljava/util/function/Function;)Ljava/util/stream/Collector;"
+                        .equals(cp.memberRef(10, idx))) {
+                    sawToUnmod = true;
+                }
+                pc += 3;
+            } else if (op == 0xB9) { // invokeinterface
+                int idx = u2(code, pc + 1);
+                if ("java/util/stream/Stream.collect:(Ljava/util/stream/Collector;)Ljava/lang/Object;"
+                        .equals(cp.memberRef(11, idx))
+                        && pc + 7 < code.length && (code[pc + 5] & 0xFF) == 0xC0) {
+                    int castIdx = u2(code, pc + 6);
+                    if ("java/util/Map".equals(cp.className(castIdx))) {
+                        sawCollectThenCheckcast = true;
+                    }
+                }
+                pc += 5;
+            } else if (op == 0xBA) { // invokedynamic
+                pc += 5;
+            } else if (op == 0xBB || op == 0xC0) { // new, checkcast
+                pc += 3;
+            } else if (op == 0xB7) { // invokespecial
+                int idx = u2(code, pc + 1);
+                String expected = innerInternal + ".<init>:(Ljava/util/Map;L" + fbInternal + ";)V";
+                if (expected.equals(cp.memberRef(10, idx))) {
+                    sawInnerCtor = true;
+                }
+                pc += 3;
+            } else {
+                return false;
+            }
+        }
+        return sawToUnmod && sawCollectThenCheckcast && sawInnerCtor;
+    }
+
+    private static int u2(byte[] b, int off) {
+        return ((b[off] & 0xFF) << 8) | (b[off + 1] & 0xFF);
+    }
+
+    private static final class MiniMethod {
+        final int accessFlags;
+        final String name;
+        final String desc;
+        final byte[] code;
+
+        MiniMethod(int accessFlags, String name, String desc, byte[] code) {
+            this.accessFlags = accessFlags;
+            this.name = name;
+            this.desc = desc;
+            this.code = code;
+        }
+    }
+
+    private static final class MiniCp {
+        final int[] tags;
+        final String[] utf8;
+        final int[] refA;
+        final int[] refB;
+        int accessFlags;
+        final List<String> interfaces = new ArrayList<String>();
+        final List<String> fieldDescs = new ArrayList<String>();
+        final List<MiniMethod> methods = new ArrayList<MiniMethod>();
+
+        MiniCp(int count) {
+            this.tags = new int[count];
+            this.utf8 = new String[count];
+            this.refA = new int[count];
+            this.refB = new int[count];
+        }
+
+        String className(int idx) {
+            return idx > 0 && idx < tags.length && tags[idx] == 7 ? utf8[refA[idx]] : null;
+        }
+
+        String memberRef(int expectedTag, int idx) {
+            if (idx <= 0 || idx >= tags.length || tags[idx] != expectedTag) return null;
+            String owner = className(refA[idx]);
+            int nat = refB[idx];
+            if (owner == null || nat <= 0 || nat >= tags.length || tags[nat] != 12) return null;
+            return owner + "." + utf8[refA[nat]] + ":" + utf8[refB[nat]];
+        }
+
+        boolean hasFieldDesc(String desc) {
+            return fieldDescs.contains(desc);
+        }
+
+        boolean hasMemberRef(int tag, String owner, String name, String desc) {
+            String target = owner + "." + name + ":" + desc;
+            for (int i = 1; i < tags.length; i++) {
+                if (tags[i] == tag && target.equals(memberRef(tag, i))) return true;
+            }
+            return false;
+        }
+
+        boolean hasFallbackCreateRef(String fbOwner, String codecInternal) {
+            String suffix = ")L" + codecInternal + ";";
+            String head = fbOwner + ".create:(L";
+            for (int i = 1; i < tags.length; i++) {
+                if (tags[i] == 11) {
+                    String s = memberRef(11, i);
+                    if (s != null && s.startsWith(head) && s.endsWith(suffix)) return true;
+                }
+            }
+            return false;
+        }
+
+        static MiniCp parse(byte[] raw) throws IOException {
+            DataInputStream in = new DataInputStream(new BufferedInputStream(new ByteArrayInputStream(raw)));
+            if (in.readInt() != 0xCAFEBABE) throw new IOException("bad classfile magic");
+            in.readUnsignedShort();
+            in.readUnsignedShort();
+            int cpCount = in.readUnsignedShort();
+            MiniCp cp = new MiniCp(cpCount);
+            for (int i = 1; i < cpCount; i++) {
+                int tag = in.readUnsignedByte();
+                cp.tags[i] = tag;
+                switch (tag) {
+                    case 1: cp.utf8[i] = in.readUTF(); break;
+                    case 7: case 8: case 16: case 19: case 20:
+                        cp.refA[i] = in.readUnsignedShort(); break;
+                    case 9: case 10: case 11: case 12:
+                        cp.refA[i] = in.readUnsignedShort();
+                        cp.refB[i] = in.readUnsignedShort(); break;
+                    case 3: case 4: case 17: case 18:
+                        skipBytesFully(in, 4); break;
+                    case 5: case 6:
+                        skipBytesFully(in, 8); i++; break;
+                    case 15:
+                        skipBytesFully(in, 3); break;
+                    default:
+                        throw new IOException("unsupported cp tag " + tag);
+                }
+            }
+            cp.accessFlags = in.readUnsignedShort();
+            in.readUnsignedShort(); // this_class
+            in.readUnsignedShort(); // super_class
+            int ifCount = in.readUnsignedShort();
+            for (int i = 0; i < ifCount; i++) {
+                cp.interfaces.add(cp.className(in.readUnsignedShort()));
+            }
+            int fCount = in.readUnsignedShort();
+            for (int i = 0; i < fCount; i++) {
+                in.readUnsignedShort();
+                in.readUnsignedShort();
+                cp.fieldDescs.add(cp.utf8[in.readUnsignedShort()]);
+                int ac = in.readUnsignedShort();
+                for (int a = 0; a < ac; a++) {
+                    in.readUnsignedShort();
+                    skipBytesFully(in, in.readInt());
+                }
+            }
+            int mCount = in.readUnsignedShort();
+            for (int i = 0; i < mCount; i++) {
+                int acc = in.readUnsignedShort();
+                String name = cp.utf8[in.readUnsignedShort()];
+                String desc = cp.utf8[in.readUnsignedShort()];
+                int ac = in.readUnsignedShort();
+                byte[] code = null;
+                for (int a = 0; a < ac; a++) {
+                    String aName = cp.utf8[in.readUnsignedShort()];
+                    int aLen = in.readInt();
+                    if ("Code".equals(aName)) {
+                        in.readUnsignedShort(); // max_stack
+                        in.readUnsignedShort(); // max_locals
+                        int codeLen = in.readInt();
+                        code = new byte[codeLen];
+                        in.readFully(code);
+                        skipBytesFully(in, aLen - 8 - codeLen);
+                    } else {
+                        skipBytesFully(in, aLen);
+                    }
+                }
+                cp.methods.add(new MiniMethod(acc, name, desc, code));
+            }
+            return cp;
+        }
+    }
+
+    private static void skipBytesFully(DataInputStream in, int n) throws IOException {
+        int rem = n;
+        while (rem > 0) {
+            int s = in.skipBytes(rem);
+            if (s <= 0) {
+                if (in.read() < 0) throw new IOException("unexpected EOF");
+                rem--;
+            } else {
+                rem -= s;
+            }
+        }
+    }
+
+    private static byte[] readJarBytes(JarFile jf, JarEntry je) throws IOException {
+        try (InputStream in = jf.getInputStream(je)) {
+            return readAllStreamBytes(in);
+        }
+    }
+
+    private static byte[] readAllStreamBytes(InputStream in) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buf = new byte[4096];
+        int n;
+        while ((n = in.read(buf)) >= 0) {
+            out.write(buf, 0, n);
+        }
+        return out.toByteArray();
+    }
+
+    private static int indexOfBytes(byte[] haystack, byte[] needle) {
+        outer:
+        for (int i = 0; i <= haystack.length - needle.length; i++) {
+            for (int j = 0; j < needle.length; j++) {
+                if (haystack[i + j] != needle[j]) continue outer;
+            }
+            return i;
+        }
+        return -1;
     }
 
     private static String repeatChar(char c, int count) {
