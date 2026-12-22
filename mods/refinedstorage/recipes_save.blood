@@ -1693,12 +1693,65 @@ priv fn rrs_has_magic(p: [u8]) -> bool {
         && p[7u64] == 0u8
 }
 
-priv fn rrs_encode_recipes(mut out: std.bytes.Bytes, recipes: craft.RecipeIndex) fails { save.SaveError } {
+priv fn rrs_u32_slice_is_sorted(xs: [u32]) -> bool {
+    let i: u64 = 1u64
+    while i < xs.len() {
+        if xs[i] < xs[i - 1u64] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn rrs_u32_sorted_contains(xs: [u32], needle: u32) -> bool {
+    let lo: u64 = 0u64
+    let hi: u64 = xs.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let v: u32 = xs[mid]
+        if v == needle {
+            return true
+        } else if v < needle {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    false
+}
+
+priv fn rrs_encode_recipes_excluding_sorted(
+    mut out: std.bytes.Bytes,
+    recipes: craft.RecipeIndex,
+    sorted_excluded: [u32],
+) fails { save.SaveError } {
     let rcount: u64 = recipes.recipes.len()
-    rrs_push_len(mut out, rcount)?
+    let has_excl: bool = sorted_excluded.len() > 0u64
+    let keep: u64 = if !has_excl {
+        rcount
+    } else {
+        let cnt: u64 = 0u64
+        let ci: u64 = 0u64
+        while ci < rcount {
+            if !rrs_u32_sorted_contains(sorted_excluded, recipes.recipes[ci].id) {
+                cnt += 1u64
+            }
+            ci += 1u64
+        }
+        cnt
+    }
+    rrs_push_len(mut out, keep)?
+    if keep == 0u64 {
+        return
+    }
     let ri: u64 = 0u64
     while ri < rcount {
         let r: craft.RecipeDef = recipes.recipes[ri]
+        if has_excl && rrs_u32_sorted_contains(sorted_excluded, r.id) {
+            ri += 1u64
+            continue
+        }
         out.push_u32_le(r.id)
         out.push_byte(rrs_recipe_kind_to_u8(r.kind))
         out.push_u32_le(r.machine_type)
@@ -1733,6 +1786,29 @@ priv fn rrs_encode_recipes(mut out: std.bytes.Bytes, recipes: craft.RecipeIndex)
         rrs_push_str(mut out, rname)?
         ri += 1u64
     }
+}
+
+priv fn rrs_encode_recipes_excluding(
+    mut out: std.bytes.Bytes,
+    recipes: craft.RecipeIndex,
+    excluded_ids: [u32],
+) fails { save.SaveError } {
+    if recipes.recipes.len() == 0u64 || excluded_ids.len() == 0u64 || rrs_u32_slice_is_sorted(excluded_ids) {
+        rrs_encode_recipes_excluding_sorted(mut out, recipes, excluded_ids)?
+        return
+    }
+    let sorted: Vec<u32> = Vec.with_capacity<u32>(excluded_ids.len())
+    let i: u64 = 0u64
+    while i < excluded_ids.len() {
+        sorted.push(excluded_ids[i])
+        i += 1u64
+    }
+    std.slice.sort_u32(mut sorted.view_of_mut())
+    rrs_encode_recipes_excluding_sorted(mut out, recipes, sorted.view_of())?
+}
+
+priv fn rrs_encode_recipes(mut out: std.bytes.Bytes, recipes: craft.RecipeIndex) fails { save.SaveError } {
+    rrs_encode_recipes_excluding_sorted(mut out, recipes, [])?
 }
 
 priv fn rrs_decode_recipes(p: [u8], mut pos: u64) -> craft.RecipeIndex fails { save.SaveError } {
@@ -2777,6 +2853,17 @@ priv fn rrs_encode_bool_bytes(xs: [bool]) -> Vec<u8> {
 /// Derived 6-way `connect_masks` are intentionally omitted and
 /// rebuilt deterministically on decode.
 pub fn encode_rs_mtlv(st: RsLiveState) -> Vec<u8> fails { save.SaveError } {
+    encode_rs_mtlv_excluding_recipes(st, [])?
+}
+
+/// Encodes `st` to a raw `MTLV` v1 byte frame (`schema_ver = RS_MTLV_SCHEMA_VERSION`),
+/// omitting any recipe in `st.world.recipes` whose ID appears in `excluded_recipe_ids`
+/// from tag `3` so static `.clot` recipes stay out of world saves while preserving
+/// runtime-added patterns. `excluded_recipe_ids` may be sorted or unsorted.
+pub fn encode_rs_mtlv_excluding_recipes(
+    st: RsLiveState,
+    excluded_recipe_ids: [u32],
+) -> Vec<u8> fails { save.SaveError } {
     if st.grid_scroll_y != st.grid_scroll_y
         || st.controller_scroll_y != st.controller_scroll_y
         || st.monitor_task_scroll_y != st.monitor_task_scroll_y
@@ -2794,7 +2881,7 @@ pub fn encode_rs_mtlv(st: RsLiveState) -> Vec<u8> fails { save.SaveError } {
     save.SaveWriter.end_nested(mut w)
 
     let rb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
-    rrs_encode_recipes(mut rb, st.world.recipes)?
+    rrs_encode_recipes_excluding(mut rb, st.world.recipes, excluded_recipe_ids)?
     let rv: Vec<u8> = std.bytes.Bytes.into_vec(move rb)
     save.SaveWriter.put_bytes(mut w, 3u16, rv.view_of())
 

@@ -611,6 +611,8 @@ priv struct RhkLiveBox {
     pub portbus: RsPortBusSync
     /// `true` once `.clot` section `11` (`MRC2`) recipes have been loaded into `state.world.recipes`.
     pub recipes_loaded: bool
+    /// Sorted unique static recipe IDs from `.clot` section `11` (`MRC2`), excluded from world saves.
+    pub clot_recipe_ids: Vec<u32>
     /// `true` once `.clot` `MTAG` v1 tags have been loaded into `state.world.tags`.
     pub tags_loaded: bool
     /// Previous frame/tick `KEY_ESCAPE` state for rising-edge screen dismissal.
@@ -676,6 +678,7 @@ priv fn rhk_fresh_box(gen: u64) -> RhkLiveBox {
         absorbed_rssf: [0u8; 32]
         portbus: RsPortBusSync.new()
         recipes_loaded: false
+        clot_recipe_ids: Vec.new<u32>()
         tags_loaded: false
         prev_esc_down: false
         active_handheld_pid: 0u32
@@ -825,6 +828,7 @@ priv fn rhk_create_live_box(move next_state: RsLiveState, has_world: bool, dirty
         absorbed_rssf: [0u8; 32]
         portbus: RsPortBusSync.new()
         recipes_loaded: false
+        clot_recipe_ids: Vec.new<u32>()
         tags_loaded: false
         prev_esc_down: false
         active_handheld_pid: 0u32
@@ -883,6 +887,7 @@ priv fn rhk_replace_live_box(move next_state: RsLiveState, has_world: bool, dirt
                     absorbed_rssf: [0u8; 32]
                     portbus: RsPortBusSync.new()
                     recipes_loaded: false
+                    clot_recipe_ids: Vec.new<u32>()
                     tags_loaded: false
                     prev_esc_down: false
                     active_handheld_pid: 0u32
@@ -1284,13 +1289,29 @@ priv fn rhk_append_mtlv_bytes_tag(mut buf: std.bytes.Bytes, tag: u16, payload: [
 }
 
 priv fn rhk_encode_world_blob(st: RsLiveState, has_absorbed: bool, absorbed: [u8; 32]) -> Vec<u8> {
+    let empty_pb: RsPortBusSync = RsPortBusSync.new()
+    rhk_encode_world_blob_ex(st, has_absorbed, absorbed, [], empty_pb)
+}
+
+priv fn rhk_encode_world_blob_ex(
+    st: RsLiveState,
+    has_absorbed: bool,
+    absorbed: [u8; 32],
+    excluded_recipe_ids: [u32],
+    portbus: RsPortBusSync,
+) -> Vec<u8> {
     let max_bytes: u64 = RS_LIVE_SAVE_DEFAULT_MAX_BYTES.to_u64()
     let has_seq: bool = st.rlh_next_disk_seq != 0u64
     let raw_items_tag: Vec<u8> = rhk_encode_raw_items_tag(st)
     let drops_tag: Vec<u8> = rhk_encode_pending_drops_tag(st.rlh_pending_drops.view_of())
-    let has_extra: bool = has_absorbed || has_seq || raw_items_tag.len() > 0u64 || drops_tag.len() > 0u64
     let encoded: Result<Vec<u8>, save.SaveError> = try {
-        let tlv: Vec<u8> = encode_rs_mtlv(st)?
+        let portbus_raw_tag: Vec<u8> = rs_encode_portbus_raw_stock(portbus)?
+        let has_extra: bool = has_absorbed
+            || has_seq
+            || raw_items_tag.len() > 0u64
+            || drops_tag.len() > 0u64
+            || portbus_raw_tag.len() > 0u64
+        let tlv: Vec<u8> = encode_rs_mtlv_excluding_recipes(st, excluded_recipe_ids)?
         if !has_extra {
             if tlv.len() == 0u64 || tlv.len() > max_bytes {
                 fail save.SaveError.TooLarge
@@ -1314,6 +1335,9 @@ priv fn rhk_encode_world_blob(st: RsLiveState, has_absorbed: bool, absorbed: [u8
             if drops_tag.len() > 0u64 {
                 extra_bytes += 7u64 + drops_tag.len()
             }
+            if portbus_raw_tag.len() > 0u64 {
+                extra_bytes += 7u64 + portbus_raw_tag.len()
+            }
             if tlv.len() > max_bytes || max_bytes - tlv.len() < extra_bytes {
                 fail save.SaveError.TooLarge
             }
@@ -1332,6 +1356,9 @@ priv fn rhk_encode_world_blob(st: RsLiveState, has_absorbed: bool, absorbed: [u8
             }
             if drops_tag.len() > 0u64 {
                 rhk_append_mtlv_bytes_tag(mut buf, RHK_MTLV_TAG_PENDING_DROPS, drops_tag.view_of())
+            }
+            if portbus_raw_tag.len() > 0u64 {
+                rhk_append_mtlv_bytes_tag(mut buf, RS_MTLV_TAG_PORTBUS_RAW_STOCK, portbus_raw_tag.view_of())
             }
             let crc: u32 = std.hash.crc32(buf.view_of())
             let ftr: [u8; 4] = [0u8; 4]
@@ -1438,6 +1465,7 @@ priv fn rhk_read_hook_mtlv_tags(
     mut out_absorbed: [u8; 32],
     mut decoded: RsLiveState,
     mut migrated_legacy: bool,
+    mut out_portbus: RsPortBusSync,
 ) -> bool fails { save.SaveError } {
     migrated_legacy = false
     let .Some(r_init) = save.SaveReader.open(tlv) else {
@@ -1448,6 +1476,7 @@ priv fn rhk_read_hook_mtlv_tags(
     let found_seq: bool = false
     let found_raw: bool = false
     let found_drops: bool = false
+    let found_portbus_raw: bool = false
     loop {
         let .Some(f) = save.SaveReader.next_field(mut r) else { break }
         if f.tag == RHK_MTLV_TAG_ABSORBED_RSSF {
@@ -1566,6 +1595,15 @@ priv fn rhk_read_hook_mtlv_tags(
                 migrated_legacy = true
             }
             found_drops = true
+        } else if f.tag == RS_MTLV_TAG_PORTBUS_RAW_STOCK {
+            if found_portbus_raw {
+                fail save.SaveError.DuplicateKey
+            }
+            let .Some(raw) = save.SaveReader.read_bytes(r, f) else {
+                fail save.SaveError.BadHeader
+            }
+            let _: u32 = rs_decode_portbus_raw_stock(raw, mut out_portbus)?
+            found_portbus_raw = true
         } else {
             save.SaveReader.skip_field(mut r, f)
         }
@@ -1588,6 +1626,17 @@ priv fn rhk_decode_world_blob_ex(
     mut absorbed: [u8; 32],
     mut migrated_legacy: bool,
 ) -> RsLiveState fails { save.SaveError } {
+    let pb: RsPortBusSync = RsPortBusSync.new()
+    rhk_decode_world_blob_full(world_slice, mut has_absorbed, mut absorbed, mut migrated_legacy, mut pb)?
+}
+
+priv fn rhk_decode_world_blob_full(
+    world_slice: [u8],
+    mut has_absorbed: bool,
+    mut absorbed: [u8; 32],
+    mut migrated_legacy: bool,
+    mut out_portbus: RsPortBusSync,
+) -> RsLiveState fails { save.SaveError } {
     has_absorbed = false
     absorbed = [0u8; 32]
     migrated_legacy = false
@@ -1607,11 +1656,19 @@ priv fn rhk_decode_world_blob_ex(
             .Some(stripped) => rrs_decode_mtlv_with_limit_raw(stripped.view_of(), RS_LIVE_SAVE_DEFAULT_MAX_BYTES)?,
             .None => rrs_decode_mtlv_with_limit_raw(payload, RS_LIVE_SAVE_DEFAULT_MAX_BYTES)?,
         }
-        has_absorbed = rhk_read_hook_mtlv_tags(payload, mut absorbed, mut decoded, mut migrated_legacy)?
+        let decoded_pb: RsPortBusSync = RsPortBusSync.new()
+        has_absorbed = rhk_read_hook_mtlv_tags(
+            payload,
+            mut absorbed,
+            mut decoded,
+            mut migrated_legacy,
+            mut decoded_pb,
+        )?
         if rhk_remap_legacy_component_ids(mut decoded) {
             migrated_legacy = true
         }
         rlh_seed_disk_seq(mut decoded)
+        out_portbus = move decoded_pb
         return move decoded
     }
     let legacy: RsLiveState = decode_rs_live_save(world_slice)?
@@ -1619,6 +1676,7 @@ priv fn rhk_decode_world_blob_ex(
         migrated_legacy = true
     }
     rlh_seed_disk_seq(mut legacy)
+    out_portbus = RsPortBusSync.new()
     legacy
 }
 
@@ -1665,8 +1723,8 @@ priv fn rhk_write_world_envelope(blob: [u8]) -> bool needs { marrow.Save } {
     marrow.Save.save_blob(rhk_world_blob_key(), blob)
 }
 
-priv fn rhk_marked_world_fits_budget(st: RsLiveState, absorbed: [u8; 32]) -> bool {
-    let marked: Vec<u8> = rhk_encode_world_blob(st, true, absorbed)
+priv fn rhk_marked_world_fits_budget(st: RsLiveState, absorbed: [u8; 32], portbus: RsPortBusSync) -> bool {
+    let marked: Vec<u8> = rhk_encode_world_blob_ex(st, true, absorbed, [], portbus)
     marked.len() > 0u64 && marked.len() <= RS_LIVE_SAVE_DEFAULT_MAX_BYTES.to_u64()
 }
 
@@ -1721,6 +1779,8 @@ priv fn rhk_disk_world_absorbed_rssf(mut has_out: bool, mut out: [u8; 32]) needs
 priv fn rhk_commit_absorbed_rssf(
     st: RsLiveState,
     digest: [u8; 32],
+    excluded_recipe_ids: [u32],
+    portbus: RsPortBusSync,
     mut has_absorbed: bool,
     mut absorbed: [u8; 32],
     mut wrote_world: bool,
@@ -1728,7 +1788,7 @@ priv fn rhk_commit_absorbed_rssf(
     let zero: [u8; 32] = [0u8; 32]
     // Persist the absorbed RSSF digest inside the same world envelope as the merged bag
     // before clearing RSSF so a failed clear or restart never replays or double-counts it.
-    let marked: Vec<u8> = rhk_encode_world_blob(st, true, digest)
+    let marked: Vec<u8> = rhk_encode_world_blob_ex(st, true, digest, excluded_recipe_ids, portbus)
     if !rhk_write_world_envelope(marked.view_of()) {
         return false
     }
@@ -1743,7 +1803,7 @@ priv fn rhk_commit_absorbed_rssf(
     has_absorbed = false
     absorbed = zero
     // Retire tag 20 now that legacy RSSF cleanup is confirmed.
-    let clean: Vec<u8> = rhk_encode_world_blob(st, false, zero)
+    let clean: Vec<u8> = rhk_encode_world_blob_ex(st, false, zero, excluded_recipe_ids, portbus)
     rhk_write_world_envelope(clean.view_of())
 }
 
@@ -1751,6 +1811,8 @@ priv fn rhk_save_world_blob_tracked(
     mut st: RsLiveState,
     mut has_absorbed: bool,
     mut absorbed: [u8; 32],
+    excluded_recipe_ids: [u32],
+    portbus: RsPortBusSync,
     allow_save_on_probe_err: bool,
     mut wrote_world: bool,
 ) -> bool needs { marrow.Save } {
@@ -1764,7 +1826,7 @@ priv fn rhk_save_world_blob_tracked(
             if !allow_save_on_probe_err {
                 return false
             }
-            let blob: Vec<u8> = rhk_encode_world_blob(st, has_absorbed, absorbed)
+            let blob: Vec<u8> = rhk_encode_world_blob_ex(st, has_absorbed, absorbed, excluded_recipe_ids, portbus)
             if rhk_write_world_envelope(blob.view_of()) {
                 wrote_world = true
                 rhk_sync_active_screen_cfg(st)
@@ -1773,7 +1835,7 @@ priv fn rhk_save_world_blob_tracked(
             false
         },
         .Absent => {
-            let blob: Vec<u8> = rhk_encode_world_blob(st, false, zero)
+            let blob: Vec<u8> = rhk_encode_world_blob_ex(st, false, zero, excluded_recipe_ids, portbus)
             if !rhk_write_world_envelope(blob.view_of()) {
                 return false
             }
@@ -1786,14 +1848,30 @@ priv fn rhk_save_world_blob_tracked(
         },
         .Present { digest } => {
             if has_absorbed && rhk_digest32_eq(absorbed, digest) {
-                return rhk_commit_absorbed_rssf(st, digest, mut has_absorbed, mut absorbed, mut wrote_world)
+                return rhk_commit_absorbed_rssf(
+                    st,
+                    digest,
+                    excluded_recipe_ids,
+                    portbus,
+                    mut has_absorbed,
+                    mut absorbed,
+                    mut wrote_world,
+                )
             }
             // Untracked legacy RSSF blob: never mark or clear it without validating and merging
             // its entries into `st` first (and confirming the complete marked save fits budget).
             match rhk_load_ext_shortfalls_checked() {
                 .Present { pairs, raw_digest } => {
                     if has_absorbed && rhk_digest32_eq(absorbed, raw_digest) {
-                        rhk_commit_absorbed_rssf(st, raw_digest, mut has_absorbed, mut absorbed, mut wrote_world)
+                        rhk_commit_absorbed_rssf(
+                            st,
+                            raw_digest,
+                            excluded_recipe_ids,
+                            portbus,
+                            mut has_absorbed,
+                            mut absorbed,
+                            mut wrote_world,
+                        )
                     } else {
                         let merged: Vec<(u64, i64)> = rhk_clone_shortfalls(st.world.ext_withdrawal_shortfalls.view_of())
                         let _: bool = rlh_merge_shortfalls_into(mut merged, pairs.view_of())
@@ -1802,8 +1880,15 @@ priv fn rhk_save_world_blob_tracked(
                         } else {
                             let prev_sf: Vec<(u64, i64)> =
                                 std.mem.replace(mut st.world.ext_withdrawal_shortfalls, move merged)
-                            let ok: bool =
-                                rhk_commit_absorbed_rssf(st, raw_digest, mut has_absorbed, mut absorbed, mut wrote_world)
+                            let ok: bool = rhk_commit_absorbed_rssf(
+                                st,
+                                raw_digest,
+                                excluded_recipe_ids,
+                                portbus,
+                                mut has_absorbed,
+                                mut absorbed,
+                                mut wrote_world,
+                            )
                             if !wrote_world {
                                 st.world.ext_withdrawal_shortfalls = move prev_sf
                             }
@@ -1824,9 +1909,10 @@ priv fn rhk_save_world_blob(st: RsLiveState) -> bool needs { marrow.Save } {
         return false
     }
     let zero: [u8; 32] = [0u8; 32]
+    let empty_pb: RsPortBusSync = RsPortBusSync.new()
     match rhk_probe_legacy_rssf() {
         .Absent => {
-            let blob: Vec<u8> = rhk_encode_world_blob(st, false, zero)
+            let blob: Vec<u8> = rhk_encode_world_blob_ex(st, false, zero, [], empty_pb)
             if !rhk_write_world_envelope(blob.view_of()) {
                 return false
             }
@@ -1844,7 +1930,7 @@ priv fn rhk_save_world_blob(st: RsLiveState) -> bool needs { marrow.Save } {
             let has_abs: bool = true
             let abs: [u8; 32] = digest
             let wrote_world: bool = false
-            rhk_commit_absorbed_rssf(st, digest, mut has_abs, mut abs, mut wrote_world)
+            rhk_commit_absorbed_rssf(st, digest, [], empty_pb, mut has_abs, mut abs, mut wrote_world)
         },
         .ReadError => false,
         .InvalidNonEmpty => false,
@@ -1863,6 +1949,7 @@ priv fn rhk_load_world_blob_status(
     mut needs_rssf_clear: bool,
     mut has_absorbed_rssf: bool,
     mut absorbed_rssf: [u8; 32],
+    mut out_portbus: RsPortBusSync,
 ) -> RhkWorldLoadStatus needs { marrow.Save } {
     needs_rssf_clear = false
     let key: u64 = rhk_world_blob_key()
@@ -1890,11 +1977,13 @@ priv fn rhk_load_world_blob_status(
     let env_has_absorbed: bool = false
     let env_absorbed: [u8; 32] = [0u8; 32]
     let env_migrated_legacy: bool = false
-    let res: Result<RsLiveState, save.SaveError> = try rhk_decode_world_blob_ex(
+    let env_portbus: RsPortBusSync = RsPortBusSync.new()
+    let res: Result<RsLiveState, save.SaveError> = try rhk_decode_world_blob_full(
         world_slice,
         mut env_has_absorbed,
         mut env_absorbed,
         mut env_migrated_legacy,
+        mut env_portbus,
     )
     match res {
         .Ok(decoded) => {
@@ -1928,7 +2017,7 @@ priv fn rhk_load_world_blob_status(
             }
             RsWorld.rebuild_network_graph(mut next.world)
             let _: bool = RsLiveState.ensure_active_binding(mut next)
-            if merged_rssf && !rhk_marked_world_fits_budget(next, next_absorbed) {
+            if merged_rssf && !rhk_marked_world_fits_budget(next, next_absorbed, env_portbus) {
                 return .Failed
             }
             let sid: u16 = rs_active_screen_full_id(next).to_u16()
@@ -1936,6 +2025,7 @@ priv fn rhk_load_world_blob_status(
             needs_rssf_clear = next_needs_clear
             has_absorbed_rssf = next_has_absorbed
             absorbed_rssf = next_absorbed
+            out_portbus = move env_portbus
             marrow.Save.cfg_set(RS_CFG_ACTIVE_SCREEN, "${sid}")
             .Loaded
         },
@@ -1951,7 +2041,7 @@ priv fn rhk_ensure_world_hydrated(mut box_val: RhkLiveBox) -> bool needs { marro
     let needs_rssf_clear: bool = false
     let has_abs: bool = false
     let abs: [u8; 32] = [0u8; 32]
-    match rhk_load_world_blob_status(mut box_val.state, mut needs_rssf_clear, mut has_abs, mut abs) {
+    match rhk_load_world_blob_status(mut box_val.state, mut needs_rssf_clear, mut has_abs, mut abs, mut box_val.portbus) {
         .Loaded => {
             let (sf_len, sf_hash): (u64, u64) = rhk_sf_digest(box_val.state.world.ext_withdrawal_shortfalls.view_of())
             box_val.has_world = true
@@ -1961,6 +2051,9 @@ priv fn rhk_ensure_world_hydrated(mut box_val: RhkLiveBox) -> bool needs { marro
             box_val.saved_sf_hash = sf_hash
             box_val.has_absorbed_rssf = has_abs
             box_val.absorbed_rssf = abs
+            box_val.recipes_loaded = false
+            box_val.tags_loaded = false
+            box_val.clot_recipe_ids.clear()
             true
         },
         .Absent => {
@@ -2003,7 +2096,8 @@ pub fn rs_hooks_world_load(mut st: RsLiveState) -> bool needs { marrow.Save } {
     let needs_rssf_clear: bool = false
     let has_abs: bool = false
     let abs: [u8; 32] = [0u8; 32]
-    rhk_load_world_blob_status(mut st, mut needs_rssf_clear, mut has_abs, mut abs) == RhkWorldLoadStatus.Loaded
+    let pb: RsPortBusSync = RsPortBusSync.new()
+    rhk_load_world_blob_status(mut st, mut needs_rssf_clear, mut has_abs, mut abs, mut pb) == RhkWorldLoadStatus.Loaded
 }
 
 /// Advances `st` by one server tick, marks persistence dirty, and broadcasts a 24-byte
@@ -4268,17 +4362,50 @@ priv fn rhk_cleanup_existing_portbus() needs { marrow.WorldRead, marrow.WorldWri
     }
 }
 
-priv fn rhk_merge_mrcp_into(raw: [u8], mut idx: craft.RecipeIndex) -> bool {
+priv fn rhk_sort_dedup_u32(mut ids: Vec<u32>) {
+    let n: u64 = ids.len()
+    if n <= 1u64 {
+        return
+    }
+    std.slice.sort_u32(mut ids.view_of_mut())
+    let write: u64 = 1u64
+    let read: u64 = 1u64
+    while read < n {
+        if ids[read] != ids[write - 1u64] {
+            if write != read {
+                ids[write] = ids[read]
+            }
+            write += 1u64
+        }
+        read += 1u64
+    }
+    while ids.len() > write {
+        let _: u32 = ids.pop() ?? 0u32
+    }
+}
+
+priv fn rhk_merge_mrcp_into(raw: [u8], mut idx: craft.RecipeIndex, mut clot_ids: Vec<u32>) -> bool {
     if !rs_mrcp_is_valid(raw) {
         return false
     }
     if idx.recipes.len() == 0u64 {
-        return load_refinedstorage_mrcp_into(raw, mut idx).is_ok()
+        if load_refinedstorage_mrcp_into(raw, mut idx).is_err() {
+            return false
+        }
+        clot_ids.clear()
+        let ri: u64 = 0u64
+        while ri < idx.recipes.len() {
+            clot_ids.push(idx.recipes[ri].id)
+            ri += 1u64
+        }
+        rhk_sort_dedup_u32(mut clot_ids)
+        return true
     }
     let tmp: craft.RecipeIndex = craft.RecipeIndex.new()
     if load_refinedstorage_mrcp_into(raw, mut tmp).is_err() {
         return false
     }
+    clot_ids.clear()
     let added: u32 = 0u32
     let ri: u64 = 0u64
     while ri < tmp.recipes.len() {
@@ -4302,11 +4429,16 @@ priv fn rhk_merge_mrcp_into(raw: [u8], mut idx: craft.RecipeIndex) -> bool {
                     tmp.outputs.view_of()[out_off..out_off + out_len],
                     nm,
                 )
+                clot_ids.push(r.id)
                 added += 1u32
             }
+        } else {
+            // Also record static IDs already present in older saves so the next save drops them from tag 3.
+            clot_ids.push(r.id)
         }
         ri += 1u64
     }
+    rhk_sort_dedup_u32(mut clot_ids)
     if added > 0u32 {
         craft.RecipeIndex.build(mut idx)
     }
@@ -4365,12 +4497,15 @@ priv fn rhk_ensure_clot_data_loaded(mut box_val: RhkLiveBox) needs { marrow.Data
         let probe: [u8; 1] = [0u8; 1]
         let total: i64 = marrow.DataV2.read_clot_section(RHK_CLOT_SEC_RECIPES, mut probe[0u64..0u64])
         if total == 0i64 {
+            box_val.clot_recipe_ids.clear()
             box_val.recipes_loaded = true
         } else if total > 0i64 && total.to_u64() <= RHK_CLOT_MAX_BYTES {
             let need: u64 = total.to_u64()
             let buf: Vec<u8> = Vec.filled<u8>(need, 0u8)
             let got: i64 = marrow.DataV2.read_clot_section(RHK_CLOT_SEC_RECIPES, mut buf.view_of_mut())
-            if got == total && rhk_merge_mrcp_into(buf.view_of(), mut box_val.state.world.recipes) {
+            if got == total
+                && rhk_merge_mrcp_into(buf.view_of(), mut box_val.state.world.recipes, mut box_val.clot_recipe_ids)
+            {
                 if box_val.state.world.nodes.crafter_node.len() > 0u64 {
                     let _: u32 = RsWorld.rebuild_network_patterns(mut box_val.state.world)
                 }
@@ -4775,6 +4910,8 @@ pub fn on_shutdown() needs { marrow.Core, marrow.GpuV2, marrow.WorldRead, marrow
                                 mut box_val.state,
                                 mut box_val.has_absorbed_rssf,
                                 mut box_val.absorbed_rssf,
+                                box_val.clot_recipe_ids.view_of(),
+                                box_val.portbus,
                                 true,
                                 mut wrote_world,
                             )
@@ -5109,7 +5246,7 @@ priv fn rhk_handle_keybind_clear_grid(
 }
 
 /// Canonical 0-argument SDK v2 entrypoint for `HOOK_CLIENT_TICK`.
-/// Drains `RS_CHANNEL_SYNC`, dismisses an open RS2 screen on `KEY_ESCAPE` rising edge
+/// Drains `RS_CHANNEL_SYNC`, dismisses an open RS2 screen on `KEY_ESCAPE` rising edge or tap
 /// (calling `marrow.WorldWrite.close_screen`), polls all 6 Refined Storage keybinds on
 /// rising edges (`open_wireless_grid`, `open_portable_grid`, `open_wireless_autocrafting_monitor`,
 /// `focus_search_bar`, `clear_crafting_grid_matrix_to_network`, and
@@ -5157,11 +5294,15 @@ pub fn on_client_tick() -> bool needs {
     match rhk_try_claim_existing() {
         .Ready { handle, persisted, slot } => {
             let box_val: RhkLiveBox = move slot
-            if !esc_down && keys_mask == 0u8 && !box_val.prev_esc_down && box_val.state.rlh_prev_keys_mask == 0u8 {
+            let has_open_screen: bool =
+                box_val.state.active_screen != RsActiveScreen.None
+                || box_val.ui_state.overlay != RsGuiSdkOverlay.None
+            let esc_tap: bool = !esc_down && !box_val.prev_esc_down && has_open_screen && marrow.Input.key_just_pressed(marrow.KEY_ESCAPE)
+            if !esc_down && !esc_tap && keys_mask == 0u8 && !box_val.prev_esc_down && box_val.state.rlh_prev_keys_mask == 0u8 {
                 rhk_release_live_box(handle, persisted, move box_val)
                 return changed
             }
-            let esc_pressed: bool = esc_down && !box_val.prev_esc_down
+            let esc_pressed: bool = (esc_down && !box_val.prev_esc_down) || esc_tap
             let prev_mask: u8 = box_val.state.rlh_prev_keys_mask
             let pressed: u8 = keys_mask & (0xFFu8 ^ prev_mask)
             if (prev_mask & RHK_KEY_BIT_X_RAW) != 0u8 {
@@ -6301,9 +6442,13 @@ pub fn on_hud_2d() -> bool needs {
                 return false
             }
             let esc_down: bool = marrow.Input.key_down(marrow.KEY_ESCAPE)
-            let esc_pressed: bool = esc_down && !box_val.prev_esc_down
+            let has_open_screen: bool =
+                box_val.state.active_screen != RsActiveScreen.None
+                || box_val.ui_state.overlay != RsGuiSdkOverlay.None
+            let esc_tap: bool = !esc_down && !box_val.prev_esc_down && has_open_screen && marrow.Input.key_just_pressed(marrow.KEY_ESCAPE)
+            let esc_pressed: bool = (esc_down && !box_val.prev_esc_down) || esc_tap
             box_val.prev_esc_down = esc_down
-            if esc_pressed && (box_val.state.active_screen != RsActiveScreen.None || box_val.ui_state.overlay != RsGuiSdkOverlay.None) {
+            if esc_pressed && has_open_screen {
                 let _: bool = rhk_close_active_screen(mut box_val)
                 if rs_gui_sdk_active_screen_id(box_val.state, box_val.ui_state) == 0u16 {
                     return false
@@ -7067,6 +7212,8 @@ pub fn on_block_interact() -> bool needs { marrow.Core, marrow.WorldWrite, marro
 /// before replacing or dropping the cached world,
 /// reloads the stored world save envelope, lazily hydrates `.clot` `MRC2` recipes and `MTAG`
 /// tags via `marrow.DataV2.read_clot_section`, and syncs `PortBus` endpoints for the loaded world.
+/// On an absent world save, installs a fresh `Absent` live box with handheld state and `.clot`
+/// data hydrated and returns `false`; drops the cached box on load failure.
 pub fn on_world_load() -> bool needs {
     marrow.Core,
     marrow.GpuV2,
@@ -7081,9 +7228,29 @@ pub fn on_world_load() -> bool needs {
     let needs_rssf_clear: bool = false
     let has_abs: bool = false
     let abs: [u8; 32] = [0u8; 32]
-    if rhk_load_world_blob_status(mut next_state, mut needs_rssf_clear, mut has_abs, mut abs) != RhkWorldLoadStatus.Loaded {
+    let next_portbus: RsPortBusSync = RsPortBusSync.new()
+    let load_status: RhkWorldLoadStatus =
+        rhk_load_world_blob_status(mut next_state, mut needs_rssf_clear, mut has_abs, mut abs, mut next_portbus)
+    if load_status == RhkWorldLoadStatus.Failed {
         rhk_release_existing_gpu_handles()
         reset_rs_live_state()
+        return false
+    }
+    if load_status == RhkWorldLoadStatus.Absent {
+        next_state.handheld = rhk_load_handheld()
+        let gen: u64 = rhk_replace_live_box(move next_state, false, false)
+        if gen != 0u64 {
+            match rhk_try_claim_existing() {
+                .Ready { handle, persisted, slot } => {
+                    let box_val: RhkLiveBox = move slot
+                    box_val.world_status = RhkWorldStatus.Absent
+                    rhk_ensure_clot_data_loaded(mut box_val)
+                    rhk_release_live_box(handle, persisted, move box_val)
+                }
+                .Busy => {}
+                .Missing => {}
+            }
+        }
         return false
     }
     let (sf_len, sf_hash): (u64, u64) = rhk_sf_digest(next_state.world.ext_withdrawal_shortfalls.view_of())
@@ -7095,6 +7262,7 @@ pub fn on_world_load() -> bool needs {
             box_val.saved_sf_hash = sf_hash
             box_val.has_absorbed_rssf = has_abs
             box_val.absorbed_rssf = abs
+            box_val.portbus = move next_portbus
             rhk_ensure_clot_data_loaded(mut box_val)
             let _: u32 = rs_sync_portbus_endpoints(mut box_val.portbus, box_val.state.world)
             rhk_release_live_box(handle, persisted, move box_val)
@@ -7148,6 +7316,8 @@ pub fn on_world_save() -> bool needs { marrow.Core, marrow.Save } {
                 mut box_val.state,
                 mut box_val.has_absorbed_rssf,
                 mut box_val.absorbed_rssf,
+                box_val.clot_recipe_ids.view_of(),
+                box_val.portbus,
                 true,
                 mut wrote_world,
             )
@@ -7177,7 +7347,8 @@ pub fn on_world_save() -> bool needs { marrow.Core, marrow.Save } {
             let has_abs: bool = false
             let abs: [u8; 32] = [0u8; 32]
             let wrote_world: bool = false
-            let ok: bool = rhk_save_world_blob_tracked(mut empty, mut has_abs, mut abs, false, mut wrote_world)
+            let empty_pb: RsPortBusSync = RsPortBusSync.new()
+            let ok: bool = rhk_save_world_blob_tracked(mut empty, mut has_abs, mut abs, [], empty_pb, false, mut wrote_world)
             if ok || wrote_world {
                 let (sf_len, sf_hash): (u64, u64) = rhk_sf_digest(empty.world.ext_withdrawal_shortfalls.view_of())
                 let _gen: u64 = rhk_create_live_box(move empty, true, !ok)

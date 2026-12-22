@@ -1786,12 +1786,15 @@ test "rs_hot_box_caches_ram_and_flushes_on_save_and_shutdown" {
         assert on_server_tick() == 4u64
         assert rs_live_state_snapshot().world_tick == 4u64
 
-        // Clearing Save blobs and calling on_world_load invalidates stale box cleanly.
+        // Clearing Save blobs and calling on_world_load replaces stale box with a fresh Absent box.
+        let prev_gen: u64 = rs_live_state_snapshot().generation
         std.sync.Shared.with_mutex<marrow.SimState, ()>(sim_a, |mut s: marrow.SimState| {
             s.save_blobs.clear()
         })
         assert !on_world_load()
-        assert !rs_live_state_snapshot().present
+        let s_abs: RsLiveSnapshot = rs_live_state_snapshot()
+        assert s_abs.present && !s_abs.has_world && !s_abs.dirty
+        assert s_abs.world_tick == 0u64 && s_abs.node_count == 0u32 && s_abs.generation > prev_gen
     }
 }
 
@@ -1910,6 +1913,7 @@ test "rs_live_hooks_crafter_6mode_acm_clicks_portable_refcount_and_color_masks" 
             absorbed_rssf: [0u8; 32]
             portbus: RsPortBusSync.new()
             recipes_loaded: false
+            clot_recipe_ids: Vec.new<u32>()
             tags_loaded: false
             prev_esc_down: false
             active_handheld_pid: 1u32
@@ -2102,6 +2106,7 @@ test "rs_v16_portable_grid_failed_save_relay_mask_and_ghost_eof" {
         absorbed_rssf: [0u8; 32]
         portbus: RsPortBusSync.new()
         recipes_loaded: false
+        clot_recipe_ids: Vec.new<u32>()
         tags_loaded: false
         prev_esc_down: false
         active_handheld_pid: 1u32
@@ -7702,5 +7707,465 @@ test "rs_failed_deposit_external_overflow_rolls_back_and_preserves_prior" {
             }
             on_shutdown()
         }
+    }
+}
+
+priv fn rlh_t_build_static_mrc2(base_id: u32, count: u32) -> (craft.RecipeIndex, Vec<u8>) {
+    let idx: craft.RecipeIndex = craft.RecipeIndex.new()
+    let i: u32 = 0u32
+    while i < count {
+        let rid: u32 = base_id + i
+        let in_key: u64 = content.canonical_parse_hash("minecraft:static_input_${rid}")
+        let out_key: u64 = content.canonical_parse_hash("minecraft:static_output_${rid}")
+        let ins: [craft.Ingredient; 2] = [
+            craft.Ingredient.item(in_key, 1i64),
+            craft.Ingredient.item(in_key ^ 0x55AAu64, 2i64),
+        ]
+        let outs: [craft.Output; 1] = [craft.Output.guaranteed(out_key, 1i64)]
+        let _: u32 = craft.RecipeIndex.add_recipe(
+            mut idx,
+            rid,
+            craft.RecipeKind.Shaped,
+            0u32,
+            0u32,
+            0i64,
+            0i16,
+            ins,
+            outs,
+            "minecraft:static_recipe_entry_${rid}",
+        )
+        i += 1u32
+    }
+    craft.RecipeIndex.build(mut idx)
+    let b: craft.MrcpBuilder = craft.MrcpBuilder.from_recipe_index(idx)
+    let raw: Vec<u8> = craft.MrcpBuilder.finish(move b)
+    (move idx, move raw)
+}
+
+test "rs_live_hooks_absent_load_hydrates_clot_and_excludes_static_recipes_from_save" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = rlh_t_sim_new(640i32, 360i32)
+    defer marrow.sim_close(move sim)
+
+    let static_base: u32 = 100u32
+    let static_count: u32 = 256u32
+    let (static_idx, mrc2_raw): (craft.RecipeIndex, Vec<u8>) = rlh_t_build_static_mrc2(static_base, static_count)
+    let mcnt_raw: Vec<u8> = build_rs_content_pack()
+    marrow.sim_set_clot_section(sim, RHK_CLOT_SEC_RECIPES, move mrc2_raw)
+    marrow.sim_set_clot_section(sim, RHK_CLOT_SEC_CONTENT, move mcnt_raw)
+
+    let wkey: u64 = rhk_world_blob_key()
+    let pat_a: u32 = 90_001u32
+    let pat_b: u32 = 90_002u32
+    let in_a: u64 = content.canonical_parse_hash("minecraft:iron_ingot")
+    let out_a: u64 = content.canonical_parse_hash("minecraft:iron_block")
+    let in_b: u64 = content.canonical_parse_hash("minecraft:gold_ingot")
+    let out_b: u64 = content.canonical_parse_hash("minecraft:gold_block")
+
+    // Verify encode_rs_mtlv_excluding_recipes accepts unsorted exclusion lists and leaves kept patterns intact.
+    let filter_st: RsLiveState = RsLiveState.new()
+    assert encode_pattern(
+        mut filter_st.world,
+        102u32,
+        PatternMode.Crafting,
+        [craft.Ingredient.item(in_a, 1i64)],
+        [craft.Output.guaranteed(out_a, 1i64)],
+        "static_102",
+    ).is_some()
+    assert encode_pattern(
+        mut filter_st.world,
+        100u32,
+        PatternMode.Crafting,
+        [craft.Ingredient.item(in_a, 2i64)],
+        [craft.Output.guaranteed(out_a, 1i64)],
+        "static_100",
+    ).is_some()
+    assert encode_pattern(
+        mut filter_st.world,
+        pat_a,
+        PatternMode.Crafting,
+        [craft.Ingredient.item(in_a, 9i64)],
+        [craft.Output.guaranteed(out_a, 1i64)],
+        "player_a",
+    ).is_some()
+    let unsorted_excl: [u32; 2] = [102u32, 100u32]
+    let sorted_excl: [u32; 2] = [100u32, 102u32]
+    let tlv_u: Vec<u8> = match (try encode_rs_mtlv_excluding_recipes(filter_st, unsorted_excl)) {
+        .Ok(v) => move v,
+        .Err(_) => { assert false; Vec.new<u8>() },
+    }
+    let tlv_s: Vec<u8> = match (try encode_rs_mtlv_excluding_recipes(filter_st, sorted_excl)) {
+        .Ok(v) => move v,
+        .Err(_) => { assert false; Vec.new<u8>() },
+    }
+    assert std.bytes.eq(tlv_u.view_of(), tlv_s.view_of())
+    let dec_f: RsLiveState = match (try decode_rs_mtlv(tlv_u.view_of())) {
+        .Ok(v) => move v,
+        .Err(_) => { assert false; RsLiveState.new() },
+    }
+    assert dec_f.world.recipes.recipes.len() == 1u64
+    assert craft.RecipeIndex.find_by_id(dec_f.world.recipes, pat_a).is_some()
+
+    provide { marrow.SimHostV2(sim) } {
+        // 1. Fresh world: on_init hydrates recipes, then Absent on_world_load keeps .clot data hydrated.
+        on_init()
+        assert rs_hooks_recipe_count() == static_count.to_u64()
+        assert !on_world_load()
+        let snap0: RsLiveSnapshot = rs_live_state_snapshot()
+        assert snap0.present && !snap0.has_world && !snap0.dirty && snap0.world_tick == 0u64
+        assert rs_hooks_recipe_count() == static_count.to_u64()
+        match rhk_try_claim_existing() {
+            .Ready { handle, persisted, slot } => {
+                let bv: RhkLiveBox = move slot
+                assert bv.world_status == RhkWorldStatus.Absent
+                assert bv.clot_recipe_ids.len() == static_count.to_u64()
+                assert RsGridMetaTable.len(bv.state.grid.meta) > 0u64
+                rhk_release_live_box(handle, persisted, move bv)
+            }
+            _ => assert false,
+        }
+
+        // 2. First save excludes all 256 static .clot recipes from tag 3 and stays compact.
+        assert on_world_save()
+        let blob1: Vec<u8> = rlh_t_v38_blob_snapshot(sim, wkey)
+        assert blob1.len() > 0u64 && blob1.len() < 1024u64
+        let dec1: RsLiveState = match (try decode_rs_live_save(blob1.view_of())) {
+            .Ok(v) => move v,
+            .Err(_) => { assert false; RsLiveState.new() },
+        }
+        assert dec1.world.recipes.recipes.len() == 0u64
+        assert rs_hooks_recipe_count() == static_count.to_u64()
+
+        // 3. Add two player-authored patterns and save: only those two persist in tag 3.
+        match rhk_try_claim_existing() {
+            .Ready { handle, persisted, slot } => {
+                let bv: RhkLiveBox = move slot
+                assert encode_pattern(
+                    mut bv.state.world,
+                    pat_a,
+                    PatternMode.Crafting,
+                    [craft.Ingredient.item(in_a, 9i64)],
+                    [craft.Output.guaranteed(out_a, 1i64)],
+                    "player_iron_block",
+                ).is_some()
+                assert encode_pattern(
+                    mut bv.state.world,
+                    pat_b,
+                    PatternMode.Processing,
+                    [craft.Ingredient.item(in_b, 9i64)],
+                    [craft.Output.guaranteed(out_b, 1i64)],
+                    "player_gold_block",
+                ).is_some()
+                bv.dirty = true
+                rhk_release_live_box(handle, persisted, move bv)
+            }
+            _ => assert false,
+        }
+        assert on_world_save()
+        let blob2: Vec<u8> = rlh_t_v38_blob_snapshot(sim, wkey)
+        assert blob2.len() < blob1.len() + 512u64
+        let dec2: RsLiveState = match (try decode_rs_live_save(blob2.view_of())) {
+            .Ok(v) => move v,
+            .Err(_) => { assert false; RsLiveState.new() },
+        }
+        assert dec2.world.recipes.recipes.len() == 2u64
+        assert craft.RecipeIndex.find_by_id(dec2.world.recipes, pat_a).is_some()
+        assert craft.RecipeIndex.find_by_id(dec2.world.recipes, pat_b).is_some()
+        assert craft.RecipeIndex.find_by_id(dec2.world.recipes, static_base).is_none()
+
+        // 4. Rejoin + tick + save keeps all 258 recipes in RAM while keeping tag 3 compact.
+        reset_rs_live_state()
+        on_init()
+        assert on_world_load()
+        assert rs_hooks_recipe_count() == (static_count + 2u32).to_u64()
+        assert on_server_tick() == 1u64
+        assert on_world_save()
+        let blob3: Vec<u8> = rlh_t_v38_blob_snapshot(sim, wkey)
+        assert blob3.len() <= blob2.len() + 64u64
+        let dec3: RsLiveState = match (try decode_rs_live_save(blob3.view_of())) {
+            .Ok(v) => move v,
+            .Err(_) => { assert false; RsLiveState.new() },
+        }
+        assert dec3.world.recipes.recipes.len() == 2u64
+
+        // Shutdown dirty flush also omits static .clot recipes.
+        assert on_server_tick() == 2u64
+        on_shutdown()
+        let blob_sd: Vec<u8> = rlh_t_v38_blob_snapshot(sim, wkey)
+        assert blob_sd.len() <= blob2.len() + 64u64
+
+        // 5. Legacy save containing all 256 static recipes + pat_a loads cleanly and shrinks on next save.
+        let legacy: RsLiveState = RsLiveState.new()
+        legacy.world.recipes = move static_idx
+        assert encode_pattern(
+            mut legacy.world,
+            pat_a,
+            PatternMode.Crafting,
+            [craft.Ingredient.item(in_a, 9i64)],
+            [craft.Output.guaranteed(out_a, 1i64)],
+            "player_iron_block",
+        ).is_some()
+        assert rs_hooks_world_save(legacy)
+        let legacy_blob: Vec<u8> = rlh_t_v38_blob_snapshot(sim, wkey)
+        assert legacy_blob.len() > blob2.len() + 2048u64
+
+        assert on_world_load()
+        assert rs_hooks_recipe_count() == (static_count + 1u32).to_u64()
+        assert on_server_tick() == 1u64
+        assert on_world_save()
+        let shrunk_blob: Vec<u8> = rlh_t_v38_blob_snapshot(sim, wkey)
+        assert shrunk_blob.len() <= blob2.len() + 64u64
+        let dec_shrunk: RsLiveState = match (try decode_rs_live_save(shrunk_blob.view_of())) {
+            .Ok(v) => move v,
+            .Err(_) => { assert false; RsLiveState.new() },
+        }
+        assert dec_shrunk.world.recipes.recipes.len() == 1u64
+        assert craft.RecipeIndex.find_by_id(dec_shrunk.world.recipes, pat_a).is_some()
+        on_shutdown()
+    }
+}
+
+test "rs_live_hooks_escape_single_tick_tap_and_held_edge" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = rlh_t_sim_new(640i32, 360i32)
+    defer marrow.sim_close(move sim)
+
+    provide { marrow.SimHostV2(sim) } {
+        on_init()
+        assert on_world_save()
+        assert on_world_load()
+
+        // 1. Single-tick Escape tap (key_down == false, key_just_pressed == true) closes active screen in on_client_tick.
+        match rhk_try_claim_existing() {
+            .Ready { handle, persisted, slot } => {
+                let bv: RhkLiveBox = move slot
+                let _: u32 = RsLiveState.open_screen(mut bv.state, RsActiveScreen.Grid)
+                rhk_sync_active_screen_cfg_with(bv.state, bv.ui_state)
+                rhk_release_live_box(handle, persisted, move bv)
+            }
+            _ => assert false,
+        }
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.gui_screen_open = true
+            s.cursor_grabbed = false
+        })
+        marrow.sim_tap_key(sim, marrow.KEY_ESCAPE)
+        assert !marrow.Input.key_down(marrow.KEY_ESCAPE)
+        assert marrow.Input.key_just_pressed(marrow.KEY_ESCAPE)
+        assert on_client_tick()
+        assert rs_live_state_snapshot().active_screen_id == 0u16
+        assert marrow.Save.cfg_get(RS_CFG_ACTIVE_SCREEN, "") == "0"
+        assert std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+            !s.gui_screen_open && s.cursor_grabbed
+        })
+        marrow.sim_advance_frame(sim)
+        assert !on_client_tick()
+
+        // 2. Single-tick Escape tap also closes an active screen when polled in on_hud_2d.
+        match rhk_try_claim_existing() {
+            .Ready { handle, persisted, slot } => {
+                let bv: RhkLiveBox = move slot
+                let _: u32 = RsLiveState.open_screen(mut bv.state, RsActiveScreen.Grid)
+                rhk_sync_active_screen_cfg_with(bv.state, bv.ui_state)
+                rhk_release_live_box(handle, persisted, move bv)
+            }
+            _ => assert false,
+        }
+        marrow.sim_tap_key(sim, marrow.KEY_ESCAPE)
+        assert !on_hud_2d()
+        assert rs_live_state_snapshot().active_screen_id == 0u16
+        assert marrow.Save.cfg_get(RS_CFG_ACTIVE_SCREEN, "") == "0"
+        marrow.sim_advance_frame(sim)
+
+        // 3. Consecutive single-tick taps on adjacent frames dismiss overlay first, then underlying Grid.
+        match rhk_try_claim_existing() {
+            .Ready { handle, persisted, slot } => {
+                let bv: RhkLiveBox = move slot
+                let _: u32 = RsLiveState.open_screen(mut bv.state, RsActiveScreen.Grid)
+                bv.ui_state.overlay = RsGuiSdkOverlay.AutocraftingPreview
+                rhk_sync_active_screen_cfg_with(bv.state, bv.ui_state)
+                rhk_release_live_box(handle, persisted, move bv)
+            }
+            _ => assert false,
+        }
+        marrow.sim_tap_key(sim, marrow.KEY_ESCAPE)
+        assert on_client_tick()
+        match rhk_try_claim_existing() {
+            .Ready { handle, persisted, slot } => {
+                let bv: RhkLiveBox = move slot
+                assert bv.ui_state.overlay == RsGuiSdkOverlay.None
+                assert bv.state.active_screen == RsActiveScreen.Grid
+                rhk_release_live_box(handle, persisted, move bv)
+            }
+            _ => assert false,
+        }
+        marrow.sim_advance_frame(sim)
+        marrow.sim_tap_key(sim, marrow.KEY_ESCAPE)
+        assert on_client_tick()
+        assert rs_live_state_snapshot().active_screen_id == 0u16
+        marrow.sim_advance_frame(sim)
+
+        // 4. Held Escape fires only once across ticks and frames (even before prev_keys_down advances).
+        match rhk_try_claim_existing() {
+            .Ready { handle, persisted, slot } => {
+                let bv: RhkLiveBox = move slot
+                let _: u32 = RsLiveState.open_screen(mut bv.state, RsActiveScreen.Grid)
+                bv.ui_state.overlay = RsGuiSdkOverlay.AutocraftingPreview
+                rhk_sync_active_screen_cfg_with(bv.state, bv.ui_state)
+                rhk_release_live_box(handle, persisted, move bv)
+            }
+            _ => assert false,
+        }
+        marrow.sim_set_key(sim, marrow.KEY_ESCAPE, true)
+        assert on_client_tick()
+        assert !on_client_tick()
+        marrow.sim_advance_frame(sim)
+        assert !on_client_tick()
+        match rhk_try_claim_existing() {
+            .Ready { handle, persisted, slot } => {
+                let bv: RhkLiveBox = move slot
+                assert bv.ui_state.overlay == RsGuiSdkOverlay.None
+                assert bv.state.active_screen == RsActiveScreen.Grid
+                rhk_release_live_box(handle, persisted, move bv)
+            }
+            _ => assert false,
+        }
+        marrow.sim_set_key(sim, marrow.KEY_ESCAPE, false)
+        assert !on_client_tick()
+        marrow.sim_advance_frame(sim)
+        marrow.sim_set_key(sim, marrow.KEY_ESCAPE, true)
+        assert on_client_tick()
+        assert rs_live_state_snapshot().active_screen_id == 0u16
+        marrow.sim_set_key(sim, marrow.KEY_ESCAPE, false)
+        assert !on_client_tick()
+        marrow.sim_advance_frame(sim)
+
+        // 5. Lingering same-frame tap latch on key release does not dismiss a second layer.
+        match rhk_try_claim_existing() {
+            .Ready { handle, persisted, slot } => {
+                let bv: RhkLiveBox = move slot
+                let _: u32 = RsLiveState.open_screen(mut bv.state, RsActiveScreen.Grid)
+                bv.ui_state.overlay = RsGuiSdkOverlay.AutocraftingPreview
+                rhk_sync_active_screen_cfg_with(bv.state, bv.ui_state)
+                rhk_release_live_box(handle, persisted, move bv)
+            }
+            _ => assert false,
+        }
+        marrow.sim_set_key(sim, marrow.KEY_ESCAPE, true)
+        marrow.sim_tap_key(sim, marrow.KEY_ESCAPE)
+        assert on_client_tick()
+        marrow.sim_set_key(sim, marrow.KEY_ESCAPE, false)
+        assert !on_client_tick()
+        match rhk_try_claim_existing() {
+            .Ready { handle, persisted, slot } => {
+                let bv: RhkLiveBox = move slot
+                assert bv.ui_state.overlay == RsGuiSdkOverlay.None
+                assert bv.state.active_screen == RsActiveScreen.Grid
+                rhk_release_live_box(handle, persisted, move bv)
+            }
+            _ => assert false,
+        }
+        marrow.sim_advance_frame(sim)
+        on_shutdown()
+    }
+}
+
+test "rs_live_hooks_portbus_raw_stock_tag28_roundtrip_and_hydration" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = rlh_t_sim_new(640i32, 360i32)
+    defer marrow.sim_close(move sim)
+
+    let raw_hash: u64 = 0xB2E6_3AF1_F35C_62B1u64
+    let .Some(item_bits) = content.canonical_to_resource_key_bits(
+        content.CanonicalKey.new(content.RES_KIND_ITEM, raw_hash),
+        0u32,
+    ) else { assert false; return }
+    let payload: [u8; 33] = [0u8; 33]
+    wire.put_u32_le(mut payload, 0u64, 1u32)
+    wire.put_u64_le(mut payload, 4u64, item_bits)
+    wire.put_u64_le(mut payload, 12u64, raw_hash)
+    wire.put_u32_le(mut payload, 20u64, 0u32)
+    wire.put_i64_le(mut payload, 24u64, 12i64)
+    payload[32u64] = marrow.PORT_DOMAIN_ITEM
+
+    provide { marrow.SimHostV2(sim) } {
+        on_init()
+        assert !on_world_load()
+        match rhk_try_claim_existing() {
+            .Ready { handle, persisted, slot } => {
+                let bv: RhkLiveBox = move slot
+                let dec_n: u32 = match (try rs_decode_portbus_raw_stock(payload, mut bv.portbus)) {
+                    .Ok(n) => n,
+                    .Err(_) => { assert false; 0u32 },
+                }
+                assert dec_n == 1u32
+                bv.dirty = true
+                rhk_release_live_box(handle, persisted, move bv)
+            }
+            _ => assert false,
+        }
+        assert on_world_save()
+
+        // Reload via on_world_load restores PortBus raw stock before first tick.
+        reset_rs_live_state()
+        assert on_world_load()
+        match rhk_try_claim_existing() {
+            .Ready { handle, persisted, slot } => {
+                let bv: RhkLiveBox = move slot
+                assert RsPortBusSync.raw_stock_count(bv.portbus) == 1u64
+                rhk_release_live_box(handle, persisted, move bv)
+            }
+            _ => assert false,
+        }
+
+        // Lazy hydration via on_server_tick also restores PortBus raw stock before rs_step_portbus_io.
+        reset_rs_live_state()
+        assert on_server_tick() == 1u64
+        match rhk_try_claim_existing() {
+            .Ready { handle, persisted, slot } => {
+                let bv: RhkLiveBox = move slot
+                assert RsPortBusSync.raw_stock_count(bv.portbus) == 1u64
+                rhk_release_live_box(handle, persisted, move bv)
+            }
+            _ => assert false,
+        }
+
+        // Corrupt tag 28 payload causes on_world_load to fail cleanly.
+        let empty_tlv: Vec<u8> = match (try encode_rs_mtlv(RsLiveState.new())) {
+            .Ok(v) => move v,
+            .Err(_) => { assert false; Vec.new<u8>() },
+        }
+        let body_end: u64 = empty_tlv.len() - save.TLV_FOOTER_BYTES
+        let bad_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(empty_tlv.len() + 10u64)
+        bad_buf.push_bytes(empty_tlv.view_of()[0u64..body_end])
+        let bad_pay: [u8; 3] = [1u8, 0u8, 0u8]
+        rhk_append_mtlv_bytes_tag(mut bad_buf, RS_MTLV_TAG_PORTBUS_RAW_STOCK, bad_pay)
+        let crc: u32 = std.hash.crc32(bad_buf.view_of())
+        let ftr: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut ftr, 0u64, crc)
+        bad_buf.push_bytes(ftr)
+        let bad_tlv: Vec<u8> = std.bytes.Bytes.into_vec(move bad_buf)
+        let bad_env: Vec<u8> = match (try save.encode_world_save_envelope(RS_MOD_ID, RS_MTLV_ENVELOPE_VERSION, 0u64, bad_tlv.view_of(), true)) {
+            .Ok(v) => move v,
+            .Err(_) => { assert false; Vec.new<u8>() },
+        }
+        assert marrow.Save.save_blob(rhk_world_blob_key(), bad_env.view_of())
+        assert !on_world_load()
+        assert !rs_live_state_snapshot().present
+
+        // Duplicate tag 28 also fails cleanly.
+        let dup_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(empty_tlv.len() + 80u64)
+        dup_buf.push_bytes(empty_tlv.view_of()[0u64..body_end])
+        rhk_append_mtlv_bytes_tag(mut dup_buf, RS_MTLV_TAG_PORTBUS_RAW_STOCK, payload)
+        rhk_append_mtlv_bytes_tag(mut dup_buf, RS_MTLV_TAG_PORTBUS_RAW_STOCK, payload)
+        let crc2: u32 = std.hash.crc32(dup_buf.view_of())
+        let ftr2: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut ftr2, 0u64, crc2)
+        dup_buf.push_bytes(ftr2)
+        let dup_tlv: Vec<u8> = std.bytes.Bytes.into_vec(move dup_buf)
+        let dup_env: Vec<u8> = match (try save.encode_world_save_envelope(RS_MOD_ID, RS_MTLV_ENVELOPE_VERSION, 0u64, dup_tlv.view_of(), true)) {
+            .Ok(v) => move v,
+            .Err(_) => { assert false; Vec.new<u8>() },
+        }
+        assert marrow.Save.save_blob(rhk_world_blob_key(), dup_env.view_of())
+        assert !on_world_load()
+        assert !rs_live_state_snapshot().present
     }
 }
