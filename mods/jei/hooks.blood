@@ -324,6 +324,66 @@ priv fn jhk_is_hud_idle_hidden(
 }
 
 @budget(max_heap_allocs: 0)
+priv fn jhk_is_search_visible(
+    visible: bool,
+    modal_open: bool,
+    config_open: bool,
+    host_screen_open: bool,
+    always_show: bool,
+    in_world: bool,
+    hud_hidden: bool,
+) -> bool {
+    if hud_hidden || !visible || config_open {
+        return false
+    }
+    !jhk_is_hud_idle_hidden(visible, modal_open, config_open, host_screen_open, always_show, in_world)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn jhk_is_surface_interactive(
+    visible: bool,
+    modal_open: bool,
+    config_open: bool,
+    host_screen_open: bool,
+    always_show: bool,
+    in_world: bool,
+    hud_hidden: bool,
+) -> bool {
+    if hud_hidden || config_open {
+        return false
+    }
+    !jhk_is_hud_idle_hidden(visible, modal_open, config_open, host_screen_open, always_show, in_world)
+}
+
+priv fn jhk_clear_hover_on_box(mut box_val: JhkLiveBox) -> bool {
+    if box_val.state.state.hovered_key == 0u64 && box_val.snap.hovered_key == 0u64 {
+        return false
+    }
+    box_val.state.state.hovered_key = 0u64
+    box_val.snap.hovered_key = 0u64
+    true
+}
+
+priv fn jhk_dismiss_search_focus(mut box_val: JhkLiveBox) -> bool {
+    let was_focused: bool = box_val.state.key_focus == KeyFocus.TextInput
+    let was_sdk: bool = box_val.sdk_search_owned
+    let was_key: bool = box_val.search_focus_from_key
+    let was_snap: bool = box_val.snap.search_focused
+    if !was_focused && !was_sdk && !was_key && !was_snap {
+        return false
+    }
+    if was_focused {
+        jh_blur_search(mut box_val.state)
+    } else if was_sdk || was_snap {
+        box_val.state.pending_blur_search = true
+    }
+    box_val.sdk_search_owned = false
+    box_val.search_focus_from_key = false
+    box_val.snap.search_focused = false
+    true
+}
+
+@budget(max_heap_allocs: 0)
 priv fn jhk_probe_clot_section_len(section_id: u8) -> i64 needs { marrow.DataV2 } {
     let probe: [u8; 0] = []
     marrow.DataV2.read_clot_section(section_id, mut probe)
@@ -822,6 +882,14 @@ priv struct JhkLiveBox {
     pub dag_bom_rows: Vec<JeiBaseSubtotal>
     /// `true` when `state.bookmark_subtotals` should be recomputed via `jei_refresh_bookmark_subtotals`.
     pub bookmark_bom_dirty: bool
+    /// XXH64 digest of the player stock snapshot used for the cached bookmark subtotals.
+    pub last_bookmark_stock_hash: u64
+    /// `true` once `last_bookmark_stock_hash` reflects a live player stock snapshot.
+    pub has_bookmark_stock_hash: bool
+    /// XXH64 digest of the player stock snapshot used for the cached DAG tree and BOM rows.
+    pub last_dag_stock_hash: u64
+    /// `true` once `last_dag_stock_hash` reflects a live player stock snapshot.
+    pub has_dag_stock_hash: bool
     /// Cached total page count from the most recent ingredient overlay build.
     pub last_overlay_total_pages: u32
     /// Cached total page count from the most recent recipe modal build.
@@ -989,6 +1057,10 @@ priv fn jhk_fresh_box(gen: u64) -> JhkLiveBox {
         dag_show_bom: false
         dag_bom_rows: Vec.new<JeiBaseSubtotal>()
         bookmark_bom_dirty: false
+        last_bookmark_stock_hash: 0u64
+        has_bookmark_stock_hash: false
+        last_dag_stock_hash: 0u64
+        has_dag_stock_hash: false
         last_overlay_total_pages: 0u32
         last_recipe_total_pages: 0u32
         last_recipe_per_page: 1u32
@@ -1900,6 +1972,40 @@ priv fn jhk_inspect_set_group_collapsed(group_idx: u32, collapsed: bool) needs {
         let box_val: JhkLiveBox = move slot
         let _: bool = BookmarkGroupBook.set_collapsed(mut box_val.state.bookmark_groups, group_idx, collapsed)
         jhk_release_live_box(handle, persisted, move box_val)
+    }
+}
+
+priv fn jhk_inspect_find_subtotal(rows: [JeiBaseSubtotal], key: u64) -> Option<(i64, i64)> {
+    let i: u64 = 0u64
+    while i < rows.len() {
+        if rows[i].key == key {
+            return .Some((rows[i].have, rows[i].needed))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn jhk_inspect_stock_totals(key: u64) -> (Option<(i64, i64)>, Option<(i64, i64)>, Option<i64>, i64) needs { marrow.Save } {
+    match jhk_try_claim_existing() {
+        .Ready { handle, persisted, slot } => {
+            let box_val: JhkLiveBox = move slot
+            let bom: Option<(i64, i64)> = jhk_inspect_find_subtotal(box_val.dag_bom_rows.view_of(), key)
+            let bmk: Option<(i64, i64)> = jhk_inspect_find_subtotal(box_val.state.bookmark_subtotals.view_of(), key)
+            let node_miss: Option<i64> = .None
+            let ni: u64 = 0u64
+            while ni < box_val.state.dag_nodes.len() {
+                if box_val.state.dag_nodes[ni].item_key == key {
+                    node_miss = .Some(box_val.state.dag_nodes[ni].missing)
+                    break
+                }
+                ni += 1u64
+            }
+            let total_miss: i64 = box_val.state.dag_modal.missing_total
+            jhk_release_live_box(handle, persisted, move box_val)
+            (bom, bmk, node_miss, total_miss)
+        }
+        _ => (.None, .None, .None, 0i64),
     }
 }
 
@@ -2896,19 +3002,131 @@ priv fn jhk_move_last_group_entry_to_front(mut st: JeiRuntimeState) {
     }
 }
 
-priv fn jhk_refresh_bookmark_bom(mut box_val: JhkLiveBox) {
+priv fn jhk_resolve_local_player_id(preferred: u64) -> Option<u32> needs { marrow.WorldRead } {
+    let ids: [u32; 64] = [0u32; 64]
+    let n: u32 = marrow.WorldRead.player_list(mut ids)
+    let lim: u64 = if n.to_u64() < ids.len() { n.to_u64() } else { ids.len() }
+    if lim == 0u64 {
+        return .None
+    }
+    let pref_u32: u32 = (preferred & 0xFFFF_FFFFu64).to_u32()
+    if pref_u32 != 0u32 {
+        let i: u64 = 0u64
+        while i < lim {
+            if ids[i] == pref_u32 {
+                return .Some(pref_u32)
+            }
+            i += 1u64
+        }
+    }
+    .Some(ids[0u64])
+}
+
+priv fn jhk_resolve_stock_key(catalog: JeiCatalog, slot_bits: u64) -> u64 {
+    if slot_bits == 0u64 {
+        return 0u64
+    }
+    if JeiCatalog.find_by_key(catalog, slot_bits).is_some() {
+        return slot_bits
+    }
+    if (slot_bits & 0xFFFF_FFFFu64) == 0u64 && resource.key_is_valid(resource.key_from_bits(slot_bits)) {
+        let i: u64 = 0u64
+        let n: u64 = catalog.entries.len()
+        while i < n {
+            let ck: u64 = catalog.entries[i].key
+            if jhk_slot_matches_key(slot_bits, ck) {
+                return ck
+            }
+            i += 1u64
+        }
+    }
+    slot_bits
+}
+
+priv fn jhk_player_stock_fingerprint(preferred: u64) -> u64 needs { marrow.WorldRead } {
+    let buf: [u8; 581] = [0u8; 581]
+    if jhk_resolve_local_player_id(preferred) is .Some(pid) {
+        buf[0u64] = 1u8
+        std.bytes.store_u32_le_slice(mut buf, 1u64, pid)
+        let s: u16 = 0u16
+        while s < UTILITY_PLAYER_INV_SLOTS {
+            let cur: marrow.StackHandle = marrow.WorldRead.player_slot_get(pid, s)
+            if !marrow.stack_handle_is_empty(cur) && cur.key.bits != 0u64 && cur.amount > 0i64 {
+                let off: u64 = 5u64 + s.to_u64() * 16u64
+                std.bytes.store_u64_le_slice(mut buf, off, cur.key.bits)
+                std.bytes.store_u64_le_slice(mut buf, off + 8u64, cur.amount.to_u64())
+            }
+            s += 1u16
+        }
+    }
+    std.hash.xxh64(buf, 0u64)
+}
+
+priv fn jhk_snapshot_live_stock(st: JeiRuntimeState) -> (Vec<(u64, i64)>, u64) needs { marrow.WorldRead } {
+    let buf: [u8; 581] = [0u8; 581]
+    let out: Vec<(u64, i64)> = Vec.new<(u64, i64)>()
+    if jhk_resolve_local_player_id(st.active_player_id) is .Some(pid) {
+        buf[0u64] = 1u8
+        std.bytes.store_u32_le_slice(mut buf, 1u64, pid)
+        let s: u16 = 0u16
+        while s < UTILITY_PLAYER_INV_SLOTS {
+            let cur: marrow.StackHandle = marrow.WorldRead.player_slot_get(pid, s)
+            if !marrow.stack_handle_is_empty(cur) && cur.key.bits != 0u64 && cur.amount > 0i64 {
+                let off: u64 = 5u64 + s.to_u64() * 16u64
+                std.bytes.store_u64_le_slice(mut buf, off, cur.key.bits)
+                std.bytes.store_u64_le_slice(mut buf, off + 8u64, cur.amount.to_u64())
+                let rk: u64 = jhk_resolve_stock_key(st.catalog, cur.key.bits)
+                if rk != 0u64 {
+                    out.push((rk, cur.amount))
+                }
+            }
+            s += 1u16
+        }
+    }
+    let n: u64 = out.len()
+    if n > 1u64 {
+        cc_sort_bag(mut out)
+        let w: u64 = 0u64
+        let r: u64 = 1u64
+        while r < n {
+            if out[r].0 == out[w].0 {
+                out[w] = (out[w].0, resource.sat_add_i64(out[w].1, out[r].1))
+            } else {
+                w += 1u64
+                out[w] = out[r]
+            }
+            r += 1u64
+        }
+        cc_truncate_bag(mut out, w + 1u64)
+    }
+    let fp: u64 = std.hash.xxh64(buf, 0u64)
+    (move out, fp)
+}
+
+priv fn jhk_refresh_bookmark_bom_with_stock(mut box_val: JhkLiveBox, stock: [(u64, i64)], stock_fp: u64) {
     box_val.bookmark_bom_dirty = false
+    box_val.last_bookmark_stock_hash = stock_fp
+    box_val.has_bookmark_stock_hash = true
     if !jhk_groups_have_data(box_val.state.bookmark_groups) {
         box_val.state.bookmark_subtotals.clear()
         box_val.state.bookmark_energy_fe = 0i64
         return
     }
-    let empty_stock: Vec<resource.StorageLedger> = Vec.new<resource.StorageLedger>()
-    let _: BookmarkCalcRollup = jei_refresh_bookmark_subtotals(
-        mut box_val.state,
-        empty_stock.view_of(),
+    let gu: u64 = box_val.state.bookmark_groups.active_group.to_u64()
+    if gu >= box_val.state.bookmark_groups.groups.len() {
+        box_val.state.bookmark_subtotals.clear()
+        box_val.state.bookmark_energy_fe = 0i64
+        return
+    }
+    let rollup: BookmarkCalcRollup = compute_bookmark_subtotals_with_stock(
+        box_val.state.bookmark_groups.groups[gu].entries.view_of(),
+        box_val.state.recipes,
+        box_val.state.tags,
+        stock,
         CALC_DEFAULT_MAX_STEPS,
     )
+    box_val.state.bookmark_subtotals = rollup_to_base_subtotals(rollup, box_val.state.catalog)
+    box_val.state.bookmark_energy_fe = rollup.total_energy_fe
 }
 
 priv fn jhk_active_recipe_info(st: JeiRuntimeState) -> (u32, u64, str, str) {
@@ -3028,9 +3246,7 @@ priv fn jhk_queue_cheat_give(
     } else {
         0u32
     }
-    let ck: content.CanonicalKey = content.CanonicalKey.new(eff_kind, key)
     if hotbar_slot is .Some(slot) {
-        let .Some(bits) = content.canonical_to_resource_key_bits(ck, 0u32) else { return false }
         let flags: CheatHotbarFlags = CheatHotbarFlags {
             cheat_enabled: jh_cheat_enabled(box_val.state)
             hotbar_hotkeys_enabled: box_val.config.cheat_to_hotbar
@@ -3038,7 +3254,7 @@ priv fn jhk_queue_cheat_give(
         let key_code: u32 = marrow.KEY_1 + slot.to_u32()
         if cheat_hotbar_give_request(
             key_code,
-            bits,
+            key,
             eff_kind,
             eff_meta,
             count,
@@ -3051,25 +3267,24 @@ priv fn jhk_queue_cheat_give(
         return false
     }
     if eff_meta != 0u32 || box_val.config.give_mode == .MousePickup {
-        if content.canonical_to_resource_key_bits(ck, 0u32) is .Some(bits) {
-            let base_req: CheatGiveRequest = CheatGiveRequest.new(bits, count, box_val.config.give_mode)
-            let typed: CheatGiveRequest = CheatGiveRequest.with_subtype(base_req, eff_kind, eff_meta)
-            box_val.pending_give_ex.push(CheatGiveRequest.clamped(typed, JHK_MAX_STACK_SIZE.to_u8()))
-            return true
-        }
+        let base_req: CheatGiveRequest = CheatGiveRequest.new(key, count, box_val.config.give_mode)
+        let typed: CheatGiveRequest = CheatGiveRequest.with_subtype(base_req, eff_kind, eff_meta)
+        box_val.pending_give_ex.push(CheatGiveRequest.clamped(typed, JHK_MAX_STACK_SIZE.to_u8()))
+        return true
     }
     jh_queue_utility(mut box_val.state, UtilityAction.GiveItem(key, count))
     true
 }
 
-priv fn jhk_open_dag_tree(
+priv fn jhk_open_dag_tree_with_stock(
     mut box_val: JhkLiveBox,
     recipe_id: u32,
     output_key: u64,
     multiplier: i64,
+    stock: [(u64, i64)],
+    stock_fp: u64,
 ) -> bool {
     let eff_mul: i64 = if multiplier < 1i64 { 1i64 } else { multiplier }
-    let empty_stock: Vec<resource.StorageLedger> = Vec.new<resource.StorageLedger>()
     let eff_rid: u32 = recipe_id
     let eff_key: u64 = output_key
     let opened: bool = false
@@ -3081,9 +3296,9 @@ priv fn jhk_open_dag_tree(
         eff_rid = arid
         eff_key = akey
         if eff_mul == 1i64 {
-            opened = jei_open_dag_modal_for_active(mut box_val.state, empty_stock.view_of())
+            opened = dl_open_dag_modal_for_active_with_stock(mut box_val.state, stock)
         } else {
-            opened = jei_open_dag_modal_for_recipe(mut box_val.state, eff_rid, eff_key, eff_mul, empty_stock.view_of())
+            opened = dl_open_dag_modal_for_recipe_with_stock(mut box_val.state, eff_rid, eff_key, eff_mul, stock)
         }
     } else {
         if eff_rid == 0u32 {
@@ -3093,7 +3308,7 @@ priv fn jhk_open_dag_tree(
                 return false
             }
         }
-        opened = jei_open_dag_modal_for_recipe(mut box_val.state, eff_rid, eff_key, eff_mul, empty_stock.view_of())
+        opened = dl_open_dag_modal_for_recipe_with_stock(mut box_val.state, eff_rid, eff_key, eff_mul, stock)
     }
     if !opened {
         return false
@@ -3101,12 +3316,13 @@ priv fn jhk_open_dag_tree(
     if eff_key == 0u64 && box_val.state.dag_nodes.len() > 0u64 {
         eff_key = box_val.state.dag_nodes[0u64].item_key
     }
-    let calc: CalcResult = compute_calc(
+    let calc: CalcResult = cc_compute_with_stock(
         CalcPin { recipe_id: eff_rid, output_key: eff_key, multiplier: eff_mul },
         box_val.state.recipes,
         box_val.state.tags,
-        empty_stock.view_of(),
+        stock,
         CALC_DEFAULT_MAX_STEPS,
+        0u8,
     )
     let rollup: BookmarkCalcRollup = BookmarkCalcRollup {
         total_base: move calc.total_base
@@ -3124,7 +3340,19 @@ priv fn jhk_open_dag_tree(
     box_val.dag_output_key = eff_key
     box_val.dag_multiplier = eff_mul
     box_val.dag_bom_rows = rollup_to_base_subtotals(rollup, box_val.state.catalog)
+    box_val.last_dag_stock_hash = stock_fp
+    box_val.has_dag_stock_hash = true
     true
+}
+
+priv fn jhk_open_dag_tree(
+    mut box_val: JhkLiveBox,
+    recipe_id: u32,
+    output_key: u64,
+    multiplier: i64,
+) -> bool needs { marrow.WorldRead } {
+    let (stock, stock_fp): (Vec<(u64, i64)>, u64) = jhk_snapshot_live_stock(box_val.state)
+    jhk_open_dag_tree_with_stock(mut box_val, recipe_id, output_key, multiplier, stock.view_of(), stock_fp)
 }
 
 priv fn jhk_step_modal_category(mut st: JeiRuntimeState, forward: bool) -> bool {
@@ -3267,9 +3495,10 @@ priv fn jhk_dispatch_cfg_keybinds(
     cfg_rising: u64,
     mods: u8,
     scr_open: bool,
+    search_visible: bool,
     hovered: u64,
     now_ms: u64,
-) -> bool needs { marrow.Core, marrow.Save } {
+) -> bool needs { marrow.Core, marrow.WorldRead, marrow.Save } {
     let profile_changed: bool = false
     let gui_active: bool = scr_open || box_val.always_show || box_val.state.recipe_modal.visible || box_val.state.dag_modal.visible
     let i: u64 = 0u64
@@ -3299,7 +3528,7 @@ priv fn jhk_dispatch_cfg_keybinds(
                             box_val.sdk_search_owned = false
                         }
                     } else if i == JHK_KB_FOCUS_SEARCH {
-                        if box_val.state.state.visible && (gui_active || box_val.in_world) {
+                        if search_visible {
                             box_val.state.key_focus = KeyFocus.TextInput
                             box_val.search_focus_from_key = true
                             box_val.sdk_search_owned = false
@@ -3910,15 +4139,15 @@ priv fn jhk_apply_cheat_give_v2(
     if count <= 0i64 || key == 0u64 {
         return .InvalidRequest
     }
-    let ck: content.CanonicalKey = content.CanonicalKey.new(content.RES_KIND_ITEM, key)
-    let .Some(bits) = content.canonical_to_resource_key_bits(ck, 0u32) else {
-        return .InvalidRequest
-    }
     let (policy, caller): (ServerCheatPolicy, CheatCallerContext) = jhk_cheat_policy_and_caller(auth)
     let rem: i64 = if count > JHK_MAX_GIVE_COUNT { JHK_MAX_GIVE_COUNT } else { count }
     while rem > 0i64 {
         let take: i64 = if rem > JHK_MAX_STACK_SIZE { JHK_MAX_STACK_SIZE } else { rem }
-        let req: CheatGiveRequest = CheatGiveRequest.new(bits, take, .Inventory)
+        let req: CheatGiveRequest = CheatGiveRequest.with_subtype(
+            CheatGiveRequest.new(key, take, .Inventory),
+            content.RES_KIND_ITEM,
+            0u32,
+        )
         let reason: CheatDenyReason = apply_cheat_give(sender_id, req, JHK_MAX_STACK_SIZE.to_u8(), caller, policy)
         if reason != .None {
             return reason
@@ -4083,6 +4312,8 @@ pub fn on_init() needs { marrow.Core, marrow.Assets, marrow.DataV2, marrow.Save 
             box_val.dag_show_bom = false
             box_val.dag_bom_rows.clear()
             box_val.bookmark_bom_dirty = true
+            box_val.has_bookmark_stock_hash = false
+            box_val.has_dag_stock_hash = false
             box_val.last_overlay_total_pages = 0u32
             box_val.last_recipe_total_pages = 0u32
             box_val.last_recipe_per_page = 1u32
@@ -4145,7 +4376,7 @@ pub fn on_shutdown() needs { marrow.Core, marrow.Save } {
 /// Polls `marrow.Input` for rising-edge JEI keybinds (`Ctrl+O`, `R`, `U`, `A`,
 /// `Backspace`, `F7`, `F9`, `Escape`) and typed Unicode characters against the resident
 /// `std.hot` box in O(1) RAM without per-tick `MTLV` re-encode or snapshot blob writes.
-pub fn on_client_tick() needs { marrow.Core, marrow.Input, marrow.Assets, marrow.DataV2, marrow.Net, marrow.WorldWrite, marrow.Save } {
+pub fn on_client_tick() needs { marrow.Core, marrow.Input, marrow.Assets, marrow.DataV2, marrow.Net, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
     let now_ms: u64 = marrow.Core.wall_time_ns() / 1_000_000u64
     let _dt: f32 = marrow.Core.dt()
     let mods: u8 = marrow.Input.mods_mask()
@@ -4178,17 +4409,37 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Input, marrow.Assets, marrow
                 box_val.snap_dirty = true
             }
 
+            let always_show: bool = jhk_read_always_show(box_val.always_show)
+            box_val.always_show = always_show
+            let any_modal: bool = box_val.state.recipe_modal.visible || box_val.state.dag_modal.visible
             let hud_hidden: bool = jhk_cfg_is_truthy(marrow.Core.cfg_get_str(JHK_HUD_HIDDEN_CFG_KEY, ""))
-            let hover_cleared: bool = false
-            if hud_hidden {
-                if box_val.state.state.hovered_key != 0u64 {
-                    box_val.state.state.hovered_key = 0u64
-                    hover_cleared = true
-                }
-                if box_val.snap.hovered_key != 0u64 {
-                    box_val.snap.hovered_key = 0u64
-                    hover_cleared = true
-                }
+            let interactive_surface: bool = jhk_is_surface_interactive(
+                box_val.state.state.visible,
+                any_modal,
+                box_val.config_screen.open,
+                host_screen_open,
+                always_show,
+                in_world,
+                hud_hidden,
+            )
+            let search_visible: bool = jhk_is_search_visible(
+                box_val.state.state.visible,
+                any_modal,
+                box_val.config_screen.open,
+                host_screen_open,
+                always_show,
+                in_world,
+                hud_hidden,
+            )
+            let hover_cleared: bool = if !interactive_surface {
+                jhk_clear_hover_on_box(mut box_val)
+            } else {
+                false
+            }
+            let focus_cleared: bool = if !search_visible {
+                jhk_dismiss_search_focus(mut box_val)
+            } else {
+                false
             }
 
             let cur_mask: u16 = jhk_read_keys_mask()
@@ -4196,18 +4447,15 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Input, marrow.Assets, marrow
             let falling: u16 = box_val.prev_keys_mask & (cur_mask ^ 0xFFFFu16)
             let cur_cfg_mask: u64 = jhk_read_cfg_keys_mask(box_val.config)
             let cfg_rising: u64 = cur_cfg_mask & (box_val.prev_cfg_keys_mask ^ 0xFFFF_FFFF_FFFF_FFFFu64)
-            let want_hotbar: bool = !hud_hidden
+            let want_hotbar: bool = interactive_surface
                 && box_val.config.cheat_to_hotbar
                 && jh_cheat_enabled(box_val.state)
                 && box_val.state.key_focus != KeyFocus.TextInput
-                && !box_val.config_screen.open
             let cur_hb_mask: u16 = if want_hotbar { jhk_read_hotbar_keys_mask() } else { 0u16 }
             let hb_rising: u16 = cur_hb_mask & (box_val.prev_hotbar_keys_mask ^ 0xFFFFu16)
-            let want_edit: bool = !hud_hidden
-                && box_val.state.state.visible
+            let want_edit: bool = search_visible
                 && box_val.state.key_focus == KeyFocus.TextInput
                 && !box_val.sdk_search_owned
-                && !box_val.config_screen.open
             let cur_edit_mask: u16 = if want_edit { jhk_read_edit_keys_mask() } else { 0u16 }
             let edit_rising: u16 = cur_edit_mask & (box_val.prev_edit_keys_mask ^ 0xFFFFu16)
             let capturing: bool = !hud_hidden && box_val.config_screen.open && box_val.config_screen.listening_keybind >= 0i32
@@ -4216,9 +4464,8 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Input, marrow.Assets, marrow
             }
 
             let cbuf: [u32; 32] = [0u32; 32]
-            let cn: u32 = if !hud_hidden
+            let cn: u32 = if search_visible
                 && !capturing
-                && box_val.state.state.visible
                 && box_val.state.key_focus == KeyFocus.TextInput
                 && !box_val.sdk_search_owned
             {
@@ -4257,7 +4504,7 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Input, marrow.Assets, marrow
 
             if hud_hidden || (rising == 0u16 && cfg_rising == 0u64 && hb_rising == 0u16 && edit_rising == 0u16 && cn == 0u32) {
                 let mask_changed: bool = cur_mask != box_val.prev_keys_mask
-                if mask_changed || hover_cleared {
+                if mask_changed || hover_cleared || focus_cleared {
                     box_val.state.last_now_ms = now_ms
                     if falling != 0u16 {
                         jhk_release_falling_keys(mut box_val.state, falling, mods, host_screen_open)
@@ -4270,7 +4517,7 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Input, marrow.Assets, marrow
                 box_val.prev_cfg_keys_mask = cur_cfg_mask
                 box_val.prev_hotbar_keys_mask = cur_hb_mask
                 box_val.prev_edit_keys_mask = cur_edit_mask
-                if !persisted && (mask_changed || hover_cleared || ipc_changed || src_changed) {
+                if !persisted && (mask_changed || hover_cleared || focus_cleared || ipc_changed || src_changed) {
                     if ipc_profile_changed {
                         let _: bool = jhk_save_profile_blob(box_val.state)
                     }
@@ -4378,14 +4625,33 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Input, marrow.Assets, marrow
                 }
             }
 
+            let search_now_visible: bool = jhk_is_search_visible(
+                box_val.state.state.visible,
+                box_val.state.recipe_modal.visible || box_val.state.dag_modal.visible,
+                box_val.config_screen.open,
+                host_screen_open,
+                box_val.always_show,
+                in_world,
+                hud_hidden,
+            )
             let cfg_profile_changed: bool = if !box_val.config_screen.open && cfg_rising != 0u64 {
-                jhk_dispatch_cfg_keybinds(mut box_val, cfg_rising, mods, scr_open, hovered, now_ms)
+                jhk_dispatch_cfg_keybinds(mut box_val, cfg_rising, mods, scr_open, search_now_visible, hovered, now_ms)
             } else {
                 false
             }
 
             let text_focused: bool = box_val.state.key_focus == KeyFocus.TextInput
-            if !box_val.config_screen.open && !text_focused && hb_rising != 0u16 && hovered != 0u64
+            let still_interactive: bool = jhk_is_surface_interactive(
+                box_val.state.state.visible,
+                box_val.state.recipe_modal.visible || box_val.state.dag_modal.visible,
+                box_val.config_screen.open,
+                host_screen_open,
+                box_val.always_show,
+                in_world,
+                hud_hidden,
+            )
+            let hb_hovered: u64 = if still_interactive { box_val.state.state.hovered_key } else { 0u64 }
+            if still_interactive && !text_focused && hb_rising != 0u16 && hb_hovered != 0u64
                 && box_val.config.cheat_to_hotbar && jh_cheat_enabled(box_val.state)
                 && (mods & JHK_CMD_MOD_MASK) == 0u8
             {
@@ -4393,7 +4659,7 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Input, marrow.Assets, marrow
                 let si: u8 = 0u8
                 while si < 9u8 {
                     if ((hb_rising >> si.to_u16()) & 1u16) != 0u16 {
-                        let _: bool = jhk_queue_cheat_give(mut box_val, hovered, 0u64, amt, .Some(si))
+                        let _: bool = jhk_queue_cheat_give(mut box_val, hb_hovered, 0u64, amt, .Some(si))
                         break
                     }
                     si += 1u8
@@ -4439,9 +4705,29 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Input, marrow.Assets, marrow
                     let _: bool = jei_handle_key(mut box_val.state, marrow.KEY_ESCAPE, mods, true, scr_open, hovered)
                 }
             }
-            if box_val.state.key_focus != KeyFocus.TextInput || !box_val.state.state.visible {
-                box_val.sdk_search_owned = false
-                box_val.search_focus_from_key = false
+            let post_modal: bool = box_val.state.recipe_modal.visible || box_val.state.dag_modal.visible
+            let search_still_visible: bool = jhk_is_search_visible(
+                box_val.state.state.visible,
+                post_modal,
+                box_val.config_screen.open,
+                host_screen_open,
+                box_val.always_show,
+                in_world,
+                hud_hidden,
+            )
+            if !search_still_visible || box_val.state.key_focus != KeyFocus.TextInput {
+                let _: bool = jhk_dismiss_search_focus(mut box_val)
+            }
+            if !jhk_is_surface_interactive(
+                box_val.state.state.visible,
+                post_modal,
+                box_val.config_screen.open,
+                host_screen_open,
+                box_val.always_show,
+                in_world,
+                hud_hidden,
+            ) {
+                let _: bool = jhk_clear_hover_on_box(mut box_val)
             }
 
             let bmk_changed: bool = BookmarkList.len(box_val.state.state.bookmarks) != prev_bmk_len
@@ -5330,7 +5616,8 @@ priv fn jhk_apply_sdk_action(
     act: JeiGuiSdkAction,
     out_query: str,
     host_screen_open: bool,
-) -> (bool, bool) needs { marrow.Save, marrow.WorldWrite } {
+    search_refocus_clicked: bool,
+) -> (bool, bool) needs { marrow.WorldRead, marrow.Save, marrow.WorldWrite } {
     let changed: bool = false
     let profile_changed: bool = false
     match act.kind {
@@ -5434,6 +5721,7 @@ priv fn jhk_apply_sdk_action(
             } else {
                 jhk_sync_config_from_state(mut box_val)
                 ConfigScreenState.open_screen(mut box_val.config_screen)
+                let _: bool = jhk_dismiss_search_focus(mut box_val)
                 changed = true
             }
         }
@@ -5456,19 +5744,28 @@ priv fn jhk_apply_sdk_action(
                 toggle_search_highlight(mut box_val.state)
                 changed = true
             }
-            let sdk_focused: bool = (act.flags & JEI_SDK_ACT_FLAG_SEARCH_FOCUSED) != 0u16
-            box_val.sdk_search_owned = sdk_focused
-            if sdk_focused {
-                box_val.search_focus_from_key = false
-            }
-            let nf: KeyFocus = if sdk_focused || box_val.search_focus_from_key {
-                KeyFocus.TextInput
+            if box_val.config_screen.open {
+                if jhk_dismiss_search_focus(mut box_val) {
+                    changed = true
+                }
             } else {
-                KeyFocus.Overlay
-            }
-            if nf != box_val.state.key_focus {
-                box_val.state.key_focus = nf
-                changed = true
+                let sdk_focused: bool = (act.flags & JEI_SDK_ACT_FLAG_SEARCH_FOCUSED) != 0u16
+                let submitted: bool = (act.flags & JEI_SDK_ACT_FLAG_SEARCH_SUBMIT) != 0u16
+                box_val.sdk_search_owned = sdk_focused
+                if sdk_focused {
+                    box_val.search_focus_from_key = false
+                } else if search_refocus_clicked && !submitted {
+                    box_val.search_focus_from_key = true
+                }
+                let nf: KeyFocus = if sdk_focused || box_val.search_focus_from_key {
+                    KeyFocus.TextInput
+                } else {
+                    KeyFocus.Overlay
+                }
+                if nf != box_val.state.key_focus {
+                    box_val.state.key_focus = nf
+                    changed = true
+                }
             }
         }
         .SelectCategory => {
@@ -5695,12 +5992,53 @@ priv fn jhk_render_hud_frame(
     cur_tick: u64,
     mods: u8,
     host_screen_open: bool,
-) -> (bool, bool) needs { marrow.UiV2, marrow.Input, marrow.Net, marrow.WorldWrite, marrow.Save } {
+) -> (bool, bool) needs { marrow.UiV2, marrow.Input, marrow.Net, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
     if box_val.state.recipe_modal.visible && !jhk_is_pause_cycling_held(box_val.config, mods) {
         let _: bool = jei_advance_tag_cycle(mut box_val.state, box_val.state.last_now_ms)
     }
-    if box_val.bookmark_bom_dirty && box_val.state.state.visible && box_val.state.bookmarks_visible {
-        jhk_refresh_bookmark_bom(mut box_val)
+    let has_groups: bool = jhk_groups_have_data(box_val.state.bookmark_groups)
+    if box_val.bookmark_bom_dirty && !has_groups {
+        box_val.bookmark_bom_dirty = false
+        box_val.state.bookmark_subtotals.clear()
+        box_val.state.bookmark_energy_fe = 0i64
+        box_val.has_bookmark_stock_hash = false
+    }
+    let need_bmk_check: bool = box_val.state.state.visible && box_val.state.bookmarks_visible && has_groups
+    let need_dag_check: bool = box_val.state.dag_modal.visible
+    if need_bmk_check || need_dag_check {
+        let cur_fp: u64 = jhk_player_stock_fingerprint(box_val.state.active_player_id)
+        let want_bmk: bool = need_bmk_check
+            && (box_val.bookmark_bom_dirty || !box_val.has_bookmark_stock_hash || box_val.last_bookmark_stock_hash != cur_fp)
+        let want_dag: bool = need_dag_check
+            && (!box_val.has_dag_stock_hash || box_val.last_dag_stock_hash != cur_fp)
+        if want_bmk || want_dag {
+            let (stock, stock_fp): (Vec<(u64, i64)>, u64) = jhk_snapshot_live_stock(box_val.state)
+            if want_bmk {
+                jhk_refresh_bookmark_bom_with_stock(mut box_val, stock.view_of(), stock_fp)
+            }
+            if want_dag {
+                let prev_px: f32 = box_val.state.dag_modal.pan_x
+                let prev_py: f32 = box_val.state.dag_modal.pan_y
+                let prev_sel: Option<u32> = box_val.state.dag_modal.selected_node_id
+                if jhk_open_dag_tree_with_stock(
+                    mut box_val,
+                    box_val.dag_recipe_id,
+                    box_val.dag_output_key,
+                    box_val.dag_multiplier,
+                    stock.view_of(),
+                    stock_fp,
+                ) {
+                    box_val.state.dag_modal.pan_x = prev_px
+                    box_val.state.dag_modal.pan_y = prev_py
+                    if prev_sel is .Some(sid) && sid.to_u64() < box_val.state.dag_nodes.len() {
+                        box_val.state.dag_modal.selected_node_id = .Some(sid)
+                    }
+                } else {
+                    box_val.last_dag_stock_hash = stock_fp
+                    box_val.has_dag_stock_hash = true
+                }
+            }
+        }
     }
     let now_ms: u64 = box_val.state.last_now_ms
     let flash_active: bool = box_val.last_transfer_missing_mask != 0u64
@@ -5776,7 +6114,21 @@ priv fn jhk_render_hud_frame(
     let out_query: str = box_val.state.state.query.clone()
 
     let drag_before: bool = !marrow.drag_payload_is_empty(marrow.UiV2.drag_payload())
-    let act: JeiGuiSdkAction = render_jei_hud_sdk(th, ov_view, bm_view, md_view, hl_slots.view_of(), mut out_query)
+    let pending_blur: bool = box_val.state.pending_blur_search || box_val.config_screen.open
+    let search_refocus_clicked: bool = false
+    let act: JeiGuiSdkAction = jsdk_render_hud_inner(
+        th,
+        ov_view,
+        bm_view,
+        md_view,
+        hl_slots.view_of(),
+        mut out_query,
+        mut pending_blur,
+        mut search_refocus_clicked,
+    )
+    if !box_val.config_screen.open {
+        box_val.state.pending_blur_search = pending_blur
+    }
     let drag_after: bool = !marrow.drag_payload_is_empty(marrow.UiV2.drag_payload())
     let prev_lmb: bool = box_val.ghost_drag_prev_lmb
     let lmb_down: bool = (marrow.Input.mouse_buttons() & 1u32) != 0u32
@@ -5789,8 +6141,14 @@ priv fn jhk_render_hud_frame(
         box_val.ghost_drag_owned = false
     }
     box_val.ghost_drag_prev_lmb = lmb_down
-    let (changed, profile_changed): (bool, bool) = jhk_apply_sdk_action(mut box_val, act, out_query, host_screen_open)
-    if act.kind != .SearchAction && ov_view.visible {
+    let (changed, profile_changed): (bool, bool) = jhk_apply_sdk_action(
+        mut box_val,
+        act,
+        out_query,
+        host_screen_open,
+        search_refocus_clicked,
+    )
+    if act.kind != .SearchAction && ov_view.visible && !box_val.config_screen.open {
         if out_query != box_val.state.state.query {
             set_search_query(mut box_val.state, out_query.clone())
             changed = true
@@ -5799,6 +6157,8 @@ priv fn jhk_render_hud_frame(
         box_val.sdk_search_owned = sdk_focused
         if sdk_focused {
             box_val.search_focus_from_key = false
+        } else if search_refocus_clicked {
+            box_val.search_focus_from_key = true
         } else if box_val.search_focus_from_key && ((lmb_down && !prev_lmb) || act.kind != .None) {
             box_val.search_focus_from_key = false
         }
@@ -5811,9 +6171,10 @@ priv fn jhk_render_hud_frame(
             box_val.state.key_focus = nf
             changed = true
         }
-    } else if !ov_view.visible {
-        box_val.sdk_search_owned = false
-        box_val.search_focus_from_key = false
+    } else if !ov_view.visible || box_val.config_screen.open {
+        if jhk_dismiss_search_focus(mut box_val) {
+            changed = true
+        }
     }
 
     if ov_pages == 0u32 && box_val.state.state.page != 0u32 {
@@ -5824,11 +6185,8 @@ priv fn jhk_render_hud_frame(
         changed = true
     }
 
-    if act.hovered_key != 0u64 {
-        if box_val.state.state.hovered_key != act.hovered_key {
-            box_val.state.state.hovered_key = act.hovered_key
-            changed = true
-        }
+    let frame_hovered: u64 = if act.hovered_key != 0u64 {
+        act.hovered_key
     } else if marrow.UiV2.hovered_ingredient() is .Some(hiv) {
         let hh: u64 = if hiv.id.len() > 0u64 {
             let parsed: u64 = content.canonical_parse_hash(hiv.id)
@@ -5836,10 +6194,9 @@ priv fn jhk_render_hud_frame(
         } else {
             hiv.key
         }
-        if hh != 0u64 && box_val.state.state.hovered_key != hh {
-            box_val.state.state.hovered_key = hh
-            changed = true
-        }
+        hh
+    } else {
+        0u64
     }
 
     if box_val.state.dag_modal.visible {
@@ -5894,9 +6251,8 @@ priv fn jhk_render_hud_frame(
                 box_val.state.dag_modal.selected_node_id = .Some(nid)
                 changed = true
             }
-            if dact.hovered_key != 0u64 && box_val.state.state.hovered_key != dact.hovered_key {
-                box_val.state.state.hovered_key = dact.hovered_key
-                changed = true
+            if dact.hovered_key != 0u64 {
+                frame_hovered = dact.hovered_key
             }
         }
     }
@@ -5939,9 +6295,8 @@ priv fn jhk_render_hud_frame(
                 profile_changed = true
             }
         }
-        if hact.hovered_key != 0u64 && box_val.state.state.hovered_key != hact.hovered_key {
-            box_val.state.state.hovered_key = hact.hovered_key
-            changed = true
+        if hact.hovered_key != 0u64 {
+            frame_hovered = hact.hovered_key
         }
     }
 
@@ -5976,6 +6331,12 @@ priv fn jhk_render_hud_frame(
         }
     }
 
+    let eff_hovered: u64 = if box_val.config_screen.open { 0u64 } else { frame_hovered }
+    if box_val.state.state.hovered_key != eff_hovered {
+        box_val.state.state.hovered_key = eff_hovered
+        changed = true
+    }
+
     if box_val.last_toast_msg.len() > 0u64 {
         let cur_t: u64 = if now_ms > 0u64 { now_ms } else { 1u64 }
         if box_val.last_toast_expire_ms > cur_t {
@@ -5994,10 +6355,13 @@ priv fn jhk_clear_hovered_key() needs { marrow.Save } {
     match jhk_try_claim_existing() {
         .Ready { handle, persisted, slot } => {
             let box_val: JhkLiveBox = move slot
-            if box_val.state.state.hovered_key != 0u64 || box_val.snap.hovered_key != 0u64 {
-                box_val.state.state.hovered_key = 0u64
-                box_val.snap.hovered_key = 0u64
+            let cleared_hov: bool = jhk_clear_hover_on_box(mut box_val)
+            let cleared_foc: bool = jhk_dismiss_search_focus(mut box_val)
+            if cleared_hov || cleared_foc {
                 box_val.snap_dirty = true
+                if !persisted {
+                    let _: bool = jhk_save_live_snapshot_blob(box_val.snap)
+                }
             }
             jhk_release_live_box(handle, persisted, move box_val)
         }
@@ -6006,9 +6370,10 @@ priv fn jhk_clear_hovered_key() needs { marrow.Save } {
             if jhk_blob_exists(JEI_SAVE_KEY_LIVE_STATE) {
                 match jhk_try_load_live_snapshot_blob() {
                     .Some(snap) => {
-                        if snap.hovered_key != 0u64 {
+                        if snap.hovered_key != 0u64 || snap.search_focused {
                             let cleared: JeiLiveSnapshot = move snap
                             cleared.hovered_key = 0u64
+                            cleared.search_focused = false
                             let _: bool = jhk_save_live_snapshot_blob(cleared)
                         }
                     }
@@ -6029,7 +6394,7 @@ priv fn jhk_clear_hovered_key() needs { marrow.Save } {
 /// `config_screen.open`, or `recipe_modal.visible`) so it never covers the bare 3D world HUD.
 /// Clears any cached hovered item and returns immediately with zero draws when `hud.hidden`
 /// (`F1`) is truthy (`"1"`, `"true"`, `"on"`, or `"yes"`, trimmed and ASCII case-insensitive).
-pub fn on_hud_2d() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.Assets, marrow.DataV2, marrow.Net, marrow.WorldWrite, marrow.Save } {
+pub fn on_hud_2d() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.Assets, marrow.DataV2, marrow.Net, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
     if jhk_cfg_is_truthy(marrow.Core.cfg_get_str(JHK_HUD_HIDDEN_CFG_KEY, "")) {
         jhk_clear_hovered_key()
         return
@@ -6046,8 +6411,14 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.Assets
             box_val.hud_frames += 1u64
             let any_modal: bool = box_val.state.recipe_modal.visible || box_val.state.dag_modal.visible
             if !box_val.state.state.visible && !any_modal && !box_val.config_screen.open {
-                box_val.sdk_search_owned = false
-                box_val.search_focus_from_key = false
+                let cleared_foc: bool = jhk_dismiss_search_focus(mut box_val)
+                let cleared_hov: bool = jhk_clear_hover_on_box(mut box_val)
+                if cleared_foc || cleared_hov {
+                    box_val.snap_dirty = true
+                    if !persisted {
+                        let _: bool = jhk_save_live_snapshot_blob(box_val.snap)
+                    }
+                }
                 if jhk_clot_sections_changed(box_val.mcnt_sec_len, box_val.mrc2_sec_len, box_val.mloc_sec_len) {
                     box_val.assets_loaded = false
                 }
@@ -6096,8 +6467,14 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.Assets
                 always_show,
                 in_world,
             ) {
-                box_val.sdk_search_owned = false
-                box_val.search_focus_from_key = false
+                let cleared_foc: bool = jhk_dismiss_search_focus(mut box_val)
+                let cleared_hov: bool = jhk_clear_hover_on_box(mut box_val)
+                if cleared_foc || cleared_hov {
+                    box_val.snap_dirty = true
+                    if !persisted {
+                        let _: bool = jhk_save_live_snapshot_blob(box_val.snap)
+                    }
+                }
                 return
             }
             box_val.state.last_now_ms = marrow.Core.wall_time_ns() / 1_000_000u64
@@ -6585,6 +6962,9 @@ pub fn on_world_load() needs { marrow.Core, marrow.Save } {
             box_val.dag_multiplier = 1i64
             box_val.dag_show_bom = false
             box_val.bookmark_bom_dirty = true
+            box_val.has_bookmark_stock_hash = false
+            box_val.has_dag_stock_hash = false
+            box_val.sdk_search_owned = false
             box_val.search_focus_from_key = false
             box_val.prev_capture_active = false
             jhk_load_config_cfg(mut box_val)

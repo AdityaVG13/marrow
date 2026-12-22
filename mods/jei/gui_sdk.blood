@@ -1623,7 +1623,16 @@ pub fn render_ingredient_overlay_sdk(
     mut out_query: str,
 ) -> JeiGuiSdkAction needs { marrow.UiV2, marrow.Input } {
     let tt: JsdkPendingTooltip = jsdk_tooltip_empty()
-    let act: JeiGuiSdkAction = jsdk_render_ingredient_overlay_inner(th, view, mut out_query, mut tt)
+    let blur_pending: bool = false
+    let refocus_clicked: bool = false
+    let act: JeiGuiSdkAction = jsdk_render_ingredient_overlay_inner(
+        th,
+        view,
+        mut out_query,
+        mut tt,
+        mut blur_pending,
+        mut refocus_clicked,
+    )
     jsdk_flush_tooltip(tt)
     act
 }
@@ -1633,6 +1642,8 @@ priv fn jsdk_render_ingredient_overlay_inner(
     view: JeiSdkOverlayView,
     mut out_query: str,
     mut tt: JsdkPendingTooltip,
+    mut pending_blur_search: bool,
+    mut search_refocus_clicked: bool,
 ) -> JeiGuiSdkAction needs { marrow.UiV2, marrow.Input } {
     let act: JeiGuiSdkAction = JeiGuiSdkAction.none()
     if !view.visible {
@@ -1853,48 +1864,90 @@ priv fn jsdk_render_ingredient_overlay_inner(
         let bg_col: u32 = if jsdk_is_dark(th) { JSDK_EDIT_BG_DARK } else { JSDK_EDIT_BG_LIGHT }
         jsdk_fill_rect(search_r, bg_col)
         let ph: str = if view.search_placeholder.len() > 0u64 { view.search_placeholder } else { "Search..." }
-        let sres: marrow.InputResult = marrow.UiV2.text_edit(
-            "jei.overlay.search",
-            view.search_query,
-            ph,
-            JEI_SEARCH_MAX_LENGTH.to_u32(),
-            search_r,
-            marrow.EDIT_FLAG_BORDERLESS,
-        )
-        let border_col: u32 = if view.highlight_active {
-            JEI_SDK_HIGHLIGHT_BORDER_RGBA
-        } else if sres.focused {
-            JSDK_EDIT_BORDER_FOCUS
+        let sense_rc: bool = false
+        let sense_dc: bool = false
+        if pending_blur_search {
+            let si: marrow.Interaction = marrow.UiV2.sense(
+                "jei.overlay.search",
+                marrow.UiRole.Input,
+                view.search_query,
+                search_r,
+            )
+            let interacted: bool = si.clicked || si.right_clicked || si.double_clicked
+            if !si.focused || interacted {
+                pending_blur_search = false
+                if si.clicked {
+                    search_refocus_clicked = true
+                }
+                if si.right_clicked {
+                    sense_rc = true
+                }
+                if si.double_clicked {
+                    sense_dc = true
+                }
+            }
+        }
+        if pending_blur_search {
+            let border_col: u32 = if view.highlight_active {
+                JEI_SDK_HIGHLIGHT_BORDER_RGBA
+            } else {
+                JSDK_EDIT_BORDER_IDLE
+            }
+            jsdk_frame_1px(search_r, border_col)
+            if view.search_query.len() == 0u64 {
+                jsdk_draw_text("", ph, search_r.x + 4.0f32, search_r.y + 6.0f32, JSDK_EDIT_PLACEHOLDER, false)
+            } else {
+                let scol: u32 = if view.search_error { jei_gui_color_rgba(.SearchFieldErrorText) } else { jei_gui_color_rgba(.SearchFieldText) }
+                jsdk_draw_text("", view.search_query, search_r.x + 4.0f32, search_r.y + 6.0f32, scol, true)
+            }
+            out_query = view.search_query.clone()
         } else {
-            JSDK_EDIT_BORDER_IDLE
-        }
-        jsdk_frame_1px(search_r, border_col)
-        if sres.value.len() == 0u64 {
-            jsdk_draw_text("", ph, search_r.x + 4.0f32, search_r.y + 6.0f32, JSDK_EDIT_PLACEHOLDER, false)
-        } else {
-            let scol: u32 = if view.search_error { jei_gui_color_rgba(.SearchFieldErrorText) } else { jei_gui_color_rgba(.SearchFieldText) }
-            jsdk_draw_text("", sres.value, search_r.x + 4.0f32, search_r.y + 6.0f32, scol, true)
-        }
-        let sflags: u16 = 0u16
-        if sres.focused { sflags = sflags | JEI_SDK_ACT_FLAG_SEARCH_FOCUSED }
-        if sres.right_clicked && view.search_query.len() > 0u64 {
-            out_query = ""
-            sflags = sflags | JEI_SDK_ACT_FLAG_SEARCH_CLEAR | JEI_SDK_ACT_FLAG_SEARCH_CHANGED | JEI_SDK_ACT_FLAG_RIGHT
-        } else if sres.changed {
-            out_query = move sres.value
-            sflags = sflags | JEI_SDK_ACT_FLAG_SEARCH_CHANGED
-        } else {
-            out_query = move sres.value
-        }
-        if sres.double_clicked { sflags = sflags | JEI_SDK_ACT_FLAG_HIGHLIGHT_TOGGLE }
-        if sres.submitted { sflags = sflags | JEI_SDK_ACT_FLAG_SEARCH_SUBMIT }
-        if act.kind == .None && (sflags & (JEI_SDK_ACT_FLAG_SEARCH_CHANGED | JEI_SDK_ACT_FLAG_SEARCH_CLEAR | JEI_SDK_ACT_FLAG_HIGHLIGHT_TOGGLE | JEI_SDK_ACT_FLAG_SEARCH_SUBMIT)) != 0u16 {
-            act.kind = .SearchAction
-            act.flags = mflags | sflags
-            act.surface = JEI_SDK_SURF_OVERLAY
-        }
-        if sres.focused {
-            act.flags = act.flags | JEI_SDK_ACT_FLAG_SEARCH_FOCUSED
+            let sres: marrow.InputResult = marrow.UiV2.text_edit(
+                "jei.overlay.search",
+                view.search_query,
+                ph,
+                JEI_SEARCH_MAX_LENGTH.to_u32(),
+                search_r,
+                marrow.EDIT_FLAG_BORDERLESS,
+            )
+            let eff_rc: bool = sense_rc || sres.right_clicked
+            let eff_dc: bool = sense_dc || sres.double_clicked
+            let eff_focused: bool = sres.focused || (search_refocus_clicked && !sres.submitted)
+            let border_col: u32 = if view.highlight_active {
+                JEI_SDK_HIGHLIGHT_BORDER_RGBA
+            } else if eff_focused {
+                JSDK_EDIT_BORDER_FOCUS
+            } else {
+                JSDK_EDIT_BORDER_IDLE
+            }
+            jsdk_frame_1px(search_r, border_col)
+            if sres.value.len() == 0u64 {
+                jsdk_draw_text("", ph, search_r.x + 4.0f32, search_r.y + 6.0f32, JSDK_EDIT_PLACEHOLDER, false)
+            } else {
+                let scol: u32 = if view.search_error { jei_gui_color_rgba(.SearchFieldErrorText) } else { jei_gui_color_rgba(.SearchFieldText) }
+                jsdk_draw_text("", sres.value, search_r.x + 4.0f32, search_r.y + 6.0f32, scol, true)
+            }
+            let sflags: u16 = 0u16
+            if sres.focused { sflags = sflags | JEI_SDK_ACT_FLAG_SEARCH_FOCUSED }
+            if eff_rc && view.search_query.len() > 0u64 {
+                out_query = ""
+                sflags = sflags | JEI_SDK_ACT_FLAG_SEARCH_CLEAR | JEI_SDK_ACT_FLAG_SEARCH_CHANGED | JEI_SDK_ACT_FLAG_RIGHT
+            } else if sres.changed {
+                out_query = move sres.value
+                sflags = sflags | JEI_SDK_ACT_FLAG_SEARCH_CHANGED
+            } else {
+                out_query = move sres.value
+            }
+            if eff_dc { sflags = sflags | JEI_SDK_ACT_FLAG_HIGHLIGHT_TOGGLE }
+            if sres.submitted { sflags = sflags | JEI_SDK_ACT_FLAG_SEARCH_SUBMIT }
+            if act.kind == .None && (sflags & (JEI_SDK_ACT_FLAG_SEARCH_CHANGED | JEI_SDK_ACT_FLAG_SEARCH_CLEAR | JEI_SDK_ACT_FLAG_HIGHLIGHT_TOGGLE | JEI_SDK_ACT_FLAG_SEARCH_SUBMIT)) != 0u16 {
+                act.kind = .SearchAction
+                act.flags = mflags | sflags
+                act.surface = JEI_SDK_SURF_OVERLAY
+            }
+            if sres.focused {
+                act.flags = act.flags | JEI_SDK_ACT_FLAG_SEARCH_FOCUSED
+            }
         }
     }
     let cfg_icon: JeiSpriteId = if view.cheat_mode { .IconConfigButtonCheat } else { .IconConfigButton }
@@ -3458,13 +3511,44 @@ pub fn render_jei_hud_sdk(
     highlight_slots: [JeiSdkHighlightSlot],
     mut out_query: str,
 ) -> JeiGuiSdkAction needs { marrow.UiV2, marrow.Input } {
+    let blur_pending: bool = false
+    let refocus_clicked: bool = false
+    jsdk_render_hud_inner(
+        th,
+        overlay,
+        bookmarks,
+        modal,
+        highlight_slots,
+        mut out_query,
+        mut blur_pending,
+        mut refocus_clicked,
+    )
+}
+
+priv fn jsdk_render_hud_inner(
+    th: kit_vanilla.VanillaTheme,
+    overlay: JeiSdkOverlayView,
+    bookmarks: JeiSdkBookmarkView,
+    modal: JeiSdkRecipeModalView,
+    highlight_slots: [JeiSdkHighlightSlot],
+    mut out_query: str,
+    mut pending_blur_search: bool,
+    mut search_refocus_clicked: bool,
+) -> JeiGuiSdkAction needs { marrow.UiV2, marrow.Input } {
     let bm_tt: JsdkPendingTooltip = jsdk_tooltip_empty()
     let ov_tt: JsdkPendingTooltip = jsdk_tooltip_empty()
     let md_tt: JsdkPendingTooltip = jsdk_tooltip_empty()
     render_inventory_highlight_sdk(overlay.highlight_active, overlay.search_query, highlight_slots)
     marrow.UiV2.push_layer(marrow.UiLayer.Bg)
     let bm_act: JeiGuiSdkAction = jsdk_render_bookmark_overlay_inner(th, bookmarks, mut bm_tt)
-    let ov_act: JeiGuiSdkAction = jsdk_render_ingredient_overlay_inner(th, overlay, mut out_query, mut ov_tt)
+    let ov_act: JeiGuiSdkAction = jsdk_render_ingredient_overlay_inner(
+        th,
+        overlay,
+        mut out_query,
+        mut ov_tt,
+        mut pending_blur_search,
+        mut search_refocus_clicked,
+    )
     marrow.UiV2.pop_layer()
     let md_act: JeiGuiSdkAction = jsdk_render_recipe_modal_inner(th, modal, mut md_tt)
     if md_tt.active {

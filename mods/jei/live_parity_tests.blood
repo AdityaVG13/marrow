@@ -22,7 +22,7 @@ priv fn jlp_t_tap_key(
     sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
     code: u32,
     mods: u8,
-) needs { marrow.Core, marrow.Input, marrow.Assets, marrow.DataV2, marrow.Net, marrow.WorldWrite, marrow.Save } {
+) needs { marrow.Core, marrow.Input, marrow.Assets, marrow.DataV2, marrow.Net, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
     jlp_t_set_mods(sim, mods)
     marrow.sim_set_key(sim, code, true)
     on_client_tick()
@@ -447,9 +447,10 @@ test "jlp_t_keybinds_search_focus_history_nav_capture_and_clipboard" {
         assert pcap.listening_keybind == -1i32
         assert pcap.keybind_tree_code == marrow.KEY_G
         assert !pcap.dag_open
-        // Close config screen with Escape, then verify G opens DAG tree while old T no longer does.
+        // Close config screen with Escape, then re-hover and verify G opens DAG tree while old T no longer does.
         jlp_t_tap_key(sim, marrow.KEY_ESCAPE, 0u8)
         assert !jhk_inspect_hw_counts().config_open
+        jhk_inspect_set_hovered_key(k_ds)
         jlp_t_tap_key(sim, marrow.KEY_T, 0u8)
         assert !jhk_inspect_parity().dag_open
         jlp_t_tap_key(sim, marrow.KEY_G, 0u8)
@@ -513,14 +514,23 @@ test "jlp_t_cheat_jut2_cursor_inventory_hotbar_and_trash_cursor" {
         )
         assert raw_cur.len() == UTILITY_GIVE_EX_BYTES
         let .Some(dec_cur) = decode_cheat_give_packet(raw_cur.view_of()) else { assert false; return }
+        let folded_dia: u64 = content.canonical_to_resource_key_bits(
+            content.CanonicalKey.new(content.RES_KIND_ITEM, k_dia),
+            0u32,
+        ) ?? 0u64
         assert dec_cur.target == .MousePickup
+        assert dec_cur.key == k_dia
+        assert dec_cur.key != folded_dia
+        assert dec_cur.kind == content.RES_KIND_ITEM
+        assert dec_cur.meta_id == 0u32
         assert dec_cur.count == 1i64
         marrow.sim_push_packet(sim, ch_u, 7u32, raw_cur.view_of())
         on_net_c2s()
-        let cur_amt: i64 = std.sync.Shared.with_mutex<marrow.SimState, i64>(
+        let (cur_bits, cur_amt): (u64, i64) = std.sync.Shared.with_mutex<marrow.SimState, (u64, i64)>(
             sim,
-            |mut s: marrow.SimState| -> i64 { s.players[0u64].cursor.amount },
+            |mut s: marrow.SimState| -> (u64, i64) { (s.players[0u64].cursor.key.bits, s.players[0u64].cursor.amount) },
         )
+        assert cur_bits == k_dia
         assert cur_amt == 1i64
 
         // 2. TrashCursor clears carried cursor when OP.
@@ -554,10 +564,16 @@ test "jlp_t_cheat_jut2_cursor_inventory_hotbar_and_trash_cursor" {
         )
         let .Some(dec_hb3) = decode_cheat_give_packet(raw_hb3.view_of()) else { assert false; return }
         assert dec_hb3.target == .HotbarSlot(2u8)
+        assert dec_hb3.key == k_dia
+        assert dec_hb3.key != folded_dia
+        assert dec_hb3.kind == content.RES_KIND_ITEM
+        assert dec_hb3.meta_id == 0u32
         assert dec_hb3.count == 1i64
         marrow.sim_push_packet(sim, ch_u, 7u32, raw_hb3.view_of())
         on_net_c2s()
-        assert marrow.WorldRead.player_slot_get(7u32, 2u16).amount == 1i64
+        let hb3_sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(7u32, 2u16)
+        assert hb3_sh.key.bits == k_dia
+        assert hb3_sh.amount == 1i64
 
         std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
             s.sent.clear()
@@ -578,10 +594,13 @@ test "jlp_t_cheat_jut2_cursor_inventory_hotbar_and_trash_cursor" {
         )
         let .Some(dec_hb5) = decode_cheat_give_packet(raw_hb5.view_of()) else { assert false; return }
         assert dec_hb5.target == .HotbarSlot(4u8)
+        assert dec_hb5.key == k_dia
         assert dec_hb5.count == 64i64
         marrow.sim_push_packet(sim, ch_u, 7u32, raw_hb5.view_of())
         on_net_c2s()
-        assert marrow.WorldRead.player_slot_get(7u32, 4u16).amount == 64i64
+        let hb5_sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(7u32, 4u16)
+        assert hb5_sh.key.bits == k_dia
+        assert hb5_sh.amount == 64i64
 
         // 4. Non-OP denial does not grant into slot 1.
         let auth_no: [u8; 4] = jei_encode_net_auth(JeiNetAuth { can_reach: true, sender_is_op: false, cheat_enabled: true })
@@ -617,7 +636,202 @@ test "jlp_t_cheat_jut2_cursor_inventory_hotbar_and_trash_cursor" {
         )
         marrow.sim_push_packet(sim, ch_u, 7u32, raw_inv.view_of())
         on_net_c2s()
-        assert marrow.WorldRead.player_slot_get(7u32, 2u16).amount == 2i64
+        let inv2_sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(7u32, 2u16)
+        assert inv2_sh.key.bits == k_dia
+        assert inv2_sh.amount == 2i64
+
+        // 6. Hotbar give with non-zero subtype meta_id preserves full 64-bit hash and separate meta_id.
+        let subtype_req: CheatGiveRequest = CheatGiveRequest.with_subtype(
+            CheatGiveRequest.to_hotbar(k_dia, 3i64, 6u8),
+            content.RES_KIND_ITEM,
+            0x0042_1337u32,
+        )
+        let sub_raw: [u8; 32] = encode_cheat_give_packet(subtype_req)
+        marrow.sim_push_packet(sim, ch_u, 7u32, sub_raw)
+        on_net_c2s()
+        let hb6_sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(7u32, 6u16)
+        assert hb6_sh.key.bits == k_dia
+        assert hb6_sh.amount == 3i64
+        assert hb6_sh.aux_val == 0x0042_1337u64
+
+        on_shutdown()
+    }
+}
+
+test "jlp_t_stale_hover_never_writes_hotbar_when_hidden_or_unhovered" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = jlp_t_boot_sim()
+    defer marrow.sim_close(move sim)
+
+    let k_dia: u64 = content.CanonicalKey.item("minecraft", "diamond").id_hash
+    let k_stone: u64 = content.CanonicalKey.item("minecraft", "stone").id_hash
+
+    provide { marrow.SimHostV2(sim) } {
+        let auth_op: [u8; 4] = jei_encode_net_auth(JeiNetAuth { can_reach: true, sender_is_op: true, cheat_enabled: true })
+        assert marrow.Save.save_blob(JEI_SAVE_KEY_AUTH, auth_op)
+        marrow.Save.cfg_set(JEI_CFG_ALWAYS_SHOW, "0")
+        jhk_inspect_set_keybind(16u64, marrow.KEY_M, 0u8)
+        jlp_t_tap_key(sim, marrow.KEY_M, 0u8)
+        jhk_inspect_set_give_mode(.Inventory, true)
+        jhk_inspect_set_search_query("&minecraft:diamond")
+        assert marrow.WorldWrite.set_player_slot(7u32, 2u16, marrow.StackHandle {
+            key: resource.key_from_bits(k_stone)
+            amount: 11i64
+            aux_val: 0u64
+        })
+
+        // 1. Hover diamond, close screen with always_show off, render one HUD frame, then press 3.
+        jvl_t_clear_frame_all(sim)
+        marrow.sim_set_hovered(sim, "jei.overlay.slot.0")
+        on_hud_2d()
+        assert jei_load_live_snapshot().hovered_key == k_dia
+
+        marrow.sim_set_gui_screen(sim, false, 0u32)
+        jvl_t_clear_frame_all(sim)
+        on_hud_2d()
+        assert jei_load_live_snapshot().hovered_key == 0u64
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| { s.sent.clear() })
+        jlp_t_tap_key(sim, marrow.KEY_3, 0u8)
+        let sent1: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.sent.len() })
+        assert sent1 == 0u64
+        let keep1: marrow.StackHandle = marrow.WorldRead.player_slot_get(7u32, 2u16)
+        assert keep1.key.bits == k_stone && keep1.amount == 11i64
+
+        // 2. Hover diamond, close screen without rendering HUD first, then press 3 on tick.
+        marrow.sim_set_gui_screen(sim, true, 12u32)
+        jvl_t_clear_frame_all(sim)
+        marrow.sim_set_hovered(sim, "jei.overlay.slot.0")
+        on_hud_2d()
+        assert jei_load_live_snapshot().hovered_key == k_dia
+
+        marrow.sim_set_gui_screen(sim, false, 0u32)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| { s.sent.clear() })
+        jlp_t_tap_key(sim, marrow.KEY_3, 0u8)
+        assert jei_load_live_snapshot().hovered_key == 0u64
+        let sent2: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.sent.len() })
+        assert sent2 == 0u64
+        let keep2: marrow.StackHandle = marrow.WorldRead.player_slot_get(7u32, 2u16)
+        assert keep2.key.bits == k_stone && keep2.amount == 11i64
+
+        // 3. Reopen, hover diamond, then move pointer off all slots and render HUD before pressing 3.
+        marrow.sim_set_gui_screen(sim, true, 12u32)
+        jvl_t_clear_frame_all(sim)
+        marrow.sim_set_hovered(sim, "jei.overlay.slot.0")
+        on_hud_2d()
+        assert jei_load_live_snapshot().hovered_key == k_dia
+
+        jvl_t_clear_frame_all(sim)
+        on_hud_2d()
+        assert jei_load_live_snapshot().hovered_key == 0u64
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| { s.sent.clear() })
+        jlp_t_tap_key(sim, marrow.KEY_3, 0u8)
+        let sent3: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.sent.len() })
+        assert sent3 == 0u64
+        let keep3: marrow.StackHandle = marrow.WorldRead.player_slot_get(7u32, 2u16)
+        assert keep3.key.bits == k_stone && keep3.amount == 11i64
+
+        on_shutdown()
+    }
+}
+
+test "jlp_t_dag_bom_and_bookmark_calculators_reflect_live_stock" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = jlp_t_boot_sim()
+    defer marrow.sim_close(move sim)
+
+    let k_ds: u64 = content.CanonicalKey.item("enderio", "dark_steel_ingot").id_hash
+    let k_dust: u64 = content.CanonicalKey.item("mekanism", "dust_osmium").id_hash
+    let k_obs: u64 = content.CanonicalKey.item("minecraft", "obsidian").id_hash
+    let h_alloy: u64 = recipe_type_hash("enderio:alloy_smelting")
+
+    provide { marrow.SimHostV2(sim) } {
+        // Place 1 obsidian in player 7 slot 0 using the full 64-bit canonical hash.
+        assert marrow.WorldWrite.set_player_slot(7u32, 0u16, marrow.StackHandle {
+            key: resource.key_from_bits(k_obs)
+            amount: 1i64
+            aux_val: 0u64
+        })
+
+        // Bookmark recipe 602 and open its 1x recipe tree DAG modal (both tree and BOM).
+        assert jhk_inspect_add_recipe_bookmark(k_ds, 602u32, h_alloy)
+        jhk_inspect_set_hovered_key(k_ds)
+        jlp_t_tap_key(sim, marrow.KEY_R, 0u8)
+        jlp_t_tap_key(sim, marrow.KEY_T, 0u8)
+        jvl_t_clear_frame_all(sim)
+        on_hud_2d()
+
+        let (obs_bom1, obs_bmk1, obs_miss1, tot_miss1): (Option<(i64, i64)>, Option<(i64, i64)>, Option<i64>, i64) =
+            jhk_inspect_stock_totals(k_obs)
+        assert obs_bom1 == .Some((1i64, 1i64))
+        assert obs_bmk1 == .Some((1i64, 1i64))
+        assert obs_miss1 == .Some(0i64)
+        let (dust_bom1, dust_bmk1, dust_miss1, _): (Option<(i64, i64)>, Option<(i64, i64)>, Option<i64>, i64) =
+            jhk_inspect_stock_totals(k_dust)
+        assert dust_bom1 == .Some((0i64, 2i64))
+        assert dust_bmk1 == .Some((0i64, 2i64))
+        assert dust_miss1 == .Some(2i64)
+        assert tot_miss1 == 2i64
+
+        // Confirm rendered BOM tab displays 1/1 for obsidian.
+        jvl_t_clear_frame_all(sim)
+        marrow.sim_click(sim, "jei.dag.tab.bom")
+        on_hud_2d()
+        jvl_t_clear_frame_all(sim)
+        on_hud_2d()
+        let saw_1_of_1: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+            let i: u64 = 0u64
+            while i < s.glyphs.len() {
+                if s.glyphs[i].content == "1/1" {
+                    return true
+                }
+                i += 1u64
+            }
+            false
+        })
+        assert saw_1_of_1
+
+        // Remove obsidian from inventory: cached DAG tree, BOM, and bookmark subtotals refresh to 0/1.
+        assert marrow.WorldWrite.set_player_slot(7u32, 0u16, marrow.stack_handle_empty())
+        jvl_t_clear_frame_all(sim)
+        on_hud_2d()
+        let (obs_bom0, obs_bmk0, obs_miss0, tot_miss0): (Option<(i64, i64)>, Option<(i64, i64)>, Option<i64>, i64) =
+            jhk_inspect_stock_totals(k_obs)
+        assert obs_bom0 == .Some((0i64, 1i64))
+        assert obs_bmk0 == .Some((0i64, 1i64))
+        assert obs_miss0 == .Some(1i64)
+        assert tot_miss0 == 3i64
+
+        // Add 1 obsidian and 2 osmium dust across separate slots: obsidian is 1/1, dust is 2/2, 0 missing.
+        assert marrow.WorldWrite.set_player_slot(7u32, 3u16, marrow.StackHandle {
+            key: resource.key_from_bits(k_obs)
+            amount: 1i64
+            aux_val: 0u64
+        })
+        assert marrow.WorldWrite.set_player_slot(7u32, 9u16, marrow.StackHandle {
+            key: resource.key_from_bits(k_dust)
+            amount: 2i64
+            aux_val: 0u64
+        })
+        jvl_t_clear_frame_all(sim)
+        on_hud_2d()
+        let (obs_bom2, obs_bmk2, obs_miss2, tot_miss2): (Option<(i64, i64)>, Option<(i64, i64)>, Option<i64>, i64) =
+            jhk_inspect_stock_totals(k_obs)
+        let (dust_bom2, dust_bmk2, dust_miss2, _): (Option<(i64, i64)>, Option<(i64, i64)>, Option<i64>, i64) =
+            jhk_inspect_stock_totals(k_dust)
+        assert obs_bom2 == .Some((1i64, 1i64))
+        assert obs_bmk2 == .Some((1i64, 1i64))
+        assert obs_miss2 == .Some(0i64)
+        assert dust_bom2 == .Some((2i64, 2i64))
+        assert dust_bmk2 == .Some((2i64, 2i64))
+        assert dust_miss2 == .Some(0i64)
+        assert tot_miss2 == 0i64
+
+        // 16x batch scales required obsidian to 16 while preserving have = 1 (missing = 15).
+        jvl_t_clear_frame_all(sim)
+        marrow.sim_click(sim, "jei.dag.mul.16")
+        on_hud_2d()
+        let (obs_bom16, _, obs_miss16, _): (Option<(i64, i64)>, Option<(i64, i64)>, Option<i64>, i64) =
+            jhk_inspect_stock_totals(k_obs)
+        assert obs_bom16 == .Some((1i64, 16i64))
+        assert obs_miss16 == .Some(15i64)
 
         on_shutdown()
     }
