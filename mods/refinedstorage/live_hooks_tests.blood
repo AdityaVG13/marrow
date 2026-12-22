@@ -1918,6 +1918,9 @@ test "rs_live_hooks_crafter_6mode_acm_clicks_portable_refcount_and_color_masks" 
             active_handheld_meta_id: mid
             active_handheld_is_portable: true
             active_handheld_slot: RHK_NO_PLAYER_SLOT
+            last_synced_carried_pid: 0u32
+            has_last_synced_carried: false
+            last_synced_carried: storage.SlotStack.empty()
         }
         rhk_save_active_handheld_if_portable(mut live_box)
         assert component.ComponentInternTable.refcount(live_box.state.components, mid) == 1u32
@@ -2107,6 +2110,9 @@ test "rs_v16_portable_grid_failed_save_relay_mask_and_ghost_eof" {
         active_handheld_meta_id: old_id
         active_handheld_is_portable: true
         active_handheld_slot: RHK_NO_PLAYER_SLOT
+        last_synced_carried_pid: 0u32
+        has_last_synced_carried: false
+        last_synced_carried: storage.SlotStack.empty()
     }
 
     provide { marrow.SimHostV2(sim) } {
@@ -4943,6 +4949,21 @@ test "rs_slice_b_raw_hash_player_inv_and_mcnt_meta_hydration" {
 priv struct RlhTestDropFault {
     pub deny_drops: bool
     pub deny_intern: bool
+    pub deny_slot_write: bool
+    pub deny_carried: bool
+    pub intern_calls: u32
+    pub carried_calls: u32
+}
+
+priv fn rlh_t_fault_default(deny_drops: bool) -> RlhTestDropFault {
+    RlhTestDropFault {
+        deny_drops: deny_drops
+        deny_intern: false
+        deny_slot_write: false
+        deny_carried: false
+        intern_calls: 0u32
+        carried_calls: 0u32
+    }
 }
 
 priv layer RlhTestFaultyWorldWrite(
@@ -4965,9 +4986,22 @@ priv layer RlhTestFaultyWorldWrite(
         provide { marrow.SimHostV2(s) } { marrow.WorldWrite.play_sound(sound_hash, voice_id, dim, pos, volume, pitch, flags) }
     }
     fn set_player_slot(player_id: u32, slot: u16, stack: marrow.StackHandle) -> bool {
+        let deny: bool = std.sync.Shared.with_mutex<RlhTestDropFault, bool>(fault, |mut f: RlhTestDropFault| -> bool {
+            f.deny_slot_write
+        })
+        if deny {
+            return false
+        }
         provide { marrow.SimHostV2(s) } { marrow.WorldWrite.set_player_slot(player_id, slot, stack) }
     }
     fn set_carried(player_id: u32, stack: marrow.StackHandle) -> bool {
+        let deny: bool = std.sync.Shared.with_mutex<RlhTestDropFault, bool>(fault, |mut f: RlhTestDropFault| -> bool {
+            f.carried_calls += 1u32
+            f.deny_carried
+        })
+        if deny {
+            return false
+        }
         provide { marrow.SimHostV2(s) } { marrow.WorldWrite.set_carried(player_id, stack) }
     }
     fn drop_item(dim: i32, pos: marrow.Vec3d, stack: resource.ResourceStack) -> ai.EntityId {
@@ -5025,6 +5059,7 @@ priv layer RlhTestFaultyWorldWrite(
     }
     fn component_intern(meta_id: u32, payload: [u8]) -> bool {
         let deny: bool = std.sync.Shared.with_mutex<RlhTestDropFault, bool>(fault, |mut f: RlhTestDropFault| -> bool {
+            f.intern_calls += 1u32
             f.deny_intern
         })
         if deny {
@@ -5231,7 +5266,7 @@ test "rs_failed_disk_drops_persist_until_delivered_and_mcp1_full_guards_break" {
     let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = rlh_t_sim_new(640i32, 360i32)
     defer marrow.sim_close(move sim)
     let fault: std.sync.Shared<std.sync.Mutex<RlhTestDropFault>> =
-        std.sync.Shared.new_mutex<RlhTestDropFault>(RlhTestDropFault { deny_drops: true, deny_intern: false })
+        std.sync.Shared.new_mutex<RlhTestDropFault>(rlh_t_fault_default(true))
     defer std.sync.Shared.release_mutex(move fault)
     let pid: u32 = 1u32
     let _peid: ai.EntityId = marrow.sim_add_player(sim, pid, 0i32, marrow.Vec3d { x: 1.5f64, y: 64.5f64, z: 1.5f64 })
@@ -5909,7 +5944,7 @@ test "rs_storage_block_committed_break_defers_drop_and_restores_via_mcp1" {
     let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = rlh_t_sim_new(640i32, 360i32)
     defer marrow.sim_close(move sim)
     let fault: std.sync.Shared<std.sync.Mutex<RlhTestDropFault>> =
-        std.sync.Shared.new_mutex<RlhTestDropFault>(RlhTestDropFault { deny_drops: true, deny_intern: false })
+        std.sync.Shared.new_mutex<RlhTestDropFault>(rlh_t_fault_default(true))
     defer std.sync.Shared.release_mutex(move fault)
     let pid: u32 = 1u32
     let _peid: ai.EntityId = marrow.sim_add_player(sim, pid, 0i32, marrow.Vec3d { x: 1.5f64, y: 64.5f64, z: 1.5f64 })
@@ -6038,6 +6073,785 @@ test "rs_storage_block_committed_break_defers_drop_and_restores_via_mcp1" {
                 }
                 _ => assert false,
             }
+            on_shutdown()
+        }
+    }
+}
+priv fn rlh_t_get_interned_bytes(
+    sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    meta_id: u32,
+) -> Option<Vec<u8>> {
+    std.sync.Shared.with_mutex<marrow.SimState, Option<Vec<u8>>>(sim, |mut s: marrow.SimState| -> Option<Vec<u8>> {
+        match s.interned_components.get_view(meta_id) {
+            .Some(v) => .Some(rhk_clone_bytes(v.view_of())),
+            .None => .None,
+        }
+    })
+}
+
+priv fn rlh_t_get_cursor(
+    sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    pid: u32,
+) -> marrow.StackHandle {
+    std.sync.Shared.with_mutex<marrow.SimState, marrow.StackHandle>(sim, |mut s: marrow.SimState| -> marrow.StackHandle {
+        let i: u64 = 0u64
+        while i < s.players.len() {
+            if s.players[i].id == pid {
+                return s.players[i].cursor
+            }
+            i += 1u64
+        }
+        marrow.stack_handle_empty()
+    })
+}
+
+priv fn rlh_t_push_click_pkt(
+    sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    sender_id: u32,
+    screen_id: u16,
+    slot: u16,
+    shift: bool,
+    rev: u32,
+    dim: i32,
+    px: f64,
+    py: f64,
+    pz: f64,
+) {
+    let raw_slot: u32 = slot.to_u32() | (if shift { 0x8000_0000u32 } else { 0u32 })
+    let pkt: [u8; 40] = [0u8; 40]
+    wire.put_u32_le(mut pkt, 0u64, screen_id.to_u32())
+    wire.put_u32_le(mut pkt, 4u64, raw_slot)
+    wire.put_u32_le(mut pkt, 8u64, rev)
+    wire.put_i32_le(mut pkt, 12u64, dim)
+    wire.put_f64_le(mut pkt, 16u64, px)
+    wire.put_f64_le(mut pkt, 24u64, py)
+    wire.put_f64_le(mut pkt, 32u64, pz)
+    let pv: Vec<u8> = rhk_clone_bytes(pkt)
+    let ch: u64 = marrow.channel_hash(RS_CHANNEL_ACTION)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.inbox.push((ch, sender_id, move pv))
+    })
+}
+
+priv fn rlh_t_find_grid_row(g: GridView, key_bits: u64) -> Option<u16> {
+    let i: u64 = 0u64
+    while i < g.visible_rows.len() {
+        let ri: u64 = g.visible_rows[i].to_u64()
+        if ri < g.entries.len() && g.entries[ri].key_bits == key_bits {
+            return .Some(i.to_u16())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+test "rs_legacy_component_ids_remap_to_blood_range_on_load" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = rlh_t_sim_new(640i32, 360i32)
+    defer marrow.sim_close(move sim)
+    let fault: std.sync.Shared<std.sync.Mutex<RlhTestDropFault>> =
+        std.sync.Shared.new_mutex<RlhTestDropFault>(rlh_t_fault_default(false))
+    defer std.sync.Shared.release_mutex(move fault)
+    let pid: u32 = 1u32
+    let _peid: ai.EntityId = marrow.sim_add_player(sim, pid, 0i32, marrow.Vec3d { x: 1.5f64, y: 64.5f64, z: 1.5f64 })
+
+    let dref: RsDiskRefComponent = RsDiskRefComponent {
+        disk_item_id: RS_ITEM_DISK_1K
+        uuid_hi: 0x1111_2222u64
+        uuid_lo: 0x3333_4444u64
+        kind_mask: storage.KIND_MASK_ITEM
+        capacity: storage.DISK_ITEM_1K
+    }
+    let .Some(disk_raw) = rs_encode_disk_ref_mcp1(dref) else { assert false; return }
+    let pat_spec: RsPatternSpec = RsPatternSpec {
+        tab: RsPatternTab.Crafting
+        fuzzy: false
+        recipe_id: 0u32
+        inputs: [RsPatternEntry.resource(0u8, rs_canonical_vanilla_key("iron_ingot"), 0u32, 1i64)]
+        outputs: [RsPatternEntry.resource(0u8, rs_canonical_item_key(RS_QUARTZ_ENRICHED_IRON), 0u32, 1i64)]
+        byproducts: []
+    }
+    let .Some(pat_raw) = rs_encode_pattern_mcp1(pat_spec) else { assert false; return }
+    let pg_comp: RsPortableGridComponent = RsPortableGridComponent.new(false)
+    pg_comp.disk_meta_id = 1u32
+    let .Some(pg_raw) = rs_encode_portable_grid_mcp1(pg_comp) else { assert false; return }
+    let dism: RsDismantledBlockData = RsDismantledBlockData.new(RsNodeKind.Crafter)
+    dism.patterns.push(RsPatternRefEntry { slot: 0u8, recipe_id: 0u32, meta_id: 2u32 })
+    let .Some(dism_raw) = rs_encode_dismantled_block_mcp1(dism) else { assert false; return }
+    let .Some(energy_raw) = rs_encode_controller_energy_mcp1(500i64) else { assert false; return }
+    let jvm_patch: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut jvm_patch, component.KEY_DAMAGE, component.encode_i32_payload(7i32).view_of())
+    let .Some(jvm_raw) = component.encode_patch_checked(jvm_patch) else { assert false; return }
+    let .Some(card_raw) = rs_encode_network_card_mcp1(NetworkCard.unbound()) else { assert false; return }
+
+    let disk_ck: content.CanonicalKey = rs_canonical_item_key(RS_ITEM_DISK_1K)
+    let disk_key_old: resource.ResourceKey = rs_canonical_to_resource_key(disk_ck, 1u32)
+    let disk_base: u64 = rs_canonical_to_resource_key(disk_ck, 0u32).bits
+    let pat_key_old: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, RS_PATTERN, 2u32)
+
+    provide { marrow.SimHostV2(sim) } {
+        provide { RlhTestFaultyWorldWrite(sim, fault) } {
+            let seed: RsLiveState = RsLiveState.new()
+            assert rs_handle_block_place(mut seed, 0i32, 0i32, 64i32, 0i32, RS_DISK_DRIVE, 0u8)
+            let .Some(dnid) = rs_find_node_at(seed.world.nodes, 0i32, 0i32, 64i32, 0i32) else { assert false; return }
+            let d0: storage.StorageDisk = storage.StorageDisk.item(0xAAu64, 0xBBu64, storage.DISK_ITEM_1K)
+            assert storage.StorageDisk.insert(mut d0, disk_key_old, 1i64, false).stored == 1i64
+            assert RsWorld.mount_drive_disk(mut seed.world, dnid, 0u64, move d0)
+            assert rs_handle_block_place(mut seed, 0i32, 1i32, 64i32, 0i32, RS_CRAFTER, 0u8)
+            let .Some(cnid) = rs_find_node_at(seed.world.nodes, 0i32, 1i32, 64i32, 0i32) else { assert false; return }
+            assert rs_set_crafter_pattern_with_meta(mut seed, cnid, 0u64, .Some(77u32), 2u32)
+
+            let held: storage.StorageDisk = storage.StorageDisk.item(0x1111_2222u64, 0x3333_4444u64, storage.DISK_ITEM_1K)
+            assert storage.StorageDisk.insert(mut held, pat_key_old, 1i64, false).stored == 1i64
+            seed.held_disks.push(move held)
+            resource.Inventory.set(mut seed.player_inv, 0u64, resource.stack_new(disk_key_old, 1i64))
+            seed.rlh_pending_drops.push(RlhPendingDrop {
+                dim: 0i32
+                x: 0i32
+                y: 64i32
+                z: 0i32
+                key_bits: disk_key_old.bits
+                amount: 1i64
+                disk_uuid_hi: 0u64
+                disk_uuid_lo: 0u64
+            })
+
+            assert component.ComponentInternTable.insert_with_id(mut seed.components, 1u32, disk_raw.view_of())
+            assert component.ComponentInternTable.retain(mut seed.components, 1u32)
+            assert component.ComponentInternTable.insert_with_id(mut seed.components, 2u32, pat_raw.view_of())
+            assert component.ComponentInternTable.insert_with_id(mut seed.components, 3u32, pg_raw.view_of())
+            assert component.ComponentInternTable.insert_with_id(mut seed.components, 4u32, dism_raw.view_of())
+            assert component.ComponentInternTable.insert_with_id(mut seed.components, 5u32, energy_raw.view_of())
+            assert component.ComponentInternTable.insert_with_id(mut seed.components, 6u32, jvm_raw.view_of())
+            assert component.ComponentInternTable.insert_with_id(mut seed.components, 0x8000_0000u32, card_raw.view_of())
+
+            // Direct decode_rs_live_save also remaps legacy RS-owned IDs while preserving JVM ID 6.
+            let direct_env: Vec<u8> = encode_rs_live_save(seed)
+            let direct_res: Result<RsLiveState, save.SaveError> = try decode_rs_live_save(direct_env.view_of())
+            let .Ok(direct_dec) = direct_res else { assert false; return }
+            assert !component.ComponentInternTable.contains(direct_dec.components, 1u32)
+            assert component.ComponentInternTable.contains(direct_dec.components, 6u32)
+            let .Some(d_disk_mid) = component.ComponentInternTable.lookup_id_by_bytes(direct_dec.components, disk_raw.view_of()) else {
+                assert false
+                return
+            }
+            assert d_disk_mid >= component.BLOOD_META_ID_MIN && d_disk_mid <= component.BLOOD_META_ID_MAX
+            assert component.ComponentInternTable.refcount(direct_dec.components, d_disk_mid) == 2u32
+
+            assert rs_hooks_world_save(seed)
+            on_init()
+            assert on_world_load()
+
+            let new_disk_mid: u32 = 0u32
+            match rhk_try_claim_existing() {
+                .Ready { handle, persisted, slot } => {
+                    let bv: RhkLiveBox = move slot
+                    assert bv.dirty
+                    assert !component.ComponentInternTable.contains(bv.state.components, 1u32)
+                    assert !component.ComponentInternTable.contains(bv.state.components, 2u32)
+                    assert !component.ComponentInternTable.contains(bv.state.components, 3u32)
+                    assert !component.ComponentInternTable.contains(bv.state.components, 4u32)
+                    assert !component.ComponentInternTable.contains(bv.state.components, 5u32)
+                    assert component.ComponentInternTable.contains(bv.state.components, 6u32)
+                    assert component.ComponentInternTable.contains(bv.state.components, 0x8000_0000u32)
+
+                    let .Some(dm) = component.ComponentInternTable.lookup_id_by_bytes(bv.state.components, disk_raw.view_of()) else {
+                        assert false
+                        rhk_release_live_box(handle, persisted, move bv)
+                        return
+                    }
+                    let .Some(pm) = component.ComponentInternTable.lookup_id_by_bytes(bv.state.components, pat_raw.view_of()) else {
+                        assert false
+                        rhk_release_live_box(handle, persisted, move bv)
+                        return
+                    }
+                    new_disk_mid = dm
+                    assert dm >= 0x8000_0001u32 && dm <= component.BLOOD_META_ID_MAX
+                    assert pm >= 0x8000_0001u32 && pm <= component.BLOOD_META_ID_MAX && pm != dm
+                    assert component.ComponentInternTable.refcount(bv.state.components, dm) == 2u32
+
+                    // Duplicate intern returns the migrated Blood-range ID rather than 1.
+                    assert rs_intern_disk_ref(mut bv.state.components, dref) == .Some(dm)
+                    assert component.ComponentInternTable.release(mut bv.state.components, dm)
+
+                    let disk_key_new: resource.ResourceKey = rs_canonical_to_resource_key(disk_ck, dm)
+                    let pat_key_new: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, RS_PATTERN, pm)
+                    assert storage.StorageNetwork.get(bv.state.world.storage, disk_key_old) == 0i64
+                    assert storage.StorageNetwork.get(bv.state.world.storage, disk_key_new) == 1i64
+                    assert storage.StorageDisk.get(bv.state.held_disks[0u64], pat_key_old) == 0i64
+                    assert storage.StorageDisk.get(bv.state.held_disks[0u64], pat_key_new) == 1i64
+                    assert resource.Inventory.get(bv.state.player_inv, 0u64).key.bits == disk_key_new.bits
+                    assert bv.state.rlh_pending_drops.len() == 1u64
+                    assert bv.state.rlh_pending_drops[0u64].key_bits == disk_key_new.bits
+                    let c_pi: u64 = bv.state.world.nodes.payload_idx[cnid.to_u64()].to_u64()
+                    assert bv.state.crafter_pattern_metas[c_pi][0u64] == pm
+
+                    let exp_pg: RsPortableGridComponent = RsPortableGridComponent.new(false)
+                    exp_pg.disk_meta_id = dm
+                    let .Some(exp_pg_raw) = rs_encode_portable_grid_mcp1(exp_pg) else {
+                        assert false
+                        rhk_release_live_box(handle, persisted, move bv)
+                        return
+                    }
+                    let .Some(pgm) = component.ComponentInternTable.lookup_id_by_bytes(bv.state.components, exp_pg_raw.view_of()) else {
+                        assert false
+                        rhk_release_live_box(handle, persisted, move bv)
+                        return
+                    }
+                    assert pgm >= 0x8000_0001u32
+
+                    let exp_dism: RsDismantledBlockData = RsDismantledBlockData.new(RsNodeKind.Crafter)
+                    exp_dism.patterns.push(RsPatternRefEntry { slot: 0u8, recipe_id: 0u32, meta_id: pm })
+                    let .Some(exp_dism_raw) = rs_encode_dismantled_block_mcp1(exp_dism) else {
+                        assert false
+                        rhk_release_live_box(handle, persisted, move bv)
+                        return
+                    }
+                    let .Some(dsm) = component.ComponentInternTable.lookup_id_by_bytes(bv.state.components, exp_dism_raw.view_of()) else {
+                        assert false
+                        rhk_release_live_box(handle, persisted, move bv)
+                        return
+                    }
+                    assert dsm >= 0x8000_0001u32
+
+                    // Mirroring JVM-range non-RS entry 6 skips component_intern and returns true.
+                    let calls_before: u32 = std.sync.Shared.with_mutex<RlhTestDropFault, u32>(fault, |mut f: RlhTestDropFault| -> u32 {
+                        f.intern_calls
+                    })
+                    assert rhk_mirror_component_to_host(bv.state.components, 6u32)
+                    let calls_after: u32 = std.sync.Shared.with_mutex<RlhTestDropFault, u32>(fault, |mut f: RlhTestDropFault| -> u32 {
+                        f.intern_calls
+                    })
+                    assert calls_after == calls_before
+                    assert !marrow.sim_has_interned_component(sim, 6u32)
+
+                    // Verify world.nodes.crafter_pattern_meta is also remapped when populated directly.
+                    let nm_st: RsLiveState = RsLiveState.new()
+                    assert rs_handle_block_place(mut nm_st, 0i32, 0i32, 64i32, 0i32, RS_CRAFTER, 0u8)
+                    let .Some(nm_cid) = rs_find_node_at(nm_st.world.nodes, 0i32, 0i32, 64i32, 0i32) else {
+                        assert false
+                        rhk_release_live_box(handle, persisted, move bv)
+                        return
+                    }
+                    assert component.ComponentInternTable.insert_with_id(mut nm_st.components, 4u32, pat_raw.view_of())
+                    assert RsNodePool.set_crafter_pattern_meta(mut nm_st.world.nodes, nm_cid, 0u64, 4u32)
+                    assert rhk_remap_legacy_component_ids(mut nm_st)
+                    let nm_pi: u64 = nm_st.world.nodes.payload_idx[nm_cid.to_u64()].to_u64()
+                    let nm_got: u32 = nm_st.world.nodes.crafter_pattern_meta[nm_pi][0u64]
+                    assert nm_got >= component.BLOOD_META_ID_MIN && nm_got <= component.BLOOD_META_ID_MAX
+                    assert component.ComponentInternTable.lookup_id_by_bytes(nm_st.components, pat_raw.view_of()) == .Some(nm_got)
+
+                    // Mirroring an unmigrated RS-owned entry in the JVM range fails closed without calling component_intern.
+                    let bad_tbl: component.ComponentInternTable = component.ComponentInternTable.new_blood_range()
+                    assert component.ComponentInternTable.insert_with_id(mut bad_tbl, 9u32, disk_raw.view_of())
+                    assert !rhk_mirror_component_to_host(bad_tbl, 9u32)
+                    let calls_after_bad: u32 = std.sync.Shared.with_mutex<RlhTestDropFault, u32>(fault, |mut f: RlhTestDropFault| -> u32 {
+                        f.intern_calls
+                    })
+                    assert calls_after_bad == calls_before
+
+                    rhk_release_live_box(handle, persisted, move bv)
+                }
+                _ => assert false,
+            }
+
+            // Pending drop now mirrors with the Blood-range ID and delivers on the first server tick.
+            rlh_t_slb_clear_drops(sim)
+            let _ = on_server_tick()
+            assert rlh_t_slb_drop_count(sim) == 1u64
+            let .Some((_, drop_meta, _)) = rlh_t_slb_find_drop_meta(sim, disk_base) else { assert false; return }
+            assert drop_meta == new_disk_mid
+            assert marrow.sim_has_interned_component(sim, drop_meta)
+            assert on_world_save()
+            reset_rs_live_state()
+            assert on_world_load()
+            match rhk_try_claim_existing() {
+                .Ready { handle, persisted, slot } => {
+                    let bv: RhkLiveBox = move slot
+                    assert !bv.dirty
+                    assert bv.state.rlh_pending_drops.len() == 0u64
+                    assert component.ComponentInternTable.contains(bv.state.components, new_disk_mid)
+                    assert !component.ComponentInternTable.contains(bv.state.components, 1u32)
+                    rhk_release_live_box(handle, persisted, move bv)
+                }
+                _ => assert false,
+            }
+            // Kept Blood-range container at 0x8000_0000 referencing legacy ID 1 stays at 0x8000_0000
+            // while legacy ID 1 moves to 0x8000_0001 (never colliding with the reserved container slot).
+            let mix_st: RsLiveState = RsLiveState.new()
+            assert component.ComponentInternTable.insert_with_id(mut mix_st.components, 1u32, disk_raw.view_of())
+            assert component.ComponentInternTable.insert_with_id(mut mix_st.components, 0x8000_0000u32, pg_raw.view_of())
+            assert rhk_remap_legacy_component_ids(mut mix_st)
+            assert !component.ComponentInternTable.contains(mix_st.components, 1u32)
+            assert component.ComponentInternTable.lookup_id_by_bytes(mix_st.components, disk_raw.view_of()) == .Some(0x8000_0001u32)
+            let .Some(mix_pg) = rs_lookup_portable_grid(mix_st.components, 0x8000_0000u32) else { assert false; return }
+            assert mix_pg.disk_meta_id == 0x8000_0001u32
+
+            on_shutdown()
+        }
+    }
+}
+
+test "rs_host_safe_custom_data_nbt_round_trips_and_decodes_on_import" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = rlh_t_sim_new(640i32, 360i32)
+    defer marrow.sim_close(move sim)
+    let pid: u32 = 1u32
+    let _peid: ai.EntityId = marrow.sim_add_player(sim, pid, 0i32, marrow.Vec3d { x: 1.5f64, y: 64.5f64, z: 1.5f64 })
+
+    let iron: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, RS_DEMO_ITEM_IRON, 0u32)
+    let h_sb1k: u64 = rs_canonical_block_item_key(RS_ITEM_STORAGE_BLOCK_1K, 0u8).id_hash
+    let base_sb1k: u64 = rs_canonical_to_resource_key(rs_canonical_block_item_key(RS_ITEM_STORAGE_BLOCK_1K, 0u8), 0u32).bits
+    let base_ctrl: u64 = rs_canonical_to_resource_key(rs_canonical_block_item_key(RS_CONTROLLER, RS_COLOR_LIGHT_BLUE), 0u32).bits
+
+    provide { marrow.SimHostV2(sim) } {
+        let seed: RsLiveState = RsLiveState.new()
+        assert rs_handle_block_place(mut seed, 0i32, 0i32, 64i32, 0i32, RS_ITEM_STORAGE_BLOCK_1K, 0u8)
+        assert storage.StorageNetwork.insert(mut seed.world.storage, iron, 19i64, false) == 19i64
+        assert rs_handle_block_place(mut seed, 0i32, 2i32, 64i32, 0i32, RS_CONTROLLER, RS_COLOR_LIGHT_BLUE)
+        let .Some(cnid) = rs_find_node_at(seed.world.nodes, 0i32, 2i32, 64i32, 0i32) else { assert false; return }
+        let cpi: u64 = seed.world.nodes.payload_idx[cnid.to_u64()].to_u64()
+        seed.world.nodes.ctrl_energy[cpi] = 777i64
+        assert rs_hooks_world_save(seed)
+
+        on_init()
+        assert on_world_load()
+        rlh_t_slb_clear_drops(sim)
+
+        marrow.sim_set_event_context(sim, rlh_t_v28_ev(21u16, 0i32, 0i32, 64i32, 0i32, 0u32, pid, 0u64, 0u64, 0u32))
+        assert on_block_break()
+        marrow.sim_set_event_context(sim, rlh_t_v28_ev(21u16, 0i32, 2i32, 64i32, 0i32, 0u32, pid, 0u64, 0u64, 0u32))
+        assert on_block_break()
+
+        let .Some((_, sb_meta, _)) = rlh_t_slb_find_drop_meta(sim, base_sb1k) else { assert false; return }
+        let .Some((_, ctrl_meta, _)) = rlh_t_slb_find_drop_meta(sim, base_ctrl) else { assert false; return }
+        assert sb_meta >= component.BLOOD_META_ID_MIN && sb_meta <= component.BLOOD_META_ID_MAX
+        assert ctrl_meta >= component.BLOOD_META_ID_MIN && ctrl_meta <= component.BLOOD_META_ID_MAX
+
+        let .Some(wire_sb) = rlh_t_get_interned_bytes(sim, sb_meta) else { assert false; return }
+        let .Some(wire_ctrl) = rlh_t_get_interned_bytes(sim, ctrl_meta) else { assert false; return }
+        assert component.is_valid_canonical_patch(wire_sb.view_of())
+        assert component.is_valid_canonical_patch(wire_ctrl.view_of())
+
+        let .Some(p_sb) = component.decode_patch(wire_sb.view_of()) else { assert false; return }
+        assert p_sb.entries.len() == 1u64
+        assert p_sb.entries[0u64].key_id == component.KEY_CUSTOM_DATA
+        assert !p_sb.entries[0u64].removed
+        let nbt_sb: [u8] = p_sb.entries[0u64].payload.view_of()
+        assert nbt_sb.len() > 25u64
+        assert nbt_sb[0u64] == 10u8 && nbt_sb[1u64] == 0u8 && nbt_sb[2u64] == 0u8
+        assert nbt_sb[3u64] == 7u8 && nbt_sb[4u64] == 0u8 && nbt_sb[5u64] == 14u8
+        assert nbt_sb[nbt_sb.len() - 1u64] == 0u8
+
+        let .Some(p_ctrl) = component.decode_patch(wire_ctrl.view_of()) else { assert false; return }
+        assert p_ctrl.entries.len() == 1u64 && p_ctrl.entries[0u64].key_id == component.KEY_CUSTOM_DATA
+
+        match rhk_try_claim_existing() {
+            .Ready { handle, persisted, slot } => {
+                let bv: RhkLiveBox = move slot
+                let .Some((_, raw_inner)) = component.ComponentInternTable.lookup_owned(bv.state.components, sb_meta) else {
+                    assert false
+                    rhk_release_live_box(handle, persisted, move bv)
+                    return
+                }
+                assert std.bytes.eq(nbt_sb[24u64..24u64 + raw_inner.len()], raw_inner.view_of())
+                bv.state.components = component.ComponentInternTable.new_blood_range()
+                assert rs_hooks_block_place_with_mcp1(mut bv.state, 0i32, 4i32, 64i32, 0i32, h_sb1k, wire_sb.view_of())
+                assert bv.state.held_disks.len() == 0u64
+                assert storage.StorageNetwork.get(bv.state.world.storage, iron) == 19i64
+                assert component.ComponentInternTable.lookup_id_by_bytes(bv.state.components, raw_inner.view_of()).is_some()
+
+                // Mixed patch (minecraft:custom_name + marrow:rs_storage_disk) round-trips cleanly.
+                let .Some(inner_patch) = component.decode_patch(raw_inner.view_of()) else {
+                    assert false
+                    rhk_release_live_box(handle, persisted, move bv)
+                    return
+                }
+                let mixed: component.ComponentPatch = component.ComponentPatch.new()
+                component.ComponentPatch.set_key(mut mixed, component.KEY_CUSTOM_NAME, "MyDisk")
+                component.ComponentPatch.set_key(
+                    mut mixed,
+                    inner_patch.entries[0u64].key_id,
+                    inner_patch.entries[0u64].payload.view_of(),
+                )
+                let .Some(mixed_raw) = component.encode_patch_checked(mixed) else {
+                    assert false
+                    rhk_release_live_box(handle, persisted, move bv)
+                    return
+                }
+                let .Some(mixed_wire) = rhk_encode_host_safe_mcp1(mixed_raw.view_of()) else {
+                    assert false
+                    rhk_release_live_box(handle, persisted, move bv)
+                    return
+                }
+                let .Some(mixed_back) = rhk_decode_host_mcp1_to_rs(mixed_wire.view_of()) else {
+                    assert false
+                    rhk_release_live_box(handle, persisted, move bv)
+                    return
+                }
+                assert std.bytes.eq(mixed_back.view_of(), mixed_raw.view_of())
+
+                // Tampered wrapper attempting to smuggle minecraft:damage fails closed.
+                let bad_inner: component.ComponentPatch = component.ComponentPatch.new()
+                component.ComponentPatch.set_key(mut bad_inner, component.KEY_DAMAGE, component.encode_i32_payload(3i32).view_of())
+                let .Some(bad_inner_raw) = component.encode_patch_checked(bad_inner) else {
+                    assert false
+                    rhk_release_live_box(handle, persisted, move bv)
+                    return
+                }
+                let .Some(bad_nbt) = rhk_encode_rs_custom_data_nbt(bad_inner_raw.view_of()) else {
+                    assert false
+                    rhk_release_live_box(handle, persisted, move bv)
+                    return
+                }
+                let bad_outer: component.ComponentPatch = component.ComponentPatch.new()
+                component.ComponentPatch.set_key(mut bad_outer, component.KEY_CUSTOM_DATA, bad_nbt.view_of())
+                let .Some(bad_outer_raw) = component.encode_patch_checked(bad_outer) else {
+                    assert false
+                    rhk_release_live_box(handle, persisted, move bv)
+                    return
+                }
+                assert rhk_decode_host_mcp1_to_rs(bad_outer_raw.view_of()).is_none()
+
+                // Unrelated minecraft:custom_data passes through unchanged.
+                let plain_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(9u64)
+                plain_buf.push_bytes([10u8, 0u8, 0u8, 1u8, 0u8, 1u8, 'x', 1u8, 0u8])
+                let plain_patch: component.ComponentPatch = component.ComponentPatch.new()
+                component.ComponentPatch.set_key(mut plain_patch, component.KEY_CUSTOM_DATA, plain_buf.view_of())
+                let .Some(plain_raw) = component.encode_patch_checked(plain_patch) else {
+                    assert false
+                    rhk_release_live_box(handle, persisted, move bv)
+                    return
+                }
+                let .Some(plain_back) = rhk_decode_host_mcp1_to_rs(plain_raw.view_of()) else {
+                    assert false
+                    rhk_release_live_box(handle, persisted, move bv)
+                    return
+                }
+                assert std.bytes.eq(plain_back.view_of(), plain_raw.view_of())
+
+                rhk_release_live_box(handle, persisted, move bv)
+            }
+            _ => assert false,
+        }
+        on_shutdown()
+    }
+}
+
+test "rs_failed_mirror_rolls_back_grid_transfer_and_retries_cursor_write" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = rlh_t_sim_new(640i32, 360i32)
+    defer marrow.sim_close(move sim)
+    let fault: std.sync.Shared<std.sync.Mutex<RlhTestDropFault>> =
+        std.sync.Shared.new_mutex<RlhTestDropFault>(rlh_t_fault_default(false))
+    defer std.sync.Shared.release_mutex(move fault)
+    let pid: u32 = 1u32
+    let _peid: ai.EntityId = marrow.sim_add_player(sim, pid, 0i32, marrow.Vec3d { x: 1.5f64, y: 64.5f64, z: 1.5f64 })
+
+    let dref: RsDiskRefComponent = RsDiskRefComponent {
+        disk_item_id: RS_ITEM_DISK_1K
+        uuid_hi: 0x5555u64
+        uuid_lo: 0x6666u64
+        kind_mask: storage.KIND_MASK_ITEM
+        capacity: storage.DISK_ITEM_1K
+    }
+    let iron: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, RS_DEMO_ITEM_IRON, 0u32)
+
+    provide { marrow.SimHostV2(sim) } {
+        provide { RlhTestFaultyWorldWrite(sim, fault) } {
+            let seed: RsLiveState = RsLiveState.new()
+            assert rs_handle_block_place(mut seed, 0i32, 0i32, 64i32, 0i32, RS_CREATIVE_CONTROLLER, RS_COLOR_LIGHT_BLUE)
+            assert rs_handle_block_place(mut seed, 0i32, 1i32, 64i32, 0i32, RS_DISK_DRIVE, 0u8)
+            assert rs_handle_block_place(mut seed, 0i32, 2i32, 64i32, 0i32, RS_GRID, RS_COLOR_LIGHT_BLUE)
+            let .Some(dnid) = rs_find_node_at(seed.world.nodes, 0i32, 1i32, 64i32, 0i32) else { assert false; return }
+            let .Some(dmeta) = rs_intern_disk_ref(mut seed.components, dref) else { assert false; return }
+            let comp_key: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, RS_ITEM_DISK_1K, dmeta)
+            let mount_d: storage.StorageDisk = storage.StorageDisk.item(0x7777u64, 0x8888u64, storage.DISK_ITEM_1K)
+            assert storage.StorageDisk.insert(mut mount_d, comp_key, 4i64, false).stored == 4i64
+            assert RsWorld.mount_drive_disk(mut seed.world, dnid, 0u64, move mount_d)
+            assert rs_hooks_world_save(seed)
+
+            on_init()
+            assert on_world_load()
+            assert on_server_tick() == 1u64
+
+            marrow.sim_set_event_context(sim, rlh_t_v28_ev(22u16, 0i32, 2i32, 64i32, 0i32, 0u32, pid, 0u64, 0u64, 0u32))
+            assert on_block_interact()
+            assert on_hud_2d()
+
+            // A. Failed component_intern during withdrawal rolls back player slot and storage debit.
+            std.sync.Shared.with_mutex<RlhTestDropFault, ()>(fault, |mut f: RlhTestDropFault| { f.deny_intern = true })
+            marrow.sim_set_slot_action(sim, "grid_slot_0", marrow.SlotAction.QuickMove)
+            assert on_hud_2d()
+            assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(pid, 9u16))
+            assert !marrow.sim_has_interned_component(sim, dmeta)
+            match rhk_try_claim_existing() {
+                .Ready { handle, persisted, slot } => {
+                    let bv: RhkLiveBox = move slot
+                    assert resource.stack_is_empty(resource.Inventory.get(bv.state.player_inv, 0u64))
+                    assert storage.StorageNetwork.get(bv.state.world.storage, comp_key) == 4i64
+                    rhk_release_live_box(handle, persisted, move bv)
+                }
+                _ => assert false,
+            }
+
+            // Re-enabling component_intern lets the subsequent withdrawal succeed.
+            std.sync.Shared.with_mutex<RlhTestDropFault, ()>(fault, |mut f: RlhTestDropFault| { f.deny_intern = false })
+            marrow.sim_set_slot_action(sim, "grid_slot_0", marrow.SlotAction.QuickMove)
+            assert on_hud_2d()
+            let got: marrow.StackHandle = marrow.WorldRead.player_slot_get(pid, 9u16)
+            assert got.amount == 4i64 && (got.aux_val & 0xFFFF_FFFFu64).to_u32() == dmeta
+            assert marrow.sim_has_interned_component(sim, dmeta)
+
+            // B. Failed set_player_slot during deposit rolls back storage credit (no dupe).
+            assert marrow.WorldWrite.set_player_slot(pid, 0u16, marrow.StackHandle {
+                key: iron
+                amount: 12i64
+                aux_val: 0u64
+            })
+            assert on_hud_2d()
+            std.sync.Shared.with_mutex<RlhTestDropFault, ()>(fault, |mut f: RlhTestDropFault| { f.deny_slot_write = true })
+            marrow.sim_set_slot_action(sim, "inv_27", marrow.SlotAction.QuickMove)
+            assert on_hud_2d()
+            assert marrow.WorldRead.player_slot_get(pid, 0u16).amount == 12i64
+            match rhk_try_claim_existing() {
+                .Ready { handle, persisted, slot } => {
+                    let bv: RhkLiveBox = move slot
+                    assert storage.StorageNetwork.get(bv.state.world.storage, iron) == 0i64
+                    rhk_release_live_box(handle, persisted, move bv)
+                }
+                _ => assert false,
+            }
+            std.sync.Shared.with_mutex<RlhTestDropFault, ()>(fault, |mut f: RlhTestDropFault| { f.deny_slot_write = false })
+
+            // C. Failed cursor write is retried against the last successful host cursor on the next frame.
+            marrow.sim_set_event_context(sim, rlh_t_v28_ev(22u16, 0i32, 1i32, 64i32, 0i32, 0u32, pid, 0u64, 0u64, 0u32))
+            assert on_block_interact()
+            assert marrow.WorldWrite.set_player_slot(pid, 1u16, marrow.StackHandle {
+                key: comp_key
+                amount: 1i64
+                aux_val: dmeta.to_u64()
+            })
+            assert on_hud_2d()
+            std.sync.Shared.with_mutex<RlhTestDropFault, ()>(fault, |mut f: RlhTestDropFault| {
+                f.deny_carried = true
+                f.carried_calls = 0u32
+            })
+            marrow.sim_set_slot_action(sim, "inv_28", marrow.SlotAction.PickupAll)
+            assert on_hud_2d()
+            assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(pid, 1u16))
+            assert marrow.stack_handle_is_empty(rlh_t_get_cursor(sim, pid))
+            let calls_after_fail: u32 = std.sync.Shared.with_mutex<RlhTestDropFault, u32>(fault, |mut f: RlhTestDropFault| -> u32 {
+                f.deny_carried = false
+                f.carried_calls
+            })
+            assert calls_after_fail == 1u32
+            assert on_hud_2d()
+            let cur_ok: marrow.StackHandle = rlh_t_get_cursor(sim, pid)
+            assert cur_ok.amount == 1i64 && (cur_ok.aux_val & 0xFFFF_FFFFu64).to_u32() == dmeta
+            let calls_after_ok: u32 = std.sync.Shared.with_mutex<RlhTestDropFault, u32>(fault, |mut f: RlhTestDropFault| -> u32 {
+                f.carried_calls
+            })
+            assert calls_after_ok == 2u32
+            assert on_hud_2d()
+            let calls_idle: u32 = std.sync.Shared.with_mutex<RlhTestDropFault, u32>(fault, |mut f: RlhTestDropFault| -> u32 {
+                f.carried_calls
+            })
+            assert calls_idle == 2u32
+
+            // D. Placing carried disk into empty slot while component_intern fails restores session.carried.
+            std.sync.Shared.with_mutex<RlhTestDropFault, ()>(fault, |mut f: RlhTestDropFault| { f.deny_intern = true })
+            marrow.sim_set_slot_action(sim, "inv_28", marrow.SlotAction.PlaceAll)
+            assert on_hud_2d()
+            assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(pid, 1u16))
+            let cur_kept: marrow.StackHandle = rlh_t_get_cursor(sim, pid)
+            assert cur_kept.amount == 1i64 && (cur_kept.aux_val & 0xFFFF_FFFFu64).to_u32() == dmeta
+            match rhk_try_claim_existing() {
+                .Ready { handle, persisted, slot } => {
+                    let bv: RhkLiveBox = move slot
+                    assert !storage.SlotStack.is_empty(rhk_get_active_carried(bv.state))
+                    rhk_release_live_box(handle, persisted, move bv)
+                }
+                _ => assert false,
+            }
+
+            // E. Shift-ejecting the sole disk from Disk Drive while component_intern fails remounts it.
+            marrow.sim_set_slot_action(sim, "drive_disk_0", marrow.SlotAction.QuickMove)
+            assert on_hud_2d()
+            match rhk_try_claim_existing() {
+                .Ready { handle, persisted, slot } => {
+                    let bv: RhkLiveBox = move slot
+                    assert bv.state.held_disks.len() == 0u64
+                    assert bv.state.world.storage.disks.len() == 1u64
+                    rhk_release_live_box(handle, persisted, move bv)
+                }
+                _ => assert false,
+            }
+            std.sync.Shared.with_mutex<RlhTestDropFault, ()>(fault, |mut f: RlhTestDropFault| { f.deny_intern = false })
+            on_shutdown()
+        }
+    }
+}
+
+test "rs_net_c2s_action_syncs_per_sender_inventory_and_rejects_missing_player" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = rlh_t_sim_new(640i32, 360i32)
+    defer marrow.sim_close(move sim)
+    let fault: std.sync.Shared<std.sync.Mutex<RlhTestDropFault>> =
+        std.sync.Shared.new_mutex<RlhTestDropFault>(rlh_t_fault_default(false))
+    defer std.sync.Shared.release_mutex(move fault)
+    let pid1: u32 = 1u32
+    let pid2: u32 = 2u32
+    let pid_missing: u32 = 99u32
+    let _p1: ai.EntityId = marrow.sim_add_player(sim, pid1, 0i32, marrow.Vec3d { x: 2.5f64, y: 64.5f64, z: 1.5f64 })
+    let _p2: ai.EntityId = marrow.sim_add_player(sim, pid2, 0i32, marrow.Vec3d { x: 2.5f64, y: 64.5f64, z: 1.5f64 })
+
+    let iron: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, RS_DEMO_ITEM_IRON, 0u32)
+    let gold: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, RS_DEMO_ITEM_GOLD, 0u32)
+    let grid_sid: u16 = RS_SCREEN_GRID.to_u16()
+
+    provide { marrow.SimHostV2(sim) } {
+        provide { RlhTestFaultyWorldWrite(sim, fault) } {
+            let seed: RsLiveState = RsLiveState.new()
+            assert rs_handle_block_place(mut seed, 0i32, 0i32, 64i32, 0i32, RS_CREATIVE_CONTROLLER, RS_COLOR_LIGHT_BLUE)
+            assert rs_handle_block_place(mut seed, 0i32, 1i32, 64i32, 0i32, RS_DISK_DRIVE, 0u8)
+            assert rs_handle_block_place(mut seed, 0i32, 2i32, 64i32, 0i32, RS_GRID, RS_COLOR_LIGHT_BLUE)
+            let .Some(dnid) = rs_find_node_at(seed.world.nodes, 0i32, 1i32, 64i32, 0i32) else { assert false; return }
+            let d0: storage.StorageDisk = storage.StorageDisk.item(0x9001u64, 0x9002u64, storage.DISK_ITEM_1K)
+            assert storage.StorageDisk.insert(mut d0, iron, 20i64, false).stored == 20i64
+            let dref: RsDiskRefComponent = RsDiskRefComponent {
+                disk_item_id: RS_ITEM_DISK_1K
+                uuid_hi: 0xABCDu64
+                uuid_lo: 0xEF01u64
+                kind_mask: storage.KIND_MASK_ITEM
+                capacity: storage.DISK_ITEM_1K
+            }
+            let .Some(dmeta) = rs_intern_disk_ref(mut seed.components, dref) else { assert false; return }
+            let comp_key: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, RS_ITEM_DISK_1K, dmeta)
+            assert storage.StorageDisk.insert(mut d0, comp_key, 2i64, false).stored == 2i64
+            assert RsWorld.mount_drive_disk(mut seed.world, dnid, 0u64, move d0)
+            assert rs_hooks_world_save(seed)
+
+            on_init()
+            assert on_world_load()
+            assert on_server_tick() == 1u64
+
+            let rev1: u32 = 0u32
+            let rev2: u32 = 0u32
+            let rev_m: u32 = 0u32
+            let iron_slot: u16 = 0u16
+            let comp_slot: u16 = 1u16
+            match rhk_try_claim_existing() {
+                .Ready { handle, persisted, slot } => {
+                    let bv: RhkLiveBox = move slot
+                    let .Some((_, r1)) = rs_hooks_block_interact(mut bv.state, pid1.to_u64(), 0i32, 2i32, 64i32, 0i32, 0i32, 2.5f64, 64.5f64, 1.5f64) else {
+                        assert false; rhk_release_live_box(handle, persisted, move bv); return
+                    }
+                    let .Some((_, r2)) = rs_hooks_block_interact(mut bv.state, pid2.to_u64(), 0i32, 2i32, 64i32, 0i32, 0i32, 2.5f64, 64.5f64, 1.5f64) else {
+                        assert false; rhk_release_live_box(handle, persisted, move bv); return
+                    }
+                    let .Some((_, rm)) = rs_hooks_block_interact(mut bv.state, pid_missing.to_u64(), 0i32, 2i32, 64i32, 0i32, 0i32, 2.5f64, 64.5f64, 1.5f64) else {
+                        assert false; rhk_release_live_box(handle, persisted, move bv); return
+                    }
+                    rev1 = r1
+                    rev2 = r2
+                    rev_m = rm
+                    rlh_sync_grid_from_storage(mut bv.state)
+                    iron_slot = rlh_t_find_grid_row(bv.state.grid, iron.bits) ?? 0u16
+                    comp_slot = rlh_t_find_grid_row(bv.state.grid, comp_key.bits) ?? 1u16
+                    rhk_release_live_box(handle, persisted, move bv)
+                }
+                _ => assert false,
+            }
+
+            // Fill all 36 host slots of both pid1 and pid2 with full stacks of gold (cached player_inv stays empty).
+            let s: u16 = 0u16
+            while s < 36u16 {
+                assert marrow.WorldWrite.set_player_slot(pid1, s, marrow.StackHandle { key: gold, amount: 64i64, aux_val: 0u64 })
+                assert marrow.WorldWrite.set_player_slot(pid2, s, marrow.StackHandle { key: gold, amount: 64i64, aux_val: 0u64 })
+                s += 1u16
+            }
+
+            // A. Full host inventory blocks withdrawal despite empty cached st.player_inv.
+            rlh_t_push_click_pkt(sim, pid1, grid_sid, iron_slot, false, rev1, 0i32, 2.5f64, 64.5f64, 1.5f64)
+            assert on_net_c2s() == 0u32
+            match rhk_try_claim_existing() {
+                .Ready { handle, persisted, slot } => {
+                    let bv: RhkLiveBox = move slot
+                    assert storage.StorageNetwork.get(bv.state.world.storage, iron) == 20i64
+                    rhk_release_live_box(handle, persisted, move bv)
+                }
+                _ => assert false,
+            }
+
+            // B. Queue two packets in one call: pid1 (1 free slot -> succeeds) then pid2 (still full -> rejected).
+            assert marrow.WorldWrite.set_player_slot(pid1, 9u16, marrow.stack_handle_empty())
+            rlh_t_push_click_pkt(sim, pid1, grid_sid, iron_slot, false, rev1, 0i32, 2.5f64, 64.5f64, 1.5f64)
+            rlh_t_push_click_pkt(sim, pid2, grid_sid, iron_slot, false, rev2, 0i32, 2.5f64, 64.5f64, 1.5f64)
+            assert on_net_c2s() == 1u32
+            let p1_got: marrow.StackHandle = marrow.WorldRead.player_slot_get(pid1, 9u16)
+            assert p1_got.key.bits == iron.bits && p1_got.amount == 1i64
+            let p2_slot: marrow.StackHandle = marrow.WorldRead.player_slot_get(pid2, 9u16)
+            assert p2_slot.key.bits == gold.bits && p2_slot.amount == 64i64
+            match rhk_try_claim_existing() {
+                .Ready { handle, persisted, slot } => {
+                    let bv: RhkLiveBox = move slot
+                    assert storage.StorageNetwork.get(bv.state.world.storage, iron) == 19i64
+                    rhk_release_live_box(handle, persisted, move bv)
+                }
+                _ => assert false,
+            }
+
+            // C. Free a slot for pid2; remote withdrawal pushes to pid2 and leaves pid1's cached inv intact.
+            assert marrow.WorldWrite.set_player_slot(pid2, 9u16, marrow.stack_handle_empty())
+            rlh_t_push_click_pkt(sim, pid2, grid_sid, iron_slot, false, rev2, 0i32, 2.5f64, 64.5f64, 1.5f64)
+            assert on_net_c2s() == 1u32
+            let p2_got: marrow.StackHandle = marrow.WorldRead.player_slot_get(pid2, 9u16)
+            assert p2_got.key.bits == iron.bits && p2_got.amount == 1i64
+            assert marrow.WorldRead.player_slot_get(pid1, 9u16).amount == 1i64
+            match rhk_try_claim_existing() {
+                .Ready { handle, persisted, slot } => {
+                    let bv: RhkLiveBox = move slot
+                    assert storage.StorageNetwork.get(bv.state.world.storage, iron) == 18i64
+                    assert resource.Inventory.get(bv.state.player_inv, 0u64).key.bits == iron.bits
+                    rhk_release_live_box(handle, persisted, move bv)
+                }
+                _ => assert false,
+            }
+
+            // D. Missing sender player inventory is rejected without touching storage.
+            rlh_t_push_click_pkt(sim, pid_missing, grid_sid, iron_slot, false, rev_m, 0i32, 2.5f64, 64.5f64, 1.5f64)
+            assert on_net_c2s() == 0u32
+            match rhk_try_claim_existing() {
+                .Ready { handle, persisted, slot } => {
+                    let bv: RhkLiveBox = move slot
+                    assert storage.StorageNetwork.get(bv.state.world.storage, iron) == 18i64
+                    rhk_release_live_box(handle, persisted, move bv)
+                }
+                _ => assert false,
+            }
+
+            // E. Preflight rejects component-bearing withdrawal when component_intern fails, preserving storage and rev.
+            assert marrow.WorldWrite.set_player_slot(pid1, 10u16, marrow.stack_handle_empty())
+            let cur_rev1: u32 = match rhk_try_claim_existing() {
+                .Ready { handle, persisted, slot } => {
+                    let bv: RhkLiveBox = move slot
+                    let r: u32 = bv.state.screen_rev
+                    rhk_release_live_box(handle, persisted, move bv)
+                    r
+                }
+                _ => 0u32,
+            }
+            std.sync.Shared.with_mutex<RlhTestDropFault, ()>(fault, |mut f: RlhTestDropFault| { f.deny_intern = true })
+            rlh_t_push_click_pkt(sim, pid1, grid_sid, comp_slot, false, cur_rev1, 0i32, 2.5f64, 64.5f64, 1.5f64)
+            assert on_net_c2s() == 0u32
+            assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(pid1, 10u16))
+            match rhk_try_claim_existing() {
+                .Ready { handle, persisted, slot } => {
+                    let bv: RhkLiveBox = move slot
+                    assert storage.StorageNetwork.get(bv.state.world.storage, comp_key) == 2i64
+                    assert bv.state.screen_rev == cur_rev1
+                    rhk_release_live_box(handle, persisted, move bv)
+                }
+                _ => assert false,
+            }
+            std.sync.Shared.with_mutex<RlhTestDropFault, ()>(fault, |mut f: RlhTestDropFault| { f.deny_intern = false })
             on_shutdown()
         }
     }
