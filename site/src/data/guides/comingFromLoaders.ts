@@ -727,13 +727,13 @@ marrow dev compass --game-dir ./run --slot 0`,
       },
       {
         type: "p",
-        text: "Marrow attaches to unmodified vanilla `1.7.10` through the unified multi-release `host-core` agent (`marrow-agent-core.jar`, `--release 8` base) with zero Forge, zero ASM, zero Mixin, and zero LWJGL3ify. Standalone `1.7.10` passes live capture (`10/10` cold-start `200 OK`, `fboEnable:true`, clean exit `0`) and enters a real world live with 17 mods, `0` traps, and missing textures cut from `666` to `26`; remaining mod parity continues expanding. One Blood codebase targets `1.7.10`, `1.21.1`, and `26.1.2` without maintaining separate Java 8 and Java 25 branches.",
+        text: "Marrow attaches to unmodified vanilla `1.7.10` through the unified multi-release `host-core` agent (`marrow-agent-core.jar`, `--release 8` base) with zero Forge, zero ASM, zero Mixin, and zero LWJGL3ify. Standalone `1.7.10` passes live capture (`10/10` cold-start `200 OK`, `fboEnable:true`, clean exit `0`) and enters a real world live with 17 mods, `0` traps, and missing-texture `FileNotFoundException` counts cut `666 -> 26` in `all17-v3`, with all `26/26` lookups resolved in `e0a219b` and live `1.7.10` verification (`all17-v4` at `34b5018`) confirming `0` live `FileNotFoundException`, `0` `WARN` entries, `0` `ERROR` entries, and `25` total log lines; remaining mod parity continues expanding. One Blood codebase targets `1.7.10`, `1.21.1`, and `26.1.2` without maintaining separate Java 8 and Java 25 branches.",
       },
       {
         type: "callout",
         tone: "status",
         title: "1.7.10 standalone host status",
-        text: "The unified multi-release `host-core` build (`host/src/`) compiles `marrow-bridge-core.jar` (`--release 8`) and `marrow-agent-core.jar` (`--release 8` base for Java 8 JNI + LWJGL 2, plus `META-INF/versions/25` FFM overlay) and passes **39/39** registered `host-core` suites (`0` unregistered, including `VesselLightSimTest` `260/260`, `VesselServerAccelTest` `583/583`, and `CrossLangWireTest` `526/526`; 39 on JDK 25 with `0` `sun.misc.Unsafe` warnings, 3 repeated with forced JNI, 39 on JRE 8 when available). **Standalone `1.7.10` host is live (`10/10` cold-start `200 OK`, `fboEnable:true`) and enters a real world with 17 mods, `0` traps, and missing textures cut from `666` to `26`; remaining mod parity continues expanding.** Attach it with a single `-javaagent:` and `-Xss8m` via `marrow install --prism <dir> --mc 1.7.10`.",
+        text: "The unified multi-release `host-core` build (`host/src/`) compiles `marrow-bridge-core.jar` (`--release 8`) and `marrow-agent-core.jar` (`--release 8` base for Java 8 JNI + LWJGL 2, plus `META-INF/versions/25` FFM overlay) and passes **39/39** registered `host-core` suites (`0` unregistered, including `VesselLightSimTest` `260/260`, `VesselServerAccelTest` `583/583`, and `CrossLangWireTest` `526/526`; 39 on JDK 25 with `0` `sun.misc.Unsafe` warnings, 3 repeated with forced JNI, 39 on JRE 8 when available). **Standalone `1.7.10` host is live (`10/10` cold-start `200 OK`, `fboEnable:true`) and enters a real world with 17 mods, `0` traps, and `FileNotFoundException` counts cut `666 -> 26` in `all17-v3`, all `26/26` lookups resolved in `e0a219b`, and live `1.7.10` verification (`all17-v4` at `34b5018`) confirming `0` live `FileNotFoundException`, `0` `WARN` entries, `0` `ERROR` entries, and `25` total log lines; remaining mod parity continues expanding.** Attach it with a single `-javaagent:` and `-Xss8m` via `marrow install --prism <dir> --mc 1.7.10`.",
       },
       { type: "h2", id: "at-a-glance", text: "At a glance" },
       {
@@ -1341,7 +1341,7 @@ test "overworld_min_y handles 1.7.10 and modern versions" {
       { type: "h2", id: "one-manifest", text: "5. One manifest for all three versions" },
       {
         type: "p",
-        text: "List every target Minecraft version in `marrow.blood` and fuse once. All three versions share the unified `host-core` agent (`marrow-agent-core.jar`): `1.21.1` and `26.1.2` run on the Java 25 FFM overlay, and `1.7.10` runs on the `--release 8` JNI base with `10/10` cold-start `200 OK` captures and live world entry with 17 mods and `0` traps (missing textures cut from `666` to `26`; remaining mod parity continues expanding).",
+        text: "List every target Minecraft version in `marrow.blood` and fuse once. All three versions share the unified `host-core` agent (`marrow-agent-core.jar`): `1.21.1` and `26.1.2` run on the Java 25 FFM overlay, and `1.7.10` runs on the `--release 8` JNI base with `10/10` cold-start `200 OK` captures and live world entry with 17 mods and `0` traps (`FileNotFoundException` `666 -> 26` in `all17-v3`, `26/26` lookups resolved in `e0a219b`, and `0` live `FileNotFoundException` with `0` `WARN` entries, `0` `ERROR` entries, and `25` total log lines in `all17-v4` at `34b5018`; remaining mod parity continues expanding).",
       },
       {
         type: "code",

@@ -2427,12 +2427,97 @@ priv fn cs_resolve_core_jars(bin_dir: str, fallback_dir: str) -> Result<(str, st
     .Ok((move agent_jar, move bridge_jar))
 }
 
+priv struct CsSessionPaths {
+    pub game_dir: str
+    pub stdout_log: str
+    pub stderr_log: str
+    pub audio_wav: str
+}
+
+priv fn cs_resolve_default_session_wav(run_dir: str, sess_name: str) -> str {
+    pjoin(run_dir, "audio-${sess_name}.wav")
+}
+
+priv fn cs_resolve_session_paths(
+    run_dir: str,
+    sess_name: str,
+    record_audio: bool,
+    explicit_audio_wav: str,
+) -> CsSessionPaths {
+    let wav: str = if !record_audio {
+        ""
+    } else if explicit_audio_wav.len() > 0u64 {
+        explicit_audio_wav.clone()
+    } else {
+        cs_resolve_default_session_wav(run_dir, sess_name)
+    }
+    CsSessionPaths {
+        game_dir: pjoin(run_dir, "gd-${sess_name}"),
+        stdout_log: pjoin(run_dir, "stdout-${sess_name}.log"),
+        stderr_log: pjoin(run_dir, "stderr-${sess_name}.log"),
+        audio_wav: move wav,
+    }
+}
+
+priv fn cs_resolve_video_mux_audio(
+    item: SiteMediaItem,
+    run_dir: str,
+    record_audio: bool,
+    explicit_audio_wav: str,
+) -> str needs { std.sys.Fs } {
+    if !record_audio {
+        return ""
+    }
+    if explicit_audio_wav.len() > 0u64 {
+        return if fs_exists(explicit_audio_wav) { explicit_audio_wav.clone() } else { "" }
+    }
+    let gi: u64 = 0u64
+    while gi < item.segments.len() {
+        let cand: str = cs_resolve_default_session_wav(run_dir, item.segments[gi].session)
+        if fs_exists(cand) {
+            return move cand
+        }
+        gi += 1u64
+    }
+    ""
+}
+
+priv fn cs_create_session_game_dir(gd: str) -> Result<(), str> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.create_dir_mode(gd, 448u32)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.Exists {
+                .Err("session game directory '${gd}' already exists")
+            } else {
+                .Err("failed to create session game directory '${gd}': ${am_io_err_tag(kind)}")
+            }
+        },
+    }
+}
+
+priv fn cs_build_session_command(
+    java_exe: str,
+    move argv: Vec<str>,
+    paths: CsSessionPaths,
+) -> std.sys.Command needs { std.sys.Env, std.sys.Fs } {
+    let cmd: std.sys.Command = std.sys.command(java_exe)
+    cmd.args = move argv
+    cmd.cwd = paths.game_dir.clone()
+    cmd.env = .Some(site_media_build_audio_env(paths.audio_wav))
+    cmd.stdout = std.sys.Stream.File { path: paths.stdout_log.clone() }
+    cmd.stderr = std.sys.Stream.File { path: paths.stderr_log.clone() }
+    cmd
+}
+
 priv struct CsSessionLaunch {
     pub bin_dir: str
     pub mvmap_path: str
     pub mcpt_path: str
-    pub audio_wav: str
-    pub work_dir: str
+    pub record_audio: bool
+    pub explicit_audio_wav: str
+    pub run_dir: str
     pub raw_dir: str
     pub keep_raw: bool
 }
@@ -2446,10 +2531,19 @@ priv fn cs_spawn_and_run_session(
     let bin_dir: str = launch.bin_dir.clone()
     let mvmap_path: str = launch.mvmap_path.clone()
     let mcpt_path: str = launch.mcpt_path.clone()
-    let audio_wav: str = launch.audio_wav.clone()
-    let work_dir: str = launch.work_dir.clone()
+    let run_dir: str = launch.run_dir.clone()
     let raw_dir: str = launch.raw_dir.clone()
     let keep_raw: bool = launch.keep_raw
+    let sp: CsSessionPaths = cs_resolve_session_paths(
+        run_dir,
+        sess_name,
+        launch.record_audio,
+        launch.explicit_audio_wav,
+    )
+    let gd: str = sp.game_dir.clone()
+    let stdout_log: str = sp.stdout_log.clone()
+    let stderr_log: str = sp.stderr_log.clone()
+    let audio_wav: str = sp.audio_wav.clone()
     let .Some(sidx) = cs_find_session(plan, sess_name) else {
         return .Err("unknown session '${sess_name}'")
     }
@@ -2480,7 +2574,7 @@ priv fn cs_spawn_and_run_session(
     let jhome: str = match std.sys.Env.var("JAVA_HOME") { .Some(v) => move v, .None => "" }
     let lp_opts: LaunchPlanOptions = LaunchPlanOptions {
         version: plan.mc_version.clone()
-        game_dir: pjoin(work_dir, "gd-${sess_name}")
+        game_dir: gd.clone()
         prism_root: ""
         audio_mode: if audio_wav.len() > 0u64 { LAUNCH_PLAN_AUDIO_WAVE } else { LAUNCH_PLAN_AUDIO_NULL }
         out_wav: audio_wav.clone()
@@ -2531,9 +2625,9 @@ priv fn cs_spawn_and_run_session(
         }
     }
 
-    let gd: str = pjoin(work_dir, "gd-${sess_name}")
-    fs_remove_tree_quiet(gd)
-    let _ = fs_mkdir_all(gd)
+    if cs_create_session_game_dir(gd) is .Err(e) {
+        return .Err(move e)
+    }
     defer {
         if !keep_raw { fs_remove_tree_quiet(gd) }
     }
@@ -2596,14 +2690,13 @@ priv fn cs_spawn_and_run_session(
         bi += 1u64
     }
 
-    let stdout_log: str = pjoin(work_dir, "stdout-${sess_name}.log")
-    let stderr_log: str = pjoin(work_dir, "stderr-${sess_name}.log")
-    let cmd: std.sys.Command = std.sys.command(java_exe)
-    cmd.args = move final_argv
-    cmd.cwd = gd.clone()
-    cmd.env = .Some(site_media_build_audio_env(audio_wav))
-    cmd.stdout = std.sys.Stream.File { path: stdout_log.clone() }
-    cmd.stderr = std.sys.Stream.File { path: stderr_log.clone() }
+    let cmd: std.sys.Command = cs_build_session_command(java_exe, move final_argv, sp)
+    defer {
+        if !keep_raw {
+            fs_remove_quiet(stdout_log)
+            fs_remove_quiet(stderr_log)
+        }
+    }
 
     let child: std.sys.PipeChild = try {
         std.sys.spawn_stdin(cmd)?
@@ -3297,46 +3390,50 @@ pub fn cmd_capture_site(args: [str]) -> i32 needs {
     } else {
         resolve_abs_path(opts.work_dir)
     }
+    let keep_raw_artifacts: bool = opts.keep_raw || opts.skip_encode
+    let default_audio_wav: bool = opts.record_audio && opts.record_audio_path.len() == 0u64
+    let keep_run_dir: bool = keep_raw_artifacts || default_audio_wav
     defer {
-        if auto_work && !opts.keep_raw && !opts.skip_encode && !(opts.record_audio && opts.record_audio_path.len() == 0u64) {
+        if auto_work && !keep_run_dir {
             fs_remove_tree_quiet(work_dir)
         }
     }
 
-    // Create an exclusively owned per-run directory under `<work-dir>/raw` so
-    // cleanup only ever removes this run's directory, never `<work-dir>/raw`
-    // itself or any pre-existing sibling files.
+    // Create an exclusively owned per-run directory under `<work-dir>/raw` for
+    // raw captures, spawned `gd-*` game directories, session logs, and default
+    // `--record-audio` session WAVs so concurrent or repeated runs sharing
+    // `--work-dir` never collide and cleanup removes only this run's directory,
+    // never `<work-dir>/raw` itself or any pre-existing sibling files.
     let raw_root: str = pjoin(work_dir, "raw")
-    let raw_dir: str = match cs_create_exclusive_subdir(raw_root, "run") {
+    let run_dir: str = match cs_create_exclusive_subdir(raw_root, "run") {
         .Ok(d) => move d,
         .Err(e) => { cs_emit_err(opts.as_json, e); return 1i32 },
     }
+    let raw_dir: str = run_dir.clone()
     defer {
-        if !opts.keep_raw && !opts.skip_encode {
-            fs_remove_tree_quiet(raw_dir)
+        if !keep_run_dir {
+            fs_remove_tree_quiet(run_dir)
         }
     }
 
     let (ember_tasks, laser_tasks) = cs_schedule_tasks(plan, selected.view_of(), raw_dir)
 
-    let audio_wav_base: str = if !opts.record_audio {
-        ""
-    } else if opts.record_audio_path.len() > 0u64 {
+    let explicit_audio_wav: str = if opts.record_audio && opts.record_audio_path.len() > 0u64 {
         resolve_abs_path(opts.record_audio_path)
     } else {
-        pjoin(work_dir, "audio.wav")
+        ""
     }
 
     match attach_ctrl {
         .Some(ctrl) => {
             if ember_tasks.len() > 0u64 {
-                if cs_drive_tasks(plan, "ember", ctrl, ember_tasks.view_of(), raw_dir, opts.keep_raw || opts.skip_encode) is .Err(e) {
+                if cs_drive_tasks(plan, "ember", ctrl, ember_tasks.view_of(), raw_dir, keep_raw_artifacts) is .Err(e) {
                     cs_emit_err(opts.as_json, e)
                     return 1i32
                 }
             }
             if laser_tasks.len() > 0u64 {
-                if cs_drive_tasks(plan, "laserio", ctrl, laser_tasks.view_of(), raw_dir, opts.keep_raw || opts.skip_encode) is .Err(e) {
+                if cs_drive_tasks(plan, "laserio", ctrl, laser_tasks.view_of(), raw_dir, keep_raw_artifacts) is .Err(e) {
                     cs_emit_err(opts.as_json, e)
                     return 1i32
                 }
@@ -3347,10 +3444,11 @@ pub fn cmd_capture_site(args: [str]) -> i32 needs {
                 bin_dir: bin_dir.clone(),
                 mvmap_path: opts.mvmap_path.clone(),
                 mcpt_path: opts.mcpt_path.clone(),
-                audio_wav: audio_wav_base.clone(),
-                work_dir: work_dir.clone(),
+                record_audio: opts.record_audio,
+                explicit_audio_wav: explicit_audio_wav.clone(),
+                run_dir: run_dir.clone(),
                 raw_dir: raw_dir.clone(),
-                keep_raw: opts.keep_raw || opts.skip_encode,
+                keep_raw: keep_raw_artifacts,
             }
             if ember_tasks.len() > 0u64 {
                 if cs_spawn_and_run_session(plan, "ember", launch, ember_tasks.view_of()) is .Err(e) {
@@ -3414,11 +3512,11 @@ pub fn cmd_capture_site(args: [str]) -> i32 needs {
         ei += 1u64
     }
 
-    let mux_audio: str = if opts.record_audio && fs_exists(audio_wav_base) { audio_wav_base.clone() } else { "" }
     let evi: u64 = 0u64
     while evi < selected.len() {
         let it: SiteMediaItem = plan.items[selected[evi]]
         if it.kind == "video" {
+            let mux_audio: str = cs_resolve_video_mux_audio(it, run_dir, opts.record_audio, explicit_audio_wav)
             let dst_webm: str = pjoin(out_dir, it.out)
             let dst_poster: str = pjoin(out_dir, it.poster)
             let _ = fs_mkdir_all(pparent(dst_webm))
@@ -3508,6 +3606,9 @@ pub fn cmd_capture_site(args: [str]) -> i32 needs {
                 }
             }
             if !opts.keep_raw {
+                if it.segments.len() > 1u64 {
+                    fs_remove_quiet(pjoin(raw_dir, "${it.id}_concat.txt"))
+                }
                 let gi: u64 = 0u64
                 while gi < it.segments.len() {
                     fs_remove_quiet(pjoin(raw_dir, "${it.id}_${it.segments[gi].id}.mkv"))

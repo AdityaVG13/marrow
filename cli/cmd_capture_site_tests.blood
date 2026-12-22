@@ -508,3 +508,370 @@ test "cli_capture_site_preserves_existing_raw_and_isolates_run_dir" {
         assert fs_read_text(hit1) == .Some("occupant")
     }
 }
+
+priv layer CstSpawnEnv(appdata: str, home: str, xdg: str, java_home: str, tmp_dir: str): std.sys.Env {
+    fn var(name: str) -> std.Option<str> {
+        if name == "APPDATA" {
+            .Some(appdata.clone())
+        } else if name == "USERPROFILE" || name == "HOME" {
+            .Some(home.clone())
+        } else if name == "XDG_DATA_HOME" {
+            .Some(xdg.clone())
+        } else if name == "JAVA_HOME" {
+            .Some(java_home.clone())
+        } else if name == "TMP" || name == "TEMP" || name == "TMPDIR" {
+            .Some(tmp_dir.clone())
+        } else {
+            .None
+        }
+    }
+    fn arg(_i: u64) -> std.Option<str> { .None }
+    fn arg_bytes(_i: u64) -> std.Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "test-host" }
+}
+
+priv fn cst_minimal_mc26_meta_json() -> str {
+    "{\"formatVersion\":1,\"version\":\"26.1.2\",\"mainClass\":\"net.minecraft.client.main.Main\",\"assetIndex\":{\"id\":\"26\"},\"mainJar\":{\"name\":\"com.mojang:minecraft:26.1.2:client\"},\"libraries\":[]}"
+}
+
+priv fn cst_find_new_run_entry(after: [str], before: [str]) -> str {
+    let i: u64 = 0u64
+    while i < after.len() {
+        let name: str = after[i]
+        if name.starts_with("run-") && !cst_vec_has(before, name) {
+            return name.clone()
+        }
+        i += 1u64
+    }
+    ""
+}
+
+priv fn cst_stream_file_path(s: std.sys.Stream) -> str {
+    match s {
+        std.sys.Stream.File { path } => path.clone(),
+        _ => "",
+    }
+}
+
+priv fn cst_env_val(env_opt: Option<Vec<str>>, key_prefix: str) -> str {
+    match env_opt {
+        .Some(xs) => {
+            let i: u64 = 0u64
+            while i < xs.len() {
+                if xs[i].starts_with(key_prefix) {
+                    return xs[i][key_prefix.len()..xs[i].len()].clone()
+                }
+                i += 1u64
+            }
+            ""
+        },
+        .None => "",
+    }
+}
+
+test "cli_capture_site_isolates_spawned_sessions_logs_and_default_audio" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemClock, std.sys.SystemProcess, sys.SysC } {
+        let tmp: str = temp_stage_dir("cst-spawn", std.sys.Clock.now() ^ sys.SysC.msys_pid())
+        assert fs_mkdir_all(tmp)
+        defer fs_remove_tree_quiet(tmp)
+
+        let plan_path: str = pjoin(tmp, "plan.json")
+        assert fs_write_text(plan_path, cst_minimal_plan_json())
+
+        let bin_dir: str = pjoin(tmp, "bin")
+        assert fs_write_text(pjoin(bin_dir, "ember_full.clot"), "stub-clot")
+        assert fs_write_text(pjoin(bin_dir, "laserio_combined.clot"), "stub-clot")
+        assert fs_write_text(pjoin(bin_dir, "marrow.dll"), "stub-dll")
+        assert fs_write_text(pjoin(bin_dir, "libmarrow.dylib"), "stub-dylib")
+        assert fs_write_text(pjoin(bin_dir, "libmarrow.so"), "stub-so")
+        assert fs_write_text(pjoin(bin_dir, "marrow-agent-core.jar"), "stub-agent")
+        assert fs_write_text(pjoin(bin_dir, "marrow-bridge-core.jar"), "stub-bridge")
+
+        let appdata: str = pjoin(tmp, "appdata")
+        let home: str = pjoin(tmp, "home")
+        let xdg: str = pjoin(tmp, "xdg")
+        let java_home: str = pjoin(tmp, "java")
+        let inner_tmp: str = pjoin(tmp, "tmp")
+        assert fs_mkdir_all(inner_tmp)
+        assert fs_write_text(pjoin(pjoin(java_home, "bin"), "java.exe"), "not-a-java-binary")
+        assert fs_write_text(pjoin(pjoin(java_home, "bin"), "java"), "not-a-java-binary")
+        let penv: launcher.PrismEnv = launcher.PrismEnv {
+            appdata: appdata.clone()
+            home: home.clone()
+            xdg_data_home: xdg.clone()
+        }
+        let prism_root: str = launcher.prism_default_root(lp_host_os(), penv)
+        let meta_path: str = pjoin(pjoin(pjoin(prism_root, "meta"), "net.minecraft"), "26.1.2.json")
+        assert fs_write_text(meta_path, cst_minimal_mc26_meta_json())
+
+        let work_dir: str = pjoin(tmp, "W")
+        let raw_root: str = pjoin(work_dir, "raw")
+        let raw_sentinel: str = pjoin(raw_root, "existing.png")
+        let root_gd_sentinel: str = pjoin(pjoin(work_dir, "gd-ember"), "root-sentinel.txt")
+        let root_out_log: str = pjoin(work_dir, "stdout-ember.log")
+        let root_err_log: str = pjoin(work_dir, "stderr-ember.log")
+        let root_wav: str = pjoin(work_dir, "audio.wav")
+        let root_ember_wav: str = pjoin(work_dir, "audio-ember.wav")
+        let out_dir: str = pjoin(tmp, "out")
+        let out_sentinel: str = pjoin(out_dir, "keep.webp")
+        assert fs_write_text(raw_sentinel, "keep-existing-png")
+        assert fs_write_text(root_gd_sentinel, "keep-root-gd")
+        assert fs_write_text(root_out_log, "keep-root-stdout")
+        assert fs_write_text(root_err_log, "keep-root-stderr")
+        assert fs_write_text(root_wav, "keep-root-wav")
+        assert fs_write_text(root_ember_wav, "keep-root-ember-wav")
+        assert fs_write_text(out_sentinel, "keep-deliverable")
+
+        let cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+        defer std.sync.Shared.release_mutex(move cap)
+
+        provide { CstSpawnEnv(appdata, home, xdg, java_home, inner_tmp), E2eCaptureStdio(cap) } {
+            let names0: Vec<str> = fs_list_sorted_names(raw_root)
+            assert names0.len() == 1u64
+
+            // Run 1 with --keep-raw --record-audio creates its own exclusive run dir and gd-ember.
+            let rc1: i32 = cmd_capture_site([
+                "capture-site",
+                "--all",
+                "--plan",
+                plan_path.clone(),
+                "--bin-dir",
+                bin_dir.clone(),
+                "--work-dir",
+                work_dir.clone(),
+                "--out-dir",
+                out_dir.clone(),
+                "--keep-raw",
+                "--record-audio",
+                "--json",
+            ])
+            assert rc1 == 1i32
+            let err1: str = cst_read_cap(cap)
+            assert err1.contains("failed to spawn Java")
+
+            let names1: Vec<str> = fs_list_sorted_names(raw_root)
+            assert names1.len() == 2u64
+            let run1_name: str = cst_find_new_run_entry(names1.view_of(), names0.view_of())
+            assert run1_name.len() > 0u64
+            let run1_dir: str = pjoin(raw_root, run1_name)
+            let gd1: str = pjoin(run1_dir, "gd-ember")
+            assert fs_is_dir(gd1)
+            assert fs_exists(pjoin(gd1, "options.txt"))
+            match fs_read_text(pjoin(gd1, "options.txt")) {
+                .Some(txt) => assert txt.contains("soundCategory_master:1.0"),
+                .None => assert false,
+            }
+            assert fs_exists(pjoin(pjoin(gd1, "config"), "marrow.bcfg"))
+            let gd1_sentinel: str = pjoin(gd1, "run1-sentinel.txt")
+            assert fs_write_text(gd1_sentinel, "from-run-1")
+
+            // Run 2 shares --work-dir with --keep-raw --record-audio: gets a disjoint gd-ember
+            // and never deletes Run 1's gd-ember or any pre-existing files in work_dir.
+            let rc2: i32 = cmd_capture_site([
+                "capture-site",
+                "--all",
+                "--plan",
+                plan_path.clone(),
+                "--bin-dir",
+                bin_dir.clone(),
+                "--work-dir",
+                work_dir.clone(),
+                "--out-dir",
+                out_dir.clone(),
+                "--keep-raw",
+                "--record-audio",
+                "--json",
+            ])
+            assert rc2 == 1i32
+            let err2: str = cst_read_cap(cap)
+            assert err2.contains("failed to spawn Java")
+
+            let names2: Vec<str> = fs_list_sorted_names(raw_root)
+            assert names2.len() == 3u64
+            let run2_name: str = cst_find_new_run_entry(names2.view_of(), names1.view_of())
+            assert run2_name.len() > 0u64
+            assert run2_name != run1_name
+            let run2_dir: str = pjoin(raw_root, run2_name)
+            let gd2: str = pjoin(run2_dir, "gd-ember")
+            assert gd1 != gd2
+            assert fs_is_dir(gd1)
+            assert fs_is_dir(gd2)
+            assert fs_read_text(gd1_sentinel) == .Some("from-run-1")
+            assert !fs_exists(pjoin(gd2, "run1-sentinel.txt"))
+            assert fs_read_text(root_gd_sentinel) == .Some("keep-root-gd")
+            assert fs_read_text(root_out_log) == .Some("keep-root-stdout")
+            assert fs_read_text(root_err_log) == .Some("keep-root-stderr")
+            assert fs_read_text(root_wav) == .Some("keep-root-wav")
+            assert fs_read_text(root_ember_wav) == .Some("keep-root-ember-wav")
+            assert fs_read_text(raw_sentinel) == .Some("keep-existing-png")
+            assert fs_read_text(out_sentinel) == .Some("keep-deliverable")
+
+            // Spawn commands for Run 1 and Run 2 (and distinct sessions within Run 1) carry
+            // disjoint cwd, stdout/stderr log paths, and default ALSOFT_WAVE_OUT WAV paths.
+            let sp1: CsSessionPaths = cs_resolve_session_paths(run1_dir, "ember", true, "")
+            let sp2: CsSessionPaths = cs_resolve_session_paths(run2_dir, "ember", true, "")
+            let sp1_laser: CsSessionPaths = cs_resolve_session_paths(run1_dir, "laserio", true, "")
+            assert sp1.game_dir == gd1 && sp2.game_dir == gd2
+            assert sp1.stdout_log != sp2.stdout_log
+            assert sp1.stderr_log != sp2.stderr_log
+            assert sp1.audio_wav != sp2.audio_wav
+            assert sp1.game_dir.starts_with(run1_dir)
+            assert sp1.stdout_log.starts_with(run1_dir)
+            assert sp1.stderr_log.starts_with(run1_dir)
+            assert sp1.audio_wav.starts_with(run1_dir)
+            assert sp2.audio_wav.starts_with(run2_dir)
+            assert sp1.game_dir != sp1_laser.game_dir
+            assert sp1.stdout_log != sp1_laser.stdout_log
+            assert sp1.stderr_log != sp1_laser.stderr_log
+            assert sp1.audio_wav != sp1_laser.audio_wav
+            let cmd1: std.sys.Command = cs_build_session_command("java", move Vec.new<str>(), sp1)
+            let cmd2: std.sys.Command = cs_build_session_command("java", move Vec.new<str>(), sp2)
+            assert cmd1.cwd == gd1 && cmd2.cwd == gd2
+            assert cst_stream_file_path(cmd1.stdout) == pjoin(run1_dir, "stdout-ember.log")
+            assert cst_stream_file_path(cmd2.stdout) == pjoin(run2_dir, "stdout-ember.log")
+            assert cst_stream_file_path(cmd1.stderr) == pjoin(run1_dir, "stderr-ember.log")
+            assert cst_stream_file_path(cmd2.stderr) == pjoin(run2_dir, "stderr-ember.log")
+            let wav1_env: str = cst_env_val(cmd1.env, "ALSOFT_WAVE_OUT=")
+            let wav2_env: str = cst_env_val(cmd2.env, "ALSOFT_WAVE_OUT=")
+            assert wav1_env == resolve_abs_path(pjoin(run1_dir, "audio-ember.wav"))
+            assert wav2_env == resolve_abs_path(pjoin(run2_dir, "audio-ember.wav"))
+            assert wav1_env != wav2_env
+
+            let explicit_wav: str = resolve_abs_path(pjoin(tmp, "explicit.wav"))
+            assert fs_write_text(explicit_wav, "keep-explicit-wav")
+            let sp_exp: CsSessionPaths = cs_resolve_session_paths(run1_dir, "ember", true, explicit_wav)
+            assert sp_exp.audio_wav == explicit_wav
+            let sp_off: CsSessionPaths = cs_resolve_session_paths(run1_dir, "ember", false, explicit_wav)
+            assert sp_off.audio_wav.len() == 0u64
+
+            // Run 3 without --keep-raw or --record-audio removes only its own run directory.
+            let rc3: i32 = cmd_capture_site([
+                "capture-site",
+                "--all",
+                "--plan",
+                plan_path.clone(),
+                "--bin-dir",
+                bin_dir.clone(),
+                "--work-dir",
+                work_dir.clone(),
+                "--out-dir",
+                out_dir.clone(),
+                "--json",
+            ])
+            assert rc3 == 1i32
+            let _ = cst_read_cap(cap)
+            let names3: Vec<str> = fs_list_sorted_names(raw_root)
+            assert names3.len() == 3u64
+            assert fs_read_text(gd1_sentinel) == .Some("from-run-1")
+            assert fs_is_dir(gd2)
+            assert fs_read_text(root_gd_sentinel) == .Some("keep-root-gd")
+            assert fs_read_text(out_sentinel) == .Some("keep-deliverable")
+
+            // Run 4 with default --record-audio and no --keep-raw preserves its run directory
+            // for session WAVs while removing its gd-ember and log files.
+            let rc4: i32 = cmd_capture_site([
+                "capture-site",
+                "--all",
+                "--plan",
+                plan_path.clone(),
+                "--bin-dir",
+                bin_dir.clone(),
+                "--work-dir",
+                work_dir.clone(),
+                "--out-dir",
+                out_dir.clone(),
+                "--record-audio",
+                "--json",
+            ])
+            assert rc4 == 1i32
+            let _ = cst_read_cap(cap)
+            let names4: Vec<str> = fs_list_sorted_names(raw_root)
+            assert names4.len() == 4u64
+            let run4_name: str = cst_find_new_run_entry(names4.view_of(), names3.view_of())
+            assert run4_name.len() > 0u64
+            let run4_dir: str = pjoin(raw_root, run4_name)
+            assert fs_is_dir(run4_dir)
+            assert !fs_exists(pjoin(run4_dir, "gd-ember"))
+            assert !fs_exists(pjoin(run4_dir, "stdout-ember.log"))
+            assert !fs_exists(pjoin(run4_dir, "stderr-ember.log"))
+
+            // Run 5 with explicit --record-audio <wav> and no --keep-raw cleans its own run dir
+            // while preserving the explicit WAV file.
+            let rc5: i32 = cmd_capture_site([
+                "capture-site",
+                "--all",
+                "--plan",
+                plan_path,
+                "--bin-dir",
+                bin_dir.clone(),
+                "--work-dir",
+                work_dir,
+                "--out-dir",
+                out_dir,
+                "--record-audio",
+                explicit_wav.clone(),
+                "--json",
+            ])
+            assert rc5 == 1i32
+            let _ = cst_read_cap(cap)
+            let names5: Vec<str> = fs_list_sorted_names(raw_root)
+            assert names5.len() == 4u64
+            assert fs_read_text(explicit_wav) == .Some("keep-explicit-wav")
+
+            // Direct reuse of a run_dir that already holds gd-ember fails without deleting it.
+            let plan: SiteMediaPlan = match site_media_parse_plan(cst_minimal_plan_json(), "plan.json") {
+                .Ok(p) => move p,
+                .Err(_) => { assert false; return },
+            }
+            let empty_tasks: Vec<CsSessionTask> = Vec.new<CsSessionTask>()
+            let launch_keep: CsSessionLaunch = CsSessionLaunch {
+                bin_dir: bin_dir.clone(),
+                mvmap_path: "",
+                mcpt_path: "",
+                record_audio: false,
+                explicit_audio_wav: "",
+                run_dir: run1_dir.clone(),
+                raw_dir: run1_dir.clone(),
+                keep_raw: true,
+            }
+            match cs_spawn_and_run_session(plan, "ember", launch_keep, empty_tasks.view_of()) {
+                .Err(e) => assert e.contains("already exists"),
+                .Ok(()) => assert false,
+            }
+            assert fs_read_text(gd1_sentinel) == .Some("from-run-1")
+            let launch_drop: CsSessionLaunch = CsSessionLaunch {
+                bin_dir: bin_dir,
+                mvmap_path: "",
+                mcpt_path: "",
+                record_audio: false,
+                explicit_audio_wav: "",
+                run_dir: run1_dir.clone(),
+                raw_dir: run1_dir.clone(),
+                keep_raw: false,
+            }
+            match cs_spawn_and_run_session(plan, "ember", launch_drop, empty_tasks.view_of()) {
+                .Err(e) => assert e.contains("already exists"),
+                .Ok(()) => assert false,
+            }
+            assert fs_read_text(gd1_sentinel) == .Some("from-run-1")
+
+            // Video mux audio resolution picks matching per-session WAV or explicit WAV.
+            let vid_plan_json: str = "{\"version\":1,\"seed\":\"0x1\",\"mc_version\":\"26.1.2\",\"width\":1280,\"height\":720,\"gui_scale\":2,\"render_distance\":10,\"max_fps\":120,\"fps\":30,\"pace\":\"fixed_step\",\"default_out_dir\":\"site/public/media\",\"max_webm_bytes\":2097152,\"max_webp_bytes\":204800,\"codec\":{\"video\":\"libvpx-vp9\",\"crf\":29,\"hero_crf\":27,\"hero_crf_max_bytes\":921600,\"deadline\":\"good\",\"pix_fmt\":\"yuv420p\",\"gop\":60,\"row_mt\":1,\"audio\":false,\"webp_quality\":86,\"webp_compression_level\":6},\"sessions\":{\"ember\":{\"clot\":\"ember_full.clot\",\"courtyard\":\"scenic_spruce\"},\"laserio\":{\"clot\":\"laserio_combined.clot\",\"courtyard\":\"scenic_spruce\"}},\"stages\":{\"s\":{\"floor_block\":\"minecraft:stone\",\"wait_ms\":10,\"wait_frames\":1,\"commands\":[]}},\"items\":[{\"id\":\"v\",\"kind\":\"video\",\"out\":\"v.webm\",\"poster\":\"v.webp\",\"poster_frame\":0,\"crop\":null,\"strip_frames\":[],\"segments\":[{\"id\":\"seg0\",\"session\":\"ember\",\"stage\":\"s\",\"time\":1000,\"pack\":0,\"camera\":{\"eye\":[0,0,0],\"target\":[0,0,1]},\"frames\":1,\"setup\":[],\"cues\":[],\"teardown\":[]}]}],\"docs_copies\":[]}"
+            let vid_plan: SiteMediaPlan = match site_media_parse_plan(vid_plan_json, "vid.json") {
+                .Ok(p) => move p,
+                .Err(_) => { assert false; return },
+            }
+            let vid_item: SiteMediaItem = vid_plan.items[0u64]
+            assert cs_resolve_video_mux_audio(vid_item, run1_dir, false, explicit_wav) == ""
+            assert cs_resolve_video_mux_audio(vid_item, run1_dir, true, explicit_wav) == explicit_wav
+            assert cs_resolve_video_mux_audio(vid_item, run1_dir, true, pjoin(tmp, "missing.wav")) == ""
+            assert cs_resolve_video_mux_audio(vid_item, run1_dir, true, "") == ""
+            let run1_laser_wav: str = pjoin(run1_dir, "audio-laserio.wav")
+            let run1_ember_wav: str = pjoin(run1_dir, "audio-ember.wav")
+            assert fs_write_text(run1_laser_wav, "laser")
+            assert cs_resolve_video_mux_audio(vid_item, run1_dir, true, "") == ""
+            assert fs_write_text(run1_ember_wav, "ember")
+            assert cs_resolve_video_mux_audio(vid_item, run1_dir, true, "") == run1_ember_wav
+        }
+    }
+}
