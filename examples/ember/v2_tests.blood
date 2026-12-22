@@ -1882,3 +1882,297 @@ test "ember_v2_legacy_forge_decode_infers_energy_paid_from_ratio" {
     assert infer_legacy_energy_paid(std.i64.MAX, 0xFFFF_FFFFu32, 0xFFFF_FFFFu32) == std.i64.MAX
     assert infer_legacy_energy_paid(std.i64.MAX, 0xFFFF_FFFEu32, 0xFFFF_FFFFu32) == std.i64.MAX - (std.i64.MAX / 0xFFFF_FFFFi64) - 1i64
 }
+
+priv fn v2t_lm_eq(lm: [u8; 4], blk: u8, sky: u8, em: u8, ao: u8) -> bool {
+    lm[0u64] == blk && lm[1u64] == sky && lm[2u64] == em && lm[3u64] == ao
+}
+
+priv fn v2t_full_uv_eq(uv: [u16; 4]) -> bool {
+    uv[0u64] == 0u16 && uv[1u64] == 0u16 && uv[2u64] == 65535u16 && uv[3u64] == 65535u16
+}
+
+priv fn v2t_forge_ports_present(
+    sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    want: bool,
+) -> bool {
+    marrow.sim_port_get(sim, marrow.port_endpoint_key(dim, x, y, z, mesh.FACE_NONE, marrow.PORT_DOMAIN_ENERGY)).is_some() == want
+        && marrow.sim_port_get(sim, marrow.port_endpoint_key(dim, x, y, z, mesh.FACE_NONE, marrow.PORT_DOMAIN_FLUID)).is_some() == want
+        && marrow.sim_port_get(sim, marrow.port_endpoint_key(dim, x, y, z, mesh.FACE_UP, marrow.PORT_DOMAIN_ITEM)).is_some() == want
+        && marrow.sim_port_get(sim, marrow.port_endpoint_key(dim, x, y, z, mesh.FACE_DOWN, marrow.PORT_DOMAIN_ITEM)).is_some() == want
+}
+
+test "ember_v2_light_mat_normalized_and_idle_render_budget" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer {
+        provide { marrow.SimHostV2(sim) } { on_shutdown() }
+        marrow.sim_close(move sim)
+    }
+    let cam: marrow.CameraPose = marrow.CameraPose {
+        x: 0.0f64, y: 65.0f64, z: 0.0f64,
+        yaw: 0.0f32, pitch: 0.0f32, partial_tick: 0.0f32,
+        dim: 0i32, pad: 0u64,
+    }
+    marrow.sim_set_camera_pose(sim, cam)
+
+    // Idle render before anchoring is zero-alloc.
+    provide { marrow.SimHostV2(sim) } {
+        assert v2t_budget_on_world_render_idle() == 0u32
+        on_init()
+        assert on_world_render_instanced() == 0u32
+        assert v2t_budget_on_world_render_idle() == 0u32
+    }
+
+    // Relic scene emits normalized [240, 240, 0, 255] with full palette UV rect and white tint.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let _ = s.config.insert(EMBER_SCENE_CFG_KEY.clone(), "relic")
+    })
+    provide { marrow.SimHostV2(sim) } {
+        let _: bool = on_client_tick()
+        assert on_world_render_instanced() == 1u32
+    }
+    let relic_lm_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        if s.mesh_draws.len() != 1u64 || s.mesh_draws[0u64].instances.len() != 1u64 {
+            return false
+        }
+        let inst: marrow.MeshInstance = s.mesh_draws[0u64].instances[0u64]
+        v2t_lm_eq(inst.light_mat, 240u8, 240u8, 0u8, 255u8)
+            && inst.rgba_le == 0xFFFF_FFFFu32
+            && v2t_full_uv_eq(inst.uv_rect)
+    })
+    assert relic_lm_ok
+
+    // Wisp scene emits normalized [240, 240, 0, 255].
+    marrow.sim_advance_frame(sim)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let _ = s.config.insert(EMBER_SCENE_CFG_KEY.clone(), "wisp")
+    })
+    provide { marrow.SimHostV2(sim) } {
+        let _: bool = on_client_tick()
+        assert on_world_render_instanced() == 1u32
+    }
+    let wisp_lm_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        if s.mesh_draws.len() != 1u64 || s.mesh_draws[0u64].instances.len() != 1u64 {
+            return false
+        }
+        let inst: marrow.MeshInstance = s.mesh_draws[0u64].instances[0u64]
+        v2t_lm_eq(inst.light_mat, 240u8, 240u8, 0u8, 255u8)
+            && inst.rgba_le == 0xFFFF_FFFFu32
+            && v2t_full_uv_eq(inst.uv_rect)
+    })
+    assert wisp_lm_ok
+
+    // Clear demo scene; verify zero-alloc idle once mesh cleanup frame runs.
+    marrow.sim_advance_frame(sim)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let _ = s.config.remove(EMBER_SCENE_CFG_KEY)
+    })
+    provide { marrow.SimHostV2(sim) } {
+        assert on_world_render_instanced() == 0u32
+    }
+    marrow.sim_advance_frame(sim)
+    provide { marrow.SimHostV2(sim) } {
+        assert v2t_budget_on_world_render_idle() == 0u32
+    }
+
+    // Placed pedestal and pedestal-mounted relic both emit [240, 240, 0, 255].
+    let ev_ped: marrow.EventContext = marrow.event_context_empty()
+    ev_ped.hook_id = 20u16
+    ev_ped.dim = 0i32
+    ev_ped.x = 0i32
+    ev_ped.y = 64i32
+    ev_ped.z = 3i32
+    ev_ped.block_hash = pedestal_id()
+    marrow.sim_set_event_context(sim, ev_ped)
+    provide { marrow.SimHostV2(sim) } {
+        assert on_block_place_v2()
+        assert on_world_render_instanced() == 2u32
+    }
+    let ped_lm_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        s.mesh_draws.len() == 2u64
+            && s.mesh_draws[0u64].instances.len() == 1u64
+            && s.mesh_draws[1u64].instances.len() == 1u64
+            && v2t_lm_eq(s.mesh_draws[0u64].instances[0u64].light_mat, 240u8, 240u8, 0u8, 255u8)
+            && v2t_lm_eq(s.mesh_draws[1u64].instances[0u64].light_mat, 240u8, 240u8, 0u8, 255u8)
+    })
+    assert ped_lm_ok
+
+    // Break pedestal and verify unlit and lit forge light_mat bytes.
+    let ev_pbrk: marrow.EventContext = ev_ped
+    ev_pbrk.hook_id = 21u16
+    marrow.sim_set_event_context(sim, ev_pbrk)
+    let ev_f: marrow.EventContext = marrow.event_context_empty()
+    ev_f.hook_id = 20u16
+    ev_f.dim = 0i32
+    ev_f.x = 2i32
+    ev_f.y = 64i32
+    ev_f.z = 3i32
+    ev_f.block_hash = forge_id()
+    marrow.sim_advance_frame(sim)
+    provide { marrow.SimHostV2(sim) } {
+        assert on_block_break_v2()
+    }
+    marrow.sim_set_event_context(sim, ev_f)
+    provide { marrow.SimHostV2(sim) } {
+        assert on_block_place_v2()
+        assert on_world_render_instanced() == 1u32
+    }
+    let forge_unlit_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        s.mesh_draws.len() == 1u64
+            && s.mesh_draws[0u64].instances.len() == 1u64
+            && v2t_lm_eq(s.mesh_draws[0u64].instances[0u64].light_mat, 240u8, 240u8, 0u8, 255u8)
+    })
+    assert forge_unlit_ok
+
+    marrow.sim_advance_frame(sim)
+    provide { marrow.SimHostV2(sim) } {
+        assert marrow.WorldWrite.port_insert(0i32, 2i32, 64i32, 3i32, mesh.FACE_NONE, marrow.PORT_DOMAIN_ENERGY, ember_energy_port_hash(), 0u32, FORGE_SMELT_ENERGY, false) == FORGE_SMELT_ENERGY
+        assert marrow.WorldWrite.port_insert(0i32, 2i32, 64i32, 3i32, mesh.FACE_UP, marrow.PORT_DOMAIN_ITEM, emberite_ore_id(), 0u32, 1i64, false) == 1i64
+        let _: u64 = on_server_tick_v2()
+        assert on_world_render_instanced() >= 1u32
+    }
+    let forge_lit_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        s.mesh_draws.len() == 1u64
+            && s.mesh_draws[0u64].instances.len() == 1u64
+            && v2t_lm_eq(s.mesh_draws[0u64].instances[0u64].light_mat, 240u8, 240u8, 128u8, 255u8)
+    })
+    assert forge_lit_ok
+}
+
+test "ember_v2_setblock_interact_lazy_registers_forge_and_pedestal" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer {
+        provide { marrow.SimHostV2(sim) } { on_shutdown() }
+        marrow.sim_close(move sim)
+    }
+    let cam: marrow.CameraPose = marrow.CameraPose {
+        x: 0.0f64, y: 65.0f64, z: 0.0f64,
+        yaw: 0.0f32, pitch: 0.0f32, partial_tick: 0.0f32,
+        dim: 0i32, pad: 0u64,
+    }
+    marrow.sim_set_camera_pose(sim, cam)
+    let _: ai.EntityId = marrow.sim_add_player(sim, 3u32, 0i32, marrow.Vec3d { x: 12.0f64, y: 66.0f64, z: -5.0f64 })
+
+    // Empty, unrelated, and wrong-hook events never allocate a live box or handle interaction.
+    marrow.sim_set_event_context(sim, marrow.event_context_empty())
+    provide { marrow.SimHostV2(sim) } {
+        assert !on_block_interact_v2()
+        assert marrow.Core.state_handle_get() == 0u64
+    }
+    let ev_bad: marrow.EventContext = marrow.event_context_empty()
+    ev_bad.hook_id = 22u16
+    ev_bad.player_id = 3u32
+    ev_bad.block_hash = 0xDEAD_BEEFu64
+    marrow.sim_set_event_context(sim, ev_bad)
+    provide { marrow.SimHostV2(sim) } {
+        assert !on_block_interact_v2()
+        assert marrow.Core.state_handle_get() == 0u64
+    }
+    ev_bad.hook_id = 20u16
+    ev_bad.block_hash = forge_id()
+    marrow.sim_set_event_context(sim, ev_bad)
+    provide { marrow.SimHostV2(sim) } {
+        assert !on_block_interact_v2()
+        assert marrow.Core.state_handle_get() == 0u64
+    }
+
+    // Interact with a /setblock-placed ember:forge without prior on_block_place_v2 or on_init.
+    let ev_f1: marrow.EventContext = marrow.event_context_empty()
+    ev_f1.hook_id = 22u16
+    ev_f1.player_id = 3u32
+    ev_f1.dim = 0i32
+    ev_f1.x = 12i32
+    ev_f1.y = 66i32
+    ev_f1.z = -7i32
+    ev_f1.block_hash = forge_id()
+    marrow.sim_set_event_context(sim, ev_f1)
+    provide { marrow.SimHostV2(sim) } {
+        assert on_block_interact_v2()
+        let snap: EmberLiveSnapshot = live_state_snapshot()
+        assert snap.forge_placed
+            && snap.forge_dim == 0i32
+            && snap.forge_x == 12i32
+            && snap.forge_y == 66i32
+            && snap.forge_z == -7i32
+            && snap.forge_screen_open
+            && snap.interactions == 1u64
+            && snap.blocks_placed == 0u64
+    }
+    assert v2t_forge_ports_present(sim, 0i32, 12i32, 66i32, -7i32, true)
+
+    // Interacting with another /setblock forge moves PortBus endpoints cleanly.
+    let ev_f2: marrow.EventContext = ev_f1
+    ev_f2.x = 20i32
+    marrow.sim_set_event_context(sim, ev_f2)
+    provide { marrow.SimHostV2(sim) } {
+        assert on_block_interact_v2()
+        let snap: EmberLiveSnapshot = live_state_snapshot()
+        assert snap.forge_placed && snap.forge_x == 20i32 && snap.forge_screen_open && snap.interactions == 2u64
+    }
+    assert v2t_forge_ports_present(sim, 0i32, 12i32, 66i32, -7i32, false)
+    assert v2t_forge_ports_present(sim, 0i32, 20i32, 66i32, -7i32, true)
+
+    // Failed open_screen (unknown player) does not clobber the active forge or leak ports.
+    let ev_f3: marrow.EventContext = ev_f1
+    ev_f3.x = 30i32
+    ev_f3.player_id = 999u32
+    marrow.sim_set_event_context(sim, ev_f3)
+    provide { marrow.SimHostV2(sim) } {
+        assert !on_block_interact_v2()
+        let snap: EmberLiveSnapshot = live_state_snapshot()
+        assert snap.forge_placed && snap.forge_x == 20i32 && snap.interactions == 2u64
+    }
+    assert v2t_forge_ports_present(sim, 0i32, 30i32, 66i32, -7i32, false)
+    assert v2t_forge_ports_present(sim, 0i32, 20i32, 66i32, -7i32, true)
+
+    // Break the tracked forge, then interact with a /setblock-placed ember:pedestal.
+    let ev_fbrk: marrow.EventContext = ev_f2
+    ev_fbrk.hook_id = 21u16
+    marrow.sim_set_event_context(sim, ev_fbrk)
+    provide { marrow.SimHostV2(sim) } {
+        assert on_block_break_v2()
+    }
+    let ev_p: marrow.EventContext = marrow.event_context_empty()
+    ev_p.hook_id = 22u16
+    ev_p.player_id = 3u32
+    ev_p.dim = 0i32
+    ev_p.x = 4i32
+    ev_p.y = 65i32
+    ev_p.z = 9i32
+    ev_p.block_hash = pedestal_id()
+    marrow.sim_set_event_context(sim, ev_p)
+    provide { marrow.SimHostV2(sim) } {
+        assert on_block_interact_v2()
+        assert on_world_render_instanced() == 2u32
+    }
+    let sb_ped_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        s.mesh_draws.len() == 2u64
+            && v2t_lm_eq(s.mesh_draws[0u64].instances[0u64].light_mat, 240u8, 240u8, 0u8, 255u8)
+            && v2t_lm_eq(s.mesh_draws[1u64].instances[0u64].light_mat, 240u8, 240u8, 0u8, 255u8)
+    })
+    assert sb_ped_ok
+
+    // Subsequent interactions toggle the floating relic off and back on; breaking clears it.
+    marrow.sim_advance_frame(sim)
+    provide { marrow.SimHostV2(sim) } {
+        assert on_block_interact_v2()
+        assert on_world_render_instanced() == 1u32
+        assert on_block_interact_v2()
+        assert on_world_render_instanced() == 2u32
+    }
+    let ev_pbrk: marrow.EventContext = ev_p
+    ev_pbrk.hook_id = 21u16
+    marrow.sim_set_event_context(sim, ev_pbrk)
+    marrow.sim_advance_frame(sim)
+    provide { marrow.SimHostV2(sim) } {
+        assert on_block_break_v2()
+        assert on_world_render_instanced() == 0u32
+    }
+    marrow.sim_advance_frame(sim)
+    provide { marrow.SimHostV2(sim) } {
+        assert v2t_budget_on_world_render_idle() == 0u32
+    }
+}

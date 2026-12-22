@@ -111,6 +111,9 @@ priv const V2_INSP_SAVE_V2: u8 = 4u8
 priv const GPU_PARTICLE_BLEND_ADDITIVE: u8 = 1u8
 
 priv const V2_MESH_FLAG_SKINNED: u16 = 1u16
+priv const V2_LIGHT_FULL: u8 = 240u8
+priv const V2_AO_FULL: u8 = 255u8
+priv const V2_EMISSIVE_LIT: u8 = 128u8
 priv const V2_SPARK_LOOP_S: f32 = 0.50f32
 priv const V2_SPEED_MIN: f64 = 0.05f64
 priv const V2_SPEED_MAX: f64 = 16.0f64
@@ -2295,6 +2298,28 @@ pub fn on_shutdown() needs { marrow.Core, marrow.GpuV2, marrow.WorldWrite } {
     reset_live_state()
 }
 
+priv fn ehk_register_forge_at(mut live: EmberLiveState, dim: i32, x: i32, y: i32, z: i32) needs { marrow.WorldWrite } {
+    if live.forge_placed
+        && (live.forge_dim != dim
+            || live.forge_x != x
+            || live.forge_y != y
+            || live.forge_z != z)
+    {
+        let _: u64 = ember_forge_unregister_ports(
+            live.forge_dim,
+            live.forge_x,
+            live.forge_y,
+            live.forge_z,
+        )
+    }
+    let _: u64 = ember_forge_register_ports(dim, x, y, z, live.forge_fluid_cap_mb)
+    live.forge_placed = true
+    live.forge_dim = dim
+    live.forge_x = x
+    live.forge_y = y
+    live.forge_z = z
+}
+
 /// Standalone 0-argument `.BlockPlace` body reading `marrow.Core.event_context()`.
 /// Tracks a placed `ember:forge` block and registers its fluid, item, and energy
 /// `PortBus` endpoints. Returns `true` when accepted.
@@ -2324,25 +2349,7 @@ pub fn on_block_place_v2() -> bool needs { marrow.Core, marrow.WorldWrite } {
                 box_val.state.last_player_id = ev.player_id
                 return true
             }
-            if box_val.state.forge_placed
-                && (box_val.state.forge_dim != ev.dim
-                    || box_val.state.forge_x != ev.x
-                    || box_val.state.forge_y != ev.y
-                    || box_val.state.forge_z != ev.z)
-            {
-                let _: u64 = ember_forge_unregister_ports(
-                    box_val.state.forge_dim,
-                    box_val.state.forge_x,
-                    box_val.state.forge_y,
-                    box_val.state.forge_z,
-                )
-            }
-            let _: u64 = ember_forge_register_ports(ev.dim, ev.x, ev.y, ev.z, box_val.state.forge_fluid_cap_mb)
-            box_val.state.forge_placed = true
-            box_val.state.forge_dim = ev.dim
-            box_val.state.forge_x = ev.x
-            box_val.state.forge_y = ev.y
-            box_val.state.forge_z = ev.z
+            ehk_register_forge_at(mut box_val.state, ev.dim, ev.x, ev.y, ev.z)
             box_val.state.blocks_placed += 1u64
             box_val.state.last_event_hook = ev.hook_id
             box_val.state.last_player_id = ev.player_id
@@ -2404,14 +2411,83 @@ pub fn on_block_break_v2() -> bool needs { marrow.Core, marrow.WorldWrite } {
     }
 }
 
+priv fn ehk_interact_box(
+    mut box_val: EmberLiveBox,
+    ev: marrow.EventContext,
+    is_forge: bool,
+    is_pedestal: bool,
+    allow_forge: bool,
+    allow_pedestal: bool,
+) -> bool needs { marrow.Core, marrow.WorldWrite } {
+    let forge_match: bool = allow_forge
+        && box_val.state.forge_placed
+        && box_val.state.forge_dim == ev.dim
+        && box_val.state.forge_x == ev.x
+        && box_val.state.forge_y == ev.y
+        && box_val.state.forge_z == ev.z
+    if forge_match || is_forge {
+        ehk_apply_forge_smelt_ticks(mut box_val.state)
+        if forge_match {
+            let _: i64 = ehk_reclaim_buffered_ingots(ev.dim, ev.x, ev.y, ev.z, mut box_val.state.forge)
+        }
+        let opened: bool = open_ember_forge_screen(
+            mut box_val.state.screen,
+            box_val.state.forge,
+            ev.player_id,
+            ev.dim,
+            ev.x,
+            ev.y,
+            ev.z,
+        )
+        if opened {
+            if !forge_match {
+                ehk_register_forge_at(mut box_val.state, ev.dim, ev.x, ev.y, ev.z)
+            }
+            box_val.state.screen.fluid_mb = box_val.state.forge_fluid_mb
+            box_val.state.screen.fluid_cap_mb = box_val.state.forge_fluid_cap_mb
+            box_val.state.screen.fluid_tint_rgba = box_val.state.fluid_tint_rgba
+            box_val.state.interactions += 1u64
+            box_val.state.last_event_hook = ev.hook_id
+            box_val.state.last_player_id = ev.player_id
+        }
+        return opened
+    }
+    let pedestal_match: bool = allow_pedestal
+        && box_val.pedestal_placed
+        && box_val.pedestal_dim == ev.dim
+        && box_val.pedestal_x == ev.x
+        && box_val.pedestal_y == ev.y
+        && box_val.pedestal_z == ev.z
+    if pedestal_match || is_pedestal {
+        if pedestal_match {
+            box_val.pedestal_relic_active = !box_val.pedestal_relic_active
+        } else {
+            box_val.pedestal_placed = true
+            box_val.pedestal_relic_active = true
+            box_val.pedestal_dim = ev.dim
+            box_val.pedestal_x = ev.x
+            box_val.pedestal_y = ev.y
+            box_val.pedestal_z = ev.z
+        }
+        box_val.state.last_event_hook = ev.hook_id
+        box_val.state.last_player_id = ev.player_id
+        return true
+    }
+    false
+}
+
 /// Standalone 0-argument `.BlockInteract` body reading `marrow.Core.event_context()`.
 /// Reclaims any buffered output ingots from the forge's `DOWN` `PortBus` endpoint and
 /// opens the interactive `EmberForgeScreen` for `ev.player_id`, or toggles the floating
-/// relic showcase above a placed `ember:pedestal`. Returns `true` when handled.
+/// relic showcase above a placed `ember:pedestal`. When `ev.block_hash` explicitly names
+/// `ember:forge` or `ember:pedestal` at an untracked coordinate (such as `/setblock`),
+/// lazily registers the block before completing the interaction. Returns `true` when handled.
 pub fn on_block_interact_v2() -> bool needs { marrow.Core, marrow.WorldWrite } {
     let ev: marrow.EventContext = marrow.Core.event_context()
-    let allow_forge: bool = ev.block_hash == 0u64 || ev.block_hash == forge_id()
-    let allow_pedestal: bool = ev.block_hash == 0u64 || ev.block_hash == pedestal_id()
+    let is_forge: bool = ev.block_hash == forge_id()
+    let is_pedestal: bool = ev.block_hash == pedestal_id()
+    let allow_forge: bool = ev.block_hash == 0u64 || is_forge
+    let allow_pedestal: bool = ev.block_hash == 0u64 || is_pedestal
     if !allow_forge && !allow_pedestal {
         return false
     }
@@ -2422,50 +2498,22 @@ pub fn on_block_interact_v2() -> bool needs { marrow.Core, marrow.WorldWrite } {
         .Ready { handle, persisted, slot } => {
             let box_val: EmberLiveBox = move slot
             defer ehk_release_live_box(handle, persisted, move box_val)
-            if allow_forge
-                && box_val.state.forge_placed
-                && box_val.state.forge_dim == ev.dim
-                && box_val.state.forge_x == ev.x
-                && box_val.state.forge_y == ev.y
-                && box_val.state.forge_z == ev.z
-            {
-                ehk_apply_forge_smelt_ticks(mut box_val.state)
-                let _: i64 = ehk_reclaim_buffered_ingots(ev.dim, ev.x, ev.y, ev.z, mut box_val.state.forge)
-                let opened: bool = open_ember_forge_screen(
-                    mut box_val.state.screen,
-                    box_val.state.forge,
-                    ev.player_id,
-                    ev.dim,
-                    ev.x,
-                    ev.y,
-                    ev.z,
-                )
-                if opened {
-                    box_val.state.screen.fluid_mb = box_val.state.forge_fluid_mb
-                    box_val.state.screen.fluid_cap_mb = box_val.state.forge_fluid_cap_mb
-                    box_val.state.screen.fluid_tint_rgba = box_val.state.fluid_tint_rgba
-                    box_val.state.interactions += 1u64
-                    box_val.state.last_event_hook = ev.hook_id
-                    box_val.state.last_player_id = ev.player_id
-                }
-                return opened
-            }
-            if allow_pedestal
-                && box_val.pedestal_placed
-                && box_val.pedestal_dim == ev.dim
-                && box_val.pedestal_x == ev.x
-                && box_val.pedestal_y == ev.y
-                && box_val.pedestal_z == ev.z
-            {
-                box_val.pedestal_relic_active = !box_val.pedestal_relic_active
-                box_val.state.last_event_hook = ev.hook_id
-                box_val.state.last_player_id = ev.player_id
-                return true
-            }
-            false
+            ehk_interact_box(mut box_val, ev, is_forge, is_pedestal, allow_forge, allow_pedestal)
         }
         .Busy => false,
-        .Missing => false,
+        .Missing => {
+            if !is_forge && !is_pedestal {
+                return false
+            }
+            match ehk_acquire_live_box() {
+                .Ready { handle, persisted, slot } => {
+                    let box_val: EmberLiveBox = move slot
+                    defer ehk_release_live_box(handle, persisted, move box_val)
+                    ehk_interact_box(mut box_val, ev, is_forge, is_pedestal, allow_forge, allow_pedestal)
+                }
+                .Busy => false,
+            }
+        }
     }
 }
 
@@ -2632,7 +2680,7 @@ priv fn ehk_draw_skinned_instance(mesh_id: u32, origin: marrow.Vec3d, cam: marro
             scale_yz: [1.0f32, 1.0f32]
             uv_rect: [0u16, 0u16, 65535u16, 65535u16]
             rgba_le: 0xFFFF_FFFFu32
-            light_mat: [15u8, 15u8, 0u8, 0u8]
+            light_mat: [V2_LIGHT_FULL, V2_LIGHT_FULL, 0u8, V2_AO_FULL]
             meta: [0u16, 0u16, V2_MESH_FLAG_SKINNED, 0u16]
         },
     ]
@@ -2884,7 +2932,7 @@ priv fn ehk_render_world_box(mut box_val: EmberLiveBox, want_scene: u8) -> u32 n
         if std.f32.is_finite(rx) && std.f32.is_finite(ry) && std.f32.is_finite(rz) {
             let lit: bool = EmberForge.is_lit(box_val.state.forge)
             let tint_le: u32 = if lit { particle.pack_rgba_le(0xFFFFE0FFu32) } else { 0xFFFF_FFFFu32 }
-            let block_light: u8 = if lit { 13u8 } else { 0u8 }
+            let emissive: u8 = if lit { V2_EMISSIVE_LIT } else { 0u8 }
             let inst: [marrow.MeshInstance; 1] = [
                 marrow.MeshInstance {
                     rel_pos_sx: [rx, ry, rz, 1.0f32]
@@ -2892,7 +2940,7 @@ priv fn ehk_render_world_box(mut box_val: EmberLiveBox, want_scene: u8) -> u32 n
                     scale_yz: [1.0f32, 1.0f32]
                     uv_rect: [0u16, 0u16, 65535u16, 65535u16]
                     rgba_le: tint_le
-                    light_mat: [block_light, 0u8, 0u8, 0u8]
+                    light_mat: [V2_LIGHT_FULL, V2_LIGHT_FULL, emissive, V2_AO_FULL]
                     meta: [0u16, 0u16, 0u16, 0u16]
                 },
             ]
@@ -2916,7 +2964,7 @@ priv fn ehk_render_world_box(mut box_val: EmberLiveBox, want_scene: u8) -> u32 n
                     scale_yz: [1.0f32, 1.0f32]
                     uv_rect: [0u16, 0u16, 65535u16, 65535u16]
                     rgba_le: 0xFFFF_FFFFu32
-                    light_mat: [PEDESTAL_LIGHT_LEVEL, 0u8, 0u8, 0u8]
+                    light_mat: [V2_LIGHT_FULL, V2_LIGHT_FULL, 0u8, V2_AO_FULL]
                     meta: [0u16, 0u16, 0u16, 0u16]
                 },
             ]
