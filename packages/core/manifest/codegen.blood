@@ -709,6 +709,9 @@ pub fn emit_bmod_tramp_c() -> str {
     finish_utf8(b)
 }
 
+/// Maximum runtime mod slot count matching `runtime.MAX_MOD_SLOTS`.
+priv const BMOD_MAX_MOD_SLOTS: u64 = 256u64
+
 priv fn push_bmod_shim_prelude(
     mut b: std.bytes.Bytes,
     pkg_ns: str,
@@ -740,6 +743,8 @@ priv fn push_bmod_shim_prelude(
     b.push_str("pub const BMOD_HEADER_BYTES_LEN: u64 = 88u64\n")
     b.push_str("/// Exact byte size of `MarrowServiceVtable` (`152` bytes).\n")
     b.push_str("pub const BMOD_VTABLE_SIZE: u32 = 152u32\n")
+    b.push_str("/// Maximum runtime mod slot count matching `runtime.MAX_MOD_SLOTS` (`256`).\n")
+    b.push_str("pub const BMOD_MAX_MOD_SLOTS: u32 = 256u32\n")
     b.push_str("/// Subscribed lifecycle and frame hook bitmask (`HOOK_*`).\n")
     b.push_str("pub const BMOD_HOOKS_MASK: u64 = ")
     push_hex_u64(mut b, clean_hooks)
@@ -880,11 +885,14 @@ priv fn push_bmod_shim_prelude(
         b.push_str("    }\n")
         b.push_str("}\n\n")
 
-        b.push_str("priv fn bmod_scope_ctx(base: marrow.VtableCallCtx, svc_mask: u64) -> marrow.VtableCallCtx {\n")
+        b.push_str("priv fn bmod_scope_ctx(base: marrow.VtableCallCtx, svc_mask: u64, slot_offset: u32) -> marrow.VtableCallCtx {\n")
+        b.push_str("    if base.vtable_addr == 0u64 || base.mod_slot >= BMOD_MAX_MOD_SLOTS || slot_offset >= BMOD_MAX_MOD_SLOTS - base.mod_slot {\n")
+        b.push_str("        return marrow.VtableCallCtx { vtable_addr: 0u64, host_ctx: 0u64, mod_slot: 0u32, granted_caps: 0u64 }\n")
+        b.push_str("    }\n")
         b.push_str("    marrow.VtableCallCtx {\n")
         b.push_str("        vtable_addr: base.vtable_addr\n")
         b.push_str("        host_ctx: base.host_ctx\n")
-        b.push_str("        mod_slot: base.mod_slot\n")
+        b.push_str("        mod_slot: base.mod_slot + slot_offset\n")
         b.push_str("        granted_caps: base.granted_caps & svc_mask\n")
         b.push_str("    }\n")
         b.push_str("}\n\n")
@@ -999,7 +1007,7 @@ pub fn emit_bmod_entry_shim(mod_id: str, hooks_mask: u64, caps_mask: u64, hook_f
         b.push_str("        return 0i64\n")
         b.push_str("    }\n")
         b.push_str("    let base_ctx: marrow.VtableCallCtx = bmod_load_ctx()\n")
-        b.push_str("    let ctx: marrow.VtableCallCtx = bmod_scope_ctx(base_ctx, BMOD_CAPS_REQUIRED)\n")
+        b.push_str("    let ctx: marrow.VtableCallCtx = bmod_scope_ctx(base_ctx, BMOD_CAPS_REQUIRED, 0u32)\n")
         b.push_str("    provide { marrow.VtableInvoker = BmodCInvoker } {\n")
         let rank: u64 = 0u64
         let bit: u32 = 0u32
@@ -1043,7 +1051,9 @@ pub fn emit_bmod_entry_shim(mod_id: str, hooks_mask: u64, caps_mask: u64, hook_f
 ///
 /// Each subscribed hook calls `<mod_ns>.<hook_fn>()` inside its own narrow
 /// lexical `provide { ... }` capability sandbox scoped strictly to that mod's
-/// own `caps_mask` (both at compile time and via `bmod_scope_ctx` at runtime).
+/// own `caps_mask` (both at compile time and via `bmod_scope_ctx` at runtime),
+/// with `mod_slot = base.mod_slot + slot_offset` matching `SECT_MOD_TABLE`
+/// order (failing closed to an unbound slot-0 context at or above `256`).
 /// `mod_namespaces` is indexed by the original `mods` index; empty entries fall
 /// back to the sanitized `mods[idx].id`.
 pub fn emit_fused_bmod_shim(
@@ -1102,6 +1112,7 @@ pub fn emit_fused_bmod_shim(
                     if (mods[midx].hooks_mask & hmask) != 0u64 {
                         let m_caps: u64 = mods[midx].caps_mask & CAP_VALID_MASK
                         let m_svc: u64 = caps_to_svc_mask(m_caps)
+                        let slot_off: u64 = if s >= BMOD_MAX_MOD_SLOTS { BMOD_MAX_MOD_SLOTS } else { s }
                         let m_ns: str = if midx < mod_namespaces.len() && mod_namespaces[midx].len() > 0u64 {
                             mod_namespaces[midx]
                         } else {
@@ -1118,7 +1129,9 @@ pub fn emit_fused_bmod_shim(
                         b.push_str("\n            {\n")
                         b.push_str("                let ctx: marrow.VtableCallCtx = bmod_scope_ctx(base_ctx, ")
                         push_hex_u64(mut b, m_svc)
-                        b.push_str("u64)\n")
+                        b.push_str("u64, ")
+                        push_dec_u64(mut b, slot_off)
+                        b.push_str("u32)\n")
                         b.push_str("                provide { ")
                         push_bmod_provide_list(mut b, m_caps)
                         b.push_str(" } {\n")

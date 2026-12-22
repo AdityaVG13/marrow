@@ -1718,3 +1718,93 @@ test "seeded 256-case adversarial fuzz across manifest lockfile_v2 and archive" 
     assert c == 256u64
     assert man_rej > 0u64 && lock_rej > 0u64 && zip_rej > 0u64
 }
+
+test "emit_fused_bmod_shim assigns per-child mod_slot offsets and narrows caps" {
+    let mods: Vec<ModManifest> = [
+        make_mod("alpha", CAP_HUD, HOOK_INIT, []),
+        make_mod("beta", CAP_WORLD_READ | CAP_WORLD_WRITE, HOOK_INIT | HOOK_HUD_2D, []),
+        make_mod("gamma", 0u64, HOOK_INIT | HOOK_HUD_2D, []),
+    ]
+    let order: [u32; 3] = [2u32, 0u32, 1u32]
+    let ns: Vec<str> = ["alpha", "beta", "gamma"]
+    let fused: str = emit_fused_bmod_shim("fused_pack", "fused_pack", mods, order, ns)
+
+    // Guarded mod_slot offset helper stays overflow-safe and fails closed at >= 256.
+    assert fused.contains("pub const BMOD_MAX_MOD_SLOTS: u32 = 256u32")
+    assert fused.contains("priv fn bmod_scope_ctx(base: marrow.VtableCallCtx, svc_mask: u64, slot_offset: u32) -> marrow.VtableCallCtx")
+    assert fused.contains("if base.vtable_addr == 0u64 || base.mod_slot >= BMOD_MAX_MOD_SLOTS || slot_offset >= BMOD_MAX_MOD_SLOTS - base.mod_slot")
+    assert fused.contains("return marrow.VtableCallCtx { vtable_addr: 0u64, host_ctx: 0u64, mod_slot: 0u32, granted_caps: 0u64 }")
+    assert fused.contains("mod_slot: base.mod_slot + slot_offset")
+    assert fused.contains("granted_caps: base.granted_caps & svc_mask")
+    assert !fused.contains("bmod_scope_ctx(ctx")
+    assert !fused.contains("\u{2014}")
+
+    // HOOK_INIT assigns +0 (gamma), +1 (alpha), +2 (beta) matching SECT_MOD_TABLE order.
+    let init_pos: u64 = fused.find("0x0000000000000001u64) != 0u64")?
+    let hud_pos: u64 = fused.find("0x0000000000000040u64) != 0u64")?
+    assert init_pos < hud_pos
+    let init_sec: str = fused[init_pos..hud_pos]
+    let g_scope: u64 = init_sec.find("bmod_scope_ctx(base_ctx, 0x0000000000000001u64, 0u32)")?
+    let g_call: u64 = init_sec.find("gamma.on_init()")?
+    let a_scope: u64 = init_sec.find("bmod_scope_ctx(base_ctx, 0x0000000000000021u64, 1u32)")?
+    let a_call: u64 = init_sec.find("alpha.on_init()")?
+    let b_scope: u64 = init_sec.find("bmod_scope_ctx(base_ctx, 0x0000000000000781u64, 2u32)")?
+    let b_call: u64 = init_sec.find("beta.on_init()")?
+    assert g_scope < g_call && g_call < a_scope && a_scope < a_call && a_call < b_scope && b_scope < b_call
+
+    // Per-child lexical provide blocks narrow strictly to each child's own caps.
+    let g_block: str = init_sec[g_scope..g_call]
+    let a_block: str = init_sec[a_scope..a_call]
+    let b_block: str = init_sec[b_scope..b_call]
+    assert !g_block.contains("marrow.UiV2") && !g_block.contains("marrow.WorldWrite")
+    assert a_block.contains("marrow.UiV2") && !a_block.contains("marrow.WorldWrite")
+    assert !b_block.contains("marrow.UiV2") && b_block.contains("marrow.WorldWrite") && b_block.contains("marrow.Save")
+
+    // HOOK_HUD_2D keeps SECT_MOD_TABLE slot offsets (+0 gamma, +2 beta) when +1 alpha is unsubscribed.
+    let entry_pos: u64 = fused.find("@export(\"bmod_entry\")")?
+    let hud_sec: str = fused[hud_pos..entry_pos]
+    let hg_scope: u64 = hud_sec.find("bmod_scope_ctx(base_ctx, 0x0000000000000001u64, 0u32)")?
+    let hg_call: u64 = hud_sec.find("gamma.on_hud_2d()")?
+    let hb_scope: u64 = hud_sec.find("bmod_scope_ctx(base_ctx, 0x0000000000000781u64, 2u32)")?
+    let hb_call: u64 = hud_sec.find("beta.on_hud_2d()")?
+    assert hg_scope < hg_call && hg_call < hb_scope && hb_scope < hb_call
+    assert !hud_sec.contains("alpha.on_hud_2d()")
+    assert !hud_sec.contains(", 1u32)")
+
+    // Duplicate and out-of-range order entries are ignored without shifting slot offsets.
+    let noisy_mods: Vec<ModManifest> = [
+        make_mod("alpha", CAP_HUD, HOOK_INIT, []),
+        make_mod("beta", CAP_WORLD_READ | CAP_WORLD_WRITE, HOOK_INIT | HOOK_HUD_2D, []),
+        make_mod("gamma", 0u64, HOOK_INIT | HOOK_HUD_2D, []),
+    ]
+    let noisy_order: [u32; 5] = [2u32, 99u32, 0u32, 2u32, 1u32]
+    let noisy_fused: str = emit_fused_bmod_shim("fused_pack", "fused_pack", noisy_mods, noisy_order, ["alpha", "beta", "gamma"])
+    assert noisy_fused == fused
+
+    // Single-mod shims stay at base.mod_slot + 0 == base.mod_slot.
+    let single: str = emit_bmod_entry_shim("solo", HOOK_INIT, CAP_HUD, [])
+    assert single.contains("bmod_scope_ctx(base_ctx, BMOD_CAPS_REQUIRED, 0u32)")
+    assert single.contains("mod_slot: base.mod_slot + slot_offset")
+    assert !single.contains(", 1u32)")
+
+    let solo_fused: str = emit_fused_bmod_shim("solo", "solo", [make_mod("solo", CAP_HUD, HOOK_INIT, [])], [0u32], ["solo"])
+    assert solo_fused.contains("bmod_scope_ctx(base_ctx, 0x0000000000000021u64, 0u32)")
+    assert !solo_fused.contains(", 1u32)")
+
+    // Child indices at or above 256 clamp to 256u32 so bmod_scope_ctx fails closed at runtime.
+    let many_mods: Vec<ModManifest> = Vec.with_capacity<ModManifest>(257u64)
+    let many_order: Vec<u32> = Vec.with_capacity<u32>(257u64)
+    let many_ns: Vec<str> = Vec.with_capacity<str>(257u64)
+    let i: u32 = 0u32
+    while i < 257u32 {
+        let mid: str = fmt_mod_id(i)
+        many_mods.push(make_mod(mid, 0u64, HOOK_INIT, []))
+        many_order.push(i)
+        many_ns.push(move mid)
+        i += 1u32
+    }
+    let many_fused: str = emit_fused_bmod_shim("big_pack", "big_pack", many_mods, many_order.view_of(), many_ns)
+    assert many_fused.contains("bmod_scope_ctx(base_ctx, 0x0000000000000001u64, 255u32)")
+    assert many_fused.contains("bmod_scope_ctx(base_ctx, 0x0000000000000001u64, 256u32)")
+    assert !many_fused.contains(", 257u32)")
+}

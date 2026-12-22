@@ -104,6 +104,59 @@ public final class HostAbi {
     public static final int SOUND_STOP = 4;
     /** Sound flag: play as a non-positional 2D UI sound. */
     public static final int SOUND_UI_2D = 8;
+    // Additive wire codec constants (preserve ABI_SCHEMA_HASH = 0xDDF946659267068CL)
+    /** Exact byte size of one CMD_SYNTH_MOUSE (opcode 36) payload. */
+    public static final int CMD_SYNTH_MOUSE_BYTES = 16;
+    /** Byte offset of x: f32 inside a CMD_SYNTH_MOUSE payload. */
+    public static final int CMD_SYNTH_MOUSE_OFF_X = 0;
+    /** Byte offset of y: f32 inside a CMD_SYNTH_MOUSE payload. */
+    public static final int CMD_SYNTH_MOUSE_OFF_Y = 4;
+    /** Byte offset of button: u8 inside a CMD_SYNTH_MOUSE payload. */
+    public static final int CMD_SYNTH_MOUSE_OFF_BUTTON = 8;
+    /** Byte offset of action: u8 inside a CMD_SYNTH_MOUSE payload. */
+    public static final int CMD_SYNTH_MOUSE_OFF_ACTION = 9;
+    /** Byte offset of reserved zero pad: u16 inside a CMD_SYNTH_MOUSE payload. */
+    public static final int CMD_SYNTH_MOUSE_OFF_PAD = 10;
+    /** Byte offset of flags: u32 inside a CMD_SYNTH_MOUSE payload. */
+    public static final int CMD_SYNTH_MOUSE_OFF_FLAGS = 12;
+    /** CMD_SYNTH_MOUSE button code for the left mouse button. */
+    public static final int SYNTH_MOUSE_BUTTON_LEFT = 0;
+    /** CMD_SYNTH_MOUSE button code for the right mouse button. */
+    public static final int SYNTH_MOUSE_BUTTON_RIGHT = 1;
+    /** CMD_SYNTH_MOUSE button code for the middle mouse button. */
+    public static final int SYNTH_MOUSE_BUTTON_MIDDLE = 2;
+    /** CMD_SYNTH_MOUSE action code for a button release. */
+    public static final int SYNTH_MOUSE_ACTION_UP = 0;
+    /** CMD_SYNTH_MOUSE action code for a button press. */
+    public static final int SYNTH_MOUSE_ACTION_DOWN = 1;
+    /** CMD_SYNTH_MOUSE action code for cursor movement. */
+    public static final int SYNTH_MOUSE_ACTION_MOVE = 2;
+    /** CMD_SYNTH_MOUSE flag bit 0: 0 = logical GUI pixels, 1 = framebuffer pixels. */
+    public static final int SYNTH_MOUSE_FLAG_FRAMEBUFFER = 1;
+    /** Number of dense stage_programs entries in ShaderStateWire. */
+    public static final int SHADER_STATE_STAGE_COUNT = 27;
+    /** Exact byte size of one QUERY_SHADER_STATE payload (16 + 27 * 4 = 124). */
+    public static final int SHADER_STATE_WIRE_BYTES = 124;
+    /** ShaderStateWire flags bit 0: shadow pass active. */
+    public static final int SHADER_STATE_FLAG_SHADOW = 1;
+    /** ShaderStateWire flags bit 1: gbuffers passes active. */
+    public static final int SHADER_STATE_FLAG_GBUFFERS = 2;
+    /** ShaderStateWire flags bit 2: depth snapshot requested. */
+    public static final int SHADER_STATE_FLAG_DEPTH_SNAPSHOT = 4;
+    /** Byte offset of enabled: u8 inside a ShaderStateWire payload. */
+    public static final int SHADER_STATE_OFF_ENABLED = 0;
+    /** Byte offset of flags: u8 inside a ShaderStateWire payload. */
+    public static final int SHADER_STATE_OFF_FLAGS = 1;
+    /** Byte offset of shadow_res: u16 inside a ShaderStateWire payload. */
+    public static final int SHADER_STATE_OFF_SHADOW_RES = 2;
+    /** Byte offset of gbuffer_fbo: i32 inside a ShaderStateWire payload. */
+    public static final int SHADER_STATE_OFF_GBUFFER_FBO = 4;
+    /** Byte offset of shadow_fbo: i32 inside a ShaderStateWire payload. */
+    public static final int SHADER_STATE_OFF_SHADOW_FBO = 8;
+    /** Byte offset of depthtex1: i32 inside a ShaderStateWire payload. */
+    public static final int SHADER_STATE_OFF_DEPTHTEX1 = 12;
+    /** Byte offset of stage_programs[27]: i32 inside a ShaderStateWire payload. */
+    public static final int SHADER_STATE_OFF_STAGE_PROGRAMS = 16;
     /** std140 binding slot for BonePaletteUbo. */
     public static final int BONE_PALETTE_UBO_BINDING = 6;
     /** std140 binding slot for BloodUbo. */
@@ -403,6 +456,8 @@ public final class HostAbi {
     public static final long HF_HELD_STACK = 0x3B8L;
     /** out_fog_rgba: u32 (optional fog tint override 0xRRGGBBAA). */
     public static final long HF_OUT_FOG_RGBA = 0x3C8L;
+    /** depthtex1_fbo: u32 (standalone FBO owning depthtex1; aligned reserved slot 0x3CC..0x3CF, additive). */
+    public static final long HF_DEPTHTEX1_FBO = 0x3CCL;
     /** client_event_ring_addr: u64 (native address of client-domain SPSC EventRing). */
     public static final long HF_CLIENT_EVENT_RING_ADDR = 0x3D0L;
     /** server_event_ring_addr: u64 (native address of server-domain SPSC EventRing). */
@@ -750,6 +805,8 @@ public final class HostAbi {
     public static final int CMD_COMPONENT_INTERN = 34;
     /** v2 header (24 B + slot_count * 24 B): dim:i32, face:u8, kind:u8, slot_count:u16, pos64:u64, gen:u64. */
     public static final int CMD_PORT_MIRROR_SYNC = 35;
+    /** 16 B: x:f32, y:f32, button:u8, action:u8, pad:u16, flags:u32 (opcode 36; 26..35 are assigned). */
+    public static final int CMD_SYNTH_MOUSE = 36;
     /** 0 B internal wrap-pad sentinel indicating remaining tail bytes skip to offset 0. */
     public static final int CMD_WRAP = 0xFFFF;
 
@@ -796,6 +853,9 @@ public final class HostAbi {
     public static final long QUERY_COLUMN_HEIGHT = 11L;
     /** Query the serialized Brigadier CommandDef tree for tab-completion. */
     public static final long QUERY_CMD_TREE = 12L;
+    // Note: 13L is HostCoreRuntime.QUERY_ABI_SCHEMA_HASH.
+    /** Query the exact 124 B little-endian ShaderStateWire snapshot (SHADER_STATE_WIRE_BYTES). */
+    public static final long QUERY_SHADER_STATE = 14L;
 
     /** Throws IllegalStateException if nativeHash does not match ABI_SCHEMA_HASH. */
     public static void verifySchemaHash(long nativeHash) {
@@ -1004,8 +1064,204 @@ public final class HostAbi {
             case 33: return 24;
             case 34: return 16;
             case 35: return 24;
+            case 36: return CMD_SYNTH_MOUSE_BYTES;
             case 0xFFFF: return 0;
             default: return 0;
         }
+    }
+
+    /**
+     * Decoded 124-byte {@link #QUERY_SHADER_STATE} payload matching Blood {@code wire.ShaderStateWire}.
+     */
+    public static final class ShaderStateWire {
+        /** Raw enabled byte ({@code 0} = off, {@code 1} = active). */
+        public final int enabled;
+        /** Raw flag byte (bit 0 = shadow, bit 1 = gbuffers, bit 2 = depth snapshot). */
+        public final int flags;
+        /** Unsigned 16-bit shadow map resolution in pixels ({@code 0..65535}). */
+        public final int shadowRes;
+        /** Standalone MRT G-buffer framebuffer object handle. */
+        public final int gbufferFbo;
+        /** Standalone shadow pass framebuffer object handle. */
+        public final int shadowFbo;
+        /** Pre-translucent {@code depthtex1} attachment or framebuffer handle. */
+        public final int depthtex1;
+        /** Dense table of 27 linked OpenGL program IDs indexed by {@code ShaderGbufferBridge.STAGE_*}. */
+        public final int[] stagePrograms;
+
+        /**
+         * Constructs a {@code ShaderStateWire}. If {@code stagePrograms} is {@code null}, all 27
+         * stage slots are initialized to {@code 0}; otherwise its length must equal
+         * {@link #SHADER_STATE_STAGE_COUNT} ({@code 27}).
+         */
+        public ShaderStateWire(
+            int enabled,
+            int flags,
+            int shadowRes,
+            int gbufferFbo,
+            int shadowFbo,
+            int depthtex1,
+            int[] stagePrograms
+        ) {
+            if (stagePrograms != null && stagePrograms.length != SHADER_STATE_STAGE_COUNT) {
+                throw new IllegalArgumentException(
+                    "stagePrograms length must be " + SHADER_STATE_STAGE_COUNT + ": " + stagePrograms.length);
+            }
+            this.enabled = enabled & 0xFF;
+            this.flags = flags & 0xFF;
+            this.shadowRes = shadowRes & 0xFFFF;
+            this.gbufferFbo = gbufferFbo;
+            this.shadowFbo = shadowFbo;
+            this.depthtex1 = depthtex1;
+            int[] copy = new int[SHADER_STATE_STAGE_COUNT];
+            if (stagePrograms != null) {
+                System.arraycopy(stagePrograms, 0, copy, 0, SHADER_STATE_STAGE_COUNT);
+            }
+            this.stagePrograms = copy;
+        }
+
+        /** Returns {@code true} when {@link #enabled} is non-zero. */
+        public boolean isEnabled() {
+            return enabled != 0;
+        }
+    }
+
+    /**
+     * Packs {@code state} as 124 little-endian bytes into {@code dst} starting at {@code off}.
+     * Returns {@link #SHADER_STATE_WIRE_BYTES} ({@code 124}) on success, or {@code 0} without
+     * mutating {@code dst} when {@code state} or {@code dst} is invalid or undersized.
+     */
+    public static int packShaderState(ShaderStateWire state, byte[] dst, int off) {
+        if (state == null) {
+            return 0;
+        }
+        return packShaderStateRaw(
+            state.enabled,
+            state.flags,
+            state.shadowRes,
+            state.gbufferFbo,
+            state.shadowFbo,
+            state.depthtex1,
+            state.stagePrograms,
+            dst,
+            off
+        );
+    }
+
+    /**
+     * Packs raw shader state fields as 124 little-endian bytes into {@code dst} starting at {@code off}.
+     * {@code stagePrograms} may be {@code null} (zero-filled) or length {@link #SHADER_STATE_STAGE_COUNT}.
+     * Returns {@link #SHADER_STATE_WIRE_BYTES} ({@code 124}) on success, or {@code 0} without
+     * mutating {@code dst} on invalid arguments or insufficient space.
+     */
+    public static int packShaderState(
+        boolean enabled,
+        int flags,
+        int shadowRes,
+        int gbufferFbo,
+        int shadowFbo,
+        int depthtex1,
+        int[] stagePrograms,
+        byte[] dst,
+        int off
+    ) {
+        return packShaderStateRaw(
+            enabled ? 1 : 0,
+            flags,
+            shadowRes,
+            gbufferFbo,
+            shadowFbo,
+            depthtex1,
+            stagePrograms,
+            dst,
+            off
+        );
+    }
+
+    private static int packShaderStateRaw(
+        int enabled,
+        int flags,
+        int shadowRes,
+        int gbufferFbo,
+        int shadowFbo,
+        int depthtex1,
+        int[] stagePrograms,
+        byte[] dst,
+        int off
+    ) {
+        if (dst == null || off < 0 || dst.length < SHADER_STATE_WIRE_BYTES
+                || off > dst.length - SHADER_STATE_WIRE_BYTES) {
+            return 0;
+        }
+        if (stagePrograms != null && stagePrograms.length != SHADER_STATE_STAGE_COUNT) {
+            return 0;
+        }
+        dst[off + SHADER_STATE_OFF_ENABLED] = (byte) (enabled & 0xFF);
+        dst[off + SHADER_STATE_OFF_FLAGS] = (byte) (flags & 0xFF);
+        putLe16(dst, off + SHADER_STATE_OFF_SHADOW_RES, shadowRes);
+        putLe32(dst, off + SHADER_STATE_OFF_GBUFFER_FBO, gbufferFbo);
+        putLe32(dst, off + SHADER_STATE_OFF_SHADOW_FBO, shadowFbo);
+        putLe32(dst, off + SHADER_STATE_OFF_DEPTHTEX1, depthtex1);
+        for (int i = 0; i < SHADER_STATE_STAGE_COUNT; i++) {
+            int prog = stagePrograms != null ? stagePrograms[i] : 0;
+            putLe32(dst, off + SHADER_STATE_OFF_STAGE_PROGRAMS + i * 4, prog);
+        }
+        return SHADER_STATE_WIRE_BYTES;
+    }
+
+    /**
+     * Unpacks an exact 124-byte little-endian {@link ShaderStateWire} from {@code src}.
+     * Returns {@code null} when {@code src} is {@code null} or its length differs from {@code 124}.
+     */
+    public static ShaderStateWire unpackShaderState(byte[] src) {
+        if (src == null) {
+            return null;
+        }
+        return unpackShaderState(src, 0, src.length);
+    }
+
+    /**
+     * Unpacks an exact 124-byte little-endian {@link ShaderStateWire} from {@code src[off .. off + len)}.
+     * Returns {@code null} when {@code src} is {@code null}, {@code off < 0}, {@code len != 124},
+     * or the slice exceeds {@code src.length}.
+     */
+    public static ShaderStateWire unpackShaderState(byte[] src, int off, int len) {
+        if (src == null || off < 0 || len != SHADER_STATE_WIRE_BYTES || off > src.length - len) {
+            return null;
+        }
+        int enabled = src[off + SHADER_STATE_OFF_ENABLED] & 0xFF;
+        int flags = src[off + SHADER_STATE_OFF_FLAGS] & 0xFF;
+        int shadowRes = getLe16u(src, off + SHADER_STATE_OFF_SHADOW_RES);
+        int gbufferFbo = getLe32(src, off + SHADER_STATE_OFF_GBUFFER_FBO);
+        int shadowFbo = getLe32(src, off + SHADER_STATE_OFF_SHADOW_FBO);
+        int depthtex1 = getLe32(src, off + SHADER_STATE_OFF_DEPTHTEX1);
+        int[] stages = new int[SHADER_STATE_STAGE_COUNT];
+        for (int i = 0; i < SHADER_STATE_STAGE_COUNT; i++) {
+            stages[i] = getLe32(src, off + SHADER_STATE_OFF_STAGE_PROGRAMS + i * 4);
+        }
+        return new ShaderStateWire(enabled, flags, shadowRes, gbufferFbo, shadowFbo, depthtex1, stages);
+    }
+
+    private static void putLe16(byte[] dst, int off, int v) {
+        dst[off] = (byte) (v & 0xFF);
+        dst[off + 1] = (byte) ((v >>> 8) & 0xFF);
+    }
+
+    private static void putLe32(byte[] dst, int off, int v) {
+        dst[off] = (byte) (v & 0xFF);
+        dst[off + 1] = (byte) ((v >>> 8) & 0xFF);
+        dst[off + 2] = (byte) ((v >>> 16) & 0xFF);
+        dst[off + 3] = (byte) ((v >>> 24) & 0xFF);
+    }
+
+    private static int getLe16u(byte[] src, int off) {
+        return (src[off] & 0xFF) | ((src[off + 1] & 0xFF) << 8);
+    }
+
+    private static int getLe32(byte[] src, int off) {
+        return (src[off] & 0xFF)
+            | ((src[off + 1] & 0xFF) << 8)
+            | ((src[off + 2] & 0xFF) << 16)
+            | ((src[off + 3] & 0xFF) << 24);
     }
 }

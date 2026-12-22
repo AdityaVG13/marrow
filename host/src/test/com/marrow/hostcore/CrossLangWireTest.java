@@ -26,7 +26,7 @@ import java.util.concurrent.TimeUnit;
  *
  * <p>Builds a throwaway Blood binary ({@code dumper-bin} / {@code dumper-bin.exe}) inside a
  * temporary directory against copied workspace packages using a private {@code --db}, exchanges
- * raw binary fixtures across all 6 shared wire contracts, reports exact byte offsets and values
+ * raw binary fixtures across all 7 shared wire contracts, reports exact byte offsets and values
  * on any divergence, and removes the temporary directory in {@code finally}:
  * <ol>
  *   <li>{@link ChunkIngestBridge} vs {@code packages/engine/chunk/ingest.blood}</li>
@@ -36,6 +36,8 @@ import java.util.concurrent.TimeUnit;
  *   <li>{@link VirtualPackV2} {@code pack.mcmeta} vs {@code packages/core/pack} {@code pack_mcmeta_json}</li>
  *   <li>{@link DualSpscRing} / {@link HostAbi} vs {@code packages/core/wire} {@code DualRingHeader}
  *       and {@code compute_abi_schema_hash}</li>
+ *   <li>{@link HostAbi} {@code CMD_SYNTH_MOUSE} / {@code QUERY_SHADER_STATE} / {@code HF_DEPTHTEX1_FBO}
+ *       vs {@code packages/core/wire}</li>
  * </ol>
  *
  * <p>Flags: {@code --require-real} (fail if {@code blood} or workspace root is missing),
@@ -170,6 +172,7 @@ public final class CrossLangWireTest {
             verifyContract4ItemDef88(ioDir);
             verifyContract5PackMcmeta(ioDir);
             verifyContract6DualRingAndSchema(ioDir, fx);
+            verifyContract7SynthMouseAndShaderState(ioDir, fx);
         } finally {
             try {
                 backend.shutdown();
@@ -229,6 +232,8 @@ public final class CrossLangWireTest {
         byte[] negSlotIn;
         byte[] dualRingInitJava;
         byte[] dualRingHdrJava;
+        byte[] synthMouseJavaBytes;
+        byte[] shaderStateJavaBytes;
     }
 
     private static Fixtures prepareJavaInputs(NativeBackend backend, Path ioDir) throws IOException {
@@ -498,7 +503,52 @@ public final class CrossLangWireTest {
         dr.region().getBytes(0L, fx.dualRingHdrJava, 0, fx.dualRingHdrJava.length);
         writeBytes(ioDir.resolve("c6_hdr_java.bin"), fx.dualRingHdrJava);
 
+        // Contract 7: CMD_SYNTH_MOUSE (3 x 16 B) + QUERY_SHADER_STATE (3 x 124 B).
+        fx.synthMouseJavaBytes = new byte[3 * HostAbi.CMD_SYNTH_MOUSE_BYTES];
+        Arrays.fill(fx.synthMouseJavaBytes, (byte) 0xCC);
+        putSynthMouseJava(fx.synthMouseJavaBytes, 0,
+            Float.floatToRawIntBits(128.0f), Float.floatToRawIntBits(256.5f),
+            HostAbi.SYNTH_MOUSE_BUTTON_LEFT, HostAbi.SYNTH_MOUSE_ACTION_DOWN, 0);
+        putSynthMouseJava(fx.synthMouseJavaBytes, 16,
+            0x80000000, Float.floatToRawIntBits(-12.5f),
+            HostAbi.SYNTH_MOUSE_BUTTON_RIGHT, HostAbi.SYNTH_MOUSE_ACTION_UP, 0xA55A0001);
+        putSynthMouseJava(fx.synthMouseJavaBytes, 32,
+            Float.floatToRawIntBits(640.25f), Float.floatToRawIntBits(360.75f),
+            HostAbi.SYNTH_MOUSE_BUTTON_MIDDLE, HostAbi.SYNTH_MOUSE_ACTION_MOVE, 0xFFFFFFFF);
+        writeBytes(ioDir.resolve("c7_mouse_java.bin"), fx.synthMouseJavaBytes);
+
+        fx.shaderStateJavaBytes = new byte[3 * HostAbi.SHADER_STATE_WIRE_BYTES];
+        Arrays.fill(fx.shaderStateJavaBytes, (byte) 0xCC);
+        checkEq(124L, HostAbi.packShaderState(false, 0, 0, 0, 0, 0, null, fx.shaderStateJavaBytes, 0),
+            "C7 java pack shader 0");
+        int[] stages1 = new int[HostAbi.SHADER_STATE_STAGE_COUNT];
+        for (int i = 0; i < stages1.length; i++) {
+            stages1[i] = 100 + i * 3;
+        }
+        checkEq(124L, HostAbi.packShaderState(true,
+            HostAbi.SHADER_STATE_FLAG_SHADOW | HostAbi.SHADER_STATE_FLAG_GBUFFERS | HostAbi.SHADER_STATE_FLAG_DEPTH_SNAPSHOT,
+            2048, 7, 11, 19, stages1, fx.shaderStateJavaBytes, 124), "C7 java pack shader 1");
+        int[] stages2 = new int[HostAbi.SHADER_STATE_STAGE_COUNT];
+        for (int i = 0; i < stages2.length; i++) {
+            stages2[i] = (i & 1) == 0 ? (Integer.MIN_VALUE + i) : (Integer.MAX_VALUE - i);
+        }
+        HostAbi.ShaderStateWire st2 = new HostAbi.ShaderStateWire(
+            0xFF, 0xA5, 0xFFFF, -1, Integer.MIN_VALUE, Integer.MAX_VALUE, stages2);
+        checkEq(124L, HostAbi.packShaderState(st2, fx.shaderStateJavaBytes, 248), "C7 java pack shader 2");
+        writeBytes(ioDir.resolve("c7_shader_java.bin"), fx.shaderStateJavaBytes);
+
         return fx;
+    }
+
+    private static void putSynthMouseJava(
+        byte[] dst, int off, int xBits, int yBits, int button, int action, int flags
+    ) {
+        putU32Le(dst, off + HostAbi.CMD_SYNTH_MOUSE_OFF_X, xBits);
+        putU32Le(dst, off + HostAbi.CMD_SYNTH_MOUSE_OFF_Y, yBits);
+        dst[off + HostAbi.CMD_SYNTH_MOUSE_OFF_BUTTON] = (byte) button;
+        dst[off + HostAbi.CMD_SYNTH_MOUSE_OFF_ACTION] = (byte) action;
+        putU16Le(dst, off + HostAbi.CMD_SYNTH_MOUSE_OFF_PAD, 0);
+        putU32Le(dst, off + HostAbi.CMD_SYNTH_MOUSE_OFF_FLAGS, flags);
     }
 
     private static byte[] extractFirstRecord(OffHeapRegion ring) {
@@ -1245,6 +1295,124 @@ public final class CrossLangWireTest {
     }
 
     // -------------------------------------------------------------------------
+    // Contract 7: CMD_SYNTH_MOUSE (16 B) + QUERY_SHADER_STATE (124 B) + HF_DEPTHTEX1_FBO
+    // -------------------------------------------------------------------------
+
+    private static void verifyContract7SynthMouseAndShaderState(Path ioDir, Fixtures fx) throws IOException {
+        System.out.println("[C7] CMD_SYNTH_MOUSE (16 B) + QUERY_SHADER_STATE (124 B) + HF_DEPTHTEX1_FBO");
+        byte[] c = Files.readAllBytes(ioDir.resolve("c7_consts.bin"));
+        int p = 0;
+        checkEq(le16u(c, p), HostAbi.CMD_SYNTH_MOUSE, "C7 CMD_SYNTH_MOUSE"); p += 2;
+        checkEq(36L, HostAbi.CMD_SYNTH_MOUSE, "C7 CMD_SYNTH_MOUSE == 36 (first free after 35)");
+        check(HostAbi.CMD_SYNTH_MOUSE != HostAbi.CMD_SET_PLAYER_SLOT, "C7 CMD_SYNTH_MOUSE != CMD_SET_PLAYER_SLOT");
+        checkEq(HostAbi.CMD_SYNTH_MOUSE_BYTES, HostAbi.cmdMinPayloadBytes(HostAbi.CMD_SYNTH_MOUSE),
+            "C7 cmdMinPayloadBytes(CMD_SYNTH_MOUSE) == 16");
+        checkEq(le64(c, p), HostAbi.CMD_SYNTH_MOUSE_BYTES, "C7 CMD_SYNTH_MOUSE_BYTES"); p += 8;
+        checkEq(le64(c, p), HostAbi.CMD_SYNTH_MOUSE_OFF_X, "C7 CMD_SYNTH_MOUSE_OFF_X"); p += 8;
+        checkEq(le64(c, p), HostAbi.CMD_SYNTH_MOUSE_OFF_Y, "C7 CMD_SYNTH_MOUSE_OFF_Y"); p += 8;
+        checkEq(le64(c, p), HostAbi.CMD_SYNTH_MOUSE_OFF_BUTTON, "C7 CMD_SYNTH_MOUSE_OFF_BUTTON"); p += 8;
+        checkEq(le64(c, p), HostAbi.CMD_SYNTH_MOUSE_OFF_ACTION, "C7 CMD_SYNTH_MOUSE_OFF_ACTION"); p += 8;
+        checkEq(le64(c, p), HostAbi.CMD_SYNTH_MOUSE_OFF_PAD, "C7 CMD_SYNTH_MOUSE_OFF_PAD"); p += 8;
+        checkEq(le64(c, p), HostAbi.CMD_SYNTH_MOUSE_OFF_FLAGS, "C7 CMD_SYNTH_MOUSE_OFF_FLAGS"); p += 8;
+        checkEq(c[p++] & 0xFF, HostAbi.SYNTH_MOUSE_BUTTON_LEFT, "C7 SYNTH_MOUSE_BUTTON_LEFT");
+        checkEq(c[p++] & 0xFF, HostAbi.SYNTH_MOUSE_BUTTON_RIGHT, "C7 SYNTH_MOUSE_BUTTON_RIGHT");
+        checkEq(c[p++] & 0xFF, HostAbi.SYNTH_MOUSE_BUTTON_MIDDLE, "C7 SYNTH_MOUSE_BUTTON_MIDDLE");
+        checkEq(c[p++] & 0xFF, HostAbi.SYNTH_MOUSE_ACTION_UP, "C7 SYNTH_MOUSE_ACTION_UP");
+        checkEq(c[p++] & 0xFF, HostAbi.SYNTH_MOUSE_ACTION_DOWN, "C7 SYNTH_MOUSE_ACTION_DOWN");
+        checkEq(c[p++] & 0xFF, HostAbi.SYNTH_MOUSE_ACTION_MOVE, "C7 SYNTH_MOUSE_ACTION_MOVE");
+        checkEqHex32(le32(c, p), HostAbi.SYNTH_MOUSE_FLAG_FRAMEBUFFER, "C7 SYNTH_MOUSE_FLAG_FRAMEBUFFER"); p += 4;
+
+        checkEq(le64(c, p), HostAbi.QUERY_SHADER_STATE, "C7 QUERY_SHADER_STATE"); p += 8;
+        checkEq(14L, HostAbi.QUERY_SHADER_STATE, "C7 QUERY_SHADER_STATE == 14");
+        check(HostAbi.QUERY_SHADER_STATE != HostCoreRuntime.QUERY_ABI_SCHEMA_HASH,
+            "C7 QUERY_SHADER_STATE != QUERY_ABI_SCHEMA_HASH");
+        checkEq(le64(c, p), HostAbi.SHADER_STATE_STAGE_COUNT, "C7 SHADER_STATE_STAGE_COUNT"); p += 8;
+        checkEq(ShaderGbufferBridge.STAGE_TABLE_SIZE, HostAbi.SHADER_STATE_STAGE_COUNT,
+            "C7 SHADER_STATE_STAGE_COUNT == ShaderGbufferBridge.STAGE_TABLE_SIZE");
+        checkEq(le64(c, p), HostAbi.SHADER_STATE_WIRE_BYTES, "C7 SHADER_STATE_WIRE_BYTES"); p += 8;
+        checkEq(c[p++] & 0xFF, HostAbi.SHADER_STATE_FLAG_SHADOW, "C7 SHADER_STATE_FLAG_SHADOW");
+        checkEq(c[p++] & 0xFF, HostAbi.SHADER_STATE_FLAG_GBUFFERS, "C7 SHADER_STATE_FLAG_GBUFFERS");
+        checkEq(c[p++] & 0xFF, HostAbi.SHADER_STATE_FLAG_DEPTH_SNAPSHOT, "C7 SHADER_STATE_FLAG_DEPTH_SNAPSHOT");
+        checkEq(le64(c, p), HostAbi.SHADER_STATE_OFF_ENABLED, "C7 SHADER_STATE_OFF_ENABLED"); p += 8;
+        checkEq(le64(c, p), HostAbi.SHADER_STATE_OFF_FLAGS, "C7 SHADER_STATE_OFF_FLAGS"); p += 8;
+        checkEq(le64(c, p), HostAbi.SHADER_STATE_OFF_SHADOW_RES, "C7 SHADER_STATE_OFF_SHADOW_RES"); p += 8;
+        checkEq(le64(c, p), HostAbi.SHADER_STATE_OFF_GBUFFER_FBO, "C7 SHADER_STATE_OFF_GBUFFER_FBO"); p += 8;
+        checkEq(le64(c, p), HostAbi.SHADER_STATE_OFF_SHADOW_FBO, "C7 SHADER_STATE_OFF_SHADOW_FBO"); p += 8;
+        checkEq(le64(c, p), HostAbi.SHADER_STATE_OFF_DEPTHTEX1, "C7 SHADER_STATE_OFF_DEPTHTEX1"); p += 8;
+        checkEq(le64(c, p), HostAbi.SHADER_STATE_OFF_STAGE_PROGRAMS, "C7 SHADER_STATE_OFF_STAGE_PROGRAMS"); p += 8;
+        checkEq(le64(c, p), HostAbi.HF_DEPTHTEX1_FBO, "C7 HF_DEPTHTEX1_FBO"); p += 8;
+        checkEq(0x3CCL, HostAbi.HF_DEPTHTEX1_FBO, "C7 HF_DEPTHTEX1_FBO == 0x3CC");
+        checkEqHex64(le64(c, p), HostAbi.ABI_SCHEMA_HASH, "C7 wire.ABI_SCHEMA_HASH == HostAbi.ABI_SCHEMA_HASH"); p += 8;
+        checkEqHex64(0xDDF946659267068CL, HostAbi.ABI_SCHEMA_HASH, "C7 ABI_SCHEMA_HASH preserved");
+        checkEq(c.length, p, "C7 c7_consts.bin exact size");
+
+        byte[] mouseBlood = Files.readAllBytes(ioDir.resolve("c7_mouse_blood.bin"));
+        byte[] mouseRt = Files.readAllBytes(ioDir.resolve("c7_mouse_rt.bin"));
+        checkBytesEq("C7 CMD_SYNTH_MOUSE (3 x 16 B) Blood vs Java", mouseBlood, fx.synthMouseJavaBytes);
+        checkBytesEq("C7 CMD_SYNTH_MOUSE (3 x 16 B) Blood decode->encode Java bytes", mouseRt, fx.synthMouseJavaBytes);
+
+        byte[] shaderBlood = Files.readAllBytes(ioDir.resolve("c7_shader_blood.bin"));
+        byte[] shaderRt = Files.readAllBytes(ioDir.resolve("c7_shader_rt.bin"));
+        checkBytesEq("C7 ShaderStateWire (3 x 124 B) Blood vs Java", shaderBlood, fx.shaderStateJavaBytes);
+        checkBytesEq("C7 ShaderStateWire (3 x 124 B) Blood decode->encode Java bytes", shaderRt, fx.shaderStateJavaBytes);
+
+        // Unpack every Blood-encoded 124 B vector and verify all fields and stage programs.
+        HostAbi.ShaderStateWire s0 = HostAbi.unpackShaderState(shaderBlood, 0, HostAbi.SHADER_STATE_WIRE_BYTES);
+        check(s0 != null && !s0.isEnabled() && s0.flags == 0 && s0.shadowRes == 0
+            && s0.gbufferFbo == 0 && s0.shadowFbo == 0 && s0.depthtex1 == 0, "C7 unpack shader 0 (off)");
+        if (s0 != null) {
+            for (int i = 0; i < HostAbi.SHADER_STATE_STAGE_COUNT; i++) {
+                checkEq(0L, s0.stagePrograms[i], "C7 shader 0 stage " + i);
+            }
+        }
+        HostAbi.ShaderStateWire s1 = HostAbi.unpackShaderState(shaderBlood, 124, HostAbi.SHADER_STATE_WIRE_BYTES);
+        check(s1 != null && s1.isEnabled() && s1.enabled == 1 && s1.flags == 7 && s1.shadowRes == 2048
+            && s1.gbufferFbo == 7 && s1.shadowFbo == 11 && s1.depthtex1 == 19, "C7 unpack shader 1 (active)");
+        if (s1 != null) {
+            for (int i = 0; i < HostAbi.SHADER_STATE_STAGE_COUNT; i++) {
+                checkEq(100L + i * 3L, s1.stagePrograms[i], "C7 shader 1 stage " + i);
+            }
+        }
+        HostAbi.ShaderStateWire s2 = HostAbi.unpackShaderState(shaderBlood, 248, HostAbi.SHADER_STATE_WIRE_BYTES);
+        check(s2 != null && s2.enabled == 0xFF && s2.flags == 0xA5 && s2.shadowRes == 0xFFFF
+            && s2.gbufferFbo == -1 && s2.shadowFbo == Integer.MIN_VALUE && s2.depthtex1 == Integer.MAX_VALUE,
+            "C7 unpack shader 2 (extremes)");
+        if (s2 != null) {
+            for (int i = 0; i < HostAbi.SHADER_STATE_STAGE_COUNT; i++) {
+                int want = (i & 1) == 0 ? (Integer.MIN_VALUE + i) : (Integer.MAX_VALUE - i);
+                checkEq(want, s2.stagePrograms[i], "C7 shader 2 stage " + i);
+            }
+        }
+
+        // Java invalid-length and out-of-bounds rejection (no destination mutation).
+        byte[] shortDst = new byte[HostAbi.SHADER_STATE_WIRE_BYTES - 1];
+        Arrays.fill(shortDst, (byte) 0x5A);
+        checkEq(0L, HostAbi.packShaderState((HostAbi.ShaderStateWire) null, new byte[124], 0), "C7 pack null state");
+        checkEq(0L, HostAbi.packShaderState(true, 1, 1024, 1, 2, 3, null, null, 0), "C7 pack null dst");
+        checkEq(0L, HostAbi.packShaderState(true, 1, 1024, 1, 2, 3, null, shortDst, 0), "C7 pack short dst");
+        checkEq(0x5AL, shortDst[0] & 0xFF, "C7 pack short dst untouched [0]");
+        checkEq(0x5AL, shortDst[122] & 0xFF, "C7 pack short dst untouched [122]");
+        checkEq(0L, HostAbi.packShaderState(true, 1, 1024, 1, 2, 3, null, new byte[124], -1), "C7 pack neg off");
+        checkEq(0L, HostAbi.packShaderState(true, 1, 1024, 1, 2, 3, null, new byte[124], 1), "C7 pack overflow off");
+        checkEq(0L, HostAbi.packShaderState(true, 1, 1024, 1, 2, 3, new int[26], new byte[124], 0), "C7 pack 26 stages");
+        checkEq(0L, HostAbi.packShaderState(true, 1, 1024, 1, 2, 3, new int[28], new byte[124], 0), "C7 pack 28 stages");
+        check(HostAbi.unpackShaderState(null) == null, "C7 unpack null");
+        check(HostAbi.unpackShaderState(new byte[0]) == null, "C7 unpack 0 B");
+        check(HostAbi.unpackShaderState(new byte[123]) == null, "C7 unpack 123 B");
+        check(HostAbi.unpackShaderState(new byte[125]) == null, "C7 unpack 125 B");
+        check(HostAbi.unpackShaderState(new byte[124], -1, 124) == null, "C7 unpack neg off");
+        check(HostAbi.unpackShaderState(new byte[124], 1, 124) == null, "C7 unpack overflow off");
+        check(HostAbi.unpackShaderState(new byte[128], 0, 123) == null, "C7 unpack len 123");
+        check(HostAbi.unpackShaderState(new byte[128], 0, 125) == null, "C7 unpack len 125");
+
+        byte[] rej = Files.readAllBytes(ioDir.resolve("c7_reject.bin"));
+        checkEq(10L, rej.length, "C7 c7_reject.bin length");
+        for (int i = 0; i < rej.length; i++) {
+            checkEq(1L, rej[i] & 0xFF, "C7 Blood invalid-length rejection #" + i);
+        }
+    }
+
+    // -------------------------------------------------------------------------
     // Throwaway Blood dumper build & execution
     // -------------------------------------------------------------------------
 
@@ -1886,6 +2054,105 @@ public final class CrossLangWireTest {
         s.append("    prim.push_u16_le(mut c6, wire.ABI_SCHEMA_VERSION)\n");
         s.append("    c6.push(if jh_ok { 1u8 } else { 0u8 })\n");
         s.append("    std.sys.Fs.write_atomic(\"io/c6_wire.bin\", c6.view_of())?\n");
+        s.append("    // Contract 7: CMD_SYNTH_MOUSE + QUERY_SHADER_STATE + HF_DEPTHTEX1_FBO\n");
+        s.append("    let c7: Vec<u8> = Vec.new<u8>()\n");
+        s.append("    prim.push_u16_le(mut c7, wire.CMD_SYNTH_MOUSE)\n");
+        s.append("    prim.push_u64_le(mut c7, wire.CMD_SYNTH_MOUSE_BYTES)\n");
+        s.append("    prim.push_u64_le(mut c7, wire.CMD_SYNTH_MOUSE_OFF_X)\n");
+        s.append("    prim.push_u64_le(mut c7, wire.CMD_SYNTH_MOUSE_OFF_Y)\n");
+        s.append("    prim.push_u64_le(mut c7, wire.CMD_SYNTH_MOUSE_OFF_BUTTON)\n");
+        s.append("    prim.push_u64_le(mut c7, wire.CMD_SYNTH_MOUSE_OFF_ACTION)\n");
+        s.append("    prim.push_u64_le(mut c7, wire.CMD_SYNTH_MOUSE_OFF_PAD)\n");
+        s.append("    prim.push_u64_le(mut c7, wire.CMD_SYNTH_MOUSE_OFF_FLAGS)\n");
+        s.append("    c7.push(wire.SYNTH_MOUSE_BUTTON_LEFT)\n");
+        s.append("    c7.push(wire.SYNTH_MOUSE_BUTTON_RIGHT)\n");
+        s.append("    c7.push(wire.SYNTH_MOUSE_BUTTON_MIDDLE)\n");
+        s.append("    c7.push(wire.SYNTH_MOUSE_ACTION_UP)\n");
+        s.append("    c7.push(wire.SYNTH_MOUSE_ACTION_DOWN)\n");
+        s.append("    c7.push(wire.SYNTH_MOUSE_ACTION_MOVE)\n");
+        s.append("    prim.push_u32_le(mut c7, wire.SYNTH_MOUSE_FLAG_FRAMEBUFFER)\n");
+        s.append("    prim.push_u64_le(mut c7, wire.QUERY_SHADER_STATE)\n");
+        s.append("    prim.push_u64_le(mut c7, wire.SHADER_STATE_STAGE_COUNT)\n");
+        s.append("    prim.push_u64_le(mut c7, wire.SHADER_STATE_WIRE_BYTES)\n");
+        s.append("    c7.push(wire.SHADER_STATE_FLAG_SHADOW)\n");
+        s.append("    c7.push(wire.SHADER_STATE_FLAG_GBUFFERS)\n");
+        s.append("    c7.push(wire.SHADER_STATE_FLAG_DEPTH_SNAPSHOT)\n");
+        s.append("    prim.push_u64_le(mut c7, wire.SHADER_STATE_OFF_ENABLED)\n");
+        s.append("    prim.push_u64_le(mut c7, wire.SHADER_STATE_OFF_FLAGS)\n");
+        s.append("    prim.push_u64_le(mut c7, wire.SHADER_STATE_OFF_SHADOW_RES)\n");
+        s.append("    prim.push_u64_le(mut c7, wire.SHADER_STATE_OFF_GBUFFER_FBO)\n");
+        s.append("    prim.push_u64_le(mut c7, wire.SHADER_STATE_OFF_SHADOW_FBO)\n");
+        s.append("    prim.push_u64_le(mut c7, wire.SHADER_STATE_OFF_DEPTHTEX1)\n");
+        s.append("    prim.push_u64_le(mut c7, wire.SHADER_STATE_OFF_STAGE_PROGRAMS)\n");
+        s.append("    prim.push_u64_le(mut c7, wire.HF_DEPTHTEX1_FBO)\n");
+        s.append("    prim.push_u64_le(mut c7, wire.ABI_SCHEMA_HASH)\n");
+        s.append("    std.sys.Fs.write_atomic(\"io/c7_consts.bin\", c7.view_of())?\n");
+        s.append("    let mb_all: [u8; 48] = [0xAAu8; 48]\n");
+        s.append("    let _ = wire.encode_cmd_synth_mouse(wire.SynthMouseCmd { x: 128.0f32, y: 256.5f32, button: 0u8, action: 1u8, flags: 0u32 }, mut mb_all[0u64..16u64])\n");
+        s.append("    let _ = wire.encode_cmd_synth_mouse(wire.SynthMouseCmd { x: std.f32.from_bits(0x8000_0000u32), y: -12.5f32, button: 1u8, action: 0u8, flags: 0xA55A0001u32 }, mut mb_all[16u64..32u64])\n");
+        s.append("    let _ = wire.encode_cmd_synth_mouse(wire.SynthMouseCmd { x: 640.25f32, y: 360.75f32, button: 2u8, action: 2u8, flags: 0xFFFF_FFFFu32 }, mut mb_all[32u64..48u64])\n");
+        s.append("    std.sys.Fs.write_atomic(\"io/c7_mouse_blood.bin\", mb_all)?\n");
+        s.append("    let mj: Vec<u8> = std.sys.Fs.read(\"io/c7_mouse_java.bin\")?\n");
+        s.append("    let mrt: [u8; 48] = [0x55u8; 48]\n");
+        s.append("    let mi7: u64 = 0u64\n");
+        s.append("    while mi7 < 3u64 {\n");
+        s.append("        let mo: u64 = mi7 * 16u64\n");
+        s.append("        if wire.decode_cmd_synth_mouse(mj.view_of()[mo..mo + 16u64]) is .Some(dm) {\n");
+        s.append("            let _ = wire.encode_cmd_synth_mouse(dm, mut mrt[mo..mo + 16u64])\n");
+        s.append("        }\n");
+        s.append("        mi7 += 1u64\n");
+        s.append("    }\n");
+        s.append("    std.sys.Fs.write_atomic(\"io/c7_mouse_rt.bin\", mrt)?\n");
+        s.append("    let sb_all: [u8; 372] = [0xAAu8; 372]\n");
+        s.append("    let ss0: [i32; 27] = [0i32; 27]\n");
+        s.append("    let _ = wire.encode_shader_state_wire(wire.ShaderStateWire { enabled: 0u8, flags: 0u8, shadow_res: 0u16, gbuffer_fbo: 0i32, shadow_fbo: 0i32, depthtex1: 0i32, stage_programs: ss0 }, mut sb_all[0u64..124u64])\n");
+        s.append("    let ss1: [i32; 27] = [0i32; 27]\n");
+        s.append("    let si7: u64 = 0u64\n");
+        s.append("    while si7 < 27u64 {\n");
+        s.append("        ss1[si7] = 100i32 + si7.to_i32() * 3i32\n");
+        s.append("        si7 += 1u64\n");
+        s.append("    }\n");
+        s.append("    let _ = wire.encode_shader_state_wire(wire.ShaderStateWire { enabled: 1u8, flags: 7u8, shadow_res: 2048u16, gbuffer_fbo: 7i32, shadow_fbo: 11i32, depthtex1: 19i32, stage_programs: ss1 }, mut sb_all[124u64..248u64])\n");
+        s.append("    let ss2: [i32; 27] = [0i32; 27]\n");
+        s.append("    let imin7: i32 = -2147483647i32 - 1i32\n");
+        s.append("    let imax7: i32 = 2147483647i32\n");
+        s.append("    si7 = 0u64\n");
+        s.append("    while si7 < 27u64 {\n");
+        s.append("        ss2[si7] = if (si7 & 1u64) == 0u64 { imin7 + si7.to_i32() } else { imax7 - si7.to_i32() }\n");
+        s.append("        si7 += 1u64\n");
+        s.append("    }\n");
+        s.append("    let st2_b: wire.ShaderStateWire = wire.ShaderStateWire { enabled: 0xFFu8, flags: 0xA5u8, shadow_res: 0xFFFFu16, gbuffer_fbo: -1i32, shadow_fbo: imin7, depthtex1: imax7, stage_programs: ss2 }\n");
+        s.append("    let _ = wire.encode_shader_state_wire(st2_b, mut sb_all[248u64..372u64])\n");
+        s.append("    std.sys.Fs.write_atomic(\"io/c7_shader_blood.bin\", sb_all)?\n");
+        s.append("    let sj: Vec<u8> = std.sys.Fs.read(\"io/c7_shader_java.bin\")?\n");
+        s.append("    let srt: [u8; 372] = [0x55u8; 372]\n");
+        s.append("    si7 = 0u64\n");
+        s.append("    while si7 < 3u64 {\n");
+        s.append("        let so: u64 = si7 * 124u64\n");
+        s.append("        if wire.decode_shader_state_wire(sj.view_of()[so..so + 124u64]) is .Some(ds) {\n");
+        s.append("            let _ = wire.encode_shader_state_wire(ds, mut srt[so..so + 124u64])\n");
+        s.append("        }\n");
+        s.append("        si7 += 1u64\n");
+        s.append("    }\n");
+        s.append("    std.sys.Fs.write_atomic(\"io/c7_shader_rt.bin\", srt)?\n");
+        s.append("    let rej: Vec<u8> = Vec.new<u8>()\n");
+        s.append("    let z0: [u8; 0] = []\n");
+        s.append("    let z15: [u8; 15] = [0u8; 15]\n");
+        s.append("    let z17: [u8; 17] = [0u8; 17]\n");
+        s.append("    let z123: [u8; 123] = [0u8; 123]\n");
+        s.append("    let z125: [u8; 125] = [0u8; 125]\n");
+        s.append("    let dm0: wire.SynthMouseCmd = wire.SynthMouseCmd { x: 0.0f32, y: 0.0f32, button: 0u8, action: 0u8, flags: 0u32 }\n");
+        s.append("    rej.push(if wire.encode_cmd_synth_mouse(dm0, mut z0) == 0u64 { 1u8 } else { 0u8 })\n");
+        s.append("    rej.push(if wire.encode_cmd_synth_mouse(dm0, mut z15) == 0u64 { 1u8 } else { 0u8 })\n");
+        s.append("    rej.push(if wire.decode_cmd_synth_mouse(z0) is .None { 1u8 } else { 0u8 })\n");
+        s.append("    rej.push(if wire.decode_cmd_synth_mouse(z15) is .None { 1u8 } else { 0u8 })\n");
+        s.append("    rej.push(if wire.decode_cmd_synth_mouse(z17) is .None { 1u8 } else { 0u8 })\n");
+        s.append("    rej.push(if wire.encode_shader_state_wire(st2_b, mut z0) == 0u64 { 1u8 } else { 0u8 })\n");
+        s.append("    rej.push(if wire.encode_shader_state_wire(st2_b, mut z123) == 0u64 { 1u8 } else { 0u8 })\n");
+        s.append("    rej.push(if wire.decode_shader_state_wire(z0) is .None { 1u8 } else { 0u8 })\n");
+        s.append("    rej.push(if wire.decode_shader_state_wire(z123) is .None { 1u8 } else { 0u8 })\n");
+        s.append("    rej.push(if wire.decode_shader_state_wire(z125) is .None { 1u8 } else { 0u8 })\n");
+        s.append("    std.sys.Fs.write_atomic(\"io/c7_reject.bin\", rej.view_of())?\n");
         s.append("        0u8\n");
         s.append("    } catch {\n");
         s.append("        std.sys.IoError { .. } => 2u8,\n");

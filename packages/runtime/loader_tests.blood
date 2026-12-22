@@ -2338,3 +2338,592 @@ test "mrt_svc_dispatch_read_clot_section_port_sync_state_and_close_screen" {
         assert content.count_of(merged_buf.view_of(), content.TBL_BLOCK) == 2u32
     }
 }
+priv fn lt_build_fused_mod_clot(mods: [FusedSiblingEntry], with_bmod: bool) -> Vec<u8> {
+    let cb: pack.ClotBuilder = pack.ClotBuilder.new()
+    let i: u64 = 0u64
+    while i < mods.len() {
+        let _idx: u32 = pack.ClotBuilder.add_mod(mut cb, mods[i].id, "1.0.0", 2u8, mods[i].caps_mask, mods[i].hooks_mask)
+        i += 1u64
+    }
+    if with_bmod {
+        let payload: [u8] = "fake-fused-bmod"
+        let bt: std.bytes.Bytes = std.bytes.Bytes.new()
+        bt.push_u32_le(1u32)
+        bt.push_u32_le(0u32)
+        bt.push_u32_le(0u32)
+        bt.push_u32_le(0u32)
+        bt.push_u32_le(FOURCC_BMOD)
+        bt.push_u32_le(32u32)
+        bt.push_u32_le(payload.len().to_u32())
+        bt.push_u32_le(0u32)
+        bt.push_bytes(payload)
+        pack.ClotBuilder.set_bin_tables(mut cb, bt.view_of())
+    }
+    pack.ClotBuilder.finish(move cb)
+}
+
+priv struct MockFusedState {
+    pub hdr_hooks: u64
+    pub hdr_caps: u64
+    pub mode: u32
+    pub fail_init: bool
+    pub loaded_slots: Vec<u32>
+    pub retired_slots: Vec<u32>
+    pub init_calls: u32
+    pub init_ok: bool
+    pub ui_owner_seen: str
+    pub ui_owner_restored: bool
+    pub init_sibling_denied_rc: i32
+}
+
+priv fn lt_mock_vctx(slot: u32, caps: u64) -> marrow.VtableCallCtx {
+    marrow.VtableCallCtx {
+        vtable_addr: 0x1000_0000u64,
+        host_ctx: 0u64,
+        mod_slot: slot,
+        granted_caps: caps,
+    }
+}
+
+priv layer MockFusedDyn(
+    st: std.sync.Shared<std.sync.Mutex<MockFusedState>>,
+): LoaderDyn needs { sys.SysC, RtC } {
+    fn load_slot(slot: u32, _path_bytes: [u8], _shadow_bytes: [u8]) -> i32 {
+        std.sync.Shared.with_mutex<MockFusedState, i32>(st, |mut s: MockFusedState| -> i32 {
+            s.loaded_slots.push(slot)
+            0i32
+        })
+    }
+    fn call(slot: u32, op: u64, a0: u64, a1: u64, mut trap_out: [u8]) -> i64 {
+        let _f: u64 = a0
+        let _t: u8 = if trap_out.len() > 0u64 { trap_out[0u64] } else { 0u8 }
+        let _ = _t
+        if op == wire.BMOD_OP_ABI_VER {
+            return abi_vtable.ABI_VTABLE_VERSION.to_i64()
+        }
+        if op == wire.BMOD_OP_EXPORT_VTBL {
+            if a1 < abi_vtable.BMOD_HEADER_BYTES {
+                return 0i64
+            }
+            let (hooks, caps): (u64, u64) = std.sync.Shared.with_mutex<MockFusedState, (u64, u64)>(
+                st,
+                |mut s: MockFusedState| -> (u64, u64) { (s.hdr_hooks, s.hdr_caps) },
+            )
+            let hdr_bytes: [u8; 88] = lt_make_valid_header(hooks, caps, 0xF05E_D001u64)
+            sys.SysC.msys_mem_write(a0, hdr_bytes)
+            return abi_vtable.BMOD_HEADER_BYTES.to_i64()
+        }
+        if op == wire.BMOD_OP_INIT {
+            let (mode, fail_init): (u32, bool) = std.sync.Shared.with_mutex<MockFusedState, (u32, bool)>(
+                st,
+                |mut s: MockFusedState| -> (u32, bool) {
+                    s.init_calls += 1u32
+                    (s.mode, s.fail_init)
+                },
+            )
+            if mode == 1u32 {
+                // Solo load (no siblings): slot + 1 must be denied inside BMOD_OP_INIT.
+                let empty_in: [u8; 0] = []
+                let out4: [u8; 4] = [0u8; 4]
+                let rc0: i32 = lt_raw_mrt_call(abi_vtable.SVC_CORE, slot, BMOD_SVC_CORE_OP_VERSION, empty_in, mut out4)
+                let rc1: i32 = lt_raw_mrt_call(abi_vtable.SVC_CORE, slot + 1u32, BMOD_SVC_CORE_OP_VERSION, empty_in, mut out4)
+                std.sync.Shared.with_mutex<MockFusedState, ()>(st, |mut s: MockFusedState| {
+                    s.init_ok = rc0 == abi_vtable.SVC_ERR_OK
+                    s.init_sibling_denied_rc = rc1
+                })
+                return 0i64
+            }
+            if mode == 2u32 {
+                // 3-mod fused init: alpha (CAP_HUD), beta (CAP_WORLD_WRITE), gamma (CAP_WORLD_WRITE | CAP_INPUT).
+                let ok: bool = true
+                let s0: u32 = slot
+                let s1: u32 = slot + 1u32
+                let s2: u32 = slot + 2u32
+                if RtC.mrt_slot_flags_get(s0) != BMOD_SLOT_FLAG_ACTIVE { ok = false }
+                if RtC.mrt_slot_flags_get(s1) != BMOD_SLOT_FLAG_ACTIVE { ok = false }
+                if RtC.mrt_slot_flags_get(s2) != BMOD_SLOT_FLAG_ACTIVE { ok = false }
+
+                let seen: std.sync.Shared<std.sync.Mutex<Vec<u32>>> = std.sync.Shared.new_mutex<Vec<u32>>(Vec.new<u32>())
+                defer std.sync.Shared.release_mutex<Vec<u32>>(move seen)
+                let full: u64 = abi_vtable.SVC_ALL_MASK
+                let c0: marrow.VtableCallCtx = lt_mock_vctx(s0, full)
+                let c1: marrow.VtableCallCtx = lt_mock_vctx(s1, full)
+                let c2: marrow.VtableCallCtx = lt_mock_vctx(s2, full)
+                let empty_in: [u8; 0] = []
+                let empty_out: [u8; 0] = []
+                let box_r: marrow.Rect = marrow.Rect { x: 4.0f32, y: 4.0f32, w: 40.0f32, h: 16.0f32 }
+
+                // Raw CAP_* bits must NOT grant mismatched SVC_BIT_* services during BMOD_OP_INIT.
+                if lt_raw_mrt_call(abi_vtable.SVC_ADMIN, s0, marrow.OP_ADMIN_SET_TIME, empty_in, mut empty_out) != abi_vtable.SVC_ERR_DENIED { ok = false }
+                if lt_raw_mrt_call(abi_vtable.SVC_WORLD_WRITE, s0, marrow.OP_WW_CLOSE_SCREEN, empty_in, mut empty_out) != abi_vtable.SVC_ERR_DENIED { ok = false }
+                if lt_raw_mrt_call(abi_vtable.SVC_UI, s1, marrow.OP_UI_CAPTURE_MOUSE, empty_in, mut empty_out) != abi_vtable.SVC_ERR_DENIED { ok = false }
+                if lt_raw_mrt_call(abi_vtable.SVC_ASSETS, s1, marrow.OP_ASSETS_ASSET_EXISTS, empty_in, mut empty_out) != abi_vtable.SVC_ERR_DENIED { ok = false }
+                if lt_raw_mrt_call(abi_vtable.SVC_INPUT, s1, marrow.OP_INPUT_MOUSE_BUTTONS, empty_in, mut empty_out) != abi_vtable.SVC_ERR_DENIED { ok = false }
+                if lt_raw_mrt_call(abi_vtable.SVC_UI, s2, marrow.OP_UI_CAPTURE_MOUSE, empty_in, mut empty_out) != abi_vtable.SVC_ERR_DENIED { ok = false }
+
+                let uh: u64 = ui_handle()
+                let nodes_before: u64 = if uh != 0u64 {
+                    let ctx0: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+                    let n: u64 = ctx0.nodes.len()
+                    std.hot.box_put<ui.UiContext>(uh, move ctx0)
+                    n
+                } else {
+                    0u64
+                }
+
+                provide { LiveMrtInvoker(seen) } {
+                    provide { marrow.BmodCoreLayer(c0), marrow.BmodUiLayer(c0) } {
+                        marrow.Core.state_handle_set(0xAA01u64)
+                        marrow.Core.log(.Info, "hi-alpha")
+                        let _i: marrow.Interaction = marrow.UiV2.sense_ex("ok_btn", marrow.UiRole.Button, "OK", 0.0f32, true, false, box_r)
+                    }
+                    provide { marrow.BmodCoreLayer(c1), marrow.BmodWorldWriteLayer(c1), marrow.BmodSaveLayer(c1) } {
+                        marrow.Core.state_handle_set(0xBB02u64)
+                        marrow.Core.log(.Info, "hi-beta")
+                        if !marrow.WorldWrite.port_register(0i32, 10i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ITEM, marrow.PORT_ACCESS_BOTH, 64i64) { ok = false }
+                        if !marrow.Save.save_blob(1u64, "b-data") { ok = false }
+                    }
+                    provide { marrow.BmodCoreLayer(c2), marrow.BmodWorldWriteLayer(c2), marrow.BmodSaveLayer(c2) } {
+                        marrow.Core.state_handle_set(0xCC03u64)
+                        marrow.Core.log(.Info, "hi-gamma")
+                        // Cross-slot PortBus mutation of beta's endpoint must be rejected.
+                        if marrow.WorldWrite.port_register(0i32, 10i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ITEM, marrow.PORT_ACCESS_BOTH, 128i64) { ok = false }
+                        if marrow.WorldWrite.port_unregister(0i32, 10i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ITEM) { ok = false }
+                        if marrow.WorldWrite.port_sync_state(0i32, 10i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ITEM, 0x1234u64, 0u32, 5i64) { ok = false }
+                        if !marrow.WorldWrite.port_register(0i32, 11i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ITEM, marrow.PORT_ACCESS_BOTH, 32i64) { ok = false }
+                        if !marrow.Save.save_blob(1u64, "g-data") { ok = false }
+                    }
+                    // Verify distinct state handles and isolated Save blobs right inside BMOD_OP_INIT.
+                    provide { marrow.BmodCoreLayer(c0) } {
+                        if marrow.Core.state_handle_get() != 0xAA01u64 { ok = false }
+                    }
+                    provide { marrow.BmodCoreLayer(c1), marrow.BmodSaveLayer(c1) } {
+                        if marrow.Core.state_handle_get() != 0xBB02u64 { ok = false }
+                        let buf: [u8; 16] = [0u8; 16]
+                        let got: i64 = marrow.Save.load_blob(1u64, mut buf)
+                        if got != 6i64 || bytes_to_str(buf[0u64..6u64]) != "b-data" { ok = false }
+                    }
+                    provide { marrow.BmodCoreLayer(c2), marrow.BmodSaveLayer(c2) } {
+                        if marrow.Core.state_handle_get() != 0xCC03u64 { ok = false }
+                        let buf: [u8; 16] = [0u8; 16]
+                        let got: i64 = marrow.Save.load_blob(1u64, mut buf)
+                        if got != 6i64 || bytes_to_str(buf[0u64..6u64]) != "g-data" { ok = false }
+                    }
+                }
+
+                let owner_seen: str = ""
+                let restored: bool = false
+                if uh != 0u64 {
+                    let ctx1: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+                    if ctx1.nodes.len() > nodes_before {
+                        owner_seen = ctx1.nodes[nodes_before].owner_mod.clone()
+                    }
+                    restored = ctx1.owner_mod == "fused_pack"
+                    std.hot.box_put<ui.UiContext>(uh, move ctx1)
+                }
+
+                std.sync.Shared.with_mutex<MockFusedState, ()>(st, |mut s: MockFusedState| {
+                    s.init_ok = ok
+                    s.ui_owner_seen = move owner_seen
+                    s.ui_owner_restored = restored
+                })
+                return if fail_init { -1i64 } else { 0i64 }
+            }
+            if mode == 3u32 {
+                // Minimal 2-mod pack init: both slots must be active.
+                let ok: bool = RtC.mrt_slot_flags_get(slot) == BMOD_SLOT_FLAG_ACTIVE
+                    && RtC.mrt_slot_flags_get(slot + 1u32) == BMOD_SLOT_FLAG_ACTIVE
+                std.sync.Shared.with_mutex<MockFusedState, ()>(st, |mut s: MockFusedState| {
+                    s.init_ok = ok
+                })
+                return 0i64
+            }
+            return 0i64
+        }
+        0i64
+    }
+    fn retire_slot(slot: u32) {
+        std.sync.Shared.with_mutex<MockFusedState, ()>(st, |mut s: MockFusedState| {
+            s.retired_slots.push(slot)
+        })
+    }
+}
+
+test "fused_sibling_slots_caps_narrowing_overflow_and_init_ordering" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemEnv } {
+        ensure_slots()
+        rt_gl_aux_reset_offline()
+        RtC.mrt_slot_caps_reset_all()
+        defer RtC.mrt_slot_caps_reset_all()
+
+        let bh: u64 = bridge_handle()
+        let uh: u64 = ui_handle()
+        let prev_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let nb: HostBridge = HostBridge.new()
+        nb.world_borrowed = true
+        nb.is_headless_sim = false
+        nb.active_mod_id = "fused_pack"
+        std.hot.box_put<HostBridge>(bh, move nb)
+        defer {
+            let _drop_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+            std.hot.box_put<HostBridge>(bh, move prev_b)
+            rt_gl_aux_reset_offline()
+        }
+
+        let ctx_init: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+        ui.begin_frame_logical(mut ctx_init, 320i32, 240i32, 1.0f32, 10.0f32, 10.0f32, false, false, 0.0f32)
+        ui.set_owner_mod(mut ctx_init, "fused_pack")
+        std.hot.box_put<ui.UiContext>(uh, move ctx_init)
+
+        // 1. Decode 3-mod .clot SECT_MOD_TABLE and verify CAP_* -> SVC_BIT_* narrowing + parent intersection.
+        let spec3: [FusedSiblingEntry; 3] = [
+            FusedSiblingEntry { id: "alpha", caps_mask: manifest.CAP_HUD | manifest.CAP_FS, hooks_mask: wire.HOOK_INIT },
+            FusedSiblingEntry { id: "beta", caps_mask: manifest.CAP_WORLD_READ | manifest.CAP_WORLD_WRITE, hooks_mask: wire.HOOK_INIT },
+            FusedSiblingEntry { id: "gamma", caps_mask: manifest.CAP_INPUT | manifest.CAP_NET | (1u64 << 60u32), hooks_mask: wire.HOOK_INIT },
+        ]
+        let clot_raw: Vec<u8> = lt_build_fused_mod_clot(spec3, false)
+        let parsed: Vec<FusedSiblingEntry> = read_fused_siblings_from_clot_bytes(clot_raw.view_of())
+        assert parsed.len() == 3u64
+        assert parsed[0u64].id == "alpha" && parsed[1u64].id == "beta" && parsed[2u64].id == "gamma"
+        assert read_fused_siblings_from_clot_bytes(clot_raw.view_of()[0u64..128u64]).len() == 0u64
+
+        let ldr: BmodLoader = BmodLoader.new()
+        let parent_no_save: u64 = abi_vtable.SVC_ALL_MASK & (~abi_vtable.SVC_BIT_SAVE)
+        let b0: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let act_n: u32 = activate_fused_sibling_slots(mut ldr, mut b0, 10u32, parsed.view_of(), parent_no_save)
+        assert act_n == 3u32
+        assert ldr.sibling_count[10u64] == 3u16
+        assert ldr.parent_slot[10u64] == 0u16
+        assert loader_slot_parent(ldr, 10u32).is_none()
+        assert loader_slot_parent(ldr, 11u32) == .Some(10u32)
+        assert loader_slot_parent(ldr, 12u32) == .Some(10u32)
+        assert rt_slot_mod_id_get(b0, 10u32) == "alpha"
+        assert rt_slot_mod_id_get(b0, 11u32) == "beta"
+        assert rt_slot_mod_id_get(b0, 12u32) == "gamma"
+        // Overflow (>= 256) and nested-sibling activation fail closed with 0.
+        assert activate_fused_sibling_slots(mut ldr, mut b0, 254u32, parsed.view_of(), abi_vtable.SVC_ALL_MASK) == 0u32
+        assert RtC.mrt_slot_flags_get(254u32) == 0u32 && RtC.mrt_slot_flags_get(255u32) == 0u32
+        assert activate_fused_sibling_slots(mut ldr, mut b0, 256u32, parsed.view_of(), abi_vtable.SVC_ALL_MASK) == 0u32
+        assert activate_fused_sibling_slots(mut ldr, mut b0, 11u32, parsed.view_of(), abi_vtable.SVC_ALL_MASK) == 0u32
+        // Exact boundary fit at 253..255 succeeds, quarantines and deactivates via sibling slot.
+        assert activate_fused_sibling_slots(mut ldr, mut b0, 253u32, parsed.view_of(), abi_vtable.SVC_ALL_MASK) == 3u32
+        assert quarantine_fused_sibling_slots(mut ldr, mut b0, 254u32) == 3u32
+        assert RtC.mrt_slot_flags_get(253u32) == BMOD_SLOT_FLAG_QUARANTINED && RtC.mrt_slot_flags_get(255u32) == BMOD_SLOT_FLAG_QUARANTINED
+        assert deactivate_fused_sibling_slots(mut ldr, mut b0, 255u32) == 3u32
+        assert RtC.mrt_slot_flags_get(253u32) == 0u32 && RtC.mrt_slot_flags_get(255u32) == 0u32
+        std.hot.box_put<HostBridge>(bh, move b0)
+
+        assert RtC.mrt_slot_flags_get(10u32) == BMOD_SLOT_FLAG_ACTIVE
+        assert RtC.mrt_slot_flags_get(11u32) == BMOD_SLOT_FLAG_ACTIVE
+        assert RtC.mrt_slot_flags_get(12u32) == BMOD_SLOT_FLAG_ACTIVE
+        let exp_alpha: u64 = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_UI
+        let exp_beta: u64 = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_WORLD_READ | abi_vtable.SVC_BIT_WORLD_WRITE | abi_vtable.SVC_BIT_DATA
+        let exp_gamma: u64 = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_INPUT | abi_vtable.SVC_BIT_NET
+        assert RtC.mrt_slot_caps_get(10u32) == exp_alpha
+        assert RtC.mrt_slot_caps_get(11u32) == exp_beta
+        assert RtC.mrt_slot_caps_get(12u32) == exp_gamma
+
+        // Raw CAP_* bits (CAP_HUD=1<<4 != SVC_BIT_ADMIN, CAP_WORLD_READ=1<<1 != SVC_BIT_INPUT, CAP_WORLD_WRITE=1<<2 != SVC_BIT_ASSETS) are rejected.
+        let e_in: [u8; 0] = []
+        let e_out: [u8; 0] = []
+        assert lt_raw_mrt_call(abi_vtable.SVC_ADMIN, 10u32, marrow.OP_ADMIN_SET_TIME, e_in, mut e_out) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_INPUT, 11u32, marrow.OP_INPUT_MOUSE_BUTTONS, e_in, mut e_out) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_ASSETS, 11u32, marrow.OP_ASSETS_ASSET_EXISTS, e_in, mut e_out) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_SAVE, 11u32, marrow.OP_SAVE_MARK_DIRTY, e_in, mut e_out) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, 12u32, marrow.OP_UI_CAPTURE_MOUSE, e_in, mut e_out) == abi_vtable.SVC_ERR_DENIED
+
+        // Clear slots 10..12 before testing BMOD_OP_INIT ordering.
+        let b1: HostBridge = std.hot.box_take<HostBridge>(bh)
+        assert deactivate_fused_sibling_slots(mut ldr, mut b1, 10u32) == 3u32
+        std.hot.box_put<HostBridge>(bh, move b1)
+
+        // 2. Solo load (empty siblings): slot + 1 is NOT active during BMOD_OP_INIT.
+        let union_caps: u64 = manifest.caps_to_svc_mask(manifest.CAP_HUD | manifest.CAP_WORLD_WRITE | manifest.CAP_INPUT)
+        let mst: std.sync.Shared<std.sync.Mutex<MockFusedState>> = std.sync.Shared.new_mutex<MockFusedState>(MockFusedState {
+            hdr_hooks: wire.HOOK_INIT,
+            hdr_caps: union_caps,
+            mode: 1u32,
+            fail_init: false,
+            loaded_slots: Vec.new<u32>(),
+            retired_slots: Vec.new<u32>(),
+            init_calls: 0u32,
+            init_ok: false,
+            ui_owner_seen: "",
+            ui_owner_restored: false,
+            init_sibling_denied_rc: 0i32,
+        })
+        defer std.sync.Shared.release_mutex<MockFusedState>(move mst)
+
+        let empty_sibs: [FusedSiblingEntry; 0] = []
+        provide { MockFusedDyn(mst) } {
+            let rc_solo: i32 = load_bmod_file_into_with_dyn(
+                mut ldr,
+                20u32,
+                "solo.bmod.dll",
+                0u64,
+                abi_vtable.SVC_ALL_MASK,
+                abi_vtable.SVC_ALL_MASK,
+                wire.MC_26_1_2,
+                empty_sibs,
+            )
+            assert rc_solo == 20i32
+        }
+        let solo_res: (bool, i32) = std.sync.Shared.with_mutex<MockFusedState, (bool, i32)>(
+            mst,
+            |mut s: MockFusedState| -> (bool, i32) { (s.init_ok, s.init_sibling_denied_rc) },
+        )
+        assert solo_res.0 && solo_res.1 == abi_vtable.SVC_ERR_DENIED
+        assert unload_bmod_slot(mut ldr, 20u32)
+
+        // 3. Full 3-mod fused .clot loaded via extract_and_load_clot_bmod_with_dyn: all siblings succeed inside BMOD_OP_INIT.
+        let dir: str = test_temp_subdir("lt-fused-slots")
+        lt_rm_tree_quiet(dir)
+        defer lt_rm_tree_quiet(dir)
+        std.sys.Fs.make_dir_all(dir)?
+        let cache_dir: str = path_join(dir, BMOD_CACHE_LEAF)
+        let init_spec: [FusedSiblingEntry; 3] = [
+            FusedSiblingEntry { id: "alpha", caps_mask: manifest.CAP_HUD, hooks_mask: wire.HOOK_INIT },
+            FusedSiblingEntry { id: "beta", caps_mask: manifest.CAP_WORLD_WRITE, hooks_mask: wire.HOOK_INIT },
+            FusedSiblingEntry { id: "gamma", caps_mask: manifest.CAP_WORLD_WRITE | manifest.CAP_INPUT, hooks_mask: wire.HOOK_INIT },
+        ]
+        let pack1_bytes: Vec<u8> = lt_build_fused_mod_clot(init_spec, true)
+        let pack1_path: str = path_join(dir, "pack1.clot")
+        std.sys.Fs.write_atomic(pack1_path, pack1_bytes.view_of())?
+        let ms1: u32 = 12u32
+        assert sys.SysC.msys_mmap_open(ms1, pack1_path) == pack1_bytes.len().to_i64()
+        defer sys.SysC.msys_mmap_close(ms1)
+
+        std.sync.Shared.with_mutex<MockFusedState, ()>(mst, |mut s: MockFusedState| {
+            s.mode = 2u32
+            s.fail_init = false
+            s.init_ok = false
+            s.ui_owner_seen = ""
+            s.ui_owner_restored = false
+        })
+        let base1_i32: i32 = provide { MockFusedDyn(mst) } {
+            extract_and_load_clot_bmod_with_dyn(
+                mut ldr,
+                ms1,
+                cache_dir,
+                0u64,
+                abi_vtable.SVC_ALL_MASK,
+                abi_vtable.SVC_ALL_MASK,
+                wire.MC_26_1_2,
+            )
+        }
+        assert base1_i32 == BUILTIN_MOD_COUNT.to_i32()
+        let base1: u32 = base1_i32.to_u32()
+        let (init_ok, ui_seen, ui_rest): (bool, str, bool) = std.sync.Shared.with_mutex<MockFusedState, (bool, str, bool)>(
+            mst,
+            |mut s: MockFusedState| -> (bool, str, bool) {
+                (s.init_ok, s.ui_owner_seen.clone(), s.ui_owner_restored)
+            },
+        )
+        assert init_ok
+        assert ui_seen == "alpha"
+        assert ui_rest
+        assert ldr.slots[base1.to_u64()].active
+        assert !ldr.slots[(base1 + 1u32).to_u64()].active
+        assert !ldr.slots[(base1 + 2u32).to_u64()].active
+        assert ldr.sibling_count[base1.to_u64()] == 3u16
+        assert loader_find_free_slot(ldr) == .Some(base1 + 3u32)
+
+        // Logs emitted inside BMOD_OP_INIT carry each child's real mod_id.
+        let b2: HostBridge = std.hot.box_take<HostBridge>(bh)
+        assert b2.pending_logs.len() == 3u64
+        assert b2.pending_logs[0u64].mod_id == "alpha" && b2.pending_logs[0u64].msg == "hi-alpha"
+        assert b2.pending_logs[1u64].mod_id == "beta" && b2.pending_logs[1u64].msg == "hi-beta"
+        assert b2.pending_logs[2u64].mod_id == "gamma" && b2.pending_logs[2u64].msg == "hi-gamma"
+        assert b2.active_mod_id == "fused_pack"
+        assert b2.active_mod_slot == NO_ACTIVE_MOD_SLOT
+        std.hot.box_put<HostBridge>(bh, move b2)
+
+        // 4. BMOD_OP_INIT failure quarantines all 3 sibling slots and evicts their PortBus ports.
+        let b_clr: HostBridge = std.hot.box_take<HostBridge>(bh)
+        assert rtw_port_register_for(mut b_clr, 40u16, 0i32, 99i32, 64i32, 0i32, mesh.FACE_UP, marrow.PORT_DOMAIN_ITEM, marrow.PORT_ACCESS_BOTH, 16i64)
+        std.hot.box_put<HostBridge>(bh, move b_clr)
+        assert unload_bmod_slot(mut ldr, base1)
+
+        std.sync.Shared.with_mutex<MockFusedState, ()>(mst, |mut s: MockFusedState| {
+            s.mode = 2u32
+            s.fail_init = true
+            s.init_ok = false
+            s.retired_slots.clear()
+        })
+        let fail_rc: i32 = provide { MockFusedDyn(mst) } {
+            load_bmod_file_into_with_dyn(
+                mut ldr,
+                30u32,
+                "fail.bmod.dll",
+                0u64,
+                abi_vtable.SVC_ALL_MASK,
+                abi_vtable.SVC_ALL_MASK,
+                wire.MC_26_1_2,
+                init_spec,
+            )
+        }
+        assert fail_rc == LOADER_ERR_INIT
+        assert RtC.mrt_slot_flags_get(30u32) == BMOD_SLOT_FLAG_QUARANTINED && RtC.mrt_slot_caps_get(30u32) == 0u64
+        assert RtC.mrt_slot_flags_get(31u32) == BMOD_SLOT_FLAG_QUARANTINED && RtC.mrt_slot_caps_get(31u32) == 0u64
+        assert RtC.mrt_slot_flags_get(32u32) == BMOD_SLOT_FLAG_QUARANTINED && RtC.mrt_slot_caps_get(32u32) == 0u64
+        let retired_len: u64 = std.sync.Shared.with_mutex<MockFusedState, u64>(mst, |mut s: MockFusedState| -> u64 { s.retired_slots.len() })
+        assert retired_len == 1u64
+        let b3: HostBridge = std.hot.box_take<HostBridge>(bh)
+        assert rt_state_handle_get(b3, 30u32) == 0u64 && rt_state_handle_get(b3, 31u32) == 0u64 && rt_state_handle_get(b3, 32u32) == 0u64
+        assert rt_slot_mod_id_get(b3, 30u32) == "" && rt_slot_mod_id_get(b3, 31u32) == "" && rt_slot_mod_id_get(b3, 32u32) == ""
+        assert world_mirror.PortBus.len(b3.port_bus) == 1u64
+        std.hot.box_put<HostBridge>(bh, move b3)
+        // Clearing quarantine on inactive root releases sibling reservation cleanly.
+        clear_slot_quarantine(mut ldr, 31u32)
+        assert ldr.quarantined_count == 0u32 && ldr.sibling_count[30u64] == 0u16 && ldr.parent_slot[31u64] == 0u16
+        assert RtC.mrt_slot_flags_get(31u32) == 0u32
+
+        // 5. Second pack load never collides; loading directly onto a sibling slot fails closed.
+        let spec2: [FusedSiblingEntry; 2] = [
+            FusedSiblingEntry { id: "delta", caps_mask: manifest.CAP_HUD, hooks_mask: wire.HOOK_INIT },
+            FusedSiblingEntry { id: "epsilon", caps_mask: manifest.CAP_INPUT, hooks_mask: wire.HOOK_INIT },
+        ]
+        std.sync.Shared.with_mutex<MockFusedState, ()>(mst, |mut s: MockFusedState| {
+            s.mode = 3u32
+            s.fail_init = false
+        })
+        let b_p: HostBridge = std.hot.box_take<HostBridge>(bh)
+        assert activate_fused_sibling_slots(mut ldr, mut b_p, 8u32, init_spec, union_caps) == 3u32
+        std.hot.box_put<HostBridge>(bh, move b_p)
+        provide { MockFusedDyn(mst) } {
+            assert load_bmod_file_into_with_dyn(mut ldr, 9u32, "collide.bmod.dll", 0u64, abi_vtable.SVC_ALL_MASK, abi_vtable.SVC_ALL_MASK, wire.MC_26_1_2, spec2) == LOADER_ERR_INVALID
+            let b_find: HostBridge = std.hot.box_take<HostBridge>(bh)
+            let .Some(next2) = loader_find_free_slot_run(ldr, b_find, 2u32) else {
+                std.hot.box_put<HostBridge>(bh, move b_find)
+                assert false
+                return
+            }
+            std.hot.box_put<HostBridge>(bh, move b_find)
+            assert next2 == 11u32
+            assert load_bmod_file_into_with_dyn(mut ldr, next2, "pack2.bmod.dll", 0u64, abi_vtable.SVC_ALL_MASK, abi_vtable.SVC_ALL_MASK, wire.MC_26_1_2, spec2) == 11i32
+        }
+        assert loader_slot_parent(ldr, 12u32) == .Some(11u32)
+        assert unload_bmod_slot(mut ldr, 11u32)
+        assert unload_bmod_slot(mut ldr, 8u32)
+    }
+}
+
+test "loader_find_free_slot_run_teardown_quarantine_and_simhost_port_unregister" {
+    provide { sys.SysC, RtC } {
+        ensure_slots()
+        rt_gl_aux_reset_offline()
+        RtC.mrt_slot_caps_reset_all()
+        defer RtC.mrt_slot_caps_reset_all()
+
+        let bh: u64 = bridge_handle()
+        let prev_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let nb: HostBridge = HostBridge.new()
+        std.hot.box_put<HostBridge>(bh, move nb)
+        defer {
+            let _drop_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+            std.hot.box_put<HostBridge>(bh, move prev_b)
+            rt_gl_aux_reset_offline()
+        }
+
+        let ldr: BmodLoader = BmodLoader.new()
+        // Populate 1-slot gaps separated by active, quarantined, clot_meta_owner, sibling run, and mod_ids.
+        ldr.slots[8u64].active = true
+        ldr.slots[10u64].quarantined = true
+        ldr.quarantined_count = 1u32
+        let ah: u64 = rt_gl_aux_ensure_slot()
+        let aux0: RtGlAux = std.hot.box_take<RtGlAux>(ah)
+        aux0.clot_meta_owner[12u64] = 2u8
+        std.hot.box_put<RtGlAux>(ah, move aux0)
+
+        let sib3: [FusedSiblingEntry; 3] = [
+            FusedSiblingEntry { id: "alpha", caps_mask: manifest.CAP_HUD, hooks_mask: 0u64 },
+            FusedSiblingEntry { id: "beta", caps_mask: manifest.CAP_WORLD_WRITE, hooks_mask: 0u64 },
+            FusedSiblingEntry { id: "gamma", caps_mask: manifest.CAP_INPUT, hooks_mask: 0u64 },
+        ]
+        let b0: HostBridge = std.hot.box_take<HostBridge>(bh)
+        assert activate_fused_sibling_slots(mut ldr, mut b0, 14u32, sib3, abi_vtable.SVC_ALL_MASK) == 3u32
+        rt_slot_mod_id_set(mut b0, 18u32, "manual")
+        assert loader_find_free_slot_run(ldr, b0, 0u32).is_none()
+        assert loader_find_free_slot_run(ldr, b0, 1u32) == .Some(9u32)
+        assert loader_find_free_slot_run(ldr, b0, 2u32) == .Some(19u32)
+        assert loader_find_free_slot_run(ldr, b0, 250u32).is_none()
+        assert loader_find_free_slot(ldr) == .Some(9u32)
+        // Occupying 9 and 11 forces loader_find_free_slot to skip clot_meta_owner[12].
+        ldr.slots[9u64].active = true
+        ldr.slots[11u64].active = true
+        assert loader_find_free_slot(ldr) == .Some(13u32)
+        // Activating a run overlapping clot_meta_owner[12] fails closed.
+        ldr.slots[11u64].active = false
+        assert activate_fused_sibling_slots(mut ldr, mut b0, 11u32, sib3, abi_vtable.SVC_ALL_MASK) == 0u32
+
+        // Register ports for sibling run 14..16 plus unrelated slot 25.
+        assert rtw_port_register_for(mut b0, 14u16, 0i32, 1i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ITEM, marrow.PORT_ACCESS_BOTH, 64i64)
+        assert rtw_port_register_for(mut b0, 15u16, 0i32, 2i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ENERGY, marrow.PORT_ACCESS_BOTH, 1000i64)
+        assert rtw_port_register_for(mut b0, 16u16, 0i32, 3i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_FLUID, marrow.PORT_ACCESS_BOTH, 500i64)
+        assert rtw_port_register_for(mut b0, 25u16, 0i32, 4i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ITEM, marrow.PORT_ACCESS_BOTH, 32i64)
+        rt_state_handle_set(mut b0, 14u32, 140u64)
+        rt_state_handle_set(mut b0, 15u32, 150u64)
+        rt_state_handle_set(mut b0, 16u32, 160u64)
+        rt_state_handle_set(mut b0, 25u32, 250u64)
+        assert rtw_port_unregister_all_for_slot(mut b0, 999u32) == 0u64
+        std.hot.box_put<HostBridge>(bh, move b0)
+
+        // Quarantine via sibling slot 15 isolates all of 14..16, keeps them reserved, and leaves slot 25 intact.
+        quarantine_slot(mut ldr, 15u32, "trap in beta")
+        assert ldr.slots[14u64].quarantined && ldr.quarantined_count == 2u32
+        assert RtC.mrt_slot_flags_get(14u32) == BMOD_SLOT_FLAG_QUARANTINED && RtC.mrt_slot_caps_get(14u32) == 0u64
+        assert RtC.mrt_slot_flags_get(15u32) == BMOD_SLOT_FLAG_QUARANTINED && RtC.mrt_slot_caps_get(15u32) == 0u64
+        assert RtC.mrt_slot_flags_get(16u32) == BMOD_SLOT_FLAG_QUARANTINED && RtC.mrt_slot_caps_get(16u32) == 0u64
+        assert ldr.parent_slot[15u64] != 0u16 && ldr.parent_slot[16u64] != 0u16
+        let b1: HostBridge = std.hot.box_take<HostBridge>(bh)
+        assert world_mirror.PortBus.len(b1.port_bus) == 1u64
+        assert rt_state_handle_get(b1, 14u32) == 0u64 && rt_state_handle_get(b1, 15u32) == 0u64 && rt_state_handle_get(b1, 16u32) == 0u64
+        assert rt_state_handle_get(b1, 25u32) == 250u64
+        assert loader_find_free_slot_run(ldr, b1, 3u32) == .Some(19u32)
+        std.hot.box_put<HostBridge>(bh, move b1)
+
+        // Simulate clot_meta_owner on tail slots 15..16, then unload via sibling slot 16.
+        let aux1: RtGlAux = std.hot.box_take<RtGlAux>(ah)
+        aux1.clot_meta_owner[15u64] = 0u8
+        aux1.clot_meta_owner[16u64] = 0u8
+        std.hot.box_put<RtGlAux>(ah, move aux1)
+        assert unload_bmod_slot(mut ldr, 16u32)
+        assert !unload_bmod_slot(mut ldr, 256u32)
+        assert ldr.quarantined_count == 1u32
+        assert ldr.sibling_count[14u64] == 0u16 && ldr.parent_slot[15u64] == 0u16 && ldr.parent_slot[16u64] == 0u16
+        assert RtC.mrt_slot_flags_get(14u32) == 0u32 && RtC.mrt_slot_flags_get(15u32) == 0u32 && RtC.mrt_slot_flags_get(16u32) == 0u32
+        let b2: HostBridge = std.hot.box_take<HostBridge>(bh)
+        assert loader_find_free_slot_run(ldr, b2, 3u32) == .Some(13u32)
+        assert world_mirror.PortBus.len(b2.port_bus) == 1u64
+        std.hot.box_put<HostBridge>(bh, move b2)
+
+        // SimHostV2 cross-mod port_unregister rejection (parity with runtime rtw_port_unregister_for).
+        let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = std.sync.Shared.new_mutex<marrow.SimState>(marrow.SimState.new())
+        defer std.sync.Shared.release_mutex<marrow.SimState>(move sim)
+        let pkey: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 5i32, 64i32, 5i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ITEM)
+        marrow.sim_set_active_mod_slot(sim, 8u16)
+        provide { marrow.SimHostV2(sim) } {
+            assert marrow.WorldWrite.port_register(0i32, 5i32, 64i32, 5i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ITEM, marrow.PORT_ACCESS_BOTH, 64i64)
+        }
+        marrow.sim_set_active_mod_slot(sim, 9u16)
+        provide { marrow.SimHostV2(sim) } {
+            assert !marrow.WorldWrite.port_unregister(0i32, 5i32, 64i32, 5i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ITEM)
+            assert !marrow.WorldWrite.port_register(0i32, 5i32, 64i32, 5i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ITEM, marrow.PORT_ACCESS_BOTH, 128i64)
+            assert !marrow.WorldWrite.port_unregister(0i32, 6i32, 64i32, 5i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ITEM)
+        }
+        let .Some(kept) = marrow.sim_port_get(sim, pkey) else { assert false; return }
+        assert kept.owner_mod_slot == 8u16 && kept.capacity == 64i64
+        marrow.sim_set_active_mod_slot(sim, 8u16)
+        provide { marrow.SimHostV2(sim) } {
+            assert marrow.WorldWrite.port_unregister(0i32, 5i32, 64i32, 5i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ITEM)
+            assert !marrow.WorldWrite.port_unregister(0i32, 5i32, 64i32, 5i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ITEM)
+        }
+        assert marrow.sim_port_get(sim, pkey).is_none()
+        marrow.sim_set_active_mod_slot(sim, 9u16)
+        provide { marrow.SimHostV2(sim) } {
+            assert marrow.WorldWrite.port_register(0i32, 5i32, 64i32, 5i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ITEM, marrow.PORT_ACCESS_INSERT, 32i64)
+        }
+        let .Some(reclaimed) = marrow.sim_port_get(sim, pkey) else { assert false; return }
+        assert reclaimed.owner_mod_slot == 9u16 && reclaimed.capacity == 32i64
+    }
+}
