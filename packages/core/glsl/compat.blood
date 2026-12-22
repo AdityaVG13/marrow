@@ -3756,6 +3756,944 @@ priv fn compat_build_decls(st: CompatState) -> std.bytes.Bytes {
     d
 }
 
+/// Preprocessor conditional frame tracked while scanning for PBR-guarded stage I/O declarations.
+@derive(Copy, Eq)
+priv struct CompatPbrIfFrame {
+    priv id: u64,
+    priv direct_bit: u16,
+    priv conj_mask: u16,
+    priv saw_elif: bool,
+    priv saw_else: bool,
+    priv else_pos: u64,
+}
+
+/// Top-level vertex `out` or fragment `in` variable declared directly inside a PBR macro guard.
+priv struct CompatPbrStageDecl {
+    priv name: str,
+    priv decl: str,
+    priv frame_id: u64,
+    priv mbit: u16,
+    priv insert_pos: u64,
+    priv in_else: bool,
+    priv closed: bool,
+    priv has_unguarded_decl: bool,
+    priv used_outside: bool,
+}
+
+/// Unguarded or differently guarded top-level declaration recorded to avoid duplicate emission.
+priv struct CompatPbrTopDecl {
+    priv name: str,
+    priv guards_mask: u16,
+}
+
+/// Active local-variable or parameter shadow entry during candidate-use scanning.
+@derive(Copy, Eq)
+priv struct CompatPbrShadow {
+    priv cand_idx: u64,
+    priv depth: u32,
+}
+
+/// Returns `CM_NORMAL_MAP` or `CM_SPECULAR_MAP` when `id` matches a PBR map macro, else `0`.
+priv fn compat_pbr_macro_bit(id: [u8]) -> u16 {
+    if compat_bytes_eq(id, "MC_NORMAL_MAP") {
+        CM_NORMAL_MAP
+    } else if compat_bytes_eq(id, "MC_SPECULAR_MAP") {
+        CM_SPECULAR_MAP
+    } else {
+        0u16
+    }
+}
+
+/// Advances `pos` past whitespace, comments, and preprocessor line continuations inside `raw[..end]`.
+priv fn compat_pbr_skip_ws(raw: [u8], pos: u64, end: u64) -> u64 {
+    let p: u64 = pos
+    while p < end {
+        if is_ws(raw[p]) {
+            p += 1u64
+        } else if is_line_comment_at(raw, p, end) {
+            p = compat_skip_line_comment(raw, p, end)
+        } else if is_block_open_at(raw, p, end) {
+            p = compat_skip_block_comment(raw, p, end)
+        } else if raw[p] == CH_BSLASH {
+            let np: u64 = compat_skip_line_splice(raw, p, end)
+            if np > p {
+                p = np
+            } else {
+                break
+            }
+        } else {
+            break
+        }
+    }
+    p
+}
+
+/// Strips balanced outer parentheses around `raw[start..end]` while skipping whitespace and comments.
+priv fn compat_pbr_strip_parens(raw: [u8], start: u64, end: u64) -> (u64, u64) {
+    let a: u64 = compat_pbr_skip_ws(raw, start, end)
+    let b: u64 = end
+    while a < b && raw[a] == CC_LPAREN {
+        let p: u64 = a + 1u64
+        let depth: u32 = 1u32
+        let match_pos: u64 = b
+        while p < b {
+            let c: u8 = raw[p]
+            if is_line_comment_at(raw, p, b) {
+                p = compat_skip_line_comment(raw, p, b)
+            } else if is_block_open_at(raw, p, b) {
+                p = compat_skip_block_comment(raw, p, b)
+            } else if c == CC_LPAREN {
+                depth += 1u32
+                p += 1u64
+            } else if c == CC_RPAREN {
+                depth -= 1u32
+                if depth == 0u32 {
+                    match_pos = p
+                    break
+                }
+                p += 1u64
+            } else {
+                p += 1u64
+            }
+        }
+        if match_pos >= b {
+            break
+        }
+        let trail: u64 = compat_pbr_skip_ws(raw, match_pos + 1u64, b)
+        if trail < b {
+            break
+        }
+        a = compat_pbr_skip_ws(raw, a + 1u64, match_pos)
+        b = match_pos
+    }
+    (a, b)
+}
+
+/// Returns the masked PBR bit when `raw[start..end]` is strictly `defined X` or `defined(X)`.
+priv fn compat_pbr_direct_defined(raw: [u8], start: u64, end: u64, allowed: u16) -> u16 {
+    let (a, b): (u64, u64) = compat_pbr_strip_parens(raw, start, end)
+    if a >= b || !is_ident_start(raw[a]) {
+        return 0u16
+    }
+    let de: u64 = scan_ident_end(raw, a, b)
+    if !compat_bytes_eq(raw[a..de], "defined") {
+        return 0u16
+    }
+    let p: u64 = compat_pbr_skip_ws(raw, de, b)
+    let has_paren: bool = p < b && raw[p] == CC_LPAREN
+    if has_paren {
+        p = compat_pbr_skip_ws(raw, p + 1u64, b)
+    }
+    if p >= b || !is_ident_start(raw[p]) {
+        return 0u16
+    }
+    let ie: u64 = scan_ident_end(raw, p, b)
+    let bit: u16 = compat_pbr_macro_bit(raw[p..ie]) & allowed
+    if bit == 0u16 {
+        return 0u16
+    }
+    let q: u64 = compat_pbr_skip_ws(raw, ie, b)
+    if has_paren {
+        if q >= b || raw[q] != CC_RPAREN {
+            return 0u16
+        }
+        q = compat_pbr_skip_ws(raw, q + 1u64, b)
+    }
+    if q < b { 0u16 } else { bit }
+}
+
+/// Returns the bitmask of PBR macros positively required across a top-level `&&` conjunction.
+priv fn compat_pbr_conj_mask(raw: [u8], start: u64, end: u64, allowed: u16) -> u16 {
+    let (a, b): (u64, u64) = compat_pbr_strip_parens(raw, start, end)
+    let mask: u16 = 0u16
+    let seg_start: u64 = a
+    let p: u64 = a
+    let depth: u32 = 0u32
+    while p < b {
+        let c: u8 = raw[p]
+        if is_line_comment_at(raw, p, b) {
+            p = compat_skip_line_comment(raw, p, b)
+        } else if is_block_open_at(raw, p, b) {
+            p = compat_skip_block_comment(raw, p, b)
+        } else if c == CC_LPAREN {
+            depth += 1u32
+            p += 1u64
+        } else if c == CC_RPAREN {
+            if depth > 0u32 {
+                depth -= 1u32
+            }
+            p += 1u64
+        } else if depth == 0u32 && c == '|' && p + 1u64 < b && raw[p + 1u64] == '|' {
+            return 0u16
+        } else if depth == 0u32 && c == '&' && p + 1u64 < b && raw[p + 1u64] == '&' {
+            mask = mask | compat_pbr_direct_defined(raw, seg_start, p, allowed)
+            p += 2u64
+            seg_start = p
+        } else {
+            p += 1u64
+        }
+    }
+    mask | compat_pbr_direct_defined(raw, seg_start, b, allowed)
+}
+
+/// Returns the union of active positive PBR guard bits across `stack`.
+priv fn compat_pbr_active_guards(stack: Vec<CompatPbrIfFrame>) -> u16 {
+    let mask: u16 = 0u16
+    let i: u64 = 0u64
+    while i < stack.len() {
+        mask = mask | stack[i].conj_mask
+        i += 1u64
+    }
+    mask
+}
+
+/// Skips a balanced delimiter pair starting at `raw[pos]` (`open`..`close`), ignoring comments.
+priv fn compat_pbr_skip_balanced(raw: [u8], pos: u64, end: u64, open: u8, close: u8) -> u64 {
+    if pos >= end || raw[pos] != open {
+        return pos
+    }
+    let p: u64 = pos + 1u64
+    let depth: u32 = 1u32
+    while p < end && depth > 0u32 {
+        let c: u8 = raw[p]
+        if is_line_comment_at(raw, p, end) {
+            p = compat_skip_line_comment(raw, p, end)
+        } else if is_block_open_at(raw, p, end) {
+            p = compat_skip_block_comment(raw, p, end)
+        } else if c == CC_DQUOTE || c == CC_SQUOTE {
+            p = compat_skip_string(raw, p, end)
+        } else if c == open {
+            depth += 1u32
+            p += 1u64
+        } else if c == close {
+            depth -= 1u32
+            p += 1u64
+        } else {
+            p += 1u64
+        }
+    }
+    p
+}
+
+/// Scans a top-level Core GLSL statement starting at `pos` (at `brace_depth == 0`) up to `;` or `{`.
+/// Records top-level `out` (vertex) or `in` (fragment) variable declarations directly under a PBR
+/// macro guard in `cands`, and records all top-level variable declarations in `top_decls`.
+/// Returns `true` and advances `out_end` past `;` when a variable declaration statement matched.
+priv fn compat_pbr_scan_top_decl(
+    raw: [u8],
+    pos: u64,
+    n: u64,
+    want_kw: str,
+    direct_bit: u16,
+    frame_id: u64,
+    active_guards: u16,
+    mut cands: Vec<CompatPbrStageDecl>,
+    mut top_decls: Vec<CompatPbrTopDecl>,
+    mut out_end: u64,
+) -> bool {
+    let p: u64 = pos
+    let prefix: std.bytes.Bytes = std.bytes.Bytes.new()
+    let saw_want_kw: bool = false
+    let saw_other_storage: bool = false
+    let type_str: str = ""
+    let first_tok: bool = true
+
+    while p < n {
+        p = compat_pbr_skip_ws(raw, p, n)
+        if p >= n || !is_ident_start(raw[p]) {
+            return false
+        }
+        let ie: u64 = scan_ident_end(raw, p, n)
+        let tok: [u8] = raw[p..ie]
+        if compat_bytes_eq(tok, "layout") {
+            let lp: u64 = compat_pbr_skip_ws(raw, ie, n)
+            if lp >= n || raw[lp] != CC_LPAREN {
+                return false
+            }
+            let after_lp: u64 = compat_pbr_skip_balanced(raw, lp, n, CC_LPAREN, CC_RPAREN)
+            if !first_tok {
+                prefix.push_byte(32u8)
+            }
+            prefix.push_str("layout")
+            prefix.push_bytes(raw[lp..after_lp])
+            first_tok = false
+            p = after_lp
+        } else if compat_is_interp_qual(tok)
+            || compat_is_precision_qualifier(tok)
+            || compat_bytes_eq(tok, "invariant")
+            || compat_bytes_eq(tok, "precise")
+        {
+            if !first_tok {
+                prefix.push_byte(32u8)
+            }
+            prefix.push_bytes(tok)
+            first_tok = false
+            p = ie
+        } else if compat_bytes_eq(tok, want_kw) {
+            if !first_tok {
+                prefix.push_byte(32u8)
+            }
+            prefix.push_bytes(tok)
+            first_tok = false
+            saw_want_kw = true
+            p = ie
+        } else if compat_bytes_eq(tok, "in")
+            || compat_bytes_eq(tok, "out")
+            || compat_bytes_eq(tok, "uniform")
+            || compat_bytes_eq(tok, "buffer")
+            || compat_bytes_eq(tok, "attribute")
+            || compat_bytes_eq(tok, "const")
+            || compat_bytes_eq(tok, "readonly")
+            || compat_bytes_eq(tok, "writeonly")
+            || compat_bytes_eq(tok, "coherent")
+            || compat_bytes_eq(tok, "volatile")
+            || compat_bytes_eq(tok, "restrict")
+            || compat_bytes_eq(tok, "shared")
+        {
+            saw_other_storage = true
+            p = ie
+        } else if compat_glsl_type_tag(tok) != 0u8 || compat_is_sampler_type(tok) || compat_is_image_type(tok) {
+            let tb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(tok.len())
+            tb.push_bytes(tok)
+            type_str = bytes_buf_to_str(tb)
+            p = ie
+            break
+        } else {
+            return false
+        }
+    }
+
+    if type_str.is_empty() {
+        return false
+    }
+    // Optional array size on the type specifier (e.g. `out vec3[2] a;`).
+    let type_arr_s: u64 = p
+    let type_arr_e: u64 = p
+    let tp: u64 = compat_pbr_skip_ws(raw, p, n)
+    if tp < n && raw[tp] == CC_LBRACK {
+        type_arr_s = tp
+        while tp < n && raw[tp] == CC_LBRACK {
+            tp = compat_pbr_skip_balanced(raw, tp, n, CC_LBRACK, CC_RBRACK)
+            type_arr_e = tp
+            tp = compat_pbr_skip_ws(raw, tp, n)
+        }
+        p = tp
+    }
+
+    let prefix_str: str = bytes_buf_to_str(prefix)
+    let is_builtin_val: bool = compat_glsl_type_tag(type_str) != 0u8
+    let parsed_any: bool = false
+    while p < n {
+        p = compat_pbr_skip_ws(raw, p, n)
+        if p >= n || !is_ident_start(raw[p]) {
+            return false
+        }
+        let ne: u64 = scan_ident_end(raw, p, n)
+        let nb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ne - p)
+        nb.push_bytes(raw[p..ne])
+        let name_str: str = bytes_buf_to_str(nb)
+        let q: u64 = compat_pbr_skip_ws(raw, ne, n)
+        let arr_s: u64 = q
+        let arr_e: u64 = q
+        if q < n && raw[q] == CC_LBRACK {
+            arr_s = q
+            while q < n && raw[q] == CC_LBRACK {
+                q = compat_pbr_skip_balanced(raw, q, n, CC_LBRACK, CC_RBRACK)
+                arr_e = q
+                q = compat_pbr_skip_ws(raw, q, n)
+            }
+        }
+        if q >= n {
+            return false
+        }
+        let term: u8 = raw[q]
+        if term != CC_SEMI && term != CC_COMMA && term != CC_EQ {
+            return false
+        }
+        top_decls.push(CompatPbrTopDecl {
+            name: name_str.clone(),
+            guards_mask: active_guards,
+        })
+        if saw_want_kw && !saw_other_storage && is_builtin_val && direct_bit != 0u16 {
+            let db: std.bytes.Bytes = std.bytes.Bytes.new()
+            db.push_str(prefix_str)
+            db.push_byte(32u8)
+            db.push_str(type_str)
+            if type_arr_e > type_arr_s {
+                db.push_bytes(raw[type_arr_s..type_arr_e])
+            }
+            db.push_byte(32u8)
+            db.push_str(name_str)
+            if arr_e > arr_s {
+                db.push_bytes(raw[arr_s..arr_e])
+            }
+            db.push_str(";")
+            cands.push(CompatPbrStageDecl {
+                name: move name_str,
+                decl: bytes_buf_to_str(db),
+                frame_id: frame_id,
+                mbit: direct_bit,
+                insert_pos: 0u64,
+                in_else: false,
+                closed: false,
+                has_unguarded_decl: false,
+                used_outside: false,
+            })
+        }
+        parsed_any = true
+        if term == CC_EQ {
+            q += 1u64
+            let pdepth: u32 = 0u32
+            let bdepth: u32 = 0u32
+            while q < n {
+                let c: u8 = raw[q]
+                if is_line_comment_at(raw, q, n) {
+                    q = compat_skip_line_comment(raw, q, n)
+                } else if is_block_open_at(raw, q, n) {
+                    q = compat_skip_block_comment(raw, q, n)
+                } else if c == CC_DQUOTE || c == CC_SQUOTE {
+                    q = compat_skip_string(raw, q, n)
+                } else if c == CC_LPAREN || c == CC_LBRACK {
+                    pdepth += 1u32
+                    q += 1u64
+                } else if c == CC_RPAREN || c == CC_RBRACK {
+                    if pdepth > 0u32 {
+                        pdepth -= 1u32
+                    }
+                    q += 1u64
+                } else if c == CC_LBRACE {
+                    bdepth += 1u32
+                    q += 1u64
+                } else if c == CC_RBRACE {
+                    if bdepth > 0u32 {
+                        bdepth -= 1u32
+                    }
+                    q += 1u64
+                } else if pdepth == 0u32 && bdepth == 0u32 && (c == CC_COMMA || c == CC_SEMI) {
+                    break
+                } else {
+                    q += 1u64
+                }
+            }
+            if q >= n {
+                return false
+            }
+            term = raw[q]
+        }
+        if term == CC_SEMI {
+            out_end = q + 1u64
+            return parsed_any
+        }
+        p = q + 1u64
+    }
+    false
+}
+
+/// Returns `true` when `raw[line_start..end_ce]` (after directive `dir`) opens/updates `stack`
+/// for PBR macro guard tracking.
+priv fn compat_pbr_step_directive(
+    raw: [u8],
+    dir: [u8],
+    de: u64,
+    end_ce: u64,
+    end_nl: u64,
+    missing_pbr: u16,
+    mut next_frame_id: u64,
+    mut uncond_defined: u16,
+    mut stack: Vec<CompatPbrIfFrame>,
+    mut cands: Vec<CompatPbrStageDecl>,
+    record_close: bool,
+) {
+    if compat_bytes_eq(dir, "ifdef") {
+        let ns: u64 = compat_pbr_skip_ws(raw, de, end_ce)
+        let ne: u64 = scan_ident_end(raw, ns, end_ce)
+        let trail: u64 = compat_pbr_skip_ws(raw, ne, end_ce)
+        let bit: u16 = if trail >= end_ce { compat_pbr_macro_bit(raw[ns..ne]) & missing_pbr } else { 0u16 }
+        let dbit: u16 = bit & (0xFFFFu16 ^ uncond_defined)
+        stack.push(CompatPbrIfFrame {
+            id: next_frame_id,
+            direct_bit: dbit,
+            conj_mask: bit,
+            saw_elif: false,
+            saw_else: false,
+            else_pos: 0u64,
+        })
+        next_frame_id += 1u64
+    } else if compat_bytes_eq(dir, "if") {
+        let dbit: u16 = compat_pbr_direct_defined(raw, de, end_ce, missing_pbr) & (0xFFFFu16 ^ uncond_defined)
+        let cmask: u16 = compat_pbr_conj_mask(raw, de, end_ce, missing_pbr)
+        stack.push(CompatPbrIfFrame {
+            id: next_frame_id,
+            direct_bit: dbit,
+            conj_mask: cmask,
+            saw_elif: false,
+            saw_else: false,
+            else_pos: 0u64,
+        })
+        next_frame_id += 1u64
+    } else if compat_bytes_eq(dir, "ifndef") {
+        stack.push(CompatPbrIfFrame {
+            id: next_frame_id,
+            direct_bit: 0u16,
+            conj_mask: 0u16,
+            saw_elif: false,
+            saw_else: false,
+            else_pos: 0u64,
+        })
+        next_frame_id += 1u64
+    } else if compat_bytes_eq(dir, "elif") {
+        if stack.len() > 0u64 {
+            let top: u64 = stack.len() - 1u64
+            stack[top].direct_bit = 0u16
+            stack[top].saw_elif = true
+            stack[top].conj_mask = compat_pbr_conj_mask(raw, de, end_ce, missing_pbr)
+        }
+    } else if compat_bytes_eq(dir, "else") {
+        if stack.len() > 0u64 {
+            let top: u64 = stack.len() - 1u64
+            stack[top].direct_bit = 0u16
+            stack[top].conj_mask = 0u16
+            if !stack[top].saw_else && !stack[top].saw_elif {
+                stack[top].saw_else = true
+                stack[top].else_pos = end_nl
+            }
+        }
+    } else if compat_bytes_eq(dir, "endif") {
+        if stack.len() > 0u64 {
+            let frame: CompatPbrIfFrame = stack.pop() catch { NotFound => return }
+            if record_close {
+                let use_else: bool = frame.saw_else && !frame.saw_elif
+                let ipos: u64 = if use_else { frame.else_pos } else { end_nl }
+                let ci: u64 = 0u64
+                while ci < cands.len() {
+                    if cands[ci].frame_id == frame.id {
+                        cands[ci].insert_pos = ipos
+                        cands[ci].in_else = use_else
+                        cands[ci].closed = true
+                    }
+                    ci += 1u64
+                }
+            }
+        }
+    } else if stack.len() == 0u64 && compat_bytes_eq(dir, "define") {
+        let ns: u64 = compat_pbr_skip_ws(raw, de, end_ce)
+        let ne: u64 = scan_ident_end(raw, ns, end_ce)
+        uncond_defined = uncond_defined | (compat_pbr_macro_bit(raw[ns..ne]) & missing_pbr)
+    } else if stack.len() == 0u64 && compat_bytes_eq(dir, "undef") {
+        let ns: u64 = compat_pbr_skip_ws(raw, de, end_ce)
+        let ne: u64 = scan_ident_end(raw, ns, end_ce)
+        let bit: u16 = compat_pbr_macro_bit(raw[ns..ne])
+        uncond_defined = uncond_defined & (0xFFFFu16 ^ bit)
+    }
+}
+
+/// Emits `#ifndef MC_NORMAL_MAP` / `#ifndef MC_SPECULAR_MAP` fallback declarations (or inserts
+/// them into the matching `#else` branch) for top-level vertex `out` or fragment `in` variables
+/// declared directly inside a disabled PBR macro guard yet referenced outside that guard.
+///
+/// Placement right after the guard's closing `#endif` (or `#else`) keeps earlier conditional
+/// `#define MC_NORMAL_MAP` directives (such as `#ifdef POM`) authoritative and avoids duplicate
+/// declarations while preserving `MC_NORMAL_MAP` and `MC_SPECULAR_MAP` as opt-in defaults.
+/// Returns `.None` when no fallback declaration is required (keeping the pass idempotent).
+priv fn compat_hoist_pbr_guarded_stage_io(
+    raw: [u8],
+    stage: GlslStage,
+    missing_pbr: u16,
+) -> Option<std.bytes.Bytes> {
+    let want_kw: str = match stage {
+        .Vertex => "out",
+        .Fragment => "in",
+        .Geometry => return .None,
+    }
+    let n: u64 = raw.len()
+    let cands: Vec<CompatPbrStageDecl> = Vec.new<CompatPbrStageDecl>()
+    let top_decls: Vec<CompatPbrTopDecl> = Vec.new<CompatPbrTopDecl>()
+    let stack: Vec<CompatPbrIfFrame> = Vec.new<CompatPbrIfFrame>()
+    let next_fid: u64 = 1u64
+    let uncond_def: u16 = 0u16
+    let p: u64 = 0u64
+    let at_line_start: bool = true
+    let in_blk: bool = false
+    let brace_depth: u32 = 0u32
+    let paren_depth: u32 = 0u32
+    let at_top_stmt_start: bool = true
+
+    // Pass 1: collect PBR-guarded stage I/O declarations, all top-level decls, and guard closes.
+    while p < n {
+        if in_blk {
+            if is_block_close_at(raw, p, n) {
+                in_blk = false
+                p += 2u64
+            } else {
+                if raw[p] == CC_LF {
+                    at_line_start = true
+                }
+                p += 1u64
+            }
+        } else if at_line_start && is_hspace(raw[p]) {
+            p += 1u64
+        } else if at_line_start && raw[p] == CC_HASH {
+            let line_start: u64 = p
+            let ce: u64 = compat_find_line_content_end(raw, p, n)
+            let end_ce: u64 = ce
+            let end_nl: u64 = compat_after_newline(raw, ce, n)
+            while compat_ends_with_backslash(raw, line_start, end_ce) && end_nl < n {
+                end_ce = compat_find_line_content_end(raw, end_nl, n)
+                end_nl = compat_after_newline(raw, end_ce, n)
+            }
+            let ds: u64 = skip_hspace(raw, p + 1u64, ce)
+            let de: u64 = scan_ident_end(raw, ds, ce)
+            compat_pbr_step_directive(
+                raw,
+                raw[ds..de],
+                de,
+                end_ce,
+                end_nl,
+                missing_pbr,
+                mut next_fid,
+                mut uncond_def,
+                mut stack,
+                mut cands,
+                true,
+            )
+            in_blk = compat_scan_block_comment_state(raw, de, end_ce, false)
+            p = end_nl
+            at_line_start = true
+        } else if is_line_comment_at(raw, p, n) {
+            p = compat_skip_line_comment(raw, p, n)
+            at_line_start = false
+        } else if is_block_open_at(raw, p, n) {
+            in_blk = true
+            p += 2u64
+            at_line_start = false
+        } else if raw[p] == CC_DQUOTE || raw[p] == CC_SQUOTE {
+            p = compat_skip_string(raw, p, n)
+            at_line_start = false
+            at_top_stmt_start = false
+        } else if raw[p] == CC_LF {
+            p += 1u64
+            at_line_start = true
+        } else if is_ws(raw[p]) {
+            p += 1u64
+        } else if brace_depth == 0u32 && paren_depth == 0u32 && at_top_stmt_start && is_ident_start(raw[p]) {
+            let direct_bit: u16 = if stack.len() > 0u64 { stack[stack.len() - 1u64].direct_bit } else { 0u16 }
+            let fid: u64 = if stack.len() > 0u64 { stack[stack.len() - 1u64].id } else { 0u64 }
+            let active_g: u16 = compat_pbr_active_guards(stack)
+            let end_pos: u64 = p
+            if compat_pbr_scan_top_decl(raw, p, n, want_kw, direct_bit, fid, active_g, mut cands, mut top_decls, mut end_pos) {
+                p = end_pos
+                at_line_start = false
+                at_top_stmt_start = true
+            } else {
+                p = scan_ident_end(raw, p, n)
+                at_line_start = false
+                at_top_stmt_start = false
+            }
+        } else {
+            let c: u8 = raw[p]
+            if c == CC_LBRACE {
+                brace_depth += 1u32
+                at_top_stmt_start = false
+            } else if c == CC_RBRACE {
+                if brace_depth > 0u32 {
+                    brace_depth -= 1u32
+                }
+                if brace_depth == 0u32 && paren_depth == 0u32 {
+                    at_top_stmt_start = true
+                }
+            } else if c == CC_LPAREN {
+                paren_depth += 1u32
+                at_top_stmt_start = false
+            } else if c == CC_RPAREN {
+                if paren_depth > 0u32 {
+                    paren_depth -= 1u32
+                }
+            } else if c == CC_SEMI {
+                if brace_depth == 0u32 && paren_depth == 0u32 {
+                    at_top_stmt_start = true
+                }
+            } else {
+                at_top_stmt_start = false
+            }
+            p += 1u64
+            at_line_start = false
+        }
+    }
+
+    if cands.len() == 0u64 {
+        return .None
+    }
+
+    let any_eligible: bool = false
+    let ci: u64 = 0u64
+    while ci < cands.len() {
+        if !cands[ci].closed {
+            cands[ci].has_unguarded_decl = true
+        } else {
+            let ti: u64 = 0u64
+            while ti < top_decls.len() {
+                if (top_decls[ti].guards_mask & cands[ci].mbit) == 0u16 && top_decls[ti].name == cands[ci].name {
+                    cands[ci].has_unguarded_decl = true
+                    break
+                }
+                ti += 1u64
+            }
+        }
+        if !cands[ci].has_unguarded_decl {
+            any_eligible = true
+        }
+        ci += 1u64
+    }
+    if !any_eligible {
+        return .None
+    }
+
+    // Pass 2: mark candidates referenced outside their required PBR macro guard (and unshadowed).
+    stack.clear()
+    next_fid = 1u64
+    uncond_def = 0u16
+    let shadows: Vec<CompatPbrShadow> = Vec.new<CompatPbrShadow>()
+    p = 0u64
+    at_line_start = true
+    in_blk = false
+    brace_depth = 0u32
+    paren_depth = 0u32
+    let in_type_decl: bool = false
+    let stmt_has_type: bool = false
+    let in_init: bool = false
+    let prev_was_dot: bool = false
+
+    while p < n {
+        if in_blk {
+            if is_block_close_at(raw, p, n) {
+                in_blk = false
+                p += 2u64
+            } else {
+                if raw[p] == CC_LF {
+                    at_line_start = true
+                }
+                p += 1u64
+            }
+        } else if at_line_start && is_hspace(raw[p]) {
+            p += 1u64
+        } else if at_line_start && raw[p] == CC_HASH {
+            let line_start: u64 = p
+            let ce: u64 = compat_find_line_content_end(raw, p, n)
+            let end_ce: u64 = ce
+            let end_nl: u64 = compat_after_newline(raw, ce, n)
+            while compat_ends_with_backslash(raw, line_start, end_ce) && end_nl < n {
+                end_ce = compat_find_line_content_end(raw, end_nl, n)
+                end_nl = compat_after_newline(raw, end_ce, n)
+            }
+            let ds: u64 = skip_hspace(raw, p + 1u64, ce)
+            let de: u64 = scan_ident_end(raw, ds, ce)
+            compat_pbr_step_directive(
+                raw,
+                raw[ds..de],
+                de,
+                end_ce,
+                end_nl,
+                missing_pbr,
+                mut next_fid,
+                mut uncond_def,
+                mut stack,
+                mut cands,
+                false,
+            )
+            in_blk = compat_scan_block_comment_state(raw, de, end_ce, false)
+            p = end_nl
+            at_line_start = true
+            prev_was_dot = false
+        } else if is_line_comment_at(raw, p, n) {
+            p = compat_skip_line_comment(raw, p, n)
+            at_line_start = false
+        } else if is_block_open_at(raw, p, n) {
+            in_blk = true
+            p += 2u64
+            at_line_start = false
+        } else if raw[p] == CC_DQUOTE || raw[p] == CC_SQUOTE {
+            p = compat_skip_string(raw, p, n)
+            at_line_start = false
+            prev_was_dot = false
+        } else if raw[p] == CC_LF {
+            p += 1u64
+            at_line_start = true
+        } else if is_ws(raw[p]) {
+            p += 1u64
+        } else if is_ident_start(raw[p]) {
+            let ie: u64 = scan_ident_end(raw, p, n)
+            let tok: [u8] = raw[p..ie]
+            if !prev_was_dot {
+                let is_ty: bool = compat_glsl_type_tag(tok) != 0u8 || compat_is_sampler_type(tok) || compat_is_image_type(tok)
+                if is_ty && !in_init {
+                    let after_ty: u64 = compat_pbr_skip_ws(raw, ie, n)
+                    if after_ty >= n || raw[after_ty] != CC_LPAREN {
+                        in_type_decl = true
+                        if paren_depth == 0u32 {
+                            stmt_has_type = true
+                        }
+                    }
+                } else {
+                    let active_g: u16 = compat_pbr_active_guards(stack)
+                    let after_id: u64 = compat_pbr_skip_ws(raw, ie, n)
+                    let is_call: bool = after_id < n && raw[after_id] == CC_LPAREN
+                    let k: u64 = 0u64
+                    while k < cands.len() {
+                        if !cands[k].has_unguarded_decl && !cands[k].used_outside && compat_bytes_eq(tok, cands[k].name) {
+                            if in_type_decl && !in_init && !is_call {
+                                if brace_depth > 0u32 || paren_depth > 0u32 {
+                                    let sdepth: u32 = if brace_depth == 0u32 { 1u32 } else { brace_depth }
+                                    shadows.push(CompatPbrShadow { cand_idx: k, depth: sdepth })
+                                }
+                            } else if !is_call && (brace_depth > 0u32 || in_init) && (active_g & cands[k].mbit) == 0u16 {
+                                let shadowed: bool = false
+                                let si: u64 = 0u64
+                                while si < shadows.len() {
+                                    if shadows[si].cand_idx == k {
+                                        shadowed = true
+                                        break
+                                    }
+                                    si += 1u64
+                                }
+                                if !shadowed {
+                                    cands[k].used_outside = true
+                                }
+                            }
+                        }
+                        k += 1u64
+                    }
+                }
+            }
+            prev_was_dot = false
+            p = ie
+            at_line_start = false
+        } else {
+            let c: u8 = raw[p]
+            if c == CC_LBRACE {
+                brace_depth += 1u32
+                in_type_decl = false
+                stmt_has_type = false
+                in_init = false
+            } else if c == CC_RBRACE {
+                if brace_depth > 0u32 {
+                    brace_depth -= 1u32
+                }
+                while shadows.len() > 0u64 && shadows[shadows.len() - 1u64].depth > brace_depth {
+                    let _ = shadows.pop() catch { NotFound => break }
+                }
+                in_type_decl = false
+                stmt_has_type = false
+                in_init = false
+            } else if c == CC_LPAREN {
+                paren_depth += 1u32
+                in_type_decl = false
+            } else if c == CC_RPAREN {
+                if paren_depth > 0u32 {
+                    paren_depth -= 1u32
+                }
+                in_type_decl = false
+            } else if c == CC_SEMI {
+                if brace_depth == 0u32 && paren_depth == 0u32 {
+                    shadows.clear()
+                }
+                in_type_decl = false
+                stmt_has_type = false
+                in_init = false
+            } else if c == CC_EQ {
+                in_type_decl = false
+                if paren_depth == 0u32 {
+                    in_init = true
+                }
+            } else if c == CC_COMMA {
+                in_init = false
+                in_type_decl = paren_depth == 0u32 && stmt_has_type
+            }
+            prev_was_dot = c == CC_DOT
+            p += 1u64
+            at_line_start = false
+        }
+    }
+
+    // Collect indices of candidates to emit, deduplicated by `(name, mbit)`, sorted by `insert_pos`.
+    let order: Vec<u64> = Vec.new<u64>()
+    let oi: u64 = 0u64
+    while oi < cands.len() {
+        if !cands[oi].has_unguarded_decl && cands[oi].used_outside {
+            let dup: bool = false
+            let oj: u64 = 0u64
+            while oj < order.len() {
+                let prev: u64 = order[oj]
+                if cands[prev].name == cands[oi].name && cands[prev].mbit == cands[oi].mbit {
+                    dup = true
+                    break
+                }
+                oj += 1u64
+            }
+            if !dup {
+                order.push(oi)
+            }
+        }
+        oi += 1u64
+    }
+    if order.len() == 0u64 {
+        return .None
+    }
+
+    // Insertion-sort `order` by ascending `insert_pos` (preserving source order on ties).
+    let si: u64 = 1u64
+    while si < order.len() {
+        let key: u64 = order[si]
+        let key_pos: u64 = cands[key].insert_pos
+        let sj: u64 = si
+        while sj > 0u64 && cands[order[sj - 1u64]].insert_pos > key_pos {
+            order[sj] = order[sj - 1u64]
+            sj -= 1u64
+        }
+        order[sj] = key
+        si += 1u64
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + order.len() * 64u64)
+    let cursor: u64 = 0u64
+    let idx: u64 = 0u64
+    while idx < order.len() {
+        let k: u64 = order[idx]
+        let ipos: u64 = cands[k].insert_pos
+        if ipos > cursor && ipos <= n {
+            out.push_bytes(raw[cursor..ipos])
+            cursor = ipos
+        }
+        if out.len() > 0u64 && out.byte(out.len() - 1u64) != CC_LF {
+            out.push_byte(CC_LF)
+        }
+        if cands[k].in_else {
+            out.push_str(cands[k].decl)
+            out.push_byte(CC_LF)
+            idx += 1u64
+        } else {
+            let mbit: u16 = cands[k].mbit
+            let macro_name: str = if mbit == CM_NORMAL_MAP { "MC_NORMAL_MAP" } else { "MC_SPECULAR_MAP" }
+            out.push_str("#ifndef ")
+            out.push_str(macro_name)
+            out.push_byte(CC_LF)
+            while idx < order.len() {
+                let km: u64 = order[idx]
+                if cands[km].insert_pos != ipos || cands[km].in_else || cands[km].mbit != mbit {
+                    break
+                }
+                out.push_str(cands[km].decl)
+                out.push_byte(CC_LF)
+                idx += 1u64
+            }
+            out.push_str("#endif\n")
+        }
+    }
+    if cursor < n {
+        out.push_bytes(raw[cursor..n])
+    }
+    .Some(move out)
+}
+
 /// Upgrades a preprocessed GLSL shader `src` for `stage` to OpenGL Core profile (`330` or `410`)
 /// using the explicit vanilla vertex attribute binding profile `layout` and PBR capability flags `pbr`.
 ///
@@ -3890,6 +4828,14 @@ pub fn upgrade_to_core_with_pbr(
             out.push_byte(CC_LF)
         }
         out.push_str("vec3 marrow_read_chunk_offset() { return chunkOffset; }\n")
+    }
+
+    let missing_pbr: u16 = scan.mc_macro_emit_mask & pbr_deny
+    if missing_pbr != 0u16 && (st.stage is .Vertex || st.stage is .Fragment) {
+        let hoisted_opt: Option<std.bytes.Bytes> = compat_hoist_pbr_guarded_stage_io(out.view_of(), st.stage, missing_pbr)
+        if hoisted_opt is .Some(hoisted) {
+            out = move hoisted
+        }
     }
 
     let changed: bool = !compat_slices_eq(out.view_of(), orig_raw)
@@ -4029,8 +4975,9 @@ priv fn compat_layout_is_location_zero(raw: [u8], a: u64, b: u64) -> bool {
                     while ve < b && is_ident_cont(raw[ve]) {
                         ve += 1u64
                     }
-                    if compat_parse_glsl_uint(raw[vs..ve]) is .Some(v) {
-                        if v == 0u32 {
+                    if compat_parse_glsl_uint(raw[vs..ve]) is .Some(v) && v == 0u32 {
+                        let trail: u64 = compat_skip_ws_comments(raw, ve, b)
+                        if trail >= b || raw[trail] == CC_COMMA {
                             return true
                         }
                     }

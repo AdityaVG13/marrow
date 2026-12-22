@@ -2858,6 +2858,8 @@ pub struct ShaderPassRuntime {
     pub last_host_iris: Option<IrisUniformBlock>
     /// Shader-host field `dimension_id`.
     pub dimension_id: i32
+    /// Dimension ID compiled into the active GPU pass graph (not overwritten by MSFU).
+    priv compiled_dim_id: i32
 }
 
 /// Creates an empty, uninitialized `PassGraphRuntime` with zero OpenGL handles.
@@ -2968,6 +2970,7 @@ pub fn ShaderPassRuntime.new() -> ShaderPassRuntime {
         shadow_bound_geom_seq: 0u64,
         last_host_iris: .None,
         dimension_id: 0i32,
+        compiled_dim_id: 0i32,
     }
 }
 
@@ -3217,6 +3220,7 @@ pub fn ShaderPassRuntime.destroy(mut rt: ShaderPassRuntime) needs { gl_api.GlDis
     rt.shadow_bound_geom_seq = 0u64
     rt.last_host_iris = .None
     rt.dimension_id = 0i32
+    rt.compiled_dim_id = 0i32
 }
 
 priv fn cstr_bytes_to_str(buf: [u8]) -> str {
@@ -3715,6 +3719,173 @@ priv fn pr_alloc_free_custom_unit(max_unit: u32, mut used_units: u32) -> Option<
     .None
 }
 
+priv fn pr_align_gbuffer_feedback_writers(mut rt: ShaderPassRuntime) -> bool needs { gl_api.GlDispatch } {
+    let phase_idx: u8 = 0u8
+    while phase_idx < 2u8 {
+        let post_def: bool = phase_idx == 1u8
+        let (fb_mask, flip_before_mask, _, _): (u16, u16, [u32; 16], [u32; 16]) =
+            pr_collect_gbuffer_feedback_group(rt, post_def)
+        if fb_mask != 0u16 {
+            let seen_def: bool = false
+            let pi: u64 = 0u64
+            while pi < rt.passes.len() {
+                let pk: glsl.PassKind = rt.passes[pi].kind
+                if pk == .Deferred && rt.passes[pi].is_fullscreen {
+                    seen_def = true
+                } else if pk == .Gbuffers
+                    && !rt.passes[pi].is_fullscreen
+                    && rt.passes[pi].program != 0u32
+                    && !rt.passes[pi].bindings.writes_backbuffer
+                    && !rt.passes[pi].bindings.writes_shadow_color
+                {
+                    let is_post: bool = seen_def || pr_is_post_deferred_gbuffer(rt.passes[pi].stage)
+                    if is_post == post_def {
+                        let plan: PassBindingPlan = copy_pass_binding_plan(rt.passes[pi].bindings)
+                        let slot_count: u8 = if plan.write_slot_count > 8u8 { 8u8 } else { plan.write_slot_count }
+                        let write_main: u16 = 0u16
+                        let write_alt: u16 = 0u16
+                        let rerouted: u16 = 0u16
+                        let s: u8 = 0u8
+                        while s < slot_count {
+                            let wb: TargetBinding = plan.write_targets[s.to_u64()]
+                            if wb.active && wb.colortex_idx < 16u8 {
+                                let ci: u64 = wb.colortex_idx.to_u64()
+                                let bit: u16 = 1u16 << wb.colortex_idx.to_u16()
+                                let cur_alt: bool = (plan.flip_state_before & bit) != 0u16
+                                let grp_alt: bool = (flip_before_mask & bit) != 0u16
+                                let flips: bool = (plan.flip_mask & bit) != 0u16
+                                let w_alt: bool = wb.is_alt
+                                if (fb_mask & bit) != 0u16
+                                    && !flips
+                                    && cur_alt == grp_alt
+                                    && w_alt == cur_alt
+                                    && rt.pool.main_tex[ci] != 0u32
+                                    && rt.pool.alt_tex[ci] != 0u32
+                                {
+                                    w_alt = !cur_alt
+                                    plan.write_targets[s.to_u64()].is_alt = w_alt
+                                    rerouted = rerouted | bit
+                                }
+                                if w_alt {
+                                    write_alt = write_alt | bit
+                                } else {
+                                    write_main = write_main | bit
+                                }
+                            }
+                            s += 1u8
+                        }
+                        if rerouted != 0u16 {
+                            plan.write_main_mask = write_main
+                            plan.write_alt_mask = write_alt
+                            plan.feedback_avoided_mask = plan.feedback_avoided_mask | rerouted
+                            let layout: MrtAttachmentLayout = build_mrt_layout(rt.pool, plan, true, rt.pool.view_w, rt.pool.view_h)
+                            if layout.has_attachment {
+                                let fbo: u32 = create_mrt_fbo_from_layout(layout)
+                                if fbo == 0u32 {
+                                    return false
+                                }
+                                if rt.passes[pi].owns_fbo && rt.passes[pi].fbo != 0u32 && rt.passes[pi].fbo != fbo {
+                                    gl_api.GlDispatch.delete_fbo(rt.passes[pi].fbo)
+                                }
+                                rt.passes[pi].fbo = fbo
+                                rt.passes[pi].owns_fbo = true
+                            }
+                            rt.passes[pi].bindings = move plan
+                        }
+                    }
+                }
+                pi += 1u64
+            }
+        }
+        phase_idx += 1u8
+    }
+    true
+}
+
+priv fn pr_find_prior_sampler_slot(stripped: Vec<StrippedBinding>, end: u64, name: str) -> Option<u32> {
+    let i: u64 = 0u64
+    while i < end {
+        if !stripped[i].is_ubo && stripped[i].name == name {
+            return .Some(stripped[i].slot)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn pr_resolve_specular_unit_remap_conflicts(
+    prog: u32,
+    pass_stage: str,
+    declared: [DeclaredSampler],
+    custom_unit_max: u32,
+    mut stripped: Vec<StrippedBinding>,
+    mut used_units: u32,
+) -> Result<(), str> needs { gl_api.GlDispatch } {
+    // First reserve canonical target units for every active gbuffer sampler remapped off unit 31
+    // so relocating a displaced sampler cannot steal another remapped sampler's canonical unit.
+    let ri: u64 = 0u64
+    while ri < stripped.len() {
+        if !stripped[ri].is_ubo && stripped[ri].slot == UNIT_SPECULAR_FALLBACK {
+            let rname: str = stripped[ri].name.clone()
+            if rname != "specular" && gl_api.GlDispatch.query_uniform_loc(prog, rname) >= 0i32 {
+                if std_sampler_unit_for_name(rname) is .Some(std_unit) && std_unit < 32u32 {
+                    used_units = used_units | (1u32 << std_unit)
+                }
+            }
+        }
+        ri += 1u64
+    }
+    // Relocate any other explicit sampler occupying a canonical target unit claimed above.
+    ri = 0u64
+    while ri < stripped.len() {
+        if !stripped[ri].is_ubo && stripped[ri].slot == UNIT_SPECULAR_FALLBACK {
+            let rname: str = stripped[ri].name.clone()
+            if rname != "specular" && gl_api.GlDispatch.query_uniform_loc(prog, rname) >= 0i32 {
+                if std_sampler_unit_for_name(rname) is .Some(std_unit) && std_unit < 32u32 {
+                    let ki: u64 = 0u64
+                    while ki < stripped.len() {
+                        if ki != ri && !stripped[ki].is_ubo && stripped[ki].slot == std_unit {
+                            let kname: str = stripped[ki].name.clone()
+                            if kname != "noisetex" && kname != rname {
+                                if pr_find_prior_sampler_slot(stripped, ki, kname) is .Some(prev_slot) && prev_slot != std_unit {
+                                    stripped[ki].slot = prev_slot
+                                } else {
+                                    let canon: Option<u32> = if shadowtex_index_for_name(kname) is .Some(sidx) {
+                                        let k_pcf: bool = is_declared_shadow_compare(declared, kname)
+                                        let cu: u32 = if k_pcf {
+                                            UNIT_SHADOWTEX_PCF_BASE + sidx.to_u32()
+                                        } else {
+                                            UNIT_SHADOWTEX_BASE + sidx.to_u32()
+                                        }
+                                        .Some(cu)
+                                    } else {
+                                        std_sampler_unit_for_name(kname)
+                                    }
+                                    let moved: bool = false
+                                    if canon is .Some(cu) && cu != std_unit && cu < 32u32 && (used_units & (1u32 << cu)) == 0u32 {
+                                        stripped[ki].slot = cu
+                                        used_units = used_units | (1u32 << cu)
+                                        moved = true
+                                    } else if pr_alloc_free_custom_unit(custom_unit_max, mut used_units) is .Some(fu) {
+                                        stripped[ki].slot = fu
+                                        moved = true
+                                    }
+                                    if !moved && gl_api.GlDispatch.query_uniform_loc(prog, kname) >= 0i32 {
+                                        return .Err("gbuffer pass '${pass_stage}' cannot relocate '${kname}' off unit ${std_unit} while remapping '${rname}' from reserved specular fallback unit ${UNIT_SPECULAR_FALLBACK}")
+                                    }
+                                }
+                            }
+                        }
+                        ki += 1u64
+                    }
+                }
+            }
+        }
+        ri += 1u64
+    }
+    .Ok(())
+}
+
 priv fn apply_program_bindings(
     prog: u32,
     pass_stage: str,
@@ -3757,6 +3928,11 @@ priv fn apply_program_bindings(
             }
         }
         pre_i += 1u64
+    }
+    if reserves_specular_unit {
+        if pr_resolve_specular_unit_remap_conflicts(prog, pass_stage, declared, custom_unit_max, mut stripped, mut used_units) is .Err(msg) {
+            return .Err(move msg)
+        }
     }
     let bi: u64 = 0u64
     while bi < stripped.len() {
@@ -5314,6 +5490,16 @@ pub fn ShaderPassRuntime.init(
         sbi_var += 1u64
     }
 
+    if !pr_align_gbuffer_feedback_writers(mut rt) {
+        return fail_rt_init(mut rt, StageDiagnostic {
+            stage: "",
+            shader_kind: "runtime",
+            file: pack.meta.path.clone(),
+            line: 0u32,
+            message: "failed to align gbuffer feedback writer framebuffer",
+        })
+    }
+
     rt.uses_noisetex = wants_noise
     if wants_noise && rt.noise_tex == 0u32 {
         let ntex: u32 = create_procedural_noisetex(pack.graph.consts.noise_texture_resolution)
@@ -5519,6 +5705,7 @@ pub fn ShaderPassRuntime.init(
         },
     }
     rt.dimension_id = pack.graph.dim_id
+    rt.compiled_dim_id = pack.graph.dim_id
     rt.ready = true
     let init_pack_id: str = pack.meta.id.trim()
     rt.pack_id = if init_pack_id.is_empty() { "zip-pack" } else { init_pack_id.clone() }

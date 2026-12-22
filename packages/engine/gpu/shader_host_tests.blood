@@ -1664,3 +1664,205 @@ test "seed_from_main_to_slot skips once after outgoing pack geometry draw and ke
     }
     assert gl_api.mock_gl_is_clean(mock)
 }
+
+priv fn sh_t_make_msfu_dim(dim_id: i32, frame_counter: i32) -> [u8; 992] {
+    let raw: [u8; 992] = [0u8; 992]
+    wire.put_u32_le(mut raw, MSFU_OFF_MAGIC, MSFU_MAGIC)
+    wire.put_u16_le(mut raw, MSFU_OFF_VERSION, MSFU_VERSION)
+    wire.put_u16_le(mut raw, MSFU_OFF_FIELD_COUNT, MSFU_FIELD_COUNT)
+    wire.put_u32_le(mut raw, MSFU_OFF_TOTAL_BYTES, MSFU_TOTAL_BYTES.to_u32())
+    let f: StdUniformFrame = StdUniformFrame.defaults()
+    f.frame_counter = frame_counter
+    assert pack_std_uniform_frame_std140(f, mut raw[MSFU_OFF_STD_UBO..MSFU_OFF_EXT_BASE])
+    wire.put_i32_le(mut raw, MSFU_OFF_EXT_DIMENSION_ID, dim_id)
+    raw
+}
+
+test "same-id CPU reload after MSFU invalidates identical-stage pass_rt on dimension switch only" {
+    let vsh: str = "#version 330 core\nvoid main() { gl_Position = vec4(0.0); }\n"
+    let fsh_nether: str = "#version 330 core\nout vec4 o0;\nvoid main() { o0 = vec4(1.0, 0.2, 0.0, 1.0); }\n"
+    let fsh_ow: str = "#version 330 core\nout vec4 o0;\nvoid main() { o0 = vec4(0.1, 0.8, 0.2, 1.0); }\n"
+    let w: zip.ZipWriter = zip.ZipWriter.new()
+    sh_t_add_zip_file(mut w, "shaders/world-1/final.vsh", vsh)
+    sh_t_add_zip_file(mut w, "shaders/world-1/final.fsh", fsh_nether)
+    sh_t_add_zip_file(mut w, "shaders/world0/final.vsh", vsh)
+    sh_t_add_zip_file(mut w, "shaders/world0/final.fsh", fsh_ow)
+    let raw_zip: Vec<u8> = w.finish()
+    let opts: ShaderPackOptions = ShaderPackOptions.new()
+    let cfg: CoreUpgradeConfig = CoreUpgradeConfig.default_330()
+    let pkt_ow: [u8; 992] = sh_t_make_msfu_dim(0i32, 7i32)
+
+    let mock = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    provide { gl_api.MockGlDispatch(mock) } {
+        let st: ShaderHostState = ShaderHostState.new()
+        assert activate_zip_pack_gpu(mut st, "SameStages", "virtual/same_stages.zip", raw_zip.view_of(), -1i32, opts, cfg, 160u32, 90u32) == .Ok(0u32)
+        let gh0: u64 = st.pass_rt.stage_gate_handle
+        let prog0: u32 = ShaderPassRuntime.find_pass_program(st.pass_rt, "final")
+        assert st.pass_rt.ready && bs_is_active_zip_ready(st) && st.pass_rt.dimension_id == -1i32
+
+        // MSFU overwrites pass_rt.dimension_id to 0 while the GPU graph is still compiled for -1.
+        assert pr_apply_msfu_bytes(mut st.pass_rt, pkt_ow)
+        assert st.pass_rt.msfu_epoch == 1u64 && st.pass_rt.dimension_id == 0i32
+
+        // Reloading the SAME compiled dimension (-1) keeps the ready GPU runtime intact.
+        assert load_and_select_zip_pack(mut st, "SameStages", "virtual/same_stages.zip", raw_zip.view_of(), -1i32, opts, cfg) == .Ok(0u32)
+        assert st.pass_rt.ready && bs_is_active_zip_ready(st) && st.pass_rt.stage_gate_handle == gh0
+
+        // Reloading dimension 0 (matching MSFU's dimension_id and identical stage list) invalidates readiness.
+        assert load_and_select_zip_pack(mut st, "SameStages", "virtual/same_stages.zip", raw_zip.view_of(), 0i32, opts, cfg) == .Ok(0u32)
+        assert !st.pass_rt.ready && !bs_is_active_zip_ready(st) && !st.pending_zip_recompile
+        assert st.zip_packs.len() == 1u64 && st.zip_packs[0u64].dim_id == 0i32
+
+        // Reusing the retained CPU graph initializes the Overworld shader graph cleanly.
+        let pid: str = st.zip_packs[0u64].id.clone()
+        assert bs_try_reuse_compiled_pack(mut st, 0u32, pid, 160u32, 90u32, pid)
+        assert st.pass_rt.ready && bs_is_active_zip_ready(st)
+        assert st.pass_rt.dimension_id == 0i32
+        assert st.pass_rt.stage_gate_handle != gh0
+        assert ShaderPassRuntime.find_pass_program(st.pass_rt, "final") != prog0
+        destroy(mut st)
+
+        // Destroying an invalidated runtime without re-init leaks zero GL handles.
+        let st2: ShaderHostState = ShaderHostState.new()
+        assert activate_zip_pack_gpu(mut st2, "SameStages", "virtual/same_stages.zip", raw_zip.view_of(), -1i32, opts, cfg, 160u32, 90u32) == .Ok(0u32)
+        assert pr_apply_msfu_bytes(mut st2.pass_rt, pkt_ow)
+        assert load_and_select_zip_pack(mut st2, "SameStages", "virtual/same_stages.zip", raw_zip.view_of(), 0i32, opts, cfg) == .Ok(0u32)
+        assert !st2.pass_rt.ready
+        destroy(mut st2)
+    }
+    assert gl_api.mock_gl_is_clean(mock)
+}
+
+test "gbuffer phase aligns non-reading writer to seeded scratch attachment of feedback target" {
+    let v_src: str = "#version 330 core\nvoid main() { gl_Position = vec4(0.0); }\n"
+    let rt8: str = sh_t_block_comment("RENDERTARGETS:8")
+    let rt0: str = sh_t_block_comment("RENDERTARGETS:0")
+    let w: zip.ZipWriter = zip.ZipWriter.new()
+    sh_t_add_zip_file(mut w, "shaders/gbuffers_terrain.vsh", v_src)
+    sh_t_add_zip_file(mut w, "shaders/gbuffers_terrain.fsh", "#version 330 core\n${rt8}\nout vec4 o0;\nvoid main() { o0 = vec4(0.2, 0.8, 0.1, 1.0); }\n")
+    sh_t_add_zip_file(mut w, "shaders/gbuffers_entities.vsh", v_src)
+    sh_t_add_zip_file(mut w, "shaders/gbuffers_entities.fsh", "#version 330 core\nuniform sampler2D colortex8;\n${rt8}\nout vec4 o0;\nvoid main() { o0 = texture(colortex8, vec2(0.0)); }\n")
+    sh_t_add_zip_file(mut w, "shaders/deferred.vsh", v_src)
+    sh_t_add_zip_file(mut w, "shaders/deferred.fsh", "#version 330 core\nuniform sampler2D colortex8;\n${rt0}\nout vec4 o0;\nvoid main() { o0 = texture(colortex8, vec2(0.0)); }\n")
+    sh_t_add_zip_file(mut w, "shaders/final.vsh", v_src)
+    sh_t_add_zip_file(mut w, "shaders/final.fsh", "#version 330 core\nuniform sampler2D colortex0;\nout vec4 o0;\nvoid main() { o0 = texture(colortex0, vec2(0.0)); }\n")
+    let raw: Vec<u8> = w.finish()
+    let no_ov: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
+    let cp: CompiledZipPack = match compile_zip_pack("AlignFb8", "shaderpacks/AlignFb8.zip", raw.view_of(), 0i32, "", no_ov.view_of(), CoreUpgradeConfig.default_330()) {
+        .Ok(c) => move c,
+        .Err(_) => { assert false; return },
+    }
+    let m = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move m)
+    let spy = sh_spy_new()
+    defer std.sync.Shared.release_mutex<ShSpyState>(move spy)
+    sh_t_register_sampler_loc(m, "colortex8", 12i32)
+    let rt: ShaderPassRuntime = ShaderPassRuntime.new()
+    pr_set_gbuffers_enabled(mut rt, true)
+    provide { ShBlitSpyGl(m, spy) } {
+        assert ShaderPassRuntime.init(mut rt, cp, 64u32, 64u32) is .Ok(_)
+        let m8: u32 = rt.pool.main_tex[8u64]
+        let a8: u32 = rt.pool.alt_tex[8u64]
+        assert m8 != 0u32 && a8 != 0u32
+        let ti: u64 = match sh_t_find_pass_idx(rt, "gbuffers_terrain") { .Some(v) => v, .None => { assert false; return } }
+        let ei: u64 = match sh_t_find_pass_idx(rt, "gbuffers_entities") { .Some(v) => v, .None => { assert false; return } }
+        // Both terrain and entities write to the same seeded scratch attachment (alt_tex[8]).
+        assert sh_t_fbo_color0_tex(m, rt.passes[ei].fbo) == a8
+        assert sh_t_fbo_color0_tex(m, rt.passes[ti].fbo) == a8
+        assert rt.passes[ti].bindings.write_alt_mask == (1u16 << 8u16)
+        assert rt.passes[ti].bindings.write_main_mask == 0u16
+        assert (rt.passes[ti].bindings.feedback_avoided_mask & (1u16 << 8u16)) != 0u16
+
+        sh_spy_clear(m, spy)
+        assert ShaderPassRuntime.begin_gbuffer_frame(mut rt)
+        assert sh_t_spy_find_blit_tex(m, spy, m8, a8).is_some()
+        sh_spy_clear(m, spy)
+        assert pr_run_deferred_before_water(mut rt)
+        assert sh_t_spy_find_blit_tex(m, spy, a8, m8).is_some()
+        ShaderPassRuntime.destroy(mut rt)
+    }
+    assert gl_api.mock_gl_is_clean(m)
+
+    // Cross-phase isolation: post-deferred gbuffers_water self-reading colortex8 does not reroute pre-deferred terrain.
+    let w2: zip.ZipWriter = zip.ZipWriter.new()
+    sh_t_add_zip_file(mut w2, "shaders/gbuffers_terrain.vsh", v_src)
+    sh_t_add_zip_file(mut w2, "shaders/gbuffers_terrain.fsh", "#version 330 core\n${rt8}\nout vec4 o0;\nvoid main() { o0 = vec4(0.2, 0.8, 0.1, 1.0); }\n")
+    sh_t_add_zip_file(mut w2, "shaders/deferred.vsh", v_src)
+    sh_t_add_zip_file(mut w2, "shaders/deferred.fsh", "#version 330 core\nuniform sampler2D colortex8;\n${rt0}\nout vec4 o0;\nvoid main() { o0 = texture(colortex8, vec2(0.0)); }\n")
+    sh_t_add_zip_file(mut w2, "shaders/gbuffers_water.vsh", v_src)
+    sh_t_add_zip_file(mut w2, "shaders/gbuffers_water.fsh", "#version 330 core\nuniform sampler2D colortex8;\n${rt8}\nout vec4 o0;\nvoid main() { o0 = texture(colortex8, vec2(0.0)); }\n")
+    sh_t_add_zip_file(mut w2, "shaders/final.vsh", v_src)
+    sh_t_add_zip_file(mut w2, "shaders/final.fsh", "#version 330 core\nuniform sampler2D colortex0;\nout vec4 o0;\nvoid main() { o0 = texture(colortex0, vec2(0.0)); }\n")
+    let raw2: Vec<u8> = w2.finish()
+    let cp2: CompiledZipPack = match compile_zip_pack("CrossFb8", "shaderpacks/CrossFb8.zip", raw2.view_of(), 0i32, "", no_ov.view_of(), CoreUpgradeConfig.default_330()) {
+        .Ok(c) => move c,
+        .Err(_) => { assert false; return },
+    }
+    let m2 = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move m2)
+    sh_t_register_sampler_loc(m2, "colortex8", 12i32)
+    let rt2: ShaderPassRuntime = ShaderPassRuntime.new()
+    pr_set_gbuffers_enabled(mut rt2, true)
+    provide { gl_api.MockGlDispatch(m2) } {
+        assert ShaderPassRuntime.init(mut rt2, cp2, 64u32, 64u32) is .Ok(_)
+        let ti2: u64 = match sh_t_find_pass_idx(rt2, "gbuffers_terrain") { .Some(v) => v, .None => { assert false; return } }
+        let wi2: u64 = match sh_t_find_pass_idx(rt2, "gbuffers_water") { .Some(v) => v, .None => { assert false; return } }
+        assert sh_t_fbo_color0_tex(m2, rt2.passes[ti2].fbo) == rt2.pool.main_tex[8u64]
+        assert sh_t_fbo_color0_tex(m2, rt2.passes[wi2].fbo) == rt2.pool.alt_tex[8u64]
+        ShaderPassRuntime.destroy(mut rt2)
+    }
+    assert gl_api.mock_gl_is_clean(m2)
+}
+
+test "gbuffer unit 31 remap relocates colliding shadow sampler to its PCF unit" {
+    let v_src: str = "#version 330 core\nvoid main() { gl_Position = vec4(0.0); }\n"
+    let f_final: str = "#version 330 core\nuniform sampler2D colortex0;\nout vec4 o0;\nvoid main() { o0 = texture(colortex0, vec2(0.0)); }\n"
+    let no_ov: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
+
+    let w1: zip.ZipWriter = zip.ZipWriter.new()
+    sh_t_add_zip_file(mut w1, "shaders/gbuffers_terrain.vsh", v_src)
+    let gb1: str = "#version 330 core\n"
+        .concat("layout(binding = 16) uniform sampler2DShadow shadowtex0;\n")
+        .concat("layout(binding = 31) uniform sampler2D depthtex0;\n")
+        .concat("out vec4 fragColor;\n")
+        .concat("void main() { fragColor = vec4(texture(shadowtex0, vec3(0.5)), texture(depthtex0, vec2(0.5)).r, 0.0, 1.0); }\n")
+    sh_t_add_zip_file(mut w1, "shaders/gbuffers_terrain.fsh", gb1)
+    sh_t_add_zip_file(mut w1, "shaders/final.vsh", v_src)
+    sh_t_add_zip_file(mut w1, "shaders/final.fsh", f_final)
+    let raw1: Vec<u8> = w1.finish()
+    let cp1: CompiledZipPack = match compile_zip_pack("ColShadow16", "shaderpacks/ColShadow16.zip", raw1.view_of(), 0i32, "", no_ov.view_of(), CoreUpgradeConfig.default_330()) {
+        .Ok(c) => move c,
+        .Err(_) => { assert false; return },
+    }
+    let m1 = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move m1)
+    sh_t_register_sampler_loc(m1, "shadowtex0", 70i32)
+    sh_t_register_sampler_loc(m1, "depthtex0", 71i32)
+    let rt1: ShaderPassRuntime = ShaderPassRuntime.new()
+    pr_set_gbuffers_enabled(mut rt1, true)
+    provide { gl_api.MockGlDispatch(m1) } {
+        assert ShaderPassRuntime.init(mut rt1, cp1, 64u32, 64u32) is .Ok(_)
+        if sh_t_find_pass_idx(rt1, "gbuffers_terrain") is .Some(pidx) {
+            assert sh_t_find_cached_slot(rt1.passes[pidx].cached_bindings, "depthtex0") == .Some((16u32, 71i32))
+            assert sh_t_find_cached_slot(rt1.passes[pidx].cached_bindings, "shadowtex0") == .Some((23u32, 70i32))
+            assert sh_t_find_applied_slot(rt1.passes[pidx].applied_bindings, "depthtex0") == .Some(16u32)
+            assert sh_t_find_applied_slot(rt1.passes[pidx].applied_bindings, "shadowtex0") == .Some(23u32)
+            let found_lsu: bool = false
+            let li: u64 = 0u64
+            while li < rt1.passes[pidx].layout_shadow_units.len() {
+                let lsu: LayoutShadowUnit = rt1.passes[pidx].layout_shadow_units[li]
+                assert lsu.unit != 16u32
+                if lsu.shadow_idx == 0u8 && lsu.unit == 23u32 && lsu.is_pcf {
+                    found_lsu = true
+                }
+                li += 1u64
+            }
+            assert found_lsu
+        } else {
+            assert false
+        }
+        ShaderPassRuntime.destroy(mut rt1)
+    }
+    assert gl_api.mock_gl_is_clean(m1)
+}

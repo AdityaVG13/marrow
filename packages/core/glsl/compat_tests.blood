@@ -1724,3 +1724,111 @@ test "compat inject_alpha_test ignores commented layout locations and accepts pr
     assert inject_alpha_test(dup_q, gt_t) == dup_q
 }
 
+test "compat alpha test ignores location zero inside arithmetic expression" {
+    let gt_t: PassAlphaTest = PassAlphaTest { pass: "gbuffers_terrain", func: .Greater, reference: 0.5f32 }
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("#version 450 core\n")
+    b.push_str("layout(location = 0 + 1) out highp vec4 aux;\n")
+    b.push_str("layout(location = 0 ")
+    b.push_str(tc_blk("c"))
+    b.push_str(" + 1) out vec4 aux2;\n")
+    b.push_str("layout(location = 0 ")
+    b.push_str(tc_blk("ok"))
+    b.push_str(" , index = 1) out vec4 color;\n")
+    b.push_str("void main() { aux = vec4(0.0); aux2 = vec4(0.0); color = vec4(1.0); }\n")
+    let out: str = inject_alpha_test(bytes_buf_to_str(b), gt_t)
+    assert out.contains("if (!(color.a > alphaTestRef)) discard;")
+    assert !out.contains("aux.a")
+    assert !out.contains("aux2.a")
+    assert inject_alpha_test(out, gt_t) == out
+
+    let only_expr: str = "#version 450 core\nlayout(location = 0 + 1) out highp vec4 aux;\nvoid main() { aux = vec4(0.0); }\n"
+    assert inject_alpha_test(only_expr, gt_t) == only_expr
+}
+
+test "compat fallback declares PBR-guarded stage varyings used outside guard" {
+    let opts: UpgradeOpts = tc_opts(330u16, true, false)
+
+    // 1. Bliss-style all_solid vertex & fragment shaders: FlatNormals is declared only inside
+    // #ifdef MC_NORMAL_MAP while assigned/read outside; tangent, at_tangent, and normals stay guarded.
+    let v_src: str = "#version 120\n"
+        .concat("#ifdef POM\n#define MC_NORMAL_MAP\n#endif\n")
+        .concat("varying vec4 normalMat;\n")
+        .concat("#ifdef MC_NORMAL_MAP\n")
+        .concat("\tvarying vec4 tangent;\n")
+        .concat("\tattribute vec4 at_tangent;\n")
+        .concat("\tvarying vec3 FlatNormals;\n")
+        .concat("#endif\n")
+        .concat("void main() {\n")
+        .concat("\t#ifdef MC_NORMAL_MAP\n\t\ttangent = at_tangent;\n\t#endif\n")
+        .concat("\tnormalMat = vec4(0.0, 1.0, 0.0, 1.0);\n")
+        .concat("\tFlatNormals = normalMat.xyz;\n")
+        .concat("\tgl_Position = vec4(FlatNormals, 1.0);\n")
+        .concat("}\n")
+    let f_src: str = "#version 120\n"
+        .concat("#ifdef POM\n#define MC_NORMAL_MAP\n#endif\n")
+        .concat("#ifdef MC_NORMAL_MAP\n")
+        .concat("\tuniform sampler2D normals;\n")
+        .concat("\tvarying vec4 tangent;\n")
+        .concat("\tvarying vec3 FlatNormals;\n")
+        .concat("#endif\n")
+        .concat("void main() {\n")
+        .concat("\t#if defined WORLD && defined MC_NORMAL_MAP\n")
+        .concat("\t\tgl_FragData[0] = texture2D(normals, tangent.xy);\n")
+        .concat("\t#endif\n")
+        .concat("\tgl_FragData[1] = vec4(FlatNormals * 0.5 + 0.5, 1.0);\n")
+        .concat("}\n")
+
+    let rv: UpgradeResult = upgrade_to_core_for_stage(v_src, "gbuffers_terrain", .Vertex, opts)
+    let rf: UpgradeResult = upgrade_to_core_for_stage(f_src, "gbuffers_terrain", .Fragment, opts)
+    // MC_NORMAL_MAP remains opt-in (only the shader's own conditional #ifdef POM define remains).
+    assert !rv.source.contains("#ifndef MC_NORMAL_MAP\n#define MC_NORMAL_MAP\n#endif\n")
+    assert !rf.source.contains("#ifndef MC_NORMAL_MAP\n#define MC_NORMAL_MAP\n#endif\n")
+    let v_fb: str = "#ifndef MC_NORMAL_MAP\nout vec3 FlatNormals;\n#endif\n"
+    let f_fb: str = "#ifndef MC_NORMAL_MAP\nin vec3 FlatNormals;\n#endif\n"
+    assert rv.source.contains(v_fb)
+    assert rf.source.contains(f_fb)
+    // Fallback sits AFTER the conditional #define MC_NORMAL_MAP block so POM never causes redefinition.
+    assert tc_find(rv.source, v_fb) > tc_find(rv.source, "#ifdef POM\n#define MC_NORMAL_MAP\n#endif")
+    assert tc_find(rf.source, f_fb) > tc_find(rf.source, "#ifdef POM\n#define MC_NORMAL_MAP\n#endif")
+    // Strictly guarded variables are not duplicated.
+    assert !rv.source.contains("#ifndef MC_NORMAL_MAP\nout vec4 tangent;")
+    assert !rv.source.contains("at_tangent;\n#endif\n")
+    assert !rf.source.contains("#ifndef MC_NORMAL_MAP\nin vec4 tangent;")
+    assert !rf.source.contains("#ifndef MC_NORMAL_MAP\nuniform sampler2D normals;")
+    // Idempotent on repeat upgrade.
+    let rv2: UpgradeResult = upgrade_to_core_for_stage(rv.source, "gbuffers_terrain", .Vertex, opts)
+    let rf2: UpgradeResult = upgrade_to_core_for_stage(rf.source, "gbuffers_terrain", .Fragment, opts)
+    assert !rv2.changed && rv2.source == rv.source
+    assert !rf2.changed && rf2.source == rf.source
+
+    // 2. Opt-in MC_NORMAL_MAP emits the macro and does not insert a fallback block.
+    let n_on: PbrMapMacros = PbrMapMacros { normal_map: true, specular_map: false }
+    let rvon: UpgradeResult = upgrade_to_core_with_pbr(v_src, .Vertex, opts, .Block, n_on)
+    assert rvon.source.contains("#ifndef MC_NORMAL_MAP\n#define MC_NORMAL_MAP\n#endif\n")
+    assert !rvon.source.contains(v_fb)
+
+    // 3. Existing #else declaration, local/param shadowing, member access, and unconditional #define do not emit fallbacks.
+    let else_ok: str = "#version 120\n#ifdef MC_NORMAL_MAP\nvarying vec3 fn;\n#else\nvarying vec3 fn;\n#endif\nvoid main() { fn = vec3(1.0); }\n"
+    assert !upgrade_to_core(else_ok, .Vertex, opts).source.contains("#ifndef MC_NORMAL_MAP")
+
+    let shadow_ok: str = "#version 120\nstruct S { vec3 fn; };\n#ifdef MC_NORMAL_MAP\nvarying vec3 fn;\n#endif\nvec3 helper(vec3 fn) { return fn; }\nvoid main() { S s; vec3 a = s.fn; vec3 fn = vec3(1.0); gl_Position = vec4(a + fn + helper(a), 1.0); }\n"
+    assert !upgrade_to_core(shadow_ok, .Vertex, opts).source.contains("#ifndef MC_NORMAL_MAP")
+
+    let uncond_def: str = "#version 120\n#define MC_NORMAL_MAP\n#ifdef MC_NORMAL_MAP\nvarying vec3 fn;\n#endif\nvoid main() { fn = vec3(1.0); }\n"
+    assert !upgrade_to_core(uncond_def, .Vertex, opts).source.contains("#ifndef MC_NORMAL_MAP")
+
+    // 4. Existing #else without declaration receives the fallback directly inside #else (and stays idempotent).
+    let else_miss: str = "#version 120\n#ifdef MC_NORMAL_MAP\nvarying vec3 fn;\n#else\nconst float K = 1.0;\n#endif\nvoid main() { fn = vec3(1.0); }\n"
+    let rem: UpgradeResult = upgrade_to_core(else_miss, .Vertex, opts)
+    assert rem.source.contains("#else\nout vec3 fn;\nconst float K = 1.0;")
+    assert !upgrade_to_core(rem.source, .Vertex, opts).changed
+
+    // 5. MC_SPECULAR_MAP preserves interpolation qualifiers, array suffix, and picks only used declarators.
+    let spec_src: str = "#version 120\n#if defined(MC_SPECULAR_MAP)\nflat varying ivec2 SpecId[2];\nvarying vec3 Kept, Hoisted;\n#endif\nvoid main() { gl_FragData[0] = vec4(Hoisted, float(SpecId[0].x)); }\n"
+    let rs: UpgradeResult = upgrade_to_core(spec_src, .Fragment, opts)
+    assert rs.source.contains("#ifndef MC_SPECULAR_MAP\nflat in ivec2 SpecId[2];\nin vec3 Hoisted;\n#endif\n")
+    assert !rs.source.contains("Kept;\n#endif")
+    assert !upgrade_to_core(rs.source, .Fragment, opts).changed
+}
+
