@@ -1193,26 +1193,36 @@ uint32_t msys_gl_create_ui_vao(uint32_t vbo) {
 
     g_gl.BindVertexArray(vao);
     g_gl.BindBuffer(GL_ARRAY_BUFFER, vbo);
-    /* 32-byte UiInstance layout:
+    /* 40-byte UiInstance layout:
      * loc 0: vec4 (x, y, w, h) at offset 0
      * loc 1: vec4 normalized u16 (u0, v0, u1, v1) at offset 16
      * loc 2: vec4 normalized u8 (rgba LE bytes) at offset 24
-     * loc 3: vec4 unnormalized u8 (radius_px, border_px, clip_idx, flags) at offset 28 */
+     * loc 3: vec4 unnormalized u8 (radius_px, border_px, clip_idx, flags) at offset 28
+     * loc 4: vec4 normalized u8 (rgba1 LE bytes: gradient/glint/shadow) at offset 32
+     * loc 5: vec4 unnormalized u8 (aux0, aux1, aux2, aux3) at offset 36 */
     g_gl.EnableVertexAttribArray(0);
-    g_gl.VertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, 32, (const void *)(uintptr_t)0);
+    g_gl.VertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, 40, (const void *)(uintptr_t)0);
     g_gl.VertexAttribDivisor(0, 1);
 
     g_gl.EnableVertexAttribArray(1);
-    g_gl.VertexAttribPointer(1, 4, GL_UNSIGNED_SHORT, GL_TRUE, 32, (const void *)(uintptr_t)16);
+    g_gl.VertexAttribPointer(1, 4, GL_UNSIGNED_SHORT, GL_TRUE, 40, (const void *)(uintptr_t)16);
     g_gl.VertexAttribDivisor(1, 1);
 
     g_gl.EnableVertexAttribArray(2);
-    g_gl.VertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, 32, (const void *)(uintptr_t)24);
+    g_gl.VertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, 40, (const void *)(uintptr_t)24);
     g_gl.VertexAttribDivisor(2, 1);
 
     g_gl.EnableVertexAttribArray(3);
-    g_gl.VertexAttribPointer(3, 4, GL_UNSIGNED_BYTE, GL_FALSE, 32, (const void *)(uintptr_t)28);
+    g_gl.VertexAttribPointer(3, 4, GL_UNSIGNED_BYTE, GL_FALSE, 40, (const void *)(uintptr_t)28);
     g_gl.VertexAttribDivisor(3, 1);
+
+    g_gl.EnableVertexAttribArray(4);
+    g_gl.VertexAttribPointer(4, 4, GL_UNSIGNED_BYTE, GL_TRUE, 40, (const void *)(uintptr_t)32);
+    g_gl.VertexAttribDivisor(4, 1);
+
+    g_gl.EnableVertexAttribArray(5);
+    g_gl.VertexAttribPointer(5, 4, GL_UNSIGNED_BYTE, GL_FALSE, 40, (const void *)(uintptr_t)36);
+    g_gl.VertexAttribDivisor(5, 1);
 
     g_gl.BindVertexArray((GLuint)prev_vao);
     g_gl.BindBuffer(GL_ARRAY_BUFFER, (GLuint)prev_vbo);
@@ -1225,10 +1235,10 @@ void msys_gl_draw_ui_instanced(
 ) {
     if (!g_gl.ready || vao == 0 || vbo == 0 || !instances || count <= 0) return;
     if (!g_gl.DrawArraysInstanced) return;
-    size_t max_count = instances_len / 32u;
+    size_t max_count = instances_len / 40u;
     size_t draw_count = (size_t)count < max_count ? (size_t)count : max_count;
     if (draw_count == 0) return;
-    size_t bytes = draw_count * 32u;
+    size_t bytes = draw_count * 40u;
 
     g_gl.BindBuffer(GL_ARRAY_BUFFER, vbo);
     g_gl.BufferData(GL_ARRAY_BUFFER, (GLsizeiptr)bytes, instances, GL_STREAM_DRAW);

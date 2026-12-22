@@ -1,0 +1,575 @@
+namespace enderio
+
+// Flat `CapacitorBankCluster` multiblock model collapsing any `N`-block connected
+// capacitor bank cube (e.g. 1,000 Vibrant blocks = 25B FE, 25M FE/t) into a single
+// cache-friendly flat record with exact 20-tick rolling I/O averages and exact
+// conservation on merge/split (zero lost or duplicated FE).
+
+/// Rolling window length (in server ticks = 1 second) for `avg_in_fe_t` and `avg_out_fe_t`.
+pub const CAPBANK_AVG_WINDOW: u64 = 20u64
+
+/// Per-block energy capacity for a Basic Capacitor Bank (`1,000,000 FE`).
+pub const CAPBANK_BASIC_CAP: i64 = 1_000_000i64
+/// Per-block max I/O rate for a Basic Capacitor Bank (`1,000 FE/t`).
+pub const CAPBANK_BASIC_IO: i64 = 1_000i64
+
+/// Per-block energy capacity for an Activated Capacitor Bank (`5,000,000 FE`).
+pub const CAPBANK_ACTIVATED_CAP: i64 = 5_000_000i64
+/// Per-block max I/O rate for an Activated Capacitor Bank (`5,000 FE/t`).
+pub const CAPBANK_ACTIVATED_IO: i64 = 5_000i64
+
+/// Per-block energy capacity for a Vibrant Capacitor Bank (`25,000,000 FE`).
+pub const CAPBANK_VIBRANT_CAP: i64 = 25_000_000i64
+/// Per-block max I/O rate for a Vibrant Capacitor Bank (`25,000 FE/t`).
+pub const CAPBANK_VIBRANT_IO: i64 = 25_000i64
+
+/// Capacitor Bank tier governing per-block capacity and per-tick I/O ceiling.
+@derive(Copy, Eq)
+pub enum BankTier {
+    /// Basic Capacitor Bank (`1M FE`, `1k FE/t` per block).
+    Basic,
+    /// Activated Capacitor Bank (`5M FE`, `5k FE/t` per block).
+    Activated,
+    /// Vibrant Capacitor Bank (`25M FE`, `25k FE/t` per block).
+    Vibrant,
+}
+
+/// Converts a `BankTier` to its compact discriminant (`0..2`).
+pub fn bank_tier_to_u8(tier: BankTier) -> u8 {
+    match tier {
+        .Basic => 0u8,
+        .Activated => 1u8,
+        .Vibrant => 2u8,
+    }
+}
+
+/// Decodes a `BankTier` from its compact discriminant (`0..2`).
+pub fn bank_tier_from_u8(raw: u8) -> Option<BankTier> {
+    match raw {
+        0u8 => .Some(.Basic),
+        1u8 => .Some(.Activated),
+        2u8 => .Some(.Vibrant),
+        _ => .None,
+    }
+}
+
+/// Returns the canonical block ID for `tier`.
+pub fn bank_tier_id(tier: BankTier) -> u32 {
+    match tier {
+        .Basic => ID_CAPBANK_BASIC,
+        .Activated => ID_CAPBANK_ACTIVATED,
+        .Vibrant => ID_CAPBANK_VIBRANT,
+    }
+}
+
+/// Returns the per-block energy capacity (FE) for `tier`.
+pub fn bank_tier_cap(tier: BankTier) -> i64 {
+    match tier {
+        .Basic => CAPBANK_BASIC_CAP,
+        .Activated => CAPBANK_ACTIVATED_CAP,
+        .Vibrant => CAPBANK_VIBRANT_CAP,
+    }
+}
+
+/// Returns the per-block maximum I/O rate (FE/t) for `tier`.
+pub fn bank_tier_io(tier: BankTier) -> i64 {
+    match tier {
+        .Basic => CAPBANK_BASIC_IO,
+        .Activated => CAPBANK_ACTIVATED_IO,
+        .Vibrant => CAPBANK_VIBRANT_IO,
+    }
+}
+
+priv fn sat_mul_pos_i64(count: u32, per_block: i64) -> i64 {
+    if count == 0u32 || per_block <= 0i64 {
+        return 0i64
+    }
+    let c: i64 = count.to_i64()
+    if c > resource.I64_MAX / per_block {
+        resource.I64_MAX
+    } else {
+        c * per_block
+    }
+}
+
+priv fn clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+/// Exact 64x64 / 64 Euclidean division `(quot, rem)` for `a * b / d` when `0 < d` and `b <= d`.
+/// Never overflows `u64` and allocates zero heap memory.
+@overflow(wrap)
+priv fn mul_div_rem_u64(a: u64, b: u64, d: u64) -> (u64, u64) {
+    if a == 0u64 || b == 0u64 {
+        return (0u64, 0u64)
+    }
+    if b == d {
+        return (a, 0u64)
+    }
+    let a0: u64 = a & 0xFFFF_FFFFu64
+    let a1: u64 = a >> 32u64
+    let b0: u64 = b & 0xFFFF_FFFFu64
+    let b1: u64 = b >> 32u64
+    let p00: u64 = a0 * b0
+    let p01: u64 = a0 * b1
+    let p10: u64 = a1 * b0
+    let p11: u64 = a1 * b1
+    let mid: u64 = (p00 >> 32u64) + (p01 & 0xFFFF_FFFFu64) + (p10 & 0xFFFF_FFFFu64)
+    let lo: u64 = (p00 & 0xFFFF_FFFFu64) | (mid << 32u64)
+    let hi: u64 = p11 + (p01 >> 32u64) + (p10 >> 32u64) + (mid >> 32u64)
+
+    let rem: u64 = hi
+    let quot: u64 = 0u64
+    let bit: u64 = 64u64
+    while bit > 0u64 {
+        bit -= 1u64
+        let top: u64 = rem >> 63u64
+        let next_bit: u64 = (lo >> bit) & 1u64
+        rem = (rem << 1u64) | next_bit
+        if top != 0u64 || rem >= d {
+            rem = rem - d
+            quot = quot | (1u64 << bit)
+        }
+    }
+    (quot, rem)
+}
+
+/// Partitions `total_energy` proportionally across `counts` using exact largest-remainder
+/// (Hamilton) rounding, writing results into `out[0..counts.len()]` with zero heap allocation.
+///
+/// Guarantees:
+/// - `sum(out[0..counts.len()]) == total_energy` (zero FE lost or duplicated).
+/// - `counts[i] == 0` implies `out[i] == 0`.
+/// - `|out[i] - total_energy * counts[i] / sum(counts)| < 1`.
+/// - If `total_energy <= sum(counts) * tier_cap`, then `out[i] <= counts[i] * tier_cap` for all `i`.
+///
+/// Returns `false` if `total_energy < 0`, `out.len() < counts.len()`, or
+/// `total_energy > 0` while `sum(counts) == 0`.
+pub fn split_energy_proportional(total_energy: i64, counts: [u32], mut out: [i64]) -> bool {
+    let n: u64 = counts.len()
+    if total_energy < 0i64 || out.len() < n {
+        return false
+    }
+    let total_count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        total_count += counts[i].to_u64()
+        i += 1u64
+    }
+    if total_count == 0u64 {
+        if total_energy > 0i64 {
+            return false
+        }
+        i = 0u64
+        while i < n {
+            out[i] = 0i64
+            i += 1u64
+        }
+        return true
+    }
+
+    let e_u64: u64 = total_energy.to_u64()
+    let distributed: u64 = 0u64
+    i = 0u64
+    while i < n {
+        let c: u64 = counts[i].to_u64()
+        if c == 0u64 {
+            out[i] = 0i64
+        } else {
+            let (q, _r): (u64, u64) = mul_div_rem_u64(e_u64, c, total_count)
+            out[i] = q.to_i64()
+            distributed += q
+        }
+        i += 1u64
+    }
+
+    let leftover: u64 = e_u64 - distributed
+    let has_prev: bool = false
+    let prev_rem: u64 = 0u64
+    let prev_idx: u64 = 0u64
+    while leftover > 0u64 {
+        let found: bool = false
+        let best_rem: u64 = 0u64
+        let best_idx: u64 = 0u64
+        i = 0u64
+        while i < n {
+            let c: u64 = counts[i].to_u64()
+            if c > 0u64 {
+                let (_q, r): (u64, u64) = mul_div_rem_u64(e_u64, c, total_count)
+                let skip: bool = has_prev && (r > prev_rem || (r == prev_rem && i <= prev_idx))
+                if !skip {
+                    if !found || r > best_rem || (r == best_rem && i < best_idx) {
+                        found = true
+                        best_rem = r
+                        best_idx = i
+                    }
+                }
+            }
+            i += 1u64
+        }
+        if !found {
+            return false
+        }
+        out[best_idx] = out[best_idx] + 1i64
+        has_prev = true
+        prev_rem = best_rem
+        prev_idx = best_idx
+        leftover -= 1u64
+    }
+    true
+}
+
+/// Allocating convenience wrapper around `split_energy_proportional` returning `Option<Vec<i64>>`.
+pub fn split_energy_proportional_vec(total_energy: i64, counts: [u32]) -> Option<Vec<i64>> {
+    let out: Vec<i64> = Vec.filled<i64>(counts.len(), 0i64)
+    let view: [i64] = out.view_of_mut()
+    if !split_energy_proportional(total_energy, counts, mut view) {
+        return .None
+    }
+    .Some(move out)
+}
+
+/// Redstone input level passed to gated capacitor bank energy transfers.
+@derive(Copy, Eq)
+pub enum SignalState {
+    /// No redstone signal present.
+    Low,
+    /// Active redstone signal present.
+    High,
+}
+
+/// Single flat cluster record representing an entire connected Capacitor Bank multiblock.
+@derive(Eq)
+pub struct CapacitorBankCluster {
+    /// Unique cluster identifier within its owning pool or world.
+    pub id: u32
+    /// Tier shared by all blocks in this cluster.
+    pub tier: BankTier
+    /// Number of connected capacitor bank blocks collapsed into this cluster.
+    pub block_count: u32
+    /// Total currently stored energy (FE), always in `[0, capacity]`.
+    pub energy: i64
+    /// Total pooled capacity (`block_count * bank_tier_cap(tier)`, saturating at `I64_MAX`).
+    pub capacity: i64
+    /// Maximum energy accepted per tick (FE/t), clamped to `[0, block_count * bank_tier_io(tier)]`.
+    pub max_in: i64
+    /// Maximum energy extracted per tick (FE/t), clamped to `[0, block_count * bank_tier_io(tier)]`.
+    pub max_out: i64
+    /// Energy accepted during the current in-progress tick.
+    pub tick_in: i64
+    /// Energy extracted during the current in-progress tick.
+    pub tick_out: i64
+    /// 20-tick rolling history of per-tick accepted FE deltas.
+    pub in_ring: [i64; 20]
+    /// 20-tick rolling history of per-tick extracted FE deltas.
+    pub out_ring: [i64; 20]
+    /// Next write index (`0..19`) into `in_ring` and `out_ring`.
+    pub ring_cursor: u8
+    /// Number of valid populated ticks (`0..=20`) in `in_ring` and `out_ring`.
+    pub ring_filled: u8
+    /// Mean accepted FE/t across the populated `ring_filled` window (`0` when empty).
+    pub avg_in_fe_t: i64
+    /// Mean extracted FE/t across the populated `ring_filled` window (`0` when empty).
+    pub avg_out_fe_t: i64
+    /// Redstone mode gating energy insertion.
+    pub input_rs: RedstoneMode
+    /// Redstone mode gating energy extraction.
+    pub output_rs: RedstoneMode
+    /// Packed 6-face default I/O configuration (`4 bits x 6 faces`).
+    pub io_config: u32
+}
+
+/// Creates an empty `CapacitorBankCluster` of `block_count` connected blocks of `tier`.
+pub fn CapacitorBankCluster.new(id: u32, tier: BankTier, block_count: u32) -> CapacitorBankCluster {
+    let cap: i64 = sat_mul_pos_i64(block_count, bank_tier_cap(tier))
+    let io: i64 = sat_mul_pos_i64(block_count, bank_tier_io(tier))
+    CapacitorBankCluster {
+        id: id,
+        tier: tier,
+        block_count: block_count,
+        energy: 0i64,
+        capacity: cap,
+        max_in: io,
+        max_out: io,
+        tick_in: 0i64,
+        tick_out: 0i64,
+        in_ring: [0i64; 20],
+        out_ring: [0i64; 20],
+        ring_cursor: 0u8,
+        ring_filled: 0u8,
+        avg_in_fe_t: 0i64,
+        avg_out_fe_t: 0i64,
+        input_rs: .Ignore,
+        output_rs: .Ignore,
+        io_config: io_config_default(),
+    }
+}
+
+/// Creates a `CapacitorBankCluster` pre-filled with `initial_energy` clamped to `[0, capacity]`.
+pub fn CapacitorBankCluster.with_energy(
+    id: u32,
+    tier: BankTier,
+    block_count: u32,
+    initial_energy: i64,
+) -> CapacitorBankCluster {
+    let c: CapacitorBankCluster = CapacitorBankCluster.new(id, tier, block_count)
+    c.energy = clamp_i64(initial_energy, 0i64, c.capacity)
+    c
+}
+
+/// Returns the structural maximum per-tick I/O ceiling (`block_count * bank_tier_io(tier)`).
+pub fn CapacitorBankCluster.max_tier_io(c: CapacitorBankCluster) -> i64 {
+    sat_mul_pos_i64(c.block_count, bank_tier_io(c.tier))
+}
+
+/// Configures `max_in` and `max_out` per-tick limits, each clamped to `[0, max_tier_io(c)]`.
+pub fn CapacitorBankCluster.set_limits(mut c: CapacitorBankCluster, max_in: i64, max_out: i64) {
+    let ceil_io: i64 = CapacitorBankCluster.max_tier_io(c)
+    c.max_in = clamp_i64(max_in, 0i64, ceil_io)
+    c.max_out = clamp_i64(max_out, 0i64, ceil_io)
+}
+
+/// Inserts up to `amount` FE into `c`, honoring `max_in` for the current tick and `capacity`.
+///
+/// Returns the accepted FE amount. When `simulate` is `true`, `c` is never mutated.
+pub fn CapacitorBankCluster.insert_energy(
+    mut c: CapacitorBankCluster,
+    amount: i64,
+    simulate: bool,
+) -> i64 {
+    if amount <= 0i64 || c.energy >= c.capacity {
+        return 0i64
+    }
+    let rem_in: i64 = if c.tick_in >= c.max_in { 0i64 } else { c.max_in - c.tick_in }
+    if rem_in <= 0i64 {
+        return 0i64
+    }
+    let space: i64 = c.capacity - c.energy
+    let cap_lim: i64 = if rem_in < space { rem_in } else { space }
+    let take: i64 = if amount < cap_lim { amount } else { cap_lim }
+    if !simulate && take > 0i64 {
+        c.energy += take
+        c.tick_in += take
+    }
+    take
+}
+
+/// Extracts up to `amount` FE from `c`, honoring `max_out` for the current tick and stored `energy`.
+///
+/// Returns the extracted FE amount. When `simulate` is `true`, `c` is never mutated.
+pub fn CapacitorBankCluster.extract_energy(
+    mut c: CapacitorBankCluster,
+    amount: i64,
+    simulate: bool,
+) -> i64 {
+    if amount <= 0i64 || c.energy <= 0i64 {
+        return 0i64
+    }
+    let rem_out: i64 = if c.tick_out >= c.max_out { 0i64 } else { c.max_out - c.tick_out }
+    if rem_out <= 0i64 {
+        return 0i64
+    }
+    let avail: i64 = if rem_out < c.energy { rem_out } else { c.energy }
+    let take: i64 = if amount < avail { amount } else { avail }
+    if !simulate && take > 0i64 {
+        c.energy -= take
+        c.tick_out += take
+    }
+    take
+}
+
+/// Inserts energy only when `c.input_rs` permits under redstone `signal`.
+pub fn CapacitorBankCluster.insert_energy_gated(
+    mut c: CapacitorBankCluster,
+    amount: i64,
+    signal: SignalState,
+    simulate: bool,
+) -> i64 {
+    let powered: bool = signal == .High
+    if !redstone_allows(c.input_rs, powered) {
+        return 0i64
+    }
+    CapacitorBankCluster.insert_energy(mut c, amount, simulate)
+}
+
+/// Extracts energy only when `c.output_rs` permits under redstone `signal`.
+pub fn CapacitorBankCluster.extract_energy_gated(
+    mut c: CapacitorBankCluster,
+    amount: i64,
+    signal: SignalState,
+    simulate: bool,
+) -> i64 {
+    let powered: bool = signal == .High
+    if !redstone_allows(c.output_rs, powered) {
+        return 0i64
+    }
+    CapacitorBankCluster.extract_energy(mut c, amount, simulate)
+}
+
+/// Recomputes `avg_in_fe_t` and `avg_out_fe_t` from the 20-tick rolling rings.
+pub fn CapacitorBankCluster.recompute_averages(mut c: CapacitorBankCluster) {
+    let filled: u64 = c.ring_filled.to_u64()
+    if filled == 0u64 {
+        c.avg_in_fe_t = 0i64
+        c.avg_out_fe_t = 0i64
+        return
+    }
+    let count: u64 = if filled > CAPBANK_AVG_WINDOW { CAPBANK_AVG_WINDOW } else { filled }
+    let sum_in: i64 = 0i64
+    let sum_out: i64 = 0i64
+    let i: u64 = 0u64
+    while i < count {
+        sum_in = resource.sat_add_i64(sum_in, c.in_ring[i])
+        sum_out = resource.sat_add_i64(sum_out, c.out_ring[i])
+        i += 1u64
+    }
+    let denom: i64 = count.to_i64()
+    c.avg_in_fe_t = sum_in / denom
+    c.avg_out_fe_t = sum_out / denom
+}
+
+/// Finalizes the current tick, committing `tick_in`/`tick_out` into the 20-tick rolling
+/// averages and resetting per-tick transfer counters to zero.
+pub fn CapacitorBankCluster.end_tick(mut c: CapacitorBankCluster) {
+    let idx: u64 = c.ring_cursor.to_u64() % CAPBANK_AVG_WINDOW
+    c.in_ring[idx] = c.tick_in
+    c.out_ring[idx] = c.tick_out
+    c.ring_cursor = ((idx + 1u64) % CAPBANK_AVG_WINDOW).to_u8()
+    if c.ring_filled.to_u64() < CAPBANK_AVG_WINDOW {
+        c.ring_filled = (c.ring_filled.to_u64() + 1u64).to_u8()
+    }
+    c.tick_in = 0i64
+    c.tick_out = 0i64
+    CapacitorBankCluster.recompute_averages(mut c)
+}
+
+/// Merges two same-tier `CapacitorBankCluster`s into one, preserving total energy and
+/// per-tick limits/counters. Returns `.None` if tiers differ or `block_count` overflows `u32`.
+pub fn CapacitorBankCluster.merge(
+    a: CapacitorBankCluster,
+    b: CapacitorBankCluster,
+) -> Option<CapacitorBankCluster> {
+    if !(a.tier == b.tier) {
+        return .None
+    }
+    let total_blocks_u64: u64 = a.block_count.to_u64() + b.block_count.to_u64()
+    if total_blocks_u64 > 0xFFFF_FFFFu64 {
+        return .None
+    }
+    let total_blocks: u32 = total_blocks_u64.to_u32()
+    let cap: i64 = sat_mul_pos_i64(total_blocks, bank_tier_cap(a.tier))
+    let io_ceil: i64 = sat_mul_pos_i64(total_blocks, bank_tier_io(a.tier))
+    let energy: i64 = clamp_i64(resource.sat_add_i64(a.energy, b.energy), 0i64, cap)
+    let max_in: i64 = clamp_i64(resource.sat_add_i64(a.max_in, b.max_in), 0i64, io_ceil)
+    let max_out: i64 = clamp_i64(resource.sat_add_i64(a.max_out, b.max_out), 0i64, io_ceil)
+    let tick_in: i64 = clamp_i64(resource.sat_add_i64(a.tick_in, b.tick_in), 0i64, max_in)
+    let tick_out: i64 = clamp_i64(resource.sat_add_i64(a.tick_out, b.tick_out), 0i64, max_out)
+    let merged_filled: u8 = if a.ring_filled >= b.ring_filled { a.ring_filled } else { b.ring_filled }
+    let in_ring: [i64; 20] = [0i64; 20]
+    let out_ring: [i64; 20] = [0i64; 20]
+    let i: u64 = 0u64
+    while i < CAPBANK_AVG_WINDOW {
+        let va_in: i64 = if i < a.ring_filled.to_u64() { a.in_ring[i] } else { 0i64 }
+        let vb_in: i64 = if i < b.ring_filled.to_u64() { b.in_ring[i] } else { 0i64 }
+        let va_out: i64 = if i < a.ring_filled.to_u64() { a.out_ring[i] } else { 0i64 }
+        let vb_out: i64 = if i < b.ring_filled.to_u64() { b.out_ring[i] } else { 0i64 }
+        in_ring[i] = resource.sat_add_i64(va_in, vb_in)
+        out_ring[i] = resource.sat_add_i64(va_out, vb_out)
+        i += 1u64
+    }
+    let out: CapacitorBankCluster = CapacitorBankCluster {
+        id: a.id,
+        tier: a.tier,
+        block_count: total_blocks,
+        energy: energy,
+        capacity: cap,
+        max_in: max_in,
+        max_out: max_out,
+        tick_in: tick_in,
+        tick_out: tick_out,
+        in_ring: in_ring,
+        out_ring: out_ring,
+        ring_cursor: a.ring_cursor % CAPBANK_AVG_WINDOW.to_u8(),
+        ring_filled: merged_filled,
+        avg_in_fe_t: 0i64,
+        avg_out_fe_t: 0i64,
+        input_rs: a.input_rs,
+        output_rs: a.output_rs,
+        io_config: a.io_config,
+    }
+    CapacitorBankCluster.recompute_averages(mut out)
+    .Some(move out)
+}
+
+/// Splits `c`'s stored energy proportionally across sub-cluster block `counts` into `out`.
+/// Zero heap allocation; see `split_energy_proportional` for exact conservation guarantees.
+pub fn CapacitorBankCluster.split(
+    c: CapacitorBankCluster,
+    counts: [u32],
+    mut out: [i64],
+) -> bool {
+    split_energy_proportional(c.energy, counts, mut out)
+}
+
+/// Flat contiguous collection of `CapacitorBankCluster` records.
+pub struct CapacitorBankPool {
+    /// Active capacitor bank clusters.
+    pub clusters: Vec<CapacitorBankCluster>
+    /// Next monotonically assigned cluster ID.
+    pub next_id: u32
+}
+
+/// Creates an empty `CapacitorBankPool` pre-reserved for `cap` clusters.
+pub fn CapacitorBankPool.new(cap: u64) -> CapacitorBankPool {
+    CapacitorBankPool {
+        clusters: Vec.with_capacity<CapacitorBankCluster>(cap),
+        next_id: 1u32,
+    }
+}
+
+/// Returns the number of clusters in `pool`.
+pub fn CapacitorBankPool.len(pool: CapacitorBankPool) -> u64 {
+    pool.clusters.len()
+}
+
+/// Appends a new cluster of `block_count` blocks of `tier` with `initial_energy` and returns its index.
+pub fn CapacitorBankPool.add(
+    mut pool: CapacitorBankPool,
+    tier: BankTier,
+    block_count: u32,
+    initial_energy: i64,
+) -> u64 {
+    let idx: u64 = pool.clusters.len()
+    let id: u32 = pool.next_id
+    pool.next_id += 1u32
+    pool.clusters.push(CapacitorBankCluster.with_energy(id, tier, block_count, initial_energy))
+    idx
+}
+
+/// Finalizes the current tick for every cluster in `pool` (zero heap allocation).
+pub fn CapacitorBankPool.end_tick_all(mut pool: CapacitorBankPool) {
+    let n: u64 = pool.clusters.len()
+    let i: u64 = 0u64
+    while i < n {
+        CapacitorBankCluster.end_tick(mut pool.clusters[i])
+        i += 1u64
+    }
+}
+
+/// Returns the saturating sum of stored FE across all clusters in `pool`.
+pub fn CapacitorBankPool.total_energy(pool: CapacitorBankPool) -> i64 {
+    let sum: i64 = 0i64
+    let n: u64 = pool.clusters.len()
+    let i: u64 = 0u64
+    while i < n {
+        sum = resource.sat_add_i64(sum, pool.clusters[i].energy)
+        i += 1u64
+    }
+    sum
+}

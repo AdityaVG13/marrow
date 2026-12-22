@@ -1,0 +1,400 @@
+namespace enderio
+
+// Capacitors and exact Ender IO linear/quadratic scaling (`NaN`-safe).
+
+/// Base capacitor level when no capacitor is installed.
+pub const CAP_LEVEL_NONE: f32 = 0.0f32
+/// Exact base level for a Basic Capacitor.
+pub const CAP_LEVEL_BASIC: f32 = 1.0f32
+/// Exact base level for a Double-Layer Capacitor.
+pub const CAP_LEVEL_DOUBLE_LAYER: f32 = 2.0f32
+/// Exact base level for an Octadic Capacitor.
+pub const CAP_LEVEL_OCTADIC: f32 = 3.0f32
+/// Minimum clamped level for a Loot Capacitor.
+pub const CAP_LEVEL_LOOT_MIN: f32 = 0.5f32
+/// Maximum clamped level for a Loot Capacitor.
+pub const CAP_LEVEL_LOOT_MAX: f32 = 4.5f32
+/// Default base level used by `scale_capacitor(CapKind.Loot, _)` when no custom roll is supplied.
+pub const CAP_LEVEL_LOOT_DEFAULT: f32 = 1.5f32
+/// Upper bound accepted by `scale_linear` and `scale_quad` to prevent non-finite blowup.
+pub const CAP_SCALE_LEVEL_MAX: f32 = 8.0f32
+
+/// Capacitor tier installed in a machine slot.
+@derive(Copy, Eq)
+pub enum CapKind {
+    /// No capacitor installed (`0.0`).
+    None,
+    /// Basic Capacitor (`1.0`).
+    Basic,
+    /// Double-Layer Capacitor (`2.0`).
+    DoubleLayer,
+    /// Octadic Capacitor (`3.0`).
+    Octadic,
+    /// Procedural Loot Capacitor (`0.5..=4.5`).
+    Loot,
+}
+
+/// Converts a `CapKind` to its byte discriminant (`0..4`).
+pub fn cap_kind_to_u8(kind: CapKind) -> u8 {
+    match kind {
+        .None => 0u8,
+        .Basic => 1u8,
+        .DoubleLayer => 2u8,
+        .Octadic => 3u8,
+        .Loot => 4u8,
+    }
+}
+
+/// Decodes a `CapKind` from its byte discriminant (`0..4`).
+pub fn cap_kind_from_u8(raw: u8) -> Option<CapKind> {
+    match raw {
+        0u8 => .Some(.None),
+        1u8 => .Some(.Basic),
+        2u8 => .Some(.DoubleLayer),
+        3u8 => .Some(.Octadic),
+        4u8 => .Some(.Loot),
+        _ => .None,
+    }
+}
+
+/// Returns the canonical item ID for `kind`.
+pub fn cap_kind_id(kind: CapKind) -> u32 {
+    match kind {
+        .None => ID_CAP_NONE,
+        .Basic => ID_CAP_BASIC,
+        .DoubleLayer => ID_CAP_DOUBLE_LAYER,
+        .Octadic => ID_CAP_OCTADIC,
+        .Loot => ID_CAP_LOOT,
+    }
+}
+
+/// Machine attribute key queried when scaling a capacitor or loot specialty.
+@derive(Copy, Eq)
+pub enum CapKey {
+    /// General unspecialized baseline.
+    General,
+    /// Internal energy buffer capacity (quadratic scaling).
+    EnergyCapacity,
+    /// Per-tick energy consumption rate (linear scaling).
+    EnergyUse,
+    /// Maximum per-tick energy I/O rate (quadratic scaling).
+    MaxIo,
+    /// Processing work speed multiplier (linear scaling).
+    Speed,
+    /// Generator burn rate and fuel efficiency (linear scaling).
+    BurnRate,
+    /// Powered spawner countdown rate (quadratic scaling).
+    SpawnSpeed,
+}
+
+/// Converts a `CapKey` to its byte discriminant (`0..6`).
+pub fn cap_key_to_u8(key: CapKey) -> u8 {
+    match key {
+        .General => 0u8,
+        .EnergyCapacity => 1u8,
+        .EnergyUse => 2u8,
+        .MaxIo => 3u8,
+        .Speed => 4u8,
+        .BurnRate => 5u8,
+        .SpawnSpeed => 6u8,
+    }
+}
+
+/// Decodes a `CapKey` from its byte discriminant (`0..6`).
+pub fn cap_key_from_u8(raw: u8) -> Option<CapKey> {
+    match raw {
+        0u8 => .Some(.General),
+        1u8 => .Some(.EnergyCapacity),
+        2u8 => .Some(.EnergyUse),
+        3u8 => .Some(.MaxIo),
+        4u8 => .Some(.Speed),
+        5u8 => .Some(.BurnRate),
+        6u8 => .Some(.SpawnSpeed),
+        _ => .None,
+    }
+}
+
+/// Precomputed dimensionless multipliers derived from an installed capacitor.
+@derive(Copy)
+pub struct CapStats {
+    /// Effective capacitor level (`0.0` none, `1.0` Basic, `2.0` Double-Layer, `3.0` Octadic, `0.5..=4.5` Loot).
+    pub base_level: f32
+    /// Work progress speed multiplier (`scale_linear`).
+    pub speed_mul: f32
+    /// Energy buffer capacity multiplier (`scale_quad`).
+    pub energy_cap_mul: f32
+    /// Per-tick energy draw multiplier (`scale_linear`).
+    pub energy_use_mul: f32
+    /// Maximum per-tick energy transfer multiplier (`scale_quad`).
+    pub max_io_mul: f32
+}
+
+/// Returns `CapStats` with every field set to `0.0` (no capacitor installed).
+pub fn cap_stats_zero() -> CapStats {
+    CapStats {
+        base_level: 0.0f32,
+        speed_mul: 0.0f32,
+        energy_cap_mul: 0.0f32,
+        energy_use_mul: 0.0f32,
+        max_io_mul: 0.0f32,
+    }
+}
+
+/// Clamps `level` into `[CAP_LEVEL_LOOT_MIN, CAP_LEVEL_LOOT_MAX]` (`0.5..=4.5`).
+/// `NaN` and values below `0.5` (including `-Inf`) return `0.5`; values above `4.5` (including `+Inf`) return `4.5`.
+pub fn clamp_loot_level(level: f32) -> f32 {
+    if !(level >= CAP_LEVEL_LOOT_MIN) {
+        return CAP_LEVEL_LOOT_MIN
+    }
+    if level > CAP_LEVEL_LOOT_MAX {
+        return CAP_LEVEL_LOOT_MAX
+    }
+    std.num.clamp<f32>(level, CAP_LEVEL_LOOT_MIN, CAP_LEVEL_LOOT_MAX)
+}
+
+priv fn clamp_scale_level(level: f32) -> f32 {
+    if !(level > 0.0f32) {
+        return 0.0f32
+    }
+    if level > CAP_SCALE_LEVEL_MAX {
+        return CAP_SCALE_LEVEL_MAX
+    }
+    level
+}
+
+priv fn finite_or_zero_f32(x: f32) -> f32 {
+    if std.f32.is_finite(x) { x } else { 0.0f32 }
+}
+
+/// `NaN`-safe linear capacitor scaling: `base * clamp(level, 0.0, 8.0)`.
+/// Non-finite `base` returns `0.0`. `Basic (1.0) -> base`, `DoubleLayer (2.0) -> 2*base`, `Octadic (3.0) -> 3*base`.
+pub fn scale_linear(base: f32, level: f32) -> f32 {
+    let b: f32 = finite_or_zero_f32(base)
+    let l: f32 = clamp_scale_level(level)
+    finite_or_zero_f32(b * l)
+}
+
+/// `NaN`-safe quadratic capacitor scaling: `base * l * l` where `l = clamp(level, 0.0, 8.0)`.
+/// Non-finite `base` returns `0.0`. `Basic (1.0) -> base`, `DoubleLayer (2.0) -> 4*base`, `Octadic (3.0) -> 9*base`.
+pub fn scale_quad(base: f32, level: f32) -> f32 {
+    let b: f32 = finite_or_zero_f32(base)
+    let l: f32 = clamp_scale_level(level)
+    finite_or_zero_f32(b * l * l)
+}
+
+/// Returns the canonical base level for `kind` (`0.0`, `1.0`, `2.0`, `3.0`, or `1.5` for default `Loot`).
+pub fn cap_kind_level(kind: CapKind) -> f32 {
+    match kind {
+        .None => CAP_LEVEL_NONE,
+        .Basic => CAP_LEVEL_BASIC,
+        .DoubleLayer => CAP_LEVEL_DOUBLE_LAYER,
+        .Octadic => CAP_LEVEL_OCTADIC,
+        .Loot => CAP_LEVEL_LOOT_DEFAULT,
+    }
+}
+
+/// Computes `CapStats` directly from a scalar capacitor `level` (`NaN`-safe).
+/// Levels `<= 0.0` or `NaN` yield `cap_stats_zero()`.
+pub fn cap_stats_from_level(level: f32) -> CapStats {
+    let l: f32 = clamp_scale_level(level)
+    if l <= 0.0f32 {
+        return cap_stats_zero()
+    }
+    CapStats {
+        base_level: l,
+        speed_mul: scale_linear(1.0f32, l),
+        energy_cap_mul: scale_quad(1.0f32, l),
+        energy_use_mul: scale_linear(1.0f32, l),
+        max_io_mul: scale_quad(1.0f32, l),
+    }
+}
+
+/// Returns the `CapStats` for capacitor tier `kind` evaluated for attribute `key`.
+///
+/// Exact canonical levels: `None = 0.0`, `Basic = 1.0`, `DoubleLayer = 2.0`, `Octadic = 3.0`.
+/// For `Loot`, returns default clamped stats (`1.5`) or applies a clamped specialty level for non-`General` keys.
+pub fn scale_capacitor(kind: CapKind, key: CapKey) -> CapStats {
+    match kind {
+        .None => cap_stats_zero(),
+        .Basic => cap_stats_from_level(CAP_LEVEL_BASIC),
+        .DoubleLayer => cap_stats_from_level(CAP_LEVEL_DOUBLE_LAYER),
+        .Octadic => cap_stats_from_level(CAP_LEVEL_OCTADIC),
+        .Loot => {
+            let base: f32 = clamp_loot_level(CAP_LEVEL_LOOT_DEFAULT)
+            let spec: f32 = clamp_loot_level(2.5f32)
+            let st: CapStats = cap_stats_from_level(base)
+            match key {
+                .General => st,
+                .EnergyCapacity => CapStats {
+                    base_level: base,
+                    speed_mul: st.speed_mul,
+                    energy_cap_mul: scale_quad(1.0f32, spec),
+                    energy_use_mul: st.energy_use_mul,
+                    max_io_mul: st.max_io_mul,
+                },
+                .EnergyUse => CapStats {
+                    base_level: base,
+                    speed_mul: st.speed_mul,
+                    energy_cap_mul: st.energy_cap_mul,
+                    energy_use_mul: scale_linear(1.0f32, spec),
+                    max_io_mul: st.max_io_mul,
+                },
+                .MaxIo => CapStats {
+                    base_level: base,
+                    speed_mul: st.speed_mul,
+                    energy_cap_mul: st.energy_cap_mul,
+                    energy_use_mul: st.energy_use_mul,
+                    max_io_mul: scale_quad(1.0f32, spec),
+                },
+                .Speed => CapStats {
+                    base_level: base,
+                    speed_mul: scale_linear(1.0f32, spec),
+                    energy_cap_mul: st.energy_cap_mul,
+                    energy_use_mul: st.energy_use_mul,
+                    max_io_mul: st.max_io_mul,
+                },
+                .BurnRate => CapStats {
+                    base_level: base,
+                    speed_mul: scale_linear(1.0f32, spec),
+                    energy_cap_mul: st.energy_cap_mul,
+                    energy_use_mul: st.energy_use_mul,
+                    max_io_mul: st.max_io_mul,
+                },
+                .SpawnSpeed => CapStats {
+                    base_level: base,
+                    speed_mul: scale_quad(1.0f32, spec),
+                    energy_cap_mul: st.energy_cap_mul,
+                    energy_use_mul: st.energy_use_mul,
+                    max_io_mul: st.max_io_mul,
+                },
+            }
+        },
+    }
+}
+
+/// Scales `base` by the canonical linear or quadratic curve for `key` at capacitor `level`.
+pub fn scale_for_key(base: f32, level: f32, key: CapKey) -> f32 {
+    match key {
+        .EnergyCapacity => scale_quad(base, level),
+        .MaxIo => scale_quad(base, level),
+        .SpawnSpeed => scale_quad(base, level),
+        .General => scale_linear(base, level),
+        .EnergyUse => scale_linear(base, level),
+        .Speed => scale_linear(base, level),
+        .BurnRate => scale_linear(base, level),
+    }
+}
+
+/// Stirling Generator fuel efficiency multiplier for capacitor `level` (`NaN`-safe).
+/// `None (0.0) -> 0.0`, `Basic (1.0) -> 1.0`, `DoubleLayer (2.0) -> 1.2`, `Octadic (3.0) -> 1.5`.
+pub fn stirling_efficiency(level: f32) -> f32 {
+    let l: f32 = clamp_scale_level(level)
+    if l <= 0.0f32 {
+        return 0.0f32
+    }
+    if l <= 1.0f32 {
+        // 0.8 at level 0.5 up to 1.0 at level 1.0 (clamped >= 0.5).
+        let eff: f32 = 0.6f32 + 0.4f32 * l
+        std.num.clamp<f32>(eff, 0.5f32, 1.0f32)
+    } else if l <= 2.0f32 {
+        1.0f32 + 0.2f32 * (l - 1.0f32)
+    } else if l <= 3.0f32 {
+        1.2f32 + 0.3f32 * (l - 2.0f32)
+    } else {
+        std.num.clamp<f32>(1.5f32 + 0.2f32 * (l - 3.0f32), 1.5f32, 2.0f32)
+    }
+}
+
+/// Flat `Copy` record representing a machine's installed capacitor (including custom Loot rolls).
+@derive(Copy)
+pub struct CapacitorSlot {
+    /// Installed capacitor tier.
+    pub kind: CapKind
+    /// Clamped base level (`0.5..=4.5`) when `kind == CapKind.Loot` (ignored otherwise).
+    pub loot_base: f32
+    /// Specialty attribute key for `CapKind.Loot`.
+    pub spec_key: CapKey
+    /// Clamped specialty level (`0.5..=4.5`) for `spec_key` when `kind == CapKind.Loot`.
+    pub loot_spec: f32
+}
+
+/// Returns an empty `CapacitorSlot` (`CapKind.None`).
+pub fn CapacitorSlot.none() -> CapacitorSlot {
+    CapacitorSlot {
+        kind: .None,
+        loot_base: 0.0f32,
+        spec_key: .General,
+        loot_spec: 0.0f32,
+    }
+}
+
+/// Returns a `CapacitorSlot` holding a standard tier (`Basic`, `DoubleLayer`, `Octadic`, `None`, or default `Loot`).
+pub fn CapacitorSlot.from_kind(kind: CapKind) -> CapacitorSlot {
+    let base: f32 = match kind {
+        .Loot => CAP_LEVEL_LOOT_DEFAULT,
+        _ => cap_kind_level(kind),
+    }
+    CapacitorSlot {
+        kind: kind,
+        loot_base: base,
+        spec_key: .General,
+        loot_spec: base,
+    }
+}
+
+/// Returns a `CapacitorSlot` holding a `Loot` capacitor with `base_level` and `spec_level`
+/// clamped `NaN`-safely into `[0.5, 4.5]`.
+pub fn CapacitorSlot.loot(base_level: f32, spec_key: CapKey, spec_level: f32) -> CapacitorSlot {
+    let b: f32 = clamp_loot_level(base_level)
+    let s: f32 = match spec_key {
+        .General => b,
+        _ => clamp_loot_level(spec_level),
+    }
+    CapacitorSlot {
+        kind: .Loot,
+        loot_base: b,
+        spec_key: spec_key,
+        loot_spec: s,
+    }
+}
+
+/// Returns the effective scalar level of `slot` for attribute `key` (`NaN`-safe).
+pub fn CapacitorSlot.level_for(slot: CapacitorSlot, key: CapKey) -> f32 {
+    match slot.kind {
+        .None => CAP_LEVEL_NONE,
+        .Basic => CAP_LEVEL_BASIC,
+        .DoubleLayer => CAP_LEVEL_DOUBLE_LAYER,
+        .Octadic => CAP_LEVEL_OCTADIC,
+        .Loot => {
+            if slot.spec_key == key && !(key == .General) {
+                clamp_loot_level(slot.loot_spec)
+            } else {
+                clamp_loot_level(slot.loot_base)
+            }
+        },
+    }
+}
+
+/// Computes `CapStats` for `slot`, honoring any `Loot` capacitor specialty override.
+pub fn CapacitorSlot.stats(slot: CapacitorSlot) -> CapStats {
+    match slot.kind {
+        .None => cap_stats_zero(),
+        .Basic => cap_stats_from_level(CAP_LEVEL_BASIC),
+        .DoubleLayer => cap_stats_from_level(CAP_LEVEL_DOUBLE_LAYER),
+        .Octadic => cap_stats_from_level(CAP_LEVEL_OCTADIC),
+        .Loot => {
+            let base: f32 = clamp_loot_level(slot.loot_base)
+            let l_speed: f32 = CapacitorSlot.level_for(slot, .Speed)
+            let l_cap: f32 = CapacitorSlot.level_for(slot, .EnergyCapacity)
+            let l_use: f32 = CapacitorSlot.level_for(slot, .EnergyUse)
+            let l_io: f32 = CapacitorSlot.level_for(slot, .MaxIo)
+            CapStats {
+                base_level: base,
+                speed_mul: scale_linear(1.0f32, l_speed),
+                energy_cap_mul: scale_quad(1.0f32, l_cap),
+                energy_use_mul: scale_linear(1.0f32, l_use),
+                max_io_mul: scale_quad(1.0f32, l_io),
+            }
+        },
+    }
+}

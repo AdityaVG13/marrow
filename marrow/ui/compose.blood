@@ -1,0 +1,753 @@
+namespace ui
+
+// Wave 5 rich immediate-mode UI composition primitives powering `marrow/kits/vanilla`
+// and `marrow/kits/studio`: 9-slice sprites, tiled progress/fluid rects, vertical
+// gradients, analytical drop shadows, legacy `§`/24-bit hex rich text, cached
+// `uItem` slots with JEI hover tracking, deferred screen-clamped tooltips, and
+// HUD exclusion-zone registration.
+
+/// Width and height of the shared `uItem` icon atlas sheet in texels (`1024x1024`).
+pub const ITEM_ATLAS_DIM: u32 = 1024u32
+
+/// Number of icon cell columns in the `uItem` sheet (`16` cells of `64x64` px).
+pub const ITEM_ATLAS_COLS: u32 = 16u32
+
+/// Number of icon cell rows in the `uItem` sheet (`16` cells of `64x64` px).
+pub const ITEM_ATLAS_ROWS: u32 = 16u32
+
+/// Total number of addressable icon slots in the `uItem` sheet (`256`).
+pub const ITEM_ATLAS_SLOTS: u16 = 256u16
+
+priv const TOOLTIP_PAD_X: f32 = 6.0f32
+priv const TOOLTIP_PAD_Y: f32 = 5.0f32
+priv const TOOLTIP_LINE_GAP: f32 = 2.0f32
+priv const TOOLTIP_CURSOR_PAD: f32 = 8.0f32
+priv const COLOR_WHITE: u32 = 0xFFFFFFFFu32
+priv const COLOR_SLOT_HOVER_LIGHT: u32 = 0xFFFFFF80u32
+priv const COLOR_SLOT_HOVER_DARK: u32 = 0xFFFFFF40u32
+priv const COLOR_COOLDOWN_VEIL: u32 = 0xFFFFFF80u32
+priv const COLOR_DURABILITY_BG: u32 = 0x000000FFu32
+
+/// Per-frame interaction snapshot returned by `item_slot`.
+@derive(Copy, Eq)
+pub struct SlotEvent {
+    /// `true` when the pointer hovers inside the slot bounds and active clip.
+    pub hovered: bool
+    /// `true` on primary click inside the slot or a consumed synthetic click.
+    pub clicked: bool
+    /// `true` on secondary (right) mouse click inside the slot.
+    pub right_clicked: bool
+    /// `true` when Shift was held while clicking this slot.
+    pub shift_clicked: bool
+    /// `true` while the pointer hovers the slot with the primary button held.
+    pub held: bool
+}
+
+priv fn norm_uv_u16(texel: u32, dim: u32) -> u16 {
+    if dim == 0u32 {
+        return 0u16
+    }
+    let clamped: u64 = if texel > dim { dim.to_u64() } else { texel.to_u64() }
+    let d: u64 = dim.to_u64()
+    ((clamped * 65535u64 + (d / 2u64)) / d).to_u16()
+}
+
+priv fn mc_shadow_color(rgba: u32) -> u32 {
+    let rgb: u32 = (rgba >> 8u32) & 0xFCFCFCu32
+    let a: u32 = rgba & 0xFFu32
+    ((rgb >> 2u32) << 8u32) | a
+}
+
+priv fn durability_color(d: f32) -> u32 {
+    let c: f32 = math.clamp01(d)
+    if c >= 0.5f32 {
+        let t: f32 = (1.0f32 - c) * 2.0f32
+        let r: u32 = std.f32.round(math.clamp01(t) * 255.0f32).to_u32() & 0xFFu32
+        (r << 24u32) | 0x00FF00FFu32
+    } else {
+        let t: f32 = c * 2.0f32
+        let g: u32 = std.f32.round(math.clamp01(t) * 255.0f32).to_u32() & 0xFFu32
+        0xFF0000FFu32 | (g << 16u32)
+    }
+}
+
+priv fn item_slot_uv(slot_idx: u16) -> (u16, u16, u16, u16) {
+    let idx: u32 = (slot_idx % ITEM_ATLAS_SLOTS).to_u32()
+    let col: u32 = idx % ITEM_ATLAS_COLS
+    let row: u32 = idx / ITEM_ATLAS_COLS
+    (
+        norm_uv_u16(col, ITEM_ATLAS_COLS),
+        norm_uv_u16(row, ITEM_ATLAS_ROWS),
+        norm_uv_u16(col + 1u32, ITEM_ATLAS_COLS),
+        norm_uv_u16(row + 1u32, ITEM_ATLAS_ROWS),
+    )
+}
+
+priv fn format_slot_label(item_key: u64, amount: i64) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(40u64)
+    b.push_str("item:")
+    push_dec_u64(mut b, item_key)
+    if amount > 1i64 || amount < 0i64 {
+        b.push_str(" x")
+        b.push_str(text.format_compact_count(amount))
+    }
+    finish_utf8(b)
+}
+
+priv fn measure_rich_width(rich: str, default_rgba: u32, scale: f32) -> f32 {
+    if !(scale > 0.0f32) || !std.f32.is_finite(scale) {
+        return 0.0f32
+    }
+    let parsed: text.RichText = text.parse_legacy(rich, default_rgba)
+    let raw: [u8] = parsed.plain
+    let adv_x: f32 = FONT_ADVANCE_X * scale
+    let max_w: f32 = 0.0f32
+    let cur_w: f32 = 0.0f32
+    let si: u64 = 0u64
+    while si < parsed.spans.len() {
+        let span: text.TextSpan = parsed.spans[si]
+        let bold: bool = (span.style.flags & text.STYLE_BOLD) != 0u8
+        let extra: f32 = if bold { scale } else { 0.0f32 }
+        let start: u64 = span.start.to_u64()
+        let end: u64 = start + span.len.to_u64()
+        let limit: u64 = if end <= raw.len() { end } else { raw.len() }
+        let i: u64 = start
+        while i < limit {
+            let b: u8 = raw[i]
+            if b == 10u8 {
+                if cur_w > max_w {
+                    max_w = cur_w
+                }
+                cur_w = 0.0f32
+            } else if b == 32u8 {
+                cur_w += adv_x
+            } else if b != 13u8 && (b & 0xC0u8) != 0x80u8 {
+                cur_w += adv_x + extra
+            }
+            i += 1u64
+        }
+        si += 1u64
+    }
+    if cur_w > max_w {
+        max_w = cur_w
+    }
+    max_w
+}
+
+/// Binds the externally owned `uItem` atlas texture and generation counter.
+/// Whenever `gen` differs from `ctx.item_sheet_gen`, the cached icon map is cleared
+/// so subsequent `item_slot` calls re-request bakes after a resource-pack reload.
+pub fn set_item_tex(mut ctx: UiContext, tex: u32, gen: u32) {
+    ctx.item_tex = tex
+    if gen != ctx.item_sheet_gen {
+        ctx.item_sheet_gen = gen
+        ctx.icon_slots.clear()
+    }
+}
+
+/// Records that `item_key` is baked at `slot_idx` (`0..ITEM_ATLAS_SLOTS`) in `uItem`.
+/// Out-of-range slot indices are ignored.
+pub fn register_icon_slot(mut ctx: UiContext, item_key: u64, slot_idx: u16) {
+    if item_key == 0u64 || slot_idx >= ITEM_ATLAS_SLOTS {
+        return
+    }
+    ctx.icon_slots.insert(item_key, slot_idx)
+}
+
+/// Clears all cached `item_key -> slot_idx` entries from `ctx`.
+pub fn clear_icon_cache(mut ctx: UiContext) {
+    ctx.icon_slots.clear()
+}
+
+/// Draws a 9-slice sprite identified by `sprite_id` from the procedural `uKit` atlas
+/// into `r`, tinted by canonical `0xRRGGBBAA` `tint` (use `0xFFFFFFFF` for untinted).
+/// Strictly zero heap allocations when the active layer buffer has headroom.
+pub fn draw_nine_slice(mut ctx: UiContext, sprite_id: u32, r: marrow.Rect, tint: u32) {
+    if !(r.w > 0.0f32) || !(r.h > 0.0f32) || (tint & 0xFFu32) == 0u32 {
+        return
+    }
+    let ns: theme.NineSlice = theme.sprite_slice(sprite_id)
+    if ns.w == 0u16 || ns.h == 0u16 {
+        return
+    }
+    let quads: [theme.SliceQuad; 9] = [theme.slice_quad_zero(); 9]
+    let count: u32 = theme.tessellate_nine_slice(
+        ns,
+        theme.ATLAS_DIM,
+        theme.ATLAS_DIM,
+        r.x,
+        r.y,
+        r.w,
+        r.h,
+        1.0f32,
+        mut quads,
+    )
+    let packed: u32 = pack_rgba_le(tint)
+    let i: u64 = 0u64
+    while i < count.to_u64() {
+        let q: theme.SliceQuad = quads[i]
+        emit_inst(
+            mut ctx,
+            UiInstance {
+                x: q.x
+                y: q.y
+                w: q.w
+                h: q.h
+                u0: q.u0
+                v0: q.v0
+                u1: q.u1
+                v1: q.v1
+                rgba: packed
+                radius_px: 0u8
+                border_px: 0u8
+                clip_idx: ctx.current_clip
+                flags: FLAG_KIT_TEX
+                rgba1: 0u32
+                aux0: ns.left
+                aux1: ns.top
+                aux2: ns.right
+                aux3: ns.bottom
+            },
+        )
+        i += 1u64
+    }
+}
+
+/// Draws a tiled `uKit` sprite (`sprite_id`) clipped to a fractional fill `fill01`
+/// in `[0, 1]` inside `r`, tinted by canonical `0xRRGGBBAA` `tint`.
+/// When `vertical` is `true`, fills bottom-to-top (fluid tanks and furnace flames);
+/// otherwise fills left-to-right (crafting progress arrows).
+pub fn draw_tiled_rect(
+    mut ctx: UiContext,
+    sprite_id: u32,
+    r: marrow.Rect,
+    fill01: f32,
+    vertical: bool,
+    tint: u32,
+) {
+    if !(r.w > 0.0f32) || !(r.h > 0.0f32) || (tint & 0xFFu32) == 0u32 {
+        return
+    }
+    let f: f32 = if std.f32.is_finite(fill01) { math.clamp01(fill01) } else { 0.0f32 }
+    if !(f > 0.0f32) {
+        return
+    }
+    let ns: theme.NineSlice = theme.sprite_slice(sprite_id)
+    if ns.w == 0u16 || ns.h == 0u16 {
+        return
+    }
+    let dx: f32 = r.x
+    let dy: f32 = if vertical { r.y + r.h * (1.0f32 - f) } else { r.y }
+    let dw: f32 = if vertical { r.w } else { r.w * f }
+    let dh: f32 = if vertical { r.h * f } else { r.h }
+    if !(dw > 0.0f32) || !(dh > 0.0f32) {
+        return
+    }
+    let sx: u32 = ns.x.to_u32()
+    let sy: u32 = ns.y.to_u32()
+    let sw: u32 = ns.w.to_u32()
+    let sh: u32 = ns.h.to_u32()
+    let tile_w: u8 = if sw > 255u32 { 255u8 } else { sw.to_u8() }
+    let tile_h: u8 = if sh > 255u32 { 255u8 } else { sh.to_u8() }
+    let scroll_y: u8 = if vertical && tile_h > 0u8 {
+        let skipped: f32 = max_f32(r.h - dh, 0.0f32)
+        let skipped_u: u32 = if skipped >= 1.0e9f32 { 0u32 } else { skipped.to_u32() }
+        (skipped_u % tile_h.to_u32()).to_u8()
+    } else {
+        0u8
+    }
+    emit_inst(
+        mut ctx,
+        UiInstance {
+            x: dx
+            y: dy
+            w: dw
+            h: dh
+            u0: norm_uv_u16(sx, theme.ATLAS_DIM)
+            v0: norm_uv_u16(sy, theme.ATLAS_DIM)
+            u1: norm_uv_u16(sx + sw, theme.ATLAS_DIM)
+            v1: norm_uv_u16(sy + sh, theme.ATLAS_DIM)
+            rgba: pack_rgba_le(tint)
+            radius_px: 0u8
+            border_px: 0u8
+            clip_idx: ctx.current_clip
+            flags: FLAG_KIT_TEX | FLAG_TILED
+            rgba1: 0u32
+            aux0: tile_w
+            aux1: tile_h
+            aux2: scroll_y
+            aux3: 0u8
+        },
+    )
+}
+
+/// Emits a vertically interpolated rounded rectangle from `top_rgba` to `bot_rgba`
+/// (both canonical `0xRRGGBBAA`) with corner `radius` in logical pixels.
+pub fn draw_gradient_rect(
+    mut ctx: UiContext,
+    r: marrow.Rect,
+    top_rgba: u32,
+    bot_rgba: u32,
+    radius: u8,
+) {
+    if !(r.w > 0.0f32) || !(r.h > 0.0f32) {
+        return
+    }
+    if (top_rgba & 0xFFu32) == 0u32 && (bot_rgba & 0xFFu32) == 0u32 {
+        return
+    }
+    emit_inst(
+        mut ctx,
+        UiInstance {
+            x: r.x
+            y: r.y
+            w: r.w
+            h: r.h
+            u0: 0u16
+            v0: 0u16
+            u1: 0u16
+            v1: 0u16
+            rgba: pack_rgba_le(top_rgba)
+            radius_px: radius
+            border_px: 0u8
+            clip_idx: ctx.current_clip
+            flags: FLAG_GRADIENT_V
+            rgba1: pack_rgba_le(bot_rgba)
+            aux0: 0u8
+            aux1: 0u8
+            aux2: 0u8
+            aux3: 0u8
+        },
+    )
+}
+
+/// Emits an analytical outer drop shadow expanded around `r` by `spread` logical pixels
+/// (clamped to `1..255`) using canonical `0xRRGGBBAA` color `rgba`.
+pub fn draw_shadow(mut ctx: UiContext, r: marrow.Rect, radius: u8, spread: f32, rgba: u32) {
+    if !(r.w > 0.0f32) || !(r.h > 0.0f32) || (rgba & 0xFFu32) == 0u32 {
+        return
+    }
+    if !std.f32.is_finite(spread) || !(spread > 0.0f32) {
+        return
+    }
+    let sp: f32 = min_f32(spread, 255.0f32)
+    let sp_r: f32 = std.f32.round(sp)
+    let sp_u8: u8 = if sp_r < 1.0f32 { 1u8 } else if sp_r > 255.0f32 { 255u8 } else { sp_r.to_u8() }
+    let packed: u32 = pack_rgba_le(rgba)
+    emit_inst(
+        mut ctx,
+        UiInstance {
+            x: r.x - sp
+            y: r.y - sp
+            w: r.w + sp * 2.0f32
+            h: r.h + sp * 2.0f32
+            u0: 0u16
+            v0: 0u16
+            u1: 0u16
+            v1: 0u16
+            rgba: packed
+            radius_px: radius
+            border_px: 0u8
+            clip_idx: ctx.current_clip
+            flags: FLAG_SHADOW
+            rgba1: packed
+            aux0: sp_u8
+            aux1: 0u8
+            aux2: 0u8
+            aux3: 0u8
+        },
+    )
+}
+
+priv fn emit_glyph(
+    mut ctx: UiContext,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    u0: u16,
+    v0: u16,
+    u1: u16,
+    v1: u16,
+    packed_rgba: u32,
+) {
+    emit_inst(
+        mut ctx,
+        UiInstance {
+            x
+            y
+            w
+            h
+            u0
+            v0
+            u1
+            v1
+            rgba: packed_rgba
+            radius_px: 0u8
+            border_px: 0u8
+            clip_idx: ctx.current_clip
+            flags: FLAG_GLYPH
+            rgba1: 0u32
+            aux0: 0u8
+            aux1: 0u8
+            aux2: 0u8
+            aux3: 0u8
+        },
+    )
+}
+
+/// Parses Minecraft legacy `§` and 24-bit `§x§R§R§G§G§B§B` formatting via
+/// `text.parse_legacy` and renders multi-color, bold, underline, strikethrough,
+/// and optional drop-shadow glyphs at `(x, y)` scaled by `scale`.
+pub fn draw_rich_text(
+    mut ctx: UiContext,
+    rich: str,
+    x: f32,
+    y: f32,
+    scale: f32,
+    default_rgba: u32,
+    drop_shadow: bool,
+) {
+    if !(scale > 0.0f32) || !std.f32.is_finite(scale) {
+        return
+    }
+    let parsed: text.RichText = text.parse_legacy(rich, default_rgba)
+    let raw: [u8] = parsed.plain
+    let adv_x: f32 = FONT_ADVANCE_X * scale
+    let line_h: f32 = FONT_LINE_H * scale
+    let cell_w: f32 = FONT_CELL_W.to_f32() * scale
+    let cell_h: f32 = FONT_CELL_H.to_f32() * scale
+    let pen_x: f32 = x
+    let pen_y: f32 = y
+
+    let si: u64 = 0u64
+    while si < parsed.spans.len() {
+        let span: text.TextSpan = parsed.spans[si]
+        let fg: u32 = span.style.rgba
+        let fg_packed: u32 = pack_rgba_le(fg)
+        let sh_packed: u32 = pack_rgba_le(mc_shadow_color(fg))
+        let visible_alpha: bool = (fg & 0xFFu32) != 0u32
+        let bold: bool = (span.style.flags & text.STYLE_BOLD) != 0u8
+        let underline: bool = (span.style.flags & text.STYLE_UNDERLINE) != 0u8
+        let strike: bool = (span.style.flags & text.STYLE_STRIKETHROUGH) != 0u8
+        let obf: bool = (span.style.flags & text.STYLE_OBFUSCATED) != 0u8
+        let seg_start_x: f32 = pen_x
+
+        let start: u64 = span.start.to_u64()
+        let end: u64 = start + span.len.to_u64()
+        let limit: u64 = if end <= raw.len() { end } else { raw.len() }
+        let i: u64 = start
+        while i < limit {
+            let b: u8 = raw[i]
+            if b == 10u8 {
+                if visible_alpha && pen_x > seg_start_x {
+                    let sw: f32 = pen_x - seg_start_x
+                    if underline {
+                        rect_fill(mut ctx, marrow.Rect { x: seg_start_x, y: pen_y + cell_h - scale, w: sw, h: scale }, fg, 0u8)
+                    }
+                    if strike {
+                        rect_fill(mut ctx, marrow.Rect { x: seg_start_x, y: pen_y + (cell_h - scale) * 0.5f32, w: sw, h: scale }, fg, 0u8)
+                    }
+                }
+                pen_x = x
+                pen_y += line_h
+                seg_start_x = pen_x
+            } else if b == 13u8 || (b & 0xC0u8) == 0x80u8 {
+                // Skip CR and UTF-8 continuation bytes.
+            } else if b == 32u8 {
+                pen_x += adv_x
+            } else {
+                let ch: u8 = if obf {
+                    (33u32 + ((b.to_u32() * 37u32 + i.to_u32() * 17u32) % 94u32)).to_u8()
+                } else if b >= FONT_FIRST_CHAR && b <= FONT_LAST_CHAR {
+                    b
+                } else {
+                    63u8
+                }
+                if visible_alpha {
+                    let (u0, v0, u1, v1): (u16, u16, u16, u16) = glyph_uv(ch)
+                    if drop_shadow {
+                        emit_glyph(mut ctx, pen_x + scale, pen_y + scale, cell_w, cell_h, u0, v0, u1, v1, sh_packed)
+                        if bold {
+                            emit_glyph(mut ctx, pen_x + scale * 2.0f32, pen_y + scale, cell_w, cell_h, u0, v0, u1, v1, sh_packed)
+                        }
+                    }
+                    emit_glyph(mut ctx, pen_x, pen_y, cell_w, cell_h, u0, v0, u1, v1, fg_packed)
+                    if bold {
+                        emit_glyph(mut ctx, pen_x + scale, pen_y, cell_w, cell_h, u0, v0, u1, v1, fg_packed)
+                    }
+                }
+                pen_x += adv_x + (if bold { scale } else { 0.0f32 })
+            }
+            i += 1u64
+        }
+        if visible_alpha && pen_x > seg_start_x {
+            let sw: f32 = pen_x - seg_start_x
+            if underline {
+                rect_fill(mut ctx, marrow.Rect { x: seg_start_x, y: pen_y + cell_h - scale, w: sw, h: scale }, fg, 0u8)
+            }
+            if strike {
+                rect_fill(mut ctx, marrow.Rect { x: seg_start_x, y: pen_y + (cell_h - scale) * 0.5f32, w: sw, h: scale }, fg, 0u8)
+            }
+        }
+        si += 1u64
+    }
+}
+
+/// Renders an interactive Minecraft-style inventory/recipe item slot at `r`.
+///
+/// Draws the recessed 9-slice slot frame (`SPR_SLOT_DARK` when `dark` is `true`,
+/// else `SPR_SLOT_LIGHT`), the cached `uItem` atlas icon (or appends `item_key`
+/// once per frame to `ctx.missing_icons` on cache miss so the runtime can set
+/// `OUT_BAKE_ICONS`), a compact count badge via `text.format_compact_count`, a
+/// durability bar when `0.0 <= durability01 < 1.0`, a radial cooldown sweep when
+/// `cooldown01 > 0.0`, and a hover veil. Updates `ctx.hovered_ingredient` when
+/// hovering a non-empty slot (`item_key != 0`) and records a semantic `UiNode`.
+pub fn item_slot(
+    mut ctx: UiContext,
+    id: str,
+    item_key: u64,
+    amount: i64,
+    durability01: f32,
+    cooldown01: f32,
+    r: marrow.Rect,
+    dark: bool,
+) -> SlotEvent {
+    let full_id: str = qualify_id(ctx.owner_mod, id)
+    let hovered: bool = is_hovered(ctx, r)
+    if hovered {
+        ctx.capture_mouse = true
+        if item_key != 0u64 {
+            ctx.hovered_ingredient = item_key
+        }
+    }
+    let injected: bool = consume_click(mut ctx, full_id)
+    let clicked: bool = (hovered && ctx.mouse_clicked) || injected
+    let right_clicked: bool = hovered && ctx.mouse_right_clicked
+    let shift_clicked: bool = (clicked || right_clicked) && ctx.shift_down
+    let held: bool = hovered && ctx.mouse_down
+
+    let slot_spr: u32 = if dark { theme.SPR_SLOT_DARK } else { theme.SPR_SLOT_LIGHT }
+    draw_nine_slice(mut ctx, slot_spr, r, COLOR_WHITE)
+
+    let pad: f32 = if r.w > 2.0f32 && r.h > 2.0f32 { 1.0f32 } else { 0.0f32 }
+    let inner: marrow.Rect = marrow.Rect {
+        x: r.x + pad
+        y: r.y + pad
+        w: max_f32(r.w - pad * 2.0f32, 0.0f32)
+        h: max_f32(r.h - pad * 2.0f32, 0.0f32)
+    }
+
+    if item_key != 0u64 {
+        if ctx.icon_slots.lookup(item_key) is .Some(slot_idx) {
+            if inner.w > 0.0f32 && inner.h > 0.0f32 {
+                let (u0, v0, u1, v1): (u16, u16, u16, u16) = item_slot_uv(slot_idx)
+                emit_inst(
+                    mut ctx,
+                    UiInstance {
+                        x: inner.x
+                        y: inner.y
+                        w: inner.w
+                        h: inner.h
+                        u0
+                        v0
+                        u1
+                        v1
+                        rgba: pack_rgba_le(COLOR_WHITE)
+                        radius_px: 0u8
+                        border_px: 0u8
+                        clip_idx: ctx.current_clip
+                        flags: FLAG_ITEM_TEX
+                        rgba1: 0u32
+                        aux0: 0u8
+                        aux1: 0u8
+                        aux2: 0u8
+                        aux3: 0u8
+                    },
+                )
+            }
+        } else if ctx.missing_icon_set.insert(item_key) {
+            ctx.missing_icons.push(item_key)
+        }
+
+        if std.f32.is_finite(durability01) && durability01 >= 0.0f32 && durability01 < 1.0f32 {
+            let bw: f32 = max_f32(r.w - 4.0f32, 0.0f32)
+            if bw > 0.0f32 && r.h >= 6.0f32 {
+                let bx: f32 = r.x + 2.0f32
+                let by: f32 = r.y + r.h - 4.0f32
+                rect_fill(mut ctx, marrow.Rect { x: bx, y: by, w: bw, h: 2.0f32 }, COLOR_DURABILITY_BG, 0u8)
+                let fw: f32 = bw * math.clamp01(durability01)
+                if fw > 0.0f32 {
+                    rect_fill(mut ctx, marrow.Rect { x: bx, y: by, w: fw, h: 1.0f32 }, durability_color(durability01), 0u8)
+                }
+            }
+        }
+
+        if amount > 1i64 || amount < 0i64 {
+            let badge: str = text.format_compact_count(amount)
+            let full_w: f32 = measure_text(badge, 1.0f32)
+            let avail_w: f32 = max_f32(r.w - 2.0f32, 1.0f32)
+            let bscale: f32 = if full_w > avail_w {
+                max_f32(0.5f32, avail_w / full_w)
+            } else {
+                1.0f32
+            }
+            let bw: f32 = full_w * bscale
+            let bh: f32 = FONT_LINE_H * bscale
+            let bx: f32 = r.x + r.w - bw - 1.0f32
+            let by: f32 = r.y + r.h - bh
+            draw_text_raw(mut ctx, badge, bx + bscale, by + bscale, bscale, mc_shadow_color(COLOR_WHITE))
+            draw_text_raw(mut ctx, badge, bx, by, bscale, COLOR_WHITE)
+        }
+
+        if std.f32.is_finite(cooldown01) && cooldown01 > 0.0f32 && inner.w > 0.0f32 && inner.h > 0.0f32 {
+            let cd: f32 = math.clamp01(cooldown01)
+            let cd_r: f32 = std.f32.round(cd * 255.0f32)
+            let prog_u8: u8 = if cd_r < 1.0f32 { 1u8 } else if cd_r > 255.0f32 { 255u8 } else { cd_r.to_u8() }
+            emit_inst(
+                mut ctx,
+                UiInstance {
+                    x: inner.x
+                    y: inner.y
+                    w: inner.w
+                    h: inner.h
+                    u0: 0u16
+                    v0: 0u16
+                    u1: 0u16
+                    v1: 0u16
+                    rgba: pack_rgba_le(COLOR_COOLDOWN_VEIL)
+                    radius_px: 0u8
+                    border_px: 0u8
+                    clip_idx: ctx.current_clip
+                    flags: FLAG_COOLDOWN
+                    rgba1: 0u32
+                    aux0: prog_u8
+                    aux1: 0u8
+                    aux2: 0u8
+                    aux3: 0u8
+                },
+            )
+        }
+    }
+
+    if hovered && inner.w > 0.0f32 && inner.h > 0.0f32 {
+        let veil: u32 = if dark { COLOR_SLOT_HOVER_DARK } else { COLOR_SLOT_HOVER_LIGHT }
+        rect_fill(mut ctx, inner, veil, 0u8)
+    }
+
+    let lbl: str = if item_key == 0u64 { "" } else { format_slot_label(item_key, amount) }
+    record_node(
+        mut ctx,
+        full_id,
+        marrow.UiRole.Button,
+        lbl,
+        amount.to_f32(),
+        clicked,
+        held,
+        r,
+    )
+
+    SlotEvent {
+        hovered
+        clicked
+        right_clicked
+        shift_clicked
+        held
+    }
+}
+
+/// Begins staging a deferred tooltip anchored at the current pointer position.
+/// Append lines with `push_tooltip_line` and commit with `end_tooltip`.
+/// Calling `begin_tooltip` again discards any uncommitted staged tooltip lines.
+pub fn begin_tooltip(mut ctx: UiContext) {
+    ctx.tooltip_lines.clear()
+    ctx.tooltip_active = true
+    ctx.tooltip_anchor_x = ctx.mouse_x
+    ctx.tooltip_anchor_y = ctx.mouse_y
+}
+
+/// Appends one legacy-formatted rich-text line (default color `rgba`) to the
+/// currently staged tooltip. No-op when `begin_tooltip` is not active.
+pub fn push_tooltip_line(mut ctx: UiContext, rich: str, rgba: u32) {
+    if !ctx.tooltip_active {
+        return
+    }
+    ctx.tooltip_lines.push(TooltipLine {
+        text: rich.clone()
+        rgba
+    })
+}
+
+/// Finalizes the staged tooltip, measures its wrapped/rich lines, flips and clamps
+/// its box wholly inside the viewport via `layout.place_tooltip`, and emits the
+/// tooltip frame and text unclipped into `LAYER_TOOLTIP`.
+pub fn end_tooltip(mut ctx: UiContext) {
+    if !ctx.tooltip_active {
+        return
+    }
+    ctx.tooltip_active = false
+    let n: u64 = ctx.tooltip_lines.len()
+    if n == 0u64 {
+        return
+    }
+    let max_w: f32 = 0.0f32
+    let i: u64 = 0u64
+    while i < n {
+        let lw: f32 = measure_rich_width(ctx.tooltip_lines[i].text, ctx.tooltip_lines[i].rgba, 1.0f32)
+        if lw > max_w {
+            max_w = lw
+        }
+        i += 1u64
+    }
+    let box_w: f32 = max_w + TOOLTIP_PAD_X * 2.0f32
+    let box_h: f32 = n.to_f32() * FONT_LINE_H + (n - 1u64).to_f32() * TOOLTIP_LINE_GAP + TOOLTIP_PAD_Y * 2.0f32
+    let screen: layout.Rect = layout.rect(0.0f32, 0.0f32, ctx.width.to_f32(), ctx.height.to_f32())
+    let placed: layout.Rect = layout.place_tooltip(
+        screen,
+        ctx.tooltip_anchor_x,
+        ctx.tooltip_anchor_y,
+        box_w,
+        box_h,
+        TOOLTIP_CURSOR_PAD,
+    )
+    let tr: marrow.Rect = marrow.Rect {
+        x: placed.x
+        y: placed.y
+        w: placed.w
+        h: placed.h
+    }
+    ctx.last_tooltip_rect = tr
+
+    push_layer(mut ctx, LAYER_TOOLTIP)
+    draw_nine_slice(mut ctx, theme.SPR_TOOLTIP, tr, COLOR_WHITE)
+    let ty: f32 = tr.y + TOOLTIP_PAD_Y
+    let li: u64 = 0u64
+    while li < n {
+        let line_text: str = ctx.tooltip_lines[li].text.clone()
+        let line_rgba: u32 = ctx.tooltip_lines[li].rgba
+        draw_rich_text(mut ctx, line_text, tr.x + TOOLTIP_PAD_X, ty, 1.0f32, line_rgba, true)
+        ty += FONT_LINE_H + TOOLTIP_LINE_GAP
+        li += 1u64
+    }
+    pop_layer(mut ctx)
+    ctx.tooltip_lines.clear()
+}
+
+/// Registers a screen-space exclusion rectangle for the current frame (cleared on
+/// `begin_frame`) so HUD overlays and side panels avoid overlapping open windows.
+pub fn register_exclusion(mut ctx: UiContext, r: marrow.Rect) {
+    let lr: layout.Rect = layout.rect(r.x, r.y, r.w, r.h)
+    let _: bool = layout.ExclusionSet.push(mut ctx.excl, lr)
+}
+
+/// Returns a snapshot of all exclusion rectangles registered during the current frame.
+pub fn exclusions(ctx: UiContext) -> layout.ExclusionSet {
+    let out: layout.ExclusionSet = layout.ExclusionSet.new()
+    let n: u64 = layout.ExclusionSet.len(ctx.excl).to_u64()
+    let i: u64 = 0u64
+    while i < n {
+        let _: bool = layout.ExclusionSet.push(mut out, ctx.excl.rects[i])
+        i += 1u64
+    }
+    out
+}

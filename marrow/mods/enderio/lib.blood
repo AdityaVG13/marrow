@@ -1,0 +1,608 @@
+namespace enderio
+
+// `marrow/mods/enderio` — Machines, Capacitors, Obelisks, Capacitor Bank Multiblocks,
+// and clean-room procedural replacement audio (unofficial Marrow port inspired by
+// `Team-EnderIO/EnderIO`, Unlicense / CC0 1.0).
+//
+// Pure `caps: []` Tier-4 package, zero OS/FFI/Java dependencies, portable across
+// Blood 0.0.12 and 0.0.13.
+
+/// Package contract version for `marrow/mods/enderio`.
+pub const ENDERIO_VERSION: u32 = 1u32
+
+/// Schema version embedded in `save.BlobFrame` headers for Ender IO world state.
+pub const SAVE_SCHEMA_VERSION: u32 = 1u32
+
+/// 64-bit schema fingerprint embedded in `save.BlobFrame` headers (`"EIO_MACH"`).
+pub const SAVE_SCHEMA_HASH: u64 = 0x4549_4F5F_4D41_4348u64
+
+/// Maximum uncompressed save payload accepted by `decode_world_blob` (64 MiB).
+pub const SAVE_MAX_RAW_BYTES: u32 = 67_108_864u32
+
+priv const SAVE_MAX_ENTRIES: u64 = 4_194_304u64
+priv const F64_INV_2POW53: f64 = 1.0f64 / 9007199254740992.0f64
+
+/// Advances a SplitMix64 state in place and returns the next mixed 64-bit word.
+@overflow(wrap)
+pub fn splitmix64_next(mut state: u64) -> u64 {
+    state = state + 0x9E37_79B9_7F4A_7C15u64
+    let z0: u64 = (state ^ (state >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    let z1: u64 = (z0 ^ (z0 >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    z1 ^ (z1 >> 31u64)
+}
+
+/// Advances a SplitMix64 state and returns a uniform `f64` in `[0.0, 1.0)`.
+pub fn splitmix64_unit_f64(mut state: u64) -> f64 {
+    let w: u64 = splitmix64_next(mut state)
+    (w >> 11u64).to_f64() * F64_INV_2POW53
+}
+
+/// Combined persistent state for all Ender IO machines and capacitor bank clusters.
+pub struct EnderIoWorld {
+    /// Flat SoA machine pool.
+    pub machines: MachinePool
+    /// Flat capacitor bank multiblock cluster pool.
+    pub banks: CapacitorBankPool
+}
+
+/// Creates an empty `EnderIoWorld` with pre-reserved machine and bank capacities.
+pub fn EnderIoWorld.new(machine_cap: u64, bank_cap: u64) -> EnderIoWorld {
+    EnderIoWorld {
+        machines: MachinePool.new(machine_cap),
+        banks: CapacitorBankPool.new(bank_cap),
+    }
+}
+
+priv fn push_f32_le(mut out: std.bytes.Bytes, v: f32) {
+    let buf: [u8; 4] = [0u8; 4]
+    wire.put_f32_le(mut buf, 0u64, v)
+    out.push_bytes(buf)
+}
+
+priv fn push_bool(mut out: std.bytes.Bytes, v: bool) {
+    out.push_byte(if v { 1u8 } else { 0u8 })
+}
+
+priv fn read_u8(raw: [u8], mut pos: u64) -> u8 fails { save.SaveError } {
+    if pos >= raw.len() {
+        fail save.SaveError.Truncated
+    }
+    let v: u8 = raw[pos]
+    pos += 1u64
+    v
+}
+
+priv fn read_bool(raw: [u8], mut pos: u64) -> bool fails { save.SaveError } {
+    let b: u8 = read_u8(raw, mut pos)?
+    if b == 0u8 {
+        false
+    } else if b == 1u8 {
+        true
+    } else {
+        fail save.SaveError.BadHeader
+    }
+}
+
+priv fn read_u16_le(raw: [u8], mut pos: u64) -> u16 fails { save.SaveError } {
+    if raw.len() - pos < 2u64 {
+        fail save.SaveError.Truncated
+    }
+    let v: u16 = wire.get_u16_le(raw, pos)
+    pos += 2u64
+    v
+}
+
+priv fn read_u32_le(raw: [u8], mut pos: u64) -> u32 fails { save.SaveError } {
+    if raw.len() - pos < 4u64 {
+        fail save.SaveError.Truncated
+    }
+    let v: u32 = wire.get_u32_le(raw, pos)
+    pos += 4u64
+    v
+}
+
+priv fn read_i32_le(raw: [u8], mut pos: u64) -> i32 fails { save.SaveError } {
+    if raw.len() - pos < 4u64 {
+        fail save.SaveError.Truncated
+    }
+    let v: i32 = wire.get_i32_le(raw, pos)
+    pos += 4u64
+    v
+}
+
+priv fn read_u64_le(raw: [u8], mut pos: u64) -> u64 fails { save.SaveError } {
+    if raw.len() - pos < 8u64 {
+        fail save.SaveError.Truncated
+    }
+    let v: u64 = wire.get_u64_le(raw, pos)
+    pos += 8u64
+    v
+}
+
+priv fn read_i64_le(raw: [u8], mut pos: u64) -> i64 fails { save.SaveError } {
+    if raw.len() - pos < 8u64 {
+        fail save.SaveError.Truncated
+    }
+    let v: i64 = wire.get_i64_le(raw, pos)
+    pos += 8u64
+    v
+}
+
+priv fn read_f32_le(raw: [u8], mut pos: u64) -> f32 fails { save.SaveError } {
+    if raw.len() - pos < 4u64 {
+        fail save.SaveError.Truncated
+    }
+    let v: f32 = wire.get_f32_le(raw, pos)
+    pos += 4u64
+    v
+}
+
+priv fn encode_filter(mut out: std.bytes.Bytes, f: resource.ResourceFilter) {
+    let mode_b: u8 = match f.mode {
+        .Whitelist => 0u8,
+        .Blacklist => 1u8,
+    }
+    out.push_byte(mode_b)
+    push_bool(mut out, f.match_meta)
+    push_bool(mut out, f.match_kind)
+    out.push_byte(f.kind_mask)
+    out.push_u64_le(f.min_amount.to_u64())
+    out.push_u64_le(f.max_amount.to_u64())
+    out.push_u32_le(f.keys.len().to_u32())
+    let i: u64 = 0u64
+    while i < f.keys.len() {
+        out.push_u64_le(f.keys[i].bits)
+        i += 1u64
+    }
+    out.push_u32_le(f.tag_ids.len().to_u32())
+    i = 0u64
+    while i < f.tag_ids.len() {
+        out.push_u32_le(f.tag_ids[i])
+        i += 1u64
+    }
+    out.push_u32_le(f.mod_ids.len().to_u32())
+    i = 0u64
+    while i < f.mod_ids.len() {
+        out.push_u16_le(f.mod_ids[i])
+        i += 1u64
+    }
+}
+
+priv fn decode_filter(raw: [u8], mut pos: u64) -> resource.ResourceFilter fails { save.SaveError } {
+    let mode_b: u8 = read_u8(raw, mut pos)?
+    let mode: resource.FilterMode = if mode_b == 0u8 {
+        .Whitelist
+    } else if mode_b == 1u8 {
+        .Blacklist
+    } else {
+        fail save.SaveError.BadHeader
+    }
+    let f: resource.ResourceFilter = resource.ResourceFilter.new(mode)
+    f.match_meta = read_bool(raw, mut pos)?
+    f.match_kind = read_bool(raw, mut pos)?
+    f.kind_mask = read_u8(raw, mut pos)?
+    f.min_amount = read_i64_le(raw, mut pos)?
+    f.max_amount = read_i64_le(raw, mut pos)?
+    let kn: u64 = read_u32_le(raw, mut pos)?.to_u64()
+    if kn > SAVE_MAX_ENTRIES {
+        fail save.SaveError.TooLarge
+    }
+    let i: u64 = 0u64
+    while i < kn {
+        let bits: u64 = read_u64_le(raw, mut pos)?
+        resource.ResourceFilter.add_key(mut f, resource.key_from_bits(bits))
+        i += 1u64
+    }
+    let tn: u64 = read_u32_le(raw, mut pos)?.to_u64()
+    if tn > SAVE_MAX_ENTRIES {
+        fail save.SaveError.TooLarge
+    }
+    i = 0u64
+    while i < tn {
+        resource.ResourceFilter.add_tag(mut f, read_u32_le(raw, mut pos)?)
+        i += 1u64
+    }
+    let mn: u64 = read_u32_le(raw, mut pos)?.to_u64()
+    if mn > SAVE_MAX_ENTRIES {
+        fail save.SaveError.TooLarge
+    }
+    i = 0u64
+    while i < mn {
+        resource.ResourceFilter.add_mod(mut f, read_u16_le(raw, mut pos)?)
+        i += 1u64
+    }
+    f
+}
+
+priv fn encode_cluster(mut out: std.bytes.Bytes, c: CapacitorBankCluster) {
+    out.push_u32_le(c.id)
+    out.push_byte(bank_tier_to_u8(c.tier))
+    out.push_u32_le(c.block_count)
+    out.push_u64_le(c.energy.to_u64())
+    out.push_u64_le(c.max_in.to_u64())
+    out.push_u64_le(c.max_out.to_u64())
+    out.push_u64_le(c.tick_in.to_u64())
+    out.push_u64_le(c.tick_out.to_u64())
+    out.push_byte(c.ring_cursor)
+    out.push_byte(c.ring_filled)
+    let r: u64 = 0u64
+    while r < CAPBANK_AVG_WINDOW {
+        out.push_u64_le(c.in_ring[r].to_u64())
+        out.push_u64_le(c.out_ring[r].to_u64())
+        r += 1u64
+    }
+    out.push_byte(redstone_mode_to_u8(c.input_rs))
+    out.push_byte(redstone_mode_to_u8(c.output_rs))
+    out.push_u32_le(c.io_config)
+}
+
+priv fn push_len_prefixed_bytes(mut out: std.bytes.Bytes, data: [u8]) {
+    out.push_u32_le(data.len().to_u32())
+    if data.len() > 0u64 {
+        out.push_bytes(data)
+    }
+}
+
+/// Encodes `machines` and `banks` into a checksummed `save.BlobFrame` (`MSAV1`, CRC-32 + BLAKE3-256).
+/// When `compress` is `true`, raw RFC 1951 DEFLATE is applied if strictly smaller.
+pub fn encode_world_blob(
+    machines: MachinePool,
+    banks: CapacitorBankPool,
+    compress: bool,
+) -> Vec<u8> {
+    let mcount: u64 = machines.kind.len()
+    let bcount: u64 = banks.clusters.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64 + mcount * 160u64 + bcount * 400u64)
+
+    out.push_u32_le(mcount.to_u32())
+    let i: u64 = 0u64
+    while i < mcount {
+        out.push_byte(machine_kind_to_u8(machines.kind[i]))
+        let cs: CapacitorSlot = machines.cap_slot[i]
+        out.push_byte(cap_kind_to_u8(cs.kind))
+        push_f32_le(mut out, cs.loot_base)
+        out.push_byte(cap_key_to_u8(cs.spec_key))
+        push_f32_le(mut out, cs.loot_spec)
+        out.push_u32_le(machines.io_config[i])
+        out.push_byte(redstone_mode_to_u8(machines.redstone_mode[i]))
+        push_bool(mut out, machines.redstone_powered[i])
+        out.push_u64_le(machines.energy[i].to_u64())
+        out.push_u64_le(machines.energy_cap[i].to_u64())
+        out.push_u64_le(machines.base_energy_cap[i].to_u64())
+        out.push_u64_le(machines.base_max_io[i].to_u64())
+        out.push_u32_le(machines.progress[i].to_u32())
+        out.push_u32_le(machines.progress_max[i].to_u32())
+        push_bool(mut out, machines.active[i])
+        out.push_u32_le(machines.active_recipe[i].to_u32())
+        out.push_byte(machines.sub_mode[i])
+        out.push_byte(machines.range[i])
+        out.push_byte(machines.sky_light_override[i])
+        out.push_u32_le(machines.pos_x[i].to_u32())
+        out.push_u32_le(machines.pos_y[i].to_u32())
+        out.push_u32_le(machines.pos_z[i].to_u32())
+        out.push_u32_le(machines.dim[i].to_u32())
+        let gb: GrindingBall = machines.ball[i]
+        push_f32_le(mut out, gb.main_mul)
+        push_f32_le(mut out, gb.bonus_mul)
+        push_f32_le(mut out, gb.power_mul)
+        out.push_u32_le(gb.durability.to_u32())
+        out.push_u32_le(gb.max_durability.to_u32())
+        out.push_u32_le(machines.burn_left[i].to_u32())
+        out.push_u32_le(machines.burn_max[i].to_u32())
+        out.push_u32_le(machines.tool_a_dur[i].to_u32())
+        out.push_u32_le(machines.tool_b_dur[i].to_u32())
+        out.push_u64_le(machines.fluid_key[i])
+        out.push_u64_le(machines.fluid_amount[i].to_u64())
+        out.push_u64_le(machines.fluid_cap[i].to_u64())
+        out.push_u64_le(machines.xp_points[i].to_u64())
+        out.push_u32_le(machines.aux_u32[i])
+        out.push_u64_le(machines.aux_i64[i].to_u64())
+        out.push_u64_le(machines.aux_i64_b[i].to_u64())
+        out.push_u32_le(machines.filter_idx[i].to_u32())
+        i += 1u64
+    }
+
+    // Filters
+    out.push_u32_le(machines.filters.len().to_u32())
+    i = 0u64
+    while i < machines.filters.len() {
+        encode_filter(mut out, machines.filters[i])
+        i += 1u64
+    }
+
+    // Flat SoA input & output inventories (reusing resource.Inventory binary codec).
+    let in_bytes: Vec<u8> = resource.Inventory.serialize_bin(machines.in_inv)
+    let out_bytes: Vec<u8> = resource.Inventory.serialize_bin(machines.out_inv)
+    push_len_prefixed_bytes(mut out, in_bytes.view_of())
+    push_len_prefixed_bytes(mut out, out_bytes.view_of())
+
+    // Fuel, recipe XP, and custom bucket tables.
+    out.push_u32_le(machines.fuel_keys.len().to_u32())
+    i = 0u64
+    while i < machines.fuel_keys.len() {
+        out.push_u64_le(machines.fuel_keys[i])
+        out.push_u32_le(machines.fuel_ticks[i].to_u32())
+        i += 1u64
+    }
+    out.push_u32_le(machines.recipe_xp_ids.len().to_u32())
+    i = 0u64
+    while i < machines.recipe_xp_ids.len() {
+        out.push_u32_le(machines.recipe_xp_ids[i])
+        out.push_u32_le(machines.recipe_xp_levels[i].to_u32())
+        i += 1u64
+    }
+    out.push_u32_le(machines.bucket_items.len().to_u32())
+    i = 0u64
+    while i < machines.bucket_items.len() {
+        out.push_u64_le(machines.bucket_items[i])
+        out.push_u64_le(machines.bucket_fluids[i])
+        i += 1u64
+    }
+
+    // Capacitor bank clusters.
+    out.push_u32_le(banks.next_id)
+    out.push_u32_le(bcount.to_u32())
+    i = 0u64
+    while i < bcount {
+        encode_cluster(mut out, banks.clusters[i])
+        i += 1u64
+    }
+
+    let payload: Vec<u8> = std.bytes.Bytes.into_vec(move out)
+    save.encode_blob(SAVE_SCHEMA_HASH, SAVE_SCHEMA_VERSION, payload.view_of(), compress)
+}
+
+/// Decodes and authenticates an `EnderIoWorld` from a `save.BlobFrame` produced by `encode_world_blob`.
+/// Fails with `save.SaveError` on checksum mismatch, schema mismatch, truncation, or corrupt fields.
+pub fn decode_world_blob(raw: [u8]) -> EnderIoWorld fails { save.SaveError } {
+    let decoded: save.DecodedBlob = save.decode_blob(raw, SAVE_MAX_RAW_BYTES)?
+    if decoded.schema_hash != SAVE_SCHEMA_HASH {
+        fail save.SaveError.BadMagic
+    }
+    if decoded.schema_version != SAVE_SCHEMA_VERSION {
+        fail save.SaveError.UnsupportedVersion
+    }
+    let buf: [u8] = decoded.payload.view_of()
+    let pos: u64 = 0u64
+
+    let mcount: u64 = read_u32_le(buf, mut pos)?.to_u64()
+    if mcount > SAVE_MAX_ENTRIES {
+        fail save.SaveError.TooLarge
+    }
+    let mp: MachinePool = MachinePool.new(mcount)
+    let i: u64 = 0u64
+    while i < mcount {
+        let kind: MachineKind = match machine_kind_from_u8(read_u8(buf, mut pos)?) {
+            .Some(k) => k,
+            .None => fail save.SaveError.BadHeader,
+        }
+        let ck: CapKind = match cap_kind_from_u8(read_u8(buf, mut pos)?) {
+            .Some(k) => k,
+            .None => fail save.SaveError.BadHeader,
+        }
+        let loot_base: f32 = read_f32_le(buf, mut pos)?
+        let sk: CapKey = match cap_key_from_u8(read_u8(buf, mut pos)?) {
+            .Some(k) => k,
+            .None => fail save.SaveError.BadHeader,
+        }
+        let loot_spec: f32 = read_f32_le(buf, mut pos)?
+        let cs: CapacitorSlot = match ck {
+            .Loot => CapacitorSlot.loot(loot_base, sk, loot_spec),
+            _ => CapacitorSlot.from_kind(ck),
+        }
+        let io_cfg: u32 = read_u32_le(buf, mut pos)?
+        let rs_mode: RedstoneMode = match redstone_mode_from_u8(read_u8(buf, mut pos)?) {
+            .Some(m) => m,
+            .None => fail save.SaveError.BadHeader,
+        }
+        let rs_pow: bool = read_bool(buf, mut pos)?
+        let energy: i64 = read_i64_le(buf, mut pos)?
+        let energy_cap: i64 = read_i64_le(buf, mut pos)?
+        let base_cap: i64 = read_i64_le(buf, mut pos)?
+        let base_io: i64 = read_i64_le(buf, mut pos)?
+        let prog: i32 = read_i32_le(buf, mut pos)?
+        let prog_max: i32 = read_i32_le(buf, mut pos)?
+        let act: bool = read_bool(buf, mut pos)?
+        let act_r: i32 = read_i32_le(buf, mut pos)?
+        let sm: u8 = read_u8(buf, mut pos)?
+        let rng_v: u8 = clamp_vacuum_range(read_u8(buf, mut pos)?)
+        let sky_ov: u8 = read_u8(buf, mut pos)?
+        let px: i32 = read_i32_le(buf, mut pos)?
+        let py: i32 = read_i32_le(buf, mut pos)?
+        let pz: i32 = read_i32_le(buf, mut pos)?
+        let dm: i32 = read_i32_le(buf, mut pos)?
+        let gb_main: f32 = read_f32_le(buf, mut pos)?
+        let gb_bonus: f32 = read_f32_le(buf, mut pos)?
+        let gb_power: f32 = read_f32_le(buf, mut pos)?
+        let gb_dur: i32 = read_i32_le(buf, mut pos)?
+        let gb_max: i32 = read_i32_le(buf, mut pos)?
+        let bl: i32 = read_i32_le(buf, mut pos)?
+        let bm: i32 = read_i32_le(buf, mut pos)?
+        let ta: i32 = read_i32_le(buf, mut pos)?
+        let tb: i32 = read_i32_le(buf, mut pos)?
+        let fk: u64 = read_u64_le(buf, mut pos)?
+        let fa: i64 = read_i64_le(buf, mut pos)?
+        let fc: i64 = read_i64_le(buf, mut pos)?
+        let xp: i64 = read_i64_le(buf, mut pos)?
+        let au: u32 = read_u32_le(buf, mut pos)?
+        let ai_a: i64 = read_i64_le(buf, mut pos)?
+        let ai_b: i64 = read_i64_le(buf, mut pos)?
+        let fi: i32 = read_i32_le(buf, mut pos)?
+
+        let gb: GrindingBall = if gb_dur <= 0i32 || !std.f32.is_finite(gb_main) || !std.f32.is_finite(gb_bonus) || !std.f32.is_finite(gb_power) {
+            GrindingBall.none()
+        } else {
+            GrindingBall {
+                main_mul: gb_main,
+                bonus_mul: gb_bonus,
+                power_mul: gb_power,
+                durability: gb_dur,
+                max_durability: gb_max,
+            }
+        }
+
+        mp.kind.push(kind)
+        mp.cap_slot.push(cs)
+        mp.io_config.push(io_cfg)
+        mp.redstone_mode.push(rs_mode)
+        mp.redstone_powered.push(rs_pow)
+        mp.energy.push(if energy < 0i64 { 0i64 } else { energy })
+        mp.energy_cap.push(if energy_cap < 0i64 { 0i64 } else { energy_cap })
+        mp.base_energy_cap.push(if base_cap < 0i64 { 0i64 } else { base_cap })
+        mp.base_max_io.push(if base_io < 0i64 { 0i64 } else { base_io })
+        mp.progress.push(if prog < 0i32 { 0i32 } else { prog })
+        mp.progress_max.push(if prog_max < 0i32 { 0i32 } else { prog_max })
+        mp.active.push(act)
+        mp.active_recipe.push(act_r)
+        mp.sub_mode.push(sm)
+        mp.range.push(rng_v)
+        mp.sky_light_override.push(sky_ov)
+        mp.pos_x.push(px)
+        mp.pos_y.push(py)
+        mp.pos_z.push(pz)
+        mp.dim.push(dm)
+        mp.ball.push(gb)
+        mp.burn_left.push(if bl < 0i32 { 0i32 } else { bl })
+        mp.burn_max.push(if bm < 0i32 { 0i32 } else { bm })
+        mp.tool_a_dur.push(if ta < 0i32 { 0i32 } else { ta })
+        mp.tool_b_dur.push(if tb < 0i32 { 0i32 } else { tb })
+        mp.fluid_key.push(fk)
+        mp.fluid_amount.push(if fa < 0i64 { 0i64 } else { fa })
+        mp.fluid_cap.push(if fc < 0i64 { 0i64 } else { fc })
+        mp.xp_points.push(if xp < 0i64 { 0i64 } else { xp })
+        mp.aux_u32.push(au)
+        mp.aux_i64.push(ai_a)
+        mp.aux_i64_b.push(ai_b)
+        mp.filter_idx.push(fi)
+        i += 1u64
+    }
+
+    let fcount: u64 = read_u32_le(buf, mut pos)?.to_u64()
+    if fcount > SAVE_MAX_ENTRIES {
+        fail save.SaveError.TooLarge
+    }
+    i = 0u64
+    while i < fcount {
+        mp.filters.push(decode_filter(buf, mut pos)?)
+        i += 1u64
+    }
+
+    let in_len: u64 = read_u32_le(buf, mut pos)?.to_u64()
+    if buf.len() - pos < in_len {
+        fail save.SaveError.Truncated
+    }
+    mp.in_inv = match resource.Inventory.deserialize_bin(buf[pos..pos + in_len]) {
+        .Some(inv) => move inv,
+        .None => fail save.SaveError.BadChecksum,
+    }
+    pos += in_len
+    if resource.Inventory.slot_count(mp.in_inv) != mcount * MACHINE_IN_STRIDE {
+        fail save.SaveError.BadHeader
+    }
+
+    let out_len: u64 = read_u32_le(buf, mut pos)?.to_u64()
+    if buf.len() - pos < out_len {
+        fail save.SaveError.Truncated
+    }
+    mp.out_inv = match resource.Inventory.deserialize_bin(buf[pos..pos + out_len]) {
+        .Some(inv) => move inv,
+        .None => fail save.SaveError.BadChecksum,
+    }
+    pos += out_len
+    if resource.Inventory.slot_count(mp.out_inv) != mcount * MACHINE_OUT_STRIDE {
+        fail save.SaveError.BadHeader
+    }
+
+    let fuel_n: u64 = read_u32_le(buf, mut pos)?.to_u64()
+    if fuel_n > SAVE_MAX_ENTRIES {
+        fail save.SaveError.TooLarge
+    }
+    i = 0u64
+    while i < fuel_n {
+        let fk: u64 = read_u64_le(buf, mut pos)?
+        let ft: i32 = read_i32_le(buf, mut pos)?
+        mp.fuel_keys.push(fk)
+        mp.fuel_ticks.push(ft)
+        i += 1u64
+    }
+    let rxp_n: u64 = read_u32_le(buf, mut pos)?.to_u64()
+    if rxp_n > SAVE_MAX_ENTRIES {
+        fail save.SaveError.TooLarge
+    }
+    i = 0u64
+    while i < rxp_n {
+        let rid: u32 = read_u32_le(buf, mut pos)?
+        let rlvl: i32 = read_i32_le(buf, mut pos)?
+        mp.recipe_xp_ids.push(rid)
+        mp.recipe_xp_levels.push(rlvl)
+        i += 1u64
+    }
+    let bm_n: u64 = read_u32_le(buf, mut pos)?.to_u64()
+    if bm_n > SAVE_MAX_ENTRIES {
+        fail save.SaveError.TooLarge
+    }
+    i = 0u64
+    while i < bm_n {
+        let bi: u64 = read_u64_le(buf, mut pos)?
+        let bf: u64 = read_u64_le(buf, mut pos)?
+        mp.bucket_items.push(bi)
+        mp.bucket_fluids.push(bf)
+        i += 1u64
+    }
+
+    let next_id: u32 = read_u32_le(buf, mut pos)?
+    let bcount: u64 = read_u32_le(buf, mut pos)?.to_u64()
+    if bcount > SAVE_MAX_ENTRIES {
+        fail save.SaveError.TooLarge
+    }
+    let bp: CapacitorBankPool = CapacitorBankPool.new(bcount)
+    bp.next_id = next_id
+    i = 0u64
+    while i < bcount {
+        let cid: u32 = read_u32_le(buf, mut pos)?
+        let tier: BankTier = match bank_tier_from_u8(read_u8(buf, mut pos)?) {
+            .Some(t) => t,
+            .None => fail save.SaveError.BadHeader,
+        }
+        let blocks: u32 = read_u32_le(buf, mut pos)?
+        let energy: i64 = read_i64_le(buf, mut pos)?
+        let max_in: i64 = read_i64_le(buf, mut pos)?
+        let max_out: i64 = read_i64_le(buf, mut pos)?
+        let tick_in: i64 = read_i64_le(buf, mut pos)?
+        let tick_out: i64 = read_i64_le(buf, mut pos)?
+        let cursor: u8 = read_u8(buf, mut pos)?
+        let filled: u8 = read_u8(buf, mut pos)?
+        if filled.to_u64() > CAPBANK_AVG_WINDOW || cursor.to_u64() >= CAPBANK_AVG_WINDOW {
+            fail save.SaveError.BadHeader
+        }
+        let c: CapacitorBankCluster = CapacitorBankCluster.with_energy(cid, tier, blocks, energy)
+        CapacitorBankCluster.set_limits(mut c, max_in, max_out)
+        c.tick_in = clamp_i64(tick_in, 0i64, c.max_in)
+        c.tick_out = clamp_i64(tick_out, 0i64, c.max_out)
+        c.ring_cursor = cursor
+        c.ring_filled = filled
+        let r: u64 = 0u64
+        while r < CAPBANK_AVG_WINDOW {
+            c.in_ring[r] = read_i64_le(buf, mut pos)?
+            c.out_ring[r] = read_i64_le(buf, mut pos)?
+            r += 1u64
+        }
+        c.input_rs = match redstone_mode_from_u8(read_u8(buf, mut pos)?) {
+            .Some(m) => m,
+            .None => fail save.SaveError.BadHeader,
+        }
+        c.output_rs = match redstone_mode_from_u8(read_u8(buf, mut pos)?) {
+            .Some(m) => m,
+            .None => fail save.SaveError.BadHeader,
+        }
+        c.io_config = read_u32_le(buf, mut pos)?
+        CapacitorBankCluster.recompute_averages(mut c)
+        bp.clusters.push(move c)
+        i += 1u64
+    }
+
+    if pos != buf.len() {
+        fail save.SaveError.BadHeader
+    }
+    EnderIoWorld { machines: move mp, banks: move bp }
+}

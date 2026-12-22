@@ -63,7 +63,7 @@ pub const RADIUS_3: u8 = 8u8
 pub const ROW_H: f32 = 28.0f32
 
 /// Exact serialized byte stride of a single `UiInstance`.
-pub const UI_INSTANCE_BYTES: u64 = 32u64
+pub const UI_INSTANCE_BYTES: u64 = 40u64
 
 /// Instance flag bit 0: sample textured bitmap glyph from `uFont`.
 pub const FLAG_GLYPH: u8 = 1u8
@@ -71,8 +71,44 @@ pub const FLAG_GLYPH: u8 = 1u8
 /// Instance flag bit 1: draw hairline border ring only.
 pub const FLAG_BORDER: u8 = 2u8
 
-/// Maximum number of scissor clip slots per frame (`uClips[16]`).
-pub const MAX_CLIPS: u64 = 16u64
+/// Instance flag bit 2: sample procedural 9-slice sprite atlas from `uKit`.
+pub const FLAG_KIT_TEX: u8 = 4u8
+
+/// Instance flag bit 3: sample cached item/block icon atlas from `uItem`.
+pub const FLAG_ITEM_TEX: u8 = 8u8
+
+/// Instance flag bit 4: interpolate vertically from `rgba` (top) to `rgba1` (bottom).
+pub const FLAG_GRADIENT_V: u8 = 16u8
+
+/// Instance flag bit 5: render analytical outer rounded-box drop shadow (`aux0` = spread px).
+pub const FLAG_SHADOW: u8 = 32u8
+
+/// Instance flag bit 6: repeat sprite inside its atlas UV rect (`aux0..aux2` = tile size & scroll Y).
+pub const FLAG_TILED: u8 = 64u8
+
+/// Instance flag bit 7: clockwise radial cooldown sweep (`aux0` = progress `0..255`).
+pub const FLAG_COOLDOWN: u8 = 128u8
+
+/// Z-layer 0: backdrop elements rendered behind the base UI layer.
+pub const LAYER_BG: u8 = 0u8
+
+/// Z-layer 1: default primary UI layer (panels, controls, inventory slots).
+pub const LAYER_BASE: u8 = 1u8
+
+/// Z-layer 2: popovers, dropdowns, and modals (resets active clip to root).
+pub const LAYER_POPOVER: u8 = 2u8
+
+/// Z-layer 3: cursor-held dragged stacks (resets active clip to root).
+pub const LAYER_DRAG: u8 = 3u8
+
+/// Z-layer 4: deferred tooltips (resets active clip to root, always drawn last).
+pub const LAYER_TOOLTIP: u8 = 4u8
+
+/// Total number of Z-ordered UI rendering layers.
+pub const LAYER_COUNT: u64 = 5u64
+
+/// Maximum number of scissor clip slots per frame (`uClips[32]`).
+pub const MAX_CLIPS: u64 = 32u64
 
 /// Maximum UTF-8 byte length of any single string emitted in `encode_tree_json`.
 pub const MAX_TREE_STR_BYTES: u64 = 512u64
@@ -85,17 +121,21 @@ priv const GL_NEAREST: i32 = 0x2600i32
 priv const GL_CLAMP_TO_EDGE: i32 = 0x812Fi32
 priv const GL_STREAM_DRAW: u32 = 0x88E0u32
 priv const UI_INITIAL_VBO_BYTES: u64 = 65536u64
+priv const LAYER_BASE_INIT_BYTES: u64 = 16384u64
+priv const LAYER_AUX_INIT_BYTES: u64 = 4096u64
+priv const MAX_LAYER_DEPTH: u64 = 16u64
+priv const MAX_CLIP_STACK: u64 = 48u64
 priv const MAX_PLOT_BARS: u64 = 512u64
 
 // ---------------------------------------------------------------------------
-// 32-byte GPU Instance Record
+// 40-byte GPU Instance Record
 // ---------------------------------------------------------------------------
 
-/// 32-byte GPU instanced quad record matching `msys_gl_create_ui_vao` 1:1.
+/// 40-byte GPU instanced quad record matching `msys_gl_create_ui_vao` 1:1.
 ///
-/// `rgba` is packed in little-endian `u8[4]` byte order (`0xAABBGGRR`) so bytes
-/// `24..28` store `[r, g, b, a]` for OpenGL `GL_UNSIGNED_BYTE` normalized attribute
-/// location 2. Use `pack_rgba_le` to convert from canonical `0xRRGGBBAA` tokens.
+/// `rgba` and `rgba1` are packed in little-endian `u8[4]` byte order (`0xAABBGGRR`)
+/// so bytes `24..28` and `32..36` store `[r, g, b, a]` for OpenGL `GL_UNSIGNED_BYTE`
+/// normalized attributes 2 and 4. Use `pack_rgba_le` to convert from `0xRRGGBBAA`.
 @repr(C) @derive(Copy)
 pub struct UiInstance {
     /// Left edge in logical GUI pixels (offset 0).
@@ -114,16 +154,26 @@ pub struct UiInstance {
     pub u1: u16
     /// Normalized bottom atlas UV in `0..65535` (offset 22).
     pub v1: u16
-    /// Packed LE `u8[4]` color (`0xAABBGGRR`; offset 24).
+    /// Packed LE `u8[4]` primary color (`0xAABBGGRR`; offset 24).
     pub rgba: u32
     /// Corner radius in logical pixels (offset 28).
     pub radius_px: u8
     /// Border thickness in logical pixels when `FLAG_BORDER` is set (offset 29).
     pub border_px: u8
-    /// Index into the 16-entry `uClips` scissor table (offset 30).
+    /// Index into the 32-entry `uClips` scissor table (offset 30).
     pub clip_idx: u8
-    /// Rendering flags (`FLAG_GLYPH` bit 0, `FLAG_BORDER` bit 1; offset 31).
+    /// Rendering flag bitmask (`FLAG_*`; offset 31).
     pub flags: u8
+    /// Packed LE `u8[4]` secondary color: gradient bottom / glint / shadow (offset 32).
+    pub rgba1: u32
+    /// Mode parameter 0 (9-slice left inset, tile width, shadow spread, cooldown 0..255; offset 36).
+    pub aux0: u8
+    /// Mode parameter 1 (9-slice top inset or tile height; offset 37).
+    pub aux1: u8
+    /// Mode parameter 2 (9-slice right inset or vertical tile scroll; offset 38).
+    pub aux2: u8
+    /// Mode parameter 3 (9-slice bottom inset or atlas selector; offset 39).
+    pub aux3: u8
 }
 
 /// Converts a canonical `0xRRGGBBAA` color token into little-endian `u8[4]` order
@@ -145,7 +195,7 @@ pub fn unpack_rgba_le(le: u32) -> u32 {
     (r << 24u32) | (g << 16u32) | (b << 8u32) | a
 }
 
-/// Appends `inst` as exactly 32 little-endian bytes onto `buf`.
+/// Appends `inst` as exactly 40 little-endian bytes onto `buf`.
 pub fn push_instance(mut buf: std.bytes.Bytes, inst: UiInstance) {
     buf.push_u32_le(inst.x.to_bits())
     buf.push_u32_le(inst.y.to_bits())
@@ -160,6 +210,16 @@ pub fn push_instance(mut buf: std.bytes.Bytes, inst: UiInstance) {
     buf.push_byte(inst.border_px)
     buf.push_byte(inst.clip_idx)
     buf.push_byte(inst.flags)
+    buf.push_u32_le(inst.rgba1)
+    buf.push_byte(inst.aux0)
+    buf.push_byte(inst.aux1)
+    buf.push_byte(inst.aux2)
+    buf.push_byte(inst.aux3)
+}
+
+priv struct TooltipLine {
+    pub text: str
+    pub rgba: u32
 }
 
 // ---------------------------------------------------------------------------
@@ -215,13 +275,25 @@ pub struct UiContext {
     pub focused_id: str
     /// Qualified ID of the widget currently capturing an active drag, or empty string.
     pub active_id: str
-    /// Packed 32-byte `UiInstance` byte stream for the current frame.
+    /// Whether the secondary (right) mouse button transitioned down this frame.
+    pub mouse_right_clicked: bool
+    /// Whether a Shift modifier key is held this frame.
+    pub shift_down: bool
+    /// Concatenated 40-byte `UiInstance` stream produced by `assemble_layers` / `flush_gpu`.
     pub inst_bytes: std.bytes.Bytes
-    /// Number of 32-byte instances written into `inst_bytes` this frame.
+    /// Total number of 40-byte instances emitted across all 5 Z-layers this frame.
     pub inst_count: u32
     /// Semantic `UiNode` records emitted during the current frame.
     pub nodes: Vec<UiNode>
-    /// `true` once shader program, VAO, VBO, and font texture are initialized.
+    /// Item/ingredient key currently hovered in an `item_slot` (`0` when none).
+    pub hovered_ingredient: u64
+    /// Cached `item_key -> slot_idx` entries present in the `uItem` atlas sheet.
+    pub icon_slots: Map<u64, u16>
+    /// Deduplicated `item_key` cache misses queued by `item_slot` this frame.
+    pub missing_icons: Vec<u64>
+    /// Screen-clamped bounds of the most recently finalized deferred tooltip.
+    pub last_tooltip_rect: marrow.Rect
+    /// `true` once shader program, VAO, VBO, font atlas, and kit atlas are initialized.
     pub gpu_ready: bool
     /// Linked OpenGL UI shader program handle.
     pub prog: u32
@@ -229,16 +301,40 @@ pub struct UiContext {
     pub vao: u32
     /// Streaming OpenGL VBO handle for `UiInstance` records.
     pub vbo: u32
-    /// OpenGL `GL_TEXTURE_2D` handle for the 128x64 RGBA8 font atlas.
+    /// OpenGL `GL_TEXTURE_2D` handle for the 128x64 RGBA8 font atlas (`uFont`, unit 0).
     pub font_tex: u32
-    priv clips: [marrow.Rect; 16]
+    /// OpenGL `GL_TEXTURE_2D` handle for the 256x256 RGBA8 procedural kit atlas (`uKit`, unit 1).
+    pub kit_tex: u32
+    /// Externally owned OpenGL `GL_TEXTURE_2D` handle for the 1024x1024 item sheet (`uItem`, unit 2).
+    pub item_tex: u32
+    /// Resource-pack generation counter for `item_tex` invalidation.
+    pub item_sheet_gen: u32
+    priv layer_bg: std.bytes.Bytes
+    priv layer_base: std.bytes.Bytes
+    priv layer_popover: std.bytes.Bytes
+    priv layer_drag: std.bytes.Bytes
+    priv layer_tooltip: std.bytes.Bytes
+    priv layer_counts: [u32; 5]
+    priv layer_stack: [u8; 16]
+    priv layer_clip_floor: [u8; 16]
+    priv layer_clip_saved: [u8; 16]
+    priv layer_clip_depth_saved: [u8; 16]
+    priv layer_depth: u8
+    priv current_layer: u8
+    priv clips: [marrow.Rect; 32]
     priv clip_count: u8
-    priv clip_stack: [u8; 16]
+    priv clip_stack: [u8; 48]
     priv clip_depth: u8
     priv current_clip: u8
     priv pending_clicks: Set<str>
     priv pending_sliders: Map<str, f32>
     priv pending_text: Map<str, str>
+    priv missing_icon_set: Set<u64>
+    priv tooltip_active: bool
+    priv tooltip_lines: Vec<TooltipLine>
+    priv tooltip_anchor_x: f32
+    priv tooltip_anchor_y: f32
+    priv excl: layout.ExclusionSet
     priv capture_mouse: bool
 }
 
@@ -250,6 +346,8 @@ pub fn UiContext.new() -> UiContext {
         w: 0.0f32
         h: 0.0f32
     }
+    let lstack: [u8; 16] = [LAYER_BASE; 16]
+    let lfloor: [u8; 16] = [1u8; 16]
     UiContext {
         width: 0i32
         height: 0i32
@@ -262,29 +360,57 @@ pub fn UiContext.new() -> UiContext {
         owner_mod: ""
         focused_id: ""
         active_id: ""
+        mouse_right_clicked: false
+        shift_down: false
         inst_bytes: std.bytes.Bytes.with_capacity(UI_INITIAL_VBO_BYTES)
         inst_count: 0u32
         nodes: Vec.new<UiNode>()
+        hovered_ingredient: 0u64
+        icon_slots: Map.new<u64, u16>()
+        missing_icons: Vec.new<u64>()
+        last_tooltip_rect: default_clip
         gpu_ready: false
         prog: 0u32
         vao: 0u32
         vbo: 0u32
         font_tex: 0u32
-        clips: [default_clip; 16]
+        kit_tex: 0u32
+        item_tex: 0u32
+        item_sheet_gen: 0u32
+        layer_bg: std.bytes.Bytes.with_capacity(LAYER_AUX_INIT_BYTES)
+        layer_base: std.bytes.Bytes.with_capacity(LAYER_BASE_INIT_BYTES)
+        layer_popover: std.bytes.Bytes.with_capacity(LAYER_AUX_INIT_BYTES)
+        layer_drag: std.bytes.Bytes.with_capacity(LAYER_AUX_INIT_BYTES)
+        layer_tooltip: std.bytes.Bytes.with_capacity(LAYER_AUX_INIT_BYTES)
+        layer_counts: [0u32; 5]
+        layer_stack: lstack
+        layer_clip_floor: lfloor
+        layer_clip_saved: [0u8; 16]
+        layer_clip_depth_saved: [1u8; 16]
+        layer_depth: 1u8
+        current_layer: LAYER_BASE
+        clips: [default_clip; 32]
         clip_count: 1u8
-        clip_stack: [0u8; 16]
+        clip_stack: [0u8; 48]
         clip_depth: 1u8
         current_clip: 0u8
         pending_clicks: Set.new<str>()
         pending_sliders: Map.new<str, f32>()
         pending_text: Map.new<str, str>()
+        missing_icon_set: Set.new<u64>()
+        tooltip_active: false
+        tooltip_lines: Vec.new<TooltipLine>()
+        tooltip_anchor_x: 0.0f32
+        tooltip_anchor_y: 0.0f32
+        excl: layout.ExclusionSet.new()
         capture_mouse: false
     }
 }
 
-/// Compiles the SDF UI shader, creates the instanced VAO/VBO, and uploads the
-/// embedded 128x64 RGBA8 bitmap font atlas. Safe no-op when already initialized
-/// or when no OpenGL context is current (leaves `ctx.gpu_ready == false`).
+/// Compiles the SDF UI shader, creates the 40-byte instanced VAO/VBO, and uploads
+/// both the 128x64 RGBA8 bitmap font atlas (`uFont`) and the 256x256 RGBA8 procedural
+/// kit sprite atlas (`uKit`). Safe no-op when already initialized or when no OpenGL
+/// context is current (leaves `ctx.gpu_ready == false`).
 pub fn init_gpu(mut ctx: UiContext) needs { sys.SysC } {
     if ctx.gpu_ready {
         return
@@ -305,7 +431,18 @@ pub fn init_gpu(mut ctx: UiContext) needs { sys.SysC } {
         GL_NEAREST,
         GL_CLAMP_TO_EDGE,
     )
-    if vbo == 0u32 || vao == 0u32 || tex == 0u32 {
+    let kit_dim: i32 = theme.ATLAS_DIM.to_i32()
+    let kit_tex: u32 = sys.SysC.msys_gl_create_tex2d(
+        kit_dim,
+        kit_dim,
+        GL_RGBA8,
+        GL_RGBA,
+        GL_UNSIGNED_BYTE,
+        GL_NEAREST,
+        GL_CLAMP_TO_EDGE,
+    )
+    if vbo == 0u32 || vao == 0u32 || tex == 0u32 || kit_tex == 0u32 {
+        sys.SysC.msys_gl_delete_tex2d(kit_tex)
         sys.SysC.msys_gl_delete_tex2d(tex)
         sys.SysC.msys_gl_delete_vao(vao)
         sys.SysC.msys_gl_delete_buffer(vbo)
@@ -321,20 +458,36 @@ pub fn init_gpu(mut ctx: UiContext) needs { sys.SysC } {
         GL_UNSIGNED_BYTE,
         std.Vec.view_of(pixels),
     )
+    let kit_pixels: Vec<u8> = theme.build_kit_atlas_rgba8()
+    sys.SysC.msys_gl_upload_tex2d(
+        kit_tex,
+        kit_dim,
+        kit_dim,
+        GL_RGBA,
+        GL_UNSIGNED_BYTE,
+        std.Vec.view_of(kit_pixels),
+    )
     sys.SysC.msys_gl_uniform1i(prog, "uFont", 0i32)
+    sys.SysC.msys_gl_uniform1i(prog, "uKit", 1i32)
+    sys.SysC.msys_gl_uniform1i(prog, "uItem", 2i32)
     ctx.prog = prog
     ctx.vbo = vbo
     ctx.vao = vao
     ctx.font_tex = tex
+    ctx.kit_tex = kit_tex
     ctx.gpu_ready = true
 }
 
 /// Releases all OpenGL resources owned by `ctx` and resets `ctx.gpu_ready`.
+/// Does not delete the externally owned `ctx.item_tex`.
 pub fn destroy_gpu(mut ctx: UiContext) needs { sys.SysC } {
+    sys.SysC.msys_gl_delete_tex2d(ctx.kit_tex)
     sys.SysC.msys_gl_delete_tex2d(ctx.font_tex)
     sys.SysC.msys_gl_delete_vao(ctx.vao)
     sys.SysC.msys_gl_delete_buffer(ctx.vbo)
     sys.SysC.msys_gl_delete_program(ctx.prog)
+    ctx.kit_tex = 0u32
+    ctx.item_tex = 0u32
     ctx.font_tex = 0u32
     ctx.vao = 0u32
     ctx.vbo = 0u32
@@ -342,9 +495,10 @@ pub fn destroy_gpu(mut ctx: UiContext) needs { sys.SysC } {
     ctx.gpu_ready = false
 }
 
-/// Starts a new immediate-mode UI frame, clearing buffered instances, semantic
-/// nodes, and the per-frame clip table while preserving queued synthetic agent
-/// overrides until consumed by their target widgets.
+/// Starts a new immediate-mode UI frame, clearing buffered per-layer instances,
+/// semantic nodes, missing icon misses, hovered ingredient state, exclusions,
+/// staged tooltip lines, and the 32-slot clip table while preserving queued
+/// synthetic agent overrides until consumed by their target widgets.
 pub fn begin_frame(
     mut ctx: UiContext,
     w: i32,
@@ -370,6 +524,8 @@ pub fn begin_frame(
     ctx.mouse_y = my
     ctx.mouse_down = mdown
     ctx.mouse_clicked = mclicked
+    ctx.mouse_right_clicked = false
+    ctx.shift_down = false
     ctx.scroll_y = scroll_y
     ctx.owner_mod = ""
     if !mdown {
@@ -377,7 +533,30 @@ pub fn begin_frame(
     }
     ctx.inst_bytes.clear()
     ctx.inst_count = 0u32
+    ctx.layer_bg.clear()
+    ctx.layer_base.clear()
+    ctx.layer_popover.clear()
+    ctx.layer_drag.clear()
+    ctx.layer_tooltip.clear()
+    let li: u64 = 0u64
+    while li < LAYER_COUNT {
+        ctx.layer_counts[li] = 0u32
+        li += 1u64
+    }
+    ctx.layer_stack[0u64] = LAYER_BASE
+    ctx.layer_clip_floor[0u64] = 1u8
+    ctx.layer_clip_saved[0u64] = 0u8
+    ctx.layer_clip_depth_saved[0u64] = 1u8
+    ctx.layer_depth = 1u8
+    ctx.current_layer = LAYER_BASE
+
     ctx.nodes.clear()
+    ctx.hovered_ingredient = 0u64
+    ctx.missing_icons.clear()
+    ctx.missing_icon_set.clear()
+    ctx.tooltip_active = false
+    ctx.tooltip_lines.clear()
+    layout.ExclusionSet.clear(mut ctx.excl)
     ctx.capture_mouse = false
 
     let root_clip: marrow.Rect = marrow.Rect {
@@ -389,8 +568,12 @@ pub fn begin_frame(
     let i: u64 = 0u64
     while i < MAX_CLIPS {
         ctx.clips[i] = root_clip
-        ctx.clip_stack[i] = 0u8
         i += 1u64
+    }
+    let si: u64 = 0u64
+    while si < MAX_CLIP_STACK {
+        ctx.clip_stack[si] = 0u8
+        si += 1u64
     }
     ctx.clip_count = 1u8
     ctx.clip_depth = 1u8
@@ -403,10 +586,89 @@ pub fn set_owner_mod(mut ctx: UiContext, mod_id: str) {
     ctx.owner_mod = mod_id.clone()
 }
 
+/// Sets whether the secondary (right) mouse button clicked on the current frame.
+pub fn set_right_click(mut ctx: UiContext, right_clicked: bool) {
+    ctx.mouse_right_clicked = right_clicked
+}
+
+/// Sets whether a Shift modifier key is held on the current frame.
+pub fn set_shift_down(mut ctx: UiContext, shift_down: bool) {
+    ctx.shift_down = shift_down
+}
+
+/// Pushes Z-layer `layer` (`LAYER_BG..=LAYER_TOOLTIP`) onto the layer stack.
+/// Layers at or above `LAYER_POPOVER` reset the active scissor clip to root slot `0`
+/// so dropdowns, dragged stacks, and tooltips are never clipped by parent containers.
+pub fn push_layer(mut ctx: UiContext, layer: u8) {
+    let clamped: u8 = if layer > LAYER_TOOLTIP { LAYER_TOOLTIP } else { layer }
+    let d: u64 = ctx.layer_depth.to_u64()
+    if d >= MAX_LAYER_DEPTH {
+        return
+    }
+    ctx.layer_stack[d] = clamped
+    ctx.layer_clip_saved[d] = ctx.current_clip
+    ctx.layer_clip_depth_saved[d] = ctx.clip_depth
+    if clamped >= LAYER_POPOVER {
+        if ctx.clip_depth.to_u64() < MAX_CLIP_STACK {
+            ctx.clip_stack[ctx.clip_depth.to_u64()] = 0u8
+            ctx.clip_depth += 1u8
+        }
+        ctx.current_clip = 0u8
+    }
+    ctx.layer_clip_floor[d] = ctx.clip_depth
+    ctx.layer_depth += 1u8
+    ctx.current_layer = clamped
+}
+
+/// Pops the current Z-layer and restores the previous layer and active clip slot.
+/// Popping the root `LAYER_BASE` entry is a safe no-op.
+pub fn pop_layer(mut ctx: UiContext) {
+    if ctx.layer_depth <= 1u8 {
+        return
+    }
+    ctx.layer_depth -= 1u8
+    let popped: u64 = ctx.layer_depth.to_u64()
+    ctx.clip_depth = ctx.layer_clip_depth_saved[popped]
+    ctx.current_clip = ctx.layer_clip_saved[popped]
+    ctx.current_layer = ctx.layer_stack[(ctx.layer_depth - 1u8).to_u64()]
+}
+
+/// Returns the currently active Z-layer (`LAYER_BG..=LAYER_TOOLTIP`).
+pub fn current_layer(ctx: UiContext) -> u8 {
+    ctx.current_layer
+}
+
+/// Returns the number of instances emitted into `layer` (`0..LAYER_COUNT`) this frame.
+pub fn layer_inst_count(ctx: UiContext, layer: u8) -> u32 {
+    if layer.to_u64() >= LAYER_COUNT {
+        return 0u32
+    }
+    ctx.layer_counts[layer.to_u64()]
+}
+
+/// Finalizes any unclosed staged tooltip and concatenates all 5 per-layer instance
+/// buffers (`LAYER_BG` through `LAYER_TOOLTIP`) into `ctx.inst_bytes` for a single
+/// instanced draw call. Idempotent within a frame.
+pub fn assemble_layers(mut ctx: UiContext) {
+    if ctx.tooltip_active {
+        end_tooltip(mut ctx)
+    }
+    ctx.inst_bytes.clear()
+    ctx.inst_bytes.push_bytes(ctx.layer_bg.view_of())
+    ctx.inst_bytes.push_bytes(ctx.layer_base.view_of())
+    ctx.inst_bytes.push_bytes(ctx.layer_popover.view_of())
+    ctx.inst_bytes.push_bytes(ctx.layer_drag.view_of())
+    ctx.inst_bytes.push_bytes(ctx.layer_tooltip.view_of())
+    ctx.inst_count = (ctx.inst_bytes.len() / UI_INSTANCE_BYTES).to_u32()
+}
+
 /// Intersects `r` with the active clip rectangle, allocates a new monotonic slot
-/// in the 16-entry per-frame clip table (so popped clips stay valid for already
+/// in the 32-entry per-frame clip table (so popped clips stay valid for already
 /// queued instances in the single draw call), and returns its clip index.
 pub fn push_clip(mut ctx: UiContext, r: marrow.Rect) -> u8 {
+    if ctx.clip_depth.to_u64() >= MAX_CLIP_STACK {
+        return ctx.current_clip
+    }
     let cur: marrow.Rect = ctx.clips[ctx.current_clip.to_u64()]
     let clipped: marrow.Rect = intersect_rect(cur, r)
     let next_idx: u8 = if ctx.clip_count.to_u64() < MAX_CLIPS {
@@ -417,17 +679,17 @@ pub fn push_clip(mut ctx: UiContext, r: marrow.Rect) -> u8 {
     } else {
         ctx.current_clip
     }
-    if ctx.clip_depth.to_u64() < MAX_CLIPS {
-        ctx.clip_stack[ctx.clip_depth.to_u64()] = next_idx
-        ctx.clip_depth += 1u8
-    }
+    ctx.clip_stack[ctx.clip_depth.to_u64()] = next_idx
+    ctx.clip_depth += 1u8
     ctx.current_clip = next_idx
     next_idx
 }
 
-/// Restores the previous scissor clip rectangle. Popping the root clip is a no-op.
+/// Restores the previous scissor clip rectangle. Popping past the root clip
+/// (or the active layer's clip floor) is a safe no-op.
 pub fn pop_clip(mut ctx: UiContext) {
-    if ctx.clip_depth > 1u8 {
+    let floor: u8 = ctx.layer_clip_floor[(ctx.layer_depth - 1u8).to_u64()]
+    if ctx.clip_depth > floor {
         ctx.clip_depth -= 1u8
         ctx.current_clip = ctx.clip_stack[(ctx.clip_depth - 1u8).to_u64()]
     }
@@ -499,6 +761,11 @@ pub fn rect_fill(mut ctx: UiContext, r: marrow.Rect, rgba: u32, radius_px: u8) {
             border_px: 0u8
             clip_idx: ctx.current_clip
             flags: 0u8
+            rgba1: 0u32
+            aux0: 0u8
+            aux1: 0u8
+            aux2: 0u8
+            aux3: 0u8
         },
     )
 }
@@ -524,6 +791,11 @@ pub fn rect_border(mut ctx: UiContext, r: marrow.Rect, rgba: u32, radius_px: u8,
             border_px
             clip_idx: ctx.current_clip
             flags: FLAG_BORDER
+            rgba1: 0u32
+            aux0: 0u8
+            aux1: 0u8
+            aux2: 0u8
+            aux3: 0u8
         },
     )
 }
@@ -559,7 +831,23 @@ priv fn rect_visible(ctx: UiContext, r: marrow.Rect) -> bool {
 }
 
 priv fn emit_inst(mut ctx: UiContext, inst: UiInstance) {
-    push_instance(mut ctx.inst_bytes, inst)
+    let l: u8 = ctx.current_layer
+    if l == LAYER_BG {
+        push_instance(mut ctx.layer_bg, inst)
+        ctx.layer_counts[0u64] += 1u32
+    } else if l == LAYER_BASE {
+        push_instance(mut ctx.layer_base, inst)
+        ctx.layer_counts[1u64] += 1u32
+    } else if l == LAYER_POPOVER {
+        push_instance(mut ctx.layer_popover, inst)
+        ctx.layer_counts[2u64] += 1u32
+    } else if l == LAYER_DRAG {
+        push_instance(mut ctx.layer_drag, inst)
+        ctx.layer_counts[3u64] += 1u32
+    } else {
+        push_instance(mut ctx.layer_tooltip, inst)
+        ctx.layer_counts[4u64] += 1u32
+    }
     ctx.inst_count += 1u32
 }
 
@@ -662,6 +950,11 @@ priv fn draw_text_raw(mut ctx: UiContext, content: str, x: f32, y: f32, scale: f
                     border_px: 0u8
                     clip_idx: ctx.current_clip
                     flags: FLAG_GLYPH
+                    rgba1: 0u32
+                    aux0: 0u8
+                    aux1: 0u8
+                    aux2: 0u8
+                    aux3: 0u8
                 },
             )
             pen_x += adv_x
@@ -1225,45 +1518,50 @@ pub fn plot(mut ctx: UiContext, id: str, samples: [f32], r: marrow.Rect, rgba: u
 // ---------------------------------------------------------------------------
 
 priv fn clip_uniform_name(idx: u64) -> str {
-    if idx == 0u64 {
-        "uClips[0]"
-    } else if idx == 1u64 {
-        "uClips[1]"
-    } else if idx == 2u64 {
-        "uClips[2]"
-    } else if idx == 3u64 {
-        "uClips[3]"
-    } else if idx == 4u64 {
-        "uClips[4]"
-    } else if idx == 5u64 {
-        "uClips[5]"
-    } else if idx == 6u64 {
-        "uClips[6]"
-    } else if idx == 7u64 {
-        "uClips[7]"
-    } else if idx == 8u64 {
-        "uClips[8]"
-    } else if idx == 9u64 {
-        "uClips[9]"
-    } else if idx == 10u64 {
-        "uClips[10]"
-    } else if idx == 11u64 {
-        "uClips[11]"
-    } else if idx == 12u64 {
-        "uClips[12]"
-    } else if idx == 13u64 {
-        "uClips[13]"
-    } else if idx == 14u64 {
-        "uClips[14]"
-    } else {
-        "uClips[15]"
+    match idx {
+        0u64 => "uClips[0]",
+        1u64 => "uClips[1]",
+        2u64 => "uClips[2]",
+        3u64 => "uClips[3]",
+        4u64 => "uClips[4]",
+        5u64 => "uClips[5]",
+        6u64 => "uClips[6]",
+        7u64 => "uClips[7]",
+        8u64 => "uClips[8]",
+        9u64 => "uClips[9]",
+        10u64 => "uClips[10]",
+        11u64 => "uClips[11]",
+        12u64 => "uClips[12]",
+        13u64 => "uClips[13]",
+        14u64 => "uClips[14]",
+        15u64 => "uClips[15]",
+        16u64 => "uClips[16]",
+        17u64 => "uClips[17]",
+        18u64 => "uClips[18]",
+        19u64 => "uClips[19]",
+        20u64 => "uClips[20]",
+        21u64 => "uClips[21]",
+        22u64 => "uClips[22]",
+        23u64 => "uClips[23]",
+        24u64 => "uClips[24]",
+        25u64 => "uClips[25]",
+        26u64 => "uClips[26]",
+        27u64 => "uClips[27]",
+        28u64 => "uClips[28]",
+        29u64 => "uClips[29]",
+        30u64 => "uClips[30]",
+        _ => "uClips[31]",
     }
 }
 
-/// Saves OpenGL state, binds the UI program, font atlas, viewport, and active
-/// `uClips` table, submits all queued quads in one `msys_gl_draw_ui_instanced`
-/// call, and restores the prior OpenGL state.
+/// Concatenates all 5 Z-layer buffers in order, saves OpenGL state, binds the UI
+/// program and all 3 texture atlases (`uFont`, `uKit`, `uItem`), uploads viewport
+/// and the active `uClips[32]` table, submits every queued quad in one
+/// `msys_gl_draw_ui_instanced` call, and restores the prior OpenGL state.
 pub fn flush_gpu(mut ctx: UiContext) needs { sys.SysC } {
+    if ctx.inst_count > 0u32 || ctx.tooltip_active {
+        assemble_layers(mut ctx)
+    }
     if !ctx.gpu_ready || ctx.inst_count == 0u32 {
         return
     }
@@ -1271,6 +1569,10 @@ pub fn flush_gpu(mut ctx: UiContext) needs { sys.SysC } {
     sys.SysC.msys_gl_use_program(ctx.prog)
     sys.SysC.msys_gl_bind_tex_unit(0u32, ctx.font_tex)
     sys.SysC.msys_gl_uniform1i(ctx.prog, "uFont", 0i32)
+    sys.SysC.msys_gl_bind_tex_unit(1u32, ctx.kit_tex)
+    sys.SysC.msys_gl_uniform1i(ctx.prog, "uKit", 1i32)
+    sys.SysC.msys_gl_bind_tex_unit(2u32, ctx.item_tex)
+    sys.SysC.msys_gl_uniform1i(ctx.prog, "uItem", 2i32)
 
     let vw: f32 = if ctx.width > 0i32 { ctx.width.to_f32() } else { 1.0f32 }
     let vh: f32 = if ctx.height > 0i32 { ctx.height.to_f32() } else { 1.0f32 }

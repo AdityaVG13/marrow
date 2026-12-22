@@ -1,0 +1,1957 @@
+namespace enderio
+
+// Flat Structure-of-Arrays (SoA) `MachinePool` covering all 15 Ender IO machine
+// families with zero Java `BlockEntity` overhead and strictly zero heap allocation
+// on steady-state `step_machines` and `step_vacuums` ticks.
+
+/// Fixed number of flat input slots per machine inside `MachinePool.in_inv`.
+pub const MACHINE_IN_STRIDE: u64 = 9u64
+/// Fixed number of flat output slots per machine inside `MachinePool.out_inv`.
+pub const MACHINE_OUT_STRIDE: u64 = 4u64
+/// Default per-slot stack capacity for machine inventories.
+pub const MACHINE_SLOT_LIMIT: i64 = 64i64
+/// Sentinel in `sky_light_override` indicating the machine uses `StepEnv.sky_light`.
+pub const SKY_LIGHT_USE_ENV: u8 = 255u8
+/// Sentinel in `active_recipe` and `filter_idx` indicating "none".
+pub const NONE_INDEX: i32 = -1i32
+
+/// Minimum collection radius (blocks) for `VacuumChest` and `XpVacuum`.
+pub const VACUUM_RANGE_MIN: u8 = 1u8
+/// Maximum collection radius (blocks) for `VacuumChest` and `XpVacuum`.
+pub const VACUUM_RANGE_MAX: u8 = 6u8
+
+/// Base energy buffer (FE) for standard powered processing machines with a Basic capacitor.
+pub const DEFAULT_MACHINE_ENERGY_CAP: i64 = 100_000i64
+/// Base max I/O (FE/t) for `WiredCharger` and standard machines with a Basic capacitor.
+pub const DEFAULT_MACHINE_MAX_IO: i64 = 1_000i64
+/// Base Stirling Generator output (FE/t) at Basic (`1.0`) capacitor level and `1.0x` efficiency.
+pub const STIRLING_BASE_FE_T: f32 = 40.0f32
+/// Default Powered Spawner progress target per mob spawn.
+pub const SPAWNER_DEFAULT_PROGRESS_MAX: i32 = 200i32
+/// Base Powered Spawner energy draw (FE/t) at Basic capacitor level.
+pub const SPAWNER_BASE_FE_T: f32 = 160.0f32
+/// Default XP level cost for a Soul Binder recipe when no per-recipe cost is registered.
+pub const SOUL_BINDER_DEFAULT_XP_LEVELS: i32 = 8i32
+/// Default Crafter energy cost (FE) when a recipe specifies `energy_cost == 0`.
+pub const CRAFTER_DEFAULT_FE: i64 = 2_500i64
+/// Default internal energy buffer (FE) for a Photovoltaic Cell.
+pub const SOLAR_DEFAULT_ENERGY_CAP: i64 = 20_000i64
+
+/// Maximum level accepted by `xp_points_for_level` without overflowing `i64`.
+pub const XP_MAX_LEVEL: i32 = 1_000_000_000i32
+
+priv const VACUUM_SCRATCH_CAP: u64 = 64u64
+priv const CHANCE_FULL_F64: f64 = 10000.0f64
+
+/// Grinding ball installed in a `SagMill`, modifying yield multipliers, power draw, and durability.
+@derive(Copy)
+pub struct GrindingBall {
+    /// Multiplier applied to guaranteed main output counts (`1.0` = none).
+    pub main_mul: f32
+    /// Multiplier applied to probabilistic bonus output chances (`1.0` = none).
+    pub bonus_mul: f32
+    /// Multiplier applied to per-tick FE consumption (`< 1.0` saves power).
+    pub power_mul: f32
+    /// Remaining durability measured in FE consumed (`0` = no ball / broken).
+    pub durability: i32
+    /// Initial durability of this grinding ball in FE.
+    pub max_durability: i32
+}
+
+/// Returns an empty `GrindingBall` with neutral multipliers (`1.0`) and `0` durability.
+pub fn GrindingBall.none() -> GrindingBall {
+    GrindingBall {
+        main_mul: 1.0f32,
+        bonus_mul: 1.0f32,
+        power_mul: 1.0f32,
+        durability: 0i32,
+        max_durability: 0i32,
+    }
+}
+
+/// Returns a Flint grinding ball (`1.20x` main, `1.25x` bonus, `0.85x` power, `24,000` FE durability).
+pub fn GrindingBall.flint() -> GrindingBall {
+    GrindingBall {
+        main_mul: 1.2f32,
+        bonus_mul: 1.25f32,
+        power_mul: 0.85f32,
+        durability: 24_000i32,
+        max_durability: 24_000i32,
+    }
+}
+
+/// Returns a Dark Steel grinding ball (`1.35x` main, `2.00x` bonus, `0.70x` power, `125,000` FE durability).
+pub fn GrindingBall.dark_steel() -> GrindingBall {
+    GrindingBall {
+        main_mul: 1.35f32,
+        bonus_mul: 2.0f32,
+        power_mul: 0.7f32,
+        durability: 125_000i32,
+        max_durability: 125_000i32,
+    }
+}
+
+/// Returns an End Steel grinding ball (`1.40x` main, `2.40x` bonus, `0.70x` power, `75,000` FE durability).
+pub fn GrindingBall.end_steel() -> GrindingBall {
+    GrindingBall {
+        main_mul: 1.4f32,
+        bonus_mul: 2.4f32,
+        power_mul: 0.7f32,
+        durability: 75_000i32,
+        max_durability: 75_000i32,
+    }
+}
+
+/// Returns a Soularium grinding ball (`1.20x` main, `2.15x` bonus, `0.90x` power, `80,000` FE durability).
+pub fn GrindingBall.soularium() -> GrindingBall {
+    GrindingBall {
+        main_mul: 1.2f32,
+        bonus_mul: 2.15f32,
+        power_mul: 0.9f32,
+        durability: 80_000i32,
+        max_durability: 80_000i32,
+    }
+}
+
+/// Returns `true` when `ball` still has remaining durability (`> 0`).
+pub fn GrindingBall.is_active(ball: GrindingBall) -> bool {
+    ball.durability > 0i32
+}
+
+/// World environment snapshot supplied to `step_machines`.
+@derive(Copy, Eq)
+pub struct StepEnv {
+    /// Ambient sky light level (`0..=15`) when a machine does not override `sky_light_override`.
+    pub sky_light: u8
+    /// `true` when rain or snow is currently falling.
+    pub raining: bool
+    /// `true` during a thunderstorm.
+    pub thundering: bool
+    /// `true` during daytime (sun above horizon).
+    pub is_day: bool
+    /// Current monotonic server tick index.
+    pub tick: u64
+}
+
+/// Returns a clear-day `StepEnv` (`sky_light = 15`, `!raining`, `!thundering`, `is_day = true`).
+pub fn StepEnv.clear_day(tick: u64) -> StepEnv {
+    StepEnv {
+        sky_light: 15u8,
+        raining: false,
+        thundering: false,
+        is_day: true,
+        tick: tick,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exact Minecraft XP points <-> levels (pure integer arithmetic, zero loss)
+// ---------------------------------------------------------------------------
+
+/// Returns the exact XP points required to advance from `level` to `level + 1`.
+/// Uses the canonical Minecraft 1.8+/1.21+ piecewise linear formula (`0` clamped up to `0`).
+pub fn xp_bar_cap(level: i32) -> i64 {
+    let l: i64 = if level <= 0i32 { 0i64 } else { level.to_i64() }
+    if l < 16i64 {
+        2i64 * l + 7i64
+    } else if l < 31i64 {
+        5i64 * l - 38i64
+    } else {
+        9i64 * l - 158i64
+    }
+}
+
+/// Returns the exact cumulative XP points required to reach `level` from level `0`.
+/// Clamps `level < 0` to `0` and `level > XP_MAX_LEVEL` to `XP_MAX_LEVEL`.
+pub fn xp_points_for_level(level: i32) -> i64 {
+    if level <= 0i32 {
+        return 0i64
+    }
+    let clamped: i32 = if level > XP_MAX_LEVEL { XP_MAX_LEVEL } else { level }
+    let l: i64 = clamped.to_i64()
+    if l <= 16i64 {
+        l * l + 6i64 * l
+    } else if l <= 31i64 {
+        (5i64 * l * l - 81i64 * l + 720i64) / 2i64
+    } else {
+        (9i64 * l * l - 325i64 * l + 4440i64) / 2i64
+    }
+}
+
+/// Returns the exact largest `level` in `0..=XP_MAX_LEVEL` such that
+/// `xp_points_for_level(level) <= points`. Uses exact integer binary search (zero rounding loss).
+pub fn xp_level_from_points(points: i64) -> i32 {
+    if points <= 0i64 {
+        return 0i32
+    }
+    if points >= xp_points_for_level(XP_MAX_LEVEL) {
+        return XP_MAX_LEVEL
+    }
+    let lo: i32 = 0i32
+    let hi: i32 = XP_MAX_LEVEL
+    while lo < hi {
+        let mid: i32 = lo + (hi - lo + 1i32) / 2i32
+        if xp_points_for_level(mid) <= points {
+            lo = mid
+        } else {
+            hi = mid - 1i32
+        }
+    }
+    lo
+}
+
+/// Returns the exact leftover XP points inside the current level for total `points` (`>= 0`).
+pub fn xp_progress_points(points: i64) -> i64 {
+    if points <= 0i64 {
+        return 0i64
+    }
+    let lvl: i32 = xp_level_from_points(points)
+    points - xp_points_for_level(lvl)
+}
+
+/// Reconstructs exact total XP points from `(level, progress_points)`.
+pub fn xp_from_level_and_progress(level: i32, progress_points: i64) -> i64 {
+    let base: i64 = xp_points_for_level(level)
+    let rem: i64 = if progress_points < 0i64 { 0i64 } else { progress_points }
+    resource.sat_add_i64(base, rem)
+}
+
+/// Deducts `levels` full Minecraft levels from `points`, preserving the fractional remainder
+/// inside the current level. Returns `.None` if `xp_level_from_points(points) < levels`.
+pub fn xp_deduct_levels(points: i64, levels: i32) -> Option<i64> {
+    if levels <= 0i32 {
+        return .Some(if points < 0i64 { 0i64 } else { points })
+    }
+    if points < 0i64 {
+        return .None
+    }
+    let cur_lvl: i32 = xp_level_from_points(points)
+    if cur_lvl < levels {
+        return .None
+    }
+    let rem: i64 = points - xp_points_for_level(cur_lvl)
+    .Some(xp_points_for_level(cur_lvl - levels) + rem)
+}
+
+/// Converts raw XP points to equivalent XP Juice millibuckets (`20 mB` per point, saturating).
+pub fn xp_points_to_juice_mb(points: i64) -> i64 {
+    if points <= 0i64 {
+        return 0i64
+    }
+    if points > resource.I64_MAX / XP_MB_PER_POINT {
+        resource.I64_MAX
+    } else {
+        points * XP_MB_PER_POINT
+    }
+}
+
+/// Flat Structure-of-Arrays (SoA) container for all Ender IO machines in a simulation.
+pub struct MachinePool {
+    /// Machine family for each row.
+    pub kind: Vec<MachineKind>
+    /// Installed capacitor slot (including custom Loot capacitor rolls).
+    pub cap_slot: Vec<CapacitorSlot>
+    /// Packed 6-face I/O configuration (`4 bits x 6 faces`).
+    pub io_config: Vec<u32>
+    /// Redstone control mode (`Ignore`, `ActiveHigh`, `ActiveLow`).
+    pub redstone_mode: Vec<RedstoneMode>
+    /// Cached incoming redstone signal state for the current tick.
+    pub redstone_powered: Vec<bool>
+    /// Currently stored energy (FE).
+    pub energy: Vec<i64>
+    /// Effective maximum energy buffer (FE), scaled by installed capacitor.
+    pub energy_cap: Vec<i64>
+    /// Unscaled base energy buffer (FE) at Basic capacitor level (`1.0`).
+    pub base_energy_cap: Vec<i64>
+    /// Unscaled base max energy transfer (FE/t) at Basic capacitor level (`1.0`).
+    pub base_max_io: Vec<i64>
+    /// Current recipe/burn/spawn progress.
+    pub progress: Vec<i32>
+    /// Target progress required to finish the active operation.
+    pub progress_max: Vec<i32>
+    /// `true` when the machine performed work on the most recent tick.
+    pub active: Vec<bool>
+    /// Active `craft.RecipeIndex` recipe index, or `-1` (`NONE_INDEX`) when idle.
+    pub active_recipe: Vec<i32>
+    /// Machine-specific mode byte (`AlloyMode`, `SolarTier`, `FluidTank` tier `0=Basic/1=Pressurized`).
+    pub sub_mode: Vec<u8>
+    /// Vacuum collection radius (`1..=6` blocks) for `VacuumChest` and `XpVacuum`.
+    pub range: Vec<u8>
+    /// Per-machine sky light override (`0..=15`), or `SKY_LIGHT_USE_ENV` (`255`).
+    pub sky_light_override: Vec<u8>
+    /// Block X coordinate (used by spatial vacuum queries).
+    pub pos_x: Vec<i32>
+    /// Block Y coordinate (used by spatial vacuum queries).
+    pub pos_y: Vec<i32>
+    /// Block Z coordinate (used by spatial vacuum queries).
+    pub pos_z: Vec<i32>
+    /// Dimension ID (used by spatial vacuum queries).
+    pub dim: Vec<i32>
+    /// Installed `GrindingBall` for `SagMill` machines.
+    pub ball: Vec<GrindingBall>
+    /// Remaining burn ticks for `StirlingGenerator`.
+    pub burn_left: Vec<i32>
+    /// Initial burn duration (ticks) of the current `StirlingGenerator` fuel item.
+    pub burn_max: Vec<i32>
+    /// Remaining durability of tool slot A (axe) for `SliceNSplice`.
+    pub tool_a_dur: Vec<i32>
+    /// Remaining durability of tool slot B (shears) for `SliceNSplice`.
+    pub tool_b_dur: Vec<i32>
+    /// Stored packed fluid `ResourceKey.bits` (`0` when empty) for `FluidTank`.
+    pub fluid_key: Vec<u64>
+    /// Stored fluid volume in millibuckets for `FluidTank`.
+    pub fluid_amount: Vec<i64>
+    /// Maximum fluid volume in millibuckets (`16,000` Basic or `32,000` Pressurized).
+    pub fluid_cap: Vec<i64>
+    /// Stored exact Minecraft XP points (`XpObelisk`, `SoulBinder`, `Enchanter`, `XpVacuum`).
+    pub xp_points: Vec<i64>
+    /// Auxiliary `u32` (bound entity `def_id` for `PoweredSpawner`, locked recipe ID for `Crafter`).
+    pub aux_u32: Vec<u32>
+    /// Auxiliary `i64` (item FE charge for `WiredCharger`, pending spawn count for `PoweredSpawner`).
+    pub aux_i64: Vec<i64>
+    /// Second auxiliary `i64` (item max FE charge for `WiredCharger`).
+    pub aux_i64_b: Vec<i64>
+    /// Index into `filters` for `VacuumChest` (`-1` = allow all).
+    pub filter_idx: Vec<i32>
+    /// Registered `resource.ResourceFilter` instances owned by vacuum machines.
+    pub filters: Vec<resource.ResourceFilter>
+    /// Flat SoA input slot pool (`MACHINE_IN_STRIDE = 9` slots per machine).
+    pub in_inv: resource.Inventory
+    /// Flat SoA output slot pool (`MACHINE_OUT_STRIDE = 4` slots per machine).
+    pub out_inv: resource.Inventory
+    /// Registered solid fuel `ResourceKey.bits` for `StirlingGenerator`.
+    pub fuel_keys: Vec<u64>
+    /// Burn duration (ticks) parallel to `fuel_keys`.
+    pub fuel_ticks: Vec<i32>
+    /// Registered `craft.RecipeDef.id` values with custom XP level costs.
+    pub recipe_xp_ids: Vec<u32>
+    /// Required XP levels parallel to `recipe_xp_ids`.
+    pub recipe_xp_levels: Vec<i32>
+    /// Custom filled-bucket item `ResourceKey.bits` for `FluidTank`.
+    pub bucket_items: Vec<u64>
+    /// Matching fluid `ResourceKey.bits` parallel to `bucket_items`.
+    pub bucket_fluids: Vec<u64>
+}
+
+priv fn inv_append_slots(mut inv: resource.Inventory, count: u64, limit: i64) {
+    let i: u64 = 0u64
+    while i < count {
+        inv.keys.push(0u64)
+        inv.amounts.push(0i64)
+        inv.limits.push(limit)
+        i += 1u64
+    }
+    let total: u64 = inv.keys.len()
+    let need_words: u64 = if total == 0u64 { 0u64 } else { (total + 63u64) >> 6u64 }
+    while inv.dirty_words.len() < need_words {
+        inv.dirty_words.push(0u64)
+    }
+}
+
+priv fn kind_uses_capacitor(kind: MachineKind) -> bool {
+    match kind {
+        .PhotovoltaicCell => false,
+        .FluidTank => false,
+        .XpObelisk => false,
+        .VacuumChest => false,
+        .XpVacuum => false,
+        .Enchanter => false,
+        _ => true,
+    }
+}
+
+priv fn kind_default_base_cap(kind: MachineKind) -> i64 {
+    match kind {
+        .PhotovoltaicCell => SOLAR_DEFAULT_ENERGY_CAP,
+        .FluidTank => 0i64,
+        .XpObelisk => 0i64,
+        .VacuumChest => 0i64,
+        .XpVacuum => 0i64,
+        .Enchanter => 0i64,
+        .WiredCharger => 200_000i64,
+        .PoweredSpawner => 200_000i64,
+        _ => DEFAULT_MACHINE_ENERGY_CAP,
+    }
+}
+
+priv fn kind_in_slot_count(kind: MachineKind) -> u64 {
+    match kind {
+        .AlloySmelter => 3u64,
+        .SagMill => 1u64,
+        .SliceNSplice => 6u64,
+        .SoulBinder => 2u64,
+        .Enchanter => 3u64,
+        .Crafter => 9u64,
+        .PaintingMachine => 2u64,
+        _ => 1u64,
+    }
+}
+
+priv fn clamp_vacuum_range(r: u8) -> u8 {
+    if r < VACUUM_RANGE_MIN {
+        VACUUM_RANGE_MIN
+    } else if r > VACUUM_RANGE_MAX {
+        VACUUM_RANGE_MAX
+    } else {
+        r
+    }
+}
+
+priv fn round_pos_i32(x: f32) -> i32 {
+    if !(x > 0.0f32) || !std.f32.is_finite(x) {
+        return 1i32
+    }
+    let r: f32 = std.f32.round(x)
+    if r >= 2_000_000_000.0f32 {
+        return 2_000_000_000i32
+    }
+    let v: i32 = r.to_i32()
+    if v < 1i32 { 1i32 } else { v }
+}
+
+priv fn round_pos_i64(x: f64) -> i64 {
+    if !(x > 0.0f64) || !std.f64.is_finite(x) {
+        return 0i64
+    }
+    let r: f64 = std.f64.round(x)
+    if r >= 9.0e18f64 {
+        return resource.I64_MAX
+    }
+    let v: i64 = r.to_i64()
+    if v < 1i64 { 1i64 } else { v }
+}
+
+priv fn scale_cap_i64(base: i64, mul: f32) -> i64 {
+    if base <= 0i64 || !(mul > 0.0f32) || !std.f32.is_finite(mul) {
+        return 0i64
+    }
+    round_pos_i64(base.to_f64() * mul.to_f64())
+}
+
+/// Creates an empty `MachinePool` pre-reserved for `cap` machines.
+pub fn MachinePool.new(cap: u64) -> MachinePool {
+    MachinePool {
+        kind: Vec.with_capacity<MachineKind>(cap),
+        cap_slot: Vec.with_capacity<CapacitorSlot>(cap),
+        io_config: Vec.with_capacity<u32>(cap),
+        redstone_mode: Vec.with_capacity<RedstoneMode>(cap),
+        redstone_powered: Vec.with_capacity<bool>(cap),
+        energy: Vec.with_capacity<i64>(cap),
+        energy_cap: Vec.with_capacity<i64>(cap),
+        base_energy_cap: Vec.with_capacity<i64>(cap),
+        base_max_io: Vec.with_capacity<i64>(cap),
+        progress: Vec.with_capacity<i32>(cap),
+        progress_max: Vec.with_capacity<i32>(cap),
+        active: Vec.with_capacity<bool>(cap),
+        active_recipe: Vec.with_capacity<i32>(cap),
+        sub_mode: Vec.with_capacity<u8>(cap),
+        range: Vec.with_capacity<u8>(cap),
+        sky_light_override: Vec.with_capacity<u8>(cap),
+        pos_x: Vec.with_capacity<i32>(cap),
+        pos_y: Vec.with_capacity<i32>(cap),
+        pos_z: Vec.with_capacity<i32>(cap),
+        dim: Vec.with_capacity<i32>(cap),
+        ball: Vec.with_capacity<GrindingBall>(cap),
+        burn_left: Vec.with_capacity<i32>(cap),
+        burn_max: Vec.with_capacity<i32>(cap),
+        tool_a_dur: Vec.with_capacity<i32>(cap),
+        tool_b_dur: Vec.with_capacity<i32>(cap),
+        fluid_key: Vec.with_capacity<u64>(cap),
+        fluid_amount: Vec.with_capacity<i64>(cap),
+        fluid_cap: Vec.with_capacity<i64>(cap),
+        xp_points: Vec.with_capacity<i64>(cap),
+        aux_u32: Vec.with_capacity<u32>(cap),
+        aux_i64: Vec.with_capacity<i64>(cap),
+        aux_i64_b: Vec.with_capacity<i64>(cap),
+        filter_idx: Vec.with_capacity<i32>(cap),
+        filters: Vec.new<resource.ResourceFilter>(),
+        in_inv: resource.Inventory.new(0u64, MACHINE_SLOT_LIMIT),
+        out_inv: resource.Inventory.new(0u64, MACHINE_SLOT_LIMIT),
+        fuel_keys: Vec.new<u64>(),
+        fuel_ticks: Vec.new<i32>(),
+        recipe_xp_ids: Vec.new<u32>(),
+        recipe_xp_levels: Vec.new<i32>(),
+        bucket_items: Vec.new<u64>(),
+        bucket_fluids: Vec.new<u64>(),
+    }
+}
+
+/// Returns the number of machines stored in `pool`.
+pub fn MachinePool.len(pool: MachinePool) -> u64 {
+    pool.kind.len()
+}
+
+/// Appends a machine of `kind` at `(x, y, z)` in `dim` with capacitor `cap` and returns its index.
+///
+/// Fluid tanks default to Basic (`16,000 mB`); call `add_fluid_tank` for Pressurized (`32,000 mB`).
+/// Photovoltaic cells default to `SolarTier.Simple`; call `add_photovoltaic` to pick a tier.
+pub fn MachinePool.add(
+    mut pool: MachinePool,
+    kind: MachineKind,
+    cap: CapacitorSlot,
+    x: i32,
+    y: i32,
+    z: i32,
+    dim: i32,
+) -> u64 {
+    let idx: u64 = pool.kind.len()
+    let base_cap: i64 = kind_default_base_cap(kind)
+    let eff_cap: i64 = if kind_uses_capacitor(kind) {
+        let st: CapStats = CapacitorSlot.stats(cap)
+        scale_cap_i64(base_cap, st.energy_cap_mul)
+    } else {
+        base_cap
+    }
+    let fcap: i64 = match kind {
+        .FluidTank => TANK_CAP_BASIC_MB,
+        _ => 0i64,
+    }
+    pool.kind.push(kind)
+    pool.cap_slot.push(cap)
+    pool.io_config.push(io_config_default())
+    pool.redstone_mode.push(.Ignore)
+    pool.redstone_powered.push(false)
+    pool.energy.push(0i64)
+    pool.energy_cap.push(eff_cap)
+    pool.base_energy_cap.push(base_cap)
+    pool.base_max_io.push(DEFAULT_MACHINE_MAX_IO)
+    pool.progress.push(0i32)
+    pool.progress_max.push(0i32)
+    pool.active.push(false)
+    pool.active_recipe.push(NONE_INDEX)
+    pool.sub_mode.push(0u8)
+    pool.range.push(VACUUM_RANGE_MAX)
+    pool.sky_light_override.push(SKY_LIGHT_USE_ENV)
+    pool.pos_x.push(x)
+    pool.pos_y.push(y)
+    pool.pos_z.push(z)
+    pool.dim.push(dim)
+    pool.ball.push(GrindingBall.none())
+    pool.burn_left.push(0i32)
+    pool.burn_max.push(0i32)
+    pool.tool_a_dur.push(0i32)
+    pool.tool_b_dur.push(0i32)
+    pool.fluid_key.push(0u64)
+    pool.fluid_amount.push(0i64)
+    pool.fluid_cap.push(fcap)
+    pool.xp_points.push(0i64)
+    pool.aux_u32.push(0u32)
+    pool.aux_i64.push(0i64)
+    pool.aux_i64_b.push(0i64)
+    pool.filter_idx.push(NONE_INDEX)
+    inv_append_slots(mut pool.in_inv, MACHINE_IN_STRIDE, MACHINE_SLOT_LIMIT)
+    inv_append_slots(mut pool.out_inv, MACHINE_OUT_STRIDE, MACHINE_SLOT_LIMIT)
+    idx
+}
+
+/// Appends a `PhotovoltaicCell` of `tier` at `(x, y, z)` in `dim` and returns its index.
+pub fn MachinePool.add_photovoltaic(
+    mut pool: MachinePool,
+    tier: SolarTier,
+    x: i32,
+    y: i32,
+    z: i32,
+    dim: i32,
+) -> u64 {
+    let idx: u64 = MachinePool.add(mut pool, .PhotovoltaicCell, CapacitorSlot.none(), x, y, z, dim)
+    pool.sub_mode[idx] = solar_tier_to_u8(tier)
+    idx
+}
+
+/// Appends a `FluidTank` (`pressurized == false` -> 16 B, `true` -> 32 B) and returns its index.
+pub fn MachinePool.add_fluid_tank(
+    mut pool: MachinePool,
+    pressurized: bool,
+    x: i32,
+    y: i32,
+    z: i32,
+    dim: i32,
+) -> u64 {
+    let idx: u64 = MachinePool.add(mut pool, .FluidTank, CapacitorSlot.none(), x, y, z, dim)
+    if pressurized {
+        pool.sub_mode[idx] = 1u8
+        pool.fluid_cap[idx] = TANK_CAP_PRESSURIZED_MB
+    }
+    idx
+}
+
+/// Replaces the capacitor installed in machine `idx` and updates `energy_cap`.
+/// Removing a capacitor (`CapKind.None`) preserves stored `energy` without voiding it.
+pub fn MachinePool.set_capacitor(mut pool: MachinePool, idx: u64, cap: CapacitorSlot) {
+    if idx >= pool.kind.len() {
+        return
+    }
+    pool.cap_slot[idx] = cap
+    if kind_uses_capacitor(pool.kind[idx]) {
+        let st: CapStats = CapacitorSlot.stats(cap)
+        let new_cap: i64 = scale_cap_i64(pool.base_energy_cap[idx], st.energy_cap_mul)
+        pool.energy_cap[idx] = new_cap
+        if new_cap > 0i64 && pool.energy[idx] > new_cap {
+            pool.energy[idx] = new_cap
+        }
+    }
+}
+
+/// Sets the packed 6-face `io_config` of machine `idx` for `face` (`0..5`) to `mode`.
+pub fn MachinePool.set_face_io(mut pool: MachinePool, idx: u64, face: u8, mode: IoMode) {
+    if idx >= pool.kind.len() {
+        return
+    }
+    pool.io_config[idx] = io_config_set(pool.io_config[idx], face, mode)
+}
+
+/// Sets the `AlloyMode` of an `AlloySmelter` at `idx` and resets any active recipe.
+pub fn MachinePool.set_alloy_mode(mut pool: MachinePool, idx: u64, mode: AlloyMode) {
+    if idx >= pool.kind.len() {
+        return
+    }
+    pool.sub_mode[idx] = alloy_mode_to_u8(mode)
+    pool.active_recipe[idx] = NONE_INDEX
+    pool.progress[idx] = 0i32
+    pool.progress_max[idx] = 0i32
+}
+
+/// Sets the vacuum collection radius (`1..=6` clamped) of machine `idx`.
+pub fn MachinePool.set_range(mut pool: MachinePool, idx: u64, range: u8) {
+    if idx >= pool.kind.len() {
+        return
+    }
+    pool.range[idx] = clamp_vacuum_range(range)
+}
+
+/// Attaches a `resource.ResourceFilter` to `VacuumChest` machine `idx`.
+pub fn MachinePool.set_filter(mut pool: MachinePool, idx: u64, move filter: resource.ResourceFilter) {
+    if idx >= pool.kind.len() {
+        return
+    }
+    let fi: u64 = pool.filters.len()
+    pool.filters.push(move filter)
+    pool.filter_idx[idx] = fi.to_i32()
+}
+
+/// Registers a solid fuel burn duration (in ticks) for `StirlingGenerator` machines.
+pub fn MachinePool.add_fuel(mut pool: MachinePool, key: resource.ResourceKey, burn_ticks: i32) {
+    if resource.key_is_empty(key) || burn_ticks <= 0i32 {
+        return
+    }
+    let n: u64 = pool.fuel_keys.len()
+    let i: u64 = 0u64
+    while i < n {
+        if pool.fuel_keys[i] == key.bits {
+            pool.fuel_ticks[i] = burn_ticks
+            return
+        }
+        i += 1u64
+    }
+    pool.fuel_keys.push(key.bits)
+    pool.fuel_ticks.push(burn_ticks)
+}
+
+/// Registers the XP level cost required for recipe `recipe_id` (used by `SoulBinder` and `Enchanter`).
+pub fn MachinePool.set_recipe_xp_cost(mut pool: MachinePool, recipe_id: u32, levels: i32) {
+    let lvl: i32 = if levels < 0i32 { 0i32 } else { levels }
+    let n: u64 = pool.recipe_xp_ids.len()
+    let i: u64 = 0u64
+    while i < n {
+        if pool.recipe_xp_ids[i] == recipe_id {
+            pool.recipe_xp_levels[i] = lvl
+            return
+        }
+        i += 1u64
+    }
+    pool.recipe_xp_ids.push(recipe_id)
+    pool.recipe_xp_levels.push(lvl)
+}
+
+/// Registers a custom filled-bucket item to fluid mapping (`1,000 mB`) for `FluidTank`.
+pub fn MachinePool.add_bucket_mapping(
+    mut pool: MachinePool,
+    bucket_item: resource.ResourceKey,
+    fluid: resource.ResourceKey,
+) {
+    if resource.key_is_empty(bucket_item) || resource.key_is_empty(fluid) {
+        return
+    }
+    pool.bucket_items.push(bucket_item.bits)
+    pool.bucket_fluids.push(fluid.bits)
+}
+
+/// Inserts up to `amount` FE into machine `idx`, returning accepted FE (`simulate` avoids mutation).
+pub fn MachinePool.insert_energy(
+    mut pool: MachinePool,
+    idx: u64,
+    amount: i64,
+    simulate: bool,
+) -> i64 {
+    if idx >= pool.kind.len() || amount <= 0i64 {
+        return 0i64
+    }
+    let cur: i64 = pool.energy[idx]
+    let cap: i64 = pool.energy_cap[idx]
+    if cur >= cap {
+        return 0i64
+    }
+    let space: i64 = cap - cur
+    let take: i64 = if amount < space { amount } else { space }
+    if !simulate && take > 0i64 {
+        pool.energy[idx] = cur + take
+    }
+    take
+}
+
+/// Extracts up to `amount` FE from machine `idx`, returning extracted FE (`simulate` avoids mutation).
+pub fn MachinePool.extract_energy(
+    mut pool: MachinePool,
+    idx: u64,
+    amount: i64,
+    simulate: bool,
+) -> i64 {
+    if idx >= pool.kind.len() || amount <= 0i64 {
+        return 0i64
+    }
+    let cur: i64 = pool.energy[idx]
+    if cur <= 0i64 {
+        return 0i64
+    }
+    let take: i64 = if amount < cur { amount } else { cur }
+    if !simulate && take > 0i64 {
+        pool.energy[idx] = cur - take
+    }
+    take
+}
+
+/// Inserts up to `amount` of `key` into input `slot` (`0..MACHINE_IN_STRIDE`) of machine `idx`.
+pub fn MachinePool.insert_input(
+    mut pool: MachinePool,
+    idx: u64,
+    slot: u64,
+    key: resource.ResourceKey,
+    amount: i64,
+    simulate: bool,
+) -> i64 {
+    if idx >= pool.kind.len() || slot >= MACHINE_IN_STRIDE {
+        return 0i64
+    }
+    resource.Inventory.insert_at(mut pool.in_inv, idx * MACHINE_IN_STRIDE + slot, key, amount, simulate)
+}
+
+/// Reads input `slot` (`0..MACHINE_IN_STRIDE`) of machine `idx`.
+pub fn MachinePool.get_input(pool: MachinePool, idx: u64, slot: u64) -> resource.ResourceStack {
+    if idx >= pool.kind.len() || slot >= MACHINE_IN_STRIDE {
+        return resource.stack_empty()
+    }
+    resource.Inventory.get(pool.in_inv, idx * MACHINE_IN_STRIDE + slot)
+}
+
+/// Reads output `slot` (`0..MACHINE_OUT_STRIDE`) of machine `idx`.
+pub fn MachinePool.get_output(pool: MachinePool, idx: u64, slot: u64) -> resource.ResourceStack {
+    if idx >= pool.kind.len() || slot >= MACHINE_OUT_STRIDE {
+        return resource.stack_empty()
+    }
+    resource.Inventory.get(pool.out_inv, idx * MACHINE_OUT_STRIDE + slot)
+}
+
+/// Extracts up to `amount` from output `slot` (`0..MACHINE_OUT_STRIDE`) of machine `idx`.
+pub fn MachinePool.extract_output(
+    mut pool: MachinePool,
+    idx: u64,
+    slot: u64,
+    amount: i64,
+    simulate: bool,
+) -> resource.ResourceStack {
+    if idx >= pool.kind.len() || slot >= MACHINE_OUT_STRIDE {
+        return resource.stack_empty()
+    }
+    resource.Inventory.extract_at(mut pool.out_inv, idx * MACHINE_OUT_STRIDE + slot, amount, simulate)
+}
+
+/// Returns total count of `key` across all 4 output slots of machine `idx`.
+pub fn MachinePool.count_output(
+    pool: MachinePool,
+    idx: u64,
+    key: resource.ResourceKey,
+) -> i64 {
+    if idx >= pool.kind.len() {
+        return 0i64
+    }
+    let base: u64 = idx * MACHINE_OUT_STRIDE
+    let sum: i64 = 0i64
+    let s: u64 = 0u64
+    while s < MACHINE_OUT_STRIDE {
+        let st: resource.ResourceStack = resource.Inventory.get(pool.out_inv, base + s)
+        if st.key.bits == key.bits && st.amount > 0i64 {
+            sum = resource.sat_add_i64(sum, st.amount)
+        }
+        s += 1u64
+    }
+    sum
+}
+
+/// Clears all 4 output slots of machine `idx`.
+pub fn MachinePool.clear_outputs(mut pool: MachinePool, idx: u64) {
+    if idx >= pool.kind.len() {
+        return
+    }
+    let base: u64 = idx * MACHINE_OUT_STRIDE
+    let s: u64 = 0u64
+    while s < MACHINE_OUT_STRIDE {
+        resource.Inventory.set(mut pool.out_inv, base + s, resource.stack_empty())
+        s += 1u64
+    }
+}
+
+/// Inserts a chargeable item into `WiredCharger` machine `idx` (input slot `0`).
+/// Returns `false` if slot `0` is occupied or `max_fe <= 0`.
+pub fn MachinePool.charger_insert_item(
+    mut pool: MachinePool,
+    idx: u64,
+    key: resource.ResourceKey,
+    cur_fe: i64,
+    max_fe: i64,
+) -> bool {
+    if idx >= pool.kind.len() || resource.key_is_empty(key) || max_fe <= 0i64 {
+        return false
+    }
+    let cur_slot: resource.ResourceStack = MachinePool.get_input(pool, idx, 0u64)
+    if !resource.stack_is_empty(cur_slot) {
+        return false
+    }
+    let inserted: i64 = MachinePool.insert_input(mut pool, idx, 0u64, key, 1i64, false)
+    if inserted != 1i64 {
+        return false
+    }
+    pool.aux_i64[idx] = clamp_i64(cur_fe, 0i64, max_fe)
+    pool.aux_i64_b[idx] = max_fe
+    true
+}
+
+/// Returns `(current_fe, max_fe)` of the item currently inside `WiredCharger` machine `idx`.
+pub fn MachinePool.charger_charge(pool: MachinePool, idx: u64) -> (i64, i64) {
+    if idx >= pool.kind.len() {
+        return (0i64, 0i64)
+    }
+    (pool.aux_i64[idx], pool.aux_i64_b[idx])
+}
+
+/// Takes and clears the accumulated pending spawn count from `PoweredSpawner` machine `idx`.
+pub fn MachinePool.take_pending_spawns(mut pool: MachinePool, idx: u64) -> i64 {
+    if idx >= pool.kind.len() {
+        return 0i64
+    }
+    let count: i64 = pool.aux_i64[idx]
+    pool.aux_i64[idx] = 0i64
+    count
+}
+
+// ---------------------------------------------------------------------------
+// Fluid Tank API (16 B Basic / 32 B Pressurized)
+// ---------------------------------------------------------------------------
+
+/// Fills up to `amount` mB of `fluid` into `FluidTank` machine `idx`, returning accepted mB.
+pub fn MachinePool.tank_fill(
+    mut pool: MachinePool,
+    idx: u64,
+    fluid: resource.ResourceKey,
+    amount: i64,
+    simulate: bool,
+) -> i64 {
+    if idx >= pool.kind.len() || resource.key_is_empty(fluid) || amount <= 0i64 {
+        return 0i64
+    }
+    let cap: i64 = pool.fluid_cap[idx]
+    let cur_amt: i64 = pool.fluid_amount[idx]
+    let cur_key: u64 = pool.fluid_key[idx]
+    if cur_amt > 0i64 && cur_key != fluid.bits {
+        return 0i64
+    }
+    if cur_amt >= cap {
+        return 0i64
+    }
+    let space: i64 = cap - cur_amt
+    let take: i64 = if amount < space { amount } else { space }
+    if !simulate && take > 0i64 {
+        pool.fluid_key[idx] = fluid.bits
+        pool.fluid_amount[idx] = cur_amt + take
+    }
+    take
+}
+
+/// Drains up to `amount` mB from `FluidTank` machine `idx`, returning the drained `ResourceStack`.
+pub fn MachinePool.tank_drain(
+    mut pool: MachinePool,
+    idx: u64,
+    amount: i64,
+    simulate: bool,
+) -> resource.ResourceStack {
+    if idx >= pool.kind.len() || amount <= 0i64 {
+        return resource.stack_empty()
+    }
+    let cur_amt: i64 = pool.fluid_amount[idx]
+    let cur_key: u64 = pool.fluid_key[idx]
+    if cur_key == 0u64 || cur_amt <= 0i64 {
+        return resource.stack_empty()
+    }
+    let take: i64 = if amount < cur_amt { amount } else { cur_amt }
+    if !simulate && take > 0i64 {
+        let left: i64 = cur_amt - take
+        pool.fluid_amount[idx] = left
+        if left == 0i64 {
+            pool.fluid_key[idx] = 0u64
+        }
+    }
+    resource.stack_new(resource.key_from_bits(cur_key), take)
+}
+
+priv fn default_empty_bucket_bits() -> u64 {
+    resource.key_new(.Item, ID_ITEM_EMPTY_BUCKET, 0u32).bits
+}
+
+priv fn lookup_fluid_for_bucket(pool: MachinePool, item_bits: u64) -> u64 {
+    if item_bits == resource.key_new(.Item, ID_ITEM_WATER_BUCKET, 0u32).bits {
+        return resource.key_new(.Fluid, ID_FLUID_WATER, 0u32).bits
+    }
+    if item_bits == resource.key_new(.Item, ID_ITEM_LAVA_BUCKET, 0u32).bits {
+        return resource.key_new(.Fluid, ID_FLUID_LAVA, 0u32).bits
+    }
+    if item_bits == resource.key_new(.Item, ID_ITEM_XP_BUCKET, 0u32).bits {
+        return resource.key_new(.Fluid, ID_FLUID_XP_JUICE, 0u32).bits
+    }
+    let n: u64 = pool.bucket_items.len()
+    let i: u64 = 0u64
+    while i < n {
+        if pool.bucket_items[i] == item_bits {
+            return pool.bucket_fluids[i]
+        }
+        i += 1u64
+    }
+    0u64
+}
+
+priv fn lookup_bucket_for_fluid(pool: MachinePool, fluid_bits: u64) -> u64 {
+    if fluid_bits == resource.key_new(.Fluid, ID_FLUID_WATER, 0u32).bits {
+        return resource.key_new(.Item, ID_ITEM_WATER_BUCKET, 0u32).bits
+    }
+    if fluid_bits == resource.key_new(.Fluid, ID_FLUID_LAVA, 0u32).bits {
+        return resource.key_new(.Item, ID_ITEM_LAVA_BUCKET, 0u32).bits
+    }
+    if fluid_bits == resource.key_new(.Fluid, ID_FLUID_XP_JUICE, 0u32).bits {
+        return resource.key_new(.Item, ID_ITEM_XP_BUCKET, 0u32).bits
+    }
+    let n: u64 = pool.bucket_fluids.len()
+    let i: u64 = 0u64
+    while i < n {
+        if pool.bucket_fluids[i] == fluid_bits {
+            return pool.bucket_items[i]
+        }
+        i += 1u64
+    }
+    0u64
+}
+
+priv fn insert_into_machine_out(mut pool: MachinePool, idx: u64, key: resource.ResourceKey, amount: i64) -> i64 {
+    let base: u64 = idx * MACHINE_OUT_STRIDE
+    let rem: i64 = amount
+    // Pass 1: merge into matching slots.
+    let s: u64 = 0u64
+    while s < MACHINE_OUT_STRIDE && rem > 0i64 {
+        let cur: resource.ResourceStack = resource.Inventory.get(pool.out_inv, base + s)
+        if cur.key.bits == key.bits && cur.amount > 0i64 {
+            let took: i64 = resource.Inventory.insert_at(mut pool.out_inv, base + s, key, rem, false)
+            rem -= took
+        }
+        s += 1u64
+    }
+    // Pass 2: fill empty slots.
+    s = 0u64
+    while s < MACHINE_OUT_STRIDE && rem > 0i64 {
+        let cur: resource.ResourceStack = resource.Inventory.get(pool.out_inv, base + s)
+        if resource.stack_is_empty(cur) {
+            let took: i64 = resource.Inventory.insert_at(mut pool.out_inv, base + s, key, rem, false)
+            rem -= took
+        }
+        s += 1u64
+    }
+    amount - rem
+}
+
+priv fn can_fit_in_machine_out_single(pool: MachinePool, idx: u64, key: resource.ResourceKey, amount: i64) -> bool {
+    let base: u64 = idx * MACHINE_OUT_STRIDE
+    let rem: i64 = amount
+    let s: u64 = 0u64
+    while s < MACHINE_OUT_STRIDE && rem > 0i64 {
+        let cur: resource.ResourceStack = resource.Inventory.get(pool.out_inv, base + s)
+        let lim: i64 = resource.Inventory.get_slot_limit(pool.out_inv, base + s)
+        if resource.stack_is_empty(cur) || cur.key.bits == key.bits {
+            if cur.amount < lim {
+                let space: i64 = lim - cur.amount
+                let take: i64 = if rem < space { rem } else { space }
+                rem -= take
+            }
+        }
+        s += 1u64
+    }
+    rem == 0i64
+}
+
+/// Processes bucket fill/drain operations for `FluidTank` machine `idx` (input slots `0` and `1`).
+/// Returns `true` if a bucket was filled or drained.
+pub fn MachinePool.tank_step_buckets(mut pool: MachinePool, idx: u64) -> bool {
+    if idx >= pool.kind.len() {
+        return false
+    }
+    let moved: bool = false
+    let empty_bits: u64 = default_empty_bucket_bits()
+    let empty_key: resource.ResourceKey = resource.key_from_bits(empty_bits)
+    let slot: u64 = 0u64
+    while slot < 2u64 {
+        let st: resource.ResourceStack = MachinePool.get_input(pool, idx, slot)
+        if !resource.stack_is_empty(st) {
+            if st.key.bits == empty_bits {
+                // Drain 1,000 mB into an empty bucket.
+                let cur_fluid: u64 = pool.fluid_key[idx]
+                if pool.fluid_amount[idx] >= BUCKET_VOLUME_MB && cur_fluid != 0u64 {
+                    let filled_bits: u64 = lookup_bucket_for_fluid(pool, cur_fluid)
+                    if filled_bits != 0u64 {
+                        let filled_key: resource.ResourceKey = resource.key_from_bits(filled_bits)
+                        if can_fit_in_machine_out_single(pool, idx, filled_key, 1i64) {
+                            let _: resource.ResourceStack = resource.Inventory.extract_at(
+                                mut pool.in_inv,
+                                idx * MACHINE_IN_STRIDE + slot,
+                                1i64,
+                                false,
+                            )
+                            let _: resource.ResourceStack = MachinePool.tank_drain(mut pool, idx, BUCKET_VOLUME_MB, false)
+                            let _: i64 = insert_into_machine_out(mut pool, idx, filled_key, 1i64)
+                            moved = true
+                        }
+                    }
+                }
+            } else {
+                // Fill tank with 1,000 mB from a filled bucket.
+                let fluid_bits: u64 = lookup_fluid_for_bucket(pool, st.key.bits)
+                if fluid_bits != 0u64 {
+                    let fluid_key: resource.ResourceKey = resource.key_from_bits(fluid_bits)
+                    let sim_acc: i64 = MachinePool.tank_fill(mut pool, idx, fluid_key, BUCKET_VOLUME_MB, true)
+                    if sim_acc == BUCKET_VOLUME_MB && can_fit_in_machine_out_single(pool, idx, empty_key, 1i64) {
+                        let _: resource.ResourceStack = resource.Inventory.extract_at(
+                            mut pool.in_inv,
+                            idx * MACHINE_IN_STRIDE + slot,
+                            1i64,
+                            false,
+                        )
+                        let _: i64 = MachinePool.tank_fill(mut pool, idx, fluid_key, BUCKET_VOLUME_MB, false)
+                        let _: i64 = insert_into_machine_out(mut pool, idx, empty_key, 1i64)
+                        moved = true
+                    }
+                }
+            }
+        }
+        slot += 1u64
+    }
+    moved
+}
+
+// ---------------------------------------------------------------------------
+// XP Obelisk API (exact zero-rounding-loss XP storage)
+// ---------------------------------------------------------------------------
+
+/// Stores `points` exact XP points into machine `idx` (`XpObelisk`, `SoulBinder`, etc.).
+/// Returns the exact number of points actually added (saturating at `I64_MAX`).
+pub fn MachinePool.xp_store_points(mut pool: MachinePool, idx: u64, points: i64) -> i64 {
+    if idx >= pool.kind.len() || points <= 0i64 {
+        return 0i64
+    }
+    let cur: i64 = pool.xp_points[idx]
+    let next: i64 = resource.sat_add_i64(cur, points)
+    pool.xp_points[idx] = next
+    next - cur
+}
+
+/// Retrieves up to `points` exact XP points from machine `idx`, returning the exact delta removed.
+pub fn MachinePool.xp_retrieve_points(mut pool: MachinePool, idx: u64, points: i64) -> i64 {
+    if idx >= pool.kind.len() || points <= 0i64 {
+        return 0i64
+    }
+    let cur: i64 = pool.xp_points[idx]
+    let take: i64 = if points < cur { points } else { cur }
+    pool.xp_points[idx] = cur - take
+    take
+}
+
+/// Transfers `levels` full levels out of a player's `player_xp` pool into machine `idx`.
+/// Returns the exact XP points moved (0 if `levels <= 0` or `player_xp <= 0`).
+pub fn MachinePool.xp_store_levels(
+    mut pool: MachinePool,
+    idx: u64,
+    player_xp: i64,
+    levels: i32,
+) -> i64 {
+    if idx >= pool.kind.len() || player_xp <= 0i64 || levels <= 0i32 {
+        return 0i64
+    }
+    let cur_lvl: i32 = xp_level_from_points(player_xp)
+    let rem: i64 = player_xp - xp_points_for_level(cur_lvl)
+    let target_lvl: i32 = if cur_lvl > levels { cur_lvl - levels } else { 0i32 }
+    let target_xp: i64 = if cur_lvl <= levels { 0i64 } else { xp_points_for_level(target_lvl) + rem }
+    let delta: i64 = player_xp - target_xp
+    MachinePool.xp_store_points(mut pool, idx, delta)
+}
+
+/// Transfers enough XP points from machine `idx` to raise `player_xp` by up to `levels` levels
+/// (capped at stored XP). Returns the exact XP points moved.
+pub fn MachinePool.xp_retrieve_levels(
+    mut pool: MachinePool,
+    idx: u64,
+    player_xp: i64,
+    levels: i32,
+) -> i64 {
+    if idx >= pool.kind.len() || levels <= 0i32 {
+        return 0i64
+    }
+    let safe_xp: i64 = if player_xp < 0i64 { 0i64 } else { player_xp }
+    let cur_lvl: i32 = xp_level_from_points(safe_xp)
+    let target_lvl: i32 = if cur_lvl > XP_MAX_LEVEL - levels { XP_MAX_LEVEL } else { cur_lvl + levels }
+    let target_xp: i64 = xp_points_for_level(target_lvl)
+    if target_xp <= safe_xp {
+        return 0i64
+    }
+    let need: i64 = target_xp - safe_xp
+    MachinePool.xp_retrieve_points(mut pool, idx, need)
+}
+
+/// Returns the exact whole XP level equivalent stored in machine `idx`.
+pub fn MachinePool.xp_level(pool: MachinePool, idx: u64) -> i32 {
+    if idx >= pool.kind.len() {
+        return 0i32
+    }
+    xp_level_from_points(pool.xp_points[idx])
+}
+
+// ---------------------------------------------------------------------------
+// Internal zero-allocation recipe matching & execution helpers
+// ---------------------------------------------------------------------------
+
+priv fn lookup_fuel_ticks(pool: MachinePool, item_bits: u64) -> i32 {
+    let n: u64 = pool.fuel_keys.len()
+    let i: u64 = 0u64
+    while i < n {
+        if pool.fuel_keys[i] == item_bits {
+            return pool.fuel_ticks[i]
+        }
+        i += 1u64
+    }
+    0i32
+}
+
+priv fn lookup_recipe_xp(pool: MachinePool, recipe_id: u32, default_levels: i32) -> i32 {
+    let n: u64 = pool.recipe_xp_ids.len()
+    let i: u64 = 0u64
+    while i < n {
+        if pool.recipe_xp_ids[i] == recipe_id {
+            return pool.recipe_xp_levels[i]
+        }
+        i += 1u64
+    }
+    default_levels
+}
+
+priv fn recipe_inputs_match(
+    pool: MachinePool,
+    idx: u64,
+    recipes: craft.RecipeIndex,
+    r: craft.RecipeDef,
+    slot_limit: u64,
+) -> bool {
+    if r.in_len == 0u16 {
+        return false
+    }
+    let base: u64 = idx * MACHINE_IN_STRIDE
+    let keys: [u64; 9] = [0u64; 9]
+    let rem: [i64; 9] = [0i64; 9]
+    let s: u64 = 0u64
+    while s < slot_limit {
+        let st: resource.ResourceStack = resource.Inventory.get(pool.in_inv, base + s)
+        keys[s] = st.key.bits
+        rem[s] = st.amount
+        s += 1u64
+    }
+    let i_lo: u64 = r.in_off.to_u64()
+    let i_hi: u64 = i_lo + r.in_len.to_u64()
+    let ii: u64 = i_lo
+    while ii < i_hi {
+        let ing: craft.Ingredient = recipes.ingredients[ii]
+        if ing.is_tag {
+            return false
+        }
+        if ing.count > 0i64 {
+            let want_key: resource.ResourceKey = resource.key_from_bits(ing.key_or_tag)
+            let need: i64 = ing.count
+            s = 0u64
+            while s < slot_limit && need > 0i64 {
+                if keys[s] != 0u64 && rem[s] > 0i64 {
+                    if resource.key_matches(resource.key_from_bits(keys[s]), want_key, ing.match_meta) {
+                        let take: i64 = if need < rem[s] { need } else { rem[s] }
+                        if !ing.reusable {
+                            rem[s] = rem[s] - take
+                        }
+                        need -= take
+                    }
+                }
+                s += 1u64
+            }
+            if need > 0i64 {
+                return false
+            }
+        }
+        ii += 1u64
+    }
+    true
+}
+
+priv fn consume_recipe_inputs(
+    mut pool: MachinePool,
+    idx: u64,
+    recipes: craft.RecipeIndex,
+    r: craft.RecipeDef,
+    slot_limit: u64,
+) -> bool {
+    let consumed_soul_vial: bool = false
+    let filled_vial_base: resource.ResourceKey = resource.key_new(.Item, ID_ITEM_SOUL_VIAL_FILLED, 0u32)
+    let base: u64 = idx * MACHINE_IN_STRIDE
+    let i_lo: u64 = r.in_off.to_u64()
+    let i_hi: u64 = i_lo + r.in_len.to_u64()
+    let ii: u64 = i_lo
+    while ii < i_hi {
+        let ing: craft.Ingredient = recipes.ingredients[ii]
+        if !ing.reusable && ing.count > 0i64 {
+            let want_key: resource.ResourceKey = resource.key_from_bits(ing.key_or_tag)
+            let need: i64 = ing.count
+            let s: u64 = 0u64
+            while s < slot_limit && need > 0i64 {
+                let st: resource.ResourceStack = resource.Inventory.get(pool.in_inv, base + s)
+                if !resource.stack_is_empty(st) && resource.key_matches(st.key, want_key, ing.match_meta) {
+                    let take: i64 = if need < st.amount { need } else { st.amount }
+                    if resource.key_matches(st.key, filled_vial_base, false) {
+                        consumed_soul_vial = true
+                    }
+                    let _: resource.ResourceStack = resource.Inventory.extract_at(mut pool.in_inv, base + s, take, false)
+                    need -= take
+                }
+                s += 1u64
+            }
+        }
+        ii += 1u64
+    }
+    consumed_soul_vial
+}
+
+priv fn find_recipe_for_type(
+    pool: MachinePool,
+    idx: u64,
+    recipes: craft.RecipeIndex,
+    machine_type: u32,
+    slot_limit: u64,
+) -> i32 {
+    let (lo, hi): (u32, u32) = craft.RecipeIndex.recipes_for_machine_range(recipes, machine_type)
+    let p: u64 = lo.to_u64()
+    let end: u64 = hi.to_u64()
+    while p < end {
+        let r_idx: u32 = recipes.machine_recipes[p]
+        let r: craft.RecipeDef = recipes.recipes[r_idx.to_u64()]
+        if recipe_inputs_match(pool, idx, recipes, r, slot_limit) {
+            return r_idx.to_i32()
+        }
+        p += 1u64
+    }
+    NONE_INDEX
+}
+
+priv fn recipe_outputs_contain_key(recipes: craft.RecipeIndex, r: craft.RecipeDef, key_bits: u64) -> bool {
+    let o_lo: u64 = r.out_off.to_u64()
+    let o_hi: u64 = o_lo + r.out_len.to_u64()
+    let oi: u64 = o_lo
+    while oi < o_hi {
+        if recipes.outputs[oi].key == key_bits {
+            return true
+        }
+        oi += 1u64
+    }
+    false
+}
+
+priv fn sim_add_to_out4(
+    mut keys: [u64; 4],
+    mut amts: [i64; 4],
+    lims: [i64; 4],
+    key_bits: u64,
+    amount: i64,
+) -> bool {
+    if key_bits == 0u64 || amount <= 0i64 {
+        return true
+    }
+    let rem: i64 = amount
+    let s: u64 = 0u64
+    while s < 4u64 && rem > 0i64 {
+        if keys[s] == key_bits && amts[s] < lims[s] {
+            let space: i64 = lims[s] - amts[s]
+            let take: i64 = if rem < space { rem } else { space }
+            amts[s] = amts[s] + take
+            rem -= take
+        }
+        s += 1u64
+    }
+    s = 0u64
+    while s < 4u64 && rem > 0i64 {
+        if keys[s] == 0u64 && lims[s] > 0i64 {
+            let take: i64 = if rem < lims[s] { rem } else { lims[s] }
+            keys[s] = key_bits
+            amts[s] = take
+            rem -= take
+        }
+        s += 1u64
+    }
+    rem == 0i64
+}
+
+priv fn ceil_pos_i64(x: f64) -> i64 {
+    if !(x > 0.0f64) || !std.f64.is_finite(x) {
+        return 0i64
+    }
+    let c: f64 = std.f64.ceil(x)
+    if c >= 1.0e12f64 { 1_000_000_000_000i64 } else { c.to_i64() }
+}
+
+priv fn can_fit_recipe_outputs(
+    pool: MachinePool,
+    idx: u64,
+    recipes: craft.RecipeIndex,
+    r: craft.RecipeDef,
+    is_sag: bool,
+    ball: GrindingBall,
+    extra_empty_vial: bool,
+) -> bool {
+    let base: u64 = idx * MACHINE_OUT_STRIDE
+    let keys: [u64; 4] = [0u64; 4]
+    let amts: [i64; 4] = [0i64; 4]
+    let lims: [i64; 4] = [0i64; 4]
+    let s: u64 = 0u64
+    while s < 4u64 {
+        let st: resource.ResourceStack = resource.Inventory.get(pool.out_inv, base + s)
+        keys[s] = st.key.bits
+        amts[s] = st.amount
+        lims[s] = resource.Inventory.get_slot_limit(pool.out_inv, base + s)
+        s += 1u64
+    }
+    let ball_on: bool = is_sag && GrindingBall.is_active(ball)
+    let o_lo: u64 = r.out_off.to_u64()
+    let o_hi: u64 = o_lo + r.out_len.to_u64()
+    let oi: u64 = o_lo
+    while oi < o_hi {
+        let o: craft.Output = recipes.outputs[oi]
+        if o.key != 0u64 && o.count > 0i64 && o.chance_bps > 0u16 {
+            let worst: i64 = if !ball_on {
+                o.count
+            } else if o.chance_bps >= craft.CHANCE_FULL_BPS && oi == o_lo {
+                ceil_pos_i64(o.count.to_f64() * ball.main_mul.to_f64())
+            } else if o.chance_bps >= craft.CHANCE_FULL_BPS {
+                o.count
+            } else {
+                let p: f64 = (o.chance_bps.to_f64() / CHANCE_FULL_F64) * ball.bonus_mul.to_f64()
+                o.count * ceil_pos_i64(p)
+            }
+            if !sim_add_to_out4(mut keys, mut amts, lims, o.key, worst) {
+                return false
+            }
+        }
+        oi += 1u64
+    }
+    if extra_empty_vial {
+        let empty_vial_bits: u64 = resource.key_new(.Item, ID_ITEM_SOUL_VIAL_EMPTY, 0u32).bits
+        if !recipe_outputs_contain_key(recipes, r, empty_vial_bits) {
+            if !sim_add_to_out4(mut keys, mut amts, lims, empty_vial_bits, 1i64) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn emit_recipe_outputs(
+    mut pool: MachinePool,
+    idx: u64,
+    recipes: craft.RecipeIndex,
+    r: craft.RecipeDef,
+    is_sag: bool,
+    ball: GrindingBall,
+    extra_empty_vial: bool,
+    mut rng: u64,
+) {
+    let ball_on: bool = is_sag && GrindingBall.is_active(ball)
+    let o_lo: u64 = r.out_off.to_u64()
+    let o_hi: u64 = o_lo + r.out_len.to_u64()
+    let oi: u64 = o_lo
+    while oi < o_hi {
+        let o: craft.Output = recipes.outputs[oi]
+        if o.key != 0u64 && o.count > 0i64 && o.chance_bps > 0u16 {
+            let emit: i64 = 0i64
+            if o.chance_bps >= craft.CHANCE_FULL_BPS {
+                if ball_on && oi == o_lo {
+                    let expected: f64 = o.count.to_f64() * ball.main_mul.to_f64()
+                    let whole_f: f64 = std.f64.floor(expected)
+                    let whole: i64 = if whole_f < 0.0f64 { 0i64 } else { whole_f.to_i64() }
+                    let frac: f64 = expected - whole_f
+                    let extra: i64 = if frac > 0.0f64 && splitmix64_unit_f64(mut rng) < frac { 1i64 } else { 0i64 }
+                    emit = whole + extra
+                } else {
+                    emit = o.count
+                }
+            } else {
+                let mult: f64 = if ball_on { ball.bonus_mul.to_f64() } else { 1.0f64 }
+                let prob: f64 = (o.chance_bps.to_f64() / CHANCE_FULL_F64) * mult
+                if prob > 0.0f64 {
+                    let whole_f: f64 = std.f64.floor(prob)
+                    let whole: i64 = if whole_f < 0.0f64 { 0i64 } else { whole_f.to_i64() }
+                    let frac: f64 = prob - whole_f
+                    let extra: i64 = if frac > 0.0f64 && splitmix64_unit_f64(mut rng) < frac { 1i64 } else { 0i64 }
+                    emit = o.count * (whole + extra)
+                }
+            }
+            if emit > 0i64 {
+                let _: i64 = insert_into_machine_out(mut pool, idx, resource.key_from_bits(o.key), emit)
+            }
+        }
+        oi += 1u64
+    }
+    if extra_empty_vial {
+        let empty_vial_bits: u64 = resource.key_new(.Item, ID_ITEM_SOUL_VIAL_EMPTY, 0u32).bits
+        if !recipe_outputs_contain_key(recipes, r, empty_vial_bits) {
+            let _: i64 = insert_into_machine_out(mut pool, idx, resource.key_from_bits(empty_vial_bits), 1i64)
+        }
+    }
+}
+
+priv fn find_machine_recipe(
+    pool: MachinePool,
+    idx: u64,
+    recipes: craft.RecipeIndex,
+    kind: MachineKind,
+) -> i32 {
+    let slots: u64 = kind_in_slot_count(kind)
+    match kind {
+        .AlloySmelter => {
+            let mode: AlloyMode = match alloy_mode_from_u8(pool.sub_mode[idx]) {
+                .Some(m) => m,
+                .None => .All,
+            }
+            match mode {
+                .AlloysOnly => find_recipe_for_type(pool, idx, recipes, RECIPE_ALLOY_SMELTER, slots),
+                .FurnaceOnly => find_recipe_for_type(pool, idx, recipes, RECIPE_FURNACE, slots),
+                .All => {
+                    let alloy: i32 = find_recipe_for_type(pool, idx, recipes, RECIPE_ALLOY_SMELTER, slots)
+                    if alloy != NONE_INDEX {
+                        alloy
+                    } else {
+                        find_recipe_for_type(pool, idx, recipes, RECIPE_FURNACE, slots)
+                    }
+                },
+            }
+        },
+        .SagMill => find_recipe_for_type(pool, idx, recipes, RECIPE_SAG_MILL, slots),
+        .SliceNSplice => find_recipe_for_type(pool, idx, recipes, RECIPE_SLICE_N_SPLICE, slots),
+        .SoulBinder => find_recipe_for_type(pool, idx, recipes, RECIPE_SOUL_BINDER, slots),
+        .Enchanter => find_recipe_for_type(pool, idx, recipes, RECIPE_ENCHANTER, slots),
+        .Crafter => {
+            let locked: u32 = pool.aux_u32[idx]
+            if locked != 0u32 {
+                match craft.RecipeIndex.find_by_id(recipes, locked) {
+                    .Some(ri) => {
+                        let r: craft.RecipeDef = recipes.recipes[ri.to_u64()]
+                        if r.machine_type == RECIPE_CRAFTER && recipe_inputs_match(pool, idx, recipes, r, slots) {
+                            ri.to_i32()
+                        } else {
+                            NONE_INDEX
+                        }
+                    },
+                    .None => NONE_INDEX,
+                }
+            } else {
+                find_recipe_for_type(pool, idx, recipes, RECIPE_CRAFTER, slots)
+            }
+        },
+        .PaintingMachine => find_recipe_for_type(pool, idx, recipes, RECIPE_PAINTING, slots),
+        _ => NONE_INDEX,
+    }
+}
+
+priv fn step_recipe_machine(
+    mut pool: MachinePool,
+    idx: u64,
+    recipes: craft.RecipeIndex,
+    kind: MachineKind,
+    mut rng: u64,
+) {
+    let is_enchanter: bool = kind == .Enchanter
+    let is_sag: bool = kind == .SagMill
+    let is_slicer: bool = kind == .SliceNSplice
+    let is_binder: bool = kind == .SoulBinder
+    let is_crafter: bool = kind == .Crafter
+
+    let st: CapStats = CapacitorSlot.stats(pool.cap_slot[idx])
+    if !is_enchanter && st.base_level <= 0.0f32 {
+        pool.active[idx] = false
+        return
+    }
+    if is_slicer && (pool.tool_a_dur[idx] <= 0i32 || pool.tool_b_dur[idx] <= 0i32) {
+        pool.active[idx] = false
+        return
+    }
+
+    let slots: u64 = kind_in_slot_count(kind)
+    let r_idx_i32: i32 = pool.active_recipe[idx]
+    let valid_active: bool = false
+    if r_idx_i32 >= 0i32 && r_idx_i32.to_u64() < recipes.recipes.len() {
+        let cur_r: craft.RecipeDef = recipes.recipes[r_idx_i32.to_u64()]
+        if recipe_inputs_match(pool, idx, recipes, cur_r, slots) {
+            valid_active = true
+        }
+    }
+    if !valid_active {
+        pool.progress[idx] = 0i32
+        pool.progress_max[idx] = 0i32
+        r_idx_i32 = find_machine_recipe(pool, idx, recipes, kind)
+        pool.active_recipe[idx] = r_idx_i32
+    }
+    if r_idx_i32 == NONE_INDEX {
+        pool.active[idx] = false
+        return
+    }
+
+    let r: craft.RecipeDef = recipes.recipes[r_idx_i32.to_u64()]
+    let default_xp: i32 = if is_binder { SOUL_BINDER_DEFAULT_XP_LEVELS } else { 0i32 }
+    let req_xp_levels: i32 = if is_binder || is_enchanter {
+        lookup_recipe_xp(pool, r.id, default_xp)
+    } else {
+        0i32
+    }
+    if req_xp_levels > 0i32 && xp_level_from_points(pool.xp_points[idx]) < req_xp_levels {
+        pool.active[idx] = false
+        return
+    }
+
+    let pmax: i32 = if r.duration_ticks > 0u32 { r.duration_ticks.to_i32() } else { 1i32 }
+    pool.progress_max[idx] = pmax
+    let total_fe: i64 = if is_crafter && r.energy_cost <= 0i64 { CRAFTER_DEFAULT_FE } else { r.energy_cost }
+    if is_enchanter && total_fe > 0i64 && st.base_level <= 0.0f32 {
+        pool.active[idx] = false
+        return
+    }
+
+    let speed_mul: f32 = if is_enchanter && total_fe <= 0i64 { 1.0f32 } else { st.speed_mul }
+    let use_mul: f32 = if is_enchanter && total_fe <= 0i64 { 0.0f32 } else { st.energy_use_mul }
+    let work_step: i32 = round_pos_i32(speed_mul)
+    let ball: GrindingBall = pool.ball[idx]
+    let power_mul: f64 = if is_sag && GrindingBall.is_active(ball) { ball.power_mul.to_f64() } else { 1.0f64 }
+
+    let prog: i32 = pool.progress[idx]
+    if prog < pmax {
+        let fe_this_tick: i64 = if total_fe <= 0i64 {
+            0i64
+        } else {
+            let base_fe_t: f64 = total_fe.to_f64() / pmax.to_f64()
+            round_pos_i64(base_fe_t * use_mul.to_f64() * power_mul)
+        }
+        if pool.energy[idx] < fe_this_tick {
+            pool.active[idx] = false
+            return
+        }
+        pool.energy[idx] = pool.energy[idx] - fe_this_tick
+        if is_sag && GrindingBall.is_active(ball) && fe_this_tick > 0i64 {
+            let wear: i32 = if fe_this_tick >= ball.durability.to_i64() { ball.durability } else { fe_this_tick.to_i32() }
+            ball.durability -= wear
+            if ball.durability <= 0i32 {
+                pool.ball[idx] = GrindingBall.none()
+            } else {
+                pool.ball[idx] = ball
+            }
+        }
+        let next_prog: i32 = prog + work_step
+        if next_prog > pmax {
+            next_prog = pmax
+        }
+        pool.progress[idx] = next_prog
+        pool.active[idx] = true
+        if next_prog < pmax {
+            return
+        }
+    }
+
+    // Check output space before committing completion so nothing is ever voided.
+    let active_ball: GrindingBall = pool.ball[idx]
+    if !can_fit_recipe_outputs(pool, idx, recipes, r, is_sag, active_ball, is_binder) {
+        pool.active[idx] = false
+        return
+    }
+    if req_xp_levels > 0i32 {
+        match xp_deduct_levels(pool.xp_points[idx], req_xp_levels) {
+            .Some(next_xp) => { pool.xp_points[idx] = next_xp },
+            .None => {
+                pool.active[idx] = false
+                return
+            },
+        }
+    }
+    let used_vial: bool = consume_recipe_inputs(mut pool, idx, recipes, r, slots)
+    if is_slicer {
+        pool.tool_a_dur[idx] -= 1i32
+        pool.tool_b_dur[idx] -= 1i32
+    }
+    emit_recipe_outputs(mut pool, idx, recipes, r, is_sag, active_ball, is_binder && used_vial, mut rng)
+    pool.progress[idx] = 0i32
+    pool.progress_max[idx] = 0i32
+    pool.active_recipe[idx] = NONE_INDEX
+    pool.active[idx] = true
+}
+
+priv fn step_stirling(mut pool: MachinePool, idx: u64) {
+    let st: CapStats = CapacitorSlot.stats(pool.cap_slot[idx])
+    if st.base_level <= 0.0f32 {
+        pool.active[idx] = false
+        return
+    }
+    let cap: i64 = pool.energy_cap[idx]
+    if pool.energy[idx] >= cap {
+        pool.active[idx] = false
+        return
+    }
+    if pool.burn_left[idx] <= 0i32 {
+        let fuel: resource.ResourceStack = MachinePool.get_input(pool, idx, 0u64)
+        if resource.stack_is_empty(fuel) {
+            pool.progress[idx] = 0i32
+            pool.progress_max[idx] = 0i32
+            pool.active[idx] = false
+            return
+        }
+        let ticks: i32 = lookup_fuel_ticks(pool, fuel.key.bits)
+        if ticks <= 0i32 {
+            pool.active[idx] = false
+            return
+        }
+        let _: resource.ResourceStack = resource.Inventory.extract_at(
+            mut pool.in_inv,
+            idx * MACHINE_IN_STRIDE,
+            1i64,
+            false,
+        )
+        pool.burn_left[idx] = ticks
+        pool.burn_max[idx] = ticks
+    }
+    let burn_left: i32 = pool.burn_left[idx]
+    let rate: i32 = round_pos_i32(st.speed_mul)
+    let burn_step: i32 = if rate < burn_left { rate } else { burn_left }
+    let eff: f32 = stirling_efficiency(st.base_level)
+    let gen: i64 = round_pos_i64(STIRLING_BASE_FE_T.to_f64() * burn_step.to_f64() * eff.to_f64())
+    pool.burn_left[idx] = burn_left - burn_step
+    let next_e: i64 = resource.sat_add_i64(pool.energy[idx], gen)
+    pool.energy[idx] = if next_e > cap { cap } else { next_e }
+    pool.progress[idx] = pool.burn_left[idx]
+    pool.progress_max[idx] = pool.burn_max[idx]
+    pool.active[idx] = true
+}
+
+/// Computes the instantaneous FE/t generated by a `PhotovoltaicCell` of `tier` under `sky_light` and `env`.
+pub fn photovoltaic_output_fe_t(tier: SolarTier, sky_light: u8, env: StepEnv) -> i64 {
+    if !env.is_day || env.raining || env.thundering {
+        return 0i64
+    }
+    let light: u8 = if sky_light > 15u8 { 15u8 } else { sky_light }
+    if light == 0u8 {
+        return 0i64
+    }
+    (solar_tier_rate_fe_t(tier) * light.to_i64()) / 15i64
+}
+
+priv fn step_photovoltaic(mut pool: MachinePool, idx: u64, env: StepEnv) {
+    let tier: SolarTier = match solar_tier_from_u8(pool.sub_mode[idx]) {
+        .Some(t) => t,
+        .None => .Simple,
+    }
+    let ov: u8 = pool.sky_light_override[idx]
+    let light: u8 = if ov == SKY_LIGHT_USE_ENV { env.sky_light } else { ov }
+    let gen: i64 = photovoltaic_output_fe_t(tier, light, env)
+    if gen <= 0i64 {
+        pool.active[idx] = false
+        return
+    }
+    let cap: i64 = pool.energy_cap[idx]
+    let next_e: i64 = resource.sat_add_i64(pool.energy[idx], gen)
+    pool.energy[idx] = if next_e > cap { cap } else { next_e }
+    pool.active[idx] = true
+}
+
+priv fn step_powered_spawner(mut pool: MachinePool, idx: u64) {
+    let st: CapStats = CapacitorSlot.stats(pool.cap_slot[idx])
+    if st.base_level <= 0.0f32 || pool.aux_u32[idx] == 0u32 {
+        pool.active[idx] = false
+        return
+    }
+    let pmax: i32 = if pool.progress_max[idx] > 0i32 { pool.progress_max[idx] } else { SPAWNER_DEFAULT_PROGRESS_MAX }
+    pool.progress_max[idx] = pmax
+    let fe_step: i64 = round_pos_i64(SPAWNER_BASE_FE_T.to_f64() * st.energy_use_mul.to_f64())
+    if pool.energy[idx] < fe_step {
+        pool.active[idx] = false
+        return
+    }
+    pool.energy[idx] = pool.energy[idx] - fe_step
+    let spawn_lvl: f32 = CapacitorSlot.level_for(pool.cap_slot[idx], .SpawnSpeed)
+    let work_step: i32 = round_pos_i32(scale_for_key(1.0f32, spawn_lvl, .SpawnSpeed))
+    let prog: i32 = pool.progress[idx] + work_step
+    while prog >= pmax {
+        prog -= pmax
+        pool.aux_i64[idx] = pool.aux_i64[idx] + 1i64
+    }
+    pool.progress[idx] = prog
+    pool.active[idx] = true
+}
+
+priv fn step_wired_charger(mut pool: MachinePool, idx: u64) {
+    let st: CapStats = CapacitorSlot.stats(pool.cap_slot[idx])
+    if st.base_level <= 0.0f32 {
+        pool.active[idx] = false
+        return
+    }
+    let slot0: resource.ResourceStack = MachinePool.get_input(pool, idx, 0u64)
+    let max_fe: i64 = pool.aux_i64_b[idx]
+    if resource.stack_is_empty(slot0) || max_fe <= 0i64 {
+        pool.active[idx] = false
+        return
+    }
+    let cur_fe: i64 = pool.aux_i64[idx]
+    if cur_fe < max_fe {
+        let rate: i64 = scale_cap_i64(pool.base_max_io[idx], st.max_io_mul)
+        let need: i64 = max_fe - cur_fe
+        let avail: i64 = pool.energy[idx]
+        let lim: i64 = if rate < need { rate } else { need }
+        let take: i64 = if lim < avail { lim } else { avail }
+        if take <= 0i64 {
+            pool.active[idx] = false
+            return
+        }
+        pool.energy[idx] = avail - take
+        cur_fe += take
+        pool.aux_i64[idx] = cur_fe
+        pool.active[idx] = true
+    } else {
+        pool.active[idx] = false
+    }
+    if cur_fe >= max_fe {
+        let out0: resource.ResourceStack = MachinePool.get_output(pool, idx, 0u64)
+        if resource.stack_is_empty(out0) {
+            let moved: resource.ResourceStack = resource.Inventory.extract_at(
+                mut pool.in_inv,
+                idx * MACHINE_IN_STRIDE,
+                1i64,
+                false,
+            )
+            let _: i64 = resource.Inventory.insert_at(
+                mut pool.out_inv,
+                idx * MACHINE_OUT_STRIDE,
+                moved.key,
+                moved.amount,
+                false,
+            )
+        }
+    }
+}
+
+/// Advances every machine in `pool` by one simulation tick with strictly zero heap allocation.
+pub fn step_machines(
+    mut pool: MachinePool,
+    recipes: craft.RecipeIndex,
+    env: StepEnv,
+    mut rng: u64,
+) {
+    let n: u64 = pool.kind.len()
+    let i: u64 = 0u64
+    while i < n {
+        let kind: MachineKind = pool.kind[i]
+        let allowed: bool = redstone_allows(pool.redstone_mode[i], pool.redstone_powered[i])
+        if !allowed {
+            pool.active[i] = false
+        } else {
+            match kind {
+                .AlloySmelter => step_recipe_machine(mut pool, i, recipes, kind, mut rng),
+                .SagMill => step_recipe_machine(mut pool, i, recipes, kind, mut rng),
+                .SliceNSplice => step_recipe_machine(mut pool, i, recipes, kind, mut rng),
+                .SoulBinder => step_recipe_machine(mut pool, i, recipes, kind, mut rng),
+                .Enchanter => step_recipe_machine(mut pool, i, recipes, kind, mut rng),
+                .Crafter => step_recipe_machine(mut pool, i, recipes, kind, mut rng),
+                .PaintingMachine => step_recipe_machine(mut pool, i, recipes, kind, mut rng),
+                .StirlingGenerator => step_stirling(mut pool, i),
+                .PhotovoltaicCell => step_photovoltaic(mut pool, i, env),
+                .PoweredSpawner => step_powered_spawner(mut pool, i),
+                .WiredCharger => step_wired_charger(mut pool, i),
+                .FluidTank => {
+                    pool.active[i] = MachinePool.tank_step_buckets(mut pool, i)
+                },
+                .XpObelisk => {
+                    pool.active[i] = pool.xp_points[i] > 0i64
+                },
+                .VacuumChest => {
+                    pool.active[i] = true
+                },
+                .XpVacuum => {
+                    pool.active[i] = true
+                },
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn id_in_slice(ids: [ai.EntityId], count: u64, target: ai.EntityId) -> bool {
+    let i: u64 = 0u64
+    while i < count {
+        if ids[i].bits == target.bits {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn can_fit_in_machine_in_single(pool: MachinePool, idx: u64, key: resource.ResourceKey, amount: i64) -> bool {
+    let base: u64 = idx * MACHINE_IN_STRIDE
+    let rem: i64 = amount
+    let s: u64 = 0u64
+    while s < MACHINE_IN_STRIDE && rem > 0i64 {
+        let cur: resource.ResourceStack = resource.Inventory.get(pool.in_inv, base + s)
+        let lim: i64 = resource.Inventory.get_slot_limit(pool.in_inv, base + s)
+        if resource.stack_is_empty(cur) || cur.key.bits == key.bits {
+            if cur.amount < lim {
+                let space: i64 = lim - cur.amount
+                let take: i64 = if rem < space { rem } else { space }
+                rem -= take
+            }
+        }
+        s += 1u64
+    }
+    rem == 0i64
+}
+
+priv fn insert_into_machine_in(mut pool: MachinePool, idx: u64, key: resource.ResourceKey, amount: i64) -> i64 {
+    let base: u64 = idx * MACHINE_IN_STRIDE
+    let rem: i64 = amount
+    let s: u64 = 0u64
+    while s < MACHINE_IN_STRIDE && rem > 0i64 {
+        let cur: resource.ResourceStack = resource.Inventory.get(pool.in_inv, base + s)
+        if cur.key.bits == key.bits && cur.amount > 0i64 {
+            let took: i64 = resource.Inventory.insert_at(mut pool.in_inv, base + s, key, rem, false)
+            rem -= took
+        }
+        s += 1u64
+    }
+    s = 0u64
+    while s < MACHINE_IN_STRIDE && rem > 0i64 {
+        let cur: resource.ResourceStack = resource.Inventory.get(pool.in_inv, base + s)
+        if resource.stack_is_empty(cur) {
+            let took: i64 = resource.Inventory.insert_at(mut pool.in_inv, base + s, key, rem, false)
+            rem -= took
+        }
+        s += 1u64
+    }
+    amount - rem
+}
+
+/// Runs spatial collection for all redstone-enabled `VacuumChest` and `XpVacuum` machines
+/// using `ai.SpatialGrid3D.query_box`, strictly without heap allocation.
+///
+/// For each entity index `e` in `world`:
+/// - When `world.def_id[e] == ID_ENTITY_ITEM_DROP`, `entity_keys[e]` and `entity_amounts[e]`
+///   describe the dropped `ResourceStack`.
+/// - When `world.def_id[e] == ID_ENTITY_XP_ORB`, `entity_amounts[e]` holds its XP point value.
+///
+/// Writes every fully collected entity handle into `collected_out` (without duplicates across
+/// overlapping vacuums) and returns the number of collected entities written.
+pub fn step_vacuums(
+    mut pool: MachinePool,
+    grid: ai.SpatialGrid3D,
+    world: ai.EntityWorld,
+    entity_keys: [u64],
+    entity_amounts: [i64],
+    mut collected_out: [ai.EntityId],
+) -> u32 {
+    let cap_out: u64 = collected_out.len()
+    let written: u64 = 0u64
+    let scratch: [ai.EntityId; 64] = [ai.ENTITY_NULL; 64]
+    let empty_tags: [u32; 1] = [0u32; 1]
+    let n: u64 = pool.kind.len()
+    let i: u64 = 0u64
+    while i < n && written < cap_out {
+        let kind: MachineKind = pool.kind[i]
+        let is_item_vac: bool = kind == .VacuumChest
+        let is_xp_vac: bool = kind == .XpVacuum
+        if (is_item_vac || is_xp_vac) && redstone_allows(pool.redstone_mode[i], pool.redstone_powered[i]) {
+            let r: f64 = clamp_vacuum_range(pool.range[i]).to_f64()
+            let bx: f64 = pool.pos_x[i].to_f64()
+            let by: f64 = pool.pos_y[i].to_f64()
+            let bz: f64 = pool.pos_z[i].to_f64()
+            let d: i32 = pool.dim[i]
+            let hits: u32 = ai.SpatialGrid3D.query_box(
+                grid,
+                bx - r,
+                by - r,
+                bz - r,
+                bx + 1.0f64 + r,
+                by + 1.0f64 + r,
+                bz + 1.0f64 + r,
+                d,
+                mut scratch,
+            )
+            let h_end: u64 = hits.to_u64()
+            if h_end > VACUUM_SCRATCH_CAP {
+                h_end = VACUUM_SCRATCH_CAP
+            }
+            let hi: u64 = 0u64
+            while hi < h_end && written < cap_out {
+                let eid: ai.EntityId = scratch[hi]
+                if !id_in_slice(collected_out, written, eid) {
+                    if ai.EntityWorld.index_of(world, eid) is .Some(eidx_u32) {
+                        let eidx: u64 = eidx_u32.to_u64()
+                        if eidx < entity_amounts.len() {
+                            let def: u32 = world.def_id[eidx]
+                            let amt: i64 = entity_amounts[eidx]
+                            if is_item_vac && def == ID_ENTITY_ITEM_DROP && eidx < entity_keys.len() && amt > 0i64 {
+                                let k: resource.ResourceKey = resource.key_from_bits(entity_keys[eidx])
+                                if resource.key_is_valid(k) {
+                                    let st: resource.ResourceStack = resource.stack_new(k, amt)
+                                    let fi: i32 = pool.filter_idx[i]
+                                    let ok: bool = if fi >= 0i32 && fi.to_u64() < pool.filters.len() {
+                                        resource.matches(pool.filters[fi.to_u64()], st, empty_tags[0u64..0u64])
+                                    } else {
+                                        true
+                                    }
+                                    if ok && can_fit_in_machine_in_single(pool, i, k, amt) {
+                                        let accepted: i64 = insert_into_machine_in(mut pool, i, k, amt)
+                                        if accepted == amt {
+                                            collected_out[written] = eid
+                                            written += 1u64
+                                        }
+                                    }
+                                }
+                            } else if is_xp_vac && def == ID_ENTITY_XP_ORB && amt > 0i64 {
+                                let stored: i64 = MachinePool.xp_store_points(mut pool, i, amt)
+                                if stored == amt {
+                                    collected_out[written] = eid
+                                    written += 1u64
+                                }
+                            }
+                        }
+                    }
+                }
+                hi += 1u64
+            }
+        }
+        i += 1u64
+    }
+    written.to_u32()
+}

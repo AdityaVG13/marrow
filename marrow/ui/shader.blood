@@ -1,29 +1,36 @@
 namespace ui
 
 // Analytical-SDF OpenGL 3.3 Core single-draw-call UI shader pair.
-// Matches the 32-byte instanced VAO layout configured by `msys_gl_create_ui_vao`:
-//   loc 0: vec4 (x, y, w, h) logical GUI pixels (top-left origin)
-//   loc 1: vec4 normalized u16 (u0, v0, u1, v1) font atlas UVs
-//   loc 2: vec4 normalized u8 (r, g, b, a) LE color bytes
-//   loc 3: vec4 unnormalized u8 (radius_px, border_px, clip_idx, flags)
+// Matches the 40-byte instanced VAO layout configured by `msys_gl_create_ui_vao`:
+//   loc 0: vec4 (x, y, w, h) logical GUI pixels (top-left origin) @0
+//   loc 1: vec4 normalized u16 (u0, v0, u1, v1) atlas UVs @16
+//   loc 2: vec4 normalized u8 (r, g, b, a) LE primary color bytes @24
+//   loc 3: vec4 unnormalized u8 (radius_px, border_px, clip_idx, flags) @28
+//   loc 4: vec4 normalized u8 (r, g, b, a) LE secondary color (gradient/glint/shadow) @32
+//   loc 5: vec4 unnormalized u8 (aux0, aux1, aux2, aux3) mode parameters @36
 
-/// OpenGL 3.3 Core vertex shader for instanced UI quad rendering.
+/// OpenGL 3.3 Core vertex shader for instanced 40-byte UI quad rendering.
 pub const UI_VSH: str = """
 #version 330 core
 layout(location = 0) in vec4 aRect;
 layout(location = 1) in vec4 aUv;
 layout(location = 2) in vec4 aColor;
 layout(location = 3) in vec4 aStyle;
+layout(location = 4) in vec4 aColor1;
+layout(location = 5) in vec4 aAux;
 
 uniform vec4 uViewport;
-uniform vec4 uClips[16];
+uniform vec4 uClips[32];
 
 out vec2 vLocal;
 out vec2 vPos;
 out vec2 vUv;
 flat out vec2 vSize;
 flat out vec4 vColor;
+flat out vec4 vColor1;
 flat out vec4 vStyle;
+flat out vec4 vAux;
+flat out vec4 vUvRect;
 flat out vec4 vClip;
 
 void main() {
@@ -40,18 +47,25 @@ void main() {
     vUv = mix(aUv.xy, aUv.zw, corner);
     vSize = size;
     vColor = aColor;
+    vColor1 = aColor1;
     vStyle = aStyle;
+    vAux = aAux;
+    vUvRect = aUv;
 
-    int ci = clamp(int(aStyle.z + 0.5), 0, 15);
+    int ci = clamp(int(aStyle.z + 0.5), 0, 31);
     vClip = uClips[ci];
 }
 """
 
-/// OpenGL 3.3 Core fragment shader rendering SDF rounded rects, hairline borders,
-/// textured bitmap glyphs, and 16-slot scissor clipping in one instanced draw.
+/// OpenGL 3.3 Core fragment shader rendering SDF rounded rects, vertical gradients,
+/// hairline borders, drop shadows, radial cooldown sweeps, tiled sprites, textured
+/// bitmap glyphs (`uFont`), 9-slice kit sprites (`uKit`), cached item icons (`uItem`),
+/// and 32-slot scissor clipping in one instanced draw call.
 pub const UI_FSH: str = """
 #version 330 core
 uniform sampler2D uFont;
+uniform sampler2D uKit;
+uniform sampler2D uItem;
 uniform vec4 uViewport;
 
 in vec2 vLocal;
@@ -59,7 +73,10 @@ in vec2 vPos;
 in vec2 vUv;
 flat in vec2 vSize;
 flat in vec4 vColor;
+flat in vec4 vColor1;
 flat in vec4 vStyle;
+flat in vec4 vAux;
+flat in vec4 vUvRect;
 flat in vec4 vClip;
 
 out vec4 FragColor;
@@ -77,6 +94,8 @@ void main() {
     }
 
     int flags = int(vStyle.w + 0.5);
+
+    // FLAG_GLYPH (1): bitmap glyph alpha mask from uFont.
     if ((flags & 1) != 0) {
         float ga = texture(uFont, vUv).a;
         if (ga <= 0.001) {
@@ -84,6 +103,104 @@ void main() {
         }
         FragColor = vec4(vColor.rgb, vColor.a * ga);
         return;
+    }
+
+    // FLAG_SHADOW (32): analytical outer rounded-box drop shadow (aux0 = spread px).
+    if ((flags & 32) != 0) {
+        vec2 halfSize = vSize * 0.5;
+        float spread = max(vAux.x, 1.0);
+        vec2 innerHalf = max(halfSize - vec2(spread), vec2(0.0));
+        float radius = min(vStyle.x, min(innerHalf.x, innerHalf.y));
+        float d = sdRoundedBox(vLocal - halfSize, innerHalf, radius);
+        float t = clamp(1.0 - d / spread, 0.0, 1.0);
+        float cov = t * t;
+        if (cov <= 0.001) {
+            discard;
+        }
+        FragColor = vec4(vColor.rgb, vColor.a * cov);
+        return;
+    }
+
+    // FLAG_COOLDOWN (128): clockwise radial pie sweep from 12 o'clock (aux0 = 0..255).
+    if ((flags & 128) != 0) {
+        float prog = vAux.x / 255.0;
+        if (prog <= 0.001) {
+            discard;
+        }
+        vec2 p = vLocal - vSize * 0.5;
+        float norm = 0.0;
+        if (dot(p, p) > 1.0e-8) {
+            float angle = atan(p.x, -p.y);
+            const float TWO_PI = 6.28318530718;
+            norm = (angle < 0.0) ? ((angle + TWO_PI) / TWO_PI) : (angle / TWO_PI);
+        }
+        if (norm > prog) {
+            discard;
+        }
+        float alpha = vColor.a;
+        if (vStyle.x > 0.0) {
+            vec2 halfSize = vSize * 0.5;
+            float radius = min(vStyle.x, min(halfSize.x, halfSize.y));
+            float d = sdRoundedBox(p, halfSize, radius);
+            float aa = max(0.75 * px, 0.25);
+            alpha *= (1.0 - smoothstep(-aa, aa, d));
+        }
+        if (alpha <= 0.001) {
+            discard;
+        }
+        FragColor = vec4(vColor.rgb, alpha);
+        return;
+    }
+
+    // FLAG_TILED (64): sub-rect repeating sprite from uKit (or uItem when FLAG_ITEM_TEX is set).
+    if ((flags & 64) != 0) {
+        vec2 tile = max(vAux.xy, vec2(1.0));
+        vec2 uvSpan = vUvRect.zw - vUvRect.xy;
+        vec2 localFrac = fract((vLocal + vec2(0.0, vAux.z)) / tile);
+        vec2 tuv = vUvRect.xy + localFrac * uvSpan;
+        vec4 texel = ((flags & 8) != 0) ? texture(uItem, tuv) : texture(uKit, tuv);
+        vec4 outCol = texel * vColor;
+        if (outCol.a <= 0.001) {
+            discard;
+        }
+        FragColor = outCol;
+        return;
+    }
+
+    // FLAG_KIT_TEX (4): crisp UI kit atlas quad from uKit.
+    if ((flags & 4) != 0) {
+        vec4 outCol = texture(uKit, vUv) * vColor;
+        if (outCol.a <= 0.001) {
+            discard;
+        }
+        FragColor = outCol;
+        return;
+    }
+
+    // FLAG_ITEM_TEX (8): cached item/block icon from uItem with optional glint (aColor1).
+    if ((flags & 8) != 0) {
+        vec4 texel = texture(uItem, vUv);
+        vec4 outCol = texel * vColor;
+        if (vColor1.a > 0.001 && texel.a > 0.001) {
+            vec2 guv = vLocal / max(vSize, vec2(1.0));
+            float ph = vAux.x / 255.0;
+            float g1 = 0.5 + 0.5 * sin((guv.x + guv.y + ph) * 12.5663706);
+            float g2 = 0.5 + 0.5 * sin((guv.x - guv.y - ph * 1.3) * 12.5663706);
+            float glint = g1 * g2;
+            outCol.rgb = clamp(outCol.rgb + vColor1.rgb * (vColor1.a * glint * glint), 0.0, 1.0);
+        }
+        if (outCol.a <= 0.001) {
+            discard;
+        }
+        FragColor = outCol;
+        return;
+    }
+
+    // Default: analytical SDF rounded box or border, with optional vertical gradient (FLAG_GRADIENT_V = 16).
+    vec4 baseCol = vColor;
+    if ((flags & 16) != 0) {
+        float ty = clamp(vLocal.y / max(vSize.y, 1.0), 0.0, 1.0);
+        baseCol = mix(vColor, vColor1, ty);
     }
 
     vec2 halfSize = vSize * 0.5;
@@ -104,6 +221,6 @@ void main() {
     if (cov <= 0.001) {
         discard;
     }
-    FragColor = vec4(vColor.rgb, vColor.a * cov);
+    FragColor = vec4(baseCol.rgb, baseCol.a * cov);
 }
 """
