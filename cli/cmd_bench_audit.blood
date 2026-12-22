@@ -3,8 +3,11 @@ namespace cli
 // Subcommands: `bench` and `audit-legacy`.
 
 // ---------------------------------------------------------------------------
-// 13. `marrow bench [--mods 200] [--nodes 10000] [--ticks 1000] [--json]`
+// 13. `marrow bench [--mods 200] [--nodes 10000] [--ticks 1000] [--warmup 200] [--seed 0x6D6172726F77] [--json]`
 // ---------------------------------------------------------------------------
+
+/// Default deterministic PRNG seed for `marrow bench`: ASCII "marrow" (`0x6D6172726F77` = `120265299357559`).
+pub const DEFAULT_BENCH_SEED: u64 = 0x6D6172726F77u64
 
 priv fn pad3(n: u32) -> str {
     let s: str = ""
@@ -185,11 +188,414 @@ priv fn build_recipe_names_1k() -> Vec<str> {
     out
 }
 
+// Domain-neutral node capability bitflags (replaces legacy `sim.MachineKind` enum switch).
+priv const BENCH_NODE_GEN_ENERGY: u8 = 1u8
+priv const BENCH_NODE_GEN_ITEM: u8 = 2u8
+priv const BENCH_NODE_INPUT_SLOT: u8 = 4u8
+priv const BENCH_NODE_FWD_ENERGY: u8 = 8u8
+priv const BENCH_NODE_TRANSFORM: u8 = 16u8
+priv const BENCH_NODE_GEN_ANY: u8 = 3u8
+
+// Directed edge channel bitflags stored alongside CSR adjacency (`graph.CsrGraph.edge_flags` layout).
+priv const BENCH_EDGE_FLOW_ENERGY: u16 = 1u16
+priv const BENCH_EDGE_FLOW_ITEM: u16 = 2u16
+priv const BENCH_EDGE_DST_INPUT: u16 = 4u16
+
+// Packed 64-bit resource keys matching `resource.ResourceKey` (`kind:4 | id:28 | meta_hash:32`).
+// Swap directly to `graph.CsrGraph`, `graph.pack_pos`, and `resource.ResourceKey` once `cli/package.blood`
+// declares `Dep { name: "graph", caps: [] }` and `Dep { name: "resource", caps: [] }`.
+priv const BENCH_KEY_EMPTY: u64 = 0u64
+priv const BENCH_KEY_RAW_ITEM: u64 = 0x0000_0001_0000_0000u64
+priv const BENCH_KEY_REFINED_ITEM: u64 = 0x0000_0002_0000_0000u64
+priv const BENCH_MAX_SLOT_QTY: u32 = 65535u32
+priv const BENCH_WORK_COST: u16 = 10u16
+priv const BENCH_EDGE_RATE: u32 = 16u32
+
+// Verified 1:1 parity targets from `tests/bench/receipts/java_blockentity_10k.json`.
+priv const BENCH_PARITY_NODES: u32 = 10000u32
+priv const BENCH_PARITY_EDGES: u32 = 7500u32
+priv const BENCH_PARITY_WARMUP: u32 = 200u32
+priv const BENCH_PARITY_TICKS: u32 = 1000u32
+priv const BENCH_PARITY_TRANSFERRED: u64 = 62970000u64
+priv const BENCH_PARITY_CHECKSUM: u64 = 62670352u64
+
+@derive(Copy, Eq)
+priv struct BenchNodeProfile {
+    priv flags: u8
+    priv energy_cap: u32
+    priv slot_cap: u32
+    priv rate: u16
+    priv work_cost: u16
+    priv in_key: u64
+    priv out_key: u64
+}
+
+priv struct BenchResourceGraph {
+    priv pos_packed: Vec<u64>
+    priv node_flags: Vec<u8>
+    priv energy: Vec<u32>
+    priv energy_cap: Vec<u32>
+    priv slot_cap: Vec<u32>
+    priv progress: Vec<u16>
+    priv rate: Vec<u16>
+    priv work_cost: Vec<u16>
+    priv in_key: Vec<u64>
+    priv in_qty: Vec<u16>
+    priv out_key: Vec<u64>
+    priv out_qty: Vec<u16>
+    priv row_ptr: Vec<u32>
+    priv col_idx: Vec<u32>
+    priv edge_w: Vec<u32>
+    priv edge_flags: Vec<u16>
+}
+
+priv fn bench_min_u32(a: u32, b: u32) -> u32 {
+    if a < b { a } else { b }
+}
+
+// Packs `(x, y, z)` identically to `graph.pack_pos` and Minecraft's `BlockPos.asLong`.
+@overflow(wrap)
+priv fn bench_pack_pos(x: i32, y: i32, z: i32) -> u64 {
+    let ux: u64 = x.to_i64().to_u64() & 0x3FFFFFFu64
+    let uz: u64 = z.to_i64().to_u64() & 0x3FFFFFFu64
+    let uy: u64 = y.to_i64().to_u64() & 0xFFFu64
+    (ux << 38u64) | (uz << 12u64) | uy
+}
+
+priv fn bench_lane_profiles() -> [BenchNodeProfile; 4] {
+    [
+        // Stage 0: dual energy + resource source.
+        BenchNodeProfile {
+            flags: BENCH_NODE_GEN_ENERGY | BENCH_NODE_GEN_ITEM | BENCH_NODE_FWD_ENERGY
+            energy_cap: 10000u32
+            slot_cap: 10000u32
+            rate: 8u16
+            work_cost: 0u16
+            in_key: BENCH_KEY_EMPTY
+            out_key: BENCH_KEY_RAW_ITEM
+        },
+        // Stage 1: passthrough relay node.
+        BenchNodeProfile {
+            flags: BENCH_NODE_FWD_ENERGY
+            energy_cap: 2000u32
+            slot_cap: 2000u32
+            rate: 16u16
+            work_cost: 0u16
+            in_key: BENCH_KEY_EMPTY
+            out_key: BENCH_KEY_EMPTY
+        },
+        // Stage 2: filtered-input transform node (retains energy locally).
+        BenchNodeProfile {
+            flags: BENCH_NODE_INPUT_SLOT | BENCH_NODE_TRANSFORM
+            energy_cap: 4000u32
+            slot_cap: 4000u32
+            rate: 20u16
+            work_cost: BENCH_WORK_COST
+            in_key: BENCH_KEY_RAW_ITEM
+            out_key: BENCH_KEY_REFINED_ITEM
+        },
+        // Stage 3: high-capacity storage buffer node.
+        BenchNodeProfile {
+            flags: BENCH_NODE_FWD_ENERGY
+            energy_cap: 65000u32
+            slot_cap: 65000u32
+            rate: 16u16
+            work_cost: 0u16
+            in_key: BENCH_KEY_EMPTY
+            out_key: BENCH_KEY_EMPTY
+        },
+    ]
+}
+
+priv fn build_bench_resource_graph(node_count: u32) -> BenchResourceGraph {
+    let n: u64 = node_count.to_u64()
+    let profiles: [BenchNodeProfile; 4] = bench_lane_profiles()
+
+    let pos_packed: Vec<u64> = Vec.with_capacity<u64>(n)
+    let node_flags: Vec<u8> = Vec.with_capacity<u8>(n)
+    let energy: Vec<u32> = Vec.with_capacity<u32>(n)
+    let energy_cap: Vec<u32> = Vec.with_capacity<u32>(n)
+    let slot_cap: Vec<u32> = Vec.with_capacity<u32>(n)
+    let progress: Vec<u16> = Vec.with_capacity<u16>(n)
+    let rate: Vec<u16> = Vec.with_capacity<u16>(n)
+    let work_cost: Vec<u16> = Vec.with_capacity<u16>(n)
+    let in_key: Vec<u64> = Vec.with_capacity<u64>(n)
+    let in_qty: Vec<u16> = Vec.with_capacity<u16>(n)
+    let out_key: Vec<u64> = Vec.with_capacity<u64>(n)
+    let out_qty: Vec<u16> = Vec.with_capacity<u16>(n)
+
+    let i: u32 = 0u32
+    while i < node_count {
+        let lane: u32 = i / 4u32
+        let stage: u32 = i % 4u32
+        let gx: i32 = ((lane % 64u32) * 5u32 + stage).to_i32()
+        let gz: i32 = ((lane / 64u32) * 2u32).to_i32()
+        let gy: i32 = 64i32
+        let prof: BenchNodeProfile = profiles[stage.to_u64()]
+        pos_packed.push(bench_pack_pos(gx, gy, gz))
+        node_flags.push(prof.flags)
+        energy.push(0u32)
+        energy_cap.push(prof.energy_cap)
+        slot_cap.push(bench_min_u32(prof.slot_cap, BENCH_MAX_SLOT_QTY))
+        progress.push(0u16)
+        rate.push(prof.rate)
+        work_cost.push(prof.work_cost)
+        in_key.push(prof.in_key)
+        in_qty.push(0u16)
+        out_key.push(prof.out_key)
+        out_qty.push(0u16)
+        i += 1u32
+    }
+
+    // Collect directed lane edges `j -> j + 1` for `stage < 3` and compile to CSR via counting sort.
+    let raw_src: Vec<u32> = Vec.with_capacity<u32>(n)
+    let raw_dst: Vec<u32> = Vec.with_capacity<u32>(n)
+    let raw_w: Vec<u32> = Vec.with_capacity<u32>(n)
+    let raw_flags: Vec<u16> = Vec.with_capacity<u16>(n)
+    let j: u32 = 0u32
+    while j < node_count {
+        let stage: u32 = j % 4u32
+        if stage < 3u32 && j + 1u32 < node_count {
+            let sf: u8 = node_flags[j.to_u64()]
+            let df: u8 = node_flags[(j + 1u32).to_u64()]
+            let ef: u16 = BENCH_EDGE_FLOW_ITEM
+            if (sf & BENCH_NODE_FWD_ENERGY) != 0u8 {
+                ef = ef | BENCH_EDGE_FLOW_ENERGY
+            }
+            if (df & BENCH_NODE_INPUT_SLOT) != 0u8 {
+                ef = ef | BENCH_EDGE_DST_INPUT
+            }
+            raw_src.push(j)
+            raw_dst.push(j + 1u32)
+            raw_w.push(BENCH_EDGE_RATE)
+            raw_flags.push(ef)
+        }
+        j += 1u32
+    }
+
+    let m: u64 = raw_src.len()
+    let row_ptr: Vec<u32> = Vec.with_capacity<u32>(n + 1u64)
+    let ri: u64 = 0u64
+    while ri <= n {
+        row_ptr.push(0u32)
+        ri += 1u64
+    }
+    let ei: u64 = 0u64
+    while ei < m {
+        let s_idx: u64 = raw_src[ei].to_u64()
+        row_ptr[s_idx + 1u64] += 1u32
+        ei += 1u64
+    }
+    let pi: u64 = 0u64
+    while pi < n {
+        row_ptr[pi + 1u64] += row_ptr[pi]
+        pi += 1u64
+    }
+
+    let cursor: Vec<u32> = Vec.with_capacity<u32>(n)
+    let ci: u64 = 0u64
+    while ci < n {
+        cursor.push(row_ptr[ci])
+        ci += 1u64
+    }
+    let col_idx: Vec<u32> = Vec.with_capacity<u32>(m)
+    let edge_w: Vec<u32> = Vec.with_capacity<u32>(m)
+    let edge_flags: Vec<u16> = Vec.with_capacity<u16>(m)
+    let fi: u64 = 0u64
+    while fi < m {
+        col_idx.push(0u32)
+        edge_w.push(0u32)
+        edge_flags.push(0u16)
+        fi += 1u64
+    }
+    let si: u64 = 0u64
+    while si < m {
+        let s_idx: u64 = raw_src[si].to_u64()
+        let pos: u64 = cursor[s_idx].to_u64()
+        cursor[s_idx] += 1u32
+        col_idx[pos] = raw_dst[si]
+        edge_w[pos] = raw_w[si]
+        edge_flags[pos] = raw_flags[si]
+        si += 1u64
+    }
+
+    BenchResourceGraph {
+        pos_packed: move pos_packed
+        node_flags: move node_flags
+        energy: move energy
+        energy_cap: move energy_cap
+        slot_cap: move slot_cap
+        progress: move progress
+        rate: move rate
+        work_cost: move work_cost
+        in_key: move in_key
+        in_qty: move in_qty
+        out_key: move out_key
+        out_qty: move out_qty
+        row_ptr: move row_ptr
+        col_idx: move col_idx
+        edge_w: move edge_w
+        edge_flags: move edge_flags
+    }
+}
+
+priv fn bench_graph_node_count(g: BenchResourceGraph) -> u32 {
+    g.node_flags.len().to_u32()
+}
+
+priv fn bench_graph_edge_count(g: BenchResourceGraph) -> u32 {
+    g.col_idx.len().to_u32()
+}
+
+priv fn bench_graph_total_energy(g: BenchResourceGraph) -> u64 {
+    let n: u64 = g.energy.len()
+    let sum: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        sum += g.energy[i].to_u64()
+        i += 1u64
+    }
+    sum
+}
+
+priv fn bench_graph_total_items(g: BenchResourceGraph) -> u64 {
+    let n: u64 = g.in_qty.len()
+    let sum: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        sum += g.in_qty[i].to_u64() + g.out_qty[i].to_u64()
+        i += 1u64
+    }
+    sum
+}
+
+priv fn bench_graph_step(mut g: BenchResourceGraph, ticks: u32) -> u64 {
+    let n: u64 = g.node_flags.len()
+    let transferred: u64 = 0u64
+    let t: u32 = 0u32
+    while t < ticks {
+        // Phase 1: Producer capability bits emit energy and resource units up to slot capacity.
+        let i: u64 = 0u64
+        while i < n {
+            let nf: u8 = g.node_flags[i]
+            if (nf & BENCH_NODE_GEN_ANY) != 0u8 {
+                let r: u32 = g.rate[i].to_u32()
+                if (nf & BENCH_NODE_GEN_ENERGY) != 0u8 {
+                    let c: u32 = g.energy_cap[i]
+                    let e: u32 = g.energy[i]
+                    let space_e: u32 = if c > e { c - e } else { 0u32 }
+                    g.energy[i] = e + bench_min_u32(r, space_e)
+                }
+                if (nf & BENCH_NODE_GEN_ITEM) != 0u8 {
+                    let icap: u32 = g.slot_cap[i]
+                    let oq: u32 = g.out_qty[i].to_u32()
+                    let space_i: u32 = if icap > oq { icap - oq } else { 0u32 }
+                    g.out_qty[i] = (oq + bench_min_u32(r, space_i)).to_u16()
+                }
+            }
+            i += 1u64
+        }
+
+        // Phase 2: Directed CSR edges route energy and compatible resource keys src -> dst.
+        let s: u64 = 0u64
+        while s < n {
+            let e_start: u64 = g.row_ptr[s].to_u64()
+            let e_end: u64 = g.row_ptr[s + 1u64].to_u64()
+            let eidx: u64 = e_start
+            while eidx < e_end {
+                let d: u64 = g.col_idx[eidx].to_u64()
+                let er: u32 = g.edge_w[eidx]
+                let ef: u16 = g.edge_flags[eidx]
+
+                let move_e: u32 = if (ef & BENCH_EDGE_FLOW_ENERGY) != 0u16 {
+                    let se: u32 = g.energy[s]
+                    let de: u32 = g.energy[d]
+                    let dc: u32 = g.energy_cap[d]
+                    let dspace_e: u32 = if dc > de { dc - de } else { 0u32 }
+                    let mv: u32 = bench_min_u32(bench_min_u32(se, er), dspace_e)
+                    g.energy[s] = se - mv
+                    g.energy[d] = de + mv
+                    mv
+                } else {
+                    0u32
+                }
+
+                let move_i: u32 = 0u32
+                if (ef & BENCH_EDGE_FLOW_ITEM) != 0u16 {
+                    let sq: u32 = g.out_qty[s].to_u32()
+                    if sq > 0u32 {
+                        let s_key: u64 = g.out_key[s]
+                        let dicap: u32 = g.slot_cap[d]
+                        if (ef & BENCH_EDGE_DST_INPUT) != 0u16 {
+                            let d_key: u64 = g.in_key[d]
+                            if d_key == BENCH_KEY_EMPTY || d_key == s_key {
+                                let dq: u32 = g.in_qty[d].to_u32()
+                                let dspace_i: u32 = if dicap > dq { dicap - dq } else { 0u32 }
+                                move_i = bench_min_u32(bench_min_u32(sq, er), dspace_i)
+                                g.out_qty[s] = (sq - move_i).to_u16()
+                                g.in_qty[d] = (dq + move_i).to_u16()
+                            }
+                        } else {
+                            let dq: u32 = g.out_qty[d].to_u32()
+                            let d_key: u64 = g.out_key[d]
+                            if dq == 0u32 || d_key == BENCH_KEY_EMPTY || d_key == s_key {
+                                let dspace_i: u32 = if dicap > dq { dicap - dq } else { 0u32 }
+                                move_i = bench_min_u32(bench_min_u32(sq, er), dspace_i)
+                                if move_i > 0u32 {
+                                    g.out_qty[s] = (sq - move_i).to_u16()
+                                    g.out_qty[d] = (dq + move_i).to_u16()
+                                    if dq == 0u32 && s_key != BENCH_KEY_EMPTY {
+                                        g.out_key[d] = s_key
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                transferred += move_e.to_u64() + move_i.to_u64()
+                eidx += 1u64
+            }
+            s += 1u64
+        }
+
+        // Phase 3: Transform capability converts 1 input + 1 energy into 1 output per `work_cost`.
+        let j: u64 = 0u64
+        while j < n {
+            if (g.node_flags[j] & BENCH_NODE_TRANSFORM) != 0u8 {
+                let work: u32 = g.work_cost[j].to_u32()
+                if work > 0u32 {
+                    let iq: u32 = g.in_qty[j].to_u32()
+                    let en: u32 = g.energy[j]
+                    let oq: u32 = g.out_qty[j].to_u32()
+                    let icap: u32 = g.slot_cap[j]
+                    let space_o: u32 = if icap > oq { icap - oq } else { 0u32 }
+                    let max_ops: u32 = bench_min_u32(bench_min_u32(iq, en), space_o)
+                    if max_ops > 0u32 {
+                        let next_p: u32 = g.progress[j].to_u32() + g.rate[j].to_u32()
+                        let ready: u32 = next_p / work
+                        let did: u32 = bench_min_u32(ready, max_ops)
+                        let rem: u32 = next_p - did * work
+                        g.in_qty[j] = (iq - did).to_u16()
+                        g.energy[j] = en - did
+                        g.out_qty[j] = (oq + did).to_u16()
+                        g.progress[j] = bench_min_u32(rem, work - 1u32).to_u16()
+                    }
+                }
+            }
+            j += 1u64
+        }
+
+        t += 1u32
+    }
+    transferred
+}
+
 priv fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, sys.SysC } {
     let mod_count: u32 = 200u32
     let node_count: u32 = 10000u32
     let ticks: u32 = 1000u32
     let warmup: u32 = 200u32
+    let bench_seed: u64 = DEFAULT_BENCH_SEED
     let pack_dir: str = ""
     let out_path: str = ""
     let as_json: bool = false
@@ -209,6 +615,9 @@ priv fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
         } else if a == "--warmup" && i + 1u64 < args.len() {
             i += 1u64
             warmup = parse_u32_or(args[i], 200u32)
+        } else if a == "--seed" && i + 1u64 < args.len() {
+            i += 1u64
+            bench_seed = parse_u64_or(args[i], DEFAULT_BENCH_SEED)
         } else if a == "--pack-dir" && i + 1u64 < args.len() {
             i += 1u64
             pack_dir = args[i].clone()
@@ -310,13 +719,13 @@ priv fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
     let lookup_ns: u64 = std.sys.Clock.now() - tl0
     let lookup_ns_per: f64 = lookup_ns.to_f64() / lookup_iters.to_f64()
 
-    // 3. sim.MachineWorld build_demo_factory + warmup + measured ticks.
-    let world: sim.MachineWorld = sim.build_demo_factory(node_count)
-    let actual_nodes: u32 = world.node_count()
-    let actual_edges: u32 = world.edge_count()
+    // 3. Domain-neutral CSR resource-graph build + warmup + measured ticks (zero `MachineKind`).
+    let world: BenchResourceGraph = build_bench_resource_graph(node_count)
+    let actual_nodes: u32 = bench_graph_node_count(world)
+    let actual_edges: u32 = bench_graph_edge_count(world)
     let eff_warmup: u32 = if warmup > 0u32 { warmup } else { 0u32 }
     if eff_warmup > 0u32 {
-        let _w: u64 = world.tick_step(eff_warmup)
+        let _w: u64 = bench_graph_step(mut world, eff_warmup)
     }
 
     let samples: Vec<u64> = Vec.with_capacity<u64>(ticks.to_u64())
@@ -325,7 +734,7 @@ priv fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
     let ti: u32 = 0u32
     while ti < ticks {
         let ts0: u64 = std.sys.Clock.now()
-        total_transferred += world.tick_step(1u32)
+        total_transferred += bench_graph_step(mut world, 1u32)
         let ts1: u64 = std.sys.Clock.now()
         samples.push(ts1 - ts0)
         ti += 1u32
@@ -341,7 +750,14 @@ priv fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
     let max_us: f64 = samples[samples.len() - 1u64].to_f64() / 1000.0f64
     let sim_sec: f64 = if sim_total_ns > 0u64 { sim_total_ns.to_f64() / 1000000000.0f64 } else { 0.000001f64 }
     let nodes_per_sec: f64 = (actual_nodes.to_f64() * ticks.to_f64()) / sim_sec
-    let checksum: u64 = total_transferred ^ world.total_energy() ^ world.total_items()
+    let checksum: u64 = total_transferred ^ bench_graph_total_energy(world) ^ bench_graph_total_items(world)
+    let is_parity_cfg: bool = node_count == BENCH_PARITY_NODES
+        && eff_warmup == BENCH_PARITY_WARMUP
+        && ticks == BENCH_PARITY_TICKS
+    let parity_ok: bool = actual_nodes == BENCH_PARITY_NODES
+        && actual_edges == BENCH_PARITY_EDGES
+        && total_transferred == BENCH_PARITY_TRANSFERRED
+        && checksum == BENCH_PARITY_CHECKSUM
 
     // 4. sim.TrigramIndex search over 1,000 recipes.
     let recipes: Vec<str> = build_recipe_names_1k()
@@ -387,6 +803,9 @@ priv fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
     jb.push_str(",\n    \"cli_version\": \"")
     jb.push_str(CLI_VERSION)
     jb.push_str("\"\n  },\n")
+    jb.push_str("  \"seed\": ")
+    jb.push_u64(bench_seed)
+    jb.push_str(",\n")
     jb.push_str("  \"synthetic_pack_200\": {\n")
     jb.push_str("    \"status\": \"measured\",\n")
     jb.push_str("    \"mod_count\": ")
@@ -439,6 +858,8 @@ priv fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
     jb.push_str("\n  },\n")
     jb.push_str("  \"siphon_10k_soa\": {\n")
     jb.push_str("    \"status\": \"measured\",\n")
+    jb.push_str("    \"kernel\": \"generic_csr_resource_soa\",\n")
+    jb.push_str("    \"deterministic_no_prng\": true,\n")
     jb.push_str("    \"node_count\": ")
     jb.push_u64(actual_nodes.to_u64())
     jb.push_str(",\n    \"edge_count\": ")
@@ -466,6 +887,14 @@ priv fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
     jb.push_u64(total_transferred)
     jb.push_str(",\n    \"checksum\": ")
     jb.push_u64(checksum)
+    jb.push_str(",\n    \"parity_verified\": ")
+    if !is_parity_cfg {
+        jb.push_str("null")
+    } else if parity_ok {
+        jb.push_str("true")
+    } else {
+        jb.push_str("false")
+    }
     jb.push_str(",\n    \"java_baseline_ref\": \"java_blockentity_10k.json\"\n")
     jb.push_str("  },\n")
     jb.push_str("  \"trigram_1k\": {\n")
@@ -494,14 +923,18 @@ priv fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
     if as_json {
         out_line(json_text)
     } else {
-        out_line("marrow bench (${fused.mod_count} mods, ${actual_nodes} nodes x ${ticks} ticks)")
+        out_line("marrow bench (${fused.mod_count} mods, ${actual_nodes} nodes x ${ticks} ticks, seed=${bench_seed})")
         out_line("  fuse:    ${fmt_f64_3(fuse_ms)} ms  clot=${fused.clot_bytes} B  assets=${fused.asset_count}")
         out_line("  mmap:    ${fmt_f64_2(mmap_us)} us  hdr=${fmt_f64_2(hdr_us)} us  blake3=${fmt_f64_2(b3_us)} us  lookup=${fmt_f64_2(lookup_ns_per)} ns/op (${lookup_hits}/${lookup_iters})")
-        out_line("  factory: avg=${fmt_f64_2(avg_us)} us/tick  p50=${fmt_f64_2(p50_us)}  p95=${fmt_f64_2(p95_us)}  nodes/s=${fmt_u64(nodes_per_sec.to_u64())}  transferred=${total_transferred}")
+        out_line("  graph:   avg=${fmt_f64_2(avg_us)} us/tick  p50=${fmt_f64_2(p50_us)}  p95=${fmt_f64_2(p95_us)}  nodes/s=${fmt_u64(nodes_per_sec.to_u64())}  transferred=${total_transferred}  checksum=${checksum}")
         out_line("  trigram: build=${fmt_f64_2(trig_build_ns.to_f64() / 1000.0f64)} us  query=${fmt_f64_2(trig_ns_per)} ns/query (${trig_hits} hits)")
         if out_path.len() > 0u64 {
             out_line("  wrote:   ${out_path}")
         }
+    }
+    if is_parity_cfg && !parity_ok {
+        err_line("error: 10k parity mismatch (got nodes=${actual_nodes} edges=${actual_edges} transferred=${total_transferred} checksum=${checksum}, expected nodes=${BENCH_PARITY_NODES} edges=${BENCH_PARITY_EDGES} transferred=${BENCH_PARITY_TRANSFERRED} checksum=${BENCH_PARITY_CHECKSUM})")
+        return 1u8
     }
     0u8
 }
@@ -804,4 +1237,37 @@ priv fn cmd_audit_legacy(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs
         out_line("  entries:      ${tot.entries} (.class=${tot.class_files}, .json=${tot.json_files}, mixin_cfgs=${tot.mixin_configs}, .png=${tot.png_files})")
     }
     0u8
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bench_graph_step_zero_alloc(mut g: BenchResourceGraph, ticks: u32) -> u64 {
+    bench_graph_step(mut g, ticks)
+}
+
+test "bench_resource_graph_parity_and_edges" {
+    assert DEFAULT_BENCH_SEED == 0x6D6172726F77u64
+
+    let g0: BenchResourceGraph = build_bench_resource_graph(0u32)
+    assert bench_graph_node_count(g0) == 0u32
+    assert bench_graph_edge_count(g0) == 0u32
+    assert bench_graph_step(mut g0, 5u32) == 0u64
+
+    let g5: BenchResourceGraph = build_bench_resource_graph(5u32)
+    assert bench_graph_node_count(g5) == 5u32
+    assert bench_graph_edge_count(g5) == 3u32
+    assert g5.pos_packed[0u64] == bench_pack_pos(0i32, 64i32, 0i32)
+    assert g5.pos_packed[1u64] == bench_pack_pos(1i32, 64i32, 0i32)
+    assert g5.pos_packed[4u64] == bench_pack_pos(5i32, 64i32, 0i32)
+
+    let g_small: BenchResourceGraph = build_bench_resource_graph(64u32)
+    let _zm: u64 = bench_graph_step_zero_alloc(mut g_small, 4u32)
+
+    let g: BenchResourceGraph = build_bench_resource_graph(BENCH_PARITY_NODES)
+    assert bench_graph_node_count(g) == BENCH_PARITY_NODES
+    assert bench_graph_edge_count(g) == BENCH_PARITY_EDGES
+    let _warm: u64 = bench_graph_step(mut g, BENCH_PARITY_WARMUP)
+    let transferred: u64 = bench_graph_step(mut g, BENCH_PARITY_TICKS)
+    let checksum: u64 = transferred ^ bench_graph_total_energy(g) ^ bench_graph_total_items(g)
+    assert transferred == BENCH_PARITY_TRANSFERRED
+    assert checksum == BENCH_PARITY_CHECKSUM
 }

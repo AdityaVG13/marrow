@@ -72,18 +72,39 @@ public final class NativeE2eTest {
     private static final long CMD_DATA_BYTES = 65280L;
     private static final long PACKET_DATA_BYTES = 130816L;
 
+    private static final int OUT_SET_ANGLES = 1 << 10;
+
     private static final int EV_KEY = 1;
     private static final int CMD_CHAT = 2;
+    private static final int CMD_SELECT_HOTBAR = 25;
     private static final int CMD_WRAP = 0xFFFF;
     private static final int PACKET_WRAP_LEN = 0xFFFFFFFF;
 
     private static final long QUERY_BOOT_US = 1L;
     private static final long QUERY_MOD_LIST_JSON = 3L;
+    private static final long QUERY_ASSET_LIST = 9L;
+    private static final long QUERY_MODEL_QUADS = 10L;
 
     private static final long HOOK_CLIENT_TICK = 1L << 2;
     private static final long HOOK_SERVER_TICK = 1L << 3;
     private static final long HOOK_HUD_2D = 1L << 6;
     private static final long HOOK_INPUT = 1L << 8;
+    private static final long HOOK_WORLD_RENDER_INSTANCED = 1L << 27;
+
+    private static final int EMBER_MOD_SLOT = 5;
+
+    private static final List<String> EXPECTED_MARROW_SYMBOLS = List.of(
+        "marrow_abi_version",
+        "marrow_init",
+        "marrow_shutdown",
+        "marrow_dispatch",
+        "marrow_on_resize",
+        "marrow_poll_control",
+        "marrow_reload_mod",
+        "marrow_mmap_clot",
+        "marrow_query",
+        "marrow_set_config"
+    );
 
     private static final ValueLayout.OfShort SHORT_LE = ValueLayout.JAVA_SHORT_UNALIGNED.withOrder(ByteOrder.LITTLE_ENDIAN);
     private static final ValueLayout.OfInt INT_LE = ValueLayout.JAVA_INT_UNALIGNED.withOrder(ByteOrder.LITTLE_ENDIAN);
@@ -93,10 +114,12 @@ public final class NativeE2eTest {
     private record Check(String name, String status, long elapsedMs, String detail) {}
 
     private static final class Abi {
+        final SymbolLookup lib;
         final MethodHandle abiVersion, init, shutdown, dispatch, onResize, pollControl, reloadMod, mmapClot, query, setConfig;
 
+        @SuppressWarnings("restricted")
         Abi(Path dll) {
-            SymbolLookup lib = SymbolLookup.libraryLookup(dll.toAbsolutePath(), GLOBAL);
+            lib = SymbolLookup.libraryLookup(dll.toAbsolutePath(), GLOBAL);
             Linker lk = Linker.nativeLinker();
             abiVersion = lk.downcallHandle(lib.findOrThrow("marrow_abi_version"), FunctionDescriptor.of(JAVA_INT));
             init = lk.downcallHandle(lib.findOrThrow("marrow_init"), FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_LONG));
@@ -186,6 +209,7 @@ public final class NativeE2eTest {
 
         List<Check> checks = new ArrayList<>();
         checks.add(crossCheckHostAbi());
+        checks.add(crossCheckWireAbi(dll));
 
         if (compileModsOnly) {
             if (bloodExe == null || !Files.isRegularFile(bloodExe)) {
@@ -235,6 +259,8 @@ public final class NativeE2eTest {
             System.exit(1);
             return;
         }
+
+        checks.add(checkAbiSymbols(dll, abi.lib));
 
         MemorySegment frame = GLOBAL.allocate(HOST_FRAME_BYTES, ALIGNMENT);
         MemorySegment eventRing = GLOBAL.allocate(EVENT_RING_BYTES, ALIGNMENT);
@@ -340,6 +366,76 @@ public final class NativeE2eTest {
                     abi.onResize.invokeExact(frame, 1280, 720);
                     return "CLIENT_TICK=" + r1 + " SERVER_TICK=" + r2 + " HUD_2D=" + r3;
                 }));
+
+                checks.add(runCheck("dispatch_world_render_instanced", () -> {
+                    int trapsBefore = frame.get(INT_LE, OFF_TRAP_COUNT);
+                    int qBefore = frame.get(INT_LE, OFF_QUARANTINED_COUNT);
+                    long faddr = frame.address();
+                    tickFrame(frame);
+                    int r1 = (int) abi.dispatch.invokeExact(faddr, HOOK_WORLD_RENDER_INSTANCED);
+                    tickFrame(frame);
+                    int r2 = (int) abi.dispatch.invokeExact(faddr, HOOK_WORLD_RENDER_INSTANCED);
+                    int trapsAfter = frame.get(INT_LE, OFF_TRAP_COUNT);
+                    int qAfter = frame.get(INT_LE, OFF_QUARANTINED_COUNT);
+                    req(r1 == 0 && r2 == 0, "expected out_flags 0 in headless mode, got r1=" + r1 + " r2=" + r2);
+                    req(trapsAfter == trapsBefore, "unexpected trap during HOOK_WORLD_RENDER_INSTANCED: " + trapsBefore + "->" + trapsAfter);
+                    req(qAfter == qBefore, "unexpected quarantine during HOOK_WORLD_RENDER_INSTANCED: " + qBefore + "->" + qAfter);
+                    return "bit=1<<27 headless out=" + r1 + "," + r2 + " traps=" + trapsAfter;
+                }));
+
+                checks.add(runCheck("ember_config_toggle", () -> {
+                    int trapsBefore = frame.get(INT_LE, OFF_TRAP_COUNT);
+                    int qBefore = frame.get(INT_LE, OFF_QUARANTINED_COUNT);
+                    String beforeObj = findModSlotJson(abi.callQuery(QUERY_MOD_LIST_JSON, 0L), EMBER_MOD_SLOT);
+                    req(beforeObj != null && "ember".equals(parseJsonString(beforeObj, "id")),
+                        "slot 5 ember missing from mod list JSON");
+                    req(!parseJsonBool(beforeObj, "enabled"), "expected ember initially disabled: " + beforeObj);
+                    req(parseJsonInt(beforeObj, "traps") == 0, "expected ember initial traps == 0: " + beforeObj);
+
+                    int badRc = abi.callSetConfig(0L, "ember.enabled", "maybe");
+                    req(badRc == -2, "expected -2 for invalid ember.enabled value, got " + badRc);
+
+                    try {
+                        int onRc = abi.callSetConfig(0L, "ember.enabled", "1");
+                        req(onRc == 0, "marrow_set_config(ember.enabled=1) returned " + onRc);
+                        String onObj = findModSlotJson(abi.callQuery(QUERY_MOD_LIST_JSON, 0L), EMBER_MOD_SLOT);
+                        req(onObj != null && parseJsonBool(onObj, "enabled"), "expected ember enabled after set_config=1: " + onObj);
+
+                        long faddr = frame.address();
+                        tickFrame(frame);
+                        frame.set(LONG_LE, OFF_SERVER_TICK, frame.get(LONG_LE, OFF_SERVER_TICK) + 1L);
+                        int c1 = (int) abi.dispatch.invokeExact(faddr, HOOK_CLIENT_TICK);
+                        int s1 = (int) abi.dispatch.invokeExact(faddr, HOOK_SERVER_TICK);
+                        int h1 = (int) abi.dispatch.invokeExact(faddr, HOOK_HUD_2D);
+                        req(((c1 | s1 | h1) & (1 << 5)) == 0, "unexpected OUT_QUIT while ember enabled");
+
+                        String midObj = findModSlotJson(abi.callQuery(QUERY_MOD_LIST_JSON, 0L), EMBER_MOD_SLOT);
+                        req(midObj != null && parseJsonInt(midObj, "traps") == 0 && !parseJsonBool(midObj, "quarantined"),
+                            "ember trapped or quarantined: " + midObj);
+                        req(frame.get(INT_LE, OFF_TRAP_COUNT) == trapsBefore,
+                            "frame trap count changed while ember enabled");
+                        req(frame.get(INT_LE, OFF_QUARANTINED_COUNT) == qBefore,
+                            "frame quarantine count changed while ember enabled");
+
+                        int offRc = abi.callSetConfig(0L, "ember.enabled", "0");
+                        req(offRc == 0, "marrow_set_config(ember.enabled=0) returned " + offRc);
+                        String offObj = findModSlotJson(abi.callQuery(QUERY_MOD_LIST_JSON, 0L), EMBER_MOD_SLOT);
+                        req(offObj != null && !parseJsonBool(offObj, "enabled"), "expected ember disabled after set_config=0: " + offObj);
+
+                        tickFrame(frame);
+                        frame.set(LONG_LE, OFF_SERVER_TICK, frame.get(LONG_LE, OFF_SERVER_TICK) + 1L);
+                        int ignoredC = (int) abi.dispatch.invokeExact(faddr, HOOK_CLIENT_TICK);
+                        int ignoredS = (int) abi.dispatch.invokeExact(faddr, HOOK_SERVER_TICK);
+                        int ignoredH = (int) abi.dispatch.invokeExact(faddr, HOOK_HUD_2D);
+                        req(frame.get(INT_LE, OFF_TRAP_COUNT) == trapsBefore,
+                            "frame trap count changed after disabling ember (" + (ignoredC | ignoredS | ignoredH) + ")");
+                        return "slot=5 off->on(CLIENT_TICK/SERVER_TICK/HUD_2D)->off traps=0";
+                    } finally {
+                        abi.callSetConfig(0L, "ember.enabled", "0");
+                    }
+                }));
+
+                runAssetAndModelQueryChecks(checks, abi, workDir, resolvedClot);
 
                 // Compile & exercise v1, v2, crashy child --cdylib --rt-prefix bmod modules
                 if (bloodExe != null && Files.isRegularFile(bloodExe)) {
@@ -988,12 +1084,545 @@ public final class NativeE2eTest {
             req(cls.getField("OFF_PACKET_ARENA_ADDR").getLong(null) == OFF_PACKET_ARENA_ADDR, "OFF_PACKET_ARENA_ADDR mismatch");
             req(cls.getField("OFF_STATUS_LEN").getLong(null) == OFF_STATUS_LEN, "OFF_STATUS_LEN mismatch");
             req(cls.getField("OFF_QUARANTINED_COUNT").getLong(null) == OFF_QUARANTINED_COUNT, "OFF_QUARANTINED_COUNT mismatch");
+            req(cls.getField("OUT_SET_ANGLES").getInt(null) == OUT_SET_ANGLES, "OUT_SET_ANGLES mismatch");
+            req(cls.getField("CMD_SELECT_HOTBAR").getInt(null) == CMD_SELECT_HOTBAR, "CMD_SELECT_HOTBAR mismatch");
+            req(cls.getField("QUERY_ASSET_LIST").getLong(null) == QUERY_ASSET_LIST, "QUERY_ASSET_LIST mismatch");
+            req(cls.getField("QUERY_MODEL_QUADS").getLong(null) == QUERY_MODEL_QUADS, "QUERY_MODEL_QUADS mismatch");
+            req(cls.getField("HOOK_WORLD_RENDER_INSTANCED").getLong(null) == HOOK_WORLD_RENDER_INSTANCED,
+                "HOOK_WORLD_RENDER_INSTANCED mismatch");
             return new Check("host_abi_parity", "pass", 0, "matched com.marrow.host.HostAbi constants");
         } catch (ClassNotFoundException e) {
             return new Check("host_abi_parity", "skipped", 0, "marrow-agent.jar not on classpath");
         } catch (Throwable t) {
             return new Check("host_abi_parity", "fail", 0, String.valueOf(t));
         }
+    }
+
+    private static Check crossCheckWireAbi(Path dll) {
+        return runCheck("wire_abi_parity", () -> {
+            Path wire = locateWireLib(dll);
+            req(wire != null, "packages/core/wire/lib.blood not found");
+            String src = Files.readString(wire, StandardCharsets.UTF_8);
+            long cmdHotbar = parseWireConst(src, "CMD_SELECT_HOTBAR");
+            long outAngles = parseWireConst(src, "OUT_SET_ANGLES");
+            long qAssets = parseWireConst(src, "QUERY_ASSET_LIST");
+            long qModels = parseWireConst(src, "QUERY_MODEL_QUADS");
+            long hookInst = parseWireConst(src, "HOOK_WORLD_RENDER_INSTANCED");
+            req(cmdHotbar == CMD_SELECT_HOTBAR, "CMD_SELECT_HOTBAR mismatch: wire=" + cmdHotbar + " java=" + CMD_SELECT_HOTBAR);
+            req(outAngles == OUT_SET_ANGLES, "OUT_SET_ANGLES mismatch: wire=" + outAngles + " java=" + OUT_SET_ANGLES);
+            req(qAssets == QUERY_ASSET_LIST, "QUERY_ASSET_LIST mismatch: wire=" + qAssets + " java=" + QUERY_ASSET_LIST);
+            req(qModels == QUERY_MODEL_QUADS, "QUERY_MODEL_QUADS mismatch: wire=" + qModels + " java=" + QUERY_MODEL_QUADS);
+            req(hookInst == HOOK_WORLD_RENDER_INSTANCED,
+                "HOOK_WORLD_RENDER_INSTANCED mismatch: wire=" + hookInst + " java=" + HOOK_WORLD_RENDER_INSTANCED);
+            return "CMD_SELECT_HOTBAR=25 OUT_SET_ANGLES=1<<10 QUERY_ASSET_LIST=9 QUERY_MODEL_QUADS=10 HOOK_WORLD_RENDER_INSTANCED=1<<27 ("
+                + wire + ")";
+        });
+    }
+
+    private static Path locateWireLib(Path dll) {
+        List<Path> roots = new ArrayList<>();
+        String cwd = System.getProperty("user.dir");
+        if (cwd != null && !cwd.isEmpty()) roots.add(Path.of(cwd).toAbsolutePath().normalize());
+        if (dll != null) {
+            Path parent = dll.toAbsolutePath().normalize().getParent();
+            if (parent != null) roots.add(parent);
+        }
+        Path rel = Path.of("packages", "core", "wire", "lib.blood");
+        for (Path start : roots) {
+            Path cur = start;
+            for (int depth = 0; cur != null && depth < 8; depth++) {
+                Path candidate = cur.resolve(rel);
+                if (Files.isRegularFile(candidate)) return candidate;
+                cur = cur.getParent();
+            }
+        }
+        return null;
+    }
+
+    private static long parseWireConst(String src, String name) {
+        Pattern p = Pattern.compile("(?m)^pub\\s+const\\s+" + Pattern.quote(name) + "\\s*:\\s*\\w+\\s*=\\s*([^/\\r\\n]+)");
+        Matcher m = p.matcher(src);
+        req(m.find(), "constant " + name + " not found in wire/lib.blood");
+        String expr = m.group(1).trim();
+        int shift = expr.indexOf("<<");
+        if (shift >= 0) {
+            long lhs = parseBloodInt(expr.substring(0, shift).trim());
+            long rhs = parseBloodInt(expr.substring(shift + 2).trim());
+            return lhs << rhs;
+        }
+        return parseBloodInt(expr);
+    }
+
+    private static long parseBloodInt(String tok) {
+        String s = tok.replace("_", "").replaceFirst("[ui](8|16|32|64)$", "");
+        if (s.startsWith("0x") || s.startsWith("0X")) {
+            return Long.parseUnsignedLong(s.substring(2), 16);
+        }
+        return Long.parseUnsignedLong(s);
+    }
+
+    private static Check checkAbiSymbols(Path dll, SymbolLookup lib) {
+        return runCheck("abi_symbol_surface", () -> {
+            req(EXPECTED_MARROW_SYMBOLS.size() == 10, "expected symbol table must contain 10 entries");
+            Set<Long> addrs = new HashSet<>();
+            for (String sym : EXPECTED_MARROW_SYMBOLS) {
+                Optional<MemorySegment> seg = lib.find(sym);
+                req(seg.isPresent(), "missing required symbol: " + sym);
+                long addr = seg.get().address();
+                req(addr != 0L, "zero address for symbol: " + sym);
+                req(addrs.add(addr), "duplicate address for symbol: " + sym);
+            }
+            req(lib.find("marrow_nonexistent_probe").isEmpty(), "unexpected hit for marrow_nonexistent_probe");
+
+            Set<String> peExports = readPeMarrowExports(dll);
+            if (peExports != null) {
+                Set<String> expected = new TreeSet<>(EXPECTED_MARROW_SYMBOLS);
+                Set<String> extra = new TreeSet<>(peExports);
+                extra.removeAll(expected);
+                Set<String> missing = new TreeSet<>(expected);
+                missing.removeAll(peExports);
+                req(extra.isEmpty() && missing.isEmpty() && peExports.size() == 10,
+                    "PE marrow_* export mismatch: count=" + peExports.size() + " extra=" + extra + " missing=" + missing);
+                return "verified exact 10 marrow_* exports via Arena.global() and PE export table";
+            }
+            return "verified 10 distinct marrow_* symbols via Arena.global() (non-PE binary)";
+        });
+    }
+
+    private static Set<String> readPeMarrowExports(Path path) throws IOException {
+        byte[] b = Files.readAllBytes(path);
+        if (b.length < 0x40 || b[0] != 'M' || b[1] != 'Z') return null;
+        int peOff = le32(b, 0x3C);
+        if (peOff < 0 || peOff + 24 > b.length) return null;
+        if (b[peOff] != 'P' || b[peOff + 1] != 'E' || b[peOff + 2] != 0 || b[peOff + 3] != 0) return null;
+        int numSec = le16(b, peOff + 6);
+        int optSize = le16(b, peOff + 20);
+        int optOff = peOff + 24;
+        if (optOff + 2 > b.length || optOff + optSize + numSec * 40 > b.length) return null;
+        int magic = le16(b, optOff);
+        int ddOff = optOff + (magic == 0x20B ? 112 : 96);
+        if (ddOff + 4 > b.length) return null;
+        long expRva = le32(b, ddOff) & 0xFFFFFFFFL;
+        if (expRva == 0L) return Set.of();
+
+        int secOff = optOff + optSize;
+        long[] va = new long[numSec], span = new long[numSec], raw = new long[numSec];
+        for (int i = 0; i < numSec; i++) {
+            int o = secOff + i * 40;
+            long vsize = le32(b, o + 8) & 0xFFFFFFFFL;
+            va[i] = le32(b, o + 12) & 0xFFFFFFFFL;
+            long rsize = le32(b, o + 16) & 0xFFFFFFFFL;
+            raw[i] = le32(b, o + 20) & 0xFFFFFFFFL;
+            span[i] = Math.max(vsize, rsize);
+        }
+        int eo = rvaToOffset(expRva, va, span, raw, b.length);
+        req(eo >= 0 && eo + 36 <= b.length, "invalid PE export directory");
+        int numNames = le32(b, eo + 24);
+        long namesRva = le32(b, eo + 32) & 0xFFFFFFFFL;
+        int namesOff = rvaToOffset(namesRva, va, span, raw, b.length);
+        req(numNames >= 0 && namesOff >= 0 && namesOff + (long) numNames * 4L <= b.length, "invalid PE export name table");
+
+        Set<String> out = new TreeSet<>();
+        for (int i = 0; i < numNames; i++) {
+            long nrva = le32(b, namesOff + i * 4) & 0xFFFFFFFFL;
+            int no = rvaToOffset(nrva, va, span, raw, b.length);
+            req(no >= 0 && no < b.length, "invalid PE export name RVA");
+            int end = no;
+            while (end < b.length && b[end] != 0) end++;
+            String name = new String(b, no, end - no, StandardCharsets.US_ASCII);
+            if (name.startsWith("marrow_")) out.add(name);
+        }
+        return out;
+    }
+
+    private static int rvaToOffset(long rva, long[] va, long[] span, long[] raw, int fileLen) {
+        for (int i = 0; i < va.length; i++) {
+            if (rva >= va[i] && rva - va[i] < span[i]) {
+                long off = raw[i] + (rva - va[i]);
+                return off >= 0L && off < fileLen ? (int) off : -1;
+            }
+        }
+        return -1;
+    }
+
+    private static String findModSlotJson(byte[] modListRaw, int slot) {
+        String json = new String(modListRaw, StandardCharsets.UTF_8);
+        Matcher m = Pattern.compile("\\{[^}]*\"slot\"\\s*:\\s*" + slot + "\\b[^}]*\\}").matcher(json);
+        return m.find() ? m.group() : null;
+    }
+
+    private static boolean parseJsonBool(String json, String key) {
+        Matcher m = Pattern.compile("\"" + key + "\"\\s*:\\s*(true|false)").matcher(json);
+        req(m.find(), "boolean key '" + key + "' missing in " + json);
+        return Boolean.parseBoolean(m.group(1));
+    }
+
+    private static void runAssetAndModelQueryChecks(List<Check> checks, Abi abi, Path workDir, Path prevClot) {
+        final byte canary = (byte) 0xA5;
+        final long[] preAssetLen = new long[1];
+        final long[] preModelLen = new long[1];
+        final long modelKey = (7L << 16) | 2L;
+        final byte[] expectedQuad = new byte[32];
+        for (int i = 0; i < expectedQuad.length; i++) expectedQuad[i] = (byte) (0x10 + i);
+
+        String preErr = null;
+        try {
+            preAssetLen[0] = probeQueryBounds(abi, QUERY_ASSET_LIST, 0L, canary);
+            preModelLen[0] = probeQueryBounds(abi, QUERY_MODEL_QUADS, 0L, canary);
+            long preKeyLen = probeQueryBounds(abi, QUERY_MODEL_QUADS, modelKey, canary);
+            if (prevClot == null) {
+                req(preKeyLen == 0L, "expected no model quads before mounting fixture, got " + preKeyLen);
+            }
+            if (preAssetLen[0] > 0L) {
+                byte[] preBytes = abi.callQuery(QUERY_ASSET_LIST, 0L);
+                verifySortedNulPaths(preBytes);
+            }
+        } catch (Throwable t) {
+            preErr = t.getMessage() != null ? t.getMessage() : t.toString();
+        }
+        final String preFailure = preErr;
+
+        Path fixtureClot = workDir.resolve("wave8-fixture.clot");
+        long mountedBytes = 0L;
+        String mountErr = null;
+        try {
+            byte[] img = buildFixtureClot(
+                List.of(
+                    new FixtureAsset("marrow:zeta.txt", "z".getBytes(StandardCharsets.UTF_8)),
+                    new FixtureAsset("ember:beta.txt", "bb".getBytes(StandardCharsets.UTF_8)),
+                    new FixtureAsset("marrow:alpha.txt", "aaa".getBytes(StandardCharsets.UTF_8))
+                ),
+                modelKey,
+                expectedQuad
+            );
+            Files.write(fixtureClot, img);
+            mountedBytes = abi.callMmapClot(0L, fixtureClot);
+            req(mountedBytes == img.length, "marrow_mmap_clot(fixture) returned " + mountedBytes + " expected " + img.length);
+        } catch (Throwable t) {
+            mountErr = t.getMessage() != null ? t.getMessage() : t.toString();
+        }
+        final String mountFailure = mountErr;
+        final long fixtureSize = mountedBytes;
+
+        try {
+            checks.add(runCheck("query_asset_list", () -> {
+                if (preFailure != null) throw new AssertionError("pre-mount probe failed: " + preFailure);
+                if (mountFailure != null) throw new AssertionError("fixture mount failed: " + mountFailure);
+
+                byte[] expected = "ember:beta.txt\0marrow:alpha.txt\0marrow:zeta.txt".getBytes(StandardCharsets.UTF_8);
+                long need = expected.length;
+                req(probeQueryBounds(abi, QUERY_ASSET_LIST, 0L, canary) == need, "asset list probe mismatch");
+
+                try (Arena a = Arena.ofConfined()) {
+                    MemorySegment small = a.allocate(16L, 1L);
+                    small.fill(canary);
+                    long gotSmall = (long) abi.query.invokeExact(QUERY_ASSET_LIST, 0L, small, 5L);
+                    req(gotSmall == need, "small buffer expected required size " + need + ", got " + gotSmall);
+                    req(Arrays.equals(small.asSlice(0L, 5L).toArray(JAVA_BYTE), Arrays.copyOf(expected, 5)),
+                        "small buffer prefix mismatch");
+                    req(small.get(JAVA_BYTE, 5L) == canary, "small buffer overflowed past out_len");
+
+                    MemorySegment exact = a.allocate(need + 16L, 1L);
+                    exact.fill(canary);
+                    long gotExact = (long) abi.query.invokeExact(QUERY_ASSET_LIST, 0L, exact, need);
+                    req(gotExact == need, "exact buffer expected " + need + ", got " + gotExact);
+                    byte[] actual = exact.asSlice(0L, need).toArray(JAVA_BYTE);
+                    req(Arrays.equals(actual, expected), "unexpected asset list payload");
+                    req(exact.get(JAVA_BYTE, need) == canary, "exact buffer overwrote canary");
+                    List<String> paths = verifySortedNulPaths(actual);
+                    req(paths.equals(List.of("ember:beta.txt", "marrow:alpha.txt", "marrow:zeta.txt")),
+                        "unexpected sorted paths: " + paths);
+
+                    exact.fill(canary);
+                    long gotOver = (long) abi.query.invokeExact(QUERY_ASSET_LIST, 0L, exact, need + 16L);
+                    req(gotOver == need, "oversized buffer expected " + need + ", got " + gotOver);
+                    req(exact.get(JAVA_BYTE, need) == canary, "oversized buffer wrote past payload");
+                }
+
+                byte[] marrowOnly = abi.callQuery(QUERY_ASSET_LIST, xxh64("marrow"));
+                req(Arrays.equals(marrowOnly, "marrow:alpha.txt\0marrow:zeta.txt".getBytes(StandardCharsets.UTF_8)),
+                    "namespace filter 'marrow' mismatch");
+                byte[] emberOnly = abi.callQuery(QUERY_ASSET_LIST, xxh64("ember"));
+                req(Arrays.equals(emberOnly, "ember:beta.txt".getBytes(StandardCharsets.UTF_8)),
+                    "namespace filter 'ember' mismatch");
+                long missing = (long) abi.query.invokeExact(QUERY_ASSET_LIST, xxh64("no_such_ns"), MemorySegment.NULL, 0L);
+                req(missing == 0L, "expected 0 for missing namespace, got " + missing);
+
+                return "pre=" + preAssetLen[0] + " B, fixture=" + fixtureSize + " B, 3 sorted NUL-delimited paths + ns filter OK";
+            }));
+
+            checks.add(runCheck("query_model_quads", () -> {
+                if (preFailure != null) throw new AssertionError("pre-mount probe failed: " + preFailure);
+                if (mountFailure != null) throw new AssertionError("fixture mount failed: " + mountFailure);
+
+                long missKey = (99L << 16) | 1L;
+                req(probeQueryBounds(abi, QUERY_MODEL_QUADS, missKey, canary) == 0L, "expected 0 for missing model key");
+
+                long need = expectedQuad.length;
+                req(probeQueryBounds(abi, QUERY_MODEL_QUADS, modelKey, canary) == need, "model quad probe mismatch");
+
+                try (Arena a = Arena.ofConfined()) {
+                    MemorySegment small = a.allocate(16L, 1L);
+                    small.fill(canary);
+                    long gotSmall = (long) abi.query.invokeExact(QUERY_MODEL_QUADS, modelKey, small, 10L);
+                    req(gotSmall == need, "small model quad buffer expected " + need + ", got " + gotSmall);
+                    req(Arrays.equals(small.asSlice(0L, 10L).toArray(JAVA_BYTE), Arrays.copyOf(expectedQuad, 10)),
+                        "small model quad prefix mismatch");
+                    req(small.get(JAVA_BYTE, 10L) == canary, "small model quad buffer overflowed past out_len");
+
+                    MemorySegment over = a.allocate(need + 32L, 1L);
+                    over.fill(canary);
+                    long gotOver = (long) abi.query.invokeExact(QUERY_MODEL_QUADS, modelKey, over, need + 32L);
+                    req(gotOver == need, "oversized model quad buffer expected " + need + ", got " + gotOver);
+                    req(Arrays.equals(over.asSlice(0L, need).toArray(JAVA_BYTE), expectedQuad),
+                        "model quad payload mismatch");
+                    req(over.get(JAVA_BYTE, need) == canary, "model quad buffer overwrote canary");
+                }
+
+                return "pre=" + preModelLen[0] + " B, key=0x" + Long.toHexString(modelKey) + " (" + need + " B) bounds/payload OK";
+            }));
+        } finally {
+            if (prevClot != null && Files.isRegularFile(prevClot)) {
+                try {
+                    long restored = abi.callMmapClot(0L, prevClot);
+                    if (restored <= 0L) {
+                        checks.add(new Check("restore_clot", "fail", 0, "failed to restore " + prevClot + ": " + restored));
+                    }
+                } catch (Throwable t) {
+                    checks.add(new Check("restore_clot", "fail", 0, String.valueOf(t)));
+                }
+            }
+        }
+    }
+
+    private static long probeQueryBounds(Abi abi, long kind, long arg, byte canary) throws Throwable {
+        long n0 = (long) abi.query.invokeExact(kind, arg, MemorySegment.NULL, 0L);
+        req(n0 >= 0L, "query(" + kind + ") (NULL, 0) returned " + n0);
+        long n1 = (long) abi.query.invokeExact(kind, arg, MemorySegment.NULL, 64L);
+        req(n1 == n0, "query(" + kind + ") (NULL, 64) returned " + n1 + " expected " + n0);
+        try (Arena a = Arena.ofConfined()) {
+            MemorySegment buf = a.allocate(64L, 1L);
+            buf.fill(canary);
+            long n2 = (long) abi.query.invokeExact(kind, arg, buf, 0L);
+            req(n2 == n0, "query(" + kind + ") (buf, 0) returned " + n2 + " expected " + n0);
+            req(buf.get(JAVA_BYTE, 0L) == canary, "query(" + kind + ") wrote into zero-length buffer");
+            if (n0 == 0L) {
+                long n3 = (long) abi.query.invokeExact(kind, arg, buf, 64L);
+                req(n3 == 0L, "query(" + kind + ") empty (buf, 64) returned " + n3);
+                req(buf.get(JAVA_BYTE, 0L) == canary, "query(" + kind + ") empty wrote into buffer");
+            }
+        }
+        return n0;
+    }
+
+    private static List<String> verifySortedNulPaths(byte[] raw) {
+        req(raw.length > 0, "expected non-empty asset list");
+        req(raw[0] != 0 && raw[raw.length - 1] != 0, "unexpected leading or trailing NUL in asset list");
+        List<String> paths = new ArrayList<>();
+        int start = 0, prevStart = -1, prevEnd = -1;
+        for (int i = 0; i <= raw.length; i++) {
+            if (i == raw.length || raw[i] == 0) {
+                req(i > start, "empty path segment in asset list");
+                String p = new String(raw, start, i - start, StandardCharsets.UTF_8);
+                if (prevStart >= 0) {
+                    req(Arrays.compareUnsigned(raw, prevStart, prevEnd, raw, start, i) <= 0,
+                        "asset list not sorted: '" + paths.get(paths.size() - 1) + "' > '" + p + "'");
+                }
+                paths.add(p);
+                prevStart = start;
+                prevEnd = i;
+                start = i + 1;
+            }
+        }
+        return paths;
+    }
+
+    private record FixtureAsset(String path, byte[] data) {}
+
+    private static byte[] buildFixtureClot(List<FixtureAsset> assets, long modelKey, byte[] quad32) {
+        record PlacedAsset(long hash, int pathOff, int pathLen, int dataOff, int dataLen) {}
+        ByteArrayOutputStream arena = new ByteArrayOutputStream();
+        List<PlacedAsset> placed = new ArrayList<>();
+        for (FixtureAsset fa : assets) {
+            byte[] pb = fa.path.getBytes(StandardCharsets.UTF_8);
+            int pOff = arena.size();
+            arena.writeBytes(pb);
+            int dOff = arena.size();
+            arena.writeBytes(fa.data);
+            placed.add(new PlacedAsset(xxh64(fa.path), pOff, pb.length, dOff, fa.data.length));
+        }
+        placed.sort((a, b) -> Long.compareUnsigned(a.hash, b.hash));
+
+        int n = placed.size();
+        byte[] assetSec = new byte[n * 32];
+        for (int i = 0; i < n; i++) putLe64(assetSec, i * 8, placed.get(i).hash);
+        for (int i = 0; i < n; i++) putLe32(assetSec, 8 * n + i * 4, placed.get(i).pathOff);
+        for (int i = 0; i < n; i++) putLe32(assetSec, 12 * n + i * 4, placed.get(i).pathLen);
+        for (int i = 0; i < n; i++) putLe64(assetSec, 16 * n + i * 8, placed.get(i).dataOff);
+        for (int i = 0; i < n; i++) putLe32(assetSec, 24 * n + i * 4, placed.get(i).dataLen);
+
+        int arenaPad = align64(arena.size());
+        byte[] arenaSec = Arrays.copyOf(arena.toByteArray(), arenaPad);
+
+        byte[] modelSec = new byte[16 + 24 + quad32.length];
+        putLe32(modelSec, 0, 0x4C444D4D); // "MMDL"
+        putLe32(modelSec, 4, 1);
+        putLe32(modelSec, 8, 1);
+        putLe32(modelSec, 12, 0);
+        putLe64(modelSec, 16, modelKey);
+        putLe32(modelSec, 24, 0);
+        putLe16(modelSec, 32, 1);
+        System.arraycopy(quad32, 0, modelSec, 40, quad32.length);
+
+        int assetOff = 320;
+        int arenaOff = assetOff + align64(assetSec.length);
+        int modelOff = arenaOff + align64(arenaSec.length);
+        int total = modelOff + align64(modelSec.length);
+
+        byte[] out = new byte[total];
+        System.arraycopy("CLOTIMG1".getBytes(StandardCharsets.US_ASCII), 0, out, 0, 8);
+        putLe32(out, 8, 1);
+        putLe32(out, 12, 1);
+        putLe64(out, 16, total);
+        putLe32(out, 24, 0);
+        putLe32(out, 28, 13);
+
+        putDirEntry(out, 4, assetOff, n, assetSec.length);
+        putDirEntry(out, 9, arenaOff, arenaSec.length, arenaSec.length);
+        putDirEntry(out, 12, modelOff, 1, modelSec.length);
+
+        System.arraycopy(assetSec, 0, out, assetOff, assetSec.length);
+        System.arraycopy(arenaSec, 0, out, arenaOff, arenaSec.length);
+        System.arraycopy(modelSec, 0, out, modelOff, modelSec.length);
+
+        byte[] digestInput = new byte[32 + (total - 64)];
+        System.arraycopy(out, 0, digestInput, 0, 32);
+        System.arraycopy(out, 64, digestInput, 32, total - 64);
+        byte[] digest = blake3SingleChunk(digestInput);
+        System.arraycopy(digest, 0, out, 32, 32);
+        return out;
+    }
+
+    private static void putDirEntry(byte[] out, int slot, int off, int elemCount, long byteLen) {
+        int base = 64 + slot * 16;
+        putLe32(out, base, off >>> 6);
+        putLe32(out, base + 4, elemCount);
+        putLe64(out, base + 8, byteLen);
+    }
+
+    private static int align64(int n) { return (n + 63) & ~63; }
+
+    private static int le16(byte[] b, int o) { return (b[o] & 0xFF) | ((b[o + 1] & 0xFF) << 8); }
+
+    private static int le32(byte[] b, int o) {
+        return (b[o] & 0xFF) | ((b[o + 1] & 0xFF) << 8) | ((b[o + 2] & 0xFF) << 16) | ((b[o + 3] & 0xFF) << 24);
+    }
+
+    private static long le64(byte[] b, int o) {
+        return (le32(b, o) & 0xFFFFFFFFL) | ((le32(b, o + 4) & 0xFFFFFFFFL) << 32);
+    }
+
+    private static void putLe16(byte[] b, int o, int v) {
+        b[o] = (byte) v;
+        b[o + 1] = (byte) (v >>> 8);
+    }
+
+    private static void putLe32(byte[] b, int o, int v) {
+        b[o] = (byte) v;
+        b[o + 1] = (byte) (v >>> 8);
+        b[o + 2] = (byte) (v >>> 16);
+        b[o + 3] = (byte) (v >>> 24);
+    }
+
+    private static void putLe64(byte[] b, int o, long v) {
+        putLe32(b, o, (int) v);
+        putLe32(b, o + 4, (int) (v >>> 32));
+    }
+
+    private static final long XXP1 = 0x9E3779B185EBCA87L;
+    private static final long XXP2 = 0xC2B2AE3D27D4EB4FL;
+    private static final long XXP3 = 0x165667B19E3779F9L;
+    private static final long XXP4 = 0x85EBCA77C2B2AE63L;
+    private static final long XXP5 = 0x27D4EB2F165667C5L;
+
+    private static long xxh64(String s) {
+        byte[] d = s.getBytes(StandardCharsets.UTF_8);
+        int len = d.length, i = 0;
+        long h;
+        if (len >= 32) {
+            long v1 = XXP1 + XXP2, v2 = XXP2, v3 = 0L, v4 = -XXP1;
+            int lim = len - 32;
+            do {
+                v1 = xxRound(v1, le64(d, i)); v2 = xxRound(v2, le64(d, i + 8));
+                v3 = xxRound(v3, le64(d, i + 16)); v4 = xxRound(v4, le64(d, i + 24));
+                i += 32;
+            } while (i <= lim);
+            h = Long.rotateLeft(v1, 1) + Long.rotateLeft(v2, 7) + Long.rotateLeft(v3, 12) + Long.rotateLeft(v4, 18);
+            h = xxMerge(xxMerge(xxMerge(xxMerge(h, v1), v2), v3), v4);
+        } else {
+            h = XXP5;
+        }
+        h += len;
+        while (i + 8 <= len) { h = Long.rotateLeft(h ^ xxRound(0L, le64(d, i)), 27) * XXP1 + XXP4; i += 8; }
+        while (i + 4 <= len) { h = Long.rotateLeft(h ^ ((le32(d, i) & 0xFFFFFFFFL) * XXP1), 23) * XXP2 + XXP3; i += 4; }
+        while (i < len) { h = Long.rotateLeft(h ^ ((d[i++] & 0xFFL) * XXP5), 11) * XXP1; }
+        h = (h ^ (h >>> 33)) * XXP2;
+        h = (h ^ (h >>> 29)) * XXP3;
+        return h ^ (h >>> 32);
+    }
+
+    private static long xxRound(long acc, long in) { return Long.rotateLeft(acc + in * XXP2, 31) * XXP1; }
+    private static long xxMerge(long acc, long val) { return (acc ^ xxRound(0L, val)) * XXP1 + XXP4; }
+
+    private static final int[] B3_IV = {
+        0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A,
+        0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19
+    };
+    private static final int[] B3_PERM = {2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8};
+
+    private static byte[] blake3SingleChunk(byte[] msg) {
+        req(msg.length <= 1024, "fixture digest input exceeds single BLAKE3 chunk: " + msg.length);
+        int[] cv = B3_IV.clone();
+        int blocks = msg.length == 0 ? 1 : (msg.length + 63) / 64;
+        for (int bi = 0; bi < blocks; bi++) {
+            int off = bi * 64;
+            int blen = Math.min(64, Math.max(0, msg.length - off));
+            byte[] blk = new byte[64];
+            if (blen > 0) System.arraycopy(msg, off, blk, 0, blen);
+            int[] m = new int[16];
+            for (int i = 0; i < 16; i++) m[i] = le32(blk, i * 4);
+            int flags = (bi == 0 ? 1 : 0) | (bi == blocks - 1 ? (2 | 8) : 0);
+            int[] s = {
+                cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7],
+                B3_IV[0], B3_IV[1], B3_IV[2], B3_IV[3], 0, 0, blen, flags
+            };
+            for (int r = 0; r < 7; r++) {
+                b3G(s, 0, 4, 8, 12, m[0], m[1]);
+                b3G(s, 1, 5, 9, 13, m[2], m[3]);
+                b3G(s, 2, 6, 10, 14, m[4], m[5]);
+                b3G(s, 3, 7, 11, 15, m[6], m[7]);
+                b3G(s, 0, 5, 10, 15, m[8], m[9]);
+                b3G(s, 1, 6, 11, 12, m[10], m[11]);
+                b3G(s, 2, 7, 8, 13, m[12], m[13]);
+                b3G(s, 3, 4, 9, 14, m[14], m[15]);
+                if (r < 6) {
+                    int[] next = new int[16];
+                    for (int i = 0; i < 16; i++) next[i] = m[B3_PERM[i]];
+                    m = next;
+                }
+            }
+            for (int i = 0; i < 8; i++) cv[i] = s[i] ^ s[i + 8];
+        }
+        byte[] out = new byte[32];
+        for (int i = 0; i < 8; i++) putLe32(out, i * 4, cv[i]);
+        return out;
+    }
+
+    private static void b3G(int[] s, int a, int b, int c, int d, int mx, int my) {
+        s[a] = s[a] + s[b] + mx; s[d] = Integer.rotateRight(s[d] ^ s[a], 16);
+        s[c] = s[c] + s[d];      s[b] = Integer.rotateRight(s[b] ^ s[c], 12);
+        s[a] = s[a] + s[b] + my; s[d] = Integer.rotateRight(s[d] ^ s[a], 8);
+        s[c] = s[c] + s[d];      s[b] = Integer.rotateRight(s[b] ^ s[c], 7);
     }
 
     @FunctionalInterface

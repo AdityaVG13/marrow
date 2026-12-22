@@ -191,7 +191,7 @@ Mod {
 Package {
     name: "ember"
     caps: []
-    unloaded: ["marrow/mods/ember/marrow.blood"]
+    unloaded: ["examples/ember/marrow.blood"]
     deps: [
         Dep { name: "marrow", caps: [] },
         Dep { name: "content", caps: [] },
@@ -240,7 +240,7 @@ test "shrine rotates cleanly and rolls deterministic chest loot" {
     let table: content.LootTable = shrine_loot_table()
     let ids: [u32; 8] = [0u32; 8]
     let counts: [u32; 8] = [0u32; 8]
-    let rolled: u32 = content.roll_loot(table, 42u64, 0u8, false, 0.0f32, 0.0f32, mut ids, mut counts)
+    let rolled: u32 = content.roll_loot(table, 0x6D6172726F77u64, 0u8, false, 0.0f32, 0.0f32, mut ids, mut counts)
     assert rolled >= 2u32
 }`,
         },
@@ -498,7 +498,7 @@ Mod {
 Package {
     name: "ember"
     caps: []
-    unloaded: ["marrow/mods/ember/marrow.blood"]
+    unloaded: ["examples/ember/marrow.blood"]
     deps: [
         Dep { name: "marrow", caps: [] },
         Dep { name: "content", caps: [] },
@@ -1150,7 +1150,7 @@ pub fn register_effects(mut pack: content.ContentPackBuilder) {
 
 test "burst packs 40 additive instances and clang encodes valid PCM16 WAV" {
     let pool: particle.ParticlePool = particle.ParticlePool.new(64u32)
-    let rng: u64 = 42u64
+    let rng: u64 = 0x6D6172726F77u64
     let n: u32 = spawn_forge_burst(mut pool, 0.0f64, 65.0f64, 2.0f64, mut rng)
     assert n == 40u32
 
@@ -1162,7 +1162,7 @@ test "burst packs 40 additive instances and clang encodes valid PCM16 WAV" {
     )
     assert packed == 40u32
 
-    let clang: audio.AudioClip = synth_anvil_clang(CLANG_BASE_HZ, 42u64)
+    let clang: audio.AudioClip = synth_anvil_clang(CLANG_BASE_HZ, 0x6D6172726F77u64)
     let wav: Vec<u8> = audio.encode_wav_pcm16(clang)
     assert wav.len() == audio.WAV_HEADER_BYTES + CLANG_SAMPLES * 2u64
     let raw: [u8] = wav.view_of()

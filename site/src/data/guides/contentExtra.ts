@@ -268,9 +268,9 @@ test "pickaxe harvests obsidian and Unbreaking III saves durability" {
     assert mine_ticks(50.0f32, combat.TIER_DIAMOND, 0u32) == 167i32
     assert mine_ticks(50.0f32, combat.TIER_DIAMOND, 5u32) == 43i32
 
-    let plain: u32 = pickaxe_wear(400u32, 0u32, 42u64)
-    let unb3: u32 = pickaxe_wear(400u32, 3u32, 42u64)
-    let replay: u32 = pickaxe_wear(400u32, 3u32, 42u64)
+    let plain: u32 = pickaxe_wear(400u32, 0u32, 0x6D6172726F77u64)
+    let unb3: u32 = pickaxe_wear(400u32, 3u32, 0x6D6172726F77u64)
+    let replay: u32 = pickaxe_wear(400u32, 3u32, 0x6D6172726F77u64)
     assert plain == 400u32
     assert unb3 < 150u32
     assert unb3 == replay
@@ -1254,7 +1254,7 @@ Package {
       { type: "h2", id: "test", text: "4. Run 1,000 deterministic rolls and fuse" },
       {
         type: "p",
-        text: "Check reverse recipe lookups for both `R` and `U`, then roll the ore table 1,000 times with sequential seeds starting at `42`. Verify replay equality, Fortune III gain, and 100% Silk Touch accuracy.",
+        text: "Check reverse recipe lookups for both `R` and `U`, then roll the ore table 1,000 times with sequential seeds starting at `0x6D6172726F77`. Verify replay equality, Fortune III gain, and 100% Silk Touch accuracy.",
       },
       {
         type: "code",
@@ -1268,7 +1268,7 @@ priv fn sum_rolls(table: content.LootTable, fortune: u8, silk: bool, target_id: 
     let total: u64 = 0u64
     let i: u64 = 0u64
     while i < 1000u64 {
-        let n: u32 = content.roll_loot(table, 42u64 + i, fortune, silk, 0.0f32, 0.0f32, mut ids, mut cnts)
+        let n: u32 = content.roll_loot(table, 0x6D6172726F77u64 + i, fortune, silk, 0.0f32, 0.0f32, mut ids, mut cnts)
         let j: u32 = 0u32
         while j < n {
             if target_id == 0u32 || ids[j.to_u64()] == target_id {

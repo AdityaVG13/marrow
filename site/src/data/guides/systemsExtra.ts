@@ -36,7 +36,7 @@ export const SYSTEMS_EXTRA_GUIDES: DocPage[] = [
         filesTitle: "ember/",
         files: [
           { path: "marrow.blood", note: "Add `.WorldRead` and `.Hud` to `caps`; hooks `.Init`, `.ServerTick`, `.Hud2d`" },
-          { path: "package.blood", note: "Add `Dep { name: \"graph\", caps: [] }` and keep `unloaded: [\"marrow/mods/ember/marrow.blood\"]`" },
+          { path: "package.blood", note: "Add `Dep { name: \"graph\", caps: [] }` and keep `unloaded: [\"examples/ember/marrow.blood\"]`" },
           { path: "kiln.blood", note: "`MbSpec`, `MultiblockSolver`, and `MbPool` registry" },
           { path: "kiln_tests.blood", note: "Validates `3x3x3`, missing corner `(x, y, z)`, and reform" },
         ],

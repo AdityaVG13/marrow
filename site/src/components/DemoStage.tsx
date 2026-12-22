@@ -15,8 +15,14 @@ function formatTime(seconds: number): string {
   return `${mins}:${secs < 10 ? "0" : ""}${secs}`;
 }
 
+const MARROW_SEED = 0x6d6172726f77;
+
 function formatSeed(seed: number): string {
-  return seed === 0x6d6172726f77 ? "0x6D6172726F77" : String(seed);
+  return seed === MARROW_SEED ? "0x6D6172726F77" : String(seed);
+}
+
+function seedTitle(seed: number): string | undefined {
+  return seed === MARROW_SEED ? 'ASCII "marrow" (120265299357559)' : undefined;
 }
 
 function PendingSlot({
@@ -43,7 +49,7 @@ function PendingSlot({
         {kind === "video" ? "Pending clip" : "Pending frame"}
       </span>
       {!compact && note && <span className="demo-pending-note mono">{note}</span>}
-      <span className="demo-pending-meta mono">seed {formatSeed(seed)}</span>
+      <span className="demo-pending-meta mono" title={seedTitle(seed)}>seed {formatSeed(seed)}</span>
       {!compact && command && (
         <div className="demo-pending-cmd">
           <code className="mono">{command}</code>
@@ -136,7 +142,7 @@ function CompareStage({ demo }: { demo: DemoSpec }) {
           {isVideo && <span className="demo-time mono">{formatTime(elapsed)}</span>}
         </div>
         <div className="demo-bar-right">
-          <span className="demo-badge mono">{badge}</span>
+          <span className="demo-badge mono" title={seedTitle(demo.seed)}>{badge}</span>
           {demo.command && <CopyButton text={demo.command} label="Copy" />}
         </div>
       </div>
@@ -204,7 +210,7 @@ export function DemoStage({ demo }: { demo: DemoSpec }) {
       <div className="demo-bar">
         <span className="demo-bar-title">{label}</span>
         <div className="demo-bar-right">
-          <span className="demo-badge mono">{badge}</span>
+          <span className="demo-badge mono" title={seedTitle(demo.seed)}>{badge}</span>
           {demo.command && <CopyButton text={demo.command} label="Copy" />}
         </div>
       </div>

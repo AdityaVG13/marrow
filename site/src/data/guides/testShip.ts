@@ -106,7 +106,7 @@ pub fn format_summary() -> (str, str, str) {
       },
       {
         type: "p",
-        text: "Every guide in these docs can be run completely headlessly without touching your mouse or keyboard. Launch Minecraft with `--agent --headless --seed 0x6D6172726F77` to start Marrow's loopback server on `127.0.0.1` and drive it from the terminal, CI, or an MCP client.",
+        text: "Every guide in these docs can be run headlessly without touching your mouse or keyboard. Create a clean flat world with `marrow arena-init` (default seed `0x6D6172726F77`, ASCII \"marrow\", `120265299357559`), then launch Minecraft with `--agent --headless --seed 0x6D6172726F77` to start Marrow's loopback server on `127.0.0.1` and drive it from the terminal, CI, or an MCP client.",
       },
       { type: "h2", id: "security", text: "Locked to localhost" },
       {
@@ -146,7 +146,7 @@ pub fn format_summary() -> (str, str, str) {
         items: [
           "`--realtime` drops or skips frames if the GPU falls behind, matching what a live player sees.",
           "`--fixed-step` locks simulation time to the recording framerate (for example 60 fps = 1 frame per step) so two runs with the same `--seed` produce frame-identical video even on different machines.",
-          "`.mp4` streams to `ffmpeg` for compact shareable clips; `.mvid` is Marrow's built-in pure-Blood RLE RGBA8 container with zero external encoder dependency.",
+          "`.mp4` streams to `ffmpeg` for compact shareable clips; `.mvid` is Marrow's built-in pure-Blood RLE RGBA8 container with zero external encoder dependency. Convert PNG, MP4, or `.mvid` outputs to WebP or VP9 WebM with `marrow encode-web`, or run the full docs manifest with `marrow capture-docs`.",
         ],
       },
       { type: "h2", id: "example", text: "Script a capture and diff two frames" },
@@ -278,7 +278,7 @@ marrow inspect pack.clot`,
       },
       {
         type: "p",
-        text: "The deterministic v2 lockfile format already lives in `marrow/manifest/lockfile_v2.blood`; the matching `marrow lock` CLI subcommand is wiring up in Wave 6.",
+        text: "The deterministic v2 lockfile format already lives in `packages/core/manifest/lockfile_v2.blood`; the matching `marrow lock` CLI subcommand is wiring up next.",
       },
     ],
   },

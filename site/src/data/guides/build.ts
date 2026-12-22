@@ -1021,8 +1021,8 @@ pub fn register_biome() -> noise.BiomeIndex {
 }
 
 test "vein graph matches bit-for-bit across two independent runs" {
-    let a = make_vein_graph(42u64)
-    let b = make_vein_graph(42u64)
+    let a = make_vein_graph(0x6D6172726F77u64)
+    let b = make_vein_graph(0x6D6172726F77u64)
     let x: i32 = 0i32
     while x < 16i32 {
         assert is_emberite(a, x, -12i32, x) == is_emberite(b, x, -12i32, x)
