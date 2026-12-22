@@ -70,6 +70,15 @@ public final class Mc26PatchPlan {
     public static final String CLS_MINECRAFT_SERVER = "net/minecraft/server/MinecraftServer";
     public static final String CLS_SERVER_LEVEL = "net/minecraft/server/level/ServerLevel";
     public static final String CLS_LEVEL = "net/minecraft/world/level/Level";
+    /** Vanilla 26.1.2 directional block-shading record (replaces 1.21.1 {@code ClientLevel.getShade}). */
+    public static final String CLS_CARDINAL_LIGHTING = "net/minecraft/world/level/CardinalLighting";
+    public static final String DESC_CARDINAL_LIGHTING_BY_FACE = "(Lnet/minecraft/core/Direction;)F";
+    private static final String[] CARDINAL_LIGHTING_METHODS = {
+        "byFace", "down", "up", "north", "south", "west", "east"
+    };
+    private static final String[] CARDINAL_LIGHTING_DESCS = {
+        DESC_CARDINAL_LIGHTING_BY_FACE, "()F", "()F", "()F", "()F", "()F", "()F"
+    };
     public static final String CLS_PLAYER_LIST = "net/minecraft/server/players/PlayerList";
     public static final String CLS_SERVER_GAME_PACKET_LISTENER =
         "net/minecraft/server/network/ServerGamePacketListenerImpl";
@@ -765,6 +774,9 @@ public final class Mc26PatchPlan {
         PACK_REPOSITORY_HOOKS = Collections.singletonList(PACK_REPOSITORY_HOOK);
         Set<String> allTargets = new LinkedHashSet<String>(frozenHooks.keySet());
         allTargets.add(CLS_PACK_REPOSITORY);
+        // Client-only directional shade bypass (oldLighting == false). Kept outside ALL_SPECS
+        // and SERVER_TARGET_CLASSES so ALL_SPECS stays strictly 1-to-1 with Bridge26 (54 specs).
+        allTargets.add(CLS_CARDINAL_LIGHTING);
         Set<String> srvTargets = new LinkedHashSet<String>(frozenServerHooks.keySet());
         srvTargets.add(CLS_PACK_REPOSITORY);
         TARGET_CLASSES = Collections.unmodifiableSet(allTargets);
@@ -1115,6 +1127,13 @@ public final class Mc26PatchPlan {
         // ClassFilePatcherV2.patch, which remaps ITEM_Uninitialized (tag 8) offsets below 65535.
         if (CLS_PACK_REPOSITORY.equals(internalName)) {
             return Mc21PatchPlan.patchPackRepositoryInit(classBytes, DESC_PACK_REPOSITORY_INIT, HostAbi.MC_26_1_2);
+        }
+        if (!dedicatedServer && CLS_CARDINAL_LIGHTING.equals(internalName)) {
+            // Minecraft 26.1.2 replaced ClientLevel.getShade(Direction, boolean)F with the
+            // CardinalLighting record (private final face fields accessed via byFace and the six
+            // accessors). Reuse Mc21PatchPlan's shared 8-byte StackMapTable-aware prologue helper.
+            return Mc21PatchPlan.patchFloatReturnOneWhenOldLightingDisabled(
+                classBytes, CARDINAL_LIGHTING_METHODS, CARDINAL_LIGHTING_DESCS);
         }
         List<MethodHook> hooks = hooksFor(internalName, dedicatedServer, headless, useBootstrapBridge);
         if (hooks.isEmpty()) {

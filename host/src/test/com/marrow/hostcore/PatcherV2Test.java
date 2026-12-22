@@ -189,6 +189,7 @@ public final class PatcherV2Test {
         testCodeTypeAnnotationsRemappedAndUnknownDeclined();
         testRenderSkySubStagesAndReal1211Jar();
         testMc21CommandAndCombatVetoHooks();
+        testOldLightingShadeBypass();
 
         System.out.println("[PatcherV2Test] passed=" + passed + " failed=" + failed
             + " classFileVerified=" + verifiedCount
@@ -2043,6 +2044,17 @@ public final class PatcherV2Test {
             cpOut.write(8);
             cpOut.write((ui >>> 8) & 0xFF);
             cpOut.write(ui & 0xFF);
+            return idx;
+        }
+
+        int cpFloat(float v) {
+            int bits = Float.floatToRawIntBits(v);
+            int idx = nextCp++;
+            cpOut.write(4);
+            cpOut.write((bits >>> 24) & 0xFF);
+            cpOut.write((bits >>> 16) & 0xFF);
+            cpOut.write((bits >>> 8) & 0xFF);
+            cpOut.write(bits & 0xFF);
             return idx;
         }
 
@@ -4853,6 +4865,660 @@ public final class PatcherV2Test {
         byte[] digest = Blake3.hash(full, 0, out.length + poolBytes.length);
         System.arraycopy(digest, 0, full, out.length + poolBytes.length, SymbolTable.CHECKSUM_BYTES);
         return full;
+    }
+
+    private static void testOldLightingShadeBypass() throws Exception {
+        final String dirDesc = "Ljava/lang/Object;";
+        final String shadeDesc = "(" + dirDesc + "Z)F";
+        final String mojangShadeDesc = "(L" + Mc21PatchPlan.MOJANG_DIRECTION + ";Z)F";
+        final String synthName = "test/GenOldLightingShadeStraight";
+        byte[] synthStraight = buildSyntheticShadeStraight(52, synthName, shadeDesc, 0.6f);
+
+        // 1. Guardrails and malformed input rejection.
+        check(Mc21PatchPlan.patchClientLevelGetShade(null, (SymbolTable) null) == null,
+            "patchClientLevelGetShade(null, null SymbolTable) returns null");
+        check(Mc21PatchPlan.patchClientLevelGetShade(null, "getShade", shadeDesc) == null,
+            "patchClientLevelGetShade(null bytes) returns null");
+        check(Mc21PatchPlan.patchClientLevelGetShade(new byte[23], "getShade", shadeDesc) == null,
+            "patchClientLevelGetShade(truncated < 24 B) returns null");
+        check(Mc21PatchPlan.patchClientLevelGetShade(new byte[24], "getShade", shadeDesc) == null,
+            "patchClientLevelGetShade(bad magic) returns null");
+        check(Mc21PatchPlan.patchClientLevelGetShade(Arrays.copyOf(synthStraight, synthStraight.length - 4),
+            "getShade", shadeDesc) == null,
+            "patchClientLevelGetShade(truncated classfile) returns null");
+        check(Mc21PatchPlan.patchClientLevelGetShade(synthStraight, "", shadeDesc) == null,
+            "patchClientLevelGetShade(empty name) returns null");
+        check(Mc21PatchPlan.patchClientLevelGetShade(synthStraight, null, shadeDesc) == null,
+            "patchClientLevelGetShade(null name) returns null");
+        check(Mc21PatchPlan.patchClientLevelGetShade(synthStraight, "getShade", null) == null,
+            "patchClientLevelGetShade(null desc) returns null");
+        check(Mc21PatchPlan.patchClientLevelGetShade(synthStraight, "getShade", "(Ljava/lang/Object;F)Z") == null,
+            "patchClientLevelGetShade(wrong return desc) returns null");
+        check(Mc21PatchPlan.patchClientLevelGetShade(synthStraight, "getShade",
+            "(Ljava/lang/Object;Ljava/lang/Object;Z)F") == null,
+            "patchClientLevelGetShade(two-ref desc) returns null");
+        check(Mc21PatchPlan.patchClientLevelGetShade(synthStraight, "getShade", "(L;Z)F") == null,
+            "patchClientLevelGetShade(empty class desc) returns null");
+        check(Mc21PatchPlan.patchClientLevelGetShade(synthStraight, "getShade", "(Z)F") == null,
+            "patchClientLevelGetShade(missing ref desc) returns null");
+        check(Mc21PatchPlan.patchClientLevelGetShade(synthStraight, "missing", shadeDesc) == null,
+            "patchClientLevelGetShade(unmatched method) returns null");
+        check(Mc21PatchPlan.patchFloatReturnOneWhenOldLightingDisabled(
+            synthStraight, new String[0], new String[0]) == null,
+            "patchFloatReturnOneWhenOldLightingDisabled(empty arrays) returns null");
+        check(Mc21PatchPlan.patchFloatReturnOneWhenOldLightingDisabled(
+            synthStraight, new String[] { "getShade" }, new String[] { shadeDesc, "()F" }) == null,
+            "patchFloatReturnOneWhenOldLightingDisabled(mismatched arrays) returns null");
+        check(Mc21PatchPlan.patchFloatReturnOneWhenOldLightingDisabled(
+            synthStraight, new String[] { "getShade" }, new String[] { "()V" }) == null,
+            "patchFloatReturnOneWhenOldLightingDisabled(void return) returns null");
+
+        byte[] synthRvta = buildSyntheticShadeWithRvta("com/marrow/hostcore/GenOldLightingShadeRvta", shadeDesc);
+        check(Mc21PatchPlan.patchClientLevelGetShade(synthRvta, "getShade", shadeDesc) == null,
+            "patchClientLevelGetShade declines Code RuntimeVisibleTypeAnnotations");
+
+        // 2. Mc21PatchPlan resolution preserves exact primary counts and supports partial/identity MVMAPs.
+        SymbolTable emptySym = SymbolTable.parse(buildMvmapForTest(MC_1_21_1, new String[0][], new String[0][]));
+        check(Mc21PatchPlan.patchClientLevelGetShade(synthStraight, emptySym) == null,
+            "patchClientLevelGetShade(empty MVMAP) returns null");
+
+        SymbolTable idSym = SymbolTable.identity(MC_26_1_2);
+        Mc21PatchPlan idHeadless = Mc21PatchPlan.resolve(idSym, true, false, null);
+        check(idHeadless.targetClassCount() == 24,
+            "oldLighting keeps identity 1.21.1 plan at exact 24 primary classes (got "
+                + idHeadless.targetClassCount() + ")");
+        check(idHeadless.totalHooks() == 61,
+            "oldLighting keeps identity 1.21.1 plan at exact 61 hooks (got " + idHeadless.totalHooks() + ")");
+        check(idHeadless.auxiliaryClassPlans().size() == 1,
+            "oldLighting keeps identity 1.21.1 auxiliaryClassPlans at 1 (ClientLevel is primary)");
+        check(idHeadless.unresolvedRequired().isEmpty() && idHeadless.unresolvedOptional().isEmpty(),
+            "oldLighting keeps identity 1.21.1 unresolved lists empty");
+        byte[] synthIdentityCl = buildSyntheticShadeStraight(
+            52, Mc21PatchPlan.MOJANG_CLIENT_LEVEL, mojangShadeDesc, 0.6f);
+        byte[] idPatchedCl = idHeadless.classPlanByMojang(Mc21PatchPlan.MOJANG_CLIENT_LEVEL).patch(synthIdentityCl);
+        check(idPatchedCl != null, "identity ClientLevel ClassPlan.patch applies getShade bypass");
+        check(idHeadless.classPlanByMojang(Mc21PatchPlan.MOJANG_CLIENT_LEVEL).patch(idPatchedCl) == null,
+            "identity ClientLevel ClassPlan.patch getShade bypass is idempotent");
+
+        // Partial MVMAP with ClientLevel + onChunkLoaded + unload + getShade (empty desc exercises remapDescriptorStrict).
+        SymbolTable fullClSym = SymbolTable.parse(buildMvmapForTest(
+            MC_1_21_1,
+            new String[][] {
+                { Mc21PatchPlan.MOJANG_CLIENT_LEVEL, "test/FakeClientLevel" },
+                { Mc21PatchPlan.MOJANG_DIRECTION, "java/lang/Object" },
+                { Mc21PatchPlan.MOJANG_CHUNK_POS, "java/lang/Object" },
+                { Mc21PatchPlan.MOJANG_LEVEL_CHUNK, "java/lang/Object" }
+            },
+            new String[][] {
+                { Mc21PatchPlan.MOJANG_CLIENT_LEVEL, "onChunkLoaded",
+                    "(L" + Mc21PatchPlan.MOJANG_CHUNK_POS + ";)V", "onLoad", "(Ljava/lang/Object;)V" },
+                { Mc21PatchPlan.MOJANG_CLIENT_LEVEL, "unload",
+                    "(L" + Mc21PatchPlan.MOJANG_LEVEL_CHUNK + ";)V", "onUnload", "(Ljava/lang/Object;)V" },
+                { Mc21PatchPlan.MOJANG_CLIENT_LEVEL, "getShade", mojangShadeDesc, "shadeFn", "" }
+            }
+        ));
+        Mc21PatchPlan fullClPlan = Mc21PatchPlan.resolve(fullClSym, false, false, null);
+        check(fullClPlan.targetClassCount() == 1 && fullClPlan.totalHooks() == 2
+            && fullClPlan.auxiliaryClassPlans().isEmpty(),
+            "partial ClientLevel plan keeps 1 primary class, 2 hooks, 0 auxiliary");
+        byte[] synthCombinedCl = buildSyntheticClientLevelWithChunksAndShade("test/FakeClientLevel");
+        byte[] combinedPatched = fullClPlan.patch("test/FakeClientLevel", synthCombinedCl);
+        check(combinedPatched != null, "combined ClientLevel ClassPlan.patch patches chunk hooks and getShade");
+        if (combinedPatched != null) {
+            CodeInfo shadeAfter = inspectCode(combinedPatched, "shadeFn", shadeDesc);
+            CodeInfo shadeBefore = inspectCode(synthCombinedCl, "shadeFn", shadeDesc);
+            check(shadeAfter.codeLen == shadeBefore.codeLen + 8,
+                "combined ClientLevel getShade grew by 8 B");
+            check(hasShadePrologue(shadeAfter.codeRaw),
+                "combined ClientLevel getShade opens with 8-byte bypass prologue");
+            check(Mc21PatchPlan.patchClientLevelGetShade(combinedPatched, fullClSym) == null,
+                "combined ClientLevel getShade bypass is idempotent");
+            verify25(combinedPatched, "synthetic combined ClientLevel chunks + getShade");
+        }
+
+        // Minimal MVMAP with only ClientLevel + getShade attaches an auxiliary client-only plan.
+        SymbolTable minClSym = SymbolTable.parse(buildMvmapForTest(
+            MC_1_21_1,
+            new String[][] { { Mc21PatchPlan.MOJANG_CLIENT_LEVEL, synthName } },
+            new String[][] { { Mc21PatchPlan.MOJANG_CLIENT_LEVEL, "getShade", mojangShadeDesc, "getShade", shadeDesc } }
+        ));
+        Mc21PatchPlan minClientPlan = Mc21PatchPlan.resolve(minClSym, false, false, null);
+        Mc21PatchPlan minServerPlan = Mc21PatchPlan.resolve(minClSym, false, true, null);
+        check(minClientPlan.targetClassCount() == 0 && minClientPlan.auxiliaryClassPlans().size() == 1,
+            "minimal getShade-only MVMAP exposes 0 primary and 1 auxiliary class plan");
+        check(minServerPlan.targetClassCount() == 0 && minServerPlan.auxiliaryClassPlans().isEmpty(),
+            "dedicated-server minimal getShade-only MVMAP omits ClientLevel auxiliary plan");
+        byte[] auxPatched = minClientPlan.toClassFileTransformer(null, null)
+            .transform(null, synthName, null, null, synthStraight);
+        check(auxPatched != null, "minimal PlanTransformer patches ClientLevel.getShade");
+        check(minServerPlan.toClassFileTransformer(null, null)
+            .transform(null, synthName, null, null, synthStraight) == null,
+            "dedicated-server PlanTransformer skips ClientLevel.getShade");
+
+        // 3. Synthetic straight-line (no SMT), branched+switch+exTable, PC-0 loop SMT, and major-49.
+        CodeInfo origStraightInfo = inspectCode(synthStraight, "getShade", shadeDesc);
+        byte[] patchedStraight = Mc21PatchPlan.patchClientLevelGetShade(synthStraight, "getShade", shadeDesc);
+        check(patchedStraight != null && Arrays.equals(patchedStraight, auxPatched),
+            "patchClientLevelGetShade matches PlanTransformer output");
+        CodeInfo newStraightInfo = inspectCode(patchedStraight, "getShade", shadeDesc);
+        check(newStraightInfo.codeLen == origStraightInfo.codeLen + 8,
+            "straight-line getShade grew by 8 B");
+        check(newStraightInfo.maxStack >= 1, "straight-line getShade maxStack >= 1");
+        check(hasShadePrologue(newStraightInfo.codeRaw),
+            "straight-line getShade opens with invokestatic; ifeq +5; fconst_1; freturn");
+        check(newStraightInfo.hasSmt && newStraightInfo.smtNumEntries == 1
+            && newStraightInfo.smtFirstTag == 8 && newStraightInfo.smtFirstDelta == 8,
+            "straight-line major-52 getShade gains synthetic same_frame(8) StackMapTable");
+        check(newStraightInfo.lntStartPcs.length == 2
+            && newStraightInfo.lntStartPcs[0] == origStraightInfo.lntStartPcs[0] + 8
+            && newStraightInfo.lntStartPcs[1] == origStraightInfo.lntStartPcs[1] + 8,
+            "straight-line getShade LineNumberTable shifted by +8");
+        check(newStraightInfo.lvtRanges.length == 2
+            && newStraightInfo.lvtRanges[0][0] == 0
+            && newStraightInfo.lvtRanges[0][1] == origStraightInfo.lvtRanges[0][1] + 8
+            && newStraightInfo.lvtRanges[1][0] == origStraightInfo.lvtRanges[1][0] + 8
+            && newStraightInfo.lvtRanges[1][1] == origStraightInfo.lvtRanges[1][1],
+            "straight-line getShade LocalVariableTable remapped cleanly");
+        check(Mc21PatchPlan.patchClientLevelGetShade(patchedStraight, "getShade", shadeDesc) == null,
+            "straight-line getShade re-patch returns null (idempotent)");
+        verify25(patchedStraight, "synthetic straight-line getShade");
+
+        String branchedName = "com/marrow/hostcore/GenOldLightingShadeBranched";
+        byte[] synthBranched = buildSyntheticShadeBranched(branchedName, shadeDesc);
+        CodeInfo origBranchedInfo = inspectCode(synthBranched, "getShade", shadeDesc);
+        byte[] patchedBranched = Mc21PatchPlan.patchClientLevelGetShade(synthBranched, "getShade", shadeDesc);
+        check(patchedBranched != null, "branched getShade patched");
+        CodeInfo newBranchedInfo = inspectCode(patchedBranched, "getShade", shadeDesc);
+        check(newBranchedInfo.codeLen == origBranchedInfo.codeLen + 8, "branched getShade grew by 8 B");
+        check(newBranchedInfo.hasSmt && newBranchedInfo.smtNumEntries == origBranchedInfo.smtNumEntries + 1
+            && newBranchedInfo.smtFirstTag == 8,
+            "branched getShade prepended same_frame(8) before existing StackMapTable");
+        check(newBranchedInfo.smtRaw.length >= 4
+            && (newBranchedInfo.smtRaw[3] & 0xFF) == origBranchedInfo.smtFirstDelta - 1,
+            "branched getShade decremented existing first frame offset_delta by 1");
+        check(newBranchedInfo.exStartPcs.length == 1
+            && newBranchedInfo.exStartPcs[0] == origBranchedInfo.exStartPcs[0] + 8,
+            "branched getShade exception table start_pc shifted by +8");
+        check(Mc21PatchPlan.patchClientLevelGetShade(patchedBranched, "getShade", shadeDesc) == null,
+            "branched getShade re-patch returns null");
+        verify25(patchedBranched, "synthetic branched+tableswitch+exTable getShade");
+
+        String loop0Name = "com/marrow/hostcore/GenOldLightingShadeLoopZero";
+        byte[] synthLoop0 = buildSyntheticShadeLoopAtZero(loop0Name, shadeDesc);
+        CodeInfo origLoop0Info = inspectCode(synthLoop0, "getShade", shadeDesc);
+        byte[] patchedLoop0 = Mc21PatchPlan.patchClientLevelGetShade(synthLoop0, "getShade", shadeDesc);
+        check(patchedLoop0 != null, "PC-0 loop getShade patched");
+        CodeInfo newLoop0Info = inspectCode(patchedLoop0, "getShade", shadeDesc);
+        check(newLoop0Info.hasSmt && newLoop0Info.smtNumEntries == origLoop0Info.smtNumEntries
+            && newLoop0Info.smtFirstTag == 8 && newLoop0Info.smtFirstDelta == 8,
+            "PC-0 loop getShade shifts existing frame at 0 to 8 without emitting a duplicate frame");
+        verify25(patchedLoop0, "synthetic PC-0 loop getShade");
+
+        String m49Name = "com/marrow/hostcore/GenOldLightingShadeMajor49";
+        byte[] synthM49 = buildSyntheticShadeStraight(49, m49Name, shadeDesc, 0.6f);
+        byte[] patchedM49 = Mc21PatchPlan.patchClientLevelGetShade(synthM49, "getShade", shadeDesc);
+        check(patchedM49 != null, "major-49 getShade patched");
+        CodeInfo newM49Info = inspectCode(patchedM49, "getShade", shadeDesc);
+        check(!newM49Info.hasSmt, "major-49 getShade omits synthetic StackMapTable");
+
+        // Synthetic 26.1.2 CardinalLighting-shaped multi-method patch + Mc26PatchPlan contract.
+        check(Mc26PatchPlan.allSpecs().size() == 54, "Mc26PatchPlan allSpecs stays 54");
+        check(Mc26PatchPlan.isTargetClass(Mc26PatchPlan.CLS_CARDINAL_LIGHTING),
+            "Mc26PatchPlan targets CardinalLighting on client");
+        check(!Mc26PatchPlan.isTargetClass(Mc26PatchPlan.CLS_CARDINAL_LIGHTING, true),
+            "Mc26PatchPlan excludes CardinalLighting on dedicated server");
+        check(Mc26PatchPlan.patchClass(Mc26PatchPlan.CLS_CARDINAL_LIGHTING, synthStraight, true) == null,
+            "Mc26PatchPlan.patchClass skips CardinalLighting on dedicated server");
+
+        String cardName = "com/marrow/hostcore/GenOldLightingCardinal";
+        byte[] synthCard = buildSyntheticCardinalLighting(cardName);
+        String[] cardMethods = { "byFace", "down", "up", "north", "south", "west", "east" };
+        String[] cardDescs = { "(Ljava/lang/Object;)F", "()F", "()F", "()F", "()F", "()F", "()F" };
+        byte[] patchedCard = Mc21PatchPlan.patchFloatReturnOneWhenOldLightingDisabled(
+            synthCard, cardMethods, cardDescs);
+        check(patchedCard != null, "synthetic CardinalLighting patched across all 7 methods");
+        check(Mc21PatchPlan.patchFloatReturnOneWhenOldLightingDisabled(
+            patchedCard, cardMethods, cardDescs) == null,
+            "synthetic CardinalLighting re-patch returns null");
+        verify25(patchedCard, "synthetic CardinalLighting 7-method bypass");
+
+        // 4. Live JVM execution across straight-line, branched, PC-0 loop, major-49, and CardinalLighting.
+        final boolean prevFlag = com.marrow.bridge.MarrowBridge.isShaderDisableOldLighting();
+        try {
+            Class<?> straightCls = defineIsolated(synthName.replace('/', '.'), patchedStraight);
+            Object straightInst = straightCls.getDeclaredConstructor().newInstance();
+            Method straightM = straightCls.getMethod("getShade", Object.class, boolean.class);
+
+            Class<?> branchedCls = defineIsolated(branchedName.replace('/', '.'), patchedBranched);
+            Object branchedInst = branchedCls.getDeclaredConstructor().newInstance();
+            Method branchedM = branchedCls.getMethod("getShade", Object.class, boolean.class);
+
+            Class<?> loop0Cls = defineIsolated(loop0Name.replace('/', '.'), patchedLoop0);
+            Object loop0Inst = loop0Cls.getDeclaredConstructor().newInstance();
+            Method loop0M = loop0Cls.getMethod("getShade", Object.class, boolean.class);
+
+            Class<?> m49Cls = defineIsolated(m49Name.replace('/', '.'), patchedM49);
+            Object m49Inst = m49Cls.getDeclaredConstructor().newInstance();
+            Method m49M = m49Cls.getMethod("getShade", Object.class, boolean.class);
+
+            Class<?> cardCls = defineIsolated(cardName.replace('/', '.'), patchedCard);
+            Object cardInst = cardCls.getDeclaredConstructor().newInstance();
+            Method cardByFace = cardCls.getMethod("byFace", Object.class);
+            Method cardDown = cardCls.getMethod("down");
+            Method cardUp = cardCls.getMethod("up");
+            Method cardNorth = cardCls.getMethod("north");
+            Method cardSouth = cardCls.getMethod("south");
+            Method cardWest = cardCls.getMethod("west");
+            Method cardEast = cardCls.getMethod("east");
+
+            com.marrow.bridge.MarrowBridge.setShaderDisableOldLighting(false);
+            check(((Float) straightM.invoke(straightInst, null, Boolean.TRUE)).floatValue() == 0.6f,
+                "straight getShade returns vanilla 0.6f when flag is false");
+            check(((Float) branchedM.invoke(branchedInst, "X", Boolean.TRUE)).floatValue() == 0.6f,
+                "branched getShade returns vanilla 0.6f when flag is false and shade=true");
+            check(((Float) branchedM.invoke(branchedInst, "X", Boolean.FALSE)).floatValue() == 0.9f,
+                "branched getShade returns vanilla 0.9f when flag is false and shade=false");
+            check(((Float) loop0M.invoke(loop0Inst, null, Boolean.TRUE)).floatValue() == 0.6f,
+                "PC-0 loop getShade returns vanilla 0.6f when flag is false");
+            check(((Float) m49M.invoke(m49Inst, null, Boolean.TRUE)).floatValue() == 0.6f,
+                "major-49 getShade returns vanilla 0.6f when flag is false");
+            check(((Float) cardByFace.invoke(cardInst, "X")).floatValue() == 0.6f
+                && ((Float) cardDown.invoke(cardInst)).floatValue() == 0.5f
+                && ((Float) cardUp.invoke(cardInst)).floatValue() == 0.9f
+                && ((Float) cardNorth.invoke(cardInst)).floatValue() == 0.8f
+                && ((Float) cardSouth.invoke(cardInst)).floatValue() == 0.8f
+                && ((Float) cardWest.invoke(cardInst)).floatValue() == 0.6f
+                && ((Float) cardEast.invoke(cardInst)).floatValue() == 0.6f,
+                "CardinalLighting returns vanilla face weights when flag is false");
+
+            com.marrow.bridge.MarrowBridge.setShaderDisableOldLighting(true);
+            check(((Float) straightM.invoke(straightInst, null, Boolean.TRUE)).floatValue() == 1.0f,
+                "straight getShade returns 1.0f when flag is true");
+            check(((Float) branchedM.invoke(branchedInst, "X", Boolean.TRUE)).floatValue() == 1.0f,
+                "branched getShade returns 1.0f when flag is true and shade=true");
+            check(((Float) branchedM.invoke(branchedInst, "X", Boolean.FALSE)).floatValue() == 1.0f,
+                "branched getShade returns 1.0f when flag is true and shade=false");
+            check(((Float) loop0M.invoke(loop0Inst, null, Boolean.TRUE)).floatValue() == 1.0f,
+                "PC-0 loop getShade returns 1.0f when flag is true");
+            check(((Float) m49M.invoke(m49Inst, null, Boolean.TRUE)).floatValue() == 1.0f,
+                "major-49 getShade returns 1.0f when flag is true");
+            check(((Float) cardByFace.invoke(cardInst, "X")).floatValue() == 1.0f
+                && ((Float) cardDown.invoke(cardInst)).floatValue() == 1.0f
+                && ((Float) cardUp.invoke(cardInst)).floatValue() == 1.0f
+                && ((Float) cardNorth.invoke(cardInst)).floatValue() == 1.0f
+                && ((Float) cardSouth.invoke(cardInst)).floatValue() == 1.0f
+                && ((Float) cardWest.invoke(cardInst)).floatValue() == 1.0f
+                && ((Float) cardEast.invoke(cardInst)).floatValue() == 1.0f,
+                "CardinalLighting returns 1.0f across all 7 methods when flag is true");
+
+            com.marrow.bridge.MarrowBridge.setShaderDisableOldLighting(false);
+            check(((Float) straightM.invoke(straightInst, null, Boolean.TRUE)).floatValue() == 0.6f,
+                "straight getShade resumes vanilla 0.6f after flag reset to false");
+        } finally {
+            com.marrow.bridge.MarrowBridge.setShaderDisableOldLighting(prevFlag);
+        }
+        check(com.marrow.bridge.MarrowBridge.isShaderDisableOldLighting() == prevFlag,
+            "shaderDisableOldLighting restored after live execution test");
+
+        // 5. Real minecraft-1.21.1-client.jar and minecraft-26.1.2-client.jar verification (read-only).
+        String prismEnv = System.getenv("MARROW_PRISM_DIR");
+        String appData = System.getenv("APPDATA");
+        Path prism = prismEnv != null && !prismEnv.isEmpty()
+            ? Paths.get(prismEnv)
+            : (appData != null && !appData.isEmpty() ? Paths.get(appData, "PrismLauncher") : null);
+        if (prism == null) {
+            return;
+        }
+        Path libsRoot = prism.resolve("libraries");
+
+        Path jar21 = libsRoot.resolve("com").resolve("mojang").resolve("minecraft")
+            .resolve("1.21.1").resolve("minecraft-1.21.1-client.jar");
+        if (Files.isRegularFile(jar21)) {
+            try (JarFile jf = new JarFile(jar21.toFile())) {
+                String[] target = locateClientLevelGetShade121(jf);
+                check(target != null, "located real 1.21.1 ClientLevel.getShade without obfuscated literals");
+                if (target != null) {
+                    SymbolTable realSym = SymbolTable.parse(buildMvmapForTest(
+                        MC_1_21_1,
+                        new String[][] { { Mc21PatchPlan.MOJANG_CLIENT_LEVEL, target[0] } },
+                        new String[][] {
+                            { Mc21PatchPlan.MOJANG_CLIENT_LEVEL, "getShade", mojangShadeDesc, target[1], target[2] }
+                        }
+                    ));
+                    Mc21PatchPlan realPlan = Mc21PatchPlan.resolve(realSym, false, false, null);
+                    Mc21PatchPlan realSrv = Mc21PatchPlan.resolve(realSym, false, true, null);
+                    byte[] rawCl = readJarEntryBytes(jf, jf.getJarEntry(target[0] + ".class"));
+                    CodeInfo origInfo = inspectCode(rawCl, target[1], target[2]);
+                    byte[] byHelper = Mc21PatchPlan.patchClientLevelGetShade(rawCl, realSym);
+                    byte[] byPlan = realPlan.patch(target[0], rawCl);
+                    byte[] byTx = realPlan.toClassFileTransformer(null, null)
+                        .transform(null, target[0], null, null, rawCl);
+                    check(byHelper != null, "real 1.21.1 ClientLevel.getShade patched");
+                    if (byHelper != null) {
+                        check(Arrays.equals(byHelper, byPlan) && Arrays.equals(byHelper, byTx),
+                            "real 1.21.1 ClientLevel helper, plan.patch, and PlanTransformer outputs match");
+                        check(realSrv.toClassFileTransformer(null, null)
+                            .transform(null, target[0], null, null, rawCl) == null,
+                            "real 1.21.1 dedicated-server PlanTransformer skips ClientLevel");
+                        CodeInfo newInfo = inspectCode(byHelper, target[1], target[2]);
+                        check(newInfo.codeLen == origInfo.codeLen + 8,
+                            "real 1.21.1 ClientLevel.getShade grew by 8 B (got "
+                                + (newInfo.codeLen - origInfo.codeLen) + ")");
+                        check(hasShadePrologue(newInfo.codeRaw),
+                            "real 1.21.1 ClientLevel.getShade begins with 8-byte bypass prologue");
+                        check(newInfo.hasSmt && newInfo.smtNumEntries == origInfo.smtNumEntries + 1
+                            && newInfo.smtFirstTag == 8,
+                            "real 1.21.1 ClientLevel.getShade prepended same_frame(8) to StackMapTable");
+                        check(newInfo.smtRaw.length >= 6
+                            && (newInfo.smtRaw[3] & 0xFF) == origInfo.smtFirstTag
+                            && u16(newInfo.smtRaw, 4) == origInfo.smtFirstDelta - 1,
+                            "real 1.21.1 ClientLevel.getShade shifted first StackMapTable delta from "
+                                + origInfo.smtFirstDelta + " to " + (origInfo.smtFirstDelta - 1));
+                        check(newInfo.lntStartPcs.length == origInfo.lntStartPcs.length
+                            && newInfo.lntStartPcs[0] == origInfo.lntStartPcs[0] + 8,
+                            "real 1.21.1 ClientLevel.getShade LineNumberTable shifted by +8");
+                        check(Mc21PatchPlan.patchClientLevelGetShade(byHelper, realSym) == null
+                            && realPlan.patch(target[0], byHelper) == null,
+                            "real 1.21.1 ClientLevel.getShade re-patch is idempotent");
+                        verify25WithJarFallback(byHelper, "real 1.21.1 ClientLevel getShade bypass", jar21, libsRoot);
+                    }
+                }
+            }
+        }
+
+        Path jar26 = libsRoot.resolve("com").resolve("mojang").resolve("minecraft")
+            .resolve("26.1.2").resolve("minecraft-26.1.2-client.jar");
+        if (Files.isRegularFile(jar26)) {
+            try (JarFile jf = new JarFile(jar26.toFile())) {
+                JarEntry clEntry = jf.getJarEntry(Mc21PatchPlan.MOJANG_CLIENT_LEVEL + ".class");
+                check(clEntry != null, "real 26.1.2 jar contains ClientLevel.class");
+                if (clEntry != null) {
+                    byte[] rawCl26 = readJarEntryBytes(jf, clEntry);
+                    // 26.1.2 replaced ClientLevel.getShade(Direction, boolean)F with CardinalLighting.
+                    check(Mc21PatchPlan.patchClientLevelGetShade(rawCl26, "getShade", mojangShadeDesc) == null,
+                        "real 26.1.2 ClientLevel lacks getShade and patchClientLevelGetShade returns null");
+                }
+                JarEntry cardEntry = jf.getJarEntry(Mc26PatchPlan.CLS_CARDINAL_LIGHTING + ".class");
+                check(cardEntry != null, "real 26.1.2 jar contains CardinalLighting.class");
+                if (cardEntry != null) {
+                    byte[] rawCard26 = readJarEntryBytes(jf, cardEntry);
+                    byte[] patchedCard26 = Mc26PatchPlan.patchClass(
+                        Mc26PatchPlan.CLS_CARDINAL_LIGHTING, rawCard26, false);
+                    byte[] bridgeCard26 = Mc26PatchPlan.patchClass(
+                        Mc26PatchPlan.CLS_CARDINAL_LIGHTING, rawCard26, false, false, true);
+                    check(patchedCard26 != null, "real 26.1.2 CardinalLighting patched via Mc26PatchPlan");
+                    check(Mc26PatchPlan.patchClass(Mc26PatchPlan.CLS_CARDINAL_LIGHTING, rawCard26, true) == null,
+                        "real 26.1.2 CardinalLighting skipped on dedicated server");
+                    if (patchedCard26 != null) {
+                        check(Arrays.equals(patchedCard26, bridgeCard26),
+                            "real 26.1.2 CardinalLighting client and bootstrap-bridge patches match");
+                        String[] names26 = { "byFace", "down", "up", "north", "south", "west", "east" };
+                        String[] descs26 = {
+                            Mc26PatchPlan.DESC_CARDINAL_LIGHTING_BY_FACE,
+                            "()F", "()F", "()F", "()F", "()F", "()F"
+                        };
+                        for (int i = 0; i < names26.length; i++) {
+                            CodeInfo before = inspectCode(rawCard26, names26[i], descs26[i]);
+                            CodeInfo after = inspectCode(patchedCard26, names26[i], descs26[i]);
+                            check(after.codeLen == before.codeLen + 8 && hasShadePrologue(after.codeRaw),
+                                "real 26.1.2 CardinalLighting." + names26[i] + " grew by 8 B with bypass prologue");
+                            if ("byFace".equals(names26[i])) {
+                                check(after.hasSmt && after.smtNumEntries == before.smtNumEntries + 1
+                                    && after.smtFirstTag == 8
+                                    && (after.smtRaw[3] & 0xFF) == before.smtFirstDelta - 1,
+                                    "real 26.1.2 CardinalLighting.byFace prepended same_frame(8) and shifted first delta");
+                            } else {
+                                check(after.hasSmt && after.smtNumEntries == 1 && after.smtFirstTag == 8,
+                                    "real 26.1.2 CardinalLighting." + names26[i] + " gained synthetic same_frame(8)");
+                            }
+                        }
+                        check(Mc26PatchPlan.patchClass(
+                            Mc26PatchPlan.CLS_CARDINAL_LIGHTING, patchedCard26, false) == null,
+                            "real 26.1.2 CardinalLighting re-patch is idempotent");
+                        verify25WithJarFallback(
+                            patchedCard26, "real 26.1.2 CardinalLighting oldLighting bypass", jar26, libsRoot);
+                    }
+                }
+            }
+        }
+    }
+
+    private static boolean hasShadePrologue(byte[] code) {
+        return code != null && code.length >= 8
+            && (code[0] & 0xFF) == 0xB8
+            && (code[3] & 0xFF) == 0x99
+            && (code[4] & 0xFF) == 0x00
+            && (code[5] & 0xFF) == 0x05
+            && (code[6] & 0xFF) == 0x0C
+            && (code[7] & 0xFF) == 0xAE;
+    }
+
+    private static byte[] buildSyntheticShadeStraight(int major, String internalName, String desc, float retVal)
+            throws IOException {
+        MiniClassBuilder cb = new MiniClassBuilder(major, internalName);
+        int superInit = cb.cpMethodref("java/lang/Object", "<init>", "()V");
+        cb.addMethod(ACC_PUBLIC, "<init>", "()V", 1, 1,
+            new byte[] { 0x2A, (byte) 0xB7, (byte) (superInit >>> 8), (byte) superInit, (byte) 0xB1 },
+            null, null, null);
+        int fltIdx = cb.cpFloat(retVal);
+        int thisName = cb.cpUtf8("this");
+        int thisDesc = cb.cpUtf8("L" + internalName + ";");
+        int tmpName = cb.cpUtf8("tmp");
+        int fDesc = cb.cpUtf8("F");
+        // pc 0: ldc_w retVal (3 B), pc 3: fstore_3 (1 B), pc 4: fload_3 (1 B), pc 5: freturn (1 B)
+        byte[] code = new byte[] {
+            0x13, (byte) (fltIdx >>> 8), (byte) fltIdx,
+            0x46,
+            0x25,
+            (byte) 0xAE
+        };
+        byte[] lnt = new byte[] { 0, 2, 0, 0, 0, 10, 0, 4, 0, 11 };
+        byte[] lvt = new byte[] {
+            0, 2,
+            0, 0, 0, 6, (byte) (thisName >>> 8), (byte) thisName, (byte) (thisDesc >>> 8), (byte) thisDesc, 0, 0,
+            0, 4, 0, 2, (byte) (tmpName >>> 8), (byte) tmpName, (byte) (fDesc >>> 8), (byte) fDesc, 0, 3
+        };
+        cb.addMethod(ACC_PUBLIC, "getShade", desc, 1, 4, code, null,
+            new String[] { "LineNumberTable", "LocalVariableTable" }, new byte[][] { lnt, lvt });
+        return cb.toBytes();
+    }
+
+    private static byte[] buildSyntheticShadeBranched(String internalName, String desc) throws IOException {
+        MiniClassBuilder cb = new MiniClassBuilder(52, internalName);
+        int superInit = cb.cpMethodref("java/lang/Object", "<init>", "()V");
+        cb.addMethod(ACC_PUBLIC, "<init>", "()V", 1, 1,
+            new byte[] { 0x2A, (byte) 0xB7, (byte) (superInit >>> 8), (byte) superInit, (byte) 0xB1 },
+            null, null, null);
+        int f06 = cb.cpFloat(0.6f);
+        int f09 = cb.cpFloat(0.9f);
+        int rtEx = cb.cpClass("java/lang/RuntimeException");
+        // pc 0: iload_2 (1 B), pc 1: ifne +7 -> 8 (3 B), pc 4: ldc_w 0.9f (3 B), pc 7: freturn (1 B),
+        // pc 8: iconst_0 (1 B), pc 9..11: nop x3 (3 B), pc 12: tableswitch (20 B, ends at 32),
+        // pc 32: fconst_1; freturn (2 B), pc 34: ldc_w 0.6f; freturn (4 B), pc 38: pop; fconst_0; freturn (3 B).
+        byte[] code = new byte[] {
+            0x1C,
+            (byte) 0x9A, 0x00, 0x07,
+            0x13, (byte) (f09 >>> 8), (byte) f09,
+            (byte) 0xAE,
+            0x03,
+            0x00, 0x00, 0x00,
+            (byte) 0xAA, 0, 0, 0,
+            0, 0, 0, 20, // default: 12 + 20 = 32
+            0, 0, 0, 0,  // low = 0
+            0, 0, 0, 0,  // high = 0
+            0, 0, 0, 22, // case 0: 12 + 22 = 34
+            0x0C, (byte) 0xAE,
+            0x13, (byte) (f06 >>> 8), (byte) f06, (byte) 0xAE,
+            0x57, 0x0B, (byte) 0xAE
+        };
+        // Frames at: 8 (delta 8), 32 (delta 23), 34 (delta 1), 38 (delta 3, stack=[RuntimeException]).
+        byte[] smt = new byte[] {
+            0, 4,
+            8,
+            23,
+            1,
+            (byte) (64 + 3), 7, (byte) (rtEx >>> 8), (byte) rtEx
+        };
+        int[][] exTable = new int[][] { { 34, 37, 38, rtEx } };
+        cb.addMethod(ACC_PUBLIC, "getShade", desc, 1, 3, code, exTable,
+            new String[] { "StackMapTable" }, new byte[][] { smt });
+        return cb.toBytes();
+    }
+
+    private static byte[] buildSyntheticShadeLoopAtZero(String internalName, String desc) throws IOException {
+        MiniClassBuilder cb = new MiniClassBuilder(52, internalName);
+        int superInit = cb.cpMethodref("java/lang/Object", "<init>", "()V");
+        cb.addMethod(ACC_PUBLIC, "<init>", "()V", 1, 1,
+            new byte[] { 0x2A, (byte) 0xB7, (byte) (superInit >>> 8), (byte) superInit, (byte) 0xB1 },
+            null, null, null);
+        int f06 = cb.cpFloat(0.6f);
+        // pc 0: iload_2; pc 1: ifeq -1 (pc 0); pc 4: ldc_w 0.6f; pc 7: freturn
+        byte[] code = new byte[] {
+            0x1C,
+            (byte) 0x99, (byte) 0xFF, (byte) 0xFF,
+            0x13, (byte) (f06 >>> 8), (byte) f06,
+            (byte) 0xAE
+        };
+        // Single same_frame(0) for the back-edge to PC 0.
+        byte[] smt = new byte[] { 0, 1, 0 };
+        cb.addMethod(ACC_PUBLIC, "getShade", desc, 1, 3, code, null,
+            new String[] { "StackMapTable" }, new byte[][] { smt });
+        return cb.toBytes();
+    }
+
+    private static byte[] buildSyntheticShadeWithRvta(String internalName, String desc) throws IOException {
+        MiniClassBuilder cb = new MiniClassBuilder(52, internalName);
+        int superInit = cb.cpMethodref("java/lang/Object", "<init>", "()V");
+        cb.addMethod(ACC_PUBLIC, "<init>", "()V", 1, 1,
+            new byte[] { 0x2A, (byte) 0xB7, (byte) (superInit >>> 8), (byte) superInit, (byte) 0xB1 },
+            null, null, null);
+        cb.addMethod(ACC_PUBLIC, "getShade", desc, 1, 3,
+            new byte[] { 0x0B, (byte) 0xAE }, null,
+            new String[] { "RuntimeVisibleTypeAnnotations" }, new byte[][] { new byte[] { 0, 0 } });
+        return cb.toBytes();
+    }
+
+    private static byte[] buildSyntheticClientLevelWithChunksAndShade(String internalName) throws IOException {
+        MiniClassBuilder cb = new MiniClassBuilder(52, internalName);
+        int superInit = cb.cpMethodref("java/lang/Object", "<init>", "()V");
+        cb.addMethod(ACC_PUBLIC, "<init>", "()V", 1, 1,
+            new byte[] { 0x2A, (byte) 0xB7, (byte) (superInit >>> 8), (byte) superInit, (byte) 0xB1 },
+            null, null, null);
+        cb.addMethod(ACC_PUBLIC, "onLoad", "(Ljava/lang/Object;)V", 0, 2, new byte[] { (byte) 0xB1 }, null, null, null);
+        cb.addMethod(ACC_PUBLIC, "onUnload", "(Ljava/lang/Object;)V", 0, 2, new byte[] { (byte) 0xB1 }, null, null, null);
+        int f06 = cb.cpFloat(0.6f);
+        cb.addMethod(ACC_PUBLIC, "shadeFn", "(Ljava/lang/Object;Z)F", 1, 3,
+            new byte[] { 0x13, (byte) (f06 >>> 8), (byte) f06, (byte) 0xAE }, null, null, null);
+        return cb.toBytes();
+    }
+
+    private static byte[] buildSyntheticCardinalLighting(String internalName) throws IOException {
+        MiniClassBuilder cb = new MiniClassBuilder(52, internalName);
+        int superInit = cb.cpMethodref("java/lang/Object", "<init>", "()V");
+        cb.addMethod(ACC_PUBLIC, "<init>", "()V", 1, 1,
+            new byte[] { 0x2A, (byte) 0xB7, (byte) (superInit >>> 8), (byte) superInit, (byte) 0xB1 },
+            null, null, null);
+        String[] names = { "byFace", "down", "up", "north", "south", "west", "east" };
+        String[] descs = { "(Ljava/lang/Object;)F", "()F", "()F", "()F", "()F", "()F", "()F" };
+        float[] vals = { 0.6f, 0.5f, 0.9f, 0.8f, 0.8f, 0.6f, 0.6f };
+        for (int i = 0; i < names.length; i++) {
+            int fi = cb.cpFloat(vals[i]);
+            cb.addMethod(ACC_PUBLIC, names[i], descs[i], 1, i == 0 ? 2 : 1,
+                new byte[] { 0x13, (byte) (fi >>> 8), (byte) fi, (byte) 0xAE }, null, null, null);
+        }
+        return cb.toBytes();
+    }
+
+    private static String[] locateClientLevelGetShade121(JarFile jf) throws IOException {
+        java.util.Enumeration<JarEntry> en = jf.entries();
+        while (en.hasMoreElements()) {
+            JarEntry je = en.nextElement();
+            String name = je.getName();
+            if (!name.endsWith(".class") || name.indexOf('/') >= 0 || je.getSize() < 16384L) {
+                continue;
+            }
+            byte[] raw = readJarEntryBytes(jf, je);
+            String[] utf8 = parseUtf8Pool(raw);
+            if (utf8 == null) {
+                continue;
+            }
+            boolean hasClientLevel = false;
+            boolean hasQuitting = false;
+            boolean hasTracked = false;
+            for (int i = 1; i < utf8.length; i++) {
+                if ("ClientLevel".equals(utf8[i])) {
+                    hasClientLevel = true;
+                } else if ("multiplayer.status.quitting".equals(utf8[i])) {
+                    hasQuitting = true;
+                } else if ("Tracked entity count".equals(utf8[i])) {
+                    hasTracked = true;
+                }
+            }
+            if (!hasClientLevel || !hasQuitting || !hasTracked) {
+                continue;
+            }
+            String[] m = findSingleRefBoolFloatMethod(raw, utf8);
+            if (m != null) {
+                return new String[] { name.substring(0, name.length() - 6), m[0], m[1] };
+            }
+        }
+        return null;
+    }
+
+    private static String[] findSingleRefBoolFloatMethod(byte[] raw, String[] utf8) {
+        int cpCount = u16(raw, 8);
+        int p = 10;
+        for (int i = 1; i < cpCount; i++) {
+            int tag = raw[p++] & 0xFF;
+            if (tag == 1) {
+                p += 2 + u16(raw, p);
+            } else if (tag == 5 || tag == 6) {
+                p += 8;
+                i++;
+            } else if (tag == 3 || tag == 4 || tag == 9 || tag == 10 || tag == 11 || tag == 12 || tag == 17 || tag == 18) {
+                p += 4;
+            } else if (tag == 15) {
+                p += 3;
+            } else {
+                p += 2;
+            }
+        }
+        p += 6;
+        p += 2 + u16(raw, p) * 2;
+        int fc = u16(raw, p);
+        p += 2;
+        for (int i = 0; i < fc; i++) {
+            p += 6;
+            int ac = u16(raw, p);
+            p += 2;
+            for (int a = 0; a < ac; a++) {
+                p += 6 + u32(raw, p + 2);
+            }
+        }
+        int mc = u16(raw, p);
+        p += 2;
+        String[] found = null;
+        for (int i = 0; i < mc; i++) {
+            int mf = u16(raw, p);
+            String mn = utf8[u16(raw, p + 2)];
+            String md = utf8[u16(raw, p + 4)];
+            int ac = u16(raw, p + 6);
+            p += 8;
+            for (int a = 0; a < ac; a++) {
+                p += 6 + u32(raw, p + 2);
+            }
+            if ((mf & ACC_STATIC) != 0 || mn == null || md == null) {
+                continue;
+            }
+            if (md.length() > 6 && md.startsWith("(L") && md.endsWith(";Z)F")
+                && md.indexOf(';') == md.length() - 4) {
+                if (found != null) {
+                    return null;
+                }
+                found = new String[] { mn, md };
+            }
+        }
+        return found;
     }
 
     private static int u32(byte[] b, int p) {
