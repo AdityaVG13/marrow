@@ -1,0 +1,489 @@
+namespace mekanism
+
+// Inspired by mekanism/Mekanism 10.8.0 (MIT, Copyright (c) 2017-2025 Aidan C. Brady);
+// unofficial Marrow port. Clean-room, zero-capability Teleporter and Portable Teleporter
+// frequency registry, overflow-safe energy cost formula, and 4x4 frame validator.
+
+/// Base energy cost in Joules for a same-dimension teleport (`dist == 0`).
+pub const TELEPORT_BASE_COST: i64 = 1_000i64
+
+/// Additional energy cost in Joules per block for a same-dimension teleport.
+pub const TELEPORT_DIST_COST: i64 = 10i64
+
+/// Flat energy cost in Joules for a cross-dimension teleport.
+pub const TELEPORT_CROSS_DIM_COST: i64 = 50_000i64
+
+/// Safe upper cap in Joules returned by `calc_teleport_cost` (prevents `i64` overflow).
+pub const TELEPORT_MAX_COST: i64 = 1_000_000_000i64
+
+/// Default energy capacity in Joules of a `PortableTeleporter` (`1 MJ`).
+pub const PORTABLE_TELEPORTER_CAP: i64 = 1_000_000i64
+
+/// Cell value in a 4x4 frame grid representing empty / air space.
+pub const TP_CELL_AIR: u8 = 0u8
+
+/// Cell value in a 4x4 frame grid representing a Teleporter Frame block.
+pub const TP_CELL_FRAME: u8 = 1u8
+
+/// Cell value in a 4x4 frame grid representing the Teleporter core block (optional at bottom center).
+pub const TP_CELL_CORE: u8 = 2u8
+
+/// Outer `save.encode_blob` schema fingerprint for serialized `TeleporterRegistry` blobs (`"MEKTP001"`).
+pub const TELEPORTER_SCHEMA_HASH: u64 = 0x4D45_4B54_5030_3031u64
+
+/// Schema version stored inside persisted `TeleporterRegistry` blobs.
+pub const TELEPORTER_SCHEMA_VERSION: u32 = 1u32
+
+priv const TP_BLOB_MAGIC: u32 = 0x3150_544Du32
+priv const TP_BLOB_HEADER_BYTES: u64 = 12u64
+priv const TP_PAD_RECORD_BYTES: u64 = 56u64
+priv const TP_MAX_DIST_BEFORE_CAP: i64 = (TELEPORT_MAX_COST - TELEPORT_BASE_COST) / TELEPORT_DIST_COST
+priv const TP_U32_MAX_U64: u64 = 0xFFFF_FFFFu64
+
+/// Hashes a UTF-8 teleporter frequency name with deterministic `XXH64` (seed `0`).
+pub fn tp_hash_name(name: str) -> u64 {
+    std.hash.xxh64(name, 0u64)
+}
+
+/// Public or owner-private identifier for a Teleporter frequency.
+@derive(Copy, Eq)
+pub struct TeleporterFreqKey {
+    /// Deterministic 64-bit hash of the frequency name (for example `tp_hash_name(name)`).
+    pub name_hash: u64
+    /// High 64 bits of the owning player's UUID (`0` when canonical and `is_public` is `true`).
+    pub owner_hi: u64
+    /// Low 64 bits of the owning player's UUID (`0` when canonical and `is_public` is `true`).
+    pub owner_lo: u64
+    /// `true` for a public frequency; `false` for an owner-private frequency.
+    pub is_public: bool
+}
+
+/// Constructs a canonical public `TeleporterFreqKey`.
+pub fn TeleporterFreqKey.public(name_hash: u64) -> TeleporterFreqKey {
+    TeleporterFreqKey {
+        name_hash: name_hash
+        owner_hi: 0u64
+        owner_lo: 0u64
+        is_public: true
+    }
+}
+
+/// Constructs a private `TeleporterFreqKey` owned by `(owner_hi, owner_lo)`.
+pub fn TeleporterFreqKey.private(name_hash: u64, owner_hi: u64, owner_lo: u64) -> TeleporterFreqKey {
+    TeleporterFreqKey {
+        name_hash: name_hash
+        owner_hi: owner_hi
+        owner_lo: owner_lo
+        is_public: false
+    }
+}
+
+/// Returns the canonical form of `key`, zeroing owner UUID fields whenever `is_public` is `true`.
+pub fn TeleporterFreqKey.canonical(key: TeleporterFreqKey) -> TeleporterFreqKey {
+    if key.is_public {
+        TeleporterFreqKey.public(key.name_hash)
+    } else {
+        key
+    }
+}
+
+/// Returns `true` when `a` and `b` refer to the same canonical Teleporter frequency.
+pub fn TeleporterFreqKey.matches(a: TeleporterFreqKey, b: TeleporterFreqKey) -> bool {
+    TeleporterFreqKey.canonical(a) == TeleporterFreqKey.canonical(b)
+}
+
+/// Returns `true` when `(viewer_hi, viewer_lo)` may teleport using `key`.
+pub fn TeleporterFreqKey.can_access(key: TeleporterFreqKey, viewer_hi: u64, viewer_lo: u64) -> bool {
+    key.is_public || (key.owner_hi == viewer_hi && key.owner_lo == viewer_lo)
+}
+
+/// Computes the overflow-safe teleport energy cost in Joules.
+///
+/// - When `same_dim` is `true`: `1,000 + max(dist, 0) * 10`, clamped to `TELEPORT_MAX_COST`.
+/// - When `same_dim` is `false`: flat `50,000` Joules.
+///
+/// Total over all `i64` inputs (including `I64_MIN` and `I64_MAX`) and strictly zero-allocation.
+pub fn calc_teleport_cost(same_dim: bool, dist: i64) -> i64 {
+    if !same_dim {
+        return TELEPORT_CROSS_DIM_COST
+    }
+    if dist <= 0i64 {
+        return TELEPORT_BASE_COST
+    }
+    if dist >= TP_MAX_DIST_BEFORE_CAP {
+        return TELEPORT_MAX_COST
+    }
+    TELEPORT_BASE_COST + dist * TELEPORT_DIST_COST
+}
+
+/// Computes the floored Euclidean block distance between `(ax, ay, az)` and `(bx, by, bz)`.
+pub fn teleport_distance(ax: i32, ay: i32, az: i32, bx: i32, by: i32, bz: i32) -> i64 {
+    let dx: f64 = (bx.to_i64() - ax.to_i64()).to_f64()
+    let dy: f64 = (by.to_i64() - ay.to_i64()).to_f64()
+    let dz: f64 = (bz.to_i64() - az.to_i64()).to_f64()
+    std.f64.floor(std.f64.sqrt(dx * dx + dy * dy + dz * dz)).to_i64()
+}
+
+/// Validates a 4x4 obsidian-style Teleporter Frame in row-major order (`cells[y * 4 + x]`).
+///
+/// - The 4 interior cells (`x in 1..=2, y in 1..=2`) must all be `TP_CELL_AIR`.
+/// - All 12 perimeter cells (including corners) must be `TP_CELL_FRAME`, except that at most one
+///   bottom-center cell (`(1, 0)` or `(2, 0)`) may be `TP_CELL_CORE`.
+/// - Unknown cell tags or misplaced `TP_CELL_CORE` blocks return `false`.
+pub fn frame_valid(cells: [u8; 16]) -> bool {
+    let core_count: u8 = 0u8
+    let y: u64 = 0u64
+    while y < 4u64 {
+        let x: u64 = 0u64
+        while x < 4u64 {
+            let cell: u8 = cells[y * 4u64 + x]
+            let is_border: bool = x == 0u64 || x == 3u64 || y == 0u64 || y == 3u64
+            if !is_border {
+                if cell != TP_CELL_AIR {
+                    return false
+                }
+            } else if cell == TP_CELL_FRAME {
+                // Valid perimeter frame block.
+            } else if cell == TP_CELL_CORE && y == 0u64 && (x == 1u64 || x == 2u64) {
+                core_count += 1u8
+                if core_count > 1u8 {
+                    return false
+                }
+            } else {
+                return false
+            }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    true
+}
+
+/// Registered Teleporter pad endpoint in the world.
+@derive(Copy, Eq)
+pub struct TeleporterPad {
+    /// Non-zero unique identifier for this pad (`0` is reserved for unanchored portable queries).
+    pub id: u64
+    /// Canonical frequency bound to this pad.
+    pub freq: TeleporterFreqKey
+    /// Dimension identifier where the pad resides.
+    pub dim: i32
+    /// Block X coordinate.
+    pub x: i32
+    /// Block Y coordinate.
+    pub y: i32
+    /// Block Z coordinate.
+    pub z: i32
+    /// `true` when the pad currently passes `frame_valid`.
+    pub frame_ok: bool
+}
+
+/// Creates a `TeleporterPad` with its frequency canonicalized.
+pub fn TeleporterPad.new(
+    id: u64,
+    freq: TeleporterFreqKey,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    frame_ok: bool,
+) -> TeleporterPad {
+    TeleporterPad {
+        id: id
+        freq: TeleporterFreqKey.canonical(freq)
+        dim: dim
+        x: x
+        y: y
+        z: z
+        frame_ok: frame_ok
+    }
+}
+
+/// Registry of all placed Teleporter pads across dimensions.
+pub struct TeleporterRegistry {
+    /// Registered pads (each carrying a unique non-zero `id`).
+    pub pads: Vec<TeleporterPad>
+}
+
+/// Creates an empty `TeleporterRegistry`.
+pub fn TeleporterRegistry.new() -> TeleporterRegistry {
+    TeleporterRegistry { pads: Vec.new<TeleporterPad>() }
+}
+
+/// Returns the number of registered pads in `reg`.
+pub fn TeleporterRegistry.count(reg: TeleporterRegistry) -> u64 {
+    reg.pads.len()
+}
+
+/// Registers or updates `pad` (keyed by `pad.id`). Returns `false` when `pad.id == 0`.
+pub fn TeleporterRegistry.register(mut reg: TeleporterRegistry, pad: TeleporterPad) -> bool {
+    if pad.id == 0u64 {
+        return false
+    }
+    let clean: TeleporterPad = TeleporterPad {
+        id: pad.id
+        freq: TeleporterFreqKey.canonical(pad.freq)
+        dim: pad.dim
+        x: pad.x
+        y: pad.y
+        z: pad.z
+        frame_ok: pad.frame_ok
+    }
+    let i: u64 = 0u64
+    let n: u64 = reg.pads.len()
+    while i < n {
+        if reg.pads[i].id == clean.id {
+            reg.pads[i] = clean
+            return true
+        }
+        i += 1u64
+    }
+    reg.pads.push(clean)
+    true
+}
+
+/// Removes the pad with `id` from `reg`. Returns `true` when found and removed.
+pub fn TeleporterRegistry.unregister(mut reg: TeleporterRegistry, id: u64) -> bool {
+    let n: u64 = reg.pads.len()
+    let i: u64 = 0u64
+    while i < n {
+        if reg.pads[i].id == id {
+            let j: u64 = i
+            while j + 1u64 < n {
+                reg.pads[j] = reg.pads[j + 1u64]
+                j += 1u64
+            }
+            let _: TeleporterPad = try {
+                reg.pads.pop()?
+            } catch {
+                std.NotFound { .. } => TeleporterPad.new(0u64, TeleporterFreqKey.public(0u64), 0i32, 0i32, 0i32, 0i32, false),
+            }
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Updates the `frame_ok` status of pad `id`. Returns `false` if `id` is not registered.
+pub fn TeleporterRegistry.set_frame_ok(mut reg: TeleporterRegistry, id: u64, frame_ok: bool) -> bool {
+    let i: u64 = 0u64
+    let n: u64 = reg.pads.len()
+    while i < n {
+        if reg.pads[i].id == id {
+            reg.pads[i].frame_ok = frame_ok
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Finds a deterministic valid destination pad on `freq` with `pad.id != src_id` and `frame_ok`.
+///
+/// Selects the matching pad with the smallest `id` so lookup is independent of insertion order.
+pub fn TeleporterRegistry.find_destination(
+    reg: TeleporterRegistry,
+    freq: TeleporterFreqKey,
+    src_id: u64,
+) -> Option<TeleporterPad> {
+    let ck: TeleporterFreqKey = TeleporterFreqKey.canonical(freq)
+    let best: Option<TeleporterPad> = .None
+    let i: u64 = 0u64
+    let n: u64 = reg.pads.len()
+    while i < n {
+        let p: TeleporterPad = reg.pads[i]
+        if p.id != src_id && p.frame_ok && p.freq == ck {
+            if best is .Some(cur) {
+                if p.id < cur.id {
+                    best = .Some(p)
+                }
+            } else {
+                best = .Some(p)
+            }
+        }
+        i += 1u64
+    }
+    best
+}
+
+/// Finds a valid destination pad on `freq` in `reg`, excluding `src_id`.
+pub fn find_destination(
+    reg: TeleporterRegistry,
+    freq: TeleporterFreqKey,
+    src_id: u64,
+) -> Option<TeleporterPad> {
+    TeleporterRegistry.find_destination(reg, freq, src_id)
+}
+
+/// Handheld Portable Teleporter item bound to a player and frequency.
+@derive(Copy, Eq)
+pub struct PortableTeleporter {
+    /// Stored energy in Joules (`0..=energy_cap`).
+    pub energy: i64
+    /// Maximum energy capacity in Joules (default `PORTABLE_TELEPORTER_CAP`).
+    pub energy_cap: i64
+    /// Selected destination frequency.
+    pub freq: TeleporterFreqKey
+    /// High 64 bits of the bearer's UUID.
+    pub owner_hi: u64
+    /// Low 64 bits of the bearer's UUID.
+    pub owner_lo: u64
+}
+
+/// Creates an uncharged `PortableTeleporter` owned by `(owner_hi, owner_lo)`.
+pub fn PortableTeleporter.new(owner_hi: u64, owner_lo: u64) -> PortableTeleporter {
+    PortableTeleporter {
+        energy: 0i64
+        energy_cap: PORTABLE_TELEPORTER_CAP
+        freq: TeleporterFreqKey.public(0u64)
+        owner_hi: owner_hi
+        owner_lo: owner_lo
+    }
+}
+
+/// Adds up to `amount` Joules to `pt`, returning the Joules actually accepted.
+pub fn PortableTeleporter.charge(mut pt: PortableTeleporter, amount: i64) -> i64 {
+    if amount <= 0i64 || pt.energy >= pt.energy_cap {
+        return 0i64
+    }
+    let room: i64 = pt.energy_cap - pt.energy
+    let add: i64 = if amount < room { amount } else { room }
+    pt.energy += add
+    add
+}
+
+/// Attempts to teleport the bearer from `(src_dim, src_x, src_y, src_z)` to a pad on `pt.freq`.
+///
+/// Checks frequency access, locates a valid destination pad, verifies sufficient energy, and
+/// atomically deducts the cost only on success.
+pub fn PortableTeleporter.teleport(
+    mut pt: PortableTeleporter,
+    reg: TeleporterRegistry,
+    src_dim: i32,
+    src_x: i32,
+    src_y: i32,
+    src_z: i32,
+) -> Option<TeleporterPad> {
+    if !TeleporterFreqKey.can_access(pt.freq, pt.owner_hi, pt.owner_lo) {
+        return .None
+    }
+    let .Some(dst) = find_destination(reg, pt.freq, 0u64) else {
+        return .None
+    }
+    let same_dim: bool = src_dim == dst.dim
+    let dist: i64 = teleport_distance(src_x, src_y, src_z, dst.x, dst.y, dst.z)
+    let cost: i64 = calc_teleport_cost(same_dim, dist)
+    if pt.energy < cost {
+        return .None
+    }
+    pt.energy -= cost
+    .Some(dst)
+}
+
+/// Encodes `reg` into an authenticated `save` `MSAV1` blob (CRC-32 + BLAKE3-256 + optional DEFLATE).
+pub fn TeleporterRegistry.encode_blob(reg: TeleporterRegistry) -> Vec<u8> fails { save.SaveError } {
+    let n: u64 = reg.pads.len()
+    if n > TP_U32_MAX_U64 {
+        fail save.SaveError.TooLarge
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(
+        TP_BLOB_HEADER_BYTES + n * TP_PAD_RECORD_BYTES,
+    )
+    out.push_u32_le(TP_BLOB_MAGIC)
+    out.push_u32_le(TELEPORTER_SCHEMA_VERSION)
+    out.push_u32_le(n.to_u32())
+    let i: u64 = 0u64
+    while i < n {
+        let p: TeleporterPad = reg.pads[i]
+        let fk: TeleporterFreqKey = TeleporterFreqKey.canonical(p.freq)
+        out.push_u64_le(p.id)
+        out.push_u64_le(fk.name_hash)
+        out.push_u64_le(fk.owner_hi)
+        out.push_u64_le(fk.owner_lo)
+        out.push_u32_le(p.dim.to_u32())
+        out.push_u32_le(p.x.to_u32())
+        out.push_u32_le(p.y.to_u32())
+        out.push_u32_le(p.z.to_u32())
+        out.push_byte(if fk.is_public { 1u8 } else { 0u8 })
+        out.push_byte(if p.frame_ok { 1u8 } else { 0u8 })
+        out.push_byte(0u8)
+        out.push_byte(0u8)
+        out.push_u32_le(0u32)
+        i += 1u64
+    }
+    let payload: Vec<u8> = std.bytes.Bytes.into_vec(move out)
+    save.try_encode_blob(TELEPORTER_SCHEMA_HASH, TELEPORTER_SCHEMA_VERSION, payload.view_of(), true)?
+}
+
+/// Decodes and validates a `TeleporterRegistry` snapshot produced by `TeleporterRegistry.encode_blob`.
+pub fn TeleporterRegistry.decode_blob(
+    raw: [u8],
+    max_bytes: u32,
+) -> TeleporterRegistry fails { save.SaveError } {
+    let blob: save.DecodedBlob = save.decode_blob(raw, max_bytes)?
+    if blob.schema_hash != TELEPORTER_SCHEMA_HASH {
+        fail save.SaveError.BadMagic
+    }
+    if blob.schema_version != TELEPORTER_SCHEMA_VERSION {
+        fail save.SaveError.UnsupportedVersion
+    }
+    let p: [u8] = blob.payload.view_of()
+    let plen: u64 = p.len()
+    if plen < TP_BLOB_HEADER_BYTES {
+        fail save.SaveError.Truncated
+    }
+    if std.bytes.load_u32_le(p, 0u64) != TP_BLOB_MAGIC {
+        fail save.SaveError.BadMagic
+    }
+    if std.bytes.load_u32_le(p, 4u64) != TELEPORTER_SCHEMA_VERSION {
+        fail save.SaveError.UnsupportedVersion
+    }
+    let n: u64 = std.bytes.load_u32_le(p, 8u64).to_u64()
+    if n > (plen - TP_BLOB_HEADER_BYTES) / TP_PAD_RECORD_BYTES
+        || plen != TP_BLOB_HEADER_BYTES + n * TP_PAD_RECORD_BYTES
+    {
+        fail save.SaveError.BadHeader
+    }
+    let reg: TeleporterRegistry = TeleporterRegistry { pads: Vec.with_capacity<TeleporterPad>(n) }
+    let off: u64 = TP_BLOB_HEADER_BYTES
+    let i: u64 = 0u64
+    while i < n {
+        let id: u64 = std.bytes.load_u64_le(p, off)
+        let name_hash: u64 = std.bytes.load_u64_le(p, off + 8u64)
+        let owner_hi: u64 = std.bytes.load_u64_le(p, off + 16u64)
+        let owner_lo: u64 = std.bytes.load_u64_le(p, off + 24u64)
+        let dim: i32 = std.bytes.load_u32_le(p, off + 32u64).to_i32()
+        let x: i32 = std.bytes.load_u32_le(p, off + 36u64).to_i32()
+        let y: i32 = std.bytes.load_u32_le(p, off + 40u64).to_i32()
+        let z: i32 = std.bytes.load_u32_le(p, off + 44u64).to_i32()
+        let pub_b: u8 = p[off + 48u64]
+        let ok_b: u8 = p[off + 49u64]
+        if id == 0u64 || pub_b > 1u8 || ok_b > 1u8 || p[off + 50u64] != 0u8
+            || p[off + 51u64] != 0u8 || std.bytes.load_u32_le(p, off + 52u64) != 0u32
+        {
+            fail save.SaveError.BadHeader
+        }
+        let is_public: bool = pub_b == 1u8
+        if is_public && (owner_hi != 0u64 || owner_lo != 0u64) {
+            fail save.SaveError.BadHeader
+        }
+        let fk: TeleporterFreqKey = TeleporterFreqKey {
+            name_hash: name_hash
+            owner_hi: owner_hi
+            owner_lo: owner_lo
+            is_public: is_public
+        }
+        let prev_len: u64 = reg.pads.len()
+        let _: bool = TeleporterRegistry.register(
+            mut reg,
+            TeleporterPad.new(id, fk, dim, x, y, z, ok_b == 1u8),
+        )
+        if reg.pads.len() == prev_len {
+            fail save.SaveError.DuplicateKey
+        }
+        off += TP_PAD_RECORD_BYTES
+        i += 1u64
+    }
+    reg
+}

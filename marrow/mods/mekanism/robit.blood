@@ -1,0 +1,584 @@
+namespace mekanism
+
+// Inspired by mekanism/Mekanism 10.8.0 (MIT, Copyright (c) 2017-2025 Aidan C. Brady);
+// unofficial Marrow port. Clean-room, zero-capability Robit companion AI reusing
+// `marrow/ai` (`EntityId`, `GoalRunner`, `goal_slot`, `GOAL_*` mutex masks) and
+// `marrow/resource` (`Inventory`, `ResourceStack`).
+
+/// Default electrical energy capacity of a Robit in Joules (`100 kJ`).
+pub const ROBIT_DEFAULT_ENERGY_CAP: i64 = 100_000i64
+
+/// Number of internal inventory slots carried by a Robit (`27`, matching a single chest).
+pub const ROBIT_INV_SLOTS: u64 = 27u64
+
+/// Energy drained per active simulation tick in Joules.
+pub const ROBIT_ACTIVE_DRAIN: i64 = 2i64
+
+/// Maximum movement step distance in blocks per tick.
+pub const ROBIT_MOVE_STEP: f64 = 0.25f64
+
+/// Instant item pickup radius in blocks.
+pub const ROBIT_PICKUP_RANGE: f64 = 1.5f64
+
+/// Maximum search radius in blocks when looking for dropped items.
+pub const ROBIT_SEARCH_RANGE: f64 = 16.0f64
+
+/// Preferred stopping distance behind the owner in `Follow` mode.
+pub const ROBIT_FOLLOW_STOP_DIST: f64 = 2.0f64
+
+/// Arrival distance threshold around the home Chargepad.
+pub const ROBIT_HOME_ARRIVE_DIST: f64 = 0.5f64
+
+/// Maximum horizontal roam radius around the home Chargepad.
+pub const ROBIT_ROAM_RADIUS: f64 = 6.0f64
+
+/// Ticks between deterministic roam waypoint updates.
+pub const ROBIT_ROAM_INTERVAL_TICKS: u64 = 40u64
+
+/// Furnace smelting duration in ticks per item.
+pub const ROBIT_SMELT_TICKS: i32 = 200i32
+
+/// Goal ID when no AI goal is active.
+pub const ROBIT_GOAL_NONE: u16 = 0u16
+
+/// Goal ID (priority `0`) for returning to the home Chargepad when energy is below `5%`.
+pub const ROBIT_GOAL_RETURN_HOME: u16 = 1u16
+
+/// Goal ID (priority `1`) for seeking and picking up nearby dropped items.
+pub const ROBIT_GOAL_DROP_PICKUP: u16 = 2u16
+
+/// Goal ID (priority `2`) for following the owner.
+pub const ROBIT_GOAL_FOLLOW: u16 = 3u16
+
+/// Goal ID (priority `3`) for roaming around the home Chargepad.
+pub const ROBIT_GOAL_ROAM: u16 = 4u16
+
+/// Outer `save.encode_blob` schema fingerprint for serialized `RobitState` blobs (`"MEKRBT01"`).
+pub const ROBIT_SCHEMA_HASH: u64 = 0x4D45_4B52_4254_3031u64
+
+/// Schema version stored inside persisted `RobitState` blobs.
+pub const ROBIT_SCHEMA_VERSION: u32 = 1u32
+
+priv const ROBIT_BLOB_MAGIC: u32 = 0x3154_4252u32
+priv const ROBIT_BLOB_HEADER_BYTES: u64 = 96u64
+priv const ROBIT_SLOT_RETURN_BIT: u16 = 1u16 << 0u16
+priv const ROBIT_SLOT_PICKUP_BIT: u16 = 1u16 << 1u16
+priv const ROBIT_SLOT_FOLLOW_BIT: u16 = 1u16 << 2u16
+priv const ROBIT_SLOT_ROAM_BIT: u16 = 1u16 << 3u16
+
+priv fn robit_build_goals() -> ai.GoalRunner {
+    let g: ai.GoalRunner = ai.GoalRunner.new()
+    let move_look: u8 = ai.GOAL_MOVE | ai.GOAL_LOOK
+    let _: Option<u8> = ai.GoalRunner.add(mut g, ai.goal_slot(ROBIT_GOAL_RETURN_HOME, 0u8, move_look))
+    let _: Option<u8> = ai.GoalRunner.add(mut g, ai.goal_slot(ROBIT_GOAL_DROP_PICKUP, 1u8, move_look | ai.GOAL_TARGET))
+    let _: Option<u8> = ai.GoalRunner.add(mut g, ai.goal_slot(ROBIT_GOAL_FOLLOW, 2u8, move_look))
+    let _: Option<u8> = ai.GoalRunner.add(mut g, ai.goal_slot(ROBIT_GOAL_ROAM, 3u8, move_look))
+    g
+}
+
+priv fn robit_dist_sq(ax: f64, ay: f64, az: f64, bx: f64, by: f64, bz: f64) -> f64 {
+    let dx: f64 = bx - ax
+    let dy: f64 = by - ay
+    let dz: f64 = bz - az
+    dx * dx + dy * dy + dz * dz
+}
+
+priv fn robit_step_toward(
+    mut r: RobitState,
+    tx: f64,
+    ty: f64,
+    tz: f64,
+    stop_dist: f64,
+    step: f64,
+) {
+    let dx: f64 = tx - r.pos_x
+    let dy: f64 = ty - r.pos_y
+    let dz: f64 = tz - r.pos_z
+    let dsq: f64 = dx * dx + dy * dy + dz * dz
+    if !std.f64.is_finite(dsq) || dsq <= stop_dist * stop_dist {
+        return
+    }
+    let dist: f64 = std.f64.sqrt(dsq)
+    if dist <= 1.0e-12f64 {
+        return
+    }
+    let advance: f64 = dist - stop_dist
+    let move_len: f64 = if advance < step { advance } else { step }
+    let inv: f64 = move_len / dist
+    r.pos_x = r.pos_x + dx * inv
+    r.pos_y = r.pos_y + dy * inv
+    r.pos_z = r.pos_z + dz * inv
+}
+
+@overflow(wrap)
+priv fn robit_mix64(x: u64) -> u64 {
+    let z: u64 = x + 0x9E37_79B9_7F4A_7C15u64
+    let a: u64 = (z ^ (z >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    let b: u64 = (a ^ (a >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    b ^ (b >> 31u64)
+}
+
+priv fn robit_unit_signed(seed: u64) -> f64 {
+    let bits: u64 = robit_mix64(seed) & 0xFFFF_FFFFu64
+    (bits.to_f64() / 4294967295.0f64) * 2.0f64 - 1.0f64
+}
+
+priv fn robit_low_threshold(cap: i64) -> i64 {
+    if cap <= 0i64 {
+        return 0i64
+    }
+    if cap >= resource.I64_MAX - 19i64 {
+        return resource.I64_MAX / 20i64
+    }
+    (cap + 19i64) / 20i64
+}
+
+/// Three-dimensional double-precision world coordinate used by `step_robit`.
+@derive(Copy)
+pub struct RobitPos {
+    /// World X coordinate.
+    pub x: f64
+    /// World Y coordinate.
+    pub y: f64
+    /// World Z coordinate.
+    pub z: f64
+}
+
+/// Constructs a `RobitPos` from `(x, y, z)`.
+pub fn robit_pos(x: f64, y: f64, z: f64) -> RobitPos {
+    RobitPos { x: x, y: y, z: z }
+}
+
+/// World item entity candidate evaluated by `step_robit` in `DropPickup` mode.
+@derive(Copy)
+pub struct DroppedItem {
+    /// World X coordinate of the dropped item stack.
+    pub x: f64
+    /// World Y coordinate of the dropped item stack.
+    pub y: f64
+    /// World Z coordinate of the dropped item stack.
+    pub z: f64
+    /// Remaining uncollected resource stack.
+    pub stack: resource.ResourceStack
+    /// `true` once the entire stack has been collected.
+    pub picked_up: bool
+}
+
+/// Constructs an uncollected `DroppedItem` at `(x, y, z)`.
+pub fn dropped_item(x: f64, y: f64, z: f64, stack: resource.ResourceStack) -> DroppedItem {
+    DroppedItem {
+        x: x
+        y: y
+        z: z
+        stack: stack
+        picked_up: resource.stack_is_empty(stack)
+    }
+}
+
+/// Behavior mode selected by the owner for a Robit companion.
+@derive(Copy, Eq)
+pub enum RobitMode {
+    /// Follow the owner while keeping `ROBIT_FOLLOW_STOP_DIST` blocks of clearance.
+    Follow
+    /// Seek and pick up dropped items within `ROBIT_SEARCH_RANGE`.
+    DropPickup
+    /// Wander deterministically around the home Chargepad.
+    Roam
+    /// Standby mode: clears AI goals and drains zero energy.
+    Inactive
+}
+
+/// Encodes `mode` as a `u8` tag (`0..=3`).
+pub fn RobitMode.to_u8(mode: RobitMode) -> u8 {
+    match mode {
+        .Follow => 0u8,
+        .DropPickup => 1u8,
+        .Roam => 2u8,
+        .Inactive => 3u8,
+    }
+}
+
+/// Decodes a `RobitMode` from its `u8` tag, returning `.None` for unknown values.
+pub fn RobitMode.from_u8(raw: u8) -> Option<RobitMode> {
+    if raw == 0u8 {
+        .Some(.Follow)
+    } else if raw == 1u8 {
+        .Some(.DropPickup)
+    } else if raw == 2u8 {
+        .Some(.Roam)
+    } else if raw == 3u8 {
+        .Some(.Inactive)
+    } else {
+        .None
+    }
+}
+
+/// Persistent simulation state for a single Robit companion entity.
+pub struct RobitState {
+    /// Generational entity handle inside `ai.EntityWorld`.
+    pub entity_id: ai.EntityId
+    /// Currently selected owner behavior mode.
+    pub mode: RobitMode
+    /// Stored electrical energy in Joules (`0..=energy_cap`).
+    pub energy: i64
+    /// Maximum electrical energy capacity in Joules.
+    pub energy_cap: i64
+    /// Home Chargepad world X coordinate.
+    pub home_x: f64
+    /// Home Chargepad world Y coordinate.
+    pub home_y: f64
+    /// Home Chargepad world Z coordinate.
+    pub home_z: f64
+    /// Current world X coordinate.
+    pub pos_x: f64
+    /// Current world Y coordinate.
+    pub pos_y: f64
+    /// Current world Z coordinate.
+    pub pos_z: f64
+    /// Internal item storage inventory (27 slots, stack limit 64).
+    pub inv: resource.Inventory
+    /// Active built-in furnace smelting progress in ticks (`0..ROBIT_SMELT_TICKS`).
+    pub smelting_progress: i32
+    /// Cosmetic Robit skin identifier (`0` = default).
+    pub skin_id: u8
+    /// Prioritized AI goal selector backed by `marrow/ai`.
+    pub goals: ai.GoalRunner
+    /// Most recently selected `ROBIT_GOAL_*` identifier.
+    pub active_goal: u16
+}
+
+/// Creates a fully charged Robit standing at `home` in `Follow` mode.
+pub fn RobitState.new(entity_id: ai.EntityId, home: RobitPos) -> RobitState {
+    RobitState {
+        entity_id: entity_id
+        mode: .Follow
+        energy: ROBIT_DEFAULT_ENERGY_CAP
+        energy_cap: ROBIT_DEFAULT_ENERGY_CAP
+        home_x: home.x
+        home_y: home.y
+        home_z: home.z
+        pos_x: home.x
+        pos_y: home.y
+        pos_z: home.z
+        inv: resource.Inventory.new(ROBIT_INV_SLOTS, 64i64)
+        smelting_progress: 0i32
+        skin_id: 0u8
+        goals: robit_build_goals()
+        active_goal: ROBIT_GOAL_NONE
+    }
+}
+
+/// Switches `r.mode` to `mode`.
+pub fn RobitState.set_mode(mut r: RobitState, mode: RobitMode) {
+    r.mode = mode
+}
+
+/// Adds up to `amount` Joules to `r`, returning the Joules actually stored.
+pub fn RobitState.charge(mut r: RobitState, amount: i64) -> i64 {
+    if amount <= 0i64 || r.energy >= r.energy_cap {
+        return 0i64
+    }
+    let room: i64 = r.energy_cap - r.energy
+    let add: i64 = if amount < room { amount } else { room }
+    r.energy += add
+    add
+}
+
+/// Returns `true` when `r.energy` is strictly below `5%` of `r.energy_cap` (overflow-safe).
+pub fn RobitState.is_low_energy(r: RobitState) -> bool {
+    if r.energy_cap <= 0i64 {
+        return false
+    }
+    r.energy < robit_low_threshold(r.energy_cap)
+}
+
+/// Advances built-in smelting by one tick when `has_recipe` is `true` and `r.energy > 0`.
+///
+/// Returns `true` and resets `smelting_progress` to `0` on the tick a smelt finishes.
+pub fn RobitState.step_smelting(mut r: RobitState, has_recipe: bool) -> bool {
+    if !has_recipe || r.energy <= 0i64 {
+        r.smelting_progress = 0i32
+        return false
+    }
+    r.smelting_progress += 1i32
+    if r.smelting_progress >= ROBIT_SMELT_TICKS {
+        r.smelting_progress = 0i32
+        true
+    } else {
+        false
+    }
+}
+
+/// Outcome summary produced by one `step_robit` tick.
+@derive(Copy)
+pub struct RobitStepResult {
+    /// Active `ROBIT_GOAL_*` identifier selected by `ai.GoalRunner`.
+    pub active_goal: u16
+    /// Target world X coordinate chosen for this tick.
+    pub target_x: f64
+    /// Target world Y coordinate chosen for this tick.
+    pub target_y: f64
+    /// Target world Z coordinate chosen for this tick.
+    pub target_z: f64
+    /// Energy drained in Joules during this tick.
+    pub energy_drained: i64
+    /// Total item units collected into `r.inv` during this tick.
+    pub items_picked: i64
+    /// Whether `r` is below the `5%` low-battery threshold after this tick.
+    pub low_battery: bool
+    /// Whether `r` is within `ROBIT_HOME_ARRIVE_DIST` of its home Chargepad after this tick.
+    pub at_home: bool
+}
+
+/// Steps `r` for one simulation tick using `ai.GoalRunner`.
+///
+/// - When `r.mode` is `Inactive`, clears goals and drains `0` energy.
+/// - When `r.energy < 5%` of `r.energy_cap`, priority-`0` `ROBIT_GOAL_RETURN_HOME` preempts all
+///   other goals and walks `r` back toward `(home_x, home_y, home_z)`.
+/// - In `DropPickup` mode, collects nearby items within `ROBIT_PICKUP_RANGE` into `r.inv` (leaving
+///   any unaccepted overflow on the ground) and walks toward the nearest drop within
+///   `ROBIT_SEARCH_RANGE`.
+/// - Drains up to `ROBIT_ACTIVE_DRAIN` Joules per tick while active (except when parked at home
+///   in low-battery state awaiting recharge).
+pub fn step_robit(
+    mut r: RobitState,
+    owner_pos: RobitPos,
+    mut dropped_items: [DroppedItem],
+    tick: u64,
+) -> RobitStepResult {
+    let arrive_sq: f64 = ROBIT_HOME_ARRIVE_DIST * ROBIT_HOME_ARRIVE_DIST
+    if r.mode is .Inactive {
+        let _: u16 = ai.GoalRunner.update(mut r.goals, 0u16, 0u16)
+        r.active_goal = ROBIT_GOAL_NONE
+        return RobitStepResult {
+            active_goal: ROBIT_GOAL_NONE
+            target_x: r.pos_x
+            target_y: r.pos_y
+            target_z: r.pos_z
+            energy_drained: 0i64
+            items_picked: 0i64
+            low_battery: RobitState.is_low_energy(r)
+            at_home: robit_dist_sq(r.pos_x, r.pos_y, r.pos_z, r.home_x, r.home_y, r.home_z) <= arrive_sq
+        }
+    }
+
+    let low_before: bool = RobitState.is_low_energy(r) || r.energy <= 0i64
+    let home_before: bool = robit_dist_sq(r.pos_x, r.pos_y, r.pos_z, r.home_x, r.home_y, r.home_z) <= arrive_sq
+
+    let eligible: u16 = 0u16
+    if low_before {
+        eligible = eligible | ROBIT_SLOT_RETURN_BIT
+    } else if r.mode is .DropPickup {
+        eligible = eligible | ROBIT_SLOT_PICKUP_BIT
+    } else if r.mode is .Follow {
+        eligible = eligible | ROBIT_SLOT_FOLLOW_BIT
+    } else if r.mode is .Roam {
+        eligible = eligible | ROBIT_SLOT_ROAM_BIT
+    }
+
+    let active_mask: u16 = ai.GoalRunner.update(mut r.goals, eligible, eligible)
+    let goal: u16 = if (active_mask & ROBIT_SLOT_RETURN_BIT) != 0u16 {
+        ROBIT_GOAL_RETURN_HOME
+    } else if (active_mask & ROBIT_SLOT_PICKUP_BIT) != 0u16 {
+        ROBIT_GOAL_DROP_PICKUP
+    } else if (active_mask & ROBIT_SLOT_FOLLOW_BIT) != 0u16 {
+        ROBIT_GOAL_FOLLOW
+    } else if (active_mask & ROBIT_SLOT_ROAM_BIT) != 0u16 {
+        ROBIT_GOAL_ROAM
+    } else {
+        ROBIT_GOAL_NONE
+    }
+    r.active_goal = goal
+
+    let tx: f64 = r.pos_x
+    let ty: f64 = r.pos_y
+    let tz: f64 = r.pos_z
+    let picked: i64 = 0i64
+
+    if goal == ROBIT_GOAL_RETURN_HOME {
+        tx = r.home_x
+        ty = r.home_y
+        tz = r.home_z
+        if r.energy > 0i64 && !home_before {
+            robit_step_toward(mut r, tx, ty, tz, ROBIT_HOME_ARRIVE_DIST, ROBIT_MOVE_STEP)
+        }
+    } else if goal == ROBIT_GOAL_DROP_PICKUP {
+        let pickup_sq: f64 = ROBIT_PICKUP_RANGE * ROBIT_PICKUP_RANGE
+        let search_sq: f64 = ROBIT_SEARCH_RANGE * ROBIT_SEARCH_RANGE
+        let best_dsq: f64 = search_sq + 1.0f64
+        let has_target: bool = false
+        let i: u64 = 0u64
+        let n: u64 = dropped_items.len()
+        while i < n {
+            if !dropped_items[i].picked_up && !resource.stack_is_empty(dropped_items[i].stack) {
+                let dsq: f64 = robit_dist_sq(
+                    r.pos_x,
+                    r.pos_y,
+                    r.pos_z,
+                    dropped_items[i].x,
+                    dropped_items[i].y,
+                    dropped_items[i].z,
+                )
+                if dsq <= pickup_sq {
+                    let added: i64 = resource.Inventory.insert(
+                        mut r.inv,
+                        dropped_items[i].stack.key,
+                        dropped_items[i].stack.amount,
+                        false,
+                    )
+                    if added > 0i64 {
+                        picked += added
+                        dropped_items[i].stack.amount -= added
+                        if dropped_items[i].stack.amount <= 0i64 {
+                            dropped_items[i].stack.amount = 0i64
+                            dropped_items[i].picked_up = true
+                        }
+                    }
+                } else if dsq <= search_sq && dsq < best_dsq {
+                    best_dsq = dsq
+                    tx = dropped_items[i].x
+                    ty = dropped_items[i].y
+                    tz = dropped_items[i].z
+                    has_target = true
+                }
+            }
+            i += 1u64
+        }
+        if has_target && r.energy > 0i64 {
+            robit_step_toward(mut r, tx, ty, tz, ROBIT_PICKUP_RANGE * 0.5f64, ROBIT_MOVE_STEP)
+        }
+    } else if goal == ROBIT_GOAL_FOLLOW {
+        tx = owner_pos.x
+        ty = owner_pos.y
+        tz = owner_pos.z
+        if r.energy > 0i64 {
+            robit_step_toward(mut r, tx, ty, tz, ROBIT_FOLLOW_STOP_DIST, ROBIT_MOVE_STEP)
+        }
+    } else if goal == ROBIT_GOAL_ROAM {
+        let bucket: u64 = tick / ROBIT_ROAM_INTERVAL_TICKS
+        let seed_x: u64 = r.entity_id.bits ^ bucket
+        let seed_z: u64 = robit_mix64(r.entity_id.bits ^ bucket) ^ 0xA5A5_5A5A_5A5A_5A5Au64
+        tx = r.home_x + robit_unit_signed(seed_x) * ROBIT_ROAM_RADIUS
+        ty = r.home_y
+        tz = r.home_z + robit_unit_signed(seed_z) * ROBIT_ROAM_RADIUS
+        if r.energy > 0i64 {
+            robit_step_toward(mut r, tx, ty, tz, 0.25f64, ROBIT_MOVE_STEP)
+        }
+    }
+
+    let home_after: bool = robit_dist_sq(r.pos_x, r.pos_y, r.pos_z, r.home_x, r.home_y, r.home_z) <= arrive_sq
+    let drained: i64 = 0i64
+    if r.energy > 0i64 && !(low_before && home_after) {
+        drained = if r.energy < ROBIT_ACTIVE_DRAIN { r.energy } else { ROBIT_ACTIVE_DRAIN }
+        r.energy -= drained
+    }
+
+    RobitStepResult {
+        active_goal: goal
+        target_x: tx
+        target_y: ty
+        target_z: tz
+        energy_drained: drained
+        items_picked: picked
+        low_battery: RobitState.is_low_energy(r)
+        at_home: home_after
+    }
+}
+
+/// Encodes `r` (including its `resource.Inventory`) into an authenticated `save` `MSAV1` blob.
+pub fn RobitState.encode_blob(r: RobitState) -> Vec<u8> fails { save.SaveError } {
+    let inv_raw: Vec<u8> = resource.Inventory.serialize_bin(r.inv)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ROBIT_BLOB_HEADER_BYTES + inv_raw.len())
+    out.push_u32_le(ROBIT_BLOB_MAGIC)
+    out.push_u32_le(ROBIT_SCHEMA_VERSION)
+    out.push_u64_le(r.entity_id.bits)
+    out.push_u64_le(r.energy.to_u64())
+    out.push_u64_le(r.energy_cap.to_u64())
+    out.push_u64_le(r.home_x.to_bits())
+    out.push_u64_le(r.home_y.to_bits())
+    out.push_u64_le(r.home_z.to_bits())
+    out.push_u64_le(r.pos_x.to_bits())
+    out.push_u64_le(r.pos_y.to_bits())
+    out.push_u64_le(r.pos_z.to_bits())
+    out.push_u32_le(r.smelting_progress.to_u32())
+    out.push_u16_le(r.active_goal)
+    out.push_byte(RobitMode.to_u8(r.mode))
+    out.push_byte(r.skin_id)
+    out.push_u32_le(inv_raw.len().to_u32())
+    out.push_u32_le(0u32)
+    out.push_bytes(inv_raw.view_of())
+    let payload: Vec<u8> = std.bytes.Bytes.into_vec(move out)
+    save.try_encode_blob(ROBIT_SCHEMA_HASH, ROBIT_SCHEMA_VERSION, payload.view_of(), true)?
+}
+
+/// Decodes and validates a `RobitState` snapshot produced by `RobitState.encode_blob`.
+pub fn RobitState.decode_blob(raw: [u8], max_bytes: u32) -> RobitState fails { save.SaveError } {
+    let blob: save.DecodedBlob = save.decode_blob(raw, max_bytes)?
+    if blob.schema_hash != ROBIT_SCHEMA_HASH {
+        fail save.SaveError.BadMagic
+    }
+    if blob.schema_version != ROBIT_SCHEMA_VERSION {
+        fail save.SaveError.UnsupportedVersion
+    }
+    let p: [u8] = blob.payload.view_of()
+    let plen: u64 = p.len()
+    if plen < ROBIT_BLOB_HEADER_BYTES {
+        fail save.SaveError.Truncated
+    }
+    if std.bytes.load_u32_le(p, 0u64) != ROBIT_BLOB_MAGIC {
+        fail save.SaveError.BadMagic
+    }
+    if std.bytes.load_u32_le(p, 4u64) != ROBIT_SCHEMA_VERSION {
+        fail save.SaveError.UnsupportedVersion
+    }
+    let entity_bits: u64 = std.bytes.load_u64_le(p, 8u64)
+    let energy: i64 = std.bytes.load_u64_le(p, 16u64).to_i64()
+    let energy_cap: i64 = std.bytes.load_u64_le(p, 24u64).to_i64()
+    let home_x: f64 = std.f64.from_bits(std.bytes.load_u64_le(p, 32u64))
+    let home_y: f64 = std.f64.from_bits(std.bytes.load_u64_le(p, 40u64))
+    let home_z: f64 = std.f64.from_bits(std.bytes.load_u64_le(p, 48u64))
+    let pos_x: f64 = std.f64.from_bits(std.bytes.load_u64_le(p, 56u64))
+    let pos_y: f64 = std.f64.from_bits(std.bytes.load_u64_le(p, 64u64))
+    let pos_z: f64 = std.f64.from_bits(std.bytes.load_u64_le(p, 72u64))
+    let smelt: i32 = std.bytes.load_u32_le(p, 80u64).to_i32()
+    let active_goal: u16 = std.bytes.load_u16_le(p, 84u64)
+    let .Some(mode) = RobitMode.from_u8(p[86u64]) else {
+        fail save.SaveError.BadHeader
+    }
+    let skin_id: u8 = p[87u64]
+    let inv_len: u64 = std.bytes.load_u32_le(p, 88u64).to_u64()
+    if std.bytes.load_u32_le(p, 92u64) != 0u32 {
+        fail save.SaveError.BadHeader
+    }
+    if energy < 0i64 || energy_cap < 0i64 || energy > energy_cap || smelt < 0i32 || smelt >= ROBIT_SMELT_TICKS {
+        fail save.SaveError.BadHeader
+    }
+    if !std.f64.is_finite(home_x) || !std.f64.is_finite(home_y) || !std.f64.is_finite(home_z)
+        || !std.f64.is_finite(pos_x) || !std.f64.is_finite(pos_y) || !std.f64.is_finite(pos_z)
+    {
+        fail save.SaveError.BadHeader
+    }
+    if plen - ROBIT_BLOB_HEADER_BYTES != inv_len {
+        fail save.SaveError.BadHeader
+    }
+    let .Some(inv) = resource.Inventory.deserialize_bin(p[ROBIT_BLOB_HEADER_BYTES..plen]) else {
+        fail save.SaveError.CorruptStream
+    }
+    RobitState {
+        entity_id: ai.EntityId { bits: entity_bits }
+        mode: mode
+        energy: energy
+        energy_cap: energy_cap
+        home_x: home_x
+        home_y: home_y
+        home_z: home_z
+        pos_x: pos_x
+        pos_y: pos_y
+        pos_z: pos_z
+        inv: move inv
+        smelting_progress: smelt
+        skin_id: skin_id
+        goals: robit_build_goals()
+        active_goal: active_goal
+    }
+}

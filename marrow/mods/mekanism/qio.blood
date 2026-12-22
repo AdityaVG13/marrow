@@ -1,0 +1,1155 @@
+namespace mekanism
+
+// Inspired by mekanism/Mekanism 10.8.0 (MIT, Copyright (c) 2017-2025 Aidan C. Brady);
+// unofficial Marrow port. Clean-room, zero-capability QIO cross-dimension mass storage
+// layered directly on `marrow/storage` (`StorageDisk`, `StorageNetwork`, `MRSD1` codec,
+// priority ordering, and deduplicated delta ring).
+
+/// Number of drive slots in a `QioDriveArray`.
+pub const QIO_DRIVE_SLOTS: u64 = 12u64
+
+/// Maximum total item count stored by a `Base` QIO drive (`16,000`).
+pub const QIO_BASE_COUNT: i64 = 16_000i64
+
+/// Maximum distinct item types stored by a `Base` QIO drive (`128`).
+pub const QIO_BASE_TYPES: u32 = 128u32
+
+/// Maximum total item count stored by a `HyperDense` QIO drive (`128,000`).
+pub const QIO_HYPER_DENSE_COUNT: i64 = 128_000i64
+
+/// Maximum distinct item types stored by a `HyperDense` QIO drive (`256`).
+pub const QIO_HYPER_DENSE_TYPES: u32 = 256u32
+
+/// Maximum total item count stored by a `TimeDilating` QIO drive (`1,048,000`).
+pub const QIO_TIME_DILATING_COUNT: i64 = 1_048_000i64
+
+/// Maximum distinct item types stored by a `TimeDilating` QIO drive (`1,024`).
+pub const QIO_TIME_DILATING_TYPES: u32 = 1_024u32
+
+/// Maximum total item count stored by a `Supermassive` QIO drive (`16,000,000,000`).
+pub const QIO_SUPERMASSIVE_COUNT: i64 = 16_000_000_000i64
+
+/// Maximum distinct item types stored by a `Supermassive` QIO drive (`8,192`).
+pub const QIO_SUPERMASSIVE_TYPES: u32 = 8_192u32
+
+/// Outer `save.encode_blob` schema fingerprint for serialized `QioManager` snapshots (`"MEKQIO01"`).
+pub const QIO_SCHEMA_HASH: u64 = 0x4D45_4B51_494F_3031u64
+
+/// Schema version stored inside persisted `QioManager` blobs.
+pub const QIO_SCHEMA_VERSION: u32 = 1u32
+
+priv const QIO_BLOB_MAGIC: u32 = 0x314F_4951u32
+priv const QIO_BLOB_HEADER_BYTES: u64 = 12u64
+priv const QIO_FREQ_RECORD_BYTES: u64 = 32u64
+priv const QIO_U32_MAX_U64: u64 = 0xFFFF_FFFFu64
+
+priv fn qio_min_i64(a: i64, b: i64) -> i64 {
+    if a < b { a } else { b }
+}
+
+priv fn qio_take_disk_at(mut v: Vec<storage.StorageDisk>, idx: u64) -> Option<storage.StorageDisk> {
+    let n: u64 = v.len()
+    if idx >= n {
+        return .None
+    }
+    let pops: u64 = n - idx - 1u64
+    let tail: Vec<storage.StorageDisk> = Vec.with_capacity<storage.StorageDisk>(pops)
+    let i: u64 = 0u64
+    while i < pops {
+        let item_opt: Option<storage.StorageDisk> = try {
+            .Some(v.pop()?)
+        } catch {
+            std.NotFound { .. } => .None,
+        }
+        if item_opt is .Some(d) {
+            tail.push(move d)
+        }
+        i += 1u64
+    }
+    let removed: Option<storage.StorageDisk> = try {
+        .Some(v.pop()?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    while tail.len() > 0u64 {
+        let item_opt: Option<storage.StorageDisk> = try {
+            .Some(tail.pop()?)
+        } catch {
+            std.NotFound { .. } => .None,
+        }
+        if item_opt is .Some(d) {
+            v.push(move d)
+        }
+    }
+    removed
+}
+
+priv fn qio_take_disk_by_uuid(
+    mut v: Vec<storage.StorageDisk>,
+    uuid_hi: u64,
+    uuid_lo: u64,
+) -> Option<storage.StorageDisk> {
+    let i: u64 = 0u64
+    let n: u64 = v.len()
+    while i < n {
+        if v[i].uuid_hi == uuid_hi && v[i].uuid_lo == uuid_lo {
+            return qio_take_disk_at(mut v, i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn qio_take_key_at(mut v: Vec<QioFreqKey>, idx: u64) {
+    let n: u64 = v.len()
+    if idx >= n {
+        return
+    }
+    let i: u64 = idx
+    while i + 1u64 < n {
+        v[i] = v[i + 1u64]
+        i += 1u64
+    }
+    let _: QioFreqKey = try {
+        v.pop()?
+    } catch {
+        std.NotFound { .. } => QioFreqKey.public(0u64),
+    }
+}
+
+priv fn qio_drop_network_at(mut v: Vec<storage.StorageNetwork>, idx: u64) {
+    let n: u64 = v.len()
+    if idx >= n {
+        return
+    }
+    let pops: u64 = n - idx - 1u64
+    let tail: Vec<storage.StorageNetwork> = Vec.with_capacity<storage.StorageNetwork>(pops)
+    let i: u64 = 0u64
+    while i < pops {
+        let item_opt: Option<storage.StorageNetwork> = try {
+            .Some(v.pop()?)
+        } catch {
+            std.NotFound { .. } => .None,
+        }
+        if item_opt is .Some(net) {
+            tail.push(move net)
+        }
+        i += 1u64
+    }
+    let _: Option<storage.StorageNetwork> = try {
+        .Some(v.pop()?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    while tail.len() > 0u64 {
+        let item_opt: Option<storage.StorageNetwork> = try {
+            .Some(tail.pop()?)
+        } catch {
+            std.NotFound { .. } => .None,
+        }
+        if item_opt is .Some(net) {
+            v.push(move net)
+        }
+    }
+}
+
+priv fn qio_net_has_uuid(net: storage.StorageNetwork, uuid_hi: u64, uuid_lo: u64) -> bool {
+    let i: u64 = 0u64
+    let n: u64 = net.disks.len()
+    while i < n {
+        if net.disks[i].uuid_hi == uuid_hi && net.disks[i].uuid_lo == uuid_lo {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn qio_uuid_is_valid(uuid_hi: u64, uuid_lo: u64) -> bool {
+    uuid_hi != 0u64 || uuid_lo != 0u64
+}
+
+/// Capacity tier for a QIO storage drive.
+@derive(Copy, Eq)
+pub enum QioDriveTier {
+    /// Base QIO Drive (`16,000` items, `128` distinct types).
+    Base
+    /// Hyper-Dense QIO Drive (`128,000` items, `256` distinct types).
+    HyperDense
+    /// Time-Dilating QIO Drive (`1,048,000` items, `1,024` distinct types).
+    TimeDilating
+    /// Supermassive QIO Drive (`16,000,000,000` items, `8,192` distinct types).
+    Supermassive
+}
+
+/// Returns the maximum total item count allowed on a drive of `tier`.
+pub fn QioDriveTier.max_count(tier: QioDriveTier) -> i64 {
+    match tier {
+        .Base => QIO_BASE_COUNT,
+        .HyperDense => QIO_HYPER_DENSE_COUNT,
+        .TimeDilating => QIO_TIME_DILATING_COUNT,
+        .Supermassive => QIO_SUPERMASSIVE_COUNT,
+    }
+}
+
+/// Returns the maximum number of distinct item types allowed on a drive of `tier`.
+pub fn QioDriveTier.max_types(tier: QioDriveTier) -> u32 {
+    match tier {
+        .Base => QIO_BASE_TYPES,
+        .HyperDense => QIO_HYPER_DENSE_TYPES,
+        .TimeDilating => QIO_TIME_DILATING_TYPES,
+        .Supermassive => QIO_SUPERMASSIVE_TYPES,
+    }
+}
+
+/// Encodes `tier` as a compact `u8` tag (`0..=3`).
+pub fn QioDriveTier.to_u8(tier: QioDriveTier) -> u8 {
+    match tier {
+        .Base => 0u8,
+        .HyperDense => 1u8,
+        .TimeDilating => 2u8,
+        .Supermassive => 3u8,
+    }
+}
+
+/// Decodes a `QioDriveTier` from its `u8` tag, returning `.None` for unknown values.
+pub fn QioDriveTier.from_u8(raw: u8) -> Option<QioDriveTier> {
+    if raw == 0u8 {
+        .Some(.Base)
+    } else if raw == 1u8 {
+        .Some(.HyperDense)
+    } else if raw == 2u8 {
+        .Some(.TimeDilating)
+    } else if raw == 3u8 {
+        .Some(.Supermassive)
+    } else {
+        .None
+    }
+}
+
+/// Allocates a new item-only `storage.StorageDisk` configured with `tier`'s capacity and type cap.
+pub fn qio_new_drive(tier: QioDriveTier, uuid_hi: u64, uuid_lo: u64) -> storage.StorageDisk {
+    let disk: storage.StorageDisk = storage.StorageDisk.with_capacity(
+        uuid_hi,
+        uuid_lo,
+        storage.KIND_MASK_ITEM,
+        QioDriveTier.max_count(tier),
+        0u64,
+    )
+    disk.max_types = QioDriveTier.max_types(tier)
+    disk
+}
+
+/// Encodes a single QIO drive using the shared `storage` `MRSD1` `MSAV1` blob codec.
+pub fn qio_encode_drive(disk: storage.StorageDisk) -> Vec<u8> {
+    storage.encode_disk_mrsd1(disk)
+}
+
+/// Decodes a single QIO drive from an `MRSD1` `MSAV1` blob, enforcing `max_bytes`.
+pub fn qio_decode_drive(raw: [u8], max_bytes: u32) -> storage.StorageDisk fails { save.SaveError } {
+    storage.decode_disk_mrsd1(raw, max_bytes)?
+}
+
+/// Hashes a UTF-8 QIO frequency name with deterministic `XXH64` (seed `0`).
+pub fn qio_hash_name(name: str) -> u64 {
+    std.hash.xxh64(name, 0u64)
+}
+
+/// Public or owner-private identifier for a cross-dimension QIO storage frequency.
+///
+/// Public frequencies share storage across all players and canonicalize `owner_hi` / `owner_lo`
+/// to `0`. Private frequencies are strictly isolated by `(name_hash, owner_hi, owner_lo)` and
+/// never collide with public frequencies sharing the same `name_hash`.
+@derive(Copy, Eq)
+pub struct QioFreqKey {
+    /// Deterministic 64-bit hash of the frequency name (for example `qio_hash_name(name)`).
+    pub name_hash: u64
+    /// High 64 bits of the owning player's UUID (`0` when canonical and `is_public` is `true`).
+    pub owner_hi: u64
+    /// Low 64 bits of the owning player's UUID (`0` when canonical and `is_public` is `true`).
+    pub owner_lo: u64
+    /// `true` for a globally shared public frequency; `false` for an owner-private frequency.
+    pub is_public: bool
+}
+
+/// Constructs a canonical public `QioFreqKey`.
+pub fn QioFreqKey.public(name_hash: u64) -> QioFreqKey {
+    QioFreqKey {
+        name_hash: name_hash
+        owner_hi: 0u64
+        owner_lo: 0u64
+        is_public: true
+    }
+}
+
+/// Constructs a private `QioFreqKey` owned by `(owner_hi, owner_lo)`.
+pub fn QioFreqKey.private(name_hash: u64, owner_hi: u64, owner_lo: u64) -> QioFreqKey {
+    QioFreqKey {
+        name_hash: name_hash
+        owner_hi: owner_hi
+        owner_lo: owner_lo
+        is_public: false
+    }
+}
+
+/// Returns the canonical form of `key`, zeroing owner UUID fields whenever `is_public` is `true`.
+pub fn QioFreqKey.canonical(key: QioFreqKey) -> QioFreqKey {
+    if key.is_public {
+        QioFreqKey.public(key.name_hash)
+    } else {
+        key
+    }
+}
+
+/// Returns `true` when `a` and `b` refer to the same canonical QIO frequency.
+pub fn QioFreqKey.matches(a: QioFreqKey, b: QioFreqKey) -> bool {
+    let ca: QioFreqKey = QioFreqKey.canonical(a)
+    let cb: QioFreqKey = QioFreqKey.canonical(b)
+    ca == cb
+}
+
+/// Returns `true` when the player `(viewer_hi, viewer_lo)` is permitted to access `key`.
+pub fn QioFreqKey.can_access(key: QioFreqKey, viewer_hi: u64, viewer_lo: u64) -> bool {
+    key.is_public || (key.owner_hi == viewer_hi && key.owner_lo == viewer_lo)
+}
+
+/// Twelve-slot QIO Drive Array block that mounts its drives onto one QIO frequency.
+///
+/// While unbound (`freq == .None`), the array owns its `StorageDisk` instances inside
+/// `offline_disks`. Once bound via `QioManager.bind_drive_array`, ownership transfers atomically
+/// into the frequency's `storage.StorageNetwork` so each drive has a single authority and items
+/// can never be duplicated.
+pub struct QioDriveArray {
+    /// Caller-assigned unique identifier for this drive array block.
+    pub array_id: u32
+    /// Dimension identifier where the array is placed.
+    pub dim: i32
+    /// Block X coordinate.
+    pub x: i32
+    /// Block Y coordinate.
+    pub y: i32
+    /// Block Z coordinate.
+    pub z: i32
+    /// Currently bound canonical frequency, or `.None` when offline.
+    pub freq: Option<QioFreqKey>
+    /// Shared insertion priority applied to drives mounted from this array.
+    pub priority: i32
+    /// Per-slot occupancy flags (`0..12`).
+    pub slot_occupied: [bool; 12]
+    /// Per-slot drive tier metadata (`0..12`, meaningful only when occupied).
+    pub slot_tier: [QioDriveTier; 12]
+    /// Per-slot drive UUID high 64 bits (`0..12`, meaningful only when occupied).
+    pub slot_uuid_hi: [u64; 12]
+    /// Per-slot drive UUID low 64 bits (`0..12`, meaningful only when occupied).
+    pub slot_uuid_lo: [u64; 12]
+    /// Drives currently owned locally by this array while unbound (`freq == .None`).
+    pub offline_disks: Vec<storage.StorageDisk>
+}
+
+/// Creates an empty, unbound 12-slot `QioDriveArray` at `(dim, x, y, z)`.
+pub fn QioDriveArray.new(array_id: u32, dim: i32, x: i32, y: i32, z: i32) -> QioDriveArray {
+    QioDriveArray {
+        array_id: array_id
+        dim: dim
+        x: x
+        y: y
+        z: z
+        freq: .None
+        priority: 0i32
+        slot_occupied: [false; 12]
+        slot_tier: [.Base; 12]
+        slot_uuid_hi: [0u64; 12]
+        slot_uuid_lo: [0u64; 12]
+        offline_disks: Vec.new<storage.StorageDisk>()
+    }
+}
+
+/// Returns the number of occupied drive slots (`0..=12`) in `arr`.
+pub fn QioDriveArray.drive_count(arr: QioDriveArray) -> u8 {
+    let count: u8 = 0u8
+    let i: u64 = 0u64
+    while i < QIO_DRIVE_SLOTS {
+        if arr.slot_occupied[i] {
+            count += 1u8
+        }
+        i += 1u64
+    }
+    count
+}
+
+/// Returns `true` when `arr` already tracks a drive with UUID `(uuid_hi, uuid_lo)`.
+pub fn QioDriveArray.has_uuid(arr: QioDriveArray, uuid_hi: u64, uuid_lo: u64) -> bool {
+    let i: u64 = 0u64
+    while i < QIO_DRIVE_SLOTS {
+        if arr.slot_occupied[i] && arr.slot_uuid_hi[i] == uuid_hi && arr.slot_uuid_lo[i] == uuid_lo {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns `true` when `slot` is valid, empty, and `(uuid_hi, uuid_lo)` is non-zero and unused in `arr`.
+pub fn QioDriveArray.can_insert(arr: QioDriveArray, slot: u64, uuid_hi: u64, uuid_lo: u64) -> bool {
+    if slot >= QIO_DRIVE_SLOTS || arr.slot_occupied[slot] {
+        return false
+    }
+    if !qio_uuid_is_valid(uuid_hi, uuid_lo) {
+        return false
+    }
+    !QioDriveArray.has_uuid(arr, uuid_hi, uuid_lo)
+}
+
+/// Inserts `disk` into `slot` of an **unbound** `QioDriveArray`.
+///
+/// Returns `false` if `arr` is currently bound to a frequency (use `QioManager.array_insert_drive`
+/// instead), `slot >= 12`, `slot` is occupied, or the drive UUID is zero or duplicated.
+pub fn QioDriveArray.insert_drive(
+    mut arr: QioDriveArray,
+    slot: u64,
+    tier: QioDriveTier,
+    move disk: storage.StorageDisk,
+) -> bool {
+    if arr.freq.is_some() {
+        return false
+    }
+    let hi: u64 = disk.uuid_hi
+    let lo: u64 = disk.uuid_lo
+    if !QioDriveArray.can_insert(arr, slot, hi, lo) {
+        return false
+    }
+    arr.slot_occupied[slot] = true
+    arr.slot_tier[slot] = tier
+    arr.slot_uuid_hi[slot] = hi
+    arr.slot_uuid_lo[slot] = lo
+    arr.offline_disks.push(move disk)
+    true
+}
+
+/// Removes and returns the drive from `slot` of an **unbound** `QioDriveArray`.
+///
+/// Returns `.None` when `arr` is bound (use `QioManager.array_remove_drive`), `slot >= 12`, or empty.
+pub fn QioDriveArray.remove_drive(mut arr: QioDriveArray, slot: u64) -> Option<storage.StorageDisk> {
+    if arr.freq.is_some() || slot >= QIO_DRIVE_SLOTS || !arr.slot_occupied[slot] {
+        return .None
+    }
+    let hi: u64 = arr.slot_uuid_hi[slot]
+    let lo: u64 = arr.slot_uuid_lo[slot]
+    arr.slot_occupied[slot] = false
+    arr.slot_tier[slot] = .Base
+    arr.slot_uuid_hi[slot] = 0u64
+    arr.slot_uuid_lo[slot] = 0u64
+    qio_take_disk_by_uuid(mut arr.offline_disks, hi, lo)
+}
+
+/// Redstone emitter that compares a target item's count in a QIO frequency against `threshold`.
+@derive(Copy, Eq)
+pub struct QioRedstoneAdapter {
+    /// Target QIO frequency to monitor.
+    pub freq: QioFreqKey
+    /// Resource key whose total count is evaluated.
+    pub target: resource.ResourceKey
+    /// Count threshold (`active` when `count >= threshold`, before optional inversion).
+    pub threshold: i64
+    /// When `true`, inverts the threshold comparison (`count < threshold`).
+    pub inverted: bool
+    /// When `false`, the adapter always outputs `0` signal strength.
+    pub enabled: bool
+}
+
+/// Creates an enabled, non-inverted `QioRedstoneAdapter` triggering at `count >= threshold`.
+pub fn QioRedstoneAdapter.new(
+    freq: QioFreqKey,
+    target: resource.ResourceKey,
+    threshold: i64,
+) -> QioRedstoneAdapter {
+    QioRedstoneAdapter {
+        freq: QioFreqKey.canonical(freq)
+        target: target
+        threshold: threshold
+        inverted: false
+        enabled: true
+    }
+}
+
+/// Evaluates `adapter` directly against an observed `count` with zero heap allocation.
+pub fn QioRedstoneAdapter.evaluate_count(adapter: QioRedstoneAdapter, count: i64) -> bool {
+    if !adapter.enabled || adapter.threshold < 0i64 {
+        return false
+    }
+    let met: bool = count >= adapter.threshold
+    if adapter.inverted { !met } else { met }
+}
+
+/// Evaluates `adapter` against `mgr` and returns whether its redstone output is powered.
+pub fn QioRedstoneAdapter.evaluate(adapter: QioRedstoneAdapter, mgr: QioManager) -> bool {
+    if !adapter.enabled {
+        return false
+    }
+    let count: i64 = QioManager.count_of(mgr, adapter.freq, adapter.target)
+    QioRedstoneAdapter.evaluate_count(adapter, count)
+}
+
+/// Returns the emitted redstone signal strength (`15` when powered, `0` otherwise).
+pub fn QioRedstoneAdapter.signal_strength(adapter: QioRedstoneAdapter, mgr: QioManager) -> u8 {
+    if QioRedstoneAdapter.evaluate(adapter, mgr) { 15u8 } else { 0u8 }
+}
+
+/// Pulls filtered items from an external `resource.Inventory` into a QIO frequency.
+pub struct QioImporter {
+    /// Destination QIO frequency.
+    pub freq: QioFreqKey
+    /// Filter restricting which stacks are pulled from the source inventory.
+    pub filter: resource.ResourceFilter
+    /// Maximum total items transferred per `step` call.
+    pub rate_per_tick: i64
+    /// Whether this importer is active.
+    pub enabled: bool
+}
+
+/// Creates an enabled allow-all `QioImporter` transferring up to `rate_per_tick` items per step.
+pub fn QioImporter.new(freq: QioFreqKey, rate_per_tick: i64) -> QioImporter {
+    QioImporter {
+        freq: QioFreqKey.canonical(freq)
+        filter: resource.ResourceFilter.allow_all()
+        rate_per_tick: if rate_per_tick < 0i64 { 0i64 } else { rate_per_tick }
+        enabled: true
+    }
+}
+
+/// Transfers up to `imp.rate_per_tick` matching items from `src` into `imp.freq` in `mgr`.
+///
+/// Simulates insertion before extracting from `src` and returns any unstored remainder to preserve
+/// exact item conservation.
+pub fn QioImporter.step(imp: QioImporter, mut mgr: QioManager, mut src: resource.Inventory) -> i64 {
+    if !imp.enabled || imp.rate_per_tick <= 0i64 {
+        return 0i64
+    }
+    let idx_opt: Option<u64> = QioManager.find_freq(mgr, imp.freq)
+    let .Some(idx) = idx_opt else {
+        return 0i64
+    }
+    let empty_tags: [u32; 1] = [0u32; 1]
+    let rem: i64 = imp.rate_per_tick
+    let moved: i64 = 0i64
+    let slots: u64 = resource.Inventory.slot_count(src)
+    let s: u64 = 0u64
+    while s < slots && rem > 0i64 {
+        let st: resource.ResourceStack = resource.Inventory.get(src, s)
+        if !resource.stack_is_empty(st) && resource.matches(imp.filter, st, empty_tags[0u64..0u64]) {
+            let want: i64 = qio_min_i64(st.amount, rem)
+            let can_store: i64 = storage.StorageNetwork.insert(
+                mut mgr.networks[idx],
+                st.key,
+                want,
+                true,
+            )
+            if can_store > 0i64 {
+                let taken: resource.ResourceStack = resource.Inventory.extract_at(
+                    mut src,
+                    s,
+                    can_store,
+                    false,
+                )
+                if taken.amount > 0i64 {
+                    let stored: i64 = storage.StorageNetwork.insert(
+                        mut mgr.networks[idx],
+                        taken.key,
+                        taken.amount,
+                        false,
+                    )
+                    if stored < taken.amount {
+                        let _: i64 = resource.Inventory.insert_at(
+                            mut src,
+                            s,
+                            taken.key,
+                            taken.amount - stored,
+                            false,
+                        )
+                    }
+                    moved += stored
+                    rem -= stored
+                }
+            }
+        }
+        s += 1u64
+    }
+    moved
+}
+
+/// Pushes targeted items from a QIO frequency into an external `resource.Inventory`.
+pub struct QioExporter {
+    /// Source QIO frequency.
+    pub freq: QioFreqKey
+    /// Ordered list of item keys requested for export.
+    pub targets: Vec<resource.ResourceKey>
+    /// Maximum total items transferred per `step` call.
+    pub rate_per_tick: i64
+    /// When `true`, rotates the starting target index after each successful transfer.
+    pub round_robin: bool
+    /// Next starting target index used when `round_robin` is enabled.
+    pub cursor: u32
+    /// Whether this exporter is active.
+    pub enabled: bool
+}
+
+/// Creates an enabled `QioExporter` transferring up to `rate_per_tick` items per step.
+pub fn QioExporter.new(freq: QioFreqKey, rate_per_tick: i64) -> QioExporter {
+    QioExporter {
+        freq: QioFreqKey.canonical(freq)
+        targets: Vec.new<resource.ResourceKey>()
+        rate_per_tick: if rate_per_tick < 0i64 { 0i64 } else { rate_per_tick }
+        round_robin: false
+        cursor: 0u32
+        enabled: true
+    }
+}
+
+/// Appends `key` to `exp.targets` if it is a valid non-empty resource key.
+pub fn QioExporter.add_target(mut exp: QioExporter, key: resource.ResourceKey) {
+    if resource.key_is_valid(key) {
+        exp.targets.push(key)
+    }
+}
+
+/// Transfers up to `exp.rate_per_tick` targeted items from `exp.freq` in `mgr` into `dst`.
+///
+/// Simulates insertion into `dst` before extracting and refunds any unplaced remainder back to the
+/// network to preserve exact item conservation.
+pub fn QioExporter.step(
+    mut exp: QioExporter,
+    mut mgr: QioManager,
+    mut dst: resource.Inventory,
+) -> i64 {
+    let n: u64 = exp.targets.len()
+    if !exp.enabled || exp.rate_per_tick <= 0i64 || n == 0u64 {
+        return 0i64
+    }
+    let idx_opt: Option<u64> = QioManager.find_freq(mgr, exp.freq)
+    let .Some(idx) = idx_opt else {
+        return 0i64
+    }
+    let start: u64 = if exp.round_robin { exp.cursor.to_u64() % n } else { 0u64 }
+    let rem: i64 = exp.rate_per_tick
+    let moved: i64 = 0i64
+    let next_cursor: u64 = start
+    let any_moved: bool = false
+    let i: u64 = 0u64
+    while i < n && rem > 0i64 {
+        let ti: u64 = (start + i) % n
+        let key: resource.ResourceKey = exp.targets[ti]
+        if resource.key_is_valid(key) {
+            let avail: i64 = storage.StorageNetwork.available(mgr.networks[idx], key)
+            if avail > 0i64 {
+                let want: i64 = qio_min_i64(avail, rem)
+                let can_fit: i64 = resource.Inventory.insert(mut dst, key, want, true)
+                if can_fit > 0i64 {
+                    let taken: i64 = storage.StorageNetwork.extract(
+                        mut mgr.networks[idx],
+                        key,
+                        can_fit,
+                        true,
+                        false,
+                    )
+                    if taken > 0i64 {
+                        let placed: i64 = resource.Inventory.insert(mut dst, key, taken, false)
+                        if placed < taken {
+                            let _: i64 = storage.StorageNetwork.insert(
+                                mut mgr.networks[idx],
+                                key,
+                                taken - placed,
+                                false,
+                            )
+                        }
+                        if placed > 0i64 {
+                            moved += placed
+                            rem -= placed
+                            next_cursor = (ti + 1u64) % n
+                            any_moved = true
+                        }
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    if exp.round_robin && any_moved {
+        exp.cursor = next_cursor.to_u32()
+    }
+    moved
+}
+
+/// Global registry mapping canonical `QioFreqKey` entries to `storage.StorageNetwork` instances.
+///
+/// Stored as parallel SoA arrays (`keys[i] <-> networks[i]`) with deterministic ordering and zero
+/// implicit network cloning.
+pub struct QioManager {
+    /// Canonical frequency keys (`keys.len() == networks.len()`).
+    pub keys: Vec<QioFreqKey>
+    /// Backing `storage.StorageNetwork` for each frequency key at the matching index.
+    pub networks: Vec<storage.StorageNetwork>
+}
+
+/// Creates an empty `QioManager`.
+pub fn QioManager.new() -> QioManager {
+    QioManager {
+        keys: Vec.new<QioFreqKey>()
+        networks: Vec.new<storage.StorageNetwork>()
+    }
+}
+
+/// Returns the number of registered QIO frequencies.
+pub fn QioManager.freq_count(mgr: QioManager) -> u64 {
+    mgr.keys.len()
+}
+
+/// Looks up the dense slot index for `key` (canonicalized), returning `.None` if absent.
+pub fn QioManager.find_freq(mgr: QioManager, key: QioFreqKey) -> Option<u64> {
+    let ck: QioFreqKey = QioFreqKey.canonical(key)
+    let i: u64 = 0u64
+    let n: u64 = mgr.keys.len()
+    while i < n {
+        if mgr.keys[i] == ck {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Returns the dense slot index for `key`, creating an empty `StorageNetwork` if absent.
+pub fn QioManager.get_or_create_freq(mut mgr: QioManager, key: QioFreqKey) -> u64 {
+    let ck: QioFreqKey = QioFreqKey.canonical(key)
+    if QioManager.find_freq(mgr, ck) is .Some(idx) {
+        return idx
+    }
+    let idx: u64 = mgr.keys.len()
+    mgr.keys.push(ck)
+    mgr.networks.push(storage.StorageNetwork.new())
+    idx
+}
+
+/// Removes an empty frequency (`disk_count == 0` and `external_count == 0`) from `mgr`.
+///
+/// Returns `true` when removed, or `false` if absent or still holding mounted drives.
+pub fn QioManager.remove_freq(mut mgr: QioManager, key: QioFreqKey) -> bool {
+    let .Some(idx) = QioManager.find_freq(mgr, key) else {
+        return false
+    }
+    if storage.StorageNetwork.disk_count(mgr.networks[idx]) > 0u64
+        || storage.StorageNetwork.external_count(mgr.networks[idx]) > 0u64
+    {
+        return false
+    }
+    qio_take_key_at(mut mgr.keys, idx)
+    qio_drop_network_at(mut mgr.networks, idx)
+    true
+}
+
+/// Mounts `disk` directly onto `key`'s `StorageNetwork`, creating the frequency if needed.
+///
+/// Returns the monotonic `mount_seq` assigned by `storage.StorageNetwork.mount_disk`.
+pub fn QioManager.mount_drive(
+    mut mgr: QioManager,
+    key: QioFreqKey,
+    move disk: storage.StorageDisk,
+) -> u32 {
+    let idx: u64 = QioManager.get_or_create_freq(mut mgr, key)
+    storage.StorageNetwork.mount_disk(mut mgr.networks[idx], move disk)
+}
+
+/// Unmounts and returns the drive matching `(uuid_hi, uuid_lo)` from `key`, or `.None` if absent.
+pub fn QioManager.unmount_drive(
+    mut mgr: QioManager,
+    key: QioFreqKey,
+    uuid_hi: u64,
+    uuid_lo: u64,
+) -> Option<storage.StorageDisk> {
+    let .Some(idx) = QioManager.find_freq(mgr, key) else {
+        return .None
+    }
+    storage.StorageNetwork.unmount_disk_by_uuid(mut mgr.networks[idx], uuid_hi, uuid_lo)
+}
+
+/// Updates the insertion priority of drive `disk_idx` on `key` and refreshes mount ordering.
+pub fn QioManager.set_drive_priority(
+    mut mgr: QioManager,
+    key: QioFreqKey,
+    disk_idx: u64,
+    priority: i32,
+) -> bool {
+    let .Some(idx) = QioManager.find_freq(mgr, key) else {
+        return false
+    }
+    storage.StorageNetwork.set_disk_priority(mut mgr.networks[idx], disk_idx, priority)
+}
+
+/// Unbinds `arr` from its current frequency, moving every occupied drive back into `arr.offline_disks`.
+pub fn QioManager.unbind_drive_array(mut mgr: QioManager, mut arr: QioDriveArray) {
+    let .Some(old_freq) = arr.freq else {
+        return
+    }
+    if QioManager.find_freq(mgr, old_freq) is .Some(idx) {
+        let s: u64 = 0u64
+        while s < QIO_DRIVE_SLOTS {
+            if arr.slot_occupied[s] {
+                let removed: Option<storage.StorageDisk> = storage.StorageNetwork.unmount_disk_by_uuid(
+                    mut mgr.networks[idx],
+                    arr.slot_uuid_hi[s],
+                    arr.slot_uuid_lo[s],
+                )
+                if removed is .Some(d) {
+                    arr.offline_disks.push(move d)
+                } else {
+                    arr.slot_occupied[s] = false
+                    arr.slot_tier[s] = .Base
+                    arr.slot_uuid_hi[s] = 0u64
+                    arr.slot_uuid_lo[s] = 0u64
+                }
+            }
+            s += 1u64
+        }
+    }
+    arr.freq = .None
+}
+
+/// Binds `arr` to `freq`, transferring all occupied offline drives into `freq`'s network.
+///
+/// If `arr` is already bound to a different frequency, it is unbound first. Returns `false`
+/// without moving drives if any offline drive UUID collides with a drive already mounted on `freq`.
+pub fn QioManager.bind_drive_array(
+    mut mgr: QioManager,
+    mut arr: QioDriveArray,
+    freq: QioFreqKey,
+) -> bool {
+    let ck: QioFreqKey = QioFreqKey.canonical(freq)
+    if arr.freq is .Some(cur) && QioFreqKey.matches(cur, ck) {
+        return true
+    }
+    if QioManager.find_freq(mgr, ck) is .Some(existing_idx) {
+        let s: u64 = 0u64
+        while s < QIO_DRIVE_SLOTS {
+            if arr.slot_occupied[s]
+                && qio_net_has_uuid(mgr.networks[existing_idx], arr.slot_uuid_hi[s], arr.slot_uuid_lo[s])
+            {
+                return false
+            }
+            s += 1u64
+        }
+    }
+    if arr.freq.is_some() {
+        QioManager.unbind_drive_array(mut mgr, mut arr)
+    }
+    let idx: u64 = QioManager.get_or_create_freq(mut mgr, ck)
+    let s: u64 = 0u64
+    while s < QIO_DRIVE_SLOTS {
+        if arr.slot_occupied[s] {
+            let disk_opt: Option<storage.StorageDisk> = qio_take_disk_by_uuid(
+                mut arr.offline_disks,
+                arr.slot_uuid_hi[s],
+                arr.slot_uuid_lo[s],
+            )
+            if disk_opt is .Some(d) {
+                d.priority = arr.priority
+                let _: u32 = storage.StorageNetwork.mount_disk(mut mgr.networks[idx], move d)
+            } else {
+                arr.slot_occupied[s] = false
+                arr.slot_tier[s] = .Base
+                arr.slot_uuid_hi[s] = 0u64
+                arr.slot_uuid_lo[s] = 0u64
+            }
+        }
+        s += 1u64
+    }
+    arr.freq = .Some(ck)
+    true
+}
+
+/// Inserts `disk` into `slot` of `arr`, mounting it immediately if `arr` is bound to a frequency.
+pub fn QioManager.array_insert_drive(
+    mut mgr: QioManager,
+    mut arr: QioDriveArray,
+    slot: u64,
+    tier: QioDriveTier,
+    move disk: storage.StorageDisk,
+) -> bool {
+    let .Some(fk) = arr.freq else {
+        return QioDriveArray.insert_drive(mut arr, slot, tier, move disk)
+    }
+    let hi: u64 = disk.uuid_hi
+    let lo: u64 = disk.uuid_lo
+    if !QioDriveArray.can_insert(arr, slot, hi, lo) {
+        return false
+    }
+    let idx: u64 = QioManager.get_or_create_freq(mut mgr, fk)
+    if qio_net_has_uuid(mgr.networks[idx], hi, lo) {
+        return false
+    }
+    disk.priority = arr.priority
+    let _: u32 = storage.StorageNetwork.mount_disk(mut mgr.networks[idx], move disk)
+    arr.slot_occupied[slot] = true
+    arr.slot_tier[slot] = tier
+    arr.slot_uuid_hi[slot] = hi
+    arr.slot_uuid_lo[slot] = lo
+    true
+}
+
+/// Removes and returns the drive in `slot` of `arr`, unmounting it first if `arr` is bound.
+pub fn QioManager.array_remove_drive(
+    mut mgr: QioManager,
+    mut arr: QioDriveArray,
+    slot: u64,
+) -> Option<storage.StorageDisk> {
+    if slot >= QIO_DRIVE_SLOTS || !arr.slot_occupied[slot] {
+        return .None
+    }
+    let .Some(fk) = arr.freq else {
+        return QioDriveArray.remove_drive(mut arr, slot)
+    }
+    let hi: u64 = arr.slot_uuid_hi[slot]
+    let lo: u64 = arr.slot_uuid_lo[slot]
+    arr.slot_occupied[slot] = false
+    arr.slot_tier[slot] = .Base
+    arr.slot_uuid_hi[slot] = 0u64
+    arr.slot_uuid_lo[slot] = 0u64
+    QioManager.unmount_drive(mut mgr, fk, hi, lo)
+}
+
+/// Updates `arr.priority` and propagates the change to all drives currently mounted from `arr`.
+pub fn QioManager.array_set_priority(
+    mut mgr: QioManager,
+    mut arr: QioDriveArray,
+    priority: i32,
+) {
+    arr.priority = priority
+    let .Some(fk) = arr.freq else {
+        return
+    }
+    let .Some(idx) = QioManager.find_freq(mgr, fk) else {
+        return
+    }
+    let s: u64 = 0u64
+    while s < QIO_DRIVE_SLOTS {
+        if arr.slot_occupied[s] {
+            let hi: u64 = arr.slot_uuid_hi[s]
+            let lo: u64 = arr.slot_uuid_lo[s]
+            let di: u64 = 0u64
+            let dn: u64 = mgr.networks[idx].disks.len()
+            while di < dn {
+                if mgr.networks[idx].disks[di].uuid_hi == hi
+                    && mgr.networks[idx].disks[di].uuid_lo == lo
+                {
+                    let _: bool = storage.StorageNetwork.set_disk_priority(
+                        mut mgr.networks[idx],
+                        di,
+                        priority,
+                    )
+                    break
+                }
+                di += 1u64
+            }
+        }
+        s += 1u64
+    }
+}
+
+/// Inserts up to `amount` units of `item` into `key` (returns `0` if `key` does not exist).
+pub fn QioManager.insert(
+    mut mgr: QioManager,
+    key: QioFreqKey,
+    item: resource.ResourceKey,
+    amount: i64,
+    simulate: bool,
+) -> i64 {
+    let .Some(idx) = QioManager.find_freq(mgr, key) else {
+        return 0i64
+    }
+    storage.StorageNetwork.insert(mut mgr.networks[idx], item, amount, simulate)
+}
+
+/// Extracts up to `amount` exact-matching units of `item` from `key`.
+pub fn QioManager.extract(
+    mut mgr: QioManager,
+    key: QioFreqKey,
+    item: resource.ResourceKey,
+    amount: i64,
+    simulate: bool,
+) -> i64 {
+    let .Some(idx) = QioManager.find_freq(mgr, key) else {
+        return 0i64
+    }
+    storage.StorageNetwork.extract(mut mgr.networks[idx], item, amount, true, simulate)
+}
+
+/// Extracts up to `amount` units matching `item`'s base `(kind, id)` ignoring `meta_hash`.
+pub fn QioManager.extract_any_meta(
+    mut mgr: QioManager,
+    key: QioFreqKey,
+    item: resource.ResourceKey,
+    amount: i64,
+    simulate: bool,
+) -> i64 {
+    let .Some(idx) = QioManager.find_freq(mgr, key) else {
+        return 0i64
+    }
+    storage.StorageNetwork.extract(mut mgr.networks[idx], item, amount, false, simulate)
+}
+
+/// Returns the stored count of `item` on `key` (`0` if the frequency is absent).
+pub fn QioManager.count_of(mgr: QioManager, key: QioFreqKey, item: resource.ResourceKey) -> i64 {
+    let .Some(idx) = QioManager.find_freq(mgr, key) else {
+        return 0i64
+    }
+    storage.StorageNetwork.get(mgr.networks[idx], item)
+}
+
+/// Returns the total item count across all drives mounted on `key`.
+pub fn QioManager.total_items(mgr: QioManager, key: QioFreqKey) -> i64 {
+    let .Some(idx) = QioManager.find_freq(mgr, key) else {
+        return 0i64
+    }
+    storage.StorageNetwork.total_amount(mgr.networks[idx])
+}
+
+/// Returns the number of distinct item types currently stored on `key`.
+pub fn QioManager.unique_types(mgr: QioManager, key: QioFreqKey) -> u64 {
+    let .Some(idx) = QioManager.find_freq(mgr, key) else {
+        return 0u64
+    }
+    storage.StorageNetwork.unique_count(mgr.networks[idx])
+}
+
+/// Drains up to `min(max_rows, 64)` deduplicated `(key_bits, new_total)` delta entries from `key`.
+pub fn QioManager.drain_deltas(
+    mut mgr: QioManager,
+    key: QioFreqKey,
+    max_rows: u32,
+) -> Vec<(u64, i64)> {
+    let .Some(idx) = QioManager.find_freq(mgr, key) else {
+        return Vec.new<(u64, i64)>()
+    }
+    storage.StorageNetwork.drain_page_deltas(mut mgr.networks[idx], max_rows)
+}
+
+/// Encodes `mgr` (every frequency key and all mounted drives via `MRSD1`) into a `save` `MSAV1` blob.
+pub fn QioManager.encode_blob(mgr: QioManager) -> Vec<u8> fails { save.SaveError } {
+    let freq_count: u64 = mgr.keys.len()
+    if freq_count > QIO_U32_MAX_U64 {
+        fail save.SaveError.TooLarge
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(
+        QIO_BLOB_HEADER_BYTES + freq_count * QIO_FREQ_RECORD_BYTES,
+    )
+    out.push_u32_le(QIO_BLOB_MAGIC)
+    out.push_u32_le(QIO_SCHEMA_VERSION)
+    out.push_u32_le(freq_count.to_u32())
+    let fi: u64 = 0u64
+    while fi < freq_count {
+        let fk: QioFreqKey = QioFreqKey.canonical(mgr.keys[fi])
+        let dn: u64 = mgr.networks[fi].disks.len()
+        if dn > QIO_U32_MAX_U64 {
+            fail save.SaveError.TooLarge
+        }
+        out.push_u64_le(fk.name_hash)
+        out.push_u64_le(fk.owner_hi)
+        out.push_u64_le(fk.owner_lo)
+        out.push_byte(if fk.is_public { 1u8 } else { 0u8 })
+        out.push_byte(0u8)
+        out.push_byte(0u8)
+        out.push_byte(0u8)
+        out.push_u32_le(dn.to_u32())
+        let di: u64 = 0u64
+        while di < dn {
+            let disk_raw: Vec<u8> = storage.try_encode_disk_mrsd1(mgr.networks[fi].disks[di], true)?
+            let dlen: u64 = disk_raw.len()
+            if dlen > QIO_U32_MAX_U64 {
+                fail save.SaveError.TooLarge
+            }
+            out.push_u32_le(dlen.to_u32())
+            if dlen > 0u64 {
+                out.push_bytes(disk_raw.view_of())
+            }
+            di += 1u64
+        }
+        fi += 1u64
+    }
+    let payload: Vec<u8> = std.bytes.Bytes.into_vec(move out)
+    save.try_encode_blob(QIO_SCHEMA_HASH, QIO_SCHEMA_VERSION, payload.view_of(), true)?
+}
+
+/// Decodes and validates a `QioManager` snapshot produced by `QioManager.encode_blob`.
+pub fn QioManager.decode_blob(raw: [u8], max_bytes: u32) -> QioManager fails { save.SaveError } {
+    let blob: save.DecodedBlob = save.decode_blob(raw, max_bytes)?
+    if blob.schema_hash != QIO_SCHEMA_HASH {
+        fail save.SaveError.BadMagic
+    }
+    if blob.schema_version != QIO_SCHEMA_VERSION {
+        fail save.SaveError.UnsupportedVersion
+    }
+    let p: [u8] = blob.payload.view_of()
+    let plen: u64 = p.len()
+    if plen < QIO_BLOB_HEADER_BYTES {
+        fail save.SaveError.Truncated
+    }
+    if std.bytes.load_u32_le(p, 0u64) != QIO_BLOB_MAGIC {
+        fail save.SaveError.BadMagic
+    }
+    if std.bytes.load_u32_le(p, 4u64) != QIO_SCHEMA_VERSION {
+        fail save.SaveError.UnsupportedVersion
+    }
+    let freq_count: u64 = std.bytes.load_u32_le(p, 8u64).to_u64()
+    if freq_count > (plen - QIO_BLOB_HEADER_BYTES) / QIO_FREQ_RECORD_BYTES {
+        fail save.SaveError.Truncated
+    }
+    let mgr: QioManager = QioManager.new()
+    let off: u64 = QIO_BLOB_HEADER_BYTES
+    let fi: u64 = 0u64
+    while fi < freq_count {
+        if plen - off < QIO_FREQ_RECORD_BYTES {
+            fail save.SaveError.Truncated
+        }
+        let name_hash: u64 = std.bytes.load_u64_le(p, off)
+        let owner_hi: u64 = std.bytes.load_u64_le(p, off + 8u64)
+        let owner_lo: u64 = std.bytes.load_u64_le(p, off + 16u64)
+        let pub_byte: u8 = p[off + 24u64]
+        if pub_byte > 1u8 || p[off + 25u64] != 0u8 || p[off + 26u64] != 0u8 || p[off + 27u64] != 0u8 {
+            fail save.SaveError.BadHeader
+        }
+        let is_public: bool = pub_byte == 1u8
+        if is_public && (owner_hi != 0u64 || owner_lo != 0u64) {
+            fail save.SaveError.BadHeader
+        }
+        let disk_count: u64 = std.bytes.load_u32_le(p, off + 28u64).to_u64()
+        off += QIO_FREQ_RECORD_BYTES
+        let fk: QioFreqKey = QioFreqKey {
+            name_hash: name_hash
+            owner_hi: owner_hi
+            owner_lo: owner_lo
+            is_public: is_public
+        }
+        if QioManager.find_freq(mgr, fk).is_some() {
+            fail save.SaveError.DuplicateKey
+        }
+        let net_idx: u64 = QioManager.get_or_create_freq(mut mgr, fk)
+        let di: u64 = 0u64
+        while di < disk_count {
+            if plen - off < 4u64 {
+                fail save.SaveError.Truncated
+            }
+            let dlen: u64 = std.bytes.load_u32_le(p, off).to_u64()
+            off += 4u64
+            if plen - off < dlen {
+                fail save.SaveError.Truncated
+            }
+            let disk: storage.StorageDisk = storage.decode_disk_mrsd1(p[off..off + dlen], max_bytes)?
+            off += dlen
+            let _: u32 = storage.StorageNetwork.mount_disk(mut mgr.networks[net_idx], move disk)
+            di += 1u64
+        }
+        fi += 1u64
+    }
+    if off != plen {
+        fail save.SaveError.BadHeader
+    }
+    mgr
+}

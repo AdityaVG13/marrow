@@ -1,0 +1,518 @@
+namespace mekanism
+
+// Inspired by mekanism/Mekanism 10.8.0 (MIT, Copyright (c) 2017-2025 Aidan C. Brady);
+// unofficial Marrow port. Clean-room, zero-capability modular MekaTool state, exact
+// energy/excavation/attack scaling, Silk-Touch-vs-Fortune mutual exclusion, and
+// `marrow/combat` integration.
+
+/// Module ID for the Energy Unit (doubles `max_energy` per unit, up to `8` installed).
+pub const ENERGY_UNIT: u8 = 0u8
+
+/// Module ID for the Excavation Escalation Unit (`1..=4`, speeds `16 / 32 / 64 / 128`).
+pub const EXCAVATION_ESCALATION: u8 = 1u8
+
+/// Module ID for the Attack Amplification Unit (`1..=4`, damage `8 / 16 / 24 / 32`).
+pub const ATTACK_AMPLIFICATION: u8 = 2u8
+
+/// Module ID for the Silk Touch Unit (max `1`, mutually exclusive with `FORTUNE`).
+pub const SILK_TOUCH: u8 = 3u8
+
+/// Module ID for the Fortune Unit (`1..=3`, mutually exclusive with `SILK_TOUCH`).
+pub const FORTUNE: u8 = 4u8
+
+/// Module ID for the Vein Mining Unit (`1..=4`).
+pub const VEIN_MINING: u8 = 5u8
+
+/// Module ID for the Teleportation Unit (max `1`).
+pub const TELEPORTATION: u8 = 6u8
+
+/// Module ID for the Shearing Unit (max `1`, enables `combat.TOOL_SHEARS`).
+pub const SHEARING: u8 = 7u8
+
+/// Module ID for the Farming Unit (max `1`, enables `combat.TOOL_HOE`).
+pub const FARMING: u8 = 8u8
+
+/// Module ID for the Blasting Unit (`1..=4`).
+pub const BLASTING: u8 = 9u8
+
+/// Module ID for the Color Modulation Unit (max `1`).
+pub const COLOR_MODULATION: u8 = 10u8
+
+/// Total fixed module slots stored inside `MekaToolState.modules`.
+pub const MEKATOOL_MODULE_SLOTS: u64 = 16u64
+
+/// Highest defined MekaTool module ID (`COLOR_MODULATION`).
+pub const MEKATOOL_MAX_MODULE_ID: u8 = 10u8
+
+/// Base energy capacity of an unupgraded MekaTool in Joules (`16 MJ`).
+pub const MEKATOOL_BASE_ENERGY_CAP: i64 = 16_000_000i64
+
+/// Maximum number of `ENERGY_UNIT` modules accepted (`16 MJ * 2^8 = 4,096 MJ`).
+pub const MEKATOOL_MAX_ENERGY_UNITS: u8 = 8u8
+
+/// Minimum energy required for powered MekaTool mining speed (`100` J).
+pub const MEKATOOL_BASE_MINE_COST: i64 = 100i64
+
+/// Minimum energy required for amplified MekaTool melee attacks (`1,000` J).
+pub const MEKATOOL_BASE_ATTACK_COST: i64 = 1_000i64
+
+/// Mining speed returned when the MekaTool lacks power (`< MEKATOOL_BASE_MINE_COST`).
+pub const MEKATOOL_UNPOWERED_SPEED: f32 = 1.0f32
+
+/// Base powered mining speed with `EXCAVATION_ESCALATION` off or absent.
+pub const MEKATOOL_BASE_SPEED: f32 = 4.0f32
+
+/// Base melee attack damage when unpowered or with `ATTACK_AMPLIFICATION` off or absent.
+pub const MEKATOOL_BASE_ATTACK: f32 = 4.0f32
+
+/// Outer `save.encode_blob` schema fingerprint for serialized `MekaToolState` blobs (`"MEKMKT01"`).
+pub const MEKATOOL_SCHEMA_HASH: u64 = 0x4D45_4B4D_4B54_3031u64
+
+/// Schema version stored inside persisted `MekaToolState` blobs.
+pub const MEKATOOL_SCHEMA_VERSION: u32 = 1u32
+
+priv const MT_BLOB_MAGIC: u32 = 0x3154_4B4Du32
+priv const MT_BLOB_PAYLOAD_BYTES: u64 = 40u64
+
+priv fn mt_mod_bit(mod_id: u8) -> u16 {
+    1u16 << mod_id.to_u16()
+}
+
+priv fn mt_min_u8(a: u8, b: u8) -> u8 {
+    if a < b { a } else { b }
+}
+
+priv fn mt_both_drop_mods_enabled(t: MekaToolState) -> bool {
+    let silk: bool = t.modules[SILK_TOUCH.to_u64()] > 0u8
+        && (t.enabled_mask & mt_mod_bit(SILK_TOUCH)) != 0u16
+    let fort: bool = t.modules[FORTUNE.to_u64()] > 0u8
+        && (t.enabled_mask & mt_mod_bit(FORTUNE)) != 0u16
+    silk && fort
+}
+
+/// Returns the maximum installable unit count for `mod_id` (`0` for unknown/reserved IDs).
+pub fn mekatool_module_max_installed(mod_id: u8) -> u8 {
+    if mod_id == ENERGY_UNIT {
+        MEKATOOL_MAX_ENERGY_UNITS
+    } else if mod_id == EXCAVATION_ESCALATION || mod_id == ATTACK_AMPLIFICATION
+        || mod_id == VEIN_MINING || mod_id == BLASTING
+    {
+        4u8
+    } else if mod_id == FORTUNE {
+        3u8
+    } else if mod_id == SILK_TOUCH || mod_id == TELEPORTATION || mod_id == SHEARING
+        || mod_id == FARMING || mod_id == COLOR_MODULATION
+    {
+        1u8
+    } else {
+        0u8
+    }
+}
+
+/// Compact, copyable state of a modular MekaTool.
+@derive(Copy, Eq)
+pub struct MekaToolState {
+    /// Stored electrical energy in Joules (`0..=max_energy`).
+    pub energy: i64
+    /// Installed unit counts indexed by module ID (`0..16`).
+    pub modules: [u8; 16]
+    /// Bitmask of enabled modules (`bit i` set when module `i` is enabled).
+    pub enabled_mask: u16
+    /// Selected excavation escalation tier (`0..=4`, clamped to installed level on evaluation).
+    pub mode_excavation: u8
+    /// Selected attack amplification tier (`0..=4`, clamped to installed level on evaluation).
+    pub mode_attack: u8
+}
+
+/// Creates a new uncharged `MekaToolState` with no modules installed.
+pub fn MekaToolState.new() -> MekaToolState {
+    MekaToolState {
+        energy: 0i64
+        modules: [0u8; 16]
+        enabled_mask: 0u16
+        mode_excavation: 0u8
+        mode_attack: 0u8
+    }
+}
+
+/// Returns `true` when `mod_id` is valid, installed (`count > 0`), and its bit is set in `enabled_mask`.
+pub fn MekaToolState.is_enabled(t: MekaToolState, mod_id: u8) -> bool {
+    if mod_id > MEKATOOL_MAX_MODULE_ID {
+        return false
+    }
+    t.modules[mod_id.to_u64()] > 0u8 && (t.enabled_mask & mt_mod_bit(mod_id)) != 0u16
+}
+
+/// Returns the exact maximum energy capacity in Joules (`16 MJ * 2^min(ENERGY_UNIT, 8)`).
+pub fn MekaToolState.max_energy(t: MekaToolState) -> i64 {
+    let units: u8 = mt_min_u8(t.modules[ENERGY_UNIT.to_u64()], MEKATOOL_MAX_ENERGY_UNITS)
+    (MEKATOOL_BASE_ENERGY_CAP.to_u64() << units.to_u64()).to_i64()
+}
+
+/// Adds up to `amount` Joules to `t`, returning the Joules actually accepted.
+pub fn MekaToolState.charge(mut t: MekaToolState, amount: i64) -> i64 {
+    let cap: i64 = MekaToolState.max_energy(t)
+    if amount <= 0i64 || t.energy >= cap {
+        return 0i64
+    }
+    let room: i64 = cap - t.energy
+    let add: i64 = if amount < room { amount } else { room }
+    t.energy += add
+    add
+}
+
+/// Atomically consumes `amount` Joules from `t`.
+///
+/// Returns `true` when `amount >= 0` and `t.energy >= amount`; otherwise leaves `t.energy`
+/// unchanged and returns `false`.
+pub fn MekaToolState.consume_energy(mut t: MekaToolState, amount: i64) -> bool {
+    if amount < 0i64 || t.energy < amount {
+        return false
+    }
+    t.energy -= amount
+    true
+}
+
+/// Checks Silk Touch vs Fortune mutual exclusion before enabling `target_mod`.
+///
+/// - When `target_mod == SILK_TOUCH`: returns `true` only if `FORTUNE` is not enabled.
+/// - When `target_mod == FORTUNE`: returns `true` only if `SILK_TOUCH` is not enabled.
+/// - For any other `target_mod`: returns `true` only when `SILK_TOUCH` and `FORTUNE` are not both
+///   simultaneously enabled in `t`.
+pub fn can_silk_vs_fortune(t: MekaToolState, target_mod: u8) -> bool {
+    if target_mod == SILK_TOUCH {
+        !MekaToolState.is_enabled(t, FORTUNE)
+    } else if target_mod == FORTUNE {
+        !MekaToolState.is_enabled(t, SILK_TOUCH)
+    } else {
+        !mt_both_drop_mods_enabled(t)
+    }
+}
+
+/// Associated wrapper around `can_silk_vs_fortune`.
+pub fn MekaToolState.can_silk_vs_fortune(t: MekaToolState, target_mod: u8) -> bool {
+    can_silk_vs_fortune(t, target_mod)
+}
+
+/// Returns `true` when `SILK_TOUCH` is actively applied (false if `FORTUNE` is also forced on).
+pub fn MekaToolState.silk_touch_active(t: MekaToolState) -> bool {
+    MekaToolState.is_enabled(t, SILK_TOUCH) && !mt_both_drop_mods_enabled(t)
+}
+
+/// Returns the active Fortune level (`0..=3`, or `0` if `SILK_TOUCH` is also forced on).
+pub fn MekaToolState.fortune_level(t: MekaToolState) -> u8 {
+    if !MekaToolState.is_enabled(t, FORTUNE) || mt_both_drop_mods_enabled(t) {
+        return 0u8
+    }
+    mt_min_u8(t.modules[FORTUNE.to_u64()], 3u8)
+}
+
+/// Installs up to `count` units of `mod_id` into `t`, returning the number actually added.
+///
+/// Newly installed modules are enabled automatically unless enabling `mod_id` would violate
+/// Silk Touch vs Fortune mutual exclusion (in which case the module is installed disabled).
+pub fn MekaToolState.install_module(mut t: MekaToolState, mod_id: u8, count: u8) -> u8 {
+    let cap: u8 = mekatool_module_max_installed(mod_id)
+    if cap == 0u8 || count == 0u8 {
+        return 0u8
+    }
+    let idx: u64 = mod_id.to_u64()
+    let cur: u8 = mt_min_u8(t.modules[idx], cap)
+    let room: u8 = cap - cur
+    let add: u8 = mt_min_u8(count, room)
+    if add == 0u8 {
+        return 0u8
+    }
+    t.modules[idx] = cur + add
+    if cur == 0u8 && can_silk_vs_fortune(t, mod_id) {
+        t.enabled_mask = t.enabled_mask | mt_mod_bit(mod_id)
+    }
+    if mod_id == EXCAVATION_ESCALATION && t.mode_excavation > t.modules[idx] {
+        t.mode_excavation = t.modules[idx]
+    } else if mod_id == ATTACK_AMPLIFICATION && t.mode_attack > t.modules[idx] {
+        t.mode_attack = t.modules[idx]
+    }
+    add
+}
+
+/// Removes up to `count` units of `mod_id` from `t`, returning the number actually removed.
+///
+/// Clears the `enabled_mask` bit when the installed count drops to `0`, clamps excavation/attack
+/// modes to the remaining installed units, and clamps `energy` to the updated `max_energy`.
+pub fn MekaToolState.remove_module(mut t: MekaToolState, mod_id: u8, count: u8) -> u8 {
+    if mod_id > MEKATOOL_MAX_MODULE_ID || count == 0u8 {
+        return 0u8
+    }
+    let idx: u64 = mod_id.to_u64()
+    let cur: u8 = t.modules[idx]
+    let rem: u8 = mt_min_u8(count, cur)
+    if rem == 0u8 {
+        return 0u8
+    }
+    let next: u8 = cur - rem
+    t.modules[idx] = next
+    if next == 0u8 {
+        t.enabled_mask = t.enabled_mask & (~mt_mod_bit(mod_id))
+    }
+    if mod_id == EXCAVATION_ESCALATION && t.mode_excavation > next {
+        t.mode_excavation = next
+    } else if mod_id == ATTACK_AMPLIFICATION && t.mode_attack > next {
+        t.mode_attack = next
+    } else if mod_id == ENERGY_UNIT {
+        let cap: i64 = MekaToolState.max_energy(t)
+        if t.energy > cap {
+            t.energy = cap
+        }
+    }
+    rem
+}
+
+/// Enables or disables `mod_id`, enforcing Silk Touch vs Fortune mutual exclusion.
+///
+/// Returns `false` when `mod_id` is invalid, not installed, or conflicts with the opposite
+/// drop-override module (`SILK_TOUCH` <-> `FORTUNE`).
+pub fn MekaToolState.set_module_enabled(mut t: MekaToolState, mod_id: u8, enabled: bool) -> bool {
+    if mod_id > MEKATOOL_MAX_MODULE_ID || t.modules[mod_id.to_u64()] == 0u8 {
+        return false
+    }
+    if enabled {
+        if !can_silk_vs_fortune(t, mod_id) {
+            return false
+        }
+        t.enabled_mask = t.enabled_mask | mt_mod_bit(mod_id)
+    } else {
+        t.enabled_mask = t.enabled_mask & (~mt_mod_bit(mod_id))
+    }
+    true
+}
+
+/// Sets `mode_excavation`, clamping to the installed `EXCAVATION_ESCALATION` count (`0..=4`).
+pub fn MekaToolState.set_excavation_mode(mut t: MekaToolState, mode: u8) -> u8 {
+    let installed: u8 = mt_min_u8(t.modules[EXCAVATION_ESCALATION.to_u64()], 4u8)
+    let clamped: u8 = mt_min_u8(mode, installed)
+    t.mode_excavation = clamped
+    clamped
+}
+
+/// Sets `mode_attack`, clamping to the installed `ATTACK_AMPLIFICATION` count (`0..=4`).
+pub fn MekaToolState.set_attack_mode(mut t: MekaToolState, mode: u8) -> u8 {
+    let installed: u8 = mt_min_u8(t.modules[ATTACK_AMPLIFICATION.to_u64()], 4u8)
+    let clamped: u8 = mt_min_u8(mode, installed)
+    t.mode_attack = clamped
+    clamped
+}
+
+/// Returns the active mining speed (`1.0` when unpowered; `4 / 16 / 32 / 64 / 128` for levels `0..=4`).
+///
+/// Strictly zero-allocation and total across arbitrary `MekaToolState` values.
+pub fn MekaToolState.mining_speed(t: MekaToolState) -> f32 {
+    if t.energy < MEKATOOL_BASE_MINE_COST {
+        return MEKATOOL_UNPOWERED_SPEED
+    }
+    if !MekaToolState.is_enabled(t, EXCAVATION_ESCALATION) {
+        return MEKATOOL_BASE_SPEED
+    }
+    let installed: u8 = mt_min_u8(t.modules[EXCAVATION_ESCALATION.to_u64()], 4u8)
+    let lvl: u8 = mt_min_u8(t.mode_excavation, installed)
+    if lvl == 1u8 {
+        16.0f32
+    } else if lvl == 2u8 {
+        32.0f32
+    } else if lvl == 3u8 {
+        64.0f32
+    } else if lvl >= 4u8 {
+        128.0f32
+    } else {
+        MEKATOOL_BASE_SPEED
+    }
+}
+
+/// Returns the active melee base damage (`4` unpowered/off; `8 / 16 / 24 / 32` for levels `1..=4`).
+///
+/// Strictly zero-allocation and total across arbitrary `MekaToolState` values.
+pub fn MekaToolState.attack_damage(t: MekaToolState) -> f32 {
+    if t.energy < MEKATOOL_BASE_ATTACK_COST {
+        return MEKATOOL_BASE_ATTACK
+    }
+    if !MekaToolState.is_enabled(t, ATTACK_AMPLIFICATION) {
+        return MEKATOOL_BASE_ATTACK
+    }
+    let installed: u8 = mt_min_u8(t.modules[ATTACK_AMPLIFICATION.to_u64()], 4u8)
+    let lvl: u8 = mt_min_u8(t.mode_attack, installed)
+    if lvl == 1u8 {
+        8.0f32
+    } else if lvl == 2u8 {
+        16.0f32
+    } else if lvl == 3u8 {
+        24.0f32
+    } else if lvl >= 4u8 {
+        32.0f32
+    } else {
+        MEKATOOL_BASE_ATTACK
+    }
+}
+
+/// Returns the `combat.TOOL_*` bitmask covered by `t` (always pickaxe/axe/shovel/sword, plus
+/// shears when `SHEARING` is enabled and hoe when `FARMING` is enabled).
+pub fn MekaToolState.tool_kind_mask(t: MekaToolState) -> u32 {
+    let mask: u32 = combat.TOOL_PICKAXE | combat.TOOL_AXE | combat.TOOL_SHOVEL | combat.TOOL_SWORD
+    if MekaToolState.is_enabled(t, SHEARING) {
+        mask = mask | combat.TOOL_SHEARS
+    }
+    if MekaToolState.is_enabled(t, FARMING) {
+        mask = mask | combat.TOOL_HOE
+    }
+    mask
+}
+
+/// Checks whether `t` can harvest a block using `combat.can_harvest` at Netherite harvest tier.
+pub fn MekaToolState.can_harvest_block(
+    t: MekaToolState,
+    block_tool_mask: u32,
+    block_min_tier: u8,
+    requires_tool: bool,
+) -> bool {
+    combat.can_harvest(
+        MekaToolState.tool_kind_mask(t),
+        combat.TIER_NETHERITE,
+        block_tool_mask,
+        block_min_tier,
+        requires_tool,
+    )
+}
+
+/// Computes block-breaking progress per tick via `combat.mining_progress_per_tick`.
+pub fn MekaToolState.mining_progress(
+    t: MekaToolState,
+    hardness: f32,
+    haste_lvl: u32,
+    fatigue_lvl: u32,
+    can_harvest_ok: bool,
+) -> f32 {
+    combat.mining_progress_per_tick(
+        hardness,
+        MekaToolState.mining_speed(t),
+        0u32,
+        haste_lvl,
+        fatigue_lvl,
+        can_harvest_ok,
+        false,
+        false,
+        true,
+    )
+}
+
+/// Computes exact break ticks for a block via `combat.break_ticks`.
+pub fn MekaToolState.break_ticks(
+    t: MekaToolState,
+    hardness: f32,
+    haste_lvl: u32,
+    can_harvest_ok: bool,
+) -> i32 {
+    combat.break_ticks(
+        hardness,
+        MekaToolState.mining_speed(t),
+        0u32,
+        haste_lvl,
+        0u32,
+        can_harvest_ok,
+        false,
+        false,
+        true,
+    )
+}
+
+/// Computes scaled melee hit damage (cooldown, crit, Strength, Weakness) via `combat.attack_damage`.
+pub fn MekaToolState.melee_damage(
+    t: MekaToolState,
+    cooldown01: f32,
+    is_crit: bool,
+    strength_lvl: u32,
+    weakness_lvl: u32,
+) -> f32 {
+    combat.attack_damage(
+        MekaToolState.attack_damage(t),
+        cooldown01,
+        is_crit,
+        0.0f32,
+        strength_lvl,
+        weakness_lvl,
+        false,
+    )
+}
+
+/// Encodes `t` into an authenticated `save` `MSAV1` blob (CRC-32 + BLAKE3-256).
+pub fn MekaToolState.encode_blob(t: MekaToolState) -> Vec<u8> fails { save.SaveError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MT_BLOB_PAYLOAD_BYTES)
+    out.push_u32_le(MT_BLOB_MAGIC)
+    out.push_u32_le(MEKATOOL_SCHEMA_VERSION)
+    out.push_u64_le(t.energy.to_u64())
+    let i: u64 = 0u64
+    while i < MEKATOOL_MODULE_SLOTS {
+        out.push_byte(t.modules[i])
+        i += 1u64
+    }
+    out.push_u16_le(t.enabled_mask)
+    out.push_byte(t.mode_excavation)
+    out.push_byte(t.mode_attack)
+    out.push_u32_le(0u32)
+    let payload: Vec<u8> = std.bytes.Bytes.into_vec(move out)
+    save.try_encode_blob(MEKATOOL_SCHEMA_HASH, MEKATOOL_SCHEMA_VERSION, payload.view_of(), false)?
+}
+
+/// Decodes and validates a `MekaToolState` snapshot produced by `MekaToolState.encode_blob`.
+///
+/// Rejects out-of-range module counts, reserved non-zero slots, simultaneous `SILK_TOUCH` and
+/// `FORTUNE` enablement, out-of-range modes, and energy outside `0..=max_energy`.
+pub fn MekaToolState.decode_blob(raw: [u8]) -> MekaToolState fails { save.SaveError } {
+    let blob: save.DecodedBlob = save.decode_blob(raw, MT_BLOB_PAYLOAD_BYTES.to_u32())?
+    if blob.schema_hash != MEKATOOL_SCHEMA_HASH {
+        fail save.SaveError.BadMagic
+    }
+    if blob.schema_version != MEKATOOL_SCHEMA_VERSION {
+        fail save.SaveError.UnsupportedVersion
+    }
+    let p: [u8] = blob.payload.view_of()
+    if p.len() != MT_BLOB_PAYLOAD_BYTES {
+        fail save.SaveError.BadHeader
+    }
+    if std.bytes.load_u32_le(p, 0u64) != MT_BLOB_MAGIC {
+        fail save.SaveError.BadMagic
+    }
+    if std.bytes.load_u32_le(p, 4u64) != MEKATOOL_SCHEMA_VERSION {
+        fail save.SaveError.UnsupportedVersion
+    }
+    let energy: i64 = std.bytes.load_u64_le(p, 8u64).to_i64()
+    let mods: [u8; 16] = [0u8; 16]
+    let i: u64 = 0u64
+    while i < MEKATOOL_MODULE_SLOTS {
+        let cnt: u8 = p[16u64 + i]
+        let cap: u8 = mekatool_module_max_installed(i.to_u8())
+        if cnt > cap {
+            fail save.SaveError.BadHeader
+        }
+        mods[i] = cnt
+        i += 1u64
+    }
+    let enabled_mask: u16 = std.bytes.load_u16_le(p, 32u64)
+    let mode_exc: u8 = p[34u64]
+    let mode_atk: u8 = p[35u64]
+    if std.bytes.load_u32_le(p, 36u64) != 0u32 {
+        fail save.SaveError.BadHeader
+    }
+    if mode_exc > mods[EXCAVATION_ESCALATION.to_u64()] || mode_atk > mods[ATTACK_AMPLIFICATION.to_u64()] {
+        fail save.SaveError.BadHeader
+    }
+    let state: MekaToolState = MekaToolState {
+        energy: energy
+        modules: mods
+        enabled_mask: enabled_mask
+        mode_excavation: mode_exc
+        mode_attack: mode_atk
+    }
+    let cap: i64 = MekaToolState.max_energy(state)
+    if energy < 0i64 || energy > cap || mt_both_drop_mods_enabled(state) {
+        fail save.SaveError.BadHeader
+    }
+    state
+}
