@@ -782,7 +782,7 @@ pub const TV20_MAT_ALPHA_HALF: u8 = 2u8 << 6u8
 /// `material_bits` alpha preset `3`: `0.004` (`translucent`).
 pub const TV20_MAT_ALPHA_TINY: u8 = 3u8 << 6u8
 
-priv const MT_GL_ELEMENT_ARRAY_BUFFER: u32 = 0x8893u32
+priv const MT_GL_ARRAY_BUFFER: u32 = 0x8892u32
 priv const MT_GL_STATIC_DRAW: u32 = 0x88E4u32
 priv const MT_GL_TRIANGLES: u32 = 0x0004u32
 priv const MT_INT32_MAX_U32: u32 = 0x7FFF_FFFFu32
@@ -1362,7 +1362,10 @@ pub fn SharedQuadEbo.new() -> SharedQuadEbo {
 }
 
 /// Allocates and uploads a shared quad EBO for `quad_count` quads (`index_bytes` must be `2`
-/// or `4`) using a `4 KiB` stack staging buffer (zero heap allocations). Replaces any prior EBO.
+/// or `4`) using a `4 KiB` stack staging buffer (zero heap allocations). Uploads via
+/// `GL_ARRAY_BUFFER` inside a `save_state`/`restore_state` scope (never
+/// `GL_ELEMENT_ARRAY_BUFFER`) so initialization remains valid when VAO `0` is bound in
+/// OpenGL Core profiles (such as macOS GL 4.1 Core). Replaces any prior EBO.
 pub fn SharedQuadEbo.init_gpu(
     mut ebo: SharedQuadEbo,
     quad_count: u32,
@@ -1405,7 +1408,7 @@ pub fn SharedQuadEbo.init_gpu(
         }
         gl_api.GlDispatch.update_buffer(
             buf,
-            MT_GL_ELEMENT_ARRAY_BUFFER,
+            MT_GL_ARRAY_BUFFER,
             q.to_u64() * stride,
             scratch[0u64..bytes],
         )
@@ -1639,9 +1642,9 @@ pub struct MdiCommandEncoder {
     pub cmd_facings: Vec<u8>,
     /// Contiguous per-`(region_id, render_pass)` multi-draw batches.
     pub batches: Vec<MdiDrawBatch>,
-    /// Starting batch index for each of the 4 passes (`PassDistanceFacing` CSR offset).
+    /// Starting batch index for each of the 4 passes (`PassDistanceFacing` CSR offset; `0` for `RegionPassFacing`).
     pub pass_batch_start: [u32; 4],
-    /// Number of batches belonging to each of the 4 passes (`0..=3`).
+    /// Contiguous batch count for each of the 4 passes (`PassDistanceFacing` only; `0` for `RegionPassFacing`).
     pub pass_batch_count: [u32; 4],
     /// Per-frame telemetry from the most recent `encode`.
     pub stats: MdiFrameStats,
@@ -1708,6 +1711,15 @@ priv fn mt_bucket_sort_key(inp: MdiSectionBucketInput, mode: MdiSortMode) -> u64
 /// Drops invalid inputs (`quad_count == 0`, `render_pass >= 4`, `facing >= 7`, or count overflow).
 /// Performs strictly zero heap allocations.
 @budget(max_heap_allocs: 0)
+priv fn mt_reset_encoder(mut enc: MdiCommandEncoder) {
+    enc.cmd_count = 0u32
+    enc.batch_count = 0u32
+    enc.pass_batch_start = [0u32; 4]
+    enc.pass_batch_count = [0u32; 4]
+    enc.stats = MdiFrameStats.new()
+}
+
+@budget(max_heap_allocs: 0)
 pub fn MdiCommandEncoder.encode(
     mut enc: MdiCommandEncoder,
     inputs: [MdiSectionBucketInput],
@@ -1716,10 +1728,7 @@ pub fn MdiCommandEncoder.encode(
     vram_used_bytes: u64,
     vram_capacity_bytes: u64,
 ) -> MdiFrameStats {
-    enc.cmd_count = 0u32
-    enc.batch_count = 0u32
-    enc.pass_batch_start = [0u32; 4]
-    enc.pass_batch_count = [0u32; 4]
+    mt_reset_encoder(mut enc)
 
     let st: MdiFrameStats = MdiFrameStats {
         regions_tested: cull_stats.regions_tested,
@@ -1896,17 +1905,25 @@ pub fn MdiCommandEncoder.encode(
         enc.batch_count += 1u32
     }
 
-    let seen_pass: [bool; 4] = [false; 4]
-    let bi2: u64 = 0u64
-    let bn: u64 = enc.batch_count.to_u64()
-    while bi2 < bn {
-        let p: u64 = enc.batches[bi2].render_pass.to_u64()
-        if !seen_pass[p] {
-            seen_pass[p] = true
-            enc.pass_batch_start[p] = bi2.to_u32()
-        }
-        enc.pass_batch_count[p] += 1u32
-        bi2 += 1u64
+    match mode {
+        .PassDistanceFacing => {
+            let seen_pass: [bool; 4] = [false; 4]
+            let bi2: u64 = 0u64
+            let bn: u64 = enc.batch_count.to_u64()
+            while bi2 < bn {
+                let p: u64 = enc.batches[bi2].render_pass.to_u64()
+                if !seen_pass[p] {
+                    seen_pass[p] = true
+                    enc.pass_batch_start[p] = bi2.to_u32()
+                }
+                enc.pass_batch_count[p] += 1u32
+                bi2 += 1u64
+            }
+        },
+        .RegionPassFacing => {
+            // Region-first sorting can interleave a pass across disjoint slices,
+            // so leave pass_batch_start and pass_batch_count at (0, 0).
+        },
     }
 
     st.draw_calls_mdi = enc.batch_count
@@ -1916,7 +1933,11 @@ pub fn MdiCommandEncoder.encode(
     st
 }
 
-/// Returns the `(first_batch, batch_count)` range inside `enc.batches` for `pass`.
+/// Returns the contiguous `(first_batch, batch_count)` range inside `enc.batches` for `pass`.
+///
+/// Restricted to pass-first `MdiSortMode.PassDistanceFacing`. After `MdiSortMode.RegionPassFacing`
+/// (where a single pass can span disjoint region slices), returns `(0, 0)` so callers never
+/// draw an interleaved pass; iterate `enc.batches[0..enc.batch_count]` and filter `render_pass`.
 pub fn MdiCommandEncoder.pass_batch_range(
     enc: MdiCommandEncoder,
     pass: TerrainRenderPass,
@@ -2021,6 +2042,7 @@ pub fn build_mdi_terrain_frame(
         || bucket_base_verts.len() < total_sec * 28u64
         || bucket_first_indices.len() < total_sec * 28u64
     {
+        mt_reset_encoder(mut enc)
         return MdiFrameStats.new()
     }
     let cs: CullStats = CaveGraphCuller.cull(
