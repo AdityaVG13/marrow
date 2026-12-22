@@ -366,12 +366,65 @@ priv fn fuse_dir_provides_id(cand_dir: str, dep_id: str) -> bool needs { std.sys
     }
 }
 
-priv fn fuse_index_workspace_manifests(sdk_root: str, mut id_to_dir: Map<str, str>) needs { std.sys.Fs } {
+priv fn fuse_sibling_member_rank(mrel: str) -> u8 {
+    if mrel.starts_with("mods/") {
+        0u8
+    } else if mrel.starts_with("examples/") {
+        1u8
+    } else if mrel.starts_with("kits/") {
+        2u8
+    } else {
+        255u8
+    }
+}
+
+priv fn fuse_insert_ranked_manifest_id(
+    key: str,
+    cand_dir: str,
+    rank: u8,
+    mut id_to_dir: Map<str, str>,
+    mut id_to_rank: Map<str, u8>,
+) {
+    if key.len() == 0u64 {
+        return
+    }
+    let replace: bool = match id_to_rank.lookup(key) {
+        .Some(prev) => rank < prev,
+        .None => true,
+    }
+    if replace {
+        id_to_dir.insert(key.clone(), cand_dir.clone())
+        id_to_rank.insert(key.clone(), rank)
+    }
+}
+
+priv fn fuse_find_direct_sibling_dir(sdk_root: str, dep_id: str) -> str needs { std.sys.Fs } {
+    if !is_confined_rel_file_path(dep_id) {
+        return ""
+    }
+    let roots: Vec<str> = ["mods", "examples", "kits"]
+    let ri: u64 = 0u64
+    while ri < roots.len() {
+        let direct_dir: str = pjoin(pjoin(sdk_root, roots[ri]), dep_id)
+        if fs_exists(pjoin(direct_dir, "marrow.blood")) && fuse_dir_provides_id(direct_dir, dep_id) {
+            return direct_dir
+        }
+        ri += 1u64
+    }
+    ""
+}
+
+priv fn fuse_index_workspace_manifests(
+    sdk_root: str,
+    mut id_to_dir: Map<str, str>,
+    mut sibling_id_to_dir: Map<str, str>,
+) needs { std.sys.Fs } {
     let .Some(ws_raw) = fs_read_text(pjoin(sdk_root, "workspace.blood")) else {
         return
     }
     let members: Vec<str> = doc_parse_workspace_members(strip_utf8_bom(ws_raw))
     members.sort()
+    let sibling_ranks: Map<str, u8> = Map.new<str, u8>()
     let i: u64 = 0u64
     while i < members.len() {
         let mrel: str = doc_normalize_path(members[i])
@@ -379,14 +432,21 @@ priv fn fuse_index_workspace_manifests(sdk_root: str, mut id_to_dir: Map<str, st
             let cand_dir: str = pjoin(sdk_root, mrel)
             if fs_read_text(pjoin(cand_dir, "marrow.blood")) is .Some(src) {
                 if tree_parse_manifest_opt(src) is .Some(parsed) {
+                    let srank: u8 = fuse_sibling_member_rank(mrel)
                     if parsed.id.len() > 0u64 && id_to_dir.lookup(parsed.id) is .None {
                         id_to_dir.insert(parsed.id.clone(), cand_dir.clone())
+                    }
+                    if srank < 255u8 {
+                        fuse_insert_ranked_manifest_id(parsed.id, cand_dir, srank, mut sibling_id_to_dir, mut sibling_ranks)
                     }
                     let pi: u64 = 0u64
                     while pi < parsed.provides.len() {
                         let tok: str = parsed.provides[pi]
                         if tok.len() > 0u64 && id_to_dir.lookup(tok) is .None {
                             id_to_dir.insert(tok.clone(), cand_dir.clone())
+                        }
+                        if srank < 255u8 {
+                            fuse_insert_ranked_manifest_id(tok, cand_dir, srank, mut sibling_id_to_dir, mut sibling_ranks)
                         }
                         pi += 1u64
                     }
@@ -419,28 +479,44 @@ priv fn fuse_resolve_sdk_manifest_deps(
 
     let ws_indexed: bool = false
     let ws_id_to_dir: Map<str, str> = Map.new<str, str>()
+    let ws_sibling_id_to_dir: Map<str, str> = Map.new<str, str>()
     let mi: u64 = 0u64
     while mi < mods.len() {
         let deps_n: u64 = mods[mi].deps.len()
         let di: u64 = 0u64
         while di < deps_n {
             let dep_id: str = mods[mi].deps[di].id.clone()
-            if have_ids.lookup(dep_id) is .None && manifest.is_safe_pkg_id(dep_id) && dep_id.starts_with("marrow/") {
-                let rel: str = dep_id[7u64..dep_id.len()].clone()
+            let is_marrow: bool = dep_id.starts_with("marrow/")
+            let is_bare: bool = !is_marrow && !dep_id.contains("/")
+            if have_ids.lookup(dep_id) is .None && manifest.is_safe_pkg_id(dep_id) && (is_marrow || is_bare) {
                 let matched_dir: str = ""
-                if is_confined_rel_file_path(rel) {
-                    let direct_dir: str = pjoin(sdk_root, rel)
-                    if fs_exists(pjoin(direct_dir, "marrow.blood")) && fuse_dir_provides_id(direct_dir, dep_id) {
-                        matched_dir = move direct_dir
+                if is_marrow {
+                    let rel: str = dep_id[7u64..dep_id.len()].clone()
+                    if is_confined_rel_file_path(rel) {
+                        let direct_dir: str = pjoin(sdk_root, rel)
+                        if fs_exists(pjoin(direct_dir, "marrow.blood")) && fuse_dir_provides_id(direct_dir, dep_id) {
+                            matched_dir = move direct_dir
+                        }
                     }
-                }
-                if matched_dir.len() == 0u64 {
-                    if !ws_indexed {
-                        ws_indexed = true
-                        fuse_index_workspace_manifests(sdk_root, mut ws_id_to_dir)
+                    if matched_dir.len() == 0u64 {
+                        if !ws_indexed {
+                            ws_indexed = true
+                            fuse_index_workspace_manifests(sdk_root, mut ws_id_to_dir, mut ws_sibling_id_to_dir)
+                        }
+                        if ws_id_to_dir.lookup(dep_id) is .Some(found_dir) {
+                            matched_dir = found_dir.clone()
+                        }
                     }
-                    if ws_id_to_dir.lookup(dep_id) is .Some(found_dir) {
-                        matched_dir = found_dir.clone()
+                } else {
+                    matched_dir = fuse_find_direct_sibling_dir(sdk_root, dep_id)
+                    if matched_dir.len() == 0u64 {
+                        if !ws_indexed {
+                            ws_indexed = true
+                            fuse_index_workspace_manifests(sdk_root, mut ws_id_to_dir, mut ws_sibling_id_to_dir)
+                        }
+                        if ws_sibling_id_to_dir.lookup(dep_id) is .Some(found_dir) {
+                            matched_dir = found_dir.clone()
+                        }
                     }
                 }
                 if matched_dir.len() > 0u64 {
@@ -2240,5 +2316,111 @@ test "cli_fuse_bin_tables_dir_and_compiled_sections" {
         let staged_ws: str = fuse_workspace_dir("lock", "1.21.1", 42u64)
         assert staged_ws.contains("marrow-stage-fuse-")
         assert !staged_ws.contains(".marrow-fuse")
+    }
+}
+
+test "cli_fuse_resolves_bare_sibling_manifest_ids_and_provides" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemClock } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-fuse-sibling-unit-tmp")
+        fs_remove_tree_quiet(base)
+        defer { fs_remove_tree_quiet(base) }
+
+        let ws: str = pjoin(base, "ws")
+        let rels: Vec<str> = sdk_stage_rel_dirs()
+        let ws_members: Vec<str> = Vec.new<str>()
+        let ri: u64 = 0u64
+        while ri < rels.len() {
+            assert fs_write_text(pjoin(pjoin(ws, rels[ri]), "package.blood"), "Package { name: \"s_${ri}\" caps: [] }\n")
+            ws_members.push(rels[ri].clone())
+            ri += 1u64
+        }
+
+        // Umbrella pack depending on bare sibling id in mods/*, bare id in examples/*,
+        // transitive provides token in kits/*, and priority override (mods/* beats examples/*).
+        assert fs_write_text(
+            pjoin(ws, "mods/badopt/marrow.blood"),
+            "Mod {\n    id: \"badopt\"\n    name: \"BadOpt\"\n    version: \"0.1.0\"\n    side: .Client\n    mc: [\"1.21.1\"]\n    caps: []\n    hooks: []\n    deps: []\n}\n",
+        )
+        assert fs_write_text(
+            pjoin(ws, "mods/dup_id/marrow.blood"),
+            "Mod {\n    id: \"dup_id\"\n    name: \"DupFromMods\"\n    version: \"2.0.0\"\n    side: .Both\n    mc: [\"1.21.1\"]\n    caps: []\n    hooks: []\n    deps: []\n}\n",
+        )
+        assert fs_write_text(
+            pjoin(ws, "examples/dup_id/marrow.blood"),
+            "Mod {\n    id: \"dup_id\"\n    name: \"DupFromExamples\"\n    version: \"1.0.0\"\n    side: .Both\n    mc: [\"1.21.1\"]\n    caps: []\n    hooks: []\n    deps: []\n}\n",
+        )
+        assert fs_write_text(
+            pjoin(ws, "examples/probe/marrow.blood"),
+            "Mod {\n    id: \"probe\"\n    name: \"Probe\"\n    version: \"0.1.0\"\n    side: .Client\n    mc: [\"1.21.1\"]\n    caps: []\n    hooks: []\n    deps: [\"shared_kit_alias\"]\n}\n",
+        )
+        assert fs_write_text(
+            pjoin(ws, "kits/custom_dir/marrow.blood"),
+            "Kit {\n    id: \"marrow/kits/custom_dir\"\n    name: \"CustomKit\"\n    version: \"0.1.0\"\n    side: .Client\n    mc: [\"1.21.1\"]\n    caps: []\n    hooks: []\n    provides: [\"shared_kit_alias\"]\n    deps: []\n}\n",
+        )
+        assert fs_write_text(
+            pjoin(ws, "packages/internal_only/marrow.blood"),
+            "Library {\n    id: \"internal_only\"\n    name: \"Internal\"\n    version: \"0.1.0\"\n    side: .Both\n    mc: [\"1.21.1\"]\n    caps: []\n    hooks: []\n    deps: []\n}\n",
+        )
+        let umbrella_dir: str = pjoin(ws, "mods/vessel")
+        assert fs_write_text(
+            pjoin(umbrella_dir, "marrow.blood"),
+            "Pack {\n    id: \"vessel\"\n    name: \"Vessel\"\n    version: \"0.1.0\"\n    side: .Both\n    mc: [\"1.21.1\"]\n    caps: []\n    hooks: []\n    deps: [\"badopt\", \"probe\", \"dup_id\"]\n}\n",
+        )
+        let internal_user_dir: str = pjoin(ws, "mods/uses_internal")
+        assert fs_write_text(
+            pjoin(internal_user_dir, "marrow.blood"),
+            "Mod {\n    id: \"uses_internal\"\n    name: \"UsesInternal\"\n    version: \"0.1.0\"\n    side: .Both\n    mc: [\"1.21.1\"]\n    caps: []\n    hooks: []\n    deps: [\"internal_only\"]\n}\n",
+        )
+        ws_members.push("examples/dup_id")
+        ws_members.push("examples/probe")
+        ws_members.push("kits/custom_dir")
+        ws_members.push("mods/badopt")
+        ws_members.push("mods/dup_id")
+        ws_members.push("mods/vessel")
+        ws_members.push("mods/uses_internal")
+        ws_members.push("packages/internal_only")
+        assert write_workspace_blood(ws, ws_members)
+
+        let fake_bmod: [u8; 4] = [0x42u8, 0x4Du8, 0x4Fu8, 0x44u8]
+        match assemble_compiled_clot_with_sdk(umbrella_dir, "1.21.1", ws, false, false, fake_bmod) {
+            .Ok { value } => {
+                assert value.summary.mod_count == 5u64
+                assert value.summary.lock_text.contains("vessel")
+                assert value.summary.lock_text.contains("badopt")
+                assert value.summary.lock_text.contains("probe")
+                assert value.summary.lock_text.contains("marrow/kits/custom_dir")
+                assert value.summary.lock_text.contains("2.0.0")
+                assert !value.summary.lock_text.contains("1.0.0")
+            },
+            .Err { .. } => assert false,
+        }
+
+        // Non-compiled fuse_mods_from_dir_with_sdk also resolves bare sibling ids (direct and via workspace.blood).
+        assert fs_write_text(
+            pjoin(ws, "mods/renamed_dir/marrow.blood"),
+            "Mod {\n    id: \"renamed_mod\"\n    name: \"Renamed\"\n    version: \"0.1.0\"\n    side: .Both\n    mc: [\"1.21.1\"]\n    caps: []\n    hooks: []\n    deps: []\n}\n",
+        )
+        assert fs_write_text(
+            pjoin(ws, "examples/plain_probe/marrow.blood"),
+            "Mod {\n    id: \"plain_probe\"\n    name: \"PlainProbe\"\n    version: \"0.1.0\"\n    side: .Client\n    mc: [\"1.21.1\"]\n    caps: []\n    hooks: []\n    deps: []\n}\n",
+        )
+        let direct_pack: str = pjoin(ws, "mods/direct_pack")
+        assert fs_write_text(
+            pjoin(direct_pack, "marrow.blood"),
+            "Pack {\n    id: \"direct_pack\"\n    name: \"DirectPack\"\n    version: \"0.1.0\"\n    side: .Both\n    mc: [\"1.21.1\"]\n    caps: []\n    hooks: []\n    deps: [\"badopt\", \"plain_probe\", \"renamed_mod\"]\n}\n",
+        )
+        ws_members.push("examples/plain_probe")
+        ws_members.push("mods/renamed_dir")
+        ws_members.push("mods/direct_pack")
+        assert write_workspace_blood(ws, ws_members)
+        let non_compile: FuseRunResult = fuse_mods_from_dir_with_sdk(direct_pack, ws, false, false)
+        assert non_compile.summary.err.len() == 0u64
+        assert non_compile.summary.mod_count == 4u64
+        assert non_compile.summary.lock_text.contains("badopt")
+        assert non_compile.summary.lock_text.contains("plain_probe")
+        assert non_compile.summary.lock_text.contains("renamed_mod")
+
+        // Bare ids outside mods/*, examples/*, and kits/* are not auto-resolved.
+        assert assemble_compiled_clot_with_sdk(internal_user_dir, "1.21.1", ws, false, false, fake_bmod) is .Err { .. }
     }
 }

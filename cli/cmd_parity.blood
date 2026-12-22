@@ -20,7 +20,7 @@ priv const SNAPSHOT_MAX_FILES: u64 = 10000u64
 priv const PARITY_MAX_WALK_DEPTH: u32 = 32u32
 
 priv const PARITY_USAGE: str = "usage: marrow parity [--cases <path>] [--mod <name>] [--strict] [--ref-dir <dir>] [--actual-dir <dir>] [--diff-dir <dir>] [--max-mae-full <f64>] [--max-mae-crop <f64>] [--json]"
-priv const SDK_USAGE: str = "usage: marrow sdk install [--dest <dir>] [--from <repo_root>] [--json]\n       marrow sdk path [--json]"
+priv const SDK_USAGE: str = "usage: marrow sdk install [--full] [--dest <dir>] [--from <repo_root>] [--json]\n       marrow sdk path [--json]"
 priv const SNAPSHOT_USAGE: str = "usage: marrow snapshot --actual <dir> --golden <dir> [--diff-dir <dir>] [--update] [--max-mae <f64>] [--json]"
 
 priv fn parity_emit_err(as_json: bool, msg: str) needs { std.sys.Stdio } {
@@ -1058,7 +1058,7 @@ pub struct SdkInstallSummary {
     pub dest_dir: str
     /// Path to the written `sdk_manifest.json` file.
     pub manifest_path: str
-    /// Number of transitive SDK packages copied (`13`).
+    /// Number of SDK packages copied (`13` for minimal, or full workspace closure with `--full`).
     pub package_count: u64
     /// Total number of source files copied across all SDK packages.
     pub file_count: u64
@@ -1066,6 +1066,8 @@ pub struct SdkInstallSummary {
     pub total_bytes: u64
     /// Uppercase hexadecimal canonical ABI schema hash (`0xDDF946659267068C`).
     pub abi_schema_hash: str
+    /// Whether the install used `--full` (including UI, manifest, layout, kits, and `workspace.blood`).
+    pub full: bool
 }
 
 /// Returns the default user-level Marrow SDK directory matching `resolve_sdk_root`.
@@ -1096,7 +1098,17 @@ pub fn default_sdk_install_dir() -> Result<str, str> needs { std.sys.Env } {
 }
 
 priv fn sdk_should_skip_dir(name: str) -> bool {
-    name.len() == 0u64 || name.byte(0u64) == '.' || name == "build" || name == "target"
+    name.len() == 0u64 || name.byte(0u64) == '.' || name == "build" || name == "target" || name == "tests"
+}
+
+priv fn sdk_full_seed_names() -> Vec<str> {
+    [
+        "ui",
+        "manifest",
+        "layout",
+        "kit_vanilla",
+        "kit_studio",
+    ]
 }
 
 priv fn sdk_collect_pkg_files(
@@ -1140,12 +1152,15 @@ priv fn format_sdk_manifest_json(
     file_count: u64,
     total_bytes: u64,
     abi_hash_hex: str,
+    full: bool,
 ) -> str {
     let jb: std.bytes.Bytes = std.bytes.Bytes.new()
     jb.push_str("{\n  \"cli_version\": ")
     json_push_str(mut jb, CLI_VERSION)
     jb.push_str(",\n  \"abi_schema_hash\": ")
     json_push_str(mut jb, abi_hash_hex)
+    jb.push_str(",\n  \"full\": ")
+    jb.push_str(if full { "true" } else { "false" })
     jb.push_str(",\n  \"package_count\": ")
     jb.push_u64(rels.len())
     jb.push_str(",\n  \"file_count\": ")
@@ -1167,7 +1182,9 @@ priv fn format_sdk_manifest_json(
 
 priv fn format_sdk_install_json(sum: SdkInstallSummary) -> str {
     let jb: std.bytes.Bytes = std.bytes.Bytes.new()
-    jb.push_str("{\"ok\":true,\"from\":")
+    jb.push_str("{\"ok\":true,\"full\":")
+    jb.push_str(if sum.full { "true" } else { "false" })
+    jb.push_str(",\"from\":")
     json_push_str(mut jb, sum.from_dir)
     jb.push_str(",\"dest\":")
     json_push_str(mut jb, sum.dest_dir)
@@ -1185,8 +1202,34 @@ priv fn format_sdk_install_json(sum: SdkInstallSummary) -> str {
     bytes_to_str_lossy(jb)
 }
 
-/// Copies all transitive `sdk_stage_rel_dirs()` packages from `from_root` into `dest_dir` and writes `sdk_manifest.json`.
+priv fn sdk_is_regular_dir(path: str) -> bool needs { std.sys.Fs } {
+    match parity_lstat_kind(path) {
+        .Some(k) => k == std.sys.FileKind.Dir,
+        .None => false,
+    }
+}
+
+priv fn sdk_is_regular_file(path: str) -> bool needs { std.sys.Fs } {
+    match parity_lstat_kind(path) {
+        .Some(k) => k == std.sys.FileKind.File,
+        .None => false,
+    }
+}
+
+/// Copies the minimal `sdk_stage_rel_dirs()` packages from `from_root` into `dest_dir` and writes `sdk_manifest.json`.
 pub fn install_sdk_packages(from_root: str, dest_dir: str) -> Result<SdkInstallSummary, str> needs { std.sys.Fs, std.sys.Env } {
+    install_sdk_packages_with_opts(from_root, dest_dir, false)
+}
+
+/// Copies Marrow SDK packages from `from_root` into `dest_dir` and writes `sdk_manifest.json`.
+/// When `full` is `true`, also copies `ui`, `manifest`, `layout`, `kits/vanilla`,
+/// `kits/studio`, and all transitive workspace dependencies from `workspace.blood`,
+/// then emits a clean `workspace.blood` listing every installed member.
+pub fn install_sdk_packages_with_opts(
+    from_root: str,
+    dest_dir: str,
+    full: bool,
+) -> Result<SdkInstallSummary, str> needs { std.sys.Fs, std.sys.Env } {
     if !is_sdk_root(from_root) {
         return .Err("invalid SDK source '${from_root}': expected packages/sdk/package.blood and packages/core/prim/package.blood")
     }
@@ -1199,13 +1242,64 @@ pub fn install_sdk_packages(from_root: str, dest_dir: str) -> Result<SdkInstallS
         return .Err("--dest cannot be an ancestor of --from")
     }
     let rels: Vec<str> = sdk_stage_rel_dirs()
+    let staged_names: Map<str, bool> = Map.new<str, bool>()
+    let staged_rels: Map<str, bool> = Map.new<str, bool>()
+    let seed_deps: Vec<str> = Vec.new<str>()
     let vi: u64 = 0u64
     while vi < rels.len() {
-        let pkg_manifest: str = pjoin(pjoin(abs_from, rels[vi]), "package.blood")
-        if !fs_exists(pkg_manifest) {
+        let rel_norm: str = doc_normalize_path(rels[vi])
+        let pkg_dir: str = pjoin(abs_from, rel_norm)
+        let pkg_manifest: str = pjoin(pkg_dir, "package.blood")
+        if !sdk_is_regular_dir(pkg_dir) || !sdk_is_regular_file(pkg_manifest) {
             return .Err("missing SDK package '${rels[vi]}' under '${abs_from}'")
         }
+        if full {
+            staged_rels.insert(rel_norm, true)
+            if fs_read_text(pkg_manifest) is .Some(psrc) {
+                let parsed: ParsedPkg = parse_package_blood(psrc)
+                if parsed.name.len() > 0u64 {
+                    staged_names.insert(parsed.name.clone(), true)
+                }
+                let di: u64 = 0u64
+                while di < parsed.deps.len() {
+                    seed_deps.push(parsed.deps[di].clone())
+                    di += 1u64
+                }
+            }
+        }
         vi += 1u64
+    }
+    if full {
+        let ws_path: str = pjoin(abs_from, "workspace.blood")
+        if !sdk_is_regular_file(ws_path) {
+            return .Err("missing workspace.blood under '${abs_from}' (required for --full)")
+        }
+        let full_seeds: Vec<str> = sdk_full_seed_names()
+        let fsi: u64 = 0u64
+        while fsi < full_seeds.len() {
+            seed_deps.push(full_seeds[fsi].clone())
+            fsi += 1u64
+        }
+        let extra_rels: Vec<str> = stage_collect_transitive_ws_rels(abs_from, seed_deps, mut staged_names, mut staged_rels)
+        let rqi: u64 = 0u64
+        while rqi < full_seeds.len() {
+            let req: str = full_seeds[rqi]
+            if staged_names.lookup(req) is .None {
+                return .Err("missing required --full SDK package '${req}' in workspace '${abs_from}'")
+            }
+            rqi += 1u64
+        }
+        let ei: u64 = 0u64
+        while ei < extra_rels.len() {
+            let erel: str = extra_rels[ei].clone()
+            let epkg_dir: str = pjoin(abs_from, erel)
+            let epkg_manifest: str = pjoin(epkg_dir, "package.blood")
+            if !sdk_is_regular_dir(epkg_dir) || !sdk_is_regular_file(epkg_manifest) {
+                return .Err("missing or symlinked --full SDK package '${erel}' under '${abs_from}'")
+            }
+            rels.push(move erel)
+            ei += 1u64
+        }
     }
     if !fs_mkdir_all(dest_dir) {
         return .Err("failed to create SDK destination directory '${dest_dir}'")
@@ -1239,10 +1333,16 @@ pub fn install_sdk_packages(from_root: str, dest_dir: str) -> Result<SdkInstallS
         si += 1u64
     }
 
+    if full {
+        if !write_workspace_blood(dest_dir, rels) {
+            return .Err("failed to write SDK workspace.blood in '${dest_dir}'")
+        }
+    }
+
     let abi_hash: u64 = wire.compute_abi_schema_hash(wire.canonical_abi_schema())
     let abi_hash_hex: str = wire.format_abi_hash_hex(abi_hash)
     let manifest_path: str = pjoin(dest_dir, "sdk_manifest.json")
-    let manifest_json: str = format_sdk_manifest_json(rels, file_count, total_bytes, abi_hash_hex)
+    let manifest_json: str = format_sdk_manifest_json(rels, file_count, total_bytes, abi_hash_hex, full)
     if !fs_write_text(manifest_path, manifest_json) {
         return .Err("failed to write SDK manifest '${manifest_path}'")
     }
@@ -1257,6 +1357,7 @@ pub fn install_sdk_packages(from_root: str, dest_dir: str) -> Result<SdkInstallS
         file_count: file_count
         total_bytes: total_bytes
         abi_schema_hash: move abi_hash_hex
+        full: full
     })
 }
 
@@ -1264,6 +1365,7 @@ priv fn cmd_sdk_install(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs,
     let dest_arg: str = ""
     let from_arg: str = ""
     let as_json: bool = false
+    let full_mode: bool = false
     let i: u64 = 2u64
     while i < args.len() {
         let a: str = args[i].clone()
@@ -1272,6 +1374,8 @@ priv fn cmd_sdk_install(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs,
             return 0u8
         } else if a == "--json" {
             as_json = true
+        } else if a == "--full" {
+            full_mode = true
         } else if a == "--dest" {
             if i + 1u64 >= args.len() {
                 parity_emit_err(has_flag(args, "--json"), "missing value for --dest")
@@ -1327,12 +1431,13 @@ priv fn cmd_sdk_install(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs,
         }
     }
 
-    match install_sdk_packages(from_root, dest_dir) {
+    match install_sdk_packages_with_opts(from_root, dest_dir, full_mode) {
         .Ok(sum) => {
             if as_json {
                 out_line(format_sdk_install_json(sum))
             } else {
-                out_line("ok: installed Marrow SDK (${sum.package_count} packages, ${sum.file_count} files, ${sum.total_bytes} bytes, abi ${sum.abi_schema_hash}) to ${sum.dest_dir}")
+                let label: str = if sum.full { "full Marrow SDK" } else { "Marrow SDK" }
+                out_line("ok: installed ${label} (${sum.package_count} packages, ${sum.file_count} files, ${sum.total_bytes} bytes, abi ${sum.abi_schema_hash}) to ${sum.dest_dir}")
             }
             0u8
         },
@@ -2196,14 +2301,26 @@ test "cli_sdk_install_and_resolve_sdk_root" {
             assert rc_def == 0u8
             assert fs_exists(pjoin(expected_def, "packages/sdk/package.blood"))
 
+            let ext_hint: str = pjoin(base, "external-mod")
+            assert fs_mkdir_all(ext_hint)
+            if find_sdk_workspace_ancestor(ext_hint) is .None {
+                match resolve_sdk_root("", ext_hint.clone()) {
+                    .Ok(found) => assert parity_paths_equal(found, resolve_abs_path(expected_def)),
+                    .Err(_) => assert false,
+                }
+            }
+            let expected_cwd_sdk: str = match find_sdk_workspace_ancestor(".") {
+                .Some(ws) => move ws,
+                .None => resolve_abs_path(expected_def),
+            }
             match resolve_sdk_root("", "") {
-                .Ok(found) => assert parity_paths_equal(found, resolve_abs_path(expected_def)),
+                .Ok(found) => assert parity_paths_equal(found, expected_cwd_sdk),
                 .Err(_) => assert false,
             }
             let rc_path: u8 = cmd_sdk(["sdk", "path"])
             let printed: str = parity_test_capture_take(cap).trim()
             assert rc_path == 0u8
-            assert parity_paths_equal(printed, resolve_abs_path(expected_def))
+            assert parity_paths_equal(printed, expected_cwd_sdk)
 
             // Same-dir and ancestor-dir installs must be rejected.
             assert cmd_sdk(["sdk", "install", "--from", fake_repo.clone(), "--dest", fake_repo.clone()]) == 1u8
@@ -2295,5 +2412,190 @@ test "cli_snapshot_update_pass_fail_and_missing" {
             assert cmd_snapshot(["snapshot", "--actual", actual_dir.clone()]) == 2u8
             let _ = parity_test_capture_take(cap)
         }
+    }
+}
+
+test "cli_sdk_install_full_and_resolve_priority" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-sdk-full-unit-tmp")
+        fs_remove_tree_quiet(base)
+        defer { fs_remove_tree_quiet(base) }
+
+        let repo: str = pjoin(base, "repo")
+        let rels: Vec<str> = sdk_stage_rel_dirs()
+        let ws_members: Vec<str> = Vec.new<str>()
+        let i: u64 = 0u64
+        while i < rels.len() {
+            let pdir: str = pjoin(repo, rels[i])
+            let pname: str = if rels[i] == "packages/sdk" { "marrow" } else { "core_${i}" }
+            assert fs_write_text(pjoin(pdir, "package.blood"), "Package { name: \"${pname}\" caps: [] deps: [] }\n")
+            assert fs_write_text(pjoin(pdir, "lib.blood"), "namespace ${pname}\n")
+            ws_members.push(rels[i].clone())
+            i += 1u64
+        }
+
+        // Full-SDK seed packages plus one transitive dep (font_dep) and one unreferenced pkg.
+        assert fs_write_text(
+            pjoin(repo, "packages/engine/font_dep/package.blood"),
+            "Package { name: \"font_dep\" caps: [] deps: [] }\n",
+        )
+        assert fs_write_text(pjoin(repo, "packages/engine/font_dep/lib.blood"), "namespace font_dep\n")
+        assert fs_write_text(pjoin(repo, "packages/engine/font_dep/c/shim.c"), "int ok(void) { return 0; }\n")
+        assert fs_write_text(pjoin(repo, "packages/engine/font_dep/tests/extra.blood"), "namespace font_dep\n")
+
+        assert fs_write_text(
+            pjoin(repo, "packages/engine/ui/package.blood"),
+            "Package { name: \"ui\" caps: [] deps: [Dep { name: \"font_dep\", caps: [] }] }\n",
+        )
+        assert fs_write_text(pjoin(repo, "packages/engine/ui/lib.blood"), "namespace ui\n")
+        assert fs_write_text(pjoin(repo, "packages/engine/ui/ui_tests.blood"), "namespace ui\n")
+        assert fs_write_text(pjoin(repo, "packages/engine/ui/build/stale.o"), "x")
+        assert fs_write_text(pjoin(repo, "packages/engine/ui/target/stale.o"), "x")
+
+        assert fs_write_text(
+            pjoin(repo, "packages/core/manifest/package.blood"),
+            "Package { name: \"manifest\" caps: [] deps: [] }\n",
+        )
+        assert fs_write_text(pjoin(repo, "packages/core/manifest/lib.blood"), "namespace manifest\n")
+
+        assert fs_write_text(
+            pjoin(repo, "packages/engine/layout/package.blood"),
+            "Package { name: \"layout\" caps: [] deps: [] }\n",
+        )
+        assert fs_write_text(pjoin(repo, "packages/engine/layout/lib.blood"), "namespace layout\n")
+
+        assert fs_write_text(
+            pjoin(repo, "kits/vanilla/package.blood"),
+            "Package { name: \"kit_vanilla\" caps: [] unloaded: [\"kits/vanilla/marrow.blood\"] deps: [Dep { name: \"ui\", caps: [] }, Dep { name: \"layout\", caps: [] }, Dep { name: \"manifest\", caps: [] }] }\n",
+        )
+        assert fs_write_text(pjoin(repo, "kits/vanilla/lib.blood"), "namespace kit_vanilla\n")
+        assert fs_write_text(pjoin(repo, "kits/vanilla/marrow.blood"), "Kit { id: \"marrow/kits/vanilla\" }\n")
+
+        assert fs_write_text(
+            pjoin(repo, "kits/studio/package.blood"),
+            "Package { name: \"kit_studio\" caps: [] unloaded: [\"kits/studio/marrow.blood\"] deps: [Dep { name: \"ui\", caps: [] }] }\n",
+        )
+        assert fs_write_text(pjoin(repo, "kits/studio/lib.blood"), "namespace kit_studio\n")
+        assert fs_write_text(pjoin(repo, "kits/studio/marrow.blood"), "Kit { id: \"marrow/kits/studio\" }\n")
+
+        assert fs_write_text(
+            pjoin(repo, "packages/extra/unused/package.blood"),
+            "Package { name: \"unused_pkg\" caps: [] deps: [] }\n",
+        )
+        assert fs_write_text(pjoin(repo, "packages/extra/unused/lib.blood"), "namespace unused_pkg\n")
+
+        ws_members.push("packages/engine/font_dep")
+        ws_members.push("packages/engine/ui")
+        ws_members.push("packages/core/manifest")
+        ws_members.push("packages/engine/layout")
+        ws_members.push("kits/vanilla")
+        ws_members.push("kits/studio")
+        ws_members.push("packages/extra/unused")
+
+        let cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+        defer { std.sync.Shared.release_mutex(move cap) }
+
+        let full_dest: str = pjoin(base, "installed-full")
+        provide { ParityCaptureStdio(cap) } {
+            // Missing workspace.blood is rejected by --full.
+            assert cmd_sdk(["sdk", "install", "--full", "--from", repo.clone(), "--dest", full_dest.clone()]) == 1u8
+            let _ = parity_test_capture_take(cap)
+
+            assert write_workspace_blood(repo, ws_members)
+            let rc: u8 = cmd_sdk([
+                "sdk", "install", "--full",
+                "--from", repo.clone(),
+                "--dest", full_dest.clone(),
+                "--json",
+            ])
+            let out: str = parity_test_capture_take(cap)
+            assert rc == 0u8
+            assert out.contains("\"ok\":true")
+            assert out.contains("\"full\":true")
+            assert out.contains("\"package_count\":19")
+        }
+
+        // Verify copied files, workspace.blood, manifest, and skipped directories/files.
+        let ws_out: str = fs_read_text(pjoin(full_dest, "workspace.blood")) ?? ""
+        assert ws_out.contains("\"packages/engine/ui\"")
+        assert ws_out.contains("\"packages/core/manifest\"")
+        assert ws_out.contains("\"packages/engine/layout\"")
+        assert ws_out.contains("\"kits/vanilla\"")
+        assert ws_out.contains("\"kits/studio\"")
+        assert ws_out.contains("\"packages/engine/font_dep\"")
+        assert !ws_out.contains("unused")
+        assert fs_exists(pjoin(full_dest, "packages/engine/font_dep/c/shim.c"))
+        assert fs_exists(pjoin(full_dest, "kits/vanilla/marrow.blood"))
+        assert !fs_exists(pjoin(full_dest, "packages/engine/font_dep/tests/extra.blood"))
+        assert !fs_exists(pjoin(full_dest, "packages/engine/ui/ui_tests.blood"))
+        assert !fs_exists(pjoin(full_dest, "packages/engine/ui/build/stale.o"))
+        assert !fs_exists(pjoin(full_dest, "packages/engine/ui/target/stale.o"))
+        assert !fs_exists(pjoin(full_dest, "packages/extra/unused/package.blood"))
+        let mtxt: str = fs_read_text(pjoin(full_dest, "sdk_manifest.json")) ?? ""
+        assert mtxt.contains("\"full\": true")
+        assert mtxt.contains("\"package_count\": 19")
+
+        // Stage an external mod depending on kit_vanilla + kit_studio using the installed --full SDK.
+        let ext_mod: str = pjoin(base, "ext-showcase")
+        assert fs_write_text(
+            pjoin(ext_mod, "package.blood"),
+            "Package { name: \"ext_sc\" caps: [] deps: [Dep { name: \"marrow\", caps: [] }, Dep { name: \"kit_vanilla\", caps: [] }, Dep { name: \"kit_studio\", caps: [] }] }\n",
+        )
+        assert fs_write_text(pjoin(ext_mod, "lib.blood"), "namespace ext_sc\n")
+        let stage_dir: str = pjoin(base, "stage-ext")
+        match stage_sdk_and_mods_workspace_for_fuse(stage_dir, full_dest.clone(), [ext_mod.clone()]) {
+            .Ok(staged) => {
+                // 13 core + 6 extra + 1 ext_sc = 20
+                assert staged.members.len() == 20u64
+                assert str_vec_contains(staged.members, "sdk/packages/engine/ui")
+                assert str_vec_contains(staged.members, "sdk/packages/engine/font_dep")
+                assert str_vec_contains(staged.members, "sdk/kits/vanilla")
+                assert str_vec_contains(staged.members, "sdk/kits/studio")
+            },
+            .Err(_) => assert false,
+        }
+
+        // Verify resolve_sdk_root prefers enclosing checkout over user-level minimal SDK,
+        // while still picking the user-level SDK for external out-of-tree hints.
+        let fake_la: str = pjoin(base, "la")
+        let fake_home: str = pjoin(base, "home")
+        let in_tree_hint: str = pjoin(repo, "examples/probe")
+        assert fs_mkdir_all(in_tree_hint)
+        provide { ParityTestEnv(fake_la.clone(), fake_home.clone(), ""), ParityCaptureStdio(cap) } {
+            let def_sdk: str = match default_sdk_install_dir() {
+                .Ok(d) => move d,
+                .Err(_) => { assert false; return },
+            }
+            assert cmd_sdk(["sdk", "install", "--from", repo.clone()]) == 0u8
+            let _ = parity_test_capture_take(cap)
+            assert !fs_exists(pjoin(def_sdk, "workspace.blood"))
+
+            match resolve_sdk_root("", in_tree_hint.clone()) {
+                .Ok(found) => assert parity_paths_equal(found, resolve_abs_path(repo)),
+                .Err(_) => assert false,
+            }
+            if find_sdk_workspace_ancestor(ext_mod) is .None {
+                match resolve_sdk_root("", ext_mod.clone()) {
+                    .Ok(found) => assert parity_paths_equal(found, resolve_abs_path(def_sdk)),
+                    .Err(_) => assert false,
+                }
+            }
+            match resolve_sdk_root(full_dest.clone(), in_tree_hint.clone()) {
+                .Ok(found) => assert parity_paths_equal(found, resolve_abs_path(full_dest)),
+                .Err(_) => assert false,
+            }
+        }
+        provide { ParityTestEnv(fake_la, fake_home, full_dest.clone()) } {
+            match resolve_sdk_root("", in_tree_hint) {
+                .Ok(found) => assert parity_paths_equal(found, resolve_abs_path(full_dest)),
+                .Err(_) => assert false,
+            }
+        }
+
+        // Missing required full-SDK seed package fails cleanly.
+        let incomplete: str = pjoin(base, "incomplete")
+        assert parity_test_write_fake_sdk(incomplete)
+        assert write_workspace_blood(incomplete, sdk_stage_rel_dirs())
+        assert install_sdk_packages_with_opts(incomplete, pjoin(base, "incomplete-out"), true) is .Err { .. }
     }
 }
