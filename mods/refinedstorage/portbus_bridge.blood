@@ -317,12 +317,13 @@ priv fn rpb_domain_for_key(key: resource.ResourceKey) -> Option<u8> {
     }
 }
 
-priv fn rpb_key_from_port(resource_hash: u64, meta_id: u32) -> resource.ResourceKey {
-    let rk: resource.ResourceKey = resource.key_from_bits(resource_hash)
-    if meta_id != 0u32 {
-        resource.key_with_meta(rk, meta_id)
+priv fn rpb_canonical_kind_for_domain(domain: u8) -> Option<u8> {
+    if domain == marrow.PORT_DOMAIN_ITEM {
+        .Some(content.RES_KIND_ITEM)
+    } else if domain == marrow.PORT_DOMAIN_FLUID {
+        .Some(content.RES_KIND_FLUID)
     } else {
-        rk
+        .None
     }
 }
 
@@ -330,12 +331,28 @@ priv fn rpb_key_from_port_domain(resource_hash: u64, meta_id: u32, domain: u8) -
     if resource_hash == 0u64 {
         return .None
     }
-    let rk: resource.ResourceKey = rpb_key_from_port(resource_hash, meta_id)
-    if !resource.key_is_valid(rk) {
+    let .Some(ck_kind) = rpb_canonical_kind_for_domain(domain) else {
         return .None
     }
-    match rpb_domain_for_key(rk) {
-        .Some(d) => if d == domain { .Some(rk) } else { .None },
+    let raw: resource.ResourceKey = resource.key_from_bits(resource_hash)
+    if resource.key_is_valid(raw) {
+        let raw_meta: u32 = resource.key_meta_hash(raw)
+        if resource.key_id(raw) != 0u32 && (raw_meta == 0u32 || raw_meta == meta_id) {
+            return match rpb_domain_for_key(raw) {
+                .Some(d) => if d == domain {
+                    .Some(if meta_id != 0u32 { resource.key_with_meta(raw, meta_id) } else { raw })
+                } else {
+                    .None
+                },
+                .None => .None,
+            }
+        }
+    }
+    match content.canonical_to_resource_key_bits(content.CanonicalKey.new(ck_kind, resource_hash), meta_id) {
+        .Some(bits) => {
+            let folded: resource.ResourceKey = resource.key_from_bits(bits)
+            if resource.key_is_valid(folded) { .Some(folded) } else { .None }
+        },
         .None => .None,
     }
 }
@@ -344,7 +361,7 @@ priv fn rpb_wire_for_insert(key: resource.ResourceKey, pv: marrow.PortView) -> (
     let has_id: bool = pv.present
         && pv.resource_hash != 0u64
         && (pv.amount > 0i64 || (pv.flags & marrow.PORT_FLAG_FILTERED) != 0u32)
-    if has_id && rpb_key_from_port(pv.resource_hash, pv.meta_id) == key {
+    if has_id && rpb_key_from_port_domain(pv.resource_hash, pv.meta_id, pv.domain) == .Some(key) {
         (pv.resource_hash, pv.meta_id)
     } else {
         (key.bits, resource.key_meta_hash(key))
@@ -404,12 +421,12 @@ priv fn rpb_pick_storage_key(
         return filter_key
     }
     if nv.present && nv.resource_hash != 0u64 && (nv.amount > 0i64 || (nv.flags & marrow.PORT_FLAG_FILTERED) != 0u32) {
-        let nk: resource.ResourceKey = rpb_key_from_port(nv.resource_hash, nv.meta_id)
-        if resource.key_is_valid(nk)
-            && resource.key_matches(nk, filter_key, false)
-            && storage.StorageNetwork.available(net, nk) > 0i64
-        {
-            return nk
+        if rpb_key_from_port_domain(nv.resource_hash, nv.meta_id, nv.domain) is .Some(nk) {
+            if resource.key_matches(nk, filter_key, false)
+                && storage.StorageNetwork.available(net, nk) > 0i64
+            {
+                return nk
+            }
         }
     }
     let cap: u64 = net.view.keys.len()
@@ -2033,11 +2050,11 @@ priv fn rpb_exporter_want_port(
         && count_regulator_slots(nodes.exp_regulators[ei]) > 0u32
     if has_reg_slots {
         if find_regulator_for_key(nodes.exp_regulators[ei], key) is .Some((max_keep, rm)) {
-            let have: i64 = if nv.present
-                && nv.amount > 0i64
-                && resource.key_matches(rpb_key_from_port(nv.resource_hash, nv.meta_id), key, rm)
-            {
-                nv.amount
+            let have: i64 = if nv.present && nv.amount > 0i64 {
+                match rpb_key_from_port_domain(nv.resource_hash, nv.meta_id, nv.domain) {
+                    .Some(nk) => if resource.key_matches(nk, key, rm) { nv.amount } else { 0i64 },
+                    .None => 0i64,
+                }
             } else {
                 0i64
             }
@@ -2045,11 +2062,11 @@ priv fn rpb_exporter_want_port(
         }
     } else if up.regulator {
         let reg_target: i64 = nodes.exp_regulator_target[ei]
-        let have: i64 = if nv.present
-            && nv.amount > 0i64
-            && resource.key_matches(rpb_key_from_port(nv.resource_hash, nv.meta_id), key, match_meta)
-        {
-            nv.amount
+        let have: i64 = if nv.present && nv.amount > 0i64 {
+            match rpb_key_from_port_domain(nv.resource_hash, nv.meta_id, nv.domain) {
+                .Some(nk) => if resource.key_matches(nk, key, match_meta) { nv.amount } else { 0i64 },
+                .None => 0i64,
+            }
         } else {
             0i64
         }
@@ -2643,7 +2660,7 @@ priv fn rpb_step_interface_domain(
 
     // 3. Reconcile currently staged export stack against `iface_export_cfg`.
     if samt > 0i64 {
-        let cur_key: resource.ResourceKey = rpb_key_from_port(shash, smeta)
+        let cur_key: resource.ResourceKey = rpb_key_from_port_domain(shash, smeta, domain) ?? resource.key_empty()
         let target: i64 = if resource.key_is_valid(cur_key) {
             rpb_iface_cfg_target_for_key(cfg, cur_key)
         } else {

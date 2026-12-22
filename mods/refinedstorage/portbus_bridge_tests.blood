@@ -1117,3 +1117,136 @@ test "portbus_bridge_interface_break_rescues_actual_external_deposits" {
     assert marrow.sim_port_get(sim, k_if2).is_none()
     assert storage.StorageNetwork.get(w.storage, diamond) == 7i64
 }
+
+test "portbus_bridge_raw_64bit_hashes_external_storage_and_roundtrip" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    // Verify all raw top nibbles 8..=15 plus a low-nibble raw hash fold via canonical_to_resource_key_bits.
+    let nib: u64 = 8u64
+    while nib <= 15u64 {
+        let raw_h: u64 = (nib << 60u64) | 0x02E6_3AF1_F35C_62B1u64
+        let .Some(exp_item_bits) = content.canonical_to_resource_key_bits(
+            content.CanonicalKey.new(content.RES_KIND_ITEM, raw_h),
+            0u32,
+        ) else {
+            assert false
+            return
+        }
+        let .Some(got_item) = rpb_key_from_port_domain(raw_h, 0u32, marrow.PORT_DOMAIN_ITEM) else {
+            assert false
+            return
+        }
+        assert got_item.bits == exp_item_bits
+
+        let .Some(exp_fluid_bits) = content.canonical_to_resource_key_bits(
+            content.CanonicalKey.new(content.RES_KIND_FLUID, raw_h),
+            19u32,
+        ) else {
+            assert false
+            return
+        }
+        let .Some(got_fluid) = rpb_key_from_port_domain(raw_h, 19u32, marrow.PORT_DOMAIN_FLUID) else {
+            assert false
+            return
+        }
+        assert got_fluid.bits == exp_fluid_bits
+        nib += 1u64
+    }
+
+    let low_nib_raw: u64 = 0x02E6_3AF1_F35C_62B1u64
+    let .Some(exp_low) = content.canonical_to_resource_key_bits(
+        content.CanonicalKey.new(content.RES_KIND_ITEM, low_nib_raw),
+        0u32,
+    ) else {
+        assert false
+        return
+    }
+    assert rpb_key_from_port_domain(low_nib_raw, 0u32, marrow.PORT_DOMAIN_ITEM) == .Some(resource.key_from_bits(exp_low))
+
+    // Mismatched packed fluid key on an item port remains rejected.
+    let packed_water: resource.ResourceKey = pbt_fluid(11u32)
+    assert rpb_key_from_port_domain(packed_water.bits, 0u32, marrow.PORT_DOMAIN_ITEM) is .None
+
+    // Spruce trapdoor raw hash on an external storage item port (amount 4, meta 0).
+    let spruce_raw: u64 = 0xB2E6_3AF1_F35C_62B1u64
+    let .Some(spruce_bits) = content.canonical_to_resource_key_bits(
+        content.CanonicalKey.new(content.RES_KIND_ITEM, spruce_raw),
+        0u32,
+    ) else {
+        assert false
+        return
+    }
+    let spruce_key: resource.ResourceKey = resource.key_from_bits(spruce_bits)
+
+    let fluid_raw: u64 = 0xF123_4567_89AB_CDEFu64
+    let .Some(fluid_bits) = content.canonical_to_resource_key_bits(
+        content.CanonicalKey.new(content.RES_KIND_FLUID, fluid_raw),
+        19u32,
+    ) else {
+        assert false
+        return
+    }
+    let fluid_key: resource.ResourceKey = resource.key_from_bits(fluid_bits)
+    let bkt: i64 = resource.FLUID_UNITS_PER_BUCKET
+
+    let (w, _, _): (RsWorld, u32, u32) = pbt_basic_world(1000i64, 16i64 * bkt)
+    let k_barrel: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 1i32, 64i32, 20i32, mesh.FACE_NONE, marrow.PORT_DOMAIN_ITEM)
+    let k_tank: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 1i32, 64i32, 20i32, mesh.FACE_NONE, marrow.PORT_DOMAIN_FLUID)
+    assert marrow.sim_port_register_full(sim, k_barrel, SLOT_EIO, marrow.PORT_ACCESS_BOTH, spruce_raw, 0u32, 4i64, 64i64, 0u32)
+    assert marrow.sim_port_register_full(sim, k_tank, SLOT_MEK, marrow.PORT_ACCESS_BOTH, fluid_raw, 19u32, 2i64 * bkt, 8i64 * bkt, 0u32)
+
+    let ext: u32 = RsNodePool.add_external_storage(mut w.nodes, 0i32, 0i32, 64i32, 20i32, RS_COLOR_GRAY, RS_NO_PAYLOAD, RS_NO_PAYLOAD, 10i32, storage.ACCESS_BOTH)
+    assert RsNodePool.set_node_facing(mut w.nodes, ext, world_pool.FACE_EAST)
+
+    let sync: RsPortBusSync = RsPortBusSync.new()
+    marrow.sim_set_active_mod_slot(sim, SLOT_RS2)
+    let s1: RsPortBusTickStats = provide { marrow.SimHostV2(sim) } { rs_step_portbus_io(mut w, mut sync) }
+    assert s1.ext_storage_synced == 1u32
+    assert storage.StorageNetwork.get(w.storage, spruce_key) == 4i64
+    assert storage.StorageNetwork.get(w.storage, fluid_key) == 2i64 * bkt
+
+    // Inserting 3 more folded items and 1 bucket fluid preserves the original raw 64-bit hashes on the bus.
+    assert storage.StorageNetwork.insert(mut w.storage, spruce_key, 3i64, false) == 3i64
+    assert storage.StorageNetwork.insert(mut w.storage, fluid_key, bkt, false) == bkt
+    let _ = provide { marrow.SimHostV2(sim) } { rs_step_portbus_io(mut w, mut sync) }
+    match marrow.sim_port_get(sim, k_barrel) {
+        .Some(v) => assert v.resource_hash == spruce_raw && v.meta_id == 0u32 && v.amount == 7i64,
+        .None => assert false,
+    }
+    match marrow.sim_port_get(sim, k_tank) {
+        .Some(v) => assert v.resource_hash == fluid_raw && v.meta_id == 19u32 && v.amount == 3i64 * bkt,
+        .None => assert false,
+    }
+    assert RsWorld.total_disk_amount(w) == 0i64
+
+    // Extracting 5 items and 2 buckets extracts using the original raw 64-bit hashes.
+    assert storage.StorageNetwork.extract(mut w.storage, spruce_key, 5i64, true, false) == 5i64
+    assert storage.StorageNetwork.extract(mut w.storage, fluid_key, 2i64 * bkt, true, false) == 2i64 * bkt
+    let _ = provide { marrow.SimHostV2(sim) } { rs_step_portbus_io(mut w, mut sync) }
+    match marrow.sim_port_get(sim, k_barrel) {
+        .Some(v) => assert v.resource_hash == spruce_raw && v.amount == 2i64,
+        .None => assert false,
+    }
+    match marrow.sim_port_get(sim, k_tank) {
+        .Some(v) => assert v.resource_hash == fluid_raw && v.meta_id == 19u32 && v.amount == bkt,
+        .None => assert false,
+    }
+
+    // Importer also pulls raw-hash items into the network under the folded canonical key.
+    let imp_raw: u64 = 0xE111_2222_3333_4444u64
+    let .Some(imp_bits) = content.canonical_to_resource_key_bits(
+        content.CanonicalKey.new(content.RES_KIND_ITEM, imp_raw),
+        0u32,
+    ) else {
+        assert false
+        return
+    }
+    let imp_key: resource.ResourceKey = resource.key_from_bits(imp_bits)
+    let k_src: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 1i32, 64i32, 25i32, mesh.FACE_NONE, marrow.PORT_DOMAIN_ITEM)
+    assert marrow.sim_port_register_full(sim, k_src, SLOT_EIO, marrow.PORT_ACCESS_BOTH, imp_raw, 0u32, 2i64, 64i64, 0u32)
+    let imp: u32 = RsNodePool.add_importer(mut w.nodes, 0i32, 0i32, 64i32, 25i32, RS_COLOR_GRAY, RS_NO_PAYLOAD)
+    assert RsNodePool.set_node_facing(mut w.nodes, imp, world_pool.FACE_EAST)
+    let _ = provide { marrow.SimHostV2(sim) } { rs_step_portbus_io(mut w, mut sync) }
+    assert storage.StorageNetwork.get(w.storage, imp_key) > 0i64
+}

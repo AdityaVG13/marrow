@@ -10962,6 +10962,7 @@ test "v41_rt_bloodstream_default_mask_and_shadowed_shader_host" {
             let mask_sh: u64 = rt_compute_active_hooks(c0, b0.mods)
             assert (mask_sh & wire.HOOK_WORLD_TRANSLUCENT) != 0u64
             assert (mask_sh & wire.HOOK_WORLD_GBUFFER) != 0u64
+            assert (mask_sh & wire.HOOK_WORLD_DEFERRED) != 0u64
             assert (mask_sh & wire.HOOK_WORLD_POST) != 0u64
             assert (mask_sh & wire.HOOK_CLIENT_TICK) != 0u64
             c0.active_hooks_mask = mask_sh
@@ -12863,6 +12864,8 @@ test "v85_rt_terrain_host_pass_inactive_shutdown_and_tex_draw" {
                 .None,
             )
             if tp_opt is .Some(tp_act) {
+                let v85_pack: Vec<u8> = v99_build_mmdl2_bytes(1u32)
+                assert gpu.VesselTerrainPipeline.set_mmdl2_bytes(mut tp_act, v85_pack.view_of())
                 tp_act.active_sections = 1u32
                 a1.terrain_pipe = .Some(move tp_act)
             }
@@ -13918,9 +13921,13 @@ test "v123_rt_terrain_ingest_mc21_mc17_rebuild_draw_unload_and_arm_b_zero_gl" {
             assert b_u0.terrain_host_pass_active
             std.hot.box_put<HostBridge>(bh, move b_u0)
 
-            // 3. Unload column (1, 0) via EV_CHUNK_UNLOAD -> 0 sections left and terrain_host_pass_active flips false.
+            // 3. Unload column (1, 0) via server HOOK_CHUNK_UNLOAD defers GL deletion with 0 GL calls;
+            //    the next render-thread HOOK_FRAME_BEGIN flushes it and flips terrain_host_pass_active false.
             assert dual_ring_event_push(se, wire.EventRecord { kind: wire.EV_CHUNK_UNLOAD, mods: 0u16, a: 1i32, b: 0i32, c: 0u32 })
+            let gl_cu0: u64 = test_w6_mock_call_len(mock)
             assert rt_dispatch(f_addr, wire.HOOK_CHUNK_UNLOAD) == 0u32
+            assert test_w6_mock_call_len(mock) == gl_cu0
+            assert rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN) == 0u32
             assert v123_terrain_active_sections() == 0u32
             let b_u1: HostBridge = std.hot.box_take<HostBridge>(bh)
             assert !b_u1.terrain_host_pass_active
@@ -13943,12 +13950,19 @@ test "v123_rt_terrain_ingest_mc21_mc17_rebuild_draw_unload_and_arm_b_zero_gl" {
             assert rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN) == 0u32
             assert v123_terrain_active_sections() == 1u32
 
-            // 5. HOOK_WORLD_LOAD clears resident terrain and drops terrain_host_pass_active to false.
+            // 5. HOOK_WORLD_LOAD drops terrain_host_pass_active immediately with 0 GL calls;
+            //    the next render-thread HOOK_FRAME_BEGIN clears resident terrain meshes.
+            let gl_wl0: u64 = test_w6_mock_call_len(mock)
             assert rt_dispatch(f_addr, wire.HOOK_WORLD_LOAD) == 0u32
-            assert v123_terrain_active_sections() == 0u32
+            assert test_w6_mock_call_len(mock) == gl_wl0
             let b_wl: HostBridge = std.hot.box_take<HostBridge>(bh)
             assert !b_wl.terrain_host_pass_active
             std.hot.box_put<HostBridge>(bh, move b_wl)
+            assert rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN) == 0u32
+            assert v123_terrain_active_sections() == 0u32
+            let b_wl2: HostBridge = std.hot.box_take<HostBridge>(bh)
+            assert !b_wl2.terrain_host_pass_active
+            std.hot.box_put<HostBridge>(bh, move b_wl2)
 
             // 6. Direct drain_chunk_ingest_ring_inner MC21 direct-mode (bpe=9) + MC17 MSB ingest forwards and rebuilds.
             let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
@@ -14192,7 +14206,7 @@ test "v123_rt_flush_interns_chunk_forces_frame_end_edges_and_blocked_world_load"
             b0.ring_routes.is_dual = true
             b0.ring_routes.server_cmd = sc
             b0.is_server_hook = true
-            assert rt_stage_pending_component_intern(mut b0, 77u32, b"abc")
+            assert rt_stage_pending_component_intern(mut b0, 0x8000_004Du32, b"abc")
             b0.pending_chunk_forces.push(PendingChunkForce { dim: 0i32, cx: 4i32, cz: -5i32, force: true })
             std.hot.box_put<HostBridge>(bh, move b0)
 
@@ -14206,7 +14220,7 @@ test "v123_rt_flush_interns_chunk_forces_frame_end_edges_and_blocked_world_load"
             match dual_ring_cmd_pop(sc, mut cmd_buf) {
                 .Some((op, _fl, len)) => {
                     assert op == wire.CMD_COMPONENT_INTERN && len == 19u32
-                    assert wire.get_u32_le(cmd_buf, 0u64) == 77u32
+                    assert wire.get_u32_le(cmd_buf, 0u64) == 0x8000_004Du32
                 },
                 .None => assert false,
             }
@@ -14293,7 +14307,7 @@ test "v123_rt_flush_interns_chunk_forces_frame_end_edges_and_blocked_world_load"
 
             // 4. rt_shutdown clears staged pending_component_interns and pending_chunk_forces.
             let b3: HostBridge = std.hot.box_take<HostBridge>(bh)
-            assert rt_stage_pending_component_intern(mut b3, 88u32, b"stale")
+            assert rt_stage_pending_component_intern(mut b3, 0x8000_0058u32, b"stale")
             b3.pending_chunk_forces.push(PendingChunkForce { dim: 0i32, cx: 9i32, cz: 9i32, force: false })
             std.hot.box_put<HostBridge>(bh, move b3)
             rt_shutdown()
@@ -14302,6 +14316,313 @@ test "v123_rt_flush_interns_chunk_forces_frame_end_edges_and_blocked_world_load"
             assert b4.pending_component_intern_bytes == 0u64
             assert b4.pending_chunk_forces.len() == 0u64
             std.hot.box_put<HostBridge>(bh, move b4)
+        }
+    }
+}
+
+priv fn v142_terrain_pending_len() -> u64 needs { RtC } {
+    let ah: u64 = RtC.mrt_slot_get(SLOT_GL_AUX)
+    if ah == 0u64 {
+        return 0u64
+    }
+    let a: RtGlAux = std.hot.box_take<RtGlAux>(ah)
+    let n: u64 = a.pending_terrain_ops.len()
+    std.hot.box_put<RtGlAux>(ah, move a)
+    n
+}
+
+priv fn v142_terrain_pipe_is_none_and_unfailed() -> bool needs { RtC } {
+    let ah: u64 = RtC.mrt_slot_get(SLOT_GL_AUX)
+    if ah == 0u64 {
+        return true
+    }
+    let a: RtGlAux = std.hot.box_take<RtGlAux>(ah)
+    let ok: bool = a.terrain_pipe.is_none() && !a.terrain_pipe_init_failed
+    std.hot.box_put<RtGlAux>(ah, move a)
+    ok
+}
+
+test "v142_rt_world_load_clears_mirror_refreshes_scalars_and_inv_gen" {
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemRandom } {
+        provide { gl_api.MockGlDispatch(mock) } {
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            let inv_addr: u64 = RtC.mrt_alloc_zero(RT_INV_MIRROR_BYTES)
+            defer RtC.mrt_free(f_addr)
+            defer RtC.mrt_free(inv_addr)
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_1_2, 0u32)
+            raw_write_u64(f_addr + wire.HF_PLAYER_INV_ADDR, inv_addr)
+            raw_write_u32(f_addr + wire.HF_PLAYER_INV_GEN, 5u32)
+
+            rt_shutdown()
+            assert rt_init(f_addr, 0u64) == 0i32
+            defer rt_shutdown()
+
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let bh: u64 = bridge_handle()
+            let states: Vec<u32> = Vec.filled<u32>(4096u64, 42u32)
+            let light: Vec<u8> = Vec.filled<u8>(2048u64, 0xFFu8)
+            let empty_biomes: [u32; 0] = []
+            let empty_opaque: [u64; 0] = []
+
+            let c0: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            let b0: HostBridge = std.hot.box_take<HostBridge>(bh)
+            assert world_mirror.load_section(
+                mut c0.world_mirror.chunks,
+                0i32,
+                0i32,
+                0i32,
+                0i32,
+                states.view_of(),
+                light.view_of(),
+                light.view_of(),
+                empty_biomes,
+                empty_opaque,
+            )
+            assert world_mirror.load_section(
+                mut c0.world_mirror.chunks,
+                -1i32,
+                1i32,
+                0i32,
+                -2i32,
+                states.view_of(),
+                light.view_of(),
+                light.view_of(),
+                empty_biomes,
+                empty_opaque,
+            )
+            c0.inv.last_gen = 5u32
+            c0.inv.slots[0u64] = RtInvSlot { item_key: 0xAAu64, amount: 12i32, max_stack: 64i32, meta_hash: 0u64 }
+            b0.inv = rt_inv_state_clone(c0.inv)
+            b0.frame_addr = f_addr
+            rt_borrow_live_world(mut c0, mut b0)
+            assert rtw_get_block(b0, 0i32, 0i32, 0i32, 0i32) == 42u32
+            std.hot.box_put<HostBridge>(bh, move b0)
+            std.hot.box_put<RuntimeCore>(ch, move c0)
+
+            // Switch to world B with fresh scalars and the exact same HF_PLAYER_INV_GEN (5).
+            raw_write_u64(f_addr + wire.HF_WORLD_TIME_TICKS, 9876u64)
+            raw_write_f32(f_addr + wire.HF_RAIN_STRENGTH, 0.75f32)
+            raw_write_f32(f_addr + wire.HF_THUNDER_STRENGTH, 0.25f32)
+            let wb_inv: RtInvState = RtInvState.new()
+            wb_inv.slots[0u64] = RtInvSlot { item_key: 0xBBu64, amount: 3i32, max_stack: 64i32, meta_hash: 9u64 }
+            let raw_inv: [u8; 1008] = [0u8; 1008]
+            assert rt_inv_encode_mirror(wb_inv, mut raw_inv)
+            sys.SysC.msys_mem_write(inv_addr, raw_inv)
+
+            assert rt_dispatch(f_addr, wire.HOOK_WORLD_LOAD) == 0u32
+
+            let c1: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            let b1: HostBridge = std.hot.box_take<HostBridge>(bh)
+            assert !c1.world_borrowed_to_bridge && !b1.world_borrowed
+            assert world_mirror.section_count(c1.world_mirror.chunks) == 0u64
+            assert world_mirror.section_count(b1.world_mirror.chunks) == 0u64
+            assert world_mirror.get_block(c1.world_mirror.chunks, 0i32, 0i32, 0i32, 0i32) == 0u32
+            assert world_mirror.get_block(c1.world_mirror.chunks, -1i32, 16i32, 0i32, -32i32) == 0u32
+            assert rtw_get_block(b1, 0i32, 0i32, 0i32, 0i32) == 0u32
+            assert c1.world_mirror.world_time == 9876i64
+            assert c1.world_mirror.rain_level == 0.75f32
+            assert c1.world_mirror.thunder_level == 0.25f32
+            assert c1.inv.last_gen == 0u32 && b1.inv.last_gen == 0u32
+            assert b1.inv.slots[0u64].amount == 0i32
+            assert rt_sync_live_world_from_frame(mut c1, mut b1, f_addr)
+            assert b1.inv.last_gen == 5u32
+            assert b1.inv.slots[0u64].item_key == 0xBBu64 && b1.inv.slots[0u64].amount == 3i32
+            assert rtw_get_block(b1, 0i32, 0i32, 0i32, 0i32) == 0u32
+            rt_return_live_world(mut c1, mut b1)
+            std.hot.box_put<HostBridge>(bh, move b1)
+            std.hot.box_put<RuntimeCore>(ch, move c1)
+        }
+    }
+}
+
+test "v142_rt_terrain_pre_gl_server_tick_queue_and_mmdl2_clear" {
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemRandom } {
+        provide { gl_api.MockGlDispatch(mock) } {
+            let cap: u64 = 65_536u64
+            let ring_addr: u64 = RtC.mrt_alloc_zero(wire.RING_HEADER_BYTES + cap)
+            let se: u64 = test_glue_alloc_dual_ring(1024u64)
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            defer RtC.mrt_free(ring_addr)
+            defer RtC.mrt_free(se)
+            defer RtC.mrt_free(f_addr)
+            raw_write_u64(ring_addr + wire.RING_OFF_CAP, cap)
+
+            let pack: Vec<u8> = v123_build_mmdl2_cube_pack(17u32, 1u32, 16u32)
+            let p_pack: u64 = RtC.mrt_alloc_zero(pack.len())
+            defer RtC.mrt_free(p_pack)
+            sys.SysC.msys_mem_write(p_pack, pack.view_of())
+            let crc_pack: u32 = std.hash.crc32(pack.view_of())
+            let pack_cfg: str = "${p_pack}:${pack.len()}:${crc_pack}"
+
+            let empty_pack: Vec<u8> = v99_build_mmdl2_bytes(0u32)
+            let p_empty: u64 = RtC.mrt_alloc_zero(empty_pack.len())
+            defer RtC.mrt_free(p_empty)
+            sys.SysC.msys_mem_write(p_empty, empty_pack.view_of())
+            let crc_empty: u32 = std.hash.crc32(empty_pack.view_of())
+            let empty_cfg: str = "${p_empty}:${empty_pack.len()}:${crc_empty}"
+
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_1_2, wire.HOST_FLAG_HEADLESS)
+            raw_write_u64(f_addr + wire.HF_MAIN_CHUNK_BUF_ADDR, ring_addr)
+            raw_write_u64(f_addr + wire.HF_SERVER_EVENT_RING_ADDR, se)
+            raw_write_u32(f_addr + wire.HF_TERRAIN_ATLAS_TEX, 11u32)
+            raw_write_u32(f_addr + wire.HF_LIGHTMAP_TEX_ID, 12u32)
+            test_w6_write_identity_mat4(f_addr, wire.HF_GBUFFER_MV)
+            test_w6_write_identity_mat4(f_addr, wire.HF_GBUFFER_PROJ)
+
+            // 1. Server tick with core.gl_ready == true and staged pack queues without calling GL or latching failure.
+            rt_shutdown()
+            assert rt_init(f_addr, 0u64) == 0i32
+            defer rt_shutdown()
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let bh: u64 = bridge_handle()
+            assert rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN) == 0u32
+            assert test_set_cfg(0u64, "vessel.mmdl2_region", pack_cfg) == 0i32
+            let r0: Vec<u8> = v123_build_indirect_single_block_rec(0i32, 0i32, 0i32, 0i32, 1u16, true)
+            assert test_push_ingest_rec(ring_addr, r0.view_of())
+            let gl_srv0: u64 = test_w6_mock_call_len(mock)
+            assert rt_dispatch(f_addr, wire.HOOK_SERVER_TICK) == 0u32
+            assert test_w6_mock_call_len(mock) == gl_srv0
+            assert v142_terrain_pipe_is_none_and_unfailed()
+            assert v142_terrain_pending_len() == 1u64
+            assert rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN) == 0u32
+            assert v123_terrain_active_sections() == 1u32
+            assert v142_terrain_pending_len() == 0u64
+
+            // 2a. ING_OP_UNLOAD_SEC evicts only the targeted section and keeps its column sibling intact.
+            let r0_top: Vec<u8> = v123_build_indirect_single_block_rec(0i32, 0i32, 1i32, 0i32, 1u16, false)
+            assert test_push_ingest_rec(ring_addr, r0_top.view_of())
+            assert rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN) == 0u32
+            assert v123_terrain_active_sections() == 2u32
+            let usec0: Vec<u8> = test_build_unload_ingest_rec(ING_OP_UNLOAD_SEC, 0i32, 0i32, 0i32, 0i32)
+            assert test_push_ingest_rec(ring_addr, usec0.view_of())
+            let gl_us0: u64 = test_w6_mock_call_len(mock)
+            assert rt_dispatch(f_addr, wire.HOOK_SERVER_TICK) == 0u32
+            assert test_w6_mock_call_len(mock) == gl_us0
+            assert rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN) == 0u32
+            assert v123_terrain_active_sections() == 1u32
+            let b_us: HostBridge = std.hot.box_take<HostBridge>(bh)
+            assert b_us.terrain_host_pass_active
+            std.hot.box_put<HostBridge>(bh, move b_us)
+            let usec1: Vec<u8> = test_build_unload_ingest_rec(ING_OP_UNLOAD_SEC, 0i32, 0i32, 1i32, 0i32)
+            assert test_push_ingest_rec(ring_addr, usec1.view_of())
+            assert rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN) == 0u32
+            assert v123_terrain_active_sections() == 0u32
+            let b_us2: HostBridge = std.hot.box_take<HostBridge>(bh)
+            assert !b_us2.terrain_host_pass_active
+            std.hot.box_put<HostBridge>(bh, move b_us2)
+
+            // 2b. Server tick EV_CHUNK_UNLOAD queues deletion with 0 GL calls; render thread flushes it.
+            assert test_push_ingest_rec(ring_addr, r0.view_of())
+            assert rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN) == 0u32
+            assert v123_terrain_active_sections() == 1u32
+            assert dual_ring_event_push(se, wire.EventRecord { kind: wire.EV_CHUNK_UNLOAD, mods: 0u16, a: 0i32, b: 0i32, c: 0u32 })
+            let gl_su0: u64 = test_w6_mock_call_len(mock)
+            assert rt_dispatch(f_addr, wire.HOOK_SERVER_TICK) == 0u32
+            assert test_w6_mock_call_len(mock) == gl_su0
+            assert rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN) == 0u32
+            assert v123_terrain_active_sections() == 0u32
+
+            // 3. Clearing vessel.mmdl2_region = "" after upload invalidates meshes and skips GL probes/draws.
+            let r1: Vec<u8> = v123_build_indirect_single_block_rec(0i32, 1i32, 0i32, 0i32, 1u16, false)
+            assert test_push_ingest_rec(ring_addr, r1.view_of())
+            assert rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN) == 0u32
+            assert v123_terrain_active_sections() == 1u32
+            let gl_cfg0: u64 = test_w6_mock_call_len(mock)
+            assert test_set_cfg(0u64, "vessel.mmdl2_region", "") == 0i32
+            assert test_w6_mock_call_len(mock) == gl_cfg0
+            let b_c0: HostBridge = std.hot.box_take<HostBridge>(bh)
+            assert !b_c0.terrain_host_pass_active
+            std.hot.box_put<HostBridge>(bh, move b_c0)
+            assert rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN) == 0u32
+            assert v123_terrain_active_sections() == 0u32
+            let gl_clr0: u64 = test_w6_mock_call_len(mock)
+            let b_c1: HostBridge = std.hot.box_take<HostBridge>(bh)
+            b_c1.pending_terrain_host_pass_mask = wire.TERRAIN_PASS_BIT_SOLID.to_u8()
+            std.hot.box_put<HostBridge>(bh, move b_c1)
+            assert rt_dispatch(f_addr, wire.HOOK_VESSEL_TERRAIN_DRAW) == 0u32
+            assert rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN) == 0u32
+            assert test_w6_mock_call_len(mock) == gl_clr0
+            assert raw_read_u32(f_addr + wire.HF_TERRAIN_DRAW_PASS_MASK) == 0u32
+            let b_c2: HostBridge = std.hot.box_take<HostBridge>(bh)
+            assert !b_c2.terrain_host_pass_active
+            std.hot.box_put<HostBridge>(bh, move b_c2)
+
+            // 4. Replacing live pack with a valid empty MMDL2 pack also invalidates meshes and skips GL probes.
+            assert test_set_cfg(0u64, "vessel.mmdl2_region", pack_cfg) == 0i32
+            let r2: Vec<u8> = v123_build_indirect_single_block_rec(0i32, 2i32, 0i32, 0i32, 1u16, false)
+            assert test_push_ingest_rec(ring_addr, r2.view_of())
+            assert rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN) == 0u32
+            assert v123_terrain_active_sections() == 1u32
+            assert test_set_cfg(0u64, "vessel.mmdl2_region", empty_cfg) == 0i32
+            assert rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN) == 0u32
+            assert v123_terrain_active_sections() == 0u32
+            let gl_emp0: u64 = test_w6_mock_call_len(mock)
+            assert rt_dispatch(f_addr, wire.HOOK_VESSEL_TERRAIN_DRAW) == 0u32
+            assert test_w6_mock_call_len(mock) == gl_emp0
+
+            // 5. HOOK_WORLD_LOAD followed by a world B section before HOOK_FRAME_BEGIN drops A and keeps B.
+            assert test_set_cfg(0u64, "vessel.mmdl2_region", pack_cfg) == 0i32
+            let ra: Vec<u8> = v123_build_indirect_single_block_rec(0i32, 0i32, 0i32, 0i32, 1u16, false)
+            assert test_push_ingest_rec(ring_addr, ra.view_of())
+            assert rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN) == 0u32
+            assert v123_terrain_active_sections() == 1u32
+            let gl_sw0: u64 = test_w6_mock_call_len(mock)
+            assert rt_dispatch(f_addr, wire.HOOK_WORLD_LOAD) == 0u32
+            let rb: Vec<u8> = v123_build_indirect_single_block_rec(0i32, 5i32, 0i32, 0i32, 1u16, false)
+            assert test_push_ingest_rec(ring_addr, rb.view_of())
+            assert rt_dispatch(f_addr, wire.HOOK_SERVER_TICK) == 0u32
+            assert test_w6_mock_call_len(mock) == gl_sw0
+            assert rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN) == 0u32
+            assert v123_terrain_active_sections() == 1u32
+
+            // 6. Client tick before core.gl_ready == true retains validated records in order until frame begin.
+            rt_shutdown()
+            raw_write_u64(ring_addr + wire.RING_OFF_HEAD, 0u64)
+            raw_write_u64(ring_addr + wire.RING_OFF_TAIL, 0u64)
+            assert rt_init(f_addr, 0u64) == 0i32
+            assert test_set_cfg(0u64, "vessel.mmdl2_region", pack_cfg) == 0i32
+            let p0: Vec<u8> = v123_build_indirect_single_block_rec(0i32, 0i32, 0i32, 0i32, 1u16, true)
+            let p1: Vec<u8> = v123_build_indirect_single_block_rec(0i32, 1i32, 0i32, 0i32, 1u16, false)
+            let pu1: Vec<u8> = test_build_unload_ingest_rec(ING_OP_UNLOAD_COL, 0i32, 1i32, 0i32, 0i32)
+            assert test_push_ingest_rec(ring_addr, p0.view_of())
+            assert test_push_ingest_rec(ring_addr, p1.view_of())
+            assert test_push_ingest_rec(ring_addr, pu1.view_of())
+            let gl_pre0: u64 = test_w6_mock_call_len(mock)
+            assert rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK) == 0u32
+            assert test_w6_mock_call_len(mock) == gl_pre0
+            assert raw_read_u64(ring_addr + wire.RING_OFF_TAIL) == raw_read_u64(ring_addr + wire.RING_OFF_HEAD)
+            let c_pre: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            assert !c_pre.gl_ready
+            std.hot.box_put<RuntimeCore>(ch, move c_pre)
+            assert v142_terrain_pending_len() == 3u64
+            assert rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN) == 0u32
+            assert v123_terrain_active_sections() == 1u32
+            assert v142_terrain_pending_len() == 0u64
+
+            // 7. HOOK_WORLD_LOAD before GL init drops queued pre-GL records with 0 GL calls.
+            rt_shutdown()
+            raw_write_u64(ring_addr + wire.RING_OFF_HEAD, 0u64)
+            raw_write_u64(ring_addr + wire.RING_OFF_TAIL, 0u64)
+            assert rt_init(f_addr, 0u64) == 0i32
+            assert test_set_cfg(0u64, "vessel.mmdl2_region", pack_cfg) == 0i32
+            let p_old: Vec<u8> = v123_build_indirect_single_block_rec(0i32, 3i32, 0i32, 0i32, 1u16, false)
+            assert test_push_ingest_rec(ring_addr, p_old.view_of())
+            let gl_pw0: u64 = test_w6_mock_call_len(mock)
+            assert rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK) == 0u32
+            assert v142_terrain_pending_len() == 1u64
+            assert rt_dispatch(f_addr, wire.HOOK_WORLD_LOAD) == 0u32
+            assert test_w6_mock_call_len(mock) == gl_pw0
+            assert v142_terrain_pending_len() == 0u64
+            assert rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN) == 0u32
+            assert v123_terrain_active_sections() == 0u32
+
+            rt_shutdown()
+            assert gl_api.mock_gl_is_balanced(mock)
+            assert gl_api.mock_gl_is_clean(mock)
         }
     }
 }

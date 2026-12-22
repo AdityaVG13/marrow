@@ -505,19 +505,18 @@ priv fn drain_chunk_ingest_ring_inner(
     max_records: u32,
     forward_terrain: bool,
     mut unloaded_terrain: bool,
-) -> u32 needs { sys.SysC, gl_api.GlDispatch, RtC } {
+) -> u32 needs { sys.SysC, RtC } {
+    unloaded_terrain = false
     let (ok, cap, head, tail): (bool, u64, u64, u64) = ing_ring_bounds(ring_addr, max_records)
     if !ok {
         return 0u32
     }
-    let tp_ready: bool = forward_terrain && rt_gl_aux_terrain_ingest_ready(true)
+    let queue_terrain: bool = forward_terrain && rt_gl_aux_terrain_ingest_ready()
     let rec_buf: [u8; 16384] = [0u8; 16384]
     let states: Vec<u32> = Vec.filled<u32>(4096u64, 0u32)
     let sky: Vec<u8> = Vec.filled<u8>(2048u64, 0u8)
     let blk: Vec<u8> = Vec.filled<u8>(2048u64, 0u8)
     let biomes: Vec<u32> = Vec.filled<u32>(64u64, 0u32)
-    let data_u64: Vec<u64> = if tp_ready { Vec.filled<u64>(1024u64, 0u64) } else { Vec.new<u64>() }
-    let pal_u16: Vec<u16> = if tp_ready { Vec.filled<u16>(256u64, 0u16) } else { Vec.new<u16>() }
     let drained: u32 = 0u32
     let wrapped: bool = false
     while drained < max_records && tail < head {
@@ -535,17 +534,8 @@ priv fn drain_chunk_ingest_ring_inner(
         ) {
             break
         }
-        if tp_ready {
-            if rt_gl_aux_terrain_ingest_record(
-                rec_buf[0u64..rec_len],
-                blk.view_of(),
-                sky.view_of(),
-                biomes.view_of(),
-                mut data_u64.view_of_mut(),
-                mut pal_u16.view_of_mut(),
-            ) {
-                unloaded_terrain = true
-            }
+        if queue_terrain {
+            rt_gl_aux_terrain_enqueue_record(rec_buf[0u64..rec_len])
         }
         tail += rec_len
         sys.SysC.msys_atomic_store_u64_rel(ring_addr + wire.RING_OFF_TAIL, tail)
@@ -1816,6 +1806,19 @@ priv fn rt_clear_bridge_port_bus() needs { RtC } {
     let b: HostBridge = std.hot.box_take<HostBridge>(bh)
     defer std.hot.box_put<HostBridge>(bh, move b)
     world_mirror.PortBus.clear(mut b.port_bus)
+}
+
+priv fn rt_reset_live_world_mirror(mut core: RuntimeCore, bh: u64) needs { RtC } {
+    if bh != 0u64 {
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        defer std.hot.box_put<HostBridge>(bh, move b)
+        rt_return_live_world(mut core, mut b)
+        world_mirror.clear_all(mut b.world_mirror)
+        b.inv = RtInvState.new()
+    }
+    world_mirror.clear_all(mut core.world_mirror)
+    let _ws_ok: bool = world_mirror.sync_frame_scalars(mut core.world_mirror, core.frame.bytes)
+    core.inv = RtInvState.new()
 }
 
 priv fn rt_sync_bridge_pose_and_screen(core: RuntimeCore) needs { RtC } {
@@ -3542,6 +3545,7 @@ priv fn rt_compute_active_hooks(core: RuntimeCore, mods_meta: Vec<ModMeta>) -> u
     if (core.host_flags & wire.HOST_FLAG_SERVER) == 0u32 && rt_bloodstream_shader_host_active(core) {
         mask | wire.HOOK_WORLD_SHADOW
             | wire.HOOK_WORLD_GBUFFER
+            | wire.HOOK_WORLD_DEFERRED
             | wire.HOOK_WORLD_TRANSLUCENT
             | wire.HOOK_WORLD_POST
             | wire.HOOK_CLIENT_TICK
@@ -6449,14 +6453,16 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
                 mut core.world_mirror.chunks,
                 ingest_addr,
                 CHUNK_INGEST_MAX_BATCH,
-                core.gl_ready,
+                true,
                 mut unloaded_terrain,
             )
-            if unloaded_terrain {
-                rt_set_bridge_terrain_host_pass_active(
-                    bridge_handle(),
-                    rt_gl_aux_terrain_pipe_active(core.gl_ready),
-                )
+            if hook_bit == wire.HOOK_CLIENT_TICK && core.gl_ready {
+                if rt_gl_aux_terrain_flush_if_live(mut unloaded_terrain) && unloaded_terrain {
+                    rt_set_bridge_terrain_host_pass_active(
+                        bridge_handle(),
+                        rt_gl_aux_terrain_pipe_active(core.gl_ready),
+                    )
+                }
             }
         }
     }
@@ -6606,9 +6612,12 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
                 let (ev_hook, ev_ctx): (u64, marrow.EventContext) =
                     rt_decode_server_event(sev, core.frame.bytes, frame_player, core.clot_addrs, core.clot_lens, core.clot_gens)
                 if sev.kind == wire.EV_CHUNK_UNLOAD {
-                    if rt_gl_aux_terrain_on_chunk_unload(core.gl_ready, ev_ctx.dim, ev_ctx.cx, ev_ctx.cz) is .Some(tp_act) {
-                        rt_set_bridge_terrain_host_pass_active(bh, tp_act)
-                    }
+                    let _tp_act: Option<bool> = rt_gl_aux_terrain_on_chunk_unload(
+                        false,
+                        ev_ctx.dim,
+                        ev_ctx.cx,
+                        ev_ctx.cz,
+                    )
                 }
                 if core.agent.ready
                     && block_ev_pushed < RT_MAX_BLOCK_EVENTS_PER_TICK
@@ -7280,9 +7289,12 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
                 .None => rt_event_from_frame(core.frame.bytes, hook_bit, frame_player),
             }
             if want_kind == wire.EV_CHUNK_UNLOAD {
-                if rt_gl_aux_terrain_on_chunk_unload(core.gl_ready, ev_ctx.dim, ev_ctx.cx, ev_ctx.cz) is .Some(tp_act) {
-                    rt_set_bridge_terrain_host_pass_active(bh, tp_act)
-                }
+                let _tp_act: Option<bool> = rt_gl_aux_terrain_on_chunk_unload(
+                    false,
+                    ev_ctx.dim,
+                    ev_ctx.cx,
+                    ev_ctx.cz,
+                )
             }
             if core.agent.ready && (want_kind == wire.EV_BLOCK_PLACE || want_kind == wire.EV_BLOCK_BREAK) {
                 rt_push_block_update_event(mut core.agent, want_kind == wire.EV_BLOCK_PLACE, ev_ctx)
@@ -7346,9 +7358,12 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
         }
     } else if hook_bit == wire.HOOK_WORLD_LOAD {
         rt_clear_bridge_port_bus()
-        if rt_gl_aux_terrain_on_world_unload(core.gl_ready, wire.get_i32_le(core.frame.bytes, wire.HF_DIMENSION_ID)) is .Some(tp_act) {
-            rt_set_bridge_terrain_host_pass_active(bh, tp_act)
-        }
+        rt_reset_live_world_mirror(mut core, bh)
+        let _tp_act: Option<bool> = rt_gl_aux_terrain_on_world_unload(
+            false,
+            wire.get_i32_le(core.frame.bytes, wire.HF_DIMENSION_ID),
+        )
+        rt_set_bridge_terrain_host_pass_active(bh, false)
         if rt_has_world_save_target(core) {
             commit_bridge_live_world(mut core)
             let wdir: str = core.world_dir.clone()
@@ -8652,6 +8667,7 @@ priv fn apply_config_inner(
     } else if key == CFG_VESSEL_MMDL2_REGION {
         if val.len() == 0u64 {
             rt_gl_aux_clear_mmdl2()
+            rt_set_bridge_terrain_host_pass_active(bridge_handle(), false)
         } else {
             let .Some(desc) = gpu.parse_mmdl2_region_cfg(val) else {
                 return -2i32
@@ -8666,6 +8682,9 @@ priv fn apply_config_inner(
             }
             if !rt_gl_aux_stage_mmdl2_bytes(move raw_buf, desc.crc32) {
                 return -2i32
+            }
+            if !rt_gl_aux_has_any_mmdl2() {
+                rt_set_bridge_terrain_host_pass_active(bridge_handle(), false)
             }
         }
     } else if key == "demo.hud" {
