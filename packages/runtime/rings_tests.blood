@@ -1427,16 +1427,419 @@ test "msav reload updates existing slot in place and deduplicates dirty duplicat
         assert rt_save_blob_get(reader, 10u32, 7u64, mut buf) == 11i64
         assert bytes_to_str(buf[0u64..11u64]) == "rev-2-newer"
 
-        // If two dirty slots ever share a mod_id, rt_save_world_blobs writes only once (lowest slot).
+        // Reject binding a mod_id already owned by another slot on put, mark-dirty, and explicit load.
         let dup: RuntimeCore = RuntimeCore.new()
         assert rt_save_blob_put(mut dup, 0u32, "enderio", 7u64, "canonical-slot-0")
-        assert rt_save_blob_put(mut dup, 12u32, "enderio", 7u64, "stale-dup-slot-12")
+        assert !rt_save_blob_put(mut dup, 12u32, "enderio", 7u64, "rejected-slot-12")
+        assert !rt_save_mark_dirty_store(mut dup.save_blobs, mut dup.dirty_saves, 12u32, "enderio")
+        assert dup.save_blobs.mod_ids[12u64].len() == 0u64
+        assert !save.DirtySaveTracker.is_dirty(dup.dirty_saves, 12u64)
         assert rt_save_world_blobs(mut dup, wdir, 300u64) == 1u32
         assert !save.DirtySaveTracker.any_dirty(dup.dirty_saves)
+        assert rt_load_world_blob_slot(mut dup, wdir, 12u32, "enderio") == WORLD_LOAD_NONE
+        assert dup.save_blobs.mod_ids[12u64].len() == 0u64
 
         let check_dup: RuntimeCore = RuntimeCore.new()
         assert rt_load_world_blobs(mut check_dup, wdir) == 1u32
         assert rt_save_blob_get(check_dup, 0u32, 7u64, mut buf) == 16i64
         assert bytes_to_str(buf[0u64..16u64]) == "canonical-slot-0"
+    }
+}
+
+priv fn rt_test_path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn rt_test_seed_raw_slot(
+    mut core: RuntimeCore,
+    slot: u32,
+    mod_id: str,
+    key: u64,
+    data: [u8],
+    slot_seq: u64,
+    key_seq: u64,
+) {
+    let idx: u64 = slot.to_u64()
+    core.save_blobs.mod_ids[idx] = mod_id.clone()
+    core.save_blobs.buckets[idx].insert(key, rt_copy_slice_to_vec(data))
+    if slot_seq > 0u64 {
+        core.save_blobs.slot_write_seqs[idx] = slot_seq
+    }
+    if key_seq > 0u64 {
+        core.save_blobs.key_write_seqs[idx].insert(key, key_seq)
+    }
+    let _ok: bool = save.DirtySaveTracker.mark_dirty(mut core.dirty_saves, idx)
+}
+
+test "msav world switch and disconnect isolate save blobs and flush pending writes" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemEnv } {
+        let dir_a: str = rt_test_temp_dir("msav_sw_a")
+        let dir_b: str = rt_test_temp_dir("msav_sw_b")
+        let dir_c: str = rt_test_temp_dir("msav_sw_c")
+        defer lt_rm_tree_quiet(dir_a)
+        defer lt_rm_tree_quiet(dir_b)
+        defer lt_rm_tree_quiet(dir_c)
+
+        // Seed world A with enderio.msav only.
+        let seed_a: RuntimeCore = RuntimeCore.new()
+        assert rt_save_blob_put(mut seed_a, 12u32, "enderio", 1u64, "world-a-conduit")
+        assert rt_save_blob_put(mut seed_a, 12u32, "enderio", 2u64, "world-a-only")
+        assert rt_save_world_blobs(mut seed_a, dir_a, 100u64) == 1u32
+
+        // Load world A into a fresh runtime (lands in save slot 0).
+        let core: RuntimeCore = RuntimeCore.new()
+        core.world_dir = dir_a.clone()
+        assert rt_load_world_blobs(mut core, dir_a) == 1u32
+        assert core.save_blobs.mod_ids[0u64] == "enderio"
+
+        // Trailing slash on the same world directory preserves the existing slot binding.
+        let dir_a_slash: str = "${dir_a}/"
+        assert rt_load_world_blobs(mut core, dir_a_slash) == 1u32
+        assert core.save_blobs.mod_ids[0u64] == "enderio"
+
+        // Switch to empty world B: stale blobs and bindings from A must be cleared.
+        core.world_dir = dir_b.clone()
+        assert rt_load_world_blobs(mut core, dir_b) == 0u32
+        assert core.save_blobs.mod_ids[0u64].len() == 0u64
+        assert rt_save_find_slot(core.save_blobs, "enderio") is .None
+        assert !save.DirtySaveTracker.any_dirty(core.dirty_saves)
+
+        // Dynamic mod enderio (mod slot 12) in world B reads empty and writes only key 2.
+        let b: HostBridge = HostBridge.new()
+        rt_test_register_dyn_mod(mut b, 12u32, "enderio")
+        b.active_mod_slot = 12u32
+        b.active_mod_id = "enderio"
+        rt_borrow_live_world(mut core, mut b)
+        let bh: u64 = std.hot.box_new_shared<HostBridge>(move b)
+        let buf: [u8; 64] = [0u8; 64]
+        provide { RuntimeSave(bh) } {
+            assert marrow.Save.load_blob(1u64, mut buf) == -1i64
+            assert marrow.Save.load_blob(2u64, mut buf) == -1i64
+            assert marrow.Save.save_blob(2u64, "world-b-fresh")
+        }
+        let b_end: HostBridge = std.hot.box_take<HostBridge>(bh)
+        rt_commit_live_world_to_core(mut core, mut b_end)
+        assert rt_save_world_blobs(mut core, dir_b, 200u64) == 1u32
+
+        // Rejoin world B: only key 2 exists; world A's key 1 never leaked into B.
+        let check_b: RuntimeCore = RuntimeCore.new()
+        assert rt_load_world_blobs(mut check_b, dir_b) == 1u32
+        let .Some(sb) = rt_save_find_slot(check_b.save_blobs, "enderio") else {
+            assert false
+            return
+        }
+        assert rt_save_blob_get(check_b, sb, 1u64, mut buf) == -1i64
+        assert rt_save_blob_get(check_b, sb, 2u64, mut buf) == 13i64
+        assert bytes_to_str(buf[0u64..13u64]) == "world-b-fresh"
+
+        // Pending dirty write in world A is flushed to A (not C) when switching A -> empty C.
+        let sw: RuntimeCore = RuntimeCore.new()
+        sw.world_dir = dir_a.clone()
+        assert rt_load_world_blobs(mut sw, dir_a) == 1u32
+        assert rt_save_blob_put(mut sw, 0u32, "enderio", 1u64, "world-a-pending")
+        assert save.DirtySaveTracker.is_dirty(sw.dirty_saves, 0u64)
+        sw.world_dir = dir_c.clone()
+        assert rt_load_world_blobs(mut sw, dir_c) == 0u32
+        assert !save.DirtySaveTracker.any_dirty(sw.dirty_saves)
+        assert sw.save_blobs.mod_ids[0u64].len() == 0u64
+        let .Some(cp) = save.build_world_save_journal_paths(dir_c, "enderio") else {
+            assert false
+            return
+        }
+        assert !rt_test_path_exists(cp.primary)
+
+        let check_a: RuntimeCore = RuntimeCore.new()
+        assert rt_load_world_blobs(mut check_a, dir_a) == 1u32
+        assert rt_save_blob_get(check_a, 0u32, 1u64, mut buf) == 15i64
+        assert bytes_to_str(buf[0u64..15u64]) == "world-a-pending"
+
+        // Disconnect via empty world_dir flushes dirty A to A and clears in-memory state.
+        assert rt_save_blob_put(mut check_a, 0u32, "enderio", 3u64, "world-a-dc")
+        assert rt_load_world_blobs(mut check_a, "") == 0u32
+        assert !save.DirtySaveTracker.any_dirty(check_a.dirty_saves)
+        assert check_a.save_blobs.mod_ids[0u64].len() == 0u64
+        assert rt_save_blob_get(check_a, 0u32, 1u64, mut buf) == -1i64
+
+        // Calling rt_save_world_blobs directly with a different dir C never writes A's blobs to C.
+        let cross: RuntimeCore = RuntimeCore.new()
+        assert rt_load_world_blobs(mut cross, dir_a) == 1u32
+        assert rt_save_blob_get(cross, 0u32, 3u64, mut buf) == 10i64
+        assert bytes_to_str(buf[0u64..10u64]) == "world-a-dc"
+        assert rt_save_blob_put(mut cross, 0u32, "enderio", 4u64, "must-stay-in-a")
+        assert rt_save_world_blobs(mut cross, dir_c, 300u64) == 0u32
+        assert !rt_test_path_exists(cp.primary)
+        assert !save.DirtySaveTracker.any_dirty(cross.dirty_saves)
+        assert cross.save_blobs.mod_ids[0u64].len() == 0u64
+
+        // Config-level core.world_dir change to "" or C blocks reads and clears on borrow/put/sync.
+        let cfg_c: RuntimeCore = RuntimeCore.new()
+        cfg_c.world_dir = dir_a.clone()
+        assert rt_load_world_blobs(mut cfg_c, dir_a) == 1u32
+        assert rt_save_blob_get(cfg_c, 0u32, 4u64, mut buf) == 14i64
+        cfg_c.world_dir = ""
+        assert rt_save_blob_get(cfg_c, 0u32, 4u64, mut buf) == -1i64
+        let b_dc: HostBridge = HostBridge.new()
+        rt_borrow_live_world(mut cfg_c, mut b_dc)
+        assert b_dc.save_blobs.mod_ids[0u64].len() == 0u64
+        rt_return_live_world(mut cfg_c, mut b_dc)
+
+        // Switching core.world_dir while borrowed clears bridge store on rt_sync_live_world_from_frame.
+        cfg_c.world_dir = dir_a.clone()
+        assert rt_load_world_blobs(mut cfg_c, dir_a) == 1u32
+        let ce: u64 = rt_alloc_dual_ring(1024u64)
+        let se: u64 = rt_alloc_dual_ring(1024u64)
+        let cc: u64 = rt_alloc_dual_ring(1024u64)
+        let sc: u64 = rt_alloc_dual_ring(1024u64)
+        let dg: u64 = rt_alloc_dual_ring(1024u64)
+        let f_addr: u64 = rt_make_dual_frame(ce, se, cc, sc, dg)
+        defer RtC.mrt_free(ce)
+        defer RtC.mrt_free(se)
+        defer RtC.mrt_free(cc)
+        defer RtC.mrt_free(sc)
+        defer RtC.mrt_free(dg)
+        defer RtC.mrt_free(f_addr)
+        let _u1: bool = rt_sync_live_world_from_frame(mut cfg_c, mut b_dc, f_addr)
+        assert cfg_c.world_borrowed_to_bridge && b_dc.world_borrowed
+        assert b_dc.save_blobs.mod_ids[0u64] == "enderio"
+        cfg_c.world_dir = dir_c.clone()
+        let _u2: bool = rt_sync_live_world_from_frame(mut cfg_c, mut b_dc, f_addr)
+        assert b_dc.save_blobs.mod_ids[0u64].len() == 0u64
+        rt_return_live_world(mut cfg_c, mut b_dc)
+
+        // rt_save_blob_put after switching core.world_dir wipes stale A before writing B.
+        cfg_c.world_dir = dir_a.clone()
+        assert rt_load_world_blobs(mut cfg_c, dir_a) == 1u32
+        cfg_c.world_dir = dir_c.clone()
+        assert rt_save_blob_put(mut cfg_c, 0u32, "enderio", 9u64, "only-c")
+        assert rt_save_blob_get(cfg_c, 0u32, 1u64, mut buf) == -1i64
+        assert rt_save_blob_get(cfg_c, 0u32, 9u64, mut buf) == 6i64
+        rt_clear_world_saves(mut cfg_c)
+        assert cfg_c.save_blobs.mod_ids[0u64].len() == 0u64
+        assert !save.DirtySaveTracker.any_dirty(cfg_c.dirty_saves)
+
+        // rt_load_world_blob_slot clears stale A when switching to a world without that file.
+        let slot_sw: RuntimeCore = RuntimeCore.new()
+        assert rt_load_world_blob_slot(mut slot_sw, dir_a, 0u32, "enderio") == WORLD_LOAD_PRIMARY
+        assert rt_load_world_blob_slot(mut slot_sw, dir_c, 0u32, "enderio") == WORLD_LOAD_NONE
+        assert slot_sw.save_blobs.mod_ids[0u64].len() == 0u64
+
+        // Unbound core with stale dirty data does not leak it when loading empty world C.
+        let unbound: RuntimeCore = RuntimeCore.new()
+        assert rt_save_blob_put(mut unbound, 3u32, "enderio", 1u64, "unbound-stale")
+        assert rt_load_world_blobs(mut unbound, dir_c) == 0u32
+        assert unbound.save_blobs.mod_ids[3u64].len() == 0u64
+        assert !save.DirtySaveTracker.any_dirty(unbound.dirty_saves)
+    }
+}
+
+test "msav duplicate dirty slots prefer newest write sequence and guard conflicts" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemEnv } {
+        let wdir: str = rt_test_temp_dir("msav_dup_seq")
+        defer lt_rm_tree_quiet(wdir)
+        let buf: [u8; 64] = [0u8; 64]
+
+        // Higher slot has newer sequence on overlapping key 7; disjoint keys merge cleanly.
+        let dup1: RuntimeCore = RuntimeCore.new()
+        rt_test_seed_raw_slot(mut dup1, 0u32, "enderio", 7u64, "older-v1", 1u64, 1u64)
+        rt_test_seed_raw_slot(mut dup1, 0u32, "enderio", 8u64, "keep-slot-0", 1u64, 1u64)
+        rt_test_seed_raw_slot(mut dup1, 12u32, "enderio", 7u64, "newer-v2", 2u64, 2u64)
+        rt_test_seed_raw_slot(mut dup1, 12u32, "enderio", 9u64, "keep-slot-12", 3u64, 3u64)
+        // rt_save_find_slot also resolves the highest-sequence slot when duplicates exist.
+        assert rt_save_find_slot(dup1.save_blobs, "enderio") == .Some(12u32)
+        assert rt_save_world_blobs(mut dup1, wdir, 100u64) == 1u32
+        assert !save.DirtySaveTracker.any_dirty(dup1.dirty_saves)
+        assert dup1.save_blobs.mod_ids[0u64] == "enderio"
+        assert dup1.save_blobs.mod_ids[12u64].len() == 0u64
+
+        let c1: RuntimeCore = RuntimeCore.new()
+        assert rt_load_world_blobs(mut c1, wdir) == 1u32
+        assert rt_save_blob_get(c1, 0u32, 7u64, mut buf) == 8i64
+        assert bytes_to_str(buf[0u64..8u64]) == "newer-v2"
+        assert rt_save_blob_get(c1, 0u32, 8u64, mut buf) == 11i64
+        assert bytes_to_str(buf[0u64..11u64]) == "keep-slot-0"
+        assert rt_save_blob_get(c1, 0u32, 9u64, mut buf) == 12i64
+        assert bytes_to_str(buf[0u64..12u64]) == "keep-slot-12"
+
+        // Reverse order: lower slot has newer sequence -> lower slot wins.
+        let dup2: RuntimeCore = RuntimeCore.new()
+        rt_test_seed_raw_slot(mut dup2, 12u32, "enderio", 7u64, "older-hi", 1u64, 1u64)
+        rt_test_seed_raw_slot(mut dup2, 0u32, "enderio", 7u64, "newer-lo", 4u64, 4u64)
+        assert rt_save_world_blobs(mut dup2, wdir, 200u64) == 1u32
+        assert !save.DirtySaveTracker.any_dirty(dup2.dirty_saves)
+        let c2: RuntimeCore = RuntimeCore.new()
+        assert rt_load_world_blobs(mut c2, wdir) == 1u32
+        assert rt_save_blob_get(c2, 0u32, 7u64, mut buf) == 8i64
+        assert bytes_to_str(buf[0u64..8u64]) == "newer-lo"
+
+        // Conflicting untracked duplicates (seq 0 vs seq 0, differing bytes) do not overwrite disk or clear dirty.
+        let conf: RuntimeCore = RuntimeCore.new()
+        rt_test_seed_raw_slot(mut conf, 0u32, "enderio", 7u64, "branch-a", 0u64, 0u64)
+        rt_test_seed_raw_slot(mut conf, 12u32, "enderio", 7u64, "branch-b", 0u64, 0u64)
+        assert rt_save_world_blobs(mut conf, wdir, 300u64) == 0u32
+        assert save.DirtySaveTracker.is_dirty(conf.dirty_saves, 0u64)
+        assert save.DirtySaveTracker.is_dirty(conf.dirty_saves, 12u64)
+
+        // Tracked (seq 1) vs untracked (seq 0) with differing bytes is also treated as a conflict.
+        let conf2: RuntimeCore = RuntimeCore.new()
+        rt_test_seed_raw_slot(mut conf2, 0u32, "enderio", 7u64, "tracked-v1", 1u64, 1u64)
+        rt_test_seed_raw_slot(mut conf2, 12u32, "enderio", 7u64, "untracked-v2", 0u64, 0u64)
+        assert rt_save_world_blobs(mut conf2, wdir, 310u64) == 0u32
+        assert save.DirtySaveTracker.is_dirty(conf2.dirty_saves, 0u64)
+        assert save.DirtySaveTracker.is_dirty(conf2.dirty_saves, 12u64)
+
+        // Disk file still holds the last clean commit ("newer-lo").
+        let c3: RuntimeCore = RuntimeCore.new()
+        assert rt_load_world_blobs(mut c3, wdir) == 1u32
+        assert rt_save_blob_get(c3, 0u32, 7u64, mut buf) == 8i64
+        assert bytes_to_str(buf[0u64..8u64]) == "newer-lo"
+
+        // Untracked duplicates with identical bytes on shared key plus disjoint key merge cleanly.
+        let same: RuntimeCore = RuntimeCore.new()
+        rt_test_seed_raw_slot(mut same, 0u32, "enderio", 7u64, "identical", 0u64, 0u64)
+        rt_test_seed_raw_slot(mut same, 12u32, "enderio", 7u64, "identical", 0u64, 0u64)
+        rt_test_seed_raw_slot(mut same, 12u32, "enderio", 10u64, "extra-key", 0u64, 0u64)
+        assert rt_save_world_blobs(mut same, wdir, 400u64) == 1u32
+        assert !save.DirtySaveTracker.any_dirty(same.dirty_saves)
+        let c4: RuntimeCore = RuntimeCore.new()
+        assert rt_load_world_blobs(mut c4, wdir) == 1u32
+        assert rt_save_blob_get(c4, 0u32, 7u64, mut buf) == 9i64
+        assert bytes_to_str(buf[0u64..9u64]) == "identical"
+        assert rt_save_blob_get(c4, 0u32, 10u64, mut buf) == 9i64
+        assert bytes_to_str(buf[0u64..9u64]) == "extra-key"
+
+        // Single dirty slot 12 clears a stale clean duplicate at slot 0 after flushing.
+        let clean_dup: RuntimeCore = RuntimeCore.new()
+        clean_dup.save_blobs.mod_ids[0u64] = "enderio"
+        clean_dup.save_blobs.buckets[0u64].insert(7u64, rt_copy_slice_to_vec("stale-clean"))
+        rt_test_seed_raw_slot(mut clean_dup, 12u32, "enderio", 7u64, "fresh-dirty", 1u64, 1u64)
+        assert rt_save_world_blobs(mut clean_dup, wdir, 500u64) == 1u32
+        assert clean_dup.save_blobs.mod_ids[0u64].len() == 0u64
+        assert clean_dup.save_blobs.mod_ids[12u64] == "enderio"
+        assert rt_save_find_slot(clean_dup.save_blobs, "enderio") == .Some(12u32)
+    }
+}
+
+test "msav reload prefers valid primary over higher-tick backup after clock reset" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemEnv } {
+        let wdir: str = rt_test_temp_dir("msav_clock_reset")
+        defer lt_rm_tree_quiet(wdir)
+        let buf: [u8; 64] = [0u8; 64]
+
+        // Save v1 at tick 18000, then save v2 at tick 1000 (day time moved backwards).
+        let w: RuntimeCore = RuntimeCore.new()
+        assert rt_save_blob_put(mut w, 0u32, "enderio", 1u64, "v1-tick-18000")
+        assert rt_save_world_blobs(mut w, wdir, 18000u64) == 1u32
+        assert rt_save_blob_put(mut w, 0u32, "enderio", 1u64, "v2-tick-1000")
+        assert rt_save_world_blobs(mut w, wdir, 1000u64) == 1u32
+
+        let .Some(paths) = save.build_world_save_journal_paths(wdir, "enderio") else {
+            assert false
+            return
+        }
+        assert rt_test_path_exists(paths.primary)
+        assert rt_test_path_exists(paths.backup)
+
+        // Valid primary v2 (tick 1000) must win over backup v1 (tick 18000).
+        let r1: RuntimeCore = RuntimeCore.new()
+        assert rt_load_world_blob_slot(mut r1, wdir, 0u32, "enderio") == WORLD_LOAD_PRIMARY
+        assert rt_save_blob_get(r1, 0u32, 1u64, mut buf) == 12i64
+        assert bytes_to_str(buf[0u64..12u64]) == "v2-tick-1000"
+
+        let r2: RuntimeCore = RuntimeCore.new()
+        assert rt_load_world_blobs(mut r2, wdir) == 1u32
+        assert rt_save_blob_get(r2, 0u32, 1u64, mut buf) == 12i64
+        assert bytes_to_str(buf[0u64..12u64]) == "v2-tick-1000"
+
+        // Valid outer envelope wrapping an invalid inner region payload falls back to backup.
+        let bad_env: Vec<u8> = save.encode_world_save_envelope("enderio", save.SAVE_VERSION, 2000u64, "not-an-msrg", false)?
+        std.sys.Fs.write_atomic(paths.primary, bad_env.view_of())?
+        let r3: RuntimeCore = RuntimeCore.new()
+        assert rt_load_world_blob_slot(mut r3, wdir, 0u32, "enderio") == WORLD_LOAD_BACKUP
+        assert rt_save_blob_get(r3, 0u32, 1u64, mut buf) == 13i64
+        assert bytes_to_str(buf[0u64..13u64]) == "v1-tick-18000"
+
+        // Missing primary falls back to backup.
+        std.sys.Fs.remove(paths.primary)?
+        let r4: RuntimeCore = RuntimeCore.new()
+        assert rt_load_world_blob_slot(mut r4, wdir, 0u32, "enderio") == WORLD_LOAD_BACKUP
+        assert rt_save_blob_get(r4, 0u32, 1u64, mut buf) == 13i64
+        assert bytes_to_str(buf[0u64..13u64]) == "v1-tick-18000"
+
+        // Same-world reload preserves preferred slot even when alphabetically earlier mods exist.
+        let wdir_p: str = rt_test_temp_dir("msav_pin_order")
+        defer lt_rm_tree_quiet(wdir_p)
+        let wp: RuntimeCore = RuntimeCore.new()
+        assert rt_save_blob_put(mut wp, 0u32, "aaa", 1u64, "a")
+        assert rt_save_blob_put(mut wp, 1u32, "bbb", 1u64, "b")
+        assert rt_save_blob_put(mut wp, 5u32, "ccc", 1u64, "c")
+        assert rt_save_blob_put(mut wp, 2u32, "mekanism", 1u64, "m")
+        assert rt_save_world_blobs(mut wp, wdir_p, 10u64) == 4u32
+        assert rt_load_world_blobs(mut wp, wdir_p) == 4u32
+        assert wp.save_blobs.mod_ids[2u64] == "mekanism"
+        assert rt_save_blob_get(wp, 2u32, 1u64, mut buf) == 1i64
+        assert bytes_to_str(buf[0u64..1u64]) == "m"
+    }
+}
+
+test "msav flush enforces raw envelope and encoded frame limits before rotation" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemEnv } {
+        let wdir: str = rt_test_temp_dir("msav_size_limit")
+        defer lt_rm_tree_quiet(wdir)
+
+        // Exact boundary and overflow checks on raw envelope and encoded frame guards.
+        let max_env: u64 = wsave_raw_envelope_limit()
+        let overhead: u64 = save.WORLD_SAVE_HEADER_BYTES + 7u64
+        assert wsave_raw_envelope_fits(max_env - overhead, 7u64, max_env)
+        assert !wsave_raw_envelope_fits(max_env - overhead + 1u64, 7u64, max_env)
+        assert !wsave_raw_envelope_fits(0xFFFF_FFFF_FFFF_FFFFu64, 7u64, max_env)
+        assert !wsave_raw_envelope_fits(1u64, 0u64, max_env)
+        assert !wsave_raw_envelope_fits(1u64, save.WORLD_SAVE_MAX_MOD_ID_BYTES + 1u64, max_env)
+        assert wsave_encoded_frame_fits(WORLD_SAVE_MAX_BYTES, WORLD_SAVE_MAX_BYTES)
+        assert !wsave_encoded_frame_fits(WORLD_SAVE_MAX_BYTES + 1u64, WORLD_SAVE_MAX_BYTES)
+
+        let tiny: Map<u64, Vec<u8>> = Map.new<u64, Vec<u8>>()
+        tiny.insert(1u64, rt_copy_slice_to_vec("12345678"))
+        let exact_reg: u64 = save.REGION_HEADER_BYTES + save.REGION_INDEX_STRIDE + 8u64
+        assert wsave_bucket_region_bytes_bounded(tiny, exact_reg) == .Some(exact_reg)
+        assert wsave_bucket_region_bytes_bounded(tiny, exact_reg - 1u64) is .None
+
+        // Seed a valid save for enderio (no backup yet).
+        let core: RuntimeCore = RuntimeCore.new()
+        assert rt_save_blob_put(mut core, 0u32, "enderio", 0u64, "v1-safe")
+        assert rt_save_world_blobs(mut core, wdir, 100u64) == 1u32
+        let .Some(ep) = save.build_world_save_journal_paths(wdir, "enderio") else {
+            assert false
+            return
+        }
+        assert rt_test_path_exists(ep.primary)
+        assert !rt_test_path_exists(ep.backup)
+
+        // Stage 65 distinct 1 MiB zero-filled blobs under enderio (exceeds 64 MiB raw envelope limit).
+        let k: u64 = 1u64
+        while k <= 65u64 {
+            core.save_blobs.buckets[0u64].insert(k, Vec.filled<u8>(1_048_576u64, 0u8))
+            k += 1u64
+        }
+        assert rt_save_mark_dirty_store(mut core.save_blobs, mut core.dirty_saves, 0u32, "enderio")
+        assert rt_save_blob_put(mut core, 1u32, "laserio", 1u64, "healthy-mod")
+
+        // Flush commits laserio only; enderio fails before writing temp or rotating primary to backup.
+        assert rt_save_world_blobs(mut core, wdir, 200u64) == 1u32
+        assert save.DirtySaveTracker.is_dirty(core.dirty_saves, 0u64)
+        assert !save.DirtySaveTracker.is_dirty(core.dirty_saves, 1u64)
+        assert !rt_test_path_exists(ep.temp)
+        assert !rt_test_path_exists(ep.backup)
+
+        let fresh: RuntimeCore = RuntimeCore.new()
+        assert rt_load_world_blobs(mut fresh, wdir) == 2u32
+        let buf: [u8; 32] = [0u8; 32]
+        assert rt_save_blob_get(fresh, 0u32, 0u64, mut buf) == 7i64
+        assert bytes_to_str(buf[0u64..7u64]) == "v1-safe"
+        assert rt_save_blob_get(fresh, 1u32, 1u64, mut buf) == 11i64
+        assert bytes_to_str(buf[0u64..11u64]) == "healthy-mod"
     }
 }

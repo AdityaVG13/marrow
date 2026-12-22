@@ -1,9 +1,10 @@
 namespace runtime
 
 // Live `world_mirror.WorldMirror` query backing and atomic `.msav` per-world
-// blob persistence (`save.build_world_save_journal_paths` +
-// `save.pick_latest_valid_save` with `.msav.tmp` -> `.msav.bak` -> `.msav`
-// rotation on `HOOK_WORLD_SAVE` / `HOOK_WORLD_LOAD`). Zero `b.sim` fallback.
+// blob persistence (`save.build_world_save_journal_paths` with
+// `.msav.tmp` -> `.msav.bak` -> `.msav` rotation on `HOOK_WORLD_SAVE` /
+// `HOOK_WORLD_LOAD`, preferring the latest valid committed primary `.msav`
+// and falling back to `.msav.bak` on missing or corrupt primary). Zero `b.sim` fallback.
 
 priv const WORLD_MAX_Y_LEGACY: i32 = 255i32
 priv const WORLD_MAX_Y_MODERN: i32 = 319i32
@@ -25,6 +26,11 @@ pub struct WorldSaveBlobs {
     pub mod_ids: Vec<str>
     /// Opaque `u64`-keyed byte blobs per slot (`0..255`).
     pub buckets: Vec<Map<u64, Vec<u8>>>
+    priv slot_write_seqs: Vec<u64>
+    priv key_write_seqs: Vec<Map<u64, u64>>
+    priv next_write_seq: u64
+    priv bound_world_dir: str
+    priv bound_from_core_cfg: bool
 }
 
 /// Constructs an empty 256-slot `WorldSaveBlobs` store.
@@ -32,16 +38,175 @@ pub fn WorldSaveBlobs.new() -> WorldSaveBlobs {
     let cap: u64 = MAX_MOD_SLOTS.to_u64()
     let mod_ids: Vec<str> = Vec.with_capacity<str>(cap)
     let buckets: Vec<Map<u64, Vec<u8>>> = Vec.with_capacity<Map<u64, Vec<u8>>>(cap)
+    let slot_write_seqs: Vec<u64> = Vec.with_capacity<u64>(cap)
+    let key_write_seqs: Vec<Map<u64, u64>> = Vec.with_capacity<Map<u64, u64>>(cap)
     let i: u64 = 0u64
     while i < cap {
         mod_ids.push("")
         buckets.push(Map.new<u64, Vec<u8>>())
+        slot_write_seqs.push(0u64)
+        key_write_seqs.push(Map.new<u64, u64>())
         i += 1u64
     }
     WorldSaveBlobs {
         mod_ids: move mod_ids,
         buckets: move buckets,
+        slot_write_seqs: move slot_write_seqs,
+        key_write_seqs: move key_write_seqs,
+        next_write_seq: 0u64,
+        bound_world_dir: "",
+        bound_from_core_cfg: false,
     }
+}
+
+priv const WSAVE_SEQ_MAX: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+priv fn wsave_next_seq(mut blobs: WorldSaveBlobs) -> u64 {
+    if blobs.next_write_seq < WSAVE_SEQ_MAX {
+        blobs.next_write_seq += 1u64
+    }
+    blobs.next_write_seq
+}
+
+priv fn wsave_record_slot_seq(mut blobs: WorldSaveBlobs, idx: u64, seq: u64) {
+    if idx < blobs.slot_write_seqs.len() {
+        blobs.slot_write_seqs[idx] = seq
+    }
+}
+
+priv fn wsave_record_key_seq(mut blobs: WorldSaveBlobs, idx: u64, key: u64, seq: u64) {
+    if idx < blobs.key_write_seqs.len() {
+        blobs.key_write_seqs[idx].insert(key, seq)
+    }
+}
+
+priv fn wsave_get_slot_seq(blobs: WorldSaveBlobs, idx: u64) -> u64 {
+    if idx < blobs.slot_write_seqs.len() {
+        blobs.slot_write_seqs[idx]
+    } else {
+        0u64
+    }
+}
+
+priv fn wsave_get_key_seq(blobs: WorldSaveBlobs, idx: u64, key: u64) -> u64 {
+    if idx < blobs.key_write_seqs.len() {
+        blobs.key_write_seqs[idx].lookup(key) ?? 0u64
+    } else {
+        0u64
+    }
+}
+
+priv fn wsave_trimmed_dir_len(raw: [u8]) -> u64 {
+    let n: u64 = raw.len()
+    while n > 0u64 {
+        let last: u8 = raw[n - 1u64]
+        if last == 0x2Fu8 || last == 0x5Cu8 {
+            n -= 1u64
+        } else {
+            return n
+        }
+    }
+    0u64
+}
+
+priv fn wsave_normalize_dir(world_dir: str) -> str {
+    let raw: [u8] = world_dir
+    let n: u64 = wsave_trimmed_dir_len(raw)
+    if n == 0u64 {
+        ""
+    } else if n == raw.len() {
+        world_dir.clone()
+    } else {
+        world_dir[0u64..n].clone()
+    }
+}
+
+priv fn wsave_dir_eq_normalized(raw_dir: str, norm_bound: str) -> bool {
+    if raw_dir == norm_bound {
+        return true
+    }
+    let raw: [u8] = raw_dir
+    let bound: [u8] = norm_bound
+    let n: u64 = wsave_trimmed_dir_len(raw)
+    if n != bound.len() {
+        return false
+    }
+    if n == 0u64 {
+        return true
+    }
+    std.bytes.eq(raw[0u64..n], bound)
+}
+
+priv fn wsave_dir_mismatch_for(blobs: WorldSaveBlobs, core_world_dir: str) -> bool {
+    if blobs.bound_world_dir.len() == 0u64 {
+        return false
+    }
+    let raw: [u8] = core_world_dir
+    if wsave_trimmed_dir_len(raw) == 0u64 {
+        return blobs.bound_from_core_cfg
+    }
+    !wsave_dir_eq_normalized(core_world_dir, blobs.bound_world_dir)
+}
+
+priv fn wsave_reset_slot(mut blobs: WorldSaveBlobs, idx: u64) {
+    if idx < blobs.mod_ids.len() {
+        blobs.mod_ids[idx] = ""
+    }
+    if idx < blobs.buckets.len() {
+        blobs.buckets[idx].clear()
+    }
+    if idx < blobs.slot_write_seqs.len() {
+        blobs.slot_write_seqs[idx] = 0u64
+    }
+    if idx < blobs.key_write_seqs.len() {
+        blobs.key_write_seqs[idx].clear()
+    }
+}
+
+priv fn wsave_reset_store(mut blobs: WorldSaveBlobs, mut dirty: save.DirtySaveTracker) {
+    let n: u64 = blobs.mod_ids.len()
+    let i: u64 = 0u64
+    while i < n {
+        wsave_reset_slot(mut blobs, i)
+        i += 1u64
+    }
+    blobs.next_write_seq = 0u64
+    blobs.bound_world_dir = ""
+    blobs.bound_from_core_cfg = false
+    save.DirtySaveTracker.clear_all(mut dirty)
+}
+
+priv fn wsave_sync_store_to_core_dir(
+    mut blobs: WorldSaveBlobs,
+    mut dirty: save.DirtySaveTracker,
+    core_world_dir: str,
+) {
+    if wsave_dir_mismatch_for(blobs, core_world_dir) {
+        wsave_reset_store(mut blobs, mut dirty)
+        let norm_core: str = wsave_normalize_dir(core_world_dir)
+        if norm_core.len() > 0u64 {
+            blobs.bound_world_dir = move norm_core
+            blobs.bound_from_core_cfg = true
+        }
+        return
+    }
+    let raw: [u8] = core_world_dir
+    if wsave_trimmed_dir_len(raw) == 0u64 {
+        return
+    }
+    if blobs.bound_world_dir.len() == 0u64 {
+        blobs.bound_world_dir = wsave_normalize_dir(core_world_dir)
+        blobs.bound_from_core_cfg = true
+    } else if !blobs.bound_from_core_cfg && wsave_dir_eq_normalized(core_world_dir, blobs.bound_world_dir) {
+        blobs.bound_from_core_cfg = true
+    }
+}
+
+/// Clears all in-memory world save blobs, slot bindings, dirty flags, and the bound world directory.
+///
+/// Call after returning any borrowed `HostBridge` store when switching or clearing `core.world_dir`.
+pub fn rt_clear_world_saves(mut core: RuntimeCore) {
+    wsave_reset_store(mut core.save_blobs, mut core.dirty_saves)
 }
 
 priv fn world_max_y_for_mc(mc_version: u32) -> i32 {
@@ -196,6 +361,9 @@ pub fn rt_world_port_slots(
 
 /// Stores `data` under `(slot, key)` in `blobs`, binds `mod_id` to `slot`,
 /// and marks `slot` dirty in `dirty`.
+///
+/// Rejects invalid `mod_id` values, slots owned by another mod, and bindings whose
+/// `mod_id` is already owned by a different slot.
 pub fn rt_save_blob_put_store(
     mut blobs: WorldSaveBlobs,
     mut dirty: save.DirtySaveTracker,
@@ -214,14 +382,20 @@ pub fn rt_save_blob_put_store(
     if blobs.mod_ids[idx].len() > 0u64 && blobs.mod_ids[idx] != mod_id {
         return false
     }
+    if rt_save_find_other_slot(blobs, mod_id, slot).is_some() {
+        return false
+    }
     let copied: Vec<u8> = Vec.with_capacity<u8>(data.len())
     let i: u64 = 0u64
     while i < data.len() {
         copied.push(data[i])
         i += 1u64
     }
+    let seq: u64 = wsave_next_seq(mut blobs)
     blobs.mod_ids[idx] = mod_id.clone()
     blobs.buckets[idx].insert(key, move copied)
+    wsave_record_slot_seq(mut blobs, idx, seq)
+    wsave_record_key_seq(mut blobs, idx, key, seq)
     save.DirtySaveTracker.mark_dirty(mut dirty, idx)
 }
 
@@ -247,6 +421,9 @@ pub fn rt_save_blob_get_store(blobs: WorldSaveBlobs, slot: u32, key: u64, mut ou
 }
 
 /// Binds `mod_id` to `slot` in `blobs` and marks `slot` dirty in `dirty` for the next save flush.
+///
+/// Rejects invalid `mod_id` values, slots owned by another mod, and bindings whose
+/// `mod_id` is already owned by a different slot.
 pub fn rt_save_mark_dirty_store(
     mut blobs: WorldSaveBlobs,
     mut dirty: save.DirtySaveTracker,
@@ -263,19 +440,28 @@ pub fn rt_save_mark_dirty_store(
     if blobs.mod_ids[idx].len() > 0u64 && blobs.mod_ids[idx] != mod_id {
         return false
     }
+    if rt_save_find_other_slot(blobs, mod_id, slot).is_some() {
+        return false
+    }
+    let seq: u64 = wsave_next_seq(mut blobs)
     blobs.mod_ids[idx] = mod_id.clone()
+    wsave_record_slot_seq(mut blobs, idx, seq)
     save.DirtySaveTracker.mark_dirty(mut dirty, idx)
 }
 
 /// Stores `data` under `(slot, key)` in `core.save_blobs`, binds `mod_id` to `slot`,
 /// and marks `slot` dirty in `core.dirty_saves`.
 pub fn rt_save_blob_put(mut core: RuntimeCore, slot: u32, mod_id: str, key: u64, data: [u8]) -> bool {
+    wsave_sync_store_to_core_dir(mut core.save_blobs, mut core.dirty_saves, core.world_dir)
     rt_save_blob_put_store(mut core.save_blobs, mut core.dirty_saves, slot, mod_id, key, data)
 }
 
 /// Reads the blob stored under `(slot, key)` into `out`, returning its full byte length
-/// or `-1` when absent.
+/// or `-1` when absent or when `core.world_dir` has switched away from the bound store.
 pub fn rt_save_blob_get(core: RuntimeCore, slot: u32, key: u64, mut out: [u8]) -> i64 {
+    if wsave_dir_mismatch_for(core.save_blobs, core.world_dir) {
+        return -1i64
+    }
     rt_save_blob_get_store(core.save_blobs, slot, key, mut out)
 }
 
@@ -283,12 +469,17 @@ pub fn rt_save_blob_get(core: RuntimeCore, slot: u32, key: u64, mut out: [u8]) -
 /// with zero heap allocation so `RuntimeWorld`, `RuntimeWorldRead`, `RuntimeWorldWrite`,
 /// and `RuntimeSave` operate directly on the live runtime backing while `core` is checked out.
 ///
-/// Idempotent when already borrowed. Pair with `rt_return_live_world` or
-/// `rt_commit_live_world_to_core` before calling `rt_save_world_blobs` or `rt_load_world_blobs`.
+/// Clears stale `save_blobs` and `dirty_saves` when `core.world_dir` changed away from the
+/// bound world directory. Idempotent when already borrowed. Pair with `rt_return_live_world`
+/// or `rt_commit_live_world_to_core` before calling `rt_save_world_blobs` or `rt_load_world_blobs`.
 pub fn rt_borrow_live_world(mut core: RuntimeCore, mut b: HostBridge) {
     if core.world_borrowed_to_bridge || b.world_borrowed {
+        if core.world_borrowed_to_bridge && b.world_borrowed {
+            wsave_sync_store_to_core_dir(mut b.save_blobs, mut b.dirty_saves, core.world_dir)
+        }
         return
     }
+    wsave_sync_store_to_core_dir(mut core.save_blobs, mut core.dirty_saves, core.world_dir)
     std.mem.swap<world_mirror.WorldMirror>(mut core.world_mirror, mut b.world_mirror)
     std.mem.swap<WorldSaveBlobs>(mut core.save_blobs, mut b.save_blobs)
     std.mem.swap<save.DirtySaveTracker>(mut core.dirty_saves, mut b.dirty_saves)
@@ -343,6 +534,12 @@ pub fn rt_sync_live_world_from_frame(
     let is_sim: bool = (frame_addr == 0u64)
         || (!routes.is_dual && (live_flags & wire.HOST_FLAG_HEADLESS) != 0u32)
     b.is_headless_sim = is_sim
+
+    if core.world_borrowed_to_bridge && b.world_borrowed {
+        wsave_sync_store_to_core_dir(mut b.save_blobs, mut b.dirty_saves, core.world_dir)
+    } else if !core.world_borrowed_to_bridge && !b.world_borrowed {
+        wsave_sync_store_to_core_dir(mut core.save_blobs, mut core.dirty_saves, core.world_dir)
+    }
 
     if !is_sim {
         rt_borrow_live_world(mut core, mut b)
@@ -427,20 +624,216 @@ priv fn wsave_read_bounded_opt(path: str) -> Vec<u8> needs { std.sys.Fs } {
     }
 }
 
-/// Flushes every dirty slot in `core.dirty_saves` to disk under `world_dir` using
-/// `save.build_world_save_journal_paths`, writing `.msav.tmp` durably, rotating
-/// `.msav` -> `.msav.bak`, and renaming `.msav.tmp` -> `.msav`.
-///
-/// Returns the number of mod save files committed cleanly.
-pub fn rt_save_world_blobs(
+priv fn wsave_raw_envelope_limit() -> u64 {
+    let probe_max: u64 = save.WORLD_SAVE_MAX_PROBE_BYTES.to_u64()
+    if WORLD_SAVE_MAX_BYTES < probe_max {
+        WORLD_SAVE_MAX_BYTES
+    } else {
+        probe_max
+    }
+}
+
+priv fn wsave_raw_envelope_fits(region_bytes: u64, mod_id_len: u64, max_raw_env: u64) -> bool {
+    if mod_id_len == 0u64 || mod_id_len > save.WORLD_SAVE_MAX_MOD_ID_BYTES {
+        return false
+    }
+    let overhead: u64 = save.WORLD_SAVE_HEADER_BYTES + mod_id_len
+    if overhead > max_raw_env {
+        return false
+    }
+    region_bytes <= max_raw_env - overhead
+}
+
+priv fn wsave_encoded_frame_fits(frame_bytes: u64, max_frame: u64) -> bool {
+    frame_bytes <= max_frame
+}
+
+priv fn wsave_bucket_region_bytes_bounded(bucket: Map<u64, Vec<u8>>, max_region: u64) -> Option<u64> {
+    if save.REGION_HEADER_BYTES > max_region {
+        return .None
+    }
+    let keys: [u64] = bucket.keys_view()
+    let count: u64 = keys.len()
+    let rem_after_hdr: u64 = max_region - save.REGION_HEADER_BYTES
+    if count > rem_after_hdr / save.REGION_INDEX_STRIDE {
+        return .None
+    }
+    let total: u64 = save.REGION_HEADER_BYTES + count * save.REGION_INDEX_STRIDE
+    let ki: u64 = 0u64
+    while ki < count {
+        if bucket.get_view(keys[ki]) is .Some(v) {
+            let vlen: u64 = v.len()
+            if vlen > max_region - total {
+                return .None
+            }
+            total += vlen
+        }
+        ki += 1u64
+    }
+    .Some(total)
+}
+
+priv fn wsave_encode_and_commit_bucket(
+    mod_id: str,
+    world_tick: u64,
+    bucket: Map<u64, Vec<u8>>,
+    paths: save.WorldSaveJournalPaths,
+) -> bool needs { std.sys.Fs } {
+    let max_raw_env: u64 = wsave_raw_envelope_limit()
+    let id_bytes: [u8] = mod_id
+    let mod_id_len: u64 = id_bytes.len()
+    if !wsave_raw_envelope_fits(0u64, mod_id_len, max_raw_env) {
+        return false
+    }
+    let max_region: u64 = max_raw_env - (save.WORLD_SAVE_HEADER_BYTES + mod_id_len)
+    if wsave_bucket_region_bytes_bounded(bucket, max_region) is .None {
+        return false
+    }
+    let rb: save.RegionBuilder = save.RegionBuilder.new()
+    let keys: [u64] = bucket.keys_view()
+    let ki: u64 = 0u64
+    while ki < keys.len() {
+        let k: u64 = keys[ki]
+        if bucket.get_view(k) is .Some(v) {
+            save.RegionBuilder.put(mut rb, k, v.view_of())
+        }
+        ki += 1u64
+    }
+    let reg_res: Result<Vec<u8>, save.SaveError> = try save.RegionBuilder.finish(move rb)
+    let reg_bytes: Vec<u8> = match reg_res {
+        .Ok { value } => move value,
+        .Err { error } => {
+            let _e = error
+            return false
+        },
+    }
+    if !wsave_raw_envelope_fits(reg_bytes.len(), mod_id_len, max_raw_env) {
+        return false
+    }
+    let env_res: Result<Vec<u8>, save.SaveError> = try save.encode_world_save_envelope(
+        mod_id,
+        save.SAVE_VERSION,
+        world_tick,
+        reg_bytes.view_of(),
+        true,
+    )
+    let frame: Vec<u8> = match env_res {
+        .Ok { value } => move value,
+        .Err { error } => {
+            let _e = error
+            return false
+        },
+    }
+    if !wsave_encoded_frame_fits(frame.len(), WORLD_SAVE_MAX_BYTES) {
+        return false
+    }
+    if !wsave_write_temp_durable(paths.temp, frame.view_of()) {
+        wsave_remove_quiet(paths.temp)
+        return false
+    }
+    let had_primary: bool = wsave_exists(paths.primary)
+    if had_primary {
+        if !wsave_rename_replace(paths.primary, paths.backup) {
+            wsave_remove_quiet(paths.temp)
+            return false
+        }
+    }
+    if wsave_rename_replace(paths.temp, paths.primary) {
+        true
+    } else {
+        if had_primary && wsave_exists(paths.backup) && !wsave_exists(paths.primary) {
+            let _restored: bool = wsave_rename_replace(paths.backup, paths.primary)
+        }
+        wsave_remove_quiet(paths.temp)
+        false
+    }
+}
+
+priv fn wsave_merge_dirty_slots(
+    blobs: WorldSaveBlobs,
+    dup_slots: [u64],
+    mut merged: Map<u64, Vec<u8>>,
+    mut merged_seqs: Map<u64, u64>,
+) -> (bool, u64) {
+    let max_slot_seq: u64 = 0u64
+    let di: u64 = 0u64
+    while di < dup_slots.len() {
+        let ds: u64 = dup_slots[di]
+        let s_seq: u64 = wsave_get_slot_seq(blobs, ds)
+        if s_seq > max_slot_seq {
+            max_slot_seq = s_seq
+        }
+        let keys: [u64] = blobs.buckets[ds].keys_view()
+        let ki: u64 = 0u64
+        while ki < keys.len() {
+            let k: u64 = keys[ki]
+            let copied_opt: Option<Vec<u8>> = .None
+            let eff_seq: u64 = 0u64
+            let action: u8 = 0u8
+            if blobs.buckets[ds].get_view(k) is .Some(val) {
+                let k_seq: u64 = wsave_get_key_seq(blobs, ds, k)
+                eff_seq = if k_seq > 0u64 { k_seq } else { s_seq }
+                if eff_seq > max_slot_seq {
+                    max_slot_seq = eff_seq
+                }
+                action = 1u8
+                if merged.get_view(k) is .Some(prev_val) {
+                    let prev_seq: u64 = merged_seqs.lookup(k) ?? 0u64
+                    if prev_seq > 0u64 && eff_seq > 0u64 && eff_seq != prev_seq {
+                        action = if eff_seq > prev_seq { 1u8 } else { 0u8 }
+                    } else if !std.bytes.eq(prev_val.view_of(), val.view_of()) {
+                        action = 3u8
+                    } else if eff_seq > prev_seq {
+                        action = 2u8
+                    } else {
+                        action = 0u8
+                    }
+                }
+                if action == 1u8 {
+                    copied_opt = .Some(rt_copy_slice_to_vec(val.view_of()))
+                }
+            }
+            if action == 3u8 {
+                return (false, 0u64)
+            } else if action == 1u8 {
+                if copied_opt is .Some(cv) {
+                    merged.insert(k, move cv)
+                    merged_seqs.insert(k, eff_seq)
+                }
+            } else if action == 2u8 {
+                merged_seqs.insert(k, eff_seq)
+            }
+            ki += 1u64
+        }
+        di += 1u64
+    }
+    (true, max_slot_seq)
+}
+
+priv fn wsave_clear_other_mod_slots(
+    mut blobs: WorldSaveBlobs,
+    mod_id: str,
+    keep_idx: u64,
+) {
+    let limit: u64 = wsave_slot_limit(blobs)
+    let i: u64 = 0u64
+    while i < limit {
+        if i != keep_idx && blobs.mod_ids[i] == mod_id {
+            wsave_reset_slot(mut blobs, i)
+        }
+        i += 1u64
+    }
+}
+
+priv fn wsave_flush_dirty_to_dir(
     mut core: RuntimeCore,
-    world_dir: str,
+    norm_dir: str,
     world_tick: u64,
 ) -> u32 needs { std.sys.Fs } {
-    if world_dir.len() == 0u64 || !save.DirtySaveTracker.any_dirty(core.dirty_saves) {
+    if norm_dir.len() == 0u64 || !save.DirtySaveTracker.any_dirty(core.dirty_saves) {
         return 0u32
     }
-    let save_dir: str = path_join(world_dir, save.WORLD_SAVE_REL_DIR)
+    let save_dir: str = path_join(norm_dir, save.WORLD_SAVE_REL_DIR)
     let mk_ok: bool = try {
         std.sys.Fs.make_dir_all(save_dir)?
         true
@@ -452,82 +845,69 @@ pub fn rt_save_world_blobs(
     }
 
     let saved: u32 = 0u32
-    let seen_ids: Vec<str> = Vec.new<str>()
-    let flushed_ids: Vec<str> = Vec.new<str>()
-    let n: u64 = core.save_blobs.mod_ids.len()
+    let handled_ids: Vec<str> = Vec.new<str>()
+    let limit_raw: u64 = wsave_slot_limit(core.save_blobs)
+    let limit: u64 = if limit_raw < save.WORLD_SAVE_MAX_SLOTS { limit_raw } else { save.WORLD_SAVE_MAX_SLOTS }
     let s: u64 = 0u64
-    while s < n && s < save.WORLD_SAVE_MAX_SLOTS {
+    while s < limit {
         if save.DirtySaveTracker.is_dirty(core.dirty_saves, s) {
             let mod_id: str = core.save_blobs.mod_ids[s].clone()
-            let .Some(paths) = save.build_world_save_journal_paths(world_dir, mod_id) else {
+            let .Some(paths) = save.build_world_save_journal_paths(norm_dir, mod_id) else {
                 let _clr: bool = save.DirtySaveTracker.clear_dirty(mut core.dirty_saves, s)
                 s += 1u64
                 continue
             }
-            if wsave_has_str(seen_ids.view_of(), mod_id) {
-                if wsave_has_str(flushed_ids.view_of(), mod_id) {
-                    let _clr_dup: bool = save.DirtySaveTracker.clear_dirty(mut core.dirty_saves, s)
-                }
+            if wsave_has_str(handled_ids.view_of(), mod_id) {
                 s += 1u64
                 continue
             }
-            seen_ids.push(mod_id.clone())
-            let rb: save.RegionBuilder = save.RegionBuilder.new()
-            let keys: [u64] = core.save_blobs.buckets[s].keys_view()
-            let ki: u64 = 0u64
-            while ki < keys.len() {
-                let k: u64 = keys[ki]
-                if core.save_blobs.buckets[s].get_view(k) is .Some(v) {
-                    save.RegionBuilder.put(mut rb, k, v.view_of())
-                }
-                ki += 1u64
-            }
-            let reg_res: Result<Vec<u8>, save.SaveError> = try save.RegionBuilder.finish(move rb)
-            let reg_bytes: Vec<u8> = match reg_res {
-                .Ok { value } => move value,
-                .Err { error } => {
-                    let _e = error
-                    s += 1u64
-                    continue
-                },
-            }
-            let env_res: Result<Vec<u8>, save.SaveError> = try save.encode_world_save_envelope(
-                mod_id,
-                save.SAVE_VERSION,
-                world_tick,
-                reg_bytes.view_of(),
-                true,
-            )
-            let frame: Vec<u8> = match env_res {
-                .Ok { value } => move value,
-                .Err { error } => {
-                    let _e = error
-                    s += 1u64
-                    continue
-                },
-            }
-            if !wsave_write_temp_durable(paths.temp, frame.view_of()) {
-                wsave_remove_quiet(paths.temp)
-                s += 1u64
-                continue
-            }
-            let had_primary: bool = wsave_exists(paths.primary)
-            if had_primary {
-                if !wsave_rename_replace(paths.primary, paths.backup) {
-                    wsave_remove_quiet(paths.temp)
-                    s += 1u64
-                    continue
+            handled_ids.push(mod_id.clone())
+            let dup_slots: Vec<u64> = Vec.new<u64>()
+            dup_slots.push(s)
+            if save.DirtySaveTracker.dirty_count(core.dirty_saves) > 1u64 {
+                let j: u64 = s + 1u64
+                while j < limit {
+                    if save.DirtySaveTracker.is_dirty(core.dirty_saves, j)
+                        && core.save_blobs.mod_ids[j] == mod_id
+                    {
+                        dup_slots.push(j)
+                    }
+                    j += 1u64
                 }
             }
-            if wsave_rename_replace(paths.temp, paths.primary) {
-                flushed_ids.push(mod_id.clone())
-                let _clr: bool = save.DirtySaveTracker.clear_dirty(mut core.dirty_saves, s)
-                saved += 1u32
+            if dup_slots.len() == 1u64 {
+                if wsave_encode_and_commit_bucket(mod_id, world_tick, core.save_blobs.buckets[s], paths) {
+                    let _clr: bool = save.DirtySaveTracker.clear_dirty(mut core.dirty_saves, s)
+                    wsave_clear_other_mod_slots(mut core.save_blobs, mod_id, s)
+                    saved += 1u32
+                }
             } else {
-                if had_primary && wsave_exists(paths.backup) && !wsave_exists(paths.primary) {
-                    let _restored: bool = wsave_rename_replace(paths.backup, paths.primary)
+                let merged: Map<u64, Vec<u8>> = Map.new<u64, Vec<u8>>()
+                let merged_seqs: Map<u64, u64> = Map.new<u64, u64>()
+                let (merge_ok, max_seq) = wsave_merge_dirty_slots(
+                    core.save_blobs,
+                    dup_slots.view_of(),
+                    mut merged,
+                    mut merged_seqs,
+                )
+                if merge_ok {
+                    if wsave_encode_and_commit_bucket(mod_id, world_tick, merged, paths) {
+                        let canon: u64 = dup_slots[0u64]
+                        core.save_blobs.mod_ids[canon] = mod_id.clone()
+                        core.save_blobs.buckets[canon] = move merged
+                        wsave_record_slot_seq(mut core.save_blobs, canon, max_seq)
+                        if canon < core.save_blobs.key_write_seqs.len() {
+                            core.save_blobs.key_write_seqs[canon] = move merged_seqs
+                        }
+                        let ci: u64 = 0u64
+                        while ci < dup_slots.len() {
+                            let _clr_d: bool = save.DirtySaveTracker.clear_dirty(mut core.dirty_saves, dup_slots[ci])
+                            ci += 1u64
+                        }
+                        wsave_clear_other_mod_slots(mut core.save_blobs, mod_id, canon)
+                        saved += 1u32
+                    }
                 }
-                wsave_remove_quiet(paths.temp)
             }
         }
         s += 1u64
@@ -536,6 +916,68 @@ pub fn rt_save_world_blobs(
         save.DirtySaveTracker.mark_saved(mut core.dirty_saves, world_tick)
     }
     saved
+}
+
+priv fn wsave_flush_bound_if_exists(mut core: RuntimeCore) needs { std.sys.Fs } {
+    if core.save_blobs.bound_world_dir.len() == 0u64 {
+        return
+    }
+    if !save.DirtySaveTracker.any_dirty(core.dirty_saves) {
+        return
+    }
+    let prev_dir: str = core.save_blobs.bound_world_dir.clone()
+    if !wsave_exists(prev_dir) {
+        return
+    }
+    let wt: i64 = core.world_mirror.world_time
+    let wt_u: u64 = if wt > 0i64 {
+        wt.to_u64()
+    } else {
+        save.DirtySaveTracker.last_save_tick(core.dirty_saves)
+    }
+    let _flushed: u32 = wsave_flush_dirty_to_dir(mut core, prev_dir, wt_u)
+}
+
+/// Flushes every dirty slot in `core.dirty_saves` to disk under `world_dir` using
+/// `save.build_world_save_journal_paths`, writing `.msav.tmp` durably, rotating
+/// `.msav` -> `.msav.bak`, and renaming `.msav.tmp` -> `.msav`.
+///
+/// Enforces raw envelope and encoded frame limits before writing or rotating journals,
+/// retaining dirty state on failure. If `world_dir` differs from the store's bound world
+/// directory, flushes pending writes to the previous directory when it exists, resets
+/// the store, and returns `0` so blobs never cross world boundaries.
+///
+/// Returns the number of mod save files committed cleanly.
+pub fn rt_save_world_blobs(
+    mut core: RuntimeCore,
+    world_dir: str,
+    world_tick: u64,
+) -> u32 needs { std.sys.Fs } {
+    let norm_target: str = wsave_normalize_dir(world_dir)
+    if norm_target.len() == 0u64 {
+        if wsave_dir_mismatch_for(core.save_blobs, core.world_dir) {
+            wsave_flush_bound_if_exists(mut core)
+            wsave_reset_store(mut core.save_blobs, mut core.dirty_saves)
+        }
+        return 0u32
+    }
+    let prev_dir: str = core.save_blobs.bound_world_dir.clone()
+    if prev_dir.len() > 0u64 && prev_dir != norm_target {
+        wsave_flush_bound_if_exists(mut core)
+        wsave_reset_store(mut core.save_blobs, mut core.dirty_saves)
+        core.save_blobs.bound_world_dir = norm_target.clone()
+        core.save_blobs.bound_from_core_cfg = wsave_dir_eq_normalized(core.world_dir, norm_target)
+        return 0u32
+    }
+    if prev_dir.len() == 0u64 {
+        core.save_blobs.bound_world_dir = norm_target.clone()
+        core.save_blobs.bound_from_core_cfg = wsave_dir_eq_normalized(core.world_dir, norm_target)
+    } else if !core.save_blobs.bound_from_core_cfg
+        && wsave_dir_eq_normalized(core.world_dir, norm_target)
+    {
+        core.save_blobs.bound_from_core_cfg = true
+    }
+    wsave_flush_dirty_to_dir(mut core, norm_target, world_tick)
 }
 
 priv fn wsave_decode_region_into(
@@ -603,8 +1045,29 @@ priv fn wsave_try_apply_candidate(
     wsave_decode_region_into(move env.payload, mut bucket)
 }
 
-/// Loads `mod_id`'s persisted blobs into `slot` from `<world_dir>/data/marrow/<mod_id>.msav`
-/// (or `.msav.bak` on primary corruption/newer backup) using `save.pick_latest_valid_save`.
+priv fn wsave_install_loaded_slot(
+    mut blobs: WorldSaveBlobs,
+    mut dirty: save.DirtySaveTracker,
+    idx: u64,
+    mod_id: str,
+    move bucket: Map<u64, Vec<u8>>,
+) {
+    blobs.mod_ids[idx] = mod_id.clone()
+    blobs.buckets[idx] = move bucket
+    wsave_record_slot_seq(mut blobs, idx, 0u64)
+    if idx < blobs.key_write_seqs.len() {
+        blobs.key_write_seqs[idx].clear()
+    }
+    let _clr: bool = save.DirtySaveTracker.clear_dirty(mut dirty, idx)
+}
+
+/// Loads `mod_id`'s persisted blobs into `slot` from `<world_dir>/data/marrow/<mod_id>.msav`,
+/// preferring the latest valid committed primary `.msav` and falling back to `.msav.bak` only
+/// when the primary is missing, corrupt, or fails verification.
+///
+/// Resets the store when switching away from a different bound world directory or when
+/// `world_dir` is empty. Rejects slots owned by another mod and duplicate bindings when
+/// `mod_id` is already owned by another slot.
 ///
 /// Returns `WORLD_LOAD_PRIMARY` (`0`), `WORLD_LOAD_BACKUP` (`1`), or `WORLD_LOAD_NONE` (`-1`).
 pub fn rt_load_world_blob_slot(
@@ -617,53 +1080,46 @@ pub fn rt_load_world_blob_slot(
     if idx >= MAX_MOD_SLOTS.to_u64() || idx >= core.save_blobs.mod_ids.len() {
         return WORLD_LOAD_NONE
     }
-    if world_dir.len() == 0u64 {
+    let norm_target: str = wsave_normalize_dir(world_dir)
+    if norm_target.len() == 0u64 {
+        if core.save_blobs.bound_world_dir.len() > 0u64 {
+            wsave_flush_bound_if_exists(mut core)
+            wsave_reset_store(mut core.save_blobs, mut core.dirty_saves)
+        }
         return WORLD_LOAD_NONE
     }
-    let .Some(paths) = save.build_world_save_journal_paths(world_dir, mod_id) else {
+    let .Some(paths) = save.build_world_save_journal_paths(norm_target, mod_id) else {
         return WORLD_LOAD_NONE
+    }
+    let prev_dir: str = core.save_blobs.bound_world_dir.clone()
+    if prev_dir.len() > 0u64 && prev_dir != norm_target {
+        wsave_flush_bound_if_exists(mut core)
+        wsave_reset_store(mut core.save_blobs, mut core.dirty_saves)
+    }
+    if core.save_blobs.bound_world_dir.len() == 0u64 {
+        core.save_blobs.bound_world_dir = norm_target.clone()
+        core.save_blobs.bound_from_core_cfg = wsave_dir_eq_normalized(core.world_dir, norm_target)
+    } else if !core.save_blobs.bound_from_core_cfg
+        && wsave_dir_eq_normalized(core.world_dir, norm_target)
+    {
+        core.save_blobs.bound_from_core_cfg = true
     }
     if core.save_blobs.mod_ids[idx].len() > 0u64 && core.save_blobs.mod_ids[idx] != mod_id {
         return WORLD_LOAD_NONE
     }
-    let primary: Vec<u8> = wsave_read_bounded_opt(paths.primary)
-    let backup: Vec<u8> = wsave_read_bounded_opt(paths.backup)
-    if primary.len() == 0u64 && backup.len() == 0u64 {
+    if rt_save_find_other_slot(core.save_blobs, mod_id, slot).is_some() {
         return WORLD_LOAD_NONE
     }
-
-    let picked: Option<(u8, u64)> = save.pick_latest_valid_save(primary.view_of(), backup.view_of())
-    let .Some((src, _tick)) = picked else {
-        return WORLD_LOAD_NONE
-    }
-
     let bucket: Map<u64, Vec<u8>> = Map.new<u64, Vec<u8>>()
-    if src == save.SAVE_SOURCE_PRIMARY {
-        if wsave_try_apply_candidate(primary.view_of(), mod_id, mut bucket) {
-            core.save_blobs.mod_ids[idx] = mod_id.clone()
-            core.save_blobs.buckets[idx] = move bucket
-            let _clr: bool = save.DirtySaveTracker.clear_dirty(mut core.dirty_saves, idx)
-            return WORLD_LOAD_PRIMARY
-        }
-        if wsave_try_apply_candidate(backup.view_of(), mod_id, mut bucket) {
-            core.save_blobs.mod_ids[idx] = mod_id.clone()
-            core.save_blobs.buckets[idx] = move bucket
-            let _clr: bool = save.DirtySaveTracker.clear_dirty(mut core.dirty_saves, idx)
-            return WORLD_LOAD_BACKUP
-        }
-    } else {
-        if wsave_try_apply_candidate(backup.view_of(), mod_id, mut bucket) {
-            core.save_blobs.mod_ids[idx] = mod_id.clone()
-            core.save_blobs.buckets[idx] = move bucket
-            let _clr: bool = save.DirtySaveTracker.clear_dirty(mut core.dirty_saves, idx)
-            return WORLD_LOAD_BACKUP
-        }
-        if wsave_try_apply_candidate(primary.view_of(), mod_id, mut bucket) {
-            core.save_blobs.mod_ids[idx] = mod_id.clone()
-            core.save_blobs.buckets[idx] = move bucket
-            let _clr: bool = save.DirtySaveTracker.clear_dirty(mut core.dirty_saves, idx)
-            return WORLD_LOAD_PRIMARY
-        }
+    let primary: Vec<u8> = wsave_read_bounded_opt(paths.primary)
+    if primary.len() > 0u64 && wsave_try_apply_candidate(primary.view_of(), mod_id, mut bucket) {
+        wsave_install_loaded_slot(mut core.save_blobs, mut core.dirty_saves, idx, mod_id, move bucket)
+        return WORLD_LOAD_PRIMARY
+    }
+    let backup: Vec<u8> = wsave_read_bounded_opt(paths.backup)
+    if backup.len() > 0u64 && wsave_try_apply_candidate(backup.view_of(), mod_id, mut bucket) {
+        wsave_install_loaded_slot(mut core.save_blobs, mut core.dirty_saves, idx, mod_id, move bucket)
+        return WORLD_LOAD_BACKUP
     }
     WORLD_LOAD_NONE
 }
@@ -700,19 +1156,41 @@ priv fn wsave_slot_limit(blobs: WorldSaveBlobs) -> u64 {
     if n < max_n { n } else { max_n }
 }
 
-priv fn rt_save_find_slot(blobs: WorldSaveBlobs, mod_id: str) -> Option<u32> {
-    if mod_id.len() == 0u64 || !save.is_valid_mod_save_id(mod_id) {
+priv fn rt_save_find_other_slot(blobs: WorldSaveBlobs, mod_id: str, slot: u32) -> Option<u32> {
+    if mod_id.len() == 0u64 {
         return .None
     }
     let limit: u64 = wsave_slot_limit(blobs)
+    let self_idx: u64 = slot.to_u64()
     let i: u64 = 0u64
     while i < limit {
-        if blobs.mod_ids[i] == mod_id {
+        if i != self_idx && blobs.mod_ids[i] == mod_id {
             return .Some(i.to_u32())
         }
         i += 1u64
     }
     .None
+}
+
+priv fn rt_save_find_slot(blobs: WorldSaveBlobs, mod_id: str) -> Option<u32> {
+    if mod_id.len() == 0u64 || !save.is_valid_mod_save_id(mod_id) {
+        return .None
+    }
+    let limit: u64 = wsave_slot_limit(blobs)
+    let best: Option<u32> = .None
+    let best_seq: u64 = 0u64
+    let i: u64 = 0u64
+    while i < limit {
+        if blobs.mod_ids[i] == mod_id {
+            let seq: u64 = wsave_get_slot_seq(blobs, i)
+            if best.is_none() || seq > best_seq {
+                best = .Some(i.to_u32())
+                best_seq = seq
+            }
+        }
+        i += 1u64
+    }
+    best
 }
 
 priv fn rt_save_slot_is_empty(blobs: WorldSaveBlobs, slot: u32) -> bool {
@@ -721,19 +1199,18 @@ priv fn rt_save_slot_is_empty(blobs: WorldSaveBlobs, slot: u32) -> bool {
 }
 
 priv fn wsave_find_or_alloc_slot(blobs: WorldSaveBlobs, mod_id: str) -> Option<u32> {
-    let first_empty: Option<u32> = .None
+    if rt_save_find_slot(blobs, mod_id) is .Some(existing) {
+        return .Some(existing)
+    }
     let limit: u64 = wsave_slot_limit(blobs)
     let i: u64 = 0u64
     while i < limit {
-        if blobs.mod_ids[i] == mod_id {
+        if blobs.mod_ids[i].len() == 0u64 {
             return .Some(i.to_u32())
-        }
-        if blobs.mod_ids[i].len() == 0u64 && first_empty.is_none() {
-            first_empty = .Some(i.to_u32())
         }
         i += 1u64
     }
-    first_empty
+    .None
 }
 
 /// Resolves an existing slot for `mod_id` in `blobs`, or the first free slot starting at
@@ -742,15 +1219,15 @@ pub fn rt_save_find_or_alloc_slot(blobs: WorldSaveBlobs, mod_id: str) -> Option<
     if !save.is_valid_mod_save_id(mod_id) {
         return .None
     }
+    if rt_save_find_slot(blobs, mod_id) is .Some(existing) {
+        return .Some(existing)
+    }
     let limit: u64 = wsave_slot_limit(blobs)
     let i: u64 = 0u64
     let first_low: Option<u32> = .None
     let first_high: Option<u32> = .None
     let dyn_start: u64 = BUILTIN_MOD_COUNT.to_u64()
     while i < limit {
-        if blobs.mod_ids[i] == mod_id {
-            return .Some(i.to_u32())
-        }
         if blobs.mod_ids[i].len() == 0u64 {
             if i >= dyn_start {
                 if first_high.is_none() {
@@ -765,25 +1242,68 @@ pub fn rt_save_find_or_alloc_slot(blobs: WorldSaveBlobs, mod_id: str) -> Option<
     if first_high.is_some() { first_high } else { first_low }
 }
 
+priv fn wsave_find_hint_slot(hints: [str], mod_id: str) -> Option<u32> {
+    let i: u64 = 0u64
+    while i < hints.len() {
+        if hints[i] == mod_id {
+            return .Some(i.to_u32())
+        }
+        i += 1u64
+    }
+    .None
+}
+
 /// Loads all verified per-mod `.msav` / `.msav.bak` save files under
-/// `<world_dir>/data/marrow/` (and any already-registered `mod_id` slots) into
-/// `core.save_blobs` in deterministic sorted order.
+/// `<world_dir>/data/marrow/` into `core.save_blobs` in deterministic sorted order.
+///
+/// When `world_dir` is empty or differs from the previously bound world directory,
+/// pending dirty writes for the previous directory are flushed when it exists and all
+/// in-memory blobs and dirty flags are cleared before loading. Same-world reloads and
+/// pre-tagged clean empty slots preserve their slot indices for mods present on disk.
 ///
 /// Returns the number of mod slots loaded cleanly.
 pub fn rt_load_world_blobs(mut core: RuntimeCore, world_dir: str) -> u32 needs { std.sys.Fs } {
-    if world_dir.len() == 0u64 {
+    let norm_target: str = wsave_normalize_dir(world_dir)
+    let prev_dir: str = core.save_blobs.bound_world_dir.clone()
+    if norm_target.len() == 0u64 {
+        if prev_dir.len() > 0u64 {
+            wsave_flush_bound_if_exists(mut core)
+        }
+        wsave_reset_store(mut core.save_blobs, mut core.dirty_saves)
         return 0u32
     }
-    let ids: Vec<str> = Vec.new<str>()
-    let n: u64 = core.save_blobs.mod_ids.len()
-    let si: u64 = 0u64
-    while si < n {
-        if save.is_valid_mod_save_id(core.save_blobs.mod_ids[si]) {
-            ids.push(core.save_blobs.mod_ids[si].clone())
+    let same_world: bool = prev_dir.len() > 0u64 && prev_dir == norm_target
+    let switching_world: bool = prev_dir.len() > 0u64 && prev_dir != norm_target
+    let hint_mod_ids: Vec<str> = Vec.new<str>()
+    if switching_world {
+        wsave_flush_bound_if_exists(mut core)
+        wsave_reset_store(mut core.save_blobs, mut core.dirty_saves)
+    } else {
+        let limit: u64 = wsave_slot_limit(core.save_blobs)
+        let seen_hints: Vec<str> = Vec.new<str>()
+        let si: u64 = 0u64
+        while si < limit {
+            let mid: str = core.save_blobs.mod_ids[si]
+            let keep_hint: bool = save.is_valid_mod_save_id(mid)
+                && !wsave_has_str(seen_hints.view_of(), mid)
+                && (same_world
+                    || (core.save_blobs.buckets[si].len() == 0u64
+                        && !save.DirtySaveTracker.is_dirty(core.dirty_saves, si)))
+            if keep_hint {
+                seen_hints.push(mid.clone())
+                hint_mod_ids.push(mid.clone())
+            } else {
+                hint_mod_ids.push("")
+            }
+            si += 1u64
         }
-        si += 1u64
+        wsave_reset_store(mut core.save_blobs, mut core.dirty_saves)
     }
-    let save_dir: str = path_join(world_dir, save.WORLD_SAVE_REL_DIR)
+    core.save_blobs.bound_world_dir = norm_target.clone()
+    core.save_blobs.bound_from_core_cfg = wsave_dir_eq_normalized(core.world_dir, norm_target)
+
+    let ids: Vec<str> = Vec.new<str>()
+    let save_dir: str = path_join(norm_target, save.WORLD_SAVE_REL_DIR)
     let entries: Vec<std.sys.DirEntry> = try {
         std.sys.Fs.list(save_dir)?
     } catch {
@@ -800,21 +1320,42 @@ pub fn rt_load_world_blobs(mut core: RuntimeCore, world_dir: str) -> u32 needs {
     }
     ids.sort()
 
-    let loaded: u32 = 0u32
+    let unique_ids: Vec<str> = Vec.new<str>()
     let prev: str = ""
     let ii: u64 = 0u64
     while ii < ids.len() {
         let mid: str = ids[ii].clone()
         if mid != prev {
             prev = mid.clone()
+            unique_ids.push(move mid)
+        }
+        ii += 1u64
+    }
+
+    let loaded: u32 = 0u32
+    let p1: u64 = 0u64
+    while p1 < unique_ids.len() {
+        let mid: str = unique_ids[p1].clone()
+        if wsave_find_hint_slot(hint_mod_ids.view_of(), mid) is .Some(slot) {
+            let rc: i32 = rt_load_world_blob_slot(mut core, norm_target, slot, mid)
+            if rc >= 0i32 {
+                loaded += 1u32
+            }
+        }
+        p1 += 1u64
+    }
+    let p2: u64 = 0u64
+    while p2 < unique_ids.len() {
+        let mid: str = unique_ids[p2].clone()
+        if wsave_find_hint_slot(hint_mod_ids.view_of(), mid) is .None {
             if wsave_find_or_alloc_slot(core.save_blobs, mid) is .Some(slot) {
-                let rc: i32 = rt_load_world_blob_slot(mut core, world_dir, slot, mid)
+                let rc: i32 = rt_load_world_blob_slot(mut core, norm_target, slot, mid)
                 if rc >= 0i32 {
                     loaded += 1u32
                 }
             }
         }
-        ii += 1u64
+        p2 += 1u64
     }
     loaded
 }
