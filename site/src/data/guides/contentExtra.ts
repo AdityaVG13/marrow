@@ -926,7 +926,7 @@ marrow fuse --compile ember -o pack.clot`,
             label: "CLI (marrow drive)",
             lang: "shell",
             code: `# Read PORT and TOKEN from <gameDir>/.marrow/control.json
-marrow drive act '{"type":"cmd","text":"/give @p ember:ember_blade 1"}'
+marrow drive act '{"type":"cmd","text":"/give @p ember:blade 1"}'
 marrow drive act '{"type":"cmd","text":"/enchant @p ember:scorching 2"}'
 marrow drive act '{"type":"cmd","text":"/summon minecraft:zombie 0 64 3"}'
 marrow drive look 0 12

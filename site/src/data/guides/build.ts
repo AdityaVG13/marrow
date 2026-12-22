@@ -22,7 +22,7 @@ export const BUILD_GUIDES: DocPage[] = [
       CAPTURE_STATUS,
       {
         type: "p",
-        text: "**Goal:** Add the **Ember Pedestal** (`ember:ember_pedestal`). It emits warm light (`light_level: 12`), needs a pickaxe, and creates zero ticking Java `BlockEntity` objects. Then place it headlessly and check its glow at midnight.",
+        text: "**Goal:** Add the **Ember Pedestal** (`ember:pedestal`). It emits warm light (`light_level: 12`), needs a pickaxe, and creates zero ticking Java `BlockEntity` objects. Then place it headlessly and check its glow at midnight.",
       },
       { type: "h2", id: "files", text: "1. Where every file lives" },
       {
@@ -37,9 +37,9 @@ export const BUILD_GUIDES: DocPage[] = [
           { path: "package.blood", note: "Depends on `marrow` and `content`" },
           { path: "lib.blood", note: "Registers `content.BlockDef` and builds the pack" },
           { path: "assets/ember/", dir: true, note: "Packed directly into `SECT_ASSET_VFS`" },
-          { path: "textures/block/ember_pedestal.png", depth: 1, note: "16×16 pixel-art block texture" },
-          { path: "models/block/ember_pedestal.json", depth: 1, note: "Cube model pointing at the texture" },
-          { path: "blockstates/ember_pedestal.json", depth: 1, note: "Maps default state to the model" },
+          { path: "textures/block/pedestal.png", depth: 1, note: "16×16 pixel-art block texture" },
+          { path: "models/block/pedestal.json", depth: 1, note: "Cube model pointing at the texture" },
+          { path: "blockstates/pedestal.json", depth: 1, note: "Maps default state to the model" },
           { path: "lang/en_us.json", depth: 1, note: "Display name (`Ember Pedestal`)" },
         ],
       },
@@ -57,7 +57,7 @@ export const BUILD_GUIDES: DocPage[] = [
 /// Light emitted by the Ember Pedestal (0..15).
 pub const PEDESTAL_LIGHT: u8 = 12u8
 
-/// Builds the 48-byte \`BlockDef\` for \`ember:ember_pedestal\`.
+/// Builds the 48-byte \`BlockDef\` for \`ember:pedestal\`.
 pub fn pedestal_def() -> content.BlockDef {
     content.BlockDef {
         id_hash: 0u64
@@ -77,32 +77,32 @@ pub fn pedestal_def() -> content.BlockDef {
     }
 }
 
-/// Registers \`ember:ember_pedestal\` into a fused content table.
+/// Registers \`ember:pedestal\` into a fused content table.
 pub fn register_content(mut pack: content.ContentPackBuilder) {
-    content.ContentPackBuilder.add_block(mut pack, "ember", "ember_pedestal", pedestal_def())
+    content.ContentPackBuilder.add_block(mut pack, "ember", "pedestal", pedestal_def())
 }`,
         disclosureLabel: "Show model, blockstate, lang JSON & manifest",
         disclosureCode: {
           lang: "text",
           label: "assets/ember/ JSON files",
-          code: `// assets/ember/models/block/ember_pedestal.json
+          code: `// assets/ember/models/block/pedestal.json
 {
   "parent": "minecraft:block/cube_all",
   "textures": {
-    "all": "ember:block/ember_pedestal"
+    "all": "ember:block/pedestal"
   }
 }
 
-// assets/ember/blockstates/ember_pedestal.json
+// assets/ember/blockstates/pedestal.json
 {
   "variants": {
-    "": { "model": "ember:block/ember_pedestal" }
+    "": { "model": "ember:block/pedestal" }
   }
 }
 
 // assets/ember/lang/en_us.json
 {
-  "block.ember.ember_pedestal": "Ember Pedestal"
+  "block.ember.pedestal": "Ember Pedestal"
 }`,
         },
       },
@@ -130,7 +130,7 @@ marrow inspect pack.clot --json`,
         label: "Terminal",
         code: `marrow drive goto 0 64 0
 marrow drive look 0 29
-marrow drive cmd "/setblock 0 64 2 ember:ember_pedestal"
+marrow drive cmd "/setblock 0 64 2 ember:pedestal"
 marrow drive act '{"type":"cmd","text":"/time set 6000"}'
 marrow drive wait --frames 10
 marrow drive shot --stage final -o pedestal-day.png
@@ -147,7 +147,7 @@ marrow drive shot --stage final -o pedestal-night.png`,
           pending: false,
           label: "Ember Pedestal: day vs. night glow",
           badge: "seed 0x6D6172726F77 · identical camera",
-          command: "marrow drive cmd '/setblock 0 64 2 ember:ember_pedestal' && marrow drive shot -o pedestal-night.png",
+          command: "marrow drive cmd '/setblock 0 64 2 ember:pedestal' && marrow drive shot -o pedestal-night.png",
           before: { label: "Daytime (6000)", note: "light_level: 12", src: "/media/docs/first-block-compare-before.webp" },
           after: { label: "Midnight (18000)", note: "warm radial glow", src: "/media/docs/first-block-compare-after.webp" },
           caption: "Same block, player pose, and seed. Only the time of day changes.",
@@ -170,7 +170,7 @@ marrow drive shot --stage final -o pedestal-night.png`,
       CAPTURE_STATUS,
       {
         type: "p",
-        text: "**Goal:** Build the **Ember Blade** (`ember:ember_blade`) with a crimson slash burst (`0xDC1F3AFF`). Test it headlessly against a zombie and watch the clip inline. Then change **one line** to ice blue (`0x38BDF8FF`), re-run with `--seed 0x6D6172726F77`, and compare both videos side by side with the exact same zombie pose and frame count.",
+        text: "**Goal:** Build the **Ember Blade** (`ember:blade`) with a crimson slash burst (`0xDC1F3AFF`). Test it headlessly against a zombie and watch the clip inline. Then change **one line** to ice blue (`0x38BDF8FF`), re-run with `--seed 0x6D6172726F77`, and compare both videos side by side with the exact same zombie pose and frame count.",
       },
       { type: "h2", id: "files", text: "1. Where every file lives" },
       {
@@ -187,7 +187,7 @@ marrow drive shot --stage final -o pedestal-night.png`,
           { path: "tests.blood", note: "Verifies damage curve and zero-alloc particle burst" },
           { path: "assets/ember/", dir: true },
           { path: "textures/item/ember_blade.png", depth: 1, note: "16×16 pixel-art sword sprite" },
-          { path: "models/item/ember_blade.json", depth: 1, note: "Inherits `minecraft:item/handheld`" },
+          { path: "models/item/blade.json", depth: 1, note: "Inherits `minecraft:item/handheld`" },
           { path: "lang/en_us.json", depth: 1, note: "Display name (`Ember Blade`)" },
         ],
       },
@@ -207,7 +207,7 @@ pub const SLASH_COLOR: u32 = 0xDC1F3AFFu32
 /// Fade-out color at the end of each spark's lifetime.
 pub const SLASH_FADE: u32 = 0xFF8A3D00u32
 
-/// Builds the 88-byte \`ItemDef\` for \`ember:ember_blade\`.
+/// Builds the 88-byte \`ItemDef\` for \`ember:blade\`.
 pub fn ember_blade_def() -> content.ItemDef {
     content.ItemDef {
         id_hash: 0u64, name_off: 0u32, name_len: 0u32
@@ -283,7 +283,7 @@ Package {
     ]
 }
 
-// ember/assets/ember/models/item/ember_blade.json:
+// ember/assets/ember/models/item/blade.json:
 // { "parent": "minecraft:item/handheld", "textures": { "layer0": "ember:item/ember_blade" } }
 
 // ember/tests.blood
@@ -323,7 +323,7 @@ marrow fuse --compile ember -o pack.clot`,
         label: "test-blade.sh",
         code: `# Launch headless client with fixed seed 0x6D6172726F77 (once per run)
 # Read PORT and TOKEN from <gameDir>/.marrow/control.json
-marrow drive act '{"type":"cmd","text":"/give @p ember:ember_blade 1"}'
+marrow drive act '{"type":"cmd","text":"/give @p ember:blade 1"}'
 marrow drive act '{"type":"cmd","text":"/summon minecraft:zombie 0 64 3"}'
 marrow drive look 0 12
 curl -sf -X POST "http://127.0.0.1:\$PORT/record/start" -H "Authorization: Bearer \$TOKEN" -H "Content-Type: application/json" -d '{"path":"slash-crimson.mp4","pace":"fixed_step","fps":60,"codec":"mp4"}'
@@ -585,9 +585,9 @@ curl -sf -X POST "http://127.0.0.1:\$PORT/record/stop" -H "Authorization: Bearer
           { path: "package.blood", note: "Depends on `marrow`, `resource`, `craft`, `graph`" },
           { path: "forge.blood", note: "Resource keys, recipe index, and `GridManager` link" },
           { path: "assets/ember/", dir: true },
-          { path: "textures/block/ember_forge_front.png", depth: 1, note: "16×16 front face texture" },
-          { path: "models/block/ember_forge.json", depth: 1, note: "Orientable block model" },
-          { path: "blockstates/ember_forge.json", depth: 1, note: "Facing + lit variants" },
+          { path: "textures/block/forge_front_off.png", depth: 1, note: "16×16 front face texture" },
+          { path: "models/block/forge.json", depth: 1, note: "Orientable block model" },
+          { path: "blockstates/forge.json", depth: 1, note: "Facing + lit variants" },
         ],
       },
       { type: "h2", id: "code", text: "2. Register the recipe and connect two nodes" },
@@ -670,7 +670,7 @@ test "forge connects to neighbor and accepts raw iron" {
         label: "Terminal",
         code: `# Read PORT and TOKEN from <gameDir>/.marrow/control.json
 marrow fuse --compile ember -o pack.clot
-marrow drive cmd "/setblock 0 64 2 ember:ember_forge"
+marrow drive cmd "/setblock 0 64 2 ember:forge"
 marrow drive cmd "/setblock 1 64 2 minecraft:chest"
 marrow drive interact 0 64 2
 marrow drive state

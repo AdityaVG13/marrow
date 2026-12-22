@@ -162,7 +162,7 @@ export function HomePage() {
           <div className="sec-head">
             <h2 className="sec-title">1.7.10 to 26.1.2. One codebase.</h2>
             <p className="sec-sub">
-              One multi-release host JAR and 2,851 MVMAP entries. All 3 vanilla versions enter a real world live with all 17 mods and 0 traps.
+              One multi-release host JAR and 2,920 MVMAP entries. All 3 vanilla versions enter a real world live with all 17 mods and 0 traps.
             </p>
           </div>
           <ErasBeat />

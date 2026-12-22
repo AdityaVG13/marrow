@@ -127,6 +127,8 @@ export const DOC_ALIASES: Record<string, string> = Object.assign(
   Object.create(null) as Record<string, string>,
   {
     "worldgen-and-factories": "first-machine",
+    "start": "quickstart",
+    "bloodstream-shaders": "first-shaderpack-glsl",
   }
 );
 

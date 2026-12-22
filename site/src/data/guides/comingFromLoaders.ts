@@ -117,7 +117,7 @@ versionRange = "[1.21.1,1.22)"`,
     DeferredRegister.createBlocks("ember");
 
 public static final DeferredBlock<Block> PEDESTAL =
-    BLOCKS.registerSimpleBlock("ember_pedestal",
+    BLOCKS.registerSimpleBlock("pedestal",
         BlockBehaviour.Properties.of()
             .strength(3.5f, 8.0f)
             .lightLevel(s -> 12)
@@ -133,7 +133,7 @@ public EmberMod(IEventBus modBus) {
           lang: "blood",
           code: `namespace ember
 
-/// Builds an MCNT content blob containing ember:ember_pedestal.
+/// Builds an MCNT content blob containing ember:pedestal.
 pub fn build_content() -> Vec<u8> {
     let pack: content.ContentPackBuilder = content.ContentPackBuilder.new()
     let def: content.BlockDef = content.BlockDef {
@@ -152,7 +152,7 @@ pub fn build_content() -> Vec<u8> {
         loot_table_id: 1u32
         map_color: 0xFFDC1F3Au32
     }
-    content.ContentPackBuilder.add_block(mut pack, "ember", "ember_pedestal", def)
+    content.ContentPackBuilder.add_block(mut pack, "ember", "pedestal", def)
     content.ContentPackBuilder.finish(move pack)
 }`,
         },

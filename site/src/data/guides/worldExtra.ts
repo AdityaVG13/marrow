@@ -1219,7 +1219,7 @@ marrow inspect pack.clot --json`,
             lang: "shell",
             code: `# Read PORT and TOKEN from <gameDir>/.marrow/control.json
 marrow drive act '{"type":"cmd","text":"/time set 18000"}'
-marrow drive cmd "/setblock 0 64 2 ember:ember_forge"
+marrow drive cmd "/setblock 0 64 2 ember:forge"
 marrow drive goto 0 64 0
 marrow drive look 0 22
 curl -sf -X POST "http://127.0.0.1:\$PORT/record/start" -H "Authorization: Bearer \$TOKEN" -H "Content-Type: application/json" -d '{"path":"effects-amber.mp4","pace":"fixed_step","fps":60,"codec":"mp4"}'
