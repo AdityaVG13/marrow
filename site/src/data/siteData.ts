@@ -76,7 +76,7 @@ export const SITE_COUNTS = {
   hooks: 45,
   sdkV2Opcodes: 118,
   mvmapEntries: 2083,
-  hostCoreSuites: 21,
+  hostCoreSuites: 24,
   clotSections: 16,
   gradingPresets: 30,
   modPorts: 5,
