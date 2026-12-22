@@ -1,5 +1,8 @@
 import type { DocGroup, DocPage } from "./docsTypes";
 import { BUILD_GUIDES } from "./guides/build";
+import { COMING_FROM_ECOSYSTEM } from "./guides/comingFromEcosystem";
+import { COMING_FROM_LIBS } from "./guides/comingFromLibs";
+import { COMING_FROM_LOADERS } from "./guides/comingFromLoaders";
 import { CONTENT_EXTRA_GUIDES } from "./guides/contentExtra";
 import { DEEP_DIVE_GUIDES } from "./guides/deepDive";
 import { START_GUIDES } from "./guides/start";
@@ -22,6 +25,9 @@ const bySlug = new Map<string, DocPage>();
 for (const page of [
   ...START_GUIDES,
   ...BUILD_GUIDES,
+  ...COMING_FROM_LOADERS,
+  ...COMING_FROM_LIBS,
+  ...COMING_FROM_ECOSYSTEM,
   ...CONTENT_EXTRA_GUIDES,
   ...WORLD_EXTRA_GUIDES,
   ...SYSTEMS_EXTRA_GUIDES,
@@ -48,6 +54,24 @@ export const DOC_PAGES: DocPage[] = [
     "first-machine",
     "first-ui",
     "first-command",
+  ]),
+  ...pick("Coming from", [
+    "coming-from-neoforge",
+    "coming-from-fabric",
+    "coming-from-forge-1710",
+    "coming-from-mixin",
+    "coming-from-architectury",
+    "coming-from-kubejs-datapacks",
+    "coming-from-modularui",
+    "coming-from-geckolib",
+    "coming-from-jei",
+    "coming-from-sodium-iris",
+    "coming-from-cloth-config",
+    "coming-from-registrate-datagen",
+    "coming-from-curios-trinkets",
+    "coming-from-patchouli",
+    "coming-from-mekanism-enderio-apis",
+    "coming-from-bukkit-paper",
   ]),
   ...pick("Content", [
     "first-tool-armor",

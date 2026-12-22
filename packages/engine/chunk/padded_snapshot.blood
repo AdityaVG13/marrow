@@ -1,0 +1,404 @@
+namespace chunk
+
+// Zero-allocation 18x18x18 `PaddedSection` snapshot decoder and 64-word opaque
+// bitmask extractor.
+//
+// Converts flat little-endian `16x16x16` block-state buffers (`YZX` order matching
+// `section_idx`), `16x16` neighbor border slices, and Minecraft 1.16+ non-spanning
+// `SimpleBitStorage` paletted `u64` arrays into `PaddedSection` and the shared
+// `64`-word `[u64]` opaque bitset consumed by `perf_terrain.compute_section_visibility`
+// and `entitycull.OpacityGrid.load_section`.
+
+/// Byte length of one unpacked `16x16x16` section of little-endian `u16` state IDs (`4,096 * 2`).
+pub const SNAPSHOT_SECTION_BYTES: u64 = 8192u64
+
+/// Byte length of one `16x16` neighbor border face of little-endian `u16` state IDs (`256 * 2`).
+pub const SNAPSHOT_FACE_BYTES: u64 = 512u64
+
+/// Number of `u64` words in a `4,096`-voxel packed opaque bitset (`4,096 / 64 = 64`).
+pub const SNAPSHOT_OPAQUE_WORDS: u64 = 64u64
+
+priv const PS_SECTION_SIZE: u64 = 16u64
+priv const PS_SECTION_VOL: u64 = 4096u64
+priv const PS_STRIDE_Z: u64 = 18u64
+priv const PS_STRIDE_Y: u64 = 324u64
+priv const PS_INTERIOR_BASE: u64 = 343u64
+priv const PS_DIRECT_LONGS: u64 = 1024u64
+priv const PS_DIRECT_BYTES: u64 = 8192u64
+priv const PS_MAX_INDIRECT_BPE: u8 = 8u8
+priv const PS_DIRECT_BPE_15: u8 = 15u8
+priv const PS_DIRECT_BPE_16: u8 = 16u8
+priv const PS_LUT_CAP: u64 = 256u64
+priv const PS_WORD_BITS: u64 = 64u64
+priv const PS_OCCLUDER_MASK: u8 = BLOCK_OPAQUE | BLOCK_FULL_CUBE | BLOCK_AIR
+priv const PS_OCCLUDER_WANT: u8 = BLOCK_OPAQUE | BLOCK_FULL_CUBE
+
+// Branchless portable 64-bit population count (SWAR).
+@overflow(wrap)
+priv fn ps_popcount_u64(v: u64) -> u32 {
+    let x: u64 = v - ((v >> 1u64) & 0x5555_5555_5555_5555u64)
+    let y: u64 = (x & 0x3333_3333_3333_3333u64) + ((x >> 2u64) & 0x3333_3333_3333_3333u64)
+    let z: u64 = (y + (y >> 4u64)) & 0x0F0F_0F0F_0F0F_0F0Fu64
+    ((z * 0x0101_0101_0101_0101u64) >> 56u64).to_u32()
+}
+
+priv fn ps_fill_u16(mut out: [u16], value: u16) {
+    let i: u64 = 0u64
+    while i < PS_SECTION_VOL {
+        out[i] = value
+        i += 1u64
+    }
+}
+
+priv fn ps_is_uniform_u16_le(src_4096_le: [u8], state: u16) -> bool {
+    let f: u64 = state.to_u64()
+    let rep: u64 = f | (f << 16u64) | (f << 32u64) | (f << 48u64)
+    let off: u64 = 0u64
+    while off < SNAPSHOT_SECTION_BYTES {
+        if std.bytes.load_u64_le(src_4096_le, off) != rep {
+            return false
+        }
+        off += 8u64
+    }
+    true
+}
+
+priv fn ps_fill_center_slice(mut states: [u16], state: u16) {
+    let dst_y: u64 = PS_INTERIOR_BASE
+    let y: u64 = 0u64
+    while y < PS_SECTION_SIZE {
+        let dst_row: u64 = dst_y
+        let z: u64 = 0u64
+        while z < PS_SECTION_SIZE {
+            let x: u64 = 0u64
+            while x < PS_SECTION_SIZE {
+                states[dst_row + x] = state
+                x += 1u64
+            }
+            dst_row += PS_STRIDE_Z
+            z += 1u64
+        }
+        dst_y += PS_STRIDE_Y
+        y += 1u64
+    }
+}
+
+priv fn ps_copy_center_slice(mut states: [u16], src_4096_le: [u8]) -> u32 {
+    let non_air: u32 = 0u32
+    let src_off: u64 = 0u64
+    let dst_y: u64 = PS_INTERIOR_BASE
+    let y: u64 = 0u64
+    while y < PS_SECTION_SIZE {
+        let dst_row: u64 = dst_y
+        let z: u64 = 0u64
+        while z < PS_SECTION_SIZE {
+            let q: u64 = 0u64
+            while q < 4u64 {
+                let w: u64 = std.bytes.load_u64_le(src_4096_le, src_off)
+                let di: u64 = dst_row + (q << 2u64)
+                if w == 0u64 {
+                    states[di] = 0u16
+                    states[di + 1u64] = 0u16
+                    states[di + 2u64] = 0u16
+                    states[di + 3u64] = 0u16
+                } else {
+                    let s0: u16 = (w & 0xFFFFu64).to_u16()
+                    let s1: u16 = ((w >> 16u64) & 0xFFFFu64).to_u16()
+                    let s2: u16 = ((w >> 32u64) & 0xFFFFu64).to_u16()
+                    let s3: u16 = (w >> 48u64).to_u16()
+                    states[di] = s0
+                    states[di + 1u64] = s1
+                    states[di + 2u64] = s2
+                    states[di + 3u64] = s3
+                    if s0 != 0u16 { non_air += 1u32 }
+                    if s1 != 0u16 { non_air += 1u32 }
+                    if s2 != 0u16 { non_air += 1u32 }
+                    if s3 != 0u16 { non_air += 1u32 }
+                }
+                src_off += 8u64
+                q += 1u64
+            }
+            dst_row += PS_STRIDE_Z
+            z += 1u64
+        }
+        dst_y += PS_STRIDE_Y
+        y += 1u64
+    }
+    non_air
+}
+
+priv fn ps_copy_face_contiguous(mut states: [u16], base: u64, row_stride: u64, src_256_le: [u8]) {
+    let dst_row: u64 = base
+    let src_off: u64 = 0u64
+    let a: u64 = 0u64
+    while a < PS_SECTION_SIZE {
+        let q: u64 = 0u64
+        while q < 4u64 {
+            let w: u64 = std.bytes.load_u64_le(src_256_le, src_off)
+            let di: u64 = dst_row + (q << 2u64)
+            states[di] = (w & 0xFFFFu64).to_u16()
+            states[di + 1u64] = ((w >> 16u64) & 0xFFFFu64).to_u16()
+            states[di + 2u64] = ((w >> 32u64) & 0xFFFFu64).to_u16()
+            states[di + 3u64] = (w >> 48u64).to_u16()
+            src_off += 8u64
+            q += 1u64
+        }
+        dst_row += row_stride
+        a += 1u64
+    }
+}
+
+priv fn ps_copy_face_strided_x(mut states: [u16], px: u64, src_256_le: [u8]) {
+    let dst_row: u64 = PS_STRIDE_Y + PS_STRIDE_Z + px
+    let src_off: u64 = 0u64
+    let y: u64 = 0u64
+    while y < PS_SECTION_SIZE {
+        let di: u64 = dst_row
+        let q: u64 = 0u64
+        while q < 4u64 {
+            let w: u64 = std.bytes.load_u64_le(src_256_le, src_off)
+            states[di] = (w & 0xFFFFu64).to_u16()
+            states[di + PS_STRIDE_Z] = ((w >> 16u64) & 0xFFFFu64).to_u16()
+            states[di + PS_STRIDE_Z * 2u64] = ((w >> 32u64) & 0xFFFFu64).to_u16()
+            states[di + PS_STRIDE_Z * 3u64] = (w >> 48u64).to_u16()
+            di += PS_STRIDE_Z * 4u64
+            src_off += 8u64
+            q += 1u64
+        }
+        dst_row += PS_STRIDE_Y
+        y += 1u64
+    }
+}
+
+priv fn ps_decode_indirect(
+    longs_le: [u8],
+    bpe: u64,
+    epl: u64,
+    mask: u64,
+    lut: [u16],
+    mut out_4096: [u16],
+) {
+    let full_longs: u64 = PS_SECTION_VOL / epl
+    let rem: u64 = PS_SECTION_VOL - full_longs * epl
+    let oi: u64 = 0u64
+    let wi: u64 = 0u64
+    while wi < full_longs {
+        let word: u64 = std.bytes.load_u64_le(longs_le, wi << 3u64)
+        let lane: u64 = 0u64
+        while lane < epl {
+            out_4096[oi] = lut[word & mask]
+            word = word >> bpe
+            oi += 1u64
+            lane += 1u64
+        }
+        wi += 1u64
+    }
+    if rem > 0u64 {
+        let tail: u64 = std.bytes.load_u64_le(longs_le, full_longs << 3u64)
+        let lane: u64 = 0u64
+        while lane < rem {
+            out_4096[oi] = lut[tail & mask]
+            tail = tail >> bpe
+            oi += 1u64
+            lane += 1u64
+        }
+    }
+}
+
+priv fn ps_decode_direct(longs_le: [u8], bpe: u64, mask: u64, mut out_4096: [u16]) {
+    let s1: u64 = bpe
+    let s2: u64 = bpe * 2u64
+    let s3: u64 = bpe * 3u64
+    let wi: u64 = 0u64
+    while wi < PS_DIRECT_LONGS {
+        let word: u64 = std.bytes.load_u64_le(longs_le, wi << 3u64)
+        let oi: u64 = wi << 2u64
+        out_4096[oi] = (word & mask).to_u16()
+        out_4096[oi + 1u64] = ((word >> s1) & mask).to_u16()
+        out_4096[oi + 2u64] = ((word >> s2) & mask).to_u16()
+        out_4096[oi + 3u64] = ((word >> s3) & mask).to_u16()
+        wi += 1u64
+    }
+}
+
+/// Fills the `16x16x16` interior (`[1..=16]^3`) of `dst` with a single `state` ID
+/// without allocating and updates `dst.non_air_count` (`0` for air, `4,096` otherwise).
+///
+/// Halo voxels (`px`, `py`, or `pz` in `{0, 17}`) and light arrays are left untouched.
+/// Returns `0` without mutating `dst` when `dst` is undersized.
+pub fn fill_center_uniform(mut dst: PaddedSection, state: u16) -> u32 {
+    if !padded_section_is_valid(dst) {
+        return 0u32
+    }
+    ps_fill_center_slice(mut dst.states.view_of_mut(), state)
+    let count: u32 = if state == 0u16 { 0u32 } else { SECTION_VOL }
+    dst.non_air_count = count.to_u16()
+    count
+}
+
+/// Copies `4,096` little-endian `u16` block state IDs from `src_4096_le` into the
+/// `16x16x16` interior (`[1..=16]^3`) of `dst` without allocating, updates
+/// `dst.non_air_count`, and returns the non-air voxel count (`0..=4096`).
+///
+/// Reads the first `SNAPSHOT_SECTION_BYTES` (`8,192`) bytes in canonical `YZX` order
+/// `section_idx(x, y, z) = (y << 8) | (z << 4) | x` and writes each voxel to
+/// `padded_idx(x + 1, y + 1, z + 1) = (y + 1) * 324 + (z + 1) * 18 + (x + 1)`.
+/// Uniform sections (including all-air) take the `fill_center_uniform` shortcut.
+/// Halo voxels and light arrays are left untouched. Returns `0` without mutating `dst`
+/// when `dst` is undersized or `src_4096_le.len() < SNAPSHOT_SECTION_BYTES`.
+pub fn copy_center_u16_le(mut dst: PaddedSection, src_4096_le: [u8]) -> u32 {
+    if !padded_section_is_valid(dst) || src_4096_le.len() < SNAPSHOT_SECTION_BYTES {
+        return 0u32
+    }
+    let first: u16 = std.bytes.load_u16_le(src_4096_le, 0u64)
+    if ps_is_uniform_u16_le(src_4096_le, first) {
+        return fill_center_uniform(mut dst, first)
+    }
+    let non_air: u32 = ps_copy_center_slice(mut dst.states.view_of_mut(), src_4096_le)
+    dst.non_air_count = non_air.to_u16()
+    non_air
+}
+
+/// Copies one `16x16` (`256`-entry) little-endian `u16` neighbor border slice from
+/// `src_256_le` into the `face` halo plane of `dst` without allocating.
+///
+/// Entries follow the natural `YZX` projection `index = a * 16 + b` matching
+/// `section_set_halo_face`:
+/// - `FACE_DOWN` (`0`, `py = 0`): `a = z`, `b = x` -> `padded_idx(x + 1, 0, z + 1)`.
+/// - `FACE_UP` (`1`, `py = 17`): `a = z`, `b = x` -> `padded_idx(x + 1, 17, z + 1)`.
+/// - `FACE_NORTH` (`2`, `pz = 0`): `a = y`, `b = x` -> `padded_idx(x + 1, y + 1, 0)`.
+/// - `FACE_SOUTH` (`3`, `pz = 17`): `a = y`, `b = x` -> `padded_idx(x + 1, y + 1, 17)`.
+/// - `FACE_WEST` (`4`, `px = 0`): `a = y`, `b = z` -> `padded_idx(0, y + 1, z + 1)`.
+/// - `FACE_EAST` (`5`, `px = 17`): `a = y`, `b = z` -> `padded_idx(17, y + 1, z + 1)`.
+///
+/// The interior, `non_air_count`, other halo faces, 12 edges, 8 corners, and light
+/// arrays are left untouched. Returns `true` on success, or `false` without mutating
+/// `dst` when `dst` is undersized, `face >= FACE_COUNT`, or
+/// `src_256_le.len() < SNAPSHOT_FACE_BYTES`.
+pub fn copy_neighbor_face_u16_le(mut dst: PaddedSection, face: u8, src_256_le: [u8]) -> bool {
+    if !padded_section_is_valid(dst) || face >= FACE_COUNT || src_256_le.len() < SNAPSHOT_FACE_BYTES {
+        return false
+    }
+    if face == FACE_DOWN {
+        ps_copy_face_contiguous(mut dst.states.view_of_mut(), PS_STRIDE_Z + 1u64, PS_STRIDE_Z, src_256_le)
+    } else if face == FACE_UP {
+        let base: u64 = 17u64 * PS_STRIDE_Y + PS_STRIDE_Z + 1u64
+        ps_copy_face_contiguous(mut dst.states.view_of_mut(), base, PS_STRIDE_Z, src_256_le)
+    } else if face == FACE_NORTH {
+        ps_copy_face_contiguous(mut dst.states.view_of_mut(), PS_STRIDE_Y + 1u64, PS_STRIDE_Y, src_256_le)
+    } else if face == FACE_SOUTH {
+        let base: u64 = PS_STRIDE_Y + 17u64 * PS_STRIDE_Z + 1u64
+        ps_copy_face_contiguous(mut dst.states.view_of_mut(), base, PS_STRIDE_Y, src_256_le)
+    } else if face == FACE_WEST {
+        ps_copy_face_strided_x(mut dst.states.view_of_mut(), 0u64, src_256_le)
+    } else {
+        ps_copy_face_strided_x(mut dst.states.view_of_mut(), 17u64, src_256_le)
+    }
+    true
+}
+
+/// Decodes a `4,096`-voxel Minecraft 1.16+ non-spanning `SimpleBitStorage` packed
+/// `u64` array (`longs_le`, little-endian) into `out_4096[0..4096]` without allocating.
+///
+/// Supported `bits_per_entry` widths:
+/// - `0`: single-valued; fills `out_4096` with `palette_u16[0]` (or `0` air if empty).
+///   `longs_le` may be empty.
+/// - `1..=8`: indirect non-spanning packing with `entries_per_long = 64 / bpe` and
+///   `ceil(4096 / entries_per_long)` packed longs. Out-of-bounds palette indices
+///   clamp to `0` air, and unused high padding bits or trailing lanes are ignored.
+/// - `15` or `16`: direct non-spanning packing (`4` entries per long, `1,024` longs).
+///   `palette_u16` is ignored; for `15`, bits `60..63` of each long are ignored.
+///
+/// Returns `true` on success, or `false` without mutating `out_4096` when
+/// `out_4096.len() < 4,096`, `bits_per_entry` is outside `{0, 1..=8, 15, 16}`, or
+/// `longs_le` holds fewer bytes than required.
+pub fn decode_paletted_longs(
+    longs_le: [u8],
+    bits_per_entry: u8,
+    palette_u16: [u16],
+    mut out_4096: [u16],
+) -> bool {
+    if out_4096.len() < PS_SECTION_VOL {
+        return false
+    }
+    if bits_per_entry == 0u8 {
+        let fill: u16 = if palette_u16.len() == 0u64 { 0u16 } else { palette_u16[0u64] }
+        ps_fill_u16(mut out_4096, fill)
+        return true
+    }
+    if bits_per_entry <= PS_MAX_INDIRECT_BPE {
+        let bpe: u64 = bits_per_entry.to_u64()
+        let epl: u64 = PS_WORD_BITS / bpe
+        let req_longs: u64 = (PS_SECTION_VOL + epl - 1u64) / epl
+        if longs_le.len() < (req_longs << 3u64) {
+            return false
+        }
+        if palette_u16.len() == 0u64 {
+            ps_fill_u16(mut out_4096, 0u16)
+            return true
+        }
+        let cap: u64 = 1u64 << bpe
+        let lut: [u16; 256] = [0u16; 256]
+        let copy_n: u64 = if palette_u16.len() < cap { palette_u16.len() } else { cap }
+        let pi: u64 = 0u64
+        while pi < copy_n && pi < PS_LUT_CAP {
+            lut[pi] = palette_u16[pi]
+            pi += 1u64
+        }
+        ps_decode_indirect(longs_le, bpe, epl, cap - 1u64, lut, mut out_4096)
+        return true
+    }
+    if bits_per_entry == PS_DIRECT_BPE_15 || bits_per_entry == PS_DIRECT_BPE_16 {
+        if longs_le.len() < PS_DIRECT_BYTES {
+            return false
+        }
+        let mask: u64 = if bits_per_entry == PS_DIRECT_BPE_15 { 0x7FFFu64 } else { 0xFFFFu64 }
+        ps_decode_direct(longs_le, bits_per_entry.to_u64(), mask, mut out_4096)
+        return true
+    }
+    false
+}
+
+/// Builds the `4,096`-bit packed opaque occluder bitset in `out_64[0..64]` from
+/// `src_4096[0..4096]` without allocating and returns the total opaque voxel count
+/// (`0..=4096`).
+///
+/// Bit `idx & 63` of `out_64[idx >> 6]` is set when `src_4096[idx]` is in range of
+/// `state_flags`, lacks `BLOCK_AIR`, and has both `BLOCK_OPAQUE` and `BLOCK_FULL_CUBE`
+/// set (matching `perf_terrain.compute_section_visibility` and
+/// `entitycull.OpacityGrid.load_section`). Out-of-range state IDs are treated as
+/// non-opaque. All `64` words of `out_64` are overwritten on success (zeroed when
+/// `state_flags` is empty). Returns `0` without mutating `out_64` when
+/// `src_4096.len() < 4,096` or `out_64.len() < SNAPSHOT_OPAQUE_WORDS`.
+pub fn extract_opaque_bitset(src_4096: [u16], state_flags: [u8], mut out_64: [u64]) -> u32 {
+    if src_4096.len() < PS_SECTION_VOL || out_64.len() < SNAPSHOT_OPAQUE_WORDS {
+        return 0u32
+    }
+    let flags_len: u64 = state_flags.len()
+    if flags_len == 0u64 {
+        let zw: u64 = 0u64
+        while zw < SNAPSHOT_OPAQUE_WORDS {
+            out_64[zw] = 0u64
+            zw += 1u64
+        }
+        return 0u32
+    }
+    let total: u32 = 0u32
+    let w: u64 = 0u64
+    while w < SNAPSHOT_OPAQUE_WORDS {
+        let base: u64 = w << 6u64
+        let word: u64 = 0u64
+        let bit: u64 = 0u64
+        while bit < PS_WORD_BITS {
+            let st: u64 = src_4096[base + bit].to_u64()
+            if st < flags_len && (state_flags[st] & PS_OCCLUDER_MASK) == PS_OCCLUDER_WANT {
+                word = word | (1u64 << bit)
+            }
+            bit += 1u64
+        }
+        out_64[w] = word
+        total += ps_popcount_u64(word)
+        w += 1u64
+    }
+    total
+}

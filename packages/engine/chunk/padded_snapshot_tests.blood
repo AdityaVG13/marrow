@@ -1,0 +1,902 @@
+namespace chunk
+
+// Unit, 256-case seeded fuzz, edge-case, and zero-allocation budget tests for
+// `padded_snapshot.blood`.
+
+priv const PS_TEST_SEED: u64 = 0x6D6172726F77u64
+priv const PS_TEST_FUZZ_CASES: u64 = 256u64
+
+@overflow(wrap)
+priv fn ps_test_rng_next(seed: u64) -> u64 {
+    let x: u64 = seed + 0x9E37_79B9_7F4A_7C15u64
+    let y: u64 = (x ^ (x >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    let z: u64 = (y ^ (y >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    z ^ (z >> 31u64)
+}
+
+priv fn ps_test_req_longs(bpe: u8) -> u64 {
+    if bpe == 0u8 {
+        return 0u64
+    }
+    let epl: u64 = 64u64 / bpe.to_u64()
+    (4096u64 + epl - 1u64) / epl
+}
+
+// Reference Minecraft 1.16+ non-spanning SimpleBitStorage encoder.
+// Optionally poisons all unused high padding bits and trailing tail lanes with 1s.
+priv fn ps_test_pack_longs(values: [u16], bpe: u8, poison_unused: bool, mut out_le: [u8]) -> u64 {
+    let b: u64 = bpe.to_u64()
+    let epl: u64 = 64u64 / b
+    let req: u64 = (4096u64 + epl - 1u64) / epl
+    let mask: u64 = if b == 16u64 { 0xFFFFu64 } else { (1u64 << b) - 1u64 }
+    let wi: u64 = 0u64
+    while wi < req {
+        let word: u64 = if poison_unused { 0xFFFF_FFFF_FFFF_FFFFu64 } else { 0u64 }
+        let lane: u64 = 0u64
+        while lane < epl {
+            let idx: u64 = wi * epl + lane
+            if idx < 4096u64 {
+                let shift: u64 = lane * b
+                let clear_mask: u64 = 0xFFFF_FFFF_FFFF_FFFFu64 ^ (mask << shift)
+                let v: u64 = values[idx].to_u64() & mask
+                word = (word & clear_mask) | (v << shift)
+            }
+            lane += 1u64
+        }
+        std.bytes.store_u64_le_slice(mut out_le, wi * 8u64, word)
+        wi += 1u64
+    }
+    req * 8u64
+}
+
+priv fn ps_test_ref_get(longs_le: [u8], bpe: u8, idx: u64) -> u16 {
+    let b: u64 = bpe.to_u64()
+    let epl: u64 = 64u64 / b
+    let wi: u64 = idx / epl
+    let lane: u64 = idx % epl
+    let mask: u64 = if b == 16u64 { 0xFFFFu64 } else { (1u64 << b) - 1u64 }
+    let word: u64 = std.bytes.load_u64_le(longs_le, wi * 8u64)
+    ((word >> (lane * b)) & mask).to_u16()
+}
+
+priv fn ps_test_encode_u16_le(src: [u16], mut dst_le: [u8]) {
+    let i: u64 = 0u64
+    while i < src.len() {
+        std.bytes.store_u16_le_slice(mut dst_le, i * 2u64, src[i])
+        i += 1u64
+    }
+}
+
+priv fn ps_test_put_u16_le(mut dst_le: [u8], off: u64, v: u16) {
+    std.bytes.store_u16_le_slice(mut dst_le, off, v)
+}
+
+priv fn ps_test_fill_random_u64_le(mut dst_le: [u8], seed: u64) -> u64 {
+    let rng: u64 = seed
+    let i: u64 = 0u64
+    while i < dst_le.len() {
+        rng = ps_test_rng_next(rng)
+        std.bytes.store_u64_le_slice(mut dst_le, i, rng)
+        i += 8u64
+    }
+    rng
+}
+
+priv fn ps_test_assert_halo_and_lights(pad: PaddedSection, halo_state: u16, bl: u8, sl: u8) {
+    let py: u32 = 0u32
+    while py < PADDED_SIZE {
+        let pz: u32 = 0u32
+        while pz < PADDED_SIZE {
+            let px: u32 = 0u32
+            while px < PADDED_SIZE {
+                let idx: u64 = padded_idx(px, py, pz).to_u64()
+                assert pad.block_light[idx] == bl
+                assert pad.sky_light[idx] == sl
+                let is_inner: bool = px >= 1u32 && px <= 16u32
+                    && py >= 1u32 && py <= 16u32
+                    && pz >= 1u32 && pz <= 16u32
+                if !is_inner {
+                    assert pad.states[idx] == halo_state
+                }
+                px += 1u32
+            }
+            pz += 1u32
+        }
+        py += 1u32
+    }
+}
+
+priv fn ps_test_fill_slice_u16(mut dst: [u16], val: u16) {
+    let i: u64 = 0u64
+    while i < dst.len() {
+        dst[i] = val
+        i += 1u64
+    }
+}
+
+priv fn ps_test_fill_slice_u64(mut dst: [u64], val: u64) {
+    let i: u64 = 0u64
+    while i < dst.len() {
+        dst[i] = val
+        i += 1u64
+    }
+}
+
+priv fn ps_test_assert_all_u16(src: [u16], val: u16) {
+    let i: u64 = 0u64
+    while i < src.len() {
+        assert src[i] == val
+        i += 1u64
+    }
+}
+
+priv fn ps_test_assert_all_u64(src: [u64], val: u64) {
+    let i: u64 = 0u64
+    while i < src.len() {
+        assert src[i] == val
+        i += 1u64
+    }
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn ps_test_zero_alloc_probe(
+    mut pad: PaddedSection,
+    uniform_air_le: [u8],
+    uniform_solid_le: [u8],
+    mixed_le: [u8],
+    face_le: [u8],
+    longs_le: [u8],
+    palette: [u16],
+    short_palette: [u16],
+    empty_palette: [u16],
+    mut decoded: [u16],
+    flags: [u8],
+    mut bitset: [u64],
+) -> u64 {
+    let acc: u64 = 0u64
+    acc += fill_center_uniform(mut pad, 0u16).to_u64()
+    acc += fill_center_uniform(mut pad, 7u16).to_u64()
+    acc += copy_center_u16_le(mut pad, uniform_air_le).to_u64()
+    acc += copy_center_u16_le(mut pad, uniform_solid_le).to_u64()
+    acc += copy_center_u16_le(mut pad, mixed_le).to_u64()
+
+    let f: u8 = 0u8
+    while f <= FACE_COUNT {
+        if copy_neighbor_face_u16_le(mut pad, f, face_le) {
+            acc += (f.to_u64() + 1u64) * 17u64
+        }
+        f += 1u8
+    }
+
+    let bpe: u8 = 0u8
+    while bpe <= 16u8 {
+        if decode_paletted_longs(longs_le, bpe, palette, mut decoded) {
+            acc += 1u64 << bpe.to_u64()
+            acc += decoded[0u64].to_u64() + decoded[4095u64].to_u64()
+        }
+        if decode_paletted_longs(longs_le, bpe, short_palette, mut decoded) {
+            acc += decoded[123u64].to_u64()
+        }
+        if decode_paletted_longs(longs_le, bpe, empty_palette, mut decoded) {
+            acc += decoded[55u64].to_u64() + 3u64
+        }
+        bpe += 1u8
+    }
+
+    acc += extract_opaque_bitset(decoded, flags, mut bitset).to_u64()
+    // Re-decode a non-empty bpe = 5 payload before extracting bitset for non-zero count.
+    let _ok: bool = decode_paletted_longs(longs_le, 5u8, palette, mut decoded)
+    acc += extract_opaque_bitset(decoded, flags, mut bitset).to_u64()
+    acc += bitset[0u64] ^ bitset[63u64]
+    acc
+}
+
+test "padded snapshot constants and uniform fill" {
+    assert SNAPSHOT_SECTION_BYTES == 8192u64
+    assert SNAPSHOT_FACE_BYTES == 512u64
+    assert SNAPSHOT_OPAQUE_WORDS == 64u64
+
+    let pad: PaddedSection = padded_section_new()
+    padded_section_fill(mut pad, 0x55AAu16, 9u8, 13u8)
+
+    let c1: u32 = fill_center_uniform(mut pad, 0x1234u16)
+    assert c1 == SECTION_VOL
+    assert pad.non_air_count == 4096u16
+    ps_test_assert_halo_and_lights(pad, 0x55AAu16, 9u8, 13u8)
+    let y: u32 = 0u32
+    while y < 16u32 {
+        let z: u32 = 0u32
+        while z < 16u32 {
+            let x: u32 = 0u32
+            while x < 16u32 {
+                assert padded_section_get(pad, x, y, z) == 0x1234u16
+                x += 1u32
+            }
+            z += 1u32
+        }
+        y += 1u32
+    }
+
+    let c0: u32 = fill_center_uniform(mut pad, 0u16)
+    assert c0 == 0u32
+    assert pad.non_air_count == 0u16
+    ps_test_assert_halo_and_lights(pad, 0x55AAu16, 9u8, 13u8)
+    assert padded_section_get(pad, 0u32, 0u32, 0u32) == 0u16
+    assert padded_section_get(pad, 15u32, 15u32, 15u32) == 0u16
+
+    // Undersized PaddedSection variants fail closed without mutation.
+    let bad_s: PaddedSection = PaddedSection {
+        states: Vec.filled<u16>(5831u64, 11u16),
+        block_light: Vec.filled<u8>(5832u64, 0u8),
+        sky_light: Vec.filled<u8>(5832u64, 0u8),
+        non_air_count: 77u16,
+    }
+    assert fill_center_uniform(mut bad_s, 3u16) == 0u32
+    assert bad_s.non_air_count == 77u16
+    assert bad_s.states[0u64] == 11u16
+
+    let bad_bl: PaddedSection = PaddedSection {
+        states: Vec.filled<u16>(5832u64, 12u16),
+        block_light: Vec.filled<u8>(100u64, 0u8),
+        sky_light: Vec.filled<u8>(5832u64, 0u8),
+        non_air_count: 88u16,
+    }
+    assert fill_center_uniform(mut bad_bl, 3u16) == 0u32
+    assert bad_bl.non_air_count == 88u16
+    assert bad_bl.states[343u64] == 12u16
+
+    let bad_sl: PaddedSection = PaddedSection {
+        states: Vec.filled<u16>(5832u64, 13u16),
+        block_light: Vec.filled<u8>(5832u64, 0u8),
+        sky_light: Vec.filled<u8>(5831u64, 0u8),
+        non_air_count: 99u16,
+    }
+    assert fill_center_uniform(mut bad_sl, 3u16) == 0u32
+    assert bad_sl.non_air_count == 99u16
+    assert bad_sl.states[343u64] == 13u16
+}
+
+test "copy center u16 le indexing non air count and shortcuts" {
+    let pad: PaddedSection = padded_section_new()
+    padded_section_fill(mut pad, 0xCAFEu16, 4u8, 12u8)
+
+    let vals: Vec<u16> = Vec.filled<u16>(4096u64, 0u16)
+    let raw: Vec<u8> = Vec.filled<u8>(8200u64, 0xEEu8)
+    let expected_non_air: u32 = 0u32
+    let y: u32 = 0u32
+    while y < 16u32 {
+        let z: u32 = 0u32
+        while z < 16u32 {
+            let x: u32 = 0u32
+            while x < 16u32 {
+                let si: u64 = section_idx(x, y, z).to_u64()
+                let st: u16 = if (x + y * 3u32 + z * 5u32) % 7u32 == 0u32 {
+                    0u16
+                } else {
+                    (((y << 12u32) | (z << 8u32) | (x << 4u32) | 0x0Au32)).to_u16()
+                }
+                vals[si] = st
+                if st != 0u16 { expected_non_air += 1u32 }
+                x += 1u32
+            }
+            z += 1u32
+        }
+        y += 1u32
+    }
+    ps_test_encode_u16_le(vals.view_of(), mut raw.view_of_mut())
+
+    // Exact 8192-byte slice.
+    let got: u32 = copy_center_u16_le(mut pad, raw.view_of()[0u64..8192u64])
+    assert got == expected_non_air
+    assert pad.non_air_count == expected_non_air.to_u16()
+    ps_test_assert_halo_and_lights(pad, 0xCAFEu16, 4u8, 12u8)
+    let cy: u32 = 0u32
+    while cy < 16u32 {
+        let cz: u32 = 0u32
+        while cz < 16u32 {
+            let cx: u32 = 0u32
+            while cx < 16u32 {
+                let pi: u64 = ((cy + 1u32) * 324u32 + (cz + 1u32) * 18u32 + (cx + 1u32)).to_u64()
+                assert pad.states[pi] == vals[section_idx(cx, cy, cz).to_u64()]
+                cx += 1u32
+            }
+            cz += 1u32
+        }
+        cy += 1u32
+    }
+
+    // Almost-uniform: only voxel 0 differs, then only voxel 4095 differs.
+    ps_test_fill_slice_u16(mut vals.view_of_mut(), 0x0102u16)
+    vals[0u64] = 0u16
+    ps_test_encode_u16_le(vals.view_of(), mut raw.view_of_mut())
+    assert copy_center_u16_le(mut pad, raw.view_of()[0u64..8192u64]) == 4095u32
+    assert padded_section_get(pad, 0u32, 0u32, 0u32) == 0u16
+    assert padded_section_get(pad, 1u32, 0u32, 0u32) == 0x0102u16
+
+    vals[0u64] = 0x0102u16
+    vals[4095u64] = 0u16
+    ps_test_encode_u16_le(vals.view_of(), mut raw.view_of_mut())
+    assert copy_center_u16_le(mut pad, raw.view_of()[0u64..8192u64]) == 4095u32
+    assert padded_section_get(pad, 15u32, 15u32, 15u32) == 0u16
+    assert padded_section_get(pad, 14u32, 15u32, 15u32) == 0x0102u16
+
+    // Uniform non-air shortcut (also with oversized input buffer).
+    vals[4095u64] = 0xBEEFu16
+    ps_test_fill_slice_u16(mut vals.view_of_mut(), 0xBEEFu16)
+    ps_test_encode_u16_le(vals.view_of(), mut raw.view_of_mut())
+    assert copy_center_u16_le(mut pad, raw.view_of()) == 4096u32
+    assert pad.non_air_count == 4096u16
+    assert padded_section_get(pad, 8u32, 8u32, 8u32) == 0xBEEFu16
+    ps_test_assert_halo_and_lights(pad, 0xCAFEu16, 4u8, 12u8)
+
+    // Uniform all-air shortcut overwrites stale non-air voxels even when non_air_count is stale 0.
+    pad.non_air_count = 0u16
+    let zeros: Vec<u8> = Vec.filled<u8>(8192u64, 0u8)
+    assert copy_center_u16_le(mut pad, zeros.view_of()) == 0u32
+    assert pad.non_air_count == 0u16
+    assert padded_section_get(pad, 8u32, 8u32, 8u32) == 0u16
+    assert padded_section_get(pad, 0u32, 0u32, 0u32) == 0u16
+    assert padded_section_get(pad, 15u32, 15u32, 15u32) == 0u16
+
+    // Truncated input and empty input leave dst untouched.
+    let _set: u32 = fill_center_uniform(mut pad, 0x0042u16)
+    assert copy_center_u16_le(mut pad, zeros.view_of()[0u64..8191u64]) == 0u32
+    assert copy_center_u16_le(mut pad, zeros.view_of()[0u64..0u64]) == 0u32
+    assert pad.non_air_count == 4096u16
+    assert padded_section_get(pad, 3u32, 4u32, 5u32) == 0x0042u16
+}
+
+test "copy neighbor face u16 le matches section set halo face" {
+    let nb: ChunkSection = section_new()
+    let y: u32 = 0u32
+    while y < 16u32 {
+        let z: u32 = 0u32
+        while z < 16u32 {
+            let x: u32 = 0u32
+            while x < 16u32 {
+                // Every voxel gets a unique non-zero state so any transpose fails immediately.
+                let st: u16 = ((y << 8u32) | (z << 4u32) | x | 0x1000u32).to_u16()
+                section_set(mut nb, x, y, z, st)
+                x += 1u32
+            }
+            z += 1u32
+        }
+        y += 1u32
+    }
+
+    let face_buf: Vec<u8> = Vec.filled<u8>(520u64, 0xCCu8)
+    let f: u8 = 0u8
+    while f < FACE_COUNT {
+        let ref_pad: PaddedSection = padded_section_new()
+        let got_pad: PaddedSection = padded_section_new()
+        padded_section_fill(mut ref_pad, 0x7777u16, 2u8, 6u8)
+        padded_section_fill(mut got_pad, 0x7777u16, 2u8, 6u8)
+        ref_pad.non_air_count = 321u16
+        got_pad.non_air_count = 321u16
+
+        section_set_halo_face(mut ref_pad, f, nb)
+
+        let a: u32 = 0u32
+        while a < 16u32 {
+            let b: u32 = 0u32
+            while b < 16u32 {
+                let st: u16 = if f == FACE_DOWN {
+                    section_get(nb, b, 15u32, a)
+                } else if f == FACE_UP {
+                    section_get(nb, b, 0u32, a)
+                } else if f == FACE_NORTH {
+                    section_get(nb, b, a, 15u32)
+                } else if f == FACE_SOUTH {
+                    section_get(nb, b, a, 0u32)
+                } else if f == FACE_WEST {
+                    section_get(nb, 15u32, a, b)
+                } else {
+                    section_get(nb, 0u32, a, b)
+                }
+                let off: u64 = ((a * 16u32 + b) * 2u32).to_u64()
+                ps_test_put_u16_le(mut face_buf.view_of_mut(), off, st)
+                b += 1u32
+            }
+            a += 1u32
+        }
+
+        let ok: bool = if f % 2u8 == 0u8 {
+            copy_neighbor_face_u16_le(mut got_pad, f, face_buf.view_of()[0u64..512u64])
+        } else {
+            copy_neighbor_face_u16_le(mut got_pad, f, face_buf.view_of())
+        }
+        assert ok
+        assert got_pad.non_air_count == 321u16
+        let i: u64 = 0u64
+        while i < PADDED_VOL.to_u64() {
+            assert got_pad.states[i] == ref_pad.states[i]
+            assert got_pad.block_light[i] == 2u8
+            assert got_pad.sky_light[i] == 6u8
+            i += 1u64
+        }
+        f += 1u8
+    }
+
+    // Invalid face indices, truncated slices, and undersized PaddedSection fail closed.
+    let pad: PaddedSection = padded_section_new()
+    padded_section_fill(mut pad, 0x3333u16, 1u8, 1u8)
+    assert !copy_neighbor_face_u16_le(mut pad, FACE_COUNT, face_buf.view_of()[0u64..512u64])
+    assert !copy_neighbor_face_u16_le(mut pad, 255u8, face_buf.view_of()[0u64..512u64])
+    assert !copy_neighbor_face_u16_le(mut pad, FACE_UP, face_buf.view_of()[0u64..511u64])
+    assert !copy_neighbor_face_u16_le(mut pad, FACE_DOWN, face_buf.view_of()[0u64..0u64])
+    assert pad.states[0u64] == 0x3333u16
+    assert padded_section_get_padded(pad, 1u32, 17u32, 1u32) == 0x3333u16
+
+    let bad_pad: PaddedSection = PaddedSection {
+        states: Vec.filled<u16>(100u64, 5u16),
+        block_light: Vec.filled<u8>(5832u64, 0u8),
+        sky_light: Vec.filled<u8>(5832u64, 0u8),
+        non_air_count: 0u16,
+    }
+    assert !copy_neighbor_face_u16_le(mut bad_pad, FACE_NORTH, face_buf.view_of()[0u64..512u64])
+    assert bad_pad.states[0u64] == 5u16
+}
+
+test "decode paletted longs all bpe 0 to 16 and boundaries" {
+    let out_over: Vec<u16> = Vec.filled<u16>(4100u64, 0xAAAAu16)
+    let out: Vec<u16> = Vec.filled<u16>(4096u64, 0xAAAAu16)
+    let empty_bytes: [u8; 0] = []
+    let empty_pal: [u16; 0] = []
+    let single_pal: [u16; 2] = [0x0456u16, 0x0999u16]
+
+    // bpe = 0: single-valued with non-empty and empty palettes.
+    assert decode_paletted_longs(empty_bytes, 0u8, single_pal, mut out_over.view_of_mut())
+    let i0: u64 = 0u64
+    while i0 < 4096u64 {
+        assert out_over[i0] == 0x0456u16
+        i0 += 1u64
+    }
+    // Tail beyond 4096 stays untouched.
+    assert out_over[4096u64] == 0xAAAAu16
+    assert out_over[4099u64] == 0xAAAAu16
+
+    assert decode_paletted_longs(empty_bytes, 0u8, empty_pal, mut out.view_of_mut())
+    ps_test_assert_all_u16(out.view_of(), 0u16)
+
+    // Expected exact byte counts for Minecraft 1.16+ non-spanning SimpleBitStorage.
+    let expected_longs: [u64; 9] = [0u64, 64u64, 128u64, 196u64, 256u64, 342u64, 410u64, 456u64, 512u64]
+    let raw_idx: Vec<u16> = Vec.filled<u16>(4096u64, 0u16)
+    let longs: Vec<u8> = Vec.filled<u8>(8208u64, 0xFFu8)
+    let full_pal: Vec<u16> = Vec.with_capacity<u16>(300u64)
+    let pi: u64 = 0u64
+    while pi < 300u64 {
+        full_pal.push((pi * 137u64 + 19u64).to_u16())
+        pi += 1u64
+    }
+
+    let bpe: u8 = 1u8
+    while bpe <= 8u8 {
+        let cap: u64 = 1u64 << bpe.to_u64()
+        let req_longs: u64 = ps_test_req_longs(bpe)
+        assert req_longs == expected_longs[bpe.to_u64()]
+        let req_bytes: u64 = req_longs * 8u64
+
+        let vi: u64 = 0u64
+        while vi < 4096u64 {
+            raw_idx[vi] = ((vi * 29u64 + bpe.to_u64() * 7u64) % cap).to_u16()
+            vi += 1u64
+        }
+        let written: u64 = ps_test_pack_longs(raw_idx.view_of(), bpe, true, mut longs.view_of_mut())
+        assert written == req_bytes
+
+        // One byte short fails closed without mutating out.
+        ps_test_fill_slice_u16(mut out.view_of_mut(), 0xBBBBu16)
+        assert !decode_paletted_longs(longs.view_of()[0u64..(req_bytes - 1u64)], bpe, full_pal.view_of(), mut out.view_of_mut())
+        ps_test_assert_all_u16(out.view_of(), 0xBBBBu16)
+
+        // Exact length + full palette (with poisoned unused bits and tail lanes).
+        assert decode_paletted_longs(longs.view_of()[0u64..req_bytes], bpe, full_pal.view_of(), mut out.view_of_mut())
+        let ci: u64 = 0u64
+        while ci < 4096u64 {
+            assert out[ci] == full_pal[raw_idx[ci].to_u64()]
+            ci += 1u64
+        }
+
+        // Partial palette: indices >= part_len clamp to 0 air.
+        let part_len: u64 = if cap > 2u64 { cap / 2u64 + 1u64 } else { 1u64 }
+        assert decode_paletted_longs(longs.view_of()[0u64..req_bytes], bpe, full_pal.view_of()[0u64..part_len], mut out.view_of_mut())
+        let oi: u64 = 0u64
+        while oi < 4096u64 {
+            let ri: u64 = raw_idx[oi].to_u64()
+            let exp: u16 = if ri < part_len { full_pal[ri] } else { 0u16 }
+            assert out[oi] == exp
+            oi += 1u64
+        }
+
+        // Empty palette: all entries clamp to 0 air.
+        ps_test_fill_slice_u16(mut out.view_of_mut(), 0x1111u16)
+        assert decode_paletted_longs(longs.view_of()[0u64..req_bytes], bpe, empty_pal, mut out.view_of_mut())
+        ps_test_assert_all_u16(out.view_of(), 0u16)
+
+        bpe += 1u8
+    }
+
+    // bpe = 9..=14, 17, 255 are rejected without mutating out.
+    let bad_bpe: u8 = 9u8
+    while bad_bpe <= 14u8 {
+        ps_test_fill_slice_u16(mut out.view_of_mut(), 0xCCCCu16)
+        assert !decode_paletted_longs(longs.view_of(), bad_bpe, full_pal.view_of(), mut out.view_of_mut())
+        ps_test_assert_all_u16(out.view_of(), 0xCCCCu16)
+        bad_bpe += 1u8
+    }
+    assert !decode_paletted_longs(longs.view_of(), 17u8, full_pal.view_of(), mut out.view_of_mut())
+    assert !decode_paletted_longs(longs.view_of(), 255u8, full_pal.view_of(), mut out.view_of_mut())
+    ps_test_assert_all_u16(out.view_of(), 0xCCCCu16)
+
+    // bpe = 15 (direct, top 4 bits of each u64 poisoned).
+    let d15: Vec<u16> = Vec.filled<u16>(4096u64, 0u16)
+    let k15: u64 = 0u64
+    while k15 < 4096u64 {
+        d15[k15] = ((k15 * 997u64 + 3u64) & 0x7FFFu64).to_u16()
+        k15 += 1u64
+    }
+    assert ps_test_pack_longs(d15.view_of(), 15u8, true, mut longs.view_of_mut()) == 8192u64
+    ps_test_fill_slice_u16(mut out.view_of_mut(), 0xDDDDu16)
+    assert !decode_paletted_longs(longs.view_of()[0u64..8191u64], 15u8, empty_pal, mut out.view_of_mut())
+    ps_test_assert_all_u16(out.view_of(), 0xDDDDu16)
+    assert decode_paletted_longs(longs.view_of()[0u64..8192u64], 15u8, empty_pal, mut out.view_of_mut())
+    let c15: u64 = 0u64
+    while c15 < 4096u64 {
+        assert out[c15] == d15[c15]
+        c15 += 1u64
+    }
+
+    // bpe = 16 (direct full u16 range including 0x8000 and 0xFFFF).
+    let d16: Vec<u16> = Vec.filled<u16>(4096u64, 0u16)
+    let k16: u64 = 0u64
+    while k16 < 4096u64 {
+        d16[k16] = ((k16 * 4099u64 + 0x8000u64) & 0xFFFFu64).to_u16()
+        k16 += 1u64
+    }
+    d16[0u64] = 0u16
+    d16[4095u64] = 0xFFFFu16
+    assert ps_test_pack_longs(d16.view_of(), 16u8, false, mut longs.view_of_mut()) == 8192u64
+    ps_test_fill_slice_u16(mut out.view_of_mut(), 0xEEEEu16)
+    assert !decode_paletted_longs(longs.view_of()[0u64..8191u64], 16u8, single_pal, mut out.view_of_mut())
+    ps_test_assert_all_u16(out.view_of(), 0xEEEEu16)
+    assert decode_paletted_longs(longs.view_of()[0u64..8192u64], 16u8, single_pal, mut out.view_of_mut())
+    let c16: u64 = 0u64
+    while c16 < 4096u64 {
+        assert out[c16] == d16[c16]
+        c16 += 1u64
+    }
+
+    // Undersized out_4096 fails closed without mutation across all modes.
+    let short_out: Vec<u16> = Vec.filled<u16>(4095u64, 0x2468u16)
+    assert !decode_paletted_longs(empty_bytes, 0u8, single_pal, mut short_out.view_of_mut())
+    assert !decode_paletted_longs(longs.view_of(), 4u8, full_pal.view_of(), mut short_out.view_of_mut())
+    assert !decode_paletted_longs(longs.view_of(), 15u8, empty_pal, mut short_out.view_of_mut())
+    assert !decode_paletted_longs(longs.view_of(), 16u8, empty_pal, mut short_out.view_of_mut())
+    ps_test_assert_all_u16(short_out.view_of(), 0x2468u16)
+}
+
+test "extract opaque bitset flags bounds and overwrite" {
+    let flags: [u8; 8] = [
+        0u8,
+        BLOCK_AIR,
+        BLOCK_OPAQUE,
+        BLOCK_FULL_CUBE,
+        BLOCK_OPAQUE | BLOCK_FULL_CUBE,
+        BLOCK_OPAQUE | BLOCK_FULL_CUBE | BLOCK_CTM | BLOCK_EMISSIVE | BLOCK_TINTED,
+        BLOCK_OPAQUE | BLOCK_FULL_CUBE | BLOCK_AIR,
+        BLOCK_CULL_SELF | BLOCK_FULL_CUBE,
+    ]
+    let src: Vec<u16> = Vec.filled<u16>(4096u64, 1u16)
+    src[0u64] = 0u16
+    src[1u64] = 1u16
+    src[2u64] = 2u16
+    src[3u64] = 3u16
+    src[4u64] = 4u16
+    src[5u64] = 5u16
+    src[6u64] = 6u16
+    src[7u64] = 7u16
+    src[8u64] = 8u16
+    src[9u64] = 65535u16
+    src[63u64] = 4u16
+    src[64u64] = 5u16
+    src[section_idx(15u32, 15u32, 15u32).to_u64()] = 4u16
+
+    let bits_over: Vec<u64> = Vec.filled<u64>(66u64, 0xDEAD_BEEF_DEAD_BEEFu64)
+    let cnt: u32 = extract_opaque_bitset(src.view_of(), flags, mut bits_over.view_of_mut())
+    assert cnt == 5u32
+    assert bits_over[0u64] == ((1u64 << 4u64) | (1u64 << 5u64) | (1u64 << 63u64))
+    assert bits_over[1u64] == 1u64
+    let w: u64 = 2u64
+    while w < 63u64 {
+        assert bits_over[w] == 0u64
+        w += 1u64
+    }
+    assert bits_over[63u64] == (1u64 << 63u64)
+    // Extra tail words beyond 64 remain untouched.
+    assert bits_over[64u64] == 0xDEAD_BEEF_DEAD_BEEFu64
+    assert bits_over[65u64] == 0xDEAD_BEEF_DEAD_BEEFu64
+
+    // Empty state_flags zeroes all 64 words and returns 0.
+    let bits: Vec<u64> = Vec.filled<u64>(64u64, 0xDEAD_BEEF_DEAD_BEEFu64)
+    let empty_flags: [u8; 0] = []
+    assert extract_opaque_bitset(src.view_of(), empty_flags, mut bits.view_of_mut()) == 0u32
+    ps_test_assert_all_u64(bits.view_of(), 0u64)
+
+    // All-opaque section yields 4096 and all-ones words.
+    ps_test_fill_slice_u16(mut src.view_of_mut(), 4u16)
+    assert extract_opaque_bitset(src.view_of(), flags, mut bits.view_of_mut()) == 4096u32
+    ps_test_assert_all_u64(bits.view_of(), 0xFFFF_FFFF_FFFF_FFFFu64)
+
+    // Undersized inputs fail closed without mutating out_64.
+    let bits_short: Vec<u64> = Vec.filled<u64>(63u64, 0x1234_5678u64)
+    ps_test_fill_slice_u64(mut bits.view_of_mut(), 0x1234_5678u64)
+    assert extract_opaque_bitset(src.view_of()[0u64..4095u64], flags, mut bits.view_of_mut()) == 0u32
+    assert extract_opaque_bitset(src.view_of(), flags, mut bits_short.view_of_mut()) == 0u32
+    ps_test_assert_all_u64(bits.view_of(), 0x1234_5678u64)
+    ps_test_assert_all_u64(bits_short.view_of(), 0x1234_5678u64)
+}
+
+test "padded snapshot pipeline into greedy mesher" {
+    let info: [BlockRenderInfo; 2] = [block_info_air(), block_info_solid(1u16)]
+    let flags: [u8; 2] = [BLOCK_AIR, BLOCK_OPAQUE | BLOCK_FULL_CUBE]
+    let pal: [u16; 2] = [0u16, 1u16]
+
+    // Non-power-of-two bpe = 5 solid cube sealed on all 6 faces by solid neighbor slices.
+    let raw_idx: Vec<u16> = Vec.filled<u16>(4096u64, 1u16)
+    let longs: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+    let _wb: u64 = ps_test_pack_longs(raw_idx.view_of(), 5u8, true, mut longs.view_of_mut())
+    let decoded: Vec<u16> = Vec.filled<u16>(4096u64, 0u16)
+    assert decode_paletted_longs(longs.view_of(), 5u8, pal, mut decoded.view_of_mut())
+
+    let center_le: Vec<u8> = Vec.filled<u8>(8192u64, 0u8)
+    ps_test_encode_u16_le(decoded.view_of(), mut center_le.view_of_mut())
+    let solid_face: Vec<u16> = Vec.filled<u16>(256u64, 1u16)
+    let face_le: Vec<u8> = Vec.filled<u8>(512u64, 0u8)
+    ps_test_encode_u16_le(solid_face.view_of(), mut face_le.view_of_mut())
+
+    let pad: PaddedSection = padded_section_new()
+    assert copy_center_u16_le(mut pad, center_le.view_of()) == 4096u32
+    let f: u8 = 0u8
+    while f < FACE_COUNT {
+        assert copy_neighbor_face_u16_le(mut pad, f, face_le.view_of())
+        f += 1u8
+    }
+
+    let bitset: Vec<u64> = Vec.filled<u64>(64u64, 0u64)
+    assert extract_opaque_bitset(decoded.view_of(), flags, mut bitset.view_of_mut()) == 4096u32
+
+    let scratch: GreedyScratch = greedy_scratch_new()
+    let quads: Vec<ChunkQuad> = Vec.new<ChunkQuad>()
+    let stats_sealed: MeshStats = mesh_section_greedy(pad, info, mut scratch, mut quads)
+    assert stats_sealed.solid == 0u32 && stats_sealed.cutout == 0u32 && stats_sealed.translucent == 0u32
+    assert quads.len() == 0u64
+
+    // Replace FACE_UP halo with air -> greedy mesher emits exactly one 16x16 top quad.
+    let air_face_le: Vec<u8> = Vec.filled<u8>(512u64, 0u8)
+    assert copy_neighbor_face_u16_le(mut pad, FACE_UP, air_face_le.view_of())
+    let stats_open: MeshStats = mesh_section_greedy(pad, info, mut scratch, mut quads)
+    assert stats_open.solid == 1u32 && stats_open.cutout == 0u32 && stats_open.translucent == 0u32 && quads.len() == 1u64
+    assert quad_face(quads[0u64]) == FACE_UP
+    assert quad_area(quads[0u64]) == 256u32
+}
+
+test "padded snapshot 256-case seeded fuzz" {
+    let valid_bpes: [u8; 11] = [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 15u8, 16u8]
+    let rng: u64 = PS_TEST_SEED
+    let raw_idx: Vec<u16> = Vec.filled<u16>(4096u64, 0u16)
+    let longs: Vec<u8> = Vec.filled<u8>(8192u64, 0u8)
+    let palette: Vec<u16> = Vec.filled<u16>(256u64, 0u16)
+    let decoded: Vec<u16> = Vec.filled<u16>(4096u64, 0u16)
+    let center_le: Vec<u8> = Vec.filled<u8>(8192u64, 0u8)
+    let face_le: Vec<u8> = Vec.filled<u8>(512u64, 0u8)
+    let flags: Vec<u8> = Vec.filled<u8>(256u64, 0u8)
+    let bitset: Vec<u64> = Vec.filled<u64>(64u64, 0u64)
+    let pad: PaddedSection = padded_section_new()
+
+    let c: u64 = 0u64
+    let checksum: u64 = 0u64
+    while c < PS_TEST_FUZZ_CASES {
+        rng = ps_test_rng_next(rng)
+        let bpe: u8 = valid_bpes[rng % 11u64]
+        rng = ps_test_rng_next(rng)
+        let poison: bool = (rng & 1u64) != 0u64
+
+        // Random palette (size 0..=256) with occasional 0 air entries.
+        rng = ps_test_rng_next(rng)
+        let pal_len: u64 = if bpe == 0u8 {
+            rng % 3u64
+        } else if bpe <= 8u8 {
+            let cap: u64 = 1u64 << bpe.to_u64()
+            let mode: u64 = (rng >> 8u64) & 3u64
+            if mode == 0u64 {
+                0u64
+            } else if mode == 1u64 {
+                rng % (cap + 1u64)
+            } else {
+                cap
+            }
+        } else {
+            rng % 32u64
+        }
+        let pi: u64 = 0u64
+        while pi < pal_len {
+            rng = ps_test_rng_next(rng)
+            palette[pi] = if (rng & 7u64) == 0u64 { 0u16 } else { (rng & 0x01FFu64).to_u16() }
+            pi += 1u64
+        }
+
+        // Fill raw values and pack longs.
+        if bpe == 0u8 {
+            assert decode_paletted_longs(longs.view_of()[0u64..0u64], 0u8, palette.view_of()[0u64..pal_len], mut decoded.view_of_mut())
+            let exp0: u16 = if pal_len == 0u64 { 0u16 } else { palette[0u64] }
+            ps_test_assert_all_u16(decoded.view_of(), exp0)
+        } else {
+            let mask: u64 = if bpe == 16u8 { 0xFFFFu64 } else { (1u64 << bpe.to_u64()) - 1u64 }
+            let vi: u64 = 0u64
+            while vi < 4096u64 {
+                rng = ps_test_rng_next(rng)
+                raw_idx[vi] = (rng & mask).to_u16()
+                vi += 1u64
+            }
+            let req_bytes: u64 = ps_test_pack_longs(raw_idx.view_of(), bpe, poison, mut longs.view_of_mut())
+            assert decode_paletted_longs(longs.view_of()[0u64..req_bytes], bpe, palette.view_of()[0u64..pal_len], mut decoded.view_of_mut())
+            let oi: u64 = 0u64
+            while oi < 4096u64 {
+                let raw: u16 = ps_test_ref_get(longs.view_of()[0u64..req_bytes], bpe, oi)
+                let exp: u16 = if bpe <= 8u8 {
+                    let ri: u64 = raw.to_u64()
+                    if ri < pal_len { palette[ri] } else { 0u16 }
+                } else {
+                    raw
+                }
+                assert decoded[oi] == exp
+                oi += 1u64
+            }
+        }
+
+        // Verify copy_center_u16_le against exact indexing and non-air count.
+        ps_test_encode_u16_le(decoded.view_of(), mut center_le.view_of_mut())
+        let halo_sentinel: u16 = ((c + 1u64) * 31337u64 & 0xFFFFu64).to_u16()
+        padded_section_fill(mut pad, halo_sentinel, 3u8, 11u8)
+        let non_air: u32 = copy_center_u16_le(mut pad, center_le.view_of())
+        let exp_na: u32 = 0u32
+        let y: u32 = 0u32
+        while y < 16u32 {
+            let z: u32 = 0u32
+            while z < 16u32 {
+                let x: u32 = 0u32
+                while x < 16u32 {
+                    let si: u64 = section_idx(x, y, z).to_u64()
+                    let st: u16 = decoded[si]
+                    if st != 0u16 { exp_na += 1u32 }
+                    assert pad.states[padded_idx(x + 1u32, y + 1u32, z + 1u32).to_u64()] == st
+                    x += 1u32
+                }
+                z += 1u32
+            }
+            y += 1u32
+        }
+        assert non_air == exp_na
+        assert pad.non_air_count == exp_na.to_u16()
+        ps_test_assert_halo_and_lights(pad, halo_sentinel, 3u8, 11u8)
+
+        // Verify one random neighbor face copy without altering non_air_count or interior.
+        rng = ps_test_rng_next(rng)
+        let face: u8 = (rng % 6u64).to_u8()
+        rng = ps_test_fill_random_u64_le(mut face_le.view_of_mut(), rng)
+        assert copy_neighbor_face_u16_le(mut pad, face, face_le.view_of())
+        assert pad.non_air_count == exp_na.to_u16()
+        let a: u32 = 0u32
+        while a < 16u32 {
+            let b: u32 = 0u32
+            while b < 16u32 {
+                let exp_f: u16 = std.bytes.load_u16_le(face_le.view_of(), ((a * 16u32 + b) * 2u32).to_u64())
+                let got_f: u16 = if face == FACE_DOWN {
+                    padded_section_get_padded(pad, b + 1u32, 0u32, a + 1u32)
+                } else if face == FACE_UP {
+                    padded_section_get_padded(pad, b + 1u32, 17u32, a + 1u32)
+                } else if face == FACE_NORTH {
+                    padded_section_get_padded(pad, b + 1u32, a + 1u32, 0u32)
+                } else if face == FACE_SOUTH {
+                    padded_section_get_padded(pad, b + 1u32, a + 1u32, 17u32)
+                } else if face == FACE_WEST {
+                    padded_section_get_padded(pad, 0u32, a + 1u32, b + 1u32)
+                } else {
+                    padded_section_get_padded(pad, 17u32, a + 1u32, b + 1u32)
+                }
+                assert got_f == exp_f
+                b += 1u32
+            }
+            a += 1u32
+        }
+        // Spot-check interior corner and padded corner untouched by face copy.
+        assert padded_section_get_padded(pad, 0u32, 0u32, 0u32) == halo_sentinel
+        assert padded_section_get_padded(pad, 17u32, 17u32, 17u32) == halo_sentinel
+        assert padded_section_get(pad, 0u32, 0u32, 0u32) == decoded[0u64]
+        assert padded_section_get(pad, 15u32, 15u32, 15u32) == decoded[4095u64]
+
+        // Verify extract_opaque_bitset against per-voxel oracle.
+        rng = ps_test_rng_next(rng)
+        let flen: u64 = rng % 257u64
+        let gi: u64 = 0u64
+        while gi < flen {
+            rng = ps_test_rng_next(rng)
+            flags[gi] = (rng & 0xFFu64).to_u8()
+            gi += 1u64
+        }
+        ps_test_fill_slice_u64(mut bitset.view_of_mut(), 0x5555_5555_5555_5555u64)
+        let op_cnt: u32 = extract_opaque_bitset(decoded.view_of(), flags.view_of()[0u64..flen], mut bitset.view_of_mut())
+        let exp_op: u32 = 0u32
+        let bi: u64 = 0u64
+        while bi < 4096u64 {
+            let st: u64 = decoded[bi].to_u64()
+            let want: bool = st < flen && (flags[st] & (BLOCK_OPAQUE | BLOCK_FULL_CUBE | BLOCK_AIR)) == (BLOCK_OPAQUE | BLOCK_FULL_CUBE)
+            let have: bool = ((bitset[bi >> 6u64] >> (bi & 63u64)) & 1u64) != 0u64
+            assert have == want
+            if want { exp_op += 1u32 }
+            bi += 1u64
+        }
+        assert op_cnt == exp_op
+
+        checksum = checksum ^ (non_air.to_u64() + op_cnt.to_u64() * 3u64) ^ bitset[c & 63u64]
+        c += 1u64
+    }
+    assert c == PS_TEST_FUZZ_CASES
+    assert checksum != 0u64
+}
+
+test "padded snapshot zero heap allocation budget all bpe" {
+    let pad: PaddedSection = padded_section_new()
+    let uniform_air_le: Vec<u8> = Vec.filled<u8>(8192u64, 0u8)
+    let uniform_solid_le: Vec<u8> = Vec.filled<u8>(8192u64, 0x11u8)
+    let mixed_le: Vec<u8> = Vec.filled<u8>(8192u64, 0u8)
+    let face_le: Vec<u8> = Vec.filled<u8>(512u64, 0x22u8)
+    let longs_le: Vec<u8> = Vec.filled<u8>(8192u64, 0u8)
+    let palette: Vec<u16> = Vec.with_capacity<u16>(256u64)
+    let decoded: Vec<u16> = Vec.filled<u16>(4096u64, 0u16)
+    let flags: Vec<u8> = Vec.with_capacity<u8>(256u64)
+    let bitset: Vec<u64> = Vec.filled<u64>(64u64, 0u64)
+    let empty_pal: [u16; 0] = []
+
+    let s1: u64 = ps_test_fill_random_u64_le(mut mixed_le.view_of_mut(), PS_TEST_SEED)
+    let _s2: u64 = ps_test_fill_random_u64_le(mut longs_le.view_of_mut(), s1)
+    let pi: u64 = 0u64
+    while pi < 256u64 {
+        palette.push((pi * 5u64 + 1u64).to_u16())
+        let fl: u8 = if pi % 2u64 == 0u64 { BLOCK_OPAQUE | BLOCK_FULL_CUBE } else { BLOCK_AIR }
+        flags.push(fl)
+        pi += 1u64
+    }
+
+    let r1: u64 = ps_test_zero_alloc_probe(
+        mut pad,
+        uniform_air_le.view_of(),
+        uniform_solid_le.view_of(),
+        mixed_le.view_of(),
+        face_le.view_of(),
+        longs_le.view_of(),
+        palette.view_of(),
+        palette.view_of()[0u64..11u64],
+        empty_pal,
+        mut decoded.view_of_mut(),
+        flags.view_of(),
+        mut bitset.view_of_mut(),
+    )
+    let r2: u64 = ps_test_zero_alloc_probe(
+        mut pad,
+        uniform_air_le.view_of(),
+        uniform_solid_le.view_of(),
+        mixed_le.view_of(),
+        face_le.view_of(),
+        longs_le.view_of(),
+        palette.view_of(),
+        palette.view_of()[0u64..11u64],
+        empty_pal,
+        mut decoded.view_of_mut(),
+        flags.view_of(),
+        mut bitset.view_of_mut(),
+    )
+    assert r1 == r2
+    assert r1 != 0u64
+}

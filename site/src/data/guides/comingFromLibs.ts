@@ -1,0 +1,1515 @@
+import type { DocPage } from "../docsTypes";
+
+// Remove the type assertion once "Coming from" is added to DocGroup in ../docsTypes.ts.
+const COMING_FROM_GROUP = "Coming from" as DocPage["group"];
+
+export const COMING_FROM_LIBS: DocPage[] = [
+  // -------------------------------------------------------------------------
+  // 1. Coming from ModularUI2
+  // -------------------------------------------------------------------------
+  {
+    slug: "coming-from-modularui",
+    group: COMING_FROM_GROUP,
+    title: "Coming from ModularUI2",
+    short: "Coming from ModularUI2",
+    readTime: "6 min",
+    summary:
+      "Map ModularUI2 panels, constraints, flows, drawables, synced values, themes, and debug mode to Marrow's flat Blood UI stack: one instanced draw call, zero CRTP generics, and an automatic semantic UI tree.",
+    blocks: [
+      {
+        type: "p",
+        text: "ModularUI2 builds screens from deep Java widget hierarchies (`Widget<W extends Widget<W>>`), mutable lifecycles, string-keyed sync maps, and per-quad GL flushes. Marrow keeps the same ergonomic ideas inside flat, integer-snapped Blood value structs (`@derive(Copy, Eq)`), rendered in **one instanced draw call** with **zero Mixins or ASM**.",
+      },
+      {
+        type: "callout",
+        tone: "status",
+        title: "What ships today vs. planned modular UI core",
+        text: "**Shipping today:** `layout` (`LayoutTree`, `ExclusionSet`, `compute_virtual_grid`, `scrollbar_thumb`, `Spring`), `ui` (single instanced draw call over `40 B` `UiInstance` records, `5` Z-layers, `uClips[32]` shader-side scissor table, `draw_sprite_subrect`, `draw_nine_slice`, `item_slot`, `begin_tooltip`, automatic `UiNode` JSON tree), `kit_vanilla`, `theme` (`ThemeTokens`, `decode_theme_bcfg`, `48` procedural sprites), `net` (`BitWriter`, `DirtyFields`, `PacketRouter`, `ScreenTable`), and `expr` (replaces `134` vendored EvalEx Java files). **Planned (3-phase clean-room blueprint, zero LGPL-3.0 code or assets copied):** `layout.Constraint`, Tier-4 `mui` (`MuiFrame`, `ScrollState`, `DragState`, `PopupState`, `Drawable`, `SlotGroupDef`, `route_quick_move`, `ghost_slot`), `net.SyncSchema` typed handles, `theme` JSON inheritance overrides (`marrow_themes.json`), and the `F3+U` widget-bounds overlay.",
+      },
+      { type: "h2", id: "mui-map", text: "1. Concept and API map" },
+      {
+        type: "table",
+        headers: ["In ModularUI2", "In Marrow", "Key difference"],
+        rows: [
+          [
+            "ModularPanel / SecondaryPanel",
+            "`kit_vanilla.container_panel` / `marrow.Ui.panel` (planned: `mui.MuiFrame.panel`, `PopupState`, `DragState`)",
+            "No mutable `CLOSED`/`WAIT_DISPOSING`/`DISPOSED` enum or `dispose()` double-free. Panels snap to the integer pixel grid.",
+          ],
+          [
+            "resizer().leftRel().center().coverChildren()",
+            "`layout.center_in`, `split_*`, `LayoutTree` (planned: `layout.Constraint` + `resolve_constraint`)",
+            "Single-pass deterministic `measure -> arrange -> emit` with `snap_pixels`. No recursive `anotherResize` retries.",
+          ],
+          [
+            "Flow.row() / Flow.column()",
+            "`layout.style_row()` / `layout.style_col()` on `layout.LayoutTree` (planned: `mui` `.row()` / `.col()`)",
+            "Flat SoA arena reused across frames via `clear()`. Retains heap capacity with zero per-frame allocations.",
+          ],
+          [
+            "Grid / ListWidget",
+            "`layout.compute_virtual_grid`, `grid_cell_rect`, `fit_columns` (planned: `mui.grid`, `virtual_grid`)",
+            "`O(1)` `f64` visible-range math handles 1M+ rows without building off-screen widgets.",
+          ],
+          [
+            "ScrollData",
+            "`layout.scrollbar_thumb`, `layout.Spring`, `marrow.Ui.push_clip` (planned: `ScrollState` with `cancel_edge`)",
+            "Clipping uses a `uClips[32]` shader table instead of clearing `GL_STENCIL_BUFFER_BIT`.",
+          ],
+          [
+            "IDrawable / UITexture / GuiTextures",
+            "`ui.draw_sprite_subrect`, `ui.draw_nine_slice`, `ui.draw_tiled_rect`, `theme.SPR_*`, `kit_vanilla` (planned: `mui.Drawable` enum)",
+            "All `48` procedural sprites live in one `256x256` atlas; imported mod sheets share the owned `2048x2048` `uItem` shelf atlas.",
+          ],
+          [
+            "RichTooltip / RichText",
+            "`ui.begin_tooltip` / `push_tooltip_line` / `end_tooltip`, `kit_vanilla.mc_tooltip`, `layout.place_tooltip`",
+            "Renders unclipped on `LAYER_TOOLTIP`. Planned `mui.tooltip` adds dwell delay and inline `Drawable` icons.",
+          ],
+          [
+            "IntSyncValue / ItemSlotSH / SlotGroup",
+            "`net.BitWriter`, `DirtyFields`, `ScreenTable` + `kit_vanilla.mc_slot` (planned: `net.SyncSchema`, `SlotGroupDef`, `route_quick_move`)",
+            "No string sync keys on the wire. Planned `SyncSchema` sends typed 2-byte monomorphic handles (`BoolKey`, `I64Key`, `F32Key`, `ItemKey`, `FluidKey`, `EnergyKey`), `schema_hash`, and monotonic `screen_rev`.",
+          ],
+          [
+            "ThemeAPI JSON overrides",
+            "`theme.decode_theme_bcfg` (planned: `assets/<ns>/marrow_themes.json` via `std.json.Cursor`)",
+            "Planned JSON loader resolves `\"parent\"` DAG chains with Kahn sort, rejects cycles cleanly, and supports per-screen maps and `/marrow reload themes`.",
+          ],
+          [
+            "RecipeViewerGhostIngredientSlot",
+            "`marrow.Ui.hovered_ingredient()`, `ui.register_exclusion` (planned: `DragPayload` + `mui.ghost_slot`)",
+            "Panels auto-register exclusion rects so JEI carves around them. Ghost drops emit `C2SPolicy.PhantomFilter` without touching real inventory.",
+          ],
+          [
+            "Debug mode (Ctrl+Shift+Alt+C)",
+            "Automatic semantic `UiNode` tree (`GET /tree`, `POST /act`, `marrow drive`, `marrow mcp`) + planned `F3+U` overlay",
+            "Every widget emits `id`, `role`, `label`, `value`, and `bounds` automatically with no manual `.name(...)` calls.",
+          ],
+        ],
+      },
+      { type: "h2", id: "mui-panel", text: "2. Panels, layout, and sprites (shipping today)" },
+      {
+        type: "p",
+        text: "Switch between a classic ModularUI2 builder pyramid and Marrow's reusable `layout.LayoutTree` paired with `kit_vanilla` and `ui.draw_sprite_subrect`. Call `tree.clear()` each frame to keep heap allocations at zero.",
+      },
+      {
+        type: "code",
+        tabs: [
+          {
+            label: "In ModularUI2 you wrote",
+            lang: "text",
+            code: `ModularPanel panel = ModularPanel.defaultPanel("crusher", 176, 166)
+    .center()
+    .padding(7);
+
+Flow top = Flow.row()
+    .leftRel(0.0f).widthRel(1.0f).height(58)
+    .childPadding(6)
+    .child(new ItemSlot().slot(new ModularSlot(inv, 0)).size(18, 18))
+    .child(new ProgressWidget()
+        .texture(GuiTextures.PROGRESS_ARROW, 20)
+        .size(24, 17))
+    .child(new ItemSlot().slot(new ModularSlot(inv, 1)).size(26, 26));
+
+panel.child(Flow.column().coverChildrenHeight().child(top));`,
+          },
+          {
+            label: "In Marrow you write",
+            lang: "blood",
+            code: `namespace my_mod
+
+/// Draws a pixel-snapped Crusher screen using shipping layout and UI APIs.
+pub fn draw_crusher(
+    mut ctx: ui.UiContext,
+    mut tree: layout.LayoutTree,
+    screen_w: f32,
+    screen_h: f32,
+    atlas_key: u64,
+    progress01: f32,
+) {
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.light()
+    let win: layout.Rect = layout.center_in(
+        layout.rect(0.0f32, 0.0f32, screen_w, screen_h),
+        176.0f32,
+        166.0f32,
+    )
+    kit_vanilla.container_panel(
+        mut ctx, th, "crusher", "Crusher",
+        marrow.rect(win.x, win.y, win.w, win.h),
+    )
+
+    tree.clear()
+    tree.set_snap_pixels(true)
+    let row_st: layout.Style = layout.style_row()
+    row_st.width = layout.len_px(162.0f32)
+    row_st.height = layout.len_px(26.0f32)
+    row_st.gap = 6.0f32
+
+    let slot_st: layout.Style = layout.style_default()
+    slot_st.width = layout.len_px(18.0f32)
+    slot_st.height = layout.len_px(18.0f32)
+
+    let root: u32 = tree.add_node(row_st)
+    let in_n: u32 = tree.add_node(slot_st)
+    tree.add_child(root, in_n)
+    tree.compute(root, 162.0f32, 26.0f32)
+
+    let r_in: layout.Rect = tree.rect_of(in_n)
+    let _: ui.SlotEvent = kit_vanilla.mc_slot(
+        mut ctx, th, "in_slot", 0u64, 0i64, 1.0f32, 0.0f32,
+        marrow.rect(win.x + 7.0f32 + r_in.x, win.y + 34.0f32 + r_in.y, 18.0f32, 18.0f32),
+    )
+    kit_vanilla.mc_progress_arrow(mut ctx, "prog", progress01, win.x + 76.0f32, win.y + 35.0f32)
+
+    // Blit an imported sprite sub-rectangle directly inside the same instanced pass.
+    let _: bool = ui.draw_sprite_subrect(
+        mut ctx, atlas_key, 0.0f32, 0.0f32, 16.0f32, 16.0f32,
+        marrow.rect(win.x + 150.0f32, win.y + 8.0f32, 16.0f32, 16.0f32),
+        0xFFFFFFFFu32,
+    )
+}`,
+          },
+        ],
+      },
+      { type: "h2", id: "mui-sync", text: "3. Typed sync instead of string keys (planned blueprint)" },
+      {
+        type: "p",
+        text: "ModularUI2 sends two strings (`panel` and `key`) inside `PacketSyncHandler` on every update and skips revision checks. The planned `net.SyncSchema` extension (built on shipping `net.BitWriter`, `net.DirtyFields`, and `net.ScreenTable`) checks `schema_hash` once on open, verifies monotonic `screen_rev` and `can_interact` before decoding any client write, and uses distinct 2-byte monomorphic handles so mixing a `BoolKey` and `F32Key` fails at compile time.",
+      },
+      {
+        type: "code",
+        tabs: [
+          {
+            label: "In ModularUI2 you wrote",
+            lang: "text",
+            code: `// String-keyed sync handlers; typos drop silently at runtime.
+syncManager.syncValue("progress", new FloatSyncValue(
+    () -> tile.progress,
+    v -> tile.progress = v
+));
+syncManager.syncValue("redstone", new IntSyncValue(
+    () -> tile.redstoneMode,
+    v -> tile.redstoneMode = v
+));
+syncManager.syncValue("filter", new PhantomItemSlotSH(filterInv, 0));`,
+          },
+          {
+            label: "In Marrow (planned blueprint)",
+            lang: "blood",
+            code: `namespace my_mod
+
+/// Monomorphic 2-byte handles shared by client UI and server handler.
+@derive(Copy, Eq)
+pub struct CrusherKeys {
+    pub progress: net.F32Key
+    pub redstone: net.I64Key
+    pub filter_item: net.ItemKey
+    pub input_slot: net.ItemKey
+}
+
+/// Builds the schema once on both sides; S2C_OPEN checks schema_hash.
+pub fn build_crusher_schema() -> (net.SyncSchema, CrusherKeys) {
+    let s: net.SyncSchema = net.SyncSchema.new(0x0104u16)
+    let keys: CrusherKeys = CrusherKeys {
+        progress: s.f32_quant(0.0f32, 1.0f32, 10u8, net.C2SPolicy.ServerOnly)
+        redstone: s.i64_field(net.C2SPolicy.PlayerWrite)
+        filter_item: s.item_slot(true, net.C2SPolicy.PhantomFilter)
+        input_slot: s.item_slot(false, net.C2SPolicy.ContainerClick)
+    }
+    s.finalize()
+    (s, keys)
+}`,
+          },
+        ],
+      },
+      { type: "h2", id: "mui-theme", text: "4. Theme overrides and live inspection" },
+      {
+        type: "p",
+        text: "Today `theme.resolve_theme` picks `Light`, `Dark`, or `HighContrast` across `Vanilla` and `Studio` kits, and `theme.decode_theme_bcfg` overrides individual `ThemeTokens`. Phase 3 adds JSON inheritance overlays (`assets/<ns>/marrow_themes.json`) and the `F3+U` bounds overlay on top of the existing `GET /tree` JSON endpoint.",
+      },
+      {
+        type: "code",
+        tabs: [
+          {
+            label: "In ModularUI2 you wrote",
+            lang: "text",
+            code: `// assets/mypack/themes.json
+{
+  "vanilla_dark": "mypack:vanilla_dark",
+  "screens": {
+    "mymod:crusher": "mypack:vanilla_dark"
+  }
+}
+// Reload in chat: /reloadThemes
+// Debug overlay: Ctrl+Shift+Alt+C`,
+          },
+          {
+            label: "In Marrow (planned JSON)",
+            lang: "json",
+            code: `{
+  "parent": "marrow:vanilla_dark",
+  "tokens": {
+    "surface_bg": "#2B2420FF",
+    "bevel_light": "#6E5242FF",
+    "bevel_dark": "#191412FF",
+    "accent": "#C86D3BFF"
+  },
+  "widgets": {
+    "slot": { "idle_tint": "#D8C8BEFF", "hover_tint": "#FFE0C860" }
+  }
+}`,
+          },
+          {
+            label: "Inspect tree today (CLI)",
+            lang: "shell",
+            code: `marrow drive tree --game-dir ./run
+marrow drive act --game-dir ./run '{"type":"click","id":"in_slot"}'`,
+          },
+        ],
+      },
+      { type: "h2", id: "mui-why", text: "5. What changes in practice" },
+      {
+        type: "list",
+        items: [
+          "**One instanced draw call:** Every 9-slice panel, glyph, item icon, tiled fluid, and tooltip packs into `40 B` `UiInstance` records sorted across `5` Z-layers. `uClips[32]` replaces `GL_STENCIL_BUFFER_BIT` clears.",
+          "**Zero CRTP or GC churn:** No `IWidget` -> `AbstractWidget` -> `Widget<W extends Widget<W>>` chain, no unchecked `getThis()` casts, and no `ArrayList` or `PacketBuffer` allocation per frame or update.",
+          "**Zero Mixins or ASM:** Marrow attaches with a single generated cursor screen on `1.21.1` and `26.1.2` (`1.7.10` standalone launcher is tracked separately). The same Blood UI code runs across every version.",
+          "**Native Minecraft look:** Keep `GL_NEAREST` pixel snapping, stepped 9-slice bevels, recessed inset wells, and hard `1px` drop shadows. Reserve rounded web cards for `marrowmc.com`, not inside the game.",
+          "**Built-in automation:** `UiNode` emission powers `GET /tree`, `POST /act`, `marrow drive`, `marrow mcp`, and fast `< 10 ms` in-memory `SimHost` tests via `marrow test`.",
+        ],
+      },
+      { type: "h2", id: "mui-steps", text: "6. Migration steps" },
+      {
+        type: "steps",
+        steps: [
+          {
+            title: "Move layout math into a reused LayoutTree",
+            text: "Replace nested `Flow.row()` / `Flow.column()` objects with one `layout.LayoutTree` stored in your screen state. Call `tree.clear()` and `tree.set_snap_pixels(true)` once per frame.",
+          },
+          {
+            title: "Swap GuiTextures and slots for kit_vanilla",
+            text: "Draw frames with `kit_vanilla.container_panel`, slots with `mc_slot`, player inventory with `mc_player_inventory`, and imported mod sheet slices with `ui.draw_sprite_subrect`.",
+          },
+          {
+            title: "Replace string sync keys with binary deltas",
+            text: "Pack state with `net.BitWriter`, `net.DirtyFields`, and `net.ScreenTable` (`bump_revision` + `validate_click`) today, keeping field indexes fixed so moving to `net.SyncSchema` is a one-file change.",
+          },
+          {
+            title: "Verify with SimHost and marrow drive",
+            text: "Assert `UiNode` IDs and bounds in `marrow test`, then capture a real frame headlessly with `marrow drive shot` instead of squinting at debug overlays.",
+          },
+        ],
+      },
+    ],
+  },
+
+  // -------------------------------------------------------------------------
+  // 2. Coming from GeckoLib
+  // -------------------------------------------------------------------------
+  {
+    slug: "coming-from-geckolib",
+    group: COMING_FROM_GROUP,
+    title: "Coming from GeckoLib",
+    short: "Coming from GeckoLib",
+    readTime: "5 min",
+    summary:
+      "Replace GeoEntity, GeoModel, AnimationController, and per-bone matrix stacks with Marrow's anim package (256 x 48 B BonePaletteUbo) and single-pass instanced gpu.MeshRenderer.",
+    blocks: [
+      {
+        type: "p",
+        text: "GeckoLib binds Java marker interfaces (`GeoEntity`, `GeoBlockEntity`) to reflection-backed controllers and pushes matrix stacks per `GeoBone` every frame. Marrow keeps your **Bedrock `1.8.0` `*.animation.json` files and Molang curves**, evaluates them into a flat `anim.Pose`, solves `48 B` `anim.Mat3x4` bones, and draws every skinned instance in **one GPU pass** with **zero JVM GC allocation**.",
+      },
+      { type: "h2", id: "gecko-map", text: "1. Concept and API map" },
+      {
+        type: "table",
+        headers: ["In GeckoLib", "In Marrow", "Key difference"],
+        rows: [
+          [
+            "GeoEntity / GeoBlockEntity",
+            "`anim.Skeleton` + `anim.AnimPlayer` + `anim.Pose`",
+            "Plain Blood structs on your state. No `AnimatableInstanceCache` or `registerControllers` hook.",
+          ],
+          [
+            "GeoModel (*.geo.json)",
+            "Packed `32 B` `gpu.MeshVertex` + `gpu.MeshRenderer.upload_mesh` (or `marrow.Gpu.mesh_register`)",
+            "Oct-encoded normals/tangents (`[i16; 4]`), normalized UVs (`[u16; 2]`), `4` bone joints (`[u8; 4]`), and `4` weights (`[u8; 4]`).",
+          ],
+          [
+            "*.animation.json",
+            "`anim.parse_bedrock_animations(json)`",
+            "Reads Bedrock `1.8.0` JSON directly into `Vec<anim.AnimClip>` (rotations in degrees, Catmull-Rom or linear).",
+          ],
+          [
+            "Molang expressions",
+            "`expr.Program` + `expr.VarBinding` + `expr.eval`",
+            "Compiled once into bounded bytecode (`DEFAULT_MAX_STEPS`), never re-parsed per frame.",
+          ],
+          [
+            "AnimationController",
+            "`anim.AnimPlayer` (`new`, `play`, `advance`, `blend_alpha`)",
+            "Integer clip index plus linear `crossfade_s` duration. No controller map allocation.",
+          ],
+          [
+            "RawAnimation.begin().thenLoop() / PlayState",
+            "`anim.AnimClip` + `anim.LoopMode` + `AnimPlayer.play`",
+            "Explicit state machine in Blood: call `AnimPlayer.play(mut p, clip_id, 0.2f32)` when state changes.",
+          ],
+          [
+            "GeoBone transforms",
+            "`anim.Pose`, `anim.quat_from_euler_zyx`, `anim.quat_slerp`, `anim.blend_poses`",
+            "Quaternion interpolation and pose blending write into caller-owned scratch buffers (`0` heap allocs).",
+          ],
+          [
+            "GeoRenderer matrix stack",
+            "`BonePaletteUbo` (`256 x 48 B` = `12,288 B`, slot `6`) + `gpu.MeshRenderer.flush`",
+            "Single-pass instanced draw call using `64 B` `gpu.MeshInstance` records and an `8x1` palette or atlas texture.",
+          ],
+        ],
+      },
+      { type: "h2", id: "gecko-vertex", text: "2. Compact GPU layout" },
+      {
+        type: "p",
+        text: "Every skinned vertex is exactly `32` bytes (`gpu.MESH_VERTEX_BYTES`), every instance fits in one `64`-byte cache line (`gpu.MESH_INSTANCE_BYTES`), and every bone matrix is a `48`-byte affine `3x4` (`3 x vec4`, implicit fourth row `[0, 0, 0, 1]`). `BonePaletteUbo` holds `256` bones (`12,288 B`) at uniform binding slot `6` (`gpu.BONE_PALETTE_UBO_SLOT`), and each `MeshInstance.meta[0]` stores its `bone_base` offset.",
+      },
+      { type: "h2", id: "gecko-ctrl", text: "3. Animation playback and bone blending" },
+      {
+        type: "p",
+        text: "Instead of returning `PlayState.CONTINUE` from a callback registered on `AnimatableManager`, advance `anim.AnimPlayer` in your tick or render hook, sample into pre-allocated `Pose` buffers, blend layers with `anim.blend_poses` or `anim.quat_slerp`, and solve the world palette.",
+      },
+      {
+        type: "code",
+        tabs: [
+          {
+            label: "In GeckoLib you wrote",
+            lang: "text",
+            code: `private static final RawAnimation IDLE =
+    RawAnimation.begin().thenLoop("animation.relic.idle");
+private static final RawAnimation ACTIVE =
+    RawAnimation.begin().thenLoop("animation.relic.active");
+
+@Override
+public void registerControllers(AnimatableManager.ControllerRegistrar regs) {
+    regs.add(new AnimationController<>(this, "main", 4, state -> {
+        if (this.isActive()) return state.setAndContinue(ACTIVE);
+        return state.setAndContinue(IDLE);
+    }));
+}
+
+@Override
+public void setCustomAnimations(RelicEntity e, long id, AnimationState<RelicEntity> st) {
+    GeoBone head = getAnimationProcessor().getBone("head");
+    if (head != null) head.setRotY(headYawRad);
+}`,
+          },
+          {
+            label: "In Marrow you write",
+            lang: "blood",
+            code: `namespace my_mod
+
+pub const CLIP_IDLE: i32 = 0i32
+pub const CLIP_ACTIVE: i32 = 1i32
+
+/// Advances playback, blends an optional additive pose, and solves Mat3x4 bones.
+pub fn step_relic_rig(
+    skel: anim.Skeleton,
+    clips: [anim.AnimClip],
+    mut player: anim.AnimPlayer,
+    mut scratch: anim.Pose,
+    mut pose: anim.Pose,
+    layer_pose: anim.Pose,
+    mut blended: anim.Pose,
+    head_bone: u64,
+    target_yaw: anim.Quat,
+    active: bool,
+    dt_s: f32,
+    mut out_mats: [anim.Mat3x4],
+) -> u32 {
+    let want: i32 = if active { CLIP_ACTIVE } else { CLIP_IDLE }
+    if player.cur_clip != want {
+        // 0.2 s linear crossfade (matches 4 ticks at 20 TPS).
+        anim.AnimPlayer.play(mut player, want, 0.2f32)
+    }
+    anim.AnimPlayer.advance(mut player, dt_s)
+    anim.sample_player(skel, clips, player, mut scratch, mut pose)
+
+    // Smoothly turn a single bone without allocating.
+    let cur: anim.Quat = pose.rot[head_bone]
+    pose.rot[head_bone] = anim.quat_slerp(cur, target_yaw, 0.15f32)
+
+    // Blend a secondary layer into a caller-owned output pose (zero allocs).
+    anim.blend_poses(pose, layer_pose, 0.25f32, mut blended)
+
+    anim.solve_world_palette(skel, blended, mut out_mats)
+}`,
+          },
+        ],
+      },
+      { type: "h2", id: "gecko-draw", text: "4. Uploading bones and instanced drawing" },
+      {
+        type: "p",
+        text: "Pack each solved `anim.Mat3x4` with `anim.mat3x4_write_le`, upload the palette once with `gpu.MeshRenderer.upload_bones`, queue one or many `gpu.MeshInstance` structs with `gpu.MESH_FLAG_SKINNED`, and flush once against your `8x1` palette or atlas texture. Marrow saves and restores vanilla GL state around the flush.",
+      },
+      {
+        type: "code",
+        tabs: [
+          {
+            label: "In GeckoLib you wrote",
+            lang: "text",
+            code: `public class RelicRenderer extends GeoEntityRenderer<RelicEntity> {
+    public RelicRenderer(EntityRendererProvider.Context ctx) {
+        super(ctx, new RelicModel());
+    }
+}
+// Every entity runs a separate recursive GeoBone pass and matrix push/pop.`,
+          },
+          {
+            label: "In Marrow you write",
+            lang: "blood",
+            code: `namespace my_mod
+
+/// Packs solved bones into a byte slice, queues one skinned instance, and flushes.
+pub fn draw_relic_batch(
+    mut mr: gpu.MeshRenderer,
+    mesh_id: u32,
+    mats: [anim.Mat3x4],
+    mut bone_bytes: [u8],
+    world_pos: [f64; 3],
+    cam_pos: [f64; 3],
+    ubo_buf: u32,
+    atlas_tex: u32,
+    mat_lut_tex: u32,
+    lightmap_tex: u32,
+    main_fbo: u32,
+    w: i32,
+    h: i32,
+) needs { sys.SysC } {
+    let i: u64 = 0u64
+    while i < mats.len() {
+        anim.mat3x4_write_le(mats[i], mut bone_bytes, i * anim.BONE_MAT_BYTES)
+        i += 1u64
+    }
+    mr.upload_bones(bone_bytes)
+
+    let inst: gpu.MeshInstance = gpu.MeshInstance.identity()
+    // meta = (bone_base, mat_hint_id, flags, pad)
+    inst.meta = [0u16, 0u16, gpu.MESH_FLAG_SKINNED, 0u16]
+    mr.push(mesh_id, inst, world_pos, cam_pos)
+
+    // Draws all queued instances in one pass using an 8x1 palette or atlas texture.
+    mr.flush(ubo_buf, 0u32, atlas_tex, mat_lut_tex, lightmap_tex, main_fbo, w, h)
+}`,
+          },
+        ],
+      },
+      { type: "h2", id: "gecko-steps", text: "5. Migration steps" },
+      {
+        type: "steps",
+        steps: [
+          {
+            title: "Keep your Bedrock 1.8.0 animation JSON",
+            text: "Load `*.animation.json` directly with `anim.parse_bedrock_animations`. Compile any dynamic Molang bone curves once with `expr`.",
+          },
+          {
+            title: "Bake geometry into 32 B MeshVertex buffers",
+            text: "Store positions, oct-encoded normals, UVs, and up to 4 bone joints/weights per vertex. Upload once at init with `gpu.MeshRenderer.upload_mesh` (or pair with a compact `8x1` palette texture like `examples/ember/demo_scenes.blood`).",
+          },
+          {
+            title: "Pre-allocate Pose, scratch, and Mat3x4 buffers",
+            text: "Keep `pose`, `scratch`, and the `Mat3x4` output slice alive across frames. Guard your solver wrapper with `@budget(max_heap_allocs: 0)` in `marrow test`.",
+          },
+          {
+            title: "Batch multiple instances per BonePaletteUbo",
+            text: "Assign distinct `bone_base` offsets in `MeshInstance.meta[0]` when many mobs share one mesh, up to `256` bones per `12,288 B` palette upload.",
+          },
+        ],
+      },
+    ],
+  },
+
+  // -------------------------------------------------------------------------
+  // 3. Coming from JEI
+  // -------------------------------------------------------------------------
+  {
+    slug: "coming-from-jei",
+    group: COMING_FROM_GROUP,
+    title: "Coming from JEI",
+    short: "Coming from JEI",
+    readTime: "6 min",
+    summary:
+      "Map IModPlugin, recipe categories, catalysts, transfer handlers, and GUI exclusion areas to Marrow's craft.RecipeIndex, layout.ExclusionSet, atomic server-authoritative transfer, and JEIP01 bookmarks.",
+    blocks: [
+      {
+        type: "p",
+        text: "In Java modding, JEI scans your classpath for `@JeiPlugin`, registers mutable category classes, and delegates `[+]` grid filling to per-mod `IRecipeTransferHandler` callbacks. In Marrow, `mods/jei` (an unofficial clean-room port inspired by `mezz/JustEnoughItems`, MIT) reads flat CSR data from `craft.RecipeIndex` and `jei.JeiCatalog`, avoids your screen via `layout.ExclusionSet`, and executes `[+]` transfers atomically on the server.",
+      },
+      { type: "h2", id: "jei-map", text: "1. Concept and API map" },
+      {
+        type: "table",
+        headers: ["In JEI", "In Marrow", "Key difference"],
+        rows: [
+          [
+            "IModPlugin (@JeiPlugin)",
+            "`jei.JeiCatalog` + `craft.RecipeIndex` registration",
+            "No classpath annotation scanning or reflection. Populate and call `build()` once.",
+          ],
+          [
+            "IRecipeCategory<T>",
+            "`craft.RecipeKind` + `machine_type: u32`",
+            "Covers `Shaped`, `Shapeless`, `Smelting`, `Processing`, `Smithing`, `Brewing`, and `Custom`.",
+          ],
+          [
+            "IRecipeLayoutBuilder",
+            "`craft.Ingredient` + `craft.Output`",
+            "Supports `.item`, `.tag`, `.catalyst`, `.tag_catalyst`, `.guaranteed`, and `.chance(key, count, chance_bps)`.",
+          ],
+          [
+            "IRecipeRegistration",
+            "`craft.RecipeIndex.add_recipe` / `add_simple` + `build()`",
+            "Compiles flat CSR postings for `R` (`recipes_producing`) and `U` (`recipes_using`) lookups.",
+          ],
+          [
+            "IRecipeCatalystRegistration",
+            "`craft.Ingredient.catalyst` / `tag_catalyst` + `recipes_for_machine`",
+            "Catalysts are non-consumed inputs indexed right alongside the recipe graph.",
+          ],
+          [
+            "IRecipeTransferHandler",
+            "`jei.RecipeTransferReq` (`JRQ1`, `20 B`) + `jei.plan_and_apply_recipe_transfer`",
+            "Client sends only `(recipe_id, max_transfer, screen_id, screen_rev)`. Server computes and applies moves atomically, rejecting stale revisions and supporting up to `64` batches plus an optional linked `StorageLedger`.",
+          ],
+          [
+            "IGuiContainerHandler (exclusion areas)",
+            "`marrow.Ui.r#region(id, r, true)` + `layout.ExclusionSet`",
+            "Zero-alloc fixed set of `64` rects. `layout.carve_right_panel` and `carve_left_panel` resize JEI around your open screen.",
+          ],
+          [
+            "IIngredientFilter / search",
+            "`text.TrigramIndex` + `jei.ExtQuery.parse` + `jei.ExtRegex`",
+            "Case-insensitive 24-bit trigram index plus `@mod`, `#tag`, `$tooltip`, `^color`, `|`, `-`, quotes, and non-backtracking Thompson NFA `r/.../` regex (capped at `256` states, zero ReDoS).",
+          ],
+          [
+            "jei-bookmarks.ini",
+            "`jei.JeiProfile` (`JEIP01` binary bundle)",
+            "Packs named collapsible bookmark groups (`JEIBMK02`), hidden subsets (`JEICFG01`), and inventory saves (`JEISAV01`) up to `4 MiB`, authenticated via `save.encode_blob`.",
+          ],
+        ],
+      },
+      { type: "h2", id: "jei-recipes", text: "2. Registering recipes and catalysts" },
+      {
+        type: "p",
+        text: "Insert items, tags, catalysts, and outputs into `craft.RecipeIndex` (storing each definition as `craft.RecipeDef`), then call `build()`. The same index drives JEI's `R` (recipes) and `U` (uses) hotkeys and `craft.AutocraftSolver`.",
+      },
+      {
+        type: "code",
+        tabs: [
+          {
+            label: "In JEI you wrote",
+            lang: "text",
+            code: `@JeiPlugin
+public class MyJeiPlugin implements IModPlugin {
+    @Override
+    public void registerCategories(IRecipeCategoryRegistration reg) {
+        reg.addRecipeCategories(new CrusherCategory(reg.getJeiHelpers().getGuiHelper()));
+    }
+    @Override
+    public void registerRecipes(IRecipeRegistration reg) {
+        reg.addRecipes(CRUSHER_TYPE, List.of(oreToDustRecipe));
+    }
+    @Override
+    public void registerRecipeCatalysts(IRecipeCatalystRegistration reg) {
+        reg.addRecipeCatalyst(new ItemStack(CRUSHER_BLOCK), CRUSHER_TYPE);
+    }
+}`,
+          },
+          {
+            label: "In Marrow you write",
+            lang: "blood",
+            code: `namespace my_mod
+
+pub const MACHINE_CRUSHER: u32 = 1u32
+pub const RECIPE_CRUSH_ORE: u32 = 100u32
+
+/// Populates and freezes the CSR recipe index shared by JEI and autocrafting.
+pub fn build_recipes(ore: u64, blade: u64, dust: u64) -> craft.RecipeIndex {
+    let idx: craft.RecipeIndex = craft.RecipeIndex.new()
+
+    // Non-consumed catalyst alongside the ore input.
+    let ins: [craft.Ingredient; 2] = [
+        craft.Ingredient.item(ore, 1i64),
+        craft.Ingredient.catalyst(blade, 1i64),
+    ]
+    let outs: [craft.Output; 1] = [
+        craft.Output.guaranteed(dust, 2i64),
+    ]
+    let _: u32 = craft.RecipeIndex.add_recipe(
+        mut idx,
+        RECIPE_CRUSH_ORE,
+        craft.RecipeKind.Processing,
+        MACHINE_CRUSHER,
+        100u32,
+        400i64,
+        0i16,
+        ins,
+        outs,
+        "Crushed Ore Dust",
+    )
+    idx.build()
+    idx
+}`,
+          },
+        ],
+      },
+      { type: "h2", id: "jei-exclusions", text: "3. GUI exclusion areas" },
+      {
+        type: "p",
+        text: "Call `marrow.Ui.r#region(id, r, true)` for any screen or side tab you want JEI to avoid (`r#region` uses a raw identifier because `region` is a keyword in Blood). `kit_vanilla.container_panel` calls `ui.register_exclusion` for you automatically.",
+      },
+      {
+        type: "code",
+        tabs: [
+          {
+            label: "In JEI you wrote",
+            lang: "text",
+            code: `reg.addGuiContainerHandler(CrusherScreen.class, new IGuiContainerHandler<>() {
+    @Override
+    public List<Rect2i> getGuiExtraAreas(CrusherScreen screen) {
+        return List.of(new Rect2i(screen.left + 176, screen.top + 8, 28, 84));
+    }
+});`,
+          },
+          {
+            label: "In Marrow you write",
+            lang: "blood",
+            code: `namespace my_mod
+
+/// Registers a side-tab strip so JEI carves its ingredient list around it.
+pub fn mark_side_tabs(left: f32, top: f32) needs { marrow.Ui } {
+    let tab_strip: marrow.Rect = marrow.rect(left + 176.0f32, top + 8.0f32, 28.0f32, 84.0f32)
+    marrow.Ui.r#region("crusher.side_tabs", tab_strip, true)
+}`,
+          },
+        ],
+      },
+      { type: "h2", id: "jei-transfer", text: "4. Atomic recipe transfer and JEIP01 search/bookmarks" },
+      {
+        type: "p",
+        text: "Never trust client-computed slot move lists. On `[+]` click, the client encodes a fixed `20 B` `jei.RecipeTransferReq` (`JRQ1` on `marrow:jei_recipe_transfer_req`). The server calls `jei.plan_and_apply_recipe_transfer`, which checks `screen_id` and monotonic `screen_rev` first, leaves the inventory and grid completely untouched on failure, and bumps `screen_rev` on `TransferStatus.Ok` so replays fail with `TransferStatus.StaleRevision`.",
+      },
+      {
+        type: "code",
+        tabs: [
+          {
+            label: "In JEI you wrote",
+            lang: "text",
+            code: `@Override
+public IRecipeTransferError transferRecipe(
+    CrusherMenu menu, Recipe r, IRecipeSlotsView slots,
+    Player player, boolean maxTransfer, boolean doTransfer
+) {
+    // Manually scan player slots, validate counts, send custom packet.
+    return null;
+}`,
+          },
+          {
+            label: "In Marrow you write",
+            lang: "blood",
+            code: `namespace my_mod
+
+/// Handles a 20-byte JRQ1 transfer packet atomically on the server.
+pub fn on_transfer_req(
+    raw: [u8],
+    expected_screen: u16,
+    mut screen_rev: u32,
+    recipes: craft.RecipeIndex,
+    tags: craft.TagStore,
+    mut inv: resource.Inventory,
+    mut linked: Option<resource.StorageLedger>,
+    mut grid: resource.Inventory,
+) -> bool {
+    let .Some(req) = jei.decode_recipe_transfer_req(raw) else {
+        return false
+    }
+    let res: jei.RecipeTransferResult = jei.plan_and_apply_recipe_transfer(
+        req,
+        expected_screen,
+        mut screen_rev,
+        recipes,
+        tags,
+        mut inv,
+        mut linked,
+        mut grid,
+    )
+    res.is_ok()
+}`,
+          },
+          {
+            label: "Search & JEIP01 bookmarks",
+            lang: "blood",
+            code: `namespace my_mod
+
+/// Parses an extended query with a linear-time Thompson NFA regex,
+/// and encodes bookmarks into the authenticated JEIP01 profile bundle.
+pub fn search_and_save_profile(
+    cat: jei.JeiCatalog,
+    colors: [str],
+    mut hits: Vec<u32>,
+    item_key: u64,
+) -> Vec<u8> {
+    // r/.../ compiles to a bounded Thompson NFA (max 256 states, zero ReDoS).
+    let q: jei.ExtQuery = jei.ExtQuery.parse("@ember #ingots r/dust|ingot/")
+    q.filter_catalog(cat, colors, mut hits)
+
+    let profile: jei.JeiProfile = jei.JeiProfile.new()
+    let _: bool = profile.bookmarks.add_entry(
+        0u32,
+        jei.BookmarkEntry.item(item_key, 1i64),
+    )
+    profile.encode()
+}`,
+          },
+        ],
+      },
+      { type: "h2", id: "jei-steps", text: "5. Migration steps" },
+      {
+        type: "steps",
+        steps: [
+          {
+            title: "Drop @JeiPlugin and populate RecipeIndex",
+            text: "Add recipes with `craft.RecipeIndex.add_recipe` or `add_simple` and register items with `jei.JeiCatalog.add`. Call `build()` once on both client and server.",
+          },
+          {
+            title: "Tag custom UI panels with r#region",
+            text: "Pass `exclude_hud: true` to `marrow.Ui.r#region` for extra side bars or popups. `kit_vanilla.container_panel` already registers itself.",
+          },
+          {
+            title: "Reuse plan_and_apply_recipe_transfer",
+            text: "Wire your `marrow:jei_recipe_transfer_req` handler straight to `jei.plan_and_apply_recipe_transfer` instead of writing bespoke slot-shuffling code.",
+          },
+          {
+            title: "Persist JEIP01 profiles through save",
+            text: "Encode and decode user bookmarks, hidden subsets, and inventory saves with `jei.JeiProfile.encode` and `jei.decode_jei_profile`.",
+          },
+        ],
+      },
+    ],
+  },
+
+  // -------------------------------------------------------------------------
+  // 4. Coming from Sodium & Iris
+  // -------------------------------------------------------------------------
+  {
+    slug: "coming-from-sodium-iris",
+    group: COMING_FROM_GROUP,
+    title: "Coming from Sodium & Iris",
+    short: "Coming from Sodium & Iris",
+    readTime: "6 min",
+    summary:
+      "Replace the multi-mod Sodium, ImmediatelyFast, FerriteCore, ModernFix, Lithium, and Iris stack with two first-party Marrow packs: Vessel (10 modules) and Bloodstream (31 live-switchable presets).",
+    blocks: [
+      {
+        type: "p",
+        text: "A typical Java performance setup chains six to ten separate Mixin mods across mismatched licenses, plus Iris compiling a fresh `.vsh`/`.fsh` shader pipeline every time you swap packs. Marrow splits that job cleanly into **Vessel** (one umbrella pack bundling `10` MIT-clean modules) and **Bloodstream** (`31` instant-swap presets driven by a single `#version 330 core` pass graph).",
+      },
+      {
+        type: "callout",
+        tone: "status",
+        title: "Honest current status",
+        text: "All `10` **Vessel** modules compile and pass unit tests today. **Live JVM/GL hookup and matched idle 3-machine A/B benchmarks** (Vanilla vs. NeoForge + Sodium vs. Marrow + Vessel across Adais RTX 5070 Ti, Blade RTX 3080 Ti Laptop, and MacBook Air Apple M4) are **in progress** (`pending` in `tests/bench/receipts/vessel_ab_parity.json`). Earlier **Bloodstream** `1.21.1` FPS receipts ran inside NeoForge alongside Sodium, ImmediatelyFast, FerriteCore, and ModernFix (`blood_bench`, render distance `12`), not yet standalone Marrow without Sodium.",
+      },
+      { type: "h2", id: "si-map", text: "1. Performance stack to Vessel (10 modules)" },
+      {
+        type: "p",
+        text: "`mods/vessel` bundles **6 original clean-room Marrow modules** and **4 verified MIT direct ports** (each labeled as an unofficial Marrow port, with zero LGPL, GPL, AGPL, PolyForm, or ARR code).",
+      },
+      {
+        type: "table",
+        headers: ["In the Java stack", "In Marrow Vessel", "Origin and role"],
+        rows: [
+          [
+            "Sodium / Angelica terrain",
+            "`perf_terrain`",
+            "Clean-room MIT. `7`-facing-bucket culling, Tomcc-style BFS graph occlusion, frustum culling, and `glMultiDrawArraysIndirect` (MDI) batching.",
+          ],
+          [
+            "ImmediatelyFast batching",
+            "`perf_batch`",
+            "Clean-room MIT. `GlStateCache` state-diff elision, `RingBufferAlloc`, and `DrawBatcher`.",
+          ],
+          [
+            "ImmediatelyFast / Angelica HUD cache",
+            "`hudcache`",
+            "Clean-room MIT. `20 Hz` dirty FBO offscreen HUD compositor with immediate redraw on tracked state change.",
+          ],
+          [
+            "EntityCulling",
+            "`entitycull`",
+            "Clean-room MIT. Tick-stamped 3D DDA (Amanatides-Woo) entity and block-entity occlusion culler (`CullCache`).",
+          ],
+          [
+            "FerriteCore",
+            "`ferrite`",
+            "Unofficial MIT port (`FerriteCore v7.0.3`). Blockstate and voxel-shape memory deduplication.",
+          ],
+          [
+            "ModernFix",
+            "`perf_startup`",
+            "Clean-room MIT. ResourceLocation interning, dynamic model cache, and `O(log N)` `LazyAssetIndex`.",
+          ],
+          [
+            "Lithium",
+            "`perf_sim`",
+            "Clean-room MIT. AABB voxel sweep collision, chunk-section POI spatial hash, and `64`-slot hashed tick timing wheel.",
+          ],
+          [
+            "Dynamic FPS",
+            "`dynamicfps`",
+            "Unofficial MIT port (`Dynamic-FPS v3.11.10`, code-only). Focused, hovered, and unfocused FPS caps.",
+          ],
+          [
+            "BadOptimizations",
+            "`badopt`",
+            "Unofficial MIT port (`BadOptimizations v2.2.3`, final MIT release). Targeted micro-optimizations.",
+          ],
+          [
+            "C2ME",
+            "`c2me`",
+            "Unofficial MIT port (`C2ME 0.4.0+beta.1` + `FlowSched`, pre-LGPL commit). Parallel chunk scheduling.",
+          ],
+        ],
+      },
+      { type: "h2", id: "si-iris", text: "2. Iris shaderpacks to Bloodstream" },
+      {
+        type: "p",
+        text: "**Bloodstream** (`mods/bloodstream`) ships **`31` live-switchable presets** (`0 = Off` plus `30` ranked packs) compiled into a **single `#version 330 core` pass graph**. Uniform block bindings and sampler units are set explicitly from Blood so the exact same shaders run on **macOS OpenGL 4.1 Core** as well as Windows and Linux OpenGL 4.6.",
+      },
+      {
+        type: "table",
+        headers: ["Axis", "Iris (.vsh/.fsh packs)", "Bloodstream (mods/bloodstream)"],
+        rows: [
+          [
+            "Switching packs",
+            "Reloads and recompiles GLSL programs (`1.1 s` to `5.8 s` measured on M4 Air; `2.96 s` mean across 15 working packs).",
+            "Updates one `1,792 B` `std140` `BloodUbo` (`0.002 ms` mean swap, zero recompilation), with hover-dwell preview in the `B` drawer.",
+          ],
+          [
+            "Apple Silicon OpenGL 4.1",
+            "`15/30` ran on M4 Air (`2560x1664`, `10` failed, `5` native SIGSEGV crashes).",
+            "`30/30` ran on M4 Air (`2560x1664`, NeoForge `1.21.1` harness) with zero crashes. Paired 15-pack mean: `62.52` vs. `33.34` FPS (`1.88x`), faster on `14/15` (Iris was faster on `Mellow`, `77.6` vs. `59.9` FPS).",
+          ],
+          [
+            "Disk footprint",
+            "`74.2 MiB` for top-30 shaderpack ZIPs; `10.53 MiB` (Fabric + API + Iris + Sodium) or `18.27 MiB` (NeoForge + Iris + Sodium).",
+            "`58.7 KiB` for the Bloodstream 30-pack ZIP (`1,294x` smaller).",
+          ],
+          [
+            "Custom external shaderpacks",
+            "Loads arbitrary OptiFine/Iris `.zip` packs with custom `.fsh`/`.vsh` programs.",
+            "Uses parameterized `PackParams` presets over the shared pass graph. Arbitrary OptiFine/Iris `.fsh`/`.vsh` compatibility is not a goal.",
+          ],
+        ],
+      },
+      { type: "h2", id: "si-code", text: "3. Configuring Vessel and swapping presets" },
+      {
+        type: "p",
+        text: "Instead of editing six separate JSON and TOML files under `config/`, pick a `vessel.VesselProfile` (`Balanced`, `MaxFps`, `LowMemory`, `VanillaParity`, or `Custom`) and serialize one flat `vessel.bcfg` file.",
+      },
+      {
+        type: "code",
+        tabs: [
+          {
+            label: "In Sodium/Iris you wrote",
+            lang: "text",
+            code: `# Separate JARs in mods/:
+sodium.jar  iris.jar  immediatelyfast.jar
+ferritecore.jar  modernfix.jar  lithium.jar
+entityculling.jar  dynamic-fps.jar  badoptimizations.jar  c2me.jar
+
+# Separate config files in config/:
+sodium-options.json
+iris.properties
+immediatelyfast.json
+ferritecore-mixin.toml
+modernfix-mixins.properties
+lithium.properties`,
+          },
+          {
+            label: "In Marrow you write",
+            lang: "blood",
+            code: `namespace my_pack
+
+/// Starts from the MaxFps profile and writes one flat vessel.bcfg file.
+pub fn build_vessel_config() -> str {
+    let cfg: vessel.VesselConfig = vessel.VesselConfig.for_profile(.MaxFps)
+    cfg.enable_terrain = true
+    cfg.enable_hudcache = true
+    vessel.encode_config(cfg)
+}`,
+          },
+          {
+            label: "mods/vessel/marrow.blood",
+            lang: "text",
+            code: `Pack {
+    id: "vessel"
+    name: "Vessel"
+    version: "0.1.0"
+    side: .Both
+    mc: ["1.7.10", "1.21.1", "26.1.2"]
+    deps: [
+        "ferrite", "dynamicfps", "badopt", "c2me",
+        "perf_terrain", "perf_batch", "hudcache",
+        "entitycull", "perf_startup", "perf_sim",
+    ]
+    license: "MIT"
+}`,
+          },
+        ],
+      },
+      { type: "h2", id: "si-shader", text: "4. GLSL rules for Bloodstream" },
+      {
+        type: "p",
+        text: "Bloodstream stays strictly inside `#version 330 core` so macOS OpenGL 4.1 Core never rejects a shader. Avoid OpenGL 4.2-only `layout(binding = ...)` qualifiers in GLSL; `gpu` binds UBOs and samplers explicitly from Blood.",
+      },
+      {
+        type: "code",
+        tabs: [
+          {
+            label: "In Iris you wrote",
+            lang: "text",
+            code: `// composite.fsh (Iris / OptiFine)
+#version 450 compatibility
+uniform sampler2D colortex0;
+uniform sampler2D depthtex0;
+layout(binding = 0) uniform MyParams { float exposure; };`,
+          },
+          {
+            label: "In Marrow you write",
+            lang: "text",
+            code: `// Bloodstream fullscreen shader (GL 3.3 Core / macOS GL 4.1 safe)
+#version 330 core
+in vec2 vUv;
+out vec4 fragColor;
+uniform sampler2D uColor; // bound explicitly to unit 0 in Blood
+uniform sampler2D uDepth; // bound explicitly to unit 1 in Blood
+// BloodUbo (1,792 B std140) is bound via glUniformBlockBinding.`,
+          },
+        ],
+      },
+      { type: "h2", id: "si-steps", text: "5. Migration steps" },
+      {
+        type: "steps",
+        steps: [
+          {
+            title: "Drop the multi-mod JAR chain",
+            text: "Enable the single `vessel` umbrella pack instead of juggling loader-specific Mixin JARs and version pins.",
+          },
+          {
+            title: "Use VanillaParity for A/B testing",
+            text: "Switch to `VesselProfile.VanillaParity` to disable all `10` modules cleanly on the same binary whenever you measure a change.",
+          },
+          {
+            title: "Press B to pick a Bloodstream preset",
+            text: "Hover any of the `31` presets (`Off` plus `30` looks) for `120 ms` to preview a live sweep transition over the unblurred world, then tune sliders in the `Knobs` and `FX` tabs.",
+          },
+          {
+            title: "Keep third-party shader expectations clear",
+            text: "If your pack requires loading an external OptiFine/Iris `.zip` with bespoke `.fsh`/`.vsh` shaders, note that Bloodstream targets its shared `31`-preset pass graph rather than arbitrary Iris ZIPs.",
+          },
+        ],
+      },
+    ],
+  },
+
+  // -------------------------------------------------------------------------
+  // 5. Coming from Cloth Config
+  // -------------------------------------------------------------------------
+  {
+    slug: "coming-from-cloth-config",
+    group: COMING_FROM_GROUP,
+    title: "Coming from Cloth Config",
+    short: "Coming from Cloth Config",
+    readTime: "5 min",
+    summary:
+      "Replace AutoConfig, ModConfigSpec, and ConfigBuilder with Marrow's UTF-8 BOM-safe bcfg parser, typed content.CfgSchema, BCFS server sync packets, POST /config live updates, and native UI kits.",
+    blocks: [
+      {
+        type: "p",
+        text: "Cloth Config splits settings across Java annotations (`@Config`), reflection (`AutoConfig`), TOML or JSON5 parsers, a manual `ModMenuApi` entrypoint, and a separate server-sync packet. Marrow gives you one flat `key = value` format (`bcfg`), one typed schema (`content.CfgSchema`), built-in `BCFS` sync packets, and live updates through `POST /config` and `marrow dev`.",
+      },
+      { type: "h2", id: "cfg-map", text: "1. Concept and API map" },
+      {
+        type: "table",
+        headers: ["In Cloth Config / Forge", "In Marrow", "Key difference"],
+        rows: [
+          [
+            "@Config / AutoConfig",
+            "`content.CfgSchema` + `CfgField` + `CfgStore`",
+            "Explicit declaration order with `Bool`, `Int`, `Float`, `Str`, and `Enum` bounds. Zero reflection.",
+          ],
+          [
+            "ModConfigSpec (TOML / JSON5)",
+            "`bcfg.BcfgDoc`, `bcfg.parse`, `bcfg.parse_strict`, `bcfg.parse_bytes`, `bcfg.encode`",
+            "Tier-0 pure Blood (`caps: []`). UTF-8 BOM safe, LF/CRLF, `key = value`, optional `[section]` flattened to `section.key`, `#`/`//`/`;` comments. Zero panics on malformed lines.",
+          ],
+          [
+            "Schema-backed file codec",
+            "`content.encode_bcfg` / `content.decode_bcfg`",
+            "Clamps numeric ranges and falls back cleanly to `def_str` on missing or invalid entries.",
+          ],
+          [
+            "ModConfig.Type (CLIENT / COMMON / SERVER)",
+            "`content.CfgScope` (`.Client`, `.Common`, `.Server`)",
+            "Same three scopes, enforced directly by the sync codec.",
+          ],
+          [
+            "Custom server sync packet",
+            "`content.encode_sync_packet` / `content.decode_sync_packet` (`BCFS`)",
+            "Magic `0x42434653` (`BCFS`). Serializes only `.Server` fields; the decoder refuses to overwrite `.Client`, `.Common`, or unknown keys.",
+          ],
+          [
+            "ConfigBuilder / Mod Menu",
+            "`kit_studio` (`drawer`, `checkbox`, `bevel_button`, `search_field`) or `kit_vanilla` + `marrow.Ui`",
+            "Pixel-native settings panels in the same UI stack as the rest of your mod. No extra Mod Menu shim.",
+          ],
+          [
+            "Host runtime lookup",
+            "`marrow.Host.cfg`, `set_cfg`, `marrow.cfg_bool`, `marrow.cfg_f32`",
+            "Read and store string or typed config values directly against the host runtime.",
+          ],
+          [
+            "Live edit / reload",
+            "`POST /config` + `marrow dev`",
+            "`POST /config` queues up to `256` validated `{\"key\":\"...\",\"value\":\"...\"}` updates live (auth-protected). `marrow dev` watches `*.blood`, rebuilds, and hot-reloads via `/act`.",
+          ],
+        ],
+      },
+      { type: "h2", id: "cfg-schema", text: "2. Declaring a typed schema and scopes" },
+      {
+        type: "p",
+        text: "Register each option with `content.CfgSchema.add`. Mark visual preferences `.Client` so a multiplayer server can never override a player's theme, and mark gameplay multipliers `.Server` so joining a server pushes them automatically.",
+      },
+      {
+        type: "code",
+        tabs: [
+          {
+            label: "In Cloth Config you wrote",
+            lang: "text",
+            code: `@Config(name = "ember")
+public class EmberConfig implements ConfigData {
+    @ConfigEntry.Gui.Tooltip
+    public boolean showHud = true;
+
+    @ConfigEntry.BoundedDiscrete(min = 1, max = 10)
+    public int kilnSpeed = 2;
+
+    @ConfigEntry.Gui.EnumHandler
+    public HudTheme theme = HudTheme.STONE;
+}`,
+          },
+          {
+            label: "In Marrow you write",
+            lang: "blood",
+            code: `namespace ember
+
+/// Declares typed config fields with explicit bounds and sync scopes.
+pub fn build_config_schema() -> content.CfgSchema {
+    let s: content.CfgSchema = content.CfgSchema.new()
+    s.add(content.CfgField {
+        key: "client.show_hud",
+        label: "Show HUD",
+        comment: "Display the Ember status plate",
+        scope: content.CfgScope.Client,
+        kind: content.CfgKind.Bool,
+        min_i: 0i64, max_i: 0i64,
+        min_f: 0.0f64, max_f: 0.0f64,
+        def_str: "true",
+        choices: Vec.new<str>(),
+    })
+    s.add(content.CfgField {
+        key: "server.kiln_speed",
+        label: "Kiln Speed",
+        comment: "Smelting multiplier (1..10)",
+        scope: content.CfgScope.Server,
+        kind: content.CfgKind.Int,
+        min_i: 1i64, max_i: 10i64,
+        min_f: 0.0f64, max_f: 0.0f64,
+        def_str: "2",
+        choices: Vec.new<str>(),
+    })
+    s
+}`,
+          },
+        ],
+      },
+      { type: "h2", id: "cfg-bcfg", text: "3. Reading bcfg and sending BCFS sync packets" },
+      {
+        type: "p",
+        text: "Use `bcfg.parse_bytes` (or `bcfg.parse` / `bcfg.parse_strict`) for raw UTF-8 BOM-safe `key = value` files and `bcfg.encode` to write them back. Use `content.encode_bcfg` / `content.decode_bcfg` when pairing with a `CfgSchema`, and `content.encode_sync_packet` to push `.Server` keys over the wire.",
+      },
+      {
+        type: "code",
+        tabs: [
+          {
+            label: "In Cloth Config you wrote",
+            lang: "text",
+            code: `AutoConfig.register(EmberConfig.class, Toml4jConfigSerializer::new);
+EmberConfig cfg = AutoConfig.getConfigHolder(EmberConfig.class).getConfig();
+int speed = cfg.kilnSpeed;
+// Plus a custom FriendlyByteBuf packet to sync kilnSpeed on login.`,
+          },
+          {
+            label: "In Marrow you write",
+            lang: "blood",
+            code: `namespace ember
+
+/// Round-trips raw BOM-safe bytes via bcfg, then syncs only .Server fields.
+pub fn load_and_sync(
+    schema: content.CfgSchema,
+    raw_bytes: [u8],
+) -> (str, Vec<u8>) {
+    // Low-level bcfg parser strips any leading UTF-8 BOM safely.
+    let doc: bcfg.BcfgDoc = bcfg.parse_bytes(raw_bytes)
+    let normalized: str = bcfg.encode(doc)
+
+    // Schema-aware decode clamps ints/floats and keeps defaults on bad lines.
+    let server_store: content.CfgStore = content.CfgStore.from_schema(schema)
+    let _: u32 = content.decode_bcfg(mut server_store, schema, normalized)
+
+    // Emits a BCFS binary packet containing ONLY .Server fields.
+    let pkt: Vec<u8> = content.encode_sync_packet(schema, server_store)
+    let saved_text: str = content.encode_bcfg(schema, server_store)
+    (saved_text, pkt)
+}`,
+          },
+          {
+            label: "Example ember.bcfg",
+            lang: "text",
+            code: `# Display the Ember status plate
+client.show_hud = true
+
+# Smelting multiplier (1..10)
+server.kiln_speed = 2`,
+          },
+        ],
+      },
+      { type: "h2", id: "cfg-ui", text: "4. Settings panel and live updates" },
+      {
+        type: "p",
+        text: "Render settings inside a `kit_studio.drawer` (matching Bloodstream's dark inspector drawer) or a `kit_vanilla.container_panel` (classic Minecraft stone). During development or automated tests, push live key/value overrides with `POST /config` and keep `marrow dev` running for automatic hot reload on every `.blood` save.",
+      },
+      {
+        type: "code",
+        tabs: [
+          {
+            label: "In Cloth Config you wrote",
+            lang: "text",
+            code: `ConfigBuilder builder = ConfigBuilder.create()
+    .setTitle(Component.literal("Ember Config"));
+ConfigCategory general = builder.getOrCreateCategory(Component.literal("General"));
+ConfigEntryBuilder eb = builder.entryBuilder();
+general.addEntry(eb.startBooleanToggle(Component.literal("Show HUD"), cfg.showHud)
+    .setSaveConsumer(v -> cfg.showHud = v)
+    .build());
+Screen screen = builder.build();`,
+          },
+          {
+            label: "In Marrow you write",
+            lang: "blood",
+            code: `namespace ember
+
+/// Draws a docked dark settings drawer using kit_studio.
+pub fn draw_settings_drawer(
+    mut ctx: ui.UiContext,
+    screen_w: f32,
+    screen_h: f32,
+    mut show_hud: bool,
+) -> bool {
+    let th: kit_studio.StudioTheme = kit_studio.StudioTheme.dark()
+    let body: layout.Rect = kit_studio.drawer(
+        mut ctx, th, "ember.cfg", "Ember Settings",
+        screen_w, screen_h, 200.0f32, true, 24.0f32,
+    )
+    show_hud = kit_studio.checkbox(
+        mut ctx, th, "cfg.show_hud", show_hud,
+        body.x + 8.0f32, body.y + 8.0f32,
+    )
+    let save_r: layout.Rect = layout.rect(body.x + 8.0f32, body.y + 38.0f32, 84.0f32, 20.0f32)
+    let saved: bool = kit_studio.bevel_button(mut ctx, th, "cfg.save", "Save", save_r)
+    saved
+}`,
+          },
+          {
+            label: "Live update & dev loop",
+            lang: "shell",
+            code: `# Push a live config update to a running --agent instance (Bearer token required):
+curl -X POST http://127.0.0.1:40104/config \\
+  -H "Authorization: Bearer $MARROW_TOKEN" \\
+  -H "Content-Type: application/json" \\
+  -d '{"key":"server.kiln_speed","value":"6"}'
+
+# Watch, rebuild, and hot-reload *.blood changes:
+marrow dev ./mods/ember --game-dir ./run`,
+          },
+        ],
+      },
+      { type: "h2", id: "cfg-steps", text: "5. Migration steps" },
+      {
+        type: "steps",
+        steps: [
+          {
+            title: "Convert @Config fields into CfgSchema",
+            text: "List every option with its exact `CfgKind`, numeric bounds or enum `choices`, `def_str`, and `CfgScope` (`.Client`, `.Common`, or `.Server`).",
+          },
+          {
+            title: "Switch TOML/JSON5 files to .bcfg",
+            text: "Flat `key = value` (and `[section]` headers) parse cleanly with `bcfg.parse_bytes` and strip any Windows UTF-8 BOM without crashing on edits.",
+          },
+          {
+            title: "Delete custom config sync packets",
+            text: "Send `content.encode_sync_packet` on player join and call `content.decode_sync_packet` on the client. `.Client` keys stay protected automatically.",
+          },
+          {
+            title: "Drive changes with POST /config in tests",
+            text: "Test config updates live without restarting Minecraft, and remember the endpoint enforces token auth (`401`) and `Origin`/`Host` checks (`403`).",
+          },
+        ],
+      },
+    ],
+  },
+
+  // -------------------------------------------------------------------------
+  // 6. Coming from Registrate & datagen
+  // -------------------------------------------------------------------------
+  {
+    slug: "coming-from-registrate-datagen",
+    group: COMING_FROM_GROUP,
+    title: "Coming from Registrate & datagen",
+    short: "Coming from Registrate & datagen",
+    readTime: "5 min",
+    summary:
+      "Replace Registrate fluent chains and slow Gradle runData runs with content.ContentPackBuilder (MCNT + MSHP), pack.ClotBuilder, marrow import-assets, and sub-millisecond marrow fuse.",
+    blocks: [
+      {
+        type: "p",
+        text: "Registrate hides Minecraft's JSON boilerplate behind chained Java builders, then boots an entire Gradle `runData` JVM for tens of seconds to spit thousands of files into `src/generated/resources`. Marrow compiles declarative Blood definitions straight into a single memory-mapped, BLAKE3-verified `.clot` image in **under a millisecond**.",
+      },
+      { type: "h2", id: "reg-map", text: "1. Concept and API map" },
+      {
+        type: "table",
+        headers: ["In Registrate / Gradle", "In Marrow", "Key difference"],
+        rows: [
+          [
+            "Registrate.object(...).block(...)",
+            "`content.ContentPackBuilder.add_block` / `add_block_with_shape` / `with_shape_box`",
+            "Packs fixed-stride `48 B` `BlockDef` rows into `MCNT` v1 (magic `0x4D434E54`, BLAKE3-256 digest) plus optional trailing `MSHP` pixel-space `BlockShapeBox` collision boxes.",
+          ],
+          [
+            ".item().register()",
+            "`content.ContentPackBuilder.add_item`",
+            "Writes `88 B` `ItemDef` rows alongside blocks, fluids, chemicals, entities, enchantments, effects, sounds, particles, biomes, dimensions, tabs, keybinds, and advancements.",
+          ],
+          [
+            ".blockstate(...) / .model(...)",
+            "`pack.ClotBuilder.add_asset` (`SECT_ASSET_VFS`)",
+            "Embeds textures, models, and blockstates directly into the `.clot` archive. `marrow import-assets` auto-synthesizes missing `26.1` `assets/<ns>/items/<id>.json` files.",
+          ],
+          [
+            ".lang(...)",
+            "`text.parse_mc_lang_json` -> `pack.SECT_LOCALIZATION` (slot `13`)",
+            "Compiles language strings into binary `MLOC` for instant lookup, or packs `en_us.json` via `add_asset`.",
+          ],
+          [
+            ".loot(...)",
+            "`content.LootTable` + `LootPool` + `LootEntry` + `roll_loot`",
+            "Built-in `LOOT_FLAG_FORTUNE_ORE`, `SILK_ONLY`, `NO_SILK`, `EXPLOSION_DECAY`, and `SMELT_IF_BURNING`. Test deterministically in `marrow test`.",
+          ],
+          [
+            ".recipe(...)",
+            "`craft.RecipeIndex` -> `pack.SECT_RECIPE_GRAPH` (slot `11`)",
+            "Shared CSR graph consumed by crafting, JEI, and autocrafting with zero runtime JSON parsing.",
+          ],
+          [
+            "Copying upstream assets",
+            "`marrow import-assets <mod> <archive.zip> -o <out.clot>`",
+            "Imported `36,114` upstream entries across `5` pinned ZIPs in `~420 ms` (`420.34 ms` in `asset_import.json`, `0` failed PNGs, `56.1 MB` -> `28.3 MB`), with ZIP firewall, license/deny-list checks, and automatic `26.1` `items/*.json` synthesis.",
+          ],
+          [
+            "./gradlew runData build",
+            "`marrow fuse <mods-dir> -o <out.clot>`",
+            "Fuses a `200`-mod synthetic pack into `36,864 B` in `0.631 ms` median cold (`0.564 ms` best in `marrow_200mod.json`; `55.6 us` warm `mmap`, `12.26 ns` asset lookup).",
+          ],
+        ],
+      },
+      { type: "h2", id: "reg-def", text: "2. Defining a shaped block (MCNT + MSHP)" },
+      {
+        type: "p",
+        text: "Call `content.ContentPackBuilder.add_block_with_shape` to pair a `content.BlockDef` with a pixel-space `content.BlockShapeBox` (`0..=16`). Marrow sets `CONTENT_FLAG_BLOCK_SHAPES` and writes the aligned `MSHP` table automatically.",
+      },
+      {
+        type: "code",
+        tabs: [
+          {
+            label: "In Registrate you wrote",
+            lang: "text",
+            code: `public static final BlockEntry<RelayBlock> EMBER_RELAY = REGISTRATE
+    .object("ember_relay")
+    .block(RelayBlock::new)
+    .properties(p -> p.strength(1.5f, 4.0f).lightLevel(s -> 4)
+        .requiresCorrectToolForDrops().noOcclusion())
+    .blockstate((ctx, prov) -> prov.simpleBlock(ctx.get(),
+        prov.models().getExistingFile(ctx.getId())))
+    .item().model((ctx, prov) -> prov.withExistingParent(ctx.getName(),
+        modLoc("block/ember_relay"))).build()
+    .lang("Ember Relay")
+    .register();`,
+          },
+          {
+            label: "In Marrow you write",
+            lang: "blood",
+            code: `namespace ember
+
+/// Registers ember:ember_relay with a 16x4x16 pixel MSHP collision box.
+pub fn build_relay_mcnt() -> Vec<u8> {
+    let b: content.ContentPackBuilder = content.ContentPackBuilder.new()
+    let def: content.BlockDef = content.BlockDef {
+        id_hash: 0u64
+        name_off: 0u32
+        name_len: 0u32
+        hardness: 1.5f32
+        blast_res: 4.0f32
+        light_level: 4u8
+        min_tool_tier: 1u8
+        tool_kind_mask: content.TOOL_PICKAXE
+        render_layer: content.RENDER_CUTOUT
+        flags: content.BLK_REQUIRES_TOOL
+            | content.BLK_SUB_BOX_SHAPE
+            | content.BLK_EMITS_REDSTONE
+            | content.BLK_WATERLOGGABLE
+        state_bits: content.STATE_POWERED | content.STATE_WATERLOGGED
+        model_id: 1u32
+        loot_table_id: 1u32
+        map_color: 0x5E2832FFu32
+    }
+    let shape: content.BlockShapeBox = content.BlockShapeBox.new(
+        0u8, 0u8, 0u8, 16u8, 4u8, 16u8,
+    )
+    content.ContentPackBuilder.add_block_with_shape(
+        mut b, "ember", "ember_relay", def, shape,
+    )
+    content.ContentPackBuilder.finish(move b)
+}`,
+          },
+        ],
+      },
+      { type: "h2", id: "reg-clot", text: "3. Packing into a .clot image" },
+      {
+        type: "p",
+        text: "Assemble the mod table, topological order, textures, JSON assets, and compiled binary sections (`SECT_CONTENT_DEFS = 10`, `SECT_LOCALIZATION = 13`) using `pack.ClotBuilder`. `finish()` writes the `64 B` header, `16`-slot directory, and integrity digest.",
+      },
+      {
+        type: "code",
+        tabs: [
+          {
+            label: "In Gradle datagen you wrote",
+            lang: "text",
+            code: `@SubscribeEvent
+public static void gatherData(GatherDataEvent event) {
+    DataGenerator gen = event.getGenerator();
+    PackOutput out = gen.getPackOutput();
+    gen.addProvider(event.includeClient(), new ModBlockStateProvider(out, helper));
+    gen.addProvider(event.includeClient(), new ModItemModelProvider(out, helper));
+    gen.addProvider(event.includeClient(), new ModLangProvider(out, "en_us"));
+    gen.addProvider(event.includeServer(), new ModRecipeProvider(out, lookup));
+}`,
+          },
+          {
+            label: "In Marrow you write",
+            lang: "blood",
+            code: `namespace ember
+
+/// Packs manifest metadata, JSON assets, and the MCNT blob into one .clot image.
+pub fn build_pack_clot(
+    mcmeta_json: [u8],
+    relay_png: [u8],
+    mcnt_blob: [u8],
+    entry_count: u32,
+) -> Vec<u8> {
+    let clot: pack.ClotBuilder = pack.ClotBuilder.new()
+    // side = 2u8 means Both (client and server).
+    let _: u32 = clot.add_mod("ember", "0.1.0", 2u8, 0u64, 0u64)
+    let topo: [u16; 1] = [0u16]
+    clot.set_topo_order(topo)
+
+    clot.add_asset("pack.mcmeta", mcmeta_json)
+    clot.add_asset("assets/ember/textures/block/ember_relay.png", relay_png)
+    clot.set_section_bytes(pack.SECT_CONTENT_DEFS, entry_count, mcnt_blob)
+    clot.finish()
+}`,
+          },
+        ],
+      },
+      { type: "h2", id: "reg-cli", text: "4. Importing upstream assets and fusing packs" },
+      {
+        type: "p",
+        text: "When porting an MIT/BSD/Apache-2.0/CC0/Unlicense mod, `marrow import-assets` scans the archive through a ZIP firewall, checks the license deny-list, packs atlas PNGs plus standalone sprites, merges `lang`/`tags`/`data_maps`, and **automatically generates `assets/<ns>/items/<id>.json` for Minecraft `26.1.2`** whenever an upstream `1.21.1` archive omits it.",
+      },
+      {
+        type: "code",
+        tabs: [
+          {
+            label: "In Gradle you wrote",
+            lang: "shell",
+            code: `./gradlew runData
+./gradlew build
+# Often 30-90 s to boot Gradle, generate JSON, and zip the JAR.`,
+          },
+          {
+            label: "In Marrow you write",
+            lang: "shell",
+            code: `# Import verified upstream assets (36,114 entries across 5 packs in ~420 ms):
+marrow import-assets laserio ./laserio-upstream.zip -o ./laserio-assets.clot
+
+# Fuse a folder of Blood mods into one memory-mapped .clot (~0.6 ms for 200 mods):
+marrow fuse ./mods -o ./pack.clot
+
+# Verify all 16 sections and the BLAKE3-256 digest:
+marrow inspect ./pack.clot`,
+          },
+        ],
+        disclosureLabel: "What 26.1 items/*.json synthesis emits",
+        disclosureCode: {
+          lang: "json",
+          label: "assets/laserio/items/laser_node.json",
+          code: `{
+  "model": {
+    "type": "minecraft:model",
+    "model": "laserio:item/laser_node"
+  }
+}`,
+        },
+      },
+      { type: "h2", id: "reg-steps", text: "5. Migration steps" },
+      {
+        type: "steps",
+        steps: [
+          {
+            title: "Move block and item declarations into ContentPackBuilder",
+            text: "Write plain `BlockDef`, `ItemDef`, and `BlockShapeBox` values in Blood. Keep generated `MCNT` blobs deterministic and check them in `marrow test`.",
+          },
+          {
+            title: "Stop committing src/generated/resources",
+            text: "Pack compiled `MCNT`, `MLOC`, and asset files directly into `.clot` with `pack.ClotBuilder` or `marrow fuse`. Keep only source assets in Git.",
+          },
+          {
+            title: "Import permissive upstream assets with marrow import-assets",
+            text: "Run with `--inspect` first to review included counts, excluded files, and `THIRD_PARTY_LICENSES.md` attribution before building the `.clot`.",
+          },
+          {
+            title: "Let Minecraft 26.1 item defs generate automatically",
+            text: "Rely on the importer's automatic `assets/<ns>/items/<id>.json` emission instead of maintaining duplicate client item wrappers per Minecraft release.",
+          },
+        ],
+      },
+    ],
+  },
+];

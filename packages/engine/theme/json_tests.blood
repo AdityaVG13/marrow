@@ -1,0 +1,828 @@
+namespace theme
+
+// Unit, rejection, 256-case seeded fuzz (`0x6D6172726F77u64`), and zero-allocation
+// `@budget(max_heap_allocs: 0)` tests for `packages/engine/theme/json.blood`.
+
+priv const TJ_TEST_SEED: u64 = 0x6D6172726F77u64
+
+priv fn tj_expect_parse_err(raw: [u8]) -> Option<ThemeJsonError> {
+    try {
+        let _: ThemeOverride = parse_theme_override(raw)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+priv fn tj_expect_index_err(raw: [u8]) -> Option<ThemeJsonError> {
+    try {
+        let _: ThemeIndex = parse_theme_index(raw)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+priv fn tj_expect_hex_err(raw: [u8]) -> bool {
+    let err_opt: Option<ThemeJsonError> = try {
+        let _: u32 = parse_hex_color(raw)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    err_opt is .Some(ThemeJsonError.InvalidColor { .. })
+}
+
+priv fn tj_expect_resolve_err(reg: ThemeRegistry, id: str) -> Option<ThemeJsonError> {
+    try {
+        let _: ResolvedTheme = reg.resolve(id)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+priv fn tj_expect_register_err(mut reg: ThemeRegistry, id: str, raw: [u8]) -> Option<ThemeJsonError> {
+    try {
+        reg.register_json(id, raw)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+priv fn tj_try_parse_override(raw: [u8]) -> Result<ThemeOverride, ThemeJsonError> {
+    try {
+        .Ok(parse_theme_override(raw)?)
+    } catch {
+        e => .Err(e),
+    }
+}
+
+priv fn tj_hex_or_sentinel(raw: [u8]) -> u32 {
+    let res: Result<u32, ThemeJsonError> = try {
+        .Ok(parse_hex_color(raw)?)
+    } catch {
+        e => .Err(e),
+    }
+    match res {
+        .Ok(v) => v,
+        .Err(ThemeJsonError.InvalidColor { offset }) => 0xDEAD0000u32 | (offset & 0xFFFFu64).to_u32(),
+        .Err(_) => 1u32,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tj_zero_alloc_hex_parser_probe() -> u64 {
+    let acc: u64 = 0u64
+    acc += tj_hex_or_sentinel("#000000").to_u64()
+    acc += tj_hex_or_sentinel("#FFFFFF").to_u64()
+    acc += tj_hex_or_sentinel("#1a2b3c").to_u64()
+    acc += tj_hex_or_sentinel("#AbCdEf80").to_u64()
+    acc += tj_hex_or_sentinel("#100010F0").to_u64()
+    acc += tj_hex_or_sentinel("#12345600").to_u64()
+    // Error paths must also remain strictly zero-allocation.
+    acc += tj_hex_or_sentinel("").to_u64()
+    acc += tj_hex_or_sentinel("#").to_u64()
+    acc += tj_hex_or_sentinel("#FFF").to_u64()
+    acc += tj_hex_or_sentinel("112233").to_u64()
+    acc += tj_hex_or_sentinel("#12345").to_u64()
+    acc += tj_hex_or_sentinel("#1234567").to_u64()
+    acc += tj_hex_or_sentinel("#123456789").to_u64()
+    acc += tj_hex_or_sentinel("#12345G").to_u64()
+    acc += tj_hex_or_sentinel("#123456zz").to_u64()
+    acc += tj_hex_or_sentinel(" #112233").to_u64()
+    acc
+}
+
+priv fn tj_make_nested_json(depth: u64) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < depth {
+        if i == 0u64 {
+            b.push_str("{\"a\":")
+        } else {
+            b.push_byte('[')
+        }
+        i += 1u64
+    }
+    b.push_byte('1')
+    let j: u64 = depth
+    while j > 0u64 {
+        j -= 1u64
+        if j == 0u64 {
+            b.push_byte('}')
+        } else {
+            b.push_byte(']')
+        }
+    }
+    b.into_vec()
+}
+
+priv fn tj_make_padded_json(target_len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled<u8>(target_len, ' ')
+    out[0u64] = '{'
+    out[1u64] = '}'
+    out
+}
+
+priv fn tj_make_repeated_ascii(ch: u8, count: u64) -> str fails { std.Malformed } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.from_vec(Vec.filled<u8>(count, ch))
+    b.to_str()?
+}
+
+priv fn tj_is_ascii_hex(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn tj_oracle_valid_hex(raw: [u8]) -> bool {
+    let n: u64 = raw.len()
+    if n != 7u64 && n != 9u64 {
+        return false
+    }
+    if raw[0u64] != '#' {
+        return false
+    }
+    let i: u64 = 1u64
+    while i < n {
+        if !tj_is_ascii_hex(raw[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn tj_node_id(idx: u64) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("t:")
+    b.push_u64(idx)
+    try { b.to_str()? } catch { std.Malformed { .. } => "t:0" }
+}
+
+priv fn tj_make_theme_with_parent(parent_opt: Option<str>, slot_px: u64, accent_hex: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_byte('{')
+    let need_comma: bool = false
+    match parent_opt {
+        .Some(p) => {
+            b.push_str("\"parent\":\"")
+            b.push_str(p)
+            b.push_byte('"')
+            need_comma = true
+        },
+        .None => (),
+    }
+    if need_comma { b.push_byte(',') }
+    b.push_str("\"tokens\":{\"slot_px\":")
+    b.push_u64(slot_px)
+    b.push_str(",\"accent\":\"")
+    b.push_str(accent_hex)
+    b.push_str("\"}}")
+    try { b.to_str()? } catch { std.Malformed { .. } => "{}" }
+}
+
+priv fn tj_find_resolved_pos(xs: Vec<ResolvedTheme>, id: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i].id == id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+test "hex_color_parser_strict_and_zero_alloc" {
+    assert tj_zero_alloc_hex_parser_probe() > 0u64
+    assert parse_hex_color("#C6C6C6")? == 0xC6C6C6FFu32
+    assert parse_hex_color("#0a1b2c")? == 0x0A1B2CFFu32
+    assert parse_hex_color("#FFE0C860")? == 0xFFE0C860u32
+    assert parse_hex_color("#00000000")? == 0x00000000u32
+    assert parse_hex_color("#ffffffff")? == 0xFFFFFFFFu32
+
+    assert tj_expect_hex_err("")
+    assert tj_expect_hex_err("#")
+    assert tj_expect_hex_err("#ABC")
+    assert tj_expect_hex_err("#ABCD")
+    assert tj_expect_hex_err("#12345")
+    assert tj_expect_hex_err("#1234567")
+    assert tj_expect_hex_err("#123456789")
+    assert tj_expect_hex_err("AABBCC")
+    assert tj_expect_hex_err("AABBCCDD")
+    assert tj_expect_hex_err("#GGGGGG")
+    assert tj_expect_hex_err("#12345g")
+    assert tj_expect_hex_err("#123456/0")
+    assert tj_expect_hex_err("#123456:0")
+    assert tj_expect_hex_err("#123456@0")
+    assert tj_expect_hex_err("#123456`0")
+    assert tj_expect_hex_err(" #123456")
+    assert tj_expect_hex_err("#123456 ")
+    assert tj_expect_hex_err("0x123456")
+}
+
+test "builtin_themes_and_widget_keys" {
+    assert builtin_theme_tokens("marrow:light") == .Some(vanilla_light())
+    assert builtin_theme_tokens("marrow:vanilla_light") == .Some(vanilla_light())
+    assert builtin_theme_tokens("marrow:dark") == .Some(vanilla_dark())
+    assert builtin_theme_tokens("marrow:vanilla_dark") == .Some(vanilla_dark())
+    assert builtin_theme_tokens("marrow:high_contrast") == .Some(vanilla_high_contrast())
+    assert builtin_theme_tokens("marrow:vanilla_high_contrast") == .Some(vanilla_high_contrast())
+    assert builtin_theme_tokens("marrow:studio_dark") == .Some(studio_dark())
+    assert builtin_theme_tokens("marrow:studio") == .Some(studio_dark())
+    assert builtin_theme_tokens("marrow:studio_high_contrast") == .Some(studio_high_contrast())
+    assert builtin_theme_tokens("marrow:unknown") is .None
+    assert builtin_theme_tokens("") is .None
+    assert is_builtin_theme("marrow:dark")
+    assert !is_builtin_theme("mypack:copper_dark")
+
+    assert WIDGET_THEME_KEY_COUNT == 7u32
+    let keys: [WidgetThemeKey; 7] = [
+        .Panel, .Slot, .Button, .Tab, .Scrollbar, .TextField, .Tooltip,
+    ]
+    let i: u64 = 0u64
+    while i < 7u64 {
+        let k: WidgetThemeKey = keys[i]
+        assert parse_widget_theme_key(widget_theme_key_name(k)) == .Some(k)
+        i += 1u64
+    }
+    assert parse_widget_theme_key("unknown_widget") is .None
+    assert WidgetThemeOverride.empty().is_empty()
+}
+
+test "parse_spec_example_d_and_widgets" {
+    let raw: str = """
+    {
+      "parent": "marrow:vanilla_dark",
+      "tokens": {
+        "surface_bg": "#2B2420FF",
+        "bevel_light": "#6E5242FF",
+        "bevel_dark": "#191412FF",
+        "accent": "#C86D3B"
+      },
+      "widgets": {
+        "slot": { "idle_tint": "#D8C8BEFF", "hover_tint": "#FFE0C860" },
+        "button": {
+          "idle_tint": "#112233",
+          "hover_tint": "#223344",
+          "pressed_tint": "#334455",
+          "disabled_tint": "#445566",
+          "bg_color": "#55667788",
+          "border_color": "#99AABB",
+          "text_color": "#FFFFFF",
+          "sprite_idle": 5,
+          "sprite_hover": 6,
+          "sprite_pressed": 45,
+          "sprite_disabled": 4
+        },
+        "panel": { "bg_color": "#202020" },
+        "tooltip": { "border_color": "#FFAA0080" },
+        "custom:gauge": { "idle_tint": "#00FF00" }
+      },
+      "sprites": {
+        "panel": "mypack:textures/gui/copper_panel.png"
+      },
+      "$$schema": "https://marrowmc.com/schemas/theme.json"
+    }
+    """
+    let ov: ThemeOverride = parse_theme_override(raw)?
+    assert clone_theme_override(ov) == ov
+    assert ov.parent == .Some("marrow:vanilla_dark")
+    assert ov.tokens.count() == 4u32
+    assert ov.tokens.has_bit(TOK_BIT_SURFACE_BG)
+    assert ov.tokens.has_bit(TOK_BIT_BEVEL_LIGHT)
+    assert ov.tokens.has_bit(TOK_BIT_BEVEL_DARK)
+    assert ov.tokens.has_bit(TOK_BIT_ACCENT)
+    assert !ov.tokens.has_bit(TOK_BIT_SLOT_PX)
+    assert !ov.tokens.has_bit(99u32)
+
+    let merged: ThemeTokens = apply_theme_override(vanilla_dark(), ov)
+    assert merged.surface_bg == 0x2B2420FFu32
+    assert merged.bevel_light == 0x6E5242FFu32
+    assert merged.bevel_dark == 0x191412FFu32
+    assert merged.accent == 0xC86D3BFFu32
+    assert merged.text_primary == vanilla_dark().text_primary
+    assert apply_token_patch(studio_dark(), ThemeTokenPatch.empty()) == studio_dark()
+
+    let slot_w: WidgetThemeOverride = ov.widget(.Slot)
+    assert slot_w.idle_tint == .Some(0xD8C8BEFFu32)
+    assert slot_w.hover_tint == .Some(0xFFE0C860u32)
+    assert slot_w.disabled_tint is .None
+    assert !slot_w.is_empty()
+
+    let btn_w: WidgetThemeOverride = ov.widget(.Button)
+    assert btn_w.idle_tint == .Some(0x112233FFu32)
+    assert btn_w.hover_tint == .Some(0x223344FFu32)
+    assert btn_w.pressed_tint == .Some(0x334455FFu32)
+    assert btn_w.disabled_tint == .Some(0x445566FFu32)
+    assert btn_w.bg_color == .Some(0x55667788u32)
+    assert btn_w.border_color == .Some(0x99AABBFFu32)
+    assert btn_w.text_color == .Some(0xFFFFFFFFu32)
+    assert btn_w.sprite_idle == .Some(5u32)
+    assert btn_w.sprite_hover == .Some(6u32)
+    assert btn_w.sprite_pressed == .Some(45u32)
+    assert btn_w.sprite_disabled == .Some(4u32)
+
+    assert ov.widget(.Panel).bg_color == .Some(0x202020FFu32)
+    assert ov.widget(.Tooltip).border_color == .Some(0xFFAA0080u32)
+    assert ov.widget(.Scrollbar).is_empty()
+    assert ov.widget_by_name("custom:gauge") is .Some(_)
+    assert ov.widget_by_name("missing") is .None
+    assert ov.sprite_path("panel") == .Some("mypack:textures/gui/copper_panel.png")
+    assert ov.sprite_path("missing") is .None
+}
+
+test "parse_all_40_token_fields_distinct" {
+    let raw: str = """
+    {
+      "tokens": {
+        "surface_bg": "#01020304",
+        "surface_1": "#05060708",
+        "surface_2": "#090A0B0C",
+        "surface_3": "#0D0E0F10",
+        "bevel_light": "#11121314",
+        "bevel_dark": "#15161718",
+        "border_outer": "#191A1B1C",
+        "border_inner": "#1D1E1F20",
+        "border_focus": "#21222324",
+        "text_primary": "#25262728",
+        "text_secondary": "#292A2B2C",
+        "text_muted": "#2D2E2F30",
+        "text_disabled": "#31323334",
+        "text_shadow": "#35363738",
+        "accent": "#393A3B3C",
+        "accent_hover": "#3D3E3F40",
+        "accent_text": "#41424344",
+        "success": "#45464748",
+        "warning": "#494A4B4C",
+        "danger": "#4D4E4F50",
+        "slot_bg": "#51525354",
+        "slot_hover": "#55565758",
+        "slot_bevel_dark": "#595A5B5C",
+        "slot_bevel_light": "#5D5E5F60",
+        "tooltip_bg": "#61626364",
+        "tooltip_border_top": "#65666768",
+        "tooltip_border_bottom": "#696A6B6C",
+        "gauge_energy": "#6D6E6F70",
+        "gauge_heat": "#71727374",
+        "gauge_water": "#75767778",
+        "gauge_steam": "#797A7B",
+        "radius_sm": 1,
+        "radius_md": 2,
+        "radius_lg": 3,
+        "slot_px": 24,
+        "pad_sm": 5,
+        "pad_md": 6,
+        "pad_lg": 7,
+        "row_h": 30,
+        "use_bevels": false
+      }
+    }
+    """
+    let ov: ThemeOverride = parse_theme_override(raw)?
+    assert ov.tokens.count() == THEME_TOKEN_FIELD_COUNT
+    assert !ov.tokens.is_empty()
+    let t: ThemeTokens = apply_theme_override(vanilla_light(), ov)
+    assert t.surface_bg == 0x01020304u32
+    assert t.surface_1 == 0x05060708u32
+    assert t.surface_2 == 0x090A0B0Cu32
+    assert t.surface_3 == 0x0D0E0F10u32
+    assert t.bevel_light == 0x11121314u32
+    assert t.bevel_dark == 0x15161718u32
+    assert t.border_outer == 0x191A1B1Cu32
+    assert t.border_inner == 0x1D1E1F20u32
+    assert t.border_focus == 0x21222324u32
+    assert t.text_primary == 0x25262728u32
+    assert t.text_secondary == 0x292A2B2Cu32
+    assert t.text_muted == 0x2D2E2F30u32
+    assert t.text_disabled == 0x31323334u32
+    assert t.text_shadow == 0x35363738u32
+    assert t.accent == 0x393A3B3Cu32
+    assert t.accent_hover == 0x3D3E3F40u32
+    assert t.accent_text == 0x41424344u32
+    assert t.success == 0x45464748u32
+    assert t.warning == 0x494A4B4Cu32
+    assert t.danger == 0x4D4E4F50u32
+    assert t.slot_bg == 0x51525354u32
+    assert t.slot_hover == 0x55565758u32
+    assert t.slot_bevel_dark == 0x595A5B5Cu32
+    assert t.slot_bevel_light == 0x5D5E5F60u32
+    assert t.tooltip_bg == 0x61626364u32
+    assert t.tooltip_border_top == 0x65666768u32
+    assert t.tooltip_border_bottom == 0x696A6B6Cu32
+    assert t.gauge_energy == 0x6D6E6F70u32
+    assert t.gauge_heat == 0x71727374u32
+    assert t.gauge_water == 0x75767778u32
+    assert t.gauge_steam == 0x797A7BFFu32
+    assert t.radius_sm == 1u8
+    assert t.radius_md == 2u8
+    assert t.radius_lg == 3u8
+    assert t.slot_px == 24u8
+    assert t.pad_sm == 5u8
+    assert t.pad_md == 6u8
+    assert t.pad_lg == 7u8
+    assert t.row_h == 30u8
+    assert !t.use_bevels
+
+    // Escaped `#` inside JSON string still parses strictly.
+    let esc_ov: ThemeOverride = parse_theme_override("{\"tokens\":{\"accent\":\"\\u0023112233\",\"use_bevels\":true}}")?
+    assert esc_ov.tokens.count() == 2u32
+    assert apply_theme_override(studio_dark(), esc_ov).accent == 0x112233FFu32
+    assert apply_theme_override(studio_dark(), esc_ov).use_bevels
+
+    // Boundary u8 values 0 and 255.
+    let edge_ov: ThemeOverride = parse_theme_override("{\"tokens\":{\"slot_px\":0,\"row_h\":255}}")?
+    let et: ThemeTokens = apply_theme_override(vanilla_light(), edge_ov)
+    assert et.slot_px == 0u8 && et.row_h == 255u8
+}
+
+test "parse_strict_validation_and_limits" {
+    // Empty and non-object roots.
+    assert tj_expect_parse_err("") is .Some(ThemeJsonError.InvalidJson { .. })
+    assert tj_expect_parse_err("   \t\r\n ") is .Some(ThemeJsonError.InvalidJson { .. })
+    assert tj_expect_parse_err("[]") is .Some(ThemeJsonError.InvalidType { .. })
+    assert tj_expect_parse_err("null") is .Some(ThemeJsonError.InvalidType { .. })
+    assert tj_expect_parse_err("true") is .Some(ThemeJsonError.InvalidType { .. })
+    assert tj_expect_parse_err("42") is .Some(ThemeJsonError.InvalidType { .. })
+    assert tj_expect_parse_err("\"hi\"") is .Some(ThemeJsonError.InvalidType { .. })
+
+    // Trailing garbage vs allowed RFC 8259 whitespace.
+    assert tj_expect_parse_err("  {} \n\t\r ") is .None
+    assert tj_expect_parse_err("{}x") is .Some(ThemeJsonError.TrailingData { .. })
+    assert tj_expect_parse_err("{}{}") is .Some(ThemeJsonError.TrailingData { .. })
+    assert tj_expect_parse_err("{} 123") is .Some(ThemeJsonError.TrailingData { .. })
+    assert tj_expect_parse_err("{} ,") is .Some(ThemeJsonError.TrailingData { .. })
+    assert tj_expect_parse_err("{\"a\":1,}") is .Some(ThemeJsonError.InvalidJson { .. })
+    assert tj_expect_parse_err("{") is .Some(ThemeJsonError.InvalidJson { .. })
+
+    // Size cap: exact 64 KiB passes, 64 KiB + 1 fails.
+    let exact_cap: Vec<u8> = tj_make_padded_json(THEME_JSON_MAX_BYTES)
+    assert tj_expect_parse_err(exact_cap.view_of()) is .None
+    let over_cap: Vec<u8> = tj_make_padded_json(THEME_JSON_MAX_BYTES + 1u64)
+    assert tj_expect_parse_err(over_cap.view_of()) == .Some(ThemeJsonError.TooLarge { len: 65537u64 })
+
+    // ID and path length bounds (128 / 256).
+    let id128: str = tj_make_repeated_ascii('a', THEME_MAX_ID_BYTES)?
+    let id129: str = tj_make_repeated_ascii('a', THEME_MAX_ID_BYTES + 1u64)?
+    assert tj_expect_parse_err("{\"parent\":\"$id128\"}") is .None
+    assert tj_expect_parse_err("{\"parent\":\"$id129\"}") is .Some(ThemeJsonError.InvalidValue { .. })
+    let p256: str = tj_make_repeated_ascii('p', THEME_MAX_PATH_BYTES)?
+    let p257: str = tj_make_repeated_ascii('p', THEME_MAX_PATH_BYTES + 1u64)?
+    assert tj_expect_parse_err("{\"sprites\":{\"k\":\"$p256\"}}") is .None
+    assert tj_expect_parse_err("{\"sprites\":{\"k\":\"$p257\"}}") is .Some(ThemeJsonError.InvalidValue { .. })
+
+    // Depth cap: 16 passes, 17 fails.
+    let d16: Vec<u8> = tj_make_nested_json(16u64)
+    assert tj_expect_parse_err(d16.view_of()) is .None
+    let d17: Vec<u8> = tj_make_nested_json(17u64)
+    assert tj_expect_parse_err(d17.view_of()) is .Some(ThemeJsonError.DepthExceeded { .. })
+    let d32: Vec<u8> = tj_make_nested_json(32u64)
+    assert tj_expect_parse_err(d32.view_of()) is .Some(ThemeJsonError.DepthExceeded { .. })
+
+    // Invalid UTF-8 bytes and unpaired UTF-16 surrogate escapes.
+    let bad_utf8: [u8; 7] = ['{', '"', 'a', '"', ':', 0xFFu8, '}']
+    assert tj_expect_parse_err(bad_utf8) is .Some(ThemeJsonError.InvalidUtf8 { .. })
+    let bad_str_utf8: [u8; 10] = ['{', '"', 'a', '"', ':', '"', 0xC3u8, 0x28u8, '"', '}']
+    assert tj_expect_parse_err(bad_str_utf8) is .Some(ThemeJsonError.InvalidUtf8 { .. })
+    assert tj_expect_parse_err("{\"note\":\"\\uD800\"}") is .Some(ThemeJsonError.InvalidUtf8 { .. })
+    assert tj_expect_parse_err("{\"note\":\"\\uDC00\"}") is .Some(ThemeJsonError.InvalidUtf8 { .. })
+    assert tj_expect_parse_err("{\"note\":\"\\uDC00\\uD800\"}") is .Some(ThemeJsonError.InvalidUtf8 { .. })
+    // Valid surrogate pair passes.
+    assert tj_expect_parse_err("{\"note\":\"\\uD83D\\uDE00\"}") is .None
+
+    // UTF-8 BOM is rejected by strict RFC 8259.
+    let bom: [u8; 5] = [0xEFu8, 0xBBu8, 0xBFu8, '{', '}']
+    assert tj_expect_parse_err(bom) is .Some(ThemeJsonError.InvalidJson { .. })
+
+    // Field types, bounds, colors, and duplicates (including escaped key collisions).
+    assert tj_expect_parse_err("{\"parent\":123}") is .Some(ThemeJsonError.InvalidType { .. })
+    assert tj_expect_parse_err("{\"parent\":null}") is .Some(ThemeJsonError.InvalidType { .. })
+    assert tj_expect_parse_err("{\"parent\":\"\"}") is .Some(ThemeJsonError.InvalidValue { .. })
+    assert tj_expect_parse_err("{\"parent\":\"a\",\"parent\":\"b\"}") is .Some(ThemeJsonError.DuplicateKey { .. })
+    assert tj_expect_parse_err("{\"parent\":\"a\",\"\\u0070arent\":\"b\"}") is .Some(ThemeJsonError.DuplicateKey { .. })
+    assert tj_expect_parse_err("{\"tokens\":[]}") is .Some(ThemeJsonError.InvalidType { .. })
+    assert tj_expect_parse_err("{\"tokens\":{},\"tokens\":{}}") is .Some(ThemeJsonError.DuplicateKey { .. })
+    assert tj_expect_parse_err("{\"tokens\":{\"accent\":\"112233\"}}") is .Some(ThemeJsonError.InvalidColor { .. })
+    assert tj_expect_parse_err("{\"tokens\":{\"accent\":\"#12345\"}}") is .Some(ThemeJsonError.InvalidColor { .. })
+    assert tj_expect_parse_err("{\"tokens\":{\"accent\":123}}") is .Some(ThemeJsonError.InvalidType { .. })
+    assert tj_expect_parse_err("{\"tokens\":{\"accent\":\"\\u002312\"}}") is .Some(ThemeJsonError.InvalidColor { .. })
+    assert tj_expect_parse_err("{\"tokens\":{\"accent\":\"#111111\",\"accent\":\"#222222\"}}") is .Some(ThemeJsonError.DuplicateKey { .. })
+    assert tj_expect_parse_err("{\"tokens\":{\"accent\":\"#111111\",\"\\u0061ccent\":\"#222222\"}}") is .Some(ThemeJsonError.DuplicateKey { .. })
+    assert tj_expect_parse_err("{\"tokens\":{\"slot_px\":-1}}") is .Some(ThemeJsonError.InvalidValue { .. })
+    assert tj_expect_parse_err("{\"tokens\":{\"slot_px\":256}}") is .Some(ThemeJsonError.InvalidValue { .. })
+    assert tj_expect_parse_err("{\"tokens\":{\"slot_px\":18.0}}") is .Some(ThemeJsonError.InvalidValue { .. })
+    assert tj_expect_parse_err("{\"tokens\":{\"slot_px\":1e1}}") is .Some(ThemeJsonError.InvalidValue { .. })
+    assert tj_expect_parse_err("{\"tokens\":{\"slot_px\":\"18\"}}") is .Some(ThemeJsonError.InvalidType { .. })
+    assert tj_expect_parse_err("{\"tokens\":{\"use_bevels\":1}}") is .Some(ThemeJsonError.InvalidType { .. })
+    assert tj_expect_parse_err("{\"tokens\":{\"use_bevels\":\"true\"}}") is .Some(ThemeJsonError.InvalidType { .. })
+    assert tj_expect_parse_err("{\"widgets\":[]}") is .Some(ThemeJsonError.InvalidType { .. })
+    assert tj_expect_parse_err("{\"widgets\":{\"\":{}}}") is .Some(ThemeJsonError.InvalidValue { .. })
+    assert tj_expect_parse_err("{\"widgets\":{\"slot\":42}}") is .Some(ThemeJsonError.InvalidType { .. })
+    assert tj_expect_parse_err("{\"widgets\":{\"slot\":{},\"slot\":{}}}") is .Some(ThemeJsonError.DuplicateKey { .. })
+    assert tj_expect_parse_err("{\"widgets\":{\"slot\":{},\"\\u0073lot\":{}}}") is .Some(ThemeJsonError.DuplicateKey { .. })
+    assert tj_expect_parse_err("{\"widgets\":{\"slot\":{\"sprite_idle\":-1}}}") is .Some(ThemeJsonError.InvalidValue { .. })
+    assert tj_expect_parse_err("{\"widgets\":{\"slot\":{\"sprite_idle\":4294967296}}}") is .Some(ThemeJsonError.InvalidValue { .. })
+    assert tj_expect_parse_err("{\"widgets\":{\"slot\":{\"idle_tint\":\"#111111\",\"idle_tint\":\"#222222\"}}}") is .Some(ThemeJsonError.DuplicateKey { .. })
+    assert tj_expect_parse_err("{\"sprites\":{\"\":{\"x\":\"y\"}}}") is .Some(ThemeJsonError.InvalidValue { .. })
+    assert tj_expect_parse_err("{\"sprites\":{\"a\":\"\"}}") is .Some(ThemeJsonError.InvalidValue { .. })
+    assert tj_expect_parse_err("{\"sprites\":{\"a\":\"x\",\"a\":\"y\"}}") is .Some(ThemeJsonError.DuplicateKey { .. })
+    assert tj_expect_parse_err("{\"sprites\":1}") is .Some(ThemeJsonError.InvalidType { .. })
+}
+
+test "registry_inheritance_cycles_depth_and_kahn" {
+    let reg: ThemeRegistry = ThemeRegistry.new()
+    assert reg.is_empty()
+    assert reg.len() == 0u64
+    assert reg.theme_gen == 0u32
+    assert reg.contains("marrow:dark")
+    assert !reg.contains("mypack:base")
+
+    // Cannot overwrite built-in or empty IDs.
+    assert tj_expect_register_err(mut reg, "marrow:dark", "{}") is .Some(ThemeJsonError.InvalidValue { .. })
+    assert tj_expect_register_err(mut reg, "", "{}") is .Some(ThemeJsonError.InvalidValue { .. })
+    assert reg.theme_gen == 0u32
+
+    // Multi-hop inheritance merges tokens, widget fields, and sprites in ancestor-to-child order.
+    reg.register_json(
+        "pack:base",
+        "{\"parent\":\"marrow:dark\",\"tokens\":{\"accent\":\"#AA0000\",\"slot_px\":20},\"widgets\":{\"slot\":{\"idle_tint\":\"#111111\",\"hover_tint\":\"#222222\"}},\"sprites\":{\"a\":\"p:a\",\"b\":\"p:b\"}}",
+    )?
+    reg.register_json(
+        "pack:mid",
+        "{\"parent\":\"pack:base\",\"tokens\":{\"accent\":\"#00AA00\"},\"widgets\":{\"slot\":{\"hover_tint\":\"#333333\"},\"button\":{\"text_color\":\"#EEEEEE\"}},\"sprites\":{\"b\":\"p:b2\"}}",
+    )?
+    reg.register_json(
+        "pack:leaf",
+        "{\"parent\":\"pack:mid\",\"tokens\":{\"row_h\":24,\"use_bevels\":false}}",
+    )?
+    assert reg.len() == 3u64
+    assert reg.theme_gen == 3u32
+
+    let res: ResolvedTheme = reg.resolve("pack:leaf")?
+    assert clone_resolved_theme(res) == res
+    assert res.depth == 3u64
+    assert res.tokens.surface_bg == vanilla_dark().surface_bg
+    assert res.tokens.slot_px == 20u8
+    assert res.tokens.accent == 0x00AA00FFu32
+    assert res.tokens.row_h == 24u8
+    assert !res.tokens.use_bevels
+    assert res.widget(.Slot).idle_tint == .Some(0x111111FFu32)
+    assert res.widget(.Slot).hover_tint == .Some(0x333333FFu32)
+    assert res.widget(.Button).text_color == .Some(0xEEEEEEFFu32)
+    assert res.sprite_path("a") == .Some("p:a")
+    assert res.sprite_path("b") == .Some("p:b2")
+
+    // Built-in resolves at depth 0; omitted parent defaults to vanilla_light().
+    let bi: ResolvedTheme = reg.resolve("marrow:high_contrast")?
+    assert bi.depth == 0u64
+    assert bi.tokens == vanilla_high_contrast()
+    reg.register_json("pack:noparent", "{\"tokens\":{\"accent\":\"#123456\"}}")?
+    let np: ResolvedTheme = reg.resolve("pack:noparent")?
+    assert np.depth == 1u64
+    assert np.tokens.surface_bg == vanilla_light().surface_bg
+    assert np.tokens.accent == 0x123456FFu32
+
+    // Unknown theme and unknown parent.
+    assert tj_expect_resolve_err(reg, "pack:does_not_exist") == .Some(ThemeJsonError.ThemeNotFound)
+    reg.register_json("pack:orphan", "{\"parent\":\"pack:missing\"}")?
+    assert tj_expect_resolve_err(reg, "pack:orphan") == .Some(ThemeJsonError.UnknownParent)
+
+    // Cycles: self-loop, 2-cycle, tail into cycle.
+    reg.register_json("cyc:self", "{\"parent\":\"cyc:self\"}")?
+    reg.register_json("cyc:a", "{\"parent\":\"cyc:b\"}")?
+    reg.register_json("cyc:b", "{\"parent\":\"cyc:a\"}")?
+    reg.register_json("cyc:tail", "{\"parent\":\"cyc:a\"}")?
+    assert tj_expect_resolve_err(reg, "cyc:self") == .Some(ThemeJsonError.ParentCycle)
+    assert tj_expect_resolve_err(reg, "cyc:a") == .Some(ThemeJsonError.ParentCycle)
+    assert tj_expect_resolve_err(reg, "cyc:b") == .Some(ThemeJsonError.ParentCycle)
+    assert tj_expect_resolve_err(reg, "cyc:tail") == .Some(ThemeJsonError.ParentCycle)
+
+    // Kahn resolve_all keeps all 4 valid themes and isolates all 5 broken ones.
+    let rep: ThemeResolveReport = reg.resolve_all()
+    assert rep.resolved.len() == 4u64
+    assert rep.errors.len() == 5u64
+
+    // Exact MAX_PARENT_DEPTH (8) boundary: depth 8 succeeds, depth 9 fails.
+    let chain_reg: ThemeRegistry = ThemeRegistry.new()
+    let ci: u64 = 1u64
+    while ci <= 9u64 {
+        let p: Option<str> = if ci == 1u64 { .Some("marrow:dark") } else { .Some(tj_node_id(ci - 1u64)) }
+        let js: str = tj_make_theme_with_parent(p, 10u64 + ci, "#AABBCC")
+        chain_reg.register_json(tj_node_id(ci), js)?
+        ci += 1u64
+    }
+    let r8: ResolvedTheme = chain_reg.resolve(tj_node_id(8u64))?
+    assert r8.depth == 8u64
+    assert r8.tokens.slot_px == 18u8
+    assert tj_expect_resolve_err(chain_reg, tj_node_id(9u64)) == .Some(ThemeJsonError.ParentDepthExceeded)
+    let crep: ThemeResolveReport = chain_reg.resolve_all()
+    assert crep.resolved.len() == 8u64
+    assert crep.errors.len() == 1u64
+    assert crep.errors[0u64].id == tj_node_id(9u64)
+    assert crep.errors[0u64].error == ThemeJsonError.ParentDepthExceeded
+
+    // Cycle of length 10 (> MAX_PARENT_DEPTH) still reports ParentCycle, not ParentDepthExceeded.
+    let big_cyc: ThemeRegistry = ThemeRegistry.new()
+    let ki: u64 = 0u64
+    while ki < 10u64 {
+        let next: u64 = (ki + 1u64) % 10u64
+        let js: str = tj_make_theme_with_parent(.Some(tj_node_id(next)), 18u64, "#112233")
+        big_cyc.register_json(tj_node_id(ki), js)?
+        ki += 1u64
+    }
+    assert tj_expect_resolve_err(big_cyc, tj_node_id(0u64)) == .Some(ThemeJsonError.ParentCycle)
+}
+
+test "theme_index_and_screen_mappings" {
+    let idx_raw: str = """
+    {
+      "copper_dark": "mypack:copper_dark",
+      "iron_light": "mypack:iron_light",
+      "screens": {
+        "mekanism:crusher": "copper_dark",
+        "jei:overlay": "marrow:dark"
+      }
+    }
+    """
+    let idx: ThemeIndex = parse_theme_index(idx_raw)?
+    assert idx.themes.len() == 2u64
+    assert idx.screens.len() == 2u64
+    assert idx.themes[0u64].id == "copper_dark"
+    assert idx.themes[0u64].path == "mypack:copper_dark"
+
+    let reg: ThemeRegistry = ThemeRegistry.new()
+    reg.register_json("copper_dark", "{\"parent\":\"marrow:dark\",\"tokens\":{\"accent\":\"#C86D3B\"}}")?
+    reg.apply_index_screens(idx)?
+    assert reg.screen_theme("mekanism:crusher") == .Some("copper_dark")
+    assert reg.screen_theme("unmapped") is .None
+
+    let sc: ResolvedTheme = reg.resolve_screen("mekanism:crusher", "marrow:light")?
+    assert sc.id == "copper_dark"
+    assert sc.tokens.accent == 0xC86D3BFFu32
+
+    let fb: ResolvedTheme = reg.resolve_screen("unmapped", "marrow:light")?
+    assert fb.id == "marrow:light"
+
+    // Replace existing theme and screen mapping, remove, and clear.
+    let gen_before: u32 = reg.theme_gen
+    reg.register_json("copper_dark", "{\"parent\":\"marrow:light\",\"tokens\":{\"accent\":\"#112233\"}}")?
+    assert reg.theme_gen == gen_before + 1u32
+    assert reg.len() == 1u64
+    reg.set_screen_theme("mekanism:crusher", "marrow:dark")?
+    assert reg.screen_theme("mekanism:crusher") == .Some("marrow:dark")
+    assert reg.remove("copper_dark")
+    assert !reg.remove("copper_dark")
+    reg.clear()
+    assert reg.is_empty()
+    assert reg.screen_theme("mekanism:crusher") is .None
+
+    // Index rejection cases.
+    assert tj_expect_index_err("{\"screens\":1}") is .Some(ThemeJsonError.InvalidType { .. })
+    assert tj_expect_index_err("{\"screens\":{},\"screens\":{}}") is .Some(ThemeJsonError.DuplicateKey { .. })
+    assert tj_expect_index_err("{\"screens\":{\"a\":\"x\",\"a\":\"y\"}}") is .Some(ThemeJsonError.DuplicateKey { .. })
+    assert tj_expect_index_err("{\"screens\":{\"a\":123}}") is .Some(ThemeJsonError.InvalidType { .. })
+    assert tj_expect_index_err("{\"marrow:dark\":\"mypack:x\"}") is .Some(ThemeJsonError.InvalidValue { .. })
+    assert tj_expect_index_err("{\"a\":\"x\",\"a\":\"y\"}") is .Some(ThemeJsonError.DuplicateKey { .. })
+    assert tj_expect_index_err("{\"a\":\"\"}") is .Some(ThemeJsonError.InvalidValue { .. })
+    assert tj_expect_index_err("{} trail") is .Some(ThemeJsonError.TrailingData { .. })
+}
+
+test "fuzz_256_theme_json_hex_and_registry" {
+    let rng: std.rand.Rng = std.rand.seeded(TJ_TEST_SEED)
+    let seed_json: [u8] = "{\"parent\":\"marrow:dark\",\"tokens\":{\"accent\":\"#C86D3BFF\",\"slot_px\":18,\"use_bevels\":true},\"widgets\":{\"slot\":{\"idle_tint\":\"#AABBCC\"}}}"
+    let parsed_ok_count: u64 = 0u64
+
+    let c: u64 = 0u64
+    while c < 256u64 {
+        // 1. Hex color fuzz against oracle.
+        let hlen: u64 = rng.below(12u64)
+        let hbuf: Vec<u8> = Vec.with_capacity<u8>(hlen)
+        let hi: u64 = 0u64
+        while hi < hlen {
+            let pick: u64 = rng.below(4u64)
+            let ch: u8 = if hi == 0u64 && pick < 3u64 {
+                '#'
+            } else if pick == 0u64 {
+                '0' + rng.below(10u64).to_u8()
+            } else if pick == 1u64 {
+                'a' + rng.below(6u64).to_u8()
+            } else if pick == 2u64 {
+                'A' + rng.below(6u64).to_u8()
+            } else {
+                rng.below(128u64).to_u8()
+            }
+            hbuf.push(ch)
+            hi += 1u64
+        }
+        let oracle_ok: bool = tj_oracle_valid_hex(hbuf.view_of())
+        let actual_ok: bool = !tj_expect_hex_err(hbuf.view_of())
+        assert oracle_ok == actual_ok
+
+        // 2. ThemeOverride JSON fuzz (arbitrary bytes + mutated valid JSON + index fuzz).
+        let mode: u64 = c % 4u64
+        let buf: Vec<u8> = Vec.new<u8>()
+        if mode == 0u64 {
+            let n: u64 = rng.below(192u64)
+            let bi: u64 = 0u64
+            while bi < n {
+                buf.push(rng.below(256u64).to_u8())
+                bi += 1u64
+            }
+        } else if mode == 1u64 {
+            buf.push_bytes(seed_json)
+            let flips: u64 = 1u64 + rng.below(6u64)
+            let fi: u64 = 0u64
+            while fi < flips && buf.len() > 0u64 {
+                let pos: u64 = rng.below(buf.len())
+                buf[pos] = rng.below(256u64).to_u8()
+                fi += 1u64
+            }
+        } else if mode == 2u64 {
+            let cut: u64 = rng.below(seed_json.len() + 1u64)
+            buf.push_bytes(seed_json[0u64..cut])
+            if rng.below(2u64) == 0u64 {
+                buf.push_bytes(" \"extra\"")
+            }
+        } else {
+            let d: u64 = 1u64 + rng.below(24u64)
+            buf = tj_make_nested_json(d)
+        }
+        match tj_try_parse_override(buf.view_of()) {
+            .Ok(ov) => {
+                parsed_ok_count += 1u64
+                if ov.parent is .Some(p) {
+                    assert p.len() > 0u64 && p.len() <= THEME_MAX_ID_BYTES
+                }
+                assert (ov.tokens.mask >> 40u64) == 0u64
+                let wi: u64 = 0u64
+                while wi < ov.widgets.len() {
+                    assert ov.widgets[wi].key.len() > 0u64
+                    wi += 1u64
+                }
+                let _: ThemeTokens = apply_theme_override(vanilla_dark(), ov)
+            },
+            .Err(_) => (),
+        }
+        let _: Option<ThemeJsonError> = tj_expect_index_err(buf.view_of())
+
+        // 3. Registry inheritance graph differential check: resolve_all vs direct resolve.
+        let reg: ThemeRegistry = ThemeRegistry.new()
+        let nodes: u64 = 1u64 + rng.below(12u64)
+        let parents: Vec<Option<str>> = Vec.with_capacity<Option<str>>(nodes)
+        let ni: u64 = 0u64
+        while ni < nodes {
+            let choice: u64 = rng.below(nodes + 5u64)
+            let parent: Option<str> = if choice == nodes {
+                .None
+            } else if choice == nodes + 1u64 {
+                .Some("marrow:light")
+            } else if choice == nodes + 2u64 {
+                .Some("marrow:dark")
+            } else if choice == nodes + 3u64 {
+                .Some("marrow:high_contrast")
+            } else if choice == nodes + 4u64 {
+                .Some("missing:parent")
+            } else {
+                .Some(tj_node_id(choice))
+            }
+            let js: str = tj_make_theme_with_parent(parent, 12u64 + ni, "#112233")
+            reg.register_json(tj_node_id(ni), js)?
+            parents.push(parent)
+            ni += 1u64
+        }
+        let rep: ThemeResolveReport = reg.resolve_all()
+        assert rep.resolved.len() + rep.errors.len() == nodes
+        let ri: u64 = 0u64
+        while ri < rep.resolved.len() {
+            assert rep.resolved[ri].depth >= 1u64 && rep.resolved[ri].depth <= MAX_PARENT_DEPTH
+            let direct: ResolvedTheme = reg.resolve(rep.resolved[ri].id)?
+            assert direct == rep.resolved[ri]
+            ri += 1u64
+        }
+        // Verify topological order: every custom parent of a resolved node precedes it.
+        let ti: u64 = 0u64
+        while ti < nodes {
+            if tj_find_resolved_pos(rep.resolved, tj_node_id(ti)) is .Some(child_pos) {
+                if parents[ti] is .Some(pid) {
+                    if !is_builtin_theme(pid) {
+                        let p_pos_opt: Option<u64> = tj_find_resolved_pos(rep.resolved, pid)
+                        assert p_pos_opt is .Some(_)
+                        if p_pos_opt is .Some(p_pos) {
+                            assert p_pos < child_pos
+                        }
+                    }
+                }
+            }
+            ti += 1u64
+        }
+        let ei: u64 = 0u64
+        while ei < rep.errors.len() {
+            let direct_err: Option<ThemeJsonError> = tj_expect_resolve_err(reg, rep.errors[ei].id)
+            assert direct_err == .Some(rep.errors[ei].error)
+            ei += 1u64
+        }
+
+        c += 1u64
+    }
+    assert parsed_ok_count > 0u64
+}
