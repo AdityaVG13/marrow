@@ -712,6 +712,23 @@ priv struct RtAgentMouseSample {
     pub buttons: u32
 }
 
+@derive(Copy, Eq)
+priv struct RtStagedIconReg {
+    pub key: u64
+    pub slot: u16
+    pub owner_key: u64
+    pub slot_gen: u64
+    pub uv: ui.ItemIconUv
+}
+
+@derive(Copy, Eq)
+priv enum RtMigrateStatus {
+    Skipped
+    Published
+    Deferred
+    Failed
+}
+
 priv struct RtGlAux {
     pub icon_atlas: gpu.ItemIconAtlas
     pub icon_baker: gpu.IconBaker
@@ -729,6 +746,25 @@ priv struct RtGlAux {
     pub mmdl_gens: [u64; 16]
     /// Pure-Blood VFS asset and model-chain icon index (`.png`, `.json`, plus `MCNT` fluid/chemical tints).
     pub icon_vfs: gpu.IconVfsIndex
+    /// Maps canonical `xxh64("assets/<ns>/models/<rel>.json", 0)` to its `models/marrow_fallback/` asset hash.
+    pub icon_vfs_fb_hashes: Map<u64, u64>
+    /// Canonical `owner_key` currently occupying each linear `icon_atlas` slot (`0` when empty).
+    pub icon_slot_owners: Vec<u64>
+    /// Last-observed `ItemIconAtlas.slot_gen` for each tracked linear `icon_atlas` slot.
+    pub icon_slot_gens: Vec<u64>
+    /// Last-observed `ItemIconAtlas.eviction_gen` for O(1) eviction detection.
+    pub icon_eviction_gen: u64
+    /// Linear `icon_atlas` slots whose owner changed or cleared and must be invalidated in `UiContext`.
+    pub icon_evicted_slots: Vec<u16>
+    /// Staged owned-to-array migration waiting to publish before the next frame emits UI draws.
+    pub pending_migrate_ready: bool
+    pub pending_migrate_tex: u32
+    pub pending_migrate_atlas_gen: u32
+    pub pending_migrate_eviction_gen: u64
+    pub pending_migrate_src_seq: u64
+    pub pending_migrate_src_slots: u64
+    pub pending_migrate_src_gen: u32
+    pub pending_migrate_regs: Vec<RtStagedIconReg>
     pub tile_scratch: Vec<u8>
     pub mc_font_warned: bool
     pub clot_bmod_slot: [u32; 16]
@@ -792,6 +828,19 @@ priv fn RtGlAux.new() -> RtGlAux {
         mmdl_lens: [0u64; 16],
         mmdl_gens: [0u64; 16],
         icon_vfs: gpu.IconVfsIndex.new(),
+        icon_vfs_fb_hashes: Map.new<u64, u64>(),
+        icon_slot_owners: Vec.new<u64>(),
+        icon_slot_gens: Vec.new<u64>(),
+        icon_eviction_gen: 0u64,
+        icon_evicted_slots: Vec.new<u16>(),
+        pending_migrate_ready: false,
+        pending_migrate_tex: 0u32,
+        pending_migrate_atlas_gen: 0u32,
+        pending_migrate_eviction_gen: 0u64,
+        pending_migrate_src_seq: 0u64,
+        pending_migrate_src_slots: 0u64,
+        pending_migrate_src_gen: 0u32,
+        pending_migrate_regs: Vec.new<RtStagedIconReg>(),
         tile_scratch: Vec.new<u8>(),
         mc_font_warned: false,
         clot_bmod_slot: [NO_ACTIVE_MOD_SLOT; 16],
@@ -834,12 +883,33 @@ priv fn rt_gl_aux_ensure_slot() -> u64 needs { RtC } {
 
 priv fn rt_gl_aux_clear_vfs_index(mut aux: RtGlAux) {
     gpu.IconVfsIndex.clear(mut aux.icon_vfs)
+    aux.icon_vfs_fb_hashes.clear()
+}
+
+priv fn rt_gl_aux_clear_slot_tracking(mut aux: RtGlAux) {
+    aux.icon_slot_owners.clear()
+    aux.icon_slot_gens.clear()
+    aux.icon_evicted_slots.clear()
+    aux.icon_eviction_gen = gpu.ItemIconAtlas.eviction_gen(aux.icon_atlas)
+}
+
+priv fn rt_gl_aux_clear_pending_migrate(mut aux: RtGlAux) {
+    aux.pending_migrate_ready = false
+    aux.pending_migrate_tex = 0u32
+    aux.pending_migrate_atlas_gen = 0u32
+    aux.pending_migrate_eviction_gen = 0u64
+    aux.pending_migrate_src_seq = 0u64
+    aux.pending_migrate_src_slots = 0u64
+    aux.pending_migrate_src_gen = 0u32
+    aux.pending_migrate_regs.clear()
 }
 
 priv fn rt_gl_aux_reset_cpu(mut aux: RtGlAux) {
     gpu.IconBaker.clear_queue(mut aux.icon_baker)
     gpu.IconBaker.clear_missing_cache(mut aux.icon_baker)
     gpu.ItemIconAtlas.clear_all(mut aux.icon_atlas)
+    rt_gl_aux_clear_slot_tracking(mut aux)
+    rt_gl_aux_clear_pending_migrate(mut aux)
     gpu.HudFbo.invalidate(mut aux.hud_fbo)
     gpu.Batch3D.clear(mut aux.batch3d)
     aux.icon_atlas_bound = false
@@ -910,6 +980,8 @@ priv fn rt_gl_aux_invalidate_icons() needs { RtC } {
     let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
     defer std.hot.box_put<RtGlAux>(h, move aux)
     gpu.ItemIconAtlas.clear_all(mut aux.icon_atlas)
+    rt_gl_aux_clear_slot_tracking(mut aux)
+    rt_gl_aux_clear_pending_migrate(mut aux)
     gpu.IconBaker.clear_missing_cache(mut aux.icon_baker)
     aux.mmdl_dirty = true
     aux.icon_migrate_blocked = false
@@ -1800,6 +1872,20 @@ priv fn rt_gl_aux_index_slot_vfs_icons(
                     }
                     let path_hash: u64 = std.bytes.load_u64_le(hash8, 0u64)
                     gpu.IconVfsIndex.insert_path(mut aux.icon_vfs, path_slice, path_hash)
+                    if rt_bytes_ends_with(path_slice, ".json") {
+                        if rt_gl_aux_marrow_fallback_canonical_path(path_slice) is .Some(canon_path) {
+                            let cb: [u8] = canon_path
+                            if cb.len() <= RT_VFS_ICON_MAX_PATH_BYTES {
+                                let ch: u64 = prim.id_hash_full(cb)
+                                if ch != 0u64 {
+                                    if aux.icon_vfs_fb_hashes.lookup(ch) is .None {
+                                        aux.icon_vfs_fb_hashes.insert(ch, path_hash)
+                                    }
+                                    gpu.IconVfsIndex.insert_path(mut aux.icon_vfs, cb, ch)
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1911,6 +1997,107 @@ priv fn rt_gl_aux_sync_mmdl(mut aux: RtGlAux, core: RuntimeCore) needs { sys.Sys
     }
 }
 
+priv fn rt_gl_aux_marrow_fallback_canonical_path(raw: [u8]) -> Option<str> {
+    if raw.len() < 38u64
+        || !rt_bytes_starts_with(raw, 0u64, "assets/")
+        || !rt_bytes_ends_with(raw, ".json")
+    {
+        return .None
+    }
+    let ns_end: u64 = 7u64
+    let end_no_ext: u64 = raw.len() - 5u64
+    while ns_end < end_no_ext && raw[ns_end] != '/' {
+        ns_end += 1u64
+    }
+    if ns_end <= 7u64 || !rt_bytes_starts_with(raw, ns_end, "/models/marrow_fallback/") {
+        return .None
+    }
+    let rel_start: u64 = ns_end + 24u64
+    if rel_start >= end_no_ext {
+        return .None
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len() - 16u64)
+    out.push_bytes(raw[0u64..(ns_end + 8u64)])
+    out.push_bytes(raw[rel_start..raw.len()])
+    .Some(bytes_to_str(out.view_of()))
+}
+
+priv fn rt_gl_aux_sync_eviction_gens(mut aux: RtGlAux) {
+    let cur_ev: u64 = gpu.ItemIconAtlas.eviction_gen(aux.icon_atlas)
+    if cur_ev == aux.icon_eviction_gen {
+        return
+    }
+    aux.icon_eviction_gen = cur_ev
+    let n: u64 = aux.icon_slot_owners.len()
+    let i: u64 = 0u64
+    while i < n {
+        if aux.icon_slot_owners[i] != 0u64 {
+            let slot: u16 = i.to_u16()
+            let cur_sg: u64 = gpu.ItemIconAtlas.slot_gen(aux.icon_atlas, slot)
+            if i >= aux.icon_slot_gens.len() || aux.icon_slot_gens[i] != cur_sg {
+                aux.icon_evicted_slots.push(slot)
+                aux.icon_slot_owners[i] = 0u64
+                if i < aux.icon_slot_gens.len() {
+                    aux.icon_slot_gens[i] = cur_sg
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn rt_gl_aux_note_slot_owner(mut aux: RtGlAux, slot: u16, owner_key: u64, force_evict: bool) {
+    let su: u64 = slot.to_u64()
+    let cap: u64 = aux.icon_atlas.capacity.to_u64()
+    let need: u64 = if cap > su + 1u64 { cap } else { su + 1u64 }
+    while aux.icon_slot_owners.len() < need {
+        aux.icon_slot_owners.push(0u64)
+        aux.icon_slot_gens.push(0u64)
+    }
+    let prev: u64 = aux.icon_slot_owners[su]
+    let prev_sg: u64 = aux.icon_slot_gens[su]
+    let cur_sg: u64 = gpu.ItemIconAtlas.slot_gen(aux.icon_atlas, slot)
+    if force_evict || (prev != 0u64 && (prev != owner_key || prev_sg != cur_sg)) {
+        aux.icon_evicted_slots.push(slot)
+    }
+    aux.icon_slot_owners[su] = owner_key
+    aux.icon_slot_gens[su] = cur_sg
+}
+
+priv fn rt_gl_aux_clear_slot_owner(mut aux: RtGlAux, slot: u16) {
+    let su: u64 = slot.to_u64()
+    let cur_sg: u64 = gpu.ItemIconAtlas.slot_gen(aux.icon_atlas, slot)
+    if su < aux.icon_slot_owners.len() {
+        if aux.icon_slot_owners[su] != 0u64 {
+            aux.icon_evicted_slots.push(slot)
+        }
+        aux.icon_slot_owners[su] = 0u64
+        if su < aux.icon_slot_gens.len() {
+            aux.icon_slot_gens[su] = cur_sg
+        }
+    } else {
+        aux.icon_evicted_slots.push(slot)
+    }
+}
+
+priv fn rt_gl_aux_flush_evicted_slots(mut aux: RtGlAux, mut ctx: ui.UiContext) {
+    rt_gl_aux_sync_eviction_gens(mut aux)
+    if aux.icon_evicted_slots.len() == 0u64 {
+        return
+    }
+    let bound_here: bool = !ctx.item_array_owned
+        && aux.icon_atlas.tex_array != 0u32
+        && ctx.item_array_tex == aux.icon_atlas.tex_array
+    if bound_here {
+        let i: u64 = 0u64
+        while i < aux.icon_evicted_slots.len() {
+            ui.invalidate_item_icon_uv_slot(mut ctx, aux.icon_evicted_slots[i])
+            i += 1u64
+        }
+    }
+    aux.icon_evicted_slots.clear()
+}
+
 priv fn rt_gl_aux_copy_vfs_asset(core: RuntimeCore, path_hash: u64) -> Option<Vec<u8>> needs { sys.SysC } {
     if path_hash == 0u64 {
         return .None
@@ -1928,6 +2115,176 @@ priv fn rt_gl_aux_copy_vfs_asset(core: RuntimeCore, path_hash: u64) -> Option<Ve
     .Some(move buf)
 }
 
+priv fn rt_gl_aux_copy_vfs_model_or_fallback(
+    aux: RtGlAux,
+    core: RuntimeCore,
+    path_hash: u64,
+) -> Option<Vec<u8>> needs { sys.SysC } {
+    if aux.icon_vfs_fb_hashes.lookup(path_hash) is .Some(fb_hash) {
+        if rt_gl_aux_copy_vfs_asset(core, fb_hash) is .Some(fb_bytes) {
+            return .Some(move fb_bytes)
+        }
+    }
+    rt_gl_aux_copy_vfs_asset(core, path_hash)
+}
+
+priv fn rt_gl_aux_vanilla_tex_ref_key(raw: str) -> u64 {
+    let b: [u8] = raw
+    let sub_start: u64 = if rt_bytes_starts_with(b, 0u64, "minecraft:item/") {
+        15u64
+    } else if rt_bytes_starts_with(b, 0u64, "minecraft:block/") {
+        16u64
+    } else {
+        return 0u64
+    }
+    let sub_end: u64 = if rt_bytes_ends_with(b, ".png") { b.len() - 4u64 } else { b.len() }
+    if sub_end <= sub_start {
+        return 0u64
+    }
+    let sub: [u8] = b[sub_start..sub_end]
+    if !prim.is_safe_rel_path(sub) {
+        return 0u64
+    }
+    let mc: [u8] = "minecraft"
+    prim.id_hash(mc, sub)
+}
+
+priv fn rt_gl_aux_json_cur_str_opt(cur: std.json.Cursor) -> Option<str> {
+    try {
+        if cur.kind()? is .Str {
+            .Some(cur.as_str()?)
+        } else {
+            .None
+        }
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn rt_gl_aux_read_json_tex_str(cur: std.json.Cursor) -> str {
+    if rt_gl_aux_json_cur_str_opt(cur) is .Some(s) {
+        return s
+    }
+    let k: std.json.Kind = try { cur.kind()? } catch { std.json.Bad { .. } => return "" }
+    if k is .Object {
+        let it: std.json.Cursor = cur
+        loop {
+            let f_opt: Option<std.json.Field> = try { it.next_field()? } catch { std.json.Bad { .. } => break }
+            match f_opt {
+                .None => break,
+                .Some(f) => {
+                    if f.key_eq("sprite") {
+                        if rt_gl_aux_json_cur_str_opt(f.value) is .Some(sv) {
+                            return sv
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ""
+}
+
+priv fn rt_gl_aux_extract_vanilla_tex_key(json_bytes: [u8]) -> u64 {
+    if json_bytes.len() == 0u64 {
+        return 0u64
+    }
+    let root: std.json.Cursor = std.json.Cursor.new(json_bytes)
+    let rk: std.json.Kind = try { root.kind()? } catch { std.json.Bad { .. } => return 0u64 }
+    if !(rk is .Object) {
+        return 0u64
+    }
+    let best_key: u64 = 0u64
+    let best_rank: u8 = 0u8
+    loop {
+        let f_opt: Option<std.json.Field> = try { root.next_field()? } catch { std.json.Bad { .. } => break }
+        match f_opt {
+            .None => break,
+            .Some(f) => {
+                if !f.key_eq("textures") {
+                    continue
+                }
+                let tk: std.json.Kind = try { f.value.kind()? } catch { std.json.Bad { .. } => continue }
+                if !(tk is .Object) {
+                    continue
+                }
+                let tit: std.json.Cursor = f.value
+                loop {
+                    let tf_opt: Option<std.json.Field> = try { tit.next_field()? } catch { std.json.Bad { .. } => break }
+                    match tf_opt {
+                        .None => break,
+                        .Some(tf) => {
+                            let ref_s: str = rt_gl_aux_read_json_tex_str(tf.value)
+                            let vk: u64 = rt_gl_aux_vanilla_tex_ref_key(ref_s)
+                            if vk == 0u64 {
+                                continue
+                            }
+                            let rank: u8 = if tf.key_eq("layer0") {
+                                4u8
+                            } else if tf.key_eq("all") || tf.key_eq("front") {
+                                3u8
+                            } else if tf.key_eq("particle") || tf.key_eq("0") || tf.key_eq("texture") || tf.key_eq("side") || tf.key_eq("top") {
+                                2u8
+                            } else {
+                                1u8
+                            }
+                            if rank > best_rank {
+                                best_rank = rank
+                                best_key = vk
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    best_key
+}
+
+priv fn rt_gl_aux_try_alias_vanilla_icon(
+    aux: RtGlAux,
+    core: RuntimeCore,
+    mut ctx: ui.UiContext,
+    req_key: u64,
+    use_array: bool,
+) -> bool needs { sys.SysC } {
+    if req_key == 0u64 {
+        return false
+    }
+    let .Some(ent) = gpu.IconVfsIndex.lookup_id(aux.icon_vfs, req_key) else {
+        return false
+    }
+    if std.bytes.eq(ent.ns, "minecraft") {
+        return false
+    }
+    let vkey: u64 = 0u64
+    let item_p: str = "assets/${ent.ns}/models/item/${ent.id}.json"
+    if rt_gl_aux_copy_vfs_model_or_fallback(aux, core, prim.id_hash_full(item_p)) is .Some(ib) {
+        vkey = rt_gl_aux_extract_vanilla_tex_key(ib.view_of())
+    }
+    if vkey == 0u64 {
+        let blk_p: str = "assets/${ent.ns}/models/block/${ent.id}.json"
+        if rt_gl_aux_copy_vfs_model_or_fallback(aux, core, prim.id_hash_full(blk_p)) is .Some(bb) {
+            vkey = rt_gl_aux_extract_vanilla_tex_key(bb.view_of())
+        }
+    }
+    if vkey == 0u64 {
+        return false
+    }
+    if use_array {
+        if ui.lookup_item_icon_uv_layer(ctx, vkey) is .Some(vuv) {
+            if gpu.ItemIconAtlas.get_entry(aux.icon_atlas, vkey) is .Some(ve) {
+                ui.register_item_icon_uv_slot(mut ctx, req_key, ve.slot, vkey, vuv.layer, vuv.u0, vuv.v0, vuv.u1, vuv.v1)
+                return true
+            }
+        }
+    } else if ctx.icon_slots.lookup(vkey) is .Some(vs) {
+        ui.register_icon_slot(mut ctx, req_key, vs)
+        return true
+    }
+    false
+}
+
 priv fn rt_gl_aux_try_bake_vfs_icon(
     mut aux: RtGlAux,
     core: RuntimeCore,
@@ -1941,7 +2298,7 @@ priv fn rt_gl_aux_try_bake_vfs_icon(
         steps += 1u32
         match gpu.IconResolveSession.next_step(mut sess, aux.icon_vfs) {
             .NeedAsset { path: _, path_hash } => {
-                if rt_gl_aux_copy_vfs_asset(core, path_hash) is .Some(asset_bytes) {
+                if rt_gl_aux_copy_vfs_model_or_fallback(aux, core, path_hash) is .Some(asset_bytes) {
                     gpu.IconResolveSession.supply_asset(mut sess, asset_bytes.view_of())
                 } else {
                     gpu.IconResolveSession.supply_asset(mut sess, empty)
@@ -1981,6 +2338,7 @@ priv fn rt_gl_aux_try_bake_vfs_icon(
     } else {
         Vec.new<u8>()
     }
+    let ev_before: u64 = gpu.ItemIconAtlas.eviction_gen(aux.icon_atlas)
     let entry: gpu.IconAtlasEntry = gpu.IconBaker.bake_resolved_into_array_slot(
         mut aux.icon_baker,
         mut aux.icon_atlas,
@@ -1992,8 +2350,11 @@ priv fn rt_gl_aux_try_bake_vfs_icon(
         side_png.view_of(),
         front_png.view_of(),
     )
+    let did_evict: bool = gpu.ItemIconAtlas.eviction_gen(aux.icon_atlas) != ev_before
+    rt_gl_aux_note_slot_owner(mut aux, entry.slot, key, did_evict)
     if aux.icon_baker.last_baked_was_missing {
         let _removed: bool = gpu.ItemIconAtlas.remove_entry(mut aux.icon_atlas, key)
+        rt_gl_aux_clear_slot_owner(mut aux, entry.slot)
         return .None
     }
     .Some(entry)
@@ -2060,7 +2421,7 @@ priv fn rt_gl_aux_publish_fbo_icon(
 ) needs { gl_api.GlDispatch } {
     if use_array {
         let (u0, v0, u1, v1): (u16, u16, u16, u16) = gpu.IconAtlasEntry.uv_u16(entry, aux.icon_atlas.grid)
-        ui.register_item_icon_uv_layer(mut ctx, key, entry.tex_layer, u0, v0, u1, v1)
+        ui.register_item_icon_uv_slot(mut ctx, key, entry.slot, key, entry.tex_layer, u0, v0, u1, v1)
     } else if aux.icon_baker.fbo != 0u32 {
         let px: Vec<u8> = Vec.filled<u8>(gpu.ICON_BAKE_BYTES, 0u8)
         let read_rc: i32 = gl_api.GlDispatch.read_pixels_sync(
@@ -2106,6 +2467,8 @@ priv fn rt_gl_aux_sync_icon_invalidation(mut aux: RtGlAux, core: RuntimeCore, sr
     if src_atlas_tex != 0u32 && aux.last_terrain_atlas_tex != src_atlas_tex {
         if aux.last_terrain_atlas_tex != 0u32 || aux.icon_atlas.used > 0u16 {
             gpu.ItemIconAtlas.clear_all(mut aux.icon_atlas)
+            rt_gl_aux_clear_slot_tracking(mut aux)
+            rt_gl_aux_clear_pending_migrate(mut aux)
         }
         aux.last_terrain_atlas_tex = src_atlas_tex
     }
@@ -2114,113 +2477,345 @@ priv fn rt_gl_aux_sync_icon_invalidation(mut aux: RtGlAux, core: RuntimeCore, sr
         gpu.IconBaker.clear_missing_cache(mut aux.icon_baker)
         if aux.icon_atlas.used > 0u16 {
             gpu.ItemIconAtlas.clear_all(mut aux.icon_atlas)
+            rt_gl_aux_clear_slot_tracking(mut aux)
+            rt_gl_aux_clear_pending_migrate(mut aux)
         }
     }
+}
+
+priv fn rt_gl_aux_can_upload_tile(aux: RtGlAux) -> bool needs { sys.SysC } {
+    if !aux.icon_atlas.gpu_ready || aux.icon_atlas.tex_array == 0u32 {
+        return false
+    }
+    let tp: u32 = gpu.icon_sanitize_tile_px(aux.icon_atlas.tile_px)
+    if tp != ui.ITEM_ICON_CELL {
+        return false
+    }
+    let empty: [u8; 0] = []
+    if sys.SysC.msys_gl_vendor_info(mut empty) >= 0i32 {
+        return true
+    }
+    aux.icon_baker.color_tex != 0u32
+        && aux.icon_baker.fbo != 0u32
+        && tp.to_i32() == gpu.ICON_BAKE_SIZE
+}
+
+priv fn rt_gl_aux_can_swap_array_tex_now(ctx: ui.UiContext, tex_array: u32) -> bool {
+    !ui.has_pending_item_draws(ctx)
+        || ctx.item_array_tex == 0u32
+        || ctx.item_array_tex == tex_array
+}
+
+priv fn rt_gl_aux_pending_migrate_matches(aux: RtGlAux, ctx: ui.UiContext) -> bool {
+    let hdr_ok: bool = aux.pending_migrate_ready
+        && aux.icon_atlas.gpu_ready
+        && aux.icon_atlas.tex_array != 0u32
+        && aux.icon_atlas.tex_array == aux.pending_migrate_tex
+        && aux.icon_atlas.generation == aux.pending_migrate_atlas_gen
+        && gpu.ItemIconAtlas.eviction_gen(aux.icon_atlas) == aux.pending_migrate_eviction_gen
+        && rt_gl_aux_wants_owned_icon_migration(ctx)
+        && rt_gl_aux_can_bind_array_atlas(ctx, aux.icon_atlas.tex_array)
+        && ui.item_icon_mutation_seq(ctx) == aux.pending_migrate_src_seq
+        && ctx.icon_slots.len() == aux.pending_migrate_src_slots
+        && ctx.item_sheet_gen == aux.pending_migrate_src_gen
+    if !hdr_ok {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < aux.pending_migrate_regs.len() {
+        let r: RtStagedIconReg = aux.pending_migrate_regs[i]
+        if gpu.ItemIconAtlas.slot_gen(aux.icon_atlas, r.slot) != r.slot_gen {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn rt_gl_aux_commit_migration_to_ui(
+    mut aux: RtGlAux,
+    mut ctx: ui.UiContext,
+    regs: [RtStagedIconReg],
+) {
+    let gen: u32 = rt_gl_aux_next_ui_gen(ctx.item_sheet_gen, aux.icon_atlas.generation)
+    ui.set_item_array_tex(mut ctx, aux.icon_atlas.tex_array, gen)
+    aux.icon_evicted_slots.clear()
+    aux.icon_eviction_gen = gpu.ItemIconAtlas.eviction_gen(aux.icon_atlas)
+    let i: u64 = 0u64
+    while i < regs.len() {
+        let r: RtStagedIconReg = regs[i]
+        ui.register_item_icon_uv_slot(mut ctx, r.key, r.slot, r.owner_key, r.uv.layer, r.uv.u0, r.uv.v0, r.uv.u1, r.uv.v1)
+        i += 1u64
+    }
+    aux.icon_atlas_bound = true
+    aux.icon_sheet_gen = aux.icon_atlas.generation
+    aux.icon_migrate_blocked = false
+    aux.icon_migrate_blocked_slots = 0u64
+    aux.icon_migrate_blocked_gen = 0u32
+}
+
+priv fn rt_gl_aux_try_publish_pending_migration(mut aux: RtGlAux, mut ctx: ui.UiContext) -> bool {
+    if !aux.pending_migrate_ready {
+        return false
+    }
+    if !rt_gl_aux_pending_migrate_matches(aux, ctx) {
+        rt_gl_aux_clear_pending_migrate(mut aux)
+        return false
+    }
+    let regs: Vec<RtStagedIconReg> = std.mem.replace<Vec<RtStagedIconReg>>(
+        mut aux.pending_migrate_regs,
+        Vec.new<RtStagedIconReg>(),
+    )
+    rt_gl_aux_clear_pending_migrate(mut aux)
+    rt_gl_aux_commit_migration_to_ui(mut aux, mut ctx, regs.view_of())
+    true
+}
+
+priv fn rt_gl_aux_block_migrate(mut aux: RtGlAux, ctx: ui.UiContext) {
+    aux.icon_migrate_blocked = true
+    aux.icon_migrate_blocked_slots = ctx.icon_slots.len()
+    aux.icon_migrate_blocked_gen = ctx.item_sheet_gen
 }
 
 priv fn rt_gl_aux_migrate_owned_icons_to_array(
     mut aux: RtGlAux,
     mut ctx: ui.UiContext,
-) -> bool needs { sys.SysC, gl_api.GlDispatch } {
+    defer_publish: bool,
+) -> RtMigrateStatus needs { sys.SysC, gl_api.GlDispatch } {
     if !aux.icon_atlas.gpu_ready || aux.icon_atlas.tex_array == 0u32 || !rt_gl_aux_wants_owned_icon_migration(ctx) {
-        return false
+        return .Skipped
+    }
+    if aux.pending_migrate_ready {
+        if rt_gl_aux_pending_migrate_matches(aux, ctx) {
+            if defer_publish {
+                return .Deferred
+            }
+            if rt_gl_aux_try_publish_pending_migration(mut aux, mut ctx) {
+                return .Published
+            }
+        } else {
+            rt_gl_aux_clear_pending_migrate(mut aux)
+        }
     }
     let pairs: Vec<(u64, u16)> = ui.owned_icon_slot_pairs(ctx)
     if pairs.len() != ctx.icon_slots.len() {
-        aux.icon_migrate_blocked = true
-        aux.icon_migrate_blocked_slots = ctx.icon_slots.len()
-        aux.icon_migrate_blocked_gen = ctx.item_sheet_gen
-        return false
+        rt_gl_aux_block_migrate(mut aux, ctx)
+        return .Failed
     }
     let cap_u64: u64 = aux.icon_atlas.capacity.to_u64()
     if cap_u64 == 0u64 {
-        return false
+        return .Skipped
     }
     let slots_total: u64 = ui.ITEM_ATLAS_SLOTS.to_u64()
     let slot_seen: Vec<bool> = Vec.filled<bool>(slots_total, false)
-    let unique_slots: u64 = 0u64
+    let unique_items: Vec<(u64, u16)> = Vec.new<(u64, u16)>()
     let pi: u64 = 0u64
     while pi < pairs.len() {
-        let s: u64 = pairs[pi].1.to_u64()
+        let (key, slot): (u64, u16) = pairs[pi]
+        let s: u64 = slot.to_u64()
         if s >= slots_total {
-            return false
+            return .Failed
         }
         if !slot_seen[s] {
             slot_seen[s] = true
-            unique_slots += 1u64
+            unique_items.push((key, slot))
         }
         pi += 1u64
     }
+    let unique_slots: u64 = unique_items.len()
     if unique_slots > cap_u64 {
-        aux.icon_migrate_blocked = true
-        aux.icon_migrate_blocked_slots = ctx.icon_slots.len()
-        aux.icon_migrate_blocked_gen = ctx.item_sheet_gen
-        return false
+        rt_gl_aux_block_migrate(mut aux, ctx)
+        return .Failed
     }
     let pending_map: Vec<i32> = ui.build_owned_icon_pending_map(ctx)
-    let empty_uv: ui.ItemIconUv = ui.ItemIconUv { layer: 0u8, u0: 0u16, v0: 0u16, u1: 0u16, v1: 0u16 }
-    let slot_done: Vec<bool> = Vec.filled<bool>(slots_total, false)
-    let slot_uv: Vec<ui.ItemIconUv> = Vec.filled<ui.ItemIconUv>(slots_total, empty_uv)
-    let inserted_keys: Vec<u64> = Vec.with_capacity<u64>(unique_slots)
     let need_bytes: u64 = (ui.ITEM_ICON_CELL * ui.ITEM_ICON_CELL * 4u32).to_u64()
     if aux.tile_scratch.len() < need_bytes {
         aux.tile_scratch = Vec.filled<u8>(need_bytes, 0u8)
     }
     let tile_buf: Vec<u8> = std.mem.replace<Vec<u8>>(mut aux.tile_scratch, Vec.new<u8>())
+
+    // Stage 1: validate every owned tile read and GL upload readiness before mutating `icon_atlas`.
+    let vi: u64 = 0u64
+    let reads_ok: bool = true
+    while vi < unique_slots {
+        let (_k, slot): (u64, u16) = unique_items[vi]
+        if !ui.read_owned_icon_rgba8(ctx, slot, pending_map.view_of(), mut tile_buf.view_of_mut()) {
+            reads_ok = false
+            break
+        }
+        vi += 1u64
+    }
+    if !reads_ok || !rt_gl_aux_can_upload_tile(aux) {
+        aux.tile_scratch = move tile_buf
+        rt_gl_aux_block_migrate(mut aux, ctx)
+        return .Failed
+    }
+
+    // Stage 2: partition unique icons into inserts vs existing-hit overwrites so overwrites
+    // run last and neither pixels nor `pending_bake` state mutate if an earlier upload fails.
+    let inserts: Vec<(u64, u16)> = Vec.new<(u64, u16)>()
+    let overwrites: Vec<(u64, u16)> = Vec.new<(u64, u16)>()
+    let part_i: u64 = 0u64
+    while part_i < unique_slots {
+        let (key, slot): (u64, u16) = unique_items[part_i]
+        if gpu.ItemIconAtlas.get_entry(aux.icon_atlas, key) is .Some(_) {
+            overwrites.push((key, slot))
+        } else {
+            inserts.push((key, slot))
+        }
+        part_i += 1u64
+    }
+
+    let empty_uv: ui.ItemIconUv = ui.ItemIconUv { layer: 0u8, u0: 0u16, v0: 0u16, u1: 0u16, v1: 0u16 }
+    let slot_uv: Vec<ui.ItemIconUv> = Vec.filled<ui.ItemIconUv>(slots_total, empty_uv)
+    let slot_atlas_slot: Vec<u16> = Vec.filled<u16>(slots_total, 0u16)
+    let slot_owner_key: Vec<u64> = Vec.filled<u64>(slots_total, 0u64)
+    let inserted_keys: Vec<(u64, u16)> = Vec.with_capacity<(u64, u16)>(inserts.len())
+    let touched_overwrites: Vec<(u64, u16)> = Vec.with_capacity<(u64, u16)>(overwrites.len())
+    let evicted_slots_local: Vec<u16> = Vec.new<u16>()
     let ok: bool = true
-    let ui_i: u64 = 0u64
-    while ui_i < pairs.len() {
-        let (key, slot): (u64, u16) = pairs[ui_i]
+
+    // Upload new inserts first (non-evicting slots are allocated before LRU victims).
+    let ii: u64 = 0u64
+    while ii < inserts.len() {
+        let (key, slot): (u64, u16) = inserts[ii]
         let su: u64 = slot.to_u64()
-        if !slot_done[su] {
-            if !ui.read_owned_icon_rgba8(ctx, slot, pending_map.view_of(), mut tile_buf.view_of_mut()) {
-                ok = false
-                break
-            }
-            let (entry, was_hit): (gpu.IconAtlasEntry, bool) = gpu.ItemIconAtlas.touch_entry(mut aux.icon_atlas, key)
-            let uploaded: bool = rt_gl_aux_upload_tile_to_array(aux, entry, key, tile_buf.view_of()[0u64..need_bytes])
-            gpu.ItemIconAtlas.mark_slot_baked(mut aux.icon_atlas, entry.slot)
-            if !uploaded {
-                if !was_hit {
-                    let _rm: bool = gpu.ItemIconAtlas.remove_entry(mut aux.icon_atlas, key)
+        let _r: bool = ui.read_owned_icon_rgba8(ctx, slot, pending_map.view_of(), mut tile_buf.view_of_mut())
+        let (entry, was_hit, evicted): (gpu.IconAtlasEntry, bool, Option<u64>) =
+            gpu.ItemIconAtlas.touch_entry_evicting(mut aux.icon_atlas, key)
+        if evicted is .Some(_) {
+            evicted_slots_local.push(entry.slot)
+        }
+        if !was_hit {
+            inserted_keys.push((key, entry.slot))
+        }
+        if !rt_gl_aux_upload_tile_to_array(aux, entry, key, tile_buf.view_of()[0u64..need_bytes]) {
+            ok = false
+            break
+        }
+        let (u0, v0, u1, v1): (u16, u16, u16, u16) = gpu.IconAtlasEntry.uv_u16(entry, aux.icon_atlas.grid)
+        slot_uv[su] = ui.ItemIconUv { layer: entry.tex_layer, u0, v0, u1, v1 }
+        slot_atlas_slot[su] = entry.slot
+        slot_owner_key[su] = key
+        ii += 1u64
+    }
+
+    // Upload existing-hit overwrites last, deferring `touch_entry` and `mark_slot_baked` until commit.
+    if ok {
+        let oi: u64 = 0u64
+        while oi < overwrites.len() {
+            let (key, slot): (u64, u16) = overwrites[oi]
+            let su: u64 = slot.to_u64()
+            let _r: bool = ui.read_owned_icon_rgba8(ctx, slot, pending_map.view_of(), mut tile_buf.view_of_mut())
+            let entry: gpu.IconAtlasEntry = gpu.IconAtlasEntry.empty()
+            if gpu.ItemIconAtlas.get_entry(aux.icon_atlas, key) is .Some(existing) {
+                entry = existing
+                touched_overwrites.push((key, entry.slot))
+            } else {
+                let (e_new, was_hit, evicted): (gpu.IconAtlasEntry, bool, Option<u64>) =
+                    gpu.ItemIconAtlas.touch_entry_evicting(mut aux.icon_atlas, key)
+                if evicted is .Some(_) {
+                    evicted_slots_local.push(e_new.slot)
                 }
+                if !was_hit {
+                    inserted_keys.push((key, e_new.slot))
+                } else {
+                    touched_overwrites.push((key, e_new.slot))
+                }
+                entry = e_new
+            }
+            if !rt_gl_aux_upload_tile_to_array(aux, entry, key, tile_buf.view_of()[0u64..need_bytes]) {
                 ok = false
                 break
-            }
-            if !was_hit {
-                inserted_keys.push(key)
             }
             let (u0, v0, u1, v1): (u16, u16, u16, u16) = gpu.IconAtlasEntry.uv_u16(entry, aux.icon_atlas.grid)
             slot_uv[su] = ui.ItemIconUv { layer: entry.tex_layer, u0, v0, u1, v1 }
-            slot_done[su] = true
+            slot_atlas_slot[su] = entry.slot
+            slot_owner_key[su] = key
+            oi += 1u64
         }
-        ui_i += 1u64
     }
     aux.tile_scratch = move tile_buf
+
     if !ok {
         let ri: u64 = 0u64
         while ri < inserted_keys.len() {
-            let _rm: bool = gpu.ItemIconAtlas.remove_entry(mut aux.icon_atlas, inserted_keys[ri])
+            let (ik, islot): (u64, u16) = inserted_keys[ri]
+            let _rm: bool = gpu.ItemIconAtlas.remove_entry(mut aux.icon_atlas, ik)
+            rt_gl_aux_clear_slot_owner(mut aux, islot)
             ri += 1u64
         }
-        aux.icon_migrate_blocked = true
-        aux.icon_migrate_blocked_slots = ctx.icon_slots.len()
-        aux.icon_migrate_blocked_gen = ctx.item_sheet_gen
-        return false
+        let wi: u64 = 0u64
+        while wi < touched_overwrites.len() {
+            let (wk, wslot): (u64, u16) = touched_overwrites[wi]
+            let _rm: bool = gpu.ItemIconAtlas.remove_entry(mut aux.icon_atlas, wk)
+            rt_gl_aux_clear_slot_owner(mut aux, wslot)
+            wi += 1u64
+        }
+        let ei: u64 = 0u64
+        while ei < evicted_slots_local.len() {
+            rt_gl_aux_clear_slot_owner(mut aux, evicted_slots_local[ei])
+            ei += 1u64
+        }
+        rt_gl_aux_flush_evicted_slots(mut aux, mut ctx)
+        rt_gl_aux_block_migrate(mut aux, ctx)
+        return .Failed
     }
-    let gen: u32 = rt_gl_aux_next_ui_gen(ctx.item_sheet_gen, aux.icon_atlas.generation)
-    ui.set_item_array_tex(mut ctx, aux.icon_atlas.tex_array, gen)
+
+    // Commit: promote touched overwrites, mark all migrated slots baked, and update slot ownership.
+    let ci: u64 = 0u64
+    while ci < touched_overwrites.len() {
+        let (wk, _wslot): (u64, u16) = touched_overwrites[ci]
+        let (_e, _h): (gpu.IconAtlasEntry, bool) = gpu.ItemIconAtlas.touch_entry(mut aux.icon_atlas, wk)
+        ci += 1u64
+    }
+    let ei2: u64 = 0u64
+    while ei2 < evicted_slots_local.len() {
+        aux.icon_evicted_slots.push(evicted_slots_local[ei2])
+        ei2 += 1u64
+    }
+    let ui_k: u64 = 0u64
+    while ui_k < unique_slots {
+        let (_k, slot): (u64, u16) = unique_items[ui_k]
+        let su: u64 = slot.to_u64()
+        let aslot: u16 = slot_atlas_slot[su]
+        let okey: u64 = slot_owner_key[su]
+        gpu.ItemIconAtlas.mark_slot_baked(mut aux.icon_atlas, aslot)
+        rt_gl_aux_note_slot_owner(mut aux, aslot, okey, false)
+        ui_k += 1u64
+    }
+
+    let regs: Vec<RtStagedIconReg> = Vec.with_capacity<RtStagedIconReg>(pairs.len())
     let reg_i: u64 = 0u64
     while reg_i < pairs.len() {
         let (key, slot): (u64, u16) = pairs[reg_i]
-        let uv: ui.ItemIconUv = slot_uv[slot.to_u64()]
-        ui.register_item_icon_uv_layer(mut ctx, key, uv.layer, uv.u0, uv.v0, uv.u1, uv.v1)
+        let su: u64 = slot.to_u64()
+        let aslot: u16 = slot_atlas_slot[su]
+        regs.push(RtStagedIconReg {
+            key: key,
+            slot: aslot,
+            owner_key: slot_owner_key[su],
+            slot_gen: gpu.ItemIconAtlas.slot_gen(aux.icon_atlas, aslot),
+            uv: slot_uv[su],
+        })
         reg_i += 1u64
     }
-    aux.icon_migrate_blocked = false
-    aux.icon_migrate_blocked_slots = 0u64
-    aux.icon_migrate_blocked_gen = 0u32
-    true
+
+    if defer_publish {
+        rt_gl_aux_flush_evicted_slots(mut aux, mut ctx)
+        aux.pending_migrate_ready = true
+        aux.pending_migrate_tex = aux.icon_atlas.tex_array
+        aux.pending_migrate_atlas_gen = aux.icon_atlas.generation
+        aux.pending_migrate_eviction_gen = gpu.ItemIconAtlas.eviction_gen(aux.icon_atlas)
+        aux.pending_migrate_src_seq = ui.item_icon_mutation_seq(ctx)
+        aux.pending_migrate_src_slots = ctx.icon_slots.len()
+        aux.pending_migrate_src_gen = ctx.item_sheet_gen
+        aux.pending_migrate_regs = move regs
+        return .Deferred
+    }
+
+    rt_gl_aux_commit_migration_to_ui(mut aux, mut ctx, regs.view_of())
+    .Published
 }
 
 priv fn rt_gl_aux_prepare_icon_work(core: RuntimeCore, mut ctx: ui.UiContext) -> bool needs { RtC } {
@@ -2238,12 +2833,20 @@ priv fn rt_gl_aux_prepare_icon_work(core: RuntimeCore, mut ctx: ui.UiContext) ->
     aux.last_baked_count = 0u32
     let src_atlas_tex: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_TERRAIN_ATLAS_TEX)
     rt_gl_aux_sync_icon_invalidation(mut aux, core, src_atlas_tex)
-    let can_migrate: bool = wants_migrate && !rt_gl_aux_migrate_is_blocked(aux, ctx)
+    rt_gl_aux_flush_evicted_slots(mut aux, mut ctx)
+    let has_staged_match: bool = aux.pending_migrate_ready && rt_gl_aux_pending_migrate_matches(aux, ctx)
+    if aux.pending_migrate_ready && !has_staged_match {
+        rt_gl_aux_clear_pending_migrate(mut aux)
+    }
+    let can_migrate: bool = wants_migrate
+        && !rt_gl_aux_migrate_is_blocked(aux, ctx)
+        && !(has_staged_match && ui.has_pending_item_draws(ctx))
     let atlas_ready: bool = aux.icon_atlas.gpu_ready && aux.icon_atlas.tex_array != 0u32
     if atlas_ready
         && !can_migrate
         && !wants_migrate
         && rt_gl_aux_can_bind_array_atlas(ctx, aux.icon_atlas.tex_array)
+        && rt_gl_aux_can_swap_array_tex_now(ctx, aux.icon_atlas.tex_array)
         && (!aux.icon_atlas_bound || aux.icon_sheet_gen != aux.icon_atlas.generation)
     {
         let gen: u32 = rt_gl_aux_next_ui_gen(ctx.item_sheet_gen, aux.icon_atlas.generation)
@@ -2284,13 +2887,25 @@ priv fn rt_gl_aux_enqueue_missing(mut aux: RtGlAux, mut ctx: ui.UiContext) {
 }
 
 priv fn rt_gl_aux_stage_missing_icons(core: RuntimeCore, mut ctx: ui.UiContext) needs { RtC } {
-    if !core.gl_ready || ctx.missing_icons.len() == 0u64 {
+    if !core.gl_ready {
         return
     }
-    let h: u64 = rt_gl_aux_ensure_slot()
+    let existing_h: u64 = RtC.mrt_slot_get(SLOT_GL_AUX)
+    if existing_h == 0u64 && ctx.missing_icons.len() == 0u64 {
+        return
+    }
+    let h: u64 = if existing_h != 0u64 { existing_h } else { rt_gl_aux_ensure_slot() }
     let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
     defer std.hot.box_put<RtGlAux>(h, move aux)
-    rt_gl_aux_enqueue_missing(mut aux, mut ctx)
+    if aux.pending_migrate_ready {
+        let src_atlas_tex: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_TERRAIN_ATLAS_TEX)
+        rt_gl_aux_sync_icon_invalidation(mut aux, core, src_atlas_tex)
+        let _: bool = rt_gl_aux_try_publish_pending_migration(mut aux, mut ctx)
+    }
+    rt_gl_aux_flush_evicted_slots(mut aux, mut ctx)
+    if ctx.missing_icons.len() > 0u64 {
+        rt_gl_aux_enqueue_missing(mut aux, mut ctx)
+    }
 }
 
 priv fn rt_gl_aux_drain_icons(core: RuntimeCore, mut ctx: ui.UiContext) -> u32 needs {
@@ -2314,10 +2929,20 @@ priv fn rt_gl_aux_drain_icons(core: RuntimeCore, mut ctx: ui.UiContext) -> u32 n
     aux.last_baked_count = 0u32
 
     rt_gl_aux_sync_icon_invalidation(mut aux, core, src_atlas_tex)
-    let can_migrate: bool = wants_migrate && !rt_gl_aux_migrate_is_blocked(aux, ctx)
+    rt_gl_aux_flush_evicted_slots(mut aux, mut ctx)
+    let has_staged_match: bool = aux.pending_migrate_ready && rt_gl_aux_pending_migrate_matches(aux, ctx)
+    if aux.pending_migrate_ready && !has_staged_match {
+        rt_gl_aux_clear_pending_migrate(mut aux)
+    }
+    let can_migrate: bool = wants_migrate
+        && !rt_gl_aux_migrate_is_blocked(aux, ctx)
+        && !(has_staged_match && ui.has_pending_item_draws(ctx))
 
     let atlas_ready: bool = aux.icon_atlas.gpu_ready && aux.icon_atlas.tex_array != 0u32
-    let use_array_before: bool = atlas_ready && !wants_migrate && rt_gl_aux_can_bind_array_atlas(ctx, aux.icon_atlas.tex_array)
+    let use_array_before: bool = atlas_ready
+        && !wants_migrate
+        && rt_gl_aux_can_bind_array_atlas(ctx, aux.icon_atlas.tex_array)
+        && rt_gl_aux_can_swap_array_tex_now(ctx, aux.icon_atlas.tex_array)
     if use_array_before && (!aux.icon_atlas_bound || aux.icon_sheet_gen != aux.icon_atlas.generation) {
         let gen: u32 = rt_gl_aux_next_ui_gen(ctx.item_sheet_gen, aux.icon_atlas.generation)
         ui.set_item_array_tex(mut ctx, aux.icon_atlas.tex_array, gen)
@@ -2347,15 +2972,35 @@ priv fn rt_gl_aux_drain_icons(core: RuntimeCore, mut ctx: ui.UiContext) -> u32 n
         }
     }
 
+    let defer_publish: bool = ui.has_pending_item_draws(ctx)
     let use_array: bool = rt_gl_aux_can_bind_array_atlas(ctx, aux.icon_atlas.tex_array)
+    let migration_deferred: bool = false
     if use_array && wants_migrate {
-        if can_migrate && rt_gl_aux_migrate_owned_icons_to_array(mut aux, mut ctx) {
-            aux.icon_atlas_bound = true
-            aux.icon_sheet_gen = aux.icon_atlas.generation
+        if can_migrate {
+            match rt_gl_aux_migrate_owned_icons_to_array(mut aux, mut ctx, defer_publish) {
+                .Published => {
+                    aux.icon_atlas_bound = true
+                    aux.icon_sheet_gen = aux.icon_atlas.generation
+                }
+                .Deferred => {
+                    use_array = false
+                    migration_deferred = true
+                }
+                .Skipped => {
+                    use_array = false
+                }
+                .Failed => {
+                    use_array = false
+                }
+            }
+        } else if has_staged_match && defer_publish {
+            use_array = false
+            migration_deferred = true
         } else {
             use_array = false
         }
     } else if use_array
+        && rt_gl_aux_can_swap_array_tex_now(ctx, aux.icon_atlas.tex_array)
         && (!aux.icon_atlas_bound
             || aux.icon_sheet_gen != aux.icon_atlas.generation
             || ctx.item_array_tex != aux.icon_atlas.tex_array)
@@ -2364,6 +3009,8 @@ priv fn rt_gl_aux_drain_icons(core: RuntimeCore, mut ctx: ui.UiContext) -> u32 n
         ui.set_item_array_tex(mut ctx, aux.icon_atlas.tex_array, gen)
         aux.icon_atlas_bound = true
         aux.icon_sheet_gen = aux.icon_atlas.generation
+    } else if use_array && !rt_gl_aux_can_swap_array_tex_now(ctx, aux.icon_atlas.tex_array) {
+        use_array = false
     }
 
     if gpu.ItemIconAtlas.has_pending_bakes(aux.icon_atlas) {
@@ -2371,19 +3018,24 @@ priv fn rt_gl_aux_drain_icons(core: RuntimeCore, mut ctx: ui.UiContext) -> u32 n
         let drained_ext: u32 = gpu.ItemIconAtlas.drain_bake_entries(mut aux.icon_atlas, mut ext_buf)
         let ei: u32 = 0u32
         while ei < drained_ext {
+            let ext_entry: gpu.IconAtlasEntry = ext_buf[ei.to_u64()].0
             let ek: u64 = ext_buf[ei.to_u64()].1
             if ek != 0u64 {
+                rt_gl_aux_note_slot_owner(mut aux, ext_entry.slot, ek, false)
                 let _enq: bool = gpu.IconBaker.enqueue(mut aux.icon_baker, ek, gpu.IconBakeJob.missing(0u32))
             }
             ei += 1u32
         }
+        rt_gl_aux_flush_evicted_slots(mut aux, mut ctx)
     }
 
     if has_missing {
         rt_gl_aux_enqueue_missing(mut aux, mut ctx)
     }
 
-    if gpu.IconBaker.pending_count(aux.icon_baker) == 0u32 {
+    // While a migration is staged to publish before the next frame's UI emission, avoid
+    // writing new bakes into the legacy owned atlas so the staged snapshot stays valid.
+    if migration_deferred || gpu.IconBaker.pending_count(aux.icon_baker) == 0u32 {
         return 0u32
     }
 
@@ -2401,6 +3053,7 @@ priv fn rt_gl_aux_drain_icons(core: RuntimeCore, mut ctx: ui.UiContext) -> u32 n
         let req_job: gpu.IconBakeJob = rt_gl_aux_copy_bake_job(req_buf[0u64].job)
 
         if rt_gl_aux_try_bake_vfs_icon(mut aux, core, req_key) is .Some(vfs_entry) {
+            rt_gl_aux_flush_evicted_slots(mut aux, mut ctx)
             gpu.ItemIconAtlas.mark_slot_baked(mut aux.icon_atlas, vfs_entry.slot)
             let tp: u32 = gpu.IconBaker.last_baked_tile_px(aux.icon_baker)
             let need_bytes: u64 = tp.to_u64() * tp.to_u64() * 4u64
@@ -2419,7 +3072,11 @@ priv fn rt_gl_aux_drain_icons(core: RuntimeCore, mut ctx: ui.UiContext) -> u32 n
                     if use_array {
                         if rt_gl_aux_upload_tile_to_array(aux, vfs_entry, req_key, tile_view) {
                             let (u0, v0, u1, v1): (u16, u16, u16, u16) = gpu.IconAtlasEntry.uv_u16(vfs_entry, aux.icon_atlas.grid)
-                            ui.register_item_icon_uv_layer(mut ctx, req_key, vfs_entry.tex_layer, u0, v0, u1, v1)
+                            ui.register_item_icon_uv_slot(mut ctx, req_key, vfs_entry.slot, req_key, vfs_entry.tex_layer, u0, v0, u1, v1)
+                        } else {
+                            let _removed: bool = gpu.ItemIconAtlas.remove_entry(mut aux.icon_atlas, req_key)
+                            rt_gl_aux_clear_slot_owner(mut aux, vfs_entry.slot)
+                            rt_gl_aux_flush_evicted_slots(mut aux, mut ctx)
                         }
                     } else {
                         let _slot: i32 = ui.queue_item_icon_rgba8(mut ctx, req_key, tile_view, tp, tp)
@@ -2429,17 +3086,30 @@ priv fn rt_gl_aux_drain_icons(core: RuntimeCore, mut ctx: ui.UiContext) -> u32 n
             baked_total_now += 1u32
             continue
         }
+        rt_gl_aux_flush_evicted_slots(mut aux, mut ctx)
+
+        if rt_gl_aux_try_alias_vanilla_icon(aux, core, mut ctx, req_key, use_array) {
+            baked_total_now += 1u32
+            continue
+        }
 
         let mmdl_done: bool = false
         if src_atlas_tex != 0u32 && aux.mmdl_cache.len() >= gpu.ICON_MMDL_HEADER_BYTES {
             if gpu.locate_mmdl_model_quads(aux.mmdl_cache.view_of(), req_key) is .Some((qoff, qlen)) {
                 let quads: [u8] = aux.mmdl_cache.view_of()[qoff..(qoff + qlen)]
                 if gpu.IconBaker.bake_mmdl_bytes_gpu(mut aux.icon_baker, quads, src_atlas_tex, 0xFFFF_FFFFu32) {
-                    let (m_entry, _): (gpu.IconAtlasEntry, bool) = gpu.ItemIconAtlas.touch_entry(mut aux.icon_atlas, req_key)
+                    let (m_entry, _, m_ev): (gpu.IconAtlasEntry, bool, Option<u64>) =
+                        gpu.ItemIconAtlas.touch_entry_evicting(mut aux.icon_atlas, req_key)
+                    rt_gl_aux_note_slot_owner(mut aux, m_entry.slot, req_key, m_ev is .Some(_))
+                    rt_gl_aux_flush_evicted_slots(mut aux, mut ctx)
                     let copied: bool = gpu.IconBaker.copy_fbo_into_array_entry(mut aux.icon_baker, aux.icon_atlas, m_entry)
                     gpu.ItemIconAtlas.mark_slot_baked(mut aux.icon_atlas, m_entry.slot)
                     if copied {
                         rt_gl_aux_publish_fbo_icon(aux, mut ctx, req_key, m_entry, use_array)
+                    } else {
+                        let _removed: bool = gpu.ItemIconAtlas.remove_entry(mut aux.icon_atlas, req_key)
+                        rt_gl_aux_clear_slot_owner(mut aux, m_entry.slot)
+                        rt_gl_aux_flush_evicted_slots(mut aux, mut ctx)
                     }
                     mmdl_done = true
                 }
@@ -2447,6 +3117,7 @@ priv fn rt_gl_aux_drain_icons(core: RuntimeCore, mut ctx: ui.UiContext) -> u32 n
         }
         if !mmdl_done {
             let is_empty: bool = gpu.IconBakeJob.is_empty_uv(req_job)
+            let ev_before: u64 = gpu.ItemIconAtlas.eviction_gen(aux.icon_atlas)
             let (entry, copied): (gpu.IconAtlasEntry, bool) = gpu.IconBaker.bake_into_array_slot_gpu_copy(
                 mut aux.icon_baker,
                 mut aux.icon_atlas,
@@ -2454,14 +3125,20 @@ priv fn rt_gl_aux_drain_icons(core: RuntimeCore, mut ctx: ui.UiContext) -> u32 n
                 req_job,
                 src_atlas_tex,
             )
+            rt_gl_aux_note_slot_owner(mut aux, entry.slot, req_key, gpu.ItemIconAtlas.eviction_gen(aux.icon_atlas) != ev_before)
             gpu.ItemIconAtlas.mark_slot_baked(mut aux.icon_atlas, entry.slot)
             if copied {
+                rt_gl_aux_flush_evicted_slots(mut aux, mut ctx)
                 rt_gl_aux_publish_fbo_icon(aux, mut ctx, req_key, entry, use_array)
             } else if is_empty {
                 let _removed: bool = gpu.ItemIconAtlas.remove_entry(mut aux.icon_atlas, req_key)
+                rt_gl_aux_clear_slot_owner(mut aux, entry.slot)
+                rt_gl_aux_flush_evicted_slots(mut aux, mut ctx)
                 if aux.icon_baker.ready && src_atlas_tex != 0u32 {
                     gpu.IconBaker.mark_missing(mut aux.icon_baker, req_key)
                 }
+            } else {
+                rt_gl_aux_flush_evicted_slots(mut aux, mut ctx)
             }
         }
         baked_total_now += 1u32

@@ -709,6 +709,12 @@ pub struct UiContext {
     /// Cached `item_key -> ItemIconUv` entries across multi-layer `uItemArray` slices (uncapped; cleared on gen bump).
     pub icon_uv_layers: Map<u64, ItemIconUv>
     priv icon_uv_gen: u32
+    priv icon_uv_slot_of_key: Map<u64, u16>
+    priv icon_uv_slot_owner: Map<u16, u64>
+    priv icon_uv_slot_gen: Map<u16, u64>
+    priv icon_uv_slot_keys: Map<u16, Vec<u64>>
+    priv has_item_draws: bool
+    priv item_icon_mutation_seq: u64
     /// Deduplicated `item_key` cache misses queued this frame for icon baking.
     pub missing_icons: Vec<u64>
     /// Screen-clamped bounds of the most recently finalized deferred tooltip.
@@ -927,6 +933,12 @@ pub fn UiContext.new() -> UiContext {
         icon_slots: Map.new<u64, u16>()
         icon_uv_layers: Map.new<u64, ItemIconUv>()
         icon_uv_gen: 0u32
+        icon_uv_slot_of_key: Map.new<u64, u16>()
+        icon_uv_slot_owner: Map.new<u16, u64>()
+        icon_uv_slot_gen: Map.new<u16, u64>()
+        icon_uv_slot_keys: Map.new<u16, Vec<u64>>()
+        has_item_draws: false
+        item_icon_mutation_seq: 0u64
         missing_icons: Vec.new<u64>()
         last_tooltip_rect: default_clip
         gpu_ready: false
@@ -1216,11 +1228,35 @@ priv fn ensure_vbo_48_capacity_gl(mut ctx: UiContext, min_instances: u32) -> boo
     true
 }
 
+priv fn bump_item_icon_mutation_seq(mut ctx: UiContext) {
+    ctx.item_icon_mutation_seq = std.u64.saturating_add(ctx.item_icon_mutation_seq, 1u64)
+}
+
+priv fn clear_icon_uv_slot_tracking(mut ctx: UiContext) {
+    ctx.icon_uv_slot_of_key.clear()
+    ctx.icon_uv_slot_owner.clear()
+    ctx.icon_uv_slot_gen.clear()
+    ctx.icon_uv_slot_keys.clear()
+}
+
 priv fn sync_icon_uv_gen(mut ctx: UiContext) {
     if ctx.icon_uv_gen != ctx.item_sheet_gen {
         ctx.icon_uv_layers.clear()
+        clear_icon_uv_slot_tracking(mut ctx)
         ctx.icon_uv_gen = ctx.item_sheet_gen
     }
+}
+
+/// Returns `true` when at least one `FLAG_ITEM_TEX` quad has been emitted since the
+/// most recent `begin_frame` or `begin_frame_logical` call.
+pub fn has_pending_item_draws(ctx: UiContext) -> bool {
+    ctx.has_item_draws
+}
+
+/// Returns a monotonically non-decreasing counter incremented whenever owned item icon
+/// slots, keys, or `uItemArray` texture bindings change on `ctx` (unaffected by `flush_gpu_gl`).
+pub fn item_icon_mutation_seq(ctx: UiContext) -> u64 {
+    ctx.item_icon_mutation_seq
 }
 
 /// Binds an externally owned `GL_TEXTURE_2D_ARRAY` (for example `gpu.ItemIconAtlas.tex_array`
@@ -1251,6 +1287,7 @@ pub fn set_item_array_tex(mut ctx: UiContext, tex_array: u32, gen: u32) {
     ctx.item_array_alloc_layers = 0i32
     ctx.synced_legacy_item_tex = 0u32
     ctx.item_array_cpu_layers.clear()
+    bump_item_icon_mutation_seq(mut ctx)
     if gen != ctx.item_sheet_gen {
         ctx.item_sheet_gen = gen
         clear_icon_cache(mut ctx)
@@ -1286,6 +1323,81 @@ pub fn register_item_icon_uv_layer(
         return
     }
     sync_icon_uv_gen(mut ctx)
+    let _: Option<u16> = ctx.icon_uv_slot_of_key.remove(key)
+    ctx.icon_uv_layers.insert(
+        key,
+        ItemIconUv {
+            layer
+            u0
+            v0
+            u1
+            v1
+        },
+    )
+    let _: bool = ctx.missing_icon_set.remove(key)
+}
+
+/// Invalidates every cached `icon_uv_layers` entry (including aliases) currently bound to
+/// atlas `slot` and advances that slot's per-slot generation counter.
+pub fn invalidate_item_icon_uv_slot(mut ctx: UiContext, slot: u16) {
+    sync_icon_uv_gen(mut ctx)
+    let prev_gen: u64 = ctx.icon_uv_slot_gen.lookup(slot) ?? 0u64
+    ctx.icon_uv_slot_gen.insert(slot, std.u64.saturating_add(prev_gen, 1u64))
+    let _: Option<u64> = ctx.icon_uv_slot_owner.remove(slot)
+    if ctx.icon_uv_slot_keys.remove(slot) is .Some(keys) {
+        let i: u64 = 0u64
+        while i < keys.len() {
+            let k: u64 = keys[i]
+            if ctx.icon_uv_slot_of_key.lookup(k) is .Some(cur) && cur == slot {
+                let _: Option<u16> = ctx.icon_uv_slot_of_key.remove(k)
+                let _: Option<ItemIconUv> = ctx.icon_uv_layers.remove(k)
+            }
+            i += 1u64
+        }
+    }
+}
+
+/// Returns the current per-slot generation counter for atlas `slot` (`0` when untouched
+/// or invalidated by an un-synced `item_sheet_gen` bump).
+pub fn item_icon_uv_slot_gen(ctx: UiContext, slot: u16) -> u64 {
+    if ctx.icon_uv_gen != ctx.item_sheet_gen {
+        return 0u64
+    }
+    ctx.icon_uv_slot_gen.lookup(slot) ?? 0u64
+}
+
+/// Registers a baked item icon at atlas `slot` owned by `owner_key` (defaulting to `key`
+/// when `owner_key == 0`) with `GL_TEXTURE_2D_ARRAY` slice `layer` and normalized
+/// `[0..=65535]` UV bounds `(u0, v0, u1, v1)`. When `slot` was previously owned by a
+/// different key, every prior key and alias mapped to `slot` is invalidated first.
+/// Multiple aliases may share `slot` by passing the same `owner_key`.
+pub fn register_item_icon_uv_slot(
+    mut ctx: UiContext,
+    key: u64,
+    slot: u16,
+    owner_key: u64,
+    layer: u8,
+    u0: u16,
+    v0: u16,
+    u1: u16,
+    v1: u16,
+) {
+    if key == 0u64 {
+        return
+    }
+    sync_icon_uv_gen(mut ctx)
+    let eff_owner: u64 = if owner_key != 0u64 { owner_key } else { key }
+    if ctx.icon_uv_slot_owner.lookup(slot) is .Some(prev_owner) && prev_owner != eff_owner {
+        invalidate_item_icon_uv_slot(mut ctx, slot)
+    }
+    ctx.icon_uv_slot_owner.insert(slot, eff_owner)
+    let already_here: bool = ctx.icon_uv_slot_of_key.lookup(key) is .Some(prev_s) && prev_s == slot
+    if !already_here {
+        ctx.icon_uv_slot_of_key.insert(key, slot)
+        let list: Vec<u64> = ctx.icon_uv_slot_keys.remove(slot) ?? Vec.new<u64>()
+        list.push(key)
+        ctx.icon_uv_slot_keys.insert(slot, move list)
+    }
     ctx.icon_uv_layers.insert(
         key,
         ItemIconUv {
@@ -1300,7 +1412,7 @@ pub fn register_item_icon_uv_layer(
 }
 
 /// Looks up the registered multi-layer `ItemIconUv` for `key`, returning `.None` when absent,
-/// `key == 0`, or invalidated by an `item_sheet_gen` bump.
+/// `key == 0`, invalidated by an `item_sheet_gen` bump, or evicted from its backing slot.
 pub fn lookup_item_icon_uv_layer(ctx: UiContext, key: u64) -> Option<ItemIconUv> {
     if key == 0u64 || ctx.icon_uv_gen != ctx.item_sheet_gen {
         return .None
@@ -1320,6 +1432,7 @@ pub fn item_icon_uv_count(ctx: UiContext) -> u64 {
 /// Clears all multi-layer `ItemIconUv` entries registered via `register_item_icon_uv_layer`.
 pub fn clear_item_icon_uv_layers(mut ctx: UiContext) {
     ctx.icon_uv_layers.clear()
+    clear_icon_uv_slot_tracking(mut ctx)
     ctx.icon_uv_gen = ctx.item_sheet_gen
 }
 
@@ -2420,6 +2533,7 @@ pub fn begin_frame(
     ctx.nodes.clear()
     ctx.hovered_ingredient = 0u64
     ctx.hovered_item = .None
+    ctx.has_item_draws = false
     ctx.missing_icons.clear()
     ctx.missing_icon_set.clear()
     ctx.last_tooltip_rect = marrow.Rect { x: 0.0f32, y: 0.0f32, w: 0.0f32, h: 0.0f32 }
@@ -3637,6 +3751,9 @@ priv fn emit_inst_layer(mut ctx: UiContext, inst: UiInstance, tex_layer: u8) {
         }
         push_instance_48(mut ctx.layer_tooltip_48, inst_48)
         ctx.layer_counts[4u64] += 1u32
+    }
+    if (inst.flags & FLAG_ITEM_TEX) != 0u8 {
+        ctx.has_item_draws = true
     }
     ctx.inst_count += 1u32
 }

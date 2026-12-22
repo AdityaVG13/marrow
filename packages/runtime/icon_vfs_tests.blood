@@ -1,0 +1,279 @@
+namespace runtime
+
+// Targeted regression tests for `models/marrow_fallback/` icon resolution precedence,
+// generic vanilla texture aliasing, `ItemIconAtlas` eviction invalidation (including
+// aliases, backed by `eviction_gen` and `slot_gen`), deferred owned-to-array migration
+// when `FLAG_ITEM_TEX` draws are already queued, and staged overwrite rollback.
+
+priv fn ivt_make_solid_png(r: u8, g: u8, b: u8) -> Vec<u8> {
+    let px: Vec<u8> = Vec.with_capacity<u8>(16u64 * 16u64 * 4u64)
+    let i: u64 = 0u64
+    while i < 256u64 {
+        px.push(r)
+        px.push(g)
+        px.push(b)
+        px.push(255u8)
+        i += 1u64
+    }
+    image.encode_png_rgba8_compressed(16u32, 16u32, px.view_of(), false)
+}
+
+test "v15_icon_vfs_marrow_fallback_precedence_and_enderman_head" {
+    assert rt_gl_aux_marrow_fallback_canonical_path("assets/mekanism/models/marrow_fallback/item/atomic_disassembler.json")
+        == .Some("assets/mekanism/models/item/atomic_disassembler.json")
+    assert rt_gl_aux_marrow_fallback_canonical_path("assets/enderio/models/marrow_fallback/block/creative_capacitor_bank.json")
+        == .Some("assets/enderio/models/block/creative_capacitor_bank.json")
+    assert rt_gl_aux_marrow_fallback_canonical_path("assets/mekanism/models/item/atomic_disassembler.json") is .None
+    assert rt_gl_aux_marrow_fallback_canonical_path("assets/mekanism/models/marrow_fallback/.json") is .None
+    assert rt_gl_aux_vanilla_tex_ref_key("minecraft:item/stick") == content.id_hash_full("minecraft:stick")
+    assert rt_gl_aux_vanilla_tex_ref_key("minecraft:block/stone.png") == content.id_hash_full("minecraft:stone")
+    assert rt_gl_aux_vanilla_tex_ref_key("mekanism:item/ingot_osmium") == 0u64
+    assert rt_gl_aux_vanilla_tex_ref_key("minecraft:item/../escape") == 0u64
+
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemRandom } {
+        provide { gl_api.MockGlDispatch(mock) } {
+            let steel_png: Vec<u8> = ivt_make_solid_png(180u8, 180u8, 190u8)
+            let obs_png: Vec<u8> = ivt_make_solid_png(30u8, 20u8, 50u8)
+            let cap_png: Vec<u8> = ivt_make_solid_png(220u8, 90u8, 20u8)
+            let cb: pack.ClotBuilder = pack.ClotBuilder.new()
+            cb.add_asset("assets/mekanism/textures/block/block_steel.png", steel_png.view_of())
+            cb.add_asset("assets/mekanism/textures/block/block_refined_obsidian.png", obs_png.view_of())
+            cb.add_asset("assets/enderio/textures/block/creative_capacitor_bank.png", cap_png.view_of())
+            // Base builtin/entity model paired with element-only non-layer0 marrow_fallback.
+            cb.add_asset(
+                "assets/mekanism/models/item/atomic_disassembler.json",
+                "{\"parent\":\"builtin/entity\"}",
+            )
+            cb.add_asset(
+                "assets/mekanism/models/marrow_fallback/item/atomic_disassembler.json",
+                "{\"textures\":{\"dark\":\"mekanism:block/block_refined_obsidian\",\"steel\":\"mekanism:block/block_steel\",\"particle\":\"mekanism:block/block_steel\"},\"elements\":[{\"from\":[7,0,7],\"to\":[9,2,9],\"faces\":{\"up\":{\"texture\":\"#steel\"}}}]}",
+            )
+            // Base model referencing steel, overridden by marrow_fallback referencing obsidian.
+            cb.add_asset(
+                "assets/mekanism/models/item/jetpack_armored.json",
+                "{\"parent\":\"minecraft:block/cube_all\",\"textures\":{\"all\":\"mekanism:block/block_steel\"}}",
+            )
+            cb.add_asset(
+                "assets/mekanism/models/marrow_fallback/item/jetpack_armored.json",
+                "{\"parent\":\"minecraft:block/cube_all\",\"textures\":{\"all\":\"mekanism:block/block_refined_obsidian\"}}",
+            )
+            // Standalone marrow_fallback block model with no base models/block/<id>.json.
+            cb.add_asset(
+                "assets/enderio/models/marrow_fallback/block/creative_capacitor_bank.json",
+                "{\"parent\":\"minecraft:block/cube_all\",\"textures\":{\"all\":\"enderio:block/creative_capacitor_bank\"}}",
+            )
+            // enderman_head references vanilla template_skull with zero textures in the clot.
+            cb.add_asset(
+                "assets/enderio/models/item/enderman_head.json",
+                "{\"parent\":\"minecraft:item/template_skull\"}",
+            )
+            // debug_stick references vanilla minecraft:item/stick texture.
+            cb.add_asset(
+                "assets/refinedstorage/models/item/debug_stick.json",
+                "{\"parent\":\"item/generated\",\"textures\":{\"layer0\":\"minecraft:item/stick\"}}",
+            )
+            let clot_img: Vec<u8> = cb.finish()
+            let clot_addr: u64 = test_alloc_copy(clot_img.view_of())
+            defer RtC.mrt_free(clot_addr)
+
+            let core: RuntimeCore = RuntimeCore.new()
+            core.gl_ready = true
+            core.clot_addrs[0u64] = clot_addr
+            core.clot_lens[0u64] = clot_img.len()
+
+            rt_gl_aux_reset_offline()
+            let ah: u64 = rt_gl_aux_ensure_slot()
+            let aux: RtGlAux = std.hot.box_take<RtGlAux>(ah)
+            assert gpu.ItemIconAtlas.init_gpu(mut aux.icon_atlas)
+            assert gpu.IconBaker.init_gpu(mut aux.icon_baker)
+            rt_gl_aux_sync_mmdl(mut aux, core)
+
+            let k_ad: u64 = content.id_hash_full("mekanism:atomic_disassembler")
+            let k_jpa: u64 = content.id_hash_full("mekanism:jetpack_armored")
+            let k_cap: u64 = content.id_hash_full("enderio:creative_capacitor_bank")
+            let k_head: u64 = content.id_hash_full("enderio:enderman_head")
+            let k_dbg: u64 = content.id_hash_full("refinedstorage:debug_stick")
+            let k_stick: u64 = content.id_hash_full("minecraft:stick")
+
+            // atomic_disassembler resolves cleanly through its element-only marrow_fallback.
+            assert rt_gl_aux_try_bake_vfs_icon(mut aux, core, k_ad) is .Some(_)
+            // jetpack_armored resolves via marrow_fallback (obsidian override, not steel base).
+            assert rt_gl_aux_try_bake_vfs_icon(mut aux, core, k_jpa) is .Some(_)
+            let tile_px: u32 = gpu.IconBaker.last_baked_tile_px(aux.icon_baker)
+            let tile: Vec<u8> = Vec.filled<u8>(tile_px.to_u64() * tile_px.to_u64() * 4u64, 0u8)
+            assert gpu.IconBaker.copy_last_baked_rgba8(aux.icon_baker, mut tile.view_of_mut()) == tile.len()
+            let mid: u64 = (tile_px.to_u64() / 2u64) * tile_px.to_u64() * 4u64 + (tile_px.to_u64() / 2u64) * 4u64
+            assert tile[mid] <= 40u8 && tile[mid + 2u64] <= 60u8
+            // Standalone marrow_fallback block model resolves even with no base model JSON.
+            assert rt_gl_aux_try_bake_vfs_icon(mut aux, core, k_cap) is .Some(_)
+            // enderman_head has zero textures in the clot and returns .None without leaving a slot.
+            assert rt_gl_aux_try_bake_vfs_icon(mut aux, core, k_head) is .None
+            assert gpu.ItemIconAtlas.get_entry(aux.icon_atlas, k_head) is .None
+
+            // debug_stick aliases onto an already-loaded minecraft:stick array slot and follows eviction.
+            assert rt_gl_aux_try_bake_vfs_icon(mut aux, core, k_dbg) is .None
+            let ctx: ui.UiContext = ui.UiContext.new()
+            ui.set_item_array_tex(mut ctx, aux.icon_atlas.tex_array, 1u32)
+            let (stick_e, _): (gpu.IconAtlasEntry, bool) = gpu.ItemIconAtlas.touch_entry(mut aux.icon_atlas, k_stick)
+            gpu.ItemIconAtlas.mark_slot_baked(mut aux.icon_atlas, stick_e.slot)
+            rt_gl_aux_note_slot_owner(mut aux, stick_e.slot, k_stick, false)
+            let (su0, sv0, su1, sv1): (u16, u16, u16, u16) = gpu.IconAtlasEntry.uv_u16(stick_e, aux.icon_atlas.grid)
+            ui.register_item_icon_uv_slot(mut ctx, k_stick, stick_e.slot, k_stick, stick_e.tex_layer, su0, sv0, su1, sv1)
+            assert rt_gl_aux_try_alias_vanilla_icon(aux, core, mut ctx, k_dbg, true)
+            assert ui.lookup_item_icon_uv_layer(ctx, k_dbg) == ui.lookup_item_icon_uv_layer(ctx, k_stick)
+            ui.invalidate_item_icon_uv_slot(mut ctx, stick_e.slot)
+            assert ui.lookup_item_icon_uv_layer(ctx, k_dbg) is .None
+            assert ui.lookup_item_icon_uv_layer(ctx, k_stick) is .None
+            std.hot.box_put<RtGlAux>(ah, move aux)
+            rt_gl_aux_destroy_gpu()
+        }
+    }
+    assert gl_api.mock_gl_is_clean(mock)
+}
+
+test "v15_icon_atlas_eviction_invalidates_victims_and_aliases_via_eviction_gen" {
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    provide { sys.SysC, RtC } {
+        provide { gl_api.MockGlDispatch(mock) } {
+            rt_gl_aux_reset_offline()
+            let ah: u64 = rt_gl_aux_ensure_slot()
+            let aux: RtGlAux = std.hot.box_take<RtGlAux>(ah)
+            aux.icon_atlas = gpu.ItemIconAtlas.with_config(1u8, 64u32)
+            assert aux.icon_atlas.capacity == 256u16
+            assert gpu.ItemIconAtlas.init_gpu(mut aux.icon_atlas)
+            assert gpu.IconBaker.init_gpu(mut aux.icon_baker)
+
+            let ctx: ui.UiContext = ui.UiContext.new()
+            let px: [u8; 4] = [0xAAu8, 0x55u8, 0x22u8, 0xFFu8]
+            let k_victim: u64 = 0x5000_0001u64
+            let k_alias: u64 = 0x5000_0002u64
+            let s0: i32 = ui.queue_item_icon_rgba8(mut ctx, k_victim, px, 1u32, 1u32)
+            assert s0 == 0i32
+            ui.register_icon_slot(mut ctx, k_alias, 0u16)
+            assert rt_gl_aux_migrate_owned_icons_to_array(mut aux, mut ctx, false) == .Published
+            assert ui.lookup_item_icon_uv_layer(ctx, k_victim) is .Some(_)
+            assert ui.lookup_item_icon_uv_layer(ctx, k_alias) == ui.lookup_item_icon_uv_layer(ctx, k_victim)
+            let .Some(victim_entry) = gpu.ItemIconAtlas.get_entry(aux.icon_atlas, k_victim) else {
+                assert false
+                return
+            }
+
+            // Fill the remaining 255 slots without evicting k_victim.
+            let i: u64 = 1u64
+            while i < 256u64 {
+                let k: u64 = 0x6000_0000u64 + i
+                let (e, _): (gpu.IconAtlasEntry, bool) = gpu.ItemIconAtlas.touch_entry(mut aux.icon_atlas, k)
+                gpu.ItemIconAtlas.mark_slot_baked(mut aux.icon_atlas, e.slot)
+                rt_gl_aux_note_slot_owner(mut aux, e.slot, k, false)
+                i += 1u64
+            }
+            assert gpu.ItemIconAtlas.eviction_gen(aux.icon_atlas) == 0u64
+
+            // Trigger an LRU eviction externally; flush_evicted_slots must detect it via eviction_gen/slot_gen.
+            let k_evictor: u64 = 0x7000_0001u64
+            let (ev_e, _, evicted): (gpu.IconAtlasEntry, bool, Option<u64>) =
+                gpu.ItemIconAtlas.touch_entry_evicting(mut aux.icon_atlas, k_evictor)
+            assert evicted == .Some(k_victim) && ev_e.slot == victim_entry.slot
+            assert gpu.ItemIconAtlas.eviction_gen(aux.icon_atlas) == 1u64
+            rt_gl_aux_flush_evicted_slots(mut aux, mut ctx)
+            assert ui.lookup_item_icon_uv_layer(ctx, k_victim) is .None
+            assert ui.lookup_item_icon_uv_layer(ctx, k_alias) is .None
+            assert ctx.icon_uv_layers.lookup(k_victim) is .None
+            assert ctx.icon_uv_layers.lookup(k_alias) is .None
+            gpu.ItemIconAtlas.destroy_gpu(mut aux.icon_atlas)
+            aux.icon_atlas = gpu.ItemIconAtlas.new_array_for_max_layers(RT_ICON_ATLAS_LAYERS)
+            std.hot.box_put<RtGlAux>(ah, move aux)
+            rt_gl_aux_destroy_gpu()
+        }
+    }
+    assert gl_api.mock_gl_is_clean(mock)
+}
+
+test "v15_icon_migration_defers_under_queued_draws_and_stages_overwrites" {
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    provide { sys.SysC, RtC } {
+        provide { gl_api.MockGlDispatch(mock) } {
+            let core: RuntimeCore = RuntimeCore.new()
+            core.gl_ready = true
+            rt_gl_aux_reset_offline()
+            let ah: u64 = rt_gl_aux_ensure_slot()
+            let aux: RtGlAux = std.hot.box_take<RtGlAux>(ah)
+            assert gpu.ItemIconAtlas.init_gpu(mut aux.icon_atlas)
+            assert gpu.IconBaker.init_gpu(mut aux.icon_baker)
+            let arr_tex: u32 = aux.icon_atlas.tex_array
+
+            // 1. Queued FLAG_ITEM_TEX draw defers array switch until stage_missing_icons on the next frame.
+            let ctx: ui.UiContext = ui.UiContext.new()
+            ui.init_gpu_gl(mut ctx)
+            defer ui.destroy_gpu_gl(mut ctx)
+            let k_apple: u64 = content.id_hash_full("minecraft:apple")
+            let k_alias: u64 = content.id_hash_full("minecraft:apple_alias")
+            let px: [u8; 4] = [0x10u8, 0xA0u8, 0x20u8, 0xFFu8]
+            assert ui.queue_item_icon_rgba8(mut ctx, k_apple, px, 1u32, 1u32) == 0i32
+            ui.register_icon_slot(mut ctx, k_alias, 0u16)
+            ui.flush_gpu_gl(mut ctx)
+            let owned_tex: u32 = ctx.item_array_tex
+            assert ctx.item_array_owned && owned_tex != 0u32 && owned_tex != arr_tex
+
+            ui.begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+            assert ui.draw_item_icon_uv_layer(mut ctx, k_apple, 0xFFFFFFFFu32, marrow.rect(0.0f32, 0.0f32, 16.0f32, 16.0f32))
+            assert ui.has_pending_item_draws(ctx)
+            assert rt_gl_aux_migrate_owned_icons_to_array(mut aux, mut ctx, true) == .Deferred
+            assert aux.pending_migrate_ready
+            assert ctx.item_array_owned && ctx.item_array_tex == owned_tex
+            // Flushing Frame 1 still binds the owned 2048x2048 atlas matching the queued 64/2048 UVs.
+            ui.flush_gpu_gl(mut ctx)
+            assert ctx.last_bound_item_array_tex == owned_tex
+
+            // Publishing via rt_gl_aux_stage_missing_icons before Frame 2 UI emission swaps to arr_tex and preserves aliases.
+            std.hot.box_put<RtGlAux>(ah, move aux)
+            rt_gl_aux_stage_missing_icons(core, mut ctx)
+            aux = std.hot.box_take<RtGlAux>(ah)
+            assert !aux.pending_migrate_ready
+            assert !ctx.item_array_owned && ctx.item_array_tex == arr_tex
+            assert ui.lookup_item_icon_uv_layer(ctx, k_apple) is .Some(_)
+            assert ui.lookup_item_icon_uv_layer(ctx, k_alias) == ui.lookup_item_icon_uv_layer(ctx, k_apple)
+            ui.flush_gpu_gl(mut ctx)
+
+            // 2. If a later tile fails read_owned_icon_rgba8, existing hit in icon_atlas is untouched (0 GL calls).
+            let ctx_bad: ui.UiContext = ui.UiContext.new()
+            ui.init_gpu_gl(mut ctx_bad)
+            defer ui.destroy_gpu_gl(mut ctx_bad)
+            let k_missing_px: u64 = content.id_hash_full("minecraft:broken_icon")
+            let px2: [u8; 4] = [0xFFu8, 0x00u8, 0x00u8, 0xFFu8]
+            assert ui.queue_item_icon_rgba8(mut ctx_bad, k_apple, px2, 1u32, 1u32) == 0i32
+            // Register slot 5 with no uploaded pixels and no pending upload.
+            ui.register_icon_slot(mut ctx_bad, k_missing_px, 5u16)
+            let calls_before: u64 = test_w6_mock_call_len(mock)
+            let used_before: u16 = aux.icon_atlas.used
+            let pending_before: u32 = gpu.ItemIconAtlas.pending_bake_count(aux.icon_atlas)
+            assert rt_gl_aux_migrate_owned_icons_to_array(mut aux, mut ctx_bad, false) == .Failed
+            assert test_w6_mock_call_len(mock) == calls_before
+            assert aux.icon_atlas.used == used_before
+            assert gpu.ItemIconAtlas.pending_bake_count(aux.icon_atlas) == pending_before
+            assert gpu.ItemIconAtlas.get_entry(aux.icon_atlas, k_apple) is .Some(_)
+            assert gpu.ItemIconAtlas.get_entry(aux.icon_atlas, k_missing_px) is .None
+
+            // 3. Staged deferred migration is invalidated if an atlas slot is removed before publish.
+            let ctx_inv: ui.UiContext = ui.UiContext.new()
+            ui.init_gpu_gl(mut ctx_inv)
+            defer ui.destroy_gpu_gl(mut ctx_inv)
+            let k_gold: u64 = content.id_hash_full("minecraft:gold_ingot")
+            assert ui.queue_item_icon_rgba8(mut ctx_inv, k_gold, px, 1u32, 1u32) == 0i32
+            assert rt_gl_aux_migrate_owned_icons_to_array(mut aux, mut ctx_inv, true) == .Deferred
+            assert aux.pending_migrate_ready
+            assert gpu.ItemIconAtlas.remove_entry(mut aux.icon_atlas, k_gold)
+            assert !rt_gl_aux_try_publish_pending_migration(mut aux, mut ctx_inv)
+            assert !aux.pending_migrate_ready
+            assert ctx_inv.item_tex_owned
+
+            std.hot.box_put<RtGlAux>(ah, move aux)
+            rt_gl_aux_destroy_gpu()
+        }
+    }
+    assert gl_api.mock_gl_is_clean(mock)
+}
