@@ -4,6 +4,9 @@
 #if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
 #define _DARWIN_C_SOURCE
 #endif
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -181,6 +184,25 @@ typedef void *(*msys_cgl_cur_fn)(void);
 #else
 typedef void *(*msys_glx_gpa_fn)(const unsigned char *);
 typedef void *(*msys_glx_cur_fn)(void);
+typedef void *(*msys_egl_gpa_fn)(const char *);
+typedef void *(*msys_egl_cur_fn)(void);
+
+typedef struct MsysLinuxGlLoader {
+    msys_glx_gpa_fn glx_gpa;
+    msys_egl_gpa_fn egl_gpa;
+} MsysLinuxGlLoader;
+
+static void *msys_linux_egl_sym(const char *name, void **egl_mod_inout) {
+    void *sym = dlsym(RTLD_DEFAULT, name);
+    if (sym) return sym;
+    if (!*egl_mod_inout) {
+        *egl_mod_inout = dlopen("libEGL.so.1", RTLD_LAZY | RTLD_NOLOAD);
+    }
+    if (*egl_mod_inout) {
+        return dlsym(*egl_mod_inout, name);
+    }
+    return NULL;
+}
 #endif
 
 typedef struct MsysGlProcs {
@@ -406,14 +428,13 @@ static void *msys_resolve_proc(
     p = dlsym(RTLD_DEFAULT, name);
     if (msys_ptr_valid(p)) return p;
 #else
-    (void)gl_mod;
-    msys_glx_gpa_fn glx_gpa = NULL;
-    {
-        void *sym = dlsym(RTLD_DEFAULT, "glXGetProcAddressARB");
-        if (sym) memcpy(&glx_gpa, &sym, sizeof(glx_gpa));
+    const MsysLinuxGlLoader *ll = (const MsysLinuxGlLoader *)gl_mod;
+    if (ll && ll->glx_gpa) {
+        p = ll->glx_gpa((const unsigned char *)name);
+        if (msys_ptr_valid(p)) return p;
     }
-    if (glx_gpa) {
-        p = glx_gpa((const unsigned char *)name);
+    if (ll && ll->egl_gpa) {
+        p = ll->egl_gpa(name);
         if (msys_ptr_valid(p)) return p;
     }
     p = dlsym(RTLD_DEFAULT, name);
@@ -469,14 +490,37 @@ int32_t msys_gl_init(uint64_t loader_fn) {
         }
     }
 #else
+    MsysLinuxGlLoader linux_loader;
+    memset(&linux_loader, 0, sizeof(linux_loader));
+    void *egl_mod = NULL;
+    {
+        void *sym = dlsym(RTLD_DEFAULT, "glXGetProcAddressARB");
+        if (sym) memcpy(&linux_loader.glx_gpa, &sym, sizeof(linux_loader.glx_gpa));
+    }
     if (!user_loader) {
         msys_glx_cur_fn glx_cur = NULL;
-        void *sym = dlsym(RTLD_DEFAULT, "glXGetCurrentContext");
-        if (sym) memcpy(&glx_cur, &sym, sizeof(glx_cur));
-        if (glx_cur && glx_cur() == NULL) {
+        void *glx_sym = dlsym(RTLD_DEFAULT, "glXGetCurrentContext");
+        if (glx_sym) memcpy(&glx_cur, &glx_sym, sizeof(glx_cur));
+
+        int has_ctx = (glx_cur && glx_cur() != NULL) ? 1 : 0;
+        msys_egl_cur_fn egl_cur = NULL;
+        if (!has_ctx) {
+            void *egl_sym = msys_linux_egl_sym("eglGetCurrentContext", &egl_mod);
+            if (egl_sym) memcpy(&egl_cur, &egl_sym, sizeof(egl_cur));
+            if (egl_cur && egl_cur() != NULL) {
+                has_ctx = 1;
+                void *egl_gpa_sym = msys_linux_egl_sym("eglGetProcAddress", &egl_mod);
+                if (egl_gpa_sym) {
+                    memcpy(&linux_loader.egl_gpa, &egl_gpa_sym, sizeof(linux_loader.egl_gpa));
+                }
+            }
+        }
+        if ((glx_cur || egl_cur) && !has_ctx) {
+            if (egl_mod) dlclose(egl_mod);
             return -1;
         }
     }
+    gl_mod = (void *)&linux_loader;
 #endif
 
     LOAD_GL(GetString);
@@ -572,6 +616,9 @@ int32_t msys_gl_init(uint64_t loader_fn) {
     LOAD_GL(EndQuery);
     LOAD_GL(GetQueryObjectuiv);
     LOAD_GL(GetQueryObjectui64v);
+#if !defined(_WIN32) && !defined(__APPLE__)
+    if (egl_mod) dlclose(egl_mod);
+#endif
 
     if (!g_gl.GetString || !g_gl.GetIntegerv || !g_gl.CreateProgram ||
         !g_gl.CreateShader || !g_gl.UseProgram || !g_gl.GenBuffers ||
