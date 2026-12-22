@@ -1,4 +1,4 @@
-# Wave 5 Architecture — Entities, Weapons, Armor, Combat, Loot & Progression
+# Wave 5 Architecture - Entities, Weapons, Armor, Combat, Loot & Progression
 
 > **Status:** Builder-Ready Principal Architecture Spec (`1.7.10` · `1.21.1` · `26.1.2`)
 > **Design Mandate:** Fewest orthogonal primitives (`anomaly-design`), zero per-entity/per-item Java subclass explosion, `@budget(max_heap_allocs: 0)` SoA hot paths, strict package DAG (`Tier(dep) < Tier(pkg)`), and locked 10-function `marrow_*` C ABI.
@@ -10,13 +10,13 @@
 Legacy mod loaders turn every mob, projectile, modular tool, enchantment, potion, and loot rule into Java class hierarchies, `SynchedEntityData` reflection keys, per-tick `DataComponentMap` / `NBTTagCompound` clones, and Mixin priority roulette. Marrow collapses all nine subsystems into **four orthogonal primitives**:
 
 1. **Five fixed Java proxy classes (`MarrowProxyEntity`, `MarrowProxyProjectile`, `MarrowProxyItem`, `MarrowProxyArmor`, `MarrowProxyEffect`):** Zero per-content Java subclasses; `.clot` `SECT_BIN_TABLES` drives cross-version registration at boot.
-2. **100% SoA `EntityWorld` + bytecode `AiBrain` in `marrow/sim`:** Generational `EntityId(u64)` handles, flat intrusive mount trees, dirty-bit batched `CMD_ENTITY_SYNC`, and zero-allocation utility/behavior-tree ticking.
+2. **100% SoA `EntityWorld` + bytecode `AiBrain` in `packages/game/sim`:** Generational `EntityId(u64)` handles, flat intrusive mount trees, dirty-bit batched `CMD_ENTITY_SYNC`, and zero-allocation utility/behavior-tree ticking.
 3. **Two-plane `MetaStore` item state (`meta_id: u32` + `aux_val: u64`):** Content-addressed immutable part/module archetypes (`O(1)` Tinkers'/MekaSuit stat & trait lookup) separated from high-frequency mutable scalars (FE energy, heat, charge, durability).
 4. **Virtual `.clot` datapack synthesis (`1.21.1` / `26.1.2`) + direct registry synthesis (`1.7.10`):** One declarative Blood table compiles AOT during `marrow fuse` into both compact binary runtime tables (`SECT_BIN_TABLES`) and `1.21+` registry JSONs (`SECT_ASSET_VFS`), requiring zero `MappedRegistry` unfreezing reflection.
 
 ---
 
-## 1. Entities: One Java Proxy, 100% SoA in Blood (`marrow/sim/entity.blood`)
+## 1. Entities: One Java Proxy, 100% SoA in Blood (`packages/game/sim/entity.blood`)
 
 ### 1.1 Generational `EntityId(u64)` & Declarative `EntityDef` (`MENT` `0x544E454D`)
 
@@ -124,7 +124,7 @@ pub struct EntityDef {
 | **`1.21.1`** | Registers one `EntityType<MarrowProxyEntity>` per `EntityDef` into `BuiltInRegistries.ENTITY_TYPE` (`NeoForge` `RegisterEvent` or early vanilla bootstrap) + `DefaultAttributes` supplier. | Single `MarrowEntityRenderer` emits `VertexConsumer` quads into `RenderType.entityCutoutNoCull`. |
 | **`26.1.2`** | Same `BuiltInRegistries.ENTITY_TYPE` loop passing mandatory `ResourceKey<EntityType<?>>` to `EntityType.Builder.build(key)` and binding GL 3.3 Core `RenderType`. | Same single `MarrowEntityRenderer`; zero per-entity `SynchedEntityData` descriptors. |
 
-- **Batched `CMD_ENTITY_SYNC`:** `EntityWorld` maintains a 2-level dirty bitset (`dirty_summary: Vec<u64>` over `dirty_mask: Vec<u16>`). At the end of `HOOK_SERVER_TICK`, only dirty entities serialize `[mc_id: i32, mask: u16, <changed fields only>]` (`DIRTY_POS=1`, `DIRTY_VEL=2`, `DIRTY_ROT=4`, `DIRTY_HP=8`, `DIRTY_ANIM=16`, `DIRTY_MOUNT=32`, `DIRTY_META=64`, `DIRTY_ATTRS=128`, `DIRTY_NAV=256`, `DIRTY_DESPAWN=32768`) into one `CmdRing` `CMD_ENTITY_SYNC` command and one `PacketArena` `S2C` frame — eliminating `1.7.10`'s 31-key `DataWatcher` ceiling and `1.21+` per-entity packet churn.
+- **Batched `CMD_ENTITY_SYNC`:** `EntityWorld` maintains a 2-level dirty bitset (`dirty_summary: Vec<u64>` over `dirty_mask: Vec<u16>`). At the end of `HOOK_SERVER_TICK`, only dirty entities serialize `[mc_id: i32, mask: u16, <changed fields only>]` (`DIRTY_POS=1`, `DIRTY_VEL=2`, `DIRTY_ROT=4`, `DIRTY_HP=8`, `DIRTY_ANIM=16`, `DIRTY_MOUNT=32`, `DIRTY_META=64`, `DIRTY_ATTRS=128`, `DIRTY_NAV=256`, `DIRTY_DESPAWN=32768`) into one `CmdRing` `CMD_ENTITY_SYNC` command and one `PacketArena` `S2C` frame, eliminating `1.7.10`'s 31-key `DataWatcher` ceiling and `1.21+` per-entity packet churn.
 
 ---
 
@@ -196,17 +196,17 @@ pub struct ArmorStats {
 ### 2.2 Two-Plane `MetaStore`: Zero-NBT Modular Part Composition
 
 Every item stack crosses the boundary as `@repr(C) @derive(Copy, Eq) pub struct StackHandle { pub item_id: u16, pub count: u16, pub meta_id: u32, pub aux_val: u64 }` (`16 B`):
-- **Plane 1 — Interned Structural Archetype (`meta_id: u32`):** When a player assembles a Tinkers' Broadsword (`Manyullyn Blade + Paper Guard + Ardite Handle + Quartz III`) or installs MekaSuit units (`Jetpack + Gravitational Modulating + Radiation Shielding`), `Data.intern_meta(kv_pairs)` hashes the canonical sorted `[MetaKV]` slice (`key: u16, tag: u8, val: u64`), stores it once in CSR, precomputes derived `ToolStats` / `ArmorStats` / `trait_mask: u64` / `bar_rgb: u32`, and returns a permanent `u32` `meta_id`. Every swing, block-break speed check, and tooltip/layer tint resolves in **`O(1)` (`meta_table[meta_id]`) with `0` heap allocations**.
-- **Plane 2 — Fast Mutable Scalar (`aux_val: u64`):** Energy (`FE`/`µI`), durability wear, bow draw ticks, or fluid `mB` mutate `aux_val` in place without re-interning `meta_id`. Synced to MC via one `long` tag (`stackTagCompound.setLong("mrw_aux", aux)` on `1.7.10`; single registered `DataComponentType<Long>` `marrow:aux` + `DataComponentType<Integer>` `marrow:meta` on `1.21.1` / `26.1.2`).
-- **Zero-FFM Custom Durability & Dual Bars:** `MarrowProxyItem` computes bar width and `0xRRGGBB` directly on the Java render thread from `(aux_val, item_def.max_energy_or_dmg, meta_bar_rgb)` cached in an off-heap LUT — rendering 108 modded items in a container screen incurs **0 native crossings per frame**.
+- **Plane 1 - Interned Structural Archetype (`meta_id: u32`):** When a player assembles a Tinkers' Broadsword (`Manyullyn Blade + Paper Guard + Ardite Handle + Quartz III`) or installs MekaSuit units (`Jetpack + Gravitational Modulating + Radiation Shielding`), `Data.intern_meta(kv_pairs)` hashes the canonical sorted `[MetaKV]` slice (`key: u16, tag: u8, val: u64`), stores it once in CSR, precomputes derived `ToolStats` / `ArmorStats` / `trait_mask: u64` / `bar_rgb: u32`, and returns a permanent `u32` `meta_id`. Every swing, block-break speed check, and tooltip/layer tint resolves in **`O(1)` (`meta_table[meta_id]`) with `0` heap allocations**.
+- **Plane 2 - Fast Mutable Scalar (`aux_val: u64`):** Energy (`FE`/`µI`), durability wear, bow draw ticks, or fluid `mB` mutate `aux_val` in place without re-interning `meta_id`. Synced to MC via one `long` tag (`stackTagCompound.setLong("mrw_aux", aux)` on `1.7.10`; single registered `DataComponentType<Long>` `marrow:aux` + `DataComponentType<Integer>` `marrow:meta` on `1.21.1` / `26.1.2`).
+- **Zero-FFM Custom Durability & Dual Bars:** `MarrowProxyItem` computes bar width and `0xRRGGBB` directly on the Java render thread from `(aux_val, item_def.max_energy_or_dmg, meta_bar_rgb)` cached in an off-heap LUT, so rendering 108 modded items in a container screen incurs **0 native crossings per frame**.
 
 ### 2.3 Tool/Weapon Hooks, 5-Stage `DamagePipeline` & Locomotion Overrides
 
 - **Zero-Crossing Break Speed + Dynamic Action Hooks (`@budget(max_heap_allocs: 0)`):**
-  - `on_block_break_speed(stack: StackHandle, block_state: u32, flags: u8) -> f32` — evaluated for `HF_TARGET_BLOCK_ID` into `HF_OUT_BREAK_SPEED` (`0x3B0`, `OUT_BREAK_SPEED_OVERRIDE`).
-  - `on_mine_block(actor: EntityId, stack: StackHandle, x: i32, y: i32, z: i32, block_state: u32) -> StackHandle` — deducts energy/durability and drives 3x3 hammer / vein-miner breaks.
-  - `on_attack_entity(attacker: EntityId, target: EntityId, stack: StackHandle, base_dmg: f32) -> (f32, StackHandle)` — custom cleave, armor-pierce, bleed/radiation procs, and energy drain.
-  - `on_use_item(actor: EntityId, stack: StackHandle, hand: u8) -> (u8, StackHandle)` & `on_use_tick(actor: EntityId, stack: StackHandle, ticks_held: u16, released: bool) -> StackHandle` — bows, crossbows, directional shields, and plasma/laser chargers via `HOOK_ITEM_ACTION` (`HostFrame` `0x540` mailbox).
+  - `on_block_break_speed(stack: StackHandle, block_state: u32, flags: u8) -> f32` - evaluated for `HF_TARGET_BLOCK_ID` into `HF_OUT_BREAK_SPEED` (`0x3B0`, `OUT_BREAK_SPEED_OVERRIDE`).
+  - `on_mine_block(actor: EntityId, stack: StackHandle, x: i32, y: i32, z: i32, block_state: u32) -> StackHandle` - deducts energy/durability and drives 3x3 hammer / vein-miner breaks.
+  - `on_attack_entity(attacker: EntityId, target: EntityId, stack: StackHandle, base_dmg: f32) -> (f32, StackHandle)` - custom cleave, armor-pierce, bleed/radiation procs, and energy drain.
+  - `on_use_item(actor: EntityId, stack: StackHandle, hand: u8) -> (u8, StackHandle)` & `on_use_tick(actor: EntityId, stack: StackHandle, ticks_held: u16, released: bool) -> StackHandle` - bows, crossbows, directional shields, and plasma/laser chargers via `HOOK_ITEM_ACTION` (`HostFrame` `0x540` mailbox).
 - **Deterministic 5-Stage `DamagePipeline` (`HOOK_COMBAT_DAMAGE`):** Replaces Mixin order guesswork with a fixed pipeline:
   1. **`STAGE_IMMUNITY`:** Checks `DamageTypeDef` vs entity flags/effects/modules (e.g. MekaSuit Hazmat module cancels `mekanism:radiation` with `OUT_CANCEL_EVENT`).
   2. **`STAGE_ENERGY_SHIELD`:** Iterates equipped `ITEM_ENERGY_SHIELD` slots ordered by `(shield_priority DESC, mod_topo_order ASC, slot ASC)` unless `DMG_BYPASS_ENERGY_SHIELD` is set; deducts `aux_val` energy atomically and subtracts absorbed damage.
@@ -219,7 +219,7 @@ Every item stack crosses the boundary as `@repr(C) @derive(Copy, Eq) pub struct 
 
 ## 3. Enchantments, Status Effects & Damage Types (`MENC`, `MEFF`, `MDMG`)
 
-| Table Magic | Blood Declarative Record (`marrow/sim`) | `1.7.10` Host Mapping | `1.21.1` & `26.1.2` Host Mapping |
+| Table Magic | Blood Declarative Record (`packages/game/sim`) | `1.7.10` Host Mapping | `1.21.1` & `26.1.2` Host Mapping |
 |---|---|---|---|
 | **`MENC`** (`0x434E454D`) | `EnchantmentDef { id_hash: u64, max_lvl: u8, weight: u8, min_cost: u8, span_cost: u8, slots_mask: u8, item_tag: u32, excl_group: u16, flags: u16, bonus_kind: u8, bonus_per_lvl: f32 }` | Allocates free slot in `Enchantment.enchantmentsList[0..255]` via one `MarrowProxyEnchantment(enchIdx)`. | `marrow fuse` emits `data/<ns>/enchantment/<id>.json` + vanilla table/curse tags into `.clot` `SECT_ASSET_VFS` virtual datapack; Blood executes `on_enchant_hit`/`mine`. |
 | **`MEFF`** (`0x4646454D`) | `EffectDef { id_hash: u64, icon_hash: u64, rgb: u32, tick_interval: u16, category: u8, flags: u8, mods: [AttrModSpec; 4] }` + optional `PotionRecipeDef` | Expands `Potion.potionTypes` if `< 256`; binds one `MarrowProxyEffect` drawing `icon_hash` from `SECT_TEX_ATLAS`. | Registers `MarrowProxyEffect` in `BuiltInRegistries.MOB_EFFECT` + `PotionBrewing`; `EFF_PERSIST_DEATH` keeps radiation/curses across respawn in `EntityWorld`. |
@@ -229,18 +229,18 @@ Every item stack crosses the boundary as `@repr(C) @derive(Copy, Eq) pub struct 
 
 ## 4. Loot Tables, Non-Invasive Loot Modifiers, Advancements & Stats (`MLOT`, `MADV`)
 
-1. **Zero-Allocation `LootTableDef` & `HOOK_LOOT_MODIFY` (`marrow/sim/loot.blood`):**
+1. **Zero-Allocation `LootTableDef` & `HOOK_LOOT_MODIFY` (`packages/game/sim/loot.blood`):**
    - `MLOT` compiles weighted `LootPool`s, `LootEntry`s, fixed-point `Q16` conditions (`SURVIVES_EXPLOSION`, `SILK_TOUCH`, `NO_SILK_TOUCH`, `KILLED_BY_PLAYER`, `RANDOM_CHANCE`, `LOOTING_CHANCE`, `MATCH_TOOL_TAG`), and functions (`ORE_FORTUNE`, `UNIFORM_FORTUNE`, `LOOTING_BONUS`, `FURNACE_SMELT` via `O(1)` `sim` recipe LUT, `COPY_META` for wrenchable energy/fluid blocks) into flat binary arrays.
    - **Replacing NeoForge GLM without Reflection:** Declarative cross-mod injections compile as static `LootInjectorDef` rows (`target_table_hash: u64`, `cond_mask: u32`, `entry: LootEntry`) merged in `SECT_TOPO_ORDER` at `marrow fuse` time (`0` runtime JSON codecs!). Dynamic procedural modifiers subscribe `HOOK_LOOT_MODIFY`, mutating a fixed 32-slot `LootDropBuf` (`512 B`, `@budget(max_heap_allocs: 0)`) in `HostFrame` `0x540` across `1.7.10` (`HarvestDropsEvent` / `LivingDropsEvent`), `1.21.1`, and `26.1.2` (`LootTable.getRandomItemsRaw` tail hook).
 2. **`AdvancementDef` DAG & `StatDef` (`MADV` `0x5644414D`):**
    - `AdvancementDef { id_hash: u64, parent_hash: u64, icon_item: u16, icon_meta: u32, frame: u8, flags: u8, reward_xp: u16, reward_loot: u32, criteria_off: u32, criteria_len: u8 }`. `marrow check` validates an acyclic parent DAG across all mods in the pack.
-   - On `1.21.1` / `26.1.2`, `marrow fuse` emits virtual `data/<ns>/advancement/<id>.json` in `SECT_ASSET_VFS`. On `1.7.10`, `marrow/host` auto-lays out the exact same DAG onto an `AchievementPage` Sugiyama `(col * 2, row * 2)` grid of `Achievement` nodes. Custom triggers fire via `CMD_GRANT_ADVANCEMENT` and `CMD_ADD_STAT`.
+   - On `1.21.1` / `26.1.2`, `marrow fuse` emits virtual `data/<ns>/advancement/<id>.json` in `SECT_ASSET_VFS`. On `1.7.10`, `host` auto-lays out the exact same DAG onto an `AchievementPage` Sugiyama `(col * 2, row * 2)` grid of `Achievement` nodes. Custom triggers fire via `CMD_GRANT_ADVANCEMENT` and `CMD_ADD_STAT`.
 
 ---
 
 ## 5. Exact Minimal Surface Additions (`sdk`, `wire`, `host`, `agent` & Blood Wishlist)
 
-### 5.1 `marrow/sdk` — Minimal `World` & `Data` Services (`///`-Documented, `SimHost`-Backed)
+### 5.1 `packages/sdk` - Minimal `World` & `Data` Services (`///`-Documented, `SimHost`-Backed)
 
 Gated by existing `CAP_WORLD_READ` (`World` queries, `Data` reads) and `CAP_WORLD_WRITE` (`World` mutations, `Data` progression); **zero new capability bits** required.
 
@@ -304,23 +304,23 @@ pub service Data {
 }
 ```
 
-### 5.2 `marrow/wire`, `marrow/host` & `marrow/agent` Delta Matrix
+### 5.2 `packages/core/wire`, `host` & `packages/agent/agent` Delta Matrix
 
-- **`marrow/wire` Constants (Zero C ABI Expansion; `HOST_FRAME_BYTES` Stays `4,096 B`):**
+- **`packages/core/wire` Constants (Zero C ABI Expansion; `HOST_FRAME_BYTES` Stays `4,096 B`):**
   - *Hook bits (`24..28`, leaving `19..23` clean for `BLK-004` Block/Container lifecycle):* `HOOK_ENTITY_TICK = 1u64 << 24u64`, `HOOK_COMBAT_DAMAGE = 1u64 << 25u64`, `HOOK_ITEM_ACTION = 1u64 << 26u64`, `HOOK_EFFECT_TICK = 1u64 << 27u64`, `HOOK_LOOT_MODIFY = 1u64 << 28u64` (bump `pack.HOOK_TABLE_COUNT` from `20` to `32`).
   - *Output flags & `HostFrame` previously-unused pad offsets:* `OUT_MOVEMENT_OVERRIDE = 1u32 << 7u32`, `OUT_BREAK_SPEED_OVERRIDE = 1u32 << 8u32`; `HF_OUT_MOVE_BLOCK = 0x388u64` (`40 B`), `HF_OUT_BREAK_SPEED = 0x3B0u64` (`4 B`), `HF_HELD_STACK = 0x3B4u64` (`16 B`), `HF_COMBAT_LOOT_MAILBOX = 0x540u64` (`192 B` synchronous exchange for `HOOK_COMBAT_DAMAGE`, `HOOK_ITEM_ACTION`, and `HOOK_LOOT_MODIFY`).
   - *`EventRing` (`16..23`):* `EV_ENTITY_SPAWN = 16u16`, `EV_ENTITY_DESPAWN = 17u16`, `EV_ENTITY_INTERACT = 18u16`, `EV_ENTITY_ATTACK = 19u16`, `EV_ENTITY_DAMAGE = 20u16`, `EV_ITEM_USE = 21u16`, `EV_ITEM_MINE = 22u16`, `EV_LOOT_ROLL = 23u16`.
   - *`CmdRing` (`16..23`):* `CMD_ENTITY_SPAWN = 16u16`, `CMD_ENTITY_DESPAWN = 17u16`, `CMD_ENTITY_SYNC = 18u16`, `CMD_APPLY_DAMAGE = 19u16`, `CMD_EFFECT_SYNC = 20u16`, `CMD_STACK_MUTATE = 21u16`, `CMD_GRANT_ADVANCEMENT = 22u16`, `CMD_ADD_STAT = 23u16`.
   - *`marrow_query`:* `QUERY_BIN_TABLE = 7u64` (`arg` = `MENT`/`MITM`/`MENC`/`MEFF`/`MDMG`/`MLOT`/`MADV` magic `u32`).
-- **`marrow/host` (`~320` LOC Java total across `1.7.10`, `1.21.1`, `26.1.2`):**
+- **`host` (`~320` LOC Java total across `1.7.10`, `1.21.1`, `26.1.2`):**
   - `ProxyContentBridge.java` (`~160` LOC): Registers the 5 proxy classes from `QUERY_BIN_TABLE`, maintains `Int2Int` `mcEntityId <-> slot` lookup, drains `CMD_ENTITY_SYNC` / `CMD_STACK_MUTATE` / `CMD_EFFECT_SYNC` / `CMD_GRANT_ADVANCEMENT`, and populates `HF_COMBAT_LOOT_MAILBOX` on hurt/mine/use/loot callbacks.
   - `ClotPackResources.java` (`~55` LOC, `1.21.1` & `26.1.2`): Zero-copy `PackResources` backed by `QUERY_ASSET_BYTES` feeding synthesized enchantment, damage-type, loot-table, tag, and advancement JSONs to `PackRepository`.
   - `Legacy1710ContentAdapter.java` (`~105` LOC, `1.7.10`): Binds `EntityRegistry`, `Enchantment.enchantmentsList`, `Potion.potionTypes` expansion, `AchievementPage` Sugiyama grid, and `EntityLivingBase.func_70097_a` (`attackEntityFrom`) + `Block.func_149690_a` (`dropBlockAsItemWithChance`) 2-instruction `ClassFile` hooks.
-- **`marrow/agent` Headless E2E Verbs (`POST /act` & `GET /state`):**
+- **`packages/agent/agent` Headless E2E Verbs (`POST /act` & `GET /state`):**
   - Six new `AgentAction` variants: `spawn_entity`, `equip_item`, `attack_entity`, `use_item` (`start|hold|release`, `ticks`), `damage_entity` (`damage_type`, `amount`), and `roll_loot` (`table`, `seed`, `looting`, `fortune`, `silk`).
   - Seven new `GET /state` scalar keys (`entity_count`, `last_spawned_entity`, `player_hp`, `player_shield_energy`, `active_effects_count`, `last_loot_count`, `advancements_granted`) usable directly in `POST /wait` (`WaitKind.StateEq`).
 
-### 5.3 One-Sentence Blood Language Wishlist Items (For `docs/ledgers/BLOOD_FEEDBACK.md`)
+### 5.3 One-Sentence Blood Language Wishlist Items (For `site/docs/ledgers/BLOOD_FEEDBACK.md`)
 
 1. **`BLD-017` (`@bitflags`):** Add a `@bitflags` attribute on `u8`/`u16`/`u32`/`u64` enums for type-safe `|`/`&`/`.has()` flag masks without manual `1u32 << N` constant boilerplate.
 2. **`BLD-018` (`const xxh64`):** Support compile-time string hashing (`const ID: u64 = std.hash.xxh64("mod:item", 0u64)`) so `match` arms can dispatch directly on registry hashes at zero startup cost.
@@ -335,12 +335,12 @@ pub service Data {
 
 | Track | Exclusive File Ownership | Scope & `@budget(max_heap_allocs: 0)` Unit/Property Acceptance Criteria |
 |---|---|---|
-| **W6-A (`wire` + `pack` + `manifest`)** | `marrow/wire/lib.blood`, `marrow/pack/lib.blood`, `marrow/manifest/caps.blood`, `marrow/manifest/codegen.blood` | Add `HOOK_*` (`24..28`), `EV_*`/`CMD_*` (`16..23`), `OUT_*` (`7..8`), `HF_COMBAT_LOOT_MAILBOX`, `QUERY_BIN_TABLE`, and `HOOK_TABLE_COUNT = 32`. Gate: round-trip codec property tests + `0`-alloc `CmdRing` `CMD_ENTITY_SYNC` batching test. |
-| **W6-B (`sim` Entities & AI VM)** | `marrow/sim/entity.blood`, `marrow/sim/ai_vm.blood`, `marrow/sim/entity_test.blood` | `EntityDef` (`MENT`), generational `EntityId`, `EntityWorld` SoA, `AiBrain` VM, swept projectiles, intrusive multi-seat mounts, breeding/taming, and 2-level dirty sync packer. Gate: `0`-alloc tick of `2,000` mobs + `4,000` projectiles in `< 500 µs`; generation-wrap ABA fuzz test (`50,000` spawn/despawn ops). |
-| **W6-C (`sim` Gear, `MetaStore`, Combat & Loot)** | `marrow/sim/meta.blood`, `marrow/sim/combat.blood`, `marrow/sim/loot.blood`, `marrow/sim/combat_test.blood` | `MITM`/`MENC`/`MEFF`/`MDMG`/`MLOT`/`MADV` codecs, CSR `MetaStore` interner, 5-stage `DamagePipeline`, `LootTableDef` evaluator + topo-ordered `LootDropBuf` modifiers, and advancement DAG validator. Gate: `0`-alloc damage/loot fuzz (`10,000` hits verifying exact energy conservation `pre_fe - post_fe == absorbed * fe_per_dmg` and Fortune/Looting monotonicity). |
-| **W6-D (`sdk` + `runtime` + `cli` + `agent`)** | `marrow/sdk/world_data.blood`, `marrow/sdk/sim_host.blood`, `marrow/runtime/combat_bridge.blood`, `marrow/cli/cmd_fuse_inspect.blood`, `marrow/agent/lib.blood` | `World` + `Data` SDK services, deterministic `< 10 ms` `SimHost` implementations, `marrow fuse` `1.21+` `SECT_ASSET_VFS` JSON synthesizer (`enchantment`, `damage_type`, `loot_table`, `advancement`), and 6 `POST /act` combat/entity verbs. Gate: full `SimHost` boss + Tinkers' hammer + MekaSuit shield test + `/act` HTTP parser tests (`401`/`403` preserved). |
-| **W6-E (`host` Cross-Version Java Proxies)** | `marrow/host/agent/com/marrow/host/ProxyContentBridge.java`, `ClotPackResources.java`, `Legacy1710ContentAdapter.java`, `AdapterRegistry.java`, `HostAbi.java` | 5 Java proxy classes, zero-FFM inventory dual-bar renderer, `ClotPackResources` (`1.21.1`/`26.1.2`), `1.7.10` `EntityRegistry`/`Potion`/`AchievementPage` bridge, and `HF_COMBAT_LOOT_MAILBOX` wiring (`<= 350` new Java LOC). Gate: `HostSelfTest` + clean `--release` builds. |
-| **W6-F (Showcase Mod & Live 3-Version E2E + Golden Keyframes)** | `marrow/mods/arsenal/**`, `marrow/e2e/**` | Reference combat/entity mod (`arsenal`: custom ranged+mount sentinel mob, modular 3x3 autosmelt hammer, energy-shield chestplate + jetpack, bleed/radiation effects, custom enchant, loot injector, advancement tree) + automated `marrow e2e` suite across **`1.7.10`**, **`1.21.1`**, and **`26.1.2`**. |
+| **W6-A (`wire` + `pack` + `manifest`)** | `packages/core/wire/lib.blood`, `packages/core/pack/lib.blood`, `packages/core/manifest/caps.blood`, `packages/core/manifest/codegen.blood` | Add `HOOK_*` (`24..28`), `EV_*`/`CMD_*` (`16..23`), `OUT_*` (`7..8`), `HF_COMBAT_LOOT_MAILBOX`, `QUERY_BIN_TABLE`, and `HOOK_TABLE_COUNT = 32`. Gate: round-trip codec property tests + `0`-alloc `CmdRing` `CMD_ENTITY_SYNC` batching test. |
+| **W6-B (`sim` Entities & AI VM)** | `packages/game/sim/entity.blood`, `packages/game/sim/ai_vm.blood`, `packages/game/sim/entity_test.blood` | `EntityDef` (`MENT`), generational `EntityId`, `EntityWorld` SoA, `AiBrain` VM, swept projectiles, intrusive multi-seat mounts, breeding/taming, and 2-level dirty sync packer. Gate: `0`-alloc tick of `2,000` mobs + `4,000` projectiles in `< 500 µs`; generation-wrap ABA fuzz test (`50,000` spawn/despawn ops). |
+| **W6-C (`sim` Gear, `MetaStore`, Combat & Loot)** | `packages/game/sim/meta.blood`, `packages/game/sim/combat.blood`, `packages/game/sim/loot.blood`, `packages/game/sim/combat_test.blood` | `MITM`/`MENC`/`MEFF`/`MDMG`/`MLOT`/`MADV` codecs, CSR `MetaStore` interner, 5-stage `DamagePipeline`, `LootTableDef` evaluator + topo-ordered `LootDropBuf` modifiers, and advancement DAG validator. Gate: `0`-alloc damage/loot fuzz (`10,000` hits verifying exact energy conservation `pre_fe - post_fe == absorbed * fe_per_dmg` and Fortune/Looting monotonicity). |
+| **W6-D (`sdk` + `runtime` + `cli` + `agent`)** | `packages/sdk/world_data.blood`, `packages/sdk/sim_host.blood`, `packages/runtime/combat_bridge.blood`, `cli/cmd_fuse_inspect.blood`, `packages/agent/agent/lib.blood` | `World` + `Data` SDK services, deterministic `< 10 ms` `SimHost` implementations, `marrow fuse` `1.21+` `SECT_ASSET_VFS` JSON synthesizer (`enchantment`, `damage_type`, `loot_table`, `advancement`), and 6 `POST /act` combat/entity verbs. Gate: full `SimHost` boss + Tinkers' hammer + MekaSuit shield test + `/act` HTTP parser tests (`401`/`403` preserved). |
+| **W6-E (`host` Cross-Version Java Proxies)** | `host/agent/com/marrow/host/ProxyContentBridge.java`, `ClotPackResources.java`, `Legacy1710ContentAdapter.java`, `AdapterRegistry.java`, `HostAbi.java` | 5 Java proxy classes, zero-FFM inventory dual-bar renderer, `ClotPackResources` (`1.21.1`/`26.1.2`), `1.7.10` `EntityRegistry`/`Potion`/`AchievementPage` bridge, and `HF_COMBAT_LOOT_MAILBOX` wiring (`<= 350` new Java LOC). Gate: `HostSelfTest` + clean `--release` builds. |
+| **W6-F (Showcase Mod & Live 3-Version E2E + Golden Keyframes)** | `mods/arsenal/**`, `tests/e2e/**` | Reference combat/entity mod (`arsenal`: custom ranged+mount sentinel mob, modular 3x3 autosmelt hammer, energy-shield chestplate + jetpack, bleed/radiation effects, custom enchant, loot injector, advancement tree) + automated `marrow e2e` suite across **`1.7.10`**, **`1.21.1`**, and **`26.1.2`**. |
 
 ### Mandatory Headless E2E & Golden Keyframe Gates (`W6-F`, `1.7.10` · `1.21.1` · `26.1.2`)
 1. **Entity + Mount + Projectile Keyframe (`/screenshot?stage=final`):** `POST /act` `spawn_entity` sentinel + mount + fire projectile burst under `ClockMode.Step`; verify `entity_count` via `POST /wait`, capture world keyframe showing rendered rig + boss bar, and inspect `5x` diff PNG against golden snapshot.

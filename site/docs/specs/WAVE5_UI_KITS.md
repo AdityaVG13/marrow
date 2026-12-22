@@ -9,29 +9,29 @@ Marrow separates **mechanism** (deterministic layout, rich text, single-draw-cal
 ```
 Tier 4 Mods      bloodstream · vitals · probe · siphon · showcase · third-party mods
                         │                       │
-Tier 2/3 Kits    marrow/kits/vanilla     marrow/kits/studio     community .Kit packages
+Tier 2/3 Kits    kits/vanilla            kits/studio            community .Kit packages
                  (9-slice MC containers) (oc-2 precision tools) (RPG, sci-fi, minimaps)
                         └───────────┬───────────┘
 Tier 1 SDK                     marrow.Ui  (8 quick widgets + 12 orthogonal primitives)
                         ┌───────────┴───────────┐
-Tier 2 Engine       marrow/ui  (40 B instanced SDF/9-slice/item GPU canvas, 5 Z-layers)
+Tier 2 Engine       packages/engine/ui (40 B instanced SDF/9-slice/item GPU canvas, 5 Z-layers)
                         │
-Tier 0 Pure Blood   marrow/layout (flex/grid/virtual/anchors) · marrow/text (rich §/UTF-8)
+Tier 0 Pure Blood   packages/engine/layout (flex/grid/virtual/anchors) · packages/core/text (rich §/UTF-8)
 ```
 
 | Layer | Workspace Package(s) | Tier | `caps` | Responsibility |
 |---|---|---|---|---|
-| **1. Layout & Text** | `marrow/layout` (`layout`), `marrow/text` (`text`) | **0** | `[]` | Pure-Blood flex/grid solver, O(1) virtual scroll, 9-point HUD anchors, exclusion-zone collision solver, critically-damped springs, `§`/hex rich text parser, word-wrap, UTF-8 cursor/selection state |
-| **2. GPU & Input Runtime** | `marrow/sdk` (`marrow.Ui`), `marrow/ui` (`ui`), `marrow/sys` (`gl_dispatch.c`) | **1–2** | `[]` | `40 B` `UiInstance` single-draw-call renderer, 3-unit multi-atlas (`uFontAtlas`, `uKitAtlas`, `uItemSheet`), 5 Z-layers, 32 scissor slots, focus/drag/slot mechanics, hovered-slot hotkey bus, semantic `UiNode` + screenshot region tree |
-| **3. Shareable UI Kits** | `marrow/kits/vanilla`, `marrow/kits/studio`, external `kind: .Kit` | **2–3** | `[]` (`package.blood`) | Reusable, SemVer-resolved pure-Blood widget libraries compiled strictly against `marrow.Ui` + `layout` + `text`, with `.clot`-packed sprite sheets and user theme overrides (`auto` / `light` / `dark` / `high-contrast`) |
+| **1. Layout & Text** | `packages/engine/layout` (`layout`), `packages/core/text` (`text`) | **0** | `[]` | Pure-Blood flex/grid solver, O(1) virtual scroll, 9-point HUD anchors, exclusion-zone collision solver, critically-damped springs, `§`/hex rich text parser, word-wrap, UTF-8 cursor/selection state |
+| **2. GPU & Input Runtime** | `packages/sdk` (`marrow.Ui`), `packages/engine/ui` (`ui`), `packages/engine/sys` (`gl_dispatch.c`) | **1–2** | `[]` | `40 B` `UiInstance` single-draw-call renderer, 3-unit multi-atlas (`uFontAtlas`, `uKitAtlas`, `uItemSheet`), 5 Z-layers, 32 scissor slots, focus/drag/slot mechanics, hovered-slot hotkey bus, semantic `UiNode` + screenshot region tree |
+| **3. Shareable UI Kits** | `kits/vanilla`, `kits/studio`, external `kind: .Kit` | **2–3** | `[]` (`package.blood`) | Reusable, SemVer-resolved pure-Blood widget libraries compiled strictly against `marrow.Ui` + `layout` + `text`, with `.clot`-packed sprite sheets and user theme overrides (`auto` / `light` / `dark` / `high-contrast`) |
 
 ---
 
-## 2. Layer 1 — Tier 0 Pure-Blood Layout & Typography (`marrow/layout`, `marrow/text`)
+## 2. Layer 1 - Tier 0 Pure-Blood Layout & Typography (`packages/engine/layout`, `packages/core/text`)
 
 Both packages have **zero OS/OpenGL/JVM dependencies** (`caps: []`) and enforce `@budget(max_heap_allocs: 0)` on per-frame solve and wrap paths via caller-owned scratch slices.
 
-### 2.1 `marrow/layout` — Flex, Grid, Virtual Scroll, Springs & Exclusion Zones
+### 2.1 `packages/engine/layout` - Flex, Grid, Virtual Scroll, Springs & Exclusion Zones
 
 - **Flex & 2D Grid Solver (`layout.FlexNode`, `layout.GridSpec`):**
   - `Axis.Row` / `Axis.Col` containers with `pad: Edges`, `gap: f32`, `align: Align`, `justify: Justify`, `grow: f32`, `shrink: f32`, `min_size`, and `max_size` (`4pt` base grid; `18pt` slot grid pitch for Minecraft containers).
@@ -42,10 +42,10 @@ Both packages have **zero OS/OpenGL/JVM dependencies** (`caps: []`) and enforce 
   - `spring_step(mut pos: f32, mut vel: f32, target: f32, omega: f32, dt: f32) -> f32` integrates an exact `dt`-independent critically-damped (`zeta = 1.0`) spring for drawer slides, tab indicator glides, and accordions. Snaps immediately when `Host.cfg("ui.reduced_motion", "false") == "true"`.
 - **9-Point HUD Anchors & Screen Exclusion Zones (`layout.ExclusionTable`):**
   - **9-Point `Anchor` enum:** `.TopLeft`, `.TopCenter`, `.TopRight`, `.CenterLeft`, `.Center`, `.CenterRight`, `.BottomLeft`, `.BottomCenter`, `.BottomRight`.
-  - Container screens (vanilla `GuiContainer` bounds reported by `marrow/host` plus any open Marrow container/drawer calling `Ui.region(id, rect, true)`) register up to **32 exclusion rects** per frame with priority tiers (`0 = ModalContainer`, `1 = SideDrawer`, `2 =PinnedOverlay`).
-  - `solve_hud_rect(viewport: (f32, f32), anchor: Anchor, size: (f32, f32), margin: f32, excl: [ExclusionRect]) -> Option<marrow.Rect>` places HUD overlays (`Vitals`, WAILA/Jade top hover bar, recipe sidebars, minimaps) cleanly around open containers—nudging inward along the primary axis or returning `.None` (auto-fold) when occluded below `min_visible_w`.
+  - Container screens (vanilla `GuiContainer` bounds reported by `host` plus any open Marrow container/drawer calling `Ui.region(id, rect, true)`) register up to **32 exclusion rects** per frame with priority tiers (`0 = ModalContainer`, `1 = SideDrawer`, `2 =PinnedOverlay`).
+  - `solve_hud_rect(viewport: (f32, f32), anchor: Anchor, size: (f32, f32), margin: f32, excl: [ExclusionRect]) -> Option<marrow.Rect>` places HUD overlays (`Vitals`, WAILA/Jade top hover bar, recipe sidebars, minimaps) cleanly around open containers, nudging inward along the primary axis or returning `.None` (auto-fold) when occluded below `min_visible_w`.
 
-### 2.2 `marrow/text` — Rich Minecraft Spans, Word-Wrap & UTF-8 Editor
+### 2.2 `packages/core/text` - Rich Minecraft Spans, Word-Wrap & UTF-8 Editor
 
 - **Rich Span Parser (`text.parse_rich`):** Zero-alloc iterator decoding legacy Minecraft `§0..§f` (16 canonical foreground colors + exact `(rgb & 0xFCFCFC) >> 2` shadow tones), `§l` (bold), `§o` (italic), `§n` (underline), `§m` (strikethrough), `§k` (deterministic frame-seeded obfuscated glyph scramble), `§r` (reset), and inline 24-bit `<#RRGGBB>` tags into `@derive(Copy)` `TextSpan` slices.
 - **Proportional Word-Wrap & Fade (`text.wrap_spans`):** Greedy UTF-8 code-point line breaker using a `512`-entry `u8` glyph-advance table; supports crisp pixel wrapping for tooltips and **`16pt` linear trailing alpha fade** on single-line `studio` rows (never mid-word `Cata...` truncation inside narrow tiles).
@@ -53,7 +53,7 @@ Both packages have **zero OS/OpenGL/JVM dependencies** (`caps: []`) and enforce 
 
 ---
 
-## 3. Layer 2 — Tier 2 GPU Canvas, Native Item Icons & Input Runtime (`marrow/ui`)
+## 3. Layer 2 - Tier 2 GPU Canvas, Native Item Icons & Input Runtime (`packages/engine/ui`)
 
 ### 3.1 `40 B` `UiInstance` & `msys_gl_create_ui_vao` Delta (`+8 B` over Wave 2)
 
@@ -98,7 +98,7 @@ pub struct UiInstance {
 }
 ```
 
-- **`marrow/sys/c/gl_dispatch.c` exact 12-line delta:**
+- **`packages/engine/sys/c/gl_dispatch.c` exact 12-line delta:**
   - `msys_gl_create_ui_vao`: change stride `32 -> 40` on `loc 0..5`:
     - `loc 0`: `4 x GL_FLOAT` (`GL_FALSE`, stride `40`, offset `0`)
     - `loc 1`: `4 x GL_UNSIGNED_SHORT` (`GL_TRUE`, stride `40`, offset `16`)
@@ -124,32 +124,32 @@ pub struct UiInstance {
 
 ### 3.3 Crisp Dual-Page Typography (`uFontAtlas`, `512×512` `RGBA8`)
 
-- **Page 0 (`y: 0..255`, Minecraft Pixel UI):** `32×16` grid of `16×16` cells (512 glyphs: ASCII, Latin-1, arrows, currency, and status glyphs). Ships with a built-in crisp `8×16` pixel bitmap so headless/`SimHost` boots with zero external files, and **automatically ingests Mojang's active resource-pack `textures/font/ascii.png`** (`marrow/host` uploads resource-pack changes on boot and `F3+T`), scanning per-glyph non-empty alpha columns for authentic variable-width kerning. `FLAG_TEXT_SHADOW` emits a paired background glyph at `(+1, +1)` tinted with `(rgb & 0xFCFCFC) >> 2`.
-- **Page 1 (`y: 256..511`, Studio MSDF & Custom TTF UI):** Ahead-of-time pure-Blood TrueType (`cmap` / `hmtx` / `glyf`) SDF/MSDF baker in `marrow/text` compiles the default `32px` `Inter`-metric UI font—or any kit's bundled `assets/<kit>/font.ttf` during `marrow fuse`—directly into `pack.clot` `SECT_TEX_ATLAS` (zero C FreeType dependency, with embedded fallback), supporting crisp `10..21pt` labels, `tabular-nums` right-aligned numeric columns, and constant `440` selection weight (zero horizontal glyph-width jitter on hover or active state).
+- **Page 0 (`y: 0..255`, Minecraft Pixel UI):** `32×16` grid of `16×16` cells (512 glyphs: ASCII, Latin-1, arrows, currency, and status glyphs). Ships with a built-in crisp `8×16` pixel bitmap so headless/`SimHost` boots with zero external files, and **automatically ingests Mojang's active resource-pack `textures/font/ascii.png`** (`host` uploads resource-pack changes on boot and `F3+T`), scanning per-glyph non-empty alpha columns for authentic variable-width kerning. `FLAG_TEXT_SHADOW` emits a paired background glyph at `(+1, +1)` tinted with `(rgb & 0xFCFCFC) >> 2`.
+- **Page 1 (`y: 256..511`, Studio MSDF & Custom TTF UI):** Ahead-of-time pure-Blood TrueType (`cmap` / `hmtx` / `glyf`) SDF/MSDF baker in `packages/core/text` compiles the default `32px` `Inter`-metric UI font (or any kit's bundled `assets/<kit>/font.ttf` during `marrow fuse`) directly into `pack.clot` `SECT_TEX_ATLAS` (zero C FreeType dependency, with embedded fallback), supporting crisp `10..21pt` labels, `tabular-nums` right-aligned numeric columns, and constant `440` selection weight (zero horizontal glyph-width jitter on hover or active state).
 
 ### 3.4 Zero-Flicker Native Minecraft 3D Item, Block & Fluid Sheet (`uItemSheet`)
 
 Capturing raw block atlas PNGs makes 3D blocks (Crafting Tables, Stairs, Chests, Mekanism Fission Casings) look like flat unlit wall textures. Marrow renders **100% authentic Minecraft items and 3D isometric blocks** with zero JNI/FFM upcalls and zero frame-0 flicker:
 
-1. **Shared `1024×1024` FBO Sheet (`256` slots × `64×64` px = `2×` supersampled `32×32` icons):** `marrow/host` allocates `uItemSheet` once and publishes its GL texture ID and resource-pack generation counter in `HostFrame` Control Granule 1 reserved bytes (`0x0A8` `item_sheet_tex: u32`, `0x0AC` `item_sheet_gen: u32`).
-2. **O(1) Open-Addressed LRU in `marrow/ui`:** `Ui.item` / `Ui.slot` hashes `(registry_id, meta_or_components_hash)` via `xxh64`.
+1. **Shared `1024×1024` FBO Sheet (`256` slots × `64×64` px = `2×` supersampled `32×32` icons):** `host` allocates `uItemSheet` once and publishes its GL texture ID and resource-pack generation counter in `HostFrame` Control Granule 1 reserved bytes (`0x0A8` `item_sheet_tex: u32`, `0x0AC` `item_sheet_gen: u32`).
+2. **O(1) Open-Addressed LRU in `packages/engine/ui`:** `Ui.item` / `Ui.slot` hashes `(registry_id, meta_or_components_hash)` via `xxh64`.
    - **Cache hit (`>99.9%` of frames):** Emits one `ITEM_ICON` quad referencing the cached `(col, row)` cell + pure-Blood GPU overlays (enchant glint `FLAG_GLINT`, `2px` black-backed HSV durability bar, right-aligned stack count `"64"` / `"1.2k"`, radial cooldown sweep). **Zero JVM cost.**
    - **Cache miss (first sighting or `item_sheet_gen` bump on `F3+T`):** Allocates an LRU cell, queues `CMD_BAKE_ICON` (`slot_idx: u16`, `kind: u8` `[0 = Item3D, 1 = FluidStillSprite]`, `id_utf8`) onto `CmdRing`, sets `OUT_BAKE_ICONS` (`1u32 << 7`) in `HostFrame.out_flags`, and defers `flush_gpu` from `HOOK_HUD_2D` to `HOOK_FRAME_END`.
-3. **Same-Frame Synchronous Bake in `marrow/host`:** Upon returning from `marrow_dispatch(..., HOOK_HUD_2D)`, if `(out_flags & OUT_BAKE_ICONS) != 0`, `marrow/host` binds `uItemSheet` FBO, invokes Minecraft's native `RenderItem` (`1.7.10`), `ItemRenderer.renderGuiItem` (`1.21.1`), or `GuiGraphicsExtractor` (`26.1.2`) (or blits the fluid's `TextureAtlasSprite`) into the target `64×64` viewport cell, restores the main FBO, and dispatches `HOOK_FRAME_END` where `flush_gpu` draws the complete UI. **Icons appear on frame 0 with zero pop-in.** Custom Blood items/fluids declared in `pack.clot` `SECT_TEX_ATLAS` blit directly in Blood without touching Java.
+3. **Same-Frame Synchronous Bake in `host`:** Upon returning from `marrow_dispatch(..., HOOK_HUD_2D)`, if `(out_flags & OUT_BAKE_ICONS) != 0`, `host` binds `uItemSheet` FBO, invokes Minecraft's native `RenderItem` (`1.7.10`), `ItemRenderer.renderGuiItem` (`1.21.1`), or `GuiGraphicsExtractor` (`26.1.2`) (or blits the fluid's `TextureAtlasSprite`) into the target `64×64` viewport cell, restores the main FBO, and dispatches `HOOK_FRAME_END` where `flush_gpu` draws the complete UI. **Icons appear on frame 0 with zero pop-in.** Custom Blood items/fluids declared in `pack.clot` `SECT_TEX_ATLAS` blit directly in Blood without touching Java.
 
 ### 3.5 Five Z-Layers, Full Input/Focus Model & Hovered-Slot Hotkey Bus
 
-- **5 Z-Order Buckets, 1 Draw Call:** `UiContext` buffers instances into 5 per-layer `Bytes` streams—`0 Bg`, `1 Base`, `2 Popover` (resets clip to full screen `uClips[0]`), `3 Drag` (cursor-held item stack), and `4 Tooltip` (deferred, clamped to `[4, 4, width - 8, height - 8]`, auto-flipped left of cursor near the right edge, `clip_idx = 0` so **tooltips are never clipped**). `flush_gpu` concatenates buckets `0..4` into one streaming VBO upload and executes **one** `msys_gl_draw_ui_instanced` call. Pointer hit-testing resolves top-down (`Popover -> Base`) so open dropdowns cleanly occlude underlying slots.
+- **5 Z-Order Buckets, 1 Draw Call:** `UiContext` buffers instances into 5 per-layer `Bytes` streams: `0 Bg`, `1 Base`, `2 Popover` (resets clip to full screen `uClips[0]`), `3 Drag` (cursor-held item stack), and `4 Tooltip` (deferred, clamped to `[4, 4, width - 8, height - 8]`, auto-flipped left of cursor near the right edge, `clip_idx = 0` so **tooltips are never clipped**). `flush_gpu` concatenates buckets `0..4` into one streaming VBO upload and executes **one** `msys_gl_draw_ui_instanced` call. Pointer hit-testing resolves top-down (`Popover -> Base`) so open dropdowns cleanly occlude underlying slots.
 - **Keyboard Focus, Modifiers & Container Gestures:**
   - Drains `EventRing` (`EV_KEY`, `EV_CHAR`, `EV_MOUSE_BTN`, `EV_SCROLL`) with modifier mask (`MOD_SHIFT`, `MOD_CTRL`, `MOD_ALT`), `Tab` / `Shift+Tab` focus ring, 2D arrow-key grid traversal, and hover-dwell timers (`hover_secs: f32`).
   - Sets `OUT_CANCEL_EVENT` whenever `want_capture_mouse` or `want_capture_keyboard` (active `input` focus or open modal) is true, preventing `E` or `T` from leaking into Minecraft while typing in a search box.
   - Built-in container state tracks `cursor_stack: ItemView` and visited drag slots for **left-click pickup/swap**, **right-click half-split / place-one**, **`Shift+Click` quick-move**, **left-drag even split**, **right-drag paint-one**, **double-click gather**, **`1..9` hotbar swap**, and **`Q` / `Ctrl+Q` drop**.
 - **Universal Hovered-Slot Hotkey Interception:** Every hovered `Ui.slot` records `ctx.hovered_ingredient: Option<HoveredItem>`. Any recipe or inspector mod calls `Ui.hovered_ingredient()` to intercept `R` (Recipes), `U` (Uses), or `A` (Bookmark) over **any** mod's container, machine tank, or sidebar slot with zero cross-mod imports.
-- **100% Automatic Semantic UI Tree & Screenshot Regions:** `encode_tree_json` emits `gui_size`, `gui_scale`, `focused_id`, `hovered_ingredient`, `exclusions`, named `regions`, and all `UiNode` records (`id`, `role`, `owner_mod`, `layer`, `label`, `item_id`, `count`, `value`, `checked`, `enabled`, `focused`, `visible`, `bounds`). `marrow/agent` `GET /screenshot?region=<id>` crops PBO readback to the exact physical bounds of any panel or widget, and `POST /act` drives `click`, `slot_click` (`btn`, `shift`), `type_text`, `key`, and `hover` by `id`.
+- **100% Automatic Semantic UI Tree & Screenshot Regions:** `encode_tree_json` emits `gui_size`, `gui_scale`, `focused_id`, `hovered_ingredient`, `exclusions`, named `regions`, and all `UiNode` records (`id`, `role`, `owner_mod`, `layer`, `label`, `item_id`, `count`, `value`, `checked`, `enabled`, `focused`, `visible`, `bounds`). `packages/agent/agent` `GET /screenshot?region=<id>` crops PBO readback to the exact physical bounds of any panel or widget, and `POST /act` drives `click`, `slot_click` (`btn`, `shift`), `type_text`, `key`, and `hover` by `id`.
 
 ---
 
-## 4. Exact Minimal `marrow.Ui` SDK Contract (`marrow/sdk`)
+## 4. Exact Minimal `marrow.Ui` SDK Contract (`packages/sdk`)
 
 All 8 Wave 1–4 convenience widgets remain **100% unchanged** for 10-line starter mods. Twelve orthogonal low-level composition primitives let Layer 3 UI kits build any game or studio interface in pure Blood with zero privileged hooks:
 
@@ -261,7 +261,7 @@ pub service Ui {
 
 ---
 
-## 5. Layer 3 — Shareable UI Kit Ecosystem (`kind: .Kit`)
+## 5. Layer 3 - Shareable UI Kit Ecosystem (`kind: .Kit`)
 
 ### 5.1 Authoring, SemVer Resolution & Zero-Duplication Fusion
 
@@ -281,10 +281,10 @@ Mod {
 ```
 
 - **Consuming a kit:** Any mod adds `deps: [Dep { id: "marrow/kits/vanilla", req: "^1.0" }]` in `marrow.blood` and imports `kit_vanilla`.
-- **Zero-duplication `marrow fuse`:** `marrow/manifest` resolves SemVer `^` / `~` / `>=` constraints across all mods in the pack, deduplicating shared `.Kit` dependencies into **one compiled module** (emitting no redundant `dispatch_hook` entry when `hooks` is empty) and packing every kit's `assets/<kit>/sprites.png` rects into the shared `512×512` `uKitAtlas` inside `pack.clot` (`SECT_TEX_ATLAS`), recording `marrow.lock` BLAKE3 digests. Incompatible major requirements fail fast at `marrow check` with `ManifestError.VersionConflict`.
+- **Zero-duplication `marrow fuse`:** `packages/core/manifest` resolves SemVer `^` / `~` / `>=` constraints across all mods in the pack, deduplicating shared `.Kit` dependencies into **one compiled module** (emitting no redundant `dispatch_hook` entry when `hooks` is empty) and packing every kit's `assets/<kit>/sprites.png` rects into the shared `512×512` `uKitAtlas` inside `pack.clot` (`SECT_TEX_ATLAS`), recording `marrow.lock` BLAKE3 digests. Incompatible major requirements fail fast at `marrow check` with `ManifestError.VersionConflict`.
 - **Player Theme Token Overrides:** Kits resolve surfaces through a `@derive(Copy)` `ThemeMode` (`Host.cfg("ui.theme", "auto")` -> `.Light`, `.Dark`, `.HighContrast`). Baseline authored colors never silently mutate; `.HighContrast` activates only on explicit player or OS accessibility opt-in.
 
-### 5.2 Official Kit 1: `marrow/kits/vanilla` (Modern Minecraft-Native Kit)
+### 5.2 Official Kit 1: `kits/vanilla` (Modern Minecraft-Native Kit)
 
 Built for inventories, crafting/tech machines, recipe browsers, and world-hover HUDs that feel **100% native alongside modern AE2, Refined Storage 2, JEI, Jade, and Mekanism**:
 
@@ -292,29 +292,29 @@ Built for inventories, crafting/tech machines, recipe browsers, and world-hover 
   - **Classic Light (`.Light`):** `#C6C6C6` beveled 9-slice panel (`4px` corner/bevel insets: `2px` `#FFFFFF` top-left highlight, `2px` `#555555` bottom-right shadow, `1px` `#000000` outer border), crisp `#404040` unshadowed header ink (Page 0 pixel font).
   - **Modern Dark Slate (`.Dark`):** `#2D2F33` panel body, `#454950` top-left highlight, `#17181B` bottom-right shadow, `#0A0B0D` outer border, `#E6E8EC` header ink.
 - **Signature Widgets (`namespace kit_vanilla`):**
-  - `window(id, title, w, h)` — centered 9-slice container panel registering an automatic HUD exclusion zone.
-  - `item_slot(id, stack, x, y)` & `output_slot(id, stack, x, y)` — `18×18` (`26×26` large output) recessed `#8B8B8B` (`#1F2024` dark) slot with `1px` `#373737` top-left shadow, `1px` `#FFFFFF` (`#4A4D54` dark) bottom-right rim, `#FFFFFF80` hover veil, and full `SlotAction` handling.
-  - `player_inventory(id, stacks: [ItemView; 36], x, y)` — single-call `162×76` (`9×3` storage + `4px` gap + `9×1` hotbar) inventory block.
-  - `progress_arrow(id, pct, x, y)` & `flame_gauge(id, fuel01, x, y)` — masked directional crafting arrow and 14px fuel burn flame.
-  - `fluid_tank(id, fluid: ItemView, mb: u32, cap_mb: u32, r)` / `energy_bar` / `chemical_gauge` — recessed gauge with animated `SPRITE_TILED` fluid/gas fill, crisp pixel graduation ticks, and comma-formatted `"12,400 / 16,000 mB"` rich tooltip on hover.
-  - `side_config_cube(id, faces: [IoMode; 6], x, y) -> Option<(u8, IoMode)>` — unfolded 6-face (`Top`, `Left`, `Front`, `Right`, `Bottom`, `Back`) machine I/O configurator (`None`, `In` `#3B82F6`, `Out` `#F97316`, `Both` `#A855F7`, `Energy` `#22C55E`; left/right-click cycle, `Shift+Click` reset).
-  - `vertical_tabs(id, labels: [str], active: u32, panel_r)` — attached left/right 9-slice machine tabs (`Main`, `Sides`, `Upgrades`, `Redstone`).
-  - `rich_tooltip(id, lines: [str])` — authentic `#100010F0` tooltip box with `1px` inset `#5000FF50 -> #28007F50` vertical gradient frame on `UiLayer.Tooltip`.
-  - `target_hud_bar(id, block: ItemView, title: str, subtitle: str, progress01: f32)` — **WAILA / Jade-style `Anchor.TopCenter` world-hover bar** showing the 3D isometric target block, harvest badge, live machine progress/tank mini-bar, and mod attribution, automatically shifting clear of open containers.
+  - `window(id, title, w, h)` - centered 9-slice container panel registering an automatic HUD exclusion zone.
+  - `item_slot(id, stack, x, y)` & `output_slot(id, stack, x, y)` - `18×18` (`26×26` large output) recessed `#8B8B8B` (`#1F2024` dark) slot with `1px` `#373737` top-left shadow, `1px` `#FFFFFF` (`#4A4D54` dark) bottom-right rim, `#FFFFFF80` hover veil, and full `SlotAction` handling.
+  - `player_inventory(id, stacks: [ItemView; 36], x, y)` - single-call `162×76` (`9×3` storage + `4px` gap + `9×1` hotbar) inventory block.
+  - `progress_arrow(id, pct, x, y)` & `flame_gauge(id, fuel01, x, y)` - masked directional crafting arrow and 14px fuel burn flame.
+  - `fluid_tank(id, fluid: ItemView, mb: u32, cap_mb: u32, r)` / `energy_bar` / `chemical_gauge` - recessed gauge with animated `SPRITE_TILED` fluid/gas fill, crisp pixel graduation ticks, and comma-formatted `"12,400 / 16,000 mB"` rich tooltip on hover.
+  - `side_config_cube(id, faces: [IoMode; 6], x, y) -> Option<(u8, IoMode)>` - unfolded 6-face (`Top`, `Left`, `Front`, `Right`, `Bottom`, `Back`) machine I/O configurator (`None`, `In` `#3B82F6`, `Out` `#F97316`, `Both` `#A855F7`, `Energy` `#22C55E`; left/right-click cycle, `Shift+Click` reset).
+  - `vertical_tabs(id, labels: [str], active: u32, panel_r)` - attached left/right 9-slice machine tabs (`Main`, `Sides`, `Upgrades`, `Redstone`).
+  - `rich_tooltip(id, lines: [str])` - authentic `#100010F0` tooltip box with `1px` inset `#5000FF50 -> #28007F50` vertical gradient frame on `UiLayer.Tooltip`.
+  - `target_hud_bar(id, block: ItemView, title: str, subtitle: str, progress01: f32)` - **WAILA / Jade-style `Anchor.TopCenter` world-hover bar** showing the 3D isometric target block, harvest badge, live machine progress/tank mini-bar, and mod attribution, automatically shifting clear of open containers.
 
-### 5.3 Official Kit 2: `marrow/kits/studio` (`oc-2` Precision Tooling Kit)
+### 5.3 Official Kit 2: `kits/studio` (`oc-2` Precision Tooling Kit)
 
 Built for `Bloodstream` (`B` shader drawer), `Vitals` (`F6`), `Probe` (`F8`), profilers, and creative authoring tools following `anomaly-design` `oc-2` rules:
 
 - **Achromatic Luminance Ladder (Zero `#000000` Voids Inside Panels):** `bg-deep #080808`, `bg-base #161616F2`, `surface-1 #242424`, `surface-2 #2E2E2E`, `surface-3 #3A3A3A`; `0.5px` (`border_half_px: 1`) `#FFFFFF1A` panel borders and `#FFFFFF14` flush dividers; concentric `8 / 6 / 3 px` sharp-editorial radii; crimson `#DC1F3A` active marks, indigo `#3B5CF6` focus rings; Page 1 MSDF typography (`13pt` / `440` constant weight, `tabular-nums`, `16pt` linear row fade, 1-word labels, co-located icon-only triggers with tooltips).
 - **Signature Widgets (`namespace kit_studio`):**
-  - `edge_drawer(id, title, side, width, open)` — spring-animated left/right inspector drawer with automatic HUD exclusion registration and co-located `sliders` options trigger.
-  - `recessed_tray(id, r)` — `surface-1` `3px`-padded tray (`radius: 6`) framing concentric `radius: 3` tiles with `2px` knockout gaps.
-  - `inline_tabs(id, labels: [str], active: u32, r)` & `ghost_modes(id, modes: [str], active: u32, r)` — flat bare-row tab triggers (`h: 28`, no outer pill box) and whisper-ghost chart toggles (`h: 18`).
-  - `metric_row(id, label: str, rest_val: str, hover_detail: str, r)` — calm compact figure at rest (`Cached 74.39%`), exact comma-formatted breakdown tooltip on hover.
-  - `column_sparkline(id, samples: [f32], r)` & `share_bar(id, segments: [ShareSeg], r)` — zero-gridline `2px`-gap vertical bar strip (`1.0` peak vs `0.72` rest, dot-matrix headroom track) and semantic share bar (`largest -> smallest` | `45°` hatched unattributed | dot-matrix free).
-  - `inspector_list(id, rows: [InspectorRow], scroll_y: f32, r)` — virtualized `28pt` list with **one priority-multiplexed `18pt` trailing slot** (status dot -> metric -> hover quick actions `Reload` / `Hide`).
-  - `command_palette(id, mut query: str, items: [PaletteItem], open: bool)` — centered `UiLayer.Popover` `Ctrl+K` modal with instant trigram filtering, `↑/↓/Enter/Esc` traversal, and soft `SDF_SHADOW` elevation.
+  - `edge_drawer(id, title, side, width, open)` - spring-animated left/right inspector drawer with automatic HUD exclusion registration and co-located `sliders` options trigger.
+  - `recessed_tray(id, r)` - `surface-1` `3px`-padded tray (`radius: 6`) framing concentric `radius: 3` tiles with `2px` knockout gaps.
+  - `inline_tabs(id, labels: [str], active: u32, r)` & `ghost_modes(id, modes: [str], active: u32, r)` - flat bare-row tab triggers (`h: 28`, no outer pill box) and whisper-ghost chart toggles (`h: 18`).
+  - `metric_row(id, label: str, rest_val: str, hover_detail: str, r)` - calm compact figure at rest (`Cached 74.39%`), exact comma-formatted breakdown tooltip on hover.
+  - `column_sparkline(id, samples: [f32], r)` & `share_bar(id, segments: [ShareSeg], r)` - zero-gridline `2px`-gap vertical bar strip (`1.0` peak vs `0.72` rest, dot-matrix headroom track) and semantic share bar (`largest -> smallest` | `45°` hatched unattributed | dot-matrix free).
+  - `inspector_list(id, rows: [InspectorRow], scroll_y: f32, r)` - virtualized `28pt` list with **one priority-multiplexed `18pt` trailing slot** (status dot -> metric -> hover quick actions `Reload` / `Hide`).
+  - `command_palette(id, mut query: str, items: [PaletteItem], open: bool)` - centered `UiLayer.Popover` `Ctrl+K` modal with instant trigram filtering, `↑/↓/Enter/Esc` traversal, and soft `SDF_SHADOW` elevation.
 
 ---
 
@@ -324,14 +324,14 @@ Every Wave 6 track owns disjoint files, runs `blood --db <temp>/db-<track> test`
 
 | Track | Exclusive Package / File Ownership | Key Verification & `@budget(max_heap_allocs: 0)` Gates |
 |---|---|---|
-| **W6-A: Layout & Text** | `marrow/layout/*`, `marrow/text/*`, `workspace.blood` | Zero-alloc flex/grid/virtual-scroll property tests (100k rows), spring convergence, exclusion-zone collision non-overlap invariants, `§`/hex span parser + UTF-8 cursor fuzz tests |
-| **W6-B: GPU Canvas & SDK** | `marrow/sdk/lib.blood`, `marrow/sdk/sim.blood`, `marrow/sys/c/gl_dispatch.c`, `marrow/ui/*`, `marrow/wire/lib.blood` (`0x0A8..0x0AF`, `OUT_BAKE_ICONS`, `CMD_BAKE_ICON`) | `40 B` `UiInstance` binary layout tests, 5-layer single-draw-call concatenation, 32-slot clip intersection, tooltip screen-clamping, `SlotAction` drag-split state machine, `SimHost` parity |
-| **W6-C: Host Icon Baker & Font Ingestion** | `marrow/host/*` (`ItemSheetBaker` across `1.7.10`, `1.21.1`, `26.1.2` + `ascii.png` resource listener), `marrow/agent/*` (`?region=` crop + `slot_click`) | Frame-0 zero-flicker `64×64` FBO bake of 3D `crafting_table` + enchanted pickaxe + `lava` sprite; `F3+T` generation invalidation; `/screenshot?region=` pixel-exact crop test |
-| **W6-D: Manifest `.Kit` & `vanilla` Kit** | `marrow/manifest/*` (`kind: .Kit`, SemVer solver), `marrow/kits/vanilla/*` | SemVer deduplication & conflict rejection tests; `SimHost` tests for `player_inventory`, `fluid_tank`, `side_config_cube`, `target_hud_bar`, and hovered-slot `R`/`U` hotkey capture |
-| **W6-E: `studio` Kit & Mod Upgrades** | `marrow/kits/studio/*`, `marrow/mods/{vitals,probe,bloodstream,showcase}/*` | `oc-2` token contrast/no-`#000`-void assertions; side-by-side `marrow/mods/showcase` screen (`F9`) exercising both kits simultaneously |
+| **W6-A: Layout & Text** | `packages/engine/layout/*`, `packages/core/text/*`, `workspace.blood` | Zero-alloc flex/grid/virtual-scroll property tests (100k rows), spring convergence, exclusion-zone collision non-overlap invariants, `§`/hex span parser + UTF-8 cursor fuzz tests |
+| **W6-B: GPU Canvas & SDK** | `packages/sdk/lib.blood`, `packages/sdk/sim.blood`, `packages/engine/sys/c/gl_dispatch.c`, `packages/engine/ui/*`, `packages/core/wire/lib.blood` (`0x0A8..0x0AF`, `OUT_BAKE_ICONS`, `CMD_BAKE_ICON`) | `40 B` `UiInstance` binary layout tests, 5-layer single-draw-call concatenation, 32-slot clip intersection, tooltip screen-clamping, `SlotAction` drag-split state machine, `SimHost` parity |
+| **W6-C: Host Icon Baker & Font Ingestion** | `host/*` (`ItemSheetBaker` across `1.7.10`, `1.21.1`, `26.1.2` + `ascii.png` resource listener), `packages/agent/agent/*` (`?region=` crop + `slot_click`) | Frame-0 zero-flicker `64×64` FBO bake of 3D `crafting_table` + enchanted pickaxe + `lava` sprite; `F3+T` generation invalidation; `/screenshot?region=` pixel-exact crop test |
+| **W6-D: Manifest `.Kit` & `vanilla` Kit** | `packages/core/manifest/*` (`kind: .Kit`, SemVer solver), `kits/vanilla/*` | SemVer deduplication & conflict rejection tests; `SimHost` tests for `player_inventory`, `fluid_tank`, `side_config_cube`, `target_hud_bar`, and hovered-slot `R`/`U` hotkey capture |
+| **W6-E: `studio` Kit & Mod Upgrades** | `kits/studio/*`, `examples/{vitals,probe,showcase}/*`, `mods/bloodstream/*` | `oc-2` token contrast/no-`#000`-void assertions; side-by-side `examples/showcase` screen (`F9`) exercising both kits simultaneously |
 
-### Headless Keyframe Snapshot Matrix (`marrow/mods/showcase` via `marrow/e2e`)
+### Headless Keyframe Snapshot Matrix (`examples/showcase` via `tests/e2e`)
 
-`marrow/mods/showcase` (`caps: [.Hud, .Input, .Assets]`, toggled via `F9` or `POST /act`) renders a deterministic split-screen showcase inside **real headless Minecraft (`1.7.10`, `1.21.1`, `26.1.2`)**:
-1. **Left Pane (`marrow/kits/vanilla`):** Classic `#C6C6C6` + Dark-Slate `#2D2F33` machine container showing a 3D isometric `minecraft:crafting_table`, enchanted diamond pickaxe (`FLAG_GLINT` + durability bar), `64` iron ingots, animated tiled `lava` tank (`12,400 / 16,000 mB`), flame + arrow progress, unfolded 6-face `side_config_cube`, `9×3 + 9×1` player inventory, top-center Jade-style `target_hud_bar` shifted clear of the container exclusion rect, and an unclipped `#100010F0` rich tooltip.
-2. **Right Pane (`marrow/kits/studio`):** `oc-2` `#161616` precision drawer (`recessed_tray`, `inline_tabs`, `column_sparkline` with dot-matrix headroom, `share_bar` with `45°` hatch, virtualized `inspector_list`, and open `command_palette` popover) — captured as full-frame and `?region=` golden PNG snapshots with `5x` diff verification across all three Minecraft versions.
+`examples/showcase` (`caps: [.Hud, .Input, .Assets]`, toggled via `F9` or `POST /act`) renders a deterministic split-screen showcase inside **real headless Minecraft (`1.7.10`, `1.21.1`, `26.1.2`)**:
+1. **Left Pane (`kits/vanilla`):** Classic `#C6C6C6` + Dark-Slate `#2D2F33` machine container showing a 3D isometric `minecraft:crafting_table`, enchanted diamond pickaxe (`FLAG_GLINT` + durability bar), `64` iron ingots, animated tiled `lava` tank (`12,400 / 16,000 mB`), flame + arrow progress, unfolded 6-face `side_config_cube`, `9×3 + 9×1` player inventory, top-center Jade-style `target_hud_bar` shifted clear of the container exclusion rect, and an unclipped `#100010F0` rich tooltip.
+2. **Right Pane (`kits/studio`):** `oc-2` `#161616` precision drawer (`recessed_tray`, `inline_tabs`, `column_sparkline` with dot-matrix headroom, `share_bar` with `45°` hatch, virtualized `inspector_list`, and open `command_palette` popover), captured as full-frame and `?region=` golden PNG snapshots with `5x` diff verification across all three Minecraft versions.

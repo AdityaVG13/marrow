@@ -6,13 +6,13 @@
 
 ---
 
-## 1. Real `marrow/sys` & `marrow/gpu` Constraints & Required Extensions
+## 1. Real `packages/engine/sys` & `packages/engine/gpu` Constraints & Required Extensions
 
-Wave 6 builders MUST respect four hard invariants already present in `marrow/sys` (`gl_dispatch.c`) and `marrow/gpu` (`lib.blood`):
+Wave 6 builders MUST respect four hard invariants already present in `packages/engine/sys` (`gl_dispatch.c`) and `packages/engine/gpu` (`lib.blood`):
 
 1. **Firewall Baseline (`msys_gl_save_state`):** Pushes up to `4` stack levels (`16` texture units + samplers, `8` indexed UBO ranges, VAO, `GL_ARRAY_BUFFER`, `GL_PIXEL_UNPACK_BUFFER`, program, draw/read FBOs, viewport, scissor, blend, depth, cull, color mask, `GL_FRAMEBUFFER_SRGB`, and Compat `GL_ALPHA_TEST`), then **disables** `GL_DEPTH_TEST`, `glDepthMask`, `GL_CULL_FACE`, `GL_BLEND`, `GL_SCISSOR_TEST`, and `GL_FRAMEBUFFER_SRGB`. Every 3D pass MUST explicitly enable depth/cull/blend after `msys_gl_save_state()`.
-2. **Core VAO Ownership Hazard:** In OpenGL Core profiles, `GL_ELEMENT_ARRAY_BUFFER_BINDING` is stored inside the currently bound VAO. `marrow/sys` MUST bind a Marrow-owned VAO (or `0`) *before* binding `GL_ELEMENT_ARRAY_BUFFER` so Minecraft's active VAO is never mutated.
-3. **macOS `GL 4.1 Core` Ceiling:** Every shader MUST compile as `#version 330 core` — **zero** `layout(binding = N)` qualifiers (`#version 420`), **zero** SSBOs/compute/indirect draws (`#version 430`), **zero** `glClipControl` (`#version 450`), and **zero** `glLineWidth(> 1.0f)` (`GL_INVALID_VALUE` in Core). Bind UBOs via `msys_gl_bind_ubo_block` (`BloodUbo` on slot `7` = `BLOOD_UBO_ALT_SLOT`; `BonePaletteUbo` on slot `6`, keeping MC `1.21.1`/`26.1.2` slots `0..5` untouched) and samplers once after link via `msys_gl_uniform1i`. Integer vertex attributes (`uvec4`) MUST use `glVertexAttribIPointer`.
+2. **Core VAO Ownership Hazard:** In OpenGL Core profiles, `GL_ELEMENT_ARRAY_BUFFER_BINDING` is stored inside the currently bound VAO. `packages/engine/sys` MUST bind a Marrow-owned VAO (or `0`) *before* binding `GL_ELEMENT_ARRAY_BUFFER` so Minecraft's active VAO is never mutated.
+3. **macOS `GL 4.1 Core` Ceiling:** Every shader MUST compile as `#version 330 core`: **zero** `layout(binding = N)` qualifiers (`#version 420`), **zero** SSBOs/compute/indirect draws (`#version 430`), **zero** `glClipControl` (`#version 450`), and **zero** `glLineWidth(> 1.0f)` (`GL_INVALID_VALUE` in Core). Bind UBOs via `msys_gl_bind_ubo_block` (`BloodUbo` on slot `7` = `BLOOD_UBO_ALT_SLOT`; `BonePaletteUbo` on slot `6`, keeping MC `1.21.1`/`26.1.2` slots `0..5` untouched) and samplers once after link via `msys_gl_uniform1i`. Integer vertex attributes (`uvec4`) MUST use `glVertexAttribIPointer`.
 4. **Minimal `SysC` Additions (`~55` LOC in `gl_dispatch.c`):** Load `glDrawElementsInstanced`, `glVertexAttribIPointer`, and `glGenerateMipmap`, and expose four `SysC` helpers:
    - `msys_gl_set_pass_state(depth_test: i32, depth_write: i32, cull_back: i32, blend_mode: i32)` (`blend_mode`: `0` off, `1` alpha, `2` additive, `3` premultiplied).
    - `msys_gl_create_mesh_vao(vbo: u32, ebo: u32, inst_vbo: u32) -> u32` and `msys_gl_draw_mesh_instanced(vao: u32, idx_count: i32, idx_byte_off: u64, inst_count: i32)`.
@@ -32,11 +32,11 @@ Wave 6 builders MUST respect four hard invariants already present in `marrow/sys
 Zero loose `.png`, `.json`, or `.ogg` files touch disk at runtime. `.clot`'s fixed 16-entry section directory (`0x040..0x13F`, `HEADER_AND_DIR_BYTES = 320`) activates slots `10` and `11` with **zero header-size or offset break**:
 
 - **`SECT_ASSET_VFS` (`4`, existing) + `SECT_ASSET_INDEX` (`11`, new):** `marrow fuse` packs every mod's `assets/<ns>/{textures,models,blockstates,sounds,lang,font}/*` into `SECT_DATA_ARENA`. `SECT_ASSET_VFS` serves `O(log N)` point lookups via `marrow_query(QUERY_ASSET_BYTES, xxh64("ns:path", 0), out)`. `SECT_ASSET_INDEX` stores NUL-delimited `"ns:path"` UTF-8 keys sorted lexicographically, exposed once at boot via `QUERY_ASSET_LIST = 7u64` (`0` new C ABI functions).
-- **Single Virtual `PackResources` in `marrow/host`:**
+- **Single Virtual `PackResources` in `host`:**
   - **`1.7.10`:** Synthesizes one `IResourcePack` appended to `Minecraft.defaultResourcePacks`; `resourceExists` probes `marrow_query(..., NULL, 0) > 0`, `getInputStream` wraps `rt.queryBytes(QUERY_ASSET_BYTES, hash)` in `ByteArrayInputStream`, and `getResourceDomains` returns the cached namespace set.
   - **`1.21.1` & `26.1.2`:** Synthesizes one `alwaysActive` `PackResources` via `java.lang.classfile.ClassFile` injected into `PackRepository` (`PackType.CLIENT_RESOURCES`, dynamic `pack_format` `34` / `55+`). `listResources(type, ns, prefix, out)` binary-searches the in-memory `SECT_ASSET_INDEX` array in `< 5 us` with **zero filesystem `stat`/`ZipFile` scans**.
-- **`SECT_TEX_ATLAS` (`7`) & `.mcmeta` Strip Ticker:** `marrow fuse` decodes all mod PNGs once via `image.decode_png_rgba8` and shelf-packs static sprites + frame-0 of animated sprites into a single `2048x2048` (or `4096x4096`) RGBA8 sheet in `SECT_DATA_ARENA` with 1px extruded bleed borders and `4` pre-filtered mip levels, uploaded in one `msys_gl_upload_tex2d` call at boot (`< 1.5 ms`). Animated `.png.mcmeta` strips emit `16 B` `AnimStripRec` entries (`atlas_xy: [u16; 2]`, `wh: [u16; 2]`, `frame_count: u16`, `frametime_ticks: u16`, `arena_strip_off: u32`, `flags: u32`). On `HOOK_CLIENT_TICK` (or per-frame when `INTERPOLATE` is set), `marrow/gpu` updates dirty rectangles via `msys_gl_upload_sub_tex2d`, while vanilla's terrain atlas animates identically from the `.mcmeta` bytes served by `PackResources`.
-- **`SECT_MODELS_PACK` (`10`, new) -> Minecraft Chunk Builder Bridge:** Stores pre-flattened static block quad templates (`BakedQuad24`, `24 B`), 47-tile CTM descriptors, triangulated 3D `.obj`/JSON meshes (`MeshVertex`, `32 B` + `u16` indices), and `.bmesh` skeletal rigs + keyframe tracks. When vanilla (`BakedModel.getQuads` on `1.21.1`/`26.1.2`, `ISimpleBlockRenderingHandler` on `1.7.10`) or Sodium `0.6.13` (`BlockRenderer`) meshes a chunk section, `marrow/host` reads `BakedQuad24` templates via `QUERY_MODEL_QUADS = 8u64` and remaps normalized `[0..65535]` quad UVs into the stitched `TextureAtlasSprite` bounds (`u0..u1, v0..v1`) once per model reload.
+- **`SECT_TEX_ATLAS` (`7`) & `.mcmeta` Strip Ticker:** `marrow fuse` decodes all mod PNGs once via `image.decode_png_rgba8` and shelf-packs static sprites + frame-0 of animated sprites into a single `2048x2048` (or `4096x4096`) RGBA8 sheet in `SECT_DATA_ARENA` with 1px extruded bleed borders and `4` pre-filtered mip levels, uploaded in one `msys_gl_upload_tex2d` call at boot (`< 1.5 ms`). Animated `.png.mcmeta` strips emit `16 B` `AnimStripRec` entries (`atlas_xy: [u16; 2]`, `wh: [u16; 2]`, `frame_count: u16`, `frametime_ticks: u16`, `arena_strip_off: u32`, `flags: u32`). On `HOOK_CLIENT_TICK` (or per-frame when `INTERPOLATE` is set), `packages/engine/gpu` updates dirty rectangles via `msys_gl_upload_sub_tex2d`, while vanilla's terrain atlas animates identically from the `.mcmeta` bytes served by `PackResources`.
+- **`SECT_MODELS_PACK` (`10`, new) -> Minecraft Chunk Builder Bridge:** Stores pre-flattened static block quad templates (`BakedQuad24`, `24 B`), 47-tile CTM descriptors, triangulated 3D `.obj`/JSON meshes (`MeshVertex`, `32 B` + `u16` indices), and `.bmesh` skeletal rigs + keyframe tracks. When vanilla (`BakedModel.getQuads` on `1.21.1`/`26.1.2`, `ISimpleBlockRenderingHandler` on `1.7.10`) or Sodium `0.6.13` (`BlockRenderer`) meshes a chunk section, `host` reads `BakedQuad24` templates via `QUERY_MODEL_QUADS = 8u64` and remaps normalized `[0..65535]` quad UVs into the stitched `TextureAtlasSprite` bounds (`u0..u1, v0..v1`) once per model reload.
 
 ---
 
@@ -44,7 +44,7 @@ Zero loose `.png`, `.json`, or `.ogg` files touch disk at runtime. `.clot`'s fix
 
 Static and infrequently changing blocks NEVER run per-frame `BlockEntityRenderer` callbacks; they bake directly into Minecraft/Sodium's chunk section VBOs (`0.00 ms/frame` steady-state CPU):
 
-1. **State-Driven Machine Quads (Mekanism `lit`/`facing`/ports, Ender IO machines):** `marrow fuse` flattens JSON parent chains and face rotations into `SECT_MODELS_PACK` keyed by `(block_id, variant_u16)`. When server simulation or `HOOK_NET_S2C` flips machine state, Blood calls `Sim.mark_chunk_dirty(dim, x, y, z)`, enqueuing `CMD_DIRTY_CHUNK = 8u16` (`16 B` payload: `dim: i32, x: i32, y: i32, z: i32`) + `OUT_DIRTY_CHUNKS`. `marrow/host` routes this to `markBlockForUpdate` (`1.7.10`) or `LevelRenderer.setSectionDirtyWithNeighbors` (`1.21.1`/`26.1.2`).
+1. **State-Driven Machine Quads (Mekanism `lit`/`facing`/ports, Ender IO machines):** `marrow fuse` flattens JSON parent chains and face rotations into `SECT_MODELS_PACK` keyed by `(block_id, variant_u16)`. When server simulation or `HOOK_NET_S2C` flips machine state, Blood calls `Sim.mark_chunk_dirty(dim, x, y, z)`, enqueuing `CMD_DIRTY_CHUNK = 8u16` (`16 B` payload: `dim: i32, x: i32, y: i32, z: i32`) + `OUT_DIRTY_CHUNKS`. `host` routes this to `markBlockForUpdate` (`1.7.10`) or `LevelRenderer.setSectionDirtyWithNeighbors` (`1.21.1`/`26.1.2`).
 2. **47-Tile CTM Solver (Ender IO Clear Glass / Fused Quartz, Mekanism Structural Glass / Casings):** Eliminates `700+` generated blockstate JSONs per block. During chunk meshing, for each visible face `f in 0..6`, `mesh.ctm_tile_index` samples the 8 coplanar neighbors `(N, NE, E, SE, S, SW, W, NW)` matching `connect_group_id`, clears corner bits unless both adjacent cardinals connect (`ne &= n & e`), and indexes a static `256 B` `CTM_LUT_256: [u8; 256]` -> tile `0..46` UV rect in `SECT_MODELS_PACK` (`@budget(max_heap_allocs: 0)`).
 3. **Zero-`BlockEntity` Conduit Facades (`facade_skin_id: u16`):** When a conduit bundle carries a painted facade (`facade_skin_id != 0`) and the local player is **not** holding a wrench in `Facade X-Ray` mode, chunk meshing emits the mimicked block's baked quads directly into its native render layer (Solid, Cutout, or Translucent with exact vanilla AO) and culls the bundle from `HOOK_WORLD_RENDER_INSTANCED`. Switching the Yeta Wrench to `Facade X-Ray` marks chunk sections within a `16`-block radius dirty (or renders translucent ghost facade overlays) while unmasking the instanced conduits underneath.
 
@@ -98,7 +98,7 @@ pub struct MeshInstance {
 
 ### 4.2 `#version 330 core` Instanced + Skeletal + Lightmap Shader (macOS `4.1` Safe)
 
-Samplers bind once at link time: `uAtlas = 0` (`SECT_TEX_ATLAS`), `uMatLut = 1` (`MaterialHint` LUT), `uLightmap = 2` (host `16x16` `HF_LIGHTMAP_TEX_ID` at `HostFrame` `0x0A8`, or `marrow/gpu`'s synthesized `16x16` fallback when `0`). UBOs bind via `glUniformBlockBinding`: `BloodUbo` -> slot `7`, `BonePaletteUbo` -> slot `6` (`256` affine `mat3x4` bones = `768 x vec4` = `12,288 B <= 16,384 B` guaranteed GL 3.3 Core UBO minimum).
+Samplers bind once at link time: `uAtlas = 0` (`SECT_TEX_ATLAS`), `uMatLut = 1` (`MaterialHint` LUT), `uLightmap = 2` (host `16x16` `HF_LIGHTMAP_TEX_ID` at `HostFrame` `0x0A8`, or `packages/engine/gpu`'s synthesized `16x16` fallback when `0`). UBOs bind via `glUniformBlockBinding`: `BloodUbo` -> slot `7`, `BonePaletteUbo` -> slot `6` (`256` affine `mat3x4` bones = `768 x vec4` = `12,288 B <= 16,384 B` guaranteed GL 3.3 Core UBO minimum).
 
 ```glsl
 #version 330 core
@@ -177,15 +177,15 @@ In the fragment stage:
 
 ### 4.3 Skeletal Animation, 3D Beams & Core-Safe Wireframe Outlines
 
-- **Skeletal Pose Solver (`marrow/mesh`):** GeckoLib `.geo.json` + `.animation.json` convert at `marrow fuse` into `.bmesh` blobs (`<= 64` bones/rig, topological `parent_idx < i`). `mesh.eval_pose` evaluates TRS keyframes + shortest-arc `slerp` in one linear pass (`@budget(max_heap_allocs: 0)`), writing `3 x vec4` affine rows per bone into a staging slice streamed to `BonePaletteUbo` (`glBindBufferRange` aligned to `256 B`). Powers Mekanism **Robit**, **Wind/Industrial Turbines**, **Jetpack/MekaSuit**, and Tinkers' animated tools/pours.
+- **Skeletal Pose Solver (`packages/engine/mesh`):** GeckoLib `.geo.json` + `.animation.json` convert at `marrow fuse` into `.bmesh` blobs (`<= 64` bones/rig, topological `parent_idx < i`). `mesh.eval_pose` evaluates TRS keyframes + shortest-arc `slerp` in one linear pass (`@budget(max_heap_allocs: 0)`), writing `3 x vec4` affine rows per bone into a staging slice streamed to `BonePaletteUbo` (`glBindBufferRange` aligned to `256 B`). Powers Mekanism **Robit**, **Wind/Industrial Turbines**, **Jetpack/MekaSuit**, and Tinkers' animated tools/pours.
 - **3D Beams, Trails & Wireframes (`BeamSegment`, `48 B`, 4-vertex `GL_TRIANGLE_STRIP`):** Because Core GL forbids wide `GL_LINES`, `Gpu.draw_beams` expands camera-facing screen-aligned quads in `VSH_BEAM` from `(rel_start: [f32; 3], width: f32, rel_end: [f32; 3], glow_or_dash: f32, rgba_start: u32, rgba_end: u32, uv_flags: [u16; 4])`.
   - `BEAM_WORLD_WIDTH` (`flag 0`): world-unit thickness + additive HDR core falloff for Mekanism Lasers, Tractor Beams, Fusion plasma, and Travel Anchor rays.
   - `BEAM_PIXEL_WIDTH` (`flag 1`): exact `1.5 px` analytical-SDF anti-aliased lines in screen space for Ender IO sub-conduit hitboxes, Yeta Wrench selection cages, Digital Miner bounds, and chunk borders (with optional `BEAM_XRAY_DASH` depth-fail stipple when occluded).
 
-### 4.4 Public `namespace marrow` SDK Extensions (`marrow/sdk`, Tier 1)
+### 4.4 Public `namespace marrow` SDK Extensions (`packages/sdk`, Tier 1)
 
 ```blood
-// Additions to existing orthogonal services in `marrow/sdk/lib.blood` (`caps: []`):
+// Additions to existing orthogonal services in `packages/sdk/lib.blood` (`caps: []`):
 //
 // `Gpu` service additions (meshes, billboards, skeletal poses, beams/outlines, particles, PBR):
 /// Registers a baked `.clot` or runtime mesh blob by `asset_hash` and returns a dense `u32` mesh handle.
@@ -239,7 +239,7 @@ Tier 4 content mods NEVER depend on `bloodstream` (`Tier(dep) < Tier(pkg)`). Ins
 
 ### 6.1 `131,072`-Slot SoA GPU Particle Pool (`~0.1 ms`, `0` Java `Particle` Objects)
 
-`marrow/gpu` maintains a pre-allocated `131,072`-particle SoA ring (`pos_world: [f64/f32]`, `vel: [f32; 3]`, `age_inv_life: [f32; 2]`, `style_seed: u32`) stepped via `@budget(max_heap_allocs: 0)` branchless loops (`vel.y -= gravity * dt; vel *= drag; pos += vel * dt`) and compacted into a `32 B` `ParticleInstance` streaming VBO:
+`packages/engine/gpu` maintains a pre-allocated `131,072`-particle SoA ring (`pos_world: [f64/f32]`, `vel: [f32; 3]`, `age_inv_life: [f32; 2]`, `style_seed: u32`) stepped via `@budget(max_heap_allocs: 0)` branchless loops (`vel.y -= gravity * dt; vel *= drag; pos += vel * dt`) and compacted into a `32 B` `ParticleInstance` streaming VBO:
 - `0..16` (`loc 0` `vec4`): `(cam_rel_x, cam_rel_y, cam_rel_z, packed_size_rot_f32)`
 - `16..24` (`loc 1` norm `u16x4`): `(u0, v0, u1, v1)` flipbook frame in `SECT_TEX_ATLAS`
 - `24..28` (`loc 2` norm `u8x4` LE): `rgba` color-over-life
@@ -252,11 +252,11 @@ Rendered in **2 instanced `GL_TRIANGLE_STRIP` draw calls** (Pass 1 premultiplied
 Reuses existing `wire.CMD_SOUND` (`opcode = 3`) in `CmdRing` with an exact `32 B` `@repr(C)` payload:
 - `CmdHeader.flags`: `0x0000` one-shot, `0x0001` `SOUND_LOOP`, `0x0002` `SOUND_UPDATE` (live RPM pitch/gain modulation), `0x0004` `SOUND_STOP`, `0x0008` `SOUND_UI_2D`, `0x00F0` category nibble (`Blocks`/`Ambient`/`Players`/`Master`).
 - Payload (`32 B`): `0..8` `sound_hash: u64` (`xxh64("ns:event_or_ogg", 0)`), `8..16` `voice_id: u64` (`(slot << 48) | node_id`, `0` for one-shots), `16..28` `pos: [f32; 3]`, `28..30` `vol_q8: u16` (`256 == 1.0`), `30..32` `pitch_q8: u16` (`256 == 1.0`).
-- `Host.play_sound` / `Host.stop_sound` pre-culls starts beyond `(16.0 * max(1.0, vol))^2` from `HostFrame.cam_pos` so distant megabase machines push `0` bytes. `marrow/host` maintains a 64-voice bounded OpenAL loop table (`AbstractTickableSoundInstance` on `1.21.1`/`26.1.2`; `ITickableSound` on `1.7.10`), streaming `.ogg` bytes from the virtual `.clot` `PackResources` and auto-stopping voices on chunk unload, mod reload, or world exit.
+- `Host.play_sound` / `Host.stop_sound` pre-culls starts beyond `(16.0 * max(1.0, vol))^2` from `HostFrame.cam_pos` so distant megabase machines push `0` bytes. `host` maintains a 64-voice bounded OpenAL loop table (`AbstractTickableSoundInstance` on `1.21.1`/`26.1.2`; `ITickableSound` on `1.7.10`), streaming `.ogg` bytes from the virtual `.clot` `PackResources` and auto-stopping voices on chunk unload, mod reload, or world exit.
 
 ---
 
-## 7. `Ui.item_slot` Isometric 3D Icon Capture (`marrow/ui` + `marrow/gpu`)
+## 7. `Ui.item_slot` Isometric 3D Icon Capture (`packages/engine/ui` + `packages/engine/gpu`)
 
 ### 7.1 Design Trade-Off Gate (`anomaly-design` Step 3)
 
@@ -268,11 +268,11 @@ Reuses existing `wire.CMD_SOUND` (`opcode = 3`) in `CmdRing` with an exact `32 B
 
 ### 7.2 Execution & `oc-2` Visual Craft
 
-- **Zero `UiInstance` Stride Change (`32 B` preserved):** Add `pub const FLAG_ICON: u8 = 4u8` (bit 2 of `UiInstance.flags`) and bind `ItemIconAtlas` (`1024x1024` `GL_RGBA8`, `4 MiB`) to unit `1` (`uItemAtlas`). `UI_FSH` branches on `(vFlags & 4u) != 0u` in 3 lines of GLSL, keeping slot background (`COLOR_SURF1` `#242424`, never `#000`, `RADIUS_1 = 4px`, `1px` `COLOR_BORDER`), `32x32` icon quad, right-aligned tabular count (`COLOR_TEXT` `#FAFAFA`, `1.2k` compact format `>= 1000`), and `2px` bottom durability/charge bar inside `marrow/ui`'s **single instanced draw call**.
+- **Zero `UiInstance` Stride Change (`32 B` preserved):** Add `pub const FLAG_ICON: u8 = 4u8` (bit 2 of `UiInstance.flags`) and bind `ItemIconAtlas` (`1024x1024` `GL_RGBA8`, `4 MiB`) to unit `1` (`uItemAtlas`). `UI_FSH` branches on `(vFlags & 4u) != 0u` in 3 lines of GLSL, keeping slot background (`COLOR_SURF1` `#242424`, never `#000`, `RADIUS_1 = 4px`, `1px` `COLOR_BORDER`), `32x32` icon quad, right-aligned tabular count (`COLOR_TEXT` `#FAFAFA`, `1.2k` compact format `>= 1000`), and `2px` bottom durability/charge bar inside `packages/engine/ui`'s **single instanced draw call**.
 - **Cache-Miss Rasterization (`0.00 ms` steady state after first seen):**
-  1. **Marrow Modded Items/Blocks (100% Native Blood):** `marrow/gpu` binds `item_icon_fbo` (`ItemIconAtlas` + shared `32x32` depth RBO), scissors to `(tile_x * 32, tile_y * 32, 32, 32)`, clears to `(0,0,0,0)`, and draws the item's `SECT_MODELS_PACK` mesh (or extruded 2D sprite) with isometric `ortho * rotX(30 deg) * rotY(225 deg) * scale(0.625)` and standard GUI two-light rig.
-  2. **Vanilla / Foreign Items (`1.7.10` / `1.21.1` / `26.1.2`):** Enqueues a one-time `CMD_CAPTURE_ITEM_ICON = 9u16` (`16 B`: `item_hash: u64`, `tile_idx: u32`, `meta: u32`); `marrow/host` renders the `ItemStack` once into a `32x32` scratch FBO via `GuiGraphics.renderItem` / `RenderItem` and blits it into `ItemIconAtlas`. Resource-pack reload (`F3+T`) bumps the atlas epoch in `O(1)`.
-- **Agent Observability:** `Ui.item_slot(id, item_id, count, durability01, r)` emits `UiNode { role: .ItemSlot, label: item_id, value: count.to_f32(), checked: clicked, bounds: r }` into `QUERY_UI_TREE_JSON` so `marrow/e2e` inspects and clicks inventory slots directly via `/tree`.
+  1. **Marrow Modded Items/Blocks (100% Native Blood):** `packages/engine/gpu` binds `item_icon_fbo` (`ItemIconAtlas` + shared `32x32` depth RBO), scissors to `(tile_x * 32, tile_y * 32, 32, 32)`, clears to `(0,0,0,0)`, and draws the item's `SECT_MODELS_PACK` mesh (or extruded 2D sprite) with isometric `ortho * rotX(30 deg) * rotY(225 deg) * scale(0.625)` and standard GUI two-light rig.
+  2. **Vanilla / Foreign Items (`1.7.10` / `1.21.1` / `26.1.2`):** Enqueues a one-time `CMD_CAPTURE_ITEM_ICON = 9u16` (`16 B`: `item_hash: u64`, `tile_idx: u32`, `meta: u32`); `host` renders the `ItemStack` once into a `32x32` scratch FBO via `GuiGraphics.renderItem` / `RenderItem` and blits it into `ItemIconAtlas`. Resource-pack reload (`F3+T`) bumps the atlas epoch in `O(1)`.
+- **Agent Observability:** `Ui.item_slot(id, item_id, count, durability01, r)` emits `UiNode { role: .ItemSlot, label: item_id, value: count.to_f32(), checked: clicked, bounds: r }` into `QUERY_UI_TREE_JSON` so `tests/e2e` inspects and clicks inventory slots directly via `/tree`.
 
 ---
 
@@ -282,12 +282,12 @@ Reuses existing `wire.CMD_SOUND` (`opcode = 3`) in `CmdRing` with an exact `32 B
 
 | Track | Exclusive File Ownership | Deliverables |
 |---|---|---|
-| **W6-A (`mesh`, Tier 0)** | `marrow/mesh/**`, `workspace.blood` | JSON/OBJ/`.bmesh` parser & baker, `CTM_LUT_256` 47-tile solver, `@budget(max_heap_allocs: 0)` `eval_pose` skeletal solver, `MeshVertex`/`MeshInstance` codecs + property tests. |
-| **W6-B (`wire` + `pack` + `cli`)** | `marrow/wire/**`, `marrow/pack/**`, `marrow/cli/**` | `HOOK_WORLD_RENDER_INSTANCED` (`1<<19`), `CMD_DIRTY_CHUNK` (`8`), `CMD_CAPTURE_ITEM_ICON` (`9`), `CMD_SOUND` `32 B` codec, `QUERY_ASSET_LIST` (`7`), `QUERY_MODEL_QUADS` (`8`), `HF_LIGHTMAP_TEX_ID` (`0x0A8`), `SECT_MODELS_PACK` (`10`), `SECT_ASSET_INDEX` (`11`), `MaterialHint` (`16 B`) + `marrow fuse` atlas/model bake. |
-| **W6-C (`sys` + `gpu`, Tier 1/2)** | `marrow/sys/**`, `marrow/gpu/**` | `glDrawElementsInstanced` + `glVertexAttribIPointer` + `msys_gl_set_pass_state` + `msys_gl_create_mesh_vao` + `msys_gl_upload_sub_tex2d`, `#version 330 core` mesh/skeletal/beam/particle/icon passes, `BonePaletteUbo` (slot `6`), `131k` SoA particle pool, `.mcmeta` ticker, `ItemIconAtlas`. |
-| **W6-D (`sdk` + `ui`, Tier 1/2)** | `marrow/sdk/**`, `marrow/ui/**` | `Gpu.{mesh_register, upload_bones, mesh_draw_instanced, draw_beams, spawn_particles, register_material}`, `Sim.mark_chunk_dirty`, `Host.{play_sound, stop_sound}`, `Ui.item_slot` (`FLAG_ICON` + `UiRole.ItemSlot`), `SimHost` deterministic recording + `///` docs. |
-| **W6-E (`host`, Tier 3 Java)** | `marrow/host/**` | Virtual `.clot` `PackResources` / `IResourcePack`, `HOOK_WORLD_RENDER_INSTANCED` + Sodium Tier B G-buffer dispatch, `HF_LIGHTMAP_TEX_ID`, `CMD_DIRTY_CHUNK`, 64-voice OpenAL loop table, `32x32` vanilla `CMD_CAPTURE_ITEM_ICON` blitter. |
-| **W6-F (`bloodstream` + `e2e`)** | `marrow/mods/bloodstream/**`, `marrow/e2e/**` | `uMatLut` + HDR emissive bloom (Tier A) & Sodium MRT PBR/normal consumption (Tier B), headless E2E golden snapshots (`/screenshot`, `/tree`) across `1.7.10`, `1.21.1` (Vanilla + Sodium), `26.1.2`, and macOS `arm64`. |
+| **W6-A (`mesh`, Tier 0)** | `packages/engine/mesh/**`, `workspace.blood` | JSON/OBJ/`.bmesh` parser & baker, `CTM_LUT_256` 47-tile solver, `@budget(max_heap_allocs: 0)` `eval_pose` skeletal solver, `MeshVertex`/`MeshInstance` codecs + property tests. |
+| **W6-B (`wire` + `pack` + `cli`)** | `packages/core/wire/**`, `packages/core/pack/**`, `cli/**` | `HOOK_WORLD_RENDER_INSTANCED` (`1<<19`), `CMD_DIRTY_CHUNK` (`8`), `CMD_CAPTURE_ITEM_ICON` (`9`), `CMD_SOUND` `32 B` codec, `QUERY_ASSET_LIST` (`7`), `QUERY_MODEL_QUADS` (`8`), `HF_LIGHTMAP_TEX_ID` (`0x0A8`), `SECT_MODELS_PACK` (`10`), `SECT_ASSET_INDEX` (`11`), `MaterialHint` (`16 B`) + `marrow fuse` atlas/model bake. |
+| **W6-C (`sys` + `gpu`, Tier 1/2)** | `packages/engine/sys/**`, `packages/engine/gpu/**` | `glDrawElementsInstanced` + `glVertexAttribIPointer` + `msys_gl_set_pass_state` + `msys_gl_create_mesh_vao` + `msys_gl_upload_sub_tex2d`, `#version 330 core` mesh/skeletal/beam/particle/icon passes, `BonePaletteUbo` (slot `6`), `131k` SoA particle pool, `.mcmeta` ticker, `ItemIconAtlas`. |
+| **W6-D (`sdk` + `ui`, Tier 1/2)** | `packages/sdk/**`, `packages/engine/ui/**` | `Gpu.{mesh_register, upload_bones, mesh_draw_instanced, draw_beams, spawn_particles, register_material}`, `Sim.mark_chunk_dirty`, `Host.{play_sound, stop_sound}`, `Ui.item_slot` (`FLAG_ICON` + `UiRole.ItemSlot`), `SimHost` deterministic recording + `///` docs. |
+| **W6-E (`host`, Tier 3 Java)** | `host/**` | Virtual `.clot` `PackResources` / `IResourcePack`, `HOOK_WORLD_RENDER_INSTANCED` + Sodium Tier B G-buffer dispatch, `HF_LIGHTMAP_TEX_ID`, `CMD_DIRTY_CHUNK`, 64-voice OpenAL loop table, `32x32` vanilla `CMD_CAPTURE_ITEM_ICON` blitter. |
+| **W6-F (`bloodstream` + `e2e`)** | `mods/bloodstream/**`, `tests/e2e/**` | `uMatLut` + HDR emissive bloom (Tier A) & Sodium MRT PBR/normal consumption (Tier B), headless E2E golden snapshots (`/screenshot`, `/tree`) across `1.7.10`, `1.21.1` (Vanilla + Sodium), `26.1.2`, and macOS `arm64`. |
 
 ### 8.2 Acceptance Criteria
 
@@ -296,7 +296,7 @@ Reuses existing `wire.CMD_SOUND` (`opcode = 3`) in `CmdRing` with an exact `32 B
 3. **Cross-Version Visual Parity & Decoupling:** Golden `/screenshot` keyframes pass (`5x` diff inspected) across `1.7.10`, `1.21.1` (Vanilla + Sodium `0.6.13`), and `26.1.2` in both daylight and `0`-sky-light caves, with `bloodstream` enabled **and** disabled (`0` GL errors, `0` VAO corruption).
 4. **Audio & UI Tree Determinism:** Looping machine sounds modulate pitch and stop cleanly on unload/quarantine; `/tree` exposes `ItemSlot` bounds/counts matching crisp `32x32` isometric icons in `Ui.item_slot`.
 
-### 8.3 Blood Language & Stdlib Wishlist (Append to `docs/ledgers/BLOOD_FEEDBACK.md` as Hit)
+### 8.3 Blood Language & Stdlib Wishlist (Append to `site/docs/ledgers/BLOOD_FEEDBACK.md` as Hit)
 
 - **IEEE-754 `f16` pack/unpack intrinsics (`std.f32.to_f16_bits` / `from_f16_bits`):** Eliminates manual bit-twiddling when packing `MeshInstance` / `ParticleInstance` half-float attributes.
 - **`@std140` & `@gl_vertex` compile-time layout check (extends `BLD-014`):** Statically verifies `@repr(C)` byte offsets and `16 B` `std140` array-stride rules against GLSL uniform blocks.

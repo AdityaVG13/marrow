@@ -2,7 +2,7 @@
 /**
  * Deterministic seeded property-based test runner for Marrow.
  *
- * 1. Copies `packages/core/{wire,pack,semver,zip,manifest,math,image}` and `packages/game/{sim,graph,resource}` `.blood` files into an
+ * 1. Copies `packages/core/{wire,pack,semver,zip,manifest,math,image,text}` and `packages/game/{noise,graph,resource}` `.blood` files into an
  *    isolated temp workspace under `Temp\opencode\e2e-prop-<seed>-<pid>`, injects
  *    the requested `--seed` and `--cases` into `prop_test.blood`, and executes
  *    `blood --db <temp>/db test e2e_prop` (zero edits to root `workspace.blood`).
@@ -87,7 +87,8 @@ const PROP_CORE_PKGS: readonly { name: string; rel: string }[] = [
   { name: "manifest", rel: "packages/core/manifest" },
   { name: "math", rel: "packages/core/math" },
   { name: "image", rel: "packages/core/image" },
-  { name: "sim", rel: "packages/game/sim" },
+  { name: "text", rel: "packages/core/text" },
+  { name: "noise", rel: "packages/game/noise" },
   { name: "graph", rel: "packages/game/graph" },
   { name: "resource", rel: "packages/game/resource" },
 ];
@@ -98,7 +99,6 @@ const PACKAGE_TIERS: Record<string, number> = {
   pack: 0,
   math: 0,
   image: 0,
-  sim: 0,
   sys: 0,
   resource: 0,
   graph: 0,
@@ -258,11 +258,11 @@ function scaleCases(total: number): {
   manifest: number;
   math: number;
   image: number;
-  sim: number;
+  textNoise: number;
   graph: number;
   sum: number;
 } {
-  const base = { wire: 60, pack: 60, manifest: 50, math: 40, image: 25, sim: 25, graph: 25 };
+  const base = { wire: 60, pack: 60, manifest: 50, math: 40, image: 25, textNoise: 25, graph: 25 };
   const baseSum = 285;
   const target = Math.max(12, total);
   const f = target / baseSum;
@@ -271,9 +271,9 @@ function scaleCases(total: number): {
   const manifest = Math.max(2, Math.round(base.manifest * f));
   const math = Math.max(2, Math.round(base.math * f));
   const image = Math.max(2, Math.round(base.image * f));
-  const sim = Math.max(2, Math.round(base.sim * f));
+  const textNoise = Math.max(2, Math.round(base.textNoise * f));
   const graph = Math.max(2, Math.round(base.graph * f));
-  return { wire, pack, manifest, math, image, sim, graph, sum: wire + pack + manifest + math + image + sim + graph };
+  return { wire, pack, manifest, math, image, textNoise, graph, sum: wire + pack + manifest + math + image + textNoise + graph };
 }
 
 function runBloodPropTests(workDir: string, seed: number, cases: number): PropCheckResult {
@@ -318,7 +318,7 @@ function runBloodPropTests(workDir: string, seed: number, cases: number): PropCh
     .replace(/priv const PROP_CASES_MANIFEST: u64 = \d+u64/, `priv const PROP_CASES_MANIFEST: u64 = ${counts.manifest}u64`)
     .replace(/priv const PROP_CASES_MATH: u64 = \d+u64/, `priv const PROP_CASES_MATH: u64 = ${counts.math}u64`)
     .replace(/priv const PROP_CASES_IMAGE: u64 = \d+u64/, `priv const PROP_CASES_IMAGE: u64 = ${counts.image}u64`)
-    .replace(/priv const PROP_CASES_SIM: u64 = \d+u64/, `priv const PROP_CASES_SIM: u64 = ${counts.sim}u64`)
+    .replace(/priv const PROP_CASES_TEXT_NOISE: u64 = \d+u64/, `priv const PROP_CASES_TEXT_NOISE: u64 = ${counts.textNoise}u64`)
     .replace(/priv const PROP_CASES_GRAPH: u64 = \d+u64/, `priv const PROP_CASES_GRAPH: u64 = ${counts.graph}u64`);
   writeFileSync(join(propDir, "prop_test.blood"), src, "utf8");
 
@@ -337,7 +337,7 @@ function runBloodPropTests(workDir: string, seed: number, cases: number): PropCh
       status: "pass",
       cases: counts.sum,
       elapsedMs,
-      detail: `${okMatch[1]} tests passed, ${counts.sum} randomized cases (seed=${seedLit}, wire=${counts.wire} pack=${counts.pack} manifest=${counts.manifest} math=${counts.math} image=${counts.image} sim=${counts.sim} graph=${counts.graph})`,
+      detail: `${okMatch[1]} tests passed, ${counts.sum} randomized cases (seed=${seedLit}, wire=${counts.wire} pack=${counts.pack} manifest=${counts.manifest} math=${counts.math} image=${counts.image} text_noise=${counts.textNoise} graph=${counts.graph})`,
     };
   }
   const snippet = combined.split(/\r?\n/).slice(0, 12).join(" | ");

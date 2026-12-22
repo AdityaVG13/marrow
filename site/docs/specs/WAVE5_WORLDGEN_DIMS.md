@@ -1,10 +1,10 @@
-# Wave 5 Spec — Bare-Metal Worldgen, Biomes, Structures & Custom Dimensions
+# Wave 5 Spec - Bare-Metal Worldgen, Biomes, Structures & Custom Dimensions
 
-> **Scope:** Feature-complete world generation, 6D multi-noise biomes, conflict-free biome modifiers, 3D density functions, caves/carvers, ores/trees/features, `.nbt` Jigsaw structures, mob spawns, custom dimensions, declarative portals, and `marrow/gpu` + `bloodstream` atmosphere hooks across **Minecraft `1.7.10`, `1.21.1`, and `26.1.2`**.
+> **Scope:** Feature-complete world generation, 6D multi-noise biomes, conflict-free biome modifiers, 3D density functions, caves/carvers, ores/trees/features, `.nbt` Jigsaw structures, mob spawns, custom dimensions, declarative portals, and `packages/engine/gpu` + `bloodstream` atmosphere hooks across **Minecraft `1.7.10`, `1.21.1`, and `26.1.2`**.
 > **Tier-DAG Packages (`Tier(dep) < Tier(pkg)`):**
-> - **Tier 0 (`caps: []`):** `marrow/noise` (`noise`) and `marrow/nbt` (`nbt`) — pure deterministic math/codecs, zero OS/GL/FFI/JVM.
-> - **Tier 1 (`caps: []`):** `marrow/content` (`content`, depends on `wire`, `math`, `noise`, `nbt`) and `marrow/sdk` (`marrow.Sim` bulk `ChunkView` extensions, gated by `caps: [.Gen]`).
-> - **`.clot` Fusion (`marrow fuse`):** `marrow/noise` compiles `DensityExpr` trees into flat postfix `DensityOp` bytecode; `marrow/nbt` normalizes `.nbt` structure templates into palette-indexed `MNBT` blobs in `SECT_DATA_ARENA`; `marrow/content` emits both native `"MWGN"` execution tables (`SECT_BIN_TABLES`) and pre-baked synthetic datapack JSONs (`SECT_ASSET_VFS`, `data/<ns>/worldgen/...` & `data/<ns>/dimension*`), mounted zero-copy via `mmap`.
+> - **Tier 0 (`caps: []`):** `packages/game/noise` (`noise`) and `packages/core/nbt` (`nbt`): pure deterministic math/codecs, zero OS/GL/FFI/JVM.
+> - **Tier 1 (`caps: []`):** `packages/game/content` (`content`, depends on `wire`, `math`, `noise`, `nbt`) and `packages/sdk` (`marrow.Sim` bulk `ChunkView` extensions, gated by `caps: [.Gen]`).
+> - **`.clot` Fusion (`marrow fuse`):** `packages/game/noise` compiles `DensityExpr` trees into flat postfix `DensityOp` bytecode; `packages/core/nbt` normalizes `.nbt` structure templates into palette-indexed `MNBT` blobs in `SECT_DATA_ARENA`; `packages/game/content` emits both native `"MWGN"` execution tables (`SECT_BIN_TABLES`) and pre-baked synthetic datapack JSONs (`SECT_ASSET_VFS`, `data/<ns>/worldgen/...` & `data/<ns>/dimension*`), mounted zero-copy via `mmap`.
 
 ---
 
@@ -12,7 +12,7 @@
 
 A single modern Minecraft chunk (`16 x 16 x 384`, `Y in -64..319`) contains **`98,304` voxels**, **`1,536` `4x4x4` biome quarts**, and **`1,225` `4x8x4` trilinear density corners** (`5 x 49 x 5`). Vanilla and modded Java worldgen bottleneck on three structural taxes that Blood eliminates by construction:
 
-| Bottleneck | Vanilla / NeoForge / Fabric Java (`1.21.1` / `26.1.2`) | Marrow Native Blood (`marrow/noise` + `ChunkBuf`) |
+| Bottleneck | Vanilla / NeoForge / Fabric Java (`1.21.1` / `26.1.2`) | Marrow Native Blood (`packages/game/noise` + `ChunkBuf`) |
 |---|---|---|
 | **3D Density Evaluation** | Deep megamorphic `DensityFunction.compute(FunctionContext)` object graphs (`Interpolated`, `FlatCache`, `Spline`, `BlendDensity`); hundreds of virtual calls + pointer-chasing heap reads per cell. | Flat `16 B` postfix `DensityOp` tape evaluated over contiguous stack `f32` lanes (`[f32; 1225]`); zero virtual dispatch, zero heap nodes, LLVM AVX2 / ARM64 `AdvSIMD` vectorization (`@budget(max_heap_allocs: 0)`). |
 | **Voxel Write Boundary** | `98,304` virtual `LevelAccessor.setBlock` / `PalettedContainer.getAndSet` calls per chunk (or `98,304` FFI crossings in naive native bridges, burning `> 1 ms` in boundary + palette-lock overhead alone). | **1 FFM/JNI crossing per stage** over one thread-local `256 KiB` off-heap `ChunkBuf`. Blood writes flat `[u16; 98304]` YZX section slices + incremental heightmaps in L2 cache; Java bulk-packs `24` `LevelChunkSection`s in one loop and skips empty air sections in `O(1)`. |
@@ -22,17 +22,17 @@ A single modern Minecraft chunk (`16 x 16 x 384`, `Y in -64..319`) contains **`9
 
 ## 2. Chunk-Generation Pipeline & Shared `ChunkBuf` Wire ABI
 
-### 2.1 Multi-Threaded Worker Lifecycle & Hook Bitmask (`marrow/wire` + `marrow/runtime`)
+### 2.1 Multi-Threaded Worker Lifecycle & Hook Bitmask (`packages/core/wire` + `packages/runtime`)
 Minecraft `1.21.1` and `26.1.2` run chunk stages concurrently across background worker pools (`Worker-Main-1..N`), while `1.7.10` runs synchronously on the server thread. Marrow keeps concurrent chunk dispatch lock-free and independent of the main-thread `HostFrame`:
 
-1. **Worker TLS Registration:** `marrow/runtime` exports `@export("marrow_thread_enter") pub fn c_thread_enter() -> u32` and `@export("marrow_thread_leave") pub fn c_thread_leave(slot: u32)`. Each JVM worker thread attaches lazily via a `ThreadLocal<WorkerChunkSlot>`, calls `marrow_thread_enter()` once to initialize Blood TLS (`blood_thread_enter`) and claim a slot `0..63` backed by a 128-byte-aligned `256 KiB` `ChunkBuf` in `Arena.global()`, and detaches cleanly on pool shutdown (**never** calling `FreeLibrary` on Windows per `BLD-001`).
+1. **Worker TLS Registration:** `packages/runtime` exports `@export("marrow_thread_enter") pub fn c_thread_enter() -> u32` and `@export("marrow_thread_leave") pub fn c_thread_leave(slot: u32)`. Each JVM worker thread attaches lazily via a `ThreadLocal<WorkerChunkSlot>`, calls `marrow_thread_enter()` once to initialize Blood TLS (`blood_thread_enter`) and claim a slot `0..63` backed by a 128-byte-aligned `256 KiB` `ChunkBuf` in `Arena.global()`, and detaches cleanly on pool shutdown (**never** calling `FreeLibrary` on Windows per `BLD-001`).
 2. **Stage Hook Bits (`wire.HOOK_CHUNK_*`):**
-   - `HOOK_CHUNK_GEN = 1u64 << 10` — Backwards-compatible single-pass decoration alias (invoked at tail of Stage 4 for simple mods such as `siphon`).
-   - `HOOK_CHUNK_NOISE = 1u64 << 19` — **Stage 1:** Evaluate 6D multi-noise `4x4x4` biome quarts, beardifier terrain weights, 3D `DensityProgram` trilinear grid, stone/fluid aquifer fill, and base `WORLD_SURFACE_WG` / `OCEAN_FLOOR_WG` heightmaps.
-   - `HOOK_CHUNK_SURFACE = 1u64 << 20` — **Stage 2:** Run compiled `SurfaceRule` column state machine (top soil, under-surface strata, badlands bands, steep-cliff exposure, bedrock floor/ceiling).
-   - `HOOK_CHUNK_CARVE = 1u64 << 21` — **Stage 3:** Analytic `+-8`-chunk worm caves, ravines, and lava-aquifer floor sealing.
-   - `HOOK_CHUNK_DECORATE = 1u64 << 22` — **Stage 4:** Read-only `3x3` chunk halo bound; executes `11` vanilla-ordered `DecorationStep`s (ores, trees, vegetation, `.nbt` Jigsaw structures, and initial chunk mob spawns).
-   - `HOOK_PORTAL_IGNITE = 1u64 << 23` — **Portal Validation:** Planar frame matcher and custom dimension transition gate.
+   - `HOOK_CHUNK_GEN = 1u64 << 10` - Backwards-compatible single-pass decoration alias (invoked at tail of Stage 4 for simple mods such as `siphon`).
+   - `HOOK_CHUNK_NOISE = 1u64 << 19` - **Stage 1:** Evaluate 6D multi-noise `4x4x4` biome quarts, beardifier terrain weights, 3D `DensityProgram` trilinear grid, stone/fluid aquifer fill, and base `WORLD_SURFACE_WG` / `OCEAN_FLOOR_WG` heightmaps.
+   - `HOOK_CHUNK_SURFACE = 1u64 << 20` - **Stage 2:** Run compiled `SurfaceRule` column state machine (top soil, under-surface strata, badlands bands, steep-cliff exposure, bedrock floor/ceiling).
+   - `HOOK_CHUNK_CARVE = 1u64 << 21` - **Stage 3:** Analytic `+-8`-chunk worm caves, ravines, and lava-aquifer floor sealing.
+   - `HOOK_CHUNK_DECORATE = 1u64 << 22` - **Stage 4:** Read-only `3x3` chunk halo bound; executes `11` vanilla-ordered `DecorationStep`s (ores, trees, vegetation, `.nbt` Jigsaw structures, and initial chunk mob spawns).
+   - `HOOK_PORTAL_IGNITE = 1u64 << 23` - **Portal Validation:** Planar frame matcher and custom dimension transition gate.
 3. **Lock-Free Dispatch & Progressive-Disclosure `marrow.Sim`:** Calling `marrow_dispatch(chunk_buf_addr, HOOK_CHUNK_*)` inspects the `u32` magic word (`0x4D43484B` `"MCHK"` vs `0x4D525731` `"MRW1"`), binding `marrow.Sim` to that worker's `ChunkBuf` with zero mutex contention. Following `anomaly-design` progressive disclosure, `Host`/`Ui`/`Gpu` stay untouched; starter mods keep `Sim.emit_column` / `Sim.emit_ore`, while full generators (`caps: [.Gen]`) use bulk `Sim.chunk_bounds() -> (i32, i32, i32, u32)`, `Sim.chunk_set_voxel(lx, y, lz, pal_id)`, `Sim.chunk_fill_section(sec, pal_id)`, `Sim.chunk_set_quart_biome(qx, qy, qz, biome_pal)`, `Sim.chunk_halo_block(dx, y, dz) -> u16`, `Sim.chunk_stamp_nbt(x, y, z, nbt_off, nbt_len, pal_id)`, and `Sim.chunk_add_spawn(entity_id, x, y, z)`.
 
 ### 2.2 Exact `ChunkBuf` Layout (`262,144 B` = `256 KiB` Exact, 128-Byte Aligned)
@@ -47,7 +47,7 @@ Minecraft `1.21.1` and `26.1.2` run chunk stages concurrently across background 
 | `0x03900..0x338FF` | `196,608 B` | `256 B` | **Voxel Sections (`24 x [u16; 4096]`):** Exact Minecraft YZX section layout `(sec * 4096) + (ly * 256) + (lz * 16) + lx`. Sections `0..15` used on `1.7.10` (`height = 256`); `0..23` on `1.21.1`/`26.1.2` (`height = 384`). |
 | `0x33900..0x3FFFF` | `50,944 B` | `256 B` | **Sideband Arena:** `0x33900..0x398FF` `2,048 x 12 B` `OverflowVoxel` (`dx: i16, y: i16, dz: i16, state_pal: u16, flags: u32` for `+-16`-block cross-chunk canopies/structures); `0x39900..0x3C8FF` `512 x 24 B` `BlockEntityStamp` (`x: i32, y: i32, z: i32, clot_nbt_off: u32, clot_nbt_len: u32, state_pal: u16, pad: u16`); `0x3C900..0x3FFFF` `880 x 16 B` `SpawnStamp` (`entity_key_id: u32, x: f32, y: f32, z: f32`). |
 
-### 2.3 Deterministic `SplitMix64` -> `Xoroshiro128++` Seeding (`marrow/noise`)
+### 2.3 Deterministic `SplitMix64` -> `Xoroshiro128++` Seeding (`packages/game/noise`)
 
 Every chunk stage and feature derives an isolated PRNG purely from coordinates and `xxh64` feature salts, guaranteeing bit-identical chunks regardless of worker thread scheduling order:
 
@@ -102,11 +102,11 @@ pub fn next_u64(mut rng: Xoroshiro128pp) -> (Xoroshiro128pp, u64) {
 
 ---
 
-## 3. Biomes, Surface Rules, Features, Structures & Spawns (`marrow/content`)
+## 3. Biomes, Surface Rules, Features, Structures & Spawns (`packages/game/content`)
 
 ### 3.1 Height-Agnostic `YAnchor` & Flat Postfix `DensityOp` Bytecode
 Because `1.7.10` spans `Y in 0..255` while `1.21.1` / `26.1.2` span `Y in -64..319` (and custom dimensions choose arbitrary `min_y` / `height`), every elevation rule uses `YAnchor`:
-- `YAnchor.Absolute(y)` (clamped to `[min_y, min_y + height - 1]`), `YAnchor.AboveBottom(dy)` (`min_y + dy` — places deep Bloodstone at `Y = -48` on `1.21.1+` and `Y = +16` on `1.7.10` automatically!), and `YAnchor.BelowTop(dy)` (`min_y + height - 1 - dy`).
+- `YAnchor.Absolute(y)` (clamped to `[min_y, min_y + height - 1]`), `YAnchor.AboveBottom(dy)` (`min_y + dy`, placing deep Bloodstone at `Y = -48` on `1.21.1+` and `Y = +16` on `1.7.10` automatically!), and `YAnchor.BelowTop(dy)` (`min_y + height - 1 - dy`).
 - `DensityProgram` compiles `Constant`, `YClampedGradient`, `Noise3D` (DoublePerlin / Simplex / Worley), `ShiftA/B`, `Spline` (hermite cubic tables), `Blend`, `Add`, `Mul`, `Min`, `Max`, `Clamp`, `Abs`, `Square`, and `Squeeze` into `16 B` `DensityOp` records evaluated over the `5 x 49 x 5` chunk corner grid and trilinearly interpolated into `4 x 8 x 4` sub-blocks, folding **cheese, spaghetti, and noodle noise caves** plus structure **beardifier** weights into a single pass.
 
 ### 3.2 Declarative `BiomeDef` & Conflict-Free `BiomePatch` Modifiers
@@ -199,8 +199,8 @@ pub struct BiomeDef {
 3. **Features (`HOOK_CHUNK_DECORATE`):**
    - **`OreVeinDef`:** Supports both vanilla-style scatter clusters (`Uniform` / `Triangle` `YAnchor` distribution, target replaceable-block mask, `discard_on_air_exposure: f32`) and multi-chunk 3D ridge-noise veins (`siphon` Bloodstone/Ichor).
    - **`TreeDef`:** Composes `TrunkKind` (`Straight`, `Forking`, `Giant2x2`, `Twisting`) + `FoliageKind` (`Blob`, `SpruceConical`, `CanopyFlat`, `Weeping`) + root/vine decorators. Voxels inside `(cx, cz)` write directly to `ChunkBuf.voxels`; leaves/branches crossing chunk borders (`+-16` blocks) push `OverflowVoxel` records.
-4. **`StructureDef` & Jigsaw Engine (`marrow/nbt` + `marrow/content`):**
-   - **Compile-Time `.nbt` Normalization:** `marrow/nbt` parses vanilla Structure Block `.nbt` files (and upgrades legacy `1.7.10` schematic byte arrays), maps palette strings into `.clot` global state keys, precomputes all 4 rotations (`0°/90°/180°/270°`) of directional block properties (`facing`, `axis`, `half`, `stairs shape`), extracts `minecraft:jigsaw` socket blocks into fixed `32 B` `JigsawSocket` headers, and stores block-entity NBT payloads (`Chest` loot tables, `Spawner` data) as `64 B`-aligned `MNBT` slices in `SECT_DATA_ARENA`.
+4. **`StructureDef` & Jigsaw Engine (`packages/core/nbt` + `packages/game/content`):**
+   - **Compile-Time `.nbt` Normalization:** `packages/core/nbt` parses vanilla Structure Block `.nbt` files (and upgrades legacy `1.7.10` schematic byte arrays), maps palette strings into `.clot` global state keys, precomputes all 4 rotations (`0°/90°/180°/270°`) of directional block properties (`facing`, `axis`, `half`, `stairs shape`), extracts `minecraft:jigsaw` socket blocks into fixed `32 B` `JigsawSocket` headers, and stores block-entity NBT payloads (`Chest` loot tables, `Spawner` data) as `64 B`-aligned `MNBT` slices in `SECT_DATA_ARENA`.
    - **Declarative `StructureDef` & Jigsaw Solver:**
 ```blood
 /// Terrain beardifier adaptation mode around structure piece bounding boxes.
@@ -231,7 +231,7 @@ pub struct StructureDef {
 
 ---
 
-## 4. Custom Dimensions, Portals & `marrow/gpu` / `bloodstream` Effects
+## 4. Custom Dimensions, Portals & `packages/engine/gpu` / `bloodstream` Effects
 
 ### 4.1 `DimensionTypeDef`, `DimensionDef` & Declarative `PortalDef`
 
@@ -293,18 +293,18 @@ pub struct PortalDef {
 
 - **Zero-Allocation Frame Matcher (`HOOK_PORTAL_IGNITE`):** When an `igniter_key` interacts with `frame_block`, `content.match_portal_frame` scans both `X` and `Z` planes (`<= 21 x 21` bounded flood) verifying all interior air cells and complete frame borders, invokes any mod `on_portal_ignite` guard (`caps: [.Gen]`), fills the interior with `portal_block`, and on entity entry applies `coordinate_scale`, searches a `128`-block radius in `target_dim` via a persistent spatial portal-POI index, or stamps a safe arrival frame above void/lava.
 
-### 4.2 Custom Sky, Fog, Clouds & Lightmap -> `marrow/gpu` & `bloodstream`
+### 4.2 Custom Sky, Fog, Clouds & Lightmap -> `packages/engine/gpu` & `bloodstream`
 Each `DimensionEffectsDef` configures `zenith_rgb: V3`, `horizon_rgb: V3`, `fog_density: f32`, `cloud_height: f32`, `cloud_rgba: u32`, `sun_tint_rgb: V3`, `star_brightness: f32`, and `lightmap_tint_rgb: V3`:
-- **Direct `BloodUbo` Coupling (Zero Extra Passes):** `marrow/runtime` writes the active dimension's `xxh32` ID to `HostFrame` `0x150` and packs `DimensionEffectsDef` into `BloodUbo.extra[16..19]` (`0x680..0x6BF` inside `BloodUbo`, `0xC80..0xCBF` inside `HostFrame`):
+- **Direct `BloodUbo` Coupling (Zero Extra Passes):** `packages/runtime` writes the active dimension's `xxh32` ID to `HostFrame` `0x150` and packs `DimensionEffectsDef` into `BloodUbo.extra[16..19]` (`0x680..0x6BF` inside `BloodUbo`, `0xC80..0xCBF` inside `HostFrame`):
   - `extra[16]`: `(zenith.r, zenith.g, zenith.b, fog_density)`
   - `extra[17]`: `(horizon.r, horizon.g, horizon.b, cloud_height)`
   - `extra[18]`: `(sun_tint.r, sun_tint.g, sun_tint.b, star_brightness)`
   - `extra[19]`: `(lightmap_tint.r, lightmap_tint.g, lightmap_tint.b, effects_flags)`
-- When **`bloodstream`** (Tier A HDR composite + `clouds_half`, or Tier B `1.21.1` Sodium Forward+) is active, its GLSL sky, volumetric cloud, aerial-perspective fog, and torch/sky lightmap shaders blend directly from `extra[16..19]`. When `bloodstream` is disabled, `marrow/host` reads those exact 16 floats from `HostFrame` inside `DimensionSpecialEffects` (`1.21.1`/`26.1.2`) or `WorldProvider` + `IRenderHandler` (`1.7.10`) for 1:1 visual parity.
+- When **`bloodstream`** (Tier A HDR composite + `clouds_half`, or Tier B `1.21.1` Sodium Forward+) is active, its GLSL sky, volumetric cloud, aerial-perspective fog, and torch/sky lightmap shaders blend directly from `extra[16..19]`. When `bloodstream` is disabled, `host` reads those exact 16 floats from `HostFrame` inside `DimensionSpecialEffects` (`1.21.1`/`26.1.2`) or `WorldProvider` + `IRenderHandler` (`1.7.10`) for 1:1 visual parity.
 
 ---
 
-## 5. Cross-Version Razor-Thin `marrow/host` Strategy (`< 230` LOC Java Added)
+## 5. Cross-Version Razor-Thin `host` Strategy (`< 230` LOC Java Added)
 
 Java holds **zero** noise math, **zero** NBT parsing logic, and **zero** Mixins. All three hosts bind one native `.clot` source of truth through two small primitives:
 
@@ -330,14 +330,14 @@ Java holds **zero** noise math, **zero** NBT parsing logic, and **zero** Mixins.
 - **Property & Quarantine Fuzzing:** Verify `MNBT` 4-way block-state rotation round-trips, Jigsaw bounded-depth AABB non-overlap, `YAnchor.AboveBottom` parity across `(-64, 384)` vs `(0, 256)`, 200-mod `BiomePatch` Kahn-order determinism, and 3-in-60 worker-thread trap quarantine (a trapping mod in `HOOK_CHUNK_DECORATE` is disabled cleanly without corrupting `ChunkBuf` or crashing worker threads).
 
 ### 6.2 `ms/chunk` Benchmark & Real Multi-Version Golden Keyframes
-1. **Benchmark (`marrow bench --worldgen`):** Measures cold `1,024`-chunk (`32 x 32` spiral) `p50`/`p95`/`p99` `ms/chunk` and heap `B/chunk` across **(a)** pure-Blood `ChunkBuf`, **(b)** in-JVM `MarrowChunkGenerator` (FFM/JNI + `PalettedContainer` upload), and **(c)** vanilla Java `NoiseBasedChunkGenerator` (`1.21.1` / `26.1.2`) & `ChunkProviderGenerate` (`1.7.10`), writing hardware receipts to `marrow/bench/receipts/worldgen_<host>_<mc>.json` (`null` until measured on hardware).
-2. **Headless Live-Game Snapshots (`marrow e2e` + `marrow/agent` `/screenshot?stage=final` across `1.7.10`, `1.21.1`, `26.1.2`):**
+1. **Benchmark (`marrow bench --worldgen`):** Measures cold `1,024`-chunk (`32 x 32` spiral) `p50`/`p95`/`p99` `ms/chunk` and heap `B/chunk` across **(a)** pure-Blood `ChunkBuf`, **(b)** in-JVM `MarrowChunkGenerator` (FFM/JNI + `PalettedContainer` upload), and **(c)** vanilla Java `NoiseBasedChunkGenerator` (`1.21.1` / `26.1.2`) & `ChunkProviderGenerate` (`1.7.10`), writing hardware receipts to `tests/bench/receipts/worldgen_<host>_<mc>.json` (`null` until measured on hardware).
+2. **Headless Live-Game Snapshots (`marrow e2e` + `packages/agent/agent` `/screenshot?stage=final` across `1.7.10`, `1.21.1`, `26.1.2`):**
    - `worldgen_crimson_biome_<ver>.png`: Fixed-seed teleport overlooking `siphon:crimson_highlands`, custom trees, and a spawned `.nbt` Jigsaw `siphon:ichor_shrine`.
    - `worldgen_ore_cutaway_<ver>.png`: Underground carved cavern face exposing a `YAnchor.AboveBottom(16)` `siphon:bloodstone_ore` vein (`Y = -48` on `1.21.1`/`26.1.2`; `Y = +16` on `1.7.10`).
    - `worldgen_portal_abyss_<ver>.png`: Build and ignite a `4 x 5` Bloodstone portal via `POST /act`, assert `GET /state` transition into `siphon:crimson_abyss`, and capture custom `BloodUbo.extra[16..19]` crimson sky/fog/volumetric cloud & lightmap grading (diffed via `marrow diff-png` with `5x` diff inspection).
 
-### 6.3 Blood Language & Runtime Wishlist (`docs/ledgers/BLOOD_FEEDBACK.md`)
-- **`BLD-W5-1` — Portable `f32x4` / `f32x8` SIMD with non-contracted IEEE-754 FMA mode (extends `BLD-014`):** Explicit SIMD lanes for 3D Simplex/Perlin `DensityOp` kernels with strict non-contracted `mul`+`add` rounding so `x86_64` AVX2 and `arm64` `AdvSIMD` emit bit-identical `f32` terrain densities.
-- **`BLD-W5-2` — Idempotent 1-load foreign worker-thread TLS attach & zero-retention slabs (extends `BLD-016`):** Fast `blood_thread_ensure_attached()` for JVM `ForkJoinPool` / background worker threads with configurable `0 B` idle slab retention across 32+ threads.
-- **`BLD-W5-3` — Unreserve `region` keyword or support raw identifiers `r#region` (extends `BLD-011`):** Eliminates awkward identifier renaming around Minecraft `.mca` regions, `WorldGenRegion` halos, and `StructureSet` placement regions.
-- **`BLD-W5-4` — `std.meta.embed_bytes` & `const fn` LUT generation (extends `BLD-013`):** Compile-time embedding for Perlin gradient tables and builtin `.nbt` test fixtures without hex-array boilerplate.
+### 6.3 Blood Language & Runtime Wishlist (`site/docs/ledgers/BLOOD_FEEDBACK.md`)
+- **`BLD-W5-1` - Portable `f32x4` / `f32x8` SIMD with non-contracted IEEE-754 FMA mode (extends `BLD-014`):** Explicit SIMD lanes for 3D Simplex/Perlin `DensityOp` kernels with strict non-contracted `mul`+`add` rounding so `x86_64` AVX2 and `arm64` `AdvSIMD` emit bit-identical `f32` terrain densities.
+- **`BLD-W5-2` - Idempotent 1-load foreign worker-thread TLS attach & zero-retention slabs (extends `BLD-016`):** Fast `blood_thread_ensure_attached()` for JVM `ForkJoinPool` / background worker threads with configurable `0 B` idle slab retention across 32+ threads.
+- **`BLD-W5-3` - Unreserve `region` keyword or support raw identifiers `r#region` (extends `BLD-011`):** Eliminates awkward identifier renaming around Minecraft `.mca` regions, `WorldGenRegion` halos, and `StructureSet` placement regions.
+- **`BLD-W5-4` - `std.meta.embed_bytes` & `const fn` LUT generation (extends `BLD-013`):** Compile-time embedding for Perlin gradient tables and builtin `.nbt` test fixtures without hex-array boilerplate.

@@ -583,6 +583,7 @@ test "cancel_active_job_advances_fifo_and_queued_gotos_compact" {
 priv fn assert_vi_finite(vi: VirtualInput) {
     assert std.f32.is_finite(vi.yaw)
     assert std.f32.is_finite(vi.pitch)
+    assert vi.yaw >= -180.0f32 && vi.yaw <= 180.0f32
     assert vi.pitch >= -90.0f32 && vi.pitch <= 90.0f32
     if vi.yaw == 0.0f32 {
         assert std.f32.to_bits(vi.yaw) == 0u32
@@ -590,6 +591,7 @@ priv fn assert_vi_finite(vi: VirtualInput) {
     if vi.pitch == 0.0f32 {
         assert std.f32.to_bits(vi.pitch) == 0u32
     }
+    assert vi.hotbar_slot == HOTBAR_UNCHANGED || (vi.hotbar_slot >= 0i8 && vi.hotbar_slot <= 8i8)
 }
 
 test "non_finite_pose_and_targets_fail_or_clamp_without_nan" {
@@ -1061,4 +1063,877 @@ test "seeded_bot_sequence_is_deterministic" {
         t += 1u64
     }
     assert is_idle(a) && is_idle(b)
+}
+priv fn assert_controller_bounds(ctrl: BotController) {
+    assert ctrl.queue.len() <= MAX_QUEUED_JOBS
+    assert queued_count(ctrl).to_u64() == ctrl.queue.len()
+    assert ctrl.events.len() <= MAX_EVENTS
+    assert ctrl.event_head < MAX_EVENTS
+    assert ctrl.results.len() <= MAX_RESULTS
+    assert ctrl.result_head < MAX_RESULTS
+    assert ctrl.waypoints.len() <= MAX_WAYPOINTS
+    assert ctrl.queued_waypoints.len() <= MAX_QUEUED_WAYPOINTS
+    if ctrl.has_active {
+        assert ctrl.active.job_id != 0u32
+        let i: u64 = 0u64
+        while i < ctrl.queue.len() {
+            assert ctrl.queue[i].job_id != ctrl.active.job_id
+            i += 1u64
+        }
+    }
+    let a: u64 = 0u64
+    while a < ctrl.queue.len() {
+        assert ctrl.queue[a].job_id != 0u32
+        let b: u64 = a + 1u64
+        while b < ctrl.queue.len() {
+            assert ctrl.queue[a].job_id != ctrl.queue[b].job_id
+            b += 1u64
+        }
+        a += 1u64
+    }
+}
+
+priv fn step_flat_bot(mut ctrl: BotController, pose: BotPose, tick: u64) -> (BotPose, VirtualInput) {
+    let vi: VirtualInput = step_tick(mut ctrl, pose, false, tick)
+    assert_vi_finite(vi)
+    let next: BotPose = pose
+    if vi.set_angles {
+        next.yaw = vi.yaw
+        next.pitch = vi.pitch
+    }
+    if vi.forward {
+        let spd: f64 = if vi.sprint { 0.28f64 } else { 0.22f64 }
+        let dir: math.V3 = look_direction(next.yaw, 0.0f32)
+        next.x += dir.x.to_f64() * spd
+        next.z += dir.z.to_f64() * spd
+    }
+    (next, vi)
+}
+
+test "fifo_queue_cap_active_plus_queued_and_wraparound_ids" {
+    let ctrl: BotController = BotController.new()
+    let pose: BotPose = bot_pose(0.5f64, 0.0f64, 0.5f64, 0.0f32, 0.0f32)
+    let ids: Vec<u32> = Vec.with_capacity<u32>(MAX_QUEUED_JOBS + 4u64)
+    let wp_here: [(i32, i32, i32); 1] = [(0i32, 0i32, 0i32)]
+    let blk_here: [ai.BlockPos; 1] = [ai.block_pos(0i32, 0i32, 0i32)]
+
+    // First job runs 2 ticks so we can verify active + MAX_QUEUED_JOBS waiting behind it.
+    let first: u32 = enqueue_move(mut ctrl, true, false, false, false, false, false, false, 2u32)
+    assert first == 1u32
+    ids.push(first)
+
+    let i: u64 = 1u64
+    while i < MAX_QUEUED_JOBS {
+        let kind_idx: u64 = i % 9u64
+        let jid: u32 = if kind_idx == 0u64 {
+            enqueue_move(mut ctrl, false, false, false, false, false, false, false, 1u32)
+        } else if kind_idx == 1u64 {
+            enqueue_look(mut ctrl, 0.5f64, 1.62f64, 5.0f64, 0.0f32, 5u32)
+        } else if kind_idx == 2u64 {
+            enqueue_goto(mut ctrl, wp_here, 0.35f32, false, 5u32)
+        } else if kind_idx == 3u64 {
+            enqueue_goto_blocks(mut ctrl, blk_here, 0.35f32, false, 5u32)
+        } else if kind_idx == 4u64 {
+            enqueue_dig(mut ctrl, 0i32, 0i32, 2i32, mesh.FACE_NORTH, 1u32, 1u32)
+        } else if kind_idx == 5u64 {
+            enqueue_place(mut ctrl, 0i32, 0i32, 2i32, mesh.FACE_NORTH, 0.5f32, 0.5f32, false, 0i8)
+        } else if kind_idx == 6u64 {
+            enqueue_interact(mut ctrl, 0i32, 0i32, 2i32, mesh.FACE_NORTH, 0.5f32, 0.5f32, false)
+        } else if kind_idx == 7u64 {
+            enqueue_use(mut ctrl, 1u32)
+        } else {
+            enqueue_attack(mut ctrl, 0.5f64, 1.62f64, 2.0f64, 1u32)
+        }
+        assert jid != 0u32
+        ids.push(jid)
+        i += 1u64
+    }
+    assert queued_count(ctrl).to_u64() == MAX_QUEUED_JOBS
+    assert_controller_bounds(ctrl)
+
+    // Every enqueue_* variant rejects at cap without mutating next_job_id or queued_waypoints.
+    let saved_next_id: u32 = ctrl.next_job_id
+    let saved_qwps: u64 = ctrl.queued_waypoints.len()
+    assert enqueue_move(mut ctrl, true, false, false, false, false, false, false, 1u32) == 0u32
+    assert enqueue_look(mut ctrl, 1.0f64, 1.0f64, 1.0f64, 0.0f32, 5u32) == 0u32
+    assert enqueue_goto(mut ctrl, wp_here, 0.35f32, false, 5u32) == 0u32
+    assert enqueue_goto_blocks(mut ctrl, blk_here, 0.35f32, false, 5u32) == 0u32
+    assert enqueue_dig(mut ctrl, 0i32, 0i32, 1i32, mesh.FACE_UP, 1u32, 5u32) == 0u32
+    assert enqueue_place(mut ctrl, 0i32, 0i32, 1i32, mesh.FACE_UP, 0.5f32, 0.5f32, false, 0i8) == 0u32
+    assert enqueue_interact(mut ctrl, 0i32, 0i32, 1i32, mesh.FACE_UP, 0.5f32, 0.5f32, false) == 0u32
+    assert enqueue_use(mut ctrl, 1u32) == 0u32
+    assert enqueue_attack(mut ctrl, 1.0f64, 1.0f64, 1.0f64, 1u32) == 0u32
+    assert enqueue_follow(mut ctrl, 5.0f64, 0.0f64, 0.5f64, 1.0f32, false, 5u32) == 0u32
+    assert ctrl.next_job_id == saved_next_id
+    assert ctrl.queued_waypoints.len() == saved_qwps
+    assert queued_count(ctrl).to_u64() == MAX_QUEUED_JOBS
+
+    // Activating the first job frees one queue slot while keeping 1 active + 32 queued max.
+    let v1: VirtualInput = step_tick(mut ctrl, pose, false, 1u64)
+    assert v1.forward
+    assert active_job_id(ctrl) == first
+    assert queued_count(ctrl).to_u64() == MAX_QUEUED_JOBS - 1u64
+    let extra: u32 = enqueue_follow(mut ctrl, 5.0f64, 0.0f64, 0.5f64, 1.0f32, false, 1u32)
+    assert extra == saved_next_id
+    ids.push(extra)
+    assert queued_count(ctrl).to_u64() == MAX_QUEUED_JOBS
+    assert enqueue_use(mut ctrl, 1u32) == 0u32
+
+    // Drain tick 2 of first job, then verify every remaining job terminates in strict FIFO order.
+    let tick: u64 = 2u64
+    let prev_done_id: u32 = 0u32
+    let completed: u64 = 0u64
+    while !is_idle(ctrl) && tick < 200u64 {
+        let vi: VirtualInput = step_tick(mut ctrl, pose, false, tick)
+        assert_vi_finite(vi)
+        assert_controller_bounds(ctrl)
+        if last_result(ctrl) is .Some(res) {
+            if res.job_id != prev_done_id {
+                assert res.job_id == ids[completed]
+                prev_done_id = res.job_id
+                completed += 1u64
+            }
+        }
+        tick += 1u64
+    }
+    assert is_idle(ctrl)
+    assert completed == ids.len()
+    assert ctrl.queued_waypoints.len() == 0u64
+
+    // cancel_all cancels 1 active + 32 queued in exact FIFO order and wipes waypoint pools.
+    let c_active: u32 = enqueue_goto(mut ctrl, [(20i32, 0i32, 0i32)], 0.35f32, false, 50u32)
+    let _: VirtualInput = step_tick(mut ctrl, pose, false, tick)
+    assert active_job_id(ctrl) == c_active
+    let c_ids: Vec<u32> = Vec.with_capacity<u32>(MAX_QUEUED_JOBS + 1u64)
+    c_ids.push(c_active)
+    let k: u64 = 0u64
+    while k < MAX_QUEUED_JOBS {
+        let cid: u32 = enqueue_goto(mut ctrl, [(k.to_i32(), 0i32, 5i32)], 0.35f32, false, 50u32)
+        assert cid != 0u32
+        c_ids.push(cid)
+        k += 1u64
+    }
+    assert ctrl.queued_waypoints.len() == MAX_QUEUED_JOBS
+    let ev_mark: u64 = ctrl.next_seq - 1u64
+    cancel_all(mut ctrl)
+    assert is_idle(ctrl)
+    assert ctrl.last_input == VirtualInput.zero()
+    assert ctrl.waypoints.len() == 0u64
+    assert ctrl.queued_waypoints.len() == 0u64
+    assert_controller_bounds(ctrl)
+    let evs: Vec<BotEvent> = Vec.new<BotEvent>()
+    events_since(ctrl, ev_mark, mut evs)
+    assert evs.len() == MAX_QUEUED_JOBS + 1u64
+    let ci: u64 = 0u64
+    while ci < c_ids.len() {
+        let .Some(cr) = job_result(ctrl, c_ids[ci]) else { assert false; return }
+        assert cr.state == .Cancelled
+        assert cr.reason == "cancelled"
+        ci += 1u64
+    }
+    // The newest result must be the tail of the cancelled queue (FIFO cancellation).
+    let .Some(tail_res) = last_result(ctrl) else { assert false; return }
+    assert tail_res.job_id == c_ids[MAX_QUEUED_JOBS]
+
+    // next_job_id wraparound skips 0 and skips still-live active and queued job IDs.
+    let wctrl: BotController = BotController.new()
+    let live_a: u32 = enqueue_move(mut wctrl, true, false, false, false, false, false, false, 10u32)
+    let live_q: u32 = enqueue_use(mut wctrl, 10u32)
+    assert live_a == 1u32 && live_q == 2u32
+    let _: VirtualInput = step_tick(mut wctrl, pose, false, 1u64)
+    wctrl.next_job_id = std.u32.MAX
+    let j_max: u32 = enqueue_use(mut wctrl, 5u32)
+    let j_wrap: u32 = enqueue_use(mut wctrl, 5u32)
+    assert j_max == std.u32.MAX
+    assert j_wrap == 3u32
+    assert_controller_bounds(wctrl)
+    cancel_all(mut wctrl)
+
+    // next_seq recovers from 0 and saturates at u64.MAX without trapping.
+    let sctrl: BotController = BotController.new()
+    sctrl.next_seq = 0u64
+    let s1: u64 = push_event(mut sctrl, 1u64, EV_CHAT, "a")
+    assert s1 == 1u64
+    sctrl.next_seq = std.u64.MAX
+    let s2: u64 = push_event(mut sctrl, 2u64, EV_CHAT, "b")
+    let s3: u64 = push_event(mut sctrl, 3u64, EV_CHAT, "c")
+    assert s2 == std.u64.MAX && s3 == std.u64.MAX
+    assert sctrl.next_seq == std.u64.MAX
+}
+
+test "fifo_cancel_queued_gotos_preserves_surviving_waypoints" {
+    let ctrl: BotController = BotController.new()
+    let pose: BotPose = bot_pose(0.5f64, 0.0f64, 0.5f64, 0.0f32, 0.0f32)
+    let empty: Vec<(i32, i32, i32)> = Vec.new<(i32, i32, i32)>()
+
+    let ja: u32 = enqueue_goto(mut ctrl, [(10i32, 0i32, 0i32), (11i32, 0i32, 0i32)], 0.35f32, false, 50u32)
+    let _: VirtualInput = step_tick(mut ctrl, pose, false, 1u64)
+    assert active_job_id(ctrl) == ja
+
+    let j_head: u32 = enqueue_goto(mut ctrl, [(20i32, 1i32, 2i32), (21i32, 1i32, 2i32)], 0.35f32, false, 50u32)
+    let j_keep1: u32 = enqueue_goto_blocks(mut ctrl, [ai.block_pos(30i32, 2i32, 3i32)], 0.35f32, false, 50u32)
+    let j_empty: u32 = enqueue_goto(mut ctrl, empty.view_of(), 0.35f32, false, 50u32)
+    let j_mid: u32 = enqueue_goto(mut ctrl, [(40i32, 3i32, 4i32), (41i32, 3i32, 4i32), (42i32, 3i32, 4i32)], 0.35f32, false, 50u32)
+    let j_keep2: u32 = enqueue_goto(mut ctrl, [(50i32, 4i32, 5i32), (51i32, 4i32, 5i32)], 0.35f32, false, 50u32)
+    let j_tail: u32 = enqueue_goto(mut ctrl, [(60i32, 5i32, 6i32)], 0.35f32, false, 50u32)
+    assert ctrl.queued_waypoints.len() == 9u64
+
+    // Cancel queued head, middle, empty, and tail while active Goto stays running.
+    assert cancel_job(mut ctrl, j_head)
+    assert ctrl.queued_waypoints.len() == 7u64
+    assert cancel_job(mut ctrl, j_mid)
+    assert ctrl.queued_waypoints.len() == 4u64
+    assert cancel_job(mut ctrl, j_tail)
+    assert ctrl.queued_waypoints.len() == 3u64
+    assert cancel_job(mut ctrl, j_empty)
+    assert ctrl.queued_waypoints.len() == 3u64
+    assert !cancel_job(mut ctrl, j_mid)
+    assert !cancel_job(mut ctrl, 0u32)
+
+    // Active Goto waypoints and index remain completely untouched.
+    assert active_job_id(ctrl) == ja
+    assert ctrl.waypoints.len() == 2u64
+    let (ax, ay, az): (i32, i32, i32) = ctrl.waypoints[0u64]
+    assert ax == 10i32 && ay == 0i32 && az == 0i32
+    assert ctrl.wp_index == 0u32
+
+    // Cancel active -> j_keep1 activates with exact (30, 2, 3).
+    assert cancel_job(mut ctrl, ja)
+    let _: VirtualInput = step_tick(mut ctrl, pose, false, 2u64)
+    assert active_job_id(ctrl) == j_keep1
+    assert ctrl.waypoints.len() == 1u64
+    let (k1x, k1y, k1z): (i32, i32, i32) = ctrl.waypoints[0u64]
+    assert k1x == 30i32 && k1y == 2i32 && k1z == 3i32
+
+    // Cancel j_keep1 -> j_keep2 activates with exact (50, 4, 5), (51, 4, 5) and pool clears.
+    assert cancel_job(mut ctrl, j_keep1)
+    let _: VirtualInput = step_tick(mut ctrl, pose, false, 3u64)
+    assert active_job_id(ctrl) == j_keep2
+    assert ctrl.queued_waypoints.len() == 0u64
+    assert ctrl.waypoints.len() == 2u64
+    let (k2x, k2y, k2z): (i32, i32, i32) = ctrl.waypoints[0u64]
+    let (k2x2, k2y2, k2z2): (i32, i32, i32) = ctrl.waypoints[1u64]
+    assert k2x == 50i32 && k2y == 4i32 && k2z == 5i32
+    assert k2x2 == 51i32 && k2y2 == 4i32 && k2z2 == 5i32
+    assert cancel_job(mut ctrl, j_keep2)
+    assert is_idle(ctrl)
+
+    // Rolling enqueue/activate past the 256-entry compaction threshold keeps distinct coordinates exact.
+    let chunk: Vec<(i32, i32, i32)> = Vec.with_capacity<(i32, i32, i32)>(64u64)
+    let r: u32 = 0u32
+    while r < 64u32 {
+        chunk.push((0i32, 0i32, 0i32))
+        r += 1u32
+    }
+    let seed_job: u32 = enqueue_goto(mut ctrl, chunk.view_of(), 0.35f32, false, 10u32)
+    assert seed_job != 0u32
+    let round: i32 = 1i32
+    let tick: u64 = 10u64
+    while round <= 8i32 {
+        chunk.clear()
+        let c: i32 = 0i32
+        while c < 64i32 {
+            chunk.push((round * 100i32, c, -round))
+            c += 1i32
+        }
+        let next_j: u32 = enqueue_goto(mut ctrl, chunk.view_of(), 0.35f32, false, 2u32)
+        assert next_j != 0u32
+        let _: VirtualInput = step_tick(mut ctrl, pose, false, tick)
+        if active_job_id(ctrl) != 0u32 {
+            let (rx, ry, rz): (i32, i32, i32) = ctrl.waypoints[63u64]
+            assert rx == (round - 1i32) * 100i32 && ry == 63i32 && rz == -(round - 1i32)
+            assert cancel_job(mut ctrl, active_job_id(ctrl))
+        }
+        tick += 1u64
+        round += 1i32
+    }
+    cancel_all(mut ctrl)
+    assert is_idle(ctrl)
+}
+
+test "enqueue_goto_empty_and_oversized_waypoint_lists" {
+    let ctrl: BotController = BotController.new()
+    let pose: BotPose = bot_pose(0.5f64, 0.0f64, 0.5f64, 0.0f32, 0.0f32)
+    let empty_wps: Vec<(i32, i32, i32)> = Vec.new<(i32, i32, i32)>()
+    let empty_blks: Vec<ai.BlockPos> = Vec.new<ai.BlockPos>()
+
+    // Empty tuple and BlockPos lists enqueue, fail with empty_path on activation, and keep FIFO alive.
+    let je1: u32 = enqueue_goto(mut ctrl, empty_wps.view_of(), 0.35f32, false, 10u32)
+    let je2: u32 = enqueue_goto_blocks(mut ctrl, empty_blks.view_of(), 0.35f32, false, 10u32)
+    let j_after: u32 = enqueue_use(mut ctrl, 1u32)
+    assert je1 != 0u32 && je2 != 0u32 && j_after != 0u32
+    assert step_tick(mut ctrl, pose, false, 1u64) == VirtualInput.zero()
+    assert step_tick(mut ctrl, pose, false, 2u64) == VirtualInput.zero()
+    assert step_tick(mut ctrl, pose, false, 3u64).use_hold
+    assert is_idle(ctrl)
+    let .Some(re1) = job_result(ctrl, je1) else { assert false; return }
+    let .Some(re2) = job_result(ctrl, je2) else { assert false; return }
+    let .Some(ra) = job_result(ctrl, j_after) else { assert false; return }
+    assert re1.state == .Failed && re1.reason == "empty_path"
+    assert re2.state == .Failed && re2.reason == "empty_path"
+    assert ra.state == .Succeeded
+
+    // Build exact-cap (MAX_WAYPOINTS) and oversized (MAX_WAYPOINTS + 1) slices.
+    let over_wps: Vec<(i32, i32, i32)> = Vec.with_capacity<(i32, i32, i32)>(MAX_WAYPOINTS + 1u64)
+    let over_blks: Vec<ai.BlockPos> = Vec.with_capacity<ai.BlockPos>(MAX_WAYPOINTS + 1u64)
+    let i: u64 = 0u64
+    while i <= MAX_WAYPOINTS {
+        over_wps.push((i.to_i32(), 0i32, 0i32))
+        over_blks.push(ai.block_pos(i.to_i32(), 0i32, 0i32))
+        i += 1u64
+    }
+
+    // Oversized lists are rejected cleanly with zero state mutation.
+    let saved_id: u32 = ctrl.next_job_id
+    assert enqueue_goto(mut ctrl, over_wps.view_of(), 0.35f32, false, 10u32) == 0u32
+    assert enqueue_goto_blocks(mut ctrl, over_blks.view_of(), 0.35f32, false, 10u32) == 0u32
+    assert is_idle(ctrl)
+    assert ctrl.next_job_id == saved_id
+    assert ctrl.queued_waypoints.len() == 0u64
+
+    // replace_goto_waypoints rejects when idle or when a non-Goto job is active.
+    assert !replace_goto_waypoints(mut ctrl, [(1i32, 0i32, 0i32)])
+    let jm: u32 = enqueue_use(mut ctrl, 5u32)
+    let _: VirtualInput = step_tick(mut ctrl, pose, false, 4u64)
+    assert active_job_id(ctrl) == jm
+    assert !replace_goto_waypoints(mut ctrl, [(1i32, 0i32, 0i32)])
+    assert cancel_job(mut ctrl, jm)
+
+    // Exact MAX_WAYPOINTS is accepted for both enqueue_goto and enqueue_goto_blocks.
+    let j_max1: u32 = enqueue_goto(mut ctrl, over_wps[0u64..MAX_WAYPOINTS], 0.35f32, false, 50u32)
+    let j_max2: u32 = enqueue_goto_blocks(mut ctrl, over_blks[0u64..MAX_WAYPOINTS], 0.35f32, false, 50u32)
+    assert j_max1 != 0u32 && j_max2 != 0u32
+    assert ctrl.queued_waypoints.len() == MAX_WAYPOINTS * 2u64
+    let _: VirtualInput = step_tick(mut ctrl, pose, false, 5u64)
+    assert active_job_id(ctrl) == j_max1
+    assert ctrl.waypoints.len() == MAX_WAYPOINTS
+    assert ctrl.queued_waypoints.len() == MAX_WAYPOINTS
+
+    // Oversized replace_goto_waypoints returns false and leaves active waypoints/wp_index/stuck_ticks intact.
+    let prev_wp_idx: u32 = ctrl.wp_index
+    let prev_stuck: u32 = ctrl.stuck_ticks
+    assert !replace_goto_waypoints(mut ctrl, over_wps.view_of())
+    assert ctrl.waypoints.len() == MAX_WAYPOINTS
+    assert ctrl.wp_index == prev_wp_idx
+    assert ctrl.stuck_ticks == prev_stuck
+
+    // Exact MAX_WAYPOINTS replacement succeeds; empty replacement fails next tick with empty_path.
+    assert replace_goto_waypoints(mut ctrl, over_wps[0u64..MAX_WAYPOINTS])
+    assert ctrl.waypoints.len() == MAX_WAYPOINTS && ctrl.wp_index == 0u32
+    assert replace_goto_waypoints(mut ctrl, empty_wps.view_of())
+    assert step_tick(mut ctrl, pose, false, 6u64) == VirtualInput.zero()
+    let .Some(rm1) = job_result(ctrl, j_max1) else { assert false; return }
+    assert rm1.state == .Failed && rm1.reason == "empty_path"
+    cancel_all(mut ctrl)
+
+    // Full queue of MAX_WAYPOINTS jobs with prior stale waypoints compacts cleanly inside MAX_QUEUED_WAYPOINTS.
+    let stale: [(i32, i32, i32); 4] = [(0i32, 0i32, 0i32); 4]
+    assert enqueue_goto(mut ctrl, stale, 0.35f32, false, 10u32) != 0u32
+    assert enqueue_goto(mut ctrl, [(5i32, 0i32, 0i32)], 0.35f32, false, 10u32) != 0u32
+    let _: VirtualInput = step_tick(mut ctrl, pose, false, 7u64)
+    // Now 1 queued Goto (1 wp) remains with 4 stale prefix entries (5 <= 256, not compacted yet).
+    let fill: u64 = 1u64
+    while fill < MAX_QUEUED_JOBS {
+        let fj: u32 = enqueue_goto(mut ctrl, over_wps[0u64..MAX_WAYPOINTS], 0.35f32, false, 10u32)
+        assert fj != 0u32
+        fill += 1u64
+    }
+    assert ctrl.queued_waypoints.len() <= MAX_QUEUED_WAYPOINTS
+    assert_controller_bounds(ctrl)
+    cancel_all(mut ctrl)
+    assert ctrl.queued_waypoints.len() == 0u64
+}
+
+test "goto_and_follow_sharp_90_and_180_degree_corners" {
+    let ctrl: BotController = BotController.new()
+    set_turn_rate(mut ctrl, 45.0f32)
+    set_stuck_config(mut ctrl, 30u32, 0.05f64)
+
+    // 1. Sharp 90-degree corner with sprint enabled: drops sprint on turn, then finishes.
+    let corner90: [(i32, i32, i32); 2] = [(0i32, 0i32, 2i32), (2i32, 0i32, 2i32)]
+    let j90: u32 = enqueue_goto(mut ctrl, corner90, 0.35f32, true, 120u32)
+    let pose: BotPose = bot_pose(0.5f64, 0.0f64, 0.5f64, 0.0f32, 0.0f32)
+    let saw_sprint: bool = false
+    let saw_turn_walk_no_sprint: bool = false
+    let tick: u64 = 1u64
+    while tick <= 120u64 && !is_idle(ctrl) {
+        let (np, vi): (BotPose, VirtualInput) = step_flat_bot(mut ctrl, pose, tick)
+        if vi.forward && vi.sprint { saw_sprint = true }
+        if vi.forward && !vi.sprint { saw_turn_walk_no_sprint = true }
+        pose = np
+        tick += 1u64
+    }
+    assert saw_sprint
+    assert saw_turn_walk_no_sprint
+    let .Some(r90) = job_result(ctrl, j90) else { assert false; return }
+    assert r90.state == .Succeeded
+
+    // 2. Sharp 180-degree hairpin reversal: pivots without holding forward while err > 90 deg.
+    let hairpin: [(i32, i32, i32); 2] = [(0i32, 0i32, 2i32), (0i32, 0i32, 0i32)]
+    let j180: u32 = enqueue_goto(mut ctrl, hairpin, 0.35f32, true, 160u32)
+    pose = bot_pose(0.5f64, 0.0f64, 0.5f64, 0.0f32, 0.0f32)
+    let saw_pivot_pause: bool = false
+    let limit: u64 = tick + 160u64
+    while tick <= limit && !is_idle(ctrl) {
+        let (np, vi): (BotPose, VirtualInput) = step_flat_bot(mut ctrl, pose, tick)
+        if vi.set_angles && !vi.forward && !vi.sprint {
+            saw_pivot_pause = true
+        }
+        pose = np
+        tick += 1u64
+    }
+    assert saw_pivot_pause
+    let .Some(r180) = job_result(ctrl, j180) else { assert false; return }
+    assert r180.state == .Succeeded
+
+    // 3. Multi-corner square + reversal without sprint keeps sprint false throughout.
+    let box_loop: [(i32, i32, i32); 5] = [
+        (0i32, 0i32, 2i32),
+        (2i32, 0i32, 2i32),
+        (2i32, 0i32, 0i32),
+        (0i32, 0i32, 0i32),
+        (2i32, 0i32, 0i32),
+    ]
+    let jbox: u32 = enqueue_goto(mut ctrl, box_loop, 0.35f32, false, 300u32)
+    pose = bot_pose(0.5f64, 0.0f64, 0.5f64, 0.0f32, 0.0f32)
+    let blim: u64 = tick + 300u64
+    while tick <= blim && !is_idle(ctrl) {
+        let (np, vi): (BotPose, VirtualInput) = step_flat_bot(mut ctrl, pose, tick)
+        assert !vi.sprint
+        pose = np
+        tick += 1u64
+    }
+    let .Some(rbox) = job_result(ctrl, jbox) else { assert false; return }
+    assert rbox.state == .Succeeded
+
+    // 4. Follow target jumping 180 deg behind pauses forward on pivot, then resumes.
+    pose = bot_pose(0.5f64, 0.0f64, 0.5f64, 0.0f32, 0.0f32)
+    let jf: u32 = enqueue_follow(mut ctrl, 0.5f64, 0.0f64, 10.5f64, 1.0f32, true, 30u32)
+    let (p1, vf1): (BotPose, VirtualInput) = step_flat_bot(mut ctrl, pose, tick)
+    tick += 1u64
+    assert vf1.forward && vf1.sprint
+    assert update_follow_target(mut ctrl, 0.5f64, 0.0f64, -10.5f64)
+    let (p2, vf2): (BotPose, VirtualInput) = step_flat_bot(mut ctrl, p1, tick)
+    tick += 1u64
+    assert vf2.set_angles && !vf2.forward && !vf2.sprint
+    let (_, vf3): (BotPose, VirtualInput) = step_flat_bot(mut ctrl, p2, tick)
+    tick += 1u64
+    assert vf3.set_angles && vf3.forward && !vf3.sprint
+    assert cancel_job(mut ctrl, jf)
+
+    // 5. Extreme i32.MIN / i32.MAX waypoints emit finite angles with no overflow.
+    let j_ext: u32 = enqueue_goto(
+        mut ctrl,
+        [(std.i32.MAX, std.i32.MIN, std.i32.MAX), (std.i32.MIN, std.i32.MAX, std.i32.MIN)],
+        0.35f32,
+        false,
+        5u32,
+    )
+    let vi_ext: VirtualInput = step_tick(mut ctrl, pose, false, tick)
+    assert_vi_finite(vi_ext)
+    assert cancel_job(mut ctrl, j_ext)
+}
+
+test "dig_place_interact_attack_cancel_and_timeout_matrix" {
+    let ctrl: BotController = BotController.new()
+    let pose: BotPose = bot_pose(0.5f64, 64.0f64, 0.5f64, 0.0f32, 0.0f32)
+
+    // Dig: queued cancel, active cancel, timeout, exact-tick break wins over timeout, and no leak from Move.
+    let jm_pre: u32 = enqueue_move(mut ctrl, true, false, false, false, false, false, false, 1u32)
+    let jd_q: u32 = enqueue_dig(mut ctrl, 1i32, 65i32, 0i32, mesh.FACE_WEST, 2u32, 10u32)
+    let jd_a: u32 = enqueue_dig(mut ctrl, 1i32, 65i32, 0i32, mesh.FACE_WEST, 2u32, 10u32)
+    let jd_to: u32 = enqueue_dig(mut ctrl, 1i32, 65i32, 0i32, mesh.FACE_WEST, 1u32, 3u32)
+    let jd_to1: u32 = enqueue_dig(mut ctrl, 1i32, 65i32, 0i32, mesh.FACE_WEST, 1u32, 1u32)
+    let jd_tie: u32 = enqueue_dig(mut ctrl, 1i32, 65i32, 0i32, mesh.FACE_WEST, 1u32, 2u32)
+    assert cancel_job(mut ctrl, jd_q)
+    let .Some(rdq) = job_result(ctrl, jd_q) else { assert false; return }
+    assert rdq.state == .Cancelled && rdq.elapsed_ticks == 0u32
+
+    // target_block_broken=true during Move does not cancel/complete queued Dig.
+    assert step_tick(mut ctrl, pose, true, 1u64).forward
+    let .Some(rmp) = job_result(ctrl, jm_pre) else { assert false; return }
+    assert rmp.state == .Succeeded
+
+    // Active Dig runs 3 ticks (past expected_ticks=2), then is cancelled mid-dig.
+    assert step_tick(mut ctrl, pose, false, 2u64).attack_hold
+    assert step_tick(mut ctrl, pose, false, 3u64).attack_hold
+    assert step_tick(mut ctrl, pose, false, 4u64).attack_hold
+    assert active_job_id(ctrl) == jd_a
+    assert cancel_job(mut ctrl, jd_a)
+    assert !cancel_job(mut ctrl, jd_a)
+    assert ctrl.last_input == VirtualInput.zero()
+    let .Some(rda) = job_result(ctrl, jd_a) else { assert false; return }
+    assert rda.state == .Cancelled && rda.elapsed_ticks == 3u32
+
+    // Dig timeout_ticks=3: holds attack on ticks 1 and 2, times out on tick 3.
+    assert step_tick(mut ctrl, pose, false, 5u64).attack_hold
+    assert step_tick(mut ctrl, pose, false, 6u64).attack_hold
+    assert step_tick(mut ctrl, pose, false, 7u64) == VirtualInput.zero()
+    let .Some(rdto) = job_result(ctrl, jd_to) else { assert false; return }
+    assert rdto.state == .TimedOut && rdto.reason == "timeout" && rdto.elapsed_ticks == 3u32
+
+    // Dig timeout_ticks=1 with unbroken block times out on tick 1.
+    assert step_tick(mut ctrl, pose, false, 8u64) == VirtualInput.zero()
+    let .Some(rdto1) = job_result(ctrl, jd_to1) else { assert false; return }
+    assert rdto1.state == .TimedOut && rdto1.elapsed_ticks == 1u32
+
+    // Dig breaking on exact timeout tick 2 succeeds with reason "broken".
+    assert step_tick(mut ctrl, pose, false, 9u64).attack_hold
+    assert step_tick(mut ctrl, pose, true, 10u64) == VirtualInput.zero()
+    let .Some(rdtie) = job_result(ctrl, jd_tie) else { assert false; return }
+    assert rdtie.state == .Succeeded && rdtie.reason == "broken" && rdtie.elapsed_ticks == 2u32
+
+    // Place: queued cancel, 1-tick success, out-of-range hotbar_slot sanitization, invalid face/UV safety.
+    let jp_q: u32 = enqueue_place(mut ctrl, 1i32, 65i32, 0i32, mesh.FACE_UP, 0.5f32, 0.5f32, false, 2i8)
+    let jp_bad: u32 = enqueue_place(mut ctrl, 1i32, 65i32, 0i32, 255u8, std.f32.NAN, std.f32.INFINITY, true, 127i8)
+    let jp_neg: u32 = enqueue_place(mut ctrl, 1i32, 65i32, 0i32, mesh.FACE_NORTH, std.f32.NEG_INFINITY, -0.0f32, false, -5i8)
+    let jp_ok: u32 = enqueue_place(mut ctrl, 1i32, 65i32, 0i32, mesh.FACE_NORTH, 0.5f32, 0.5f32, false, 8i8)
+    assert cancel_job(mut ctrl, jp_q)
+    let .Some(rpq) = job_result(ctrl, jp_q) else { assert false; return }
+    assert rpq.state == .Cancelled && rpq.elapsed_ticks == 0u32
+
+    let vp_bad: VirtualInput = step_tick(mut ctrl, pose, false, 11u64)
+    assert_vi_finite(vp_bad)
+    assert vp_bad.use_hold && vp_bad.sneak && vp_bad.hotbar_slot == HOTBAR_UNCHANGED
+    assert !cancel_job(mut ctrl, jp_bad)
+
+    let vp_neg: VirtualInput = step_tick(mut ctrl, pose, false, 12u64)
+    assert_vi_finite(vp_neg)
+    assert vp_neg.use_hold && vp_neg.hotbar_slot == HOTBAR_UNCHANGED
+    let .Some(rpneg) = job_result(ctrl, jp_neg) else { assert false; return }
+    assert rpneg.state == .Succeeded && rpneg.elapsed_ticks == 1u32
+
+    let vp_ok: VirtualInput = step_tick(mut ctrl, pose, false, 13u64)
+    assert_vi_finite(vp_ok)
+    assert vp_ok.use_hold && vp_ok.hotbar_slot == 8i8
+    let .Some(rpok) = job_result(ctrl, jp_ok) else { assert false; return }
+    assert rpok.state == .Succeeded && rpok.elapsed_ticks == 1u32
+
+    // Interact: queued cancel, 1-tick success with invalid face/UV, and post-completion cancel returns false.
+    let ji_q: u32 = enqueue_interact(mut ctrl, 0i32, 65i32, -2i32, mesh.FACE_SOUTH, 0.5f32, 0.5f32, false)
+    let ji_ok: u32 = enqueue_interact(mut ctrl, 0i32, 65i32, -2i32, 99u8, std.f32.NAN, 2.5f32, true)
+    assert cancel_job(mut ctrl, ji_q)
+    let vi_ok: VirtualInput = step_tick(mut ctrl, pose, false, 14u64)
+    assert_vi_finite(vi_ok)
+    assert vi_ok.use_hold && vi_ok.sneak && vi_ok.hotbar_slot == HOTBAR_UNCHANGED
+    assert !cancel_job(mut ctrl, ji_ok)
+    let .Some(riq) = job_result(ctrl, ji_q) else { assert false; return }
+    let .Some(riok) = job_result(ctrl, ji_ok) else { assert false; return }
+    assert riq.state == .Cancelled && riok.state == .Succeeded
+
+    // Attack: queued cancel, active mid-hold cancel, hold_ticks=0 clamps to 1, hold_ticks=4 finishes on tick 4.
+    let ja_q: u32 = enqueue_attack(mut ctrl, 0.5f64, 65.62f64, -3.0f64, 5u32)
+    let ja_a: u32 = enqueue_attack(mut ctrl, 0.5f64, 65.62f64, -3.0f64, 5u32)
+    let ja_0: u32 = enqueue_attack(mut ctrl, 0.5f64, 65.62f64, -3.0f64, 0u32)
+    let ja_4: u32 = enqueue_attack(mut ctrl, 0.5f64, 65.62f64, -3.0f64, 4u32)
+    assert cancel_job(mut ctrl, ja_q)
+
+    assert step_tick(mut ctrl, pose, false, 15u64).attack_hold
+    assert step_tick(mut ctrl, pose, false, 16u64).attack_hold
+    assert active_job_id(ctrl) == ja_a
+    assert cancel_job(mut ctrl, ja_a)
+    assert ctrl.last_input == VirtualInput.zero()
+    let .Some(raa) = job_result(ctrl, ja_a) else { assert false; return }
+    assert raa.state == .Cancelled && raa.elapsed_ticks == 2u32
+
+    let va0: VirtualInput = step_tick(mut ctrl, pose, false, 17u64)
+    assert_vi_finite(va0)
+    assert va0.attack_hold
+    let .Some(ra0) = job_result(ctrl, ja_0) else { assert false; return }
+    assert ra0.state == .Succeeded && ra0.elapsed_ticks == 1u32
+
+    assert step_tick(mut ctrl, pose, false, 18u64).attack_hold
+    assert step_tick(mut ctrl, pose, false, 19u64).attack_hold
+    assert step_tick(mut ctrl, pose, false, 20u64).attack_hold
+    assert active_job_id(ctrl) == ja_4
+    assert step_tick(mut ctrl, pose, false, 21u64).attack_hold
+    assert is_idle(ctrl)
+    assert !cancel_job(mut ctrl, ja_4)
+    let .Some(ra4) = job_result(ctrl, ja_4) else { assert false; return }
+    assert ra4.state == .Succeeded && ra4.elapsed_ticks == 4u32
+}
+
+priv fn fuzz_f64(mut rng: std.rand.Rng) -> f64 {
+    let pick: u64 = rng.below(18u64)
+    if pick == 0u64 { return 0.0f64 }
+    if pick == 1u64 { return -0.0f64 }
+    if pick == 2u64 { return std.f64.NAN }
+    if pick == 3u64 { return std.f64.INFINITY }
+    if pick == 4u64 { return std.f64.NEG_INFINITY }
+    if pick == 5u64 { return 1.7976931348623157e308f64 }
+    if pick == 6u64 { return -1.7976931348623157e308f64 }
+    if pick == 7u64 { return 1.0e20f64 }
+    if pick == 8u64 { return -1.0e20f64 }
+    if pick == 9u64 { return 1.0e-300f64 }
+    if pick == 10u64 { return -1.0e-300f64 }
+    if pick == 11u64 { return rng.unit() - 0.5f64 }
+    (rng.unit() * 100.0f64) - 50.0f64
+}
+
+priv fn fuzz_f32(mut rng: std.rand.Rng) -> f32 {
+    let pick: u64 = rng.below(20u64)
+    if pick == 0u64 { return 0.0f32 }
+    if pick == 1u64 { return -0.0f32 }
+    if pick == 2u64 { return std.f32.NAN }
+    if pick == 3u64 { return std.f32.INFINITY }
+    if pick == 4u64 { return std.f32.NEG_INFINITY }
+    if pick == 5u64 { return 3.0e38f32 }
+    if pick == 6u64 { return -3.0e38f32 }
+    if pick == 7u64 { return 180.0f32 }
+    if pick == 8u64 { return -180.0f32 }
+    if pick == 9u64 { return 540.0f32 }
+    if pick == 10u64 { return -540.0f32 }
+    if pick == 11u64 { return 90.0f32 }
+    if pick == 12u64 { return -90.0f32 }
+    if pick == 13u64 { return 1.0e-38f32 }
+    if pick == 14u64 { return -1.0e-38f32 }
+    (rng.unit() * 1440.0f64 - 720.0f64).to_f32()
+}
+
+priv fn fuzz_i32(mut rng: std.rand.Rng) -> i32 {
+    let pick: u64 = rng.below(10u64)
+    if pick == 0u64 { return std.i32.MIN }
+    if pick == 1u64 { return std.i32.MAX }
+    if pick == 2u64 { return -1i32 }
+    if pick == 3u64 { return 0i32 }
+    if pick == 4u64 { return 1i32 }
+    rng.below(129u64).to_i32() - 64i32
+}
+
+priv fn fuzz_u32(mut rng: std.rand.Rng) -> u32 {
+    let pick: u64 = rng.below(10u64)
+    if pick == 0u64 { return 0u32 }
+    if pick == 1u64 { return 1u32 }
+    if pick == 2u64 { return 2u32 }
+    if pick == 3u64 { return std.u32.MAX }
+    rng.below(16u64).to_u32()
+}
+
+priv fn fuzz_slot(mut rng: std.rand.Rng) -> i8 {
+    let pick: u64 = rng.below(14u64)
+    if pick == 0u64 { return -128i8 }
+    if pick == 1u64 { return -2i8 }
+    if pick == 2u64 { return HOTBAR_UNCHANGED }
+    if pick == 3u64 { return 9i8 }
+    if pick == 4u64 { return 127i8 }
+    rng.below(9u64).to_i8()
+}
+
+priv fn fuzz_bool(mut rng: std.rand.Rng) -> bool {
+    (rng.next() & 1u64) != 0u64
+}
+
+test "adversarial_seeded_step_tick_fuzz_256_cases" {
+    let rng: std.rand.Rng = std.rand.seeded(0x6D6172726F77u64)
+    let scratch_wps: Vec<(i32, i32, i32)> = Vec.with_capacity<(i32, i32, i32)>(16u64)
+    let scratch_blks: Vec<ai.BlockPos> = Vec.with_capacity<ai.BlockPos>(16u64)
+    let over_wps: Vec<(i32, i32, i32)> = Vec.filled<(i32, i32, i32)>(MAX_WAYPOINTS + 1u64, (0i32, 0i32, 0i32))
+    let evs: Vec<BotEvent> = Vec.with_capacity<BotEvent>(MAX_EVENTS)
+    let recent_ids: Vec<u32> = Vec.with_capacity<u32>(64u64)
+    let ctrl: BotController = BotController.new()
+
+    let case_idx: u64 = 0u64
+    while case_idx < 256u64 {
+        cancel_all(mut ctrl)
+        clear_events(mut ctrl)
+        recent_ids.clear()
+
+        let steps: u64 = 16u64 + rng.below(17u64)
+        let s: u64 = 0u64
+        while s < steps {
+            let op: u64 = rng.below(18u64)
+            let jid: u32 = 0u32
+            if op == 0u64 {
+                jid = enqueue_move(
+                    mut ctrl,
+                    fuzz_bool(mut rng),
+                    fuzz_bool(mut rng),
+                    fuzz_bool(mut rng),
+                    fuzz_bool(mut rng),
+                    fuzz_bool(mut rng),
+                    fuzz_bool(mut rng),
+                    fuzz_bool(mut rng),
+                    fuzz_u32(mut rng),
+                )
+            } else if op == 1u64 {
+                jid = enqueue_look(
+                    mut ctrl,
+                    fuzz_f64(mut rng),
+                    fuzz_f64(mut rng),
+                    fuzz_f64(mut rng),
+                    fuzz_f32(mut rng),
+                    fuzz_u32(mut rng),
+                )
+            } else if op == 2u64 {
+                scratch_wps.clear()
+                let wl: u64 = rng.below(8u64)
+                let wi: u64 = 0u64
+                while wi < wl {
+                    scratch_wps.push((fuzz_i32(mut rng), fuzz_i32(mut rng), fuzz_i32(mut rng)))
+                    wi += 1u64
+                }
+                jid = enqueue_goto(
+                    mut ctrl,
+                    scratch_wps.view_of(),
+                    fuzz_f32(mut rng),
+                    fuzz_bool(mut rng),
+                    fuzz_u32(mut rng),
+                )
+            } else if op == 3u64 {
+                scratch_blks.clear()
+                let bl: u64 = rng.below(8u64)
+                let bi: u64 = 0u64
+                while bi < bl {
+                    scratch_blks.push(ai.block_pos(fuzz_i32(mut rng), fuzz_i32(mut rng), fuzz_i32(mut rng)))
+                    bi += 1u64
+                }
+                jid = enqueue_goto_blocks(
+                    mut ctrl,
+                    scratch_blks.view_of(),
+                    fuzz_f32(mut rng),
+                    fuzz_bool(mut rng),
+                    fuzz_u32(mut rng),
+                )
+            } else if op == 4u64 {
+                assert enqueue_goto(mut ctrl, over_wps.view_of(), fuzz_f32(mut rng), false, 5u32) == 0u32
+            } else if op == 5u64 {
+                jid = enqueue_dig(
+                    mut ctrl,
+                    fuzz_i32(mut rng),
+                    fuzz_i32(mut rng),
+                    fuzz_i32(mut rng),
+                    rng.below(256u64).to_u8(),
+                    fuzz_u32(mut rng),
+                    fuzz_u32(mut rng),
+                )
+            } else if op == 6u64 {
+                jid = enqueue_place(
+                    mut ctrl,
+                    fuzz_i32(mut rng),
+                    fuzz_i32(mut rng),
+                    fuzz_i32(mut rng),
+                    rng.below(256u64).to_u8(),
+                    fuzz_f32(mut rng),
+                    fuzz_f32(mut rng),
+                    fuzz_bool(mut rng),
+                    fuzz_slot(mut rng),
+                )
+            } else if op == 7u64 {
+                jid = enqueue_interact(
+                    mut ctrl,
+                    fuzz_i32(mut rng),
+                    fuzz_i32(mut rng),
+                    fuzz_i32(mut rng),
+                    rng.below(256u64).to_u8(),
+                    fuzz_f32(mut rng),
+                    fuzz_f32(mut rng),
+                    fuzz_bool(mut rng),
+                )
+            } else if op == 8u64 {
+                jid = enqueue_use(mut ctrl, fuzz_u32(mut rng))
+            } else if op == 9u64 {
+                jid = enqueue_attack(
+                    mut ctrl,
+                    fuzz_f64(mut rng),
+                    fuzz_f64(mut rng),
+                    fuzz_f64(mut rng),
+                    fuzz_u32(mut rng),
+                )
+            } else if op == 10u64 {
+                jid = enqueue_follow(
+                    mut ctrl,
+                    fuzz_f64(mut rng),
+                    fuzz_f64(mut rng),
+                    fuzz_f64(mut rng),
+                    fuzz_f32(mut rng),
+                    fuzz_bool(mut rng),
+                    fuzz_u32(mut rng),
+                )
+            } else if op == 11u64 {
+                let target_id: u32 = if recent_ids.len() > 0u64 && fuzz_bool(mut rng) {
+                    recent_ids[rng.below(recent_ids.len())]
+                } else {
+                    fuzz_u32(mut rng)
+                }
+                let _: bool = cancel_job(mut ctrl, target_id)
+            } else if op == 12u64 {
+                cancel_all(mut ctrl)
+            } else if op == 13u64 {
+                scratch_wps.clear()
+                let rl: u64 = rng.below(5u64)
+                let ri: u64 = 0u64
+                while ri < rl {
+                    scratch_wps.push((fuzz_i32(mut rng), fuzz_i32(mut rng), fuzz_i32(mut rng)))
+                    ri += 1u64
+                }
+                let _: bool = replace_goto_waypoints(mut ctrl, scratch_wps.view_of())
+            } else if op == 14u64 {
+                assert !replace_goto_waypoints(mut ctrl, over_wps.view_of())
+                let _: bool = update_follow_target(mut ctrl, fuzz_f64(mut rng), fuzz_f64(mut rng), fuzz_f64(mut rng))
+            } else if op == 15u64 {
+                set_turn_rate(mut ctrl, fuzz_f32(mut rng))
+                set_stuck_config(mut ctrl, fuzz_u32(mut rng), fuzz_f64(mut rng))
+                set_max_job_ticks(mut ctrl, fuzz_u32(mut rng))
+            } else if op == 16u64 {
+                // Directly perturb public config fields to emulate hostile/corrupted state.
+                ctrl.turn_rate_deg = fuzz_f32(mut rng)
+                ctrl.stuck_min_dist = fuzz_f64(mut rng)
+                ctrl.stuck_max_ticks = fuzz_u32(mut rng)
+                ctrl.max_job_ticks = fuzz_u32(mut rng)
+                ctrl.wp_index = fuzz_u32(mut rng)
+                if rng.below(4u64) == 0u64 {
+                    ctrl.next_job_id = fuzz_u32(mut rng)
+                }
+                if rng.below(16u64) == 0u64 && ctrl.next_seq < std.u64.MAX - 1u64 {
+                    ctrl.next_seq = std.u64.MAX - 1u64
+                }
+            } else {
+                let _: u64 = push_event(mut ctrl, rng.next(), EV_CHAT, "fuzz")
+                if rng.below(4u64) == 0u64 {
+                    clear_events(mut ctrl)
+                }
+            }
+            if jid != 0u32 && recent_ids.len() < 64u64 {
+                recent_ids.push(jid)
+            }
+
+            let pose: BotPose = BotPose {
+                x: fuzz_f64(mut rng)
+                y: fuzz_f64(mut rng)
+                z: fuzz_f64(mut rng)
+                eye_y: fuzz_f64(mut rng)
+                yaw: fuzz_f32(mut rng)
+                pitch: fuzz_f32(mut rng)
+                vx: fuzz_f32(mut rng)
+                vy: fuzz_f32(mut rng)
+                vz: fuzz_f32(mut rng)
+                on_ground: fuzz_bool(mut rng)
+                in_water: fuzz_bool(mut rng)
+            }
+            let tick_val: u64 = if rng.below(8u64) == 0u64 { std.u64.MAX } else { rng.next() }
+            let vi: VirtualInput = step_tick(mut ctrl, pose, fuzz_bool(mut rng), tick_val)
+            assert_vi_finite(vi)
+            assert std.f32.to_bits(vi.yaw) != 0x8000_0000u32
+            assert std.f32.to_bits(vi.pitch) != 0x8000_0000u32
+            assert ctrl.last_input == vi
+            assert_controller_bounds(ctrl)
+            s += 1u64
+        }
+
+        events_since(ctrl, 0u64, mut evs)
+        assert evs.len() <= MAX_EVENTS
+        let ei: u64 = 1u64
+        while ei < evs.len() {
+            assert evs[ei].seq >= evs[ei - 1u64].seq
+            ei += 1u64
+        }
+        if ctrl.results.len() > 0u64 {
+            assert last_result(ctrl) is .Some
+        }
+        case_idx += 1u64
+    }
+
+    cancel_all(mut ctrl)
+    assert is_idle(ctrl)
+    assert_controller_bounds(ctrl)
 }

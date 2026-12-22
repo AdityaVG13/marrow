@@ -1,22 +1,22 @@
-# Wave 5 Architecture Specification — Package Ecosystem, Multiplayer Networking, Commands, Configs & Diagnostics
+# Wave 5 Architecture Specification - Package Ecosystem, Multiplayer Networking, Commands, Configs & Diagnostics
 
-> **Scope & Authority:** Canonical Wave 5 design for Marrow's Blood-first package ecosystem (`marrow.blood` v2, `.marrow`, `marrow.lock` v2), `marrow:raw` multiplayer networking (`marrow/net`), Brigadier commands (`marrow/cmd`), keybinds, live configs + `Probe` editor (`marrow/kits/studio`), crash attribution (`crash-<ts>.json` + `marrow doctor`), and the Wave 6 parallel builder split. All code obeys `docs/specs/MARROW_ARCHITECTURE.md` Section 0 (`blood 0.0.12` + `0.0.13` portable subset, `caps: []` deny-by-default, zero JS/Bun).
+> **Scope & Authority:** Canonical Wave 5 design for Marrow's Blood-first package ecosystem (`marrow.blood` v2, `.marrow`, `marrow.lock` v2), `marrow:raw` multiplayer networking (`packages/game/net`), Brigadier commands (`packages/game/cmd`), keybinds, live configs + `Probe` editor (`kits/studio`), crash attribution (`crash-<ts>.json` + `marrow doctor`), and the Wave 6 parallel builder split. All code obeys `site/docs/specs/MARROW_ARCHITECTURE.md` Section 0 (`blood 0.0.12` + `0.0.13` portable subset, `caps: []` deny-by-default, zero JS/Bun).
 
 ---
 
 ## 0. Strict-DAG Tier Extensions (`Tier(dep) < Tier(pkg)`)
 
-To preserve zero intra-tier cycles (`manifest.check_package_dag`), Wave 5 introduces four pure-Blood packages and promotes `marrow/manifest` from Tier 0 to Tier 1 so it can depend directly on `marrow/semver` without breaking any downstream consumer (`runtime`, `cli`, `probe` sit at Tiers `3..4`):
+To preserve zero intra-tier cycles (`manifest.check_package_dag`), Wave 5 introduces four pure-Blood packages and promotes `packages/core/manifest` from Tier 0 to Tier 1 so it can depend directly on `packages/core/semver` without breaking any downstream consumer (`runtime`, `cli`, `probe` sit at Tiers `3..4`):
 
 | Tier | Path | Package Name | `caps` | `deps` (`Tier < K`) | Responsibility |
 |---|---|---|---|---|---|
-| **0** | `marrow/semver` | `semver` | `[]` | `[]` | SemVer `2.0.0` parser, total order, and `VersionReq` (`^`, `~`, `>=`, `<`, `*`, `,`) matcher |
-| **0** | `marrow/cmd` | `cmd` | `[]` | `[]` | Brigadier `CommandDef` AST, `0..4` permission gate, prefix tab-completer, binary wire codec |
-| **1** | `marrow/manifest` | `manifest` | `[]` | `semver` | `marrow.blood` v2 parser, capability firewall, Kahn + SemVer solver, `exports` codegen, `marrow.lock` v2 |
-| **1** | `marrow/net` | `net` | `[]` | `wire` | `BitWriter`/`BitReader`, `DeltaTracker`, `PacketRouter`, handshake, `RateLimiter`, `ScreenSession` |
-| **2** | `marrow/libs/*` | `<lib>` | `[]` | Tier `0..1` | Shareable `kind: .Library` packages (pure codecs, math, simulation graphs; zero mod-slot cost) |
-| **3** | `marrow/kits/studio` | `studio` | `[]` | `marrow`, `ui` | Shareable `kind: .Kit` auto-rendering `ConfigSchema`, `KeybindDef`, and mismatch views in `oc-2` tokens |
-| **4** | `marrow/mods/*` | `<mod>` | `[]` | Tier `0..3` | `kind: .Mod` units (`probe` imports `studio` at Tier 3; mods never depend horizontally on Tier 4 mods) |
+| **0** | `packages/core/semver` | `semver` | `[]` | `[]` | SemVer `2.0.0` parser, total order, and `VersionReq` (`^`, `~`, `>=`, `<`, `*`, `,`) matcher |
+| **0** | `packages/game/cmd` | `cmd` | `[]` | `[]` | Brigadier `CommandDef` AST, `0..4` permission gate, prefix tab-completer, binary wire codec |
+| **1** | `packages/core/manifest` | `manifest` | `[]` | `semver` | `marrow.blood` v2 parser, capability firewall, Kahn + SemVer solver, `exports` codegen, `marrow.lock` v2 |
+| **1** | `packages/game/net` | `net` | `[]` | `wire` | `BitWriter`/`BitReader`, `DeltaTracker`, `PacketRouter`, handshake, `RateLimiter`, `ScreenSession` |
+| **2** | `packages/*` | `<lib>` | `[]` | Tier `0..1` | Shareable `kind: .Library` packages (pure codecs, math, simulation graphs; zero mod-slot cost) |
+| **3** | `kits/studio` | `studio` | `[]` | `marrow`, `ui` | Shareable `kind: .Kit` auto-rendering `ConfigSchema`, `KeybindDef`, and mismatch views in `oc-2` tokens |
+| **4** | `mods/*` | `<mod>` | `[]` | Tier `0..3` | `kind: .Mod` units (`probe` imports `studio` at Tier 3; mods never depend horizontally on Tier 4 mods) |
 
 ---
 
@@ -87,8 +87,8 @@ pub struct CapGrant {
 }
 ```
 
-- **Typed `exports` (Zero Reflection / Zero IMC):** At `marrow fuse`, `emit_fused_dispatch` wires each exported `pub service` directly into the `provide { ... }` lexical scope of dependents that declare the provider in `deps` or active `optional_deps`, and exposes `module` functions for static SIMD inlining. Under `marrow dev` hot-reload, service calls route through a typed `@repr(C)` function table queried via `BMOD_OP_EXPORT_VTBL = 7u64` — zero dynamic classloading, boxing, or string-keyed IMC buses.
-- **SemVer & Graph Rules (`marrow/semver` + `solve_topo`):**
+- **Typed `exports` (Zero Reflection / Zero IMC):** At `marrow fuse`, `emit_fused_dispatch` wires each exported `pub service` directly into the `provide { ... }` lexical scope of dependents that declare the provider in `deps` or active `optional_deps`, and exposes `module` functions for static SIMD inlining. Under `marrow dev` hot-reload, service calls route through a typed `@repr(C)` function table queried via `BMOD_OP_EXPORT_VTBL = 7u64`, with zero dynamic classloading, boxing, or string-keyed IMC buses.
+- **SemVer & Graph Rules (`packages/core/semver` + `solve_topo`):**
   - `deps` require a matching `id` (or `provides` token) satisfying `semver.matches(req, ver)`.
   - `optional_deps` add a topological edge (`provider -> consumer`) iff present; absent optional packages are skipped cleanly.
   - `breaks` fail resolution immediately with `ManifestError.Conflict { mod_idx: u32, conflict_idx: u32 }` when an active package matches `req`.
@@ -97,15 +97,15 @@ pub struct CapGrant {
 ### 1.2 Capability Inheritance Firewall
 
 1. **Zero Transitive Escalation:** Every package defaults to `caps: []`. Capabilities are **non-transitive**: if Mod `A` (`caps: [.Hud]`) depends on Library `B` (`caps: [.WorldWrite]`) or `C` (`caps: [.Fs]`), `A`'s generated `provide` block still receives **only** `.Hud`.
-2. **Pack-Root Approval for Privileged & Escalated Capabilities:** No `.Mod`, `.Library`, or `.Kit` can pull privileged host capabilities (`CAP_FS`, `CAP_NET_RAW`, `CAP_PROCESS`) into a pack — or silently widen its `caps_mask` during `marrow update` — unless the root `Pack` `marrow.blood` explicitly grants `allow_caps: [Grant { id: "backup_kit", caps: [.Fs] }]` (recorded via `marrow audit-caps --approve backup_kit:.Fs`). Unapproved grants fail `solve_topo` with `ManifestError.CapFirewallBlocked { mod_idx: u32, denied_mask: u64 }`.
+2. **Pack-Root Approval for Privileged & Escalated Capabilities:** No `.Mod`, `.Library`, or `.Kit` can pull privileged host capabilities (`CAP_FS`, `CAP_NET_RAW`, `CAP_PROCESS`) into a pack, or silently widen its `caps_mask` during `marrow update`, unless the root `Pack` `marrow.blood` explicitly grants `allow_caps: [Grant { id: "backup_kit", caps: [.Fs] }]` (recorded via `marrow audit-caps --approve backup_kit:.Fs`). Unapproved grants fail `solve_topo` with `ManifestError.CapFirewallBlocked { mod_idx: u32, denied_mask: u64 }`.
 
 ### 1.3 `.marrow` Source Archive vs Fused `.clot` & `marrow.lock` v2
 
-- **`.marrow` (Shareable Package Archive, `b"MRWPKG01"`):** Deterministic 64-byte-header archive (`magic: [u8; 8]`, `version: u32 = 1`, `entry_count: u32`, `total_bytes: u64`, `blake3_256: [u8; 32]`) bundling canonicalized UTF-8 Blood sources (`package.blood`, `marrow.blood`, `*.blood`), `LICENSE`, and `assets/*`. **Never** contains prebuilt `.dll`/`.so`/`.dylib` binaries — `marrow fuse` AOT-compiles all `.marrow` inputs under Blood's capability verifier into one trusted native runtime + `pack.clot`.
+- **`.marrow` (Shareable Package Archive, `b"MRWPKG01"`):** Deterministic 64-byte-header archive (`magic: [u8; 8]`, `version: u32 = 1`, `entry_count: u32`, `total_bytes: u64`, `blake3_256: [u8; 32]`) bundling canonicalized UTF-8 Blood sources (`package.blood`, `marrow.blood`, `*.blood`), `LICENSE`, and `assets/*`. **Never** contains prebuilt `.dll`/`.so`/`.dylib` binaries; `marrow fuse` AOT-compiles all `.marrow` inputs under Blood's capability verifier into one trusted native runtime + `pack.clot`.
 - **`.clot` (`pack.clot`):** Immutable runtime `mmap` image (`b"CLOTIMG1"`) fused from resolved `.marrow` packages in topological order (`< 1 ms` boot, `@budget(max_heap_allocs: 0)` lookups).
 - **`marrow.lock` v2:** Extends `LockedMod` with `kind: .Mod`, `source: "registry:marrowmc.com/siphon@0.2.0"`, `archive_blake3: "<64-hex>"`, and `granted_caps_mask: 0x...u64`, plus top-level `pack_blake3`. `marrow fuse --locked` verifies every `.marrow` BLAKE3 digest before compiling.
 
-### 1.4 `marrow` CLI Package Commands (`marrow/cli`, Zero JS/Bun)
+### 1.4 `marrow` CLI Package Commands (`cli`, Zero JS/Bun)
 
 | Command | Behavior |
 |---|---|
@@ -119,11 +119,11 @@ pub struct CapGrant {
 
 ---
 
-## 2. Multiplayer Networking & Server-Authoritative Sync (`marrow/net`)
+## 2. Multiplayer Networking & Server-Authoritative Sync (`packages/game/net`)
 
 ### 2.1 Single `marrow:raw` Channel, `PacketArena` Framing & `LocalChannelRing`
 
-All multiplayer traffic multiplexes over **one** Minecraft custom payload channel — **`marrow:raw`** — across `1.7.10` (`C17`/`S3F`), `1.21.1`, and `26.1.2`. `marrow/host` copies off-heap payload bytes straight into `wire.PacketArena` (`256 KiB` = `128 KiB` `c2s` + `128 KiB` `s2c`), preserving `wire.PACKET_HEADER_BYTES` (`16 B`: `channel_hash: u64`, `peer_or_target: u32`, `len: u32`):
+All multiplayer traffic multiplexes over **one** Minecraft custom payload channel, **`marrow:raw`**, across `1.7.10` (`C17`/`S3F`), `1.21.1`, and `26.1.2`. `host` copies off-heap payload bytes straight into `wire.PacketArena` (`256 KiB` = `128 KiB` `c2s` + `128 KiB` `s2c`), preserving `wire.PACKET_HEADER_BYTES` (`16 B`: `channel_hash: u64`, `peer_or_target: u32`, `len: u32`):
 
 - **Inbound `c2s`:** `host-server` overwrites `peer_or_target` with the authenticated server `player_id: u32` (`1..0x7FFF_FFFE`). Client wire bytes can never spoof sender identity.
 - **Outbound `s2c` (`NetTarget` encoding in `peer_or_target`):**
@@ -173,7 +173,7 @@ pub fn send_to_server(channel: u64, payload: [u8]) -> bool needs { marrow.Host }
 Reserved control channel `SYS_CHAN_CONTROL = 0u64` runs during login before tick hooks:
 1. **`S2C_HELLO` (`0x01`):** `[abi_ver: u16][mc_ver: u32][server_clot_blake3: [u8; 32]][strict_client: u8][mod_count: u16]` followed by `(id, version, schema_xxh64)` for every required `Side.Both` mod, plus `S2C_SERVER_CFG` (`0x03`) `.Server` config snapshot.
 2. **`C2S_HELLO_ACK` (`0x02`):** Client checks local `pack.clot` against required `Side.Both` mods (`version` + `schema_xxh64`), returning `[client_clot_blake3: [u8; 32]][mod_count: u16]...`.
-3. **Mismatch UX (`studio.render_mismatch_screen`):** On mismatch, server sends `S2C_MISMATCH` (`0x05`) containing structured diff rows (`Missing`, `Version`, `Extra`) before closing login. Marrow clients intercept the disconnect and render a clean `oc-2` panel (`#161616` canvas, `0.5px` `border-base`, tabular `Server` vs `Local` version columns, status dots, and one `Copy sync command` button — zero truncated Netty exception strings).
+3. **Mismatch UX (`studio.render_mismatch_screen`):** On mismatch, server sends `S2C_MISMATCH` (`0x05`) containing structured diff rows (`Missing`, `Version`, `Extra`) before closing login. Marrow clients intercept the disconnect and render a clean `oc-2` panel (`#161616` canvas, `0.5px` `border-base`, tabular `Server` vs `Local` version columns, status dots, and one `Copy sync command` button, with zero truncated Netty exception strings).
 
 ### 2.4 Per-Player Rate Limits, Size Caps & `ScreenSession` Anti-Dupe
 
@@ -188,7 +188,7 @@ Reserved control channel `SYS_CHAN_CONTROL = 0u64` runs during login before tick
 
 ## 3. Commands, Keybinds & Live Configs
 
-### 3.1 Brigadier-Style `CommandDef` (`marrow/cmd`)
+### 3.1 Brigadier-Style `CommandDef` (`packages/game/cmd`)
 
 ```blood
 namespace cmd
@@ -238,7 +238,7 @@ pub struct CommandDef {
   - `.Common` (`<gameDir>/.marrow/config/<mod>-common.bcfg`): shared boot defaults.
   - `.Server` (`<worldDir>/marrow-config/<mod>-server.bcfg`): server-authoritative gameplay/rate knobs; **auto-synced to clients on join** (`S2C_SERVER_CFG`) and live-broadcast (`SYS_OP_CFG_SYNC`) into an ephemeral client overlay that reverts cleanly on disconnect.
 - **Atomic Writes & `< 50 us` Live Hot-Reload:** Mutations clamp to declared `ConfigField` bounds (`.Bool`, `.I64`, `.F32`, `.Enum`, `.Str`), write `<path>.tmp` + `fsync` + atomic rename (`msys_atomic_rename`), bump `cfg_generation: u32`, and fire `HOOK_CONFIG_RELOAD` (`1u64 << 38`) live without restarting Minecraft.
-- **Automatic In-Game Editor in `Probe` (`marrow/kits/studio`, `anomaly-design` Rules):**
+- **Automatic In-Game Editor in `Probe` (`kits/studio`, `anomaly-design` Rules):**
   - **Zero separate config modals or "Save/Cancel" dialog chrome:** Clicking a mod row in `Probe` (`F8`, `320pt` `oc-2` panel, `bg-base #161616`, `0.5px` `border-base`) opens an inline `surface-1 #242424` drawer (`28pt` rows, `4pt` grid, constant `13pt / 440` text for zero jitter) auto-generated from the mod's `ConfigSchema` and `KeybindDef` using `marrow.Ui`'s existing 8 primitives (`Toggle`, `Slider`, `Button`, `Input`).
   - **Co-located live controls:** Changes apply immediately (250 ms debounced atomic disk flush). Non-default rows display a quiet `6pt` accent dot in the single `18pt` trailing slot, crossfading on hover to an icon-only `Reset` trigger with tooltip. Non-op clients see `.Server` rows dimmed (`#808080`) with `"Synced from server"` tooltip.
 
@@ -249,7 +249,7 @@ pub struct CommandDef {
 ### 4.1 Per-Mod Attribution & 3-in-60 Quarantine
 
 - `runtime` brackets every hook, `exports` call, `PacketRouter` callback, and `CommandDef` handler with a thread-local `ActiveCall { slot: i32, hook_bit: u64, phase: u8, start_ns: u64 }`.
-- **Blood Traps & JVM Exceptions:** Native panics/budget traps caught by `blood_cdylib_last_trap()` and Java `Throwable`s caught in `marrow/host` (tagged by `CmdRing` emitter slot or `SECT_CLASS_PATCHES` owner slot) roll back pending command writes for that call and feed `agent.TrapTracker`.
+- **Blood Traps & JVM Exceptions:** Native panics/budget traps caught by `blood_cdylib_last_trap()` and Java `Throwable`s caught in `host` (tagged by `CmdRing` emitter slot or `SECT_CLASS_PATCHES` owner slot) roll back pending command writes for that call and feed `agent.TrapTracker`.
 - **3-in-60 Quarantine:** Hitting `3` traps within `60` frames (client) or `60` ticks (server) quarantines only the culprit `slot`, clears unshared `active_hooks_mask` bits, writes `<gameDir>/.marrow/crash-<ts>.json`, and flags the mod `#F17471` in `Probe` with 1-click `Reload` recovery while Minecraft keeps running. Fatal boot/JVM crashes write the same JSON via shutdown hook.
 - **Zero Silent Telemetry:** Marrow sends zero background network telemetry (`0` phone-home packets).
 
@@ -273,11 +273,11 @@ pub struct CommandDef {
 
 | Track | Exclusive File Ownership | Deliverables |
 |---|---|---|
-| **6A: SemVer & Cmd** | `marrow/semver/*`, `marrow/cmd/*` | Tier 0 SemVer `2.0.0` range matcher; Brigadier `CommandDef` tree, `0..4` perm check, zero-alloc tab-completer + wire codec. |
-| **6B: Manifest v2 & `.marrow`** | `marrow/manifest/*`, `marrow/pack/archive.blood` | Tier 1 `PkgKind`, `provides`/`optional_deps`/`breaks`/`license`/`exports` codegen, capability firewall, `marrow.lock` v2, `MRWPKG01` archive. |
-| **6C: Net & Anti-Dupe** | `marrow/net/*` | Tier 1 `BitWriter`/`BitReader`, `DeltaTracker`, `PacketRouter`, handshake codec, `NetTarget` framing, `RateLimiter`, `ScreenSession`. |
-| **6D: Config, Keys & Studio** | `marrow/sdk/config_keybind.blood`, `marrow/kits/studio/*`, `marrow/mods/probe/*` | `KeybindDef` contexts/conflicts, `ConfigSchema` (`.Client`/`.Common`/`.Server` sync + live reload), `Probe` inline `studio` editor + mismatch UI. |
-| **6E: Runtime, Host & CLI** | `marrow/runtime/*`, `marrow/agent/crash.blood`, `marrow/cli/*`, `marrow/host/*`, `workspace.blood` | Active-slot trap/JVM attribution, `crash-<ts>.json`, `marrow:raw` + Brigadier Java bridge (`1.7.10`/`1.21.1`/`26.1.2`/server), CLI `add..doctor`. |
+| **6A: SemVer & Cmd** | `packages/core/semver/*`, `packages/game/cmd/*` | Tier 0 SemVer `2.0.0` range matcher; Brigadier `CommandDef` tree, `0..4` perm check, zero-alloc tab-completer + wire codec. |
+| **6B: Manifest v2 & `.marrow`** | `packages/core/manifest/*`, `packages/core/pack/archive.blood` | Tier 1 `PkgKind`, `provides`/`optional_deps`/`breaks`/`license`/`exports` codegen, capability firewall, `marrow.lock` v2, `MRWPKG01` archive. |
+| **6C: Net & Anti-Dupe** | `packages/game/net/*` | Tier 1 `BitWriter`/`BitReader`, `DeltaTracker`, `PacketRouter`, handshake codec, `NetTarget` framing, `RateLimiter`, `ScreenSession`. |
+| **6D: Config, Keys & Studio** | `packages/sdk/config_keybind.blood`, `kits/studio/*`, `examples/probe/*` | `KeybindDef` contexts/conflicts, `ConfigSchema` (`.Client`/`.Common`/`.Server` sync + live reload), `Probe` inline `studio` editor + mismatch UI. |
+| **6E: Runtime, Host & CLI** | `packages/runtime/*`, `packages/agent/agent/crash.blood`, `cli/*`, `host/*`, `workspace.blood` | Active-slot trap/JVM attribution, `crash-<ts>.json`, `marrow:raw` + Brigadier Java bridge (`1.7.10`/`1.21.1`/`26.1.2`/server), CLI `add..doctor`. |
 
 ### 5.2 Wave 6 Acceptance Criteria (Definition of Done)
 
@@ -286,10 +286,10 @@ pub struct CommandDef {
 3. **Multiplayer & Anti-Dupe E2E:** Headless client + `host-server` E2E verifies `marrow:raw` handshake (happy path + mismatch screen golden PNG), `.Server` config auto-sync + disconnect revert, rate-limit drop/kick on `> 32 KiB` / flood C2S packets, and `ScreenSession` rejection of out-of-reach, broken-block, and stale-revision container clicks.
 4. **Live UI & Quarantine E2E:** Keyframe snapshots across `1.7.10`, `1.21.1`, and `26.1.2` capture `Probe`'s inline `studio` config/keybind drawer (`F8`), Brigadier tab-completion, and a deliberate 3-in-60 faulting test mod quarantined into `crash-<ts>.json` (with zero leaked tokens) while Minecraft exits cleanly (`0`).
 
-### 5.3 Blood Language & Toolchain Wishlist (`docs/ledgers/BLOOD_FEEDBACK.md` Candidates)
+### 5.3 Blood Language & Toolchain Wishlist (`site/docs/ledgers/BLOOD_FEEDBACK.md` Candidates)
 
-- **`BLD-W1` — Native `#[repr(packed)]` / Bitfield & Endian Wire Layout Macros:** Eliminate manual shift/mask boilerplate in `marrow/wire` and `marrow/net` packet headers with verified zero-copy LE wire views.
-- **`BLD-W2` — First-Class Cross-`--cdylib` Typed `service` Vtable ABI:** Built-in compiler ABI for exporting/importing a Blood `pub service` across hot-reloaded child `--cdylib` modules without emitting custom `@repr(C)` fn-pointer tables in `manifest` codegen.
-- **`BLD-W3` — Structured Trap Backtrace frames in `blood_cdylib_last_trap`:** Expose symbolicated `(file, line, fn_name)` ring slices across the `--cdylib` C boundary so `crash-<ts>.json` includes exact Blood source lines without external `pdb`/`dSYM` shelling.
-- **`BLD-W4` — Native File-Watcher & Atomic-Rename Stdlib (`std.sys.Fs.rename_atomic`, `watch`):** Let `marrow/runtime` and `marrow dev` drop `msys_atomic_rename` C11 shims in `marrow/sys`.
-- **`BLD-W5` — Declarative Data-Literal Schema Verifier (`std.data`):** Native typed deserialization of Blood data literals (`Mod { ... }`, `Lock { ... }`) without `unloaded: [...]` workarounds (`BLD-007`) or hand-rolled recursive-descent parsers.
+- **`BLD-W1` - Native `#[repr(packed)]` / Bitfield & Endian Wire Layout Macros:** Eliminate manual shift/mask boilerplate in `packages/core/wire` and `packages/game/net` packet headers with verified zero-copy LE wire views.
+- **`BLD-W2` - First-Class Cross-`--cdylib` Typed `service` Vtable ABI:** Built-in compiler ABI for exporting/importing a Blood `pub service` across hot-reloaded child `--cdylib` modules without emitting custom `@repr(C)` fn-pointer tables in `manifest` codegen.
+- **`BLD-W3` - Structured Trap Backtrace frames in `blood_cdylib_last_trap`:** Expose symbolicated `(file, line, fn_name)` ring slices across the `--cdylib` C boundary so `crash-<ts>.json` includes exact Blood source lines without external `pdb`/`dSYM` shelling.
+- **`BLD-W4` - Native File-Watcher & Atomic-Rename Stdlib (`std.sys.Fs.rename_atomic`, `watch`):** Let `packages/runtime` and `marrow dev` drop `msys_atomic_rename` C11 shims in `packages/engine/sys`.
+- **`BLD-W5` - Declarative Data-Literal Schema Verifier (`std.data`):** Native typed deserialization of Blood data literals (`Mod { ... }`, `Lock { ... }`) without `unloaded: [...]` workarounds (`BLD-007`) or hand-rolled recursive-descent parsers.

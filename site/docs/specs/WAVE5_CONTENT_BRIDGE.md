@@ -4,7 +4,7 @@
 
 ---
 
-## 1. The 7 Java/Minecraft Pitfalls Refused — and Their Marrow Invariants
+## 1. The 7 Java/Minecraft Pitfalls Refused and Their Marrow Invariants
 
 | # | Legacy Forge / NeoForge / Fabric Pitfall | Marrow First-Principles Invariant |
 |---|---|---|
@@ -22,7 +22,7 @@
 
 `.clot` already allocates a fixed 16-slot directory (`0x040..0x13F`, `MAX_SECTIONS = 16`, `HEADER_AND_DIR_BYTES = 320` unchanged). Wave 5 populates slots `10..13` (keeping `14..15` zeroed), relaxes `verify_header` to accept `sect_count in 10..=16` (preserving 100% backward compatibility with Wave 1–4 `.clot` images), and reads `SECT_HOOK_TABLES` entry count dynamically from `DirSlot.elem_count` (`28` hooks vs `20`). Variable-length strings, quad meshes, and VBO/IBO payloads live in `SECT_DATA_ARENA` (`9`). Every struct below places `8 B` fields at offset `0x00` for zero implicit C padding.
 
-### 2.1 `SECT_CONTENT_DEFS` (`10`) — Magic `"MCDF"` (`0x4644434D`)
+### 2.1 `SECT_CONTENT_DEFS` (`10`) - Magic `"MCDF"` (`0x4644434D`)
 
 32-byte section header (`magic: u32`, `ver: u32 = 1`, `block_n: u32`, `item_n: u32`, `fluid_n: u32`, `chem_n: u32`, `tag_n: u32`, `tag_member_n: u32`), followed by four `32 B`-stride definition arrays, `16 B`-stride `TagDef`, and sorted `tag_members: [u32; tag_member_n]`:
 
@@ -60,13 +60,13 @@ pub struct BlockDef {
 - **`ChemicalDef` (`32 B`):** `ns_id_hash: u64`, `def_id: u32`, `id_off: u32`, `id_len: u16`, `mod_slot: u16`, `tint_rgba: u32`, `kind_flags: u32` (`GAS=1, INFUSE=2, PIGMENT=4, SLURRY=8, RADIOACTIVE=16`), `icon_tex_id: u32`.
 - **`TagDef` (`16 B`, sorted ascending by `tag_hash`):** `tag_hash: u64` (`xxh64("c:ingots/osmium", 0)`), `member_off: u32`, `member_len: u32` slicing `tag_members: [u32]` (`kind:4 | def_id:28` sorted ascending -> `O(log T + log M)` zero-alloc `has_tag`).
 
-### 2.2 `SECT_RECIPE_GRAPH` (`11`) — Magic `"MRCP"` (`0x5043524D`, `ver = 2`)
+### 2.2 `SECT_RECIPE_GRAPH` (`11`) - Magic `"MRCP"` (`0x5043524D`, `ver = 2`)
 
 Extends `sim`'s `MRCP` format (`v1` functions preserved untouched) into a unified multi-resource recipe DAG powering vanilla crafting, Mekanism PRC/Infuser, Ender IO chanced Sag Mill, Refined Storage autocrafting, and JEI `< 0.5 ms` cold start:
 
 - **Header (`64 B`):** `magic`, `ver = 2`, `recipe_n`, `ing_n`, `out_n`, `unique_key_n`, plus 64-byte-aligned sub-offsets to `recipes`, `ing_slots`, `out_slots`, `csr_by_output`, `csr_by_input`, and `trigram_blob`.
 - **`RecipeNode` (`32 B`):** `cat_hash: u64` (e.g. `xxh64("mekanism:prc", 0)`), `recipe_id: u32`, `ing_off: u32`, `out_off: u32`, `duration_ticks: u32`, `priority: i32`, `ing_len: u8`, `out_len: u8`, `grid_wh: u8` (`w:4 | h:4`, `0` = machine/shapeless), `flags: u8`.
-- **`IngredientSlot` (`16 B`):** `amount: i64`, `key32_or_tag_idx: u32`, `consume_prob_q8: u16` (`256` = 100%, `0` = catalyst), `is_tag: u8`, `slot_idx: u8`. *(Items, Fluids, Chemicals, Energy, and Heat all use `IngredientSlot` — zero per-domain recipe schemas!)*
+- **`IngredientSlot` (`16 B`):** `amount: i64`, `key32_or_tag_idx: u32`, `consume_prob_q8: u16` (`256` = 100%, `0` = catalyst), `is_tag: u8`, `slot_idx: u8`. *(Items, Fluids, Chemicals, Energy, and Heat all use `IngredientSlot`: zero per-domain recipe schemas!)*
 - **`OutputSlot` (`16 B`):** `amount: i64`, `kind_id32: u32` (`kind:4 | def_id:28`), `chance_q16: u16` (`65535` = 100%), `slot_idx: u8`, `flags: u8`.
 - **Tag-Expanded Reverse CSR (`csr_by_output`, `csr_by_input`):** Sorted `key32: [u32]` -> CSR `offsets: [u32]` + `recipe_ids: [u32]` giving `O(1)` slice lookup for JEI `R` ("craft X"), JEI `U` ("uses of X"), and RS crafting tree expansion.
 - **Frozen `TrigramIndex`:** Direct serialized image of `sim.TrigramIndex` over localized names + `@modid` + `#tag` tokens (`< 50 µs` zero-alloc substring query).
@@ -82,16 +82,16 @@ Extends `sim`'s `MRCP` format (`v1` functions preserved untouched) into a unifie
 
 ---
 
-## 3. Zero-Parcel Cross-Mod Resource Interop & Spatial Persistence (`marrow/sim`)
+## 3. Zero-Parcel Cross-Mod Resource Interop & Spatial Persistence (`packages/game/sim`)
 
-### 3.1 Package Placement Decision (Strict DAG: Extend Tier 0 `marrow/sim`, Zero New Packages)
+### 3.1 Package Placement Decision (Strict DAG: Extend Tier 0 `packages/game/sim`, Zero New Packages)
 
 | Option | Simplicity | Progressive Disclosure | Co-located Controls | Fewest Primitives | Hierarchy & DAG | Verdict |
 |---|---|---|---|---|---|---|
-| **A. Extend Tier 0 `marrow/sim`** (`resource.blood`, `spatial.blood`, `storage.blood`, `persist.blood`) | ✅ | ✅ | ✅ | ✅ | ✅ (`Tier 0`, `caps: []`) | **Winner** |
-| **B. New Tier 1.5 `marrow/world` package** | ❌ | ❌ | ❌ | ❌ | ❌ (Violates `Tier(dep) < Tier(sdk)`) | Rejected |
+| **A. Extend Tier 0 `packages/game/sim`** (`resource.blood`, `spatial.blood`, `storage.blood`, `persist.blood`) | ✅ | ✅ | ✅ | ✅ | ✅ (`Tier 0`, `caps: []`) | **Winner** |
+| **B. New Tier 1.5 `packages/game/world` package** | ❌ | ❌ | ❌ | ❌ | ❌ (Violates `Tier(dep) < Tier(sdk)`) | Rejected |
 
-**Justification:** `marrow/sdk` (`Tier 1`) depends on `[wire, math, sim]`, `marrow/cli` (`marrow fuse`) and `marrow/runtime` depend on `sim`, and Tier 0 forbids horizontal intra-tier edges. Extending Tier 0 `marrow/sim` (`caps: []`) lets `Sim`, `SimHost`, `marrow fuse`, and all content mods share **one** unboxed value vocabulary without shifting package tiers.
+**Justification:** `packages/sdk` (`Tier 1`) depends on `[wire, math, sim]`, `cli` (`marrow fuse`) and `packages/runtime` depend on `sim`, and Tier 0 forbids horizontal intra-tier edges. Extending Tier 0 `packages/game/sim` (`caps: []`) lets `Sim`, `SimHost`, `marrow fuse`, and all content mods share **one** unboxed value vocabulary without shifting package tiers.
 
 ### 3.2 Unified 8-Byte `ResourceKey` & 16-Byte `ResourceStack`
 
@@ -139,7 +139,7 @@ pub struct ResourceStack {
 - **One CSR `PortGraph` (Multi-Conduit Native):** Machines configure 6 faces × 6 `ResourceKind` modes (`None`, `In`, `Out`, `Both`, `Push`, `Pull`). Conduit blocks carry a `conduit_mask: u8` on a single `node_id` so **Ender IO packs Item + Fluid + Energy + Redstone + Chemical conduits inside one block** with zero multipart bytecode hacks. Graph edits re-solve only the touched component into CSR endpoint slices; `HOOK_SERVER_TICK` transfers across active networks with `@budget(max_heap_allocs: 0)`.
 - **100% Vanilla Chest & Hopper Interop:**
   1. *Marrow -> Vanilla container:* Adjacent vanilla inventories map to shadow `StoragePool` spans seeded via `EV_INVENTORY_DELTA` and flushed once per tick via `CMD_INVENTORY_DELTA` for dirty slots only.
-  2. *Vanilla hopper -> Marrow machine:* On `1.21.1` & `26.1.2`, `MarrowProxyBlock` implements vanilla `WorldlyContainerHolder` (`ComposterBlock` pattern — **zero `BlockEntity` instances in `LevelChunk`**). On `1.7.10`, `PORT`-flagged blocks attach a passive `MarrowPassiveTile implements ISidedInventory` with `canUpdate() { return false; }` (never added to Forge's tick list). Both read/mutate a compact Java dirty-slot mirror flushed once per tick.
+  2. *Vanilla hopper -> Marrow machine:* On `1.21.1` & `26.1.2`, `MarrowProxyBlock` implements vanilla `WorldlyContainerHolder` (`ComposterBlock` pattern: **zero `BlockEntity` instances in `LevelChunk`**). On `1.7.10`, `PORT`-flagged blocks attach a passive `MarrowPassiveTile implements ISidedInventory` with `canUpdate() { return false; }` (never added to Forge's tick list). Both read/mutate a compact Java dirty-slot mirror flushed once per tick.
 
 ### 3.4 Chunk-Keyed Dense Spatial Index & Crash-Safe WAL Persistence
 
@@ -154,7 +154,7 @@ pub struct ResourceStack {
 
 ---
 
-## 4. Minimal `marrow/sdk` & `wire` ABI Additions
+## 4. Minimal `packages/sdk` & `wire` ABI Additions
 
 Engine capabilities stay **`10` (`0..9`, zero new `CAP_*` bits)**, C ABI exports stay **`10` (`marrow_*`)**, and SDK services stay **`4` (`Host`, `Ui`, `Gpu`, `Sim` + `SimHost`)**.
 
@@ -183,9 +183,9 @@ Engine capabilities stay **`10` (`0..9`, zero new `CAP_*` bits)**, C ABI exports
   - **`CMD_BLOCK_BATCH (8)`:** `count: u32, flags: u32` (`0` = set block, `1` = fast visual state/facing/LED sync) + `count × 16 B (pos64: u64, def_id: u32, state_meta: u16, light: u16)`.
   - **`CMD_INVENTORY_DELTA (9)`:** `(target: u8, dim_or_player: u8, count: u16, pad: u32, pos64: u64)` + `count × 24 B (slot: u32, pad: u32, stack: ResourceStack)`.
   - **`CMD_DROP_ITEMS (10)`:** `(dim: i16, count: u16, vel_packed: u32, pos64: u64)` + `count × 16 B ResourceStack`.
-  - **`CMD_OPEN_SCREEN (11)`:** `(player_slot: u16, screen_id: u16, pad: u32, pos64: u64)` — opens cursor-ungrabbed blank host `Screen` while `marrow.Ui` renders 60+ FPS machine/RS/JEI UIs and populates `GET /ui` automatically.
+  - **`CMD_OPEN_SCREEN (11)`:** `(player_slot: u16, screen_id: u16, pad: u32, pos64: u64)`: opens cursor-ungrabbed blank host `Screen` while `marrow.Ui` renders 60+ FPS machine/RS/JEI UIs and populates `GET /ui` automatically.
   - **`CMD_PARTICLE_BATCH (12)`:** `(particle_id: u32, count: u32)` + `count × 16 B (x: f32, y: f32, z: f32, dir_rgba: u32)`.
-  - **`CMD_INSTANCED_DRAW_BATCH (13)`:** `(mesh_id: u16, tex_id: u16, blend: u8, pad: [u8; 3], off: u32, count: u32)` over `64 B` `InstanceTransform` records (`mat3x4: [f32; 12], tint_rgba: u32, uv_emissive: [u32; 3]`); captured in `SimHost` for zero-GL unit assertions and executed directly in `marrow/gpu` (`glDrawElementsInstanced`) with zero JVM copies.
+  - **`CMD_INSTANCED_DRAW_BATCH (13)`:** `(mesh_id: u16, tex_id: u16, blend: u8, pad: [u8; 3], off: u32, count: u32)` over `64 B` `InstanceTransform` records (`mat3x4: [f32; 12], tint_rgba: u32, uv_emissive: [u32; 3]`); captured in `SimHost` for zero-GL unit assertions and executed directly in `packages/engine/gpu` (`glDrawElementsInstanced`) with zero JVM copies.
 - **`marrow_query` additions:** `QUERY_CONTENT_DEFS = 7`, `QUERY_MODELS_PACK = 8`, `QUERY_LOCALIZATION = 9`.
 
 ### 4.3 Minimal `marrow.Sim` (+14 Methods) & `marrow.Gpu` (+1 Method) Surface
@@ -265,7 +265,7 @@ fn world_blob_write(mod_key: u64, data: [u8]) -> bool
 
 ---
 
-## 5. Cross-Version `marrow/host` Registration, Rendering & E2E Strategy (`+540–640` Java LOC)
+## 5. Cross-Version `host` Registration, Rendering & E2E Strategy (`+540–640` Java LOC)
 
 | Target | Exact Registration Hook (`MarrowAgent` Java 25 `ClassFile`) | Proxy Block / Vanilla Hopper Contract | Static Models + `HOOK_WORLD_RENDER_INSTANCED` |
 |---|---|---|---|
@@ -274,7 +274,7 @@ fn world_blob_write(mod_key: u64, data: [u8]) -> bool
 | **`1.7.10`** (Forge `1614` + LWJGL3ify + SDL3) | `atRet` of `cpw/mods/fml/common/Loader.preinitializeMods()V`. Calls `GameRegistry.registerBlock(proxyBlock, MarrowProxyItemBlock.class, name)` & `registerItem`. | `PORT`-flagged blocks attach passive `MarrowPassiveTile implements ISidedInventory` with `canUpdate() { return false; }` (**0 ticking tiles**). | `IResourcePack` in `defaultResourcePacks` + one `ISimpleBlockRenderingHandler` streaming `SECT_MODELS_PACK` quads to `Tessellator`; `EntityRenderer.renderWorld` fires `HOOK_WORLD_RENDER_INSTANCED` before `ldc "hand"`. |
 
 - **State cardinality cap:** `MarrowProxyBlock` exposes at most `(facing: 1|4|6) × (active: 1|2) <= 12` `BlockState`s per `def_id`. High-cardinality conduit arms, fluid levels, spinning rotors, laser beams, and RS drive LEDs render in **`HOOK_WORLD_RENDER_INSTANCED`** via 1 `glDrawElementsInstanced` call per mesh archetype (`< 0.15 ms` for `10,000` instances).
-- **Pure-Blood Headless E2E & Benchmarks (`marrow/agent` + `marrow/cli`, zero JS/TS scripts):**
+- **Pure-Blood Headless E2E & Benchmarks (`packages/agent/agent` + `cli`, zero JS/TS scripts):**
   - `POST /act` adds `place_block` (`x, y, z, id, facing`), `break_block`, `interact_block` (`x, y, z, face, hand, sneak`), and `give_item` (`id, count`), executed deterministically on the server tick thread.
   - `POST /bench` adds `bench_world` (`ticks, warmup`) under `VirtualClock`, reporting `{p50_us, p99_us, max_us, heap_allocs_per_tick, active_nodes, active_edges, instanced_batches}` paired with `/screenshot` golden PNG keyframes + `5x` diff artifacts in `marrow drive`.
 
@@ -286,11 +286,11 @@ fn world_blob_write(mod_key: u64, data: [u8]) -> bool
 
 | Builder | Exclusive File Ownership | Deliverables & Definition-of-Done Acceptance Criteria |
 |---|---|---|
-| **5A-1: `.clot` Content Compiler** | `marrow/pack/`, `marrow/cli/cmd_fuse_inspect.blood` | `SECT_CONTENT_DEFS`, `SECT_RECIPE_GRAPH` (`MRCP v2` + reverse CSR + `TrigramIndex`), `SECT_MODELS_PACK` (JSON/OBJ -> `BakedQuad`/`DynMeshSlice`), `SECT_LOCALIZATION`, 28-hook table reader, `@budget(max_heap_allocs: 0)` `ClotView` readers + round-trip/fuzz `blood test`. |
-| **5A-2: Resource, Spatial & Save Kernel** | `marrow/sim/resource.blood`, `spatial.blood`, `storage.blood`, `persist.blood`, `lib.blood`, `sim_test.blood` | `ResourceKey`/`ResourceStack` (`81k/B` fluids, `i64`), `ChunkMap` (`u64` `BlockPos` + sleep/wake), `StoragePool` + multi-conduit CSR `PortGraph`, `.wal`/`.bin` `CRC32C` + `DefIdRemap` persistence, 10k-node `@budget(max_heap_allocs: 0)` conservation & chunk-unload property tests. |
-| **5A-3: Wire, SDK & `SimHost` Runtime** | `marrow/wire/lib.blood`, `marrow/manifest/caps.blood`, `marrow/manifest/codegen.blood`, `marrow/sdk/`, `marrow/runtime/lib.blood` | `HOOK_*` `19..27`, `EV_*` `10..13`, `CMD_*` `8..13`, `QUERY_*` `7..9`, `Sim` (+14 fns) & `Gpu.draw_instanced`, `.clot` content mounting in `runtime`, `< 10 ms` zero-JVM `SimHost` tests covering place/break/interact, `slot_transfer`, recipe search, save/load, and instanced batch capture. |
-| **5A-4: Instanced GPU & Pure-Blood Driver** | `marrow/gpu/`, `marrow/agent/`, `marrow/cli/cmd_drive_mcp_dev_install.blood` | Shared `.clot` `DynMesh` VBO/IBO + packed atlas uploader, Core-GL depth-tested `glDrawElementsInstanced` pass on `HOOK_WORLD_RENDER_INSTANCED`, pure-Blood `POST /act` (`place_block`, `break_block`, `interact_block`, `give_item`), `POST /bench` (`bench_world`), and `marrow drive` CLI + quarantine tests. |
-| **5A-5: 3-Version Java Host & Snapshots** | `marrow/host/`, `marrow/e2e/NativeE2eTest.java` | `MarrowProxyBlock` (`WorldlyContainerHolder` on `1.21.1`/`26.1.2`; `canUpdate()==false` `ISidedInventory` on `1.7.10`), `MarrowProxyItem`, `ContentRegistrar`, `MarrowVirtualPack`, hopper dirty-slot sync, and real headless `/screenshot` golden PNG keyframes across `1.7.10`, `1.21.1`, and `26.1.2`. |
+| **5A-1: `.clot` Content Compiler** | `packages/core/pack/`, `cli/cmd_fuse_inspect.blood` | `SECT_CONTENT_DEFS`, `SECT_RECIPE_GRAPH` (`MRCP v2` + reverse CSR + `TrigramIndex`), `SECT_MODELS_PACK` (JSON/OBJ -> `BakedQuad`/`DynMeshSlice`), `SECT_LOCALIZATION`, 28-hook table reader, `@budget(max_heap_allocs: 0)` `ClotView` readers + round-trip/fuzz `blood test`. |
+| **5A-2: Resource, Spatial & Save Kernel** | `packages/game/sim/resource.blood`, `spatial.blood`, `storage.blood`, `persist.blood`, `lib.blood`, `sim_test.blood` | `ResourceKey`/`ResourceStack` (`81k/B` fluids, `i64`), `ChunkMap` (`u64` `BlockPos` + sleep/wake), `StoragePool` + multi-conduit CSR `PortGraph`, `.wal`/`.bin` `CRC32C` + `DefIdRemap` persistence, 10k-node `@budget(max_heap_allocs: 0)` conservation & chunk-unload property tests. |
+| **5A-3: Wire, SDK & `SimHost` Runtime** | `packages/core/wire/lib.blood`, `packages/core/manifest/caps.blood`, `packages/core/manifest/codegen.blood`, `packages/sdk/`, `packages/runtime/lib.blood` | `HOOK_*` `19..27`, `EV_*` `10..13`, `CMD_*` `8..13`, `QUERY_*` `7..9`, `Sim` (+14 fns) & `Gpu.draw_instanced`, `.clot` content mounting in `runtime`, `< 10 ms` zero-JVM `SimHost` tests covering place/break/interact, `slot_transfer`, recipe search, save/load, and instanced batch capture. |
+| **5A-4: Instanced GPU & Pure-Blood Driver** | `packages/engine/gpu/`, `packages/agent/agent/`, `cli/cmd_drive_mcp_dev_install.blood` | Shared `.clot` `DynMesh` VBO/IBO + packed atlas uploader, Core-GL depth-tested `glDrawElementsInstanced` pass on `HOOK_WORLD_RENDER_INSTANCED`, pure-Blood `POST /act` (`place_block`, `break_block`, `interact_block`, `give_item`), `POST /bench` (`bench_world`), and `marrow drive` CLI + quarantine tests. |
+| **5A-5: 3-Version Java Host & Snapshots** | `host/`, `tests/e2e/NativeE2eTest.java` | `MarrowProxyBlock` (`WorldlyContainerHolder` on `1.21.1`/`26.1.2`; `canUpdate()==false` `ISidedInventory` on `1.7.10`), `MarrowProxyItem`, `ContentRegistrar`, `MarrowVirtualPack`, hopper dirty-slot sync, and real headless `/screenshot` golden PNG keyframes across `1.7.10`, `1.21.1`, and `26.1.2`. |
 
 ---
 

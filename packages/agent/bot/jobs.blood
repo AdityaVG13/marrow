@@ -6,6 +6,11 @@ namespace bot
 /// Maximum number of queued jobs waiting behind the active job.
 pub const MAX_QUEUED_JOBS: u64 = 32u64
 
+/// Maximum number of waypoints accepted by a single `Goto` job or replacement path.
+pub const MAX_WAYPOINTS: u64 = 4096u64
+
+priv const MAX_QUEUED_WAYPOINTS: u64 = MAX_QUEUED_JOBS * MAX_WAYPOINTS
+
 /// Maximum number of events retained in `BotController`'s circular ring buffer.
 pub const MAX_EVENTS: u64 = 256u64
 
@@ -452,7 +457,12 @@ priv fn sanitize_virtual_input(vi: VirtualInput) -> VirtualInput {
     let syaw: f32 = if !std.f32.is_finite(vi.yaw) || vi.yaw == 0.0f32 {
         0.0f32
     } else {
-        vi.yaw
+        math.clamp_f32(vi.yaw, -180.0f32, 180.0f32)
+    }
+    let slot: i8 = if vi.hotbar_slot >= 0i8 && vi.hotbar_slot <= 8i8 {
+        vi.hotbar_slot
+    } else {
+        HOTBAR_UNCHANGED
     }
     VirtualInput {
         forward: vi.forward
@@ -467,7 +477,7 @@ priv fn sanitize_virtual_input(vi: VirtualInput) -> VirtualInput {
         set_angles: vi.set_angles
         yaw: syaw
         pitch: sanitize_pitch(vi.pitch)
-        hotbar_slot: vi.hotbar_slot
+        hotbar_slot: slot
     }
 }
 
@@ -577,8 +587,8 @@ priv fn format_job_event(
 }
 
 priv fn push_event_owned(mut b: BotController, tick: u64, kind: u8, move data: str) -> u64 {
-    let seq: u64 = b.next_seq
-    b.next_seq += 1u64
+    let seq: u64 = if b.next_seq == 0u64 { 1u64 } else { b.next_seq }
+    b.next_seq = if seq < std.u64.MAX { seq + 1u64 } else { std.u64.MAX }
     let ev: BotEvent = BotEvent {
         seq: seq
         tick: tick
@@ -797,9 +807,29 @@ priv fn finish_active(mut b: BotController, state: JobState, reason: str, tick: 
     finish_job_record(mut b, job, state, reason, tick)
 }
 
+priv fn is_job_id_live(b: BotController, id: u32) -> bool {
+    if b.has_active && b.active.job_id == id {
+        return true
+    }
+    let i: u64 = 0u64
+    while i < b.queue.len() {
+        if b.queue[i].job_id == id {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
 @overflow(wrap)
 priv fn alloc_job_id(mut b: BotController) -> u32 {
     let id: u32 = if b.next_job_id == 0u32 { 1u32 } else { b.next_job_id }
+    let attempts: u64 = 0u64
+    while is_job_id_live(b, id) && attempts <= MAX_QUEUED_JOBS + 1u64 {
+        let nxt: u32 = id + 1u32
+        id = if nxt == 0u32 { 1u32 } else { nxt }
+        attempts += 1u64
+    }
     let next: u32 = id + 1u32
     b.next_job_id = if next == 0u32 { 1u32 } else { next }
     id
@@ -894,12 +924,19 @@ pub fn enqueue_look(
     push_job(mut b, job)
 }
 
+priv fn ensure_queued_waypoint_room(mut b: BotController, add_len: u64) {
+    if add_len > 0u64 && b.queued_waypoints.len() > MAX_QUEUED_WAYPOINTS - add_len {
+        compact_queued_waypoints(mut b)
+    }
+}
+
 /// Enqueues a waypoint-navigation job over `(x, y, z)` block coordinates.
 ///
 /// Stops with `Succeeded` once within `radius` blocks of the final waypoint center, with
 /// `Failed` (`"empty_path"`) if `waypoints` is empty, with `Failed` (`"stuck"`) when stuck
 /// detection triggers, or with `TimedOut` after `timeout_ticks` (`0` uses `max_job_ticks` or `DEFAULT_MAX_JOB_TICKS`).
-/// Returns the assigned 1-based `job_id`, or `0` if the queue is full.
+/// Returns the assigned 1-based `job_id`, or `0` if the queue is full or
+/// `waypoints.len() > MAX_WAYPOINTS`.
 pub fn enqueue_goto(
     mut b: BotController,
     waypoints: [(i32, i32, i32)],
@@ -907,12 +944,14 @@ pub fn enqueue_goto(
     sprint: bool,
     timeout_ticks: u32,
 ) -> u32 {
-    if b.queue.len() >= MAX_QUEUED_JOBS {
+    let wlen: u64 = waypoints.len()
+    if b.queue.len() >= MAX_QUEUED_JOBS || wlen > MAX_WAYPOINTS {
         return 0u32
     }
+    ensure_queued_waypoint_room(mut b, wlen)
     let start: u32 = b.queued_waypoints.len().to_u32()
     let i: u64 = 0u64
-    while i < waypoints.len() {
+    while i < wlen {
         b.queued_waypoints.push(waypoints[i])
         i += 1u64
     }
@@ -922,13 +961,14 @@ pub fn enqueue_goto(
     job.sprint = sprint
     job.timeout_ticks = timeout_ticks
     job.wp_start = start
-    job.wp_len = waypoints.len().to_u32()
+    job.wp_len = wlen.to_u32()
     push_job(mut b, job)
 }
 
 /// Enqueues a waypoint-navigation job directly from an `ai.AStar3D` `BlockPos` slice.
 ///
-/// Returns the assigned 1-based `job_id`, or `0` if the queue is full.
+/// Returns the assigned 1-based `job_id`, or `0` if the queue is full or
+/// `waypoints.len() > MAX_WAYPOINTS`.
 pub fn enqueue_goto_blocks(
     mut b: BotController,
     waypoints: [ai.BlockPos],
@@ -936,12 +976,14 @@ pub fn enqueue_goto_blocks(
     sprint: bool,
     timeout_ticks: u32,
 ) -> u32 {
-    if b.queue.len() >= MAX_QUEUED_JOBS {
+    let wlen: u64 = waypoints.len()
+    if b.queue.len() >= MAX_QUEUED_JOBS || wlen > MAX_WAYPOINTS {
         return 0u32
     }
+    ensure_queued_waypoint_room(mut b, wlen)
     let start: u32 = b.queued_waypoints.len().to_u32()
     let i: u64 = 0u64
-    while i < waypoints.len() {
+    while i < wlen {
         let bp: ai.BlockPos = waypoints[i]
         b.queued_waypoints.push((bp.x, bp.y, bp.z))
         i += 1u64
@@ -952,16 +994,17 @@ pub fn enqueue_goto_blocks(
     job.sprint = sprint
     job.timeout_ticks = timeout_ticks
     job.wp_start = start
-    job.wp_len = waypoints.len().to_u32()
+    job.wp_len = wlen.to_u32()
     push_job(mut b, job)
 }
 
 /// Replaces the waypoint list of an active `Goto` job (for example after replanning around
 /// a newly placed obstacle) and resets its waypoint index and stuck counter.
 ///
-/// Returns `true` when an active `Goto` job was updated, or `false` otherwise.
+/// Returns `true` when an active `Goto` job was updated, or `false` when no `Goto` job
+/// is active or `waypoints.len() > MAX_WAYPOINTS`.
 pub fn replace_goto_waypoints(mut b: BotController, waypoints: [(i32, i32, i32)]) -> bool {
-    if !b.has_active || b.active.kind != .Goto {
+    if !b.has_active || b.active.kind != .Goto || waypoints.len() > MAX_WAYPOINTS {
         return false
     }
     b.waypoints.clear()
@@ -1132,6 +1175,9 @@ pub fn cancel_all(mut b: BotController) {
         }
         finish_job_record(mut b, job, .Cancelled, "cancelled", tick)
     }
+    b.waypoints.clear()
+    b.wp_index = 0u32
+    b.stuck_ticks = 0u32
     b.queued_waypoints.clear()
 }
 

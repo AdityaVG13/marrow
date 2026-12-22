@@ -1,7 +1,7 @@
 namespace e2e_prop
 
 // Deterministic seeded property-based tests spanning core Marrow packages:
-// wire, pack, manifest, math, image, sim, graph, and resource.
+// wire, pack, manifest, math, image, text, noise, graph, and resource.
 //
 // `prop_suite.ts` substitutes the `PROP_*` constants below inside an isolated
 // temporary workspace copy so `--seed` and `--cases` control every run without
@@ -16,7 +16,7 @@ priv const PROP_CASES_PACK: u64 = 60u64
 priv const PROP_CASES_MANIFEST: u64 = 50u64
 priv const PROP_CASES_MATH: u64 = 40u64
 priv const PROP_CASES_IMAGE: u64 = 25u64
-priv const PROP_CASES_SIM: u64 = 25u64
+priv const PROP_CASES_TEXT_NOISE: u64 = 25u64
 priv const PROP_CASES_GRAPH: u64 = 25u64
 
 priv struct Rng {
@@ -661,66 +661,77 @@ test "prop_image_png_roundtrip" {
 }
 
 // ---------------------------------------------------------------------------
-// 6. Sim recipes, trigram recall, and worldgen determinism
+// 6. Text trigram recall and noise determinism/bounds
 // ---------------------------------------------------------------------------
 
-test "prop_sim_recipes_trigrams_and_noise" {
+test "prop_text_trigrams_and_noise" {
     let r: Rng = rng_new(PROP_SEED, 6u64)
+    let amps: [f64; 4] = [1.0f64, 1.0f64, 2.0f64, 0.5f64]
     let c: u64 = 0u64
-    while c < PROP_CASES_SIM {
+    while c < PROP_CASES_TEXT_NOISE {
         let count: u64 = rng_range(mut r, 1u64, 24u64)
-        let recs: Vec<sim.Recipe> = Vec.with_capacity<sim.Recipe>(count)
         let names: Vec<str> = Vec.with_capacity<str>(count)
         let i: u64 = 0u64
         while i < count {
-            recs.push(sim.Recipe {
-                id: i.to_u32()
-                in_item: (rng_next(mut r) & 0xFFFFu64).to_u16()
-                in_qty: (1u64 + (rng_next(mut r) % 64u64)).to_u16()
-                out_item: (rng_next(mut r) & 0xFFFFu64).to_u16()
-                out_qty: (1u64 + (rng_next(mut r) % 64u64)).to_u16()
-                cost_ticks: (1u64 + (rng_next(mut r) % 200u64)).to_u16()
-            })
             names.push(fmt_id("ingot", i))
             i += 1u64
         }
 
-        let raw: Vec<u8> = sim.encode_recipes(recs)
-        assert sim.recipe_count(raw).to_u64() == count
-        let j: u64 = 0u64
-        while j < count {
-            match sim.decode_recipe_at(raw, j.to_u32()) {
-                .Some(got) => assert got == recs[j],
-                .None => assert false,
-            }
-            j += 1u64
-        }
-
-        // Trigram recall: querying any indexed entry's exact name finds it
-        let idx: sim.TrigramIndex = sim.TrigramIndex.build(names)
+        // Trigram recall: exact, case-insensitive, prefix, and missing queries
+        let idx: text.TrigramIndex = text.TrigramIndex.build(names)
+        assert idx.entry_count.to_u64() == count
         let pick: u64 = rng_range(mut r, 0u64, count)
-        let hits: Vec<u32> = Vec.new<u32>()
-        sim.search_trigrams(idx, fmt_id("ingot", pick), mut hits)
-        let found: bool = false
-        let hi: u64 = 0u64
-        while hi < hits.len() {
-            if hits[hi].to_u64() == pick {
-                found = true
-            }
-            hi += 1u64
-        }
-        assert found
+        let exact_hits: Vec<u32> = Vec.new<u32>()
+        text.search_trigrams(idx, fmt_id("ingot", pick), mut exact_hits)
+        assert exact_hits.len() == 1u64 && exact_hits[0].to_u64() == pick
 
-        // Worldgen determinism
-        let wseed: u64 = rng_next(mut r)
-        let bx: i32 = (rng_range(mut r, 0u64, 10000u64)).to_i32() - 5000i32
-        let bz: i32 = (rng_range(mut r, 0u64, 10000u64)).to_i32() - 5000i32
-        let (h1, b1) = sim.eval_height_biome(wseed, bx, bz)
-        let (h2, b2) = sim.eval_height_biome(wseed, bx, bz)
-        assert h1 == h2 && b1 == b2
-        let n1: f32 = sim.fbm_2d(wseed, bx.to_f32() * 0.01f32, bz.to_f32() * 0.01f32, 3u32)
-        let n2: f32 = sim.fbm_2d(wseed, bx.to_f32() * 0.01f32, bz.to_f32() * 0.01f32, 3u32)
-        assert n1 == n2
+        let upper_hits: Vec<u32> = Vec.new<u32>()
+        text.search_trigrams(idx, fmt_id("INGOT", pick), mut upper_hits)
+        assert upper_hits.len() == 1u64 && upper_hits[0].to_u64() == pick
+
+        let prefix_hits: Vec<u32> = Vec.new<u32>()
+        text.search_trigrams(idx, "ingot_", mut prefix_hits)
+        assert prefix_hits.len() == count
+
+        let miss_hits: Vec<u32> = Vec.new<u32>()
+        text.search_trigrams(idx, "zzz_missing_999", mut miss_hits)
+        assert miss_hits.len() == 0u64
+
+        // Noise determinism and range bounds across Simplex2D, PerlinNoise, and NormalNoise
+        let wseed: u64 = if c == 0u64 { 0x6D6172726F77u64 } else { rng_next(mut r) }
+        let bx: f64 = ((rng_range(mut r, 0u64, 10000u64)).to_i32() - 5000i32).to_f64() * 0.05f64
+        let by: f64 = ((rng_range(mut r, 0u64, 512u64)).to_i32() - 64i32).to_f64() * 0.05f64
+        let bz: f64 = ((rng_range(mut r, 0u64, 10000u64)).to_i32() - 5000i32).to_f64() * 0.05f64
+
+        let s1: noise.Simplex2D = noise.Simplex2D.from_seed(wseed)
+        let s2: noise.Simplex2D = noise.Simplex2D.from_seed(wseed)
+        let sv1: f64 = noise.Simplex2D.sample2(s1, bx, bz)
+        let sv2: f64 = noise.Simplex2D.sample2(s2, bx, bz)
+        assert sv1 == sv2
+        assert std.f64.is_finite(sv1) && sv1 >= -1.0f64 && sv1 <= 1.0f64
+
+        let p1: noise.PerlinNoise = noise.PerlinNoise.from_seed(wseed)
+        let p2: noise.PerlinNoise = noise.PerlinNoise.from_seed(wseed)
+        let pv2a: f64 = noise.PerlinNoise.sample2(p1, bx, bz)
+        let pv2b: f64 = noise.PerlinNoise.sample2(p2, bx, bz)
+        assert pv2a == pv2b
+        assert std.f64.is_finite(pv2a) && pv2a >= -1.0f64 && pv2a <= 1.0f64
+        let pv3a: f64 = noise.PerlinNoise.sample3(p1, bx, by, bz)
+        let pv3b: f64 = noise.PerlinNoise.sample3(p2, bx, by, bz)
+        assert pv3a == pv3b
+        assert std.f64.is_finite(pv3a) && pv3a >= -1.0f64 && pv3a <= 1.0f64
+
+        let nn1: noise.NormalNoise = noise.NormalNoise.from_seed(wseed, -5i32, amps)
+        let nn2: noise.NormalNoise = noise.NormalNoise.from_seed(wseed, -5i32, amps)
+        assert nn1.max_value > 0.0f64 && nn1.max_value == nn2.max_value
+        let nv2a: f64 = noise.NormalNoise.sample2(nn1, bx, bz)
+        let nv2b: f64 = noise.NormalNoise.sample2(nn2, bx, bz)
+        assert nv2a == nv2b
+        assert std.f64.is_finite(nv2a) && std.f64.abs(nv2a) <= nn1.max_value + 1e-12f64
+        let nv3a: f64 = noise.NormalNoise.sample3(nn1, bx, by, bz)
+        let nv3b: f64 = noise.NormalNoise.sample3(nn2, bx, by, bz)
+        assert nv3a == nv3b
+        assert std.f64.is_finite(nv3a) && std.f64.abs(nv3a) <= nn1.max_value + 1e-12f64
 
         c += 1u64
     }

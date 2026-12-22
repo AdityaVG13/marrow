@@ -1,8 +1,8 @@
-# Wave 5 Mod Architecture & License Audit — Ender IO (`marrow/mods/enderio`)
+# Wave 5 Mod Architecture & License Audit - Ender IO (`mods/enderio`)
 
 > **Status:** Wave 5 Architecture, License Audit, Bug-Kill & Swarm Builder Spec
 > **Upstream Audited:** `Team-EnderIO/EnderIO` (branch `1.21.1`, pinned commit `f13c8fb2a3e1b0fe7208c3cb4ec535b566376429`, `2026-12-21`, series `8.2`) + legacy lineage `CrazyPants/EnderIO` (`397c648f55d0b2e936bf3caff92acace6743dc05`) & `SleepyTrousers/EnderIO-1.5-1.12`
-> **Target Package:** `marrow/mods/enderio` (`Tier 4`, `package.blood` `caps: []`, `marrow.blood` `mc: ["1.7.10", "1.21.1", "26.1.2"]`)
+> **Target Package:** `mods/enderio` (`Tier 4`, `package.blood` `caps: []`, `marrow.blood` `mc: ["1.7.10", "1.21.1", "26.1.2"]`)
 > **Rewrite Policy:** 100% clean-room Blood code (`0` lines of Java/Kotlin copied); verified CC0 1.0 / Unlicense visual & recipe data assets imported via pure-Blood CLI tooling with strict exclusions below.
 
 ---
@@ -13,7 +13,7 @@
 At pinned SHA `f13c8fb2a3e1b0fe7208c3cb4ec535b566376429` (`8,700` git tree entries), `Team-EnderIO/EnderIO` is a 3-subproject NeoForge `1.21.1` monorepo (`settings.gradle.kts`: `endercore` [`132` `.java`], `enderio` [`1,057` `.java`], `enderio-modded-conduits` [`58` `.java`]; `1,247` `.java` files / `3,818,800 B` total, consolidating the classic 1.12.2 multi-JAR split of `enderio-base`, `enderio-conduits`, `enderio-machines`, `enderio-invpanel`, and `enderio-armory`).
 - **Root `LICENSE.txt` (`1,210 B`):** Standard **The Unlicense** public-domain dedication.
 - **`docs/README.md` (`7,747 B`, `#license`):** Dedicates original code and assets to the public domain under **CC0 1.0 Universal**, explicitly flagging third-party bundled APIs, per-directory `notice.md` files, `docs/license/**`, and Freesound audio credits.
-- **Mandatory Attribution (`marrow/mods/enderio/THIRD_PARTY_NOTICES.md`):** Label clearly as an **unofficial Marrow port of Ender IO**, preserve `LICENSE.txt` (Unlicense) and CC0 1.0 notice, and credit `CrazyPants`, `tterrag`, `HenryLoenwind`, `MatthiasM`, `CyanideX`, `EpicSquid`, `Rover656`, `HypherionSA`, `liliandev`, `ferriarnus`, `dphaldes`, `NeepNoop`, `DTFuel`, and Team Ender IO contributors.
+- **Mandatory Attribution (`mods/enderio/THIRD_PARTY_NOTICES.md`):** Label clearly as an **unofficial Marrow port of Ender IO**, preserve `LICENSE.txt` (Unlicense) and CC0 1.0 notice, and credit `CrazyPants`, `tterrag`, `HenryLoenwind`, `MatthiasM`, `CyanideX`, `EpicSquid`, `Rover656`, `HypherionSA`, `liliandev`, `ferriarnus`, `dphaldes`, `NeepNoop`, `DTFuel`, and Team Ender IO contributors.
 
 ### 1.2 File-by-File Audit of `docs/license/**` & Embedded Notices
 
@@ -46,22 +46,22 @@ At pinned SHA `f13c8fb2a3e1b0fe7208c3cb4ec535b566376429` (`8,700` git tree entri
 
 **Factual Upstream Content Count (`f13c8fb2`):** `212` blocks (`110` functional/alloy/painted/redstone blocks + `102` Clear Glass & Fused Quartz variants; `38` `BlockEntityType`s), `128` items, `11` fluids (`Nutrient Distillation`, `Dew of the Void`, `Vapor of Levity`, `Hootch`, `Rocket Fuel`, `Fire Water`, `XP Juice`, `Liquid Sunshine`, `Liquid Darkness`, `Cloud Seed`, `Cloud Seed Concentrated`), `17` conduit definitions across `7` conduit families (`10` core + `7` interop), and `1,249` recipes across `11` custom `RecipeType`s (`alloy_smelting` `42`, `sag_milling` `86`, `enchanting` `36`, `painting` `28`, `soulbinding` `23`, `tank` `21`, `fermenting` `11`, `slicing` `6`, `fire_crafting` `4`, `weather_change`, `shaped_entity_storage`, plus `997` crafting/smelting recipes).
 
-### 2.1 Phase 1 — Playable Showcase & Megabase Killer
-1. **Multi-Type Bundled Conduits (Up to 8 Conduit Slots in 1 Single Block — Exact Upstream `8.2` Rates):**
-   - **Energy (`3` tiers):** `energy` (`8,000 µI/t`), `enhanced_energy` (`48,000 µI/t`), `ender_energy` (`192,000 µI/t`) — lossless integer micro-Infinity (`1 µI == 1 FE`) network pool with redstone control on **both extract and insert** (closing upstream `#599`).
+### 2.1 Phase 1 - Playable Showcase & Megabase Killer
+1. **Multi-Type Bundled Conduits (Up to 8 Conduit Slots in 1 Single Block - Exact Upstream `8.2` Rates):**
+   - **Energy (`3` tiers):** `energy` (`8,000 µI/t`), `enhanced_energy` (`48,000 µI/t`), `ender_energy` (`192,000 µI/t`): lossless integer micro-Infinity (`1 µI == 1 FE`) network pool with redstone control on **both extract and insert** (closing upstream `#599`).
    - **Fluid (`3` tiers, 5-tick cycle, classic 1.7.10/1.12.2 feel restored):** `fluid` (`200 mB/t` effective, single locked fluid + gravity head), `pressurized_fluid` (`1,000 mB/t`, gravity-independent), `ender_fluid` (`8,000 mB/t`, instant multi-fluid routing over **16 DyeColor channels** + Basic Fluid Filter).
-   - **Item (`3` tiers):** `item` (`32` items / `20`t), `enhanced_item` (`64` items / `20`t), `ender_item` (`64` items / `10`t = `128 items/s`) — **16 DyeColor extract/insert channels**, signed `i16` **Priority**, **`O(1)` Round-Robin**, **Self-Feed**, **Speed Upgrades (`1..15`)**, and **7 Filter semantics** (`Basic` 5-slot, `Advanced` 5-slot + component/damage match, `Big` 36-slot, `Big Advanced`, `Limited` target-stock keeper, plus `Mod` & `Tag` filter modes).
+   - **Item (`3` tiers):** `item` (`32` items / `20`t), `enhanced_item` (`64` items / `20`t), `ender_item` (`64` items / `10`t = `128 items/s`): **16 DyeColor extract/insert channels**, signed `i16` **Priority**, **`O(1)` Round-Robin**, **Self-Feed**, **Speed Upgrades (`1..15`)**, and **7 Filter semantics** (`Basic` 5-slot, `Advanced` 5-slot + component/damage match, `Big` 36-slot, `Big Advanced`, `Limited` target-stock keeper, plus `Mod` & `Tag` filter modes).
    - **Redstone (`1` bundled 16-channel bus):** Strong/weak output per face, signal color `0..15`, and all **11 Redstone Logic/Stateful Filters** (`AND`, `OR`, `NOT`, `NAND`, `NOR`, `XOR`, `XNOR`, `Count`, `Timer`, `Toggle`, `Sensor`).
    - **Mod Interop Conduit Slots (`caps: []` typed bus):** Mekanism **Chemical** (`chemical` `750 mB/t`, `pressurized_chemical` `2,000 mB/t`, `ender_chemical` `64,000 mB/t` + `EnderChemicalFilter`), **Heat** (`heat`), AE2 **ME** (`me` `8` ch, `dense_me` `32` ch), and Refined Storage (`rs`).
 2. **Zero-`BlockEntity` Conduit Facades & Classic Diagnostic Tools:**
-   - **4 Facade Variants:** `Standard`, `Hardened` (blast-resistant), `Transparent`, `Transparent Hardened` — stored as a `u16` painted block-state palette ID directly inside the `64 B` `ConduitBundle` (`0` extra `BlockEntity`s).
+   - **4 Facade Variants:** `Standard`, `Hardened` (blast-resistant), `Transparent`, `Transparent Hardened`, stored as a `u16` painted block-state palette ID directly inside the `64 B` `ConduitBundle` (`0` extra `BlockEntity`s).
    - **Yeta Wrench & Classic Conduit Probe (1.7.10/1.12.2 nostalgia `#810`):** Scroll-wheel layer isolation (`All`, per-conduit family, `Facade X-Ray`), 1-click face toggle, shift-click single-conduit removal, and classic **Conduit Probe** (**Inspect** live network `µI/t`, buffer saturation, channel contention & tick `µs`; **Copy/Paste** full 6-face `FaceConduitEndpoint` configs).
 3. **Core SoA Machines (`15` families), Capacitor Banks & Photovoltaics:**
    - **Processing & Synthesis:** `Alloy Smelter` (`All / Alloys / Furnace` modes), `SAG Mill` (`8` Grinding Ball curves: Flint + `7` alloy balls scaling main/bonus output & power), `Stirling Generator`, `Slice'N'Splice`, `Soul Binder`, `Enchanter`, `Powered Spawner`, `The Vat`, `Painting Machine`, `Crafter`.
    - **Storage, XP & Logistics:** `Fluid Tank`, `Pressurized Fluid Tank`, `XP Obelisk`, `XP Vacuum`, `Vacuum Chest`, `Drain` / `Niard`, `Wired Charger`, `Wireless Charger` (+ Pulsating/Vibrant Antennas).
    - **Multiblock Power & Capacitors:** `Basic` (`1M µI`), `Advanced` (`5M µI`), and `Vibrant` (`25M µI`) **Capacitor Banks** via flat Union-Find clusters; `Energetic / Pulsating / Vibrant Photovoltaic Modules`; `Basic`, `Double-Layer`, `Octadic`, and procedural **Loot Capacitors** (`Q8.8` fixed-point specialty scalers); `Grains of Infinity` bedrock fire crafting + `9` alloy chains.
 
-### 2.2 Phase 2 — Complete Parity & Classic 1.7.10/1.12.2 Nostalgia
+### 2.2 Phase 2 - Complete Parity & Classic 1.7.10/1.12.2 Nostalgia
 - **100% Clean-Room Travel Network:** `Travel Anchor`, `Painted Travel Anchor`, `Staff of Travelling`, `Staff of Levity`, and `Ender IO (Enderface)` remote machine UI proxy (clean-room spatial grid + look-cone dot-product solver).
 - **Soul Logistics & Advanced Machines:** `Soul Vial`, `Broken Spawner`, `Impulse Hopper`, `Farming Station`, `Soul Engine`, `Mind Killer`, `Block Detector`, `10` Resetting Levers, `14` Silent Pressure Plates.
 - **Spatial Obelisks (`5`):** `Attractor`, `Aversion`, `Inhibitor`, `Relocator`, and `Weather Obelisk` (fluid + firework weather rituals).
@@ -85,17 +85,17 @@ At pinned SHA `f13c8fb2a3e1b0fe7208c3cb4ec535b566376429` (`8,700` git tree entri
 
 ---
 
-## 4. First-Principles Blood Architecture (`marrow/mods/enderio`)
+## 4. First-Principles Blood Architecture (`mods/enderio`)
 
 ### 4.1 Strict Package DAG (`Tier 4`) & Declarative Manifest
-`marrow/mods/enderio` depends strictly on `Tier < 4` packages with zero OS capabilities (`caps: []`) and zero FFI:
+`mods/enderio` depends strictly on `Tier < 4` packages with zero OS capabilities (`caps: []`) and zero FFI:
 
 ```blood
-// marrow/mods/enderio/package.blood
+// mods/enderio/package.blood
 Package {
     name: "enderio"
     caps: []
-    unloaded: ["marrow/mods/enderio/marrow.blood"]
+    unloaded: ["mods/enderio/marrow.blood"]
     deps: [
         Dep { name: "marrow", caps: [] },
         Dep { name: "sim", caps: [] },
@@ -106,7 +106,7 @@ Package {
     ]
 }
 
-// marrow/mods/enderio/marrow.blood
+// mods/enderio/marrow.blood
 Mod {
     id: "enderio"
     name: "Ender IO (Unofficial Marrow Port)"
@@ -120,7 +120,7 @@ Mod {
 ```
 
 ### 4.2 Exact `64 B` Cache-Line `ConduitBundle` & `16 B` `FaceConduitEndpoint`
-Every placed conduit block — even when carrying **Energy + Fluid + Item + Redstone + Chemical + AE2/RS + Painted Facade simultaneously** — occupies **one `64 B` cache-line record** (`0` padding bytes, `0` heap pointers; `100,000` bundles = `6.4 MB` flat slab). Pure transit bundles (`~90%` of a megabase) allocate **zero** endpoint records; machine-facing bundles index `[endpoint_head .. endpoint_head + count]` in `EndpointPool`.
+Every placed conduit block, even when carrying **Energy + Fluid + Item + Redstone + Chemical + AE2/RS + Painted Facade simultaneously**, occupies **one `64 B` cache-line record** (`0` padding bytes, `0` heap pointers; `100,000` bundles = `6.4 MB` flat slab). Pure transit bundles (`~90%` of a megabase) allocate **zero** endpoint records; machine-facing bundles index `[endpoint_head .. endpoint_head + count]` in `EndpointPool`.
 
 ```blood
 namespace enderio
@@ -268,12 +268,12 @@ priv fn zero_alloc_enderio_tick(mut world: EnderIoWorld) needs { marrow.Host, ma
 
 ## 5. Parallel Builder Swarm Split (6 Disjoint Vertical Tracks)
 
-**Swarm Rules:** Every builder uses a private Blood DB (`blood --db C:\Users\Lukem\AppData\Local\Temp\opencode\db-eio-<track> test`), builds all tooling in pure Blood / `marrow` CLI (zero JS/Bun scripts outside `site/`), puts `///` doc comments directly above every `pub` item, owns unit + property + `@budget(max_heap_allocs: 0)` tests + E2E scenario + keyframe snapshot spec, and **stops immediately to log `BLK-XXX` in `docs/ledgers/BLOCKERS.md`** (or `BLD-XXX` in `docs/ledgers/BLOOD_FEEDBACK.md`) if any Marrow SDK/host/E2E primitive is missing — never inventing fragile stubs or editing sibling tracks' files.
+**Swarm Rules:** Every builder uses a private Blood DB (`blood --db C:\Users\Lukem\AppData\Local\Temp\opencode\db-eio-<track> test`), builds all tooling in pure Blood / `marrow` CLI (zero JS/Bun scripts outside `site/`), puts `///` doc comments directly above every `pub` item, owns unit + property + `@budget(max_heap_allocs: 0)` tests + E2E scenario + keyframe snapshot spec, and **stops immediately to log `BLK-XXX` in `site/docs/ledgers/BLOCKERS.md`** (or `BLD-XXX` in `site/docs/ledgers/BLOOD_FEEDBACK.md`) if any Marrow SDK/host/E2E primitive is missing, never inventing fragile stubs or editing sibling tracks' files.
 
-| Track | Exclusive File Ownership (`marrow/mods/enderio/...`) | Vertical Scope, Tests, `@budget` & E2E / Snapshot Gate |
+| Track | Exclusive File Ownership (`mods/enderio/...`) | Vertical Scope, Tests, `@budget` & E2E / Snapshot Gate |
 |---|---|---|
 | **`EIO-A` Foundation, Assets, Alloys & Capacitors** | `package.blood`, `marrow.blood`, `THIRD_PARTY_NOTICES.md`, `lib.blood`, `registry.blood`, `capacitors.blood`, `assets_import.blood`, `tests_foundation.blood` | Pure-Blood CC0 asset/recipe importer enforcing `5` `.ogg` & `68` Crowdin exclusions + clean-room synthesized audio; `9` alloys, `11` fluids, `8` Grinding Ball curves, Basic/Double-Layer/Octadic + `Q8.8` Loot Capacitor scalers, `IoConfig`/`RedstoneControl` codecs. **Gate:** Asset hash & license-exclusion audit test + `@budget` capacitor scaler fuzzing + `1.21.1` item/alloy atlas keyframe (`eio_atlas_1_21_1.png`). |
-| **`EIO-B` `64 B` Bundled Conduits, CSR & Filters** | `conduit_bundle.blood`, `conduit_csr.blood`, `conduit_filters.blood`, `conduit_redstone.blood`, `conduit_interop.blood`, `tests_conduits.blood` | `64 B` `ConduitBundle` + `16 B` `FaceConduitEndpoint`, incremental dirty-component CSR builder, Energy/Fluid/Item/Redstone + Mekanism Chemical/Heat & AE2/RS hooks, `16` channels, `7` item/fluid filters, `11` redstone filters, `LoadedChunkBitset` isolation. **Gate:** `10k`-op conservation/priority/RR/chunk-unload property suite + `@budget(max_heap_allocs: 0)` `100k`-bundle tick + headless `marrow/e2e` 6-in-1 routing & trap-quarantine test. |
+| **`EIO-B` `64 B` Bundled Conduits, CSR & Filters** | `conduit_bundle.blood`, `conduit_csr.blood`, `conduit_filters.blood`, `conduit_redstone.blood`, `conduit_interop.blood`, `tests_conduits.blood` | `64 B` `ConduitBundle` + `16 B` `FaceConduitEndpoint`, incremental dirty-component CSR builder, Energy/Fluid/Item/Redstone + Mekanism Chemical/Heat & AE2/RS hooks, `16` channels, `7` item/fluid filters, `11` redstone filters, `LoadedChunkBitset` isolation. **Gate:** `10k`-op conservation/priority/RR/chunk-unload property suite + `@budget(max_heap_allocs: 0)` `100k`-bundle tick + headless `tests/e2e` 6-in-1 routing & trap-quarantine test. |
 | **`EIO-C` Facades, Wrench, Probe & CTM Glass** | `facades.blood`, `tools_wrench_probe.blood`, `render_conduits.blood`, `glass_ctm.blood`, `tests_facades.blood` | Zero-`BlockEntity` `u16` `facade_skin_id` (`Standard/Hardened/Transparent/TransHardened`) + painted blocks, `Yeta Wrench` layer scroll/xray, classic `Conduit Probe` (inspect + copy/paste), `102` Clear Glass/Fused Quartz blocks via 47-tile CTM LUT, instanced bundle/coupler quad emitter. **Gate:** `@budget` CTM/mesh generation + `1.7.10`, `1.21.1`, `26.1.2` `/screenshot` keyframes (`eio_bundle_facade_<ver>.png` + `5x` diff check). |
 | **`EIO-D` Core SoA Machines & `O(1)` Recipes** | `machines_soa.blood`, `machines_processing.blood`, `machines_utility.blood`, `recipes_index.blood`, `tests_machines.blood` | Flat packed-key `O(1)` recipe index (`1,249` recipes) + SoA tick banks for Alloy Smelter, SAG Mill (+ Grinding Balls), Stirling Gen, Slice'N'Splice, Soul Binder, Enchanter, Powered Spawner, Vat, Painter, Fluid Tanks, XP Obelisk/Vacuum, Vacuum Chest, Drain, Chargers, Crafter. **Gate:** Recipe parity + `@budget(max_heap_allocs: 0)` `4,096`-machine SoA step + E2E Grains-of-Infinity -> Vibrant Alloy chain + active machine glow keyframe. |
 | **`EIO-E` Union-Find CapBanks, Solars & Clean-Room UI** | `capbank_uf.blood`, `solar_soa.blood`, `ui_screens.blood`, `net_sync.blood`, `tests_capbank_ui.blood` | Flat Union-Find `CapacitorBankPool` (`Basic/Advanced/Vibrant` split/merge + `1`-mesh gauge), SoA Photovoltaic modules, `@repr(C)` S2C/C2S `LocalChannelRing` sync, clean-room Marrow `Ui` screens (conduit 16-ch matrix, filter slots, Patchouli-free 6-face `IoConfig` neighbor preview). **Gate:** `10x10x10` Union-Find carve/merge conservation fuzzing + `/tree` & `/screenshot` UI keyframes across `1.7.10`/`1.21.1`/`26.1.2` + `401`/`403` agent auth tests. |
@@ -283,14 +283,14 @@ priv fn zero_alloc_enderio_tick(mut world: EnderIoWorld) needs { marrow.Host, ma
 
 ## 6. Killer Website Demos & Honest Apples-to-Apples Benchmarks
 
-All numbers in `marrow/bench/receipts/enderio-*.json` MUST remain `"pending"` / `null` until measured on real hardware (`adais` Windows RTX 5070 Ti + `air` macOS Apple M4 Air) via `marrow bench --json` and JVM-side `JavaBlockEntityBench.java` against real NeoForge `21.1.216` + Java `Team-EnderIO/EnderIO` `8.2` (`f13c8fb2`) in `1.21.1` under identical world seeds, tick counts, and topologies:
+All numbers in `tests/bench/receipts/enderio-*.json` MUST remain `"pending"` / `null` until measured on real hardware (`adais` Windows RTX 5070 Ti + `air` macOS Apple M4 Air) via `marrow bench --json` and JVM-side `JavaBlockEntityBench.java` against real NeoForge `21.1.216` + Java `Team-EnderIO/EnderIO` `8.2` (`f13c8fb2`) in `1.21.1` under identical world seeds, tick counts, and topologies:
 
-1. **Demo A — The `100,000`-Bundle 4-in-1 Megabase Bus (`Energy + Fluid + Item + Redstone`):**
+1. **Demo A - The `100,000`-Bundle 4-in-1 Megabase Bus (`Energy + Fluid + Item + Redstone`):**
    - **Topology:** `10,000` and `100,000` interconnected 4-in-1 `ConduitBundle`s spanning `64` chunks with `2,048` active machine endpoints routing across all **16 DyeColor channels**, mixed `i16` priorities, `O(1)` Round-Robin, `Big Item Filters`, and a 20 Hz 16-channel Redstone clock toggling `50%` of insert faces (directly exercising upstream `#1421` & `#1170`).
    - **Receipt Fields (`enderio-100k-conduits.json`):** `median_tick_us`, `p99_tick_us`, `heap_alloc_bytes_per_tick` (`0` in Blood vs JVM allocation rate), `bundle_slab_bytes` (`6,400,000 B` for `100k` Blood bundles vs Java `BlockEntity` + `GraphLib3` retained heap), and `transparent_facade_fps` (`null` until measured).
-2. **Demo B — Chunk-Border Hurricane Torture Test (`0` Dupes, `0` Crashes):**
+2. **Demo B - Chunk-Border Hurricane Torture Test (`0` Dupes, `0` Crashes):**
    - **Scenario:** `512` Vibrant Item/Fluid/Energy conduits + `8` cross-border `Vibrant Capacitor Banks` transferring at full `192,000 µI/t`, `8,000 mB/t`, and `128 items/s` across `16` alternating chunk boundaries while chunks unload and reload every `5` ticks for `10,000` ticks (directly exercising `#1177`, `#1500`, `#1512`).
    - **Receipt Fields (`enderio-chunk-torture.json`):** `item_delta` (`0`), `fluid_mb_delta` (`0`), `energy_ui_delta` (`0`), `exceptions_or_traps` (`0`), and `chunk_mask_flip_us` (`null` until measured).
-3. **Demo C — `10x10x10` (`1,000`-Block) Vibrant Capacitor Bank + `512` Octadic Alloy Smelter / SAG Mill Array:**
+3. **Demo C - `10x10x10` (`1,000`-Block) Vibrant Capacitor Bank + `512` Octadic Alloy Smelter / SAG Mill Array:**
    - **Scenario:** Reproduces the exact `10x10x10` Capacitor Bank cube from upstream Issue `#905` (`102–144 mspt` in Java Ender IO) feeding `256` Octadic Alloy Smelters and `256` Octadic Dark-Steel-Ball SAG Mills running continuous 3-ingredient alloy and ore-grinding chains.
    - **Receipt Fields (`enderio-capbank-factory.json`):** `capbank_1000_tick_us`, `machines_512_tick_us`, `client_frame_ms`, and `marrowmc.com` interactive telemetry comparator replay (`null` until measured).

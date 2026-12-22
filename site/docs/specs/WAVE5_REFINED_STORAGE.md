@@ -1,8 +1,8 @@
 # Wave 5 Spec: Refined Storage + JEI Companion Slice in Blood
 
 > **Status:** Architecture, License Audit & Disjoint Builder Swarm Plan (`Wave 5B`, layered on `WAVE5_CONTENT_BRIDGE.md` `Wave 5A`)
-> **Targets:** `marrow/mods/refinedstorage` + `marrow/mods/jei` (`1.7.10` · `1.21.1` · `26.1.2` across Windows `x86_64`, macOS `arm64`, Linux `x86_64`)
-> **Upstream Asset Baselines (Unofficial Marrow Ports):** `refinedmods/refinedstorage2` (`MIT`) and `mezz/JustEnoughItems` (`MIT`) — **100% clean-room Blood rewrite, zero upstream Java/Gradle copied.**
+> **Targets:** `mods/refinedstorage` + `mods/jei` (`1.7.10` · `1.21.1` · `26.1.2` across Windows `x86_64`, macOS `arm64`, Linux `x86_64`)
+> **Upstream Asset Baselines (Unofficial Marrow Ports):** `refinedmods/refinedstorage2` (`MIT`) and `mezz/JustEnoughItems` (`MIT`) - **100% clean-room Blood rewrite, zero upstream Java/Gradle copied.**
 
 ---
 
@@ -35,9 +35,9 @@ All upstream inspection was performed read-only against immutable Git trees via 
 | `refinedstorage-common/.../assets/refinedstorage/sounds*` | `sounds/wrench.ogg` (`7,779 B`) + `sounds.json` (`124 B`) | `2` | `7,903 B` | `SECT_ASSET_VFS` (`4`) |
 | `refinedstorage-common/.../assets/refinedstorage/lang/` | `19` locale JSONs (`en_us.json` = `84,514 B`) | `19` | `1,511,137 B` | `SECT_LOCALIZATION` (`13`, `"MLOC"`) + frozen `sim.TrigramIndex` |
 | `refinedstorage-common/.../data/{refinedstorage,c}/` | Recipes (`524`), loot tables (`368`), advancements (`114`), tags (`30`) | `1,036` | `458,487 B` | `SECT_RECIPE_GRAPH` (`11`, `"MRCP"` v2) + `TagDef` CSR in `SECT_CONTENT_DEFS` |
-| `Common/src/main/resources/assets/jei/` | GUI sprite `.png` (`51`), `.mcmeta` (`21`), `lang/*.json` (`34`) | `106` | `610,022 B` | `marrow/ui` draws vector SDF chrome; optional icon glyphs + `en_us` keys baked |
+| `Common/src/main/resources/assets/jei/` | GUI sprite `.png` (`51`), `.mcmeta` (`21`), `lang/*.json` (`34`) | `106` | `610,022 B` | `packages/engine/ui` draws vector SDF chrome; optional icon glyphs + `en_us` keys baked |
 
-Both mod directories (`marrow/mods/refinedstorage/LICENSE-UPSTREAM.md`, `marrow/mods/jei/LICENSE-UPSTREAM.md`) MUST preserve verbatim upstream MIT copyright notices, credit **Refined Mods** (RaoulVDberge and contributors) and **mezz**, and label both mods prominently as **unofficial clean-room Blood ports for Marrow**.
+Both mod directories (`mods/refinedstorage/LICENSE-UPSTREAM.md`, `mods/jei/LICENSE-UPSTREAM.md`) MUST preserve verbatim upstream MIT copyright notices, credit **Refined Mods** (RaoulVDberge and contributors) and **mezz**, and label both mods prominently as **unofficial clean-room Blood ports for Marrow**.
 
 ---
 
@@ -57,24 +57,24 @@ Both mod directories (`marrow/mods/refinedstorage/LICENSE-UPSTREAM.md`, `marrow/
 
 ### 2.2 Phased Delivery Scope
 
-1. **Phase 1 — Playable Showcase & Megabase Killer (Mandatory Wave 5 Gate):**
+1. **Phase 1 - Playable Showcase & Megabase Killer (Mandatory Wave 5 Gate):**
    - **Controller, 16-Color Cables & Energy:** `Controller` (`1,000 FE` base buffer, exact `DefaultEnergyUsage` per-node drain: `Cable=0`, `Importer/Exporter=2`, `Interface=4`, `ExternalStorage=6`, `Grid=10`, `Crafting/PatternGrid=14`, `DiskDrive=10+4/disk`, `Autocrafter=4+2/pattern`, `AutocrafterManager/Monitor=16`), `Creative Controller`, 16-color `Cable` (same-color & default-gray connectivity, wrench recolor/disconnect), `Machine Casing`, processors/parts/housing recipes.
    - **Disk Drive, Disks, Storage Blocks & Event-Driven External Storage:** `Disk Drive` (`8` slots with GPU-instanced LED status quads via `HOOK_WORLD_RENDER_INSTANCED`), all `10` Item/Fluid/Creative Disks & `10` Storage Blocks, and **`External Storage`** reading vanilla chests/barrels/hoppers (`EV_INVENTORY_DELTA`), Mekanism tanks/bins, Ender IO banks, and Storage Drawers over `sim.StoragePool` via **`gen: u32` dirty-change notifications** (zero blind per-tick slot polling).
-   - **1-Draw-Call Grids (`marrow/ui`):** `Grid`, `Crafting Grid` (`3x3` persistent matrix with live network refill), and `Pattern Grid` (crafting, processing, stonecutter, smithing modes), rendered via Marrow's 1-draw-call SDF `Ui` service (`CMD_OPEN_SCREEN`) with `< 50 us` `sim.TrigramIndex` search, `@mod`, `#tag`, `$tooltip`, boolean `|` OR / `-` negation filters, and sort by **Count**, **Name**, **ID**, or **Last Modified**.
+   - **1-Draw-Call Grids (`packages/engine/ui`):** `Grid`, `Crafting Grid` (`3x3` persistent matrix with live network refill), and `Pattern Grid` (crafting, processing, stonecutter, smithing modes), rendered via Marrow's 1-draw-call SDF `Ui` service (`CMD_OPEN_SCREEN`) with `< 50 us` `sim.TrigramIndex` search, `@mod`, `#tag`, `$tooltip`, boolean `|` OR / `-` negation filters, and sort by **Count**, **Name**, **ID**, or **Last Modified**.
    - **Logistics & Upgrades:** `Importer`, `Exporter`, `Interface` (stock-keeping export/import buffer), plus `Speed`, `Stack`, `Fortune 1–3`, `Silk Touch`, `Regulator`, `Autocrafting`, `Range`, and `Creative Range` upgrades.
    - **First-Principles Autocrafting:** `Pattern`, `Autocrafter` (`9` pattern slots, lock-until-outputs / pulse modes, chained crafter sharing), `Autocrafter Manager`, `Autocrafting Monitor`, iterative flat-DAG `AutocraftSolver`, cyclic-recipe detection, fuzzy/tag/fluid-substitute matching, reusable catalysts/buckets, multi-crafter parallel wave dispatch, live tree/list preview, and atomic partial/full cancel rollback.
-2. **Phase 2 — Full Parity Expansion:**
+2. **Phase 2 - Full Parity Expansion:**
    - **Wireless & Cross-Dimension Links:** `Wireless Transmitter`, `Wireless Grid` / `Crafting Grid` / `Autocrafting Monitor` / `Network Monitor`, `Network Transmitter` + `Network Receiver` + `Network Card` (cross-dimension `PortGraph` bridge).
    - **World Actors, Sub-Networks & Security:** `Constructor` & `Destructor` (Fortune/Silk Touch block breaking & block/fluid placement), `Detector`, `Disk Interface` *(RS2 successor to RS1 `Disk Manipulator`)*, `Portable Grid`, `Relay` *(covering RS1 `Switcher` redstone power/filter/access sub-network gating)*, `Security Manager` + `Security Card` / `Fallback Security Card`, `Storage Monitor` (GPU-instanced front-face stack icon + count), `Network Monitor`, `Configuration Card`, `Wrench`.
-3. **Companion Slice — `marrow/mods/jei` (`< 1 ms` Recipe & Ingredient Index):**
-   - Eliminates the **`19.66 s` JEI runtime startup tax** observed in `352`-mod ATM10-class packs (`45.80 s` total client boot in `marrow/bench/receipts/prism_startup.json`, where legacy JEI plugin discovery, `RecipeManager` cartesian tag expansion, tooltip baking, and suffix-tree construction burn `~19.66 s`).
+3. **Companion Slice - `mods/jei` (`< 1 ms` Recipe & Ingredient Index):**
+   - Eliminates the **`19.66 s` JEI runtime startup tax** observed in `352`-mod ATM10-class packs (`45.80 s` total client boot in `tests/bench/receipts/prism_startup.json`, where legacy JEI plugin discovery, `RecipeManager` cartesian tag expansion, tooltip baking, and suffix-tree construction burn `~19.66 s`).
    - Mounts pre-baked `.clot` `SECT_RECIPE_GRAPH` (`11`, `"MRCP"` v2 reverse CSR `by_output` / `by_input` + frozen `sim.TrigramIndex`) in **`< 1 ms`** via `mmap` (`0` runtime JSON parses), providing right-docked paginated ingredient overlay, left bookmark rail (`A`), `R` (Recipes) & `U` (Uses/Catalysts) modal views, bidirectional Grid search sync, and **1-click `[+]` shift-fill** into RS `Crafting Grid`, RS `Pattern Grid` (crafting & processing), and Mekanism / Ender IO machine slots.
 
 ---
 
 ## 3. Seven Real Refined Storage Bugs & Bottlenecks Killed From Day One
 
-| # | Upstream Failure Class & Issue IDs | Root Cause in Java RS1 / RS2 | First-Principles Blood Fix in `marrow/mods/refinedstorage` |
+| # | Upstream Failure Class & Issue IDs | Root Cause in Java RS1 / RS2 | First-Principles Blood Fix in `mods/refinedstorage` |
 |---|---|---|---|
 | **1** | **Autocrafting freezes & 5-second timeouts** on deep parts (`RS2 #1100`, `#1271`, `#987`; `RS1 #838`, `#523`) | `CraftingCalculatorImpl` + `CraftingTree` recursively expands branches without DAG batch folding; `TimeoutableCancellationToken` aborts after `5,000 ms` even on `64k`/`4096k` parts. | **Iterative flat-DAG `AutocraftSolver`:** Topological demand folding computes `batches = ceil(deficit / out_yield)` once per shared intermediate in `O(V + E)` (`< 250 us` for `5,000`-step chains, zero recursion). |
 | **2** | **NBT disk corruption, chunk-bans & `1 MiB` Netty disconnects** (`RS1 #996`, `#3070`, `#986`) | Storing thousands of item stacks inside chunk/player NBT or sending monolithic Grid packets breaches Netty's `1,048,576 B` frame limit. | **Out-of-chunk binary disk files** (`<world>/data/marrow_rs_disks/<uuid>.bin`, CRC-32C + `.wal` atomic rename + `DefIdRemap`). Disk items carry only `32 B` (`uuid` + summary); Grids stream `64`-row paginated deltas. |
@@ -88,16 +88,16 @@ Both mod directories (`marrow/mods/refinedstorage/LICENSE-UPSTREAM.md`, `marrow/
 
 ## 4. First-Principles Blood Package & Data-Model Architecture
 
-Both packages live at the **Mod tier** (`caps: []` in `package.blood` — zero OS/FFI capabilities in mod code), comply with `MARROW_ARCHITECTURE.md` Section 0 (`blood 0.0.12` + `0.0.13` portable subset), and depend strictly on lower tiers (`marrow`, `sim`, `wire`, `pack`). **`refinedstorage` and `jei` have zero horizontal dependency on each other**; recipe transfer exchanges a fixed `64 B` `@repr(C)` `RecipeTransferMsg` over `marrow.channel_hash("marrow:recipe_transfer")`.
+Both packages live at the **Mod tier** (`caps: []` in `package.blood`, zero OS/FFI capabilities in mod code), comply with `MARROW_ARCHITECTURE.md` Section 0 (`blood 0.0.12` + `0.0.13` portable subset), and depend strictly on lower tiers (`marrow`, `sim`, `wire`, `pack`). **`refinedstorage` and `jei` have zero horizontal dependency on each other**; recipe transfer exchanges a fixed `64 B` `@repr(C)` `RecipeTransferMsg` over `marrow.channel_hash("marrow:recipe_transfer")`.
 
 ### 4.1 Package & Engine Manifests (`package.blood` + `marrow.blood`)
 
 ```blood
-// marrow/mods/refinedstorage/package.blood
+// mods/refinedstorage/package.blood
 Package {
     name: "refinedstorage"
     caps: []
-    unloaded: ["marrow/mods/refinedstorage/marrow.blood"]
+    unloaded: ["mods/refinedstorage/marrow.blood"]
     deps: [
         Dep { name: "marrow", caps: [] },
         Dep { name: "sim", caps: [] },
@@ -108,7 +108,7 @@ Package {
 ```
 
 ```blood
-// marrow/mods/refinedstorage/marrow.blood
+// mods/refinedstorage/marrow.blood
 Mod {
     id: "refinedstorage"
     name: "Refined Storage"
@@ -125,7 +125,7 @@ Mod {
 }
 ```
 
-- **`marrow/mods/jei`** uses the exact same `caps: []` `package.blood` (deps: `marrow`, `sim`, `wire`, `pack`) and declares `side: .Client`, `caps: [.Hud, .Input, .Net]`, `hooks: [.ClientTick, .Hud2d, .Input]` in `marrow/mods/jei/marrow.blood`.
+- **`mods/jei`** uses the exact same `caps: []` `package.blood` (deps: `marrow`, `sim`, `wire`, `pack`) and declares `side: .Client`, `caps: [.Hud, .Input, .Net]`, `hooks: [.ClientTick, .Hud2d, .Input]` in `mods/jei/marrow.blood`.
 
 ### 4.2 `StorageLedger`, Priority Buckets & Incremental `DeltaRing` (`ledger.blood`)
 
@@ -282,28 +282,28 @@ priv fn step_rs_megabase_no_alloc(mut state: RsWorldState) {
 - **Zero-Overlap Law:** Disjoint file ownership across all 6 tracks (and disjoint from `WAVE5_CONTENT_BRIDGE.md` Wave 5A files). Only Track `W5-RS-A` edits `workspace.blood`.
 - **Private Blood DB:** Pass `--db C:\Users\Lukem\AppData\Local\Temp\opencode\db-w5-<track>` on Windows (`/tmp/opencode-db-w5-<track>` on POSIX).
 - **Blood-First Tooling:** Zero JS/TS/Bun scripts outside `site/`; asset/recipe baking, headless E2E, PNG snapshot diffing, and benchmarks are 100% pure Blood.
-- **Stop-and-Log Contract:** Log any Marrow SDK/host gap in `docs/ledgers/BLOCKERS.md` (`BLK-XXX`) and any Blood toolchain quirk in `docs/ledgers/BLOOD_FEEDBACK.md` (`BLD-XXX`) immediately without fragile workarounds.
+- **Stop-and-Log Contract:** Log any Marrow SDK/host gap in `site/docs/ledgers/BLOCKERS.md` (`BLK-XXX`) and any Blood toolchain quirk in `site/docs/ledgers/BLOOD_FEEDBACK.md` (`BLD-XXX`) immediately without fragile workarounds.
 
 | Track | Exclusive File Ownership (Disjoint) | Vertical Deliverable (Code + Unit/Property/`@budget` Tests + E2E/Keyframe Contract) |
 |---|---|---|
-| **`W5-RS-A`**<br>*Storage Ledger, Binary Disks & External Views* | `workspace.blood`,<br>`marrow/mods/refinedstorage/{package.blood,marrow.blood,ledger.blood,disk_io.blood,external.blood,tests_ledger.blood}` | `StorageLedger` (Robin-Hood hash, SoA columns, priority CSR buckets, `4,096`-slot `DeltaRing`), all `10` Item/Fluid/Creative Disks & `10` Storage Blocks (`81,000` units/B), `MRSD1` CRC-32C + `DefIdRemap` binary persistence, `sim.StoragePool` `gen`-gated `External Storage`, `@budget(max_heap_allocs: 0)` ledger ops, Conservation + Priority + Crash-Rollback property suites. |
-| **`W5-RS-B`**<br>*Network Graph, Energy, 16-Color Cables, Logistics & Phase 2* | `marrow/mods/refinedstorage/{network.blood,logistics.blood,upgrades.blood,phase2_devices.blood,tests_network.blood}` | Epoch-batched connected-component graph (`sim.ChunkMap` `awake` sleep/wake + 16-color dye isolation), `Controller` `FE` budget (`DefaultEnergyUsage`), `Importer`/`Exporter`/`Interface`, all `10` `Upgrades`, Phase 2 state machines (`Detector`, `Relay`/`Switcher`, `Constructor`/`Destructor`, `Disk Interface`, `Wireless` & cross-dim `Network Transmitter/Receiver`, `Security Manager` ACL), `@budget(max_heap_allocs: 0)` `1,000`-bus tick test. |
-| **`W5-RS-C`**<br>*Iterative Flat-DAG Autocrafting & Parallel Executor* | `marrow/mods/refinedstorage/{pattern.blood,autocraft.blood,executor.blood,tests_autocraft.blood}` | `Pattern` codec (crafting, processing, stonecutter, smithing), iterative flat-DAG `AutocraftSolver` (`O(V+E)` batch folding, 3-color cycle detection, fuzzy/tag/fluid substitutes, reusable catalysts/buckets), parallel multi-`Autocrafter` wave dispatch, external-machine `PendingOutput` `%` tracker, atomic reservation & cancel rollback, `5,000`-step deep tree + adversarial cycle property suite. |
-| **`W5-RS-D`**<br>*1-Draw-Call Grids, Query Parser, Instanced LEDs & Mod Entry* | `marrow/mods/refinedstorage/{lib.blood,query.blood,ui_grid.blood,ui_autocraft.blood,render_leds.blood,tests_ui.blood}` | `@mod`/`#tag`/`$tooltip`/`|`/`-` query parser, client `DeltaRing` consumer + `sim.TrigramIndex`, virtualized 1-draw-call `marrow/ui` screens (`Grid`, `Crafting Grid`, `Pattern Grid`, `Autocrafter Manager`, `Autocrafting Monitor` + pure-Blood layered-DAG tree layout replacing `abego/treelayout`), `HOOK_WORLD_RENDER_INSTANCED` Disk Drive 8-LED / Controller energy / Storage Monitor quads, `"marrow:recipe_transfer"` receiver, `SimHost` tests. |
-| **`W5-RS-E`**<br>*Companion `marrow/mods/jei` `< 1 ms` Overlay & 1-Click Transfer* | `marrow/mods/jei/{package.blood,marrow.blood,graph.blood,overlay.blood,transfer.blood,lib.blood,tests.blood}` | Zero-alloc `.clot` `SECT_RECIPE_GRAPH` (`11`) `by_output`/`by_input` CSR & frozen `sim.TrigramIndex` reader (`< 1 ms` mount), right-docked paginated ingredient grid, left `A` bookmark rail, `R`/`U` recipe & catalyst modal cards, Grid search sync, 1-click `[+]` shift-transfer sender (`Crafting Grid`, `Pattern Grid`, Mekanism/Ender IO machines), `@budget(max_heap_allocs: 0)` `R`/`U`/search tests + `SimHost` tests. |
-| **`W5-RS-F`**<br>*Pure-Blood Asset Baker, Headless E2E, Keyframes & Receipts* | `marrow/cli/cmd_import_rs.blood`,<br>`marrow/e2e/rs_jei_suite.blood`,<br>`marrow/bench/rs_jei_bench.blood`,<br>`marrow/mods/refinedstorage/LICENSE-UPSTREAM.md`,<br>`marrow/mods/jei/LICENSE-UPSTREAM.md` | Pure-Blood `marrow import-rs` asset/recipe baker (verifies pinned SHAs, writes `LICENSE-UPSTREAM.md`, blocks `abego/` & `docs/assets/`, compiles `524` RS2 + vanilla recipes into `SECT_RECIPE_GRAPH`), headless `marrow/agent` E2E suite (happy path: place Controller + Disk Drive + Grid -> JEI `R` -> `[+]` Pattern Grid -> `4096b` autocraft preview/run/complete; failure paths: `401`/`403` auth rejection, corrupt `.bin.tmp` CRC rollback, 3-in-60 trap quarantine, clean exit `0`), real `/screenshot` golden PNG keyframes across `1.7.10`, `1.21.1`, `26.1.2` (`5x` diff verified), and benchmark receipt emitter. |
+| **`W5-RS-A`**<br>*Storage Ledger, Binary Disks & External Views* | `workspace.blood`,<br>`mods/refinedstorage/{package.blood,marrow.blood,ledger.blood,disk_io.blood,external.blood,tests_ledger.blood}` | `StorageLedger` (Robin-Hood hash, SoA columns, priority CSR buckets, `4,096`-slot `DeltaRing`), all `10` Item/Fluid/Creative Disks & `10` Storage Blocks (`81,000` units/B), `MRSD1` CRC-32C + `DefIdRemap` binary persistence, `sim.StoragePool` `gen`-gated `External Storage`, `@budget(max_heap_allocs: 0)` ledger ops, Conservation + Priority + Crash-Rollback property suites. |
+| **`W5-RS-B`**<br>*Network Graph, Energy, 16-Color Cables, Logistics & Phase 2* | `mods/refinedstorage/{network.blood,logistics.blood,upgrades.blood,phase2_devices.blood,tests_network.blood}` | Epoch-batched connected-component graph (`sim.ChunkMap` `awake` sleep/wake + 16-color dye isolation), `Controller` `FE` budget (`DefaultEnergyUsage`), `Importer`/`Exporter`/`Interface`, all `10` `Upgrades`, Phase 2 state machines (`Detector`, `Relay`/`Switcher`, `Constructor`/`Destructor`, `Disk Interface`, `Wireless` & cross-dim `Network Transmitter/Receiver`, `Security Manager` ACL), `@budget(max_heap_allocs: 0)` `1,000`-bus tick test. |
+| **`W5-RS-C`**<br>*Iterative Flat-DAG Autocrafting & Parallel Executor* | `mods/refinedstorage/{pattern.blood,autocraft.blood,executor.blood,tests_autocraft.blood}` | `Pattern` codec (crafting, processing, stonecutter, smithing), iterative flat-DAG `AutocraftSolver` (`O(V+E)` batch folding, 3-color cycle detection, fuzzy/tag/fluid substitutes, reusable catalysts/buckets), parallel multi-`Autocrafter` wave dispatch, external-machine `PendingOutput` `%` tracker, atomic reservation & cancel rollback, `5,000`-step deep tree + adversarial cycle property suite. |
+| **`W5-RS-D`**<br>*1-Draw-Call Grids, Query Parser, Instanced LEDs & Mod Entry* | `mods/refinedstorage/{lib.blood,query.blood,ui_grid.blood,ui_autocraft.blood,render_leds.blood,tests_ui.blood}` | `@mod`/`#tag`/`$tooltip`/`\|`/`-` query parser, client `DeltaRing` consumer + `sim.TrigramIndex`, virtualized 1-draw-call `packages/engine/ui` screens (`Grid`, `Crafting Grid`, `Pattern Grid`, `Autocrafter Manager`, `Autocrafting Monitor` + pure-Blood layered-DAG tree layout replacing `abego/treelayout`), `HOOK_WORLD_RENDER_INSTANCED` Disk Drive 8-LED / Controller energy / Storage Monitor quads, `"marrow:recipe_transfer"` receiver, `SimHost` tests. |
+| **`W5-RS-E`**<br>*Companion `mods/jei` `< 1 ms` Overlay & 1-Click Transfer* | `mods/jei/{package.blood,marrow.blood,graph.blood,overlay.blood,transfer.blood,lib.blood,tests.blood}` | Zero-alloc `.clot` `SECT_RECIPE_GRAPH` (`11`) `by_output`/`by_input` CSR & frozen `sim.TrigramIndex` reader (`< 1 ms` mount), right-docked paginated ingredient grid, left `A` bookmark rail, `R`/`U` recipe & catalyst modal cards, Grid search sync, 1-click `[+]` shift-transfer sender (`Crafting Grid`, `Pattern Grid`, Mekanism/Ender IO machines), `@budget(max_heap_allocs: 0)` `R`/`U`/search tests + `SimHost` tests. |
+| **`W5-RS-F`**<br>*Pure-Blood Asset Baker, Headless E2E, Keyframes & Receipts* | `cli/cmd_import_rs.blood`,<br>`tests/e2e/rs_jei_suite.blood`,<br>`tests/bench/rs_jei_bench.blood`,<br>`mods/refinedstorage/LICENSE-UPSTREAM.md`,<br>`mods/jei/LICENSE-UPSTREAM.md` | Pure-Blood `marrow import-rs` asset/recipe baker (verifies pinned SHAs, writes `LICENSE-UPSTREAM.md`, blocks `abego/` & `docs/assets/`, compiles `524` RS2 + vanilla recipes into `SECT_RECIPE_GRAPH`), headless `packages/agent/agent` E2E suite (happy path: place Controller + Disk Drive + Grid -> JEI `R` -> `[+]` Pattern Grid -> `4096b` autocraft preview/run/complete; failure paths: `401`/`403` auth rejection, corrupt `.bin.tmp` CRC rollback, 3-in-60 trap quarantine, clean exit `0`), real `/screenshot` golden PNG keyframes across `1.7.10`, `1.21.1`, `26.1.2` (`5x` diff verified), and benchmark receipt emitter. |
 
 ---
 
 ## 6. `marrowmc.com` Interactive Demos & Honest Apples-to-Apples Benchmarks
 
-All Marrow measurements in `marrow/bench/receipts/wave5_rs_jei.json` remain `null` (`status: "pending"`) until executed on real hardware (`adais` Windows RTX 5070 Ti + `air` macOS Apple M4 Air) by Track `W5-RS-F` — **never fabricate benchmark numbers.**
+All Marrow measurements in `tests/bench/receipts/wave5_rs_jei.json` remain `null` (`status: "pending"`) until executed on real hardware (`adais` Windows RTX 5070 Ti + `air` macOS Apple M4 Air) by Track `W5-RS-F`. **Never fabricate benchmark numbers.**
 
 ### 6.1 Apples-to-Apples Hardware Receipt Schema (`wave5_rs_jei.json`)
 
 | Benchmark Workload | Legacy Java Baseline (Protocol & Source) | Marrow Blood Architecture | Measured Java Baseline | Measured Marrow (`adais` / `air`) |
 |---|---|---|---:|---:|
-| **1. `100,000`-Unique-Stack Grid Keystroke Search** (`"ench"` -> `"encha"` + sort by Count) | Java RS2 `GridSearchBox` stream filter + `Comparator` sort over `100,000` distinct `ResourceKey` entries (`RS2 #1190` / `#1401`) | Frozen `sim.TrigramIndex` CSR posting-list intersection + warm SoA index + 1-draw-call `72`-cell virtualized `marrow/ui` | `pending` *(JMH harness on `adais`)* | `null` (`pending`, gate `< 50 us`) |
+| **1. `100,000`-Unique-Stack Grid Keystroke Search** (`"ench"` -> `"encha"` + sort by Count) | Java RS2 `GridSearchBox` stream filter + `Comparator` sort over `100,000` distinct `ResourceKey` entries (`RS2 #1190` / `#1401`) | Frozen `sim.TrigramIndex` CSR posting-list intersection + warm SoA index + 1-draw-call `72`-cell virtualized `packages/engine/ui` | `pending` *(JMH harness on `adais`)* | `null` (`pending`, gate `< 50 us`) |
 | **2. `5,000`-Step Deep Nested Autocraft Calculation** (`4096b` Fluid Disk + multi-tier processor/alloy chain from raw ores) | Java RS2 `CraftingCalculatorImpl` + recursive `CraftingTree` (`5,000 ms` `TimeoutableCancellationToken`, `RS2 #1100` / `#1271`) | Iterative flat-DAG `AutocraftSolver` (`O(V+E)` batch-multiplier folding, zero recursion, zero steady-state heap allocs) | `> 5,000,000 us` *(times out in `#1100`/`#1271`; record exact cutoff)* | `null` (`pending`, gate `< 500 us`) |
 | **3. Megabase Logistics Tick** (`1,000` Importers/Exporters + `256` External Storages on `54`-slot chests, `1,000` ticks) | Java RS2 network node ticking + External Storage snapshot diff (`RS2 #1233`; compare `java_blockentity_10k.json` `393.27 us/tick`, `246.2 KB/tick` alloc) | `@budget(max_heap_allocs: 0)` SoA `logistics.blood` + `O(1)` `gen`-gated `StoragePool` view (`0` slot reads on idle chests, `0 B/tick` alloc) | `pending` *(measure on `adais`)* | `null` (`pending`, `0 B/tick` alloc) |
 | **4. JEI Cold-Boot Index & `R`/`U` Lookup** (`352`-mod ATM10-scale `50,000`-recipe graph) | Legacy JEI plugin discovery + `RecipeManager` tag expansion + suffix tree (`19.66 s` startup tax inside `45.80 s` ATM10 boot) | Pre-baked `.clot` `SECT_RECIPE_GRAPH` (`11`) reverse CSR + frozen `sim.TrigramIndex` (`mmap` slice mount, zero runtime JSON parse) | `19,660 ms` startup tax | `null` (`pending`, gate `< 1.0 ms` mount / `< 50 us` `R`/`U`) |

@@ -5,7 +5,7 @@
 
 ---
 
-## 1. Mineflayer Audit — What It Got Right vs. Top 10 Structural Pitfalls
+## 1. Mineflayer Audit - What It Got Right vs. Top 10 Structural Pitfalls
 
 Read-only audit of `PrismarineJS/mineflayer` (`v4.39.0`: ~120 bot/window methods & properties + 45+ core `EventEmitter` events expanding past 85 with entity/scoreboard hooks), `mineflayer-pathfinder`, `mineflayer-collectblock`, and `mineflayer-auto-eat`:
 
@@ -14,16 +14,16 @@ Read-only audit of `PrismarineJS/mineflayer` (`v4.39.0`: ~120 bot/window methods
 - **Unified spatial queries:** `findBlocks`, `blockAt`, and `nearestEntity` locate world targets cleanly without manual chunk decoding.
 - **Composable straight-line scripts:** Sequential actions (`goto -> dig -> openContainer -> transfer -> craft`) keep gameplay E2E tests human-readable.
 
-### 1.2 Top 10 Mineflayer Pitfalls — Killed by In-Process Marrow Architecture
+### 1.2 Top 10 Mineflayer Pitfalls - Killed by In-Process Marrow Architecture
 
 | # | Mineflayer / Ecosystem Pitfall & Upstream Evidence | Root Cause in External JS Packet Bots | First-Principles Marrow Kill |
 |---:|---|---|---|
-| **1** | **Client physics/packet desync & anti-cheat rubber-banding** (`prismarine-physics#67`, `pathfinder#204`, `#348`, `mineflayer#4063`) | Reimplementing Mojang swept-AABB physics in JS drifts on `1.18+` diagonal collisions, velocity-cancel stops, and pillar jumps, causing server teleports and kicks. | **Runs inside real vanilla Minecraft.** Virtual locomotion feeds the live client `KeyboardInput` / `Player.travel` tick (`0` physics divergence) while `marrow/ai` `AStar3D` plans over live chunk voxels. |
+| **1** | **Client physics/packet desync & anti-cheat rubber-banding** (`prismarine-physics#67`, `pathfinder#204`, `#348`, `mineflayer#4063`) | Reimplementing Mojang swept-AABB physics in JS drifts on `1.18+` diagonal collisions, velocity-cancel stops, and pillar jumps, causing server teleports and kicks. | **Runs inside real vanilla Minecraft.** Virtual locomotion feeds the live client `KeyboardInput` / `Player.travel` tick (`0` physics divergence) while `packages/game/ai` `AStar3D` plans over live chunk voxels. |
 | **2** | **`EventEmitter` callback & listener leaks** (`mineflayer#1719` `MaxListenersExceededWarning`) | Unbounded `.on()` / `.once()` closures accumulate across dimension swaps, respawns, and failed waits. | **Zero push callbacks.** Fixed `1,024`-slot monotonic `BotEventRing` (`GET /events?since=<seq>`) + bounded `POST /wait` predicates (`0` listener leaks). |
 | **3** | **`minecraft-data` & protocol version lag** (`mineflayer#3607`) | Every Mojang release alters VarInt packet IDs, chunk palettes, and registries, breaking external bots for months. | **Zero external packet codecs.** Binds directly to vanilla `BuiltInRegistries` + `.clot` `SECT_CONTENT_DEFS` (`10`) via Java 25 `ClassFile` + FFM. |
 | **4** | **`window.clickWindow` races & desynced transaction/state IDs** (`mineflayer#2019`, `#3048`, `auto-eat` vs `pathfinder` livelock) | Overlapping `equip`/`clickWindow` calls from scripts, `auto-eat`, and item pickups race window state IDs, throwing `Server rejected transaction` or wedging `isEating = true`. | **`ScreenSession(screen_id, rev)` CAS safety.** Every slot mutation runs serialized on the tick thread and validates `rev: u32` (`409 Conflict` + fresh snapshot on mismatch; mutex groups prevent held-item livelock). |
 | **5** | **Fragile raw protocol slot numbering across 12+ screens** (`mineflayer#237`) | Slot `9` means main inventory row `0` when closed, chest cell `(0,0)` in `9x3`, and shifted offsets in furnaces/anvils. | **Semantic `(region, index)` addressing** (`hotbar`, `main`, `armor`, `offhand`, `cursor`, `container`, `input`, `fuel`, `output`, `grid`) over `8 B` `ResourceKey`. |
-| **6** | **NBT vs. `1.20.5+` Data Components churn** | Scripts reading damage, enchantments, fluids, or machine tanks break across legacy `CompoundTag` vs. modern `DataComponentMap`. | **Unified `ResourceKey` + `marrow/nbt` SNBT + sorted TLV `MetaReader`** + direct `StoragePool`/machine metadata inspection across all MC versions. |
+| **6** | **NBT vs. `1.20.5+` Data Components churn** | Scripts reading damage, enchantments, fluids, or machine tanks break across legacy `CompoundTag` vs. modern `DataComponentMap`. | **Unified `ResourceKey` + `packages/core/nbt` SNBT + sorted TLV `MetaReader`** + direct `StoragePool`/machine metadata inspection across all MC versions. |
 | **7** | **Zero OpenGL rendering (blind to shaders, 3D meshes & UI)** | Headless TCP bots lack an OpenGL context and cannot verify shaders, instanced conduits/rotors, MSDF text, or UI kit chrome. | **Real OpenGL 3.3–4.6 context:** `GET /screenshot?stage=final\|world\|ui&region=...` + pure-Blood `marrow diff-png` (`5x` diff PNGs). |
 | **8** | **No deterministic video recording** | Web viewers cannot render custom shaders or mod UIs; OS screen recorders steal focus and drop frames on CI GPUs. | **Async triple-PBO `POST /record/start`** in `realtime` (`0` stall) and `fixed_step` (`ClockMode.Step` frame-exact 60 FPS even on heavy 4K shaders). |
 | **9** | **No GPU, MSPT, draw-call, or allocation profiler traces** | Packet bots cannot observe GPU pass nanoseconds, server MSPT, per-mod hook `µs`, active Java `BlockEntity`s, or heap allocations. | **`POST /trace/start` / `/trace/stop`** exports Perfetto / Chrome Trace JSON (`TraceRing` + 8-pass `GL_TIME_ELAPSED` + MSPT/frame p50/p95/p99 + `java_block_entities == 0`). |
@@ -35,11 +35,11 @@ Read-only audit of `PrismarineJS/mineflayer` (`v4.39.0`: ~120 bot/window methods
 
 Applying `anomaly-design` subtraction, Mineflayer's ~120 sprawling methods (`openChest`/`openFurnace`/`openAnvil`/`openDispenser`/`openVillager` -> `open_container`; `toss`/`tossStack` -> `drop`; `activateBlock`/`openBlock` -> `interact`; 45+ events -> 8 typed `BotEvent` kinds) collapse into **34 orthogonal primitives** exposed **1:1** across three surfaces without adding a single new C ABI export (`0` beyond `WAVE5_MASTER_ABI.md`'s locked 10 `marrow_*` functions; host exchange rides `HostFrame`, `CmdRing`, `EventRing`, and `PacketArena` `SYS_CHAN_CONTROL = 0`):
 
-1. **`marrow/agent` Loopback HTTP/1.1 (`127.0.0.1:<port>`, `Bearer <token>`):** `POST /act`, `POST /wait`, `GET /inv`, `GET /inspect`, `GET /find`, `GET /events` (retaining 100% of `WAVE5_MASTER_ABI.md` §7's 27 `/act` discriminants).
-2. **`marrow drive` & `marrow mcp` Native CLI (`marrow/cli`):** `marrow drive <verb> ... [--wait] [--json]` + 10-tool JSON-RPC 2.0 stdio MCP server.
-3. **`marrow.SimHost` (`marrow/sdk/sim_host.blood`):** `< 10 ms` zero-JVM deterministic test harness executing identical `AgentAction` / `WaitPredicate` values in `blood test` at `100,000+ ticks/s`.
+1. **`packages/agent/agent` Loopback HTTP/1.1 (`127.0.0.1:<port>`, `Bearer <token>`):** `POST /act`, `POST /wait`, `GET /inv`, `GET /inspect`, `GET /find`, `GET /events` (retaining 100% of `WAVE5_MASTER_ABI.md` §7's 27 `/act` discriminants).
+2. **`marrow drive` & `marrow mcp` Native CLI (`cli`):** `marrow drive <verb> ... [--wait] [--json]` + 10-tool JSON-RPC 2.0 stdio MCP server.
+3. **`marrow.SimHost` (`packages/sdk/sim_host.blood`):** `< 10 ms` zero-JVM deterministic test harness executing identical `AgentAction` / `WaitPredicate` values in `blood test` at `100,000+ ticks/s`.
 
-### 2.1 Locomotion & Gaze (Zero OS Focus/Cursor Steal, Backed by `marrow/ai`)
+### 2.1 Locomotion & Gaze (Zero OS Focus/Cursor Steal, Backed by `packages/game/ai`)
 
 Virtual inputs populate Marrow's client input mailbox on `SYS_CHAN_CONTROL` (`KeyboardInput` + virtual `yaw`/`pitch`), never calling `glfwSetCursorPos` or stealing OS window focus:
 
@@ -64,7 +64,7 @@ Tech and storage mods pack multiple interactive sub-parts into one block (`4`-in
 | **`attack`** (`POST /act`) | `entity_id: u64` | Swings main hand and dispatches melee attack (`EV_ENTITY_ATTACK` / `attack_entity`) against generational `combat.EntityId` or bridged vanilla entity. |
 | **`find_blocks`** (`GET /find`) | `kind=blocks`, `filter: str` (`id`, `#tag`, `@mod`), `radius?: u32` (`32`, max `128`), `limit?: u32` (`64`) | Scans loaded chunk section palettes in `O(non_air_sections)` (`0` JVM heap allocs); returns nearest `[{pos:[x,y,z], id, state_meta, dist_sq}]`. |
 | **`find_entities`** (`GET /find`) | `kind=entities`, `filter?: str`, `radius?: f32` (`32.0`), `limit?: u32` (`64`) | Queries `ai.SpatialGrid3D` + bridged vanilla entities sorted by `dist_sq`; returns `[{id, type, pos:[x,y,z], hp, max_hp}]`. |
-| **`inspect_block`** (`GET /inspect`) | `pos=x,y,z`, `dim?: i32` | Returns `{id, def_id, state_props, light, sub_boxes:[{idx, label, aabb:[f64;6]}], snbt?, ports:[{face_mask, kind, slots:[{key_bits, id, amount, cap}]}], machine_tlv?}` via `marrow/nbt` + `resource.MetaReader` + `StoragePool`. |
+| **`inspect_block`** (`GET /inspect`) | `pos=x,y,z`, `dim?: i32` | Returns `{id, def_id, state_props, light, sub_boxes:[{idx, label, aabb:[f64;6]}], snbt?, ports:[{face_mask, kind, slots:[{key_bits, id, amount, cap}]}], machine_tlv?}` via `packages/core/nbt` + `resource.MetaReader` + `StoragePool`. |
 | **`inspect_entity`** (`GET /inspect`) | `entity=<u64>` | Returns `{id, type, pos:[f64;3], vel:[f32;3], angles:[f32;2], hp, max_hp, effects:[...], equipment:[...], mount_id, snbt?, meta_tlv?}`. |
 
 ### 2.3 Inventory, Containers, Crafting & NBT (`ScreenSession` Revision Safety)
@@ -122,7 +122,7 @@ pub struct ScreenSession {
 
 Strictly gated on `HOST_FLAG_AGENT` (`--agent`) **and** `HF_PERM_LEVEL >= 2` (returns `403 {"error":"admin_only"}` otherwise):
 - **`fill_blocks {min:[i32;3], max:[i32;3], id:str, state_meta?:u16}`:** Coalesced `CMD_BLOCK_BATCH` (`<= 65,536` voxels/call) + `CMD_DIRTY_CHUNK`.
-- **`load_schematic {path:str, pos:[i32;3], include_air?:bool}`:** Pure-Blood `marrow/schematic` decoder (Sponge `.schem` v2/v3, vanilla `.nbt`, Litematica `.litematic`) mapping palette entries to `.clot` / vanilla block IDs and stamping multi-mod factory arenas in `< 5 ms`.
+- **`load_schematic {path:str, pos:[i32;3], include_air?:bool}`:** Pure-Blood `packages/game/schematic` decoder (Sponge `.schem` v2/v3, vanilla `.nbt`, Litematica `.litematic`) mapping palette entries to `.clot` / vanilla block IDs and stamping multi-mod factory arenas in `< 5 ms`.
 - **`give {id:str, count?:u32, snbt?:str, meta_id?:u32, aux_val?:u64}`** & **`spawn_entity {id:str, pos:[f64;3], yaw?:f32, snbt?:str, meta_id?:u32} -> entity_id`**.
 - **`load_chunk {cx:i32, cz:i32, dim?:i32, ticket?:bool}` / `unload_chunk {cx:i32, cz:i32, dim?:i32}`:** Drives deterministic `HOOK_CHUNK_LOAD` / `HOOK_CHUNK_UNLOAD` (`ChunkMap` `awake` bit) to test chunk-border conduit/cable sleep & wake in place.
 - **`save_world {flush?:bool}` / `reload_world {}`:** Forces `HOOK_WORLD_SAVE` (`.wal` `CRC32C` atomic commit) and reloads `HOOK_WORLD_LOAD` (`DefIdRemap`) to verify zero-loss persistence.
@@ -142,7 +142,7 @@ pub enum CaptureStage {
     Final,
     /// Post-`HOOK_WORLD_POST` 3D world + shader pack output prior to 2D HUD overlays.
     World,
-    /// Isolated `marrow/ui` `RGBA8` layer rendered over transparent (`0x00000000`) clear.
+    /// Isolated `packages/engine/ui` `RGBA8` layer rendered over transparent (`0x00000000`) clear.
     Ui,
 }
 
@@ -193,19 +193,19 @@ pub struct MvidHeader {
 - **`GET /screenshot?stage=final|world|ui&region=x,y,w,h|<ui_id>`:**
   - Rejects pre-splash reads with `503 {"error":"splash_active"}` until `HOST_FLAG_SPLASH_DONE` is set (unless `allow_splash=1`), solving `BLK-007`.
   - `stage=world` reads `gpu.snapshot_fbo` / `main_fbo` immediately after `HOOK_WORLD_POST` (isolating 3D instanced meshes and shaders from HUD clocks); `stage=ui` renders `UiContext` into a transparent scratch FBO; `stage=final` captures the post-`HOOK_HUD_2D` composite target.
-  - `region` crops physical `x,y,w,h` coordinates or the live bounds of a `UiNode` / `Ui.region` ID, and `marrow/image` embeds a PNG `tEXt` `Marrow-Provenance` tag (`mc_ver`, `standalone_vanilla=1`, `clot_hash`, `stage`) enforcing `BLK-010` release verification.
+  - `region` crops physical `x,y,w,h` coordinates or the live bounds of a `UiNode` / `Ui.region` ID, and `packages/core/image` embeds a PNG `tEXt` `Marrow-Provenance` tag (`mc_ver`, `standalone_vanilla=1`, `clot_hash`, `stage`) enforcing `BLK-010` release verification.
 - **`marrow diff-png <actual.png> <golden.png> --out <diff5x.png> [--max-delta 2] [--max-bad-pct 0.05]`:** Pure-Blood PNG decoder/comparator writing a **`5x`-amplified per-channel `min(255, |a - g| * 5)` diff PNG** for human visual review, printing `{match, width, height, bad_pixels, bad_pct, max_delta, rmse}`, and exiting `1` on regression.
 
 ### 3.2 Zero-Stall Headless Video Recording (`/record/start`, `/record/stop`, `/record/status`)
-Synchronous `glReadPixels` (`msys_gl_read_pbo_rgba8`) is ideal for single screenshots but stalls the GPU `3–12 ms/frame` on continuous video. `marrow/sys/c/gl_dispatch.c` adds **28 lines** for `msys_gl_pbo_ring_submit(fbo, pbo, x, y, w, h)` (`glBindBuffer(GL_PIXEL_PACK_BUFFER, pbo)` + `glReadPixels(..., 0)` async DMA kick, `< 15 µs`) and `msys_gl_pbo_ring_harvest(pbo, mut dst)` (`glMapBufferRange(..., GL_MAP_READ_BIT)` two frames later after DMA completion, flipping scanlines into a pre-allocated 4-frame SPSC ring with `0` per-frame heap allocs):
+Synchronous `glReadPixels` (`msys_gl_read_pbo_rgba8`) is ideal for single screenshots but stalls the GPU `3–12 ms/frame` on continuous video. `packages/engine/sys/c/gl_dispatch.c` adds **28 lines** for `msys_gl_pbo_ring_submit(fbo, pbo, x, y, w, h)` (`glBindBuffer(GL_PIXEL_PACK_BUFFER, pbo)` + `glReadPixels(..., 0)` async DMA kick, `< 15 µs`) and `msys_gl_pbo_ring_harvest(pbo, mut dst)` (`glMapBufferRange(..., GL_MAP_READ_BIT)` two frames later after DMA completion, flipping scanlines into a pre-allocated 4-frame SPSC ring with `0` per-frame heap allocs):
 - **`POST /record/start`:** `{path: str, mode?: "realtime"|"fixed_step", fps?: u32 (60), stage?: "final"|"world"|"ui", region?: str, max_frames?: u32 (3600), crf?: u8 (18)} -> {ok: true, job_id, sink: "ffmpeg"|"mvid"|"png_seq"}`.
   - **`mode: "realtime"`:** Runs under `ClockMode.Wall` at `1/fps` cadence; if disk I/O ever lags, increments `dropped_frames` without stalling the render thread.
-  - **`mode: "fixed_step"`:** Switches to `ClockMode.Step` with locked `HF_DT_SEC = 1.0 / fps` (`BloodUbo` `uTime` and UI springs step by exact `1/fps` quanta). Renders and flushes every frame deterministically — **0 dropped frames even on heavy 4K shaders or CI GPUs running at 4 FPS wall-clock**.
+  - **`mode: "fixed_step"`:** Switches to `ClockMode.Step` with locked `HF_DT_SEC = 1.0 / fps` (`BloodUbo` `uTime` and UI springs step by exact `1/fps` quanta). Renders and flushes every frame deterministically, with **0 dropped frames even on heavy 4K shaders or CI GPUs running at 4 FPS wall-clock**.
   - **Dual Encoder Sink:** Background writer probes `ffmpeg` once; when present (`.mp4`/`.webm`), pipes raw `RGBA8` to `ffmpeg -y -f rawvideo -pix_fmt rgba -s WxH -r FPS -i pipe:0 -c:v libx264 -pix_fmt yuv420p -preset ultrafast -crf <crf> <path>`. When `ffmpeg` is absent (or `.mvid` / directory path requested), writes a deterministic **`.mvid` v1 container** (`MvidHeader` + `16 B` `(frame_idx, raw_len, comp_len, crc32c)` frame headers, offline-convertible via `marrow video-export <in.mvid> <out.mp4|dir/>`) or numbered `frame_%06d.png` files.
 - **`GET /record/status` & `POST /record/stop`:** `/record/status` reports `{active, job_id, mode, sink, path, frames_written, dropped_frames, bytes_written, elapsed_ms}`; `/record/stop` harvests remaining `in_flight <= 2` PBO slots, finalizes the file/pipe atomically, restores `ClockMode.Wall`, and returns the verified `BLK-010` capture receipt.
 
 ### 3.3 Full-Stack Perfetto / Chrome Performance Traces (`/trace/start`, `/trace/stop`, `/trace/last`)
-- **Zero-Alloc Flight Recorder + `65,536`-Span Capture Arena:** `marrow/diag` keeps its `512`-slot `TraceRing` always active for crash dumps, and adds an opt-in pre-allocated `1 MiB` `TraceCaptureBuf` (`65,536 × 16 B` `TraceEvent`, `@budget(max_heap_allocs: 0)` during capture) armed via `POST /trace/start {"max_events":65536,"gpu_timers":true}`.
+- **Zero-Alloc Flight Recorder + `65,536`-Span Capture Arena:** `packages/core/diag` keeps its `512`-slot `TraceRing` always active for crash dumps, and adds an opt-in pre-allocated `1 MiB` `TraceCaptureBuf` (`65,536 × 16 B` `TraceEvent`, `@budget(max_heap_allocs: 0)` during capture) armed via `POST /trace/start {"max_events":65536,"gpu_timers":true}`.
 - **8-Pass Non-Stalling GPU Timer Queries (`gl_dispatch.c`):** Generalizes `msys_gl_timer_begin`/`end_ns` into 8 indexed double-buffered `GL_TIME_ELAPSED` pairs (`msys_gl_timer_pass_begin(pass: u32)` / `msys_gl_timer_pass_end_ns(pass: u32)` for `0=shadow, 1=gbuffer, 2=instanced_3d, 3=deferred, 4=translucent, 5=post_bloom, 6=hud_2d, 7=pbo_dma`), read 1 frame later via `GL_QUERY_RESULT_AVAILABLE` (`0` stalls).
 - **Perfetto JSON + Hardware Summary Receipt (`POST /trace/stop` / `GET /trace/last`):** Emits Chrome Trace `traceEvents` across `tid 0` (`Client Frame`), `tid 1` (`Server Tick & Per-Mod Hooks` labeled with `mod_id` + `diag.hook_name`), `tid 2` (`GPU Timer Queries`), and `ph:"C"` counter tracks (`draw_calls`, `instanced_instances`, `particles`, `heap_allocs`, `java_block_entities`), plus a top-level **`summary` block**:
   - `provenance: {mc_version, standalone_vanilla: true, clot_hash, gpu_vendor}` (`BLK-010`)
@@ -243,7 +243,7 @@ marrow drive close-container && marrow drive wait '{"ticks":40}'
 marrow drive trace stop > build/conduit_trace.json
 marrow drive record stop --json
 marrow drive shot build/conduit_actual.png --stage final
-marrow diff-png build/conduit_actual.png marrow/e2e/snapshots/26.1.2/conduit_golden.png \
+marrow diff-png build/conduit_actual.png tests/e2e/snapshots/26.1.2/conduit_golden.png \
   --out build/conduit_diff5x.png --max-delta 2 --max-bad-pct 0.05
 marrow drive act quit
 ```
@@ -295,15 +295,15 @@ pub enum BotJobStatus {
 
 | Track | Exclusive File Ownership | Deliverables & Definition-of-Done Gate |
 |---|---|---|
-| **6B-Bot-1: PBO Video, Timer Queries & Trace Arena** | `marrow/sys/c/gl_dispatch.c`, `marrow/sys/lib.blood`, `marrow/gpu/capture.blood`, `marrow/diag/trace.blood`, `marrow/image/diff.blood` | `AsyncPboRing` (`msys_gl_pbo_ring_*`), 8-pass `msys_gl_timer_pass_*`, `CaptureStage` (`Final\|World\|Ui`), `.mvid` v1 + `ffmpeg` pipe writer, `BLK-010` provenance tags, `65,536`-span `TraceCaptureBuf` + Perfetto `summary` JSON, and pure-Blood `5x` PNG differ (`@budget(max_heap_allocs: 0)` steady-state tests). |
-| **6B-Bot-2: `marrow/agent` Bot Engine** | `marrow/agent/` (`bot_jobs.blood`, `events.blood`, `lib.blood`, `tests.blood`) | `BotJobTable` (`goto` over `ai.AStar3D`, `dig`, `use_item`), 5 `BotJobGroup` mutexes, `ScreenSession(screen_id, rev)` `409` CAS gate, `1,024`-slot `BotEventRing` (`/events`), `/inv`, `/inspect`, `/find`, `/record/{start,stop,status}`, `/trace/{start,stop,last}`, and 12-predicate `POST /wait`. |
-| **6B-Bot-3: `SimHost` 1:1 Bot Parity** | `marrow/sdk/sim_host.blood`, `marrow/sdk/bot_tests.blood` | In-memory execution of all 34 bot primitives (`goto`, `dig`, `interact` sub-boxes, `ScreenSession` `click_slot`/`transfer`/`craft`, `load_schematic`) running full E2E scenarios in `< 10 ms` with `0` JVM startup. |
-| **6B-Bot-4: Standalone Vanilla Host Hooks** | `marrow/host/` (`BotInputBridge.java`, `InspectBridge.java`, `ContainerBridge.java`) | Focus-free `KeyboardInput`/look injection, `VoxelShape` sub-box + SNBT + `java_block_entities` query bridge over `SYS_CHAN_CONTROL`, semantic `AbstractContainerMenu` region mapper, and chunk-ticket / `CMD_BLOCK_BATCH` schematic applier on standalone vanilla `26.1.2` & `1.21.1`. |
-| **6B-Bot-5: `marrow` CLI & Headless E2E** | `marrow/cli/cmd_drive_mcp_dev_install.blood`, `marrow/cli/cmd_diff_video.blood`, `marrow/e2e/` | Ergonomic `marrow drive` verbs (`--wait`), `marrow diff-png`, `marrow video-export`, 10-tool `marrow mcp`, and live headless E2E tests covering `401`/`403`/`409`, `fixed_step` video, Perfetto `java_block_entities == 0`, `BLK-010` golden PNGs, and exit `0`. |
+| **6B-Bot-1: PBO Video, Timer Queries & Trace Arena** | `packages/engine/sys/c/gl_dispatch.c`, `packages/engine/sys/lib.blood`, `packages/engine/gpu/capture.blood`, `packages/core/diag/trace.blood`, `packages/core/image/diff.blood` | `AsyncPboRing` (`msys_gl_pbo_ring_*`), 8-pass `msys_gl_timer_pass_*`, `CaptureStage` (`Final\|World\|Ui`), `.mvid` v1 + `ffmpeg` pipe writer, `BLK-010` provenance tags, `65,536`-span `TraceCaptureBuf` + Perfetto `summary` JSON, and pure-Blood `5x` PNG differ (`@budget(max_heap_allocs: 0)` steady-state tests). |
+| **6B-Bot-2: `packages/agent/agent` Bot Engine** | `packages/agent/agent/` (`bot_jobs.blood`, `events.blood`, `lib.blood`, `tests.blood`) | `BotJobTable` (`goto` over `ai.AStar3D`, `dig`, `use_item`), 5 `BotJobGroup` mutexes, `ScreenSession(screen_id, rev)` `409` CAS gate, `1,024`-slot `BotEventRing` (`/events`), `/inv`, `/inspect`, `/find`, `/record/{start,stop,status}`, `/trace/{start,stop,last}`, and 12-predicate `POST /wait`. |
+| **6B-Bot-3: `SimHost` 1:1 Bot Parity** | `packages/sdk/sim_host.blood`, `packages/sdk/bot_tests.blood` | In-memory execution of all 34 bot primitives (`goto`, `dig`, `interact` sub-boxes, `ScreenSession` `click_slot`/`transfer`/`craft`, `load_schematic`) running full E2E scenarios in `< 10 ms` with `0` JVM startup. |
+| **6B-Bot-4: Standalone Vanilla Host Hooks** | `host/` (`BotInputBridge.java`, `InspectBridge.java`, `ContainerBridge.java`) | Focus-free `KeyboardInput`/look injection, `VoxelShape` sub-box + SNBT + `java_block_entities` query bridge over `SYS_CHAN_CONTROL`, semantic `AbstractContainerMenu` region mapper, and chunk-ticket / `CMD_BLOCK_BATCH` schematic applier on standalone vanilla `26.1.2` & `1.21.1`. |
+| **6B-Bot-5: `marrow` CLI & Headless E2E** | `cli/cmd_drive_mcp_dev_install.blood`, `cli/cmd_diff_video.blood`, `tests/e2e/` | Ergonomic `marrow drive` verbs (`--wait`), `marrow diff-png`, `marrow video-export`, 10-tool `marrow mcp`, and live headless E2E tests covering `401`/`403`/`409`, `fixed_step` video, Perfetto `java_block_entities == 0`, `BLK-010` golden PNGs, and exit `0`. |
 
-### 5.2 Net-New Blood Wishlist Candidates (`docs/ledgers/BLOOD_FEEDBACK.md`, Appending `BLD-030..032`)
+### 5.2 Net-New Blood Wishlist Candidates (`site/docs/ledgers/BLOOD_FEEDBACK.md`, Appending `BLD-030..032`)
 
 *(Complements `WAVE5_MASTER_ABI.md` `BLD-011`, `BLD-018..029` without duplication:)*
-- **`BLD-030` (Medium — `std.sys.Process` streaming pipes):** Add non-blocking child stdin/stdout pipes (`Process.spawn_piped` + bounded `write_all` / `try_wait`) so `marrow/gpu` pipes raw `RGBA8` PBO frames directly into `ffmpeg` in pure Blood with zero C11 pipe helpers.
-- **`BLD-031` (Medium — `@derive(JsonEncode, JsonDecode)` into `std.bytes.Bytes`):** Zero-allocation compile-time JSON codecs for `@repr(C)` / plain Blood structs & tagged enums, retiring manual `push_json_str` and `std.json.Cursor` boilerplate across `marrow/agent` and `marrow mcp`.
-- **`BLD-032` (Low — `std.sync.SpscRing<T>`):** Lock-free single-producer/single-consumer bounded ring buffer in stdlib so render-thread PBO DMA harvests hand off frame buffers to the background `.mvid`/`ffmpeg` writer thread without `Shared.with_mutex` copy overhead (`BLD-009`).
+- **`BLD-030` (Medium - `std.sys.Process` streaming pipes):** Add non-blocking child stdin/stdout pipes (`Process.spawn_piped` + bounded `write_all` / `try_wait`) so `packages/engine/gpu` pipes raw `RGBA8` PBO frames directly into `ffmpeg` in pure Blood with zero C11 pipe helpers.
+- **`BLD-031` (Medium - `@derive(JsonEncode, JsonDecode)` into `std.bytes.Bytes`):** Zero-allocation compile-time JSON codecs for `@repr(C)` / plain Blood structs & tagged enums, retiring manual `push_json_str` and `std.json.Cursor` boilerplate across `packages/agent/agent` and `marrow mcp`.
+- **`BLD-032` (Low - `std.sync.SpscRing<T>`):** Lock-free single-producer/single-consumer bounded ring buffer in stdlib so render-thread PBO DMA harvests hand off frame buffers to the background `.mvid`/`ffmpeg` writer thread without `Shared.with_mutex` copy overhead (`BLD-009`).

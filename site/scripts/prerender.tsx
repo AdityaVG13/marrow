@@ -116,7 +116,7 @@ ${pkgList}
 - RTX 5070 Ti 3440x1440 rd=12 (3440x1421 actual framebuffer): MakeUp UltraFast 665.7 vs 271.4 FPS (2.45x), Complementary Reimagined 473.9 vs 174.2 FPS (2.72x), Complementary Unbound 463.7 vs 166.9 FPS (2.78x), BSL 430.8 vs 196.2 FPS (2.20x).
 - Apple M4 Air 1080p rd=12 (fanless, cool idle): Complementary Reimagined 158.4 vs 57.2 FPS (2.77x); 30/30 top packs run vs Iris 15/30 on macOS OpenGL 4.1. Caveat: on sustained 2560x1664 Mellow, Iris led 77.6 vs 59.9 FPS (0.77x).
 - PrismLauncher startup logs: Bloodstream 1.21.1 (5 JARs) 15.19 s title; Distantly Optimized 26.1.2 (24 JARs + 179 nested) 24.00 s; IE-Expert-GTNH 1.7.10 (146 JARs) 40.19 s FML; ATM10: Sky 1.21.1 (329 JARs) 45.80 s title / 79.36 s in-game; Enigmatica 2: Expert 1.12.2 (271 JARs) 96.12 s.
-- Loader size on disk: marrow-agent.jar 103.1 KiB vs Fabric+API+Iris+Sodium 10.53 MiB vs NeoForge+Iris+Sodium 18.27 MiB.
+- Windows runtime core (`marrow.dll` + `marrow-agent.jar` + `marrow-bridge.jar`): 1.42 MiB (1,487,993 B) vs Fabric + API 6.10 MiB (4.30x smaller) vs NeoForge 14.84 MiB (10.46x smaller).
 
 ## Routes
 - ${ORIGIN}/
