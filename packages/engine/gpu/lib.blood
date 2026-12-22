@@ -9,7 +9,7 @@ namespace gpu
 // - Color snapshot copy to avoid framebuffer feedback loops during composite
 // - Six-level Karis Kawase bloom pyramid (1/2..1/64) and hairline transitions
 //
-// Package declares `caps: []`; all helpers declare `needs { sys.SysC }` (and
+// Package declares `caps: []`; all helpers declare `needs { gl_api.GlDispatch }` (and
 // `std.sys.Fs` only for on-disk program binary caching) without calling `provide`.
 
 /// Primary uniform buffer binding slot for legacy `BloodUbo` shaders.
@@ -180,7 +180,7 @@ pub fn retarget_transition(
     new_pack: u32,
     duration: f32,
     mode: u32,
-) needs { sys.SysC } {
+) {
     if tr.active && new_pack == tr.to_pack && mode == tr.mode {
         return
     }
@@ -268,7 +268,7 @@ priv fn empty_pipeline(cache_dir: str) -> GpuPipeline {
 }
 
 /// Creates an uninitialized offline `GpuPipeline` (`ready = false`) without probing
-/// OpenGL or requiring `sys.SysC`, suitable for dedicated servers and headless mode.
+/// OpenGL or requiring `gl_api.GlDispatch`, suitable for dedicated servers and headless mode.
 pub fn GpuPipeline.offline() -> GpuPipeline {
     empty_pipeline("")
 }
@@ -277,9 +277,9 @@ pub fn GpuPipeline.offline() -> GpuPipeline {
 /// hashes the active vendor string with `xxh64`, and allocates the fullscreen VAO and
 /// `1,792`-byte `BloodUbo` buffer. Returns a non-ready pipeline with `last_error` set
 /// when no OpenGL context is current or required entry points are missing.
-pub fn init_gpu(gl_loader: u64, cache_dir: str) -> GpuPipeline needs { sys.SysC } {
+pub fn init_gpu(gl_loader: u64, cache_dir: str) -> GpuPipeline needs { gl_api.GlDispatch } {
     let gpu: GpuPipeline = empty_pipeline(cache_dir)
-    let rc: i32 = sys.SysC.msys_gl_init(gl_loader)
+    let rc: i32 = gl_api.GlDispatch.init(gl_loader)
     if rc != 0i32 {
         gpu.last_error = if rc == -1i32 {
             "no current OpenGL context"
@@ -290,10 +290,10 @@ pub fn init_gpu(gl_loader: u64, cache_dir: str) -> GpuPipeline needs { sys.SysC 
     }
 
     let info_buf: [u8; 512] = [0u8; 512]
-    let info_len: i32 = sys.SysC.msys_gl_vendor_info(mut info_buf)
+    let info_len: i32 = gl_api.GlDispatch.vendor_info(mut info_buf)
     gpu.vendor_hash = if info_len > 512i32 {
         let big: Vec<u8> = Vec.filled<u8>(info_len.to_u64(), 0u8)
-        let got: i32 = sys.SysC.msys_gl_vendor_info(mut big.view_of_mut())
+        let got: i32 = gl_api.GlDispatch.vendor_info(mut big.view_of_mut())
         if got > 0i32 {
             let n: u64 = std.num.min<u64>(got.to_u64(), big.len())
             std.hash.xxh64(big.view_of()[0u64..n], 0u64)
@@ -306,8 +306,8 @@ pub fn init_gpu(gl_loader: u64, cache_dir: str) -> GpuPipeline needs { sys.SysC 
         std.hash.xxh64("unknown", 0u64)
     }
 
-    gpu.fs_vao = sys.SysC.msys_gl_create_vao()
-    gpu.ubo_buf = sys.SysC.msys_gl_create_buffer(wire.UBO_BYTES, GL_DYNAMIC_DRAW)
+    gpu.fs_vao = gl_api.GlDispatch.create_vao()
+    gpu.ubo_buf = gl_api.GlDispatch.create_buffer(wire.UBO_BYTES, GL_DYNAMIC_DRAW)
     gpu.ready = true
     gpu
 }
@@ -406,7 +406,7 @@ priv fn cstr_to_str(buf: [u8]) -> str {
     std.text.from_utf8_lossy(buf[0u64..end])
 }
 
-priv fn bind_program_defaults(prog: u32) needs { sys.SysC } {
+priv fn bind_program_defaults(prog: u32) needs { gl_api.GlDispatch } {
     if prog == 0u32 {
         return
     }
@@ -414,11 +414,11 @@ priv fn bind_program_defaults(prog: u32) needs { sys.SysC } {
     // bind BloodUbo to slot 7 to stay clear of Minecraft 1.21.1/26.1.2 slots 0..5.
     // `upload_blood_ubo` (for slot 0) and `run_tier_a_composite` keep both slots
     // 0 and 7 populated so shaders expecting either binding read the live UBO.
-    sys.SysC.msys_gl_bind_ubo_block(prog, "BloodUbo", BLOOD_UBO_ALT_SLOT)
+    gl_api.GlDispatch.bind_ubo_block(prog, "BloodUbo", BLOOD_UBO_ALT_SLOT)
     // Default `uReproj` to identity once at load/link time so transition shaders
     // never evaluate against an all-zero matrix when callers skip reprojection.
     let ident: math.M4 = math.m4_identity()
-    sys.SysC.msys_gl_uniform_mat4(prog, "uReproj", false, ident.m)
+    gl_api.GlDispatch.uniform_mat4(prog, "uReproj", false, ident.m)
 }
 
 /// Compiles and links a vertex and fragment GLSL program without reading or writing
@@ -428,13 +428,13 @@ pub fn compile_program_uncached(
     mut gpu: GpuPipeline,
     vsh: str,
     fsh: str,
-) -> u32 needs { sys.SysC } {
+) -> u32 needs { gl_api.GlDispatch } {
     if !gpu.ready {
         gpu.last_error = "OpenGL pipeline is not initialized"
         return 0u32
     }
     let err_buf: [u8; 2048] = [0u8; 2048]
-    let prog: u32 = sys.SysC.msys_gl_compile_program(vsh, fsh, mut err_buf)
+    let prog: u32 = gl_api.GlDispatch.compile_program(vsh, fsh, mut err_buf)
     if prog == 0u32 {
         let msg: str = cstr_to_str(err_buf)
         gpu.last_error = if msg.is_empty() {
@@ -486,7 +486,7 @@ priv fn validate_program_cache_blob(bytes: [u8]) -> Option<u32> {
     .Some(fmt)
 }
 
-priv fn try_load_cached_program(path: str) -> u32 needs { sys.SysC, std.sys.Fs } {
+priv fn try_load_cached_program(path: str) -> u32 needs { gl_api.GlDispatch, std.sys.Fs } {
     let raw: Vec<u8> = try {
         std.sys.Fs.read(path)?
     } catch {
@@ -496,22 +496,22 @@ priv fn try_load_cached_program(path: str) -> u32 needs { sys.SysC, std.sys.Fs }
     let .Some(fmt) = validate_program_cache_blob(bytes) else {
         return 0u32
     }
-    sys.SysC.msys_gl_load_prog_binary(fmt, bytes[CACHE_HEADER_BYTES..bytes.len()])
+    gl_api.GlDispatch.load_prog_binary(fmt, bytes[CACHE_HEADER_BYTES..bytes.len()])
 }
 
 priv fn try_save_cached_program(
     cache_dir: str,
     path: str,
     prog: u32,
-) -> bool needs { sys.SysC, std.sys.Fs } {
+) -> bool needs { gl_api.GlDispatch, std.sys.Fs } {
     let fmt_buf: [u8; 4] = [0u8; 4]
     let empty_probe: Vec<u8> = Vec.new()
-    let need: i64 = sys.SysC.msys_gl_get_prog_binary(prog, mut fmt_buf, mut empty_probe.view_of_mut())
+    let need: i64 = gl_api.GlDispatch.get_prog_binary(prog, mut fmt_buf, mut empty_probe.view_of_mut())
     if need <= 0i64 || need > MAX_PROG_BINARY_BYTES {
         return false
     }
     let bin: Vec<u8> = Vec.filled<u8>(need.to_u64(), 0u8)
-    let written: i64 = sys.SysC.msys_gl_get_prog_binary(prog, mut fmt_buf, mut bin.view_of_mut())
+    let written: i64 = gl_api.GlDispatch.get_prog_binary(prog, mut fmt_buf, mut bin.view_of_mut())
     if written <= 0i64 || written > need {
         return false
     }
@@ -535,7 +535,7 @@ pub fn load_or_compile_program(
     tag: str,
     vsh: str,
     fsh: str,
-) -> u32 needs { sys.SysC, std.sys.Fs } {
+) -> u32 needs { gl_api.GlDispatch, std.sys.Fs } {
     if !gpu.ready {
         gpu.last_error = "OpenGL pipeline is not initialized"
         return 0u32
@@ -570,7 +570,7 @@ pub fn upload_rgba8(
     linear: bool,
     repeat: bool,
     rgba: [u8],
-) -> u32 needs { sys.SysC } {
+) -> u32 needs { gl_api.GlDispatch } {
     let max_u: u32 = MAX_TEX_DIM.to_u32()
     if w == 0u32 || h == 0u32 || w > max_u || h > max_u {
         return 0u32
@@ -583,11 +583,11 @@ pub fn upload_rgba8(
     let wrap: i32 = if repeat { GL_REPEAT } else { GL_CLAMP_TO_EDGE }
     let wi: i32 = w.to_i32()
     let hi: i32 = h.to_i32()
-    let tex: u32 = sys.SysC.msys_gl_create_tex2d(wi, hi, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, filter, wrap)
+    let tex: u32 = gl_api.GlDispatch.create_tex2d(wi, hi, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, filter, wrap)
     if tex == 0u32 {
         return 0u32
     }
-    sys.SysC.msys_gl_upload_tex2d(tex, wi, hi, GL_RGBA, GL_UNSIGNED_BYTE, rgba[0u64..need])
+    gl_api.GlDispatch.upload_tex2d(tex, wi, hi, GL_RGBA, GL_UNSIGNED_BYTE, rgba[0u64..need])
     tex
 }
 
@@ -598,7 +598,7 @@ pub fn upload_png(
     png: [u8],
     linear: bool,
     repeat: bool,
-) -> (u32, u32, u32) needs { sys.SysC } fails { std.Malformed } {
+) -> (u32, u32, u32) needs { gl_api.GlDispatch } fails { std.Malformed } {
     let img: image.RgbaImage = image.decode_png_rgba8(png)?
     let tex: u32 = upload_rgba8(img.width, img.height, linear, repeat, img.pixels.view_of())
     (tex, img.width, img.height)
@@ -619,21 +619,21 @@ priv fn create_color_target(
     internal_fmt: u32,
     fmt: u32,
     ty: u32,
-) -> (u32, u32) needs { sys.SysC } {
-    let tex: u32 = sys.SysC.msys_gl_create_tex2d(w, h, internal_fmt, fmt, ty, GL_LINEAR, GL_CLAMP_TO_EDGE)
+) -> (u32, u32) needs { gl_api.GlDispatch } {
+    let tex: u32 = gl_api.GlDispatch.create_tex2d(w, h, internal_fmt, fmt, ty, GL_LINEAR, GL_CLAMP_TO_EDGE)
     if tex == 0u32 {
         return (0u32, 0u32)
     }
-    let fbo: u32 = sys.SysC.msys_gl_create_fbo(tex, 0u32, 0u32, 0u32)
+    let fbo: u32 = gl_api.GlDispatch.create_fbo(tex, 0u32, 0u32, 0u32)
     if fbo == 0u32 {
-        sys.SysC.msys_gl_delete_tex2d(tex)
+        gl_api.GlDispatch.delete_tex2d(tex)
         return (0u32, 0u32)
     }
     (tex, fbo)
 }
 
-priv fn create_depth_target(w: i32, h: i32) -> (u32, u32) needs { sys.SysC } {
-    let tex: u32 = sys.SysC.msys_gl_create_tex2d(
+priv fn create_depth_target(w: i32, h: i32) -> (u32, u32) needs { gl_api.GlDispatch } {
+    let tex: u32 = gl_api.GlDispatch.create_tex2d(
         w,
         h,
         GL_DEPTH_COMPONENT24,
@@ -643,13 +643,13 @@ priv fn create_depth_target(w: i32, h: i32) -> (u32, u32) needs { sys.SysC } {
         GL_CLAMP_TO_EDGE,
     )
     if tex != 0u32 {
-        let fbo: u32 = sys.SysC.msys_gl_create_fbo(0u32, 0u32, 0u32, tex)
+        let fbo: u32 = gl_api.GlDispatch.create_fbo(0u32, 0u32, 0u32, tex)
         if fbo != 0u32 {
             return (tex, fbo)
         }
-        sys.SysC.msys_gl_delete_tex2d(tex)
+        gl_api.GlDispatch.delete_tex2d(tex)
     }
-    let fb_tex: u32 = sys.SysC.msys_gl_create_tex2d(
+    let fb_tex: u32 = gl_api.GlDispatch.create_tex2d(
         w,
         h,
         GL_DEPTH_COMPONENT,
@@ -661,39 +661,39 @@ priv fn create_depth_target(w: i32, h: i32) -> (u32, u32) needs { sys.SysC } {
     if fb_tex == 0u32 {
         return (0u32, 0u32)
     }
-    let fb_fbo: u32 = sys.SysC.msys_gl_create_fbo(0u32, 0u32, 0u32, fb_tex)
+    let fb_fbo: u32 = gl_api.GlDispatch.create_fbo(0u32, 0u32, 0u32, fb_tex)
     if fb_fbo == 0u32 {
-        sys.SysC.msys_gl_delete_tex2d(fb_tex)
+        gl_api.GlDispatch.delete_tex2d(fb_tex)
         return (0u32, 0u32)
     }
     (fb_tex, fb_fbo)
 }
 
-priv fn destroy_sized_targets(mut gpu: GpuPipeline) needs { sys.SysC } {
-    sys.SysC.msys_gl_delete_fbo(gpu.hdr_fbo)
-    sys.SysC.msys_gl_delete_tex2d(gpu.hdr_tex)
+priv fn destroy_sized_targets(mut gpu: GpuPipeline) needs { gl_api.GlDispatch } {
+    gl_api.GlDispatch.delete_fbo(gpu.hdr_fbo)
+    gl_api.GlDispatch.delete_tex2d(gpu.hdr_tex)
     gpu.hdr_fbo = 0u32
     gpu.hdr_tex = 0u32
 
-    sys.SysC.msys_gl_delete_fbo(gpu.snapshot_fbo)
-    sys.SysC.msys_gl_delete_tex2d(gpu.snapshot_tex)
+    gl_api.GlDispatch.delete_fbo(gpu.snapshot_fbo)
+    gl_api.GlDispatch.delete_tex2d(gpu.snapshot_tex)
     gpu.snapshot_fbo = 0u32
     gpu.snapshot_tex = 0u32
 
     for i in 0..BLOOM_LEVELS {
-        sys.SysC.msys_gl_delete_fbo(gpu.bloom_fbo[i])
-        sys.SysC.msys_gl_delete_tex2d(gpu.bloom_tex[i])
+        gl_api.GlDispatch.delete_fbo(gpu.bloom_fbo[i])
+        gl_api.GlDispatch.delete_tex2d(gpu.bloom_tex[i])
         gpu.bloom_fbo[i] = 0u32
         gpu.bloom_tex[i] = 0u32
     }
 
-    sys.SysC.msys_gl_delete_fbo(gpu.trans_prev_fbo)
-    sys.SysC.msys_gl_delete_tex2d(gpu.trans_prev_tex)
+    gl_api.GlDispatch.delete_fbo(gpu.trans_prev_fbo)
+    gl_api.GlDispatch.delete_tex2d(gpu.trans_prev_tex)
     gpu.trans_prev_fbo = 0u32
     gpu.trans_prev_tex = 0u32
 
-    sys.SysC.msys_gl_delete_fbo(gpu.trans_cur_fbo)
-    sys.SysC.msys_gl_delete_tex2d(gpu.trans_cur_tex)
+    gl_api.GlDispatch.delete_fbo(gpu.trans_cur_fbo)
+    gl_api.GlDispatch.delete_tex2d(gpu.trans_cur_tex)
     gpu.trans_cur_fbo = 0u32
     gpu.trans_cur_tex = 0u32
 
@@ -701,16 +701,16 @@ priv fn destroy_sized_targets(mut gpu: GpuPipeline) needs { sys.SysC } {
     gpu.trans_cur_valid = false
 }
 
-priv fn destroy_depth_target(mut gpu: GpuPipeline) needs { sys.SysC } {
-    sys.SysC.msys_gl_delete_fbo(gpu.depth_fbo)
-    sys.SysC.msys_gl_delete_tex2d(gpu.depth_tex)
+priv fn destroy_depth_target(mut gpu: GpuPipeline) needs { gl_api.GlDispatch } {
+    gl_api.GlDispatch.delete_fbo(gpu.depth_fbo)
+    gl_api.GlDispatch.delete_tex2d(gpu.depth_tex)
     gpu.depth_fbo = 0u32
     gpu.depth_tex = 0u32
 }
 
-priv fn destroy_wrap_target(mut gpu: GpuPipeline) needs { sys.SysC } {
+priv fn destroy_wrap_target(mut gpu: GpuPipeline) needs { gl_api.GlDispatch } {
     // Only delete the wrapper FBO; `wrap_color` and `wrap_depth` belong to the host.
-    sys.SysC.msys_gl_delete_fbo(gpu.wrap_fbo)
+    gl_api.GlDispatch.delete_fbo(gpu.wrap_fbo)
     gpu.wrap_fbo = 0u32
     gpu.wrap_color = 0u32
     gpu.wrap_depth = 0u32
@@ -721,13 +721,13 @@ priv fn ensure_wrap_target(
     main_fbo: u32,
     main_color: u32,
     main_depth: u32,
-) needs { sys.SysC } {
+) needs { gl_api.GlDispatch } {
     if main_fbo == 0u32 && main_color != 0u32 {
         if gpu.wrap_fbo == 0u32 || gpu.wrap_color != main_color || gpu.wrap_depth != main_depth {
             destroy_wrap_target(mut gpu)
-            let wf: u32 = sys.SysC.msys_gl_create_fbo(main_color, 0u32, 0u32, main_depth)
+            let wf: u32 = gl_api.GlDispatch.create_fbo(main_color, 0u32, 0u32, main_depth)
             let final_wf: u32 = if wf == 0u32 && main_depth != 0u32 {
-                sys.SysC.msys_gl_create_fbo(main_color, 0u32, 0u32, 0u32)
+                gl_api.GlDispatch.create_fbo(main_color, 0u32, 0u32, 0u32)
             } else {
                 wf
             }
@@ -755,7 +755,7 @@ pub fn ensure_targets(
     main_color: u32,
     main_depth: u32,
     depth_is_rbo: bool,
-) needs { sys.SysC } {
+) needs { gl_api.GlDispatch } {
     if !gpu.ready || w <= 0i32 || h <= 0i32 || w > MAX_TEX_DIM || h > MAX_TEX_DIM {
         return
     }
@@ -826,15 +826,15 @@ pub fn upload_blood_ubo(
     mut gpu: GpuPipeline,
     ubo_bytes: [u8],
     binding: u32,
-) needs { sys.SysC } {
+) needs { gl_api.GlDispatch } {
     if !gpu.ready || gpu.ubo_buf == 0u32 || ubo_bytes.is_empty() {
         return
     }
     let n: u64 = std.num.min<u64>(ubo_bytes.len(), wire.UBO_BYTES)
-    sys.SysC.msys_gl_update_buffer(gpu.ubo_buf, GL_UNIFORM_BUFFER, 0u64, ubo_bytes[0u64..n])
-    sys.SysC.msys_gl_bind_ubo_base(binding, gpu.ubo_buf, 0u64, wire.UBO_BYTES)
+    gl_api.GlDispatch.update_buffer(gpu.ubo_buf, GL_UNIFORM_BUFFER, 0u64, ubo_bytes[0u64..n])
+    gl_api.GlDispatch.bind_ubo_base(binding, gpu.ubo_buf, 0u64, wire.UBO_BYTES)
     if binding == BLOOD_UBO_SLOT {
-        sys.SysC.msys_gl_bind_ubo_base(BLOOD_UBO_ALT_SLOT, gpu.ubo_buf, 0u64, wire.UBO_BYTES)
+        gl_api.GlDispatch.bind_ubo_base(BLOOD_UBO_ALT_SLOT, gpu.ubo_buf, 0u64, wire.UBO_BYTES)
     }
 }
 
@@ -842,14 +842,14 @@ priv fn run_bloom_pyramid(
     gpu: GpuPipeline,
     bloom_down_prog: u32,
     bloom_up_prog: u32,
-) -> u32 needs { sys.SysC } {
+) -> u32 needs { gl_api.GlDispatch } {
     if bloom_down_prog == 0u32 || bloom_up_prog == 0u32 || gpu.bloom_fbo[0] == 0u32 {
         return 0u32
     }
 
-    sys.SysC.msys_gl_uniform1i(bloom_down_prog, "uHdr", 0i32)
-    sys.SysC.msys_gl_uniform1i(bloom_down_prog, "uColor", 0i32)
-    sys.SysC.msys_gl_use_program(bloom_down_prog)
+    gl_api.GlDispatch.uniform_1i(bloom_down_prog, "uHdr", 0i32)
+    gl_api.GlDispatch.uniform_1i(bloom_down_prog, "uColor", 0i32)
+    gl_api.GlDispatch.use_program(bloom_down_prog)
 
     let top_level: u64 = 0u64
     let built: bool = false
@@ -864,9 +864,9 @@ priv fn run_bloom_pyramid(
         let dst_h: i32 = bloom_dim(gpu.height, i)
         let is_first: f32 = if i == 0u64 { 1.0f32 } else { 0.0f32 }
 
-        sys.SysC.msys_gl_bind_fbo(gpu.bloom_fbo[i], dst_w, dst_h)
-        sys.SysC.msys_gl_bind_tex_unit(0u32, src_tex)
-        sys.SysC.msys_gl_uniform4f(
+        gl_api.GlDispatch.bind_fbo(gpu.bloom_fbo[i], dst_w, dst_h)
+        gl_api.GlDispatch.bind_tex2d(0u32, src_tex)
+        gl_api.GlDispatch.uniform_4f(
             bloom_down_prog,
             "uBloomParams",
             1.0f32 / src_w.to_f32(),
@@ -874,19 +874,19 @@ priv fn run_bloom_pyramid(
             0.0f32,
             is_first,
         )
-        sys.SysC.msys_gl_draw_fullscreen(gpu.fs_vao)
+        gl_api.GlDispatch.draw_fullscreen(gpu.fs_vao)
         top_level = i
         built = true
     }
-    sys.SysC.msys_gl_bind_tex_unit(0u32, 0u32)
+    gl_api.GlDispatch.bind_tex2d(0u32, 0u32)
     if !built {
         return 0u32
     }
 
-    // `msys_gl_save_state` disables `GL_BLEND` (no additive blend entry point in `SysC`),
+    // `GlDispatch.save_state` disables `GL_BLEND`,
     // so use unit weight (`1.0`) for an energy-preserving tent upsample back to level 0.
-    sys.SysC.msys_gl_uniform1i(bloom_up_prog, "uBloom", 4i32)
-    sys.SysC.msys_gl_use_program(bloom_up_prog)
+    gl_api.GlDispatch.uniform_1i(bloom_up_prog, "uBloom", 4i32)
+    gl_api.GlDispatch.use_program(bloom_up_prog)
     let lvl: u64 = top_level
     while lvl > 0u64 {
         let dst: u64 = lvl - 1u64
@@ -895,9 +895,9 @@ priv fn run_bloom_pyramid(
         let dst_w: i32 = bloom_dim(gpu.width, dst)
         let dst_h: i32 = bloom_dim(gpu.height, dst)
 
-        sys.SysC.msys_gl_bind_fbo(gpu.bloom_fbo[dst], dst_w, dst_h)
-        sys.SysC.msys_gl_bind_tex_unit(4u32, gpu.bloom_tex[lvl])
-        sys.SysC.msys_gl_uniform4f(
+        gl_api.GlDispatch.bind_fbo(gpu.bloom_fbo[dst], dst_w, dst_h)
+        gl_api.GlDispatch.bind_tex2d(4u32, gpu.bloom_tex[lvl])
+        gl_api.GlDispatch.uniform_4f(
             bloom_up_prog,
             "uBloomParams",
             1.0f32 / src_w.to_f32(),
@@ -905,15 +905,15 @@ priv fn run_bloom_pyramid(
             0.0f32,
             1.0f32,
         )
-        sys.SysC.msys_gl_draw_fullscreen(gpu.fs_vao)
+        gl_api.GlDispatch.draw_fullscreen(gpu.fs_vao)
         lvl = dst
     }
-    sys.SysC.msys_gl_bind_tex_unit(4u32, 0u32)
+    gl_api.GlDispatch.bind_tex2d(4u32, 0u32)
     gpu.bloom_tex[0]
 }
 
-/// Runs the Tier A universal post-processing chain inside a full `msys_gl_save_state` /
-/// `msys_gl_restore_state` firewall: optional depth-RBO blit, color snapshot copy,
+/// Runs the Tier A universal post-processing chain inside a full `GlDispatch.save_state` /
+/// `GlDispatch.restore_state` firewall: optional depth-RBO blit, color snapshot copy,
 /// composite into `hdr_fbo`, six-level Kawase bloom down/up, final tone-map pass, and
 /// optional hairline transition overlay (skipped when idle with zero `trans_prev` blit).
 ///
@@ -929,7 +929,7 @@ pub fn run_tier_a_composite(
     final_prog: u32,
     trans_prog: u32,
     trans_progress: f32,
-) -> u64 needs { sys.SysC } {
+) -> u64 needs { gl_api.GlDispatch } {
     if !gpu.ready || gpu.width <= 0i32 || gpu.height <= 0i32 || gpu.hdr_fbo == 0u32 {
         return gpu.last_gpu_ns
     }
@@ -944,59 +944,59 @@ pub fn run_tier_a_composite(
     let w: i32 = gpu.width
     let h: i32 = gpu.height
 
-    sys.SysC.msys_gl_save_state()
-    sys.SysC.msys_gl_timer_begin()
+    gl_api.GlDispatch.save_state()
+    gl_api.GlDispatch.timer_begin()
 
     if gpu.ubo_buf != 0u32 {
-        sys.SysC.msys_gl_bind_ubo_base(BLOOD_UBO_SLOT, gpu.ubo_buf, 0u64, wire.UBO_BYTES)
-        sys.SysC.msys_gl_bind_ubo_base(BLOOD_UBO_ALT_SLOT, gpu.ubo_buf, 0u64, wire.UBO_BYTES)
+        gl_api.GlDispatch.bind_ubo_base(BLOOD_UBO_SLOT, gpu.ubo_buf, 0u64, wire.UBO_BYTES)
+        gl_api.GlDispatch.bind_ubo_base(BLOOD_UBO_ALT_SLOT, gpu.ubo_buf, 0u64, wire.UBO_BYTES)
     }
 
     let sample_depth: u32 = if gpu.depth_is_rbo && gpu.depth_fbo != 0u32 && gpu.depth_tex != 0u32 {
-        sys.SysC.msys_gl_blit_depth(target_fbo, gpu.depth_fbo, w, h)
+        gl_api.GlDispatch.blit_depth(target_fbo, gpu.depth_fbo, w, h)
         gpu.depth_tex
     } else {
         main_depth
     }
 
     let sample_color: u32 = if gpu.snapshot_fbo != 0u32 && gpu.snapshot_tex != 0u32 {
-        sys.SysC.msys_gl_blit_color(target_fbo, gpu.snapshot_fbo, w, h, w, h, 0i32)
+        gl_api.GlDispatch.blit_color(target_fbo, gpu.snapshot_fbo, w, h, w, h, 0i32)
         gpu.snapshot_tex
     } else {
         main_color
     }
 
     if composite_prog != 0u32 {
-        sys.SysC.msys_gl_bind_fbo(gpu.hdr_fbo, w, h)
-        sys.SysC.msys_gl_bind_tex_unit(0u32, sample_color)
-        sys.SysC.msys_gl_bind_tex_unit(1u32, sample_depth)
-        sys.SysC.msys_gl_uniform1i(composite_prog, "uColor", 0i32)
-        sys.SysC.msys_gl_uniform1i(composite_prog, "uHdr", 0i32)
-        sys.SysC.msys_gl_uniform1i(composite_prog, "uDepth", 1i32)
-        sys.SysC.msys_gl_use_program(composite_prog)
-        sys.SysC.msys_gl_draw_fullscreen(gpu.fs_vao)
+        gl_api.GlDispatch.bind_fbo(gpu.hdr_fbo, w, h)
+        gl_api.GlDispatch.bind_tex2d(0u32, sample_color)
+        gl_api.GlDispatch.bind_tex2d(1u32, sample_depth)
+        gl_api.GlDispatch.uniform_1i(composite_prog, "uColor", 0i32)
+        gl_api.GlDispatch.uniform_1i(composite_prog, "uHdr", 0i32)
+        gl_api.GlDispatch.uniform_1i(composite_prog, "uDepth", 1i32)
+        gl_api.GlDispatch.use_program(composite_prog)
+        gl_api.GlDispatch.draw_fullscreen(gpu.fs_vao)
     } else if gpu.snapshot_fbo != 0u32 {
-        sys.SysC.msys_gl_blit_color(gpu.snapshot_fbo, gpu.hdr_fbo, w, h, w, h, 0i32)
+        gl_api.GlDispatch.blit_color(gpu.snapshot_fbo, gpu.hdr_fbo, w, h, w, h, 0i32)
     } else {
-        sys.SysC.msys_gl_blit_color(target_fbo, gpu.hdr_fbo, w, h, w, h, 0i32)
+        gl_api.GlDispatch.blit_color(target_fbo, gpu.hdr_fbo, w, h, w, h, 0i32)
     }
 
     // Unbind depth before drawing back into `target_fbo` to avoid attachment feedback loops.
-    sys.SysC.msys_gl_bind_tex_unit(1u32, 0u32)
+    gl_api.GlDispatch.bind_tex2d(1u32, 0u32)
 
     let bloom_tex: u32 = run_bloom_pyramid(gpu, bloom_down_prog, bloom_up_prog)
 
     if final_prog != 0u32 {
-        sys.SysC.msys_gl_bind_fbo(target_fbo, w, h)
-        sys.SysC.msys_gl_bind_tex_unit(0u32, gpu.hdr_tex)
-        sys.SysC.msys_gl_bind_tex_unit(4u32, bloom_tex)
-        sys.SysC.msys_gl_uniform1i(final_prog, "uHdr", 0i32)
-        sys.SysC.msys_gl_uniform1i(final_prog, "uColor", 0i32)
-        sys.SysC.msys_gl_uniform1i(final_prog, "uBloom", 4i32)
-        sys.SysC.msys_gl_use_program(final_prog)
-        sys.SysC.msys_gl_draw_fullscreen(gpu.fs_vao)
+        gl_api.GlDispatch.bind_fbo(target_fbo, w, h)
+        gl_api.GlDispatch.bind_tex2d(0u32, gpu.hdr_tex)
+        gl_api.GlDispatch.bind_tex2d(4u32, bloom_tex)
+        gl_api.GlDispatch.uniform_1i(final_prog, "uHdr", 0i32)
+        gl_api.GlDispatch.uniform_1i(final_prog, "uColor", 0i32)
+        gl_api.GlDispatch.uniform_1i(final_prog, "uBloom", 4i32)
+        gl_api.GlDispatch.use_program(final_prog)
+        gl_api.GlDispatch.draw_fullscreen(gpu.fs_vao)
     } else {
-        sys.SysC.msys_gl_blit_color(gpu.hdr_fbo, target_fbo, w, h, w, h, 0i32)
+        gl_api.GlDispatch.blit_color(gpu.hdr_fbo, target_fbo, w, h, w, h, 0i32)
     }
 
     let p: f32 = math.clamp01(trans_progress)
@@ -1006,29 +1006,29 @@ pub fn run_tier_a_composite(
         && gpu.trans_cur_fbo != 0u32
         && gpu.trans_cur_tex != 0u32
     if transition_active && trans_ready && gpu.trans_prev_valid {
-        sys.SysC.msys_gl_blit_color(target_fbo, gpu.trans_cur_fbo, w, h, w, h, 0i32)
-        sys.SysC.msys_gl_bind_fbo(target_fbo, w, h)
-        sys.SysC.msys_gl_bind_tex_unit(0u32, gpu.trans_prev_tex)
-        sys.SysC.msys_gl_bind_tex_unit(1u32, gpu.trans_cur_tex)
-        sys.SysC.msys_gl_uniform1i(trans_prog, "uPrevFrame", 0i32)
-        sys.SysC.msys_gl_uniform1i(trans_prog, "uCurFrame", 1i32)
-        sys.SysC.msys_gl_use_program(trans_prog)
-        sys.SysC.msys_gl_draw_fullscreen(gpu.fs_vao)
-        sys.SysC.msys_gl_bind_tex_unit(0u32, 0u32)
-        sys.SysC.msys_gl_bind_tex_unit(1u32, 0u32)
+        gl_api.GlDispatch.blit_color(target_fbo, gpu.trans_cur_fbo, w, h, w, h, 0i32)
+        gl_api.GlDispatch.bind_fbo(target_fbo, w, h)
+        gl_api.GlDispatch.bind_tex2d(0u32, gpu.trans_prev_tex)
+        gl_api.GlDispatch.bind_tex2d(1u32, gpu.trans_cur_tex)
+        gl_api.GlDispatch.uniform_1i(trans_prog, "uPrevFrame", 0i32)
+        gl_api.GlDispatch.uniform_1i(trans_prog, "uCurFrame", 1i32)
+        gl_api.GlDispatch.use_program(trans_prog)
+        gl_api.GlDispatch.draw_fullscreen(gpu.fs_vao)
+        gl_api.GlDispatch.bind_tex2d(0u32, 0u32)
+        gl_api.GlDispatch.bind_tex2d(1u32, 0u32)
         // Store the composited mid-sweep frame so `retarget_transition` can swap cleanly.
-        sys.SysC.msys_gl_blit_color(target_fbo, gpu.trans_cur_fbo, w, h, w, h, 0i32)
+        gl_api.GlDispatch.blit_color(target_fbo, gpu.trans_cur_fbo, w, h, w, h, 0i32)
         gpu.trans_cur_valid = true
     } else if transition_active && gpu.trans_prev_fbo != 0u32 {
-        sys.SysC.msys_gl_blit_color(target_fbo, gpu.trans_prev_fbo, w, h, w, h, 0i32)
+        gl_api.GlDispatch.blit_color(target_fbo, gpu.trans_prev_fbo, w, h, w, h, 0i32)
         gpu.trans_prev_valid = true
         gpu.trans_cur_valid = false
     } else {
         gpu.trans_cur_valid = false
     }
 
-    let elapsed_ns: u64 = sys.SysC.msys_gl_timer_end_ns()
-    sys.SysC.msys_gl_restore_state()
+    let elapsed_ns: u64 = gl_api.GlDispatch.timer_end_ns()
+    gl_api.GlDispatch.restore_state()
     gpu.last_gpu_ns = elapsed_ns
     elapsed_ns
 }
@@ -1043,7 +1043,7 @@ pub fn capture_png(
     ry: i32,
     rw: i32,
     rh: i32,
-) -> Vec<u8> needs { sys.SysC } {
+) -> Vec<u8> needs { gl_api.GlDispatch } {
     if !gpu.ready || rx < 0i32 || ry < 0i32 || rw <= 0i32 || rh <= 0i32 || rw > MAX_TEX_DIM || rh > MAX_TEX_DIM {
         return Vec.new()
     }
@@ -1052,7 +1052,7 @@ pub fn capture_png(
         return Vec.new()
     }
     let buf: Vec<u8> = Vec.filled<u8>(byte_len, 0u8)
-    let got: i32 = sys.SysC.msys_gl_read_pbo_rgba8(stage_fbo, rx, ry, rw, rh, mut buf.view_of_mut())
+    let got: i32 = gl_api.GlDispatch.read_pixels_sync(stage_fbo, rx, ry, rw, rh, mut buf.view_of_mut())
     if got < 0i32 || got.to_u64() != byte_len {
         gpu.last_error = "framebuffer RGBA8 readback failed"
         return Vec.new()
@@ -1068,14 +1068,14 @@ pub fn capture_png(
 /// Releases all OpenGL objects owned by `gpu` and resets handles to zero.
 /// Host-owned `wrap_color` and `wrap_depth` handles are cleared without deleting them.
 /// Safe to call multiple times or on a non-ready pipeline.
-pub fn destroy_gpu(mut gpu: GpuPipeline) needs { sys.SysC } {
+pub fn destroy_gpu(mut gpu: GpuPipeline) needs { gl_api.GlDispatch } {
     destroy_wrap_target(mut gpu)
     destroy_depth_target(mut gpu)
     destroy_sized_targets(mut gpu)
 
-    sys.SysC.msys_gl_delete_buffer(gpu.ubo_buf)
+    gl_api.GlDispatch.delete_buffer(gpu.ubo_buf)
     gpu.ubo_buf = 0u32
-    sys.SysC.msys_gl_delete_vao(gpu.fs_vao)
+    gl_api.GlDispatch.delete_vao(gpu.fs_vao)
     gpu.fs_vao = 0u32
 
     gpu.width = 0i32
@@ -1090,10 +1090,10 @@ pub fn destroy_gpu(mut gpu: GpuPipeline) needs { sys.SysC } {
 /// Compiles `VSH_BEAM` / `FSH_BEAM`, binds `BloodUbo` to slot `7`, and allocates the
 /// streaming VBO and instanced VAO for `48 B` `BeamSegment` records.
 /// Returns a non-ready `BeamRenderer` with `last_error` set when GL is unavailable or compilation fails.
-pub fn BeamRenderer.init() -> BeamRenderer needs { sys.SysC } {
+pub fn BeamRenderer.init() -> BeamRenderer needs { gl_api.GlDispatch } {
     let br: BeamRenderer = BeamRenderer.with_capacity(256u64)
     let err_buf: [u8; 2048] = [0u8; 2048]
-    let prog: u32 = sys.SysC.msys_gl_compile_program(VSH_BEAM, FSH_BEAM, mut err_buf)
+    let prog: u32 = gl_api.GlDispatch.compile_program(VSH_BEAM, FSH_BEAM, mut err_buf)
     if prog == 0u32 {
         let msg: str = cstr_to_str(err_buf)
         br.last_error = if msg.is_empty() {
@@ -1103,17 +1103,17 @@ pub fn BeamRenderer.init() -> BeamRenderer needs { sys.SysC } {
         }
         return br
     }
-    sys.SysC.msys_gl_bind_ubo_block(prog, "BloodUbo", BLOOD_UBO_ALT_SLOT)
-    let vbo: u32 = sys.SysC.msys_gl_create_buffer(BEAM_SEGMENT_BYTES * 256u64, GL_STREAM_DRAW)
+    gl_api.GlDispatch.bind_ubo_block(prog, "BloodUbo", BLOOD_UBO_ALT_SLOT)
+    let vbo: u32 = gl_api.GlDispatch.create_buffer(BEAM_SEGMENT_BYTES * 256u64, GL_STREAM_DRAW)
     if vbo == 0u32 {
-        sys.SysC.msys_gl_delete_program(prog)
+        gl_api.GlDispatch.delete_program(prog)
         br.last_error = "failed to allocate beam instance buffer"
         return br
     }
-    let vao: u32 = sys.SysC.msys_gl_create_beam_vao(vbo)
+    let vao: u32 = gl_api.GlDispatch.create_beam_vao(vbo)
     if vao == 0u32 {
-        sys.SysC.msys_gl_delete_buffer(vbo)
-        sys.SysC.msys_gl_delete_program(prog)
+        gl_api.GlDispatch.delete_buffer(vbo)
+        gl_api.GlDispatch.delete_program(prog)
         br.last_error = "failed to create beam vertex array"
         return br
     }
@@ -1136,14 +1136,14 @@ pub fn BeamRenderer.flush(
     w: i32,
     h: i32,
     additive: bool,
-) needs { sys.SysC } {
+) needs { gl_api.GlDispatch } {
     let count: u32 = br.builder.segment_count
     if br.ready && count > 0u32 && br.prog != 0u32 && br.vao != 0u32 && br.inst_vbo != 0u32 {
         let add_flag: u32 = if additive { 1u32 } else { 0u32 }
         if main_fbo != 0u32 {
-            sys.SysC.msys_gl_save_state()
-            sys.SysC.msys_gl_bind_fbo(main_fbo, w, h)
-            sys.SysC.msys_gl_draw_beams_instanced(
+            gl_api.GlDispatch.save_state()
+            gl_api.GlDispatch.bind_fbo(main_fbo, w, h)
+            gl_api.GlDispatch.draw_beams_instanced(
                 br.prog,
                 br.vao,
                 br.inst_vbo,
@@ -1152,9 +1152,9 @@ pub fn BeamRenderer.flush(
                 ubo_buf,
                 add_flag,
             )
-            sys.SysC.msys_gl_restore_state()
+            gl_api.GlDispatch.restore_state()
         } else {
-            sys.SysC.msys_gl_draw_beams_instanced(
+            gl_api.GlDispatch.draw_beams_instanced(
                 br.prog,
                 br.vao,
                 br.inst_vbo,
@@ -1170,12 +1170,12 @@ pub fn BeamRenderer.flush(
 
 /// Releases all OpenGL objects owned by `br` and clears queued segments.
 /// Safe to call multiple times or on an uninitialized `BeamRenderer`.
-pub fn BeamRenderer.destroy(mut br: BeamRenderer) needs { sys.SysC } {
-    sys.SysC.msys_gl_delete_vao(br.vao)
+pub fn BeamRenderer.destroy(mut br: BeamRenderer) needs { gl_api.GlDispatch } {
+    gl_api.GlDispatch.delete_vao(br.vao)
     br.vao = 0u32
-    sys.SysC.msys_gl_delete_buffer(br.inst_vbo)
+    gl_api.GlDispatch.delete_buffer(br.inst_vbo)
     br.inst_vbo = 0u32
-    sys.SysC.msys_gl_delete_program(br.prog)
+    gl_api.GlDispatch.delete_program(br.prog)
     br.prog = 0u32
     br.ready = false
     br.last_error = ""
@@ -1186,10 +1186,10 @@ pub fn BeamRenderer.destroy(mut br: BeamRenderer) needs { sys.SysC } {
 /// slots and samplers (`bind_program_3d`), and allocates the streaming instance
 /// VBO (`64 B` stride) and `12,288 B` `BonePaletteUbo` buffer (slot `6`).
 /// Returns a non-ready `MeshRenderer` with `last_error` set when GL is unavailable or compilation fails.
-pub fn MeshRenderer.init() -> MeshRenderer needs { sys.SysC } {
+pub fn MeshRenderer.init() -> MeshRenderer needs { gl_api.GlDispatch } {
     let mr: MeshRenderer = MeshRenderer.with_capacity(256u64)
     let err_buf: [u8; 2048] = [0u8; 2048]
-    let prog: u32 = sys.SysC.msys_gl_compile_program(VSH_INSTANCED_MESH, FSH_INSTANCED_MESH, mut err_buf)
+    let prog: u32 = gl_api.GlDispatch.compile_program(VSH_INSTANCED_MESH, FSH_INSTANCED_MESH, mut err_buf)
     if prog == 0u32 {
         let msg: str = cstr_to_str(err_buf)
         mr.last_error = if msg.is_empty() {
@@ -1200,16 +1200,16 @@ pub fn MeshRenderer.init() -> MeshRenderer needs { sys.SysC } {
         return mr
     }
     bind_program_3d(prog)
-    let inst_vbo: u32 = sys.SysC.msys_gl_create_buffer(MESH_INSTANCE_BYTES * 256u64, GL_STREAM_DRAW)
+    let inst_vbo: u32 = gl_api.GlDispatch.create_buffer(MESH_INSTANCE_BYTES * 256u64, GL_STREAM_DRAW)
     if inst_vbo == 0u32 {
-        sys.SysC.msys_gl_delete_program(prog)
+        gl_api.GlDispatch.delete_program(prog)
         mr.last_error = "failed to allocate mesh instance buffer"
         return mr
     }
-    let bone_ubo: u32 = sys.SysC.msys_gl_create_buffer(BONE_PALETTE_BYTES, GL_DYNAMIC_DRAW)
+    let bone_ubo: u32 = gl_api.GlDispatch.create_buffer(BONE_PALETTE_BYTES, GL_DYNAMIC_DRAW)
     if bone_ubo == 0u32 {
-        sys.SysC.msys_gl_delete_buffer(inst_vbo)
-        sys.SysC.msys_gl_delete_program(prog)
+        gl_api.GlDispatch.delete_buffer(inst_vbo)
+        gl_api.GlDispatch.delete_program(prog)
         mr.last_error = "failed to allocate bone palette uniform buffer"
         return mr
     }
@@ -1229,7 +1229,7 @@ pub fn MeshRenderer.upload_mesh(
     mut mr: MeshRenderer,
     verts: [u8],
     indices: [u8],
-) -> u32 needs { sys.SysC } {
+) -> u32 needs { gl_api.GlDispatch } {
     if !mr.ready || mr.inst_vbo == 0u32 || verts.len() == 0u64 || indices.len() == 0u64 {
         return 0u32
     }
@@ -1240,24 +1240,24 @@ pub fn MeshRenderer.upload_mesh(
     if idx_count_u64 == 0u64 || idx_count_u64 > 0x7FFF_FFFFu64 {
         return 0u32
     }
-    let vert_vbo: u32 = sys.SysC.msys_gl_create_buffer(verts.len(), GL_STATIC_DRAW)
+    let vert_vbo: u32 = gl_api.GlDispatch.create_buffer(verts.len(), GL_STATIC_DRAW)
     if vert_vbo == 0u32 {
         return 0u32
     }
-    let idx_ebo: u32 = sys.SysC.msys_gl_create_buffer(indices.len(), GL_STATIC_DRAW)
+    let idx_ebo: u32 = gl_api.GlDispatch.create_buffer(indices.len(), GL_STATIC_DRAW)
     if idx_ebo == 0u32 {
-        sys.SysC.msys_gl_delete_buffer(vert_vbo)
+        gl_api.GlDispatch.delete_buffer(vert_vbo)
         return 0u32
     }
-    sys.SysC.msys_gl_save_state()
-    sys.SysC.msys_gl_update_buffer(vert_vbo, GL_ARRAY_BUFFER, 0u64, verts)
-    sys.SysC.msys_gl_update_buffer(idx_ebo, GL_ARRAY_BUFFER, 0u64, indices)
-    sys.SysC.msys_gl_restore_state()
+    gl_api.GlDispatch.save_state()
+    gl_api.GlDispatch.update_buffer(vert_vbo, GL_ARRAY_BUFFER, 0u64, verts)
+    gl_api.GlDispatch.update_buffer(idx_ebo, GL_ARRAY_BUFFER, 0u64, indices)
+    gl_api.GlDispatch.restore_state()
 
-    let vao: u32 = sys.SysC.msys_gl_create_mesh_vao(vert_vbo, idx_ebo, mr.inst_vbo)
+    let vao: u32 = gl_api.GlDispatch.create_mesh_vao(vert_vbo, idx_ebo, mr.inst_vbo)
     if vao == 0u32 {
-        sys.SysC.msys_gl_delete_buffer(idx_ebo)
-        sys.SysC.msys_gl_delete_buffer(vert_vbo)
+        gl_api.GlDispatch.delete_buffer(idx_ebo)
+        gl_api.GlDispatch.delete_buffer(vert_vbo)
         return 0u32
     }
     mr.meshes.push(GpuMesh {
@@ -1271,14 +1271,14 @@ pub fn MeshRenderer.upload_mesh(
 
 /// Uploads up to `BONE_PALETTE_BYTES` (`12,288 B`, `256` affine `mat3x4` bones)
 /// into `mr.bone_ubo` while preserving caller GL state.
-pub fn MeshRenderer.upload_bones(mr: MeshRenderer, bone_bytes: [u8]) needs { sys.SysC } {
+pub fn MeshRenderer.upload_bones(mr: MeshRenderer, bone_bytes: [u8]) needs { gl_api.GlDispatch } {
     if !mr.ready || mr.bone_ubo == 0u32 || bone_bytes.len() == 0u64 {
         return
     }
     let n: u64 = std.num.min<u64>(bone_bytes.len(), BONE_PALETTE_BYTES)
-    sys.SysC.msys_gl_save_state()
-    sys.SysC.msys_gl_update_buffer(mr.bone_ubo, GL_UNIFORM_BUFFER, 0u64, bone_bytes[0u64..n])
-    sys.SysC.msys_gl_restore_state()
+    gl_api.GlDispatch.save_state()
+    gl_api.GlDispatch.update_buffer(mr.bone_ubo, GL_UNIFORM_BUFFER, 0u64, bone_bytes[0u64..n])
+    gl_api.GlDispatch.restore_state()
 }
 
 priv fn draw_mesh_groups(
@@ -1288,7 +1288,7 @@ priv fn draw_mesh_groups(
     atlas_tex: u32,
     mat_lut_tex: u32,
     lightmap_tex: u32,
-) needs { sys.SysC } {
+) needs { gl_api.GlDispatch } {
     let all_bytes: [u8] = mr.batch.bytes.view_of()
     let total_len: u64 = all_bytes.len()
     let mesh_len: u64 = mr.meshes.len()
@@ -1303,7 +1303,7 @@ priv fn draw_mesh_groups(
                 let byte_len: u64 = g.instance_count.to_u64() * MESH_INSTANCE_BYTES
                 if m.vao != 0u32 && m.idx_count > 0u32 && g.byte_offset <= total_len && byte_len <= total_len - g.byte_offset {
                     let slice: [u8] = all_bytes[g.byte_offset .. g.byte_offset + byte_len]
-                    sys.SysC.msys_gl_draw_meshes_instanced(
+                    gl_api.GlDispatch.draw_meshes_instanced(
                         mr.prog,
                         m.vao,
                         m.idx_count,
@@ -1338,15 +1338,15 @@ pub fn MeshRenderer.flush(
     main_fbo: u32,
     w: i32,
     h: i32,
-) needs { sys.SysC } {
+) needs { gl_api.GlDispatch } {
     if mr.ready && mr.batch.count > 0u32 && mr.prog != 0u32 && mr.inst_vbo != 0u32 {
         let _ = mr.batch.group()
         let bone_buf: u32 = if bone_ubo_buf != 0u32 { bone_ubo_buf } else { mr.bone_ubo }
         if main_fbo != 0u32 {
-            sys.SysC.msys_gl_save_state()
-            sys.SysC.msys_gl_bind_fbo(main_fbo, w, h)
+            gl_api.GlDispatch.save_state()
+            gl_api.GlDispatch.bind_fbo(main_fbo, w, h)
             draw_mesh_groups(mr, ubo_buf, bone_buf, atlas_tex, mat_lut_tex, lightmap_tex)
-            sys.SysC.msys_gl_restore_state()
+            gl_api.GlDispatch.restore_state()
         } else {
             draw_mesh_groups(mr, ubo_buf, bone_buf, atlas_tex, mat_lut_tex, lightmap_tex)
         }
@@ -1356,22 +1356,22 @@ pub fn MeshRenderer.flush(
 
 /// Releases all OpenGL objects owned by `mr` (including every uploaded mesh)
 /// and clears queued instances. Safe to call multiple times or when uninitialized.
-pub fn MeshRenderer.destroy(mut mr: MeshRenderer) needs { sys.SysC } {
+pub fn MeshRenderer.destroy(mut mr: MeshRenderer) needs { gl_api.GlDispatch } {
     let i: u64 = 0u64
     let n: u64 = mr.meshes.len()
     while i < n {
         let m: GpuMesh = mr.meshes[i]
-        sys.SysC.msys_gl_delete_vao(m.vao)
-        sys.SysC.msys_gl_delete_buffer(m.vert_vbo)
-        sys.SysC.msys_gl_delete_buffer(m.idx_ebo)
+        gl_api.GlDispatch.delete_vao(m.vao)
+        gl_api.GlDispatch.delete_buffer(m.vert_vbo)
+        gl_api.GlDispatch.delete_buffer(m.idx_ebo)
         i += 1u64
     }
     mr.meshes.clear()
-    sys.SysC.msys_gl_delete_buffer(mr.inst_vbo)
+    gl_api.GlDispatch.delete_buffer(mr.inst_vbo)
     mr.inst_vbo = 0u32
-    sys.SysC.msys_gl_delete_buffer(mr.bone_ubo)
+    gl_api.GlDispatch.delete_buffer(mr.bone_ubo)
     mr.bone_ubo = 0u32
-    sys.SysC.msys_gl_delete_program(mr.prog)
+    gl_api.GlDispatch.delete_program(mr.prog)
     mr.prog = 0u32
     mr.ready = false
     mr.last_error = ""
@@ -1382,10 +1382,10 @@ pub fn MeshRenderer.destroy(mut mr: MeshRenderer) needs { sys.SysC } {
 /// `uAtlas` (unit `0`), sets `uParticleAtlasGrid` to `1x1`, and allocates the
 /// streaming VBO and instanced VAO for `32 B` `ParticleInstance` records.
 /// Returns a non-ready `ParticleRenderer` with `last_error` set when GL is unavailable or compilation fails.
-pub fn ParticleRenderer.init() -> ParticleRenderer needs { sys.SysC } {
+pub fn ParticleRenderer.init() -> ParticleRenderer needs { gl_api.GlDispatch } {
     let pr: ParticleRenderer = ParticleRenderer.with_capacity(1024u64)
     let err_buf: [u8; 2048] = [0u8; 2048]
-    let prog: u32 = sys.SysC.msys_gl_compile_program(VSH_PARTICLE, FSH_PARTICLE, mut err_buf)
+    let prog: u32 = gl_api.GlDispatch.compile_program(VSH_PARTICLE, FSH_PARTICLE, mut err_buf)
     if prog == 0u32 {
         let msg: str = cstr_to_str(err_buf)
         pr.last_error = if msg.is_empty() {
@@ -1396,17 +1396,17 @@ pub fn ParticleRenderer.init() -> ParticleRenderer needs { sys.SysC } {
         return pr
     }
     bind_program_3d(prog)
-    sys.SysC.msys_gl_uniform4f(prog, "uParticleAtlasGrid", 1.0f32, 1.0f32, 0.0f32, 0.0f32)
-    let vbo: u32 = sys.SysC.msys_gl_create_buffer(PARTICLE_INSTANCE_BYTES * 1024u64, GL_STREAM_DRAW)
+    gl_api.GlDispatch.uniform_4f(prog, "uParticleAtlasGrid", 1.0f32, 1.0f32, 0.0f32, 0.0f32)
+    let vbo: u32 = gl_api.GlDispatch.create_buffer(PARTICLE_INSTANCE_BYTES * 1024u64, GL_STREAM_DRAW)
     if vbo == 0u32 {
-        sys.SysC.msys_gl_delete_program(prog)
+        gl_api.GlDispatch.delete_program(prog)
         pr.last_error = "failed to allocate particle instance buffer"
         return pr
     }
-    let vao: u32 = sys.SysC.msys_gl_create_particle_vao(vbo)
+    let vao: u32 = gl_api.GlDispatch.create_particle_vao(vbo)
     if vao == 0u32 {
-        sys.SysC.msys_gl_delete_buffer(vbo)
-        sys.SysC.msys_gl_delete_program(prog)
+        gl_api.GlDispatch.delete_buffer(vbo)
+        gl_api.GlDispatch.delete_program(prog)
         pr.last_error = "failed to create particle vertex array"
         return pr
     }
@@ -1433,14 +1433,14 @@ pub fn ParticleRenderer.flush_bucket(
     main_fbo: u32,
     w: i32,
     h: i32,
-) needs { sys.SysC } {
+) needs { gl_api.GlDispatch } {
     if !pr.ready || count == 0u32 || data.len() < PARTICLE_INSTANCE_BYTES || pr.prog == 0u32 || pr.vao == 0u32 || pr.inst_vbo == 0u32 {
         return
     }
     if pr.grid_dirty {
         let cols: u32 = if pr.atlas_cols > 0u32 { pr.atlas_cols } else { 1u32 }
         let rows: u32 = if pr.atlas_rows > 0u32 { pr.atlas_rows } else { 1u32 }
-        sys.SysC.msys_gl_uniform4f(
+        gl_api.GlDispatch.uniform_4f(
             pr.prog,
             "uParticleAtlasGrid",
             cols.to_f32(),
@@ -1451,9 +1451,9 @@ pub fn ParticleRenderer.flush_bucket(
         pr.grid_dirty = false
     }
     if main_fbo != 0u32 {
-        sys.SysC.msys_gl_save_state()
-        sys.SysC.msys_gl_bind_fbo(main_fbo, w, h)
-        sys.SysC.msys_gl_draw_particles_instanced(
+        gl_api.GlDispatch.save_state()
+        gl_api.GlDispatch.bind_fbo(main_fbo, w, h)
+        gl_api.GlDispatch.draw_particles_instanced(
             pr.prog,
             pr.vao,
             pr.inst_vbo,
@@ -1463,9 +1463,9 @@ pub fn ParticleRenderer.flush_bucket(
             atlas_tex,
             blend_mode,
         )
-        sys.SysC.msys_gl_restore_state()
+        gl_api.GlDispatch.restore_state()
     } else {
-        sys.SysC.msys_gl_draw_particles_instanced(
+        gl_api.GlDispatch.draw_particles_instanced(
             pr.prog,
             pr.vao,
             pr.inst_vbo,
@@ -1480,12 +1480,12 @@ pub fn ParticleRenderer.flush_bucket(
 
 /// Releases all OpenGL objects owned by `pr` and clears its staging buffer.
 /// Safe to call multiple times or on an uninitialized `ParticleRenderer`.
-pub fn ParticleRenderer.destroy(mut pr: ParticleRenderer) needs { sys.SysC } {
-    sys.SysC.msys_gl_delete_vao(pr.vao)
+pub fn ParticleRenderer.destroy(mut pr: ParticleRenderer) needs { gl_api.GlDispatch } {
+    gl_api.GlDispatch.delete_vao(pr.vao)
     pr.vao = 0u32
-    sys.SysC.msys_gl_delete_buffer(pr.inst_vbo)
+    gl_api.GlDispatch.delete_buffer(pr.inst_vbo)
     pr.inst_vbo = 0u32
-    sys.SysC.msys_gl_delete_program(pr.prog)
+    gl_api.GlDispatch.delete_program(pr.prog)
     pr.prog = 0u32
     pr.ready = false
     pr.last_error = ""
@@ -1497,10 +1497,10 @@ pub fn ParticleRenderer.destroy(mut pr: ParticleRenderer) needs { sys.SysC } {
 /// and `uAtlas` (unit `0`), sets `uChunkAtlasGrid` to `1x1`, and pre-sizes the
 /// section index for `64` resident sections. Returns a non-ready `ChunkRenderer`
 /// with `last_error` set when GL is unavailable or compilation fails.
-pub fn ChunkRenderer.init() -> ChunkRenderer needs { sys.SysC } {
+pub fn ChunkRenderer.init() -> ChunkRenderer needs { gl_api.GlDispatch } {
     let cr: ChunkRenderer = ChunkRenderer.with_capacity(64u64)
     let err_buf: [u8; 2048] = [0u8; 2048]
-    let prog: u32 = sys.SysC.msys_gl_compile_program(VSH_CHUNK_QUAD, FSH_CHUNK_QUAD, mut err_buf)
+    let prog: u32 = gl_api.GlDispatch.compile_program(VSH_CHUNK_QUAD, FSH_CHUNK_QUAD, mut err_buf)
     if prog == 0u32 {
         let msg: str = cstr_to_str(err_buf)
         cr.last_error = if msg.is_empty() {
@@ -1511,7 +1511,7 @@ pub fn ChunkRenderer.init() -> ChunkRenderer needs { sys.SysC } {
         return cr
     }
     bind_program_3d(prog)
-    sys.SysC.msys_gl_uniform4f(prog, "uChunkAtlasGrid", 1.0f32, 1.0f32, 0.0f32, 0.0f32)
+    gl_api.GlDispatch.uniform_4f(prog, "uChunkAtlasGrid", 1.0f32, 1.0f32, 0.0f32, 0.0f32)
     cr.prog = prog
     cr.ready = true
     cr.grid_dirty = false
@@ -1531,7 +1531,7 @@ pub fn ChunkRenderer.upload_section(
     sy: i32,
     sz: i32,
     quads: [u8],
-) -> u32 needs { sys.SysC } {
+) -> u32 needs { gl_api.GlDispatch } {
     if !cr.ready || cr.prog == 0u32 {
         return 0u32
     }
@@ -1551,9 +1551,9 @@ pub fn ChunkRenderer.upload_section(
     let existing: Option<GpuChunkSection> = cr.get_section(sx, sy, sz)
     if existing is .Some(prev) {
         if prev.vbo != 0u32 && prev.vao != 0u32 && quads.len() <= prev.byte_capacity {
-            sys.SysC.msys_gl_save_state()
-            sys.SysC.msys_gl_update_buffer(prev.vbo, GL_ARRAY_BUFFER, 0u64, quads)
-            sys.SysC.msys_gl_restore_state()
+            gl_api.GlDispatch.save_state()
+            gl_api.GlDispatch.update_buffer(prev.vbo, GL_ARRAY_BUFFER, 0u64, quads)
+            gl_api.GlDispatch.restore_state()
             return chunk_upsert_slot(mut cr, GpuChunkSection {
                 sx: sx,
                 sy: sy,
@@ -1567,22 +1567,22 @@ pub fn ChunkRenderer.upload_section(
         }
     }
 
-    let vbo: u32 = sys.SysC.msys_gl_create_buffer(quads.len(), GL_STATIC_DRAW)
+    let vbo: u32 = gl_api.GlDispatch.create_buffer(quads.len(), GL_STATIC_DRAW)
     if vbo == 0u32 {
         return 0u32
     }
-    sys.SysC.msys_gl_save_state()
-    sys.SysC.msys_gl_update_buffer(vbo, GL_ARRAY_BUFFER, 0u64, quads)
-    sys.SysC.msys_gl_restore_state()
+    gl_api.GlDispatch.save_state()
+    gl_api.GlDispatch.update_buffer(vbo, GL_ARRAY_BUFFER, 0u64, quads)
+    gl_api.GlDispatch.restore_state()
 
-    let vao: u32 = sys.SysC.msys_gl_create_chunk_vao(vbo)
+    let vao: u32 = gl_api.GlDispatch.create_chunk_vao(vbo)
     if vao == 0u32 {
-        sys.SysC.msys_gl_delete_buffer(vbo)
+        gl_api.GlDispatch.delete_buffer(vbo)
         return 0u32
     }
     if existing is .Some(prev) {
-        sys.SysC.msys_gl_delete_vao(prev.vao)
-        sys.SysC.msys_gl_delete_buffer(prev.vbo)
+        gl_api.GlDispatch.delete_vao(prev.vao)
+        gl_api.GlDispatch.delete_buffer(prev.vbo)
     }
     chunk_upsert_slot(mut cr, GpuChunkSection {
         sx: sx,
@@ -1614,7 +1614,7 @@ pub fn ChunkRenderer.draw_section(
     main_fbo: u32,
     w: i32,
     h: i32,
-) needs { sys.SysC } {
+) needs { gl_api.GlDispatch } {
     if !cr.ready || cr.prog == 0u32 || pass > CHUNK_PASS_TRANSLUCENT {
         return
     }
@@ -1629,7 +1629,7 @@ pub fn ChunkRenderer.draw_section(
     if cr.grid_dirty {
         let cols: u32 = if cr.atlas_cols > 0u32 { cr.atlas_cols } else { 1u32 }
         let rows: u32 = if cr.atlas_rows > 0u32 { cr.atlas_rows } else { 1u32 }
-        sys.SysC.msys_gl_uniform4f(
+        gl_api.GlDispatch.uniform_4f(
             cr.prog,
             "uChunkAtlasGrid",
             cols.to_f32(),
@@ -1641,9 +1641,9 @@ pub fn ChunkRenderer.draw_section(
     }
     let origin: [f32; 3] = chunk_section_origin_rel(sx, sy, sz, cam_pos)
     if main_fbo != 0u32 {
-        sys.SysC.msys_gl_save_state()
-        sys.SysC.msys_gl_bind_fbo(main_fbo, w, h)
-        sys.SysC.msys_gl_draw_chunk_quads(
+        gl_api.GlDispatch.save_state()
+        gl_api.GlDispatch.bind_fbo(main_fbo, w, h)
+        gl_api.GlDispatch.draw_chunk_quads(
             cr.prog,
             sec.vao,
             sec.quad_count,
@@ -1654,9 +1654,9 @@ pub fn ChunkRenderer.draw_section(
             origin[2],
             pass,
         )
-        sys.SysC.msys_gl_restore_state()
+        gl_api.GlDispatch.restore_state()
     } else {
-        sys.SysC.msys_gl_draw_chunk_quads(
+        gl_api.GlDispatch.draw_chunk_quads(
             cr.prog,
             sec.vao,
             sec.quad_count,
@@ -1677,10 +1677,10 @@ pub fn ChunkRenderer.remove_section(
     sx: i32,
     sy: i32,
     sz: i32,
-) -> bool needs { sys.SysC } {
+) -> bool needs { gl_api.GlDispatch } {
     if chunk_remove_slot(mut cr, sx, sy, sz) is .Some(sec) {
-        sys.SysC.msys_gl_delete_vao(sec.vao)
-        sys.SysC.msys_gl_delete_buffer(sec.vbo)
+        gl_api.GlDispatch.delete_vao(sec.vao)
+        gl_api.GlDispatch.delete_buffer(sec.vbo)
         true
     } else {
         false
@@ -1689,14 +1689,14 @@ pub fn ChunkRenderer.remove_section(
 
 /// Releases all OpenGL objects owned by `cr` (including every uploaded section)
 /// and clears its slot table. Safe to call multiple times or when uninitialized.
-pub fn ChunkRenderer.destroy(mut cr: ChunkRenderer) needs { sys.SysC } {
+pub fn ChunkRenderer.destroy(mut cr: ChunkRenderer) needs { gl_api.GlDispatch } {
     let i: u64 = 0u64
     let n: u64 = cr.sections.len()
     while i < n {
         let sec: GpuChunkSection = cr.sections[i]
         if sec.alive {
-            sys.SysC.msys_gl_delete_vao(sec.vao)
-            sys.SysC.msys_gl_delete_buffer(sec.vbo)
+            gl_api.GlDispatch.delete_vao(sec.vao)
+            gl_api.GlDispatch.delete_buffer(sec.vbo)
         }
         i += 1u64
     }
@@ -1704,7 +1704,7 @@ pub fn ChunkRenderer.destroy(mut cr: ChunkRenderer) needs { sys.SysC } {
     cr.free_slots.clear()
     cr.buckets.clear()
     cr.live_count = 0u32
-    sys.SysC.msys_gl_delete_program(cr.prog)
+    gl_api.GlDispatch.delete_program(cr.prog)
     cr.prog = 0u32
     cr.ready = false
     cr.last_error = ""

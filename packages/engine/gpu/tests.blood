@@ -4,6 +4,14 @@ priv fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
     std.f32.abs(a - b) <= eps
 }
 
+priv fn mock_gl_no_context() -> std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> {
+    let s: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_uninitialized(0u32)
+    std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut st: gl_api.MockGlState| {
+        st.init_error = -1i32
+    })
+    s
+}
+
 test "transition default, instant mode, and zero-duration clamp" {
     let tr: TransitionState = TransitionState.new()
     assert !tr.active
@@ -70,7 +78,8 @@ test "transition cubic-out easing and completion" {
 }
 
 test "retarget_transition swaps handles mid-sweep without stale double swap" {
-    provide { sys.SysC } {
+    let s: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = mock_gl_no_context()
+    provide { gl_api.MockGlDispatch(s) } {
         let g: GpuPipeline = init_gpu(0u64, "")
         g.trans_prev_tex = 10u32
         g.trans_prev_fbo = 11u32
@@ -123,6 +132,7 @@ test "retarget_transition swaps handles mid-sweep without stale double swap" {
         assert g.trans_prev_tex == 20u32
         assert g.trans_cur_tex == 10u32
     }
+    gl_api.mock_gl_close(move s)
 }
 
 test "program_cache_path determinism, sensitivity, and tag sanitization" {
@@ -160,7 +170,8 @@ test "program_cache_path determinism, sensitivity, and tag sanitization" {
 }
 
 test "init_gpu fails safely without GL context and guards no-op cleanly" {
-    provide { sys.SysC } {
+    let s: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = mock_gl_no_context()
+    provide { gl_api.MockGlDispatch(s) } {
         let g: GpuPipeline = init_gpu(0u64, "")
         assert !g.ready
         assert g.vendor_hash == 0u64
@@ -222,10 +233,12 @@ test "init_gpu fails safely without GL context and guards no-op cleanly" {
         cr.destroy()
         assert !cr.ready
     }
+    gl_api.mock_gl_close(move s)
 }
 
 test "capture_png guards invalid dims and non-ready pipeline" {
-    provide { sys.SysC } {
+    let s: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = mock_gl_no_context()
+    provide { gl_api.MockGlDispatch(s) } {
         let g: GpuPipeline = init_gpu(0u64, "")
         assert capture_png(mut g, 0u32, 0i32, 0i32, 0i32, 0i32).is_empty()
         assert capture_png(mut g, 0u32, 0i32, 0i32, -4i32, 16i32).is_empty()
@@ -243,6 +256,70 @@ test "capture_png guards invalid dims and non-ready pipeline" {
         assert capture_png(mut g, 0u32, 0i32, 0i32, 2i32, 2i32).is_empty()
         assert !g.last_error.is_empty()
     }
+    gl_api.mock_gl_close(move s)
+}
+
+
+test "init_gpu and destroy_gpu run cleanly under ready MockGlDispatch" {
+    let s: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_uninitialized(gl_api.GL_CAP_ALL)
+    provide { gl_api.MockGlDispatch(s) } {
+        let g: GpuPipeline = init_gpu(0u64, "")
+        assert g.ready
+        assert g.vendor_hash != 0u64
+        assert g.fs_vao != 0u32
+        assert g.ubo_buf != 0u32
+        assert g.last_error.is_empty()
+
+        let prog: u32 = compile_program_uncached(mut g, VSH_TERRAIN_REGION, FSH_TERRAIN_REGION)
+        assert prog != 0u32
+        bind_program_3d(prog)
+        gl_api.GlDispatch.delete_program(prog)
+
+        let px: [u8; 4] = [255u8, 128u8, 64u8, 255u8]
+        let tex: u32 = upload_rgba8(1u32, 1u32, false, false, px)
+        assert tex != 0u32
+        gl_api.GlDispatch.delete_tex2d(tex)
+
+        let cr: ChunkRenderer = ChunkRenderer.init()
+        assert cr.ready
+        cr.destroy()
+        assert !cr.ready
+
+        let br: BeamRenderer = BeamRenderer.init()
+        assert br.ready
+        BeamRenderer.destroy(mut br)
+        assert !br.ready
+
+        let mr: MeshRenderer = MeshRenderer.init()
+        assert mr.ready
+        MeshRenderer.destroy(mut mr)
+        assert !mr.ready
+
+        let pr: ParticleRenderer = ParticleRenderer.init()
+        assert pr.ready
+        ParticleRenderer.destroy(mut pr)
+        assert !pr.ready
+
+        let hf: HudFbo = HudFbo.new()
+        assert HudFbo.ensure_size(mut hf, 64i32, 64i32)
+        HudFbo.destroy_gpu(mut hf)
+
+        let mdi: MdiTerrainPipeline = MdiTerrainPipeline.new()
+        assert MdiTerrainPipeline.init_gpu(mut mdi, 16u32)
+        let _slot: u8 = MdiTerrainPipeline.begin_frame(mut mdi)
+        let _next: u8 = MdiTerrainPipeline.end_frame(mut mdi)
+        MdiTerrainPipeline.destroy_gpu(mut mdi)
+
+        let ib: IconBaker = IconBaker.new()
+        assert IconBaker.init_gpu(mut ib)
+        IconBaker.destroy_gpu(mut ib)
+
+        destroy_gpu(mut g)
+        destroy_gpu(mut g)
+        assert !g.ready
+    }
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
 }
 
 @budget(max_heap_allocs: 0)
@@ -310,7 +387,7 @@ test "bloom_dim scales 1/2..1/64 and clamps at 1" {
     assert bloom_dim(3i32, 5u64) == 1i32
 }
 
-test "GpuPipeline.offline returns zeroed non-ready pipeline without SysC" {
+test "GpuPipeline.offline returns zeroed non-ready pipeline without GlDispatch" {
     let g: GpuPipeline = GpuPipeline.offline()
     assert !g.ready
     assert g.vendor_hash == 0u64
@@ -1577,4 +1654,39 @@ test "3D shader polish contracts: mesh lighting, beam radial vUv.y, particle add
     assert FSH_PARTICLE.contains("if (vBlend == 0u && col.a < 0.1)")
     assert FSH_PARTICLE.contains("if (vBlend == 2u)")
     assert FSH_PARTICLE.contains("fragColor = vec4(rgb * col.a, col.a);")
+}
+
+test "capture_png uses synchronous read_pixels_sync on first cold call" {
+    let s: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_uninitialized(gl_api.GL_CAP_ALL)
+    std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut st: gl_api.MockGlState| {
+        st.readback_bytes.push(12u8)
+        st.readback_bytes.push(34u8)
+        st.readback_bytes.push(56u8)
+        st.readback_bytes.push(0u8)
+    })
+    provide { gl_api.MockGlDispatch(s) } {
+        let g: GpuPipeline = init_gpu(0u64, "")
+        assert g.ready
+        let png: Vec<u8> = capture_png(mut g, 0u32, 0i32, 0i32, 1i32, 1i32)
+        assert !png.is_empty()
+        assert png[0u64] == 137u8 && png[1u64] == 80u8 && png[2u64] == 78u8 && png[3u64] == 71u8
+        destroy_gpu(mut g)
+    }
+    std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut st: gl_api.MockGlState| {
+        let saw_sync: u32 = 0u32
+        let saw_pbo: u32 = 0u32
+        let i: u64 = 0u64
+        while i < st.call_log.len() {
+            if st.call_log[i] == gl_api.GlCallTag.ReadPixelsSync {
+                saw_sync += 1u32
+            } else if st.call_log[i] == gl_api.GlCallTag.ReadPboRgba8 {
+                saw_pbo += 1u32
+            }
+            i += 1u64
+        }
+        assert saw_sync == 1u32
+        assert saw_pbo == 0u32
+        assert gl_api.MockGlState.is_clean(st)
+    })
+    gl_api.mock_gl_close(move s)
 }

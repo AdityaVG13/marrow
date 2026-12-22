@@ -1,0 +1,1569 @@
+namespace gpu
+
+// Runtime OpenGL FBO target pool, lazy allocation planner, ping-pong binding
+// resolver, and std140 uniform block packer for `glsl.CompiledPassGraph`.
+//
+// Pure planning and packing entry points perform zero heap allocations and
+// require no capabilities so unit tests and frame-graph validation run without
+// `gl_api.GlDispatch`. GPU resource allocation and teardown entry points declare
+// `needs { gl_api.GlDispatch }` and never call `provide`.
+
+/// Number of logical OptiFine/Iris `colortex` color buffer slots (`0..16`).
+pub const PASS_GRAPH_MAX_COLORTEX: u32 = 16u32
+
+/// Maximum simultaneous MRT write slots per pass (`draw_buffers[0..8]`).
+pub const PASS_GRAPH_MAX_DRAW_BUFFERS: u32 = 8u32
+
+/// Number of depth texture slots (`depthtex0..2`).
+pub const PASS_GRAPH_MAX_DEPTHTEX: u32 = 3u32
+
+/// Number of shadow depth texture slots (`shadowtex0..1`).
+pub const PASS_GRAPH_MAX_SHADOWTEX: u32 = 2u32
+
+/// Number of shadow color texture slots (`shadowcolor0..1`).
+pub const PASS_GRAPH_MAX_SHADOWCOLOR: u32 = 2u32
+
+/// Sentinel index stored in an inactive `TargetBinding`.
+pub const TARGET_BINDING_NONE: u8 = 0xFFu8
+
+/// Default shadow map dimension in texels when a shaderpack uses shadows without a positive size.
+pub const DEFAULT_SHADOW_MAP_RES: u32 = 1024u32
+
+/// Maximum render-target dimension in texels accepted by `compute_allocation_plan`.
+pub const MAX_PASS_TARGET_DIM: u32 = 16_384u32
+
+/// Assumed VRAM bytes per pixel for hardware depth targets (`GL_DEPTH_COMPONENT24` / `32F`).
+pub const DEPTH_TARGET_BPP: u64 = 4u64
+
+/// Assumed VRAM bytes per pixel for default `GL_RGBA8` `shadowcolor` targets.
+pub const SHADOW_COLOR_BPP: u64 = 4u64
+
+/// Uniform buffer binding slot for `IrisUniforms` (reuses `BLOOD_UBO_ALT_SLOT = 7`, clear of MC `0..5` and `RegionOrigins = 6`).
+pub const IRIS_UBO_SLOT: u32 = BLOOD_UBO_ALT_SLOT
+
+/// Exact `std140` byte size of `IrisUniformBlock` (`46 x 16 = 736` bytes).
+pub const IRIS_UBO_BYTES: u64 = 736u64
+
+/// `std140` byte offset of `mat4 gbufferModelView` (`64 B`).
+pub const IRIS_UBO_OFF_GBUFFER_MODEL_VIEW: u64 = 0u64
+/// `std140` byte offset of `mat4 gbufferModelViewInverse` (`64 B`).
+pub const IRIS_UBO_OFF_GBUFFER_MODEL_VIEW_INV: u64 = 64u64
+/// `std140` byte offset of `mat4 gbufferProjection` (`64 B`).
+pub const IRIS_UBO_OFF_GBUFFER_PROJECTION: u64 = 128u64
+/// `std140` byte offset of `mat4 gbufferProjectionInverse` (`64 B`).
+pub const IRIS_UBO_OFF_GBUFFER_PROJECTION_INV: u64 = 192u64
+/// `std140` byte offset of `mat4 gbufferPreviousModelView` (`64 B`).
+pub const IRIS_UBO_OFF_GBUFFER_PREV_MODEL_VIEW: u64 = 256u64
+/// `std140` byte offset of `mat4 gbufferPreviousProjection` (`64 B`).
+pub const IRIS_UBO_OFF_GBUFFER_PREV_PROJECTION: u64 = 320u64
+/// `std140` byte offset of `mat4 shadowModelView` (`64 B`).
+pub const IRIS_UBO_OFF_SHADOW_MODEL_VIEW: u64 = 384u64
+/// `std140` byte offset of `mat4 shadowProjection` (`64 B`).
+pub const IRIS_UBO_OFF_SHADOW_PROJECTION: u64 = 448u64
+/// `std140` byte offset of `vec3 sunPosition` (stored in a `vec4` slot, `16 B`).
+pub const IRIS_UBO_OFF_SUN_POSITION: u64 = 512u64
+/// `std140` byte offset of `vec3 moonPosition` (stored in a `vec4` slot, `16 B`).
+pub const IRIS_UBO_OFF_MOON_POSITION: u64 = 528u64
+/// `std140` byte offset of `vec3 shadowLightPosition` (stored in a `vec4` slot, `16 B`).
+pub const IRIS_UBO_OFF_SHADOW_LIGHT_POSITION: u64 = 544u64
+/// `std140` byte offset of `vec3 upPosition` (stored in a `vec4` slot, `16 B`).
+pub const IRIS_UBO_OFF_UP_POSITION: u64 = 560u64
+/// `std140` byte offset of `vec3 cameraPosition` (stored in a `vec4` slot, `16 B`).
+pub const IRIS_UBO_OFF_CAMERA_POSITION: u64 = 576u64
+/// `std140` byte offset of `vec3 previousCameraPosition` (stored in a `vec4` slot, `16 B`).
+pub const IRIS_UBO_OFF_PREV_CAMERA_POSITION: u64 = 592u64
+/// `std140` byte offset of `float eyeAltitude` (`4 B`).
+pub const IRIS_UBO_OFF_EYE_ALTITUDE: u64 = 608u64
+/// `std140` byte offset of `int worldTime` (`4 B`).
+pub const IRIS_UBO_OFF_WORLD_TIME: u64 = 612u64
+/// `std140` byte offset of `int worldDay` (`4 B`).
+pub const IRIS_UBO_OFF_WORLD_DAY: u64 = 616u64
+/// `std140` byte offset of `int frameCounter` (`4 B`).
+pub const IRIS_UBO_OFF_FRAME_COUNTER: u64 = 620u64
+/// `std140` byte offset of `float frameTime` (`4 B`).
+pub const IRIS_UBO_OFF_FRAME_TIME: u64 = 624u64
+/// `std140` byte offset of `float frameTimeCounter` (`4 B`).
+pub const IRIS_UBO_OFF_FRAME_TIME_COUNTER: u64 = 628u64
+/// `std140` byte offset of `float rainStrength` (`4 B`).
+pub const IRIS_UBO_OFF_RAIN_STRENGTH: u64 = 632u64
+/// `std140` byte offset of `float wetness` (`4 B`).
+pub const IRIS_UBO_OFF_WETNESS: u64 = 636u64
+/// `std140` byte offset of `float nightVision` (`4 B`).
+pub const IRIS_UBO_OFF_NIGHT_VISION: u64 = 640u64
+/// `std140` byte offset of `float blindness` (`4 B`).
+pub const IRIS_UBO_OFF_BLINDNESS: u64 = 644u64
+/// `std140` byte offset of `float darknessFactor` (`4 B`).
+pub const IRIS_UBO_OFF_DARKNESS_FACTOR: u64 = 648u64
+/// `std140` byte offset of `int isEyeInWater` (`4 B`).
+pub const IRIS_UBO_OFF_IS_EYE_IN_WATER: u64 = 652u64
+/// `std140` byte offset of `float viewWidth` (`4 B`).
+pub const IRIS_UBO_OFF_VIEW_WIDTH: u64 = 656u64
+/// `std140` byte offset of `float viewHeight` (`4 B`).
+pub const IRIS_UBO_OFF_VIEW_HEIGHT: u64 = 660u64
+/// `std140` byte offset of `float aspectRatio` (`4 B`).
+pub const IRIS_UBO_OFF_ASPECT_RATIO: u64 = 664u64
+/// `std140` byte offset of `float near` (`4 B`).
+pub const IRIS_UBO_OFF_NEAR: u64 = 668u64
+/// `std140` byte offset of `float far` (`4 B`).
+pub const IRIS_UBO_OFF_FAR: u64 = 672u64
+/// `std140` byte offset of `float centerDepthSmooth` (`4 B`).
+pub const IRIS_UBO_OFF_CENTER_DEPTH_SMOOTH: u64 = 676u64
+/// `std140` byte offset of `ivec2 eyeBrightness` (`8 B`, 8-byte aligned).
+pub const IRIS_UBO_OFF_EYE_BRIGHTNESS: u64 = 680u64
+/// `std140` byte offset of `ivec2 eyeBrightnessSmooth` (`8 B`, 8-byte aligned).
+pub const IRIS_UBO_OFF_EYE_BRIGHTNESS_SMOOTH: u64 = 688u64
+/// `std140` byte offset of `float fogStart` (`4 B`).
+pub const IRIS_UBO_OFF_FOG_START: u64 = 696u64
+/// `std140` byte offset of `float fogEnd` (`4 B`).
+pub const IRIS_UBO_OFF_FOG_END: u64 = 700u64
+/// `std140` byte offset of `vec3 fogColor` (stored in a `vec4` slot, `16 B`).
+pub const IRIS_UBO_OFF_FOG_COLOR: u64 = 704u64
+/// `std140` byte offset of `vec3 skyColor` (stored in a `vec4` slot, `16 B`).
+pub const IRIS_UBO_OFF_SKY_COLOR: u64 = 720u64
+
+/// GLSL 3.30 Core `std140` uniform block declaration matching `pack_iris_uniforms_std140`.
+///
+/// Every `vec3` is packed inside a `vec4` slot with a macro alias so all OpenGL 3.3 to 4.6
+/// drivers (including macOS OpenGL 4.1 Core) agree on exact byte offsets with zero driver
+/// `vec3` padding quirks.
+pub const IRIS_UNIFORM_BLOCK_GLSL: str = """
+layout(std140) uniform IrisUniforms {
+    mat4 gbufferModelView;
+    mat4 gbufferModelViewInverse;
+    mat4 gbufferProjection;
+    mat4 gbufferProjectionInverse;
+    mat4 gbufferPreviousModelView;
+    mat4 gbufferPreviousProjection;
+    mat4 shadowModelView;
+    mat4 shadowProjection;
+    vec4 _iris_sunPosition;
+    vec4 _iris_moonPosition;
+    vec4 _iris_shadowLightPosition;
+    vec4 _iris_upPosition;
+    vec4 _iris_cameraPosition;
+    vec4 _iris_previousCameraPosition;
+    float eyeAltitude;
+    int worldTime;
+    int worldDay;
+    int frameCounter;
+    float frameTime;
+    float frameTimeCounter;
+    float rainStrength;
+    float wetness;
+    float nightVision;
+    float blindness;
+    float darknessFactor;
+    int isEyeInWater;
+    float viewWidth;
+    float viewHeight;
+    float aspectRatio;
+    float near;
+    float far;
+    float centerDepthSmooth;
+    ivec2 eyeBrightness;
+    ivec2 eyeBrightnessSmooth;
+    float fogStart;
+    float fogEnd;
+    vec4 _iris_fogColor;
+    vec4 _iris_skyColor;
+};
+#define sunPosition (_iris_sunPosition.xyz)
+#define moonPosition (_iris_moonPosition.xyz)
+#define shadowLightPosition (_iris_shadowLightPosition.xyz)
+#define upPosition (_iris_upPosition.xyz)
+#define cameraPosition (_iris_cameraPosition.xyz)
+#define previousCameraPosition (_iris_previousCameraPosition.xyz)
+#define fogColor (_iris_fogColor.rgb)
+#define skyColor (_iris_skyColor.rgb)
+"""
+
+priv const PGR_DEPTH_VALID_MASK: u8 = 0x07u8
+priv const PGR_SHADOW_VALID_MASK: u8 = 0x0Fu8
+
+priv const PGR_GL_NEAREST: i32 = 0x2600i32
+priv const PGR_GL_LINEAR: i32 = 0x2601i32
+priv const PGR_GL_CLAMP_TO_EDGE: i32 = 0x812Fi32
+
+priv const PGR_GL_BYTE: u32 = 0x1400u32
+priv const PGR_GL_UNSIGNED_BYTE: u32 = 0x1401u32
+priv const PGR_GL_SHORT: u32 = 0x1402u32
+priv const PGR_GL_UNSIGNED_SHORT: u32 = 0x1403u32
+priv const PGR_GL_INT: u32 = 0x1404u32
+priv const PGR_GL_UNSIGNED_INT: u32 = 0x1405u32
+priv const PGR_GL_FLOAT: u32 = 0x1406u32
+priv const PGR_GL_HALF_FLOAT: u32 = 0x140Bu32
+priv const PGR_GL_UNSIGNED_INT_2_10_10_10_REV: u32 = 0x8368u32
+
+priv const PGR_GL_DEPTH_COMPONENT: u32 = 0x1902u32
+priv const PGR_GL_RED: u32 = 0x1903u32
+priv const PGR_GL_RGB: u32 = 0x1907u32
+priv const PGR_GL_RGBA: u32 = 0x1908u32
+priv const PGR_GL_DEPTH_COMPONENT24: u32 = 0x81A6u32
+priv const PGR_GL_RG: u32 = 0x8227u32
+priv const PGR_GL_RG_INTEGER: u32 = 0x8228u32
+priv const PGR_GL_RED_INTEGER: u32 = 0x8D94u32
+priv const PGR_GL_RGB_INTEGER: u32 = 0x8D98u32
+priv const PGR_GL_RGBA_INTEGER: u32 = 0x8D99u32
+
+priv const PGR_GL_DYNAMIC_DRAW: u32 = 0x88E8u32
+priv const PGR_GL_UNIFORM_BUFFER: u32 = 0x8A11u32
+
+priv const PGR_MAX_SCALE_F32: f32 = 16.0f32
+
+/// Exact lazy render-target allocation plan computed from a `glsl.CompiledPassGraph`.
+///
+/// Only `colortex` indices in `main_mask` (`graph.used_colortex_mask`) receive `main` textures,
+/// only indices in `alt_mask` (`graph.any_flipped_mask & graph.used_colortex_mask`) receive
+/// `alt` ping-pong textures, and shadow targets are planned only when `shadow_mask != 0`.
+@derive(Eq)
+pub struct TargetAllocPlan {
+    /// Clamped viewport width in pixels (`0` when input was invalid or empty).
+    pub view_w: u32,
+    /// Clamped viewport height in pixels (`0` when input was invalid or empty).
+    pub view_h: u32,
+    /// Shadow map width and height in texels (`0` when `shadow_mask == 0`).
+    pub shadow_res: u32,
+    /// Bitmask of `colortex0..15` requiring a `main` texture.
+    pub main_mask: u16,
+    /// Bitmask of `colortex0..15` requiring an `alt` ping-pong texture.
+    pub alt_mask: u16,
+    /// Bitmask of `depthtex0..2` to allocate (`glsl.DEPTH_TEX*_BIT`).
+    pub depth_mask: u8,
+    /// Bitmask of `shadowtex0..1` and `shadowcolor0..1` to allocate (`glsl.SHADOW_*_BIT`).
+    pub shadow_mask: u8,
+    /// Resolved OpenGL internal format (`glsl.FMT_*`) for `colortex0..15`.
+    pub formats: [u16; 16],
+    /// Resolved `(scale_x, scale_y)` relative to `(view_w, view_h)` for `colortex0..15`.
+    pub scales: [(f32, f32); 16],
+    /// `true` when `colortex[i]` is scaled relative to the viewport, `false` for exact pixels.
+    pub is_relative: [bool; 16],
+    /// Resolved pixel width for `colortex0..15` (`0` when unallocated).
+    pub widths: [u32; 16],
+    /// Resolved pixel height for `colortex0..15` (`0` when unallocated).
+    pub heights: [u32; 16],
+    /// Estimated base-level VRAM bytes for allocated `colortex` `main` textures.
+    pub colortex_vram_bytes: u64,
+    /// Estimated base-level VRAM bytes for allocated `colortex` `alt` ping-pong textures.
+    pub alt_vram_bytes: u64,
+    /// Estimated base-level VRAM bytes for allocated `depthtex0..2` textures.
+    pub depth_vram_bytes: u64,
+    /// Estimated base-level VRAM bytes for allocated `shadowtex0..1` and `shadowcolor0..1`.
+    pub shadow_vram_bytes: u64,
+    /// Total estimated base-level VRAM bytes across all planned targets.
+    pub vram_bytes: u64,
+}
+
+/// Returns an empty `TargetAllocPlan` with zero allocated masks and zero VRAM.
+pub fn TargetAllocPlan.empty() -> TargetAllocPlan {
+    TargetAllocPlan {
+        view_w: 0u32,
+        view_h: 0u32,
+        shadow_res: 0u32,
+        main_mask: 0u16,
+        alt_mask: 0u16,
+        depth_mask: 0u8,
+        shadow_mask: 0u8,
+        formats: [glsl.FMT_RGBA8; 16],
+        scales: [(1.0f32, 1.0f32); 16],
+        is_relative: [true; 16],
+        widths: [0u32; 16],
+        heights: [0u32; 16],
+        colortex_vram_bytes: 0u64,
+        alt_vram_bytes: 0u64,
+        depth_vram_bytes: 0u64,
+        shadow_vram_bytes: 0u64,
+        vram_bytes: 0u64,
+    }
+}
+
+/// Runtime pool of OpenGL render-target textures and helper FBOs for a compiled shaderpack.
+///
+/// Tracks `colortex0..15` `main` and `alt` ping-pong textures, `depthtex0..2`, `shadowtex0..1`,
+/// `shadowcolor0..1`, auxiliary depth/shadow framebuffers, and the `IrisUniforms` UBO.
+pub struct TargetPool {
+    /// OpenGL texture handles for `colortex0..15` `main` buffers (`0` when unallocated).
+    pub main_tex: [u32; 16],
+    /// OpenGL texture handles for `colortex0..15` `alt` ping-pong buffers (`0` when unallocated).
+    pub alt_tex: [u32; 16],
+    /// OpenGL internal format (`glsl.FMT_*`) currently allocated for `colortex0..15`.
+    pub formats: [u16; 16],
+    /// Relative `(scale_x, scale_y)` factors currently applied to `colortex0..15`.
+    pub scales: [(f32, f32); 16],
+    /// Allocated pixel widths for `colortex0..15` (`0` when unallocated).
+    pub widths: [u32; 16],
+    /// Allocated pixel heights for `colortex0..15` (`0` when unallocated).
+    pub heights: [u32; 16],
+    /// OpenGL texture handles for `depthtex0..2` (`0` when unallocated).
+    pub depthtex: [u32; 3],
+    /// OpenGL texture handles for `shadowtex0..1` (`0` when unallocated).
+    pub shadowtex: [u32; 2],
+    /// OpenGL texture handles for `shadowcolor0..1` (`0` when unallocated).
+    pub shadowcolor: [u32; 2],
+    /// Single-attachment depth FBOs wrapping `depthtex0..2` for blit copies (`0` when unused).
+    pub depth_fbo: [u32; 3],
+    /// Shadow framebuffer attaching `shadowcolor0..1` and `shadowtex0` (`0` when unused).
+    pub shadow_fbo: u32,
+    /// Dynamic uniform buffer holding the `736`-byte `std140` `IrisUniformBlock`.
+    pub iris_ubo: u32,
+    /// Allocated shadow map resolution in texels (`0` when no shadow target is allocated).
+    pub shadow_res: u32,
+    /// Allocated viewport width in pixels (`0` when unallocated).
+    pub view_w: u32,
+    /// Allocated viewport height in pixels (`0` when unallocated).
+    pub view_h: u32,
+    /// Bitmask of `colortex0..15` with live `main_tex` allocations.
+    pub allocated_main_mask: u16,
+    /// Bitmask of `colortex0..15` with live `alt_tex` allocations.
+    pub allocated_alt_mask: u16,
+    /// Bitmask of `depthtex0..2` with live texture allocations (`glsl.DEPTH_TEX*_BIT`).
+    pub allocated_depth_mask: u8,
+    /// Bitmask of `shadowtex0..1` and `shadowcolor0..1` with live allocations (`glsl.SHADOW_*_BIT`).
+    pub allocated_shadow_mask: u8,
+    /// Total estimated VRAM bytes of the currently allocated pool.
+    pub vram_bytes: u64,
+}
+
+/// Creates an empty `TargetPool` with zero allocated OpenGL handles.
+pub fn TargetPool.new() -> TargetPool {
+    TargetPool {
+        main_tex: [0u32; 16],
+        alt_tex: [0u32; 16],
+        formats: [glsl.FMT_RGBA8; 16],
+        scales: [(1.0f32, 1.0f32); 16],
+        widths: [0u32; 16],
+        heights: [0u32; 16],
+        depthtex: [0u32; 3],
+        shadowtex: [0u32; 2],
+        shadowcolor: [0u32; 2],
+        depth_fbo: [0u32; 3],
+        shadow_fbo: 0u32,
+        iris_ubo: 0u32,
+        shadow_res: 0u32,
+        view_w: 0u32,
+        view_h: 0u32,
+        allocated_main_mask: 0u16,
+        allocated_alt_mask: 0u16,
+        allocated_depth_mask: 0u8,
+        allocated_shadow_mask: 0u8,
+        vram_bytes: 0u64,
+    }
+}
+
+/// Returns the OpenGL texture handle for `(colortex_idx, is_alt)`, or `0` if out of range or unallocated.
+pub fn TargetPool.colortex_tex(pool: TargetPool, colortex_idx: u8, is_alt: bool) -> u32 {
+    let i: u64 = colortex_idx.to_u64()
+    if i >= PASS_GRAPH_MAX_COLORTEX.to_u64() {
+        return 0u32
+    }
+    if is_alt { pool.alt_tex[i] } else { pool.main_tex[i] }
+}
+
+/// Returns the OpenGL texture handle for `depthtex[idx]`, or `0` if out of range or unallocated.
+pub fn TargetPool.depthtex_tex(pool: TargetPool, idx: u8) -> u32 {
+    let i: u64 = idx.to_u64()
+    if i >= PASS_GRAPH_MAX_DEPTHTEX.to_u64() {
+        return 0u32
+    }
+    pool.depthtex[i]
+}
+
+/// Returns the OpenGL texture handle for `shadowtex[idx]`, or `0` if out of range or unallocated.
+pub fn TargetPool.shadowtex_tex(pool: TargetPool, idx: u8) -> u32 {
+    let i: u64 = idx.to_u64()
+    if i >= PASS_GRAPH_MAX_SHADOWTEX.to_u64() {
+        return 0u32
+    }
+    pool.shadowtex[i]
+}
+
+/// Returns the OpenGL texture handle for `shadowcolor[idx]`, or `0` if out of range or unallocated.
+pub fn TargetPool.shadowcolor_tex(pool: TargetPool, idx: u8) -> u32 {
+    let i: u64 = idx.to_u64()
+    if i >= PASS_GRAPH_MAX_SHADOWCOLOR.to_u64() {
+        return 0u32
+    }
+    pool.shadowcolor[i]
+}
+
+/// Returns `true` when `pool` already matches every dimension, mask, and allocated format in `plan`.
+pub fn TargetPool.matches_plan(pool: TargetPool, plan: TargetAllocPlan) -> bool {
+    if pool.view_w != plan.view_w
+        || pool.view_h != plan.view_h
+        || pool.shadow_res != plan.shadow_res
+        || pool.allocated_main_mask != plan.main_mask
+        || pool.allocated_alt_mask != plan.alt_mask
+        || pool.allocated_depth_mask != plan.depth_mask
+        || pool.allocated_shadow_mask != plan.shadow_mask
+    {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let bit: u16 = 1u16 << i.to_u16()
+        if (plan.main_mask & bit) != 0u16 {
+            if pool.formats[i] != plan.formats[i]
+                || pool.widths[i] != plan.widths[i]
+                || pool.heights[i] != plan.heights[i]
+            {
+                return false
+            }
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Single resolved read or write attachment binding inside a `PassBindingPlan`.
+@derive(Copy, Eq)
+pub struct TargetBinding {
+    /// Logical `colortex` index (`0..=15`), `shadowcolor` index for shadow passes, or `TARGET_BINDING_NONE`.
+    pub colortex_idx: u8,
+    /// `true` when bound to the `alt` ping-pong texture, `false` when bound to `main`.
+    pub is_alt: bool,
+    /// `true` when this binding slot is active (`false` represents `GL_NONE`).
+    pub active: bool,
+}
+
+/// Returns an inactive `TargetBinding` representing `GL_NONE`.
+pub fn TargetBinding.none() -> TargetBinding {
+    TargetBinding {
+        colortex_idx: TARGET_BINDING_NONE,
+        is_alt: false,
+        active: false,
+    }
+}
+
+/// Resolved MRT write targets and sampled `colortex` read targets for one `glsl.ShaderPass`.
+///
+/// Guarantees that no active `colortex` `(index, is_alt)` texture is simultaneously read and
+/// written by the same pass (`has_feedback_loop() == false`).
+@derive(Eq)
+pub struct PassBindingPlan {
+    /// Execution phase of the resolved pass.
+    pub kind: glsl.PassKind,
+    /// Write targets for MRT slots `0..8` (`active == false` means `GL_NONE`).
+    pub write_targets: [TargetBinding; 8],
+    /// Declared slot count from `pass.draw_buffer_count` clamped to `0..=8`.
+    pub write_slot_count: u8,
+    /// Count of active write targets inside `write_targets[0..write_slot_count]`.
+    pub active_write_count: u8,
+    /// Dense list of sampled `colortex` targets in ascending `colortex_idx` order (`0..read_count`).
+    pub read_targets: [TargetBinding; 16],
+    /// Count of active sampled `colortex` entries in `read_targets` (`0..=16`).
+    pub read_count: u8,
+    /// `true` when the pass renders directly to the host backbuffer (`.Final`).
+    pub writes_backbuffer: bool,
+    /// `true` when `write_targets` refers to `shadowcolor` rather than `colortex` (`.Shadow` / `.ShadowComp`).
+    pub writes_shadow_color: bool,
+    /// Ping-pong parity mask before this pass runs (`0` = `main`, `1` = `alt`).
+    pub flip_state_before: u16,
+    /// Bitmask of `colortex0..15` flipped immediately after this pass runs (`pass.flip_mask`).
+    pub flip_mask: u16,
+    /// Ping-pong parity mask after this pass runs (`flip_state_before ^ flip_mask`).
+    pub flip_state_after: u16,
+    /// Bitmask of `colortex0..15` whose `main` texture is sampled by this pass.
+    pub read_main_mask: u16,
+    /// Bitmask of `colortex0..15` whose `alt` texture is sampled by this pass.
+    pub read_alt_mask: u16,
+    /// Bitmask of `colortex0..15` whose `main` texture is written by this pass.
+    pub write_main_mask: u16,
+    /// Bitmask of `colortex0..15` whose `alt` texture is written by this pass.
+    pub write_alt_mask: u16,
+    /// Bitmask of `colortex0..15` that were both read and written without `flip_mask` set;
+    /// writes are redirected to the opposite ping-pong texture to avoid a GL feedback loop.
+    pub feedback_avoided_mask: u16,
+    /// Bitmask of shadowcolor indices `0..5` written by `.Shadow` / `.ShadowComp`.
+    pub shadow_write_mask: u8,
+    /// Combined shadow texture mask (`glsl.SHADOW_*_BIT`) passed through from the pass.
+    pub shadow_mask: u8,
+    /// Sampled depth texture mask (`glsl.DEPTH_*_BIT`) passed through from the pass.
+    pub depth_mask: u8,
+}
+
+/// Returns an empty `PassBindingPlan` suitable for pre-populating reusable output slices.
+pub fn PassBindingPlan.empty() -> PassBindingPlan {
+    let nb: TargetBinding = TargetBinding.none()
+    PassBindingPlan {
+        kind: .Final,
+        write_targets: [nb; 8],
+        write_slot_count: 0u8,
+        active_write_count: 0u8,
+        read_targets: [nb; 16],
+        read_count: 0u8,
+        writes_backbuffer: false,
+        writes_shadow_color: false,
+        flip_state_before: 0u16,
+        flip_mask: 0u16,
+        flip_state_after: 0u16,
+        read_main_mask: 0u16,
+        read_alt_mask: 0u16,
+        write_main_mask: 0u16,
+        write_alt_mask: 0u16,
+        feedback_avoided_mask: 0u16,
+        shadow_write_mask: 0u8,
+        shadow_mask: 0u8,
+        depth_mask: 0u8,
+    }
+}
+
+/// Returns `true` if `plan` reads and writes the exact same `colortex` `(index, is_alt)` texture.
+/// Always `false` for plans produced by `resolve_pass_bindings`.
+pub fn PassBindingPlan.has_feedback_loop(plan: PassBindingPlan) -> bool {
+    ((plan.read_main_mask & plan.write_main_mask) != 0u16)
+        || ((plan.read_alt_mask & plan.write_alt_mask) != 0u16)
+}
+
+/// Returns the `(colortex_idx, is_alt)` write target for MRT `slot` (`0..8`), or `.None` if inactive.
+pub fn PassBindingPlan.write_pair(plan: PassBindingPlan, slot: u8) -> Option<(u8, bool)> {
+    if slot >= plan.write_slot_count || slot >= 8u8 {
+        return .None
+    }
+    let b: TargetBinding = plan.write_targets[slot.to_u64()]
+    if !b.active {
+        return .None
+    }
+    .Some((b.colortex_idx, b.is_alt))
+}
+
+/// Returns the `(colortex_idx, is_alt)` read target for `colortex_idx` (`0..16`), or `.None` if not sampled.
+pub fn PassBindingPlan.read_pair(plan: PassBindingPlan, colortex_idx: u8) -> Option<(u8, bool)> {
+    if colortex_idx >= 16u8 {
+        return .None
+    }
+    let bit: u16 = 1u16 << colortex_idx.to_u16()
+    if (plan.read_main_mask & bit) != 0u16 {
+        .Some((colortex_idx, false))
+    } else if (plan.read_alt_mask & bit) != 0u16 {
+        .Some((colortex_idx, true))
+    } else {
+        .None
+    }
+}
+
+/// Standard OptiFine/Iris per-frame shaderpack uniform descriptor matching `IRIS_UNIFORM_BLOCK_GLSL`.
+pub struct IrisUniformBlock {
+    /// Model-view matrix for the current frame (`gbufferModelView`).
+    pub gbuffer_model_view: math.M4,
+    /// Inverse of `gbuffer_model_view` (`gbufferModelViewInverse`).
+    pub gbuffer_model_view_inverse: math.M4,
+    /// Projection matrix for the current frame (`gbufferProjection`).
+    pub gbuffer_projection: math.M4,
+    /// Inverse of `gbuffer_projection` (`gbufferProjectionInverse`).
+    pub gbuffer_projection_inverse: math.M4,
+    /// Model-view matrix from the previous frame (`gbufferPreviousModelView`).
+    pub gbuffer_previous_model_view: math.M4,
+    /// Projection matrix from the previous frame (`gbufferPreviousProjection`).
+    pub gbuffer_previous_projection: math.M4,
+    /// Shadow-map view matrix (`shadowModelView`).
+    pub shadow_model_view: math.M4,
+    /// Shadow-map projection matrix (`shadowProjection`).
+    pub shadow_projection: math.M4,
+    /// View-space sun position vector (`sunPosition`).
+    pub sun_position: math.V3,
+    /// View-space moon position vector (`moonPosition`).
+    pub moon_position: math.V3,
+    /// View-space active shadow caster position (`shadowLightPosition`).
+    pub shadow_light_position: math.V3,
+    /// View-space world-up direction vector (`upPosition`).
+    pub up_position: math.V3,
+    /// World-space camera position (`cameraPosition`).
+    pub camera_position: math.V3,
+    /// Previous-frame world-space camera position (`previousCameraPosition`).
+    pub previous_camera_position: math.V3,
+    /// Camera eye Y coordinate in world blocks (`eyeAltitude`).
+    pub eye_altitude: f32,
+    /// Time of day in ticks (`0..24000`, `worldTime`).
+    pub world_time: i32,
+    /// Elapsed world days (`worldDay`).
+    pub world_day: i32,
+    /// Monotonic rendered frame counter (`frameCounter`).
+    pub frame_counter: i32,
+    /// Last frame delta duration in seconds (`frameTime`).
+    pub frame_time: f32,
+    /// Accumulated elapsed render time in seconds (`frameTimeCounter`).
+    pub frame_time_counter: f32,
+    /// Current precipitation intensity in `[0.0, 1.0]` (`rainStrength`).
+    pub rain_strength: f32,
+    /// Smoothed surface wetness in `[0.0, 1.0]` (`wetness`).
+    pub wetness: f32,
+    /// Night vision effect strength in `[0.0, 1.0]` (`nightVision`).
+    pub night_vision: f32,
+    /// Blindness effect strength in `[0.0, 1.0]` (`blindness`).
+    pub blindness: f32,
+    /// Darkness effect strength in `[0.0, 1.0]` (`darknessFactor`).
+    pub darkness_factor: f32,
+    /// Fluid state at the camera (`0` air, `1` water, `2` lava, `3` powder snow; `isEyeInWater`).
+    pub is_eye_in_water: i32,
+    /// Viewport width in pixels (`viewWidth`).
+    pub view_width: f32,
+    /// Viewport height in pixels (`viewHeight`).
+    pub view_height: f32,
+    /// Viewport aspect ratio `view_width / view_height` (`aspectRatio`).
+    pub aspect_ratio: f32,
+    /// Camera near clip distance in blocks (`near`).
+    pub near: f32,
+    /// Camera far clip distance in blocks (`far`).
+    pub far: f32,
+    /// Instantaneous `(block, sky)` lightmap coordinates in `[0..=240]` (`eyeBrightness`).
+    pub eye_brightness: [i32; 2],
+    /// Smoothed `(block, sky)` lightmap coordinates in `[0..=240]` (`eyeBrightnessSmooth`).
+    pub eye_brightness_smooth: [i32; 2],
+    /// Smoothed center-screen depth sample in `[0.0, 1.0]` (`centerDepthSmooth`).
+    pub center_depth_smooth: f32,
+    /// Current linear/sRGB fog color RGB (`fogColor`).
+    pub fog_color: math.V3,
+    /// Current sky color RGB (`skyColor`).
+    pub sky_color: math.V3,
+    /// Fog start distance in blocks (`fogStart`).
+    pub fog_start: f32,
+    /// Fog end distance in blocks (`fogEnd`).
+    pub fog_end: f32,
+}
+
+/// Returns an `IrisUniformBlock` populated with identity matrices and safe default scalars.
+pub fn IrisUniformBlock.defaults() -> IrisUniformBlock {
+    let id: math.M4 = math.m4_identity()
+    let zero3: math.V3 = math.v3(0.0f32, 0.0f32, 0.0f32)
+    IrisUniformBlock {
+        gbuffer_model_view: id,
+        gbuffer_model_view_inverse: id,
+        gbuffer_projection: id,
+        gbuffer_projection_inverse: id,
+        gbuffer_previous_model_view: id,
+        gbuffer_previous_projection: id,
+        shadow_model_view: id,
+        shadow_projection: id,
+        sun_position: math.v3(0.0f32, 100.0f32, 0.0f32),
+        moon_position: math.v3(0.0f32, -100.0f32, 0.0f32),
+        shadow_light_position: math.v3(0.0f32, 100.0f32, 0.0f32),
+        up_position: math.v3(0.0f32, 100.0f32, 0.0f32),
+        camera_position: zero3,
+        previous_camera_position: zero3,
+        eye_altitude: 0.0f32,
+        world_time: 0i32,
+        world_day: 0i32,
+        frame_counter: 0i32,
+        frame_time: 0.0f32,
+        frame_time_counter: 0.0f32,
+        rain_strength: 0.0f32,
+        wetness: 0.0f32,
+        night_vision: 0.0f32,
+        blindness: 0.0f32,
+        darkness_factor: 0.0f32,
+        is_eye_in_water: 0i32,
+        view_width: 0.0f32,
+        view_height: 0.0f32,
+        aspect_ratio: 1.0f32,
+        near: 0.05f32,
+        far: 256.0f32,
+        eye_brightness: [0i32, 240i32],
+        eye_brightness_smooth: [0i32, 240i32],
+        center_depth_smooth: 1.0f32,
+        fog_color: zero3,
+        sky_color: zero3,
+        fog_start: 0.0f32,
+        fog_end: 256.0f32,
+    }
+}
+
+priv fn pgr_put_vec3_padded(mut out: [u8], off: u64, v: math.V3) {
+    wire.put_f32_le(mut out, off, v.x)
+    wire.put_f32_le(mut out, off + 4u64, v.y)
+    wire.put_f32_le(mut out, off + 8u64, v.z)
+    wire.put_f32_le(mut out, off + 12u64, 0.0f32)
+}
+
+priv fn pgr_get_vec3_padded(data: [u8], off: u64) -> math.V3 {
+    math.v3(
+        wire.get_f32_le(data, off),
+        wire.get_f32_le(data, off + 4u64),
+        wire.get_f32_le(data, off + 8u64),
+    )
+}
+
+/// Packs `u` into `out[0..736]` using exact little-endian GLSL `std140` layout matching
+/// `IRIS_UNIFORM_BLOCK_GLSL` and `IRIS_UBO_OFF_*`. All `vec4` padding lanes are zeroed.
+///
+/// Returns `false` without modifying `out` when `out.len() < IRIS_UBO_BYTES`.
+pub fn pack_iris_uniforms_std140(u: IrisUniformBlock, mut out: [u8]) -> bool {
+    if out.len() < IRIS_UBO_BYTES {
+        return false
+    }
+    math.m4_write_le(u.gbuffer_model_view, mut out, IRIS_UBO_OFF_GBUFFER_MODEL_VIEW)
+    math.m4_write_le(u.gbuffer_model_view_inverse, mut out, IRIS_UBO_OFF_GBUFFER_MODEL_VIEW_INV)
+    math.m4_write_le(u.gbuffer_projection, mut out, IRIS_UBO_OFF_GBUFFER_PROJECTION)
+    math.m4_write_le(u.gbuffer_projection_inverse, mut out, IRIS_UBO_OFF_GBUFFER_PROJECTION_INV)
+    math.m4_write_le(u.gbuffer_previous_model_view, mut out, IRIS_UBO_OFF_GBUFFER_PREV_MODEL_VIEW)
+    math.m4_write_le(u.gbuffer_previous_projection, mut out, IRIS_UBO_OFF_GBUFFER_PREV_PROJECTION)
+    math.m4_write_le(u.shadow_model_view, mut out, IRIS_UBO_OFF_SHADOW_MODEL_VIEW)
+    math.m4_write_le(u.shadow_projection, mut out, IRIS_UBO_OFF_SHADOW_PROJECTION)
+
+    pgr_put_vec3_padded(mut out, IRIS_UBO_OFF_SUN_POSITION, u.sun_position)
+    pgr_put_vec3_padded(mut out, IRIS_UBO_OFF_MOON_POSITION, u.moon_position)
+    pgr_put_vec3_padded(mut out, IRIS_UBO_OFF_SHADOW_LIGHT_POSITION, u.shadow_light_position)
+    pgr_put_vec3_padded(mut out, IRIS_UBO_OFF_UP_POSITION, u.up_position)
+    pgr_put_vec3_padded(mut out, IRIS_UBO_OFF_CAMERA_POSITION, u.camera_position)
+    pgr_put_vec3_padded(mut out, IRIS_UBO_OFF_PREV_CAMERA_POSITION, u.previous_camera_position)
+
+    wire.put_f32_le(mut out, IRIS_UBO_OFF_EYE_ALTITUDE, u.eye_altitude)
+    wire.put_i32_le(mut out, IRIS_UBO_OFF_WORLD_TIME, u.world_time)
+    wire.put_i32_le(mut out, IRIS_UBO_OFF_WORLD_DAY, u.world_day)
+    wire.put_i32_le(mut out, IRIS_UBO_OFF_FRAME_COUNTER, u.frame_counter)
+    wire.put_f32_le(mut out, IRIS_UBO_OFF_FRAME_TIME, u.frame_time)
+    wire.put_f32_le(mut out, IRIS_UBO_OFF_FRAME_TIME_COUNTER, u.frame_time_counter)
+    wire.put_f32_le(mut out, IRIS_UBO_OFF_RAIN_STRENGTH, u.rain_strength)
+    wire.put_f32_le(mut out, IRIS_UBO_OFF_WETNESS, u.wetness)
+    wire.put_f32_le(mut out, IRIS_UBO_OFF_NIGHT_VISION, u.night_vision)
+    wire.put_f32_le(mut out, IRIS_UBO_OFF_BLINDNESS, u.blindness)
+    wire.put_f32_le(mut out, IRIS_UBO_OFF_DARKNESS_FACTOR, u.darkness_factor)
+    wire.put_i32_le(mut out, IRIS_UBO_OFF_IS_EYE_IN_WATER, u.is_eye_in_water)
+    wire.put_f32_le(mut out, IRIS_UBO_OFF_VIEW_WIDTH, u.view_width)
+    wire.put_f32_le(mut out, IRIS_UBO_OFF_VIEW_HEIGHT, u.view_height)
+    wire.put_f32_le(mut out, IRIS_UBO_OFF_ASPECT_RATIO, u.aspect_ratio)
+    wire.put_f32_le(mut out, IRIS_UBO_OFF_NEAR, u.near)
+    wire.put_f32_le(mut out, IRIS_UBO_OFF_FAR, u.far)
+    wire.put_f32_le(mut out, IRIS_UBO_OFF_CENTER_DEPTH_SMOOTH, u.center_depth_smooth)
+    wire.put_i32_le(mut out, IRIS_UBO_OFF_EYE_BRIGHTNESS, u.eye_brightness[0])
+    wire.put_i32_le(mut out, IRIS_UBO_OFF_EYE_BRIGHTNESS + 4u64, u.eye_brightness[1])
+    wire.put_i32_le(mut out, IRIS_UBO_OFF_EYE_BRIGHTNESS_SMOOTH, u.eye_brightness_smooth[0])
+    wire.put_i32_le(mut out, IRIS_UBO_OFF_EYE_BRIGHTNESS_SMOOTH + 4u64, u.eye_brightness_smooth[1])
+    wire.put_f32_le(mut out, IRIS_UBO_OFF_FOG_START, u.fog_start)
+    wire.put_f32_le(mut out, IRIS_UBO_OFF_FOG_END, u.fog_end)
+
+    pgr_put_vec3_padded(mut out, IRIS_UBO_OFF_FOG_COLOR, u.fog_color)
+    pgr_put_vec3_padded(mut out, IRIS_UBO_OFF_SKY_COLOR, u.sky_color)
+    true
+}
+
+/// Unpacks an `IrisUniformBlock` from `data[0..736]` packed by `pack_iris_uniforms_std140`.
+/// Returns `.None` when `data.len() < IRIS_UBO_BYTES`.
+pub fn unpack_iris_uniforms_std140(data: [u8]) -> Option<IrisUniformBlock> {
+    if data.len() < IRIS_UBO_BYTES {
+        return .None
+    }
+    .Some(IrisUniformBlock {
+        gbuffer_model_view: math.m4_read_le(data, IRIS_UBO_OFF_GBUFFER_MODEL_VIEW),
+        gbuffer_model_view_inverse: math.m4_read_le(data, IRIS_UBO_OFF_GBUFFER_MODEL_VIEW_INV),
+        gbuffer_projection: math.m4_read_le(data, IRIS_UBO_OFF_GBUFFER_PROJECTION),
+        gbuffer_projection_inverse: math.m4_read_le(data, IRIS_UBO_OFF_GBUFFER_PROJECTION_INV),
+        gbuffer_previous_model_view: math.m4_read_le(data, IRIS_UBO_OFF_GBUFFER_PREV_MODEL_VIEW),
+        gbuffer_previous_projection: math.m4_read_le(data, IRIS_UBO_OFF_GBUFFER_PREV_PROJECTION),
+        shadow_model_view: math.m4_read_le(data, IRIS_UBO_OFF_SHADOW_MODEL_VIEW),
+        shadow_projection: math.m4_read_le(data, IRIS_UBO_OFF_SHADOW_PROJECTION),
+        sun_position: pgr_get_vec3_padded(data, IRIS_UBO_OFF_SUN_POSITION),
+        moon_position: pgr_get_vec3_padded(data, IRIS_UBO_OFF_MOON_POSITION),
+        shadow_light_position: pgr_get_vec3_padded(data, IRIS_UBO_OFF_SHADOW_LIGHT_POSITION),
+        up_position: pgr_get_vec3_padded(data, IRIS_UBO_OFF_UP_POSITION),
+        camera_position: pgr_get_vec3_padded(data, IRIS_UBO_OFF_CAMERA_POSITION),
+        previous_camera_position: pgr_get_vec3_padded(data, IRIS_UBO_OFF_PREV_CAMERA_POSITION),
+        eye_altitude: wire.get_f32_le(data, IRIS_UBO_OFF_EYE_ALTITUDE),
+        world_time: wire.get_i32_le(data, IRIS_UBO_OFF_WORLD_TIME),
+        world_day: wire.get_i32_le(data, IRIS_UBO_OFF_WORLD_DAY),
+        frame_counter: wire.get_i32_le(data, IRIS_UBO_OFF_FRAME_COUNTER),
+        frame_time: wire.get_f32_le(data, IRIS_UBO_OFF_FRAME_TIME),
+        frame_time_counter: wire.get_f32_le(data, IRIS_UBO_OFF_FRAME_TIME_COUNTER),
+        rain_strength: wire.get_f32_le(data, IRIS_UBO_OFF_RAIN_STRENGTH),
+        wetness: wire.get_f32_le(data, IRIS_UBO_OFF_WETNESS),
+        night_vision: wire.get_f32_le(data, IRIS_UBO_OFF_NIGHT_VISION),
+        blindness: wire.get_f32_le(data, IRIS_UBO_OFF_BLINDNESS),
+        darkness_factor: wire.get_f32_le(data, IRIS_UBO_OFF_DARKNESS_FACTOR),
+        is_eye_in_water: wire.get_i32_le(data, IRIS_UBO_OFF_IS_EYE_IN_WATER),
+        view_width: wire.get_f32_le(data, IRIS_UBO_OFF_VIEW_WIDTH),
+        view_height: wire.get_f32_le(data, IRIS_UBO_OFF_VIEW_HEIGHT),
+        aspect_ratio: wire.get_f32_le(data, IRIS_UBO_OFF_ASPECT_RATIO),
+        near: wire.get_f32_le(data, IRIS_UBO_OFF_NEAR),
+        far: wire.get_f32_le(data, IRIS_UBO_OFF_FAR),
+        eye_brightness: [
+            wire.get_i32_le(data, IRIS_UBO_OFF_EYE_BRIGHTNESS),
+            wire.get_i32_le(data, IRIS_UBO_OFF_EYE_BRIGHTNESS + 4u64),
+        ],
+        eye_brightness_smooth: [
+            wire.get_i32_le(data, IRIS_UBO_OFF_EYE_BRIGHTNESS_SMOOTH),
+            wire.get_i32_le(data, IRIS_UBO_OFF_EYE_BRIGHTNESS_SMOOTH + 4u64),
+        ],
+        center_depth_smooth: wire.get_f32_le(data, IRIS_UBO_OFF_CENTER_DEPTH_SMOOTH),
+        fog_color: pgr_get_vec3_padded(data, IRIS_UBO_OFF_FOG_COLOR),
+        sky_color: pgr_get_vec3_padded(data, IRIS_UBO_OFF_SKY_COLOR),
+        fog_start: wire.get_f32_le(data, IRIS_UBO_OFF_FOG_START),
+        fog_end: wire.get_f32_le(data, IRIS_UBO_OFF_FOG_END),
+    })
+}
+
+/// Returns the canonical byte size per texel (`ceil(bits / 8)`) for an OpenGL `glsl.FMT_*`
+/// internal format enum. Unrecognized formats default to `4` bytes (`GL_RGBA8`).
+///
+/// Note that some GPU drivers internally pad 3-channel formats (`RGB8`, `RGB16F`, `RGB32F`)
+/// to 4-channel alignment; this function returns exact architectural texel byte width.
+pub fn colortex_format_bpp(fmt: u16) -> u64 {
+    if fmt == glsl.FMT_R8
+        || fmt == glsl.FMT_R8_SNORM
+        || fmt == glsl.FMT_R8I
+        || fmt == glsl.FMT_R8UI
+        || fmt == glsl.FMT_R3_G3_B2
+        || fmt == glsl.FMT_RGBA2
+    {
+        1u64
+    } else if fmt == glsl.FMT_R16
+        || fmt == glsl.FMT_R16F
+        || fmt == glsl.FMT_R16_SNORM
+        || fmt == glsl.FMT_R16I
+        || fmt == glsl.FMT_R16UI
+        || fmt == glsl.FMT_RG8
+        || fmt == glsl.FMT_RG8_SNORM
+        || fmt == glsl.FMT_RG8I
+        || fmt == glsl.FMT_RG8UI
+        || fmt == glsl.FMT_RGB4
+        || fmt == glsl.FMT_RGB5
+        || fmt == glsl.FMT_RGBA4
+        || fmt == glsl.FMT_RGB5_A1
+        || fmt == glsl.FMT_RGB565
+    {
+        2u64
+    } else if fmt == glsl.FMT_RGB8
+        || fmt == glsl.FMT_SRGB8
+        || fmt == glsl.FMT_RGB8_SNORM
+        || fmt == glsl.FMT_RGB8I
+        || fmt == glsl.FMT_RGB8UI
+    {
+        3u64
+    } else if fmt == glsl.FMT_RGBA8
+        || fmt == glsl.FMT_SRGB8_ALPHA8
+        || fmt == glsl.FMT_RGBA8_SNORM
+        || fmt == glsl.FMT_RGBA8I
+        || fmt == glsl.FMT_RGBA8UI
+        || fmt == glsl.FMT_RG16
+        || fmt == glsl.FMT_RG16F
+        || fmt == glsl.FMT_RG16_SNORM
+        || fmt == glsl.FMT_RG16I
+        || fmt == glsl.FMT_RG16UI
+        || fmt == glsl.FMT_R32F
+        || fmt == glsl.FMT_R32I
+        || fmt == glsl.FMT_R32UI
+        || fmt == glsl.FMT_R11F_G11F_B10F
+        || fmt == glsl.FMT_RGB9_E5
+        || fmt == glsl.FMT_RGB10_A2
+        || fmt == glsl.FMT_RGB10_A2UI
+        || fmt == glsl.FMT_RGB10
+    {
+        4u64
+    } else if fmt == glsl.FMT_RGB12 {
+        5u64
+    } else if fmt == glsl.FMT_RGB16
+        || fmt == glsl.FMT_RGB16F
+        || fmt == glsl.FMT_RGB16_SNORM
+        || fmt == glsl.FMT_RGB16I
+        || fmt == glsl.FMT_RGB16UI
+        || fmt == glsl.FMT_RGBA12
+    {
+        6u64
+    } else if fmt == glsl.FMT_RGBA16
+        || fmt == glsl.FMT_RGBA16F
+        || fmt == glsl.FMT_RGBA16_SNORM
+        || fmt == glsl.FMT_RGBA16I
+        || fmt == glsl.FMT_RGBA16UI
+        || fmt == glsl.FMT_RG32F
+        || fmt == glsl.FMT_RG32I
+        || fmt == glsl.FMT_RG32UI
+    {
+        8u64
+    } else if fmt == glsl.FMT_RGB32F
+        || fmt == glsl.FMT_RGB32I
+        || fmt == glsl.FMT_RGB32UI
+    {
+        12u64
+    } else if fmt == glsl.FMT_RGBA32F
+        || fmt == glsl.FMT_RGBA32I
+        || fmt == glsl.FMT_RGBA32UI
+    {
+        16u64
+    } else {
+        4u64
+    }
+}
+
+/// Returns `(gl_format, gl_type, is_integer)` matching an OpenGL `glsl.FMT_*` internal format
+/// for use with `glTexImage2D(..., NULL)`. Integer formats must be sampled with `GL_NEAREST`.
+pub fn colortex_format_upload_info(fmt: u16) -> (u32, u32, bool) {
+    if fmt == glsl.FMT_R8 || fmt == glsl.FMT_R8_SNORM {
+        (PGR_GL_RED, PGR_GL_UNSIGNED_BYTE, false)
+    } else if fmt == glsl.FMT_R16 || fmt == glsl.FMT_R16_SNORM {
+        (PGR_GL_RED, PGR_GL_UNSIGNED_SHORT, false)
+    } else if fmt == glsl.FMT_R16F {
+        (PGR_GL_RED, PGR_GL_HALF_FLOAT, false)
+    } else if fmt == glsl.FMT_R32F {
+        (PGR_GL_RED, PGR_GL_FLOAT, false)
+    } else if fmt == glsl.FMT_R8I {
+        (PGR_GL_RED_INTEGER, PGR_GL_BYTE, true)
+    } else if fmt == glsl.FMT_R8UI {
+        (PGR_GL_RED_INTEGER, PGR_GL_UNSIGNED_BYTE, true)
+    } else if fmt == glsl.FMT_R16I {
+        (PGR_GL_RED_INTEGER, PGR_GL_SHORT, true)
+    } else if fmt == glsl.FMT_R16UI {
+        (PGR_GL_RED_INTEGER, PGR_GL_UNSIGNED_SHORT, true)
+    } else if fmt == glsl.FMT_R32I {
+        (PGR_GL_RED_INTEGER, PGR_GL_INT, true)
+    } else if fmt == glsl.FMT_R32UI {
+        (PGR_GL_RED_INTEGER, PGR_GL_UNSIGNED_INT, true)
+    } else if fmt == glsl.FMT_RG8 || fmt == glsl.FMT_RG8_SNORM {
+        (PGR_GL_RG, PGR_GL_UNSIGNED_BYTE, false)
+    } else if fmt == glsl.FMT_RG16 || fmt == glsl.FMT_RG16_SNORM {
+        (PGR_GL_RG, PGR_GL_UNSIGNED_SHORT, false)
+    } else if fmt == glsl.FMT_RG16F {
+        (PGR_GL_RG, PGR_GL_HALF_FLOAT, false)
+    } else if fmt == glsl.FMT_RG32F {
+        (PGR_GL_RG, PGR_GL_FLOAT, false)
+    } else if fmt == glsl.FMT_RG8I {
+        (PGR_GL_RG_INTEGER, PGR_GL_BYTE, true)
+    } else if fmt == glsl.FMT_RG8UI {
+        (PGR_GL_RG_INTEGER, PGR_GL_UNSIGNED_BYTE, true)
+    } else if fmt == glsl.FMT_RG16I {
+        (PGR_GL_RG_INTEGER, PGR_GL_SHORT, true)
+    } else if fmt == glsl.FMT_RG16UI {
+        (PGR_GL_RG_INTEGER, PGR_GL_UNSIGNED_SHORT, true)
+    } else if fmt == glsl.FMT_RG32I {
+        (PGR_GL_RG_INTEGER, PGR_GL_INT, true)
+    } else if fmt == glsl.FMT_RG32UI {
+        (PGR_GL_RG_INTEGER, PGR_GL_UNSIGNED_INT, true)
+    } else if fmt == glsl.FMT_RGB8
+        || fmt == glsl.FMT_SRGB8
+        || fmt == glsl.FMT_RGB8_SNORM
+        || fmt == glsl.FMT_R3_G3_B2
+        || fmt == glsl.FMT_RGB4
+        || fmt == glsl.FMT_RGB5
+        || fmt == glsl.FMT_RGB565
+        || fmt == glsl.FMT_RGB10
+        || fmt == glsl.FMT_RGB12
+    {
+        (PGR_GL_RGB, PGR_GL_UNSIGNED_BYTE, false)
+    } else if fmt == glsl.FMT_RGB16 || fmt == glsl.FMT_RGB16_SNORM {
+        (PGR_GL_RGB, PGR_GL_UNSIGNED_SHORT, false)
+    } else if fmt == glsl.FMT_RGB16F {
+        (PGR_GL_RGB, PGR_GL_HALF_FLOAT, false)
+    } else if fmt == glsl.FMT_RGB32F
+        || fmt == glsl.FMT_R11F_G11F_B10F
+        || fmt == glsl.FMT_RGB9_E5
+    {
+        (PGR_GL_RGB, PGR_GL_FLOAT, false)
+    } else if fmt == glsl.FMT_RGB8I {
+        (PGR_GL_RGB_INTEGER, PGR_GL_BYTE, true)
+    } else if fmt == glsl.FMT_RGB8UI {
+        (PGR_GL_RGB_INTEGER, PGR_GL_UNSIGNED_BYTE, true)
+    } else if fmt == glsl.FMT_RGB16I {
+        (PGR_GL_RGB_INTEGER, PGR_GL_SHORT, true)
+    } else if fmt == glsl.FMT_RGB16UI {
+        (PGR_GL_RGB_INTEGER, PGR_GL_UNSIGNED_SHORT, true)
+    } else if fmt == glsl.FMT_RGB32I {
+        (PGR_GL_RGB_INTEGER, PGR_GL_INT, true)
+    } else if fmt == glsl.FMT_RGB32UI {
+        (PGR_GL_RGB_INTEGER, PGR_GL_UNSIGNED_INT, true)
+    } else if fmt == glsl.FMT_RGBA16 || fmt == glsl.FMT_RGBA16_SNORM {
+        (PGR_GL_RGBA, PGR_GL_UNSIGNED_SHORT, false)
+    } else if fmt == glsl.FMT_RGBA16F {
+        (PGR_GL_RGBA, PGR_GL_HALF_FLOAT, false)
+    } else if fmt == glsl.FMT_RGBA32F {
+        (PGR_GL_RGBA, PGR_GL_FLOAT, false)
+    } else if fmt == glsl.FMT_RGBA8I {
+        (PGR_GL_RGBA_INTEGER, PGR_GL_BYTE, true)
+    } else if fmt == glsl.FMT_RGBA8UI {
+        (PGR_GL_RGBA_INTEGER, PGR_GL_UNSIGNED_BYTE, true)
+    } else if fmt == glsl.FMT_RGB10_A2UI {
+        (PGR_GL_RGBA_INTEGER, PGR_GL_UNSIGNED_INT_2_10_10_10_REV, true)
+    } else if fmt == glsl.FMT_RGBA16I {
+        (PGR_GL_RGBA_INTEGER, PGR_GL_SHORT, true)
+    } else if fmt == glsl.FMT_RGBA16UI {
+        (PGR_GL_RGBA_INTEGER, PGR_GL_UNSIGNED_SHORT, true)
+    } else if fmt == glsl.FMT_RGBA32I {
+        (PGR_GL_RGBA_INTEGER, PGR_GL_INT, true)
+    } else if fmt == glsl.FMT_RGBA32UI {
+        (PGR_GL_RGBA_INTEGER, PGR_GL_UNSIGNED_INT, true)
+    } else {
+        (PGR_GL_RGBA, PGR_GL_UNSIGNED_BYTE, false)
+    }
+}
+
+priv fn pgr_clamp_dim(dim: u32) -> u32 {
+    if dim > MAX_PASS_TARGET_DIM { MAX_PASS_TARGET_DIM } else { dim }
+}
+
+priv fn pgr_scale_dim(base: u32, scale: f32) -> u32 {
+    if base == 0u32 {
+        return 0u32
+    }
+    let s: f32 = if !std.f32.is_finite(scale) || scale <= 0.0f32 {
+        1.0f32
+    } else if scale > PGR_MAX_SCALE_F32 {
+        PGR_MAX_SCALE_F32
+    } else {
+        scale
+    }
+    let scaled: f64 = base.to_f64() * s.to_f64()
+    if !std.f64.is_finite(scaled) || scaled <= 1.0f64 {
+        return 1u32
+    }
+    let max_f: f64 = MAX_PASS_TARGET_DIM.to_f64()
+    if scaled >= max_f {
+        return MAX_PASS_TARGET_DIM
+    }
+    let rounded: u32 = (scaled + 0.5f64).to_u32()
+    if rounded == 0u32 { 1u32 } else if rounded > MAX_PASS_TARGET_DIM { MAX_PASS_TARGET_DIM } else { rounded }
+}
+
+priv fn pgr_tex_bytes(w: u32, h: u32, bpp: u64) -> u64 {
+    w.to_u64() * h.to_u64() * bpp
+}
+
+/// Computes the exact lazy render-target allocation plan and base-level VRAM estimate for
+/// `graph` at viewport dimensions `(view_w, view_h)`.
+///
+/// Allocates `main` `colortex` textures strictly for `graph.used_colortex_mask`, `alt`
+/// ping-pong textures strictly for `graph.any_flipped_mask & graph.used_colortex_mask`,
+/// `depthtex0..2` strictly for `graph.used_depth_mask & 0x07`, and `shadowtex0..1` /
+/// `shadowcolor0..1` strictly when `graph.used_shadow_mask != 0`. Applies `size.buffer.colortexN`
+/// overrides from `graph.props.buffer_sizes`. Returns an empty plan when `view_w == 0` or
+/// `view_h == 0`.
+pub fn compute_allocation_plan(
+    graph: glsl.CompiledPassGraph,
+    view_w: u32,
+    view_h: u32,
+) -> TargetAllocPlan {
+    let plan: TargetAllocPlan = TargetAllocPlan.empty()
+    if view_w == 0u32 || view_h == 0u32 {
+        return move plan
+    }
+    let vw: u32 = pgr_clamp_dim(view_w)
+    let vh: u32 = pgr_clamp_dim(view_h)
+    plan.view_w = vw
+    plan.view_h = vh
+
+    let main_mask: u16 = graph.used_colortex_mask
+    let alt_mask: u16 = graph.any_flipped_mask & main_mask
+    let depth_mask: u8 = graph.used_depth_mask & PGR_DEPTH_VALID_MASK
+    let shadow_mask: u8 = graph.used_shadow_mask & PGR_SHADOW_VALID_MASK
+    plan.main_mask = main_mask
+    plan.alt_mask = alt_mask
+    plan.depth_mask = depth_mask
+    plan.shadow_mask = shadow_mask
+
+    // Apply default viewport sizing and resolved internal formats.
+    let abs_w: [u32; 16] = [0u32; 16]
+    let abs_h: [u32; 16] = [0u32; 16]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let raw_fmt: u16 = graph.colortex_formats[i]
+        plan.formats[i] = if raw_fmt == 0u16 { glsl.FMT_RGBA8 } else { raw_fmt }
+        plan.scales[i] = (1.0f32, 1.0f32)
+        plan.is_relative[i] = true
+        i += 1u64
+    }
+
+    // Apply explicit `size.buffer.colortexN` overrides (last entry wins if duplicated).
+    let si: u64 = 0u64
+    while si < graph.props.buffer_sizes.len() {
+        let spec: glsl.BufferSizeSpec = graph.props.buffer_sizes[si]
+        if spec.buffer < 16u8 {
+            let idx: u64 = spec.buffer.to_u64()
+            if spec.is_relative {
+                if std.f32.is_finite(spec.scale_x)
+                    && std.f32.is_finite(spec.scale_y)
+                    && spec.scale_x > 0.0f32
+                    && spec.scale_y > 0.0f32
+                {
+                    let sx: f32 = if spec.scale_x > PGR_MAX_SCALE_F32 { PGR_MAX_SCALE_F32 } else { spec.scale_x }
+                    let sy: f32 = if spec.scale_y > PGR_MAX_SCALE_F32 { PGR_MAX_SCALE_F32 } else { spec.scale_y }
+                    plan.is_relative[idx] = true
+                    plan.scales[idx] = (sx, sy)
+                }
+            } else if spec.width > 0u32 && spec.height > 0u32 {
+                let aw: u32 = pgr_clamp_dim(spec.width)
+                let ah: u32 = pgr_clamp_dim(spec.height)
+                plan.is_relative[idx] = false
+                abs_w[idx] = aw
+                abs_h[idx] = ah
+                plan.scales[idx] = (aw.to_f32() / vw.to_f32(), ah.to_f32() / vh.to_f32())
+            }
+        }
+        si += 1u64
+    }
+
+    // Account for allocated `colortex` main and alt textures.
+    let color_bytes: u64 = 0u64
+    let alt_bytes: u64 = 0u64
+    i = 0u64
+    while i < 16u64 {
+        let bit: u16 = 1u16 << i.to_u16()
+        if (main_mask & bit) != 0u16 {
+            let tw: u32 = if plan.is_relative[i] { pgr_scale_dim(vw, plan.scales[i].0) } else { abs_w[i] }
+            let th: u32 = if plan.is_relative[i] { pgr_scale_dim(vh, plan.scales[i].1) } else { abs_h[i] }
+            plan.widths[i] = tw
+            plan.heights[i] = th
+            let bpp: u64 = colortex_format_bpp(plan.formats[i])
+            let sz: u64 = pgr_tex_bytes(tw, th, bpp)
+            color_bytes = std.u64.saturating_add(color_bytes, sz)
+            if (alt_mask & bit) != 0u16 {
+                alt_bytes = std.u64.saturating_add(alt_bytes, sz)
+            }
+        }
+        i += 1u64
+    }
+
+    // Account for allocated `depthtex0..2`.
+    let depth_bytes: u64 = 0u64
+    let one_depth: u64 = pgr_tex_bytes(vw, vh, DEPTH_TARGET_BPP)
+    if (depth_mask & glsl.DEPTH_TEX0_BIT) != 0u8 {
+        depth_bytes = std.u64.saturating_add(depth_bytes, one_depth)
+    }
+    if (depth_mask & glsl.DEPTH_TEX1_BIT) != 0u8 {
+        depth_bytes = std.u64.saturating_add(depth_bytes, one_depth)
+    }
+    if (depth_mask & glsl.DEPTH_TEX2_BIT) != 0u8 {
+        depth_bytes = std.u64.saturating_add(depth_bytes, one_depth)
+    }
+
+    // Account for shadow targets only when `used_shadow_mask != 0`.
+    let shadow_bytes: u64 = 0u64
+    if shadow_mask != 0u8 {
+        let raw_sr: i32 = graph.consts.shadow_map_resolution
+        let sr: u32 = if raw_sr <= 0i32 {
+            DEFAULT_SHADOW_MAP_RES
+        } else {
+            pgr_clamp_dim(raw_sr.to_u32())
+        }
+        plan.shadow_res = sr
+        let one_shadow_depth: u64 = pgr_tex_bytes(sr, sr, DEPTH_TARGET_BPP)
+        let one_shadow_color: u64 = pgr_tex_bytes(sr, sr, SHADOW_COLOR_BPP)
+        if (shadow_mask & glsl.SHADOW_TEX0_BIT) != 0u8 {
+            shadow_bytes = std.u64.saturating_add(shadow_bytes, one_shadow_depth)
+        }
+        if (shadow_mask & glsl.SHADOW_TEX1_BIT) != 0u8 {
+            shadow_bytes = std.u64.saturating_add(shadow_bytes, one_shadow_depth)
+        }
+        if (shadow_mask & glsl.SHADOW_COLOR0_BIT) != 0u8 {
+            shadow_bytes = std.u64.saturating_add(shadow_bytes, one_shadow_color)
+        }
+        if (shadow_mask & glsl.SHADOW_COLOR1_BIT) != 0u8 {
+            shadow_bytes = std.u64.saturating_add(shadow_bytes, one_shadow_color)
+        }
+    }
+
+    plan.colortex_vram_bytes = color_bytes
+    plan.alt_vram_bytes = alt_bytes
+    plan.depth_vram_bytes = depth_bytes
+    plan.shadow_vram_bytes = shadow_bytes
+    plan.vram_bytes = std.u64.saturating_add(
+        std.u64.saturating_add(color_bytes, alt_bytes),
+        std.u64.saturating_add(depth_bytes, shadow_bytes),
+    )
+    move plan
+}
+
+/// Resolves exact `(colortex_idx, is_alt)` MRT write targets and sampled read targets for
+/// `pass` given the ping-pong parity bitmask `flip_state_before` (`0` = `main`, `1` = `alt`).
+///
+/// Sampled `colortexN` buffers always read from `flip_state_before`. Each active write slot
+/// writes to the opposite side (`!cur_alt`) whenever `pass.flip_mask` flips that buffer OR
+/// the pass also reads that buffer, guaranteeing zero simultaneous read/write GL feedback
+/// loops (`plan.has_feedback_loop() == false`). When a pass both reads and writes a buffer
+/// without setting its `flip_mask` bit, that bit is recorded in `feedback_avoided_mask` so
+/// the caller can copy the written side back while preserving `flip_state_after`.
+pub fn resolve_pass_bindings(pass: glsl.ShaderPass, flip_state_before: u16) -> PassBindingPlan {
+    let empty_b: TargetBinding = TargetBinding.none()
+    let is_final: bool = pass.kind == .Final
+    let is_shadow: bool = pass.kind == .Shadow || pass.kind == .ShadowComp
+    let slot_count: u8 = if is_final {
+        0u8
+    } else if pass.draw_buffer_count > 8u8 {
+        8u8
+    } else {
+        pass.draw_buffer_count
+    }
+
+    let writes: [TargetBinding; 8] = [empty_b; 8]
+    let active_writes: u8 = 0u8
+    let write_main: u16 = 0u16
+    let write_alt: u16 = 0u16
+    let avoided: u16 = 0u16
+    let shadow_write: u8 = 0u8
+
+    let s: u8 = 0u8
+    while s < slot_count {
+        let raw: i8 = pass.draw_buffers[s.to_u64()]
+        if is_shadow {
+            if raw >= 0i8 && raw <= 5i8 {
+                let idx: u8 = raw.to_u8()
+                writes[s.to_u64()] = TargetBinding {
+                    colortex_idx: idx,
+                    is_alt: false,
+                    active: true,
+                }
+                shadow_write = shadow_write | (1u8 << idx)
+                active_writes += 1u8
+            }
+        } else if raw >= 0i8 && raw <= 15i8 {
+            let idx: u8 = raw.to_u8()
+            let bit: u16 = 1u16 << idx.to_u16()
+            let cur_alt: bool = (flip_state_before & bit) != 0u16
+            let flips: bool = (pass.flip_mask & bit) != 0u16
+            let is_read: bool = (pass.read_colortex_mask & bit) != 0u16
+            let w_alt: bool = if flips || is_read { !cur_alt } else { cur_alt }
+            if is_read && !flips {
+                avoided = avoided | bit
+            }
+            writes[s.to_u64()] = TargetBinding {
+                colortex_idx: idx,
+                is_alt: w_alt,
+                active: true,
+            }
+            if w_alt {
+                write_alt = write_alt | bit
+            } else {
+                write_main = write_main | bit
+            }
+            active_writes += 1u8
+        }
+        s += 1u8
+    }
+
+    let reads: [TargetBinding; 16] = [empty_b; 16]
+    let read_count: u8 = 0u8
+    let read_main: u16 = 0u16
+    let read_alt: u16 = 0u16
+    let c: u8 = 0u8
+    while c < 16u8 {
+        let bit: u16 = 1u16 << c.to_u16()
+        if (pass.read_colortex_mask & bit) != 0u16 {
+            let cur_alt: bool = (flip_state_before & bit) != 0u16
+            reads[read_count.to_u64()] = TargetBinding {
+                colortex_idx: c,
+                is_alt: cur_alt,
+                active: true,
+            }
+            read_count += 1u8
+            if cur_alt {
+                read_alt = read_alt | bit
+            } else {
+                read_main = read_main | bit
+            }
+        }
+        c += 1u8
+    }
+
+    PassBindingPlan {
+        kind: pass.kind,
+        write_targets: writes,
+        write_slot_count: slot_count,
+        active_write_count: active_writes,
+        read_targets: reads,
+        read_count: read_count,
+        writes_backbuffer: is_final,
+        writes_shadow_color: is_shadow,
+        flip_state_before: flip_state_before,
+        flip_mask: pass.flip_mask,
+        flip_state_after: flip_state_before ^ pass.flip_mask,
+        read_main_mask: read_main,
+        read_alt_mask: read_alt,
+        write_main_mask: write_main,
+        write_alt_mask: write_alt,
+        feedback_avoided_mask: avoided,
+        shadow_write_mask: shadow_write,
+        shadow_mask: pass.shadow_mask,
+        depth_mask: pass.depth_mask,
+    }
+}
+
+/// Resolves every pass in `graph` sequentially starting from `flip_state = 0` into `out`
+/// without heap allocation, returning the number of passes written (`min(passes.len(), out.len())`).
+pub fn resolve_graph_bindings_into(
+    graph: glsl.CompiledPassGraph,
+    mut out: [PassBindingPlan],
+) -> u64 {
+    let n: u64 = std.num.min<u64>(graph.passes.len(), out.len())
+    let flip_state: u16 = 0u16
+    let i: u64 = 0u64
+    while i < n {
+        if graph.passes.get_view(i) is .Some(pass) {
+            let plan: PassBindingPlan = resolve_pass_bindings(pass, flip_state)
+            flip_state = plan.flip_state_after
+            out[i] = move plan
+        }
+        i += 1u64
+    }
+    n
+}
+
+/// Resolves every pass in `graph` sequentially starting from `flip_state = 0` and returns
+/// the ordered vector of `PassBindingPlan` entries.
+pub fn resolve_graph_bindings(graph: glsl.CompiledPassGraph) -> Vec<PassBindingPlan> {
+    let n: u64 = graph.passes.len()
+    let out: Vec<PassBindingPlan> = Vec.with_capacity<PassBindingPlan>(n)
+    let flip_state: u16 = 0u16
+    let i: u64 = 0u64
+    while i < n {
+        if graph.passes.get_view(i) is .Some(pass) {
+            let plan: PassBindingPlan = resolve_pass_bindings(pass, flip_state)
+            flip_state = plan.flip_state_after
+            out.push(move plan)
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn pgr_create_color_tex(w: u32, h: u32, internal_fmt: u16) -> u32 needs { gl_api.GlDispatch } {
+    let info: (u32, u32, bool) = colortex_format_upload_info(internal_fmt)
+    let filter: i32 = if info.2 { PGR_GL_NEAREST } else { PGR_GL_LINEAR }
+    gl_api.GlDispatch.create_tex2d(
+        w.to_i32(),
+        h.to_i32(),
+        internal_fmt.to_u32(),
+        info.0,
+        info.1,
+        filter,
+        PGR_GL_CLAMP_TO_EDGE,
+    )
+}
+
+priv fn pgr_create_depth_tex(w: u32, h: u32) -> u32 needs { gl_api.GlDispatch } {
+    gl_api.GlDispatch.create_tex2d(
+        w.to_i32(),
+        h.to_i32(),
+        PGR_GL_DEPTH_COMPONENT24,
+        PGR_GL_DEPTH_COMPONENT,
+        PGR_GL_UNSIGNED_INT,
+        PGR_GL_NEAREST,
+        PGR_GL_CLAMP_TO_EDGE,
+    )
+}
+
+/// Releases all OpenGL textures, helper FBOs, and the `IrisUniforms` UBO owned by `pool`,
+/// resetting all handles, masks, and dimensions to zero. Safe to call repeatedly.
+pub fn TargetPool.destroy_gpu(mut pool: TargetPool) needs { gl_api.GlDispatch } {
+    let i: u64 = 0u64
+    while i < 16u64 {
+        if pool.main_tex[i] != 0u32 {
+            gl_api.GlDispatch.delete_tex2d(pool.main_tex[i])
+            pool.main_tex[i] = 0u32
+        }
+        if pool.alt_tex[i] != 0u32 {
+            gl_api.GlDispatch.delete_tex2d(pool.alt_tex[i])
+            pool.alt_tex[i] = 0u32
+        }
+        pool.formats[i] = glsl.FMT_RGBA8
+        pool.scales[i] = (1.0f32, 1.0f32)
+        pool.widths[i] = 0u32
+        pool.heights[i] = 0u32
+        i += 1u64
+    }
+    i = 0u64
+    while i < 3u64 {
+        if pool.depth_fbo[i] != 0u32 {
+            gl_api.GlDispatch.delete_fbo(pool.depth_fbo[i])
+            pool.depth_fbo[i] = 0u32
+        }
+        if pool.depthtex[i] != 0u32 {
+            gl_api.GlDispatch.delete_tex2d(pool.depthtex[i])
+            pool.depthtex[i] = 0u32
+        }
+        i += 1u64
+    }
+    if pool.shadow_fbo != 0u32 {
+        gl_api.GlDispatch.delete_fbo(pool.shadow_fbo)
+        pool.shadow_fbo = 0u32
+    }
+    i = 0u64
+    while i < 2u64 {
+        if pool.shadowtex[i] != 0u32 {
+            gl_api.GlDispatch.delete_tex2d(pool.shadowtex[i])
+            pool.shadowtex[i] = 0u32
+        }
+        if pool.shadowcolor[i] != 0u32 {
+            gl_api.GlDispatch.delete_tex2d(pool.shadowcolor[i])
+            pool.shadowcolor[i] = 0u32
+        }
+        i += 1u64
+    }
+    if pool.iris_ubo != 0u32 {
+        gl_api.GlDispatch.delete_buffer(pool.iris_ubo)
+        pool.iris_ubo = 0u32
+    }
+    pool.shadow_res = 0u32
+    pool.view_w = 0u32
+    pool.view_h = 0u32
+    pool.allocated_main_mask = 0u16
+    pool.allocated_alt_mask = 0u16
+    pool.allocated_depth_mask = 0u8
+    pool.allocated_shadow_mask = 0u8
+    pool.vram_bytes = 0u64
+}
+
+/// Allocates the exact OpenGL textures and helper FBOs described by `plan` (no-op returning
+/// `true` when `pool.matches_plan(plan)` already holds).
+///
+/// Destroys any prior allocations before rebuilding, and rolls back cleanly with zero leaked
+/// handles if no OpenGL context is ready or any allocation fails.
+pub fn TargetPool.allocate_gpu(mut pool: TargetPool, plan: TargetAllocPlan) -> bool needs { gl_api.GlDispatch } {
+    if TargetPool.matches_plan(pool, plan) {
+        return true
+    }
+    let saved_ubo: u32 = pool.iris_ubo
+    pool.iris_ubo = 0u32
+    TargetPool.destroy_gpu(mut pool)
+    pool.iris_ubo = saved_ubo
+
+    if plan.view_w == 0u32 || plan.view_h == 0u32 {
+        return true
+    }
+    let probe: [u8; 1] = [0u8; 1]
+    if gl_api.GlDispatch.vendor_info(mut probe) < 0i32 {
+        return false
+    }
+
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let bit: u16 = 1u16 << i.to_u16()
+        if (plan.main_mask & bit) != 0u16 {
+            let tw: u32 = plan.widths[i]
+            let th: u32 = plan.heights[i]
+            let fmt: u16 = plan.formats[i]
+            let mtex: u32 = pgr_create_color_tex(tw, th, fmt)
+            if mtex == 0u32 {
+                TargetPool.destroy_gpu(mut pool)
+                return false
+            }
+            pool.main_tex[i] = mtex
+            pool.formats[i] = fmt
+            pool.scales[i] = plan.scales[i]
+            pool.widths[i] = tw
+            pool.heights[i] = th
+            if (plan.alt_mask & bit) != 0u16 {
+                let atex: u32 = pgr_create_color_tex(tw, th, fmt)
+                if atex == 0u32 {
+                    TargetPool.destroy_gpu(mut pool)
+                    return false
+                }
+                pool.alt_tex[i] = atex
+            }
+        }
+        i += 1u64
+    }
+
+    i = 0u64
+    while i < 3u64 {
+        let dbit: u8 = 1u8 << i.to_u8()
+        if (plan.depth_mask & dbit) != 0u8 {
+            let dtex: u32 = pgr_create_depth_tex(plan.view_w, plan.view_h)
+            if dtex == 0u32 {
+                TargetPool.destroy_gpu(mut pool)
+                return false
+            }
+            pool.depthtex[i] = dtex
+            let dfbo: u32 = gl_api.GlDispatch.create_fbo(0u32, 0u32, 0u32, dtex)
+            if dfbo == 0u32 {
+                TargetPool.destroy_gpu(mut pool)
+                return false
+            }
+            pool.depth_fbo[i] = dfbo
+        }
+        i += 1u64
+    }
+
+    if plan.shadow_mask != 0u8 && plan.shadow_res > 0u32 {
+        let sr: u32 = plan.shadow_res
+        i = 0u64
+        while i < 2u64 {
+            let sbit: u8 = 1u8 << i.to_u8()
+            if (plan.shadow_mask & sbit) != 0u8 {
+                let stex: u32 = pgr_create_depth_tex(sr, sr)
+                if stex == 0u32 {
+                    TargetPool.destroy_gpu(mut pool)
+                    return false
+                }
+                pool.shadowtex[i] = stex
+            }
+            let cbit: u8 = 1u8 << (2u8 + i.to_u8())
+            if (plan.shadow_mask & cbit) != 0u8 {
+                let ctex: u32 = pgr_create_color_tex(sr, sr, glsl.FMT_RGBA8)
+                if ctex == 0u32 {
+                    TargetPool.destroy_gpu(mut pool)
+                    return false
+                }
+                pool.shadowcolor[i] = ctex
+            }
+            i += 1u64
+        }
+        if pool.shadowtex[0] != 0u32 || pool.shadowcolor[0] != 0u32 {
+            pool.shadow_fbo = gl_api.GlDispatch.create_fbo(
+                pool.shadowcolor[0],
+                pool.shadowcolor[1],
+                0u32,
+                pool.shadowtex[0],
+            )
+            if pool.shadow_fbo == 0u32 {
+                TargetPool.destroy_gpu(mut pool)
+                return false
+            }
+        }
+    }
+
+    if pool.iris_ubo == 0u32 {
+        pool.iris_ubo = gl_api.GlDispatch.create_buffer(IRIS_UBO_BYTES, PGR_GL_DYNAMIC_DRAW)
+        if pool.iris_ubo == 0u32 {
+            TargetPool.destroy_gpu(mut pool)
+            return false
+        }
+    }
+
+    pool.view_w = plan.view_w
+    pool.view_h = plan.view_h
+    pool.shadow_res = plan.shadow_res
+    pool.allocated_main_mask = plan.main_mask
+    pool.allocated_alt_mask = plan.alt_mask
+    pool.allocated_depth_mask = plan.depth_mask
+    pool.allocated_shadow_mask = plan.shadow_mask
+    pool.vram_bytes = plan.vram_bytes
+    true
+}
+
+/// Packs `block` into a stack `std140` buffer (`736 B`), uploads it into `pool.iris_ubo`
+/// (creating the UBO lazily when needed), and binds it to `binding` (typically `IRIS_UBO_SLOT`).
+pub fn TargetPool.upload_iris_ubo(
+    mut pool: TargetPool,
+    block: IrisUniformBlock,
+    binding: u32,
+) -> bool needs { gl_api.GlDispatch } {
+    if pool.iris_ubo == 0u32 {
+        let probe: [u8; 1] = [0u8; 1]
+        if gl_api.GlDispatch.vendor_info(mut probe) < 0i32 {
+            return false
+        }
+        pool.iris_ubo = gl_api.GlDispatch.create_buffer(IRIS_UBO_BYTES, PGR_GL_DYNAMIC_DRAW)
+        if pool.iris_ubo == 0u32 {
+            return false
+        }
+    }
+    let buf: [u8; 736] = [0u8; 736]
+    if !pack_iris_uniforms_std140(block, mut buf) {
+        return false
+    }
+    gl_api.GlDispatch.update_buffer(pool.iris_ubo, PGR_GL_UNIFORM_BUFFER, 0u64, buf)
+    gl_api.GlDispatch.bind_ubo_base(binding, pool.iris_ubo, 0u64, IRIS_UBO_BYTES)
+    true
+}
+
+/// Binds every sampled `colortex` read target in `plan` to texture unit `base_unit + colortex_idx`.
+pub fn TargetPool.bind_pass_reads_gpu(
+    pool: TargetPool,
+    plan: PassBindingPlan,
+    base_unit: u32,
+) needs { gl_api.GlDispatch } {
+    let i: u8 = 0u8
+    while i < plan.read_count && i < 16u8 {
+        let b: TargetBinding = plan.read_targets[i.to_u64()]
+        if b.active {
+            let tex: u32 = TargetPool.colortex_tex(pool, b.colortex_idx, b.is_alt)
+            if tex != 0u32 {
+                gl_api.GlDispatch.bind_tex2d(base_unit + b.colortex_idx.to_u32(), tex)
+            }
+        }
+        i += 1u8
+    }
+}

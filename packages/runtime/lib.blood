@@ -334,7 +334,7 @@ priv fn apply_pack_and_knobs(
     pack_idx: i32,
     instant: bool,
     knobs: Vec<(str, f32)>,
-) needs { sys.SysC } {
+) {
     if pack_idx >= 0i32 {
         let pidx: u32 = pack_idx.to_u32()
         if core.gl_ready {
@@ -486,7 +486,7 @@ priv fn ensure_ember_init(mut mods: BuiltinMods, bh: u64) needs { sys.SysC, RtC 
     mods.ember_inited = true
 }
 
-priv fn init_beam_renderer_preserving(move prev: gpu.BeamRenderer) -> gpu.BeamRenderer needs { sys.SysC } {
+priv fn init_beam_renderer_preserving(move prev: gpu.BeamRenderer) -> gpu.BeamRenderer needs { gl_api.GlDispatch } {
     let saved_count: u32 = prev.builder.segment_count
     let saved_builder: gpu.WireframeBuilder = move prev.builder
     let br: gpu.BeamRenderer = gpu.BeamRenderer.init()
@@ -496,7 +496,7 @@ priv fn init_beam_renderer_preserving(move prev: gpu.BeamRenderer) -> gpu.BeamRe
     br
 }
 
-priv fn init_mesh_renderer_preserving(move prev: gpu.MeshRenderer) -> gpu.MeshRenderer needs { sys.SysC } {
+priv fn init_mesh_renderer_preserving(move prev: gpu.MeshRenderer) -> gpu.MeshRenderer needs { gl_api.GlDispatch } {
     let saved_count: u32 = prev.batch.count
     let saved_batch: gpu.InstanceBatch = move prev.batch
     let mr: gpu.MeshRenderer = gpu.MeshRenderer.init()
@@ -506,7 +506,7 @@ priv fn init_mesh_renderer_preserving(move prev: gpu.MeshRenderer) -> gpu.MeshRe
     mr
 }
 
-priv fn init_particle_renderer_preserving(move prev: gpu.ParticleRenderer) -> gpu.ParticleRenderer needs { sys.SysC } {
+priv fn init_particle_renderer_preserving(move prev: gpu.ParticleRenderer) -> gpu.ParticleRenderer needs { gl_api.GlDispatch } {
     let cols: u32 = prev.atlas_cols
     let rows: u32 = prev.atlas_rows
     let pr: gpu.ParticleRenderer = gpu.ParticleRenderer.init()
@@ -620,7 +620,7 @@ priv fn flush_bridge_outputs(
     out_flags
 }
 
-priv fn maybe_init_gl(mut core: RuntimeCore, final_attempt: bool) needs { sys.SysC, RtC } {
+priv fn maybe_init_gl(mut core: RuntimeCore, final_attempt: bool) needs { gl_api.GlDispatch, sys.SysC, RtC } {
     if core.gl_attempted || core.gl_ready {
         return
     }
@@ -641,7 +641,7 @@ priv fn maybe_init_gl(mut core: RuntimeCore, final_attempt: bool) needs { sys.Sy
         let uh: u64 = ui_handle()
         let ctx: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
         defer std.hot.box_put<ui.UiContext>(uh, move ctx)
-        ui.init_gpu(mut ctx)
+        ui.init_gpu_gl(mut ctx)
         if !ctx.gpu_ready {
             agent.record_log(mut core.agent, 2u8, "runtime", "ui.init_gpu failed", "")
         }
@@ -1918,11 +1918,11 @@ priv fn poll_control_inner(
     mut mods: BuiltinMods,
     frame_addr: u64,
     force_default_fbo: bool,
-) -> i32 needs { sys.SysC, std.sys.Clock, std.sys.Fs, RtC } {
+) -> i32 needs { sys.SysC, gl_api.GlDispatch, std.sys.Clock, std.sys.Fs, RtC } {
     if !core.initialized {
         return 0i32
     }
-    if core.mvid.active && core.agent.rec.state != video.RecordState.Recording {
+    if core.mvid.active && core.agent.rec.state == video.RecordState.Idle {
         mvid_finalize(mut core)
     }
     if !core.agent.ready {
@@ -1948,7 +1948,7 @@ priv fn poll_control_inner(
         core.gpu.wrap_fbo = saved_wrap
     }
 
-    if core.mvid.active && core.agent.rec.state != video.RecordState.Recording {
+    if core.mvid.active && core.agent.rec.state == video.RecordState.Idle {
         mvid_finalize(mut core)
     }
     if core.agent.trace_active && (core.host_flags & wire.HOST_FLAG_SERVER) == 0u32 {
@@ -2153,7 +2153,7 @@ pub fn rt_init(frame_addr: u64, gl_loader: u64) -> i32 needs {
 }
 
 /// Shuts down the runtime cleanly without ever calling Win32 `FreeLibrary`.
-pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
+pub fn rt_shutdown() needs { sys.SysC, gl_api.GlDispatch, RtC, std.sys.Fs } {
     RtC.mrt_lock()
     defer RtC.mrt_unlock()
     if RtC.mrt_slot_get(SLOT_CORE) == 0u64 {
@@ -2185,7 +2185,7 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     }
     if core.gl_ready {
         bloodstream.destroy(mut mods.bloodstream)
-        ui.destroy_gpu(mut ctx)
+        ui.destroy_gpu_gl(mut ctx)
         gpu.BeamRenderer.destroy(mut core.beams)
         gpu.BeamRenderer.destroy(mut core.beams_alpha)
         gpu.MeshRenderer.destroy(mut core.meshes)
@@ -2249,6 +2249,7 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
 /// Dispatches a single lifecycle or frame hook bit against built-in and dynamic mods.
 pub fn rt_dispatch(frame_addr: u64, hook_bit: u64) -> u32 needs {
     sys.SysC,
+    gl_api.GlDispatch,
     RtC,
     std.sys.Fs,
     std.sys.Clock,
@@ -2288,6 +2289,7 @@ pub fn rt_dispatch(frame_addr: u64, hook_bit: u64) -> u32 needs {
 
     if hook_bit == wire.HOOK_FRAME_BEGIN {
         core.frame_begin_ns = t_start
+        core.agent.draw_calls = 0u32
         maybe_init_gl(mut core, false)
         if builtin_active(core, 2u32) {
             sync_bridge_from_core(core, false, true)
@@ -2426,10 +2428,15 @@ pub fn rt_dispatch(frame_addr: u64, hook_bit: u64) -> u32 needs {
                     fbw,
                     fbh,
                 )
+                agent.record_draw_calls(mut core.agent, 1u32)
             }
             if has_beams {
+                let ba_n: u32 = gpu.BeamRenderer.count(core.beams_alpha)
+                let b_n: u32 = gpu.BeamRenderer.count(core.beams)
                 gpu.BeamRenderer.flush(mut core.beams_alpha, core.gpu.ubo_buf, draw_fbo, fbw, fbh, false)
                 gpu.BeamRenderer.flush(mut core.beams, core.gpu.ubo_buf, draw_fbo, fbw, fbh, true)
+                if ba_n > 0u32 { agent.record_draw_calls(mut core.agent, 1u32) }
+                if b_n > 0u32 { agent.record_draw_calls(mut core.agent, 1u32) }
             }
             if has_particles {
                 let cut_n: u32 = (core.particle_cutout.len() / gpu.PARTICLE_INSTANCE_BYTES).to_u32()
@@ -2445,6 +2452,7 @@ pub fn rt_dispatch(frame_addr: u64, hook_bit: u64) -> u32 needs {
                         fbw,
                         fbh,
                     )
+                    agent.record_draw_calls(mut core.agent, 1u32)
                 }
                 let alp_n: u32 = (core.particle_alpha.len() / gpu.PARTICLE_INSTANCE_BYTES).to_u32()
                 if alp_n > 0u32 {
@@ -2459,6 +2467,7 @@ pub fn rt_dispatch(frame_addr: u64, hook_bit: u64) -> u32 needs {
                         fbw,
                         fbh,
                     )
+                    agent.record_draw_calls(mut core.agent, 1u32)
                 }
                 let add_n: u32 = (core.particle_additive.len() / gpu.PARTICLE_INSTANCE_BYTES).to_u32()
                 if add_n > 0u32 {
@@ -2473,6 +2482,7 @@ pub fn rt_dispatch(frame_addr: u64, hook_bit: u64) -> u32 needs {
                         fbw,
                         fbh,
                     )
+                    agent.record_draw_calls(mut core.agent, 1u32)
                 }
                 clear_particle_queues(mut core)
             }
@@ -2620,7 +2630,9 @@ pub fn rt_dispatch(frame_addr: u64, hook_bit: u64) -> u32 needs {
             set_ui_owner("showcase")
             let tm: u64 = std.sys.Clock.now()
             let ctx_sc: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
-            showcase.render_showcase_ui(mut mods.showcase, mut ctx_sc, log_w.to_f32(), log_h.to_f32())
+            provide { RuntimeHost(bh) } {
+                showcase.render_showcase_ui_with_host(mut mods.showcase, mut ctx_sc, log_w.to_f32(), log_h.to_f32())
+            }
             std.hot.box_put<ui.UiContext>(uh, move ctx_sc)
             record_mod_timing(mut core, SHOWCASE_MOD_SLOT, tm, std.sys.Clock.now(), true)
             if mods.showcase.open {
@@ -2642,15 +2654,19 @@ pub fn rt_dispatch(frame_addr: u64, hook_bit: u64) -> u32 needs {
         }
 
         if core.gl_ready {
-            sys.SysC.msys_gl_save_state()
-            sys.SysC.msys_gl_bind_fbo(0u32, fbw, fbh)
+            gl_api.GlDispatch.save_state()
+            gl_api.GlDispatch.bind_fbo(0u32, fbw, fbh)
             let ctx_end: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
-            ui.flush_gpu(mut ctx_end)
+            ui.flush_gpu_gl(mut ctx_end)
+            let ui_drew: bool = ctx_end.gpu_ready && ctx_end.inst_count > 0u32
             std.hot.box_put<ui.UiContext>(uh, move ctx_end)
+            if ui_drew {
+                agent.record_draw_calls(mut core.agent, 1u32)
+            }
             if video.RecordSession.is_active(core.agent.rec) || core.mvid.active {
                 mvid_capture_gl_frame(mut core, fbw, fbh)
             }
-            sys.SysC.msys_gl_restore_state()
+            gl_api.GlDispatch.restore_state()
         } else if core.mvid.active && core.agent.rec.state != video.RecordState.Recording {
             mvid_finalize(mut core)
         }
@@ -2720,7 +2736,7 @@ pub fn rt_dispatch(frame_addr: u64, hook_bit: u64) -> u32 needs {
 }
 
 /// Handles framebuffer resize notifications from the host.
-pub fn rt_on_resize(frame_addr: u64, w: i32, h: i32) needs { sys.SysC, RtC, std.sys.Clock } {
+pub fn rt_on_resize(frame_addr: u64, w: i32, h: i32) needs { sys.SysC, gl_api.GlDispatch, RtC, std.sys.Clock } {
     RtC.mrt_lock()
     defer RtC.mrt_unlock()
     if RtC.mrt_slot_get(SLOT_CORE) == 0u64 {
@@ -2752,7 +2768,7 @@ pub fn rt_on_resize(frame_addr: u64, w: i32, h: i32) needs { sys.SysC, RtC, std.
 }
 
 /// Polls the non-blocking loopback `marrow/agent` HTTP server once.
-pub fn rt_poll_control(frame_addr: u64) -> i32 needs { sys.SysC, RtC, std.sys.Clock, std.sys.Fs } {
+pub fn rt_poll_control(frame_addr: u64) -> i32 needs { sys.SysC, gl_api.GlDispatch, RtC, std.sys.Clock, std.sys.Fs } {
     RtC.mrt_lock()
     defer RtC.mrt_unlock()
     if RtC.mrt_slot_get(SLOT_CORE) == 0u64 {
@@ -2844,11 +2860,356 @@ priv fn split_content_id(raw_id: [u8]) -> Option<(str, str)> {
     .Some((bytes_to_str(raw_id[0u64..colon]), bytes_to_str(raw_id[colon + 1u64..n])))
 }
 
+priv struct MergeSeenTables {
+    pub blocks: Map<u64, bool>
+    pub items: Map<u64, bool>
+    pub fluids: Map<u64, bool>
+    pub chemicals: Map<u64, bool>
+    pub entities: Map<u64, bool>
+    pub enchantments: Map<u64, bool>
+    pub effects: Map<u64, bool>
+    pub damage_types: Map<u64, bool>
+    pub sounds: Map<u64, bool>
+    pub particles: Map<u64, bool>
+    pub biomes: Map<u64, bool>
+    pub dimensions: Map<u64, bool>
+    pub creative_tabs: Map<u64, bool>
+    pub keybinds: Map<u64, bool>
+    pub advancements: Map<u64, bool>
+    pub state_props: Map<u64, bool>
+}
+
+priv fn MergeSeenTables.new() -> MergeSeenTables {
+    MergeSeenTables {
+        blocks: Map.new<u64, bool>(),
+        items: Map.new<u64, bool>(),
+        fluids: Map.new<u64, bool>(),
+        chemicals: Map.new<u64, bool>(),
+        entities: Map.new<u64, bool>(),
+        enchantments: Map.new<u64, bool>(),
+        effects: Map.new<u64, bool>(),
+        damage_types: Map.new<u64, bool>(),
+        sounds: Map.new<u64, bool>(),
+        particles: Map.new<u64, bool>(),
+        biomes: Map.new<u64, bool>(),
+        dimensions: Map.new<u64, bool>(),
+        creative_tabs: Map.new<u64, bool>(),
+        keybinds: Map.new<u64, bool>(),
+        advancements: Map.new<u64, bool>(),
+        state_props: Map.new<u64, bool>(),
+    }
+}
+
+priv fn merge_content_pack_slot(
+    raw: [u8],
+    view: content.ContentPackView,
+    mut b: content.ContentPackBuilder,
+    mut seen: MergeSeenTables,
+) {
+    let has_shapes: bool = content.block_shape_count(raw) > 0u32
+    let has_props: bool = content.block_state_prop_count(raw) > 0u32
+    let accepted_block_idx: Map<u32, u64> = Map.new<u32, u64>()
+    let accepted_ns: Vec<str> = Vec.new<str>()
+    let accepted_path: Vec<str> = Vec.new<str>()
+
+    let bn: u32 = view.count(content.TBL_BLOCK)
+    let bi: u32 = 0u32
+    while bi < bn {
+        if content.block_at(raw, bi) is .Some(d) {
+            if split_content_id(view.read_str(raw, d.name_off, d.name_len)) is .Some((ns, path)) {
+                let key: u64 = content.id_hash(ns, path)
+                if !seen.blocks.contains(key) {
+                    seen.blocks.insert(key, true)
+                    if has_shapes {
+                        b.add_block_with_shape(ns, path, d, content.block_shape_at(raw, bi))
+                    } else {
+                        b.add_block(ns, path, d)
+                    }
+                    if has_props {
+                        if content.read_block_state_props(raw, bi) is .Some(span) && span.prop_count > 0u8 {
+                            let hashes: Vec<u64> = Vec.with_capacity<u64>(span.prop_count.to_u64())
+                            let pi: u8 = 0u8
+                            while pi < span.prop_count {
+                                if content.block_state_prop_at(raw, bi, pi) is .Some(sp) {
+                                    hashes.push(sp.id_hash)
+                                }
+                                pi += 1u8
+                            }
+                            if hashes.len() > 0u64 {
+                                let _ok: bool = b.set_block_state_props(ns, path, hashes.view_of())
+                            }
+                        }
+                    }
+                    let slot_pos: u64 = accepted_ns.len()
+                    accepted_block_idx.insert(bi, slot_pos)
+                    accepted_ns.push(move ns)
+                    accepted_path.push(move path)
+                }
+            }
+        }
+        bi += 1u32
+    }
+
+    let msh2: [u8] = content.mcnt_msh2_slice(raw)
+    if msh2.len() >= content.MSH2_HEADER_BYTES && content.msh2_verify(msh2) && accepted_ns.len() > 0u64 {
+        let ec: u32 = content.msh2_entry_count(msh2)
+        let pool_off: u64 = content.MSH2_HEADER_BYTES + ec.to_u64() * content.MSH2_INDEX_ENTRY_BYTES
+        let ei: u32 = 0u32
+        while ei < ec {
+            let off: u64 = content.MSH2_HEADER_BYTES + ei.to_u64() * content.MSH2_INDEX_ENTRY_BYTES
+            let blk_i: u32 = wire.get_u32_le(msh2, off)
+            let pos_opt: Option<u64> = try {
+                .Some(accepted_block_idx.get(blk_i)?)
+            } catch {
+                std.NotFound { .. } => .None,
+            }
+            if pos_opt is .Some(pos) {
+                let state_key: u16 = wire.get_u16_le(msh2, off + 4u64)
+                let channel: u8 = msh2[off + 6u64]
+                let first_box: u32 = wire.get_u32_le(msh2, off + 8u64)
+                let box_count: u32 = wire.get_u32_le(msh2, off + 12u64)
+                let boxes: Vec<content.QuarterBox> = Vec.with_capacity<content.QuarterBox>(box_count.to_u64())
+                let byte_off: u64 = pool_off + first_box.to_u64() * content.MSH2_BOX_BYTES
+                let qi: u32 = 0u32
+                while qi < box_count {
+                    if content.msh2_read_box(msh2, byte_off, qi) is .Some(qb) {
+                        boxes.push(qb)
+                    }
+                    qi += 1u32
+                }
+                let _ok: bool = b.set_block_shape_msh2_channel(
+                    accepted_ns[pos],
+                    accepted_path[pos],
+                    state_key,
+                    channel,
+                    boxes.view_of(),
+                )
+            }
+            ei += 1u32
+        }
+    }
+
+    let i: u32 = 0u32
+    let n: u32 = view.count(content.TBL_ITEM)
+    while i < n {
+        if content.item_at(raw, i) is .Some(d) {
+            if split_content_id(view.read_str(raw, d.name_off, d.name_len)) is .Some((ns, path)) {
+                let key: u64 = content.id_hash(ns, path)
+                if !seen.items.contains(key) {
+                    seen.items.insert(key, true)
+                    b.add_item(ns, path, d)
+                }
+            }
+        }
+        i += 1u32
+    }
+    i = 0u32
+    n = view.count(content.TBL_FLUID)
+    while i < n {
+        if content.fluid_at(raw, i) is .Some(d) {
+            if split_content_id(view.read_str(raw, d.name_off, d.name_len)) is .Some((ns, path)) {
+                let key: u64 = content.id_hash(ns, path)
+                if !seen.fluids.contains(key) {
+                    seen.fluids.insert(key, true)
+                    b.add_fluid(ns, path, d)
+                }
+            }
+        }
+        i += 1u32
+    }
+    i = 0u32
+    n = view.count(content.TBL_CHEMICAL)
+    while i < n {
+        if content.chemical_at(raw, i) is .Some(d) {
+            if split_content_id(view.read_str(raw, d.name_off, d.name_len)) is .Some((ns, path)) {
+                let key: u64 = content.id_hash(ns, path)
+                if !seen.chemicals.contains(key) {
+                    seen.chemicals.insert(key, true)
+                    b.add_chemical(ns, path, d)
+                }
+            }
+        }
+        i += 1u32
+    }
+    i = 0u32
+    n = view.count(content.TBL_ENTITY)
+    while i < n {
+        if content.entity_at(raw, i) is .Some(d) {
+            if split_content_id(view.read_str(raw, d.name_off, d.name_len)) is .Some((ns, path)) {
+                let key: u64 = content.id_hash(ns, path)
+                if !seen.entities.contains(key) {
+                    seen.entities.insert(key, true)
+                    b.add_entity(ns, path, d)
+                }
+            }
+        }
+        i += 1u32
+    }
+    i = 0u32
+    n = view.count(content.TBL_ENCHANTMENT)
+    while i < n {
+        if content.enchantment_at(raw, i) is .Some(d) {
+            if split_content_id(view.read_str(raw, d.name_off, d.name_len)) is .Some((ns, path)) {
+                let key: u64 = content.id_hash(ns, path)
+                if !seen.enchantments.contains(key) {
+                    seen.enchantments.insert(key, true)
+                    b.add_enchantment(ns, path, d)
+                }
+            }
+        }
+        i += 1u32
+    }
+    i = 0u32
+    n = view.count(content.TBL_EFFECT)
+    while i < n {
+        if content.effect_at(raw, i) is .Some(d) {
+            if split_content_id(view.read_str(raw, d.name_off, d.name_len)) is .Some((ns, path)) {
+                let key: u64 = content.id_hash(ns, path)
+                if !seen.effects.contains(key) {
+                    seen.effects.insert(key, true)
+                    b.add_effect(ns, path, d)
+                }
+            }
+        }
+        i += 1u32
+    }
+    i = 0u32
+    n = view.count(content.TBL_DAMAGE_TYPE)
+    while i < n {
+        if content.damage_type_at(raw, i) is .Some(d) {
+            if split_content_id(view.read_str(raw, d.name_off, d.name_len)) is .Some((ns, path)) {
+                let key: u64 = content.id_hash(ns, path)
+                if !seen.damage_types.contains(key) {
+                    seen.damage_types.insert(key, true)
+                    b.add_damage_type(ns, path, d)
+                }
+            }
+        }
+        i += 1u32
+    }
+    i = 0u32
+    n = view.count(content.TBL_SOUND)
+    while i < n {
+        if content.sound_at(raw, i) is .Some(d) {
+            if split_content_id(view.read_str(raw, d.name_off, d.name_len)) is .Some((ns, path)) {
+                let key: u64 = content.id_hash(ns, path)
+                if !seen.sounds.contains(key) {
+                    seen.sounds.insert(key, true)
+                    let subtitle: str = bytes_to_str(view.read_str(raw, d.subtitle_off, d.subtitle_len))
+                    b.add_sound(ns, path, subtitle, d)
+                }
+            }
+        }
+        i += 1u32
+    }
+    i = 0u32
+    n = view.count(content.TBL_PARTICLE)
+    while i < n {
+        if content.particle_at(raw, i) is .Some(d) {
+            if split_content_id(view.read_str(raw, d.name_off, d.name_len)) is .Some((ns, path)) {
+                let key: u64 = content.id_hash(ns, path)
+                if !seen.particles.contains(key) {
+                    seen.particles.insert(key, true)
+                    b.add_particle(ns, path, d)
+                }
+            }
+        }
+        i += 1u32
+    }
+    i = 0u32
+    n = view.count(content.TBL_BIOME)
+    while i < n {
+        if content.biome_at(raw, i) is .Some(d) {
+            if split_content_id(view.read_str(raw, d.name_off, d.name_len)) is .Some((ns, path)) {
+                let key: u64 = content.id_hash(ns, path)
+                if !seen.biomes.contains(key) {
+                    seen.biomes.insert(key, true)
+                    b.add_biome(ns, path, d)
+                }
+            }
+        }
+        i += 1u32
+    }
+    i = 0u32
+    n = view.count(content.TBL_DIMENSION)
+    while i < n {
+        if content.dimension_at(raw, i) is .Some(d) {
+            if split_content_id(view.read_str(raw, d.name_off, d.name_len)) is .Some((ns, path)) {
+                let key: u64 = content.id_hash(ns, path)
+                if !seen.dimensions.contains(key) {
+                    seen.dimensions.insert(key, true)
+                    b.add_dimension(ns, path, d)
+                }
+            }
+        }
+        i += 1u32
+    }
+    i = 0u32
+    n = view.count(content.TBL_CREATIVE_TAB)
+    while i < n {
+        if content.creative_tab_at(raw, i) is .Some(d) {
+            if split_content_id(view.read_str(raw, d.name_off, d.name_len)) is .Some((ns, path)) {
+                let key: u64 = content.id_hash(ns, path)
+                if !seen.creative_tabs.contains(key) {
+                    seen.creative_tabs.insert(key, true)
+                    let title: str = bytes_to_str(view.read_str(raw, d.title_off, d.title_len))
+                    b.add_creative_tab(ns, path, title, d)
+                }
+            }
+        }
+        i += 1u32
+    }
+    i = 0u32
+    n = view.count(content.TBL_KEYBIND)
+    while i < n {
+        if content.keybind_at(raw, i) is .Some(d) {
+            if split_content_id(view.read_str(raw, d.name_off, d.name_len)) is .Some((ns, path)) {
+                let key: u64 = content.id_hash(ns, path)
+                if !seen.keybinds.contains(key) {
+                    seen.keybinds.insert(key, true)
+                    let category: str = bytes_to_str(view.read_str(raw, d.category_off, d.category_len))
+                    b.add_keybind(ns, path, category, d)
+                }
+            }
+        }
+        i += 1u32
+    }
+    i = 0u32
+    n = view.count(content.TBL_ADVANCEMENT)
+    while i < n {
+        if content.advancement_at(raw, i) is .Some(d) {
+            if split_content_id(view.read_str(raw, d.name_off, d.name_len)) is .Some((ns, path)) {
+                let key: u64 = content.id_hash(ns, path)
+                if !seen.advancements.contains(key) {
+                    seen.advancements.insert(key, true)
+                    let title: str = bytes_to_str(view.read_str(raw, d.title_off, d.title_len))
+                    let desc: str = bytes_to_str(view.read_str(raw, d.desc_off, d.desc_len))
+                    b.add_advancement(ns, path, title, desc, d)
+                }
+            }
+        }
+        i += 1u32
+    }
+    i = 0u32
+    n = view.count(content.TBL_STATE_PROP)
+    while i < n {
+        if content.state_prop_at(raw, i) is .Some(d) {
+            if split_content_id(view.read_str(raw, d.name_off, d.name_len)) is .Some((ns, path)) {
+                let key: u64 = content.id_hash(ns, path)
+                if !seen.state_props.contains(key) {
+                    seen.state_props.insert(key, true)
+                    let values: str = bytes_to_str(view.read_str(raw, d.values_off, d.values_len))
+                    b.add_state_prop(ns, path, values, d)
+                }
+            }
+        }
+        i += 1u32
+    }
+}
+
 priv fn clot_slots_merge_content_defs(addrs: [u64; 16], lens: [u64; 16]) -> Vec<u8> needs { sys.SysC } {
     let b: content.ContentPackBuilder = content.ContentPackBuilder.new()
-    let seen_blocks: Map<u64, bool> = Map.new<u64, bool>()
-    let seen_items: Map<u64, bool> = Map.new<u64, bool>()
-    let seen_entities: Map<u64, bool> = Map.new<u64, bool>()
+    let seen: MergeSeenTables = MergeSeenTables.new()
     let total_read: u64 = 0u64
     let valid_slots: u32 = 0u32
     let first_valid: Vec<u8> = Vec.new<u8>()
@@ -2864,54 +3225,7 @@ priv fn clot_slots_merge_content_defs(addrs: [u64; 16], lens: [u64; 16]) -> Vec<
                     sys.SysC.msys_mem_copy(addr + sec_off, mut raw_buf.view_of_mut())
                     let raw: [u8] = raw_buf.view_of()
                     if content.ContentPackView.open(raw) is .Ok { value } {
-                        let view: content.ContentPackView = value
-                        let has_shapes: bool = content.block_shape_count(raw) > 0u32
-                        let bn: u32 = view.count(content.TBL_BLOCK)
-                        let bi: u32 = 0u32
-                        while bi < bn {
-                            if content.block_at(raw, bi) is .Some(d) {
-                                if split_content_id(view.read_str(raw, d.name_off, d.name_len)) is .Some((ns, path)) {
-                                    let key: u64 = content.id_hash(ns, path)
-                                    if !seen_blocks.contains(key) {
-                                        seen_blocks.insert(key, true)
-                                        if has_shapes {
-                                            b.add_block_with_shape(ns, path, d, content.block_shape_at(raw, bi))
-                                        } else {
-                                            b.add_block(ns, path, d)
-                                        }
-                                    }
-                                }
-                            }
-                            bi += 1u32
-                        }
-                        let in_cnt: u32 = view.count(content.TBL_ITEM)
-                        let ii: u32 = 0u32
-                        while ii < in_cnt {
-                            if content.item_at(raw, ii) is .Some(d) {
-                                if split_content_id(view.read_str(raw, d.name_off, d.name_len)) is .Some((ns, path)) {
-                                    let key: u64 = content.id_hash(ns, path)
-                                    if !seen_items.contains(key) {
-                                        seen_items.insert(key, true)
-                                        b.add_item(ns, path, d)
-                                    }
-                                }
-                            }
-                            ii += 1u32
-                        }
-                        let en: u32 = view.count(content.TBL_ENTITY)
-                        let ei: u32 = 0u32
-                        while ei < en {
-                            if content.entity_at(raw, ei) is .Some(d) {
-                                if split_content_id(view.read_str(raw, d.name_off, d.name_len)) is .Some((ns, path)) {
-                                    let key: u64 = content.id_hash(ns, path)
-                                    if !seen_entities.contains(key) {
-                                        seen_entities.insert(key, true)
-                                        b.add_entity(ns, path, d)
-                                    }
-                                }
-                            }
-                            ei += 1u32
-                        }
+                        merge_content_pack_slot(raw, value, mut b, mut seen)
                         valid_slots += 1u32
                         if valid_slots == 1u32 {
                             first_valid = move raw_buf
@@ -3395,7 +3709,9 @@ pub fn c_shutdown() {
         RtC,
         std.sys.SystemFs,
     } {
-        rt_shutdown()
+        provide { LiveGlDispatch } {
+            rt_shutdown()
+        }
     }
 }
 
@@ -3408,7 +3724,9 @@ pub fn c_dispatch(frame_addr: u64, hook_bit: u64) -> u32 {
         std.sys.SystemFs,
         std.sys.SystemClock,
     } {
-        rt_dispatch(frame_addr, hook_bit)
+        provide { LiveGlDispatch } {
+            rt_dispatch(frame_addr, hook_bit)
+        }
     }
 }
 
@@ -3420,7 +3738,9 @@ pub fn c_on_resize(frame_addr: u64, w: i32, h: i32) {
         RtC,
         std.sys.SystemClock,
     } {
-        rt_on_resize(frame_addr, w, h)
+        provide { LiveGlDispatch } {
+            rt_on_resize(frame_addr, w, h)
+        }
     }
 }
 
@@ -3433,7 +3753,9 @@ pub fn c_poll_control(frame_addr: u64) -> i32 {
         std.sys.SystemClock,
         std.sys.SystemFs,
     } {
-        rt_poll_control(frame_addr)
+        provide { LiveGlDispatch } {
+            rt_poll_control(frame_addr)
+        }
     }
 }
 

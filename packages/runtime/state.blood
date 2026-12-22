@@ -282,6 +282,14 @@ pub struct MvidRecorder {
     pub buf: std.bytes.Bytes
     /// Reusable RGBA8 readback scratch buffer (`width * height * 4` bytes).
     pub scratch_rgba: Vec<u8>
+    /// FIFO ring of `video.PboRing` slot indices awaiting async GL readback (`0xFF` marks a read to discard).
+    pub pending_slots: [u8; 4]
+    /// Read cursor inside `pending_slots`.
+    pub pending_head: u8
+    /// Number of occupied entries inside `pending_slots`.
+    pub pending_count: u8
+    /// Consecutive zero-byte polls observed while `Draining` before dropping a stalled slot.
+    pub drain_misses: u8
 }
 
 /// Constructs an idle, empty `MvidRecorder`.
@@ -297,6 +305,10 @@ pub fn MvidRecorder.new() -> MvidRecorder {
         frame_count: 0u32,
         buf: std.bytes.Bytes.new(),
         scratch_rgba: Vec.new<u8>(),
+        pending_slots: [0u8; 4],
+        pending_head: 0u8,
+        pending_count: 0u8,
+        drain_misses: 0u8,
     }
 }
 
@@ -628,9 +640,9 @@ pub fn HostBridge.new() -> HostBridge {
     }
 }
 
-/// Constructs an uninitialized offline `GpuPipeline` via `gpu.init_gpu(0, "")`.
-pub fn offline_gpu() -> gpu.GpuPipeline needs { sys.SysC } {
-    gpu.init_gpu(0u64, "")
+/// Constructs an uninitialized offline `GpuPipeline` without touching OpenGL.
+pub fn offline_gpu() -> gpu.GpuPipeline {
+    gpu.GpuPipeline.offline()
 }
 
 priv fn empty_clot_paths() -> Vec<str> {
@@ -644,7 +656,7 @@ priv fn empty_clot_paths() -> Vec<str> {
 }
 
 /// Constructs an uninitialized `RuntimeCore`.
-pub fn RuntimeCore.new() -> RuntimeCore needs { sys.SysC } {
+pub fn RuntimeCore.new() -> RuntimeCore {
     let core: RuntimeCore = RuntimeCore {
         initialized: false,
         config_flags: 0u32,
@@ -747,7 +759,7 @@ pub fn BuiltinMods.new() -> BuiltinMods {
 
 /// Lazily allocates the four `std.hot` singleton boxes when first called.
 /// Caller must hold `RtC.mrt_lock()`.
-pub fn ensure_slots() needs { sys.SysC, RtC } {
+pub fn ensure_slots() needs { RtC } {
     if RtC.mrt_slot_get(SLOT_CORE) == 0u64 {
         let h: u64 = std.hot.box_new_shared<RuntimeCore>(RuntimeCore.new())
         RtC.mrt_slot_set(SLOT_CORE, h)

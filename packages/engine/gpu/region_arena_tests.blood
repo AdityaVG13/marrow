@@ -1,0 +1,490 @@
+namespace gpu
+
+// Pure CPU unit, precision, culling, capacity, and zero-allocation tests for `region_arena.blood`.
+// Zero GPU FFI references so this file runs cleanly under `caps: []`.
+
+priv const RA_T_SENTINEL: u8 = 0xC3u8
+
+/// Builds a valid `chunk.BakedSectionMesh` populating one bucket `(pass, facing)` with `quads`.
+priv fn ra_t_make_single_bucket_mesh(pass: u8, facing: u8, quads: u32) -> chunk.BakedSectionMesh {
+    let m: chunk.BakedSectionMesh = chunk.baked_section_mesh_with_capacity(quads.to_u64())
+    let v_zero: chunk.TerrainVertex = chunk.terrain_vertex_empty()
+    let q: u32 = 0u32
+    while q < quads {
+        let bv: u32 = q * 4u32
+        m.vertices.push(v_zero)
+        m.vertices.push(v_zero)
+        m.vertices.push(v_zero)
+        m.vertices.push(v_zero)
+        m.indices.push(bv + 0u32)
+        m.indices.push(bv + 1u32)
+        m.indices.push(bv + 2u32)
+        m.indices.push(bv + 0u32)
+        m.indices.push(bv + 2u32)
+        m.indices.push(bv + 3u32)
+        q += 1u32
+    }
+    let bidx: u64 = pass.to_u64() * 7u64 + facing.to_u64()
+    m.buckets[bidx] = chunk.BakedBucketRange {
+        first_index: 0u32,
+        index_count: quads * 6u32,
+        first_vertex: 0u32,
+        vertex_count: quads * 4u32,
+    }
+    m
+}
+
+/// Builds a valid `chunk.BakedSectionMesh` containing quads across multiple `(pass, facing)` buckets.
+priv fn ra_t_make_multi_bucket_mesh() -> chunk.BakedSectionMesh {
+    let m: chunk.BakedSectionMesh = chunk.baked_section_mesh_with_capacity(6u64)
+    let v_zero: chunk.TerrainVertex = chunk.terrain_vertex_empty()
+    // Bucket (Solid, UP = 1): 2 quads (8 verts, 12 indices)
+    // Bucket (Solid, NORTH = 2): 1 quad (4 verts, 6 indices)
+    // Bucket (Solid, UNASSIGNED = 6): 1 quad (4 verts, 6 indices)
+    // Bucket (Cutout, SOUTH = 3): 1 quad (4 verts, 6 indices)
+    // Bucket (Translucent, EAST = 5): 1 quad (4 verts, 6 indices)
+    let v_cur: u32 = 0u32
+    let i_cur: u32 = 0u32
+    let specs: [(u8, u8, u32); 5] = [
+        (chunk.LAYER_SOLID, chunk.BAKED_BUCKET_UP, 2u32),
+        (chunk.LAYER_SOLID, chunk.BAKED_BUCKET_NORTH, 1u32),
+        (chunk.LAYER_SOLID, chunk.BAKED_BUCKET_UNASSIGNED, 1u32),
+        (chunk.LAYER_CUTOUT, chunk.BAKED_BUCKET_SOUTH, 1u32),
+        (chunk.LAYER_TRANSLUCENT, chunk.BAKED_BUCKET_EAST, 1u32),
+    ]
+    let si: u64 = 0u64
+    while si < 5u64 {
+        let p: u8 = specs[si].0
+        let f: u8 = specs[si].1
+        let qn: u32 = specs[si].2
+        let q: u32 = 0u32
+        while q < qn {
+            let bv: u32 = v_cur + q * 4u32
+            m.vertices.push(v_zero)
+            m.vertices.push(v_zero)
+            m.vertices.push(v_zero)
+            m.vertices.push(v_zero)
+            m.indices.push(bv + 0u32)
+            m.indices.push(bv + 1u32)
+            m.indices.push(bv + 2u32)
+            m.indices.push(bv + 0u32)
+            m.indices.push(bv + 2u32)
+            m.indices.push(bv + 3u32)
+            q += 1u32
+        }
+        let bidx: u64 = p.to_u64() * 7u64 + f.to_u64()
+        m.buckets[bidx] = chunk.BakedBucketRange {
+            first_index: i_cur,
+            index_count: qn * 6u32,
+            first_vertex: v_cur,
+            vertex_count: qn * 4u32,
+        }
+        v_cur += qn * 4u32
+        i_cur += qn * 6u32
+        si += 1u64
+    }
+    m
+}
+
+/// Returns an all-encompassing frustum whose six degenerate zero planes accept every finite point.
+priv fn ra_t_all_visible_frustum() -> math.Frustum {
+    let z: math.V4 = math.v4(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    math.Frustum { planes: [z, z, z, z, z, z] }
+}
+
+/// Returns a camera-relative perspective frustum at the origin looking down `-Z`.
+priv fn ra_t_neg_z_frustum(z_far: f32) -> math.Frustum {
+    let proj: math.M4 = math.m4_perspective(1.0471976f32, 1.0f32, 0.5f32, z_far)
+    let view: math.M4 = math.m4_look_at(
+        math.v3(0.0f32, 0.0f32, 0.0f32),
+        math.v3(0.0f32, 0.0f32, -1.0f32),
+        math.v3(0.0f32, 1.0f32, 0.0f32),
+    )
+    math.frustum_from_vp(math.m4_mul(proj, view))
+}
+
+test "region arena constants and coordinate floor-division mapping" {
+    assert REGION_ARENA_MAX_REGIONS == 64u32
+    assert REGION_ARENA_SECTIONS_PER_REGION == 256u32
+    assert REGION_ARENA_MAX_SECTIONS == 16_384u32
+    assert REGION_ARENA_VERTEX_BYTES == 16u64
+    assert REGION_ARENA_INDEX_BYTES == 4u64
+    assert REGION_ARENA_MAX_DRAWS_PER_PASS == 1_792u32
+    assert TERRAIN_ORIGIN_UBO_BYTES == 4096u32
+    assert TERRAIN_ORIGIN_UBO_SLOT == 6u32
+
+    assert region_coord_for_section(0i32, 0i32, 0i32) == (0i32, 0i32, 0i32)
+    assert region_coord_for_section(7i32, 3i32, 7i32) == (0i32, 0i32, 0i32)
+    assert region_coord_for_section(8i32, 4i32, 8i32) == (1i32, 1i32, 1i32)
+    assert region_coord_for_section(-1i32, -1i32, -1i32) == (-1i32, -1i32, -1i32)
+    assert region_coord_for_section(-8i32, -4i32, -8i32) == (-1i32, -1i32, -1i32)
+    assert region_coord_for_section(-9i32, -5i32, -9i32) == (-2i32, -2i32, -2i32)
+    assert region_coord_for_section(std.i32.MIN, std.i32.MIN, std.i32.MIN) == (-268_435_456i32, -536_870_912i32, -268_435_456i32)
+
+    assert region_origin_block(0i32, 0i32, 0i32) == (0i64, 0i64, 0i64)
+    assert region_origin_block(-1i32, -2i32, 3i32) == (-128i64, -128i64, 384i64)
+
+    // Distinct keys across +/-30M blocks.
+    let k_pos: u64 = pack_region_key(234_375i32, 10i32, -234_375i32)
+    let k_neg: u64 = pack_region_key(-234_375i32, -10i32, 234_375i32)
+    assert k_pos != k_neg
+}
+
+test "TerrainRegionArena tracks up to 64 active regions, rejects 65th, and reuses released slots" {
+    let arena: TerrainRegionArena = TerrainRegionArena.with_backend(1024u32, 1536u32, .ElementsBaseVertex32)
+    assert arena.active_region_count == 0u32
+    assert arena.total_active_sections == 0u32
+    assert arena.vram_bytes() == 0u64
+
+    let i: i32 = 0i32
+    while i < 64i32 {
+        let rx: i32 = i % 8i32
+        let rz: i32 = i / 8i32
+        assert arena.acquire_region(rx, 0i32, rz) == .Some(i.to_u32())
+        i += 1i32
+    }
+    assert arena.active_region_count == 64u32
+
+    // Re-acquiring an existing region returns its same slot without exceeding 64.
+    assert arena.acquire_region(3i32, 0i32, 4i32) == .Some(35u32)
+    // 65th distinct region is rejected.
+    assert arena.acquire_region(99i32, 0i32, 0i32) == .None
+
+    let per_reg: u64 = 1024u64 * 16u64 + 1536u64 * 4u64 + 4096u64
+    assert arena.vram_bytes() == 64u64 * per_reg
+
+    // Release middle slot 17, confirm count drops, and confirm other slots stay stable.
+    assert arena.release_region(17u32)
+    assert !arena.release_region(17u32)
+    assert !arena.release_region(64u32)
+    assert arena.active_region_count == 63u32
+    assert arena.find_region(1i32, 0i32, 2i32) == .None
+    assert arena.find_region(2i32, 0i32, 2i32) == .Some(18u32)
+
+    // New region reuses slot 17.
+    assert arena.acquire_region(99i32, 0i32, 0i32) == .Some(17u32)
+    assert arena.active_region_count == 64u32
+    assert arena.find_region(99i32, 0i32, 0i32) == .Some(17u32)
+}
+
+test "TerrainRegionArena supports full 64 x 256 = 16,384 active sections" {
+    let arena: TerrainRegionArena = TerrainRegionArena.new(1024u32, 1536u32)
+    let mesh1: chunk.BakedSectionMesh = ra_t_make_single_bucket_mesh(chunk.LAYER_SOLID, chunk.BAKED_BUCKET_UP, 1u32)
+
+    let rx: i32 = 0i32
+    while rx < 8i32 {
+        let rz: i32 = 0i32
+        while rz < 8i32 {
+            let ly: i32 = 0i32
+            while ly < 4i32 {
+                let lz: i32 = 0i32
+                while lz < 8i32 {
+                    let lx: i32 = 0i32
+                    while lx < 8i32 {
+                        let sx: i32 = rx * 8i32 + lx
+                        let sy: i32 = ly
+                        let sz: i32 = rz * 8i32 + lz
+                        let res: Option<(u32, u16)> = arena.upsert_section(sx, sy, sz, mesh1)
+                        assert res is .Some(_)
+                        lx += 1i32
+                    }
+                    lz += 1i32
+                }
+                ly += 1i32
+            }
+            rz += 1i32
+        }
+        rx += 1i32
+    }
+    assert arena.active_region_count == 64u32
+    assert arena.total_active_sections == 16_384u32
+
+    // Remove one section and confirm total decrements; removing a second time returns false.
+    assert arena.remove_section(0i32, 0i32, 0i32)
+    assert !arena.remove_section(0i32, 0i32, 0i32)
+    assert arena.total_active_sections == 16_383u32
+
+    // Releasing region 0 drops its remaining 255 sections.
+    let r0: u32 = match arena.find_region(0i32, 0i32, 0i32) {
+        .Some(v) => v,
+        .None => {
+            assert false
+            return
+        },
+    }
+    assert arena.release_region(r0)
+    assert arena.total_active_sections == 16_383u32 - 255u32
+    assert arena.active_region_count == 63u32
+}
+
+test "pack_region_origins_ubo preserves exact f64 precision at x = 10,000,000 across 64 regions" {
+    // 625,000 * 16 = 10,000,000.0 blocks. Naive f32 loses the 0.125 fractional offset!
+    let base_sx: i32 = 625_000i32
+    let base_sz: i32 = -625_000i32
+    let cam_x: f64 = 10_000_000.125f64
+    let cam_y: f64 = 64.25f64
+    let cam_z: f64 = -10_000_000.75f64
+
+    // Confirm naive f32 really drops precision at this coordinate.
+    let naive: f32 = (base_sx.to_f64() * 16.0f64).to_f32() - cam_x.to_f32()
+    assert naive == 0.0f32
+
+    let arena: TerrainRegionArena = TerrainRegionArena.new(64u32, 96u32)
+    let mesh1: chunk.BakedSectionMesh = ra_t_make_single_bucket_mesh(chunk.LAYER_SOLID, chunk.BAKED_BUCKET_UP, 1u32)
+    let r: i32 = 0i32
+    while r < 64i32 {
+        let sx: i32 = base_sx + (r % 8i32) * 8i32
+        let sy: i32 = 4i32
+        let sz: i32 = base_sz + (r / 8i32) * 8i32
+        assert arena.upsert_section(sx, sy, sz, mesh1) is .Some(_)
+        r += 1i32
+    }
+    assert arena.active_region_count == 64u32
+
+    let ubo: [u8; 4096] = [RA_T_SENTINEL; 4096]
+    r = 0i32
+    while r < 64i32 {
+        let sx: i32 = base_sx + (r % 8i32) * 8i32
+        let sy: i32 = 4i32
+        let sz: i32 = base_sz + (r / 8i32) * 8i32
+        let ridx: u32 = match arena.find_region_for_section(sx, sy, sz) {
+            .Some(v) => v,
+            .None => {
+                assert false
+                return
+            },
+        }
+        if arena.regions.get_view(ridx.to_u64()) is .Some(reg) {
+            assert pack_region_origins_ubo(reg.table, cam_x, cam_y, cam_z, mut ubo)
+            let slot: u64 = chunk.region_section_slot(sx, sy, sz).to_u64()
+            let off: u64 = slot * 16u64
+            let gx: f32 = wire.get_f32_le(ubo, off + 0u64)
+            let gy: f32 = wire.get_f32_le(ubo, off + 4u64)
+            let gz: f32 = wire.get_f32_le(ubo, off + 8u64)
+            let gw: f32 = wire.get_f32_le(ubo, off + 12u64)
+            let ex: f32 = (sx.to_f64() * 16.0f64 - cam_x).to_f32()
+            let ey: f32 = (sy.to_f64() * 16.0f64 - cam_y).to_f32()
+            let ez: f32 = (sz.to_f64() * 16.0f64 - cam_z).to_f32()
+            assert gx.to_bits() == ex.to_bits()
+            assert gy.to_bits() == ey.to_bits()
+            assert gz.to_bits() == ez.to_bits()
+            assert gw == 1.0f32
+            if r == 0i32 {
+                assert gx == -0.125f32
+                assert gy == -0.25f32
+                assert gz == 0.75f32
+            }
+            // Adjacent empty slot has w == 0.0.
+            let empty_off: u64 = ((slot + 1u64) & 255u64) * 16u64
+            assert wire.get_f32_le(ubo, empty_off + 12u64) == 0.0f32
+        }
+        r += 1i32
+    }
+
+    // Reject undersized output and non-finite camera coordinates without touching sentinels.
+    let small: [u8; 4095] = [RA_T_SENTINEL; 4095]
+    if arena.regions.get_view(0u64) is .Some(reg0) {
+        assert !pack_region_origins_ubo(reg0.table, cam_x, cam_y, cam_z, mut small)
+        assert small[0] == RA_T_SENTINEL && small[4094] == RA_T_SENTINEL
+        let guard_buf: [u8; 4096] = [RA_T_SENTINEL; 4096]
+        assert !pack_region_origins_ubo(reg0.table, std.f64.NAN, 0.0f64, 0.0f64, mut guard_buf)
+        assert !pack_region_origins_ubo(reg0.table, 0.0f64, std.f64.INFINITY, 0.0f64, mut guard_buf)
+        assert !pack_region_origins_ubo(reg0.table, 0.0f64, 0.0f64, -std.f64.INFINITY, mut guard_buf)
+        assert guard_buf[0] == RA_T_SENTINEL && guard_buf[4095] == RA_T_SENTINEL
+    }
+}
+
+test "build_region_draw_plan emits exact parallel arrays, separates passes, and culls by frustum and face mask" {
+    let reg: TerrainRegion = TerrainRegion.new(0i32, 0i32, -1i32, 512u32, 768u32)
+    let mb: chunk.BakedSectionMesh = ra_t_make_multi_bucket_mesh()
+    // Section in front of camera looking down -Z: (0, 0, -2) covers z in [-32, -16].
+    let s_front: u16 = match chunk.region_origin_table_upsert(mut reg.table, 0i32, 0i32, -2i32, mb) {
+        .Some(v) => v,
+        .None => {
+            assert false
+            return
+        },
+    }
+    // Section behind camera: (0, 0, 2) covers z in [32, 48] (distinct local slot from -2).
+    let s_back: u16 = match chunk.region_origin_table_upsert(mut reg.table, 0i32, 0i32, 2i32, mb) {
+        .Some(v) => v,
+        .None => {
+            assert false
+            return
+        },
+    }
+    assert s_front != s_back
+
+    let no_masks_vec: Vec<u8> = Vec.new<u8>()
+    let no_masks: [u8] = no_masks_vec.view_of()
+    let all_fr: math.Frustum = ra_t_all_visible_frustum()
+
+    // Solid pass: each section has 3 solid buckets (2 + 1 + 1 = 4 quads). Both visible -> 6 draws, 8 quads.
+    let solid_all: RegionDrawPlan = build_region_draw_plan(reg, .Solid, no_masks, all_fr)
+    assert solid_all.visible_sections == 2u32
+    assert solid_all.culled_sections == 0u32
+    assert solid_all.draw_calls == 6u32
+    assert solid_all.total_quads == 8u64
+    assert solid_all.counts.len() == 6u64
+    assert solid_all.byte_offsets.len() == 6u64
+    assert solid_all.base_vertices.len() == 6u64
+    assert validate_mdi_elements_slices(
+        solid_all.counts.view_of(),
+        solid_all.byte_offsets.view_of(),
+        solid_all.base_vertices.view_of(),
+        solid_all.draw_calls.to_i32(),
+    )
+
+    // Cutout and translucent passes.
+    let cut_all: RegionDrawPlan = build_region_draw_plan(reg, .Cutout, no_masks, all_fr)
+    assert cut_all.draw_calls == 2u32
+    assert cut_all.total_quads == 2u64
+    let tr_all: RegionDrawPlan = build_region_draw_plan(reg, .Translucent, no_masks, all_fr)
+    assert tr_all.draw_calls == 2u32
+    assert tr_all.total_quads == 2u64
+
+    // Frustum looking down -Z keeps s_front (z in [-32, -16]) and culls s_back (z in [32, 48]).
+    let neg_z: math.Frustum = ra_t_neg_z_frustum(256.0f32)
+    let solid_fr: RegionDrawPlan = build_region_draw_plan(reg, .Solid, no_masks, neg_z)
+    assert solid_fr.visible_sections == 1u32
+    assert solid_fr.culled_sections == 1u32
+    assert solid_fr.draw_calls == 3u32
+    assert solid_fr.total_quads == 4u64
+
+    // Verify exact byte_offsets and base_vertices match `chunk.region_origin_table_bucket`.
+    let d_up: chunk.RegionBucketDraw = chunk.region_origin_table_bucket(reg.table, s_front, chunk.LAYER_SOLID, chunk.BAKED_BUCKET_UP)
+    assert solid_fr.counts[0] == d_up.index_count.to_i32()
+    assert solid_fr.byte_offsets[0] == (d_up.first_index.to_u64() << 2u64)
+    assert solid_fr.base_vertices[0] == d_up.base_vertex
+
+    // Selective face mask: enable only UP on s_front (skips NORTH and UNASSIGNED).
+    let masks: [u8; 256] = [0u8; 256]
+    masks[s_front.to_u64()] = 1u8 << chunk.BAKED_BUCKET_UP
+    masks[s_back.to_u64()] = 0x7Fu8
+    let solid_up: RegionDrawPlan = build_region_draw_plan(reg, .Solid, masks, neg_z)
+    assert solid_up.draw_calls == 1u32
+    assert solid_up.total_quads == 2u64
+    assert solid_up.counts[0] == 12i32
+
+    // Zero face mask on s_front culls it completely.
+    masks[s_front.to_u64()] = 0u8
+    let solid_none: RegionDrawPlan = build_region_draw_plan(reg, .Solid, masks, neg_z)
+    assert solid_none.draw_calls == 0u32
+    assert solid_none.total_quads == 0u64
+    assert solid_none.culled_sections == 2u32
+
+    // Inactive region emits zero draws.
+    reg.active = false
+    let solid_inact: RegionDrawPlan = build_region_draw_plan(reg, .Solid, no_masks, all_fr)
+    assert solid_inact.draw_calls == 0u32
+}
+
+test "build_region_draw_plan_rel culls accurately at x = 10,000,000 and region_section_visible_face_mask works" {
+    let base_sx: i32 = 625_000i32
+    let base_sz: i32 = 625_000i32
+    let cam_x: f64 = 10_000_000.5f64
+    let cam_y: f64 = 8.0f64
+    let cam_z: f64 = 10_000_000.5f64
+
+    let reg: TerrainRegion = TerrainRegion.new(base_sx / 8i32, 0i32, (base_sz - 2i32) / 8i32, 256u32, 384u32)
+    let m: chunk.BakedSectionMesh = ra_t_make_single_bucket_mesh(chunk.LAYER_SOLID, chunk.BAKED_BUCKET_SOUTH, 3u32)
+    assert chunk.region_origin_table_upsert(mut reg.table, base_sx, 0i32, base_sz - 2i32, m) is .Some(_)
+    assert chunk.region_origin_table_upsert(mut reg.table, base_sx, 0i32, base_sz + 2i32, m) is .Some(_)
+
+    let neg_z: math.Frustum = ra_t_neg_z_frustum(256.0f32)
+    let masks: [u8; 256] = [0u8; 256]
+    assert region_compute_visible_face_masks(reg.table, cam_x, cam_y, cam_z, mut masks)
+
+    let plan: RegionDrawPlan = build_region_draw_plan_rel(reg, .Solid, masks, neg_z, cam_x, cam_y, cam_z)
+    assert plan.visible_sections == 1u32
+    assert plan.culled_sections == 1u32
+    assert plan.draw_calls == 1u32
+    assert plan.total_quads == 3u64
+
+    // Face mask checks: camera strictly above section (0,0,0) hides DOWN, keeps UP and UNASSIGNED.
+    let m_above: u8 = region_section_visible_face_mask(0i32, 0i32, 0i32, 8.0f64, 32.0f64, 8.0f64)
+    assert (m_above & (1u8 << chunk.BAKED_BUCKET_DOWN)) == 0u8
+    assert (m_above & (1u8 << chunk.BAKED_BUCKET_UP)) != 0u8
+    assert (m_above & (1u8 << chunk.BAKED_BUCKET_UNASSIGNED)) != 0u8
+
+    // NaN fails open and keeps all 7 bits visible.
+    assert region_section_visible_face_mask(0i32, 0i32, 0i32, std.f64.NAN, std.f64.NAN, std.f64.NAN) == 0x7Fu8
+
+    // Non-finite camera emits 0 draws.
+    let bad: RegionDrawPlan = build_region_draw_plan_rel(reg, .Solid, masks, neg_z, std.f64.NAN, 0.0f64, 0.0f64)
+    assert bad.draw_calls == 0u32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ra_t_zero_alloc_probe(
+    arena: TerrainRegionArena,
+    reg: TerrainRegion,
+    fr: math.Frustum,
+    mut ubo: [u8],
+    mut masks: [u8],
+    mut plan: RegionDrawPlan,
+) -> u64 {
+    let acc: u64 = 0u64
+    let i: i32 = 0i32
+    while i < 8i32 {
+        let rc: (i32, i32, i32) = region_coord_for_section(i - 4i32, 0i32, i * 3i32)
+        acc += pack_region_key(rc.0, rc.1, rc.2) & 0xFFu64
+        if arena.find_region(rc.0, rc.1, rc.2) is .Some(idx) {
+            acc += idx.to_u64()
+        }
+        i += 1i32
+    }
+    if pack_region_origins_ubo(reg.table, 10_000_000.25f64, 64.0f64, -10_000_000.5f64, mut ubo) {
+        acc += 1u64
+    }
+    if region_compute_visible_face_masks(reg.table, 8.0f64, 8.0f64, 8.0f64, mut masks) {
+        acc += 1u64
+    }
+    let dc: u32 = build_region_draw_plan_into(
+        reg,
+        .Solid,
+        masks,
+        fr,
+        8.0f64,
+        8.0f64,
+        8.0f64,
+        mut plan,
+    )
+    acc += dc.to_u64() + plan.total_quads
+    acc += arena.vram_bytes() & 0xFFFFu64
+    acc
+}
+
+test "region_arena hot paths perform zero heap allocations" {
+    let arena: TerrainRegionArena = TerrainRegionArena.new(256u32, 384u32)
+    let mb: chunk.BakedSectionMesh = ra_t_make_multi_bucket_mesh()
+    assert arena.upsert_section(0i32, 0i32, -2i32, mb) is .Some(_)
+
+    let reg: TerrainRegion = TerrainRegion.new(0i32, 0i32, -1i32, 256u32, 384u32)
+    assert chunk.region_origin_table_upsert(mut reg.table, 0i32, 0i32, -2i32, mb) is .Some(_)
+
+    let fr: math.Frustum = ra_t_neg_z_frustum(256.0f32)
+    let ubo: [u8; 4096] = [0u8; 4096]
+    let masks: [u8; 256] = [0u8; 256]
+    let plan: RegionDrawPlan = RegionDrawPlan.with_capacity(REGION_ARENA_MAX_DRAWS_PER_PASS.to_u64())
+    let res: u64 = ra_t_zero_alloc_probe(arena, reg, fr, mut ubo, mut masks, mut plan)
+    assert res > 0u64
+}
+
+test "upsert_section handles negative coordinates and does not leak a region slot on allocation failure" {
+    let arena: TerrainRegionArena = TerrainRegionArena.new(8u32, 12u32)
+    let too_big: chunk.BakedSectionMesh = ra_t_make_single_bucket_mesh(chunk.LAYER_SOLID, chunk.BAKED_BUCKET_UP, 4u32)
+    assert arena.upsert_section(-1i32, -1i32, -1i32, too_big) is .None
+    assert arena.active_region_count == 0u32
+    assert arena.total_active_sections == 0u32
+    assert arena.find_region(-1i32, -1i32, -1i32) is .None
+
+    let fits: chunk.BakedSectionMesh = ra_t_make_single_bucket_mesh(chunk.LAYER_SOLID, chunk.BAKED_BUCKET_UP, 2u32)
+    let ins: Option<(u32, u16)> = arena.upsert_section(-1i32, -1i32, -1i32, fits)
+    assert ins == .Some((0u32, 255u16))
+    assert arena.active_region_count == 1u32
+    assert arena.total_active_sections == 1u32
+    assert arena.remove_section(-1i32, -1i32, -1i32)
+    assert arena.total_active_sections == 0u32
+    assert arena.active_region_count == 1u32
+}

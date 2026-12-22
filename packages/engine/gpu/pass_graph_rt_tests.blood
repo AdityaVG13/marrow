@@ -1,0 +1,805 @@
+namespace gpu
+
+// Pure CPU unit, property, schedule, and zero-allocation tests for `pass_graph_rt.blood`.
+// Zero GPU FFI references so this file runs cleanly under `caps: []`.
+
+priv const PGR_T_SENTINEL: u8 = 0x5Au8
+
+/// Converts a `std.bytes.Bytes` buffer into an owned `str` (or lossy fallback).
+priv fn pgr_t_bytes_to_str(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => std.text.from_utf8_lossy(b.view_of()),
+    }
+}
+
+/// Wraps `inner` in a GLSL block comment using byte values so no forbidden token appears literally.
+priv fn pgr_t_comment(inner: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(inner.len() + 6u64)
+    b.push_byte(47u8)
+    b.push_byte(42u8)
+    b.push_byte(32u8)
+    b.push_str(inner)
+    b.push_byte(32u8)
+    b.push_byte(42u8)
+    b.push_byte(47u8)
+    pgr_t_bytes_to_str(b)
+}
+
+/// Deterministic SplitMix/LCG step for seeded schedule fuzzing.
+@overflow(wrap)
+priv fn pgr_t_next_rand(state: u64) -> u64 {
+    state * 6364136223846793005u64 + 1442695040888963407u64
+}
+
+/// Inserts a stage `.vsh` and `.fsh` pair into `files`.
+priv fn pgr_t_add_stage(mut files: glsl.SourceMap, stage: str, fsh_body: str) {
+    let vp: std.bytes.Bytes = std.bytes.Bytes.new()
+    vp.push_str("shaders/")
+    vp.push_str(stage)
+    vp.push_str(".vsh")
+    let fp: std.bytes.Bytes = std.bytes.Bytes.new()
+    fp.push_str("shaders/")
+    fp.push_str(stage)
+    fp.push_str(".fsh")
+    files.insert(pgr_t_bytes_to_str(vp), "#version 330 core\nvoid main() { gl_Position = vec4(0.0); }\n")
+    files.insert(pgr_t_bytes_to_str(fp), fsh_body)
+}
+
+/// Builds a synthetic `glsl.ShaderPass` with explicit masks and draw buffers for exhaustive testing.
+priv fn pgr_t_make_pass(
+    stage: str,
+    kind: glsl.PassKind,
+    draw_buffers: [i8; 8],
+    draw_buffer_count: u8,
+    flip_mask: u16,
+    read_mask: u16,
+    write_mask: u16,
+) -> glsl.ShaderPass {
+    glsl.ShaderPass {
+        stage: stage.clone(),
+        kind: kind,
+        is_dim_override: false,
+        vertex_path: "",
+        fragment_path: "",
+        geometry_path: .None,
+        vertex_src: "",
+        fragment_src: "",
+        geometry_src: .None,
+        vertex_files: Vec.new<str>(),
+        fragment_files: Vec.new<str>(),
+        draw_buffers: draw_buffers,
+        draw_buffer_count: draw_buffer_count,
+        flip_mask: flip_mask,
+        flip_state_before: 0u16,
+        flip_state_after: flip_mask,
+        read_colortex_mask: read_mask,
+        write_colortex_mask: write_mask,
+        shadow_mask: 0u8,
+        depth_mask: 0u8,
+        alpha_test: .None,
+        blend: .None,
+    }
+}
+
+/// Compiles a realistic 28-pass deferred+composite shaderpack through `glsl.compile_shaderpack_map`.
+priv fn pgr_t_build_28_pass_graph() -> glsl.CompiledPassGraph {
+    let files: glsl.SourceMap = glsl.SourceMap.new()
+    let props: std.bytes.Bytes = std.bytes.Bytes.new()
+    props.push_str("size.buffer.colortex3 = 0.5 0.5\n")
+    props.push_str("size.buffer.colortex4 = 256 128\n")
+    props.push_str("flip.composite2.colortex1 = false\n")
+    files.insert("shaders/shaders.properties", pgr_t_bytes_to_str(props))
+
+    // 4 shadow stages (1..4)
+    let sh_f: std.bytes.Bytes = std.bytes.Bytes.new()
+    sh_f.push_str("#version 330 core\nconst int shadowMapResolution = 2048;\n")
+    sh_f.push_str(pgr_t_comment("const int colortex0Format = RGBA16F;"))
+    sh_f.push_byte(10u8)
+    sh_f.push_str(pgr_t_comment("const int colortex1Format = R11F_G11F_B10F;"))
+    sh_f.push_byte(10u8)
+    sh_f.push_str(pgr_t_comment("const int colortex2Format = RGB10_A2;"))
+    sh_f.push_byte(10u8)
+    sh_f.push_str(pgr_t_comment("const int colortex3Format = RG16F;"))
+    sh_f.push_byte(10u8)
+    sh_f.push_str(pgr_t_comment("const int colortex4Format = R8;"))
+    sh_f.push_byte(10u8)
+    sh_f.push_str(pgr_t_comment("RENDERTARGETS: 0"))
+    sh_f.push_str("\nvoid main() {}\n")
+    pgr_t_add_stage(mut files, "shadow", pgr_t_bytes_to_str(sh_f))
+    pgr_t_add_stage(mut files, "shadow_solid", "#version 330 core\nvoid main() {}\n")
+    pgr_t_add_stage(mut files, "shadow_cutout", "#version 330 core\nvoid main() {}\n")
+    pgr_t_add_stage(mut files, "shadow_water", "#version 330 core\nvoid main() {}\n")
+
+    // 1 shadowcomp stage (5)
+    let sc_f: std.bytes.Bytes = std.bytes.Bytes.new()
+    sc_f.push_str("#version 330 core\n")
+    sc_f.push_str(pgr_t_comment("RENDERTARGETS: 0,1"))
+    sc_f.push_str("\nvoid main() {}\n")
+    pgr_t_add_stage(mut files, "shadowcomp", pgr_t_bytes_to_str(sc_f))
+
+    // 2 prepare stages (6..7)
+    let pr0: std.bytes.Bytes = std.bytes.Bytes.new()
+    pr0.push_str("#version 330 core\n")
+    pr0.push_str(pgr_t_comment("RENDERTARGETS: 4"))
+    pr0.push_str("\nvoid main() {}\n")
+    pgr_t_add_stage(mut files, "prepare", pgr_t_bytes_to_str(pr0))
+
+    let pr1: std.bytes.Bytes = std.bytes.Bytes.new()
+    pr1.push_str("#version 330 core\nuniform sampler2D colortex4;\n")
+    pr1.push_str(pgr_t_comment("RENDERTARGETS: 4"))
+    pr1.push_str("\nvoid main() {}\n")
+    pgr_t_add_stage(mut files, "prepare1", pgr_t_bytes_to_str(pr1))
+
+    // 9 pre-deferred gbuffers stages (8..16)
+    let gb_f: std.bytes.Bytes = std.bytes.Bytes.new()
+    gb_f.push_str("#version 330 core\n")
+    gb_f.push_str(pgr_t_comment("RENDERTARGETS: 0,1,2"))
+    gb_f.push_str("\nvoid main() {}\n")
+    let gb_s: str = pgr_t_bytes_to_str(gb_f)
+    pgr_t_add_stage(mut files, "gbuffers_basic", gb_s)
+    pgr_t_add_stage(mut files, "gbuffers_skybasic", gb_s)
+    pgr_t_add_stage(mut files, "gbuffers_skytextured", gb_s)
+    pgr_t_add_stage(mut files, "gbuffers_clouds", gb_s)
+    pgr_t_add_stage(mut files, "gbuffers_terrain", gb_s)
+    pgr_t_add_stage(mut files, "gbuffers_block", gb_s)
+    pgr_t_add_stage(mut files, "gbuffers_entities", gb_s)
+    pgr_t_add_stage(mut files, "gbuffers_textured", gb_s)
+    pgr_t_add_stage(mut files, "gbuffers_textured_lit", gb_s)
+
+    // 3 deferred stages (17..19)
+    let df0: std.bytes.Bytes = std.bytes.Bytes.new()
+    df0.push_str("#version 330 core\nuniform sampler2D colortex0, colortex1, colortex2, depthtex0, shadowtex0, shadowtex1;\n")
+    df0.push_str(pgr_t_comment("RENDERTARGETS: 0,3"))
+    df0.push_str("\nvoid main() {}\n")
+    pgr_t_add_stage(mut files, "deferred", pgr_t_bytes_to_str(df0))
+
+    let df1: std.bytes.Bytes = std.bytes.Bytes.new()
+    df1.push_str("#version 330 core\nuniform sampler2D colortex0, colortex3;\n")
+    df1.push_str(pgr_t_comment("RENDERTARGETS: 0"))
+    df1.push_str("\nvoid main() {}\n")
+    pgr_t_add_stage(mut files, "deferred1", pgr_t_bytes_to_str(df1))
+
+    let df2: std.bytes.Bytes = std.bytes.Bytes.new()
+    df2.push_str("#version 330 core\nuniform sampler2D colortex0, colortex2, colortex4;\n")
+    df2.push_str(pgr_t_comment("RENDERTARGETS: 0"))
+    df2.push_str("\nvoid main() {}\n")
+    pgr_t_add_stage(mut files, "deferred2", pgr_t_bytes_to_str(df2))
+
+    // 3 post-deferred gbuffers stages (20..22), including water sampling colortex0 (non-flipped!)
+    let wat: std.bytes.Bytes = std.bytes.Bytes.new()
+    wat.push_str("#version 330 core\nuniform sampler2D colortex0, depthtex1;\n")
+    wat.push_str(pgr_t_comment("RENDERTARGETS: 0,1"))
+    wat.push_str("\nvoid main() {}\n")
+    pgr_t_add_stage(mut files, "gbuffers_water", pgr_t_bytes_to_str(wat))
+    pgr_t_add_stage(mut files, "gbuffers_weather", gb_s)
+    pgr_t_add_stage(mut files, "gbuffers_hand", gb_s)
+
+    // 5 composite stages (23..27)
+    let cp0: std.bytes.Bytes = std.bytes.Bytes.new()
+    cp0.push_str("#version 330 core\nuniform sampler2D colortex0, colortex1, depthtex0, depthtex1;\n")
+    cp0.push_str(pgr_t_comment("RENDERTARGETS: 0,1"))
+    cp0.push_str("\nvoid main() {}\n")
+    let cp0_s: str = pgr_t_bytes_to_str(cp0)
+    pgr_t_add_stage(mut files, "composite", cp0_s)
+    pgr_t_add_stage(mut files, "composite1", cp0_s)
+    pgr_t_add_stage(mut files, "composite2", cp0_s)
+
+    let cp3: std.bytes.Bytes = std.bytes.Bytes.new()
+    cp3.push_str("#version 330 core\nuniform sampler2D colortex0, colortex3;\n")
+    cp3.push_str(pgr_t_comment("RENDERTARGETS: 0"))
+    cp3.push_str("\nvoid main() {}\n")
+    pgr_t_add_stage(mut files, "composite3", pgr_t_bytes_to_str(cp3))
+    pgr_t_add_stage(mut files, "composite4", pgr_t_bytes_to_str(cp3))
+
+    // 1 final stage (28)
+    let fin: std.bytes.Bytes = std.bytes.Bytes.new()
+    fin.push_str("#version 330 core\nuniform sampler2D colortex0, depthtex0;\nvoid main() {}\n")
+    pgr_t_add_stage(mut files, "final", pgr_t_bytes_to_str(fin))
+
+    let no_ov: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
+    match glsl.compile_shaderpack_map(files, 0i32, "", no_ov.view_of()) {
+        .Ok(g) => move g,
+        .Err(_) => {
+            assert false
+            glsl.CompiledPassGraph {
+                dim_id: 0i32,
+                passes: Vec.new<glsl.ShaderPass>(),
+                stage_bindings: Vec.new<glsl.StageBinding>(),
+                props: glsl.ShaderProps.new(),
+                blocks: glsl.BlockIdTable.new(),
+                options: Vec.new<glsl.ShaderOption>(),
+                consts: glsl.ConstDirectives.defaults(),
+                used_colortex_mask: 0u16,
+                any_flipped_mask: 0u16,
+                used_shadow_mask: 0u8,
+                used_depth_mask: 0u8,
+                colortex_formats: [glsl.FMT_RGBA8; 16],
+            }
+        },
+    }
+}
+
+priv fn pgr_t_assert_m4_bits_eq(a: math.M4, b: math.M4) {
+    let i: u64 = 0u64
+    while i < 16u64 {
+        assert a.m[i].to_bits() == b.m[i].to_bits()
+        i += 1u64
+    }
+}
+
+priv fn pgr_t_assert_v3_bits_eq(a: math.V3, b: math.V3) {
+    assert a.x.to_bits() == b.x.to_bits()
+    assert a.y.to_bits() == b.y.to_bits()
+    assert a.z.to_bits() == b.z.to_bits()
+}
+
+priv fn pgr_t_make_matrix(base: f32) -> math.M4 {
+    let m: [f32; 16] = [0.0f32; 16]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        m[i] = base + i.to_f32() * 0.25f32
+        i += 1u64
+    }
+    math.M4 { m: m }
+}
+
+test "minimal 2-pass graph allocates only colortex0 main with zero alt or shadow VRAM" {
+    let files: glsl.SourceMap = glsl.SourceMap.new()
+    pgr_t_add_stage(mut files, "gbuffers_terrain", "#version 330 core\nvoid main() {}\n")
+    pgr_t_add_stage(mut files, "final", "#version 330 core\nuniform sampler2D colortex0;\nvoid main() {}\n")
+    let no_ov: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
+    let g: glsl.CompiledPassGraph = match glsl.compile_shaderpack_map(files, 0i32, "", no_ov.view_of()) {
+        .Ok(v) => move v,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert g.pass_count() == 2u64
+    let plan: TargetAllocPlan = compute_allocation_plan(g, 1920u32, 1080u32)
+    assert plan.view_w == 1920u32
+    assert plan.view_h == 1080u32
+    assert plan.main_mask == 1u16
+    assert plan.alt_mask == 0u16
+    assert plan.depth_mask == 0u8
+    assert plan.shadow_mask == 0u8
+    assert plan.shadow_res == 0u32
+    assert plan.widths[0] == 1920u32
+    assert plan.heights[0] == 1080u32
+    assert plan.widths[1] == 0u32
+    assert plan.heights[1] == 0u32
+
+    let expected_c0: u64 = 1920u64 * 1080u64 * 4u64
+    assert plan.colortex_vram_bytes == expected_c0
+    assert plan.alt_vram_bytes == 0u64
+    assert plan.depth_vram_bytes == 0u64
+    assert plan.shadow_vram_bytes == 0u64
+    assert plan.vram_bytes == expected_c0
+
+    // Zero viewport yields empty plan with 0 VRAM.
+    let empty_w: TargetAllocPlan = compute_allocation_plan(g, 0u32, 1080u32)
+    assert empty_w.vram_bytes == 0u64
+    assert empty_w.main_mask == 0u16
+    let empty_h: TargetAllocPlan = compute_allocation_plan(g, 1920u32, 0u32)
+    assert empty_h.vram_bytes == 0u64
+    assert empty_h.main_mask == 0u16
+}
+
+test "28-pass shaderpack allocation plan computes exact lazy masks and VRAM bytes" {
+    let g: glsl.CompiledPassGraph = pgr_t_build_28_pass_graph()
+    assert g.pass_count() == 28u64
+
+    // Only colortex0..4 are used; colortex5..15 are unused.
+    // colortex0, 1, 3, 4 are flipped by deferred/composite/prepare; colortex2 is never flipped!
+    assert g.used_colortex_mask == 0x001Fu16
+    assert g.any_flipped_mask == (1u16 | 2u16 | 8u16 | 16u16)
+    assert g.used_depth_mask == (glsl.DEPTH_TEX0_BIT | glsl.DEPTH_TEX1_BIT)
+    assert g.used_shadow_mask == (
+        glsl.SHADOW_TEX0_BIT | glsl.SHADOW_TEX1_BIT | glsl.SHADOW_COLOR0_BIT | glsl.SHADOW_COLOR1_BIT
+    )
+
+    let plan: TargetAllocPlan = compute_allocation_plan(g, 1280u32, 720u32)
+    assert plan.main_mask == 0x001Fu16
+    assert plan.alt_mask == (1u16 | 2u16 | 8u16 | 16u16)
+    assert (plan.alt_mask & 4u16) == 0u16
+    assert plan.shadow_res == 2048u32
+    assert plan.widths[0] == 1280u32 && plan.heights[0] == 720u32
+    assert plan.widths[3] == 640u32 && plan.heights[3] == 360u32
+    assert plan.widths[4] == 256u32 && plan.heights[4] == 128u32
+    assert !plan.is_relative[4]
+    assert plan.widths[5] == 0u32 && plan.heights[5] == 0u32
+
+    let c0: u64 = 1280u64 * 720u64 * 8u64
+    let c1: u64 = 1280u64 * 720u64 * 4u64
+    let c2: u64 = 1280u64 * 720u64 * 4u64
+    let c3: u64 = 640u64 * 360u64 * 4u64
+    let c4: u64 = 256u64 * 128u64 * 1u64
+    let expected_color: u64 = c0 + c1 + c2 + c3 + c4
+    let expected_alt: u64 = c0 + c1 + c3 + c4
+    let expected_depth: u64 = 2u64 * 1280u64 * 720u64 * 4u64
+    let expected_shadow: u64 = 4u64 * 2048u64 * 2048u64 * 4u64
+    assert plan.colortex_vram_bytes == expected_color
+    assert plan.alt_vram_bytes == expected_alt
+    assert plan.depth_vram_bytes == expected_depth
+    assert plan.shadow_vram_bytes == expected_shadow
+    assert plan.vram_bytes == expected_color + expected_alt + expected_depth + expected_shadow
+}
+
+test "28-pass shaderpack ping-pong schedule has zero feedback loops and matches flip parity" {
+    let g: glsl.CompiledPassGraph = pgr_t_build_28_pass_graph()
+    assert g.pass_count() == 28u64
+
+    let plans: Vec<PassBindingPlan> = resolve_graph_bindings(g)
+    assert plans.len() == 28u64
+
+    let flip_cursor: u16 = 0u16
+    let saw_water_avoided: bool = false
+    let saw_comp2_no_flip_c1: bool = false
+    let saw_final: bool = false
+    let i: u64 = 0u64
+    while i < 28u64 {
+        if plans.get_view(i) is .Some(p) {
+            assert !p.has_feedback_loop()
+            assert (p.read_main_mask & p.write_main_mask) == 0u16
+            assert (p.read_alt_mask & p.write_alt_mask) == 0u16
+            assert p.flip_state_before == flip_cursor
+            assert p.flip_state_after == (flip_cursor ^ p.flip_mask)
+            if g.passes.get_view(i) is .Some(sp) {
+                assert p.flip_state_before == sp.flip_state_before
+                assert p.flip_state_after == sp.flip_state_after
+                if sp.stage == "gbuffers_water" {
+                    saw_water_avoided = true
+                    assert (p.feedback_avoided_mask & 1u16) != 0u16
+                    // Reads current side of colortex0 and writes opposite side.
+                    let cur0: bool = (p.flip_state_before & 1u16) != 0u16
+                    assert p.read_pair(0u8) == .Some((0u8, cur0))
+                    assert p.write_pair(0u8) == .Some((0u8, !cur0))
+                } else if sp.stage == "composite2" {
+                    saw_comp2_no_flip_c1 = true
+                    // flip.composite2.colortex1 = false, yet composite2 reads & writes colortex1.
+                    assert (p.flip_mask & 2u16) == 0u16
+                    assert (p.feedback_avoided_mask & 2u16) != 0u16
+                    let cur1: bool = (p.flip_state_before & 2u16) != 0u16
+                    assert p.read_pair(1u8) == .Some((1u8, cur1))
+                    assert p.write_pair(1u8) == .Some((1u8, !cur1))
+                } else if sp.stage == "final" {
+                    saw_final = true
+                    assert p.writes_backbuffer
+                    assert p.write_slot_count == 0u8
+                    assert p.active_write_count == 0u8
+                    assert p.write_main_mask == 0u16
+                    assert p.write_alt_mask == 0u16
+                    let cur0: bool = (p.flip_state_before & 1u16) != 0u16
+                    assert p.read_pair(0u8) == .Some((0u8, cur0))
+                }
+            }
+            flip_cursor = p.flip_state_after
+        } else {
+            assert false
+        }
+        i += 1u64
+    }
+    assert saw_water_avoided
+    assert saw_comp2_no_flip_c1
+    assert saw_final
+
+    // Verify zero-alloc `resolve_graph_bindings_into` matches `resolve_graph_bindings` identically.
+    let out_vec: Vec<PassBindingPlan> = Vec.with_capacity<PassBindingPlan>(32u64)
+    i = 0u64
+    while i < 32u64 {
+        out_vec.push(PassBindingPlan.empty())
+        i += 1u64
+    }
+    let written: u64 = resolve_graph_bindings_into(g, mut out_vec.view_of_mut())
+    assert written == 28u64
+    i = 0u64
+    while i < 28u64 {
+        assert out_vec[i] == plans[i]
+        i += 1u64
+    }
+}
+
+test "resolve_pass_bindings preserves GL_NONE gaps, 8 MRT slots, high colortex8..15, and shadow passes" {
+    let gapped: [i8; 8] = [0i8, -1i8, 12i8, -1i8, 15i8, -1i8, -1i8, -1i8]
+    let pass: glsl.ShaderPass = pgr_t_make_pass(
+        "composite0",
+        .Composite,
+        gapped,
+        5u8,
+        (1u16 << 0u16) | (1u16 << 15u16),
+        (1u16 << 0u16) | (1u16 << 7u16),
+        (1u16 << 0u16) | (1u16 << 12u16) | (1u16 << 15u16),
+    )
+    let before: u16 = (1u16 << 0u16) | (1u16 << 7u16)
+    let b: PassBindingPlan = resolve_pass_bindings(pass, before)
+    assert !b.has_feedback_loop()
+    assert b.write_slot_count == 5u8
+    assert b.active_write_count == 3u8
+    // colortex0 starts on alt, flips to main.
+    assert b.write_pair(0u8) == .Some((0u8, false))
+    assert b.write_pair(1u8) == .None
+    // colortex12 starts on main, does not flip, not read -> stays main.
+    assert b.write_pair(2u8) == .Some((12u8, false))
+    assert b.write_pair(3u8) == .None
+    // colortex15 starts on main, flips to alt.
+    assert b.write_pair(4u8) == .Some((15u8, true))
+    assert b.write_pair(5u8) == .None
+    assert b.read_count == 2u8
+    assert b.read_pair(0u8) == .Some((0u8, true))
+    assert b.read_pair(7u8) == .Some((7u8, true))
+    assert b.read_pair(12u8) == .None
+    assert b.feedback_avoided_mask == 0u16
+
+    // Full 8 MRT slots.
+    let all8: [i8; 8] = [0i8, 1i8, 2i8, 3i8, 4i8, 5i8, 6i8, 7i8]
+    let p8: glsl.ShaderPass = pgr_t_make_pass("deferred", .Deferred, all8, 8u8, 0x00FFu16, 0x00FFu16, 0x00FFu16)
+    let b8: PassBindingPlan = resolve_pass_bindings(p8, 0x00AAu16)
+    assert !b8.has_feedback_loop()
+    assert b8.active_write_count == 8u8
+    assert b8.write_main_mask == 0x00AAu16
+    assert b8.write_alt_mask == 0x0055u16
+    assert b8.flip_state_after == 0x0055u16
+
+    // Shadow pass writes shadowcolor, never collides with colortex.
+    let sh_db: [i8; 8] = [0i8, 1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8]
+    let psh: glsl.ShaderPass = pgr_t_make_pass("shadow", .Shadow, sh_db, 2u8, 0u16, 0x0003u16, 0u16)
+    let bsh: PassBindingPlan = resolve_pass_bindings(psh, 0u16)
+    assert !bsh.has_feedback_loop()
+    assert bsh.writes_shadow_color
+    assert bsh.shadow_write_mask == 0x03u8
+    assert bsh.write_main_mask == 0u16
+    assert bsh.write_alt_mask == 0u16
+    assert bsh.feedback_avoided_mask == 0u16
+}
+
+test "seeded 64x28 randomized ping-pong schedules never produce a feedback loop" {
+    let seed: u64 = 0xC0FFEE_1234_5678u64
+    let total_steps: u32 = 0u32
+    let disjoint_pairs: u32 = 0u32
+    let avoided_passes: u32 = 0u32
+    let run: u32 = 0u32
+    while run < 64u32 {
+        let flip_state: u16 = 0u16
+        let step: u32 = 0u32
+        while step < 28u32 {
+            seed = pgr_t_next_rand(seed)
+            let r1: u64 = seed
+            seed = pgr_t_next_rand(seed)
+            let r2: u64 = seed
+            let read_mask: u16 = (r1 & 0xFFFFu64).to_u16()
+            let flip_mask: u16 = ((r1 >> 16u64) & 0xFFFFu64).to_u16()
+            let cnt: u8 = ((r2 & 7u64) + 1u64).to_u8()
+            let db: [i8; 8] = [-1i8; 8]
+            let wmask: u16 = 0u16
+            let s: u8 = 0u8
+            while s < cnt {
+                let code: u64 = (r2 >> (8u64 + s.to_u64() * 5u64)) & 31u64
+                if code < 16u64 {
+                    db[s.to_u64()] = code.to_i8()
+                    wmask = wmask | (1u16 << code.to_u16())
+                }
+                s += 1u8
+            }
+            let kind: glsl.PassKind = if step == 27u32 {
+                .Final
+            } else if step < 4u32 {
+                .Shadow
+            } else if (step & 1u32) == 0u32 {
+                .Composite
+            } else {
+                .Gbuffers
+            }
+            let sp: glsl.ShaderPass = pgr_t_make_pass("p", kind, db, cnt, flip_mask, read_mask, wmask)
+            let plan: PassBindingPlan = resolve_pass_bindings(sp, flip_state)
+            assert !plan.has_feedback_loop()
+            assert plan.flip_state_after == (flip_state ^ flip_mask)
+            // Every active read and write target pair must be strictly disjoint.
+            if !plan.writes_backbuffer && !plan.writes_shadow_color {
+                let wi: u8 = 0u8
+                while wi < plan.write_slot_count {
+                    if plan.write_pair(wi) is .Some(wp) {
+                        if plan.read_pair(wp.0) is .Some(rp) {
+                            assert wp.1 != rp.1
+                            disjoint_pairs += 1u32
+                        }
+                    }
+                    wi += 1u8
+                }
+            }
+            if plan.feedback_avoided_mask != 0u16 {
+                avoided_passes += 1u32
+            }
+            total_steps += 1u32
+            flip_state = plan.flip_state_after
+            step += 1u32
+        }
+        run += 1u32
+    }
+    assert total_steps == 64u32 * 28u32
+    assert disjoint_pairs > 0u32
+    assert avoided_passes > 0u32
+}
+
+test "colortex_format_bpp and upload_info cover all glsl.FMT formats and integer flags" {
+    assert colortex_format_bpp(glsl.FMT_R8) == 1u64
+    assert colortex_format_bpp(glsl.FMT_R8_SNORM) == 1u64
+    assert colortex_format_bpp(glsl.FMT_R8UI) == 1u64
+    assert colortex_format_bpp(glsl.FMT_R16F) == 2u64
+    assert colortex_format_bpp(glsl.FMT_RG8) == 2u64
+    assert colortex_format_bpp(glsl.FMT_RGB565) == 2u64
+    assert colortex_format_bpp(glsl.FMT_RGB8) == 3u64
+    assert colortex_format_bpp(glsl.FMT_SRGB8) == 3u64
+    assert colortex_format_bpp(glsl.FMT_RGBA8) == 4u64
+    assert colortex_format_bpp(glsl.FMT_SRGB8_ALPHA8) == 4u64
+    assert colortex_format_bpp(glsl.FMT_R11F_G11F_B10F) == 4u64
+    assert colortex_format_bpp(glsl.FMT_RGB10_A2) == 4u64
+    assert colortex_format_bpp(glsl.FMT_RGB10_A2UI) == 4u64
+    assert colortex_format_bpp(glsl.FMT_R32F) == 4u64
+    assert colortex_format_bpp(glsl.FMT_RG16F) == 4u64
+    assert colortex_format_bpp(glsl.FMT_RGB16F) == 6u64
+    assert colortex_format_bpp(glsl.FMT_RGBA16F) == 8u64
+    assert colortex_format_bpp(glsl.FMT_RG32F) == 8u64
+    assert colortex_format_bpp(glsl.FMT_RGB32F) == 12u64
+    assert colortex_format_bpp(glsl.FMT_RGBA32F) == 16u64
+    assert colortex_format_bpp(glsl.FMT_RGBA32UI) == 16u64
+    assert colortex_format_bpp(0xFFFFu16) == 4u64
+
+    let f_rgba16f: (u32, u32, bool) = colortex_format_upload_info(glsl.FMT_RGBA16F)
+    assert f_rgba16f.0 == 0x1908u32 && f_rgba16f.1 == 0x140Bu32 && !f_rgba16f.2
+    let f_r32ui: (u32, u32, bool) = colortex_format_upload_info(glsl.FMT_R32UI)
+    assert f_r32ui.0 == 0x8D94u32 && f_r32ui.1 == 0x1405u32 && f_r32ui.2
+    let f_rgba8i: (u32, u32, bool) = colortex_format_upload_info(glsl.FMT_RGBA8I)
+    assert f_rgba8i.0 == 0x8D99u32 && f_rgba8i.1 == 0x1400u32 && f_rgba8i.2
+}
+
+test "IrisUniformBlock std140 layout alignment, exact offsets, padding, and round-trip" {
+    assert IRIS_UBO_BYTES == 736u64
+    assert (IRIS_UBO_BYTES % 16u64) == 0u64
+    assert IRIS_UBO_SLOT == 7u32
+    assert IRIS_UBO_SLOT != TERRAIN_ORIGIN_UBO_SLOT
+    assert (IRIS_UBO_OFF_GBUFFER_MODEL_VIEW % 16u64) == 0u64
+    assert (IRIS_UBO_OFF_SUN_POSITION % 16u64) == 0u64
+    assert (IRIS_UBO_OFF_EYE_BRIGHTNESS % 8u64) == 0u64
+    assert (IRIS_UBO_OFF_EYE_BRIGHTNESS_SMOOTH % 8u64) == 0u64
+    assert (IRIS_UBO_OFF_FOG_COLOR % 16u64) == 0u64
+    assert (IRIS_UBO_OFF_SKY_COLOR % 16u64) == 0u64
+    assert IRIS_UBO_OFF_SKY_COLOR + 16u64 == IRIS_UBO_BYTES
+
+    let u: IrisUniformBlock = IrisUniformBlock {
+        gbuffer_model_view: pgr_t_make_matrix(1.0f32),
+        gbuffer_model_view_inverse: pgr_t_make_matrix(10.0f32),
+        gbuffer_projection: pgr_t_make_matrix(20.0f32),
+        gbuffer_projection_inverse: pgr_t_make_matrix(30.0f32),
+        gbuffer_previous_model_view: pgr_t_make_matrix(40.0f32),
+        gbuffer_previous_projection: pgr_t_make_matrix(50.0f32),
+        shadow_model_view: pgr_t_make_matrix(60.0f32),
+        shadow_projection: pgr_t_make_matrix(70.0f32),
+        sun_position: math.v3(1.5f32, 92.25f32, -38.75f32),
+        moon_position: math.v3(-1.5f32, -92.25f32, 38.75f32),
+        shadow_light_position: math.v3(1.5f32, 92.25f32, -38.75f32),
+        up_position: math.v3(0.0f32, 100.0f32, 0.0f32),
+        camera_position: math.v3(123.5f32, 68.125f32, -456.25f32),
+        previous_camera_position: math.v3(123.0f32, 68.0f32, -456.0f32),
+        eye_altitude: 68.125f32,
+        world_time: 6000i32,
+        world_day: 42i32,
+        frame_counter: 123_456i32,
+        frame_time: 0.016666668f32,
+        frame_time_counter: 1842.5f32,
+        rain_strength: 0.35f32,
+        wetness: 0.625f32,
+        night_vision: 0.0f32,
+        blindness: 0.125f32,
+        darkness_factor: 0.25f32,
+        is_eye_in_water: 1i32,
+        view_width: 2560.0f32,
+        view_height: 1440.0f32,
+        aspect_ratio: 1.7777778f32,
+        near: 0.05f32,
+        far: 384.0f32,
+        eye_brightness: [204i32, 240i32],
+        eye_brightness_smooth: [198i32, 236i32],
+        center_depth_smooth: 0.875f32,
+        fog_color: math.v3(0.75f32, 0.82f32, 0.95f32),
+        sky_color: math.v3(0.45f32, 0.65f32, 1.0f32),
+        fog_start: 192.0f32,
+        fog_end: 368.0f32,
+    }
+
+    // Undersized buffer must fail without clobbering sentinel bytes.
+    let small: [u8; 735] = [PGR_T_SENTINEL; 735]
+    assert !pack_iris_uniforms_std140(u, mut small)
+    assert small[0] == PGR_T_SENTINEL
+    assert small[734] == PGR_T_SENTINEL
+    assert unpack_iris_uniforms_std140(small) is .None
+
+    let buf: [u8; 736] = [PGR_T_SENTINEL; 736]
+    assert pack_iris_uniforms_std140(u, mut buf)
+
+    // Verify all 8 vec4 padding lanes are zeroed.
+    assert wire.get_u32_le(buf, IRIS_UBO_OFF_SUN_POSITION + 12u64) == 0u32
+    assert wire.get_u32_le(buf, IRIS_UBO_OFF_MOON_POSITION + 12u64) == 0u32
+    assert wire.get_u32_le(buf, IRIS_UBO_OFF_SHADOW_LIGHT_POSITION + 12u64) == 0u32
+    assert wire.get_u32_le(buf, IRIS_UBO_OFF_UP_POSITION + 12u64) == 0u32
+    assert wire.get_u32_le(buf, IRIS_UBO_OFF_CAMERA_POSITION + 12u64) == 0u32
+    assert wire.get_u32_le(buf, IRIS_UBO_OFF_PREV_CAMERA_POSITION + 12u64) == 0u32
+    assert wire.get_u32_le(buf, IRIS_UBO_OFF_FOG_COLOR + 12u64) == 0u32
+    assert wire.get_u32_le(buf, IRIS_UBO_OFF_SKY_COLOR + 12u64) == 0u32
+
+    // Spot-check raw offsets and full round-trip.
+    assert wire.get_i32_le(buf, IRIS_UBO_OFF_WORLD_TIME) == 6000i32
+    assert wire.get_i32_le(buf, IRIS_UBO_OFF_WORLD_DAY) == 42i32
+    assert wire.get_i32_le(buf, IRIS_UBO_OFF_FRAME_COUNTER) == 123_456i32
+    assert wire.get_i32_le(buf, IRIS_UBO_OFF_IS_EYE_IN_WATER) == 1i32
+    let rt: IrisUniformBlock = match unpack_iris_uniforms_std140(buf) {
+        .Some(v) => move v,
+        .None => {
+            assert false
+            return
+        },
+    }
+    pgr_t_assert_m4_bits_eq(u.gbuffer_model_view, rt.gbuffer_model_view)
+    pgr_t_assert_m4_bits_eq(u.gbuffer_model_view_inverse, rt.gbuffer_model_view_inverse)
+    pgr_t_assert_m4_bits_eq(u.gbuffer_projection, rt.gbuffer_projection)
+    pgr_t_assert_m4_bits_eq(u.gbuffer_projection_inverse, rt.gbuffer_projection_inverse)
+    pgr_t_assert_m4_bits_eq(u.gbuffer_previous_model_view, rt.gbuffer_previous_model_view)
+    pgr_t_assert_m4_bits_eq(u.gbuffer_previous_projection, rt.gbuffer_previous_projection)
+    pgr_t_assert_m4_bits_eq(u.shadow_model_view, rt.shadow_model_view)
+    pgr_t_assert_m4_bits_eq(u.shadow_projection, rt.shadow_projection)
+    pgr_t_assert_v3_bits_eq(u.sun_position, rt.sun_position)
+    pgr_t_assert_v3_bits_eq(u.moon_position, rt.moon_position)
+    pgr_t_assert_v3_bits_eq(u.shadow_light_position, rt.shadow_light_position)
+    pgr_t_assert_v3_bits_eq(u.up_position, rt.up_position)
+    pgr_t_assert_v3_bits_eq(u.camera_position, rt.camera_position)
+    pgr_t_assert_v3_bits_eq(u.previous_camera_position, rt.previous_camera_position)
+    assert u.eye_altitude.to_bits() == rt.eye_altitude.to_bits()
+    assert u.world_time == rt.world_time
+    assert u.world_day == rt.world_day
+    assert u.frame_counter == rt.frame_counter
+    assert u.frame_time.to_bits() == rt.frame_time.to_bits()
+    assert u.frame_time_counter.to_bits() == rt.frame_time_counter.to_bits()
+    assert u.rain_strength.to_bits() == rt.rain_strength.to_bits()
+    assert u.wetness.to_bits() == rt.wetness.to_bits()
+    assert u.night_vision.to_bits() == rt.night_vision.to_bits()
+    assert u.blindness.to_bits() == rt.blindness.to_bits()
+    assert u.darkness_factor.to_bits() == rt.darkness_factor.to_bits()
+    assert u.is_eye_in_water == rt.is_eye_in_water
+    assert u.view_width.to_bits() == rt.view_width.to_bits()
+    assert u.view_height.to_bits() == rt.view_height.to_bits()
+    assert u.aspect_ratio.to_bits() == rt.aspect_ratio.to_bits()
+    assert u.near.to_bits() == rt.near.to_bits()
+    assert u.far.to_bits() == rt.far.to_bits()
+    assert u.eye_brightness[0] == rt.eye_brightness[0] && u.eye_brightness[1] == rt.eye_brightness[1]
+    assert u.eye_brightness_smooth[0] == rt.eye_brightness_smooth[0]
+    assert u.eye_brightness_smooth[1] == rt.eye_brightness_smooth[1]
+    assert u.center_depth_smooth.to_bits() == rt.center_depth_smooth.to_bits()
+    pgr_t_assert_v3_bits_eq(u.fog_color, rt.fog_color)
+    pgr_t_assert_v3_bits_eq(u.sky_color, rt.sky_color)
+    assert u.fog_start.to_bits() == rt.fog_start.to_bits()
+    assert u.fog_end.to_bits() == rt.fog_end.to_bits()
+
+    assert IRIS_UNIFORM_BLOCK_GLSL.contains("layout(std140) uniform IrisUniforms")
+    assert IRIS_UNIFORM_BLOCK_GLSL.contains("gbufferModelView")
+    assert IRIS_UNIFORM_BLOCK_GLSL.contains("centerDepthSmooth")
+    assert IRIS_UNIFORM_BLOCK_GLSL.contains("#define skyColor")
+}
+
+test "TargetPool pure metadata accessors, bounds checks, and matches_plan" {
+    let pool: TargetPool = TargetPool.new()
+    assert pool.matches_plan(TargetAllocPlan.empty())
+    assert pool.colortex_tex(0u8, false) == 0u32
+    assert pool.colortex_tex(16u8, false) == 0u32
+    assert pool.depthtex_tex(3u8) == 0u32
+    assert pool.shadowtex_tex(2u8) == 0u32
+    assert pool.shadowcolor_tex(2u8) == 0u32
+
+    let g: glsl.CompiledPassGraph = pgr_t_build_28_pass_graph()
+    let plan: TargetAllocPlan = compute_allocation_plan(g, 800u32, 600u32)
+    assert !pool.matches_plan(plan)
+
+    pool.view_w = plan.view_w
+    pool.view_h = plan.view_h
+    pool.shadow_res = plan.shadow_res
+    pool.allocated_main_mask = plan.main_mask
+    pool.allocated_alt_mask = plan.alt_mask
+    pool.allocated_depth_mask = plan.depth_mask
+    pool.allocated_shadow_mask = plan.shadow_mask
+    pool.formats = plan.formats
+    pool.widths = plan.widths
+    pool.heights = plan.heights
+    pool.main_tex[0] = 11u32
+    pool.alt_tex[0] = 12u32
+    pool.depthtex[1] = 21u32
+    pool.shadowtex[0] = 31u32
+    pool.shadowcolor[1] = 42u32
+    assert pool.matches_plan(plan)
+    assert pool.colortex_tex(0u8, false) == 11u32
+    assert pool.colortex_tex(0u8, true) == 12u32
+    assert pool.depthtex_tex(1u8) == 21u32
+    assert pool.shadowtex_tex(0u8) == 31u32
+    assert pool.shadowcolor_tex(1u8) == 42u32
+
+    // Changing an allocated format invalidates matches_plan; changing an unused format does not.
+    pool.formats[15] = glsl.FMT_RGBA32F
+    assert pool.matches_plan(plan)
+    pool.formats[0] = glsl.FMT_RGBA8
+    assert !pool.matches_plan(plan)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pgr_t_zero_alloc_probe(
+    g: glsl.CompiledPassGraph,
+    pool: TargetPool,
+    u: IrisUniformBlock,
+    mut ubo_buf: [u8],
+    mut plans: [PassBindingPlan],
+) -> u64 {
+    let acc: u64 = 0u64
+    let alloc: TargetAllocPlan = compute_allocation_plan(g, 1920u32, 1080u32)
+    acc += alloc.vram_bytes & 0xFFFFu64
+    if pool.matches_plan(alloc) {
+        acc += 1u64
+    }
+    let n: u64 = resolve_graph_bindings_into(g, mut plans)
+    let i: u64 = 0u64
+    while i < n {
+        if !plans[i].has_feedback_loop() {
+            acc += plans[i].active_write_count.to_u64()
+        }
+        i += 1u64
+    }
+    if pack_iris_uniforms_std140(u, mut ubo_buf) {
+        if unpack_iris_uniforms_std140(ubo_buf) is .Some(rt) {
+            acc += rt.world_time.to_u64()
+        }
+    }
+    acc += colortex_format_bpp(glsl.FMT_RGBA16F)
+    let info: (u32, u32, bool) = colortex_format_upload_info(glsl.FMT_R11F_G11F_B10F)
+    if !info.2 {
+        acc += 1u64
+    }
+    acc
+}
+
+test "pass_graph_rt hot paths perform zero heap allocations" {
+    let g: glsl.CompiledPassGraph = pgr_t_build_28_pass_graph()
+    let pool: TargetPool = TargetPool.new()
+    let u: IrisUniformBlock = IrisUniformBlock.defaults()
+    let ubo_buf: [u8; 736] = [0u8; 736]
+    let plans: Vec<PassBindingPlan> = Vec.with_capacity<PassBindingPlan>(32u64)
+    let i: u64 = 0u64
+    while i < 32u64 {
+        plans.push(PassBindingPlan.empty())
+        i += 1u64
+    }
+    let res: u64 = pgr_t_zero_alloc_probe(g, pool, u, mut ubo_buf, mut plans.view_of_mut())
+    assert res > 0u64
+}
+
+test "compute_allocation_plan clamps dimensions, ignores unallocated flips, and handles non-positive shadow res" {
+    let g: glsl.CompiledPassGraph = pgr_t_build_28_pass_graph()
+    g.consts.shadow_map_resolution = -512i32
+    g.any_flipped_mask = 0xFFFFu16
+    let plan: TargetAllocPlan = compute_allocation_plan(g, 99_999u32, 32_768u32)
+    assert plan.view_w == MAX_PASS_TARGET_DIM
+    assert plan.view_h == MAX_PASS_TARGET_DIM
+    assert plan.shadow_res == DEFAULT_SHADOW_MAP_RES
+    // Only used colortex bits (0x001F) may ever be allocated in alt_mask.
+    assert plan.main_mask == 0x001Fu16
+    assert plan.alt_mask == 0x001Fu16
+    assert plan.vram_bytes > 0u64
+
+    // Non-zero shadow mask above MAX_PASS_TARGET_DIM clamps to MAX_PASS_TARGET_DIM.
+    g.consts.shadow_map_resolution = 65_536i32
+    let p2: TargetAllocPlan = compute_allocation_plan(g, 64u32, 64u32)
+    assert p2.shadow_res == MAX_PASS_TARGET_DIM
+
+    // Clearing used_shadow_mask drops shadow_res and shadow_vram_bytes to 0.
+    g.used_shadow_mask = 0u8
+    let p3: TargetAllocPlan = compute_allocation_plan(g, 64u32, 64u32)
+    assert p3.shadow_mask == 0u8
+    assert p3.shadow_res == 0u32
+    assert p3.shadow_vram_bytes == 0u64
+}

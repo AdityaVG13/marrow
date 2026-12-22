@@ -10,9 +10,9 @@ namespace gpu
 // - Zero SSBOs, compute, or indirect draw qualifiers (`gl_DrawID`,
 //   `gl_BaseInstance`, GL 4.3+/4.6)
 // - Zero wide `GL_LINES` (`BeamSegment` expands quads analytically)
-// - UBO bindings assigned via `msys_gl_bind_ubo_block` (`BloodUbo` -> slot 7,
+// - UBO bindings assigned via `GlDispatch.bind_ubo_block` (`BloodUbo` -> slot 7,
 //   `BonePaletteUbo` -> slot 6, `RegionOrigins` -> slot 6); samplers via
-//   `msys_gl_uniform1i` (`uAtlas` -> 0, `uTerrainAtlas` -> 0, `uMatLut` -> 1,
+//   `GlDispatch.uniform_1i` (`uAtlas` -> 0, `uTerrainAtlas` -> 0, `uMatLut` -> 1,
 //   `uLightmap` -> 2).
 
 /// `#version 330 core` vertex shader for instanced static, skeletal (`256`-bone
@@ -611,7 +611,7 @@ void main() {
 /// stepped-corner `6x6` outer glow, discarded outside).
 /// Supports `BlendKind` discriminants `0` (`Cutout`), `1` (`Alpha`), and `2` (`Additive`).
 /// `vBlend == 2u` outputs premultiplied `vec4(rgb * col.a, col.a)` paired with
-/// `GL_ONE / GL_ONE` in `msys_gl_draw_particles_instanced` so alpha attenuates once.
+/// `GL_ONE / GL_ONE` in `GlDispatch.draw_particles_instanced` so alpha attenuates once.
 pub const FSH_PARTICLE: str = """
 #version 330 core
 uniform sampler2D uAtlas;
@@ -899,20 +899,20 @@ void main() {
 }
 """
 
-/// Exact serialized byte stride of one packed, 4-byte-aligned `TerrainVertex` (`20 B`).
+/// Exact serialized byte stride of one packed, 4-byte-aligned `chunk.TerrainVertex` (`16 B`;
+/// one quad = one `64`-byte cache line), matching `chunk.TERRAIN_VERTEX_BYTES`.
 ///
-/// Field layout (lossless, zero bit-cramming):
-/// - `0..8` (`8 B`, `TV_OFF_POS_SECTION`): `pos.xyz` as `3 x i16` signed `Q10.6` fixed-point
-///   (`64 = 1.0` block) plus `section_id` as `u16` (`0..=255`, identical bit pattern in `i16`).
-/// - `8..12` (`4 B`, `TV_OFF_UV`): `uv` as `2 x u16` normalized `[0.0, 1.0]` atlas coordinates.
-/// - `12..16` (`4 B`, `TV_OFF_COLOR`): `color` as `4 x u8` little-endian normalized `RGBA8`
-///   (`directional_shade * smooth_ao * biome_tint`).
-/// - `16..20` (`4 B`, `TV_OFF_LIGHT_FLAGS`): `light` (`2 x u8`: `block_light_0_255`,
-///   `sky_light_0_255`) plus `flags` (`u16`, decoded as low byte `normal_face` and high byte
-///   `flags` via `u8x4` integer attribute).
-pub const TERRAIN_VERTEX_BYTES: u32 = 20u32
+/// Field layout (bit-for-bit identical to `packages/engine/chunk/baked_mesher.blood`):
+/// - `0..4` (`4 B`, `TV_OFF_POS_XY_SEC`): `pos_xy_sec: u32` integer attribute packing
+///   `[x_q10_6 + 512: 12 | y_q10_6 + 512: 12 | section_id: 8]`.
+/// - `4..8` (`4 B`, `TV_OFF_POS_Z_LIGHT_FLAGS`): `pos_z_light_flags: u32` integer attribute packing
+///   `[z_q10_6 + 512: 12 | light_blk_sum: 6 | light_sky_sum: 6 | normal_face: 3 | facing_bucket: 3 | render_pass: 2]`.
+/// - `8..12` (`4 B`, `TV_OFF_UV`): `u, v` as `2 x u16` normalized `[0.0, 1.0]` atlas coordinates.
+/// - `12..16` (`4 B`, `TV_OFF_COLOR`): `color_rgba8: u32` integer attribute in canonical Marrow
+///   `0xRRGGBBAA` order (`directional_shade * smooth_ao * biome_tint`).
+pub const TERRAIN_VERTEX_BYTES: u32 = 16u32
 
-/// Maximum chunk sections stored inside one `8x4x8` `RegionArena` (`256`).
+/// Maximum chunk sections stored inside one `8x4x8` `RegionArena` (`256`), matching `chunk.REGION_SECTION_COUNT`.
 pub const TERRAIN_REGION_MAX_SECTIONS: u32 = 256u32
 
 /// Exact `std140` byte size of `RegionOrigins` (`256 x vec4 = 4,096 B`), guaranteed to fit
@@ -923,23 +923,25 @@ pub const TERRAIN_ORIGIN_UBO_BYTES: u32 = 4096u32
 /// Minecraft `0..5` and `BloodUbo` at slot `7`, and never active alongside `BonePaletteUbo`).
 pub const TERRAIN_ORIGIN_UBO_SLOT: u32 = 6u32
 
-/// `Q10.6` fixed-point scale factor converting section-local blocks to `i16` (`64.0 = 1.0`).
+/// `Q10.6` fixed-point scale factor converting section-local blocks to signed integers (`64.0 = 1.0`),
+/// matching `chunk.BAKED_SUBVOXEL_SCALE`.
 pub const TERRAIN_POS_SCALE: f32 = 64.0f32
 
-/// Byte offset of `aPosSection` (`loc 0`, `ivec4` `i16x4`, `8 B`) inside `TerrainVertex`.
-pub const TV_OFF_POS_SECTION: u32 = 0u32
+/// Unsigned bias added to each 12-bit signed `Q10.6` coordinate (`512`, representing `[-512..=3583]`
+/// = `[-8.0..+55.984375]` blocks), matching `chunk.BAKED_POS_BIAS`.
+pub const TERRAIN_POS_BIAS: i32 = 512i32
 
-/// Byte offset of `aUv` (`loc 1`, normalized `vec2` `u16x2`, `4 B`) inside `TerrainVertex`.
+/// Byte offset of `aPosXySec` (`loc 0`, `uint` `GL_UNSIGNED_INT`, `4 B`) inside `chunk.TerrainVertex`.
+pub const TV_OFF_POS_XY_SEC: u32 = 0u32
+
+/// Byte offset of `aPosZLightFlags` (`loc 1`, `uint` `GL_UNSIGNED_INT`, `4 B`) inside `chunk.TerrainVertex`.
+pub const TV_OFF_POS_Z_LIGHT_FLAGS: u32 = 4u32
+
+/// Byte offset of `aUv` (`loc 2`, normalized `vec2` `GL_UNSIGNED_SHORT` x `2`, `4 B`) inside `chunk.TerrainVertex`.
 pub const TV_OFF_UV: u32 = 8u32
 
-/// Byte offset of `aColor` (`loc 2`, normalized `vec4` `u8x4`, `4 B`) inside `TerrainVertex`.
+/// Byte offset of `aColor` (`loc 3`, `uint` `GL_UNSIGNED_INT`, `4 B`, canonical `0xRRGGBBAA`) inside `chunk.TerrainVertex`.
 pub const TV_OFF_COLOR: u32 = 12u32
-
-/// Byte offset of `aLightFlags` (`loc 3`, `uvec4` `u8x4`, `4 B`) inside `TerrainVertex`.
-pub const TV_OFF_LIGHT_FLAGS: u32 = 16u32
-
-/// `aLightFlags.w` bit `0`: bypass `uLightmap` attenuation for emissive/fullbright faces.
-pub const TERRAIN_FLAG_EMISSIVE: u8 = 1u8
 
 /// Default `uAlphaCutoff` for the opaque solid terrain pass (`0.0`, never discards).
 pub const TERRAIN_ALPHA_CUTOFF_SOLID: f32 = 0.0f32
@@ -950,30 +952,33 @@ pub const TERRAIN_ALPHA_CUTOFF_CUTOUT: f32 = 0.5f32
 /// Default `uAlphaCutoff` for the alpha-blended translucent terrain pass (`0.004`).
 pub const TERRAIN_ALPHA_CUTOFF_TRANSLUCENT: f32 = 0.004f32
 
-/// `#version 330 core` vertex shader for `8x4x8` (`256`-section) `TerrainRegionArena` batches.
+/// `#version 330 core` vertex shader for `8x4x8` (`256`-section) `TerrainRegionArena` batches
+/// reading packed `16 B` `chunk.TerrainVertex` records directly with zero CPU re-packing.
 ///
 /// Safe on macOS OpenGL 4.1 Core and Windows/Linux OpenGL 3.3-4.6: uses zero
 /// `layout(binding = N)`, zero `gl_DrawID`, and zero `gl_BaseInstance`. Per-section offsets
-/// come from `RegionOrigins.uSectionOrigin[aPosSection.w & 255]` (`4,096 B` `std140` UBO,
-/// bound via `msys_gl_bind_ubo_block` to `TERRAIN_ORIGIN_UBO_SLOT`), eliminating both single-
-/// scalar `uChunkOrigin` stacking and large-coordinate float jitter (the host computes
-/// `uRegionCameraRel = vec3(region_origin_f64 - camera_pos_f64)` in `f64`).
+/// come from `RegionOrigins.uSectionOrigin[sectionId]` (`4,096 B` `std140` UBO, bound via
+/// `GlDispatch.bind_ubo_block` to `TERRAIN_ORIGIN_UBO_SLOT`). Callers may supply either
+/// region-relative section origins with an `f64`-subtracted `uRegionCameraRel`, or
+/// already-camera-relative origins from `chunk.region_origin_table_pack_origins_rel_f32`
+/// with `uRegionCameraRel = vec3(0.0)`.
 ///
-/// Vertex attributes (divisor `0`, stride `TERRAIN_VERTEX_BYTES = 20 B`):
-/// - `loc 0`: `ivec4 aPosSection` (`glVertexAttribIPointer` `GL_SHORT` `4`, offset `0`)
-///   `xyz` in signed `Q10.6` (`64.0 = 1.0` block), `w` = `section_id` (`0..=255`).
-/// - `loc 1`: `vec2 aUv` (`glVertexAttribPointer` normalized `GL_UNSIGNED_SHORT` `2`, offset `8`).
-/// - `loc 2`: `vec4 aColor` (`glVertexAttribPointer` normalized `GL_UNSIGNED_BYTE` `4`, offset `12`).
-///   Pre-multiplied directional shade, 4-corner smooth AO, and 4-corner biome tint (`RGBA8`).
-/// - `loc 3`: `uvec4 aLightFlags` (`glVertexAttribIPointer` `GL_UNSIGNED_BYTE` `4`, offset `16`).
-///   `[block_light_0_255, sky_light_0_255, normal_face, flags]`, where vanilla light levels
-///   `0..=15` map linearly to `0..=255` (`level * 17`) so `vLight` spans `[0.0, 15.0]`.
+/// Vertex attributes (divisor `0`, stride `TERRAIN_VERTEX_BYTES = 16 B`):
+/// - `loc 0`: `uint aPosXySec` (`glVertexAttribIPointer` `GL_UNSIGNED_INT` `1`, offset `0`)
+///   `[x_q10_6 + 512: 12 | y_q10_6 + 512: 12 | section_id: 8]`.
+/// - `loc 1`: `uint aPosZLightFlags` (`glVertexAttribIPointer` `GL_UNSIGNED_INT` `1`, offset `4`)
+///   `[z_q10_6 + 512: 12 | light_blk_sum: 6 | light_sky_sum: 6 | normal_face: 3 | facing_bucket: 3 | render_pass: 2]`.
+///   Each 6-bit light field stores the exact 4-corner sum `0..=60`; multiplying by `0.25`
+///   maps it without rounding error to vanilla light levels `[0.0, 15.0]`.
+/// - `loc 2`: `vec2 aUv` (`glVertexAttribPointer` normalized `GL_UNSIGNED_SHORT` `2`, offset `8`).
+/// - `loc 3`: `uint aColor` (`glVertexAttribIPointer` `GL_UNSIGNED_INT` `1`, offset `12`).
+///   Canonical Marrow `0xRRGGBBAA` pre-multiplied directional shade, smooth AO, and biome tint.
 pub const VSH_TERRAIN_REGION: str = """
 #version 330 core
-layout(location = 0) in ivec4 aPosSection;
-layout(location = 1) in vec2  aUv;
-layout(location = 2) in vec4  aColor;
-layout(location = 3) in uvec4 aLightFlags;
+layout(location = 0) in uint aPosXySec;
+layout(location = 1) in uint aPosZLightFlags;
+layout(location = 2) in vec2 aUv;
+layout(location = 3) in uint aColor;
 
 layout(std140) uniform RegionOrigins {
     vec4 uSectionOrigin[256];
@@ -989,12 +994,25 @@ out vec3 vWorldRel;
 flat out uint vFlags;
 
 void main() {
-    vec3 worldRel = uRegionCameraRel + uSectionOrigin[aPosSection.w & 255].xyz + vec3(aPosSection.xyz) * (1.0 / 64.0);
+    int qx = int(aPosXySec & 0x0FFFu) - 512;
+    int qy = int((aPosXySec >> 12u) & 0x0FFFu) - 512;
+    int qz = int(aPosZLightFlags & 0x0FFFu) - 512;
+    uint sectionId = (aPosXySec >> 24u) & 0xFFu;
+    vec3 localPos = vec3(float(qx), float(qy), float(qz)) * (1.0 / 64.0);
+    vec3 worldRel = uRegionCameraRel + uSectionOrigin[sectionId].xyz + localPos;
+
+    uint lightBlkSum = (aPosZLightFlags >> 12u) & 0x3Fu;
+    uint lightSkySum = (aPosZLightFlags >> 18u) & 0x3Fu;
     vUv = aUv;
-    vColor = aColor;
-    vLight = vec2(aLightFlags.xy) * (15.0 / 255.0);
+    vColor = vec4(
+        float((aColor >> 24u) & 0xFFu),
+        float((aColor >> 16u) & 0xFFu),
+        float((aColor >> 8u) & 0xFFu),
+        float(aColor & 0xFFu)
+    ) * (1.0 / 255.0);
+    vLight = vec2(float(lightBlkSum), float(lightSkySum)) * 0.25;
     vWorldRel = worldRel;
-    vFlags = aLightFlags.w;
+    vFlags = (aPosZLightFlags >> 24u) & 0xFFu;
     gl_Position = uViewProj * vec4(worldRel, 1.0);
 }
 """
@@ -1004,9 +1022,9 @@ void main() {
 /// Samples `uTerrainAtlas` (unit `0`) at `vUv`, discards when `tex.a < uAlphaCutoff` (`0.0`
 /// solid, `0.5` cutout, `0.004` translucent), multiplies by `vColor.rgb` (baked directional
 /// shade, 4-corner smooth AO, and biome tint) and the exact vanilla `16x16` texel-center
-/// `uLightmap` (unit `2`) lookup `(vLight + 0.5) / 16.0` (bypassed when `TERRAIN_FLAG_EMISSIVE`
-/// is set), applies guarded linear spherical fog from `uFogRange` (`start, end`) and
-/// `uFogColor`, and outputs `vec4(lit, tex.a * vColor.a)`.
+/// `uLightmap` (unit `2`) lookup `(vLight + 0.5) / 16.0`, applies guarded linear spherical
+/// fog from `uFogRange` (`start, end`) and `uFogColor`, and outputs `vec4(lit, tex.a * vColor.a)`.
+/// `vFlags` carries `[normal_face: 3 | facing_bucket: 3 | render_pass: 2]` from `chunk.TerrainVertex`.
 pub const FSH_TERRAIN_REGION: str = """
 #version 330 core
 uniform sampler2D uTerrainAtlas;
@@ -1029,11 +1047,8 @@ void main() {
         discard;
     }
 
-    vec3 lm = vec3(1.0);
-    if ((vFlags & 1u) == 0u) {
-        vec2 lmUv = clamp((vLight + 0.5) / 16.0, vec2(0.5 / 16.0), vec2(15.5 / 16.0));
-        lm = texture(uLightmap, lmUv).rgb;
-    }
+    vec2 lmUv = clamp((vLight + 0.5) / 16.0, vec2(0.5 / 16.0), vec2(15.5 / 16.0));
+    vec3 lm = texture(uLightmap, lmUv).rgb;
 
     vec3 shaded = tex.rgb * vColor.rgb * lm;
     float fogSpan = uFogRange.y - uFogRange.x;
@@ -1050,15 +1065,15 @@ void main() {
 /// `uMatLut` -> `1`, `uLightmap` -> `2`) on a linked GLSL 3.30 Core program. Safe to call on
 /// programs that omit a subset of uniforms (`BonePaletteUbo` and `RegionOrigins` are never
 /// declared in the same shader program).
-pub fn bind_program_3d(prog: u32) needs { sys.SysC } {
+pub fn bind_program_3d(prog: u32) needs { gl_api.GlDispatch } {
     if prog == 0u32 {
         return
     }
-    sys.SysC.msys_gl_bind_ubo_block(prog, "BloodUbo", BLOOD_UBO_ALT_SLOT)
-    sys.SysC.msys_gl_bind_ubo_block(prog, "BonePaletteUbo", BONE_PALETTE_UBO_SLOT)
-    sys.SysC.msys_gl_bind_ubo_block(prog, "RegionOrigins", TERRAIN_ORIGIN_UBO_SLOT)
-    sys.SysC.msys_gl_uniform1i(prog, "uAtlas", SAMPLER_ATLAS_UNIT)
-    sys.SysC.msys_gl_uniform1i(prog, "uTerrainAtlas", SAMPLER_ATLAS_UNIT)
-    sys.SysC.msys_gl_uniform1i(prog, "uMatLut", SAMPLER_MAT_LUT_UNIT)
-    sys.SysC.msys_gl_uniform1i(prog, "uLightmap", SAMPLER_LIGHTMAP_UNIT)
+    gl_api.GlDispatch.bind_ubo_block(prog, "BloodUbo", BLOOD_UBO_ALT_SLOT)
+    gl_api.GlDispatch.bind_ubo_block(prog, "BonePaletteUbo", BONE_PALETTE_UBO_SLOT)
+    gl_api.GlDispatch.bind_ubo_block(prog, "RegionOrigins", TERRAIN_ORIGIN_UBO_SLOT)
+    gl_api.GlDispatch.uniform_1i(prog, "uAtlas", SAMPLER_ATLAS_UNIT)
+    gl_api.GlDispatch.uniform_1i(prog, "uTerrainAtlas", SAMPLER_ATLAS_UNIT)
+    gl_api.GlDispatch.uniform_1i(prog, "uMatLut", SAMPLER_MAT_LUT_UNIT)
+    gl_api.GlDispatch.uniform_1i(prog, "uLightmap", SAMPLER_LIGHTMAP_UNIT)
 }

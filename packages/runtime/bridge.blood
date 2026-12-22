@@ -728,6 +728,10 @@ pub fn mvid_finalize(mut core: RuntimeCore) needs { std.sys.Fs } {
     core.mvid.flags = 0u32
     core.mvid.frame_count = 0u32
     core.mvid.scratch_rgba = Vec.new<u8>()
+    core.mvid.pending_slots = [0u8; 4]
+    core.mvid.pending_head = 0u8
+    core.mvid.pending_count = 0u8
+    core.mvid.drain_misses = 0u8
 
     if raw.len() < video.MVID_HEADER_BYTES {
         return
@@ -778,7 +782,7 @@ pub fn mvid_finalize(mut core: RuntimeCore) needs { std.sys.Fs } {
 
 priv fn mvid_sync_state(mut core: RuntimeCore, fbw: i32, fbh: i32) needs { std.sys.Fs } {
     if core.mvid.active {
-        let stopped: bool = core.agent.rec.state != video.RecordState.Recording
+        let stopped: bool = core.agent.rec.state == video.RecordState.Idle
         let restarted: bool = core.agent.rec.started_at_ns != core.mvid.session_started_ns
             || core.agent.rec.out_path != core.mvid.out_path
             || (core.agent.rec.ring.captured_frames == 0u64 && core.mvid.frame_count > 0u32)
@@ -852,6 +856,10 @@ priv fn mvid_sync_state(mut core: RuntimeCore, fbw: i32, fbh: i32) needs { std.s
         core.mvid.fps = fps
         core.mvid.flags = flags
         core.mvid.frame_count = 0u32
+        core.mvid.pending_slots = [0u8; 4]
+        core.mvid.pending_head = 0u8
+        core.mvid.pending_count = 0u8
+        core.mvid.drain_misses = 0u8
         let need_bytes: u64 = px * 4u64
         if core.mvid.scratch_rgba.len() != need_bytes {
             core.mvid.scratch_rgba = Vec.filled<u8>(need_bytes, 0u8)
@@ -870,7 +878,29 @@ priv fn mvid_inc_dropped(mut rec: video.RecordSession) {
     }
 }
 
-priv fn mvid_commit_scratch_slot(mut core: RuntimeCore, slot: u8) -> bool needs { std.sys.Fs } {
+priv const MVID_SLOT_DISCARD: u8 = 0xFFu8
+priv const MVID_MAX_DRAIN_MISSES: u8 = 64u8
+
+priv fn mvid_pending_push(mut m: MvidRecorder, slot: u8) {
+    if m.pending_count >= 4u8 {
+        return
+    }
+    let idx: u64 = ((m.pending_head + m.pending_count) & 3u8).to_u64()
+    m.pending_slots[idx] = slot
+    m.pending_count += 1u8
+}
+
+priv fn mvid_pending_pop(mut m: MvidRecorder) -> Option<u8> {
+    if m.pending_count == 0u8 {
+        return .None
+    }
+    let slot: u8 = m.pending_slots[m.pending_head.to_u64()]
+    m.pending_head = (m.pending_head + 1u8) & 3u8
+    m.pending_count -= 1u8
+    .Some(slot)
+}
+
+priv fn mvid_commit_scratch_slot(mut core: RuntimeCore, slot: u8, frame_idx: u64) -> bool needs { std.sys.Fs } {
     if core.mvid.buf.len() >= MAX_MVID_BYTES {
         video.PboRing.release(mut core.agent.rec.ring, slot)
         mvid_inc_dropped(mut core.agent.rec)
@@ -891,7 +921,6 @@ priv fn mvid_commit_scratch_slot(mut core: RuntimeCore, slot: u8) -> bool needs 
         core.mvid.scratch_rgba[ai] = 255u8
         ai += 4u64
     }
-    let frame_idx: u64 = wire.get_u64_le(core.frame.bytes, wire.HF_FRAME_INDEX)
     let pts_us: u64 = video.frame_pts_us(core.mvid.frame_count.to_u64(), core.mvid.fps)
     let before: u64 = core.mvid.buf.len()
     let appended: bool = try {
@@ -915,7 +944,7 @@ priv fn mvid_commit_scratch_slot(mut core: RuntimeCore, slot: u8) -> bool needs 
     core.mvid.frame_count += 1u32
     let _mr: bool = video.PboRing.mark_ready(mut core.agent.rec.ring, slot)
     video.RecordSession.finish_slot(mut core.agent.rec, slot, written)
-    if core.agent.rec.state != video.RecordState.Recording {
+    if core.agent.rec.state == video.RecordState.Idle {
         mvid_finalize(mut core)
     } else if core.mvid.buf.len() >= MAX_MVID_BYTES {
         video.RecordSession.request_stop(mut core.agent.rec)
@@ -925,11 +954,97 @@ priv fn mvid_commit_scratch_slot(mut core: RuntimeCore, slot: u8) -> bool needs 
     true
 }
 
+priv fn mvid_gl_handle_read_result(
+    mut core: RuntimeCore,
+    new_slot_opt: Option<u8>,
+    was_full: bool,
+    need_bytes: u64,
+    got: i32,
+) needs { std.sys.Fs } {
+    if got == 0i32 {
+        // Non-blocking priming or GPU DMA still in flight: keep slots queued without dropping.
+        if new_slot_opt is .Some(ns) {
+            mvid_pending_push(mut core.mvid, ns)
+        }
+        if core.agent.rec.state == video.RecordState.Draining && core.mvid.pending_count > 0u8 {
+            core.mvid.drain_misses = if core.mvid.drain_misses < MVID_MAX_DRAIN_MISSES {
+                core.mvid.drain_misses + 1u8
+            } else {
+                MVID_MAX_DRAIN_MISSES
+            }
+            if core.mvid.drain_misses >= MVID_MAX_DRAIN_MISSES {
+                if mvid_pending_pop(mut core.mvid) is .Some(stuck) && stuck != MVID_SLOT_DISCARD {
+                    video.PboRing.release(mut core.agent.rec.ring, stuck)
+                    mvid_inc_dropped(mut core.agent.rec)
+                }
+                core.mvid.drain_misses = 0u8
+                if core.mvid.pending_count == 0u8 {
+                    mvid_finalize(mut core)
+                }
+            }
+        } else {
+            core.mvid.drain_misses = 0u8
+        }
+        return
+    }
+    if got < 0i32 || got.to_u64() != need_bytes {
+        if new_slot_opt is .Some(ns) {
+            video.PboRing.release(mut core.agent.rec.ring, ns)
+            mvid_inc_dropped(mut core.agent.rec)
+        } else if mvid_pending_pop(mut core.mvid) is .Some(old) && old != MVID_SLOT_DISCARD {
+            video.PboRing.release(mut core.agent.rec.ring, old)
+            mvid_inc_dropped(mut core.agent.rec)
+        }
+        if core.agent.rec.state == video.RecordState.Draining && core.agent.rec.ring.in_flight == 0u8 {
+            core.agent.rec.state = video.RecordState.Idle
+            mvid_finalize(mut core)
+        }
+        return
+    }
+    core.mvid.drain_misses = 0u8
+    let done_slot: u8 = match mvid_pending_pop(mut core.mvid) {
+        .Some(old) => {
+            if new_slot_opt is .Some(ns) {
+                mvid_pending_push(mut core.mvid, ns)
+            } else if was_full && core.agent.rec.state == video.RecordState.Recording {
+                // When both native PBO slots were busy, popping one immediately queues the current frame.
+                match video.RecordSession.try_begin_from_host_frame(mut core.agent.rec, core.frame.bytes) {
+                    .Some(ns) => mvid_pending_push(mut core.mvid, ns),
+                    .None => mvid_pending_push(mut core.mvid, MVID_SLOT_DISCARD),
+                }
+            }
+            old
+        },
+        .None => match new_slot_opt {
+            .Some(ns) => ns,
+            .None => return,
+        },
+    }
+    if done_slot == MVID_SLOT_DISCARD {
+        if core.agent.rec.state == video.RecordState.Draining && core.mvid.pending_count == 0u8 {
+            mvid_finalize(mut core)
+        }
+        return
+    }
+    let done_frame_idx: u64 = video.PboRing.slot_fence_frame(core.agent.rec.ring, done_slot)
+    let _ok: bool = mvid_commit_scratch_slot(mut core, done_slot, done_frame_idx)
+}
+
 /// Captures one lossless RGBA8 frame from framebuffer `0` into `core.mvid` when
-/// `core.agent.rec` is active and its pacer (`FixedStep` or `Realtime`) triggers.
-pub fn mvid_capture_gl_frame(mut core: RuntimeCore, fbw: i32, fbh: i32) needs { sys.SysC, std.sys.Fs } {
+/// `core.agent.rec` is active and its pacer (`FixedStep` or `Realtime`) triggers,
+/// and polls in-flight asynchronous PBO reads through `Draining` before finalizing.
+pub fn mvid_capture_gl_frame(mut core: RuntimeCore, fbw: i32, fbh: i32) needs { gl_api.GlDispatch, std.sys.Fs } {
     mvid_sync_state(mut core, fbw, fbh)
-    if !core.mvid.active || core.agent.rec.state != video.RecordState.Recording {
+    if !core.mvid.active {
+        return
+    }
+    let is_recording: bool = core.agent.rec.state == video.RecordState.Recording
+    let is_draining: bool = core.agent.rec.state == video.RecordState.Draining
+    if !is_recording && !is_draining {
+        return
+    }
+    if is_draining && core.mvid.pending_count == 0u8 {
+        mvid_finalize(mut core)
         return
     }
     let rw: i32 = core.mvid.width.to_i32()
@@ -937,24 +1052,21 @@ pub fn mvid_capture_gl_frame(mut core: RuntimeCore, fbw: i32, fbh: i32) needs { 
     if fbw <= 0i32 || fbh <= 0i32 || fbw < rw || fbh < rh {
         return
     }
-    let .Some(slot) = video.RecordSession.try_begin_from_host_frame(mut core.agent.rec, core.frame.bytes) else {
+    let was_full: bool = core.mvid.pending_count >= 2u8
+    let new_slot_opt: Option<u8> = if is_recording && !was_full {
+        video.RecordSession.try_begin_from_host_frame(mut core.agent.rec, core.frame.bytes)
+    } else {
+        .None
+    }
+    if new_slot_opt is .None && ((!is_draining && !was_full) || core.mvid.pending_count == 0u8) {
         return
     }
     let need_bytes: u64 = core.mvid.width.to_u64() * core.mvid.height.to_u64() * 4u64
     if core.mvid.scratch_rgba.len() != need_bytes {
         core.mvid.scratch_rgba = Vec.filled<u8>(need_bytes, 0u8)
     }
-    let got: i32 = sys.SysC.msys_gl_read_pbo_rgba8(0u32, 0i32, 0i32, rw, rh, mut core.mvid.scratch_rgba.view_of_mut())
-    if got < 0i32 || got.to_u64() != need_bytes {
-        video.PboRing.release(mut core.agent.rec.ring, slot)
-        mvid_inc_dropped(mut core.agent.rec)
-        if core.agent.rec.state == video.RecordState.Draining && core.agent.rec.ring.in_flight == 0u8 {
-            core.agent.rec.state = video.RecordState.Idle
-            mvid_finalize(mut core)
-        }
-        return
-    }
-    let _ok: bool = mvid_commit_scratch_slot(mut core, slot)
+    let got: i32 = gl_api.GlDispatch.read_pbo_rgba8(0u32, 0i32, 0i32, rw, rh, mut core.mvid.scratch_rgba.view_of_mut())
+    mvid_gl_handle_read_result(mut core, new_slot_opt, was_full, need_bytes, got)
 }
 
 /// Captures one caller-supplied RGBA8 frame through the live `.mvid` pacing,
@@ -987,7 +1099,8 @@ pub fn mvid_capture_rgba_frame(
         core.mvid.scratch_rgba[i] = rgba[i]
         i += 1u64
     }
-    mvid_commit_scratch_slot(mut core, slot)
+    let frame_idx: u64 = wire.get_u64_le(core.frame.bytes, wire.HF_FRAME_INDEX)
+    mvid_commit_scratch_slot(mut core, slot, frame_idx)
 }
 
 // ---------------------------------------------------------------------------
