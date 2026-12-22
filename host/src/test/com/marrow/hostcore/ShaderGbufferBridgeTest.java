@@ -62,6 +62,8 @@ public final class ShaderGbufferBridgeTest {
         testVanillaFogClearAndStageDrawBuffersAndShadowChunkOffset();
         testRenderStageMappingOverrideAndDirtyUpload();
         testPendingRenderLevelReplacementTempOwnerAndRollbackRegressions();
+        testFullyResolvedStageTableSkipsParentFallbackAndBindings();
+        testUniformCacheInvalidationOnProgramIdReuseAndCrossPackReset();
         System.out.println("[ShaderGbufferBridgeTest] PASS (" + passed + " checks)");
     }
 
@@ -4711,6 +4713,399 @@ public final class ShaderGbufferBridgeTest {
             MarrowBridge.gbufferInterceptActive = prevIntercept;
             MarrowBridge.resetErrorsForTest();
         }
+    }
+
+    private static void testFullyResolvedStageTableSkipsParentFallbackAndBindings() {
+        int terrain = ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN;
+        int block = ShaderGbufferBridge.STAGE_GBUFFERS_BLOCK;
+        int texLit = ShaderGbufferBridge.STAGE_GBUFFERS_TEXTURED_LIT;
+        int entities = ShaderGbufferBridge.STAGE_GBUFFERS_ENTITIES;
+        int water = ShaderGbufferBridge.STAGE_GBUFFERS_WATER;
+        int shadow = ShaderGbufferBridge.STAGE_SHADOW;
+        int shadowEntities = ShaderGbufferBridge.STAGE_SHADOW_ENTITIES;
+
+        FakeGl gl = new FakeGl();
+        gl.boundFbo = 7;
+        gl.boundReadFbo = 19;
+        gl.boundProgram = 3;
+        ShaderGbufferBridge bridge = new ShaderGbufferBridge(gl);
+        check(!bridge.isStageProgramsFullyResolved(), "fullyResolved defaults to false");
+
+        bridge.configureFramebuffers(10, 11, 20, ShaderGbufferBridge.DEFAULT_SHADOW_RESOLUTION);
+        bridge.setStageFbo(terrain, 15);
+        bridge.setStageFbo(texLit, 16);
+        bridge.setStageFbo(block, 17);
+        bridge.setStageFbo(water, 18);
+
+        int[] progs = new int[ShaderGbufferBridge.STAGE_TABLE_SIZE];
+        progs[terrain] = 104;
+        progs[texLit] = 106;
+        progs[shadow] = 50;
+        // block, entities, water, shadowEntities intentionally 0 (e.g. failed inherited variant).
+        bridge.setStagePrograms(progs, true);
+        bridge.setEnabled(true);
+        check(bridge.isStageProgramsFullyResolved(), "setStagePrograms(progs, true) sets fullyResolved");
+
+        // Negative program entry is rejected without mutating fullyResolved.
+        int[] bad = progs.clone();
+        bad[block] = -1;
+        boolean threwBad = false;
+        try {
+            bridge.setStagePrograms(bad, false);
+        } catch (IllegalArgumentException expected) {
+            threwBad = true;
+        }
+        check(threwBad, "negative stage program rejected");
+        check(bridge.isStageProgramsFullyResolved(), "rejected setStagePrograms preserves fullyResolved");
+
+        // Direct entries resolve; 0-entries return STAGE_NONE / 0 without walking fallbackParent.
+        checkEq(terrain, bridge.resolveStageId(terrain), "fullyResolved terrain stage");
+        checkEq(104, bridge.getResolvedProgramId(terrain), "fullyResolved terrain prog");
+        checkEq(15, bridge.resolveStageFbo(terrain), "fullyResolved terrain fbo");
+        checkEq(texLit, bridge.resolveStageId(texLit), "fullyResolved texLit stage");
+        checkEq(106, bridge.getResolvedProgramId(texLit), "fullyResolved texLit prog");
+        checkEq(16, bridge.resolveStageFbo(texLit), "fullyResolved texLit fbo");
+
+        checkEq(ShaderGbufferBridge.STAGE_NONE, bridge.resolveStageId(block), "fullyResolved block skips terrain");
+        checkEq(0, bridge.getResolvedProgramId(block), "fullyResolved block prog 0");
+        checkEq(0, bridge.resolveStageFbo(block), "fullyResolved block fbo 0");
+        checkEq(ShaderGbufferBridge.STAGE_NONE, bridge.resolveStageId(entities),
+                "fullyResolved entities skips textured_lit");
+        checkEq(0, bridge.getResolvedProgramId(entities), "fullyResolved entities prog 0");
+        checkEq(0, bridge.resolveStageFbo(entities), "fullyResolved entities fbo 0");
+        checkEq(ShaderGbufferBridge.STAGE_NONE, bridge.resolveStageId(water), "fullyResolved water skips terrain");
+        checkEq(0, bridge.resolveStageFbo(water), "fullyResolved water fbo 0");
+        checkEq(ShaderGbufferBridge.STAGE_NONE, bridge.resolveStageId(shadowEntities),
+                "fullyResolved shadowEntities skips shadow");
+        checkEq(0, bridge.resolveStageFbo(shadowEntities), "fullyResolved shadowEntities fbo 0");
+        checkEq(ShaderGbufferBridge.STAGE_NONE, bridge.resolveStageId(ShaderGbufferBridge.STAGE_NONE),
+                "STAGE_NONE resolves to STAGE_NONE");
+
+        // Static 2-arg helper remains sparse for compatibility; 3-arg honors fullyResolved.
+        checkEq(terrain, ShaderGbufferBridge.resolveStageId(block, progs), "static 2-arg keeps parent fallback");
+        checkEq(ShaderGbufferBridge.STAGE_NONE, ShaderGbufferBridge.resolveStageId(block, progs, true),
+                "static 3-arg fullyResolved returns STAGE_NONE");
+
+        // Populated stage without direct stageFbo falls back to gbufferFbo, not parent stageFbo.
+        int[] withBlock = progs.clone();
+        withBlock[block] = 105;
+        bridge.setStageFbo(block, 0);
+        bridge.setStagePrograms(withBlock, true);
+        checkEq(10, bridge.resolveStageFbo(block), "fullyResolved populated block uses gbufferFbo not terrain fbo");
+        bridge.setStageFbo(block, 17);
+        bridge.setStagePrograms(progs, true);
+
+        // Standalone beginStage on 0-entries performs zero GL calls (neither FBO nor program bound).
+        gl.log.clear();
+        gl.totalCalls = 0;
+        checkEq(0, bridge.beginStage(block), "standalone fullyResolved block returns 0");
+        checkEq(0, gl.totalCalls, "standalone fullyResolved block makes 0 GL calls");
+        checkEq(7, gl.boundFbo, "standalone fullyResolved block keeps draw FBO 7");
+        checkEq(3, gl.boundProgram, "standalone fullyResolved block keeps program 3");
+        checkEq(0, bridge.getActiveStageFbo(), "standalone fullyResolved block activeStageFbo 0");
+        checkEq(0, bridge.getActiveStageProgram(), "standalone fullyResolved block activeStageProgram 0");
+        checkEq(ShaderGbufferBridge.STAGE_NONE, bridge.getCurrentStage(), "standalone skipped stage leaves NONE");
+        check(!bridge.isInterceptActive(), "standalone skipped stage keeps intercept inactive");
+        bridge.endStage();
+        checkEq(0, gl.totalCalls, "endStage after skipped standalone stage is a no-op");
+
+        checkEq(0, bridge.beginStage(entities), "standalone fullyResolved entities returns 0");
+        checkEq(0, gl.totalCalls, "standalone fullyResolved entities makes 0 GL calls");
+        bridge.endStage();
+
+        // Inside beginFrame + beginRenderLevel (draw-scoped): skipped stages bind neither FBO nor program
+        // and leave the renderLevel FBO lock deferred until a populated stage enters.
+        bridge.setDrawScopedSwap(true);
+        bridge.beginFrame();
+        bridge.beginRenderLevel();
+        gl.log.clear();
+        checkEq(0, bridge.beginStage(block), "in-frame fullyResolved block returns 0");
+        checkEq(0, gl.log.size(), "in-frame fullyResolved block emits no bind/useProgram");
+        checkEq(7, gl.boundFbo, "in-frame fullyResolved block keeps FBO 7");
+        checkEq(3, gl.boundProgram, "in-frame fullyResolved block keeps program 3");
+        check(!bridge.isRenderLevelFboLocked(), "skipped block does not lock renderLevel FBO");
+        bridge.endStage();
+
+        gl.log.clear();
+        checkEq(0, bridge.beginStage(entities), "in-frame fullyResolved entities returns 0");
+        checkEq(0, gl.log.size(), "in-frame fullyResolved entities emits no bind/useProgram");
+        checkEq(7, gl.boundFbo, "in-frame fullyResolved entities keeps FBO 7");
+        checkEq(3, gl.boundProgram, "in-frame fullyResolved entities keeps program 3");
+        bridge.endStage();
+
+        // Populated terrain enters normally; direct transition to skipped water does not blit depthtex1 or bind.
+        checkEq(104, bridge.beginStage(terrain), "in-frame fullyResolved terrain returns 104");
+        check(bridge.isRenderLevelFboLocked(), "populated terrain activates renderLevel FBO lock");
+        gl.log.clear();
+        int blitsBefore = gl.blitCount;
+        checkEq(0, bridge.beginStage(water), "direct transition to skipped water returns 0");
+        checkEq(blitsBefore, gl.blitCount, "skipped water does not blit depthtex1");
+        checkEq(0, gl.log.size(), "skipped water emits no bind/useProgram");
+        checkEq(0, bridge.getActiveStageProgram(), "skipped water clears activeStageProgram");
+        checkEq(0, bridge.getActiveStageFbo(), "skipped water clears activeStageFbo");
+        check(!bridge.isInterceptActive(), "skipped water disables interceptActive");
+        bridge.endStage();
+        bridge.endRenderLevel();
+        bridge.endFrame();
+
+        // Shadow pass sub-stage with 0 entry does not fall back to STAGE_SHADOW program.
+        check(bridge.beginShadowPass(), "beginShadowPass enters");
+        checkEq(0, bridge.beginStage(shadowEntities), "fullyResolved shadowEntities returns 0");
+        checkEq(0, bridge.getActiveStageProgram(), "fullyResolved shadowEntities activeStageProgram 0");
+        checkEq(ShaderGbufferBridge.STAGE_NONE, bridge.getActiveStageResolved(),
+                "fullyResolved shadowEntities activeStageResolved NONE");
+        bridge.endStage();
+        bridge.endShadowPass();
+
+        // Sparse mode via setStageProgramsFullyResolved(false) and 1-arg setStagePrograms restores fallback.
+        bridge.setStageProgramsFullyResolved(false);
+        check(!bridge.isStageProgramsFullyResolved(), "setStageProgramsFullyResolved(false) clears flag");
+        checkEq(terrain, bridge.resolveStageId(block), "sparse block falls back to terrain");
+        checkEq(104, bridge.getResolvedProgramId(block), "sparse block prog 104");
+        checkEq(17, bridge.resolveStageFbo(block), "sparse block uses direct stageFbo 17");
+        bridge.setStageFbo(block, 0);
+        checkEq(15, bridge.resolveStageFbo(block), "sparse block inherits terrain stageFbo 15");
+        checkEq(texLit, bridge.resolveStageId(entities), "sparse entities falls back to textured_lit");
+        checkEq(106, bridge.getResolvedProgramId(entities), "sparse entities prog 106");
+        checkEq(16, bridge.resolveStageFbo(entities), "sparse entities inherits textured_lit stageFbo 16");
+
+        bridge.setStagePrograms(progs, true);
+        bridge.setStagePrograms(progs);
+        check(!bridge.isStageProgramsFullyResolved(), "1-arg setStagePrograms resets fullyResolved to false");
+
+        bridge.setStagePrograms(progs, true);
+        bridge.clearStagePrograms();
+        check(!bridge.isStageProgramsFullyResolved(), "clearStagePrograms resets fullyResolved to false");
+
+        bridge.setStagePrograms(progs, true);
+        bridge.setStagePrograms(null, true);
+        check(!bridge.isStageProgramsFullyResolved(), "setStagePrograms(null, true) resets fullyResolved to false");
+        bridge.setEnabled(false);
+    }
+
+    private static void testUniformCacheInvalidationOnProgramIdReuseAndCrossPackReset() {
+        int terrain = ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN;
+        int water = ShaderGbufferBridge.STAGE_GBUFFERS_WATER;
+        final int[] floatUploadCount = new int[1];
+        FakeExtendedGl gl = new FakeExtendedGl() {
+            @Override
+            public void uniform1f(int location, float value) {
+                super.uniform1f(location, value);
+                floatUploadCount[0]++;
+            }
+        };
+        gl.attachedColors.add(Integer.valueOf(0));
+        gl.hasDepthAttachment = true;
+        gl.boundFbo = 7;
+        gl.boundProgram = 3;
+
+        // Pack A (first shaderpack) assigns GL program ID 42 to terrain and 43 to water.
+        gl.setUniformLocation(42, "renderStage", 10);
+        gl.setUniformLocation(42, "alphaTestRef", 11);
+        gl.setUniformLocation(42, "entityId", 12);
+        gl.setUniformLocation(42, "entityColor", 13);
+
+        ShaderGbufferBridge bridge = new ShaderGbufferBridge(gl);
+        bridge.setDrawScopedSwap(false);
+        bridge.configureFramebuffers(10, 0, 20, ShaderGbufferBridge.DEFAULT_SHADOW_RESOLUTION);
+        int[] packA = new int[ShaderGbufferBridge.STAGE_TABLE_SIZE];
+        packA[terrain] = 42;
+        packA[water] = 43;
+        bridge.setStagePrograms(packA);
+        bridge.setEnabled(true);
+
+        bridge.beginFrame();
+        check(bridge.getProbedGbufferDrawBuffers() != null, "pack A probed gbuffer draw buffers");
+        bridge.beginStage(terrain);
+        bridge.endStage();
+        int lookupsPackA = gl.uniformLookupCount;
+        int intsPackA = gl.intUploadCount;
+        checkEq(ShaderGbufferBridge.MC_RENDER_STAGE_TERRAIN_SOLID,
+                gl.intUploads.get(Integer.valueOf(10)).intValue(), "pack A renderStage uploaded to loc 10");
+        checkNear(0.1f, gl.floatUploads.get(Integer.valueOf(11)).floatValue(), 0.0f,
+                "pack A alphaTestRef uploaded to loc 11");
+
+        // Second bind hits cache: zero extra lookups and skipped duplicate renderStage upload.
+        bridge.beginStage(terrain);
+        checkEq(lookupsPackA, gl.uniformLookupCount, "pack A cache hit skips uniform lookups");
+        checkEq(intsPackA + 1, gl.intUploadCount, "pack A skips redundant renderStage upload (only entityId uploaded)");
+        bridge.endStage();
+
+        // Populate cross-pack state on pack A before switching.
+        bridge.setStageAlphaTestRef(terrain, 0.75f);
+        bridge.setEntityId(777);
+        bridge.setEntityColor(0.2f, 0.6f, 0.9f, 0.8f);
+        bridge.setLayerRenderStage(ShaderGbufferBridge.MC_RENDER_STAGE_TERRAIN_CUTOUT);
+        bridge.setRenderStageOverride(ShaderGbufferBridge.MC_RENDER_STAGE_STARS);
+
+        // Pack B reuses exact GL program ID 42 for terrain (with water=44 changing the table)
+        // at completely different uniform locations.
+        gl.setUniformLocation(42, "renderStage", 20);
+        gl.setUniformLocation(42, "alphaTestRef", 21);
+        gl.setUniformLocation(42, "entityId", 22);
+        gl.setUniformLocation(42, "entityColor", 23);
+        int[] packB = new int[ShaderGbufferBridge.STAGE_TABLE_SIZE];
+        packB[terrain] = 42;
+        packB[water] = 44;
+        bridge.setStagePrograms(packB);
+
+        // Cross-pack state must be cleared immediately on pack switch.
+        checkEq(-1, bridge.getEntityId(), "pack switch resets entityId");
+        checkNear(0.0f, bridge.getUniforms().entityColor[0], 0.0f, "pack switch resets entityColor.r");
+        checkNear(0.0f, bridge.getUniforms().entityColor[3], 0.0f, "pack switch resets entityColor.a");
+        checkEq(-1, bridge.getRenderStageOverride(), "pack switch resets renderStageOverride");
+        checkEq(-1, bridge.getLayerRenderStage(), "pack switch resets layerRenderStage");
+        check(bridge.getProbedGbufferDrawBuffers() == null, "pack switch invalidates probed gbuffer attachments");
+        checkEq(0, bridge.getActiveStageProgram(), "pack switch clears activeStageProgram");
+        checkEq(0, bridge.getActiveStageFbo(), "pack switch clears activeStageFbo");
+
+        // Re-bind terrain in the SAME frame: locations re-queried and values re-uploaded to new slots.
+        gl.intUploads.clear();
+        gl.floatUploads.clear();
+        gl.vec4Uploads.clear();
+        int lookupsBeforeB = gl.uniformLookupCount;
+        int floatsBeforeB = floatUploadCount[0];
+        bridge.beginStage(terrain);
+        check(gl.uniformLookupCount > lookupsBeforeB, "pack switch re-queried uniform locations for reused ID 42");
+        checkEq(floatsBeforeB + 1, floatUploadCount[0], "pack switch re-uploaded alphaTestRef");
+        check(!gl.intUploads.containsKey(Integer.valueOf(10)), "pack B did not write stale renderStage loc 10");
+        check(!gl.floatUploads.containsKey(Integer.valueOf(11)), "pack B did not write stale alphaTestRef loc 11");
+        checkEq(ShaderGbufferBridge.MC_RENDER_STAGE_TERRAIN_SOLID,
+                gl.intUploads.get(Integer.valueOf(20)).intValue(), "pack B renderStage uploaded to new loc 20");
+        checkNear(0.1f, gl.floatUploads.get(Integer.valueOf(21)).floatValue(), 0.0f,
+                "pack B alphaTestRef uses default 0.1 (not stale stage override 0.75)");
+        checkEq(-1, gl.intUploads.get(Integer.valueOf(22)).intValue(), "pack B entityId uploaded as -1");
+        checkNear(0.0f, gl.vec4Uploads.get(Integer.valueOf(23))[3], 0.0f, "pack B entityColor uploaded as 0");
+        bridge.endStage();
+        bridge.endFrame();
+
+        // Direct invalidateProgramUniformCache() forces re-query and re-upload even when table is identical,
+        // including in draw-scoped mode with cached draw uniform dirty bits.
+        bridge.setDrawScopedSwap(true);
+        gl.boundProgram = 11;
+        bridge.beginFrame();
+        bridge.beginStage(terrain);
+        bridge.interceptUseProgram(11);
+        bridge.onBeforeDraw();
+        bridge.onAfterDraw();
+        gl.intUploads.clear();
+        gl.floatUploads.clear();
+        int lookupsBeforeManual = gl.uniformLookupCount;
+        int floatsBeforeManual = floatUploadCount[0];
+        gl.setUniformLocation(42, "renderStage", 30);
+        gl.setUniformLocation(42, "alphaTestRef", 31);
+        bridge.invalidateProgramUniformCache();
+        bridge.onBeforeDraw();
+        bridge.onAfterDraw();
+        check(gl.uniformLookupCount > lookupsBeforeManual, "invalidateProgramUniformCache forces re-query");
+        checkEq(floatsBeforeManual + 1, floatUploadCount[0], "invalidateProgramUniformCache re-uploads alphaTestRef");
+        checkEq(ShaderGbufferBridge.MC_RENDER_STAGE_TERRAIN_SOLID,
+                gl.intUploads.get(Integer.valueOf(30)).intValue(), "manual invalidate uploaded renderStage to loc 30");
+        checkNear(0.1f, gl.floatUploads.get(Integer.valueOf(31)).floatValue(), 0.0f,
+                "manual invalidate uploaded alphaTestRef to loc 31");
+        bridge.endStage();
+        bridge.endFrame();
+
+        // setEnabled(false) invalidates the uniform cache and clears cross-pack state even when the next
+        // pack reuses the exact same program-ID array without changing any entry.
+        bridge.setDrawScopedSwap(false);
+        bridge.setEntityId(55);
+        bridge.setEntityColor(1.0f, 0.0f, 0.0f, 1.0f);
+        bridge.setStageAlphaTestRef(terrain, 0.9f);
+        bridge.setRenderStageOverride(ShaderGbufferBridge.MC_RENDER_STAGE_SUN);
+        bridge.setEnabled(false);
+        checkEq(-1, bridge.getEntityId(), "setEnabled(false) resets entityId");
+        checkNear(0.0f, bridge.getUniforms().entityColor[0], 0.0f, "setEnabled(false) resets entityColor");
+        checkEq(-1, bridge.getRenderStageOverride(), "setEnabled(false) resets renderStageOverride");
+        check(bridge.getProbedGbufferDrawBuffers() == null, "setEnabled(false) clears probed draw buffers");
+        gl.setUniformLocation(42, "renderStage", 40);
+        gl.setUniformLocation(42, "alphaTestRef", 41);
+        gl.intUploads.clear();
+        gl.floatUploads.clear();
+        int lookupsAfterDisable = gl.uniformLookupCount;
+        bridge.setEnabled(true);
+        bridge.setStagePrograms(packB);
+        bridge.beginFrame();
+        bridge.beginStage(terrain);
+        check(gl.uniformLookupCount > lookupsAfterDisable, "setEnabled(false) invalidated uniform cache");
+        checkEq(ShaderGbufferBridge.MC_RENDER_STAGE_TERRAIN_SOLID,
+                gl.intUploads.get(Integer.valueOf(40)).intValue(), "re-enable uploaded renderStage to loc 40");
+        checkNear(0.1f, gl.floatUploads.get(Integer.valueOf(41)).floatValue(), 0.0f,
+                "re-enable cleared stale stage alphaTestRef override");
+        bridge.endStage();
+        bridge.endFrame();
+
+        // clearStagePrograms() invalidates uniform cache and resets cross-pack state.
+        bridge.setEntityId(88);
+        bridge.setStageAlphaTestRef(terrain, 0.4f);
+        bridge.clearStagePrograms();
+        checkEq(-1, bridge.getEntityId(), "clearStagePrograms resets entityId");
+        gl.setUniformLocation(42, "renderStage", 50);
+        gl.setUniformLocation(42, "alphaTestRef", 51);
+        gl.intUploads.clear();
+        gl.floatUploads.clear();
+        int lookupsAfterClear = gl.uniformLookupCount;
+        bridge.setStagePrograms(packB);
+        bridge.beginFrame();
+        bridge.beginStage(terrain);
+        check(gl.uniformLookupCount > lookupsAfterClear, "clearStagePrograms invalidated uniform cache");
+        checkEq(ShaderGbufferBridge.MC_RENDER_STAGE_TERRAIN_SOLID,
+                gl.intUploads.get(Integer.valueOf(50)).intValue(), "post-clear uploaded renderStage to loc 50");
+        checkNear(0.1f, gl.floatUploads.get(Integer.valueOf(51)).floatValue(), 0.0f,
+                "post-clear cleared stage alphaTestRef override");
+
+        // setStageFbos with a changed table invalidates probed cache and clears activeStageFbo; unchanged is no-op.
+        int[] fbos = new int[ShaderGbufferBridge.STAGE_TABLE_SIZE];
+        fbos[terrain] = 25;
+        bridge.setStageFbos(fbos);
+        checkEq(0, bridge.getActiveStageFbo(), "changed setStageFbos clears activeStageFbo");
+        check(bridge.getProbedGbufferDrawBuffers() == null, "changed setStageFbos clears probed draw buffers");
+        bridge.endStage();
+        bridge.endFrame();
+
+        // Unchanged setStageFbos keeps probed draw buffers intact.
+        bridge.beginFrame();
+        check(bridge.getProbedGbufferDrawBuffers() != null, "fresh frame re-probed draw buffers");
+        bridge.setStageFbos(fbos.clone());
+        check(bridge.getProbedGbufferDrawBuffers() != null, "unchanged setStageFbos keeps probed draw buffers");
+        bridge.endFrame();
+
+        // Off-thread setEnabled(false) mid-frame clears cache and cross-pack state once endFrame exits.
+        bridge.setEntityId(99);
+        bridge.beginFrame();
+        bridge.beginStage(terrain);
+        bridge.endStage();
+        Thread disabler = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                bridge.setEnabled(false);
+            }
+        });
+        disabler.start();
+        try {
+            disabler.join(5000L);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError("Interrupted waiting for off-thread disable", e);
+        }
+        bridge.endFrame();
+        checkEq(-1, bridge.getEntityId(), "deferred off-thread disable cleared entityId on endFrame");
+        gl.setUniformLocation(42, "renderStage", 60);
+        gl.setUniformLocation(42, "alphaTestRef", 61);
+        gl.intUploads.clear();
+        gl.floatUploads.clear();
+        int lookupsAfterDeferred = gl.uniformLookupCount;
+        bridge.setEnabled(true);
+        bridge.beginFrame();
+        bridge.beginStage(terrain);
+        check(gl.uniformLookupCount > lookupsAfterDeferred, "deferred off-thread disable invalidated cache");
+        checkEq(ShaderGbufferBridge.MC_RENDER_STAGE_TERRAIN_SOLID,
+                gl.intUploads.get(Integer.valueOf(60)).intValue(), "post-deferred uploaded renderStage to loc 60");
+        checkNear(0.1f, gl.floatUploads.get(Integer.valueOf(61)).floatValue(), 0.0f,
+                "post-deferred uploaded alphaTestRef to loc 61");
+        bridge.endStage();
+        bridge.endFrame();
+        bridge.setEnabled(false);
     }
 
     private static class FakeExtendedGl extends FakeGl {

@@ -396,6 +396,7 @@ public final class ShaderGbufferBridge {
     private volatile ManagedGlStateSync managedGlStateSync;
 
     private final int[] stagePrograms = new int[STAGE_TABLE_SIZE];
+    private boolean stageProgramsFullyResolved;
     private final int[] stageFbos = new int[STAGE_TABLE_SIZE];
     private final int[][] stageDrawBuffers = new int[STAGE_TABLE_SIZE][];
     private final float[] stageAlphaTestRef = new float[STAGE_TABLE_SIZE];
@@ -610,7 +611,7 @@ public final class ShaderGbufferBridge {
         this.uniforms = Objects.requireNonNull(uniforms, "uniforms");
         this.diag = diag;
         Arrays.fill(this.stageAlphaTestRef, Float.NaN);
-        Arrays.fill(this.cachedLastRenderStage, -1);
+        invalidateProgramUniformCache();
         resetTextureMatrices();
     }
 
@@ -678,8 +679,21 @@ public final class ShaderGbufferBridge {
      * if none is populated ({@code > 0}). Performs zero allocations.
      */
     public static int resolveStageId(int stage, int[] stagePrograms) {
+        return resolveStageId(stage, stagePrograms, false);
+    }
+
+    /**
+     * Resolves the canonical {@code STAGE_*} ID providing the program for
+     * {@code stage}. When {@code fullyResolved} is {@code true}, returns
+     * {@link #STAGE_NONE} directly whenever {@code stagePrograms[stage] <= 0}
+     * without walking {@link #fallbackParent(int)}. Performs zero allocations.
+     */
+    public static int resolveStageId(int stage, int[] stagePrograms, boolean fullyResolved) {
         if (stagePrograms == null || !isValidStage(stage)) {
             return STAGE_NONE;
+        }
+        if (fullyResolved) {
+            return (stage < stagePrograms.length && stagePrograms[stage] > 0) ? stage : STAGE_NONE;
         }
         int cur = stage;
         for (int hops = 0; hops < STAGE_TABLE_SIZE; hops++) {
@@ -692,6 +706,15 @@ public final class ShaderGbufferBridge {
             }
         }
         return STAGE_NONE;
+    }
+
+    /**
+     * Resolves the canonical {@code STAGE_*} ID providing the program for
+     * {@code stage} using the current stage table, honoring
+     * {@link #isStageProgramsFullyResolved()}.
+     */
+    public int resolveStageId(int stage) {
+        return resolveStageId(stage, this.stagePrograms, this.stageProgramsFullyResolved);
     }
 
     /** Returns the canonical OptiFine/Iris stage name for {@code stage}. */
@@ -1357,6 +1380,9 @@ public final class ShaderGbufferBridge {
                         geometryDrawnThisFrame = false;
                         needUnwind = !enteringScope;
                         shouldDetach = !needUnwind;
+                        if (shouldDetach) {
+                            clearDisabledPackState();
+                        }
                     } else {
                         this.enabled = false;
                         this.pendingDisableRestore = true;
@@ -1477,19 +1503,7 @@ public final class ShaderGbufferBridge {
         hasRenderLevelSavedFbo = false;
         renderLevelSavedDrawFbo = 0;
         renderLevelSavedReadFbo = 0;
-        renderStageOverride = -1;
-        layerRenderStage = -1;
-        Arrays.fill(cachedLastRenderStage, -1);
-        drawUniformUploadedProgram = 0;
-        drawUniformDirtyMask = DIRTY_ALL;
-        hasCapturedChunkOffset = false;
-        hasCapturedMv = false;
-        hasCapturedProj = false;
-        hasCapturedTexMat = false;
-        hasCapturedColorMod = false;
-        capturedSampler0Unit = 0;
-        capturedSampler1Unit = -1;
-        capturedSampler2Unit = 2;
+        clearDisabledPackState();
         pendingDisableRestore = false;
         frameThread = null;
         enteringScope = false;
@@ -1693,8 +1707,20 @@ public final class ShaderGbufferBridge {
         }
     }
 
-    /** Replaces the entire stage-to-program table (or clears all entries when {@code null}). */
+    /**
+     * Replaces the entire stage-to-program table (or clears all entries when {@code null}),
+     * marking the table as sparse so unset entries walk {@link #fallbackParent(int)}.
+     */
     public void setStagePrograms(int[] programs) {
+        setStagePrograms(programs, false);
+    }
+
+    /**
+     * Replaces the entire stage-to-program table (or clears all entries when {@code null}).
+     * When {@code fullyResolved} is {@code true}, {@code 0} entries skip
+     * {@link #fallbackParent(int)} traversal during stage and framebuffer resolution.
+     */
+    public void setStagePrograms(int[] programs, boolean fullyResolved) {
         if (programs == null) {
             clearStagePrograms();
             return;
@@ -1706,37 +1732,108 @@ public final class ShaderGbufferBridge {
                 throw new IllegalArgumentException("programId at stage " + i + " must be non-negative: " + p);
             }
         }
+        boolean hadAnyProgram = false;
         boolean changed = false;
         for (int i = 0; i < STAGE_TABLE_SIZE; i++) {
+            int prev = this.stagePrograms[i];
+            if (prev > 0) {
+                hadAnyProgram = true;
+            }
             int next = (i < limit && isValidStage(i)) ? programs[i] : 0;
-            if (this.stagePrograms[i] != next) {
+            if (prev != next) {
                 this.stagePrograms[i] = next;
                 changed = true;
             }
         }
+        this.stageProgramsFullyResolved = fullyResolved;
         if (changed) {
-            invalidateUniformLocationCache();
+            if (hadAnyProgram) {
+                resetCrossPackState();
+            } else {
+                invalidateUniformLocationCache();
+            }
         }
     }
 
-    /** Clears all registered stage programs and invalidates cached uniform locations. */
-    public void clearStagePrograms() {
-        Arrays.fill(this.stagePrograms, 0);
-        invalidateUniformLocationCache();
+    /**
+     * Controls whether the current stage-to-program table is already fully resolved
+     * so {@code 0} entries do not walk {@link #fallbackParent(int)}.
+     */
+    public void setStageProgramsFullyResolved(boolean fullyResolved) {
+        this.stageProgramsFullyResolved = fullyResolved;
     }
 
     /**
-     * Clears cached uniform locations so subsequent stage binds re-query them
-     * via {@link GlCallbacks#getUniformLocation(int, String)} (for example after
-     * re-linking a shaderpack that reuses OpenGL program names).
+     * Returns {@code true} when the current stage-to-program table is treated as
+     * fully resolved and {@code 0} entries skip {@link #fallbackParent(int)}.
      */
-    public void invalidateUniformLocationCache() {
+    public boolean isStageProgramsFullyResolved() {
+        return this.stageProgramsFullyResolved;
+    }
+
+    /** Clears all registered stage programs, resets pack state, and invalidates cached uniforms. */
+    public void clearStagePrograms() {
+        Arrays.fill(this.stagePrograms, 0);
+        this.stageProgramsFullyResolved = false;
+        resetCrossPackState();
+    }
+
+    /**
+     * Clears all 64 shader-program uniform location and last-uploaded value slots
+     * (stage and draw-scoped pack caches) and marks all draw uniforms dirty
+     * ({@code DIRTY_ALL}). Call when OpenGL may reuse integer program IDs across
+     * shaderpack switches or reloads.
+     */
+    public void invalidateProgramUniformCache() {
         Arrays.fill(this.cachedProgId, 0);
+        Arrays.fill(this.cachedLocTexMatrix, -1);
+        Arrays.fill(this.cachedLocChunkOffset, -1);
+        Arrays.fill(this.cachedLocAlphaTestRef, -1);
+        Arrays.fill(this.cachedLocEntityColor, -1);
+        Arrays.fill(this.cachedLocEntityId, -1);
+        Arrays.fill(this.cachedLocRenderStage, -1);
         Arrays.fill(this.cachedLastRenderStage, -1);
         Arrays.fill(this.cachedDrawProgId, 0);
-        Arrays.fill(this.cachedVanillaProgId, 0);
         this.drawUniformUploadedProgram = 0;
+        this.uniformsReappliedProgram = 0;
         this.drawUniformDirtyMask = DIRTY_ALL;
+    }
+
+    /**
+     * Clears cached pack and vanilla uniform locations so subsequent stage binds
+     * re-query them via {@link GlCallbacks#getUniformLocation(int, String)} (for
+     * example after re-linking a shaderpack that reuses OpenGL program names).
+     */
+    public void invalidateUniformLocationCache() {
+        invalidateProgramUniformCache();
+        Arrays.fill(this.cachedVanillaProgId, 0);
+    }
+
+    private void clearDisabledPackState() {
+        Arrays.fill(this.stageAlphaTestRef, Float.NaN);
+        this.entityId = -1;
+        Arrays.fill(this.uniforms.entityColor, 0.0f);
+        this.renderStageOverride = -1;
+        this.layerRenderStage = -1;
+        resetChunkOffset();
+        resetCapturedVanillaUniforms();
+        invalidateGbufferAttachmentCache();
+        invalidateUniformLocationCache();
+    }
+
+    private void resetCrossPackState() {
+        clearDisabledPackState();
+        synchronized (lifecycleLock) {
+            int prevActive = this.activeStageProgram;
+            if (prevActive > 0 && this.currentProgram == prevActive) {
+                this.currentProgram = 0;
+            }
+            this.activeStageProgram = 0;
+            this.activeStageFbo = 0;
+            this.activeStageResolved = STAGE_NONE;
+            this.stageFboBound = false;
+            this.interceptActive = false;
+        }
     }
 
     /**
@@ -2084,7 +2181,8 @@ public final class ShaderGbufferBridge {
 
     /** Resolves the effective program ID for {@code stage} using the current stage table. */
     public int getResolvedProgramId(int stage) {
-        return resolveProgramId(stage, this.stagePrograms);
+        int resolved = resolveStageId(stage);
+        return resolved > STAGE_NONE ? this.stagePrograms[resolved] : 0;
     }
 
     /**
@@ -2114,14 +2212,34 @@ public final class ShaderGbufferBridge {
                 throw new IllegalArgumentException("stage fbo at " + i + " must be non-negative: " + fbos[i]);
             }
         }
+        boolean changed = false;
         for (int i = 0; i < STAGE_TABLE_SIZE; i++) {
-            this.stageFbos[i] = (i < limit && isValidStage(i)) ? fbos[i] : 0;
+            int next = (i < limit && isValidStage(i)) ? fbos[i] : 0;
+            if (this.stageFbos[i] != next) {
+                this.stageFbos[i] = next;
+                changed = true;
+            }
+        }
+        if (changed) {
+            onStageFbosChanged();
         }
     }
 
     /** Clears all per-stage FBO overrides so stages fall back to {@code gbufferFbo}/{@code shadowFbo}. */
     public void clearStageFbos() {
         Arrays.fill(this.stageFbos, 0);
+        onStageFbosChanged();
+    }
+
+    private void onStageFbosChanged() {
+        invalidateGbufferAttachmentCache();
+        synchronized (lifecycleLock) {
+            if (!inShadowPass) {
+                this.activeStageFbo = 0;
+                this.stageFboBound = false;
+                this.interceptActive = enabled && !pendingDisableRestore && this.activeStageProgram > 0;
+            }
+        }
     }
 
     /** Returns the raw per-stage FBO override for {@code stage}, or {@code 0} when unset. */
@@ -2133,12 +2251,25 @@ public final class ShaderGbufferBridge {
     }
 
     /**
-     * Resolves the effective framebuffer for {@code stage} by checking {@code stageFbos[stage]},
-     * the resolved program stage, the OptiFine fallback parent chain, and finally
-     * {@code shadowFbo} or {@code gbufferFbo}.
+     * Resolves the effective framebuffer for {@code stage}. When
+     * {@link #isStageProgramsFullyResolved()} is {@code true}, returns {@code 0} directly
+     * whenever {@code stagePrograms[stage] <= 0} without walking {@link #fallbackParent(int)},
+     * and otherwise returns {@code stageFbos[stage]} or {@code shadowFbo}/{@code gbufferFbo}.
+     * In sparse mode, checks {@code stageFbos[stage]}, the resolved program stage, the
+     * OptiFine fallback parent chain, and finally {@code shadowFbo} or {@code gbufferFbo}.
      */
     public int resolveStageFbo(int stage) {
         if (isValidStage(stage)) {
+            if (this.stageProgramsFullyResolved) {
+                if (this.stagePrograms[stage] <= 0) {
+                    return 0;
+                }
+                int direct = this.stageFbos[stage];
+                if (direct > 0) {
+                    return direct;
+                }
+                return isShadowStage(stage) ? this.shadowFbo : this.gbufferFbo;
+            }
             int direct = this.stageFbos[stage];
             if (direct > 0) {
                 return direct;
@@ -2265,6 +2396,9 @@ public final class ShaderGbufferBridge {
                 frameThread = null;
                 pendingDisableRestore = false;
                 detachNow = !enabled;
+                if (detachNow) {
+                    clearDisabledPackState();
+                }
             }
         }
         Throwable firstError = null;
@@ -3219,7 +3353,7 @@ public final class ShaderGbufferBridge {
 
     void ensureShadowInterceptWindow(int fbo, int stage) {
         int resolvedFbo = fbo > 0 ? fbo : shadowFbo;
-        int resolvedStage = isValidStage(stage) ? resolveStageId(stage, stagePrograms) : STAGE_NONE;
+        int resolvedStage = resolveStageId(stage);
         int prog = resolvedStage > STAGE_NONE ? stagePrograms[resolvedStage] : 0;
         activeStageFbo = resolvedFbo;
         activeStageProgram = prog;
@@ -3392,6 +3526,7 @@ public final class ShaderGbufferBridge {
                     enteringScope = false;
                     pendingDisableRestore = false;
                     frameThread = null;
+                    clearDisabledPackState();
                     return;
                 }
                 savedFrameFbo = snapFbo;
@@ -3495,6 +3630,9 @@ public final class ShaderGbufferBridge {
                         enteringScope = false;
                         pendingDisableRestore = false;
                         frameThread = null;
+                        if (!enabled) {
+                            clearDisabledPackState();
+                        }
                     }
                 }
             }
@@ -3607,6 +3745,7 @@ public final class ShaderGbufferBridge {
                     pendingDisableRestore = false;
                     if (!inFrame && currentStage == STAGE_NONE && frameThread == self) {
                         frameThread = null;
+                        clearDisabledPackState();
                     }
                     hasSavedShadowViewport = false;
                     capturedMainFbo = prevShadowCapturedMainFbo;
@@ -3693,6 +3832,9 @@ public final class ShaderGbufferBridge {
                         pendingDisableRestore = false;
                         if (!inFrame && currentStage == STAGE_NONE) {
                             frameThread = null;
+                            if (!enabled) {
+                                clearDisabledPackState();
+                            }
                         }
                     }
                 }
@@ -3782,6 +3924,9 @@ public final class ShaderGbufferBridge {
                     frameThread = null;
                     pendingDisableRestore = false;
                     detachNow = !enabled;
+                    if (detachNow) {
+                        clearDisabledPackState();
+                    }
                 }
                 inShadowPass = false;
             }
@@ -3844,6 +3989,9 @@ public final class ShaderGbufferBridge {
             }
             if (enteringScope) {
                 reentrant = true;
+            } else if (!inShadowPass && stageProgramsFullyResolved
+                    && stagePrograms[stage] <= 0 && currentStage == STAGE_NONE) {
+                return 0;
             } else if (!inFrame && !inShadowPass && currentStage == STAGE_NONE) {
                 if (frameThread == null) {
                     frameThread = self;
@@ -3861,6 +4009,7 @@ public final class ShaderGbufferBridge {
         try {
             if (!inShadowPass
                     && isTranslucentWaterStage(stage)
+                    && !(stageProgramsFullyResolved && stagePrograms[stage] <= 0)
                     && sawOpaqueStageThisFrame
                     && !depthtex1CopiedThisFrame
                     && depthtex1BlitFailuresThisFrame < MAX_DEPTH_BLIT_FAILURES_PER_FRAME) {
@@ -3932,6 +4081,7 @@ public final class ShaderGbufferBridge {
                             if (!inFrame && !inShadowPass && currentStage == STAGE_NONE && frameThread == self) {
                                 frameThread = null;
                                 pendingDisableRestore = false;
+                                clearDisabledPackState();
                             }
                             return 0;
                         }
@@ -3973,7 +4123,8 @@ public final class ShaderGbufferBridge {
                             return 0;
                         }
                         currentStage = stage;
-                        if (!inShadowPass && renderLevelFboLockPending && gbufferFbo > 0 && !pendingDisableRestore) {
+                        if (!inShadowPass && renderLevelFboLockPending && gbufferFbo > 0 && !pendingDisableRestore
+                                && !(stageProgramsFullyResolved && stagePrograms[stage] <= 0)) {
                             renderLevelFboLockPending = false;
                             renderLevelFboLocked = true;
                             renderLevelFboBoundByLock = true;
@@ -4017,7 +4168,7 @@ public final class ShaderGbufferBridge {
                     }
                 }
 
-                int resolvedStage = resolveStageId(stage, stagePrograms);
+                int resolvedStage = resolveStageId(stage);
                 int prog = resolvedStage > STAGE_NONE ? stagePrograms[resolvedStage] : 0;
                 if (prog > 0 && !drawScoped && prog != currentProgram) {
                     useProgramInternal(prog, false);
@@ -4095,7 +4246,7 @@ public final class ShaderGbufferBridge {
                     gbufferPhasesRun++;
                 }
 
-                if (!inShadowPass && isOpaqueGbufferStage(stage)) {
+                if (!inShadowPass && isOpaqueGbufferStage(stage) && (prog > 0 || !stageProgramsFullyResolved)) {
                     sawOpaqueStageThisFrame = true;
                 }
                 return prog;
@@ -4199,6 +4350,9 @@ public final class ShaderGbufferBridge {
                         pendingDisableRestore = false;
                         frameThread = null;
                         detachNow = !enabled;
+                        if (detachNow) {
+                            clearDisabledPackState();
+                        }
                     }
                 }
                 if (detachNow && this.bridgeHook != null) {
@@ -4359,6 +4513,9 @@ public final class ShaderGbufferBridge {
                         frameThread = null;
                         pendingDisableRestore = false;
                         detachNow = !enabled;
+                        if (detachNow) {
+                            clearDisabledPackState();
+                        }
                     }
                     currentStage = STAGE_NONE;
                 }
@@ -4475,6 +4632,9 @@ public final class ShaderGbufferBridge {
                 enteringScope = false;
                 inFrame = false;
                 detachNow = !enabled;
+                if (detachNow) {
+                    clearDisabledPackState();
+                }
             }
             if (detachNow && this.bridgeHook != null) {
                 BridgeHook.detach(this);
