@@ -2,7 +2,7 @@ namespace gpu
 
 // Pure CPU-side adversarial regression tests, 256-case seeded fuzz tests
 // (seed 0x6D6172726F77u64), and zero-allocation budget probes for `marrow/gpu`.
-// Zero `gl_api.GlDispatch` calls so this file runs purely on the CPU under `caps: []`.
+// Zero FFI/`SysC` calls (uses pure CPU paths and `gl_api.MockGlDispatch`) so this file runs under `caps: []`.
 
 @overflow(wrap)
 priv fn fz_next_u64(mut st: u64) -> u64 {
@@ -387,22 +387,25 @@ test "fuzz gpu capacity overflow NaN Inf transforms zero-length beams and corrup
     wire.put_u32_le(mut hdr.view_of_mut(), 12u64, 67_108_865u32)
     assert validate_program_cache_blob(hdr.view_of()) is .None
 
-    // ItemIconAtlas recovers from corrupted pub `used` and saturates u64.MAX counters.
+    // ItemIconAtlas isolates slot allocation (private next_fresh/free_head) from corrupted
+    // pub `used`, saturates u64.MAX counters, and resets cleanly on invalidate.
     let ia: ItemIconAtlas = ItemIconAtlas.new()
     ia.used = 256u16
     ia.hits = std.u64.MAX
     ia.misses = std.u64.MAX
     ia.evictions = std.u64.MAX
     let (s0, hit0): (u8, bool) = ia.touch(12345u64)
-    assert s0 == 0u8 && !hit0 && ia.used == 1u16 && ia.misses == std.u64.MAX
+    assert s0 == 0u8 && !hit0 && ia.used >= 1u16 && ia.misses == std.u64.MAX
     let (s1, hit1): (u8, bool) = ia.touch(12345u64)
     assert s1 == 0u8 && hit1 && ia.hits == std.u64.MAX
     ia.used = 0u16
     let (s2, hit2): (u8, bool) = ia.touch(67890u64)
-    assert s2 == 0u8 && !hit2 && ia.get_slot(12345u64) is .None && ia.get_slot(67890u64) == .Some(0u8)
+    assert s2 == 1u8 && !hit2 && ia.get_slot(12345u64) == .Some(0u8) && ia.get_slot(67890u64) == .Some(1u8)
     ia.generation = std.u32.MAX
     ia.invalidate()
     assert ia.generation == 0u32 && ia.used == 0u16
+    let (s3, hit3): (u8, bool) = ia.touch(99999u64)
+    assert s3 == 0u8 && !hit3 && ia.used == 1u16
 }
 
 @budget(max_heap_allocs: 0)
@@ -662,4 +665,607 @@ test "gpu 256-case seeded adversarial fuzz" {
     }
     assert case_i == 256u64 && total_groups > 0u64 && total_segs > 0u64
     assert cr.section_count() == sh_count && ia.used <= 256u16
+}
+
+priv fn fz_f64_to_i32_bound(v: f64) -> i32 {
+    if !std.f64.is_finite(v) {
+        0i32
+    } else if v <= -2147483648.0f64 {
+        std.i32.MIN
+    } else if v >= 2147483647.0f64 {
+        std.i32.MAX
+    } else {
+        std.f64.floor(v).to_i32()
+    }
+}
+
+priv fn fz_pick_hud_dim(mut rng: u64) -> i32 {
+    let r: u64 = fz_next_u64(mut rng)
+    let mode: u64 = r % 12u64
+    if mode == 0u64 { 0i32 }
+    else if mode == 1u64 { -1i32 }
+    else if mode == 2u64 { 1i32 }
+    else if mode == 3u64 { std.i32.MIN }
+    else if mode == 4u64 { std.i32.MAX }
+    else if mode == 5u64 { 4096i32 }
+    else if mode == 6u64 { 4097i32 }
+    else if mode == 7u64 { 8192i32 }
+    else if mode == 8u64 { 8193i32 }
+    else if mode == 9u64 { 16384i32 }
+    else if mode == 10u64 { 16385i32 }
+    else { fz_f64_to_i32_bound(fz_f64(mut rng)) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fz_zero_alloc_tv20_and_cave_probe(opaque_4096: [u8]) -> u64 {
+    let v: TerrainVertex20 = terrain_vertex20_pack(
+        3.5f32, 12.25f32, -1.75f32, 0xFF884422u32, 0.25f32, 0.75f32, 240u8, 128u8, 0x3Du8, 17u8,
+    )
+    let buf: [u8; 20] = [0u8; 20]
+    let ok: bool = terrain_vertex20_write_le(v, mut buf, 0u64)
+    let decoded_x: f32 = match terrain_vertex20_read_le(buf, 0u64) {
+        .Some(rv) => {
+            let p: (f32, f32, f32) = terrain_vertex20_decode_pos(rv)
+            let uv: (f32, f32) = terrain_vertex20_decode_uv(rv)
+            let col: (f32, f32, f32, f32) = terrain_vertex20_decode_color(rv)
+            p.0 + uv.0 + col.3
+        },
+        .None => 0.0f32,
+    }
+    let vis: u64 = cave_vis_build_from_opacity(opaque_4096)
+    let flag: u64 = if ok && std.f32.is_finite(decoded_x) { 1u64 } else { 0u64 }
+    vis ^ flag
+}
+
+test "fuzz TerrainVertex20 pack decode and LE codec edge cases" {
+    assert std.mem.size_of<TerrainVertex20>() == MDI_TERRAIN_VERTEX20_BYTES
+    assert std.mem.align_of<TerrainVertex20>() == 4u64
+    assert std.mem.size_of<VanillaBlockVertex32>() == VANILLA_BLOCK_VERTEX_BYTES
+
+    // Deterministic extreme floats: non-finite quantizes to 0, out-of-range clamps cleanly.
+    let v_nan: TerrainVertex20 = terrain_vertex20_pack(
+        std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY,
+        0x1122_3344u32, std.f32.NAN, std.f32.INFINITY,
+        255u8, 241u8, 0xFFu8, 0xAAu8,
+    )
+    assert v_nan.pos_x == 0u16 && v_nan.pos_y == 0u16 && v_nan.pos_z == 0u16 && v_nan.pos_pad == 0u16
+    assert v_nan.uv_u == 0u16 && v_nan.uv_v == 0u16
+    assert v_nan.light_block == 240u8 && v_nan.light_sky == 240u8
+    assert v_nan.material_bits == 0xFFu8 && v_nan.chunk_draw_id == 0xAAu8
+
+    let v_ext: TerrainVertex20 = terrain_vertex20_pack(
+        -1.0e20f32, 24.0f32, std.f32.from_bits(0x7F7F_FFFFu32),
+        0xDEAD_BEEFu32, -0.5f32, 2.0f32,
+        0u8, 240u8, 0u8, 0u8,
+    )
+    assert v_ext.pos_x == 0u16 && v_ext.pos_y == 65535u16 && v_ext.pos_z == 65535u16
+    assert v_ext.uv_u == 0u16 && v_ext.uv_v == 65535u16
+    assert v_ext.light_block == 0u8 && v_ext.light_sky == 240u8
+
+    // Exact origin and upper bound decode roundtrip.
+    let v_lo: TerrainVertex20 = terrain_vertex20_pack(
+        -8.0f32, -0.0f32, 16.0f32, 0u32, 0.0f32, 1.0f32, 16u8, 32u8, 1u8, 2u8,
+    )
+    assert v_lo.pos_x == 0u16 && v_lo.pos_y == 16384u16 && v_lo.pos_z == 49152u16
+    let plo: (f32, f32, f32) = terrain_vertex20_decode_pos(v_lo)
+    assert plo.0 == -8.0f32 && plo.1 == 0.0f32 && plo.2 == 16.0f32
+
+    // VanillaBlockVertex32 conversion clamps u16 light fields and rejects non-finite coords safely.
+    let vb: VanillaBlockVertex32 = VanillaBlockVertex32 {
+        x: std.f32.NEG_INFINITY,
+        y: 23.99951171875f32,
+        z: std.f32.from_bits(0x0000_0001u32),
+        color_abgr8: 0xAABB_CCDDu32,
+        u: std.f32.NEG_INFINITY,
+        v: 1.0f32,
+        uv2_block: 65535u16,
+        uv2_sky: 241u16,
+        nx: -127i8,
+        ny: 127i8,
+        nz: 0i8,
+        pad: 9u8,
+    }
+    let from_vb: TerrainVertex20 = terrain_vertex20_from_vanilla(vb, 0x55u8, 7u8)
+    assert from_vb.pos_x == 0u16 && from_vb.pos_y == 65535u16 && from_vb.pos_z == 16384u16
+    assert from_vb.uv_u == 0u16 && from_vb.uv_v == 65535u16
+    assert from_vb.light_block == 240u8 && from_vb.light_sky == 240u8
+    assert from_vb.color_abgr8 == 0xAABB_CCDDu32 && from_vb.material_bits == 0x55u8 && from_vb.chunk_draw_id == 7u8
+
+    // Write/read sentinel check: failed write never mutates dst; valid write leaves adjacent bytes alone.
+    let small: [u8; 19] = [0xA5u8; 19]
+    assert !terrain_vertex20_write_le(v_ext, mut small, 0u64)
+    assert small[0] == 0xA5u8 && small[18] == 0xA5u8
+    assert terrain_vertex20_read_le(small, 0u64) is .None
+    assert terrain_vertex20_read_le(small, std.u64.MAX) is .None
+    assert terrain_vertex20_read_le(small, std.u64.MAX - 19u64) is .None
+
+    let raw_v: TerrainVertex20 = TerrainVertex20 {
+        pos_x: 0x1234u16,
+        pos_y: 0x5678u16,
+        pos_z: 0x9ABCu16,
+        pos_pad: 0xDEF0u16,
+        color_abgr8: 0x0102_0304u32,
+        uv_u: 0xFACEu16,
+        uv_v: 0xBEEFu16,
+        light_block: 255u8,
+        light_sky: 249u8,
+        material_bits: 0x7Eu8,
+        chunk_draw_id: 0xFEu8,
+    }
+    let framed: [u8; 24] = [0xCCu8; 24]
+    assert terrain_vertex20_write_le(raw_v, mut framed, 2u64)
+    assert framed[0] == 0xCCu8 && framed[1] == 0xCCu8 && framed[22] == 0xCCu8 && framed[23] == 0xCCu8
+    assert terrain_vertex20_read_le(framed, 2u64) == .Some(raw_v)
+    assert !terrain_vertex20_write_le(raw_v, mut framed, 5u64)
+    assert !terrain_vertex20_write_le(raw_v, mut framed, std.u64.MAX - 10u64)
+
+    // 256-case seeded pack/decode/LE roundtrip and color channel involution.
+    let rng: u64 = 0x6D61_7272_6F77u64 ^ 0x5456_3230u64
+    let i: u64 = 0u64
+    while i < 256u64 {
+        let rx: f32 = fz_f32(mut rng)
+        let ry: f32 = fz_f32(mut rng)
+        let rz: f32 = fz_f32(mut rng)
+        let ru: f32 = fz_f32(mut rng)
+        let rv: f32 = fz_f32(mut rng)
+        let col: u32 = fz_next_u64(mut rng).to_u32()
+        let lb: u8 = (fz_next_u64(mut rng) & 0xFFu64).to_u8()
+        let ls: u8 = (fz_next_u64(mut rng) & 0xFFu64).to_u8()
+        let mat: u8 = (fz_next_u64(mut rng) & 0xFFu64).to_u8()
+        let cid: u8 = (fz_next_u64(mut rng) & 0xFFu64).to_u8()
+
+        assert terrain_abgr8_to_rgba8(terrain_rgba8_to_abgr8(col)) == col
+        assert terrain_rgba8_to_abgr8(terrain_abgr8_to_rgba8(col)) == col
+
+        let pv: TerrainVertex20 = terrain_vertex20_pack(rx, ry, rz, col, ru, rv, lb, ls, mat, cid)
+        assert pv.pos_pad == 0u16
+        assert pv.light_block <= 240u8 && pv.light_sky <= 240u8
+        if !std.f32.is_finite(rx) { assert pv.pos_x == 0u16 }
+        if !std.f32.is_finite(ry) { assert pv.pos_y == 0u16 }
+        if !std.f32.is_finite(rz) { assert pv.pos_z == 0u16 }
+        if !std.f32.is_finite(ru) { assert pv.uv_u == 0u16 }
+        if !std.f32.is_finite(rv) { assert pv.uv_v == 0u16 }
+
+        let dp: (f32, f32, f32) = terrain_vertex20_decode_pos(pv)
+        let duv: (f32, f32) = terrain_vertex20_decode_uv(pv)
+        let dc: (f32, f32, f32, f32) = terrain_vertex20_decode_color(pv)
+        assert std.f32.is_finite(dp.0) && dp.0 >= -8.0f32 && dp.0 <= 24.0f32
+        assert std.f32.is_finite(dp.1) && dp.1 >= -8.0f32 && dp.1 <= 24.0f32
+        assert std.f32.is_finite(dp.2) && dp.2 >= -8.0f32 && dp.2 <= 24.0f32
+        assert std.f32.is_finite(duv.0) && duv.0 >= 0.0f32 && duv.0 <= 1.0f32
+        assert std.f32.is_finite(duv.1) && duv.1 >= 0.0f32 && duv.1 <= 1.0f32
+        assert dc.0 >= 0.0f32 && dc.0 <= 1.0f32 && dc.3 >= 0.0f32 && dc.3 <= 1.0f32
+
+        // Re-packing decoded floats is strictly idempotent.
+        let repacked: TerrainVertex20 = terrain_vertex20_pack(
+            dp.0, dp.1, dp.2, pv.color_abgr8, duv.0, duv.1, pv.light_block, pv.light_sky, mat, cid,
+        )
+        assert repacked == pv
+
+        // In-range quantization error bound (<= half step + tiny fp slack).
+        let ix: f32 = -8.0f32 + ((fz_next_u64(mut rng) & 0xFFFFu64).to_f32() / 65535.0f32) * 31.999f32
+        let iu: f32 = (fz_next_u64(mut rng) & 0xFFFFu64).to_f32() / 65535.0f32
+        let qv: TerrainVertex20 = terrain_vertex20_pack(ix, 0.0f32, 0.0f32, col, iu, 0.0f32, 0u8, 0u8, 0u8, 0u8)
+        assert std.f32.abs(terrain_vertex20_decode_pos(qv).0 - ix) <= 0.00025f32
+        assert std.f32.abs(terrain_vertex20_decode_uv(qv).0 - iu) <= 0.00001f32
+
+        // Random buffer length and offset boundary check for write_le / read_le.
+        let blen: u64 = fz_next_u64(mut rng) % 40u64
+        let bbuf: Vec<u8> = Vec.filled<u8>(blen, 0x33u8)
+        let boff: u64 = if (fz_next_u64(mut rng) & 3u64) == 0u64 {
+            std.u64.MAX - (fz_next_u64(mut rng) % 32u64)
+        } else {
+            fz_next_u64(mut rng) % 48u64
+        }
+        let fits: bool = boff <= blen && blen - boff >= MDI_TERRAIN_VERTEX20_BYTES
+        assert terrain_vertex20_write_le(pv, mut bbuf.view_of_mut(), boff) == fits
+        if fits {
+            assert terrain_vertex20_read_le(bbuf.view_of(), boff) == .Some(pv)
+        } else {
+            assert terrain_vertex20_read_le(bbuf.view_of(), boff) is .None
+        }
+
+        i += 1u64
+    }
+    assert i == 256u64
+}
+
+test "fuzz cave_vis_build_from_opacity boundaries symmetry and monotonicity" {
+    // Short slices fail open to CAVE_VIS_ALL.
+    let s0: [u8; 0] = []
+    let s1: [u8; 1] = [1u8]
+    let s256: [u8; 256] = [1u8; 256]
+    let s4095: Vec<u8> = Vec.filled<u8>(4095u64, 1u8)
+    assert cave_vis_build_from_opacity(s0) == CAVE_VIS_ALL
+    assert cave_vis_build_from_opacity(s1) == CAVE_VIS_ALL
+    assert cave_vis_build_from_opacity(s256) == CAVE_VIS_ALL
+    assert cave_vis_build_from_opacity(s4095.view_of()) == CAVE_VIS_ALL
+
+    // Oversized slices ignore trailing bytes past 4096.
+    let over: Vec<u8> = Vec.filled<u8>(4097u64, 0u8)
+    let oi: u64 = 0u64
+    while oi < 4096u64 {
+        over[oi] = 1u8
+        oi += 1u64
+    }
+    assert cave_vis_build_from_opacity(over.view_of()) == CAVE_VIS_NONE
+
+    // Empty and fully solid sections.
+    let grid: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+    assert cave_vis_build_from_opacity(grid.view_of()) == CAVE_VIS_ALL
+    let solid: Vec<u8> = Vec.filled<u8>(4096u64, 0x7Au8)
+    assert cave_vis_build_from_opacity(solid.view_of()) == CAVE_VIS_NONE
+
+    // Menger-cut threshold: 255 opaque voxels -> CAVE_VIS_ALL; 256 filling y == 8 separates DOWN/UP.
+    let z: u64 = 0u64
+    while z < 16u64 {
+        let x: u64 = 0u64
+        while x < 16u64 {
+            grid[(8u64 << 8u64) | (z << 4u64) | x] = 1u8
+            x += 1u64
+        }
+        z += 1u64
+    }
+    let m_wall: u64 = cave_vis_build_from_opacity(grid.view_of())
+    assert !cave_vis_can_see(m_wall, NORMAL_NEG_Y, NORMAL_POS_Y)
+    assert !cave_vis_can_see(m_wall, NORMAL_POS_Y, NORMAL_NEG_Y)
+    assert cave_vis_can_see(m_wall, NORMAL_NEG_Y, NORMAL_NEG_X)
+    assert cave_vis_can_see(m_wall, NORMAL_POS_Y, NORMAL_POS_X)
+
+    // Punching a single pinhole drops opaque count to 255 and restores full visibility.
+    grid[(8u64 << 8u64) | (7u64 << 4u64) | 7u64] = 0u8
+    assert cave_vis_build_from_opacity(grid.view_of()) == CAVE_VIS_ALL
+
+    // Full x == 0 wall completely seals NORMAL_NEG_X (even from itself).
+    let west: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+    let wy: u64 = 0u64
+    while wy < 16u64 {
+        let wz: u64 = 0u64
+        while wz < 16u64 {
+            west[(wy << 8u64) | (wz << 4u64)] = 1u8
+            wz += 1u64
+        }
+        wy += 1u64
+    }
+    let m_west: u64 = cave_vis_build_from_opacity(west.view_of())
+    assert cave_vis_exit_mask(m_west, NORMAL_NEG_X) == 0u8
+    assert cave_vis_can_see(m_west, NORMAL_POS_X, NORMAL_POS_Y)
+
+    // Hollow sealed shell is fully invisible; punching holes connects only opened faces.
+    let shell: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+    let sy: u64 = 0u64
+    while sy < 16u64 {
+        let sz: u64 = 0u64
+        while sz < 16u64 {
+            let sx: u64 = 0u64
+            while sx < 16u64 {
+                if sx == 0u64 || sx == 15u64 || sy == 0u64 || sy == 15u64 || sz == 0u64 || sz == 15u64 {
+                    shell[(sy << 8u64) | (sz << 4u64) | sx] = 2u8
+                }
+                sx += 1u64
+            }
+            sz += 1u64
+        }
+        sy += 1u64
+    }
+    assert cave_vis_build_from_opacity(shell.view_of()) == CAVE_VIS_NONE
+    shell[(3u64 << 4u64) | 4u64] = 0u8
+    assert cave_vis_build_from_opacity(shell.view_of()) == cave_vis_bit(NORMAL_NEG_Y, NORMAL_NEG_Y)
+    shell[(15u64 << 8u64) | (9u64 << 4u64) | 10u64] = 0u8
+    let m_two: u64 = cave_vis_build_from_opacity(shell.view_of())
+    assert m_two == cave_vis_connect_faces(NORMAL_BIT_NEG_Y | NORMAL_BIT_POS_Y)
+
+    // Zero-allocation hot-path budget check.
+    assert fz_zero_alloc_tv20_and_cave_probe(shell.view_of()) == (m_two ^ 1u64)
+
+    // 128-case seeded sweep: 36-bit mask bound, symmetry, reflexivity, binarization, monotonicity.
+    let rng: u64 = 0x6D61_7272_6F77u64 ^ 0x4341_5645u64
+    let a_grid: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+    let b_grid: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+    let hi_mask: u64 = std.u64.MAX ^ CAVE_VIS_ALL
+    let ci: u64 = 0u64
+    while ci < 128u64 {
+        let mode: u64 = ci % 4u64
+        let k: u64 = 0u64
+        while k < 4096u64 {
+            let rv: u64 = fz_next_u64(mut rng)
+            let is_op: bool = if mode == 0u64 {
+                (rv & 7u64) == 0u64
+            } else if mode == 1u64 {
+                (rv & 1u64) == 0u64
+            } else if mode == 2u64 {
+                (rv & 3u64) != 0u64
+            } else {
+                (rv % 16u64) != 0u64
+            }
+            if is_op {
+                let nz: u8 = ((rv >> 8u64) % 255u64).to_u8() + 1u8
+                a_grid[k] = nz
+                b_grid[k] = 1u8
+            } else {
+                a_grid[k] = 0u8
+                b_grid[k] = 0u8
+            }
+            k += 1u64
+        }
+        let ma: u64 = cave_vis_build_from_opacity(a_grid.view_of())
+        let mb: u64 = cave_vis_build_from_opacity(b_grid.view_of())
+        assert ma == mb
+        assert (ma & hi_mask) == 0u64
+
+        let f0: u8 = 0u8
+        while f0 < 6u8 {
+            let f1: u8 = 0u8
+            while f1 < 6u8 {
+                let see: bool = cave_vis_can_see(ma, f0, f1)
+                assert see == cave_vis_can_see(ma, f1, f0)
+                if see {
+                    assert cave_vis_can_see(ma, f0, f0)
+                }
+                f1 += 1u8
+            }
+            f0 += 1u8
+        }
+
+        // Flip 64 extra voxels opaque and confirm visibility never increases.
+        let fi: u64 = 0u64
+        while fi < 64u64 {
+            let idx: u64 = fz_next_u64(mut rng) & 4095u64
+            b_grid[idx] = 1u8
+            fi += 1u64
+        }
+        let m_after: u64 = cave_vis_build_from_opacity(b_grid.view_of())
+        assert (m_after & ma) == m_after
+
+        ci += 1u64
+    }
+    assert ci == 128u64
+}
+
+test "fuzz RegionArena extreme sizes alignment overflow and invariant preservation" {
+    // Minimal config clamps align -> 1, capacity -> 1, max_bytes -> 1, node_cap -> 4.
+    let tiny: RegionArena = RegionArena.with_config(0u32, 0u32, 0u32, 0u32)
+    assert tiny.alignment == 1u32 && tiny.capacity_bytes == 1u32 && tiny.max_bytes == 1u32 && tiny.node_cap == 4u32
+    assert tiny.verify_invariants()
+    assert tiny.alloc_in_place(0u32) is .None
+    assert tiny.alloc(0u32) is .None
+    let ops_buf: [ArenaCopyOp; 8] = [ArenaCopyOp.zero(); 8]
+    let zres: (Option<ArenaSlice>, u32, bool) = tiny.alloc_auto_with_ops(0u32, mut ops_buf)
+    assert zres.0 is .None && zres.1 == 0u32 && !zres.2
+
+    let .Some(one) = tiny.alloc_in_place(1u32) else { assert false; return }
+    assert one.offset == 0u32 && one.len == 1u32 && tiny.used_bytes == 1u32 && tiny.free_bytes == 0u32
+    assert tiny.alloc(1u32) is .None
+    assert tiny.reupload_same_size(one, 0u32) is .None
+    assert tiny.reupload_same_size(one, std.u32.MAX) is .None
+    assert tiny.free(one)
+    assert !tiny.free(one)
+    assert !tiny.free(ArenaSlice.invalid())
+    assert tiny.verify_invariants()
+
+    // Full u32.MAX metadata arena with align = 1 handles exact u32.MAX and split (1, u32.MAX - 1).
+    let huge: RegionArena = RegionArena.with_config(std.u32.MAX, std.u32.MAX, 1u32, 8u32)
+    assert huge.verify_invariants()
+    let .Some(all_s) = huge.alloc(std.u32.MAX) else { assert false; return }
+    assert all_s.offset == 0u32 && all_s.len == std.u32.MAX
+    assert huge.used_bytes == std.u32.MAX && huge.free_bytes == 0u32
+    assert huge.verify_invariants()
+    assert huge.free(all_s)
+    let .Some(h1) = huge.alloc_in_place(1u32) else { assert false; return }
+    let .Some(h2) = huge.alloc_in_place(std.u32.MAX - 1u32) else { assert false; return }
+    assert h1.len == 1u32 && h2.len == std.u32.MAX - 1u32 && huge.free_bytes == 0u32
+    assert huge.try_grow(std.u32.MAX) == .Some((std.u32.MAX, std.u32.MAX))
+    assert huge.verify_invariants()
+
+    // Geometric growth all the way to u32.MAX without overflow.
+    let grower: RegionArena = RegionArena.with_config(65_536u32, std.u32.MAX, 1u32, 8u32)
+    assert grower.try_grow(std.u32.MAX) == .Some((65_536u32, std.u32.MAX))
+    assert grower.capacity_bytes == std.u32.MAX && grower.verify_invariants()
+
+    // Alignment overflow checks across powers of two, non-powers, and extreme alignments.
+    let aligns: [u32; 11] = [
+        2u32, 3u32, 4u32, 16u32, 20u32, 64u32, 256u32, 4096u32, 65_536u32, 0x8000_0000u32, std.u32.MAX,
+    ]
+    let ai: u64 = 0u64
+    while ai < 11u64 {
+        let al: u32 = aligns[ai]
+        let ar: RegionArena = RegionArena.with_config(al, std.u32.MAX, al, 8u32)
+        assert ar.alignment == al && ar.verify_invariants()
+        assert ar.alloc_in_place(0u32) is .None
+        assert ar.alloc(0u32) is .None
+
+        let probes: [u32; 5] = [
+            std.u32.MAX,
+            std.u32.MAX - 1u32,
+            std.u32.MAX - 15u32,
+            std.u32.MAX - 19u32,
+            if std.u32.MAX >= al { std.u32.MAX - al + 1u32 } else { 1u32 },
+        ]
+        let pi: u64 = 0u64
+        while pi < 5u64 {
+            let sz: u32 = probes[pi]
+            let rem: u32 = sz % al
+            let overflows: bool = rem != 0u32 && (sz.to_u64() + (al - rem).to_u64()) > std.u32.MAX.to_u64()
+            if overflows {
+                assert ar.alloc_in_place(sz) is .None
+                assert ar.alloc(sz) is .None
+                assert ar.verify_invariants()
+            }
+            pi += 1u64
+        }
+
+        // bind_section / reupload_same_size preserve existing slice on overflowing size and release on 0.
+        let .Some(bound) = ar.bind_section(0u8, 1u32) else { assert false; return }
+        assert bound.len == al && ar.active_sections == 1u32
+        if al < std.u32.MAX && (std.u32.MAX % al) != 0u32 {
+            assert ar.reupload_same_size(bound, std.u32.MAX) is .None
+            assert ar.bind_section(0u8, std.u32.MAX) is .None
+            assert ar.section_slice(0u8) == .Some(bound)
+        }
+        assert ar.bind_section(0u8, 0u32) is .None
+        assert ar.section_slice(0u8) is .None && ar.active_sections == 0u32
+        assert ar.verify_invariants()
+
+        ai += 1u64
+    }
+
+    // 256-case seeded operation sweep mixing extreme sizes, compaction, growth, and section bindings.
+    let rng: u64 = 0x6D61_7272_6F77u64 ^ 0x5245_4741u64
+    let arena: RegionArena = RegionArena.with_config(256u32, 4096u32, 16u32, 64u32)
+    let handles: [ArenaSlice; 16] = [ArenaSlice.invalid(); 16]
+    let cop: [ArenaCopyOp; 32] = [ArenaCopyOp.zero(); 32]
+    let step: u64 = 0u64
+    while step < 256u64 {
+        let op: u64 = fz_next_u64(mut rng) % 7u64
+        let idx: u64 = fz_next_u64(mut rng) % 16u64
+        let sm: u64 = fz_next_u64(mut rng) % 10u64
+        let sz: u32 = if sm == 0u64 { 0u32 }
+        else if sm == 1u64 { 1u32 }
+        else if sm == 2u64 { 15u32 }
+        else if sm == 3u64 { 16u32 }
+        else if sm == 4u64 { 17u32 }
+        else if sm == 5u64 { std.u32.MAX }
+        else if sm == 6u64 { std.u32.MAX - 15u32 }
+        else if sm == 7u64 { 4096u32 }
+        else { ((fz_next_u64(mut rng) % 320u64) + 1u64).to_u32() }
+
+        if op == 0u64 {
+            if arena.is_live(handles[idx]) {
+                let _ = arena.free(handles[idx])
+                handles[idx] = ArenaSlice.invalid()
+            }
+            if arena.alloc_in_place(sz) is .Some(s) {
+                assert s.len >= sz && (s.offset % 16u32) == 0u32
+                handles[idx] = s
+            }
+        } else if op == 1u64 {
+            if arena.is_live(handles[idx]) {
+                let _ = arena.free(handles[idx])
+                handles[idx] = ArenaSlice.invalid()
+            }
+            let r: (Option<ArenaSlice>, u32, bool) = arena.alloc_auto_with_ops(sz, mut cop)
+            assert r.1 <= 32u32
+            if r.0 is .Some(s) {
+                assert s.len >= sz && (s.offset % 16u32) == 0u32
+                handles[idx] = s
+            }
+        } else if op == 2u64 {
+            let _ = arena.free(handles[idx])
+            handles[idx] = ArenaSlice.invalid()
+        } else if op == 3u64 {
+            if arena.reupload_same_size(handles[idx], sz) is .Some(u) {
+                handles[idx] = u
+            }
+        } else if op == 4u64 {
+            let n: u32 = arena.compact_into(mut cop)
+            assert n <= 32u32
+        } else if op == 5u64 {
+            let _ = arena.try_grow(sz)
+        } else {
+            let slot: u8 = (idx + 32u64).to_u8()
+            if (fz_next_u64(mut rng) & 1u64) == 0u64 {
+                let _ = arena.bind_section(slot, sz)
+            } else {
+                let _ = arena.unbind_section(slot)
+            }
+        }
+        assert arena.verify_invariants()
+        assert arena.used_bytes.to_u64() + arena.free_bytes.to_u64() == arena.capacity_bytes.to_u64()
+        step += 1u64
+    }
+    assert step == 256u64
+}
+
+test "fuzz hud_fbo resize 0x0 16384x16384 and extreme or non-finite bounds" {
+    // Pure dimension validation and non-finite float conversion guardrails.
+    assert !hud_fbo_dims_valid(0i32, 0i32)
+    assert !hud_fbo_dims_valid(16384i32, 16384i32)
+    assert hud_fbo_dims_valid(16384i32, 4096i32)
+    assert hud_fbo_dims_valid(4096i32, 16384i32)
+    assert !hud_fbo_dims_valid(16384i32, 4097i32)
+    assert !hud_fbo_dims_valid(4097i32, 16384i32)
+    assert !hud_fbo_dims_valid(fz_f64_to_i32_bound(std.f64.NAN), fz_f64_to_i32_bound(std.f64.NAN))
+    assert !hud_fbo_dims_valid(fz_f64_to_i32_bound(std.f64.INFINITY), fz_f64_to_i32_bound(std.f64.INFINITY))
+    assert !hud_fbo_dims_valid(fz_f64_to_i32_bound(std.f64.NEG_INFINITY), 1080i32)
+    assert !hud_fbo_dims_valid(fz_f64_to_i32_bound(1.0e300f64), fz_f64_to_i32_bound(-1.0e300f64))
+
+    let s: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    provide { gl_api.MockGlDispatch(s) } {
+        // Cold 16384x16384 exceeds HUD_FBO_MAX_PIXELS and allocates zero handles.
+        let cold: HudFbo = HudFbo.new()
+        assert !HudFbo.ensure_size(mut cold, 16384i32, 16384i32)
+        assert !cold.ready && cold.fbo == 0u32 && cold.color_tex == 0u32 && cold.prog == 0u32 && cold.recreates == 0u64
+
+        // Cold 0x0 clamps to 1x1 cleanly; repeating 0x0 is a strict no-op.
+        let h: HudFbo = HudFbo.new()
+        assert HudFbo.ensure_size(mut h, 0i32, 0i32)
+        assert h.ready && h.width == 1i32 && h.height == 1i32 && h.recreates == 1u64
+        assert HudFbo.ensure_size(mut h, 0i32, 0i32)
+        assert h.recreates == 1u64
+
+        // 16384x16384 and i32.MAX x i32.MAX reject without mutating the live target.
+        let prev_fbo: u32 = h.fbo
+        assert !HudFbo.ensure_size(mut h, 16384i32, 16384i32)
+        assert !HudFbo.ensure_size(mut h, std.i32.MAX, std.i32.MAX)
+        assert !HudFbo.ensure_size(mut h, fz_f64_to_i32_bound(1.0e300f64), fz_f64_to_i32_bound(1.0e308f64))
+        assert h.ready && h.width == 1i32 && h.height == 1i32 && h.fbo == prev_fbo && h.recreates == 1u64
+
+        // begin_if_dirty rejects 0x0, 16384x16384, and extreme bounds without mutating live target.
+        assert !HudFbo.begin_if_dirty(mut h, 0i32, 0i32, 1u32, std.u64.MAX, 1u64)
+        assert !HudFbo.begin_if_dirty(mut h, 16384i32, 16384i32, 1u32, std.u64.MAX, 1u64)
+        assert !HudFbo.begin_if_dirty(mut h, std.i32.MIN, std.i32.MIN, 1u32, 0u64, 0u64)
+        assert !HudFbo.begin_if_dirty(mut h, std.i32.MAX, std.i32.MAX, 1u32, 0u64, 0u64)
+        assert !HudFbo.begin_if_dirty(mut h, fz_f64_to_i32_bound(std.f64.NAN), 720i32, 1u32, 0u64, 0u64)
+        assert h.ready && h.width == 1i32 && h.height == 1i32
+
+        // Exact 16384x4096 (67,108,864 px) succeeds; 16384x4097 fails leaving 16384x4096 intact.
+        assert HudFbo.ensure_size(mut h, 16384i32, 4096i32)
+        assert h.width == 16384i32 && h.height == 4096i32 && h.recreates == 2u64
+        assert !HudFbo.ensure_size(mut h, 16384i32, 4097i32)
+        assert h.width == 16384i32 && h.height == 4096i32 && h.recreates == 2u64
+
+        // Capture and confirm end_and_composite rejects invalid output dims and self-blits.
+        assert HudFbo.begin_capture(mut h)
+        assert !HudFbo.end_and_composite(mut h, true, 0u32, 0i32, 0i32)
+        assert h.valid_contents && h.redraws == 1u64
+        assert !HudFbo.end_and_composite(mut h, false, 0u32, 16384i32, 16384i32)
+        assert !HudFbo.end_and_composite(mut h, false, 0u32, std.i32.MIN, 1i32)
+        assert !HudFbo.end_and_composite(mut h, false, 0u32, 1i32, std.i32.MAX)
+        assert !HudFbo.end_and_composite(mut h, false, h.fbo, 1280i32, 720i32)
+        assert HudFbo.end_and_composite(mut h, false, 0u32, 1280i32, 720i32)
+        assert h.blits == 1u64
+
+        // 256-case seeded MockGlDispatch resize sweep verifying exact clamp/reject contract.
+        let rng: u64 = 0x6D61_7272_6F77u64 ^ 0x4855_4446u64
+        let i: u64 = 0u64
+        while i < 256u64 {
+            let rw: i32 = fz_pick_hud_dim(mut rng)
+            let rh: i32 = fz_pick_hud_dim(mut rng)
+            let cw: i32 = std.num.clamp<i32>(rw, HUD_FBO_MIN_DIM, HUD_FBO_MAX_DIM)
+            let ch: i32 = std.num.clamp<i32>(rh, HUD_FBO_MIN_DIM, HUD_FBO_MAX_DIM)
+            let expect_ok: bool = cw.to_u64() * ch.to_u64() <= HUD_FBO_MAX_PIXELS
+            let old_w: i32 = h.width
+            let old_h: i32 = h.height
+            let old_rec: u64 = h.recreates
+            let ok: bool = HudFbo.ensure_size(mut h, rw, rh)
+            assert ok == expect_ok
+            if expect_ok {
+                assert h.ready && h.width == cw && h.height == ch
+                if cw != old_w || ch != old_h {
+                    assert h.recreates == old_rec + 1u64
+                } else {
+                    assert h.recreates == old_rec
+                }
+            } else {
+                assert h.ready && h.width == old_w && h.height == old_h && h.recreates == old_rec
+            }
+            i += 1u64
+        }
+        assert i == 256u64
+
+        HudFbo.destroy_gpu(mut h)
+        assert !h.ready && h.fbo == 0u32 && h.prog == 0u32
+    }
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
 }
