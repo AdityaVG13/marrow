@@ -13,9 +13,14 @@ import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { inflateRawSync } from "node:zlib";
 import {
+  buildAudioEnv,
+  buildJvmArgs,
   buildLaunchPlan,
+  buildOptionsTxt,
   findJava25,
   findMarrowDll,
+  isAgentCoreEnabled,
+  resolveAgentJar,
   type DriverOptions,
 } from "./mc_driver.ts";
 
@@ -29,6 +34,7 @@ const DEFAULT_PLAN_PATH = join(REPO_ROOT, "tests", "e2e", "site_media_plan.json"
 const DEFAULT_STAGING_BIN = join(REPO_ROOT, ".marrow", "site-media-bin");
 const CROP_RE = /^\d+:\d+:\d+:\d+$/;
 const EM_DASH = "\u2014";
+const MAX_ACT_TEXT_BYTES = 4096;
 
 export type SessionName = "ember" | "laserio";
 
@@ -174,10 +180,15 @@ export interface CliArgs {
   only: string[] | null;
   all: boolean;
   list: boolean;
+  verifyPlan: boolean;
   dryRun: boolean;
   skipDocs: boolean;
   keepRaw: boolean;
   rebuildClots: boolean;
+  agentCore: boolean | undefined;
+  mvmapPath: string | null;
+  mcptPath: string | null;
+  recordAudio: string | boolean | null;
   selfTest: boolean;
   help: boolean;
 }
@@ -193,10 +204,15 @@ export function parseArgs(argv: string[]): CliArgs {
     only: null,
     all: false,
     list: false,
+    verifyPlan: false,
     dryRun: false,
     skipDocs: false,
     keepRaw: false,
     rebuildClots: false,
+    agentCore: undefined,
+    mvmapPath: null,
+    mcptPath: null,
+    recordAudio: null,
     selfTest: false,
     help: false,
   };
@@ -241,6 +257,8 @@ export function parseArgs(argv: string[]): CliArgs {
       out.all = true;
     } else if (a === "--list") {
       out.list = true;
+    } else if (a === "--verify-plan") {
+      out.verifyPlan = true;
     } else if (a === "--dry-run") {
       out.dryRun = true;
     } else if (a === "--skip-docs") {
@@ -249,6 +267,30 @@ export function parseArgs(argv: string[]): CliArgs {
       out.keepRaw = true;
     } else if (a === "--rebuild-clots") {
       out.rebuildClots = true;
+    } else if (a === "--agent-core") {
+      out.agentCore = true;
+    } else if (a === "--no-agent-core") {
+      out.agentCore = false;
+    } else if (a === "--mvmap") {
+      const r = take(a, i); out.mvmapPath = resolve(r.val); i = r.next;
+    } else if (a.startsWith("--mvmap=")) {
+      out.mvmapPath = resolve(a.slice("--mvmap=".length));
+    } else if (a === "--mcpt") {
+      const r = take(a, i); out.mcptPath = resolve(r.val); i = r.next;
+    } else if (a.startsWith("--mcpt=")) {
+      out.mcptPath = resolve(a.slice("--mcpt=".length));
+    } else if (a === "--record-audio") {
+      const next = argv[i + 1];
+      if (next && !next.startsWith("--")) {
+        out.recordAudio = resolve(next);
+        i++;
+      } else {
+        out.recordAudio = true;
+      }
+    } else if (a.startsWith("--record-audio=")) {
+      const wav = a.slice("--record-audio=".length).trim();
+      if (!wav) throw new Error("Missing path after --record-audio=");
+      out.recordAudio = resolve(wav);
     } else if (a === "--self-test") {
       out.selfTest = true;
     } else if (a === "-h" || a === "--help") {
@@ -268,8 +310,13 @@ function printHelp() {
     "  --all                 Capture and encode every item in the plan",
     "  --only <id1,id2,...>  Capture and encode only the listed item IDs",
     "  --list                List all item IDs, kinds, outputs, and docs copies",
+    "  --verify-plan         Validate site_media_plan.json (commands, safe relative paths) and exit",
     "  --dry-run             Validate plan and print the execution schedule without launching Minecraft",
     "  --bin-dir <dir>       Directory holding marrow.dll, marrow-agent.jar, and .clot bundles",
+    "  --agent-core          Launch unified host/build/marrow-agent-core.jar (or MARROW_AGENT_CORE=1)",
+    "  --mvmap <path>        Optional MVMAP mapping table passed as -Dmarrow.mvmap=<path>",
+    "  --mcpt <path>         Optional MCPT patch table passed as -Dmarrow.mcpt=<path>",
+    "  --record-audio [wav]  Capture silent WAV via ALSOFT_DRIVERS=wave (default: ALSOFT_DRIVERS=null)",
     "  --rebuild-clots       Rebuild ember_full.clot (and laserio_mcnt.clot if assets present) before running",
     "  --out-dir <dir>       Output directory (default: site/public/media)",
     "  --plan <path>         Path to site_media_plan.json",
@@ -328,8 +375,120 @@ export function validateCrop(crop: string | null | undefined, label: string): { 
   return { w, h };
 }
 
+/**
+ * Mirrors `has_cmd_forbidden_bytes` and `is_safe_exec_cmd` in
+ * `packages/runtime/bridge.blood:333-362`.
+ * Returns an error reason if `text` would be rejected over `CMD_EXEC`, or `null` when safe.
+ */
+export function findForbiddenCmdReason(text: string): string | null {
+  const bytes = Buffer.from(text, "utf8");
+  if (bytes.length === 0) return "empty command";
+  if (bytes.length > MAX_ACT_TEXT_BYTES) {
+    return `command exceeds ${MAX_ACT_TEXT_BYTES} bytes (${bytes.length} B)`;
+  }
+  const isSummon = text.trimStart().startsWith("/summon");
+  for (let i = 0; i < bytes.length; i++) {
+    const c = bytes[i]!;
+    if (c === 0x22 || c === 0x27) {
+      const ch = c === 0x22 ? 'double quote (")' : "single quote (')";
+      return isSummon
+        ? `quoted /summon contains forbidden ${ch} (use quote-free Tags:[...] + /item replace)`
+        : `contains forbidden ${ch}`;
+    }
+    if (c < 0x20 || c === 0x7f) {
+      return `contains forbidden ASCII control byte 0x${c.toString(16).padStart(2, "0")}`;
+    }
+    if (c === 0x3b) return "contains forbidden semicolon (;)";
+    if (c === 0x5c) return "contains forbidden backslash (\\)";
+    if (c === 0xc2 && i + 1 < bytes.length) {
+      const next = bytes[i + 1]!;
+      if (next >= 0x80 && next <= 0x9f) {
+        return `contains forbidden C1 control byte U+00${next.toString(16).toUpperCase()}`;
+      }
+    }
+    if (c === 0x2e && i + 1 < bytes.length && bytes[i + 1] === 0x2e) {
+      return "contains forbidden '..' sequence";
+    }
+  }
+  return null;
+}
+
+/**
+ * Validates that `relPath` is a safe forward-slash relative path with no drive prefix,
+ * leading slash or tilde, backslash, control byte, empty segment, `.`, or `..`.
+ */
+export function validateSafeRelativePath(relPath: unknown, label: string): string | null {
+  if (typeof relPath !== "string" || relPath.length === 0) {
+    return `${label}: missing or empty relative path`;
+  }
+  if (relPath.trim() !== relPath) {
+    return `${label}: path '${relPath}' has leading or trailing whitespace`;
+  }
+  for (let i = 0; i < relPath.length; i++) {
+    const c = relPath.charCodeAt(i);
+    if (c < 0x20 || c === 0x7f) {
+      return `${label}: path contains control character`;
+    }
+  }
+  if (relPath.includes("\\")) {
+    return `${label}: path '${relPath}' must use forward slashes (no backslashes)`;
+  }
+  if (relPath.startsWith("/") || relPath.startsWith("~") || /^[A-Za-z]:/.test(relPath) || isAbsolute(relPath)) {
+    return `${label}: path '${relPath}' must be relative`;
+  }
+  for (const seg of relPath.split("/")) {
+    if (seg === "" || seg === "." || seg === "..") {
+      return `${label}: path '${relPath}' contains unsafe segment '${seg}'`;
+    }
+  }
+  return null;
+}
+
+export interface PlanCommandRef {
+  where: string;
+  text: string;
+}
+
+export function collectPlanCommands(plan: SiteMediaPlan): PlanCommandRef[] {
+  const out: PlanCommandRef[] = [];
+  for (const [name, spec] of Object.entries(plan.stages ?? {})) {
+    for (let i = 0; i < (spec.commands?.length ?? 0); i++) {
+      out.push({ where: `stages.${name}.commands[${i}]`, text: spec.commands[i]! });
+    }
+  }
+  const collectActions = (acts: PlanAction[] | undefined, prefix: string) => {
+    for (let i = 0; i < (acts?.length ?? 0); i++) {
+      const a = acts![i]!;
+      if (a.type === "cmd") {
+        out.push({ where: `${prefix}[${i}]`, text: a.text });
+      } else if (a.type === "act" && a.body && a.body.type === "cmd" && typeof a.body.text === "string") {
+        out.push({ where: `${prefix}[${i}].body.text`, text: a.body.text });
+      }
+    }
+  };
+  for (const item of plan.items ?? []) {
+    if (item.kind === "still") {
+      collectActions(item.setup, `${item.id}.setup`);
+      collectActions(item.teardown, `${item.id}.teardown`);
+    } else if (item.kind === "video") {
+      for (const seg of item.segments ?? []) {
+        collectActions(seg.setup, `${item.id}.${seg.id}.setup`);
+        collectActions(seg.teardown, `${item.id}.${seg.id}.teardown`);
+        for (const cue of seg.cues ?? []) {
+          collectActions(cue.actions, `${item.id}.${seg.id}.cue(${cue.label})`);
+        }
+      }
+    }
+  }
+  return out;
+}
+
 export function validatePlan(plan: SiteMediaPlan): string[] {
   const errors: string[] = [];
+  const checkRel = (val: unknown, label: string) => {
+    const err = validateSafeRelativePath(val, label);
+    if (err) errors.push(err);
+  };
   if (plan.version !== 1) errors.push(`Unsupported plan version: ${plan.version}`);
   if (!plan.seed || typeof plan.seed !== "string") errors.push("Missing seed");
   if (plan.mc_version !== "26.1.2" && plan.mc_version !== "1.21.1") {
@@ -338,9 +497,25 @@ export function validatePlan(plan: SiteMediaPlan): string[] {
   if (plan.width <= 0 || plan.height <= 0) errors.push("Invalid dimensions");
   if (plan.fps <= 0) errors.push("Invalid fps");
   if (plan.pace !== "fixed_step") errors.push(`Expected pace 'fixed_step', got '${plan.pace}'`);
-  if (!plan.sessions?.ember || !plan.sessions?.laserio) errors.push("Missing ember/laserio session entries");
+  checkRel(plan.default_out_dir, "default_out_dir");
+  if (!plan.sessions?.ember || !plan.sessions?.laserio) {
+    errors.push("Missing ember/laserio session entries");
+  } else {
+    checkRel(plan.sessions.ember.clot, "sessions.ember.clot");
+    checkRel(plan.sessions.laserio.clot, "sessions.laserio.clot");
+  }
   if (plan.codec.video !== "libvpx-vp9") errors.push(`Expected libvpx-vp9 codec, got '${plan.codec.video}'`);
   if (plan.codec.crf < 0 || plan.codec.crf > 63) errors.push(`Invalid default CRF: ${plan.codec.crf}`);
+
+  for (const [name, spec] of Object.entries(plan.stages ?? {})) {
+    const fbErr = findForbiddenCmdReason(`/fill -9 -61 -9 9 -61 9 ${spec.floor_block} replace`);
+    if (fbErr) errors.push(`stages.${name}.floor_block: ${fbErr}`);
+    if (!Array.isArray(spec.commands)) errors.push(`stages.${name}: missing commands array`);
+  }
+  for (const ref of collectPlanCommands(plan)) {
+    const reason = findForbiddenCmdReason(ref.text);
+    if (reason) errors.push(`${ref.where}: ${reason}`);
+  }
 
   const ids = new Set<string>();
   const outs = new Set<string>();
@@ -349,6 +524,7 @@ export function validatePlan(plan: SiteMediaPlan): string[] {
     if (ids.has(item.id)) errors.push(`Duplicate item id: ${item.id}`);
     ids.add(item.id);
     if (!item.out) errors.push(`${item.id}: missing out`);
+    else checkRel(item.out, `${item.id}.out`);
     if (outs.has(item.out)) errors.push(`Duplicate output path: ${item.out}`);
     outs.add(item.out);
     try { validateCrop(item.crop, item.id); } catch (e) { errors.push(String(e)); }
@@ -362,6 +538,7 @@ export function validatePlan(plan: SiteMediaPlan): string[] {
       if (!Number.isInteger(item.pack) || item.pack < 0) errors.push(`${item.id}: invalid pack`);
     } else if (item.kind === "video") {
       if (!item.poster) errors.push(`${item.id}: missing poster`);
+      else checkRel(item.poster, `${item.id}.poster`);
       if (outs.has(item.poster)) errors.push(`Duplicate output path: ${item.poster}`);
       outs.add(item.poster);
       if (!Array.isArray(item.segments) || item.segments.length === 0) {
@@ -402,8 +579,12 @@ export function validatePlan(plan: SiteMediaPlan): string[] {
   }
 
   for (const dc of plan.docs_copies) {
+    checkRel(dc.from, `docs_copy '${dc.to}'.from`);
+    checkRel(dc.to, `docs_copy '${dc.to}'.to`);
     if (!ids.has(dc.source_id)) errors.push(`docs_copy '${dc.to}': unknown source_id '${dc.source_id}'`);
     if (!outs.has(dc.from)) errors.push(`docs_copy '${dc.to}': unknown source output '${dc.from}'`);
+    if (outs.has(dc.to)) errors.push(`Duplicate output path: ${dc.to}`);
+    outs.add(dc.to);
   }
   return errors;
 }
@@ -1076,6 +1257,7 @@ function resolveBins(
   explicitBinDir: string | null,
   rebuildClots: boolean,
   workDir: string,
+  agentCore: boolean,
 ): ResolvedBins {
   const binDir = explicitBinDir ?? DEFAULT_STAGING_BIN;
   const dllName = process.platform === "win32" ? "marrow.dll" : process.platform === "darwin" ? "libmarrow.dylib" : "libmarrow.so";
@@ -1084,12 +1266,13 @@ function resolveBins(
   if (!marrowDll || !existsSync(marrowDll)) {
     throw new Error(`Missing ${dllName} in ${binDir} (or standard build outputs). Pass --bin-dir <dir>.`);
   }
-  const agentCandidate = join(binDir, "marrow-agent.jar");
+  const agentJarName = agentCore ? "marrow-agent-core.jar" : "marrow-agent.jar";
+  const agentCandidate = join(binDir, agentJarName);
   const agentJar = existsSync(agentCandidate)
     ? agentCandidate
-    : join(REPO_ROOT, "host", "build", "marrow-agent.jar");
+    : join(REPO_ROOT, "host", "build", agentJarName);
   if (!existsSync(agentJar)) {
-    throw new Error(`Missing marrow-agent.jar in ${binDir} (or host/build/). Pass --bin-dir <dir>.`);
+    throw new Error(`Missing ${agentJarName} in ${binDir} (or host/build/). Pass --bin-dir <dir>.`);
   }
 
   const clots: Partial<Record<SessionName, string>> = {};
@@ -1117,11 +1300,19 @@ type SessionTask =
   | { kind: "still"; item: StillItem; rawPng: string }
   | { kind: "segment"; item: VideoItem; seg: VideoSegment; rawMkv: string };
 
+interface SessionLaunchOpts {
+  agentCore: boolean;
+  mvmapPath: string | null;
+  mcptPath: string | null;
+  audioWav: string | null;
+}
+
 interface SessionResult {
   session: SessionName;
   pid: number;
   bootClot: string;
   bootClotBytes: number;
+  audioWav: string | null;
   exitCode: number;
   traps: number;
   fps: number;
@@ -1136,6 +1327,7 @@ async function runSession(
   tasks: SessionTask[],
   workDir: string,
   keepRaw: boolean,
+  launchOpts: SessionLaunchOpts,
 ): Promise<SessionResult> {
   const bootClot = bins.clots[session]!;
   const bootClotBytes = statSync(bootClot).size;
@@ -1161,24 +1353,21 @@ async function runSession(
     throw new Error(`[${session}] arena-init failed: ${init.stderr} ${init.stdout}`);
   }
 
+  const { audioWav } = launchOpts;
+  if (audioWav) {
+    mkdirSync(dirname(audioWav), { recursive: true });
+    console.log(`[${session}] Recording silent audio to ${audioWav}`);
+  }
   writeFileSync(
     join(gd, "options.txt"),
-    [
-      "soundCategory_master:0.0",
-      "soundCategory_music:0.0",
-      "narrator:0",
-      "tutorialStep:none",
-      "onboardAccessibility:false",
-      "pauseOnLostFocus:false",
-      `guiScale:${plan.gui_scale}`,
-      `renderDistance:${plan.render_distance}`,
-      `maxFps:${plan.max_fps}`,
-      "fovEffectScale:0.0",
-      "hideMatchedNames:true",
-      "enableVsync:false",
-      "skipMultiplayerWarning:true",
-      "",
-    ].join("\n"),
+    buildOptionsTxt({
+      version: plan.mc_version,
+      recordAudio: audioWav !== null,
+      guiScale: plan.gui_scale,
+      renderDistance: plan.render_distance,
+      maxFps: plan.max_fps,
+      extra: ["fovEffectScale:0.0", "hideMatchedNames:true"],
+    }),
     "ascii",
   );
   mkdirSync(join(gd, "config"), { recursive: true });
@@ -1200,6 +1389,10 @@ async function runSession(
     marrowDll: bins.marrowDll,
     clotPath: bootClot,
     agentJar: bins.agentJar,
+    agentCore: launchOpts.agentCore,
+    mvmapPath: launchOpts.mvmapPath,
+    mcptPath: launchOpts.mcptPath,
+    recordAudio: audioWav ?? false,
     javaExe,
     prismDir,
     requireRuntime: true,
@@ -1216,11 +1409,7 @@ async function runSession(
   mkdirSync(newNat, { recursive: true });
   for (const nj of basePlan.nativeJars) extractNatives(nj, newNat);
 
-  const env: Record<string, string> = {};
-  for (const [k, v] of Object.entries(process.env)) if (v !== undefined) env[k] = v;
-  delete env.MARROW_CAPTURE_AUDIO;
-  delete env.ALSOFT_WAVE_OUT;
-  env.ALSOFT_DRIVERS = "null";
+  const env = buildAudioEnv(audioWav, process.env);
 
   const cpSep = process.platform === "win32" ? ";" : ":";
   const proc = Bun.spawn(
@@ -1244,6 +1433,7 @@ async function runSession(
     pid: ownPid,
     bootClot,
     bootClotBytes,
+    audioWav,
     exitCode: -1,
     traps: 0,
     fps: 0,
@@ -1657,6 +1847,91 @@ async function runSelfTest(planPath: string) {
   assert(parsed.only?.length === 2 && parsed.skipDocs && parsed.keepRaw && parsed.dryRun, "parseArgs mismatch");
   const eqParsed = parseArgs(["--only=reload-crimson", "--bin-dir=/tmp/b", "--out-dir=/tmp/o"]);
   assert(eqParsed.only?.[0] === "reload-crimson", "parseArgs --only= mismatch");
+  const flagParsed = parseArgs(["--verify-plan", "--agent-core", "--mvmap=a.mvmap", "--mcpt=b.mcpt", "--record-audio"]);
+  assert(
+    flagParsed.verifyPlan &&
+      flagParsed.agentCore === true &&
+      flagParsed.mvmapPath?.endsWith("a.mvmap") &&
+      flagParsed.mcptPath?.endsWith("b.mcpt") &&
+      flagParsed.recordAudio === true,
+    "parseArgs new flags mismatch",
+  );
+  const wavParsed = parseArgs(["--record-audio", "clip.wav"]);
+  assert(typeof wavParsed.recordAudio === "string" && wavParsed.recordAudio.endsWith("clip.wav"), "parseArgs --record-audio path mismatch");
+
+  // 2b. Command safety and safe relative path validators.
+  assert(
+    findForbiddenCmdReason('/summon minecraft:armor_stand 0 0 0 {equipment:{chest:{id:"ember:x"}}}')?.includes("quoted /summon"),
+    "findForbiddenCmdReason must reject quoted /summon",
+  );
+  assert(findForbiddenCmdReason("/summon minecraft:armor_stand 0 0 0 {Tags:[tastand]}") === null, "quote-free /summon should pass");
+  assert(findForbiddenCmdReason("/item replace entity @e[tag=tastand,limit=1] armor.chest with ember:x") === null, "/item replace should pass");
+  assert(findForbiddenCmdReason("say hi; kill @a") !== null, "semicolon must be rejected");
+  assert(findForbiddenCmdReason("say a..b") !== null, "'..' must be rejected");
+  assert(validateSafeRelativePath("docs/out.webp", "t") === null, "safe relative path should pass");
+  assert(validateSafeRelativePath("../escape.webp", "t") !== null, "traversal path must be rejected");
+  assert(validateSafeRelativePath("/abs/out.webp", "t") !== null, "leading slash must be rejected");
+  assert(validateSafeRelativePath("C:/abs/out.webp", "t") !== null, "drive path must be rejected");
+  assert(validateSafeRelativePath("docs\\out.webp", "t") !== null, "backslash path must be rejected");
+  const badPlan = structuredClone(plan);
+  badPlan.stages.armor!.commands.push('/summon minecraft:item 0 0 0 {Item:{id:"minecraft:stone"}}');
+  badPlan.items[0]!.out = "../bad.webp";
+  const badErrs = validatePlan(badPlan);
+  assert(badErrs.some((e) => e.includes("quoted /summon")), "validatePlan must catch quoted /summon");
+  assert(badErrs.some((e) => e.includes("unsafe segment '..'")), "validatePlan must catch unsafe output path");
+
+  // 2c. Headless options.txt, OpenAL Soft env, and unified host-core JVM args.
+  const opts26 = buildOptionsTxt({ version: "26.1.2" });
+  for (const req of [
+    "onboardAccessibility:false",
+    'inactivityFpsLimit:"minimized"',
+    "soundCategory_master:0.0",
+    "soundCategory_music:0.0",
+    "narrator:0",
+    "tutorialStep:none",
+    "fboEnable:true",
+  ]) {
+    assert(opts26.includes(req + "\n"), `options.txt (26.1.2) missing ${req}`);
+  }
+  const opts121 = buildOptionsTxt({ version: "1.21.1", recordAudio: true });
+  assert(opts121.includes('inactivityFpsLimit:"minimized"\n'), "options.txt (1.21.1) missing inactivityFpsLimit");
+  assert(opts121.includes("soundCategory_master:1.0\n"), "options.txt recordAudio should set master 1.0");
+  assert(opts121.includes("soundCategory_music:0.0\n"), "options.txt recordAudio should keep music 0.0");
+  const opts17 = buildOptionsTxt({ version: "1.7.10" });
+  assert(!opts17.includes("inactivityFpsLimit:"), "options.txt (1.7.10) should omit inactivityFpsLimit");
+  assert(opts17.includes("fboEnable:true\n"), "options.txt (1.7.10) missing fboEnable:true");
+
+  const silentEnv = buildAudioEnv(null, { ALSOFT_DRIVERS: "wasapi", ALSOFT_WAVE_OUT: "leak.wav", MARROW_CAPTURE_AUDIO: "leak2.wav", KEEP: "1" });
+  assert(silentEnv.ALSOFT_DRIVERS === "null" && silentEnv.ALSOFT_WAVE_OUT === undefined && silentEnv.MARROW_CAPTURE_AUDIO === undefined && silentEnv.KEEP === "1", "silent buildAudioEnv mismatch");
+  const waveEnv = buildAudioEnv("out.wav", { ALSOFT_DRIVERS: "null" });
+  assert(waveEnv.ALSOFT_DRIVERS === "wave" && waveEnv.ALSOFT_WAVE_OUT === resolve("out.wav"), "wave buildAudioEnv mismatch");
+
+  const coreJar = resolveAgentJar({ agentJar: join(REPO_ROOT, "host", "build", "marrow-agent.jar"), agentCore: true });
+  assert(coreJar.endsWith("marrow-agent-core.jar"), "resolveAgentJar should select marrow-agent-core.jar");
+  const jvm26 = buildJvmArgs("26.1.2", "gd", "nat", {
+    agentJar: coreJar,
+    agentCore: true,
+    mvmapPath: "m.mvmap",
+    mcptPath: "p.mcpt",
+    marrowDll: null,
+    clotPath: null,
+    headless: true,
+  });
+  assert(jvm26.includes("--enable-native-access=ALL-UNNAMED"), "26.1.2 must pass --enable-native-access=ALL-UNNAMED");
+  assert(jvm26.includes("-Dmarrow.mc=26.1.2"), "agent-core must pass -Dmarrow.mc=26.1.2");
+  assert(jvm26.some((x) => x.startsWith("-Dmarrow.mvmap=")), "must pass -Dmarrow.mvmap");
+  assert(jvm26.some((x) => x.startsWith("-Dmarrow.mcpt=")), "must pass -Dmarrow.mcpt");
+  const jvm17 = buildJvmArgs("1.7.10", "gd", "nat", {
+    agentJar: coreJar,
+    agentCore: true,
+    mvmapPath: null,
+    mcptPath: null,
+    marrowDll: null,
+    clotPath: null,
+    headless: true,
+  });
+  assert(!jvm17.includes("--enable-native-access=ALL-UNNAMED"), "1.7.10 must omit --enable-native-access=ALL-UNNAMED");
+  assert(jvm17.includes("-Dmarrow.mc=1.7.10"), "1.7.10 agent-core must pass -Dmarrow.mc=1.7.10");
   const filtered = filterPlanItems(plan, ["hero-reel", "standalone-vitals"], true);
   assert(filtered.length === 2, "filterPlanItems --only mismatch");
   const noDocs = filterPlanItems(plan, null, true);
@@ -1737,6 +2012,19 @@ async function main() {
 
   const plan = loadPlan(args.planPath);
 
+  if (args.verifyPlan) {
+    const cmds = collectPlanCommands(plan);
+    const outputCount =
+      plan.items.reduce((n, it) => n + (it.kind === "video" ? 2 : 1), 0) + plan.docs_copies.length;
+    console.log(
+      `PLAN OK: ${plan.items.length} items, ${Object.keys(plan.stages).length} stages, ` +
+        `${cmds.length} commands verified (0 forbidden / quoted /summon), ` +
+        `${outputCount} output paths verified (all safe relative), ` +
+        `${plan.docs_copies.length} docs copies`,
+    );
+    return;
+  }
+
   if (args.list) {
     for (const it of plan.items) {
       if (it.kind === "still") {
@@ -1753,7 +2041,7 @@ async function main() {
   }
 
   if (!args.all && args.only === null && !args.dryRun) {
-    throw new Error("Specify --all, --only <ids>, --list, --dry-run, or --self-test.");
+    throw new Error("Specify --all, --only <ids>, --list, --verify-plan, --dry-run, or --self-test.");
   }
 
   const selected = filterPlanItems(plan, args.only, args.skipDocs);
@@ -1814,13 +2102,31 @@ async function main() {
   mkdirSync(outDir, { recursive: true });
   mkdirSync(rawDir, { recursive: true });
 
-  const bins = resolveBins(plan, neededSessions, args.binDir, args.rebuildClots, workDir);
+  const agentCore = isAgentCoreEnabled({ agentCore: args.agentCore });
+  const bins = resolveBins(plan, neededSessions, args.binDir, args.rebuildClots, workDir, agentCore);
   const sessionReports: SessionResult[] = [];
+  const resolveSessionAudioWav = (sess: SessionName): string | null => {
+    if (args.recordAudio === true) return join(workDir, `audio-${sess}.wav`);
+    if (typeof args.recordAudio === "string" && args.recordAudio.length > 0) {
+      if (neededSessions.size <= 1) return args.recordAudio;
+      return args.recordAudio.endsWith(".wav")
+        ? `${args.recordAudio.slice(0, -4)}-${sess}.wav`
+        : `${args.recordAudio}-${sess}.wav`;
+    }
+    return null;
+  };
 
   try {
     for (const sess of ["ember", "laserio"] as SessionName[]) {
       if (tasksBySession[sess].length === 0) continue;
-      sessionReports.push(await runSession(plan, sess, bins, tasksBySession[sess], workDir, args.keepRaw));
+      sessionReports.push(
+        await runSession(plan, sess, bins, tasksBySession[sess], workDir, args.keepRaw, {
+          agentCore,
+          mvmapPath: args.mvmapPath,
+          mcptPath: args.mcptPath,
+          audioWav: resolveSessionAudioWav(sess),
+        }),
+      );
     }
 
     // Encode stills and videos after Minecraft exits so CPU encoding never affects frame pacing.
@@ -1963,7 +2269,7 @@ async function main() {
   } finally {
     if (!args.keepRaw) {
       rmSync(rawDir, { recursive: true, force: true });
-      if (!args.workDir) {
+      if (!args.workDir && args.recordAudio !== true) {
         rmSync(workDir, { recursive: true, force: true });
       }
     }

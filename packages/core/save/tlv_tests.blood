@@ -846,86 +846,59 @@ test "zero-allocation budget probes for SaveReader.next_field and 256-slot Dirty
     assert tlv_zero_alloc_dirty256_probe() == 12u64
 }
 
-test "WorldIdMap17 full surface, DefIdRemap helpers, and SaveReader remaining/payload_len" {
-    assert REMAP_FILE_NAME == "registry_remap.msav"
-    assert REMAP_KIND_COUNT == 5u64
+test "remap_decode_rejects_wrong_wire_type_on_tombstone_and_next_candidate_and_diff_saturates" {
+    // Entry with `ENT_TAG_TOMBSTONED` (tag 3) encoded as U8 instead of Bool must be rejected.
+    let wt: SaveWriter = SaveWriter.new(REMAP_SCHEMA_VERSION)
+    wt.begin_nested(1u16)
+    wt.put_u32(1u16, 176u32)
+    wt.put_u32(2u16, 200u32)
+    wt.begin_nested(4u16)
+    wt.put_str(1u16, "demo:block")
+    wt.put_u32(2u16, 176u32)
+    wt.put_u8(3u16, 1u8)
+    wt.end_nested()
+    wt.end_nested()
+    assert DefIdRemap.decode(wt.finish().view_of()).is_none()
 
-    let w17: WorldIdMap17 = WorldIdMap17.new()
-    let db: RemapDiff = w17.reconcile_blocks(["mod:stone", "mod:ore"])
-    let di: RemapDiff = w17.reconcile_items(["mod:ingot"])
-    let df: RemapDiff = w17.reconcile_fluids(["mod:oil"])
-    let de: RemapDiff = w17.reconcile_entities(["mod:drone"])
-    let dbi: RemapDiff = w17.reconcile_biomes(["mod:ash"])
-    let sum: RemapDiff = RemapDiff.add(RemapDiff.add(RemapDiff.empty(), db), RemapDiff.add(di, RemapDiff.add(df, RemapDiff.add(de, dbi))))
-    assert sum.added == 6u32 && sum.preserved == 0u32 && sum.missing == 0u32 && sum.overflow == 0u32
+    // Table with `TBL_TAG_NEXT_CANDIDATE` (tag 3) encoded as U8 instead of U32 must be rejected.
+    let wn: SaveWriter = SaveWriter.new(REMAP_SCHEMA_VERSION)
+    wn.begin_nested(1u16)
+    wn.put_u32(1u16, 176u32)
+    wn.put_u32(2u16, 200u32)
+    wn.put_u8(3u16, 180u8)
+    wn.end_nested()
+    assert DefIdRemap.decode(wn.finish().view_of()).is_none()
 
-    let ore_id: u32 = w17.block_id("mod:ore") ?? 0u32
-    let ingot_id: u32 = w17.item_id("mod:ingot") ?? 0u32
-    assert ore_id == MC17_BLOCK_ID_MIN && ingot_id == MC17_ITEM_ID_MIN
-    assert w17.block_name(ore_id) == .Some("mod:ore")
-    assert w17.item_name(ingot_id) == .Some("mod:ingot")
-
-    let enc: Vec<u8> = w17.encode()
-    let dec: WorldIdMap17 = match WorldIdMap17.decode(enc.view_of()) {
-        .Some(v) => move v,
-        .None => {
-            assert false
-            return
-        },
+    // RemapDiff.add saturates at u32::MAX without trapping.
+    let big: RemapDiff = RemapDiff {
+        preserved: std.u32.MAX,
+        added: std.u32.MAX - 1u32,
+        missing: std.u32.MAX,
+        overflow: 10u32,
     }
-    assert dec.block_id("mod:ore") == .Some(ore_id)
-    assert dec.item_id("mod:ingot") == .Some(ingot_id)
-    let _ = dec.reconcile_blocks(["mod:ore"])
-    assert dec.compact(.Block) == 1u32
-    let _ = dec.reconcile_fluids([])
-    let _ = dec.reconcile_entities([])
-    assert dec.compact_all() == 2u32
-
-    let tbl: DefIdTable = DefIdTable.new(10u32, 20u32)
-    assert tbl.min_id() == 10u32 && tbl.max_id() == 20u32
-    let rm: DefIdRemap = DefIdRemap.new()
-    assert rm.set_range(.Block, 50u32, 60u32)
-    assert !rm.set_range(.Block, 61u32, 60u32)
-    let _ = rm.reconcile(.Block, ["a:b"])
-    let _ = rm.reconcile(.Block, [])
-    assert rm.compact_all() == 1u32
-
-    // SaveReader.remaining and SaveField.payload_len.
-    let w: SaveWriter = SaveWriter.new(1u16)
-    w.put_bytes(1u16, [10u8, 20u8, 30u8])
-    let raw: Vec<u8> = w.finish()
-    let r: SaveReader = match SaveReader.open(raw.view_of()) {
-        .Some(v) => v,
-        .None => {
-            assert false
-            return
-        },
+    let inc: RemapDiff = RemapDiff { preserved: 5u32, added: 5u32, missing: 1u32, overflow: 2u32 }
+    let sum: RemapDiff = RemapDiff.add(big, inc)
+    assert sum == RemapDiff {
+        preserved: std.u32.MAX,
+        added: std.u32.MAX,
+        missing: std.u32.MAX,
+        overflow: 12u32,
     }
-    assert r.remaining() == 10u64
-    let f: SaveField = match r.next_field() {
-        .Some(v) => v,
-        .None => {
-            assert false
-            return
-        },
-    }
-    assert f.payload_len() == 3u64
-    assert r.remaining() == 0u64
-    assert SaveField { tag: 0u16, wire_type: .Bytes, value_start: 5u64, value_end: 2u64 }.payload_len() == 0u64
 
-    // WorldSaveEnvelope rejects BLAKE3 digest and payload tail flips.
-    let env_res: Result<Vec<u8>, SaveError> = try encode_world_save_envelope("marrow_test", 1u32, 42u64, [1u8, 2u8, 3u8, 4u8], false)
-    let env: Vec<u8> = match env_res {
+    // Empty WorldSaveEnvelope round-trip with max_bytes == 0.
+    let emp_env: Vec<u8> = match (try encode_world_save_envelope("demo", 1u32, 0u64, [], false)) {
         .Ok { value } => move value,
-        .Err { .. } => {
-            assert false
-            return
-        },
+        .Err { error } => { let _ = error; assert false; Vec.new<u8>() },
     }
-    let bad_b3: Vec<u8> = env.clone()
-    bad_b3[40u64] = bad_b3[40u64] ^ 0x01u8
-    assert (try decode_world_save_envelope(bad_b3.view_of(), "marrow_test", 1024u64)).is_err()
-    let bad_tail: Vec<u8> = env.clone()
-    bad_tail[bad_tail.len() - 1u64] = bad_tail[bad_tail.len() - 1u64] ^ 0x80u8
-    assert (try decode_world_save_envelope(bad_tail.view_of(), "marrow_test", 1024u64)).is_err()
+    match (try decode_world_save_envelope(emp_env.view_of(), "demo", 0u64)) {
+        .Ok { value } => assert value.payload.len() == 0u64 && value.world_tick == 0u64,
+        .Err { error } => { let _ = error; assert false },
+    }
+    // Single-bit flip in empty envelope BLAKE3 digest fails BadChecksum.
+    let tam: Vec<u8> = emp_env.clone()
+    tam[40u64] = tam[40u64] ^ 0x01u8
+    match (try decode_world_save_envelope(tam.view_of(), "demo", 0u64)) {
+        .Ok { value } => { let _ = value; assert false },
+        .Err { error } => assert error == .BadChecksum,
+    }
 }

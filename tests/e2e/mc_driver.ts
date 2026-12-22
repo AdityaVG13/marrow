@@ -83,6 +83,10 @@ export interface DriverOptions {
   prismDir: string;
   requireRuntime: boolean;
   keepTemp: boolean;
+  agentCore?: boolean;
+  mvmapPath?: string | null;
+  mcptPath?: string | null;
+  recordAudio?: string | boolean | null;
 }
 
 export const DEFAULT_VERSIONS: McVersion[] = ["26.1.2", "1.21.1"];
@@ -144,8 +148,147 @@ export function findMarrowDll(explicit?: string | null): string | null {
   return null;
 }
 
-function defaultAgentJar(): string {
-  return join(REPO_ROOT, "host", "build", "marrow-agent.jar");
+export function findJava8(prismDir = DEFAULT_PRISM_DIR, explicit?: string | null): string | null {
+  const exe = process.platform === "win32" ? "java.exe" : "java";
+  const candidates = [
+    explicit ?? "",
+    join(prismDir, "java", "jre-legacy", "bin", exe),
+    join(prismDir, "java", "jre-legacy", "jre.bundle", "Contents", "Home", "bin", exe),
+    join(prismDir, "java", "java-runtime-alpha", "bin", exe),
+    join(prismDir, "java", "java-runtime-alpha", "jre.bundle", "Contents", "Home", "bin", exe),
+    process.env.JAVA8_HOME ? join(process.env.JAVA8_HOME, "bin", exe) : "",
+    process.env.JAVA_HOME_8 ? join(process.env.JAVA_HOME_8, "bin", exe) : "",
+  ].filter(Boolean);
+  for (const c of candidates) {
+    if (existsSync(c)) return resolve(c);
+  }
+  return null;
+}
+
+export function isAgentCoreEnabled(opts?: Pick<DriverOptions, "agentCore">): boolean {
+  if (opts?.agentCore !== undefined) return opts.agentCore;
+  const raw = process.env.MARROW_AGENT_CORE?.trim().toLowerCase();
+  return raw === "1" || raw === "true";
+}
+
+export function defaultAgentJar(agentCore = false): string {
+  return join(REPO_ROOT, "host", "build", agentCore ? "marrow-agent-core.jar" : "marrow-agent.jar");
+}
+
+export function resolveAgentJar(opts: Pick<DriverOptions, "agentJar" | "agentCore">): string {
+  if (!isAgentCoreEnabled(opts)) return opts.agentJar;
+  const legacyDefault = resolve(defaultAgentJar(false)).toLowerCase();
+  if (!opts.agentJar || resolve(opts.agentJar).toLowerCase() === legacyDefault) {
+    return defaultAgentJar(true);
+  }
+  return opts.agentJar;
+}
+
+export interface OptionsTxtParams {
+  version: McVersion;
+  recordAudio?: boolean;
+  guiScale?: number;
+  renderDistance?: number;
+  maxFps?: number;
+  extra?: string[];
+}
+
+/**
+ * Builds deterministic LF-terminated Minecraft `options.txt` content for headless runs.
+ * Always emits `onboardAccessibility:false`, `fboEnable:true`, `narrator:0`,
+ * `tutorialStep:none`, and `soundCategory_music:0.0`. Emits
+ * `inactivityFpsLimit:"minimized"` (quoted enum syntax verified on 26.1.2)
+ * on `1.21.1` and `26.1.2`.
+ */
+export function buildOptionsTxt(params: OptionsTxtParams): string {
+  const {
+    version,
+    recordAudio = false,
+    guiScale = 2,
+    renderDistance = 8,
+    maxFps = 260,
+    extra = [],
+  } = params;
+  const lines = [
+    "pauseOnLostFocus:false",
+    "enableVsync:false",
+    `maxFps:${maxFps}`,
+    `soundCategory_master:${recordAudio ? "1.0" : "0.0"}`,
+    "soundCategory_music:0.0",
+    "narrator:0",
+    "skipMultiplayerWarning:true",
+    "onboardAccessibility:false",
+    "tutorialStep:none",
+    "fboEnable:true",
+  ];
+  if (version === "1.21.1" || version === "26.1.2") {
+    lines.push('inactivityFpsLimit:"minimized"');
+  }
+  lines.push(
+    `renderDistance:${renderDistance}`,
+    `guiScale:${guiScale}`,
+    ...extra,
+    "",
+  );
+  return lines.join("\n");
+}
+
+/**
+ * Builds the process environment for launching Minecraft with OpenAL Soft audio control.
+ * Always sets `ALSOFT_DRIVERS=null` and clears `ALSOFT_WAVE_OUT` and `MARROW_CAPTURE_AUDIO`
+ * unless `recordAudioPath` is explicitly provided, in which case it sets
+ * `ALSOFT_DRIVERS=wave` and `ALSOFT_WAVE_OUT=<resolved path>`.
+ */
+export function buildAudioEnv(
+  recordAudioPath: string | null | undefined,
+  baseEnv: Record<string, string | undefined> = process.env,
+): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const [k, v] of Object.entries(baseEnv)) {
+    if (v !== undefined) env[k] = v;
+  }
+  delete env.MARROW_CAPTURE_AUDIO;
+  delete env.ALSOFT_WAVE_OUT;
+  if (recordAudioPath && recordAudioPath.trim().length > 0) {
+    env.ALSOFT_DRIVERS = "wave";
+    env.ALSOFT_WAVE_OUT = resolve(recordAudioPath);
+  } else {
+    env.ALSOFT_DRIVERS = "null";
+  }
+  return env;
+}
+
+export function buildJvmArgs(
+  ver: McVersion,
+  gameDir: string,
+  nativesDir: string,
+  opts: Pick<DriverOptions, "agentJar" | "agentCore" | "mvmapPath" | "mcptPath" | "marrowDll" | "clotPath" | "headless">,
+): string[] {
+  const agentCore = isAgentCoreEnabled(opts);
+  const agentJar = resolveAgentJar(opts);
+  const jvmArgs: string[] = [
+    "-Xms1G",
+    "-Xmx4G",
+    `-Djava.library.path=${nativesDir}`,
+    `-Dorg.lwjgl.librarypath=${nativesDir}`,
+    `-javaagent:${resolve(agentJar)}`,
+  ];
+  if (ver !== "1.7.10") {
+    jvmArgs.push("--enable-native-access=ALL-UNNAMED");
+  }
+  jvmArgs.push(
+    `-Dmarrow.gamedir=${gameDir}`,
+    "-Dmarrow.agent=true",
+  );
+  if (agentCore) {
+    jvmArgs.push(`-Dmarrow.mc=${ver}`);
+  }
+  if (opts.mvmapPath) jvmArgs.push(`-Dmarrow.mvmap=${resolve(opts.mvmapPath)}`);
+  if (opts.mcptPath) jvmArgs.push(`-Dmarrow.mcpt=${resolve(opts.mcptPath)}`);
+  if (opts.marrowDll) jvmArgs.push(`-Dmarrow.dll=${resolve(opts.marrowDll)}`);
+  if (opts.clotPath) jvmArgs.push(`-Dmarrow.clot=${resolve(opts.clotPath)}`);
+  if (opts.headless) jvmArgs.push("-Dmarrow.headless=true");
+  return jvmArgs;
 }
 
 interface PrismRule {
@@ -156,8 +299,10 @@ interface PrismRule {
 interface PrismLibrary {
   name?: string;
   rules?: PrismRule[];
+  natives?: Record<string, string>;
   downloads?: {
     artifact?: { path?: string };
+    classifiers?: Record<string, { path?: string }>;
   };
 }
 
@@ -165,6 +310,7 @@ interface PrismMeta {
   version?: string;
   mainClass?: string;
   assetIndex?: { id?: string };
+  requires?: Array<{ uid?: string; suggests?: string }>;
   mainJar?: PrismLibrary;
   libraries?: PrismLibrary[];
 }
@@ -262,8 +408,39 @@ function buildClasspathCollector(libsDir: string) {
     }
   }
 
+  function nativeClassifierKey(natives: Record<string, string>): string | null {
+    const os = hostOsName();
+    const isArm = process.arch === "arm64";
+    const is32 = process.arch === "ia32" || process.arch === "x32" || process.arch === "arm";
+    const keys = isArm
+      ? [`${os}-arm64`, os]
+      : is32
+        ? [`${os}-32`, `${os}-x86`, os]
+        : [`${os}-64`, os];
+    for (const k of keys) {
+      const raw = natives[k];
+      if (raw) return raw.replace(/\$\{arch\}/g, is32 ? "32" : "64");
+    }
+    return null;
+  }
+
   function addLib(lib: PrismLibrary) {
     if (!ruleAllowsHost(lib.rules)) return;
+    if (lib.natives && lib.name) {
+      const cls = nativeClassifierKey(lib.natives);
+      if (cls) {
+        const cleanCoord = lib.name.split("@")[0]!;
+        const parts = cleanCoord.split(":");
+        const baseCoord = parts.length >= 3 ? `${parts[0]}:${parts[1]}:${parts[2]}` : cleanCoord;
+        const clsRel = lib.downloads?.classifiers?.[cls]?.path ?? mavenRelPath(`${baseCoord}:${cls}`);
+        const clsKey = parts.length >= 2 ? `${parts[0]}:${parts[1]}:${cls}` : null;
+        if (!clsKey || !seenKeys.has(clsKey)) {
+          if (clsKey) seenKeys.add(clsKey);
+          addPath(join(libsDir, ...clsRel.split("/")), true);
+        }
+      }
+      return;
+    }
     const rel = lib.downloads?.artifact?.path ?? (lib.name ? mavenRelPath(lib.name) : null);
     if (!rel) return;
     const label = `${rel} ${lib.name ?? ""}`;
@@ -284,39 +461,39 @@ function resolveMainJar(meta: PrismMeta, libsDir: string): string | null {
   return rel ? join(libsDir, ...rel.split("/")) : null;
 }
 
-export function buildLaunchPlan(ver: "26.1.2" | "1.21.1", opts: DriverOptions): LaunchPlan {
+export function buildLaunchPlan(ver: McVersion, opts: DriverOptions): LaunchPlan {
   const prism = opts.prismDir;
   const libsDir = join(prism, "libraries");
   const assetsDir = join(prism, "assets");
   const metaDir = join(prism, "meta");
-  const javaExe = findJava25(prism, opts.javaExe) ?? "java";
+  const is1710 = ver === "1.7.10";
+  const javaExe = is1710
+    ? (findJava8(prism, opts.javaExe) ?? "java")
+    : (findJava25(prism, opts.javaExe) ?? "java");
   const gameDir = join(TEMP_BASE, `marrow-e2e-${ver}`);
   const nativesDir = join(gameDir, "natives");
 
-  const jvmArgs: string[] = [
-    "-Xms1G",
-    "-Xmx4G",
-    `-Djava.library.path=${nativesDir}`,
-    `-Dorg.lwjgl.librarypath=${nativesDir}`,
-    `-javaagent:${resolve(opts.agentJar)}`,
-    "--enable-native-access=ALL-UNNAMED",
-    `-Dmarrow.gamedir=${gameDir}`,
-    "-Dmarrow.agent=true",
-  ];
-  if (opts.marrowDll) jvmArgs.push(`-Dmarrow.dll=${resolve(opts.marrowDll)}`);
-  if (opts.clotPath) jvmArgs.push(`-Dmarrow.clot=${resolve(opts.clotPath)}`);
-  if (opts.headless) jvmArgs.push("-Dmarrow.headless=true");
+  const jvmArgs = buildJvmArgs(ver, gameDir, nativesDir, opts);
 
-  // Both 26.1.2 and 1.21.1 run under Java 25 LTS with unmodified LWJGL 3.4.1
-  // (LWJGL 3.3.3's ThreadLocalUtil predates JNI_VERSION_24 and crashes on Java 25; BLK-008).
   const col = buildClasspathCollector(libsDir);
-  const lw = readJson<PrismMeta>(join(metaDir, "org.lwjgl3", "3.4.1.json"));
   const mc = readJson<PrismMeta>(join(metaDir, "net.minecraft", `${ver}.json`));
-  for (const l of lw.libraries ?? []) col.addLib(l);
+  if (is1710) {
+    const lwVer = mc.requires?.find((r) => r.uid === "org.lwjgl")?.suggests ?? "2.9.4-nightly-20150209";
+    const lwPath = join(metaDir, "org.lwjgl", `${lwVer}.json`);
+    if (existsSync(lwPath)) {
+      const lw = readJson<PrismMeta>(lwPath);
+      for (const l of lw.libraries ?? []) col.addLib(l);
+    }
+  } else {
+    // Both 26.1.2 and 1.21.1 run under Java 25 LTS with unmodified LWJGL 3.4.1
+    // (LWJGL 3.3.3's ThreadLocalUtil predates JNI_VERSION_24 and crashes on Java 25; BLK-008).
+    const lw = readJson<PrismMeta>(join(metaDir, "org.lwjgl3", "3.4.1.json"));
+    for (const l of lw.libraries ?? []) col.addLib(l);
+  }
   for (const l of mc.libraries ?? []) col.addLib(l);
   const mainJar = resolveMainJar(mc, libsDir);
   if (mainJar) col.addPath(mainJar, false);
-  const assetIndex = mc.assetIndex?.id ?? (ver === "26.1.2" ? "30" : "17");
+  const assetIndex = mc.assetIndex?.id ?? (ver === "26.1.2" ? "30" : ver === "1.21.1" ? "17" : "1.7.10");
 
   return {
     version: ver,
@@ -724,7 +901,9 @@ async function captureKeyframe(
 }
 
 async function runSingleVersion(ver: McVersion, opts: DriverOptions): Promise<McScenarioRow[]> {
-  if (ver === "1.7.10") {
+  const agentCore = isAgentCoreEnabled(opts);
+  const resolvedAgentJar = resolveAgentJar(opts);
+  if (ver === "1.7.10" && !agentCore) {
     return [{
       version: ver,
       scenario: "standalone",
@@ -735,7 +914,7 @@ async function runSingleVersion(ver: McVersion, opts: DriverOptions): Promise<Mc
       mae_pct: null,
       diff_path: null,
       elapsed_ms: 0,
-      detail: "Pure vanilla 1.7.10 standalone host pending (BLK-009)",
+      detail: "Pure vanilla 1.7.10 requires --agent-core (BLK-009)",
     }];
   }
 
@@ -761,16 +940,17 @@ async function runSingleVersion(ver: McVersion, opts: DriverOptions): Promise<Mc
   if (opts.dryRun) {
     const hasProblems =
       plan.missingJars.length > 0 ||
-      !existsSync(opts.agentJar) ||
+      !existsSync(resolvedAgentJar) ||
       !existsSync(plan.javaExe);
     const notes = [
       `cp=${plan.classpath.length}`,
       `native_jars=${plan.nativeJars.length}`,
       `main=${plan.mainClass.split(".").pop()}`,
+      `agent=${basename(resolvedAgentJar)}`,
       `dll=${opts.marrowDll ? basename(opts.marrowDll) : "pending"}`,
     ];
     if (!existsSync(plan.javaExe)) notes.push(`missing_java=${plan.javaExe}`);
-    if (!existsSync(opts.agentJar)) notes.push(`missing_agent=${opts.agentJar}`);
+    if (!existsSync(resolvedAgentJar)) notes.push(`missing_agent=${resolvedAgentJar}`);
     if (plan.missingJars.length > 0) notes.push(`missing_jars=${plan.missingJars.length} (${basename(plan.missingJars[0]!)})`);
     return [{
       version: ver,
@@ -816,26 +996,35 @@ async function runSingleVersion(ver: McVersion, opts: DriverOptions): Promise<Mc
     }];
   }
 
+  const explicitAudio = opts.recordAudio;
+  const envAudio = explicitAudio === undefined ? process.env.MARROW_CAPTURE_AUDIO?.trim() : undefined;
+  const audioWav =
+    explicitAudio === true
+      ? join(TEMP_BASE, `marrow-e2e-${ver}-audio.wav`)
+      : typeof explicitAudio === "string" && explicitAudio.trim().length > 0
+        ? resolve(explicitAudio)
+        : explicitAudio === false
+          ? null
+          : envAudio && envAudio.length > 0
+            ? resolve(envAudio)
+            : null;
+  if (audioWav) {
+    mkdirSync(dirname(audioWav), { recursive: true });
+  }
+
   // Prepare isolated temp gameDir (PrismLauncher stays strictly read-only)
   rmSync(plan.gameDir, { recursive: true, force: true });
   mkdirSync(plan.nativesDir, { recursive: true });
   for (const nj of plan.nativeJars) extractNativesFromZip(nj, plan.nativesDir);
   writeFileSync(
     join(plan.gameDir, "options.txt"),
-    [
-      "pauseOnLostFocus:false",
-      "enableVsync:false",
-      "maxFps:260",
-      `soundCategory_master:${process.env.MARROW_CAPTURE_AUDIO ? "1.0" : "0.0"}`,
-      "soundCategory_music:0.0",
-      "narrator:0",
-      "skipMultiplayerWarning:true",
-      "onboardAccessibility:false",
-      "tutorialStep:none",
-      "renderDistance:8",
-      "guiScale:2",
-      "",
-    ].join("\n"),
+    buildOptionsTxt({
+      version: ver,
+      recordAudio: audioWav !== null,
+      guiScale: 2,
+      renderDistance: 8,
+      maxFps: 260,
+    }),
     "ascii"
   );
 
@@ -852,13 +1041,8 @@ async function runSingleVersion(ver: McVersion, opts: DriverOptions): Promise<Mc
   ];
 
   const tLaunch = performance.now();
-  const audioEnv: Record<string, string> = opts.headless
-    ? process.env.MARROW_CAPTURE_AUDIO
-      ? { ALSOFT_DRIVERS: "wave", ALSOFT_WAVE_OUT: process.env.MARROW_CAPTURE_AUDIO }
-      : { ALSOFT_DRIVERS: "null" }
-    : {};
   const proc = Bun.spawn(cmd, {
-    env: { ...process.env, ...audioEnv },
+    env: buildAudioEnv(audioWav, process.env),
     cwd: plan.gameDir,
     stdout: Bun.file(stdoutLog),
     stderr: Bun.file(stderrLog),
@@ -1113,7 +1297,12 @@ if (import.meta.main) {
   let dryRun = false;
   let marrowDll: string | null = null;
   let clotPath: string | null = null;
-  let agentJar = defaultAgentJar();
+  let agentCore: boolean | undefined = undefined;
+  let agentJarExplicit = false;
+  let agentJar = defaultAgentJar(isAgentCoreEnabled());
+  let mvmapPath: string | null = null;
+  let mcptPath: string | null = null;
+  let recordAudio: string | boolean | undefined = undefined;
   let javaExe: string | null = null;
   let prismDir = DEFAULT_PRISM_DIR;
   let requireRuntime = false;
@@ -1134,8 +1323,37 @@ if (import.meta.main) {
     else if (a === "--dry-run") dryRun = true;
     else if ((a === "--marrow-dll" || a === "--dll") && args[i + 1]) marrowDll = args[++i]!;
     else if (a === "--clot" && args[i + 1]) clotPath = args[++i]!;
-    else if (a === "--agent-jar" && args[i + 1]) agentJar = args[++i]!;
-    else if (a === "--java" && args[i + 1]) javaExe = args[++i]!;
+    else if (a === "--agent-core") {
+      agentCore = true;
+      if (!agentJarExplicit) agentJar = defaultAgentJar(true);
+    } else if (a === "--no-agent-core") {
+      agentCore = false;
+      if (!agentJarExplicit) agentJar = defaultAgentJar(false);
+    } else if (a === "--agent-jar" && args[i + 1]) {
+      agentJar = args[++i]!;
+      agentJarExplicit = true;
+    } else if (a.startsWith("--agent-jar=")) {
+      agentJar = a.slice("--agent-jar=".length);
+      agentJarExplicit = true;
+    } else if (a === "--mvmap" && args[i + 1]) mvmapPath = args[++i]!;
+    else if (a.startsWith("--mvmap=")) mvmapPath = a.slice("--mvmap=".length);
+    else if (a === "--mcpt" && args[i + 1]) mcptPath = args[++i]!;
+    else if (a.startsWith("--mcpt=")) mcptPath = a.slice("--mcpt=".length);
+    else if (a === "--record-audio") {
+      const next = args[i + 1];
+      if (next && !next.startsWith("--")) {
+        recordAudio = resolve(next);
+        i++;
+      } else {
+        recordAudio = true;
+      }
+    } else if (a.startsWith("--record-audio=")) {
+      const wav = a.slice("--record-audio=".length).trim();
+      if (!wav) throw new Error("Missing path after --record-audio=");
+      recordAudio = resolve(wav);
+    } else if (a === "--no-record-audio") {
+      recordAudio = false;
+    } else if (a === "--java" && args[i + 1]) javaExe = args[++i]!;
     else if (a === "--prism" && args[i + 1]) prismDir = args[++i]!;
     else if (a === "--require-runtime") requireRuntime = true;
     else if (a === "--keep-temp") keepTemp = true;
@@ -1156,6 +1374,10 @@ if (import.meta.main) {
     marrowDll: resolvedDll,
     clotPath,
     agentJar,
+    agentCore,
+    mvmapPath,
+    mcptPath,
+    recordAudio,
     javaExe,
     prismDir,
     requireRuntime,

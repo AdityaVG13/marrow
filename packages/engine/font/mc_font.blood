@@ -1111,15 +1111,70 @@ priv fn parse_provider(c: std.json.Cursor) -> McFontProvider fails { McFontError
     fail .UnknownProviderType
 }
 
-/// Strictly parses a Minecraft `assets/minecraft/font/*.json` document using `std.json.Cursor`.
-///
-/// Validates RFC 8259 syntax, rejects trailing non-whitespace tokens, duplicate fields, unknown
-/// provider types, invalid numeric ranges, and ragged `bitmap` `chars` rows. Decodes full UTF-8,
-/// `\uXXXX` escapes, UTF-16 surrogate pairs, and `\u0000` empty bitmap slots.
-pub fn parse_mc_font_json(src: [u8]) -> McFontDef fails { McFontError } {
-    let chk: std.json.Cursor = std.json.Cursor.new(src)
-    try { chk.skip_value()? } catch { std.json.Bad { .. } => fail .InvalidJson }
-    if !chk.at_end() {
+priv fn is_json_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn strip_trailing_commas(src: [u8]) -> Option<Vec<u8>> {
+    let n: u64 = src.len()
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let in_str: bool = false
+    let escaped: bool = false
+    let last_sig: u8 = 0u8
+    let changed: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = src[i]
+        if in_str {
+            out.push(b)
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_str = false
+                last_sig = '"'
+            }
+            i += 1u64
+            continue
+        }
+        if b == '"' {
+            in_str = true
+            out.push(b)
+            i += 1u64
+            continue
+        }
+        if is_json_ws(b) {
+            out.push(b)
+            i += 1u64
+            continue
+        }
+        if b == ','
+            && last_sig != 0u8
+            && last_sig != '['
+            && last_sig != '{'
+            && last_sig != ','
+            && last_sig != ':'
+        {
+            let j: u64 = i + 1u64
+            while j < n && is_json_ws(src[j]) {
+                j += 1u64
+            }
+            if j < n && (src[j] == ']' || src[j] == '}') {
+                changed = true
+                i += 1u64
+                continue
+            }
+        }
+        out.push(b)
+        last_sig = b
+        i += 1u64
+    }
+    if changed { .Some(move out) } else { .None }
+}
+
+priv fn parse_mc_font_json_inner(src: [u8], at_end: bool) -> McFontDef fails { McFontError } {
+    if !at_end {
         fail .TrailingData
     }
     let root: std.json.Cursor = std.json.Cursor.new(src)
@@ -1165,6 +1220,33 @@ pub fn parse_mc_font_json(src: [u8]) -> McFontDef fails { McFontError } {
         fail .MissingField
     }
     McFontDef { providers: move providers }
+}
+
+/// Parses a Minecraft `assets/minecraft/font/*.json` document using `std.json.Cursor`.
+///
+/// Validates RFC 8259 syntax (also accepting trailing commas immediately before `]` or `}` outside
+/// strings when preceded by a value, matching Minecraft's lenient Gson loader for vanilla 1.21.1
+/// `include/unifont.json`), rejects trailing non-whitespace tokens, duplicate fields, unknown
+/// provider types, invalid numeric ranges, and ragged `bitmap` `chars` rows. Decodes full UTF-8,
+/// `\uXXXX` escapes, UTF-16 surrogate pairs, and `\u0000` empty bitmap slots.
+pub fn parse_mc_font_json(src: [u8]) -> McFontDef fails { McFontError } {
+    let chk: std.json.Cursor = std.json.Cursor.new(src)
+    let strict_ok: bool = try {
+        chk.skip_value()?
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if strict_ok {
+        return parse_mc_font_json_inner(src, chk.at_end())?
+    }
+    let .Some(cleaned) = strip_trailing_commas(src) else {
+        fail .InvalidJson
+    }
+    let clean_view: [u8] = cleaned.view_of()
+    let chk2: std.json.Cursor = std.json.Cursor.new(clean_view)
+    try { chk2.skip_value()? } catch { std.json.Bad { .. } => fail .InvalidJson }
+    parse_mc_font_json_inner(clean_view, chk2.at_end())?
 }
 
 priv fn clone_u32_vec(xs: Vec<u32>) -> Vec<u32> {
@@ -1341,14 +1423,23 @@ pub fn actual_glyph_width(
     if cx0 >= sw {
         return 0i32
     }
-    let max_cols: u64 = if cx0 + cw > sw { sw - cx0 } else { cw }
     let avail: u64 = rgba.len()
+    if avail < 4u64 {
+        return 0i32
+    }
     let row_stride: u64 = sw * 4u64
+    let max_row: u64 = (avail - 1u64) / row_stride
+    if cy0 > max_row {
+        return 0i32
+    }
+    let avail_rows: u64 = max_row - cy0 + 1u64
+    let max_rows: u64 = if ch < avail_rows { ch } else { avail_rows }
+    let max_cols: u64 = if cx0 + cw > sw { sw - cx0 } else { cw }
     let col_rem: u64 = max_cols
     while col_rem > 0u64 {
         let col: u64 = col_rem - 1u64
         let px: u64 = cx0 + col
-        for row in 0u64..ch {
+        for row in 0u64..max_rows {
             let py: u64 = cy0 + row
             let alpha_off: u64 = py * row_stride + px * 4u64 + 3u64
             if alpha_off < avail && rgba[alpha_off] > 0u8 {
@@ -1973,7 +2064,13 @@ pub fn ingest_bitmap_sheet(
     sheet_w: i32,
     sheet_h: i32,
 ) -> u32 fails { McFontError } {
-    if provider.rows == 0u32 || provider.cols == 0u32 || sheet_w <= 0i32 || sheet_h <= 0i32 {
+    if provider.rows == 0u32
+        || provider.cols == 0u32
+        || provider.rows > 2147483647u32
+        || provider.cols > 2147483647u32
+        || sheet_w <= 0i32
+        || sheet_h <= 0i32
+    {
         fail .InvalidValue
     }
     let rows_i: i32 = provider.rows.to_i32()

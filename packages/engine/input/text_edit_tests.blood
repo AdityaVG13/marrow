@@ -732,3 +732,84 @@ test "text_edit_and_registry_zero_alloc_hot_paths" {
     let res: u64 = te_test_zero_alloc_kernel(mut t, mut reg)
     assert res > 0u64
 }
+
+test "text_edit_combining_marks_zwj_emoji_multiline_empty_and_slot_edge_cases" {
+    // Empty buffer shortcuts and movements are all no-ops that preserve invariants.
+    let empty: TextEditController = TextEditController.new()
+    assert TextEditController.on_key(mut empty, KEY_LEFT, MOD_NONE) == TextEditAction.None
+    assert TextEditController.on_key(mut empty, KEY_RIGHT, MOD_NONE) == TextEditAction.None
+    assert TextEditController.on_key(mut empty, KEY_HOME, MOD_NONE) == TextEditAction.None
+    assert TextEditController.on_key(mut empty, KEY_END, MOD_NONE) == TextEditAction.None
+    assert TextEditController.on_key(mut empty, KEY_LEFT, MOD_CTRL) == TextEditAction.None
+    assert TextEditController.on_key(mut empty, KEY_RIGHT, MOD_CTRL) == TextEditAction.None
+    assert TextEditController.on_key(mut empty, KEY_BACKSPACE, MOD_NONE) == TextEditAction.None
+    assert TextEditController.on_key(mut empty, KEY_DELETE, MOD_NONE) == TextEditAction.None
+    assert TextEditController.on_key(mut empty, KEY_A, MOD_CTRL) == TextEditAction.None
+    assert TextEditController.on_key(mut empty, KEY_C, MOD_CTRL) == TextEditAction.None
+    assert TextEditController.on_key(mut empty, KEY_X, MOD_CTRL) == TextEditAction.None
+    assert TextEditController.on_key(mut empty, KEY_V, MOD_CTRL) == TextEditAction.RequestPaste
+    assert TextEditController.on_key(mut empty, KEY_Z, MOD_CTRL) == TextEditAction.None
+    assert TextEditController.on_key(mut empty, KEY_Y, MOD_CTRL) == TextEditAction.None
+    te_test_assert_invariants(empty)
+
+    // Decomposed combining mark (e + U+0301) and ZWJ emoji + variation selector stay valid UTF-8.
+    let t: TextEditController = TextEditController.new()
+    TextEditController.set_text(mut t, "e\u{0301}\u{2764}\u{FE0F}\u{1F468}\u{200D}\u{1F469}")
+    te_test_assert_invariants(t)
+    assert TextEditController.cursor_char_index(t) == 7u64
+    let _: TextEditAction = TextEditController.on_key(mut t, KEY_BACKSPACE, MOD_NONE)
+    assert TextEditController.text(t) == "e\u{0301}\u{2764}\u{FE0F}\u{1F468}\u{200D}"
+    te_test_assert_invariants(t)
+    assert TextEditController.on_key(mut t, KEY_Z, MOD_CTRL) == TextEditAction.Changed
+    assert TextEditController.text(t) == "e\u{0301}\u{2764}\u{FE0F}\u{1F468}\u{200D}\u{1F469}"
+    assert TextEditController.on_key(mut t, KEY_HOME, MOD_NONE) == TextEditAction.None
+    assert TextEditController.on_key(mut t, KEY_RIGHT, MOD_NONE) == TextEditAction.None
+    assert TextEditController.on_key(mut t, KEY_DELETE, MOD_NONE) == TextEditAction.Changed
+    assert TextEditController.text(t) == "e\u{2764}\u{FE0F}\u{1F468}\u{200D}\u{1F469}"
+    te_test_assert_invariants(t)
+
+    // Multiline Home/End stay on current line; Ctrl+Home/Ctrl+End jump document; Enter inserts newline.
+    let ml: TextEditController = TextEditController.with_limits(64u32, 64u32, false)
+    assert TextEditController.paste(mut ml, "aa\r\nbb\ncc")
+    assert TextEditController.text(ml) == "aa\nbb\ncc"
+    TextEditController.move_cursor_to_char(mut ml, 4u64)
+    let _1: TextEditAction = TextEditController.on_key(mut ml, KEY_HOME, MOD_NONE)
+    assert ml.cursor == 3u64
+    let _2: TextEditAction = TextEditController.on_key(mut ml, KEY_END, MOD_NONE)
+    assert ml.cursor == 5u64
+    let _3: TextEditAction = TextEditController.on_key(mut ml, KEY_HOME, MOD_CTRL)
+    assert ml.cursor == 0u64
+    let _4: TextEditAction = TextEditController.on_key(mut ml, KEY_END, MOD_CTRL)
+    assert ml.cursor == 8u64
+    assert TextEditController.on_key(mut ml, KEY_ENTER, MOD_NONE) == TextEditAction.Changed
+    assert TextEditController.text(ml) == "aa\nbb\ncc\n"
+
+    // Zero limits and selection replacement right at exact max_bytes / max_chars.
+    let lim: TextEditController = TextEditController.with_limits(5u32, 3u32, true)
+    assert TextEditController.paste(mut lim, "ab")
+    assert !TextEditController.on_char(mut lim, 0x1F525u32)
+    let _5: TextEditAction = TextEditController.on_key(mut lim, KEY_LEFT, MOD_SHIFT)
+    assert TextEditController.on_char(mut lim, 0x1F525u32)
+    assert TextEditController.text(lim) == "a\u{1F525}"
+    // Shrunk limit externally never underflows.
+    lim.max_bytes = 2u32
+    assert !TextEditController.on_char(mut lim, 0x78u32)
+
+    // SlotGesture negative cursor_amt, backwards clock, exact DOUBLE_TAP_MS boundary, triple-click, outside drop.
+    let g: SlotGesture = SlotGesture.new()
+    SlotGesture.on_mouse_down(mut g, 3u32, MOUSE_BTN_LEFT, MOD_NONE, -5i64)
+    assert g.cursor_amt == 0i64 && !g.dragging
+    assert SlotGesture.on_mouse_up_at(mut g, 500u64).kind == SlotActionKind.PickupAll
+    SlotGesture.on_mouse_down(mut g, 3u32, MOUSE_BTN_LEFT, MOD_NONE, 1i64)
+    assert SlotGesture.on_mouse_up_at(mut g, 400u64).kind == SlotActionKind.PlaceAll
+    SlotGesture.on_mouse_down(mut g, 3u32, MOUSE_BTN_LEFT, MOD_NONE, 1i64)
+    assert SlotGesture.on_mouse_up_at(mut g, 400u64 + DOUBLE_TAP_MS).kind == SlotActionKind.PickupAllMatching
+    SlotGesture.on_mouse_down(mut g, 3u32, MOUSE_BTN_LEFT, MOD_NONE, 1i64)
+    assert SlotGesture.on_mouse_up_at(mut g, 400u64 + DOUBLE_TAP_MS + 10u64).kind == SlotActionKind.PlaceAll
+    // EvenSplit with cursor_amt < slot_count conserves items (per_slot=0, remainder=2).
+    SlotGesture.on_mouse_down(mut g, 0u32, MOUSE_BTN_LEFT, MOD_NONE, 2i64)
+    assert SlotGesture.on_hover(mut g, 1u32, 36u32)
+    assert SlotGesture.on_hover(mut g, 2u32, 36u32)
+    let small: SlotAction = SlotGesture.on_mouse_up(mut g)
+    assert small.valid && small.kind == SlotActionKind.QuickCraft && small.per_slot == 0i64 && small.remainder == 2i64
+}

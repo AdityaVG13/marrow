@@ -375,7 +375,7 @@ pub fn ogg_read_page_header(raw: [u8], offset: u64) -> OggPageHeader fails { Ogg
     }
 }
 
-priv fn ogg_p_verify_stream_err(raw: [u8]) fails { OggError } {
+priv fn ogg_p_verify_stream_err(raw: [u8], vorbis_granules: bool) fails { OggError } {
     if raw.len() == 0u64 {
         fail OggError.Truncated
     }
@@ -386,6 +386,8 @@ priv fn ogg_p_verify_stream_err(raw: [u8]) fails { OggError } {
     let seq_wrapped: bool = false
     let prev_continued: bool = false
     let saw_eos: bool = false
+    let has_last_gran: bool = false
+    let last_gran: i64 = 0i64
 
     while offset < raw.len() {
         if saw_eos || seq_wrapped {
@@ -408,15 +410,41 @@ priv fn ogg_p_verify_stream_err(raw: [u8]) fails { OggError } {
             }
         }
 
-        if hdr.page_segments > 0u8 {
-            let last_lace: u8 = raw[offset + OGG_PAGE_HEADER_MIN_BYTES + hdr.page_segments.to_u64() - 1u64]
+        let seg_count: u64 = hdr.page_segments.to_u64()
+        let finished_any: bool = false
+        if seg_count > 0u64 {
+            let seg_off: u64 = offset + OGG_PAGE_HEADER_MIN_BYTES
+            let last_lace: u8 = raw[seg_off + seg_count - 1u64]
             prev_continued = last_lace == OGG_MAX_LACE_VALUE
+            if vorbis_granules {
+                for i in 0..seg_count {
+                    if raw[seg_off + i] < OGG_MAX_LACE_VALUE {
+                        finished_any = true
+                        break
+                    }
+                }
+            }
         }
         if has_eos {
             if prev_continued {
                 fail OggError.Truncated
             }
             saw_eos = true
+        }
+        if vorbis_granules {
+            if hdr.granule_pos < -1i64 {
+                fail OggError.BadSequence
+            }
+            if !finished_any && hdr.granule_pos != -1i64 {
+                fail OggError.BadSequence
+            }
+            if hdr.granule_pos >= 0i64 {
+                if has_last_gran && hdr.granule_pos < last_gran {
+                    fail OggError.BadSequence
+                }
+                last_gran = hdr.granule_pos
+                has_last_gran = true
+            }
         }
         if expected_seq == std.u32.MAX {
             seq_wrapped = true
@@ -437,7 +465,7 @@ priv fn ogg_p_verify_stream_err(raw: [u8]) fails { OggError } {
 /// final page with no trailing bytes or unfinished packets.
 pub fn ogg_verify_stream(raw: [u8]) -> bool {
     try {
-        ogg_p_verify_stream_err(raw)?
+        ogg_p_verify_stream_err(raw, false)?
         true
     } catch {
         OggError.Truncated => false,
@@ -515,6 +543,9 @@ priv fn ogg_p_copy_bos_prefix(raw: [u8], mut dst: [u8; 31]) -> u64 fails { OggEr
             if lace < OGG_MAX_LACE_VALUE {
                 return total_len
             }
+        }
+        if (hdr.flags & OGG_FLAG_EOS) != 0u8 {
+            fail OggError.Truncated
         }
         if expected_seq == std.u32.MAX {
             fail OggError.BadSequence
@@ -791,7 +822,7 @@ pub fn ogg_vorbis_verify(raw: [u8]) -> VorbisIdent fails { OggError } {
     if ogg_is_riff_wave(raw) {
         fail OggError.WavNotSupportedByMinecraft
     }
-    ogg_p_verify_stream_err(raw)?
+    ogg_p_verify_stream_err(raw, true)?
 
     let pkt_idx: u8 = 0u8
     let p0_buf: [u8; 31] = [0u8; 31]
@@ -844,17 +875,29 @@ pub fn ogg_vorbis_verify(raw: [u8]) -> VorbisIdent fails { OggError } {
                     if p0_len != VORBIS_IDENT_BYTES {
                         fail OggError.InvalidVorbisIdent
                     }
-                    // Vorbis I requires the identification header to stand alone on page 0.
-                    if hdr.page_seq != 0u32 || i + 1u64 != hdr.page_segments.to_u64() {
+                    // Vorbis I Section A.2: identification header stands alone on page 0 with granule_pos 0.
+                    if hdr.page_seq != 0u32
+                        || i + 1u64 != hdr.page_segments.to_u64()
+                        || hdr.granule_pos != 0i64
+                    {
                         fail OggError.InvalidVorbisIdent
                     }
                     ident_out = .Some(parse_vorbis_ident(p0_buf[0..VORBIS_IDENT_BYTES])?)
                 } else if pkt_idx == 1u8 {
-                    if comment_p.failed || comment_p.state != 7u8 || !comment_p.framing_ok {
+                    if comment_p.failed
+                        || comment_p.state != 7u8
+                        || !comment_p.framing_ok
+                        || (hdr.granule_pos != 0i64 && hdr.granule_pos != -1i64)
+                    {
                         fail OggError.InvalidVorbisIdent
                     }
                 } else if pkt_idx == 2u8 {
-                    if p2_len <= 7u64 || !ogg_p_has_vorbis_tag(p2_tag, VORBIS_PACKET_SETUP) {
+                    // Vorbis I Section A.2: setup header finishes its page with granule_pos 0.
+                    if p2_len <= 7u64
+                        || !ogg_p_has_vorbis_tag(p2_tag, VORBIS_PACKET_SETUP)
+                        || i + 1u64 != hdr.page_segments.to_u64()
+                        || hdr.granule_pos != 0i64
+                    {
                         fail OggError.InvalidVorbisIdent
                     }
                 }

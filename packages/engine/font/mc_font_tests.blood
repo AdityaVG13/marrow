@@ -702,3 +702,112 @@ test "ingest_unihex_line packs trimmed glyphs respects overrides and first provi
         assert false
     }
 }
+
+test "trailing commas match minecraft 1.21.1 unifont while rejecting empty comma slots" {
+    // Mirrors vanilla Minecraft 1.21.1 asset index 17 `include/unifont.json` trailing comma in `__ranges`.
+    let uni_121: str = r#"{
+        "providers": [
+            {
+                "type": "unihex",
+                "hex_file": "minecraft:font/unifont.zip",
+                "size_overrides": [
+                    {
+                        "__ranges": [
+                            "Hangul Syllables",
+                        ],
+                        "from": "\uAC00",
+                        "to": "\uD7AF",
+                        "left": 1,
+                        "right": 15,
+                    },
+                ],
+            },
+        ],
+    }"#
+    let def: McFontDef = parse_mc_font_json(uni_121)?
+    assert def.providers.len() == 1u64
+    match def.providers[0u64].kind {
+        .Unihex(up) => {
+            assert up.size_overrides.len() == 1u64
+            assert up.size_overrides[0u64].from == 0xAC00u32 && up.size_overrides[0u64].to == 0xD7AFu32
+            assert up.size_overrides[0u64].left == 1u8 && up.size_overrides[0u64].right == 15u8
+        },
+        _ => assert false,
+    }
+
+    // Commas inside strings (and trailing escaped backslashes before closing quote) stay intact.
+    let str_comma: str = r#"{"providers":[{"type":"space","advances":{",":2,"\\":6,}},],"__note":"a,\\",}"#
+    let sdef: McFontDef = parse_mc_font_json(str_comma)?
+    assert sdef.providers.len() == 1u64
+    match sdef.providers[0u64].kind {
+        .Space(sp) => {
+            assert sp.advances.len() == 2u64
+            assert sp.advances[0u64].codepoint == 0x2Cu32 && sp.advances[0u64].advance == 2.0f32
+            assert sp.advances[1u64].codepoint == 0x5Cu32 && sp.advances[1u64].advance == 6.0f32
+        },
+        _ => assert false,
+    }
+
+    // Malformed comma placements and trailing tokens after trailing-comma JSON remain rejected.
+    t_check_err(r#"{"providers":[,]}"#, .InvalidJson)
+    t_check_err(r#"{"providers":[{,}]}"#, .InvalidJson)
+    t_check_err(r#"{"providers":[{"type":"space","advances":{},,}]}"#, .InvalidJson)
+    t_check_err(r#"{"providers":[{"type":"space","advances":,}]}"#, .InvalidJson)
+    t_check_err(r#"{"providers":[{"type":"space","advances":{}},]} extra"#, .TrailingData)
+    t_check_err(r#"{"providers":[1,"#, .InvalidJson)
+}
+
+test "actual_glyph_width overflow guard ingest bounds and negative space advance clamp" {
+    let tiny: [u8; 4] = [255u8, 255u8, 255u8, 255u8]
+    // Extreme dimensions would overflow `py * row_stride` without clamping to available rows.
+    assert actual_glyph_width(tiny, 2147483647i32, 0i32, 2147483647i32, 16i32, 2147483647i32) == 0i32
+    assert actual_glyph_width(tiny, 128i32, 0i32, 1000i32, 8i32, 8i32) == 0i32
+    assert actual_glyph_width(tiny[0u64..3u64], 1i32, 0i32, 0i32, 1i32, 1i32) == 0i32
+    assert actual_glyph_width(tiny, 1i32, 0i32, 0i32, 1i32, 1i32) == 1i32
+
+    // Manually constructed BitmapProvider with rows > i32::MAX fails cleanly without wrapping negative.
+    let atlas: FontAtlasPages = new_font_atlas_pages()
+    let bad_bp: BitmapProvider = BitmapProvider {
+        file: "minecraft:font/ascii.png",
+        ascent: 7i32,
+        height: 8i32,
+        rows: 0x8000_0001u32,
+        cols: 1u32,
+        codepoints: Vec.new<u32>(),
+    }
+    let bad_res: bool = try {
+        let _ = ingest_bitmap_sheet(mut atlas, bad_bp, tiny, 8i32, 8i32)?
+        false
+    } catch {
+        McFontError.InvalidValue => true,
+        _ => ?,
+    }
+    assert bad_res
+
+    // Truncated sheet RGBA buffer fails cleanly with TruncatedBitmap.
+    let trunc_bp: BitmapProvider = BitmapProvider {
+        file: "minecraft:font/ascii.png",
+        ascent: 7i32,
+        height: 8i32,
+        rows: 1u32,
+        cols: 1u32,
+        codepoints: [65u32],
+    }
+    let trunc_res: bool = try {
+        let _ = ingest_bitmap_sheet(mut atlas, trunc_bp, tiny, 8i32, 8i32)?
+        false
+    } catch {
+        McFontError.TruncatedBitmap => true,
+        _ => ?,
+    }
+    assert trunc_res
+
+    // Negative and fractional space advances clamp to u16 >= 0 in the atlas while raw f32 stays signed.
+    let fs: FontSystem = new_font_system()
+    font_system_load_json(mut fs, "default", r#"{"providers":[{"type":"space","advances":{"\uE001":-4.5,"\uE002":0,"\uE003":3.6}}]}"#)?
+    font_system_resolve(mut fs, "default")?
+    font_system_apply_spaces(mut fs)?
+    if lookup_glyph(fs.atlas, 0xE001u32) is .Some(g1) { assert g1.advance == 0u16 } else { assert false }
+    if lookup_glyph(fs.atlas, 0xE002u32) is .Some(g2) { assert g2.advance == 0u16 } else { assert false }
+    if lookup_glyph(fs.atlas, 0xE003u32) is .Some(g3) { assert g3.advance == 4u16 } else { assert false }
+}
