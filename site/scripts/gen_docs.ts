@@ -208,6 +208,11 @@ function numOrNull(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
+function nonNegNumOrNull(value: unknown): number | null {
+  const n = numOrNull(value);
+  return n !== null && n >= 0 ? (n === 0 ? 0 : n) : null;
+}
+
 function strOrNull(value: unknown): string | null {
   return typeof value === "string" ? value : null;
 }
@@ -675,8 +680,15 @@ async function main() {
   try {
     const glob = new Bun.Glob("*.json");
     for await (const file of glob.scan({ cwd: receiptsDir })) {
-      const raw = await Bun.file(join(receiptsDir, file)).text();
-      const parsed = JSON.parse(raw) as Record<string, any>;
+      let parsed: Record<string, any>;
+      try {
+        const raw = await Bun.file(join(receiptsDir, file)).text();
+        parsed = JSON.parse(raw) as Record<string, any>;
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        console.warn(`[gen:docs] skipping unreadable or invalid receipt ${file}: ${detail}`);
+        continue;
+      }
       byFile.set(file, parsed);
       receiptIndex.push({
         file,
@@ -685,10 +697,10 @@ async function main() {
         status: strOrNull(parsed?.status),
       });
     }
-    receiptIndex.sort((a, b) => a.file.localeCompare(b.file));
   } catch {
     // No receipts directory yet.
   }
+  receiptIndex.sort((a, b) => a.file.localeCompare(b.file));
 
   const m200 = byFile.get("marrow_200mod.json");
   const bs = byFile.get("bundle_sizes.json");
@@ -793,9 +805,9 @@ async function main() {
       : null,
     java10k: j10k
       ? {
-          avgUs: numOrNull(j10kHashMap?.avg_us_per_tick),
-          p95Us: numOrNull(j10kHashMap?.p95_us),
-          directRefAvgUs: numOrNull(j10kDirect?.avg_us_per_tick),
+          avgUs: nonNegNumOrNull(j10kHashMap?.avg_us_per_tick),
+          p95Us: nonNegNumOrNull(j10kHashMap?.p95_us),
+          directRefAvgUs: nonNegNumOrNull(j10kDirect?.avg_us_per_tick),
           bytesAllocatedPerTick: numOrNull(j10kHashMap?.bytes_allocated_per_tick),
         }
       : null,

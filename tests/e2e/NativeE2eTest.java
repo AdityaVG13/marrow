@@ -2249,14 +2249,21 @@ public final class NativeE2eTest {
 
     private static void deleteTreeWithRetry(Path dir) {
         if (dir == null) return;
-        for (int attempt = 0; attempt < 40; attempt++) {
-            deleteTree(dir);
-            if (!Files.exists(dir, LinkOption.NOFOLLOW_LINKS)) return;
-            try {
-                Thread.sleep(25L);
-            } catch (InterruptedException ie) {
+        boolean interrupted = Thread.interrupted();
+        try {
+            for (int attempt = 0; attempt < 40; attempt++) {
+                deleteTree(dir);
+                if (!Files.exists(dir, LinkOption.NOFOLLOW_LINKS)) return;
+                if (attempt + 1 == 40) return;
+                try {
+                    Thread.sleep(25L);
+                } catch (InterruptedException ie) {
+                    interrupted = true;
+                }
+            }
+        } finally {
+            if (interrupted) {
                 Thread.currentThread().interrupt();
-                return;
             }
         }
     }

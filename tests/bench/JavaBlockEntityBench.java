@@ -571,7 +571,22 @@ public final class JavaBlockEntityBench {
             return true;
         }
         Path realCwd = resolveDestination(Path.of(""));
-        return !realCwd.equals(cwd) && matchesReservedInAncestors(outPath, resolved, realCwd);
+        if (!realCwd.equals(cwd) && matchesReservedInAncestors(outPath, resolved, realCwd)) {
+            return true;
+        }
+        Path absParent = abs.getParent();
+        if (absParent != null
+                && !absParent.equals(cwd)
+                && !absParent.equals(realCwd)
+                && matchesReservedInAncestors(outPath, resolved, absParent)) {
+            return true;
+        }
+        Path resolvedParent = resolved.getParent();
+        return resolvedParent != null
+                && !resolvedParent.equals(cwd)
+                && !resolvedParent.equals(realCwd)
+                && !resolvedParent.equals(absParent)
+                && matchesReservedInAncestors(outPath, resolved, resolvedParent);
     }
 
     static String statsToJson(RunStats s, String indent) {
@@ -634,7 +649,7 @@ public final class JavaBlockEntityBench {
                 case "--out" -> {
                     String rawOut = requireArg(args, ++i, flag);
                     if (rawOut.isBlank()) throw new IllegalArgumentException("--out must not be blank");
-                    outPath = Path.of(rawOut).normalize();
+                    outPath = Path.of(rawOut);
                 }
                 default -> throw new IllegalArgumentException("Unknown argument: " + flag);
             }
