@@ -190,6 +190,32 @@ pub struct UpgradedPass {
     pub uniform_bindings: Vec<StrippedBinding>
 }
 
+/// Cached Core-profile vertex-stage variant of a concrete geometry pass upgraded for a
+/// consuming stage whose `glsl.GbufferVertexLayout` differs from the backing pass.
+pub struct GeometryLayoutVariant {
+    /// Index of the backing concrete pass inside `CompiledZipPack.passes` and `graph.passes`.
+    pub source_pass_index: u32
+    /// Canonical stage name of the backing concrete pass (for example `"gbuffers_textured_lit"`).
+    pub source_stage: str
+    /// Target vanilla vertex attribute layout used to upgrade `vertex`.
+    pub layout: glsl.GbufferVertexLayout
+    /// Upgraded Core-profile vertex shader stage targeting `layout`.
+    pub vertex: UpgradedStage
+}
+
+/// Resolution result mapping a consuming geometry stage name to its backing concrete pass
+/// index and optional cached `GeometryLayoutVariant` index.
+@derive(Copy, Eq)
+pub struct ResolvedGeometryStage {
+    /// Index of the backing concrete pass inside `CompiledZipPack.passes`.
+    pub source_pass_index: u32
+    /// Index inside `CompiledZipPack.geometry_layout_variants`, or `.None` when the
+    /// backing pass vertex shader already matches `layout`.
+    pub variant_index: Option<u32>
+    /// Canonical `glsl.GbufferVertexLayout` required by the consuming stage.
+    pub layout: glsl.GbufferVertexLayout
+}
+
 /// User-selected profile and option overrides for an external `.zip` shaderpack (`shaderpack.txt`).
 pub struct ShaderPackOptions {
     /// Selected `shaders.properties` profile name (for example `"LOW"`, `"MEDIUM"`, `"HIGH"`, `"ULTRA"`), or empty for defaults.
@@ -372,6 +398,9 @@ pub struct CompiledZipPack {
     pub overrides: Vec<glsl.OptionOverride>
     /// Ordered list of upgraded shader passes ready for `PassGraphRuntime.init`.
     pub passes: Vec<UpgradedPass>
+    /// Deduplicated vertex-stage variants keyed by `(source_pass_index, layout)` for
+    /// inherited geometry stages whose vertex layout differs from their backing pass.
+    pub geometry_layout_variants: Vec<GeometryLayoutVariant>
     /// Total number of shader stages upgraded via `glsl.upgrade_to_core`.
     pub upgraded_stages: u32
     /// Non-fatal diagnostics collected across all upgraded stages.
@@ -485,6 +514,54 @@ priv fn clone_str_vec(xs: Vec<str>) -> Vec<str> {
         i += 1u64
     }
     out
+}
+
+priv fn clone_upgraded_stage(st: UpgradedStage) -> UpgradedStage {
+    let bs: Vec<(str, u32)> = Vec.with_capacity<(str, u32)>(st.bindings.len())
+    let bi: u64 = 0u64
+    while bi < st.bindings.len() {
+        bs.push((st.bindings[bi].0.clone(), st.bindings[bi].1))
+        bi += 1u64
+    }
+    UpgradedStage {
+        stage: st.stage,
+        file_path: st.file_path.clone(),
+        file_table: clone_str_vec(st.file_table),
+        source: st.source.clone(),
+        bindings: move bs,
+        changed: st.changed,
+        warnings: clone_str_vec(st.warnings),
+    }
+}
+
+priv fn pl_find_layout_variant_in(
+    variants: Vec<GeometryLayoutVariant>,
+    source_pass_index: u32,
+    layout: glsl.GbufferVertexLayout,
+) -> Option<u32> {
+    let i: u64 = 0u64
+    while i < variants.len() {
+        if variants[i].source_pass_index == source_pass_index && variants[i].layout == layout {
+            return .Some(i.to_u32())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn pl_has_layout_key(
+    keys: Vec<(u32, glsl.GbufferVertexLayout)>,
+    source_pass_index: u32,
+    layout: glsl.GbufferVertexLayout,
+) -> bool {
+    let i: u64 = 0u64
+    while i < keys.len() {
+        if keys[i].0 == source_pass_index && keys[i].1 == layout {
+            return true
+        }
+        i += 1u64
+    }
+    false
 }
 
 priv fn clone_override_slice(xs: [glsl.OptionOverride]) -> Vec<glsl.OptionOverride> {
@@ -1145,10 +1222,11 @@ priv fn upgrade_one_stage(
     stage: glsl.GlslStage,
     opts: glsl.UpgradeOpts,
     use_stage_layout: bool,
+    layout: glsl.GbufferVertexLayout,
     mut all_warnings: Vec<StageDiagnostic>,
 ) -> Result<UpgradedStage, StageDiagnostic> {
     let res: glsl.UpgradeResult = if use_stage_layout {
-        glsl.upgrade_to_core_for_stage(src, pass_stage, stage, opts)
+        glsl.upgrade_to_core_with_layout(src, stage, opts, layout)
     } else {
         glsl.upgrade_to_core(src, stage, opts)
     }
@@ -3092,6 +3170,11 @@ priv fn upgrade_compiled_graph(
         let v_files: Vec<str> = clone_str_vec(graph.passes[pi].vertex_files)
         let f_files: Vec<str> = clone_str_vec(graph.passes[pi].fragment_files)
         let use_stage_layout: bool = !is_fs
+        let pass_layout: glsl.GbufferVertexLayout = if use_stage_layout {
+            glsl.gbuffer_vertex_layout_for_stage(p_stage)
+        } else {
+            .LegacyGl
+        }
         let v_up: UpgradedStage = match upgrade_one_stage(
             p_stage,
             "vertex",
@@ -3101,6 +3184,7 @@ priv fn upgrade_compiled_graph(
             .Vertex,
             v_opts,
             use_stage_layout,
+            pass_layout,
             mut warnings,
         ) {
             .Ok(u) => move u,
@@ -3117,6 +3201,7 @@ priv fn upgrade_compiled_graph(
             .Fragment,
             f_opts,
             use_stage_layout,
+            pass_layout,
             mut warnings,
         ) {
             .Ok(u) => move u,
@@ -3148,6 +3233,7 @@ priv fn upgrade_compiled_graph(
                 .Geometry,
                 g_opts,
                 use_stage_layout,
+                pass_layout,
                 mut warnings,
             ) {
                 .Ok(u) => move u,
@@ -3217,6 +3303,67 @@ priv fn upgrade_compiled_graph(
         pi += 1u64
     }
 
+    // Pre-upgrade and cache vertex-stage variants keyed by (source_pass_index, layout)
+    // whenever an inherited geometry stage requires a different vertex layout than its
+    // concrete parent pass (for example gbuffers_terrain inheriting gbuffers_textured_lit).
+    let layout_variants: Vec<GeometryLayoutVariant> = Vec.new<GeometryLayoutVariant>()
+    let checked_layout_keys: Vec<(u32, glsl.GbufferVertexLayout)> = Vec.new<(u32, glsl.GbufferVertexLayout)>()
+    let variant_warnings: Vec<StageDiagnostic> = Vec.new<StageDiagnostic>()
+    let sbi: u64 = 0u64
+    while sbi < graph.stage_bindings.len() {
+        let is_fb: bool = graph.stage_bindings[sbi].is_fallback
+        let bk: glsl.PassKind = graph.stage_bindings[sbi].kind
+        let src_idx_u32: u32 = graph.stage_bindings[sbi].pass_index
+        let src_idx: u64 = src_idx_u32.to_u64()
+        if is_fb
+            && (bk == .Shadow || bk == .Gbuffers)
+            && src_idx < raw_passes
+            && !upgraded_passes[src_idx].is_fullscreen
+        {
+            let b_stage: str = graph.stage_bindings[sbi].stage.clone()
+            let src_stage: str = graph.passes[src_idx].stage.clone()
+            let src_layout: glsl.GbufferVertexLayout = glsl.gbuffer_vertex_layout_for_stage(src_stage)
+            let req_layout: glsl.GbufferVertexLayout = glsl.gbuffer_vertex_layout_for_stage(b_stage)
+            if req_layout != src_layout
+                && !pl_has_layout_key(checked_layout_keys, src_idx_u32, req_layout)
+            {
+                checked_layout_keys.push((src_idx_u32, req_layout))
+                let var_opts: glsl.UpgradeOpts = glsl.UpgradeOpts {
+                    target_version: eff_cfg.target_version,
+                    draw_buffers: graph.passes[src_idx].draw_buffers,
+                    strip_layout_binding: eff_cfg.strip_layout_binding,
+                    is_fullscreen_pass: false,
+                }
+                let var_files: Vec<str> = clone_str_vec(graph.passes[src_idx].vertex_files)
+                variant_warnings.clear()
+                let v_var: UpgradedStage = match upgrade_one_stage(
+                    b_stage,
+                    "vertex",
+                    graph.passes[src_idx].vertex_path.clone(),
+                    move var_files,
+                    graph.passes[src_idx].vertex_src.clone(),
+                    .Vertex,
+                    var_opts,
+                    true,
+                    req_layout,
+                    mut variant_warnings,
+                ) {
+                    .Ok(u) => move u,
+                    .Err(d) => return .Err(move d),
+                }
+                if v_var.source != upgraded_passes[src_idx].vertex.source {
+                    layout_variants.push(GeometryLayoutVariant {
+                        source_pass_index: src_idx_u32,
+                        source_stage: move src_stage,
+                        layout: req_layout,
+                        vertex: move v_var,
+                    })
+                }
+            }
+        }
+        sbi += 1u64
+    }
+
     let trimmed_name: str = name.trim().clone()
     let resolved_name: str = if trimmed_name.is_empty() {
         display_name_from_path(path)
@@ -3274,6 +3421,7 @@ priv fn upgrade_compiled_graph(
         profile: move active_profile,
         overrides: clone_override_slice(overrides),
         passes: move upgraded_passes,
+        geometry_layout_variants: move layout_variants,
         upgraded_stages: upgraded_stages,
         warnings: move warnings,
         prop_conditions: move prop_conditions,
@@ -3352,6 +3500,123 @@ pub fn resolve_geometry_pass_index(pack: CompiledZipPack, stage: str) -> Option<
         hops += 1u32
     }
     .None
+}
+
+/// Returns the index inside `pack.geometry_layout_variants` matching `(source_pass_index, layout)`,
+/// or `.None` when no distinct variant is cached.
+pub fn find_geometry_layout_variant(
+    pack: CompiledZipPack,
+    source_pass_index: u32,
+    layout: glsl.GbufferVertexLayout,
+) -> Option<u32> {
+    pl_find_layout_variant_in(pack.geometry_layout_variants, source_pass_index, layout)
+}
+
+/// Resolves consuming geometry stage `stage` to its backing concrete pass index and optional
+/// cached `GeometryLayoutVariant` matching `glsl.gbuffer_vertex_layout_for_stage(stage)`.
+pub fn resolve_geometry_stage_layout(
+    pack: CompiledZipPack,
+    stage: str,
+) -> Option<ResolvedGeometryStage> {
+    let .Some(src_idx) = resolve_geometry_pass_index(pack, stage) else {
+        return .None
+    }
+    let src_u64: u64 = src_idx.to_u64()
+    let req_layout: glsl.GbufferVertexLayout = glsl.gbuffer_vertex_layout_for_stage(stage)
+    let src_layout: glsl.GbufferVertexLayout = glsl.gbuffer_vertex_layout_for_stage(pack.passes[src_u64].stage)
+    let var_idx: Option<u32> = if req_layout == src_layout {
+        .None
+    } else {
+        find_geometry_layout_variant(pack, src_idx, req_layout)
+    }
+    .Some(ResolvedGeometryStage {
+        source_pass_index: src_idx,
+        variant_index: var_idx,
+        layout: req_layout,
+    })
+}
+
+/// Returns the upgraded Core-profile vertex shader source for consuming geometry stage `stage`,
+/// using the cached `GeometryLayoutVariant` when `stage` inherits a parent pass with a different
+/// vertex layout, or `.None` when `stage` has no backing geometry pass.
+pub fn resolve_geometry_vertex_source(pack: CompiledZipPack, stage: str) -> Option<str> {
+    let .Some(res) = resolve_geometry_stage_layout(pack, stage) else {
+        return .None
+    }
+    match res.variant_index {
+        .Some(vi) => .Some(pack.geometry_layout_variants[vi.to_u64()].vertex.source.clone()),
+        .None => .Some(pack.passes[res.source_pass_index.to_u64()].vertex.source.clone()),
+    }
+}
+
+/// Returns an upgraded Core-profile vertex stage for concrete geometry pass `source_pass_index`
+/// targeting `layout`, reusing the concrete pass or cached `GeometryLayoutVariant` when present
+/// and upgrading the preprocessed `graph.passes[source_pass_index].vertex_src` on demand otherwise.
+pub fn upgrade_geometry_vertex_for_layout(
+    pack: CompiledZipPack,
+    source_pass_index: u32,
+    stage_label: str,
+    layout: glsl.GbufferVertexLayout,
+) -> Result<UpgradedStage, StageDiagnostic> {
+    let idx: u64 = source_pass_index.to_u64()
+    if idx >= pack.passes.len() {
+        return .Err(StageDiagnostic {
+            stage: stage_label.clone(),
+            shader_kind: "vertex",
+            file: pack.meta.path.clone(),
+            line: 0u32,
+            message: "geometry pass index out of bounds: ${source_pass_index}",
+        })
+    }
+    if pack.passes[idx].is_fullscreen {
+        return .Err(StageDiagnostic {
+            stage: stage_label.clone(),
+            shader_kind: "vertex",
+            file: pack.passes[idx].vertex.file_path.clone(),
+            line: 0u32,
+            message: "cannot upgrade fullscreen pass with a geometry vertex layout",
+        })
+    }
+    let src_layout: glsl.GbufferVertexLayout = glsl.gbuffer_vertex_layout_for_stage(pack.passes[idx].stage)
+    if layout == src_layout {
+        return .Ok(clone_upgraded_stage(pack.passes[idx].vertex))
+    }
+    if find_geometry_layout_variant(pack, source_pass_index, layout) is .Some(vi) {
+        return .Ok(clone_upgraded_stage(pack.geometry_layout_variants[vi.to_u64()].vertex))
+    }
+    if idx >= pack.graph.passes.len() {
+        return .Err(StageDiagnostic {
+            stage: stage_label.clone(),
+            shader_kind: "vertex",
+            file: pack.passes[idx].vertex.file_path.clone(),
+            line: 0u32,
+            message: "missing preprocessed graph pass for layout upgrade: ${source_pass_index}",
+        })
+    }
+    let eff_ver: u16 = if pack.upgrade_cfg.target_version == 0u16 {
+        CORE_GLSL_DEFAULT_VERSION
+    } else {
+        pack.upgrade_cfg.target_version
+    }
+    let v_opts: glsl.UpgradeOpts = glsl.UpgradeOpts {
+        target_version: eff_ver,
+        draw_buffers: pack.graph.passes[idx].draw_buffers,
+        strip_layout_binding: pack.upgrade_cfg.strip_layout_binding,
+        is_fullscreen_pass: false,
+    }
+    let scratch_warnings: Vec<StageDiagnostic> = Vec.new<StageDiagnostic>()
+    upgrade_one_stage(
+        stage_label,
+        "vertex",
+        pack.graph.passes[idx].vertex_path.clone(),
+        clone_str_vec(pack.graph.passes[idx].vertex_files),
+        pack.graph.passes[idx].vertex_src.clone(),
+        .Vertex,
+        v_opts,
+        true,
+        layout,
+        mut scratch_warnings,
+    )
 }
 
 /// Summarizes concrete geometry passes and canonical `ShaderGbufferBridge` (`0..=26`)

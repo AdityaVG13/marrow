@@ -2304,3 +2304,118 @@ test "VesselTerrainPipeline translucent PassDistanceFacing draws far-to-near acr
     assert gl_api.mock_gl_is_clean(s_sec)
     gl_api.mock_gl_close(move s_sec)
 }
+
+test "VesselTerrainPipeline dense translucent PassDistanceFacing skips non-translucent buckets" {
+    let sc_mix: chunk.MesherScratch = chunk.MesherScratch.new()
+    let solid_north: u64 = chunk.FACE_NORTH.to_u64()
+    vtp_t_push_scratch_quad(
+        mut sc_mix,
+        solid_north,
+        vtp_t_make_quad_vertex(0xFF44_88CCu32, 1u32, chunk.FACE_NORTH),
+    )
+    vtp_t_push_scratch_quad(
+        mut sc_mix,
+        27u64,
+        vtp_t_make_quad_vertex(0x80AA_BBCCu32, 4u32, chunk.FAST_BUCKET_UNASSIGNED),
+    )
+    let sc_solid: chunk.MesherScratch = chunk.MesherScratch.new()
+    vtp_t_push_scratch_quad(
+        mut sc_solid,
+        solid_north,
+        vtp_t_make_quad_vertex(0xFF44_88CCu32, 1u32, chunk.FACE_NORTH),
+    )
+    let cam: (math.M4, math.M4, math.Frustum) = vtp_t_build_frustum(1.0f32, 2048.0f32)
+    let open: math.Frustum = frustum_open_all()
+
+    // Two visible sections in one region, each with one solid and one translucent quad,
+    // under PassDistanceFacing with max_cmds=2 and max_batches=1.
+    let cfg: TerrainPipelineConfig = vtp_t_small_cfg()
+    cfg.max_cmds = 2u64
+    cfg.max_batches = 1u64
+    let s = gl_api.mock_gl_new()
+    provide { gl_api.MockGlDispatch(s) } {
+        let pipe: VesselTerrainPipeline = VesselTerrainPipeline.with_config(cfg)
+        assert pipe.init(false)
+        assert pipe.sort_mode == MdiSortMode.PassDistanceFacing
+
+        let k_near: chunk.SectionKey = chunk.SectionKey.new(0i32, 0i32, 0i32, 0i32)
+        let k_far: chunk.SectionKey = chunk.SectionKey.new(0i32, 0i32, 0i32, 4i32)
+        let gn: u64 = pipe.ingest_section_data(k_near, true)
+        let gf: u64 = pipe.ingest_section_data(k_far, true)
+        assert pipe.commit_section_mesh(k_near, gn, CAVE_VIS_ALL, sc_mix).0
+        assert pipe.commit_section_mesh(k_far, gf, CAVE_VIS_ALL, sc_mix).0
+
+        let st_dense: TerrainPipelineStats = pipe.render_pass(
+            .Translucent, 0i32, 8.0f64, 8.0f64, -24.0f64, open, cam.0, cam.1, TerrainFogParams.none(),
+        )
+        assert pipe.cull_grid_dense
+        assert st_dense.quads_drawn == 2u64
+        assert st_dense.draw_calls == 1u32
+        assert pipe.last_frame_stats.commands_emitted == 2u32
+        assert pipe.encoder.batch_count == 1u32
+        assert pipe.encoder.batches[0u64].render_pass == 3u8
+        assert pipe.encoder.cmd_count == 2u32
+        assert pipe.encoder.base_vertices[0u64] > pipe.encoder.base_vertices[1u64]
+
+        // Force sparse mode with a distant solid-only section; batching stays identical (1 draw).
+        let k_dist: chunk.SectionKey = chunk.SectionKey.new(0i32, 0i32, 0i32, 800i32)
+        let gd: u64 = pipe.ingest_section_data(k_dist, false)
+        assert pipe.commit_section_mesh(k_dist, gd, CAVE_VIS_ALL, sc_solid).0
+        let st_sparse: TerrainPipelineStats = pipe.render_pass(
+            .Translucent, 0i32, 8.0f64, 8.0f64, -24.0f64, open, cam.0, cam.1, TerrainFogParams.none(),
+        )
+        assert !pipe.cull_grid_dense
+        assert st_sparse.quads_drawn == 2u64
+        assert st_sparse.draw_calls == 1u32
+        assert pipe.last_frame_stats.commands_emitted == 2u32
+        assert pipe.encoder.batch_count == 1u32
+        pipe.destroy()
+    }
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+
+    // Single-section dense translucent PassDistanceFacing with max_cmds=1 also emits 1 command,
+    // and RegionPassFacing preserves mixed-pass encoding in dense mode.
+    let cfg_one: TerrainPipelineConfig = vtp_t_small_cfg()
+    cfg_one.max_cmds = 1u64
+    cfg_one.max_batches = 1u64
+    let s2 = gl_api.mock_gl_new()
+    provide { gl_api.MockGlDispatch(s2) } {
+        let pipe2: VesselTerrainPipeline = VesselTerrainPipeline.with_config(cfg_one)
+        assert pipe2.init(false)
+        let k0: chunk.SectionKey = chunk.SectionKey.new(0i32, 0i32, 0i32, 0i32)
+        let g0: u64 = pipe2.ingest_section_data(k0, true)
+        assert pipe2.commit_section_mesh(k0, g0, CAVE_VIS_ALL, sc_mix).0
+        let st1: TerrainPipelineStats = pipe2.render_pass(
+            .Translucent, 0i32, 8.0f64, 8.0f64, -24.0f64, open, cam.0, cam.1, TerrainFogParams.none(),
+        )
+        assert pipe2.cull_grid_dense && st1.quads_drawn == 1u64 && st1.draw_calls == 1u32
+        assert pipe2.last_frame_stats.commands_emitted == 1u32
+        pipe2.destroy()
+    }
+    assert gl_api.mock_gl_is_clean(s2)
+    gl_api.mock_gl_close(move s2)
+
+    let cfg_rpf: TerrainPipelineConfig = vtp_t_small_cfg()
+    cfg_rpf.max_cmds = 64u64
+    cfg_rpf.max_batches = 8u64
+    let s3 = gl_api.mock_gl_new()
+    provide { gl_api.MockGlDispatch(s3) } {
+        let pipe3: VesselTerrainPipeline = VesselTerrainPipeline.with_config(cfg_rpf)
+        assert pipe3.init(false)
+        pipe3.set_sort_mode(.RegionPassFacing)
+        let k0: chunk.SectionKey = chunk.SectionKey.new(0i32, 0i32, 0i32, 0i32)
+        let g0: u64 = pipe3.ingest_section_data(k0, true)
+        assert pipe3.commit_section_mesh(k0, g0, CAVE_VIS_ALL, sc_mix).0
+        let st_rpf: TerrainPipelineStats = pipe3.render_pass(
+            .Translucent, 0i32, 8.0f64, 8.0f64, -24.0f64, open, cam.0, cam.1, TerrainFogParams.none(),
+        )
+        assert pipe3.cull_grid_dense && st_rpf.quads_drawn == 1u64 && st_rpf.draw_calls == 1u32
+        assert pipe3.encoder.batch_count == 2u32
+        assert pipe3.encoder.batches[0u64].render_pass == 0u8
+        assert pipe3.encoder.batches[1u64].render_pass == 3u8
+        pipe3.destroy()
+    }
+    assert gl_api.mock_gl_is_clean(s3)
+    gl_api.mock_gl_close(move s3)
+}

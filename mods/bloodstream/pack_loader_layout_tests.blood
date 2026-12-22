@@ -171,3 +171,230 @@ test "pack_loader translates geometry passes with stage vertex layouts and keeps
         fi += 1u64
     }
 }
+
+priv fn pll_compile_zip(raw: Vec<u8>) -> Result<CompiledZipPack, StageDiagnostic> {
+    let no_ov: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
+    compile_zip_pack(
+        "InheritLayout",
+        "shaderpacks/InheritLayout.zip",
+        raw.view_of(),
+        0i32,
+        "",
+        no_ov.view_of(),
+        CoreUpgradeConfig.default_330(),
+    )
+}
+
+test "pack_loader caches inherited geometry vertex layouts by source pass and layout" {
+    let w: zip.ZipWriter = zip.ZipWriter.new()
+    let lit_vsh: str = "#version 120\nattribute vec4 mc_Entity;\nvoid main() {\n    vec2 uv = gl_MultiTexCoord0.xy;\n    vec2 lm = gl_MultiTexCoord1.xy / 240.0;\n    ivec2 ov = vaUV1;\n    gl_Position = ftransform() + vec4(uv, lm) * 0.0 + vec4(vec2(ov), 0.0, 0.0) * 0.0 + gl_Color * 0.0 + vec4(gl_Normal + mc_Entity.xyz, 0.0) * 0.0;\n}\n"
+    let min_fsh: str = "#version 120\nvoid main() { gl_FragData[0] = vec4(1.0); }\n"
+    let fs_vsh: str = "#version 120\nvoid main() { gl_Position = ftransform(); }\n"
+    pll_add_text(mut w, "shaders/gbuffers_textured_lit.vsh", lit_vsh)
+    pll_add_text(mut w, "shaders/gbuffers_textured_lit.fsh", min_fsh)
+    pll_add_text(mut w, "shaders/final.vsh", fs_vsh)
+    pll_add_text(mut w, "shaders/final.fsh", min_fsh)
+    let cp: CompiledZipPack = match pll_compile_zip(w.finish()) {
+        .Ok(c) => move c,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+
+    // Concrete pass table stays unchanged (only gbuffers_textured_lit and final).
+    assert cp.passes.len() == 2u64
+    assert cp.meta.pass_count == 2u32
+    assert cp.upgraded_stages == 4u32
+    let lit_idx: u32 = pll_find_pass_idx(cp, "gbuffers_textured_lit").to_u32()
+
+    // Parent gbuffers_textured_lit stays on Particle layout (UV0=1, Color=2, UV2=3, no chunkOffset).
+    let lit_src: str = cp.passes[lit_idx.to_u64()].vertex.source
+    assert lit_src.contains("layout(location = 1) in vec2 aUv;")
+    assert lit_src.contains("layout(location = 2) in vec4 aColor;")
+    assert lit_src.contains("layout(location = 3) in ivec2 aLightmap;")
+    assert !lit_src.contains("chunkOffset")
+
+    // Terrain inherits gbuffers_textured_lit but upgrades with Block layout (Color=1, UV0=2, chunkOffset).
+    let r_ter: ResolvedGeometryStage = match resolve_geometry_stage_layout(cp, "gbuffers_terrain") {
+        .Some(r) => r,
+        .None => {
+            assert false
+            return
+        },
+    }
+    assert r_ter.source_pass_index == lit_idx
+    assert r_ter.layout == .Block
+    assert r_ter.variant_index.is_some()
+    let ter_src: str = resolve_geometry_vertex_source(cp, "gbuffers_terrain") ?? ""
+    pll_assert_block_layout(ter_src)
+
+    // Siblings sharing the Block layout reuse the exact same cached variant slot.
+    let r_water: ResolvedGeometryStage = resolve_geometry_stage_layout(cp, "gbuffers_water") ?? r_ter
+    let r_solid: ResolvedGeometryStage = resolve_geometry_stage_layout(cp, "gbuffers_terrain_solid") ?? r_ter
+    assert r_water.source_pass_index == lit_idx && r_water.variant_index == r_ter.variant_index
+    assert r_solid.source_pass_index == lit_idx && r_solid.variant_index == r_ter.variant_index
+
+    // Entities, hand, block, and hand_water reuse one cached NewEntity variant.
+    let r_ent: ResolvedGeometryStage = match resolve_geometry_stage_layout(cp, "gbuffers_entities") {
+        .Some(r) => r,
+        .None => {
+            assert false
+            return
+        },
+    }
+    assert r_ent.source_pass_index == lit_idx
+    assert r_ent.layout == .NewEntity
+    assert r_ent.variant_index.is_some() && r_ent.variant_index != r_ter.variant_index
+    let ent_src: str = resolve_geometry_vertex_source(cp, "gbuffers_entities") ?? ""
+    pll_assert_new_entity_layout(ent_src)
+    assert resolve_geometry_stage_layout(cp, "gbuffers_hand") == .Some(r_ent)
+    assert resolve_geometry_stage_layout(cp, "gbuffers_block") == .Some(r_ent)
+    assert resolve_geometry_stage_layout(cp, "gbuffers_hand_water") == .Some(r_ent)
+
+    // Damagedblock resolves to PositionColorTexLightmap without chunkOffset.
+    let r_dmg: ResolvedGeometryStage = match resolve_geometry_stage_layout(cp, "gbuffers_damagedblock") {
+        .Some(r) => r,
+        .None => {
+            assert false
+            return
+        },
+    }
+    assert r_dmg.layout == .PositionColorTexLightmap && r_dmg.variant_index.is_some()
+    let dmg_src: str = resolve_geometry_vertex_source(cp, "gbuffers_damagedblock") ?? ""
+    assert dmg_src.contains("layout(location = 1) in vec4 aColor;")
+    assert dmg_src.contains("layout(location = 2) in vec2 aUv;")
+    assert !dmg_src.contains("chunkOffset")
+
+    // Weather and particles share the parent Particle layout directly (no variant slot needed).
+    let r_wx: ResolvedGeometryStage = match resolve_geometry_stage_layout(cp, "gbuffers_weather") {
+        .Some(r) => r,
+        .None => {
+            assert false
+            return
+        },
+    }
+    assert r_wx.source_pass_index == lit_idx && r_wx.layout == .Particle && r_wx.variant_index.is_none()
+    assert (resolve_geometry_vertex_source(cp, "gbuffers_weather") ?? "") == lit_src
+
+    // Lightning resolves to SkyBasic (Color=1, no chunkOffset).
+    let r_lgt: ResolvedGeometryStage = match resolve_geometry_stage_layout(cp, "gbuffers_lightning") {
+        .Some(r) => r,
+        .None => {
+            assert false
+            return
+        },
+    }
+    assert r_lgt.layout == .SkyBasic && r_lgt.variant_index.is_some()
+    let lgt_src: str = resolve_geometry_vertex_source(cp, "gbuffers_lightning") ?? ""
+    assert lgt_src.contains("layout(location = 1) in vec4 aColor;")
+    assert !lgt_src.contains("chunkOffset")
+
+    // Unrelated and fullscreen stages return None.
+    assert resolve_geometry_stage_layout(cp, "gbuffers_clouds").is_none()
+    assert resolve_geometry_stage_layout(cp, "gbuffers_basic").is_none()
+    assert resolve_geometry_stage_layout(cp, "final").is_none()
+    assert resolve_geometry_vertex_source(cp, "final").is_none()
+
+    // Every cached variant key (source_pass_index, layout) is unique.
+    let i: u64 = 0u64
+    while i < cp.geometry_layout_variants.len() {
+        let j: u64 = i + 1u64
+        while j < cp.geometry_layout_variants.len() {
+            let same_key: bool = cp.geometry_layout_variants[i].source_pass_index
+                == cp.geometry_layout_variants[j].source_pass_index
+                && cp.geometry_layout_variants[i].layout == cp.geometry_layout_variants[j].layout
+            assert !same_key
+            j += 1u64
+        }
+        i += 1u64
+    }
+}
+
+test "pack_loader layout variant caching skips identical outputs and supports on-demand upgrade" {
+    let min_fsh: str = "#version 120\nvoid main() { gl_FragData[0] = vec4(1.0); }\n"
+
+    // Layout-invariant shader emits zero redundant cached variants.
+    let w_inv: zip.ZipWriter = zip.ZipWriter.new()
+    let inv_vsh: str = "#version 330 core\nvoid main() { gl_Position = vec4(0.0); }\n"
+    pll_add_text(mut w_inv, "shaders/gbuffers_basic.vsh", inv_vsh)
+    pll_add_text(mut w_inv, "shaders/gbuffers_basic.fsh", min_fsh)
+    let cp_inv: CompiledZipPack = match pll_compile_zip(w_inv.finish()) {
+        .Ok(c) => move c,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert cp_inv.geometry_layout_variants.len() == 0u64
+    let r_inv: ResolvedGeometryStage = match resolve_geometry_stage_layout(cp_inv, "gbuffers_terrain") {
+        .Some(r) => r,
+        .None => {
+            assert false
+            return
+        },
+    }
+    assert r_inv.layout == .Block && r_inv.variant_index.is_none()
+
+    // Shadow inheritance: shadow_solid reuses shadow (Block); shadow_entities drops chunkOffset (NewEntity).
+    // Also supply both gbuffers_textured_lit and gbuffers_terrain to test on-demand upgrade of an uncached pair.
+    let w2: zip.ZipWriter = zip.ZipWriter.new()
+    let sh_vsh: str = "#version 120\nvoid main() { gl_Position = ftransform() + gl_Color * 0.0 + gl_MultiTexCoord0 * 0.0; }\n"
+    pll_add_text(mut w2, "shaders/shadow.vsh", sh_vsh)
+    pll_add_text(mut w2, "shaders/shadow.fsh", min_fsh)
+    pll_add_text(mut w2, "shaders/gbuffers_textured_lit.vsh", sh_vsh)
+    pll_add_text(mut w2, "shaders/gbuffers_textured_lit.fsh", min_fsh)
+    pll_add_text(mut w2, "shaders/gbuffers_terrain.vsh", sh_vsh)
+    pll_add_text(mut w2, "shaders/gbuffers_terrain.fsh", min_fsh)
+    pll_add_text(mut w2, "shaders/final.vsh", inv_vsh)
+    pll_add_text(mut w2, "shaders/final.fsh", min_fsh)
+    let cp2: CompiledZipPack = match pll_compile_zip(w2.finish()) {
+        .Ok(c) => move c,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+
+    let r_ss: ResolvedGeometryStage = match resolve_geometry_stage_layout(cp2, "shadow_solid") {
+        .Some(r) => r,
+        .None => {
+            assert false
+            return
+        },
+    }
+    assert r_ss.variant_index.is_none()
+    assert (resolve_geometry_vertex_source(cp2, "shadow_solid") ?? "").contains("chunkOffset")
+
+    let r_se: ResolvedGeometryStage = match resolve_geometry_stage_layout(cp2, "shadow_entities") {
+        .Some(r) => r,
+        .None => {
+            assert false
+            return
+        },
+    }
+    assert r_se.layout == .NewEntity && r_se.variant_index.is_some()
+    let se_src: str = resolve_geometry_vertex_source(cp2, "shadow_entities") ?? ""
+    assert se_src.contains("layout(location = 1) in vec4 aColor;")
+    assert se_src.contains("layout(location = 2) in vec2 aUv;")
+    assert !se_src.contains("chunkOffset")
+
+    // On-demand upgrade for (gbuffers_textured_lit, Block) when gbuffers_terrain was present directly.
+    let lit_i: u32 = pll_find_pass_idx(cp2, "gbuffers_textured_lit").to_u32()
+    assert find_geometry_layout_variant(cp2, lit_i, .Block).is_none()
+    match upgrade_geometry_vertex_for_layout(cp2, lit_i, "gbuffers_terrain", .Block) {
+        .Ok(up) => {
+            assert up.source.contains("layout(location = 1) in vec4 aColor;")
+            assert up.source.contains("layout(location = 2) in vec2 aUv;")
+            assert up.source.contains("chunkOffset")
+        },
+        .Err(_) => assert false,
+    }
+    match upgrade_geometry_vertex_for_layout(cp2, lit_i, "gbuffers_textured_lit", .Particle) {
+        .Ok(up_same) => assert up_same.source == cp2.passes[lit_i.to_u64()].vertex.source,
+        .Err(_) => assert false,
+    }
+    let fin_i: u32 = pll_find_pass_idx(cp2, "final").to_u32()
+    assert upgrade_geometry_vertex_for_layout(cp2, fin_i, "final", .Block) is .Err(_)
+    assert upgrade_geometry_vertex_for_layout(cp2, 999u32, "gbuffers_terrain", .Block) is .Err(_)
+}
