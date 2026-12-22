@@ -1884,6 +1884,154 @@ test "eiat_generic_conduit_place_and_setblock_interact" {
         },
         _ => { assert false; return },
     }
-
     provide { marrow.SimHostV2(sim) } { on_shutdown() }
+}
+
+priv fn eiat_count_warn_logs(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> u64 {
+    std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut st: marrow.SimState| -> u64 {
+        let count: u64 = 0u64
+        let i: u64 = 0u64
+        while i < st.logs.len() {
+            let (lvl, _): (marrow.LogLevel, str) = st.logs[i]
+            if lvl == marrow.LogLevel.Warn {
+                count += 1u64
+            }
+            i += 1u64
+        }
+        count
+    })
+}
+
+test "eiat_repaired_legacy_conduit_filter_marks_dirty_and_silences_reload" {
+    // Build a legacy schema-2 conduit MTLV blob (no conduit filter table) carrying a dangling
+    // extract conduit filter ID (ext_cf = 1) on an endpoint.
+    let bw: save.SaveWriter = save.SaveWriter.with_capacity(EIO_MTLV_SCHEMA_VER, 256u64)
+    bw.put_u64(ESN_MTLV_TICK, 4242u64)
+    bw.begin_nested(ESN_MTLV_CONDUITS)
+
+    let bundle: ConduitBundle = bundle_empty(0i32, graph.pack_pos(3i32, 64i32, -2i32))
+    bundle.flags = BUNDLE_FLAG_ALIVE
+    bundle.type_mask = 1u8 << COND_ITEM
+    let raw_b: [u8; 64] = encode_bundle(bundle)
+    bw.begin_nested(ESN_MC_BUNDLE)
+    bw.put_bytes(1u16, raw_b)
+    bw.end_nested()
+
+    let ep: FaceConduitEndpoint = endpoint_new(0u32, FACE_NORTH, COND_ITEM, EP_MODE_BOTH, 2u8, 0i16, 0u8, 0u8, 0u32)
+    let raw_ep: [u8; 16] = encode_endpoint(ep)
+    bw.begin_nested(ESN_MC_ENDPOINT)
+    bw.put_bytes(1u16, raw_ep)
+    bw.put_u32(2u16, 0xFFFF_FFFFu32)
+    bw.put_u32(3u16, 0u32)
+    bw.put_u8(8u16, EP_DUAL_FLAG_SPLIT_CHANNEL | EP_DUAL_FLAG_SPLIT_CONDUIT_FILTER)
+    bw.put_u8(9u16, 5u8)
+    bw.put_u32(11u16, 1u32)
+    bw.end_nested()
+
+    bw.end_nested()
+    let legacy_raw: Vec<u8> = bw.finish()
+    let .Ok(env_raw) = try save.encode_world_save_envelope(
+        EIO_WORLD_SAVE_MOD_ID,
+        EIO_MTLV_ENVELOPE_VER,
+        4242u64,
+        legacy_raw.view_of(),
+        false,
+    ) else {
+        assert false
+        return
+    }
+
+    let wkey: u64 = ehk_world_blob_key()
+    let sim1: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim1)
+    provide { marrow.SimHostV2(sim1) } {
+        on_init()
+        assert marrow.Save.save_blob(wkey, env_raw.view_of())
+        assert on_world_load()
+    }
+    assert eiat_count_warn_logs(sim1) == 1u64
+    let save_dirty_1: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(
+        sim1,
+        |mut st: marrow.SimState| -> bool { st.save_dirty },
+    )
+    assert save_dirty_1
+    let h1: u64 = hv2_read_box_handle(sim1)
+    match std.hot.try_box_claim<EhkLiveBox>(h1) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            assert bv.live.dirty
+            let .Some(bidx) = ConduitWorld.bundle_index_at(bv.live.state.conduits, 0i32, graph.pack_pos(3i32, 64i32, -2i32)) else {
+                let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h1, move bv)
+                assert false
+                return
+            }
+            let .Some(dual) = ConduitWorld.get_endpoint_dual(bv.live.state.conduits, bidx, FACE_NORTH, COND_ITEM) else {
+                let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h1, move bv)
+                assert false
+                return
+            }
+            assert dual.extract_channel == 5u8
+            assert dual.extract_conduit_filter_id == 0u32
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h1, move bv)
+        },
+        _ => { assert false; return },
+    }
+
+    // Immediate save with no further edits must rewrite the repaired blob.
+    provide { marrow.SimHostV2(sim1) } {
+        assert on_world_save()
+    }
+    match std.hot.try_box_claim<EhkLiveBox>(h1) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            assert !bv.live.dirty
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h1, move bv)
+        },
+        _ => { assert false; return },
+    }
+    let .Some(repaired_blob) = eiat_read_save_blob_copy(sim1, wkey) else { assert false; return }
+    assert !eiat_bytes_eq(env_raw.view_of(), repaired_blob.view_of())
+    provide { marrow.SimHostV2(sim1) } { on_shutdown() }
+
+    // Reloading the repaired blob emits zero warnings and stays clean.
+    let sim2: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim2)
+    provide { marrow.SimHostV2(sim2) } {
+        on_init()
+        assert marrow.Save.save_blob(wkey, repaired_blob.view_of())
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim2, |mut st: marrow.SimState| {
+        st.save_dirty = false
+    })
+    provide { marrow.SimHostV2(sim2) } {
+        assert on_world_load()
+    }
+    assert eiat_count_warn_logs(sim2) == 0u64
+    let save_dirty_2: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(
+        sim2,
+        |mut st: marrow.SimState| -> bool { st.save_dirty },
+    )
+    assert !save_dirty_2
+    let h2: u64 = hv2_read_box_handle(sim2)
+    match std.hot.try_box_claim<EhkLiveBox>(h2) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            assert !bv.live.dirty
+            let .Some(bidx) = ConduitWorld.bundle_index_at(bv.live.state.conduits, 0i32, graph.pack_pos(3i32, 64i32, -2i32)) else {
+                let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h2, move bv)
+                assert false
+                return
+            }
+            let .Some(dual) = ConduitWorld.get_endpoint_dual(bv.live.state.conduits, bidx, FACE_NORTH, COND_ITEM) else {
+                let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h2, move bv)
+                assert false
+                return
+            }
+            assert dual.extract_channel == 5u8
+            assert dual.extract_conduit_filter_id == 0u32
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h2, move bv)
+        },
+        _ => { assert false; return },
+    }
+    provide { marrow.SimHostV2(sim2) } { on_shutdown() }
 }

@@ -206,6 +206,7 @@ public final class PatcherV2Test {
         testOldLightingShadeBypass();
         testSectionRebuildTaskCompletionHook();
         testMc26CombatDamageHookAndRealVesselMcpt();
+        testBlockDropSuppressionPreservesMiningStatAndExhaustion();
 
         System.out.println("[PatcherV2Test] passed=" + passed + " failed=" + failed
             + " classFileVerified=" + verifiedCount
@@ -6444,6 +6445,304 @@ public final class PatcherV2Test {
             }
         }
         return p;
+    }
+
+    public static final class DropGuardPlayerFixture {
+        public int statCount;
+        public int exhaustionCount;
+        public float lastExhaustion;
+
+        public void addStat(int delta) {
+            statCount += delta;
+        }
+
+        public void addExhaustion(float amount) {
+            exhaustionCount++;
+            lastExhaustion = amount;
+        }
+    }
+
+    public static final class DropGuardBlock17Fixture {
+        public boolean silk;
+        public int silkDrops;
+        public int normalDrops;
+
+        public void harvestBlock(Object world, DropGuardPlayerFixture player, int x, int y, int z, int meta) {
+            player.addStat(1);
+            player.addExhaustion(0.025f);
+            if (silk) {
+                silkDrops++;
+            } else {
+                normalDrops += meta + 1;
+            }
+        }
+    }
+
+    public static final class DropGuardBlock17StraightFixture {
+        public int drops;
+
+        public void harvestBlock(Object world, DropGuardPlayerFixture player, int x, int y, int z, int meta) {
+            player.addStat(1);
+            player.addExhaustion(0.025f);
+            drops++;
+        }
+    }
+
+    public static final class DropGuardBlockModernFixture {
+        public static int dropCount;
+
+        public void playerDestroy(
+            Object level,
+            DropGuardPlayerFixture player,
+            Object pos,
+            Object state,
+            Object be,
+            Object tool
+        ) {
+            player.addStat(1);
+            player.addExhaustion(0.005f);
+            dropResources(state, level, pos, be, player, tool);
+        }
+
+        public static void dropResources(
+            Object state, Object level, Object pos, Object be, Object breaker, Object tool
+        ) {
+            dropCount++;
+        }
+    }
+
+    private static class StubHooks17 implements com.marrow.bridge.MarrowBridge.Hooks17 {
+        @Override public void onReloadResources(Object resourceManager, Object packList) {}
+        @Override public void onRegisterBlocks(ClassLoader loader) {}
+        @Override public void onRegisterItems(ClassLoader loader) {}
+        @Override public void onWorldPre(Object entityRenderer, float partialTick) {}
+        @Override public void onFogColor(Object entityRenderer, int rgba) {}
+        @Override public void onBeforeDisplayCreate() {}
+        @Override public void onChunkLoad(Object chunk) {}
+        @Override public void onChunkUnload(Object chunk) {}
+    }
+
+    private static void testBlockDropSuppressionPreservesMiningStatAndExhaustion() throws Exception {
+        // 1. 1.7.10 Block.harvestBlock: post-addExhaustion guard preserves addStat + addExhaustion
+        //    on both silk-touch and fortune branches, stays idempotent, and handles major 50 & 52.
+        String b17Name = DropGuardBlock17Fixture.class.getName().replace('.', '/');
+        String pName = DropGuardPlayerFixture.class.getName().replace('.', '/');
+        String hDesc = "(Ljava/lang/Object;L" + pName + ";IIII)V";
+        String mojangHDesc = "(Lnet/minecraft/world/World;Lnet/minecraft/entity/player/EntityPlayer;IIII)V";
+
+        SymbolTable sym17 = SymbolTable.parse(buildMvmapForTest(
+            MC_1_7_10,
+            new String[][] {
+                { Mc17PatchPlan.MC_BLOCK, b17Name },
+                { "net/minecraft/world/World", "java/lang/Object" },
+                { "net/minecraft/entity/player/EntityPlayer", pName },
+            },
+            new String[][] {
+                { Mc17PatchPlan.MC_BLOCK, "harvestBlock", mojangHDesc, "harvestBlock", hDesc },
+            }
+        ));
+        Mc17PatchPlan plan17 = Mc17PatchPlan.resolve(sym17, false, false, new HostDiagRing());
+        check(plan17.targetsClass(b17Name), "Mc17PatchPlan targets Block when only harvestBlock is mapped");
+        check(plan17.targetRuntimeClasses().contains(b17Name), "Mc17PatchPlan targetRuntimeClasses includes Block");
+        check(plan17.hooksFor(b17Name).isEmpty(), "Mc17PatchPlan no longer attaches HEAD_VETO to harvestBlock");
+
+        byte[] b17Orig = readClassBytes(DropGuardBlock17Fixture.class);
+        byte[] b17Patched = plan17.patchClass(b17Name, b17Orig);
+        check(b17Patched != null && b17Patched.length > b17Orig.length, "Mc17PatchPlan patches branched harvestBlock");
+        check(plan17.patchClass(b17Name, b17Patched) == null, "Mc17PatchPlan harvestBlock patch is idempotent");
+        verify25(b17Patched, "synthetic 1.7.10 branched Block.harvestBlock");
+
+        // Straight-line major 52 harvestBlock (no original StackMapTable) synthesizes a valid frame.
+        byte[] b17StraightOrig = readClassBytes(DropGuardBlock17StraightFixture.class);
+        byte[] b17StraightPatched = Mc21PatchPlan.patchHarvestBlockDropGuard17(b17StraightOrig, "harvestBlock", hDesc);
+        check(b17StraightPatched != null, "1.7.10 straight-line major 52 harvestBlock patched");
+        verify25(b17StraightPatched, "synthetic 1.7.10 straight major 52 Block.harvestBlock");
+
+        // Frameless major 50 harvestBlock stays frameless (no synthesized StackMapTable).
+        MiniClassBuilder cb50 = new MiniClassBuilder(50, "com/marrow/hostcore/SynthBlock50");
+        int objInit = cb50.cpMethodref("java/lang/Object", "<init>", "()V");
+        int exhRef = cb50.cpMethodref(pName, "addExhaustion", "(F)V");
+        cb50.addMethod(ACC_PUBLIC, "<init>", "()V", 1, 1,
+            new byte[] { (byte) 0x2A, (byte) 0xB7, (byte) (objInit >>> 8), (byte) objInit, (byte) 0xB1 },
+            null, null, null);
+        cb50.addMethod(ACC_PUBLIC, "harvestBlock", hDesc, 2, 7,
+            new byte[] {
+                (byte) 0x2C,                                             // aload_2 (player)
+                (byte) 0x0B,                                             // fconst_0
+                (byte) 0xB6, (byte) (exhRef >>> 8), (byte) exhRef,       // invokevirtual addExhaustion
+                (byte) 0xB1                                              // return
+            },
+            null, null, null);
+        byte[] b50Patched = Mc21PatchPlan.patchHarvestBlockDropGuard17(cb50.toBytes(), "harvestBlock", hDesc);
+        check(b50Patched != null, "frameless major 50 harvestBlock patched");
+        check(!new String(b50Patched, StandardCharsets.ISO_8859_1).contains("StackMapTable"),
+            "frameless major 50 harvestBlock stays frameless");
+
+        // Fail closed on bad inputs / mismatched descriptor / missing addExhaustion call.
+        check(Mc21PatchPlan.patchHarvestBlockDropGuard17(null, "harvestBlock", hDesc) == null,
+            "patchHarvestBlockDropGuard17(null) returns null");
+        check(Mc21PatchPlan.patchHarvestBlockDropGuard17(b17Orig, "harvestBlock", "()V") == null,
+            "patchHarvestBlockDropGuard17 rejects mismatched descriptor");
+
+        // 2. 1.21.1 Block.dropResources: HEAD_VETO guards dropResources, keeping playerDestroy's
+        //    mining stat and exhaustion intact.
+        String bModName = DropGuardBlockModernFixture.class.getName().replace('.', '/');
+        String drDesc = "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;"
+            + "Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)V";
+        String mojangDrDesc = "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/Level;"
+            + "Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/entity/BlockEntity;"
+            + "Lnet/minecraft/world/entity/Entity;Lnet/minecraft/world/item/ItemStack;)V";
+        SymbolTable sym21 = SymbolTable.parse(buildMvmapForTest(
+            MC_1_21_1,
+            new String[][] {
+                { Mc21PatchPlan.MOJANG_BLOCK, bModName },
+            },
+            new String[][] {
+                { Mc21PatchPlan.MOJANG_BLOCK, "dropResources", mojangDrDesc, "dropResources", drDesc },
+            }
+        ));
+        Mc21PatchPlan.ClassPlan cp21 = Mc21PatchPlan.resolveBlockPlayerDestroyPlan(sym21);
+        check(cp21 != null && cp21.hooks().size() == 1, "Mc21PatchPlan resolves 1 Block drop hook");
+        MethodHook mh21 = cp21.hooks().get(0).hook();
+        check("dropResources".equals(mh21.methodName), "Mc21PatchPlan targets dropResources");
+        check(mh21.point == Point.HEAD_VETO, "Mc21PatchPlan dropResources hook is HEAD_VETO");
+
+        byte[] bModOrig = readClassBytes(DropGuardBlockModernFixture.class);
+        byte[] bModPatched = cp21.patch(bModOrig);
+        check(bModPatched != null && bModPatched.length > bModOrig.length, "Mc21PatchPlan patches dropResources");
+        check(cp21.patch(bModPatched) == null, "Mc21PatchPlan dropResources patch is idempotent");
+        verify25(bModPatched, "synthetic 1.21.1 Block.dropResources HEAD_VETO");
+
+        // 3. 26.1.2 Block hook targets dropResources (not playerDestroy) in client and server modes.
+        for (int mode = 0; mode < 2; mode++) {
+            boolean srv = (mode == 1);
+            List<MethodHook> h26 = Mc26PatchPlan.hooksFor(Mc26PatchPlan.CLS_BLOCK, srv, false, true);
+            check(h26.size() == 1, "Mc26PatchPlan Block hook count == 1 (srv=" + srv + ")");
+            MethodHook bh = h26.get(0);
+            check("dropResources".equals(bh.methodName), "Mc26PatchPlan targets dropResources (srv=" + srv + ")");
+            check(bh.point == Point.HEAD_VETO, "Mc26PatchPlan dropResources hook is HEAD_VETO (srv=" + srv + ")");
+            check("shouldSuppressPlayerDestroy".equals(bh.targetName), "Mc26PatchPlan targets shouldSuppressPlayerDestroy");
+            check(Mc26PatchPlan.isRuntimeBootstrapHook(bh), "Mc26PatchPlan recognizes dropResources as bootstrap hook");
+        }
+
+        // 4. Execute patched 1.7.10 and 1.21.1 bytecode against MarrowBridge trampolines.
+        final Map<String, byte[]> defs = new HashMap<String, byte[]>();
+        defs.put(DropGuardBlock17Fixture.class.getName(), b17Patched);
+        defs.put(DropGuardBlock17StraightFixture.class.getName(), b17StraightPatched);
+        defs.put(DropGuardBlockModernFixture.class.getName(), bModPatched);
+        ClassLoader cl = new ClassLoader(PatcherV2Test.class.getClassLoader()) {
+            @Override
+            protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+                byte[] b = defs.get(name);
+                if (b != null) {
+                    Class<?> c = findLoadedClass(name);
+                    if (c == null) {
+                        c = defineClass(name, b, 0, b.length);
+                    }
+                    if (resolve) {
+                        resolveClass(c);
+                    }
+                    return c;
+                }
+                return super.loadClass(name, resolve);
+            }
+        };
+
+        final com.marrow.bridge.MarrowBridge.Hooks17 prevH17 = com.marrow.bridge.MarrowBridge.hooks17;
+        final com.marrow.bridge.MarrowBridge.Dispatcher prevDisp = com.marrow.bridge.MarrowBridge.dispatcher;
+        try {
+            final boolean[] suppress17 = new boolean[] { true };
+            final Object[] seenWorld17 = new Object[1];
+            final int[] seenXyz17 = new int[3];
+            com.marrow.bridge.MarrowBridge.hooks17 = new StubHooks17() {
+                @Override
+                public boolean shouldSuppressBlockDrops17(Object world, int x, int y, int z) {
+                    seenWorld17[0] = world;
+                    seenXyz17[0] = x;
+                    seenXyz17[1] = y;
+                    seenXyz17[2] = z;
+                    return suppress17[0];
+                }
+            };
+            Class<?> c17 = Class.forName(DropGuardBlock17Fixture.class.getName(), true, cl);
+            Object blk17 = c17.getDeclaredConstructor().newInstance();
+            Method harvestM = c17.getMethod(
+                "harvestBlock", Object.class, DropGuardPlayerFixture.class, int.class, int.class, int.class, int.class);
+            Field silkF = c17.getField("silk");
+            Field silkDropsF = c17.getField("silkDrops");
+            Field normalDropsF = c17.getField("normalDrops");
+            DropGuardPlayerFixture pl17 = new DropGuardPlayerFixture();
+            Object worldObj = new Object();
+
+            // Suppressed normal break: stat + exhaustion awarded, drops skipped.
+            silkF.setBoolean(blk17, false);
+            harvestM.invoke(blk17, worldObj, pl17, 10, 64, -3, 2);
+            check(seenWorld17[0] == worldObj && seenXyz17[0] == 10 && seenXyz17[1] == 64 && seenXyz17[2] == -3,
+                "1.7.10 guard passes exact (world, x, y, z)");
+            check(pl17.statCount == 1, "1.7.10 suppressed normal break awards stat");
+            check(pl17.exhaustionCount == 1, "1.7.10 suppressed normal break applies exhaustion");
+            check(Math.abs(pl17.lastExhaustion - 0.025f) < 1e-6f, "1.7.10 exhaustion amount is 0.025f");
+            check(normalDropsF.getInt(blk17) == 0, "1.7.10 suppressed normal break skips drops");
+
+            // Suppressed silk-touch break: stat + exhaustion awarded, silk drops skipped.
+            silkF.setBoolean(blk17, true);
+            harvestM.invoke(blk17, worldObj, pl17, 10, 64, -3, 0);
+            check(pl17.statCount == 2, "1.7.10 suppressed silk break awards stat");
+            check(pl17.exhaustionCount == 2, "1.7.10 suppressed silk break applies exhaustion");
+            check(silkDropsF.getInt(blk17) == 0, "1.7.10 suppressed silk break skips drops");
+
+            // Unsuppressed normal & silk breaks: stat + exhaustion + drops all run.
+            suppress17[0] = false;
+            silkF.setBoolean(blk17, false);
+            harvestM.invoke(blk17, worldObj, pl17, 1, 2, 3, 4);
+            silkF.setBoolean(blk17, true);
+            harvestM.invoke(blk17, worldObj, pl17, 1, 2, 3, 0);
+            check(pl17.statCount == 4, "1.7.10 unsuppressed breaks award stat");
+            check(pl17.exhaustionCount == 4, "1.7.10 unsuppressed breaks apply exhaustion");
+            check(normalDropsF.getInt(blk17) == 5, "1.7.10 unsuppressed normal break drops");
+            check(silkDropsF.getInt(blk17) == 1, "1.7.10 unsuppressed silk break drops");
+
+            // Modern 1.21.1 playerDestroy -> dropResources.
+            final boolean[] suppressMod = new boolean[] { true };
+            final Object[] seenMod = new Object[2];
+            final int[] seenVer = new int[] { -1 };
+            com.marrow.bridge.MarrowBridge.dispatcher = new StubVetoDispatcher() {
+                @Override
+                public boolean shouldSuppressPlayerDestroy(Object level, Object pos, int versionTag) {
+                    seenMod[0] = level;
+                    seenMod[1] = pos;
+                    seenVer[0] = versionTag;
+                    return suppressMod[0];
+                }
+            };
+            Class<?> cMod = Class.forName(DropGuardBlockModernFixture.class.getName(), true, cl);
+            Object blkMod = cMod.getDeclaredConstructor().newInstance();
+            Method pdM = cMod.getMethod(
+                "playerDestroy",
+                Object.class, DropGuardPlayerFixture.class, Object.class, Object.class, Object.class, Object.class);
+            Field dropCountF = cMod.getField("dropCount");
+            dropCountF.setInt(null, 0);
+            DropGuardPlayerFixture plMod = new DropGuardPlayerFixture();
+            Object lvlObj = new Object();
+            Object posObj = new Object();
+
+            pdM.invoke(blkMod, lvlObj, plMod, posObj, new Object(), null, new Object());
+            check(seenMod[0] == lvlObj && seenMod[1] == posObj && seenVer[0] == HostAbi.MC_1_21_1,
+                "1.21.1 dropResources guard passes exact (level, pos, MC_1_21_1)");
+            check(plMod.statCount == 1, "1.21.1 suppressed break awards stat");
+            check(plMod.exhaustionCount == 1, "1.21.1 suppressed break applies exhaustion");
+            check(Math.abs(plMod.lastExhaustion - 0.005f) < 1e-6f, "1.21.1 exhaustion amount is 0.005f");
+            check(dropCountF.getInt(null) == 0, "1.21.1 suppressed break skips dropResources");
+
+            suppressMod[0] = false;
+            pdM.invoke(blkMod, lvlObj, plMod, posObj, new Object(), null, new Object());
+            check(plMod.statCount == 2, "1.21.1 unsuppressed break awards stat");
+            check(plMod.exhaustionCount == 2, "1.21.1 unsuppressed break applies exhaustion");
+            check(dropCountF.getInt(null) == 1, "1.21.1 unsuppressed break runs dropResources");
+        } finally {
+            com.marrow.bridge.MarrowBridge.hooks17 = prevH17;
+            com.marrow.bridge.MarrowBridge.dispatcher = prevDisp;
+        }
     }
 
     private static int u32(byte[] b, int p) {

@@ -240,8 +240,14 @@ public final class Mc17PatchPlan {
     private final List<HookSpec> allSpecs;
     private final List<HookSpec> requiredUnresolved;
     private final List<HookSpec> optionalUnresolved;
+    private static final String MC_BLOCK_HARVEST_DESC =
+        "(Lnet/minecraft/world/World;Lnet/minecraft/entity/player/EntityPlayer;IIII)V";
+
     private final List<HookSpec> auxHooks;
     private final int totalResolvedHooks;
+    private final String harvestBlockOwner;
+    private final String harvestBlockMethod;
+    private final String harvestBlockDesc;
 
     private Mc17PatchPlan(
         SymbolTable symbols,
@@ -255,7 +261,10 @@ public final class Mc17PatchPlan {
         List<HookSpec> requiredUnresolved,
         List<HookSpec> optionalUnresolved,
         List<HookSpec> auxHooks,
-        int totalResolvedHooks
+        int totalResolvedHooks,
+        String harvestBlockOwner,
+        String harvestBlockMethod,
+        String harvestBlockDesc
     ) {
         this.symbols = symbols;
         this.headless = headless;
@@ -269,6 +278,9 @@ public final class Mc17PatchPlan {
         this.optionalUnresolved = optionalUnresolved;
         this.auxHooks = auxHooks;
         this.totalResolvedHooks = totalResolvedHooks;
+        this.harvestBlockOwner = harvestBlockOwner;
+        this.harvestBlockMethod = harvestBlockMethod;
+        this.harvestBlockDesc = harvestBlockDesc;
     }
 
     /**
@@ -366,6 +378,26 @@ public final class Mc17PatchPlan {
         }
         Map<String, List<InjectField>> frozenFields = Collections.emptyMap();
 
+        // Resolve Block.harvestBlock separately so drop suppression is inserted after
+        // EntityPlayer.addStat and EntityPlayer.addExhaustion rather than vetoing method entry.
+        String harvestOwner = null;
+        String harvestMethod = null;
+        String harvestDesc = null;
+        String rtBlock = symbols.findClass(MC_BLOCK);
+        if (rtBlock != null && !rtBlock.isEmpty()) {
+            SymbolTable.Entry he = symbols.findMethod(MC_BLOCK, "harvestBlock", MC_BLOCK_HARVEST_DESC);
+            if (he != null && he.name() != null && !he.name().isEmpty()) {
+                String hd = (he.desc() != null && !he.desc().isEmpty())
+                    ? he.desc()
+                    : resolveDescriptor(MC_BLOCK_HARVEST_DESC, symbols);
+                if (hd != null && !hd.isEmpty()) {
+                    harvestOwner = rtBlock;
+                    harvestMethod = he.name();
+                    harvestDesc = hd;
+                }
+            }
+        }
+
         return new Mc17PatchPlan(
             symbols,
             headless,
@@ -378,7 +410,10 @@ public final class Mc17PatchPlan {
             Collections.unmodifiableList(reqMiss),
             Collections.unmodifiableList(optMiss),
             Collections.unmodifiableList(auxSpecs),
-            resolvedCount
+            resolvedCount,
+            harvestOwner,
+            harvestMethod,
+            harvestDesc
         );
     }
 
@@ -675,8 +710,9 @@ public final class Mc17PatchPlan {
             Arg.ALOAD_1, Arg.ALOAD_2, Arg.ALOAD_3,
             Arg.iload(4), Arg.iload(5), Arg.iload(6), Arg.iload(7)));
 
-        // 9b. ItemInWorldManager tryHarvestBlock (head veto returning false on cancel + tail scope exit)
-        // and Block harvestBlock (head veto suppressing vanilla drops when OUT_SUPPRESS_VANILLA_DROPS is set).
+        // 9b. ItemInWorldManager tryHarvestBlock (head veto returning false on cancel + tail scope exit).
+        // Block.harvestBlock drop suppression is patched after addExhaustion in patchClassWithExtra so
+        // mining credit and exhaustion still run when OUT_SUPPRESS_VANILLA_DROPS is set.
         list.add(headVeto(
             "iiwm.tryHarvestBlock.head", MC_ITEM_IN_WORLD_MANAGER, "tryHarvestBlock", "(III)Z",
             false, false, false,
@@ -686,12 +722,6 @@ public final class Mc17PatchPlan {
             "iiwm.tryHarvestBlock.tail", MC_ITEM_IN_WORLD_MANAGER, "tryHarvestBlock", "(III)Z",
             false, false,
             "onTryHarvestBlock17Tail", "()V"));
-        list.add(headVeto(
-            "block.harvestBlock.suppress", MC_BLOCK, "harvestBlock",
-            "(Lnet/minecraft/world/World;Lnet/minecraft/entity/player/EntityPlayer;IIII)V",
-            false, false, false,
-            "shouldSuppressBlockDrops17", "(Ljava/lang/Object;III)Z",
-            Arg.ALOAD_1, Arg.ILOAD_3, Arg.iload(4), Arg.iload(5)));
 
         // 10. CommandHandler executeCommand (head veto returning 1 when handled to suppress
         // CommandNotFoundException).
@@ -903,6 +933,9 @@ public final class Mc17PatchPlan {
     public Set<String> targetRuntimeClasses() {
         Set<String> set = new LinkedHashSet<String>(hooksByRuntimeOwner.keySet());
         set.addAll(fieldsByRuntimeOwner.keySet());
+        if (harvestBlockOwner != null) {
+            set.add(harvestBlockOwner);
+        }
         return Collections.unmodifiableSet(set);
     }
 
@@ -910,6 +943,9 @@ public final class Mc17PatchPlan {
     public boolean targetsClass(String runtimeInternalName) {
         if (runtimeInternalName == null) {
             return false;
+        }
+        if (runtimeInternalName.equals(harvestBlockOwner)) {
+            return true;
         }
         List<MethodHook> h = hooksByRuntimeOwner.get(runtimeInternalName);
         if (h != null && !h.isEmpty()) {
@@ -1019,13 +1055,32 @@ public final class Mc17PatchPlan {
             fields.addAll(baseFields);
             fields.addAll(extraFields);
         }
-        if (hooks.isEmpty() && fields.isEmpty()) {
+        boolean patchHarvest = runtimeInternalName.equals(harvestBlockOwner)
+            && harvestBlockMethod != null && harvestBlockDesc != null;
+        if (hooks.isEmpty() && fields.isEmpty() && !patchHarvest) {
             return null;
         }
-        // Mc17PatchPlan declares no <init> hooks and no manual StackMapTable shifter; ClassFilePatcherV2
+        // Mc17PatchPlan declares no <init> hooks and no local StackMapTable shifter; ClassFilePatcherV2
         // handles framed and frameless major == 50 bytecode and remaps ITEM_Uninitialized (tag 8) offsets
-        // with strict < 65535 bounds checks.
-        return ClassFilePatcherV2.patch(classBytes, hooks, fields);
+        // with strict < 65535 bounds checks. Block.harvestBlock drop suppression delegates to
+        // Mc21PatchPlan.patchHarvestBlockDropGuard17 (post-addExhaustion guard).
+        byte[] cur = classBytes;
+        boolean changed = false;
+        if (!hooks.isEmpty() || !fields.isEmpty()) {
+            byte[] patched = ClassFilePatcherV2.patch(cur, hooks, fields);
+            if (patched != null) {
+                cur = patched;
+                changed = true;
+            }
+        }
+        if (patchHarvest) {
+            byte[] guarded = Mc21PatchPlan.patchHarvestBlockDropGuard17(cur, harvestBlockMethod, harvestBlockDesc);
+            if (guarded != null) {
+                cur = guarded;
+                changed = true;
+            }
+        }
+        return changed ? cur : null;
     }
 
     /**

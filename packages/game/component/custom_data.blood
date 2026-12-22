@@ -84,6 +84,29 @@ priv fn is_valid_nbt_compound_payload(raw: [u8]) -> bool {
     decode_nbt_bounded(raw).is_some()
 }
 
+priv fn is_empty_unnamed_nbt(raw: [u8]) -> bool {
+    raw.len() == 4u64
+        && raw[0u64] == 10u8
+        && raw[1u64] == 0u8
+        && raw[2u64] == 0u8
+        && raw[3u64] == 0u8
+}
+
+priv fn is_empty_compound_nbt(raw: [u8]) -> bool {
+    if is_empty_unnamed_nbt(raw) {
+        return true
+    }
+    let .Some(doc) = decode_nbt_bounded(raw) else {
+        return false
+    }
+    if nbt.NbtDoc.tag_of(doc, doc.root) != nbt.TAG_COMPOUND {
+        return false
+    }
+    let work: Vec<NbtCopyChild> = Vec.new<NbtCopyChild>()
+    let span: (u64, u64) = gather_children(doc, doc.root, false, mut work)
+    span.0 == span.1
+}
+
 priv fn doc_has_duplicate_compound_keys(doc: nbt.NbtDoc) -> bool {
     let pool: [u8] = doc.strings.view_of()
     let work: Vec<NbtCopyChild> = Vec.new<NbtCopyChild>()
@@ -288,13 +311,26 @@ priv fn unwrap_decoded_patch(raw: [u8], patch: ComponentPatch) -> Option<Vec<u8>
     if inner_patch.entries.len() == 0u64 {
         return .None
     }
+    let inner_has_wrap: bool = false
     let k_idx: u64 = 0u64
     while k_idx < inner_patch.entries.len() {
         let ie: ComponentEntry = inner_patch.entries[k_idx]
-        if !is_allowed_inner_entry(kind, ie) || ComponentPatch.has_key(patch, ie.key_id) {
+        if !ie.removed
+            && other_count == 0u64
+            && ie.key_id == KEY_CUSTOM_DATA
+            && is_empty_unnamed_nbt(ie.payload.view_of())
+            && (kind == .Canonical || kind == .LegacyMek)
+        {
+            // Explicit empty unnamed minecraft:custom_data preserved from before wrapping.
+        } else if is_allowed_inner_entry(kind, ie) && !ComponentPatch.has_key(patch, ie.key_id) {
+            inner_has_wrap = true
+        } else {
             return .None
         }
         k_idx += 1u64
+    }
+    if !inner_has_wrap {
+        return .None
     }
     if other_count == 0u64 && patch.entries.len() == 1u64 {
         return .Some(clone_byte_slice(inner_slice))
@@ -382,7 +418,9 @@ pub fn has_wrapped_custom_data_mcp1(raw: [u8]) -> bool {
 /// `minecraft:custom_data`, using canonical named-root NBT with empty root name and unsigned
 /// UTF-8-sorted keys matching `JavaNbtMutf8.writeNamedCompoundCanonical`.
 ///
-/// Preserves sibling host-native components and existing `minecraft:custom_data` fields.
+/// Preserves sibling host-native components, existing `minecraft:custom_data` fields, and an
+/// explicit empty `minecraft:custom_data` compound (recorded canonically as `0a 00 00 00` inside
+/// the wrapped payload so it stays distinct from an absent `minecraft:custom_data` component).
 /// Idempotent on already-wrapped canonical patches and normalizes valid legacy per-mod wrappers
 /// (`"marrow_rs_mcp1"`, `"marrow_eio_mcp1"`, `"marrow_lio_mcp1"`, `"marrow_mek_mcp1"`) to
 /// `"marrow_mcp1"`. Returns `.None` on invalid `MCP1`, malformed `minecraft:custom_data` NBT,
@@ -469,14 +507,28 @@ pub fn wrap_host_custom_data_mcp1(raw: [u8]) -> Option<Vec<u8>> {
     if inner_patch.entries.len() == 0u64 {
         return .Some(clone_byte_slice(base_raw))
     }
+    let cd_is_empty: bool = match existing_cd_idx {
+        .Some(ci) => is_empty_compound_nbt(patch.entries[ci].payload.view_of()),
+        .None => false,
+    }
+    if cd_is_empty {
+        // Record explicit empty unnamed custom_data inside the wrapped payload so decode
+        // distinguishes it from an absent custom_data component.
+        let empty_nbt: [u8; 4] = [10u8, 0u8, 0u8, 0u8]
+        ComponentPatch.set_key(mut inner_patch, KEY_CUSTOM_DATA, empty_nbt)
+    }
     let .Some(inner_bytes) = encode_patch_checked(inner_patch) else {
         return .None
     }
     let nbt_opt: Option<Vec<u8>> = match existing_cd_idx {
-        .Some(ci) => encode_wrapped_custom_data_nbt(
-            .Some(patch.entries[ci].payload.view_of()),
-            inner_bytes.view_of(),
-        ),
+        .Some(ci) => if cd_is_empty {
+            encode_wrapped_custom_data_nbt(.None, inner_bytes.view_of())
+        } else {
+            encode_wrapped_custom_data_nbt(
+                .Some(patch.entries[ci].payload.view_of()),
+                inner_bytes.view_of(),
+            )
+        },
         .None => encode_wrapped_custom_data_nbt(.None, inner_bytes.view_of()),
     }
     let .Some(nbt_bytes) = nbt_opt else {

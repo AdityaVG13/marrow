@@ -589,3 +589,113 @@ test "custom_data_mcp1_rejects_malformed_nbt_and_unexpected_inner_keys" {
     assert std.bytes.eq(rm_van_w.view_of(), rm_van_raw.view_of())
     assert std.bytes.eq(rm_van_u.view_of(), rm_van_raw.view_of())
 }
+
+test "custom_data_mcp1_preserves_explicit_empty_compound_and_rejects_smuggled" {
+    let empty_nbt: [u8; 4] = [10u8, 0u8, 0u8, 0u8]
+    let energy_bytes: Vec<u8> = encode_energy_i64(4200i64)
+
+    // 1. marrow:energy + explicit empty minecraft:custom_data retains both keys across wrap/unwrap
+    //    and encodes distinctly from marrow:energy without minecraft:custom_data.
+    let with_empty_p: ComponentPatch = ComponentPatch.new()
+    ComponentPatch.set_key(mut with_empty_p, KEY_ENERGY, energy_bytes.view_of())
+    ComponentPatch.set_key(mut with_empty_p, KEY_CUSTOM_DATA, empty_nbt)
+    let .Some(with_empty_raw) = encode_patch_checked(with_empty_p) else { assert false; return }
+
+    let without_cd_raw: Vec<u8> = cdt_make_single(KEY_ENERGY, energy_bytes.view_of())
+
+    let .Some(w_empty) = wrap_host_custom_data_mcp1(with_empty_raw.view_of()) else { assert false; return }
+    let .Some(w_plain) = wrap_host_custom_data_mcp1(without_cd_raw.view_of()) else { assert false; return }
+    assert has_wrapped_custom_data_mcp1(w_empty.view_of())
+    assert !std.bytes.eq(w_empty.view_of(), w_plain.view_of())
+
+    // Idempotent wrap.
+    let .Some(w_empty_2) = wrap_host_custom_data_mcp1(w_empty.view_of()) else { assert false; return }
+    assert std.bytes.eq(w_empty.view_of(), w_empty_2.view_of())
+
+    // Exact round-trip unwrap restores both marrow:energy and minecraft:custom_data (0a 00 00 00).
+    let .Some(u_empty) = unwrap_host_custom_data_mcp1(w_empty.view_of()) else { assert false; return }
+    assert std.bytes.eq(u_empty.view_of(), with_empty_raw.view_of())
+    let .Some(u_plain) = unwrap_host_custom_data_mcp1(w_plain.view_of()) else { assert false; return }
+    assert std.bytes.eq(u_plain.view_of(), without_cd_raw.view_of())
+
+    // 2. Sibling host-native component alongside marrow:energy + explicit empty custom_data.
+    let sib_p: ComponentPatch = ComponentPatch.new()
+    ComponentPatch.set_key(mut sib_p, KEY_ENERGY, energy_bytes.view_of())
+    ComponentPatch.set_key(mut sib_p, KEY_CUSTOM_DATA, empty_nbt)
+    ComponentPatch.set_key(mut sib_p, KEY_DAMAGE, encode_i32_payload(7i32).view_of())
+    let .Some(sib_raw) = encode_patch_checked(sib_p) else { assert false; return }
+    let .Some(sib_w) = wrap_host_custom_data_mcp1(sib_raw.view_of()) else { assert false; return }
+    let .Some(sib_u) = unwrap_host_custom_data_mcp1(sib_w.view_of()) else { assert false; return }
+    assert std.bytes.eq(sib_u.view_of(), sib_raw.view_of())
+
+    // 3. Explicit empty custom_data alone passes through unchanged without adding a wrapper.
+    let only_empty_raw: Vec<u8> = cdt_make_single(KEY_CUSTOM_DATA, empty_nbt)
+    let .Some(only_empty_w) = wrap_host_custom_data_mcp1(only_empty_raw.view_of()) else { assert false; return }
+    assert !has_wrapped_custom_data_mcp1(only_empty_w.view_of())
+    assert std.bytes.eq(only_empty_w.view_of(), only_empty_raw.view_of())
+
+    // 4. Empty named-root custom_data canonicalizes to 0a 00 00 00 instead of disappearing.
+    let named_empty_nbt: [u8; 5] = [10u8, 0u8, 1u8, 'a', 0u8]
+    let named_p: ComponentPatch = ComponentPatch.new()
+    ComponentPatch.set_key(mut named_p, KEY_ENERGY, energy_bytes.view_of())
+    ComponentPatch.set_key(mut named_p, KEY_CUSTOM_DATA, named_empty_nbt)
+    let .Some(named_raw) = encode_patch_checked(named_p) else { assert false; return }
+    let .Some(named_w) = wrap_host_custom_data_mcp1(named_raw.view_of()) else { assert false; return }
+    let .Some(named_u) = unwrap_host_custom_data_mcp1(named_w.view_of()) else { assert false; return }
+    assert std.bytes.eq(named_u.view_of(), with_empty_raw.view_of())
+
+    // 5. Legacy Mekanism wrapper carrying explicit empty custom_data unwraps and normalizes.
+    let mek_inner_p: ComponentPatch = ComponentPatch.new()
+    ComponentPatch.set_key(mut mek_inner_p, "mekanism:item_kind", [3u8])
+    ComponentPatch.set_key(mut mek_inner_p, KEY_CUSTOM_DATA, empty_nbt)
+    let .Some(mek_inner_raw) = encode_patch_checked(mek_inner_p) else { assert false; return }
+    let mek_wrapped_raw: Vec<u8> = cdt_make_single(
+        KEY_CUSTOM_DATA,
+        cdt_wrap_field_nbt(LEGACY_CUSTOM_DATA_MEK_FIELD, mek_inner_raw.view_of()).view_of(),
+    )
+    let .Some(mek_u) = unwrap_host_custom_data_mcp1(mek_wrapped_raw.view_of()) else { assert false; return }
+    assert std.bytes.eq(mek_u.view_of(), mek_inner_raw.view_of())
+    let .Some(mek_norm) = wrap_host_custom_data_mcp1(mek_wrapped_raw.view_of()) else { assert false; return }
+    let .Some(mek_norm_u) = unwrap_host_custom_data_mcp1(mek_norm.view_of()) else { assert false; return }
+    assert std.bytes.eq(mek_norm_u.view_of(), mek_inner_raw.view_of())
+
+    // 6. Reject inner empty custom_data when outer custom_data also holds a sibling NBT field.
+    let clash_doc: nbt.NbtDoc = nbt.NbtDoc.new()
+    assert nbt.NbtDoc.put_int(mut clash_doc, clash_doc.root, "foo", 1i32) != nbt.NO_NODE
+    assert nbt.NbtDoc.put_byte_array(mut clash_doc, clash_doc.root, CUSTOM_DATA_MCP1_FIELD, with_empty_raw.view_of()) != nbt.NO_NODE
+    let clash_raw: Vec<u8> = cdt_make_single(KEY_CUSTOM_DATA, nbt.encode_nbt(clash_doc).view_of())
+    assert unwrap_host_custom_data_mcp1(clash_raw.view_of()).is_none()
+    assert wrap_host_custom_data_mcp1(clash_raw.view_of()).is_none()
+
+    // 7. Reject non-empty or removed inner custom_data even alongside a wrapped key.
+    let nonempty_doc: nbt.NbtDoc = nbt.NbtDoc.new()
+    assert nbt.NbtDoc.put_int(mut nonempty_doc, nonempty_doc.root, "k", 9i32) != nbt.NO_NODE
+    let ne_inner_p: ComponentPatch = ComponentPatch.new()
+    ComponentPatch.set_key(mut ne_inner_p, KEY_ENERGY, energy_bytes.view_of())
+    ComponentPatch.set_key(mut ne_inner_p, KEY_CUSTOM_DATA, nbt.encode_nbt(nonempty_doc).view_of())
+    let .Some(ne_inner_raw) = encode_patch_checked(ne_inner_p) else { assert false; return }
+    assert unwrap_host_custom_data_mcp1(
+        cdt_make_single(KEY_CUSTOM_DATA, cdt_wrap_field_nbt(CUSTOM_DATA_MCP1_FIELD, ne_inner_raw.view_of()).view_of()).view_of(),
+    ).is_none()
+
+    let rem_cd_p: ComponentPatch = ComponentPatch.new()
+    ComponentPatch.set_key(mut rem_cd_p, KEY_ENERGY, energy_bytes.view_of())
+    ComponentPatch.remove_key(mut rem_cd_p, KEY_CUSTOM_DATA)
+    let .Some(rem_cd_raw) = encode_patch_checked(rem_cd_p) else { assert false; return }
+    assert unwrap_host_custom_data_mcp1(
+        cdt_make_single(KEY_CUSTOM_DATA, cdt_wrap_field_nbt(CUSTOM_DATA_MCP1_FIELD, rem_cd_raw.view_of()).view_of()).view_of(),
+    ).is_none()
+
+    // 8. Reject lone inner empty custom_data in LegacyMek and any inner empty custom_data in other legacy wrappers.
+    let lone_empty: Vec<u8> = cdt_make_single(KEY_CUSTOM_DATA, empty_nbt)
+    assert unwrap_host_custom_data_mcp1(
+        cdt_make_single(KEY_CUSTOM_DATA, cdt_wrap_field_nbt(LEGACY_CUSTOM_DATA_MEK_FIELD, lone_empty.view_of()).view_of()).view_of(),
+    ).is_none()
+    let eio_inner_p: ComponentPatch = ComponentPatch.new()
+    ComponentPatch.set_key(mut eio_inner_p, "enderio:energy", [1u8])
+    ComponentPatch.set_key(mut eio_inner_p, KEY_CUSTOM_DATA, empty_nbt)
+    let .Some(eio_inner_raw) = encode_patch_checked(eio_inner_p) else { assert false; return }
+    assert unwrap_host_custom_data_mcp1(
+        cdt_make_single(KEY_CUSTOM_DATA, cdt_wrap_field_nbt(LEGACY_CUSTOM_DATA_EIO_FIELD, eio_inner_raw.view_of()).view_of()).view_of(),
+    ).is_none()
+}

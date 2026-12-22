@@ -197,10 +197,12 @@ public final class Mc21PatchPlan {
             + "Ljava/util/List;)Lnet/minecraft/network/codec/StreamCodec;";
     private static final String DESC_HANDLE_CLIENTBOUND_CUSTOM_PAYLOAD =
         "(L" + MOJANG_CLIENTBOUND_CUSTOM_PAYLOAD_PACKET + ";)V";
-    private static final String DESC_BLOCK_PLAYER_DESTROY =
-        "(L" + MOJANG_LEVEL + ";Lnet/minecraft/world/entity/player/Player;L" + MOJANG_BLOCK_POS
-            + ";Lnet/minecraft/world/level/block/state/BlockState;"
-            + "Lnet/minecraft/world/level/block/entity/BlockEntity;L" + MOJANG_ITEM_STACK + ";)V";
+    private static final String DESC_BLOCK_DROP_RESOURCES =
+        "(Lnet/minecraft/world/level/block/state/BlockState;L" + MOJANG_LEVEL + ";L" + MOJANG_BLOCK_POS
+            + ";Lnet/minecraft/world/level/block/entity/BlockEntity;"
+            + "Lnet/minecraft/world/entity/Entity;L" + MOJANG_ITEM_STACK + ";)V";
+    private static final String HARVEST_SUPPRESS_METHOD_17 = "shouldSuppressBlockDrops17";
+    private static final String HARVEST_SUPPRESS_DESC_17 = "(Ljava/lang/Object;III)Z";
 
     private static final String[] UNOBFUSCATED_PREFIXES = {
         "java/",
@@ -1086,16 +1088,18 @@ public final class Mc21PatchPlan {
     }
 
     static ClassPlan resolveBlockPlayerDestroyPlan(SymbolTable symbols) {
-        String[] m = resolveMappedMethod(symbols, MOJANG_BLOCK, "playerDestroy", DESC_BLOCK_PLAYER_DESTROY);
+        // Guard static Block.dropResources rather than Block.playerDestroy so mining statistics
+        // (Stats.BLOCK_MINED) and food exhaustion still run when vanilla drops are suppressed.
+        String[] m = resolveMappedMethod(symbols, MOJANG_BLOCK, "dropResources", DESC_BLOCK_DROP_RESOURCES);
         if (m == null) {
             return null;
         }
         MethodHook hook = MethodHook.headVeto(
             m[1], m[2],
             BRIDGE_CLASS, "shouldSuppressPlayerDestroy", "(Ljava/lang/Object;Ljava/lang/Object;I)Z",
-            Arg.ALOAD_1, Arg.ALOAD_3, MC_VER_ARG);
+            Arg.ALOAD_1, Arg.ALOAD_2, MC_VER_ARG);
         ResolvedHook rh = new ResolvedHook(
-            MOJANG_BLOCK, "playerDestroy", DESC_BLOCK_PLAYER_DESTROY,
+            MOJANG_BLOCK, "dropResources", DESC_BLOCK_DROP_RESOURCES,
             m[0], m[1], m[2], false, false, hook);
         return new ClassPlan(
             MOJANG_BLOCK, m[0],
@@ -2708,6 +2712,643 @@ public final class Mc21PatchPlan {
         return out.toByteArray();
     }
 
+    /**
+     * Inserts a {@code if (MarrowBridge.shouldSuppressBlockDrops17(world, x, y, z)) return;}
+     * guard inside Minecraft 1.7.10 {@code Block.harvestBlock(World, EntityPlayer, int, int, int, int)}
+     * immediately after the {@code EntityPlayer.addExhaustion(float)} call so mining credit and
+     * exhaustion still run when vanilla drops are suppressed.
+     *
+     * <p>Reuses {@link #rewriteStackMapTable} when a {@code StackMapTable} is present, synthesizes a
+     * single {@code same_frame} only for {@code major >= 51} (keeping frameless {@code major == 50}
+     * classfiles frameless), and returns {@code null} when unmatched, unsafe, or already patched.
+     */
+    static byte[] patchHarvestBlockDropGuard17(byte[] classBytes, String methodName, String methodDesc) {
+        if (classBytes == null || classBytes.length < 24 || readU32(classBytes, 0) != 0xCAFEBABE) {
+            return null;
+        }
+        if (methodName == null || methodName.isEmpty() || methodDesc == null) {
+            return null;
+        }
+        final String suffix = ";IIII)V";
+        if (!methodDesc.startsWith("(L") || !methodDesc.endsWith(suffix)) {
+            return null;
+        }
+        int semi1 = methodDesc.indexOf(';', 2);
+        if (semi1 <= 2 || semi1 + 1 >= methodDesc.length() || methodDesc.charAt(semi1 + 1) != 'L') {
+            return null;
+        }
+        int semi2 = methodDesc.indexOf(';', semi1 + 2);
+        if (semi2 <= semi1 + 2 || semi2 != methodDesc.length() - suffix.length()) {
+            return null;
+        }
+        String playerInternal = methodDesc.substring(semi1 + 2, semi2);
+
+        int major = readU16(classBytes, 6);
+        int origCpCount = readU16(classBytes, 8);
+        if (origCpCount < 1) {
+            return null;
+        }
+        int cpStart = 10;
+        String[] utf8ByIdx = new String[origCpCount];
+        int[] classNameByIdx = new int[origCpCount];
+        int[] refTagByIdx = new int[origCpCount];
+        int[] refClassByIdx = new int[origCpCount];
+        int[] refNatByIdx = new int[origCpCount];
+        int[] natNameByIdx = new int[origCpCount];
+        int[] natDescByIdx = new int[origCpCount];
+        int pos = cpStart;
+        for (int i = 1; i < origCpCount; i++) {
+            if (pos >= classBytes.length) {
+                return null;
+            }
+            int tag = classBytes[pos++] & 0xFF;
+            switch (tag) {
+                case 1: {
+                    if (pos + 2 > classBytes.length) {
+                        return null;
+                    }
+                    int len = readU16(classBytes, pos);
+                    pos += 2;
+                    if (len > classBytes.length - pos) {
+                        return null;
+                    }
+                    utf8ByIdx[i] = new String(classBytes, pos, len, java.nio.charset.StandardCharsets.UTF_8);
+                    pos += len;
+                    break;
+                }
+                case 3:
+                case 4:
+                case 17:
+                case 18:
+                    if (pos + 4 > classBytes.length) {
+                        return null;
+                    }
+                    pos += 4;
+                    break;
+                case 5:
+                case 6:
+                    if (i + 1 >= origCpCount || pos + 8 > classBytes.length) {
+                        return null;
+                    }
+                    pos += 8;
+                    i++;
+                    break;
+                case 7:
+                    if (pos + 2 > classBytes.length) {
+                        return null;
+                    }
+                    classNameByIdx[i] = readU16(classBytes, pos);
+                    pos += 2;
+                    break;
+                case 8:
+                case 16:
+                case 19:
+                case 20:
+                    if (pos + 2 > classBytes.length) {
+                        return null;
+                    }
+                    pos += 2;
+                    break;
+                case 9:
+                case 10:
+                case 11:
+                    if (pos + 4 > classBytes.length) {
+                        return null;
+                    }
+                    refTagByIdx[i] = tag;
+                    refClassByIdx[i] = readU16(classBytes, pos);
+                    refNatByIdx[i] = readU16(classBytes, pos + 2);
+                    pos += 4;
+                    break;
+                case 12:
+                    if (pos + 4 > classBytes.length) {
+                        return null;
+                    }
+                    natNameByIdx[i] = readU16(classBytes, pos);
+                    natDescByIdx[i] = readU16(classBytes, pos + 2);
+                    pos += 4;
+                    break;
+                case 15:
+                    if (pos + 3 > classBytes.length) {
+                        return null;
+                    }
+                    pos += 3;
+                    break;
+                default:
+                    return null;
+            }
+        }
+        int cpEnd = pos;
+        if (pos + 8 > classBytes.length) {
+            return null;
+        }
+        int headerAndFieldsStart = pos;
+        pos += 6;
+        int ifCount = readU16(classBytes, pos);
+        pos += 2;
+        if (ifCount * 2 > classBytes.length - pos) {
+            return null;
+        }
+        pos += ifCount * 2;
+        if (pos + 2 > classBytes.length) {
+            return null;
+        }
+        int fieldCount = readU16(classBytes, pos);
+        pos += 2;
+        for (int i = 0; i < fieldCount; i++) {
+            if (pos + 8 > classBytes.length) {
+                return null;
+            }
+            pos = skipClassAttributesChecked(classBytes, pos + 6);
+            if (pos < 0) {
+                return null;
+            }
+        }
+        if (pos + 2 > classBytes.length) {
+            return null;
+        }
+        int methodsStart = pos;
+
+        int bridgeUtfIdx = -1;
+        int bridgeClsIdx = -1;
+        int nameUtfIdx = -1;
+        int descUtfIdx = -1;
+        int natIdx = -1;
+        int methodRefIdx = -1;
+        int smtUtfIdx = -1;
+        for (int i = 1; i < origCpCount; i++) {
+            String s = utf8ByIdx[i];
+            if (s != null) {
+                if (bridgeUtfIdx < 0 && BRIDGE_CLASS.equals(s)) {
+                    bridgeUtfIdx = i;
+                } else if (nameUtfIdx < 0 && HARVEST_SUPPRESS_METHOD_17.equals(s)) {
+                    nameUtfIdx = i;
+                } else if (descUtfIdx < 0 && HARVEST_SUPPRESS_DESC_17.equals(s)) {
+                    descUtfIdx = i;
+                } else if (smtUtfIdx < 0 && "StackMapTable".equals(s)) {
+                    smtUtfIdx = i;
+                }
+            } else if (bridgeClsIdx < 0 && classNameByIdx[i] > 0 && classNameByIdx[i] < origCpCount
+                && BRIDGE_CLASS.equals(utf8ByIdx[classNameByIdx[i]])) {
+                bridgeClsIdx = i;
+            } else if (natIdx < 0 && natNameByIdx[i] > 0 && natNameByIdx[i] < origCpCount
+                && natDescByIdx[i] > 0 && natDescByIdx[i] < origCpCount
+                && HARVEST_SUPPRESS_METHOD_17.equals(utf8ByIdx[natNameByIdx[i]])
+                && HARVEST_SUPPRESS_DESC_17.equals(utf8ByIdx[natDescByIdx[i]])) {
+                natIdx = i;
+            } else if (methodRefIdx < 0 && refTagByIdx[i] == 10) {
+                int ci = refClassByIdx[i];
+                int ni = refNatByIdx[i];
+                if (ci > 0 && ci < origCpCount && classNameByIdx[ci] > 0 && classNameByIdx[ci] < origCpCount
+                    && BRIDGE_CLASS.equals(utf8ByIdx[classNameByIdx[ci]])
+                    && ni > 0 && ni < origCpCount
+                    && natNameByIdx[ni] > 0 && natNameByIdx[ni] < origCpCount
+                    && natDescByIdx[ni] > 0 && natDescByIdx[ni] < origCpCount
+                    && HARVEST_SUPPRESS_METHOD_17.equals(utf8ByIdx[natNameByIdx[ni]])
+                    && HARVEST_SUPPRESS_DESC_17.equals(utf8ByIdx[natDescByIdx[ni]])) {
+                    methodRefIdx = i;
+                }
+            }
+        }
+
+        java.io.ByteArrayOutputStream cpExtra = new java.io.ByteArrayOutputStream(160);
+        int nextIdx = origCpCount;
+        if (methodRefIdx < 0) {
+            if (bridgeClsIdx < 0) {
+                if (bridgeUtfIdx < 0) {
+                    if (nextIdx >= MAX_U2) {
+                        return null;
+                    }
+                    bridgeUtfIdx = nextIdx++;
+                    writeUtf8Cp(cpExtra, BRIDGE_CLASS);
+                }
+                if (nextIdx >= MAX_U2) {
+                    return null;
+                }
+                bridgeClsIdx = nextIdx++;
+                cpExtra.write(7);
+                writeU16(cpExtra, bridgeUtfIdx);
+            }
+            if (natIdx < 0) {
+                if (nameUtfIdx < 0) {
+                    if (nextIdx >= MAX_U2) {
+                        return null;
+                    }
+                    nameUtfIdx = nextIdx++;
+                    writeUtf8Cp(cpExtra, HARVEST_SUPPRESS_METHOD_17);
+                }
+                if (descUtfIdx < 0) {
+                    if (nextIdx >= MAX_U2) {
+                        return null;
+                    }
+                    descUtfIdx = nextIdx++;
+                    writeUtf8Cp(cpExtra, HARVEST_SUPPRESS_DESC_17);
+                }
+                if (nextIdx >= MAX_U2) {
+                    return null;
+                }
+                natIdx = nextIdx++;
+                cpExtra.write(12);
+                writeU16(cpExtra, nameUtfIdx);
+                writeU16(cpExtra, descUtfIdx);
+            }
+            if (nextIdx >= MAX_U2) {
+                return null;
+            }
+            methodRefIdx = nextIdx++;
+            cpExtra.write(10);
+            writeU16(cpExtra, bridgeClsIdx);
+            writeU16(cpExtra, natIdx);
+        }
+        int[] cpState = new int[] { nextIdx, smtUtfIdx };
+        byte[] guard = new byte[] {
+            (byte) 0x2B,                                                           // aload_1 (world)
+            (byte) 0x1D,                                                           // iload_3 (x)
+            (byte) 0x15, 0x04,                                                     // iload 4 (y)
+            (byte) 0x15, 0x05,                                                     // iload 5 (z)
+            (byte) 0xB8, (byte) ((methodRefIdx >>> 8) & 0xFF), (byte) (methodRefIdx & 0xFF), // invokestatic
+            (byte) 0x99, 0x00, 0x04,                                               // ifeq +4 -> insertPc + 13
+            (byte) 0xB1                                                            // return
+        };
+
+        int methodCount = readU16(classBytes, pos);
+        pos += 2;
+        java.io.ByteArrayOutputStream methodsOut = new java.io.ByteArrayOutputStream(
+            classBytes.length - methodsStart + 64);
+        writeU16(methodsOut, methodCount);
+        boolean modified = false;
+        for (int i = 0; i < methodCount; i++) {
+            if (pos + 8 > classBytes.length) {
+                return null;
+            }
+            int mStart = pos;
+            int mFlags = readU16(classBytes, pos);
+            int mNameIdx = readU16(classBytes, pos + 2);
+            int mDescIdx = readU16(classBytes, pos + 4);
+            int attrCount = readU16(classBytes, pos + 6);
+            String mName = (mNameIdx > 0 && mNameIdx < origCpCount) ? utf8ByIdx[mNameIdx] : null;
+            String mDesc = (mDescIdx > 0 && mDescIdx < origCpCount) ? utf8ByIdx[mDescIdx] : null;
+            // Instance, concrete method (exclude static=0x0008, native=0x0100, abstract=0x0400).
+            boolean match = (mFlags & 0x0508) == 0 && methodName.equals(mName) && methodDesc.equals(mDesc);
+            if (!match) {
+                int nextPos = skipClassAttributesChecked(classBytes, pos + 6);
+                if (nextPos < 0) {
+                    return null;
+                }
+                methodsOut.write(classBytes, mStart, nextPos - mStart);
+                pos = nextPos;
+                continue;
+            }
+            methodsOut.write(classBytes, mStart, 8);
+            pos += 8;
+            for (int a = 0; a < attrCount; a++) {
+                if (pos + 6 > classBytes.length) {
+                    return null;
+                }
+                int aNameIdx = readU16(classBytes, pos);
+                int aLen = readU32(classBytes, pos + 2);
+                int aBody = pos + 6;
+                if (aLen < 0 || aLen > classBytes.length - aBody) {
+                    return null;
+                }
+                String aName = (aNameIdx > 0 && aNameIdx < origCpCount) ? utf8ByIdx[aNameIdx] : null;
+                if ("Code".equals(aName)) {
+                    byte[] rewritten = insertHarvestDropGuardInCode17(
+                        classBytes, aBody, aLen, major, playerInternal, guard, cpState, cpExtra,
+                        utf8ByIdx, classNameByIdx, refTagByIdx, refClassByIdx,
+                        refNatByIdx, natNameByIdx, natDescByIdx
+                    );
+                    if (rewritten != null) {
+                        writeU16(methodsOut, aNameIdx);
+                        writeU32(methodsOut, rewritten.length);
+                        methodsOut.write(rewritten, 0, rewritten.length);
+                        modified = true;
+                    } else {
+                        methodsOut.write(classBytes, pos, 6 + aLen);
+                    }
+                } else {
+                    methodsOut.write(classBytes, pos, 6 + aLen);
+                }
+                pos = aBody + aLen;
+            }
+        }
+        if (!modified) {
+            return null;
+        }
+        int classAttrsStart = pos;
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream(
+            classBytes.length + cpExtra.size() + 64);
+        out.write(classBytes, 0, 8);
+        writeU16(out, cpState[0]);
+        out.write(classBytes, cpStart, cpEnd - cpStart);
+        byte[] cpExtraBytes = cpExtra.toByteArray();
+        out.write(cpExtraBytes, 0, cpExtraBytes.length);
+        out.write(classBytes, headerAndFieldsStart, methodsStart - headerAndFieldsStart);
+        byte[] methodsBytes = methodsOut.toByteArray();
+        out.write(methodsBytes, 0, methodsBytes.length);
+        out.write(classBytes, classAttrsStart, classBytes.length - classAttrsStart);
+        return out.toByteArray();
+    }
+
+    private static byte[] insertHarvestDropGuardInCode17(
+        byte[] b, int body, int bodyLen, int major, String playerInternal, byte[] guard,
+        int[] cpState, java.io.ByteArrayOutputStream cpExtra,
+        String[] utf8ByIdx, int[] classNameByIdx, int[] refTagByIdx, int[] refClassByIdx,
+        int[] refNatByIdx, int[] natNameByIdx, int[] natDescByIdx
+    ) {
+        int end = body + bodyLen;
+        if (bodyLen < 12) {
+            return null;
+        }
+        int maxStack = readU16(b, body);
+        int maxLocals = readU16(b, body + 2);
+        int codeLen = readU32(b, body + 4);
+        int codeOff = body + 8;
+        int delta = guard.length;
+        if (codeLen <= 0 || codeLen > end - codeOff || codeLen + delta > 65534) {
+            return null;
+        }
+        int cpCount = utf8ByIdx.length;
+        int insertPc = findPostExhaustionInsertPc17(
+            b, codeOff, codeLen, playerInternal,
+            utf8ByIdx, classNameByIdx, refTagByIdx, refClassByIdx, refNatByIdx, natDescByIdx);
+        if (insertPc <= 0 || insertPc > codeLen) {
+            return null;
+        }
+        // Idempotent: skip when the exact guard sequence is already present at insertPc.
+        if (insertPc + delta <= codeLen) {
+            boolean already = true;
+            for (int k = 0; k < delta; k++) {
+                if (b[codeOff + insertPc + k] != guard[k]) {
+                    already = false;
+                    break;
+                }
+            }
+            if (already) {
+                return null;
+            }
+        }
+        // Validate exception_table: no handler may enter before insertPc.
+        int pos = codeOff + codeLen;
+        if (pos + 2 > end) {
+            return null;
+        }
+        int exCount = readU16(b, pos);
+        pos += 2;
+        if ((long) exCount * 8L + 2L > (long) (end - pos)) {
+            return null;
+        }
+        int exTablePos = pos;
+        for (int i = 0; i < exCount; i++) {
+            int sp = readU16(b, pos);
+            int ep = readU16(b, pos + 2);
+            int hp = readU16(b, pos + 4);
+            if (sp > codeLen || ep > codeLen || sp > ep || hp >= codeLen || hp < insertPc) {
+                return null;
+            }
+            pos += 8;
+        }
+
+        int subCount = readU16(b, pos);
+        pos += 2;
+        boolean hasSmt = false;
+        int targetPc = insertPc + delta;
+        java.io.ByteArrayOutputStream subOut = new java.io.ByteArrayOutputStream(Math.max(16, (end - pos) + 16));
+        for (int i = 0; i < subCount; i++) {
+            if (pos + 6 > end) {
+                return null;
+            }
+            int aNameIdx = readU16(b, pos);
+            int aLen = readU32(b, pos + 2);
+            int aBody = pos + 6;
+            if (aLen < 0 || aLen > end - aBody) {
+                return null;
+            }
+            String aName = (aNameIdx > 0 && aNameIdx < cpCount) ? utf8ByIdx[aNameIdx] : null;
+            if ("LineNumberTable".equals(aName)) {
+                if (aLen < 2) {
+                    return null;
+                }
+                int n = readU16(b, aBody);
+                if (2 + n * 4 != aLen) {
+                    return null;
+                }
+                writeU16(subOut, aNameIdx);
+                writeU32(subOut, aLen);
+                writeU16(subOut, n);
+                int q = aBody + 2;
+                for (int k = 0; k < n; k++) {
+                    int sp = readU16(b, q);
+                    if (sp >= codeLen) {
+                        return null;
+                    }
+                    writeU16(subOut, sp >= insertPc ? (sp + delta) : sp);
+                    writeU16(subOut, readU16(b, q + 2));
+                    q += 4;
+                }
+            } else if ("LocalVariableTable".equals(aName) || "LocalVariableTypeTable".equals(aName)) {
+                if (aLen < 2) {
+                    return null;
+                }
+                int n = readU16(b, aBody);
+                if (2 + n * 10 != aLen) {
+                    return null;
+                }
+                writeU16(subOut, aNameIdx);
+                writeU32(subOut, aLen);
+                writeU16(subOut, n);
+                int q = aBody + 2;
+                for (int k = 0; k < n; k++) {
+                    int sp = readU16(b, q);
+                    int ln = readU16(b, q + 2);
+                    if (sp > codeLen || ln > codeLen - sp) {
+                        return null;
+                    }
+                    if (sp >= insertPc) {
+                        writeU16(subOut, sp + delta);
+                        writeU16(subOut, ln);
+                    } else if (sp + ln > insertPc) {
+                        writeU16(subOut, sp);
+                        writeU16(subOut, ln + delta);
+                    } else {
+                        writeU16(subOut, sp);
+                        writeU16(subOut, ln);
+                    }
+                    subOut.write(b, q + 4, 6);
+                    q += 10;
+                }
+            } else if ("StackMapTable".equals(aName)) {
+                if (hasSmt) {
+                    return null;
+                }
+                hasSmt = true;
+                byte[] rewrittenSmt;
+                try {
+                    rewrittenSmt = rewriteStackMapTable(b, aBody, aLen, insertPc, delta, targetPc);
+                } catch (IllegalArgumentException invalidSmt) {
+                    return null;
+                }
+                writeU16(subOut, aNameIdx);
+                writeU32(subOut, rewrittenSmt.length);
+                subOut.write(rewrittenSmt, 0, rewrittenSmt.length);
+            } else if ("RuntimeVisibleTypeAnnotations".equals(aName)
+                || "RuntimeInvisibleTypeAnnotations".equals(aName)
+                || "CharacterRangeTable".equals(aName)) {
+                return null;
+            } else {
+                subOut.write(b, pos, 6 + aLen);
+            }
+            pos = aBody + aLen;
+        }
+        if (pos != end) {
+            return null;
+        }
+        int finalSubCount = subCount;
+        // Synthesize StackMapTable only for major >= 51; keep frameless major == 50 classfiles frameless.
+        if (!hasSmt && major >= 51) {
+            if (subCount >= MAX_U2) {
+                return null;
+            }
+            int smtIdx = cpState[1];
+            if (smtIdx < 0) {
+                if (cpState[0] >= MAX_U2) {
+                    return null;
+                }
+                smtIdx = cpState[0]++;
+                cpState[1] = smtIdx;
+                writeUtf8Cp(cpExtra, "StackMapTable");
+            }
+            java.io.ByteArrayOutputStream smtBody = new java.io.ByteArrayOutputStream(5);
+            writeU16(smtBody, 1);
+            writeSameFrame(smtBody, targetPc);
+            byte[] smtBytes = smtBody.toByteArray();
+            writeU16(subOut, smtIdx);
+            writeU32(subOut, smtBytes.length);
+            subOut.write(smtBytes, 0, smtBytes.length);
+            finalSubCount = subCount + 1;
+        }
+
+        int newCodeLen = codeLen + delta;
+        byte[] subBytes = subOut.toByteArray();
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream(
+            8 + newCodeLen + 2 + exCount * 8 + 2 + subBytes.length);
+        writeU16(out, Math.max(maxStack, 4));
+        writeU16(out, Math.max(maxLocals, 7));
+        writeU32(out, newCodeLen);
+        out.write(b, codeOff, insertPc);
+        out.write(guard, 0, delta);
+        out.write(b, codeOff + insertPc, codeLen - insertPc);
+        writeU16(out, exCount);
+        for (int i = 0; i < exCount; i++) {
+            int q = exTablePos + i * 8;
+            int sp = readU16(b, q);
+            int ep = readU16(b, q + 2);
+            int hp = readU16(b, q + 4);
+            writeU16(out, sp >= insertPc ? (sp + delta) : sp);
+            writeU16(out, ep > insertPc ? (ep + delta) : ep);
+            writeU16(out, hp >= insertPc ? (hp + delta) : hp);
+            writeU16(out, readU16(b, q + 6));
+        }
+        writeU16(out, finalSubCount);
+        out.write(subBytes, 0, subBytes.length);
+        return out.toByteArray();
+    }
+
+    private static int findPostExhaustionInsertPc17(
+        byte[] b, int codeOff, int codeLen, String playerInternal,
+        String[] utf8ByIdx, int[] classNameByIdx, int[] refTagByIdx, int[] refClassByIdx,
+        int[] refNatByIdx, int[] natDescByIdx
+    ) {
+        int cpCount = utf8ByIdx.length;
+        int insertPc = -1;
+        int pc = 0;
+        while (pc < codeLen) {
+            int op = b[codeOff + pc] & 0xFF;
+            int len = simpleInstrLengthNoSwitch(b, codeOff, codeLen, pc, op);
+            if (len <= 0 || pc + len > codeLen) {
+                return -1;
+            }
+            if (insertPc < 0) {
+                if (op == 0xB6) {
+                    int refIdx = readU16(b, codeOff + pc + 1);
+                    if (refIdx > 0 && refIdx < cpCount && refTagByIdx[refIdx] == 10) {
+                        int ci = refClassByIdx[refIdx];
+                        int ni = refNatByIdx[refIdx];
+                        if (ci > 0 && ci < cpCount && classNameByIdx[ci] > 0 && classNameByIdx[ci] < cpCount
+                            && playerInternal.equals(utf8ByIdx[classNameByIdx[ci]])
+                            && ni > 0 && ni < cpCount && natDescByIdx[ni] > 0 && natDescByIdx[ni] < cpCount
+                            && "(F)V".equals(utf8ByIdx[natDescByIdx[ni]])) {
+                            insertPc = pc + len;
+                        }
+                    }
+                } else if ((op >= 0x36 && op <= 0x4E) || op == 0x84
+                    || (op >= 0x99 && op <= 0xB1) || op == 0xBF
+                    || (op >= 0xC6 && op <= 0xC9)) {
+                    // Require straight-line entry with unmodified parameter locals before addExhaustion.
+                    return -1;
+                } else if (op == 0xC4) {
+                    int sub = b[codeOff + pc + 1] & 0xFF;
+                    if ((sub >= 0x36 && sub <= 0x3A) || sub == 0x84 || sub == 0xA9) {
+                        return -1;
+                    }
+                }
+            } else {
+                if ((op >= 0x99 && op <= 0xA7) || op == 0xC6 || op == 0xC7) {
+                    int target = pc + (short) readU16(b, codeOff + pc + 1);
+                    if (target < insertPc || target >= codeLen) {
+                        return -1;
+                    }
+                } else if (op == 0xC8) {
+                    int target = pc + readU32(b, codeOff + pc + 1);
+                    if (target < insertPc || target >= codeLen) {
+                        return -1;
+                    }
+                }
+            }
+            pc += len;
+        }
+        return insertPc;
+    }
+
+    private static int simpleInstrLengthNoSwitch(byte[] b, int base, int codeLen, int pc, int op) {
+        if (op <= 0x0F || (op >= 0x1A && op <= 0x35) || (op >= 0x3B && op <= 0x83)
+            || (op >= 0x85 && op <= 0x98) || (op >= 0xAC && op <= 0xB1)
+            || op == 0xBE || op == 0xBF || op == 0xC2 || op == 0xC3) {
+            return 1;
+        }
+        if (op == 0x10 || op == 0x12 || (op >= 0x15 && op <= 0x19)
+            || (op >= 0x36 && op <= 0x3A) || op == 0xBC) {
+            return 2;
+        }
+        if (op == 0x11 || op == 0x13 || op == 0x14 || op == 0x84
+            || (op >= 0x99 && op <= 0xA7) || (op >= 0xB2 && op <= 0xB8)
+            || op == 0xBB || op == 0xBD || op == 0xC0 || op == 0xC1
+            || op == 0xC6 || op == 0xC7) {
+            return 3;
+        }
+        if (op == 0xC5) {
+            return 4;
+        }
+        if (op == 0xB9 || op == 0xBA || op == 0xC8) {
+            return 5;
+        }
+        if (op == 0xC4) {
+            if (pc + 1 >= codeLen) {
+                return -1;
+            }
+            int sub = b[base + pc + 1] & 0xFF;
+            if (sub == 0x84) {
+                return 6;
+            }
+            if ((sub >= 0x15 && sub <= 0x19) || (sub >= 0x36 && sub <= 0x3A)) {
+                return 4;
+            }
+            return -1;
+        }
+        // Reject jsr/ret/tableswitch/lookupswitch/jsr_w and reserved opcodes.
+        return -1;
+    }
+
     private static boolean matchesAnyMethod(String name, String desc, String[] names, String[] descs) {
         if (name == null || desc == null) {
             return false;
@@ -2924,7 +3565,9 @@ public final class Mc21PatchPlan {
             boolean guardable = h.point == ClassFilePatcherV2.Point.HEAD_VETO
                 && BRIDGE_CLASS.equals(h.targetOwner)
                 && ((COMMAND_VETO_METHOD.equals(h.targetName) && COMMAND_VETO_DESC.equals(h.targetDesc))
-                    || (COMBAT_DAMAGE_METHOD.equals(h.targetName) && COMBAT_DAMAGE_DESC.equals(h.targetDesc)));
+                    || (COMBAT_DAMAGE_METHOD.equals(h.targetName) && COMBAT_DAMAGE_DESC.equals(h.targetDesc))
+                    || ("shouldSuppressPlayerDestroy".equals(h.targetName)
+                        && "(Ljava/lang/Object;Ljava/lang/Object;I)Z".equals(h.targetDesc)));
             boolean alreadyApplied = guardable
                 && methodInvokesStatic(classBytes, h.methodName, h.methodDesc, h.targetOwner, h.targetName, h.targetDesc);
             if (alreadyApplied) {

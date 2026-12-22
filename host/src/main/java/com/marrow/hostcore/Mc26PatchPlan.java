@@ -115,6 +115,10 @@ public final class Mc26PatchPlan {
         "(Lnet/minecraft/world/level/Level;Lnet/minecraft/world/entity/player/Player;"
             + "Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;"
             + "Lnet/minecraft/world/level/block/entity/BlockEntity;Lnet/minecraft/world/item/ItemStack;)V";
+    private static final String DESC_BLOCK_DROP_RESOURCES =
+        "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/Level;"
+            + "Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/entity/BlockEntity;"
+            + "Lnet/minecraft/world/entity/Entity;Lnet/minecraft/world/item/ItemStack;)V";
     public static final String DESC_FLIP_FRAME = "(Lcom/mojang/blaze3d/TracyFrameCapture;)V";
     public static final String DESC_LEVEL_RENDERER_RENDER_LEVEL =
         "(Lcom/mojang/blaze3d/resource/GraphicsResourceAllocator;"
@@ -765,10 +769,12 @@ public final class Mc26PatchPlan {
             "handleCustomPayload", DESC_CLIENTBOUND_CUSTOM_PAYLOAD,
             BRIDGE_OWNER, "onNetS2C", "(Ljava/lang/Object;Ljava/lang/Object;)Z",
             Arg.ALOAD_0, Arg.ALOAD_1);
+        // Guard static Block.dropResources rather than Block.playerDestroy so mining statistics
+        // (Stats.BLOCK_MINED) and food exhaustion still run when vanilla drops are suppressed.
         MethodHook blockPlayerDestroyHook = MethodHook.headVeto(
-            "playerDestroy", DESC_BLOCK_PLAYER_DESTROY,
+            "dropResources", DESC_BLOCK_DROP_RESOURCES,
             BRIDGE_OWNER, "shouldSuppressPlayerDestroy", "(Ljava/lang/Object;Ljava/lang/Object;I)Z",
-            Arg.ALOAD_1, Arg.ALOAD_3, Arg.intConst(HostAbi.MC_26_1_2));
+            Arg.ALOAD_1, Arg.ALOAD_2, Arg.intConst(HostAbi.MC_26_1_2));
         MethodHook beforeLoadLevelHook = MethodHook.head(
             "loadLevel", "()V",
             BRIDGE_OWNER, "onBeforeWorldLoad", "(Ljava/lang/Object;I)V",
