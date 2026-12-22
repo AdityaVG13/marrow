@@ -2149,7 +2149,12 @@ pub layer MockGlDispatch(s: std.sync.Shared<std.sync.Mutex<MockGlState>>): GlDis
     ) -> i32 {
         std.sync.Shared.with_mutex<MockGlState, i32>(s, |mut st: MockGlState| -> i32 {
             st.call_log.push(GlCallTag.CopyBufferSubData)
-            if !st.is_ready || src_buf == 0u32 || dst_buf == 0u32 || size == 0u64 {
+            if !st.is_ready
+                || (st.caps_mask & GL_CAP_COPY_BUFFER_SUB_DATA) == 0u32
+                || src_buf == 0u32
+                || dst_buf == 0u32
+                || size == 0u64
+            {
                 return 0i32
             }
             if src_off > MOCK_PTRDIFF_MAX_U64
@@ -2176,17 +2181,19 @@ pub layer MockGlDispatch(s: std.sync.Shared<std.sync.Mutex<MockGlState>>): GlDis
             if src_off > src_sz || size > src_sz - src_off || dst_off > dst_sz || size > dst_sz - dst_off {
                 return 0i32
             }
+            let src_end: u64 = src_off + size
             let dst_end: u64 = dst_off + size
-            if dst_end <= MOCK_MAX_TRACKED_BUF_BYTES {
-                mock_buf_ensure_len(mut st.buffer_stores[dst_idx].bytes, dst_end)
-                let src_blen: u64 = st.buffer_stores[src_idx].bytes.len()
-                let k: u64 = 0u64
-                while k < size {
-                    let sp: u64 = src_off + k
-                    let b: u8 = if sp < src_blen { st.buffer_stores[src_idx].bytes[sp] } else { 0u8 }
-                    st.buffer_stores[dst_idx].bytes[dst_off + k] = b
-                    k += 1u64
-                }
+            if src_end > MOCK_MAX_TRACKED_BUF_BYTES || dst_end > MOCK_MAX_TRACKED_BUF_BYTES {
+                return 0i32
+            }
+            mock_buf_ensure_len(mut st.buffer_stores[dst_idx].bytes, dst_end)
+            let src_blen: u64 = st.buffer_stores[src_idx].bytes.len()
+            let k: u64 = 0u64
+            while k < size {
+                let sp: u64 = src_off + k
+                let b: u8 = if sp < src_blen { st.buffer_stores[src_idx].bytes[sp] } else { 0u8 }
+                st.buffer_stores[dst_idx].bytes[dst_off + k] = b
+                k += 1u64
             }
             st.buffer_copy_count += 1u64
             st.last_buffer_copy = .Some(MockBufferCopyRecord {
@@ -2504,14 +2511,18 @@ pub layer MockGlDispatch(s: std.sync.Shared<std.sync.Mutex<MockGlState>>): GlDis
         let type_ok: bool = index_type == GL_UNSIGNED_BYTE
             || index_type == GL_UNSIGNED_SHORT
             || index_type == GL_UNSIGNED_INT
-        let stride_ok: bool = stride == 0i32 || (stride >= 20i32 && (stride & 3i32) == 0i32)
-        let span_ok: bool = if draw_count > 0i32 && stride_ok {
+        let stride_ok: bool = stride >= 0i32 && (stride & 3i32) == 0i32
+        let end_opt: Option<u64> = if draw_count > 0i32 && stride_ok {
             let eff_stride: u64 = if stride == 0i32 { 20u64 } else { stride.to_u64() }
             let limit: u64 = MOCK_PTRDIFF_MAX_U64 - 20u64
             let span: u64 = (draw_count - 1i32).to_u64() * eff_stride
-            offset_bytes <= limit && span <= limit - offset_bytes
+            if offset_bytes <= limit && span <= limit - offset_bytes {
+                .Some(offset_bytes + span + 20u64)
+            } else {
+                .None
+            }
         } else {
-            false
+            .None
         }
         let args_ok: bool = vao != 0u32
             && indirect_buf != 0u32
@@ -2519,10 +2530,18 @@ pub layer MockGlDispatch(s: std.sync.Shared<std.sync.Mutex<MockGlState>>): GlDis
             && type_ok
             && stride_ok
             && (offset_bytes & 3u64) == 0u64
-            && span_ok
         std.sync.Shared.with_mutex<MockGlState, i32>(s, |mut st: MockGlState| -> i32 {
             st.call_log.push(GlCallTag.MultiDrawElementsIndirect)
             if !st.is_ready || !args_ok || (st.caps_mask & GL_CAP_MULTI_DRAW_ELEMENTS_INDIRECT) == 0u32 {
+                return 0i32
+            }
+            let .Some(end_bytes) = end_opt else {
+                return 0i32
+            }
+            let .Some(ind_idx) = mock_buf_find(st.buffer_stores.view_of(), indirect_buf) else {
+                return 0i32
+            }
+            if end_bytes > st.buffer_stores[ind_idx].size {
                 return 0i32
             }
             st.draw_count += 1u64
