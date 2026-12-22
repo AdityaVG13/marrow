@@ -396,6 +396,10 @@ pub struct RsGuiSdkUiState {
     pub last_emitted_slots: u32
     /// Last rendered screen ID (`0` when closed).
     pub last_screen_id: u32
+    /// Effective screen ID for which Grid search auto-focus was already evaluated (`0` when closed or non-grid).
+    pub grid_autofocus_screen_id: u32
+    /// Per-open `ScreenSession.screen_id` observed when Grid search auto-focus was evaluated (`0` when none).
+    pub grid_autofocus_session_id: u32
     /// `true` when the last frame requested a JEI `[+]` recipe transfer.
     pub jei_transfer_pending: bool
     /// Pending JEI recipe category identifier to publish via `marrow.Save.cfg_set("jei.open_category", ...)`.
@@ -489,6 +493,8 @@ pub fn RsGuiSdkUiState.new() -> RsGuiSdkUiState {
         last_panel_rect: marrow.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32)
         last_emitted_slots: 0u32
         last_screen_id: 0u32
+        grid_autofocus_screen_id: 0u32
+        grid_autofocus_session_id: 0u32
         jei_transfer_pending: false
         pending_jei_category: ""
         pending_close_screen: false
@@ -1482,8 +1488,18 @@ priv fn rgs_search_mode_label(mode: RsSearchMode) -> str {
     }
 }
 
+priv const RGS_GRID_SEARCH_QUALIFIED_ID: str = "mod:refinedstorage/grid_search"
+
+priv fn rgs_grid_search_focus_id() -> u64 {
+    prim.id_hash_full(RGS_GRID_SEARCH_QUALIFIED_ID)
+}
+
 priv fn rgs_search_mode_is_synced(mode: RsSearchMode) -> bool {
     mode == RsSearchMode.Synced || mode == RsSearchMode.SyncedAuto
+}
+
+priv fn rgs_search_mode_is_auto(mode: RsSearchMode) -> bool {
+    mode == RsSearchMode.NormalAuto || mode == RsSearchMode.SyncedAuto
 }
 
 priv fn rgs_view_mode_label(mode: GridViewMode, craftables_only: bool) -> str {
@@ -1906,6 +1922,18 @@ priv fn rgs_render_grid_screen(
     let sr_spec: RsGuiRect = rs_grid_search_rect()
     let search_r: marrow.Rect = marrow.rect(px + sr_spec.x.to_f32() - 12.0f32, py + 5.0f32, sr_spec.w.to_f32() + 34.0f32, 12.0f32)
     rgs_inset_box(search_r, dark)
+    let grid_eff_id: u32 = rs_active_screen_full_id(st)
+    let grid_sess_id: u32 = match net.ScreenSessionTable.get(st.sessions, st.local_session_player_id) {
+        .Some(sess) => sess.screen_id,
+        .None => 0u32,
+    }
+    let grid_just_opened: bool = ui_st.grid_autofocus_screen_id != grid_eff_id
+        || (grid_sess_id != 0u32 && ui_st.grid_autofocus_session_id != grid_sess_id)
+    ui_st.grid_autofocus_screen_id = grid_eff_id
+    ui_st.grid_autofocus_session_id = grid_sess_id
+    if grid_just_opened && rgs_search_mode_is_auto(st.grid_search_mode) {
+        marrow.UiV2.set_focus(rgs_grid_search_focus_id())
+    }
     let cur_q: str = if portable { st.portable_grid_state.search_query } else { st.grid.query }
     let edit: marrow.InputResult = marrow.UiV2.text_edit("grid_search", cur_q, "@mod #tag $$tip", 256u32, search_r, marrow.EDIT_FLAG_BORDERLESS)
     if jei_synced {
@@ -3738,9 +3766,20 @@ pub fn rs_gui_sdk_render(st: RsLiveState, mut ui_st: RsGuiSdkUiState) -> RsGuiSd
     ui_st.pending_crafter_dirty = false
     ui_st.pending_acm_dirty = false
     ui_st.pending_portable_dirty = false
-    ui_st.next_grid_scroll_y = st.grid_scroll_y
+    ui_st.next_grid_scroll_y = if st.active_screen == RsActiveScreen.PortableGrid {
+        st.portable_grid_state.scroll_row.to_f32() * 18.0f32
+    } else {
+        st.grid_scroll_y
+    }
     ui_st.next_controller_scroll_y = st.controller_scroll_y
     ui_st.next_monitor_task_scroll_y = st.monitor_task_scroll_y
+
+    let is_grid_screen: bool = st.active_screen == RsActiveScreen.Grid
+        || st.active_screen == RsActiveScreen.PortableGrid
+    if !is_grid_screen {
+        ui_st.grid_autofocus_screen_id = 0u32
+        ui_st.grid_autofocus_session_id = 0u32
+    }
 
     let eff_id: u32 = if ui_st.overlay != RsGuiSdkOverlay.None {
         rs_gui_sdk_overlay_screen_id(ui_st.overlay).to_u32()
@@ -3924,14 +3963,17 @@ pub fn rs_gui_sdk_apply_action(
     // Flush scroll offsets and text edits captured during render.
     let next_gs: f32 = rgs_safe_scroll(ui_st.next_grid_scroll_y)
     ui_st.next_grid_scroll_y = next_gs
-    if next_gs != st.grid_scroll_y || !std.f32.is_finite(st.grid_scroll_y) {
-        if st.active_screen == RsActiveScreen.PortableGrid {
+    if st.active_screen == RsActiveScreen.PortableGrid {
+        if ui_st.overlay == RsGuiSdkOverlay.None {
             let rows_f: f32 = next_gs / 18.0f32
             let row_u: u32 = if rows_f >= 1_000_000.0f32 { 1_000_000u32 } else { rows_f.to_u32() }
-            st.portable_grid_state.scroll_row = row_u
-        } else {
-            st.grid_scroll_y = next_gs
+            if row_u != st.portable_grid_state.scroll_row {
+                st.portable_grid_state.scroll_row = row_u
+                changed = true
+            }
         }
+    } else if next_gs != st.grid_scroll_y || !std.f32.is_finite(st.grid_scroll_y) {
+        st.grid_scroll_y = next_gs
         changed = true
     }
     let next_cs: f32 = rgs_safe_scroll(ui_st.next_controller_scroll_y)
@@ -4588,6 +4630,8 @@ pub fn rs_gui_sdk_apply_action(
                 }
             } else {
                 let _: u32 = RsLiveState.close_screen(mut st)
+                ui_st.grid_autofocus_screen_id = 0u32
+                ui_st.grid_autofocus_session_id = 0u32
                 ui_st.pending_close_screen = true
             }
             true

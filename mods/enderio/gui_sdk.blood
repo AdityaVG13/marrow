@@ -189,6 +189,10 @@ priv const EGS_COL_INK_LIGHT: u32 = 0x4040_40FFu32
 priv const EGS_COL_INK_DARK: u32 = 0xE8EB_F2FFu32
 priv const EGS_COL_MUTED_LIGHT: u32 = 0x5555_55FFu32
 priv const EGS_COL_MUTED_DARK: u32 = 0x9AA1_B0FFu32
+priv const EGS_TX_VISIBLE_ROWS: u64 = 5u64
+priv const EGS_TX_ROW_H: f32 = 12.0f32
+priv const EGS_TX_SCROLL_W: f32 = 8.0f32
+priv const EGS_TX_SCROLL_KEY_UNSET: u8 = 0xFFu8
 
 // ---------------------------------------------------------------------------
 // Public Action & Transient GUI State Types
@@ -401,6 +405,12 @@ pub struct EioGuiSdkState {
     pub last_jei_category: u64
     /// Scratch Travel Anchor label when editing without a backing anchor row.
     pub travel_draft: str
+    /// First visible row index in the Dimensional Transceiver Send list well (clamped on render).
+    pub tx_send_row_offset: u32
+    /// First visible row index in the Dimensional Transceiver Receive list well (clamped on render).
+    pub tx_recv_row_offset: u32
+    /// Packed `(active_tab << 1) | is_private` last rendered on the Dimensional Transceiver (`0xFF` when unset).
+    pub tx_scroll_key: u8
 }
 
 /// Creates a clean default `EioGuiSdkState` with all popovers closed.
@@ -416,6 +426,9 @@ pub fn EioGuiSdkState.new() -> EioGuiSdkState {
         conduit_color_picker: 0u8
         last_jei_category: 0u64
         travel_draft: ""
+        tx_send_row_offset: 0u32
+        tx_recv_row_offset: 0u32
+        tx_scroll_key: EGS_TX_SCROLL_KEY_UNSET
     }
 }
 
@@ -426,6 +439,9 @@ pub fn EioGuiSdkState.reset_for_screen(mut ui_st: EioGuiSdkState) {
     ui_st.cap_in_never = false
     ui_st.cap_out_never = false
     ui_st.conduit_color_picker = 0u8
+    ui_st.tx_send_row_offset = 0u32
+    ui_st.tx_recv_row_offset = 0u32
+    ui_st.tx_scroll_key = EGS_TX_SCROLL_KEY_UNSET
 }
 
 /// View snapshot for the auxiliary `Vat` / `Fermenter` screen renderer.
@@ -1896,11 +1912,58 @@ priv fn egs_render_xp_obelisk(
     egs_pick(act, egs_render_empty_player_inv(th, dark, "xp", ox, oy, 7.0f32, 114.0f32, 0i32))
 }
 
+priv fn egs_tx_clamp_row_offset(scroll_px: f32, count: u64) -> u64 {
+    if count <= EGS_TX_VISIBLE_ROWS || !std.f32.is_finite(scroll_px) || !(scroll_px > 0.0f32) {
+        return 0u64
+    }
+    let max_off: u64 = count - EGS_TX_VISIBLE_ROWS
+    let raw_f: f32 = std.f32.floor(scroll_px / EGS_TX_ROW_H + 0.5f32)
+    if !(raw_f > 0.0f32) {
+        return 0u64
+    }
+    let max_f: f32 = max_off.to_f32()
+    if raw_f >= max_f { max_off } else { raw_f.to_u64() }
+}
+
+priv fn egs_render_tx_channel_well(
+    th: kit_vanilla.VanillaTheme,
+    well_id: str,
+    row_prefix: str,
+    is_send: bool,
+    well_rect: marrow.Rect,
+    channels: [str],
+    selected: i32,
+    cur_action: EioGuiSdkAction,
+) -> (EioGuiSdkAction, u64) needs { marrow.UiV2 } {
+    let well_in: marrow.Rect = kit_vanilla.mc_list_well_sdk(th, well_id, well_rect)
+    let n: u64 = channels.len()
+    let view_h: f32 = EGS_TX_VISIBLE_ROWS.to_f32() * EGS_TX_ROW_H
+    let content_h: f32 = n.to_f32() * EGS_TX_ROW_H
+    let sb_w: f32 = if well_in.w > EGS_TX_SCROLL_W + 4.0f32 { EGS_TX_SCROLL_W } else { 0.0f32 }
+    let list_w: f32 = if sb_w > 0.0f32 { well_in.w - sb_w - 1.0f32 } else { well_in.w }
+    let track_r: marrow.Rect = marrow.rect(well_in.x + well_in.w - sb_w, well_in.y, sb_w, well_in.h)
+    let scroll_px: f32 = kit_vanilla.chunky_scrollbar(th, well_id, track_r, well_in, content_h, view_h, EGS_TX_ROW_H)
+    let row_offset: u64 = egs_tx_clamp_row_offset(scroll_px, n)
+    let act: EioGuiSdkAction = cur_action
+    marrow.UiV2.push_clip(marrow.rect(well_in.x, well_in.y, list_w, well_in.h))
+    let vis: u64 = 0u64
+    while vis < EGS_TX_VISIBLE_ROWS && (row_offset + vis) < n {
+        let abs_i: u64 = row_offset + vis
+        let rr: marrow.Rect = marrow.rect(well_in.x, well_in.y + (vis.to_f32() * EGS_TX_ROW_H), list_w, EGS_TX_ROW_H)
+        if kit_vanilla.mc_list_row_sdk(th, "${row_prefix}_${abs_i}", channels[abs_i], selected == abs_i.to_i32(), rr) {
+            act = egs_pick(act, .SelectTransceiverRow { is_send: is_send, row: abs_i.to_i32() })
+        }
+        vis += 1u64
+    }
+    marrow.UiV2.pop_clip()
+    (act, row_offset)
+}
+
 priv fn egs_render_transceiver(
     th: kit_vanilla.VanillaTheme,
     dark: bool,
     mut st: EnderIoModState,
-    ui_st: EioGuiSdkState,
+    mut ui_st: EioGuiSdkState,
     dim: i32,
     x: i32,
     y: i32,
@@ -1947,33 +2010,54 @@ priv fn egs_render_transceiver(
     if kit_vanilla.mc_button_sdk(th, "eio.tx.add_recv", "+R", true, marrow.rect(ox + 190.0f32, oy + 38.0f32, 24.0f32, 14.0f32)) {
         act = egs_pick(act, .TransceiverChannelOp { is_send: false, add: true })
     }
-    // Send & Receive recessed frequency list wells.
+    // Reset retained well scroll offsets on initial open, screen reset, or tab/scope change.
+    let scroll_key: u8 = ((tab & 0x0Fu8) << 1u8) | (if st.tx_view.is_private { 1u8 } else { 0u8 })
+    if ui_st.tx_scroll_key != scroll_key {
+        marrow.UiV2.set_scroll_offset("eio.tx.send_well", 0.0f32)
+        marrow.UiV2.set_scroll_offset("eio.tx.recv_well", 0.0f32)
+        st.tx_view.send_scroll = 0.0f32
+        st.tx_view.recv_scroll = 0.0f32
+        ui_st.tx_send_row_offset = 0u32
+        ui_st.tx_recv_row_offset = 0u32
+        ui_st.tx_scroll_key = scroll_key
+    }
+    // Send & Receive scrollable recessed frequency list wells (5 visible rows, absolute selection indices).
     egs_text_muted(dark, "", "Send", ox + 28.0f32, oy + 55.0f32)
-    let sw_in: marrow.Rect = kit_vanilla.mc_list_well_sdk(th, "eio.tx.send_well", marrow.rect(ox + 28.0f32, oy + 65.0f32, 92.0f32, 68.0f32))
-    let si: u64 = 0u64
-    let sn: u64 = st.tx_view.send_channels.len()
-    while si < sn && si < 5u64 {
-        let rr: marrow.Rect = marrow.rect(sw_in.x, sw_in.y + (si.to_f32() * 12.0f32), sw_in.w, 12.0f32)
-        if kit_vanilla.mc_list_row_sdk(th, "eio.tx.send_${si}", st.tx_view.send_channels[si], st.tx_view.selected_send == si.to_i32(), rr) {
-            act = egs_pick(act, .SelectTransceiverRow { is_send: true, row: si.to_i32() })
-        }
-        si += 1u64
-    }
+    let (act_s, send_off): (EioGuiSdkAction, u64) = egs_render_tx_channel_well(
+        th,
+        "eio.tx.send_well",
+        "eio.tx.send",
+        true,
+        marrow.rect(ox + 28.0f32, oy + 65.0f32, 92.0f32, 68.0f32),
+        st.tx_view.send_channels.view_of(),
+        st.tx_view.selected_send,
+        act,
+    )
+    act = act_s
+    st.tx_view.send_scroll = send_off.to_f32() * EGS_TX_ROW_H
+    ui_st.tx_send_row_offset = if send_off > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { send_off.to_u32() }
     egs_text_muted(dark, "", "Receive", ox + 126.0f32, oy + 55.0f32)
-    let rw_in: marrow.Rect = kit_vanilla.mc_list_well_sdk(th, "eio.tx.recv_well", marrow.rect(ox + 126.0f32, oy + 65.0f32, 92.0f32, 68.0f32))
-    let ri: u64 = 0u64
-    let rn: u64 = st.tx_view.recv_channels.len()
-    while ri < rn && ri < 5u64 {
-        let rr: marrow.Rect = marrow.rect(rw_in.x, rw_in.y + (ri.to_f32() * 12.0f32), rw_in.w, 12.0f32)
-        if kit_vanilla.mc_list_row_sdk(th, "eio.tx.recv_${ri}", st.tx_view.recv_channels[ri], st.tx_view.selected_recv == ri.to_i32(), rr) {
-            act = egs_pick(act, .SelectTransceiverRow { is_send: false, row: ri.to_i32() })
-        }
-        ri += 1u64
-    }
-    if kit_vanilla.mc_button_sdk(th, "eio.tx.del_send", "Del", st.tx_view.selected_send >= 0i32, marrow.rect(ox + 28.0f32, oy + 136.0f32, 34.0f32, 14.0f32)) {
+    let (act_r, recv_off): (EioGuiSdkAction, u64) = egs_render_tx_channel_well(
+        th,
+        "eio.tx.recv_well",
+        "eio.tx.recv",
+        false,
+        marrow.rect(ox + 126.0f32, oy + 65.0f32, 92.0f32, 68.0f32),
+        st.tx_view.recv_channels.view_of(),
+        st.tx_view.selected_recv,
+        act,
+    )
+    act = act_r
+    st.tx_view.recv_scroll = recv_off.to_f32() * EGS_TX_ROW_H
+    ui_st.tx_recv_row_offset = if recv_off > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { recv_off.to_u32() }
+    let can_del_send: bool = st.tx_view.selected_send >= 0i32
+        && st.tx_view.selected_send.to_u64() < st.tx_view.send_channels.len()
+    let can_del_recv: bool = st.tx_view.selected_recv >= 0i32
+        && st.tx_view.selected_recv.to_u64() < st.tx_view.recv_channels.len()
+    if kit_vanilla.mc_button_sdk(th, "eio.tx.del_send", "Del", can_del_send, marrow.rect(ox + 28.0f32, oy + 136.0f32, 34.0f32, 14.0f32)) {
         act = egs_pick(act, .TransceiverChannelOp { is_send: true, add: false })
     }
-    if kit_vanilla.mc_button_sdk(th, "eio.tx.del_recv", "Del", st.tx_view.selected_recv >= 0i32, marrow.rect(ox + 126.0f32, oy + 136.0f32, 34.0f32, 14.0f32)) {
+    if kit_vanilla.mc_button_sdk(th, "eio.tx.del_recv", "Del", can_del_recv, marrow.rect(ox + 126.0f32, oy + 136.0f32, 34.0f32, 14.0f32)) {
         act = egs_pick(act, .TransceiverChannelOp { is_send: false, add: false })
     }
     let rs: u8 = if ui_st.rs_never_active { EIO_SDK_RS_NEVER } else { EIO_SDK_RS_ALWAYS }
@@ -3276,7 +3360,7 @@ pub fn eio_gui_sdk_render_live(
     } else if sid == EIO_SCREEN_XP_OBELISK {
         egs_render_xp_obelisk(th, dark, st, ui_st, dim, bx, by, bz, ox, oy)
     } else if sid == EIO_SCREEN_TRANSCEIVER {
-        egs_render_transceiver(th, dark, mut st, ui_st, dim, bx, by, bz, ox, oy)
+        egs_render_transceiver(th, dark, mut st, mut ui_st, dim, bx, by, bz, ox, oy)
     } else if sid == EIO_SCREEN_TRAVEL_ANCHOR {
         egs_render_travel_anchor(th, dark, mut st, host.base.container, mut ui_st, dim, bx, by, bz, ox, oy)
     } else if sid == EIO_SCREEN_STIRLING_GENERATOR {
@@ -3541,11 +3625,23 @@ pub fn eio_gui_sdk_apply_action(
                 st.tx_view.active_tab = tab
                 st.tx_view.selected_send = -1i32
                 st.tx_view.selected_recv = -1i32
+                st.tx_view.send_scroll = 0.0f32
+                st.tx_view.recv_scroll = 0.0f32
+                ui_st.tx_send_row_offset = 0u32
+                ui_st.tx_recv_row_offset = 0u32
+                ui_st.tx_scroll_key = EGS_TX_SCROLL_KEY_UNSET
             }
             false
         },
         .ToggleTransceiverScope { is_private } => {
-            st.tx_view.is_private = is_private
+            if st.tx_view.is_private != is_private {
+                st.tx_view.is_private = is_private
+                st.tx_view.send_scroll = 0.0f32
+                st.tx_view.recv_scroll = 0.0f32
+                ui_st.tx_send_row_offset = 0u32
+                ui_st.tx_recv_row_offset = 0u32
+                ui_st.tx_scroll_key = EGS_TX_SCROLL_KEY_UNSET
+            }
             false
         },
         .SelectTransceiverRow { is_send, row } => {

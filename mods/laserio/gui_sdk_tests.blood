@@ -950,3 +950,201 @@ test "gui_sdk_on_hud_2d_honors_hud_hidden_zero_alloc" {
 
     provide { marrow.SimHostV2(sim) } { reset_live_state() }
 }
+
+priv fn lgst_set_viewport(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, vw: i32, vh: i32) {
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.viewport_w = vw
+        st.viewport_h = vh
+    })
+}
+
+priv fn lgst_node_bounds(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, id: str) -> Option<marrow.Rect> {
+    std.sync.Shared.with_mutex<marrow.SimState, Option<marrow.Rect>>(s, |mut st: marrow.SimState| -> Option<marrow.Rect> {
+        let i: u64 = 0u64
+        while i < st.tree.len() {
+            if st.tree[i].id == id {
+                return .Some(st.tree[i].bounds)
+            }
+            i += 1u64
+        }
+        Option<marrow.Rect>.None
+    })
+}
+
+priv fn lgst_assert_all_nodes_inside_x(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, vw: f32) {
+    let ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(s, |mut st: marrow.SimState| -> bool {
+        let i: u64 = 0u64
+        while i < st.tree.len() {
+            let b: marrow.Rect = st.tree[i].bounds
+            if b.w > 0.0f32 && (b.x < 0.0f32 || b.x + b.w > vw) {
+                return false
+            }
+            i += 1u64
+        }
+        true
+    })
+    assert ok
+}
+
+priv fn lgst_assert_unique_ids(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    let ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(s, |mut st: marrow.SimState| -> bool {
+        let i: u64 = 0u64
+        while i < st.tree.len() {
+            let aid: str = st.tree[i].id
+            if aid.len() == 0u64 {
+                return false
+            }
+            let j: u64 = i + 1u64
+            while j < st.tree.len() {
+                if st.tree[j].id == aid {
+                    return false
+                }
+                j += 1u64
+            }
+            i += 1u64
+        }
+        true
+    })
+    assert ok
+}
+
+test "gui_sdk_drawers_stay_inside_narrow_viewport_and_toggle_when_both_active" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let th: kit_vanilla.VanillaTheme = provide { marrow.SimHostV2(sim) } { lio_sdk_theme_from_ui() }
+    let empty_items: Vec<marrow.ItemView> = Vec.new<marrow.ItemView>()
+    let empty_tips: Vec<LioCardTooltipInfo> = Vec.new<LioCardTooltipInfo>()
+    let inp: LioGuiInput = LioGuiInput {
+        mods_mask: 0u8,
+        scroll_y: 0.0f32,
+        mouse_buttons: 0u32,
+        mouse_pressed: 0u32,
+        cursor_empty: true,
+        cursor_has_cloner: false,
+    }
+
+    // 1. Undocked Node at 320x240 stays centered at x = 72.
+    lgst_set_viewport(sim, 320i32, 240i32)
+    marrow.sim_advance_frame(sim)
+    provide { marrow.SimHostV2(sim) } {
+        let nv0: LioNodeSdkView = LioNodeSdkView {
+            active_face: graph.DIR_NORTH, face_card_counts: [0u8; 6], face_has_adj: [false; 6],
+            show_particles: true, holder_docked: false, holder_auto_pull: false,
+            card_occupied: [false; 9], holder_is_card: [false; 15],
+        }
+        let _ = draw_node_screen_sdk(th, nv0, empty_items.view_of(), marrow.item_view_empty(), empty_items.view_of(), empty_items.view_of(), empty_tips.view_of(), inp)
+    }
+    let .Some(np0) = lgst_node_bounds(sim, "laserio.node.panel") else { assert false; return }
+    assert np0.x == 72.0f32
+    lgst_assert_all_nodes_inside_x(sim, 320.0f32)
+    assert lgst_all_surfaces_sharp(sim)
+
+    // 2. Docked Node at 320x240 centers the combined 276px group (drawer at 22, panel at 122).
+    marrow.sim_advance_frame(sim)
+    provide { marrow.SimHostV2(sim) } {
+        let nv1: LioNodeSdkView = LioNodeSdkView {
+            active_face: graph.DIR_NORTH, face_card_counts: [0u8; 6], face_has_adj: [false; 6],
+            show_particles: true, holder_docked: true, holder_auto_pull: false,
+            card_occupied: [false; 9], holder_is_card: [false; 15],
+        }
+        let _ = draw_node_screen_sdk(th, nv1, empty_items.view_of(), marrow.item_view_empty(), empty_items.view_of(), empty_items.view_of(), empty_tips.view_of(), inp)
+    }
+    let .Some(np1) = lgst_node_bounds(sim, "laserio.node.panel") else { assert false; return }
+    let .Some(hd1) = lgst_node_bounds(sim, "laserio.holder.drawer") else { assert false; return }
+    let .Some(hs0) = lgst_node_bounds(sim, "laserio.holder.drawer.slot_0") else { assert false; return }
+    let .Some(hs14) = lgst_node_bounds(sim, "laserio.holder.drawer.slot_14") else { assert false; return }
+    assert hd1.x == 22.0f32 && np1.x == 122.0f32
+    assert hs0.x == 29.0f32 && hs14.x + hs14.w <= 320.0f32
+    lgst_assert_all_nodes_inside_x(sim, 320.0f32)
+    lgst_assert_unique_ids(sim)
+    assert lgst_all_surfaces_sharp(sim)
+
+    // 3. Card with inline filter only and back tab at 320x240 keeps back tab and rightmost column in [0, 320].
+    let cc: CardConfig = CardConfig.new(CARD_ITEM)
+    marrow.sim_advance_frame(sim)
+    provide { marrow.SimHostV2(sim) } {
+        let cv_f: LioCardSdkView = LioCardSdkView {
+            card: cc, max_fe_tick: DEFAULT_MAX_FE_TICK,
+            filter_kind: FILTER_BASIC, inline_allow: true, inline_match_meta: false,
+            from_node: true, from_holder: false, stack_locked: false, stack_count: 1u8,
+            holder_docked: false, holder_auto_pull: false, holder_is_card: [false; 15],
+        }
+        let _ = draw_card_screen_sdk(th, cv_f, marrow.item_view_empty(), marrow.item_view_empty(), empty_items.view_of(), empty_items.view_of(), empty_items.view_of(), inp)
+    }
+    assert lgst_has_node(sim, "laserio.card.back")
+    assert lgst_has_node(sim, "laserio.card.inline_filter")
+    assert !lgst_has_node(sim, "laserio.holder.drawer")
+    assert !lgst_has_node(sim, "laserio.card.drawer_toggle")
+    let .Some(fs4) = lgst_node_bounds(sim, "laserio.card.inline_slot_4") else { assert false; return }
+    assert fs4.x >= 0.0f32 && fs4.x + fs4.w <= 320.0f32
+    lgst_assert_all_nodes_inside_x(sim, 320.0f32)
+    lgst_assert_unique_ids(sim)
+
+    // 4. Card with both holder and inline filter at 320x240 shows one drawer at a time and toggles via tab.
+    marrow.sim_advance_frame(sim)
+    provide { marrow.SimHostV2(sim) } {
+        let cv_b: LioCardSdkView = LioCardSdkView {
+            card: cc, max_fe_tick: DEFAULT_MAX_FE_TICK,
+            filter_kind: FILTER_BASIC, inline_allow: true, inline_match_meta: false,
+            from_node: true, from_holder: false, stack_locked: false, stack_count: 1u8,
+            holder_docked: true, holder_auto_pull: false, holder_is_card: [false; 15],
+        }
+        let _ = draw_card_screen_sdk(th, cv_b, marrow.item_view_empty(), marrow.item_view_empty(), empty_items.view_of(), empty_items.view_of(), empty_items.view_of(), inp)
+    }
+    assert lgst_has_node(sim, "laserio.card.inline_filter")
+    assert !lgst_has_node(sim, "laserio.holder.drawer")
+    assert lgst_has_node(sim, "laserio.card.drawer_toggle")
+    assert lgst_node_label(sim, "laserio.card.drawer_toggle") == "Hld"
+    lgst_assert_all_nodes_inside_x(sim, 320.0f32)
+    lgst_assert_unique_ids(sim)
+    assert lgst_all_surfaces_sharp(sim)
+
+    // Click toggle tab -> flips to docked holder drawer on next frame.
+    marrow.sim_advance_frame(sim)
+    marrow.sim_click(sim, "laserio.card.drawer_toggle")
+    provide { marrow.SimHostV2(sim) } {
+        let cv_b2: LioCardSdkView = LioCardSdkView {
+            card: cc, max_fe_tick: DEFAULT_MAX_FE_TICK,
+            filter_kind: FILTER_BASIC, inline_allow: true, inline_match_meta: false,
+            from_node: true, from_holder: false, stack_locked: false, stack_count: 1u8,
+            holder_docked: true, holder_auto_pull: false, holder_is_card: [false; 15],
+        }
+        let act_t: LioGuiSdkAction = draw_card_screen_sdk(th, cv_b2, marrow.item_view_empty(), marrow.item_view_empty(), empty_items.view_of(), empty_items.view_of(), empty_items.view_of(), inp)
+        assert act_t.kind == .None
+    }
+    marrow.sim_advance_frame(sim)
+    provide { marrow.SimHostV2(sim) } {
+        let cv_b3: LioCardSdkView = LioCardSdkView {
+            card: cc, max_fe_tick: DEFAULT_MAX_FE_TICK,
+            filter_kind: FILTER_BASIC, inline_allow: true, inline_match_meta: false,
+            from_node: true, from_holder: false, stack_locked: false, stack_count: 1u8,
+            holder_docked: true, holder_auto_pull: false, holder_is_card: [false; 15],
+        }
+        let _ = draw_card_screen_sdk(th, cv_b3, marrow.item_view_empty(), marrow.item_view_empty(), empty_items.view_of(), empty_items.view_of(), empty_items.view_of(), inp)
+    }
+    assert lgst_has_node(sim, "laserio.holder.drawer")
+    assert lgst_has_node(sim, "laserio.holder.drawer.slot_0")
+    assert !lgst_has_node(sim, "laserio.card.inline_filter")
+    assert lgst_node_label(sim, "laserio.card.drawer_toggle") == "Flt"
+    lgst_assert_all_nodes_inside_x(sim, 320.0f32)
+    lgst_assert_unique_ids(sim)
+    assert lgst_all_surfaces_sharp(sim)
+
+    // 5. At 376x240 and 427x240 both drawers fit side by side with no toggle tab.
+    lgst_set_viewport(sim, 376i32, 240i32)
+    marrow.sim_advance_frame(sim)
+    provide { marrow.SimHostV2(sim) } {
+        let cv_w: LioCardSdkView = LioCardSdkView {
+            card: cc, max_fe_tick: DEFAULT_MAX_FE_TICK,
+            filter_kind: FILTER_BASIC, inline_allow: true, inline_match_meta: false,
+            from_node: true, from_holder: false, stack_locked: false, stack_count: 1u8,
+            holder_docked: true, holder_auto_pull: false, holder_is_card: [false; 15],
+        }
+        let _ = draw_card_screen_sdk(th, cv_w, marrow.item_view_empty(), marrow.item_view_empty(), empty_items.view_of(), empty_items.view_of(), empty_items.view_of(), inp)
+    }
+    assert lgst_has_node(sim, "laserio.holder.drawer")
+    assert lgst_has_node(sim, "laserio.card.inline_filter")
+    assert !lgst_has_node(sim, "laserio.card.drawer_toggle")
+    lgst_assert_all_nodes_inside_x(sim, 376.0f32)
+    lgst_assert_unique_ids(sim)
+}
