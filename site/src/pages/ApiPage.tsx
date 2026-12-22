@@ -91,7 +91,7 @@ export function ApiPage() {
           <input
             ref={inputRef}
             className="api-search-input"
-            placeholder="Filter packages, symbols, and methods…"
+            placeholder="Filter packages and symbols…"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             aria-label="Search API symbols"
