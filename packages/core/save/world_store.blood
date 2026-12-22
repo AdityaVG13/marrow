@@ -28,8 +28,21 @@ namespace save
 /// Maximum allowed byte length of a validated mod save identifier.
 pub const WORLD_SAVE_MAX_MOD_ID_BYTES: u64 = 64u64
 
-/// Maximum number of mod slots tracked by `DirtySaveTracker`.
-pub const WORLD_SAVE_MAX_SLOTS: u64 = 64u64
+/// Maximum number of mod slots tracked by `DirtySaveTracker` (matches `runtime.MAX_MOD_SLOTS`).
+pub const WORLD_SAVE_MAX_SLOTS: u64 = 256u64
+
+/// Number of 64-bit words backing `DirtySaveTracker` (`4 * 64 = 256` slots).
+pub const WORLD_SAVE_MASK_WORDS: u64 = 4u64
+
+/// Source selector returned by `pick_latest_valid_save` when the primary `.msav` file won.
+pub const SAVE_SOURCE_PRIMARY: u8 = 0u8
+
+/// Source selector returned by `pick_latest_valid_save` when the backup `.msav.bak` file won.
+pub const SAVE_SOURCE_BACKUP: u8 = 1u8
+
+/// Maximum uncompressed byte size inspected when probing a compressed `MWSV1` envelope in
+/// `pick_latest_valid_save` (64 MiB decompression-bomb guard).
+pub const WORLD_SAVE_MAX_PROBE_BYTES: u32 = 67_108_864u32
 
 /// Current inner `MWSV1` envelope format version.
 pub const WORLD_SAVE_ENVELOPE_VERSION: u16 = 1u16
@@ -97,10 +110,20 @@ pub struct WorldSaveLoadResult {
     pub backup_error: Option<SaveError>,
 }
 
-/// Zero-allocation 64-slot bitmask tracking dirty mods and periodic autosave eligibility.
+/// Atomic three-file journal paths for a single mod inside a world save directory.
+pub struct WorldSaveJournalPaths {
+    /// Primary committed save path (`<world>/data/marrow/<mod_id>.msav`).
+    pub primary: str,
+    /// Temporary staging path written before atomic rename (`<world>/data/marrow/<mod_id>.msav.tmp`).
+    pub temp: str,
+    /// Previous verified backup path retained across commits (`<world>/data/marrow/<mod_id>.msav.bak`).
+    pub backup: str,
+}
+
+/// Zero-allocation 256-slot bitmask tracking dirty mods and periodic autosave eligibility.
 @derive(Copy, Eq)
 pub struct DirtySaveTracker {
-    priv dirty_mask: u64,
+    priv dirty_mask: [u64; 4],
     priv last_save_tick: u64,
 }
 
@@ -218,6 +241,99 @@ pub fn build_world_save_tmp_path(mod_id: str) -> Option<str> {
 /// Builds `"data/marrow/<mod_id>.msav.bak"`, or returns `.None` if `mod_id` is invalid.
 pub fn build_world_save_bak_path(mod_id: str) -> Option<str> {
     ws_build_rel_path(mod_id, WORLD_SAVE_BAK_EXT)
+}
+
+priv fn ws_has_nul(raw: [u8]) -> bool {
+    let i: u64 = 0u64
+    let n: u64 = raw.len()
+    while i < n {
+        if raw[i] == 0u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn ws_trimmed_dir_len(raw: [u8]) -> u64 {
+    let n: u64 = raw.len()
+    while n > 0u64 {
+        let last: u8 = raw[n - 1u64]
+        if last == 0x2Fu8 || last == 0x5Cu8 {
+            n -= 1u64
+        } else {
+            return n
+        }
+    }
+    0u64
+}
+
+priv fn ws_join_world_rel_path(world_dir: str, rel_path: str) -> str {
+    let dir_raw: [u8] = world_dir
+    let dir_len: u64 = ws_trimmed_dir_len(dir_raw)
+    if dir_len == 0u64 {
+        return rel_path.clone()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(dir_len + 1u64 + rel_path.len())
+    out.push_bytes(dir_raw[0u64..dir_len])
+    out.push_byte(0x2Fu8)
+    out.push_str(rel_path)
+    let res: Result<str, std.Malformed> = try out.to_str()
+    match res {
+        .Ok { value } => move value,
+        .Err { error } => {
+            let _ = error
+            rel_path.clone()
+        },
+    }
+}
+
+priv fn ws_join_world_opt(world_dir: str, rel_path: str) -> Option<str> {
+    let dir_raw: [u8] = world_dir
+    if ws_has_nul(dir_raw) {
+        return .None
+    }
+    .Some(ws_join_world_rel_path(world_dir, rel_path))
+}
+
+/// Builds the atomic journal path triple (`<world>/data/marrow/<mod_id>.msav`,
+/// `.msav.tmp`, and `.msav.bak`), stripping trailing slashes on `world_dir`.
+///
+/// Returns `.None` if `mod_id` is invalid or `world_dir` contains a NUL byte.
+/// When `world_dir` is empty, returns the relative `data/marrow/...` paths.
+pub fn build_world_save_journal_paths(
+    world_dir: str,
+    mod_id: str,
+) -> Option<WorldSaveJournalPaths> {
+    let rel_p: str = match build_world_save_rel_path(mod_id) {
+        .Some(s) => move s,
+        .None => return .None,
+    }
+    let rel_t: str = match build_world_save_tmp_path(mod_id) {
+        .Some(s) => move s,
+        .None => return .None,
+    }
+    let rel_b: str = match build_world_save_bak_path(mod_id) {
+        .Some(s) => move s,
+        .None => return .None,
+    }
+    let primary: str = match ws_join_world_opt(world_dir, rel_p) {
+        .Some(s) => move s,
+        .None => return .None,
+    }
+    let temp: str = match ws_join_world_opt(world_dir, rel_t) {
+        .Some(s) => move s,
+        .None => return .None,
+    }
+    let backup: str = match ws_join_world_opt(world_dir, rel_b) {
+        .Some(s) => move s,
+        .None => return .None,
+    }
+    .Some(WorldSaveJournalPaths {
+        primary: move primary,
+        temp: move temp,
+        backup: move backup,
+    })
 }
 
 /// Computes the deterministic 64-bit `BlobFrame.schema_hash` bound to `mod_id`.
@@ -438,60 +554,217 @@ pub fn WorldSaveLoadResult.is_ok(res: WorldSaveLoadResult) -> bool {
     res.envelope.is_some()
 }
 
+priv fn ws_validate_inner_mwsv1_tick(data: [u8], hdr: BlobFrame) -> Option<u64> {
+    if data.len() < WORLD_SAVE_HEADER_BYTES {
+        return .None
+    }
+    if wire.get_u16_le(data, 8u64) != WORLD_SAVE_ENVELOPE_VERSION {
+        return .None
+    }
+    if wire.get_u16_le(data, 10u64) != 0u16 || wire.get_u16_le(data, 14u64) != 0u16 {
+        return .None
+    }
+    let mod_id_len: u64 = wire.get_u16_le(data, 12u64).to_u64()
+    if mod_id_len == 0u64 || mod_id_len > WORLD_SAVE_MAX_MOD_ID_BYTES {
+        return .None
+    }
+    let world_tick: u64 = wire.get_u64_le(data, 16u64)
+    let schema_version: u32 = wire.get_u32_le(data, 24u64)
+    let payload_len: u64 = wire.get_u32_le(data, 28u64).to_u64()
+    if schema_version != hdr.schema_version {
+        return .None
+    }
+    let inner_off: u64 = WORLD_SAVE_HEADER_BYTES + mod_id_len
+    if data.len() < inner_off || data.len() - inner_off != payload_len {
+        return .None
+    }
+    let id_slice: [u8] = data[WORLD_SAVE_HEADER_BYTES..inner_off]
+    if !ws_is_valid_mod_save_id_bytes(id_slice) {
+        return .None
+    }
+    if hdr.schema_hash != std.hash.xxh64(id_slice, WORLD_SAVE_SCHEMA_SEED) {
+        return .None
+    }
+    .Some(world_tick)
+}
+
+priv fn ws_probe_valid_save_tick(raw: [u8]) -> Option<u64> {
+    if raw.len() == 0u64 {
+        return .None
+    }
+    if has_magic4(raw, 0x4Du8, 0x54u8, 0x4Cu8, 0x56u8) {
+        return match SaveReader.open(raw) {
+            .Some(_) => .Some(0u64),
+            .None => .None,
+        }
+    }
+    let hdr_res: Result<BlobFrame, SaveError> = try inspect_blob(raw)
+    let hdr: BlobFrame = match hdr_res {
+        .Ok { value } => value,
+        .Err { error } => {
+            let _ = error
+            return .None
+        },
+    }
+    let stored_len: u64 = hdr.stored_len.to_u64()
+    if raw.len() - BLOB_HEADER_BYTES != stored_len {
+        return .None
+    }
+    if wire.get_u32_le(raw, 32u64) != 0u32 || (hdr.flags & (~BLOB_FLAG_DEFLATE)) != 0u32 {
+        return .None
+    }
+    if !hdr.is_compressed() {
+        if stored_len != hdr.raw_len.to_u64() {
+            return .None
+        }
+        let stored: [u8] = raw[BLOB_HEADER_BYTES..BLOB_HEADER_BYTES + stored_len]
+        let hasher: std.hash.Blake3 = std.hash.Blake3.new()
+        hasher.update(raw[0u64..40u64])
+        if stored_len > 0u64 {
+            hasher.update(stored)
+        }
+        let expected: [u8; 32] = hasher.finish()
+        if !std.crypto.ct_eq(expected, raw[40u64..BLOB_HEADER_BYTES]) {
+            return .None
+        }
+        if ws_has_envelope_magic(stored) {
+            return ws_validate_inner_mwsv1_tick(stored, hdr)
+        }
+        return .Some(0u64)
+    }
+    let dec_res: Result<DecodedBlob, SaveError> = try decode_blob(raw, WORLD_SAVE_MAX_PROBE_BYTES)
+    let dec: DecodedBlob = match dec_res {
+        .Ok { value } => move value,
+        .Err { error } => {
+            let _ = error
+            return .None
+        },
+    }
+    let data: [u8] = dec.payload.view_of()
+    if ws_has_envelope_magic(data) {
+        return ws_validate_inner_mwsv1_tick(data, hdr)
+    }
+    .Some(0u64)
+}
+
+/// Validates `primary_bytes` (`.msav`) and `backup_bytes` (`.msav.bak`) and selects the
+/// newest intact save as `.Some((source, world_tick))`, where `source` is
+/// `SAVE_SOURCE_PRIMARY` (`0`) or `SAVE_SOURCE_BACKUP` (`1`).
+///
+/// Accepts both `MSAV1` frames (including `MWSV1` world-save envelopes, comparing their
+/// recorded `world_tick`) and standalone `MTLV` frames (reporting tick `0`, preferring
+/// primary on ties). Automatically falls back to `.msav.bak` when `.msav` is empty,
+/// truncated, or fails CRC-32 / BLAKE3-256 verification. Returns `.None` when both fail.
+pub fn pick_latest_valid_save(
+    primary_bytes: [u8],
+    backup_bytes: [u8],
+) -> Option<(u8, u64)> {
+    let p: Option<u64> = ws_probe_valid_save_tick(primary_bytes)
+    let b: Option<u64> = ws_probe_valid_save_tick(backup_bytes)
+    match p {
+        .Some(p_tick) => match b {
+            .Some(b_tick) => {
+                if b_tick > p_tick {
+                    .Some((SAVE_SOURCE_BACKUP, b_tick))
+                } else {
+                    .Some((SAVE_SOURCE_PRIMARY, p_tick))
+                }
+            },
+            .None => .Some((SAVE_SOURCE_PRIMARY, p_tick)),
+        },
+        .None => match b {
+            .Some(b_tick) => .Some((SAVE_SOURCE_BACKUP, b_tick)),
+            .None => .None,
+        },
+    }
+}
+
 /// Creates a clean `DirtySaveTracker` with `last_save_tick = 0`.
 pub fn DirtySaveTracker.new() -> DirtySaveTracker {
-    DirtySaveTracker { dirty_mask: 0u64, last_save_tick: 0u64 }
+    DirtySaveTracker { dirty_mask: [0u64, 0u64, 0u64, 0u64], last_save_tick: 0u64 }
 }
 
 /// Creates a clean `DirtySaveTracker` initialized at `initial_tick`.
 pub fn DirtySaveTracker.at_tick(initial_tick: u64) -> DirtySaveTracker {
-    DirtySaveTracker { dirty_mask: 0u64, last_save_tick: initial_tick }
+    DirtySaveTracker { dirty_mask: [0u64, 0u64, 0u64, 0u64], last_save_tick: initial_tick }
 }
 
-/// Marks `slot` (`0..64`) as dirty. Returns `false` without trapping if `slot >= 64`.
+/// Marks `slot` (`0..256`) as dirty. Returns `false` without trapping if `slot >= 256`.
 pub fn DirtySaveTracker.mark_dirty(mut t: DirtySaveTracker, slot: u64) -> bool {
     if slot >= WORLD_SAVE_MAX_SLOTS {
         return false
     }
-    t.dirty_mask = t.dirty_mask | (1u64 << slot)
+    let word: u64 = slot >> 6u64
+    let bit: u64 = slot & 63u64
+    t.dirty_mask[word] = t.dirty_mask[word] | (1u64 << bit)
     true
 }
 
-/// Clears the dirty bit for `slot` (`0..64`). Returns `false` without trapping if `slot >= 64`.
+/// Clears the dirty bit for `slot` (`0..256`). Returns `false` without trapping if `slot >= 256`.
 pub fn DirtySaveTracker.clear_dirty(mut t: DirtySaveTracker, slot: u64) -> bool {
     if slot >= WORLD_SAVE_MAX_SLOTS {
         return false
     }
-    t.dirty_mask = t.dirty_mask & (~(1u64 << slot))
+    let word: u64 = slot >> 6u64
+    let bit: u64 = slot & 63u64
+    t.dirty_mask[word] = t.dirty_mask[word] & (~(1u64 << bit))
     true
 }
 
-/// Returns `true` when `slot` (`0..64`) is currently marked dirty.
+/// Returns `true` when `slot` (`0..256`) is currently marked dirty.
 pub fn DirtySaveTracker.is_dirty(t: DirtySaveTracker, slot: u64) -> bool {
-    slot < WORLD_SAVE_MAX_SLOTS && (t.dirty_mask & (1u64 << slot)) != 0u64
+    if slot >= WORLD_SAVE_MAX_SLOTS {
+        return false
+    }
+    let word: u64 = slot >> 6u64
+    let bit: u64 = slot & 63u64
+    (t.dirty_mask[word] & (1u64 << bit)) != 0u64
 }
 
 /// Returns `true` when at least one mod slot is marked dirty.
 pub fn DirtySaveTracker.any_dirty(t: DirtySaveTracker) -> bool {
-    t.dirty_mask != 0u64
+    (t.dirty_mask[0u64] | t.dirty_mask[1u64] | t.dirty_mask[2u64] | t.dirty_mask[3u64]) != 0u64
 }
 
-/// Returns the number of mod slots currently marked dirty (`0..=64`).
+/// Returns the number of mod slots currently marked dirty (`0..=256`).
 pub fn DirtySaveTracker.dirty_count(t: DirtySaveTracker) -> u64 {
-    std.u64.popcount(t.dirty_mask)
+    std.u64.popcount(t.dirty_mask[0u64])
+        + std.u64.popcount(t.dirty_mask[1u64])
+        + std.u64.popcount(t.dirty_mask[2u64])
+        + std.u64.popcount(t.dirty_mask[3u64])
 }
 
-/// Returns the raw 64-bit dirty slot bitmask.
+/// Returns the low 64-bit dirty slot bitmask (slots `0..64`).
+///
+/// For all 256 slots, prefer `masks` or `mask_word`.
 pub fn DirtySaveTracker.mask(t: DirtySaveTracker) -> u64 {
+    t.dirty_mask[0u64]
+}
+
+/// Returns all four 64-bit dirty slot bitmask words covering slots `0..256`.
+pub fn DirtySaveTracker.masks(t: DirtySaveTracker) -> [u64; 4] {
     t.dirty_mask
 }
 
-/// Returns the lowest-numbered dirty slot index (`0..64`), or `.None` when clean.
-pub fn DirtySaveTracker.next_dirty(t: DirtySaveTracker) -> Option<u64> {
-    if t.dirty_mask == 0u64 {
-        return .None
+/// Returns dirty bitmask word `word` (`0..4`), or `0` when `word >= 4`.
+pub fn DirtySaveTracker.mask_word(t: DirtySaveTracker, word: u64) -> u64 {
+    if word >= WORLD_SAVE_MASK_WORDS {
+        return 0u64
     }
-    .Some(std.u64.trailing_zeros(t.dirty_mask))
+    t.dirty_mask[word]
+}
+
+/// Returns the lowest-numbered dirty slot index (`0..256`), or `.None` when clean.
+pub fn DirtySaveTracker.next_dirty(t: DirtySaveTracker) -> Option<u64> {
+    let w: u64 = 0u64
+    while w < WORLD_SAVE_MASK_WORDS {
+        let bits: u64 = t.dirty_mask[w]
+        if bits != 0u64 {
+            return .Some((w << 6u64) + std.u64.trailing_zeros(bits))
+        }
+        w += 1u64
+    }
+    .None
 }
 
 /// Returns the tick recorded by the most recent save flush or `at_tick`.
@@ -499,21 +772,33 @@ pub fn DirtySaveTracker.last_save_tick(t: DirtySaveTracker) -> u64 {
     t.last_save_tick
 }
 
-/// Clears all dirty bits without changing `last_save_tick`.
+/// Clears all 256 dirty bits without changing `last_save_tick`.
 pub fn DirtySaveTracker.clear_all(mut t: DirtySaveTracker) {
-    t.dirty_mask = 0u64
+    t.dirty_mask = [0u64, 0u64, 0u64, 0u64]
 }
 
-/// Clears all dirty bits and records `tick` as the latest save tick.
+/// Clears all 256 dirty bits and records `tick` as the latest save tick.
 pub fn DirtySaveTracker.mark_saved(mut t: DirtySaveTracker, tick: u64) {
-    t.dirty_mask = 0u64
+    t.dirty_mask = [0u64, 0u64, 0u64, 0u64]
     t.last_save_tick = tick
 }
 
-/// Returns the current dirty bitmask, clears all dirty bits, and sets `last_save_tick = tick`.
+/// Returns the low 64-bit dirty bitmask (slots `0..64`), clears all 256 dirty bits,
+/// and sets `last_save_tick = tick`.
+///
+/// For all 256 slots, use `take_dirty_masks`.
 pub fn DirtySaveTracker.take_dirty_mask(mut t: DirtySaveTracker, tick: u64) -> u64 {
-    let prev: u64 = t.dirty_mask
-    t.dirty_mask = 0u64
+    let prev: u64 = t.dirty_mask[0u64]
+    t.dirty_mask = [0u64, 0u64, 0u64, 0u64]
+    t.last_save_tick = tick
+    prev
+}
+
+/// Returns all four 64-bit dirty bitmask words (slots `0..256`), clears all 256 dirty bits,
+/// and sets `last_save_tick = tick`.
+pub fn DirtySaveTracker.take_dirty_masks(mut t: DirtySaveTracker, tick: u64) -> [u64; 4] {
+    let prev: [u64; 4] = t.dirty_mask
+    t.dirty_mask = [0u64, 0u64, 0u64, 0u64]
     t.last_save_tick = tick
     prev
 }
@@ -527,7 +812,7 @@ pub fn DirtySaveTracker.should_autosave(
     tick: u64,
     interval_ticks: u64,
 ) -> bool {
-    if t.dirty_mask == 0u64 || interval_ticks == 0u64 || tick < t.last_save_tick {
+    if !t.any_dirty() || interval_ticks == 0u64 || tick < t.last_save_tick {
         return false
     }
     tick - t.last_save_tick >= interval_ticks

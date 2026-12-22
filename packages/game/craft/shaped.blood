@@ -1,0 +1,333 @@
+namespace craft
+
+/// Maximum width or height of a shaped crafting grid or pattern (`3`).
+pub const SHAPED_MAX_DIM: u8 = 3u8
+
+/// Maximum number of cells stored in a `ShapedPattern` (`3 * 3 = 9`).
+pub const SHAPED_MAX_CELLS: u64 = 9u64
+
+/// Sentinel cell key representing an empty crafting slot (`0`).
+pub const SHAPED_EMPTY_CELL: u64 = 0u64
+
+/// Bitmask covering all 9 valid cell bits (`0..=8`) of `ShapedPattern.is_tag_mask`.
+pub const SHAPED_TAG_MASK_ALL: u16 = 0x01FFu16
+
+/// Trimmed shaped crafting pattern up to `3x3` cells.
+///
+/// Active cells occupy dense row-major indices `y * grid_w + x` for
+/// `0 <= x < grid_w` and `0 <= y < grid_h`. Trailing slots at indices
+/// `>= grid_w * grid_h` are `0`. A pattern with `grid_w == 0` or `grid_h == 0`
+/// is empty and never matches any grid.
+@derive(Copy, Eq)
+pub struct ShapedPattern {
+    /// Trimmed width in columns (`1..=3` for non-empty patterns, `0` when empty).
+    pub grid_w: u8
+    /// Trimmed height in rows (`1..=3` for non-empty patterns, `0` when empty).
+    pub grid_h: u8
+    /// `true` when horizontal mirroring is accepted while matching a crafting grid.
+    pub allow_mirror: bool
+    /// Bit `i` (`0..9`) is set when `cells[i]` is a tag ID rather than an item hash.
+    pub is_tag_mask: u16
+    /// Row-major cell keys (`0` = empty, or `xxh64` item/tag hash per `is_tag_mask`).
+    pub cells: [u64; 9]
+}
+
+/// Returns an empty `ShapedPattern` that matches no crafting grid.
+pub fn ShapedPattern.empty() -> ShapedPattern {
+    ShapedPattern {
+        grid_w: 0u8
+        grid_h: 0u8
+        allow_mirror: false
+        is_tag_mask: 0u16
+        cells: [0u64; 9]
+    }
+}
+
+/// Returns `true` when `pat` is empty (zero width, zero height, or no non-empty cells).
+pub fn ShapedPattern.is_empty(pat: ShapedPattern) -> bool {
+    !ShapedPattern.is_valid(pat)
+}
+
+/// Returns `true` when `pat` has dimensions in `1..=3` and at least one non-empty cell.
+pub fn ShapedPattern.is_valid(pat: ShapedPattern) -> bool {
+    if pat.grid_w == 0u8 || pat.grid_h == 0u8 || pat.grid_w > SHAPED_MAX_DIM || pat.grid_h > SHAPED_MAX_DIM {
+        return false
+    }
+    let count: u64 = pat.grid_w.to_u64() * pat.grid_h.to_u64()
+    let i: u64 = 0u64
+    while i < count {
+        if pat.cells[i] != SHAPED_EMPTY_CELL {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns the number of non-empty cells inside `pat`'s active `grid_w * grid_h` region.
+pub fn ShapedPattern.non_empty_count(pat: ShapedPattern) -> u8 {
+    if pat.grid_w == 0u8 || pat.grid_h == 0u8 || pat.grid_w > SHAPED_MAX_DIM || pat.grid_h > SHAPED_MAX_DIM {
+        return 0u8
+    }
+    let count: u64 = pat.grid_w.to_u64() * pat.grid_h.to_u64()
+    let n: u8 = 0u8
+    let i: u64 = 0u64
+    while i < count {
+        if pat.cells[i] != SHAPED_EMPTY_CELL {
+            n += 1u8
+        }
+        i += 1u64
+    }
+    n
+}
+
+/// Returns the cell key at `(x, y)` inside `pat`, or `SHAPED_EMPTY_CELL` if out of bounds.
+pub fn ShapedPattern.cell_at(pat: ShapedPattern, x: u8, y: u8) -> u64 {
+    if pat.grid_w > SHAPED_MAX_DIM || pat.grid_h > SHAPED_MAX_DIM || x >= pat.grid_w || y >= pat.grid_h {
+        return SHAPED_EMPTY_CELL
+    }
+    pat.cells[y.to_u64() * pat.grid_w.to_u64() + x.to_u64()]
+}
+
+/// Returns `true` when `(x, y)` is in bounds, non-empty, and marked as a tag cell.
+pub fn ShapedPattern.is_tag_at(pat: ShapedPattern, x: u8, y: u8) -> bool {
+    if pat.grid_w > SHAPED_MAX_DIM || pat.grid_h > SHAPED_MAX_DIM || x >= pat.grid_w || y >= pat.grid_h {
+        return false
+    }
+    let idx: u64 = y.to_u64() * pat.grid_w.to_u64() + x.to_u64()
+    if pat.cells[idx] == SHAPED_EMPTY_CELL {
+        return false
+    }
+    (pat.is_tag_mask & (1u16 << idx.to_u16())) != 0u16
+}
+
+/// Strips leading and trailing empty rows and columns from a raw shaped grid while
+/// remapping `raw_tag_mask` bits onto the compacted row-major cells.
+///
+/// Stray tag bits on empty or discarded cells are cleared. Returns `ShapedPattern.empty()`
+/// when dimensions are outside `1..=3`, `raw_cells` is shorter than `raw_w * raw_h`, or
+/// every cell is `0`.
+pub fn shaped_pattern_trim_tagged(
+    raw_w: u8,
+    raw_h: u8,
+    raw_cells: [u64],
+    raw_tag_mask: u16,
+    allow_mirror: bool,
+) -> ShapedPattern {
+    if raw_w == 0u8 || raw_h == 0u8 || raw_w > SHAPED_MAX_DIM || raw_h > SHAPED_MAX_DIM {
+        return ShapedPattern.empty()
+    }
+    let rw: u64 = raw_w.to_u64()
+    let rh: u64 = raw_h.to_u64()
+    if raw_cells.len() < rw * rh {
+        return ShapedPattern.empty()
+    }
+
+    let min_x: u64 = rw
+    let max_x: u64 = 0u64
+    let min_y: u64 = rh
+    let max_y: u64 = 0u64
+    let found: bool = false
+
+    let y: u64 = 0u64
+    while y < rh {
+        let x: u64 = 0u64
+        while x < rw {
+            if raw_cells[y * rw + x] != SHAPED_EMPTY_CELL {
+                if !found {
+                    min_x = x
+                    max_x = x
+                    min_y = y
+                    max_y = y
+                    found = true
+                } else {
+                    if x < min_x {
+                        min_x = x
+                    }
+                    if x > max_x {
+                        max_x = x
+                    }
+                    if y < min_y {
+                        min_y = y
+                    }
+                    if y > max_y {
+                        max_y = y
+                    }
+                }
+            }
+            x += 1u64
+        }
+        y += 1u64
+    }
+
+    if !found {
+        return ShapedPattern.empty()
+    }
+
+    let out_w: u64 = max_x - min_x + 1u64
+    let out_h: u64 = max_y - min_y + 1u64
+    let cells: [u64; 9] = [0u64; 9]
+    let tag_mask: u16 = 0u16
+
+    let dy: u64 = 0u64
+    while dy < out_h {
+        let dx: u64 = 0u64
+        while dx < out_w {
+            let src_idx: u64 = (min_y + dy) * rw + (min_x + dx)
+            let dst_idx: u64 = dy * out_w + dx
+            let key: u64 = raw_cells[src_idx]
+            cells[dst_idx] = key
+            if key != SHAPED_EMPTY_CELL && (raw_tag_mask & (1u16 << src_idx.to_u16())) != 0u16 {
+                tag_mask = tag_mask | (1u16 << dst_idx.to_u16())
+            }
+            dx += 1u64
+        }
+        dy += 1u64
+    }
+
+    ShapedPattern {
+        grid_w: out_w.to_u8()
+        grid_h: out_h.to_u8()
+        allow_mirror: allow_mirror
+        is_tag_mask: tag_mask
+        cells: cells
+    }
+}
+
+/// Strips leading and trailing empty rows and columns from a raw shaped grid like
+/// vanilla `ShapedRecipePattern`, defaulting to `allow_mirror = true` and `is_tag_mask = 0`.
+pub fn shaped_pattern_trim(raw_w: u8, raw_h: u8, raw_cells: [u64]) -> ShapedPattern {
+    shaped_pattern_trim_tagged(raw_w, raw_h, raw_cells, 0u16, true)
+}
+
+priv fn shaped_matches_at(
+    pat: ShapedPattern,
+    grid_w: u64,
+    grid_h: u64,
+    grid_items: [u64],
+    ox: u64,
+    oy: u64,
+    mirrored: bool,
+    grid_is_tag_match: |u64, u64| -> bool,
+) -> bool {
+    let pw: u64 = pat.grid_w.to_u64()
+    let ph: u64 = pat.grid_h.to_u64()
+    let gy: u64 = 0u64
+    while gy < grid_h {
+        let gx: u64 = 0u64
+        while gx < grid_w {
+            let got: u64 = grid_items[gy * grid_w + gx]
+            if gx >= ox && gx < ox + pw && gy >= oy && gy < oy + ph {
+                let lx: u64 = gx - ox
+                let px: u64 = if mirrored { pw - 1u64 - lx } else { lx }
+                let py: u64 = gy - oy
+                let p_idx: u64 = py * pw + px
+                let req: u64 = pat.cells[p_idx]
+                if req == SHAPED_EMPTY_CELL {
+                    if got != SHAPED_EMPTY_CELL {
+                        return false
+                    }
+                } else {
+                    if got == SHAPED_EMPTY_CELL {
+                        return false
+                    }
+                    let is_tag: bool = (pat.is_tag_mask & (1u16 << p_idx.to_u16())) != 0u16
+                    if is_tag {
+                        if !grid_is_tag_match(req, got) {
+                            return false
+                        }
+                    } else if got != req {
+                        return false
+                    }
+                }
+            } else if got != SHAPED_EMPTY_CELL {
+                return false
+            }
+            gx += 1u64
+        }
+        gy += 1u64
+    }
+    true
+}
+
+/// Checks whether `pat` matches the crafting grid `(grid_w, grid_h, grid_items)` at any
+/// valid `(ox, oy)` offset, returning `.Some((ox, oy, mirrored))` on the first match.
+///
+/// Unmirrored placements are tested across all offsets before horizontally mirrored
+/// placements (when `pat.allow_mirror` is `true` and `pat.grid_w > 1`). Every grid cell
+/// outside `[ox, ox + pat.grid_w) x [oy, oy + pat.grid_h)` and every empty pattern cell
+/// must be `0`, eliminating false positives from scattered or extra items.
+///
+/// `grid_is_tag_match` receives `(tag_id, item_hash)` for non-empty tag-marked cells and
+/// is never invoked for empty crafting slots (`item_hash == 0`). Zero heap allocation.
+pub fn shaped_matches_grid(
+    pat: ShapedPattern,
+    grid_w: u8,
+    grid_h: u8,
+    grid_items: [u64],
+    grid_is_tag_match: |u64, u64| -> bool,
+) -> Option<(u8, u8, bool)> {
+    if !ShapedPattern.is_valid(pat) {
+        return .None
+    }
+    if grid_w == 0u8 || grid_h == 0u8 || grid_w > SHAPED_MAX_DIM || grid_h > SHAPED_MAX_DIM {
+        return .None
+    }
+    if pat.grid_w > grid_w || pat.grid_h > grid_h {
+        return .None
+    }
+    let gw: u64 = grid_w.to_u64()
+    let gh: u64 = grid_h.to_u64()
+    if grid_items.len() < gw * gh {
+        return .None
+    }
+
+    let max_ox: u64 = gw - pat.grid_w.to_u64()
+    let max_oy: u64 = gh - pat.grid_h.to_u64()
+
+    let oy: u64 = 0u64
+    while oy <= max_oy {
+        let ox: u64 = 0u64
+        while ox <= max_ox {
+            if shaped_matches_at(pat, gw, gh, grid_items, ox, oy, false, |t: u64, k: u64| -> bool {
+                grid_is_tag_match(t, k)
+            }) {
+                return .Some((ox.to_u8(), oy.to_u8(), false))
+            }
+            ox += 1u64
+        }
+        oy += 1u64
+    }
+
+    if pat.allow_mirror && pat.grid_w > 1u8 {
+        oy = 0u64
+        while oy <= max_oy {
+            let ox: u64 = 0u64
+            while ox <= max_ox {
+                if shaped_matches_at(pat, gw, gh, grid_items, ox, oy, true, |t: u64, k: u64| -> bool {
+                    grid_is_tag_match(t, k)
+                }) {
+                    return .Some((ox.to_u8(), oy.to_u8(), true))
+                }
+                ox += 1u64
+            }
+            oy += 1u64
+        }
+    }
+
+    .None
+}
+
+/// Matches `pat` against `(grid_w, grid_h, grid_items)` resolving tag-marked cells against
+/// `tags` via `TagStore.has`. Zero heap allocation.
+pub fn shaped_matches_with_tags(
+    pat: ShapedPattern,
+    grid_w: u8,
+    grid_h: u8,
+    grid_items: [u64],
+    tags: TagStore,
+) -> Option<(u8, u8, bool)> {
+    shaped_matches_grid(pat, grid_w, grid_h, grid_items, |tag_id: u64, item_hash: u64| -> bool {
+        TagStore.has(tags, tag_id, item_hash)
+    })
+}

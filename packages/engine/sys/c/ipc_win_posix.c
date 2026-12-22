@@ -1,4 +1,5 @@
-/* Loopback-only (127.0.0.1) non-blocking TCP IPC server + local HTTP helper. */
+/* Loopback-only (127.0.0.1) non-blocking TCP IPC server, local HTTP helper,
+ * and fail-closed owner-only atomic file write helper. */
 
 #if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
 #define _DARWIN_C_SOURCE
@@ -9,12 +10,15 @@
 #include <ctype.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <windows.h>
+#include <wchar.h>
 typedef SOCKET msys_sock_t;
 #define MSYS_INVALID_SOCK INVALID_SOCKET
 #define msys_closesock(s) closesocket(s)
@@ -23,10 +27,13 @@ typedef SOCKET msys_sock_t;
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <pthread.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
@@ -39,20 +46,58 @@ typedef int msys_sock_t;
 #define MSYS_IPC_MAX_CLIENTS 8
 #define MSYS_IPC_BUF_CAP 65536u
 #define MSYS_IPC_MAX_INTR 16
+#ifndef MSYS_IPC_IDLE_TIMEOUT_MS
+#define MSYS_IPC_IDLE_TIMEOUT_MS 5000u
+#endif
+#define MSYS_IPC_ERR_RESP_TIMEOUT_MS 20u
+#define MSYS_IPC_PATH_CAP 4096u
+#define MSYS_PRIV_TMP_CAP (MSYS_IPC_PATH_CAP + 96u)
+#define MSYS_PRIV_TMP_ATTEMPTS 32u
+
+static const char MSYS_HTTP_408[] =
+    "HTTP/1.1 408 Request Timeout\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+static const char MSYS_HTTP_413[] =
+    "HTTP/1.1 413 Payload Too Large\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
 
 typedef struct MsysIpcClient {
     msys_sock_t fd;
     int active;
     int waiting_resp;
+    uint64_t accepted_at_ms;
+    uint64_t last_activity_ms;
     size_t len;
     uint8_t buf[MSYS_IPC_BUF_CAP];
 } MsysIpcClient;
 
+#ifdef _WIN32
+static SRWLOCK g_ipc_lock = SRWLOCK_INIT;
+static SRWLOCK g_wsa_lock = SRWLOCK_INIT;
+static SRWLOCK g_advapi_lock = SRWLOCK_INIT;
+static int g_wsa_ready = 0;
+static volatile LONG g_priv_nonce = 0;
+#else
+static pthread_mutex_t g_ipc_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t g_priv_nonce = 0u;
+#endif
+
 static msys_sock_t g_listen_fd = MSYS_INVALID_SOCK;
 static MsysIpcClient g_clients[MSYS_IPC_MAX_CLIENTS];
+
+static void msys_ipc_lock(void) {
 #ifdef _WIN32
-static int g_wsa_ready = 0;
+    AcquireSRWLockExclusive(&g_ipc_lock);
+#else
+    (void)pthread_mutex_lock(&g_ipc_lock);
 #endif
+}
+
+static void msys_ipc_unlock(void) {
+#ifdef _WIN32
+    ReleaseSRWLockExclusive(&g_ipc_lock);
+#else
+    (void)pthread_mutex_unlock(&g_ipc_lock);
+#endif
+}
 
 static int msys_sock_valid(msys_sock_t s) {
 #ifdef _WIN32
@@ -68,21 +113,28 @@ static int32_t msys_clamp_i32(size_t n) {
 
 static int msys_net_init(void) {
 #ifdef _WIN32
-    if (!g_wsa_ready) {
+    AcquireSRWLockExclusive(&g_wsa_lock);
+    int ok = g_wsa_ready;
+    if (!ok) {
         WSADATA wsa;
-        if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return 0;
-        g_wsa_ready = 1;
+        if (WSAStartup(MAKEWORD(2, 2), &wsa) == 0) {
+            g_wsa_ready = 1;
+            ok = 1;
+        }
     }
-#endif
+    ReleaseSRWLockExclusive(&g_wsa_lock);
+    return ok;
+#else
     return 1;
+#endif
 }
 
 static int msys_set_nonblock(msys_sock_t s) {
     if (!msys_sock_valid(s)) return 0;
 #ifdef _WIN32
-    SetHandleInformation((HANDLE)s, HANDLE_FLAG_INHERIT, 0);
-    u_long one = 1;
-    return ioctlsocket(s, FIONBIO, &one) == 0;
+    (void)SetHandleInformation((HANDLE)s, HANDLE_FLAG_INHERIT, 0u);
+    u_long one = 1u;
+    return ioctlsocket(s, (long)FIONBIO, &one) == 0;
 #else
     int fd_fl = fcntl(s, F_GETFD, 0);
     if (fd_fl >= 0) {
@@ -97,9 +149,9 @@ static int msys_set_nonblock(msys_sock_t s) {
 static void msys_tune_sock(msys_sock_t s) {
     if (!msys_sock_valid(s)) return;
     int one = 1;
-    setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, (int)sizeof(one));
+    (void)setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, (int)sizeof(one));
 #ifdef __APPLE__
-    setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+    (void)setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, (socklen_t)sizeof(one));
 #endif
 }
 
@@ -197,46 +249,56 @@ static int msys_wait_sock(msys_sock_t s, int want_write, int timeout_ms) {
     }
 }
 
-static void msys_close_client(int idx) {
+static void msys_close_client_locked(int idx) {
     if (idx < 0 || idx >= MSYS_IPC_MAX_CLIENTS) return;
     if (g_clients[idx].active && msys_sock_valid(g_clients[idx].fd)) {
-        msys_closesock(g_clients[idx].fd);
+        (void)msys_closesock(g_clients[idx].fd);
     }
     g_clients[idx].fd = MSYS_INVALID_SOCK;
     g_clients[idx].active = 0;
     g_clients[idx].waiting_resp = 0;
-    g_clients[idx].len = 0;
+    g_clients[idx].accepted_at_ms = 0u;
+    g_clients[idx].last_activity_ms = 0u;
+    g_clients[idx].len = 0u;
+}
+
+static void msys_ipc_close_locked(void) {
+    for (int i = 0; i < MSYS_IPC_MAX_CLIENTS; i++) {
+        msys_close_client_locked(i);
+    }
+    if (msys_sock_valid(g_listen_fd)) {
+        (void)msys_closesock(g_listen_fd);
+    }
+    g_listen_fd = MSYS_INVALID_SOCK;
 }
 
 void msys_ipc_close(void) {
-    for (int i = 0; i < MSYS_IPC_MAX_CLIENTS; i++) {
-        msys_close_client(i);
-    }
-    if (msys_sock_valid(g_listen_fd)) {
-        msys_closesock(g_listen_fd);
-    }
-    g_listen_fd = MSYS_INVALID_SOCK;
+    msys_ipc_lock();
+    msys_ipc_close_locked();
+    msys_ipc_unlock();
 }
 
 int32_t msys_ipc_listen(uint32_t requested_port) {
     if (requested_port > 65535u) return -1;
     if (!msys_net_init()) return -2;
-    msys_ipc_close();
 
     msys_sock_t s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (!msys_sock_valid(s)) return -3;
 
     int one = 1;
 #ifdef _WIN32
-    setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char *)&one, (int)sizeof(one));
+    (void)setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char *)&one, (int)sizeof(one));
 #else
-    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    (void)setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, (socklen_t)sizeof(one));
 #endif
     msys_tune_sock(s);
     if (!msys_set_nonblock(s)) {
-        msys_closesock(s);
+        (void)msys_closesock(s);
         return -4;
     }
+
+    msys_ipc_lock();
+    msys_ipc_close_locked();
 
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
@@ -244,11 +306,13 @@ int32_t msys_ipc_listen(uint32_t requested_port) {
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port = htons((uint16_t)requested_port);
     if (bind(s, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-        msys_closesock(s);
+        msys_ipc_unlock();
+        (void)msys_closesock(s);
         return -5;
     }
     if (listen(s, MSYS_IPC_MAX_CLIENTS) != 0) {
-        msys_closesock(s);
+        msys_ipc_unlock();
+        (void)msys_closesock(s);
         return -6;
     }
 
@@ -260,27 +324,32 @@ int32_t msys_ipc_listen(uint32_t requested_port) {
     socklen_t blen = (socklen_t)sizeof(bound);
 #endif
     if (getsockname(s, (struct sockaddr *)&bound, &blen) != 0) {
-        msys_closesock(s);
+        msys_ipc_unlock();
+        (void)msys_closesock(s);
         return -7;
     }
     uint16_t port = ntohs(bound.sin_port);
     if (port == 0u) {
-        msys_closesock(s);
+        msys_ipc_unlock();
+        (void)msys_closesock(s);
         return -7;
     }
     g_listen_fd = s;
+    msys_ipc_unlock();
     return (int32_t)port;
 }
 
 /* Returns 1 if buf[0..len] holds a complete HTTP message (sets *total_out),
- * 0 if incomplete, -1 if malformed/oversized. */
-static int msys_http_complete(const uint8_t *buf, size_t len, size_t max_cap, size_t *total_out, int *has_cl_out) {
+ * 0 if incomplete, -1 if malformed, -2 if oversized relative to max_cap. */
+static int msys_http_complete(
+    const uint8_t *buf, size_t len, size_t max_cap, size_t *total_out, int *has_cl_out
+) {
     if (has_cl_out) *has_cl_out = 0;
     if (!buf || !total_out) return -1;
-    size_t hdr_end = 0;
+    size_t hdr_end = 0u;
     if (len >= 4u) {
         size_t limit = len - 4u;
-        for (size_t i = 0; i <= limit; i++) {
+        for (size_t i = 0u; i <= limit; i++) {
             if (buf[i] == '\r' && buf[i + 1u] == '\n' && buf[i + 2u] == '\r' && buf[i + 3u] == '\n') {
                 hdr_end = i + 4u;
                 break;
@@ -288,19 +357,20 @@ static int msys_http_complete(const uint8_t *buf, size_t len, size_t max_cap, si
         }
     }
     if (hdr_end == 0u) {
-        return len >= max_cap ? -1 : 0;
+        return len >= max_cap ? -2 : 0;
     }
-    if (hdr_end > max_cap) return -1;
+    if (hdr_end > max_cap) return -2;
 
     /* Skip the request/status line; reject an empty start line. */
-    size_t first_end = 0;
+    size_t first_end = 0u;
     while (first_end + 1u < hdr_end && !(buf[first_end] == '\r' && buf[first_end + 1u] == '\n')) {
         first_end++;
     }
     if (first_end == 0u || first_end + 2u > hdr_end) return -1;
 
-    size_t content_len = 0;
+    size_t content_len = 0u;
     int seen_cl = 0;
+    int oversized = 0;
     const char *key = "content-length:";
     const size_t key_len = 15u;
     size_t pos = first_end + 2u;
@@ -312,7 +382,7 @@ static int msys_http_complete(const uint8_t *buf, size_t len, size_t max_cap, si
         size_t line_len = line_end - pos;
         if (line_len >= key_len) {
             int match = 1;
-            for (size_t k = 0; k < key_len; k++) {
+            for (size_t k = 0u; k < key_len; k++) {
                 if (tolower((unsigned char)buf[pos + k]) != (unsigned char)key[k]) {
                     match = 0;
                     break;
@@ -321,19 +391,31 @@ static int msys_http_complete(const uint8_t *buf, size_t len, size_t max_cap, si
             if (match) {
                 size_t p = pos + key_len;
                 while (p < line_end && (buf[p] == ' ' || buf[p] == '\t')) p++;
-                size_t val = 0;
+                size_t val = 0u;
                 int digits = 0;
+                int overflow = 0;
                 while (p < line_end && isdigit((unsigned char)buf[p])) {
                     size_t d = (size_t)(buf[p] - '0');
-                    if (d > max_cap || val > (max_cap - d) / 10u) return -1;
-                    val = val * 10u + d;
+                    if (!overflow) {
+                        if (d > max_cap || val > (max_cap - d) / 10u) {
+                            overflow = 1;
+                        } else {
+                            val = val * 10u + d;
+                        }
+                    }
                     digits = 1;
                     p++;
                 }
                 while (p < line_end && (buf[p] == ' ' || buf[p] == '\t')) p++;
                 if (!digits || p != line_end) return -1;
-                if (seen_cl && val != content_len) return -1;
-                content_len = val;
+                if (overflow) {
+                    if (seen_cl && !oversized) return -1;
+                    oversized = 1;
+                } else {
+                    if (oversized) return -1;
+                    if (seen_cl && val != content_len) return -1;
+                    content_len = val;
+                }
                 seen_cl = 1;
                 if (has_cl_out) *has_cl_out = 1;
             }
@@ -342,7 +424,7 @@ static int msys_http_complete(const uint8_t *buf, size_t len, size_t max_cap, si
         pos = line_end + 2u;
     }
 
-    if (content_len > max_cap - hdr_end) return -1;
+    if (oversized || content_len > max_cap - hdr_end) return -2;
     size_t total = hdr_end + content_len;
     if (len < total) return 0;
     *total_out = total;
@@ -351,7 +433,7 @@ static int msys_http_complete(const uint8_t *buf, size_t len, size_t max_cap, si
 
 static int msys_send_all(msys_sock_t s, const uint8_t *data, size_t len, uint32_t timeout_ms) {
     if (!msys_sock_valid(s) || (!data && len > 0u)) return -1;
-    size_t sent = 0;
+    size_t sent = 0u;
     uint64_t start = msys_now_ms();
     int intr_count = 0;
     int flags = 0;
@@ -389,12 +471,49 @@ static int msys_send_all(msys_sock_t s, const uint8_t *data, size_t len, uint32_
     return (int)msys_clamp_i32(sent);
 }
 
+static int msys_client_expired(const MsysIpcClient *c, uint64_t now) {
+    if (now < c->accepted_at_ms) return 0;
+    return (now - c->accepted_at_ms) >= (uint64_t)MSYS_IPC_IDLE_TIMEOUT_MS;
+}
+
+static void msys_reject_client_locked(int idx, const char *resp, size_t resp_len) {
+    if (idx < 0 || idx >= MSYS_IPC_MAX_CLIENTS) return;
+    MsysIpcClient *c = &g_clients[idx];
+    if (c->active && msys_sock_valid(c->fd) && resp && resp_len > 0u) {
+        (void)msys_send_all(c->fd, (const uint8_t *)resp, resp_len, MSYS_IPC_ERR_RESP_TIMEOUT_MS);
+        (void)shutdown(c->fd, MSYS_SHUT_WR);
+    }
+    msys_close_client_locked(idx);
+}
+
+static void msys_evict_idle_clients_locked(uint64_t now) {
+    for (int i = 0; i < MSYS_IPC_MAX_CLIENTS; i++) {
+        MsysIpcClient *c = &g_clients[i];
+        if (!c->active || c->waiting_resp) continue;
+        if (!msys_sock_valid(c->fd)) {
+            msys_close_client_locked(i);
+            continue;
+        }
+        if (msys_client_expired(c, now)) {
+            msys_reject_client_locked(i, MSYS_HTTP_408, sizeof(MSYS_HTTP_408) - 1u);
+        }
+    }
+}
+
 int32_t msys_ipc_poll_req(
     uint8_t *client_id_out, size_t cid_len,
     uint8_t *req_out, size_t req_len
 ) {
-    if (!msys_sock_valid(g_listen_fd)) return -1;
     if (!client_id_out || cid_len < 4u || !req_out || req_len == 0u) return -1;
+
+    msys_ipc_lock();
+    if (!msys_sock_valid(g_listen_fd)) {
+        msys_ipc_unlock();
+        return -1;
+    }
+
+    uint64_t now = msys_now_ms();
+    msys_evict_idle_clients_locked(now);
 
     int accept_intr = 0;
     for (int iter = 0; iter < MSYS_IPC_MAX_CLIENTS; iter++) {
@@ -415,21 +534,25 @@ int32_t msys_ipc_poll_req(
             }
         }
         if (slot < 0 || !msys_set_nonblock(cs)) {
-            msys_closesock(cs);
+            (void)msys_closesock(cs);
             continue;
         }
         msys_tune_sock(cs);
         g_clients[slot].fd = cs;
         g_clients[slot].active = 1;
         g_clients[slot].waiting_resp = 0;
-        g_clients[slot].len = 0;
+        g_clients[slot].accepted_at_ms = now;
+        g_clients[slot].last_activity_ms = now;
+        g_clients[slot].len = 0u;
     }
+
+    size_t effective_cap = req_len < MSYS_IPC_BUF_CAP ? req_len : MSYS_IPC_BUF_CAP;
 
     for (int i = 0; i < MSYS_IPC_MAX_CLIENTS; i++) {
         MsysIpcClient *c = &g_clients[i];
         if (!c->active || c->waiting_resp) continue;
         if (!msys_sock_valid(c->fd)) {
-            msys_close_client(i);
+            msys_close_client_locked(i);
             continue;
         }
 
@@ -444,6 +567,7 @@ int32_t msys_ipc_poll_req(
 #endif
             if (n > 0) {
                 c->len += (size_t)n;
+                c->last_activity_ms = msys_now_ms();
                 recv_intr = 0;
                 continue;
             }
@@ -459,24 +583,32 @@ int32_t msys_ipc_poll_req(
                 break;
             }
             if (msys_would_block()) break;
-            if (c->len > 0) {
+            if (c->len > 0u) {
                 peer_closed = 1;
                 break;
             }
-            msys_close_client(i);
+            msys_close_client_locked(i);
             peer_closed = -1;
             break;
         }
         if (peer_closed < 0) continue;
 
-        size_t total = 0;
-        int st = msys_http_complete(c->buf, c->len, MSYS_IPC_BUF_CAP, &total, NULL);
+        size_t total = 0u;
+        int st = msys_http_complete(c->buf, c->len, effective_cap, &total, NULL);
+        if (st == -2 || (st == 1 && total > req_len)) {
+            msys_reject_client_locked(i, MSYS_HTTP_413, sizeof(MSYS_HTTP_413) - 1u);
+            continue;
+        }
         if (st < 0) {
-            msys_close_client(i);
+            msys_close_client_locked(i);
             continue;
         }
         if (st == 0) {
-            if (peer_closed) msys_close_client(i);
+            if (peer_closed) {
+                msys_close_client_locked(i);
+            } else if (msys_client_expired(c, msys_now_ms())) {
+                msys_reject_client_locked(i, MSYS_HTTP_408, sizeof(MSYS_HTTP_408) - 1u);
+            }
             continue;
         }
 
@@ -485,26 +617,48 @@ int32_t msys_ipc_poll_req(
         client_id_out[1] = (uint8_t)((id >> 8) & 0xFFu);
         client_id_out[2] = (uint8_t)((id >> 16) & 0xFFu);
         client_id_out[3] = (uint8_t)((id >> 24) & 0xFFu);
-        size_t copy_n = total < req_len ? total : req_len;
-        memcpy(req_out, c->buf, copy_n);
-        c->len = 0;
+        memcpy(req_out, c->buf, total);
+        if (c->len > total) {
+            size_t rem = c->len - total;
+            memmove(c->buf, c->buf + total, rem);
+            c->len = rem;
+        } else {
+            c->len = 0u;
+        }
         c->waiting_resp = 1;
-        return msys_clamp_i32(copy_n);
+        msys_ipc_unlock();
+        return msys_clamp_i32(total);
     }
+
+    msys_ipc_unlock();
     return 0;
 }
 
 int32_t msys_ipc_send_resp(int32_t client_id, const uint8_t *resp, size_t resp_len) {
     if (client_id < 0 || client_id >= MSYS_IPC_MAX_CLIENTS) return -1;
     if (!resp && resp_len > 0u) return -1;
+
+    msys_ipc_lock();
     MsysIpcClient *c = &g_clients[client_id];
-    if (!c->active || !msys_sock_valid(c->fd)) return -1;
+    if (!c->active || !msys_sock_valid(c->fd)) {
+        msys_ipc_unlock();
+        return -1;
+    }
+    msys_sock_t fd = c->fd;
+    c->fd = MSYS_INVALID_SOCK;
+    c->active = 0;
+    c->waiting_resp = 0;
+    c->accepted_at_ms = 0u;
+    c->last_activity_ms = 0u;
+    c->len = 0u;
+    msys_ipc_unlock();
+
     int sent = 0;
     if (resp && resp_len > 0u) {
-        sent = msys_send_all(c->fd, resp, resp_len, 250u);
+        sent = msys_send_all(fd, resp, resp_len, 250u);
     }
-    shutdown(c->fd, MSYS_SHUT_WR);
-    msys_close_client(client_id);
+    (void)shutdown(fd, MSYS_SHUT_WR);
+    (void)msys_closesock(fd);
     return (int32_t)sent;
 }
 
@@ -522,7 +676,7 @@ int32_t msys_http_get_local(
     if (!msys_sock_valid(s)) return -2;
     msys_tune_sock(s);
     if (!msys_set_nonblock(s)) {
-        msys_closesock(s);
+        (void)msys_closesock(s);
         return -2;
     }
 
@@ -535,12 +689,12 @@ int32_t msys_http_get_local(
     int cr = connect(s, (struct sockaddr *)&addr, sizeof(addr));
     if (cr != 0) {
         if (!msys_would_block() && !msys_is_intr()) {
-            msys_closesock(s);
+            (void)msys_closesock(s);
             return -2;
         }
         int rem = msys_rem_timeout_ms(start, timeout_ms);
         if (msys_wait_sock(s, 1, rem) <= 0) {
-            msys_closesock(s);
+            (void)msys_closesock(s);
             return -2;
         }
         int so_err = 0;
@@ -550,7 +704,7 @@ int32_t msys_http_get_local(
         socklen_t elen = (socklen_t)sizeof(so_err);
 #endif
         if (getsockopt(s, SOL_SOCKET, SO_ERROR, (char *)&so_err, &elen) != 0 || so_err != 0) {
-            msys_closesock(s);
+            (void)msys_closesock(s);
             return -2;
         }
     }
@@ -559,12 +713,12 @@ int32_t msys_http_get_local(
         uint64_t elapsed = msys_elapsed_ms(start);
         uint32_t rem = elapsed < (uint64_t)timeout_ms ? (timeout_ms - (uint32_t)elapsed) : 0u;
         if (msys_send_all(s, req, req_len, rem) < 0) {
-            msys_closesock(s);
+            (void)msys_closesock(s);
             return -3;
         }
     }
 
-    size_t got = 0;
+    size_t got = 0u;
     int recv_intr = 0;
     while (got < resp_len) {
         size_t avail = resp_len - got;
@@ -577,7 +731,7 @@ int32_t msys_http_get_local(
         if (n > 0) {
             got += (size_t)n;
             recv_intr = 0;
-            size_t total = 0;
+            size_t total = 0u;
             int has_cl = 0;
             if (msys_http_complete(resp_out, got, resp_len, &total, &has_cl) == 1 && has_cl) {
                 break;
@@ -588,7 +742,7 @@ int32_t msys_http_get_local(
         if (msys_is_intr()) {
             recv_intr++;
             if (recv_intr > MSYS_IPC_MAX_INTR && msys_elapsed_ms(start) >= (uint64_t)timeout_ms) {
-                msys_closesock(s);
+                (void)msys_closesock(s);
                 return got > 0u ? msys_clamp_i32(got) : -4;
             }
             continue;
@@ -596,12 +750,12 @@ int32_t msys_http_get_local(
         if (msys_would_block()) {
             int rem = msys_rem_timeout_ms(start, timeout_ms);
             if (rem <= 0) {
-                msys_closesock(s);
+                (void)msys_closesock(s);
                 return got > 0u ? msys_clamp_i32(got) : -4;
             }
             int wr = msys_wait_sock(s, 0, rem);
             if (wr <= 0) {
-                msys_closesock(s);
+                (void)msys_closesock(s);
                 return got > 0u ? msys_clamp_i32(got) : -4;
             }
             continue;
@@ -609,7 +763,7 @@ int32_t msys_http_get_local(
         break;
     }
 
-    msys_closesock(s);
+    (void)msys_closesock(s);
     return msys_clamp_i32(got);
 }
 
@@ -618,5 +772,361 @@ uint64_t msys_pid(void) {
     return (uint64_t)GetCurrentProcessId();
 #else
     return (uint64_t)getpid();
+#endif
+}
+
+/* ---------------------------------------------------------------------------
+ * Fail-closed owner-only atomic file write helper
+ * --------------------------------------------------------------------------- */
+
+#ifdef _WIN32
+typedef BOOL (WINAPI *msys_open_proc_tok_fn)(HANDLE, DWORD, PHANDLE);
+typedef BOOL (WINAPI *msys_open_thr_tok_fn)(HANDLE, DWORD, BOOL, PHANDLE);
+typedef BOOL (WINAPI *msys_get_tok_info_fn)(HANDLE, TOKEN_INFORMATION_CLASS, LPVOID, DWORD, PDWORD);
+typedef BOOL (WINAPI *msys_sid_to_str_fn)(PSID, LPSTR *);
+typedef BOOL (WINAPI *msys_sddl_to_sd_fn)(LPCSTR, DWORD, PSECURITY_DESCRIPTOR *, PULONG);
+
+typedef struct MsysAdvapi {
+    int attempted;
+    int ok;
+    HMODULE mod;
+    msys_open_proc_tok_fn open_proc_tok;
+    msys_open_thr_tok_fn open_thr_tok;
+    msys_get_tok_info_fn get_tok_info;
+    msys_sid_to_str_fn sid_to_str;
+    msys_sddl_to_sd_fn sddl_to_sd;
+} MsysAdvapi;
+
+static MsysAdvapi g_advapi;
+
+static int msys_load_advapi(MsysAdvapi *out) {
+    AcquireSRWLockExclusive(&g_advapi_lock);
+    if (!g_advapi.attempted) {
+        g_advapi.attempted = 1;
+        /* Load strictly from the already-loaded module or System32 to prevent
+         * CWD DLL hijacking. Kept loaded for process lifetime (no unload). */
+        HMODULE hm = GetModuleHandleW(L"advapi32.dll");
+        if (!hm) {
+            wchar_t sysdir[MAX_PATH];
+            UINT slen = GetSystemDirectoryW(sysdir, (UINT)MAX_PATH);
+            if (slen > 0u && slen < (UINT)MAX_PATH) {
+                wchar_t full[MAX_PATH + 32];
+                const wchar_t *sep = (sysdir[slen - 1u] == L'\\') ? L"" : L"\\";
+                int fn = swprintf(
+                    full, sizeof(full) / sizeof(full[0]), L"%ls%lsadvapi32.dll", sysdir, sep
+                );
+                if (fn > 0 && (size_t)fn < sizeof(full) / sizeof(full[0])) {
+                    hm = LoadLibraryW(full);
+                }
+            }
+        }
+        if (hm) {
+            FARPROC p_open_proc = GetProcAddress(hm, "OpenProcessToken");
+            FARPROC p_open_thr = GetProcAddress(hm, "OpenThreadToken");
+            FARPROC p_get_info = GetProcAddress(hm, "GetTokenInformation");
+            FARPROC p_sid_str = GetProcAddress(hm, "ConvertSidToStringSidA");
+            FARPROC p_sddl_sd = GetProcAddress(hm, "ConvertStringSecurityDescriptorToSecurityDescriptorA");
+            if (p_open_proc && p_get_info && p_sid_str && p_sddl_sd) {
+                g_advapi.mod = hm;
+                memcpy(&g_advapi.open_proc_tok, &p_open_proc, sizeof(p_open_proc));
+                if (p_open_thr) {
+                    memcpy(&g_advapi.open_thr_tok, &p_open_thr, sizeof(p_open_thr));
+                }
+                memcpy(&g_advapi.get_tok_info, &p_get_info, sizeof(p_get_info));
+                memcpy(&g_advapi.sid_to_str, &p_sid_str, sizeof(p_sid_str));
+                memcpy(&g_advapi.sddl_to_sd, &p_sddl_sd, sizeof(p_sddl_sd));
+                g_advapi.ok = 1;
+            }
+        }
+    }
+    *out = g_advapi;
+    ReleaseSRWLockExclusive(&g_advapi_lock);
+    return out->ok;
+}
+
+static int msys_sid_string_safe(const char *sid) {
+    if (!sid || sid[0] != 'S' || sid[1] != '-') return 0;
+    size_t len = 2u;
+    int digits = 0;
+    while (sid[len] != '\0') {
+        char ch = sid[len];
+        if (ch >= '0' && ch <= '9') {
+            digits = 1;
+        } else if (ch != '-') {
+            return 0;
+        }
+        len++;
+        if (len >= 256u) return 0;
+    }
+    return digits;
+}
+
+static PSECURITY_DESCRIPTOR msys_build_user_only_sd(void) {
+    MsysAdvapi api;
+    if (!msys_load_advapi(&api)) return NULL;
+
+    HANDLE tok = NULL;
+    BOOL opened = FALSE;
+    if (api.open_thr_tok) {
+        opened = api.open_thr_tok(GetCurrentThread(), TOKEN_QUERY, TRUE, &tok);
+        if (!opened && GetLastError() != ERROR_NO_TOKEN) {
+            return NULL;
+        }
+    }
+    if (!opened) {
+        if (!api.open_proc_tok(GetCurrentProcess(), TOKEN_QUERY, &tok)) {
+            return NULL;
+        }
+    }
+
+    DWORD needed = 0u;
+    (void)api.get_tok_info(tok, TokenUser, NULL, 0u, &needed);
+    if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || needed < (DWORD)sizeof(TOKEN_USER)) {
+        (void)CloseHandle(tok);
+        return NULL;
+    }
+
+    uint8_t *tok_buf = (uint8_t *)malloc((size_t)needed);
+    if (!tok_buf) {
+        (void)CloseHandle(tok);
+        return NULL;
+    }
+    if (!api.get_tok_info(tok, TokenUser, tok_buf, needed, &needed)) {
+        free(tok_buf);
+        (void)CloseHandle(tok);
+        return NULL;
+    }
+    (void)CloseHandle(tok);
+
+    TOKEN_USER *tu = (TOKEN_USER *)(void *)tok_buf;
+    LPSTR sid_str = NULL;
+    if (!tu->User.Sid || !api.sid_to_str(tu->User.Sid, &sid_str) || !sid_str) {
+        free(tok_buf);
+        return NULL;
+    }
+    free(tok_buf);
+
+    if (!msys_sid_string_safe(sid_str)) {
+        (void)LocalFree(sid_str);
+        return NULL;
+    }
+
+    /* Protected DACL (no inherited ACEs) granting FILE_ALL_ACCESS solely to the
+     * current token user SID. */
+    char sddl[300];
+    int sn = snprintf(sddl, sizeof(sddl), "D:P(A;;FA;;;%s)", sid_str);
+    (void)LocalFree(sid_str);
+    if (sn <= 0 || (size_t)sn >= sizeof(sddl)) return NULL;
+
+    PSECURITY_DESCRIPTOR sd = NULL;
+    if (!api.sddl_to_sd(sddl, 1u, &sd, NULL) || !sd) {
+        return NULL;
+    }
+    return sd;
+}
+#endif
+
+/* Atomically writes data[0..data_len) to path[0..path_len) with strict
+ * current-user-only permissions (protected NTFS DACL on Windows, mode 0600 with
+ * O_CREAT|O_EXCL|O_NOFOLLOW temp + rename on POSIX). Fails closed on any ACL
+ * or I/O error with zero fallback to default permissions.
+ * Returns 0 on success, or negative error code (-1 args, -2 ACL/security,
+ * -3 temp create, -4 write/sync/close, -5 atomic replace). */
+int32_t msys_write_file_private(
+    const uint8_t *path, size_t path_len,
+    const uint8_t *data, size_t data_len
+) {
+    if (!path || path_len == 0u || path_len >= MSYS_IPC_PATH_CAP) return -1;
+    if (!data && data_len > 0u) return -1;
+
+    char cpath[MSYS_IPC_PATH_CAP];
+    for (size_t i = 0u; i < path_len; i++) {
+        if (path[i] == 0u) return -1;
+        cpath[i] = (char)path[i];
+    }
+    cpath[path_len] = '\0';
+
+#ifdef _WIN32
+    wchar_t dst_w[MSYS_IPC_PATH_CAP];
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, cpath, -1, dst_w, (int)MSYS_IPC_PATH_CAP) <= 0) {
+        return -1;
+    }
+    DWORD dst_attr = GetFileAttributesW(dst_w);
+    if (dst_attr != INVALID_FILE_ATTRIBUTES &&
+        (dst_attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0u) {
+        return -5;
+    }
+
+    PSECURITY_DESCRIPTOR sd = msys_build_user_only_sd();
+    if (!sd) return -2;
+
+    SECURITY_ATTRIBUTES sa;
+    sa.nLength = (DWORD)sizeof(sa);
+    sa.lpSecurityDescriptor = sd;
+    sa.bInheritHandle = FALSE;
+
+    DWORD pid = GetCurrentProcessId();
+    LARGE_INTEGER qpc;
+    qpc.QuadPart = 0;
+    (void)QueryPerformanceCounter(&qpc);
+    wchar_t tmp_w[MSYS_PRIV_TMP_CAP];
+    HANDLE fh = INVALID_HANDLE_VALUE;
+    for (uint32_t attempt = 0u; attempt < MSYS_PRIV_TMP_ATTEMPTS; attempt++) {
+        unsigned long seq = (unsigned long)InterlockedIncrement(&g_priv_nonce);
+        unsigned long long stamp = ((unsigned long long)GetTickCount64() << 16) ^
+                                   (unsigned long long)qpc.QuadPart ^
+                                   (unsigned long long)attempt;
+        int tn = swprintf(
+            tmp_w, sizeof(tmp_w) / sizeof(tmp_w[0]),
+            L"%ls.tmp.%lu.%lu.%llu",
+            dst_w, (unsigned long)pid, seq, stamp
+        );
+        if (tn <= 0 || (size_t)tn >= sizeof(tmp_w) / sizeof(tmp_w[0])) {
+            (void)LocalFree(sd);
+            return -1;
+        }
+        fh = CreateFileW(
+            tmp_w,
+            GENERIC_WRITE | DELETE,
+            0u,
+            &sa,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+            NULL
+        );
+        if (fh != INVALID_HANDLE_VALUE) break;
+        if (GetLastError() != ERROR_FILE_EXISTS) break;
+    }
+    (void)LocalFree(sd);
+    if (fh == INVALID_HANDLE_VALUE) return -3;
+
+    size_t off = 0u;
+    int io_ok = 1;
+    while (off < data_len) {
+        size_t rem = data_len - off;
+        DWORD chunk = rem > (size_t)0x40000000u ? (DWORD)0x40000000u : (DWORD)rem;
+        DWORD wrote = 0u;
+        if (!WriteFile(fh, data + off, chunk, &wrote, NULL) || wrote == 0u) {
+            io_ok = 0;
+            break;
+        }
+        off += (size_t)wrote;
+    }
+    if (io_ok && !FlushFileBuffers(fh)) {
+        io_ok = 0;
+    }
+    if (!CloseHandle(fh)) {
+        io_ok = 0;
+    }
+    if (!io_ok) {
+        (void)DeleteFileW(tmp_w);
+        return -4;
+    }
+
+    dst_attr = GetFileAttributesW(dst_w);
+    if (dst_attr != INVALID_FILE_ATTRIBUTES &&
+        (dst_attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0u) {
+        (void)DeleteFileW(tmp_w);
+        return -5;
+    }
+    if (!MoveFileExW(tmp_w, dst_w, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        (void)DeleteFileW(tmp_w);
+        return -5;
+    }
+    return 0;
+#else
+    struct stat dst_st;
+    if (lstat(cpath, &dst_st) == 0 &&
+        (S_ISDIR(dst_st.st_mode) || S_ISLNK(dst_st.st_mode))) {
+        return -5;
+    }
+
+    unsigned long long pid = (unsigned long long)getpid();
+    struct timespec ts;
+    ts.tv_sec = 0;
+    ts.tv_nsec = 0;
+    (void)clock_gettime(CLOCK_MONOTONIC, &ts);
+    unsigned long long base_stamp =
+        ((unsigned long long)ts.tv_sec * 1000000000ULL) ^ (unsigned long long)ts.tv_nsec;
+
+    char tmp_path[MSYS_PRIV_TMP_CAP];
+    int fd = -1;
+    for (uint32_t attempt = 0u; attempt < MSYS_PRIV_TMP_ATTEMPTS; attempt++) {
+        unsigned long long seq = (unsigned long long)__atomic_fetch_add(
+            &g_priv_nonce, 1u, __ATOMIC_RELAXED
+        );
+        int tn = snprintf(
+            tmp_path, sizeof(tmp_path),
+            "%s.tmp.%llu.%llu.%llu",
+            cpath, pid, seq, base_stamp ^ (unsigned long long)attempt
+        );
+        if (tn <= 0 || (size_t)tn >= sizeof(tmp_path)) return -1;
+        for (;;) {
+            fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, (mode_t)0600);
+            if (fd < 0 && errno == EINTR) continue;
+            break;
+        }
+        if (fd >= 0) break;
+        if (errno != EEXIST) break;
+    }
+    if (fd < 0) return -3;
+
+    struct stat tmp_st;
+    if (fstat(fd, &tmp_st) != 0 || !S_ISREG(tmp_st.st_mode)) {
+        (void)close(fd);
+        (void)unlink(tmp_path);
+        return -2;
+    }
+    for (;;) {
+        if (fchmod(fd, (mode_t)0600) == 0) break;
+        if (errno == EINTR) continue;
+        (void)close(fd);
+        (void)unlink(tmp_path);
+        return -2;
+    }
+
+    size_t off = 0u;
+    int io_ok = 1;
+    while (off < data_len) {
+        size_t rem = data_len - off;
+        size_t chunk = rem > (size_t)SSIZE_MAX ? (size_t)SSIZE_MAX : rem;
+        ssize_t wrote = write(fd, data + off, chunk);
+        if (wrote < 0) {
+            if (errno == EINTR) continue;
+            io_ok = 0;
+            break;
+        }
+        if (wrote == 0) {
+            io_ok = 0;
+            break;
+        }
+        off += (size_t)wrote;
+    }
+    if (io_ok) {
+        for (;;) {
+            if (fsync(fd) == 0) break;
+            if (errno == EINTR) continue;
+            io_ok = 0;
+            break;
+        }
+    }
+    if (close(fd) != 0) {
+        io_ok = 0;
+    }
+    if (!io_ok) {
+        (void)unlink(tmp_path);
+        return -4;
+    }
+
+    if (lstat(cpath, &dst_st) == 0 &&
+        (S_ISDIR(dst_st.st_mode) || S_ISLNK(dst_st.st_mode))) {
+        (void)unlink(tmp_path);
+        return -5;
+    }
+    if (rename(tmp_path, cpath) != 0) {
+        (void)unlink(tmp_path);
+        return -5;
+    }
+    return 0;
 #endif
 }

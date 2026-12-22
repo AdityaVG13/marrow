@@ -1,10 +1,13 @@
-/* 16-slot read-only mmap table plus null-checked raw memory copy helpers. */
+/* 16-slot thread-safe read-only 64-bit mmap table plus null-checked copy helpers. */
 
 #if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
 #define _DARWIN_C_SOURCE
 #endif
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
+#endif
+#if defined(__linux__) && !defined(_FILE_OFFSET_BITS)
+#define _FILE_OFFSET_BITS 64
 #endif
 #include <stddef.h>
 #include <stdint.h>
@@ -14,6 +17,7 @@
 #include <windows.h>
 #else
 #include <fcntl.h>
+#include <pthread.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -21,42 +25,138 @@
 
 #define MSYS_MMAP_MAX_SLOTS 16u
 #define MSYS_MMAP_PATH_CAP 1024u
-#define MSYS_MMAP_MAX_BYTES ((uint64_t)128u * 1024u * 1024u)
+#define MSYS_MMAP_MAX_BYTES ((uint64_t)INT64_MAX)
+
+_Static_assert(MSYS_MMAP_MAX_SLOTS > 0u, "MSYS_MMAP_MAX_SLOTS must be non-zero");
+#ifdef _WIN32
+_Static_assert(sizeof(SIZE_T) == sizeof(size_t), "SIZE_T size mismatch");
+#endif
 
 typedef struct MsysMmapSlot {
     void *addr;
     uint64_t len;
+    uint64_t gen;
 #ifdef _WIN32
     HANDLE file_handle;
     HANDLE map_handle;
 #endif
 } MsysMmapSlot;
 
+#ifdef _WIN32
+static SRWLOCK g_mmap_lock = SRWLOCK_INIT;
+static volatile LONG g_mmap_active_count = 0;
+#else
+static pthread_rwlock_t g_mmap_lock = PTHREAD_RWLOCK_INITIALIZER;
+static uint32_t g_mmap_active_count = 0u;
+#endif
+
 static MsysMmapSlot g_maps[MSYS_MMAP_MAX_SLOTS];
+
+static void msys_mmap_rdlock(void) {
+#ifdef _WIN32
+    AcquireSRWLockShared(&g_mmap_lock);
+#else
+    (void)pthread_rwlock_rdlock(&g_mmap_lock);
+#endif
+}
+
+static void msys_mmap_rdunlock(void) {
+#ifdef _WIN32
+    ReleaseSRWLockShared(&g_mmap_lock);
+#else
+    (void)pthread_rwlock_unlock(&g_mmap_lock);
+#endif
+}
+
+static void msys_mmap_wrlock(void) {
+#ifdef _WIN32
+    AcquireSRWLockExclusive(&g_mmap_lock);
+#else
+    (void)pthread_rwlock_wrlock(&g_mmap_lock);
+#endif
+}
+
+static void msys_mmap_wrunlock(void) {
+#ifdef _WIN32
+    ReleaseSRWLockExclusive(&g_mmap_lock);
+#else
+    (void)pthread_rwlock_unlock(&g_mmap_lock);
+#endif
+}
+
+static void msys_mmap_active_inc(void) {
+#ifdef _WIN32
+    (void)InterlockedIncrement(&g_mmap_active_count);
+#else
+    (void)__atomic_fetch_add(&g_mmap_active_count, 1u, __ATOMIC_RELEASE);
+#endif
+}
+
+static void msys_mmap_active_dec(void) {
+#ifdef _WIN32
+    (void)InterlockedDecrement(&g_mmap_active_count);
+#else
+    (void)__atomic_fetch_sub(&g_mmap_active_count, 1u, __ATOMIC_RELEASE);
+#endif
+}
+
+static int msys_mmap_has_active(void) {
+#ifdef _WIN32
+    return InterlockedCompareExchange(&g_mmap_active_count, 0, 0) > 0;
+#else
+    return __atomic_load_n(&g_mmap_active_count, __ATOMIC_ACQUIRE) > 0u;
+#endif
+}
+
+static int msys_mmap_len_fits_address_space(uint64_t file_len) {
+    if (file_len > MSYS_MMAP_MAX_BYTES) return 0;
+#if UINT64_MAX > SIZE_MAX
+    if (file_len > (uint64_t)SIZE_MAX) return 0;
+#endif
+    return 1;
+}
+
+static void msys_mmap_unmap_detached(MsysMmapSlot *m) {
+    if (!m) return;
+#ifdef _WIN32
+    if (m->addr) (void)UnmapViewOfFile(m->addr);
+    if (m->map_handle && m->map_handle != INVALID_HANDLE_VALUE) (void)CloseHandle(m->map_handle);
+    if (m->file_handle && m->file_handle != INVALID_HANDLE_VALUE) (void)CloseHandle(m->file_handle);
+#else
+    if (m->addr && m->addr != MAP_FAILED && m->len > 0u) {
+        (void)munmap(m->addr, (size_t)m->len);
+    }
+#endif
+    memset(m, 0, sizeof(*m));
+}
+
+static void msys_mmap_detach_locked(uint32_t slot, MsysMmapSlot *out) {
+    MsysMmapSlot *m = &g_maps[slot];
+    *out = *m;
+    if (m->addr != NULL) {
+        msys_mmap_active_dec();
+    }
+    uint64_t next_gen = m->gen + 1u;
+    memset(m, 0, sizeof(*m));
+    m->gen = next_gen;
+}
 
 void msys_mmap_close(uint32_t slot) {
     if (slot >= MSYS_MMAP_MAX_SLOTS) return;
-    MsysMmapSlot *m = &g_maps[slot];
-#ifdef _WIN32
-    if (m->addr) UnmapViewOfFile(m->addr);
-    if (m->map_handle && m->map_handle != INVALID_HANDLE_VALUE) CloseHandle(m->map_handle);
-    if (m->file_handle && m->file_handle != INVALID_HANDLE_VALUE) CloseHandle(m->file_handle);
-    m->file_handle = NULL;
-    m->map_handle = NULL;
-#else
-    if (m->addr && m->addr != MAP_FAILED && m->len > 0) munmap(m->addr, (size_t)m->len);
-#endif
-    m->addr = NULL;
-    m->len = 0;
+    MsysMmapSlot old;
+    msys_mmap_wrlock();
+    msys_mmap_detach_locked(slot, &old);
+    msys_mmap_wrunlock();
+    msys_mmap_unmap_detached(&old);
 }
 
 int64_t msys_mmap_open(uint32_t slot, const uint8_t *path, size_t path_len) {
-    if (slot >= MSYS_MMAP_MAX_SLOTS || !path || path_len == 0 || path_len >= MSYS_MMAP_PATH_CAP) {
+    if (slot >= MSYS_MMAP_MAX_SLOTS || !path || path_len == 0u || path_len >= MSYS_MMAP_PATH_CAP) {
         return -1;
     }
     char cpath[MSYS_MMAP_PATH_CAP];
-    for (size_t i = 0; i < path_len; i++) {
-        if (path[i] == 0) return -1;
+    for (size_t i = 0u; i < path_len; i++) {
+        if (path[i] == 0u) return -1;
         cpath[i] = (char)path[i];
     }
     cpath[path_len] = '\0';
@@ -67,7 +167,6 @@ int64_t msys_mmap_open(uint32_t slot, const uint8_t *path, size_t path_len) {
         return -1;
     }
     msys_mmap_close(slot);
-    MsysMmapSlot *m = &g_maps[slot];
     HANDLE fh = CreateFileW(
         wpath, GENERIC_READ,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -75,85 +174,126 @@ int64_t msys_mmap_open(uint32_t slot, const uint8_t *path, size_t path_len) {
     );
     if (fh == INVALID_HANDLE_VALUE) return -2;
     if (GetFileType(fh) != FILE_TYPE_DISK) {
-        CloseHandle(fh);
+        (void)CloseHandle(fh);
         return -3;
     }
     LARGE_INTEGER sz;
     if (!GetFileSizeEx(fh, &sz) || sz.QuadPart < 0) {
-        CloseHandle(fh);
+        (void)CloseHandle(fh);
         return -3;
     }
     uint64_t file_len = (uint64_t)sz.QuadPart;
     if (file_len == 0u) {
-        CloseHandle(fh);
+        (void)CloseHandle(fh);
         return 0;
     }
-    if (file_len > MSYS_MMAP_MAX_BYTES) {
-        CloseHandle(fh);
+    if (!msys_mmap_len_fits_address_space(file_len)) {
+        (void)CloseHandle(fh);
         return -6;
     }
-    DWORD hi = (DWORD)(file_len >> 32);
-    DWORD lo = (DWORD)(file_len & 0xFFFFFFFFu);
-    HANDLE mh = CreateFileMappingW(fh, NULL, PAGE_READONLY, hi, lo, NULL);
+    uint64_t map_offset = 0u;
+    DWORD size_hi = (DWORD)(file_len >> 32);
+    DWORD size_lo = (DWORD)(file_len & 0xFFFFFFFFu);
+    HANDLE mh = CreateFileMappingW(fh, NULL, PAGE_READONLY, size_hi, size_lo, NULL);
     if (!mh) {
-        CloseHandle(fh);
+        (void)CloseHandle(fh);
         return -4;
     }
-    void *view = MapViewOfFile(mh, FILE_MAP_READ, 0, 0, (SIZE_T)file_len);
+    DWORD off_hi = (DWORD)(map_offset >> 32);
+    DWORD off_lo = (DWORD)(map_offset & 0xFFFFFFFFu);
+    void *view = MapViewOfFile(mh, FILE_MAP_READ, off_hi, off_lo, (SIZE_T)file_len);
     if (!view) {
-        CloseHandle(mh);
-        CloseHandle(fh);
+        (void)CloseHandle(mh);
+        (void)CloseHandle(fh);
         return -5;
     }
-    m->file_handle = fh;
-    m->map_handle = mh;
-    m->addr = view;
-    m->len = file_len;
-    return (int64_t)m->len;
+    MsysMmapSlot raced;
+    msys_mmap_wrlock();
+    msys_mmap_detach_locked(slot, &raced);
+    g_maps[slot].file_handle = fh;
+    g_maps[slot].map_handle = mh;
+    g_maps[slot].addr = view;
+    g_maps[slot].len = file_len;
+    msys_mmap_active_inc();
+    msys_mmap_wrunlock();
+    msys_mmap_unmap_detached(&raced);
+    return (int64_t)file_len;
 #else
     msys_mmap_close(slot);
-    MsysMmapSlot *m = &g_maps[slot];
     int fd = open(cpath, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) return -2;
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
-        close(fd);
+        (void)close(fd);
         return -3;
     }
     uint64_t file_len = (uint64_t)st.st_size;
     if (file_len == 0u) {
-        close(fd);
+        (void)close(fd);
         return 0;
     }
-    if (file_len > MSYS_MMAP_MAX_BYTES) {
-        close(fd);
+    if (!msys_mmap_len_fits_address_space(file_len)) {
+        (void)close(fd);
         return -6;
     }
-    void *view = mmap(NULL, (size_t)file_len, PROT_READ, MAP_PRIVATE, fd, 0);
-    close(fd);
-    if (view == MAP_FAILED) return -5;
-    m->addr = view;
-    m->len = file_len;
-    return (int64_t)m->len;
+    void *view = mmap(NULL, (size_t)file_len, PROT_READ, MAP_PRIVATE, fd, (off_t)0);
+    (void)close(fd);
+    if (view == MAP_FAILED || view == NULL) return -5;
+    MsysMmapSlot raced;
+    msys_mmap_wrlock();
+    msys_mmap_detach_locked(slot, &raced);
+    g_maps[slot].addr = view;
+    g_maps[slot].len = file_len;
+    msys_mmap_active_inc();
+    msys_mmap_wrunlock();
+    msys_mmap_unmap_detached(&raced);
+    return (int64_t)file_len;
 #endif
 }
 
 uint64_t msys_mmap_addr(uint32_t slot) {
-    if (slot >= MSYS_MMAP_MAX_SLOTS || !g_maps[slot].addr) return 0;
-    return (uint64_t)(uintptr_t)g_maps[slot].addr;
+    if (slot >= MSYS_MMAP_MAX_SLOTS) return 0u;
+    msys_mmap_rdlock();
+    void *addr = g_maps[slot].addr;
+    msys_mmap_rdunlock();
+    return addr ? (uint64_t)(uintptr_t)addr : 0u;
 }
 
 uint64_t msys_mmap_len(uint32_t slot) {
-    if (slot >= MSYS_MMAP_MAX_SLOTS) return 0;
-    return g_maps[slot].len;
+    if (slot >= MSYS_MMAP_MAX_SLOTS) return 0u;
+    msys_mmap_rdlock();
+    uint64_t len = g_maps[slot].addr ? g_maps[slot].len : 0u;
+    msys_mmap_rdunlock();
+    return len;
 }
 
 void msys_mem_copy(uint64_t src_addr, uint8_t *dst, size_t dst_len) {
-    if (src_addr == 0 || (uint64_t)(uintptr_t)src_addr != src_addr || !dst || dst_len == 0) return;
-    memmove(dst, (const void *)(uintptr_t)src_addr, dst_len);
+    if (src_addr == 0u || (uint64_t)(uintptr_t)src_addr != src_addr || !dst || dst_len == 0u) return;
+    uintptr_t src_u = (uintptr_t)src_addr;
+    if (msys_mmap_has_active()) {
+        /* Hold the shared table lock while copying from an active mapped range
+         * so a concurrent msys_mmap_close cannot unmap pages mid-copy. */
+        msys_mmap_rdlock();
+        for (uint32_t i = 0u; i < MSYS_MMAP_MAX_SLOTS; i++) {
+            void *base = g_maps[i].addr;
+            uint64_t mlen = g_maps[i].len;
+            if (!base || mlen == 0u) continue;
+            uintptr_t base_u = (uintptr_t)base;
+            if (src_u >= base_u && (uint64_t)(src_u - base_u) < mlen) {
+                uint64_t off = (uint64_t)(src_u - base_u);
+                if ((uint64_t)dst_len <= mlen - off) {
+                    memmove(dst, (const void *)src_u, dst_len);
+                }
+                msys_mmap_rdunlock();
+                return;
+            }
+        }
+        msys_mmap_rdunlock();
+    }
+    memmove(dst, (const void *)src_u, dst_len);
 }
 
 void msys_mem_write(uint64_t dst_addr, const uint8_t *src, size_t src_len) {
-    if (dst_addr == 0 || (uint64_t)(uintptr_t)dst_addr != dst_addr || !src || src_len == 0) return;
+    if (dst_addr == 0u || (uint64_t)(uintptr_t)dst_addr != dst_addr || !src || src_len == 0u) return;
     memmove((void *)(uintptr_t)dst_addr, src, src_len);
 }

@@ -1,0 +1,846 @@
+namespace save
+
+// `MTLV` forward/backward-compatible tagged-field binary codec (`caps: []`).
+//
+// Wire layout (all multi-byte integers and IEEE-754 floats are little-endian via `wire`):
+//   Header (8 bytes):
+//     0..4   magic       [u8; 4]  "MTLV"
+//     4..6   version     u16 LE   1 (`TLV_FORMAT_VERSION`)
+//     6..8   schema_ver  u16 LE   caller-defined schema version
+//   Body (8 .. len - 4):
+//     Zero or more tagged fields, optionally terminated by an `End` sentinel (`tag = 0`, `wt = 0`):
+//       tag        u16 LE   caller-assigned field identifier
+//       wire_type  u8       `SaveWireType` discriminant (`0..=11`)
+//       payload    varies   fixed scalar, canonical bool (`0`/`1`), or `u32 LE` byte length + data
+//   Footer (4 bytes):
+//     len-4..len  crc32  u32 LE   IEEE CRC-32 over bytes `0 .. len - 4`
+
+/// Current `MTLV` container format version.
+pub const TLV_FORMAT_VERSION: u16 = 1u16
+
+/// Fixed byte length of the `MTLV` frame header (`magic` + `version` + `schema_ver`).
+pub const TLV_HEADER_BYTES: u64 = 8u64
+
+/// Fixed byte length of the trailing IEEE CRC-32 footer.
+pub const TLV_FOOTER_BYTES: u64 = 4u64
+
+/// Minimum valid byte length of an `MTLV` frame (header + footer, zero fields).
+pub const TLV_MIN_BYTES: u64 = 12u64
+
+/// Maximum allowed nesting depth of `SaveWireType.Nested` containers (root is depth `0`).
+pub const TLV_MAX_DEPTH: u32 = 32u32
+
+priv const TLV_FIELD_HEADER_BYTES: u64 = 3u64
+priv const TLV_MAX_DEPTH_U64: u64 = 32u64
+
+priv const TLV_WT_END: u8 = 0u8
+priv const TLV_WT_U8: u8 = 1u8
+priv const TLV_WT_U16: u8 = 2u8
+priv const TLV_WT_U32: u8 = 3u8
+priv const TLV_WT_U64: u8 = 4u8
+priv const TLV_WT_I64: u8 = 5u8
+priv const TLV_WT_F32: u8 = 6u8
+priv const TLV_WT_F64: u8 = 7u8
+priv const TLV_WT_BOOL: u8 = 8u8
+priv const TLV_WT_BYTES: u8 = 9u8
+priv const TLV_WT_STR: u8 = 10u8
+priv const TLV_WT_NESTED: u8 = 11u8
+
+/// Wire encoding discriminator carried by every `MTLV` field header.
+@derive(Copy, Eq)
+pub enum SaveWireType {
+    /// Explicit end-of-container sentinel (`tag = 0`, 0 payload bytes).
+    End,
+    /// Unsigned 8-bit integer (1 byte).
+    U8,
+    /// Unsigned 16-bit little-endian integer (2 bytes).
+    U16,
+    /// Unsigned 32-bit little-endian integer (4 bytes).
+    U32,
+    /// Unsigned 64-bit little-endian integer (8 bytes).
+    U64,
+    /// Signed 64-bit two's-complement little-endian integer (8 bytes).
+    I64,
+    /// IEEE-754 single-precision little-endian float (4 bytes, exact bits preserved).
+    F32,
+    /// IEEE-754 double-precision little-endian float (8 bytes, exact bits preserved).
+    F64,
+    /// Canonical boolean (`0` = `false`, `1` = `true`, 1 byte).
+    Bool,
+    /// Length-prefixed byte slice (`u32` LE byte length followed by raw bytes).
+    Bytes,
+    /// Length-prefixed UTF-8 string (`u32` LE byte length followed by UTF-8 bytes).
+    Str,
+    /// Length-prefixed nested `MTLV` field stream (`u32` LE byte length followed by child fields).
+    Nested,
+}
+
+/// Converts a `SaveWireType` variant to its canonical on-wire `u8` discriminant.
+pub fn SaveWireType.to_u8(wt: SaveWireType) -> u8 {
+    match wt {
+        .End => TLV_WT_END,
+        .U8 => TLV_WT_U8,
+        .U16 => TLV_WT_U16,
+        .U32 => TLV_WT_U32,
+        .U64 => TLV_WT_U64,
+        .I64 => TLV_WT_I64,
+        .F32 => TLV_WT_F32,
+        .F64 => TLV_WT_F64,
+        .Bool => TLV_WT_BOOL,
+        .Bytes => TLV_WT_BYTES,
+        .Str => TLV_WT_STR,
+        .Nested => TLV_WT_NESTED,
+    }
+}
+
+/// Decodes a raw on-wire `u8` discriminant into a `SaveWireType`, or `.None` if unknown.
+pub fn SaveWireType.from_u8(raw: u8) -> Option<SaveWireType> {
+    match raw {
+        0u8 => .Some(.End),
+        1u8 => .Some(.U8),
+        2u8 => .Some(.U16),
+        3u8 => .Some(.U32),
+        4u8 => .Some(.U64),
+        5u8 => .Some(.I64),
+        6u8 => .Some(.F32),
+        7u8 => .Some(.F64),
+        8u8 => .Some(.Bool),
+        9u8 => .Some(.Bytes),
+        10u8 => .Some(.Str),
+        11u8 => .Some(.Nested),
+        _ => .None,
+    }
+}
+
+/// Descriptor for a single decoded `MTLV` field header.
+///
+/// For length-prefixed wire types (`Bytes`, `Str`, `Nested`), `[value_start, value_end)`
+/// spans only the payload bytes after the 4-byte length prefix.
+@derive(Copy, Eq)
+pub struct SaveField {
+    /// Caller-assigned 16-bit field identifier.
+    pub tag: u16,
+    /// Wire encoding describing how `[value_start, value_end)` is interpreted.
+    pub wire_type: SaveWireType,
+    /// Inclusive start byte offset of the value payload inside the reader's backing slice.
+    pub value_start: u64,
+    /// Exclusive end byte offset of the value payload inside the reader's backing slice.
+    pub value_end: u64,
+}
+
+/// Returns the byte length of `f`'s value payload.
+pub fn SaveField.payload_len(f: SaveField) -> u64 {
+    if f.value_end > f.value_start { f.value_end - f.value_start } else { 0u64 }
+}
+
+/// Forward/backward-compatible `MTLV` frame builder.
+///
+/// Encodes multi-byte scalars exclusively via `wire.put_*_le` helpers and appends an
+/// IEEE CRC-32 footer on `finish`. Tracks up to `TLV_MAX_DEPTH` (`32`) open nested
+/// containers in a fixed inline stack without extra heap allocations.
+pub struct SaveWriter {
+    priv buf: std.bytes.Bytes,
+    priv schema_ver: u16,
+    priv open_len_offs: [u64; 32],
+    priv open_depth: u32,
+    priv failed: bool,
+}
+
+/// Zero-allocation cursor over a validated `MTLV` frame or nested container.
+///
+/// `Copy` so callers can bookmark positions or run `get_optional_*` scans without
+/// mutating their primary cursor or allocating.
+@derive(Copy)
+pub struct SaveReader {
+    priv data: [u8],
+    priv start: u64,
+    priv pos: u64,
+    priv end: u64,
+    priv version: u16,
+    priv schema_ver: u16,
+    priv depth: u32,
+}
+
+priv fn tlv_push_u16(mut b: std.bytes.Bytes, v: u16) {
+    let tmp: [u8; 2] = [0u8, 0u8]
+    wire.put_u16_le(mut tmp, 0u64, v)
+    b.push_bytes(tmp)
+}
+
+priv fn tlv_push_u32(mut b: std.bytes.Bytes, v: u32) {
+    let tmp: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    wire.put_u32_le(mut tmp, 0u64, v)
+    b.push_bytes(tmp)
+}
+
+priv fn tlv_push_u64(mut b: std.bytes.Bytes, v: u64) {
+    let tmp: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    wire.put_u64_le(mut tmp, 0u64, v)
+    b.push_bytes(tmp)
+}
+
+priv fn tlv_push_i64(mut b: std.bytes.Bytes, v: i64) {
+    let tmp: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    wire.put_i64_le(mut tmp, 0u64, v)
+    b.push_bytes(tmp)
+}
+
+priv fn tlv_push_f32(mut b: std.bytes.Bytes, v: f32) {
+    let tmp: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    wire.put_f32_le(mut tmp, 0u64, v)
+    b.push_bytes(tmp)
+}
+
+priv fn tlv_push_f64(mut b: std.bytes.Bytes, v: f64) {
+    let tmp: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    wire.put_f64_le(mut tmp, 0u64, v)
+    b.push_bytes(tmp)
+}
+
+priv fn tlv_patch_u32(mut b: std.bytes.Bytes, at: u64, v: u32) {
+    let tmp: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    wire.put_u32_le(mut tmp, 0u64, v)
+    b.copy_from_slice(at, tmp, 0u64, 4u64)
+}
+
+priv fn tlv_push_header(mut w: SaveWriter, tag: u16, wt: u8) {
+    tlv_push_u16(mut w.buf, tag)
+    w.buf.push_byte(wt)
+}
+
+/// Creates a new `SaveWriter` targeting `schema_ver`.
+pub fn SaveWriter.new(schema_ver: u16) -> SaveWriter {
+    SaveWriter.with_capacity(schema_ver, 64u64)
+}
+
+/// Creates a new `SaveWriter` targeting `schema_ver` with `cap` bytes reserved for the body.
+pub fn SaveWriter.with_capacity(schema_ver: u16, cap: u64) -> SaveWriter {
+    let total: u64 = if cap > U32_MAX_U64 - TLV_MIN_BYTES {
+        cap
+    } else {
+        cap + TLV_MIN_BYTES
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total)
+    buf.push_bytes([0x4Du8, 0x54u8, 0x4Cu8, 0x56u8])
+    tlv_push_u16(mut buf, TLV_FORMAT_VERSION)
+    tlv_push_u16(mut buf, schema_ver)
+    SaveWriter {
+        buf: move buf,
+        schema_ver: schema_ver,
+        open_len_offs: [0u64; 32],
+        open_depth: 0u32,
+        failed: false,
+    }
+}
+
+/// Returns the caller-defined schema version written into this frame header.
+pub fn SaveWriter.schema_ver(w: SaveWriter) -> u16 {
+    w.schema_ver
+}
+
+/// Returns the number of currently open nested containers (`0..=TLV_MAX_DEPTH`).
+pub fn SaveWriter.depth(w: SaveWriter) -> u32 {
+    w.open_depth
+}
+
+/// Returns `true` when no depth, mismatch, or length-overflow error has occurred so far.
+pub fn SaveWriter.is_ok(w: SaveWriter) -> bool {
+    !w.failed
+}
+
+/// Appends an unsigned 8-bit integer field.
+pub fn SaveWriter.put_u8(mut w: SaveWriter, tag: u16, v: u8) {
+    if w.failed { return }
+    tlv_push_header(mut w, tag, TLV_WT_U8)
+    w.buf.push_byte(v)
+}
+
+/// Appends an unsigned 16-bit little-endian integer field.
+pub fn SaveWriter.put_u16(mut w: SaveWriter, tag: u16, v: u16) {
+    if w.failed { return }
+    tlv_push_header(mut w, tag, TLV_WT_U16)
+    tlv_push_u16(mut w.buf, v)
+}
+
+/// Appends an unsigned 32-bit little-endian integer field.
+pub fn SaveWriter.put_u32(mut w: SaveWriter, tag: u16, v: u32) {
+    if w.failed { return }
+    tlv_push_header(mut w, tag, TLV_WT_U32)
+    tlv_push_u32(mut w.buf, v)
+}
+
+/// Appends an unsigned 64-bit little-endian integer field.
+pub fn SaveWriter.put_u64(mut w: SaveWriter, tag: u16, v: u64) {
+    if w.failed { return }
+    tlv_push_header(mut w, tag, TLV_WT_U64)
+    tlv_push_u64(mut w.buf, v)
+}
+
+/// Appends a signed 64-bit two's-complement little-endian integer field.
+pub fn SaveWriter.put_i64(mut w: SaveWriter, tag: u16, v: i64) {
+    if w.failed { return }
+    tlv_push_header(mut w, tag, TLV_WT_I64)
+    tlv_push_i64(mut w.buf, v)
+}
+
+/// Appends an IEEE-754 little-endian `f32` field, preserving exact bit patterns.
+pub fn SaveWriter.put_f32(mut w: SaveWriter, tag: u16, v: f32) {
+    if w.failed { return }
+    tlv_push_header(mut w, tag, TLV_WT_F32)
+    tlv_push_f32(mut w.buf, v)
+}
+
+/// Appends an IEEE-754 little-endian `f64` field, preserving exact bit patterns.
+pub fn SaveWriter.put_f64(mut w: SaveWriter, tag: u16, v: f64) {
+    if w.failed { return }
+    tlv_push_header(mut w, tag, TLV_WT_F64)
+    tlv_push_f64(mut w.buf, v)
+}
+
+/// Appends a canonical boolean field (`0` for `false`, `1` for `true`).
+pub fn SaveWriter.put_bool(mut w: SaveWriter, tag: u16, v: bool) {
+    if w.failed { return }
+    tlv_push_header(mut w, tag, TLV_WT_BOOL)
+    w.buf.push_byte(if v { 1u8 } else { 0u8 })
+}
+
+/// Appends a length-prefixed UTF-8 string field.
+///
+/// Marks the writer as failed if `v.len()` exceeds `u32` maximum length.
+pub fn SaveWriter.put_str(mut w: SaveWriter, tag: u16, v: str) {
+    if w.failed { return }
+    let raw: [u8] = v
+    if raw.len() > U32_MAX_U64 {
+        w.failed = true
+        return
+    }
+    tlv_push_header(mut w, tag, TLV_WT_STR)
+    tlv_push_u32(mut w.buf, raw.len().to_u32())
+    if raw.len() > 0u64 {
+        w.buf.push_bytes(raw)
+    }
+}
+
+/// Appends a length-prefixed raw byte slice field.
+///
+/// Marks the writer as failed if `v.len()` exceeds `u32` maximum length.
+pub fn SaveWriter.put_bytes(mut w: SaveWriter, tag: u16, v: [u8]) {
+    if w.failed { return }
+    if v.len() > U32_MAX_U64 {
+        w.failed = true
+        return
+    }
+    tlv_push_header(mut w, tag, TLV_WT_BYTES)
+    tlv_push_u32(mut w.buf, v.len().to_u32())
+    if v.len() > 0u64 {
+        w.buf.push_bytes(v)
+    }
+}
+
+/// Appends an optional explicit `End` sentinel (`tag = 0`, `wire_type = End`).
+///
+/// No further fields may follow an `End` sentinel inside the same container.
+pub fn SaveWriter.put_end(mut w: SaveWriter) {
+    if w.failed { return }
+    tlv_push_header(mut w, 0u16, TLV_WT_END)
+}
+
+/// Opens a length-prefixed nested `MTLV` container under `tag`.
+///
+/// Must be paired with `end_nested`. Marks the writer as failed if nesting depth
+/// would exceed `TLV_MAX_DEPTH` (`32`).
+pub fn SaveWriter.begin_nested(mut w: SaveWriter, tag: u16) {
+    if w.failed { return }
+    if w.open_depth >= TLV_MAX_DEPTH {
+        w.failed = true
+        return
+    }
+    tlv_push_header(mut w, tag, TLV_WT_NESTED)
+    let len_off: u64 = w.buf.len()
+    tlv_push_u32(mut w.buf, 0u32)
+    w.open_len_offs[w.open_depth.to_u64()] = len_off
+    w.open_depth += 1u32
+}
+
+/// Closes the innermost open nested container and patches its `u32` byte length.
+///
+/// Marks the writer as failed if no nested container is open or if its body exceeds
+/// `u32` maximum length.
+pub fn SaveWriter.end_nested(mut w: SaveWriter) {
+    if w.failed { return }
+    if w.open_depth == 0u32 {
+        w.failed = true
+        return
+    }
+    w.open_depth -= 1u32
+    let len_off: u64 = w.open_len_offs[w.open_depth.to_u64()]
+    let body_start: u64 = len_off + 4u64
+    let body_len: u64 = w.buf.len() - body_start
+    if body_len > U32_MAX_U64 {
+        w.failed = true
+        return
+    }
+    tlv_patch_u32(mut w.buf, len_off, body_len.to_u32())
+}
+
+/// Finalizes the frame and appends its IEEE CRC-32 footer, returning `.None` if
+/// any write error occurred or any nested container remains unclosed.
+pub fn SaveWriter.try_finish(move w: SaveWriter) -> Option<Vec<u8>> {
+    if w.failed || w.open_depth != 0u32 {
+        return .None
+    }
+    let crc: u32 = std.hash.crc32(w.buf.view_of())
+    tlv_push_u32(mut w.buf, crc)
+    .Some(std.bytes.Bytes.into_vec(move w.buf))
+}
+
+/// Finalizes the frame and appends its IEEE CRC-32 footer.
+///
+/// Returns an empty `Vec<u8>` (rejected by `SaveReader.open`) if any write error
+/// occurred or if any nested container was left unclosed.
+pub fn SaveWriter.finish(move w: SaveWriter) -> Vec<u8> {
+    match SaveWriter.try_finish(move w) {
+        .Some(bytes) => move bytes,
+        .None => Vec.new<u8>(),
+    }
+}
+
+priv fn tlv_validate_tree(raw: [u8], body_start: u64, body_end: u64) -> bool {
+    let ends: [u64; 33] = [0u64; 33]
+    ends[0u64] = body_end
+    let depth: u64 = 0u64
+    let pos: u64 = body_start
+    while true {
+        while pos == ends[depth] {
+            if depth == 0u64 {
+                return true
+            }
+            depth -= 1u64
+        }
+        let limit: u64 = ends[depth]
+        if limit - pos < TLV_FIELD_HEADER_BYTES {
+            return false
+        }
+        let tag: u16 = wire.get_u16_le(raw, pos)
+        let wt: u8 = raw[pos + 2u64]
+        pos += TLV_FIELD_HEADER_BYTES
+        let rem: u64 = limit - pos
+        if wt == TLV_WT_END {
+            if tag != 0u16 || rem != 0u64 {
+                return false
+            }
+        } else if wt == TLV_WT_U8 {
+            if rem < 1u64 { return false }
+            pos += 1u64
+        } else if wt == TLV_WT_U16 {
+            if rem < 2u64 { return false }
+            pos += 2u64
+        } else if wt == TLV_WT_U32 || wt == TLV_WT_F32 {
+            if rem < 4u64 { return false }
+            pos += 4u64
+        } else if wt == TLV_WT_U64 || wt == TLV_WT_I64 || wt == TLV_WT_F64 {
+            if rem < 8u64 { return false }
+            pos += 8u64
+        } else if wt == TLV_WT_BOOL {
+            if rem < 1u64 || raw[pos] > 1u8 { return false }
+            pos += 1u64
+        } else if wt == TLV_WT_BYTES {
+            if rem < 4u64 { return false }
+            let n: u64 = wire.get_u32_le(raw, pos).to_u64()
+            pos += 4u64
+            if limit - pos < n { return false }
+            pos += n
+        } else if wt == TLV_WT_STR {
+            if rem < 4u64 { return false }
+            let n: u64 = wire.get_u32_le(raw, pos).to_u64()
+            pos += 4u64
+            if limit - pos < n { return false }
+            if n > 0u64 && !std.bytes.is_valid_utf8(raw[pos..pos + n]) {
+                return false
+            }
+            pos += n
+        } else if wt == TLV_WT_NESTED {
+            if rem < 4u64 { return false }
+            let n: u64 = wire.get_u32_le(raw, pos).to_u64()
+            pos += 4u64
+            if limit - pos < n { return false }
+            if depth >= TLV_MAX_DEPTH_U64 {
+                return false
+            }
+            depth += 1u64
+            ends[depth] = pos + n
+        } else {
+            return false
+        }
+    }
+    false
+}
+
+/// Validates and opens an `MTLV` frame without allocating.
+///
+/// Verifies the `"MTLV"` magic, minimum length, `version == TLV_FORMAT_VERSION`,
+/// trailing IEEE CRC-32 checksum, exact field and container bounds, canonical booleans,
+/// valid UTF-8 strings, and maximum nesting depth `<= TLV_MAX_DEPTH` (`32`).
+pub fn SaveReader.open(raw: [u8]) -> Option<SaveReader> {
+    if raw.len() < TLV_MIN_BYTES {
+        return .None
+    }
+    if !has_magic4(raw, 0x4Du8, 0x54u8, 0x4Cu8, 0x56u8) {
+        return .None
+    }
+    let version: u16 = wire.get_u16_le(raw, 4u64)
+    if version != TLV_FORMAT_VERSION {
+        return .None
+    }
+    let schema_ver: u16 = wire.get_u16_le(raw, 6u64)
+    let body_end: u64 = raw.len() - TLV_FOOTER_BYTES
+    let stored_crc: u32 = wire.get_u32_le(raw, body_end)
+    let actual_crc: u32 = std.hash.crc32(raw[0u64..body_end])
+    if stored_crc != actual_crc {
+        return .None
+    }
+    if !tlv_validate_tree(raw, TLV_HEADER_BYTES, body_end) {
+        return .None
+    }
+    .Some(SaveReader {
+        data: raw,
+        start: TLV_HEADER_BYTES,
+        pos: TLV_HEADER_BYTES,
+        end: body_end,
+        version: version,
+        schema_ver: schema_ver,
+        depth: 0u32,
+    })
+}
+
+/// Returns the `MTLV` container format version (`1`).
+pub fn SaveReader.version(r: SaveReader) -> u16 {
+    r.version
+}
+
+/// Returns the caller-defined schema version stored in the frame header.
+pub fn SaveReader.schema_ver(r: SaveReader) -> u16 {
+    r.schema_ver
+}
+
+/// Returns the nesting depth of this reader (`0` for the root frame, up to `32`).
+pub fn SaveReader.depth(r: SaveReader) -> u32 {
+    r.depth
+}
+
+/// Returns the current byte offset of the cursor inside the backing slice.
+pub fn SaveReader.pos(r: SaveReader) -> u64 {
+    r.pos
+}
+
+/// Returns the number of unread bytes remaining in the current container.
+pub fn SaveReader.remaining(r: SaveReader) -> u64 {
+    if r.end > r.pos { r.end - r.pos } else { 0u64 }
+}
+
+/// Returns `true` when no unread bytes remain in the current container.
+pub fn SaveReader.is_eof(r: SaveReader) -> bool {
+    r.pos >= r.end
+}
+
+/// Resets the cursor back to the first field of the current container.
+pub fn SaveReader.rewind(mut r: SaveReader) {
+    r.pos = r.start
+}
+
+/// Reads the next field header in the current container and advances past its payload.
+///
+/// Zero-allocation. Returns `.None` at the end of the container, on an `End` sentinel,
+/// or on malformed/truncated input (advancing `pos` to `end` so loops always terminate).
+pub fn SaveReader.next_field(mut r: SaveReader) -> Option<SaveField> {
+    if r.pos >= r.end {
+        return .None
+    }
+    if r.end - r.pos < TLV_FIELD_HEADER_BYTES {
+        r.pos = r.end
+        return .None
+    }
+    let tag: u16 = wire.get_u16_le(r.data, r.pos)
+    let wt_raw: u8 = r.data[r.pos + 2u64]
+    let p: u64 = r.pos + TLV_FIELD_HEADER_BYTES
+    let rem: u64 = r.end - p
+    let wt: SaveWireType = match SaveWireType.from_u8(wt_raw) {
+        .Some(v) => v,
+        .None => {
+            r.pos = r.end
+            return .None
+        },
+    }
+    if wt == .End {
+        r.pos = r.end
+        return .None
+    }
+    let val_start: u64 = p
+    let val_len: u64 = match wt {
+        .U8 => 1u64,
+        .Bool => 1u64,
+        .U16 => 2u64,
+        .U32 => 4u64,
+        .F32 => 4u64,
+        .U64 => 8u64,
+        .I64 => 8u64,
+        .F64 => 8u64,
+        .Bytes => {
+            if rem < 4u64 {
+                r.pos = r.end
+                return .None
+            }
+            val_start = p + 4u64
+            wire.get_u32_le(r.data, p).to_u64()
+        },
+        .Str => {
+            if rem < 4u64 {
+                r.pos = r.end
+                return .None
+            }
+            val_start = p + 4u64
+            wire.get_u32_le(r.data, p).to_u64()
+        },
+        .Nested => {
+            if rem < 4u64 {
+                r.pos = r.end
+                return .None
+            }
+            val_start = p + 4u64
+            wire.get_u32_le(r.data, p).to_u64()
+        },
+        .End => 0u64,
+    }
+    if r.end - val_start < val_len {
+        r.pos = r.end
+        return .None
+    }
+    let val_end: u64 = val_start + val_len
+    r.pos = val_end
+    .Some(SaveField {
+        tag: tag,
+        wire_type: wt,
+        value_start: val_start,
+        value_end: val_end,
+    })
+}
+
+/// Ensures the cursor is positioned at or past the end of `f` (`O(1)`, zero-allocation).
+///
+/// Safe to call in wildcard `match` arms to skip unknown scalar, byte, string, or nested
+/// fields produced by newer writers.
+pub fn SaveReader.skip_field(mut r: SaveReader, f: SaveField) {
+    if f.value_end > r.pos {
+        r.pos = if f.value_end <= r.end { f.value_end } else { r.end }
+    }
+}
+
+priv fn tlv_field_in_bounds(r: SaveReader, f: SaveField, want: SaveWireType, exact_len: u64) -> bool {
+    f.wire_type == want
+        && f.value_start >= r.start
+        && f.value_end <= r.end
+        && f.value_start <= f.value_end
+        && (f.value_end - f.value_start) == exact_len
+}
+
+priv fn tlv_var_field_in_bounds(r: SaveReader, f: SaveField, want: SaveWireType) -> bool {
+    f.wire_type == want
+        && f.value_start >= r.start
+        && f.value_end <= r.end
+        && f.value_start <= f.value_end
+}
+
+/// Decodes `f` as a `u8`, or returns `.None` if its wire type or bounds do not match.
+pub fn SaveReader.read_u8(r: SaveReader, f: SaveField) -> Option<u8> {
+    if !tlv_field_in_bounds(r, f, .U8, 1u64) { return .None }
+    .Some(r.data[f.value_start])
+}
+
+/// Decodes `f` as a little-endian `u16`, or returns `.None` on mismatch.
+pub fn SaveReader.read_u16(r: SaveReader, f: SaveField) -> Option<u16> {
+    if !tlv_field_in_bounds(r, f, .U16, 2u64) { return .None }
+    .Some(wire.get_u16_le(r.data, f.value_start))
+}
+
+/// Decodes `f` as a little-endian `u32`, or returns `.None` on mismatch.
+pub fn SaveReader.read_u32(r: SaveReader, f: SaveField) -> Option<u32> {
+    if !tlv_field_in_bounds(r, f, .U32, 4u64) { return .None }
+    .Some(wire.get_u32_le(r.data, f.value_start))
+}
+
+/// Decodes `f` as a little-endian `u64`, or returns `.None` on mismatch.
+pub fn SaveReader.read_u64(r: SaveReader, f: SaveField) -> Option<u64> {
+    if !tlv_field_in_bounds(r, f, .U64, 8u64) { return .None }
+    .Some(wire.get_u64_le(r.data, f.value_start))
+}
+
+/// Decodes `f` as a little-endian `i64`, or returns `.None` on mismatch.
+pub fn SaveReader.read_i64(r: SaveReader, f: SaveField) -> Option<i64> {
+    if !tlv_field_in_bounds(r, f, .I64, 8u64) { return .None }
+    .Some(wire.get_i64_le(r.data, f.value_start))
+}
+
+/// Decodes `f` as an IEEE-754 little-endian `f32`, or returns `.None` on mismatch.
+pub fn SaveReader.read_f32(r: SaveReader, f: SaveField) -> Option<f32> {
+    if !tlv_field_in_bounds(r, f, .F32, 4u64) { return .None }
+    .Some(wire.get_f32_le(r.data, f.value_start))
+}
+
+/// Decodes `f` as an IEEE-754 little-endian `f64`, or returns `.None` on mismatch.
+pub fn SaveReader.read_f64(r: SaveReader, f: SaveField) -> Option<f64> {
+    if !tlv_field_in_bounds(r, f, .F64, 8u64) { return .None }
+    .Some(wire.get_f64_le(r.data, f.value_start))
+}
+
+/// Decodes `f` as a canonical `bool` (`0` or `1`), or returns `.None` on mismatch.
+pub fn SaveReader.read_bool(r: SaveReader, f: SaveField) -> Option<bool> {
+    if !tlv_field_in_bounds(r, f, .Bool, 1u64) { return .None }
+    let b: u8 = r.data[f.value_start]
+    if b == 0u8 {
+        .Some(false)
+    } else if b == 1u8 {
+        .Some(true)
+    } else {
+        .None
+    }
+}
+
+/// Returns a zero-copy borrowed byte slice for a `Bytes` field, or `.None` on mismatch.
+pub fn SaveReader.read_bytes(r: SaveReader, f: SaveField) -> Option<[u8]> {
+    if !tlv_var_field_in_bounds(r, f, .Bytes) { return .None }
+    .Some(r.data[f.value_start..f.value_end])
+}
+
+/// Decodes a `Str` field into an owned UTF-8 `str`, or returns `.None` on mismatch or invalid UTF-8.
+pub fn SaveReader.read_str(r: SaveReader, f: SaveField) -> Option<str> {
+    if !tlv_var_field_in_bounds(r, f, .Str) { return .None }
+    let res: Result<str, std.Malformed> = try std.bytes.to_str(r.data[f.value_start..f.value_end])
+    match res {
+        .Ok { value } => .Some(move value),
+        .Err { error } => {
+            let _ = error
+            .None
+        },
+    }
+}
+
+/// Opens a bounded sub-reader for a `Nested` field at `depth + 1`, or `.None` on
+/// wire-type mismatch, out-of-bounds descriptor, or `depth >= TLV_MAX_DEPTH`.
+pub fn SaveReader.read_nested(r: SaveReader, f: SaveField) -> Option<SaveReader> {
+    if r.depth >= TLV_MAX_DEPTH { return .None }
+    if !tlv_var_field_in_bounds(r, f, .Nested) { return .None }
+    .Some(SaveReader {
+        data: r.data,
+        start: f.value_start,
+        pos: f.value_start,
+        end: f.value_end,
+        version: r.version,
+        schema_ver: r.schema_ver,
+        depth: r.depth + 1u32,
+    })
+}
+
+priv fn tlv_find_field(r: SaveReader, tag: u16) -> Option<SaveField> {
+    let cur: SaveReader = r
+    cur.rewind()
+    while true {
+        match cur.next_field() {
+            .Some(f) => {
+                if f.tag == tag {
+                    return .Some(f)
+                }
+            },
+            .None => return .None,
+        }
+    }
+    .None
+}
+
+/// Scans the current container from its start for the first `U8` field with `tag`.
+/// Does not mutate `r`'s cursor position.
+pub fn SaveReader.get_optional_u8(r: SaveReader, tag: u16) -> Option<u8> {
+    match tlv_find_field(r, tag) {
+        .Some(f) => r.read_u8(f),
+        .None => .None,
+    }
+}
+
+/// Scans the current container from its start for the first `U16` field with `tag`.
+pub fn SaveReader.get_optional_u16(r: SaveReader, tag: u16) -> Option<u16> {
+    match tlv_find_field(r, tag) {
+        .Some(f) => r.read_u16(f),
+        .None => .None,
+    }
+}
+
+/// Scans the current container from its start for the first `U32` field with `tag`.
+pub fn SaveReader.get_optional_u32(r: SaveReader, tag: u16) -> Option<u32> {
+    match tlv_find_field(r, tag) {
+        .Some(f) => r.read_u32(f),
+        .None => .None,
+    }
+}
+
+/// Scans the current container from its start for the first `U64` field with `tag`.
+pub fn SaveReader.get_optional_u64(r: SaveReader, tag: u16) -> Option<u64> {
+    match tlv_find_field(r, tag) {
+        .Some(f) => r.read_u64(f),
+        .None => .None,
+    }
+}
+
+/// Scans the current container from its start for the first `I64` field with `tag`.
+pub fn SaveReader.get_optional_i64(r: SaveReader, tag: u16) -> Option<i64> {
+    match tlv_find_field(r, tag) {
+        .Some(f) => r.read_i64(f),
+        .None => .None,
+    }
+}
+
+/// Scans the current container from its start for the first `F32` field with `tag`.
+pub fn SaveReader.get_optional_f32(r: SaveReader, tag: u16) -> Option<f32> {
+    match tlv_find_field(r, tag) {
+        .Some(f) => r.read_f32(f),
+        .None => .None,
+    }
+}
+
+/// Scans the current container from its start for the first `F64` field with `tag`.
+pub fn SaveReader.get_optional_f64(r: SaveReader, tag: u16) -> Option<f64> {
+    match tlv_find_field(r, tag) {
+        .Some(f) => r.read_f64(f),
+        .None => .None,
+    }
+}
+
+/// Scans the current container from its start for the first `Bool` field with `tag`.
+pub fn SaveReader.get_optional_bool(r: SaveReader, tag: u16) -> Option<bool> {
+    match tlv_find_field(r, tag) {
+        .Some(f) => r.read_bool(f),
+        .None => .None,
+    }
+}
+
+/// Scans the current container from its start for the first `Bytes` field with `tag`.
+pub fn SaveReader.get_optional_bytes(r: SaveReader, tag: u16) -> Option<[u8]> {
+    match tlv_find_field(r, tag) {
+        .Some(f) => r.read_bytes(f),
+        .None => .None,
+    }
+}
+
+/// Scans the current container from its start for the first `Str` field with `tag`.
+pub fn SaveReader.get_optional_str(r: SaveReader, tag: u16) -> Option<str> {
+    match tlv_find_field(r, tag) {
+        .Some(f) => r.read_str(f),
+        .None => .None,
+    }
+}
+
+/// Scans the current container from its start for the first `Nested` field with `tag`.
+pub fn SaveReader.get_optional_nested(r: SaveReader, tag: u16) -> Option<SaveReader> {
+    match tlv_find_field(r, tag) {
+        .Some(f) => r.read_nested(f),
+        .None => .None,
+    }
+}

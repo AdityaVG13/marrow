@@ -23,7 +23,7 @@
 #define MSYS_JNICALL __stdcall
 #else
 #include <dlfcn.h>
-#include <sched.h>
+#include <pthread.h>
 #define MSYS_JNICALL
 #endif
 
@@ -41,8 +41,13 @@ typedef jint jsize;
 typedef int8_t jbyte;
 typedef uint8_t jboolean;
 
-/* Standard JNINativeInterface_ function-table slot indices (JNI 1.1-1.4+).
- * Note: slot 229 is NewDirectByteBuffer; GetDirectBufferAddress is slot 230. */
+/* Standard JNI version constants and JNINativeInterface_ function-table slot
+ * indices. Slot 4 is GetVersion (JNI 1.1+); slot 16 is ExceptionDescribe and
+ * slot 17 is ExceptionClear; slot 228 is ExceptionCheck (JNI 1.2+); slot 229
+ * is NewDirectByteBuffer and slot 230 is GetDirectBufferAddress (JNI 1.4+). */
+#define MSYS_JNI_VERSION_1_2 0x00010002
+#define MSYS_JNI_VERSION_1_4 0x00010004
+#define MSYS_JNI_IDX_GET_VERSION 4u
 #define MSYS_JNI_IDX_EXCEPTION_CLEAR 17u
 #define MSYS_JNI_IDX_GET_ARRAY_LENGTH 171u
 #define MSYS_JNI_IDX_GET_BYTE_ARRAY_REGION 200u
@@ -54,6 +59,7 @@ typedef uint8_t jboolean;
 #define MSYS_JNI_MAX_KEY_BYTES 4096u
 #define MSYS_JNI_MAX_VAL_BYTES (1024u * 1024u)
 
+typedef jint (MSYS_JNICALL *msys_jni_env_get_version_fn)(JNIEnv env);
 typedef void (MSYS_JNICALL *msys_jni_env_exception_clear_fn)(JNIEnv env);
 typedef jsize (MSYS_JNICALL *msys_jni_env_get_array_len_fn)(JNIEnv env, jbyteArray arr);
 typedef void (MSYS_JNICALL *msys_jni_env_get_byte_region_fn)(
@@ -106,56 +112,72 @@ typedef struct MsysJniExtCbs {
     msys_jni_set_config_fn set_config;
 } MsysJniExtCbs;
 
-/* 0 = unprobed, 1 = updating/probing, 2 = ready. */
 #ifdef _WIN32
-typedef volatile LONG msys_jni_state_t;
+static SRWLOCK g_jni_lock = SRWLOCK_INIT;
 #else
-typedef int msys_jni_state_t;
+static pthread_rwlock_t g_jni_lock = PTHREAD_RWLOCK_INITIALIZER;
 #endif
 
 static MsysJniCbs g_jni_cbs;
-static msys_jni_state_t g_jni_state = 0;
+static int g_jni_ready = 0;
 
 static MsysJniExtCbs g_jni_ext_cbs;
-static msys_jni_state_t g_jni_ext_state = 0;
+static int g_jni_ext_ready = 0;
+
+/* Incremented on every explicit callback registration so stale thread-local
+ * traps captured under an older callback table are ignored on all threads. */
+static uint64_t g_jni_cb_gen = 1u;
 
 /* Captures blood_cdylib_last_trap() right after each forwarded marrow_* call,
  * before the outer Blood @export JNI wrapper clears Blood's thread-local trap
- * flag on clean exit (and before jni_last_trap clears it on entry). */
+ * flag on clean exit. Read-and-cleared by msys_jni_last_trap() and reset on
+ * entry to every forwarded runtime entrypoint (not directBufferAddress). */
 static _Thread_local int32_t g_jni_last_trap = 0;
+static _Thread_local uint64_t g_jni_last_trap_gen = 0u;
+static _Thread_local int g_jni_trap_captured = 0;
 
-static void msys_jni_yield(void) {
+static void msys_jni_rdlock(void) {
 #ifdef _WIN32
-    SwitchToThread();
+    AcquireSRWLockShared(&g_jni_lock);
 #else
-    sched_yield();
+    (void)pthread_rwlock_rdlock(&g_jni_lock);
 #endif
 }
 
-static int msys_jni_state_load(msys_jni_state_t *state) {
+static void msys_jni_rdunlock(void) {
 #ifdef _WIN32
-    return (int)InterlockedCompareExchange(state, 0, 0);
+    ReleaseSRWLockShared(&g_jni_lock);
 #else
-    return __atomic_load_n(state, __ATOMIC_ACQUIRE);
+    (void)pthread_rwlock_unlock(&g_jni_lock);
 #endif
 }
 
-static int msys_jni_state_cas(msys_jni_state_t *state, int expected, int desired) {
+static void msys_jni_wrlock(void) {
 #ifdef _WIN32
-    return InterlockedCompareExchange(state, (LONG)desired, (LONG)expected) == (LONG)expected;
+    AcquireSRWLockExclusive(&g_jni_lock);
 #else
-    return __atomic_compare_exchange_n(
-        state, &expected, desired, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE
-    );
+    (void)pthread_rwlock_wrlock(&g_jni_lock);
 #endif
 }
 
-static void msys_jni_state_release_ready(msys_jni_state_t *state) {
+static void msys_jni_wrunlock(void) {
 #ifdef _WIN32
-    InterlockedExchange(state, 2);
+    ReleaseSRWLockExclusive(&g_jni_lock);
 #else
-    __atomic_store_n(state, 2, __ATOMIC_RELEASE);
+    (void)pthread_rwlock_unlock(&g_jni_lock);
 #endif
+}
+
+static uint64_t msys_jni_current_gen(void) {
+    msys_jni_rdlock();
+    uint64_t gen = g_jni_cb_gen;
+    msys_jni_rdunlock();
+    return gen;
+}
+
+static void msys_jni_clear_trap(void) {
+    g_jni_last_trap = 0;
+    g_jni_trap_captured = 0;
 }
 
 static void *msys_jni_ptr(uint64_t addr) {
@@ -193,14 +215,13 @@ void msys_register_jni_cbs(
     msys_assign_fn(&next.thread_leave, thread_leave);
     msys_assign_fn(&next.last_trap, last_trap);
 
-    for (;;) {
-        int cur = msys_jni_state_load(&g_jni_state);
-        if (cur != 1 && msys_jni_state_cas(&g_jni_state, cur, 1)) break;
-        msys_jni_yield();
-    }
+    msys_jni_wrlock();
     g_jni_cbs = next;
-    g_jni_last_trap = 0;
-    msys_jni_state_release_ready(&g_jni_state);
+    g_jni_ready = 1;
+    g_jni_cb_gen++;
+    if (g_jni_cb_gen == 0u) g_jni_cb_gen = 1u;
+    msys_jni_wrunlock();
+    msys_jni_clear_trap();
 }
 
 void msys_jni_register_ext(
@@ -214,53 +235,60 @@ void msys_jni_register_ext(
     msys_assign_fn(&next.reload_mod, reload_mod);
     msys_assign_fn(&next.set_config, set_config);
 
-    for (;;) {
-        int cur = msys_jni_state_load(&g_jni_ext_state);
-        if (cur != 1 && msys_jni_state_cas(&g_jni_ext_state, cur, 1)) break;
-        msys_jni_yield();
-    }
+    msys_jni_wrlock();
     g_jni_ext_cbs = next;
-    msys_jni_state_release_ready(&g_jni_ext_state);
+    g_jni_ext_ready = 1;
+    g_jni_cb_gen++;
+    if (g_jni_cb_gen == 0u) g_jni_cb_gen = 1u;
+    msys_jni_wrunlock();
+    msys_jni_clear_trap();
 }
 
-static void *msys_self_sym(const char *name) {
+static void msys_resolve_self_sym(const char *name, void *dst, size_t dst_size) {
+    if (!name || !dst) return;
 #ifdef _WIN32
+    if (dst_size != sizeof(FARPROC)) return;
     HMODULE hm = NULL;
     if (!GetModuleHandleExA(
         GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
         (LPCSTR)(uintptr_t)&msys_register_jni_cbs,
         &hm
     ) || !hm) {
-        return NULL;
+        return;
     }
-    return (void *)GetProcAddress(hm, name);
+    FARPROC fp = GetProcAddress(hm, name);
+    if (fp) memcpy(dst, &fp, sizeof(fp));
 #else
+    if (dst_size != sizeof(void *)) return;
+    void *sym_ptr = NULL;
     Dl_info info;
     if (dladdr((const void *)(uintptr_t)&msys_register_jni_cbs, &info) != 0 && info.dli_fname) {
         void *self = dlopen(info.dli_fname, RTLD_LAZY | RTLD_NOLOAD);
         if (self) {
-            void *p = dlsym(self, name);
-            dlclose(self);
-            if (p) return p;
+            sym_ptr = dlsym(self, name);
+            (void)dlclose(self);
         }
     }
-    return dlsym(RTLD_DEFAULT, name);
+    if (!sym_ptr) {
+        sym_ptr = dlsym(RTLD_DEFAULT, name);
+    }
+    if (sym_ptr) memcpy(dst, &sym_ptr, sizeof(sym_ptr));
 #endif
 }
 
-static void msys_jni_ensure(void) {
-    for (;;) {
-        int cur = msys_jni_state_load(&g_jni_state);
-        if (cur == 2) return;
-        if (cur == 0 && msys_jni_state_cas(&g_jni_state, 0, 1)) break;
-        msys_jni_yield();
+static void msys_jni_get_cbs(MsysJniCbs *out, uint64_t *gen_out) {
+    msys_jni_rdlock();
+    if (g_jni_ready) {
+        *out = g_jni_cbs;
+        if (gen_out) *gen_out = g_jni_cb_gen;
+        msys_jni_rdunlock();
+        return;
     }
+    msys_jni_rdunlock();
+
     MsysJniCbs resolved;
     memset(&resolved, 0, sizeof(resolved));
-#define RESOLVE(field, sym) do { \
-    void *sym_ptr = msys_self_sym(sym); \
-    if (sym_ptr) memcpy(&resolved.field, &sym_ptr, sizeof(resolved.field)); \
-} while (0)
+#define RESOLVE(field, sym) msys_resolve_self_sym((sym), &resolved.field, sizeof(resolved.field))
     RESOLVE(abi_version, "marrow_abi_version");
     RESOLVE(init, "marrow_init");
     RESOLVE(shutdown, "marrow_shutdown");
@@ -272,29 +300,41 @@ static void msys_jni_ensure(void) {
     RESOLVE(thread_leave, "blood_thread_leave");
     RESOLVE(last_trap, "blood_cdylib_last_trap");
 #undef RESOLVE
-    g_jni_cbs = resolved;
-    msys_jni_state_release_ready(&g_jni_state);
+
+    msys_jni_wrlock();
+    if (!g_jni_ready) {
+        g_jni_cbs = resolved;
+        g_jni_ready = 1;
+    }
+    *out = g_jni_cbs;
+    if (gen_out) *gen_out = g_jni_cb_gen;
+    msys_jni_wrunlock();
 }
 
-static void msys_jni_ext_ensure(void) {
-    for (;;) {
-        int cur = msys_jni_state_load(&g_jni_ext_state);
-        if (cur == 2) return;
-        if (cur == 0 && msys_jni_state_cas(&g_jni_ext_state, 0, 1)) break;
-        msys_jni_yield();
+static void msys_jni_get_ext_cbs(MsysJniExtCbs *out) {
+    msys_jni_rdlock();
+    if (g_jni_ext_ready) {
+        *out = g_jni_ext_cbs;
+        msys_jni_rdunlock();
+        return;
     }
+    msys_jni_rdunlock();
+
     MsysJniExtCbs resolved;
     memset(&resolved, 0, sizeof(resolved));
-#define RESOLVE_EXT(field, sym) do { \
-    void *sym_ptr = msys_self_sym(sym); \
-    if (sym_ptr) memcpy(&resolved.field, &sym_ptr, sizeof(resolved.field)); \
-} while (0)
+#define RESOLVE_EXT(field, sym) msys_resolve_self_sym((sym), &resolved.field, sizeof(resolved.field))
     RESOLVE_EXT(mmap_clot, "marrow_mmap_clot");
     RESOLVE_EXT(reload_mod, "marrow_reload_mod");
     RESOLVE_EXT(set_config, "marrow_set_config");
 #undef RESOLVE_EXT
-    g_jni_ext_cbs = resolved;
-    msys_jni_state_release_ready(&g_jni_ext_state);
+
+    msys_jni_wrlock();
+    if (!g_jni_ext_ready) {
+        g_jni_ext_cbs = resolved;
+        g_jni_ext_ready = 1;
+    }
+    *out = g_jni_ext_cbs;
+    msys_jni_wrunlock();
 }
 
 static int msys_jni_load_fn(JNIEnv env, size_t idx, void *dst, size_t dst_size) {
@@ -308,10 +348,24 @@ static int msys_jni_load_fn(JNIEnv env, size_t idx, void *dst, size_t dst_size) 
     return 1;
 }
 
+static jint msys_jni_get_version(JNIEnv env) {
+    msys_jni_env_get_version_fn get_ver = NULL;
+    if (!msys_jni_load_fn(env, MSYS_JNI_IDX_GET_VERSION, &get_ver, sizeof(get_ver))) {
+        return 0;
+    }
+    return get_ver(env);
+}
+
+/* Checks and clears any pending JNI exception. Requires JNI 1.2+ for
+ * ExceptionCheck (slot 228). Returns 1 if an exception was pending or if the
+ * vtable cannot be checked safely (fail closed), 0 if clear. */
 static int msys_jni_clear_exception(JNIEnv env) {
+    if (msys_jni_get_version(env) < MSYS_JNI_VERSION_1_2) {
+        return 1;
+    }
     msys_jni_env_exception_check_fn check = NULL;
     if (!msys_jni_load_fn(env, MSYS_JNI_IDX_EXCEPTION_CHECK, &check, sizeof(check))) {
-        return 0;
+        return 1;
     }
     if (!check(env)) return 0;
     msys_jni_env_exception_clear_fn clear = NULL;
@@ -340,6 +394,7 @@ static int msys_jni_copy_bytes(
     *out_ptr = 0u;
     *out_len = 0u;
     if (!arr) return allow_empty ? 0 : -1;
+    if (msys_jni_clear_exception(env)) return -1;
 
     msys_jni_env_get_array_len_fn get_len = NULL;
     if (!msys_jni_load_fn(env, MSYS_JNI_IDX_GET_ARRAY_LENGTH, &get_len, sizeof(get_len))) {
@@ -378,72 +433,75 @@ static int msys_jni_copy_bytes(
 }
 
 static void msys_jni_capture_trap(void) {
-    if (msys_jni_state_load(&g_jni_state) != 2) msys_jni_ensure();
-    msys_jni_last_trap_fn lt = g_jni_cbs.last_trap;
-    g_jni_last_trap = lt ? lt() : 0;
+    MsysJniCbs cbs;
+    uint64_t gen = 0u;
+    msys_jni_get_cbs(&cbs, &gen);
+    g_jni_last_trap = cbs.last_trap ? cbs.last_trap() : 0;
+    g_jni_last_trap_gen = gen;
+    g_jni_trap_captured = 1;
 }
 
 int32_t msys_jni_abi_version(uint64_t env_raw, uint64_t cls_raw) {
     (void)env_raw; (void)cls_raw;
-    g_jni_last_trap = 0;
-    msys_jni_ensure();
-    msys_jni_abi_version_fn fn = g_jni_cbs.abi_version;
-    if (!fn) return 0;
-    int32_t rc = fn();
+    msys_jni_clear_trap();
+    MsysJniCbs cbs;
+    msys_jni_get_cbs(&cbs, NULL);
+    if (!cbs.abi_version) return 0;
+    int32_t rc = cbs.abi_version();
     msys_jni_capture_trap();
     return rc;
 }
 
 int32_t msys_jni_init(uint64_t env_raw, uint64_t cls_raw, int64_t frame_addr, int64_t gl_loader) {
     (void)env_raw; (void)cls_raw;
-    g_jni_last_trap = 0;
-    msys_jni_ensure();
-    msys_jni_init_fn fn = g_jni_cbs.init;
-    if (!fn) return -1;
-    int32_t rc = fn((uint64_t)frame_addr, (uint64_t)gl_loader);
+    msys_jni_clear_trap();
+    MsysJniCbs cbs;
+    msys_jni_get_cbs(&cbs, NULL);
+    if (!cbs.init) return -1;
+    int32_t rc = cbs.init((uint64_t)frame_addr, (uint64_t)gl_loader);
     msys_jni_capture_trap();
     return rc;
 }
 
 void msys_jni_shutdown(uint64_t env_raw, uint64_t cls_raw) {
     (void)env_raw; (void)cls_raw;
-    g_jni_last_trap = 0;
-    msys_jni_ensure();
-    msys_jni_shutdown_fn fn = g_jni_cbs.shutdown;
-    if (!fn) return;
-    fn();
+    msys_jni_clear_trap();
+    MsysJniCbs cbs;
+    msys_jni_get_cbs(&cbs, NULL);
+    if (!cbs.shutdown) return;
+    cbs.shutdown();
     msys_jni_capture_trap();
 }
 
 int32_t msys_jni_dispatch(uint64_t env_raw, uint64_t cls_raw, int64_t frame_addr, int64_t hook_bit) {
     (void)env_raw; (void)cls_raw;
-    g_jni_last_trap = 0;
-    msys_jni_ensure();
-    msys_jni_dispatch_fn fn = g_jni_cbs.dispatch;
-    if (!fn) return 0;
-    int32_t rc = (int32_t)fn((uint64_t)frame_addr, (uint64_t)hook_bit);
+    msys_jni_clear_trap();
+    MsysJniCbs cbs;
+    msys_jni_get_cbs(&cbs, NULL);
+    if (!cbs.dispatch) return 0;
+    int32_t rc = (int32_t)cbs.dispatch((uint64_t)frame_addr, (uint64_t)hook_bit);
     msys_jni_capture_trap();
     return rc;
 }
 
 void msys_jni_on_resize(uint64_t env_raw, uint64_t cls_raw, int64_t frame_addr, int32_t w, int32_t h) {
     (void)env_raw; (void)cls_raw;
-    g_jni_last_trap = 0;
+    msys_jni_clear_trap();
     if (w < 0 || h < 0) return;
-    msys_jni_ensure();
-    msys_jni_on_resize_fn fn = g_jni_cbs.on_resize;
-    if (!fn) return;
-    fn((uint64_t)frame_addr, w, h);
+    MsysJniCbs cbs;
+    msys_jni_get_cbs(&cbs, NULL);
+    if (!cbs.on_resize) return;
+    cbs.on_resize((uint64_t)frame_addr, w, h);
     msys_jni_capture_trap();
 }
 
 int32_t msys_jni_poll_control(uint64_t env_raw, uint64_t cls_raw, int64_t frame_addr) {
     (void)env_raw; (void)cls_raw;
-    g_jni_last_trap = 0;
-    msys_jni_ensure();
-    msys_jni_poll_control_fn fn = g_jni_cbs.poll_control;
-    if (!fn) return -1;
-    int32_t rc = fn((uint64_t)frame_addr);
+    msys_jni_clear_trap();
+    MsysJniCbs cbs;
+    msys_jni_get_cbs(&cbs, NULL);
+    if (!cbs.poll_control) return -1;
+    int32_t rc = cbs.poll_control((uint64_t)frame_addr);
     msys_jni_capture_trap();
     return rc;
 }
@@ -452,65 +510,79 @@ int64_t msys_jni_query(
     uint64_t env_raw, uint64_t cls_raw, int64_t kind, int64_t arg, int64_t out_addr, int64_t out_cap
 ) {
     (void)env_raw; (void)cls_raw;
-    g_jni_last_trap = 0;
+    msys_jni_clear_trap();
     if (out_cap < 0) return -1;
     uint64_t uaddr = (uint64_t)out_addr;
     uint64_t ucap = (uint64_t)out_cap;
     if (uaddr == 0u && ucap > 0u) return -1;
     if ((uaddr != 0u && (uint64_t)(uintptr_t)uaddr != uaddr) || ucap > (uint64_t)SIZE_MAX) return -1;
-    msys_jni_ensure();
-    msys_jni_query_fn fn = g_jni_cbs.query;
-    if (!fn) return -1;
-    int64_t rc = fn((uint64_t)kind, (uint64_t)arg, uaddr, ucap);
+    MsysJniCbs cbs;
+    msys_jni_get_cbs(&cbs, NULL);
+    if (!cbs.query) return -1;
+    int64_t rc = cbs.query((uint64_t)kind, (uint64_t)arg, uaddr, ucap);
     msys_jni_capture_trap();
     return rc;
 }
 
 int32_t msys_jni_thread_enter(uint64_t env_raw, uint64_t cls_raw) {
     (void)env_raw; (void)cls_raw;
-    msys_jni_ensure();
-    msys_jni_thread_enter_fn fn = g_jni_cbs.thread_enter;
-    return fn ? fn() : 0;
+    msys_jni_clear_trap();
+    MsysJniCbs cbs;
+    msys_jni_get_cbs(&cbs, NULL);
+    return cbs.thread_enter ? cbs.thread_enter() : 0;
 }
 
 void msys_jni_thread_leave(uint64_t env_raw, uint64_t cls_raw) {
     (void)env_raw; (void)cls_raw;
-    msys_jni_ensure();
-    msys_jni_thread_leave_fn fn = g_jni_cbs.thread_leave;
-    if (fn) fn();
+    msys_jni_clear_trap();
+    MsysJniCbs cbs;
+    msys_jni_get_cbs(&cbs, NULL);
+    if (cbs.thread_leave) cbs.thread_leave();
 }
 
 int32_t msys_jni_last_trap(uint64_t env_raw, uint64_t cls_raw) {
     (void)env_raw; (void)cls_raw;
-    if (g_jni_last_trap != 0) return g_jni_last_trap;
-    msys_jni_ensure();
-    msys_jni_last_trap_fn fn = g_jni_cbs.last_trap;
-    return fn ? fn() : 0;
+    uint64_t gen = msys_jni_current_gen();
+    if (!g_jni_trap_captured || g_jni_last_trap_gen != gen) {
+        g_jni_last_trap = 0;
+        g_jni_trap_captured = 0;
+        g_jni_last_trap_gen = gen;
+        return 0;
+    }
+    int32_t trap = g_jni_last_trap;
+    g_jni_last_trap = 0;
+    g_jni_trap_captured = 0;
+    return trap;
 }
 
+/* Pure JVM helper: intentionally does not clear g_jni_last_trap so a caller
+ * reading a direct buffer address before calling lastTrap() still observes
+ * the trap from the preceding runtime call. */
 int64_t msys_jni_direct_buffer_address(uint64_t env_raw, uint64_t cls_raw, uint64_t buf_raw) {
     (void)cls_raw;
-    g_jni_last_trap = 0;
     JNIEnv env = (JNIEnv)msys_jni_ptr(env_raw);
     jobject buf = (jobject)msys_jni_ptr(buf_raw);
     if (!env || !buf) return 0;
+    if (msys_jni_get_version(env) < MSYS_JNI_VERSION_1_4) return 0;
+    if (msys_jni_clear_exception(env)) return 0;
     msys_jni_env_get_direct_addr_fn get_addr = NULL;
     if (!msys_jni_load_fn(env, MSYS_JNI_IDX_GET_DIRECT_BUFFER_ADDRESS, &get_addr, sizeof(get_addr))) {
         return 0;
     }
     void *addr = get_addr(env, buf);
+    if (msys_jni_clear_exception(env)) return 0;
     return (int64_t)(uintptr_t)addr;
 }
 
 int32_t msys_jni_mmap_clot(uint64_t env_raw, uint64_t cls_raw, int32_t slot, uint64_t path_utf8_raw) {
     (void)cls_raw;
-    g_jni_last_trap = 0;
+    msys_jni_clear_trap();
     JNIEnv env = (JNIEnv)msys_jni_ptr(env_raw);
     jbyteArray path_utf8 = (jbyteArray)msys_jni_ptr(path_utf8_raw);
     if (!env || slot < 0 || !path_utf8) return -1;
-    msys_jni_ext_ensure();
-    msys_jni_mmap_clot_fn fn = g_jni_ext_cbs.mmap_clot;
-    if (!fn) return -1;
+    MsysJniExtCbs ext;
+    msys_jni_get_ext_cbs(&ext);
+    if (!ext.mmap_clot) return -1;
 
     uint8_t path_buf[MSYS_JNI_STACK_BUF_BYTES];
     uint8_t *path_heap = NULL;
@@ -523,7 +595,7 @@ int32_t msys_jni_mmap_clot(uint64_t env_raw, uint64_t cls_raw, int32_t slot, uin
         return -1;
     }
 
-    int64_t rc = fn((uint64_t)slot, path_ptr, path_len);
+    int64_t rc = ext.mmap_clot((uint64_t)slot, path_ptr, path_len);
     msys_jni_capture_trap();
     free(path_heap);
     if (rc < (int64_t)INT32_MIN) return -1;
@@ -535,14 +607,14 @@ int32_t msys_jni_reload_mod(
     uint64_t env_raw, uint64_t cls_raw, int32_t slot, uint64_t dll_utf8_raw, uint64_t shadow_utf8_raw
 ) {
     (void)cls_raw;
-    g_jni_last_trap = 0;
+    msys_jni_clear_trap();
     JNIEnv env = (JNIEnv)msys_jni_ptr(env_raw);
     jbyteArray dll_utf8 = (jbyteArray)msys_jni_ptr(dll_utf8_raw);
     jbyteArray shadow_utf8 = (jbyteArray)msys_jni_ptr(shadow_utf8_raw);
     if (!env || slot < 0 || !dll_utf8 || (shadow_utf8_raw != 0u && !shadow_utf8)) return -1;
-    msys_jni_ext_ensure();
-    msys_jni_reload_mod_fn fn = g_jni_ext_cbs.reload_mod;
-    if (!fn) return -1;
+    MsysJniExtCbs ext;
+    msys_jni_get_ext_cbs(&ext);
+    if (!ext.reload_mod) return -1;
 
     uint8_t dll_buf[MSYS_JNI_STACK_BUF_BYTES];
     uint8_t shadow_buf[MSYS_JNI_STACK_BUF_BYTES];
@@ -566,25 +638,25 @@ int32_t msys_jni_reload_mod(
         return -1;
     }
 
-    int32_t rc = fn((uint64_t)slot, dll_ptr, dll_len, shadow_ptr, shadow_len);
+    int32_t rc = ext.reload_mod((uint64_t)slot, dll_ptr, dll_len, shadow_ptr, shadow_len);
     msys_jni_capture_trap();
     free(shadow_heap);
     free(dll_heap);
     return rc;
 }
 
-int32_t msys_jni_set_config(
-    uint64_t env_raw, uint64_t cls_raw, uint64_t key_utf8_raw, uint64_t val_utf8_raw
+int32_t msys_jni_set_config_flags(
+    uint64_t env_raw, uint64_t cls_raw, int64_t flags, uint64_t key_utf8_raw, uint64_t val_utf8_raw
 ) {
     (void)cls_raw;
-    g_jni_last_trap = 0;
+    msys_jni_clear_trap();
     JNIEnv env = (JNIEnv)msys_jni_ptr(env_raw);
     jbyteArray key_utf8 = (jbyteArray)msys_jni_ptr(key_utf8_raw);
     jbyteArray val_utf8 = (jbyteArray)msys_jni_ptr(val_utf8_raw);
     if (!env || !key_utf8 || (val_utf8_raw != 0u && !val_utf8)) return -1;
-    msys_jni_ext_ensure();
-    msys_jni_set_config_fn fn = g_jni_ext_cbs.set_config;
-    if (!fn) return -1;
+    MsysJniExtCbs ext;
+    msys_jni_get_ext_cbs(&ext);
+    if (!ext.set_config) return -1;
 
     uint8_t key_buf[MSYS_JNI_STACK_BUF_BYTES];
     uint8_t val_buf[MSYS_JNI_STACK_BUF_BYTES];
@@ -608,9 +680,19 @@ int32_t msys_jni_set_config(
         return -1;
     }
 
-    int32_t rc = fn(0u, key_ptr, key_len, val_ptr, val_len);
+    int32_t rc = ext.set_config((uint64_t)flags, key_ptr, key_len, val_ptr, val_len);
     msys_jni_capture_trap();
     free(val_heap);
     free(key_heap);
     return rc;
+}
+
+/* Kept strictly ABI-compatible with MarrowNative.setConfig(byte[], byte[]),
+ * packages/runtime/jni_exports.blood, and packages/engine/sys/lib.blood, which
+ * currently pass 4 arguments without flags. Call msys_jni_set_config_flags()
+ * once those three declarations are updated together to forward config flags. */
+int32_t msys_jni_set_config(
+    uint64_t env_raw, uint64_t cls_raw, uint64_t key_utf8_raw, uint64_t val_utf8_raw
+) {
+    return msys_jni_set_config_flags(env_raw, cls_raw, 0, key_utf8_raw, val_utf8_raw);
 }

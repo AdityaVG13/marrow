@@ -1,0 +1,847 @@
+namespace save
+
+priv fn tlv_test_clone(src: [u8]) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(src.len())
+    if src.len() > 0u64 {
+        b.push_bytes(src)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn tlv_test_reseal(mut raw: [u8]) {
+    let body_end: u64 = raw.len() - TLV_FOOTER_BYTES
+    let crc: u32 = std.hash.crc32(raw[0u64..body_end])
+    wire.put_u32_le(mut raw, body_end, crc)
+}
+
+priv fn tlv_test_wrap_raw_body(version: u16, schema_ver: u16, body: [u8]) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(TLV_MIN_BYTES + body.len())
+    b.push_bytes([0x4Du8, 0x54u8, 0x4Cu8, 0x56u8])
+    let tmp2: [u8; 2] = [0u8, 0u8]
+    wire.put_u16_le(mut tmp2, 0u64, version)
+    b.push_bytes(tmp2)
+    wire.put_u16_le(mut tmp2, 0u64, schema_ver)
+    b.push_bytes(tmp2)
+    if body.len() > 0u64 {
+        b.push_bytes(body)
+    }
+    let crc: u32 = std.hash.crc32(b.view_of())
+    let tmp4: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    wire.put_u32_le(mut tmp4, 0u64, crc)
+    b.push_bytes(tmp4)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn tlv_test_build_nested_raw(depth: u32) -> Vec<u8> {
+    // Wrap from innermost (a single u32 leaf) outward `depth` times with valid lengths and CRC.
+    let inner: std.bytes.Bytes = std.bytes.Bytes.new()
+    let tmp2: [u8; 2] = [0u8, 0u8]
+    let tmp4: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    wire.put_u16_le(mut tmp2, 0u64, 99u16)
+    inner.push_bytes(tmp2)
+    inner.push_byte(SaveWireType.to_u8(.U32))
+    wire.put_u32_le(mut tmp4, 0u64, 0xCAFE_BABEu32)
+    inner.push_bytes(tmp4)
+    let cur: Vec<u8> = std.bytes.Bytes.into_vec(move inner)
+    let d: u32 = 0u32
+    while d < depth {
+        let next: std.bytes.Bytes = std.bytes.Bytes.with_capacity(7u64 + cur.len())
+        wire.put_u16_le(mut tmp2, 0u64, (d + 1u32).to_u16())
+        next.push_bytes(tmp2)
+        next.push_byte(SaveWireType.to_u8(.Nested))
+        wire.put_u32_le(mut tmp4, 0u64, cur.len().to_u32())
+        next.push_bytes(tmp4)
+        next.push_bytes(cur.view_of())
+        cur = std.bytes.Bytes.into_vec(move next)
+        d += 1u32
+    }
+    tlv_test_wrap_raw_body(TLV_FORMAT_VERSION, 1u16, cur.view_of())
+}
+
+priv fn tlv_test_make_key(prefix: str, idx: u32) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(prefix.len() + 10u64)
+    b.push_str(prefix)
+    b.push_u64(idx.to_u64())
+    let res: Result<str, std.Malformed> = try b.to_str()
+    match res {
+        .Ok { value } => move value,
+        .Err { error } => {
+            let _ = error
+            assert false
+            ""
+        },
+    }
+}
+
+priv fn tlv_test_must_str(opt: Option<str>) -> str {
+    match opt {
+        .Some(s) => s.clone(),
+        .None => {
+            assert false
+            ""
+        },
+    }
+}
+
+priv fn tlv_test_must_env(
+    mod_id: str,
+    schema_ver: u32,
+    tick: u64,
+    payload: [u8],
+    compress: bool,
+) -> Vec<u8> {
+    let res: Result<Vec<u8>, SaveError> =
+        try encode_world_save_envelope(mod_id, schema_ver, tick, payload, compress)
+    match move res {
+        .Ok { value } => move value,
+        .Err { error } => {
+            let _ = error
+            assert false
+            Vec.new<u8>()
+        },
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tlv_zero_alloc_reader_probe(raw: [u8]) -> u64 {
+    let acc: u64 = 0u64
+    let r: SaveReader = match SaveReader.open(raw) {
+        .Some(sr) => sr,
+        .None => return 0u64,
+    }
+    if r.version() == TLV_FORMAT_VERSION && r.schema_ver() == 7u16 && r.depth() == 0u32 {
+        acc += 1u64
+    }
+    while true {
+        match r.next_field() {
+            .Some(f) => {
+                if f.tag == 1u16 {
+                    if r.read_u32(f) == .Some(12345u32) { acc += 1u64 }
+                } else if f.tag == 2u16 {
+                    if r.read_i64(f) == .Some(-999i64) { acc += 1u64 }
+                } else if f.tag == 3u16 {
+                    match r.read_nested(f) {
+                        .Some(sub) => {
+                            let s_cur: SaveReader = sub
+                            while true {
+                                match s_cur.next_field() {
+                                    .Some(sf) => {
+                                        if sf.tag == 10u16 && s_cur.read_bool(sf) == .Some(true) {
+                                            acc += 1u64
+                                        } else {
+                                            s_cur.skip_field(sf)
+                                        }
+                                    },
+                                    .None => break,
+                                }
+                            }
+                        },
+                        .None => {},
+                    }
+                } else {
+                    r.skip_field(f)
+                }
+            },
+            .None => break,
+        }
+    }
+    if r.get_optional_u32(1u16) == .Some(12345u32) { acc += 1u64 }
+    if r.get_optional_u32(777u16).is_none() { acc += 1u64 }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tlv_zero_alloc_dirty256_probe() -> u64 {
+    let t: DirtySaveTracker = DirtySaveTracker.at_tick(50u64)
+    let acc: u64 = 0u64
+    if t.mark_dirty(0u64) && t.mark_dirty(63u64) && t.mark_dirty(64u64) { acc += 1u64 }
+    if t.mark_dirty(127u64) && t.mark_dirty(128u64) && t.mark_dirty(255u64) { acc += 1u64 }
+    if !t.mark_dirty(256u64) && !t.is_dirty(256u64) && !t.clear_dirty(256u64) { acc += 1u64 }
+    if t.dirty_count() == 6u64 && t.any_dirty() { acc += 1u64 }
+    if t.is_dirty(0u64) && t.is_dirty(63u64) && t.is_dirty(64u64)
+        && t.is_dirty(127u64) && t.is_dirty(128u64) && t.is_dirty(255u64)
+    {
+        acc += 1u64
+    }
+    if !t.is_dirty(62u64) && !t.is_dirty(65u64) && !t.is_dirty(254u64) { acc += 1u64 }
+    if t.next_dirty() == .Some(0u64) { acc += 1u64 }
+    if t.clear_dirty(0u64) && t.clear_dirty(63u64) && t.next_dirty() == .Some(64u64) { acc += 1u64 }
+    if t.clear_dirty(64u64) && t.clear_dirty(127u64) && t.next_dirty() == .Some(128u64) { acc += 1u64 }
+    if t.clear_dirty(128u64) && t.next_dirty() == .Some(255u64) { acc += 1u64 }
+    if t.should_autosave(150u64, 100u64) { acc += 1u64 }
+    let drained: [u64; 4] = t.take_dirty_masks(150u64)
+    if drained[0u64] == 0u64
+        && drained[1u64] == 0u64
+        && drained[2u64] == 0u64
+        && drained[3u64] == (1u64 << 63u64)
+        && !t.any_dirty()
+        && t.last_save_tick() == 150u64
+    {
+        acc += 1u64
+    }
+    acc
+}
+
+test "MTLV round-trips all wire types, exact float bits, and get_optional helpers" {
+    // Empty frame is exactly 12 bytes (8-byte header + 4-byte CRC-32).
+    let empty_raw: Vec<u8> = SaveWriter.new(0u16).finish()
+    assert empty_raw.len() == TLV_MIN_BYTES
+    let er: SaveReader = match SaveReader.open(empty_raw.view_of()) {
+        .Some(sr) => sr,
+        .None => { assert false; return },
+    }
+    assert er.version() == TLV_FORMAT_VERSION
+    assert er.schema_ver() == 0u16
+    assert er.is_eof()
+    assert er.next_field().is_none()
+
+    // Full payload covering every wire type including edge-case floats and empty/UTF-8 slices.
+    let neg_zero_f32: f32 = std.f32.from_bits(0x8000_0000u32)
+    let payload_nan_f32: f32 = std.f32.from_bits(0x7FC1_2345u32)
+    let neg_zero_f64: f64 = std.f64.from_bits(0x8000_0000_0000_0000u64)
+    let payload_nan_f64: f64 = std.f64.from_bits(0x7FF8_DEAD_BEEF_1234u64)
+
+    let w: SaveWriter = SaveWriter.new(42u16)
+    assert w.schema_ver() == 42u16
+    assert w.depth() == 0u32
+    assert w.is_ok()
+    w.put_u8(1u16, 0xABu8)
+    w.put_u16(2u16, 0xBEEFu16)
+    w.put_u32(3u16, 0x1234_5678u32)
+    w.put_u64(4u16, 0xFEDC_BA98_7654_3210u64)
+    w.put_i64(5u16, std.i64.MIN)
+    w.put_f32(6u16, neg_zero_f32)
+    w.put_f32(7u16, payload_nan_f32)
+    w.put_f64(8u16, neg_zero_f64)
+    w.put_f64(9u16, payload_nan_f64)
+    w.put_bool(10u16, false)
+    w.put_bool(11u16, true)
+    w.put_bytes(12u16, [])
+    w.put_bytes(13u16, [0u8, 1u8, 255u8, 42u8])
+    w.put_str(14u16, "")
+    w.put_str(15u16, "marrow:alloy_smelter_v2")
+    w.begin_nested(16u16)
+    assert w.depth() == 1u32
+    w.put_u32(100u16, 777u32)
+    w.put_end()
+    w.end_nested()
+    w.begin_nested(17u16)
+    w.end_nested()
+    assert w.depth() == 0u32
+    w.put_end()
+
+    let raw: Vec<u8> = w.finish()
+    let r: SaveReader = match SaveReader.open(raw.view_of()) {
+        .Some(sr) => sr,
+        .None => { assert false; return },
+    }
+    let start_pos: u64 = r.pos()
+    assert r.schema_ver() == 42u16
+    assert r.get_optional_u8(1u16) == .Some(0xABu8)
+    assert r.get_optional_u16(2u16) == .Some(0xBEEFu16)
+    assert r.get_optional_u32(3u16) == .Some(0x1234_5678u32)
+    assert r.get_optional_u64(4u16) == .Some(0xFEDC_BA98_7654_3210u64)
+    assert r.get_optional_i64(5u16) == .Some(std.i64.MIN)
+    match r.get_optional_f32(6u16) {
+        .Some(v) => assert v.to_bits() == 0x8000_0000u32,
+        .None => assert false,
+    }
+    match r.get_optional_f32(7u16) {
+        .Some(v) => assert v.to_bits() == 0x7FC1_2345u32,
+        .None => assert false,
+    }
+    match r.get_optional_f64(8u16) {
+        .Some(v) => assert v.to_bits() == 0x8000_0000_0000_0000u64,
+        .None => assert false,
+    }
+    match r.get_optional_f64(9u16) {
+        .Some(v) => assert v.to_bits() == 0x7FF8_DEAD_BEEF_1234u64,
+        .None => assert false,
+    }
+    assert r.get_optional_bool(10u16) == .Some(false)
+    assert r.get_optional_bool(11u16) == .Some(true)
+    match r.get_optional_bytes(12u16) {
+        .Some(bs) => assert bs.len() == 0u64,
+        .None => assert false,
+    }
+    match r.get_optional_bytes(13u16) {
+        .Some(bs) => assert std.bytes.eq(bs, [0u8, 1u8, 255u8, 42u8]),
+        .None => assert false,
+    }
+    assert tlv_test_must_str(r.get_optional_str(14u16)) == ""
+    assert tlv_test_must_str(r.get_optional_str(15u16)) == "marrow:alloy_smelter_v2"
+    match r.get_optional_nested(16u16) {
+        .Some(sub) => {
+            let sr: SaveReader = sub
+            assert sr.depth() == 1u32
+            assert sr.get_optional_u32(100u16) == .Some(777u32)
+            assert sr.next_field().is_some()
+            assert sr.next_field().is_none()
+        },
+        .None => assert false,
+    }
+    match r.get_optional_nested(17u16) {
+        .Some(empty_sub) => {
+            let es: SaveReader = empty_sub
+            assert es.next_field().is_none()
+        },
+        .None => assert false,
+    }
+
+    // Wrong wire type or absent tag returns .None; get_optional_* did not move `r.pos`.
+    assert r.get_optional_u64(3u16).is_none()
+    assert r.get_optional_str(13u16).is_none()
+    assert r.get_optional_u32(65535u16).is_none()
+    assert r.pos() == start_pos
+
+    // Wire-type discriminant round-trip.
+    assert SaveWireType.from_u8(12u8).is_none()
+    assert SaveWireType.from_u8(255u8).is_none()
+    let code: u8 = 0u8
+    while code <= 11u8 {
+        match SaveWireType.from_u8(code) {
+            .Some(wt) => assert SaveWireType.to_u8(wt) == code,
+            .None => assert false,
+        }
+        code += 1u8
+    }
+}
+
+test "MTLV forward-compat skips unknown nested tags and backward-compat defaults missing tags" {
+    // Future v3 writer interleaves unknown scalar, bytes, string, and nested tags around v1 tags.
+    let w_new: SaveWriter = SaveWriter.new(3u16)
+    w_new.put_u64(900u16, 0xDEAD_BEEFu64)
+    w_new.put_u32(1u16, 8000u32)
+    w_new.begin_nested(901u16)
+    w_new.put_str(1u16, "future-nested-extension")
+    w_new.begin_nested(2u16)
+    w_new.put_bytes(3u16, [1u8, 2u8, 3u8, 4u8, 5u8])
+    w_new.end_nested()
+    w_new.end_nested()
+    w_new.put_str(2u16, "enderio:sag_mill")
+    w_new.put_bytes(902u16, [9u8, 8u8, 7u8])
+    w_new.put_bool(3u16, true)
+    let raw_new: Vec<u8> = w_new.finish()
+
+    // Old v1 reader only knows tags 1, 2, 3 and skips everything else cleanly.
+    let r_old: SaveReader = match SaveReader.open(raw_new.view_of()) {
+        .Some(sr) => sr,
+        .None => { assert false; return },
+    }
+    let energy: u32 = 0u32
+    let label: str = ""
+    let active: bool = false
+    let skipped: u32 = 0u32
+    while true {
+        match r_old.next_field() {
+            .Some(f) => {
+                if f.tag == 1u16 {
+                    energy = match r_old.read_u32(f) { .Some(v) => v, .None => 0u32 }
+                } else if f.tag == 2u16 {
+                    label = tlv_test_must_str(r_old.read_str(f))
+                } else if f.tag == 3u16 {
+                    active = match r_old.read_bool(f) { .Some(v) => v, .None => false }
+                } else {
+                    r_old.skip_field(f)
+                    skipped += 1u32
+                }
+            },
+            .None => break,
+        }
+    }
+    assert energy == 8000u32
+    assert label == "enderio:sag_mill"
+    assert active
+    assert skipped == 3u32
+
+    // Backward-compat: old v1 writer omits tags 2, 3, and 4; new reader applies defaults.
+    let w_old: SaveWriter = SaveWriter.new(1u16)
+    w_old.put_u32(1u16, 42u32)
+    let raw_old: Vec<u8> = w_old.finish()
+    let r_new: SaveReader = match SaveReader.open(raw_old.view_of()) {
+        .Some(sr) => sr,
+        .None => { assert false; return },
+    }
+    let v1: u32 = match r_new.get_optional_u32(1u16) { .Some(v) => v, .None => 999u32 }
+    let v2: u32 = match r_new.get_optional_u32(2u16) { .Some(v) => v, .None => 100u32 }
+    let v3: bool = match r_new.get_optional_bool(3u16) { .Some(v) => v, .None => true }
+    let v4: str = match r_new.get_optional_str(4u16) { .Some(s) => move s, .None => "default" }
+    assert v1 == 42u32
+    assert v2 == 100u32
+    assert v3
+    assert v4 == "default"
+}
+
+test "MTLV rejects every single-bit flip, truncation, bad header, and depth 33" {
+    let w: SaveWriter = SaveWriter.new(1u16)
+    w.put_u32(1u16, 0x1122_3344u32)
+    w.begin_nested(2u16)
+    w.put_str(3u16, "integrity")
+    w.put_bool(4u16, true)
+    w.end_nested()
+    let raw: Vec<u8> = w.finish()
+    assert SaveReader.open(raw.view_of()).is_some()
+
+    // Every single bit flip in the entire frame (header, body, footer) is rejected.
+    let bi: u64 = 0u64
+    while bi < raw.len() {
+        let bit: u8 = 0u8
+        while bit < 8u8 {
+            let flipped: Vec<u8> = tlv_test_clone(raw.view_of())
+            flipped[bi] = flipped[bi] ^ (1u8 << bit)
+            assert SaveReader.open(flipped.view_of()).is_none()
+            bit += 1u8
+        }
+        bi += 1u64
+    }
+
+    // Every truncation 0..len-1 is rejected.
+    let cut: u64 = 0u64
+    while cut < raw.len() {
+        assert SaveReader.open(raw.view_of()[0u64..cut]).is_none()
+        cut += 1u64
+    }
+
+    // Trailing byte is rejected.
+    let trail: Vec<u8> = tlv_test_clone(raw.view_of())
+    trail.push(0u8)
+    assert SaveReader.open(trail.view_of()).is_none()
+
+    // Bad magic / bad version even with recomputed CRC.
+    let bad_magic: Vec<u8> = tlv_test_clone(raw.view_of())
+    bad_magic[0u64] = 0x58u8
+    tlv_test_reseal(mut bad_magic.items.slice_mut(0u64, bad_magic.len()))
+    assert SaveReader.open(bad_magic.view_of()).is_none()
+
+    let bad_ver: Vec<u8> = tlv_test_wrap_raw_body(2u16, 1u16, [])
+    assert SaveReader.open(bad_ver.view_of()).is_none()
+
+    // Non-canonical bool (2) with valid CRC.
+    let bad_bool: Vec<u8> = tlv_test_wrap_raw_body(1u16, 1u16, [1u8, 0u8, 8u8, 2u8])
+    assert SaveReader.open(bad_bool.view_of()).is_none()
+
+    // Unknown wire type (12) with valid CRC.
+    let bad_wt: Vec<u8> = tlv_test_wrap_raw_body(1u16, 1u16, [1u8, 0u8, 12u8, 0u8])
+    assert SaveReader.open(bad_wt.view_of()).is_none()
+
+    // Invalid UTF-8 string (0xFF, 0xFE) with valid CRC.
+    let bad_utf8: Vec<u8> =
+        tlv_test_wrap_raw_body(1u16, 1u16, [1u8, 0u8, 10u8, 2u8, 0u8, 0u8, 0u8, 0xFFu8, 0xFEu8])
+    assert SaveReader.open(bad_utf8.view_of()).is_none()
+
+    // Non-zero tag on End sentinel, and trailing byte after End, with valid CRC.
+    let bad_end_tag: Vec<u8> = tlv_test_wrap_raw_body(1u16, 1u16, [1u8, 0u8, 0u8])
+    assert SaveReader.open(bad_end_tag.view_of()).is_none()
+    let bad_end_trail: Vec<u8> = tlv_test_wrap_raw_body(1u16, 1u16, [0u8, 0u8, 0u8, 1u8, 0u8, 1u8, 7u8])
+    assert SaveReader.open(bad_end_trail.view_of()).is_none()
+
+    // Declared bytes length past container end with valid CRC.
+    let bad_len: Vec<u8> =
+        tlv_test_wrap_raw_body(1u16, 1u16, [1u8, 0u8, 9u8, 10u8, 0u8, 0u8, 0u8, 1u8, 2u8])
+    assert SaveReader.open(bad_len.view_of()).is_none()
+
+    // Exact depth 32 via SaveWriter and raw builder succeeds; depth 33 is rejected.
+    let w32: SaveWriter = SaveWriter.new(1u16)
+    let d: u32 = 0u32
+    while d < TLV_MAX_DEPTH {
+        w32.begin_nested((d + 1u32).to_u16())
+        d += 1u32
+    }
+    w32.put_u32(7u16, 555u32)
+    while d > 0u32 {
+        w32.end_nested()
+        d -= 1u32
+    }
+    assert w32.is_ok()
+    let raw32: Vec<u8> = w32.finish()
+    let cur: SaveReader = match SaveReader.open(raw32.view_of()) {
+        .Some(sr) => sr,
+        .None => { assert false; return },
+    }
+    let step: u32 = 0u32
+    while step < TLV_MAX_DEPTH {
+        let f: SaveField = match cur.next_field() {
+            .Some(fld) => fld,
+            .None => { assert false; return },
+        }
+        cur = match cur.read_nested(f) {
+            .Some(sub) => sub,
+            .None => { assert false; return },
+        }
+        step += 1u32
+    }
+    assert cur.depth() == TLV_MAX_DEPTH
+    assert cur.get_optional_u32(7u16) == .Some(555u32)
+
+    let raw32_hand: Vec<u8> = tlv_test_build_nested_raw(32u32)
+    assert SaveReader.open(raw32_hand.view_of()).is_some()
+    let raw33_hand: Vec<u8> = tlv_test_build_nested_raw(33u32)
+    assert SaveReader.open(raw33_hand.view_of()).is_none()
+
+    // SaveWriter fails cleanly on 33rd begin_nested, extra end_nested, or unclosed container.
+    let w33: SaveWriter = SaveWriter.new(1u16)
+    d = 0u32
+    while d <= TLV_MAX_DEPTH {
+        w33.begin_nested(1u16)
+        d += 1u32
+    }
+    assert !w33.is_ok()
+    assert SaveWriter.try_finish(move w33).is_none()
+
+    let w_extra: SaveWriter = SaveWriter.new(1u16)
+    w_extra.end_nested()
+    assert !w_extra.is_ok()
+    assert w_extra.finish().len() == 0u64
+
+    let w_open: SaveWriter = SaveWriter.new(1u16)
+    w_open.begin_nested(1u16)
+    assert w_open.finish().len() == 0u64
+}
+
+test "DefIdRemap preserves IDs across add, remove, reorder, tombstone, resurrection, and compact" {
+    assert build_remap_path("saves/world1") == "saves/world1/data/marrow/registry_remap.msav"
+    assert build_remap_path("saves/world1/") == "saves/world1/data/marrow/registry_remap.msav"
+    assert build_remap_path("") == "data/marrow/registry_remap.msav"
+
+    let r: DefIdRemap = DefIdRemap.for_mc17()
+    let d1: RemapDiff = r.reconcile(
+        .Block,
+        ["mekanism:enrichment_chamber", "enderio:alloy_smelter", "laserio:laser_node"],
+    )
+    assert d1 == RemapDiff { preserved: 0u32, added: 3u32, missing: 0u32, overflow: 0u32 }
+    // Deterministic lexicographic initial assignment starting at 176.
+    assert r.id_of(.Block, "enderio:alloy_smelter") == .Some(176u32)
+    assert r.id_of(.Block, "laserio:laser_node") == .Some(177u32)
+    assert r.id_of(.Block, "mekanism:enrichment_chamber") == .Some(178u32)
+
+    // Populate other 4 registry kinds too.
+    assert r.reconcile(.Item, ["enderio:conduit_binder"]).added == 1u32
+    assert r.id_of(.Item, "enderio:conduit_binder") == .Some(4096u32)
+    assert r.reconcile(.Fluid, ["mekanism:hydrogen"]).added == 1u32
+    assert r.reconcile(.Entity, ["enderio:owl"]).added == 1u32
+    assert r.reconcile(.Biome, ["marrow:crystal_forest"]).added == 1u32
+
+    // Encode/decode round-trip is deterministic byte-for-byte.
+    let enc1: Vec<u8> = r.encode()
+    let r2: DefIdRemap = match DefIdRemap.decode(enc1.view_of()) {
+        .Some(v) => move v,
+        .None => { assert false; return },
+    }
+    let enc2: Vec<u8> = r2.encode()
+    assert std.bytes.eq(enc1.view_of(), enc2.view_of())
+
+    // Reorder + duplicate + empty key: all IDs remain unchanged.
+    let d2: RemapDiff = r2.reconcile(
+        .Block,
+        ["", "laserio:laser_node", "mekanism:enrichment_chamber", "enderio:alloy_smelter", "laserio:laser_node"],
+    )
+    assert d2 == RemapDiff { preserved: 3u32, added: 0u32, missing: 0u32, overflow: 0u32 }
+    assert r2.id_of(.Block, "enderio:alloy_smelter") == .Some(176u32)
+    assert r2.id_of(.Block, "laserio:laser_node") == .Some(177u32)
+    assert r2.id_of(.Block, "mekanism:enrichment_chamber") == .Some(178u32)
+
+    // Remove laserio and add refinedstorage: 177 is tombstoned, NOT reused; RS gets 179.
+    let d3: RemapDiff = r2.reconcile(
+        .Block,
+        ["mekanism:enrichment_chamber", "refinedstorage:controller", "enderio:alloy_smelter"],
+    )
+    assert d3 == RemapDiff { preserved: 2u32, added: 1u32, missing: 1u32, overflow: 0u32 }
+    assert r2.id_of(.Block, "laserio:laser_node").is_none()
+    assert r2.name_of(.Block, 177u32).is_none()
+    assert r2.is_tombstoned(.Block, 177u32)
+    assert r2.id_of_including_tombstone(.Block, "laserio:laser_node") == .Some(177u32)
+    assert tlv_test_must_str(r2.name_of_including_tombstone(.Block, 177u32)) == "laserio:laser_node"
+    assert r2.id_of(.Block, "refinedstorage:controller") == .Some(179u32)
+    assert r2.active_count(.Block) == 3u32
+    assert r2.tombstone_count(.Block) == 1u32
+
+    // Persist tombstones across reload, then resurrect laserio: it gets 177 back.
+    let enc3: Vec<u8> = r2.encode()
+    let r3: DefIdRemap = match DefIdRemap.decode(enc3.view_of()) {
+        .Some(v) => move v,
+        .None => { assert false; return },
+    }
+    assert r3.is_tombstoned(.Block, 177u32)
+    let d4: RemapDiff = r3.reconcile(
+        .Block,
+        ["enderio:alloy_smelter", "laserio:laser_node", "mekanism:enrichment_chamber", "refinedstorage:controller"],
+    )
+    assert d4 == RemapDiff { preserved: 4u32, added: 0u32, missing: 0u32, overflow: 0u32 }
+    assert !r3.is_tombstoned(.Block, 177u32)
+    assert r3.id_of(.Block, "laserio:laser_node") == .Some(177u32)
+
+    // Remove laserio again and explicitly compact: 177 becomes reusable for a brand-new block.
+    let _ = r3.reconcile(
+        .Block,
+        ["enderio:alloy_smelter", "mekanism:enrichment_chamber", "refinedstorage:controller"],
+    )
+    assert r3.compact(.Block) == 1u32
+    assert r3.compact(.Block) == 0u32
+    assert !r3.is_tombstoned(.Block, 177u32)
+    let d5: RemapDiff = r3.reconcile(
+        .Block,
+        ["enderio:alloy_smelter", "mekanism:enrichment_chamber", "refinedstorage:controller", "jei:bookmark_block"],
+    )
+    assert d5 == RemapDiff { preserved: 3u32, added: 1u32, missing: 0u32, overflow: 0u32 }
+    assert r3.id_of(.Block, "jei:bookmark_block") == .Some(177u32)
+    assert r3.id_of(.Block, "refinedstorage:controller") == .Some(179u32)
+
+    // Forward-compat: unknown 6th registry tag is skipped on decode.
+    let wf: SaveWriter = SaveWriter.new(REMAP_SCHEMA_VERSION)
+    wf.begin_nested(99u16)
+    wf.put_str(1u16, "future_registry")
+    wf.end_nested()
+    assert DefIdRemap.decode(wf.finish().view_of()).is_some()
+
+    // Corrupt/wrong-schema/duplicate-entry remap payloads are rejected.
+    assert DefIdRemap.decode(SaveWriter.new(99u16).finish().view_of()).is_none()
+    let wdup: SaveWriter = SaveWriter.new(REMAP_SCHEMA_VERSION)
+    wdup.begin_nested(1u16)
+    wdup.put_u32(1u16, 176u32)
+    wdup.put_u32(2u16, 200u32)
+    wdup.begin_nested(4u16)
+    wdup.put_str(1u16, "a:b")
+    wdup.put_u32(2u16, 176u32)
+    wdup.end_nested()
+    wdup.begin_nested(4u16)
+    wdup.put_str(1u16, "a:b")
+    wdup.put_u32(2u16, 177u32)
+    wdup.end_nested()
+    wdup.end_nested()
+    assert DefIdRemap.decode(wdup.finish().view_of()).is_none()
+}
+
+test "WorldIdMap17 enforces 1.7.10 block (176..=4095) and item (4096..=31999) limits" {
+    let m: WorldIdMap17 = WorldIdMap17.new()
+    let block_cap: u32 = MC17_BLOCK_ID_MAX - MC17_BLOCK_ID_MIN + 1u32
+    assert block_cap == 3920u32
+    let blocks: Vec<str> = Vec.with_capacity<str>((block_cap + 2u32).to_u64())
+    let i: u32 = 0u32
+    while i < block_cap + 2u32 {
+        blocks.push(tlv_test_make_key("m:b", i))
+        i += 1u32
+    }
+    let bd: RemapDiff = m.reconcile_blocks(blocks.view_of())
+    assert bd == RemapDiff { preserved: 0u32, added: 3920u32, missing: 0u32, overflow: 2u32 }
+    assert m.remap.active_count(.Block) == 3920u32
+
+    let item_cap: u32 = MC17_ITEM_ID_MAX - MC17_ITEM_ID_MIN + 1u32
+    assert item_cap == 27904u32
+    let items: Vec<str> = Vec.with_capacity<str>((item_cap + 1u32).to_u64())
+    i = 0u32
+    while i < item_cap + 1u32 {
+        items.push(tlv_test_make_key("m:i", i))
+        i += 1u32
+    }
+    let idiff: RemapDiff = m.reconcile_items(items.view_of())
+    assert idiff == RemapDiff { preserved: 0u32, added: 27904u32, missing: 0u32, overflow: 1u32 }
+    assert m.remap.active_count(.Item) == 27904u32
+
+    // WorldIdMap17.decode rejects a modern DefIdRemap whose max_id exceeds 4095/31999.
+    let modern: DefIdRemap = DefIdRemap.new()
+    assert WorldIdMap17.decode(modern.encode().view_of()).is_none()
+
+    // WorldIdMap17.decode rejects a file with max_id <= 4095 but a rogue entry id = 4096.
+    let w_rogue: SaveWriter = SaveWriter.new(REMAP_SCHEMA_VERSION)
+    w_rogue.begin_nested(1u16)
+    w_rogue.put_u32(1u16, 176u32)
+    w_rogue.put_u32(2u16, 4095u32)
+    w_rogue.begin_nested(4u16)
+    w_rogue.put_str(1u16, "m:rogue")
+    w_rogue.put_u32(2u16, 4096u32)
+    w_rogue.end_nested()
+    w_rogue.end_nested()
+    assert WorldIdMap17.decode(w_rogue.finish().view_of()).is_none()
+
+    // WorldIdMap17 round-trip with empty/default tables works.
+    let empty17: Vec<u8> = SaveWriter.new(REMAP_SCHEMA_VERSION).finish()
+    let dec17: WorldIdMap17 = match WorldIdMap17.decode(empty17.view_of()) {
+        .Some(v) => move v,
+        .None => { assert false; return },
+    }
+    assert dec17.remap.min_id(.Block) == 176u32
+    assert dec17.remap.max_id(.Block) == 4095u32
+    assert dec17.remap.min_id(.Item) == 4096u32
+    assert dec17.remap.max_id(.Item) == 31999u32
+}
+
+test "DirtySaveTracker handles 256-slot boundaries, journal paths, and pick_latest_valid_save" {
+    assert WORLD_SAVE_MAX_SLOTS == 256u64
+    let t: DirtySaveTracker = DirtySaveTracker.at_tick(10u64)
+    let slots: [u64; 6] = [0u64, 63u64, 64u64, 127u64, 128u64, 255u64]
+    let i: u64 = 0u64
+    while i < 6u64 {
+        assert t.mark_dirty(slots[i])
+        i += 1u64
+    }
+    assert !t.mark_dirty(256u64)
+    assert t.dirty_count() == 6u64
+    let ms: [u64; 4] = t.masks()
+    assert ms[0u64] == ((1u64 << 0u64) | (1u64 << 63u64))
+    assert ms[1u64] == ((1u64 << 0u64) | (1u64 << 63u64))
+    assert ms[2u64] == (1u64 << 0u64)
+    assert ms[3u64] == (1u64 << 63u64)
+    assert t.mask() == ms[0u64]
+
+    // take_dirty_masks drains all 4 words and updates last_save_tick.
+    let taken: [u64; 4] = t.take_dirty_masks(200u64)
+    assert taken[0u64] == ms[0u64]
+    assert taken[1u64] == ms[1u64]
+    assert taken[2u64] == ms[2u64]
+    assert taken[3u64] == ms[3u64]
+    assert !t.any_dirty()
+    assert t.last_save_tick() == 200u64
+
+    // Journal paths.
+    match build_world_save_journal_paths("saves/alpha/", "enderio") {
+        .Some(jp) => {
+            assert jp.primary == "saves/alpha/data/marrow/enderio.msav"
+            assert jp.temp == "saves/alpha/data/marrow/enderio.msav.tmp"
+            assert jp.backup == "saves/alpha/data/marrow/enderio.msav.bak"
+        },
+        .None => assert false,
+    }
+    match build_world_save_journal_paths("", "mekanism") {
+        .Some(jp) => assert jp.primary == "data/marrow/mekanism.msav",
+        .None => assert false,
+    }
+    assert build_world_save_journal_paths("saves/alpha", "../evil").is_none()
+    assert build_world_save_journal_paths("saves/alpha", "con").is_none()
+    assert build_world_save_journal_paths("saves/bad\0dir", "enderio").is_none()
+
+    // Crash recovery chooser for MWSV1 (raw & compressed) and MTLV.
+    let p_new: Vec<u8> = tlv_test_must_env("enderio", 1u32, 500u64, b"payload-new", false)
+    let p_old: Vec<u8> = tlv_test_must_env("enderio", 1u32, 400u64, b"payload-old", false)
+    let p_cmp: Vec<u8> = tlv_test_must_env("enderio", 1u32, 600u64, b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", true)
+
+    assert pick_latest_valid_save(p_new.view_of(), p_old.view_of()) == .Some((SAVE_SOURCE_PRIMARY, 500u64))
+    assert pick_latest_valid_save(p_old.view_of(), p_new.view_of()) == .Some((SAVE_SOURCE_BACKUP, 500u64))
+    assert pick_latest_valid_save(p_cmp.view_of(), p_new.view_of()) == .Some((SAVE_SOURCE_PRIMARY, 600u64))
+    assert pick_latest_valid_save(p_old.view_of(), p_old.view_of()) == .Some((SAVE_SOURCE_PRIMARY, 400u64))
+
+    let p_corrupt: Vec<u8> = tlv_test_clone(p_new.view_of())
+    p_corrupt[10u64] = p_corrupt[10u64] ^ 0x01u8
+    assert pick_latest_valid_save(p_corrupt.view_of(), p_old.view_of()) == .Some((SAVE_SOURCE_BACKUP, 400u64))
+    assert pick_latest_valid_save([], p_old.view_of()) == .Some((SAVE_SOURCE_BACKUP, 400u64))
+    assert pick_latest_valid_save(p_new.view_of(), p_corrupt.view_of()) == .Some((SAVE_SOURCE_PRIMARY, 500u64))
+    assert pick_latest_valid_save(p_corrupt.view_of(), p_corrupt.view_of()).is_none()
+    assert pick_latest_valid_save([], []).is_none()
+
+    // Standalone MTLV recovery chooser (for registry_remap.msav and raw TLV files).
+    let w_a: SaveWriter = SaveWriter.new(1u16)
+    w_a.put_u32(1u16, 11u32)
+    let tlv_a: Vec<u8> = w_a.finish()
+    let w_b: SaveWriter = SaveWriter.new(1u16)
+    w_b.put_u32(1u16, 22u32)
+    let tlv_b: Vec<u8> = w_b.finish()
+    assert pick_latest_valid_save(tlv_a.view_of(), tlv_b.view_of()) == .Some((SAVE_SOURCE_PRIMARY, 0u64))
+    let tlv_bad: Vec<u8> = tlv_test_clone(tlv_a.view_of())
+    tlv_bad[tlv_bad.len() - 1u64] = tlv_bad[tlv_bad.len() - 1u64] ^ 0x80u8
+    assert pick_latest_valid_save(tlv_bad.view_of(), tlv_b.view_of()) == .Some((SAVE_SOURCE_BACKUP, 0u64))
+    assert pick_latest_valid_save(tlv_bad.view_of(), tlv_bad.view_of()).is_none()
+
+    // Valid outer MSAV1 wrapping malformed inner MWSV1 falls back to backup.
+    let bad_inner: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_inner.push_bytes([0x4Du8, 0x57u8, 0x53u8, 0x56u8, 0x31u8, 0u8, 0u8, 0u8])
+    bad_inner.push_u16_le(99u16)
+    let bad_env: Vec<u8> =
+        encode_blob(world_save_schema_hash("enderio"), 1u32, bad_inner.view_of(), false)
+    assert pick_latest_valid_save(bad_env.view_of(), p_old.view_of())
+        == .Some((SAVE_SOURCE_BACKUP, 400u64))
+
+    // Valid outer MSAV1 wrapping non-MWSV1 payload (such as raw MTLV) reports tick 0.
+    let msav_tlv: Vec<u8> = encode_blob(0x1234u64, 1u32, tlv_a.view_of(), false)
+    assert pick_latest_valid_save(msav_tlv.view_of(), []).is_some()
+}
+
+test "256-case seeded fuzz over MTLV round-trip, tamper, remap decode, and recovery chooser" {
+    let rng: std.rand.Rng = std.rand.seeded(0x6D61_7272_6F77_0020u64)
+    let case_i: u64 = 0u64
+    while case_i < 256u64 {
+        let sver: u16 = (rng.next() & 0xFFFFu64).to_u16()
+        let w: SaveWriter = SaveWriter.new(sver)
+        let n_fields: u64 = rng.below(12u64)
+        let expected_tags: Vec<u16> = Vec.with_capacity<u16>(n_fields)
+        let fi: u64 = 0u64
+        while fi < n_fields {
+            let tag: u16 = (rng.next() & 0xFFFFu64).to_u16()
+            let kind: u64 = rng.below(10u64)
+            expected_tags.push(tag)
+            if kind == 0u64 {
+                w.put_u8(tag, (rng.next() & 0xFFu64).to_u8())
+            } else if kind == 1u64 {
+                w.put_u16(tag, (rng.next() & 0xFFFFu64).to_u16())
+            } else if kind == 2u64 {
+                w.put_u32(tag, (rng.next() & 0xFFFF_FFFFu64).to_u32())
+            } else if kind == 3u64 {
+                w.put_u64(tag, rng.next())
+            } else if kind == 4u64 {
+                w.put_i64(tag, rng.next().to_i64())
+            } else if kind == 5u64 {
+                w.put_f32(tag, std.f32.from_bits((rng.next() & 0xFFFF_FFFFu64).to_u32()))
+            } else if kind == 6u64 {
+                w.put_f64(tag, std.f64.from_bits(rng.next()))
+            } else if kind == 7u64 {
+                w.put_bool(tag, (rng.next() & 1u64) == 1u64)
+            } else if kind == 8u64 {
+                let blen: u64 = rng.below(24u64)
+                let buf: Vec<u8> = std.rand.stream_bytes(rng.next(), blen)
+                w.put_bytes(tag, buf.view_of())
+            } else {
+                w.begin_nested(tag)
+                w.put_u32(1u16, case_i.to_u32())
+                w.end_nested()
+            }
+            fi += 1u64
+        }
+        let raw: Vec<u8> = w.finish()
+        let r: SaveReader = match SaveReader.open(raw.view_of()) {
+            .Some(sr) => sr,
+            .None => { assert false; return },
+        }
+        assert r.schema_ver() == sver
+        let seen: u64 = 0u64
+        while true {
+            match r.next_field() {
+                .Some(f) => {
+                    assert f.tag == expected_tags[seen]
+                    seen += 1u64
+                },
+                .None => break,
+            }
+        }
+        assert seen == n_fields
+
+        // Flip 1 random bit in `raw`: must fail CRC-32.
+        let pos: u64 = rng.below(raw.len())
+        let bit: u8 = rng.below(8u64).to_u8()
+        let bad: Vec<u8> = tlv_test_clone(raw.view_of())
+        bad[pos] = bad[pos] ^ (1u8 << bit)
+        assert SaveReader.open(bad.view_of()).is_none()
+
+        // Arbitrary random bytes must never trap and should never open as valid frames.
+        let junk_len: u64 = rng.below(64u64)
+        let junk: Vec<u8> = std.rand.stream_bytes(rng.next(), junk_len)
+        assert SaveReader.open(junk.view_of()).is_none()
+        assert DefIdRemap.decode(junk.view_of()).is_none()
+        assert pick_latest_valid_save(junk.view_of(), raw.view_of()) == .Some((SAVE_SOURCE_BACKUP, 0u64))
+
+        case_i += 1u64
+    }
+    assert case_i == 256u64
+}
+
+test "zero-allocation budget probes for SaveReader.next_field and 256-slot DirtySaveTracker" {
+    let w: SaveWriter = SaveWriter.new(7u16)
+    w.put_u32(1u16, 12345u32)
+    w.put_i64(2u16, -999i64)
+    w.begin_nested(3u16)
+    w.put_bool(10u16, true)
+    w.put_bytes(11u16, [1u8, 2u8, 3u8])
+    w.end_nested()
+    w.put_str(4u16, "skip-me")
+    let raw: Vec<u8> = w.finish()
+
+    assert tlv_zero_alloc_reader_probe(raw.view_of()) == 6u64
+    assert tlv_zero_alloc_dirty256_probe() == 12u64
+}

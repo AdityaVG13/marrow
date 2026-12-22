@@ -1,0 +1,780 @@
+namespace craft
+
+priv fn mrcp_t_hash(s: str) -> u64 {
+    let raw: [u8] = s
+    std.hash.xxh64(raw, 0u64)
+}
+
+priv fn mrcp_t_resign(mut blob: Vec<u8>) {
+    let total: u64 = blob.len()
+    let digest: [u8; 32] = compute_mrcp_digest(blob.view_of(), total)
+    let i: u64 = 0u64
+    while i < 32u64 {
+        blob[96u64 + i] = digest[i]
+        i += 1u64
+    }
+}
+
+priv fn mrcp_t_put_u32(mut blob: Vec<u8>, off: u64, v: u32) {
+    blob[off] = (v & 0xFFu32).to_u8()
+    blob[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    blob[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    blob[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+priv fn mrcp_t_put_u64(mut blob: Vec<u8>, off: u64, v: u64) {
+    mrcp_t_put_u32(mut blob, off, (v & 0xFFFF_FFFFu64).to_u32())
+    mrcp_t_put_u32(mut blob, off + 4u64, (v >> 32u64).to_u32())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_shaped_probe(pat: ShapedPattern, grid: [u64; 9], tags: TagStore) -> Option<(u8, u8, bool)> {
+    shaped_matches_with_tags(pat, 3u8, 3u8, grid, tags)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_mrcp_open_and_lookup(
+    raw: [u8],
+    out_item: u64,
+    in_item: u64,
+    miss_item: u64,
+    mut scratch: [u32; 8],
+) -> (u32, u32, u32, u32) {
+    let .Ok(view) = MrcpView.open(raw) else {
+        return (0xFFFFu32, 0u32, 0u32, 0u32)
+    }
+    let r_out: MrcpRange = MrcpView.recipes_for_output(view, raw, out_item)
+    let r_in: MrcpRange = MrcpView.uses_for_input(view, raw, in_item)
+    let r_miss: MrcpRange = MrcpView.recipes_for_output(view, raw, miss_item)
+    let copied: u32 = MrcpView.uses_for_input_into(view, raw, in_item, mut scratch)
+    (r_out.count, r_in.count, r_miss.count, copied)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_csr_view_lookup(
+    csr: MrcpCsrView,
+    out_item: u64,
+    in_item: u64,
+    miss_item: u64,
+) -> (u64, u64, u64) {
+    let ro: [u32] = MrcpCsrView.recipes_for_output(csr, out_item)
+    let ri: [u32] = MrcpCsrView.uses_for_input(csr, in_item)
+    let rm: [u32] = MrcpCsrView.uses_for_input(csr, miss_item)
+    (ro.len(), ri.len(), rm.len())
+}
+
+test "shaped_trim_empty_invalid_and_bounds" {
+    let empty_raw: [u64; 9] = [0u64; 9]
+    let pe: ShapedPattern = shaped_pattern_trim(3u8, 3u8, empty_raw)
+    assert ShapedPattern.is_empty(pe)
+    assert !ShapedPattern.is_valid(pe)
+    assert pe == ShapedPattern.empty()
+    assert ShapedPattern.non_empty_count(pe) == 0u8
+    assert ShapedPattern.cell_at(pe, 0u8, 0u8) == 0u64
+    assert !ShapedPattern.is_tag_at(pe, 0u8, 0u8)
+
+    // Invalid dims or short slice yield empty.
+    assert ShapedPattern.is_empty(shaped_pattern_trim(0u8, 3u8, empty_raw))
+    assert ShapedPattern.is_empty(shaped_pattern_trim(4u8, 1u8, empty_raw))
+    let short: [u64; 3] = [1u64, 2u64, 3u64]
+    assert ShapedPattern.is_empty(shaped_pattern_trim(2u8, 2u8, short))
+
+    // Empty pattern never matches an empty grid.
+    assert shaped_matches_grid(pe, 3u8, 3u8, empty_raw, |_t: u64, _k: u64| -> bool { true }).is_none()
+    let manual_empty: ShapedPattern = ShapedPattern {
+        grid_w: 1u8, grid_h: 1u8, allow_mirror: true, is_tag_mask: 0u16, cells: [0u64; 9],
+    }
+    assert shaped_matches_grid(manual_empty, 1u8, 1u8, [0u64], |_t: u64, _k: u64| -> bool { true }).is_none()
+
+    // Stray tag bit on empty cells is stripped during trim.
+    let k_coal: u64 = mrcp_t_hash("minecraft:coal")
+    let k_stick: u64 = mrcp_t_hash("minecraft:stick")
+    let padded: [u64; 9] = [
+        0u64, 0u64, 0u64,
+        0u64, 0u64, k_coal,
+        0u64, 0u64, k_stick,
+    ]
+    let trimmed: ShapedPattern = shaped_pattern_trim_tagged(3u8, 3u8, padded, 0x01FFu16, false)
+    assert trimmed.grid_w == 1u8 && trimmed.grid_h == 2u8
+    assert !trimmed.allow_mirror
+    assert trimmed.cells[0u64] == k_coal && trimmed.cells[1u64] == k_stick
+    assert trimmed.cells[2u64] == 0u64 && trimmed.cells[8u64] == 0u64
+    assert trimmed.is_tag_mask == 0x0003u16
+    assert ShapedPattern.is_tag_at(trimmed, 0u8, 0u8)
+    assert ShapedPattern.is_tag_at(trimmed, 0u8, 1u8)
+    assert !ShapedPattern.is_tag_at(trimmed, 1u8, 0u8)
+    assert ShapedPattern.cell_at(trimmed, 0u8, 1u8) == k_stick
+    assert ShapedPattern.non_empty_count(trimmed) == 2u8
+}
+
+test "shaped_torch_1x2_all_offsets_and_zero_false_positives" {
+    let coal: u64 = mrcp_t_hash("minecraft:coal")
+    let stick: u64 = mrcp_t_hash("minecraft:stick")
+    let dirt: u64 = mrcp_t_hash("minecraft:dirt")
+    let raw: [u64; 9] = [
+        0u64, coal, 0u64,
+        0u64, stick, 0u64,
+        0u64, 0u64, 0u64,
+    ]
+    let torch: ShapedPattern = shaped_pattern_trim(3u8, 3u8, raw)
+    assert torch.grid_w == 1u8 && torch.grid_h == 2u8
+
+    // Exhaustive check of all 6 valid (ox, oy) offsets in 3x3 workbench.
+    let oy: u64 = 0u64
+    while oy < 2u64 {
+        let ox: u64 = 0u64
+        while ox < 3u64 {
+            let g: [u64; 9] = [0u64; 9]
+            g[oy * 3u64 + ox] = coal
+            g[(oy + 1u64) * 3u64 + ox] = stick
+            let m: Option<(u8, u8, bool)> = shaped_matches_grid(torch, 3u8, 3u8, g, |_t: u64, _k: u64| -> bool { false })
+            assert m == .Some((ox.to_u8(), oy.to_u8(), false))
+            // Adding a stray extra item in any other cell must reject.
+            let ex: u64 = 0u64
+            while ex < 9u64 {
+                if g[ex] == 0u64 {
+                    g[ex] = dirt
+                    assert shaped_matches_grid(torch, 3u8, 3u8, g, |_t: u64, _k: u64| -> bool { false }).is_none()
+                    g[ex] = 0u64
+                }
+                ex += 1u64
+            }
+            ox += 1u64
+        }
+        oy += 1u64
+    }
+
+    // Both valid offsets in 2x2 player grid.
+    assert shaped_matches_grid(torch, 2u8, 2u8, [coal, 0u64, stick, 0u64], |_t: u64, _k: u64| -> bool { false })
+        == .Some((0u8, 0u8, false))
+    assert shaped_matches_grid(torch, 2u8, 2u8, [0u64, coal, 0u64, stick], |_t: u64, _k: u64| -> bool { false })
+        == .Some((1u8, 0u8, false))
+
+    // Every non-adjacent or inverted placement of 1 coal + 1 stick in 3x3 (81 pairs -> exactly 6 hits).
+    let hits: u32 = 0u32
+    let ci: u64 = 0u64
+    while ci < 9u64 {
+        let si: u64 = 0u64
+        while si < 9u64 {
+            if ci != si {
+                let g: [u64; 9] = [0u64; 9]
+                g[ci] = coal
+                g[si] = stick
+                let res: Option<(u8, u8, bool)> = shaped_matches_grid(torch, 3u8, 3u8, g, |_t: u64, _k: u64| -> bool { false })
+                let expected: bool = (si == ci + 3u64)
+                assert res.is_some() == expected
+                if res.is_some() {
+                    hits += 1u32
+                }
+            }
+            si += 1u64
+        }
+        ci += 1u64
+    }
+    assert hits == 6u32
+}
+
+test "shaped_2x2_table_vs_3x3_workbench_and_3x1_boat_rejection" {
+    let plank: u64 = mrcp_t_hash("minecraft:oak_planks")
+    let table: ShapedPattern = shaped_pattern_trim(2u8, 2u8, [plank, plank, plank, plank])
+    assert table.grid_w == 2u8 && table.grid_h == 2u8
+
+    // Fits 2x2 player grid at (0, 0).
+    assert shaped_matches_grid(table, 2u8, 2u8, [plank, plank, plank, plank], |_t: u64, _k: u64| -> bool { false })
+        == .Some((0u8, 0u8, false))
+
+    // Fits 3x3 workbench at all 4 offsets (0..=1, 0..=1).
+    let oy: u64 = 0u64
+    while oy < 2u64 {
+        let ox: u64 = 0u64
+        while ox < 2u64 {
+            let g: [u64; 9] = [0u64; 9]
+            g[oy * 3u64 + ox] = plank
+            g[oy * 3u64 + ox + 1u64] = plank
+            g[(oy + 1u64) * 3u64 + ox] = plank
+            g[(oy + 1u64) * 3u64 + ox + 1u64] = plank
+            assert shaped_matches_grid(table, 3u8, 3u8, g, |_t: u64, _k: u64| -> bool { false })
+                == .Some((ox.to_u8(), oy.to_u8(), false))
+            ox += 1u64
+        }
+        oy += 1u64
+    }
+
+    // 4 scattered corners must NOT match 2x2 crafting table.
+    let corners: [u64; 9] = [
+        plank, 0u64, plank,
+        0u64, 0u64, 0u64,
+        plank, 0u64, plank,
+    ]
+    assert shaped_matches_grid(table, 3u8, 3u8, corners, |_t: u64, _k: u64| -> bool { false }).is_none()
+
+    // 3x1 slab/boat-bottom and 3x2 boat rejected in 2x2 player grid, accepted in 3x3.
+    let row3: ShapedPattern = shaped_pattern_trim(3u8, 1u8, [plank, plank, plank])
+    assert row3.grid_w == 3u8 && row3.grid_h == 1u8
+    let full2x2: [u64; 4] = [plank, plank, plank, plank]
+    assert shaped_matches_grid(row3, 2u8, 2u8, full2x2, |_t: u64, _k: u64| -> bool { false }).is_none()
+    let row3_mid: [u64; 9] = [
+        0u64, 0u64, 0u64,
+        plank, plank, plank,
+        0u64, 0u64, 0u64,
+    ]
+    assert shaped_matches_grid(row3, 3u8, 3u8, row3_mid, |_t: u64, _k: u64| -> bool { false })
+        == .Some((0u8, 1u8, false))
+
+    let boat: ShapedPattern = shaped_pattern_trim(3u8, 3u8, [
+        0u64, 0u64, 0u64,
+        plank, 0u64, plank,
+        plank, plank, plank,
+    ])
+    assert boat.grid_w == 3u8 && boat.grid_h == 2u8
+    assert shaped_matches_grid(boat, 2u8, 2u8, full2x2, |_t: u64, _k: u64| -> bool { false }).is_none()
+    assert shaped_matches_grid(boat, 3u8, 3u8, [
+        plank, 0u64, plank,
+        plank, plank, plank,
+        0u64, 0u64, 0u64,
+    ], |_t: u64, _k: u64| -> bool { false }) == .Some((0u8, 0u8, false))
+}
+
+test "shaped_mirror_axe_bow_hoe_and_non_mirrored_rejection" {
+    let iron: u64 = mrcp_t_hash("minecraft:iron_ingot")
+    let stick: u64 = mrcp_t_hash("minecraft:stick")
+    let string_item: u64 = mrcp_t_hash("minecraft:string")
+
+    // Axe: 2x3 (II / IS / .S).
+    let axe: ShapedPattern = shaped_pattern_trim(3u8, 3u8, [
+        iron, iron, 0u64,
+        iron, stick, 0u64,
+        0u64, stick, 0u64,
+    ])
+    assert axe.grid_w == 2u8 && axe.grid_h == 3u8 && axe.allow_mirror
+    let axe_norm_right: [u64; 9] = [
+        0u64, iron, iron,
+        0u64, iron, stick,
+        0u64, 0u64, stick,
+    ]
+    assert shaped_matches_grid(axe, 3u8, 3u8, axe_norm_right, |_t: u64, _k: u64| -> bool { false })
+        == .Some((1u8, 0u8, false))
+    let axe_mir_left: [u64; 9] = [
+        iron, iron, 0u64,
+        stick, iron, 0u64,
+        stick, 0u64, 0u64,
+    ]
+    assert shaped_matches_grid(axe, 3u8, 3u8, axe_mir_left, |_t: u64, _k: u64| -> bool { false })
+        == .Some((0u8, 0u8, true))
+    let axe_mir_right: [u64; 9] = [
+        0u64, iron, iron,
+        0u64, stick, iron,
+        0u64, stick, 0u64,
+    ]
+    assert shaped_matches_grid(axe, 3u8, 3u8, axe_mir_right, |_t: u64, _k: u64| -> bool { false })
+        == .Some((1u8, 0u8, true))
+
+    // Bow: 3x3 (.SX / S.X / .SX).
+    let bow: ShapedPattern = shaped_pattern_trim(3u8, 3u8, [
+        0u64, stick, string_item,
+        stick, 0u64, string_item,
+        0u64, stick, string_item,
+    ])
+    let bow_mir: [u64; 9] = [
+        string_item, stick, 0u64,
+        string_item, 0u64, stick,
+        string_item, stick, 0u64,
+    ]
+    assert shaped_matches_grid(bow, 3u8, 3u8, bow_mir, |_t: u64, _k: u64| -> bool { false })
+        == .Some((0u8, 0u8, true))
+
+    // Hoe: 2x3 (II / .S / .S).
+    let hoe: ShapedPattern = shaped_pattern_trim(2u8, 3u8, [
+        iron, iron,
+        0u64, stick,
+        0u64, stick,
+    ])
+    let hoe_mir: [u64; 9] = [
+        0u64, iron, iron,
+        0u64, stick, 0u64,
+        0u64, stick, 0u64,
+    ]
+    assert shaped_matches_grid(hoe, 3u8, 3u8, hoe_mir, |_t: u64, _k: u64| -> bool { false })
+        == .Some((1u8, 0u8, true))
+
+    // Non-mirrored asymmetric recipe must reject mirrored placement.
+    let axe_strict: ShapedPattern = shaped_pattern_trim_tagged(3u8, 3u8, [
+        iron, iron, 0u64,
+        iron, stick, 0u64,
+        0u64, stick, 0u64,
+    ], 0u16, false)
+    assert shaped_matches_grid(axe_strict, 3u8, 3u8, axe_norm_right, |_t: u64, _k: u64| -> bool { false })
+        == .Some((1u8, 0u8, false))
+    assert shaped_matches_grid(axe_strict, 3u8, 3u8, axe_mir_left, |_t: u64, _k: u64| -> bool { false }).is_none()
+    assert shaped_matches_grid(axe_strict, 3u8, 3u8, axe_mir_right, |_t: u64, _k: u64| -> bool { false }).is_none()
+
+    // Vertically flipped hoe must NOT match (only horizontal mirror is allowed).
+    let hoe_vflip: [u64; 9] = [
+        0u64, stick, 0u64,
+        0u64, stick, 0u64,
+        iron, iron, 0u64,
+    ]
+    assert shaped_matches_grid(hoe, 3u8, 3u8, hoe_vflip, |_t: u64, _k: u64| -> bool { false }).is_none()
+}
+
+test "shaped_matches_with_tags_planks_and_sticks_zero_alloc" {
+    let t_planks: u64 = mrcp_t_hash("minecraft:planks")
+    let t_rods: u64 = mrcp_t_hash("c:rods")
+    let t_rods_wood: u64 = mrcp_t_hash("c:rods/wooden")
+    let oak: u64 = mrcp_t_hash("minecraft:oak_planks")
+    let spruce: u64 = mrcp_t_hash("minecraft:spruce_planks")
+    let stick: u64 = mrcp_t_hash("minecraft:stick")
+    let bamboo_stick: u64 = mrcp_t_hash("mod:bamboo_stick")
+    let stone: u64 = mrcp_t_hash("minecraft:stone")
+
+    let tags: TagStore = TagStore.new()
+    TagStore.add_member(mut tags, t_planks, oak)
+    TagStore.add_member(mut tags, t_planks, spruce)
+    TagStore.add_member(mut tags, t_rods_wood, stick)
+    TagStore.add_member(mut tags, t_rods_wood, bamboo_stick)
+    TagStore.add_subtag(mut tags, t_rods, t_rods_wood)
+    TagStore.build(mut tags)
+
+    // Wooden sword with #planks blade and #c:rods handle (padded inside 3x3).
+    let sword: ShapedPattern = shaped_pattern_trim_tagged(3u8, 3u8, [
+        0u64, t_planks, 0u64,
+        0u64, t_planks, 0u64,
+        0u64, t_rods, 0u64,
+    ], (1u16 << 1u16) | (1u16 << 4u16) | (1u16 << 7u16), true)
+    assert sword.grid_w == 1u8 && sword.grid_h == 3u8
+    assert sword.is_tag_mask == 0x0007u16
+
+    // Mixed plank species + subtag stick member matches with zero heap allocations.
+    let g_ok: [u64; 9] = [
+        0u64, 0u64, oak,
+        0u64, 0u64, spruce,
+        0u64, 0u64, bamboo_stick,
+    ]
+    assert zero_alloc_shaped_probe(sword, g_ok, tags) == .Some((2u8, 0u8, false))
+
+    // Non-member item rejected.
+    let g_bad: [u64; 9] = [
+        0u64, 0u64, oak,
+        0u64, 0u64, stone,
+        0u64, 0u64, stick,
+    ]
+    assert shaped_matches_with_tags(sword, 3u8, 3u8, g_bad, tags).is_none()
+
+    // Empty slot rejected even if caller passes a predicate returning true for everything.
+    let g_hole: [u64; 9] = [
+        0u64, 0u64, oak,
+        0u64, 0u64, 0u64,
+        0u64, 0u64, stick,
+    ]
+    assert shaped_matches_grid(sword, 3u8, 3u8, g_hole, |_t: u64, _k: u64| -> bool { true }).is_none()
+
+    // Non-tag cell must NOT match via tag predicate.
+    let exact_stick: ShapedPattern = shaped_pattern_trim_tagged(1u8, 1u8, [t_planks], 0u16, true)
+    assert shaped_matches_with_tags(exact_stick, 1u8, 1u8, [oak], tags).is_none()
+    assert shaped_matches_with_tags(exact_stick, 1u8, 1u8, [t_planks], tags) == .Some((0u8, 0u8, false))
+
+    // Asymmetric tag-plus-exact pattern preserves tag mask under horizontal mirroring.
+    let asym: ShapedPattern = shaped_pattern_trim_tagged(2u8, 1u8, [t_planks, stick], 0x0001u16, true)
+    assert shaped_matches_with_tags(asym, 2u8, 2u8, [spruce, stick, 0u64, 0u64], tags) == .Some((0u8, 0u8, false))
+    assert shaped_matches_with_tags(asym, 2u8, 2u8, [stick, oak, 0u64, 0u64], tags) == .Some((0u8, 0u8, true))
+    assert shaped_matches_with_tags(asym, 2u8, 2u8, [oak, oak, 0u64, 0u64], tags).is_none()
+}
+
+test "mrcp_v2_empty_and_all_vanilla_types_roundtrip_and_zero_alloc" {
+    // 1. Empty graph round-trip.
+    let empty_blob: Vec<u8> = MrcpBuilder.finish(MrcpBuilder.new())
+    assert empty_blob.len() == MRCP_HEADER_BYTES
+    assert verify_mrcp(empty_blob.view_of()) is .Ok(_)
+    let .Ok(ev) = MrcpView.open(empty_blob.view_of()) else {
+        assert false
+        return
+    }
+    assert MrcpView.recipe_count(ev) == 0u32
+    assert MrcpView.recipes_for_output(ev, empty_blob.view_of(), 42u64).is_empty()
+    let .Ok(eidx) = mrcp_load(empty_blob.view_of()) else {
+        assert false
+        return
+    }
+    assert RecipeIndex.recipe_count(eidx) == 0u32
+
+    // 2. Build all 8 vanilla recipe types + signed priority/energy + remaining_item + UTF-8 names.
+    let t_planks: u64 = mrcp_t_hash("minecraft:planks")
+    let oak: u64 = mrcp_t_hash("minecraft:oak_planks")
+    let birch: u64 = mrcp_t_hash("minecraft:birch_planks")
+    let stick: u64 = mrcp_t_hash("minecraft:stick")
+    let raw_iron: u64 = mrcp_t_hash("minecraft:raw_iron")
+    let iron: u64 = mrcp_t_hash("minecraft:iron_ingot")
+    let beef: u64 = mrcp_t_hash("minecraft:beef")
+    let steak: u64 = mrcp_t_hash("minecraft:cooked_beef")
+    let stone: u64 = mrcp_t_hash("minecraft:stone")
+    let slab: u64 = mrcp_t_hash("minecraft:stone_slab")
+    let tmpl: u64 = mrcp_t_hash("minecraft:netherite_upgrade_smithing_template")
+    let d_sword: u64 = mrcp_t_hash("minecraft:diamond_sword")
+    let n_ingot: u64 = mrcp_t_hash("minecraft:netherite_ingot")
+    let n_sword: u64 = mrcp_t_hash("minecraft:netherite_sword")
+    let milk: u64 = mrcp_t_hash("minecraft:milk_bucket")
+    let bucket: u64 = mrcp_t_hash("minecraft:bucket")
+    let cake: u64 = mrcp_t_hash("minecraft:cake")
+    let oak_log: u64 = mrcp_t_hash("minecraft:oak_log")
+
+    let tags: TagStore = TagStore.new()
+    TagStore.add_member(mut tags, t_planks, oak)
+    TagStore.add_member(mut tags, t_planks, birch)
+    TagStore.build(mut tags)
+
+    let b: MrcpBuilder = MrcpBuilder.new()
+
+    // 0: Shaped (stick from 2 #planks vertically, padded in 3x3).
+    let stick_pat: ShapedPattern = shaped_pattern_trim_tagged(3u8, 3u8, [
+        0u64, 0u64, t_planks,
+        0u64, 0u64, t_planks,
+        0u64, 0u64, 0u64,
+    ], (1u16 << 2u16) | (1u16 << 5u16), true)
+    let r_shaped: u32 = MrcpBuilder.add_shaped(mut b, 100u32, stick_pat, [Output.guaranteed(stick, 4i64)], "minecraft:stick")
+    assert r_shaped == 0u32
+
+    // 1: Shapeless (oak planks from oak log).
+    let r_shapeless: u32 = MrcpBuilder.add_shapeless(
+        mut b, 101u32, [Ingredient.item(oak_log, 1i64)], [Output.guaranteed(oak, 4i64)], "minecraft:oak_planks",
+    )
+    assert r_shapeless == 1u32
+
+    // 2: Smelting (raw iron -> iron, 200t, 0.7 XP).
+    let r_smelt: u32 = MrcpBuilder.add_cooking(
+        mut b, 102u32, MRCP_TYPE_SMELTING, Ingredient.item(raw_iron, 1i64), Output.guaranteed(iron, 1i64),
+        200u32, 700u32, "minecraft:iron_ingot_from_smelting",
+    )
+
+    // 3: Blasting (raw iron -> iron, 100t, 0.7 XP).
+    let r_blast: u32 = MrcpBuilder.add_cooking(
+        mut b, 103u32, MRCP_TYPE_BLASTING, Ingredient.item(raw_iron, 1i64), Output.guaranteed(iron, 1i64),
+        100u32, 700u32, "minecraft:iron_ingot_from_blasting",
+    )
+
+    // 4: Smoking (beef -> steak, 100t, 0.35 XP).
+    let r_smoke: u32 = MrcpBuilder.add_cooking(
+        mut b, 104u32, MRCP_TYPE_SMOKING, Ingredient.item(beef, 1i64), Output.guaranteed(steak, 1i64),
+        100u32, 350u32, "minecraft:cooked_beef_from_smoking",
+    )
+
+    // 5: Campfire (beef -> steak, 600t, 0.35 XP).
+    let r_camp: u32 = MrcpBuilder.add_cooking(
+        mut b, 105u32, MRCP_TYPE_CAMPFIRE, Ingredient.item(beef, 1i64), Output.guaranteed(steak, 1i64),
+        600u32, 350u32, "minecraft:cooked_beef_from_campfire",
+    )
+
+    // 6: Stonecutting (stone -> 2 stone slab).
+    let r_cut: u32 = MrcpBuilder.add_stonecutting(
+        mut b, 106u32, Ingredient.item(stone, 1i64), Output.guaranteed(slab, 2i64), "minecraft:stone_slab_from_stonecutting",
+    )
+
+    // 7: Smithing (template + diamond sword + netherite ingot -> netherite sword).
+    let r_smith: u32 = MrcpBuilder.add_smithing(
+        mut b, 107u32,
+        Ingredient.item(tmpl, 1i64), Ingredient.item(d_sword, 1i64), Ingredient.item(n_ingot, 1i64),
+        Output.guaranteed(n_sword, 1i64), "minecraft:netherite_sword_smithing",
+    )
+
+    // 8: Raw recipe with remaining_item, negative priority, negative energy_cost, UTF-8 name.
+    let cake_in: [MrcpIngredient; 1] = [MrcpIngredient {
+        key_or_tag: milk, count: 1i64, is_tag: false, match_meta: true, reusable: false,
+        slot_idx: 0u8, remaining_item: bucket,
+    }]
+    let r_cake: u32 = MrcpBuilder.add_recipe_raw(
+        mut b, 108u32, MRCP_TYPE_SHAPED, MRCP_MACHINE_CRAFTING, 0u32, -12345i64, -77i16,
+        0u32, 0xCAFEu64, cake_in, [Output.chance(cake, 1i64, 7500u16)], "caf\u{00E9}:cake",
+    )
+    assert r_cake == 8u32
+    // Non-shaped recipe rejects pattern attachment.
+    assert !MrcpBuilder.set_recipe_pattern(mut b, r_smelt, stick_pat)
+
+    // 9: Higher-priority alternate iron recipe to test priority DESC ordering in by_output CSR.
+    let r_iron_hi: u32 = MrcpBuilder.add_recipe(
+        mut b, 999u32, MRCP_TYPE_PROCESSING, MRCP_MACHINE_PROCESSING, 40u32, 8000i64, 50i16,
+        0u32, 0u64, [Ingredient.item(raw_iron, 1i64)], [Output.guaranteed(iron, 2i64)], "hi_iron",
+    )
+
+    let blob: Vec<u8> = MrcpBuilder.finish_with_tags(move b, tags)
+    let raw: [u8] = blob.view_of()
+    assert raw.len() % MRCP_ALIGN_BYTES == 0u64
+    // Magic bytes are literal ASCII "MRC2", version is 2, offset 8 is recipe_count.
+    assert raw[0u64] == 'M' && raw[1u64] == 'R' && raw[2u64] == 'C' && raw[3u64] == '2'
+    assert std.bytes.load_u32_le(raw, 0u64) == MRCP_MAGIC
+    assert std.bytes.load_u32_le(raw, 4u64) == MRCP_VERSION
+    assert std.bytes.load_u32_le(raw, 8u64) == 10u32
+
+    let .Ok(view) = MrcpView.open(raw) else {
+        assert false
+        return
+    }
+    assert MrcpView.recipe_count(view) == 10u32
+    assert MrcpView.pattern_count(view) == 1u32
+    assert MrcpView.total_bytes(view) == raw.len()
+
+    // Check shaped pattern round-trip and live matching.
+    let .Some(got_pat) = MrcpView.recipe_pattern(view, raw, r_shaped) else {
+        assert false
+        return
+    }
+    assert got_pat == stick_pat
+    assert MrcpView.recipe_pattern(view, raw, r_shapeless).is_none()
+
+    // Check signed fields, remaining_item, and UTF-8 name.
+    let .Some(rec_cake) = MrcpView.recipe_at(view, raw, r_cake) else {
+        assert false
+        return
+    }
+    assert rec_cake.priority == -77i16 && rec_cake.energy_cost == -12345i64 && rec_cake.cat_hash == 0xCAFEu64
+    assert std.bytes.eq(MrcpView.recipe_name_bytes(view, raw, r_cake), "caf\u{00E9}:cake")
+    let .Some(ing_milk) = MrcpView.ingredient_at(view, raw, rec_cake.in_off) else {
+        assert false
+        return
+    }
+    assert ing_milk.remaining_item == bucket && ing_milk.match_meta && !ing_milk.is_tag && ing_milk.slot_idx == 0u8
+    let .Some(out_cake) = MrcpView.output_at(view, raw, rec_cake.out_off) else {
+        assert false
+        return
+    }
+    assert out_cake.chance_bps == 7500u16
+
+    // Check by_output CSR ordering for iron: priority 50 (r_iron_hi), then id 102 (r_smelt), then id 103 (r_blast).
+    let iron_out: MrcpRange = MrcpView.recipes_for_output(view, raw, iron)
+    assert iron_out.count == 3u32
+    assert MrcpRange.get(iron_out, raw, 0u32) == .Some(r_iron_hi)
+    assert MrcpRange.get(iron_out, raw, 1u32) == .Some(r_smelt)
+    assert MrcpRange.get(iron_out, raw, 2u32) == .Some(r_blast)
+    assert MrcpRange.get(iron_out, raw, 3u32).is_none()
+
+    // Tag-expanded by_input CSR: concrete birch_planks matches shaped stick recipe!
+    let birch_uses: MrcpRange = MrcpView.uses_for_input(view, raw, birch)
+    assert birch_uses.count == 1u32
+    assert MrcpRange.get(birch_uses, raw, 0u32) == .Some(r_shaped)
+    let raw_iron_uses: MrcpRange = MrcpView.uses_for_input(view, raw, raw_iron)
+    assert raw_iron_uses.count == 3u32
+
+    // Zero-allocation open + lookup budget proof.
+    let scratch: [u32; 8] = [0u32; 8]
+    let (co, ci, cm, cp) = zero_alloc_mrcp_open_and_lookup(raw, iron, raw_iron, 0xDEADu64, mut scratch)
+    assert co == 3u32 && ci == 3u32 && cm == 0u32 && cp == 3u32
+    assert scratch[0u64] == r_smelt && scratch[1u64] == r_blast && scratch[2u64] == r_iron_hi
+
+    // Zero-allocation MrcpCsrView lookup proof.
+    let .Ok(csr) = MrcpCsrView.open(raw) else {
+        assert false
+        return
+    }
+    let (lo, li, lm) = zero_alloc_csr_view_lookup(csr, steak, birch, 0xBEEFu64)
+    assert lo == 2u64 && li == 1u64 && lm == 0u64
+    let steak_recipes: [u32] = MrcpCsrView.recipes_for_output(csr, steak)
+    assert steak_recipes[0u64] == r_smoke && steak_recipes[1u64] == r_camp
+
+    // Load directly into RecipeIndex and verify every vanilla station + search + RecipeIndex round-trip.
+    let .Ok(idx) = mrcp_load(raw) else {
+        assert false
+        return
+    }
+    assert RecipeIndex.recipe_count(idx) == 10u32
+    assert idx.recipes[r_shaped.to_u64()].kind == RecipeKind.Shaped
+    assert idx.recipes[r_shapeless.to_u64()].kind == RecipeKind.Shapeless
+    assert idx.recipes[r_smelt.to_u64()].kind == RecipeKind.Smelting
+    assert idx.recipes[r_blast.to_u64()].kind == RecipeKind.Smelting
+    assert idx.recipes[r_smoke.to_u64()].kind == RecipeKind.Smelting
+    assert idx.recipes[r_camp.to_u64()].kind == RecipeKind.Smelting
+    assert idx.recipes[r_cut.to_u64()].kind == RecipeKind.Custom
+    assert idx.recipes[r_smith.to_u64()].kind == RecipeKind.Smithing
+    assert idx.recipes[r_smelt.to_u64()].machine_type == MRCP_MACHINE_FURNACE
+    assert idx.recipes[r_blast.to_u64()].machine_type == MRCP_MACHINE_BLAST_FURNACE
+    assert idx.recipes[r_smoke.to_u64()].machine_type == MRCP_MACHINE_SMOKER
+    assert idx.recipes[r_camp.to_u64()].machine_type == MRCP_MACHINE_CAMPFIRE
+    assert idx.recipes[r_cut.to_u64()].machine_type == MRCP_MACHINE_STONECUTTER
+    assert idx.recipes[r_smith.to_u64()].machine_type == MRCP_MACHINE_SMITHING
+    assert idx.recipes[r_cake.to_u64()].priority == -77i16
+    assert idx.recipes[r_cake.to_u64()].energy_cost == -12345i64
+
+    let out_buf: Vec<u32> = Vec.new<u32>()
+    assert RecipeIndex.recipes_producing(idx, iron, mut out_buf) == 3u32
+    assert out_buf[0u64] == r_iron_hi && out_buf[1u64] == r_smelt && out_buf[2u64] == r_blast
+    assert RecipeIndex.recipes_using(idx, birch, tags, mut out_buf) == 1u32
+    assert out_buf[0u64] == r_shaped
+    assert RecipeIndex.recipes_for_machine(idx, MRCP_MACHINE_BLAST_FURNACE, mut out_buf) == 1u32
+    assert out_buf[0u64] == r_blast
+    assert RecipeIndex.search(idx, "netherite", mut out_buf) == 1u32
+    assert out_buf[0u64] == r_smith
+
+    // Deterministic re-encode from RecipeIndex (without tags).
+    let b2: MrcpBuilder = MrcpBuilder.from_recipe_index(idx)
+    let blob2: Vec<u8> = MrcpBuilder.finish(move b2)
+    let .Ok(idx2) = mrcp_load(blob2.view_of()) else {
+        assert false
+        return
+    }
+    assert RecipeIndex.recipe_count(idx2) == 10u32
+    assert idx2.recipes[r_cake.to_u64()].priority == -77i16
+}
+
+test "mrcp_v2_tamper_truncation_and_structural_rejection" {
+    let coal: u64 = mrcp_t_hash("minecraft:coal")
+    let stick: u64 = mrcp_t_hash("minecraft:stick")
+    let torch: u64 = mrcp_t_hash("minecraft:torch")
+    let iron: u64 = mrcp_t_hash("minecraft:iron_ingot")
+
+    let b: MrcpBuilder = MrcpBuilder.new()
+    let pat: ShapedPattern = shaped_pattern_trim(1u8, 2u8, [coal, stick])
+    let _: u32 = MrcpBuilder.add_shaped(mut b, 1u32, pat, [Output.guaranteed(torch, 4i64)], "torch")
+    let _: u32 = MrcpBuilder.add_shapeless(
+        mut b, 2u32, [Ingredient.item(iron, 1i64)], [Output.guaranteed(torch, 1i64)], "alt_torch",
+    )
+    let good: Vec<u8> = MrcpBuilder.finish(move b)
+    let total: u64 = good.len()
+
+    // 1. Every strict prefix is rejected as Truncated (including empty and partial header).
+    let cut: u64 = 0u64
+    while cut < total {
+        let res: Result<MrcpView, MrcpError> = MrcpView.open(good.view_of()[0u64..cut])
+        assert res is .Err(MrcpError.Truncated)
+        if cut < 16u64 || cut > 120u64 {
+            cut += 1u64
+        } else {
+            cut += 17u64
+        }
+    }
+
+    // 2. Trailing byte rejected.
+    let trailing: Vec<u8> = good.clone()
+    trailing.push(0u8)
+    assert MrcpView.open(trailing.view_of()) is .Err(MrcpError.TrailingBytes)
+
+    // 3. Bad magic and bad version rejected.
+    let bad_magic: Vec<u8> = good.clone()
+    bad_magic[3u64] = '1'
+    assert MrcpView.open(bad_magic.view_of()) is .Err(MrcpError.BadMagic)
+
+    let bad_ver: Vec<u8> = good.clone()
+    mrcp_t_put_u32(mut bad_ver, 4u64, 3u32)
+    assert MrcpView.open(bad_ver.view_of()) is .Err(MrcpError.BadVersion)
+
+    // 4. Single-bit flip in header flags/reserved -> MalformedHeader; in payload/digest -> DigestMismatch.
+    let bad_flags: Vec<u8> = good.clone()
+    mrcp_t_put_u32(mut bad_flags, 12u64, 3u32)
+    assert MrcpView.open(bad_flags.view_of()) is .Err(MrcpError.MalformedHeader)
+
+    let bad_res: Vec<u8> = good.clone()
+    bad_res[84u64] = 1u8
+    assert MrcpView.open(bad_res.view_of()) is .Err(MrcpError.MalformedHeader)
+
+    let tam: Vec<u8> = good.clone()
+    let flip_pos: u64 = 96u64
+    while flip_pos < total {
+        tam[flip_pos] = tam[flip_pos] ^ 0x01u8
+        assert MrcpView.open(tam.view_of()) is .Err(MrcpError.DigestMismatch)
+        tam[flip_pos] = tam[flip_pos] ^ 0x01u8
+        flip_pos += 37u64
+    }
+
+    // 5. Structural checks reject forged signed blobs (re-signed with valid BLAKE3).
+    let recipes_off: u64 = std.bytes.load_u32_le(good.view_of(), 32u64).to_u64()
+    let ings_off: u64 = std.bytes.load_u32_le(good.view_of(), 36u64).to_u64()
+    let outs_off: u64 = std.bytes.load_u32_le(good.view_of(), 40u64).to_u64()
+    let pats_off: u64 = std.bytes.load_u32_le(good.view_of(), 44u64).to_u64()
+    let names_off: u64 = std.bytes.load_u32_le(good.view_of(), 52u64).to_u64()
+    let out_csr_off: u64 = std.bytes.load_u32_le(good.view_of(), 68u64).to_u64()
+    let in_csr_off: u64 = std.bytes.load_u32_le(good.view_of(), 80u64).to_u64()
+
+    // Overlapping recipes_off and ings_off.
+    let ov: Vec<u8> = good.clone()
+    mrcp_t_put_u32(mut ov, 36u64, recipes_off.to_u32())
+    mrcp_t_resign(mut ov)
+    assert MrcpView.open(ov.view_of()) is .Err(MrcpError.TableOutOfBounds)
+
+    // Unaligned recipes_off.
+    let unal: Vec<u8> = good.clone()
+    mrcp_t_put_u32(mut unal, 32u64, (recipes_off + 8u64).to_u32())
+    mrcp_t_resign(mut unal)
+    assert MrcpView.open(unal.view_of()) is .Err(MrcpError.TableOutOfBounds)
+
+    // Overflowing recipe_count.
+    let oom: Vec<u8> = good.clone()
+    mrcp_t_put_u32(mut oom, 8u64, 0x7FFF_FFFFu32)
+    mrcp_t_resign(mut oom)
+    assert MrcpView.open(oom.view_of()) is .Err(MrcpError.TableOutOfBounds)
+
+    // Invalid UTF-8 in name pool.
+    let bad_utf8: Vec<u8> = good.clone()
+    bad_utf8[names_off] = 0xFFu8
+    mrcp_t_resign(mut bad_utf8)
+    assert MrcpView.open(bad_utf8.view_of()) is .Err(MrcpError.InvalidUtf8)
+
+    // Unknown recipe_type.
+    let bad_rt: Vec<u8> = good.clone()
+    bad_rt[recipes_off + 14u64] = 99u8
+    mrcp_t_resign(mut bad_rt)
+    assert MrcpView.open(bad_rt.view_of()) is .Err(MrcpError.InvalidRecord)
+
+    // Negative ingredient count.
+    let neg_in: Vec<u8> = good.clone()
+    mrcp_t_put_u64(mut neg_in, ings_off + 8u64, 0xFFFF_FFFF_FFFF_FFFFu64)
+    mrcp_t_resign(mut neg_in)
+    assert MrcpView.open(neg_in.view_of()) is .Err(MrcpError.InvalidRecord)
+
+    // Output chance_bps > 10000.
+    let bad_bps: Vec<u8> = good.clone()
+    bad_bps[outs_off + 16u64] = 0x11u8
+    bad_bps[outs_off + 17u64] = 0x27u8
+    mrcp_t_resign(mut bad_bps)
+    assert MrcpView.open(bad_bps.view_of()) is .Err(MrcpError.InvalidRecord)
+
+    // Invalid pattern dimension (4x1) and stray tag bit on empty trailing cell.
+    let bad_pdim: Vec<u8> = good.clone()
+    bad_pdim[pats_off] = 4u8
+    mrcp_t_resign(mut bad_pdim)
+    assert MrcpView.open(bad_pdim.view_of()) is .Err(MrcpError.InvalidPattern)
+
+    let bad_pmask: Vec<u8> = good.clone()
+    bad_pmask[pats_off + 4u64] = 0x04u8
+    mrcp_t_resign(mut bad_pmask)
+    assert MrcpView.open(bad_pmask.view_of()) is .Err(MrcpError.InvalidPattern)
+
+    // Out-of-order by_output CSR posting list (swap recipe 0 and recipe 1 for torch).
+    let bad_ocsr: Vec<u8> = good.clone()
+    let ovals_off: u64 = out_csr_off + 8u64 + 8u64
+    let v0: u32 = std.bytes.load_u32_le(bad_ocsr.view_of(), ovals_off)
+    let v1: u32 = std.bytes.load_u32_le(bad_ocsr.view_of(), ovals_off + 4u64)
+    mrcp_t_put_u32(mut bad_ocsr, ovals_off, v1)
+    mrcp_t_put_u32(mut bad_ocsr, ovals_off + 4u64, v0)
+    mrcp_t_resign(mut bad_ocsr)
+    assert MrcpView.open(bad_ocsr.view_of()) is .Err(MrcpError.InvalidCsr)
+
+    // Unsorted by_input CSR keys (3 keys: swap key 0 and key 1).
+    let bad_icsr: Vec<u8> = good.clone()
+    let k0: u64 = std.bytes.load_u64_le(bad_icsr.view_of(), in_csr_off)
+    let k1: u64 = std.bytes.load_u64_le(bad_icsr.view_of(), in_csr_off + 8u64)
+    mrcp_t_put_u64(mut bad_icsr, in_csr_off, k1)
+    mrcp_t_put_u64(mut bad_icsr, in_csr_off + 8u64, k0)
+    mrcp_t_resign(mut bad_icsr)
+    assert MrcpView.open(bad_icsr.view_of()) is .Err(MrcpError.InvalidCsr)
+
+    // Mismatched short buffer passed to MrcpView accessors never traps.
+    let .Ok(gv) = MrcpView.open(good.view_of()) else {
+        assert false
+        return
+    }
+    let tiny: [u8; 4] = [0u8; 4]
+    assert MrcpView.recipes_for_output(gv, tiny, torch).is_empty()
+    assert MrcpView.recipe_at(gv, tiny, 0u32).is_none()
+    assert MrcpView.recipe_name_bytes(gv, tiny, 0u32).len() == 0u64
+    let dst: RecipeIndex = RecipeIndex.new()
+    assert MrcpView.load_into(gv, tiny, mut dst) is .Err(MrcpError.Truncated)
+    assert MrcpView.to_csr_view(gv, tiny) is .Err(MrcpError.Truncated)
+
+    // Mid-codepoint UTF-8 name slice rejected even when overall name pool is valid UTF-8.
+    let bu: MrcpBuilder = MrcpBuilder.new()
+    let _: u32 = MrcpBuilder.add_shapeless(
+        mut bu, 1u32, [Ingredient.item(coal, 1i64)], [Output.guaranteed(torch, 1i64)], "aéb",
+    )
+    let ublob: Vec<u8> = MrcpBuilder.finish(move bu)
+    let urec_off: u64 = std.bytes.load_u32_le(ublob.view_of(), 32u64).to_u64()
+    // "a\u{00E9}b" is 4 bytes: [0x61, 0xC3, 0xA9, 0x62]. Slice len 2 splits inside the 2-byte char.
+    mrcp_t_put_u32(mut ublob, urec_off + 52u64, 2u32)
+    mrcp_t_resign(mut ublob)
+    assert MrcpView.open(ublob.view_of()) is .Err(MrcpError.InvalidUtf8)
+}

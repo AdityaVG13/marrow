@@ -1,0 +1,859 @@
+namespace save
+
+// Persistent `(namespace:path <-> def_id)` registry remap tables encoded in `MTLV`.
+//
+// Stored per world at `<world>/data/marrow/registry_remap.msav`. Preserves previously
+// assigned numeric IDs across mod additions, removals, and load-order changes, marks
+// removed entries as tombstoned (never reused unless explicitly compacted), and bounds
+// fresh ID allocation to each registry's inclusive `min_id..=max_id` range (including
+// Minecraft `1.7.10` numeric block `176..=4095` and item `4096..=31999` tables).
+
+/// Schema version written into `MTLV` headers of `registry_remap.msav` files.
+pub const REMAP_SCHEMA_VERSION: u16 = 1u16
+
+/// Canonical filename for a world's persisted registry remap table.
+pub const REMAP_FILE_NAME: str = "registry_remap.msav"
+
+/// Relative path inside `<world>/` for the persisted registry remap table.
+pub const REMAP_REL_PATH: str = "data/marrow/registry_remap.msav"
+
+/// Number of built-in registry kinds tracked by `DefIdRemap`.
+pub const REMAP_KIND_COUNT: u64 = 5u64
+
+/// First modded block ID in Minecraft `1.7.10` (vanilla occupies `0..=175`).
+pub const MC17_BLOCK_ID_MIN: u32 = 176u32
+
+/// Last valid block ID in Minecraft `1.7.10` (`4096` total slots `0..=4095`).
+pub const MC17_BLOCK_ID_MAX: u32 = 4095u32
+
+/// First modded item ID in Minecraft `1.7.10`.
+pub const MC17_ITEM_ID_MIN: u32 = 4096u32
+
+/// Last valid item ID in Minecraft `1.7.10` (`32000` total slots `0..=31999`).
+pub const MC17_ITEM_ID_MAX: u32 = 31999u32
+
+/// First modded fluid ID in `WorldIdMap17` (vanilla water/lava reserve `0..=1`).
+pub const MC17_FLUID_ID_MIN: u32 = 2u32
+
+/// Last modded fluid ID in `WorldIdMap17`.
+pub const MC17_FLUID_ID_MAX: u32 = 65535u32
+
+/// First modded entity ID in `WorldIdMap17`.
+pub const MC17_ENTITY_ID_MIN: u32 = 200u32
+
+/// Last modded entity ID in `WorldIdMap17`.
+pub const MC17_ENTITY_ID_MAX: u32 = 65535u32
+
+/// First modded biome ID in `WorldIdMap17` (vanilla occupies `0..=39`).
+pub const MC17_BIOME_ID_MIN: u32 = 40u32
+
+/// Last base modded biome ID in `WorldIdMap17` (mutated biomes occupy `128..=255`).
+pub const MC17_BIOME_ID_MAX: u32 = 127u32
+
+priv const REMAP_TAG_BLOCKS: u16 = 1u16
+priv const REMAP_TAG_ITEMS: u16 = 2u16
+priv const REMAP_TAG_FLUIDS: u16 = 3u16
+priv const REMAP_TAG_ENTITIES: u16 = 4u16
+priv const REMAP_TAG_BIOMES: u16 = 5u16
+
+priv const TBL_TAG_MIN_ID: u16 = 1u16
+priv const TBL_TAG_MAX_ID: u16 = 2u16
+priv const TBL_TAG_NEXT_CANDIDATE: u16 = 3u16
+priv const TBL_TAG_ENTRY: u16 = 4u16
+
+priv const ENT_TAG_NAME: u16 = 1u16
+priv const ENT_TAG_ID: u16 = 2u16
+priv const ENT_TAG_TOMBSTONED: u16 = 3u16
+
+/// Registry category stored inside a `DefIdRemap`.
+@derive(Copy, Eq)
+pub enum RemapKind {
+    /// Block definitions (for example `enderio:alloy_smelter`).
+    Block,
+    /// Item definitions.
+    Item,
+    /// Fluid definitions.
+    Fluid,
+    /// Entity type definitions.
+    Entity,
+    /// Biome definitions.
+    Biome,
+}
+
+/// Counts reported when reconciling a registry against the currently loaded `namespace:path` keys.
+@derive(Copy, Eq)
+pub struct RemapDiff {
+    /// Definitions that retained their previously assigned ID (including resurrected tombstones).
+    pub preserved: u32,
+    /// New definitions assigned a fresh ID from `min_id..=max_id`.
+    pub added: u32,
+    /// Previously active definitions absent from the new load (now tombstoned).
+    pub missing: u32,
+    /// New definitions that could not be assigned an ID because `min_id..=max_id` was full.
+    pub overflow: u32,
+}
+
+/// Returns a `RemapDiff` with all counters initialized to zero.
+pub fn RemapDiff.empty() -> RemapDiff {
+    RemapDiff {
+        preserved: 0u32,
+        added: 0u32,
+        missing: 0u32,
+        overflow: 0u32,
+    }
+}
+
+/// Returns the element-wise sum of `a` and `b`.
+pub fn RemapDiff.add(a: RemapDiff, b: RemapDiff) -> RemapDiff {
+    RemapDiff {
+        preserved: a.preserved + b.preserved,
+        added: a.added + b.added,
+        missing: a.missing + b.missing,
+        overflow: a.overflow + b.overflow,
+    }
+}
+
+/// Bidirectional `(namespace:path <-> def_id)` table for a single registry kind.
+///
+/// Uses Structure-of-Arrays storage backed by hash maps for `O(1)` forward and reverse
+/// lookups. Tombstoned entries stay indexed until `compact` is explicitly called so
+/// removed mod IDs are never silently reused and are restored if the mod returns.
+pub struct DefIdTable {
+    priv min_id: u32,
+    priv max_id: u32,
+    priv next_candidate: u32,
+    priv names: Vec<str>,
+    priv ids: Vec<u32>,
+    priv tombstoned: Vec<bool>,
+    priv name_to_idx: Map<str, u32>,
+    priv id_to_idx: Map<u32, u32>,
+}
+
+/// Persistent five-registry `(namespace:path <-> def_id)` map for a single world save.
+pub struct DefIdRemap {
+    priv blocks: DefIdTable,
+    priv items: DefIdTable,
+    priv fluids: DefIdTable,
+    priv entities: DefIdTable,
+    priv biomes: DefIdTable,
+}
+
+/// Minecraft `1.7.10` numeric registry ID map built on `DefIdRemap`.
+///
+/// Enforces modded block IDs in `176..=4095` and modded item IDs in `4096..=31999`,
+/// matching vanilla `1.7.10`'s `4096`-block and `32000`-item numeric ID spaces.
+pub struct WorldIdMap17 {
+    /// Underlying five-registry `DefIdRemap`.
+    pub remap: DefIdRemap,
+}
+
+/// Builds `<world_dir>/data/marrow/registry_remap.msav`, stripping any trailing slash
+/// or backslash on `world_dir`. Returns `"data/marrow/registry_remap.msav"` when
+/// `world_dir` is empty.
+pub fn build_remap_path(world_dir: str) -> str {
+    ws_join_world_rel_path(world_dir, REMAP_REL_PATH)
+}
+
+/// Creates an empty `DefIdTable` allocating fresh IDs inside `min_id..=max_id`.
+///
+/// If `min_id > max_id`, clamps `max_id` up to `min_id` so the range invariant holds.
+pub fn DefIdTable.new(min_id: u32, max_id: u32) -> DefIdTable {
+    let hi: u32 = if max_id < min_id { min_id } else { max_id }
+    DefIdTable {
+        min_id: min_id,
+        max_id: hi,
+        next_candidate: min_id,
+        names: Vec.new<str>(),
+        ids: Vec.new<u32>(),
+        tombstoned: Vec.new<bool>(),
+        name_to_idx: Map.new<str, u32>(),
+        id_to_idx: Map.new<u32, u32>(),
+    }
+}
+
+/// Returns the inclusive lower bound of fresh ID allocation.
+pub fn DefIdTable.min_id(t: DefIdTable) -> u32 {
+    t.min_id
+}
+
+/// Returns the inclusive upper bound of fresh ID allocation.
+pub fn DefIdTable.max_id(t: DefIdTable) -> u32 {
+    t.max_id
+}
+
+/// Updates the inclusive fresh-ID allocation range. Returns `false` if `min_id > max_id`.
+pub fn DefIdTable.set_range(mut t: DefIdTable, min_id: u32, max_id: u32) -> bool {
+    if min_id > max_id {
+        return false
+    }
+    t.min_id = min_id
+    t.max_id = max_id
+    if t.next_candidate < min_id || t.next_candidate > max_id {
+        t.next_candidate = min_id
+    }
+    true
+}
+
+/// Returns the active numeric ID assigned to `name`, or `.None` if absent or tombstoned.
+pub fn DefIdTable.id_of(t: DefIdTable, name: str) -> Option<u32> {
+    match t.name_to_idx.lookup_str(name) {
+        .Some(idx) => {
+            let i: u64 = idx.to_u64()
+            if t.tombstoned[i] { .None } else { .Some(t.ids[i]) }
+        },
+        .None => .None,
+    }
+}
+
+/// Returns the numeric ID assigned to `name` even if the entry is currently tombstoned.
+pub fn DefIdTable.id_of_including_tombstone(t: DefIdTable, name: str) -> Option<u32> {
+    match t.name_to_idx.lookup_str(name) {
+        .Some(idx) => .Some(t.ids[idx.to_u64()]),
+        .None => .None,
+    }
+}
+
+/// Returns the active `namespace:path` name assigned to `id`, or `.None` if absent or tombstoned.
+pub fn DefIdTable.name_of(t: DefIdTable, id: u32) -> Option<str> {
+    match t.id_to_idx.lookup(id) {
+        .Some(idx) => {
+            let i: u64 = idx.to_u64()
+            if t.tombstoned[i] { .None } else { .Some(t.names[i].clone()) }
+        },
+        .None => .None,
+    }
+}
+
+/// Returns the `namespace:path` name assigned to `id` even if currently tombstoned.
+pub fn DefIdTable.name_of_including_tombstone(t: DefIdTable, id: u32) -> Option<str> {
+    match t.id_to_idx.lookup(id) {
+        .Some(idx) => .Some(t.names[idx.to_u64()].clone()),
+        .None => .None,
+    }
+}
+
+/// Returns `true` when `id` is currently reserved by a tombstoned entry.
+pub fn DefIdTable.is_tombstoned(t: DefIdTable, id: u32) -> bool {
+    match t.id_to_idx.lookup(id) {
+        .Some(idx) => t.tombstoned[idx.to_u64()],
+        .None => false,
+    }
+}
+
+/// Returns the number of currently active (non-tombstoned) entries.
+pub fn DefIdTable.active_count(t: DefIdTable) -> u32 {
+    let count: u32 = 0u32
+    let i: u64 = 0u64
+    let n: u64 = t.tombstoned.len()
+    while i < n {
+        if !t.tombstoned[i] {
+            count += 1u32
+        }
+        i += 1u64
+    }
+    count
+}
+
+/// Returns the number of tombstoned entries held against ID reuse.
+pub fn DefIdTable.tombstone_count(t: DefIdTable) -> u32 {
+    t.ids.len().to_u32() - DefIdTable.active_count(t)
+}
+
+priv fn remap_alloc_id(mut t: DefIdTable) -> Option<u32> {
+    let lo: u64 = t.min_id.to_u64()
+    let hi: u64 = t.max_id.to_u64()
+    let start: u64 = if t.next_candidate >= t.min_id && t.next_candidate <= t.max_id {
+        t.next_candidate.to_u64()
+    } else {
+        lo
+    }
+    let cur: u64 = start
+    while cur <= hi {
+        let cand: u32 = cur.to_u32()
+        if !t.id_to_idx.contains(cand) {
+            t.next_candidate = if cur < hi { (cur + 1u64).to_u32() } else { t.min_id }
+            return .Some(cand)
+        }
+        cur += 1u64
+    }
+    cur = lo
+    while cur < start {
+        let cand: u32 = cur.to_u32()
+        if !t.id_to_idx.contains(cand) {
+            t.next_candidate = if cur < hi { (cur + 1u64).to_u32() } else { t.min_id }
+            return .Some(cand)
+        }
+        cur += 1u64
+    }
+    .None
+}
+
+priv fn remap_insert_raw(mut t: DefIdTable, move name: str, id: u32, tomb: bool) -> bool {
+    if name.len() == 0u64 {
+        return false
+    }
+    if t.name_to_idx.contains_str(name) || t.id_to_idx.contains(id) {
+        return false
+    }
+    let idx: u32 = t.ids.len().to_u32()
+    t.name_to_idx.insert_str_view(name, idx)
+    t.id_to_idx.insert(id, idx)
+    t.names.push(move name)
+    t.ids.push(id)
+    t.tombstoned.push(tomb)
+    true
+}
+
+/// Reconciles `t` against the currently loaded `active_names`.
+///
+/// Every previously known definition keeps its exact ID (tombstoned definitions that
+/// reappear are resurrected with their original ID and counted in `preserved`).
+/// Previously active definitions absent from `active_names` are marked tombstoned
+/// (`missing`) without freeing their IDs. Brand-new non-empty unique definitions are
+/// sorted lexicographically for deterministic load-order-independent assignment and
+/// given fresh IDs from `min_id..=max_id` (`added`, or `overflow` once full).
+pub fn DefIdTable.reconcile(mut t: DefIdTable, active_names: [str]) -> RemapDiff {
+    let orig_len: u64 = t.ids.len()
+    let seen: Vec<bool> = Vec.filled<bool>(orig_len, false)
+    let pending_add: Map<str, bool> = Map.new<str, bool>()
+    let add_indices: Vec<u64> = Vec.new<u64>()
+
+    let preserved: u32 = 0u32
+    let i: u64 = 0u64
+    let n_in: u64 = active_names.len()
+    while i < n_in {
+        let name_bytes: [u8] = active_names[i]
+        if name_bytes.len() > 0u64 {
+            match t.name_to_idx.lookup_str(active_names[i]) {
+                .Some(idx_u32) => {
+                    let idx: u64 = idx_u32.to_u64()
+                    if !seen[idx] {
+                        seen[idx] = true
+                        if t.tombstoned[idx] {
+                            t.tombstoned[idx] = false
+                        }
+                        preserved += 1u32
+                    }
+                },
+                .None => {
+                    if !pending_add.contains_str(active_names[i]) {
+                        pending_add.insert_str_view(active_names[i], true)
+                        add_indices.push(i)
+                    }
+                },
+            }
+        }
+        i += 1u64
+    }
+
+    let missing: u32 = 0u32
+    let j: u64 = 0u64
+    while j < orig_len {
+        if !seen[j] && !t.tombstoned[j] {
+            t.tombstoned[j] = true
+            missing += 1u32
+        }
+        j += 1u64
+    }
+
+    let n_add: u64 = add_indices.len()
+    if n_add > 1u64 {
+        let idx_slice: [u64] = add_indices.items.slice_mut(0u64, n_add)
+        std.slice.sort_by(mut idx_slice, |a: u64, b: u64| -> Ordering {
+            let sa: [u8] = active_names[a]
+            let sb: [u8] = active_names[b]
+            std.bytes.cmp(sa, sb)
+        })
+    }
+
+    let added: u32 = 0u32
+    let overflow: u32 = 0u32
+    let exhausted: bool = false
+    let k: u64 = 0u64
+    while k < n_add {
+        if exhausted {
+            overflow += 1u32
+        } else {
+            match remap_alloc_id(mut t) {
+                .Some(id) => {
+                    let owned: str = active_names[add_indices[k]].clone()
+                    let _ = remap_insert_raw(mut t, move owned, id, false)
+                    added += 1u32
+                },
+                .None => {
+                    exhausted = true
+                    overflow += 1u32
+                },
+            }
+        }
+        k += 1u64
+    }
+
+    RemapDiff {
+        preserved: preserved,
+        added: added,
+        missing: missing,
+        overflow: overflow,
+    }
+}
+
+/// Explicitly removes all tombstoned entries so their numeric IDs may be reused by
+/// future `reconcile` calls, while keeping every active entry's ID unchanged.
+///
+/// Returns the number of reclaimed tombstones.
+pub fn DefIdTable.compact(mut t: DefIdTable) -> u32 {
+    let n: u64 = t.ids.len()
+    let kept_names: Vec<str> = Vec.with_capacity<str>(n)
+    let kept_ids: Vec<u32> = Vec.with_capacity<u32>(n)
+    let kept_tombs: Vec<bool> = Vec.with_capacity<bool>(n)
+    let new_name_to_idx: Map<str, u32> = Map.new<str, u32>()
+    let new_id_to_idx: Map<u32, u32> = Map.new<u32, u32>()
+    let removed: u32 = 0u32
+    let i: u64 = 0u64
+    while i < n {
+        if t.tombstoned[i] {
+            removed += 1u32
+        } else {
+            let new_idx: u32 = kept_ids.len().to_u32()
+            let id: u32 = t.ids[i]
+            new_name_to_idx.insert_str_view(t.names[i], new_idx)
+            new_id_to_idx.insert(id, new_idx)
+            kept_names.push(t.names[i].clone())
+            kept_ids.push(id)
+            kept_tombs.push(false)
+        }
+        i += 1u64
+    }
+    t.names = move kept_names
+    t.ids = move kept_ids
+    t.tombstoned = move kept_tombs
+    t.name_to_idx = move new_name_to_idx
+    t.id_to_idx = move new_id_to_idx
+    if removed > 0u32 {
+        t.next_candidate = t.min_id
+    }
+    removed
+}
+
+priv fn remap_encode_table(mut w: SaveWriter, tag: u16, t: DefIdTable) {
+    w.begin_nested(tag)
+    w.put_u32(TBL_TAG_MIN_ID, t.min_id)
+    w.put_u32(TBL_TAG_MAX_ID, t.max_id)
+    w.put_u32(TBL_TAG_NEXT_CANDIDATE, t.next_candidate)
+    let n: u64 = t.ids.len()
+    let order: Vec<u64> = Vec.with_capacity<u64>(n)
+    let i: u64 = 0u64
+    while i < n {
+        order.push(i)
+        i += 1u64
+    }
+    if n > 1u64 {
+        let slice: [u64] = order.items.slice_mut(0u64, n)
+        std.slice.sort_by(mut slice, |a: u64, b: u64| -> Ordering {
+            if t.ids[a] < t.ids[b] {
+                Ordering.Less
+            } else if t.ids[a] > t.ids[b] {
+                Ordering.Greater
+            } else {
+                Ordering.Equal
+            }
+        })
+    }
+    i = 0u64
+    while i < n {
+        let idx: u64 = order[i]
+        w.begin_nested(TBL_TAG_ENTRY)
+        w.put_str(ENT_TAG_NAME, t.names[idx])
+        w.put_u32(ENT_TAG_ID, t.ids[idx])
+        if t.tombstoned[idx] {
+            w.put_bool(ENT_TAG_TOMBSTONED, true)
+        }
+        w.end_nested()
+        i += 1u64
+    }
+    w.end_nested()
+}
+
+priv fn remap_decode_table(r: SaveReader) -> Option<DefIdTable> {
+    let min_id: u32 = match r.get_optional_u32(TBL_TAG_MIN_ID) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let max_id: u32 = match r.get_optional_u32(TBL_TAG_MAX_ID) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if min_id > max_id {
+        return .None
+    }
+    let t: DefIdTable = DefIdTable.new(min_id, max_id)
+    match r.get_optional_u32(TBL_TAG_NEXT_CANDIDATE) {
+        .Some(nc) => {
+            if nc >= min_id && nc <= max_id {
+                t.next_candidate = nc
+            }
+        },
+        .None => {},
+    }
+    let cur: SaveReader = r
+    cur.rewind()
+    while true {
+        match cur.next_field() {
+            .Some(f) => {
+                if f.tag == TBL_TAG_ENTRY {
+                    let sub: SaveReader = match cur.read_nested(f) {
+                        .Some(sr) => sr,
+                        .None => return .None,
+                    }
+                    let name: str = match sub.get_optional_str(ENT_TAG_NAME) {
+                        .Some(s) => move s,
+                        .None => return .None,
+                    }
+                    let id: u32 = match sub.get_optional_u32(ENT_TAG_ID) {
+                        .Some(v) => v,
+                        .None => return .None,
+                    }
+                    let tomb: bool = match sub.get_optional_bool(ENT_TAG_TOMBSTONED) {
+                        .Some(b) => b,
+                        .None => false,
+                    }
+                    if !remap_insert_raw(mut t, move name, id, tomb) {
+                        return .None
+                    }
+                } else {
+                    cur.skip_field(f)
+                }
+            },
+            .None => return .Some(move t),
+        }
+    }
+    .Some(move t)
+}
+
+/// Creates a new `DefIdRemap` with default `1..=u32::MAX` ranges for all five registries.
+pub fn DefIdRemap.new() -> DefIdRemap {
+    DefIdRemap {
+        blocks: DefIdTable.new(1u32, std.u32.MAX),
+        items: DefIdTable.new(1u32, std.u32.MAX),
+        fluids: DefIdTable.new(1u32, std.u32.MAX),
+        entities: DefIdTable.new(1u32, std.u32.MAX),
+        biomes: DefIdTable.new(1u32, std.u32.MAX),
+    }
+}
+
+/// Creates a new `DefIdRemap` preconfigured with Minecraft `1.7.10` numeric ID ranges.
+pub fn DefIdRemap.for_mc17() -> DefIdRemap {
+    DefIdRemap {
+        blocks: DefIdTable.new(MC17_BLOCK_ID_MIN, MC17_BLOCK_ID_MAX),
+        items: DefIdTable.new(MC17_ITEM_ID_MIN, MC17_ITEM_ID_MAX),
+        fluids: DefIdTable.new(MC17_FLUID_ID_MIN, MC17_FLUID_ID_MAX),
+        entities: DefIdTable.new(MC17_ENTITY_ID_MIN, MC17_ENTITY_ID_MAX),
+        biomes: DefIdTable.new(MC17_BIOME_ID_MIN, MC17_BIOME_ID_MAX),
+    }
+}
+
+/// Sets the inclusive `min_id..=max_id` allocation range for `kind`.
+/// Returns `false` if `min_id > max_id`.
+pub fn DefIdRemap.set_range(mut r: DefIdRemap, kind: RemapKind, min_id: u32, max_id: u32) -> bool {
+    match kind {
+        .Block => DefIdTable.set_range(mut r.blocks, min_id, max_id),
+        .Item => DefIdTable.set_range(mut r.items, min_id, max_id),
+        .Fluid => DefIdTable.set_range(mut r.fluids, min_id, max_id),
+        .Entity => DefIdTable.set_range(mut r.entities, min_id, max_id),
+        .Biome => DefIdTable.set_range(mut r.biomes, min_id, max_id),
+    }
+}
+
+/// Reconciles the `kind` registry against `active_names`.
+pub fn DefIdRemap.reconcile(mut r: DefIdRemap, kind: RemapKind, active_names: [str]) -> RemapDiff {
+    match kind {
+        .Block => DefIdTable.reconcile(mut r.blocks, active_names),
+        .Item => DefIdTable.reconcile(mut r.items, active_names),
+        .Fluid => DefIdTable.reconcile(mut r.fluids, active_names),
+        .Entity => DefIdTable.reconcile(mut r.entities, active_names),
+        .Biome => DefIdTable.reconcile(mut r.biomes, active_names),
+    }
+}
+
+/// Returns the active numeric ID assigned to `name` in `kind`, or `.None` if absent or tombstoned.
+pub fn DefIdRemap.id_of(r: DefIdRemap, kind: RemapKind, name: str) -> Option<u32> {
+    match kind {
+        .Block => DefIdTable.id_of(r.blocks, name),
+        .Item => DefIdTable.id_of(r.items, name),
+        .Fluid => DefIdTable.id_of(r.fluids, name),
+        .Entity => DefIdTable.id_of(r.entities, name),
+        .Biome => DefIdTable.id_of(r.biomes, name),
+    }
+}
+
+/// Returns the numeric ID assigned to `name` in `kind`, including tombstoned entries.
+pub fn DefIdRemap.id_of_including_tombstone(r: DefIdRemap, kind: RemapKind, name: str) -> Option<u32> {
+    match kind {
+        .Block => DefIdTable.id_of_including_tombstone(r.blocks, name),
+        .Item => DefIdTable.id_of_including_tombstone(r.items, name),
+        .Fluid => DefIdTable.id_of_including_tombstone(r.fluids, name),
+        .Entity => DefIdTable.id_of_including_tombstone(r.entities, name),
+        .Biome => DefIdTable.id_of_including_tombstone(r.biomes, name),
+    }
+}
+
+/// Returns the active `namespace:path` name assigned to `id` in `kind`, or `.None`.
+pub fn DefIdRemap.name_of(r: DefIdRemap, kind: RemapKind, id: u32) -> Option<str> {
+    match kind {
+        .Block => DefIdTable.name_of(r.blocks, id),
+        .Item => DefIdTable.name_of(r.items, id),
+        .Fluid => DefIdTable.name_of(r.fluids, id),
+        .Entity => DefIdTable.name_of(r.entities, id),
+        .Biome => DefIdTable.name_of(r.biomes, id),
+    }
+}
+
+/// Returns the `namespace:path` name assigned to `id` in `kind`, including tombstoned entries.
+pub fn DefIdRemap.name_of_including_tombstone(r: DefIdRemap, kind: RemapKind, id: u32) -> Option<str> {
+    match kind {
+        .Block => DefIdTable.name_of_including_tombstone(r.blocks, id),
+        .Item => DefIdTable.name_of_including_tombstone(r.items, id),
+        .Fluid => DefIdTable.name_of_including_tombstone(r.fluids, id),
+        .Entity => DefIdTable.name_of_including_tombstone(r.entities, id),
+        .Biome => DefIdTable.name_of_including_tombstone(r.biomes, id),
+    }
+}
+
+/// Returns `true` when `id` is currently tombstoned in `kind`.
+pub fn DefIdRemap.is_tombstoned(r: DefIdRemap, kind: RemapKind, id: u32) -> bool {
+    match kind {
+        .Block => DefIdTable.is_tombstoned(r.blocks, id),
+        .Item => DefIdTable.is_tombstoned(r.items, id),
+        .Fluid => DefIdTable.is_tombstoned(r.fluids, id),
+        .Entity => DefIdTable.is_tombstoned(r.entities, id),
+        .Biome => DefIdTable.is_tombstoned(r.biomes, id),
+    }
+}
+
+/// Returns the count of active entries in `kind`.
+pub fn DefIdRemap.active_count(r: DefIdRemap, kind: RemapKind) -> u32 {
+    match kind {
+        .Block => DefIdTable.active_count(r.blocks),
+        .Item => DefIdTable.active_count(r.items),
+        .Fluid => DefIdTable.active_count(r.fluids),
+        .Entity => DefIdTable.active_count(r.entities),
+        .Biome => DefIdTable.active_count(r.biomes),
+    }
+}
+
+/// Returns the count of tombstoned entries in `kind`.
+pub fn DefIdRemap.tombstone_count(r: DefIdRemap, kind: RemapKind) -> u32 {
+    match kind {
+        .Block => DefIdTable.tombstone_count(r.blocks),
+        .Item => DefIdTable.tombstone_count(r.items),
+        .Fluid => DefIdTable.tombstone_count(r.fluids),
+        .Entity => DefIdTable.tombstone_count(r.entities),
+        .Biome => DefIdTable.tombstone_count(r.biomes),
+    }
+}
+
+/// Returns the inclusive lower bound of fresh ID allocation for `kind`.
+pub fn DefIdRemap.min_id(r: DefIdRemap, kind: RemapKind) -> u32 {
+    match kind {
+        .Block => r.blocks.min_id,
+        .Item => r.items.min_id,
+        .Fluid => r.fluids.min_id,
+        .Entity => r.entities.min_id,
+        .Biome => r.biomes.min_id,
+    }
+}
+
+/// Returns the inclusive upper bound of fresh ID allocation for `kind`.
+pub fn DefIdRemap.max_id(r: DefIdRemap, kind: RemapKind) -> u32 {
+    match kind {
+        .Block => r.blocks.max_id,
+        .Item => r.items.max_id,
+        .Fluid => r.fluids.max_id,
+        .Entity => r.entities.max_id,
+        .Biome => r.biomes.max_id,
+    }
+}
+
+/// Explicitly compacts tombstones in `kind`, returning the count reclaimed.
+pub fn DefIdRemap.compact(mut r: DefIdRemap, kind: RemapKind) -> u32 {
+    match kind {
+        .Block => DefIdTable.compact(mut r.blocks),
+        .Item => DefIdTable.compact(mut r.items),
+        .Fluid => DefIdTable.compact(mut r.fluids),
+        .Entity => DefIdTable.compact(mut r.entities),
+        .Biome => DefIdTable.compact(mut r.biomes),
+    }
+}
+
+/// Explicitly compacts tombstones across all five registries, returning the total reclaimed.
+pub fn DefIdRemap.compact_all(mut r: DefIdRemap) -> u32 {
+    let total: u32 = 0u32
+    total += DefIdTable.compact(mut r.blocks)
+    total += DefIdTable.compact(mut r.items)
+    total += DefIdTable.compact(mut r.fluids)
+    total += DefIdTable.compact(mut r.entities)
+    total += DefIdTable.compact(mut r.biomes)
+    total
+}
+
+/// Encodes all five registry tables deterministically into a CRC-protected `MTLV` frame.
+pub fn DefIdRemap.encode(r: DefIdRemap) -> Vec<u8> {
+    let w: SaveWriter = SaveWriter.new(REMAP_SCHEMA_VERSION)
+    remap_encode_table(mut w, REMAP_TAG_BLOCKS, r.blocks)
+    remap_encode_table(mut w, REMAP_TAG_ITEMS, r.items)
+    remap_encode_table(mut w, REMAP_TAG_FLUIDS, r.fluids)
+    remap_encode_table(mut w, REMAP_TAG_ENTITIES, r.entities)
+    remap_encode_table(mut w, REMAP_TAG_BIOMES, r.biomes)
+    w.finish()
+}
+
+priv fn remap_decode_with_defaults(raw: [u8], move defaults: DefIdRemap) -> Option<DefIdRemap> {
+    let reader: SaveReader = match SaveReader.open(raw) {
+        .Some(sr) => sr,
+        .None => return .None,
+    }
+    if reader.schema_ver() != REMAP_SCHEMA_VERSION {
+        return .None
+    }
+    let out: DefIdRemap = move defaults
+    let seen_mask: u8 = 0u8
+    while true {
+        match reader.next_field() {
+            .Some(f) => {
+                if f.tag >= REMAP_TAG_BLOCKS && f.tag <= REMAP_TAG_BIOMES {
+                    let bit: u8 = 1u8 << (f.tag - 1u16).to_u8()
+                    if (seen_mask & bit) != 0u8 {
+                        return .None
+                    }
+                    seen_mask = seen_mask | bit
+                    let sub: SaveReader = match reader.read_nested(f) {
+                        .Some(sr) => sr,
+                        .None => return .None,
+                    }
+                    let tbl: DefIdTable = match remap_decode_table(sub) {
+                        .Some(t) => move t,
+                        .None => return .None,
+                    }
+                    if f.tag == REMAP_TAG_BLOCKS {
+                        out.blocks = move tbl
+                    } else if f.tag == REMAP_TAG_ITEMS {
+                        out.items = move tbl
+                    } else if f.tag == REMAP_TAG_FLUIDS {
+                        out.fluids = move tbl
+                    } else if f.tag == REMAP_TAG_ENTITIES {
+                        out.entities = move tbl
+                    } else {
+                        out.biomes = move tbl
+                    }
+                } else {
+                    reader.skip_field(f)
+                }
+            },
+            .None => return .Some(move out),
+        }
+    }
+    .Some(move out)
+}
+
+priv fn remap_all_ids_at_most(t: DefIdTable, limit: u32) -> bool {
+    let i: u64 = 0u64
+    let n: u64 = t.ids.len()
+    while i < n {
+        if t.ids[i] > limit {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Decodes and validates a `DefIdRemap` from an `MTLV` frame.
+///
+/// Unknown future tags (for example a new 6th registry kind) are skipped cleanly.
+/// Returns `.None` on bad CRC-32, wrong schema version, duplicate registry tag,
+/// duplicate names or IDs within a table, empty names, or inverted `min_id > max_id`.
+pub fn DefIdRemap.decode(raw: [u8]) -> Option<DefIdRemap> {
+    remap_decode_with_defaults(raw, move DefIdRemap.new())
+}
+
+/// Creates a new `WorldIdMap17` using Minecraft `1.7.10` numeric ID ranges.
+pub fn WorldIdMap17.new() -> WorldIdMap17 {
+    WorldIdMap17 { remap: DefIdRemap.for_mc17() }
+}
+
+/// Encodes `m` into a deterministic `MTLV` frame for `registry_remap.msav`.
+pub fn WorldIdMap17.encode(m: WorldIdMap17) -> Vec<u8> {
+    m.remap.encode()
+}
+
+/// Decodes a `WorldIdMap17` from `MTLV`, rejecting block or item ranges or entries that
+/// exceed Minecraft `1.7.10`'s `4096`-block (`0..=4095`) or `32000`-item (`0..=31999`) limits.
+pub fn WorldIdMap17.decode(raw: [u8]) -> Option<WorldIdMap17> {
+    let remap: DefIdRemap = match remap_decode_with_defaults(raw, move DefIdRemap.for_mc17()) {
+        .Some(r) => move r,
+        .None => return .None,
+    }
+    if remap.blocks.max_id > MC17_BLOCK_ID_MAX
+        || remap.items.max_id > MC17_ITEM_ID_MAX
+        || !remap_all_ids_at_most(remap.blocks, MC17_BLOCK_ID_MAX)
+        || !remap_all_ids_at_most(remap.items, MC17_ITEM_ID_MAX)
+    {
+        return .None
+    }
+    .Some(WorldIdMap17 { remap: move remap })
+}
+
+/// Reconciles `1.7.10` block definitions against `names`.
+pub fn WorldIdMap17.reconcile_blocks(mut m: WorldIdMap17, names: [str]) -> RemapDiff {
+    m.remap.reconcile(.Block, names)
+}
+
+/// Reconciles `1.7.10` item definitions against `names`.
+pub fn WorldIdMap17.reconcile_items(mut m: WorldIdMap17, names: [str]) -> RemapDiff {
+    m.remap.reconcile(.Item, names)
+}
+
+/// Reconciles `1.7.10` fluid definitions against `names`.
+pub fn WorldIdMap17.reconcile_fluids(mut m: WorldIdMap17, names: [str]) -> RemapDiff {
+    m.remap.reconcile(.Fluid, names)
+}
+
+/// Reconciles `1.7.10` entity definitions against `names`.
+pub fn WorldIdMap17.reconcile_entities(mut m: WorldIdMap17, names: [str]) -> RemapDiff {
+    m.remap.reconcile(.Entity, names)
+}
+
+/// Reconciles `1.7.10` biome definitions against `names`.
+pub fn WorldIdMap17.reconcile_biomes(mut m: WorldIdMap17, names: [str]) -> RemapDiff {
+    m.remap.reconcile(.Biome, names)
+}
+
+/// Looks up the active `1.7.10` numeric block ID for `name`.
+pub fn WorldIdMap17.block_id(m: WorldIdMap17, name: str) -> Option<u32> {
+    m.remap.id_of(.Block, name)
+}
+
+/// Looks up the active `1.7.10` numeric item ID for `name`.
+pub fn WorldIdMap17.item_id(m: WorldIdMap17, name: str) -> Option<u32> {
+    m.remap.id_of(.Item, name)
+}
+
+/// Looks up the active block `namespace:path` name for numeric `id`.
+pub fn WorldIdMap17.block_name(m: WorldIdMap17, id: u32) -> Option<str> {
+    m.remap.name_of(.Block, id)
+}
+
+/// Looks up the active item `namespace:path` name for numeric `id`.
+pub fn WorldIdMap17.item_name(m: WorldIdMap17, id: u32) -> Option<str> {
+    m.remap.name_of(.Item, id)
+}
+
+/// Explicitly compacts tombstones in `kind`, returning the count reclaimed.
+pub fn WorldIdMap17.compact(mut m: WorldIdMap17, kind: RemapKind) -> u32 {
+    m.remap.compact(kind)
+}
+
+/// Explicitly compacts tombstones across all five `1.7.10` registries.
+pub fn WorldIdMap17.compact_all(mut m: WorldIdMap17) -> u32 {
+    m.remap.compact_all()
+}
