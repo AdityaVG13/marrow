@@ -3063,7 +3063,7 @@ public final class SoundCommandQueue {
     }
 
     private static float clamp(float value, float min, float max) {
-        if (value < min) {
+        if (Float.isNaN(value) || value < min) {
             return min;
         }
         if (value > max) {

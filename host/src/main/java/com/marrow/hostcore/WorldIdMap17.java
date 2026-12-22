@@ -4,6 +4,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
@@ -48,6 +49,9 @@ public final class WorldIdMap17 {
 
     /** Maximum allowed nesting depth of MTLV Nested containers (root is depth 0). */
     public static final int TLV_MAX_DEPTH = 32;
+
+    /** Maximum accepted remap file size on disk (64 MiB). */
+    public static final int MAX_FILE_BYTES = 64 * 1024 * 1024;
 
     /** Schema version stored in the MTLV header of {@code registry_remap.msav}. */
     public static final int REMAP_SCHEMA_VERSION = 1;
@@ -298,7 +302,7 @@ public final class WorldIdMap17 {
             this.maxId = hi;
             if (Integer.compareUnsigned(nextCandidate, lo) < 0
                     || Integer.compareUnsigned(nextCandidate, hi) > 0) {
-                nextCandidate = lo;
+                nextCandidate = skipReservedIfNeeded(Integer.toUnsignedLong(lo), lo, hi);
             }
             return true;
         }
@@ -508,7 +512,7 @@ public final class WorldIdMap17 {
             entries.clear();
             entries.addAll(kept);
             if (removed > 0) {
-                nextCandidate = minId;
+                nextCandidate = skipReservedIfNeeded(Integer.toUnsignedLong(minId), minId, maxId);
             }
             return removed;
         }
@@ -633,12 +637,15 @@ public final class WorldIdMap17 {
         }
 
         private void ensure(int extra) {
+            if (extra < 0 || extra > Integer.MAX_VALUE - len) {
+                throw new IllegalStateException("MTLV payload exceeds maximum byte length");
+            }
             int need = len + extra;
             if (need <= buf.length) {
                 return;
             }
             int next = buf.length << 1;
-            if (next < need) {
+            if (next < 0 || next < need) {
                 next = need;
             }
             buf = Arrays.copyOf(buf, next);
@@ -746,32 +753,83 @@ public final class WorldIdMap17 {
         return decodeInternal(raw).map;
     }
 
-    /** Reads and decodes a {@code registry_remap.msav} file from disk. */
+    /** Reads and decodes a {@code registry_remap.msav} file from disk without modifying it. */
     public static WorldIdMap17 readFile(Path path) throws IOException {
         if (path == null) {
             throw new IllegalArgumentException("path is null");
         }
+        long size = Files.size(path);
+        if (size > MAX_FILE_BYTES) {
+            throw new IllegalArgumentException(
+                    "invalid MTLV registry_remap: file exceeds " + MAX_FILE_BYTES + " bytes (" + size + ")");
+        }
         return decode(Files.readAllBytes(path));
     }
 
-    /** Writes this map to {@code path} via a sibling {@code .tmp} file, creating parent directories. */
+    /**
+     * Writes this map to {@code path} via a unique sibling temp file and atomic rename, creating
+     * parent directories as needed and cleaning up the temp file on failure. Refuses to overwrite
+     * an existing non-empty corrupt remap file with an empty map so a failed load cannot destroy
+     * recoverable world IDs.
+     */
     public void writeFile(Path path) throws IOException {
         if (path == null) {
             throw new IllegalArgumentException("path is null");
         }
-        byte[] encoded = encode();
-        Path abs = path.toAbsolutePath();
+        Path abs = path.toAbsolutePath().normalize();
+        Path fileNamePath = abs.getFileName();
+        if (fileNamePath == null) {
+            throw new IllegalArgumentException("path has no file name: " + path);
+        }
+        boolean empty;
+        byte[] encoded;
+        synchronized (this) {
+            empty = isEmptyLocked();
+            encoded = encode();
+        }
+        if (empty
+                && Files.exists(abs, LinkOption.NOFOLLOW_LINKS)
+                && Files.isRegularFile(abs, LinkOption.NOFOLLOW_LINKS)) {
+            long existingSize = Files.size(abs);
+            if (existingSize > 0L
+                    && (existingSize > MAX_FILE_BYTES || tryDecode(Files.readAllBytes(abs)) == null)) {
+                throw new IOException(
+                        "Refusing to overwrite corrupt registry remap file with empty map: " + abs);
+            }
+        }
         Path parent = abs.getParent();
         if (parent != null) {
             Files.createDirectories(parent);
         }
-        Path tmp = abs.resolveSibling(abs.getFileName().toString() + ".tmp");
-        Files.write(tmp, encoded);
+        String fileName = fileNamePath.toString();
+        Path tmp = Files.createTempFile(parent != null ? parent : abs.getRoot(), "." + fileName + ".", ".tmp");
+        boolean moved = false;
         try {
-            Files.move(tmp, abs, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-        } catch (AtomicMoveNotSupportedException e) {
-            Files.move(tmp, abs, StandardCopyOption.REPLACE_EXISTING);
+            Files.write(tmp, encoded);
+            try {
+                Files.move(tmp, abs, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException e) {
+                Files.move(tmp, abs, StandardCopyOption.REPLACE_EXISTING);
+            }
+            moved = true;
+        } finally {
+            if (!moved) {
+                try {
+                    Files.deleteIfExists(tmp);
+                } catch (IOException cleanupErr) {
+                    System.err.println("[Marrow] Failed cleaning up temp remap file " + tmp + ": " + cleanupErr);
+                }
+            }
         }
+    }
+
+    private boolean isEmptyLocked() {
+        for (Kind k : Kind.values()) {
+            if (!tables.get(k).entries.isEmpty()) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static DecodeOutcome decodeInternal(byte[] raw) {

@@ -90,7 +90,7 @@ public final class DualSpscRing {
         if (region == null || region.byteSize() < HEADER_BYTES + MIN_CAPACITY) {
             throw new IllegalArgumentException("Region too small to attach DualSpscRing");
         }
-        long cap = region.getLong(RING_OFF_CAP);
+        long cap = region.loadLongAcquire(RING_OFF_CAP);
         validateCapacity(cap);
         if (region.byteSize() < HEADER_BYTES + cap) {
             throw new IllegalArgumentException(
@@ -130,7 +130,7 @@ public final class DualSpscRing {
     }
 
     public long dropped() {
-        return region.getLong(RING_OFF_DROPPED);
+        return region.loadLongAcquire(RING_OFF_DROPPED);
     }
 
     public long usedBytes() {
@@ -290,7 +290,7 @@ public final class DualSpscRing {
 
     private void incrementDropped() {
         long cur = region.getLong(RING_OFF_DROPPED);
-        region.putLong(RING_OFF_DROPPED, cur + 1L);
+        region.storeLongRelease(RING_OFF_DROPPED, cur + 1L);
     }
 
     private void writeIntLEWrap(long pos, int value) {

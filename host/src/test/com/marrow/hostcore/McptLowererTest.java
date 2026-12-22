@@ -80,6 +80,7 @@ public final class McptLowererTest {
         testDiagnosticsStrictAndEdgeCases();
         testHostDiagRingStderrEcho();
         testLiveBootSafetyAndAuditGates();
+        testSubAttrOverflowAndBadOpcodeGuards();
         System.out.println("[McptLowererTest] OK: checks=" + passed
             + " classFileVerified=" + verifiedCount
             + (verifier25 == null ? " (JDK < 24: skipped ClassFile.verify)" : " (JDK 24+ verified)"));
@@ -2348,6 +2349,45 @@ public final class McptLowererTest {
             throw new AssertionError("FAIL: " + msg + " (expected=" + expected + ", actual=" + actual + ")");
         }
         passed++;
+    }
+
+    private static void testSubAttrOverflowAndBadOpcodeGuards() throws Exception {
+        String cls = "com/marrow/hostcore/GenLowererSubOvf";
+        MiniClassBuilder cb = new MiniClassBuilder(52, cls);
+        cb.addMethod(0x0009, "get", "()Ljava/lang/String;", 1, 0,
+            new byte[] { 0x01, (byte) 0xB0 }, new byte[] { 0x00, 0x00 });
+        byte[] bad = cb.toBytes();
+        int lenPos = bad.length - 8;
+        bad[lenPos] = 0x7F;
+        bad[lenPos + 1] = (byte) 0xFF;
+        bad[lenPos + 2] = (byte) 0xFF;
+        bad[lenPos + 3] = (byte) 0xFF;
+
+        byte[] mcpt = buildMcpt(Collections.singletonList(
+            spec(
+                cls, "get", "()Ljava/lang/String;",
+                RUNTIME_CLASS, "lazyString", "()Ljava/lang/Object;",
+                MC_1_7_10, MC_26_1_2, 0,
+                McptPatchReader.FLAG_STATIC_TARGET, PatchKind.LAZY_FIELD_INIT)));
+        McptLowerer lowerer = McptLowerer.compile(
+            MC_26_1_2, false, SymbolTable.identity(MC_26_1_2), McptPatchReader.read(mcpt), new HostDiagRing());
+        boolean threwIae = false;
+        try {
+            lowerer.transform(cls, bad);
+        } catch (IllegalArgumentException expected) {
+            threwIae = true;
+        }
+        check(threwIae, "McptLowerer rejects Integer.MAX_VALUE Code sub-attribute length with IAE");
+
+        MiniClassBuilder ob = new MiniClassBuilder(52, cls);
+        ob.addMethod(0x0009, "get", "()Ljava/lang/String;", 1, 0, new byte[] { (byte) 0xFE }, null);
+        boolean badOpIae = false;
+        try {
+            lowerer.transform(cls, ob.toBytes());
+        } catch (IllegalArgumentException expected) {
+            badOpIae = true;
+        }
+        check(badOpIae, "McptLowerer rejects unknown opcode 0xFE with IAE");
     }
 
     private static void checkEq(int expected, int actual, String msg) {

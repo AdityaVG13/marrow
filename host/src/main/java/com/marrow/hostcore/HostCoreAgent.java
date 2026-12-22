@@ -1,10 +1,12 @@
 package com.marrow.hostcore;
 
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.lang.instrument.ClassFileTransformer;
 import java.lang.instrument.Instrumentation;
 import java.lang.reflect.InvocationTargetException;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
@@ -169,7 +171,11 @@ public final class HostCoreAgent {
             boolean moved = false;
             try {
                 Files.copy(in, tmp, StandardCopyOption.REPLACE_EXISTING);
-                Files.move(tmp, dst, StandardCopyOption.REPLACE_EXISTING);
+                try {
+                    Files.move(tmp, dst, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+                } catch (AtomicMoveNotSupportedException atomicUnsupported) {
+                    Files.move(tmp, dst, StandardCopyOption.REPLACE_EXISTING);
+                }
                 moved = true;
                 return dst;
             } finally {
@@ -184,12 +190,66 @@ public final class HostCoreAgent {
         }
     }
 
+    static Path resolveSafePath(String raw, String optionName) {
+        if (raw == null) {
+            throw new IllegalArgumentException(optionName + " path must not be null");
+        }
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty()) {
+            throw new IllegalArgumentException(optionName + " path must not be empty");
+        }
+        if (trimmed.indexOf('\0') >= 0) {
+            throw new IllegalArgumentException(optionName + " path contains NUL character");
+        }
+        int start = 0;
+        int len = trimmed.length();
+        for (int i = 0; i <= len; i++) {
+            if (i == len || trimmed.charAt(i) == '/' || trimmed.charAt(i) == '\\') {
+                if (i - start == 2 && trimmed.charAt(start) == '.' && trimmed.charAt(start + 1) == '.') {
+                    throw new IllegalArgumentException(optionName + " path must not contain '..' traversal: " + trimmed);
+                }
+                start = i + 1;
+            }
+        }
+        try {
+            Path parsed = Paths.get(trimmed);
+            for (Path part : parsed) {
+                if ("..".equals(part.toString())) {
+                    throw new IllegalArgumentException(optionName + " path must not contain '..' traversal: " + trimmed);
+                }
+            }
+            return parsed.toAbsolutePath().normalize();
+        } catch (InvalidPathException e) {
+            throw new IllegalArgumentException("Invalid " + optionName + " path '" + trimmed + "': " + e.getMessage(), e);
+        }
+    }
+
+    static String validateClotPaths(String clotProp) {
+        if (clotProp == null || clotProp.trim().isEmpty()) {
+            return clotProp;
+        }
+        String sep = File.pathSeparator;
+        int len = clotProp.length();
+        for (int i = 0, j; i <= len; i = j + sep.length()) {
+            j = clotProp.indexOf(sep, i);
+            if (j < 0) {
+                j = len;
+            }
+            String seg = clotProp.substring(i, j).trim();
+            if (!seg.isEmpty()) {
+                resolveSafePath(seg, "marrow.clot");
+            }
+        }
+        return clotProp;
+    }
+
     private static Path resolveGameDir(Map<String, String> parsedArgs) {
         String raw = option("marrow.gamedir", parsedArgs, "gamedir");
         if (raw == null || raw.isEmpty()) {
             raw = System.getProperty("user.dir", ".");
+            return Paths.get(raw).toAbsolutePath().normalize();
         }
-        return Paths.get(raw).toAbsolutePath();
+        return resolveSafePath(raw, "marrow.gamedir");
     }
 
     static Map<String, String> parseAgentArgs(String args) {
@@ -256,7 +316,7 @@ public final class HostCoreAgent {
                 int major = Integer.parseInt(dots[0]);
                 int minor = Integer.parseInt(dots[1]);
                 int patch = dots.length == 3 ? Integer.parseInt(dots[2]) : 0;
-                if (major >= 0 && minor >= 0 && minor < 100 && patch >= 0 && patch < 100) {
+                if (major >= 0 && major <= 200000 && minor >= 0 && minor < 100 && patch >= 0 && patch < 100) {
                     return major * 10000 + minor * 100 + patch;
                 }
             } catch (NumberFormatException ignoredForFallback) {
@@ -287,7 +347,7 @@ public final class HostCoreAgent {
 
     static Path findNativeLibrary(String explicitProp, Path agentDir, Path gameDir) {
         if (explicitProp != null && !explicitProp.trim().isEmpty()) {
-            Path p = Paths.get(explicitProp.trim()).toAbsolutePath();
+            Path p = resolveSafePath(explicitProp, "marrow.dll");
             if (!Files.isRegularFile(p)) {
                 throw new IllegalStateException("Explicit -Dmarrow.dll not found: " + p);
             }
@@ -729,19 +789,19 @@ public final class HostCoreAgent {
                 runtime.forwardSystemProperties();
             }
 
-            String clotProp = option("marrow.clot", parsedArgs, "clot");
+            String clotProp = validateClotPaths(option("marrow.clot", parsedArgs, "clot"));
             runtime.mountClots(clotProp);
 
             String mvmapProp = option("marrow.mvmap", parsedArgs, "mvmap");
             if (mvmapProp != null) {
-                runtime.loadMappingsFromFile(Paths.get(mvmapProp).toAbsolutePath());
+                runtime.loadMappingsFromFile(resolveSafePath(mvmapProp, "marrow.mvmap"));
             } else {
                 runtime.loadMappingsFromMountedClots();
             }
 
             String mcptProp = option("marrow.mcpt", parsedArgs, "mcpt");
             if (mcptProp != null) {
-                runtime.loadMcptPatchesFromFile(Paths.get(mcptProp).toAbsolutePath());
+                runtime.loadMcptPatchesFromFile(resolveSafePath(mcptProp, "marrow.mcpt"));
             } else {
                 runtime.loadMcptPatchesFromMountedClots();
             }
@@ -750,14 +810,7 @@ public final class HostCoreAgent {
 
             byte[] agentDigest = hashAgentJar(agentJar, runtime.diagnostics());
             String cacheDirProp = option("marrow.cache_dir", parsedArgs, "cache_dir");
-            Path cacheDir = null;
-            if (cacheDirProp != null) {
-                try {
-                    cacheDir = Paths.get(cacheDirProp).toAbsolutePath();
-                } catch (InvalidPathException e) {
-                    runtime.diagnostics().warn("CACHE_BAD_DIR", "Invalid marrow.cache_dir: " + e.getMessage());
-                }
-            }
+            Path cacheDir = cacheDirProp != null ? resolveSafePath(cacheDirProp, "marrow.cache_dir") : null;
             runtime.openTransformCache(cacheDir, agentDigest);
             TransformCache mcptCache = runtime.openTransformCache(
                 cacheDir, agentDigest, HostCoreRuntime.CACHE_STAGE_MCPT

@@ -45,6 +45,7 @@ public final class HostCoreRingTest {
         testRuntimeHostFrameBindingsAndChunkIngest(backend);
         testConcurrentStress(backend);
         testJniAllocationTrackingClearedOnShutdown();
+        testCursorWrapBoundsAndJniHardening(feature, backend);
         testMarrowBridgeSmoke();
 
         backend.shutdown();
@@ -731,6 +732,76 @@ public final class HostCoreRingTest {
         if (exp != got) {
             throw new AssertionError("FAIL: " + msg + " (expected=" + exp + " got=" + got + ")");
         }
+    }
+
+    private static void testCursorWrapBoundsAndJniHardening(int feature, NativeBackend backend) {
+        // 1. DualSpscRing unsigned 64-bit cursor wraparound across 0xFFFFFFFFFFFFFFFFL.
+        DualSpscRing ring = DualSpscRing.allocate(backend, 64L);
+        OffHeapRegion raw = ring.region();
+        long startCursor = -16L; // 0xFFFFFFFFFFFFFFF0L, aligned mod 64 == 48
+        raw.storeLongRelease(DualSpscRing.RING_OFF_TAIL, startCursor);
+        raw.storeLongRelease(DualSpscRing.RING_OFF_HEAD, startCursor);
+        check(ring.isEmpty(), "empty before u64 wrap");
+        checkEq(0L, ring.usedBytes(), "usedBytes 0 before u64 wrap");
+        checkEq(64L, ring.freeBytes(), "freeBytes 64 before u64 wrap");
+
+        byte[] p1 = makePattern(901, 20); // 24 framed bytes -> wraps cursor from -16 to +8
+        byte[] p2 = makePattern(902, 36); // 40 framed bytes -> exact full (64 B)
+        check(ring.tryPush(p1), "push across u64 wrap");
+        checkEq(8L, ring.head(), "head wrapped to +8");
+        checkEq(24L, ring.usedBytes(), "usedBytes 24 across wrap");
+        checkEq(40L, ring.freeBytes(), "freeBytes 40 across wrap");
+        check(ring.tryPush(p2), "second push fills ring after wrap");
+        check(!ring.tryPush(new byte[0]), "third push drops when full after wrap");
+        checkEq(1L, ring.dropped(), "dropped == 1 after wrap overflow");
+
+        verifyPattern(901, 20, ring.tryPop(), 20);
+        verifyPattern(902, 36, ring.tryPop(), 36);
+        check(ring.isEmpty(), "empty after popping wrapped records");
+
+        // 2. OffHeapRegion int/long off+len wraparound checks.
+        final OffHeapRegion r = backend.allocAligned(64L, HostAbi.ALIGNMENT);
+        final byte[] buf = new byte[16];
+        checkOob("getBytes off+len int wrap", new Runnable() {
+            @Override public void run() { r.getBytes(0L, buf, Integer.MAX_VALUE, 1); }
+        });
+        checkOob("putBytes negative len", new Runnable() {
+            @Override public void run() { r.putBytes(0L, buf, 0, -1); }
+        });
+        checkOob("getBytes region long wrap", new Runnable() {
+            @Override public void run() { r.getBytes(Long.MAX_VALUE, buf, 0, 1); }
+        });
+        checkOob("fillZero region long wrap", new Runnable() {
+            @Override public void run() { r.fillZero(Long.MAX_VALUE, 1L); }
+        });
+
+        // 3. JniNativeBackend Java 25 zero-Unsafe path + non-8-byte-aligned fallback + idempotent shutdown.
+        JniNativeBackend jni = new JniNativeBackend();
+        if (feature >= 9) {
+            check(!JniNativeBackend.isUnsafeAvailable(), "Java 9+ skips sun.misc.Unsafe in JniNativeBackend");
+        }
+        OffHeapRegion aligned128 = jni.allocAligned(128L, 128L);
+        if (feature >= NativeBackend.FFM_MIN_JAVA_FEATURE) {
+            check(aligned128.address() != 0L, "Java 22+ JNI resolves direct buffer address via MemorySegment");
+            checkEq(0L, aligned128.address() & 127L, "Java 22+ JNI 128-byte alignment");
+            jni.storeLongRelease(aligned128.address() + 16L, 0xCAFEBABE12345678L);
+            checkEq(0xCAFEBABE12345678L, jni.loadLongAcquire(aligned128.address() + 16L), "JNI tracked raw addr");
+        }
+        OffHeapRegion aligned4 = jni.allocAligned(32L, 4L);
+        aligned4.storeLongRelease(0L, 0x0F1E2D3C4B5A6978L);
+        checkEq(0x0F1E2D3C4B5A6978L, aligned4.loadLongAcquire(0L), "JNI 4-byte-aligned acquire/release");
+        jni.shutdown();
+        jni.shutdown();
+        checkEq(0, jni.trackedAllocationCount(), "JNI shutdown idempotent");
+    }
+
+    private static void checkOob(String label, Runnable r) {
+        try {
+            r.run();
+        } catch (IndexOutOfBoundsException expected) {
+            return;
+        }
+        throw new AssertionError("FAIL: expected IndexOutOfBoundsException for " + label);
     }
 
     private static void checkEq(Object exp, Object got, String msg) {

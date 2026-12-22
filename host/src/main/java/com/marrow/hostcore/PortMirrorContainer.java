@@ -359,7 +359,7 @@ public final class PortMirrorContainer {
         private volatile ChangeListener listener;
 
         /** Sets the listener attached to existing and newly created containers in this store. */
-        public void setChangeListener(ChangeListener listener) {
+        public synchronized void setChangeListener(ChangeListener listener) {
             this.listener = listener;
             for (PortMirrorContainer c : ports.values()) {
                 c.setChangeListener(listener);

@@ -2633,7 +2633,7 @@ public final class McptLowerer {
             }
             int exCount = u16(b, pos);
             pos += 2;
-            if (pos + exCount * 8 > end) {
+            if (exCount * 8 > end - pos) {
                 throw new IllegalArgumentException("truncated exception table");
             }
 
@@ -2674,7 +2674,7 @@ public final class McptLowerer {
                     String sn = cp.utf8(u16(b, scan));
                     int sl = u32(b, scan + 2);
                     scan += 6;
-                    if (sl < 0 || scan + sl > end) {
+                    if (sl < 0 || sl > end - scan) {
                         throw new IllegalArgumentException("truncated Code sub-attribute body");
                     }
                     if ("StackMapTable".equals(sn)) {
@@ -2696,7 +2696,7 @@ public final class McptLowerer {
                 int saNameIdx = u16(b, pos);
                 int saLen = u32(b, pos + 2);
                 pos += 6;
-                if (saLen < 0 || pos + saLen > end) {
+                if (saLen < 0 || saLen > end - pos) {
                     throw new IllegalArgumentException("truncated Code sub-attribute body");
                 }
                 String saName = cp.utf8(saNameIdx);
@@ -3241,7 +3241,11 @@ public final class McptLowerer {
                 if (p + 2 > end) {
                     throw new IllegalArgumentException("truncated Uninitialized_variable_info");
                 }
-                dos.writeShort(mapTargetPc(instrMap, validPc, u16(b, p), codeLen));
+                int mapped = mapTargetPc(instrMap, validPc, u16(b, p), codeLen);
+                if (mapped < 0 || mapped >= MAX_U2) {
+                    throw new IllegalArgumentException("Uninitialized_variable_info offset overflow: " + mapped);
+                }
+                dos.writeShort(mapped);
                 return p + 2;
             }
             throw new IllegalArgumentException("invalid verification_type_info tag: " + vt);

@@ -59,6 +59,7 @@ public final class InputDpiSyncTest {
         testSoundDispatcherMockAndCounters();
         testOpenAlSourcePoolCapLruNoContextAndShutdown();
         testMinecraftSoundDispatcherSymbolTableBinding();
+        testNonFiniteDpiAndSoundQueueHardening();
         System.out.println("[InputDpiSyncTest] ALL " + passed + " CHECKS PASSED");
     }
 
@@ -1902,6 +1903,45 @@ public final class InputDpiSyncTest {
             throw new AssertionError("FAIL: " + msg + " expected=" + expected + " actual=" + actual);
         }
         passed++;
+    }
+
+    private static void testNonFiniteDpiAndSoundQueueHardening() {
+        float[] badScales = new float[] {
+            Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY, 0.0f, -2.5f
+        };
+        for (int i = 0; i < badScales.length; i++) {
+            Viewport vp = InputDpiNormalizer.normalizeLwjgl2Viewport(1280, 720, badScales[i], 0);
+            check(Float.isFinite(vp.dpiScaleX) && vp.dpiScaleX > 0.0f, "finite dpiScaleX for badScale " + badScales[i]);
+            check(Float.isFinite(vp.dpiScaleY) && vp.dpiScaleY > 0.0f, "finite dpiScaleY for badScale " + badScales[i]);
+            eq(vp.fbWidth, 1280, "badScale fallback fbWidth");
+            eq(vp.fbHeight, 720, "badScale fallback fbHeight");
+        }
+        Viewport tiny = InputDpiNormalizer.normalizeLwjgl2Viewport(1280, 720, Float.MIN_VALUE, 0);
+        check(tiny.fbWidth == 1 && tiny.fbHeight == 1 && Float.isFinite(tiny.dpiScaleX), "subnormal pixelScale safe");
+
+        Viewport zeroVp = InputDpiNormalizer.normalizeGlfwViewport(0, -10, 0, -5, -1);
+        check(zeroVp.fbWidth == 1 && zeroVp.fbHeight == 1 && zeroVp.intGuiScale == 1, "zero/neg viewport clamped");
+        MousePos badMouse = InputDpiNormalizer.normalizeGlfwMouse(Double.NaN, Double.POSITIVE_INFINITY, 1920, 1080, 0, -1);
+        eqf(badMouse.x, 0.0f, "NaN mouseX -> 0");
+        eqf(badMouse.y, 0.0f, "Inf mouseY -> 0");
+        MousePos logical = badMouse.toLogical(-3);
+        check(Float.isFinite(logical.x) && Float.isFinite(logical.y), "toLogical with negative scale finite");
+
+        SoundCommandQueue q = new SoundCommandQueue();
+        byte[] payload = new byte[SoundCommandQueue.CMD_SOUND_BYTES];
+        SoundCommandQueue.encodePayload(123L, 0L, 1.0f, 2.0f, 3.0f, 1.0f, 1.0f, payload, 0);
+        int accepted = 0;
+        for (int i = 0; i < 300; i++) {
+            if (q.enqueue(SoundCommandQueue.CMD_SOUND, 0, payload)) {
+                accepted++;
+            }
+        }
+        eq(accepted, SoundCommandQueue.CAPACITY, "SoundCommandQueue caps at 256");
+        eq(q.getDroppedCount(), 44L, "SoundCommandQueue drops excess 44");
+
+        // NaN coords in non-stop command rejected at decode/enqueue.
+        SoundCommandQueue.encodePayload(123L, 0L, Float.NaN, 0.0f, 0.0f, 1.0f, 1.0f, payload, 0);
+        check(!q.enqueue(SoundCommandQueue.CMD_SOUND, 0, payload), "NaN coord sound rejected");
     }
 
     private static void eqd(double actual, double expected, String msg) {

@@ -1074,7 +1074,7 @@ public final class ClassFilePatcherV2 {
         }
         int exCount = u16(b, pos);
         pos += 2;
-        if (pos + exCount * 8 > end) {
+        if (exCount * 8 > end - pos) {
             throw new IllegalArgumentException("truncated exception table");
         }
 
@@ -1119,7 +1119,7 @@ public final class ClassFilePatcherV2 {
                 String sn = cp.utf8(u16(b, scan));
                 int sl = u32(b, scan + 2);
                 scan += 6;
-                if (sl < 0 || scan + sl > end) {
+                if (sl < 0 || sl > end - scan) {
                     throw new IllegalArgumentException("truncated Code sub-attribute body");
                 }
                 if ("StackMapTable".equals(sn)) {
@@ -1142,7 +1142,7 @@ public final class ClassFilePatcherV2 {
             int saNameIdx = u16(b, pos);
             int saLen = u32(b, pos + 2);
             pos += 6;
-            if (saLen < 0 || pos + saLen > end) {
+            if (saLen < 0 || saLen > end - pos) {
                 throw new IllegalArgumentException("truncated Code sub-attribute body");
             }
             String saName = cp.utf8(saNameIdx);
@@ -1711,7 +1711,11 @@ public final class ClassFilePatcherV2 {
                 throw new IllegalArgumentException("truncated Uninitialized_variable_info");
             }
             int off = u16(b, p);
-            dos.writeShort(mapTargetPc(instrMap, validPc, off, codeLen));
+            int mapped = mapTargetPc(instrMap, validPc, off, codeLen);
+            if (mapped < 0 || mapped >= MAX_U2) {
+                throw new IllegalArgumentException("Uninitialized_variable_info offset overflow: " + mapped);
+            }
+            dos.writeShort(mapped);
             return p + 2;
         }
         throw new IllegalArgumentException("invalid verification_type_info tag: " + vt);
@@ -1960,7 +1964,11 @@ public final class ClassFilePatcherV2 {
             return new VerifType(7, data);
         }
         if (vt == 8) {
-            return new VerifType(8, mapTargetPc(instrMap, validPc, data, codeLen));
+            int mapped = mapTargetPc(instrMap, validPc, data, codeLen);
+            if (mapped < 0 || mapped >= MAX_U2) {
+                throw new IllegalArgumentException("Uninitialized_variable_info offset overflow: " + mapped);
+            }
+            return new VerifType(8, mapped);
         }
         throw new IllegalArgumentException("invalid verification_type_info tag: " + vt);
     }
@@ -2182,6 +2190,9 @@ public final class ClassFilePatcherV2 {
                 }
                 return;
             }
+        }
+        if (cur.size() > MAX_U2 || stack.size() > MAX_U2) {
+            throw new IllegalArgumentException("StackMapTable full_frame entry overflow");
         }
         dos.writeByte(255);
         dos.writeShort(delta);

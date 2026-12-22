@@ -102,6 +102,9 @@ public final class HostCoreIntegrationTest {
             testAgentTransformerCacheKeyUniqueness(tmpRoot);
             testInventoryMirrorNoPreCommitOnReject(tmpRoot);
             testStreamMinecraftFontsAndResourcePackOverride(tmpRoot);
+            testAgentPathTraversalAndTransformCacheAbi(tmpRoot);
+            testWorldIdMapCorruptFilePreservation(tmpRoot);
+            testPlayerInvHighBitMetaIdAndPortListener();
             System.out.println("[HostCoreIntegrationTest] ALL PASS (" + checks + " checks)");
         } finally {
             deleteRecursive(tmpRoot);
@@ -2838,6 +2841,138 @@ public final class HostCoreIntegrationTest {
         if (expected == null ? actual != null : !expected.equals(actual)) {
             throw new AssertionError("FAIL: " + msg + " expected=" + expected + " actual=" + actual);
         }
+    }
+
+    private static void testAgentPathTraversalAndTransformCacheAbi(Path tmp) {
+        // Valid paths (including literal ".." inside a file/dir name, not as a traversal segment).
+        Path okAbs = HostCoreAgent.resolveSafePath(tmp.resolve("foo..bar").resolve("marrow.dll").toString(), "marrow.dll");
+        check(okAbs.isAbsolute() && okAbs.toString().contains("foo..bar"), "valid path with embedded dots accepted");
+        Path okRel = HostCoreAgent.resolveSafePath("dist/marrow.dll", "marrow.dll");
+        check(okRel.isAbsolute(), "valid relative path resolved");
+
+        String[] badPaths = new String[] {
+            "", "   ", "../secret.dll", "..\\secret.dll", "a/../../etc/passwd", "a\\..\\b", "marrow.dll\0.txt"
+        };
+        for (int i = 0; i < badPaths.length; i++) {
+            final String bp = badPaths[i];
+            expectThrows(IllegalArgumentException.class, "reject bad path: " + bp, new ThrowingRunnable() {
+                @Override public void run() { HostCoreAgent.resolveSafePath(bp, "marrow.dll"); }
+            });
+        }
+        final String badClot = tmp.resolve("ok.clot").toString() + File.pathSeparator + "../evil.clot";
+        expectThrows(IllegalArgumentException.class, "reject clot traversal segment", new ThrowingRunnable() {
+            @Override public void run() { HostCoreAgent.validateClotPaths(badClot); }
+        });
+        expectThrows(IllegalArgumentException.class, "reject parseMcVersion overflow", new ThrowingRunnable() {
+            @Override public void run() { HostCoreAgent.parseMcVersion("300000.0.0"); }
+        });
+
+        MockBackend backend = new MockBackend();
+        HostCoreRuntime rt = new HostCoreRuntime(backend, tmp.resolve("abi-cache-game"), HostAbi.MC_26_1_2, true, false, false);
+        try {
+            TransformCache cache = rt.openTransformCache(tmp.resolve("abi-cache"), Blake3.hash(new byte[0]));
+            checkEq(HostAbi.ABI_SCHEMA_HASH, cache.abiSchemaHash(), "TransformCache folds ABI_SCHEMA_HASH");
+        } finally {
+            rt.shutdown();
+        }
+    }
+
+    private static void testWorldIdMapCorruptFilePreservation(Path tmp) throws IOException {
+        Path worldDir = tmp.resolve("corrupt-world");
+        Path remapDir = worldDir.resolve("data").resolve("marrow");
+        Files.createDirectories(remapDir);
+        final Path remapFile = remapDir.resolve(WorldIdMap17.REMAP_FILE_NAME);
+
+        // 1. Valid save then corrupt CRC, truncated header, and garbage payloads.
+        WorldIdMap17 valid = new WorldIdMap17();
+        valid.reconcileBlocks("marrow:alpha");
+        valid.writeFile(remapFile);
+        byte[] badCrc = Files.readAllBytes(remapFile);
+        badCrc[badCrc.length - 1] ^= 0x01;
+        byte[][] corruptSamples = new byte[][] {
+            badCrc,
+            new byte[] { 'M', 'T', 'L', 'V' },
+            new byte[] { 0x01, 0x02, 0x03, 0x04, 0x05 }
+        };
+        for (int i = 0; i < corruptSamples.length; i++) {
+            byte[] sample = corruptSamples[i];
+            Files.write(remapFile, sample);
+            expectThrows(IllegalArgumentException.class, "readFile rejects corrupt sample " + i, new ThrowingRunnable() {
+                @Override public void run() throws Exception { WorldIdMap17.readFile(remapFile); }
+            });
+            check(Arrays.equals(sample, Files.readAllBytes(remapFile)), "readFile did not alter corrupt file " + i);
+
+            expectThrows(IOException.class, "empty writeFile refuses to overwrite corrupt sample " + i, new ThrowingRunnable() {
+                @Override public void run() throws Exception { new WorldIdMap17().writeFile(remapFile); }
+            });
+            check(Arrays.equals(sample, Files.readAllBytes(remapFile)), "empty writeFile preserved corrupt file " + i);
+            checkEq(1, remapDir.toFile().list().length, "no leftover temp file after refused write " + i);
+        }
+
+        // 2. HostCoreRuntime.onWorldLoad + onWorldSave must not clobber the corrupt file with an empty map.
+        Files.write(remapFile, badCrc);
+        MockBackend b = new MockBackend();
+        HostCoreRuntime rt = new HostCoreRuntime(b, tmp.resolve("g17-corrupt"), HostAbi.MC_1_7_10, true, false, false);
+        try {
+            rt.init();
+            rt.onWorldLoad(worldDir);
+            check(hasDiagCode(rt.diagnostics(), "WORLD_ID_MAP_LOAD_FAIL"), "diag WORLD_ID_MAP_LOAD_FAIL");
+            rt.onWorldSave(worldDir);
+            check(hasDiagCode(rt.diagnostics(), "WORLD_ID_MAP_SAVE_FAIL"), "diag WORLD_ID_MAP_SAVE_FAIL");
+            check(Arrays.equals(badCrc, Files.readAllBytes(remapFile)), "onWorldSave preserved corrupt file");
+        } finally {
+            rt.shutdown();
+        }
+
+        // 3. Valid write over valid file succeeds atomically with zero leftover temp files.
+        Path okFile = tmp.resolve("ok-world").resolve("data").resolve("marrow").resolve(WorldIdMap17.REMAP_FILE_NAME);
+        valid.writeFile(okFile);
+        valid.reconcileBlocks("marrow:alpha", "marrow:beta");
+        valid.writeFile(okFile);
+        checkEq(1, okFile.getParent().toFile().list().length, "no leftover temp file after atomic replace");
+        checkEq(valid.blockId("marrow:beta"), WorldIdMap17.readFile(okFile).blockId("marrow:beta"), "beta persisted");
+
+        // 4. Root path rejected cleanly with IAE.
+        final Path root = tmp.toAbsolutePath().getRoot();
+        if (root != null) {
+            expectThrows(IllegalArgumentException.class, "writeFile rejects root path", new ThrowingRunnable() {
+                @Override public void run() throws Exception { valid.writeFile(root); }
+            });
+        }
+    }
+
+    private static void testPlayerInvHighBitMetaIdAndPortListener() {
+        checkEq(1008, PlayerInvSync.PLAYER_INV_SNAPSHOT_BYTES, "42 * 24 == 1008");
+        PlayerInvSync sync = new PlayerInvSync();
+        check(sync.registerPlayer(42L), "register player 42");
+        int highMeta = 0x80000001;
+        check(sync.syncSlot(42L, 41, 0x1122334455667788L, 12, 64, highMeta), "sync carried high-bit meta");
+        byte[] snap = new byte[PlayerInvSync.PLAYER_INV_SNAPSHOT_BYTES];
+        checkEq(1008, sync.encodeInventorySnapshot(42L, snap, 0), "encodeInventorySnapshot 1008 B");
+        PlayerInvSync.MirrorStack decoded = PlayerInvSync.decodeStackLe(snap, 41 * PlayerInvSync.PLAYER_SLOT_BYTES);
+        checkEq(Integer.toUnsignedLong(highMeta), Integer.toUnsignedLong(decoded.metaId()), "high-bit meta_id preserved");
+        checkEq(12, decoded.count(), "count preserved");
+        // Negative count and zero itemHash normalize to empty with metaId == 0.
+        check(sync.syncSlot(42L, 41, 0x1122334455667788L, -5, 64, highMeta), "negative count clears slot");
+        PlayerInvSync.MirrorStack cleared = sync.getCarried(42L);
+        check(cleared.isEmpty() && cleared.metaId() == 0 && cleared.count() == 0 && cleared.itemHash() == 0L,
+            "negative count normalized to empty");
+
+        PortMirrorContainer.Store store = new PortMirrorContainer.Store();
+        final AtomicInteger changes = new AtomicInteger();
+        PortMirrorContainer c1 = store.setPort(0, 1, 2, 3, PortMirrorContainer.FACE_UP, 7, new PortMirrorContainer.Slot[] { PortMirrorContainer.Slot.EMPTY });
+        store.setChangeListener(new PortMirrorContainer.ChangeListener() {
+            @Override public void onSlotChanged(PortMirrorContainer container, int localIdx, PortMirrorContainer.Slot slot) {
+                changes.incrementAndGet();
+            }
+            @Override public void onPortReplaced(PortMirrorContainer container) {
+                changes.incrementAndGet();
+            }
+        });
+        PortMirrorContainer c2 = store.setPort(0, 4, 5, 6, PortMirrorContainer.FACE_DOWN, 7, new PortMirrorContainer.Slot[] { PortMirrorContainer.Slot.EMPTY });
+        c1.setSlot(0, PortMirrorContainer.Slot.item(0, PortMirrorContainer.PORT_DIR_BOTH, 99L, 1L, 64L, 0));
+        c2.setSlot(0, PortMirrorContainer.Slot.item(0, PortMirrorContainer.PORT_DIR_BOTH, 99L, 1L, 64L, 0));
+        checkEq(2, changes.get(), "listener fires for existing and newly created ports");
     }
 
     private static void deleteRecursive(Path root) throws IOException {

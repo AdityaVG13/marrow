@@ -133,6 +133,7 @@ public final class PatcherV2Test {
         testSwitchesAfterInvokeAndSipush();
         testMcptReaderVesselAndTamper(liveVessel, assertGolden);
         testMcptReaderEdgeCases();
+        testUninitializedTag8OverflowAndTruncatedMcpt();
 
         System.out.println("[PatcherV2Test] passed=" + passed + " failed=" + failed
             + " classFileVerified=" + verifiedCount
@@ -1913,6 +1914,7 @@ public final class PatcherV2Test {
         int smtNumEntries;
         int smtFirstTag = -1;
         int smtFirstDelta = -1;
+        byte[] smtRaw = new byte[0];
     }
 
     private static CodeInfo inspectCode(byte[] cf, String methodName, String methodDesc) {
@@ -1996,6 +1998,7 @@ public final class PatcherV2Test {
                             }
                         } else if ("StackMapTable".equals(sn)) {
                             ci.hasSmt = true;
+                            ci.smtRaw = Arrays.copyOfRange(cf, sb, sb + sl);
                             ci.smtNumEntries = u16(cf, sb);
                             if (ci.smtNumEntries > 0) {
                                 int tag = cf[sb + 2] & 0xFF;
@@ -2015,6 +2018,264 @@ public final class PatcherV2Test {
 
     private static int u16(byte[] b, int p) {
         return ((b[p] & 0xFF) << 8) | (b[p + 1] & 0xFF);
+    }
+
+    private static void testUninitializedTag8OverflowAndTruncatedMcpt() throws Exception {
+        // 1. Constructor HEAD prologue with ITEM_Uninitialized (tag == 8) in full_frame stack.
+        String ctorCls = "com/marrow/hostcore/GenCtorUninitTag8";
+        MiniClassBuilder cb = new MiniClassBuilder(52, ctorCls);
+        int selfCls = cb.cpClass(ctorCls);
+        int strCls = cb.cpClass("java/lang/String");
+        int sbCls = cb.cpClass("java/lang/StringBuilder");
+        int objInit = cb.cpMethodref("java/lang/Object", "<init>", "()V");
+        int sbInit = cb.cpMethodref("java/lang/StringBuilder", "<init>", "(I)V");
+        byte[] ctorCode = new byte[] {
+            0x2A,
+            (byte) 0xB7, (byte) (objInit >>> 8), (byte) objInit,
+            (byte) 0xBB, (byte) (sbCls >>> 8), (byte) sbCls, // pc=4: new StringBuilder
+            0x59,
+            0x1B,
+            (byte) 0x99, 0x00, 0x07, // pc=9: ifeq -> 16
+            0x07,
+            (byte) 0xA7, 0x00, 0x04, // pc=13: goto -> 17
+            0x08, // pc=16: iconst_5
+            (byte) 0xB7, (byte) (sbInit >>> 8), (byte) sbInit, // pc=17
+            0x57,
+            (byte) 0xB1
+        };
+        ByteArrayOutputStream smtBuf = new ByteArrayOutputStream();
+        DataOutputStream smtDos = new DataOutputStream(smtBuf);
+        smtDos.writeShort(2);
+        // Frame 0: full_frame at pc=16, locals=[self, int, String], stack=[Uninit(4), Uninit(4)]
+        smtDos.writeByte(255); smtDos.writeShort(16);
+        smtDos.writeShort(3);
+        smtDos.writeByte(7); smtDos.writeShort(selfCls);
+        smtDos.writeByte(1);
+        smtDos.writeByte(7); smtDos.writeShort(strCls);
+        smtDos.writeShort(2);
+        smtDos.writeByte(8); smtDos.writeShort(4);
+        smtDos.writeByte(8); smtDos.writeShort(4);
+        // Frame 1: full_frame at pc=17 (delta=0), stack=[Uninit(4), Uninit(4), int]
+        smtDos.writeByte(255); smtDos.writeShort(0);
+        smtDos.writeShort(3);
+        smtDos.writeByte(7); smtDos.writeShort(selfCls);
+        smtDos.writeByte(1);
+        smtDos.writeByte(7); smtDos.writeShort(strCls);
+        smtDos.writeShort(3);
+        smtDos.writeByte(8); smtDos.writeShort(4);
+        smtDos.writeByte(8); smtDos.writeShort(4);
+        smtDos.writeByte(1);
+        smtDos.flush();
+        cb.addMethod(ACC_PUBLIC, "<init>", "(ZLjava/lang/String;)V", 4, 3, ctorCode, null,
+            new String[] { "StackMapTable" }, new byte[][] { smtBuf.toByteArray() });
+        byte[] origCtor = cb.toBytes();
+        verify25(origCtor, "GenCtorUninitTag8 orig");
+
+        byte[] patchedCtor = ClassFilePatcherV2.patch(origCtor, Collections.singletonList(
+            MethodHook.head("<init>", "(ZLjava/lang/String;)V", SINK, "onHead", "()V")));
+        check(patchedCtor != null, "GenCtorUninitTag8 patched");
+        CodeInfo ctorInfo = inspectCode(patchedCtor, "<init>", "(ZLjava/lang/String;)V");
+        int ctorShift = ctorInfo.codeLen - ctorCode.length;
+        check(ctorShift == 3, "GenCtorUninitTag8 prologue shift == 3 (got " + ctorShift + ")");
+        List<Integer> ctorUninits = collectUninitOffsets(ctorInfo.smtRaw);
+        check(ctorUninits.equals(Arrays.asList(7, 7, 7, 7)),
+            "GenCtorUninitTag8 shifted all 4 tag-8 offsets to 7: " + ctorUninits);
+        verify25(patchedCtor, "GenCtorUninitTag8 patched");
+        Class<?> loadedCtor = defineIsolated(ctorCls.replace('/', '.'), patchedCtor);
+        Sink.reset();
+        loadedCtor.getConstructor(boolean.class, String.class).newInstance(Boolean.TRUE, "a");
+        loadedCtor.getConstructor(boolean.class, String.class).newInstance(Boolean.FALSE, "b");
+        check(Sink.headCount == 2, "GenCtorUninitTag8 executed both branches");
+
+        // 2. append_frame + same_locals_1_stack_item with ITEM_Uninitialized(0) AND pinned-param preservation.
+        String pinCls = "com/marrow/hostcore/GenPinUninitTag8";
+        MiniClassBuilder pb = new MiniClassBuilder(52, pinCls);
+        int objCls = pb.cpClass("java/lang/Object");
+        int objInit2 = pb.cpMethodref("java/lang/Object", "<init>", "()V");
+        byte[] makeCode = new byte[] {
+            (byte) 0xBB, (byte) (objCls >>> 8), (byte) objCls, // pc=0: new Object
+            0x4D, // pc=3: astore_2
+            0x1A, // pc=4: iload_0
+            (byte) 0x99, 0x00, 0x07, // pc=5: ifeq -> 12
+            0x2C, // pc=8: aload_2
+            (byte) 0xA7, 0x00, 0x04, // pc=9: goto -> 13
+            0x2C, // pc=12: aload_2 (append_frame Uninit(0))
+            (byte) 0xB7, (byte) (objInit2 >>> 8), (byte) objInit2, // pc=13: invokespecial (same_locals_1_stack_item Uninit(0))
+            0x1A, // pc=16: iload_0
+            (byte) 0x99, 0x00, 0x04, // pc=17: ifeq -> 21
+            0x00, // pc=20: nop
+            0x04, // pc=21: iconst_1 (chop 2)
+            (byte) 0xAC // pc=22: ireturn
+        };
+        byte[] makeSmt = new byte[] {
+            0x00, 0x03, // 3 frames
+            (byte) 252, 0x00, 12, 8, 0x00, 0x00, // append_frame(1) at pc=12: Uninit(0)
+            (byte) 64, 8, 0x00, 0x00, // same_locals_1_stack_item at pc=13: Uninit(0)
+            (byte) 249, 0x00, 7 // chop_frame(2) at pc=21
+        };
+        pb.addMethod(ACC_PUBLIC | ACC_STATIC, "makeObj", "(ILjava/lang/String;)I", 3, 3, makeCode, null,
+            new String[] { "StackMapTable" }, new byte[][] { makeSmt });
+        byte[] origPin = pb.toBytes();
+        verify25(origPin, "GenPinUninitTag8 orig");
+
+        byte[] patchedPin = ClassFilePatcherV2.patch(origPin, Arrays.asList(
+            MethodHook.head("makeObj", "(ILjava/lang/String;)I", SINK, "onHead", "()V"),
+            MethodHook.tail("makeObj", "(ILjava/lang/String;)I", SINK, "recordObj", "(Ljava/lang/Object;)V", aload(1))));
+        check(patchedPin != null, "GenPinUninitTag8 patched");
+        CodeInfo pinInfo = inspectCode(patchedPin, "makeObj", "(ILjava/lang/String;)I");
+        List<Integer> pinUninits = collectUninitOffsets(pinInfo.smtRaw);
+        check(pinUninits.equals(Arrays.asList(3, 3)),
+            "GenPinUninitTag8 shifted preserving tag-8 offsets to 3: " + pinUninits);
+        verify25(patchedPin, "GenPinUninitTag8 patched");
+        Class<?> loadedPin = defineIsolated(pinCls.replace('/', '.'), patchedPin);
+        Sink.reset();
+        Object r0 = loadedPin.getMethod("makeObj", int.class, String.class).invoke(null, Integer.valueOf(0), "keep");
+        Object r1 = loadedPin.getMethod("makeObj", int.class, String.class).invoke(null, Integer.valueOf(1), "keep");
+        check(Integer.valueOf(1).equals(r0) && Integer.valueOf(1).equals(r1)
+                && Sink.headCount == 2 && Sink.tailCount == 2 && "keep".equals(Sink.lastO7),
+            "GenPinUninitTag8 executed and preserved pinned slot 1");
+
+        // 3. Code length u16 overflow guard (>= 65536 after HEAD insertion).
+        MiniClassBuilder ob = new MiniClassBuilder(52, "com/marrow/hostcore/GenOverflowCode");
+        byte[] nearMax = new byte[65534];
+        nearMax[65533] = (byte) 0xB1;
+        ob.addMethod(ACC_PUBLIC | ACC_STATIC, "huge", "()V", 0, 0, nearMax, null, null, null);
+        final byte[] nearMaxBytes = ob.toBytes();
+        expectIae("patched code exceeding 65535 bytes rejected", new Runnable() {
+            @Override public void run() {
+                ClassFilePatcherV2.patch(nearMaxBytes, Collections.singletonList(
+                    MethodHook.head("huge", "()V", SINK, "onHead", "()V")));
+            }
+        });
+
+        // 4. Code sub-attribute attribute_length = Integer.MAX_VALUE overflow guard (must not throw AIOOBE).
+        MiniClassBuilder sb = new MiniClassBuilder(52, "com/marrow/hostcore/GenSubAttrOvf");
+        sb.addMethod(ACC_PUBLIC | ACC_STATIC, "f", "()V", 0, 0, new byte[] { (byte) 0xB1 }, null,
+            new String[] { "StackMapTable" }, new byte[][] { new byte[] { 0x00, 0x00 } });
+        final byte[] badSub = sb.toBytes();
+        // Locate trailing StackMapTable length field (6 bytes before end of classfile: 4-byte len + 2-byte body + 2-byte class_attrs=0).
+        int lenPos = badSub.length - 8;
+        badSub[lenPos] = 0x7F;
+        badSub[lenPos + 1] = (byte) 0xFF;
+        badSub[lenPos + 2] = (byte) 0xFF;
+        badSub[lenPos + 3] = (byte) 0xFF;
+        expectIae("Code sub-attribute Integer.MAX_VALUE length rejected", new Runnable() {
+            @Override public void run() {
+                ClassFilePatcherV2.patch(badSub, Collections.singletonList(
+                    MethodHook.head("f", "()V", SINK, "onHead", "()V")));
+            }
+        });
+
+        // 5. Unknown JVM opcodes and truncated wide instruction rejected with IllegalArgumentException.
+        int[] badOps = new int[] { 0xCA, 0xFE, 0xFF };
+        for (int op : badOps) {
+            MiniClassBuilder ub = new MiniClassBuilder(52, "com/marrow/hostcore/GenBadOp" + op);
+            ub.addMethod(ACC_PUBLIC | ACC_STATIC, "f", "()V", 0, 0, new byte[] { (byte) op }, null, null, null);
+            final byte[] badOpBytes = ub.toBytes();
+            expectIae("unknown opcode 0x" + Integer.toHexString(op), new Runnable() {
+                @Override public void run() {
+                    ClassFilePatcherV2.patch(badOpBytes, Collections.singletonList(
+                        MethodHook.head("f", "()V", SINK, "onHead", "()V")));
+                }
+            });
+        }
+        MiniClassBuilder wb = new MiniClassBuilder(52, "com/marrow/hostcore/GenTruncWide");
+        wb.addMethod(ACC_PUBLIC | ACC_STATIC, "f", "()V", 0, 0, new byte[] { (byte) 0xC4, 0x15, 0x00 }, null, null, null);
+        final byte[] truncWide = wb.toBytes();
+        expectIae("truncated wide opcode rejected", new Runnable() {
+            @Override public void run() {
+                ClassFilePatcherV2.patch(truncWide, Collections.singletonList(
+                    MethodHook.head("f", "()V", SINK, "onHead", "()V")));
+            }
+        });
+
+        // 6. Exhaustive truncation of real 15-entry Vessel MCPT1 blob (0..len-1) + unknown PatchKind tags 8..255.
+        byte[] golden = Base64.getDecoder().decode(VESSEL_MCPT_B64);
+        boolean allTruncRejected = true;
+        for (int n = 0; n < golden.length; n++) {
+            byte[] prefix = Arrays.copyOf(golden, n);
+            if (McptPatchReader.verify(prefix)) {
+                allTruncRejected = false;
+                break;
+            }
+            try {
+                McptPatchReader.read(prefix);
+                allTruncRejected = false;
+                break;
+            } catch (IllegalArgumentException expected) {
+                // ok
+            }
+        }
+        check(allTruncRejected, "all " + golden.length + " truncated prefixes of Vessel MCPT1 rejected with IAE");
+
+        boolean allBadKindsRejected = true;
+        for (int tag = McptPatchReader.KIND_COUNT; tag <= 255; tag++) {
+            byte[] badKind = golden.clone();
+            badKind[McptPatchReader.HEADER_BYTES + 60] = (byte) tag;
+            resealMcpt(badKind);
+            if (McptPatchReader.verify(badKind)) {
+                allBadKindsRejected = false;
+                break;
+            }
+            try {
+                McptPatchReader.read(badKind);
+                allBadKindsRejected = false;
+                break;
+            } catch (IllegalArgumentException expected) {
+                // ok
+            }
+        }
+        check(allBadKindsRejected, "all unknown MCPT1 PatchKind tags 8..255 rejected with IAE");
+    }
+
+    private static List<Integer> collectUninitOffsets(byte[] smt) {
+        List<Integer> out = new ArrayList<Integer>();
+        if (smt == null || smt.length < 2) {
+            return out;
+        }
+        int n = u16(smt, 0);
+        int p = 2;
+        for (int i = 0; i < n; i++) {
+            int tag = smt[p++] & 0xFF;
+            if (tag <= 63) {
+                continue;
+            } else if (tag <= 127) {
+                p = scanVerifType(smt, p, out);
+            } else if (tag == 247) {
+                p += 2;
+                p = scanVerifType(smt, p, out);
+            } else if (tag >= 248 && tag <= 251) {
+                p += 2;
+            } else if (tag >= 252 && tag <= 254) {
+                p += 2;
+                for (int k = 0; k < tag - 251; k++) {
+                    p = scanVerifType(smt, p, out);
+                }
+            } else if (tag == 255) {
+                p += 2;
+                int nl = u16(smt, p); p += 2;
+                for (int k = 0; k < nl; k++) {
+                    p = scanVerifType(smt, p, out);
+                }
+                int ns = u16(smt, p); p += 2;
+                for (int k = 0; k < ns; k++) {
+                    p = scanVerifType(smt, p, out);
+                }
+            }
+        }
+        return out;
+    }
+
+    private static int scanVerifType(byte[] smt, int p, List<Integer> out) {
+        int vt = smt[p++] & 0xFF;
+        if (vt == 7) {
+            return p + 2;
+        }
+        if (vt == 8) {
+            out.add(Integer.valueOf(u16(smt, p)));
+            return p + 2;
+        }
+        return p;
     }
 
     private static int u32(byte[] b, int p) {

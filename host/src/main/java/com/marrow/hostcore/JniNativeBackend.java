@@ -6,21 +6,28 @@ import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.nio.Buffer;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Java 8..21 {@link NativeBackend} backed by {@link MarrowNative} JNI forwarders and
- * little-endian direct {@link ByteBuffer}s.
+ * Java 8..21 (and forced {@code -Dmarrow.backend=jni} on Java 22+) {@link NativeBackend} backed
+ * by {@link MarrowNative} JNI forwarders and little-endian direct {@link ByteBuffer}s.
  *
- * <p>Uses {@code sun.misc.Unsafe} ({@code loadFence}, {@code storeFence}, {@code getLongVolatile},
- * {@code putOrderedLong}, and {@code copyMemory}) bound once via {@link MethodHandle} for ARM64
- * and x86_64 acquire/release ordering without requiring JDK-internal compile-time APIs under
- * {@code --release 8}. When {@code Unsafe} or a raw native buffer address is unavailable, falls
- * back to explicit {@code volatile} fence and per-region lock-ordered {@code ByteBuffer} cursor ops.
+ * <p>On Java 9+, binds public {@code java.lang.invoke.VarHandle} acquire/release fences and a
+ * little-endian {@code byteBufferViewVarHandle} (plus Java 13+ absolute bulk {@code ByteBuffer}
+ * copy and Java 22+ non-restricted {@code MemorySegment.ofBuffer(buf).address()}) via
+ * {@link MethodHandle} without touching {@code sun.misc.Unsafe} or {@code sun.nio.ch.DirectBuffer},
+ * eliminating JDK 24+/25 JEP 498 deprecation warnings while keeping the JNI C ABI unchanged.
+ * On Java 8 (where {@code VarHandle} does not exist), binds {@code sun.misc.Unsafe}
+ * ({@code loadFence}, {@code storeFence}, {@code getLongVolatile}, {@code putOrderedLong}, and
+ * {@code copyMemory}) once via {@link MethodHandle} for ARM64 and x86_64 acquire/release ordering
+ * under {@code --release 8}. When neither is available, falls back to an explicit {@code volatile}
+ * fence and per-region lock-ordered {@code ByteBuffer} cursor ops.
  *
  * <p>Zero global {@code gcPin} leak: every allocated region holds its own backing {@code ByteBuffer}
  * and is registered in a bounded per-backend list that {@link #shutdown()} clears.
@@ -32,6 +39,15 @@ public final class JniNativeBackend implements NativeBackend {
     private static final boolean NATIVE_LE = ByteOrder.nativeOrder() == ByteOrder.LITTLE_ENDIAN;
     private static final byte[] EMPTY_BYTES = new byte[0];
     private static final byte[] ZERO_CHUNK = new byte[4096];
+
+    private static final MethodHandle MH_VH_ACQUIRE_FENCE;
+    private static final MethodHandle MH_VH_RELEASE_FENCE;
+    private static final MethodHandle MH_VH_GET_ACQUIRE;
+    private static final MethodHandle MH_VH_SET_RELEASE;
+    private static final MethodHandle MH_BB_GET;
+    private static final MethodHandle MH_BB_PUT;
+    private static final MethodHandle MH_MS_BUFFER_ADDRESS;
+    private static final boolean HAS_VARHANDLE;
 
     private static final MethodHandle MH_LOAD_FENCE;
     private static final MethodHandle MH_STORE_FENCE;
@@ -45,6 +61,89 @@ public final class JniNativeBackend implements NativeBackend {
     private static final String DIRECT_ADDR_INIT_DIAG;
 
     static {
+        int feature = NativeBackend.javaFeatureVersion();
+        MethodHandles.Lookup pub = MethodHandles.publicLookup();
+
+        MethodHandle vhAcq = null;
+        MethodHandle vhRel = null;
+        MethodHandle vhGet = null;
+        MethodHandle vhSet = null;
+        boolean hasVh = false;
+        if (feature >= 9) {
+            try {
+                Class<?> vhCls = Class.forName("java.lang.invoke.VarHandle");
+                vhAcq = pub.findStatic(vhCls, "acquireFence", MethodType.methodType(void.class));
+                vhRel = pub.findStatic(vhCls, "releaseFence", MethodType.methodType(void.class));
+                Method bbView = MethodHandles.class.getMethod(
+                    "byteBufferViewVarHandle", Class.class, ByteOrder.class
+                );
+                Object vh = bbView.invoke(null, long[].class, ByteOrder.LITTLE_ENDIAN);
+                vhGet = pub.findVirtual(
+                    vhCls, "getAcquire", MethodType.methodType(long.class, ByteBuffer.class, int.class)
+                ).bindTo(vh);
+                vhSet = pub.findVirtual(
+                    vhCls, "setRelease", MethodType.methodType(void.class, ByteBuffer.class, int.class, long.class)
+                ).bindTo(vh);
+                hasVh = true;
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                vhAcq = null;
+                vhRel = null;
+                vhGet = null;
+                vhSet = null;
+                System.err.println("[Marrow] VarHandle init failed on Java " + feature + " (" + t + ")");
+            }
+        }
+        MH_VH_ACQUIRE_FENCE = vhAcq;
+        MH_VH_RELEASE_FENCE = vhRel;
+        MH_VH_GET_ACQUIRE = vhGet;
+        MH_VH_SET_RELEASE = vhSet;
+        HAS_VARHANDLE = hasVh;
+
+        MethodHandle bbGet = null;
+        MethodHandle bbPut = null;
+        if (feature >= 13) {
+            try {
+                MethodType mt = MethodType.methodType(
+                    ByteBuffer.class, int.class, byte[].class, int.class, int.class
+                );
+                MethodType voidMt = MethodType.methodType(
+                    void.class, ByteBuffer.class, int.class, byte[].class, int.class, int.class
+                );
+                bbGet = pub.findVirtual(ByteBuffer.class, "get", mt).asType(voidMt);
+                bbPut = pub.findVirtual(ByteBuffer.class, "put", mt).asType(voidMt);
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                bbGet = null;
+                bbPut = null;
+                System.err.println("[Marrow] ByteBuffer bulk copy init failed on Java " + feature + " (" + t + ")");
+            }
+        }
+        MH_BB_GET = bbGet;
+        MH_BB_PUT = bbPut;
+
+        MethodHandle msBufAddr = null;
+        if (feature >= NativeBackend.FFM_MIN_JAVA_FEATURE) {
+            try {
+                Class<?> msCls = Class.forName("java.lang.foreign.MemorySegment");
+                MethodHandle ofBuf = pub.findStatic(msCls, "ofBuffer", MethodType.methodType(msCls, Buffer.class));
+                MethodHandle addr = pub.findVirtual(msCls, "address", MethodType.methodType(long.class));
+                msBufAddr = MethodHandles.filterReturnValue(ofBuf, addr)
+                    .asType(MethodType.methodType(long.class, ByteBuffer.class));
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                msBufAddr = null;
+                System.err.println("[Marrow] MemorySegment.ofBuffer init failed on Java " + feature + " (" + t + ")");
+            }
+        }
+        MH_MS_BUFFER_ADDRESS = msBufAddr;
+
         MethodHandle loadFence = null;
         MethodHandle storeFence = null;
         MethodHandle getLongVol = null;
@@ -53,38 +152,47 @@ public final class JniNativeBackend implements NativeBackend {
         long byteBase = -1L;
         boolean ok = false;
         String diag = null;
-        try {
-            Class<?> unsafeCls = Class.forName("sun.misc.Unsafe");
-            Field f = unsafeCls.getDeclaredField("theUnsafe");
-            f.setAccessible(true);
-            Object unsafe = f.get(null);
-            MethodHandles.Lookup lk = MethodHandles.lookup();
+        if (hasVh) {
+            diag = "Skipped on Java " + feature + " (using VarHandle acquire/release)";
+        } else {
+            try {
+                Class<?> unsafeCls = Class.forName("sun.misc.Unsafe");
+                Field f = unsafeCls.getDeclaredField("theUnsafe");
+                f.setAccessible(true);
+                Object unsafe = f.get(null);
+                MethodHandles.Lookup lk = MethodHandles.lookup();
 
-            loadFence = lk.unreflect(unsafeCls.getMethod("loadFence")).bindTo(unsafe)
-                .asType(MethodType.methodType(void.class));
-            storeFence = lk.unreflect(unsafeCls.getMethod("storeFence")).bindTo(unsafe)
-                .asType(MethodType.methodType(void.class));
-            getLongVol = lk.unreflect(
-                unsafeCls.getMethod("getLongVolatile", Object.class, long.class)
-            ).bindTo(unsafe).asType(MethodType.methodType(long.class, Object.class, long.class));
-            putOrderedLong = lk.unreflect(
-                unsafeCls.getMethod("putOrderedLong", Object.class, long.class, long.class)
-            ).bindTo(unsafe).asType(MethodType.methodType(void.class, Object.class, long.class, long.class));
-            copyMem = lk.unreflect(
-                unsafeCls.getMethod("copyMemory", Object.class, long.class, Object.class, long.class, long.class)
-            ).bindTo(unsafe).asType(
-                MethodType.methodType(void.class, Object.class, long.class, Object.class, long.class, long.class)
-            );
-            Method baseOff = unsafeCls.getMethod("arrayBaseOffset", Class.class);
-            Method indexScale = unsafeCls.getMethod("arrayIndexScale", Class.class);
-            int scale = ((Integer) indexScale.invoke(unsafe, byte[].class)).intValue();
-            if (scale == 1) {
-                byteBase = ((Integer) baseOff.invoke(unsafe, byte[].class)).longValue();
+                loadFence = lk.unreflect(unsafeCls.getMethod("loadFence")).bindTo(unsafe)
+                    .asType(MethodType.methodType(void.class));
+                storeFence = lk.unreflect(unsafeCls.getMethod("storeFence")).bindTo(unsafe)
+                    .asType(MethodType.methodType(void.class));
+                getLongVol = lk.unreflect(
+                    unsafeCls.getMethod("getLongVolatile", Object.class, long.class)
+                ).bindTo(unsafe).asType(MethodType.methodType(long.class, Object.class, long.class));
+                putOrderedLong = lk.unreflect(
+                    unsafeCls.getMethod("putOrderedLong", Object.class, long.class, long.class)
+                ).bindTo(unsafe).asType(MethodType.methodType(void.class, Object.class, long.class, long.class));
+                copyMem = lk.unreflect(
+                    unsafeCls.getMethod("copyMemory", Object.class, long.class, Object.class, long.class, long.class)
+                ).bindTo(unsafe).asType(
+                    MethodType.methodType(void.class, Object.class, long.class, Object.class, long.class, long.class)
+                );
+                Method baseOff = unsafeCls.getMethod("arrayBaseOffset", Class.class);
+                Method indexScale = unsafeCls.getMethod("arrayIndexScale", Class.class);
+                int scale = ((Integer) indexScale.invoke(unsafe, byte[].class)).intValue();
+                if (scale == 1) {
+                    byteBase = ((Integer) baseOff.invoke(unsafe, byte[].class)).longValue();
+                }
+                ok = true;
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                diag = t.toString();
+                System.err.println(
+                    "[Marrow] sun.misc.Unsafe unavailable (" + diag + "); using synchronized volatile fallback"
+                );
             }
-            ok = true;
-        } catch (Throwable t) {
-            diag = t.toString();
-            System.err.println("[Marrow] sun.misc.Unsafe unavailable (" + diag + "); using synchronized volatile fallback");
         }
         MH_LOAD_FENCE = loadFence;
         MH_STORE_FENCE = storeFence;
@@ -97,20 +205,29 @@ public final class JniNativeBackend implements NativeBackend {
 
         MethodHandle directAddr = null;
         String directDiag = null;
-        try {
-            Class<?> dbCls = Class.forName("sun.nio.ch.DirectBuffer");
-            Method m = dbCls.getMethod("address");
-            directAddr = MethodHandles.lookup().unreflect(m)
-                .asType(MethodType.methodType(long.class, Object.class));
-        } catch (Throwable t) {
-            directDiag = t.toString();
+        if (msBufAddr != null) {
+            directDiag = null;
+        } else if (feature >= 9) {
+            directDiag = "Skipped sun.nio.ch.DirectBuffer on Java " + feature;
+        } else {
+            try {
+                Class<?> dbCls = Class.forName("sun.nio.ch.DirectBuffer");
+                Method m = dbCls.getMethod("address");
+                directAddr = MethodHandles.lookup().unreflect(m)
+                    .asType(MethodType.methodType(long.class, Object.class));
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                directDiag = t.toString();
+            }
         }
         MH_DIRECT_BUFFER_ADDRESS = directAddr;
         DIRECT_ADDR_INIT_DIAG = directDiag;
     }
 
     private final List<JniOffHeapRegion> allocations = new ArrayList<JniOffHeapRegion>();
-    private volatile boolean bound;
+    private final AtomicBoolean bound = new AtomicBoolean();
     private volatile long fallbackFenceWord;
 
     public JniNativeBackend() {}
@@ -150,13 +267,13 @@ public final class JniNativeBackend implements NativeBackend {
     @Override
     public boolean bind(String absDllPath) {
         boolean ok = MarrowNative.loadLibrary(absDllPath);
-        this.bound = ok;
+        this.bound.set(ok);
         return ok;
     }
 
     @Override
     public boolean isBound() {
-        return bound && MarrowNative.loaded;
+        return bound.get() && MarrowNative.loaded;
     }
 
     @Override
@@ -219,8 +336,7 @@ public final class JniNativeBackend implements NativeBackend {
 
     @Override
     public void shutdown() {
-        boolean wasBound = isBound();
-        bound = false;
+        boolean wasBound = bound.getAndSet(false) && MarrowNative.loaded;
         try {
             if (wasBound) {
                 MarrowNative.shutdown();
@@ -310,12 +426,20 @@ public final class JniNativeBackend implements NativeBackend {
 
     @Override
     public void releaseFence() {
+        if (HAS_VARHANDLE) {
+            try {
+                MH_VH_RELEASE_FENCE.invokeExact();
+                return;
+            } catch (Throwable t) {
+                throw rethrowHandle("VarHandle.releaseFence", t);
+            }
+        }
         if (HAS_UNSAFE) {
             try {
                 MH_STORE_FENCE.invokeExact();
                 return;
             } catch (Throwable t) {
-                throw rethrowUnsafe("storeFence", t);
+                throw rethrowHandle("Unsafe.storeFence", t);
             }
         }
         fallbackFenceWord = 1L;
@@ -323,12 +447,20 @@ public final class JniNativeBackend implements NativeBackend {
 
     @Override
     public void acquireFence() {
+        if (HAS_VARHANDLE) {
+            try {
+                MH_VH_ACQUIRE_FENCE.invokeExact();
+                return;
+            } catch (Throwable t) {
+                throw rethrowHandle("VarHandle.acquireFence", t);
+            }
+        }
         if (HAS_UNSAFE) {
             try {
                 MH_LOAD_FENCE.invokeExact();
                 return;
             } catch (Throwable t) {
-                throw rethrowUnsafe("loadFence", t);
+                throw rethrowHandle("Unsafe.loadFence", t);
             }
         }
         if (fallbackFenceWord == Long.MIN_VALUE) {
@@ -339,23 +471,54 @@ public final class JniNativeBackend implements NativeBackend {
     @Override
     public long loadLongAcquire(long addr) {
         checkAlignedNativeAddr(addr);
-        if (!HAS_UNSAFE) {
-            throw new UnsupportedOperationException(
-                "Raw-address loadLongAcquire requires sun.misc.Unsafe; use OffHeapRegion.loadLongAcquire"
-            );
+        if (HAS_VARHANDLE) {
+            JniOffHeapRegion region = findRegionForAddress(addr);
+            if (region != null) {
+                return region.loadLongAcquire(addr - region.alignedAddr);
+            }
         }
-        return unsafeLoadLongAcquire(addr);
+        if (HAS_UNSAFE) {
+            return unsafeLoadLongAcquire(addr);
+        }
+        throw new UnsupportedOperationException(
+            "Raw-address loadLongAcquire outside tracked allocations is unavailable without sun.misc.Unsafe; "
+                + "use OffHeapRegion.loadLongAcquire"
+        );
     }
 
     @Override
     public void storeLongRelease(long addr, long value) {
         checkAlignedNativeAddr(addr);
-        if (!HAS_UNSAFE) {
-            throw new UnsupportedOperationException(
-                "Raw-address storeLongRelease requires sun.misc.Unsafe; use OffHeapRegion.storeLongRelease"
-            );
+        if (HAS_VARHANDLE) {
+            JniOffHeapRegion region = findRegionForAddress(addr);
+            if (region != null) {
+                region.storeLongRelease(addr - region.alignedAddr, value);
+                return;
+            }
         }
-        unsafeStoreLongRelease(addr, value);
+        if (HAS_UNSAFE) {
+            unsafeStoreLongRelease(addr, value);
+            return;
+        }
+        throw new UnsupportedOperationException(
+            "Raw-address storeLongRelease outside tracked allocations is unavailable without sun.misc.Unsafe; "
+                + "use OffHeapRegion.storeLongRelease"
+        );
+    }
+
+    private JniOffHeapRegion findRegionForAddress(long addr) {
+        synchronized (allocations) {
+            for (int i = 0; i < allocations.size(); i++) {
+                JniOffHeapRegion r = allocations.get(i);
+                long base = r.alignedAddr;
+                if (base != 0L && r.size >= 8
+                        && Long.compareUnsigned(addr, base) >= 0
+                        && Long.compareUnsigned(addr - base, (long) r.size - 8L) <= 0) {
+                    return r;
+                }
+            }
+        }
+        return null;
     }
 
     private static long resolveDirectAddress(ByteBuffer buf) {
@@ -365,10 +528,23 @@ public final class JniNativeBackend implements NativeBackend {
                 return addr;
             }
         }
+        if (MH_MS_BUFFER_ADDRESS != null) {
+            try {
+                return (long) MH_MS_BUFFER_ADDRESS.invokeExact(buf);
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                System.err.println("[Marrow] MemorySegment.ofBuffer().address() failed: " + t);
+            }
+        }
         if (MH_DIRECT_BUFFER_ADDRESS != null) {
             try {
                 return (long) MH_DIRECT_BUFFER_ADDRESS.invokeExact((Object) buf);
             } catch (Throwable t) {
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
                 System.err.println("[Marrow] DirectBuffer.address() invocation failed: " + t);
             }
         }
@@ -426,11 +602,15 @@ public final class JniNativeBackend implements NativeBackend {
     }
 
     private static RuntimeException rethrowUnsafe(String op, Throwable t) {
-        System.err.println("[Marrow] Unsafe." + op + " failed: " + t);
+        return rethrowHandle("Unsafe." + op, t);
+    }
+
+    private static RuntimeException rethrowHandle(String op, Throwable t) {
+        System.err.println("[Marrow] " + op + " failed: " + t);
         if (t instanceof Error) {
             throw (Error) t;
         }
-        return new IllegalStateException("Unsafe." + op + " failed", t);
+        return new IllegalStateException(op + " failed", t);
     }
 
     private static final class JniOffHeapRegion implements OffHeapRegion {
@@ -543,6 +723,14 @@ public final class JniNativeBackend implements NativeBackend {
             if (len == 0) {
                 return;
             }
+            if (MH_BB_GET != null) {
+                try {
+                    MH_BB_GET.invokeExact(view, pos, dst, dstOff, len);
+                    return;
+                } catch (Throwable t) {
+                    throw rethrowHandle("ByteBuffer.get", t);
+                }
+            }
             if (alignedAddr != 0L && MH_COPY_MEMORY != null) {
                 unsafeCopyToArray(alignedAddr + pos, dst, dstOff, len);
                 return;
@@ -561,6 +749,14 @@ public final class JniNativeBackend implements NativeBackend {
             if (len == 0) {
                 return;
             }
+            if (MH_BB_PUT != null) {
+                try {
+                    MH_BB_PUT.invokeExact(view, pos, src, srcOff, len);
+                    return;
+                } catch (Throwable t) {
+                    throw rethrowHandle("ByteBuffer.put", t);
+                }
+            }
             if (alignedAddr != 0L && MH_COPY_MEMORY != null) {
                 unsafeCopyFromArray(src, srcOff, alignedAddr + pos, len);
                 return;
@@ -576,6 +772,13 @@ public final class JniNativeBackend implements NativeBackend {
             if ((pos & 7) != 0) {
                 throw new IllegalArgumentException("loadLongAcquire offset must be 8-byte aligned: " + offset);
             }
+            if (HAS_VARHANDLE && (alignedAddr & 7L) == 0L) {
+                try {
+                    return (long) MH_VH_GET_ACQUIRE.invokeExact(view, pos);
+                } catch (Throwable t) {
+                    throw rethrowHandle("VarHandle.getAcquire", t);
+                }
+            }
             if (alignedAddr != 0L && HAS_UNSAFE) {
                 return unsafeLoadLongAcquire(alignedAddr + pos);
             }
@@ -589,6 +792,14 @@ public final class JniNativeBackend implements NativeBackend {
             int pos = checkBounds(offset, 8L);
             if ((pos & 7) != 0) {
                 throw new IllegalArgumentException("storeLongRelease offset must be 8-byte aligned: " + offset);
+            }
+            if (HAS_VARHANDLE && (alignedAddr & 7L) == 0L) {
+                try {
+                    MH_VH_SET_RELEASE.invokeExact(view, pos, value);
+                    return;
+                } catch (Throwable t) {
+                    throw rethrowHandle("VarHandle.setRelease", t);
+                }
             }
             if (alignedAddr != 0L && HAS_UNSAFE) {
                 unsafeStoreLongRelease(alignedAddr + pos, value);
