@@ -188,6 +188,41 @@ pub fn jei_vcat_signature_matches(cached_len: u64, cached_hash: u64, raw_hex: [u
     std.hash.xxh64(raw_hex, 0u64) == cached_hash
 }
 
+// Consecutive `on_hud_2d` frames without `on_world_render_instanced` on hosts that
+// fire world-render hooks before treating the client as back on a menu screen.
+priv const JHK_WORLD_RENDER_STALE_FRAMES: u64 = 60u64
+
+@budget(max_heap_allocs: 0)
+priv fn jhk_camera_pose_is_live(cam: marrow.CameraPose) -> bool {
+    (std.f64.is_finite(cam.x) && cam.x != 0.0f64)
+        || (std.f64.is_finite(cam.y) && cam.y != 0.0f64)
+        || (std.f64.is_finite(cam.z) && cam.z != 0.0f64)
+        || cam.dim != 0i32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn jhk_world_render_is_stale(box_val: JhkLiveBox) -> bool {
+    box_val.world_render_seen
+        && box_val.hud_frames >= box_val.last_world_render_hud_frame
+        && (box_val.hud_frames - box_val.last_world_render_hud_frame) > JHK_WORLD_RENDER_STALE_FRAMES
+}
+
+priv fn jhk_is_world_active(box_val: JhkLiveBox) -> bool needs { marrow.Core } {
+    if box_val.snap.screen_open {
+        return true
+    }
+    if jhk_world_render_is_stale(box_val) {
+        return false
+    }
+    if box_val.in_world {
+        return true
+    }
+    if jhk_camera_pose_is_live(marrow.Core.camera_pose()) {
+        return true
+    }
+    marrow.Core.cfg_get_str("world_dir", "").len() > 0u64
+}
+
 @budget(max_heap_allocs: 0)
 priv fn jhk_is_hud_idle_hidden(
     visible: bool,
@@ -195,7 +230,11 @@ priv fn jhk_is_hud_idle_hidden(
     config_open: bool,
     host_screen_open: bool,
     always_show: bool,
+    in_world: bool,
 ) -> bool {
+    if !in_world {
+        return true
+    }
     if modal_open || config_open {
         return false
     }
@@ -599,6 +638,12 @@ priv struct JhkLiveBox {
     pub world_checked: bool
     /// `true` once a persisted `MTLV` profile has been loaded into or flushed from this box.
     pub world_loaded: bool
+    /// `true` while this client box is inside an active world session (gates overlay off menu screens).
+    pub in_world: bool
+    /// `true` once `on_world_render_instanced` has fired during the current world session.
+    pub world_render_seen: bool
+    /// `hud_frames` counter observed on the most recent `on_world_render_instanced` call.
+    pub last_world_render_hud_frame: u64
     /// `true` when `MCNT`, `MRC2`, `MTAG`, and `MLOC2` data are hydrated in `state`.
     pub assets_loaded: bool
     /// `true` if assets were ever loaded into `state` and must be cleared before reload.
@@ -770,6 +815,9 @@ priv fn jhk_fresh_box(gen: u64) -> JhkLiveBox {
         initialized: false
         world_checked: false
         world_loaded: false
+        in_world: false
+        world_render_seen: false
+        last_world_render_hud_frame: 0u64
         assets_loaded: false
         assets_ever_loaded: false
         rows_dirty: false
@@ -1096,10 +1144,56 @@ priv fn jhk_ensure_assets_loaded(
     } else {
         marrow.DataV2.recipe_count()
     }
+    jhk_log_catalog_icon_gaps(box_val.state)
     box_val.assets_loaded = true
     box_val.assets_ever_loaded = true
     box_val.asset_loads += 1u64
     box_val.rows_dirty = false
+}
+
+priv fn jhk_audit_catalog_keys(st: JeiRuntimeState) -> (u32, u32) {
+    let n: u64 = st.catalog.entries.len()
+    let empty_ids: u32 = 0u32
+    let zero_keys: u32 = 0u32
+    let i: u64 = 0u64
+    while i < n {
+        let has_id: bool = (i < st.catalog_ids.len() && st.catalog_ids[i].len() > 0u64)
+            || (i < st.catalog.resource_ids.len() && st.catalog.resource_ids[i].len() > 0u64)
+        if !has_id {
+            empty_ids += 1u32
+        }
+        let has_key: bool = st.catalog.entries[i].key != 0u64
+            || (i < st.catalog.uids.len() && st.catalog.uids[i].id_hash != 0u64)
+        if !has_key {
+            zero_keys += 1u32
+        }
+        i += 1u64
+    }
+    (empty_ids, zero_keys)
+}
+
+priv fn jhk_log_catalog_icon_gaps(st: JeiRuntimeState) needs { marrow.Core } {
+    let (empty_ids, zero_keys): (u32, u32) = jhk_audit_catalog_keys(st)
+    if empty_ids > 0u32 || zero_keys > 0u32 {
+        let total: u64 = st.catalog.entries.len()
+        marrow.Core.log(
+            marrow.LogLevel.Warn,
+            "jei: catalog audit found ${empty_ids} empty id(s) and ${zero_keys} zero key(s) out of ${total}",
+        )
+    }
+}
+
+priv fn jhk_inspect_catalog_key_gaps() -> (u32, u32) needs { marrow.Save } {
+    match jhk_try_claim_existing() {
+        .Ready { handle, persisted, slot } => {
+            let box_val: JhkLiveBox = move slot
+            let res: (u32, u32) = jhk_audit_catalog_keys(box_val.state)
+            jhk_release_live_box(handle, persisted, move box_val)
+            res
+        }
+        .Busy => (0u32, 0u32),
+        .Missing => (0u32, 0u32),
+    }
 }
 
 priv fn jhk_empty_hydration_info() -> JhkLiveHydrationInfo {
@@ -2339,7 +2433,7 @@ priv fn jhk_read_auth() -> JeiNetAuth needs { marrow.Save } {
 priv fn jhk_read_camera() -> (i32, marrow.Vec3d) needs { marrow.Core, marrow.Save } {
     let buf: [u8; 28] = [0u8; 28]
     let got: i64 = marrow.Save.load_blob(JEI_SAVE_KEY_CAMERA, mut buf)
-    if got < JEI_CAMERA_BLOB_BYTES.to_i64() {
+    if got != JEI_CAMERA_BLOB_BYTES.to_i64() {
         let cam: marrow.CameraPose = marrow.Core.camera_pose()
         let cx: f64 = if std.f64.is_finite(cam.x) { cam.x } else { 0.0f64 }
         let cy: f64 = if std.f64.is_finite(cam.y) { cam.y } else { 0.0f64 }
@@ -2577,6 +2671,7 @@ pub fn on_init() needs { marrow.Core, marrow.Assets, marrow.DataV2, marrow.Save 
     jhk_apply_snapshot(mut st, snap)
     let intern: component.ComponentInternTable = component.ComponentInternTable.new()
     let pop_meta: JhkPopulateMeta = jhk_populate_from_v2(mut st, mut intern, false, false, false)
+    jhk_log_catalog_icon_gaps(st)
     snap.loaded_catalog_count = JeiCatalog.len(st.catalog)
     let local_recipes: u32 = st.recipes.recipes.len().to_u32()
     let host_recipes: u32 = marrow.DataV2.recipe_count()
@@ -2599,6 +2694,9 @@ pub fn on_init() needs { marrow.Core, marrow.Assets, marrow.DataV2, marrow.Save 
             box_val.initialized = true
             box_val.world_checked = true
             box_val.world_loaded = loaded_mtlv
+            box_val.in_world = false
+            box_val.world_render_seen = false
+            box_val.last_world_render_hud_frame = 0u64
             box_val.assets_loaded = true
             box_val.assets_ever_loaded = true
             box_val.had_explicit_mcnt = false
@@ -2669,6 +2767,10 @@ pub fn on_shutdown() needs { marrow.Core, marrow.Save } {
                     box_val.snap_dirty = false
                 }
             }
+            box_val.in_world = false
+            box_val.world_render_seen = false
+            box_val.last_world_render_hud_frame = 0u64
+            box_val.world_loaded = false
             jhk_release_live_box(handle, persisted, move box_val)
             jhk_drop_live_box()
         }
@@ -2693,7 +2795,9 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Input, marrow.Assets, marrow
             defer jhk_release_live_box(handle, persisted, move box_val)
             jhk_ensure_hydrated(mut box_val)
             box_val.client_ticks += 1u64
-            let host_screen_open: bool = jhk_sync_active_screen_id(mut box_val)
+            let in_world: bool = jhk_is_world_active(box_val)
+            let raw_screen_open: bool = jhk_sync_active_screen_id(mut box_val)
+            let host_screen_open: bool = in_world && raw_screen_open
             let check_vcat: bool = box_val.state.state.visible || !box_val.vcat_loaded
             let src_changed: bool = jhk_check_live_sources_dirty(box_val, check_vcat)
             if src_changed {
@@ -3027,8 +3131,17 @@ priv fn jhk_build_sdk_overlay_view(
             }
             edit_tints.push(tint)
         }
+        let eff_key: u64 = if row.key != 0u64 {
+            row.key
+        } else if eu < st.catalog.uids.len() && st.catalog.uids[eu].id_hash != 0u64 {
+            st.catalog.uids[eu].id_hash
+        } else if reg_id.len() > 0u64 {
+            prim.id_hash_full(reg_id)
+        } else {
+            0u64
+        }
         items.push(JeiCatalogItem {
-            key: row.key
+            key: eff_key
             label: move label
             mod_name: move mod_name
             tooltip_detail: move detail
@@ -3454,6 +3567,31 @@ priv fn jhk_populate_modal_icon_ids(st: JeiRuntimeState, mut view: JeiSdkRecipeM
         ci += 1u64
     }
     view.catalyst_ids = move cids
+    let rn: u64 = view.recipes.len()
+    let ri: u64 = 0u64
+    while ri < rn {
+        let in_n: u64 = view.recipes[ri].inputs.len()
+        if view.recipes[ri].input_ids.len() < in_n {
+            let in_ids: Vec<str> = Vec.with_capacity<str>(in_n)
+            let ii: u64 = 0u64
+            while ii < in_n {
+                in_ids.push(jhk_catalog_id_for_key(st, view.recipes[ri].inputs[ii].key))
+                ii += 1u64
+            }
+            view.recipes[ri].input_ids = move in_ids
+        }
+        let out_n: u64 = view.recipes[ri].outputs.len()
+        if view.recipes[ri].output_ids.len() < out_n {
+            let out_ids: Vec<str> = Vec.with_capacity<str>(out_n)
+            let oi: u64 = 0u64
+            while oi < out_n {
+                out_ids.push(jhk_catalog_id_for_key(st, view.recipes[ri].outputs[oi].key))
+                oi += 1u64
+            }
+            view.recipes[ri].output_ids = move out_ids
+        }
+        ri += 1u64
+    }
 }
 
 priv fn jhk_build_sdk_recipe_modal_view(
@@ -4119,12 +4257,14 @@ priv fn jhk_render_hud_frame(
             .Right => jsdk_max_f32(JHK_PANEL_MARGIN, vw - JHK_PANEL_MARGIN - hw)
         }
         let hy: f32 = jsdk_max_f32(JHK_PANEL_MARGIN, vh - JHK_PANEL_MARGIN - hh - (if bm_visible { 24.0f32 } else { 0.0f32 }))
+        marrow.UiV2.push_layer(marrow.UiLayer.Bg)
         let hact: LookupHistoryAction = render_lookup_history_sdk(
             th,
             mut box_val.lookup_history,
             marrow.rect(hx, hy, hw, hh),
             !bm_visible,
         )
+        marrow.UiV2.pop_layer()
         if hact.toggle_bookmarks_clicked {
             box_val.state.bookmarks_visible = box_val.lookup_history.bookmarks_visible
             changed = true
@@ -4197,9 +4337,10 @@ priv fn jhk_render_hud_frame(
 /// Renders JEI's full SDK v2 HUD (`render_jei_hud_sdk`: ingredient overlay, bookmark rail,
 /// stacked `RecipesGui` modal, inventory highlights), `LookupHistoryOverlay`, edit-mode
 /// banner, and in-game `render_config_screen_sdk` against the resident `std.hot` box.
-/// Gated on `marrow.Core.gui_screen_open()` or `snap.screen_open` (unless
-/// `jei.always_show = "1"`, `config_screen.open`, or `recipe_modal.visible`) so it never
-/// covers the bare 3D world HUD while walking around.
+/// Strictly gated on an active world session (`jhk_is_world_active`) so it never leaks
+/// onto `TitleScreen` or `BackupConfirmScreen`, and further gated on
+/// `marrow.Core.gui_screen_open()` or `snap.screen_open` (unless `jei.always_show = "1"`,
+/// `config_screen.open`, or `recipe_modal.visible`) so it never covers the bare 3D world HUD.
 pub fn on_hud_2d() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.Assets, marrow.DataV2, marrow.Net, marrow.WorldWrite, marrow.Save } {
     let cur_tick: u64 = marrow.Core.tick()
     let mods: u8 = marrow.Input.mods_mask()
@@ -4221,6 +4362,10 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.Assets
             if !(vw > 0.0f32) || !(vh > 0.0f32) {
                 return
             }
+            let in_world: bool = jhk_is_world_active(box_val)
+            if !in_world && box_val.in_world {
+                box_val.in_world = false
+            }
             let host_screen_open: bool = jhk_sync_active_screen_id(mut box_val)
             let always_show: bool = jhk_read_always_show(box_val.always_show)
             box_val.always_show = always_show
@@ -4230,6 +4375,7 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.Assets
                 box_val.config_screen.open,
                 host_screen_open,
                 always_show,
+                in_world,
             )
             if jhk_check_live_sources_dirty(box_val, !idle_hidden || !box_val.vcat_loaded) {
                 box_val.assets_loaded = false
@@ -4253,6 +4399,7 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.Assets
                 box_val.config_screen.open,
                 host_screen_open,
                 always_show,
+                in_world,
             ) {
                 return
             }
@@ -4686,6 +4833,13 @@ pub fn on_world_load() needs { marrow.Core, marrow.Save } {
             let box_val: JhkLiveBox = move slot
             if !jei_hooks_world_load(mut box_val.state) {
                 let stale: bool = box_val.world_loaded || box_val.profile_dirty
+                if !stale {
+                    box_val.in_world = true
+                    box_val.world_render_seen = false
+                    box_val.last_world_render_hud_frame = box_val.hud_frames
+                    close_active_modal(mut box_val.state)
+                    ConfigScreenState.close_screen(mut box_val.config_screen)
+                }
                 jhk_release_live_box(handle, persisted, move box_val)
                 if stale {
                     jhk_drop_live_box()
@@ -4698,8 +4852,13 @@ pub fn on_world_load() needs { marrow.Core, marrow.Save } {
             box_val.snap.last_now_ms = box_val.state.last_now_ms
             box_val.world_checked = true
             box_val.world_loaded = true
+            box_val.in_world = true
+            box_val.world_render_seen = false
+            box_val.last_world_render_hud_frame = box_val.hud_frames
             box_val.profile_dirty = false
             box_val.rows_dirty = false
+            close_active_modal(mut box_val.state)
+            ConfigScreenState.close_screen(mut box_val.config_screen)
             jhk_sync_config_from_state(mut box_val)
             marrow.Save.cfg_set(JEI_CFG_DARK_THEME, if box_val.state.dark { "1" } else { "0" })
             if jhk_save_live_snapshot_blob(box_val.snap) {
@@ -4726,6 +4885,9 @@ pub fn on_world_load() needs { marrow.Core, marrow.Save } {
             box_val.snap = move snap
             box_val.world_checked = true
             box_val.world_loaded = true
+            box_val.in_world = true
+            box_val.world_render_seen = false
+            box_val.last_world_render_hud_frame = 0u64
             box_val.rows_dirty = true
             box_val.always_show = jhk_read_always_show(false)
             jhk_sync_config_from_state(mut box_val)
@@ -4796,6 +4958,9 @@ pub fn on_world_render_instanced() needs { marrow.Core, marrow.WorldRead, marrow
             let box_val: JhkLiveBox = move slot
             defer jhk_release_live_box(handle, persisted, move box_val)
             jhk_ensure_hydrated(mut box_val)
+            box_val.in_world = true
+            box_val.world_render_seen = true
+            box_val.last_world_render_hud_frame = box_val.hud_frames
             if !box_val.state.spawn_overlay && box_val.state.chunk_overlay == ChunkOverlayMode.Off {
                 return
             }

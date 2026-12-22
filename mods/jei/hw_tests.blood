@@ -156,6 +156,23 @@ test "jei_hw_hud_screen_gate_and_gui_sdk_interactions" {
         reset_jei_live_state()
         on_init()
 
+        // (b0) Out-of-world menu screen (`TitleScreen` / `BackupConfirmScreen`, `HF_MC_SCREEN_OPEN == 1`):
+        // zero draws even when `jei.always_show == "1"`.
+        marrow.sim_set_gui_screen(sim, true, 0u32)
+        marrow.Save.cfg_set(JEI_CFG_ALWAYS_SHOW, "1")
+        jhw_t_clear_frame(sim)
+        on_hud_2d()
+        assert jhw_t_frame_draw_count(sim) == 0u64
+        marrow.sim_set_gui_screen(sim, false, 0u32)
+        marrow.Save.cfg_set(JEI_CFG_ALWAYS_SHOW, "0")
+
+        // Enter an active world via live camera pose.
+        marrow.sim_set_camera_pose(sim, marrow.CameraPose {
+            x: 0.5f64, y: 64.0f64, z: 0.5f64,
+            yaw: 0.0f32, pitch: 0.0f32, partial_tick: 0.0f32,
+            dim: 0i32, pad: 0u64,
+        })
+
         // (b1) Default `screen_open == false` and `jei.always_show == "0"`: zero draws over bare HUD.
         jhw_t_clear_frame(sim)
         on_hud_2d()
@@ -164,7 +181,7 @@ test "jei_hw_hud_screen_gate_and_gui_sdk_interactions" {
         })
         assert bare_total == 0u64
 
-        // `jei.always_show == "1"` overrides the bare-HUD gate; resetting back to `"0"` re-hides it.
+        // `jei.always_show == "1"` overrides the bare-HUD gate while in-world; resetting back to `"0"` re-hides it.
         marrow.Save.cfg_set(JEI_CFG_ALWAYS_SHOW, "1")
         jhw_t_clear_frame(sim)
         on_hud_2d()
@@ -418,13 +435,26 @@ test "jei_hw_live_gui_screen_gate_and_camera_pose" {
         reset_jei_live_state()
         on_init()
 
-        // Default: both `Core.gui_screen_open()` and `snap.screen_open` are false -> hidden.
+        // Out-of-world menu screen (`TitleScreen` / `BackupConfirmScreen`): hidden even with `gui_screen_open == true`.
+        marrow.sim_set_gui_screen(sim, true, 0u32)
+        jhw_t_clear_frame(sim)
+        on_hud_2d()
+        assert jhw_t_frame_draw_count(sim) == 0u64
+
+        // Enter world via live camera pose.
+        marrow.sim_set_camera_pose(sim, marrow.CameraPose {
+            x: 0.5f64, y: 64.0f64, z: 0.5f64,
+            yaw: 0.0f32, pitch: 0.0f32, partial_tick: 0.0f32,
+            dim: 0i32, pad: 0u64,
+        })
+
+        // In-world with `Core.gui_screen_open()` and `snap.screen_open` false -> hidden.
         marrow.sim_set_gui_screen(sim, false, 0u32)
         jhw_t_clear_frame(sim)
         on_hud_2d()
         assert jhw_t_frame_draw_count(sim) == 0u64
 
-        // `sim_set_gui_screen(true, 1)` shows JEI overlay with `snap.screen_open == false`.
+        // `sim_set_gui_screen(true, 1)` shows JEI overlay in-world with `snap.screen_open == false`.
         marrow.sim_set_gui_screen(sim, true, 1u32)
         jhw_t_clear_frame(sim)
         on_hud_2d()
@@ -548,7 +578,7 @@ test "jei_hw_live_gui_screen_gate_and_camera_pose" {
         })
         assert moved_ok
 
-        // Staging `JEI_SAVE_KEY_CAMERA` still overrides live `Core.camera_pose()` when present.
+        // Staging `JEI_SAVE_KEY_CAMERA` overrides live `Core.camera_pose()` only when exact 28 bytes.
         let staged_cam: [u8; 28] = jei_encode_camera_pose(0i32, 100.5f64, 65.0f64, -49.5f64)
         assert marrow.Save.save_blob(JEI_SAVE_KEY_CAMERA, staged_cam)
         jhw_t_clear_beams(sim)
@@ -557,6 +587,89 @@ test "jei_hw_live_gui_screen_gate_and_camera_pose" {
             s.beam_draws.len()
         })
         assert override_batches == 2u64
+
+        // Truncated (27-byte) and oversized (29-byte) staged camera records fall through to live camera (1 batch).
+        assert marrow.Save.save_blob(JEI_SAVE_KEY_CAMERA, staged_cam[0u64..27u64])
+        jhw_t_clear_beams(sim)
+        on_world_render_instanced()
+        let short_batches: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 {
+            s.beam_draws.len()
+        })
+        assert short_batches == 1u64
+
+        let over_cam: [u8; 29] = [0u8; 29]
+        let oi: u64 = 0u64
+        while oi < 28u64 {
+            over_cam[oi] = staged_cam[oi]
+            oi += 1u64
+        }
+        over_cam[28u64] = 0xAAu8
+        assert marrow.Save.save_blob(JEI_SAVE_KEY_CAMERA, over_cam)
+        jhw_t_clear_beams(sim)
+        on_world_render_instanced()
+        let over_batches: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 {
+            s.beam_draws.len()
+        })
+        assert over_batches == 1u64
+
+        on_shutdown()
+    }
+}
+
+test "jei_hw_in_world_lifecycle_reset_and_stale_render_gate" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = jhw_t_make_sim()
+    defer marrow.sim_close(move sim)
+
+    provide { marrow.SimHostV2(sim) } {
+        reset_jei_live_state()
+        on_init()
+
+        // Before entering a world: open vanilla screen stays blocked (zero draws).
+        marrow.sim_set_gui_screen(sim, true, 0u32)
+        jhw_t_clear_frame(sim)
+        on_hud_2d()
+        assert jhw_t_frame_draw_count(sim) == 0u64
+
+        // on_world_load activates in-world state even without a prior saved MTLV profile.
+        on_world_load()
+        jhw_t_clear_frame(sim)
+        on_hud_2d()
+        assert jhw_t_tree_has(sim, "jei.overlay")
+
+        // on_shutdown resets in-world state so a subsequent on_init on TitleScreen draws 0.
+        on_shutdown()
+        on_init()
+        jhw_t_clear_frame(sim)
+        on_hud_2d()
+        assert jhw_t_frame_draw_count(sim) == 0u64
+
+        // on_world_render_instanced activates in-world state (1.7.10 / 1.21.1 path);
+        // once world-render callbacks stop for > JHK_WORLD_RENDER_STALE_FRAMES HUD frames
+        // (returning to TitleScreen), JEI hides again even if camera pose stays non-zero.
+        marrow.sim_set_camera_pose(sim, marrow.CameraPose {
+            x: 12.0f64, y: 70.0f64, z: -8.0f64,
+            yaw: 0.0f32, pitch: 0.0f32, partial_tick: 0.0f32,
+            dim: 0i32, pad: 0u64,
+        })
+        on_world_render_instanced()
+        jhw_t_clear_frame(sim)
+        on_hud_2d()
+        assert jhw_t_tree_has(sim, "jei.overlay")
+
+        let f: u64 = 0u64
+        while f <= JHK_WORLD_RENDER_STALE_FRAMES {
+            on_hud_2d()
+            f += 1u64
+        }
+        jhw_t_clear_frame(sim)
+        on_hud_2d()
+        assert jhw_t_frame_draw_count(sim) == 0u64
+
+        // Fresh on_world_load clears the stale world-render marker for the next world.
+        on_world_load()
+        jhw_t_clear_frame(sim)
+        on_hud_2d()
+        assert jhw_t_tree_has(sim, "jei.overlay")
 
         on_shutdown()
     }

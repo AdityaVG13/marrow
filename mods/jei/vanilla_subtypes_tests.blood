@@ -285,14 +285,15 @@ test "jvst_vcat_valid_round_trip_item_and_fluid" {
 }
 
 test "jvst_vcat_flags_empty_negative_damage_and_default_namespace" {
-    // Valid empty VCAT (0 entries, exact 16 bytes) leaves sentinel untouched and built.
-    let we: prim.ByteWriter = jvst_begin_vcat(0x0003u16, 0u32)
+    // Valid empty VCAT (flags == 0, 0 entries, exact 16 bytes) leaves sentinel untouched and built.
+    let we: prim.ByteWriter = jvst_begin_vcat(0u16, 0u32)
     let empty_raw: Vec<u8> = jvst_finish_vcat(move we)
     assert empty_raw.len() == JEI_VCAT_HEADER_BYTES
+    assert jvst_validate_zero_alloc(empty_raw.view_of()) == 0u32
     assert jvst_is_rejected_no_mutation(empty_raw.view_of())
 
-    // Non-zero flags, negative max_damage (clamped to 0), and ID without ':' (defaults to minecraft).
-    let w: prim.ByteWriter = jvst_begin_vcat(0x0001u16, 1u32)
+    // Zero flags, negative max_damage (clamped to 0), and ID without ':' (defaults to minecraft).
+    let w: prim.ByteWriter = jvst_begin_vcat(0u16, 1u32)
     jvst_push_vcat_entry(mut w, JEI_VCAT_KIND_ITEM, 16u8, -42i32, "snowball", "Snowball", "")
     let raw: Vec<u8> = jvst_finish_vcat(move w)
     let cat: JeiCatalog = JeiCatalog.new()
@@ -388,20 +389,64 @@ test "jvst_vcat_rejects_malformed_without_mutating_catalog" {
     let bad_surr: [u8; 3] = [0xEDu8, 0xA0u8, 0x80u8]
     let bad_ff: [u8; 1] = [0xFFu8]
 
+    let h_bad_u8: u64 = prim.id_hash_full(bad_u8)
+    let h_mc_x: u64 = prim.id_hash_full("minecraft:x")
+
     let wu1: prim.ByteWriter = jvst_begin_vcat(0u16, 2u32)
     jvst_push_vcat_entry(mut wu1, JEI_VCAT_KIND_ITEM, 64u8, 0i32, "minecraft:dirt", "Dirt", "")
-    jvst_push_vcat_entry_raw(mut wu1, JEI_VCAT_KIND_ITEM, 64u8, 0i32, 99u64, bad_u8, "X", "")
+    jvst_push_vcat_entry_raw(mut wu1, JEI_VCAT_KIND_ITEM, 64u8, 0i32, h_bad_u8, bad_u8, "X", "")
     assert jvst_is_rejected_no_mutation(jvst_finish_vcat(move wu1).view_of())
 
     let wu2: prim.ByteWriter = jvst_begin_vcat(0u16, 2u32)
     jvst_push_vcat_entry(mut wu2, JEI_VCAT_KIND_ITEM, 64u8, 0i32, "minecraft:dirt", "Dirt", "")
-    jvst_push_vcat_entry_raw(mut wu2, JEI_VCAT_KIND_ITEM, 64u8, 0i32, 99u64, "minecraft:x", bad_surr, "")
+    jvst_push_vcat_entry_raw(mut wu2, JEI_VCAT_KIND_ITEM, 64u8, 0i32, h_mc_x, "minecraft:x", bad_surr, "")
     assert jvst_is_rejected_no_mutation(jvst_finish_vcat(move wu2).view_of())
 
     let wu3: prim.ByteWriter = jvst_begin_vcat(0u16, 2u32)
     jvst_push_vcat_entry(mut wu3, JEI_VCAT_KIND_ITEM, 64u8, 0i32, "minecraft:dirt", "Dirt", "")
-    jvst_push_vcat_entry_raw(mut wu3, JEI_VCAT_KIND_ITEM, 64u8, 0i32, 99u64, "minecraft:x", "X", bad_ff)
+    jvst_push_vcat_entry_raw(mut wu3, JEI_VCAT_KIND_ITEM, 64u8, 0i32, h_mc_x, "minecraft:x", "X", bad_ff)
     assert jvst_is_rejected_no_mutation(jvst_finish_vcat(move wu3).view_of())
+}
+
+test "jvst_vcat_rejects_nonzero_flags_and_mismatched_hash" {
+    // Non-zero flags on both empty and populated VCAT frames must be rejected with zero mutation.
+    let bad_empty_flags: Vec<u8> = jvst_finish_vcat(jvst_begin_vcat(0x0001u16, 0u32))
+    assert jvst_validate_zero_alloc(bad_empty_flags.view_of()) == 0xFFFF_FFFFu32
+    assert jvst_is_rejected_no_mutation(bad_empty_flags.view_of())
+
+    let bad_flags_lo: Vec<u8> = jvst_sample_3_entry_vcat(0x0001u16)
+    assert jvst_validate_zero_alloc(bad_flags_lo.view_of()) == 0xFFFF_FFFFu32
+    assert jvst_is_rejected_no_mutation(bad_flags_lo.view_of())
+
+    let bad_flags_hi: Vec<u8> = jvst_sample_3_entry_vcat(0x8000u16)
+    assert jvst_validate_zero_alloc(bad_flags_hi.view_of()) == 0xFFFF_FFFFu32
+    assert jvst_is_rejected_no_mutation(bad_flags_hi.view_of())
+
+    let bad_flags_all: Vec<u8> = jvst_sample_3_entry_vcat(0xFFFFu16)
+    assert jvst_validate_zero_alloc(bad_flags_all.view_of()) == 0xFFFF_FFFFu32
+    assert jvst_is_rejected_no_mutation(bad_flags_all.view_of())
+
+    // Flipped 1-bit id_hash (LSB and MSB) and dummy non-zero hash on entry 1 after valid entry 0.
+    let h_iron: u64 = prim.id_hash_full("minecraft:iron_ingot")
+    let wf0: prim.ByteWriter = jvst_begin_vcat(0u16, 2u32)
+    jvst_push_vcat_entry(mut wf0, JEI_VCAT_KIND_ITEM, 64u8, 0i32, "minecraft:dirt", "Dirt", "")
+    jvst_push_vcat_entry_raw(mut wf0, JEI_VCAT_KIND_ITEM, 64u8, 0i32, h_iron ^ 1u64, "minecraft:iron_ingot", "Iron Ingot", "")
+    let raw_wf0: Vec<u8> = jvst_finish_vcat(move wf0)
+    assert jvst_validate_zero_alloc(raw_wf0.view_of()) == 0xFFFF_FFFFu32
+    assert jvst_is_rejected_no_mutation(raw_wf0.view_of())
+
+    let wf1: prim.ByteWriter = jvst_begin_vcat(0u16, 2u32)
+    jvst_push_vcat_entry(mut wf1, JEI_VCAT_KIND_ITEM, 64u8, 0i32, "minecraft:dirt", "Dirt", "")
+    jvst_push_vcat_entry_raw(mut wf1, JEI_VCAT_KIND_ITEM, 64u8, 0i32, h_iron ^ (1u64 << 63u64), "minecraft:iron_ingot", "Iron Ingot", "")
+    let raw_wf1: Vec<u8> = jvst_finish_vcat(move wf1)
+    assert jvst_validate_zero_alloc(raw_wf1.view_of()) == 0xFFFF_FFFFu32
+    assert jvst_is_rejected_no_mutation(raw_wf1.view_of())
+
+    let wfd: prim.ByteWriter = jvst_begin_vcat(0u16, 1u32)
+    jvst_push_vcat_entry_raw(mut wfd, JEI_VCAT_KIND_ITEM, 64u8, 0i32, 0xDEAD_BEEF_CAFE_BABEu64, "minecraft:iron_ingot", "Iron Ingot", "")
+    let raw_wfd: Vec<u8> = jvst_finish_vcat(move wfd)
+    assert jvst_validate_zero_alloc(raw_wfd.view_of()) == 0xFFFF_FFFFu32
+    assert jvst_is_rejected_no_mutation(raw_wfd.view_of())
 }
 
 test "jvst_synthesize_vanilla_subtypes_counts_uniqueness_and_keys" {
