@@ -53,6 +53,32 @@ The native `marrow` CLI (`cli/`) exposes the following Blood-first testing and c
 - `marrow capture-docs [--slug <s>] [--out <d>] [--list]`: captures docs DemoStage media and encodes web assets.
 - `marrow encode-web <in> -o <out.webp|out.webm>`: encodes PNG/MP4/MVID inputs with Pareto WebP/VP9 flags.
 
+## 1:1 Upstream Pixel-Diff Parity (`mod_parity.ts`)
+
+`tests/e2e/mod_parity.ts` checks Marrow frames against upstream NeoForge (`1.21.1`) or vanilla golden baselines listed in `tests/e2e/parity_cases.json` (seed `0x6D6172726F77`, `1280x720`, `guiScale: 2`, `time: 6000`, `weather: clear`, `ALSOFT_DRIVERS=null`).
+
+Default tolerances are strict:
+
+- Full frame: `max_mae_full = 0.002` (normalized RGBA MAE, `0.2%`)
+- Exact GUI/model crop: `max_mae_crop = 0.001` (`0.1%`; `0.002` for 3D `laser_node_3d` angles)
+- Changed pixels: `max_changed_pixel_pct = 0.5%`
+
+Common commands:
+
+```sh
+bun tests/e2e/mod_parity.ts --list
+bun tests/e2e/mod_parity.ts --self-test
+bun tests/e2e/mod_parity.ts --check-missing C:\Users\Lukem\AppData\Local\Temp\opencode\parity-ref
+bun tests/e2e/mod_parity.ts --compare C:\Users\Lukem\AppData\Local\Temp\opencode\parity-ref C:\Users\Lukem\AppData\Local\Temp\opencode\parity-marrow --out-report C:\Users\Lukem\AppData\Local\Temp\opencode\parity-report.json --strict
+bun tests/e2e/mod_parity.ts --crop-only frame.png 272,140,544,404 crop.png
+```
+
+When a compiled `marrow` CLI binary is present, `mod_parity.ts` runs `marrow diff-png --json` on both the full frame and temporary pure-TypeScript PNG crop pairs (deleted in `finally`). Otherwise it uses the pure-Bun codec and 5x diff generator in `tests/e2e/snapshot.ts`. Exit code is `0` only when every selected case is `PASS`, `1` on `FAIL` (or missing frames without `--strict`), and `2` on invalid arguments or missing frames under `--strict`.
+
+### Capturing Upstream Reference Frames
+
+Capture upstream NeoForge screenshots into an isolated, untracked temp folder (for example `C:\Users\Lukem\AppData\Local\Temp\opencode\parity-ref\<id>.png`). Never commit upstream reference PNGs to the repository, and keep PrismLauncher profiles read-only. Match `parity_cases.json` `defaults.options` (`1280x720`, `guiScale:2`, `renderClouds:false`, `bobView:false`, `fov:70`, `soundCategory_master:0.0`), launch with `ALSOFT_DRIVERS=null`, teleport to each case's `(x, y, z, yaw, pitch)` in player-feet coordinates, and save `<id>.png` (or `<mod>/<id>.png`).
+
 ## Safety & Isolation
 
 - `PrismLauncher` is strictly read-only; each Minecraft version boots inside an isolated temp `--gameDir` under `C:\Users\Lukem\AppData\Local\Temp\opencode\marrow-e2e-<ver>\`.

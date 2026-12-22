@@ -43,7 +43,7 @@
 <p align="center"><sub>All screenshots captured directly on standalone Marrow running on unmodified vanilla Minecraft 26.1.2.</sub></p>
 </details>
 
-> **Media status:** All preview stills above and all **45/45** docs captures on the site (`30` WebP stills + `15` VP9 WebM videos, with Opus audio on `first-effects`) were captured directly on standalone Marrow running on unmodified vanilla Minecraft `26.1.2`. Only replacing the homepage `bloodstream-demo.mp4` video and standalone FPS re-runs remain before release (`BLK-010`). All rows in **Measured numbers** below come directly from verified Marrow receipts.
+> **Media & benchmark status:** Preview stills above and **45/45** baseline docs captures on the site (`30` WebP stills + `15` VP9 WebM videos, with Opus audio on `first-effects`) were captured on standalone Marrow running on unmodified vanilla Minecraft `26.1.2`. `standalone-demo.webm` and docs captures are being re-shot with the real Minecraft `Mojangles` font, logical `guiScale`, real `uItem` icons, distinct `Bloodstream` shader presets, the real 3D `LaserIO` `laser_node.json` model, and scenic terrain (`BLK-010`). Prior `Bloodstream` `1.21.1` FPS receipts ([`rtx5070ti_fps.json`](tests/bench/receipts/rtx5070ti_fps.json), [`m4_air_fps.json`](tests/bench/receipts/m4_air_fps.json)) ran inside NeoForge alongside `Sodium`, `ImmediatelyFast`, `FerriteCore`, and `ModernFix`; standalone Marrow plus native performance-mod A/B parity is tracked in [`BLK-020`](site/docs/ledgers/BLOCKERS.md#blk-020-performance-parity). All rows in **Measured numbers** below come directly from verified Marrow receipts.
 
 ## Why Marrow
 
@@ -85,18 +85,18 @@ All figures below come from real Windows x64 runs (`marrow.exe bench` / `dev` / 
 | Warm 200-mod `.clot` `mmap` + header check | **56.1 µs** | 55.6 µs `mmap` + 0.5 µs header; `+ 22.1 µs` BLAKE3-256 verify; cold first `mmap`: **5.56 ms** (3-run median: 46.6 µs warm, 4.48 ms cold) |
 | Asset lookup (`.clot` VFS) | **12.26 ns/op** | 10,000 / 10,000 hits |
 | 10,000-node SoA factory tick | **35.56 µs/tick** | **0 B** allocated, 281.2M nodes/s (**7,500 edges**), vs. OpenJDK 25 `HashMap<Long, BlockEntity>`: **181.44 µs/tick** (180.0 KB/tick, 5.10x faster) and cached direct-ref OOP: **80.03 µs/tick** (2.25x faster), all at **7,500 edges (bit-exact checksum 62670352)** ([`java_blockentity_10k.json`](tests/bench/receipts/java_blockentity_10k.json)) |
-| 5-mod upstream asset import (`marrow import-assets`) | **2,788/2,788 PNGs** | `jei`, `refinedstorage`, `enderio`, `mekanism`, `laserio` decoded in **399.74 ms**; **28.26 MB** total `.clot` vs. **56.07 MB** ZIPs, **0** failed, **0** leaked ([`asset_import.json`](tests/bench/receipts/asset_import.json)) |
+| 5-mod upstream asset import (`marrow import-assets`) | **2,788/2,788 PNGs** | `jei`, `refinedstorage`, `enderio`, `mekanism`, `laserio`: **21,435** included assets (**59** sounds; `enderio` **0** sounds), **420.34 ms** under concurrent load, **28.26 MB** `.clot` vs. **56.07 MB** ZIPs, **0** failed, **0** leaked; exact reconciliation `21,435 + 10,428 + 4,242 + 9 = 36,114` ([`asset_import.json`](tests/bench/receipts/asset_import.json)) |
 | Native live reload (`marrow dev --once`) | **292 ms** | Rebuild + live `HTTP 200` reload; built in natively (neither Fabric nor NeoForge ships built-in save-to-reload) |
 | Legacy JAR audit (`audit-legacy`) | **19.0 ms** | 24 JARs + 179 nested Jar-in-Jar (9,452 entries) |
 | Loader + shader stack size (disk) | **74.2 MiB → 58.7 KiB** | Top-30 Modrinth shaderpack ZIPs (77.8 MB decimal) vs. Bloodstream 30-pack ZIP (1,294× smaller). Fabric 0.19.3 + API + Iris + Sodium = **10.53 MiB**; NeoForge 21.1.250 + Iris + Sodium = **18.27 MiB** ([`bundle_sizes.json`](tests/bench/receipts/bundle_sizes.json)) |
 
-<sub>For full-game startup context on the same machine, [`prism_startup.json`](tests/bench/receipts/prism_startup.json) records existing PrismLauncher packs taking 15.2 s (NeoForge 1.21.1, 5 JARs) to 45.8 s (ATM10SKY, 329 JARs) and 96.1 s (E2E 1.12.2, 271 JARs).</sub>
+<sub>For full-game startup context on the same machine, [`prism_startup.json`](tests/bench/receipts/prism_startup.json) records existing PrismLauncher packs taking 15.2 s (NeoForge 1.21.1, 5 JARs) to 45.8 s (ATM10SKY, 329 JARs) and 96.1 s (E2E 1.12.2, 271 JARs). Prior `Bloodstream` `1.21.1` FPS receipts ran inside NeoForge alongside `Sodium`, `ImmediatelyFast`, `FerriteCore`, and `ModernFix`; standalone Marrow plus native performance-mod A/B parity is tracked in [`BLK-020`](site/docs/ledgers/BLOCKERS.md#blk-020-performance-parity).</sub>
 
 ## How it works & packages
 
 Marrow compiles a modpack's manifests, hooks, and assets ahead of time into one immutable, content-addressed `.clot` image that the loader maps straight into memory (`mmap`) and checks with BLAKE3-256. A tiny Java host agent (`host`) bridges Minecraft across `1.7.10`, `1.21.1`, and `26.1.2` over a single 10-function C ABI (FFM on Java 25, JNI on Java 8/21), with zero ASM or Mixin. Mods declare `caps: []` (deny-by-default) and are quarantined automatically after 3 traps in 60 seconds.
 
-Every Blood package lives in [`workspace.blood`](workspace.blood) under a strict dependency DAG (`Tier(dep) < Tier(pkg)`):
+All **63** active Blood packages live in [`workspace.blood`](workspace.blood) under a strict dependency DAG (`Tier(dep) < Tier(pkg)`, `0` cycles):
 
 | Tier | Path | Package | Responsibility |
 |---:|---|---|---|
@@ -105,13 +105,12 @@ Every Blood package lives in [`workspace.blood`](workspace.blood) under a strict
 | **0** | `packages/core/manifest` | `manifest` | `marrow.blood` parser, capability bitmaps, topological sort |
 | **0** | `packages/core/math`, `packages/core/image` | `math`, `image` | Vectors, matrices, color/damping helpers, pure-Blood PNG codec |
 | **0** | `packages/core/text` | `text` | Text styling, wrapping, locale, `TrigramIndex`, and `ascii_lower` |
-| **0** | `packages/game/sim` | `sim` | Legacy registries, recipes, and worldgen (`sim/machine.blood` removed; retiring as callers move to `text`) |
-| **1** | `packages/sdk` | `marrow` | Public mod SDK (`Host`, `Ui`, `Gpu`, `Sim`) and deterministic `SimHost` |
+| **1** | `packages/sdk` | `marrow` | Public mod SDK (`Host`, `Ui`, `Gpu`, `World`, `Data`) and deterministic `SimHost` |
 | **1** | `packages/engine/sys` | `sys` | Thin C11 OS shim (OpenGL, `mmap`, dynamic loading, IPC, JNI) |
 | **2** | `packages/engine/gpu`, `packages/engine/ui` | `gpu`, `ui` | OpenGL pipeline/cache/bloom; immediate-mode 2D HUD + semantic UI tree |
 | **2** | `packages/agent/agent` | `agent` | Loopback HTTP/1.1 headless driver, virtual clock, 3-in-60 quarantine |
 | **3** | `packages/runtime` | `runtime` | Native shared library (`marrow.dll`/`.dylib`/`.so`), `.clot` mount, 10-fn C ABI |
-| **3** | `cli` | `cli` | Single native `marrow` CLI (22 commands: `new`, `check`, `test`, `build`, `fuse`, `inspect`, `import-assets`, `dev`, `install`, `drive`, `mcp`, `skill`, `bench`, `audit-legacy`, `diff-png`, `docs`, `arena-init`, `capture-docs`, `encode-web`, `gen-pack`, `doctor`, `tree`) |
+| **3** | `cli` | `cli` | Single native `marrow` CLI (25 commands: `new`, `check`, `test`, `prop`, `build`, `fuse`, `inspect`, `import-assets`, `dev`, `install`, `drive`, `mcp`, `skill`, `bench`, `audit-legacy`, `audit-mods`, `diff-png`, `docs`, `arena-init`, `launch-plan`, `capture-docs`, `encode-web`, `gen-pack`, `doctor`, `tree`) |
 | **3** | `host` | *(Java)* | Thin `-javaagent` and JNI/FFM bridge for `1.7.10`, `1.21.1`, `26.1.2`, and server |
 | **4** | `mods/*` | `bloodstream`, `jei`, `refinedstorage`, `enderio`, `mekanism`, `laserio` | Shaders (30 packs) plus unofficial clean-room Blood mod ports |
 | **4** | `examples/*` | `ember`, `showcase`, `vitals`, `optic`, `probe`, `siphon` | Guide samples, FPS HUD, zoom/freecam, mod inspector, and SoA factory sim |
@@ -145,7 +144,7 @@ marrow import-assets laserio ./LaserIO.zip -o laserio.clot  # jei, refinedstorag
 
 ## Status & ledgers
 
-Marrow is in **active development**. The core workspace packages, native runtime, 22-command `marrow` CLI, Java host agent, headless driver, `mods/` (`Bloodstream`, plus unofficial MIT/CC0/Unlicense clean-room ports of `JEI`, `Refined Storage`, `Ender IO`, `Mekanism`, and `LaserIO`), and `examples/` (`Ember`, `Showcase`, `Vitals`, `Optic`, `Probe`, and `Siphon`) are in this repository. `marrow import-assets` imports allowed upstream assets for `jei`, `refinedstorage`, `enderio`, `mekanism`, and `laserio`, and **45/45** live standalone `26.1.2` docs captures are complete using canonical seed `0x6D6172726F77` (`120265299357559`). Legacy `packages/game/sim/machine.blood` (`MachineKind` / `MachineWorld`) has been removed.
+Marrow is in **active development**. The core workspace packages, native runtime, 25-command `marrow` CLI, Java host agent, headless driver, `mods/` (`Bloodstream`, plus unofficial MIT/CC0/Unlicense clean-room ports of `JEI`, `Refined Storage`, `Ender IO`, `Mekanism`, and `LaserIO`), and `examples/` (`Ember`, `Showcase`, `Vitals`, `Optic`, `Probe`, and `Siphon`) are in this repository. `marrow import-assets` imports allowed upstream assets for `jei`, `refinedstorage`, `enderio`, `mekanism`, and `laserio`, and **45/45** baseline standalone `26.1.2` docs captures exist using canonical seed `0x6D6172726F77` (`120265299357559`) and are being re-shot under `BLK-010`. Legacy `packages/game/sim/` has been removed (`BLK-012`), leaving `63` active workspace packages and `0` cycles.
 
 - [`AGENTS.md`](AGENTS.md) - repository rules, portability contract, and Definition of Done
 - [`site/docs/specs/MARROW_ARCHITECTURE.md`](site/docs/specs/MARROW_ARCHITECTURE.md) - wire ABI, `.clot` layout, and full architecture spec
