@@ -9,7 +9,8 @@ priv const INV_VERSION: u32 = 1u32
 priv const INV_HEADER_BYTES: u64 = 32u64
 priv const INV_SLOT_BYTES: u64 = 24u64
 priv const INV_TRAILER_BYTES: u64 = 8u64
-priv const INV_MAX_SLOTS: u64 = 1_048_576u64
+/// Maximum number of slots permitted in an `Inventory` (`1,048,576`).
+pub const INV_MAX_SLOTS: u64 = 1_048_576u64
 
 /// Flat SoA resource inventory supporting arbitrary per-slot limits and dirty tracking.
 pub struct Inventory {
@@ -37,14 +38,16 @@ priv fn inv_mark_dirty(mut inv: Inventory, slot: u64) {
     inv.dirty_words[word] = inv.dirty_words[word] | bit
 }
 
-/// Allocates an empty `Inventory` with `slot_count` slots each capped at `default_limit` (clamped `>= 0`).
+/// Allocates an empty `Inventory` with `slot_count` slots (clamped to `<= INV_MAX_SLOTS`)
+/// each capped at `default_limit` (clamped `>= 0`).
 pub fn Inventory.new(slot_count: u64, default_limit: i64) -> Inventory {
+    let slots: u64 = if slot_count > INV_MAX_SLOTS { INV_MAX_SLOTS } else { slot_count }
     let lim: i64 = clamp_limit(default_limit)
-    let words: u64 = bitset_words_u64(slot_count)
+    let words: u64 = bitset_words_u64(slots)
     Inventory {
-        keys: Vec.filled<u64>(slot_count, 0u64),
-        amounts: Vec.filled<i64>(slot_count, 0i64),
-        limits: Vec.filled<i64>(slot_count, lim),
+        keys: Vec.filled<u64>(slots, 0u64),
+        amounts: Vec.filled<i64>(slots, 0i64),
+        limits: Vec.filled<i64>(slots, lim),
         dirty_words: Vec.filled<u64>(words, 0u64),
         revision: 0u64,
         default_limit: lim,
@@ -419,8 +422,19 @@ pub fn Inventory.dirty_count(inv: Inventory) -> u64 {
 }
 
 /// Serializes `inv` into a little-endian binary blob with an 8-byte BLAKE3-64 integrity trailer.
-pub fn Inventory.serialize_bin(inv: Inventory) -> Vec<u8> {
+///
+/// Returns `.None` without allocating the payload if `inv` exceeds `INV_MAX_SLOTS`, has
+/// mismatched SoA column lengths, has a negative `default_limit`, or contains slot values that
+/// `Inventory.deserialize_bin` would reject.
+pub fn Inventory.serialize_bin_checked(inv: Inventory) -> Option<Vec<u8>> {
     let n: u64 = inv.keys.len()
+    if n > INV_MAX_SLOTS
+        || inv.amounts.len() != n
+        || inv.limits.len() != n
+        || inv.default_limit < 0i64
+    {
+        return .None
+    }
     let total: u64 = INV_HEADER_BYTES + n * INV_SLOT_BYTES + INV_TRAILER_BYTES
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total)
     out.push_u32_le(INV_MAGIC)
@@ -431,9 +445,22 @@ pub fn Inventory.serialize_bin(inv: Inventory) -> Vec<u8> {
     out.push_u64_le(inv.revision)
     let i: u64 = 0u64
     while i < n {
-        out.push_u64_le(inv.keys[i])
-        out.push_u64_le(inv.amounts[i].to_u64())
-        out.push_u64_le(inv.limits[i].to_u64())
+        let k: u64 = inv.keys[i]
+        let amt: i64 = inv.amounts[i]
+        let lim: i64 = inv.limits[i]
+        if amt < 0i64 || lim < 0i64 {
+            return .None
+        }
+        if k == 0u64 {
+            if amt != 0i64 {
+                return .None
+            }
+        } else if !key_is_valid(ResourceKey { bits: k }) || amt == 0i64 {
+            return .None
+        }
+        out.push_u64_le(k)
+        out.push_u64_le(amt.to_u64())
+        out.push_u64_le(lim.to_u64())
         i += 1u64
     }
     let digest: [u8; 32] = std.hash.blake3(out.view_of())
@@ -442,7 +469,22 @@ pub fn Inventory.serialize_bin(inv: Inventory) -> Vec<u8> {
         out.push_byte(digest[i])
         i += 1u64
     }
-    std.bytes.Bytes.into_vec(move out)
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Serializes `inv` into a little-endian binary blob with an 8-byte BLAKE3-64 integrity trailer.
+///
+/// Traps if `inv` cannot be serialized as a valid `deserialize_bin` payload (for example,
+/// when `keys` was grown past `INV_MAX_SLOTS` directly). Use `Inventory.serialize_bin_checked`
+/// to handle invalid inventories without trapping.
+pub fn Inventory.serialize_bin(inv: Inventory) -> Vec<u8> {
+    match Inventory.serialize_bin_checked(inv) {
+        .Some(bytes) => move bytes,
+        .None => {
+            assert false
+            Vec.new<u8>()
+        },
+    }
 }
 
 /// Deserializes an `Inventory` produced by `serialize_bin`.

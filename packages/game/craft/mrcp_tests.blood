@@ -969,3 +969,83 @@ test "mrcp_v2_compact_datapack_open_any_load_and_zero_alloc" {
     tam_signed[100u64] = tam_signed[100u64] ^ 0x01u8
     assert MrcpView.open_any(tam_signed.view_of()) is .Err(MrcpError.DigestMismatch)
 }
+
+test "mrcp_compact_chance_q16_preserves_endpoints_and_clamps_intermediates" {
+    let empty_pl: [u8; 0] = []
+    let base: Vec<u8> = mrcp_t_build_compact_sample(empty_pl)
+    // Compact output record starts at 64 + 56 + 8 + 16 = 144; chance_q16 is at offset +12.
+    let q_off: u64 = 144u64 + 12u64
+
+    let inputs_q: [u16; 11] = [
+        0u16, 1u16, 2u16, 3u16, 4u16, 32768u16, 65531u16, 65532u16, 65533u16, 65534u16, 65535u16,
+    ]
+    let expect_bps: [u16; 11] = [
+        0u16, 1u16, 1u16, 1u16, 1u16, 5000u16, 9999u16, 9999u16, 9999u16, 9999u16, 10000u16,
+    ]
+
+    let blob: Vec<u8> = base.clone()
+    let ci: u64 = 0u64
+    while ci < 11u64 {
+        let q: u16 = inputs_q[ci]
+        blob[q_off] = (q & 0xFFu16).to_u8()
+        blob[q_off + 1u64] = ((q >> 8u16) & 0xFFu16).to_u8()
+        let raw: [u8] = blob.view_of()
+        let .Ok(v) = MrcpView.open_compact(raw) else { assert false; return }
+        let .Some(o) = MrcpView.output_at(v, raw, 0u32) else { assert false; return }
+        assert o.chance_bps == expect_bps[ci]
+        ci += 1u64
+    }
+
+    let planks: u64 = mrcp_t_hash("minecraft:planks")
+    let oak: u64 = mrcp_t_hash("minecraft:oak_planks")
+    let stick: u64 = mrcp_t_hash("minecraft:stick")
+    let tags: TagStore = TagStore.new()
+    TagStore.add_member(mut tags, planks, oak)
+    TagStore.build(mut tags)
+    let solver: AutocraftSolver = AutocraftSolver.default()
+
+    // 65,534/65,535 is NOT guaranteed: planner rejects it and internal step does not award it.
+    let near: Vec<u8> = base.clone()
+    near[q_off] = 0xFEu8
+    near[q_off + 1u64] = 0xFFu8
+    let idx_near: RecipeIndex = RecipeIndex.new()
+    assert mrcp_load_any_into(near.view_of(), mut idx_near).is_ok()
+    assert idx_near.outputs[0u64].chance_bps == 9999u16
+    let p_near: CraftPlan = AutocraftSolver.plan(solver, idx_near, tags, [(oak, 10i64)], stick, 1i64)
+    assert !p_near.ok && p_near.err_code == CRAFT_ERR_MISSING
+
+    let primary: u64 = mrcp_t_hash("minecraft:bowl")
+    let idx_pair: RecipeIndex = RecipeIndex.new()
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx_pair, 1u32, RecipeKind.Shaped,
+        [Ingredient.item(oak, 1i64)],
+        [Output.guaranteed(primary, 1i64), idx_near.outputs[0u64]],
+        "bowl_with_near_bonus",
+    )
+    RecipeIndex.build(mut idx_pair)
+    let p_pair: CraftPlan = AutocraftSolver.plan(solver, idx_pair, tags, [(oak, 1i64)], primary, 1i64)
+    assert p_pair.ok
+    let t_pair: CraftTask = CraftTask.from_plan(p_pair, primary, 1i64)
+    assert CraftTask.start(mut t_pair)
+    let disp: Vec<(u64, i64)> = Vec.new<(u64, i64)>()
+    assert CraftTask.step(mut t_pair, idx_pair, mut disp) == 1u32
+    assert t_pair.state == TaskState.Completed
+    let pair_outs: Vec<(u64, i64)> = CraftTask.take_outputs(mut t_pair)
+    assert find_item_count(pair_outs.view_of(), primary) == 1i64
+    assert find_item_count(pair_outs.view_of(), stick) == 0i64
+
+    // 65,535/65,535 IS guaranteed and awarded by CraftTask.step.
+    let full: Vec<u8> = base.clone()
+    full[q_off] = 0xFFu8
+    full[q_off + 1u64] = 0xFFu8
+    let idx_full: RecipeIndex = RecipeIndex.new()
+    assert mrcp_load_any_into(full.view_of(), mut idx_full).is_ok()
+    assert idx_full.outputs[0u64].chance_bps == CHANCE_FULL_BPS
+    let p_full: CraftPlan = AutocraftSolver.plan(solver, idx_full, tags, [(oak, 1i64)], stick, 4i64)
+    assert p_full.ok
+    let t_full: CraftTask = CraftTask.from_plan(p_full, stick, 4i64)
+    assert CraftTask.start(mut t_full)
+    assert CraftTask.step(mut t_full, idx_full, mut disp) == 1u32
+    assert t_full.state == TaskState.Completed
+    assert find_item_count(CraftTask.take_outputs(mut t_full).view_of(), stick) == 4i64
+}

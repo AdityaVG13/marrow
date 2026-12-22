@@ -63,6 +63,8 @@ pub struct CraftStep {
     pub in_off: u32
     /// Number of `(item_key, count)` entries in `CraftPlan.step_inputs` for this step.
     pub in_len: u16
+    /// Canonical non-zero recipe definition fingerprint captured when planned (`0` when unset).
+    pub recipe_fp: u64 = 0u64
 }
 
 /// Result returned by `AutocraftSolver.plan` and `AutocraftSolver.plan_craft`.
@@ -380,6 +382,7 @@ priv fn dummy_step() -> CraftStep {
         is_processing: false
         in_off: 0u32
         in_len: 0u16
+        recipe_fp: 0u64
     }
 }
 
@@ -839,7 +842,44 @@ priv fn coalesce_recipe_ings(mut st: SolverState, recipes: RecipeIndex, r_idx: u
         }
         ii += 1u64
     }
-    (COAL_OK, st.coal_ings.len().to_u32())
+    // Stably partition so exact (non-tag) ingredients precede tags in the same recipe,
+    // preventing an earlier overlapping tag from consuming stock needed by an exact input.
+    let end: u64 = st.coal_ings.len()
+    let first_tag: u64 = base
+    while first_tag < end && !st.coal_ings[first_tag].is_tag {
+        first_tag += 1u64
+    }
+    let needs_reorder: bool = false
+    let scan: u64 = first_tag
+    while scan < end {
+        if !st.coal_ings[scan].is_tag {
+            needs_reorder = true
+            break
+        }
+        scan += 1u64
+    }
+    if needs_reorder {
+        let tags_tmp: Vec<CoalIng> = Vec.with_capacity<CoalIng>(end - first_tag)
+        let w: u64 = first_tag
+        let r_i: u64 = first_tag
+        while r_i < end {
+            let item: CoalIng = st.coal_ings[r_i]
+            if item.is_tag {
+                tags_tmp.push(item)
+            } else {
+                st.coal_ings[w] = item
+                w += 1u64
+            }
+            r_i += 1u64
+        }
+        let t_i: u64 = 0u64
+        while t_i < tags_tmp.len() {
+            st.coal_ings[w] = tags_tmp[t_i]
+            w += 1u64
+            t_i += 1u64
+        }
+    }
+    (COAL_OK, end.to_u32())
 }
 
 priv fn make_item_frame(slot: u32, need: i64, flags: u8) -> Frame {
@@ -977,9 +1017,7 @@ priv fn emit_step_inputs(
             let .Some(prod) = checked_mul_i64(ing.count, crafts) else {
                 return .None
             }
-            if !checked_add_bag(mut resolved, ing.key_or_tag, prod) {
-                return .None
-            }
+            resolved.push((ing.key_or_tag, prod))
         }
         ci += 1u64
     }
@@ -990,19 +1028,35 @@ priv fn emit_step_inputs(
         }
         let p: TagPick = try { st.picks.pop()? } catch { std.NotFound { .. } => dummy_pick() }
         if p.owner_depth == owner_depth && p.count > 0i64 {
-            if !checked_add_bag(mut resolved, p.key, p.count) {
-                return .None
-            }
+            resolved.push((p.key, p.count))
         }
     }
     sort_item_counts(mut resolved)
+    let w: u64 = 0u64
+    let r_i: u64 = 0u64
+    while r_i < resolved.len() {
+        let cur: (u64, i64) = resolved[r_i]
+        if w > 0u64 && resolved[w - 1u64].0 == cur.0 {
+            let .Some(nv) = checked_add_i64(resolved[w - 1u64].1, cur.1) else {
+                return .None
+            }
+            resolved[w - 1u64] = (cur.0, nv)
+        } else {
+            resolved[w] = cur
+            w += 1u64
+        }
+        r_i += 1u64
+    }
+    if w > RECIPE_MAX_ENTRIES || st.step_inputs.len() > RECIPE_U32_MAX - w {
+        return .None
+    }
     let off: u32 = st.step_inputs.len().to_u32()
     let i: u64 = 0u64
-    while i < resolved.len() {
+    while i < w {
         st.step_inputs.push(resolved[i])
         i += 1u64
     }
-    .Some((off, resolved.len().to_u16()))
+    .Some((off, w.to_u16()))
 }
 
 priv fn run_solver(
@@ -1406,6 +1460,7 @@ priv fn run_solver(
                     is_processing: is_processing_kind(r.kind)
                     in_off: in_off
                     in_len: in_len
+                    recipe_fp: recipe_fingerprint(recipes, f.slot)
                 })
                 if r.energy_cost > 0i64 {
                     let step_e: i64 = sat_mul_i64(r.energy_cost, f.need)
@@ -1813,6 +1868,11 @@ priv fn try_plan_dag_topo(
             ei += 1u64
         }
         sort_item_counts(mut resolved)
+        if resolved.len() > RECIPE_MAX_ENTRIES
+            || st.step_inputs.len() > RECIPE_U32_MAX - resolved.len()
+        {
+            return if !has_alt { DAG_OVERFLOW } else { DAG_FALLBACK }
+        }
         let in_off: u32 = st.step_inputs.len().to_u32()
         let ri2: u64 = 0u64
         while ri2 < resolved.len() {
@@ -1827,6 +1887,7 @@ priv fn try_plan_dag_topo(
             is_processing: is_processing_kind(r.kind)
             in_off: in_off
             in_len: resolved.len().to_u16()
+            recipe_fp: recipe_fingerprint(recipes, r_idx)
         })
         if r.energy_cost > 0i64 {
             let step_e: i64 = sat_mul_i64(r.energy_cost, crafts)
@@ -2094,7 +2155,7 @@ pub enum TaskState {
     Completed
     /// Cancelled before completion; unconsumed items were refunded.
     Cancelled
-    /// Created from a failed `CraftPlan`, or failed in `CraftTask.step` on a recipe ID mismatch.
+    /// Created from a failed `CraftPlan`, or failed in `CraftTask.step` on a recipe ID or fingerprint mismatch.
     Failed
 }
 
@@ -2296,8 +2357,9 @@ priv fn try_consume_resolved(
 /// place their guaranteed outputs into `task.buffer`. Returns the number of steps advanced.
 ///
 /// If a queued step has an in-bounds `recipe_idx` whose `RecipeDef.id` differs from
-/// `stp.recipe_id`, the step is not executed, its inputs stay untouched, and `task.state`
-/// transitions to `TaskState.Failed` so callers can cancel/refund and re-plan.
+/// `stp.recipe_id`, or carries a non-zero `stp.recipe_fp` that no longer matches
+/// `recipe_fingerprint(recipes, stp.recipe_idx)`, the step is not executed, its inputs stay
+/// untouched, and `task.state` transitions to `TaskState.Failed` so callers can cancel/refund.
 pub fn CraftTask.step(
     mut task: CraftTask,
     recipes: RecipeIndex,
@@ -2317,7 +2379,11 @@ pub fn CraftTask.step(
             if task.step_state[i] == STEP_QUEUED {
                 let stp: CraftStep = task.steps[i]
                 let ri: u64 = stp.recipe_idx.to_u64()
-                if ri < recipes.recipes.len() && recipes.recipes[ri].id != stp.recipe_id {
+                let id_mismatch: bool = ri < recipes.recipes.len()
+                    && recipes.recipes[ri].id != stp.recipe_id
+                let fp_mismatch: bool = stp.recipe_fp != 0u64
+                    && recipe_fingerprint(recipes, stp.recipe_idx) != stp.recipe_fp
+                if id_mismatch || fp_mismatch {
                     task.state = TaskState.Failed
                     break
                 }

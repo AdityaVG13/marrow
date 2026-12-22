@@ -19,6 +19,112 @@ pub enum RecipeKind {
     Custom
 }
 
+/// Maximum number of ingredient or output entries representable in a single `RecipeDef`.
+pub const RECIPE_MAX_ENTRIES: u64 = 65535u64
+
+/// Sentinel recipe index returned when a recipe cannot be represented in `RecipeIndex`.
+pub const RECIPE_INVALID_INDEX: u32 = 0xFFFF_FFFFu32
+
+priv const RECIPE_FP_SEED: u64 = 0x4D52_5752_4650_0001u64
+priv const RECIPE_U32_MAX: u64 = 0xFFFF_FFFFu64
+
+priv fn recipe_kind_u8(kind: RecipeKind) -> u8 {
+    match kind {
+        RecipeKind.Shaped => 0u8
+        RecipeKind.Shapeless => 1u8
+        RecipeKind.Smelting => 2u8
+        RecipeKind.Processing => 3u8
+        RecipeKind.Smithing => 4u8
+        RecipeKind.Brewing => 5u8
+        RecipeKind.Custom => 6u8
+    }
+}
+
+priv fn fp_hash_u8(mut h: std.hash.Xxh64, v: u8) {
+    let b: [u8; 1] = [v]
+    std.hash.Xxh64.update(mut h, b)
+}
+
+priv fn fp_hash_u16(mut h: std.hash.Xxh64, v: u16) {
+    let b: [u8; 2] = [
+        (v & 0xFFu16).to_u8(),
+        ((v >> 8u16) & 0xFFu16).to_u8(),
+    ]
+    std.hash.Xxh64.update(mut h, b)
+}
+
+priv fn fp_hash_u32(mut h: std.hash.Xxh64, v: u32) {
+    let b: [u8; 4] = [
+        (v & 0xFFu32).to_u8(),
+        ((v >> 8u32) & 0xFFu32).to_u8(),
+        ((v >> 16u32) & 0xFFu32).to_u8(),
+        ((v >> 24u32) & 0xFFu32).to_u8(),
+    ]
+    std.hash.Xxh64.update(mut h, b)
+}
+
+priv fn fp_hash_u64(mut h: std.hash.Xxh64, v: u64) {
+    let b: [u8; 8] = [
+        (v & 0xFFu64).to_u8(),
+        ((v >> 8u64) & 0xFFu64).to_u8(),
+        ((v >> 16u64) & 0xFFu64).to_u8(),
+        ((v >> 24u64) & 0xFFu64).to_u8(),
+        ((v >> 32u64) & 0xFFu64).to_u8(),
+        ((v >> 40u64) & 0xFFu64).to_u8(),
+        ((v >> 48u64) & 0xFFu64).to_u8(),
+        ((v >> 56u64) & 0xFFu64).to_u8(),
+    ]
+    std.hash.Xxh64.update(mut h, b)
+}
+
+/// Computes a deterministic non-zero fingerprint over a recipe's metadata, ingredients, and outputs.
+///
+/// Returns `0` if `recipe_idx` is out of bounds or its ingredient/output slice ranges exceed the pools.
+pub fn recipe_fingerprint(recipes: RecipeIndex, recipe_idx: u32) -> u64 {
+    let ri: u64 = recipe_idx.to_u64()
+    if ri >= recipes.recipes.len() {
+        return 0u64
+    }
+    let r: RecipeDef = recipes.recipes[ri]
+    let ilo: u64 = r.in_off.to_u64()
+    let ilen: u64 = r.in_len.to_u64()
+    let olo: u64 = r.out_off.to_u64()
+    let olen: u64 = r.out_len.to_u64()
+    if ilo + ilen > recipes.ingredients.len() || olo + olen > recipes.outputs.len() {
+        return 0u64
+    }
+    let h: std.hash.Xxh64 = std.hash.Xxh64.new(RECIPE_FP_SEED)
+    fp_hash_u32(mut h, r.id)
+    fp_hash_u8(mut h, recipe_kind_u8(r.kind))
+    fp_hash_u32(mut h, r.machine_type)
+    fp_hash_u32(mut h, r.duration_ticks)
+    fp_hash_u64(mut h, r.energy_cost.to_u64())
+    fp_hash_u16(mut h, r.priority.to_i64().to_u64().to_u16())
+    fp_hash_u64(mut h, ilen)
+    let ii: u64 = 0u64
+    while ii < ilen {
+        let ing: Ingredient = recipes.ingredients[ilo + ii]
+        let flags: u8 = (if ing.is_tag { 1u8 } else { 0u8 })
+            | (if ing.match_meta { 2u8 } else { 0u8 })
+            | (if ing.reusable { 4u8 } else { 0u8 })
+        fp_hash_u64(mut h, ing.key_or_tag)
+        fp_hash_u8(mut h, flags)
+        fp_hash_u64(mut h, ing.count.to_u64())
+        ii += 1u64
+    }
+    fp_hash_u64(mut h, olen)
+    let oi: u64 = 0u64
+    while oi < olen {
+        let o: Output = recipes.outputs[olo + oi]
+        fp_hash_u64(mut h, o.key)
+        fp_hash_u64(mut h, o.count.to_u64())
+        fp_hash_u16(mut h, o.chance_bps)
+        oi += 1u64
+    }
+    let digest: u64 = std.hash.Xxh64.finish(h)
+    if digest == 0u64 { 1u64 } else { digest }
+}
+
 /// Returns `true` when `kind` executes asynchronously in an external processing machine.
 pub fn is_processing_kind(kind: RecipeKind) -> bool {
     match kind {
@@ -227,6 +333,8 @@ pub fn RecipeIndex.new() -> RecipeIndex {
 
 /// Appends a recipe with full metadata and searchable `name` text, returning its recipe index.
 ///
+/// Returns `RECIPE_INVALID_INDEX` without modifying `idx` when `ins.len()` or `outs.len()`
+/// exceeds `RECIPE_MAX_ENTRIES` (`65535`) or the flat recipe pools would overflow `u32` offsets.
 /// Call `RecipeIndex.build` after inserting recipes to populate reverse indices and trigram search.
 pub fn RecipeIndex.add_recipe(
     mut idx: RecipeIndex,
@@ -240,6 +348,14 @@ pub fn RecipeIndex.add_recipe(
     outs: [Output],
     name: str,
 ) -> u32 {
+    if ins.len() > RECIPE_MAX_ENTRIES
+        || outs.len() > RECIPE_MAX_ENTRIES
+        || idx.recipes.len() >= RECIPE_U32_MAX
+        || idx.ingredients.len() > RECIPE_U32_MAX - ins.len()
+        || idx.outputs.len() > RECIPE_U32_MAX - outs.len()
+    {
+        return RECIPE_INVALID_INDEX
+    }
     let r_idx: u32 = idx.recipes.len().to_u32()
     let in_off: u32 = idx.ingredients.len().to_u32()
     let out_off: u32 = idx.outputs.len().to_u32()
@@ -270,6 +386,8 @@ pub fn RecipeIndex.add_recipe(
 }
 
 /// Convenience helper that adds a recipe with default `machine_type`, `duration_ticks`, `energy_cost`, and `priority` (`0`).
+///
+/// Returns `RECIPE_INVALID_INDEX` without modifying `idx` when the recipe cannot be represented.
 pub fn RecipeIndex.add_simple(
     mut idx: RecipeIndex,
     id: u32,
