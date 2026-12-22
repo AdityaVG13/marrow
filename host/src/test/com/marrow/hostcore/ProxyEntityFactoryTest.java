@@ -3171,8 +3171,8 @@ public final class ProxyEntityFactoryTest {
             defWorker.join(5000L);
             FakeBuiltInRegistries.ENTITIES.onPutEntry = null;
             check(!defWorker.isAlive() && defErr.get() == null, "8a worker finished cleanly: " + defErr.get());
-            check(MarrowBridge.defaultAttributesWrapper == null,
-                    "8a pending wrapper clear applied once registration finished");
+            check(MarrowBridge.defaultAttributesWrapper != null,
+                    "8a wrapper stays active after worker exits while queued class awaits <clinit>");
             check(defOut.get() != null && defOut.get().length == 1,
                     "8a registration returned 1 registered entity");
             check(defOut.get()[0].attributesRegistered,
@@ -3180,11 +3180,20 @@ public final class ProxyEntityFactoryTest {
             eq(1, ProxyEntityFactory.registeredEntities().length, "8a registry tracks 1 entity");
             eq(0, FakeBootstrapGate.defaultAttrsClinitAttempts.get(),
                     "8a did not trigger <clinit> prematurely");
-            ProxyEntityFactory.createDefaultAttributesTransformer(symDef);
+            // New deferred registrations remain blocked until the affected class runs <clinit>.
+            RegisteredEntity[] blockedAfterWorker = ProxyEntityFactory.registerEntitiesModern(
+                    MC_1_21_1, symDef, defLoader, Collections.singletonList(robit2));
+            eq(0, blockedAfterWorker.length,
+                    "8a new registration remains skipped while wrapper awaits affected <clinit>");
+            eq(1, FakeBuiltInRegistries.ENTITIES.entries().size(),
+                    "8a post-worker skipped registration did not touch registry");
+            // Without reinstalling the wrapper, <clinit> consumes the queued supplier and then clears it.
             FakeBootstrapGate.attributesBound.set(true);
             Class<?> defCls = Class.forName(gatedBin, true, defLoader);
             check(defCls.getMethod("getSupplier", Object.class).invoke(null, defOut.get()[0].entityType) != null,
-                    "8a queued supplier merged when DefaultAttributes initialized");
+                    "8a queued supplier merged when DefaultAttributes initialized without reinstall");
+            check(MarrowBridge.defaultAttributesWrapper == null,
+                    "8a pending wrapper clear applied once affected class installed live map");
 
             // 8b. Mid-flight <clinit> after clearDefaultAttributesWrapper: deferred wrapper stays
             //     active so <clinit> wraps SUPPLIERS, worker inserts supplier into the live map,
@@ -3344,14 +3353,101 @@ public final class ProxyEntityFactoryTest {
                 w2.join(5000L);
                 check(!w1.isAlive() && !w2.isAlive() && twoErr.get() == null,
                         "8c both workers finished cleanly: " + twoErr.get());
-                check(MarrowBridge.defaultAttributesWrapper == sentinel8c,
-                        "8c wrapper restored to sentinel once both workers finished");
+                check(MarrowBridge.defaultAttributesWrapper != sentinel8c,
+                        "8c wrapper stays active after both workers finish until affected class runs <clinit>");
                 eq(2, ProxyEntityFactory.registeredEntities().length, "8c both entities registered");
+                FakeBootstrapGate.attributesBound.set(true);
+                Class<?> twoCls = Class.forName(gatedBin, true, twoLoader);
+                check(MarrowBridge.defaultAttributesWrapper == sentinel8c,
+                        "8c wrapper restored to sentinel once affected class installed live map");
+                for (RegisteredEntity re : ProxyEntityFactory.registeredEntities()) {
+                    check(twoCls.getMethod("getSupplier", Object.class).invoke(null, re.entityType) != null,
+                            "8c supplier present in live map for " + re.id);
+                }
             } finally {
                 firstResume.countDown();
                 secondResume.countDown();
                 FakeBuiltInRegistries.ENTITIES.onPutEntry = null;
             }
+
+            // 8d. Two distinct patched DefaultAttributes classes (same binary name, separate loaders):
+            //     replacement waits until the last affected class runs <clinit>, and classes do not
+            //     steal each other's queued suppliers or patch new classes while clear is pending.
+            ProxyEntityFactory.resetForTest();
+            FakeBuiltInRegistries.reset();
+            FakeBootstrapGate.reset();
+            SymbolTable symMulti = buildGatedModernSymbols(
+                    MC_1_21_1, FakeDefaultAttributesGated.class, FakeAttributesGated.class, false);
+            ClassFileTransformer txMulti = ProxyEntityFactory.createDefaultAttributesTransformer(symMulti);
+            TransformingSingleLoader loader8dA = new TransformingSingleLoader(
+                    parent, gatedBin, rawGated, Collections.singletonList(txMulti));
+            TransformingSingleLoader loader8dB = new TransformingSingleLoader(
+                    parent, gatedBin, rawGated, Collections.singletonList(txMulti));
+            RegisteredEntity[] regA = ProxyEntityFactory.registerEntitiesModern(
+                    MC_1_21_1, symMulti, loader8dA, Collections.singletonList(robit));
+            RegisteredEntity[] regB = ProxyEntityFactory.registerEntitiesModern(
+                    MC_1_21_1, symMulti, loader8dB, Collections.singletonList(robit2));
+            eq(1, regA.length, "8d registered entity A");
+            eq(1, regB.length, "8d registered entity B");
+            final MarrowBridge.DefaultAttributesWrapper sentinel8d = new MarrowBridge.DefaultAttributesWrapper() {
+                @Override
+                public Map<?, ?> wrap(Map<?, ?> vanillaSuppliers) {
+                    return vanillaSuppliers;
+                }
+            };
+            ProxyEntityFactory.restoreDefaultAttributesWrapper(sentinel8d);
+            check(MarrowBridge.defaultAttributesWrapper != sentinel8d,
+                    "8d replacement deferred while two affected classes await <clinit>");
+            EntityDef robit3 = new EntityDef(
+                    23, "mekanism:robit_guard", Xxh64.hash("mekanism:robit_guard"), 0, 0,
+                    0.6f, 0.8f, 0.4f, 20.0f, 0.3f, 3.0f, 2.0f, 32, 1, 1, 0, 0);
+            eq(0, ProxyEntityFactory.registerEntitiesModern(
+                    MC_1_21_1, symMulti, loader8dB, Collections.singletonList(robit3)).length,
+                    "8d new deferred registration blocked while replacement pending");
+            check(txMulti.transform(new ClassLoader(parent) {}, gatedBin.replace('.', '/'), null, null, rawGated) == null,
+                    "8d transformer skips patching new class while replacement pending");
+            FakeBootstrapGate.attributesBound.set(true);
+            Class<?> cls8dA = Class.forName(gatedBin, true, loader8dA);
+            check(cls8dA.getMethod("getSupplier", Object.class).invoke(null, regA[0].entityType) != null,
+                    "8d clsA received entity A supplier");
+            check(cls8dA.getMethod("getSupplier", Object.class).invoke(null, regB[0].entityType) == null,
+                    "8d clsA did not steal entity B supplier");
+            check(MarrowBridge.defaultAttributesWrapper != sentinel8d,
+                    "8d wrapper stays active while clsB still awaits <clinit>");
+            Class<?> cls8dB = Class.forName(gatedBin, true, loader8dB);
+            check(cls8dB.getMethod("getSupplier", Object.class).invoke(null, regB[0].entityType) != null,
+                    "8d clsB received entity B supplier");
+            check(MarrowBridge.defaultAttributesWrapper == sentinel8d,
+                    "8d wrapper restored to sentinel once last affected class installed live map");
+
+            // 8e. <clinit> runs while attributes are still unbound after clear: wrapper clears once
+            //     the live map is installed, and later flushPendingEntityAttributes succeeds.
+            ProxyEntityFactory.resetForTest();
+            FakeBuiltInRegistries.reset();
+            FakeBootstrapGate.reset();
+            String immBin8e = FakeDefaultAttributesFinalImmutable.class.getName();
+            byte[] rawImm8e = readClassBytes(parent, FakeDefaultAttributesFinalImmutable.class);
+            SymbolTable symFlush = buildGatedModernSymbols(
+                    MC_1_21_1, FakeDefaultAttributesFinalImmutable.class, FakeAttributes.class, false);
+            ClassFileTransformer txFlush = ProxyEntityFactory.createDefaultAttributesTransformer(symFlush);
+            TransformingSingleLoader loaderE = new TransformingSingleLoader(
+                    parent, immBin8e, rawImm8e, Collections.singletonList(txFlush));
+            RegisteredEntity[] regE = ProxyEntityFactory.registerEntitiesModern(
+                    MC_1_21_1, symFlush, loaderE, Collections.singletonList(robit));
+            eq(1, regE.length, "8e registered entity E");
+            ProxyEntityFactory.clearDefaultAttributesWrapper();
+            check(MarrowBridge.defaultAttributesWrapper != null,
+                    "8e wrapper stays active until clsE runs <clinit>");
+            Class<?> clsE = Class.forName(immBin8e, true, loaderE);
+            check(MarrowBridge.defaultAttributesWrapper == null,
+                    "8e wrapper cleared once clsE installed live map even with retryable supplier");
+            check(clsE.getMethod("getSupplier", Object.class).invoke(null, regE[0].entityType) == null,
+                    "8e supplier still deferred while attributes unbound");
+            FakeBootstrapGate.attributesBound.set(true);
+            eq(1, ProxyEntityFactory.flushPendingEntityAttributes(),
+                    "8e explicit flush inserts supplier into installed live map");
+            check(clsE.getMethod("getSupplier", Object.class).invoke(null, regE[0].entityType) != null,
+                    "8e supplier present in live map after explicit flush");
         } finally {
             HostCoreAgent.Boot.shutdown();
             ProxyEntityFactory.resetForTest();

@@ -313,9 +313,12 @@ public final class ProxyEntityFactory {
             new WeakHashMap<Class<?>, Boolean>();
     private static final Map<Object, DeferredEntityAttributes> PENDING_DEFERRED_ATTRIBUTES =
             new LinkedHashMap<Object, DeferredEntityAttributes>();
+    private static final WeakHashMap<Class<?>, Boolean> DEFERRED_ATTRS_AWAITING_WRAP_CLASSES =
+            new WeakHashMap<Class<?>, Boolean>();
     private static volatile boolean hasPendingDeferredAttributes;
     private static int inFlightDeferredEntityRegistrations;
-    private static boolean pendingDefaultAttributesWrapperClear;
+    private static int inFlightWrapDefaultAttributes;
+    private static volatile boolean pendingDefaultAttributesWrapperClear;
     private static MarrowBridge.DefaultAttributesWrapper pendingDefaultAttributesWrapperReplacement;
     private static final Map<String, RegisteredEnchantment> REGISTERED_ENCHANTS_17_BY_ID =
             new LinkedHashMap<String, RegisteredEnchantment>();
@@ -797,9 +800,10 @@ public final class ProxyEntityFactory {
 
     /**
      * Clears the active {@link MarrowBridge} {@code DefaultAttributes} wrapper if owned by this
-     * factory. While any deferred {@link #registerEntitiesModern} call is in flight, removal waits
-     * until its registration and supplier handoff finish so no registered {@code EntityType} lacks
-     * its queued supplier.
+     * factory. While any deferred {@link #registerEntitiesModern} call is in flight or any
+     * affected {@code DefaultAttributes} class still awaits {@code <clinit>} to consume its queued
+     * suppliers and install a live map, removal waits while new deferred registrations remain
+     * blocked.
      */
     public static void clearDefaultAttributesWrapper() {
         restoreDefaultAttributesWrapper(null);
@@ -808,8 +812,8 @@ public final class ProxyEntityFactory {
     /**
      * Replaces the active {@link MarrowBridge} {@code DefaultAttributes} wrapper with
      * {@code replacement} if owned by this factory, deferring the update while any deferred
-     * {@link #registerEntitiesModern} call is in flight until its registration and supplier
-     * handoff finish.
+     * {@link #registerEntitiesModern} call is in flight or any affected {@code DefaultAttributes}
+     * class still awaits {@code <clinit>} to consume its queued suppliers and install a live map.
      */
     public static void restoreDefaultAttributesWrapper(MarrowBridge.DefaultAttributesWrapper replacement) {
         synchronized (STATE_LOCK) {
@@ -845,7 +849,8 @@ public final class ProxyEntityFactory {
                         || className == null || !targetInternal.equals(className) || classfileBuffer == null) {
                     return null;
                 }
-                if (MarrowBridge.defaultAttributesWrapper != DEFAULT_ATTRIBUTES_BRIDGE_WRAPPER) {
+                if (MarrowBridge.defaultAttributesWrapper != DEFAULT_ATTRIBUTES_BRIDGE_WRAPPER
+                        || pendingDefaultAttributesWrapperClear) {
                     return null;
                 }
                 if (!isBridgeVisibleTo(loader)) {
@@ -853,14 +858,16 @@ public final class ProxyEntityFactory {
                             "Skipping DefaultAttributes patch: MarrowBridge not visible to loader " + loader, null);
                     return null;
                 }
-                if (MarrowBridge.defaultAttributesWrapper != DEFAULT_ATTRIBUTES_BRIDGE_WRAPPER) {
+                if (MarrowBridge.defaultAttributesWrapper != DEFAULT_ATTRIBUTES_BRIDGE_WRAPPER
+                        || pendingDefaultAttributesWrapperClear) {
                     return null;
                 }
                 byte[] patched = patchDefaultAttributesClass(classfileBuffer, targetInternal, suppliersName);
                 if (patched == null) {
                     return null;
                 }
-                if (MarrowBridge.defaultAttributesWrapper != DEFAULT_ATTRIBUTES_BRIDGE_WRAPPER) {
+                if (MarrowBridge.defaultAttributesWrapper != DEFAULT_ATTRIBUTES_BRIDGE_WRAPPER
+                        || pendingDefaultAttributesWrapperClear) {
                     return null;
                 }
                 recordPatchedAwaitingClinit(loader, targetInternal);
@@ -938,6 +945,7 @@ public final class ProxyEntityFactory {
         }
         List<DeferredEntityAttributes> deferredToBuild = null;
         synchronized (STATE_LOCK) {
+            inFlightWrapDefaultAttributes++;
             if (!STAGED_DEFAULT_ATTRIBUTES.isEmpty()) {
                 for (Map.Entry<Object, Object> e : STAGED_DEFAULT_ATTRIBUTES.entrySet()) {
                     if (!merged.containsKey(e.getKey())) {
@@ -947,7 +955,7 @@ public final class ProxyEntityFactory {
                 STAGED_DEFAULT_ATTRIBUTES.clear();
             }
             if (!PENDING_DEFERRED_ATTRIBUTES.isEmpty()) {
-                deferredToBuild = drainDeferredMatchingLocked(callerInternal, true);
+                deferredToBuild = drainDeferredMatchingLocked(callerClass, callerInternal, true);
             }
             markDefaultAttributesWrappedLocked(callerClass, callerInternal);
             recomputeHasPendingDeferredLocked();
@@ -976,14 +984,19 @@ public final class ProxyEntityFactory {
                     requeueDeferred(retryLater);
                 }
             }
-            LiveSupplierMap live = new LiveSupplierMap(merged, callerInternal);
+            LiveSupplierMap live = new LiveSupplierMap(merged, callerClass, callerInternal);
             completed = true;
             return live;
         } finally {
-            if (!completed && callerClass != null) {
-                synchronized (STATE_LOCK) {
+            synchronized (STATE_LOCK) {
+                if (inFlightWrapDefaultAttributes > 0) {
+                    inFlightWrapDefaultAttributes--;
+                }
+                if (!completed && callerClass != null) {
                     WRAPPED_DEFAULT_ATTRIBUTES_CLASSES.remove(callerClass);
                 }
+                clearDeferredAwaitingWrapLocked(callerClass, callerInternal);
+                maybeApplyPendingDefaultAttributesWrapperLocked();
             }
         }
     }
@@ -1011,6 +1024,7 @@ public final class ProxyEntityFactory {
         }
         int flushed = 0;
         List<DeferredEntityAttributes> retryLater = null;
+        List<Class<?>> droppedClasses = null;
         for (int i = 0; i < toBuild.size(); i++) {
             DeferredEntityAttributes item = toBuild.get(i);
             item.awaitingExplicitFlush = false;
@@ -1034,10 +1048,29 @@ public final class ProxyEntityFactory {
                     retryLater = new ArrayList<DeferredEntityAttributes>();
                 }
                 retryLater.add(item);
+            } else if (item.suppliersField != null) {
+                if (droppedClasses == null) {
+                    droppedClasses = new ArrayList<Class<?>>();
+                }
+                droppedClasses.add(item.suppliersField.getDeclaringClass());
             }
         }
         if (retryLater != null && !retryLater.isEmpty()) {
             requeueDeferred(retryLater);
+        }
+        if (droppedClasses != null && !droppedClasses.isEmpty()) {
+            synchronized (STATE_LOCK) {
+                if (inFlightDeferredEntityRegistrations == 0 && inFlightWrapDefaultAttributes == 0
+                        && !DEFERRED_ATTRS_AWAITING_WRAP_CLASSES.isEmpty()) {
+                    for (int i = 0; i < droppedClasses.size(); i++) {
+                        Class<?> dropped = droppedClasses.get(i);
+                        if (dropped != null && !hasPendingDeferredForClassLocked(dropped)) {
+                            DEFERRED_ATTRS_AWAITING_WRAP_CLASSES.remove(dropped);
+                        }
+                    }
+                }
+                maybeApplyPendingDefaultAttributesWrapperLocked();
+            }
         }
         return flushed;
     }
@@ -1195,7 +1228,7 @@ public final class ProxyEntityFactory {
         // transformer after loading or across agent failure/shutdown.
         Instrumentation activeInst = findActiveInstrumentation();
         ClassFileTransformer transientTx = null;
-        if (activeInst != null && hasDefaultAttributesSymbols(sym)) {
+        if (activeInst != null && !pendingDefaultAttributesWrapperClear && hasDefaultAttributesSymbols(sym)) {
             try {
                 transientTx = installDefaultAttributesTransformer(activeInst, sym);
             } catch (RuntimeException e) {
@@ -1465,6 +1498,9 @@ public final class ProxyEntityFactory {
                             if (!PENDING_DEFERRED_ATTRIBUTES.containsKey(item.entityType)) {
                                 PENDING_DEFERRED_ATTRIBUTES.put(item.entityType, item);
                             }
+                        }
+                        if (wrapperActive) {
+                            DEFERRED_ATTRS_AWAITING_WRAP_CLASSES.put(defaultAttrsCls, Boolean.TRUE);
                         }
                         recomputeHasPendingDeferredLocked();
                     }
@@ -1941,6 +1977,7 @@ public final class ProxyEntityFactory {
             PATCHED_DIRECT_NAMES_AWAITING_CLINIT.clear();
             WRAPPED_DEFAULT_ATTRIBUTES_CLASSES.clear();
             PENDING_DEFERRED_ATTRIBUTES.clear();
+            DEFERRED_ATTRS_AWAITING_WRAP_CLASSES.clear();
             hasPendingDeferredAttributes = false;
             REGISTERED_ENCHANTS_17_BY_ID.clear();
             USED_PROXY_CLASS_NAMES_17.clear();
@@ -4495,13 +4532,17 @@ public final class ProxyEntityFactory {
     }
 
     private static List<DeferredEntityAttributes> drainDeferredMatchingLocked(
-            String callerInternal, boolean includeAwaitingExplicit) {
+            Class<?> callerClass, String callerInternal, boolean includeAwaitingExplicit) {
         List<DeferredEntityAttributes> out = null;
         Iterator<Map.Entry<Object, DeferredEntityAttributes>> it =
                 PENDING_DEFERRED_ATTRIBUTES.entrySet().iterator();
         while (it.hasNext()) {
             DeferredEntityAttributes item = it.next().getValue();
             if (!includeAwaitingExplicit && item.awaitingExplicitFlush) {
+                continue;
+            }
+            if (callerClass != null && item.suppliersField != null
+                    && item.suppliersField.getDeclaringClass() != callerClass) {
                 continue;
             }
             if (callerInternal != null && !callerInternal.equals(item.defaultAttrsInternal)) {
@@ -4669,7 +4710,7 @@ public final class ProxyEntityFactory {
                 hasPendingDeferredAttributes = false;
                 return;
             }
-            toBuild = drainDeferredMatchingLocked(target.ownerInternalName, false);
+            toBuild = drainDeferredMatchingLocked(target.ownerClass, target.ownerInternalName, false);
             recomputeHasPendingDeferredLocked();
         }
         if (toBuild == null || toBuild.isEmpty()) {
@@ -4710,6 +4751,55 @@ public final class ProxyEntityFactory {
         MarrowBridge.setDefaultAttributesWrapper(DEFAULT_ATTRIBUTES_BRIDGE_WRAPPER);
     }
 
+    private static boolean hasPendingDefaultAttributesWrapperHoldLocked() {
+        return inFlightDeferredEntityRegistrations > 0
+                || inFlightWrapDefaultAttributes > 0
+                || !DEFERRED_ATTRS_AWAITING_WRAP_CLASSES.isEmpty();
+    }
+
+    private static boolean hasPendingDeferredForClassLocked(Class<?> cls) {
+        for (DeferredEntityAttributes item : PENDING_DEFERRED_ATTRIBUTES.values()) {
+            if (item.suppliersField != null && item.suppliersField.getDeclaringClass() == cls) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void clearDeferredAwaitingWrapLocked(Class<?> callerClass, String callerInternal) {
+        if (DEFERRED_ATTRS_AWAITING_WRAP_CLASSES.isEmpty()) {
+            return;
+        }
+        if (callerClass != null) {
+            DEFERRED_ATTRS_AWAITING_WRAP_CLASSES.remove(callerClass);
+            return;
+        }
+        if (callerInternal == null) {
+            DEFERRED_ATTRS_AWAITING_WRAP_CLASSES.clear();
+            return;
+        }
+        Iterator<Class<?>> it = DEFERRED_ATTRS_AWAITING_WRAP_CLASSES.keySet().iterator();
+        while (it.hasNext()) {
+            Class<?> cls = it.next();
+            if (cls == null || callerInternal.equals(cls.getName().replace('.', '/'))) {
+                it.remove();
+            }
+        }
+    }
+
+    private static void maybeApplyPendingDefaultAttributesWrapperLocked() {
+        if (!pendingDefaultAttributesWrapperClear || hasPendingDefaultAttributesWrapperHoldLocked()) {
+            return;
+        }
+        MarrowBridge.DefaultAttributesWrapper replacement =
+                pendingDefaultAttributesWrapperReplacement;
+        pendingDefaultAttributesWrapperClear = false;
+        pendingDefaultAttributesWrapperReplacement = null;
+        if (MarrowBridge.defaultAttributesWrapper == DEFAULT_ATTRIBUTES_BRIDGE_WRAPPER) {
+            MarrowBridge.setDefaultAttributesWrapper(replacement);
+        }
+    }
+
     private static void restoreDefaultAttributesWrapperLocked(
             MarrowBridge.DefaultAttributesWrapper replacement) {
         if (MarrowBridge.defaultAttributesWrapper != DEFAULT_ATTRIBUTES_BRIDGE_WRAPPER) {
@@ -4717,7 +4807,7 @@ public final class ProxyEntityFactory {
             pendingDefaultAttributesWrapperReplacement = null;
             return;
         }
-        if (inFlightDeferredEntityRegistrations > 0) {
+        if (hasPendingDefaultAttributesWrapperHoldLocked()) {
             if (replacement == DEFAULT_ATTRIBUTES_BRIDGE_WRAPPER) {
                 pendingDefaultAttributesWrapperClear = false;
                 pendingDefaultAttributesWrapperReplacement = null;
@@ -4737,15 +4827,7 @@ public final class ProxyEntityFactory {
             if (inFlightDeferredEntityRegistrations > 0) {
                 inFlightDeferredEntityRegistrations--;
             }
-            if (inFlightDeferredEntityRegistrations == 0 && pendingDefaultAttributesWrapperClear) {
-                MarrowBridge.DefaultAttributesWrapper replacement =
-                        pendingDefaultAttributesWrapperReplacement;
-                pendingDefaultAttributesWrapperClear = false;
-                pendingDefaultAttributesWrapperReplacement = null;
-                if (MarrowBridge.defaultAttributesWrapper == DEFAULT_ATTRIBUTES_BRIDGE_WRAPPER) {
-                    MarrowBridge.setDefaultAttributesWrapper(replacement);
-                }
-            }
+            maybeApplyPendingDefaultAttributesWrapperLocked();
         }
     }
 
@@ -4843,11 +4925,13 @@ public final class ProxyEntityFactory {
      * {@code static final} field never hides suppliers added later.
      */
     private static final class LiveSupplierMap extends AbstractMap<Object, Object> {
+        final Class<?> ownerClass;
         final String ownerInternalName;
         private final Object writeLock = new Object();
         private volatile Map<Object, Object> snapshot;
 
-        LiveSupplierMap(Map<Object, Object> initial, String ownerInternalName) {
+        LiveSupplierMap(Map<Object, Object> initial, Class<?> ownerClass, String ownerInternalName) {
+            this.ownerClass = ownerClass;
             this.ownerInternalName = ownerInternalName;
             this.snapshot = Collections.unmodifiableMap(initial);
         }

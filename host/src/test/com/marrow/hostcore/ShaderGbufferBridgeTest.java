@@ -16,6 +16,7 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Pure Java 8 standalone test suite for {@link ShaderGbufferBridge},
@@ -71,6 +72,9 @@ public final class ShaderGbufferBridgeTest {
         testSkyVoidSkirtDrawOnceStateRestoreAndRelease();
         testStageAlphaTestRefLiveOverridePreservation();
         testLwjgl3AndLwjgl2AuxBindings();
+        testDefaultPbrFallbackUnpackStateSaveResetAndRestore();
+        testAtlasSizeInvalidateTextureDimensionCacheOffThread();
+        testSkyVoidSkirtIndexedBlendSaveDisableRestoreAndFallback();
         System.out.println("[ShaderGbufferBridgeTest] PASS (" + passed + " checks)");
     }
 
@@ -5610,7 +5614,34 @@ public final class ShaderGbufferBridgeTest {
         int failTexImageOnCall = -1;
         int texImageCalls;
         int failGenVboOnCall = -1;
+        int failPixelStoreRestoreOnCall = -1;
+        int pixelStoreCalls;
+        boolean failDrawArrays;
         int renderStageUniformLoc = -1;
+        int boundUnpackBuf;
+        boolean stickyUnpackBuf;
+        int unpackRowLength;
+        int unpackSkipRows;
+        int unpackSkipPixels;
+        int unpackAlignment = 4;
+        int bindUnpackBufCalls;
+        final List<int[]> observedUnpackOnTexImage = new ArrayList<int[]>();
+        boolean indexedCapsSupported;
+        int maxDrawBuffers;
+        boolean[] indexedBlend = new boolean[0];
+        boolean[] drawIndexedBlend;
+        int scalarBlendToggleCalls;
+        int indexedBlendToggleCalls;
+        int indexedBlendQueryCalls;
+        volatile Thread expectedGlThread;
+        volatile Thread wrongThreadGlCaller;
+
+        private void recordGlThread() {
+            Thread exp = expectedGlThread;
+            if (exp != null && Thread.currentThread() != exp && wrongThreadGlCaller == null) {
+                wrongThreadGlCaller = Thread.currentThread();
+            }
+        }
 
         void bindExternalTex(int unit, int texId, int w, int h) {
             boundTexByUnit.put(Integer.valueOf(unit), Integer.valueOf(texId));
@@ -5629,6 +5660,7 @@ public final class ShaderGbufferBridgeTest {
 
         @Override
         public void activeTexture(int textureUnit) {
+            recordGlThread();
             super.activeTexture(textureUnit);
             activeTex = textureUnit;
         }
@@ -5657,7 +5689,11 @@ public final class ShaderGbufferBridgeTest {
         public void texImage2D(
                 int target, int level, int internalFormat, int width, int height,
                 int format, int type, ByteBuffer pixels) {
+            recordGlThread();
             texImageCalls++;
+            observedUnpackOnTexImage.add(new int[] {
+                boundUnpackBuf, unpackRowLength, unpackSkipRows, unpackSkipPixels, unpackAlignment
+            });
             if (failTexImageOnCall == texImageCalls) {
                 throw new RuntimeException("simulated texImage2D failure");
             }
@@ -5685,7 +5721,26 @@ public final class ShaderGbufferBridgeTest {
         }
 
         @Override
+        public void pixelStorei(int pname, int param) {
+            recordGlThread();
+            pixelStoreCalls++;
+            if (failPixelStoreRestoreOnCall == pixelStoreCalls) {
+                throw new RuntimeException("simulated pixelStorei failure");
+            }
+            if (pname == ShaderGbufferBridge.GL_UNPACK_ROW_LENGTH) {
+                unpackRowLength = param;
+            } else if (pname == ShaderGbufferBridge.GL_UNPACK_SKIP_ROWS) {
+                unpackSkipRows = param;
+            } else if (pname == ShaderGbufferBridge.GL_UNPACK_SKIP_PIXELS) {
+                unpackSkipPixels = param;
+            } else if (pname == ShaderGbufferBridge.GL_UNPACK_ALIGNMENT) {
+                unpackAlignment = param;
+            }
+        }
+
+        @Override
         public int getTexLevelParameteri(int target, int level, int pname) {
+            recordGlThread();
             texLevelQueries++;
             int cur = boundTexAt(activeTex - ShaderGbufferBridge.GL_TEXTURE0);
             int[] d = texDims.get(Integer.valueOf(cur));
@@ -5709,10 +5764,13 @@ public final class ShaderGbufferBridgeTest {
 
         @Override
         public void setGlCapEnabled(int cap, boolean enabled) {
+            recordGlThread();
             if (cap == ShaderGbufferBridge.GL_CULL_FACE) {
                 cullFaceEnabled = enabled;
             } else if (cap == ShaderGbufferBridge.GL_BLEND) {
+                scalarBlendToggleCalls++;
                 blendEnabled = enabled;
+                Arrays.fill(indexedBlend, enabled);
             } else {
                 super.setGlCapEnabled(cap, enabled);
             }
@@ -5720,17 +5778,52 @@ public final class ShaderGbufferBridgeTest {
 
         @Override
         public boolean isGlCapEnabled(int cap) {
+            recordGlThread();
             if (cap == ShaderGbufferBridge.GL_CULL_FACE) {
                 return cullFaceEnabled;
             }
             if (cap == ShaderGbufferBridge.GL_BLEND) {
-                return blendEnabled;
+                return indexedBlend.length > 0 ? indexedBlend[0] : blendEnabled;
             }
             return super.isGlCapEnabled(cap);
         }
 
         @Override
+        public boolean supportsIndexedGlCaps() {
+            return indexedCapsSupported;
+        }
+
+        @Override
+        public boolean isGlCapEnabledIndexed(int cap, int index) {
+            recordGlThread();
+            if (!indexedCapsSupported) {
+                throw new UnsupportedOperationException("indexed caps unsupported");
+            }
+            if (cap == ShaderGbufferBridge.GL_BLEND) {
+                indexedBlendQueryCalls++;
+                return indexedBlend[index];
+            }
+            return false;
+        }
+
+        @Override
+        public void setGlCapEnabledIndexed(int cap, int index, boolean enabled) {
+            recordGlThread();
+            if (!indexedCapsSupported) {
+                throw new UnsupportedOperationException("indexed caps unsupported");
+            }
+            if (cap == ShaderGbufferBridge.GL_BLEND) {
+                indexedBlendToggleCalls++;
+                indexedBlend[index] = enabled;
+                if (index == 0) {
+                    blendEnabled = enabled;
+                }
+            }
+        }
+
+        @Override
         public int getGlInteger(int pname) {
+            recordGlThread();
             if (pname == ShaderGbufferBridge.GL_ACTIVE_TEXTURE) {
                 return activeTex;
             }
@@ -5742,6 +5835,24 @@ public final class ShaderGbufferBridgeTest {
             }
             if (pname == ShaderGbufferBridge.GL_ARRAY_BUFFER_BINDING) {
                 return boundArrayBuf;
+            }
+            if (pname == ShaderGbufferBridge.GL_PIXEL_UNPACK_BUFFER_BINDING) {
+                return boundUnpackBuf;
+            }
+            if (pname == ShaderGbufferBridge.GL_UNPACK_ROW_LENGTH) {
+                return unpackRowLength;
+            }
+            if (pname == ShaderGbufferBridge.GL_UNPACK_SKIP_ROWS) {
+                return unpackSkipRows;
+            }
+            if (pname == ShaderGbufferBridge.GL_UNPACK_SKIP_PIXELS) {
+                return unpackSkipPixels;
+            }
+            if (pname == ShaderGbufferBridge.GL_UNPACK_ALIGNMENT) {
+                return unpackAlignment;
+            }
+            if (pname == ShaderGbufferBridge.GL_MAX_DRAW_BUFFERS) {
+                return maxDrawBuffers;
             }
             return super.getGlInteger(pname);
         }
@@ -5781,8 +5892,14 @@ public final class ShaderGbufferBridgeTest {
 
         @Override
         public void bindBuffer(int target, int buffer) {
+            recordGlThread();
             if (target == ShaderGbufferBridge.GL_ARRAY_BUFFER) {
                 boundArrayBuf = buffer;
+            } else if (target == ShaderGbufferBridge.GL_PIXEL_UNPACK_BUFFER) {
+                bindUnpackBufCalls++;
+                if (!stickyUnpackBuf) {
+                    boundUnpackBuf = buffer;
+                }
             }
         }
 
@@ -5804,11 +5921,15 @@ public final class ShaderGbufferBridgeTest {
             drawProgram = boundProgram;
             drawDepthMask = depthMask;
             drawCullFace = cullFaceEnabled;
-            drawBlend = blendEnabled;
+            drawBlend = indexedBlend.length > 0 ? indexedBlend[0] : blendEnabled;
+            drawIndexedBlend = indexedBlend.length > 0 ? indexedBlend.clone() : null;
             drawVao = boundVao;
             if (renderStageUniformLoc >= 0) {
                 Integer rs = intUploads.get(Integer.valueOf(renderStageUniformLoc));
                 drawRenderStage = rs != null ? rs.intValue() : -1;
+            }
+            if (failDrawArrays) {
+                throw new RuntimeException("simulated drawArrays failure");
             }
         }
     }
@@ -5829,6 +5950,11 @@ public final class ShaderGbufferBridgeTest {
         static int lastTexParam;
         static int drawCalls;
         static boolean lastDepthMask = true;
+        static int lastPixelStorePname;
+        static int lastPixelStoreParam;
+        static int lastBindBufTarget;
+        static int lastBindBuf;
+        static final boolean[] idxBlend = new boolean[4];
 
         static void reset() {
             activeTex = ShaderGbufferBridge.GL_TEXTURE0;
@@ -5837,6 +5963,9 @@ public final class ShaderGbufferBridgeTest {
             lastUni2iLoc = -1; lastUni2i0 = 0; lastUni2i1 = 0;
             lastTexImgW = 0; lastTexImgFmt = 0; lastTexParam = 0;
             drawCalls = 0; lastDepthMask = true;
+            lastPixelStorePname = 0; lastPixelStoreParam = 0;
+            lastBindBufTarget = 0; lastBindBuf = 0;
+            Arrays.fill(idxBlend, false);
         }
 
         public static void glBindFramebuffer(int t, int f) { }
@@ -5858,6 +5987,7 @@ public final class ShaderGbufferBridgeTest {
             lastTexImgFmt = inf;
         }
         public static void glTexParameteri(int t, int p, int v) { lastTexParam = v; }
+        public static void glPixelStorei(int p, int v) { lastPixelStorePname = p; lastPixelStoreParam = v; }
         public static void glGetTexLevelParameteriv(int t, int l, int p, int[] out) {
             out[0] = (p == ShaderGbufferBridge.GL_TEXTURE_WIDTH) ? 1024 : 512;
         }
@@ -5869,11 +5999,21 @@ public final class ShaderGbufferBridgeTest {
         public static void glBindVertexArray(int v) { }
         public static int glGenBuffers() { return nextBuf++; }
         public static void glDeleteBuffers(int b) { deletedBuf = b; }
-        public static void glBindBuffer(int t, int b) { }
+        public static void glBindBuffer(int t, int b) { lastBindBufTarget = t; lastBindBuf = b; }
         public static void glBufferData(int t, ByteBuffer d, int u) { }
         public static void glEnableVertexAttribArray(int i) { }
         public static void glVertexAttribPointer(int i, int s, int t, boolean n, int st, long o) { }
         public static void glDrawArrays(int m, int f, int c) { drawCalls++; }
+        public static boolean glIsEnabledi(int cap, int idx) { return idxBlend[idx]; }
+        public static void glEnablei(int cap, int idx) { idxBlend[idx] = true; }
+        public static void glDisablei(int cap, int idx) { idxBlend[idx] = false; }
+    }
+
+    public static final class FakeAuxCaps {
+        public boolean OpenGL30;
+        public boolean GL_EXT_draw_buffers2;
+        static FakeAuxCaps current;
+        public static FakeAuxCaps getCapabilities() { return current; }
     }
 
     public static final class FakeLwjgl2Aux {
@@ -5882,10 +6022,18 @@ public final class ShaderGbufferBridgeTest {
         static int deletedTex;
         static int lastUni2i0;
         static int lastUni2i1;
+        static int lastPixelStorePname;
+        static int lastPixelStoreParam;
+        static int lastBindBufTarget;
+        static int lastBindBuf;
+        static final boolean[] extIdxBlend = new boolean[4];
 
         static void reset() {
             activeTex = ShaderGbufferBridge.GL_TEXTURE0 + 1;
             nextTex = 60; deletedTex = 0; lastUni2i0 = 0; lastUni2i1 = 0;
+            lastPixelStorePname = 0; lastPixelStoreParam = 0;
+            lastBindBufTarget = 0; lastBindBuf = 0;
+            Arrays.fill(extIdxBlend, false);
         }
 
         public static void glDrawBuffers(IntBuffer b) { }
@@ -5903,6 +6051,11 @@ public final class ShaderGbufferBridgeTest {
             return (p == ShaderGbufferBridge.GL_TEXTURE_WIDTH) ? 512 : 256;
         }
         public static void glUniform2i(int loc, int v0, int v1) { lastUni2i0 = v0; lastUni2i1 = v1; }
+        public static void glPixelStorei(int p, int v) { lastPixelStorePname = p; lastPixelStoreParam = v; }
+        public static void glBindBuffer(int t, int b) { lastBindBufTarget = t; lastBindBuf = b; }
+        public static boolean glIsEnabledIndexedEXT(int cap, int idx) { return extIdxBlend[idx]; }
+        public static void glEnableIndexedEXT(int cap, int idx) { extIdxBlend[idx] = true; }
+        public static void glDisableIndexedEXT(int cap, int idx) { extIdxBlend[idx] = false; }
     }
 
     private static void testDefaultPbrFallbackTexturesAndActiveUnitRestore() {
@@ -6308,6 +6461,16 @@ public final class ShaderGbufferBridgeTest {
         checkEq(50, vbo3, "LWJGL3 genBuffer");
         cb3.bindVertexArray(vao3);
         cb3.bindBuffer(ShaderGbufferBridge.GL_ARRAY_BUFFER, vbo3);
+        checkEq(ShaderGbufferBridge.GL_ARRAY_BUFFER, FakeLwjgl3Aux.lastBindBufTarget, "LWJGL3 bindBuffer target");
+        checkEq(vbo3, FakeLwjgl3Aux.lastBindBuf, "LWJGL3 bindBuffer id");
+        cb3.pixelStorei(ShaderGbufferBridge.GL_UNPACK_ROW_LENGTH, 128);
+        checkEq(ShaderGbufferBridge.GL_UNPACK_ROW_LENGTH, FakeLwjgl3Aux.lastPixelStorePname, "LWJGL3 pixelStorei pname");
+        checkEq(128, FakeLwjgl3Aux.lastPixelStoreParam, "LWJGL3 pixelStorei param");
+        check(cb3.supportsIndexedGlCaps(), "LWJGL3 ungated indexed caps supported");
+        cb3.setGlCapEnabledIndexed(ShaderGbufferBridge.GL_BLEND, 2, true);
+        check(cb3.isGlCapEnabledIndexed(ShaderGbufferBridge.GL_BLEND, 2), "LWJGL3 enablei/isEnabledi");
+        cb3.setGlCapEnabledIndexed(ShaderGbufferBridge.GL_BLEND, 2, false);
+        check(!cb3.isGlCapEnabledIndexed(ShaderGbufferBridge.GL_BLEND, 2), "LWJGL3 disablei/isEnabledi");
         cb3.bufferData(ShaderGbufferBridge.GL_ARRAY_BUFFER, px, ShaderGbufferBridge.GL_STATIC_DRAW);
         cb3.enableVertexAttribArray(0);
         cb3.vertexAttribPointer(0, 3, ShaderGbufferBridge.GL_FLOAT, false, 28, 0L);
@@ -6318,20 +6481,360 @@ public final class ShaderGbufferBridgeTest {
         checkEq(40, FakeLwjgl3Aux.deletedVao, "LWJGL3 deleteVertexArray");
         checkEq(50, FakeLwjgl3Aux.deletedBuf, "LWJGL3 deleteBuffer");
 
+        FakeAuxCaps.current = new FakeAuxCaps();
+        Lwjgl3GlCallbacks cb3Gated = Lwjgl3GlCallbacks.bindFromClasses(
+                FakeLwjgl3Aux.class, FakeLwjgl3Aux.class, FakeLwjgl3Aux.class,
+                FakeLwjgl3Aux.class, FakeLwjgl3Aux.class, FakeAuxCaps.class, null, diag);
+        try {
+            check(cb3Gated != null && !cb3Gated.supportsIndexedGlCaps(), "LWJGL3 gated indexed caps off when OpenGL30 false");
+            FakeAuxCaps.current.OpenGL30 = true;
+            check(cb3Gated.supportsIndexedGlCaps(), "LWJGL3 gated indexed caps on when OpenGL30 true");
+            FakeAuxCaps.current = null;
+            check(!cb3Gated.supportsIndexedGlCaps(), "LWJGL3 gated indexed caps off when capabilities null");
+        } finally {
+            FakeAuxCaps.current = null;
+        }
+
         FakeLwjgl2Aux.reset();
         Lwjgl2GlCallbacks cb2 = Lwjgl2GlCallbacks.bindFromClasses(
                 FakeLwjgl2Aux.class, FakeLwjgl2Aux.class, FakeLwjgl2Aux.class,
-                null, FakeLwjgl2Ext.class, FakeLwjgl2Ext.class, diag);
-        check(cb2 != null, "LWJGL2 aux bound");
-        checkEq(ShaderGbufferBridge.GL_TEXTURE0 + 1, cb2.getGlInteger(ShaderGbufferBridge.GL_ACTIVE_TEXTURE), "LWJGL2 getGlInteger");
-        int t2 = cb2.genTexture();
-        checkEq(60, t2, "LWJGL2 genTexture");
-        checkEq(512, cb2.getTexLevelParameteri(ShaderGbufferBridge.GL_TEXTURE_2D, 0, ShaderGbufferBridge.GL_TEXTURE_WIDTH), "LWJGL2 getTexLevelParameteri width");
-        cb2.uniform2i(4, 512, 256);
-        checkEq(512, FakeLwjgl2Aux.lastUni2i0, "LWJGL2 uniform2i v0");
-        checkEq(256, FakeLwjgl2Aux.lastUni2i1, "LWJGL2 uniform2i v1");
-        cb2.deleteTexture(t2);
-        checkEq(60, FakeLwjgl2Aux.deletedTex, "LWJGL2 deleteTexture");
+                FakeLwjgl2Aux.class, null, FakeLwjgl2Ext.class, FakeLwjgl2Ext.class,
+                FakeLwjgl2Aux.class, FakeAuxCaps.class, diag);
+        try {
+            check(cb2 != null, "LWJGL2 aux bound");
+            checkEq(ShaderGbufferBridge.GL_TEXTURE0 + 1, cb2.getGlInteger(ShaderGbufferBridge.GL_ACTIVE_TEXTURE), "LWJGL2 getGlInteger");
+            int t2 = cb2.genTexture();
+            checkEq(60, t2, "LWJGL2 genTexture");
+            checkEq(512, cb2.getTexLevelParameteri(ShaderGbufferBridge.GL_TEXTURE_2D, 0, ShaderGbufferBridge.GL_TEXTURE_WIDTH), "LWJGL2 getTexLevelParameteri width");
+            cb2.pixelStorei(ShaderGbufferBridge.GL_UNPACK_SKIP_PIXELS, 6);
+            checkEq(ShaderGbufferBridge.GL_UNPACK_SKIP_PIXELS, FakeLwjgl2Aux.lastPixelStorePname, "LWJGL2 pixelStorei pname");
+            checkEq(6, FakeLwjgl2Aux.lastPixelStoreParam, "LWJGL2 pixelStorei param");
+            cb2.bindBuffer(ShaderGbufferBridge.GL_PIXEL_UNPACK_BUFFER, 19);
+            checkEq(ShaderGbufferBridge.GL_PIXEL_UNPACK_BUFFER, FakeLwjgl2Aux.lastBindBufTarget, "LWJGL2 bindBuffer target");
+            checkEq(19, FakeLwjgl2Aux.lastBindBuf, "LWJGL2 bindBuffer id");
+            FakeAuxCaps.current = new FakeAuxCaps();
+            check(!cb2.supportsIndexedGlCaps(), "LWJGL2 EXT indexed caps off when flag false");
+            FakeAuxCaps.current.GL_EXT_draw_buffers2 = true;
+            check(cb2.supportsIndexedGlCaps(), "LWJGL2 EXT indexed caps on when flag true");
+            cb2.setGlCapEnabledIndexed(ShaderGbufferBridge.GL_BLEND, 1, true);
+            check(cb2.isGlCapEnabledIndexed(ShaderGbufferBridge.GL_BLEND, 1), "LWJGL2 EXT enablei/isEnabledi");
+            cb2.setGlCapEnabledIndexed(ShaderGbufferBridge.GL_BLEND, 1, false);
+            check(!cb2.isGlCapEnabledIndexed(ShaderGbufferBridge.GL_BLEND, 1), "LWJGL2 EXT disablei/isEnabledi");
+            cb2.uniform2i(4, 512, 256);
+            checkEq(512, FakeLwjgl2Aux.lastUni2i0, "LWJGL2 uniform2i v0");
+            checkEq(256, FakeLwjgl2Aux.lastUni2i1, "LWJGL2 uniform2i v1");
+            cb2.deleteTexture(t2);
+            checkEq(60, FakeLwjgl2Aux.deletedTex, "LWJGL2 deleteTexture");
+        } finally {
+            FakeAuxCaps.current = null;
+        }
+    }
+
+    private static void testDefaultPbrFallbackUnpackStateSaveResetAndRestore() {
+        PbrAtlasSkyGl gl = new PbrAtlasSkyGl();
+        gl.activeTex = ShaderGbufferBridge.GL_TEXTURE0 + 2;
+        gl.boundUnpackBuf = 42;
+        gl.unpackRowLength = 128;
+        gl.unpackSkipRows = 4;
+        gl.unpackSkipPixels = 8;
+        gl.unpackAlignment = 8;
+        gl.setUniformLocation(104, "normals", 40);
+        gl.setUniformLocation(104, "specular", 41);
+
+        ShaderGbufferBridge bridge = new ShaderGbufferBridge(gl);
+        bridge.setDrawScopedSwap(false);
+        bridge.setStageProgram(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN, 104);
+        bridge.setEnabled(true);
+        bridge.beginFrame();
+        bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+        bridge.endStage();
+        bridge.endFrame();
+
+        checkEq(2, gl.observedUnpackOnTexImage.size(), "both fallback uploads observed");
+        for (int i = 0; i < 2; i++) {
+            int[] obs = gl.observedUnpackOnTexImage.get(i);
+            checkEq(0, obs[0], "upload " + i + " unbound GL_PIXEL_UNPACK_BUFFER");
+            checkEq(0, obs[1], "upload " + i + " zeroed GL_UNPACK_ROW_LENGTH");
+            checkEq(0, obs[2], "upload " + i + " zeroed GL_UNPACK_SKIP_ROWS");
+            checkEq(0, obs[3], "upload " + i + " zeroed GL_UNPACK_SKIP_PIXELS");
+            checkEq(1, obs[4], "upload " + i + " set GL_UNPACK_ALIGNMENT=1");
+        }
+        checkEq(42, gl.boundUnpackBuf, "GL_PIXEL_UNPACK_BUFFER restored");
+        checkEq(128, gl.unpackRowLength, "GL_UNPACK_ROW_LENGTH restored");
+        checkEq(4, gl.unpackSkipRows, "GL_UNPACK_SKIP_ROWS restored");
+        checkEq(8, gl.unpackSkipPixels, "GL_UNPACK_SKIP_PIXELS restored");
+        checkEq(8, gl.unpackAlignment, "GL_UNPACK_ALIGNMENT restored");
+        checkEq(ShaderGbufferBridge.GL_TEXTURE0 + 2, gl.activeTex, "active texture restored after unpack restore");
+
+        // Failure on second texImage2D still restores all unpack state and active unit.
+        PbrAtlasSkyGl failGl = new PbrAtlasSkyGl();
+        failGl.activeTex = ShaderGbufferBridge.GL_TEXTURE0 + 1;
+        failGl.boundUnpackBuf = 55;
+        failGl.unpackRowLength = 64;
+        failGl.unpackSkipRows = 2;
+        failGl.unpackSkipPixels = 3;
+        failGl.unpackAlignment = 2;
+        failGl.failTexImageOnCall = 2;
+        failGl.setUniformLocation(104, "normals", 40);
+        ShaderGbufferBridge failBridge = new ShaderGbufferBridge(failGl);
+        failBridge.setDrawScopedSwap(false);
+        failBridge.setStageProgram(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN, 104);
+        failBridge.setEnabled(true);
+        failBridge.beginFrame();
+        failBridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+        failBridge.endStage();
+        failBridge.endFrame();
+        checkEq(0, failBridge.getOwnedDefaultNormalTex(), "failed upload clears normal tex");
+        checkEq(2, failGl.deletedTextures.size(), "failed upload deletes both textures");
+        checkEq(55, failGl.boundUnpackBuf, "PBO restored on texImage2D failure");
+        checkEq(64, failGl.unpackRowLength, "row length restored on texImage2D failure");
+        checkEq(2, failGl.unpackSkipRows, "skip rows restored on texImage2D failure");
+        checkEq(3, failGl.unpackSkipPixels, "skip pixels restored on texImage2D failure");
+        checkEq(2, failGl.unpackAlignment, "alignment restored on texImage2D failure");
+        checkEq(ShaderGbufferBridge.GL_TEXTURE0 + 1, failGl.activeTex, "active unit restored on texImage2D failure");
+
+        // Restore error on one pixelStorei call does not skip restoring remaining state.
+        PbrAtlasSkyGl errRestoreGl = new PbrAtlasSkyGl();
+        errRestoreGl.activeTex = ShaderGbufferBridge.GL_TEXTURE0 + 2;
+        errRestoreGl.boundUnpackBuf = 66;
+        errRestoreGl.unpackRowLength = 32;
+        errRestoreGl.unpackSkipRows = 5;
+        errRestoreGl.unpackSkipPixels = 7;
+        errRestoreGl.unpackAlignment = 4;
+        errRestoreGl.failPixelStoreRestoreOnCall = 5;
+        errRestoreGl.setUniformLocation(104, "normals", 40);
+        ShaderGbufferBridge errRestoreBridge = new ShaderGbufferBridge(errRestoreGl);
+        errRestoreBridge.setDrawScopedSwap(false);
+        errRestoreBridge.setStageProgram(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN, 104);
+        errRestoreBridge.setEnabled(true);
+        errRestoreBridge.beginFrame();
+        errRestoreBridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+        errRestoreBridge.endStage();
+        errRestoreBridge.endFrame();
+        checkEq(32, errRestoreGl.unpackRowLength, "row length restored despite alignment restore failure");
+        checkEq(5, errRestoreGl.unpackSkipRows, "skip rows restored despite alignment restore failure");
+        checkEq(7, errRestoreGl.unpackSkipPixels, "skip pixels restored despite alignment restore failure");
+        checkEq(66, errRestoreGl.boundUnpackBuf, "PBO restored despite alignment restore failure");
+        checkEq(ShaderGbufferBridge.GL_TEXTURE0 + 2, errRestoreGl.activeTex, "active unit restored despite alignment restore failure");
+
+        // Sticky non-zero PBO (unable to unbind) fails closed without calling texImage2D.
+        PbrAtlasSkyGl stickyGl = new PbrAtlasSkyGl();
+        stickyGl.boundUnpackBuf = 77;
+        stickyGl.stickyUnpackBuf = true;
+        stickyGl.setUniformLocation(104, "normals", 40);
+        ShaderGbufferBridge stickyBridge = new ShaderGbufferBridge(stickyGl);
+        stickyBridge.setDrawScopedSwap(false);
+        stickyBridge.setStageProgram(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN, 104);
+        stickyBridge.setEnabled(true);
+        stickyBridge.beginFrame();
+        stickyBridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+        stickyBridge.endStage();
+        stickyBridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+        stickyBridge.endStage();
+        stickyBridge.endFrame();
+        checkEq(0, stickyGl.texImageCalls, "sticky PBO skips texImage2D");
+        checkEq(1, stickyGl.deletedTextures.size(), "sticky PBO deletes normal tex");
+        checkEq(1, stickyGl.genTexCalls, "sticky PBO latches failure without spamming");
+        checkEq(77, stickyGl.boundUnpackBuf, "sticky PBO leaves binding intact");
+
+        // Invalid/zero queried GL_UNPACK_ALIGNMENT restores default 4, never 0, and skips PBO bind when 0.
+        PbrAtlasSkyGl zeroAlignGl = new PbrAtlasSkyGl();
+        zeroAlignGl.boundUnpackBuf = 0;
+        zeroAlignGl.unpackAlignment = 0;
+        zeroAlignGl.setUniformLocation(104, "normals", 40);
+        ShaderGbufferBridge zeroAlignBridge = new ShaderGbufferBridge(zeroAlignGl);
+        zeroAlignBridge.setDrawScopedSwap(false);
+        zeroAlignBridge.setStageProgram(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN, 104);
+        zeroAlignBridge.setEnabled(true);
+        zeroAlignBridge.beginFrame();
+        zeroAlignBridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+        zeroAlignBridge.endStage();
+        zeroAlignBridge.endFrame();
+        checkEq(4, zeroAlignGl.unpackAlignment, "invalid alignment restores safe default 4");
+        checkEq(0, zeroAlignGl.bindUnpackBufCalls, "zero PBO skips bindBuffer(GL_PIXEL_UNPACK_BUFFER)");
+    }
+
+    private static void testAtlasSizeInvalidateTextureDimensionCacheOffThread() {
+        PbrAtlasSkyGl gl = new PbrAtlasSkyGl();
+        gl.expectedGlThread = Thread.currentThread();
+        gl.setUniformLocation(104, "atlasSize", 60);
+        gl.bindExternalTex(0, 11, 1024, 1024);
+
+        final ShaderGbufferBridge bridge = new ShaderGbufferBridge(gl);
+        bridge.setDrawScopedSwap(true);
+        bridge.setStageProgram(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN, 104);
+        bridge.setEnabled(true);
+
+        bridge.beginFrame();
+        bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+        bridge.onBeforeDraw();
+        bridge.onAfterDraw();
+        checkEq(1024, gl.ivec2Uploads.get(Integer.valueOf(60))[0], "initial atlasSize.x=1024");
+        checkEq(2, gl.texLevelQueries, "initial atlasSize queried once");
+
+        // Same GL name resized while pack stays active: off-thread invalidation makes zero GL calls.
+        gl.bindExternalTex(0, 11, 2048, 1024);
+        final AtomicReference<Throwable> workerErr = new AtomicReference<Throwable>();
+        Thread worker = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    bridge.invalidateTextureDimensionCache();
+                } catch (Throwable t) {
+                    workerErr.set(t);
+                }
+            }
+        }, "sgb-atlas-invalidate-test");
+        worker.start();
+        try {
+            worker.join(5000L);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(e);
+        }
+        check(!worker.isAlive() && workerErr.get() == null, "off-thread invalidation completed cleanly");
+        check(gl.wrongThreadGlCaller == null, "invalidateTextureDimensionCache made zero GL calls off-thread");
+        checkEq(2, gl.texLevelQueries, "no GL query before next render-thread draw");
+
+        // Next draw mid-frame (even with dirty == 0) clears cache and uploads 2048x1024.
+        bridge.onBeforeDraw();
+        bridge.onAfterDraw();
+        checkEq(2048, gl.ivec2Uploads.get(Integer.valueOf(60))[0], "resized atlasSize.x=2048 mid-frame");
+        checkEq(1024, gl.ivec2Uploads.get(Integer.valueOf(60))[1], "resized atlasSize.y=1024 mid-frame");
+        checkEq(4, gl.texLevelQueries, "re-queried once after invalidation");
+
+        // Subsequent draw hits refreshed cache.
+        bridge.onBeforeDraw();
+        bridge.onAfterDraw();
+        checkEq(4, gl.texLevelQueries, "subsequent draw hits refreshed cache");
+        bridge.endStage();
+        bridge.endFrame();
+
+        // Across frame boundary: beginFrame also flushes pending invalidation.
+        gl.bindExternalTex(0, 11, 4096, 2048);
+        bridge.invalidateTextureDimensionCache();
+        bridge.beginFrame();
+        bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+        bridge.onBeforeDraw();
+        bridge.onAfterDraw();
+        checkEq(4096, gl.ivec2Uploads.get(Integer.valueOf(60))[0], "resized atlasSize.x=4096 next frame");
+        checkEq(2048, gl.ivec2Uploads.get(Integer.valueOf(60))[1], "resized atlasSize.y=2048 next frame");
+        checkEq(6, gl.texLevelQueries, "re-queried once on next frame");
+        bridge.endStage();
+        bridge.endFrame();
+    }
+
+    private static void testSkyVoidSkirtIndexedBlendSaveDisableRestoreAndFallback() {
+        // 1. Indexed blend [true, false, true, false]: all disabled during draw, exact per-index restore.
+        PbrAtlasSkyGl gl = new PbrAtlasSkyGl();
+        gl.indexedCapsSupported = true;
+        gl.maxDrawBuffers = 4;
+        gl.indexedBlend = new boolean[] { true, false, true, false };
+        gl.blendEnabled = true;
+        ShaderGbufferBridge bridge = new ShaderGbufferBridge(gl);
+        bridge.setDrawScopedSwap(false);
+        bridge.setStageProgram(ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC, 101);
+        bridge.setEnabled(true);
+        bridge.beginFrame();
+        bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC);
+        bridge.endStage();
+        bridge.endFrame();
+        checkEq(1, gl.drawArraysCount, "indexed blend skirt drew once");
+        check(Arrays.equals(new boolean[] { false, false, false, false }, gl.drawIndexedBlend),
+                "all draw buffers had blend disabled during skirt draw");
+        check(Arrays.equals(new boolean[] { true, false, true, false }, gl.indexedBlend),
+                "indexed blend restored without enabling buffer 1 or 3");
+
+        // 2. Buffer 0 disabled, buffer 1 enabled: still disables buffer 1 during draw and restores.
+        gl.indexedBlend = new boolean[] { false, true, false, false };
+        gl.blendEnabled = false;
+        bridge.beginFrame();
+        bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC);
+        bridge.endStage();
+        bridge.endFrame();
+        check(Arrays.equals(new boolean[] { false, false, false, false }, gl.drawIndexedBlend),
+                "buffer 1 disabled even when buffer 0 started disabled");
+        check(Arrays.equals(new boolean[] { false, true, false, false }, gl.indexedBlend),
+                "buffer 0 stays disabled and buffer 1 stays enabled after restore");
+
+        // 3. All disabled: zero blend toggles issued.
+        gl.indexedBlend = new boolean[] { false, false, false, false };
+        gl.scalarBlendToggleCalls = 0;
+        gl.indexedBlendToggleCalls = 0;
+        bridge.beginFrame();
+        bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC);
+        bridge.endStage();
+        bridge.endFrame();
+        checkEq(0, gl.scalarBlendToggleCalls, "no scalar blend toggle when all buffers disabled");
+        checkEq(0, gl.indexedBlendToggleCalls, "no indexed blend toggle when all buffers disabled");
+
+        // 4. drawArrays failure still restores indexed blend in finally.
+        gl.indexedBlend = new boolean[] { true, false, false, true };
+        gl.failDrawArrays = true;
+        bridge.beginFrame();
+        bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC);
+        bridge.endStage();
+        bridge.endFrame();
+        check(Arrays.equals(new boolean[] { true, false, false, true }, gl.indexedBlend),
+                "indexed blend restored after drawArrays failure");
+
+        // 5. More than 64 draw buffers: uses indexed disable for 0..63 and leaves 64..65 untouched.
+        PbrAtlasSkyGl wideGl = new PbrAtlasSkyGl();
+        wideGl.indexedCapsSupported = true;
+        wideGl.maxDrawBuffers = 66;
+        wideGl.indexedBlend = new boolean[66];
+        wideGl.indexedBlend[0] = true;
+        wideGl.indexedBlend[63] = true;
+        wideGl.indexedBlend[64] = true;
+        wideGl.indexedBlend[65] = true;
+        ShaderGbufferBridge wideBridge = new ShaderGbufferBridge(wideGl);
+        wideBridge.setDrawScopedSwap(false);
+        wideBridge.setStageProgram(ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC, 101);
+        wideBridge.setEnabled(true);
+        wideBridge.beginFrame();
+        wideBridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC);
+        wideBridge.endStage();
+        wideBridge.endFrame();
+        checkEq(0, wideGl.scalarBlendToggleCalls, "wide MRT avoids global scalar disable past cap");
+        check(!wideGl.drawIndexedBlend[0] && !wideGl.drawIndexedBlend[63], "wide MRT disables 0 and 63 during draw");
+        check(wideGl.drawIndexedBlend[64] && wideGl.drawIndexedBlend[65], "wide MRT leaves 64 and 65 untouched");
+        check(wideGl.indexedBlend[0] && !wideGl.indexedBlend[1] && wideGl.indexedBlend[63],
+                "wide MRT restores 0..63 accurately");
+        check(wideGl.indexedBlend[64] && wideGl.indexedBlend[65], "wide MRT preserves 64..65 after draw");
+
+        // 6. Indexed caps reported supported but GL_MAX_DRAW_BUFFERS == 0 falls back to scalar blend.
+        PbrAtlasSkyGl zeroMaxGl = new PbrAtlasSkyGl();
+        zeroMaxGl.indexedCapsSupported = true;
+        zeroMaxGl.maxDrawBuffers = 0;
+        zeroMaxGl.blendEnabled = true;
+        ShaderGbufferBridge zeroMaxBridge = new ShaderGbufferBridge(zeroMaxGl);
+        zeroMaxBridge.setDrawScopedSwap(false);
+        zeroMaxBridge.setStageProgram(ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC, 101);
+        zeroMaxBridge.setEnabled(true);
+        zeroMaxBridge.beginFrame();
+        zeroMaxBridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC);
+        zeroMaxBridge.endStage();
+        zeroMaxBridge.endFrame();
+        check(!zeroMaxGl.drawBlend, "zero max draw buffers falls back to scalar disable");
+        check(zeroMaxGl.blendEnabled, "zero max draw buffers restores scalar blend");
+        checkEq(0, zeroMaxGl.indexedBlendQueryCalls, "zero max draw buffers skips isGlCapEnabledIndexed");
+
+        // 7. Indexed caps unsupported uses scalar blend and never calls indexed query.
+        PbrAtlasSkyGl scalarGl = new PbrAtlasSkyGl();
+        scalarGl.indexedCapsSupported = false;
+        scalarGl.maxDrawBuffers = 4;
+        scalarGl.blendEnabled = true;
+        ShaderGbufferBridge scalarBridge = new ShaderGbufferBridge(scalarGl);
+        scalarBridge.setDrawScopedSwap(false);
+        scalarBridge.setStageProgram(ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC, 101);
+        scalarBridge.setEnabled(true);
+        scalarBridge.beginFrame();
+        scalarBridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC);
+        scalarBridge.endStage();
+        scalarBridge.endFrame();
+        check(!scalarGl.drawBlend, "unsupported indexed caps disables scalar blend");
+        check(scalarGl.blendEnabled, "unsupported indexed caps restores scalar blend");
+        checkEq(0, scalarGl.indexedBlendQueryCalls, "unsupported indexed caps skips isGlCapEnabledIndexed");
     }
 
     private static void check(boolean cond, String msg) {

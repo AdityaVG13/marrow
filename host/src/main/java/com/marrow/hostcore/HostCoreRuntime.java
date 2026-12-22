@@ -3460,6 +3460,7 @@ public final class HostCoreRuntime {
         worldEventGate.reset();
         lastBlockBreakSuppressVanillaDrops.set(false);
         invalidateNativeShaderDeduplication();
+        discardPendingChunkIngestRecords();
         int out = dispatchIfActive(HostAbi.HOOK_WORLD_LOAD);
         drainServerCommands();
         return out;
@@ -3574,6 +3575,9 @@ public final class HostCoreRuntime {
         }
         invalidateJeiRecipeCache();
         invalidateNativeShaderDeduplication();
+        if (!shutdownDone) {
+            gbufferBridge.invalidateTextureDimensionCache();
+        }
         if (!dedicatedServer && initialized && backend.isBound() && !shutdownDone) {
             Object mc = this.lastClientInstance;
             streamMinecraftFontsFromContext(mc, shouldLogMissingAsciiFont(mc));
@@ -3600,6 +3604,7 @@ public final class HostCoreRuntime {
             pendingS2cNotify = false;
         }
         clearComponentInterns();
+        discardPendingChunkIngestRecords();
     }
 
     /**
@@ -7823,6 +7828,44 @@ public final class HostCoreRuntime {
         }
     }
 
+    /**
+     * Discards unread {@code ChunkIngestRing} records at a world boundary by temporarily
+     * unpublishing {@code HF_MAIN_CHUNK_BUF_ADDR} and advancing {@code TAIL} to the published
+     * {@code HEAD} without modifying producer-owned {@code HEAD} or {@code DROPPED}.
+     */
+    private void discardPendingChunkIngestRecords() {
+        synchronized (chunkIngestLock) {
+            OffHeapRegion ring = this.chunkIngestRing;
+            if (ring == null) {
+                return;
+            }
+            OffHeapRegion frame = this.hostFrame;
+            long addr = ring.address();
+            boolean unpublished = false;
+            if (frame != null && addr != 0L && !shutdownDone
+                    && frame.loadLongAcquire(HostAbi.HF_MAIN_CHUNK_BUF_ADDR) == addr) {
+                frame.storeLongRelease(HostAbi.HF_MAIN_CHUNK_BUF_ADDR, 0L);
+                unpublished = true;
+            }
+            try {
+                long cap = ChunkIngestBridge.capacity(ring);
+                long head = ring.loadLongAcquire(ChunkIngestBridge.RING_OFF_HEAD);
+                long tail = ring.loadLongAcquire(ChunkIngestBridge.RING_OFF_TAIL);
+                long used = head - tail;
+                if (used != 0L
+                        && (head & 7L) == 0L
+                        && (tail & 7L) == 0L
+                        && Long.compareUnsigned(used, cap) <= 0) {
+                    ring.storeLongRelease(ChunkIngestBridge.RING_OFF_TAIL, head);
+                }
+            } finally {
+                if (unpublished && !shutdownDone && this.chunkIngestRing == ring) {
+                    frame.storeLongRelease(HostAbi.HF_MAIN_CHUNK_BUF_ADDR, addr);
+                }
+            }
+        }
+    }
+
     /** Reads the next {@link ChunkIngestBridge.SectionRecord} if the ring is allocated and non-empty. */
     public boolean readChunkSection(ChunkIngestBridge.SectionRecord out) {
         OffHeapRegion ring = chunkIngestRing;
@@ -8014,6 +8057,14 @@ public final class HostCoreRuntime {
         }
 
         @Override
+        public void uniform2i(int location, int v0, int v1) {
+            ShaderGbufferBridge.GlCallbacks d = delegate;
+            if (d != null) {
+                d.uniform2i(location, v0, v1);
+            }
+        }
+
+        @Override
         public void uniform1f(int location, float value) {
             ShaderGbufferBridge.GlCallbacks d = delegate;
             if (d != null) {
@@ -8106,6 +8157,30 @@ public final class HostCoreRuntime {
         }
 
         @Override
+        public boolean supportsIndexedGlCaps() {
+            ShaderGbufferBridge.GlCallbacks d = delegate;
+            return d != null && d.supportsIndexedGlCaps();
+        }
+
+        @Override
+        public boolean isGlCapEnabledIndexed(int cap, int index) {
+            ShaderGbufferBridge.GlCallbacks d = delegate;
+            if (d == null) {
+                throw new UnsupportedOperationException("Indexed GL capability queries are unsupported");
+            }
+            return d.isGlCapEnabledIndexed(cap, index);
+        }
+
+        @Override
+        public void setGlCapEnabledIndexed(int cap, int index, boolean enabled) {
+            ShaderGbufferBridge.GlCallbacks d = delegate;
+            if (d == null) {
+                throw new UnsupportedOperationException("Indexed GL capability toggles are unsupported");
+            }
+            d.setGlCapEnabledIndexed(cap, index, enabled);
+        }
+
+        @Override
         public void getColorWriteMask(boolean[] out4) {
             ShaderGbufferBridge.GlCallbacks d = delegate;
             if (d != null) {
@@ -8143,6 +8218,129 @@ public final class HostCoreRuntime {
         public int getFramebufferAttachmentObjectType(int target, int attachment) {
             ShaderGbufferBridge.GlCallbacks d = delegate;
             return d != null ? d.getFramebufferAttachmentObjectType(target, attachment) : -1;
+        }
+
+        @Override
+        public int genTexture() {
+            ShaderGbufferBridge.GlCallbacks d = delegate;
+            return d != null ? d.genTexture() : 0;
+        }
+
+        @Override
+        public void deleteTexture(int texture) {
+            ShaderGbufferBridge.GlCallbacks d = delegate;
+            if (d != null) {
+                d.deleteTexture(texture);
+            }
+        }
+
+        @Override
+        public void texImage2D(
+                int target, int level, int internalFormat, int width, int height,
+                int format, int type, ByteBuffer pixels) {
+            ShaderGbufferBridge.GlCallbacks d = delegate;
+            if (d != null) {
+                d.texImage2D(target, level, internalFormat, width, height, format, type, pixels);
+            }
+        }
+
+        @Override
+        public void texParameteri(int target, int pname, int param) {
+            ShaderGbufferBridge.GlCallbacks d = delegate;
+            if (d != null) {
+                d.texParameteri(target, pname, param);
+            }
+        }
+
+        @Override
+        public void pixelStorei(int pname, int param) {
+            ShaderGbufferBridge.GlCallbacks d = delegate;
+            if (d != null) {
+                d.pixelStorei(pname, param);
+            }
+        }
+
+        @Override
+        public int getTexLevelParameteri(int target, int level, int pname) {
+            ShaderGbufferBridge.GlCallbacks d = delegate;
+            return d != null ? d.getTexLevelParameteri(target, level, pname) : 0;
+        }
+
+        @Override
+        public int genVertexArray() {
+            ShaderGbufferBridge.GlCallbacks d = delegate;
+            return d != null ? d.genVertexArray() : 0;
+        }
+
+        @Override
+        public void deleteVertexArray(int vao) {
+            ShaderGbufferBridge.GlCallbacks d = delegate;
+            if (d != null) {
+                d.deleteVertexArray(vao);
+            }
+        }
+
+        @Override
+        public void bindVertexArray(int vao) {
+            ShaderGbufferBridge.GlCallbacks d = delegate;
+            if (d != null) {
+                d.bindVertexArray(vao);
+            }
+        }
+
+        @Override
+        public int genBuffer() {
+            ShaderGbufferBridge.GlCallbacks d = delegate;
+            return d != null ? d.genBuffer() : 0;
+        }
+
+        @Override
+        public void deleteBuffer(int buffer) {
+            ShaderGbufferBridge.GlCallbacks d = delegate;
+            if (d != null) {
+                d.deleteBuffer(buffer);
+            }
+        }
+
+        @Override
+        public void bindBuffer(int target, int buffer) {
+            ShaderGbufferBridge.GlCallbacks d = delegate;
+            if (d != null) {
+                d.bindBuffer(target, buffer);
+            }
+        }
+
+        @Override
+        public void bufferData(int target, ByteBuffer data, int usage) {
+            ShaderGbufferBridge.GlCallbacks d = delegate;
+            if (d != null) {
+                d.bufferData(target, data, usage);
+            }
+        }
+
+        @Override
+        public void enableVertexAttribArray(int index) {
+            ShaderGbufferBridge.GlCallbacks d = delegate;
+            if (d != null) {
+                d.enableVertexAttribArray(index);
+            }
+        }
+
+        @Override
+        public void vertexAttribPointer(
+                int index, int size, int type, boolean normalized, int stride, long pointerOffset) {
+            ShaderGbufferBridge.GlCallbacks d = delegate;
+            if (d != null) {
+                d.vertexAttribPointer(index, size, type, normalized, stride, pointerOffset);
+            }
+        }
+
+        @Override
+        public void drawArrays(int mode, int first, int count) {
+            ShaderGbufferBridge.GlCallbacks d = delegate;
+            if (d != null) {
+                d.drawArrays(mode, first, count);
+            }
         }
     }
 

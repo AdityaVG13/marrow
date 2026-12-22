@@ -3,14 +3,17 @@ package com.marrow.hostcore;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
+import java.lang.invoke.WrongMethodTypeException;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.FloatBuffer;
 import java.nio.IntBuffer;
 import java.util.Arrays;
 import java.util.Objects;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Standalone, version-agnostic OptiFine/Iris G-buffer and shadow pass bridge.
@@ -300,6 +303,14 @@ public final class ShaderGbufferBridge {
     public static final int GL_VIEWPORT = 0x0BA2;
     /** {@code GL_BLEND}. */
     public static final int GL_BLEND = 0x0BE2;
+    /** {@code GL_UNPACK_ROW_LENGTH}. */
+    public static final int GL_UNPACK_ROW_LENGTH = 0x0CF2;
+    /** {@code GL_UNPACK_SKIP_ROWS}. */
+    public static final int GL_UNPACK_SKIP_ROWS = 0x0CF3;
+    /** {@code GL_UNPACK_SKIP_PIXELS}. */
+    public static final int GL_UNPACK_SKIP_PIXELS = 0x0CF4;
+    /** {@code GL_UNPACK_ALIGNMENT}. */
+    public static final int GL_UNPACK_ALIGNMENT = 0x0CF5;
     /** {@code GL_TEXTURE_2D}. */
     public static final int GL_TEXTURE_2D = 0x0DE1;
     /** {@code GL_TEXTURE_WIDTH}. */
@@ -342,6 +353,10 @@ public final class ShaderGbufferBridge {
     public static final int GL_ARRAY_BUFFER_BINDING = 0x8894;
     /** {@code GL_STATIC_DRAW}. */
     public static final int GL_STATIC_DRAW = 0x88E4;
+    /** {@code GL_PIXEL_UNPACK_BUFFER}. */
+    public static final int GL_PIXEL_UNPACK_BUFFER = 0x88EC;
+    /** {@code GL_PIXEL_UNPACK_BUFFER_BINDING}. */
+    public static final int GL_PIXEL_UNPACK_BUFFER_BINDING = 0x88EF;
     /** {@code GL_CURRENT_PROGRAM}. */
     public static final int GL_CURRENT_PROGRAM = 0x8B8D;
     /** {@code GL_DRAW_FRAMEBUFFER_BINDING} / {@code GL_FRAMEBUFFER_BINDING}. */
@@ -489,6 +504,7 @@ public final class ShaderGbufferBridge {
     private final int[] cachedTexDimId = new int[TEX_DIM_CACHE_SLOTS];
     private final int[] cachedTexDimW = new int[TEX_DIM_CACHE_SLOTS];
     private final int[] cachedTexDimH = new int[TEX_DIM_CACHE_SLOTS];
+    private final AtomicBoolean pendingTextureDimInvalidation = new AtomicBoolean();
     private int lastUploadedAtlasProg;
     private int lastUploadedAtlasW;
     private int lastUploadedAtlasH;
@@ -557,7 +573,9 @@ public final class ShaderGbufferBridge {
     private final double[] drawInvertScratch = new double[32];
     private final boolean[] savedClearColorMask = new boolean[4];
     private final float[] savedClearColor = new float[4];
+    private static final int MAX_INDEXED_BLEND_BUFFERS = 64;
     private final int[] savedClearDrawBufs = new int[MAX_DRAW_BUFFERS];
+    private boolean[] savedSkyVoidBlend = new boolean[MAX_DRAW_BUFFERS];
     private final int[] scratchStageViewport = new int[4];
 
     private int gbufferFbo;
@@ -1741,7 +1759,8 @@ public final class ShaderGbufferBridge {
         skyVoidMeshFailed = false;
         skyVoidDrawnThisFrame = false;
         invalidateUniformLocationCache();
-        invalidateTextureDimensionCache();
+        this.pendingTextureDimInvalidation.getAndSet(false);
+        clearTextureDimensionCacheArrays();
         if (scratch > 0 || normalTex > 0 || specularTex > 0 || skyVao > 0 || skyVbo > 0) {
             bypassDepth++;
             try {
@@ -1933,11 +1952,28 @@ public final class ShaderGbufferBridge {
         this.drawUniformDirtyMask = DIRTY_ALL;
     }
 
-    private void invalidateTextureDimensionCache() {
+    /**
+     * Marks the 64-slot texture-dimension cache (used for {@code atlasSize}) for clearing on the
+     * render thread before the next lookup or frame. Issues no GL calls and is safe to invoke
+     * from any thread (for example at the end of a vanilla resource reload).
+     */
+    public void invalidateTextureDimensionCache() {
+        this.pendingTextureDimInvalidation.set(true);
+    }
+
+    private void flushPendingTextureDimInvalidation() {
+        if (this.pendingTextureDimInvalidation.get() && this.pendingTextureDimInvalidation.getAndSet(false)) {
+            clearTextureDimensionCacheArrays();
+        }
+    }
+
+    private void clearTextureDimensionCacheArrays() {
         Arrays.fill(this.cachedTexDimId, 0);
         Arrays.fill(this.cachedTexDimW, 0);
         Arrays.fill(this.cachedTexDimH, 0);
         this.lastUploadedAtlasProg = 0;
+        this.lastUploadedAtlasW = 0;
+        this.lastUploadedAtlasH = 0;
     }
 
     /**
@@ -1957,7 +1993,8 @@ public final class ShaderGbufferBridge {
     public void invalidateAllPackCaches() {
         invalidateGbufferAttachmentCache();
         invalidateUniformLocationCache();
-        invalidateTextureDimensionCache();
+        this.pendingTextureDimInvalidation.getAndSet(false);
+        clearTextureDimensionCacheArrays();
     }
 
     private void clearDisabledPackState() {
@@ -3799,6 +3836,7 @@ public final class ShaderGbufferBridge {
                 sawOpaqueStageThisFrame = false;
                 skyVoidDrawnThisFrame = false;
                 depthtex1CopiedThisFrame = false;
+                flushPendingTextureDimInvalidation();
                 lastUploadedAtlasProg = 0;
                 depthtex1BlitFailuresThisFrame = 0;
                 depthtex1BlitWarnedThisFrame = false;
@@ -5154,19 +5192,6 @@ public final class ShaderGbufferBridge {
     }
 
     private GlCallbacks resolveAuxGl() {
-        if (gl.getClass().getEnclosingClass() == HostCoreRuntime.class) {
-            if (gl.hasExtendedGlOps()) {
-                Lwjgl3GlCallbacks l3 = Lwjgl3GlCallbacks.lastBound;
-                if (l3 != null) {
-                    return l3;
-                }
-            } else {
-                Lwjgl2GlCallbacks l2 = Lwjgl2GlCallbacks.lastBound;
-                if (l2 != null) {
-                    return l2;
-                }
-            }
-        }
         return gl;
     }
 
@@ -5203,12 +5228,44 @@ public final class ShaderGbufferBridge {
         int normalTex = 0;
         int specularTex = 0;
         boolean switched = false;
+        int prevPbo = 0;
+        int prevRowLen = 0;
+        int prevSkipRows = 0;
+        int prevSkipPixels = 0;
+        int prevAlign = 4;
+        boolean changedPbo = false;
+        boolean changedUnpack = false;
         try {
             normalTex = aux.genTexture();
             if (normalTex <= 0) {
                 this.defaultPbrTexFailed = true;
                 return null;
             }
+            prevPbo = Math.max(0, aux.getGlInteger(GL_PIXEL_UNPACK_BUFFER_BINDING));
+            prevRowLen = Math.max(0, aux.getGlInteger(GL_UNPACK_ROW_LENGTH));
+            prevSkipRows = Math.max(0, aux.getGlInteger(GL_UNPACK_SKIP_ROWS));
+            prevSkipPixels = Math.max(0, aux.getGlInteger(GL_UNPACK_SKIP_PIXELS));
+            int rawAlign = aux.getGlInteger(GL_UNPACK_ALIGNMENT);
+            prevAlign = (rawAlign == 1 || rawAlign == 2 || rawAlign == 4 || rawAlign == 8) ? rawAlign : 4;
+            if (prevPbo > 0) {
+                changedPbo = true;
+                aux.bindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+                int curPbo = Math.max(0, aux.getGlInteger(GL_PIXEL_UNPACK_BUFFER_BINDING));
+                if (curPbo != 0) {
+                    this.defaultPbrTexFailed = true;
+                    safeDeleteTexture(aux, normalTex);
+                    logWarn(diag, "GBUFFER_DEFAULT_PBR_TEX_FAILED",
+                            "Unable to unbind GL_PIXEL_UNPACK_BUFFER (" + curPbo
+                                    + ") before default PBR fallback upload");
+                    return null;
+                }
+            }
+            changedUnpack = true;
+            aux.pixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+            aux.pixelStorei(GL_UNPACK_SKIP_ROWS, 0);
+            aux.pixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
+            aux.pixelStorei(GL_UNPACK_ALIGNMENT, 1);
+
             aux.activeTexture(GL_TEXTURE0 + DEFAULT_NORMAL_TEX_UNIT);
             switched = true;
             aux.bindTexture2D(normalTex);
@@ -5239,8 +5296,45 @@ public final class ShaderGbufferBridge {
                     "Failed creating default 1x1 PBR fallback textures: " + t);
             return null;
         } finally {
+            Throwable first = null;
+            if (changedUnpack) {
+                try {
+                    aux.pixelStorei(GL_UNPACK_ALIGNMENT, prevAlign);
+                } catch (Throwable t) {
+                    first = recordRestoreFailure("ensureDefaultPbrTextures.unpackAlignment", first, t);
+                }
+                try {
+                    aux.pixelStorei(GL_UNPACK_ROW_LENGTH, prevRowLen);
+                } catch (Throwable t) {
+                    first = recordRestoreFailure("ensureDefaultPbrTextures.unpackRowLength", first, t);
+                }
+                try {
+                    aux.pixelStorei(GL_UNPACK_SKIP_ROWS, prevSkipRows);
+                } catch (Throwable t) {
+                    first = recordRestoreFailure("ensureDefaultPbrTextures.unpackSkipRows", first, t);
+                }
+                try {
+                    aux.pixelStorei(GL_UNPACK_SKIP_PIXELS, prevSkipPixels);
+                } catch (Throwable t) {
+                    first = recordRestoreFailure("ensureDefaultPbrTextures.unpackSkipPixels", first, t);
+                }
+            }
+            if (changedPbo) {
+                try {
+                    aux.bindBuffer(GL_PIXEL_UNPACK_BUFFER, prevPbo);
+                } catch (Throwable t) {
+                    first = recordRestoreFailure("ensureDefaultPbrTextures.unpackBuffer", first, t);
+                }
+            }
             if (switched) {
-                aux.activeTexture(prevActive);
+                try {
+                    aux.activeTexture(prevActive);
+                } catch (Throwable t) {
+                    first = recordRestoreFailure("ensureDefaultPbrTextures.activeTexture", first, t);
+                }
+            }
+            if (first instanceof VirtualMachineError) {
+                throw (VirtualMachineError) first;
             }
         }
     }
@@ -5303,6 +5397,7 @@ public final class ShaderGbufferBridge {
         if (locAtlas < 0) {
             return;
         }
+        flushPendingTextureDimInvalidation();
         GlCallbacks aux = resolveAuxGl();
         int u0 = (useCapturedUnit && this.capturedSampler0Unit >= 0) ? this.capturedSampler0Unit : 0;
         int targetUnit = GL_TEXTURE0 + u0;
@@ -5506,7 +5601,36 @@ public final class ShaderGbufferBridge {
         boolean changedRenderStage = false;
         boolean prevDepthMask = aux.getDepthWriteMask();
         boolean prevCull = aux.isGlCapEnabled(GL_CULL_FACE);
-        boolean prevBlend = aux.isGlCapEnabled(GL_BLEND);
+        int rawMaxDrawBuffers = 0;
+        int savedIndexedBlendCount = 0;
+        boolean anyIndexedBlendEnabled = false;
+        if (aux.supportsIndexedGlCaps()) {
+            rawMaxDrawBuffers = aux.getGlInteger(GL_MAX_DRAW_BUFFERS);
+            if (rawMaxDrawBuffers > 0) {
+                int count = Math.min(rawMaxDrawBuffers, MAX_INDEXED_BLEND_BUFFERS);
+                boolean[] slots = this.savedSkyVoidBlend;
+                if (slots.length < count) {
+                    slots = new boolean[count];
+                    this.savedSkyVoidBlend = slots;
+                }
+                try {
+                    for (int i = 0; i < count; i++) {
+                        boolean en = aux.isGlCapEnabledIndexed(GL_BLEND, i);
+                        slots[i] = en;
+                        if (en) {
+                            anyIndexedBlendEnabled = true;
+                        }
+                    }
+                    savedIndexedBlendCount = count;
+                } catch (UnsupportedOperationException unsupported) {
+                    savedIndexedBlendCount = 0;
+                    anyIndexedBlendEnabled = false;
+                }
+            }
+        }
+        boolean prevBlend = savedIndexedBlendCount == 0 && aux.isGlCapEnabled(GL_BLEND);
+        boolean disabledIndexedBlend = false;
+        boolean disabledScalarBlend = false;
         int prevVao = Math.max(0, aux.getGlInteger(GL_VERTEX_ARRAY_BINDING));
         try {
             if (locRenderStage >= 0 && prevRenderStage != MC_RENDER_STAGE_VOID) {
@@ -5520,7 +5644,22 @@ public final class ShaderGbufferBridge {
             if (prevCull) {
                 aux.setGlCapEnabled(GL_CULL_FACE, false);
             }
-            if (prevBlend) {
+            if (savedIndexedBlendCount > 0) {
+                if (anyIndexedBlendEnabled) {
+                    disabledIndexedBlend = true;
+                    if (savedIndexedBlendCount < rawMaxDrawBuffers) {
+                        boolean[] slots = this.savedSkyVoidBlend;
+                        for (int i = 0; i < savedIndexedBlendCount; i++) {
+                            if (slots[i]) {
+                                aux.setGlCapEnabledIndexed(GL_BLEND, i, false);
+                            }
+                        }
+                    } else {
+                        aux.setGlCapEnabled(GL_BLEND, false);
+                    }
+                }
+            } else if (prevBlend) {
+                disabledScalarBlend = true;
                 aux.setGlCapEnabled(GL_BLEND, false);
             }
             aux.bindVertexArray(this.ownedSkyVoidVao);
@@ -5539,7 +5678,16 @@ public final class ShaderGbufferBridge {
             } catch (Throwable t) {
                 first = recordRestoreFailure("drawSkyVoidSkirt.bindVao", first, t);
             }
-            if (prevBlend) {
+            if (disabledIndexedBlend) {
+                boolean[] slots = this.savedSkyVoidBlend;
+                for (int i = 0; i < savedIndexedBlendCount; i++) {
+                    try {
+                        aux.setGlCapEnabledIndexed(GL_BLEND, i, slots[i]);
+                    } catch (Throwable t) {
+                        first = recordRestoreFailure("drawSkyVoidSkirt.blend[" + i + "]", first, t);
+                    }
+                }
+            } else if (disabledScalarBlend) {
                 try {
                     aux.setGlCapEnabled(GL_BLEND, true);
                 } catch (Throwable t) {
@@ -6861,6 +7009,32 @@ public final class ShaderGbufferBridge {
             return false;
         }
 
+        /**
+         * Returns {@code true} when indexed GL capability queries and toggles
+         * ({@link #isGlCapEnabledIndexed}, {@link #setGlCapEnabledIndexed}) are supported by this
+         * binding and active context. Defaults to {@code false} so callers fall back to scalar
+         * capability operations.
+         */
+        default boolean supportsIndexedGlCaps() {
+            return false;
+        }
+
+        /**
+         * Returns whether an indexed GL capability is enabled ({@code glIsEnabledi} or
+         * {@code GL_EXT_draw_buffers2}). Callers must check {@link #supportsIndexedGlCaps()} first.
+         */
+        default boolean isGlCapEnabledIndexed(int cap, int index) {
+            throw new UnsupportedOperationException("Indexed GL capability queries are unsupported");
+        }
+
+        /**
+         * Enables or disables an indexed GL capability ({@code glEnablei}/{@code glDisablei} or
+         * {@code GL_EXT_draw_buffers2}). Callers must check {@link #supportsIndexedGlCaps()} first.
+         */
+        default void setGlCapEnabledIndexed(int cap, int index, boolean enabled) {
+            throw new UnsupportedOperationException("Indexed GL capability toggles are unsupported");
+        }
+
         /** Reads the current 4-component color write mask into {@code out4}. */
         default void getColorWriteMask(boolean[] out4) {
         }
@@ -6909,6 +7083,10 @@ public final class ShaderGbufferBridge {
 
         /** Sets an integer texture parameter ({@code glTexParameteri}). */
         default void texParameteri(int target, int pname, int param) {
+        }
+
+        /** Sets an integer pixel storage mode ({@code glPixelStorei}). */
+        default void pixelStorei(int pname, int param) {
         }
 
         /** Queries an integer texture-level parameter ({@code glGetTexLevelParameteri}), or {@code 0}. */
@@ -6961,11 +7139,18 @@ public final class ShaderGbufferBridge {
     }
 
     private static final class AuxGlHandles {
+        private static final int IDX_MODE_NONE = 0;
+        private static final int IDX_MODE_CORE = 1;
+        private static final int IDX_MODE_EXT = 2;
+        private static final MethodType IDX_QUERY_TYPE = MethodType.methodType(boolean.class, int.class, int.class);
+        private static final MethodType IDX_TOGGLE_TYPE = MethodType.methodType(void.class, int.class, int.class);
+
         final MethodHandle glUniform2i;
         final MethodHandle glGenTextures;
         final MethodHandle glDeleteTextures;
         final MethodHandle glTexImage2D;
         final MethodHandle glTexParameteri;
+        final MethodHandle glPixelStorei;
         final MethodHandle glGetTexLevelParameteri;
         final MethodHandle glGetTexLevelParameteriv;
         final MethodHandle glGenVertexArrays;
@@ -6978,6 +7163,15 @@ public final class ShaderGbufferBridge {
         final MethodHandle glEnableVertexAttribArray;
         final MethodHandle glVertexAttribPointer;
         final MethodHandle glDrawArrays;
+        final MethodHandle coreIsEnabledi;
+        final MethodHandle coreEnablei;
+        final MethodHandle coreDisablei;
+        final MethodHandle extIsEnabledi;
+        final MethodHandle extEnablei;
+        final MethodHandle extDisablei;
+        final MethodHandle getCapabilities;
+        final MethodHandle hasCoreIndexedCap;
+        final MethodHandle hasExtIndexedCap;
         final boolean hasTextureOps;
         final boolean hasMeshOps;
         final int[] texLevelScratch = new int[1];
@@ -6988,6 +7182,7 @@ public final class ShaderGbufferBridge {
                 MethodHandle glDeleteTextures,
                 MethodHandle glTexImage2D,
                 MethodHandle glTexParameteri,
+                MethodHandle glPixelStorei,
                 MethodHandle glGetTexLevelParameteri,
                 MethodHandle glGetTexLevelParameteriv,
                 MethodHandle glGenVertexArrays,
@@ -6999,12 +7194,22 @@ public final class ShaderGbufferBridge {
                 MethodHandle glBufferData,
                 MethodHandle glEnableVertexAttribArray,
                 MethodHandle glVertexAttribPointer,
-                MethodHandle glDrawArrays) {
+                MethodHandle glDrawArrays,
+                MethodHandle coreIsEnabledi,
+                MethodHandle coreEnablei,
+                MethodHandle coreDisablei,
+                MethodHandle extIsEnabledi,
+                MethodHandle extEnablei,
+                MethodHandle extDisablei,
+                MethodHandle getCapabilities,
+                MethodHandle hasCoreIndexedCap,
+                MethodHandle hasExtIndexedCap) {
             this.glUniform2i = glUniform2i;
             this.glGenTextures = glGenTextures;
             this.glDeleteTextures = glDeleteTextures;
             this.glTexImage2D = glTexImage2D;
             this.glTexParameteri = glTexParameteri;
+            this.glPixelStorei = glPixelStorei;
             this.glGetTexLevelParameteri = glGetTexLevelParameteri;
             this.glGetTexLevelParameteriv = glGetTexLevelParameteriv;
             this.glGenVertexArrays = glGenVertexArrays;
@@ -7017,6 +7222,15 @@ public final class ShaderGbufferBridge {
             this.glEnableVertexAttribArray = glEnableVertexAttribArray;
             this.glVertexAttribPointer = glVertexAttribPointer;
             this.glDrawArrays = glDrawArrays;
+            this.coreIsEnabledi = coreIsEnabledi;
+            this.coreEnablei = coreEnablei;
+            this.coreDisablei = coreDisablei;
+            this.extIsEnabledi = extIsEnabledi;
+            this.extEnablei = extEnablei;
+            this.extDisablei = extDisablei;
+            this.getCapabilities = getCapabilities;
+            this.hasCoreIndexedCap = hasCoreIndexedCap;
+            this.hasExtIndexedCap = hasExtIndexedCap;
             this.hasTextureOps = glGenTextures != null && glDeleteTextures != null
                     && glTexImage2D != null && glTexParameteri != null;
             this.hasMeshOps = glGenVertexArrays != null && glDeleteVertexArrays != null
@@ -7028,6 +7242,7 @@ public final class ShaderGbufferBridge {
 
         static AuxGlHandles bind(
                 MethodHandles.Lookup pub, Class<?> gl11, Class<?> gl15, Class<?> gl20, Class<?> gl30,
+                Class<?> extDrawBuffers2, Class<?> capsOwner, String coreCapField, String extCapField,
                 boolean allowTexLevelIvArray) {
             MethodType intVoid = MethodType.methodType(int.class);
             MethodType voidInt = MethodType.methodType(void.class, int.class);
@@ -7043,6 +7258,7 @@ public final class ShaderGbufferBridge {
                             int.class, int.class, int.class, int.class,
                             int.class, int.class, int.class, int.class, ByteBuffer.class));
             MethodHandle texParam = findStaticOptional(pub, gl11, "glTexParameteri", voidInt3);
+            MethodHandle pixelStore = findStaticOptional(pub, gl11, "glPixelStorei", voidIntInt);
             MethodHandle texLvlI = findStaticOptional(
                     pub, gl11, "glGetTexLevelParameteri",
                     MethodType.methodType(int.class, int.class, int.class, int.class));
@@ -7068,9 +7284,71 @@ public final class ShaderGbufferBridge {
                     MethodType.methodType(
                             void.class, int.class, int.class, int.class, boolean.class, int.class, long.class));
             MethodHandle drawArr = findStaticOptional(pub, gl11, "glDrawArrays", voidInt3);
+            MethodHandle cIs = gl30 != null ? findStaticOptional(pub, gl30, "glIsEnabledi", IDX_QUERY_TYPE) : null;
+            MethodHandle cEn = gl30 != null ? findStaticOptional(pub, gl30, "glEnablei", IDX_TOGGLE_TYPE) : null;
+            MethodHandle cDis = gl30 != null ? findStaticOptional(pub, gl30, "glDisablei", IDX_TOGGLE_TYPE) : null;
+            if (cIs == null || cEn == null || cDis == null) {
+                cIs = null;
+                cEn = null;
+                cDis = null;
+            }
+            MethodHandle eIs = extDrawBuffers2 != null
+                    ? findStaticOptional(pub, extDrawBuffers2, "glIsEnabledIndexedEXT", IDX_QUERY_TYPE) : null;
+            MethodHandle eEn = extDrawBuffers2 != null
+                    ? findStaticOptional(pub, extDrawBuffers2, "glEnableIndexedEXT", IDX_TOGGLE_TYPE) : null;
+            MethodHandle eDis = extDrawBuffers2 != null
+                    ? findStaticOptional(pub, extDrawBuffers2, "glDisableIndexedEXT", IDX_TOGGLE_TYPE) : null;
+            if (eIs == null || eEn == null || eDis == null) {
+                eIs = null;
+                eEn = null;
+                eDis = null;
+            }
+            MethodHandle getCaps = null;
+            MethodHandle coreCap = null;
+            MethodHandle extCap = null;
+            if ((cIs != null || eIs != null) && capsOwner != null) {
+                try {
+                    Method m = capsOwner.getMethod("getCapabilities");
+                    Class<?> capsClass = m.getReturnType();
+                    if (Modifier.isStatic(m.getModifiers()) && capsClass != void.class && !capsClass.isPrimitive()) {
+                        getCaps = pub.findStatic(capsOwner, "getCapabilities", MethodType.methodType(capsClass))
+                                .asType(MethodType.methodType(Object.class));
+                        if (cIs != null && coreCapField != null) {
+                            coreCap = findBooleanGetterOptional(pub, capsClass, coreCapField);
+                        }
+                        if (eIs != null && extCapField != null) {
+                            extCap = findBooleanGetterOptional(pub, capsClass, extCapField);
+                        }
+                    }
+                } catch (NoSuchMethodException | IllegalAccessException | WrongMethodTypeException | LinkageError ignored) {
+                    getCaps = null;
+                }
+                if (getCaps == null || (coreCap == null && extCap == null)) {
+                    cIs = null;
+                    cEn = null;
+                    cDis = null;
+                    eIs = null;
+                    eEn = null;
+                    eDis = null;
+                    getCaps = null;
+                    coreCap = null;
+                    extCap = null;
+                }
+            }
             return new AuxGlHandles(
-                    uni2i, genTex, delTex, texImg, texParam, texLvlI, texLvlIv,
-                    genVao, delVao, bindVao, genBuf, delBuf, bindBuf, bufData, enAttr, attrPtr, drawArr);
+                    uni2i, genTex, delTex, texImg, texParam, pixelStore, texLvlI, texLvlIv,
+                    genVao, delVao, bindVao, genBuf, delBuf, bindBuf, bufData, enAttr, attrPtr, drawArr,
+                    cIs, cEn, cDis, eIs, eEn, eDis, getCaps, coreCap, extCap);
+        }
+
+        private static MethodHandle findBooleanGetterOptional(
+                MethodHandles.Lookup pub, Class<?> owner, String fieldName) {
+            try {
+                return pub.findGetter(owner, fieldName, boolean.class)
+                        .asType(MethodType.methodType(boolean.class, Object.class));
+            } catch (NoSuchFieldException | IllegalAccessException | WrongMethodTypeException | LinkageError e) {
+                return null;
+            }
         }
 
         void uniform2i(int location, int v0, int v1, HostDiagRing diag, String prefix) {
@@ -7127,6 +7405,96 @@ public final class ShaderGbufferBridge {
                 glTexParameteri.invokeExact(target, pname, param);
             } catch (Throwable t) {
                 throw wrapGlFailure(diag, prefix + ".glTexParameteri", t);
+            }
+        }
+
+        void pixelStorei(int pname, int param, HostDiagRing diag, String prefix) {
+            if (glPixelStorei == null) {
+                return;
+            }
+            try {
+                glPixelStorei.invokeExact(pname, param);
+            } catch (Throwable t) {
+                throw wrapGlFailure(diag, prefix + ".glPixelStorei", t);
+            }
+        }
+
+        void bindBuffer(int target, int buffer, HostDiagRing diag, String prefix) {
+            if (glBindBuffer == null) {
+                return;
+            }
+            try {
+                glBindBuffer.invokeExact(target, buffer);
+            } catch (Throwable t) {
+                throw wrapGlFailure(diag, prefix + ".glBindBuffer", t);
+            }
+        }
+
+        private int selectIndexedCapMode() {
+            if (coreIsEnabledi == null && extIsEnabledi == null) {
+                return IDX_MODE_NONE;
+            }
+            if (getCapabilities == null) {
+                return coreIsEnabledi != null ? IDX_MODE_CORE : IDX_MODE_EXT;
+            }
+            try {
+                Object caps = getCapabilities.invokeExact();
+                if (caps == null) {
+                    return IDX_MODE_NONE;
+                }
+                if (coreIsEnabledi != null && hasCoreIndexedCap != null
+                        && (boolean) hasCoreIndexedCap.invokeExact(caps)) {
+                    return IDX_MODE_CORE;
+                }
+                if (extIsEnabledi != null && hasExtIndexedCap != null
+                        && (boolean) hasExtIndexedCap.invokeExact(caps)) {
+                    return IDX_MODE_EXT;
+                }
+                return IDX_MODE_NONE;
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                return IDX_MODE_NONE;
+            }
+        }
+
+        boolean supportsIndexedGlCaps() {
+            return selectIndexedCapMode() != IDX_MODE_NONE;
+        }
+
+        boolean isGlCapEnabledIndexed(int cap, int index, HostDiagRing diag, String prefix) {
+            int mode = selectIndexedCapMode();
+            MethodHandle h = mode == IDX_MODE_CORE ? coreIsEnabledi
+                    : (mode == IDX_MODE_EXT ? extIsEnabledi : null);
+            if (h == null) {
+                throw new UnsupportedOperationException(prefix + " indexed GL capability queries are unsupported");
+            }
+            try {
+                return (boolean) h.invokeExact(cap, index);
+            } catch (Throwable t) {
+                String name = mode == IDX_MODE_CORE ? ".glIsEnabledi" : ".glIsEnabledIndexedEXT";
+                throw wrapGlFailure(diag, prefix + name, t);
+            }
+        }
+
+        void setGlCapEnabledIndexed(int cap, int index, boolean enabled, HostDiagRing diag, String prefix) {
+            int mode = selectIndexedCapMode();
+            MethodHandle h;
+            if (mode == IDX_MODE_CORE) {
+                h = enabled ? coreEnablei : coreDisablei;
+            } else if (mode == IDX_MODE_EXT) {
+                h = enabled ? extEnablei : extDisablei;
+            } else {
+                throw new UnsupportedOperationException(prefix + " indexed GL capability toggles are unsupported");
+            }
+            try {
+                h.invokeExact(cap, index);
+            } catch (Throwable t) {
+                String name = mode == IDX_MODE_CORE
+                        ? (enabled ? ".glEnablei" : ".glDisablei")
+                        : (enabled ? ".glEnableIndexedEXT" : ".glDisableIndexedEXT");
+                throw wrapGlFailure(diag, prefix + name, t);
             }
         }
 
@@ -7617,8 +7985,9 @@ public final class ShaderGbufferBridge {
                 Class<?> gl15 = loadClassOptional("org.lwjgl.opengl.GL15", cl);
                 Class<?> gl20 = Class.forName("org.lwjgl.opengl.GL20", false, cl);
                 Class<?> gl30 = Class.forName("org.lwjgl.opengl.GL30", false, cl);
+                Class<?> glClass = loadClassOptional("org.lwjgl.opengl.GL", cl);
                 ManagedGlStateSync sync = bindManagedGlStateSync(mcVersion, cl, diag);
-                Lwjgl3GlCallbacks bound = bindFromClasses(gl11, gl13, gl15, gl20, gl30, sync, diag);
+                Lwjgl3GlCallbacks bound = bindFromClasses(gl11, gl13, gl15, gl20, gl30, glClass, sync, diag);
                 if (bound != null) {
                     lastBound = bound;
                 }
@@ -7650,6 +8019,18 @@ public final class ShaderGbufferBridge {
                 Class<?> gl15,
                 Class<?> gl20,
                 Class<?> gl30,
+                ManagedGlStateSync managedSync,
+                HostDiagRing diag) {
+            return bindFromClasses(gl11, gl13, gl15, gl20, gl30, null, managedSync, diag);
+        }
+
+        static Lwjgl3GlCallbacks bindFromClasses(
+                Class<?> gl11,
+                Class<?> gl13,
+                Class<?> gl15,
+                Class<?> gl20,
+                Class<?> gl30,
+                Class<?> glCapsOwner,
                 ManagedGlStateSync managedSync,
                 HostDiagRing diag) {
             MethodHandles.Lookup pub = MethodHandles.publicLookup();
@@ -7756,7 +8137,8 @@ public final class ShaderGbufferBridge {
                 } else if (managedSync != null) {
                     managedUseProg = true;
                 }
-                AuxGlHandles aux = AuxGlHandles.bind(pub, gl11, gl15, gl20, gl30, true);
+                AuxGlHandles aux = AuxGlHandles.bind(
+                        pub, gl11, gl15, gl20, gl30, null, glCapsOwner, "OpenGL30", null, true);
                 return new Lwjgl3GlCallbacks(
                         bindFbo, blitFbo, drawBufs, useProg, viewport, activeTex, bindTex, getInt, getIntv,
                         genFbo, delFbo, fboTex2D,
@@ -8146,6 +8528,21 @@ public final class ShaderGbufferBridge {
         }
 
         @Override
+        public boolean supportsIndexedGlCaps() {
+            return aux.supportsIndexedGlCaps();
+        }
+
+        @Override
+        public boolean isGlCapEnabledIndexed(int cap, int index) {
+            return aux.isGlCapEnabledIndexed(cap, index, diag, "LWJGL3");
+        }
+
+        @Override
+        public void setGlCapEnabledIndexed(int cap, int index, boolean enabled) {
+            aux.setGlCapEnabledIndexed(cap, index, enabled, diag, "LWJGL3");
+        }
+
+        @Override
         public void getColorWriteMask(boolean[] out4) {
             if (glGetBooleanv == null || out4 == null || out4.length < 4) {
                 return;
@@ -8240,6 +8637,11 @@ public final class ShaderGbufferBridge {
         }
 
         @Override
+        public void pixelStorei(int pname, int param) {
+            aux.pixelStorei(pname, param, diag, "LWJGL3");
+        }
+
+        @Override
         public int getTexLevelParameteri(int target, int level, int pname) {
             return aux.getTexLevelParameteri(target, level, pname, diag, "LWJGL3");
         }
@@ -8306,14 +8708,7 @@ public final class ShaderGbufferBridge {
 
         @Override
         public void bindBuffer(int target, int buffer) {
-            if (aux.glBindBuffer == null) {
-                return;
-            }
-            try {
-                aux.glBindBuffer.invokeExact(target, buffer);
-            } catch (Throwable t) {
-                throw wrapGlFailure(diag, "LWJGL3.glBindBuffer", t);
-            }
+            aux.bindBuffer(target, buffer, diag, "LWJGL3");
         }
 
         @Override
@@ -8628,11 +9023,15 @@ public final class ShaderGbufferBridge {
             try {
                 Class<?> gl11 = Class.forName("org.lwjgl.opengl.GL11", false, cl);
                 Class<?> gl13 = Class.forName("org.lwjgl.opengl.GL13", false, cl);
+                Class<?> gl15 = loadClassOptional("org.lwjgl.opengl.GL15", cl);
                 Class<?> gl20 = Class.forName("org.lwjgl.opengl.GL20", false, cl);
                 Class<?> gl30 = loadClassOptional("org.lwjgl.opengl.GL30", cl);
                 Class<?> extFbo = gl30 == null ? loadClassOptional("org.lwjgl.opengl.EXTFramebufferObject", cl) : null;
                 Class<?> extBlit = gl30 == null ? loadClassOptional("org.lwjgl.opengl.EXTFramebufferBlit", cl) : null;
-                Lwjgl2GlCallbacks bound = bindFromClasses(gl11, gl13, gl20, gl30, extFbo, extBlit, diag);
+                Class<?> extDrawBuffers2 = loadClassOptional("org.lwjgl.opengl.EXTDrawBuffers2", cl);
+                Class<?> glContext = loadClassOptional("org.lwjgl.opengl.GLContext", cl);
+                Lwjgl2GlCallbacks bound = bindFromClasses(
+                        gl11, gl13, gl15, gl20, gl30, extFbo, extBlit, extDrawBuffers2, glContext, diag);
                 if (bound != null) {
                     lastBound = bound;
                 }
@@ -8650,6 +9049,20 @@ public final class ShaderGbufferBridge {
                 Class<?> gl30,
                 Class<?> extFbo,
                 Class<?> extBlit,
+                HostDiagRing diag) {
+            return bindFromClasses(gl11, gl13, null, gl20, gl30, extFbo, extBlit, null, null, diag);
+        }
+
+        static Lwjgl2GlCallbacks bindFromClasses(
+                Class<?> gl11,
+                Class<?> gl13,
+                Class<?> gl15,
+                Class<?> gl20,
+                Class<?> gl30,
+                Class<?> extFbo,
+                Class<?> extBlit,
+                Class<?> extDrawBuffers2,
+                Class<?> glContext,
                 HostDiagRing diag) {
             MethodHandles.Lookup pub = MethodHandles.publicLookup();
             MethodType bindType = MethodType.methodType(void.class, int.class, int.class);
@@ -8731,7 +9144,9 @@ public final class ShaderGbufferBridge {
                 MethodHandle uni4f = findStaticOptional(
                         pub, gl20, "glUniform4f",
                         MethodType.methodType(void.class, int.class, float.class, float.class, float.class, float.class));
-                AuxGlHandles aux = AuxGlHandles.bind(pub, gl11, null, gl20, gl30, false);
+                AuxGlHandles aux = AuxGlHandles.bind(
+                        pub, gl11, gl15, gl20, gl30, extDrawBuffers2, glContext,
+                        "OpenGL30", "GL_EXT_draw_buffers2", false);
                 return new Lwjgl2GlCallbacks(
                         bindFbo, blitFbo, drawBufs, useProg, viewport, activeTex, bindTex, getInt, getIntBuf,
                         genFbo, delFbo, fboTex2D,
@@ -9021,6 +9436,31 @@ public final class ShaderGbufferBridge {
         @Override
         public void texParameteri(int target, int pname, int param) {
             aux.texParameteri(target, pname, param, diag, "LWJGL2");
+        }
+
+        @Override
+        public void pixelStorei(int pname, int param) {
+            aux.pixelStorei(pname, param, diag, "LWJGL2");
+        }
+
+        @Override
+        public void bindBuffer(int target, int buffer) {
+            aux.bindBuffer(target, buffer, diag, "LWJGL2");
+        }
+
+        @Override
+        public boolean supportsIndexedGlCaps() {
+            return aux.supportsIndexedGlCaps();
+        }
+
+        @Override
+        public boolean isGlCapEnabledIndexed(int cap, int index) {
+            return aux.isGlCapEnabledIndexed(cap, index, diag, "LWJGL2");
+        }
+
+        @Override
+        public void setGlCapEnabledIndexed(int cap, int index, boolean enabled) {
+            aux.setGlCapEnabledIndexed(cap, index, enabled, diag, "LWJGL2");
         }
 
         @Override

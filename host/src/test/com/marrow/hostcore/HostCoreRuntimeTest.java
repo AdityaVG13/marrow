@@ -69,6 +69,7 @@ public final class HostCoreRuntimeTest {
             testVesselWireupOldLightingHeldMetaAndItemAction(tmp);
             testSuppressDropsOldLightingBit4ThreadLocalItemActionAndSoundUnload(tmp);
             testTeardownComponentClearDedupResetPreWaterDeferredAndLocalBroadcast(tmp);
+            testLazyGbufferGlForwardingReloadAtlasAndChunkIngestDiscard(tmp);
             System.out.println("[HostCoreRuntimeTest] PASS (" + passed + " checks)");
         } finally {
             deleteRecursive(tmp);
@@ -4582,6 +4583,309 @@ public final class HostCoreRuntimeTest {
                 "rejected on dedicated server");
         } finally {
             rtDedNet.shutdown();
+        }
+    }
+
+    private static void testLazyGbufferGlForwardingReloadAtlasAndChunkIngestDiscard(Path tmp) throws Exception {
+        // 1. LazyGbufferGlCallbacks explicitly declares and forwards every GlCallbacks method.
+        HostCoreRuntime rt = new HostCoreRuntime(new MockBackend(), tmp.resolve("lazy-gl"), HostAbi.MC_1_21_1, true, false, false);
+        try {
+            java.lang.reflect.Field fGl = HostCoreRuntime.class.getDeclaredField("gbufferGl");
+            fGl.setAccessible(true);
+            GlCallbacks lazy = (GlCallbacks) fGl.get(rt);
+            Class<?> lazyCls = lazy.getClass();
+            for (Method m : GlCallbacks.class.getDeclaredMethods()) {
+                if (java.lang.reflect.Modifier.isStatic(m.getModifiers()) || m.isSynthetic()) {
+                    continue;
+                }
+                Method declared;
+                try {
+                    declared = lazyCls.getDeclaredMethod(m.getName(), m.getParameterTypes());
+                } catch (NoSuchMethodException missing) {
+                    throw new AssertionError("LazyGbufferGlCallbacks missing override for " + m, missing);
+                }
+                check(declared != null, "LazyGbufferGlCallbacks overrides " + m.getName());
+            }
+
+            // Null delegate returns defaults and throws UnsupportedOperationException for indexed caps.
+            check(!lazy.supportsIndexedGlCaps(), "null delegate supportsIndexedGlCaps is false");
+            checkEq(0, lazy.genTexture(), "null delegate genTexture is 0");
+            checkEq(0, lazy.genVertexArray(), "null delegate genVertexArray is 0");
+            checkEq(0, lazy.genBuffer(), "null delegate genBuffer is 0");
+            checkEq(0, lazy.getTexLevelParameteri(ShaderGbufferBridge.GL_TEXTURE_2D, 0, ShaderGbufferBridge.GL_TEXTURE_WIDTH),
+                "null delegate getTexLevelParameteri is 0");
+            boolean threwQuery = false;
+            try {
+                lazy.isGlCapEnabledIndexed(ShaderGbufferBridge.GL_BLEND, 0);
+            } catch (UnsupportedOperationException expected) {
+                threwQuery = true;
+            }
+            check(threwQuery, "null delegate isGlCapEnabledIndexed throws");
+            boolean threwToggle = false;
+            try {
+                lazy.setGlCapEnabledIndexed(ShaderGbufferBridge.GL_BLEND, 0, true);
+            } catch (UnsupportedOperationException expected) {
+                threwToggle = true;
+            }
+            check(threwToggle, "null delegate setGlCapEnabledIndexed throws");
+            lazy.uniform2i(1, 2, 3);
+            lazy.pixelStorei(ShaderGbufferBridge.GL_UNPACK_ROW_LENGTH, 4);
+            lazy.bindBuffer(ShaderGbufferBridge.GL_PIXEL_UNPACK_BUFFER, 5);
+            lazy.deleteTexture(1);
+            lazy.texImage2D(ShaderGbufferBridge.GL_TEXTURE_2D, 0, ShaderGbufferBridge.GL_RGBA8, 1, 1,
+                ShaderGbufferBridge.GL_RGBA, ShaderGbufferBridge.GL_UNSIGNED_BYTE, ByteBuffer.allocateDirect(4));
+            lazy.texParameteri(ShaderGbufferBridge.GL_TEXTURE_2D, ShaderGbufferBridge.GL_TEXTURE_MIN_FILTER, ShaderGbufferBridge.GL_NEAREST);
+            lazy.deleteVertexArray(1);
+            lazy.bindVertexArray(1);
+            lazy.deleteBuffer(1);
+            lazy.bufferData(ShaderGbufferBridge.GL_ARRAY_BUFFER, ByteBuffer.allocateDirect(4), ShaderGbufferBridge.GL_STATIC_DRAW);
+            lazy.enableVertexAttribArray(0);
+            lazy.vertexAttribPointer(0, 3, ShaderGbufferBridge.GL_FLOAT, false, 12, 0L);
+            lazy.drawArrays(ShaderGbufferBridge.GL_TRIANGLES, 0, 3);
+
+            final int[] hits = new int[20];
+            rt.setGbufferGlCallbacksForTest(new StubGl() {
+                @Override public void uniform2i(int loc, int v0, int v1) { hits[0] = loc + v0 + v1; }
+                @Override public boolean supportsIndexedGlCaps() { hits[1]++; return true; }
+                @Override public boolean isGlCapEnabledIndexed(int cap, int idx) { hits[2] = idx + 1; return idx == 1; }
+                @Override public void setGlCapEnabledIndexed(int cap, int idx, boolean en) { hits[3] = en ? 11 : 12; }
+                @Override public int genTexture() { hits[4]++; return 71; }
+                @Override public void deleteTexture(int t) { hits[5] = t; }
+                @Override public void texImage2D(int t, int l, int inf, int w, int h, int f, int ty, ByteBuffer p) { hits[6] = w * 10 + h; }
+                @Override public void texParameteri(int t, int p, int v) { hits[7] = v; }
+                @Override public void pixelStorei(int p, int v) { hits[8] = v; }
+                @Override public int getTexLevelParameteri(int t, int l, int p) { hits[9]++; return 512; }
+                @Override public int genVertexArray() { hits[10]++; return 72; }
+                @Override public void deleteVertexArray(int v) { hits[11] = v; }
+                @Override public void bindVertexArray(int v) { hits[12] = v; }
+                @Override public int genBuffer() { hits[13]++; return 73; }
+                @Override public void deleteBuffer(int b) { hits[14] = b; }
+                @Override public void bindBuffer(int t, int b) { hits[15] = b; }
+                @Override public void bufferData(int t, ByteBuffer d, int u) { hits[16] = d.remaining(); }
+                @Override public void enableVertexAttribArray(int i) { hits[17] = i + 1; }
+                @Override public void vertexAttribPointer(int i, int s, int t, boolean n, int st, long o) { hits[18] = st; }
+                @Override public void drawArrays(int m, int f, int c) { hits[19] = c; }
+            });
+            ByteBuffer bb = ByteBuffer.allocateDirect(4);
+            lazy.uniform2i(1, 2, 3);
+            check(lazy.supportsIndexedGlCaps(), "forwards supportsIndexedGlCaps");
+            check(lazy.isGlCapEnabledIndexed(ShaderGbufferBridge.GL_BLEND, 1), "forwards isGlCapEnabledIndexed");
+            lazy.setGlCapEnabledIndexed(ShaderGbufferBridge.GL_BLEND, 1, true);
+            checkEq(71, lazy.genTexture(), "forwards genTexture");
+            lazy.deleteTexture(71);
+            lazy.texImage2D(ShaderGbufferBridge.GL_TEXTURE_2D, 0, ShaderGbufferBridge.GL_RGBA8, 2, 3,
+                ShaderGbufferBridge.GL_RGBA, ShaderGbufferBridge.GL_UNSIGNED_BYTE, bb);
+            lazy.texParameteri(ShaderGbufferBridge.GL_TEXTURE_2D, ShaderGbufferBridge.GL_TEXTURE_MIN_FILTER, 99);
+            lazy.pixelStorei(ShaderGbufferBridge.GL_UNPACK_ROW_LENGTH, 64);
+            checkEq(512, lazy.getTexLevelParameteri(ShaderGbufferBridge.GL_TEXTURE_2D, 0, ShaderGbufferBridge.GL_TEXTURE_WIDTH),
+                "forwards getTexLevelParameteri");
+            checkEq(72, lazy.genVertexArray(), "forwards genVertexArray");
+            lazy.deleteVertexArray(72);
+            lazy.bindVertexArray(72);
+            checkEq(73, lazy.genBuffer(), "forwards genBuffer");
+            lazy.deleteBuffer(73);
+            lazy.bindBuffer(ShaderGbufferBridge.GL_PIXEL_UNPACK_BUFFER, 73);
+            lazy.bufferData(ShaderGbufferBridge.GL_ARRAY_BUFFER, bb, ShaderGbufferBridge.GL_STATIC_DRAW);
+            lazy.enableVertexAttribArray(2);
+            lazy.vertexAttribPointer(2, 3, ShaderGbufferBridge.GL_FLOAT, false, 28, 0L);
+            lazy.drawArrays(ShaderGbufferBridge.GL_TRIANGLES, 0, 72);
+            checkEq(6, hits[0], "uniform2i forwarded");
+            checkEq(1, hits[1], "supportsIndexedGlCaps forwarded");
+            checkEq(2, hits[2], "isGlCapEnabledIndexed forwarded");
+            checkEq(11, hits[3], "setGlCapEnabledIndexed forwarded");
+            checkEq(1, hits[4], "genTexture forwarded");
+            checkEq(71, hits[5], "deleteTexture forwarded");
+            checkEq(23, hits[6], "texImage2D forwarded");
+            checkEq(99, hits[7], "texParameteri forwarded");
+            checkEq(64, hits[8], "pixelStorei forwarded");
+            checkEq(1, hits[9], "getTexLevelParameteri forwarded");
+            checkEq(1, hits[10], "genVertexArray forwarded");
+            checkEq(72, hits[11], "deleteVertexArray forwarded");
+            checkEq(72, hits[12], "bindVertexArray forwarded");
+            checkEq(1, hits[13], "genBuffer forwarded");
+            checkEq(73, hits[14], "deleteBuffer forwarded");
+            checkEq(73, hits[15], "bindBuffer forwarded");
+            checkEq(4, hits[16], "bufferData forwarded");
+            checkEq(3, hits[17], "enableVertexAttribArray forwarded");
+            checkEq(28, hits[18], "vertexAttribPointer forwarded");
+            checkEq(72, hits[19], "drawArrays forwarded");
+        } finally {
+            rt.shutdown();
+        }
+
+        // 2. endResourceReload invalidates gbufferBridge texture-dimension cache on the render thread.
+        final int[] atlasDims = new int[] { 1024, 1024 };
+        final int[] lastAtlas = new int[2];
+        final AtomicInteger atlasQueries = new AtomicInteger();
+        final AtomicReference<Thread> wrongAtlasThread = new AtomicReference<Thread>();
+        final Thread renderThread = Thread.currentThread();
+        HostCoreRuntime rtReload = new HostCoreRuntime(new MockBackend(), tmp.resolve("reload-atlas"), HostAbi.MC_1_21_1, true, false, false);
+        try {
+            rtReload.setGbufferGlCallbacksForTest(new StubGl() {
+                @Override public boolean hasExtendedGlOps() { return true; }
+                @Override public int getUniformLocation(int program, String name) {
+                    return "atlasSize".equals(name) ? 60 : -1;
+                }
+                @Override public int getGlInteger(int pname) {
+                    if (Thread.currentThread() != renderThread) wrongAtlasThread.set(Thread.currentThread());
+                    if (pname == ShaderGbufferBridge.GL_ACTIVE_TEXTURE) return ShaderGbufferBridge.GL_TEXTURE0;
+                    if (pname == ShaderGbufferBridge.GL_TEXTURE_BINDING_2D) return 11;
+                    return 0;
+                }
+                @Override public int getTexLevelParameteri(int target, int level, int pname) {
+                    if (Thread.currentThread() != renderThread) wrongAtlasThread.set(Thread.currentThread());
+                    atlasQueries.incrementAndGet();
+                    return pname == ShaderGbufferBridge.GL_TEXTURE_WIDTH ? atlasDims[0] : atlasDims[1];
+                }
+                @Override public void uniform2i(int loc, int v0, int v1) {
+                    if (Thread.currentThread() != renderThread) wrongAtlasThread.set(Thread.currentThread());
+                    if (loc == 60) { lastAtlas[0] = v0; lastAtlas[1] = v1; }
+                }
+            });
+            rtReload.init(0L);
+            ShaderGbufferBridge gb = rtReload.gbufferBridge();
+            gb.setDrawScopedSwap(true);
+            int[] progs = new int[ShaderGbufferBridge.STAGE_TABLE_SIZE];
+            progs[ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN] = 104;
+            rtReload.setGbufferShaderPrograms(true, progs, 0, 0, 1024, 0, 0, 0);
+
+            rtReload.onShaderFrameBegin(rtReload.hostFrame().address());
+            gb.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+            gb.onBeforeDraw();
+            gb.onAfterDraw();
+            checkEq(1024, lastAtlas[0], "pre-reload atlasSize.x=1024");
+            checkEq(1024, lastAtlas[1], "pre-reload atlasSize.y=1024");
+            checkEq(2, atlasQueries.get(), "pre-reload atlas queried once");
+
+            atlasDims[0] = 2048;
+            atlasDims[1] = 1024;
+            final HostCoreRuntime rtRef = rtReload;
+            final AtomicReference<Throwable> reloadErr = new AtomicReference<Throwable>();
+            Thread reloadWorker = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        rtRef.beginResourceReload();
+                        rtRef.endResourceReload();
+                    } catch (Throwable t) {
+                        reloadErr.set(t);
+                    }
+                }
+            }, "hcr-reload-atlas-test");
+            reloadWorker.start();
+            reloadWorker.join(5000L);
+            check(!reloadWorker.isAlive() && reloadErr.get() == null, "off-thread endResourceReload finished cleanly");
+            check(wrongAtlasThread.get() == null, "endResourceReload issued zero GL calls off-thread");
+            checkEq(2, atlasQueries.get(), "endResourceReload deferred atlas re-query to render thread");
+
+            gb.onBeforeDraw();
+            gb.onAfterDraw();
+            checkEq(2048, lastAtlas[0], "post-reload atlasSize.x=2048 under same GL name");
+            checkEq(1024, lastAtlas[1], "post-reload atlasSize.y=1024 under same GL name");
+            checkEq(4, atlasQueries.get(), "post-reload atlas re-queried once");
+            gb.endStage();
+            rtReload.onShaderFrameEnd();
+        } finally {
+            rtReload.shutdown();
+        }
+
+        // 3. World-boundary onWorldLoad / onServerStop / onDisconnect discards stale chunk-ingest records.
+        MockBackend mbChunk = new MockBackend();
+        mbChunk.hooksMask = HostAbi.HOOK_WORLD_LOAD;
+        HostCoreRuntime rtChunk = new HostCoreRuntime(mbChunk, tmp.resolve("chunk-boundary"), HostAbi.MC_1_21_1, true, false, false);
+        try {
+            rtChunk.init(0L);
+            Path worldA = tmp.resolve("chunk-world-a");
+            Path worldB = tmp.resolve("chunk-world-b");
+            Path worldC = tmp.resolve("chunk-world-c");
+
+            rtChunk.onWorldLoad(worldA);
+            check(rtChunk.chunkIngestRingIfAllocated() == null, "onWorldLoad does not lazily allocate chunkIngestRing");
+
+            OffHeapRegion ring = rtChunk.initChunkIngestRing(1024L);
+            long ringAddr = ring.address();
+            check(ringAddr != 0L, "chunkIngestRing has non-zero mock address");
+            checkEq(ringAddr, rtChunk.hostFrame().loadLongAcquire(HostAbi.HF_MAIN_CHUNK_BUF_ADDR),
+                "HF_MAIN_CHUNK_BUF_ADDR published");
+
+            for (int i = 0; i < 17; i++) {
+                check(ChunkIngestBridge.writeUniform(ring, 0, i, 0, 0, i + 1, false, 1, 15, 0, null, null, null),
+                    "write world-A record " + i);
+            }
+            ChunkIngestBridge.SectionRecord rec = ChunkIngestBridge.SectionRecord.preallocated();
+            for (int i = 0; i < 16; i++) {
+                check(rtChunk.readChunkSection(rec), "drain world-A batch record " + i);
+                checkEq(i, rec.sx, "world-A record sx " + i);
+            }
+            final long headAfterA = ChunkIngestBridge.head(ring);
+            check(headAfterA > ChunkIngestBridge.tail(ring), "17th world-A record remains unread before switch");
+
+            final boolean[] emptyAtHook = new boolean[1];
+            final long[] headAtHook = new long[1];
+            final long[] tailAtHook = new long[1];
+            mbChunk.onDispatch = new Runnable() {
+                @Override
+                public void run() {
+                    emptyAtHook[0] = ChunkIngestBridge.isEmpty(ring);
+                    headAtHook[0] = ChunkIngestBridge.head(ring);
+                    tailAtHook[0] = ChunkIngestBridge.tail(ring);
+                }
+            };
+            rtChunk.onWorldLoad(worldB);
+            mbChunk.onDispatch = null;
+            check(emptyAtHook[0], "chunkIngestRing empty when HOOK_WORLD_LOAD dispatches");
+            checkEq(headAfterA, headAtHook[0], "onWorldLoad preserves monotonic producer head");
+            checkEq(headAfterA, tailAtHook[0], "onWorldLoad advances tail to published head");
+            check(ChunkIngestBridge.isEmpty(ring), "17th world-A record discarded after onWorldLoad(worldB)");
+            check(!rtChunk.readChunkSection(rec), "readChunkSection returns false after world switch");
+            checkEq(ringAddr, rtChunk.hostFrame().loadLongAcquire(HostAbi.HF_MAIN_CHUNK_BUF_ADDR),
+                "HF_MAIN_CHUNK_BUF_ADDR restored after world switch");
+
+            // World-B record in the same dimension reads cleanly after the advanced cursor.
+            check(ChunkIngestBridge.writeUniform(ring, 0, 99, 1, -2, 1, false, 7, 15, 0, null, null, null),
+                "write world-B record");
+            // Per-dimension onWorldUnload preserves unread records.
+            rtChunk.onWorldUnload(0);
+            check(rtChunk.readChunkSection(rec), "world-B record survives per-dimension onWorldUnload");
+            checkEq(99, rec.sx, "world-B record sx=99");
+
+            // Wrap-around unread record discarded cleanly on same-dir onWorldLoad.
+            for (int i = 0; i < 40; i++) {
+                check(ChunkIngestBridge.writeUniform(ring, 0, 200 + i, 0, 0, i + 1, false, 2, 15, 0, null, null, null),
+                    "wrap write " + i);
+                if (i < 39) {
+                    check(rtChunk.readChunkSection(rec), "wrap read " + i);
+                }
+            }
+            long headWrap = ChunkIngestBridge.head(ring);
+            check(headWrap > 1024L, "ring cursor wrapped past capacity");
+            rtChunk.onWorldLoad(worldB);
+            checkEq(headWrap, ChunkIngestBridge.tail(ring), "same-dir onWorldLoad advances wrapped tail to head");
+            check(!rtChunk.readChunkSection(rec), "wrapped unread record discarded");
+
+            // onServerStop and onDisconnect discard unread records without resetting head.
+            check(ChunkIngestBridge.writeUniform(ring, 0, 301, 0, 0, 1, false, 3, 15, 0, null, null, null),
+                "write before onServerStop");
+            long headStop = ChunkIngestBridge.head(ring);
+            rtChunk.onServerStop();
+            checkEq(headStop, ChunkIngestBridge.tail(ring), "onServerStop advances tail to head");
+            check(!rtChunk.readChunkSection(rec), "onServerStop discards unread record");
+
+            check(ChunkIngestBridge.writeUniform(ring, 0, 302, 0, 0, 1, false, 4, 15, 0, null, null, null),
+                "write before onDisconnect");
+            long headDisc = ChunkIngestBridge.head(ring);
+            rtChunk.onDisconnect();
+            checkEq(headDisc, ChunkIngestBridge.tail(ring), "onDisconnect advances tail to head");
+            check(!rtChunk.readChunkSection(rec), "onDisconnect discards unread record");
+
+            // World-C still accepts records after repeated world boundaries.
+            rtChunk.onWorldLoad(worldC);
+            check(ChunkIngestBridge.writeUniform(ring, 0, 400, 2, 3, 1, false, 5, 15, 0, null, null, null),
+                "write world-C record");
+            check(rtChunk.readChunkSection(rec), "read world-C record");
+            checkEq(400, rec.sx, "world-C record sx=400");
+        } finally {
+            rtChunk.shutdown();
         }
     }
 
