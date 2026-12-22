@@ -604,18 +604,20 @@ pub fn pack_ubo(mut st: BloodstreamState, frame_bytes: [u8]) {
     let has_mv: bool = mat3_energy(st.ubo_buf, wire.UBO_GBUFFER_MV) > 0.5f32
     let need_mv_inv: bool = ((hf_mv_set || ubo_mv_invalid || ubo_mv_inv_invalid) && !hf_mv_inv_set)
         || !mat4_nonzero(st.ubo_buf, wire.UBO_GBUFFER_MV_INV)
-    if (has_mv && need_mv_inv) || (ubo_mv_inv_invalid && !hf_mv_inv_set && mat4_nonzero(st.ubo_buf, wire.UBO_GBUFFER_MV)) {
+    if ubo_mv_invalid && !hf_mv_set {
+        math.m4_write_le(math.m4_identity(), mut st.ubo_buf, wire.UBO_GBUFFER_MV_INV)
+    } else if (has_mv && need_mv_inv) || (ubo_mv_inv_invalid && !hf_mv_inv_set && mat4_nonzero(st.ubo_buf, wire.UBO_GBUFFER_MV)) {
         let mv_m: math.M4 = math.m4_read_le(st.ubo_buf, wire.UBO_GBUFFER_MV)
         math.m4_write_le(pr_sanitize_m4(math.m4_invert(mv_m)), mut st.ubo_buf, wire.UBO_GBUFFER_MV_INV)
     }
     let has_proj: bool = mat4_is_perspective(st.ubo_buf, wire.UBO_GBUFFER_PROJ)
     let need_proj_inv: bool = ((hf_proj_set || ubo_proj_invalid || ubo_proj_inv_invalid) && !hf_proj_inv_set)
         || !mat4_nonzero(st.ubo_buf, wire.UBO_GBUFFER_PROJ_INV)
-    if has_proj && need_proj_inv {
+    if ubo_proj_invalid && !hf_proj_set {
+        math.m4_write_le(math.m4_identity(), mut st.ubo_buf, wire.UBO_GBUFFER_PROJ_INV)
+    } else if has_proj && need_proj_inv {
         let proj_m: math.M4 = math.m4_read_le(st.ubo_buf, wire.UBO_GBUFFER_PROJ)
         math.m4_write_le(pr_sanitize_m4(math.m4_invert(proj_m)), mut st.ubo_buf, wire.UBO_GBUFFER_PROJ_INV)
-    } else if ubo_proj_invalid && !hf_proj_set && !hf_proj_inv_set {
-        math.m4_write_le(math.m4_identity(), mut st.ubo_buf, wire.UBO_GBUFFER_PROJ_INV)
     } else if ubo_proj_inv_invalid && !hf_proj_inv_set && mat4_nonzero(st.ubo_buf, wire.UBO_GBUFFER_PROJ) {
         let proj_m: math.M4 = math.m4_read_le(st.ubo_buf, wire.UBO_GBUFFER_PROJ)
         math.m4_write_le(pr_sanitize_m4(math.m4_invert(proj_m)), mut st.ubo_buf, wire.UBO_GBUFFER_PROJ_INV)
@@ -2092,12 +2094,12 @@ priv fn upload_capture_ubo(
 }
 
 /// Returns `true` when a deferred `<gameDir>/shaderpacks/` scan is queued for the
-/// next `on_world_post` invocation.
+/// next `legacy_on_world_post` invocation.
 pub fn has_pending_shaderpacks_scan(st: BloodstreamState) -> bool {
     st.pending_shaderpacks_scan
 }
 
-/// Returns `true` when `on_world_post` skips execution because preset `0` (`Off`) is
+/// Returns `true` when `legacy_on_world_post` skips execution because preset `0` (`Off`) is
 /// active with no in-flight transition sweep, no GPU-ready external `.zip` runtime,
 /// and no pending `<gameDir>/shaderpacks/` scan.
 pub fn should_skip_world_post(st: BloodstreamState) -> bool {
@@ -2110,7 +2112,7 @@ pub fn should_skip_world_post(st: BloodstreamState) -> bool {
 /// Executes Bloodstream's Tier A post-world pass: ensures programs, flushes any queued
 /// mid-sweep retarget, steps the active transition, packs and uploads `BloodUbo`, and
 /// calls `gpu.run_tier_a_composite`. Skips cleanly when preset `0` (`Off`) is idle.
-pub fn on_world_post(
+pub fn legacy_on_world_post(
     mut st: BloodstreamState,
     mut g: gpu.GpuPipeline,
     frame_bytes: [u8],
@@ -3812,7 +3814,7 @@ pub fn bs_export_shader_state_wire(st: BloodstreamState) -> [u8; 124] {
 
 /// Decodes and validates a hex-encoded `992`-byte `MSFU` v1 shader-frame uniform packet
 /// (`1,984` hexadecimal ASCII characters), stages it onto `st.pass_rt` via
-/// `pr_apply_msfu_bytes`, and retains the decoded bytes on `st` so `on_world_post`
+/// `pr_apply_msfu_bytes`, and retains the decoded bytes on `st` so `legacy_on_world_post`
 /// replays them if `pass_rt` initializes or resizes before execution. Returns `false`
 /// without mutating any previously stored packet or `st.pass_rt` when `hex` has the
 /// wrong length, contains a non-hex byte, or fails `gpu.parse_msfu_uniforms`
@@ -4623,14 +4625,15 @@ pub fn on_world_gbuffer() needs { marrow.Core } {
     let _: bool = world_gbuffer_v2_box(marrow.Core.state_handle_get())
 }
 
-/// Standalone 0-argument `.WorldPost` body for SDK v2.
-///
-/// `BLK-022` / `BLD-038`: `marrow fuse --compile mods/bloodstream` binds `.WorldPost`
-/// to `bloodstream.on_world_post()` and fails `service_wiring` (missing `std.sys.Fs`)
-/// until `packages/runtime` stops calling the legacy 6-arg `on_world_post(...)` so this
-/// entrypoint can be renamed without colliding on the function name.
+/// Standalone 0-argument `.WorldPost` body for SDK v2 (forwarded by `on_world_post`).
 pub fn on_world_post_v2() -> u64 needs { marrow.Core } {
     world_post_v2_box(marrow.Core.state_handle_get())
+}
+
+/// Canonical 0-argument `.WorldPost` entrypoint matching `mods/bloodstream/marrow.blood`,
+/// forwarding to `on_world_post_v2`.
+pub fn on_world_post() -> u64 needs { marrow.Core } {
+    on_world_post_v2()
 }
 
 /// Standalone 0-argument `.Hud2d` entrypoint matching `mods/bloodstream/marrow.blood`.
