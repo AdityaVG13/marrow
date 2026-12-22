@@ -1529,3 +1529,99 @@ test "mek_hooks_std_hot_live_state_and_mtlv_roundtrip" {
         on_shutdown()
     }
 }
+
+test "mek_on_world_load preserves all 7 MTLV companion pools and clears stale rows on legacy MKSV1" {
+    let st: MekModState = MekModState.new()
+    assert mek_on_block_place(mut st, "chargepad", 0i32, 1i32, 64i32, 0i32)
+    assert mek_on_block_place(mut st, "logistical_sorter", 0i32, 2i32, 64i32, 0i32)
+    assert mek_on_block_place(mut st, "quantum_entangloporter", 0i32, 3i32, 64i32, 0i32)
+    assert mek_on_block_place(mut st, "teleporter", 0i32, 4i32, 64i32, 0i32)
+    assert mek_on_block_place(mut st, "ultimate_chemical_tank", 0i32, 5i32, 64i32, 0i32)
+
+    let .Some(cp_i) = find_chargepad_at(st, 0i32, 1i32, 64i32, 0i32) else { assert false; return }
+    let cp: ChargepadState = st.chargepads[cp_i]
+    cp.energy = 77_000i64
+    cp.has_robit = true
+    cp.docked_entity_bits = 12_345u64
+    st.chargepads[cp_i] = cp
+
+    let .Some(sr_i) = find_sorter_at(st, 0i32, 2i32, 64i32, 0i32) else { assert false; return }
+    st.sorters[sr_i].round_robin = true
+    st.sorters[sr_i].auto_eject = true
+    st.sorters[sr_i].default_color = 5u8
+
+    let .Some(en_i) = find_entangloporter_at(st, 0i32, 3i32, 64i32, 0i32) else { assert false; return }
+    let efk: TeleporterFreqKey = TeleporterFreqKey.private(999u64, 11u64, 22u64)
+    st.entangle_nodes[en_i].has_freq = true
+    st.entangle_nodes[en_i].freq = efk
+    st.entangle_nodes[en_i].redstone_mode = world_pool.REDSTONE_HIGH
+
+    let .Some(tp_i) = find_teleporter_at(st, 0i32, 4i32, 64i32, 0i32) else { assert false; return }
+    let tp: MekTeleporterBlock = st.tp_blocks[tp_i]
+    tp.pad_id = 7u64
+    tp.energy = 50_000i64
+    st.tp_blocks[tp_i] = tp
+    st.next_tp_pad_id = 42u64
+
+    let .Some(tk_i) = find_standalone_tank_at(st, 0i32, 5i32, 64i32, 0i32) else { assert false; return }
+    let tk: MekStandaloneTank = st.standalone_tanks[tk_i]
+    tk.content_key = chemical_key(CHEM_HYDROGEN).bits
+    tk.amount_mb = 123_456i64
+    st.standalone_tanks[tk_i] = tk
+
+    let cb_bytes: Vec<u8> = Vec.with_capacity<u8>(4u64)
+    cb_bytes.push(0xDEu8)
+    cb_bytes.push(0xADu8)
+    cb_bytes.push(0xBEu8)
+    cb_bytes.push(0xEFu8)
+    st.cardboard_boxes.push(MekCardboardEntry { dim: 1i32, x: -4i32, y: 80i32, z: 9i32, mtlv_bytes: move cb_bytes })
+
+    let aux: RobitAuxState = RobitAuxState.new(0i32)
+    robit_rename(mut aux, "Buddy")
+    aux.burn_time = 88i32
+    aux.smelt_input = storage.SlotStack.new(0x1111u64, 16i32, 64i32, 0u32)
+    st.robit_aux.push(move aux)
+
+    let saved: Vec<u8> = mek_on_world_save(mut st)
+    let loaded: MekModState = MekModState.new()
+    assert mek_on_world_load(mut loaded, saved.view_of()) is .Ok(_)
+
+    assert loaded.chargepads.len() == 1u64
+    let .Some(lcp) = find_chargepad_at(loaded, 0i32, 1i32, 64i32, 0i32) else { assert false; return }
+    assert loaded.chargepads[lcp].energy == 77_000i64 && loaded.chargepads[lcp].has_robit && loaded.chargepads[lcp].docked_entity_bits == 12_345u64
+
+    assert loaded.sorters.len() == 1u64
+    let .Some(lsr) = find_sorter_at(loaded, 0i32, 2i32, 64i32, 0i32) else { assert false; return }
+    assert loaded.sorters[lsr].round_robin && loaded.sorters[lsr].auto_eject && loaded.sorters[lsr].default_color == 5u8
+
+    assert loaded.entangle_nodes.len() == 1u64
+    let .Some(len_i) = find_entangloporter_at(loaded, 0i32, 3i32, 64i32, 0i32) else { assert false; return }
+    assert loaded.entangle_nodes[len_i].has_freq && loaded.entangle_nodes[len_i].redstone_mode == world_pool.REDSTONE_HIGH
+
+    assert loaded.tp_blocks.len() == 1u64 && loaded.next_tp_pad_id == 42u64
+    let .Some(ltp) = find_teleporter_at(loaded, 0i32, 4i32, 64i32, 0i32) else { assert false; return }
+    assert loaded.tp_blocks[ltp].pad_id == 7u64 && loaded.tp_blocks[ltp].energy == 50_000i64
+
+    assert loaded.standalone_tanks.len() == 1u64
+    let .Some(ltk) = find_standalone_tank_at(loaded, 0i32, 5i32, 64i32, 0i32) else { assert false; return }
+    assert loaded.standalone_tanks[ltk].is_chemical && loaded.standalone_tanks[ltk].amount_mb == 123_456i64
+
+    assert loaded.cardboard_boxes.len() == 1u64
+    assert loaded.cardboard_boxes[0u64].mtlv_bytes.len() == 4u64 && loaded.cardboard_boxes[0u64].mtlv_bytes[3u64] == 0xEFu8
+
+    assert loaded.robit_aux.len() == 1u64
+    assert std.bytes.eq(loaded.robit_aux[0u64].name, "Buddy") && loaded.robit_aux[0u64].burn_time == 88i32
+    assert loaded.robit_aux[0u64].smelt_input.item_hash == 0x1111u64
+
+    // Loading a legacy MKSV1 envelope into a populated state clears stale companion rows.
+    let empty_legacy: MekModState = MekModState.new()
+    let legacy_blob: Vec<u8> = encode_mek_mod_save(empty_legacy)
+    assert mek_on_world_load(mut loaded, legacy_blob.view_of()) is .Ok(_)
+    assert loaded.chargepads.len() == 0u64
+    assert loaded.sorters.len() == 0u64
+    assert loaded.entangle_nodes.len() == 0u64
+    assert loaded.tp_blocks.len() == 0u64
+    assert loaded.standalone_tanks.len() == 0u64
+    assert loaded.cardboard_boxes.len() == 0u64
+    assert loaded.robit_aux.len() == 0u64
+}
