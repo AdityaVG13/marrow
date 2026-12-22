@@ -14,11 +14,12 @@ namespace mekanism
 // (`base_recipe_id = 1000..=1007` for `osmium_chain_keys`). All recipe IDs in this pack start
 // at `10_000` so both catalogs compose in the same `craft.RecipeIndex` without collisions.
 //
-// Every Mekanism and Mekanism Generators item references its canonical `(namespace, path)`
-// identifier from `defs.blood` (`MEK_NS` / `MEKGEN_NS`), packed into a `resource.ResourceKey`
-// via `item_key` (kind `.Item`, 28-bit ID >= `65_536`, `meta_hash = 0`). Chemicals reuse
-// `chemical_key(CHEM_*)` from `chemicals.blood` so recipes run directly in `MekMachinePool`,
-// `FormulaicAssemblicator`, and `craft.AutocraftSolver`.
+// Every Mekanism, Mekanism Generators, and vanilla Minecraft item references its canonical
+// `(namespace, path)` identifier via `content.CanonicalKey` (folded into `.Item`
+// `resource.ResourceKey` bits via `content.canonical_to_resource_key_bits`). Runtime machine
+// recipes reuse `chemical_key(CHEM_*)` / `fluid_key(FLUID_*)` for `MekMachinePool`, while
+// `canonical_ore_chain_keys` and `build_mekanism_ore_5x_mrcp` also expose full
+// `content.CanonicalKey` keys across all 7 metals for `MRCP` v2 indexing.
 
 /// Canonical vanilla Minecraft registry namespace (`minecraft`).
 pub const MC_NS: str = "minecraft"
@@ -116,6 +117,33 @@ pub const MEK_RECIPE_COUNT_CRAFTING: u32 = 59u32
 /// Exact total number of recipes registered by `register_mekanism_core_recipes`.
 pub const MEK_RECIPE_COUNT_CORE_TOTAL: u32 = 290u32
 
+/// Number of canonical metals supported by the 5x ore-processing chain.
+pub const MEK_ORE_METAL_COUNT: u8 = 7u8
+
+/// Starting recipe ID block for the 7-metal 8-stage 5x ore chains (`1000..1224`; Osmium is `1000..=1007`).
+pub const MEK_RECIPE_ID_ORE5X_BASE: u32 = 1_000u32
+
+/// Recipe ID stride reserved per metal inside `1000..1224` (`8` stage IDs used per metal).
+pub const MEK_RECIPE_ID_ORE5X_STRIDE: u32 = 32u32
+
+/// Starting recipe ID for Silk-Touch ore, deepslate ore, raw ore, and raw-block entry routes (`30_000..30_999`).
+pub const MEK_RECIPE_ID_ORE_BULK_BASE: u32 = 30_000u32
+
+/// Recipe ID stride reserved per metal inside `30_000..30_999` (`12` tier-entry IDs used per metal).
+pub const MEK_RECIPE_ID_ORE_BULK_STRIDE: u32 = 32u32
+
+/// Exact count of 8-stage 5x ore-processing recipes across all 7 metals (`7 * 8 = 56`).
+pub const MEK_RECIPE_COUNT_ORE5X_STAGES: u32 = 56u32
+
+/// Exact count of ore, deepslate ore, raw ore, and raw-block tier-entry recipes across all 7 metals (`7 * 12 = 84`).
+pub const MEK_RECIPE_COUNT_ORE_BULK: u32 = 84u32
+
+/// Exact total count of 7-metal ore-processing recipes (`56 + 84 = 140`).
+pub const MEK_RECIPE_COUNT_ORE_TOTAL: u32 = 140u32
+
+/// Exact total count of recipes in `build_mekanism_full_recipe_index` (`290 + 140 = 430`).
+pub const MEK_RECIPE_COUNT_FULL_TOTAL: u32 = MEK_RECIPE_COUNT_CORE_TOTAL + MEK_RECIPE_COUNT_ORE_TOTAL
+
 priv const MRP_SAWDUST_CHANCE_25_BPS: u16 = 2500u16
 priv const MRP_SAWDUST_CHANCE_12_5_BPS: u16 = 1250u16
 priv const MRP_PRIO_DEFAULT: i16 = 0i16
@@ -174,6 +202,24 @@ pub fn recipe_mek_key(path: str) -> u64 {
 /// Returns the packed `.Item` `ResourceKey.bits` for `mekanismgenerators:<path>`.
 pub fn recipe_mekgen_key(path: str) -> u64 {
     recipe_item_key(MEKGEN_NS, path).bits
+}
+
+/// Converts a canonical `(namespace, path)` fluid identifier into a packed `.Fluid` `ResourceKey`
+/// through `content.canonical_to_resource_key_bits`.
+pub fn recipe_fluid_key(ns: str, path: str) -> resource.ResourceKey {
+    match content.canonical_to_resource_key_bits(content.CanonicalKey.fluid(ns, path), 0u32) {
+        .Some(bits) => resource.key_from_bits(bits),
+        .None => resource.key_empty(),
+    }
+}
+
+/// Converts a canonical `(namespace, path)` chemical identifier into a packed `.Chemical` `ResourceKey`
+/// through `content.canonical_to_resource_key_bits`.
+pub fn recipe_chemical_key(ns: str, path: str) -> resource.ResourceKey {
+    match content.canonical_to_resource_key_bits(content.CanonicalKey.chemical(ns, path), 0u32) {
+        .Some(bits) => resource.key_from_bits(bits),
+        .None => resource.key_empty(),
+    }
 }
 
 /// Returns the packed `.Item` `ResourceKey.bits` for `minecraft:<path>`.
@@ -1076,3 +1122,414 @@ pub fn build_mekanism_recipe_index() -> craft.RecipeIndex {
     craft.RecipeIndex.build(mut idx)
     idx
 }
+
+/// Canonical seven metals participating in Mekanism's full 1x through 5x ore-processing chain.
+@derive(Copy, Eq)
+pub enum OreMetal {
+    /// Vanilla Iron (`minecraft:iron_*`, `mekanism:*_iron`).
+    Iron,
+    /// Vanilla Gold (`minecraft:gold_*`, `mekanism:*_gold`).
+    Gold,
+    /// Vanilla Copper (`minecraft:copper_*`, `mekanism:*_copper`).
+    Copper,
+    /// Mekanism Osmium (`mekanism:*_osmium`).
+    Osmium,
+    /// Mekanism Tin (`mekanism:*_tin`).
+    Tin,
+    /// Mekanism Lead (`mekanism:*_lead`).
+    Lead,
+    /// Mekanism Uranium (`mekanism:*_uranium`).
+    Uranium,
+}
+
+/// Full `content.CanonicalKey` descriptor for every stage of one metal's 1x through 5x ore chain.
+@derive(Eq)
+pub struct CanonicalOreChainKeys {
+    /// Stone ore block item key (`minecraft:<m>_ore` or `mekanism:<m>_ore`).
+    pub ore: content.CanonicalKey,
+    /// Deepslate ore block item key (`deepslate_<m>_ore`).
+    pub deepslate_ore: content.CanonicalKey,
+    /// Raw ore item key (`raw_<m>`).
+    pub raw_ore: content.CanonicalKey,
+    /// Raw ore storage block item key (`raw_<m>_block` or `block_raw_<m>`).
+    pub raw_block: content.CanonicalKey,
+    /// Dirty slurry chemical key (`mekanism:dirty_<m>`).
+    pub dirty_slurry: content.CanonicalKey,
+    /// Clean slurry chemical key (`mekanism:clean_<m>`).
+    pub clean_slurry: content.CanonicalKey,
+    /// Crystal item key (`mekanism:crystal_<m>`).
+    pub crystal: content.CanonicalKey,
+    /// Shard item key (`mekanism:shard_<m>`).
+    pub shard: content.CanonicalKey,
+    /// Clump item key (`mekanism:clump_<m>`).
+    pub clump: content.CanonicalKey,
+    /// Dirty dust item key (`mekanism:dirty_dust_<m>`).
+    pub dirty_dust: content.CanonicalKey,
+    /// Clean dust item key (`mekanism:dust_<m>`).
+    pub dust: content.CanonicalKey,
+    /// Final ingot item key (`minecraft:<m>_ingot` or `mekanism:ingot_<m>`).
+    pub ingot: content.CanonicalKey,
+}
+
+/// Converts an `OreMetal` into its dense index (`0..=6`).
+@budget(max_heap_allocs: 0)
+pub fn ore_metal_to_u8(metal: OreMetal) -> u8 {
+    match metal {
+        .Iron => 0u8,
+        .Gold => 1u8,
+        .Copper => 2u8,
+        .Osmium => 3u8,
+        .Tin => 4u8,
+        .Lead => 5u8,
+        .Uranium => 6u8,
+    }
+}
+
+/// Converts a dense index (`0..=6`) into an `OreMetal`, or `.None` when out of range.
+@budget(max_heap_allocs: 0)
+pub fn ore_metal_from_u8(raw: u8) -> Option<OreMetal> {
+    match raw {
+        0u8 => .Some(.Iron),
+        1u8 => .Some(.Gold),
+        2u8 => .Some(.Copper),
+        3u8 => .Some(.Osmium),
+        4u8 => .Some(.Tin),
+        5u8 => .Some(.Lead),
+        6u8 => .Some(.Uranium),
+        _ => .None,
+    }
+}
+
+/// Returns the lowercase registry suffix for `metal` (`"iron"` through `"uranium"`).
+@budget(max_heap_allocs: 0)
+pub fn ore_metal_name(metal: OreMetal) -> str {
+    match metal {
+        .Iron => "iron",
+        .Gold => "gold",
+        .Copper => "copper",
+        .Osmium => "osmium",
+        .Tin => "tin",
+        .Lead => "lead",
+        .Uranium => "uranium",
+    }
+}
+
+priv fn mrp_is_vanilla_metal(metal: OreMetal) -> bool {
+    match metal {
+        .Iron => true,
+        .Gold => true,
+        .Copper => true,
+        _ => false,
+    }
+}
+
+priv fn mrp_join2(a: str, b: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(a.len() + b.len())
+    buf.push_str(a)
+    buf.push_str(b)
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+priv fn mrp_join3(a: str, b: str, c: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(a.len() + b.len() + c.len())
+    buf.push_str(a)
+    buf.push_str(b)
+    buf.push_str(c)
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+priv fn mrp_ore_base_recipe_id(metal: OreMetal) -> u32 {
+    // Keep Osmium pinned at 1000..=1007 to match `osmium_chain_keys()` in `factory.blood`.
+    let slot: u32 = match metal {
+        .Osmium => 0u32,
+        .Iron => 1u32,
+        .Gold => 2u32,
+        .Copper => 3u32,
+        .Tin => 4u32,
+        .Lead => 5u32,
+        .Uranium => 6u32,
+    }
+    MEK_RECIPE_ID_ORE5X_BASE + slot * MEK_RECIPE_ID_ORE5X_STRIDE
+}
+
+priv fn mrp_ore_slurry_ids(metal: OreMetal) -> (u16, u16) {
+    match metal {
+        .Iron => (CHEM_DIRTY_IRON, CHEM_CLEAN_IRON),
+        .Gold => (CHEM_DIRTY_GOLD, CHEM_CLEAN_GOLD),
+        .Copper => (CHEM_DIRTY_COPPER, CHEM_CLEAN_COPPER),
+        .Osmium => (CHEM_DIRTY_OSMIUM, CHEM_CLEAN_OSMIUM),
+        .Tin => (CHEM_DIRTY_TIN, CHEM_CLEAN_TIN),
+        .Lead => (CHEM_DIRTY_LEAD, CHEM_CLEAN_LEAD),
+        .Uranium => (CHEM_DIRTY_URANIUM, CHEM_CLEAN_URANIUM),
+    }
+}
+
+/// Returns the complete `content.CanonicalKey` set for `metal` across all ore-processing stages.
+pub fn canonical_ore_chain_keys(metal: OreMetal) -> CanonicalOreChainKeys {
+    let name: str = ore_metal_name(metal)
+    let is_mc: bool = mrp_is_vanilla_metal(metal)
+    let ns: str = if is_mc { MC_NS } else { MEK_NS }
+    let ore_path: str = mrp_join2(name, "_ore")
+    let deep_path: str = mrp_join3("deepslate_", name, "_ore")
+    let raw_path: str = mrp_join2("raw_", name)
+    let raw_blk_path: str = if is_mc {
+        mrp_join3("raw_", name, "_block")
+    } else {
+        mrp_join2("block_raw_", name)
+    }
+    let ingot_path: str = if is_mc {
+        mrp_join2(name, "_ingot")
+    } else {
+        mrp_join2("ingot_", name)
+    }
+    CanonicalOreChainKeys {
+        ore: canonical_item_key(ns, ore_path),
+        deepslate_ore: canonical_item_key(ns, deep_path),
+        raw_ore: canonical_item_key(ns, raw_path),
+        raw_block: canonical_item_key(ns, raw_blk_path),
+        dirty_slurry: canonical_chemical_key(MEK_NS, mrp_join2("dirty_", name)),
+        clean_slurry: canonical_chemical_key(MEK_NS, mrp_join2("clean_", name)),
+        crystal: canonical_item_key(MEK_NS, mrp_join2("crystal_", name)),
+        shard: canonical_item_key(MEK_NS, mrp_join2("shard_", name)),
+        clump: canonical_item_key(MEK_NS, mrp_join2("clump_", name)),
+        dirty_dust: canonical_item_key(MEK_NS, mrp_join2("dirty_dust_", name)),
+        dust: canonical_item_key(MEK_NS, mrp_join2("dust_", name)),
+        ingot: canonical_item_key(ns, ingot_path),
+    }
+}
+
+priv fn mrp_ck_bits(key: content.CanonicalKey) -> u64 {
+    match content.canonical_to_resource_key_bits(key, 0u32) {
+        .Some(bits) => bits,
+        .None => 0u64,
+    }
+}
+
+/// Returns `MekMachinePool`-compatible `OreChainKeys` for `metal`, backed by `content.CanonicalKey`
+/// item keys and `CHEM_DIRTY_*` / `CHEM_CLEAN_*` slurry keys.
+///
+/// For `.Osmium`, the returned struct equals `osmium_chain_keys()` (`base_recipe_id = 1000`).
+pub fn ore_chain_keys(metal: OreMetal) -> OreChainKeys {
+    let ck: CanonicalOreChainKeys = canonical_ore_chain_keys(metal)
+    let (dirty_id, clean_id): (u16, u16) = mrp_ore_slurry_ids(metal)
+    OreChainKeys {
+        base_recipe_id: mrp_ore_base_recipe_id(metal),
+        raw_ore: mrp_ck_bits(ck.raw_ore),
+        dirty_slurry: chemical_key(dirty_id).bits,
+        clean_slurry: chemical_key(clean_id).bits,
+        crystal: mrp_ck_bits(ck.crystal),
+        shard: mrp_ck_bits(ck.shard),
+        clump: mrp_ck_bits(ck.clump),
+        dirty_dust: mrp_ck_bits(ck.dirty_dust),
+        dust: mrp_ck_bits(ck.dust),
+        ingot: mrp_ck_bits(ck.ingot),
+    }
+}
+
+/// Registers all 8 stages of the 5x ore-processing chain for all 7 canonical metals
+/// (`MEK_RECIPE_COUNT_ORE5X_STAGES = 56` recipes) into `idx` via `register_ore_5x_recipes`.
+pub fn register_ore_5x_all_metals(mut idx: craft.RecipeIndex) {
+    let mi: u8 = 0u8
+    while mi < MEK_ORE_METAL_COUNT {
+        if ore_metal_from_u8(mi) is .Some(metal) {
+            register_ore_5x_recipes(mut idx, ore_chain_keys(metal))
+        }
+        mi += 1u8
+    }
+}
+
+priv fn mrp_register_metal_tier_entries(mut idx: craft.RecipeIndex, metal: OreMetal) {
+    let name: str = ore_metal_name(metal)
+    let ck: CanonicalOreChainKeys = canonical_ore_chain_keys(metal)
+    let (dirty_id, _clean_id): (u16, u16) = mrp_ore_slurry_ids(metal)
+    let ore_k: u64 = mrp_ck_bits(ck.ore)
+    let deep_k: u64 = mrp_ck_bits(ck.deepslate_ore)
+    let raw_k: u64 = mrp_ck_bits(ck.raw_ore)
+    let raw_blk_k: u64 = mrp_ck_bits(ck.raw_block)
+    let dirty_k: u64 = chemical_key(dirty_id).bits
+    let shard_k: u64 = mrp_ck_bits(ck.shard)
+    let clump_k: u64 = mrp_ck_bits(ck.clump)
+    let dust_k: u64 = mrp_ck_bits(ck.dust)
+    let acid_k: u64 = chemical_key(CHEM_SULFURIC_ACID).bits
+    let hcl_k: u64 = chemical_key(CHEM_HYDROGEN_CHLORIDE).bits
+    let o2_k: u64 = chemical_key(CHEM_OXYGEN).bits
+
+    let id: u32 = MEK_RECIPE_ID_ORE_BULK_BASE + ore_metal_to_u8(metal).to_u32() * MEK_RECIPE_ID_ORE_BULK_STRIDE
+    // 5x Dissolution: Silk-Touch ores (1 -> 1,000 mB = 5x) and raw block bulk (1 -> 6,000 mB).
+    id = mrp_add_m2_1(mut idx, id, .ChemicalDissolution, ore_k, 1i64, acid_k, 100i64, dirty_k, 1000i64, MRP_PRIO_DEFAULT, mrp_join3("processing/", name, "/slurry/dirty/from_ore"))
+    id = mrp_add_m2_1(mut idx, id, .ChemicalDissolution, deep_k, 1i64, acid_k, 100i64, dirty_k, 1000i64, MRP_PRIO_DEFAULT, mrp_join3("processing/", name, "/slurry/dirty/from_deepslate_ore"))
+    id = mrp_add_m2_1(mut idx, id, .ChemicalDissolution, raw_blk_k, 1i64, acid_k, 200i64, dirty_k, 6000i64, MRP_PRIO_ENRICHED, mrp_join3("processing/", name, "/slurry/dirty/from_raw_block"))
+
+    // 4x Injection: ores (1 -> 4), raw ore (3 -> 8), and raw block bulk (1 -> 24).
+    id = mrp_add_m2_1(mut idx, id, .ChemicalInjectionChamber, ore_k, 1i64, hcl_k, 200i64, shard_k, 4i64, MRP_PRIO_DEFAULT, mrp_join3("processing/", name, "/shard/from_ore"))
+    id = mrp_add_m2_1(mut idx, id, .ChemicalInjectionChamber, deep_k, 1i64, hcl_k, 200i64, shard_k, 4i64, MRP_PRIO_DEFAULT, mrp_join3("processing/", name, "/shard/from_deepslate_ore"))
+    id = mrp_add_m2_1(mut idx, id, .ChemicalInjectionChamber, raw_k, 3i64, hcl_k, 200i64, shard_k, 8i64, MRP_PRIO_DEFAULT, mrp_join3("processing/", name, "/shard/from_raw_ore"))
+    id = mrp_add_m2_1(mut idx, id, .ChemicalInjectionChamber, raw_blk_k, 1i64, hcl_k, 400i64, shard_k, 24i64, MRP_PRIO_ENRICHED, mrp_join3("processing/", name, "/shard/from_raw_block"))
+
+    // 3x Purification: ores (1 -> 3), raw ore (1 -> 2), and raw block bulk (1 -> 18).
+    id = mrp_add_m2_1(mut idx, id, .PurificationChamber, ore_k, 1i64, o2_k, 200i64, clump_k, 3i64, MRP_PRIO_DEFAULT, mrp_join3("processing/", name, "/clump/from_ore"))
+    id = mrp_add_m2_1(mut idx, id, .PurificationChamber, deep_k, 1i64, o2_k, 200i64, clump_k, 3i64, MRP_PRIO_DEFAULT, mrp_join3("processing/", name, "/clump/from_deepslate_ore"))
+    id = mrp_add_m2_1(mut idx, id, .PurificationChamber, raw_k, 1i64, o2_k, 200i64, clump_k, 2i64, MRP_PRIO_DEFAULT, mrp_join3("processing/", name, "/clump/from_raw_ore"))
+    id = mrp_add_m2_1(mut idx, id, .PurificationChamber, raw_blk_k, 1i64, o2_k, 400i64, clump_k, 18i64, MRP_PRIO_ENRICHED, mrp_join3("processing/", name, "/clump/from_raw_block"))
+
+    // 2x Enrichment: raw ore block bulk (1 -> 12; ore/deepslate/raw live in core enricher).
+    let _: u32 = mrp_enrich(mut idx, id, raw_blk_k, 1i64, dust_k, 12i64, mrp_join3("processing/", name, "/dust/from_raw_block"))
+}
+
+/// Registers Silk-Touch ore, deepslate ore, raw ore, and raw-block bulk entry routes for all 7
+/// metals (`MEK_RECIPE_COUNT_ORE_BULK = 84` recipes) into `idx`.
+pub fn register_ore_tier_entry_recipes(mut idx: craft.RecipeIndex) {
+    let mi: u8 = 0u8
+    while mi < MEK_ORE_METAL_COUNT {
+        if ore_metal_from_u8(mi) is .Some(metal) {
+            mrp_register_metal_tier_entries(mut idx, metal)
+        }
+        mi += 1u8
+    }
+}
+
+/// Builds and indexes the complete Mekanism `craft.RecipeIndex` combining the 290 core recipes
+/// with all 140 7-metal 5x and bulk ore-processing recipes (`MEK_RECIPE_COUNT_FULL_TOTAL = 430`).
+pub fn build_mekanism_full_recipe_index() -> craft.RecipeIndex {
+    let idx: craft.RecipeIndex = craft.RecipeIndex.new()
+    register_ore_5x_all_metals(mut idx)
+    register_mekanism_core_recipes(mut idx)
+    register_ore_tier_entry_recipes(mut idx)
+    craft.RecipeIndex.build(mut idx)
+    idx
+}
+
+priv fn mrp_mrcp_add_2_1(
+    mut b: craft.MrcpBuilder,
+    id: u32,
+    mkind: MekMachineKind,
+    in0: u64,
+    n0: i64,
+    in1: u64,
+    n1: i64,
+    out0: u64,
+    on0: i64,
+    prio: i16,
+    name: str,
+) -> u32 {
+    let ticks: u32 = mrp_machine_ticks(mkind)
+    let energy: i64 = mrp_machine_energy(mkind, ticks)
+    let ins: [craft.Ingredient; 2] = [craft.Ingredient.item(in0, n0), craft.Ingredient.item(in1, n1)]
+    let outs: [craft.Output; 1] = [craft.Output.guaranteed(out0, on0)]
+    let _: u32 = craft.MrcpBuilder.add_recipe(
+        mut b,
+        id,
+        craft.MRCP_TYPE_PROCESSING,
+        machine_kind_to_u32(mkind),
+        ticks,
+        energy,
+        prio,
+        0u32,
+        0u64,
+        ins,
+        outs,
+        name,
+    )
+    id + 1u32
+}
+
+priv fn mrp_mrcp_add_1_1(
+    mut b: craft.MrcpBuilder,
+    id: u32,
+    rtype: u8,
+    mkind: MekMachineKind,
+    in0: u64,
+    n0: i64,
+    out0: u64,
+    on0: i64,
+    name: str,
+) -> u32 {
+    let ticks: u32 = mrp_machine_ticks(mkind)
+    let energy: i64 = mrp_machine_energy(mkind, ticks)
+    let ins: [craft.Ingredient; 1] = [craft.Ingredient.item(in0, n0)]
+    let outs: [craft.Output; 1] = [craft.Output.guaranteed(out0, on0)]
+    let _: u32 = craft.MrcpBuilder.add_recipe(
+        mut b,
+        id,
+        rtype,
+        machine_kind_to_u32(mkind),
+        ticks,
+        energy,
+        MRP_PRIO_DEFAULT,
+        0u32,
+        0u64,
+        ins,
+        outs,
+        name,
+    )
+    id + 1u32
+}
+
+/// Builds a pure `content.CanonicalKey`-backed `MRCP` v2 binary recipe graph covering all
+/// `MEK_RECIPE_COUNT_ORE_TOTAL` (140) 7-metal 1x through 5x ore-processing recipes.
+///
+/// Every item, fluid, and chemical key is packed directly from `content.CanonicalKey` via
+/// `content.canonical_to_resource_key_bits` (no sequential legacy chemical or fluid IDs).
+pub fn build_mekanism_ore_5x_mrcp() -> Vec<u8> {
+    let b: craft.MrcpBuilder = craft.MrcpBuilder.new()
+    let acid: u64 = recipe_chemical_key(MEK_NS, "sulfuric_acid").bits
+    let water: u64 = recipe_fluid_key(MC_NS, "water").bits
+    let hcl: u64 = recipe_chemical_key(MEK_NS, "hydrogen_chloride").bits
+    let o2: u64 = recipe_chemical_key(MEK_NS, "oxygen").bits
+
+    let mi: u8 = 0u8
+    while mi < MEK_ORE_METAL_COUNT {
+        if ore_metal_from_u8(mi) is .Some(metal) {
+            let name: str = ore_metal_name(metal)
+            let ck: CanonicalOreChainKeys = canonical_ore_chain_keys(metal)
+            let ore_k: u64 = mrp_ck_bits(ck.ore)
+            let deep_k: u64 = mrp_ck_bits(ck.deepslate_ore)
+            let raw_k: u64 = mrp_ck_bits(ck.raw_ore)
+            let raw_blk_k: u64 = mrp_ck_bits(ck.raw_block)
+            let dirty_k: u64 = mrp_ck_bits(ck.dirty_slurry)
+            let clean_k: u64 = mrp_ck_bits(ck.clean_slurry)
+            let crystal_k: u64 = mrp_ck_bits(ck.crystal)
+            let shard_k: u64 = mrp_ck_bits(ck.shard)
+            let clump_k: u64 = mrp_ck_bits(ck.clump)
+            let ddust_k: u64 = mrp_ck_bits(ck.dirty_dust)
+            let dust_k: u64 = mrp_ck_bits(ck.dust)
+            let ingot_k: u64 = mrp_ck_bits(ck.ingot)
+
+            let s_id: u32 = mrp_ore_base_recipe_id(metal)
+            s_id = mrp_mrcp_add_2_1(mut b, s_id, .ChemicalDissolution, raw_k, 1i64, acid, 100i64, dirty_k, 1000i64, MRP_PRIO_DEFAULT, mrp_join3("mekanism:processing/", name, "/slurry/dirty/from_raw_ore_5x"))
+            s_id = mrp_mrcp_add_2_1(mut b, s_id, .ChemicalWasher, dirty_k, 200i64, water, 1000i64, clean_k, 200i64, MRP_PRIO_DEFAULT, mrp_join3("mekanism:processing/", name, "/slurry/clean"))
+            s_id = mrp_mrcp_add_1_1(mut b, s_id, craft.MRCP_TYPE_PROCESSING, .ChemicalCrystallizer, clean_k, 200i64, crystal_k, 1i64, mrp_join3("mekanism:processing/", name, "/crystal/from_slurry"))
+            s_id = mrp_mrcp_add_2_1(mut b, s_id, .ChemicalInjectionChamber, crystal_k, 1i64, hcl, 200i64, shard_k, 1i64, MRP_PRIO_DEFAULT, mrp_join3("mekanism:processing/", name, "/shard/from_crystal"))
+            s_id = mrp_mrcp_add_2_1(mut b, s_id, .PurificationChamber, shard_k, 1i64, o2, 200i64, clump_k, 1i64, MRP_PRIO_DEFAULT, mrp_join3("mekanism:processing/", name, "/clump/from_shard"))
+            s_id = mrp_mrcp_add_1_1(mut b, s_id, craft.MRCP_TYPE_PROCESSING, .Crusher, clump_k, 1i64, ddust_k, 1i64, mrp_join3("mekanism:processing/", name, "/dirty_dust/from_clump"))
+            s_id = mrp_mrcp_add_1_1(mut b, s_id, craft.MRCP_TYPE_PROCESSING, .EnrichmentChamber, ddust_k, 1i64, dust_k, 1i64, mrp_join3("mekanism:processing/", name, "/dust/from_dirty_dust"))
+            let _: u32 = mrp_mrcp_add_1_1(mut b, s_id, craft.MRCP_TYPE_SMELTING, .EnergizedSmelter, dust_k, 1i64, ingot_k, 1i64, mrp_join3("mekanism:processing/", name, "/ingot/from_dust_smelting"))
+
+            let b_id: u32 = MEK_RECIPE_ID_ORE_BULK_BASE + mi.to_u32() * MEK_RECIPE_ID_ORE_BULK_STRIDE
+            b_id = mrp_mrcp_add_2_1(mut b, b_id, .ChemicalDissolution, ore_k, 1i64, acid, 100i64, dirty_k, 1000i64, MRP_PRIO_DEFAULT, mrp_join3("mekanism:processing/", name, "/slurry/dirty/from_ore"))
+            b_id = mrp_mrcp_add_2_1(mut b, b_id, .ChemicalDissolution, deep_k, 1i64, acid, 100i64, dirty_k, 1000i64, MRP_PRIO_DEFAULT, mrp_join3("mekanism:processing/", name, "/slurry/dirty/from_deepslate_ore"))
+            b_id = mrp_mrcp_add_2_1(mut b, b_id, .ChemicalDissolution, raw_blk_k, 1i64, acid, 200i64, dirty_k, 6000i64, MRP_PRIO_ENRICHED, mrp_join3("mekanism:processing/", name, "/slurry/dirty/from_raw_block"))
+            b_id = mrp_mrcp_add_2_1(mut b, b_id, .ChemicalInjectionChamber, ore_k, 1i64, hcl, 200i64, shard_k, 4i64, MRP_PRIO_DEFAULT, mrp_join3("mekanism:processing/", name, "/shard/from_ore"))
+            b_id = mrp_mrcp_add_2_1(mut b, b_id, .ChemicalInjectionChamber, deep_k, 1i64, hcl, 200i64, shard_k, 4i64, MRP_PRIO_DEFAULT, mrp_join3("mekanism:processing/", name, "/shard/from_deepslate_ore"))
+            b_id = mrp_mrcp_add_2_1(mut b, b_id, .ChemicalInjectionChamber, raw_k, 3i64, hcl, 200i64, shard_k, 8i64, MRP_PRIO_DEFAULT, mrp_join3("mekanism:processing/", name, "/shard/from_raw_ore"))
+            b_id = mrp_mrcp_add_2_1(mut b, b_id, .ChemicalInjectionChamber, raw_blk_k, 1i64, hcl, 400i64, shard_k, 24i64, MRP_PRIO_ENRICHED, mrp_join3("mekanism:processing/", name, "/shard/from_raw_block"))
+            b_id = mrp_mrcp_add_2_1(mut b, b_id, .PurificationChamber, ore_k, 1i64, o2, 200i64, clump_k, 3i64, MRP_PRIO_DEFAULT, mrp_join3("mekanism:processing/", name, "/clump/from_ore"))
+            b_id = mrp_mrcp_add_2_1(mut b, b_id, .PurificationChamber, deep_k, 1i64, o2, 200i64, clump_k, 3i64, MRP_PRIO_DEFAULT, mrp_join3("mekanism:processing/", name, "/clump/from_deepslate_ore"))
+            b_id = mrp_mrcp_add_2_1(mut b, b_id, .PurificationChamber, raw_k, 1i64, o2, 200i64, clump_k, 2i64, MRP_PRIO_DEFAULT, mrp_join3("mekanism:processing/", name, "/clump/from_raw_ore"))
+            b_id = mrp_mrcp_add_2_1(mut b, b_id, .PurificationChamber, raw_blk_k, 1i64, o2, 400i64, clump_k, 18i64, MRP_PRIO_ENRICHED, mrp_join3("mekanism:processing/", name, "/clump/from_raw_block"))
+            let _: u32 = mrp_mrcp_add_1_1(mut b, b_id, craft.MRCP_TYPE_PROCESSING, .EnrichmentChamber, raw_blk_k, 1i64, dust_k, 12i64, mrp_join3("mekanism:processing/", name, "/dust/from_raw_block"))
+        }
+        mi += 1u8
+    }
+    craft.MrcpBuilder.finish(move b)
+}
+
+/// Compiles the full Mekanism recipe catalog (`MEK_RECIPE_COUNT_FULL_TOTAL = 430` recipes, including
+/// all 7-metal 5x ore chains and tier-entry routes) into a BLAKE3-signed `MRCP` v2 payload via
+/// `craft.MrcpBuilder.from_recipe_index`.
+pub fn build_mekanism_recipe_mrcp() -> Vec<u8> {
+    let idx: craft.RecipeIndex = build_mekanism_full_recipe_index()
+    let mb: craft.MrcpBuilder = craft.MrcpBuilder.from_recipe_index(idx)
+    craft.MrcpBuilder.finish(move mb)
+}
+

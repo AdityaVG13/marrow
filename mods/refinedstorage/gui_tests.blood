@@ -15,23 +15,12 @@ priv fn rgt_is_whole_px(v: f32) -> bool {
     std.f32.is_finite(v) && rgt_approx_eq(v, std.f32.round(v), 0.0001f32)
 }
 
-priv fn rgt_read_u32_le(raw: [u8], off: u64) -> u32 {
-    raw[off].to_u32()
-        | (raw[off + 1u64].to_u32() << 8u32)
-        | (raw[off + 2u64].to_u32() << 16u32)
-        | (raw[off + 3u64].to_u32() << 24u32)
-}
-
-priv fn rgt_read_u16_le(raw: [u8], off: u64) -> u16 {
-    raw[off].to_u16() | (raw[off + 1u64].to_u16() << 8u16)
-}
-
 priv fn rgt_read_f32_le(raw: [u8], off: u64) -> f32 {
-    std.f32.from_bits(rgt_read_u32_le(raw, off))
+    wire.get_f32_le(raw, off)
 }
 
 priv fn rgt_inst_u0(raw: [u8], idx: u64) -> u16 {
-    rgt_read_u16_le(raw, idx * ui.UI_INSTANCE_BYTES + 16u64)
+    wire.get_u16_le(raw, idx * ui.UI_INSTANCE_BYTES + 16u64)
 }
 
 priv fn rgt_inst_radius(raw: [u8], idx: u64) -> u8 {
@@ -757,28 +746,6 @@ test "rs security gui card grid fallback slot and player inv" {
     rgt_assert_light_dark_panel_diff(cl, cd)
 }
 
-test "rs_gui_render_demo_screen_all_modes" {
-    let idx: u8 = 0u8
-    while idx < RS_DEMO_SCREEN_COUNT {
-        let cl: ui.UiContext = ui.UiContext.new()
-        ui.begin_frame(mut cl, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
-        render_demo_screen(mut cl, idx, false)
-        assert cl.nodes.len() > 0u64
-        rgt_assert_native_frame(mut cl)
-
-        let cd: ui.UiContext = ui.UiContext.new()
-        ui.begin_frame(mut cd, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
-        render_demo_screen(mut cd, idx, true)
-        assert cd.nodes.len() > 0u64
-        rgt_assert_native_frame(mut cd)
-        idx += 1u8
-    }
-    let cw: ui.UiContext = ui.UiContext.new()
-    ui.begin_frame(mut cw, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
-    render_demo_screen(mut cw, 255u8, true)
-    assert cw.nodes.len() > 0u64
-}
-
 priv fn rgt_assert_rect_eq(a: marrow.Rect, x: f32, y: f32, w: f32, h: f32) {
     assert rgt_approx_eq(a.x, x, 0.01f32)
     assert rgt_approx_eq(a.y, y, 0.01f32)
@@ -1184,4 +1151,453 @@ test "rs_gui_draw_sprite_subrect_blits_loaded_atlas_and_falls_back_when_unloaded
     let _: RsIoGuiResult = render_io_gui(mut c_on, th, px, py, RsIoGuiView.new(RsIoKind.Interface))
     rgt_assert_native_frame(mut c_on)
     assert rgt_has_item_tex_quad_at(c_on, px, py, 210.0f32, 182.0f32)
+}
+
+// ---------------------------------------------------------------------------
+// Wave 4B `ContainerSession` + `SyncSchema` + `UiV2` + Fluid/Pattern Tests
+// ---------------------------------------------------------------------------
+
+priv fn rgt_sim_new(vw: i32, vh: i32) -> std.sync.Shared<std.sync.Mutex<marrow.SimState>> {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+        st.viewport_w = vw
+        st.viewport_h = vh
+    })
+    sim
+}
+
+priv fn rgt_sim_assert_sharp_and_region(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, want_panel: marrow.Rect) {
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+        let i: u64 = 0u64
+        while i < st.surfaces.len() {
+            let (_, r, style): (marrow.UiLayer, marrow.Rect, marrow.SurfaceStyle) = st.surfaces[i]
+            assert style.radius_px == 0u8
+            assert rgt_is_whole_px(r.x) && rgt_is_whole_px(r.y)
+            assert rgt_is_whole_px(r.w) && rgt_is_whole_px(r.h)
+            i += 1u64
+        }
+        let has_region: bool = false
+        let ei: u64 = 0u64
+        while ei < st.exclusions.len() {
+            let (id, r): (str, marrow.Rect) = st.exclusions[ei]
+            if id == "refinedstorage.panel" {
+                assert rgt_approx_eq(r.x, want_panel.x, 0.01f32)
+                assert rgt_approx_eq(r.y, want_panel.y, 0.01f32)
+                assert rgt_approx_eq(r.w, want_panel.w, 0.01f32)
+                assert rgt_approx_eq(r.h, want_panel.h, 0.01f32)
+                has_region = true
+            }
+            ei += 1u64
+        }
+        assert has_region
+    })
+}
+
+priv fn rgt_sim_set_input(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, id: str, val: str) {
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+        st.input_values.insert(id.clone(), val.clone())
+    })
+}
+
+test "rs_gui_sdk_all_10_screens_render_sharp_with_container_session_and_sync" {
+    let expected_slots: [u64; 10] = [36u64, 46u64, 56u64, 53u64, 49u64, 0u64, 36u64, 55u64, 55u64, 37u64]
+    let light: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.light()
+    let dark: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.dark()
+
+    let si: u8 = 0u8
+    while si < RS_CORE_SCREEN_COUNT {
+        match rs_core_screen_at(si) {
+            .Some(scr) => {
+                let b: RsScreenBinding = RsScreenBinding.new(scr, RsIoKind.Importer, 4u16, 42u64, rs_core_screen_id(scr), 0i32, 10i32, 64i32, -3i32)
+                assert b.session.slots.len() == expected_slots[si.to_u64()]
+                assert b.session.defs.len() == expected_slots[si.to_u64()]
+                assert net.SyncSchema.len(b.sync.schema) > 0u16
+                assert RsScreenBinding.schema_hash(b) != 0u64
+                assert RsScreenBinding.can_player_reach(b, 0i32, 12.0f64, 64.0f64, -1.0f64)
+                assert !RsScreenBinding.can_player_reach(b, 0i32, 50.0f64, 64.0f64, 50.0f64)
+                assert !RsScreenBinding.can_player_reach(b, 1i32, 10.0f64, 64.0f64, -3.0f64)
+
+                // Verify ScreenSessionTable opens with matching schema hash.
+                let sst: net.ScreenSessionTable = net.ScreenSessionTable.new()
+                let open_res: Result<net.ScreenSession, net.SessionErr> = try RsScreenBinding.open_session(b, mut sst)
+                match open_res {
+                    .Ok(ss) => assert ss.schema_hash == RsScreenBinding.schema_hash(b),
+                    .Err(_) => assert false,
+                }
+
+                // Render in both Light (atlas sprite path) and Dark (kit_vanilla 9-slice path).
+                let data: RsSdkFrameData = RsSdkFrameData.new()
+                let sim_l: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = rgt_sim_new(640i32, 360i32)
+                defer marrow.sim_close(move sim_l)
+                provide { marrow.SimHostV2(sim_l) } {
+                    let rl: RsSdkFrameResult = render_rs_screen_sdk(light, mut b, data)
+                    assert rl.panel_rect.w > 0.0f32 && rl.panel_rect.h > 0.0f32
+                    assert rgt_is_whole_px(rl.panel_rect.x) && rgt_is_whole_px(rl.panel_rect.y)
+                    rgt_sim_assert_sharp_and_region(sim_l, rl.panel_rect)
+                }
+
+                let sim_d: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = rgt_sim_new(640i32, 360i32)
+                defer marrow.sim_close(move sim_d)
+                provide { marrow.SimHostV2(sim_d) } {
+                    let rd: RsSdkFrameResult = render_rs_screen_sdk(dark, mut b, data)
+                    assert rd.panel_rect.w > 0.0f32 && rd.panel_rect.h > 0.0f32
+                    rgt_sim_assert_sharp_and_region(sim_d, rd.panel_rect)
+                }
+            },
+            .None => assert false,
+        }
+        si += 1u8
+    }
+
+    // Verify Io Interface variant has 55 slots (9 filter + 9 exported + 1 upgrade + 36 player).
+    let b_if: RsScreenBinding = RsScreenBinding.new(RsCoreScreen.Io, RsIoKind.Interface, 4u16, 1u64, 99u32, 0i32, 0i32, 0i32, 0i32)
+    assert b_if.session.slots.len() == 55u64
+}
+
+test "rs_gui_container_session_actions_meta_id_and_reach_guards" {
+    let b: RsScreenBinding = RsScreenBinding.new(RsCoreScreen.CraftingGrid, RsIoKind.Importer, 3u16, 7u64, RS_SCREEN_CRAFTING_GRID, 0i32, 0i32, 64i32, 0i32)
+    let pick: content.CanonicalKey = content.CanonicalKey.item("minecraft", "diamond_pickaxe")
+    let iron: content.CanonicalKey = content.CanonicalKey.item("minecraft", "iron_ingot")
+
+    // Two identical CanonicalKey items with different meta_id must never merge.
+    assert RsScreenBinding.set_slot_canonical(mut b, 0u16, pick, 1i32, 64i32, 101u32)
+    assert RsScreenBinding.set_slot_canonical(mut b, 1u16, pick, 1i32, 64i32, 202u32)
+    assert RsScreenBinding.set_slot_canonical(mut b, 2u16, iron, 10i32, 64i32, 0u32)
+
+    let r0: storage.ClickResult = RsScreenBinding.click_slot(mut b, b.session.screen_rev, 0i32, storage.SlotAction.PickupLeft, 0i32, true)
+    assert r0.status == storage.ClickStatus.Applied
+    assert b.session.carried.item_hash == pick.id_hash && b.session.carried.meta_id == 101u32
+
+    // Swapping with slot 1 (meta_id 202) preserves both meta_ids strictly.
+    let r1: storage.ClickResult = RsScreenBinding.click_slot(mut b, b.session.screen_rev, 1i32, storage.SlotAction.PickupLeft, 0i32, true)
+    assert r1.status == storage.ClickStatus.Applied
+    assert RsScreenBinding.slot_stack(b, 1u16).meta_id == 101u32 && RsScreenBinding.slot_stack(b, 1u16).count == 1i32
+    assert b.session.carried.meta_id == 202u32 && b.session.carried.count == 1i32
+
+    // Put carried back into slot 0, verify stale revision and out-of-reach are rejected.
+    let stale_rev: u32 = b.session.screen_rev
+    let r2: storage.ClickResult = RsScreenBinding.click_slot(mut b, stale_rev, 0i32, storage.SlotAction.PickupLeft, 0i32, false)
+    assert r2.status == storage.ClickStatus.OutOfReach
+    let r3: storage.ClickResult = RsScreenBinding.click_slot(mut b, stale_rev, 0i32, storage.SlotAction.PickupLeft, 0i32, true)
+    assert r3.status == storage.ClickStatus.Applied
+    let r_stale: storage.ClickResult = RsScreenBinding.click_slot(mut b, stale_rev, 0i32, storage.SlotAction.PickupLeft, 0i32, true)
+    assert r_stale.status == storage.ClickStatus.StaleRevision
+
+    // QuickMove from player slot 2 routes iron into crafting matrix slot 36.
+    let r_qm: storage.ClickResult = RsScreenBinding.click_slot(mut b, b.session.screen_rev, 2i32, storage.SlotAction.QuickMove, 0i32, true)
+    assert r_qm.status == storage.ClickStatus.Applied
+    assert RsScreenBinding.slot_stack(b, 36u16).item_hash == iron.id_hash
+    assert RsScreenBinding.slot_stack(b, 36u16).count == 10i32
+
+    // Live UiV2 slot gesture dispatch via SimHostV2 -> render_rs_screen_sdk -> storage.apply_click.
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = rgt_sim_new(640i32, 360i32)
+    defer marrow.sim_close(move sim)
+    marrow.sim_set_slot_action(sim, "rs_slot_36", marrow.SlotAction.PickupHalf)
+    let data: RsSdkFrameData = RsSdkFrameData.new()
+    provide { marrow.SimHostV2(sim) } {
+        let res: RsSdkFrameResult = render_rs_screen_sdk(kit_vanilla.VanillaTheme.dark(), mut b, data)
+        assert res.applied_clicks == 1u32
+    }
+    assert b.session.carried.item_hash == iron.id_hash && b.session.carried.count == 5i32
+    assert RsScreenBinding.slot_stack(b, 36u16).count == 5i32
+
+    // GhostSetC2s on StorageMonitor preserves meta_id losslessly and rejects non-ghost slots.
+    let sm: RsScreenBinding = RsScreenBinding.new(RsCoreScreen.StorageMonitor, RsIoKind.Importer, 3u16, 7u64, 12u32, 0i32, 0i32, 0i32, 0i32)
+    let gp: net.GhostSetC2s = net.GhostSetC2s {
+        player_entity_id: 7u64,
+        screen_id: 12u32,
+        screen_rev: sm.session.screen_rev,
+        slot_id: 0u16,
+        item_hash: pick.id_hash,
+        count: 1i32,
+        meta_id: 777u32,
+    }
+    assert RsScreenBinding.apply_ghost_set(mut sm, gp, true)
+    assert RsScreenBinding.slot_stack(sm, 0u16).meta_id == 777u32
+    let gp_bad: net.GhostSetC2s = net.GhostSetC2s {
+        player_entity_id: 7u64,
+        screen_id: 12u32,
+        screen_rev: sm.session.screen_rev,
+        slot_id: 1u16,
+        item_hash: pick.id_hash,
+        count: 1i32,
+        meta_id: 777u32,
+    }
+    assert !RsScreenBinding.apply_ghost_set(mut sm, gp_bad, true)
+}
+
+test "rs_gui_sync_schema_delta_security_and_grid_search_sort_scroll" {
+    // Server -> Client delta round-trip and ServerOnly C2S tamper rejection on Controller.
+    let srv: RsScreenBinding = RsScreenBinding.new(RsCoreScreen.Controller, RsIoKind.Importer, 4u16, 1u64, 9u32, 0i32, 0i32, 0i32, 0i32)
+    let cli: RsScreenBinding = RsScreenBinding.new(RsCoreScreen.Controller, RsIoKind.Importer, 4u16, 1u64, 9u32, 0i32, 0i32, 0i32, 0i32)
+    let _: bool = net.SyncState.set_i64(mut srv.state, srv.sync.energy, 12_345i64)
+    let _: bool = net.SyncState.set_bool(mut srv.state, srv.sync.online, true)
+    let delta: Vec<u8> = RsScreenBinding.encode_s2c_delta(mut srv, false)
+    assert RsScreenBinding.apply_s2c_delta(mut cli, delta.view_of()) == net.SyncErr.Ok
+    assert net.SyncState.get_i64(cli.state, cli.sync.energy) == 12_345i64
+    assert net.SyncState.get_bool(cli.state, cli.sync.online)
+
+    // Attempt to spoof ServerOnly `energy` from client -> rejected by encoder AND by server decoder.
+    let w_bad: net.BitWriter = net.BitWriter.new()
+    assert net.encode_c2s_i64(cli.sync.schema, 9u32, srv.state.screen_rev, cli.sync.energy, 999_999i64, mut w_bad) == net.SyncErr.ReadOnlyField
+    assert net.BitWriter.byte_len(w_bad) == 0u64
+    let hdr_bad: [u8; 18] = [0u8; 18]
+    wire.put_u64_le(mut hdr_bad, 0u64, RsScreenBinding.schema_hash(srv))
+    wire.put_u32_le(mut hdr_bad, 8u64, 9u32)
+    wire.put_u32_le(mut hdr_bad, 12u64, srv.state.screen_rev)
+    wire.put_u16_le(mut hdr_bad, 16u64, cli.sync.energy.id)
+    let w_forge: net.BitWriter = net.BitWriter.new()
+    net.BitWriter.write_bytes(mut w_forge, hdr_bad)
+    net.BitWriter.write_var_i64(mut w_forge, 999_999i64)
+    let raw_forge: Vec<u8> = net.BitWriter.finish(move w_forge)
+    assert RsScreenBinding.apply_c2s_action(mut srv, raw_forge.view_of(), true) == net.SyncErr.ReadOnlyField
+    assert net.SyncState.get_i64(srv.state, srv.sync.energy) == 12_345i64
+
+    // Valid ClientWritable `redstone_mode` update: rejects CannotInteract, succeeds, then rejects StaleRevision.
+    let w_ok: net.BitWriter = net.BitWriter.new()
+    assert net.encode_c2s_i64(cli.sync.schema, 9u32, srv.state.screen_rev, cli.sync.redstone_mode, 2i64, mut w_ok) == net.SyncErr.Ok
+    let raw_ok: Vec<u8> = net.BitWriter.finish(move w_ok)
+    assert RsScreenBinding.apply_c2s_action(mut srv, raw_ok.view_of(), false) == net.SyncErr.CannotInteract
+    assert RsScreenBinding.apply_c2s_action(mut srv, raw_ok.view_of(), true) == net.SyncErr.Ok
+    assert net.SyncState.get_i64(srv.state, srv.sync.redstone_mode) == 2i64
+    assert RsScreenBinding.apply_c2s_action(mut srv, raw_ok.view_of(), true) == net.SyncErr.StaleRevision
+
+    // Grid search filter, sort direction/key toggles, and scrollbar math via render_rs_screen_sdk.
+    let gb: RsScreenBinding = RsScreenBinding.new(RsCoreScreen.Grid, RsIoKind.Importer, 3u16, 1u64, 1u32, 0i32, 0i32, 0i32, 0i32)
+    let _: bool = net.SyncState.set_i64(mut gb.state, gb.sync.total_items, 90i64)
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = rgt_sim_new(640i32, 360i32)
+    defer marrow.sim_close(move sim)
+    rgt_sim_set_input(sim, "grid_search", "iron")
+    marrow.sim_click(sim, "grid_sort_dir")
+    marrow.sim_click(sim, "grid_sort_key")
+    marrow.sim_set_slider(sim, "grid_scrollbar", 36.0f32)
+    let data: RsSdkFrameData = RsSdkFrameData.new()
+    provide { marrow.SimHostV2(sim) } {
+        let r: RsSdkFrameResult = render_rs_screen_sdk(kit_vanilla.VanillaTheme.dark(), mut gb, data)
+        assert r.query_changed
+        assert r.sort_changed
+        assert rgt_approx_eq(r.scroll_y, 36.0f32, 0.01f32)
+    }
+
+    // Apply binding filter/sort to GridView and confirm filtering + sorting.
+    let gv: GridView = GridView.new()
+    let k_iron: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, 10u32, 0u32)
+    let k_iron_blk: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, 11u32, 0u32)
+    let k_gold: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, 12u32, 0u32)
+    let _: u32 = GridView.upsert_entry(mut gv, storage.GridEntry { key_bits: k_iron.bits, id: 10u32, count: 5i64, recent_tick: 1u64, name: "Iron Ingot", mod_id: "minecraft", tags: Vec.new<str>(), tooltip: "" })
+    let _: u32 = GridView.upsert_entry(mut gv, storage.GridEntry { key_bits: k_iron_blk.bits, id: 11u32, count: 2i64, recent_tick: 2u64, name: "Iron Block", mod_id: "minecraft", tags: Vec.new<str>(), tooltip: "" })
+    let _: u32 = GridView.upsert_entry(mut gv, storage.GridEntry { key_bits: k_gold.bits, id: 12u32, count: 99i64, recent_tick: 3u64, name: "Gold Ingot", mod_id: "minecraft", tags: Vec.new<str>(), tooltip: "" })
+    rs_grid_sync_from_binding(gb, mut gv)
+    assert gv.visible_rows.len() == 2u64
+    // Sorted by Name Asc (default was Count Desc; one click each -> Name Asc).
+    assert gv.entries[gv.visible_rows[0u64].to_u64()].name == "Iron Block"
+    assert gv.entries[gv.visible_rows[1u64].to_u64()].name == "Iron Ingot"
+
+    // Scrollbar math edge cases.
+    let (sc0, ty0, can0): (f32, f32, bool) = rs_scrollbar_math(52.0f32, 15.0f32, 54.0f32, 36.0f32, 20.0f32)
+    assert !can0 && sc0 == 0.0f32 && ty0 == 0.0f32
+    let (sc1, ty1, can1): (f32, f32, bool) = rs_scrollbar_math(52.0f32, 15.0f32, 54.0f32, 180.0f32, 500.0f32)
+    assert can1 && rgt_approx_eq(sc1, 126.0f32, 0.01f32) && rgt_approx_eq(ty1, 37.0f32, 0.01f32)
+}
+
+test "rs_fluid_grid_bucket_fill_drain_meta_id_and_atomicity" {
+    let world: RsWorld = RsWorld.new()
+    world.network_active = true
+    // Mount a 2-bucket fluid disk (162,000 droplets).
+    let fdisk: storage.StorageDisk = storage.StorageDisk.fluid(1u64, 2u64, RS_BUCKET_DROPLETS * 2i64)
+    let _: u32 = storage.StorageNetwork.mount_disk(mut world.storage, move fdisk)
+
+    let reg: RsFluidBucketRegistry = RsFluidBucketRegistry.new()
+    let lava: content.CanonicalKey = content.CanonicalKey.fluid("minecraft", "lava")
+    let lava_bkt: content.CanonicalKey = content.CanonicalKey.item("minecraft", "lava_bucket")
+    let empty_bkt: content.CanonicalKey = rs_empty_bucket_key()
+    let lava_meta: u32 = 4242u32
+    let lava_bits: u64 = match content.canonical_to_resource_key_bits(lava, lava_meta) { .Some(v) => v, .None => 0u64 }
+    let lava_rk: resource.ResourceKey = resource.key_from_bits(lava_bits)
+    assert storage.StorageNetwork.insert(mut world.storage, lava_rk, RS_BUCKET_DROPLETS, false) == RS_BUCKET_DROPLETS
+
+    let sess: storage.ContainerSession = rs_build_container_session(RsCoreScreen.Grid, RsIoKind.Importer, 3u16, 1u64, 1u32, 0i32, 0i32, 0i32, 0i32)
+
+    // Empty cursor -> NoChange.
+    assert rs_fluid_grid_bucket_click(mut world, reg, mut sess, .Some(lava), lava_meta, RsFluidClickMode.Cursor, true) == RsFluidClickOutcome.NoChange
+
+    // Out of reach & offline rejected atomically.
+    sess.carried = storage.SlotStack.new(empty_bkt.id_hash, 1i32, 16i32, 0u32)
+    assert rs_fluid_grid_bucket_click(mut world, reg, mut sess, .Some(lava), lava_meta, RsFluidClickMode.Cursor, false) == RsFluidClickOutcome.OutOfReach
+    world.network_active = false
+    assert rs_fluid_grid_bucket_click(mut world, reg, mut sess, .Some(lava), lava_meta, RsFluidClickMode.Cursor, true) == RsFluidClickOutcome.NetworkOffline
+    world.network_active = true
+
+    // Wrong meta_id -> InsufficientFluid.
+    assert rs_fluid_grid_bucket_click(mut world, reg, mut sess, .Some(lava), 9999u32, RsFluidClickMode.Cursor, true) == RsFluidClickOutcome.InsufficientFluid
+
+    // Fill 81,000 droplets preserving exact meta_id and CanonicalKey.
+    match rs_fluid_grid_bucket_click(mut world, reg, mut sess, .Some(lava), lava_meta, RsFluidClickMode.Cursor, true) {
+        .Filled { fluid, bucket, meta_id, droplets, placed_in_inventory } => {
+            assert fluid == lava && bucket == lava_bkt && meta_id == lava_meta && droplets == 81_000i64 && !placed_in_inventory
+        },
+        _ => assert false,
+    }
+    assert storage.StorageNetwork.get(world.storage, lava_rk) == 0i64
+    assert sess.carried.item_hash == lava_bkt.id_hash && sess.carried.meta_id == lava_meta && sess.carried.count == 1i32
+
+    // Drain filled lava bucket back into storage preserving meta_id.
+    match rs_fluid_grid_bucket_click(mut world, reg, mut sess, .None, 0u32, RsFluidClickMode.Cursor, true) {
+        .Drained { fluid, bucket, meta_id, droplets, placed_in_inventory } => {
+            assert fluid == lava && bucket == lava_bkt && meta_id == lava_meta && droplets == 81_000i64 && !placed_in_inventory
+        },
+        _ => assert false,
+    }
+    assert storage.StorageNetwork.get(world.storage, lava_rk) == 81_000i64
+    assert sess.carried.item_hash == empty_bkt.id_hash && sess.carried.meta_id == 0u32 && sess.carried.count == 1i32
+
+    // Stacked empty buckets (count = 3) places filled bucket into player inventory and keeps 2 on cursor.
+    let _: i64 = storage.StorageNetwork.insert(mut world.storage, lava_rk, RS_BUCKET_DROPLETS, false)
+    sess.carried = storage.SlotStack.new(empty_bkt.id_hash, 3i32, 16i32, 0u32)
+    match rs_fluid_grid_bucket_click(mut world, reg, mut sess, .Some(lava), lava_meta, RsFluidClickMode.Cursor, true) {
+        .Filled { placed_in_inventory, .. } => assert placed_in_inventory,
+        _ => assert false,
+    }
+    assert sess.carried.count == 2i32
+    assert sess.slots[0u64].item_hash == lava_bkt.id_hash && sess.slots[0u64].meta_id == lava_meta
+
+    // Modded fluid registered via compiled MCNT content pack (TBL_FLUID).
+    let hw: content.CanonicalKey = content.CanonicalKey.fluid("mekanism", "heavy_water")
+    let hw_bkt: content.CanonicalKey = content.CanonicalKey.item("mekanism", "heavy_water_bucket")
+    let cb: content.ContentPackBuilder = content.ContentPackBuilder.new()
+    content.ContentPackBuilder.add_fluid(mut cb, "mekanism", "heavy_water", content.FluidDef {
+        id_hash: 0u64, name_off: 0u32, name_len: 0u32, color_rgba: 0x3366_FFFFu32,
+        density: 1100i32, viscosity: 1000u32, temp_mk: 300_000u32, luminosity: 0u8,
+        is_gas: false, flags: 0u32, block_id: 0u32,
+        bucket_id: content.canonical_fold_id28(hw_bkt.id_hash),
+        tex_still_id: 0u32, tex_flow_id: 0u32,
+    })
+    let mcnt: Vec<u8> = content.ContentPackBuilder.finish(move cb)
+    assert RsFluidBucketRegistry.register_from_content_pack(mut reg, mcnt.view_of(), hw, hw_bkt)
+    sess.carried = storage.SlotStack.new(hw_bkt.id_hash, 1i32, 1i32, 55u32)
+    match rs_fluid_grid_bucket_click(mut world, reg, mut sess, .None, 0u32, RsFluidClickMode.Cursor, true) {
+        .Drained { fluid, meta_id, droplets, .. } => assert fluid == hw && meta_id == 55u32 && droplets == 81_000i64,
+        _ => assert false,
+    }
+    // Disk is now full (162,000 / 162,000) -> next drain fails atomically with StorageFull.
+    sess.carried = storage.SlotStack.new(hw_bkt.id_hash, 1i32, 1i32, 55u32)
+    assert rs_fluid_grid_bucket_click(mut world, reg, mut sess, .None, 0u32, RsFluidClickMode.Cursor, true) == RsFluidClickOutcome.StorageFull
+    assert sess.carried.item_hash == hw_bkt.id_hash
+
+    // Shift-click drain after making room routes empty bucket into player inventory.
+    let _: i64 = storage.StorageNetwork.extract(mut world.storage, lava_rk, RS_BUCKET_DROPLETS, true, false)
+    match rs_fluid_grid_bucket_click(mut world, reg, mut sess, .None, 0u32, RsFluidClickMode.ShiftToInventory, true) {
+        .Drained { placed_in_inventory, .. } => assert placed_in_inventory,
+        _ => assert false,
+    }
+    assert storage.SlotStack.is_empty(sess.carried)
+
+    // Unknown bucket item rejected cleanly.
+    let stone_ck: content.CanonicalKey = content.CanonicalKey.item("minecraft", "stone")
+    sess.carried = storage.SlotStack.new(stone_ck.id_hash, 1i32, 64i32, 0u32)
+    assert rs_fluid_grid_bucket_click(mut world, reg, mut sess, .None, 0u32, RsFluidClickMode.Cursor, true) == RsFluidClickOutcome.UnknownBucket
+
+    // Partial 80,999 droplets rejected atomically with zero extraction.
+    let hw_bits: u64 = match content.canonical_to_resource_key_bits(hw, 55u32) { .Some(v) => v, .None => 0u64 }
+    let hw_rk: resource.ResourceKey = resource.key_from_bits(hw_bits)
+    assert storage.StorageNetwork.extract(mut world.storage, hw_rk, RS_BUCKET_DROPLETS, true, false) == RS_BUCKET_DROPLETS
+    assert storage.StorageNetwork.insert(mut world.storage, lava_rk, RS_BUCKET_DROPLETS - 1i64, false) == RS_BUCKET_DROPLETS - 1i64
+    sess.carried = storage.SlotStack.new(empty_bkt.id_hash, 1i32, 16i32, 0u32)
+    assert rs_fluid_grid_bucket_click(mut world, reg, mut sess, .Some(lava), lava_meta, RsFluidClickMode.Cursor, true) == RsFluidClickOutcome.InsufficientFluid
+    assert storage.StorageNetwork.get(world.storage, lava_rk) == 80_999i64
+}
+
+test "rs_pattern_grid_jei_transfer_and_mcp1_encoding" {
+    let b: RsScreenBinding = RsScreenBinding.new(RsCoreScreen.PatternGrid, RsIoKind.Importer, 3u16, 9u64, RS_SCREEN_PATTERN_GRID, 0i32, 1i32, 2i32, 3i32)
+    let meta: component.ComponentInternTable = component.ComponentInternTable.new()
+    let pat_ck: content.CanonicalKey = rs_canonical_item_key(RS_PATTERN)
+    let iron_ck: content.CanonicalKey = content.CanonicalKey.item("minecraft", "iron_ingot")
+    let water_ck: content.CanonicalKey = content.CanonicalKey.fluid("minecraft", "water")
+    let steel_ck: content.CanonicalKey = content.CanonicalKey.item("mekanism", "ingot_steel")
+    let coal_tag: u64 = std.hash.xxh64("c:coals", 0u64)
+
+    // Place 2 blank patterns in slot 54 and 16 real iron ingots in player slot 0 (must NOT be consumed!).
+    assert RsScreenBinding.set_slot_canonical(mut b, RS_PG_SLOT_BLANK, pat_ck, 2i32, 64i32, 0u32)
+    assert RsScreenBinding.set_slot_canonical(mut b, 0u16, iron_ck, 16i32, 64i32, 0u32)
+
+    // Build a Processing recipe spec with mixed item + fluid + tag + meta_id.
+    let spec: RsPatternSpec = RsPatternSpec.empty(RsPatternTab.Processing)
+    spec.recipe_id = 77u32
+    spec.fuzzy = false
+    spec.inputs.push(RsPatternEntry.resource(0u8, iron_ck, 12u32, 2i64))
+    spec.inputs.push(RsPatternEntry.resource(1u8, water_ck, 34u32, RS_BUCKET_DROPLETS))
+    spec.inputs.push(RsPatternEntry.tag(2u8, content.RES_KIND_ITEM, coal_tag, 1i64))
+    spec.outputs.push(RsPatternEntry.resource(0u8, steel_ck, 56u32, 2i64))
+    spec.byproducts.push(RsPatternEntry.resource(0u8, rs_empty_bucket_key(), 0u32, 1i64))
+
+    // Stale revision JEI transfer rejected.
+    let bad_pkt: net.JeiTransferC2s = net.JeiTransferC2s { player_entity_id: 9u64, screen_id: RS_SCREEN_PATTERN_GRID, screen_rev: b.session.screen_rev + 1u32, recipe_id: 77u32, max_transfer: false }
+    assert !rs_pattern_apply_jei_transfer_spec(bad_pkt, spec, mut b.session, mut b.pattern_template, true)
+
+    // Valid JEI [+] transfer populates GhostFilter slots 36..53 with zero player inventory consumed.
+    let pkt: net.JeiTransferC2s = net.JeiTransferC2s { player_entity_id: 9u64, screen_id: RS_SCREEN_PATTERN_GRID, screen_rev: b.session.screen_rev, recipe_id: 77u32, max_transfer: true }
+    assert rs_pattern_apply_jei_transfer_spec(pkt, spec, mut b.session, mut b.pattern_template, true)
+    assert RsScreenBinding.slot_stack(b, 0u16).count == 16i32
+    assert RsScreenBinding.slot_stack(b, RS_PG_SLOT_IN_BASE).item_hash == iron_ck.id_hash
+    assert RsScreenBinding.slot_stack(b, RS_PG_SLOT_IN_BASE).meta_id == 12u32
+    assert RsScreenBinding.slot_stack(b, RS_PG_SLOT_OUT_BASE).item_hash == steel_ck.id_hash
+
+    // Scroll ghost slot 36 count from 2 -> 5 via real ContainerSession.apply_click.
+    let sc_res: storage.ClickResult = RsScreenBinding.click_slot(mut b, b.session.screen_rev, RS_PG_SLOT_IN_BASE.to_i32(), storage.SlotAction.Scroll, 3i32, true)
+    assert sc_res.status == storage.ClickStatus.Applied
+    assert RsScreenBinding.slot_stack(b, RS_PG_SLOT_IN_BASE).count == 5i32
+
+    // Encode consumes 1 blank pattern, writes canonical MCP1 bytes, and stores meta_id on slot 55.
+    let enc: RsPatternEncodeResult = rs_pattern_encode_into_slot(mut b.session, mut meta, b.pattern_template, RS_PG_SLOT_BLANK, RS_PG_SLOT_ENCODED, true)
+    assert enc.ok && enc.meta_id != 0u32 && !enc.used_overwrite
+    assert RsScreenBinding.slot_stack(b, RS_PG_SLOT_BLANK).count == 1i32
+    assert RsScreenBinding.slot_stack(b, RS_PG_SLOT_ENCODED).item_hash == pat_ck.id_hash
+    assert RsScreenBinding.slot_stack(b, RS_PG_SLOT_ENCODED).meta_id == enc.meta_id
+
+    // Verify exact canonical MCP1 v1 header and key hash (byte-compatible with `component.is_valid_canonical_patch`).
+    let raw: [u8] = enc.mcp1_bytes.view_of()
+    assert wire.get_u32_le(raw, 0u64) == RS_PATTERN_MCP1_MAGIC
+    assert wire.get_u16_le(raw, 4u64) == RS_PATTERN_MCP1_VERSION
+    assert wire.get_u16_le(raw, 6u64) == 0u16
+    assert wire.get_u32_le(raw, 8u64) == 1u32
+    assert wire.get_u64_le(raw, 12u64) == std.hash.xxh64(RS_PATTERN_MCP1_KEY, 0u64)
+    assert wire.get_u16_le(raw, 20u64) == RS_PATTERN_MCP1_KEY.len().to_u16()
+    assert raw[22u64] == 0u8 && raw[23u64] == 0u8
+    assert rs_is_valid_pattern_mcp1(raw)
+
+    // Load back from slot 55 and verify lossless decode including scrolled count = 5.
+    match rs_pattern_load_from_slot(b.session, meta, RS_PG_SLOT_ENCODED) {
+        .Some(dec) => {
+            assert dec.tab == RsPatternTab.Processing
+            assert dec.recipe_id == 77u32
+            assert dec.inputs.len() == 3u64 && dec.outputs.len() == 1u64 && dec.byproducts.len() == 1u64
+            assert dec.inputs[0u64].key == iron_ck && dec.inputs[0u64].meta_id == 12u32 && dec.inputs[0u64].count == 5i64
+            assert dec.inputs[1u64].key == water_ck && dec.inputs[1u64].meta_id == 34u32 && dec.inputs[1u64].count == 81_000i64
+            assert dec.inputs[2u64].is_tag && dec.inputs[2u64].tag_hash == coal_tag
+            assert dec.outputs[0u64].key == steel_ck && dec.outputs[0u64].meta_id == 56u32
+        },
+        .None => assert false,
+    }
+
+    // Overwrite existing encoded pattern in slot 55: blank count stays 1, old meta_id released.
+    let first_meta: u32 = enc.meta_id
+    let ridx: craft.RecipeIndex = craft.RecipeIndex.new()
+    let plank_rk: resource.ResourceKey = rs_canonical_to_resource_key(content.CanonicalKey.item("minecraft", "oak_planks"), 0u32)
+    let stick_rk: resource.ResourceKey = rs_canonical_to_resource_key(content.CanonicalKey.item("minecraft", "stick"), 0u32)
+    let r_in: [craft.Ingredient; 1] = [craft.Ingredient.item(plank_rk.bits, 2i64)]
+    let r_out: [craft.Output; 1] = [craft.Output.guaranteed(stick_rk.bits, 4i64)]
+    let _: u32 = craft.RecipeIndex.add_simple(mut ridx, 88u32, craft.RecipeKind.Shaped, r_in, r_out, "Stick")
+    craft.RecipeIndex.build(mut ridx)
+    let pkt2: net.JeiTransferC2s = net.JeiTransferC2s { player_entity_id: 9u64, screen_id: RS_SCREEN_PATTERN_GRID, screen_rev: b.session.screen_rev, recipe_id: 88u32, max_transfer: false }
+    assert rs_pattern_apply_jei_transfer(ridx, pkt2, mut b.session, mut b.pattern_template, true)
+    assert b.pattern_template.tab == RsPatternTab.Crafting
+    let enc2: RsPatternEncodeResult = rs_pattern_encode_into_slot(mut b.session, mut meta, b.pattern_template, RS_PG_SLOT_BLANK, RS_PG_SLOT_ENCODED, true)
+    assert enc2.ok && enc2.used_overwrite && enc2.meta_id != first_meta
+    assert RsScreenBinding.slot_stack(b, RS_PG_SLOT_BLANK).count == 1i32
+    assert !component.ComponentInternTable.contains(meta, first_meta)
+
+    // Corrupted MCP1 bytes are strictly rejected.
+    let bad: Vec<u8> = enc2.mcp1_bytes
+    bad[0u64] = bad[0u64] ^ 0xFFu8
+    assert !rs_is_valid_pattern_mcp1(bad.view_of())
 }

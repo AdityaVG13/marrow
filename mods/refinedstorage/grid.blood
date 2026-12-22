@@ -724,3 +724,1304 @@ pub fn encode_pattern_to_crafter(
     }
     RsNodePool.set_crafter_pattern(mut world.nodes, crafter_node_id, slot, .Some(recipe_id))
 }
+
+// ---------------------------------------------------------------------------
+// Shared `ContainerSession` & CanonicalKey Helpers (`rgr_`)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn rgr_wrap_inc_u32(v: u32) -> u32 {
+    v + 1u32
+}
+
+priv fn rgr_mark_dirty(mut s: storage.ContainerSession, slot_id: u16) {
+    let i: u64 = 0u64
+    while i < s.dirty_slots.len() {
+        if s.dirty_slots[i] == slot_id {
+            return
+        }
+        i += 1u64
+    }
+    s.dirty_slots.push(slot_id)
+}
+
+priv fn rgr_find_player_insert_slot(s: storage.ContainerSession, item_hash: u64, count: i32, max_stack: i32, meta_id: u32) -> Option<u16> {
+    if item_hash == 0u64 || count <= 0i32 || max_stack <= 0i32 {
+        return .None
+    }
+    let probe: storage.SlotStack = storage.SlotStack.new(item_hash, count, max_stack, meta_id)
+    let n: u64 = s.slots.len()
+    if n > s.defs.len() {
+        n = s.defs.len()
+    }
+    // Pass 1: merge with an existing compatible player inventory stack.
+    let i: u64 = 0u64
+    while i < n {
+        if storage.SlotKind.is_player_inv(s.defs[i].kind) {
+            let cur: storage.SlotStack = s.slots[i]
+            if !storage.SlotStack.is_empty(cur) && storage.SlotStack.can_merge(cur, probe) {
+                let cap: i32 = storage.SlotStack.effective_max(cur)
+                if cur.count.to_i64() + count.to_i64() <= cap.to_i64() {
+                    return .Some(i.to_u16())
+                }
+            }
+        }
+        i += 1u64
+    }
+    // Pass 2: first empty player inventory slot.
+    let j: u64 = 0u64
+    while j < n {
+        if storage.SlotKind.is_player_inv(s.defs[j].kind) && storage.SlotStack.is_empty(s.slots[j]) {
+            return .Some(j.to_u16())
+        }
+        j += 1u64
+    }
+    .None
+}
+
+priv fn rgr_commit_player_insert(mut s: storage.ContainerSession, slot_id: u16, item_hash: u64, count: i32, max_stack: i32, meta_id: u32) {
+    let idx: u64 = slot_id.to_u64()
+    let cur: storage.SlotStack = s.slots[idx]
+    if storage.SlotStack.is_empty(cur) {
+        s.slots[idx] = storage.SlotStack.new(item_hash, count, max_stack, meta_id)
+    } else {
+        s.slots[idx] = storage.SlotStack.new(cur.item_hash, cur.count + count, max_stack, cur.meta_id)
+    }
+    rgr_mark_dirty(mut s, slot_id)
+}
+
+priv fn rgr_clamp_i32_pos(v: i64) -> i32 {
+    if v <= 0i64 {
+        0i32
+    } else if v > 2_147_483_647i64 {
+        2_147_483_647i32
+    } else {
+        v.to_i32()
+    }
+}
+
+priv fn rgr_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn rgr_copy_bytes(mut dst: [u8], at: u64, src: [u8]) {
+    let i: u64 = 0u64
+    while i < src.len() {
+        dst[at + i] = src[i]
+        i += 1u64
+    }
+}
+
+/// Converts `(kind, stack.item_hash, stack.meta_id)` into a packed `resource.ResourceKey`
+/// using `content.canonical_to_resource_key_bits`, preserving the full 32-bit `meta_id`.
+pub fn rs_slot_to_resource_key(kind: u8, stack: storage.SlotStack) -> Option<resource.ResourceKey> {
+    if storage.SlotStack.is_empty(stack) {
+        return .None
+    }
+    let ck: content.CanonicalKey = content.CanonicalKey.new(kind, stack.item_hash)
+    match content.canonical_to_resource_key_bits(ck, stack.meta_id) {
+        .Some(bits) => .Some(resource.key_from_bits(bits)),
+        .None => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fluid Grid Bucket Interaction (`81,000` droplets = `1,000 mB`)
+// ---------------------------------------------------------------------------
+
+/// Canonical fluid volume transferred per bucket click (`81,000` droplets = `1,000 mB`).
+pub const RS_BUCKET_DROPLETS: i64 = resource.FLUID_UNITS_PER_BUCKET
+
+/// Maximum stack size for empty `minecraft:bucket` items.
+pub const RS_EMPTY_BUCKET_MAX_STACK: i32 = 16i32
+
+/// Returns the canonical item key for an empty `minecraft:bucket`.
+pub fn rs_empty_bucket_key() -> content.CanonicalKey {
+    content.CanonicalKey.item(content.CANONICAL_DEFAULT_NS, "bucket")
+}
+
+/// Bidirectional mapping between a canonical fluid key and its filled bucket item key.
+@derive(Copy, Eq)
+pub struct RsFluidBucketEntry {
+    /// Canonical `RES_KIND_FLUID` identifier (for example `minecraft:lava`).
+    pub fluid: content.CanonicalKey
+    /// Canonical `RES_KIND_ITEM` identifier (for example `minecraft:lava_bucket`).
+    pub bucket: content.CanonicalKey
+}
+
+/// Registry linking fluid `CanonicalKey` entries to their corresponding filled bucket items.
+///
+/// Pre-populated with standard vanilla fluids (`minecraft:water`, `minecraft:lava`, `minecraft:milk`)
+/// and extensible from compiled `TBL_FLUID` content packs via `register_from_content_pack`.
+pub struct RsFluidBucketRegistry {
+    /// Registered `(fluid, bucket)` pairs.
+    pub entries: Vec<RsFluidBucketEntry>
+}
+
+/// Creates a new `RsFluidBucketRegistry` seeded with vanilla water, lava, and milk buckets.
+pub fn RsFluidBucketRegistry.new() -> RsFluidBucketRegistry {
+    let reg: RsFluidBucketRegistry = RsFluidBucketRegistry {
+        entries: Vec.with_capacity<RsFluidBucketEntry>(8u64)
+    }
+    let _: bool = RsFluidBucketRegistry.register(
+        mut reg,
+        content.CanonicalKey.fluid(content.CANONICAL_DEFAULT_NS, "water"),
+        content.CanonicalKey.item(content.CANONICAL_DEFAULT_NS, "water_bucket"),
+    )
+    let _: bool = RsFluidBucketRegistry.register(
+        mut reg,
+        content.CanonicalKey.fluid(content.CANONICAL_DEFAULT_NS, "lava"),
+        content.CanonicalKey.item(content.CANONICAL_DEFAULT_NS, "lava_bucket"),
+    )
+    let _: bool = RsFluidBucketRegistry.register(
+        mut reg,
+        content.CanonicalKey.fluid(content.CANONICAL_DEFAULT_NS, "milk"),
+        content.CanonicalKey.item(content.CANONICAL_DEFAULT_NS, "milk_bucket"),
+    )
+    reg
+}
+
+/// Registers or updates a `(fluid, bucket)` mapping. Rejects empty or wrong-kind keys.
+pub fn RsFluidBucketRegistry.register(
+    mut reg: RsFluidBucketRegistry,
+    fluid: content.CanonicalKey,
+    bucket: content.CanonicalKey,
+) -> bool {
+    if content.CanonicalKey.is_empty(fluid)
+        || content.CanonicalKey.is_empty(bucket)
+        || fluid.kind != content.RES_KIND_FLUID
+        || bucket.kind != content.RES_KIND_ITEM
+    {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < reg.entries.len() {
+        if reg.entries[i].fluid.id_hash == fluid.id_hash || reg.entries[i].bucket.id_hash == bucket.id_hash {
+            reg.entries[i] = RsFluidBucketEntry { fluid: fluid, bucket: bucket }
+            return true
+        }
+        i += 1u64
+    }
+    reg.entries.push(RsFluidBucketEntry { fluid: fluid, bucket: bucket })
+    true
+}
+
+/// Validates `fluid` and `bucket_item` against a compiled `MCNT` content pack (`TBL_FLUID`)
+/// and registers the mapping when `FluidDef.bucket_id` matches `canonical_fold_id28(bucket_item.id_hash)`.
+pub fn RsFluidBucketRegistry.register_from_content_pack(
+    mut reg: RsFluidBucketRegistry,
+    mcnt: [u8],
+    fluid: content.CanonicalKey,
+    bucket_item: content.CanonicalKey,
+) -> bool {
+    if content.CanonicalKey.is_empty(fluid)
+        || content.CanonicalKey.is_empty(bucket_item)
+        || fluid.kind != content.RES_KIND_FLUID
+        || bucket_item.kind != content.RES_KIND_ITEM
+    {
+        return false
+    }
+    match content.find_fluid(mcnt, fluid.id_hash) {
+        .Some(fdef) => {
+            if fdef.bucket_id == 0u32 || fdef.bucket_id != content.canonical_fold_id28(bucket_item.id_hash) {
+                return false
+            }
+            RsFluidBucketRegistry.register(mut reg, fluid, bucket_item)
+        },
+        .None => false,
+    }
+}
+
+/// Looks up the filled bucket `CanonicalKey` for `fluid_hash`.
+pub fn RsFluidBucketRegistry.bucket_for_fluid(reg: RsFluidBucketRegistry, fluid_hash: u64) -> Option<content.CanonicalKey> {
+    if fluid_hash == 0u64 {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < reg.entries.len() {
+        if reg.entries[i].fluid.id_hash == fluid_hash {
+            return .Some(reg.entries[i].bucket)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Looks up the fluid `CanonicalKey` for filled bucket item `bucket_hash`.
+pub fn RsFluidBucketRegistry.fluid_for_bucket(reg: RsFluidBucketRegistry, bucket_hash: u64) -> Option<content.CanonicalKey> {
+    if bucket_hash == 0u64 {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < reg.entries.len() {
+        if reg.entries[i].bucket.id_hash == bucket_hash {
+            return .Some(reg.entries[i].fluid)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Outcome returned by `rs_fluid_grid_bucket_click`.
+@derive(Copy, Eq)
+pub enum RsFluidClickOutcome {
+    /// Extracted `81,000` droplets from storage into a filled bucket preserving `meta_id`.
+    Filled {
+        /// Canonical fluid key extracted from storage.
+        fluid: content.CanonicalKey
+        /// Canonical filled bucket item key produced.
+        bucket: content.CanonicalKey
+        /// Full 32-bit metadata ID preserved from the fluid stack.
+        meta_id: u32
+        /// Exact droplets extracted (`81,000`).
+        droplets: i64
+        /// `true` when the filled bucket was inserted into player inventory instead of replacing `carried`.
+        placed_in_inventory: bool
+    },
+    /// Inserted `81,000` droplets from a filled bucket into storage and returned an empty bucket.
+    Drained {
+        /// Canonical fluid key inserted into storage.
+        fluid: content.CanonicalKey
+        /// Canonical filled bucket item key consumed.
+        bucket: content.CanonicalKey
+        /// Full 32-bit metadata ID preserved from the filled bucket onto the stored fluid.
+        meta_id: u32
+        /// Exact droplets inserted (`81,000`).
+        droplets: i64
+        /// `true` when the empty bucket was inserted into player inventory instead of replacing `carried`.
+        placed_in_inventory: bool
+    },
+    /// Rejected because `can_reach` was `false`.
+    OutOfReach,
+    /// Rejected because `world.network_active` was `false`.
+    NetworkOffline,
+    /// Rejected because storage held fewer than `81,000` matching droplets.
+    InsufficientFluid,
+    /// Rejected because fluid storage could not accept a full `81,000` droplets.
+    StorageFull,
+    /// Rejected because the cursor item or clicked fluid had no registered bucket mapping.
+    UnknownBucket,
+    /// Rejected because player inventory had no room for the returned bucket (when stacked or shift-clicking).
+    InventoryFull,
+    /// No fluid interaction applied (empty cursor or no clicked fluid when holding an empty bucket).
+    NoChange,
+}
+
+/// Destination preference for the resulting bucket in `rs_fluid_grid_bucket_click`.
+@derive(Copy, Eq)
+pub enum RsFluidClickMode {
+    /// Replace the single cursor bucket when `carried.count == 1` (spills to inventory if stacked).
+    Cursor,
+    /// Always route the resulting bucket into the player inventory (Shift-click).
+    ShiftToInventory,
+}
+
+/// Handles a single Fluid Grid bucket click against `world.storage` and `session`.
+///
+/// Holding an empty `minecraft:bucket` extracts exactly `81,000` droplets (`1,000 mB`) of
+/// `(clicked_fluid, clicked_fluid_meta)` and places the filled bucket on `session.carried`
+/// (or into player inventory when `mode == ShiftToInventory` or `carried.count > 1`).
+/// Holding any registered filled bucket inserts exactly `81,000` droplets preserving
+/// `carried.meta_id` and returns an empty `minecraft:bucket`. Atomic: no partial droplets
+/// are moved on failure.
+pub fn rs_fluid_grid_bucket_click(
+    mut world: RsWorld,
+    reg: RsFluidBucketRegistry,
+    mut session: storage.ContainerSession,
+    clicked_fluid: Option<content.CanonicalKey>,
+    clicked_fluid_meta: u32,
+    mode: RsFluidClickMode,
+    can_reach: bool,
+) -> RsFluidClickOutcome {
+    let shift_click: bool = mode == RsFluidClickMode.ShiftToInventory
+    if !can_reach {
+        return RsFluidClickOutcome.OutOfReach
+    }
+    if !world.network_active {
+        return RsFluidClickOutcome.NetworkOffline
+    }
+    let carried: storage.SlotStack = session.carried
+    if storage.SlotStack.is_empty(carried) {
+        return RsFluidClickOutcome.NoChange
+    }
+    let empty_bucket: content.CanonicalKey = rs_empty_bucket_key()
+
+    // Case 1: empty bucket on cursor -> fill 81,000 droplets from storage.
+    if carried.item_hash == empty_bucket.id_hash {
+        let .Some(fluid_ck) = clicked_fluid else {
+            return RsFluidClickOutcome.NoChange
+        }
+        if fluid_ck.kind != content.RES_KIND_FLUID || content.CanonicalKey.is_empty(fluid_ck) {
+            return RsFluidClickOutcome.UnknownBucket
+        }
+        let .Some(bucket_ck) = RsFluidBucketRegistry.bucket_for_fluid(reg, fluid_ck.id_hash) else {
+            return RsFluidClickOutcome.UnknownBucket
+        }
+        let .Some(fluid_bits) = content.canonical_to_resource_key_bits(fluid_ck, clicked_fluid_meta) else {
+            return RsFluidClickOutcome.UnknownBucket
+        }
+        let fluid_rk: resource.ResourceKey = resource.key_from_bits(fluid_bits)
+        let sim_got: i64 = storage.StorageNetwork.extract(mut world.storage, fluid_rk, RS_BUCKET_DROPLETS, true, true)
+        if sim_got < RS_BUCKET_DROPLETS {
+            return RsFluidClickOutcome.InsufficientFluid
+        }
+        let to_inv: bool = shift_click || carried.count > 1i32
+        let target_slot: Option<u16> = if to_inv {
+            rgr_find_player_insert_slot(session, bucket_ck.id_hash, 1i32, 1i32, clicked_fluid_meta)
+        } else {
+            .None
+        }
+        if to_inv && target_slot is .None {
+            return RsFluidClickOutcome.InventoryFull
+        }
+        let got: i64 = storage.StorageNetwork.extract(mut world.storage, fluid_rk, RS_BUCKET_DROPLETS, true, false)
+        if got < RS_BUCKET_DROPLETS {
+            if got > 0i64 {
+                let _: i64 = storage.StorageNetwork.insert(mut world.storage, fluid_rk, got, false)
+            }
+            return RsFluidClickOutcome.InsufficientFluid
+        }
+        if to_inv {
+            if target_slot is .Some(sid) {
+                rgr_commit_player_insert(mut session, sid, bucket_ck.id_hash, 1i32, 1i32, clicked_fluid_meta)
+            }
+            if carried.count > 1i32 {
+                session.carried = storage.SlotStack.new(carried.item_hash, carried.count - 1i32, carried.max_stack, carried.meta_id)
+            } else {
+                session.carried = storage.SlotStack.empty()
+            }
+        } else {
+            session.carried = storage.SlotStack.new(bucket_ck.id_hash, 1i32, 1i32, clicked_fluid_meta)
+        }
+        session.screen_rev = rgr_wrap_inc_u32(session.screen_rev)
+        RsNodePool.update_all_drive_leds(mut world.nodes, world.storage, world.network_active)
+        return RsFluidClickOutcome.Filled {
+            fluid: fluid_ck,
+            bucket: bucket_ck,
+            meta_id: clicked_fluid_meta,
+            droplets: RS_BUCKET_DROPLETS,
+            placed_in_inventory: to_inv,
+        }
+    }
+
+    // Case 2: filled fluid bucket on cursor -> drain 81,000 droplets into storage.
+    let .Some(fluid_ck) = RsFluidBucketRegistry.fluid_for_bucket(reg, carried.item_hash) else {
+        return RsFluidClickOutcome.UnknownBucket
+    }
+    let meta_id: u32 = carried.meta_id
+    let .Some(fluid_bits) = content.canonical_to_resource_key_bits(fluid_ck, meta_id) else {
+        return RsFluidClickOutcome.UnknownBucket
+    }
+    let fluid_rk: resource.ResourceKey = resource.key_from_bits(fluid_bits)
+    let sim_put: i64 = storage.StorageNetwork.insert(mut world.storage, fluid_rk, RS_BUCKET_DROPLETS, true)
+    if sim_put < RS_BUCKET_DROPLETS {
+        return RsFluidClickOutcome.StorageFull
+    }
+    let to_inv: bool = shift_click || carried.count > 1i32
+    let target_slot: Option<u16> = if to_inv {
+        rgr_find_player_insert_slot(session, empty_bucket.id_hash, 1i32, RS_EMPTY_BUCKET_MAX_STACK, 0u32)
+    } else {
+        .None
+    }
+    if to_inv && target_slot is .None {
+        return RsFluidClickOutcome.InventoryFull
+    }
+    let put: i64 = storage.StorageNetwork.insert(mut world.storage, fluid_rk, RS_BUCKET_DROPLETS, false)
+    if put < RS_BUCKET_DROPLETS {
+        if put > 0i64 {
+            let _: i64 = storage.StorageNetwork.extract(mut world.storage, fluid_rk, put, true, false)
+        }
+        return RsFluidClickOutcome.StorageFull
+    }
+    let bucket_ck: content.CanonicalKey = content.CanonicalKey.new(content.RES_KIND_ITEM, carried.item_hash)
+    if to_inv {
+        if target_slot is .Some(sid) {
+            rgr_commit_player_insert(mut session, sid, empty_bucket.id_hash, 1i32, RS_EMPTY_BUCKET_MAX_STACK, 0u32)
+        }
+        if carried.count > 1i32 {
+            session.carried = storage.SlotStack.new(carried.item_hash, carried.count - 1i32, carried.max_stack, carried.meta_id)
+        } else {
+            session.carried = storage.SlotStack.empty()
+        }
+    } else {
+        session.carried = storage.SlotStack.new(empty_bucket.id_hash, 1i32, RS_EMPTY_BUCKET_MAX_STACK, 0u32)
+    }
+    session.screen_rev = rgr_wrap_inc_u32(session.screen_rev)
+    RsNodePool.update_all_drive_leds(mut world.nodes, world.storage, world.network_active)
+    RsFluidClickOutcome.Drained {
+        fluid: fluid_ck,
+        bucket: bucket_ck,
+        meta_id: meta_id,
+        droplets: RS_BUCKET_DROPLETS,
+        placed_in_inventory: to_inv,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pattern Grid JEI `[+]` Ghost Transfer & Canonical `"MCP1"` Encoding
+// ---------------------------------------------------------------------------
+
+/// Canonical component patch entry key for encoded Refined Storage patterns.
+pub const RS_PATTERN_MCP1_KEY: str = "marrow:rs_pattern"
+/// Little-endian magic word `"MCP1"` matching `component.PATCH_MAGIC`.
+pub const RS_PATTERN_MCP1_MAGIC: u32 = 0x3150_434Du32
+/// Binary `"MCP1"` patch wire version matching `component.PATCH_VERSION`.
+pub const RS_PATTERN_MCP1_VERSION: u16 = 1u16
+/// Little-endian magic word `"RPT1"` for the inner encoded pattern payload.
+pub const RS_PATTERN_PAYLOAD_MAGIC: u32 = 0x3154_5052u32
+/// Inner `"RPT1"` pattern payload wire version.
+pub const RS_PATTERN_PAYLOAD_VERSION: u16 = 1u16
+/// Number of input or output ghost slots in a `3x3` Pattern Grid template.
+pub const RS_PATTERN_SLOTS: u64 = 9u64
+/// First `ContainerSession` slot index for Pattern Grid `3x3` ghost inputs (`36..44`).
+pub const RS_PG_SLOT_IN_BASE: u16 = 36u16
+/// First `ContainerSession` slot index for Pattern Grid `3x3` ghost outputs (`45..53`).
+pub const RS_PG_SLOT_OUT_BASE: u16 = 45u16
+/// `ContainerSession` slot index for the Pattern Grid blank pattern input slot.
+pub const RS_PG_SLOT_BLANK: u16 = 54u16
+/// `ContainerSession` slot index for the Pattern Grid encoded pattern slot.
+pub const RS_PG_SLOT_ENCODED: u16 = 55u16
+/// Total `ContainerSession` slots registered by the Pattern Grid screen (`56`).
+pub const RS_PG_TOTAL_SLOTS: u16 = 56u16
+
+priv const RGR_MCP1_HDR_BYTES: u64 = 12u64
+priv const RGR_MCP1_ENT_BYTES: u64 = 16u64
+priv const RGR_RPT1_HDR_BYTES: u64 = 20u64
+priv const RGR_RPT1_ENT_BYTES: u64 = 32u64
+priv const RGR_PATTERN_MAX_BYPRODUCTS: u64 = 9u64
+
+/// Pattern encoding tab supported by the Pattern Grid screen.
+@derive(Copy, Eq)
+pub enum RsPatternTab {
+    /// Standard `3x3` crafting-table pattern with optional byproducts and fuzzy matching.
+    Crafting,
+    /// Asynchronous `3x3` item/fluid processing pattern (`inputs -> outputs`).
+    Processing,
+    /// Single-input, single-output stonecutter pattern.
+    Stonecutter,
+    /// Three-input smithing table upgrade pattern (template, base, addition -> output).
+    Smithing,
+}
+
+/// Converts `tab` to its canonical wire discriminant (`0..=3`).
+pub fn rs_pattern_tab_to_u8(tab: RsPatternTab) -> u8 {
+    match tab {
+        .Crafting => 0u8,
+        .Processing => 1u8,
+        .Stonecutter => 2u8,
+        .Smithing => 3u8,
+    }
+}
+
+/// Converts a wire discriminant (`0..=3`) back into an `RsPatternTab`.
+pub fn rs_pattern_tab_from_u8(raw: u8) -> Option<RsPatternTab> {
+    match raw {
+        0u8 => .Some(RsPatternTab.Crafting),
+        1u8 => .Some(RsPatternTab.Processing),
+        2u8 => .Some(RsPatternTab.Stonecutter),
+        3u8 => .Some(RsPatternTab.Smithing),
+        _ => .None,
+    }
+}
+
+/// Returns a short display label for `tab`.
+pub fn rs_pattern_tab_name(tab: RsPatternTab) -> str {
+    match tab {
+        .Crafting => "Craft",
+        .Processing => "Proc",
+        .Stonecutter => "Cut",
+        .Smithing => "Smith",
+    }
+}
+
+/// Single lossless item, fluid, or tag entry inside an encoded `RsPatternSpec`.
+@derive(Copy, Eq)
+pub struct RsPatternEntry {
+    /// Zero-based slot index within its `3x3` matrix (`0..=8`).
+    pub slot: u8
+    /// Full 64-bit canonical resource key (supports `RES_KIND_ITEM` and `RES_KIND_FLUID`).
+    pub key: content.CanonicalKey
+    /// Full 32-bit interned component/metadata ID preserved losslessly.
+    pub meta_id: u32
+    /// Required or produced quantity (item count or fluid droplets; `<= 0` means empty).
+    pub count: i64
+    /// `true` when this entry matches a tag instead of a concrete key.
+    pub is_tag: bool
+    /// 64-bit tag hash when `is_tag` is `true` (`0` otherwise).
+    pub tag_hash: u64
+}
+
+/// Returns an empty `RsPatternEntry`.
+pub fn RsPatternEntry.empty() -> RsPatternEntry {
+    RsPatternEntry {
+        slot: 0u8,
+        key: content.CanonicalKey.empty(),
+        meta_id: 0u32,
+        count: 0i64,
+        is_tag: false,
+        tag_hash: 0u64,
+    }
+}
+
+/// Returns `true` when `e` carries neither a tag nor a non-empty key, or has `count <= 0`.
+pub fn RsPatternEntry.is_empty(e: RsPatternEntry) -> bool {
+    e.count <= 0i64 || (!e.is_tag && content.CanonicalKey.is_empty(e.key)) || (e.is_tag && e.tag_hash == 0u64)
+}
+
+/// Creates a concrete item or fluid `RsPatternEntry`.
+pub fn RsPatternEntry.resource(slot: u8, key: content.CanonicalKey, meta_id: u32, count: i64) -> RsPatternEntry {
+    RsPatternEntry {
+        slot: slot,
+        key: key,
+        meta_id: meta_id,
+        count: count,
+        is_tag: false,
+        tag_hash: 0u64,
+    }
+}
+
+/// Creates a tag-matching `RsPatternEntry`.
+pub fn RsPatternEntry.tag(slot: u8, kind: u8, tag_hash: u64, count: i64) -> RsPatternEntry {
+    RsPatternEntry {
+        slot: slot,
+        key: content.CanonicalKey.new(kind, tag_hash),
+        meta_id: 0u32,
+        count: count,
+        is_tag: true,
+        tag_hash: tag_hash,
+    }
+}
+
+/// Lossless pattern definition encoded into canonical `"MCP1"` `marrow:rs_pattern` bytes.
+@derive(Eq)
+pub struct RsPatternSpec {
+    /// Encoding tab (`Crafting`, `Processing`, `Stonecutter`, or `Smithing`).
+    pub tab: RsPatternTab
+    /// `true` when metadata differences are ignored during matching.
+    pub fuzzy: bool
+    /// Optional source recipe identifier (`0` for hand-edited patterns).
+    pub recipe_id: u32
+    /// Non-empty input entries.
+    pub inputs: Vec<RsPatternEntry>
+    /// Non-empty output entries.
+    pub outputs: Vec<RsPatternEntry>
+    /// Optional crafting byproduct entries (for example empty buckets).
+    pub byproducts: Vec<RsPatternEntry>
+}
+
+/// Returns an empty `RsPatternSpec` for `tab`.
+pub fn RsPatternSpec.empty(tab: RsPatternTab) -> RsPatternSpec {
+    RsPatternSpec {
+        tab: tab,
+        fuzzy: false,
+        recipe_id: 0u32,
+        inputs: Vec.new<RsPatternEntry>(),
+        outputs: Vec.new<RsPatternEntry>(),
+        byproducts: Vec.new<RsPatternEntry>(),
+    }
+}
+
+priv fn rgr_write_pattern_entry(mut dst: [u8], pos: u64, e: RsPatternEntry) {
+    dst[pos] = e.slot
+    dst[pos + 1u64] = e.key.kind
+    dst[pos + 2u64] = if e.is_tag { 1u8 } else { 0u8 }
+    dst[pos + 3u64] = 0u8
+    wire.put_u32_le(mut dst, pos + 4u64, e.meta_id)
+    wire.put_u64_le(mut dst, pos + 8u64, e.key.id_hash)
+    wire.put_i64_le(mut dst, pos + 16u64, e.count)
+    wire.put_u64_le(mut dst, pos + 24u64, e.tag_hash)
+}
+
+priv fn rgr_read_pattern_entry(raw: [u8], pos: u64) -> Option<RsPatternEntry> {
+    let slot: u8 = raw[pos]
+    let kind: u8 = raw[pos + 1u64]
+    let flags: u8 = raw[pos + 2u64]
+    let pad: u8 = raw[pos + 3u64]
+    if slot >= RS_PATTERN_SLOTS.to_u8() || kind >= content.RES_KIND_COUNT || (flags & 0xFEu8) != 0u8 || pad != 0u8 {
+        return .None
+    }
+    let meta_id: u32 = wire.get_u32_le(raw, pos + 4u64)
+    let id_hash: u64 = wire.get_u64_le(raw, pos + 8u64)
+    let count: i64 = wire.get_i64_le(raw, pos + 16u64)
+    let tag_hash: u64 = wire.get_u64_le(raw, pos + 24u64)
+    let is_tag: bool = (flags & 1u8) != 0u8
+    let e: RsPatternEntry = RsPatternEntry {
+        slot: slot,
+        key: content.CanonicalKey.new(kind, id_hash),
+        meta_id: meta_id,
+        count: count,
+        is_tag: is_tag,
+        tag_hash: tag_hash,
+    }
+    if RsPatternEntry.is_empty(e) {
+        return .None
+    }
+    .Some(e)
+}
+
+priv fn rgr_collect_sorted_entries(src: [RsPatternEntry], max_count: u64) -> Option<Vec<RsPatternEntry>> {
+    if src.len() > max_count {
+        return .None
+    }
+    let out: Vec<RsPatternEntry> = Vec.with_capacity<RsPatternEntry>(src.len())
+    let i: u64 = 0u64
+    while i < src.len() {
+        let e: RsPatternEntry = src[i]
+        if e.slot >= RS_PATTERN_SLOTS.to_u8() || RsPatternEntry.is_empty(e) {
+            return .None
+        }
+        out.push(e)
+        i += 1u64
+    }
+    // Insertion sort by `(slot, key.kind, key.id_hash, meta_id)` for canonical byte ordering.
+    let a: u64 = 1u64
+    while a < out.len() {
+        let cur: RsPatternEntry = out[a]
+        let b: u64 = a
+        while b > 0u64 && out[b - 1u64].slot > cur.slot {
+            out[b] = out[b - 1u64]
+            b -= 1u64
+        }
+        out[b] = cur
+        a += 1u64
+    }
+    .Some(move out)
+}
+
+/// Encodes `spec` into strictly canonical `"MCP1"` v1 binary patch bytes carrying one
+/// `"marrow:rs_pattern"` entry (`key_hash = xxh64("marrow:rs_pattern", 0)`), byte-compatible
+/// with `component.is_valid_canonical_patch` and `component.ComponentInternTable.intern_patch`.
+///
+/// Returns `.None` if `inputs` or `outputs` is empty, exceeds `9` slots, or contains invalid entries.
+pub fn rs_encode_pattern_mcp1(spec: RsPatternSpec) -> Option<Vec<u8>> {
+    if spec.inputs.len() == 0u64 || spec.outputs.len() == 0u64 {
+        return .None
+    }
+    let .Some(ins) = rgr_collect_sorted_entries(spec.inputs.view_of(), RS_PATTERN_SLOTS) else {
+        return .None
+    }
+    let .Some(outs) = rgr_collect_sorted_entries(spec.outputs.view_of(), RS_PATTERN_SLOTS) else {
+        return .None
+    }
+    let .Some(byps) = rgr_collect_sorted_entries(spec.byproducts.view_of(), RGR_PATTERN_MAX_BYPRODUCTS) else {
+        return .None
+    }
+    let key_raw: [u8] = RS_PATTERN_MCP1_KEY
+    let klen: u64 = key_raw.len()
+    let total_entries: u64 = ins.len() + outs.len() + byps.len()
+    let plen: u64 = RGR_RPT1_HDR_BYTES + total_entries * RGR_RPT1_ENT_BYTES
+    let total: u64 = RGR_MCP1_HDR_BYTES + RGR_MCP1_ENT_BYTES + klen + plen
+    let out: Vec<u8> = Vec.filled<u8>(total, 0u8)
+
+    // Canonical MCP1 v1 header (12 bytes).
+    wire.put_u32_le(mut out.view_of_mut(), 0u64, RS_PATTERN_MCP1_MAGIC)
+    wire.put_u16_le(mut out.view_of_mut(), 4u64, RS_PATTERN_MCP1_VERSION)
+    wire.put_u16_le(mut out.view_of_mut(), 6u64, 0u16)
+    wire.put_u32_le(mut out.view_of_mut(), 8u64, 1u32)
+
+    // Single MCP1 entry header (16 bytes).
+    let kh: u64 = std.hash.xxh64(key_raw, 0u64)
+    wire.put_u64_le(mut out.view_of_mut(), 12u64, kh)
+    wire.put_u16_le(mut out.view_of_mut(), 20u64, klen.to_u16())
+    out[22u64] = 0u8
+    out[23u64] = 0u8
+    wire.put_u32_le(mut out.view_of_mut(), 24u64, plen.to_u32())
+
+    let pos: u64 = RGR_MCP1_HDR_BYTES + RGR_MCP1_ENT_BYTES
+    rgr_copy_bytes(mut out.view_of_mut(), pos, key_raw)
+    pos += klen
+
+    // Inner RPT1 payload header (20 bytes).
+    wire.put_u32_le(mut out.view_of_mut(), pos, RS_PATTERN_PAYLOAD_MAGIC)
+    wire.put_u16_le(mut out.view_of_mut(), pos + 4u64, RS_PATTERN_PAYLOAD_VERSION)
+    out[pos + 6u64] = rs_pattern_tab_to_u8(spec.tab)
+    out[pos + 7u64] = if spec.fuzzy { 1u8 } else { 0u8 }
+    wire.put_u32_le(mut out.view_of_mut(), pos + 8u64, spec.recipe_id)
+    wire.put_u16_le(mut out.view_of_mut(), pos + 12u64, ins.len().to_u16())
+    wire.put_u16_le(mut out.view_of_mut(), pos + 14u64, outs.len().to_u16())
+    wire.put_u16_le(mut out.view_of_mut(), pos + 16u64, byps.len().to_u16())
+    wire.put_u16_le(mut out.view_of_mut(), pos + 18u64, 0u16)
+    pos += RGR_RPT1_HDR_BYTES
+
+    let i: u64 = 0u64
+    while i < ins.len() {
+        rgr_write_pattern_entry(mut out.view_of_mut(), pos, ins[i])
+        pos += RGR_RPT1_ENT_BYTES
+        i += 1u64
+    }
+    i = 0u64
+    while i < outs.len() {
+        rgr_write_pattern_entry(mut out.view_of_mut(), pos, outs[i])
+        pos += RGR_RPT1_ENT_BYTES
+        i += 1u64
+    }
+    i = 0u64
+    while i < byps.len() {
+        rgr_write_pattern_entry(mut out.view_of_mut(), pos, byps[i])
+        pos += RGR_RPT1_ENT_BYTES
+        i += 1u64
+    }
+    .Some(move out)
+}
+
+/// Strictly validates and decodes a canonical `"MCP1"` patch produced by `rs_encode_pattern_mcp1`.
+pub fn rs_decode_pattern_mcp1(raw: [u8]) -> Option<RsPatternSpec> {
+    let total: u64 = raw.len()
+    let min_hdr: u64 = RGR_MCP1_HDR_BYTES + RGR_MCP1_ENT_BYTES + RGR_RPT1_HDR_BYTES
+    if total < min_hdr {
+        return .None
+    }
+    if wire.get_u32_le(raw, 0u64) != RS_PATTERN_MCP1_MAGIC
+        || wire.get_u16_le(raw, 4u64) != RS_PATTERN_MCP1_VERSION
+        || wire.get_u16_le(raw, 6u64) != 0u16
+    {
+        return .None
+    }
+    let count: u32 = wire.get_u32_le(raw, 8u64)
+    if count != 1u32 {
+        return .None
+    }
+    let kh: u64 = wire.get_u64_le(raw, 12u64)
+    let klen: u64 = wire.get_u16_le(raw, 20u64).to_u64()
+    let eflags: u8 = raw[22u64]
+    let resv: u8 = raw[23u64]
+    let plen: u64 = wire.get_u32_le(raw, 24u64).to_u64()
+    let pos: u64 = RGR_MCP1_HDR_BYTES + RGR_MCP1_ENT_BYTES
+    if klen == 0u64 || eflags != 0u8 || resv != 0u8 || total - pos < klen {
+        return .None
+    }
+    let key_slice: [u8] = raw[pos..pos + klen]
+    let want_key: [u8] = RS_PATTERN_MCP1_KEY
+    if !rgr_bytes_eq(key_slice, want_key) || std.hash.xxh64(key_slice, 0u64) != kh {
+        return .None
+    }
+    pos += klen
+    if total - pos != plen || plen < RGR_RPT1_HDR_BYTES {
+        return .None
+    }
+    if wire.get_u32_le(raw, pos) != RS_PATTERN_PAYLOAD_MAGIC
+        || wire.get_u16_le(raw, pos + 4u64) != RS_PATTERN_PAYLOAD_VERSION
+    {
+        return .None
+    }
+    let .Some(tab) = rs_pattern_tab_from_u8(raw[pos + 6u64]) else {
+        return .None
+    }
+    let pflags: u8 = raw[pos + 7u64]
+    if (pflags & 0xFEu8) != 0u8 || wire.get_u16_le(raw, pos + 18u64) != 0u16 {
+        return .None
+    }
+    let recipe_id: u32 = wire.get_u32_le(raw, pos + 8u64)
+    let in_n: u64 = wire.get_u16_le(raw, pos + 12u64).to_u64()
+    let out_n: u64 = wire.get_u16_le(raw, pos + 14u64).to_u64()
+    let byp_n: u64 = wire.get_u16_le(raw, pos + 16u64).to_u64()
+    if in_n == 0u64 || in_n > RS_PATTERN_SLOTS || out_n == 0u64 || out_n > RS_PATTERN_SLOTS || byp_n > RGR_PATTERN_MAX_BYPRODUCTS {
+        return .None
+    }
+    let need_bytes: u64 = RGR_RPT1_HDR_BYTES + (in_n + out_n + byp_n) * RGR_RPT1_ENT_BYTES
+    if plen != need_bytes {
+        return .None
+    }
+    pos += RGR_RPT1_HDR_BYTES
+    let ins: Vec<RsPatternEntry> = Vec.with_capacity<RsPatternEntry>(in_n)
+    let i: u64 = 0u64
+    while i < in_n {
+        let .Some(e) = rgr_read_pattern_entry(raw, pos) else { return .None }
+        ins.push(e)
+        pos += RGR_RPT1_ENT_BYTES
+        i += 1u64
+    }
+    let outs: Vec<RsPatternEntry> = Vec.with_capacity<RsPatternEntry>(out_n)
+    i = 0u64
+    while i < out_n {
+        let .Some(e) = rgr_read_pattern_entry(raw, pos) else { return .None }
+        outs.push(e)
+        pos += RGR_RPT1_ENT_BYTES
+        i += 1u64
+    }
+    let byps: Vec<RsPatternEntry> = Vec.with_capacity<RsPatternEntry>(byp_n)
+    i = 0u64
+    while i < byp_n {
+        let .Some(e) = rgr_read_pattern_entry(raw, pos) else { return .None }
+        byps.push(e)
+        pos += RGR_RPT1_ENT_BYTES
+        i += 1u64
+    }
+    .Some(RsPatternSpec {
+        tab: tab,
+        fuzzy: (pflags & 1u8) != 0u8,
+        recipe_id: recipe_id,
+        inputs: move ins,
+        outputs: move outs,
+        byproducts: move byps,
+    })
+}
+
+/// Returns `true` when `raw` is a valid canonical `"MCP1"` encoded pattern patch.
+pub fn rs_is_valid_pattern_mcp1(raw: [u8]) -> bool {
+    rs_decode_pattern_mcp1(raw).is_some()
+}
+
+/// Live mutable ghost template state for an open Pattern Grid screen.
+pub struct RsPatternTemplate {
+    /// Active encoding tab (`Crafting`, `Processing`, `Stonecutter`, or `Smithing`).
+    pub tab: RsPatternTab
+    /// `true` when metadata differences are ignored during matching.
+    pub fuzzy: bool
+    /// Optional source recipe identifier transferred from JEI (`0` when manual).
+    pub recipe_id: u32
+    /// `3x3` ghost input slots.
+    pub inputs: [RsPatternEntry; 9]
+    /// `3x3` ghost output slots.
+    pub outputs: [RsPatternEntry; 9]
+    /// Optional byproduct entries captured from a crafting recipe transfer.
+    pub byproducts: Vec<RsPatternEntry>
+}
+
+/// Creates a blank `RsPatternTemplate` on `RsPatternTab.Crafting`.
+pub fn RsPatternTemplate.new() -> RsPatternTemplate {
+    let e: RsPatternEntry = RsPatternEntry.empty()
+    RsPatternTemplate {
+        tab: RsPatternTab.Crafting,
+        fuzzy: false,
+        recipe_id: 0u32,
+        inputs: [e, e, e, e, e, e, e, e, e],
+        outputs: [e, e, e, e, e, e, e, e, e],
+        byproducts: Vec.new<RsPatternEntry>(),
+    }
+}
+
+/// Clears all ghost inputs, outputs, byproducts, and `recipe_id` from `tpl`.
+pub fn RsPatternTemplate.clear(mut tpl: RsPatternTemplate) {
+    let i: u64 = 0u64
+    while i < RS_PATTERN_SLOTS {
+        tpl.inputs[i] = RsPatternEntry.empty()
+        tpl.outputs[i] = RsPatternEntry.empty()
+        i += 1u64
+    }
+    tpl.byproducts.clear()
+    tpl.recipe_id = 0u32
+}
+
+/// Converts `tpl` into a compact `RsPatternSpec` containing only non-empty entries.
+pub fn RsPatternTemplate.to_spec(tpl: RsPatternTemplate) -> RsPatternSpec {
+    let ins: Vec<RsPatternEntry> = Vec.new<RsPatternEntry>()
+    let outs: Vec<RsPatternEntry> = Vec.new<RsPatternEntry>()
+    let i: u64 = 0u64
+    while i < RS_PATTERN_SLOTS {
+        if !RsPatternEntry.is_empty(tpl.inputs[i]) {
+            let e: RsPatternEntry = tpl.inputs[i]
+            e.slot = i.to_u8()
+            ins.push(e)
+        }
+        if !RsPatternEntry.is_empty(tpl.outputs[i]) {
+            let e: RsPatternEntry = tpl.outputs[i]
+            e.slot = i.to_u8()
+            outs.push(e)
+        }
+        i += 1u64
+    }
+    let byps: Vec<RsPatternEntry> = Vec.with_capacity<RsPatternEntry>(tpl.byproducts.len())
+    let b: u64 = 0u64
+    while b < tpl.byproducts.len() {
+        byps.push(tpl.byproducts[b])
+        b += 1u64
+    }
+    RsPatternSpec {
+        tab: tpl.tab,
+        fuzzy: tpl.fuzzy,
+        recipe_id: tpl.recipe_id,
+        inputs: move ins,
+        outputs: move outs,
+        byproducts: move byps,
+    }
+}
+
+priv fn rgr_write_ghost_slot(mut session: storage.ContainerSession, slot_id: u16, e: RsPatternEntry) -> bool {
+    let idx: u64 = slot_id.to_u64()
+    if idx >= session.slots.len() || idx >= session.defs.len() {
+        return false
+    }
+    if session.defs[idx].kind != storage.SlotKind.GhostFilter {
+        return false
+    }
+    let next: storage.SlotStack = if RsPatternEntry.is_empty(e) {
+        storage.SlotStack.empty()
+    } else {
+        let h: u64 = if e.is_tag { e.tag_hash } else { e.key.id_hash }
+        let cnt: i32 = rgr_clamp_i32_pos(e.count)
+        let cap: i32 = if session.defs[idx].max_stack_override > 0i32 { session.defs[idx].max_stack_override } else { 64i32 }
+        storage.SlotStack.new(h, if cnt > 0i32 { cnt } else { 1i32 }, if cnt > cap { cnt } else { cap }, e.meta_id)
+    }
+    if session.slots[idx] != next {
+        session.slots[idx] = next
+        rgr_mark_dirty(mut session, slot_id)
+    }
+    true
+}
+
+/// Synchronizes ghost slot mutations (for example `SlotAction.Scroll` count edits or manual
+/// ghost clicks) from `session` slots `36..53` back into `tpl`.
+pub fn rs_pattern_sync_from_session(session: storage.ContainerSession, mut tpl: RsPatternTemplate) {
+    let i: u64 = 0u64
+    while i < RS_PATTERN_SLOTS {
+        let in_sid: u64 = RS_PG_SLOT_IN_BASE.to_u64() + i
+        if in_sid < session.slots.len() {
+            let st: storage.SlotStack = session.slots[in_sid]
+            if storage.SlotStack.is_empty(st) {
+                tpl.inputs[i] = RsPatternEntry.empty()
+            } else if tpl.inputs[i].key.id_hash == st.item_hash || (tpl.inputs[i].is_tag && tpl.inputs[i].tag_hash == st.item_hash) {
+                // Keep exact i64 count when the clamped SlotStack count is unchanged.
+                if st.count != rgr_clamp_i32_pos(tpl.inputs[i].count) {
+                    tpl.inputs[i].count = st.count.to_i64()
+                }
+                tpl.inputs[i].meta_id = st.meta_id
+            } else {
+                tpl.inputs[i] = RsPatternEntry.resource(i.to_u8(), content.CanonicalKey.new(content.RES_KIND_ITEM, st.item_hash), st.meta_id, st.count.to_i64())
+            }
+        }
+        let out_sid: u64 = RS_PG_SLOT_OUT_BASE.to_u64() + i
+        if out_sid < session.slots.len() {
+            let st: storage.SlotStack = session.slots[out_sid]
+            if storage.SlotStack.is_empty(st) {
+                tpl.outputs[i] = RsPatternEntry.empty()
+            } else if tpl.outputs[i].key.id_hash == st.item_hash || (tpl.outputs[i].is_tag && tpl.outputs[i].tag_hash == st.item_hash) {
+                if st.count != rgr_clamp_i32_pos(tpl.outputs[i].count) {
+                    tpl.outputs[i].count = st.count.to_i64()
+                }
+                tpl.outputs[i].meta_id = st.meta_id
+            } else {
+                tpl.outputs[i] = RsPatternEntry.resource(i.to_u8(), content.CanonicalKey.new(content.RES_KIND_ITEM, st.item_hash), st.meta_id, st.count.to_i64())
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Applies a validated `net.JeiTransferC2s` with a full-resolution `RsPatternSpec` directly
+/// into Pattern Grid `GhostFilter` slots (`36..53`) and `tpl` without touching player inventory.
+pub fn rs_pattern_apply_jei_transfer_spec(
+    pkt: net.JeiTransferC2s,
+    spec: RsPatternSpec,
+    mut session: storage.ContainerSession,
+    mut tpl: RsPatternTemplate,
+    can_reach: bool,
+) -> bool {
+    if !can_reach
+        || pkt.player_entity_id != session.player_entity_id
+        || pkt.screen_id != session.screen_id
+        || pkt.screen_rev != session.screen_rev
+        || spec.inputs.len() == 0u64
+        || spec.outputs.len() == 0u64
+        || session.slots.len() < RS_PG_TOTAL_SLOTS.to_u64()
+    {
+        return false
+    }
+    let next_tpl: RsPatternTemplate = RsPatternTemplate.new()
+    next_tpl.tab = spec.tab
+    next_tpl.fuzzy = spec.fuzzy
+    next_tpl.recipe_id = if spec.recipe_id != 0u32 { spec.recipe_id } else { pkt.recipe_id }
+    let i: u64 = 0u64
+    while i < spec.inputs.len() {
+        let e: RsPatternEntry = spec.inputs[i]
+        if e.slot >= RS_PATTERN_SLOTS.to_u8() || RsPatternEntry.is_empty(e) {
+            return false
+        }
+        next_tpl.inputs[e.slot.to_u64()] = e
+        i += 1u64
+    }
+    i = 0u64
+    while i < spec.outputs.len() {
+        let e: RsPatternEntry = spec.outputs[i]
+        if e.slot >= RS_PATTERN_SLOTS.to_u8() || RsPatternEntry.is_empty(e) {
+            return false
+        }
+        next_tpl.outputs[e.slot.to_u64()] = e
+        i += 1u64
+    }
+    i = 0u64
+    while i < spec.byproducts.len() && i < RGR_PATTERN_MAX_BYPRODUCTS {
+        next_tpl.byproducts.push(spec.byproducts[i])
+        i += 1u64
+    }
+    // Verify all target slots are GhostFilter before writing.
+    let s: u64 = 0u64
+    while s < RS_PATTERN_SLOTS {
+        if session.defs[RS_PG_SLOT_IN_BASE.to_u64() + s].kind != storage.SlotKind.GhostFilter
+            || session.defs[RS_PG_SLOT_OUT_BASE.to_u64() + s].kind != storage.SlotKind.GhostFilter
+        {
+            return false
+        }
+        s += 1u64
+    }
+    s = 0u64
+    while s < RS_PATTERN_SLOTS {
+        let _: bool = rgr_write_ghost_slot(mut session, RS_PG_SLOT_IN_BASE + s.to_u16(), next_tpl.inputs[s])
+        let _: bool = rgr_write_ghost_slot(mut session, RS_PG_SLOT_OUT_BASE + s.to_u16(), next_tpl.outputs[s])
+        s += 1u64
+    }
+    tpl = move next_tpl
+    session.screen_rev = rgr_wrap_inc_u32(session.screen_rev)
+    true
+}
+
+/// Applies a `net.JeiTransferC2s` (`PKT_JEI_TRANSFER_C2S`) against an indexed `craft.RecipeIndex`,
+/// populating Pattern Grid `GhostFilter` slots directly without consuming player inventory items.
+pub fn rs_pattern_apply_jei_transfer(
+    recipes: craft.RecipeIndex,
+    pkt: net.JeiTransferC2s,
+    mut session: storage.ContainerSession,
+    mut tpl: RsPatternTemplate,
+    can_reach: bool,
+) -> bool {
+    if !can_reach
+        || pkt.player_entity_id != session.player_entity_id
+        || pkt.screen_id != session.screen_id
+        || pkt.screen_rev != session.screen_rev
+    {
+        return false
+    }
+    let .Some(ridx) = craft.RecipeIndex.find_by_id(recipes, pkt.recipe_id) else {
+        return false
+    }
+    let ru: u64 = ridx.to_u64()
+    if ru >= recipes.recipes.len() {
+        return false
+    }
+    let rdef: craft.RecipeDef = recipes.recipes[ru]
+    let in_off: u64 = rdef.in_off.to_u64()
+    let in_len: u64 = rdef.in_len.to_u64()
+    let out_off: u64 = rdef.out_off.to_u64()
+    let out_len: u64 = rdef.out_len.to_u64()
+    if in_len == 0u64 || in_len > RS_PATTERN_SLOTS || out_len == 0u64 || out_len > RS_PATTERN_SLOTS {
+        return false
+    }
+    if in_off + in_len > recipes.ingredients.len() || out_off + out_len > recipes.outputs.len() {
+        return false
+    }
+    let tab: RsPatternTab = match rdef.kind {
+        .Shaped => RsPatternTab.Crafting,
+        .Shapeless => RsPatternTab.Crafting,
+        .Processing => RsPatternTab.Processing,
+        .Smelting => RsPatternTab.Processing,
+        .Brewing => RsPatternTab.Processing,
+        .Smithing => RsPatternTab.Smithing,
+        .Custom => if in_len == 1u64 && out_len == 1u64 { RsPatternTab.Stonecutter } else { RsPatternTab.Processing },
+    }
+    let spec: RsPatternSpec = RsPatternSpec.empty(tab)
+    spec.recipe_id = rdef.id
+    let i: u64 = 0u64
+    while i < in_len {
+        let ing: craft.Ingredient = recipes.ingredients[in_off + i]
+        if ing.count <= 0i64 {
+            return false
+        }
+        if ing.is_tag {
+            spec.inputs.push(RsPatternEntry.tag(i.to_u8(), content.RES_KIND_ITEM, ing.key_or_tag, ing.count))
+        } else {
+            let rk: resource.ResourceKey = resource.key_from_bits(ing.key_or_tag)
+            let meta_id: u32 = resource.key_meta_hash(rk)
+            let .Some(ck) = content.canonical_from_resource_key_bridge(ing.key_or_tag) else {
+                return false
+            }
+            spec.inputs.push(RsPatternEntry.resource(i.to_u8(), ck, meta_id, ing.count))
+        }
+        if !ing.match_meta {
+            spec.fuzzy = true
+        }
+        i += 1u64
+    }
+    let o: u64 = 0u64
+    while o < out_len {
+        let out: craft.Output = recipes.outputs[out_off + o]
+        if out.count <= 0i64 {
+            return false
+        }
+        let rk: resource.ResourceKey = resource.key_from_bits(out.key)
+        let meta_id: u32 = resource.key_meta_hash(rk)
+        let .Some(ck) = content.canonical_from_resource_key_bridge(out.key) else {
+            return false
+        }
+        spec.outputs.push(RsPatternEntry.resource(o.to_u8(), ck, meta_id, out.count))
+        o += 1u64
+    }
+    rs_pattern_apply_jei_transfer_spec(pkt, spec, mut session, mut tpl, can_reach)
+}
+
+/// Result returned when encoding a Pattern Grid template into an encoded pattern slot.
+pub struct RsPatternEncodeResult {
+    /// `true` when the encoded pattern was written into `encoded_slot`.
+    pub ok: bool
+    /// Non-zero interned `meta_id` stored on the encoded `refinedstorage:pattern` stack.
+    pub meta_id: u32
+    /// Canonical `"MCP1"` v1 patch bytes (compatible with `component.ComponentInternTable.intern_patch`).
+    pub mcp1_bytes: Vec<u8>
+    /// `true` when an existing encoded pattern in `encoded_slot` was overwritten without consuming a blank pattern.
+    pub used_overwrite: bool
+    /// Post-operation `ContainerSession.screen_rev`.
+    pub new_rev: u32
+}
+
+priv fn rgr_encode_fail(rev: u32) -> RsPatternEncodeResult {
+    RsPatternEncodeResult {
+        ok: false,
+        meta_id: 0u32,
+        mcp1_bytes: Vec.new<u8>(),
+        used_overwrite: false,
+        new_rev: rev,
+    }
+}
+
+/// Encodes `tpl` using a caller-supplied interned `meta_id` (for example from
+/// `component.ComponentInternTable.intern_patch`) and canonical `mcp1_bytes`.
+pub fn rs_pattern_encode_with_meta_id(
+    mut session: storage.ContainerSession,
+    move mcp1_bytes: Vec<u8>,
+    meta_id: u32,
+    blank_slot: u16,
+    encoded_slot: u16,
+    can_reach: bool,
+) -> RsPatternEncodeResult {
+    let b_idx: u64 = blank_slot.to_u64()
+    let e_idx: u64 = encoded_slot.to_u64()
+    if !can_reach || meta_id == 0u32 || mcp1_bytes.len() == 0u64
+        || b_idx >= session.slots.len() || e_idx >= session.slots.len()
+        || blank_slot == encoded_slot
+    {
+        return rgr_encode_fail(session.screen_rev)
+    }
+    let pat_hash: u64 = rs_canonical_item_key(RS_PATTERN).id_hash
+    let cur_enc: storage.SlotStack = session.slots[e_idx]
+    if !storage.SlotStack.is_empty(cur_enc) {
+        if cur_enc.item_hash != pat_hash || cur_enc.count != 1i32 || cur_enc.meta_id == 0u32 {
+            return rgr_encode_fail(session.screen_rev)
+        }
+        session.slots[e_idx] = storage.SlotStack.new(pat_hash, 1i32, 1i32, meta_id)
+        rgr_mark_dirty(mut session, encoded_slot)
+        session.screen_rev = rgr_wrap_inc_u32(session.screen_rev)
+        return RsPatternEncodeResult {
+            ok: true,
+            meta_id: meta_id,
+            mcp1_bytes: move mcp1_bytes,
+            used_overwrite: true,
+            new_rev: session.screen_rev,
+        }
+    }
+    let cur_blank: storage.SlotStack = session.slots[b_idx]
+    if storage.SlotStack.is_empty(cur_blank) || cur_blank.item_hash != pat_hash || cur_blank.meta_id != 0u32 || cur_blank.count < 1i32 {
+        return rgr_encode_fail(session.screen_rev)
+    }
+    if cur_blank.count > 1i32 {
+        session.slots[b_idx] = storage.SlotStack.new(pat_hash, cur_blank.count - 1i32, cur_blank.max_stack, 0u32)
+    } else {
+        session.slots[b_idx] = storage.SlotStack.empty()
+    }
+    session.slots[e_idx] = storage.SlotStack.new(pat_hash, 1i32, 1i32, meta_id)
+    rgr_mark_dirty(mut session, blank_slot)
+    rgr_mark_dirty(mut session, encoded_slot)
+    session.screen_rev = rgr_wrap_inc_u32(session.screen_rev)
+    RsPatternEncodeResult {
+        ok: true,
+        meta_id: meta_id,
+        mcp1_bytes: move mcp1_bytes,
+        used_overwrite: false,
+        new_rev: session.screen_rev,
+    }
+}
+
+/// Encodes `tpl` (after syncing live ghost slot edits from `session`) into canonical `"MCP1"`
+/// bytes, interns those bytes into `meta_store`, and consumes `1` blank `refinedstorage:pattern`
+/// from `blank_slot` (or overwrites an existing encoded pattern in `encoded_slot`, releasing its
+/// previous `meta_id`).
+pub fn rs_pattern_encode_into_slot(
+    mut session: storage.ContainerSession,
+    mut meta_store: component.ComponentInternTable,
+    tpl: RsPatternTemplate,
+    blank_slot: u16,
+    encoded_slot: u16,
+    can_reach: bool,
+) -> RsPatternEncodeResult {
+    let b_idx: u64 = blank_slot.to_u64()
+    let e_idx: u64 = encoded_slot.to_u64()
+    if !can_reach || b_idx >= session.slots.len() || e_idx >= session.slots.len() || blank_slot == encoded_slot {
+        return rgr_encode_fail(session.screen_rev)
+    }
+    let pat_hash: u64 = rs_canonical_item_key(RS_PATTERN).id_hash
+    let cur_enc: storage.SlotStack = session.slots[e_idx]
+    let cur_blank: storage.SlotStack = session.slots[b_idx]
+    let old_meta: u32 = if !storage.SlotStack.is_empty(cur_enc) {
+        if cur_enc.item_hash != pat_hash || cur_enc.count != 1i32 || cur_enc.meta_id == 0u32 {
+            return rgr_encode_fail(session.screen_rev)
+        }
+        cur_enc.meta_id
+    } else {
+        if storage.SlotStack.is_empty(cur_blank) || cur_blank.item_hash != pat_hash || cur_blank.meta_id != 0u32 || cur_blank.count < 1i32 {
+            return rgr_encode_fail(session.screen_rev)
+        }
+        0u32
+    }
+    let working: RsPatternTemplate = RsPatternTemplate {
+        tab: tpl.tab,
+        fuzzy: tpl.fuzzy,
+        recipe_id: tpl.recipe_id,
+        inputs: tpl.inputs,
+        outputs: tpl.outputs,
+        byproducts: Vec.with_capacity<RsPatternEntry>(tpl.byproducts.len()),
+    }
+    let bi: u64 = 0u64
+    while bi < tpl.byproducts.len() {
+        working.byproducts.push(tpl.byproducts[bi])
+        bi += 1u64
+    }
+    rs_pattern_sync_from_session(session, mut working)
+    let spec: RsPatternSpec = RsPatternTemplate.to_spec(working)
+    let .Some(mcp1) = rs_encode_pattern_mcp1(spec) else {
+        return rgr_encode_fail(session.screen_rev)
+    }
+    let .Some(meta_id) = component.ComponentInternTable.intern_canonical(mut meta_store, mcp1.view_of()) else {
+        return rgr_encode_fail(session.screen_rev)
+    }
+    if meta_id == 0u32 {
+        return rgr_encode_fail(session.screen_rev)
+    }
+    let res: RsPatternEncodeResult = rs_pattern_encode_with_meta_id(mut session, move mcp1, meta_id, blank_slot, encoded_slot, can_reach)
+    if res.ok {
+        if old_meta != 0u32 {
+            let _: bool = component.ComponentInternTable.release(mut meta_store, old_meta)
+        }
+    } else {
+        let _: bool = component.ComponentInternTable.release(mut meta_store, meta_id)
+    }
+    res
+}
+
+/// Decodes the encoded `RsPatternSpec` stored in `encoded_slot` via `meta_store`, or returns `.None`.
+pub fn rs_pattern_load_from_slot(
+    session: storage.ContainerSession,
+    meta_store: component.ComponentInternTable,
+    encoded_slot: u16,
+) -> Option<RsPatternSpec> {
+    let idx: u64 = encoded_slot.to_u64()
+    if idx >= session.slots.len() {
+        return .None
+    }
+    let st: storage.SlotStack = session.slots[idx]
+    let pat_hash: u64 = rs_canonical_item_key(RS_PATTERN).id_hash
+    if storage.SlotStack.is_empty(st) || st.item_hash != pat_hash || st.meta_id == 0u32 {
+        return .None
+    }
+    match component.ComponentInternTable.lookup_by_id(meta_store, st.meta_id) {
+        .Some(raw) => rs_decode_pattern_mcp1(raw),
+        .None => .None,
+    }
+}

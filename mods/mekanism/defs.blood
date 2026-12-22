@@ -60,8 +60,32 @@ pub const MEK_BLOCK_DEF_COUNT: u32 = 226u32
 /// Exact total count of items registered in `TBL_ITEM` (block items, buckets, and standalone items).
 pub const MEK_ITEM_DEF_COUNT: u32 = 410u32
 
+/// Exact count of block-state property specs registered in `TBL_STATE_PROP`.
+pub const MEK_STATE_PROP_COUNT: u32 = 5u32
+
+/// Exact count of placeable blocks linked to `TBL_STATE_PROP` via the trailing `MBSP` table.
+pub const MEK_MBSP_LINKED_BLOCK_COUNT: u32 = 171u32
+
+/// Canonical `TBL_STATE_PROP` name for the boolean running/active machine state (`false,true`).
+pub const MEK_PROP_ACTIVE: str = "active"
+
+/// Canonical `TBL_STATE_PROP` name for horizontal 4-way facing (`north,south,west,east`).
+pub const MEK_PROP_FACING: str = "facing"
+
+/// Canonical `TBL_STATE_PROP` name for full 6-way facing (`down,up,north,south,west,east`).
+pub const MEK_PROP_FACING_6: str = "facing_6"
+
+/// Canonical `TBL_STATE_PROP` name for boolean waterlogging (`false,true`).
+pub const MEK_PROP_WATERLOGGED: str = "waterlogged"
+
+/// Canonical `TBL_STATE_PROP` name for the 5-level tier enum (`basic..creative`).
+pub const MEK_PROP_TIER: str = "tier"
+
 /// Catalog fluid index for `mekanismgenerators:bioethanol` (extends `chemicals.blood` `3..=23`).
 pub const FLUID_DEF_BIOETHANOL: u16 = 24u16
+
+/// Packed `0xRRGGBBFF` fluid tint color for `mekanismgenerators:bioethanol`.
+priv const MD_COLOR_BIOETHANOL: u32 = 0xCECE2DFFu32
 
 /// Deterministic block ID for `mekanism:osmium_ore` (also used as its Silk Touch drop ID).
 pub const BLK_ID_OSMIUM_ORE: u32 = 1u32
@@ -260,6 +284,41 @@ priv fn md_tier_color(tier_idx: u8) -> u32 {
     }
 }
 
+/// Returns the `MCNT` `id_hash` for Mekanism block-state property `prop_name`.
+@budget(max_heap_allocs: 0)
+pub fn mek_state_prop_hash(prop_name: str) -> u64 {
+    content.id_hash(MEK_NS, prop_name)
+}
+
+/// Returns the bright LED accent color (`0xRRGGBBFF`) for `tier`.
+@budget(max_heap_allocs: 0)
+pub fn tier_led_rgba(tier: Tier) -> u32 {
+    match tier {
+        .Basic => 0x55FF55FFu32
+        .Advanced => 0xFF5555FFu32
+        .Elite => 0x55FFFFFFu32
+        .Ultimate => 0xFF55FFFFu32
+        .Creative => 0xFFAA00FFu32
+    }
+}
+
+priv fn md_collect_state_prop_hashes(state_bits: u16, mut out: Vec<u64>) {
+    if (state_bits & content.STATE_ACTIVE) != 0u16 {
+        out.push(mek_state_prop_hash(MEK_PROP_ACTIVE))
+    }
+    if (state_bits & content.STATE_FACING_6) != 0u16 {
+        out.push(mek_state_prop_hash(MEK_PROP_FACING_6))
+    } else if (state_bits & content.STATE_FACING) != 0u16 {
+        out.push(mek_state_prop_hash(MEK_PROP_FACING))
+    }
+    if (state_bits & content.STATE_WATERLOGGED) != 0u16 {
+        out.push(mek_state_prop_hash(MEK_PROP_WATERLOGGED))
+    }
+    if (state_bits & content.STATE_TIER) != 0u16 {
+        out.push(mek_state_prop_hash(MEK_PROP_TIER))
+    }
+}
+
 priv fn md_add_placeable_block(
     mut b: content.ContentPackBuilder,
     mut st: MdState,
@@ -273,11 +332,20 @@ priv fn md_add_placeable_block(
     let bid: u32 = st.next_block_id
     st.next_block_id += 1u32
     let bd: content.BlockDef = def
+    if (bd.state_bits & content.STATE_WATERLOGGED) != 0u16 {
+        bd.flags = bd.flags | content.BLK_WATERLOGGABLE
+    }
     bd.model_id = bid
     if bd.loot_table_id == LOOT_NONE {
         bd.loot_table_id = bid
     }
-    content.ContentPackBuilder.add_block(mut b, ns, path, bd)
+    let prop_hashes: Vec<u64> = Vec.with_capacity<u64>(5u64)
+    md_collect_state_prop_hashes(bd.state_bits, mut prop_hashes)
+    if prop_hashes.len() > 0u64 {
+        content.ContentPackBuilder.add_block_with_state_props(mut b, ns, path, bd, prop_hashes.view_of())
+    } else {
+        content.ContentPackBuilder.add_block(mut b, ns, path, bd)
+    }
     let id: content.ItemDef = md_base_item(max_stack, rarity, content.ITEM_BLOCK_ITEM, md_tab_for_ns(ns), bid)
     id.block_id = bid
     id.energy_cap = energy_cap
@@ -374,6 +442,18 @@ priv fn md_multiblock_part(hardness: f32, blast_res: f32, map_color: u32, extra_
     if (extra_flags & content.BLK_SUB_BOX_SHAPE) != 0u32 {
         return md_apply_custom_shape(bd)
     }
+    bd
+}
+
+priv fn md_multiblock_part_state(
+    hardness: f32,
+    blast_res: f32,
+    map_color: u32,
+    extra_flags: u32,
+    state_bits: u16
+) -> content.BlockDef {
+    let bd: content.BlockDef = md_multiblock_part(hardness, blast_res, map_color, extra_flags)
+    bd.state_bits = state_bits
     bd
 }
 
@@ -500,6 +580,20 @@ pub fn fluid_registry_id(fluid_id: u16) -> Option<(str, str)> {
     }
 }
 
+/// Returns the packed `0xRRGGBBFF` tint RGBA for Mekanism fluid ID `fluid_id` (`3..=24`).
+pub fn fluid_tint_rgba(fluid_id: u16) -> Option<u32> {
+    if fluid_id == FLUID_DEF_BIOETHANOL {
+        return .Some(MD_COLOR_BIOETHANOL)
+    }
+    if fluid_id < 3u16 || fluid_id > 23u16 {
+        return .None
+    }
+    match lookup_fluid(fluid_id) {
+        .Some(fm) => .Some(fm.color_rgba)
+        .None => .None
+    }
+}
+
 priv fn md_chem_kind(flags: u8) -> u8 {
     if (flags & CHEM_FLAG_INFUSE) != 0u8 {
         content.CHEM_INFUSE
@@ -599,7 +693,7 @@ priv fn md_register_transmitters(mut b: content.ContentPackBuilder, mut st: MdSt
             let bd: content.BlockDef = md_solid_block(1.0f32, 6.0f32, 0u8, md_tier_color(t))
             bd.render_layer = content.RENDER_CUTOUT
             bd.flags = tx_flags
-            bd.state_bits = content.STATE_TIER
+            bd.state_bits = content.STATE_WATERLOGGED | content.STATE_TIER
             let _id: u32 = md_add_placeable_block(mut b, mut st, MEK_NS, path, bd, md_tier_rarity(t), 64u16, 0u64)
             t += 1u8
         }
@@ -608,11 +702,31 @@ priv fn md_register_transmitters(mut b: content.ContentPackBuilder, mut st: MdSt
     let rest: content.BlockDef = md_solid_block(1.0f32, 6.0f32, 0u8, 0x9999AAFFu32)
     rest.render_layer = content.RENDER_CUTOUT
     rest.flags = tx_flags
+    rest.state_bits = content.STATE_WATERLOGGED
     let _r1: u32 = md_add_placeable_block(mut b, mut st, MEK_NS, "restrictive_transporter", rest, content.RARITY_COMMON, 64u16, 0u64)
     let div: content.BlockDef = md_solid_block(1.0f32, 6.0f32, 0u8, 0xCC4444FFu32)
     div.render_layer = content.RENDER_CUTOUT
     div.flags = tx_flags
+    div.state_bits = content.STATE_WATERLOGGED
     let _r2: u32 = md_add_placeable_block(mut b, mut st, MEK_NS, "diversion_transporter", div, content.RARITY_COMMON, 64u16, 0u64)
+}
+
+priv fn md_add_machine_with_state(
+    mut b: content.ContentPackBuilder,
+    mut st: MdState,
+    ns: str,
+    path: str,
+    energy_cap: u64,
+    rarity: u8,
+    extra_flags: u32,
+    state_bits: u16
+) -> u32 {
+    let bd: content.BlockDef = md_machine_block(MD_COLOR_STEEL, state_bits)
+    bd.flags = bd.flags | extra_flags
+    if (extra_flags & content.BLK_SUB_BOX_SHAPE) != 0u32 {
+        bd = md_apply_custom_shape(bd)
+    }
+    md_add_placeable_block(mut b, mut st, ns, path, bd, rarity, 64u16, energy_cap)
 }
 
 priv fn md_add_machine(
@@ -624,12 +738,19 @@ priv fn md_add_machine(
     rarity: u8,
     extra_flags: u32
 ) -> u32 {
-    let bd: content.BlockDef = md_machine_block(MD_COLOR_STEEL, content.STATE_FACING | content.STATE_LIT)
-    bd.flags = bd.flags | extra_flags
-    if (extra_flags & content.BLK_SUB_BOX_SHAPE) != 0u32 {
-        bd = md_apply_custom_shape(bd)
-    }
-    md_add_placeable_block(mut b, mut st, ns, path, bd, rarity, 64u16, energy_cap)
+    md_add_machine_with_state(mut b, mut st, ns, path, energy_cap, rarity, extra_flags, content.STATE_FACING | content.STATE_ACTIVE)
+}
+
+priv fn md_add_machine_6(
+    mut b: content.ContentPackBuilder,
+    mut st: MdState,
+    ns: str,
+    path: str,
+    energy_cap: u64,
+    rarity: u8,
+    extra_flags: u32
+) -> u32 {
+    md_add_machine_with_state(mut b, mut st, ns, path, energy_cap, rarity, extra_flags, content.STATE_FACING_6 | content.STATE_ACTIVE)
 }
 
 priv fn md_factory_base_kind(type_idx: u8) -> MekMachineKind {
@@ -676,13 +797,13 @@ priv fn md_register_machines_and_factories(mut b: content.ContentPackBuilder, mu
     let _u3: u32 = md_add_machine(mut b, mut st, MEK_NS, "resistive_heater", 400_000u64, content.RARITY_COMMON, content.BLK_SUB_BOX_SHAPE)
     let _u4: u32 = md_add_machine(mut b, mut st, MEK_NS, "fuelwood_heater", 0u64, content.RARITY_COMMON, 0u32)
     let _u5: u32 = md_add_machine(mut b, mut st, MEK_NS, "digital_miner", MINER_BASE_CAP_FE.to_u64(), content.RARITY_EPIC, content.BLK_SUB_BOX_SHAPE)
-    let _u6: u32 = md_add_machine(mut b, mut st, MEK_NS, "logistical_sorter", 0u64, content.RARITY_COMMON, content.BLK_SUB_BOX_SHAPE)
+    let _u6: u32 = md_add_machine_6(mut b, mut st, MEK_NS, "logistical_sorter", 0u64, content.RARITY_COMMON, content.BLK_SUB_BOX_SHAPE)
     let _u7: u32 = md_add_machine(mut b, mut st, MEK_NS, "teleporter", 2_000_000u64, content.RARITY_RARE, 0u32)
     let _u8: u32 = md_add_placeable_block(mut b, mut st, MEK_NS, "teleporter_frame", md_solid_block(5.0f32, 24.0f32, 3u8, MD_COLOR_OBSIDIAN), content.RARITY_RARE, 64u16, 0u64)
-    let _u9: u32 = md_add_machine(mut b, mut st, MEK_NS, "quantum_entangloporter", 1_000_000u64, content.RARITY_EPIC, content.BLK_SUB_BOX_SHAPE)
-    let _u10: u32 = md_add_machine(mut b, mut st, MEK_NS, "laser", 800_000u64, content.RARITY_RARE, content.BLK_SUB_BOX_SHAPE)
-    let _u11: u32 = md_add_machine(mut b, mut st, MEK_NS, "laser_amplifier", 2_000_000_000u64, content.RARITY_RARE, content.BLK_SUB_BOX_SHAPE | content.BLK_EMITS_REDSTONE)
-    let _u12: u32 = md_add_machine(mut b, mut st, MEK_NS, "laser_tractor_beam", 2_000_000_000u64, content.RARITY_RARE, 0u32)
+    let _u9: u32 = md_add_machine_6(mut b, mut st, MEK_NS, "quantum_entangloporter", 1_000_000u64, content.RARITY_EPIC, content.BLK_SUB_BOX_SHAPE)
+    let _u10: u32 = md_add_machine_6(mut b, mut st, MEK_NS, "laser", 800_000u64, content.RARITY_RARE, content.BLK_SUB_BOX_SHAPE)
+    let _u11: u32 = md_add_machine_6(mut b, mut st, MEK_NS, "laser_amplifier", 2_000_000_000u64, content.RARITY_RARE, content.BLK_SUB_BOX_SHAPE | content.BLK_EMITS_REDSTONE)
+    let _u12: u32 = md_add_machine_6(mut b, mut st, MEK_NS, "laser_tractor_beam", 2_000_000_000u64, content.RARITY_RARE, 0u32)
     let _u13: u32 = md_add_machine(mut b, mut st, MEK_NS, "chargepad", 800_000u64, content.RARITY_COMMON, content.BLK_SUB_BOX_SHAPE)
     let _u14: u32 = md_add_machine(mut b, mut st, MEK_NS, "modification_station", 16_000u64, content.RARITY_RARE, content.BLK_SUB_BOX_SHAPE)
     let _u15: u32 = md_add_machine(mut b, mut st, MEK_NS, "formulaic_assemblicator", 16_000u64, content.RARITY_COMMON, 0u32)
@@ -695,25 +816,26 @@ priv fn md_register_machines_and_factories(mut b: content.ContentPackBuilder, mu
     let _u22: u32 = md_add_machine(mut b, mut st, MEK_NS, "antiprotonic_nucleosynthesizer", 400_000_000u64, content.RARITY_EPIC, content.BLK_SUB_BOX_SHAPE)
     let _u23: u32 = md_add_machine(mut b, mut st, MEK_NS, "dimensional_stabilizer", 160_000u64, content.RARITY_EPIC, 0u32)
     let _u24: u32 = md_add_machine(mut b, mut st, MEK_NS, "security_desk", 0u64, content.RARITY_RARE, content.BLK_SUB_BOX_SHAPE)
-    let _u25: u32 = md_add_machine(mut b, mut st, MEK_NS, "industrial_alarm", 0u64, content.RARITY_COMMON, content.BLK_SUB_BOX_SHAPE)
+    let _u25: u32 = md_add_machine_6(mut b, mut st, MEK_NS, "industrial_alarm", 0u64, content.RARITY_COMMON, content.BLK_SUB_BOX_SHAPE)
     let cbox: content.BlockDef = md_solid_block(0.5f32, 0.5f32, 0u8, 0xA88052FFu32)
     cbox.tool_kind_mask = content.TOOL_AXE
     cbox.flags = content.BLK_OPAQUE | content.BLK_TICKLESS
     let _u26: u32 = md_add_placeable_block(mut b, mut st, MEK_NS, "cardboard_box", cbox, content.RARITY_COMMON, 16u16, 0u64)
     let barrel: content.BlockDef = md_solid_block(3.5f32, 9.0f32, 2u8, 0xD4B82CFFu32)
     barrel.render_layer = content.RENDER_CUTOUT
+    barrel.state_bits = content.STATE_FACING
     let _u27: u32 = md_add_placeable_block(mut b, mut st, MEK_NS, "radioactive_waste_barrel", barrel, content.RARITY_UNCOMMON, 64u16, 0u64)
-    let pbarrel: content.BlockDef = md_machine_block(MD_COLOR_STEEL, content.STATE_FACING | content.STATE_OPEN)
-    let pchest: content.BlockDef = md_apply_custom_shape(pbarrel)
+    let pchest: content.BlockDef = md_apply_custom_shape(md_machine_block(MD_COLOR_STEEL, content.STATE_FACING | content.STATE_OPEN))
+    let pbarrel: content.BlockDef = md_machine_block(MD_COLOR_STEEL, content.STATE_FACING_6 | content.STATE_OPEN)
     let _u28: u32 = md_add_placeable_block(mut b, mut st, MEK_NS, "personal_chest", pchest, content.RARITY_COMMON, 64u16, 0u64)
     let _u29: u32 = md_add_placeable_block(mut b, mut st, MEK_NS, "personal_barrel", pbarrel, content.RARITY_COMMON, 64u16, 0u64)
     let _u30: u32 = md_add_placeable_block(mut b, mut st, MEK_NS, "steel_casing", md_solid_block(5.0f32, 9.0f32, 2u8, MD_COLOR_STEEL), content.RARITY_COMMON, 64u16, 0u64)
     let _u31: u32 = md_add_placeable_block(mut b, mut st, MEK_NS, "structural_glass", md_glass_block(), content.RARITY_COMMON, 64u16, 0u64)
     let _u32: u32 = md_add_machine(mut b, mut st, MEK_NS, "qio_drive_array", 0u64, content.RARITY_EPIC, content.BLK_SUB_BOX_SHAPE)
-    let _u33: u32 = md_add_machine(mut b, mut st, MEK_NS, "qio_dashboard", 0u64, content.RARITY_RARE, content.BLK_SUB_BOX_SHAPE)
-    let _u34: u32 = md_add_machine(mut b, mut st, MEK_NS, "qio_importer", 0u64, content.RARITY_RARE, content.BLK_SUB_BOX_SHAPE)
-    let _u35: u32 = md_add_machine(mut b, mut st, MEK_NS, "qio_exporter", 0u64, content.RARITY_RARE, content.BLK_SUB_BOX_SHAPE)
-    let _u36: u32 = md_add_machine(mut b, mut st, MEK_NS, "qio_redstone_adapter", 0u64, content.RARITY_RARE, content.BLK_SUB_BOX_SHAPE | content.BLK_EMITS_REDSTONE)
+    let _u33: u32 = md_add_machine_6(mut b, mut st, MEK_NS, "qio_dashboard", 0u64, content.RARITY_RARE, content.BLK_SUB_BOX_SHAPE)
+    let _u34: u32 = md_add_machine_6(mut b, mut st, MEK_NS, "qio_importer", 0u64, content.RARITY_RARE, content.BLK_SUB_BOX_SHAPE)
+    let _u35: u32 = md_add_machine_6(mut b, mut st, MEK_NS, "qio_exporter", 0u64, content.RARITY_RARE, content.BLK_SUB_BOX_SHAPE)
+    let _u36: u32 = md_add_machine_6(mut b, mut st, MEK_NS, "qio_redstone_adapter", 0u64, content.RARITY_RARE, content.BLK_SUB_BOX_SHAPE | content.BLK_EMITS_REDSTONE)
 
     // 4 factory tiers x 9 types = 36 factory blocks.
     let ti: u8 = 0u8
@@ -729,7 +851,7 @@ priv fn md_register_machines_and_factories(mut b: content.ContentPackBuilder, mu
             let suffix: str = md_join2(factory_type_name(ftype), "_factory")
             let path: str = md_join2(prefix, suffix)
             let base_cap: u64 = machine_base_energy_cap(md_factory_base_kind(ftype)).to_u64()
-            let bd: content.BlockDef = md_machine_block(md_tier_color(ti), content.STATE_FACING | content.STATE_LIT | content.STATE_TIER)
+            let bd: content.BlockDef = md_machine_block(md_tier_color(ti), content.STATE_FACING | content.STATE_ACTIVE | content.STATE_TIER)
             let _fid: u32 = md_add_placeable_block(mut b, mut st, MEK_NS, path, bd, md_tier_rarity(ti), 64u16, base_cap * lanes)
             ftype += 1u8
         }
@@ -748,22 +870,26 @@ priv fn md_register_storage_blocks(mut b: content.ContentPackBuilder, mut st: Md
             .None => .Creative
         }
         let cube_cap: u64 = energy_cube_cap(tier_enum).to_u64()
-        let cube_bd: content.BlockDef = md_apply_custom_shape(md_machine_block(col, content.STATE_FACING | content.STATE_LIT | content.STATE_TIER))
+        let cube_bd: content.BlockDef = md_apply_custom_shape(md_machine_block(col, content.STATE_FACING_6 | content.STATE_ACTIVE | content.STATE_TIER | content.STATE_WATERLOGGED))
         if ti == 4u8 {
             cube_bd.blast_res = 3_600_000.0f32
         }
         let _ec: u32 = md_add_placeable_block(mut b, mut st, MEK_NS, md_join2(tn, "_energy_cube"), cube_bd, rar, 64u16, cube_cap)
 
-        let tank_bd: content.BlockDef = md_machine_block(col, content.STATE_TIER)
-        tank_bd.render_layer = content.RENDER_CUTOUT
-        tank_bd.flags = content.BLK_REQUIRES_TOOL | content.BLK_TICKLESS | content.BLK_SUB_BOX_SHAPE
+        let ftank_bd: content.BlockDef = md_machine_block(col, content.STATE_ACTIVE | content.STATE_TIER | content.STATE_WATERLOGGED)
+        ftank_bd.render_layer = content.RENDER_CUTOUT
+        ftank_bd.flags = content.BLK_REQUIRES_TOOL | content.BLK_TICKLESS | content.BLK_SUB_BOX_SHAPE | content.BLK_WATERLOGGABLE
+        let ctank_bd: content.BlockDef = md_machine_block(col, content.STATE_FACING | content.STATE_ACTIVE | content.STATE_TIER)
+        ctank_bd.render_layer = content.RENDER_CUTOUT
+        ctank_bd.flags = content.BLK_REQUIRES_TOOL | content.BLK_TICKLESS | content.BLK_SUB_BOX_SHAPE
         if ti == 4u8 {
-            tank_bd.blast_res = 3_600_000.0f32
+            ftank_bd.blast_res = 3_600_000.0f32
+            ctank_bd.blast_res = 3_600_000.0f32
         }
-        let _ft: u32 = md_add_placeable_block(mut b, mut st, MEK_NS, md_join2(tn, "_fluid_tank"), tank_bd, rar, 64u16, 0u64)
-        let _ct: u32 = md_add_placeable_block(mut b, mut st, MEK_NS, md_join2(tn, "_chemical_tank"), tank_bd, rar, 64u16, 0u64)
+        let _ft: u32 = md_add_placeable_block(mut b, mut st, MEK_NS, md_join2(tn, "_fluid_tank"), ftank_bd, rar, 64u16, 0u64)
+        let _ct: u32 = md_add_placeable_block(mut b, mut st, MEK_NS, md_join2(tn, "_chemical_tank"), ctank_bd, rar, 64u16, 0u64)
 
-        let bin_bd: content.BlockDef = md_machine_block(col, content.STATE_FACING | content.STATE_TIER)
+        let bin_bd: content.BlockDef = md_machine_block(col, content.STATE_FACING | content.STATE_ACTIVE | content.STATE_TIER)
         if ti == 4u8 {
             bin_bd.blast_res = 3_600_000.0f32
         }
@@ -774,38 +900,38 @@ priv fn md_register_storage_blocks(mut b: content.ContentPackBuilder, mut st: Md
 
 priv fn md_register_multiblocks_and_generators(mut b: content.ContentPackBuilder, mut st: MdState) {
     // 1. Dynamic Tank (2).
-    let _dt1: u32 = md_add_placeable_block(mut b, mut st, MEK_NS, "dynamic_tank", md_multiblock_part(5.0f32, 9.0f32, MD_COLOR_STEEL, 0u32), content.RARITY_COMMON, 64u16, 0u64)
-    let _dt2: u32 = md_add_placeable_block(mut b, mut st, MEK_NS, "dynamic_valve", md_multiblock_part(5.0f32, 9.0f32, MD_COLOR_STEEL, 0u32), content.RARITY_COMMON, 64u16, 0u64)
+    let _dt1: u32 = md_add_placeable_block(mut b, mut st, MEK_NS, "dynamic_tank", md_multiblock_part_state(5.0f32, 9.0f32, MD_COLOR_STEEL, 0u32, content.STATE_ACTIVE), content.RARITY_COMMON, 64u16, 0u64)
+    let _dt2: u32 = md_add_placeable_block(mut b, mut st, MEK_NS, "dynamic_valve", md_multiblock_part_state(5.0f32, 9.0f32, MD_COLOR_STEEL, 0u32, content.STATE_ACTIVE), content.RARITY_COMMON, 64u16, 0u64)
 
     // 2. Thermal Evaporation Plant (3).
-    let _ev1: u32 = md_add_placeable_block(mut b, mut st, MEK_NS, "thermal_evaporation_block", md_multiblock_part(5.0f32, 9.0f32, MD_COLOR_COPPER_EVAP, 0u32), content.RARITY_COMMON, 64u16, 0u64)
-    let _ev2: u32 = md_add_placeable_block(mut b, mut st, MEK_NS, "thermal_evaporation_valve", md_multiblock_part(5.0f32, 9.0f32, MD_COLOR_COPPER_EVAP, 0u32), content.RARITY_COMMON, 64u16, 0u64)
-    let evc: content.BlockDef = md_machine_block(MD_COLOR_COPPER_EVAP, content.STATE_FACING | content.STATE_LIT)
+    let _ev1: u32 = md_add_placeable_block(mut b, mut st, MEK_NS, "thermal_evaporation_block", md_multiblock_part_state(5.0f32, 9.0f32, MD_COLOR_COPPER_EVAP, 0u32, content.STATE_ACTIVE), content.RARITY_COMMON, 64u16, 0u64)
+    let _ev2: u32 = md_add_placeable_block(mut b, mut st, MEK_NS, "thermal_evaporation_valve", md_multiblock_part_state(5.0f32, 9.0f32, MD_COLOR_COPPER_EVAP, 0u32, content.STATE_ACTIVE), content.RARITY_COMMON, 64u16, 0u64)
+    let evc: content.BlockDef = md_machine_block(MD_COLOR_COPPER_EVAP, content.STATE_FACING | content.STATE_ACTIVE)
     let _ev3: u32 = md_add_placeable_block(mut b, mut st, MEK_NS, "thermal_evaporation_controller", evc, content.RARITY_COMMON, 64u16, 0u64)
 
     // 3. Induction Matrix (10).
-    let _im1: u32 = md_add_placeable_block(mut b, mut st, MEK_NS, "induction_casing", md_multiblock_part(5.0f32, 16.0f32, MD_COLOR_STEEL, 0u32), content.RARITY_UNCOMMON, 64u16, 0u64)
-    let _im2: u32 = md_add_placeable_block(mut b, mut st, MEK_NS, "induction_port", md_multiblock_part(5.0f32, 16.0f32, MD_COLOR_STEEL, 0u32), content.RARITY_UNCOMMON, 64u16, 0u64)
+    let _im1: u32 = md_add_placeable_block(mut b, mut st, MEK_NS, "induction_casing", md_multiblock_part_state(5.0f32, 16.0f32, MD_COLOR_STEEL, 0u32, content.STATE_ACTIVE), content.RARITY_UNCOMMON, 64u16, 0u64)
+    let _im2: u32 = md_add_placeable_block(mut b, mut st, MEK_NS, "induction_port", md_multiblock_part_state(5.0f32, 16.0f32, MD_COLOR_STEEL, 0u32, content.STATE_ACTIVE), content.RARITY_UNCOMMON, 64u16, 0u64)
     let ti: u8 = 0u8
     while ti < 4u8 {
         let tn: str = tier_name(ti)
         let rar: u8 = md_tier_rarity(ti)
         let col: u32 = md_tier_color(ti)
-        let _ic: u32 = md_add_placeable_block(mut b, mut st, MEK_NS, md_join2(tn, "_induction_cell"), md_multiblock_part(5.0f32, 16.0f32, col, 0u32), rar, 64u16, 0u64)
-        let _ip: u32 = md_add_placeable_block(mut b, mut st, MEK_NS, md_join2(tn, "_induction_provider"), md_multiblock_part(5.0f32, 16.0f32, col, 0u32), rar, 64u16, 0u64)
+        let _ic: u32 = md_add_placeable_block(mut b, mut st, MEK_NS, md_join2(tn, "_induction_cell"), md_multiblock_part_state(5.0f32, 16.0f32, col, 0u32, content.STATE_TIER), rar, 64u16, 0u64)
+        let _ip: u32 = md_add_placeable_block(mut b, mut st, MEK_NS, md_join2(tn, "_induction_provider"), md_multiblock_part_state(5.0f32, 16.0f32, col, 0u32, content.STATE_TIER), rar, 64u16, 0u64)
         ti += 1u8
     }
 
     // 4. Thermoelectric Boiler (4).
-    let _tb1: u32 = md_add_placeable_block(mut b, mut st, MEK_NS, "boiler_casing", md_multiblock_part(5.0f32, 16.0f32, MD_COLOR_STEEL, 0u32), content.RARITY_COMMON, 64u16, 0u64)
-    let _tb2: u32 = md_add_placeable_block(mut b, mut st, MEK_NS, "boiler_valve", md_multiblock_part(5.0f32, 16.0f32, MD_COLOR_STEEL, 0u32), content.RARITY_COMMON, 64u16, 0u64)
+    let _tb1: u32 = md_add_placeable_block(mut b, mut st, MEK_NS, "boiler_casing", md_multiblock_part_state(5.0f32, 16.0f32, MD_COLOR_STEEL, 0u32, content.STATE_ACTIVE), content.RARITY_COMMON, 64u16, 0u64)
+    let _tb2: u32 = md_add_placeable_block(mut b, mut st, MEK_NS, "boiler_valve", md_multiblock_part_state(5.0f32, 16.0f32, MD_COLOR_STEEL, 0u32, content.STATE_ACTIVE), content.RARITY_COMMON, 64u16, 0u64)
     let _tb3: u32 = md_add_placeable_block(mut b, mut st, MEK_NS, "pressure_disperser", md_multiblock_part(5.0f32, 12.0f32, MD_COLOR_STEEL, 0u32), content.RARITY_COMMON, 64u16, 0u64)
-    let _tb4: u32 = md_add_placeable_block(mut b, mut st, MEK_NS, "superheating_element", md_multiblock_part(5.0f32, 12.0f32, 0xD45A2AFFu32, 0u32), content.RARITY_UNCOMMON, 64u16, 0u64)
+    let _tb4: u32 = md_add_placeable_block(mut b, mut st, MEK_NS, "superheating_element", md_multiblock_part_state(5.0f32, 12.0f32, 0xD45A2AFFu32, 0u32, content.STATE_ACTIVE), content.RARITY_UNCOMMON, 64u16, 0u64)
 
     // 5. Supercritical Phase Shifter (SPS) (3).
-    let _sp1: u32 = md_add_placeable_block(mut b, mut st, MEK_NS, "sps_casing", md_multiblock_part(50.0f32, 2400.0f32, MD_COLOR_SPS, 0u32), content.RARITY_EPIC, 64u16, 0u64)
-    let _sp2: u32 = md_add_placeable_block(mut b, mut st, MEK_NS, "sps_port", md_multiblock_part(50.0f32, 2400.0f32, MD_COLOR_SPS, 0u32), content.RARITY_EPIC, 64u16, 0u64)
-    let _sp3: u32 = md_add_placeable_block(mut b, mut st, MEK_NS, "supercharged_coil", md_multiblock_part(15.0f32, 600.0f32, 0xA464B3FFu32, content.BLK_SUB_BOX_SHAPE), content.RARITY_EPIC, 64u16, 0u64)
+    let _sp1: u32 = md_add_placeable_block(mut b, mut st, MEK_NS, "sps_casing", md_multiblock_part_state(50.0f32, 2400.0f32, MD_COLOR_SPS, 0u32, content.STATE_ACTIVE), content.RARITY_EPIC, 64u16, 0u64)
+    let _sp2: u32 = md_add_placeable_block(mut b, mut st, MEK_NS, "sps_port", md_multiblock_part_state(50.0f32, 2400.0f32, MD_COLOR_SPS, 0u32, content.STATE_ACTIVE), content.RARITY_EPIC, 64u16, 0u64)
+    let _sp3: u32 = md_add_placeable_block(mut b, mut st, MEK_NS, "supercharged_coil", md_multiblock_part_state(15.0f32, 600.0f32, 0xA464B3FFu32, content.BLK_SUB_BOX_SHAPE, content.STATE_FACING_6 | content.STATE_ACTIVE), content.RARITY_EPIC, 64u16, 0u64)
 
     // Standalone generators (`mekanismgenerators`, 6).
     st.icon_gen = md_add_machine(mut b, mut st, MEKGEN_NS, "heat_generator", machine_base_energy_cap(.HeatGen).to_u64(), content.RARITY_COMMON, content.BLK_SUB_BOX_SHAPE)
@@ -816,34 +942,36 @@ priv fn md_register_multiblocks_and_generators(mut b: content.ContentPackBuilder
     let _g6: u32 = md_add_machine(mut b, mut st, MEKGEN_NS, "gas_burning_generator", machine_base_energy_cap(.GasBurningGen).to_u64(), content.RARITY_UNCOMMON, content.BLK_SUB_BOX_SHAPE)
 
     // 6. Industrial Turbine (`mekanismgenerators`, 7).
-    let _it1: u32 = md_add_placeable_block(mut b, mut st, MEKGEN_NS, "turbine_casing", md_multiblock_part(5.0f32, 16.0f32, MD_COLOR_STEEL, 0u32), content.RARITY_COMMON, 64u16, 0u64)
-    let _it2: u32 = md_add_placeable_block(mut b, mut st, MEKGEN_NS, "turbine_valve", md_multiblock_part(5.0f32, 16.0f32, MD_COLOR_STEEL, 0u32), content.RARITY_COMMON, 64u16, 0u64)
-    let _it3: u32 = md_add_placeable_block(mut b, mut st, MEKGEN_NS, "turbine_vent", md_multiblock_part(5.0f32, 16.0f32, MD_COLOR_STEEL, 0u32), content.RARITY_COMMON, 64u16, 0u64)
-    let rotor: content.BlockDef = md_multiblock_part(5.0f32, 12.0f32, MD_COLOR_STEEL, content.BLK_SUB_BOX_SHAPE)
+    let _it1: u32 = md_add_placeable_block(mut b, mut st, MEKGEN_NS, "turbine_casing", md_multiblock_part_state(5.0f32, 16.0f32, MD_COLOR_STEEL, 0u32, content.STATE_ACTIVE), content.RARITY_COMMON, 64u16, 0u64)
+    let _it2: u32 = md_add_placeable_block(mut b, mut st, MEKGEN_NS, "turbine_valve", md_multiblock_part_state(5.0f32, 16.0f32, MD_COLOR_STEEL, 0u32, content.STATE_ACTIVE), content.RARITY_COMMON, 64u16, 0u64)
+    let _it3: u32 = md_add_placeable_block(mut b, mut st, MEKGEN_NS, "turbine_vent", md_multiblock_part_state(5.0f32, 16.0f32, MD_COLOR_STEEL, 0u32, content.STATE_ACTIVE), content.RARITY_COMMON, 64u16, 0u64)
+    let rotor: content.BlockDef = md_multiblock_part_state(5.0f32, 12.0f32, MD_COLOR_STEEL, content.BLK_SUB_BOX_SHAPE, content.STATE_WATERLOGGED)
     rotor.render_layer = content.RENDER_CUTOUT
     let _it4: u32 = md_add_placeable_block(mut b, mut st, MEKGEN_NS, "turbine_rotor", rotor, content.RARITY_COMMON, 64u16, 0u64)
     let _it5: u32 = md_add_placeable_block(mut b, mut st, MEKGEN_NS, "rotational_complex", md_multiblock_part(5.0f32, 16.0f32, MD_COLOR_STEEL, 0u32), content.RARITY_UNCOMMON, 64u16, 0u64)
-    let _it6: u32 = md_add_placeable_block(mut b, mut st, MEKGEN_NS, "electromagnetic_coil", md_multiblock_part(5.0f32, 16.0f32, MD_COLOR_GLOWSTONE, 0u32), content.RARITY_UNCOMMON, 64u16, 0u64)
+    let _it6: u32 = md_add_placeable_block(mut b, mut st, MEKGEN_NS, "electromagnetic_coil", md_multiblock_part_state(5.0f32, 16.0f32, MD_COLOR_GLOWSTONE, 0u32, content.STATE_ACTIVE), content.RARITY_UNCOMMON, 64u16, 0u64)
     let _it7: u32 = md_add_placeable_block(mut b, mut st, MEKGEN_NS, "saturating_condenser", md_multiblock_part(5.0f32, 16.0f32, MD_COLOR_STEEL, 0u32), content.RARITY_COMMON, 64u16, 0u64)
 
     // 7. Fission Reactor (`mekanismgenerators`, 5).
-    let _fi1: u32 = md_add_placeable_block(mut b, mut st, MEKGEN_NS, "fission_reactor_casing", md_multiblock_part(10.0f32, 60.0f32, MD_COLOR_REACTOR, 0u32), content.RARITY_RARE, 64u16, 0u64)
-    let _fi2: u32 = md_add_placeable_block(mut b, mut st, MEKGEN_NS, "fission_reactor_port", md_multiblock_part(10.0f32, 60.0f32, MD_COLOR_REACTOR, 0u32), content.RARITY_RARE, 64u16, 0u64)
-    let _fi3: u32 = md_add_placeable_block(mut b, mut st, MEKGEN_NS, "fission_reactor_logic_adapter", md_multiblock_part(10.0f32, 60.0f32, MD_COLOR_REACTOR, content.BLK_EMITS_REDSTONE), content.RARITY_RARE, 64u16, 0u64)
-    let fasm: content.BlockDef = md_multiblock_part(10.0f32, 60.0f32, MD_COLOR_URANIUM, content.BLK_SUB_BOX_SHAPE)
+    let _fi1: u32 = md_add_placeable_block(mut b, mut st, MEKGEN_NS, "fission_reactor_casing", md_multiblock_part_state(10.0f32, 60.0f32, MD_COLOR_REACTOR, 0u32, content.STATE_ACTIVE), content.RARITY_RARE, 64u16, 0u64)
+    let _fi2: u32 = md_add_placeable_block(mut b, mut st, MEKGEN_NS, "fission_reactor_port", md_multiblock_part_state(10.0f32, 60.0f32, MD_COLOR_REACTOR, 0u32, content.STATE_ACTIVE), content.RARITY_RARE, 64u16, 0u64)
+    let _fi3: u32 = md_add_placeable_block(mut b, mut st, MEKGEN_NS, "fission_reactor_logic_adapter", md_multiblock_part_state(10.0f32, 60.0f32, MD_COLOR_REACTOR, content.BLK_EMITS_REDSTONE, content.STATE_ACTIVE), content.RARITY_RARE, 64u16, 0u64)
+    let fasm: content.BlockDef = md_multiblock_part_state(10.0f32, 60.0f32, MD_COLOR_URANIUM, content.BLK_SUB_BOX_SHAPE, content.STATE_WATERLOGGED)
     fasm.render_layer = content.RENDER_CUTOUT
     let _fi4: u32 = md_add_placeable_block(mut b, mut st, MEKGEN_NS, "fission_fuel_assembly", fasm, content.RARITY_RARE, 64u16, 0u64)
-    let _fi5: u32 = md_add_placeable_block(mut b, mut st, MEKGEN_NS, "control_rod_assembly", md_multiblock_part(10.0f32, 60.0f32, MD_COLOR_REACTOR, content.BLK_SUB_BOX_SHAPE), content.RARITY_RARE, 64u16, 0u64)
+    let _fi5: u32 = md_add_placeable_block(mut b, mut st, MEKGEN_NS, "control_rod_assembly", md_multiblock_part_state(10.0f32, 60.0f32, MD_COLOR_REACTOR, content.BLK_SUB_BOX_SHAPE, content.STATE_WATERLOGGED), content.RARITY_RARE, 64u16, 0u64)
 
     // 8. Fusion Reactor (`mekanismgenerators`, 5) + shared reactor glass (1).
-    let fuc: content.BlockDef = md_machine_block(MD_COLOR_REACTOR, content.STATE_FACING | content.STATE_LIT)
+    let fuc: content.BlockDef = md_machine_block(MD_COLOR_REACTOR, content.STATE_ACTIVE)
     fuc.hardness = 15.0f32
     fuc.blast_res = 120.0f32
     let _fu1: u32 = md_add_placeable_block(mut b, mut st, MEKGEN_NS, "fusion_reactor_controller", fuc, content.RARITY_EPIC, 64u16, 0u64)
-    let _fu2: u32 = md_add_placeable_block(mut b, mut st, MEKGEN_NS, "fusion_reactor_frame", md_multiblock_part(15.0f32, 120.0f32, MD_COLOR_REACTOR, 0u32), content.RARITY_EPIC, 64u16, 0u64)
-    let _fu3: u32 = md_add_placeable_block(mut b, mut st, MEKGEN_NS, "fusion_reactor_port", md_multiblock_part(15.0f32, 120.0f32, MD_COLOR_REACTOR, 0u32), content.RARITY_EPIC, 64u16, 0u64)
-    let _fu4: u32 = md_add_placeable_block(mut b, mut st, MEKGEN_NS, "fusion_reactor_logic_adapter", md_multiblock_part(15.0f32, 120.0f32, MD_COLOR_REACTOR, content.BLK_EMITS_REDSTONE), content.RARITY_EPIC, 64u16, 0u64)
-    let _fu5: u32 = md_add_placeable_block(mut b, mut st, MEKGEN_NS, "laser_focus_matrix", md_glass_block(), content.RARITY_EPIC, 64u16, 0u64)
+    let _fu2: u32 = md_add_placeable_block(mut b, mut st, MEKGEN_NS, "fusion_reactor_frame", md_multiblock_part_state(15.0f32, 120.0f32, MD_COLOR_REACTOR, 0u32, content.STATE_ACTIVE), content.RARITY_EPIC, 64u16, 0u64)
+    let _fu3: u32 = md_add_placeable_block(mut b, mut st, MEKGEN_NS, "fusion_reactor_port", md_multiblock_part_state(15.0f32, 120.0f32, MD_COLOR_REACTOR, 0u32, content.STATE_ACTIVE), content.RARITY_EPIC, 64u16, 0u64)
+    let _fu4: u32 = md_add_placeable_block(mut b, mut st, MEKGEN_NS, "fusion_reactor_logic_adapter", md_multiblock_part_state(15.0f32, 120.0f32, MD_COLOR_REACTOR, content.BLK_EMITS_REDSTONE, content.STATE_ACTIVE), content.RARITY_EPIC, 64u16, 0u64)
+    let lfm: content.BlockDef = md_glass_block()
+    lfm.state_bits = content.STATE_ACTIVE
+    let _fu5: u32 = md_add_placeable_block(mut b, mut st, MEKGEN_NS, "laser_focus_matrix", lfm, content.RARITY_EPIC, 64u16, 0u64)
     let _rg: u32 = md_add_placeable_block(mut b, mut st, MEKGEN_NS, "reactor_glass", md_glass_block(), content.RARITY_RARE, 64u16, 0u64)
 }
 
@@ -948,7 +1076,7 @@ priv fn md_register_fluids(mut b: content.ContentPackBuilder, mut st: MdState) {
     // 22nd fluid: `mekanismgenerators:bioethanol`.
     md_add_fluid_entry(
         mut b, mut st, MEKGEN_NS, "bioethanol", seq,
-        0xCECE2DFFu32, 789i32, 1200u32, AMBIENT_TEMP_MK, 0u8, 0u32
+        MD_COLOR_BIOETHANOL, 789i32, 1200u32, AMBIENT_TEMP_MK, 0u8, 0u32
     )
 }
 
@@ -1296,20 +1424,8 @@ priv fn md_register_entities_and_meta(mut b: content.ContentPackBuilder, st: MdS
         flags: 0u16
     })
 
-    // Block-state properties (3).
-    content.ContentPackBuilder.add_state_prop(mut b, MEK_NS, "facing", "", content.StatePropSpec {
-        id_hash: 0u64
-        name_off: 0u32
-        name_len: 0u32
-        values_off: 0u32
-        values_len: 0u32
-        kind: content.PROP_DIR
-        bit_width: 3u8
-        value_count: 6u16
-        min_val: 0i16
-        default_val: 0u16
-    })
-    content.ContentPackBuilder.add_state_prop(mut b, MEK_NS, "active", "", content.StatePropSpec {
+    // Block-state properties (5), linked per block via `MBSP` in `md_add_placeable_block`.
+    content.ContentPackBuilder.add_state_prop(mut b, MEK_NS, MEK_PROP_ACTIVE, "false,true", content.StatePropSpec {
         id_hash: 0u64
         name_off: 0u32
         name_len: 0u32
@@ -1321,7 +1437,43 @@ priv fn md_register_entities_and_meta(mut b: content.ContentPackBuilder, st: MdS
         min_val: 0i16
         default_val: 0u16
     })
-    content.ContentPackBuilder.add_state_prop(mut b, MEK_NS, "tier", "basic,advanced,elite,ultimate,creative", content.StatePropSpec {
+    content.ContentPackBuilder.add_state_prop(mut b, MEK_NS, MEK_PROP_FACING, "north,south,west,east", content.StatePropSpec {
+        id_hash: 0u64
+        name_off: 0u32
+        name_len: 0u32
+        values_off: 0u32
+        values_len: 0u32
+        kind: content.PROP_DIR
+        bit_width: 2u8
+        value_count: 4u16
+        min_val: 0i16
+        default_val: 0u16
+    })
+    content.ContentPackBuilder.add_state_prop(mut b, MEK_NS, MEK_PROP_FACING_6, "down,up,north,south,west,east", content.StatePropSpec {
+        id_hash: 0u64
+        name_off: 0u32
+        name_len: 0u32
+        values_off: 0u32
+        values_len: 0u32
+        kind: content.PROP_DIR
+        bit_width: 3u8
+        value_count: 6u16
+        min_val: 0i16
+        default_val: 2u16
+    })
+    content.ContentPackBuilder.add_state_prop(mut b, MEK_NS, MEK_PROP_WATERLOGGED, "false,true", content.StatePropSpec {
+        id_hash: 0u64
+        name_off: 0u32
+        name_len: 0u32
+        values_off: 0u32
+        values_len: 0u32
+        kind: content.PROP_BOOL
+        bit_width: 1u8
+        value_count: 2u16
+        min_val: 0i16
+        default_val: 0u16
+    })
+    content.ContentPackBuilder.add_state_prop(mut b, MEK_NS, MEK_PROP_TIER, "basic,advanced,elite,ultimate,creative", content.StatePropSpec {
         id_hash: 0u64
         name_off: 0u32
         name_len: 0u32

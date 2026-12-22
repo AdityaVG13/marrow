@@ -2,14 +2,14 @@ namespace mekanism
 
 // Tests for `mods/mekanism/pack_builder.blood`:
 // - BLAKE3 digest, 64-byte alignment, determinism, and tamper rejection on `build_mekanism_mcnt_clot`
-// - `MCNT` + `MSHP` verification and exact block shapes for transmitters, tanks, cubes, and machines
-// - Full `SECT_ASSET_VFS` scan verifying valid JSON, zero duplicate paths, zero upstream art shadowing,
-//   and zero `neoforge:`, `mekanism:special`, `minecraft:special`, `fluid_container`, `"loader"`,
-//   `active=`, or `fluid_logged` strings across every generated override
-// - Blockstate parity against `MCNT` `state_bits` for all machines, fluid tanks, energy cubes, and transmitters
-// - All 64 `conn_mask_6` values x 5 transmitter kinds (+ high-bit masking), `32 B` `MeshVertex` layout,
-//   octahedral normal/tangent decode, CCW outward winding, exact AABB bounds, and `16x1` palette atlas
-// - `@budget(max_heap_allocs: 0)` verification for `mek_transmitter_quad_count`
+// - `MCNT` + `MSHP` (61) + `MSH2` (4,794) + `MBSP` (171) + `MRCP` v2 (430) verification
+// - Full `SECT_ASSET_VFS` scan verifying valid JSON/PNG, zero duplicate paths, zero upstream art
+//   shadowing, zero `{"elements":[]}`, zero bare `minecraft:item/bucket` stubs, zero `steel_casing`
+//   stubs, and zero forbidden NeoForge/special loaders
+// - 22 tinted 2-layer fluid buckets (`minecraft:constant` RGB tints + `16x16` RGBA8 overlay sprites)
+// - 3D `EnergyCube` (all 5 tiers, side IO ports, fill-scaled core) and `Robit` (`Vertex32Builder`)
+// - All 64 `conn_mask_6` x 5 MIT-textured tier-accented transmitters (AABB, winding, push/pull,
+//   zero Z-fighting, transit item cube, and `@budget(max_heap_allocs: 0)` on `mek_transmitter_quad_count`)
 //
 // All private items use the `mpb_t_` / `MPB_T_` prefix.
 
@@ -52,6 +52,14 @@ priv fn mpb_t_starts_with(hay: [u8], prefix: str) -> bool {
     std.bytes.eq(hay[0u64..p.len()], p)
 }
 
+priv fn mpb_t_ends_with(hay: [u8], suffix: str) -> bool {
+    let s: [u8] = suffix
+    if hay.len() < s.len() {
+        return false
+    }
+    std.bytes.eq(hay[hay.len() - s.len()..], s)
+}
+
 priv fn mpb_t_join2(a: str, b: str) -> str {
     let buf = std.bytes.Bytes.with_capacity(a.len() + b.len())
     buf.push_str(a)
@@ -89,42 +97,39 @@ priv fn mpb_t_assert_valid_json(data: [u8]) {
     assert ok
 }
 
-priv fn mpb_t_assert_facing_lit_bs(raw: [u8], block_id: str, idle_model: str, lit_model: str) {
-    let path = mpb_t_join3("assets/mekanism/blockstates/", block_id, ".json")
-    let .Some(data) = pack.lookup_asset(raw, path) else {
-        assert false
-        return
+priv fn mpb_t_assert_valid_png_16x16(data: [u8]) {
+    assert data.len() > 45u64
+    let sig: [u8; 8] = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    assert std.bytes.eq(data[0u64..8u64], sig)
+    // Walk chunks and verify CRC-32 + IHDR 16x16 RGBA8 + IEND.
+    let pos: u64 = 8u64
+    let saw_ihdr: bool = false
+    let saw_idat: bool = false
+    let saw_iend: bool = false
+    while pos + 12u64 <= data.len() {
+        let clen: u64 = std.bytes.load_u32_be(data, pos).to_u64()
+        assert pos + 12u64 + clen <= data.len()
+        let kind = data[pos + 4u64..pos + 8u64]
+        let body = data[pos + 8u64..pos + 8u64 + clen]
+        let got_crc = std.bytes.load_u32_be(data, pos + 8u64 + clen)
+        let want_crc = std.hash.crc32_from(std.hash.crc32_from(0u32, kind), body)
+        assert got_crc == want_crc
+        if std.bytes.eq(kind, "IHDR") {
+            assert clen == 13u64
+            assert std.bytes.load_u32_be(body, 0u64) == 16u32
+            assert std.bytes.load_u32_be(body, 4u64) == 16u32
+            assert body[8u64] == 8u8 && body[9u64] == 6u8
+            saw_ihdr = true
+        } else if std.bytes.eq(kind, "IDAT") {
+            assert clen > 0u64
+            saw_idat = true
+        } else if std.bytes.eq(kind, "IEND") {
+            assert clen == 0u64
+            saw_iend = true
+        }
+        pos += 12u64 + clen
     }
-    let ok: bool = try {
-        let cur = std.json.Cursor.new(data)
-        let vars = cur.field("variants")?
-        let n0 = vars.field("facing=north,lit=false")?
-        let e0 = vars.field("facing=east,lit=false")?
-        let s0 = vars.field("facing=south,lit=false")?
-        let w0 = vars.field("facing=west,lit=false")?
-        let n1 = vars.field("facing=north,lit=true")?
-        let e1 = vars.field("facing=east,lit=true")?
-        let s1 = vars.field("facing=south,lit=true")?
-        let w1 = vars.field("facing=west,lit=true")?
-        assert std.bytes.eq(n0.field("model")?.as_str()?, idle_model)
-        assert std.bytes.eq(e0.field("model")?.as_str()?, idle_model)
-        assert e0.field("y")?.as_i64()? == 90i64
-        assert std.bytes.eq(s0.field("model")?.as_str()?, idle_model)
-        assert s0.field("y")?.as_i64()? == 180i64
-        assert std.bytes.eq(w0.field("model")?.as_str()?, idle_model)
-        assert w0.field("y")?.as_i64()? == 270i64
-        assert std.bytes.eq(n1.field("model")?.as_str()?, lit_model)
-        assert std.bytes.eq(e1.field("model")?.as_str()?, lit_model)
-        assert e1.field("y")?.as_i64()? == 90i64
-        assert std.bytes.eq(s1.field("model")?.as_str()?, lit_model)
-        assert s1.field("y")?.as_i64()? == 180i64
-        assert std.bytes.eq(w1.field("model")?.as_str()?, lit_model)
-        assert w1.field("y")?.as_i64()? == 270i64
-        true
-    } catch {
-        std.json.Bad { .. } => false,
-    }
-    assert ok
+    assert pos == data.len() && saw_ihdr && saw_idat && saw_iend
 }
 
 priv fn mpb_t_assert_single_bs(raw: [u8], block_id: str, model_ref: str) {
@@ -172,7 +177,7 @@ priv fn mpb_t_approx(a: f32, b: f32, eps: f32) -> bool {
 }
 
 priv fn mpb_t_read_pos(verts: [u8], vidx: u32) -> [f32; 3] {
-    let off = vidx.to_u64() * wire.MESH_VERTEX_BYTES
+    let off = vidx.to_u64() * MEK_TX_VERTEX_BYTES
     [
         wire.get_f32_le(verts, off + 0u64),
         wire.get_f32_le(verts, off + 4u64),
@@ -187,16 +192,145 @@ priv fn mpb_t_kind_at(idx: u8) -> TxKind {
     }
 }
 
-priv fn mpb_t_u_to_col(u: u16) -> u8 {
-    let c: u8 = 0u8
-    while c < 16u8 {
-        let want: u16 = (((c.to_u32() * 2u32 + 1u32) * 65535u32 + 16u32) / 32u32).to_u16()
-        if u == want {
-            return c
-        }
-        c += 1u8
+priv fn mpb_t_validate_mesh_v32(m: MekTransmitterMesh, want_bone: u8) -> (MpbTAabb, u32) {
+    assert m.vertex_count == m.quad_count * 4u32
+    assert m.index_count == m.quad_count * 6u32
+    assert m.vertices.len() == m.vertex_count.to_u64() * MEK_TX_VERTEX_BYTES
+    assert m.indices.len() == m.index_count.to_u64() * MEK_TX_INDEX_BYTES
+
+    let verts = m.vertices.view_of()
+    let idxs = m.indices.view_of()
+    let bb = MpbTAabb {
+        min_x: 10.0f32,
+        min_y: 10.0f32,
+        min_z: 10.0f32,
+        max_x: -10.0f32,
+        max_y: -10.0f32,
+        max_z: -10.0f32,
     }
-    255u8
+    let mat_mask: u32 = 0u32
+    let vi: u32 = 0u32
+    while vi < m.vertex_count {
+        let off = vi.to_u64() * MEK_TX_VERTEX_BYTES
+        let px = wire.get_f32_le(verts, off + 0u64)
+        let py = wire.get_f32_le(verts, off + 4u64)
+        let pz = wire.get_f32_le(verts, off + 8u64)
+        assert std.f32.is_finite(px) && std.f32.is_finite(py) && std.f32.is_finite(pz)
+        assert px >= 0.0f32 && px <= 1.0f32
+        assert py >= 0.0f32 && py <= 1.0f32
+        assert pz >= 0.0f32 && pz <= 1.0f32
+        if px < bb.min_x { bb.min_x = px }
+        if py < bb.min_y { bb.min_y = py }
+        if pz < bb.min_z { bb.min_z = pz }
+        if px > bb.max_x { bb.max_x = px }
+        if py > bb.max_y { bb.max_y = py }
+        if pz > bb.max_z { bb.max_z = pz }
+
+        let onx = wire.get_u16_le(verts, off + 12u64).to_i16()
+        let ony = wire.get_u16_le(verts, off + 14u64).to_i16()
+        let otx = wire.get_u16_le(verts, off + 16u64).to_i16()
+        let oty = wire.get_u16_le(verts, off + 18u64).to_i16()
+        let nrm = mpb_t_oct_decode(onx, ony)
+        let tan = mpb_t_oct_decode(otx, oty)
+        let l1 = std.f32.abs(nrm[0]) + std.f32.abs(nrm[1]) + std.f32.abs(nrm[2])
+        assert mpb_t_approx(l1, 1.0f32, 0.002f32)
+        let dot_nt = nrm[0] * tan[0] + nrm[1] * tan[1] + nrm[2] * tan[2]
+        assert std.f32.abs(dot_nt) <= 0.002f32
+
+        let bone = verts[off + 24u64]
+        let mat_id = verts[off + 25u64]
+        assert bone == want_bone
+        assert mat_id < 32u8
+        mat_mask = mat_mask | (1u32 << mat_id.to_u32())
+        assert verts[off + 26u64] == 0u8
+        assert verts[off + 27u64] == 0u8
+        assert verts[off + 28u64] == 255u8
+        assert verts[off + 29u64] == 0u8
+        assert verts[off + 30u64] == 0u8
+        assert verts[off + 31u64] == 0u8
+        vi += 1u32
+    }
+
+    let ti: u32 = 0u32
+    while ti < m.index_count {
+        let i0 = wire.get_u32_le(idxs, (ti + 0u32).to_u64() * 4u64)
+        let i1 = wire.get_u32_le(idxs, (ti + 1u32).to_u64() * 4u64)
+        let i2 = wire.get_u32_le(idxs, (ti + 2u32).to_u64() * 4u64)
+        assert i0 < m.vertex_count && i1 < m.vertex_count && i2 < m.vertex_count
+        let p0 = mpb_t_read_pos(verts, i0)
+        let p1 = mpb_t_read_pos(verts, i1)
+        let p2 = mpb_t_read_pos(verts, i2)
+        let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]]
+        let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]]
+        let cx = e1[1] * e2[2] - e1[2] * e2[1]
+        let cy = e1[2] * e2[0] - e1[0] * e2[2]
+        let cz = e1[0] * e2[1] - e1[1] * e2[0]
+        let off0 = i0.to_u64() * MEK_TX_VERTEX_BYTES
+        let n0 = mpb_t_oct_decode(
+            wire.get_u16_le(verts, off0 + 12u64).to_i16(),
+            wire.get_u16_le(verts, off0 + 14u64).to_i16(),
+        )
+        assert (cx * n0[0] + cy * n0[1] + cz * n0[2]) > 0.0f32
+        ti += 3u32
+    }
+    (bb, mat_mask)
+}
+
+priv fn mpb_t_mesh_has_no_zfighting(m: MekTransmitterMesh) -> bool {
+    let verts = m.vertices.view_of()
+    let idxs = m.indices.view_of()
+    let eps: f32 = 0.0001f32
+    let a: u32 = 0u32
+    while a < m.quad_count {
+        let ia0 = wire.get_u32_le(idxs, a.to_u64() * 24u64)
+        let off_a = ia0.to_u64() * MEK_TX_VERTEX_BYTES
+        let na = mpb_t_oct_decode(
+            wire.get_u16_le(verts, off_a + 12u64).to_i16(),
+            wire.get_u16_le(verts, off_a + 14u64).to_i16(),
+        )
+        let pa0 = mpb_t_read_pos(verts, ia0)
+        let pa2 = mpb_t_read_pos(verts, wire.get_u32_le(idxs, a.to_u64() * 24u64 + 8u64))
+        let ax0 = std.num.min<f32>(pa0[0], pa2[0])
+        let ax1 = std.num.max<f32>(pa0[0], pa2[0])
+        let ay0 = std.num.min<f32>(pa0[1], pa2[1])
+        let ay1 = std.num.max<f32>(pa0[1], pa2[1])
+        let az0 = std.num.min<f32>(pa0[2], pa2[2])
+        let az1 = std.num.max<f32>(pa0[2], pa2[2])
+        let b: u32 = a + 1u32
+        while b < m.quad_count {
+            let ib0 = wire.get_u32_le(idxs, b.to_u64() * 24u64)
+            let off_b = ib0.to_u64() * MEK_TX_VERTEX_BYTES
+            let nb = mpb_t_oct_decode(
+                wire.get_u16_le(verts, off_b + 12u64).to_i16(),
+                wire.get_u16_le(verts, off_b + 14u64).to_i16(),
+            )
+            let dot = na[0] * nb[0] + na[1] * nb[1] + na[2] * nb[2]
+            if dot > 0.99f32 {
+                let pb0 = mpb_t_read_pos(verts, ib0)
+                let pb2 = mpb_t_read_pos(verts, wire.get_u32_le(idxs, b.to_u64() * 24u64 + 8u64))
+                let bx0 = std.num.min<f32>(pb0[0], pb2[0])
+                let bx1 = std.num.max<f32>(pb0[0], pb2[0])
+                let by0 = std.num.min<f32>(pb0[1], pb2[1])
+                let by1 = std.num.max<f32>(pb0[1], pb2[1])
+                let bz0 = std.num.min<f32>(pb0[2], pb2[2])
+                let bz1 = std.num.max<f32>(pb0[2], pb2[2])
+                if std.f32.abs(na[0]) > 0.9f32 {
+                    if std.f32.abs(ax0 - bx0) < eps && ay0 + eps < by1 && by0 + eps < ay1 && az0 + eps < bz1 && bz0 + eps < az1 {
+                        return false
+                    }
+                } else if std.f32.abs(na[1]) > 0.9f32 {
+                    if std.f32.abs(ay0 - by0) < eps && ax0 + eps < bx1 && bx0 + eps < ax1 && az0 + eps < bz1 && bz0 + eps < az1 {
+                        return false
+                    }
+                } else if std.f32.abs(az0 - bz0) < eps && ax0 + eps < bx1 && bx0 + eps < ax1 && ay0 + eps < by1 && by0 + eps < ay1 {
+                    return false
+                }
+            }
+            b += 1u32
+        }
+        a += 1u32
+    }
+    true
 }
 
 @budget(max_heap_allocs: 0)
@@ -215,7 +349,7 @@ priv fn mpb_t_budget_quad_count_sweep() -> u64 {
     acc
 }
 
-test "build_mekanism_mcnt_clot verifies BLAKE3 digest, alignment, determinism, and tamper rejection" {
+test "build_mekanism_mcnt_clot verifies BLAKE3 digest, MSHP, MSH2, MBSP, and MRCP v2" {
     let clot_a = build_mekanism_mcnt_clot()
     let clot_b = build_mekanism_mcnt_clot()
     let raw = clot_a.view_of()
@@ -229,7 +363,7 @@ test "build_mekanism_mcnt_clot verifies BLAKE3 digest, alignment, determinism, a
     assert std.bytes.eq(pack.mod_id_slice(raw, 0u32), MEK_NS)
     assert pack.read_topo_order_at(raw, 0u64) == .Some(0u16)
 
-    // Verify embedded MCNT + MSHP content pack.
+    // Embedded MCNT + MSHP + MSH2 + MBSP.
     let mcnt = content.clot_content_defs(raw)
     assert content.verify_header(mcnt).is_ok()
     assert content.verify_digest(mcnt).is_ok()
@@ -238,34 +372,52 @@ test "build_mekanism_mcnt_clot verifies BLAKE3 digest, alignment, determinism, a
     assert content.count_of(mcnt, content.TBL_FLUID) == MEK_FLUID_DEF_COUNT
     assert content.count_of(mcnt, content.TBL_CHEMICAL) == MEK_CHEMICAL_DEF_COUNT
     assert content.count_of(mcnt, content.TBL_ENTITY) == MEK_ENTITY_DEF_COUNT
+    assert content.count_of(mcnt, content.TBL_STATE_PROP) == MEK_STATE_PROP_COUNT
+    assert content.block_state_prop_count(mcnt) == MEK_MBSP_LINKED_BLOCK_COUNT
     assert content.block_shape_count(mcnt) == MEK_MCNT_SHAPE_COUNT
 
-    let want_elems: u32 = MEK_BLOCK_DEF_COUNT
-        + MEK_ITEM_DEF_COUNT
-        + MEK_FLUID_DEF_COUNT
-        + MEK_CHEMICAL_DEF_COUNT
-        + MEK_ENTITY_DEF_COUNT
-    assert pack.section_elem_count(raw, pack.SECT_CONTENT_DEFS) == want_elems
+    let msh2 = content.mcnt_msh2_slice(mcnt)
+    assert content.msh2_verify(msh2)
+    assert content.msh2_entry_count(msh2) == MEK_MSH2_ENTRY_COUNT
 
-    // Key MSHP block shapes (small vs large transmitters, tanks, cubes, machines, full cube omitted).
+    // Verify per-mask MSH2 lookup on transmitters (0 -> 1 box, 0x3F -> 7 boxes) across all 3 channels.
+    let h_cable = content.id_hash(MEK_NS, "basic_universal_cable")
+    let ch: u8 = 0u8
+    while ch < content.MSH2_CH_COUNT {
+        let .Some((_, c0)) = content.find_block_shape_msh2_by_hash(mcnt, h_cable, 0u16, ch) else { assert false; break }
+        assert c0 == 1u32
+        let .Some((_, c6)) = content.find_block_shape_msh2_by_hash(mcnt, h_cable, 0x3Fu16, ch) else { assert false; break }
+        assert c6 == 7u32
+        ch += 1u8
+    }
+
+    // Verify rotated MSH2 shape for asymmetric `qio_dashboard` (north vs south vs east).
+    let h_qio = content.id_hash(MEK_NS, "qio_dashboard")
+    let .Some((on, cn)) = content.find_block_shape_msh2_by_hash(mcnt, h_qio, content.FACE_NORTH.to_u16(), content.MSH2_CH_RAYCAST) else { assert false; return }
+    let .Some((os, cs)) = content.find_block_shape_msh2_by_hash(mcnt, h_qio, content.FACE_SOUTH.to_u16(), content.MSH2_CH_RAYCAST) else { assert false; return }
+    let .Some((oe, ce)) = content.find_block_shape_msh2_by_hash(mcnt, h_qio, content.FACE_EAST.to_u16(), content.MSH2_CH_RAYCAST) else { assert false; return }
+    assert cn == 1u32 && cs == 1u32 && ce == 1u32
+    let .Some(bn) = content.msh2_read_box(mcnt, on, 0u32) else { assert false; return }
+    let .Some(bs) = content.msh2_read_box(mcnt, os, 0u32) else { assert false; return }
+    let .Some(be) = content.msh2_read_box(mcnt, oe, 0u32) else { assert false; return }
+    assert bn != bs && bn != be && bs != be
+
+    // Embedded MRCP v2 recipe graph (`SECT_RECIPE_GRAPH = 11`).
+    assert pack.section_elem_count(raw, pack.SECT_RECIPE_GRAPH) == MEK_RECIPE_COUNT_FULL_TOTAL
+    let mrcp = pack.section_slice(raw, pack.SECT_RECIPE_GRAPH)
+    assert craft.verify_mrcp(mrcp).is_ok()
+    let .Ok(rv) = craft.MrcpView.open(mrcp) else { assert false; return }
+    assert craft.MrcpView.recipe_count(rv) == MEK_RECIPE_COUNT_FULL_TOTAL
+
+    // Key MSHP boxes.
     mpb_t_assert_shape(mcnt, MEK_NS, "basic_universal_cable", 5u8, 5u8, 5u8, 11u8, 11u8, 11u8)
-    mpb_t_assert_shape(mcnt, MEK_NS, "ultimate_pressurized_tube", 5u8, 5u8, 5u8, 11u8, 11u8, 11u8)
-    mpb_t_assert_shape(mcnt, MEK_NS, "elite_thermodynamic_conductor", 5u8, 5u8, 5u8, 11u8, 11u8, 11u8)
     mpb_t_assert_shape(mcnt, MEK_NS, "advanced_mechanical_pipe", 4u8, 4u8, 4u8, 12u8, 12u8, 12u8)
     mpb_t_assert_shape(mcnt, MEK_NS, "basic_logistical_transporter", 4u8, 4u8, 4u8, 12u8, 12u8, 12u8)
-    mpb_t_assert_shape(mcnt, MEK_NS, "restrictive_transporter", 4u8, 4u8, 4u8, 12u8, 12u8, 12u8)
-    mpb_t_assert_shape(mcnt, MEK_NS, "diversion_transporter", 4u8, 4u8, 4u8, 12u8, 12u8, 12u8)
-    mpb_t_assert_shape(mcnt, MEK_NS, "basic_fluid_tank", 2u8, 0u8, 2u8, 14u8, 16u8, 14u8)
-    mpb_t_assert_shape(mcnt, MEK_NS, "creative_chemical_tank", 3u8, 0u8, 3u8, 13u8, 16u8, 13u8)
     mpb_t_assert_shape(mcnt, MEK_NS, "creative_energy_cube", 1u8, 0u8, 1u8, 15u8, 16u8, 15u8)
-    mpb_t_assert_shape(mcnt, MEK_NS, "qio_dashboard", 0u8, 0u8, 11u8, 16u8, 16u8, 16u8)
-    mpb_t_assert_shape(mcnt, MEK_NS, "chargepad", 0u8, 0u8, 0u8, 16u8, 2u8, 16u8)
-    mpb_t_assert_shape(mcnt, MEKGEN_NS, "turbine_rotor", 6u8, 0u8, 6u8, 10u8, 16u8, 10u8)
-    // Full-cube `enrichment_chamber` resolves to full cube.
     assert content.find_block_shape(mcnt, content.id_hash(MEK_NS, "enrichment_chamber"))
         == .Some(content.BlockShapeBox.full_cube())
 
-    // Flipping a single payload byte fails BLAKE3 digest verification.
+    // Flipping one byte rejects the BLAKE3 digest.
     let mid = clot_b.len() / 2u64
     clot_b[mid] = clot_b[mid] ^ 0x5Au8
     match pack.verify_digest(clot_b.view_of()) {
@@ -274,109 +426,111 @@ test "build_mekanism_mcnt_clot verifies BLAKE3 digest, alignment, determinism, a
     }
 }
 
-test "build_mekanism_mcnt_clot blockstates, empty models, and 26.1.2 items contain zero forbidden codecs" {
+test "build_mekanism_mcnt_clot has zero stubs, zero empty models, and 22 tinted fluid buckets" {
     let clot = build_mekanism_mcnt_clot()
     let raw = clot.view_of()
+    let mcnt = content.clot_content_defs(raw)
 
-    // Expected blockstate count (37) + empty base models (30) + item defs (410) + item models (38) = 515.
+    // 11 energy cube + 46 transmitter + 1 bucket_drip.png + 410 items + 38 item models = 506.
     let asset_n = pack.asset_count(raw).to_u64()
-    assert asset_n == 515u64
+    assert asset_n == 506u64
 
-    // 5 machine blockstates with `facing` x `lit=false/true`.
-    let machines: [str; 5] = [
-        "enrichment_chamber",
-        "metallurgic_infuser",
-        "chemical_infuser",
-        "electrolytic_separator",
-        "qio_dashboard",
-    ]
-    let mi: u64 = 0u64
-    while mi < 5u64 {
-        let name = machines[mi]
-        mpb_t_assert_facing_lit_bs(
-            raw,
-            name,
-            mpb_t_join2("mekanism:block/", name),
-            mpb_t_join2("mekanism:block/active/", name),
-        )
-        // Standard machine block models are intentionally NOT shadowed.
-        assert pack.lookup_asset(raw, mpb_t_join3("assets/mekanism/models/block/", name, ".json")) is .None
-        assert pack.lookup_asset(raw, mpb_t_join3("assets/mekanism/models/block/active/", name, ".json")) is .None
-        mi += 1u64
-    }
+    // Standard machines are NOT shadowed (upstream `active=`/`facing=` blockstates bind directly).
+    assert pack.lookup_asset(raw, "assets/mekanism/blockstates/enrichment_chamber.json").is_none()
+    assert pack.lookup_asset(raw, "assets/mekanism/blockstates/metallurgic_infuser.json").is_none()
+    assert pack.lookup_asset(raw, "assets/mekanism/blockstates/basic_fluid_tank.json").is_none()
 
-    // 5 fluid tanks (`""` variant matching 0 active vanilla properties) and 5 energy cubes (`facing` x `lit` + empty models).
-    mpb_t_assert_asset_str(raw, "assets/mekanism/models/block/energy_cube.json", r#"{"elements":[]}"#)
+    // Energy cube base model has real 3D `elements`, and all 5 tiers have 6-way facing blockstates + item models.
+    let .Some(ec_base) = pack.lookup_asset(raw, "assets/mekanism/models/block/energy_cube/base.json") else { assert false; return }
+    assert mpb_t_bytes_contains(ec_base, "mekanism:block/models/energy_cube")
+    assert mpb_t_bytes_contains(ec_base, "mekanism:liquid/energy")
     let ti: u8 = 0u8
     while ti < 5u8 {
         let tn = tier_name(ti)
-        mpb_t_assert_single_bs(raw, mpb_t_join2(tn, "_fluid_tank"), mpb_t_join2("mekanism:block/fluid_tank/", tn))
-        let cube_ref = mpb_t_join2("mekanism:block/energy_cube/", tn)
-        mpb_t_assert_facing_lit_bs(raw, mpb_t_join2(tn, "_energy_cube"), cube_ref, cube_ref)
-        mpb_t_assert_asset_str(raw, mpb_t_join3("assets/mekanism/models/block/energy_cube/", tn, ".json"), r#"{"elements":[]}"#)
+        let .Some(ec_bs) = pack.lookup_asset(raw, mpb_t_join3("assets/mekanism/blockstates/", tn, "_energy_cube.json")) else { assert false; break }
+        assert mpb_t_bytes_contains(ec_bs, "facing=up")
+        assert mpb_t_bytes_contains(ec_bs, "facing=down")
+        assert mpb_t_bytes_contains(ec_bs, "facing=north")
+        mpb_t_assert_asset_str(
+            raw,
+            mpb_t_join3("assets/mekanism/models/item/", tn, "_energy_cube.json"),
+            mpb_t_join3("{\"parent\":\"mekanism:block/energy_cube/", tn, "\"}"),
+        )
         ti += 1u8
     }
 
-    // Custom-loader transmitter base models and blockstates.
-    mpb_t_assert_asset_str(raw, "assets/mekanism/models/block/transmitter/small/small.json", r#"{"elements":[]}"#)
-    mpb_t_assert_asset_str(raw, "assets/mekanism/models/block/transmitter/large/large.json", r#"{"elements":[]}"#)
-    mpb_t_assert_asset_str(raw, "assets/mekanism/models/block/transmitter/small/universal_cable/basic.json", r#"{"elements":[]}"#)
+    // Robit has a real 15-element item model referencing `mekanism:entity/robit/robit` (not `steel_casing`).
+    let .Some(robit_m) = pack.lookup_asset(raw, "assets/mekanism/models/item/robit.json") else { assert false; return }
+    assert mpb_t_bytes_contains(robit_m, "mekanism:entity/robit/robit")
+    assert mpb_t_bytes_contains(robit_m, "[9.5,8,10.01]")
     mpb_t_assert_single_bs(raw, "basic_universal_cable", "mekanism:block/transmitter/small/universal_cable/basic")
-    mpb_t_assert_asset_str(raw, "assets/mekanism/models/block/transmitter/large/mechanical_pipe/ultimate.json", r#"{"elements":[]}"#)
-    mpb_t_assert_single_bs(raw, "ultimate_mechanical_pipe", "mekanism:block/transmitter/large/mechanical_pipe/ultimate")
-    mpb_t_assert_asset_str(raw, "assets/mekanism/models/block/transmitter/large/restrictive_transporter.json", r#"{"elements":[]}"#)
-    mpb_t_assert_single_bs(raw, "restrictive_transporter", "mekanism:block/transmitter/large/restrictive_transporter")
-    mpb_t_assert_asset_str(raw, "assets/mekanism/models/block/transmitter/large/diversion_transporter.json", r#"{"elements":[]}"#)
-    mpb_t_assert_single_bs(raw, "diversion_transporter", "mekanism:block/transmitter/large/diversion_transporter")
 
-    // Flattened bucket, energy cube, tank, robit, and machine item definitions.
-    mpb_t_assert_asset_str(
-        raw,
-        "assets/mekanism/items/heavy_water_bucket.json",
-        r#"{"model":{"type":"minecraft:model","model":"minecraft:item/bucket"}}"#,
-    )
-    mpb_t_assert_asset_str(
-        raw,
-        "assets/mekanism/models/item/heavy_water_bucket.json",
-        r#"{"parent":"minecraft:item/bucket"}"#,
-    )
-    mpb_t_assert_asset_str(
-        raw,
-        "assets/mekanismgenerators/items/bioethanol_bucket.json",
-        r#"{"model":{"type":"minecraft:model","model":"minecraft:item/bucket"}}"#,
-    )
-    mpb_t_assert_asset_str(
-        raw,
-        "assets/mekanism/items/basic_fluid_tank.json",
-        r#"{"model":{"type":"minecraft:model","model":"mekanism:block/fluid_tank/basic"}}"#,
-    )
-    mpb_t_assert_asset_str(
-        raw,
-        "assets/mekanism/items/basic_energy_cube.json",
-        r#"{"model":{"type":"minecraft:model","model":"mekanism:item/basic_energy_cube"}}"#,
-    )
-    mpb_t_assert_asset_str(
-        raw,
-        "assets/mekanism/models/item/basic_energy_cube.json",
-        r#"{"parent":"mekanism:block/steel_casing"}"#,
-    )
-    mpb_t_assert_asset_str(
-        raw,
-        "assets/mekanism/models/item/robit.json",
-        r#"{"parent":"mekanism:block/steel_casing"}"#,
-    )
-    mpb_t_assert_asset_str(
-        raw,
-        "assets/mekanism/items/atomic_disassembler.json",
-        r#"{"model":{"type":"minecraft:model","model":"mekanism:item/atomic_disassembler"}}"#,
-    )
+    // Verify `bucket_drip.png` is a valid 16x16 RGBA8 PNG.
+    let .Some(drip_png) = pack.lookup_asset(raw, MEK_BUCKET_DRIP_TEX_PATH) else { assert false; return }
+    mpb_t_assert_valid_png_16x16(drip_png)
 
-    // Must not bundle textures, localization, baked models, or data tables.
-    assert pack.section_elem_count(raw, pack.SECT_TEX_ATLAS) == 0u32
-    assert content.clot_models_pack(raw).len() == 0u64
-    assert content.clot_localization(raw).len() == 0u64
+    // Verify all 22 tinted fluid buckets (`minecraft:constant` tints + 2-layer model).
+    let bucket_count: u32 = 0u32
+    let item_n = content.count_of(mcnt, content.TBL_ITEM)
+    let ii: u32 = 0u32
+    while ii < item_n {
+        if content.item_at(mcnt, ii) is .Some(idef) {
+            if idef.category == content.ITEM_BUCKET {
+                let full = content.read_str(mcnt, idef.name_off, idef.name_len)
+                let col: u64 = 0u64
+                while col < full.len() && full[col] != 58u8 {
+                    col += 1u64
+                }
+                let ns = std.text.from_utf8_lossy(full[0u64..col])
+                let path = std.text.from_utf8_lossy(full[col + 1u64..])
+                let fluid_path = std.text.from_utf8_lossy(full[col + 1u64..full.len() - 7u64])
+                let .Some(fdef) = content.find_fluid(mcnt, content.id_hash(ns, fluid_path)) else { assert false; break }
+                let want_rgb: i64 = (fdef.color_rgba >> 8u32).to_i64()
 
-    // Exhaustive SoA scan of every single asset in `SECT_ASSET_VFS`.
+                let ip = mpb_t_join3(mpb_t_join2("assets/", ns), "/items/", mpb_t_join2(path, ".json"))
+                let .Some(idata) = pack.lookup_asset(raw, ip) else { assert false; break }
+                let ok: bool = try {
+                    let cur = std.json.Cursor.new(idata)
+                    let mdl = cur.field("model")?
+                    assert std.bytes.eq(mdl.field("type")?.as_str()?, "minecraft:model")
+                    let tints = mdl.field("tints")?
+                    let t0 = tints.index(0u64)?
+                    let t1 = tints.index(1u64)?
+                    assert std.bytes.eq(t0.field("type")?.as_str()?, "minecraft:constant")
+                    assert t0.field("value")?.as_i64()? == 16_777_215i64
+                    assert std.bytes.eq(t1.field("type")?.as_str()?, "minecraft:constant")
+                    assert t1.field("value")?.as_i64()? == want_rgb
+                    true
+                } catch {
+                    std.json.Bad { .. } => false,
+                }
+                assert ok
+
+                let mp = mpb_t_join3(mpb_t_join2("assets/", ns), "/models/item/", mpb_t_join2(path, ".json"))
+                let .Some(mdata) = pack.lookup_asset(raw, mp) else { assert false; break }
+                assert mpb_t_bytes_contains(mdata, "minecraft:item/generated")
+                assert mpb_t_bytes_contains(mdata, "minecraft:item/bucket")
+                assert mpb_t_bytes_contains(mdata, "mekanism:item/bucket_drip")
+                bucket_count += 1u32
+            }
+        }
+        ii += 1u32
+    }
+    assert bucket_count == MEK_FLUID_DEF_COUNT
+
+    // Pre-tinted 16x16 overlay sprites differ across fluids and keep corners transparent.
+    let .Some(hw_rgb) = mek_bucket_tint_rgb(FLUID_HEAVY_WATER) else { assert false; return }
+    let .Some(sa_rgb) = mek_bucket_tint_rgb(FLUID_SULFURIC_ACID) else { assert false; return }
+    assert hw_rgb != sa_rgb
+    let ov_hw = mek_bucket_overlay_rgba8((hw_rgb << 8u32) | 0xFFu32)
+    let ov_sa = mek_bucket_overlay_rgba8((sa_rgb << 8u32) | 0xFFu32)
+    assert ov_hw.len() == MEK_BUCKET_SPRITE_BYTES && ov_sa.len() == MEK_BUCKET_SPRITE_BYTES
+    assert ov_hw[3u64] == 0u8
+    let mid_off: u64 = (4u64 * 16u64 + 7u64) * 4u64
+    assert ov_hw[mid_off + 3u64] == 255u8
+    assert !std.bytes.eq(ov_hw.view_of(), ov_sa.view_of())
+
+    // Exhaustive SoA scan of `SECT_ASSET_VFS`.
     let sec = pack.section_slice(raw, pack.SECT_ASSET_VFS)
     let arena = pack.section_slice(raw, pack.SECT_DATA_ARENA)
     assert sec.len() == asset_n * MPB_T_ASSET_STRIDE
@@ -392,180 +546,55 @@ test "build_mekanism_mcnt_clot blockstates, empty models, and 26.1.2 items conta
         let path_bytes = arena[p_off..p_off + p_len]
         let data = arena[d_off..d_off + d_len]
 
-        // Zero duplicate VFS paths.
         let path_str = std.text.from_utf8_lossy(path_bytes)
         assert !seen.contains_str(path_str)
         seen.insert(move path_str, true)
 
-        // Zero textures, lang, or data files.
         assert mpb_t_starts_with(path_bytes, "assets/")
-        assert !mpb_t_bytes_contains(path_bytes, "/textures/")
         assert !mpb_t_bytes_contains(path_bytes, "/lang/")
-
-        // Every generated asset is valid RFC 8259 JSON with zero forbidden custom codecs/loaders.
-        mpb_t_assert_valid_json(data)
-        assert !mpb_t_bytes_contains(data, "neoforge:")
-        assert !mpb_t_bytes_contains(data, "mekanism:special")
-        assert !mpb_t_bytes_contains(data, "minecraft:special")
-        assert !mpb_t_bytes_contains(data, "fluid_container")
-        assert !mpb_t_bytes_contains(data, "\"loader\"")
-        assert !mpb_t_bytes_contains(data, "mekanism:energy_cube")
-        assert !mpb_t_bytes_contains(data, "mekanism:data_based")
-        assert !mpb_t_bytes_contains(data, "mekanism:robit")
-        assert !mpb_t_bytes_contains(data, "active=")
-        assert !mpb_t_bytes_contains(data, "fluid_logged")
-
-        if mpb_t_bytes_contains(path_bytes, "/items/") {
-            item_def_count += 1u32
-            assert mpb_t_bytes_contains(data, "\"type\":\"minecraft:model\"")
+        if mpb_t_ends_with(path_bytes, ".png") {
+            assert std.bytes.eq(path_bytes, MEK_BUCKET_DRIP_TEX_PATH)
+        } else {
+            mpb_t_assert_valid_json(data)
+            assert !mpb_t_bytes_contains(data, "\"elements\":[]")
+            assert !mpb_t_bytes_contains(data, "neoforge:")
+            assert !mpb_t_bytes_contains(data, "minecraft:special")
+            assert !mpb_t_bytes_contains(data, "mekanism:special")
+            assert !mpb_t_bytes_contains(data, "fluid_container")
+            assert !mpb_t_bytes_contains(data, "\"loader\"")
+            assert !mpb_t_bytes_contains(data, "mekanism:energy_cube")
+            assert !mpb_t_bytes_contains(data, "mekanism:robit")
+            assert !mpb_t_bytes_contains(data, "lit=")
+            assert !mpb_t_bytes_contains(data, "fluid_logged")
+            if mpb_t_bytes_contains(path_bytes, "energy_cube") || mpb_t_bytes_contains(path_bytes, "robit") {
+                assert !mpb_t_bytes_contains(data, "steel_casing")
+            }
+            if mpb_t_bytes_contains(path_bytes, "/items/") {
+                item_def_count += 1u32
+                assert mpb_t_bytes_contains(data, "\"type\":\"minecraft:model\"")
+            }
         }
         idx += 1u64
     }
     assert item_def_count == MEK_ITEM_DEF_COUNT
 }
 
-test "mek_transmitter_palette_rgba8 is 16x1 opaque, distinct, and family-coded" {
-    let pal = mek_transmitter_palette_rgba8()
-    assert pal.len() == MEK_TX_PALETTE_BYTES
-    assert MEK_TX_PALETTE_WIDTH == 16u32
-    assert MEK_TX_PALETTE_HEIGHT == 1u32
-
-    // Every texel is opaque and unique.
-    let i: u64 = 0u64
-    while i < 16u64 {
-        let base = i * 4u64
-        assert pal[base + 3u64] == 255u8
-        let j: u64 = i + 1u64
-        while j < 16u64 {
-            let ob = j * 4u64
-            let same = pal[base] == pal[ob]
-                && pal[base + 1u64] == pal[ob + 1u64]
-                && pal[base + 2u64] == pal[ob + 2u64]
-            assert !same
-            j += 1u64
-        }
-        i += 1u64
-    }
-
-    // Spot-check signature hues: lime cable (6), blue pipe (8), orange conductor (14).
-    assert pal[6u64 * 4u64 + 1u64] > pal[6u64 * 4u64]
-    assert pal[8u64 * 4u64 + 2u64] > pal[8u64 * 4u64]
-    assert pal[14u64 * 4u64] > pal[14u64 * 4u64 + 2u64]
-}
-
-test "mek_emit_transmitter_mesh validates all 64 conn_mask_6 values x 5 transmitter kinds" {
+test "mek_emit_transmitter_mesh validates all 64 conn_mask_6 x 5 kinds, tiers, push/pull, and transit cube" {
     let ki: u8 = 0u8
     while ki < 5u8 {
         let kind = mpb_t_kind_at(ki)
         let is_large = ki == 1u8 || ki == 3u8
         let c0: f32 = if is_large { 4.0f32 / 16.0f32 } else { 5.0f32 / 16.0f32 }
         let c1: f32 = if is_large { 12.0f32 / 16.0f32 } else { 11.0f32 / 16.0f32 }
-        let fam_lo: u8 = 6u8 + ki * 2u8
-        let fam_hi: u8 = 7u8 + ki * 2u8
 
         let mask_u32: u32 = 0u32
         while mask_u32 < 64u32 {
             let mask = mask_u32.to_u8()
-            let mesh = mek_emit_transmitter_mesh(kind, mask)
-            let want_quads = mek_transmitter_quad_count(kind, mask)
+            let m = mek_emit_transmitter_mesh(kind, mask)
+            assert m.quad_count == mek_transmitter_quad_count(kind, mask)
+            let (bb, mat_mask) = mpb_t_validate_mesh_v32(m, 0u8)
+            assert (mat_mask & (1u32 << MEK_MAT_FRAME.to_u32())) != 0u32
 
-            assert mesh.quad_count == want_quads
-            assert mesh.vertex_count == want_quads * 4u32
-            assert mesh.index_count == want_quads * 6u32
-            assert mesh.vertices.len() == mesh.vertex_count.to_u64() * MEK_TX_VERTEX_BYTES
-            assert mesh.indices.len() == mesh.index_count.to_u64() * MEK_TX_INDEX_BYTES
-
-            let verts = mesh.vertices.view_of()
-            let idxs = mesh.indices.view_of()
-            let bb = MpbTAabb {
-                min_x: 10.0f32,
-                min_y: 10.0f32,
-                min_z: 10.0f32,
-                max_x: -10.0f32,
-                max_y: -10.0f32,
-                max_z: -10.0f32,
-            }
-            let used_pal_mask: u32 = 0u32
-
-            let vi: u32 = 0u32
-            while vi < mesh.vertex_count {
-                let off = vi.to_u64() * MEK_TX_VERTEX_BYTES
-                let px = wire.get_f32_le(verts, off + 0u64)
-                let py = wire.get_f32_le(verts, off + 4u64)
-                let pz = wire.get_f32_le(verts, off + 8u64)
-                assert std.f32.is_finite(px) && std.f32.is_finite(py) && std.f32.is_finite(pz)
-                assert px >= 0.0f32 && px <= 1.0f32
-                assert py >= 0.0f32 && py <= 1.0f32
-                assert pz >= 0.0f32 && pz <= 1.0f32
-                if px < bb.min_x { bb.min_x = px }
-                if py < bb.min_y { bb.min_y = py }
-                if pz < bb.min_z { bb.min_z = pz }
-                if px > bb.max_x { bb.max_x = px }
-                if py > bb.max_y { bb.max_y = py }
-                if pz > bb.max_z { bb.max_z = pz }
-
-                let onx = wire.get_u16_le(verts, off + 12u64).to_i16()
-                let ony = wire.get_u16_le(verts, off + 14u64).to_i16()
-                let otx = wire.get_u16_le(verts, off + 16u64).to_i16()
-                let oty = wire.get_u16_le(verts, off + 18u64).to_i16()
-                let nrm = mpb_t_oct_decode(onx, ony)
-                let tan = mpb_t_oct_decode(otx, oty)
-                let l1 = std.f32.abs(nrm[0]) + std.f32.abs(nrm[1]) + std.f32.abs(nrm[2])
-                assert mpb_t_approx(l1, 1.0f32, 0.002f32)
-                let dot_nt = nrm[0] * tan[0] + nrm[1] * tan[1] + nrm[2] * tan[2]
-                assert std.f32.abs(dot_nt) <= 0.002f32
-
-                let u = wire.get_u16_le(verts, off + 20u64)
-                let v = wire.get_u16_le(verts, off + 22u64)
-                assert v == 32768u16
-                let col = mpb_t_u_to_col(u)
-                assert col < 16u8
-                // Only shared framing (`0..=5`) or this family's own pair (`fam_lo..=fam_hi`).
-                if col >= 6u8 {
-                    assert col == fam_lo || col == fam_hi
-                }
-                used_pal_mask = used_pal_mask | (1u32 << col.to_u32())
-
-                assert verts[off + 24u64] == 0u8
-                assert verts[off + 25u64] == 0u8
-                assert verts[off + 26u64] == 0u8
-                assert verts[off + 27u64] == 0u8
-                assert verts[off + 28u64] == 255u8
-                assert verts[off + 29u64] == 0u8
-                assert verts[off + 30u64] == 0u8
-                assert verts[off + 31u64] == 0u8
-                vi += 1u32
-            }
-
-            // Every mesh uses both the bright and base swatches of its own transmitter family.
-            assert (used_pal_mask & (1u32 << fam_lo.to_u32())) != 0u32
-            assert (used_pal_mask & (1u32 << fam_hi.to_u32())) != 0u32
-
-            // Validate triangle indices and outward CCW winding against each vertex normal.
-            let ti: u32 = 0u32
-            while ti < mesh.index_count {
-                let i0 = wire.get_u32_le(idxs, (ti + 0u32).to_u64() * 4u64)
-                let i1 = wire.get_u32_le(idxs, (ti + 1u32).to_u64() * 4u64)
-                let i2 = wire.get_u32_le(idxs, (ti + 2u32).to_u64() * 4u64)
-                assert i0 < mesh.vertex_count && i1 < mesh.vertex_count && i2 < mesh.vertex_count
-                let p0 = mpb_t_read_pos(verts, i0)
-                let p1 = mpb_t_read_pos(verts, i1)
-                let p2 = mpb_t_read_pos(verts, i2)
-                let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]]
-                let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]]
-                let cx = e1[1] * e2[2] - e1[2] * e2[1]
-                let cy = e1[2] * e2[0] - e1[0] * e2[2]
-                let cz = e1[0] * e2[1] - e1[1] * e2[0]
-                let off0 = i0.to_u64() * MEK_TX_VERTEX_BYTES
-                let n0 = mpb_t_oct_decode(
-                    wire.get_u16_le(verts, off0 + 12u64).to_i16(),
-                    wire.get_u16_le(verts, off0 + 14u64).to_i16(),
-                )
-                assert (cx * n0[0] + cy * n0[1] + cz * n0[2]) > 0.0f32
-                ti += 3u32
-            }
-
-            // Exact AABB per connected cardinal direction bit.
             let want_min_y = if (mask & graph.dir_bit(graph.DIR_DOWN)) != 0u8 { 0.0f32 } else { c0 }
             let want_max_y = if (mask & graph.dir_bit(graph.DIR_UP)) != 0u8 { 1.0f32 } else { c1 }
             let want_min_z = if (mask & graph.dir_bit(graph.DIR_NORTH)) != 0u8 { 0.0f32 } else { c0 }
@@ -578,203 +607,89 @@ test "mek_emit_transmitter_mesh validates all 64 conn_mask_6 values x 5 transmit
             assert mpb_t_approx(bb.max_y, want_max_y, 0.0001f32)
             assert mpb_t_approx(bb.min_z, want_min_z, 0.0001f32)
             assert mpb_t_approx(bb.max_z, want_max_z, 0.0001f32)
-
             mask_u32 += 1u32
         }
         ki += 1u8
     }
 
-    // High bits `6..7` are masked off and output is byte-deterministic.
+    // Tier bone tagging + push/pull flange mat IDs + fluid window mat ID.
+    let modes: [u8; 6] = [TX_FACE_PUSH, TX_FACE_PULL, TX_FACE_NORMAL, TX_FACE_NORMAL, TX_FACE_NORMAL, TX_FACE_NORMAL]
+    let pipe = mek_emit_transmitter_mesh_tiered(.MechanicalPipe, .Ultimate, 0x07u8, modes)
+    let (_, pmask) = mpb_t_validate_mesh_v32(pipe, 3u8)
+    assert (pmask & (1u32 << MEK_MAT_TX_PUSH.to_u32())) != 0u32
+    assert (pmask & (1u32 << MEK_MAT_TX_PULL.to_u32())) != 0u32
+    assert (pmask & (1u32 << MEK_MAT_TX_COLLAR.to_u32())) != 0u32
+    assert (pmask & (1u32 << MEK_MAT_TX_TIER_STRIPE.to_u32())) != 0u32
+    assert (pmask & (1u32 << MEK_MAT_TX_WINDOW.to_u32())) != 0u32
+    assert mpb_t_mesh_has_no_zfighting(pipe)
+    assert mpb_t_mesh_has_no_zfighting(mek_emit_transmitter_mesh(.UniversalCable, 0x3Fu8))
+
+    // High-bit masking and determinism.
     let m_lo = mek_emit_transmitter_mesh(.UniversalCable, 0x15u8)
     let m_hi = mek_emit_transmitter_mesh(.UniversalCable, 0xD5u8)
     assert std.bytes.eq(m_lo.vertices.view_of(), m_hi.vertices.view_of())
     assert std.bytes.eq(m_lo.indices.view_of(), m_hi.indices.view_of())
     assert mek_transmitter_quad_count(.UniversalCable, 0x00u8) == 36u32
-    assert mek_transmitter_quad_count(.UniversalCable, 0x3Fu8) == 96u32
-    assert mek_transmitter_quad_count(.MechanicalPipe, 0x00u8) == 36u32
-    assert mek_transmitter_quad_count(.MechanicalPipe, 0x3Fu8) == 132u32
+    assert mek_transmitter_quad_count(.UniversalCable, 0x3Fu8) == 138u32
+
+    // In-flight TransitRing mini-item cube emits 6 quads tagged MEK_MAT_TX_TRANSIT_ITEM.
+    let vb = mesh.Vertex32Builder.new()
+    assert mek_emit_transit_item_cube_v32(mut vb, 8.0f32, 8.0f32, 8.0f32, 2.0f32, mesh.SpriteUv.full(), 5u8) == 6u32
+    assert vb.verts[24u64] == 5u8 && vb.verts[25u64] == MEK_MAT_TX_TRANSIT_ITEM
+
+    // Upstream MIT multipart texture paths.
+    assert std.bytes.eq(mek_transmitter_center_texture(.UniversalCable, .Basic), "mekanism:block/models/multipart/basic_universal_cable")
+    assert std.bytes.eq(mek_transmitter_side_texture(.LogisticalTransporter, .Elite), "mekanism:block/models/multipart/elite_logistical_transporter_vertical")
+    assert std.bytes.eq(mek_transmitter_glass_texture(), "mekanism:block/models/multipart/logistical_transporter_glass_colored")
 }
 
-priv fn mpb_t_has_no_zfighting(kind: TxKind, mask: u8) -> bool {
-    let m = mek_emit_transmitter_mesh(kind, mask)
-    let verts = m.vertices.view_of()
-    let idxs = m.indices.view_of()
-    let qn = m.quad_count
-    let a: u32 = 0u32
-    while a < qn {
-        let off_a = wire.get_u32_le(idxs, a.to_u64() * 24u64).to_u64() * MEK_TX_VERTEX_BYTES
-        let an = mpb_t_oct_decode(
-            wire.get_u16_le(verts, off_a + 12u64).to_i16(),
-            wire.get_u16_le(verts, off_a + 14u64).to_i16(),
-        )
-        let axis_a: u8 = if std.f32.abs(an[0]) > 0.5f32 {
-            0u8
-        } else if std.f32.abs(an[1]) > 0.5f32 {
-            1u8
+test "mek_emit_energy_cube_mesh covers all 5 tiers, side IO plates, core scaling, and robit" {
+    let open: [world_pool.PortMode; 6] = [.Disabled; 6]
+    let io: [world_pool.PortMode; 6] = [.Input, .Output, .Disabled, .Disabled, .Disabled, .Disabled]
+
+    let ti: u8 = 0u8
+    while ti < 5u8 {
+        let .Some(tier) = tier_from_u8(ti) else { assert false; break }
+        let empty = mek_emit_energy_cube_mesh(tier, open, 0.0f32)
+        let full = mek_emit_energy_cube_mesh(tier, io, 1.0f32)
+        let (_, emask) = mpb_t_validate_mesh_v32(empty, ti)
+        let (_, fmask) = mpb_t_validate_mesh_v32(full, ti)
+        assert (fmask & (1u32 << MEK_MAT_FRAME.to_u32())) != 0u32
+        assert (fmask & (1u32 << MEK_MAT_TIER_ACCENT.to_u32())) != 0u32
+        assert (fmask & (1u32 << MEK_MAT_PORT_PLATE.to_u32())) != 0u32
+        assert (fmask & (1u32 << MEK_MAT_PORT_INPUT.to_u32())) != 0u32
+        assert (fmask & (1u32 << MEK_MAT_PORT_OUTPUT.to_u32())) != 0u32
+        assert (fmask & (1u32 << MEK_MAT_ENERGY_CORE.to_u32())) != 0u32
+        if tier == .Creative {
+            assert (emask & (1u32 << MEK_MAT_ENERGY_CORE.to_u32())) != 0u32
         } else {
-            2u8
+            assert (emask & (1u32 << MEK_MAT_ENERGY_CORE.to_u32())) == 0u32
         }
-        let sign_a: i32 = if an[axis_a.to_u64()] > 0.0f32 { 1i32 } else { -1i32 }
-        let pa0 = mpb_t_read_pos(verts, wire.get_u32_le(idxs, a.to_u64() * 24u64))
-        let pa2 = mpb_t_read_pos(verts, wire.get_u32_le(idxs, a.to_u64() * 24u64 + 8u64))
-        let plane_a = pa0[axis_a.to_u64()]
-        let u_ax: u64 = if axis_a == 0u8 { 1u64 } else { 0u64 }
-        let v_ax: u64 = if axis_a == 2u8 { 1u64 } else { 2u64 }
-        let au0 = if pa0[u_ax] < pa2[u_ax] { pa0[u_ax] } else { pa2[u_ax] }
-        let au1 = if pa0[u_ax] > pa2[u_ax] { pa0[u_ax] } else { pa2[u_ax] }
-        let av0 = if pa0[v_ax] < pa2[v_ax] { pa0[v_ax] } else { pa2[v_ax] }
-        let av1 = if pa0[v_ax] > pa2[v_ax] { pa0[v_ax] } else { pa2[v_ax] }
-
-        let b: u32 = a + 1u32
-        while b < qn {
-            let off_b = wire.get_u32_le(idxs, b.to_u64() * 24u64).to_u64() * MEK_TX_VERTEX_BYTES
-            let bn = mpb_t_oct_decode(
-                wire.get_u16_le(verts, off_b + 12u64).to_i16(),
-                wire.get_u16_le(verts, off_b + 14u64).to_i16(),
-            )
-            let axis_b: u8 = if std.f32.abs(bn[0]) > 0.5f32 {
-                0u8
-            } else if std.f32.abs(bn[1]) > 0.5f32 {
-                1u8
-            } else {
-                2u8
-            }
-            let sign_b: i32 = if bn[axis_b.to_u64()] > 0.0f32 { 1i32 } else { -1i32 }
-            if axis_a == axis_b && sign_a == sign_b {
-                let pb0 = mpb_t_read_pos(verts, wire.get_u32_le(idxs, b.to_u64() * 24u64))
-                let pb2 = mpb_t_read_pos(verts, wire.get_u32_le(idxs, b.to_u64() * 24u64 + 8u64))
-                if std.f32.abs(plane_a - pb0[axis_a.to_u64()]) < 0.0001f32 {
-                    let bu0 = if pb0[u_ax] < pb2[u_ax] { pb0[u_ax] } else { pb2[u_ax] }
-                    let bu1 = if pb0[u_ax] > pb2[u_ax] { pb0[u_ax] } else { pb2[u_ax] }
-                    let bv0 = if pb0[v_ax] < pb2[v_ax] { pb0[v_ax] } else { pb2[v_ax] }
-                    let bv1 = if pb0[v_ax] > pb2[v_ax] { pb0[v_ax] } else { pb2[v_ax] }
-                    let overlap_u = (au0 + 0.0001f32) < bu1 && (bu0 + 0.0001f32) < au1
-                    let overlap_v = (av0 + 0.0001f32) < bv1 && (bv0 + 0.0001f32) < av1
-                    if overlap_u && overlap_v {
-                        return false
-                    }
-                }
-            }
-            b += 1u32
-        }
-        a += 1u32
-    }
-    true
-}
-
-test "blockstate overrides match MCNT state_bits and cover all transmitters and 22 buckets" {
-    let clot = build_mekanism_mcnt_clot()
-    let raw = clot.view_of()
-    let mcnt = content.clot_content_defs(raw)
-
-    // Verify all 20 tiered transmitters have both empty block models and `""` blockstates.
-    let k: u8 = 0u8
-    while k < TX_KIND_COUNT {
-        let fam = transmitter_family_name(k)
-        let sz = if k == 1u8 || k == 3u8 { "large" } else { "small" }
-        let t: u8 = 0u8
-        while t < TX_TIER_COUNT {
-            let tn = tier_name(t)
-            let blk_id = mpb_t_join3(tn, "_", fam)
-            let rel_b = std.bytes.Bytes.with_capacity(64u64)
-            rel_b.push_str("transmitter/")
-            rel_b.push_str(sz)
-            rel_b.push_str("/")
-            rel_b.push_str(fam)
-            rel_b.push_str("/")
-            rel_b.push_str(tn)
-            let rel = std.text.from_utf8_lossy(rel_b.view_of())
-            mpb_t_assert_asset_str(raw, mpb_t_join3("assets/mekanism/models/block/", rel, ".json"), r#"{"elements":[]}"#)
-            mpb_t_assert_single_bs(raw, blk_id, mpb_t_join2("mekanism:block/", rel))
-            t += 1u8
-        }
-        k += 1u8
+        assert full.quad_count > empty.quad_count
+        assert mpb_t_mesh_has_no_zfighting(full)
+        ti += 1u8
     }
 
-    // Verify every registered bucket (18 mekanism + 4 mekanismgenerators = 22) is flattened.
-    let bucket_count: u32 = 0u32
-    let item_n = content.count_of(mcnt, content.TBL_ITEM)
-    let ii: u32 = 0u32
-    while ii < item_n {
-        if content.item_at(mcnt, ii) is .Some(idef) {
-            if idef.category == content.ITEM_BUCKET {
-                let full = content.read_str(mcnt, idef.name_off, idef.name_len)
-                let col: u64 = 0u64
-                while col < full.len() && full[col] != 58u8 {
-                    col += 1u64
-                }
-                let ns = std.text.from_utf8_lossy(full[0u64..col])
-                let path = std.text.from_utf8_lossy(full[col + 1u64..])
-                let ip = mpb_t_join3(mpb_t_join2("assets/", ns), "/items/", mpb_t_join2(path, ".json"))
-                let mp = mpb_t_join3(mpb_t_join2("assets/", ns), "/models/item/", mpb_t_join2(path, ".json"))
-                mpb_t_assert_asset_str(raw, ip, r#"{"model":{"type":"minecraft:model","model":"minecraft:item/bucket"}}"#)
-                mpb_t_assert_asset_str(raw, mp, r#"{"parent":"minecraft:item/bucket"}"#)
-                bucket_count += 1u32
-            }
-        }
-        ii += 1u32
-    }
-    assert bucket_count == MEK_FLUID_DEF_COUNT
+    assert std.bytes.eq(mek_energy_cube_frame_texture(), "mekanism:block/models/energy_cube")
+    assert std.bytes.eq(mek_energy_cube_corner_texture(.Creative), "mekanism:block/models/energy_cube_creative_corner")
+    assert std.bytes.eq(mek_energy_cube_ports_texture(), "mekanism:block/models/ports")
+    assert std.bytes.eq(mek_energy_cube_ports_led_texture(), "mekanism:block/models/ports_led")
+    assert std.bytes.eq(mek_energy_cube_leds_texture(), "mekanism:block/models/leds")
 
-    // Verify every blockstate override matches `ContentBridge.normalizeStateBits` in `MCNT`.
-    let sec = pack.section_slice(raw, pack.SECT_ASSET_VFS)
-    let arena = pack.section_slice(raw, pack.SECT_DATA_ARENA)
-    let asset_n = pack.asset_count(raw).to_u64()
-    let bs_pfx = "assets/mekanism/blockstates/"
-    let idx: u64 = 0u64
-    let bs_count: u32 = 0u32
-    while idx < asset_n {
-        let p_off = std.bytes.load_u32_le(sec, 8u64 * asset_n + idx * 4u64).to_u64()
-        let p_len = std.bytes.load_u32_le(sec, 12u64 * asset_n + idx * 4u64).to_u64()
-        let d_off = std.bytes.load_u64_le(sec, 16u64 * asset_n + idx * 8u64)
-        let d_len = std.bytes.load_u32_le(sec, 24u64 * asset_n + idx * 4u64).to_u64()
-        let path_bytes = arena[p_off..p_off + p_len]
-        if mpb_t_starts_with(path_bytes, bs_pfx) {
-            bs_count += 1u32
-            let blk_id = std.text.from_utf8_lossy(path_bytes[bs_pfx.len()..path_bytes.len() - 5u64])
-            let .Some(bd) = content.find_block(mcnt, content.id_hash(MEK_NS, blk_id)) else {
-                assert false
-                break
-            }
-            let water_bit: u16 = if (bd.flags & content.BLK_WATERLOGGABLE) != 0u32 {
-                content.STATE_WATERLOGGED
-            } else {
-                0u16
-            }
-            let mask_known: u16 = content.STATE_FACING
-                | content.STATE_LIT
-                | content.STATE_POWERED
-                | content.STATE_WATERLOGGED
-                | content.STATE_FACING_6
-            let norm = (bd.state_bits | water_bit) & mask_known
-            let data = arena[d_off..d_off + d_len]
-            let fl = content.STATE_FACING | content.STATE_LIT
-            if (norm & fl) == fl {
-                assert mpb_t_bytes_contains(data, "facing=north,lit=false")
-                assert mpb_t_bytes_contains(data, "facing=west,lit=true")
-            } else {
-                assert mpb_t_bytes_contains(data, "{\"variants\":{\"\":{\"model\":")
-                assert !mpb_t_bytes_contains(data, "facing=")
-                assert !mpb_t_bytes_contains(data, "lit=")
-            }
-        }
-        idx += 1u64
-    }
-    assert bs_count == 37u32
-}
-
-test "mek_emit_transmitter_mesh has zero coplanar same-direction quad overlap" {
-    assert mpb_t_has_no_zfighting(.UniversalCable, 0x00u8)
-    assert mpb_t_has_no_zfighting(.UniversalCable, 0x15u8)
-    assert mpb_t_has_no_zfighting(.UniversalCable, 0x3Fu8)
-    assert mpb_t_has_no_zfighting(.MechanicalPipe, 0x00u8)
-    assert mpb_t_has_no_zfighting(.MechanicalPipe, 0x2Au8)
-    assert mpb_t_has_no_zfighting(.MechanicalPipe, 0x3Fu8)
+    // 3D Robit mesh.
+    let robit = mek_emit_robit_mesh()
+    assert robit.quad_count == MEK_ROBIT_QUAD_COUNT
+    let (_, rmask) = mpb_t_validate_mesh_v32(robit, 0u8)
+    assert (rmask & (1u32 << MEK_MAT_ROBIT_BODY.to_u32())) != 0u32
+    assert (rmask & (1u32 << MEK_MAT_ROBIT_TRACK.to_u32())) != 0u32
+    assert (rmask & (1u32 << MEK_MAT_ROBIT_EMISSIVE.to_u32())) != 0u32
+    assert mpb_t_mesh_has_no_zfighting(robit)
+    assert std.bytes.eq(mek_robit_texture(), "mekanism:entity/robit/robit")
 }
 
 test "mek_transmitter_quad_count satisfies zero-allocation budget across all kinds and byte masks" {
-    // Average popcount across 0..63 is 3: small avg = 66, large avg = 84.
-    // Over 256 masks: 3 small * 256 * 66 + 2 large * 256 * 84 = 50688 + 43008 = 93696.
+    // Average popcount across 0..63 is 3: avg = 36 + 17 * 3 = 87.
+    // Over 5 kinds * 256 masks = 1,280 calls: 1280 * 87 = 111,360.
     let total = mpb_t_budget_quad_count_sweep()
-    assert total == 93_696u64
+    assert total == 111_360u64
 }

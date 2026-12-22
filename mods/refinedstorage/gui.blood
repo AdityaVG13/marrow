@@ -61,7 +61,6 @@ priv const RG_COLOR_MICRO_BORDER: u32 = 0x373737FFu32
 priv const RG_COLOR_MICRO_HIGHLIGHT: u32 = 0xFFFFFFFFu32
 priv const RG_COLOR_MICRO_GLYPH_LIGHT: u32 = 0x404040FFu32
 priv const RG_COLOR_MICRO_GLYPH_DARK: u32 = 0xE6E6EAFFu32
-priv const RG_ASSET_PREFIX: str = "assets/refinedstorage/"
 
 priv const RG_SIDE_BTN_SIZE: f32 = 18.0f32
 priv const RG_SIDE_GUTTER: f32 = 20.0f32
@@ -703,7 +702,7 @@ pub fn next_disk_manip_mode(mode: DiskManipMode) -> DiskManipMode {
 /// Computes the canonical zero-allocation `xxh64("assets/refinedstorage/textures/gui/...", 0)`
 /// sprite key for `tex`, matching `pack.ClotBuilder.add_asset` and `rs_gui_texture_path`.
 pub fn rs_gui_texture_key(tex: RsGuiTexture) -> u64 {
-    rg_hash_rs_asset_path(rs_gui_texture_rel_path(tex))
+    rs_atlas_texture_hash(tex)
 }
 
 /// Input view model for `render_disk_interface_gui` (`211 x 211`).
@@ -862,32 +861,6 @@ priv fn rg_ratio01_i64(amount: i64, cap: i64) -> f32 {
         return 1.0f32
     }
     rg_clamp_f32((amount.to_f64() / cap.to_f64()).to_f32(), 0.0f32, 1.0f32)
-}
-
-priv fn rg_hash_rs_asset_path(rel: str) -> u64 {
-    let pb: [u8] = RG_ASSET_PREFIX
-    let rb: [u8] = rel
-    let plen: u64 = pb.len()
-    let rlen: u64 = rb.len()
-    let total: u64 = plen + rlen
-    if total <= 256u64 {
-        let buf: [u8; 256] = [0u8; 256]
-        let i: u64 = 0u64
-        while i < plen {
-            buf[i] = pb[i]
-            i += 1u64
-        }
-        let j: u64 = 0u64
-        while j < rlen {
-            buf[plen + j] = rb[j]
-            j += 1u64
-        }
-        return std.hash.xxh64(buf[0u64..total], 0u64)
-    }
-    let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total)
-    tmp.push_bytes(pb)
-    tmp.push_bytes(rb)
-    std.hash.xxh64(tmp.view_of(), 0u64)
 }
 
 priv fn rg_bps_i64(amount: i64, cap: i64, creative: bool) -> u16 {
@@ -3648,73 +3621,1509 @@ pub fn render_storage_monitor_gui(
     }
 }
 
-/// Number of self-contained demo screens selectable via `render_demo_screen`.
-pub const RS_DEMO_SCREEN_COUNT: u8 = 6u8
+// ---------------------------------------------------------------------------
+// Canonical Wave 4B `ContainerSession` + `SyncSchema` + `GuiAtlasTable` + `UiV2`
+// ---------------------------------------------------------------------------
 
-priv fn rg_center_origin(ctx: ui.UiContext, panel_w: f32, panel_h: f32) -> (f32, f32) {
-    let vw: f32 = if ctx.width > 0i32 { ctx.width.to_f32() } else { panel_w }
-    let vh: f32 = if ctx.height > 0i32 { ctx.height.to_f32() } else { panel_h }
-    let ox: f32 = kit_vanilla.snap_px(rg_max_f32(0.0f32, (vw - panel_w) * 0.5f32))
-    let oy: f32 = kit_vanilla.snap_px(rg_max_f32(0.0f32, (vh - panel_h) * 0.5f32))
-    (ox, oy)
+/// Total number of core Refined Storage screens managed by `RsScreenBinding`.
+pub const RS_CORE_SCREEN_COUNT: u8 = 10u8
+
+/// Slot group ID for the 27-slot player main backpack (`PlayerMain`).
+pub const RS_GROUP_PLAYER_MAIN: u8 = 0u8
+/// Slot group ID for the 9-slot player hotbar (`PlayerHotbar`).
+pub const RS_GROUP_PLAYER_HOTBAR: u8 = 1u8
+/// Slot group ID for machine input / crafting matrix slots.
+pub const RS_GROUP_MACHINE_IN: u8 = 2u8
+/// Slot group ID for take-only crafting or machine output slots.
+pub const RS_GROUP_MACHINE_OUT: u8 = 3u8
+/// Slot group ID for storage disk bays (Disk Drive or Disk Interface input).
+pub const RS_GROUP_DISK: u8 = 4u8
+/// Slot group ID for Disk Interface output disk bays.
+pub const RS_GROUP_DISK_OUT: u8 = 5u8
+/// Slot group ID for upgrade slots.
+pub const RS_GROUP_UPGRADE: u8 = 6u8
+/// Slot group ID for zero-mass ghost filter and pattern template slots.
+pub const RS_GROUP_GHOST: u8 = 7u8
+/// Slot group ID for Security Manager card slots.
+pub const RS_GROUP_SECURITY: u8 = 8u8
+/// Slot group ID for the Pattern Grid blank pattern slot.
+pub const RS_GROUP_PATTERN_BLANK: u8 = 9u8
+/// Slot group ID for the Pattern Grid encoded pattern slot.
+pub const RS_GROUP_PATTERN_OUT: u8 = 10u8
+
+/// Exhaustive selector covering all 10 core Refined Storage screens bound to
+/// `storage.ContainerSession`, `net.SyncSchema`, `theme.GuiAtlasTable`, and `marrow.UiV2`.
+@derive(Copy, Eq)
+pub enum RsCoreScreen {
+    /// Standard virtual-scrolled storage Grid (Item / Fluid / All).
+    Grid,
+    /// Crafting Grid with `3x3` crafting matrix and large result slot.
+    CraftingGrid,
+    /// Pattern Grid with `3x3` ghost inputs/outputs, 4 tabs, blank/encoded slots, and JEI `[+]`.
+    PatternGrid,
+    /// 8-slot Disk Drive screen with 9 ghost filters and capacity gauge.
+    Drive,
+    /// Importer, Exporter, or Interface screen (selected via `RsIoKind`).
+    Io,
+    /// Autocrafting Monitor screen with task sidebar, status cards, and tree preview.
+    AutocraftMonitor,
+    /// Controller energy telemetry screen with scrollable node breakdown and player inventory.
+    Controller,
+    /// Security Manager screen with 18 player card slots, fallback slot, and 6 permissions.
+    Security,
+    /// Disk Interface screen with 3 input and 3 output disk bays, 9 filters, and 4 upgrades.
+    DiskInterface,
+    /// Storage Monitor screen with 1 centered ghost filter slot and cached readout.
+    StorageMonitor,
 }
 
-/// Renders a self-contained Refined Storage demo screen (`screen_idx % 6`) centered onto
-/// `ctx` using the requested theme polarity (`dark`).
+/// Maps `index` (`0..RS_CORE_SCREEN_COUNT`) to its `RsCoreScreen` variant.
+pub fn rs_core_screen_at(index: u8) -> Option<RsCoreScreen> {
+    match index {
+        0u8 => .Some(RsCoreScreen.Grid),
+        1u8 => .Some(RsCoreScreen.CraftingGrid),
+        2u8 => .Some(RsCoreScreen.PatternGrid),
+        3u8 => .Some(RsCoreScreen.Drive),
+        4u8 => .Some(RsCoreScreen.Io),
+        5u8 => .Some(RsCoreScreen.AutocraftMonitor),
+        6u8 => .Some(RsCoreScreen.Controller),
+        7u8 => .Some(RsCoreScreen.Security),
+        8u8 => .Some(RsCoreScreen.DiskInterface),
+        9u8 => .Some(RsCoreScreen.StorageMonitor),
+        _ => .None,
+    }
+}
+
+/// Returns the canonical `net.ScreenSessionTable` / `ContainerSession` kind ID for `screen`.
+pub fn rs_core_screen_id(screen: RsCoreScreen) -> u32 {
+    match screen {
+        .Grid => RS_SCREEN_GRID,
+        .CraftingGrid => RS_SCREEN_CRAFTING_GRID,
+        .PatternGrid => RS_SCREEN_PATTERN_GRID,
+        .Drive => RS_SCREEN_DISK_DRIVE,
+        .Io => RS_SCREEN_IO_ID.to_u32(),
+        .AutocraftMonitor => RS_SCREEN_AUTOCRAFTING_MONITOR,
+        .Controller => RS_SCREEN_CONTROLLER_ID.to_u32(),
+        .Security => RS_SCREEN_SECURITY_ID.to_u32(),
+        .DiskInterface => RS_SCREEN_DISK_INTERFACE_ID.to_u32(),
+        .StorageMonitor => RS_SCREEN_STORAGE_MONITOR_ID.to_u32(),
+    }
+}
+
+/// Returns the `theme.GuiAtlasTable` `ScreenSpec.id` (`0..11`) for `(screen, io_kind)`.
+pub fn rs_core_screen_table_id(screen: RsCoreScreen, io_kind: RsIoKind) -> u16 {
+    match screen {
+        .Grid => rs_atlas_screen_id(RsAtlasScreen.Grid),
+        .CraftingGrid => rs_atlas_screen_id(RsAtlasScreen.CraftingGrid),
+        .PatternGrid => RS_TABLE_SCREEN_PATTERN_GRID,
+        .Drive => rs_atlas_screen_id(RsAtlasScreen.DiskDrive),
+        .Io => match io_kind {
+            .Importer => rs_atlas_screen_id(RsAtlasScreen.Importer),
+            .Exporter => rs_atlas_screen_id(RsAtlasScreen.Exporter),
+            .Interface => rs_atlas_screen_id(RsAtlasScreen.Interface),
+        },
+        .AutocraftMonitor => RS_TABLE_SCREEN_AUTOCRAFT_MONITOR,
+        .Controller => rs_atlas_screen_id(RsAtlasScreen.Controller),
+        .Security => rs_atlas_screen_id(RsAtlasScreen.SecurityManager),
+        .DiskInterface => rs_atlas_screen_id(RsAtlasScreen.DiskInterface),
+        .StorageMonitor => rs_atlas_screen_id(RsAtlasScreen.StorageMonitor),
+    }
+}
+
+/// Returns the display title for `(screen, io_kind)`.
+pub fn rs_core_screen_title(screen: RsCoreScreen, io_kind: RsIoKind) -> str {
+    match screen {
+        .Grid => "Grid",
+        .CraftingGrid => "Crafting Grid",
+        .PatternGrid => "Pattern Grid",
+        .Drive => "Disk Drive",
+        .Io => match io_kind {
+            .Importer => "Importer",
+            .Exporter => "Exporter",
+            .Interface => "Interface",
+        },
+        .AutocraftMonitor => "Autocrafting Monitor",
+        .Controller => "Controller",
+        .Security => "Security Manager",
+        .DiskInterface => "Disk Interface",
+        .StorageMonitor => "Storage Monitor",
+    }
+}
+
+priv fn rg_atlas_kind_to_session(kind: RsSlotKind) -> (storage.SlotKind, u8, i32) {
+    match kind {
+        .PlayerMain => (storage.SlotKind.PlayerMain, RS_GROUP_PLAYER_MAIN, 64i32),
+        .PlayerHotbar => (storage.SlotKind.PlayerHotbar, RS_GROUP_PLAYER_HOTBAR, 64i32),
+        .CraftingMatrix => (storage.SlotKind.MachineInput, RS_GROUP_MACHINE_IN, 64i32),
+        .CraftingResult => (storage.SlotKind.MachineOutput, RS_GROUP_MACHINE_OUT, 64i32),
+        .Disk => (storage.SlotKind.Upgrade, RS_GROUP_DISK, 1i32),
+        .DiskInput => (storage.SlotKind.Upgrade, RS_GROUP_DISK, 1i32),
+        .DiskOutput => (storage.SlotKind.MachineOutput, RS_GROUP_DISK_OUT, 1i32),
+        .Filter => (storage.SlotKind.GhostFilter, RS_GROUP_GHOST, 64i32),
+        .ExportedResource => (storage.SlotKind.MachineInput, RS_GROUP_MACHINE_IN, 64i32),
+        .Upgrade => (storage.SlotKind.Upgrade, RS_GROUP_UPGRADE, 1i32),
+        .SecurityCard => (storage.SlotKind.Upgrade, RS_GROUP_SECURITY, 1i32),
+        .FallbackSecurityCard => (storage.SlotKind.Upgrade, RS_GROUP_SECURITY, 1i32),
+    }
+}
+
+priv fn rg_add_player_inv_slots(mut s: storage.ContainerSession, inv_y: i32) {
+    let i: u16 = 0u16
+    while i < 27u16 {
+        let col: i32 = (i % 9u16).to_i32()
+        let row: i32 = (i / 9u16).to_i32()
+        let _: u16 = storage.ContainerSession.add_slot(
+            mut s,
+            storage.SlotKind.PlayerMain,
+            RS_GROUP_PLAYER_MAIN,
+            (8i32 + col * RS_ATLAS_SLOT_PITCH).to_i16(),
+            (inv_y + row * RS_ATLAS_SLOT_PITCH).to_i16(),
+            64i32,
+            0u64,
+        )
+        i += 1u16
+    }
+    let h: u16 = 0u16
+    while h < 9u16 {
+        let _: u16 = storage.ContainerSession.add_slot(
+            mut s,
+            storage.SlotKind.PlayerHotbar,
+            RS_GROUP_PLAYER_HOTBAR,
+            (8i32 + h.to_i32() * RS_ATLAS_SLOT_PITCH).to_i16(),
+            (inv_y + RS_ATLAS_HOTBAR_OFFSET_Y).to_i16(),
+            64i32,
+            0u64,
+        )
+        h += 1u16
+    }
+}
+
+priv fn rg_add_atlas_slots(mut s: storage.ContainerSession, atlas_screen: RsAtlasScreen, visible_rows: u16) {
+    let spec: RsScreenSpec = rs_screen_spec(atlas_screen, visible_rows)
+    let i: u16 = 0u16
+    while i < spec.slot_count {
+        if rs_screen_slot_at(atlas_screen, visible_rows, i) is .Some(sc) {
+            let (sk, grp, cap): (storage.SlotKind, u8, i32) = rg_atlas_kind_to_session(sc.kind)
+            let _: u16 = storage.ContainerSession.add_slot(mut s, sk, grp, sc.x.to_i16(), sc.y.to_i16(), cap, 0u64)
+        }
+        i += 1u16
+    }
+}
+
+priv fn rg_add_player_swap_rules(mut s: storage.ContainerSession, prio: u8) {
+    storage.ContainerSession.add_rule(mut s, RS_GROUP_PLAYER_MAIN, RS_GROUP_PLAYER_HOTBAR, prio, false)
+    storage.ContainerSession.add_rule(mut s, RS_GROUP_PLAYER_HOTBAR, RS_GROUP_PLAYER_MAIN, prio, false)
+}
+
+/// Builds the authoritative `storage.ContainerSession` with exact upstream `SlotDef`
+/// coordinates, `SlotKind` semantics, and deterministic shift-click `QuickMoveRule`s
+/// for `(screen, io_kind)` at `visible_rows`.
+pub fn rs_build_container_session(
+    screen: RsCoreScreen,
+    io_kind: RsIoKind,
+    visible_rows: u16,
+    player_entity_id: u64,
+    screen_id: u32,
+    dim: i32,
+    bx: i32,
+    by: i32,
+    bz: i32,
+) -> storage.ContainerSession {
+    let rows: u16 = rg_clamp_u32(visible_rows.to_u32(), RS_ATLAS_GRID_MIN_ROWS.to_u32(), RS_GRID_MAX_VISIBLE_ROWS).to_u16()
+    let s: storage.ContainerSession = storage.ContainerSession.new(player_entity_id, screen_id, dim, bx, by, bz)
+    match screen {
+        .Grid => {
+            rg_add_atlas_slots(mut s, RsAtlasScreen.Grid, rows)
+            rg_add_player_swap_rules(mut s, 10u8)
+        },
+        .CraftingGrid => {
+            rg_add_atlas_slots(mut s, RsAtlasScreen.CraftingGrid, rows)
+            storage.ContainerSession.add_rule(mut s, RS_GROUP_MACHINE_OUT, RS_GROUP_PLAYER_HOTBAR, 0u8, true)
+            storage.ContainerSession.add_rule(mut s, RS_GROUP_MACHINE_OUT, RS_GROUP_PLAYER_MAIN, 1u8, true)
+            storage.ContainerSession.add_rule(mut s, RS_GROUP_MACHINE_IN, RS_GROUP_PLAYER_MAIN, 0u8, false)
+            storage.ContainerSession.add_rule(mut s, RS_GROUP_MACHINE_IN, RS_GROUP_PLAYER_HOTBAR, 1u8, false)
+            storage.ContainerSession.add_rule(mut s, RS_GROUP_PLAYER_MAIN, RS_GROUP_MACHINE_IN, 0u8, false)
+            storage.ContainerSession.add_rule(mut s, RS_GROUP_PLAYER_HOTBAR, RS_GROUP_MACHINE_IN, 0u8, false)
+            rg_add_player_swap_rules(mut s, 10u8)
+        },
+        .PatternGrid => {
+            let extra_y: i32 = RS_ATLAS_GRID_TOP_H.to_i32() + rows.to_i32() * RS_ATLAS_GRID_ROW_H.to_i32() + 6i32
+            let inv_inner_y: i32 = extra_y + 90i32
+            rg_add_player_inv_slots(mut s, inv_inner_y)
+            // 36..44: 3x3 ghost inputs.
+            let i: u16 = 0u16
+            while i < 9u16 {
+                let col: i32 = (i % 3u16).to_i32()
+                let row: i32 = (i / 3u16).to_i32()
+                let _: u16 = storage.ContainerSession.add_slot(
+                    mut s,
+                    storage.SlotKind.GhostFilter,
+                    RS_GROUP_GHOST,
+                    (8i32 + col * RS_ATLAS_SLOT_PITCH).to_i16(),
+                    (extra_y + 1i32 + row * RS_ATLAS_SLOT_PITCH).to_i16(),
+                    64i32,
+                    0u64,
+                )
+                i += 1u16
+            }
+            // 45..53: 3x3 ghost outputs.
+            i = 0u16
+            while i < 9u16 {
+                let col: i32 = (i % 3u16).to_i32()
+                let row: i32 = (i / 3u16).to_i32()
+                let _: u16 = storage.ContainerSession.add_slot(
+                    mut s,
+                    storage.SlotKind.GhostFilter,
+                    RS_GROUP_GHOST,
+                    (82i32 + col * RS_ATLAS_SLOT_PITCH).to_i16(),
+                    (extra_y + 1i32 + row * RS_ATLAS_SLOT_PITCH).to_i16(),
+                    64i32,
+                    0u64,
+                )
+                i += 1u16
+            }
+            // 54: blank pattern input (restricted to `refinedstorage:pattern`), 55: encoded pattern.
+            let pat_hash: u64 = rs_canonical_item_key(RS_PATTERN).id_hash
+            let _: u16 = storage.ContainerSession.add_slot(mut s, storage.SlotKind.MachineInput, RS_GROUP_PATTERN_BLANK, 140i16, (extra_y + 3i32).to_i16(), 64i32, pat_hash)
+            let _: u16 = storage.ContainerSession.add_slot(mut s, storage.SlotKind.MachineInput, RS_GROUP_PATTERN_OUT, 140i16, (extra_y + 35i32).to_i16(), 1i32, pat_hash)
+            storage.ContainerSession.add_rule(mut s, RS_GROUP_PATTERN_OUT, RS_GROUP_PLAYER_MAIN, 0u8, false)
+            storage.ContainerSession.add_rule(mut s, RS_GROUP_PATTERN_OUT, RS_GROUP_PLAYER_HOTBAR, 1u8, false)
+            storage.ContainerSession.add_rule(mut s, RS_GROUP_PATTERN_BLANK, RS_GROUP_PLAYER_MAIN, 0u8, false)
+            storage.ContainerSession.add_rule(mut s, RS_GROUP_PATTERN_BLANK, RS_GROUP_PLAYER_HOTBAR, 1u8, false)
+            storage.ContainerSession.add_rule(mut s, RS_GROUP_PLAYER_MAIN, RS_GROUP_PATTERN_BLANK, 0u8, false)
+            storage.ContainerSession.add_rule(mut s, RS_GROUP_PLAYER_HOTBAR, RS_GROUP_PATTERN_BLANK, 0u8, false)
+            rg_add_player_swap_rules(mut s, 10u8)
+        },
+        .Drive => {
+            rg_add_atlas_slots(mut s, RsAtlasScreen.DiskDrive, 0u16)
+            storage.ContainerSession.add_rule(mut s, RS_GROUP_DISK, RS_GROUP_PLAYER_MAIN, 0u8, false)
+            storage.ContainerSession.add_rule(mut s, RS_GROUP_DISK, RS_GROUP_PLAYER_HOTBAR, 1u8, false)
+            storage.ContainerSession.add_rule(mut s, RS_GROUP_PLAYER_MAIN, RS_GROUP_DISK, 0u8, false)
+            storage.ContainerSession.add_rule(mut s, RS_GROUP_PLAYER_HOTBAR, RS_GROUP_DISK, 0u8, false)
+            rg_add_player_swap_rules(mut s, 10u8)
+        },
+        .Io => {
+            let ascr: RsAtlasScreen = match io_kind {
+                .Importer => RsAtlasScreen.Importer,
+                .Exporter => RsAtlasScreen.Exporter,
+                .Interface => RsAtlasScreen.Interface,
+            }
+            rg_add_atlas_slots(mut s, ascr, 0u16)
+            storage.ContainerSession.add_rule(mut s, RS_GROUP_UPGRADE, RS_GROUP_PLAYER_MAIN, 0u8, false)
+            storage.ContainerSession.add_rule(mut s, RS_GROUP_UPGRADE, RS_GROUP_PLAYER_HOTBAR, 1u8, false)
+            storage.ContainerSession.add_rule(mut s, RS_GROUP_PLAYER_MAIN, RS_GROUP_UPGRADE, 0u8, false)
+            storage.ContainerSession.add_rule(mut s, RS_GROUP_PLAYER_HOTBAR, RS_GROUP_UPGRADE, 0u8, false)
+            if io_kind == RsIoKind.Interface {
+                storage.ContainerSession.add_rule(mut s, RS_GROUP_MACHINE_IN, RS_GROUP_PLAYER_MAIN, 0u8, false)
+                storage.ContainerSession.add_rule(mut s, RS_GROUP_MACHINE_IN, RS_GROUP_PLAYER_HOTBAR, 1u8, false)
+                storage.ContainerSession.add_rule(mut s, RS_GROUP_PLAYER_MAIN, RS_GROUP_MACHINE_IN, 1u8, false)
+                storage.ContainerSession.add_rule(mut s, RS_GROUP_PLAYER_HOTBAR, RS_GROUP_MACHINE_IN, 1u8, false)
+            }
+            rg_add_player_swap_rules(mut s, 10u8)
+        },
+        .AutocraftMonitor => {},
+        .Controller => {
+            rg_add_atlas_slots(mut s, RsAtlasScreen.Controller, 0u16)
+            rg_add_player_swap_rules(mut s, 10u8)
+        },
+        .Security => {
+            rg_add_atlas_slots(mut s, RsAtlasScreen.SecurityManager, 0u16)
+            storage.ContainerSession.add_rule(mut s, RS_GROUP_SECURITY, RS_GROUP_PLAYER_MAIN, 0u8, false)
+            storage.ContainerSession.add_rule(mut s, RS_GROUP_SECURITY, RS_GROUP_PLAYER_HOTBAR, 1u8, false)
+            storage.ContainerSession.add_rule(mut s, RS_GROUP_PLAYER_MAIN, RS_GROUP_SECURITY, 0u8, false)
+            storage.ContainerSession.add_rule(mut s, RS_GROUP_PLAYER_HOTBAR, RS_GROUP_SECURITY, 0u8, false)
+            rg_add_player_swap_rules(mut s, 10u8)
+        },
+        .DiskInterface => {
+            rg_add_atlas_slots(mut s, RsAtlasScreen.DiskInterface, 0u16)
+            storage.ContainerSession.add_rule(mut s, RS_GROUP_DISK_OUT, RS_GROUP_PLAYER_MAIN, 0u8, false)
+            storage.ContainerSession.add_rule(mut s, RS_GROUP_DISK_OUT, RS_GROUP_PLAYER_HOTBAR, 1u8, false)
+            storage.ContainerSession.add_rule(mut s, RS_GROUP_DISK, RS_GROUP_PLAYER_MAIN, 0u8, false)
+            storage.ContainerSession.add_rule(mut s, RS_GROUP_DISK, RS_GROUP_PLAYER_HOTBAR, 1u8, false)
+            storage.ContainerSession.add_rule(mut s, RS_GROUP_UPGRADE, RS_GROUP_PLAYER_MAIN, 0u8, false)
+            storage.ContainerSession.add_rule(mut s, RS_GROUP_UPGRADE, RS_GROUP_PLAYER_HOTBAR, 1u8, false)
+            storage.ContainerSession.add_rule(mut s, RS_GROUP_PLAYER_MAIN, RS_GROUP_DISK, 0u8, false)
+            storage.ContainerSession.add_rule(mut s, RS_GROUP_PLAYER_HOTBAR, RS_GROUP_DISK, 0u8, false)
+            storage.ContainerSession.add_rule(mut s, RS_GROUP_PLAYER_MAIN, RS_GROUP_UPGRADE, 1u8, false)
+            storage.ContainerSession.add_rule(mut s, RS_GROUP_PLAYER_HOTBAR, RS_GROUP_UPGRADE, 1u8, false)
+            rg_add_player_swap_rules(mut s, 10u8)
+        },
+        .StorageMonitor => {
+            rg_add_atlas_slots(mut s, RsAtlasScreen.StorageMonitor, 0u16)
+            rg_add_player_swap_rules(mut s, 10u8)
+        },
+    }
+    s
+}
+
+/// Sentinel invalid `net.SyncSchema` field handle index (`>= SYNC_MAX_FIELDS`).
+pub const RS_SYNC_NONE: u16 = 0xFFFFu16
+
+priv fn rg_sync_bool(mut s: net.SyncSchema, name: str, acc: net.SyncAccess) -> net.SyncBool {
+    let r: Result<net.SyncBool, net.SyncErr> = try net.SyncSchema.add_bool_with(mut s, name, acc)
+    match r {
+        .Ok(h) => h,
+        .Err(_) => net.SyncBool { id: RS_SYNC_NONE },
+    }
+}
+
+priv fn rg_sync_i64(mut s: net.SyncSchema, name: str, acc: net.SyncAccess) -> net.SyncI64 {
+    let r: Result<net.SyncI64, net.SyncErr> = try net.SyncSchema.add_i64_with(mut s, name, acc)
+    match r {
+        .Ok(h) => h,
+        .Err(_) => net.SyncI64 { id: RS_SYNC_NONE },
+    }
+}
+
+priv fn rg_sync_f32(mut s: net.SyncSchema, name: str, acc: net.SyncAccess) -> net.SyncF32 {
+    let r: Result<net.SyncF32, net.SyncErr> = try net.SyncSchema.add_f32_with(mut s, name, acc)
+    match r {
+        .Ok(h) => h,
+        .Err(_) => net.SyncF32 { id: RS_SYNC_NONE },
+    }
+}
+
+priv fn rg_sync_str(mut s: net.SyncSchema, name: str, acc: net.SyncAccess) -> net.SyncStr {
+    let r: Result<net.SyncStr, net.SyncErr> = try net.SyncSchema.add_str_with(mut s, name, acc)
+    match r {
+        .Ok(h) => h,
+        .Err(_) => net.SyncStr { id: RS_SYNC_NONE },
+    }
+}
+
+priv fn rg_sync_stack(mut s: net.SyncSchema, name: str, acc: net.SyncAccess) -> net.SyncStack {
+    let r: Result<net.SyncStack, net.SyncErr> = try net.SyncSchema.add_stack_with(mut s, name, acc)
+    match r {
+        .Ok(h) => h,
+        .Err(_) => net.SyncStack { id: RS_SYNC_NONE },
+    }
+}
+
+/// Typed `net.SyncSchema` bundle for any of the 10 core Refined Storage screens.
 ///
-/// Screen indices: `0` Crafting Grid, `1` Disk Drive, `2` Importer IO,
-/// `3` Autocraft Monitor, `4` Controller, `5` Security Manager.
-pub fn render_demo_screen(mut ctx: ui.UiContext, screen_idx: u8, dark: bool) {
-    if ctx.owner_mod.len() == 0u64 {
-        ui.set_owner_mod(mut ctx, "refinedstorage")
+/// Unused handles on a given screen equal `RS_SYNC_NONE` (`0xFFFF`).
+pub struct RsScreenSyncSchema {
+    /// Owning `RsCoreScreen` selector.
+    pub screen: RsCoreScreen
+    /// Canonical `net.SyncSchema` whose `schema_hash` validates every S2C/C2S frame.
+    pub schema: net.SyncSchema
+    /// Grid search query (`ClientWritable`).
+    pub query: net.SyncStr
+    /// Redstone mode (`0..=2`, `ClientWritable`).
+    pub redstone_mode: net.SyncI64
+    /// Grid sort direction (`0` Asc, `1` Desc, `ClientWritable`).
+    pub sort_dir: net.SyncI64
+    /// Grid sort key (`0..=4`, `ClientWritable`).
+    pub sort_key: net.SyncI64
+    /// Grid search mode (`0..=3`, `ClientWritable`).
+    pub search_mode: net.SyncI64
+    /// Grid resource-domain view mode (`0` All, `1` Items, `2` Fluids, `ClientWritable`).
+    pub view_mode: net.SyncI64
+    /// Exact metadata match toggle (`ClientWritable`).
+    pub exact_match: net.SyncBool
+    /// Visible grid row count (`ServerOnly`).
+    pub visible_rows: net.SyncI64
+    /// Total virtualized grid item count (`ServerOnly`).
+    pub total_items: net.SyncI64
+    /// Crafting arrow progress (`ServerOnly`).
+    pub arrow_progress: net.SyncF32
+    /// Pattern Grid active tab (`0..=3`, `ClientWritable`).
+    pub pattern_tab: net.SyncI64
+    /// Pattern Grid exact-match toggle (`ClientWritable`).
+    pub pattern_exact: net.SyncBool
+    /// Pattern Grid source recipe ID (`ServerOnly`).
+    pub pattern_recipe_id: net.SyncI64
+    /// Filter mode (`0` Whitelist, `1` Blacklist, `ClientWritable`).
+    pub filter_mode: net.SyncI64
+    /// Fuzzy match toggle (`ClientWritable`).
+    pub fuzzy_mode: net.SyncBool
+    /// Storage access mode (`1..=3`, `ClientWritable`).
+    pub access_mode: net.SyncI64
+    /// Storage priority (`ClientWritable`).
+    pub priority: net.SyncI64
+    /// Void excess flag (`ClientWritable`).
+    pub void_excess: net.SyncBool
+    /// Stored units (`ServerOnly`).
+    pub stored: net.SyncI64
+    /// Capacity (`ServerOnly`).
+    pub capacity: net.SyncI64
+    /// Creative flag (`ServerOnly`).
+    pub creative: net.SyncBool
+    /// Regulator mode flag (`ClientWritable`).
+    pub regulator_mode: net.SyncBool
+    /// Regulator target quantity (`ClientWritable`).
+    pub regulator_target: net.SyncI64
+    /// Selected IO kind (`0` Importer, `1` Exporter, `2` Interface, `ServerOnly`).
+    pub io_kind: net.SyncI64
+    /// Selected autocraft task index (`ClientWritable`).
+    pub selected_task: net.SyncI64
+    /// Active autocraft task count (`ServerOnly`).
+    pub task_count: net.SyncI64
+    /// Autocraft processing bucket total (`ServerOnly`).
+    pub processing_count: net.SyncI64
+    /// Autocraft crafting bucket total (`ServerOnly`).
+    pub crafting_count: net.SyncI64
+    /// Autocraft scheduled bucket total (`ServerOnly`).
+    pub scheduled_count: net.SyncI64
+    /// Autocraft missing bucket total (`ServerOnly`).
+    pub missing_count: net.SyncI64
+    /// Controller stored energy (`ServerOnly`).
+    pub energy: net.SyncI64
+    /// Controller total drain in `E/t` (`ServerOnly`).
+    pub total_drain: net.SyncI64
+    /// Controller online flag (`ServerOnly`).
+    pub online: net.SyncBool
+    /// Controller aggregated node row count (`ServerOnly`).
+    pub node_count: net.SyncI64
+    /// Security selected card slot (`ClientWritable`).
+    pub selected_card: net.SyncI64
+    /// Security permission mask (`ClientWritable`).
+    pub perm_mask: net.SyncI64
+    /// Security enforcement active toggle (`ClientWritable`).
+    pub active: net.SyncBool
+    /// Security selected card display label (`ServerOnly`).
+    pub selected_label: net.SyncStr
+    /// Disk Interface transfer mode (`0` InsertIntoNet, `1` ExtractFromNet, `ClientWritable`).
+    pub transfer_mode: net.SyncI64
+    /// Disk Interface progress (`ServerOnly`).
+    pub progress: net.SyncF32
+    /// Storage Monitor cached quantity (`ServerOnly`).
+    pub cached_amount: net.SyncI64
+    /// Storage Monitor monitored resource stack (`ServerOnly`).
+    pub filter_stack: net.SyncStack
+}
+
+priv fn rg_empty_sync_schema(screen: RsCoreScreen) -> RsScreenSyncSchema {
+    let nb: net.SyncBool = net.SyncBool { id: RS_SYNC_NONE }
+    let ni: net.SyncI64 = net.SyncI64 { id: RS_SYNC_NONE }
+    let nf: net.SyncF32 = net.SyncF32 { id: RS_SYNC_NONE }
+    let ns: net.SyncStr = net.SyncStr { id: RS_SYNC_NONE }
+    let nk: net.SyncStack = net.SyncStack { id: RS_SYNC_NONE }
+    RsScreenSyncSchema {
+        screen: screen, schema: net.SyncSchema.new(),
+        query: ns, redstone_mode: ni, sort_dir: ni, sort_key: ni, search_mode: ni, view_mode: ni,
+        exact_match: nb, visible_rows: ni, total_items: ni, arrow_progress: nf,
+        pattern_tab: ni, pattern_exact: nb, pattern_recipe_id: ni,
+        filter_mode: ni, fuzzy_mode: nb, access_mode: ni, priority: ni, void_excess: nb,
+        stored: ni, capacity: ni, creative: nb,
+        regulator_mode: nb, regulator_target: ni, io_kind: ni,
+        selected_task: ni, task_count: ni, processing_count: ni, crafting_count: ni, scheduled_count: ni, missing_count: ni,
+        energy: ni, total_drain: ni, online: nb, node_count: ni,
+        selected_card: ni, perm_mask: ni, active: nb, selected_label: ns,
+        transfer_mode: ni, progress: nf, cached_amount: ni, filter_stack: nk,
     }
-    let th: kit_vanilla.VanillaTheme = if dark {
-        kit_vanilla.VanillaTheme.dark()
+}
+
+priv fn rg_register_grid_sync_fields(mut ss: RsScreenSyncSchema) {
+    let cw: net.SyncAccess = net.SyncAccess.ClientWritable
+    let so: net.SyncAccess = net.SyncAccess.ServerOnly
+    ss.query = rg_sync_str(mut ss.schema, "query", cw)
+    ss.redstone_mode = rg_sync_i64(mut ss.schema, "redstone_mode", cw)
+    ss.sort_dir = rg_sync_i64(mut ss.schema, "sort_dir", cw)
+    ss.sort_key = rg_sync_i64(mut ss.schema, "sort_key", cw)
+    ss.search_mode = rg_sync_i64(mut ss.schema, "search_mode", cw)
+    ss.view_mode = rg_sync_i64(mut ss.schema, "view_mode", cw)
+    ss.exact_match = rg_sync_bool(mut ss.schema, "exact_match", cw)
+    ss.visible_rows = rg_sync_i64(mut ss.schema, "visible_rows", so)
+    ss.total_items = rg_sync_i64(mut ss.schema, "total_items", so)
+}
+
+/// Builds the deterministic `RsScreenSyncSchema` for `screen`.
+pub fn rs_build_sync_schema(screen: RsCoreScreen) -> RsScreenSyncSchema {
+    let ss: RsScreenSyncSchema = rg_empty_sync_schema(screen)
+    let cw: net.SyncAccess = net.SyncAccess.ClientWritable
+    let so: net.SyncAccess = net.SyncAccess.ServerOnly
+    match screen {
+        .Grid => rg_register_grid_sync_fields(mut ss),
+        .CraftingGrid => {
+            rg_register_grid_sync_fields(mut ss)
+            ss.arrow_progress = rg_sync_f32(mut ss.schema, "arrow_progress", so)
+        },
+        .PatternGrid => {
+            rg_register_grid_sync_fields(mut ss)
+            ss.pattern_tab = rg_sync_i64(mut ss.schema, "pattern_tab", cw)
+            ss.pattern_exact = rg_sync_bool(mut ss.schema, "pattern_exact", cw)
+            ss.pattern_recipe_id = rg_sync_i64(mut ss.schema, "pattern_recipe_id", so)
+        },
+        .Drive => {
+            ss.redstone_mode = rg_sync_i64(mut ss.schema, "redstone_mode", cw)
+            ss.filter_mode = rg_sync_i64(mut ss.schema, "filter_mode", cw)
+            ss.exact_match = rg_sync_bool(mut ss.schema, "exact_match", cw)
+            ss.access_mode = rg_sync_i64(mut ss.schema, "access_mode", cw)
+            ss.priority = rg_sync_i64(mut ss.schema, "priority", cw)
+            ss.void_excess = rg_sync_bool(mut ss.schema, "void_excess", cw)
+            ss.stored = rg_sync_i64(mut ss.schema, "stored", so)
+            ss.capacity = rg_sync_i64(mut ss.schema, "capacity", so)
+            ss.creative = rg_sync_bool(mut ss.schema, "creative", so)
+        },
+        .Io => {
+            ss.redstone_mode = rg_sync_i64(mut ss.schema, "redstone_mode", cw)
+            ss.filter_mode = rg_sync_i64(mut ss.schema, "filter_mode", cw)
+            ss.fuzzy_mode = rg_sync_bool(mut ss.schema, "fuzzy_mode", cw)
+            ss.regulator_mode = rg_sync_bool(mut ss.schema, "regulator_mode", cw)
+            ss.regulator_target = rg_sync_i64(mut ss.schema, "regulator_target", cw)
+            ss.io_kind = rg_sync_i64(mut ss.schema, "io_kind", so)
+        },
+        .AutocraftMonitor => {
+            ss.selected_task = rg_sync_i64(mut ss.schema, "selected_task", cw)
+            ss.task_count = rg_sync_i64(mut ss.schema, "task_count", so)
+            ss.processing_count = rg_sync_i64(mut ss.schema, "processing_count", so)
+            ss.crafting_count = rg_sync_i64(mut ss.schema, "crafting_count", so)
+            ss.scheduled_count = rg_sync_i64(mut ss.schema, "scheduled_count", so)
+            ss.missing_count = rg_sync_i64(mut ss.schema, "missing_count", so)
+        },
+        .Controller => {
+            ss.redstone_mode = rg_sync_i64(mut ss.schema, "redstone_mode", cw)
+            ss.energy = rg_sync_i64(mut ss.schema, "energy", so)
+            ss.capacity = rg_sync_i64(mut ss.schema, "capacity", so)
+            ss.total_drain = rg_sync_i64(mut ss.schema, "total_drain", so)
+            ss.online = rg_sync_bool(mut ss.schema, "online", so)
+            ss.creative = rg_sync_bool(mut ss.schema, "creative", so)
+            ss.node_count = rg_sync_i64(mut ss.schema, "node_count", so)
+        },
+        .Security => {
+            ss.selected_card = rg_sync_i64(mut ss.schema, "selected_card", cw)
+            ss.perm_mask = rg_sync_i64(mut ss.schema, "perm_mask", cw)
+            ss.active = rg_sync_bool(mut ss.schema, "active", cw)
+            ss.selected_label = rg_sync_str(mut ss.schema, "selected_label", so)
+        },
+        .DiskInterface => {
+            ss.redstone_mode = rg_sync_i64(mut ss.schema, "redstone_mode", cw)
+            ss.transfer_mode = rg_sync_i64(mut ss.schema, "transfer_mode", cw)
+            ss.filter_mode = rg_sync_i64(mut ss.schema, "filter_mode", cw)
+            ss.fuzzy_mode = rg_sync_bool(mut ss.schema, "fuzzy_mode", cw)
+            ss.progress = rg_sync_f32(mut ss.schema, "progress", so)
+        },
+        .StorageMonitor => {
+            ss.redstone_mode = rg_sync_i64(mut ss.schema, "redstone_mode", cw)
+            ss.fuzzy_mode = rg_sync_bool(mut ss.schema, "fuzzy_mode", cw)
+            ss.cached_amount = rg_sync_i64(mut ss.schema, "cached_amount", so)
+            ss.filter_stack = rg_sync_stack(mut ss.schema, "filter_stack", so)
+        },
+    }
+    ss
+}
+
+/// Complete live binding connecting one of the 10 core Refined Storage screens to its
+/// `theme.GuiAtlasTable`, `storage.ContainerSession`, `net.SyncSchema`, and `net.SyncState`.
+pub struct RsScreenBinding {
+    /// Active core screen selector.
+    pub screen: RsCoreScreen
+    /// Active IO sub-kind when `screen == RsCoreScreen.Io`.
+    pub io_kind: RsIoKind
+    /// Clamped visible grid rows (`3..=12`).
+    pub visible_rows: u16
+    /// Whether the owning player is in creative mode.
+    pub is_creative: bool
+    /// Canonical sorted `theme.GuiAtlasTable` for all 12 screen entries.
+    pub atlas: theme.GuiAtlasTable
+    /// Authoritative container session storing slots, `carried`, drag state, and `meta_id`.
+    pub session: storage.ContainerSession
+    /// Typed `net.SyncSchema` and field handles for `screen`.
+    pub sync: RsScreenSyncSchema
+    /// Synchronized field values and dirty tracking for `screen`.
+    pub state: net.SyncState
+    /// Live ghost recipe template state (used on `RsCoreScreen.PatternGrid`).
+    pub pattern_template: RsPatternTemplate
+    /// Current vertical scroll offset in logical pixels.
+    pub scroll_y: f32
+    /// Current horizontal tree pan offset on `AutocraftMonitor`.
+    pub tree_scroll_x: f32
+    /// Current vertical tree pan offset on `AutocraftMonitor`.
+    pub tree_scroll_y: f32
+}
+
+/// Creates an initialized `RsScreenBinding` anchored at `(dim, bx, by, bz)`.
+pub fn RsScreenBinding.new(
+    screen: RsCoreScreen,
+    io_kind: RsIoKind,
+    visible_rows: u16,
+    player_entity_id: u64,
+    screen_id: u32,
+    dim: i32,
+    bx: i32,
+    by: i32,
+    bz: i32,
+) -> RsScreenBinding {
+    let rows: u16 = rg_clamp_u32(visible_rows.to_u32(), RS_ATLAS_GRID_MIN_ROWS.to_u32(), RS_GRID_MAX_VISIBLE_ROWS).to_u16()
+    let atlas: theme.GuiAtlasTable = rs_build_gui_atlas_table(rows)
+    let session: storage.ContainerSession = rs_build_container_session(screen, io_kind, rows, player_entity_id, screen_id, dim, bx, by, bz)
+    let sync: RsScreenSyncSchema = rs_build_sync_schema(screen)
+    let state: net.SyncState = net.SyncState.new(sync.schema, screen_id, session.screen_rev)
+    match screen {
+        .Grid => {
+            let _: bool = net.SyncState.set_i64(mut state, sync.sort_dir, 1i64)
+            let _: bool = net.SyncState.set_bool(mut state, sync.exact_match, true)
+            let _: bool = net.SyncState.set_i64(mut state, sync.visible_rows, rows.to_i64())
+        },
+        .CraftingGrid => {
+            let _: bool = net.SyncState.set_i64(mut state, sync.sort_dir, 1i64)
+            let _: bool = net.SyncState.set_bool(mut state, sync.exact_match, true)
+            let _: bool = net.SyncState.set_i64(mut state, sync.visible_rows, rows.to_i64())
+        },
+        .PatternGrid => {
+            let _: bool = net.SyncState.set_i64(mut state, sync.sort_dir, 1i64)
+            let _: bool = net.SyncState.set_bool(mut state, sync.exact_match, true)
+            let _: bool = net.SyncState.set_bool(mut state, sync.pattern_exact, true)
+            let _: bool = net.SyncState.set_i64(mut state, sync.visible_rows, rows.to_i64())
+        },
+        .Drive => {
+            let _: bool = net.SyncState.set_bool(mut state, sync.exact_match, true)
+            let _: bool = net.SyncState.set_i64(mut state, sync.access_mode, storage.ACCESS_BOTH.to_i64())
+        },
+        .Io => {
+            let ik: i64 = match io_kind { .Importer => 0i64, .Exporter => 1i64, .Interface => 2i64 }
+            let _: bool = net.SyncState.set_i64(mut state, sync.io_kind, ik)
+            let _: bool = net.SyncState.set_i64(mut state, sync.regulator_target, RS_DEFAULT_REGULATOR_TARGET)
+        },
+        .AutocraftMonitor => {
+            let _: bool = net.SyncState.set_i64(mut state, sync.selected_task, RS_NO_SELECTION.to_i64())
+        },
+        .Controller => {
+            let _: bool = net.SyncState.set_i64(mut state, sync.capacity, RS_CONTROLLER_DEFAULT_CAPACITY)
+        },
+        .Security => {
+            let _: bool = net.SyncState.set_i64(mut state, sync.selected_card, RS_NO_SELECTION.to_i64())
+            let _: bool = net.SyncState.set_bool(mut state, sync.active, true)
+            let _: bool = net.SyncState.set_str(mut state, sync.selected_label, "Fallback")
+        },
+        .DiskInterface => {
+            let _: bool = net.SyncState.set_i64(mut state, sync.filter_mode, 1i64)
+        },
+        .StorageMonitor => {},
+    }
+    net.SyncState.clear_dirty(mut state)
+    RsScreenBinding {
+        screen: screen,
+        io_kind: io_kind,
+        visible_rows: rows,
+        is_creative: false,
+        atlas: move atlas,
+        session: move session,
+        sync: move sync,
+        state: move state,
+        pattern_template: RsPatternTemplate.new(),
+        scroll_y: 0.0f32,
+        tree_scroll_x: 0.0f32,
+        tree_scroll_y: 0.0f32,
+    }
+}
+
+/// Returns the canonical `net.SyncSchema.hash` bound to `b`.
+pub fn RsScreenBinding.schema_hash(b: RsScreenBinding) -> u64 {
+    net.SyncSchema.hash(b.sync.schema)
+}
+
+/// Opens a server-authoritative entry in `table` matching `b`'s block coordinates and `schema_hash`.
+pub fn RsScreenBinding.open_session(
+    b: RsScreenBinding,
+    mut table: net.ScreenSessionTable,
+) -> net.ScreenSession fails { net.SessionErr } {
+    net.ScreenSessionTable.open(
+        mut table,
+        b.session.player_entity_id,
+        rs_core_screen_id(b.screen),
+        b.session.dim,
+        b.session.bx,
+        b.session.by,
+        b.session.bz,
+        net.SyncSchema.hash(b.sync.schema),
+    )?
+}
+
+/// Returns `true` when `(dim, px, py, pz)` is within `CONTAINER_REACH_DIST_SQ` (`64.0`) of `b`.
+pub fn RsScreenBinding.can_player_reach(b: RsScreenBinding, dim: i32, px: f64, py: f64, pz: f64) -> bool {
+    storage.ContainerSession.can_player_reach(b.session, dim, px, py, pz)
+}
+
+/// Sets `slot_id` from a `content.CanonicalKey`, count, max stack, and full 32-bit `meta_id`.
+pub fn RsScreenBinding.set_slot_canonical(
+    mut b: RsScreenBinding,
+    slot_id: u16,
+    key: content.CanonicalKey,
+    count: i32,
+    max_stack: i32,
+    meta_id: u32,
+) -> bool {
+    let stack: storage.SlotStack = if content.CanonicalKey.is_empty(key) || count <= 0i32 {
+        storage.SlotStack.empty()
     } else {
-        kit_vanilla.VanillaTheme.light()
+        storage.SlotStack.new(key.id_hash, count, max_stack, meta_id)
     }
-    let idx: u8 = screen_idx % RS_DEMO_SCREEN_COUNT
-    if idx == 0u8 {
-        let v: RsGridGuiView = RsGridGuiView.new(RsGridKind.Crafting)
-        v.item_keys.push(1u64)
-        v.item_amounts.push(2048i64)
-        v.item_keys.push(2u64)
-        v.item_amounts.push(512i64)
-        let sp: RsScreenSpec = rs_screen_spec(RsAtlasScreen.CraftingGrid, RS_GRID_DEFAULT_VISIBLE_ROWS.to_u16())
-        let (ox, oy): (f32, f32) = rg_center_origin(ctx, sp.image_width.to_f32(), sp.image_height.to_f32())
-        let _: RsGridGuiResult = render_grid_gui(mut ctx, th, ox, oy, v)
-    } else if idx == 1u8 {
-        let v: RsDriveGuiView = RsDriveGuiView.new()
-        v.disk_keys[0u64] = 10u64
-        v.stored = 12_000i64
-        v.capacity = 64_000i64
-        let sp: RsScreenSpec = rs_screen_spec(RsAtlasScreen.DiskDrive, 0u16)
-        let (ox, oy): (f32, f32) = rg_center_origin(ctx, sp.image_width.to_f32(), sp.image_height.to_f32())
-        let _: RsDriveGuiResult = render_disk_drive_gui(mut ctx, th, ox, oy, v)
-    } else if idx == 2u8 {
-        let v: RsIoGuiView = RsIoGuiView.new(RsIoKind.Importer)
-        let sp: RsScreenSpec = rs_screen_spec(RsAtlasScreen.Importer, 0u16)
-        let (ox, oy): (f32, f32) = rg_center_origin(ctx, sp.image_width.to_f32(), sp.image_height.to_f32())
-        let _: RsIoGuiResult = render_io_gui(mut ctx, th, ox, oy, v)
-    } else if idx == 3u8 {
-        let v: RsMonitorGuiView = RsMonitorGuiView.new()
-        v.crafting_count = 4i64
-        v.scheduled_count = 12i64
-        let (ox, oy): (f32, f32) = rg_center_origin(ctx, 320.0f32, 220.0f32)
-        let _: RsMonitorGuiResult = render_autocraft_monitor_gui(mut ctx, th, ox, oy, v)
-    } else if idx == 4u8 {
-        let v: RsControllerGuiView = RsControllerGuiView.new()
-        v.energy = 24_000i64
-        v.total_drain = 128i64
-        v.online = true
-        let sp: RsScreenSpec = rs_screen_spec(RsAtlasScreen.Controller, 0u16)
-        let (ox, oy): (f32, f32) = rg_center_origin(ctx, sp.image_width.to_f32(), sp.image_height.to_f32())
-        let _: RsControllerGuiResult = render_controller_gui(mut ctx, th, ox, oy, v)
+    storage.ContainerSession.set_slot(mut b.session, slot_id, stack)
+}
+
+/// Returns the current `storage.SlotStack` stored at `slot_id`.
+pub fn RsScreenBinding.slot_stack(b: RsScreenBinding, slot_id: u16) -> storage.SlotStack {
+    storage.ContainerSession.get_slot(b.session, slot_id)
+}
+
+/// Dispatches one validated container slot action directly through `storage.apply_click`.
+pub fn RsScreenBinding.click_slot(
+    mut b: RsScreenBinding,
+    rev: u32,
+    slot_id: i32,
+    action: storage.SlotAction,
+    param: i32,
+    can_reach: bool,
+) -> storage.ClickResult {
+    storage.apply_click(mut b.session, rev, slot_id, action, param, b.is_creative, can_reach)
+}
+
+/// Applies a validated `net.GhostSetC2s` packet to a `SlotKind.GhostFilter` slot with lossless `meta_id`.
+pub fn RsScreenBinding.apply_ghost_set(mut b: RsScreenBinding, pkt: net.GhostSetC2s, can_reach: bool) -> bool {
+    if !can_reach
+        || pkt.player_entity_id != b.session.player_entity_id
+        || pkt.screen_id != b.session.screen_id
+        || pkt.screen_rev != b.session.screen_rev
+    {
+        return false
+    }
+    let idx: u64 = pkt.slot_id.to_u64()
+    if idx >= b.session.slots.len() || idx >= b.session.defs.len() {
+        return false
+    }
+    if b.session.defs[idx].kind != storage.SlotKind.GhostFilter {
+        return false
+    }
+    let next: storage.SlotStack = if pkt.item_hash == 0u64 {
+        storage.SlotStack.empty()
     } else {
-        let v: RsSecurityGuiView = RsSecurityGuiView.new()
-        v.perm_mask = PERM_INSERT | PERM_EXTRACT
-        let sp: RsScreenSpec = rs_screen_spec(RsAtlasScreen.SecurityManager, 0u16)
-        let (ox, oy): (f32, f32) = rg_center_origin(ctx, sp.image_width.to_f32(), sp.image_height.to_f32())
-        let _: RsSecurityGuiResult = render_security_gui(mut ctx, th, ox, oy, v)
+        let cnt: i32 = if pkt.count > 0i32 { pkt.count } else { 1i32 }
+        let cap: i32 = if b.session.defs[idx].max_stack_override > 0i32 { b.session.defs[idx].max_stack_override } else { 64i32 }
+        storage.SlotStack.new(pkt.item_hash, cnt, if cnt > cap { cnt } else { cap }, pkt.meta_id)
     }
+    let ok: bool = storage.ContainerSession.set_slot(mut b.session, pkt.slot_id, next)
+    if ok {
+        b.session.screen_rev = rgr_wrap_inc_u32(b.session.screen_rev)
+    }
+    ok
+}
+
+/// Encodes all dirty (or all, when `full_sync` is `true`) synced fields of `b` into an S2C delta payload.
+pub fn RsScreenBinding.encode_s2c_delta(mut b: RsScreenBinding, full_sync: bool) -> Vec<u8> {
+    let w: net.BitWriter = net.BitWriter.new()
+    let _: u32 = net.encode_s2c_delta(mut b.state, full_sync, mut w)
+    net.BitWriter.finish(move w)
+}
+
+/// Decodes and atomically applies an S2C delta payload into `b.state`.
+pub fn RsScreenBinding.apply_s2c_delta(mut b: RsScreenBinding, raw: [u8]) -> net.SyncErr {
+    let r: net.BitReader = net.BitReader.new(raw)
+    net.decode_s2c_delta(b.sync.schema, mut b.state, mut r)
+}
+
+/// Decodes and validates a C2S `SyncAction` payload, rejecting `ServerOnly` fields and stale revisions,
+/// and applies validated `ClientWritable` updates into `b.state`.
+pub fn RsScreenBinding.apply_c2s_action(mut b: RsScreenBinding, raw: [u8], can_interact: bool) -> net.SyncErr {
+    let r: net.BitReader = net.BitReader.new(raw)
+    match net.decode_c2s_action(b.sync.schema, b.state, can_interact, mut r) {
+        .Err(err) => err,
+        .Ok(act) => {
+            match act.value {
+                .Bool(v) => { let _: bool = net.SyncState.set_bool(mut b.state, net.SyncBool { id: act.field_id }, v) },
+                .I64(v) => { let _: bool = net.SyncState.set_i64(mut b.state, net.SyncI64 { id: act.field_id }, v) },
+                .F32(v) => { let _: bool = net.SyncState.set_f32(mut b.state, net.SyncF32 { id: act.field_id }, v) },
+                .Str(v) => { let _: bool = net.SyncState.set_str(mut b.state, net.SyncStr { id: act.field_id }, v) },
+                .Stack(v) => { let _: bool = net.SyncState.set_stack(mut b.state, net.SyncStack { id: act.field_id }, v) },
+            }
+            let _: u32 = net.SyncState.bump_rev(mut b.state)
+            net.SyncErr.Ok
+        },
+    }
+}
+
+priv fn rg_sort_key_from_i64(v: i64) -> storage.SortKey {
+    if v == 1i64 { storage.SortKey.Name }
+    else if v == 2i64 { storage.SortKey.Id }
+    else if v == 3i64 { storage.SortKey.Mod }
+    else if v == 4i64 { storage.SortKey.Recent }
+    else { storage.SortKey.Count }
+}
+
+priv fn rg_sort_dir_from_i64(v: i64) -> storage.SortDir {
+    if v == 0i64 { storage.SortDir.Asc } else { storage.SortDir.Desc }
+}
+
+priv fn rg_view_mode_from_i64(v: i64) -> GridViewMode {
+    if v == 1i64 { GridViewMode.Items }
+    else if v == 2i64 { GridViewMode.Fluids }
+    else { GridViewMode.All }
+}
+
+/// Synchronizes `query`, `sort_key`, `sort_dir`, and `view_mode` from `b.state` into `grid`
+/// and runs `GridView.search_and_sort`.
+pub fn rs_grid_sync_from_binding(b: RsScreenBinding, mut grid: GridView) {
+    if b.sync.query.id == RS_SYNC_NONE {
+        return
+    }
+    let q: str = net.SyncState.get_str(b.state, b.sync.query)
+    let sk: storage.SortKey = rg_sort_key_from_i64(net.SyncState.get_i64(b.state, b.sync.sort_key))
+    let sd: storage.SortDir = rg_sort_dir_from_i64(net.SyncState.get_i64(b.state, b.sync.sort_dir))
+    let vm: GridViewMode = rg_view_mode_from_i64(net.SyncState.get_i64(b.state, b.sync.view_mode))
+    GridView.set_query(mut grid, q)
+    GridView.set_sort(mut grid, sk, sd)
+    GridView.set_view_mode(mut grid, vm)
+    GridView.search_and_sort(mut grid)
+}
+
+/// Translates a `marrow.SlotAction` emitted by `kit_vanilla.mc_slot_sdk` into a
+/// `(storage.SlotAction, param)` pair ready for `storage.apply_click`.
+pub fn rs_marrow_slot_action_to_storage(act: marrow.SlotAction) -> Option<(storage.SlotAction, i32)> {
+    match act {
+        .None => .None,
+        .PickupAll => .Some((storage.SlotAction.PickupLeft, 0i32)),
+        .PickupHalf => .Some((storage.SlotAction.PickupRight, 0i32)),
+        .PlaceAll => .Some((storage.SlotAction.PickupLeft, 0i32)),
+        .PlaceOne => .Some((storage.SlotAction.PickupRight, 0i32)),
+        .QuickMove => .Some((storage.SlotAction.QuickMove, 0i32)),
+        .HotbarSwap { bar_slot } => .Some((storage.SlotAction.SwapHotbar, bar_slot.to_i32())),
+        .Drop { full_stack } => if full_stack {
+            .Some((storage.SlotAction.ThrowAll, 0i32))
+        } else {
+            .Some((storage.SlotAction.ThrowOne, 0i32))
+        },
+        .Clone => .Some((storage.SlotAction.CloneCreative, 0i32)),
+        .PickupAllMatching => .Some((storage.SlotAction.PickupAll, 0i32)),
+        .QuickCraft { drag_mode, .. } => {
+            let p: i32 = if drag_mode == 1u8 {
+                storage.QUICK_CRAFT_END_LEFT
+            } else if drag_mode == 2u8 {
+                storage.QUICK_CRAFT_END_RIGHT
+            } else {
+                storage.QUICK_CRAFT_END_CLONE
+            }
+            .Some((storage.SlotAction.QuickCraft, p))
+        },
+    }
+}
+
+/// Computes `(clamped_scroll_y, snapped_thumb_offset_y, can_scroll)` for a scrollbar track.
+@budget(max_heap_allocs: 0)
+pub fn rs_scrollbar_math(track_h: f32, thumb_h: f32, view_h: f32, content_h: f32, scroll_y: f32) -> (f32, f32, bool) {
+    let max_scroll: f32 = rg_max_f32(content_h - view_h, 0.0f32)
+    let can_scroll: bool = std.f32.is_finite(content_h) && std.f32.is_finite(view_h) && max_scroll > 0.0f32
+    let clamped: f32 = if can_scroll { rg_clamp_f32(scroll_y, 0.0f32, max_scroll) } else { 0.0f32 }
+    let travel: f32 = rg_max_f32(track_h - thumb_h, 0.0f32)
+    let norm: f32 = if can_scroll { clamped / max_scroll } else { 0.0f32 }
+    (clamped, kit_vanilla.snap_px(norm * travel), can_scroll)
+}
+
+/// Supplemental read-only frame data supplied alongside `RsScreenBinding` to `render_rs_screen_sdk`.
+pub struct RsSdkFrameData {
+    /// Virtualized grid cell keys (`item_hash` or `fluid_hash`).
+    pub grid_keys: Vec<u64>
+    /// Virtualized grid cell quantities parallel to `grid_keys`.
+    pub grid_amounts: Vec<i64>
+    /// Virtualized grid cell 32-bit `meta_id` values parallel to `grid_keys`.
+    pub grid_meta_ids: Vec<u32>
+    /// Virtualized grid cell fluid flags parallel to `grid_keys`.
+    pub grid_is_fluid: Vec<bool>
+    /// Starting logical row index of `grid_keys[0]` for windowed streams.
+    pub data_offset: u32
+    /// LED states for the 8 Disk Drive slots.
+    pub disk_leds: [DiskLed; 8]
+    /// LED states for the 3 Disk Interface input slots.
+    pub input_disk_leds: [DiskLed; 3]
+    /// LED states for the 3 Disk Interface output slots.
+    pub output_disk_leds: [DiskLed; 3]
+    /// Active autocrafting tasks (`AutocraftMonitor`).
+    pub tasks: Vec<RsMonitorTask>
+    /// Selected task status items (`AutocraftMonitor`).
+    pub status_items: Vec<RsMonitorItem>
+    /// Selected task dependency tree nodes (`AutocraftMonitor`).
+    pub tree_nodes: Vec<RsCraftTreeNode>
+    /// Aggregated controller node drain rows (`Controller`).
+    pub energy_nodes: Vec<RsEnergyNodeRow>
+    /// Whether the player is within reach for applying slot actions this frame.
+    pub can_reach: bool
+}
+
+/// Creates an empty `RsSdkFrameData` with `can_reach = true`.
+pub fn RsSdkFrameData.new() -> RsSdkFrameData {
+    RsSdkFrameData {
+        grid_keys: Vec.new<u64>(),
+        grid_amounts: Vec.new<i64>(),
+        grid_meta_ids: Vec.new<u32>(),
+        grid_is_fluid: Vec.new<bool>(),
+        data_offset: 0u32,
+        disk_leds: [DiskLed.Empty; 8],
+        input_disk_leds: [DiskLed.Empty; 3],
+        output_disk_leds: [DiskLed.Empty; 3],
+        tasks: Vec.new<RsMonitorTask>(),
+        status_items: Vec.new<RsMonitorItem>(),
+        tree_nodes: Vec.new<RsCraftTreeNode>(),
+        energy_nodes: Vec.new<RsEnergyNodeRow>(),
+        can_reach: true,
+    }
+}
+
+/// Frame outcome returned by `render_rs_screen_sdk`.
+@derive(Copy)
+pub struct RsSdkFrameResult {
+    /// Centered integer-snapped outer panel rectangle.
+    pub panel_rect: marrow.Rect
+    /// Number of interactive `mc_slot_sdk` widgets emitted this frame.
+    pub emitted_slots: u32
+    /// Number of `storage.apply_click` mutations applied this frame.
+    pub applied_clicks: u32
+    /// Logical index of a clicked virtual grid cell, or `RS_SLOT_NONE`.
+    pub clicked_grid_slot: i32
+    /// `true` when the clicked virtual grid cell used secondary click.
+    pub grid_right_clicked: bool
+    /// `true` when the clicked virtual grid cell used shift-click.
+    pub grid_shift_clicked: bool
+    /// `true` when the search query changed this frame.
+    pub query_changed: bool
+    /// `true` when sort direction or sort key changed this frame.
+    pub sort_changed: bool
+    /// `true` when the domain view mode changed this frame.
+    pub view_mode_changed: bool
+    /// `true` when the Crafting/Pattern Clear button was clicked.
+    pub clicked_clear: bool
+    /// `true` when the Pattern Grid Encode button was clicked.
+    pub clicked_encode: bool
+    /// `true` when the Autocraft Monitor Cancel button was clicked.
+    pub clicked_cancel: bool
+    /// `true` when the Autocraft Monitor Cancel All button was clicked.
+    pub clicked_cancel_all: bool
+    /// Updated clamped vertical scroll offset.
+    pub scroll_y: f32
+}
+
+priv fn rg_sdk_result(panel_rect: marrow.Rect, scroll_y: f32) -> RsSdkFrameResult {
+    RsSdkFrameResult {
+        panel_rect: panel_rect,
+        emitted_slots: 0u32,
+        applied_clicks: 0u32,
+        clicked_grid_slot: RS_SLOT_NONE,
+        grid_right_clicked: false,
+        grid_shift_clicked: false,
+        query_changed: false,
+        sort_changed: false,
+        view_mode_changed: false,
+        clicked_clear: false,
+        clicked_encode: false,
+        clicked_cancel: false,
+        clicked_cancel_all: false,
+        scroll_y: scroll_y,
+    }
+}
+
+priv fn rg_sdk_solid(r: marrow.Rect, rgba: u32) needs { marrow.UiV2 } {
+    let sr: marrow.Rect = kit_vanilla.snap_rect(r)
+    if !(sr.w > 0.0f32) || !(sr.h > 0.0f32) || (rgba & 0xFFu32) == 0u32 {
+        return
+    }
+    marrow.UiV2.surface(sr, marrow.SurfaceStyle {
+        mode: marrow.SURF_SOLID_RECT,
+        rgba0: rgba,
+        rgba1: rgba,
+        radius_px: 0u8,
+        border_half_px: 0u8,
+        uv: (0u16, 0u16, 0u16, 0u16),
+        aux: (0u8, 0u8, 0u8, 0u8),
+        flags: 0u8,
+    })
+}
+
+priv fn rg_sdk_item_view(item_hash: u64, amount: i64, meta_id: u32, is_fluid: bool) -> marrow.ItemView {
+    if item_hash == 0u64 || amount <= 0i64 {
+        return marrow.ItemView {
+            id: "",
+            nbt_hash: 0u64,
+            count: 0u32,
+            max_damage: 0u32,
+            damage: 0u32,
+            cooldown01: 0.0f32,
+            glint: false,
+            is_fluid: false,
+        }
+    }
+    let cnt: u32 = if amount > 999_999i64 { 999_999u32 } else { amount.to_u32() }
+    let label: str = if is_fluid { "fluid:${item_hash}" } else { "item:${item_hash}" }
+    marrow.ItemView {
+        id: label,
+        nbt_hash: meta_id.to_u64(),
+        count: cnt,
+        max_damage: 0u32,
+        damage: 0u32,
+        cooldown01: 0.0f32,
+        glint: meta_id != 0u32 && !is_fluid,
+        is_fluid: is_fluid,
+    }
+}
+
+priv fn rg_sdk_draw_session_slot(
+    th: kit_vanilla.VanillaTheme,
+    mut b: RsScreenBinding,
+    slot_id: u16,
+    id: str,
+    r: marrow.Rect,
+    used_atlas: bool,
+    can_reach: bool,
+    mut res: RsSdkFrameResult,
+) -> bool needs { marrow.UiV2 } {
+    let idx: u64 = slot_id.to_u64()
+    if idx >= b.session.slots.len() || idx >= b.session.defs.len() {
+        return false
+    }
+    let st: storage.SlotStack = b.session.slots[idx]
+    let def: storage.SlotDef = b.session.defs[idx]
+    let flags: u8 = if def.kind == storage.SlotKind.GhostFilter { marrow.SLOT_FLAG_GHOST } else { 0u8 }
+    let eff_flags: u8 = if used_atlas && storage.SlotStack.is_empty(st) { flags | marrow.SLOT_FLAG_NO_FRAME } else { flags }
+    let iv: marrow.ItemView = rg_sdk_item_view(st.item_hash, st.count.to_i64(), st.meta_id, false)
+    let act: marrow.SlotAction = kit_vanilla.mc_slot_sdk(th, id, iv, eff_flags, r)
+    res.emitted_slots += 1u32
+    if rs_marrow_slot_action_to_storage(act) is .Some((sa, param)) {
+        let cr: storage.ClickResult = storage.apply_click(
+            mut b.session,
+            b.session.screen_rev,
+            slot_id.to_i32(),
+            sa,
+            param,
+            b.is_creative,
+            can_reach,
+        )
+        if cr.changed {
+            res.applied_clicks += 1u32
+        }
+        return true
+    }
+    false
+}
+
+priv fn rg_sdk_draw_session_slots_ordered(
+    th: kit_vanilla.VanillaTheme,
+    mut b: RsScreenBinding,
+    px: f32,
+    py: f32,
+    used_atlas: bool,
+    can_reach: bool,
+    mut res: RsSdkFrameResult,
+) needs { marrow.UiV2 } {
+    let n: u64 = b.session.defs.len()
+    let i: u64 = 0u64
+    while i < n {
+        let def: storage.SlotDef = b.session.defs[i]
+        let is_large: bool = b.screen == RsCoreScreen.CraftingGrid && i == 45u64
+        let frame_sz: f32 = if is_large { kit_vanilla.SLOT_LARGE_SIZE } else { kit_vanilla.SLOT_SIZE }
+        let inset: f32 = (frame_sz - RS_ATLAS_SLOT_INNER_SIZE.to_f32()) * 0.5f32
+        let sr: marrow.Rect = marrow.rect(px + def.x.to_f32() - inset, py + def.y.to_f32() - inset, frame_sz, frame_sz)
+        let _: bool = rg_sdk_draw_session_slot(th, mut b, i.to_u16(), rg_indexed_id("rs_slot_", i), sr, used_atlas, can_reach, mut res)
+        i += 1u64
+    }
+}
+
+priv fn rg_sdk_draw_panel_bg(
+    th: kit_vanilla.VanillaTheme,
+    table: theme.GuiAtlasTable,
+    table_id: u16,
+    title: str,
+    panel_r: marrow.Rect,
+    allow_atlas: bool,
+) -> bool needs { marrow.UiV2 } {
+    let used_atlas: bool = false
+    if allow_atlas && theme.GuiAtlasTable.find_screen(table, table_id) is .Some(sp) {
+        if sp.sheet_hash != 0u64 {
+            let (s0, s1): (u64, u64) = theme.GuiAtlasTable.sprites_for_screen(table, table_id)
+            let i: u64 = s0
+            let all_ok: bool = false
+            while i < s1 {
+                let sb: theme.SpriteBlit = table.sprites[i]
+                if sb.kind == 0u8 {
+                    let src: marrow.Rect = marrow.rect(sb.src_u.to_f32(), sb.src_v.to_f32(), sb.w.to_f32(), sb.h.to_f32())
+                    let dst: marrow.Rect = marrow.rect(panel_r.x + sb.dst_x.to_f32(), panel_r.y + sb.dst_y.to_f32(), sb.w.to_f32(), sb.h.to_f32())
+                    if marrow.UiV2.sprite(sp.sheet_hash, src, dst, RG_COLOR_WHITE) {
+                        all_ok = true
+                    } else {
+                        all_ok = false
+                        break
+                    }
+                }
+                i += 1u64
+            }
+            used_atlas = all_ok
+        }
+    }
+    if !used_atlas {
+        kit_vanilla.container_panel_sdk(th, "rs_panel", title, panel_r)
+    } else {
+        kit_vanilla.mc_label_styled_sdk("rs_panel_title", title, panel_r.x + 7.0f32, panel_r.y + 7.0f32, 1.0f32, RG_COLOR_ATLAS_TEXT, false)
+    }
+    marrow.UiV2.r#region("refinedstorage.panel", panel_r, true)
+    used_atlas
+}
+
+priv fn rg_sdk_draw_vertical_gauge(
+    th: kit_vanilla.VanillaTheme,
+    id: str,
+    x: f32,
+    y: f32,
+    w: u16,
+    h: u16,
+    ratio: f32,
+    col: u32,
+) needs { marrow.UiV2 } {
+    let outer: marrow.Rect = marrow.rect(x, y, w.to_f32(), h.to_f32())
+    rg_sdk_solid(outer, th.tokens.border_outer)
+    let inner: marrow.Rect = marrow.rect(x + 1.0f32, y + 1.0f32, (w - 2u16).to_f32(), (h - 2u16).to_f32())
+    rg_sdk_solid(inner, th.tokens.surface_1)
+    let (_, dy, _, _, fw, fh): (i16, i16, u16, u16, u16, u16) = rs_progress_bar_fill_rect(0i16, 0i16, w, h, ratio)
+    if fw > 0u16 && fh > 0u16 {
+        rg_sdk_solid(marrow.rect(x + 1.0f32, y + dy.to_f32(), fw.to_f32(), fh.to_f32()), col)
+    }
+    let _: marrow.Interaction = marrow.UiV2.sense_ex(id, marrow.UiRole.Plot, id, ratio, false, true, outer)
+}
+
+priv fn rg_sdk_render_grid_body(
+    th: kit_vanilla.VanillaTheme,
+    mut b: RsScreenBinding,
+    data: RsSdkFrameData,
+    px: f32,
+    py: f32,
+    used_atlas: bool,
+    mut res: RsSdkFrameResult,
+) needs { marrow.UiV2 } {
+    let side_x: f32 = px + RS_ATLAS_SIDE_BTN_X.to_f32()
+    let rs_mode: i64 = net.SyncState.get_i64(b.state, b.sync.redstone_mode)
+    let next_rs: u8 = kit_vanilla.mc_redstone_button_sdk(th, "grid_redstone", rs_mode.to_u8(), side_x, py + rs_side_button_y(0u8).to_f32())
+    if next_rs.to_i64() != rs_mode {
+        let _: bool = net.SyncState.set_i64(mut b.state, b.sync.redstone_mode, next_rs.to_i64())
+    }
+    let vm_i: i64 = net.SyncState.get_i64(b.state, b.sync.view_mode)
+    let vm: GridViewMode = rg_view_mode_from_i64(vm_i)
+    if kit_vanilla.mc_button_sdk(th, "grid_view_mode", rg_view_mode_glyph(vm), true, marrow.rect(side_x, py + rs_side_button_y(1u8).to_f32(), 18.0f32, 18.0f32)) {
+        let nv: GridViewMode = next_grid_view_mode(vm)
+        let _: bool = net.SyncState.set_i64(mut b.state, b.sync.view_mode, rg_view_mode_u8(nv).to_i64())
+        res.view_mode_changed = true
+    }
+    let sd_i: i64 = net.SyncState.get_i64(b.state, b.sync.sort_dir)
+    let sd_glyph: str = if sd_i == 0i64 { "^" } else { "v" }
+    if kit_vanilla.mc_button_sdk(th, "grid_sort_dir", sd_glyph, true, marrow.rect(side_x, py + rs_side_button_y(2u8).to_f32(), 18.0f32, 18.0f32)) {
+        let _: bool = net.SyncState.set_i64(mut b.state, b.sync.sort_dir, if sd_i == 0i64 { 1i64 } else { 0i64 })
+        res.sort_changed = true
+    }
+    let sk_i: i64 = net.SyncState.get_i64(b.state, b.sync.sort_key)
+    let sk: storage.SortKey = rg_sort_key_from_i64(sk_i)
+    if kit_vanilla.mc_button_sdk(th, "grid_sort_key", rg_sort_key_glyph(sk), true, marrow.rect(side_x, py + rs_side_button_y(3u8).to_f32(), 18.0f32, 18.0f32)) {
+        let nsk: storage.SortKey = next_sort_key(sk)
+        let _: bool = net.SyncState.set_i64(mut b.state, b.sync.sort_key, rg_sort_key_u8(nsk).to_i64())
+        res.sort_changed = true
+    }
+    let sm_i: i64 = net.SyncState.get_i64(b.state, b.sync.search_mode)
+    if kit_vanilla.mc_button_sdk(th, "grid_search_mode", "S", true, marrow.rect(side_x, py + rs_side_button_y(4u8).to_f32(), 18.0f32, 18.0f32)) {
+        let _: bool = net.SyncState.set_i64(mut b.state, b.sync.search_mode, (sm_i + 1i64) % 4i64)
+    }
+    let exact: bool = net.SyncState.get_bool(b.state, b.sync.exact_match)
+    if kit_vanilla.mc_button_sdk(th, "grid_exact", if exact { "=" } else { "~" }, true, marrow.rect(side_x, py + rs_side_button_y(5u8).to_f32(), 18.0f32, 18.0f32)) {
+        let _: bool = net.SyncState.set_bool(mut b.state, b.sync.exact_match, !exact)
+    }
+
+    // Header search box.
+    let srect: RsGuiRect = rs_grid_search_rect()
+    let search_r: marrow.Rect = marrow.rect(px + srect.x.to_f32(), py + srect.y.to_f32(), srect.w.to_f32(), srect.h.to_f32())
+    let cur_q: str = net.SyncState.get_str(b.state, b.sync.query)
+    let edit_res: marrow.InputResult = marrow.UiV2.text_edit("grid_search", cur_q, "Search...", 256u32, search_r, 0u8)
+    if edit_res.changed {
+        let _: bool = net.SyncState.set_str(mut b.state, b.sync.query, edit_res.value)
+        res.query_changed = true
+    }
+
+    // Virtualized 9-column grid matrix + live scrollbar.
+    let vis_rows: u32 = b.visible_rows.to_u32()
+    let view_h: f32 = vis_rows.to_f32() * kit_vanilla.SLOT_SIZE
+    let grid_inner: marrow.Rect = marrow.rect(px + 7.0f32, py + RS_ATLAS_GRID_TOP_H.to_f32(), 162.0f32, view_h)
+    if !used_atlas {
+        let _: marrow.Rect = kit_vanilla.mc_list_well_sdk(th, "grid_well", marrow.rect(px + 6.0f32, py + 18.0f32, 164.0f32, view_h + 2.0f32))
+    }
+    let sync_total: i64 = net.SyncState.get_i64(b.state, b.sync.total_items)
+    let eff_total: u32 = if sync_total > 0i64 { sync_total.to_u32() } else { data.grid_keys.len().to_u32() }
+    let vr_pre: layout.VirtualRange = grid_visible_range(eff_total, vis_rows, b.scroll_y)
+    let sb_spec: RsGuiRect = rs_grid_scrollbar_rect(b.visible_rows)
+    let track_r: marrow.Rect = marrow.rect(px + sb_spec.x.to_f32(), py + sb_spec.y.to_f32(), sb_spec.w.to_f32(), sb_spec.h.to_f32())
+    let next_scroll: f32 = kit_vanilla.mc_scrollbar_sdk(th, "grid_scrollbar", track_r, view_h, vr_pre.content_h, b.scroll_y)
+    let (clamped_scroll, _, _): (f32, f32, bool) = rs_scrollbar_math(track_r.h, RS_ATLAS_SCROLLBAR_THUMB_H.to_f32(), view_h, vr_pre.content_h, next_scroll)
+    b.scroll_y = clamped_scroll
+    res.scroll_y = clamped_scroll
+    let vr: layout.VirtualRange = grid_visible_range(eff_total, vis_rows, clamped_scroll)
+
+    let min_cells: u32 = vis_rows * RS_GRID_COLS
+    let emit_start: u32 = if vr.total_rows < vis_rows { 0u32 } else { vr.first_item }
+    let emit_end: u32 = if vr.total_rows < vis_rows {
+        min_cells
+    } else {
+        let rem: u32 = vr.end_item % RS_GRID_COLS
+        if rem == 0u32 { vr.end_item } else { vr.end_item + (RS_GRID_COLS - rem) }
+    }
+    let base_row: u32 = if vr.total_rows < vis_rows { 0u32 } else { vr.first_row }
+    let base_off_y: f32 = if vr.total_rows < vis_rows { 0.0f32 } else { vr.offset_y }
+
+    marrow.UiV2.push_clip(grid_inner)
+    let idx: u32 = emit_start
+    while idx < emit_end {
+        let col: u32 = idx % RS_GRID_COLS
+        let row: u32 = idx / RS_GRID_COLS
+        let sx: f32 = grid_inner.x + col.to_f32() * kit_vanilla.SLOT_SIZE
+        let sy: f32 = kit_vanilla.snap_px(grid_inner.y + base_off_y + (row - base_row).to_f32() * kit_vanilla.SLOT_SIZE)
+        let kh: u64 = 0u64
+        let amt: i64 = 0i64
+        let mid: u32 = 0u32
+        let is_fl: bool = false
+        if idx < eff_total && idx >= data.data_offset {
+            let li: u64 = (idx - data.data_offset).to_u64()
+            if li < data.grid_keys.len() { kh = data.grid_keys[li] }
+            if li < data.grid_amounts.len() { amt = data.grid_amounts[li] }
+            if li < data.grid_meta_ids.len() { mid = data.grid_meta_ids[li] }
+            if li < data.grid_is_fluid.len() { is_fl = data.grid_is_fluid[li] }
+        }
+        let iv: marrow.ItemView = rg_sdk_item_view(kh, amt, mid, is_fl)
+        let act: marrow.SlotAction = kit_vanilla.mc_slot_sdk(th, rg_indexed_id("grid_slot_", idx.to_u64()), iv, 0u8, marrow.rect(sx, sy, kit_vanilla.SLOT_SIZE, kit_vanilla.SLOT_SIZE))
+        res.emitted_slots += 1u32
+        match act {
+            .None => {},
+            .PickupHalf => {
+                res.clicked_grid_slot = idx.to_i32()
+                res.grid_right_clicked = true
+                res.grid_shift_clicked = false
+            },
+            .PlaceOne => {
+                res.clicked_grid_slot = idx.to_i32()
+                res.grid_right_clicked = true
+                res.grid_shift_clicked = false
+            },
+            .QuickMove => {
+                res.clicked_grid_slot = idx.to_i32()
+                res.grid_right_clicked = false
+                res.grid_shift_clicked = true
+            },
+            _ => {
+                res.clicked_grid_slot = idx.to_i32()
+                res.grid_right_clicked = false
+                res.grid_shift_clicked = false
+            },
+        }
+        idx += 1u32
+    }
+    marrow.UiV2.pop_clip()
+
+    if b.screen == RsCoreScreen.CraftingGrid {
+        let sp: RsScreenSpec = rs_screen_spec(RsAtlasScreen.CraftingGrid, b.visible_rows)
+        let clear_y: f32 = py + (sp.image_height.to_i32() - sp.bottom_height.to_i32() + 4i32).to_f32()
+        let up: bool = kit_vanilla.mc_button_sdk(th, "craft_clear", "X", true, marrow.rect(px + 81.0f32, clear_y, 7.0f32, 7.0f32))
+        let dn: bool = kit_vanilla.mc_button_sdk(th, "craft_clear_inv", "v", true, marrow.rect(px + 90.0f32, clear_y, 7.0f32, 7.0f32))
+        res.clicked_clear = up || dn
+        let mat_y: f32 = py + (sp.player_inv_y - 70i32).to_f32()
+        kit_vanilla.mc_progress_arrow_sdk("craft_arrow", net.SyncState.get_f32(b.state, b.sync.arrow_progress), px + 99.0f32, mat_y + 18.0f32)
+    } else if b.screen == RsCoreScreen.PatternGrid {
+        let extra_y: f32 = py + (RS_ATLAS_GRID_TOP_H.to_i32() + vis_rows.to_i32() * RS_ATLAS_GRID_ROW_H.to_i32() + 6i32).to_f32()
+        kit_vanilla.mc_progress_arrow_sdk("pattern_arrow", 1.0f32, px + 60.0f32, extra_y + 18.0f32)
+        // 4 tab buttons along the top of the pattern section.
+        let cur_tab: i64 = net.SyncState.get_i64(b.state, b.sync.pattern_tab)
+        let ti: u8 = 0u8
+        while ti < 4u8 {
+            if rs_pattern_tab_from_u8(ti) is .Some(tab) {
+                let tr: marrow.Rect = marrow.rect(px + 7.0f32 + ti.to_f32() * 44.0f32, extra_y + 56.0f32, 42.0f32, 16.0f32)
+                if kit_vanilla.mc_tab_sdk(th, rg_indexed_id("pattern_tab_", ti.to_u64()), rs_pattern_tab_name(tab), cur_tab == ti.to_i64(), tr) {
+                    let _: bool = net.SyncState.set_i64(mut b.state, b.sync.pattern_tab, ti.to_i64())
+                    b.pattern_template.tab = tab
+                }
+            }
+            ti += 1u8
+        }
+        let has_blank: bool = !storage.SlotStack.is_empty(storage.ContainerSession.get_slot(b.session, RS_PG_SLOT_BLANK))
+        let has_enc: bool = !storage.SlotStack.is_empty(storage.ContainerSession.get_slot(b.session, RS_PG_SLOT_ENCODED))
+        res.clicked_encode = kit_vanilla.mc_button_sdk(th, "pattern_encode", "Enc", has_blank || has_enc, marrow.rect(px + 160.0f32, extra_y + 2.0f32, 26.0f32, 20.0f32))
+        res.clicked_clear = kit_vanilla.mc_button_sdk(th, "pattern_clear", "Clr", true, marrow.rect(px + 160.0f32, extra_y + 26.0f32, 26.0f32, 20.0f32))
+        let pexact: bool = net.SyncState.get_bool(b.state, b.sync.pattern_exact)
+        let npexact: bool = kit_vanilla.mc_checkbox_sdk(th, "pattern_exact", "Exact", pexact, px + 140.0f32, extra_y + 74.0f32)
+        if npexact != pexact {
+            let _: bool = net.SyncState.set_bool(mut b.state, b.sync.pattern_exact, npexact)
+            b.pattern_template.fuzzy = !npexact
+        }
+    }
+}
+
+/// Renders any of the 10 core Refined Storage screens onto `marrow.UiV2` using `kit_vanilla.*_sdk`,
+/// `theme.GuiAtlasTable`, `theme.center_panel_px`, `storage.ContainerSession`, and `net.SyncState`.
+///
+/// Every surface uses `radius_px == 0` snapped to integer pixels, registers the
+/// `"refinedstorage.panel"` HUD exclusion region, and dispatches interactive slot gestures
+/// straight into `storage.apply_click`.
+pub fn render_rs_screen_sdk(
+    th: kit_vanilla.VanillaTheme,
+    mut b: RsScreenBinding,
+    data: RsSdkFrameData,
+) -> RsSdkFrameResult needs { marrow.UiV2 } {
+    let tid: u16 = rs_core_screen_table_id(b.screen, b.io_kind)
+    let (pw, ph): (u16, u16) = match theme.GuiAtlasTable.find_screen(b.atlas, tid) {
+        .Some(sp) => (sp.panel_w, sp.panel_h),
+        .None => (176u16, 166u16),
+    }
+    let (vw_f, vh_f): (f32, f32) = marrow.UiV2.viewport()
+    let vw: i32 = if vw_f > 0.0f32 { vw_f.to_i32() } else { 640i32 }
+    let vh: i32 = if vh_f > 0.0f32 { vh_f.to_i32() } else { 360i32 }
+    let (ox_i, oy_i): (i32, i32) = theme.center_panel_px(vw, vh, pw, ph)
+    let px: f32 = ox_i.to_f32()
+    let py: f32 = oy_i.to_f32()
+    let panel_r: marrow.Rect = marrow.rect(px, py, pw.to_f32(), ph.to_f32())
+    let res: RsSdkFrameResult = rg_sdk_result(panel_r, b.scroll_y)
+
+    let allow_atlas: bool = b.screen != RsCoreScreen.PatternGrid && b.screen != RsCoreScreen.AutocraftMonitor && th.mode == theme.ThemeMode.Light
+    let used_atlas: bool = rg_sdk_draw_panel_bg(th, b.atlas, tid, rs_core_screen_title(b.screen, b.io_kind), panel_r, allow_atlas)
+    let side_x: f32 = px + RS_ATLAS_SIDE_BTN_X.to_f32()
+
+    match b.screen {
+        .Grid => rg_sdk_render_grid_body(th, mut b, data, px, py, used_atlas, mut res),
+        .CraftingGrid => rg_sdk_render_grid_body(th, mut b, data, px, py, used_atlas, mut res),
+        .PatternGrid => rg_sdk_render_grid_body(th, mut b, data, px, py, used_atlas, mut res),
+        .Drive => {
+            let rs_m: i64 = net.SyncState.get_i64(b.state, b.sync.redstone_mode)
+            let nrs: u8 = kit_vanilla.mc_redstone_button_sdk(th, "drive_redstone", rs_m.to_u8(), side_x, py + rs_side_button_y(0u8).to_f32())
+            if nrs.to_i64() != rs_m { let _: bool = net.SyncState.set_i64(mut b.state, b.sync.redstone_mode, nrs.to_i64()) }
+            let fm: i64 = net.SyncState.get_i64(b.state, b.sync.filter_mode)
+            if kit_vanilla.mc_button_sdk(th, "drive_filter_mode", if fm == 0i64 { "W" } else { "B" }, true, marrow.rect(side_x, py + rs_side_button_y(1u8).to_f32(), 18.0f32, 18.0f32)) {
+                let _: bool = net.SyncState.set_i64(mut b.state, b.sync.filter_mode, if fm == 0i64 { 1i64 } else { 0i64 })
+            }
+            let ex: bool = net.SyncState.get_bool(b.state, b.sync.exact_match)
+            if kit_vanilla.mc_button_sdk(th, "drive_exact", if ex { "=" } else { "~" }, true, marrow.rect(side_x, py + rs_side_button_y(2u8).to_f32(), 18.0f32, 18.0f32)) {
+                let _: bool = net.SyncState.set_bool(mut b.state, b.sync.exact_match, !ex)
+            }
+            let acc: i64 = net.SyncState.get_i64(b.state, b.sync.access_mode)
+            if kit_vanilla.mc_button_sdk(th, "drive_access", "A", true, marrow.rect(side_x, py + rs_side_button_y(3u8).to_f32(), 18.0f32, 18.0f32)) {
+                let _: bool = net.SyncState.set_i64(mut b.state, b.sync.access_mode, next_access_mode(acc.to_u8()).to_i64())
+            }
+            let prio: i64 = net.SyncState.get_i64(b.state, b.sync.priority)
+            if kit_vanilla.mc_button_sdk(th, "drive_pri_dec", "-", true, marrow.rect(px + 122.0f32, py + 62.0f32, 14.0f32, 14.0f32)) {
+                let _: bool = net.SyncState.set_i64(mut b.state, b.sync.priority, prio - 1i64)
+            }
+            if kit_vanilla.mc_button_sdk(th, "drive_pri_inc", "+", true, marrow.rect(px + 154.0f32, py + 62.0f32, 14.0f32, 14.0f32)) {
+                let _: bool = net.SyncState.set_i64(mut b.state, b.sync.priority, prio + 1i64)
+            }
+            let ve: bool = net.SyncState.get_bool(b.state, b.sync.void_excess)
+            if kit_vanilla.mc_button_sdk(th, "drive_void_excess", "V", true, marrow.rect(side_x, py + rs_side_button_y(5u8).to_f32(), 18.0f32, 18.0f32)) {
+                let _: bool = net.SyncState.set_bool(mut b.state, b.sync.void_excess, !ve)
+            }
+            let stored: i64 = net.SyncState.get_i64(b.state, b.sync.stored)
+            let cap: i64 = net.SyncState.get_i64(b.state, b.sync.capacity)
+            let cr: bool = net.SyncState.get_bool(b.state, b.sync.creative)
+            let ratio: f32 = if cr { 1.0f32 } else { rg_ratio01_i64(stored, cap) }
+            rg_sdk_draw_vertical_gauge(th, "drive_storage_bar", px + 98.0f32, py + 53.0f32, RS_ATLAS_PROGRESS_BAR_W, RS_ATLAS_PROGRESS_BAR_H, ratio, if cr { RG_COLOR_CREATIVE } else { RG_COLOR_LED_GREEN })
+        },
+        .Io => {
+            let rs_m: i64 = net.SyncState.get_i64(b.state, b.sync.redstone_mode)
+            let nrs: u8 = kit_vanilla.mc_redstone_button_sdk(th, "io_redstone", rs_m.to_u8(), side_x, py + rs_side_button_y(0u8).to_f32())
+            if nrs.to_i64() != rs_m { let _: bool = net.SyncState.set_i64(mut b.state, b.sync.redstone_mode, nrs.to_i64()) }
+            let fm: i64 = net.SyncState.get_i64(b.state, b.sync.filter_mode)
+            if kit_vanilla.mc_button_sdk(th, "io_filter_mode", if fm == 0i64 { "W" } else { "B" }, true, marrow.rect(side_x, py + rs_side_button_y(1u8).to_f32(), 18.0f32, 18.0f32)) {
+                let _: bool = net.SyncState.set_i64(mut b.state, b.sync.filter_mode, if fm == 0i64 { 1i64 } else { 0i64 })
+            }
+            let fz: bool = net.SyncState.get_bool(b.state, b.sync.fuzzy_mode)
+            if kit_vanilla.mc_button_sdk(th, "io_fuzzy", if fz { "~" } else { "=" }, true, marrow.rect(side_x, py + rs_side_button_y(2u8).to_f32(), 18.0f32, 18.0f32)) {
+                let _: bool = net.SyncState.set_bool(mut b.state, b.sync.fuzzy_mode, !fz)
+            }
+            let reg_m: bool = net.SyncState.get_bool(b.state, b.sync.regulator_mode)
+            if kit_vanilla.mc_button_sdk(th, "io_regulator", if reg_m { "R" } else { "-" }, true, marrow.rect(side_x, py + rs_side_button_y(3u8).to_f32(), 18.0f32, 18.0f32)) {
+                let _: bool = net.SyncState.set_bool(mut b.state, b.sync.regulator_mode, !reg_m)
+            }
+        },
+        .AutocraftMonitor => {
+            let well_r: marrow.Rect = marrow.rect(px + 8.0f32, py + 22.0f32, 92.0f32, 160.0f32)
+            let _: marrow.Rect = kit_vanilla.mc_list_well_sdk(th, "monitor_task_well", well_r)
+            let sel: i64 = net.SyncState.get_i64(b.state, b.sync.selected_task)
+            let tn: u64 = data.tasks.len()
+            let content_h: f32 = tn.to_f32() * 18.0f32
+            let ns: f32 = kit_vanilla.mc_scrollbar_sdk(th, "monitor_scrollbar", marrow.rect(px + 102.0f32, py + 22.0f32, 10.0f32, 160.0f32), 160.0f32, content_h, b.scroll_y)
+            b.scroll_y = ns
+            res.scroll_y = ns
+            let ti: u64 = 0u64
+            while ti < tn && ti < 8u64 {
+                let rr: marrow.Rect = marrow.rect(px + 10.0f32, py + 24.0f32 + ti.to_f32() * 18.0f32, 88.0f32, 16.0f32)
+                if kit_vanilla.mc_list_row_sdk(th, rg_indexed_id("monitor_task_", ti), data.tasks[ti].label, sel == ti.to_i64(), rr) {
+                    let _: bool = net.SyncState.set_i64(mut b.state, b.sync.selected_task, ti.to_i64())
+                }
+                ti += 1u64
+            }
+            let can_cancel: bool = sel >= 0i64 && sel.to_u64() < tn
+            res.clicked_cancel = kit_vanilla.mc_button_sdk(th, "monitor_cancel", "Cancel", can_cancel, marrow.rect(px + 8.0f32, py + 188.0f32, 46.0f32, 20.0f32))
+            res.clicked_cancel_all = kit_vanilla.mc_button_sdk(th, "monitor_cancel_all", "All", tn > 0u64, marrow.rect(px + 58.0f32, py + 188.0f32, 42.0f32, 20.0f32))
+            let pc: i64 = net.SyncState.get_i64(b.state, b.sync.processing_count)
+            let cc: i64 = net.SyncState.get_i64(b.state, b.sync.crafting_count)
+            let sc: i64 = net.SyncState.get_i64(b.state, b.sync.scheduled_count)
+            let mc: i64 = net.SyncState.get_i64(b.state, b.sync.missing_count)
+            kit_vanilla.mc_label_sdk(th, "monitor_status", "P:${pc} C:${cc} S:${sc} M:${mc}", px + 118.0f32, py + 24.0f32)
+        },
+        .Controller => {
+            let rs_m: i64 = net.SyncState.get_i64(b.state, b.sync.redstone_mode)
+            let nrs: u8 = kit_vanilla.mc_redstone_button_sdk(th, "controller_redstone", rs_m.to_u8(), side_x, py + rs_side_button_y(0u8).to_f32())
+            if nrs.to_i64() != rs_m { let _: bool = net.SyncState.set_i64(mut b.state, b.sync.redstone_mode, nrs.to_i64()) }
+            let en: i64 = net.SyncState.get_i64(b.state, b.sync.energy)
+            let cap: i64 = net.SyncState.get_i64(b.state, b.sync.capacity)
+            let cr: bool = net.SyncState.get_bool(b.state, b.sync.creative)
+            let ratio: f32 = if cr { 1.0f32 } else { rg_ratio01_i64(en, cap) }
+            rg_sdk_draw_vertical_gauge(th, "controller_energy", px + 79.0f32, py + 19.0f32, RS_ATLAS_PROGRESS_BAR_W, RS_ATLAS_PROGRESS_BAR_H, ratio, if cr { RG_COLOR_CREATIVE } else { th.tokens.gauge_energy })
+            let dr: i64 = net.SyncState.get_i64(b.state, b.sync.total_drain)
+            let on: bool = net.SyncState.get_bool(b.state, b.sync.online)
+            kit_vanilla.mc_label_sdk(th, "controller_drain", if on { "${dr} E/t" } else { "Offline" }, px + 102.0f32, py + 24.0f32)
+            let ni: u64 = 0u64
+            while ni < data.energy_nodes.len() && ni < 4u64 {
+                let row: RsEnergyNodeRow = data.energy_nodes[ni]
+                kit_vanilla.mc_label_sdk(th, rg_indexed_id("controller_node_", ni), "${row.name} x${row.count}", px + 102.0f32, py + 38.0f32 + ni.to_f32() * 12.0f32)
+                ni += 1u64
+            }
+        },
+        .Security => {
+            let act_on: bool = net.SyncState.get_bool(b.state, b.sync.active)
+            let nact: bool = kit_vanilla.mc_checkbox_sdk(th, "security_active", "Active", act_on, px + 8.0f32, py + 58.0f32)
+            if nact != act_on { let _: bool = net.SyncState.set_bool(mut b.state, b.sync.active, nact) }
+            let mask: u8 = net.SyncState.get_i64(b.state, b.sync.perm_mask).to_u8() & PERM_ALL
+            let next_mask: u8 = mask
+            let p_idx: u8 = 0u8
+            while p_idx < 6u8 {
+                let bit: u8 = 1u8 << p_idx
+                let on: bool = (mask & bit) != 0u8
+                let toggled: bool = kit_vanilla.mc_checkbox_sdk(th, rg_indexed_id("security_perm_", p_idx.to_u64()), "", on, px + 68.0f32 + p_idx.to_f32() * 18.0f32, py + 58.0f32)
+                if toggled != on {
+                    next_mask = next_mask ^ bit
+                }
+                p_idx += 1u8
+            }
+            if next_mask != mask {
+                let _: bool = net.SyncState.set_i64(mut b.state, b.sync.perm_mask, next_mask.to_i64())
+            }
+        },
+        .DiskInterface => {
+            let rs_m: i64 = net.SyncState.get_i64(b.state, b.sync.redstone_mode)
+            let nrs: u8 = kit_vanilla.mc_redstone_button_sdk(th, "disk_iface_redstone", rs_m.to_u8(), side_x, py + rs_side_button_y(0u8).to_f32())
+            if nrs.to_i64() != rs_m { let _: bool = net.SyncState.set_i64(mut b.state, b.sync.redstone_mode, nrs.to_i64()) }
+            let tm: i64 = net.SyncState.get_i64(b.state, b.sync.transfer_mode)
+            if kit_vanilla.mc_button_sdk(th, "disk_iface_transfer", if tm == 0i64 { "I" } else { "E" }, true, marrow.rect(side_x, py + rs_side_button_y(1u8).to_f32(), 18.0f32, 18.0f32)) {
+                let _: bool = net.SyncState.set_i64(mut b.state, b.sync.transfer_mode, if tm == 0i64 { 1i64 } else { 0i64 })
+            }
+            let fm: i64 = net.SyncState.get_i64(b.state, b.sync.filter_mode)
+            if kit_vanilla.mc_button_sdk(th, "disk_iface_filter_mode", if fm == 0i64 { "W" } else { "B" }, true, marrow.rect(side_x, py + rs_side_button_y(2u8).to_f32(), 18.0f32, 18.0f32)) {
+                let _: bool = net.SyncState.set_i64(mut b.state, b.sync.filter_mode, if fm == 0i64 { 1i64 } else { 0i64 })
+            }
+            let fz: bool = net.SyncState.get_bool(b.state, b.sync.fuzzy_mode)
+            if kit_vanilla.mc_button_sdk(th, "disk_iface_fuzzy", if fz { "~" } else { "=" }, true, marrow.rect(side_x, py + rs_side_button_y(3u8).to_f32(), 18.0f32, 18.0f32)) {
+                let _: bool = net.SyncState.set_bool(mut b.state, b.sync.fuzzy_mode, !fz)
+            }
+            kit_vanilla.mc_progress_arrow_sdk("disk_iface_arrow", net.SyncState.get_f32(b.state, b.sync.progress), px + 76.0f32, py + 75.0f32)
+        },
+        .StorageMonitor => {
+            let rs_m: i64 = net.SyncState.get_i64(b.state, b.sync.redstone_mode)
+            let nrs: u8 = kit_vanilla.mc_redstone_button_sdk(th, "stor_mon_redstone", rs_m.to_u8(), side_x, py + rs_side_button_y(0u8).to_f32())
+            if nrs.to_i64() != rs_m { let _: bool = net.SyncState.set_i64(mut b.state, b.sync.redstone_mode, nrs.to_i64()) }
+            let fz: bool = net.SyncState.get_bool(b.state, b.sync.fuzzy_mode)
+            if kit_vanilla.mc_button_sdk(th, "stor_mon_fuzzy", if fz { "~" } else { "=" }, true, marrow.rect(side_x, py + rs_side_button_y(1u8).to_f32(), 18.0f32, 18.0f32)) {
+                let _: bool = net.SyncState.set_bool(mut b.state, b.sync.fuzzy_mode, !fz)
+            }
+            let cached: i64 = net.SyncState.get_i64(b.state, b.sync.cached_amount)
+            kit_vanilla.mc_label_sdk(th, "stor_mon_amount", text.format_compact_count(cached), px + 104.0f32, py + 24.0f32)
+        },
+    }
+
+    // Emit every authoritative ContainerSession slot interactively (zero static fake slots).
+    rg_sdk_draw_session_slots_ordered(th, mut b, px, py, used_atlas, data.can_reach, mut res)
+    res
 }

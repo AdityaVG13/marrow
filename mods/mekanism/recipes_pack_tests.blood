@@ -695,3 +695,77 @@ test "mekanism_recipes_determinism_and_zero_alloc_lookup" {
     let acc2: u64 = mrp_t_zero_alloc_lookup_probe(b, mut scratch)
     assert acc1 > 0u64 && acc1 == acc2
 }
+test "mekanism_recipes_7_metal_5x_ore_chains_and_mrcp_v2" {
+    assert ore_metal_from_u8(7u8).is_none()
+    assert ore_chain_keys(.Osmium) == osmium_chain_keys()
+
+    // Every metal has 12 distinct, valid CanonicalKey stages and distinct slurry IDs.
+    let all_keys: Vec<u64> = Vec.new<u64>()
+    let mi: u8 = 0u8
+    while mi < MEK_ORE_METAL_COUNT {
+        let .Some(metal) = ore_metal_from_u8(mi) else { assert false; break }
+        assert ore_metal_to_u8(metal) == mi
+        let ck = canonical_ore_chain_keys(metal)
+        let stages: [content.CanonicalKey; 12] = [
+            ck.ore, ck.deepslate_ore, ck.raw_ore, ck.raw_block,
+            ck.dirty_slurry, ck.clean_slurry, ck.crystal, ck.shard,
+            ck.clump, ck.dirty_dust, ck.dust, ck.ingot,
+        ]
+        let si: u64 = 0u64
+        while si < 12u64 {
+            assert content.CanonicalKey.is_valid(stages[si])
+            let h = content.canonical_key_hash(stages[si])
+            let aj: u64 = 0u64
+            while aj < all_keys.len() {
+                assert all_keys[aj] != h
+                aj += 1u64
+            }
+            all_keys.push(h)
+            si += 1u64
+        }
+        // Verify full 8-stage 5x stoichiometry executes cleanly in MekMachinePool for every metal.
+        let res = run_ore_5x_chain(1i64, ore_chain_keys(metal), 10_000u32)
+        assert res.ingots == 5i64
+        assert res.acid_used_mb == 100i64
+        assert res.water_used_mb == 5_000i64
+        assert res.hcl_used_mb == 1_000i64
+        assert res.oxygen_used_mb == 1_000i64
+        assert res.residual_intermediates == 0i64
+        mi += 1u8
+    }
+    assert all_keys.len() == 84u64
+
+    // Full recipe index combines 290 core + 56 5x stages + 84 bulk/ore tier entries = 430.
+    let full = build_mekanism_full_recipe_index()
+    assert craft.RecipeIndex.recipe_count(full) == MEK_RECIPE_COUNT_FULL_TOTAL
+    assert full.id_keys.len() == full.recipes.len()
+
+    // Pure CanonicalKey MRCP v2 ore-chain blob verifies, is deterministic, and has 140 recipes.
+    let ore_a = build_mekanism_ore_5x_mrcp()
+    let ore_b = build_mekanism_ore_5x_mrcp()
+    assert std.bytes.eq(ore_a.view_of(), ore_b.view_of())
+    assert craft.verify_mrcp(ore_a.view_of()).is_ok()
+    let .Ok(ore_view) = craft.MrcpView.open(ore_a.view_of()) else { assert false; return }
+    assert craft.MrcpView.recipe_count(ore_view) == MEK_RECIPE_COUNT_ORE_TOTAL
+
+    // Confirm canonical chemical/fluid reverse lookup hits (H2SO4 -> 28 dissolution recipes = 7 * 4).
+    let acid_k = recipe_chemical_key(MEK_NS, "sulfuric_acid").bits
+    let acid_uses = craft.MrcpView.uses_for_input(ore_view, ore_a.view_of(), acid_k)
+    let acid_ids: [u32; 64] = [0u32; 64]
+    let acid_n = craft.MrcpRange.copy_into(acid_uses, ore_a.view_of(), mut acid_ids)
+    assert acid_n == 28u32
+
+    // Full MRCP v2 blob verifies, matches 430 recipes, and loads back into a fresh RecipeIndex.
+    let mrcp = build_mekanism_recipe_mrcp()
+    assert craft.verify_mrcp(mrcp.view_of()).is_ok()
+    let reloaded = craft.RecipeIndex.new()
+    let .Ok(full_view) = craft.mrcp_load_into(mrcp.view_of(), mut reloaded) else { assert false; return }
+    assert craft.MrcpView.recipe_count(full_view) == MEK_RECIPE_COUNT_FULL_TOTAL
+    assert craft.RecipeIndex.recipe_count(reloaded) == MEK_RECIPE_COUNT_FULL_TOTAL
+
+    // Tampering with MRCP v2 bytes is rejected.
+    let bad = ore_a.clone()
+    let mid = bad.len() / 2u64
+    bad[mid] = bad[mid] ^ 0xFFu8
+    assert craft.verify_mrcp(bad.view_of()).is_err()
+}

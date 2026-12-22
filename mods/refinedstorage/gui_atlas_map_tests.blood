@@ -642,3 +642,99 @@ test "rs_atlas_all_textures_unique_and_row_overflow_clamped" {
     assert big.image_height == 19u16 + 256u16 * 18u16 + 156u16
     assert rs_grid_calc_visible_rows(RsAtlasScreen.CraftingGrid, -500i32, RsGridSizePreset.Stretch, 1u16) == 3u16
 }
+
+@budget(max_heap_allocs: 0)
+priv fn rgm_theme_table_zero_alloc_probe(table: theme.GuiAtlasTable) -> i32 {
+    let acc: i32 = 0i32
+    let sid: u16 = 0u16
+    while sid < RS_TABLE_SCREEN_COUNT {
+        if rs_center_screen_px(table, sid, 640i32, 360i32) is .Some((cx, cy)) {
+            acc += cx + cy
+        }
+        let (s0, s1): (u64, u64) = theme.GuiAtlasTable.sprites_for_screen(table, sid)
+        acc += (s1 - s0).to_i32()
+        let i: u64 = s0
+        while i < s1 {
+            let b: theme.SpriteBlit = table.sprites[i]
+            let (u0, v0, u1, v1): (f32, f32, f32, f32) = theme.sprite_uv_norm(b)
+            if u0 >= 0.0f32 && v0 >= 0.0f32 && u1 <= 1.0f32 && v1 <= 1.0f32 {
+                acc += 1i32
+            }
+            i += 1u64
+        }
+        sid += 1u16
+    }
+    let (_, dy, _, _, fw, fh): (i16, i16, u16, u16, u16, u16) = rs_progress_bar_fill_rect(79i16, 19i16, 18u16, 72u16, 0.5f32)
+    acc + dy.to_i32() + fw.to_i32() + fh.to_i32() + (rs_atlas_texture_hash(RsGuiTexture.SheetGrid) & 0xFFu64).to_i32()
+}
+
+test "rs_atlas_theme_gui_atlas_table_all_12_screens_and_zero_alloc" {
+    let table: theme.GuiAtlasTable = rs_build_gui_atlas_table(4u16)
+    assert theme.GuiAtlasTable.screen_count(table) == RS_TABLE_SCREEN_COUNT.to_u64()
+    assert !theme.GuiAtlasTable.is_empty(table)
+
+    // Verify every one of the 12 canonical screen IDs is lookup-accessible and strictly sorted.
+    let sid: u16 = 0u16
+    while sid < RS_TABLE_SCREEN_COUNT {
+        match theme.GuiAtlasTable.find_screen(table, sid) {
+            .Some(sp) => {
+                assert sp.id == sid
+                assert sp.panel_w > 0u16 && sp.panel_h > 0u16
+                let (s0, s1): (u64, u64) = theme.GuiAtlasTable.sprites_for_screen(table, sid)
+                let i: u64 = s0
+                while i < s1 {
+                    let b: theme.SpriteBlit = table.sprites[i]
+                    assert b.screen_id == sid
+                    assert b.src_u.to_u32() + b.w.to_u32() <= b.tex_w.to_u32()
+                    assert b.src_v.to_u32() + b.h.to_u32() <= b.tex_h.to_u32()
+                    match rs_sprite_uv_norm(table, sid, b.id) {
+                        .Some((u0, v0, u1, v1)) => {
+                            assert u0 >= 0.0f32 && v0 >= 0.0f32 && u1 <= 1.0f32 && v1 <= 1.0f32
+                            assert u1 >= u0 && v1 >= v0
+                        },
+                        .None => assert false,
+                    }
+                    i += 1u64
+                }
+            },
+            .None => assert false,
+        }
+        sid += 1u16
+    }
+    assert theme.GuiAtlasTable.find_screen(table, RS_TABLE_SCREEN_COUNT) is .None
+
+    // Verify Grid & CraftingGrid bg bands (4 rows + top + bottom = 6) + widget sprites.
+    let g_id: u16 = rs_atlas_screen_id(RsAtlasScreen.Grid)
+    assert theme.GuiAtlasTable.find_sprite(table, g_id, RS_ATLAS_SPR_BG_BASE).is_some()
+    assert theme.GuiAtlasTable.find_sprite(table, g_id, RS_ATLAS_SPR_BG_BASE + 5u16).is_some()
+    assert theme.GuiAtlasTable.find_sprite(table, g_id, RS_ATLAS_SPR_SEARCH).is_some()
+    assert theme.GuiAtlasTable.find_sprite(table, g_id, RS_ATLAS_SPR_SCROLLBAR).is_some()
+
+    let cg_id: u16 = rs_atlas_screen_id(RsAtlasScreen.CraftingGrid)
+    assert theme.GuiAtlasTable.find_sprite(table, cg_id, RS_ATLAS_SPR_CLEAR_NET).is_some()
+    assert theme.GuiAtlasTable.find_sprite(table, cg_id, RS_ATLAS_SPR_CLEAR_INV).is_some()
+
+    // Verify PatternGrid and AutocraftMonitor specs match exact dimensions.
+    match theme.GuiAtlasTable.find_screen(table, RS_TABLE_SCREEN_PATTERN_GRID) {
+        .Some(pg) => assert pg.panel_w == 193u16 && pg.panel_h == 269u16,
+        .None => assert false,
+    }
+    match theme.GuiAtlasTable.find_screen(table, RS_TABLE_SCREEN_AUTOCRAFT_MONITOR) {
+        .Some(am) => assert am.panel_w == 320u16 && am.panel_h == 220u16,
+        .None => assert false,
+    }
+
+    // Verify integer centering and clamping when viewport is smaller than the panel.
+    assert rs_center_screen_px(table, RS_TABLE_SCREEN_AUTOCRAFT_MONITOR, 640i32, 360i32) == .Some((160i32, 70i32))
+    assert rs_center_screen_px(table, RS_TABLE_SCREEN_AUTOCRAFT_MONITOR, 100i32, 50i32) == .Some((0i32, 0i32))
+    assert rs_center_screen_px(table, 99u16, 640i32, 360i32) is .None
+
+    // Verify progress_fill_rect edge cases via theme.progress_fill_rect.
+    let (dx0, dy0, _, _, _, fh0): (i16, i16, u16, u16, u16, u16) = rs_progress_bar_fill_rect(79i16, 19i16, 18u16, 72u16, -0.5f32)
+    assert dx0 == 80i16 && dy0 == 90i16 && fh0 == 0u16
+    let (_, dy1, _, _, _, fh1): (i16, i16, u16, u16, u16, u16) = rs_progress_bar_fill_rect(79i16, 19i16, 18u16, 72u16, 2.0f32)
+    assert dy1 == 20i16 && fh1 == 70u16
+
+    // Verify zero heap allocations on steady-state lookup & UV conversion.
+    assert rgm_theme_table_zero_alloc_probe(table) > 0i32
+}
