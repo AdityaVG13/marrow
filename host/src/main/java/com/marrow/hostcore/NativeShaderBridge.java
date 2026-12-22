@@ -663,12 +663,19 @@ public final class NativeShaderBridge {
             ShaderFrameUniforms owner = lastAutoPopulatedUniforms != null
                     ? lastAutoPopulatedUniforms.get()
                     : null;
-            if (owner == uniforms
-                    && Arrays.equals(uniforms.gbufferModelView, lastAutoPopulatedMv)
+            if (owner == null) {
+                clearLastAutoPopulated();
+                return false;
+            }
+            if (owner != uniforms) {
+                // Unrelated explicit uniform object; keep the tracked owner intact.
+                return false;
+            }
+            if (Arrays.equals(uniforms.gbufferModelView, lastAutoPopulatedMv)
                     && Arrays.equals(uniforms.gbufferProjection, lastAutoPopulatedProj)) {
                 return true;
             }
-            // Different uniform object or caller explicitly updated matrices; stop overriding from HostFrame.
+            // Tracked owner's matrices were explicitly updated; stop overriding from HostFrame.
             clearLastAutoPopulated();
         }
         return false;
@@ -721,7 +728,7 @@ public final class NativeShaderBridge {
         warnedIdentityProjection = false;
 
         uniforms.serializeToLittleEndian(scratchMsfu, 0);
-        sanitizeSerializedCameraVec3(scratchMsfu, uniforms);
+        sanitizeSerializedCameraCoords(scratchMsfu, uniforms);
         if (deduplicateUniforms && hasLastSentMsfu && Arrays.equals(scratchMsfu, lastSentMsfu)) {
             uniformSkipCount++;
             return false;
@@ -1470,9 +1477,12 @@ public final class NativeShaderBridge {
         return isFloatRepresentable(v) ? v : fallback;
     }
 
-    private static void sanitizeSerializedCameraVec3(byte[] msfu, ShaderFrameUniforms uniforms) {
+    private static void sanitizeSerializedCameraCoords(byte[] msfu, ShaderFrameUniforms uniforms) {
         int stdCamOff = ShaderFrameUniforms.OFF_STD_UBO + ShaderFrameUniforms.STD_OFF_CAMERA_POSITION;
         int stdPrevOff = ShaderFrameUniforms.OFF_STD_UBO + ShaderFrameUniforms.STD_OFF_PREV_CAMERA_POSITION;
+        int stdEyeAltOff = ShaderFrameUniforms.OFF_STD_UBO + ShaderFrameUniforms.STD_OFF_EYE_ALTITUDE;
+        int extCamOff = ShaderFrameUniforms.OFF_EXT_CAMERA_POS_F64;
+        int extPrevOff = ShaderFrameUniforms.OFF_EXT_PREV_CAMERA_POS_F64;
         for (int i = 0; i < 3; i++) {
             double rawCur = uniforms.cameraPosition[i];
             double rawPrev = uniforms.previousCameraPosition[i];
@@ -1483,9 +1493,14 @@ public final class NativeShaderBridge {
                 double safePrev = prevOk ? rawPrev : safeCur;
                 if (!curOk) {
                     putFloatLe(msfu, stdCamOff + i * 4, (float) safeCur);
+                    putDoubleLe(msfu, extCamOff + i * 8, safeCur);
+                    if (i == 1) {
+                        putFloatLe(msfu, stdEyeAltOff, (float) safeCur);
+                    }
                 }
                 if (!prevOk) {
                     putFloatLe(msfu, stdPrevOff + i * 4, (float) safePrev);
+                    putDoubleLe(msfu, extPrevOff + i * 8, safePrev);
                 }
             }
         }
@@ -1497,6 +1512,18 @@ public final class NativeShaderBridge {
         dst[off + 1] = (byte) (bits >>> 8);
         dst[off + 2] = (byte) (bits >>> 16);
         dst[off + 3] = (byte) (bits >>> 24);
+    }
+
+    private static void putDoubleLe(byte[] dst, int off, double value) {
+        long bits = Double.doubleToLongBits(value);
+        dst[off] = (byte) bits;
+        dst[off + 1] = (byte) (bits >>> 8);
+        dst[off + 2] = (byte) (bits >>> 16);
+        dst[off + 3] = (byte) (bits >>> 24);
+        dst[off + 4] = (byte) (bits >>> 32);
+        dst[off + 5] = (byte) (bits >>> 40);
+        dst[off + 6] = (byte) (bits >>> 48);
+        dst[off + 7] = (byte) (bits >>> 56);
     }
 
     private static double unsignedLongToDouble(long v) {

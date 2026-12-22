@@ -28,7 +28,7 @@ function normalizePathname(raw: string | null): string {
 function hasNonDefaultApiSelection(search: string, hash: string): boolean {
   const params = new URLSearchParams(search);
   const pkg = params.get("pkg");
-  if (pkg !== null && pkg !== "" && pkg !== "marrow") return true;
+  if (pkg !== null && pkg.trim() !== "" && pkg !== "marrow") return true;
   const tier = params.get("tier");
   if (tier !== null && tier.trim() !== "") return true;
   let fragment = hash.startsWith("#") ? hash.slice(1) : hash;
@@ -165,15 +165,40 @@ function adoptOrStartApiPending(rootEl: HTMLElement): void {
   watchApiPendingRelease(rootEl, API_PENDING_TIMEOUT_MS, Date.now());
 }
 
+function getCurrentRouteKey(): string {
+  if (typeof window === "undefined") return "";
+  return normalizePathname(window.location.pathname) + window.location.search + window.location.hash;
+}
+
 interface RootErrorBoundaryState {
   hasError: boolean;
+  errorRoute: string;
 }
 
 class RootErrorBoundary extends Component<{ children: ReactNode }, RootErrorBoundaryState> {
-  state: RootErrorBoundaryState = { hasError: false };
+  state: RootErrorBoundaryState = { hasError: false, errorRoute: "" };
+
+  private readonly handlePopState = (): void => {
+    if (!this.state.hasError) return;
+    if (getCurrentRouteKey() === this.state.errorRoute) return;
+    releaseApiPending();
+    this.setState({ hasError: false, errorRoute: "" });
+  };
 
   static getDerivedStateFromError(): RootErrorBoundaryState {
-    return { hasError: true };
+    return { hasError: true, errorRoute: getCurrentRouteKey() };
+  }
+
+  componentDidMount(): void {
+    window.addEventListener("popstate", this.handlePopState);
+    if (this.state.hasError && getCurrentRouteKey() !== this.state.errorRoute) {
+      releaseApiPending();
+      this.setState({ hasError: false, errorRoute: "" });
+    }
+  }
+
+  componentWillUnmount(): void {
+    window.removeEventListener("popstate", this.handlePopState);
   }
 
   componentDidCatch(_error: unknown, _info: ErrorInfo): void {

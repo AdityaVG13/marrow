@@ -2309,14 +2309,78 @@ public final class ShaderShadowPassDriverTest {
         MockBackend directBackend = new MockBackend();
         NativeShaderBridge directNsb = new NativeShaderBridge();
         check(directNsb.pushUniforms(directGb, directBackend), "direct push with overflow camera succeeds");
-        ByteBuffer directBb = ByteBuffer.wrap(NativeShaderBridge.decodeHex(directBackend.lastConfigVal))
-                .order(ByteOrder.LITTLE_ENDIAN);
+        int stdEyeAltOff = ShaderFrameUniforms.OFF_STD_UBO + ShaderFrameUniforms.STD_OFF_EYE_ALTITUDE;
+        int extCamOff = ShaderFrameUniforms.OFF_EXT_CAMERA_POS_F64;
+        int extPrevOff = ShaderFrameUniforms.OFF_EXT_PREV_CAMERA_POS_F64;
+        byte[] directRaw = NativeShaderBridge.decodeHex(directBackend.lastConfigVal);
+        ByteBuffer directBb = ByteBuffer.wrap(directRaw).order(ByteOrder.LITTLE_ENDIAN);
         check(Float.isFinite(directBb.getFloat(stdCamOff)) && directBb.getFloat(stdCamOff) == 0.0f, "direct std140 camX == 0");
         checkNear(12.5f, directBb.getFloat(stdCamOff + 4), 0.0f, "direct std140 camY == 12.5");
         check(Float.isFinite(directBb.getFloat(stdCamOff + 8)) && directBb.getFloat(stdCamOff + 8) == 0.0f, "direct std140 camZ == 0");
         check(Float.isFinite(directBb.getFloat(stdPrevOff)) && directBb.getFloat(stdPrevOff) == 0.0f, "direct std140 prevCamX == 0");
         checkNear(12.5f, directBb.getFloat(stdPrevOff + 4), 0.0f, "direct std140 prevCamY == 12.5");
         checkNear(2.0f, directBb.getFloat(stdPrevOff + 8), 0.0f, "direct std140 prevCamZ == 2.0");
+        checkNear(12.5f, directBb.getFloat(stdEyeAltOff), 0.0f, "direct eyeAltitude == 12.5");
+        checkNear(0.0d, directBb.getDouble(extCamOff), 0.0d, "direct ext f64 camX == 0");
+        checkNear(12.5d, directBb.getDouble(extCamOff + 8), 0.0d, "direct ext f64 camY == 12.5");
+        checkNear(0.0d, directBb.getDouble(extCamOff + 16), 0.0d, "direct ext f64 camZ == 0");
+        checkNear(0.0d, directBb.getDouble(extPrevOff), 0.0d, "direct ext f64 prevCamX == 0");
+        checkNear(12.5d, directBb.getDouble(extPrevOff + 8), 0.0d, "direct ext f64 prevCamY == 12.5");
+        checkNear(2.0d, directBb.getDouble(extPrevOff + 16), 0.0d, "direct ext f64 prevCamZ == 2.0");
+
+        // Overflowing camera Y sanitizes std140, extended f64 (used by native parse_msfu_uniforms), and eyeAltitude together.
+        directU.cameraPosition[0] = 1000000.125d;
+        directU.cameraPosition[1] = Double.MAX_VALUE;
+        directU.cameraPosition[2] = -5.0d;
+        directU.previousCameraPosition[0] = Double.NaN;
+        directU.previousCameraPosition[1] = Double.POSITIVE_INFINITY;
+        directU.previousCameraPosition[2] = Double.NEGATIVE_INFINITY;
+        check(directNsb.pushUniforms(directGb, directBackend), "direct push with overflow camY succeeds");
+        byte[] directYRaw = NativeShaderBridge.decodeHex(directBackend.lastConfigVal);
+        ByteBuffer directYBb = ByteBuffer.wrap(directYRaw).order(ByteOrder.LITTLE_ENDIAN);
+        ShaderFrameUniforms directYDec = new ShaderFrameUniforms();
+        directYDec.deserializeFromLittleEndian(directYRaw, 0);
+        checkNear(1000000.125d, directYDec.cameraPosition[0], 0.0d, "decoded f64 camX precision preserved");
+        checkNear(0.0d, directYDec.cameraPosition[1], 0.0d, "decoded f64 camY == 0");
+        checkNear(-5.0d, directYDec.cameraPosition[2], 0.0d, "decoded f64 camZ == -5");
+        checkNear(1000000.125d, directYDec.previousCameraPosition[0], 0.0d, "decoded f64 prevCamX matches safe camX");
+        checkNear(0.0d, directYDec.previousCameraPosition[1], 0.0d, "decoded f64 prevCamY matches safe camY");
+        checkNear(-5.0d, directYDec.previousCameraPosition[2], 0.0d, "decoded f64 prevCamZ matches safe camZ");
+        for (int i = 0; i < 3; i++) {
+            float parsedCur = (float) directYBb.getDouble(extCamOff + i * 8);
+            float parsedPrev = (float) directYBb.getDouble(extPrevOff + i * 8);
+            check(Float.isFinite(parsedCur) && parsedCur == directYBb.getFloat(stdCamOff + i * 4),
+                    "ext f64 and std140 cam agree at axis " + i);
+            check(Float.isFinite(parsedPrev) && parsedPrev == directYBb.getFloat(stdPrevOff + i * 4),
+                    "ext f64 and std140 prevCam agree at axis " + i);
+        }
+        float directEyeAlt = directYBb.getFloat(stdEyeAltOff);
+        check(Float.isFinite(directEyeAlt) && directEyeAlt == 0.0f
+                && directEyeAlt == (float) directYDec.cameraPosition[1],
+                "eyeAltitude is finite and matches sanitized camY");
+        check(directU.cameraPosition[1] == Double.MAX_VALUE && Double.isNaN(directU.previousCameraPosition[0]),
+                "caller ShaderFrameUniforms is not mutated by pushUniforms sanitization");
+
+        // Valid previous camera Y is preserved when current camera Y overflows negatively.
+        directU.cameraPosition[1] = -3.5e38d;
+        directU.previousCameraPosition[1] = 42.25d;
+        check(directNsb.pushUniforms(directGb, directBackend), "direct push with neg overflow camY succeeds");
+        ByteBuffer directNegBb = ByteBuffer.wrap(NativeShaderBridge.decodeHex(directBackend.lastConfigVal))
+                .order(ByteOrder.LITTLE_ENDIAN);
+        checkNear(0.0f, directNegBb.getFloat(stdCamOff + 4), 0.0f, "neg overflow std140 camY == 0");
+        checkNear(0.0d, directNegBb.getDouble(extCamOff + 8), 0.0d, "neg overflow ext f64 camY == 0");
+        checkNear(0.0f, directNegBb.getFloat(stdEyeAltOff), 0.0f, "neg overflow eyeAltitude == 0");
+        checkNear(42.25f, directNegBb.getFloat(stdPrevOff + 4), 0.0f, "valid std140 prevCamY preserved");
+        checkNear(42.25d, directNegBb.getDouble(extPrevOff + 8), 0.0d, "valid ext f64 prevCamY preserved");
+
+        // populateUniformsFromHostFrame also sanitizes camY into both f64 and eyeAltitude.
+        camHf.putDouble(HostAbi.HF_CAM_POS + 8L, Double.MAX_VALUE);
+        camHf.putDouble(HostAbi.HF_PREV_CAM_POS + 8L, Double.MAX_VALUE);
+        check(NativeShaderBridge.populateUniformsFromHostFrame(camHf, camU), "populate overflow camY succeeds");
+        camU.serializeToLittleEndian(rawCam, 0);
+        checkNear(0.0f, rawCamBb.getFloat(stdEyeAltOff), 0.0f, "populated overflow camY eyeAltitude == 0");
+        checkNear(0.0d, rawCamBb.getDouble(extCamOff + 8), 0.0d, "populated overflow camY ext f64 == 0");
+        checkNear(0.0d, rawCamBb.getDouble(extPrevOff + 8), 0.0d, "populated overflow prevCamY ext f64 == 0");
 
         // 2. invalidateUniformCache and disable/re-enable retain auto-populate ownership for the same uniform object.
         boolean prevClouds = MarrowBridge.suppressVanillaClouds;
@@ -2437,6 +2501,58 @@ public final class ShaderShadowPassDriverTest {
             check(Arrays.equals(projC, dec.gbufferProjection), "distinct uniform instance u2 proj not overwritten");
             check(Arrays.equals(mvC, dec.gbufferModelView), "distinct uniform instance u2 mv not overwritten");
             checkEq(7777, dec.worldTime, "distinct uniform instance u2 worldTime preserved");
+
+            // Switching back to rt1 retains auto-populate ownership and uploads updated frame B.
+            writeMat4(hf1, HostAbi.HF_GBUFFER_PROJ, projB);
+            writeMat4(hf1, HostAbi.HF_GBUFFER_MV, mvB);
+            check(nsb.pushUniforms(rt1), "switching back to rt1 uploads updated frame B");
+            dec.deserializeFromLittleEndian(NativeShaderBridge.decodeHex(b1.lastConfigVal), 0);
+            check(Arrays.equals(projB, dec.gbufferProjection), "rt1 proj refreshed to B after rt2 push");
+            check(Arrays.equals(mvB, dec.gbufferModelView), "rt1 mv refreshed to B after rt2 push");
+
+            // Another unrelated explicit uniform object with different matrices keeps rt1 ownership intact.
+            u2.setGbufferProjection(customProj);
+            u2.worldTime = 8888;
+            check(nsb.pushUniforms(rt2), "push rt2 with distinct explicit customProj");
+            dec.deserializeFromLittleEndian(NativeShaderBridge.decodeHex(b2.lastConfigVal), 0);
+            check(Arrays.equals(customProj, dec.gbufferProjection), "rt2 customProj preserved");
+            checkEq(8888, dec.worldTime, "rt2 worldTime 8888 preserved");
+
+            writeMat4(hf1, HostAbi.HF_GBUFFER_PROJ, projA);
+            writeMat4(hf1, HostAbi.HF_GBUFFER_MV, mvA);
+            check(nsb.pushUniforms(rt1), "rt1 still refreshes to frame A after second rt2 push");
+            dec.deserializeFromLittleEndian(NativeShaderBridge.decodeHex(b1.lastConfigVal), 0);
+            check(Arrays.equals(projA, dec.gbufferProjection), "rt1 proj refreshed to A");
+            check(Arrays.equals(mvA, dec.gbufferModelView), "rt1 mv refreshed to A");
+
+            // Strict mode still skips stale rt1 upload when hf1 is NaN after an explicit rt2 push.
+            u2.worldTime = 8889;
+            check(nsb.pushUniforms(rt2), "push rt2 before rt1 NaN check");
+            hf1.putFloat(HostAbi.HF_GBUFFER_PROJ + 5L * 4L, Float.NaN);
+            int callsBeforeRt1Nan = b1.setConfigCalls;
+            check(!nsb.pushUniforms(rt1), "rt1 still skips NaN HostFrame in strict mode after rt2 push");
+            checkEq(callsBeforeRt1Nan, b1.setConfigCalls, "rt1 sent no stale packet after rt2 push");
+
+            // Modifying the tracked owner u1 itself clears ownership.
+            u1.setGbufferProjection(customProj);
+            writeMat4(hf1, HostAbi.HF_GBUFFER_PROJ, projB);
+            writeMat4(hf1, HostAbi.HF_GBUFFER_MV, mvB);
+            check(nsb.pushUniforms(rt1), "rt1 pushes caller-updated customProj");
+            dec.deserializeFromLittleEndian(NativeShaderBridge.decodeHex(b1.lastConfigVal), 0);
+            check(Arrays.equals(customProj, dec.gbufferProjection), "u1 explicit update clears ownership");
+
+            // Calling reset() clears ownership while leaving u1's C matrices intact.
+            Arrays.fill(u1.gbufferProjection, 0.0f);
+            writeMat4(hf1, HostAbi.HF_GBUFFER_PROJ, projC);
+            writeMat4(hf1, HostAbi.HF_GBUFFER_MV, mvC);
+            check(nsb.pushUniforms(rt1), "re-auto-populate u1 with C before reset");
+            nsb.reset();
+            writeMat4(hf1, HostAbi.HF_GBUFFER_PROJ, projB);
+            writeMat4(hf1, HostAbi.HF_GBUFFER_MV, mvB);
+            check(nsb.pushUniforms(rt1), "rt1 push after reset sends existing C");
+            dec.deserializeFromLittleEndian(NativeShaderBridge.decodeHex(b1.lastConfigVal), 0);
+            check(Arrays.equals(projC, dec.gbufferProjection), "reset clears auto-populate ownership for proj");
+            check(Arrays.equals(mvC, dec.gbufferModelView), "reset clears auto-populate ownership for mv");
 
             // 6. Frame turn yaw A -> yaw B: flushing matrices and calling syncShaderUniforms uploads yaw B.
             rt1.init(0x5678L);
