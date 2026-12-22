@@ -5,6 +5,11 @@ import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.File;
 import java.io.IOException;
+import java.lang.instrument.ClassFileTransformer;
+import java.lang.instrument.Instrumentation;
+import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
@@ -83,6 +88,7 @@ public final class HostCoreIntegrationTest {
             testBridgeWiringAndShutdown(tmpRoot);
             testConcurrentDualDomainRings(tmpRoot);
             testAgentSelfTest();
+            testAgentBootInstall17AndShutdown(tmpRoot);
             System.out.println("[HostCoreIntegrationTest] ALL PASS (" + checks + " checks)");
         } finally {
             deleteRecursive(tmpRoot);
@@ -768,6 +774,126 @@ public final class HostCoreIntegrationTest {
         check(json != null && json.contains("\"ok\":true"), "self-test JSON ok");
         check(json.contains("\"abiVersion\":1"), "self-test JSON abiVersion");
         check(json.contains("\"frameBytes\":4096"), "self-test JSON frameBytes");
+    }
+
+    private static void testAgentBootInstall17AndShutdown(Path tmp) throws Exception {
+        Path gameDir = tmp.resolve("boot17-game");
+        Path cacheDir = tmp.resolve("boot17-cache");
+        Files.createDirectories(gameDir);
+        byte[] mvmap = buildMvmap(
+            HostAbi.MC_1_7_10,
+            new String[][] {
+                { Mc17PatchPlan.MC_MINECRAFT_SERVER, Mc17PatchPlan.MC_MINECRAFT_SERVER }
+            },
+            new String[][] {
+                { Mc17PatchPlan.MC_MINECRAFT_SERVER, "tick", "()V", "u", "()V" }
+            }
+        );
+        Path mvmapFile = tmp.resolve("boot17.mvmap");
+        Files.write(mvmapFile, mvmap);
+
+        final List<ClassFileTransformer> added = new ArrayList<ClassFileTransformer>();
+        final List<ClassFileTransformer> removed = new ArrayList<ClassFileTransformer>();
+        Instrumentation inst = (Instrumentation) Proxy.newProxyInstance(
+            Instrumentation.class.getClassLoader(),
+            new Class<?>[] { Instrumentation.class },
+            new InvocationHandler() {
+                @Override
+                public Object invoke(Object proxy, Method method, Object[] args) {
+                    String name = method.getName();
+                    if ("addTransformer".equals(name) && args != null && args.length >= 1) {
+                        added.add((ClassFileTransformer) args[0]);
+                        return null;
+                    }
+                    if ("removeTransformer".equals(name) && args != null && args.length == 1) {
+                        removed.add((ClassFileTransformer) args[0]);
+                        return Boolean.TRUE;
+                    }
+                    Class<?> ret = method.getReturnType();
+                    if (ret == boolean.class) {
+                        return Boolean.FALSE;
+                    }
+                    if (ret == int.class) {
+                        return Integer.valueOf(0);
+                    }
+                    if (ret == long.class) {
+                        return Long.valueOf(0L);
+                    }
+                    return null;
+                }
+            }
+        );
+
+        String[] managedProps = {
+            "marrow.mc", "marrow.headless", "marrow.server", "marrow.agent",
+            "marrow.dll", "marrow.clot", "marrow.mvmap", "marrow.mcpt", "marrow.cache_dir"
+        };
+        Map<String, String> savedProps = new LinkedHashMap<String, String>();
+        for (int i = 0; i < managedProps.length; i++) {
+            String key = managedProps[i];
+            savedProps.put(key, System.getProperty(key));
+            System.clearProperty(key);
+        }
+        System.setProperty("marrow.mvmap", mvmapFile.toAbsolutePath().toString());
+        System.setProperty("marrow.cache_dir", cacheDir.toAbsolutePath().toString());
+
+        HostCoreRuntime rt = null;
+        MinecraftAdapter17 adapter17 = null;
+        ClassFileTransformer adapterTx = null;
+        HostCoreAgent.CoreClassTransformer coreTx = null;
+        try {
+            rt = HostCoreAgent.Boot.install(inst, "mc=1.7.10,headless=true,server=true", null, gameDir);
+            check(rt != null && rt == HostCoreAgent.Boot.activeRuntime(), "Boot.install sets activeRuntime");
+            checkEq(HostAbi.MC_1_7_10, rt.mcVersion(), "Boot.install mcVersion == 10710");
+            check(HostCoreAgent.Boot.activeAdapter() instanceof MinecraftAdapter17,
+                "Boot.install registers MinecraftAdapter17");
+            adapter17 = (MinecraftAdapter17) HostCoreAgent.Boot.activeAdapter();
+            check(adapter17.isInstalled(), "MinecraftAdapter17 is installed");
+            check(MarrowBridge.dispatcher == adapter17, "MarrowBridge.dispatcher wired to MinecraftAdapter17");
+            check(MarrowBridge.hooks17 == adapter17, "MarrowBridge.hooks17 wired to MinecraftAdapter17");
+            check(MarrowBridge.errorSink == adapter17, "MarrowBridge.errorSink wired to MinecraftAdapter17");
+
+            adapterTx = HostCoreAgent.Boot.activeAdapterTransformer();
+            coreTx = HostCoreAgent.Boot.activeTransformer();
+            check(adapterTx instanceof Mc17PatchPlan.PlanTransformer,
+                "Boot.install registers Mc17PatchPlan.PlanTransformer");
+            check(coreTx != null, "Boot.install registers CoreClassTransformer");
+            checkEq(2, added.size(), "Boot.install registers plan and core transformers");
+            check(added.get(0) == adapterTx, "Mc17PatchPlan.PlanTransformer registered before CoreClassTransformer");
+            check(added.get(1) == coreTx, "CoreClassTransformer registered second");
+
+            check(rt.legacyComponentSerializer() != null, "Legacy1710Serializer active for 1.7.10");
+            check(rt.modernComponentSerializer() == null, "ModernComponentSerializer absent for 1.7.10");
+            check(rt.getVirtualPack() != null, "VirtualPackV2 active for 1.7.10");
+            checkEq(VirtualPackV2.PACK_FORMAT_1_7_10, rt.getVirtualPack().packFormat(),
+                "VirtualPackV2 uses pack_format 1 for 1.7.10");
+            check(rt.getVirtualPack().isLegacyPluralFallbackEnabled(),
+                "VirtualPackV2 enables legacy plural fallback for 1.7.10");
+            check(hasDiagCode(rt.diagnostics(), "MC17_PLAN_READY"), "MC17_PLAN_READY recorded in HostDiagRing");
+            check(hasDiagCode(rt.diagnostics(), "MC17_PLAN_INCOMPLETE"),
+                "MC17_PLAN_INCOMPLETE recorded for partial 1.7.10 MVMAP");
+        } finally {
+            HostCoreAgent.Boot.shutdown();
+            for (Map.Entry<String, String> entry : savedProps.entrySet()) {
+                if (entry.getValue() == null) {
+                    System.clearProperty(entry.getKey());
+                } else {
+                    System.setProperty(entry.getKey(), entry.getValue());
+                }
+            }
+        }
+
+        check(adapter17 != null && !adapter17.isInstalled(), "MinecraftAdapter17 uninstalled on Boot.shutdown");
+        check(rt != null && rt.isShutdown(), "HostCoreRuntime shut down on Boot.shutdown");
+        check(MarrowBridge.dispatcher == null, "MarrowBridge.dispatcher cleared on shutdown");
+        check(MarrowBridge.hooks17 == null, "MarrowBridge.hooks17 cleared on shutdown");
+        check(MarrowBridge.errorSink == null, "MarrowBridge.errorSink cleared on shutdown");
+        check(HostCoreAgent.Boot.activeRuntime() == null, "activeRuntime cleared on shutdown");
+        check(HostCoreAgent.Boot.activeAdapter() == null, "activeAdapter cleared on shutdown");
+        check(HostCoreAgent.Boot.activeTransformer() == null, "activeTransformer cleared on shutdown");
+        check(HostCoreAgent.Boot.activeAdapterTransformer() == null, "activeAdapterTransformer cleared on shutdown");
+        check(removed.contains(adapterTx) && removed.contains(coreTx), "transformers removed on shutdown");
+        HostCoreAgent.Boot.shutdown();
     }
 
     // --- Binary fixture builders matching Blood pack/mappings/patch specs ---

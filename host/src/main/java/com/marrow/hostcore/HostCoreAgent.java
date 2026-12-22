@@ -18,6 +18,7 @@ import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.jar.JarFile;
 
@@ -591,6 +592,9 @@ public final class HostCoreAgent {
         private static volatile CoreClassTransformer activeTransformer;
         private static volatile ClassFileTransformer activeAdapterTransformer;
         private static volatile Object activeAdapter;
+        private static volatile Runnable activeShutdownTask;
+        private static volatile Thread activeShutdownHook;
+        private static volatile Instrumentation activeInstrumentation;
 
         private Boot() {}
 
@@ -793,24 +797,66 @@ public final class HostCoreAgent {
                     }
                 };
             } else if (mcVersion == HostAbi.MC_1_7_10) {
-                // Reserved hook registration slot for MinecraftAdapter17 once merged.
-                runtime.diagnostics().info("MC17_ADAPTER_SLOT", "Using base bridge adapter for Minecraft 1.7.10");
+                final MinecraftAdapter17 adapter17 = new MinecraftAdapter17(runtime);
+                HostDiagRing diag17 = runtime.diagnostics();
+                McComponentSerializers.Legacy1710Serializer legacySerializer = runtime.legacyComponentSerializer();
+                if (legacySerializer == null) {
+                    diag17.warn("MC17_SERIALIZER_MISSING", "Legacy1710Serializer is absent for Minecraft 1.7.10");
+                }
+                final VirtualPackV2 virtualPack17 = runtime.getVirtualPack();
+                if (virtualPack17 == null) {
+                    diag17.warn("MC17_VPACK_MISSING", "VirtualPackV2 is absent for Minecraft 1.7.10");
+                }
+                Mc17PatchPlan plan17 = adapter17.buildPatchPlan();
+                int targetClasses = plan17.targetRuntimeClasses().size();
+                int missingReq = plan17.requiredUnresolved().size();
+                int missingOpt = plan17.optionalUnresolved().size();
+                diag17.info(
+                    "MC17_PLAN_READY",
+                    "Resolved 1.7.10 patch plan: classes=" + targetClasses
+                        + " hooks=" + plan17.totalResolvedHooks()
+                        + " missingRequired=" + missingReq
+                        + " missingOptional=" + missingOpt
+                        + " server=" + server
+                        + " legacySerializer=" + (legacySerializer != null)
+                        + " virtualPackFormat=" + (virtualPack17 != null ? virtualPack17.packFormat() : 0)
+                        + " virtualPackSlots=" + (virtualPack17 != null ? virtualPack17.mountedSlotCount() : 0)
+                );
+                if (!plan17.isComplete()) {
+                    diag17.warn(
+                        "MC17_PLAN_INCOMPLETE",
+                        "1.7.10 patch plan has " + missingReq + " unresolved required hooks"
+                    );
+                }
+                if (targetClasses > 0) {
+                    adapterTransformer = plan17.createTransformer(cache);
+                    inst.addTransformer(adapterTransformer, false);
+                }
                 inst.addTransformer(transformer, false);
-                runtime.installIntoBridge();
+                adapter17.install();
+                adapter = adapter17;
+                adapterCleanup = new Runnable() {
+                    @Override
+                    public void run() {
+                        adapter17.uninstall();
+                        if (virtualPack17 != null) {
+                            virtualPack17.clear();
+                        }
+                    }
+                };
             } else {
                 inst.addTransformer(transformer, false);
                 runtime.installIntoBridge();
             }
 
-            activeRuntime = runtime;
-            activeTransformer = transformer;
-            activeAdapterTransformer = adapterTransformer;
-            activeAdapter = adapter;
-
             final Runnable cleanupRef = adapterCleanup;
-            Runtime.getRuntime().addShutdownHook(new Thread(new Runnable() {
+            final AtomicBoolean cleaned = new AtomicBoolean();
+            final Runnable shutdownTask = new Runnable() {
                 @Override
                 public void run() {
+                    if (!cleaned.compareAndSet(false, true)) {
+                        return;
+                    }
                     if (cleanupRef != null) {
                         try {
                             cleanupRef.run();
@@ -830,9 +876,77 @@ public final class HostCoreAgent {
                         }
                     }
                 }
-            }, "marrow-hostcore-shutdown"));
+            };
+
+            activeRuntime = runtime;
+            activeTransformer = transformer;
+            activeAdapterTransformer = adapterTransformer;
+            activeAdapter = adapter;
+            activeShutdownTask = shutdownTask;
+            activeInstrumentation = inst;
+
+            Thread shutdownHook = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    shutdownTask.run();
+                    clearActiveIfMatching(rtRef);
+                }
+            }, "marrow-hostcore-shutdown");
+            try {
+                Runtime.getRuntime().addShutdownHook(shutdownHook);
+                activeShutdownHook = shutdownHook;
+            } catch (IllegalStateException shutdownInProgress) {
+                activeShutdownHook = null;
+                System.err.println("[Marrow] JVM shutdown in progress; skipped registering hook: " + shutdownInProgress);
+            }
 
             return runtime;
+        }
+
+        private static synchronized void clearActiveIfMatching(HostCoreRuntime target) {
+            if (activeRuntime == target) {
+                activeRuntime = null;
+                activeTransformer = null;
+                activeAdapterTransformer = null;
+                activeAdapter = null;
+                activeShutdownTask = null;
+                activeShutdownHook = null;
+                activeInstrumentation = null;
+            }
+        }
+
+        /** Shuts down the active runtime, uninstalls the active adapter, and clears static state (idempotent). */
+        public static synchronized void shutdown() {
+            Runnable task = activeShutdownTask;
+            Thread hook = activeShutdownHook;
+            Instrumentation inst = activeInstrumentation;
+            ClassFileTransformer adapterTx = activeAdapterTransformer;
+            CoreClassTransformer coreTx = activeTransformer;
+            activeRuntime = null;
+            activeTransformer = null;
+            activeAdapterTransformer = null;
+            activeAdapter = null;
+            activeShutdownTask = null;
+            activeShutdownHook = null;
+            activeInstrumentation = null;
+            if (hook != null) {
+                try {
+                    Runtime.getRuntime().removeShutdownHook(hook);
+                } catch (IllegalStateException shutdownInProgress) {
+                    System.err.println("[Marrow] Shutdown in progress while removing hook: " + shutdownInProgress);
+                }
+            }
+            if (inst != null) {
+                if (adapterTx != null) {
+                    inst.removeTransformer(adapterTx);
+                }
+                if (coreTx != null) {
+                    inst.removeTransformer(coreTx);
+                }
+            }
+            if (task != null) {
+                task.run();
+            }
         }
 
         private static byte[] hashAgentJar(Path agentJar, HostDiagRing diag) {
