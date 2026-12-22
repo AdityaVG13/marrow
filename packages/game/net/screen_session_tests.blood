@@ -1167,3 +1167,105 @@ test "jei_transfer_v2_result_and_ghost_codecs_exact_sizes_malformed_and_zero_all
         v2_raw[0u64..29u64],
     )
 }
+
+test "jei_transfer_v1_truncation_and_reserved_bits_keep_cursor" {
+    let w: BitWriter = BitWriter.new()
+    let v1_false: JeiTransferC2s = JeiTransferC2s {
+        player_entity_id: 77u64,
+        screen_id: 4u32,
+        screen_rev: 12u32,
+        recipe_id: 901u32,
+        max_transfer: false,
+    }
+    let v1_true: JeiTransferC2s = JeiTransferC2s { max_transfer: true, ..v1_false }
+
+    encode_jei_transfer_c2s(v1_false, mut w)
+    assert w.byte_len() == 22u64
+    let raw_false: [u8; 22] = [0u8; 22]
+    let _: u64 = std.slice.copy_bytes(mut raw_false, w.flush_view())
+
+    w.clear()
+    encode_jei_transfer_c2s(v1_true, mut w)
+    assert w.byte_len() == 22u64
+    let raw_true: [u8; 22] = [0u8; 22]
+    let _: u64 = std.slice.copy_bytes(mut raw_true, w.flush_view())
+
+    // Exact 22-byte payloads decode cleanly to EOF.
+    let r_ok0: BitReader = BitReader.new(raw_false)
+    assert decode_jei_transfer_c2s(mut r_ok0)? == v1_false && r_ok0.is_eof()
+    let r_ok1: BitReader = BitReader.new(raw_true)
+    assert decode_jei_transfer_c2s(mut r_ok1)? == v1_true && r_ok1.is_eof()
+
+    // Exhaustive 0..=21-byte truncation fails with Eof and leaves BitReader cursor unchanged
+    // at both bit_pos 0 and a non-zero starting offset (bit_pos 8).
+    let padded: [u8; 23] = [0u8; 23]
+    padded[0u64] = 0x5Au8
+    let pi: u64 = 0u64
+    while pi < 22u64 {
+        padded[pi + 1u64] = raw_true[pi]
+        pi += 1u64
+    }
+    let pad_byte: [u8; 1] = [0u8; 1]
+
+    let tv: u64 = 0u64
+    while tv < 22u64 {
+        let rt: BitReader = BitReader.new(raw_true[0u64..tv])
+        assert try { decode_jei_transfer_c2s(mut rt)? } is .Err(NetError.Eof)
+        assert rt.bit_pos() == 0u64
+
+        let rtc: BitReader = BitReader.new(raw_true[0u64..tv])
+        assert try { decode_jei_transfer_c2s_compat(mut rtc)? } is .Err(NetError.Eof)
+        assert rtc.bit_pos() == 0u64
+
+        let rp: BitReader = BitReader.new(padded[0u64..(tv + 1u64)])
+        rp.read_bytes_into(mut pad_byte)?
+        assert rp.bit_pos() == 8u64
+        assert try { decode_jei_transfer_c2s(mut rp)? } is .Err(NetError.Eof)
+        assert rp.bit_pos() == 8u64
+
+        let rpc: BitReader = BitReader.new(padded[0u64..(tv + 1u64)])
+        rpc.read_bytes_into(mut pad_byte)?
+        assert rpc.bit_pos() == 8u64
+        assert try { decode_jei_transfer_c2s_compat(mut rpc)? } is .Err(NetError.Eof)
+        assert rpc.bit_pos() == 8u64
+
+        tv += 1u64
+    }
+
+    // Exhaustive reserved flag bits 1..=7 rejected with BadMagic without moving cursor,
+    // for both max_transfer = false (0x00) and max_transfer = true (0x01).
+    let base_idx: u8 = 0u8
+    while base_idx < 2u8 {
+        let base_flag: u8 = base_idx
+        let bit: u8 = 1u8
+        while bit <= 7u8 {
+            let bad: [u8; 22] = raw_false
+            bad[21u64] = base_flag | (1u8 << bit)
+
+            let rb: BitReader = BitReader.new(bad)
+            assert try { decode_jei_transfer_c2s(mut rb)? } is .Err(NetError.BadMagic)
+            assert rb.bit_pos() == 0u64
+
+            let rbc: BitReader = BitReader.new(bad)
+            assert try { decode_jei_transfer_c2s_compat(mut rbc)? } is .Err(NetError.BadMagic)
+            assert rbc.bit_pos() == 0u64
+
+            let bad_pad: [u8; 23] = padded
+            bad_pad[22u64] = base_flag | (1u8 << bit)
+            let rbp: BitReader = BitReader.new(bad_pad)
+            rbp.read_bytes_into(mut pad_byte)?
+            assert rbp.bit_pos() == 8u64
+            assert try { decode_jei_transfer_c2s(mut rbp)? } is .Err(NetError.BadMagic)
+            assert rbp.bit_pos() == 8u64
+
+            let rbpc: BitReader = BitReader.new(bad_pad)
+            rbpc.read_bytes_into(mut pad_byte)?
+            assert rbpc.bit_pos() == 8u64
+            assert try { decode_jei_transfer_c2s_compat(mut rbpc)? } is .Err(NetError.BadMagic)
+            assert rbpc.bit_pos() == 8u64
+
+            bit += 1u8
+        }
+        base_idx += 1u8
+    }
+}

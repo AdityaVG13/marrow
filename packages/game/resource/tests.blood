@@ -1467,3 +1467,91 @@ test "zero_alloc_adversarial_paths_budget" {
         batch_fail
     )
 }
+
+test "inventory_slot_caps_1_16_64_99_roundtrip_and_overflow_clamping" {
+    let iron: ResourceKey = key_new(.Item, 1u32, 0u32)
+    let caps: [i64; 4] = [1i64, 16i64, 64i64, 99i64]
+
+    let ci: u64 = 0u64
+    while ci < 4u64 {
+        let cap: i64 = caps[ci]
+        let inv: Inventory = Inventory.new(1u64, cap)
+        assert inv.default_limit == cap && Inventory.get_slot_limit(inv, 0u64) == cap
+
+        // Non-positive requests are rejected.
+        assert Inventory.insert(mut inv, iron, 0i64, false) == 0i64
+        assert Inventory.insert(mut inv, iron, I64_MIN, false) == 0i64
+        assert Inventory.insert_at(mut inv, 0u64, iron, I64_MIN, false) == 0i64
+
+        // Simulate and real insert clamp cleanly to cap.
+        assert Inventory.insert_at(mut inv, 0u64, iron, cap + 50i64, true) == cap
+        assert Inventory.get(inv, 0u64) == stack_empty()
+        assert Inventory.insert(mut inv, iron, cap + 50i64, false) == cap
+        assert Inventory.get(inv, 0u64) == stack_new(iron, cap)
+        assert Inventory.insert(mut inv, iron, 1i64, false) == 0i64
+        assert Inventory.insert(mut inv, iron, I64_MAX, false) == 0i64
+        assert Inventory.insert_at(mut inv, 0u64, iron, I64_MAX, false) == 0i64
+
+        // Inventory.set clamps overflow (including I64_MAX) to the slot cap.
+        Inventory.set(mut inv, 0u64, stack_empty())
+        Inventory.set(mut inv, 0u64, stack_new(iron, cap + 1i64))
+        assert Inventory.get(inv, 0u64) == stack_new(iron, cap)
+        Inventory.set(mut inv, 0u64, stack_new(iron, I64_MAX))
+        assert Inventory.get(inv, 0u64) == stack_new(iron, cap)
+
+        // Binary round-trip preserves default_limit, per-slot limit, and full stack.
+        let bin: Vec<u8> = Inventory.serialize_bin(inv)
+        Inventory.clear_dirty(mut inv)
+        let .Some(rt) = Inventory.deserialize_bin(bin.view_of()) else { assert false; return }
+        assert rt.default_limit == cap && Inventory.get_slot_limit(rt, 0u64) == cap
+        assert Inventory.get(rt, 0u64) == stack_new(iron, cap)
+        assert inv_equals(inv, rt) && inv_check_invariants(rt)
+
+        // Restored inventory enforces cap on insert and yields exact cap on full extract.
+        assert Inventory.insert(mut rt, iron, 1i64, false) == 0i64
+        assert Inventory.extract(mut rt, iron, cap + 10i64, true, true) == cap
+        assert Inventory.extract(mut rt, iron, cap + 10i64, true, false) == cap
+        assert Inventory.get(rt, 0u64) == stack_empty()
+        assert Inventory.insert_at(mut rt, 0u64, iron, I64_MAX, false) == cap
+        assert Inventory.get(rt, 0u64) == stack_new(iron, cap)
+
+        // Multi-slot spill fills each slot to its cap without exceeding it.
+        let pair: Inventory = Inventory.new(2u64, cap)
+        assert Inventory.insert(mut pair, iron, cap * 2i64 + 7i64, false) == cap * 2i64
+        assert Inventory.get(pair, 0u64) == stack_new(iron, cap)
+        assert Inventory.get(pair, 1u64) == stack_new(iron, cap)
+        assert Inventory.insert(mut pair, iron, 1i64, false) == 0i64
+        ci += 1u64
+    }
+
+    // Mixed per-slot caps (1, 16, 64, 99 -> total 180) with overflow clamping and round-trip.
+    let mixed: Inventory = Inventory.new(4u64, 64i64)
+    let si: u64 = 0u64
+    while si < 4u64 {
+        Inventory.set_slot_limit(mut mixed, si, caps[si])
+        si += 1u64
+    }
+    assert Inventory.insert(mut mixed, iron, 500i64, false) == 180i64
+    assert Inventory.insert(mut mixed, iron, I64_MAX, false) == 0i64
+    si = 0u64
+    while si < 4u64 {
+        assert Inventory.get(mixed, si) == stack_new(iron, caps[si])
+        si += 1u64
+    }
+    assert !Inventory.swap_slots(mut mixed, 0u64, 1u64)
+    assert !Inventory.swap_slots(mut mixed, 2u64, 3u64)
+
+    let mbin: Vec<u8> = Inventory.serialize_bin(mixed)
+    Inventory.clear_dirty(mut mixed)
+    let .Some(mrt) = Inventory.deserialize_bin(mbin.view_of()) else { assert false; return }
+    assert inv_equals(mixed, mrt) && inv_check_invariants(mrt)
+    si = 0u64
+    while si < 4u64 {
+        assert Inventory.get_slot_limit(mrt, si) == caps[si]
+        assert Inventory.get(mrt, si) == stack_new(iron, caps[si])
+        assert Inventory.insert_at(mut mrt, si, iron, 10i64, false) == 0i64
+        si += 1u64
+    }
+    assert Inventory.extract(mut mrt, iron, I64_MAX, true, false) == 180i64
+    assert Inventory.insert(mut mrt, iron, I64_MAX, false) == 180i64
+}

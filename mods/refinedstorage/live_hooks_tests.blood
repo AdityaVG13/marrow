@@ -1949,3 +1949,107 @@ test "rs_live_hooks_crafter_6mode_acm_clicks_portable_refcount_and_color_masks" 
     assert RsNodePool.compute_connect_mask(pool, green_grid) == RS_CABLE_MASK_NORTH
     assert RsNodePool.compute_connect_mask(pool, blue_c) == 0u8
 }
+
+test "rs_handle_jei_transfer_bytes_rejects_trailing_bytes" {
+    let st: RsLiveState = RsLiveState.new()
+    let pid: u64 = st.local_session_player_id
+    let stone_ck: content.CanonicalKey = content.CanonicalKey.item("minecraft", "stone")
+    let slab_ck: content.CanonicalKey = content.CanonicalKey.item("minecraft", "stone_slab")
+    let stone_rk: resource.ResourceKey = rs_canonical_to_resource_key(stone_ck, 0u32)
+    let slab_rk: resource.ResourceKey = rs_canonical_to_resource_key(slab_ck, 0u32)
+    let in_stone: [craft.Ingredient; 1] = [craft.Ingredient.item(stone_rk.bits, 1i64)]
+    let out_slab: [craft.Output; 1] = [craft.Output.guaranteed(slab_rk.bits, 2i64)]
+    let _: u32 = craft.RecipeIndex.add_recipe(mut st.world.recipes, 11u32, craft.RecipeKind.Shapeless, 0u32, 0u32, 0i64, 0i16, in_stone, out_slab, "stone_slab")
+    craft.RecipeIndex.build(mut st.world.recipes)
+
+    assert rs_handle_block_place(mut st, 0i32, 2i32, 64i32, 0i32, RS_PATTERN_GRID, RS_COLOR_LIGHT_BLUE)
+    assert rs_handle_block_interact(mut st, 0i32, 2i32, 64i32, 0i32).is_some()
+    let pg_rev: u32 = match st.active_core_binding {
+        .Some(b) => b.session.screen_rev,
+        .None => { assert false; 0u32 },
+    }
+    let rev0: u32 = st.screen_rev
+    assert st.last_jei_transfer_status is .None
+
+    let w_v1: net.BitWriter = net.BitWriter.new()
+    net.encode_jei_transfer_c2s(
+        net.JeiTransferC2s {
+            player_entity_id: pid,
+            screen_id: RS_SCREEN_PATTERN_GRID,
+            screen_rev: pg_rev,
+            recipe_id: 11u32,
+            max_transfer: false,
+        },
+        mut w_v1,
+    )
+    let v1_bytes: Vec<u8> = net.BitWriter.finish(move w_v1)
+    assert v1_bytes.len() == 22u64
+
+    let w_v2: net.BitWriter = net.BitWriter.new()
+    net.encode_jei_transfer_c2s_v2(
+        net.JeiTransferC2sV2 {
+            player_entity_id: pid,
+            screen_id: RS_SCREEN_PATTERN_GRID,
+            screen_rev: pg_rev,
+            recipe_id: 11u32,
+            category_hash: 0u64,
+            mode: .FillGhostPattern,
+            allow_partial_ghost: false,
+        },
+        mut w_v2,
+    )
+    let v2_bytes: Vec<u8> = net.BitWriter.finish(move w_v2)
+    assert v2_bytes.len() == net.JEI_TRANSFER_V2_C2S_BYTES
+
+    // v1 with 1 trailing zero byte, 1 trailing non-zero byte, and 8 trailing bytes (matching v2 length).
+    let v1_pad_zero: [u8; 23] = [0u8; 23]
+    let _: u64 = std.slice.copy_bytes(mut v1_pad_zero, v1_bytes.view_of())
+    assert rs_handle_jei_transfer_bytes(mut st, pid, v1_pad_zero, 0i32, 2.5f64, 64.5f64, 0.5f64).is_none()
+
+    let v1_pad_ff: [u8; 23] = [0u8; 23]
+    let _: u64 = std.slice.copy_bytes(mut v1_pad_ff, v1_bytes.view_of())
+    v1_pad_ff[22u64] = 0xFFu8
+    assert rs_handle_jei_transfer_bytes(mut st, pid, v1_pad_ff, 0i32, 2.5f64, 64.5f64, 0.5f64).is_none()
+
+    let v1_pad_8: [u8; 30] = [0u8; 30]
+    let _: u64 = std.slice.copy_bytes(mut v1_pad_8, v1_bytes.view_of())
+    assert rs_handle_jei_transfer_bytes(mut st, pid, v1_pad_8, 0i32, 2.5f64, 64.5f64, 0.5f64).is_none()
+
+    // v2 with 1 trailing zero byte and 4 trailing bytes.
+    let v2_pad_1: [u8; 31] = [0u8; 31]
+    let _: u64 = std.slice.copy_bytes(mut v2_pad_1, v2_bytes.view_of())
+    assert rs_handle_jei_transfer_bytes(mut st, pid, v2_pad_1, 0i32, 2.5f64, 64.5f64, 0.5f64).is_none()
+
+    let v2_pad_4: [u8; 34] = [0u8; 34]
+    let _: u64 = std.slice.copy_bytes(mut v2_pad_4, v2_bytes.view_of())
+    v2_pad_4[33u64] = 0xA5u8
+    assert rs_handle_jei_transfer_bytes(mut st, pid, v2_pad_4, 0i32, 2.5f64, 64.5f64, 0.5f64).is_none()
+
+    // Channel drain also drops trailing-byte packets without replying or mutating state.
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let ch: u64 = marrow.channel_hash(RS_CHANNEL_RECIPE_TRANSFER)
+    marrow.sim_push_packet(sim, ch, pid.to_u32(), v1_pad_zero)
+    marrow.sim_push_packet(sim, ch, pid.to_u32(), v2_pad_1)
+    provide { marrow.SimHostV2(sim) } {
+        assert rs_drain_jei_c2s_channels(mut st, 0i32, 2.5f64, 64.5f64, 0.5f64) == 0u32
+    }
+    assert st.last_jei_transfer_status is .None
+    assert st.screen_rev == rev0
+
+    // Exact-length v2 payload is accepted and updates last_jei_transfer_status.
+    let .Some(res_v2) = rs_handle_jei_transfer_bytes(mut st, pid, v2_bytes.view_of(), 0i32, 2.5f64, 64.5f64, 0.5f64) else {
+        assert false
+        return
+    }
+    assert res_v2.status == .Ok
+    assert st.last_jei_transfer_status == .Some(net.JeiTransferStatus.Ok)
+
+    // Exact-length v1 payload is decoded and dispatched (no trailing-byte rejection).
+    let st_v1: RsLiveState = RsLiveState.new()
+    let .Some(res_v1) = rs_handle_jei_transfer_bytes(mut st_v1, pid, v1_bytes.view_of(), 0i32, 2.5f64, 64.5f64, 0.5f64) else {
+        assert false
+        return
+    }
+    assert st_v1.last_jei_transfer_status == .Some(res_v1.status)
+}
