@@ -25,6 +25,7 @@ A task is **not done** until all applicable items below pass against the real co
   - `marrow/sys/c/*.c` thin C11 OS/OpenGL/JNI shim (shrink as Blood gains native equivalents; log gaps in `docs/ledgers/BLOOD_FEEDBACK.md`).
 
 ## Standalone Ecosystem Only (Zero Fallbacks)
+- **No legacy screenshots/videos at release (`BLK-010`):** Every screenshot, video, demo, comparison, and benchmark shipped publicly on `marrowmc.com` or `README.md` must be captured directly from **standalone Marrow running on unmodified vanilla Minecraft**. Label any temporary pre-Marrow prototype captures explicitly as placeholders and never ship a release until all of them are replaced.
 - **No other mod loaders:** Marrow is a **100% standalone** mod loader that attaches directly to unmodified vanilla Minecraft. Never add compatibility layers, fallbacks, or hooks for Forge, NeoForge, Fabric, Quilt, Sodium, Iris, Mixin, ASM, or LWJGL3ify inside Marrow packages or `marrow/host`. (Only reference other loaders as apples-to-apples benchmark comparison baselines.)
 - **No silent fallbacks:** Follow `anomaly-design` simplicity — implement one clean, canonical path per primitive. If a target version lacks a clean standalone primitive (for example pure vanilla `1.7.10` without Forge), log it in `docs/ledgers/BLOCKERS.md` instead of bolting on a legacy loader shim.
 

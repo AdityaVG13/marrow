@@ -30,6 +30,15 @@ Every real bug, compiler quirk, missing stdlib primitive, or awkward workaround 
 | `BLD-018` | **Medium** | Stdlib / Zero-copy | `0.0.12` | Add `std.bytes.view_slice<T>` + `@assert_size` for safe zero-copy casting of 64-byte-aligned `.clot` `mmap` tables. | Open |
 | `BLD-019` | **Medium** | Effects / Perf | `0.0.12` | Static `@no_alloc` effect checking at `blood check` time (complementing runtime `@budget` traps) for simulation and tick hot paths. | Open |
 | `BLD-020` | **Low** | Stdlib / SIMD | `0.0.12` | Add hardware `std.hash.crc32c` and `u32x8` SIMD set intersection for WAL checksums and `TrigramIndex`/`TagDef` queries. | Open |
+| `BLD-021` | **Medium** | Types / Attributes | `0.0.12` | Add `@bitflags` on `u8`/`u16`/`u32`/`u64` enums for type-safe `\|`/`&`/`.has()` flag masks without manual `1u32 << N` constant boilerplate. | Open |
+| `BLD-022` | **Medium** | Compile-time `const fn` | `0.0.12` | Support `const fn` evaluation including `std.hash.xxh64("ns:id", 0u64)` and LUT generation so `match` arms dispatch on registry hashes at zero startup cost. | Open |
+| `BLD-023` | **Medium** | Types / Memory Layout | `0.0.12` | Add first-class `soa struct` sugar lowering one row schema into cache-aligned parallel `Vec<T>` columns with generated `swap_remove` and slice views. | Open |
+| `BLD-024` | **Medium** | SIMD / Determinism | `0.0.12` | Add `@fp_strict` non-contracted IEEE-754 rounding on `f32x4`/`f32x8` (disabling auto-FMA contraction) for bit-identical `x86_64` vs `arm64` worldgen densities. | Open |
+| `BLD-025` | **Low** | Stdlib / Intrinsics | `0.0.12` | Add hardware IEEE-754 `f16` pack/unpack intrinsics (`std.f32.to_f16_bits` / `from_f16_bits`) for compact GPU vertex and particle instance attributes. | Open |
+| `BLD-026` | **Medium** | ABI / `--cdylib` | `0.0.12` | Provide a first-class cross-`--cdylib` typed `pub service` vtable ABI for hot-reloaded child modules without custom codegen fn-pointer tables. | Open |
+| `BLD-027` | **Medium** | Runtime / Diagnostics | `0.0.12` | Expose symbolicated `(file, line, fn_name)` trap ring frames in `blood_cdylib_last_trap()` for zero-`pdb`/`dSYM` `crash-<ts>.json` attribution. | Open |
+| `BLD-028` | **Low** | Stdlib / FS & Data | `0.0.12` | Add `std.fs.rename_atomic`, `std.fs.watch`, and typed `std.data` Blood literal deserialization (`Mod { ... }`) to retire C11 FS shims and custom parsers. | Open |
+| `BLD-029` | **Low** | Stdlib / Fixed-Point | `0.0.12` | Add `i128` `mul_div` and saturating fixed-point helpers in `std.num` for overflow-proof milli-Kelvin thermal and `81,000`-unit fluid stoichiometry. | Open |
 
 ## Notes on Active Workarounds
 - **`BLD-001` (`FreeLibrary`):** `marrow/sys/c/dynload.c` retires shadow-copied `bmod_s*_g*.dll` `HMODULE`s into a 1,024-entry ring without calling `FreeLibrary` after `BMOD_OP_SHUTDOWN` + `bmod_thread_leave()`, and `marrow/host` binds `marrow.dll` in `Arena.global()`. Once Blood calls `FlsFree` cleanly in `DLL_PROCESS_DETACH`, we can re-enable unloading and drop the retirement leak on long dev sessions.

@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="site/public/favicon.svg" width="40" alt="Marrow" />
+  <img src="site/public/favicon.svg" width="40" alt="Placeholder prototype capture — Marrow" />
 </p>
 
 <h1 align="center">Marrow</h1>
@@ -37,6 +37,8 @@
   <sub>Live in-game drawer — swap packs and tune settings without pausing or reloading.</sub>
 </p>
 </details>
+
+> **Placeholder media:** The screenshots and FPS table below are temporary placeholders captured on the archived pre-Marrow shader prototype (except the native `marrow.exe` CLI/kernel rows, which were measured directly on Marrow). All public screenshots, videos, and full-game benchmarks will be replaced with live standalone Marrow captures before release (`BLK-010`).
 
 ## Why Marrow
 
