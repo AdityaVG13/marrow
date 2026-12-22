@@ -44,6 +44,7 @@ public final class EventAndComponentTest {
         testWorldEventGateRingWraparound256();
         testWorldEventGateReleasedSlotReuseAndFifo();
         testWorldEventGatePassiveDestroyAndHelpers();
+        testWorldEventGateEventFlagsAndCreative();
 
         testXxh64Vectors();
         testMcp1EmptyAndByteParity();
@@ -1595,6 +1596,247 @@ public final class EventAndComponentTest {
             eq(WorldEventGate.unpackY(p), ys[i], "unpackY #" + i);
             eq(WorldEventGate.unpackZ(p), zs[i], "unpackZ #" + i);
         }
+    }
+
+    private static final class FlagRecordingSink implements EventSink {
+        int legacyCount;
+        int flagCount;
+        int lastKind;
+        long lastHookBit;
+        long lastPos;
+        int lastHand;
+        boolean lastSneaking;
+        int lastDefId;
+        int lastStateMeta;
+        Object lastHeld;
+        int lastEventFlags = -1;
+        int returnFlags;
+
+        @Override
+        public int onEvent(
+                long serverTick,
+                int eventKind,
+                long hookBit,
+                long playerEntityId,
+                int dimId,
+                long blockPos64,
+                int face,
+                int handOrdinal,
+                boolean sneaking,
+                int defId,
+                int stateMeta,
+                Object heldStack) {
+            legacyCount++;
+            return returnFlags;
+        }
+
+        @Override
+        public int onEvent(
+                long serverTick,
+                int eventKind,
+                long hookBit,
+                long playerEntityId,
+                int dimId,
+                long blockPos64,
+                int face,
+                int handOrdinal,
+                boolean sneaking,
+                int defId,
+                int stateMeta,
+                Object heldStack,
+                int eventFlags) {
+            flagCount++;
+            lastKind = eventKind;
+            lastHookBit = hookBit;
+            lastPos = blockPos64;
+            lastHand = handOrdinal;
+            lastSneaking = sneaking;
+            lastDefId = defId;
+            lastStateMeta = stateMeta;
+            lastHeld = heldStack;
+            lastEventFlags = eventFlags;
+            return returnFlags;
+        }
+    }
+
+    private static void testWorldEventGateEventFlagsAndCreative() {
+        eq(WorldEventGate.EV_FLAG_SNEAKING, 1, "EV_FLAG_SNEAKING == 1");
+        eq(WorldEventGate.EV_FLAG_OFFHAND, 2, "EV_FLAG_OFFHAND == 2");
+        eq(WorldEventGate.EV_FLAG_CREATIVE, 4, "EV_FLAG_CREATIVE == 4");
+        eq(WorldEventGate.EV_FLAG_SNEAKING & WorldEventGate.EV_FLAG_OFFHAND, 0, "sneaking/offhand disjoint");
+        eq(WorldEventGate.EV_FLAG_SNEAKING & WorldEventGate.EV_FLAG_CREATIVE, 0, "sneaking/creative disjoint");
+        eq(WorldEventGate.EV_FLAG_OFFHAND & WorldEventGate.EV_FLAG_CREATIVE, 0, "offhand/creative disjoint");
+        eq(WorldEventGate.EV_FLAG_SNEAKING | WorldEventGate.EV_FLAG_OFFHAND | WorldEventGate.EV_FLAG_CREATIVE,
+                0x7, "combined event flags == 0x7");
+
+        // Truth table for EV_BLOCK_BREAK across all (hand, sneaking, creative) combinations.
+        for (int hand = 0; hand <= 1; hand++) {
+            for (int sneak = 0; sneak <= 1; sneak++) {
+                boolean isSneak = sneak != 0;
+                int base = (isSneak ? WorldEventGate.EV_FLAG_SNEAKING : 0)
+                        | (hand != 0 ? WorldEventGate.EV_FLAG_OFFHAND : 0);
+                eq(WorldEventGate.packEventFlags(WorldEventGate.EV_BLOCK_BREAK, hand, isSneak, 0),
+                        base, "packEventFlags break base h=" + hand + " s=" + isSneak);
+                eq(WorldEventGate.packEventFlags(
+                                WorldEventGate.EV_BLOCK_BREAK, hand, isSneak, WorldEventGate.EV_FLAG_CREATIVE),
+                        base | WorldEventGate.EV_FLAG_CREATIVE,
+                        "packEventFlags break creative h=" + hand + " s=" + isSneak);
+                eq(WorldEventGate.packEventFlags(WorldEventGate.EV_BLOCK_BREAK, hand, isSneak, -1),
+                        base | WorldEventGate.EV_FLAG_CREATIVE,
+                        "packEventFlags break masks unknown extraFlags h=" + hand + " s=" + isSneak);
+            }
+        }
+        // Non-canonical hand ordinals mask to low bit matching packInteractMods.
+        eq(WorldEventGate.packEventFlags(WorldEventGate.EV_BLOCK_BREAK, 2, false, WorldEventGate.EV_FLAG_CREATIVE),
+                WorldEventGate.EV_FLAG_CREATIVE, "handOrdinal 2 treated as main hand");
+        eq(WorldEventGate.packEventFlags(WorldEventGate.EV_BLOCK_BREAK, 3, false, WorldEventGate.EV_FLAG_CREATIVE),
+                WorldEventGate.EV_FLAG_OFFHAND | WorldEventGate.EV_FLAG_CREATIVE,
+                "handOrdinal 3 treated as offhand");
+        eq(WorldEventGate.packEventFlags(WorldEventGate.EV_BLOCK_BREAK, -1, true, 0),
+                WorldEventGate.EV_FLAG_SNEAKING | WorldEventGate.EV_FLAG_OFFHAND,
+                "handOrdinal -1 treated as offhand");
+
+        // Non-break events never receive EV_FLAG_CREATIVE or stray upper bits.
+        int[] nonBreakKinds = {
+            WorldEventGate.EV_BLOCK_PLACE,
+            WorldEventGate.EV_BLOCK_INTERACT,
+            WorldEventGate.EV_CHUNK_LOAD,
+            WorldEventGate.EV_CHUNK_UNLOAD,
+            WorldEventGate.EV_NEIGHBOR_CHANGED,
+            WorldEventGate.EV_INVENTORY_DELTA,
+            99
+        };
+        for (int i = 0; i < nonBreakKinds.length; i++) {
+            int kind = nonBreakKinds[i];
+            eq(WorldEventGate.packEventFlags(kind, 0, false, WorldEventGate.EV_FLAG_CREATIVE),
+                    0, "non-break kind " + kind + " strips creative");
+            eq(WorldEventGate.packEventFlags(kind, 1, true, -1),
+                    WorldEventGate.EV_FLAG_SNEAKING | WorldEventGate.EV_FLAG_OFFHAND,
+                    "non-break kind " + kind + " preserves sneak/offhand and strips creative");
+        }
+
+        WorldEventGate gate = new WorldEventGate();
+        FlagRecordingSink sink = new FlagRecordingSink();
+        sink.returnFlags = WorldEventGate.OUT_CANCEL_EVENT;
+        FakeBlockState proxy = new FakeBlockState(42, 7);
+        Object tool = "marrow:pick";
+
+        // Existing fire / fireAt / fireWithDefId overloads keep EV_FLAG_CREATIVE clear (0).
+        long p1 = WorldEventGate.packBlockPos(1, 64, 1);
+        eq(gate.fire(sink, FAKE_RESOLVER, false, false, 10L, WorldEventGate.EV_BLOCK_BREAK,
+                1L, 0, p1, 1, proxy, 1, true, tool),
+                WorldEventGate.OUT_CANCEL_EVENT, "legacy fire returns sink outFlags");
+        eq(sink.lastEventFlags, WorldEventGate.EV_FLAG_SNEAKING | WorldEventGate.EV_FLAG_OFFHAND,
+                "legacy fire keeps creative 0 and preserves sneak/offhand");
+        eq(sink.lastEventFlags & WorldEventGate.EV_FLAG_CREATIVE, 0, "legacy fire creative bit 0");
+
+        gate.fireAt(sink, FAKE_RESOLVER, false, false, 10L, WorldEventGate.EV_BLOCK_BREAK,
+                1L, 0, 2, 64, 1, 1, proxy, 0, false, null);
+        eq(sink.lastEventFlags, 0, "legacy fireAt keeps flags 0");
+
+        long p3 = WorldEventGate.packBlockPos(3, 64, 1);
+        gate.fireWithDefId(sink, false, false, 10L, WorldEventGate.EV_BLOCK_BREAK,
+                1L, 0, p3, 1, 42, 7, 1, false, null);
+        eq(sink.lastEventFlags, WorldEventGate.EV_FLAG_OFFHAND, "legacy fireWithDefId keeps creative 0");
+
+        // New overloads forward EV_FLAG_CREATIVE cleanly on EV_BLOCK_BREAK across all 3 entry points.
+        long p4 = WorldEventGate.packBlockPos(4, 64, 1);
+        gate.fire(sink, FAKE_RESOLVER, false, false, 10L, WorldEventGate.EV_BLOCK_BREAK,
+                1L, 0, p4, 2, proxy, 1, true, tool, WorldEventGate.EV_FLAG_CREATIVE);
+        eq(sink.lastEventFlags,
+                WorldEventGate.EV_FLAG_SNEAKING | WorldEventGate.EV_FLAG_OFFHAND | WorldEventGate.EV_FLAG_CREATIVE,
+                "fire forwards creative + sneak + offhand");
+        eq(sink.lastDefId, 42, "fire creative preserves defId");
+        eq(sink.lastStateMeta, 7, "fire creative preserves stateMeta");
+        check(sink.lastHeld == tool && sink.lastSneaking && sink.lastHand == 1,
+                "fire creative preserves held/sneaking/hand");
+
+        gate.fireAt(sink, FAKE_RESOLVER, false, false, 10L, WorldEventGate.EV_BLOCK_BREAK,
+                1L, 0, 5, 64, 1, 0, proxy, 0, false, null, WorldEventGate.EV_FLAG_CREATIVE);
+        eq(sink.lastEventFlags, WorldEventGate.EV_FLAG_CREATIVE, "fireAt forwards creative only");
+
+        long p6 = WorldEventGate.packBlockPos(6, 64, 1);
+        gate.fireWithDefId(sink, false, false, 10L, WorldEventGate.EV_BLOCK_BREAK,
+                1L, 0, p6, 3, 42, 7, 0, true, null, -1);
+        eq(sink.lastEventFlags, WorldEventGate.EV_FLAG_SNEAKING | WorldEventGate.EV_FLAG_CREATIVE,
+                "fireWithDefId forwards creative and masks stray bits");
+
+        // Same (tick, player, pos) with EV_BLOCK_PLACE and EV_BLOCK_INTERACT never collides with creative bit.
+        gate.fire(sink, FAKE_RESOLVER, false, false, 10L, WorldEventGate.EV_BLOCK_PLACE,
+                1L, 0, p4, 2, proxy, 1, true, tool, WorldEventGate.EV_FLAG_CREATIVE);
+        eq(sink.lastEventFlags, WorldEventGate.EV_FLAG_SNEAKING | WorldEventGate.EV_FLAG_OFFHAND,
+                "fire PLACE strips creative at same pos");
+        gate.fireAt(sink, FAKE_RESOLVER, false, false, 10L, WorldEventGate.EV_BLOCK_INTERACT,
+                1L, 0, 4, 64, 1, 2, proxy, 0, false, null, -1);
+        eq(sink.lastEventFlags, 0, "fireAt INTERACT strips creative and stray bits at same pos");
+        gate.fireWithDefId(sink, false, false, 10L, WorldEventGate.EV_BLOCK_PLACE,
+                1L, 0, p6, 3, 42, 7, 0, false, null, WorldEventGate.EV_FLAG_CREATIVE);
+        eq(sink.lastEventFlags, 0, "fireWithDefId PLACE strips creative");
+        eq(sink.legacyCount, 0, "flag-aware sink never falls back to 12-arg onEvent");
+        eq(sink.flagCount, 9, "flag-aware sink saw all 9 dispatches");
+
+        // Dedup still collapses duplicate EV_BLOCK_BREAK even when extraFlags differs.
+        long beforeDedup = gate.droppedDedupCount();
+        eq(gate.fireWithDefId(sink, false, false, 10L, WorldEventGate.EV_BLOCK_BREAK,
+                1L, 0, p4, 2, 42, 7, 0, false, null, 0),
+                0, "duplicate break without creative dropped after creative break");
+        eq(gate.droppedDedupCount(), beforeDedup + 1L, "droppedDedupCount incremented");
+        eq(sink.flagCount, 9, "dropped duplicate does not invoke sink");
+
+        // EV_BLOCK_PLACE 0 -> defId upgrade strips EV_FLAG_CREATIVE on both triggers.
+        long pUp = WorldEventGate.packBlockPos(7, 64, 1);
+        gate.fireWithDefId(sink, false, false, 10L, WorldEventGate.EV_BLOCK_PLACE,
+                1L, 0, pUp, 0, 0, 0, 1, false, null, WorldEventGate.EV_FLAG_CREATIVE);
+        eq(sink.lastEventFlags, WorldEventGate.EV_FLAG_OFFHAND, "initial PLACE(0) strips creative");
+        gate.fireWithDefId(sink, false, false, 10L, WorldEventGate.EV_BLOCK_PLACE,
+                1L, 0, pUp, 0, 55, 2, 1, false, null, WorldEventGate.EV_FLAG_CREATIVE);
+        eq(sink.lastEventFlags, WorldEventGate.EV_FLAG_OFFHAND, "upgraded PLACE(55) strips creative");
+        eq(sink.lastDefId, 55, "upgraded PLACE defId == 55");
+
+        // Reentrant passive-destroy releaseReservation still drops and frees slot with extraFlags set.
+        final WorldEventGate reGate = new WorldEventGate();
+        long pRe = WorldEventGate.packBlockPos(8, 64, 1);
+        DefIdResolver enterDuringMeta = new DefIdResolver() {
+            @Override
+            public int resolveDefId(Object blockStateOrBlock) {
+                return 9;
+            }
+
+            @Override
+            public int resolveStateMeta(Object blockStateOrBlock) {
+                reGate.enterPlayerDestroy();
+                return 3;
+            }
+        };
+        eq(reGate.fire(sink, enterDuringMeta, false, true, 20L, WorldEventGate.EV_BLOCK_BREAK,
+                1L, 0, pRe, 0, "blk", 0, false, null, WorldEventGate.EV_FLAG_CREATIVE),
+                0, "passive creative break entering destroy during resolveStateMeta dropped");
+        eq(reGate.ringCount(), 0, "released reservation leaves ring empty");
+        eq(reGate.droppedPassiveCount(), 1L, "droppedPassiveCount == 1");
+        reGate.exitPlayerDestroy();
+        eq(reGate.fire(sink, FAKE_RESOLVER, false, false, 20L, WorldEventGate.EV_BLOCK_BREAK,
+                1L, 0, pRe, 0, proxy, 0, false, null, WorldEventGate.EV_FLAG_CREATIVE),
+                WorldEventGate.OUT_CANCEL_EVENT, "active creative break succeeds after released reservation");
+        eq(sink.lastEventFlags, WorldEventGate.EV_FLAG_CREATIVE, "active break carries creative flag");
+
+        // Legacy 12-arg EventSink and lambda EventSink remain compatible via default 13-arg bridge.
+        RecordingSink legacySink = new RecordingSink();
+        legacySink.returnFlags = WorldEventGate.OUT_CANCEL_INTERACT;
+        eq(gate.fire(legacySink, FAKE_RESOLVER, false, false, 11L, WorldEventGate.EV_BLOCK_BREAK,
+                2L, 0, p1, 4, proxy, 1, true, tool, WorldEventGate.EV_FLAG_CREATIVE),
+                WorldEventGate.OUT_CANCEL_INTERACT, "legacy sink receives fire(..., extraFlags)");
+        eq(legacySink.count, 1, "legacy sink count == 1");
+        check(legacySink.lastSneaking && legacySink.lastHand == 1 && legacySink.lastDefId == 42
+                && legacySink.lastStateMeta == 7 && legacySink.lastHeld == tool,
+                "legacy sink args intact");
+        final int[] lambdaHits = { 0 };
+        EventSink lambdaSink = (tick, kind, hook, player, dim, pos, face, hand, sneak, defId, meta, held) -> {
+            lambdaHits[0]++;
+            return 0;
+        };
+        gate.fireWithDefId(lambdaSink, false, false, 11L, WorldEventGate.EV_BLOCK_BREAK,
+                2L, 0, p3, 0, 42, 0, 0, false, null, WorldEventGate.EV_FLAG_CREATIVE);
+        eq(lambdaHits[0], 1, "lambda EventSink remains valid SAM");
     }
 
     // -----------------------------------------------------------------------

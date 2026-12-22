@@ -60,6 +60,17 @@ public final class WorldEventGate {
     /** Out flag requesting cancellation of block/item interaction ({@code wire.OUT_CANCEL_INTERACT}). */
     public static final int OUT_CANCEL_INTERACT = 1 << 11;
 
+    /** Event flag indicating the acting player is sneaking (bit {@code 0}). */
+    public static final int EV_FLAG_SNEAKING = 1 << 0;
+    /** Event flag indicating the offhand was used (bit {@code 1}). */
+    public static final int EV_FLAG_OFFHAND = 1 << 1;
+    /**
+     * Event flag indicating a Creative-mode player triggered the break (bit {@code 2},
+     * matching {@code LHK_EV_FLAG_CREATIVE} and {@code RHK_EV_FLAG_CREATIVE}).
+     * Applied only on {@link #EV_BLOCK_BREAK}.
+     */
+    public static final int EV_FLAG_CREATIVE = 1 << 2;
+
     private final long[] ringTick = new long[DEDUP_SLOTS];
     private final int[] ringKind = new int[DEDUP_SLOTS];
     private final long[] ringPlayer = new long[DEDUP_SLOTS];
@@ -115,6 +126,44 @@ public final class WorldEventGate {
                 int defId,
                 int stateMeta,
                 Object heldStack);
+
+        /**
+         * Dispatches one accepted authoritative event with its normalized
+         * {@code eventFlags} bitmask ({@link #EV_FLAG_SNEAKING}, {@link #EV_FLAG_OFFHAND},
+         * and {@link #EV_FLAG_CREATIVE} strictly on {@link #EV_BLOCK_BREAK}) and returns
+         * the runtime {@code outFlags} bitmask.
+         *
+         * <p>The default implementation delegates to the 12-argument {@link #onEvent}
+         * overload so existing sinks remain source- and binary-compatible.
+         */
+        default int onEvent(
+                long serverTick,
+                int eventKind,
+                long hookBit,
+                long playerEntityId,
+                int dimId,
+                long blockPos64,
+                int face,
+                int handOrdinal,
+                boolean sneaking,
+                int defId,
+                int stateMeta,
+                Object heldStack,
+                int eventFlags) {
+            return onEvent(
+                    serverTick,
+                    eventKind,
+                    hookBit,
+                    playerEntityId,
+                    dimId,
+                    blockPos64,
+                    face,
+                    handOrdinal,
+                    sneaking,
+                    defId,
+                    stateMeta,
+                    heldStack);
+        }
     }
 
     /** Creates an empty {@code WorldEventGate} with a 256-slot dedup ring. */
@@ -303,6 +352,45 @@ public final class WorldEventGate {
             int handOrdinal,
             boolean sneaking,
             Object heldStack) {
+        return fire(
+                sink,
+                resolver,
+                isClientSide,
+                fromPassiveRemoval,
+                serverTick,
+                eventKind,
+                playerEntityId,
+                dimId,
+                blockPos64,
+                face,
+                blockStateOrBlock,
+                handOrdinal,
+                sneaking,
+                heldStack,
+                0);
+    }
+
+    /**
+     * Overload of {@link #fire} accepting additional event flags (currently
+     * {@link #EV_FLAG_CREATIVE}, forwarded only when {@code eventKind == EV_BLOCK_BREAK}).
+     * Normalized via {@link #packEventFlags(int, int, boolean, int)}.
+     */
+    public int fire(
+            EventSink sink,
+            DefIdResolver resolver,
+            boolean isClientSide,
+            boolean fromPassiveRemoval,
+            long serverTick,
+            int eventKind,
+            long playerEntityId,
+            int dimId,
+            long blockPos64,
+            int face,
+            Object blockStateOrBlock,
+            int handOrdinal,
+            boolean sneaking,
+            Object heldStack,
+            int extraFlags) {
         Objects.requireNonNull(sink, "sink");
         if (isClientSide) {
             droppedClientCount++;
@@ -346,6 +434,7 @@ public final class WorldEventGate {
                 return 0;
             }
         }
+        int eventFlags = packEventFlags(eventKind, handOrdinal, sneaking, extraFlags);
         dispatchedCount++;
         return sink.onEvent(
                 serverTick,
@@ -359,7 +448,8 @@ public final class WorldEventGate {
                 sneaking,
                 defId,
                 stateMeta,
-                heldStack);
+                heldStack,
+                eventFlags);
     }
 
     /**
@@ -383,6 +473,48 @@ public final class WorldEventGate {
             int handOrdinal,
             boolean sneaking,
             Object heldStack) {
+        return fireAt(
+                sink,
+                resolver,
+                isClientSide,
+                fromPassiveRemoval,
+                serverTick,
+                eventKind,
+                playerEntityId,
+                dimId,
+                x,
+                y,
+                z,
+                face,
+                blockStateOrBlock,
+                handOrdinal,
+                sneaking,
+                heldStack,
+                0);
+    }
+
+    /**
+     * Convenience overload of {@link #fireAt} accepting additional event flags
+     * (currently {@link #EV_FLAG_CREATIVE}, forwarded only when {@code eventKind == EV_BLOCK_BREAK}).
+     */
+    public int fireAt(
+            EventSink sink,
+            DefIdResolver resolver,
+            boolean isClientSide,
+            boolean fromPassiveRemoval,
+            long serverTick,
+            int eventKind,
+            long playerEntityId,
+            int dimId,
+            int x,
+            int y,
+            int z,
+            int face,
+            Object blockStateOrBlock,
+            int handOrdinal,
+            boolean sneaking,
+            Object heldStack,
+            int extraFlags) {
         return fire(
                 sink,
                 resolver,
@@ -397,7 +529,8 @@ public final class WorldEventGate {
                 blockStateOrBlock,
                 handOrdinal,
                 sneaking,
-                heldStack);
+                heldStack,
+                extraFlags);
     }
 
     /**
@@ -423,12 +556,52 @@ public final class WorldEventGate {
             int handOrdinal,
             boolean sneaking,
             Object heldStack) {
+        return fireWithDefId(
+                sink,
+                isClientSide,
+                fromPassiveRemoval,
+                serverTick,
+                eventKind,
+                playerEntityId,
+                dimId,
+                blockPos64,
+                face,
+                defId,
+                stateMeta,
+                handOrdinal,
+                sneaking,
+                heldStack,
+                0);
+    }
+
+    /**
+     * Overload of {@link #fireWithDefId} accepting additional event flags (currently
+     * {@link #EV_FLAG_CREATIVE}, forwarded only when {@code eventKind == EV_BLOCK_BREAK}).
+     * Normalized via {@link #packEventFlags(int, int, boolean, int)}.
+     */
+    public int fireWithDefId(
+            EventSink sink,
+            boolean isClientSide,
+            boolean fromPassiveRemoval,
+            long serverTick,
+            int eventKind,
+            long playerEntityId,
+            int dimId,
+            long blockPos64,
+            int face,
+            int defId,
+            int stateMeta,
+            int handOrdinal,
+            boolean sneaking,
+            Object heldStack,
+            int extraFlags) {
         Objects.requireNonNull(sink, "sink");
         if (!tryAcquireWithDefId(
                 isClientSide, fromPassiveRemoval, serverTick, eventKind, playerEntityId, blockPos64, defId)) {
             return 0;
         }
         int normalizedMeta = (defId == 0 && eventKind != EV_NEIGHBOR_CHANGED) ? 0 : (stateMeta & 0xFFFF);
+        int eventFlags = packEventFlags(eventKind, handOrdinal, sneaking, extraFlags);
         dispatchedCount++;
         return sink.onEvent(
                 serverTick,
@@ -442,7 +615,8 @@ public final class WorldEventGate {
                 sneaking,
                 defId,
                 normalizedMeta,
-                heldStack);
+                heldStack,
+                eventFlags);
     }
 
     /** Marks entry into an authoritative player block-destroy call. */
@@ -532,6 +706,24 @@ public final class WorldEventGate {
     /** Packs interaction modifiers {@code face:3 | hand:1 | sneaking:1}. */
     public static int packInteractMods(int face, int handOrdinal, boolean sneaking) {
         return (face & 7) | ((handOrdinal & 1) << 3) | (sneaking ? (1 << 4) : 0);
+    }
+
+    /**
+     * Packs canonical {@code EventContext.flags} / {@code HF_INTERACT_FLAGS} bits:
+     * {@link #EV_FLAG_SNEAKING} (bit {@code 0}), {@link #EV_FLAG_OFFHAND} (bit {@code 1}),
+     * and {@link #EV_FLAG_CREATIVE} (bit {@code 2}) strictly when
+     * {@code eventKind == EV_BLOCK_BREAK}.
+     *
+     * <p>All other bits in {@code extraFlags} are masked off so {@link #EV_FLAG_CREATIVE}
+     * cannot leak into {@link #EV_BLOCK_PLACE}, {@link #EV_BLOCK_INTERACT}, or other events,
+     * and bits {@code 0..1} always match {@code sneaking} and {@code handOrdinal}.
+     */
+    public static int packEventFlags(int eventKind, int handOrdinal, boolean sneaking, int extraFlags) {
+        int flags = (sneaking ? EV_FLAG_SNEAKING : 0) | ((handOrdinal & 1) != 0 ? EV_FLAG_OFFHAND : 0);
+        if (eventKind == EV_BLOCK_BREAK) {
+            flags |= extraFlags & EV_FLAG_CREATIVE;
+        }
+        return flags;
     }
 
     /** Returns the low 32 bits of {@code pos64} stored in {@code EventRecord.a} (little-endian pair). */
