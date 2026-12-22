@@ -1,9 +1,20 @@
-import { Fragment, useEffect, useState, type ReactNode } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { DemoStage } from "../components/DemoStage";
+import { collectDocHeadings, DocsToc, useActiveHeading } from "../components/DocsToc";
 import { IconChevron, IconFile, IconFolder, IconMenu } from "../components/Icons";
-import { CodeBlock } from "../components/Primitives";
+import { CodeBlock, CodeCompareBlock } from "../components/Primitives";
 import { DOC_ALIASES, DOC_BY_SLUG, DOC_PAGES, resolveDocSlug, type DocBlock } from "../data/docsData";
 import { Link, useRoute } from "../lib/router";
+import "../styles/docs-v2.css";
+
+const GROUPS_STORAGE_KEY = "marrow:docs-groups";
+const COMING_FROM_GROUP = "Coming from";
+
+type SheetMode = "nav" | "toc" | null;
+
+function groupAnchorKey(group: string): string {
+  return group.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "group";
+}
 
 /** Safely renders inline `code` and **bold** spans without raw HTML injection. */
 function renderInline(text?: string): ReactNode {
@@ -25,21 +36,44 @@ function renderInline(text?: string): ReactNode {
   });
 }
 
-function renderBlock(block: DocBlock, idx: number) {
+function renderBlock(block: DocBlock, idx: number, headingIds: Map<number, string>): ReactNode {
+  if (block.kind === "code-compare") {
+    return (
+      <CodeCompareBlock
+        key={idx}
+        left={block.left}
+        right={block.right}
+        defaultMode={block.defaultMode}
+      />
+    );
+  }
+
   switch (block.type) {
     case "p":
       return <p key={idx}>{renderInline(block.text)}</p>;
     case "h2":
       return (
-        <h2 key={idx} id={block.id}>
+        <h2 key={idx} id={headingIds.get(idx) ?? block.id}>
           {block.text}
         </h2>
       );
     case "h3":
       return (
-        <h3 key={idx} id={block.id}>
+        <h3 key={idx} id={headingIds.get(idx) ?? block.id}>
           {block.text}
         </h3>
+      );
+    case "code-compare":
+      if (!block.left || !block.right) return null;
+      return (
+        <CodeCompareBlock
+          key={idx}
+          left={block.left}
+          right={block.right}
+          defaultMode={block.defaultMode}
+          disclosureLabel={block.disclosureLabel}
+          disclosureCode={block.disclosureCode}
+        />
       );
     case "code":
       return (
@@ -49,6 +83,8 @@ function renderBlock(block: DocBlock, idx: number) {
           lang={block.lang ?? "blood"}
           label={block.label}
           tabs={block.tabs}
+          compare={block.compare}
+          highlightLines={block.highlightLines}
           disclosureLabel={block.disclosureLabel}
           disclosureCode={block.disclosureCode}
         />
@@ -132,6 +168,8 @@ function renderBlock(block: DocBlock, idx: number) {
           </table>
         </div>
       );
+    case "coming-from-matrix":
+      return null;
   }
 }
 
@@ -149,76 +187,246 @@ export function DocsPage({ slug }: { slug?: string }) {
     }
   }, [slug, navigate]);
 
-  const [navOpen, setNavOpen] = useState(false);
+  const { headings, idsByIndex } = useMemo(() => collectDocHeadings(doc.blocks), [doc.blocks]);
+  const hasToc = headings.length >= 2;
+  const activeHeadingId = useActiveHeading(hasToc ? headings : []);
+
+  const activeTocLabel = useMemo(() => {
+    if (!hasToc) return "";
+    const firstId = headings[0]?.id;
+    if (!activeHeadingId || activeHeadingId === firstId) return "On this page";
+    const match = headings.find((h) => h.id === activeHeadingId);
+    return match ? match.text : "On this page";
+  }, [activeHeadingId, hasToc, headings]);
+
+  const groupedPages = useMemo(() => {
+    const groups = Array.from(new Set(DOC_PAGES.map((d) => d.group)));
+    return groups.map((group) => ({
+      group,
+      pages: DOC_PAGES.filter((d) => d.group === group),
+    }));
+  }, []);
+
+  const [groupOverrides, setGroupOverrides] = useState<Record<string, boolean>>({});
+  const [sheetMode, setSheetMode] = useState<SheetMode>(null);
+  const sheetRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    setNavOpen(false);
-  }, [doc.slug]);
+    try {
+      const raw = window.sessionStorage.getItem(GROUPS_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as unknown;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          const clean: Record<string, boolean> = {};
+          for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+            if (typeof v === "boolean") clean[k] = v;
+          }
+          setGroupOverrides(clean);
+        }
+      }
+    } catch {
+      // Ignore storage read errors.
+    }
+  }, []);
 
   useEffect(() => {
-    if (!navOpen) return;
+    setSheetMode(null);
+    if (doc.group) {
+      setGroupOverrides((prevMap) => {
+        if (prevMap[doc.group] === false) {
+          const updated = { ...prevMap, [doc.group]: true };
+          try {
+            window.sessionStorage.setItem(GROUPS_STORAGE_KEY, JSON.stringify(updated));
+          } catch {
+            // Ignore storage write errors.
+          }
+          return updated;
+        }
+        return prevMap;
+      });
+    }
+  }, [doc.slug, doc.group]);
+
+  useEffect(() => {
+    if (!sheetMode) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setNavOpen(false);
+      if (e.key === "Escape") setSheetMode(null);
     };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [navOpen]);
 
-  const groups = Array.from(new Set(DOC_PAGES.map((d) => d.group)));
+    const mq = typeof window.matchMedia === "function" ? window.matchMedia("(min-width: 961px)") : null;
+    const onResize = () => {
+      if (mq?.matches) setSheetMode(null);
+    };
+    mq?.addEventListener("change", onResize);
+
+    const rafId = requestAnimationFrame(() => {
+      const activeEl = sheetRef.current?.querySelector<HTMLElement>('[data-active="true"]');
+      activeEl?.scrollIntoView({ block: "nearest" });
+    });
+
+    return () => {
+      cancelAnimationFrame(rafId);
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener("keydown", onKey);
+      mq?.removeEventListener("change", onResize);
+    };
+  }, [sheetMode]);
+
+  const isGroupExpanded = (group: string): boolean => {
+    if (Object.prototype.hasOwnProperty.call(groupOverrides, group)) {
+      return Boolean(groupOverrides[group]);
+    }
+    if (group === COMING_FROM_GROUP) {
+      return doc.group === COMING_FROM_GROUP;
+    }
+    return true;
+  };
+
+  const toggleGroup = (group: string) => {
+    const nextExpanded = !isGroupExpanded(group);
+    setGroupOverrides((prevMap) => {
+      const updated = { ...prevMap, [group]: nextExpanded };
+      try {
+        window.sessionStorage.setItem(GROUPS_STORAGE_KEY, JSON.stringify(updated));
+      } catch {
+        // Ignore storage write errors.
+      }
+      return updated;
+    });
+  };
+
+  const renderSidebarNav = (idPrefix: string) => (
+    <nav id={`${idPrefix}-nav`} className="docs-nav" aria-label="Documentation guides">
+      {groupedPages.map(({ group, pages }) => {
+        const expanded = isGroupExpanded(group);
+        const listId = `${idPrefix}-group-${groupAnchorKey(group)}`;
+        const hasActiveChild = pages.some((p) => p.slug === doc.slug);
+        return (
+          <div key={group} className="docs-group" data-expanded={expanded || undefined}>
+            <button
+              type="button"
+              className="docs-group-btn"
+              aria-expanded={expanded}
+              aria-controls={listId}
+              data-has-active={hasActiveChild || undefined}
+              onClick={() => toggleGroup(group)}
+            >
+              <span className="docs-group-left">
+                <IconChevron size={11} className="docs-group-chev" />
+                <span className="docs-group-lbl">{group}</span>
+              </span>
+              {!expanded && <span className="docs-group-count tnum">{pages.length}</span>}
+            </button>
+            {expanded && (
+              <div id={listId} className="docs-group-items">
+                {pages.map((page) => {
+                  const isActive = page.slug === doc.slug;
+                  return (
+                    <Link
+                      key={page.slug}
+                      href={`/docs/${page.slug}`}
+                      className="docs-link"
+                      data-active={isActive}
+                      aria-current={isActive ? "page" : undefined}
+                      onClick={() => setSheetMode(null)}
+                    >
+                      <span className="docs-link-text">{page.short}</span>
+                    </Link>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        );
+      })}
+    </nav>
+  );
 
   return (
-    <div className="wrap docs-frame">
-      <aside className="docs-rail" data-open={navOpen || undefined} aria-label="Documentation">
+    <div className="wrap docs-frame" data-has-toc={hasToc ? "true" : "false"}>
+      <div className="docs-mobile-bar" role="region" aria-label="Guide navigation">
         <button
           type="button"
-          className="mobile-rail-toggle"
-          aria-expanded={navOpen}
-          aria-controls="docs-sidebar-nav"
-          aria-label={`Documentation menu, current page ${doc.group} ${doc.short}`}
-          onClick={() => setNavOpen((v) => !v)}
+          className="docs-mobile-btn is-guides"
+          aria-expanded={sheetMode === "nav"}
+          aria-controls="docs-mobile-sheet"
+          aria-label={`Guides, current page ${doc.short}`}
+          data-open={sheetMode === "nav" || undefined}
+          onClick={() => setSheetMode((m) => (m === "nav" ? null : "nav"))}
         >
-          <span className="mobile-rail-left">
-            <IconMenu size={15} />
-            <span className="mobile-rail-group">{doc.group}</span>
-            <span className="mobile-rail-sep" aria-hidden="true">/</span>
-            <span className="mobile-rail-cur">{doc.short}</span>
+          <IconMenu size={14} className="docs-mobile-icon" />
+          <span className="docs-mobile-fade">
+            <span className="docs-mobile-kicker">Guides</span>
+            <span className="docs-mobile-sep" aria-hidden="true">
+              /
+            </span>
+            <span className="docs-mobile-cur">{doc.short}</span>
           </span>
-          <IconChevron size={13} className="mobile-rail-chev" />
         </button>
-        <nav id="docs-sidebar-nav" className="docs-nav" aria-label="Documentation guides">
-          {groups.map((group) => (
-            <div key={group} className="docs-group">
-              <div className="docs-group-lbl">{group}</div>
-              {DOC_PAGES.filter((d) => d.group === group).map((page) => {
-                const isActive = page.slug === doc.slug;
-                return (
-                  <Link
-                    key={page.slug}
-                    href={`/docs/${page.slug}`}
-                    className="docs-link"
-                    data-active={isActive}
-                    aria-current={isActive ? "page" : undefined}
-                    onClick={() => setNavOpen(false)}
-                  >
-                    {page.short}
-                  </Link>
-                );
-              })}
-            </div>
-          ))}
-        </nav>
+
+        {hasToc && (
+          <button
+            type="button"
+            className="docs-mobile-btn is-toc"
+            aria-expanded={sheetMode === "toc"}
+            aria-controls="docs-mobile-sheet"
+            aria-label="On this page"
+            data-open={sheetMode === "toc" || undefined}
+            onClick={() => setSheetMode((m) => (m === "toc" ? null : "toc"))}
+          >
+            <span className="docs-mobile-fade">{activeTocLabel}</span>
+            <IconChevron size={12} className="docs-mobile-chev" />
+          </button>
+        )}
+      </div>
+
+      {sheetMode !== null && (
+        <>
+          <div className="docs-sheet-backdrop" aria-hidden="true" onClick={() => setSheetMode(null)} />
+          <div
+            ref={sheetRef}
+            id="docs-mobile-sheet"
+            className="docs-sheet"
+            role="dialog"
+            aria-modal="true"
+            aria-label={sheetMode === "nav" ? "Documentation guides" : "On this page"}
+          >
+            {sheetMode === "nav" ? (
+              renderSidebarNav("docs-sheet")
+            ) : (
+              <DocsToc
+                headings={headings}
+                activeId={activeHeadingId}
+                variant="sheet"
+                onNavigate={() => setSheetMode(null)}
+              />
+            )}
+          </div>
+        </>
+      )}
+
+      <aside className="docs-rail" aria-label="Documentation">
+        {renderSidebarNav("docs-sidebar")}
       </aside>
 
       <article className="docs-article">
         <div className="docs-meta">
           <span>{doc.group}</span>
-          <span className="docs-meta-sep" aria-hidden="true">·</span>
+          <span className="docs-meta-sep" aria-hidden="true">
+            ·
+          </span>
           <span className="tnum">{doc.readTime} read</span>
         </div>
         <h1 className="docs-h1">{doc.title}</h1>
         <p className="docs-lead">{doc.summary}</p>
 
-        {doc.blocks.map(renderBlock)}
+        {hasToc && <DocsToc headings={headings} activeId={activeHeadingId} variant="inline" />}
+
+        {doc.blocks.map((block, idx) => renderBlock(block, idx, idsByIndex))}
 
         <nav className="docs-pager" aria-label="Adjacent guides">
           {prev ? (
@@ -242,6 +450,8 @@ export function DocsPage({ slug }: { slug?: string }) {
           )}
         </nav>
       </article>
+
+      {hasToc && <DocsToc headings={headings} activeId={activeHeadingId} variant="rail" />}
     </div>
   );
 }

@@ -97,7 +97,7 @@ priv fn percentile_index(n: u64, pct: u64) -> u64 {
 }
 
 /// Computes `min`, `p50`, `p95`, `p99`, `max`, and `avg` across all active samples in `r`
-/// using an in-place stack insertion sort (zero heap allocation).
+/// using an in-place stack `prim.sort_u32` (zero heap allocation).
 /// Percentiles follow the nearest-rank definition `ceil(p * count / 100) - 1`.
 pub fn RingStats.summary(r: RingStats) -> StatSummary {
     let raw_n: u64 = r.count.to_u64()
@@ -124,18 +124,7 @@ pub fn RingStats.summary(r: RingStats) -> StatSummary {
         sum += v.to_u64()
         i += 1u64
     }
-    // Insertion sort on the 128-element stack array.
-    let j: u64 = 1u64
-    while j < n {
-        let key: u32 = sorted[j]
-        let k: u64 = j
-        while k > 0u64 && sorted[k - 1u64] > key {
-            sorted[k] = sorted[k - 1u64]
-            k -= 1u64
-        }
-        sorted[k] = key
-        j += 1u64
-    }
+    prim.sort_u32(mut sorted[0u64..n])
     StatSummary {
         count: n.to_u32(),
         min_us: sorted[0u64],
@@ -322,37 +311,41 @@ pub fn write_top32_to_frame(p: FrameProfiler, mod_count: u32, mut frame_bytes: [
     count
 }
 
-priv fn push_summary_json(mut out: std.bytes.Bytes, s: StatSummary) {
-    out.push_str("{\"count\":")
-    push_dec_u64(mut out, s.count.to_u64())
-    out.push_str(",\"min_us\":")
-    push_dec_u64(mut out, s.min_us.to_u64())
-    out.push_str(",\"p50_us\":")
-    push_dec_u64(mut out, s.p50_us.to_u64())
-    out.push_str(",\"p95_us\":")
-    push_dec_u64(mut out, s.p95_us.to_u64())
-    out.push_str(",\"p99_us\":")
-    push_dec_u64(mut out, s.p99_us.to_u64())
-    out.push_str(",\"max_us\":")
-    push_dec_u64(mut out, s.max_us.to_u64())
-    out.push_str(",\"avg_us\":")
-    push_dec_u64(mut out, s.avg_us.to_u64())
-    out.push_byte('}')
+priv fn push_fixed_millis_json(mut w: prim.JsonWriter, thousandths: u64) {
+    let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24u64)
+    push_fixed_millis(mut tmp, thousandths)
+    let _ = w.raw_val(finish_utf8(tmp))
 }
 
-priv fn push_sparkline_json(mut out: std.bytes.Bytes, r: RingStats) {
+priv fn push_summary_json(mut w: prim.JsonWriter, s: StatSummary) {
+    w.begin_obj()
+    w.key("count")
+    w.u64_val(s.count.to_u64())
+    w.key("min_us")
+    w.u64_val(s.min_us.to_u64())
+    w.key("p50_us")
+    w.u64_val(s.p50_us.to_u64())
+    w.key("p95_us")
+    w.u64_val(s.p95_us.to_u64())
+    w.key("p99_us")
+    w.u64_val(s.p99_us.to_u64())
+    w.key("max_us")
+    w.u64_val(s.max_us.to_u64())
+    w.key("avg_us")
+    w.u64_val(s.avg_us.to_u64())
+    w.end_obj()
+}
+
+priv fn push_sparkline_json(mut w: prim.JsonWriter, r: RingStats) {
     let chrono: [u32; 128] = [0u32; 128]
     let n: u64 = RingStats.copy_chronological(r, mut chrono).to_u64()
-    out.push_byte('[')
+    w.begin_arr()
     let i: u64 = 0u64
     while i < n {
-        if i > 0u64 {
-            out.push_byte(',')
-        }
-        push_dec_u64(mut out, chrono[i].to_u64())
+        w.u64_val(chrono[i].to_u64())
         i += 1u64
     }
-    out.push_byte(']')
+    w.end_arr()
 }
 
 /// Encodes `p` and optional per-slot `mod_ids` as compact, RFC 8259 valid JSON matching
@@ -370,30 +363,31 @@ pub fn encode_profiler_json(p: FrameProfiler, mod_ids: [str]) -> str {
     let last_gpu_us: u64 = RingStats.latest(p.gpu_us).to_u64()
     let capped_ids: u64 = if mod_ids.len() > MAX_SLOTS { MAX_SLOTS } else { mod_ids.len() }
 
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64 + capped_ids * 80u64)
-    out.push_str("{\"fps\":")
-    push_fixed_millis(mut out, fps_milli)
-    out.push_str(",\"frame_ms\":")
-    push_fixed_millis(mut out, last_frame_us)
-    out.push_str(",\"gpu_ms\":")
-    push_fixed_millis(mut out, last_gpu_us)
-    out.push_str(",\"mspt\":")
-    push_fixed_millis(mut out, ts.avg_us.to_u64())
-    out.push_str(",\"active_slot\":")
-    push_dec_i64(mut out, p.active_slot.to_i64())
-    out.push_str(",\"frame_us\":")
-    push_summary_json(mut out, fs)
-    out.push_str(",\"gpu_us\":")
-    push_summary_json(mut out, gs)
-    out.push_str(",\"server_tick_us\":")
-    push_summary_json(mut out, ts)
-    out.push_str(",\"frame_sparkline_us\":")
-    push_sparkline_json(mut out, p.frame_us)
-    out.push_str(",\"server_tick_sparkline_us\":")
-    push_sparkline_json(mut out, p.server_tick_us)
-    out.push_str(",\"mods\":[")
+    let w: prim.JsonWriter = prim.JsonWriter.with_capacity(512u64 + capped_ids * 80u64)
+    w.begin_obj()
+    w.key("fps")
+    push_fixed_millis_json(mut w, fps_milli)
+    w.key("frame_ms")
+    push_fixed_millis_json(mut w, last_frame_us)
+    w.key("gpu_ms")
+    push_fixed_millis_json(mut w, last_gpu_us)
+    w.key("mspt")
+    push_fixed_millis_json(mut w, ts.avg_us.to_u64())
+    w.key("active_slot")
+    w.i64_val(p.active_slot.to_i64())
+    w.key("frame_us")
+    push_summary_json(mut w, fs)
+    w.key("gpu_us")
+    push_summary_json(mut w, gs)
+    w.key("server_tick_us")
+    push_summary_json(mut w, ts)
+    w.key("frame_sparkline_us")
+    push_sparkline_json(mut w, p.frame_us)
+    w.key("server_tick_sparkline_us")
+    push_sparkline_json(mut w, p.server_tick_us)
+    w.key("mods")
+    w.begin_arr()
 
-    let emitted: u64 = 0u64
     let i: u64 = 0u64
     while i < MAX_SLOTS {
         let active: bool = i < capped_ids
@@ -402,28 +396,26 @@ pub fn encode_profiler_json(p: FrameProfiler, mod_ids: [str]) -> str {
             || p.slot_ewma_us[i] > 0u32
             || p.slot_traps[i] > 0u16
         if active {
-            if emitted > 0u64 {
-                out.push_byte(',')
-            }
-            out.push_str("{\"slot\":")
-            push_dec_u64(mut out, i)
+            w.begin_obj()
+            w.key("slot")
+            w.u64_val(i)
             if i < capped_ids && mod_ids[i].len() > 0u64 {
-                out.push_str(",\"id\":")
-                push_json_str(mut out, mod_ids[i])
+                w.key("id")
+                w.str_val(mod_ids[i])
             }
-            out.push_str(",\"last_us\":")
-            push_dec_u64(mut out, p.slot_last_us[i].to_u64())
-            out.push_str(",\"max_us\":")
-            push_dec_u64(mut out, p.slot_max_us[i].to_u64())
-            out.push_str(",\"ewma_us\":")
-            push_dec_u64(mut out, p.slot_ewma_us[i].to_u64())
-            out.push_str(",\"traps\":")
-            push_dec_u64(mut out, p.slot_traps[i].to_u64())
-            out.push_byte('}')
-            emitted += 1u64
+            w.key("last_us")
+            w.u64_val(p.slot_last_us[i].to_u64())
+            w.key("max_us")
+            w.u64_val(p.slot_max_us[i].to_u64())
+            w.key("ewma_us")
+            w.u64_val(p.slot_ewma_us[i].to_u64())
+            w.key("traps")
+            w.u64_val(p.slot_traps[i].to_u64())
+            w.end_obj()
         }
         i += 1u64
     }
-    out.push_str("]}")
-    finish_utf8(out)
+    w.end_arr()
+    w.end_obj()
+    prim.JsonWriter.finish(move w)
 }

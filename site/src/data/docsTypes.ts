@@ -1,9 +1,35 @@
 import type { CodeLang } from "../lib/highlight";
 
+export type { CodeLang };
+
 export interface DocCodeTab {
   label: string;
   lang: CodeLang;
   code: string;
+  highlightLines?: number[];
+}
+
+export interface DocCodePane {
+  badge?: string;
+  label: string;
+  lang: CodeLang;
+  code: string;
+  filename?: string;
+  highlightLines?: number[];
+}
+
+export interface DocCodeCompare {
+  left: DocCodePane;
+  right: DocCodePane;
+  defaultMode?: "split" | "tabs";
+}
+
+export interface DocCompareCodeBlock {
+  kind: "code-compare";
+  type?: "code-compare";
+  left: DocCodePane;
+  right: DocCodePane;
+  defaultMode?: "split" | "tabs";
 }
 
 export interface DocFileEntry {
@@ -56,18 +82,38 @@ export interface DemoSpec {
   /** Compare-mode properties. */
   before?: DemoPane;
   after?: DemoPane;
+  /** Default view when `mode === "compare"` (defaults to `"wipe"` for images, `"grid"` for video). */
+  defaultCompareView?: "wipe" | "grid";
   /** Quiet human caption rendered beneath the stage. */
   caption?: string;
 }
 
-export interface DocBlock {
-  type: "p" | "h2" | "h3" | "code" | "callout" | "list" | "table" | "demo" | "files" | "steps";
+export interface DocBaseBlock {
+  kind?: never;
+  type:
+    | "p"
+    | "h2"
+    | "h3"
+    | "code"
+    | "code-compare"
+    | "callout"
+    | "list"
+    | "table"
+    | "demo"
+    | "files"
+    | "steps"
+    | "coming-from-matrix";
   text?: string;
   id?: string;
   lang?: CodeLang;
   label?: string;
   code?: string;
   tabs?: DocCodeTab[];
+  compare?: DocCodeCompare;
+  left?: DocCodePane;
+  right?: DocCodePane;
+  defaultMode?: "split" | "tabs";
+  highlightLines?: number[];
   disclosureLabel?: string;
   disclosureCode?: { lang: CodeLang; code: string; label?: string };
   tone?: "info" | "warn" | "status";
@@ -80,6 +126,8 @@ export interface DocBlock {
   files?: DocFileEntry[];
   steps?: DocStep[];
 }
+
+export type DocBlock = DocBaseBlock | DocCompareCodeBlock;
 
 export type DocGroup = "Start" | "Tutorials" | "Coming from" | "Content" | "World" | "Systems" | "Test & ship";
 

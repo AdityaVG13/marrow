@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type PointerEvent, type RefObject } from "react";
 import type { DemoPane, DemoSpec } from "../data/docsTypes";
-import { IconCamera, IconFilm, IconPause, IconPlay, IconVolume, IconVolumeOff } from "./Icons";
+import { IconCamera, IconFilm, IconGrab, IconPause, IconPlay, IconVolume, IconVolumeOff } from "./Icons";
 import { CopyButton } from "./Primitives";
 
 function resolveSrc(item?: { src?: string; videoSrc?: string; imgSrc?: string }): string | undefined {
@@ -45,6 +45,171 @@ function CommandStrip({ command }: { command: string }) {
   );
 }
 
+/**
+ * Self-contained pointer and keyboard wipe comparator keeping a strict 16:9 aspect lock.
+ * Shaped so it can delegate directly to the shared SplitCompare primitive once merged.
+ */
+function DemoWipeViewport({
+  kind,
+  before,
+  after,
+  beforeSrc,
+  afterSrc,
+  muted,
+  leftRef,
+  rightRef,
+}: {
+  kind: "video" | "image";
+  before: DemoPane;
+  after: DemoPane;
+  beforeSrc: string;
+  afterSrc: string;
+  muted: boolean;
+  leftRef: RefObject<HTMLVideoElement | null>;
+  rightRef: RefObject<HTMLVideoElement | null>;
+}) {
+  const [split, setSplit] = useState(50);
+  const [dragging, setDragging] = useState(false);
+  const wipeRef = useRef<HTMLDivElement | null>(null);
+
+  const updateSplit = useCallback((clientX: number) => {
+    const el = wipeRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const pct = ((clientX - rect.left) / Math.max(1, rect.width)) * 100;
+    setSplit(Math.max(4, Math.min(96, pct)));
+  }, []);
+
+  const onPointerDown = (e: PointerEvent<HTMLDivElement>) => {
+    e.currentTarget.setPointerCapture(e.pointerId);
+    setDragging(true);
+    updateSplit(e.clientX);
+  };
+
+  const onPointerMove = (e: PointerEvent<HTMLDivElement>) => {
+    if (!dragging) return;
+    updateSplit(e.clientX);
+  };
+
+  const onPointerUp = (e: PointerEvent<HTMLDivElement>) => {
+    if (!dragging) return;
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {
+      // Already released.
+    }
+    setDragging(false);
+  };
+
+  const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (e.key === "ArrowLeft" || e.key === "[") {
+      e.preventDefault();
+      setSplit((s) => Math.max(4, s - (e.shiftKey ? 10 : 4)));
+    } else if (e.key === "ArrowRight" || e.key === "]") {
+      e.preventDefault();
+      setSplit((s) => Math.min(96, s + (e.shiftKey ? 10 : 4)));
+    } else if (e.key === "Home") {
+      e.preventDefault();
+      setSplit(4);
+    } else if (e.key === "End") {
+      e.preventDefault();
+      setSplit(96);
+    }
+  };
+
+  return (
+    <>
+      <div
+        ref={wipeRef}
+        className="demo-viewport demo-wipe-viewport shader-wipe"
+        role="slider"
+        tabIndex={0}
+        aria-label={`Compare ${before.label} and ${after.label}. Drag or press arrow keys.`}
+        aria-valuemin={4}
+        aria-valuemax={96}
+        aria-valuenow={Math.round(split)}
+        onPointerDown={onPointerDown}
+        onPointerMove={onPointerMove}
+        onPointerUp={onPointerUp}
+        onPointerCancel={onPointerUp}
+        onKeyDown={onKeyDown}
+      >
+        {kind === "video" ? (
+          <video
+            ref={leftRef}
+            className="stage-media"
+            src={beforeSrc}
+            poster={before.poster}
+            width={1280}
+            height={720}
+            playsInline
+            muted={muted}
+            loop
+            preload="metadata"
+            draggable={false}
+          />
+        ) : (
+          <img
+            className="stage-media"
+            src={beforeSrc}
+            alt={before.alt ?? before.label}
+            width={1280}
+            height={720}
+            loading="lazy"
+            decoding="async"
+            draggable={false}
+          />
+        )}
+
+        <div className="stage-overlay" style={{ clipPath: `inset(0 0 0 ${split}%)` }}>
+          {kind === "video" ? (
+            <video
+              ref={rightRef}
+              className="stage-media"
+              src={afterSrc}
+              poster={after.poster}
+              width={1280}
+              height={720}
+              playsInline
+              muted={muted}
+              loop
+              preload="metadata"
+              draggable={false}
+            />
+          ) : (
+            <img
+              className="stage-media"
+              src={afterSrc}
+              alt={after.alt ?? after.label}
+              width={1280}
+              height={720}
+              loading="lazy"
+              decoding="async"
+              draggable={false}
+            />
+          )}
+        </div>
+
+        <div className="stage-divider" style={{ left: `${split}%` }} aria-hidden="true">
+          <div className="stage-handle">
+            <IconGrab size={12} />
+          </div>
+        </div>
+
+        <span className="stage-label is-left">{before.label}</span>
+        <span className="stage-label is-right">{after.label}</span>
+      </div>
+
+      {(before.note || after.note) && (
+        <div className="demo-wipe-foot">
+          <span className="demo-pane-note tnum">{before.note ? `${before.label}: ${before.note}` : ""}</span>
+          <span className="demo-pane-note tnum">{after.note ? `${after.label}: ${after.note}` : ""}</span>
+        </div>
+      )}
+    </>
+  );
+}
+
 function CompareStage({ demo }: { demo: DemoSpec }) {
   const before: DemoPane = demo.before ?? { label: "Before" };
   const after: DemoPane = demo.after ?? { label: "After" };
@@ -53,6 +218,8 @@ function CompareStage({ demo }: { demo: DemoSpec }) {
   const isPending = Boolean(demo.pending || before.pending || after.pending || !beforeSrc || !afterSrc);
   const isVideo = demo.kind === "video" && !isPending;
 
+  const defaultView = demo.defaultCompareView ?? (demo.kind === "image" ? "wipe" : "grid");
+  const [view, setView] = useState<"wipe" | "grid">(defaultView);
   const leftRef = useRef<HTMLVideoElement | null>(null);
   const rightRef = useRef<HTMLVideoElement | null>(null);
   const [playing, setPlaying] = useState(false);
@@ -66,13 +233,14 @@ function CompareStage({ demo }: { demo: DemoSpec }) {
       : `seed ${formatSeed(demo.seed)} · identical camera`);
 
   useEffect(() => {
+    setPlaying(false);
     if (!isVideo) return;
     const a = leftRef.current;
     const b = rightRef.current;
     if (!a || !b) return;
     const onTime = () => {
       setElapsed(a.currentTime);
-      if (Math.abs(a.currentTime - b.currentTime) > 0.08 && !a.paused && !b.paused) {
+      if (Math.abs(a.currentTime - b.currentTime) > 0.05 && !a.paused && !b.paused) {
         try {
           b.currentTime = a.currentTime;
         } catch {
@@ -89,7 +257,7 @@ function CompareStage({ demo }: { demo: DemoSpec }) {
       a.removeEventListener("pause", onPause);
       a.removeEventListener("play", onPause);
     };
-  }, [isVideo]);
+  }, [isVideo, view]);
 
   const toggleBoth = useCallback(() => {
     const a = leftRef.current;
@@ -115,6 +283,8 @@ function CompareStage({ demo }: { demo: DemoSpec }) {
       setPlaying(false);
     }
   }, []);
+
+  const showWipe = !isPending && view === "wipe" && Boolean(beforeSrc) && Boolean(afterSrc);
 
   return (
     <figure className={`demo-stage is-compare ${isPending ? "is-pending" : ""}`}>
@@ -151,44 +321,102 @@ function CompareStage({ demo }: { demo: DemoSpec }) {
             )}
             {isVideo && <span className="demo-time tnum">{formatTime(elapsed)}</span>}
           </div>
-          <span className="demo-badge tnum" title={seedTitle(demo.seed)}>
-            {badge}
-          </span>
-        </div>
 
-        <div className="demo-grid">
-          <div className="demo-pane">
-            <div className="demo-viewport">
-              {isPending ? (
-                <PendingSlot kind={demo.kind} label={before.label} />
-              ) : demo.kind === "video" ? (
-                <video ref={leftRef} src={beforeSrc} poster={before.poster} width={1280} height={720} playsInline muted={muted} loop preload="metadata" />
-              ) : (
-                <img src={beforeSrc} alt={before.alt ?? before.label} width={1280} height={720} loading="lazy" />
-              )}
-            </div>
-            <div className="demo-pane-foot">
-              <span className="demo-pane-lbl">{before.label}</span>
-              {before.note && <span className="demo-pane-note tnum">{before.note}</span>}
-            </div>
-          </div>
-
-          <div className="demo-pane">
-            <div className="demo-viewport">
-              {isPending ? (
-                <PendingSlot kind={demo.kind} label={after.label} />
-              ) : demo.kind === "video" ? (
-                <video ref={rightRef} src={afterSrc} poster={after.poster} width={1280} height={720} playsInline muted={muted} loop preload="metadata" />
-              ) : (
-                <img src={afterSrc} alt={after.alt ?? after.label} width={1280} height={720} loading="lazy" />
-              )}
-            </div>
-            <div className="demo-pane-foot">
-              <span className="demo-pane-lbl">{after.label}</span>
-              {after.note && <span className="demo-pane-note tnum">{after.note}</span>}
-            </div>
+          <div className="demo-bar-right">
+            {!isPending && (
+              <div className="whispers demo-view-toggle" role="group" aria-label="Comparison view">
+                <button
+                  type="button"
+                  className="whisper"
+                  aria-pressed={view === "wipe"}
+                  data-active={view === "wipe"}
+                  onClick={() => setView("wipe")}
+                >
+                  Wipe
+                </button>
+                <button
+                  type="button"
+                  className="whisper"
+                  aria-pressed={view === "grid"}
+                  data-active={view === "grid"}
+                  onClick={() => setView("grid")}
+                >
+                  Side-by-side
+                </button>
+              </div>
+            )}
+            <span className="demo-badge tnum" title={seedTitle(demo.seed)}>
+              {badge}
+            </span>
           </div>
         </div>
+
+        {showWipe && beforeSrc && afterSrc ? (
+          <DemoWipeViewport
+            kind={demo.kind}
+            before={before}
+            after={after}
+            beforeSrc={beforeSrc}
+            afterSrc={afterSrc}
+            muted={muted}
+            leftRef={leftRef}
+            rightRef={rightRef}
+          />
+        ) : (
+          <div className="demo-grid">
+            <div className="demo-pane">
+              <div className="demo-viewport">
+                {isPending ? (
+                  <PendingSlot kind={demo.kind} label={before.label} />
+                ) : demo.kind === "video" ? (
+                  <video
+                    ref={leftRef}
+                    src={beforeSrc}
+                    poster={before.poster}
+                    width={1280}
+                    height={720}
+                    playsInline
+                    muted={muted}
+                    loop
+                    preload="metadata"
+                  />
+                ) : (
+                  <img src={beforeSrc} alt={before.alt ?? before.label} width={1280} height={720} loading="lazy" />
+                )}
+              </div>
+              <div className="demo-pane-foot">
+                <span className="demo-pane-lbl">{before.label}</span>
+                {before.note && <span className="demo-pane-note tnum">{before.note}</span>}
+              </div>
+            </div>
+
+            <div className="demo-pane">
+              <div className="demo-viewport">
+                {isPending ? (
+                  <PendingSlot kind={demo.kind} label={after.label} />
+                ) : demo.kind === "video" ? (
+                  <video
+                    ref={rightRef}
+                    src={afterSrc}
+                    poster={after.poster}
+                    width={1280}
+                    height={720}
+                    playsInline
+                    muted={muted}
+                    loop
+                    preload="metadata"
+                  />
+                ) : (
+                  <img src={afterSrc} alt={after.alt ?? after.label} width={1280} height={720} loading="lazy" />
+                )}
+              </div>
+              <div className="demo-pane-foot">
+                <span className="demo-pane-lbl">{after.label}</span>
+                {after.note && <span className="demo-pane-note tnum">{after.note}</span>}
+              </div>
+            </div>
+          </div>
+        )}
 
         {isPending && demo.command && <CommandStrip command={demo.command} />}
       </div>

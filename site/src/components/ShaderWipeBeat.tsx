@@ -1,18 +1,27 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { COMPARE_LOOKS, LOOK_BY_ID, VANILLA_LOOK } from "../data/siteData";
 import { useStore } from "../lib/store";
-import { IconGrab } from "./Icons";
+import { LazyVideo } from "./LazyVideo";
+import { SplitCompare, type SplitLayer, type SplitMedia } from "./SplitCompare";
 
 type ShaderMode = "compare" | "drawer";
+
+const VANILLA_PANE: SplitMedia = {
+  src: VANILLA_LOOK.src,
+  alt: "Vanilla Minecraft 26.1.2 sunset courtyard",
+};
+
+const DRAWER_VIDEO_SRC = "/media/bloodstream-drawer-loop.webm";
+const DRAWER_POSTER_SRC = "/media/bloodstream-drawer-loop-poster.webp";
+const DRAWER_ALT =
+  "Bloodstream in-game drawer displaying Off plus 30 built-in grading presets beside the standalone vanilla 26.1.2 sunset courtyard";
 
 export function ShaderWipeBeat() {
   const { stageMode, setStageMode, compareLook, setCompareLook } = useStore();
   const [mode, setMode] = useState<ShaderMode>("compare");
-  const [split, setSplit] = useState(50);
-  const [dragging, setDragging] = useState(false);
+  const [drawerMounted, setDrawerMounted] = useState(false);
 
   const rootRef = useRef<HTMLDivElement | null>(null);
-  const wipeRef = useRef<HTMLDivElement | null>(null);
   const prevStageModeRef = useRef(stageMode);
 
   useEffect(() => {
@@ -24,52 +33,21 @@ export function ShaderWipeBeat() {
     prevStageModeRef.current = stageMode;
   }, [stageMode, setStageMode]);
 
-  const updateSplit = useCallback((clientX: number) => {
-    const el = wipeRef.current;
-    if (!el) return;
-    const rect = el.getBoundingClientRect();
-    const pct = ((clientX - rect.left) / Math.max(1, rect.width)) * 100;
-    setSplit(Math.max(4, Math.min(96, pct)));
-  }, []);
-
-  const onPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (mode !== "compare") return;
-    e.currentTarget.setPointerCapture(e.pointerId);
-    setDragging(true);
-    updateSplit(e.clientX);
-  };
-
-  const onPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!dragging || mode !== "compare") return;
-    updateSplit(e.clientX);
-  };
-
-  const onPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!dragging) return;
-    try {
-      e.currentTarget.releasePointerCapture(e.pointerId);
-    } catch {
-      // Already released
+  useEffect(() => {
+    if (mode === "drawer" && !drawerMounted) {
+      setDrawerMounted(true);
     }
-    setDragging(false);
-  };
+  }, [mode, drawerMounted]);
 
-  const onKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
-    if (mode !== "compare") return;
-    if (e.key === "ArrowLeft" || e.key === "[") {
-      e.preventDefault();
-      setSplit((s) => Math.max(4, s - (e.shiftKey ? 10 : 4)));
-    } else if (e.key === "ArrowRight" || e.key === "]") {
-      e.preventDefault();
-      setSplit((s) => Math.min(96, s + (e.shiftKey ? 10 : 4)));
-    } else if (e.key === "Home") {
-      e.preventDefault();
-      setSplit(4);
-    } else if (e.key === "End") {
-      e.preventDefault();
-      setSplit(96);
-    }
-  };
+  const rightLayers = useMemo<SplitLayer[]>(
+    () =>
+      COMPARE_LOOKS.map((look) => ({
+        id: look.id,
+        src: look.src,
+        alt: `Minecraft 26.1.2 sunset courtyard with the ${look.name} built-in UBO grading preset`,
+      })),
+    []
+  );
 
   const isCompare = mode === "compare";
   const right = LOOK_BY_ID[compareLook] ?? COMPARE_LOOKS[0];
@@ -124,85 +102,52 @@ export function ShaderWipeBeat() {
 
       <div className="stage-frame">
         <div className="media-stack">
-          <div
-            ref={wipeRef}
-            className={`media-layer shader-wipe ${isCompare ? "" : "is-hidden"}`}
-            role="slider"
-            tabIndex={isCompare ? 0 : -1}
-            aria-hidden={!isCompare || undefined}
-            aria-label={`Compare ${VANILLA_LOOK.name} and ${right.name} grading preset. Drag or press arrow keys.`}
-            aria-valuemin={4}
-            aria-valuemax={96}
-            aria-valuenow={Math.round(split)}
-            onPointerDown={onPointerDown}
-            onPointerMove={onPointerMove}
-            onPointerUp={onPointerUp}
-            onPointerCancel={onPointerUp}
-            onKeyDown={onKeyDown}
-          >
-            <img
-              className="stage-media"
-              src={VANILLA_LOOK.src}
-              alt="Vanilla Minecraft 26.1.2 sunset courtyard"
-              width={1280}
-              height={720}
-              loading="lazy"
-              decoding="async"
-              draggable={false}
-            />
-            <div className="stage-overlay" style={{ clipPath: `inset(0 0 0 ${split}%)` }}>
-              {COMPARE_LOOKS.map((look) => {
-                const isActive = look.id === right.id;
-                return (
-                  <img
-                    key={look.id}
-                    className={`stage-media shader-layer ${isActive ? "is-active" : ""}`}
-                    src={look.src}
-                    alt={`Minecraft 26.1.2 sunset courtyard with ${look.name} built-in LDR grading preset`}
-                    aria-hidden={!isActive || undefined}
-                    width={1280}
-                    height={720}
-                    loading="lazy"
-                    decoding="async"
-                    draggable={false}
-                  />
-                );
-              })}
-            </div>
-
-            <div className="stage-divider" style={{ left: `${split}%` }} aria-hidden="true">
-              <div className="stage-handle">
-                <IconGrab size={12} />
-              </div>
-            </div>
-
-            <span className="stage-label is-left">{VANILLA_LOOK.name}</span>
-            <span className="stage-label is-right">{right.name} (preset)</span>
-          </div>
+          <SplitCompare
+            className={`media-layer ${isCompare ? "" : "is-hidden"}`}
+            active={isCompare}
+            left={VANILLA_PANE}
+            rightLayers={rightLayers}
+            activeRightId={right.id}
+            leftLabel={VANILLA_LOOK.name}
+            rightLabel={`${right.name} · UBO preset`}
+            ariaLabel={`Compare ${VANILLA_LOOK.name} and ${right.name} built-in grading preset. Drag or press arrow keys.`}
+          />
 
           <div
             className={`media-layer ${isCompare ? "is-hidden" : ""}`}
             aria-hidden={isCompare || undefined}
           >
-            <img
-              className="stage-media"
-              src="/media/standalone-drawer.webp"
-              alt="Bloodstream in-game drawer displaying Off plus 30 built-in grading presets beside the sunset courtyard"
-              width={1280}
-              height={720}
-              loading="lazy"
-              decoding="async"
-            />
+            {drawerMounted ? (
+              <LazyVideo
+                className="stage-media"
+                src={DRAWER_VIDEO_SRC}
+                poster={DRAWER_POSTER_SRC}
+                width={1280}
+                height={720}
+                active={!isCompare}
+                ariaLabel={DRAWER_ALT}
+              />
+            ) : (
+              <img
+                className="stage-media"
+                src={DRAWER_POSTER_SRC}
+                alt={DRAWER_ALT}
+                width={1280}
+                height={720}
+                loading="lazy"
+                decoding="async"
+              />
+            )}
           </div>
         </div>
       </div>
 
       <div className="hero-caption-stack">
         <p className={`hero-caption ${isCompare ? "" : "is-hidden"}`} aria-hidden={!isCompare || undefined}>
-          Single-pass LDR post-process grading presets on standalone vanilla Minecraft 26.1.2. Drag divider or use arrow keys.
+          Instant-swap 28-float UBO color-grading presets on standalone vanilla Minecraft 26.1.2. Drag the divider or use arrow keys.
         </p>
         <p className={`hero-caption ${!isCompare ? "" : "is-hidden"}`} aria-hidden={isCompare || undefined}>
-          In-game drawer prototype listing Off plus 30 built-in grading presets (not loaded third-party .zip shaderpacks).
+          Press B in-game to open the Bloodstream drawer and cycle Off plus 30 built-in grading presets on standalone vanilla 26.1.2.
         </p>
       </div>
     </div>

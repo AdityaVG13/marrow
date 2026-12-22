@@ -1,0 +1,2020 @@
+package com.marrow.hostcore;
+
+import java.io.ByteArrayOutputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.lang.reflect.Array;
+import java.lang.reflect.Field;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Paths;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Base64;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
+import static com.marrow.hostcore.ClassFilePatcherV2.ACC_FINAL;
+import static com.marrow.hostcore.ClassFilePatcherV2.ACC_INTERFACE;
+import static com.marrow.hostcore.ClassFilePatcherV2.ACC_PRIVATE;
+import static com.marrow.hostcore.ClassFilePatcherV2.ACC_PUBLIC;
+import static com.marrow.hostcore.ClassFilePatcherV2.ACC_STATIC;
+import static com.marrow.hostcore.ClassFilePatcherV2.ACC_SYNTHETIC;
+import static com.marrow.hostcore.ClassFilePatcherV2.ACC_TRANSIENT;
+import static com.marrow.hostcore.ClassFilePatcherV2.ACC_VOLATILE;
+import static com.marrow.hostcore.ClassFilePatcherV2.Arg;
+import static com.marrow.hostcore.ClassFilePatcherV2.Arg.ILOAD_0;
+import static com.marrow.hostcore.ClassFilePatcherV2.Arg.aload;
+import static com.marrow.hostcore.ClassFilePatcherV2.Arg.dload;
+import static com.marrow.hostcore.ClassFilePatcherV2.Arg.fload;
+import static com.marrow.hostcore.ClassFilePatcherV2.Arg.iload;
+import static com.marrow.hostcore.ClassFilePatcherV2.Arg.intConst;
+import static com.marrow.hostcore.ClassFilePatcherV2.Arg.lload;
+import static com.marrow.hostcore.ClassFilePatcherV2.InjectField;
+import static com.marrow.hostcore.ClassFilePatcherV2.MethodHook;
+import com.marrow.hostcore.McptPatchReader.PatchEntry;
+import com.marrow.hostcore.McptPatchReader.PatchKind;
+import com.marrow.hostcore.McptPatchReader.PatchTable;
+
+/**
+ * Pure Java 8 standalone test suite for {@link ClassFilePatcherV2} and
+ * {@link McptPatchReader}. On JDK 24+, also invokes {@code java.lang.classfile.ClassFile#verify}
+ * reflectively with a resolver backed by this test classloader.
+ */
+public final class PatcherV2Test {
+    private static final int MC_1_7_10 = 10710;
+    private static final int MC_1_21_1 = 12101;
+    private static final int MC_26_1_2 = 260102;
+
+    // Exact 3261-byte MCPT1 v1 table emitted by packages/core/patch.vessel_aot_patch_set().
+    private static final String VESSEL_MCPT_B64 =
+        "VFBDTQEAAAAMAAAApQkAAAAAAADb5FJpAAAAACsAAAArAAAAEgAAAD0AAABWAAAAkwAAAB4AAACxAAAADQAAAL4AAABPAAAARS8A"
+        +         "AEUvAAAAADQAAQAAAA0BAAA0AAAAQQEAAAgAAABJAQAAYwEAAKwCAAAfAAAAywIAAA8AAADaAgAAJgAAAEUvAABFLwAAZABEAAQA"
+        +         "AAAAAwAAOQAAADkDAAALAAAARAMAAGcAAACTAAAAHgAAALEAAAANAAAAqwMAADoAAAAG+AMABvgDAAAANAABAAAA5QMAADYAAABB"
+        +         "AQAACAAAABsEAADMAQAArAIAAB8AAADLAgAADwAAANoCAAAmAAAABvgDAAb4AwBkAEYABAAAAOcFAAAlAAAADAYAAAoAAAAWBgAA"
+        +         "LwAAAKwCAAAfAAAARQYAABMAAABYBgAAFAAAAAb4AwAG+AMAMgADAAUAAADnBQAAJQAAAGwGAAAQAAAAfAYAAEAAAACsAgAAHwAA"
+        +         "ALwGAAANAAAAyQYAACMAAABFLwAARS8AADIAIgAFAAAA7AYAACUAAAARBwAAFQAAACYHAAASAAAArAIAAB8AAAA4BwAAFQAAAE0H"
+        +         "AAA4AAAARS8AAAb4AwBkAAQABgAAAIUHAAA2AAAAEQcAABUAAAAmBwAAEgAAAKwCAAAfAAAAuwcAABoAAABNBwAAOAAAAEUvAAAG"
+        +         "+AMAZAAEAAYAAADVBwAAMQAAAAYIAAATAAAAGQgAABcAAACsAgAAHwAAADAIAAAcAAAATAgAACkAAAAG+AMABvgDAGQAMQADAAAA"
+        +         "1QcAADEAAAB1CAAAEgAAAIcIAAASAAAArAIAAB8AAACZCAAAGAAAALEIAAAkAAAARS8AAEUvAABkADAAAwAAANUIAAAmAAAA+wgA"
+        +         "AAYAAAABCQAANAAAAKwCAAAfAAAANQkAABAAAADaAgAAJgAAAEUvAAAG+AMAZAACAAQAAABFCQAAKgAAAG8JAAAIAAAAdwkAAC4A"
+        +         "AACsAgAAHwAAADUJAAAQAAAA2gIAACYAAABFLwAABvgDAGQAAAAEAAAAbmV0L21pbmVjcmFmdC9jbGllbnQvcmVuZGVyZXIvTGV2"
+        +         "ZWxSZW5kZXJlcnJlbmRlclNlY3Rpb25MYXllcihMbmV0L21pbmVjcmFmdC9jbGllbnQvcmVuZGVyZXIvUmVuZGVyVHlwZTtERERM"
+        +         "b3JnL2pvbWwvTWF0cml4NGY7TG9yZy9qb21sL01hdHJpeDRmOylWY29tL21hcnJvdy9icmlkZ2UvTWFycm93QnJpZGdlb25UZXJy"
+        +         "YWluRHJhdyhMamF2YS9sYW5nL09iamVjdDtMamF2YS9sYW5nL09iamVjdDtERERMamF2YS9sYW5nL09iamVjdDtMamF2YS9sYW5n"
+        +         "L09iamVjdDtJKVpuZXQvbWluZWNyYWZ0L2NsaWVudC9yZW5kZXJlci9ibG9jay9tb2RlbC9GYWNlQmFrZXJ5YmFrZVF1YWQoTG9y"
+        +         "Zy9qb21sL1ZlY3RvcjNmO0xvcmcvam9tbC9WZWN0b3IzZjtMbmV0L21pbmVjcmFmdC9jbGllbnQvcmVuZGVyZXIvYmxvY2svbW9k"
+        +         "ZWwvQmxvY2tFbGVtZW50RmFjZTtMbmV0L21pbmVjcmFmdC9jbGllbnQvcmVuZGVyZXIvdGV4dHVyZS9UZXh0dXJlQXRsYXNTcHJp"
+        +         "dGU7TG5ldC9taW5lY3JhZnQvY29yZS9EaXJlY3Rpb247TG5ldC9taW5lY3JhZnQvY2xpZW50L3Jlc291cmNlcy9tb2RlbC9Nb2Rl"
+        +         "bFN0YXRlO0xuZXQvbWluZWNyYWZ0L2NsaWVudC9yZW5kZXJlci9ibG9jay9tb2RlbC9CbG9ja0VsZW1lbnRSb3RhdGlvbjtaKUxu"
+        +         "ZXQvbWluZWNyYWZ0L2NsaWVudC9yZW5kZXJlci9ibG9jay9tb2RlbC9CYWtlZFF1YWQ7Y29tL21hcnJvdy9icmlkZ2UvVmVzc2Vs"
+        +         "UnVudGltZWludGVybkJha2VkUXVhZChMamF2YS9sYW5nL09iamVjdDspTGphdmEvbGFuZy9PYmplY3Q7bmV0L21pbmVjcmFmdC9j"
+        +         "bGllbnQvcmVuZGVyZXIvY2h1bmsvQ2h1bmtTZWN0aW9uc1RvUmVuZGVycmVuZGVyR3JvdXAoTG5ldC9taW5lY3JhZnQvY2xpZW50"
+        +         "L3JlbmRlcmVyL2NodW5rL0NodW5rU2VjdGlvbkxheWVyR3JvdXA7TGNvbS9tb2phbmcvYmxhemUzZC90ZXh0dXJlcy9HcHVTYW1w"
+        +         "bGVyOylWKExqYXZhL2xhbmcvT2JqZWN0O0xqYXZhL2xhbmcvT2JqZWN0O0xqYXZhL2xhbmcvT2JqZWN0O0kpWm5ldC9taW5lY3Jh"
+        +         "ZnQvY2xpZW50L3Jlc291cmNlcy9tb2RlbC9jdWJvaWQvRmFjZUJha2VyeShMbmV0L21pbmVjcmFmdC9jbGllbnQvcmVzb3VyY2Vz"
+        +         "L21vZGVsL01vZGVsQmFrZXIkSW50ZXJuZXI7TG9yZy9qb21sL1ZlY3RvcjNmYztMb3JnL2pvbWwvVmVjdG9yM2ZjO0xuZXQvbWlu"
+        +         "ZWNyYWZ0L2NsaWVudC9yZXNvdXJjZXMvbW9kZWwvY3Vib2lkL0N1Ym9pZEZhY2UkVVZzO0xjb20vbW9qYW5nL21hdGgvUXVhZHJh"
+        +         "bnQ7TG5ldC9taW5lY3JhZnQvY2xpZW50L3Jlc291cmNlcy9tb2RlbC9nZW9tZXRyeS9CYWtlZFF1YWQkTWF0ZXJpYWxJbmZvO0xu"
+        +         "ZXQvbWluZWNyYWZ0L2NvcmUvRGlyZWN0aW9uO0xuZXQvbWluZWNyYWZ0L2NsaWVudC9yZW5kZXJlci9ibG9jay9kaXNwYXRjaC9N"
+        +         "b2RlbFN0YXRlO0xuZXQvbWluZWNyYWZ0L2NsaWVudC9yZXNvdXJjZXMvbW9kZWwvY3Vib2lkL0N1Ym9pZFJvdGF0aW9uOylMbmV0"
+        +         "L21pbmVjcmFmdC9jbGllbnQvcmVzb3VyY2VzL21vZGVsL2dlb21ldHJ5L0Jha2VkUXVhZDtuZXQvbWluZWNyYWZ0L3V0aWwvZGF0"
+        +         "YWZpeC9EYXRhRml4ZXJzREFUQV9GSVhFUkxjb20vbW9qYW5nL2RhdGFmaXhlcnMvRGF0YUZpeGVyQnVpbGRlciRSZXN1bHQ7bGF6"
+        +         "eURhdGFGaXhlclJlc3VsdCgpTGphdmEvbGFuZy9PYmplY3Q7Y3JlYXRlRml4ZXJVcHBlcihMamF2YS91dGlsL1NldDspTGNvbS9t"
+        +         "b2phbmcvZGF0YWZpeGVycy9EYXRhRml4ZXJCdWlsZGVyJFJlc3VsdDtsYXp5RGF0YUZpeGVyKExqYXZhL3V0aWwvU2V0OylMamF2"
+        +         "YS9sYW5nL09iamVjdDtuZXQvbWluZWNyYWZ0L3dvcmxkL2VudGl0eS9FbnRpdHlUeXBlbWFycm93JGNhY2hlZFJlbmRlcmVyTGph"
+        +         "dmEvbGFuZy9PYmplY3Q7cmVzb2x2ZUVudGl0eVJlbmRlcmVyKExqYXZhL2xhbmcvT2JqZWN0O0xqYXZhL2xhbmcvT2JqZWN0OylM"
+        +         "amF2YS9sYW5nL09iamVjdDtuZXQvbWluZWNyYWZ0L3dvcmxkL2xldmVsL2Jsb2NrL2VudGl0eS9CbG9ja0VudGl0eVR5cGVyZXNv"
+        +         "bHZlQmxvY2tFbnRpdHlSZW5kZXJlcm5ldC9taW5lY3JhZnQvd29ybGQvbGV2ZWwvYmxvY2svc3RhdGUvU3RhdGVIb2xkZXJpbml0"
+        +         "aWFsaXplTmVpZ2hib3JzKFtbTGphdmEvbGFuZy9PYmplY3Q7KVZpbnN0YWxsQ29tcGFjdE5laWdoYm9yTWF0cml4KExqYXZhL2xh"
+        +         "bmcvT2JqZWN0O1tbTGphdmEvbGFuZy9PYmplY3Q7KVZwb3B1bGF0ZU5laWdoYm91cnMoTGphdmEvdXRpbC9NYXA7KVZpbnN0YWxs"
+        +         "Q29tcGFjdE5laWdoYm91cnMoTGphdmEvbGFuZy9PYmplY3Q7TGphdmEvdXRpbC9NYXA7KVZuZXQvbWluZWNyYWZ0L3dvcmxkL3Bo"
+        +         "eXMvc2hhcGVzL1NoYXBlc2NyZWF0ZShEREREREQpTG5ldC9taW5lY3JhZnQvd29ybGQvcGh5cy9zaGFwZXMvVm94ZWxTaGFwZTtp"
+        +         "bnRlcm5Wb3hlbFNoYXBlbmV0L21pbmVjcmFmdC93b3JsZC9waHlzL3NoYXBlcy9Wb3hlbFNoYXBlb3B0aW1pemUoKUxuZXQvbWlu"
+        +         "ZWNyYWZ0L3dvcmxkL3BoeXMvc2hhcGVzL1ZveGVsU2hhcGU7";
+
+    private static final String SINK = Sink.class.getName().replace('.', '/');
+    private static final String HOOKS = RedirectHelpers.class.getName().replace('.', '/');
+
+    private static int passed;
+    private static int failed;
+    private static int verifiedCount;
+    private static Verifier25 verifier25;
+
+    private PatcherV2Test() {}
+
+    public static void main(String[] args) throws Exception {
+        verifier25 = Verifier25.create();
+        byte[] liveVessel = args.length >= 1 ? Files.readAllBytes(Paths.get(args[0])) : null;
+        boolean assertGolden = args.length >= 2 && "--assert-golden".equals(args[1]);
+
+        testInvalidPatchInputs();
+        testFix1PcZeroLoopAndTables();
+        testFix2HeadVetoStackMapAtZero();
+        testFix3FramelessMajor50();
+        testFix4PinnedParamsAndWideLocals();
+        testCombinedHeadVetoAndPinnedAtZero();
+        testConstArgsAndConstructorPin();
+        testInjectField();
+        testTailHookAndReturns();
+        testRedirectInvoke();
+        testSwitchesAfterInvokeAndSipush();
+        testMcptReaderVesselAndTamper(liveVessel, assertGolden);
+        testMcptReaderEdgeCases();
+
+        System.out.println("[PatcherV2Test] passed=" + passed + " failed=" + failed
+            + " classFileVerified=" + verifiedCount
+            + (verifier25 != null ? " (JDK 24+ verifier active)" : " (JDK < 24 verifier skipped)"));
+        if (failed != 0) {
+            System.exit(1);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Helpers / hooks invoked by patched classes
+    // -------------------------------------------------------------------------
+
+    public static final class Sink {
+        public static int headCount;
+        public static int bodyCount;
+        public static int tailCount;
+        public static int vetoCount;
+        public static int beforeInvokeCount;
+        public static int loopRemaining;
+        public static boolean vetoFirst;
+        public static boolean vetoSecond;
+        public static boolean throwInHead;
+        public static final StringBuilder LOG = new StringBuilder();
+        public static int lastI0;
+        public static long lastL1;
+        public static double lastD3;
+        public static float lastF5;
+        public static int lastI6;
+        public static Object lastO7;
+
+        public static void reset() {
+            headCount = 0;
+            bodyCount = 0;
+            tailCount = 0;
+            vetoCount = 0;
+            beforeInvokeCount = 0;
+            loopRemaining = 0;
+            vetoFirst = false;
+            vetoSecond = false;
+            throwInHead = false;
+            LOG.setLength(0);
+            lastI0 = 0;
+            lastL1 = 0L;
+            lastD3 = 0.0d;
+            lastF5 = 0.0f;
+            lastI6 = 0;
+            lastO7 = null;
+        }
+
+        public static void onHead() {
+            headCount++;
+            LOG.append("H;");
+            if (throwInHead) {
+                throw new IllegalStateException("head-boom");
+            }
+        }
+
+        public static void onHeadTag(int tag) {
+            headCount++;
+            LOG.append("H").append(tag).append(";");
+        }
+
+        public static boolean onVeto1() {
+            vetoCount++;
+            LOG.append("V1;");
+            return vetoFirst;
+        }
+
+        public static boolean onVeto2() {
+            vetoCount++;
+            LOG.append("V2;");
+            return vetoSecond;
+        }
+
+        public static boolean onVetoMany(int a, int b, int c, int d, int e, int f, int g, int h,
+                int i, int j, int k, int l, int m, int n, int o, int p) {
+            vetoCount++;
+            LOG.append("VM=").append(a + p).append(";");
+            return vetoFirst;
+        }
+
+        public static boolean tickBody() {
+            bodyCount++;
+            return --loopRemaining > 0;
+        }
+
+        public static void onBeforeInvoke() {
+            beforeInvokeCount++;
+        }
+
+        public static void onTail(int tag) {
+            tailCount++;
+            LOG.append("T").append(tag).append(";");
+        }
+
+        public static double returnDouble() {
+            headCount++;
+            return 42.5d;
+        }
+
+        public static int returnInt() {
+            headCount++;
+            return 7;
+        }
+
+        public static void recordSix(int i0, long l1, double d3, float f5, int i6, Object o7) {
+            tailCount++;
+            lastI0 = i0;
+            lastL1 = l1;
+            lastD3 = d3;
+            lastF5 = f5;
+            lastI6 = i6;
+            lastO7 = o7;
+        }
+
+        public static void recordDoubleAndObj(double d3, Object o7) {
+            tailCount++;
+            lastD3 = d3;
+            lastO7 = o7;
+        }
+
+        public static void recordWideSlot(int v) {
+            tailCount++;
+            lastI0 = v;
+        }
+
+        public static void recordWideAll(long l, double d, float f, Object o) {
+            tailCount++;
+            lastL1 = l;
+            lastD3 = d;
+            lastF5 = f;
+            lastO7 = o;
+        }
+
+        public static void recordConsts(int a, int b, int c, int d, long e, float f, double g) {
+            headCount++;
+            lastI0 = a + b + c + d;
+            lastL1 = e;
+            lastF5 = f;
+            lastD3 = g;
+        }
+
+        public static void recordObj(Object o) {
+            tailCount++;
+            lastO7 = o;
+        }
+    }
+
+    public interface Greeter {
+        int score(String name, int bonus);
+    }
+
+    public static final class RealGreeter implements Greeter {
+        public final int base;
+
+        public RealGreeter(int base) {
+            this.base = base;
+        }
+
+        @Override
+        public int score(String name, int bonus) {
+            return base + name.length() + bonus;
+        }
+
+        public String format(int x) {
+            return "real:" + (base + x);
+        }
+
+        public String formatObj(int x) {
+            return "origObj:" + x;
+        }
+
+        public int[] makeArr(int n) {
+            return new int[] { n };
+        }
+
+        public static long combine(long a, double b) {
+            return a + (long) b;
+        }
+    }
+
+    public static final class RedirectHelpers {
+        public static String redirectFormat(Object self, int x) {
+            return "hooked:" + (((RealGreeter) self).base * 10 + x);
+        }
+
+        public static Object redirectFormatAsObject(Object self, int x) {
+            return "casted:" + (((RealGreeter) self).base + x);
+        }
+
+        public static Object redirectMakeArr(Object self, int n) {
+            return new int[] { ((RealGreeter) self).base, n * 2 };
+        }
+
+        public static int redirectScore(Object self, String name, int bonus) {
+            return 1000 + ((RealGreeter) self).base + name.length() * 2 + bonus;
+        }
+
+        public static long redirectCombine(long a, double b) {
+            return a * 3L - (long) b;
+        }
+    }
+
+    public static class EmptyBean {
+        public EmptyBean() {}
+    }
+
+    public interface SampleInterface {
+        int value();
+    }
+
+    public static final class TailTarget {
+        public static int multiBranch(int x) {
+            if (x < 0) {
+                return -1;
+            }
+            if (x == 0) {
+                return 0;
+            }
+            if (x > 10) {
+                return x * 2;
+            }
+            return x + 1;
+        }
+
+        public static long returnLong(long x) {
+            return x + 9L;
+        }
+
+        public static double returnDouble(double x) {
+            return x * 2.5d;
+        }
+
+        public static String returnRef(String s) {
+            return s == null ? "nil" : s + "!";
+        }
+
+        public static void throwsAlways() {
+            throw new IllegalArgumentException("no-tail");
+        }
+    }
+
+    public static final class RedirectCaller {
+        public static String callVirtual(RealGreeter g, int x) {
+            return g.format(x);
+        }
+
+        public static String callVirtualCast(RealGreeter g, int x) {
+            return g.formatObj(x).toUpperCase();
+        }
+
+        public static int callVirtualArrCast(RealGreeter g, int n) {
+            int[] arr = g.makeArr(n);
+            return arr[0] + arr[1];
+        }
+
+        public static long callStatic(long a, double b) {
+            return RealGreeter.combine(a, b);
+        }
+
+        public static int callInterfaceThenSwitch(Greeter g, String s, int bonus, int sel) {
+            int r = g.score(s, bonus);
+            switch (sel) {
+                case 0: return r + 1;
+                case 1: return r + 2;
+                case 2: return r + 3;
+                default: return r - 1;
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Tests
+    // -------------------------------------------------------------------------
+
+    private static void testInvalidPatchInputs() {
+        check(ClassFilePatcherV2.patch(null, Collections.<MethodHook>emptyList()) == null, "null class -> null");
+        check(ClassFilePatcherV2.patch(new byte[32], Collections.<MethodHook>emptyList()) == null, "empty hooks -> null");
+        expectIae("truncated class", new Runnable() {
+            @Override public void run() {
+                ClassFilePatcherV2.patch(new byte[10], Collections.singletonList(
+                    MethodHook.head("a", "()V", SINK, "onHead", "()V")));
+            }
+        });
+        expectIae("bad magic", new Runnable() {
+            @Override public void run() {
+                ClassFilePatcherV2.patch(new byte[32], Collections.singletonList(
+                    MethodHook.head("a", "()V", SINK, "onHead", "()V")));
+            }
+        });
+        expectIae("arg slot mismatch", new Runnable() {
+            @Override public void run() {
+                MethodHook.head("a", "()V", SINK, "onHead", "(J)V", intConst(1));
+            }
+        });
+        expectIae("HEAD_VETO helper void", new Runnable() {
+            @Override public void run() {
+                MethodHook.headVeto("a", "()Z", SINK, "onHead", "()V");
+            }
+        });
+        expectIae("HEAD_VETO returnTrueOnVeto on void", new Runnable() {
+            @Override public void run() {
+                MethodHook.headVeto("a", "()V", SINK, "onVeto1", "()Z", true);
+            }
+        });
+        expectIae("negative slot", new Runnable() {
+            @Override public void run() { iload(-1); }
+        });
+        expectIae("lload slot 65535", new Runnable() {
+            @Override public void run() { lload(65535); }
+        });
+    }
+
+    private static void testFix1PcZeroLoopAndTables() throws Exception {
+        // 1a. Tight while loop starting at PC 0:
+        //   0: iload_0
+        //   1: ifle 13 (+12)
+        //   4: iinc 1, 1
+        //   7: iinc 0, -1
+        //  10: goto 0 (-10)
+        //  13: iload_1
+        //  14: ireturn
+        String clsName = "com/marrow/hostcore/GenPcZeroLoop";
+        MiniClassBuilder cb = new MiniClassBuilder(52, clsName);
+        byte[] loopCode = new byte[] {
+            0x1A,                   // 0: iload_0
+            (byte) 0x9E, 0, 12,     // 1: ifle -> 13
+            (byte) 0x84, 1, 1,      // 4: iinc 1, 1
+            (byte) 0x84, 0, -1,     // 7: iinc 0, -1
+            (byte) 0xA7, -1, -10,   // 10: goto -> 0
+            0x1B,                   // 13: iload_1
+            (byte) 0xAC             // 14: ireturn
+        };
+        // StackMapTable: frame 0 at pc=0 (same_frame tag 0), frame 1 at pc=13 (delta=12, tag 12)
+        byte[] loopSmt = new byte[] { 0, 2, 0, 12 };
+        // LineNumberTable: pc=0 -> line 10, pc=13 -> line 12
+        byte[] loopLnt = new byte[] { 0, 2, 0, 0, 0, 10, 0, 13, 0, 12 };
+        // LocalVariableTable: slot 0 [0..15], slot 1 [0..15]
+        int nIdx = cb.cpUtf8("n");
+        int accIdx = cb.cpUtf8("acc");
+        int iDescIdx = cb.cpUtf8("I");
+        byte[] loopLvt = new byte[] {
+            0, 2,
+            0, 0, 0, 15, (byte) (nIdx >>> 8), (byte) nIdx, (byte) (iDescIdx >>> 8), (byte) iDescIdx, 0, 0,
+            0, 0, 0, 15, (byte) (accIdx >>> 8), (byte) accIdx, (byte) (iDescIdx >>> 8), (byte) iDescIdx, 0, 1
+        };
+        cb.addMethod(ACC_PUBLIC | ACC_STATIC, "loop", "(II)I", 1, 2, loopCode, null,
+            new String[] { "StackMapTable", "LineNumberTable", "LocalVariableTable" },
+            new byte[][] { loopSmt, loopLnt, loopLvt });
+
+        // 1b. Invoke-at-0 loop:
+        //   0: invokestatic Sink.tickBody()Z
+        //   3: ifne 0 (-3)
+        //   6: return
+        int tickRef = cb.cpMethodref(SINK, "tickBody", "()Z");
+        byte[] invLoopCode = new byte[] {
+            (byte) 0xB8, (byte) (tickRef >>> 8), (byte) tickRef,
+            (byte) 0x9A, -1, -3,
+            (byte) 0xB1
+        };
+        byte[] invLoopSmt = new byte[] { 0, 1, 0 };
+        cb.addMethod(ACC_PUBLIC | ACC_STATIC, "invLoop", "()V", 1, 0, invLoopCode, null,
+            new String[] { "StackMapTable" }, new byte[][] { invLoopSmt });
+
+        // 1c. Try at PC 0:
+        //   0: iload_0
+        //   1: ifeq 12 (+11)
+        //   4: new java/lang/RuntimeException
+        //   7: dup
+        //   8: invokespecial <init>()V
+        //  11: athrow
+        //  12: iconst_1
+        //  13: ireturn
+        //  14: astore_1
+        //  15: iconst_2
+        //  16: ireturn
+        int rteCls = cb.cpClass("java/lang/RuntimeException");
+        int rteInit = cb.cpMethodref("java/lang/RuntimeException", "<init>", "()V");
+        byte[] tryCode = new byte[] {
+            0x1A,
+            (byte) 0x99, 0, 11,
+            (byte) 0xBB, (byte) (rteCls >>> 8), (byte) rteCls,
+            0x59,
+            (byte) 0xB7, (byte) (rteInit >>> 8), (byte) rteInit,
+            (byte) 0xBF,
+            0x04,
+            (byte) 0xAC,
+            0x4C,
+            0x05,
+            (byte) 0xAC
+        };
+        int[][] tryEx = new int[][] { { 0, 14, 14, rteCls } };
+        byte[] trySmt = new byte[] {
+            0, 2,
+            12,
+            64 + 1, 7, (byte) (rteCls >>> 8), (byte) rteCls
+        };
+        cb.addMethod(ACC_PUBLIC | ACC_STATIC, "tryAtZero", "(Z)I", 2, 2, tryCode, tryEx,
+            new String[] { "StackMapTable" }, new byte[][] { trySmt });
+
+        // 1d. Single return at PC 0 with both HEAD and TAIL.
+        cb.addMethod(ACC_PUBLIC | ACC_STATIC, "justReturn", "()V", 0, 0, new byte[] { (byte) 0xB1 }, null, null, null);
+
+        byte[] orig = cb.toBytes();
+        verify25(orig, "GenPcZeroLoop orig");
+
+        List<MethodHook> hooks = Arrays.asList(
+            MethodHook.head("loop", "(II)I", SINK, "onHead", "()V"),
+            MethodHook.head("invLoop", "()V", SINK, "onHead", "()V"),
+            MethodHook.beforeInvoke("invLoop", "()V", SINK, "tickBody", "()Z", SINK, "onBeforeInvoke", "()V"),
+            MethodHook.head("tryAtZero", "(Z)I", SINK, "onHead", "()V"),
+            MethodHook.head("justReturn", "()V", SINK, "onHead", "()V"),
+            MethodHook.tail("justReturn", "()V", SINK, "onTail", "(I)V", intConst(9))
+        );
+        byte[] patched = ClassFilePatcherV2.patch(orig, hooks);
+        check(patched != null, "GenPcZeroLoop patched");
+        verify25(patched, "GenPcZeroLoop patched");
+
+        // Inspect remapped tables in patched "loop": HEAD is invokestatic onHead (3 bytes).
+        CodeInfo loopInfo = inspectCode(patched, "loop", "(II)I");
+        check(loopInfo.codeLen == 18, "loop newCodeLen == 18 (got " + loopInfo.codeLen + ")");
+        check(loopInfo.lntStartPcs.length == 2 && loopInfo.lntStartPcs[0] == 3 && loopInfo.lntStartPcs[1] == 16,
+            "LNT remapped 0->3, 13->16");
+        check(loopInfo.lvtRanges.length == 2
+                && loopInfo.lvtRanges[0][0] == 3 && loopInfo.lvtRanges[0][1] == 15
+                && loopInfo.lvtRanges[1][0] == 3 && loopInfo.lvtRanges[1][1] == 15,
+            "LVT remapped 0->3 with length 15");
+        CodeInfo tryInfo = inspectCode(patched, "tryAtZero", "(Z)I");
+        check(tryInfo.exStartPcs.length == 1 && tryInfo.exStartPcs[0] == 3,
+            "tryAtZero exception start_pc remapped 0->3 (got " + tryInfo.exStartPcs[0] + ")");
+
+        Class<?> loaded = defineIsolated(clsName.replace('/', '.'), patched);
+        Sink.reset();
+        int sum = ((Integer) loaded.getMethod("loop", int.class, int.class)
+            .invoke(null, Integer.valueOf(100), Integer.valueOf(0))).intValue();
+        check(sum == 100, "loop(100,0) == 100");
+        check(Sink.headCount == 1, "HEAD ran exactly 1 time across 100 iterations (got " + Sink.headCount + ")");
+
+        Sink.reset();
+        Sink.loopRemaining = 100;
+        loaded.getMethod("invLoop").invoke(null);
+        check(Sink.bodyCount == 100, "invLoop body ran 100 times");
+        check(Sink.headCount == 1, "invLoop HEAD ran 1 time (got " + Sink.headCount + ")");
+        check(Sink.beforeInvokeCount == 100, "invLoop BEFORE_INVOKE ran 100 times (got " + Sink.beforeInvokeCount + ")");
+
+        Sink.reset();
+        check(((Integer) loaded.getMethod("tryAtZero", boolean.class).invoke(null, Boolean.TRUE)).intValue() == 2,
+            "body throw caught inside tryAtZero");
+        Sink.reset();
+        Sink.throwInHead = true;
+        boolean headEscaped = false;
+        try {
+            loaded.getMethod("tryAtZero", boolean.class).invoke(null, Boolean.FALSE);
+        } catch (InvocationTargetException e) {
+            headEscaped = e.getCause() instanceof IllegalStateException
+                && "head-boom".equals(e.getCause().getMessage());
+        }
+        check(headEscaped, "HEAD throw escaped try block starting at original PC 0");
+
+        Sink.reset();
+        loaded.getMethod("justReturn").invoke(null);
+        check("H;T9;".equals(Sink.LOG.toString()), "justReturn trace == H;T9; (got " + Sink.LOG + ")");
+    }
+
+    private static void testFix2HeadVetoStackMapAtZero() throws Exception {
+        String clsName = "com/marrow/hostcore/GenHeadVetoZero";
+        MiniClassBuilder cb = new MiniClassBuilder(52, clsName);
+        int tickRef = cb.cpMethodref(SINK, "tickBody", "()Z");
+
+        // 2a. boolean method with same_frame at oldOffset == 0
+        byte[] boolLoop = new byte[] {
+            (byte) 0xB8, (byte) (tickRef >>> 8), (byte) tickRef,
+            (byte) 0x9A, -1, -3,
+            0x03, // iconst_0 (false)
+            (byte) 0xAC
+        };
+        cb.addMethod(ACC_PUBLIC | ACC_STATIC, "boolLoop", "()Z", 1, 0, boolLoop, null,
+            new String[] { "StackMapTable" }, new byte[][] { new byte[] { 0, 1, 0 } });
+
+        // 2b. void method with full_frame at oldOffset == 0
+        byte[] voidLoop = new byte[] {
+            (byte) 0xB8, (byte) (tickRef >>> 8), (byte) tickRef,
+            (byte) 0x9A, -1, -3,
+            (byte) 0xB1
+        };
+        // full_frame (255), delta=0, nLocals=1 (TOP), nStack=0 -> valid for (I)V where arg 0 is unused
+        byte[] fullAtZero = new byte[] { 0, 1, (byte) 255, 0, 0, 0, 1, 0, 0, 0 };
+        cb.addMethod(ACC_PUBLIC | ACC_STATIC, "voidLoop", "(I)V", 1, 1, voidLoop, null,
+            new String[] { "StackMapTable" }, new byte[][] { fullAtZero });
+
+        // 2c. chop_frame (250, k=1) at oldOffset == 0
+        byte[] chopAtZero = new byte[] { 0, 1, (byte) 250, 0, 0 };
+        cb.addMethod(ACC_PUBLIC | ACC_STATIC, "chopLoop", "(I)V", 1, 1, voidLoop, null,
+            new String[] { "StackMapTable" }, new byte[][] { chopAtZero });
+
+        // 2d. Long prologue (P > 63) forcing same_frame -> same_frame_extended at oldOffset == 0
+        cb.addMethod(ACC_PUBLIC | ACC_STATIC, "longPrologue", "()Z", 1, 0, boolLoop, null,
+            new String[] { "StackMapTable" }, new byte[][] { new byte[] { 0, 1, 0 } });
+
+        // 2e. Empty StackMapTable (numEntries == 0) + HEAD_VETO
+        cb.addMethod(ACC_PUBLIC | ACC_STATIC, "emptySmt", "()Z", 1, 0, new byte[] { 0x03, (byte) 0xAC }, null,
+            new String[] { "StackMapTable" }, new byte[][] { new byte[] { 0, 0 } });
+
+        // 2f. Straight-line major-52 method with NO StackMapTable + HEAD_VETO (must synthesize)
+        cb.addMethod(ACC_PUBLIC | ACC_STATIC, "straight52", "()J", 2, 0, new byte[] { 0x0A, (byte) 0xAD }, null,
+            null, null);
+
+        // 2g. HEAD_VETO on double method + HEAD returning double (pop2) on max_stack == 0
+        cb.addMethod(ACC_PUBLIC | ACC_STATIC, "retDouble", "()D", 2, 0, new byte[] { 0x0F, (byte) 0xAF }, null,
+            null, null);
+        cb.addMethod(ACC_PUBLIC | ACC_STATIC, "headPop2", "()V", 0, 0, new byte[] { (byte) 0xB1 }, null,
+            null, null);
+        cb.addMethod(ACC_PUBLIC | ACC_STATIC, "headPop1", "()V", 0, 0, new byte[] { (byte) 0xB1 }, null,
+            null, null);
+
+        byte[] orig = cb.toBytes();
+        verify25(orig, "GenHeadVetoZero orig");
+
+        Arg[] manyArgs = new Arg[16];
+        for (int i = 0; i < 16; i++) {
+            manyArgs[i] = intConst(100000 + i); // ldc (2-3 B) each -> > 40 B; pair with 2 hooks or use ldc
+        }
+        List<MethodHook> hooks = Arrays.asList(
+            MethodHook.headVeto("boolLoop", "()Z", SINK, "onVeto1", "()Z", true),
+            MethodHook.headVeto("voidLoop", "(I)V", SINK, "onVeto1", "()Z"),
+            MethodHook.headVeto("voidLoop", "(I)V", SINK, "onVeto2", "()Z"),
+            MethodHook.headVeto("chopLoop", "(I)V", SINK, "onVeto1", "()Z"),
+            MethodHook.head("chopLoop", "(I)V", SINK, "onHead", "()V"),
+            MethodHook.head("longPrologue", "()Z", SINK, "onHeadTag", "(I)V", intConst(1)),
+            MethodHook.head("longPrologue", "()Z", SINK, "onHeadTag", "(I)V", intConst(2)),
+            MethodHook.head("longPrologue", "()Z", SINK, "onHeadTag", "(I)V", intConst(3)),
+            MethodHook.head("longPrologue", "()Z", SINK, "onHeadTag", "(I)V", intConst(4)),
+            MethodHook.head("longPrologue", "()Z", SINK, "onHeadTag", "(I)V", intConst(5)),
+            MethodHook.head("longPrologue", "()Z", SINK, "onHeadTag", "(I)V", intConst(6)),
+            MethodHook.head("longPrologue", "()Z", SINK, "onHeadTag", "(I)V", intConst(7)),
+            MethodHook.headVeto("longPrologue", "()Z", SINK, "onVetoMany", "(IIIIIIIIIIIIIIII)Z", true, manyArgs),
+            MethodHook.headVeto("emptySmt", "()Z", SINK, "onVeto1", "()Z", true),
+            MethodHook.headVeto("straight52", "()J", SINK, "onVeto1", "()Z"),
+            MethodHook.headVeto("retDouble", "()D", SINK, "onVeto1", "()Z"),
+            MethodHook.head("headPop2", "()V", SINK, "returnDouble", "()D"),
+            MethodHook.head("headPop1", "()V", SINK, "returnInt", "()I")
+        );
+        byte[] patched = ClassFilePatcherV2.patch(orig, hooks);
+        check(patched != null, "GenHeadVetoZero patched");
+        verify25(patched, "GenHeadVetoZero patched");
+
+        // Coalescing check: boolLoop must have exactly 1 SMT frame (coalesced), not 2.
+        CodeInfo blInfo = inspectCode(patched, "boolLoop", "()Z");
+        check(blInfo.smtNumEntries == 1, "boolLoop SMT coalesced to 1 frame (got " + blInfo.smtNumEntries + ")");
+        // voidLoop: V1 frame (at 7) + coalesced V2/orig full_frame (at 14) -> 2 frames total.
+        CodeInfo vlInfo = inspectCode(patched, "(I)V", "voidLoop", true);
+        check(vlInfo.smtNumEntries == 2, "voidLoop SMT has 2 frames (got " + vlInfo.smtNumEntries + ")");
+        // chopLoop: V1 frame (at 7) + HEAD (at 7..10) + orig chop_frame (at 10) -> 2 frames total.
+        CodeInfo clInfo = inspectCode(patched, "chopLoop", "(I)V");
+        check(clInfo.smtNumEntries == 2, "chopLoop SMT has 2 frames (got " + clInfo.smtNumEntries + ")");
+        // longPrologue: prologue > 63 bytes, coalesced to 1 extended frame.
+        CodeInfo lpInfo = inspectCode(patched, "longPrologue", "()Z");
+        int lpPrologue = lpInfo.codeLen - boolLoop.length;
+        check(lpPrologue > 63, "longPrologue P > 63 (got " + lpPrologue + ")");
+        check(lpInfo.smtNumEntries == 1, "longPrologue SMT coalesced to 1 frame");
+        check(lpInfo.smtFirstTag == 251 && lpInfo.smtFirstDelta == lpPrologue,
+            "longPrologue promoted to same_frame_extended (tag=" + lpInfo.smtFirstTag + ", delta=" + lpInfo.smtFirstDelta + ")");
+        // straight52: synthetic SMT emitted.
+        CodeInfo s52Info = inspectCode(patched, "straight52", "()J");
+        check(s52Info.hasSmt && s52Info.smtNumEntries == 1, "straight52 synthesized 1-frame SMT");
+        // headPop2: max_stack bumped to >= 2.
+        CodeInfo hp2Info = inspectCode(patched, "headPop2", "()V");
+        check(hp2Info.maxStack >= 2, "headPop2 max_stack >= 2 (got " + hp2Info.maxStack + ")");
+
+        Class<?> loaded = defineIsolated(clsName.replace('/', '.'), patched);
+
+        Sink.reset();
+        Sink.vetoFirst = true;
+        check(Boolean.TRUE.equals(loaded.getMethod("boolLoop").invoke(null)), "boolLoop vetoed -> true");
+        check(Sink.bodyCount == 0 && Sink.vetoCount == 1, "boolLoop vetoed skips body");
+
+        Sink.reset();
+        Sink.loopRemaining = 100;
+        check(Boolean.FALSE.equals(loaded.getMethod("boolLoop").invoke(null)), "boolLoop unvetoed -> false");
+        check(Sink.bodyCount == 100 && Sink.vetoCount == 1, "boolLoop unvetoed runs body 100x, veto 1x");
+
+        Sink.reset();
+        Sink.vetoFirst = true;
+        loaded.getMethod("voidLoop", int.class).invoke(null, Integer.valueOf(7));
+        check("V1;".equals(Sink.LOG.toString()) && Sink.bodyCount == 0, "voidLoop veto1 stops before veto2");
+
+        Sink.reset();
+        Sink.vetoSecond = true;
+        loaded.getMethod("voidLoop", int.class).invoke(null, Integer.valueOf(7));
+        check("V1;V2;".equals(Sink.LOG.toString()) && Sink.bodyCount == 0, "voidLoop veto2 stops before body");
+
+        Sink.reset();
+        Sink.loopRemaining = 5;
+        loaded.getMethod("voidLoop", int.class).invoke(null, Integer.valueOf(7));
+        check("V1;V2;".equals(Sink.LOG.toString()) && Sink.bodyCount == 5, "voidLoop runs body 5x");
+
+        Sink.reset();
+        Sink.loopRemaining = 3;
+        loaded.getMethod("chopLoop", int.class).invoke(null, Integer.valueOf(0));
+        check("V1;H;".equals(Sink.LOG.toString()) && Sink.bodyCount == 3, "chopLoop trace");
+
+        Sink.reset();
+        Sink.loopRemaining = 2;
+        check(Boolean.FALSE.equals(loaded.getMethod("longPrologue").invoke(null)), "longPrologue unvetoed");
+        check(Sink.bodyCount == 2 && Sink.vetoCount == 1, "longPrologue ran body 2x");
+
+        Sink.reset();
+        Sink.vetoFirst = true;
+        check(Long.valueOf(0L).equals(loaded.getMethod("straight52").invoke(null)), "straight52 veto -> 0L");
+        check(Double.valueOf(0.0d).equals(loaded.getMethod("retDouble").invoke(null)), "retDouble veto -> 0.0");
+        Sink.vetoFirst = false;
+        check(Long.valueOf(1L).equals(loaded.getMethod("straight52").invoke(null)), "straight52 pass -> 1L");
+        check(Double.valueOf(1.0d).equals(loaded.getMethod("retDouble").invoke(null)), "retDouble pass -> 1.0");
+
+        Sink.reset();
+        loaded.getMethod("headPop2").invoke(null);
+        loaded.getMethod("headPop1").invoke(null);
+        check(Sink.headCount == 2, "headPop2 and headPop1 executed");
+    }
+
+    private static void testFix3FramelessMajor50() throws Exception {
+        String clsName = "com/marrow/hostcore/GenFrameless50";
+        MiniClassBuilder cb = new MiniClassBuilder(50, clsName);
+        int rteCls = cb.cpClass("java/lang/RuntimeException");
+        // Frameless major-50 method with internal branch + exception handler (NO StackMapTable).
+        //   0: iload_0
+        //   1: iflt 10 (+9)
+        //   4: iload_0
+        //   5: iconst_1
+        //   6: iadd
+        //   7: goto 11 (+4)
+        //  10: iconst_0
+        //  11: ireturn
+        //  12: pop
+        //  13: iconst_m1
+        //  14: ireturn
+        byte[] code = new byte[] {
+            0x1A,
+            (byte) 0x9B, 0, 9,
+            0x1A, 0x04, 0x60,
+            (byte) 0xA7, 0, 4,
+            0x03,
+            (byte) 0xAC,
+            0x57, 0x02, (byte) 0xAC
+        };
+        int[][] ex = new int[][] { { 0, 11, 12, rteCls } };
+        cb.addMethod(ACC_PUBLIC | ACC_STATIC, "branched", "(I)I", 2, 1, code, ex, null, null);
+
+        // Major-50 method that DOES have a StackMapTable at oldOffset == 0 -> must be remapped & coalesced.
+        byte[] loopCode = new byte[] {
+            0x1A,
+            (byte) 0x9E, 0, 9,
+            (byte) 0x84, 0, -1,
+            (byte) 0xA7, -1, -7,
+            0x03,
+            (byte) 0xAC
+        };
+        cb.addMethod(ACC_PUBLIC | ACC_STATIC, "withSmt", "(I)I", 1, 1, loopCode, null,
+            new String[] { "StackMapTable" }, new byte[][] { new byte[] { 0, 2, 0, 9 } });
+
+        byte[] orig = cb.toBytes();
+        byte[] patched = ClassFilePatcherV2.patch(orig, Arrays.asList(
+            MethodHook.headVeto("branched", "(I)I", SINK, "onVeto1", "()Z", true),
+            MethodHook.headVeto("withSmt", "(I)I", SINK, "onVeto1", "()Z", true)
+        ));
+        check(patched != null, "GenFrameless50 patched");
+
+        CodeInfo brInfo = inspectCode(patched, "branched", "(I)I");
+        check(!brInfo.hasSmt, "frameless major-50 method stays frameless after HEAD_VETO");
+        CodeInfo wsInfo = inspectCode(patched, "withSmt", "(I)I");
+        check(wsInfo.hasSmt && wsInfo.smtNumEntries == 2,
+            "major-50 method with existing SMT retains remapped coalesced SMT (got " + wsInfo.smtNumEntries + ")");
+
+        Class<?> loaded = defineIsolated(clsName.replace('/', '.'), patched);
+        Sink.reset();
+        Sink.vetoFirst = true;
+        check(((Integer) loaded.getMethod("branched", int.class).invoke(null, Integer.valueOf(5))).intValue() == 1,
+            "major-50 branched veto -> 1");
+        Sink.vetoFirst = false;
+        check(((Integer) loaded.getMethod("branched", int.class).invoke(null, Integer.valueOf(5))).intValue() == 6,
+            "major-50 branched(5) -> 6");
+        check(((Integer) loaded.getMethod("branched", int.class).invoke(null, Integer.valueOf(-3))).intValue() == 0,
+            "major-50 branched(-3) -> 0");
+        check(((Integer) loaded.getMethod("withSmt", int.class).invoke(null, Integer.valueOf(10))).intValue() == 0,
+            "major-50 withSmt(10) -> 0");
+        check(Sink.vetoCount == 4, "major-50 veto hook ran once per call");
+
+        // Also verify major-49 frameless class stays frameless and executes.
+        String cls49 = "com/marrow/hostcore/GenFrameless49";
+        MiniClassBuilder cb49 = new MiniClassBuilder(49, cls49);
+        int rteCls49 = cb49.cpClass("java/lang/RuntimeException");
+        int[][] ex49 = new int[][] { { 0, 11, 12, rteCls49 } };
+        cb49.addMethod(ACC_PUBLIC | ACC_STATIC, "branched", "(I)I", 2, 1, code, ex49, null, null);
+        byte[] patched49 = ClassFilePatcherV2.patch(cb49.toBytes(), Collections.singletonList(
+            MethodHook.headVeto("branched", "(I)I", SINK, "onVeto1", "()Z", true)));
+        check(patched49 != null && !inspectCode(patched49, "branched", "(I)I").hasSmt,
+            "frameless major-49 method stays frameless");
+        Class<?> loaded49 = defineIsolated(cls49.replace('/', '.'), patched49);
+        Sink.reset();
+        check(((Integer) loaded49.getMethod("branched", int.class).invoke(null, Integer.valueOf(4))).intValue() == 5,
+            "major-49 branched(4) -> 5");
+
+        // Major-50 class containing only framed withSmt verifies under strict JDK 24+ ClassFile.verify().
+        String cls50Framed = "com/marrow/hostcore/GenFramed50";
+        MiniClassBuilder cb50f = new MiniClassBuilder(50, cls50Framed);
+        cb50f.addMethod(ACC_PUBLIC | ACC_STATIC, "withSmt", "(I)I", 1, 1, loopCode, null,
+            new String[] { "StackMapTable" }, new byte[][] { new byte[] { 0, 2, 0, 9 } });
+        byte[] patched50f = ClassFilePatcherV2.patch(cb50f.toBytes(), Collections.singletonList(
+            MethodHook.headVeto("withSmt", "(I)I", SINK, "onVeto1", "()Z", true)));
+        check(patched50f != null, "GenFramed50 patched");
+        verify25(patched50f, "GenFramed50 v50");
+        byte[] strict51 = patched50f.clone();
+        strict51[6] = 0;
+        strict51[7] = 51;
+        verify25(strict51, "GenFramed50 strict v51");
+    }
+
+    private static void testFix4PinnedParamsAndWideLocals() throws Exception {
+        // 4a. Static method with 6 params:
+        //   (int a@0, long b@1..2, double c@3..4, float d@5, int e@6, Object f@7) -> int
+        //   ProGuard-style StackMapTable chops ALL 6 params down to [] at the return block!
+        //   Also max_stack is only 1 (just enough for iconst_1/iconst_0); TAIL pushes 8 stack slots
+        //   (1 + 2 + 2 + 1 + 1 + 1 = 8), so max_stack must grow to >= 9!
+        String clsName = "com/marrow/hostcore/GenSixParams";
+        MiniClassBuilder cb = new MiniClassBuilder(52, clsName);
+        byte[] sixCode = new byte[] {
+            0x1A,               // 0: iload_0
+            (byte) 0x99, 0, 5,  // 1: ifeq -> 6
+            0x04,               // 4: iconst_1
+            (byte) 0xAC,        // 5: ireturn
+            0x03,               // 6: iconst_0
+            (byte) 0xAC         // 7: ireturn
+        };
+        // full_frame at pc=6 with 0 locals (chopping int, long, double, float, int, Object!)
+        byte[] sixSmt = new byte[] { 0, 1, (byte) 255, 0, 6, 0, 0, 0, 0 };
+        cb.addMethod(ACC_PUBLIC | ACC_STATIC, "six", "(IJDFILjava/lang/String;)I", 1, 8, sixCode, null,
+            new String[] { "StackMapTable" }, new byte[][] { sixSmt });
+
+        // 4b. Method that overwrites slot 2 (second half of long b@1..2) via istore_2!
+        //   long b must NOT be pinned, while double c@3..4 and String f@7 MUST stay pinned!
+        byte[] halfWriteCode = new byte[] {
+            0x1A,               // 0: iload_0
+            (byte) 0x99, 0, 6,  // 1: ifeq -> 7
+            0x04,               // 4: iconst_1
+            0x3D,               // 5: istore_2 (clobbers upper half of long@1..2)
+            0x00,               // 6: nop
+            0x03,               // 7: iconst_0
+            (byte) 0xAC         // 8: ireturn
+        };
+        // full_frame at pc=7 with locals=[INTEGER@0, TOP@1, TOP@2] (long@1..2 killed, c@3..4 & f@7 chopped)
+        byte[] halfWriteSmt = new byte[] { 0, 1, (byte) 255, 0, 7, 0, 3, 1, 0, 0, 0, 0 };
+        cb.addMethod(ACC_PUBLIC | ACC_STATIC, "halfWrite", "(IJDFILjava/lang/String;)I", 1, 8, halfWriteCode, null,
+            new String[] { "StackMapTable" }, new byte[][] { halfWriteSmt });
+
+        // 4c. Method with wide local slot 300 initialized via `wide istore 300`, read by TAIL via `wide iload 300`.
+        byte[] wideCode = new byte[] {
+            0x10, 77,                       // 0: bipush 77
+            (byte) 0xC4, 0x36, 1, 44,       // 2: wide istore 300
+            (byte) 0xB1                     // 6: return
+        };
+        cb.addMethod(ACC_PUBLIC | ACC_STATIC, "wideLocal", "()V", 1, 301, wideCode, null, null, null);
+
+        // 4d. Chop_frame (k=3) leaving [INT, LONG, DOUBLE] while TAIL reads slot 7 (Object).
+        byte[] chopThreeSmt = new byte[] { 0, 1, (byte) 248, 0, 6 };
+        cb.addMethod(ACC_PUBLIC | ACC_STATIC, "chopThree", "(IJDFILjava/lang/String;)I", 1, 8, sixCode, null,
+            new String[] { "StackMapTable" }, new byte[][] { chopThreeSmt });
+
+        byte[] orig = cb.toBytes();
+        verify25(orig, "GenSixParams orig");
+
+        Arg[] autoArgs = Arg.argsForParams(true, "(IJDFILjava/lang/String;)I", false, true);
+        check(autoArgs.length == 6
+                && autoArgs[0].localSlot() == 0
+                && autoArgs[1].localSlot() == 1 && autoArgs[1].slotWidth() == 2
+                && autoArgs[2].localSlot() == 3 && autoArgs[2].slotWidth() == 2
+                && autoArgs[3].localSlot() == 5
+                && autoArgs[4].localSlot() == 6
+                && autoArgs[5].localSlot() == 7,
+            "argsForParams slots account for long/double");
+
+        Arg[] instArgs = Arg.argsForParams(false, "(JD)V", true, true);
+        check(instArgs.length == 3
+                && instArgs[0].localSlot() == 0
+                && instArgs[1].localSlot() == 1
+                && instArgs[2].localSlot() == 3,
+            "instance argsForParams includes this at 0");
+
+        check(ClassFilePatcherV2.descriptorParamSlots("(IJDFILjava/lang/String;)I") == 8, "param slots == 8");
+        check(ClassFilePatcherV2.descriptorReturnSlots("()J") == 2, "return J slots == 2");
+        check(ClassFilePatcherV2.descriptorReturnSlots("()D") == 2, "return D slots == 2");
+        check(ClassFilePatcherV2.descriptorReturnSlots("()V") == 0, "return V slots == 0");
+
+        byte[] patched = ClassFilePatcherV2.patch(orig, Arrays.asList(
+            MethodHook.tail("six", "(IJDFILjava/lang/String;)I", SINK, "recordSix",
+                "(IJDFILjava/lang/Object;)V", autoArgs),
+            MethodHook.tail("halfWrite", "(IJDFILjava/lang/String;)I", SINK, "recordDoubleAndObj",
+                "(DLjava/lang/Object;)V", dload(3), aload(7)),
+            MethodHook.tail("wideLocal", "()V", SINK, "recordWideSlot", "(I)V", iload(300)),
+            MethodHook.tail("chopThree", "(IJDFILjava/lang/String;)I", SINK, "recordSix",
+                "(IJDFILjava/lang/Object;)V", ILOAD_0, lload(1), dload(3), fload(5), iload(6), aload(7))
+        ));
+        check(patched != null, "GenSixParams patched");
+        verify25(patched, "GenSixParams patched");
+
+        CodeInfo sixInfo = inspectCode(patched, "six", "(IJDFILjava/lang/String;)I");
+        check(sixInfo.maxStack >= 9, "six max_stack bumped for wide args (got " + sixInfo.maxStack + ")");
+
+        Class<?> loaded = defineIsolated(clsName.replace('/', '.'), patched);
+        Method mSix = loaded.getMethod("six", int.class, long.class, double.class, float.class, int.class, String.class);
+        Sink.reset();
+        mSix.invoke(null, Integer.valueOf(0), Long.valueOf(1234567890123L), Double.valueOf(3.25d),
+            Float.valueOf(1.5f), Integer.valueOf(99), "hello-slot-7");
+        check(Sink.tailCount == 1
+                && Sink.lastI0 == 0
+                && Sink.lastL1 == 1234567890123L
+                && Sink.lastD3 == 3.25d
+                && Sink.lastF5 == 1.5f
+                && Sink.lastI6 == 99
+                && "hello-slot-7".equals(Sink.lastO7),
+            "six TAIL captured all 6 params including wide long/double and Object@7");
+
+        Method mHw = loaded.getMethod("halfWrite", int.class, long.class, double.class, float.class, int.class, String.class);
+        Sink.reset();
+        mHw.invoke(null, Integer.valueOf(1), Long.valueOf(999L), Double.valueOf(6.5d),
+            Float.valueOf(0.0f), Integer.valueOf(0), "kept-7");
+        check(Sink.tailCount == 1 && Sink.lastD3 == 6.5d && "kept-7".equals(Sink.lastO7),
+            "halfWrite kept double@3 and Object@7 pinned");
+
+        Sink.reset();
+        loaded.getMethod("wideLocal").invoke(null);
+        check(Sink.tailCount == 1 && Sink.lastI0 == 77, "wide iload 300 read 77");
+
+        Method mChop = loaded.getMethod("chopThree", int.class, long.class, double.class, float.class, int.class, String.class);
+        Sink.reset();
+        mChop.invoke(null, Integer.valueOf(0), Long.valueOf(-42L), Double.valueOf(-1.25d),
+            Float.valueOf(2.0f), Integer.valueOf(8), "chop-7");
+        check(Sink.tailCount == 1 && Sink.lastL1 == -42L && "chop-7".equals(Sink.lastO7),
+            "chopThree restored chopped float/int/Object@7");
+
+        // Verify wide encoding for slots >= 256 across all 5 load types and max_locals overflow.
+        check(iload(65535).localSlot() == 65535, "iload(65535) slot decoded");
+        check(lload(65534).localSlot() == 65534 && lload(65534).slotWidth() == 2, "lload(65534) decoded");
+        check(fload(512).localSlot() == 512, "fload(512) decoded");
+        check(dload(1024).localSlot() == 1024 && dload(1024).slotWidth() == 2, "dload(1024) decoded");
+        check(aload(4096).localSlot() == 4096, "aload(4096) decoded");
+
+        // Live wide load test for lload(300), dload(302), fload(304), aload(305).
+        String wideCls = "com/marrow/hostcore/GenWideAll";
+        MiniClassBuilder wcb = new MiniClassBuilder(52, wideCls);
+        int sIdx = wcb.cpString("wide-str");
+        byte[] wCode = new byte[] {
+            0x0A,                               // lconst_1
+            (byte) 0xC4, 0x37, 1, 44,           // wide lstore 300
+            0x0F,                               // dconst_1
+            (byte) 0xC4, 0x39, 1, 46,           // wide dstore 302
+            0x0D,                               // fconst_2
+            (byte) 0xC4, 0x38, 1, 48,           // wide fstore 304
+            0x12, (byte) sIdx,                  // ldc "wide-str"
+            (byte) 0xC4, 0x3A, 1, 49,           // wide astore 305
+            (byte) 0xB1                         // return
+        };
+        wcb.addMethod(ACC_PUBLIC | ACC_STATIC, "run", "()V", 2, 306, wCode, null, null, null);
+        byte[] wOrig = wcb.toBytes();
+        verify25(wOrig, "GenWideAll orig");
+        byte[] wPatched = ClassFilePatcherV2.patch(wOrig, Collections.singletonList(
+            MethodHook.tail("run", "()V", SINK, "recordWideAll", "(JDFLjava/lang/Object;)V",
+                lload(300), dload(302), fload(304), aload(305))));
+        check(wPatched != null, "GenWideAll patched");
+        verify25(wPatched, "GenWideAll patched");
+        Class<?> wLoaded = defineIsolated(wideCls.replace('/', '.'), wPatched);
+        Sink.reset();
+        wLoaded.getMethod("run").invoke(null);
+        check(Sink.tailCount == 1 && Sink.lastL1 == 1L && Sink.lastD3 == 1.0d
+                && Sink.lastF5 == 2.0f && "wide-str".equals(Sink.lastO7),
+            "wide lload/dload/fload/aload at slots 300..305 executed");
+
+        final byte[] wOrigRef = wOrig;
+        expectIae("max_locals overflow on iload(65535)", new Runnable() {
+            @Override public void run() {
+                ClassFilePatcherV2.patch(wOrigRef, Collections.singletonList(
+                    MethodHook.head("run", "()V", SINK, "onHeadTag", "(I)V", iload(65535))));
+            }
+        });
+    }
+
+    private static void testCombinedHeadVetoAndPinnedAtZero() throws Exception {
+        // Loop at PC 0 whose StackMapTable has a full_frame at oldOffset == 0 chopping all params,
+        // combined with HEAD_VETO AND TAIL reading double@1..2 and String@3!
+        String clsName = "com/marrow/hostcore/GenVetoAndPinZero";
+        MiniClassBuilder cb = new MiniClassBuilder(52, clsName);
+        int tickRef = cb.cpMethodref(SINK, "tickBody", "()Z");
+        byte[] code = new byte[] {
+            (byte) 0xB8, (byte) (tickRef >>> 8), (byte) tickRef,
+            (byte) 0x9A, -1, -3,
+            (byte) 0xB1
+        };
+        // full_frame at pc=0 with 0 locals
+        byte[] smt = new byte[] { 0, 1, (byte) 255, 0, 0, 0, 0, 0, 0 };
+        cb.addMethod(ACC_PUBLIC | ACC_STATIC, "run", "(IDLjava/lang/String;)V", 1, 4, code, null,
+            new String[] { "StackMapTable" }, new byte[][] { smt });
+        byte[] orig = cb.toBytes();
+        verify25(orig, "GenVetoAndPinZero orig");
+        byte[] patched = ClassFilePatcherV2.patch(orig, Arrays.asList(
+            MethodHook.headVeto("run", "(IDLjava/lang/String;)V", SINK, "onVeto1", "()Z"),
+            MethodHook.tail("run", "(IDLjava/lang/String;)V", SINK, "recordDoubleAndObj",
+                "(DLjava/lang/Object;)V", dload(1), aload(3))
+        ));
+        check(patched != null, "GenVetoAndPinZero patched");
+        verify25(patched, "GenVetoAndPinZero patched");
+        check(inspectCode(patched, "run", "(IDLjava/lang/String;)V").smtNumEntries == 1,
+            "GenVetoAndPinZero coalesced to 1 frame in preserving path");
+        Class<?> loaded = defineIsolated(clsName.replace('/', '.'), patched);
+        Method m = loaded.getMethod("run", int.class, double.class, String.class);
+        Sink.reset();
+        Sink.vetoFirst = true;
+        m.invoke(null, Integer.valueOf(1), Double.valueOf(9.5d), "pinned");
+        check(Sink.vetoCount == 1 && Sink.bodyCount == 0 && Sink.tailCount == 0, "vetoed skips body and tail");
+        Sink.reset();
+        Sink.loopRemaining = 10;
+        m.invoke(null, Integer.valueOf(1), Double.valueOf(9.5d), "pinned");
+        check(Sink.vetoCount == 1 && Sink.bodyCount == 10 && Sink.tailCount == 1
+                && Sink.lastD3 == 9.5d && "pinned".equals(Sink.lastO7),
+            "unvetoed ran loop 10x, veto 1x, tail restored double@1 and String@3");
+    }
+
+    private static void testConstArgsAndConstructorPin() throws Exception {
+        String clsName = "com/marrow/hostcore/GenConstsAndCtor";
+        MiniClassBuilder cb = new MiniClassBuilder(52, clsName);
+        int objInit = cb.cpMethodref("java/lang/Object", "<init>", "()V");
+        // <init>(String s): aload_0; invokespecial Object.<init>(); aload_1; ifnull 10; nop; return
+        byte[] ctorCode = new byte[] {
+            0x2A,
+            (byte) 0xB7, (byte) (objInit >>> 8), (byte) objInit,
+            0x2B,
+            (byte) 0xC6, 0, 4,
+            0x00,
+            (byte) 0xB1
+        };
+        // full_frame at pc=9 with locals=[Object(this)] (chops String@1)
+        int selfCls = cb.cpClass(clsName);
+        byte[] ctorSmt = new byte[] { 0, 1, (byte) 255, 0, 9, 0, 1, 7, (byte) (selfCls >>> 8), (byte) selfCls, 0, 0 };
+        cb.addMethod(ACC_PUBLIC, "<init>", "(Ljava/lang/String;)V", 1, 2, ctorCode, null,
+            new String[] { "StackMapTable" }, new byte[][] { ctorSmt });
+        cb.addMethod(ACC_PUBLIC | ACC_STATIC, "noop", "()V", 0, 0, new byte[] { (byte) 0xB1 }, null, null, null);
+        byte[] orig = cb.toBytes();
+        verify25(orig, "GenConstsAndCtor orig");
+
+        byte[] patched = ClassFilePatcherV2.patch(orig, Arrays.asList(
+            MethodHook.tail("<init>", "(Ljava/lang/String;)V", SINK, "recordObj", "(Ljava/lang/Object;)V", aload(1)),
+            MethodHook.head("noop", "()V", SINK, "recordConsts", "(IIIIJFD)V",
+                intConst(-1), intConst(100), intConst(10000), intConst(1000000),
+                Arg.longConst(123456789012345L), Arg.floatConst(3.5f), Arg.doubleConst(7.25d))
+        ));
+        check(patched != null, "GenConstsAndCtor patched");
+        verify25(patched, "GenConstsAndCtor patched");
+        Class<?> loaded = defineIsolated(clsName.replace('/', '.'), patched);
+        Sink.reset();
+        loaded.getConstructor(String.class).newInstance("ctor-arg");
+        check(Sink.tailCount == 1 && "ctor-arg".equals(Sink.lastO7), "<init> TAIL pinned slot 1 without touching slot 0");
+        loaded.getMethod("noop").invoke(null);
+        check(Sink.headCount == 1 && Sink.lastI0 == (-1 + 100 + 10000 + 1000000)
+                && Sink.lastL1 == 123456789012345L && Sink.lastF5 == 3.5f && Sink.lastD3 == 7.25d,
+            "all constant Arg encodings round-tripped");
+    }
+
+    private static void testInjectField() throws Exception {
+        byte[] orig = readClassBytes(EmptyBean.class);
+        List<InjectField> fields = Arrays.asList(
+            InjectField.synthetic("marrow$cachedRenderer", "Ljava/lang/Object;"),
+            InjectField.synthetic("marrow$cachedRenderer", "Ljava/lang/Object;"), // duplicate in same call
+            InjectField.syntheticStatic("marrow$epoch", "J"),
+            InjectField.of(ACC_PRIVATE | ACC_VOLATILE | ACC_TRANSIENT | ACC_SYNTHETIC, "marrow$state", "I")
+        );
+        byte[] patched = ClassFilePatcherV2.patch(orig, null, fields);
+        check(patched != null, "EmptyBean field injection returned bytes");
+        verify25(patched, "EmptyBean injected fields");
+
+        // Idempotent: second patch with same fields returns null.
+        byte[] second = ClassFilePatcherV2.patch(patched, null, Collections.singletonList(
+            InjectField.synthetic("marrow$cachedRenderer", "Ljava/lang/Object;")));
+        check(second == null, "InjectField is idempotent");
+
+        Class<?> loaded = defineIsolated(EmptyBean.class.getName(), patched);
+        Field cached = loaded.getField("marrow$cachedRenderer");
+        check(cached.isSynthetic() && Modifier.isPublic(cached.getModifiers()) && cached.getType() == Object.class,
+            "marrow$cachedRenderer is public synthetic Object");
+        Object inst = loaded.getConstructor().newInstance();
+        Object marker = new Object();
+        check(cached.get(inst) == null, "injected field initially null");
+        cached.set(inst, marker);
+        check(cached.get(inst) == marker, "injected field read/write round-trip");
+
+        Field epoch = loaded.getField("marrow$epoch");
+        check(Modifier.isStatic(epoch.getModifiers()) && epoch.getType() == long.class, "static long injected");
+        epoch.setLong(null, 42L);
+        check(epoch.getLong(null) == 42L, "static long round-trip");
+
+        Field state = loaded.getDeclaredField("marrow$state");
+        int mods = state.getModifiers();
+        check(Modifier.isPrivate(mods) && Modifier.isVolatile(mods) && Modifier.isTransient(mods) && state.isSynthetic(),
+            "private volatile transient synthetic int injected");
+
+        // Interface rejects non-public-static-final field.
+        final byte[] ifaceBytes = readClassBytes(SampleInterface.class);
+        expectIae("interface instance field", new Runnable() {
+            @Override public void run() {
+                ClassFilePatcherV2.patch(ifaceBytes, null, Collections.singletonList(
+                    InjectField.synthetic("bad", "Ljava/lang/Object;")));
+            }
+        });
+        byte[] ifaceOk = ClassFilePatcherV2.patch(ifaceBytes, null, Collections.singletonList(
+            InjectField.of(ACC_PUBLIC | ACC_STATIC | ACC_FINAL | ACC_SYNTHETIC, "marrow$tag", "Ljava/lang/Object;")));
+        check(ifaceOk != null, "interface public static final synthetic field accepted");
+        verify25(ifaceOk, "SampleInterface injected field");
+    }
+
+    private static void testTailHookAndReturns() throws Exception {
+        byte[] orig = readClassBytes(TailTarget.class);
+        byte[] patched = ClassFilePatcherV2.patch(orig, Arrays.asList(
+            MethodHook.tail("multiBranch", "(I)I", SINK, "onTail", "(I)V", intConst(1)),
+            MethodHook.tail("returnLong", "(J)J", SINK, "onTail", "(I)V", intConst(2)),
+            MethodHook.tail("returnDouble", "(D)D", SINK, "onTail", "(I)V", intConst(3)),
+            MethodHook.tail("returnRef", "(Ljava/lang/String;)Ljava/lang/String;", SINK, "onTail", "(I)V", intConst(4)),
+            MethodHook.tail("throwsAlways", "()V", SINK, "onTail", "(I)V", intConst(5))
+        ));
+        check(patched != null, "TailTarget patched");
+        verify25(patched, "TailTarget patched");
+
+        Class<?> loaded = defineIsolated(TailTarget.class.getName(), patched);
+        Method mb = loaded.getMethod("multiBranch", int.class);
+        Sink.reset();
+        check(((Integer) mb.invoke(null, Integer.valueOf(-5))).intValue() == -1, "multiBranch(-5)");
+        check(((Integer) mb.invoke(null, Integer.valueOf(0))).intValue() == 0, "multiBranch(0)");
+        check(((Integer) mb.invoke(null, Integer.valueOf(20))).intValue() == 40, "multiBranch(20)");
+        check(((Integer) mb.invoke(null, Integer.valueOf(3))).intValue() == 4, "multiBranch(3)");
+        check(Long.valueOf(19L).equals(loaded.getMethod("returnLong", long.class).invoke(null, Long.valueOf(10L))),
+            "returnLong");
+        check(Double.valueOf(5.0d).equals(loaded.getMethod("returnDouble", double.class).invoke(null, Double.valueOf(2.0d))),
+            "returnDouble");
+        check("ok!".equals(loaded.getMethod("returnRef", String.class).invoke(null, "ok")), "returnRef");
+        boolean threw = false;
+        try {
+            loaded.getMethod("throwsAlways").invoke(null);
+        } catch (InvocationTargetException e) {
+            threw = e.getCause() instanceof IllegalArgumentException;
+        }
+        check(threw, "throwsAlways threw");
+        check("T1;T1;T1;T1;T2;T3;T4;".equals(Sink.LOG.toString()),
+            "TAIL fired on every normal return, not on throw (got " + Sink.LOG + ")");
+    }
+
+    private static void testRedirectInvoke() throws Exception {
+        final byte[] orig = readClassBytes(RedirectCaller.class);
+        final String greeterIface = Greeter.class.getName().replace('.', '/');
+        final String realGreeter = RealGreeter.class.getName().replace('.', '/');
+
+        byte[] patched = ClassFilePatcherV2.patch(orig, Arrays.asList(
+            MethodHook.redirectInvoke("callVirtual", "(L" + realGreeter + ";I)Ljava/lang/String;",
+                realGreeter, "format", "(I)Ljava/lang/String;",
+                HOOKS, "redirectFormat", "(Ljava/lang/Object;I)Ljava/lang/String;"),
+            MethodHook.redirectInvoke("callVirtualCast", "(L" + realGreeter + ";I)Ljava/lang/String;",
+                realGreeter, "formatObj", "(I)Ljava/lang/String;",
+                HOOKS, "redirectFormatAsObject", "(Ljava/lang/Object;I)Ljava/lang/Object;"),
+            MethodHook.redirectInvoke("callVirtualArrCast", "(L" + realGreeter + ";I)I",
+                realGreeter, "makeArr", "(I)[I",
+                HOOKS, "redirectMakeArr", "(Ljava/lang/Object;I)Ljava/lang/Object;"),
+            MethodHook.redirectInvoke("callStatic", "(JD)J",
+                realGreeter, "combine", "(JD)J",
+                HOOKS, "redirectCombine", "(JD)J"),
+            MethodHook.redirectInvoke("callInterfaceThenSwitch", "(L" + greeterIface + ";Ljava/lang/String;II)I",
+                greeterIface, "score", "(Ljava/lang/String;I)I",
+                HOOKS, "redirectScore", "(Ljava/lang/Object;Ljava/lang/String;I)I")
+        ));
+        check(patched != null, "RedirectCaller patched");
+        verify25(patched, "RedirectCaller patched");
+
+        Class<?> loaded = defineIsolated(RedirectCaller.class.getName(), patched);
+        RealGreeter rg = new RealGreeter(4);
+        check("hooked:47".equals(loaded.getMethod("callVirtual", RealGreeter.class, int.class)
+            .invoke(null, rg, Integer.valueOf(7))), "invokevirtual redirected");
+        check("CASTED:11".equals(loaded.getMethod("callVirtualCast", RealGreeter.class, int.class)
+            .invoke(null, rg, Integer.valueOf(7))), "invokevirtual redirected with auto checkcast");
+        check(((Integer) loaded.getMethod("callVirtualArrCast", RealGreeter.class, int.class)
+            .invoke(null, rg, Integer.valueOf(6))).intValue() == 16,
+            "invokevirtual returning int[] redirected with auto array checkcast");
+        check(Long.valueOf(25L).equals(loaded.getMethod("callStatic", long.class, double.class)
+            .invoke(null, Long.valueOf(10L), Double.valueOf(5.0d))), "invokestatic redirected with wide args");
+        Method mIface = loaded.getMethod("callInterfaceThenSwitch", Greeter.class, String.class, int.class, int.class);
+        check(((Integer) mIface.invoke(null, rg, "abc", Integer.valueOf(5), Integer.valueOf(0))).intValue() == 1016,
+            "invokeinterface (5->3 B) redirected before tableswitch case 0");
+        check(((Integer) mIface.invoke(null, rg, "abc", Integer.valueOf(5), Integer.valueOf(2))).intValue() == 1018,
+            "invokeinterface (5->3 B) redirected before tableswitch case 2");
+
+        // Conflict and arity mismatch rejected cleanly.
+        expectIae("conflicting redirectInvoke", new Runnable() {
+            @Override public void run() {
+                ClassFilePatcherV2.patch(orig, Arrays.asList(
+                    MethodHook.redirectInvoke("callStatic", "(JD)J", realGreeter, "combine", "(JD)J",
+                        HOOKS, "redirectCombine", "(JD)J"),
+                    MethodHook.redirectInvoke("callStatic", "(JD)J", realGreeter, "combine", "(JD)J",
+                        HOOKS, "redirectCombine", "(JD)J")
+                ));
+            }
+        });
+        expectIae("redirectInvoke arity mismatch", new Runnable() {
+            @Override public void run() {
+                ClassFilePatcherV2.patch(orig, Collections.singletonList(
+                    MethodHook.redirectInvoke("callVirtual", "(L" + realGreeter + ";I)Ljava/lang/String;",
+                        realGreeter, "format", "(I)Ljava/lang/String;",
+                        HOOKS, "redirectFormat", "(I)Ljava/lang/String;")));
+            }
+        });
+    }
+
+    public static final class SwitchAndInvokeTarget {
+        public static int lookup(int k) {
+            switch (k) {
+                case -100: return 1;
+                case 500: return 2;
+                case 9999: return 3;
+                default: return 0;
+            }
+        }
+
+        public static void invokeSipush() {
+            sinkInt(128);
+            sinkInt(256);
+        }
+
+        public static void sinkInt(int v) {
+            Sink.LOG.append("S").append(v).append(";");
+        }
+    }
+
+    private static void testSwitchesAfterInvokeAndSipush() throws Exception {
+        byte[] orig = readClassBytes(SwitchAndInvokeTarget.class);
+        String self = SwitchAndInvokeTarget.class.getName().replace('.', '/');
+        byte[] patched = ClassFilePatcherV2.patch(
+            orig,
+            Arrays.asList(
+                MethodHook.head("lookup", "(I)I", SINK, "onHeadTag", "(I)V", intConst(1)),
+                MethodHook.tail("lookup", "(I)I", SINK, "onTail", "(I)V", intConst(2)),
+                MethodHook.beforeInvokeWithSipush("invokeSipush", "()V", self, "sinkInt", "(I)V", 256,
+                    SINK, "onHeadTag", "(I)V", intConst(3)),
+                MethodHook.afterInvoke("invokeSipush", "()V", self, "sinkInt", "(I)V",
+                    SINK, "onTail", "(I)V", intConst(4))
+            ),
+            Collections.singletonList(InjectField.synthetic("marrow$combined", "Ljava/lang/Object;"))
+        );
+        check(patched != null, "SwitchAndInvokeTarget patched");
+        verify25(patched, "SwitchAndInvokeTarget patched");
+        Class<?> loaded = defineIsolated(SwitchAndInvokeTarget.class.getName(), patched);
+        check(loaded.getField("marrow$combined").isSynthetic(), "combined patch injected field");
+        Method mLookup = loaded.getMethod("lookup", int.class);
+        Sink.reset();
+        check(((Integer) mLookup.invoke(null, Integer.valueOf(-100))).intValue() == 1, "lookup(-100)");
+        check(((Integer) mLookup.invoke(null, Integer.valueOf(500))).intValue() == 2, "lookup(500)");
+        check(((Integer) mLookup.invoke(null, Integer.valueOf(42))).intValue() == 0, "lookup(42)");
+        check("H1;T2;H1;T2;H1;T2;".equals(Sink.LOG.toString()), "lookup trace");
+        Sink.reset();
+        loaded.getMethod("invokeSipush").invoke(null);
+        check("S128;T4;H3;S256;T4;".equals(Sink.LOG.toString()),
+            "beforeInvokeWithSipush + afterInvoke trace (got " + Sink.LOG + ")");
+
+        // goto_w back-edge to PC 0
+        String gwCls = "com/marrow/hostcore/GenGotoW";
+        MiniClassBuilder cb = new MiniClassBuilder(52, gwCls);
+        byte[] gwCode = new byte[] {
+            0x1A,                           // 0: iload_0
+            (byte) 0x9E, 0, 11,             // 1: ifle -> 12
+            (byte) 0x84, 0, -1,             // 4: iinc 0, -1
+            (byte) 0xC8, -1, -1, -1, -7,    // 7: goto_w -> 0 (-7)
+            0x1A,                           // 12: iload_0
+            (byte) 0xAC                     // 13: ireturn
+        };
+        cb.addMethod(ACC_PUBLIC | ACC_STATIC, "run", "(I)I", 1, 1, gwCode, null,
+            new String[] { "StackMapTable" }, new byte[][] { new byte[] { 0, 2, 0, 11 } });
+        byte[] gwPatched = ClassFilePatcherV2.patch(cb.toBytes(), Collections.singletonList(
+            MethodHook.headVeto("run", "(I)I", SINK, "onVeto1", "()Z", true)));
+        check(gwPatched != null, "GenGotoW patched");
+        verify25(gwPatched, "GenGotoW patched");
+        Class<?> gwLoaded = defineIsolated(gwCls.replace('/', '.'), gwPatched);
+        Sink.reset();
+        check(((Integer) gwLoaded.getMethod("run", int.class).invoke(null, Integer.valueOf(50))).intValue() == 0,
+            "goto_w loop(50) == 0");
+        check(Sink.vetoCount == 1, "goto_w HEAD_VETO ran 1 time across 50 iterations");
+    }
+
+    private static void testMcptReaderVesselAndTamper(byte[] liveVessel, boolean assertGolden) {
+        byte[] golden = Base64.getDecoder().decode(VESSEL_MCPT_B64);
+        byte[] blob = liveVessel != null ? liveVessel : golden;
+        if (liveVessel != null && assertGolden) {
+            check(Arrays.equals(liveVessel, golden), "live Blood vessel.mcpt matches embedded golden byte-for-byte");
+        }
+        check(McptPatchReader.verify(blob), "vessel.mcpt verifies");
+        PatchTable table = McptPatchReader.read(blob);
+        check(table.size() == 12, "vessel.mcpt has 12 entries (got " + table.size() + ")");
+        check(!table.isEmpty() && table.poolBytes() > 0 && table.poolBytes() < blob.length, "vessel.mcpt pool valid");
+        check(table.filterForMc(MC_1_7_10).isEmpty(), "vessel 1.7.10 matches == 0");
+        check(table.filterForMc(MC_1_21_1).size() == 8, "vessel 1.21.1 matches == 8");
+        check(table.filterForMc(MC_26_1_2).size() == 8, "vessel 26.1.2 matches == 8");
+        check(table.filterForMc(MC_1_21_1 - 1).isEmpty(), "vessel 12100 matches == 0");
+        check(table.filterForMc(MC_26_1_2 + 1).isEmpty(), "vessel 260103 matches == 0");
+
+        List<PatchEntry> sh121 = table.filterForClass("net/minecraft/world/level/block/state/StateHolder", MC_1_21_1);
+        check(sh121.size() == 1 && "populateNeighbours".equals(sh121.get(0).member)
+                && sh121.get(0).kind == PatchKind.REPLACE_FIELD_TABLE
+                && sh121.get(0).hasFlag(McptPatchReader.FLAG_PASS_THIS)
+                && sh121.get(0).hasFlag(McptPatchReader.FLAG_PASS_ARGS),
+            "StateHolder 1.21.1 entry exact");
+
+        List<PatchEntry> et = table.filterForClass("net/minecraft/world/entity/EntityType", MC_26_1_2);
+        check(et.size() == 1 && "marrow$cachedRenderer".equals(et.get(0).member)
+                && "Ljava/lang/Object;".equals(et.get(0).desc)
+                && et.get(0).kind == PatchKind.INJECT_CACHED_FIELD,
+            "EntityType InjectCachedField entry exact");
+
+        List<PatchEntry> lr = table.filterForClass("net/minecraft/client/renderer/LevelRenderer", MC_1_21_1);
+        check(lr.size() == 1 && "renderSectionLayer".equals(lr.get(0).member)
+                && lr.get(0).kind == PatchKind.HEAD_VETO
+                && "com/marrow/bridge/MarrowBridge".equals(lr.get(0).helperClass)
+                && "onTerrainDraw".equals(lr.get(0).helperMethod)
+                && lr.get(0).priority == 0,
+            "LevelRenderer HeadVeto entry exact");
+
+        // All 12 entries live under net/minecraft/ and are strictly sorted.
+        for (PatchEntry e : table.entries()) {
+            check(e.owner.startsWith("net/minecraft/"), "Mojang owner: " + e.owner);
+            check(e.mcMinUnsigned() <= e.mcMaxUnsigned(), "mc_min <= mc_max");
+        }
+
+        // Tamper rejection against the real blob.
+        rejectMcpt("null", null);
+        rejectMcpt("empty 0 B", new byte[0]);
+        rejectMcpt("truncated header 12 B", Arrays.copyOf(blob, 12));
+        rejectMcpt("truncated header 23 B", Arrays.copyOf(blob, 23));
+        rejectMcpt("truncated body", Arrays.copyOf(blob, blob.length - 1));
+        rejectMcpt("trailing byte", Arrays.copyOf(blob, blob.length + 1));
+
+        byte[] badMagic = blob.clone();
+        badMagic[0] ^= 0x01;
+        rejectMcpt("bad magic", resealMcpt(badMagic));
+
+        byte[] badVer = blob.clone();
+        putLe32(badVer, 4, 2);
+        rejectMcpt("bad version", resealMcpt(badVer));
+
+        byte[] badFlags = blob.clone();
+        putLe32(badFlags, 16, 1);
+        rejectMcpt("non-zero header flags", resealMcpt(badFlags));
+
+        byte[] badCrcHdr = blob.clone();
+        badCrcHdr[20] ^= (byte) 0x80;
+        rejectMcpt("flipped crc bit", badCrcHdr);
+
+        byte[] badCrcEntry = blob.clone();
+        badCrcEntry[24 + 10] ^= 0x04;
+        rejectMcpt("flipped entry bit (unresealed)", badCrcEntry);
+
+        byte[] badCrcPool = blob.clone();
+        badCrcPool[blob.length - 1] ^= 0x01;
+        rejectMcpt("flipped pool bit (unresealed)", badCrcPool);
+
+        byte[] badRes = blob.clone();
+        badRes[24 + 62] = 1;
+        rejectMcpt("non-zero entry reserved byte", resealMcpt(badRes));
+
+        byte[] badKind = blob.clone();
+        badKind[24 + 60] = 8;
+        rejectMcpt("invalid PatchKind 8", resealMcpt(badKind));
+
+        byte[] badRange = blob.clone();
+        putLe32(badRange, 24 + 48, 0x80000000);
+        putLe32(badRange, 24 + 52, 0x7FFFFFFF);
+        rejectMcpt("mc_min > mc_max (unsigned)", resealMcpt(badRange));
+
+        byte[] oobSpan = blob.clone();
+        putLe32(oobSpan, 24, 0xFFFFFFFF);
+        putLe32(oobSpan, 28, 1);
+        rejectMcpt("span overflow u32", resealMcpt(oobSpan));
+
+        byte[] nonZeroEmpty = blob.clone();
+        putLe32(nonZeroEmpty, 24 + 24, 1);
+        putLe32(nonZeroEmpty, 24 + 28, 0);
+        rejectMcpt("empty span with non-zero offset", resealMcpt(nonZeroEmpty));
+
+        byte[] swapped = blob.clone();
+        for (int k = 0; k < 64; k++) {
+            byte t = swapped[24 + k];
+            swapped[24 + k] = swapped[24 + 64 + k];
+            swapped[24 + 64 + k] = t;
+        }
+        rejectMcpt("unsorted entries", resealMcpt(swapped));
+
+        byte[] duped = blob.clone();
+        System.arraycopy(duped, 24, duped, 24 + 64, 64);
+        rejectMcpt("duplicate entries", resealMcpt(duped));
+    }
+
+    private static void testMcptReaderEdgeCases() throws Exception {
+        // Empty valid 24-byte table.
+        byte[] empty = resealMcpt(buildMcptHeader(0, 0));
+        check(McptPatchReader.verify(empty), "empty MCPT1 valid");
+        check(McptPatchReader.read(empty).isEmpty(), "empty MCPT1 size == 0");
+
+        // Ghost pool (count == 0, pool_bytes == 4).
+        byte[] ghost = new byte[28];
+        System.arraycopy(buildMcptHeader(0, 4), 0, ghost, 0, 24);
+        Arrays.fill(ghost, 24, 28, (byte) 'A');
+        rejectMcpt("ghost pool", resealMcpt(ghost));
+
+        // Count overflow.
+        byte[] ovf = buildMcptHeader(0xFFFFFFFF, 0);
+        rejectMcpt("count u32 max overflow", resealMcpt(ovf));
+
+        // All 8 PatchKinds, negative priority, unsigned u32 mc_min..mc_max > 0x7FFFFFFF,
+        // empty helper allowed on INJECT_CACHED_FIELD.
+        for (int k = 0; k < 8; k++) {
+            check(PatchKind.fromTag(k).tag == k, "PatchKind.fromTag(" + k + ")");
+        }
+        check(PatchKind.fromTagOrNull(8) == null && PatchKind.fromTagOrNull(-1) == null, "fromTagOrNull bounds");
+
+        byte[] injEmptyHelper = buildSingleEntry("a/B", "marrow$f", "Ljava/lang/Object;", "", "", "",
+            0x80000000, 0xFFFFFFFF, (short) -32768, 0xFFFF, PatchKind.INJECT_CACHED_FIELD.tag);
+        PatchTable tInj = McptPatchReader.read(injEmptyHelper);
+        check(tInj.size() == 1 && tInj.get(0).helperClass.isEmpty()
+                && tInj.get(0).priority == Short.MIN_VALUE
+                && tInj.get(0).matchesMc(0x80000000)
+                && tInj.get(0).matchesMc(0xFFFFFFFF)
+                && !tInj.get(0).matchesMc(0x7FFFFFFF),
+            "InjectCachedField allows empty helpers and unsigned u32 mc range");
+
+        // Non-InjectCachedField rejects empty helper.
+        rejectMcpt("empty helper on HeadHook", buildSingleEntry("a/B", "m", "()V", "", "", "",
+            1, 2, (short) 0, 0, PatchKind.HEAD_HOOK.tag));
+
+        // Dotted owner / helper rejected.
+        rejectMcpt("dotted owner", buildSingleEntry("a.B", "m", "()V", "h/C", "f", "()V",
+            1, 2, (short) 0, 0, PatchKind.HEAD_HOOK.tag));
+        rejectMcpt("dotted helper", buildSingleEntry("a/B", "m", "()V", "h.C", "f", "()V",
+            1, 2, (short) 0, 0, PatchKind.HEAD_HOOK.tag));
+
+        // Embedded NUL in span rejected.
+        rejectMcpt("NUL in owner", buildSingleEntry("a\0B", "m", "()V", "h/C", "f", "()V",
+            1, 2, (short) 0, 0, PatchKind.HEAD_HOOK.tag));
+
+        // Invalid UTF-8 in pool rejected.
+        byte[] badUtf8 = buildSingleEntry("a/B", "m", "()V", "h/C", "f", "()V",
+            1, 2, (short) 0, 0, PatchKind.HEAD_HOOK.tag);
+        badUtf8[24 + 64] = (byte) 0xFF;
+        rejectMcpt("invalid UTF-8 byte in pool", resealMcpt(badUtf8));
+
+        // Span splitting a 2-byte UTF-8 sequence (e-acute: C3 A9) in an otherwise valid pool.
+        byte[] splitUtf8 = buildSingleEntry("a/\u00E9", "m", "()V", "h/C", "f", "()V",
+            1, 2, (short) 0, 0, PatchKind.HEAD_HOOK.tag);
+        check(McptPatchReader.verify(splitUtf8), "valid UTF-8 entry accepted");
+        putLe32(splitUtf8, 28, 3); // ownerLen was 4 ("a/" + C3 A9), truncate to 3 (splits C3 A9)
+        rejectMcpt("span splitting multi-byte UTF-8", resealMcpt(splitUtf8));
+
+        // UTF-8 byte ordering: U+E000 (EE 80 80) < U+10000 (F0 90 80 80), opposite of UTF-16!
+        byte[] utf8Order = buildTwoEntries(
+            "a/\uE000", "m", "()V", "h/C", "f", "()V", 1, 2, (short) 0, 0, PatchKind.HEAD_HOOK.tag,
+            "a/\uD800\uDC00", "m", "()V", "h/C", "f", "()V", 1, 2, (short) 0, 0, PatchKind.HEAD_HOOK.tag);
+        check(McptPatchReader.verify(utf8Order), "UTF-8 byte ordering U+E000 < U+10000 accepted");
+
+        // Conflicting exclusive entries at equal priority & overlapping range rejected.
+        rejectMcpt("exclusive conflict", buildTwoEntries(
+            "a/B", "m", "()V", "h/C", "fa", "()V", 10, 20, (short) 5, 0, PatchKind.REDIRECT_INVOKE.tag,
+            "a/B", "m", "()V", "h/C", "fb", "()V", 20, 30, (short) 5, 0, PatchKind.REDIRECT_INVOKE.tag));
+
+        // Disjoint exclusive entries at equal priority accepted.
+        check(McptPatchReader.verify(buildTwoEntries(
+            "a/B", "m", "()V", "h/C", "fa", "()V", 10, 19, (short) 5, 0, PatchKind.REDIRECT_INVOKE.tag,
+            "a/B", "m", "()V", "h/C", "fb", "()V", 20, 30, (short) 5, 0, PatchKind.REDIRECT_INVOKE.tag)),
+            "disjoint exclusive entries accepted");
+
+        // Overlapping non-exclusive entries at equal priority accepted.
+        check(McptPatchReader.verify(buildTwoEntries(
+            "a/B", "m", "()V", "h/C", "fa", "()V", 10, 20, (short) 5, 0, PatchKind.HEAD_HOOK.tag,
+            "a/B", "m", "()V", "h/C", "fb", "()V", 10, 20, (short) 5, 0, PatchKind.HEAD_HOOK.tag)),
+            "overlapping non-exclusive entries accepted");
+
+        // Negative priority sorts before positive priority (signed i16).
+        check(McptPatchReader.verify(buildTwoEntries(
+            "a/B", "m", "()V", "h/C", "fb", "()V", 10, 20, (short) -1, 0, PatchKind.REDIRECT_INVOKE.tag,
+            "a/B", "m", "()V", "h/C", "fa", "()V", 10, 20, (short) 0, 0, PatchKind.REDIRECT_INVOKE.tag)),
+            "signed negative priority -1 < 0");
+    }
+
+    // -------------------------------------------------------------------------
+    // Utilities
+    // -------------------------------------------------------------------------
+
+    private static void rejectMcpt(String label, final byte[] raw) {
+        check(!McptPatchReader.verify(raw), "verify rejects: " + label);
+        expectIae("read rejects: " + label, new Runnable() {
+            @Override public void run() { McptPatchReader.read(raw); }
+        });
+    }
+
+    private static byte[] buildMcptHeader(int count, int poolBytes) {
+        byte[] h = new byte[24];
+        putLe32(h, 0, McptPatchReader.MAGIC);
+        putLe32(h, 4, McptPatchReader.VERSION);
+        putLe32(h, 8, count);
+        putLe32(h, 12, poolBytes);
+        putLe32(h, 16, 0);
+        return h;
+    }
+
+    private static byte[] buildSingleEntry(
+            String owner, String member, String desc,
+            String hCls, String hMet, String hDesc,
+            int mcMin, int mcMax, short priority, int flags, int kind) throws IOException {
+        ByteArrayOutputStream pool = new ByteArrayOutputStream();
+        int[] spans = {
+            appendPool(pool, owner), owner.getBytes(StandardCharsets.UTF_8).length,
+            appendPool(pool, member), member.getBytes(StandardCharsets.UTF_8).length,
+            appendPool(pool, desc), desc.getBytes(StandardCharsets.UTF_8).length,
+            appendPool(pool, hCls), hCls.getBytes(StandardCharsets.UTF_8).length,
+            appendPool(pool, hMet), hMet.getBytes(StandardCharsets.UTF_8).length,
+            appendPool(pool, hDesc), hDesc.getBytes(StandardCharsets.UTF_8).length
+        };
+        byte[] pb = pool.toByteArray();
+        byte[] out = new byte[24 + 64 + pb.length];
+        System.arraycopy(buildMcptHeader(1, pb.length), 0, out, 0, 24);
+        writeEntry(out, 24, spans, mcMin, mcMax, priority, flags, kind);
+        System.arraycopy(pb, 0, out, 24 + 64, pb.length);
+        return resealMcpt(out);
+    }
+
+    private static byte[] buildTwoEntries(
+            String o1, String m1, String d1, String hc1, String hm1, String hd1,
+            int min1, int max1, short p1, int f1, int k1,
+            String o2, String m2, String d2, String hc2, String hm2, String hd2,
+            int min2, int max2, short p2, int f2, int k2) throws IOException {
+        ByteArrayOutputStream pool = new ByteArrayOutputStream();
+        int[] s1 = {
+            appendPool(pool, o1), o1.getBytes(StandardCharsets.UTF_8).length,
+            appendPool(pool, m1), m1.getBytes(StandardCharsets.UTF_8).length,
+            appendPool(pool, d1), d1.getBytes(StandardCharsets.UTF_8).length,
+            appendPool(pool, hc1), hc1.getBytes(StandardCharsets.UTF_8).length,
+            appendPool(pool, hm1), hm1.getBytes(StandardCharsets.UTF_8).length,
+            appendPool(pool, hd1), hd1.getBytes(StandardCharsets.UTF_8).length
+        };
+        int[] s2 = {
+            appendPool(pool, o2), o2.getBytes(StandardCharsets.UTF_8).length,
+            appendPool(pool, m2), m2.getBytes(StandardCharsets.UTF_8).length,
+            appendPool(pool, d2), d2.getBytes(StandardCharsets.UTF_8).length,
+            appendPool(pool, hc2), hc2.getBytes(StandardCharsets.UTF_8).length,
+            appendPool(pool, hm2), hm2.getBytes(StandardCharsets.UTF_8).length,
+            appendPool(pool, hd2), hd2.getBytes(StandardCharsets.UTF_8).length
+        };
+        byte[] pb = pool.toByteArray();
+        byte[] out = new byte[24 + 128 + pb.length];
+        System.arraycopy(buildMcptHeader(2, pb.length), 0, out, 0, 24);
+        writeEntry(out, 24, s1, min1, max1, p1, f1, k1);
+        writeEntry(out, 24 + 64, s2, min2, max2, p2, f2, k2);
+        System.arraycopy(pb, 0, out, 24 + 128, pb.length);
+        return resealMcpt(out);
+    }
+
+    private static int appendPool(ByteArrayOutputStream pool, String s) throws IOException {
+        byte[] b = s.getBytes(StandardCharsets.UTF_8);
+        if (b.length == 0) {
+            return 0;
+        }
+        int off = pool.size();
+        pool.write(b);
+        return off;
+    }
+
+    private static void writeEntry(byte[] out, int at, int[] spans,
+            int mcMin, int mcMax, short priority, int flags, int kind) {
+        for (int i = 0; i < 6; i++) {
+            putLe32(out, at + i * 8, spans[i * 2]);
+            putLe32(out, at + i * 8 + 4, spans[i * 2 + 1]);
+        }
+        putLe32(out, at + 48, mcMin);
+        putLe32(out, at + 52, mcMax);
+        out[at + 56] = (byte) (priority & 0xFF);
+        out[at + 57] = (byte) ((priority >>> 8) & 0xFF);
+        out[at + 58] = (byte) (flags & 0xFF);
+        out[at + 59] = (byte) ((flags >>> 8) & 0xFF);
+        out[at + 60] = (byte) (kind & 0xFF);
+    }
+
+    private static byte[] resealMcpt(byte[] buf) {
+        putLe32(buf, 20, McptPatchReader.computeCrc32(buf));
+        return buf;
+    }
+
+    private static void putLe32(byte[] b, int at, int v) {
+        b[at] = (byte) (v & 0xFF);
+        b[at + 1] = (byte) ((v >>> 8) & 0xFF);
+        b[at + 2] = (byte) ((v >>> 16) & 0xFF);
+        b[at + 3] = (byte) ((v >>> 24) & 0xFF);
+    }
+
+    private static void expectIae(String label, Runnable r) {
+        try {
+            r.run();
+            check(false, "expected IllegalArgumentException: " + label);
+        } catch (IllegalArgumentException expected) {
+            check(true, label);
+        }
+    }
+
+    private static void check(boolean cond, String msg) {
+        if (cond) {
+            passed++;
+        } else {
+            failed++;
+            System.err.println("FAIL: " + msg);
+        }
+    }
+
+    private static void verify25(byte[] bytes, String label) throws Exception {
+        if (verifier25 == null) {
+            return;
+        }
+        List<VerifyError> errs = verifier25.verify(bytes);
+        verifiedCount++;
+        check(errs.isEmpty(), "ClassFile.verify(" + label + ")" + (errs.isEmpty() ? "" : ": " + errs.get(0)));
+    }
+
+    private static byte[] readClassBytes(Class<?> cls) throws IOException {
+        String res = "/" + cls.getName().replace('.', '/') + ".class";
+        InputStream in = cls.getResourceAsStream(res);
+        if (in == null) {
+            throw new IOException("missing class resource: " + res);
+        }
+        try {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = in.read(buf)) >= 0) {
+                out.write(buf, 0, n);
+            }
+            return out.toByteArray();
+        } finally {
+            in.close();
+        }
+    }
+
+    private static Class<?> defineIsolated(final String binaryName, final byte[] bytes) throws ClassNotFoundException {
+        ClassLoader cl = new ClassLoader(PatcherV2Test.class.getClassLoader()) {
+            @Override
+            protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+                if (binaryName.equals(name)) {
+                    Class<?> c = findLoadedClass(name);
+                    if (c == null) {
+                        c = defineClass(name, bytes, 0, bytes.length);
+                    }
+                    if (resolve) {
+                        resolveClass(c);
+                    }
+                    return c;
+                }
+                return super.loadClass(name, resolve);
+            }
+        };
+        return cl.loadClass(binaryName);
+    }
+
+    private static final class Verifier25 {
+        private final Object classFile;
+        private final Method verifyMethod;
+
+        private Verifier25(Object classFile, Method verifyMethod) {
+            this.classFile = classFile;
+            this.verifyMethod = verifyMethod;
+        }
+
+        static Verifier25 create() throws ReflectiveOperationException {
+            Class<?> cfCls;
+            try {
+                cfCls = Class.forName("java.lang.classfile.ClassFile");
+            } catch (ClassNotFoundException e) {
+                String spec = System.getProperty("java.specification.version", "8");
+                if (!spec.startsWith("1.") && Integer.parseInt(spec) >= 24) {
+                    throw new IllegalStateException("JDK " + spec + " missing java.lang.classfile.ClassFile", e);
+                }
+                return null;
+            }
+            Class<?> chrCls = Class.forName("java.lang.classfile.ClassHierarchyResolver");
+            Class<?> optCls = Class.forName("java.lang.classfile.ClassFile$Option");
+            Class<?> chrOptCls = Class.forName("java.lang.classfile.ClassFile$ClassHierarchyResolverOption");
+
+            Object def = chrCls.getMethod("defaultResolver").invoke(null);
+            Object res = chrCls.getMethod("ofResourceParsing", ClassLoader.class)
+                .invoke(null, PatcherV2Test.class.getClassLoader());
+            Object combined = chrCls.getMethod("orElse", chrCls).invoke(def, res);
+            Object opt = chrOptCls.getMethod("of", chrCls).invoke(null, combined);
+            Object optArr = Array.newInstance(optCls, 1);
+            Array.set(optArr, 0, opt);
+            Object cf = cfCls.getMethod("of", optArr.getClass()).invoke(null, optArr);
+            Method vm = cfCls.getMethod("verify", byte[].class);
+            return new Verifier25(cf, vm);
+        }
+
+        @SuppressWarnings("unchecked")
+        List<VerifyError> verify(byte[] bytes) throws ReflectiveOperationException {
+            return (List<VerifyError>) verifyMethod.invoke(classFile, new Object[] { bytes });
+        }
+    }
+
+    // Minimal raw classfile builder for constructing exact bytecode fixtures (e.g. PC-0 loops).
+    private static final class MiniClassBuilder {
+        private final int major;
+        private int nextCp = 1;
+        private final ByteArrayOutputStream cpOut = new ByteArrayOutputStream();
+        private final Map<String, Integer> utf8 = new HashMap<String, Integer>();
+        private final Map<String, Integer> cls = new HashMap<String, Integer>();
+        private final Map<String, Integer> nat = new HashMap<String, Integer>();
+        private final Map<String, Integer> mref = new HashMap<String, Integer>();
+        private final int thisIdx;
+        private final int superIdx;
+        private final List<byte[]> methods = new ArrayList<byte[]>();
+
+        MiniClassBuilder(int major, String internalName) {
+            this.major = major;
+            this.thisIdx = cpClass(internalName);
+            this.superIdx = cpClass("java/lang/Object");
+        }
+
+        int cpUtf8(String s) {
+            Integer ex = utf8.get(s);
+            if (ex != null) {
+                return ex.intValue();
+            }
+            byte[] b = s.getBytes(StandardCharsets.UTF_8);
+            int idx = nextCp++;
+            cpOut.write(1);
+            cpOut.write((b.length >>> 8) & 0xFF);
+            cpOut.write(b.length & 0xFF);
+            cpOut.write(b, 0, b.length);
+            utf8.put(s, Integer.valueOf(idx));
+            return idx;
+        }
+
+        int cpString(String s) {
+            int ui = cpUtf8(s);
+            int idx = nextCp++;
+            cpOut.write(8);
+            cpOut.write((ui >>> 8) & 0xFF);
+            cpOut.write(ui & 0xFF);
+            return idx;
+        }
+
+        int cpClass(String internal) {
+            Integer ex = cls.get(internal);
+            if (ex != null) {
+                return ex.intValue();
+            }
+            int ni = cpUtf8(internal);
+            int idx = nextCp++;
+            cpOut.write(7);
+            cpOut.write((ni >>> 8) & 0xFF);
+            cpOut.write(ni & 0xFF);
+            cls.put(internal, Integer.valueOf(idx));
+            return idx;
+        }
+
+        int cpNat(String name, String desc) {
+            String k = name + "\0" + desc;
+            Integer ex = nat.get(k);
+            if (ex != null) {
+                return ex.intValue();
+            }
+            int ni = cpUtf8(name);
+            int di = cpUtf8(desc);
+            int idx = nextCp++;
+            cpOut.write(12);
+            cpOut.write((ni >>> 8) & 0xFF);
+            cpOut.write(ni & 0xFF);
+            cpOut.write((di >>> 8) & 0xFF);
+            cpOut.write(di & 0xFF);
+            nat.put(k, Integer.valueOf(idx));
+            return idx;
+        }
+
+        int cpMethodref(String owner, String name, String desc) {
+            String k = owner + "\0" + name + "\0" + desc;
+            Integer ex = mref.get(k);
+            if (ex != null) {
+                return ex.intValue();
+            }
+            int ci = cpClass(owner);
+            int nti = cpNat(name, desc);
+            int idx = nextCp++;
+            cpOut.write(10);
+            cpOut.write((ci >>> 8) & 0xFF);
+            cpOut.write(ci & 0xFF);
+            cpOut.write((nti >>> 8) & 0xFF);
+            cpOut.write(nti & 0xFF);
+            mref.put(k, Integer.valueOf(idx));
+            return idx;
+        }
+
+        void addMethod(int flags, String name, String desc, int maxStack, int maxLocals,
+                byte[] code, int[][] exTable, String[] subNames, byte[][] subBodies) throws IOException {
+            int nameIdx = cpUtf8(name);
+            int descIdx = cpUtf8(desc);
+            int codeIdx = cpUtf8("Code");
+            int subCount = subNames != null ? subNames.length : 0;
+            int[] subNameIdxs = new int[subCount];
+            for (int i = 0; i < subCount; i++) {
+                subNameIdxs[i] = cpUtf8(subNames[i]);
+            }
+            ByteArrayOutputStream codeAttr = new ByteArrayOutputStream();
+            DataOutputStream cdos = new DataOutputStream(codeAttr);
+            cdos.writeShort(maxStack);
+            cdos.writeShort(maxLocals);
+            cdos.writeInt(code.length);
+            cdos.write(code);
+            int exCount = exTable != null ? exTable.length : 0;
+            cdos.writeShort(exCount);
+            for (int i = 0; i < exCount; i++) {
+                cdos.writeShort(exTable[i][0]);
+                cdos.writeShort(exTable[i][1]);
+                cdos.writeShort(exTable[i][2]);
+                cdos.writeShort(exTable[i][3]);
+            }
+            cdos.writeShort(subCount);
+            for (int i = 0; i < subCount; i++) {
+                cdos.writeShort(subNameIdxs[i]);
+                cdos.writeInt(subBodies[i].length);
+                cdos.write(subBodies[i]);
+            }
+            cdos.flush();
+            byte[] ca = codeAttr.toByteArray();
+
+            ByteArrayOutputStream mo = new ByteArrayOutputStream();
+            DataOutputStream mdos = new DataOutputStream(mo);
+            mdos.writeShort(flags);
+            mdos.writeShort(nameIdx);
+            mdos.writeShort(descIdx);
+            mdos.writeShort(1);
+            mdos.writeShort(codeIdx);
+            mdos.writeInt(ca.length);
+            mdos.write(ca);
+            mdos.flush();
+            methods.add(mo.toByteArray());
+        }
+
+        byte[] toBytes() throws IOException {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            DataOutputStream dos = new DataOutputStream(out);
+            dos.writeInt(0xCAFEBABE);
+            dos.writeShort(0);
+            dos.writeShort(major);
+            dos.writeShort(nextCp);
+            cpOut.writeTo(dos);
+            dos.writeShort(ACC_PUBLIC | ACC_FINAL | 0x0020);
+            dos.writeShort(thisIdx);
+            dos.writeShort(superIdx);
+            dos.writeShort(0);
+            dos.writeShort(0);
+            dos.writeShort(methods.size());
+            for (byte[] m : methods) {
+                dos.write(m);
+            }
+            dos.writeShort(0);
+            dos.flush();
+            return out.toByteArray();
+        }
+    }
+
+    private static final class CodeInfo {
+        int maxStack;
+        int codeLen;
+        int[] exStartPcs = new int[0];
+        int[] lntStartPcs = new int[0];
+        int[][] lvtRanges = new int[0][];
+        boolean hasSmt;
+        int smtNumEntries;
+        int smtFirstTag = -1;
+        int smtFirstDelta = -1;
+    }
+
+    private static CodeInfo inspectCode(byte[] cf, String methodName, String methodDesc) {
+        return inspectCode(cf, methodDesc, methodName, true);
+    }
+
+    private static CodeInfo inspectCode(byte[] cf, String methodDesc, String methodName, boolean byNameDesc) {
+        int cpCount = u16(cf, 8);
+        String[] utf8 = new String[cpCount];
+        int p = 10;
+        for (int i = 1; i < cpCount; i++) {
+            int tag = cf[p++] & 0xFF;
+            if (tag == 1) {
+                int len = u16(cf, p);
+                utf8[i] = new String(cf, p + 2, len, StandardCharsets.UTF_8);
+                p += 2 + len;
+            } else if (tag == 5 || tag == 6) {
+                p += 8;
+                i++;
+            } else if (tag == 3 || tag == 4 || tag == 9 || tag == 10 || tag == 11 || tag == 12 || tag == 17 || tag == 18) {
+                p += 4;
+            } else if (tag == 15) {
+                p += 3;
+            } else {
+                p += 2;
+            }
+        }
+        p += 6; // access, this, super
+        p += 2 + u16(cf, p) * 2; // interfaces
+        int fc = u16(cf, p);
+        p += 2;
+        for (int i = 0; i < fc; i++) {
+            p += 6;
+            int ac = u16(cf, p);
+            p += 2;
+            for (int a = 0; a < ac; a++) {
+                p += 6 + u32(cf, p + 2);
+            }
+        }
+        int mc = u16(cf, p);
+        p += 2;
+        for (int i = 0; i < mc; i++) {
+            String mn = utf8[u16(cf, p + 2)];
+            String md = utf8[u16(cf, p + 4)];
+            int ac = u16(cf, p + 6);
+            p += 8;
+            for (int a = 0; a < ac; a++) {
+                String an = utf8[u16(cf, p)];
+                int al = u32(cf, p + 2);
+                int ab = p + 6;
+                if (byNameDesc && methodName.equals(mn) && methodDesc.equals(md) && "Code".equals(an)) {
+                    CodeInfo ci = new CodeInfo();
+                    ci.maxStack = u16(cf, ab);
+                    ci.codeLen = u32(cf, ab + 4);
+                    int q = ab + 8 + ci.codeLen;
+                    int ec = u16(cf, q);
+                    q += 2;
+                    ci.exStartPcs = new int[ec];
+                    for (int e = 0; e < ec; e++) {
+                        ci.exStartPcs[e] = u16(cf, q + e * 8);
+                    }
+                    q += ec * 8;
+                    int sc = u16(cf, q);
+                    q += 2;
+                    for (int s = 0; s < sc; s++) {
+                        String sn = utf8[u16(cf, q)];
+                        int sl = u32(cf, q + 2);
+                        int sb = q + 6;
+                        if ("LineNumberTable".equals(sn)) {
+                            int lc = u16(cf, sb);
+                            ci.lntStartPcs = new int[lc];
+                            for (int l = 0; l < lc; l++) {
+                                ci.lntStartPcs[l] = u16(cf, sb + 2 + l * 4);
+                            }
+                        } else if ("LocalVariableTable".equals(sn)) {
+                            int vc = u16(cf, sb);
+                            ci.lvtRanges = new int[vc][2];
+                            for (int v = 0; v < vc; v++) {
+                                ci.lvtRanges[v][0] = u16(cf, sb + 2 + v * 10);
+                                ci.lvtRanges[v][1] = u16(cf, sb + 4 + v * 10);
+                            }
+                        } else if ("StackMapTable".equals(sn)) {
+                            ci.hasSmt = true;
+                            ci.smtNumEntries = u16(cf, sb);
+                            if (ci.smtNumEntries > 0) {
+                                int tag = cf[sb + 2] & 0xFF;
+                                ci.smtFirstTag = tag;
+                                ci.smtFirstDelta = tag <= 63 ? tag : (tag <= 127 ? tag - 64 : u16(cf, sb + 3));
+                            }
+                        }
+                        q = sb + sl;
+                    }
+                    return ci;
+                }
+                p = ab + al;
+            }
+        }
+        throw new IllegalArgumentException("method not found: " + methodName + methodDesc);
+    }
+
+    private static int u16(byte[] b, int p) {
+        return ((b[p] & 0xFF) << 8) | (b[p + 1] & 0xFF);
+    }
+
+    private static int u32(byte[] b, int p) {
+        return ((b[p] & 0xFF) << 24)
+            | ((b[p + 1] & 0xFF) << 16)
+            | ((b[p + 2] & 0xFF) << 8)
+            | (b[p + 3] & 0xFF);
+    }
+}

@@ -6,9 +6,6 @@ pub const CFG_SYNC_MAGIC: u32 = 0x42434653u32
 /// Binary wire format version for `encode_sync_packet` / `decode_sync_packet`.
 pub const CFG_SYNC_VERSION: u16 = 1u16
 
-priv const I64_MAX_U64: u64 = 9223372036854775807u64
-priv const I64_MIN_MAG_U64: u64 = 9223372036854775808u64
-
 /// Synchronization and ownership scope for a configuration field.
 @derive(Copy, Eq)
 pub enum CfgScope {
@@ -78,88 +75,6 @@ pub struct CfgStore {
 // Internal parsing, formatting & escaping helpers
 // ---------------------------------------------------------------------------
 
-priv fn ascii_lower_b(c: u8) -> u8 {
-    if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
-}
-
-priv fn eq_icase_str(a: str, b: str) -> bool {
-    let ba: [u8] = a
-    let bb: [u8] = b
-    if ba.len() != bb.len() {
-        return false
-    }
-    let i: u64 = 0u64
-    while i < ba.len() {
-        if ascii_lower_b(ba[i]) != ascii_lower_b(bb[i]) {
-            return false
-        }
-        i += 1u64
-    }
-    true
-}
-
-priv fn parse_bool_val(raw: str) -> Option<bool> {
-    let t: str = raw.trim()
-    if eq_icase_str(t, "true") || t == "1" || eq_icase_str(t, "yes") || eq_icase_str(t, "on") {
-        .Some(true)
-    } else if eq_icase_str(t, "false") || t == "0" || eq_icase_str(t, "no") || eq_icase_str(t, "off") {
-        .Some(false)
-    } else {
-        .None
-    }
-}
-
-priv fn parse_i64_val(raw: str) -> Option<i64> {
-    let t: str = raw.trim()
-    let b: [u8] = t
-    if b.len() == 0u64 {
-        return .None
-    }
-    let neg: bool = false
-    let start: u64 = 0u64
-    if b[0u64] == '-' {
-        neg = true
-        start = 1u64
-    } else if b[0u64] == '+' {
-        start = 1u64
-    }
-    if start >= b.len() {
-        return .None
-    }
-    let mag: u64 = try {
-        std.num.parse_u64(t[start..b.len()])?
-    } catch {
-        std.Malformed { .. } => return .None,
-        std.Overflow { .. } => return .None,
-    }
-    if neg {
-        if mag > I64_MIN_MAG_U64 {
-            return .None
-        }
-        if mag == I64_MIN_MAG_U64 {
-            return .Some(-9223372036854775807i64 - 1i64)
-        }
-        return .Some(-mag.to_i64())
-    }
-    if mag > I64_MAX_U64 {
-        return .None
-    }
-    .Some(mag.to_i64())
-}
-
-priv fn parse_f64_val(raw: str) -> Option<f64> {
-    let t: str = raw.trim()
-    if t.is_empty() {
-        return .None
-    }
-    let v: f64 = try {
-        std.num.parse_f64(t)?
-    } catch {
-        std.Malformed { .. } => return .None,
-    }
-    if std.f64.is_finite(v) { .Some(v) } else { .None }
-}
-
 priv fn fmt_i64_canon(v: i64) -> str {
     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24u64)
     b.push_i64(v)
@@ -191,68 +106,16 @@ priv fn fmt_f64_canon(v: f64) -> str {
     if end == n { s } else { s[0u64..end].clone() }
 }
 
-priv fn escape_bcfg_str(mut out: std.bytes.Bytes, s: str) {
-    let b: [u8] = s
-    let i: u64 = 0u64
-    while i < b.len() {
-        let c: u8 = b[i]
-        if c == '\\' {
-            out.push_str("\\\\")
-        } else if c == '\n' {
-            out.push_str("\\n")
-        } else if c == '\r' {
-            out.push_str("\\r")
-        } else if c == '\t' {
-            out.push_str("\\t")
-        } else {
-            out.push_byte(c)
-        }
-        i += 1u64
-    }
-}
-
-priv fn unescape_bcfg_str(s: str) -> str {
-    let b: [u8] = s
-    let n: u64 = b.len()
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
-    let i: u64 = 0u64
-    while i < n {
-        if b[i] == '\\' && i + 1u64 < n {
-            let nx: u8 = b[i + 1u64]
-            if nx == '\\' {
-                out.push_byte('\\')
-                i += 2u64
-            } else if nx == 'n' {
-                out.push_byte('\n')
-                i += 2u64
-            } else if nx == 'r' {
-                out.push_byte('\r')
-                i += 2u64
-            } else if nx == 't' {
-                out.push_byte('\t')
-                i += 2u64
-            } else {
-                out.push_byte(nx)
-                i += 2u64
-            }
-        } else {
-            out.push_byte(b[i])
-            i += 1u64
-        }
-    }
-    std.text.from_utf8_lossy(out.view_of())
-}
-
 priv fn normalize_field_value(field: CfgField, raw: str) -> Option<str> {
     match field.kind {
         CfgKind.Bool => {
-            if parse_bool_val(raw) is .Some(bv) {
+            if bcfg.parse_bool_scalar(raw) is .Some(bv) {
                 return .Some(if bv { "true" } else { "false" })
             }
             .None
         }
         CfgKind.Int => {
-            if parse_i64_val(raw) is .Some(iv) {
+            if bcfg.parse_i64_scalar(raw) is .Some(iv) {
                 let lo: i64 = if field.min_i <= field.max_i { field.min_i } else { field.max_i }
                 let hi: i64 = if field.min_i <= field.max_i { field.max_i } else { field.min_i }
                 let clamped: i64 = if iv < lo { lo } else if iv > hi { hi } else { iv }
@@ -264,7 +127,7 @@ priv fn normalize_field_value(field: CfgField, raw: str) -> Option<str> {
             if std.f64.is_nan(field.min_f) || std.f64.is_nan(field.max_f) {
                 return .None
             }
-            if parse_f64_val(raw) is .Some(fv) {
+            if bcfg.parse_f64_scalar(raw) is .Some(fv) {
                 let lo: f64 = if field.min_f <= field.max_f { field.min_f } else { field.max_f }
                 let hi: f64 = if field.min_f <= field.max_f { field.max_f } else { field.min_f }
                 let clamped: f64 = std.num.clamp<f64>(fv, lo, hi)
@@ -286,7 +149,7 @@ priv fn normalize_field_value(field: CfgField, raw: str) -> Option<str> {
             }
             i = 0u64
             while i < field.choices.len() {
-                if eq_icase_str(field.choices[i], t) {
+                if prim.ascii_eq_ignore_case(field.choices[i], t) {
                     return .Some(field.choices[i].clone())
                 }
                 i += 1u64
@@ -387,7 +250,7 @@ pub fn CfgStore.get_bool(store: CfgStore, schema: CfgSchema, key: str) -> Option
     if i >= store.values.len() || i >= schema.fields.len() || schema.fields[i].kind != CfgKind.Bool {
         return .None
     }
-    parse_bool_val(store.values[i])
+    bcfg.parse_bool_scalar(store.values[i])
 }
 
 /// Returns the parsed `i64` value for `key`, or `.None` if unknown or not an `Int` field.
@@ -399,7 +262,7 @@ pub fn CfgStore.get_int(store: CfgStore, schema: CfgSchema, key: str) -> Option<
     if i >= store.values.len() || i >= schema.fields.len() || schema.fields[i].kind != CfgKind.Int {
         return .None
     }
-    parse_i64_val(store.values[i])
+    bcfg.parse_i64_scalar(store.values[i])
 }
 
 /// Returns the parsed `f64` value for `key`, or `.None` if unknown or not a `Float` field.
@@ -411,7 +274,7 @@ pub fn CfgStore.get_float(store: CfgStore, schema: CfgSchema, key: str) -> Optio
     if i >= store.values.len() || i >= schema.fields.len() || schema.fields[i].kind != CfgKind.Float {
         return .None
     }
-    parse_f64_val(store.values[i])
+    bcfg.parse_f64_scalar(store.values[i])
 }
 
 /// Encodes `store` into canonical `marrow.bcfg` `key=value` text with `#` comments.
@@ -426,15 +289,10 @@ pub fn encode_bcfg(schema: CfgSchema, store: CfgStore) -> str {
             out.push_str(schema.fields[i].comment)
             out.push_byte('\n')
         }
-        out.push_str(schema.fields[i].key)
-        out.push_byte('=')
         let val: str = if i < store.values.len() { store.values[i] } else { schema.fields[i].def_str }
-        if schema.fields[i].kind == CfgKind.Str {
-            escape_bcfg_str(mut out, val)
-        } else {
-            out.push_str(val)
-        }
-        out.push_byte('\n')
+        let entry_doc: bcfg.BcfgDoc = bcfg.BcfgDoc.new()
+        entry_doc.set(schema.fields[i].key, val)
+        out.push_str(bcfg.encode_properties(entry_doc))
         i += 1u64
     }
     std.text.from_utf8_lossy(out.view_of())
@@ -445,62 +303,15 @@ pub fn encode_bcfg(schema: CfgSchema, store: CfgStore) -> str {
 /// Blank lines, `#` and `//` comments, unknown keys, and invalid values are safely ignored.
 /// Returns the number of fields successfully applied.
 pub fn decode_bcfg(mut store: CfgStore, schema: CfgSchema, src: str) -> u32 {
-    let raw: [u8] = src
-    let n: u64 = raw.len()
-    let pos: u64 = 0u64
+    let doc: bcfg.BcfgDoc = bcfg.parse(src)
     let applied: u32 = 0u32
-    while pos < n {
-        let start: u64 = pos
-        while pos < n && raw[pos] != '\n' {
-            pos += 1u64
-        }
-        let end: u64 = pos
-        if pos < n && raw[pos] == '\n' {
-            pos += 1u64
-        }
-        if end > start && raw[end - 1u64] == '\r' {
-            end -= 1u64
-        }
-        let line: str = src[start..end].trim()
-        let lb: [u8] = line
-        if lb.len() == 0u64 || lb[0u64] == '#' {
-            continue
-        }
-        if lb.len() >= 2u64 && lb[0u64] == '/' && lb[1u64] == '/' {
-            continue
-        }
-        let eq_pos: u64 = lb.len()
-        let k: u64 = 0u64
-        while k < lb.len() {
-            if lb[k] == '=' {
-                eq_pos = k
-                break
-            }
-            k += 1u64
-        }
-        if eq_pos == lb.len() {
-            continue
-        }
-        let key: str = line[0u64..eq_pos].trim()
-        if key.is_empty() {
-            continue
-        }
-        let .Some(idx) = schema.key_index.lookup(key) else {
-            continue
-        }
-        if idx.to_u64() >= schema.fields.len() {
-            continue
-        }
-        let raw_val: str = line[eq_pos + 1u64..lb.len()]
-        let ok: bool = if schema.fields[idx.to_u64()].kind == CfgKind.Str {
-            let unesc: str = unescape_bcfg_str(raw_val)
-            CfgStore.set_str(mut store, schema, key, unesc)
-        } else {
-            CfgStore.set_str(mut store, schema, key, raw_val.trim())
-        }
-        if ok {
+    let i: u64 = 0u64
+    while i < doc.entries.len() {
+        let entry = doc.entries[i]
+        if CfgStore.set_str(mut store, schema, entry.key, entry.value) {
             applied += 1u32
         }
+        i += 1u64
     }
     applied
 }

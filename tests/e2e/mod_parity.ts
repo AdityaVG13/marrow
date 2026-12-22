@@ -22,6 +22,9 @@
 
 import { randomBytes } from "node:crypto";
 import {
+  accessSync,
+  constants as fsConstants,
+  copyFileSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -32,9 +35,9 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
-import { findMarrowExe } from "./prop_suite.ts";
+import { homedir, tmpdir } from "node:os";
+import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path";
+import { findMarrowExe as findRepoMarrowExe } from "./prop_suite.ts";
 import {
   compareRgba,
   DEFAULT_AMPLIFY,
@@ -50,6 +53,15 @@ export type ReferenceMode = "upstream_neoforge" | "golden";
 export type DiffEngineOption = "auto" | "marrow" | "ts";
 export type ResolvedDiffEngine = "marrow" | "ts";
 export type CaseStatus = "PASS" | "FAIL" | "MISSING_REF" | "MISSING_ACTUAL";
+export type ParityStepMethod = "GET" | "POST";
+
+export interface ParityStep {
+  method: ParityStepMethod;
+  path: string;
+  body?: Record<string, unknown>;
+  save?: string;
+  requires?: string;
+}
 
 export interface ParityCamera {
   x: number;
@@ -88,11 +100,13 @@ export interface ParityCase {
   max_mae_crop: number;
   max_changed_pixel_pct: number;
   setup?: string;
+  steps?: ParityStep[];
 }
 
 export interface ParityManifest {
   version: number;
   defaults: ParityDefaults;
+  preamble?: ParityStep[];
   cases: ParityCase[];
 }
 
@@ -422,11 +436,128 @@ export function cropPngFile(
   };
 }
 
+const ACT_TYPE_RE = /^[a-z][a-z0-9_]*$/;
+
+function isPlainObject(val: unknown): val is Record<string, unknown> {
+  return typeof val === "object" && val !== null && !Array.isArray(val);
+}
+
 function validateNumberInRange(val: unknown, min: number, max: number, label: string): number {
   if (typeof val !== "number" || !Number.isFinite(val) || val < min || val > max) {
     throw new Error(`Invalid ${label}: expected finite number in [${min}, ${max}]`);
   }
   return val;
+}
+
+function validateStep(raw: unknown, label: string): ParityStep {
+  if (!isPlainObject(raw)) {
+    throw new Error(`Invalid ${label}: expected step object`);
+  }
+  const method = raw.method;
+  if (method !== "GET" && method !== "POST") {
+    throw new Error(`Invalid ${label}.method: expected 'GET' or 'POST'`);
+  }
+  const stepPath = raw.path;
+  if (
+    typeof stepPath !== "string" ||
+    !stepPath.startsWith("/") ||
+    /[\x00-\x20\x7f]/.test(stepPath)
+  ) {
+    throw new Error(`Invalid ${label}.path: expected agent route starting with '/'`);
+  }
+  const route = stepPath.split("?", 1)[0]!;
+  if (route.split("/").some((seg) => seg === "..")) {
+    throw new Error(`Invalid ${label}.path: path traversal segment rejected`);
+  }
+
+  let body: Record<string, unknown> | undefined;
+  if (raw.body !== undefined && raw.body !== null) {
+    if (method === "GET") {
+      throw new Error(`Invalid ${label}.body: GET steps must not include a body`);
+    }
+    if (!isPlainObject(raw.body)) {
+      throw new Error(`Invalid ${label}.body: expected JSON object`);
+    }
+    body = raw.body;
+  }
+
+  if (route === "/act") {
+    if (method !== "POST" || !body) {
+      throw new Error(`Invalid ${label}: /act requires POST with a JSON body`);
+    }
+    if (typeof body.type !== "string" || !ACT_TYPE_RE.test(body.type)) {
+      throw new Error(`Invalid ${label}.body.type: expected lowercase action name`);
+    }
+  } else if (route === "/wait") {
+    if (method !== "POST" || !body) {
+      throw new Error(`Invalid ${label}: /wait requires POST with a JSON body`);
+    }
+    const predicateKeys = Object.keys(body).filter((k) => k !== "timeout_ms");
+    if (predicateKeys.length === 0) {
+      throw new Error(`Invalid ${label}.body: /wait requires at least one predicate field`);
+    }
+    if (
+      body.frames !== undefined &&
+      (typeof body.frames !== "number" || !Number.isSafeInteger(body.frames) || body.frames < 0)
+    ) {
+      throw new Error(`Invalid ${label}.body.frames: expected non-negative integer`);
+    }
+    if (
+      body.timeout_ms !== undefined &&
+      (typeof body.timeout_ms !== "number" || !Number.isSafeInteger(body.timeout_ms) || body.timeout_ms <= 0)
+    ) {
+      throw new Error(`Invalid ${label}.body.timeout_ms: expected positive integer`);
+    }
+  } else if (route === "/config") {
+    if (method !== "POST" || !body) {
+      throw new Error(`Invalid ${label}: /config requires POST with a JSON body`);
+    }
+    if (typeof body.key !== "string" || body.key.length === 0) {
+      throw new Error(`Invalid ${label}.body.key: expected non-empty string`);
+    }
+    if (typeof body.value !== "string") {
+      throw new Error(`Invalid ${label}.body.value: expected string`);
+    }
+  } else if (route === "/screenshot") {
+    if (method !== "GET") {
+      throw new Error(`Invalid ${label}: /screenshot requires GET`);
+    }
+  } else if (method === "POST" && !body) {
+    throw new Error(`Invalid ${label}: POST step requires a JSON body`);
+  }
+
+  let save: string | undefined;
+  if (raw.save !== undefined && raw.save !== null) {
+    if (typeof raw.save !== "string") {
+      throw new Error(`Invalid ${label}.save: expected filename string`);
+    }
+    const cleaned = assertSafePathSyntax(raw.save, `${label}.save`);
+    if (isAbsolute(cleaned) || cleaned.includes("/") || cleaned.includes("\\") || cleaned === ".") {
+      throw new Error(`Invalid ${label}.save: expected plain filename without path separators`);
+    }
+    save = cleaned;
+  }
+
+  let requires: string | undefined;
+  if (raw.requires !== undefined && raw.requires !== null) {
+    if (typeof raw.requires !== "string" || raw.requires.trim().length === 0) {
+      throw new Error(`Invalid ${label}.requires: expected non-empty string`);
+    }
+    requires = raw.requires.trim();
+  }
+
+  const step: ParityStep = { method, path: stepPath };
+  if (body !== undefined) step.body = body;
+  if (save !== undefined) step.save = save;
+  if (requires !== undefined) step.requires = requires;
+  return step;
+}
+
+function validateSteps(raw: unknown, label: string): ParityStep[] {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    throw new Error(`Invalid ${label}: expected non-empty array of steps`);
+  }
+  return raw.map((item, idx) => validateStep(item, `${label}[${idx}]`));
 }
 
 export function loadManifest(manifestPath = DEFAULT_CASES_PATH): {
@@ -464,6 +595,11 @@ export function loadManifest(manifestPath = DEFAULT_CASES_PATH): {
   validateNumberInRange(def.max_mae_full, 0, 1, "defaults.max_mae_full");
   validateNumberInRange(def.max_mae_crop, 0, 1, "defaults.max_mae_crop");
   validateNumberInRange(def.max_changed_pixel_pct, 0, 100, "defaults.max_changed_pixel_pct");
+
+  let preamble: ParityStep[] | undefined;
+  if (obj.preamble !== undefined && obj.preamble !== null) {
+    preamble = validateSteps(obj.preamble, "preamble");
+  }
 
   if (!Array.isArray(obj.cases) || obj.cases.length === 0) {
     throw new Error("Invalid parity manifest: cases must be a non-empty array");
@@ -544,7 +680,17 @@ export function loadManifest(manifestPath = DEFAULT_CASES_PATH): {
       max_mae_full: maxMaeFull,
       max_mae_crop: maxMaeCrop,
       max_changed_pixel_pct: maxChangedPct,
-      setup: typeof raw.setup === "string" ? raw.setup : undefined,
+      setup: (() => {
+        if (raw.setup === undefined || raw.setup === null) return undefined;
+        if (typeof raw.setup !== "string" || raw.setup.trim().length === 0) {
+          throw new Error(`Invalid setup on '${id}': expected non-empty string`);
+        }
+        return raw.setup;
+      })(),
+      steps:
+        raw.steps !== undefined && raw.steps !== null
+          ? validateSteps(raw.steps, `${id}.steps`)
+          : undefined,
     });
   }
   return {
@@ -552,6 +698,7 @@ export function loadManifest(manifestPath = DEFAULT_CASES_PATH): {
     manifest: {
       version: 1,
       defaults: def as unknown as ParityDefaults,
+      ...(preamble !== undefined ? { preamble } : {}),
       cases,
     },
   };
@@ -583,6 +730,50 @@ export function selectCases(
   const idSet = new Set(caseIds);
   const modSet = new Set(mods);
   return allCases.filter((c) => idSet.has(c.id) || modSet.has(c.mod));
+}
+
+function isExecutableFile(filePath: string): boolean {
+  try {
+    if (!statSync(filePath).isFile()) return false;
+    if (process.platform !== "win32") {
+      accessSync(filePath, fsConstants.X_OK);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function findMarrowExe(explicit?: string | null): string | null {
+  const repoFound = findRepoMarrowExe(explicit);
+  if (repoFound && isExecutableFile(repoFound)) {
+    return repoFound;
+  }
+  const name = process.platform === "win32" ? "marrow.exe" : "marrow";
+  const pathEnv = process.env.PATH ?? process.env.Path ?? "";
+  if (pathEnv.length > 0) {
+    const whichHit =
+      Bun.which(name, { PATH: pathEnv }) ??
+      (name !== "marrow" ? Bun.which("marrow", { PATH: pathEnv }) : null);
+    if (whichHit && isExecutableFile(whichHit)) {
+      return resolve(whichHit);
+    }
+    for (const rawEntry of pathEnv.split(delimiter)) {
+      const entry = rawEntry.trim().replace(/^"(.*)"$/, "$1");
+      if (!entry) continue;
+      const candidate = join(entry, name);
+      if (isExecutableFile(candidate)) return resolve(candidate);
+    }
+  }
+  const home =
+    process.platform === "win32"
+      ? process.env.USERPROFILE || process.env.HOME || homedir()
+      : process.env.HOME || homedir();
+  if (home) {
+    const localBin = join(home, ".local", "bin", name);
+    if (isExecutableFile(localBin)) return resolve(localBin);
+  }
+  return null;
 }
 
 function resolveDiffEngine(
@@ -626,6 +817,29 @@ function findCasePng(rootDir: string, c: ParityCase, label: string): string | nu
     }
   }
   return null;
+}
+
+export function resolveGoldenPng(c: ParityCase, repoRoot = REPO_ROOT): string | null {
+  if (c.reference_mode !== "golden" || !c.golden_path) return null;
+  const cleaned = assertSafePathSyntax(c.golden_path, `golden_path for '${c.id}'`);
+  if (isAbsolute(cleaned)) {
+    throw new Error(`Invalid golden_path on '${c.id}': expected relative path`);
+  }
+  const safe = resolveSafeReadPath(cleaned, `golden_path for '${c.id}'`, repoRoot);
+  try {
+    const st = statSync(safe);
+    if (st.isFile()) return realpathSync(safe);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code !== "ENOENT") throw err;
+  }
+  return null;
+}
+
+function findReferencePng(refDir: string, c: ParityCase, repoRoot = REPO_ROOT): string | null {
+  const fromRefDir = findCasePng(refDir, c, "reference PNG");
+  if (fromRefDir !== null) return fromRefDir;
+  return resolveGoldenPng(c, repoRoot);
 }
 
 function writePngFile(img: RgbaImage, outPath: string): string {
@@ -791,7 +1005,7 @@ export function compareCases(opts: CompareOptions): ParityReport {
 
   try {
     for (const c of opts.cases) {
-      const refPath = findCasePng(refDir, c, "reference PNG");
+      const refPath = findReferencePng(refDir, c);
       const actualPath = findCasePng(marrowDir, c, "Marrow PNG");
       const base: Omit<
         ParityCaseResult,
@@ -840,10 +1054,15 @@ export function compareCases(opts: CompareOptions): ParityReport {
           full_diff_path: null,
           crop_diff_path: null,
           engine: null,
-          failure_reasons:
-            actualPath === null
-              ? [`missing reference PNG (${c.id}.png) and Marrow PNG`]
-              : [`missing reference PNG (${c.id}.png)`],
+          failure_reasons: (() => {
+            const expectedRef =
+              c.reference_mode === "golden" && c.golden_path
+                ? `${c.id}.png or ${c.golden_path}`
+                : `${c.id}.png`;
+            return actualPath === null
+              ? [`missing reference PNG (${expectedRef}) and Marrow PNG`]
+              : [`missing reference PNG (${expectedRef})`];
+          })(),
         });
         continue;
       }
@@ -1096,11 +1315,9 @@ function formatListMarkdown(
   for (const c of cases) {
     let status: string;
     if (refDir !== null) {
-      status = findCasePng(refDir, c, "reference PNG") ? "PRESENT" : "MISSING_REF";
+      status = findReferencePng(refDir, c) ? "PRESENT" : "MISSING_REF";
     } else if (c.reference_mode === "golden") {
-      status = c.golden_path && existsSync(resolveSafeReadPath(c.golden_path, "golden_path", REPO_ROOT))
-        ? "GOLDEN_OK"
-        : "GOLDEN_MISSING";
+      status = resolveGoldenPng(c) ? "GOLDEN_OK" : "GOLDEN_MISSING";
     } else {
       status = "UNSET_REF_DIR";
     }
@@ -1171,6 +1388,7 @@ export function runSelfTest(): {
   assert(loaded.manifest.defaults.env?.ALSOFT_DRIVERS === "null", "manifest must set ALSOFT_DRIVERS=null");
   const requiredIds = [
     "laser_node_3d",
+    "laser_node_3d_angle2",
     "laser_connector_3d",
     "laser_connector_adv_3d",
     "laser_node_gui_north",
@@ -1203,7 +1421,79 @@ export function runSelfTest(): {
     loaded.manifest.cases.some((c) => c.mod === "vanilla"),
     "manifest must include vanilla font/title/HUD cases"
   );
-  checks += 8;
+  assert(
+    Array.isArray(loaded.manifest.preamble) && loaded.manifest.preamble.length > 0,
+    "manifest must define non-empty shared preamble"
+  );
+  const preambleHasFloor = loaded.manifest.preamble!.some(
+    (s) =>
+      s.method === "POST" &&
+      s.path === "/act" &&
+      s.body?.type === "cmd" &&
+      typeof s.body.text === "string" &&
+      s.body.text.includes("/fill -16 63 -16 16 63 16")
+  );
+  assert(preambleHasFloor, "shared preamble must build y=63 arena floor");
+  const manifestById = new Map(loaded.manifest.cases.map((c) => [c.id, c]));
+  let steppedCount = 0;
+  let setupCount = 0;
+  for (const c of loaded.manifest.cases) {
+    assert(c.max_mae_full <= 0.002, `${c.id}: max_mae_full must be <= 0.002`);
+    assert(c.max_mae_crop <= 0.001, `${c.id}: max_mae_crop must be <= 0.001`);
+    assert(c.max_changed_pixel_pct <= 0.5, `${c.id}: max_changed_pixel_pct must be <= 0.5`);
+    if (c.mod === "laserio" || c.mod === "jei") {
+      assert(Array.isArray(c.steps) && c.steps.length > 0, `${c.id}: expected executable steps array`);
+      assert(c.setup === undefined, `${c.id}: prose setup must be replaced by steps`);
+      steppedCount++;
+    } else {
+      assert(typeof c.setup === "string" && c.setup.trim().length > 0, `${c.id}: expected setup string`);
+      setupCount++;
+    }
+  }
+  assert(steppedCount === 9 && setupCount === 20, `expected 9 stepped + 20 setup cases, got ${steppedCount} + ${setupCount}`);
+  const cmdTexts = (id: string): string[] =>
+    (manifestById.get(id)?.steps ?? [])
+      .filter((s) => s.path === "/act" && s.body?.type === "cmd" && typeof s.body.text === "string")
+      .map((s) => String(s.body!.text));
+  assert(
+    cmdTexts("laser_connector_3d").some((t) => t.includes("laserio:laser_connector[facing=down]")) &&
+      !cmdTexts("laser_connector_3d").some((t) => t.includes("facing=up")),
+    "laser_connector_3d must use facing=down"
+  );
+  assert(
+    cmdTexts("laser_connector_adv_3d").some((t) => t.includes("laserio:laser_connector_advanced[facing=down]")) &&
+      !cmdTexts("laser_connector_adv_3d").some((t) => t.includes("facing=up")),
+    "laser_connector_adv_3d must use facing=down"
+  );
+  const angle2Steps = manifestById.get("laser_node_3d_angle2")!.steps!;
+  const gravZeroIdx = angle2Steps.findIndex(
+    (s) => s.body?.type === "cmd" && String(s.body.text).includes("generic.gravity base set 0") && !String(s.body.text).includes("0.08")
+  );
+  const angle2ShotIdx = angle2Steps.findIndex((s) => s.method === "GET" && s.path.startsWith("/screenshot"));
+  const gravRestoreIdx = angle2Steps.findIndex(
+    (s) => s.body?.type === "cmd" && String(s.body.text).includes("generic.gravity base set 0.08")
+  );
+  assert(gravZeroIdx >= 0 && gravZeroIdx < angle2ShotIdx && gravRestoreIdx > angle2ShotIdx, "laser_node_3d_angle2 must disable gravity for shot and restore 0.08");
+  const beamSteps = manifestById.get("laser_beams_occluded")!.steps!;
+  let lastPos: [number, number, number] | null = null;
+  let interactCount = 0;
+  for (const s of beamSteps) {
+    if (s.body?.type === "teleport" && Array.isArray(s.body.pos) && s.body.pos.length === 3) {
+      lastPos = s.body.pos as [number, number, number];
+    } else if (s.body?.type === "interact" && Array.isArray(s.body.pos) && s.body.pos.length === 3) {
+      assert(lastPos !== null, "laser_beams_occluded must teleport before interact");
+      const [bx, by, bz] = s.body.pos as [number, number, number];
+      const dist = Math.hypot(bx + 0.5 - lastPos![0], by + 0.5 - (lastPos![1] + 1.62), bz + 0.5 - lastPos![2]);
+      assert(dist < 4.5, `laser_beams_occluded interact reach too far: ${dist.toFixed(2)}`);
+      interactCount++;
+    }
+  }
+  assert(interactCount === 2, "laser_beams_occluded must perform 2 wrench-link interacts");
+  assert(JSON.stringify(manifestById.get("laser_node_gui_north")!.crop) === "[264,140,552,404]", "laser_node_gui_north crop mismatch");
+  assert(JSON.stringify(manifestById.get("laser_card_item_gui")!.crop) === "[414,178,402,364]", "laser_card_item_gui crop mismatch");
+  assert(JSON.stringify(manifestById.get("jei_overlay_grid")!.crop) === "[916,8,356,704]", "jei_overlay_grid crop mismatch");
+  assert(JSON.stringify(manifestById.get("jei_recipe_lookup_gui")!.crop) === "[398,48,440,646]", "jei_recipe_lookup_gui crop mismatch");
+  checks += 20;
 
   const workDir = makeTempDir("marrow-parity-selftest");
   let testedMarrowCli = false;
@@ -1462,6 +1752,174 @@ export function runSelfTest(): {
       );
     }
 
+    // Schema validation for executable steps and backward-compatible setup strings
+    const writeTmpManifest = (name: string, payload: unknown): string => {
+      const p = join(workDir, name);
+      writeFileSync(p, JSON.stringify(payload));
+      return p;
+    };
+    const validDualPath = writeTmpManifest("dual.json", {
+      version: 1,
+      defaults: loaded.manifest.defaults,
+      preamble: [{ method: "POST", path: "/act", body: { type: "cmd", text: "/time set 6000" } }],
+      cases: [
+        {
+          id: "c_steps",
+          mod: "laserio",
+          reference_mode: "upstream_neoforge",
+          mc_version: "1.21.1",
+          camera: cam,
+          max_mae_full: 0.002,
+          max_mae_crop: 0.001,
+          max_changed_pixel_pct: 0.5,
+          steps: [
+            { method: "POST", path: "/config", body: { key: "laserio.enabled", value: "1" } },
+            { method: "POST", path: "/wait", body: { frames: 2 } },
+            { method: "GET", path: "/screenshot?stage=final", save: "c_steps.png" },
+          ],
+        },
+        {
+          id: "c_setup",
+          mod: "enderio",
+          reference_mode: "upstream_neoforge",
+          mc_version: "1.21.1",
+          camera: cam,
+          max_mae_full: 0.002,
+          max_mae_crop: 0.001,
+          max_changed_pixel_pct: 0.5,
+          setup: "Legacy prose setup",
+        },
+      ],
+    });
+    const dual = loadManifest(validDualPath);
+    assert(dual.manifest.preamble?.length === 1 && dual.manifest.cases[0]!.steps?.length === 3 && dual.manifest.cases[1]!.setup === "Legacy prose setup", "dual manifest load failed");
+    checks++;
+    const badManifestCases: [string, unknown, string][] = [
+      ["empty steps", { steps: [] }, "non-empty array"],
+      ["bad method", { steps: [{ method: "DELETE", path: "/act", body: { type: "quit" } }] }, "method"],
+      ["missing act type", { steps: [{ method: "POST", path: "/act", body: {} }] }, "body.type"],
+      ["empty wait", { steps: [{ method: "POST", path: "/wait", body: { timeout_ms: 1000 } }] }, "predicate"],
+      ["bad config value", { steps: [{ method: "POST", path: "/config", body: { key: "k", value: 1 } }] }, "body.value"],
+      ["get with body", { steps: [{ method: "GET", path: "/screenshot", body: {} }] }, "must not include"],
+      ["save traversal", { steps: [{ method: "GET", path: "/screenshot", save: "../a.png" }] }, "traversal"],
+      ["save slash", { steps: [{ method: "GET", path: "/screenshot", save: "sub/a.png" }] }, "plain filename"],
+      ["non-string setup", { setup: 123 }, "non-empty string"],
+    ];
+    for (let i = 0; i < badManifestCases.length; i++) {
+      const [label, extra, needle] = badManifestCases[i]!;
+      const p = writeTmpManifest(`bad_${i}.json`, {
+        version: 1,
+        defaults: loaded.manifest.defaults,
+        cases: [
+          {
+            id: "bad_case",
+            mod: "laserio",
+            reference_mode: "upstream_neoforge",
+            mc_version: "1.21.1",
+            camera: cam,
+            max_mae_full: 0.002,
+            max_mae_crop: 0.001,
+            max_changed_pixel_pct: 0.5,
+            ...(extra as Record<string, unknown>),
+          },
+        ],
+      });
+      expectThrow(() => loadManifest(p), needle, `manifest schema: ${label}`);
+    }
+
+    // golden_path resolution in compareCases (with empty refDir, override in refDir, missing golden, non-golden)
+    const emptyRefDir = join(workDir, "empty-ref");
+    mkdirSync(emptyRefDir, { recursive: true });
+    const sampleGoldenRel = "tests/e2e/snapshots/1.21.1/title.png";
+    const sampleGoldenAbs = resolve(REPO_ROOT, sampleGoldenRel);
+    if (existsSync(sampleGoldenAbs)) {
+      const goldenActDir = join(workDir, "golden-act");
+      mkdirSync(goldenActDir, { recursive: true });
+      copyFileSync(sampleGoldenAbs, join(goldenActDir, "golden_hit.png"));
+      writePngFile(base, join(goldenActDir, "golden_override.png"));
+      writePngFile(base, join(refDir, "golden_override.png"));
+      const goldenReport = compareCases({
+        manifest: loaded.manifest,
+        manifestPath: loaded.path,
+        cases: [
+          mkCase("golden_hit", {
+            reference_mode: "golden",
+            golden_path: sampleGoldenRel,
+            crop: [0, 0, 16, 16],
+          }),
+          mkCase("golden_missing", {
+            reference_mode: "golden",
+            golden_path: "tests/e2e/snapshots/1.21.1/does_not_exist.png",
+          }),
+          mkCase("upstream_ignores_golden", {
+            reference_mode: "upstream_neoforge",
+            golden_path: sampleGoldenRel,
+          }),
+        ],
+        refDir: emptyRefDir,
+        marrowDir: goldenActDir,
+        outDiffsDir: join(workDir, "diffs-golden"),
+        strict: true,
+        engine: "ts",
+      });
+      const gById = new Map(goldenReport.results.map((r) => [r.id, r]));
+      assert(gById.get("golden_hit")!.status === "PASS", "golden_path must be honored during --compare");
+      assert(gById.get("golden_hit")!.ref_path === realpathSync(sampleGoldenAbs), "golden_hit ref_path mismatch");
+      assert(gById.get("golden_missing")!.status === "MISSING_REF", "missing golden_path must be MISSING_REF");
+      assert(gById.get("upstream_ignores_golden")!.status === "MISSING_REF", "upstream_neoforge must ignore golden_path");
+      const overrideReport = compareCases({
+        manifest: synthManifest,
+        manifestPath: join(workDir, "manifest.json"),
+        cases: [
+          mkCase("golden_override", {
+            reference_mode: "golden",
+            golden_path: sampleGoldenRel,
+            crop: [0, 0, 16, 16],
+          }),
+        ],
+        refDir,
+        marrowDir: goldenActDir,
+        outDiffsDir: join(workDir, "diffs-golden-ovr"),
+        strict: true,
+        engine: "ts",
+      });
+      assert(overrideReport.results[0]!.status === "PASS", "explicit refDir file must override golden_path");
+      checks += 5;
+    }
+
+    // findMarrowExe PATH and ~/.local/bin discovery (when no repo-local build shadows them)
+    if (!findRepoMarrowExe(null)) {
+      const exeName = process.platform === "win32" ? "marrow.exe" : "marrow";
+      const fakePathDir = join(workDir, "fake-path");
+      const fakeHomeDir = join(workDir, "fake-home");
+      const fakeLocalBin = join(fakeHomeDir, ".local", "bin");
+      mkdirSync(fakePathDir, { recursive: true });
+      mkdirSync(fakeLocalBin, { recursive: true });
+      const fakePathBin = join(fakePathDir, exeName);
+      const fakeHomeBin = join(fakeLocalBin, exeName);
+      writeFileSync(fakePathBin, "", { mode: 0o755 });
+      writeFileSync(fakeHomeBin, "", { mode: 0o755 });
+      const savedPath = process.env.PATH;
+      const savedHome = process.env.HOME;
+      const savedProfile = process.env.USERPROFILE;
+      try {
+        process.env.PATH = fakePathDir;
+        process.env.HOME = fakeHomeDir;
+        process.env.USERPROFILE = fakeHomeDir;
+        assert(findMarrowExe(null) === resolve(fakePathBin), "findMarrowExe must find binary on PATH");
+        process.env.PATH = "";
+        assert(findMarrowExe(null) === resolve(fakeHomeBin), "findMarrowExe must find binary in ~/.local/bin");
+        checks += 2;
+      } finally {
+        if (savedPath === undefined) delete process.env.PATH;
+        else process.env.PATH = savedPath;
+        if (savedHome === undefined) delete process.env.HOME;
+        else process.env.HOME = savedHome;
+        if (savedProfile === undefined) delete process.env.USERPROFILE;
+        else process.env.USERPROFILE = savedProfile;
+      }
+    }
+
     // If marrow CLI binary is present, cross-check engine parity
     const marrowExe = findMarrowExe(process.env.MARROW_EXE ?? null);
     if (marrowExe) {
@@ -1657,16 +2115,17 @@ if (import.meta.main) {
               ok: true,
               manifest: loaded.path,
               defaults: loaded.manifest.defaults,
+              ...(loaded.manifest.preamble !== undefined ? { preamble: loaded.manifest.preamble } : {}),
               count: chosen.length,
               cases: chosen.map((c) => ({
                 ...c,
                 status:
                   refDir !== null
-                    ? findCasePng(refDir, c, "reference PNG")
+                    ? findReferencePng(refDir, c)
                       ? "PRESENT"
                       : "MISSING_REF"
                     : c.reference_mode === "golden"
-                      ? c.golden_path && existsSync(resolveSafeReadPath(c.golden_path, "golden_path", REPO_ROOT))
+                      ? resolveGoldenPng(c)
                         ? "GOLDEN_OK"
                         : "GOLDEN_MISSING"
                       : "UNSET_REF_DIR",
@@ -1687,7 +2146,7 @@ if (import.meta.main) {
       const missing: { id: string; mod: string; mc_version: string; reference_mode: ReferenceMode; expected: string }[] = [];
       let present = 0;
       for (const c of chosen) {
-        if (findCasePng(refDir, c, "reference PNG") !== null) {
+        if (findReferencePng(refDir, c) !== null) {
           present++;
         } else {
           missing.push({
@@ -1695,7 +2154,7 @@ if (import.meta.main) {
             mod: c.mod,
             mc_version: c.mc_version,
             reference_mode: c.reference_mode,
-            expected: `${c.id}.png`,
+            expected: c.reference_mode === "golden" && c.golden_path ? c.golden_path : `${c.id}.png`,
           });
         }
       }

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { HERO_SLIDES } from "../data/siteData";
 import { useStore } from "../lib/store";
+import { LazyVideo } from "./LazyVideo";
 
 const SLIDE_DURATION_MS = 4500;
 
@@ -16,6 +17,8 @@ export function HeroComparator() {
   const elapsedRef = useRef(0);
   const lastTickRef = useRef<number | null>(null);
   const [activeIdx, setActiveIdx] = useState(0);
+  const [activatedIds, setActivatedIds] = useState<Record<string, boolean>>({});
+  const [reducedMotion, setReducedMotion] = useState(false);
 
   const selectSlide = useCallback((idx: number) => {
     elapsedRef.current = 0;
@@ -24,25 +27,38 @@ export function HeroComparator() {
   }, []);
 
   useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mq = window.matchMedia("(prefers-reduced-motion: reduce)");
+    setReducedMotion(mq.matches);
+    const onChange = (e: MediaQueryListEvent) => setReducedMotion(e.matches);
+    if (typeof mq.addEventListener === "function") {
+      mq.addEventListener("change", onChange);
+      return () => mq.removeEventListener("change", onChange);
+    }
+    mq.addListener(onChange);
+    return () => mq.removeListener(onChange);
+  }, []);
+
+  useEffect(() => {
+    const slide = HERO_SLIDES[activeIdx];
+    if (!slide?.videoSrc) return;
+    setActivatedIds((prev) => (prev[slide.id] ? prev : { ...prev, [slide.id]: true }));
+  }, [activeIdx]);
+
+  useEffect(() => {
     if (playNonce === 0 || playNonce === lastNonceRef.current) return;
     lastNonceRef.current = playNonce;
     shellRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
   }, [playNonce]);
 
   useEffect(() => {
-    const mq =
-      typeof window !== "undefined" && typeof window.matchMedia === "function"
-        ? window.matchMedia("(prefers-reduced-motion: reduce)")
-        : null;
-    const reduced = mq?.matches ?? false;
-
     for (let i = 0; i < HERO_SLIDES.length; i++) {
       const el = fillRefs.current[i];
       if (!el) continue;
-      el.style.transform = i === activeIdx ? (reduced ? "scaleX(1)" : "scaleX(0)") : "scaleX(0)";
+      el.style.transform = i === activeIdx ? (reducedMotion ? "scaleX(1)" : "scaleX(0)") : "scaleX(0)";
     }
 
-    if (reduced || HERO_SLIDES.length <= 1) return;
+    if (reducedMotion || HERO_SLIDES.length <= 1) return;
 
     elapsedRef.current = 0;
     lastTickRef.current = null;
@@ -87,7 +103,7 @@ export function HeroComparator() {
       window.cancelAnimationFrame(rafId);
       document.removeEventListener("visibilitychange", onVis);
     };
-  }, [activeIdx]);
+  }, [activeIdx, reducedMotion]);
 
   const onTabKeyDown = (e: KeyboardEvent<HTMLButtonElement>, idx: number) => {
     let next: number | null = null;
@@ -126,6 +142,7 @@ export function HeroComparator() {
         <div className="media-stack">
           {HERO_SLIDES.map((slide, idx) => {
             const isActive = idx === activeIdx;
+            const mountVideo = Boolean(slide.videoSrc && activatedIds[slide.id]);
             return (
               <div
                 key={slide.id}
@@ -142,6 +159,17 @@ export function HeroComparator() {
                   fetchPriority={idx === 0 ? "high" : "low"}
                   decoding={idx === 0 ? "sync" : "async"}
                 />
+                {mountVideo && slide.videoSrc && (
+                  <LazyVideo
+                    className="stage-media"
+                    src={slide.videoSrc}
+                    poster={slide.src}
+                    width={1280}
+                    height={720}
+                    active={isActive}
+                    ariaLabel={slide.alt}
+                  />
+                )}
               </div>
             );
           })}

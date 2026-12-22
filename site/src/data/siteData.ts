@@ -1,3 +1,6 @@
+import type { StatusTone } from "../components/StatusTag";
+import type { CodeLang } from "../lib/highlight";
+
 export interface CompareLook {
   id: string;
   name: string;
@@ -12,7 +15,7 @@ export const VANILLA_LOOK: CompareLook = {
   src: "/media/standalone-sunset-vanilla.webp",
 };
 
-// Built-in single-pass LDR post-process grading presets (not OptiFine or Iris .zip shaderpacks).
+// Built-in 28-float UBO post-process grading presets (plus a separate .zip PassGraph compiler in packages/core/glsl).
 export const COMPARE_LOOKS: CompareLook[] = [
   { id: "comp", name: "Complementary Reimagined", short: "Complementary Reimagined", src: "/media/standalone-sunset-comp.webp" },
   { id: "unbound", name: "Complementary Unbound", short: "Complementary Unbound", src: "/media/standalone-sunset-unbound.webp" },
@@ -29,45 +32,51 @@ export interface HeroSlide {
   label: string;
   tag: string;
   src: string;
+  videoSrc?: string;
   alt: string;
   caption: string;
 }
 
+// Reversed hero order: Native pixel UI first for instant crisp LCP, followed by live 3D beam loop and Bloodstream preset.
 export const HERO_SLIDES: readonly HeroSlide[] = [
   {
     id: "native-ui",
     label: "Native pixel UI",
-    tag: "Prototype",
+    tag: "Prototype UI",
     src: "/media/standalone-showcase-dark.webp",
-    alt: "Static dark-slate Minecraft-native UI showcase with machine panel, probe plate, and inspector drawer",
-    caption: "Static UI showcase prototype; live profiler and keyboard input are in active build.",
+    alt: "Dark-slate Minecraft-native UI showcase with Ember Forge machine panel, top probe plate, and Marrow Inspector drawer on vanilla 26.1.2",
+    caption: "Integer-snapped 9-slice dark-slate panels rendered in one HUD pass on vanilla 26.1.2; inspector microsecond timings are static layout placeholders.",
   },
   {
     id: "laserio",
     label: "3D beam prototype",
-    tag: "Prototype",
+    tag: "Prototype slice",
     src: "/media/standalone-laserio-beams.webp",
-    alt: "Static prototype scene of dual-core red, gold, and cyan laser beams occluded behind a stone-brick pillar",
-    caption: "Static prototype scene showing depth-occluded dual-core beams; live node wiring is in active build.",
+    videoSrc: "/media/laserio-beams-loop.webm",
+    alt: "Open-cage 3D Laser Nodes and depth-occluded red, gold, and cyan dual-core beams behind a stone-brick pillar",
+    caption: "Open-cage 3D Laser Nodes and depth-occluded dual-core beams rendered natively in the world pass.",
   },
   {
     id: "bloodstream",
     label: "Bloodstream presets",
-    tag: "LDR preset",
+    tag: "Live · 30 presets",
     src: "/media/standalone-sunset-comp.webp",
-    alt: "Minecraft 26.1.2 sunset courtyard with Bloodstream built-in warm LDR grading preset",
-    caption: "Built-in single-pass LDR grading preset over standalone vanilla Minecraft 26.1.2.",
+    alt: "Standalone vanilla Minecraft 26.1.2 sunset courtyard with the Complementary Reimagined built-in grading preset",
+    caption: "Complementary Reimagined built-in 28-float UBO grading preset running on standalone vanilla Minecraft 26.1.2.",
   },
 ];
 
-// Counts verified against cli/main.blood, workspace.blood, packages/core/wire, and packages/core/pack.
+// Counts verified against cli/main.blood (registered_cli_subcommands), cli/cmd_new_check.blood (package_tier),
+// packages/core/wire/lib.blood (HOOK_ACTIVE_COUNT), packages/core/pack/lib.blood (MAX_SECTIONS),
+// and packages/game/datapack/c_tags.blood (C_TAG_COUNT).
 export const SITE_COUNTS = {
-  cliCommands: 25,
-  workspacePackages: 75,
+  cliCommands: 27,
+  workspacePackages: 84,
   hooks: 45,
   clotSections: 16,
   gradingPresets: 30,
   modPorts: 5,
+  conventionalTags: 296,
 } as const;
 
 export interface ComingFromLink {
@@ -81,6 +90,8 @@ export const COMING_FROM_LINKS: readonly ComingFromLink[] = [
   { label: "Forge 1.7.10", slug: "coming-from-forge-1710" },
   { label: "Mixin", slug: "coming-from-mixin" },
   { label: "Sodium & Iris", slug: "coming-from-sodium-iris" },
+  { label: "ModularUI2", slug: "coming-from-modularui" },
+  { label: "GeckoLib", slug: "coming-from-geckolib" },
 ];
 
 export const SAMPLE_MOD_CODE = `namespace coords
@@ -238,6 +249,9 @@ export const HOOK_DEFS = [
 export interface ClotSection {
   id: number;
   name: string;
+  magic?: string;
+  group: "core" | "content";
+  lookup: string;
   offsetHex: string;
   bytes: number;
   elems: string;
@@ -245,16 +259,1038 @@ export interface ClotSection {
   record: string;
 }
 
-// First 10 sections shown in /playground layout inspector (16 sections total in packages/core/pack).
+// All 16 aligned CLOTIMG1 sections from packages/core/pack/lib.blood (example 64-byte-aligned layout).
 export const CLOT_SECTIONS: ClotSection[] = [
-  { id: 0, name: "MOD_TABLE", offsetHex: "0x000140", bytes: 6400, elems: "200 mods", desc: "Fixed 32-byte records storing ID span, side, version span, caps_mask, and hooks_mask.", record: "id_off: u32, id_len: u16, side: u8, tier_flags: u8, ver_off: u32, ver_len: u32, caps_mask: u64, hooks_mask: u64" },
-  { id: 1, name: "TOPO_ORDER", offsetHex: "0x001A40", bytes: 448, elems: "200 u16", desc: "Deterministic Kahn topological execution order computed once during marrow fuse.", record: "[u16; mod_count] padded to 64 B" },
-  { id: 2, name: "HOOK_TABLES", offsetHex: "0x001C00", bytes: 2048, elems: "64 hooks", desc: "Per-hook compact mod-index arrays so dispatch only touches subscribers.", record: "64 x (offset_bytes: u32, count: u32)" },
-  { id: 3, name: "CAP_BITMAP", offsetHex: "0x002400", bytes: 1600, elems: "200 u64", desc: "Engine (bits 0..9) and host (bits 16..18) capability masks per slot.", record: "[u64; mod_count]" },
-  { id: 4, name: "ASSET_VFS", offsetHex: "0x002A40", bytes: 48128, elems: "1,718 files", desc: "SoA table sorted by xxh64(ns:path). O(log N) lookup returning a zero-alloc [u8] slice.", record: "hashes[N], path_offs[N], path_lens[N], data_offs[N], data_lens[N], flags[N]" },
-  { id: 5, name: "BIN_TABLES", offsetHex: "0x00E640", bytes: 184320, elems: "52,042 recipes", desc: "Pre-serialized blocks, items, tags, lang strings, and trigram recipe index.", record: "Binary SoA + inverted trigram postings" },
-  { id: 6, name: "CLASS_PATCHES", offsetHex: "0x03B640", bytes: 61440, elems: "14 classes", desc: "AOT pre-patched .class blobs indexed by xxh64(internal_name) for zero-transform warm boots.", record: "(hash: u64, off: u64, len: u32, orig_hash: u64)" },
-  { id: 7, name: "TEX_ATLAS", offsetHex: "0x04A640", bytes: 262144, elems: "12 LUTs", desc: "Packed RGBA8/R8 noise, blue-noise, and color LUT textures with 16-byte headers.", record: "TexHeader { w: u32, h: u32, channels: u32, data_off: u32 }" },
-  { id: 8, name: "SHADER_CACHE", offsetHex: "0x08A640", bytes: 98304, elems: "30 presets", desc: "Pre-compiled Bloodstream built-in grading preset parameters and GLSL 330 core templates.", record: "PresetDesc[30] + template slices" },
-  { id: 9, name: "DATA_ARENA", offsetHex: "0x0A2640", bytes: 383488, elems: "Pool", desc: "Immutable 64-byte-padded byte pool referenced directly by offsets in sections 0..8.", record: "Raw immutable [u8] slice (0 heap copies)" },
+  {
+    id: 0,
+    name: "MOD_TABLE",
+    group: "core",
+    lookup: "O(1)",
+    offsetHex: "0x000140",
+    bytes: 6400,
+    elems: "200 mods",
+    desc: "Fixed 32-byte records storing ID span, side, version span, caps_mask, and hooks_mask.",
+    record: "id_off: u32, id_len: u16, side: u8, tier_flags: u8, ver_off: u32, ver_len: u32, caps_mask: u64, hooks_mask: u64",
+  },
+  {
+    id: 1,
+    name: "TOPO_ORDER",
+    group: "core",
+    lookup: "O(1)",
+    offsetHex: "0x001A40",
+    bytes: 448,
+    elems: "200 u16",
+    desc: "Deterministic Kahn topological execution order computed once during marrow fuse.",
+    record: "[u16; mod_count] padded to 64 B",
+  },
+  {
+    id: 2,
+    name: "HOOK_TABLES",
+    group: "core",
+    lookup: "O(1)",
+    offsetHex: "0x001C00",
+    bytes: 2048,
+    elems: "64 hooks",
+    desc: "Per-hook compact mod-index arrays so dispatch touches only subscribed slots.",
+    record: "64 x (offset_bytes: u32, count: u32) + [u16] index lists",
+  },
+  {
+    id: 3,
+    name: "CAP_BITMAP",
+    group: "core",
+    lookup: "O(1)",
+    offsetHex: "0x002400",
+    bytes: 1600,
+    elems: "200 u64",
+    desc: "Engine (bits 0..9) and host (bits 16..18) capability masks per mod slot.",
+    record: "[u64; mod_count]",
+  },
+  {
+    id: 4,
+    name: "ASSET_VFS",
+    group: "core",
+    lookup: "O(log N)",
+    offsetHex: "0x002A40",
+    bytes: 48128,
+    elems: "1,718 files",
+    desc: "SoA table sorted by xxh64(ns:path). Binary search returns a zero-alloc [u8] slice.",
+    record: "hashes[N], path_offs[N], path_lens[N], data_offs[N], data_lens[N], flags[N]",
+  },
+  {
+    id: 5,
+    name: "BIN_TABLES",
+    group: "core",
+    lookup: "O(1)",
+    offsetHex: "0x00E640",
+    bytes: 184320,
+    elems: "Registry blobs",
+    desc: "Pre-serialized binary registry tables packed ahead of launch with zero JSON parsing.",
+    record: "64-byte-aligned serialized binary registry directory",
+  },
+  {
+    id: 6,
+    name: "CLASS_PATCHES",
+    group: "core",
+    lookup: "O(log N)",
+    offsetHex: "0x03B640",
+    bytes: 61440,
+    elems: "14 classes",
+    desc: "AOT pre-patched .class blobs indexed by xxh64(jvm_name) for zero-transform warm boots.",
+    record: "(hash: u64, off: u64, len: u32, orig_hash: u64)",
+  },
+  {
+    id: 7,
+    name: "TEX_ATLAS",
+    group: "core",
+    lookup: "O(log N)",
+    offsetHex: "0x04A640",
+    bytes: 262144,
+    elems: "12 atlases",
+    desc: "Packed 16-byte texture headers followed by u64 name hashes for direct GPU upload.",
+    record: "TexHeader { w: u32, h: u32, channels: u32, data_off: u32 } + hashes[N]",
+  },
+  {
+    id: 8,
+    name: "SHADER_CACHE",
+    group: "core",
+    lookup: "O(log N)",
+    offsetHex: "0x08A640",
+    bytes: 98304,
+    elems: "30 presets",
+    desc: "SoA shader blob table sorted by xxh64(id) holding Bloodstream preset parameters and GLSL 330 templates.",
+    record: "hashes[N] + PresetDesc[30] + template slices",
+  },
+  {
+    id: 9,
+    name: "DATA_ARENA",
+    group: "core",
+    lookup: "O(1)",
+    offsetHex: "0x0A2640",
+    bytes: 383488,
+    elems: "Byte pool",
+    desc: "Immutable 64-byte-padded byte pool referenced directly by offsets across sections 0..15.",
+    record: "Raw immutable [u8] slice (0 heap copies)",
+  },
+  {
+    id: 10,
+    name: "CONTENT_DEFS",
+    magic: "MCDF",
+    group: "content",
+    lookup: "O(1)",
+    offsetHex: "0x100040",
+    bytes: 49152,
+    elems: "16 tables",
+    desc: "Declarative blocks, items, tools, armor, fluids, and tags packed into fixed-stride tables.",
+    record: "MCNT v1 header (0x4D434E54) + 16 fixed-stride tables + optional MSHP shapes",
+  },
+  {
+    id: 11,
+    name: "RECIPE_GRAPH",
+    magic: "MRCP",
+    group: "content",
+    lookup: "O(1) trigram",
+    offsetHex: "0x10C040",
+    bytes: 131072,
+    elems: "52,042 recipes",
+    desc: "Recipe graph v2 (shaped, shapeless, and machine inputs) paired with a frozen trigram search index.",
+    record: "MRC2 header (0x3243524D) + SoA recipes + inverted trigram postings",
+  },
+  {
+    id: 12,
+    name: "MODELS_PACK",
+    magic: "MMDL",
+    group: "content",
+    lookup: "O(log N)",
+    offsetHex: "0x12C040",
+    bytes: 163840,
+    elems: "3,644 models",
+    desc: "Baked static block quads, 47-tile connected-texture rules, and multi-part skeletal rigs.",
+    record: "MMDL header (0x4C444D4D) + Vertex32 quads + CTM masks + rig bones",
+  },
+  {
+    id: 13,
+    name: "LOCALIZATION",
+    magic: "MLOC",
+    group: "content",
+    lookup: "O(log N)",
+    offsetHex: "0x154040",
+    bytes: 71232,
+    elems: "384 langs",
+    desc: "Per-locale sorted UTF-8 localization tables returning zero-copy string slices by xxh64 key.",
+    record: "MLOC header (0x434F4C4D) + locale directory + sorted (hash: u64, off, len)",
+  },
+  {
+    id: 14,
+    name: "ENTITIES_COMBAT",
+    magic: "MECB",
+    group: "content",
+    lookup: "O(1)",
+    offsetHex: "0x165680",
+    bytes: 40960,
+    elems: "5 sub-tables",
+    desc: "Entity archetypes, gear attributes, combat damage types, loot tables, and advancement nodes.",
+    record: "MECB header (0x4243454D) + entity, gear, combat, loot, advancement slices",
+  },
+  {
+    id: 15,
+    name: "WORLDGEN_DIMS",
+    magic: "MWGN",
+    group: "content",
+    lookup: "O(1)",
+    offsetHex: "0x16F680",
+    bytes: 65536,
+    elems: "4 sub-tables",
+    desc: "Density functions, biome palettes, structure pools, and custom dimension sky/fog descriptors.",
+    record: "MWGN header (0x4E47574D) + density, biome, structure, dimension tables",
+  },
+];
+
+// Canonical 7 topological PassKind phases from packages/core/glsl/pass_graph.blood.
+export interface GlslPipelinePhase {
+  id: string;
+  label: string;
+  stage: string;
+  role: string;
+}
+
+export const GLSL_PIPELINE_PHASES: readonly GlslPipelinePhase[] = [
+  { id: "shadow", label: "Shadow", stage: "shadow", role: "Depth and shadowcolor geometry pass" },
+  { id: "shadowcomp", label: "ShadowComp", stage: "shadowcomp*", role: "Post-shadow fullscreen compute/composite" },
+  { id: "prepare", label: "Prepare", stage: "prepare*", role: "Pre-gbuffer fullscreen preparation" },
+  { id: "gbuffers", label: "Gbuffers", stage: "gbuffers_*", role: "Terrain, entity, sky, and hand geometry" },
+  { id: "deferred", label: "Deferred", stage: "deferred*", role: "Post-opaque fullscreen lighting" },
+  { id: "composite", label: "Composite", stage: "composite*", role: "Post-translucent effects and ping-pong" },
+  { id: "final", label: "Final", stage: "final", role: "Tonemap and present to host backbuffer" },
+];
+
+export interface GlslVerifiedPack {
+  id: string;
+  name: string;
+  passes: number;
+  options: number;
+  blocks: number;
+  shadowResPx: number;
+  summary: string;
+  highlights: readonly string[];
+  status: string;
+}
+
+export const GLSL_VERIFIED_PACKS: readonly GlslVerifiedPack[] = [
+  {
+    id: "bsl",
+    name: "BSL",
+    passes: 28,
+    options: 381,
+    blocks: 788,
+    shadowResPx: 2048,
+    summary: "Compiled into a 28-pass topological graph with 2048px shadow map and 381 parsed shader options.",
+    highlights: [
+      "RGBA16F and R11F_G11F_B10F buffer formats",
+      "788 block.properties material ID mappings",
+      "#line-accurate #include expansion",
+    ],
+    status: "PassGraph compiled",
+  },
+  {
+    id: "comp-reimagined",
+    name: "Complementary Reimagined",
+    passes: 26,
+    options: 406,
+    blocks: 1454,
+    shadowResPx: 1024,
+    summary: "Compiled into a 26-pass graph with 406 preprocessor options and 1,454 mapped block IDs.",
+    highlights: [
+      "Shadow, deferred, and composite stages resolved",
+      "1,454 block.properties material ID mappings",
+      "Ping-pong colortex flip_mask tracking",
+    ],
+    status: "PassGraph compiled",
+  },
+  {
+    id: "comp-unbound",
+    name: "Complementary Unbound",
+    passes: 26,
+    options: 406,
+    blocks: 1454,
+    shadowResPx: 1024,
+    summary: "Compiled into a 26-pass graph with 406 options and per-dimension world0/world-1/world1 overrides.",
+    highlights: [
+      "world0, world-1, and world1 dimension overrides",
+      "1,454 block.properties material ID mappings",
+      "Inheritance fallback across gbuffers_* stages",
+    ],
+    status: "PassGraph compiled",
+  },
+  {
+    id: "makeup-ultrafast",
+    name: "MakeUp - UltraFast",
+    passes: 24,
+    options: 128,
+    blocks: 2809,
+    shadowResPx: 100,
+    summary: "Compiled into a 24-pass graph with 128 options, 2,809 block IDs, and 100px shadow default.",
+    highlights: [
+      "2,809 block.properties material ID mappings",
+      "Lazy MRT bitmask pruning for unused colortex slots",
+      "@budget(max_heap_allocs: 0) directive scanning",
+    ],
+    status: "PassGraph compiled",
+  },
+];
+
+export interface GameplaySwipePair {
+  id: string;
+  label: string;
+  leftSrc: string;
+  leftLabel: string;
+  leftAlt: string;
+  rightSrc: string;
+  rightLabel: string;
+  rightAlt: string;
+  caption: string;
+  packages: readonly string[];
+  guideSlug: string;
+  guideLabel: string;
+}
+
+export const GAMEPLAY_SWIPE_PAIRS: readonly GameplaySwipePair[] = [
+  {
+    id: "cmd-particles",
+    label: "Command & particles",
+    leftSrc: "/media/ember-cmd-crimson.webp",
+    leftLabel: "/ember color #DC1F3A",
+    leftAlt: "Standalone vanilla 26.1.2 sunset courtyard after running /ember color #DC1F3A with crimson GPU particle slash arc",
+    rightSrc: "/media/ember-cmd-ice.webp",
+    rightLabel: "/ember color #38BDF8",
+    rightAlt: "Standalone vanilla 26.1.2 sunset courtyard after running /ember color #38BDF8 with ice-blue GPU particle slash arc",
+    caption: "Typed /ember color slash commands mutate live GPU particle slash-arc tints from crimson (#DC1F3A) to ice-blue (#38BDF8).",
+    packages: ["packages/game/cmd", "packages/engine/particle"],
+    guideSlug: "first-command",
+    guideLabel: "First command guide",
+  },
+  {
+    id: "multiblock",
+    label: "3x3x3 multiblock",
+    leftSrc: "/media/docs/first-multiblock-compare-before.webp",
+    leftLabel: "Unformed shell",
+    leftAlt: "Camera-locked superflat arena showing an unformed 3x3x3 brick structure before controller assembly",
+    rightSrc: "/media/docs/first-multiblock-compare-after.webp",
+    rightLabel: "Formed controller",
+    rightAlt: "Camera-locked superflat arena showing the formed and lit Ember 3x3x3 multiblock controller",
+    caption: "Identical-camera capture of a 3x3x3 brick shell snapping into a formed Ember multiblock controller.",
+    packages: ["packages/game/content", "packages/engine/world_pool"],
+    guideSlug: "first-multiblock",
+    guideLabel: "First multiblock guide",
+  },
+  {
+    id: "dimension",
+    label: "Custom dimension",
+    leftSrc: "/media/docs/first-dimension-compare-before-poster.webp",
+    leftLabel: "Crimson wastes",
+    leftAlt: "Camera-locked custom dimension portal shrine with crimson wastes sky and fog",
+    rightSrc: "/media/docs/first-dimension-compare-after-poster.webp",
+    rightLabel: "Amethyst twilight",
+    rightAlt: "Camera-locked custom dimension portal shrine shifted to amethyst twilight sky and fog",
+    caption: "Custom dimension sky, fog, and atmosphere state switching cleanly across the same portal shrine.",
+    packages: ["packages/game/portal", "packages/game/worldgen"],
+    guideSlug: "first-dimension",
+    guideLabel: "First dimension guide",
+  },
+  {
+    id: "redstone",
+    label: "Redstone logic",
+    leftSrc: "/media/docs/first-redstone-compare-before.webp",
+    leftLabel: "Unpowered ring",
+    leftAlt: "Camera-locked redstone repeater and lamp logic ring in its unpowered state",
+    rightSrc: "/media/docs/first-redstone-compare-after.webp",
+    rightLabel: "Powered signal",
+    rightAlt: "Camera-locked redstone repeater and lamp logic ring with repeaters and lamps lit",
+    caption: "Redstone repeater and lamp logic ring toggling from unpowered idle to full lit signal propagation.",
+    packages: ["packages/game/graph", "packages/engine/world_mirror"],
+    guideSlug: "first-redstone",
+    guideLabel: "First redstone guide",
+  },
+];
+
+export interface ModPortDetail {
+  id: string;
+  name: string;
+  license: string;
+  upstream: string;
+  files: number;
+  loc: number;
+  status: string;
+  tone: StatusTone;
+  summary: string;
+  subsystems: readonly string[];
+  active?: boolean;
+}
+
+// File and line counts verified directly across mods/*/*.blood (138,902 lines across 146 Blood files).
+export const MOD_PORTS_DETAIL: readonly ModPortDetail[] = [
+  {
+    id: "laserio",
+    name: "LaserIO",
+    license: "MIT",
+    upstream: "Direwolf20-MC/LaserIO",
+    files: 17,
+    loc: 18824,
+    status: "Prototype slice",
+    tone: "warn",
+    summary: "9-channel item, fluid, energy, and redstone routing with open-cage 3D nodes and six-face card screens.",
+    subsystems: [
+      "9-channel item, fluid, energy, and redstone transfer solver",
+      "Open-cage 3D Laser Node + depth-occluded dual-core beams",
+      "Six-face (U/D/N/S/W/E) card matrix, docked Holder, and 37 MIT button sprites",
+    ],
+    active: true,
+  },
+  {
+    id: "enderio",
+    name: "Ender IO",
+    license: "Unlicense / CC0",
+    upstream: "Team-EnderIO/EnderIO",
+    files: 38,
+    loc: 32157,
+    status: "Sim, assets & GUI",
+    tone: "neutral",
+    summary: "4-in-1 single-block conduit bundles, SAG Mill, Alloy Smelter, capacitor scaling, and aligned native screens.",
+    subsystems: [
+      "4-in-1 single-block 3D conduit bundle mesher",
+      "SAG Mill, Alloy Smelter, and capacitor tier scaling",
+      "6 aligned pixel-native screens and imported atlas assets",
+    ],
+  },
+  {
+    id: "refinedstorage",
+    name: "Refined Storage 2",
+    license: "MIT",
+    upstream: "refinedmods/refinedstorage2",
+    files: 25,
+    loc: 28000,
+    status: "Sim, assets & GUI",
+    tone: "neutral",
+    summary: "Graph-based storage networks, Exact and Fuzzy autocrafting, storage disks, and dyeable bus families.",
+    subsystems: [
+      "Network graph autocrafting solver (Exact and Fuzzy)",
+      "Item and fluid storage disks with external storage links",
+      "5 dyeable bus families and terminal search UI",
+    ],
+  },
+  {
+    id: "mekanism",
+    name: "Mekanism",
+    license: "MIT",
+    upstream: "mekanism/Mekanism",
+    files: 39,
+    loc: 35722,
+    status: "Sim, assets & GUI",
+    tone: "neutral",
+    summary: "Chemical transport networks, thermodynamics, radiation decay, and tiered processing factories.",
+    subsystems: [
+      "Gas, infuse, slurry, and pigment chemical networks",
+      "Thermodynamics solver and radiation decay simulation",
+      "Enrichment and crushing factories with 8 aligned screens",
+    ],
+  },
+  {
+    id: "jei",
+    name: "JEI",
+    license: "MIT",
+    upstream: "mezz/JustEnoughItems",
+    files: 27,
+    loc: 24199,
+    status: "Sim, assets & GUI",
+    tone: "neutral",
+    summary: "Frozen trigram search over 52,042 packed MRCP v2 recipes with R/U lookup, bookmarks, and sprite blits.",
+    subsystems: [
+      "Frozen trigram search index backed by MRCP v2",
+      "Recipe (R) and usage (U) lookup overlay",
+      "Persistent bookmark list and 51 imported MIT sprites",
+    ],
+  },
+];
+
+export interface ComingFromDiff {
+  id: string;
+  label: string;
+  legacyTitle: string;
+  legacyLang: CodeLang;
+  legacyCode: string;
+  bloodTitle: string;
+  bloodCode: string;
+  delta: string;
+  summary: string;
+  guideSlug: string;
+}
+
+export const COMING_FROM_DIFFS: readonly ComingFromDiff[] = [
+  {
+    id: "neoforge",
+    label: "NeoForge",
+    legacyTitle: "NeoForge (Java + TOML)",
+    legacyLang: "c",
+    legacyCode: `// neoforge.mods.toml + EmberMod.java + BlockEntity
+@Mod("ember")
+public class EmberMod {
+    public static final DeferredRegister.Blocks BLOCKS =
+        DeferredRegister.createBlocks("ember");
+    public static final DeferredBlock<KilnBlock> KILN =
+        BLOCKS.register("kiln", () -> new KilnBlock(props));
+
+    public EmberMod(IEventBus bus) {
+        BLOCKS.register(bus);
+        bus.addListener(this::registerCaps);
+    }
+
+    private void registerCaps(RegisterCapabilitiesEvent e) {
+        e.registerBlockEntity(Capabilities.ItemHandler.BLOCK,
+            KILN_BE.get(), (be, side) -> be.items);
+    }
+}`,
+    bloodTitle: "Marrow (Blood)",
+    bloodCode: `// marrow.blood + lib.blood
+Mod {
+    id: "ember"
+    name: "Ember"
+    version: "0.1.0"
+    side: .Both
+    mc: ["1.21.1", "26.1.2"]
+    caps: [.Assets, .Machine, .Hud]
+    hooks: [.Init, .ServerTick, .Hud2d]
+}
+
+pub fn register_kiln(mut b: content.ContentPackBuilder) {
+    let _id: u32 = b.add_block("ember:kiln", 3.5f32, 12u8)
+}`,
+    delta: "Zero IEventBus · zero reflection",
+    summary: "Replace DeferredRegister, annotation scanning, and event bus wiring with one declarative manifest and flat content builder.",
+    guideSlug: "coming-from-neoforge",
+  },
+  {
+    id: "fabric",
+    label: "Fabric",
+    legacyTitle: "Fabric (Java + JSON)",
+    legacyLang: "c",
+    legacyCode: `// fabric.mod.json + CompassClient.java
+{
+  "schemaVersion": 1,
+  "id": "compass",
+  "environment": "client",
+  "entrypoints": { "client": ["dev.example.CompassClient"] }
+}
+
+public class CompassClient implements ClientModInitializer {
+    @Override
+    public void onInitializeClient() {
+        HudRenderCallback.EVENT.register((ctx, delta) -> {
+            ctx.drawText(client.textRenderer, "Compass", 16, 16, -1, true);
+        });
+    }
+}`,
+    bloodTitle: "Marrow (Blood)",
+    bloodCode: `namespace compass
+
+/// Draws the compass header directly in the Hud2d hook.
+pub fn on_hud() needs { marrow.Ui } {
+    marrow.Ui.text("compass.title", "Compass", 16.0f32, 16.0f32, 0xF2F2EFFFu32)
+}
+
+Mod {
+    id: "compass"
+    name: "Compass HUD"
+    version: "0.1.0"
+    side: .Client
+    mc: ["1.7.10", "1.21.1", "26.1.2"]
+    caps: [.Hud]
+    hooks: [.Hud2d]
+}`,
+    delta: "No reflection entrypoints · 3 MC eras",
+    summary: "Declare the hook once and keep the exact same HUD callback across 1.7.10, 1.21.1, and 26.1.2.",
+    guideSlug: "coming-from-fabric",
+  },
+  {
+    id: "forge-1710",
+    label: "Forge 1.7.10",
+    legacyTitle: "Forge 1.7.10 (Java 8)",
+    legacyLang: "c",
+    legacyCode: `@Mod(modid = "ember", name = "Ember", version = "0.1.0")
+public class EmberMod {
+    @Mod.EventHandler
+    public void preInit(FMLPreInitializationEvent event) {
+        GameRegistry.registerBlock(new BlockKiln(), "kiln");
+        GameRegistry.registerTileEntity(TileKiln.class, "ember:kiln");
+    }
+}
+
+public class BlockKiln extends Block {
+    public BlockKiln() {
+        super(Material.rock);
+        setBlockName("ember.kiln");
+        setHardness(3.5F);
+    }
+}`,
+    bloodTitle: "Marrow (Blood)",
+    bloodCode: `namespace ember
+
+Mod {
+    id: "ember"
+    name: "Ember"
+    version: "0.1.0"
+    side: .Both
+    mc: ["1.7.10", "1.21.1", "26.1.2"]
+    caps: [.Assets, .Machine]
+    hooks: [.RegisterContent, .ServerTick]
+}
+
+pub fn on_register(mut b: content.ContentPackBuilder) {
+    let _id: u32 = b.add_block("ember:kiln", 3.5f32, 0u8)
+}`,
+    delta: "No Forge · no TileEntity subclasses",
+    summary: "Attach to unmodified vanilla 1.7.10 on Java 8 + LWJGL 2 without subclassing legacy Block or TileEntity internals.",
+    guideSlug: "coming-from-forge-1710",
+  },
+  {
+    id: "mixin",
+    label: "Mixin",
+    legacyTitle: "Mixin (Bytecode @Inject)",
+    legacyLang: "c",
+    legacyCode: `@Mixin(ServerPlayerGameMode.class)
+public class ProtectMixin {
+    @Inject(
+        method = "destroyBlock(Lnet/minecraft/core/BlockPos;)Z",
+        at = @At("HEAD"),
+        cancellable = true
+    )
+    private void onBreak(BlockPos pos,
+                         CallbackInfoReturnable<Boolean> cir) {
+        if (pos.getY() < 0 && pos.getX() == 0 && pos.getZ() == 0) {
+            cir.setReturnValue(false);
+        }
+    }
+}`,
+    bloodTitle: "Marrow (Blood)",
+    bloodCode: `namespace protect
+
+/// Returns true when the block coordinate is protected from breaking.
+pub fn should_cancel_break(x: i32, y: i32, z: i32) -> bool {
+    y < 0i32 && x == 0i32 && z == 0i32
+}
+
+/// Cancels protected breaks via the typed BlockBreak hook.
+pub fn on_block_break(x: i32, y: i32, z: i32) -> u32 needs { marrow.Host } {
+    if should_cancel_break(x, y, z) {
+        marrow.Host.log(marrow.LogLevel.Warn, "blocked break")
+        return wire.OUT_CANCEL_EVENT
+    }
+    0u32
+}`,
+    delta: "Zero string descriptors · 0 ASM collisions",
+    summary: "Return OUT_CANCEL_EVENT from a typed hook ordered by Kahn topological sort instead of injecting fragile JVM descriptors.",
+    guideSlug: "coming-from-mixin",
+  },
+  {
+    id: "modularui",
+    label: "ModularUI2",
+    legacyTitle: "ModularUI2 (Widget Tree)",
+    legacyLang: "c",
+    legacyCode: `public ModularPanel buildUI(PlayerGuiData data, PanelSyncManager mgr) {
+    ModularPanel panel = ModularPanel.defaultPanel("forge", 216, 192);
+    panel.child(new TextWidget<>("Ember Forge").pos(8, 6))
+        .child(new ButtonWidget<>()
+            .pos(166, 6).size(42, 14)
+            .overlay(IKey.dynamic(() -> dark ? "Dark" : "Light"))
+            .onMousePressed(btn -> {
+                dark = !dark;
+                return true;
+            }))
+        .bindPlayerInventory();
+    return panel;
+}`,
+    bloodTitle: "Marrow (Blood)",
+    bloodCode: `namespace forge
+
+/// Draws the Ember Forge panel on the integer pixel grid.
+pub fn on_hud(mut dark: bool) -> bool needs { marrow.Ui } {
+    let r: marrow.Rect = marrow.rect(90.0f32, 108.0f32, 216.0f32, 192.0f32)
+    if marrow.Ui.panel("machine_panel", "Ember Forge", r) {
+        let lbl: str = if dark { "Dark" } else { "Light" }
+        let btn: marrow.Rect = marrow.rect(256.0f32, 114.0f32, 42.0f32, 14.0f32)
+        if marrow.Ui.button("theme_toggle", lbl, btn) {
+            return !dark
+        }
+    }
+    dark
+}`,
+    delta: "Immediate mode · auto semantic UI tree",
+    summary: "Emit integer-snapped 9-slice panels directly with no retained widget graph or manual sync boilerplate; every control enters the MCP tree.",
+    guideSlug: "coming-from-modularui",
+  },
+];
+
+export interface TierDagLayer {
+  tier: number;
+  name: string;
+  role: string;
+  ceiling: string;
+  packages: readonly string[];
+}
+
+// Exact 84 canonical packages and Tier 0..7 assignments verified against cli/cmd_new_check.blood (package_tier).
+// Counts: 1, 21, 24, 9, 1, 4, 23, 1 (total = 84).
+export const TIER_DAG_LAYERS: readonly TierDagLayer[] = [
+  {
+    tier: 0,
+    name: "Bedrock",
+    role: "Zero-allocation endian, UTF-8, hashing, sorting, and bounded slice helpers.",
+    ceiling: "@budget(max_heap_allocs: 0) · pure",
+    packages: ["prim"],
+  },
+  {
+    tier: 1,
+    name: "Core Codecs & OS",
+    role: "Wire ABI, .clot packing, math, imaging, C11 sys shim, resources, graphs, NBT, text, ZIP, font, and GL dispatch.",
+    ceiling: "Depends on Tier 0 only",
+    packages: [
+      "wire", "pack", "math", "image", "sys", "resource", "graph", "thermo", "nbt",
+      "text", "cmd", "semver", "audio", "font", "zip", "input", "expr", "theme", "http", "bcfg", "gl_api",
+    ],
+  },
+  {
+    tier: 2,
+    name: "Compilers & Domain",
+    role: "GLSL PassGraph compiler, MVMAP mappings, AOT bytecode patches, MCP1 components, datapacks, meshes, combat, net, and chunks.",
+    ceiling: "Depends on Tiers 0..1",
+    packages: [
+      "manifest", "save", "craft", "layout", "mesh", "content", "combat", "ai", "net",
+      "noise", "anim", "schematic", "particle", "diag", "portal", "chunk", "video", "launcher",
+      "mappings", "abi_vtable", "patch", "glsl", "component", "datapack",
+    ],
+  },
+  {
+    tier: 3,
+    name: "SDK & Engine Pools",
+    role: "5-service mod SDK, GPU backend (HudFbo, IconBaker, MDI), world mirrors/pools, storage, worldgen, bot, and asset importer.",
+    ceiling: "Depends on Tiers 0..2",
+    packages: [
+      "marrow", "storage", "progress", "worldgen", "bot", "importer", "gpu",
+      "world_mirror", "world_pool",
+    ],
+  },
+  {
+    tier: 4,
+    name: "Native Pixel UI",
+    role: "Constraint, flex, grid, scroll, and 9-slice immediate-mode widget engine snapped to integer GUI scale.",
+    ceiling: "Depends on Tiers 0..3",
+    packages: ["ui"],
+  },
+  {
+    tier: 5,
+    name: "Tooling & Kits",
+    role: "Single native CLI (25 commands), headless agent/MCP driver, vanilla stone UI kit, and studio inspector kit.",
+    ceiling: "Depends on Tiers 0..4",
+    packages: ["agent", "kit_studio", "kit_vanilla", "cli"],
+  },
+  {
+    tier: 6,
+    name: "Mods & Vessel Suite",
+    role: "Bloodstream, 6 showcase/example mods, 5 classic mod ports, and Vessel plus its 10 native performance modules.",
+    ceiling: "Sandboxed engine caps (host caps opt-in)",
+    packages: [
+      "bloodstream", "vitals", "optic", "probe", "siphon", "ember",
+      "showcase", "mekanism", "enderio", "refinedstorage", "jei", "laserio",
+      "vessel", "ferrite", "dynamicfps", "badopt", "entitycull", "hudcache",
+      "perf_terrain", "perf_batch", "perf_startup", "perf_sim", "c2me",
+    ],
+  },
+  {
+    tier: 7,
+    name: "Host Runtime",
+    role: "Native C ABI shared library (marrow.dll, libmarrow.dylib, libmarrow.so) bridging the JVM host to fused mods.",
+    ceiling: "Top-level orchestrator · 0 dependents",
+    packages: ["runtime"],
+  },
+];
+
+export interface AgentUiTreeNode {
+  id: string;
+  role: "panel" | "tab" | "button" | "gauge" | "slot" | "input" | "sparkline" | "overlay";
+  label: string;
+  value?: string;
+  /** Physical pixel rect on the 1280x720 standalone-showcase-dark.webp capture (640x360 logical at 2x GUI scale). */
+  rect: { x: number; y: number; w: number; h: number };
+  /** Exact percentage rect relative to 1280x720 for responsive vector highlight boxes. */
+  pct: { left: number; top: number; width: number; height: number };
+  command: string;
+}
+
+// Computed from examples/showcase/lib.blood layout constants at 640x360 logical (2x scale = 1280x720).
+export const AGENT_UI_TREE_NODES: readonly AgentUiTreeNode[] = [
+  {
+    id: "showcase.hover",
+    role: "overlay",
+    label: "Ember Forge probe",
+    value: "1,280 / 1,600 E",
+    rect: { x: 524, y: 12, w: 232, h: 96 },
+    pct: { left: 40.94, top: 1.67, width: 18.13, height: 13.33 },
+    command: "marrow drive tree --filter showcase.hover",
+  },
+  {
+    id: "machine_panel",
+    role: "panel",
+    label: "Ember Forge",
+    rect: { x: 180, y: 216, w: 432, h: 384 },
+    pct: { left: 14.06, top: 30.0, width: 33.75, height: 53.33 },
+    command: "marrow drive tree --filter machine_panel",
+  },
+  {
+    id: "tab_smelt",
+    role: "tab",
+    label: "Smelt",
+    value: "active",
+    rect: { x: 196, y: 178, w: 96, h: 42 },
+    pct: { left: 15.31, top: 24.72, width: 7.5, height: 5.83 },
+    command: "marrow drive act click tab_smelt",
+  },
+  {
+    id: "theme_toggle",
+    role: "button",
+    label: "Dark",
+    value: "theme=Dark",
+    rect: { x: 512, y: 228, w: 84, h: 28 },
+    pct: { left: 40.0, top: 31.67, width: 6.56, height: 3.89 },
+    command: "marrow drive act click theme_toggle",
+  },
+  {
+    id: "energy_bar",
+    role: "gauge",
+    label: "Energy",
+    value: "1,280 / 1,600 E",
+    rect: { x: 196, y: 264, w: 24, h: 128 },
+    pct: { left: 15.31, top: 36.67, width: 1.88, height: 17.78 },
+    command: "marrow drive tree --filter energy_bar",
+  },
+  {
+    id: "slot_output",
+    role: "slot",
+    label: "ember:ember_ingot",
+    value: "count=12",
+    rect: { x: 378, y: 298, w: 52, h: 52 },
+    pct: { left: 29.53, top: 41.39, width: 4.06, height: 7.22 },
+    command: "marrow drive act click slot_output",
+  },
+  {
+    id: "redstone_btn",
+    role: "button",
+    label: "Redstone mode",
+    rect: { x: 556, y: 432, w: 40, h: 40 },
+    pct: { left: 43.44, top: 60.0, width: 3.13, height: 5.56 },
+    command: "marrow drive act click redstone_btn",
+  },
+  {
+    id: "studio.drawer",
+    role: "panel",
+    label: "Marrow Inspector",
+    rect: { x: 644, y: 152, w: 456, h: 512 },
+    pct: { left: 50.31, top: 21.11, width: 35.63, height: 71.11 },
+    command: "marrow drive tree --filter studio.drawer",
+  },
+  {
+    id: "studio.search",
+    role: "input",
+    label: "Filter mods...",
+    rect: { x: 656, y: 278, w: 432, h: 36 },
+    pct: { left: 51.25, top: 38.61, width: 33.75, height: 5.0 },
+    command: "marrow drive act type studio.search ember",
+  },
+  {
+    id: "studio.spark",
+    role: "sparkline",
+    label: "Frame time (ms)",
+    value: "20 samples",
+    rect: { x: 656, y: 548, w: 432, h: 56 },
+    pct: { left: 51.25, top: 76.11, width: 33.75, height: 7.78 },
+    command: "marrow drive tree --filter studio.spark",
+  },
+];
+
+// Measured directly from `marrow diff-png` comparing standalone-showcase-dark.webp vs standalone-showcase-light.webp.
+export const SHOWCASE_DIFF_RECEIPT = {
+  baselineSrc: "/media/standalone-showcase-dark.webp",
+  diffSrc: "/media/diff-showcase-5x.webp",
+  width: 1280,
+  height: 720,
+  maePct: 6.80541,
+  rmse: 48.349464,
+  maxChannelDelta: 204,
+  changedPixels: 701147,
+  totalPixels: 921600,
+  changedPixelPct: 76.079319,
+  thresholdPct: 1.5,
+} as const;
+
+export interface NbtComponentSample {
+  id: string;
+  label: string;
+  itemId: string;
+  legacy1710: string;
+  mcp1: string;
+  modern2612: string;
+  note: string;
+}
+
+export const NBT_COMPONENT_SAMPLES: readonly NbtComponentSample[] = [
+  {
+    id: "diamond-pickaxe",
+    label: "Enchanted Diamond Pickaxe",
+    itemId: "minecraft:diamond_pickaxe",
+    legacy1710: `ItemStack (1.7.10)
+id: "minecraft:diamond_pickaxe"
+Count: 1b
+Damage: 142s
+tag: {
+  display: { Name: "Quarry Breaker" },
+  ench: [
+    { id: 32s, lvl: 4s },
+    { id: 34s, lvl: 3s }
+  ]
+}`,
+    mcp1: `MCP1 Binary Patch (12 B hdr + 16 B/entry)
+magic: 0x3150434D ("MCP1")  version: 1
+order: sorted by (xxh64(key_id, 0), key_id)
+
+[0] flags=0  "minecraft:custom_name"  -> "Quarry Breaker"
+[1] flags=0  "minecraft:damage"       -> i32(142)
+[2] flags=0  "minecraft:enchantments" -> {
+      "minecraft:efficiency": 4,
+      "minecraft:unbreaking": 3
+    }`,
+    modern2612: `DataComponentPatch (1.21.1 / 26.1.2)
+item: "minecraft:diamond_pickaxe"
+count: 1
+components: {
+  "minecraft:custom_name": "\\"Quarry Breaker\\"",
+  "minecraft:damage": 142,
+  "minecraft:enchantments": {
+    levels: {
+      "minecraft:efficiency": 4,
+      "minecraft:unbreaking": 3
+    }
+  }
+}`,
+    note: "Damage, numeric 1.7.10 enchant IDs (32, 34), and display.Name round-trip deterministically into canonical MCP1 entries sorted by xxh64(key_id, 0).",
+  },
+  {
+    id: "ember-fluid-cell",
+    label: "Custom Fluid Cell",
+    itemId: "ember:fluid_cell",
+    legacy1710: `ItemStack (1.7.10)
+id: "ember:fluid_cell"
+Count: 1b
+Damage: 0s
+tag: {
+  FluidName: "ember:molten_ember",
+  Amount: 2500,
+  Locked: 1b
+}`,
+    mcp1: `MCP1 Binary Patch (12 B hdr + 16 B/entry)
+magic: 0x3150434D ("MCP1")  version: 1
+order: sorted by (xxh64(key_id, 0), key_id)
+
+[0] flags=0  "minecraft:custom_data" -> TLV {
+      FluidName: "ember:molten_ember",
+      Amount: 2500,
+      Locked: true
+    }`,
+    modern2612: `DataComponentPatch (1.21.1 / 26.1.2)
+item: "ember:fluid_cell"
+count: 1
+components: {
+  "minecraft:custom_data": {
+    FluidName: "ember:molten_ember",
+    Amount: 2500,
+    Locked: 1b
+  }
+}`,
+    note: "Mod-specific legacy NBT keys are preserved untouched inside minecraft:custom_data with identical bytes regardless of insertion order.",
+  },
+  {
+    id: "lore-removal",
+    label: "Removal !minecraft:lore",
+    itemId: "minecraft:iron_sword",
+    legacy1710: `ItemStack (1.7.10)
+id: "minecraft:iron_sword"
+Count: 1b
+Damage: 0s
+tag: {
+  display: {} // lore stripped
+}`,
+    mcp1: `MCP1 Binary Patch (12 B hdr + 16 B/entry)
+magic: 0x3150434D ("MCP1")  version: 1
+flags: ENTRY_FLAG_REMOVED = 1
+
+[0] flags=1 (REMOVED)  "minecraft:lore"  len=0`,
+    modern2612: `DataComponentPatch (1.21.1 / 26.1.2)
+item: "minecraft:iron_sword"
+count: 1
+components: {
+  "!minecraft:lore": {}
+}`,
+    note: "ENTRY_FLAG_REMOVED (bit 0) encodes Minecraft 1.21+ !minecraft:* component removals explicitly without carrying payload bytes.",
+  },
+];
+
+export interface EraComparison {
+  version: McVersion;
+  label: string;
+  runtime: string;
+  adapter: string;
+  status: string;
+  tone: StatusTone;
+  mappings: {
+    classes: number;
+    fields: number;
+    methods: number;
+  };
+  imageSrc?: string;
+  imageAlt?: string;
+  note: string;
+}
+
+// Mapping counts verified directly against packages/core/mappings/builtin.blood.
+export const ERA_COMPARISONS: readonly EraComparison[] = [
+  {
+    version: "1.7.10",
+    label: "Minecraft 1.7.10 · Java 8",
+    runtime: "Java 8 JNI + LWJGL 2",
+    adapter: "host/agent17",
+    status: "Boot & HUD live",
+    tone: "live",
+    mappings: { classes: 70, fields: 101, methods: 105 },
+    imageSrc: "/media/standalone-1710-title.webp",
+    imageAlt: "Unmodified vanilla Minecraft 1.7.10 title screen running Marrow's Mojangles vitals HUD with zero Forge or LWJGL3ify",
+    note: "Built-in MVMAP table with zero Forge, ASM, or LWJGL3ify. Title-screen HUD live; world parity in build.",
+  },
+  {
+    version: "1.21.1",
+    label: "Minecraft 1.21.1 · Java 25",
+    runtime: "Java 25 FFM + LWJGL 3",
+    adapter: "host/agent",
+    status: "Runtime live",
+    tone: "live",
+    mappings: { classes: 104, fields: 75, methods: 212 },
+    note: "Java 25 ClassFile API + Linker.Option.critical(false) FFM bridge with official mappings and DataComponent wire.",
+  },
+  {
+    version: "26.1.2",
+    label: "Minecraft 26.1.2 · Java 25",
+    runtime: "Java 25 FFM + LWJGL 3.4.1",
+    adapter: "host/agent",
+    status: "Runtime live",
+    tone: "live",
+    mappings: { classes: 120, fields: 77, methods: 222 },
+    imageSrc: "/media/docs/quickstart-title.webp",
+    imageAlt: "Unmodified vanilla Minecraft 26.1.2 cherry-blossom title screen running Marrow's vitals HUD",
+    note: "Unobfuscated vanilla host with native FFM fast-path and standalone E2E capture baseline.",
+  },
 ];
