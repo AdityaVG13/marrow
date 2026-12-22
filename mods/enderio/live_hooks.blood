@@ -222,12 +222,562 @@ pub fn eio_fluid_key_canonical(ns: str, path: str, meta_id: u32) -> Option<u64> 
     content.canonical_to_resource_key_bits(content.CanonicalKey.fluid(ns, path), meta_id)
 }
 
-/// Interns canonical `"MCP1"` component patch bytes in `table`.
+/// Lowest Blood-range `meta_id` reserved for Ender IO (`0x9000_0000`).
+pub const EIO_BLOOD_META_ID_MIN: u32 = 0x9000_0000u32
+
+/// Highest Blood-range `meta_id` reserved for Ender IO (`0x90FF_FFFF`).
+pub const EIO_BLOOD_META_ID_MAX: u32 = 0x90FF_FFFFu32
+
+priv const ELH_CUSTOM_DATA_MCP1_KEY: str = "marrow_eio_mcp1"
+priv const ELH_NBT_MAX_DEPTH: u32 = 32u32
+priv const ELH_NBT_MAX_NODES: u32 = 4096u32
+priv const ELH_I32_MAX_U64: u64 = 0x7FFF_FFFFu64
+
+priv const ELH_NBT_ABSENT: u8 = 0u8
+priv const ELH_NBT_FOUND: u8 = 1u8
+priv const ELH_NBT_INVALID: u8 = 2u8
+
+priv fn elh_clone_bytes(src: [u8]) -> Vec<u8> {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(src.len())
+    if src.len() > 0u64 {
+        buf.push_bytes(src)
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn elh_be_u16(raw: [u8], off: u64) -> u16 {
+    (raw[off].to_u16() << 8u16) | raw[off + 1u64].to_u16()
+}
+
+priv fn elh_be_u32(raw: [u8], off: u64) -> u32 {
+    (raw[off].to_u32() << 24u32)
+        | (raw[off + 1u64].to_u32() << 16u32)
+        | (raw[off + 2u64].to_u32() << 8u32)
+        | raw[off + 3u64].to_u32()
+}
+
+priv fn elh_is_mod_component_key(key: str) -> bool {
+    key.starts_with("enderio:")
+        || key == EIO_KEY_PAINT_BLOCK
+        || key == SOUL_KEY_ENTITY
+        || key == SOUL_KEY_HP
+}
+
+priv fn elh_nbt_skip_payload(
+    raw: [u8],
+    tid: u8,
+    mut pos: u64,
+    depth: u32,
+    mut nodes: u32,
+) -> bool {
+    if nodes >= ELH_NBT_MAX_NODES || depth > ELH_NBT_MAX_DEPTH {
+        return false
+    }
+    nodes += 1u32
+    let rem: u64 = raw.len() - pos
+    if tid == 1u8 {
+        if rem < 1u64 { return false }
+        pos += 1u64
+        return true
+    }
+    if tid == 2u8 {
+        if rem < 2u64 { return false }
+        pos += 2u64
+        return true
+    }
+    if tid == 3u8 || tid == 5u8 {
+        if rem < 4u64 { return false }
+        pos += 4u64
+        return true
+    }
+    if tid == 4u8 || tid == 6u8 {
+        if rem < 8u64 { return false }
+        pos += 8u64
+        return true
+    }
+    if tid == 7u8 {
+        if rem < 4u64 { return false }
+        let cnt: u32 = elh_be_u32(raw, pos)
+        if cnt > 0x7FFF_FFFFu32 || cnt.to_u64() > rem - 4u64 { return false }
+        pos += 4u64 + cnt.to_u64()
+        return true
+    }
+    if tid == 8u8 {
+        if rem < 2u64 { return false }
+        let slen: u64 = elh_be_u16(raw, pos).to_u64()
+        if slen > rem - 2u64 { return false }
+        pos += 2u64 + slen
+        return true
+    }
+    if tid == 9u8 {
+        if rem < 5u64 || depth >= ELH_NBT_MAX_DEPTH { return false }
+        let elem_tid: u8 = raw[pos]
+        let cnt: u32 = elh_be_u32(raw, pos + 1u64)
+        if cnt > 0x7FFF_FFFFu32 { return false }
+        if elem_tid == 0u8 && cnt > 0u32 { return false }
+        pos += 5u64
+        let i: u32 = 0u32
+        while i < cnt {
+            if !elh_nbt_skip_payload(raw, elem_tid, mut pos, depth + 1u32, mut nodes) {
+                return false
+            }
+            i += 1u32
+        }
+        return true
+    }
+    if tid == 10u8 {
+        if depth >= ELH_NBT_MAX_DEPTH { return false }
+        loop {
+            if pos >= raw.len() { return false }
+            let ct: u8 = raw[pos]
+            pos += 1u64
+            if ct == 0u8 {
+                return true
+            }
+            if raw.len() - pos < 2u64 { return false }
+            let nlen: u64 = elh_be_u16(raw, pos).to_u64()
+            pos += 2u64
+            if nlen > raw.len() - pos { return false }
+            pos += nlen
+            if !elh_nbt_skip_payload(raw, ct, mut pos, depth + 1u32, mut nodes) {
+                return false
+            }
+        }
+    }
+    if tid == 11u8 {
+        if rem < 4u64 { return false }
+        let cnt: u32 = elh_be_u32(raw, pos)
+        if cnt > 0x7FFF_FFFFu32 || cnt.to_u64() > (rem - 4u64) / 4u64 { return false }
+        pos += 4u64 + cnt.to_u64() * 4u64
+        return true
+    }
+    if tid == 12u8 {
+        if rem < 4u64 { return false }
+        let cnt: u32 = elh_be_u32(raw, pos)
+        if cnt > 0x7FFF_FFFFu32 || cnt.to_u64() > (rem - 4u64) / 8u64 { return false }
+        pos += 4u64 + cnt.to_u64() * 8u64
+        return true
+    }
+    false
+}
+
+priv fn elh_nbt_find_eio_field(
+    raw: [u8],
+    mut entry_start: u64,
+    mut entry_end: u64,
+    mut data_off: u64,
+    mut data_len: u64,
+    mut only_field: bool,
+) -> u8 {
+    entry_start = 0u64
+    entry_end = 0u64
+    data_off = 0u64
+    data_len = 0u64
+    only_field = false
+    if raw.len() < 4u64 || raw[0u64] != 10u8 {
+        return ELH_NBT_INVALID
+    }
+    let rlen: u64 = elh_be_u16(raw, 1u64).to_u64()
+    if rlen > raw.len() - 3u64 {
+        return ELH_NBT_INVALID
+    }
+    let pos: u64 = 3u64 + rlen
+    let nodes: u32 = 1u32
+    let target: [u8] = ELH_CUSTOM_DATA_MCP1_KEY
+    let found: bool = false
+    let field_count: u64 = 0u64
+    loop {
+        if pos >= raw.len() {
+            return ELH_NBT_INVALID
+        }
+        let fstart: u64 = pos
+        let tid: u8 = raw[pos]
+        pos += 1u64
+        if tid == 0u8 {
+            if pos != raw.len() {
+                return ELH_NBT_INVALID
+            }
+            break
+        }
+        if raw.len() - pos < 2u64 {
+            return ELH_NBT_INVALID
+        }
+        let nlen: u64 = elh_be_u16(raw, pos).to_u64()
+        pos += 2u64
+        if nlen > raw.len() - pos {
+            return ELH_NBT_INVALID
+        }
+        let name: [u8] = raw[pos..pos + nlen]
+        pos += nlen
+        field_count += 1u64
+        if std.bytes.eq(name, target) {
+            if found || tid != 7u8 || raw.len() - pos < 4u64 {
+                return ELH_NBT_INVALID
+            }
+            let cnt: u32 = elh_be_u32(raw, pos)
+            if cnt > 0x7FFF_FFFFu32 || cnt.to_u64() > raw.len() - pos - 4u64 {
+                return ELH_NBT_INVALID
+            }
+            pos += 4u64
+            entry_start = fstart
+            data_off = pos
+            data_len = cnt.to_u64()
+            pos += data_len
+            entry_end = pos
+            found = true
+        } else {
+            if !elh_nbt_skip_payload(raw, tid, mut pos, 1u32, mut nodes) {
+                return ELH_NBT_INVALID
+            }
+        }
+    }
+    only_field = found && field_count == 1u64 && rlen == 0u64
+    if found { ELH_NBT_FOUND } else { ELH_NBT_ABSENT }
+}
+
+priv fn elh_push_nbt_byte_array_field(mut buf: std.bytes.Bytes, key_bytes: [u8], inner: [u8]) {
+    let klen: u64 = key_bytes.len()
+    let hdr: [u8; 3] = [
+        7u8,
+        ((klen >> 8u64) & 0xFFu64).to_u8(),
+        (klen & 0xFFu64).to_u8(),
+    ]
+    buf.push_bytes(hdr)
+    buf.push_bytes(key_bytes)
+    let blen: u32 = inner.len().to_u32()
+    let len_be: [u8; 4] = [
+        ((blen >> 24u32) & 0xFFu32).to_u8(),
+        ((blen >> 16u32) & 0xFFu32).to_u8(),
+        ((blen >> 8u32) & 0xFFu32).to_u8(),
+        (blen & 0xFFu32).to_u8(),
+    ]
+    buf.push_bytes(len_be)
+    buf.push_bytes(inner)
+}
+
+priv fn elh_encode_custom_data_nbt(inner: [u8], existing: Option<[u8]>) -> Option<Vec<u8>> {
+    let key_bytes: [u8] = ELH_CUSTOM_DATA_MCP1_KEY
+    let n: u64 = inner.len()
+    let klen: u64 = key_bytes.len()
+    let field_overhead: u64 = 1u64 + 2u64 + klen + 4u64
+    if n == 0u64 || klen > 0xFFFFu64 || n > ELH_I32_MAX_U64 || n > component.MAX_PAYLOAD_BYTES {
+        return .None
+    }
+    if n > component.MAX_PAYLOAD_BYTES - field_overhead {
+        return .None
+    }
+    let field_len: u64 = field_overhead + n
+    match existing {
+        .None => {
+            if field_len > component.MAX_PAYLOAD_BYTES - 4u64 {
+                return .None
+            }
+            let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64 + field_len)
+            let root_hdr: [u8; 3] = [10u8, 0u8, 0u8]
+            buf.push_bytes(root_hdr)
+            elh_push_nbt_byte_array_field(mut buf, key_bytes, inner)
+            let end_b: [u8; 1] = [0u8]
+            buf.push_bytes(end_b)
+            .Some(std.bytes.Bytes.into_vec(move buf))
+        },
+        .Some(cd_raw) => {
+            let fstart: u64 = 0u64
+            let fend: u64 = 0u64
+            let doff: u64 = 0u64
+            let dlen: u64 = 0u64
+            let only_field: bool = false
+            let st: u8 = elh_nbt_find_eio_field(cd_raw, mut fstart, mut fend, mut doff, mut dlen, mut only_field)
+            if st == ELH_NBT_INVALID {
+                return .None
+            }
+            if st == ELH_NBT_FOUND {
+                let base_len: u64 = cd_raw.len() - (fend - fstart)
+                if field_len > component.MAX_PAYLOAD_BYTES - base_len {
+                    return .None
+                }
+                let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(base_len + field_len)
+                buf.push_bytes(cd_raw[0u64..fstart])
+                elh_push_nbt_byte_array_field(mut buf, key_bytes, inner)
+                buf.push_bytes(cd_raw[fend..cd_raw.len()])
+                .Some(std.bytes.Bytes.into_vec(move buf))
+            } else {
+                if field_len > component.MAX_PAYLOAD_BYTES - cd_raw.len() {
+                    return .None
+                }
+                let end_idx: u64 = cd_raw.len() - 1u64
+                let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cd_raw.len() + field_len)
+                buf.push_bytes(cd_raw[0u64..end_idx])
+                elh_push_nbt_byte_array_field(mut buf, key_bytes, inner)
+                let end_b: [u8; 1] = [0u8]
+                buf.push_bytes(end_b)
+                .Some(std.bytes.Bytes.into_vec(move buf))
+            }
+        },
+    }
+}
+
+priv fn elh_is_eio_entries_only_patch(patch: component.ComponentPatch) -> bool {
+    if patch.entries.len() == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < patch.entries.len() {
+        if patch.entries[i].removed || !elh_is_mod_component_key(patch.entries[i].key_id) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Returns `true` when `raw` is a canonical `"MCP1"` patch containing Ender IO-owned component keys
+/// or a `"marrow_eio_mcp1"` wrapper inside `minecraft:custom_data`.
+pub fn eio_is_owned_mcp1(raw: [u8]) -> bool {
+    let .Some(patch) = component.decode_patch(raw) else {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < patch.entries.len() {
+        let k: str = patch.entries[i].key_id
+        if elh_is_mod_component_key(k) {
+            return true
+        }
+        if !patch.entries[i].removed && k == component.KEY_CUSTOM_DATA {
+            let fstart: u64 = 0u64
+            let fend: u64 = 0u64
+            let doff: u64 = 0u64
+            let dlen: u64 = 0u64
+            let only_field: bool = false
+            if elh_nbt_find_eio_field(
+                patch.entries[i].payload.view_of(),
+                mut fstart,
+                mut fend,
+                mut doff,
+                mut dlen,
+                mut only_field,
+            ) == ELH_NBT_FOUND {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Decodes a host canonical `"MCP1"` patch back into internal Ender IO `"MCP1"` bytes when
+/// `minecraft:custom_data` holds a `"marrow_eio_mcp1"` `TAG_Byte_Array` wrapper. Preserves all
+/// other components and custom data fields, and rejects malformed NBT or non-Ender IO smuggled keys.
+pub fn eio_decode_host_mcp1(raw: [u8]) -> Option<Vec<u8>> {
+    if raw.len() == 0u64 || component.is_empty_canonical_patch(raw) {
+        return .Some(elh_clone_bytes(raw))
+    }
+    let .Some(patch) = component.decode_patch(raw) else {
+        return .None
+    }
+    let .Some(cd_idx) = component.ComponentPatch.find_key(patch, component.KEY_CUSTOM_DATA) else {
+        return .Some(elh_clone_bytes(raw))
+    }
+    if patch.entries[cd_idx].removed {
+        return .Some(elh_clone_bytes(raw))
+    }
+    let cd_raw: [u8] = patch.entries[cd_idx].payload.view_of()
+    let fstart: u64 = 0u64
+    let fend: u64 = 0u64
+    let doff: u64 = 0u64
+    let dlen: u64 = 0u64
+    let only_field: bool = false
+    let st: u8 = elh_nbt_find_eio_field(cd_raw, mut fstart, mut fend, mut doff, mut dlen, mut only_field)
+    if st == ELH_NBT_ABSENT {
+        return .Some(elh_clone_bytes(raw))
+    }
+    if st == ELH_NBT_INVALID {
+        return .None
+    }
+    let inner_slice: [u8] = cd_raw[doff..doff + dlen]
+    if dlen == 0u64
+        || component.is_empty_canonical_patch(inner_slice)
+        || !component.is_valid_canonical_patch(inner_slice)
+    {
+        return .None
+    }
+    let .Some(inner_patch) = component.decode_patch(inner_slice) else {
+        return .None
+    }
+    if !elh_is_eio_entries_only_patch(inner_patch) {
+        return .None
+    }
+    if only_field && patch.entries.len() == 1u64 {
+        return .Some(elh_clone_bytes(inner_slice))
+    }
+    let out_patch: component.ComponentPatch = component.ComponentPatch.new()
+    let i: u64 = 0u64
+    while i < patch.entries.len() {
+        if i == cd_idx {
+            if !only_field {
+                let rem_nbt: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cd_raw.len() - (fend - fstart))
+                rem_nbt.push_bytes(cd_raw[0u64..fstart])
+                rem_nbt.push_bytes(cd_raw[fend..cd_raw.len()])
+                component.ComponentPatch.set_key(mut out_patch, component.KEY_CUSTOM_DATA, rem_nbt.view_of())
+            }
+        } else {
+            out_patch.entries.push(component.ComponentEntry.clone_entry(patch.entries[i]))
+        }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < inner_patch.entries.len() {
+        let ie: component.ComponentEntry = inner_patch.entries[j]
+        if component.ComponentPatch.has_key(out_patch, ie.key_id) {
+            return .None
+        }
+        out_patch.entries.push(component.ComponentEntry.clone_entry(ie))
+        j += 1u64
+    }
+    component.encode_patch_checked(out_patch)
+}
+
+/// Converts a canonical `"MCP1"` patch containing Ender IO-owned keys into a host-decodable
+/// canonical `"MCP1"` patch storing those entries as a `"marrow_eio_mcp1"` `TAG_Byte_Array` inside
+/// `minecraft:custom_data`. Preserves all other components and existing `minecraft:custom_data` fields.
+pub fn eio_encode_host_safe_mcp1(raw: [u8]) -> Option<Vec<u8>> {
+    let .Some(patch_init) = component.decode_patch(raw) else {
+        return .None
+    }
+    let has_wrap: bool = false
+    let has_cd: bool = false
+    let i0: u64 = 0u64
+    while i0 < patch_init.entries.len() {
+        let e_key: str = patch_init.entries[i0].key_id
+        if !patch_init.entries[i0].removed && elh_is_mod_component_key(e_key) {
+            has_wrap = true
+        }
+        if e_key == component.KEY_CUSTOM_DATA {
+            has_cd = true
+        }
+        i0 += 1u64
+    }
+    if !has_wrap {
+        return .Some(elh_clone_bytes(raw))
+    }
+    let norm_buf: Vec<u8> = if has_cd {
+        let .Some(unw) = eio_decode_host_mcp1(raw) else {
+            return .None
+        }
+        move unw
+    } else {
+        Vec.new<u8>()
+    }
+    let base_raw: [u8] = if has_cd { norm_buf.view_of() } else { raw }
+    let .Some(patch) = component.decode_patch(base_raw) else {
+        return .None
+    }
+    let all_wrap: bool = true
+    let cd_idx_opt: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < patch.entries.len() {
+        let e_key: str = patch.entries[i].key_id
+        if patch.entries[i].removed || !elh_is_mod_component_key(e_key) {
+            all_wrap = false
+        }
+        if e_key == component.KEY_CUSTOM_DATA {
+            cd_idx_opt = .Some(i)
+        }
+        i += 1u64
+    }
+    if all_wrap {
+        let .Some(nbt) = elh_encode_custom_data_nbt(base_raw, .None) else {
+            return .None
+        }
+        let out_patch: component.ComponentPatch = component.ComponentPatch.new()
+        component.ComponentPatch.set_key(mut out_patch, component.KEY_CUSTOM_DATA, nbt.view_of())
+        return component.encode_patch_checked(out_patch)
+    }
+    let existing_cd: Option<[u8]> = match cd_idx_opt {
+        .Some(ci) => {
+            if patch.entries[ci].removed {
+                return .None
+            }
+            .Some(patch.entries[ci].payload.view_of())
+        },
+        .None => .None,
+    }
+    let eio_sub: component.ComponentPatch = component.ComponentPatch.new()
+    let out_patch: component.ComponentPatch = component.ComponentPatch.new()
+    i = 0u64
+    while i < patch.entries.len() {
+        let e: component.ComponentEntry = component.ComponentEntry.clone_entry(patch.entries[i])
+        if !e.removed && elh_is_mod_component_key(e.key_id) {
+            eio_sub.entries.push(move e)
+        } else if e.key_id != component.KEY_CUSTOM_DATA {
+            out_patch.entries.push(move e)
+        }
+        i += 1u64
+    }
+    let .Some(eio_bytes) = component.encode_patch_checked(eio_sub) else {
+        return .None
+    }
+    let .Some(nbt) = elh_encode_custom_data_nbt(eio_bytes.view_of(), existing_cd) else {
+        return .None
+    }
+    component.ComponentPatch.set_key(mut out_patch, component.KEY_CUSTOM_DATA, nbt.view_of())
+    component.encode_patch_checked(out_patch)
+}
+
+/// Returns owned canonical `"MCP1"` bytes for `meta_id` from `table`, unwrapping any
+/// `"marrow_eio_mcp1"` wrapper inside `minecraft:custom_data`.
+pub fn eio_lookup_unwrapped_mcp1(
+    table: component.ComponentInternTable,
+    meta_id: u32,
+) -> Option<Vec<u8>> {
+    if meta_id == component.META_ID_EMPTY {
+        return .None
+    }
+    let .Some(raw) = component.ComponentInternTable.lookup_by_id(table, meta_id) else {
+        return .None
+    }
+    eio_decode_host_mcp1(raw)
+}
+
+/// Interns canonical `"MCP1"` component patch bytes in `table` inside Ender IO's disjoint
+/// Blood-range ID partition (`EIO_BLOOD_META_ID_MIN..=EIO_BLOOD_META_ID_MAX`).
 pub fn eio_intern_mcp1_patch(
     mut table: component.ComponentInternTable,
     canonical_mcp1: [u8],
 ) -> Option<u32> {
-    component.ComponentInternTable.intern_canonical(mut table, canonical_mcp1)
+    if canonical_mcp1.len() == 0u64 || component.is_empty_canonical_patch(canonical_mcp1) {
+        return .Some(component.META_ID_EMPTY)
+    }
+    if canonical_mcp1.len() > 0xFFFF_FFFFu64 || !component.is_valid_canonical_patch(canonical_mcp1) {
+        return .None
+    }
+    if component.ComponentInternTable.lookup_id_by_bytes(table, canonical_mcp1) is .Some(existing) {
+        if component.ComponentInternTable.retain(mut table, existing) {
+            return .Some(existing)
+        }
+        return .None
+    }
+    if component.ComponentInternTable.len(table) >= component.ComponentInternTable.max_entries(table) {
+        return .None
+    }
+    let max_b: u64 = component.ComponentInternTable.max_bytes(table)
+    let live_b: u64 = component.ComponentInternTable.live_bytes(table)
+    if canonical_mcp1.len() > max_b || live_b > max_b || max_b - live_b < canonical_mcp1.len() {
+        return .None
+    }
+    let span: u32 = EIO_BLOOD_META_ID_MAX - EIO_BLOOD_META_ID_MIN + 1u32
+    let start_off: u32 = (std.hash.xxh64(canonical_mcp1, 0u64) % span.to_u64()).to_u32()
+    let tried: u32 = 0u32
+    while tried < span {
+        let cand: u32 = EIO_BLOOD_META_ID_MIN + ((start_off + tried) % span)
+        if !component.ComponentInternTable.contains(table, cand) {
+            if component.ComponentInternTable.insert_with_id(mut table, cand, canonical_mcp1) {
+                return .Some(cand)
+            }
+            return .None
+        }
+        tried += 1u32
+    }
+    .None
 }
 
 /// Looks up canonical `"MCP1"` component patch bytes for `meta_id` in `table`.
@@ -260,7 +810,8 @@ pub fn eio_intern_energy_meta(
     }
 }
 
-/// Reads a validated non-negative `enderio:energy` FE value for `meta_id` from `table`.
+/// Reads a validated non-negative `enderio:energy` FE value for `meta_id` from `table`,
+/// unwrapping any `"marrow_eio_mcp1"` wrapper inside `minecraft:custom_data`.
 /// Returns `0` when `meta_id` is empty, absent, malformed, or negative.
 pub fn eio_read_energy_meta(
     table: component.ComponentInternTable,
@@ -272,14 +823,32 @@ pub fn eio_read_energy_meta(
     let .Some(patch) = component.ComponentInternTable.lookup_patch(table, meta_id) else {
         return 0i64
     }
-    let .Some(eb) = component.ComponentPatch.get_payload(patch, EIO_COMP_KEY_ENERGY) else {
-        return 0i64
+    if component.ComponentPatch.get_payload(patch, EIO_COMP_KEY_ENERGY) is .Some(eb) {
+        if eb.len() != 8u64 {
+            return 0i64
+        }
+        let fe: i64 = wire.get_i64_le(eb, 0u64)
+        return if fe > 0i64 { fe } else { 0i64 }
     }
-    if eb.len() != 8u64 {
-        return 0i64
+    if component.ComponentPatch.get_payload(patch, component.KEY_CUSTOM_DATA) is .Some(_) {
+        let .Some(raw) = component.ComponentInternTable.lookup_by_id(table, meta_id) else {
+            return 0i64
+        }
+        let .Some(unwrapped) = eio_decode_host_mcp1(raw) else {
+            return 0i64
+        }
+        let .Some(up) = component.decode_patch(unwrapped.view_of()) else {
+            return 0i64
+        }
+        if component.ComponentPatch.get_payload(up, EIO_COMP_KEY_ENERGY) is .Some(eb) {
+            if eb.len() != 8u64 {
+                return 0i64
+            }
+            let fe: i64 = wire.get_i64_le(eb, 0u64)
+            return if fe > 0i64 { fe } else { 0i64 }
+        }
     }
-    let fe: i64 = wire.get_i64_le(eb, 0u64)
-    if fe > 0i64 { fe } else { 0i64 }
+    0i64
 }
 
 /// Resolves a canonical `content.id_hash_full` conduit filter item hash into its
@@ -3827,8 +4396,8 @@ pub fn eio_live_soul_vial_action(
     action: SoulItemAction,
 ) -> (SoulVialActionResult, u32) needs { marrow.World } {
     let owned_patch: Vec<u8> = if meta_id != 0u32 {
-        match component.ComponentInternTable.lookup_owned(host.components, meta_id) {
-            .Some((_, bytes)) => move bytes,
+        match eio_lookup_unwrapped_mcp1(host.components, meta_id) {
+            .Some(bytes) => move bytes,
             .None => Vec.new<u8>(),
         }
     } else {

@@ -22,6 +22,7 @@ import java.io.IOException;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.nio.ByteBuffer;
@@ -1393,25 +1394,37 @@ public final class McComponentSerializers {
         private static final String CLS_DYNAMIC_OPS = "com.mojang.serialization.DynamicOps";
         private static final String CLS_JAVA_OPS = "com.mojang.serialization.JavaOps";
         private static final String CLS_DATA_RESULT = "com.mojang.serialization.DataResult";
+        private static final String INT_DYNAMIC_OPS = "com/mojang/serialization/DynamicOps";
         private static final String DESC_CODEC_GETTER = "()Lcom/mojang/serialization/Codec;";
+        private static final String MOJANG_MINECRAFT = "net/minecraft/client/Minecraft";
+        private static final String MOJANG_MINECRAFT_SERVER = "net/minecraft/server/MinecraftServer";
+        private static final String MOJANG_INTEGRATED_SERVER = "net/minecraft/client/server/IntegratedServer";
+        private static final String MOJANG_CLIENT_PACKET_LISTENER =
+                "net/minecraft/client/multiplayer/ClientPacketListener";
+        private static final String MOJANG_HOLDER_LOOKUP_PROVIDER = "net/minecraft/core/HolderLookup$Provider";
+        private static final String MOJANG_REGISTRY_ACCESS_FROZEN = "net/minecraft/core/RegistryAccess$Frozen";
+        private static final String MOJANG_REGISTRY_OPS = "net/minecraft/resources/RegistryOps";
 
         private final Object javaOpsInstance;
         private final MethodHandle codecGetterMh;
         private final MethodHandle parseMh;
         private final MethodHandle encodeStartMh;
         private final MethodHandle resultMh;
+        private final RegistryOpsResolver registryOpsResolver;
 
         private DfuCodecSupport(
                 Object javaOpsInstance,
                 MethodHandle codecGetterMh,
                 MethodHandle parseMh,
                 MethodHandle encodeStartMh,
-                MethodHandle resultMh) {
+                MethodHandle resultMh,
+                RegistryOpsResolver registryOpsResolver) {
             this.javaOpsInstance = javaOpsInstance;
             this.codecGetterMh = codecGetterMh;
             this.parseMh = parseMh;
             this.encodeStartMh = encodeStartMh;
             this.resultMh = resultMh;
+            this.registryOpsResolver = registryOpsResolver;
         }
 
         static DfuCodecSupport tryBind(
@@ -1463,7 +1476,8 @@ public final class McComponentSerializers {
             if (codecGetter == null) {
                 return null;
             }
-            return new DfuCodecSupport(opsInst, codecGetter, parse, encodeStart, result);
+            RegistryOpsResolver regResolver = RegistryOpsResolver.tryBind(symbols, loader, cl, lookup, opsCls);
+            return new DfuCodecSupport(opsInst, codecGetter, parse, encodeStart, result, regResolver);
         }
 
         private static MethodHandle findUniqueAbstractCodecGetter(
@@ -1501,6 +1515,436 @@ public final class McComponentSerializers {
             }
         }
 
+        private static final class CachedRegistryOps {
+            final Object provider;
+            final Object ops;
+
+            CachedRegistryOps(Object provider, Object ops) {
+                this.provider = provider;
+                this.ops = ops;
+            }
+        }
+
+        private static final class AdapterFieldPair {
+            final Field activeField;
+            final Field serverField;
+            final Field mcField;
+
+            AdapterFieldPair(Field activeField, Field serverField, Field mcField) {
+                this.activeField = activeField;
+                this.serverField = serverField;
+                this.mcField = mcField;
+            }
+        }
+
+        private static volatile AdapterFieldPair adapter21Fields;
+        private static volatile AdapterFieldPair adapter26Fields;
+        private static volatile boolean adapter21Probed;
+        private static volatile boolean adapter26Probed;
+
+        private static AdapterFieldPair resolveAdapterFields(boolean isModern26) {
+            if (isModern26 ? adapter26Probed : adapter21Probed) {
+                return isModern26 ? adapter26Fields : adapter21Fields;
+            }
+            AdapterFieldPair pair = null;
+            try {
+                Class<?> cls = isModern26 ? MinecraftAdapter26.class : MinecraftAdapter21.class;
+                Field fActive = cls.getDeclaredField("active");
+                Field fServer = cls.getDeclaredField("serverInstance");
+                Field fMc = cls.getDeclaredField("minecraftInstance");
+                fActive.setAccessible(true);
+                fServer.setAccessible(true);
+                fMc.setAccessible(true);
+                pair = new AdapterFieldPair(fActive, fServer, fMc);
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+            }
+            if (isModern26) {
+                adapter26Fields = pair;
+                adapter26Probed = true;
+            } else {
+                adapter21Fields = pair;
+                adapter21Probed = true;
+            }
+            return pair;
+        }
+
+        private static final class RegistryOpsResolver {
+            private final Class<?> opsCls;
+            private final Class<?> holderProviderCls;
+            private final Class<?> mcCls;
+            private final Class<?> mcServerCls;
+            private final Class<?> clientConnCls;
+            private final MethodHandle createContextMh;
+            private final MethodHandle mcGetInstanceMh;
+            private final MethodHandle mcGetSingleplayerMh;
+            private final MethodHandle mcGetConnectionMh;
+            private final MethodHandle serverRegistryAccessMh;
+            private final MethodHandle connRegistryAccessMh;
+            private final boolean isModern26;
+            private volatile CachedRegistryOps cacheA;
+            private volatile CachedRegistryOps cacheB;
+
+            private RegistryOpsResolver(
+                    Class<?> opsCls,
+                    Class<?> holderProviderCls,
+                    Class<?> mcCls,
+                    Class<?> mcServerCls,
+                    Class<?> clientConnCls,
+                    MethodHandle createContextMh,
+                    MethodHandle mcGetInstanceMh,
+                    MethodHandle mcGetSingleplayerMh,
+                    MethodHandle mcGetConnectionMh,
+                    MethodHandle serverRegistryAccessMh,
+                    MethodHandle connRegistryAccessMh,
+                    boolean isModern26) {
+                this.opsCls = opsCls;
+                this.holderProviderCls = holderProviderCls;
+                this.mcCls = mcCls;
+                this.mcServerCls = mcServerCls;
+                this.clientConnCls = clientConnCls;
+                this.createContextMh = createContextMh;
+                this.mcGetInstanceMh = mcGetInstanceMh;
+                this.mcGetSingleplayerMh = mcGetSingleplayerMh;
+                this.mcGetConnectionMh = mcGetConnectionMh;
+                this.serverRegistryAccessMh = serverRegistryAccessMh;
+                this.connRegistryAccessMh = connRegistryAccessMh;
+                this.isModern26 = isModern26;
+            }
+
+            static RegistryOpsResolver tryBind(
+                    SymbolTable symbols,
+                    ClassLoader rawLoader,
+                    ClassLoader cl,
+                    MethodHandles.Lookup lookup,
+                    Class<?> opsCls) {
+                Class<?> holderProviderCls = loadMappedClass(symbols, cl, MOJANG_HOLDER_LOOKUP_PROVIDER);
+                if (holderProviderCls == null) {
+                    return null;
+                }
+                MethodHandle createCtx = bindCreateContext(symbols, rawLoader, cl, lookup, holderProviderCls, opsCls);
+                if (createCtx == null) {
+                    return null;
+                }
+                Class<?> mcCls = loadMappedClass(symbols, cl, MOJANG_MINECRAFT);
+                Class<?> mcServerCls = loadMappedClass(symbols, cl, MOJANG_MINECRAFT_SERVER);
+                Class<?> clientConnCls = loadMappedClass(symbols, cl, MOJANG_CLIENT_PACKET_LISTENER);
+                if (mcCls == null && mcServerCls == null) {
+                    return null;
+                }
+                MethodHandle mcGetInst = null;
+                MethodHandle mcGetSp = null;
+                MethodHandle mcGetConn = null;
+                if (mcCls != null) {
+                    mcGetInst = bindOptionalMethod(symbols, rawLoader, lookup, MOJANG_MINECRAFT,
+                            "getInstance", "()L" + MOJANG_MINECRAFT + ";", true,
+                            MethodType.methodType(Object.class));
+                    if (mcGetInst == null) {
+                        mcGetInst = findUniqueZeroArgHandle(mcCls, true, mcCls, lookup,
+                                MethodType.methodType(Object.class));
+                    }
+                    mcGetSp = bindOptionalMethod(symbols, rawLoader, lookup, MOJANG_MINECRAFT,
+                            "getSingleplayerServer", "()L" + MOJANG_INTEGRATED_SERVER + ";", false,
+                            MethodType.methodType(Object.class, Object.class));
+                    if (mcGetSp == null && mcServerCls != null) {
+                        mcGetSp = findUniqueZeroArgHandle(mcCls, false, mcServerCls, lookup,
+                                MethodType.methodType(Object.class, Object.class));
+                    }
+                    mcGetConn = bindOptionalMethod(symbols, rawLoader, lookup, MOJANG_MINECRAFT,
+                            "getConnection", "()L" + MOJANG_CLIENT_PACKET_LISTENER + ";", false,
+                            MethodType.methodType(Object.class, Object.class));
+                    if (mcGetConn == null && clientConnCls != null) {
+                        mcGetConn = findUniqueZeroArgHandle(mcCls, false, clientConnCls, lookup,
+                                MethodType.methodType(Object.class, Object.class));
+                    }
+                }
+                MethodHandle srvReg = null;
+                if (mcServerCls != null) {
+                    srvReg = bindOptionalMethod(symbols, rawLoader, lookup, MOJANG_MINECRAFT_SERVER,
+                            "registryAccess", "()L" + MOJANG_REGISTRY_ACCESS_FROZEN + ";", false,
+                            MethodType.methodType(Object.class, Object.class));
+                    if (srvReg == null) {
+                        srvReg = findUniqueZeroArgHandle(mcServerCls, false, holderProviderCls, lookup,
+                                MethodType.methodType(Object.class, Object.class));
+                    }
+                }
+                MethodHandle connReg = null;
+                if (clientConnCls != null) {
+                    connReg = bindOptionalMethod(symbols, rawLoader, lookup, MOJANG_CLIENT_PACKET_LISTENER,
+                            "registryAccess", "()L" + MOJANG_REGISTRY_ACCESS_FROZEN + ";", false,
+                            MethodType.methodType(Object.class, Object.class));
+                    if (connReg == null) {
+                        connReg = findUniqueZeroArgHandle(clientConnCls, false, holderProviderCls, lookup,
+                                MethodType.methodType(Object.class, Object.class));
+                    }
+                }
+                if (srvReg == null && connReg == null) {
+                    return null;
+                }
+                boolean is26 = symbols.mcCode() >= SymbolTable.MC_26_1_2;
+                return new RegistryOpsResolver(
+                        opsCls, holderProviderCls, mcCls, mcServerCls, clientConnCls,
+                        createCtx, mcGetInst, mcGetSp, mcGetConn, srvReg, connReg, is26);
+            }
+
+            private static Class<?> loadMappedClass(SymbolTable symbols, ClassLoader cl, String mojang) {
+                String rtName = symbols.findClass(mojang);
+                if (rtName == null || rtName.isEmpty()) {
+                    return null;
+                }
+                try {
+                    return Class.forName(rtName.replace('/', '.'), false, cl);
+                } catch (ClassNotFoundException | LinkageError | SecurityException e) {
+                    return null;
+                }
+            }
+
+            private static MethodHandle bindOptionalMethod(
+                    SymbolTable symbols,
+                    ClassLoader rawLoader,
+                    MethodHandles.Lookup lookup,
+                    String owner,
+                    String name,
+                    String desc,
+                    boolean isStatic,
+                    MethodType adapted) {
+                try {
+                    return symbols.bindMethod(rawLoader, lookup, owner, name, desc, isStatic).asType(adapted);
+                } catch (RuntimeException | LinkageError missing) {
+                    return null;
+                }
+            }
+
+            private static MethodHandle findUniqueZeroArgHandle(
+                    Class<?> owner,
+                    boolean isStatic,
+                    Class<?> returnBase,
+                    MethodHandles.Lookup lookup,
+                    MethodType adapted) {
+                Method match = null;
+                Method[] methods = owner.getMethods();
+                for (int i = 0; i < methods.length; i++) {
+                    Method m = methods[i];
+                    if (m.isBridge() || m.isSynthetic()) {
+                        continue;
+                    }
+                    int mod = m.getModifiers();
+                    if (Modifier.isStatic(mod) == isStatic
+                            && m.getParameterCount() == 0
+                            && returnBase.isAssignableFrom(m.getReturnType())) {
+                        if (match != null && !match.getName().equals(m.getName())) {
+                            return null;
+                        }
+                        if (match == null || match.getReturnType().isAssignableFrom(m.getReturnType())) {
+                            match = m;
+                        }
+                    }
+                }
+                if (match == null) {
+                    return null;
+                }
+                try {
+                    return lookup.unreflect(match).asType(adapted);
+                } catch (IllegalAccessException | SecurityException e) {
+                    return null;
+                }
+            }
+
+            private static MethodHandle bindCreateContext(
+                    SymbolTable symbols,
+                    ClassLoader rawLoader,
+                    ClassLoader cl,
+                    MethodHandles.Lookup lookup,
+                    Class<?> holderProviderCls,
+                    Class<?> opsCls) {
+                MethodType targetType = MethodType.methodType(Object.class, Object.class, Object.class);
+                MethodHandle mapped = bindOptionalMethod(symbols, rawLoader, lookup, MOJANG_HOLDER_LOOKUP_PROVIDER,
+                        "createSerializationContext",
+                        "(L" + INT_DYNAMIC_OPS + ";)L" + MOJANG_REGISTRY_OPS + ";",
+                        false, targetType);
+                if (mapped != null) {
+                    return mapped;
+                }
+                Method match = null;
+                Method[] methods = holderProviderCls.getMethods();
+                for (int i = 0; i < methods.length; i++) {
+                    Method m = methods[i];
+                    if (m.isBridge() || m.isSynthetic()) {
+                        continue;
+                    }
+                    if (!Modifier.isStatic(m.getModifiers())
+                            && m.getParameterCount() == 1
+                            && m.getParameterTypes()[0] == opsCls
+                            && opsCls.isAssignableFrom(m.getReturnType())) {
+                        if (match != null && !match.getName().equals(m.getName())) {
+                            return null;
+                        }
+                        match = m;
+                    }
+                }
+                if (match != null) {
+                    try {
+                        return lookup.unreflect(match).asType(targetType);
+                    } catch (IllegalAccessException | SecurityException ignored) {
+                        // Fall through to RegistryOps.create lookup.
+                    }
+                }
+                MethodHandle regCreate = bindOptionalMethod(symbols, rawLoader, lookup, MOJANG_REGISTRY_OPS,
+                        "create",
+                        "(L" + INT_DYNAMIC_OPS + ";L" + MOJANG_HOLDER_LOOKUP_PROVIDER + ";)L"
+                                + MOJANG_REGISTRY_OPS + ";",
+                        true, targetType);
+                if (regCreate != null) {
+                    return MethodHandles.permuteArguments(regCreate, targetType, 1, 0);
+                }
+                Class<?> regOpsCls = loadMappedClass(symbols, cl, MOJANG_REGISTRY_OPS);
+                if (regOpsCls != null) {
+                    Method sMatch = null;
+                    Method[] rMethods = regOpsCls.getMethods();
+                    for (int i = 0; i < rMethods.length; i++) {
+                        Method m = rMethods[i];
+                        if (m.isBridge() || m.isSynthetic()) {
+                            continue;
+                        }
+                        if (Modifier.isStatic(m.getModifiers())
+                                && m.getParameterCount() == 2
+                                && m.getParameterTypes()[0] == opsCls
+                                && m.getParameterTypes()[1] == holderProviderCls
+                                && opsCls.isAssignableFrom(m.getReturnType())) {
+                            if (sMatch != null && !sMatch.getName().equals(m.getName())) {
+                                return null;
+                            }
+                            sMatch = m;
+                        }
+                    }
+                    if (sMatch != null) {
+                        try {
+                            MethodHandle mh = lookup.unreflect(sMatch).asType(targetType);
+                            return MethodHandles.permuteArguments(mh, targetType, 1, 0);
+                        } catch (IllegalAccessException | SecurityException ignored) {
+                            return null;
+                        }
+                    }
+                }
+                return null;
+            }
+
+            Object resolveOps(Object javaOps, HostDiagRing diag, Object[] outSecondary) {
+                Object mc = null;
+                Object server = null;
+                if (mcGetInstanceMh != null) {
+                    try {
+                        mc = mcGetInstanceMh.invokeExact();
+                    } catch (Error err) {
+                        throw err;
+                    } catch (Throwable ignored) {
+                        mc = null;
+                    }
+                }
+                if (mc != null && mcGetSingleplayerMh != null) {
+                    try {
+                        server = mcGetSingleplayerMh.invokeExact(mc);
+                    } catch (Error err) {
+                        throw err;
+                    } catch (Throwable ignored) {
+                        server = null;
+                    }
+                }
+                if (server == null || mc == null) {
+                    AdapterFieldPair pair = resolveAdapterFields(isModern26);
+                    if (pair != null) {
+                        try {
+                            Object adapter = pair.activeField.get(null);
+                            if (adapter != null) {
+                                if (server == null && mcServerCls != null) {
+                                    Object candSrv = pair.serverField.get(adapter);
+                                    if (candSrv != null && mcServerCls.isInstance(candSrv)) {
+                                        server = candSrv;
+                                    }
+                                }
+                                if (mc == null && mcCls != null) {
+                                    Object candMc = pair.mcField.get(adapter);
+                                    if (candMc != null && mcCls.isInstance(candMc)) {
+                                        mc = candMc;
+                                    }
+                                }
+                            }
+                        } catch (Error err) {
+                            throw err;
+                        } catch (Throwable ignored) {
+                            // Leave adapter lookup optional.
+                        }
+                    }
+                }
+                Object serverProvider = null;
+                if (server != null && serverRegistryAccessMh != null && mcServerCls != null
+                        && mcServerCls.isInstance(server)) {
+                    try {
+                        serverProvider = serverRegistryAccessMh.invokeExact(server);
+                    } catch (Error err) {
+                        throw err;
+                    } catch (Throwable ignored) {
+                        serverProvider = null;
+                    }
+                }
+                Object connProvider = null;
+                if (mc != null && mcGetConnectionMh != null && connRegistryAccessMh != null) {
+                    try {
+                        Object conn = mcGetConnectionMh.invokeExact(mc);
+                        if (conn != null && clientConnCls != null && clientConnCls.isInstance(conn)) {
+                            connProvider = connRegistryAccessMh.invokeExact(conn);
+                        }
+                    } catch (Error err) {
+                        throw err;
+                    } catch (Throwable ignored) {
+                        connProvider = null;
+                    }
+                }
+                Object primary = wrapProvider(serverProvider, javaOps, diag);
+                Object secondary = (connProvider != null && connProvider != serverProvider)
+                        ? wrapProvider(connProvider, javaOps, diag)
+                        : null;
+                if (primary == null) {
+                    return secondary;
+                }
+                if (outSecondary != null) {
+                    outSecondary[0] = secondary;
+                }
+                return primary;
+            }
+
+            private Object wrapProvider(Object provider, Object javaOps, HostDiagRing diag) {
+                if (provider == null || !holderProviderCls.isInstance(provider)) {
+                    return null;
+                }
+                CachedRegistryOps a = cacheA;
+                if (a != null && a.provider == provider) {
+                    return a.ops;
+                }
+                CachedRegistryOps b = cacheB;
+                if (b != null && b.provider == provider) {
+                    return b.ops;
+                }
+                try {
+                    Object wrapped = createContextMh.invokeExact(provider, javaOps);
+                    if (wrapped == null || !opsCls.isInstance(wrapped)) {
+                        return null;
+                    }
+                    cacheB = a;
+                    cacheA = new CachedRegistryOps(provider, wrapped);
+                    return wrapped;
+                } catch (Error err) {
+                    throw err;
+                } catch (Throwable t) {
+                    warn(diag, "comp.dfu.registry_ops",
+                            "Failed creating RegistryOps from HolderLookup.Provider: " + t);
+                    return null;
+                }
+            }
+        }
+
         Object decode(Object componentType, String keyId, Tag tag, HostDiagRing diag) {
             if (componentType == null || tag == null) {
                 return null;
@@ -1514,10 +1958,27 @@ public final class McComponentSerializers {
                 if (codec == null) {
                     return null;
                 }
-                Object dr = parseMh.invokeExact(codec, javaOpsInstance, javaInput);
+                Object ops = javaOpsInstance;
+                Object secondaryOps = null;
+                if (isEnchantmentsKey(keyId) && registryOpsResolver != null) {
+                    Object[] sec = new Object[1];
+                    Object regOps = registryOpsResolver.resolveOps(javaOpsInstance, diag, sec);
+                    if (regOps != null) {
+                        ops = regOps;
+                        secondaryOps = sec[0];
+                    }
+                }
+                Object dr = parseMh.invokeExact(codec, ops, javaInput);
                 Optional<?> opt = dr == null ? Optional.empty() : (Optional<?>) resultMh.invokeExact(dr);
                 if (opt != null && opt.isPresent()) {
                     return opt.get();
+                }
+                if (secondaryOps != null) {
+                    Object dr2 = parseMh.invokeExact(codec, secondaryOps, javaInput);
+                    Optional<?> opt2 = dr2 == null ? Optional.empty() : (Optional<?>) resultMh.invokeExact(dr2);
+                    if (opt2 != null && opt2.isPresent()) {
+                        return opt2.get();
+                    }
                 }
                 warn(diag, "comp.dfu.decode_err", "DataComponentType.codec().parse rejected '" + keyId + "': " + dr);
                 return null;
@@ -1543,8 +2004,22 @@ public final class McComponentSerializers {
                 if (codec == null) {
                     return null;
                 }
-                Object dr = encodeStartMh.invokeExact(codec, javaOpsInstance, value);
+                Object ops = javaOpsInstance;
+                Object secondaryOps = null;
+                if (isEnchantmentsKey(keyId) && registryOpsResolver != null) {
+                    Object[] sec = new Object[1];
+                    Object regOps = registryOpsResolver.resolveOps(javaOpsInstance, diag, sec);
+                    if (regOps != null) {
+                        ops = regOps;
+                        secondaryOps = sec[0];
+                    }
+                }
+                Object dr = encodeStartMh.invokeExact(codec, ops, value);
                 Optional<?> opt = dr == null ? Optional.empty() : (Optional<?>) resultMh.invokeExact(dr);
+                if ((opt == null || !opt.isPresent()) && secondaryOps != null) {
+                    Object dr2 = encodeStartMh.invokeExact(codec, secondaryOps, value);
+                    opt = dr2 == null ? Optional.empty() : (Optional<?>) resultMh.invokeExact(dr2);
+                }
                 if (opt == null || !opt.isPresent()) {
                     return null;
                 }

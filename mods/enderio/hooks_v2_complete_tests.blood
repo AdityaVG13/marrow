@@ -3199,17 +3199,22 @@ test "hv2_blood_range_component_intern_and_suppress_vanilla_drops" {
         assert marrow.WorldRead.player_slot_get(HV2_PID, 4u16).amount == 1i64
     }
 
-    // 6. Legacy < 0x8000_0000 saved IDs load cleanly into a new_blood_range table and new interns stay in Blood range.
+    // 6. Legacy < 0x8000_0000 Ender IO-owned IDs remap into Ender IO's Blood range while genuine host IDs stay intact.
     let legacy_mid: u32 = 42u32
+    let host_mid: u32 = 19u32
     let leg_buf: [u8; 8] = [0u8; 8]
     wire.put_i64_le(mut leg_buf, 0u64, 7_777i64)
     let leg_patch: component.ComponentPatch = component.ComponentPatch.new()
     component.ComponentPatch.set_key(mut leg_patch, EIO_COMP_KEY_ENERGY, leg_buf)
     let .Some(leg_raw) = component.encode_patch_checked(leg_patch) else { assert false; return }
+    let host_patch: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut host_patch, component.KEY_DAMAGE, component.encode_i32_payload(5i32).view_of())
+    let .Some(host_raw) = component.encode_patch_checked(host_patch) else { assert false; return }
     match std.hot.try_box_claim<EhkLiveBox>(h_box) {
         .Claimed { value } => {
             let bv: EhkLiveBox = move value
             assert component.ComponentInternTable.insert_with_id(mut bv.live.host.components, legacy_mid, leg_raw.view_of())
+            assert component.ComponentInternTable.insert_with_id(mut bv.live.host.components, host_mid, host_raw.view_of())
             bv.live.dirty = true
             let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h_box, move bv)
         },
@@ -3224,14 +3229,236 @@ test "hv2_blood_range_component_intern_and_suppress_vanilla_drops" {
     match std.hot.try_box_claim<EhkLiveBox>(h_box2) {
         .Claimed { value } => {
             let bv: EhkLiveBox = move value
-            assert component.ComponentInternTable.contains(bv.live.host.components, legacy_mid)
-            assert ehk_decode_energy_meta(bv.live.host.components, legacy_mid) == 7_777i64
+            assert !component.ComponentInternTable.contains(bv.live.host.components, legacy_mid)
+            let .Some(remapped_mid) = component.ComponentInternTable.lookup_id_by_bytes(bv.live.host.components, leg_raw.view_of()) else { assert false; return }
+            assert remapped_mid >= EIO_BLOOD_META_ID_MIN && remapped_mid <= EIO_BLOOD_META_ID_MAX
+            assert ehk_decode_energy_meta(bv.live.host.components, remapped_mid) == 7_777i64
+            assert component.ComponentInternTable.contains(bv.live.host.components, host_mid)
+            assert bv.live.dirty
             let .Some(fresh_mid) = eio_intern_energy_meta(mut bv.live.host.components, 8_888i64) else { assert false; return }
-            assert fresh_mid >= marrow.COMPONENT_BLOOD_META_ID_MIN && fresh_mid <= marrow.COMPONENT_BLOOD_META_ID_MAX
+            assert fresh_mid >= EIO_BLOOD_META_ID_MIN && fresh_mid <= EIO_BLOOD_META_ID_MAX
             let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h_box2, move bv)
         },
         _ => { assert false; return },
     }
 
+    provide { marrow.SimHostV2(s) } { on_shutdown() }
+}
+
+priv fn hv2_set_deny_drops(cfg: std.sync.Shared<std.sync.Mutex<Hv2InternFaultCfg>>, deny: bool) {
+    std.sync.Shared.with_mutex<Hv2InternFaultCfg, ()>(cfg, |mut c: Hv2InternFaultCfg| {
+        c.deny_drops = deny
+    })
+}
+
+priv fn hv2_get_interned_bytes(
+    s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    mid: u32,
+) -> Option<Vec<u8>> {
+    std.sync.Shared.with_mutex<marrow.SimState, Option<Vec<u8>>>(s, |mut st: marrow.SimState| -> Option<Vec<u8>> {
+        st.interned_components.get_cloned(mid)
+    })
+}
+
+test "hv2_capbank_drop_full_cancels_and_custom_data_wrap_disjoint_range" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let cfg: std.sync.Shared<std.sync.Mutex<Hv2InternFaultCfg>> = std.sync.Shared.new_mutex<Hv2InternFaultCfg>(hv2_intern_fault_new())
+    defer std.sync.Shared.release_mutex(move cfg)
+    marrow.sim_set_active_mod_slot(s, HV2_SLOT_EIO)
+    let _ = marrow.sim_add_player(s, HV2_PID, 0i32, marrow.Vec3d { x: 0.5f64, y: 63.0f64, z: 0.5f64 })
+    provide { marrow.SimHostV2(s) } { on_init() }
+
+    // 1. Place a 2-block charged capacitor bank cluster at (20,64,0) and (21,64,0) holding 50,000 FE.
+    assert hv2_place(s, 20i32, 64i32, 0i32, "enderio:basic_capacitor_bank")
+    assert hv2_place(s, 21i32, 64i32, 0i32, "enderio:basic_capacitor_bank")
+    let h_box: u64 = hv2_read_box_handle(s)
+    match std.hot.try_box_claim<EhkLiveBox>(h_box) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            let .Some(ci) = CapacitorBankPool.cluster_index_at(bv.live.state.world.banks, world_pool.DimPos.new(0i32, 20i32, 64i32, 0i32)) else { assert false; return }
+            bv.live.state.world.banks.clusters[ci].energy = 50_000i64
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h_box, move bv)
+        },
+        _ => { assert false; return },
+    }
+
+    // 2. Allow component_intern but deny drop_item (simulating a full command queue after intern).
+    // The break must cancel cleanly, preserve the bank and its 50,000 FE cluster intact, and not suppress vanilla drops.
+    hv2_set_deny_intern(cfg, false)
+    hv2_set_deny_drops(cfg, true)
+    marrow.sim_set_event_cancelled(s, false)
+    marrow.sim_set_vanilla_drops_suppressed(s, false)
+    marrow.sim_set_event_context(s, hv2_ev(HV2_HOOK_BREAK, 0i32, 20i32, 64i32, 0i32, FACE_UP, HV2_PID, 0u64, 0u64, 0u32, 0u32))
+    let qfull_flags: u32 = provide { marrow.SimHostV2(s) } {
+        provide { Hv2InternOrderWorldWrite(s, cfg) } { on_block_break_out_flags() }
+    }
+    marrow.sim_set_event_context(s, marrow.event_context_empty())
+    assert qfull_flags == wire.OUT_CANCEL_EVENT
+    assert marrow.sim_event_cancelled(s)
+    assert !marrow.sim_vanilla_drops_suppressed(s)
+    assert std.sync.Shared.with_mutex<marrow.SimState, u64>(s, |mut st: marrow.SimState| -> u64 { st.dropped_items.len() }) == 0u64
+    match std.hot.try_box_claim<EhkLiveBox>(h_box) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            let .Some(ci) = CapacitorBankPool.cluster_index_at(bv.live.state.world.banks, world_pool.DimPos.new(0i32, 20i32, 64i32, 0i32)) else { assert false; return }
+            assert bv.live.state.world.banks.clusters[ci].block_count == 2u32
+            assert bv.live.state.world.banks.clusters[ci].energy == 50_000i64
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h_box, move bv)
+        },
+        _ => { assert false; return },
+    }
+
+    // 3. Re-enabling drop_item succeeds with 1 charged drop (25,000 FE), disjoint meta_id in 0x9000_0000..=0x90FF_FFFF,
+    // vanilla drop suppression enabled, and host-safe minecraft:custom_data NBT wrapping.
+    hv2_set_deny_drops(cfg, false)
+    marrow.sim_clear_interned_components(s)
+    marrow.sim_set_event_cancelled(s, false)
+    marrow.sim_set_vanilla_drops_suppressed(s, false)
+    marrow.sim_set_event_context(s, hv2_ev(HV2_HOOK_BREAK, 0i32, 20i32, 64i32, 0i32, FACE_UP, HV2_PID, 0u64, 0u64, 0u32, 0u32))
+    let ok_flags: u32 = provide { marrow.SimHostV2(s) } {
+        provide { Hv2InternOrderWorldWrite(s, cfg) } { on_block_break_out_flags() }
+    }
+    marrow.sim_set_event_context(s, marrow.event_context_empty())
+    assert ok_flags == 0u32 && !marrow.sim_event_cancelled(s)
+    assert marrow.sim_vanilla_drops_suppressed(s)
+    let (dn, cb_mid): (u64, u32) = std.sync.Shared.with_mutex<marrow.SimState, (u64, u32)>(s, |mut st: marrow.SimState| -> (u64, u32) {
+        (st.dropped_items.len(), resource.key_meta_hash(st.dropped_items[0u64].stack.key))
+    })
+    assert dn == 1u64
+    assert cb_mid >= EIO_BLOOD_META_ID_MIN && cb_mid <= EIO_BLOOD_META_ID_MAX
+    assert cb_mid >= 0x9000_0000u32 && cb_mid <= 0x90FF_FFFFu32
+    let .Some(wire_raw) = hv2_get_interned_bytes(s, cb_mid) else { assert false; return }
+    let .Some(wire_patch) = component.decode_patch(wire_raw.view_of()) else { assert false; return }
+    assert component.ComponentPatch.len(wire_patch) == 1u64
+    assert component.ComponentPatch.has_key(wire_patch, component.KEY_CUSTOM_DATA)
+    assert !component.ComponentPatch.has_key(wire_patch, EIO_COMP_KEY_ENERGY)
+    let .Some(unw_raw) = eio_decode_host_mcp1(wire_raw.view_of()) else { assert false; return }
+    let .Some(unw_patch) = component.decode_patch(unw_raw.view_of()) else { assert false; return }
+    let .Some(eb) = component.ComponentPatch.get_payload(unw_patch, EIO_COMP_KEY_ENERGY) else { assert false; return }
+    assert wire.get_i64_le(eb, 0u64) == 25_000i64
+
+    // 4. Wrapping preserves sibling vanilla components, existing minecraft:custom_data fields, and marrow:* keys,
+    // while unwrapping rejects smuggled vanilla keys and malformed NBT.
+    let existing_cd: [u8; 12] = [10u8, 0u8, 0u8, 3u8, 0u8, 1u8, 0x78u8, 0u8, 0u8, 0u8, 7u8, 0u8]
+    let mixed: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut mixed, component.KEY_DAMAGE, component.encode_i32_payload(3i32).view_of())
+    component.ComponentPatch.set_key(mut mixed, component.KEY_CUSTOM_DATA, existing_cd)
+    component.ComponentPatch.set_key(mut mixed, EIO_KEY_PAINT_BLOCK, "minecraft:stone")
+    let fe_b: [u8; 8] = [0u8; 8]
+    wire.put_i64_le(mut fe_b, 0u64, 1234i64)
+    component.ComponentPatch.set_key(mut mixed, EIO_COMP_KEY_ENERGY, fe_b)
+    let .Some(mixed_raw) = component.encode_patch_checked(mixed) else { assert false; return }
+    let .Some(mixed_wire) = eio_encode_host_safe_mcp1(mixed_raw.view_of()) else { assert false; return }
+    let .Some(mw_patch) = component.decode_patch(mixed_wire.view_of()) else { assert false; return }
+    assert component.ComponentPatch.has_key(mw_patch, component.KEY_DAMAGE)
+    assert component.ComponentPatch.has_key(mw_patch, component.KEY_CUSTOM_DATA)
+    assert !component.ComponentPatch.has_key(mw_patch, EIO_KEY_PAINT_BLOCK)
+    assert !component.ComponentPatch.has_key(mw_patch, EIO_COMP_KEY_ENERGY)
+    let .Some(mixed_rt) = eio_decode_host_mcp1(mixed_wire.view_of()) else { assert false; return }
+    assert std.bytes.eq(mixed_rt.view_of(), mixed_raw.view_of())
+
+    // Wrapped energy patch is also readable via eio_read_energy_meta and ehk_decode_energy_meta.
+    let wt: component.ComponentInternTable = component.ComponentInternTable.new()
+    assert component.ComponentInternTable.insert_with_id(mut wt, EIO_BLOOD_META_ID_MIN, mixed_wire.view_of())
+    assert eio_read_energy_meta(wt, EIO_BLOOD_META_ID_MIN) == 1234i64
+    assert ehk_decode_energy_meta(wt, EIO_BLOOD_META_ID_MIN) == 1234i64
+
+    // Smuggled vanilla key inside marrow_eio_mcp1 fails closed.
+    let smuggle_inner: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut smuggle_inner, component.KEY_DAMAGE, component.encode_i32_payload(99i32).view_of())
+    let .Some(smuggle_bytes) = component.encode_patch_checked(smuggle_inner) else { assert false; return }
+    let smuggle_nbt: std.bytes.Bytes = std.bytes.Bytes.new()
+    smuggle_nbt.push_bytes([10u8, 0u8, 0u8, 7u8, 0u8, 15u8])
+    smuggle_nbt.push_bytes("marrow_eio_mcp1")
+    let sl: u32 = smuggle_bytes.len().to_u32()
+    smuggle_nbt.push_bytes([
+        ((sl >> 24u32) & 0xFFu32).to_u8(),
+        ((sl >> 16u32) & 0xFFu32).to_u8(),
+        ((sl >> 8u32) & 0xFFu32).to_u8(),
+        (sl & 0xFFu32).to_u8(),
+    ])
+    smuggle_nbt.push_bytes(smuggle_bytes.view_of())
+    smuggle_nbt.push_byte(0u8)
+    let smuggle_outer: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut smuggle_outer, component.KEY_CUSTOM_DATA, smuggle_nbt.view_of())
+    let .Some(smuggle_raw) = component.encode_patch_checked(smuggle_outer) else { assert false; return }
+    assert eio_decode_host_mcp1(smuggle_raw.view_of()).is_none()
+
+    // 5. Legacy low ID (17) and unpartitioned Blood-range ID (0x8000_0000) remap into Ender IO's range
+    // on load (including references in machine inventory and pending_reclaim), while genuine host ID (21)
+    // and foreign Blood-range ID (0x8000_0005) stay untouched.
+    assert hv2_place(s, 25i32, 64i32, 0i32, "enderio:alloy_smelter")
+    let p_low: component.ComponentPatch = component.ComponentPatch.new()
+    let b_low: [u8; 8] = [0u8; 8]
+    wire.put_i64_le(mut b_low, 0u64, 3_333i64)
+    component.ComponentPatch.set_key(mut p_low, EIO_COMP_KEY_ENERGY, b_low)
+    let .Some(raw_low) = component.encode_patch_checked(p_low) else { assert false; return }
+    let p_oldb: component.ComponentPatch = component.ComponentPatch.new()
+    let b_oldb: [u8; 8] = [0u8; 8]
+    wire.put_i64_le(mut b_oldb, 0u64, 4_444i64)
+    component.ComponentPatch.set_key(mut p_oldb, EIO_COMP_KEY_ENERGY, b_oldb)
+    let .Some(raw_oldb) = component.encode_patch_checked(p_oldb) else { assert false; return }
+    let p_for: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut p_for, component.KEY_DAMAGE, component.encode_i32_payload(11i32).view_of())
+    let .Some(raw_for) = component.encode_patch_checked(p_for) else { assert false; return }
+    let p_host: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut p_host, component.KEY_DAMAGE, component.encode_i32_payload(12i32).view_of())
+    let .Some(raw_host) = component.encode_patch_checked(p_host) else { assert false; return }
+
+    let h_b1: u64 = hv2_read_box_handle(s)
+    match std.hot.try_box_claim<EhkLiveBox>(h_b1) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            assert component.ComponentInternTable.insert_with_id(mut bv.live.host.components, 17u32, raw_low.view_of())
+            assert component.ComponentInternTable.insert_with_id(mut bv.live.host.components, 0x8000_0000u32, raw_oldb.view_of())
+            assert component.ComponentInternTable.insert_with_id(mut bv.live.host.components, 21u32, raw_host.view_of())
+            assert component.ComponentInternTable.insert_with_id(mut bv.live.host.components, 0x8000_0005u32, raw_for.view_of())
+            // Unmigrated Ender IO-owned IDs outside 0x9000_0000..=0x90FF_FFFF fail closed; host IDs pass through.
+            provide { marrow.SimHostV2(s) } {
+                marrow.sim_clear_interned_components(s)
+                assert !ehk_mirror_component_to_host(bv.live.host.components, 17u32)
+                assert !ehk_mirror_component_to_host(bv.live.host.components, 0x8000_0000u32)
+                assert ehk_mirror_component_to_host(bv.live.host.components, 21u32)
+                assert ehk_mirror_component_to_host(bv.live.host.components, 0x8000_0005u32)
+                assert marrow.sim_interned_component_count(s) == 0u64
+            }
+            let rk17: resource.ResourceKey = resource.key_with_meta(eio_item_key(ID_CAPBANK_BASIC), 17u32)
+            let rk_oldb: resource.ResourceKey = resource.key_with_meta(eio_item_key(ID_CAPBANK_BASIC), 0x8000_0000u32)
+            let rk21: resource.ResourceKey = resource.key_with_meta(eio_item_key(ID_CAPBANK_BASIC), 21u32)
+            bv.live.state.world.machines.in_inv.keys[0u64] = rk17.bits
+            bv.live.state.world.machines.in_inv.amounts[0u64] = 1i64
+            bv.live.state.world.machines.in_inv.keys[1u64] = rk_oldb.bits
+            bv.live.state.world.machines.in_inv.amounts[1u64] = 1i64
+            bv.live.state.world.machines.in_inv.keys[2u64] = rk21.bits
+            bv.live.state.world.machines.in_inv.amounts[2u64] = 1i64
+            bv.live.dirty = true
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h_b1, move bv)
+        },
+        _ => { assert false; return },
+    }
+    provide { marrow.SimHostV2(s) } {
+        assert on_world_save()
+        reset_eio_live_state()
+        assert on_world_load()
+    }
+    let h_b2: u64 = hv2_read_box_handle(s)
+    match std.hot.try_box_claim<EhkLiveBox>(h_b2) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            assert !component.ComponentInternTable.contains(bv.live.host.components, 17u32)
+            assert !component.ComponentInternTable.contains(bv.live.host.components, 0x8000_0000u32)
+            assert component.ComponentInternTable.contains(bv.live.host.components, 21u32)
+            assert component.ComponentInternTable.contains(bv.live.host.components, 0x8000_0005u32)
+            let .Some(m_low) = component.ComponentInternTable.lookup_id_by_bytes(bv.live.host.components, raw_low.view_of()) else { assert false; return }
+            let .Some(m_oldb) = component.ComponentInternTable.lookup_id_by_bytes(bv.live.host.components, raw_oldb.view_of()) else { assert false; return }
+            assert ehk_is_eio_blood_id(m_low) && ehk_is_eio_blood_id(m_oldb) && m_low != m_oldb
+            assert resource.key_meta_hash(resource.key_from_bits(bv.live.state.world.machines.in_inv.keys[0u64])) == m_low
+            assert resource.key_meta_hash(resource.key_from_bits(bv.live.state.world.machines.in_inv.keys[1u64])) == m_oldb
+            assert resource.key_meta_hash(resource.key_from_bits(bv.live.state.world.machines.in_inv.keys[2u64])) == 21u32
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h_b2, move bv)
+        },
+        _ => { assert false; return },
+    }
     provide { marrow.SimHostV2(s) } { on_shutdown() }
 }

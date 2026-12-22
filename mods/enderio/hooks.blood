@@ -581,26 +581,340 @@ priv fn ehk_new_live_host() -> EioLiveScreenHost {
     move host
 }
 
-priv fn ehk_into_blood_range_components(
+priv fn ehk_is_eio_blood_id(meta_id: u32) -> bool {
+    meta_id >= EIO_BLOOD_META_ID_MIN && meta_id <= EIO_BLOOD_META_ID_MAX
+}
+
+priv struct EhkCompEntry {
+    pub id: u32
+    pub rc: u32
+    pub raw: Vec<u8>
+}
+
+priv fn ehk_clone_u8_slice(src: [u8]) -> Vec<u8> {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(src.len())
+    if src.len() > 0u64 {
+        buf.push_bytes(src)
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn ehk_insert_exact_rc(
+    mut dst: component.ComponentInternTable,
+    mid: u32,
+    raw: [u8],
+    rc: u32,
+) -> bool {
+    if !component.ComponentInternTable.insert_with_id(mut dst, mid, raw) {
+        return false
+    }
+    if rc > 1u32 {
+        return component.ComponentInternTable.retain_n(mut dst, mid, rc - 1u32)
+    }
+    true
+}
+
+priv fn ehk_alloc_eio_blood_id(
+    dst: component.ComponentInternTable,
+    mut next_id: u32,
+) -> Option<u32> {
+    while next_id >= EIO_BLOOD_META_ID_MIN && next_id <= EIO_BLOOD_META_ID_MAX {
+        let cand: u32 = next_id
+        next_id = if cand == EIO_BLOOD_META_ID_MAX { 0xFFFF_FFFFu32 } else { cand + 1u32 }
+        if !component.ComponentInternTable.contains(dst, cand) {
+            return .Some(cand)
+        }
+    }
+    .None
+}
+
+priv fn ehk_remap_meta_u32(mid: u32, remap: Map<u32, u32>) -> u32 {
+    if mid == component.META_ID_EMPTY {
+        return mid
+    }
+    remap.lookup(mid) ?? mid
+}
+
+priv fn ehk_remap_key_bits(bits: u64, remap: Map<u32, u32>) -> u64 {
+    if bits == 0u64 {
+        return 0u64
+    }
+    let rk: resource.ResourceKey = resource.key_from_bits(bits)
+    let mid: u32 = resource.key_meta_hash(rk)
+    if mid == component.META_ID_EMPTY {
+        return bits
+    }
+    match remap.lookup(mid) {
+        .Some(nmid) => resource.key_with_meta(rk, nmid).bits,
+        .None => bits,
+    }
+}
+
+priv fn ehk_remap_rkey(rk: resource.ResourceKey, remap: Map<u32, u32>) -> resource.ResourceKey {
+    if resource.key_is_empty(rk) {
+        return rk
+    }
+    let mid: u32 = resource.key_meta_hash(rk)
+    if mid == component.META_ID_EMPTY {
+        return rk
+    }
+    match remap.lookup(mid) {
+        .Some(nmid) => resource.key_with_meta(rk, nmid),
+        .None => rk,
+    }
+}
+
+priv fn ehk_remap_inventory(mut inv: resource.Inventory, remap: Map<u32, u32>) {
+    let i: u64 = 0u64
+    while i < inv.keys.len() {
+        let nb: u64 = ehk_remap_key_bits(inv.keys[i], remap)
+        if nb != inv.keys[i] {
+            inv.keys[i] = nb
+        }
+        i += 1u64
+    }
+}
+
+priv fn ehk_remap_u64_keys(mut keys: Vec<u64>, remap: Map<u32, u32>) {
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let nb: u64 = ehk_remap_key_bits(keys[i], remap)
+        if nb != keys[i] {
+            keys[i] = nb
+        }
+        i += 1u64
+    }
+}
+
+priv fn ehk_remap_resource_filters(mut filters: Vec<resource.ResourceFilter>, remap: Map<u32, u32>) {
+    let fi: u64 = 0u64
+    while fi < filters.len() {
+        let ki: u64 = 0u64
+        while ki < filters[fi].keys.len() {
+            let nk: resource.ResourceKey = ehk_remap_rkey(filters[fi].keys[ki], remap)
+            if nk.bits != filters[fi].keys[ki].bits {
+                filters[fi].keys[ki] = nk
+            }
+            ki += 1u64
+        }
+        fi += 1u64
+    }
+}
+
+priv fn ehk_remap_mod_state_refs(mut st: EnderIoModState, remap: Map<u32, u32>) {
+    if remap.len() == 0u64 {
+        return
+    }
+    ehk_remap_inventory(mut st.world.machines.in_inv, remap)
+    ehk_remap_inventory(mut st.world.machines.out_inv, remap)
+    ehk_remap_u64_keys(mut st.world.machines.fluid_key, remap)
+    ehk_remap_u64_keys(mut st.world.machines.fuel_keys, remap)
+    ehk_remap_u64_keys(mut st.world.machines.bucket_items, remap)
+    ehk_remap_u64_keys(mut st.world.machines.bucket_fluids, remap)
+    ehk_remap_u64_keys(mut st.world.machines.paint_source_keys, remap)
+    ehk_remap_resource_filters(mut st.world.machines.filters, remap)
+    let ri: u64 = 0u64
+    while ri < st.world.machines.row_ext.len() {
+        let re: MachineRowExt = st.world.machines.row_ext[ri]
+        re.spawner_vial_meta = ehk_remap_meta_u32(re.spawner_vial_meta, remap)
+        re.paint_meta_id = ehk_remap_meta_u32(re.paint_meta_id, remap)
+        re.last_soul_meta = ehk_remap_meta_u32(re.last_soul_meta, remap)
+        st.world.machines.row_ext[ri] = re
+        ri += 1u64
+    }
+    ehk_remap_resource_filters(mut st.conduits.filters, remap)
+    let ci: u64 = 0u64
+    while ci < st.conduits.conduit_filters.len() {
+        let ki: u64 = 0u64
+        while ki < 15u64 {
+            let nb: u64 = ehk_remap_key_bits(st.conduits.conduit_filters[ci].keys[ki], remap)
+            if nb != st.conduits.conduit_filters[ci].keys[ki] {
+                st.conduits.conduit_filters[ci].keys[ki] = nb
+            }
+            ki += 1u64
+        }
+        ci += 1u64
+    }
+    let mi: u64 = 0u64
+    while mi < st.conduits.meta_ench_ids.len() {
+        st.conduits.meta_ench_ids[mi] = ehk_remap_meta_u32(st.conduits.meta_ench_ids[mi], remap)
+        mi += 1u64
+    }
+    mi = 0u64
+    while mi < st.conduits.meta_damage_ids.len() {
+        st.conduits.meta_damage_ids[mi] = ehk_remap_meta_u32(st.conduits.meta_damage_ids[mi], remap)
+        mi += 1u64
+    }
+    mi = 0u64
+    while mi < st.conduits.meta_indexed_ids.len() {
+        st.conduits.meta_indexed_ids[mi] = ehk_remap_meta_u32(st.conduits.meta_indexed_ids[mi], remap)
+        mi += 1u64
+    }
+    let ii: u64 = 0u64
+    while ii < st.conduit_item_invs.len() {
+        ehk_remap_inventory(mut st.conduit_item_invs[ii], remap)
+        ii += 1u64
+    }
+    ii = 0u64
+    while ii < st.conduit_fluid_tanks.len() {
+        ehk_remap_inventory(mut st.conduit_fluid_tanks[ii], remap)
+        ii += 1u64
+    }
+    let hi: u64 = 0u64
+    while hi < st.obelisks.hoppers.len() {
+        ehk_remap_inventory(mut st.obelisks.hoppers[hi].input, remap)
+        ehk_remap_inventory(mut st.obelisks.hoppers[hi].output, remap)
+        let gi: u64 = 0u64
+        while gi < 6u64 {
+            let gs: resource.ResourceStack = st.obelisks.hoppers[hi].ghost[gi]
+            gs.key = ehk_remap_rkey(gs.key, remap)
+            st.obelisks.hoppers[hi].ghost[gi] = gs
+            gi += 1u64
+        }
+        hi += 1u64
+    }
+    let ti: u64 = 0u64
+    while ti < st.transceivers.nodes.len() {
+        ehk_remap_inventory(mut st.transceivers.nodes[ti].send_items, remap)
+        ehk_remap_inventory(mut st.transceivers.nodes[ti].recv_items, remap)
+        let sf: resource.ResourceStack = st.transceivers.nodes[ti].send_fluid
+        sf.key = ehk_remap_rkey(sf.key, remap)
+        st.transceivers.nodes[ti].send_fluid = sf
+        let rf: resource.ResourceStack = st.transceivers.nodes[ti].recv_fluid
+        rf.key = ehk_remap_rkey(rf.key, remap)
+        st.transceivers.nodes[ti].recv_fluid = rf
+        ti += 1u64
+    }
+}
+
+priv fn ehk_remap_pending_reclaim_list(
+    mut list: Vec<EhkPendingReclaim>,
+    remap: Map<u32, u32>,
+) -> bool {
+    if remap.len() == 0u64 {
+        return false
+    }
+    let changed: bool = false
+    let i: u64 = 0u64
+    while i < list.len() {
+        let entry: EhkPendingReclaim = list[i]
+        let old_m: u32 = entry.meta_id
+        if old_m != component.META_ID_EMPTY {
+            if remap.lookup(old_m) is .Some(nmid) {
+                entry.meta_id = nmid
+                if entry.resource_hash != 0u64 {
+                    let rk: resource.ResourceKey = resource.key_from_bits(entry.resource_hash)
+                    if resource.key_meta_hash(rk) == old_m {
+                        entry.resource_hash = resource.key_with_meta(rk, nmid).bits
+                    }
+                }
+                list[i] = entry
+                changed = true
+            }
+        } else if entry.key.face != mesh.FACE_NONE && entry.resource_hash != 0u64 {
+            let rk: resource.ResourceKey = resource.key_from_bits(entry.resource_hash)
+            if resource.key_is_valid(rk) {
+                let nb: u64 = ehk_remap_key_bits(entry.resource_hash, remap)
+                if nb != entry.resource_hash {
+                    entry.resource_hash = nb
+                    list[i] = entry
+                    changed = true
+                }
+            }
+        }
+        i += 1u64
+    }
+    changed
+}
+
+priv fn ehk_migrate_components_and_remap(
     src: component.ComponentInternTable,
+    mut st: EnderIoModState,
+    mut remap_out: Map<u32, u32>,
+    mut changed_out: bool,
 ) -> Option<component.ComponentInternTable> {
+    remap_out.clear()
+    changed_out = false
     let dst: component.ComponentInternTable = component.ComponentInternTable.new_blood_range()
     let ids: Vec<u32> = component.ComponentInternTable.iter_ids_sorted(src)
+    let keep: Vec<EhkCompEntry> = Vec.new<EhkCompEntry>()
+    let move_list: Vec<EhkCompEntry> = Vec.new<EhkCompEntry>()
     let i: u64 = 0u64
     while i < ids.len() {
         let mid: u32 = ids[i]
         let .Some(raw) = component.ComponentInternTable.lookup_by_id(src, mid) else {
             return .None
         }
-        let rc: u32 = component.ComponentInternTable.refcount(src, mid)
-        if !component.ComponentInternTable.insert_with_id(mut dst, mid, raw) {
-            return .None
+        let rc_raw: u32 = component.ComponentInternTable.refcount(src, mid)
+        let rc: u32 = if rc_raw == 0u32 { 1u32 } else { rc_raw }
+        let owned: bool = eio_is_owned_mcp1(raw)
+        let canon: Vec<u8> = if owned {
+            let .Some(unw) = eio_decode_host_mcp1(raw) else {
+                return .None
+            }
+            if !std.bytes.eq(unw.view_of(), raw) {
+                changed_out = true
+            }
+            move unw
+        } else {
+            ehk_clone_u8_slice(raw)
         }
-        if rc > 1u32 && !component.ComponentInternTable.retain_n(mut dst, mid, rc - 1u32) {
+        let entry: EhkCompEntry = EhkCompEntry { id: mid, rc: rc, raw: move canon }
+        if owned && !ehk_is_eio_blood_id(mid) {
+            move_list.push(move entry)
+        } else {
+            keep.push(move entry)
+        }
+        i += 1u64
+    }
+    let next_id: u32 = EIO_BLOOD_META_ID_MIN
+    i = 0u64
+    while i < keep.len() {
+        let mid: u32 = keep[i].id
+        let rv: [u8] = keep[i].raw.view_of()
+        if ehk_is_eio_blood_id(mid) && next_id <= mid {
+            next_id = if mid == EIO_BLOOD_META_ID_MAX { 0xFFFF_FFFFu32 } else { mid + 1u32 }
+        }
+        if component.ComponentInternTable.lookup_id_by_bytes(dst, rv) is .Some(existing) {
+            if !component.ComponentInternTable.retain_n(mut dst, existing, keep[i].rc) {
+                return .None
+            }
+            remap_out.insert(mid, existing)
+            changed_out = true
+        } else if !ehk_insert_exact_rc(mut dst, mid, rv, keep[i].rc) {
             return .None
         }
         i += 1u64
     }
+    i = 0u64
+    while i < move_list.len() {
+        let old_mid: u32 = move_list[i].id
+        let rv: [u8] = move_list[i].raw.view_of()
+        let new_mid: u32 = match component.ComponentInternTable.lookup_id_by_bytes(dst, rv) {
+            .Some(existing) => {
+                if !ehk_is_eio_blood_id(existing) {
+                    return .None
+                }
+                if !component.ComponentInternTable.retain_n(mut dst, existing, move_list[i].rc) {
+                    return .None
+                }
+                existing
+            },
+            .None => {
+                let .Some(cand) = ehk_alloc_eio_blood_id(dst, mut next_id) else {
+                    return .None
+                }
+                if !ehk_insert_exact_rc(mut dst, cand, rv, move_list[i].rc) {
+                    return .None
+                }
+                cand
+            },
+        }
+        remap_out.insert(old_mid, new_mid)
+        changed_out = true
+        i += 1u64
+    }
+    ehk_remap_mod_state_refs(mut st, remap_out)
     .Some(move dst)
 }
 
@@ -626,16 +940,32 @@ priv fn ehk_mirror_component_to_host(
     if meta_id == 0xFFFF_FFFFu32 {
         return false
     }
-    if meta_id < marrow.COMPONENT_BLOOD_META_ID_MIN || meta_id > marrow.COMPONENT_BLOOD_META_ID_MAX {
+    if meta_id < marrow.COMPONENT_BLOOD_META_ID_MIN {
+        if component.ComponentInternTable.lookup_by_id(components, meta_id) is .Some(raw) {
+            // Unmigrated Ender IO-owned IDs inside the JVM range cannot be interned on the host.
+            return !eio_is_owned_mcp1(raw)
+        }
+        return true
+    }
+    if meta_id > marrow.COMPONENT_BLOOD_META_ID_MAX {
+        return false
+    }
+    if !ehk_is_eio_blood_id(meta_id) {
+        if component.ComponentInternTable.lookup_by_id(components, meta_id) is .Some(raw) {
+            return !eio_is_owned_mcp1(raw)
+        }
         return true
     }
     let .Some(raw) = component.ComponentInternTable.lookup_by_id(components, meta_id) else {
-        return true
-    }
-    if raw.len() == 0u64 || raw.len() > marrow.CMD_COMPONENT_INTERN_MAX_BYTES {
         return false
     }
-    marrow.WorldWrite.component_intern(meta_id, raw)
+    let .Some(wire_bytes) = eio_encode_host_safe_mcp1(raw) else {
+        return false
+    }
+    if wire_bytes.len() == 0u64 || wire_bytes.len() > marrow.CMD_COMPONENT_INTERN_MAX_BYTES {
+        return false
+    }
+    marrow.WorldWrite.component_intern(meta_id, wire_bytes.view_of())
 }
 
 priv fn ehk_sorted_contains_u32(sorted: [u32], target: u32) -> bool {
@@ -677,8 +1007,7 @@ priv fn ehk_mirror_component_tracked(
     if !ehk_mirror_component_to_host(components, meta_id) {
         return false
     }
-    if meta_id >= marrow.COMPONENT_BLOOD_META_ID_MIN
-        && meta_id <= marrow.COMPONENT_BLOOD_META_ID_MAX
+    if ehk_is_eio_blood_id(meta_id)
         && component.ComponentInternTable.contains(components, meta_id)
     {
         ehk_record_mirrored_meta(mut mirrored, meta_id)
@@ -1180,6 +1509,8 @@ priv struct EhkLiveBox {
     pub last_item_meta: u32
     /// Sorted Blood-range `meta_id`s already mirrored to the host in this live session.
     priv mirrored_meta_ids: Vec<u32>
+    /// Remap table from migrated legacy/unpartitioned component IDs awaiting pending-reclaim hydration.
+    priv pending_meta_remap: Map<u32, u32>
 }
 
 priv enum EhkLiveClaim {
@@ -1242,6 +1573,7 @@ priv fn ehk_fresh_box(gen: u64) -> EhkLiveBox {
         stoneworks_inv: Vec.filled<storage.SlotStack>(36u64, storage.SlotStack.empty())
         last_item_meta: 0u32
         mirrored_meta_ids: Vec.new<u32>()
+        pending_meta_remap: Map.new<u32, u32>()
     }
 }
 
@@ -1294,9 +1626,10 @@ priv fn ehk_save_world_blob(mut live: EioLiveState) -> bool needs { marrow.Save 
     ehk_save_world_blob_full(mut live, empty_cp, empty_wp, empty_sw)
 }
 
-priv fn ehk_load_world_blob_full_status(
+priv fn ehk_load_world_blob_full_status_remap(
     mut live: EioLiveState,
     mut out_extras: EioWorldExtras,
+    mut out_remap: Map<u32, u32>,
 ) -> EhkWorldLoadStatus needs { marrow.Save } {
     let key: u64 = save.world_save_schema_hash(EIO_WORLD_SAVE_MOD_ID)
     let buf: Vec<u8> = Vec.filled<u8>(EHK_INITIAL_LOAD_BUF_BYTES, 0u8)
@@ -1321,22 +1654,37 @@ priv fn ehk_load_world_blob_full_status(
     }
     match try { decode_eio_world_save_with_extras(buf.view_of()[0u64..need])? } {
         .Ok((decoded, comps, extras)) => {
-            let .Some(br_comps) = ehk_into_blood_range_components(comps) else {
+            let dec_state: EnderIoModState = move decoded
+            let migrated: bool = false
+            let .Some(br_comps) = ehk_migrate_components_and_remap(
+                comps,
+                mut dec_state,
+                mut out_remap,
+                mut migrated,
+            ) else {
                 return .Failed
             }
-            live.state = move decoded
+            live.state = move dec_state
             eio_enable_8212_rates(mut live.state)
             let _: u32 = eio_ensure_recipes(mut live.state)
             eio_sync_spatial(mut live.state)
             let next_host: EioLiveScreenHost = ehk_new_live_host()
             next_host.components = move br_comps
             live.host = move next_host
-            live.dirty = false
+            live.dirty = migrated
             out_extras = move extras
             .Loaded
         },
         .Err(_) => .Failed,
     }
+}
+
+priv fn ehk_load_world_blob_full_status(
+    mut live: EioLiveState,
+    mut out_extras: EioWorldExtras,
+) -> EhkWorldLoadStatus needs { marrow.Save } {
+    let remap: Map<u32, u32> = Map.new<u32, u32>()
+    ehk_load_world_blob_full_status_remap(mut live, mut out_extras, mut remap)
 }
 
 priv fn ehk_load_world_blob_full(
@@ -1367,17 +1715,25 @@ priv fn ehk_load_world_blob(mut live: EioLiveState) -> bool needs { marrow.Save 
     }
     match try { decode_eio_world_save_with_components(buf.view_of()[0u64..need])? } {
         .Ok((decoded, comps)) => {
-            let .Some(br_comps) = ehk_into_blood_range_components(comps) else {
+            let dec_state: EnderIoModState = move decoded
+            let remap: Map<u32, u32> = Map.new<u32, u32>()
+            let migrated: bool = false
+            let .Some(br_comps) = ehk_migrate_components_and_remap(
+                comps,
+                mut dec_state,
+                mut remap,
+                mut migrated,
+            ) else {
                 return false
             }
-            live.state = move decoded
+            live.state = move dec_state
             eio_enable_8212_rates(mut live.state)
             let _: u32 = eio_ensure_recipes(mut live.state)
             eio_sync_spatial(mut live.state)
             let next_host: EioLiveScreenHost = ehk_new_live_host()
             next_host.components = move br_comps
             live.host = move next_host
-            live.dirty = false
+            live.dirty = migrated
             true
         },
         .Err(_) => false,
@@ -1608,7 +1964,8 @@ priv fn ehk_ensure_world_hydrated(mut box_val: EhkLiveBox) -> bool needs { marro
     }
     if !(box_val.has_world || box_val.world_status == EhkWorldStatus.Absent || box_val.world_checked) {
         let extras: EioWorldExtras = EioWorldExtras.new()
-        match ehk_load_world_blob_full_status(mut box_val.live, mut extras) {
+        let load_remap: Map<u32, u32> = Map.new<u32, u32>()
+        match ehk_load_world_blob_full_status_remap(mut box_val.live, mut extras, mut load_remap) {
             .Loaded => {
                 ehk_install_extras(mut box_val, move extras)
                 box_val.has_world = true
@@ -1616,6 +1973,15 @@ priv fn ehk_ensure_world_hydrated(mut box_val: EhkLiveBox) -> bool needs { marro
                 box_val.world_status = EhkWorldStatus.Loaded
                 box_val.sess_synced = false
                 box_val.clot_recipes_loaded = false
+                if load_remap.len() > 0u64 {
+                    box_val.last_item_meta = ehk_remap_meta_u32(box_val.last_item_meta, load_remap)
+                    let _: bool = ehk_remap_pending_reclaim_list(mut box_val.pending_reclaim, load_remap)
+                    ehk_remap_inventory(mut box_val.ext.vats.reagents, load_remap)
+                    box_val.pending_meta_remap = move load_remap
+                }
+                if box_val.live.dirty {
+                    marrow.Save.mark_dirty()
+                }
             },
             .Absent => {
                 box_val.world_checked = true
@@ -1636,9 +2002,14 @@ priv fn ehk_ensure_world_hydrated(mut box_val: EhkLiveBox) -> bool needs { marro
         let (pst, plist): (EhkWorldLoadStatus, Vec<EhkPendingReclaim>) = ehk_read_pending_reclaim_status()
         match pst {
             .Loaded => {
+                let remapped_list: Vec<EhkPendingReclaim> = move plist
+                if ehk_remap_pending_reclaim_list(mut remapped_list, box_val.pending_meta_remap) {
+                    box_val.live.dirty = true
+                    marrow.Save.mark_dirty()
+                }
                 let pi: u64 = 0u64
-                while pi < plist.len() {
-                    ehk_pending_add(mut box_val.pending_reclaim, plist[pi])
+                while pi < remapped_list.len() {
+                    ehk_pending_add(mut box_val.pending_reclaim, remapped_list[pi])
                     pi += 1u64
                 }
                 box_val.pending_status = EhkWorldStatus.Loaded
@@ -1660,6 +2031,9 @@ priv fn ehk_ensure_world_hydrated(mut box_val: EhkLiveBox) -> bool needs { marro
         match est {
             .Loaded => {
                 box_val.ext = move loaded_ext
+                if box_val.pending_meta_remap.len() > 0u64 {
+                    ehk_remap_inventory(mut box_val.ext.vats.reagents, box_val.pending_meta_remap)
+                }
                 box_val.extras_ports_ready = false
                 box_val.ext_status = EhkWorldStatus.Loaded
                 if ehk_ext_machines_count(box_val.ext) > 0u64 {
@@ -1677,6 +2051,12 @@ priv fn ehk_ensure_world_hydrated(mut box_val: EhkLiveBox) -> bool needs { marro
                 return false
             },
         }
+    }
+    if box_val.world_checked
+        && box_val.pending_status != EhkWorldStatus.Unchecked
+        && box_val.ext_status != EhkWorldStatus.Unchecked
+    {
+        box_val.pending_meta_remap.clear()
     }
     true
 }
@@ -5879,7 +6259,7 @@ priv fn ehk_ext_tick_all(mut box_val: EhkLiveBox) needs { marrow.WorldRead, marr
                                 if is_ds {
                                     let dsi: DarkSteelItem = DarkSteelItem.new(.DarkSteel)
                                     if old_meta != 0u32 {
-                                        if component.ComponentInternTable.lookup_owned(box_val.live.host.components, old_meta) is .Some((_, raw_m)) {
+                                        if eio_lookup_unwrapped_mcp1(box_val.live.host.components, old_meta) is .Some(raw_m) {
                                             if decode_darksteel_mcp1(raw_m.view_of()) is .Some(dec) { dsi = dec }
                                         }
                                     }
@@ -6415,7 +6795,7 @@ priv fn ehk_ext_interact(
             || ev.held_item_hash == content.id_hash_full("enderio:soul_vial")
             || ev.held_item_hash == content.id_hash_full("enderio:empty_soul_vial")
         if is_vial && live_meta_id != 0u32 && !ev.sneaking {
-            if component.ComponentInternTable.lookup_owned(box_val.live.host.components, live_meta_id) is .Some((_, raw_p)) {
+            if eio_lookup_unwrapped_mcp1(box_val.live.host.components, live_meta_id) is .Some(raw_p) {
                 if decode_soul_vial_mcp1(raw_p.view_of()) is .Some(payload) {
                     box_val.ext.soul_engines[si].soul_entity = payload.entity_type.clone()
                     box_val.last_item_meta = 0u32
@@ -6490,7 +6870,7 @@ priv fn ehk_ext_interact(
             || ev.held_item_hash == content.id_hash_full("enderio:location_printout")
         if is_coord {
             if live_meta_id != 0u32 {
-                if component.ComponentInternTable.lookup_owned(box_val.live.host.components, live_meta_id) is .Some((_, raw_p)) {
+                if eio_lookup_unwrapped_mcp1(box_val.live.host.components, live_meta_id) is .Some(raw_p) {
                     if decode_location_printout_mcp1(raw_p.view_of()) is .Some(loc) {
                         box_val.ext.enderfaces[ei].has_target = true
                         box_val.ext.enderfaces[ei].target_dim = loc.dim
@@ -7088,7 +7468,7 @@ priv fn ehk_read_staff_slot_energy(
         if fe_m > 0i64 {
             return (fe_m, cand_meta, true)
         }
-        if component.ComponentInternTable.lookup_owned(table, cand_meta) is .Some((_, raw_m)) {
+        if eio_lookup_unwrapped_mcp1(table, cand_meta) is .Some(raw_m) {
             if decode_darksteel_mcp1(raw_m.view_of()) is .Some(dsi) {
                 let dfe: i64 = if dsi.energy > 0i64 { dsi.energy } else { 0i64 }
                 return (dfe, cand_meta, true)
@@ -8587,13 +8967,27 @@ priv fn ehk_decode_energy_meta(
     let .Some(patch) = component.ComponentInternTable.lookup_patch(table, meta_id) else {
         return 0i64
     }
-    let .Some(payload) = component.ComponentPatch.get_payload(patch, EHK_ENERGY_PATCH_KEY) else {
-        return 0i64
+    if component.ComponentPatch.get_payload(patch, EHK_ENERGY_PATCH_KEY) is .Some(payload) {
+        return match component.decode_energy_i64(payload) {
+            .Some(fe) => if fe > 0i64 { fe } else { 0i64 },
+            .None => 0i64,
+        }
     }
-    match component.decode_energy_i64(payload) {
-        .Some(fe) => if fe > 0i64 { fe } else { 0i64 },
-        .None => 0i64,
+    if component.ComponentPatch.get_payload(patch, component.KEY_CUSTOM_DATA) is .Some(_) {
+        let .Some(unwrapped) = eio_lookup_unwrapped_mcp1(table, meta_id) else {
+            return 0i64
+        }
+        let .Some(up) = component.decode_patch(unwrapped.view_of()) else {
+            return 0i64
+        }
+        if component.ComponentPatch.get_payload(up, EHK_ENERGY_PATCH_KEY) is .Some(payload) {
+            return match component.decode_energy_i64(payload) {
+                .Some(fe) => if fe > 0i64 { fe } else { 0i64 },
+                .None => 0i64,
+            }
+        }
     }
+    0i64
 }
 
 priv fn ehk_restore_machine_energy(mut pool: MachinePool, midx: u64, restored_fe: i64) {
@@ -9143,6 +9537,7 @@ priv fn ehk_block_break_step() -> (bool, u32) needs { marrow.Core, marrow.WorldR
             // Validate and break capacitor banks before removing any other record at `dp`
             // so a refused Survival break leaves every pool intact and returns `OUT_CANCEL_EVENT`.
             let mirrored_cb_meta: u32 = component.META_ID_EMPTY
+            let pre_dropped_cb_meta: u32 = component.META_ID_EMPTY
             if had_capbank {
                 if !creative {
                     let pend_before: i64 = ehk_pending_energy_at(box_val, ev.dim, ev.x, ev.y, ev.z)
@@ -9160,6 +9555,25 @@ priv fn ehk_block_break_step() -> (bool, u32) needs { marrow.Core, marrow.WorldR
                     let preview_meta: u32 = component.META_ID_EMPTY
                     if ehk_preview_capbank_drop_energy(box_val.live.state.world.banks, dp) is .Some(expected_fe) {
                         if expected_fe > 0i64 {
+                            let cb_tier_opt: Option<BankTier> = match world_pool.WorldPool.get_at(box_val.live.state.world.banks.spatial, dp) {
+                                .Some(cb_h) => match world_pool.WorldPool.dense_of(box_val.live.state.world.banks.spatial, cb_h) {
+                                    .Some(cb_d) => if cb_d.to_u64() < box_val.live.state.world.banks.member_tier.len() {
+                                        bank_tier_from_u8(box_val.live.state.world.banks.member_tier[cb_d.to_u64()])
+                                    } else {
+                                        .None
+                                    },
+                                    .None => .None,
+                                },
+                                .None => .None,
+                            }
+                            let .Some(cb_tier) = cb_tier_opt else {
+                                if reclaimed_capbank {
+                                    box_val.live.dirty = true
+                                    marrow.Save.mark_dirty()
+                                }
+                                marrow.Core.cancel_event()
+                                return (false, wire.OUT_CANCEL_EVENT)
+                            }
                             let .Some(pm) = eio_intern_energy_meta(mut box_val.live.host.components, expected_fe) else {
                                 if reclaimed_capbank {
                                     box_val.live.dirty = true
@@ -9179,8 +9593,29 @@ priv fn ehk_block_break_step() -> (bool, u32) needs { marrow.Core, marrow.WorldR
                                 marrow.Core.cancel_event()
                                 return (false, wire.OUT_CANCEL_EVENT)
                             }
+                            let cb_drop_key: u64 = resource.key_with_meta(eio_item_key(bank_tier_id(cb_tier)), pm).bits
+                            if !ehk_drop_stack_with_pre_mirror(
+                                box_val.live.host.components,
+                                pm,
+                                ev.dim,
+                                ev.x,
+                                ev.y,
+                                ev.z,
+                                cb_drop_key,
+                                1i64,
+                            ) {
+                                ehk_release_if_unmirrored(mut box_val.live.host.components, box_val.mirrored_meta_ids.view_of(), pm)
+                                if reclaimed_capbank {
+                                    box_val.live.dirty = true
+                                    marrow.Save.mark_dirty()
+                                }
+                                marrow.Core.cancel_event()
+                                return (false, wire.OUT_CANCEL_EVENT)
+                            }
                             preview_meta = pm
                             mirrored_cb_meta = pm
+                            pre_dropped_cb_meta = pm
+                            box_val.last_item_meta = pm
                         }
                     }
                     let (cb_drops, cb_evicted): (Vec<(u64, i32)>, u32) = EioLiveState.break_block(mut box_val.live, ev.dim, ev.x, ev.y, ev.z)
@@ -9274,7 +9709,8 @@ priv fn ehk_block_break_step() -> (bool, u32) needs { marrow.Core, marrow.WorldR
             // Call Core.suppress_vanilla_drops only when emitting a stateful self-block drop.
             if !creative {
                 let cb_bare_skipped: bool = false
-                let emitted_stateful_self_drop: bool = false
+                let pre_dropped_cb_consumed: bool = false
+                let emitted_stateful_self_drop: bool = from_live && pre_dropped_cb_meta != component.META_ID_EMPTY
                 let di: u64 = 0u64
                 while di < drops.len() {
                     let (kbits, cnt): (u64, i32) = drops[di]
@@ -9285,6 +9721,14 @@ priv fn ehk_block_break_step() -> (bool, u32) needs { marrow.Core, marrow.WorldR
                         cb_meta = resource.key_meta_hash(resource.key_from_bits(kbits))
                         if cb_meta != 0u32 && ehk_is_capbank_base_key(kbits) {
                             is_stateful_cb = true
+                            if pre_dropped_cb_meta != component.META_ID_EMPTY && !pre_dropped_cb_consumed && emit_cnt > 0i32 {
+                                pre_dropped_cb_consumed = true
+                                emit_cnt -= 1i32
+                                box_val.last_item_meta = pre_dropped_cb_meta
+                                if from_live {
+                                    emitted_stateful_self_drop = true
+                                }
+                            }
                         } else if cb_meta != 0u32 {
                             box_val.last_item_meta = cb_meta
                         } else if from_live && !cb_bare_skipped && ehk_is_capbank_bare_key(kbits) {
@@ -9530,7 +9974,8 @@ pub fn on_world_load() -> bool needs { marrow.Core, marrow.WorldRead, marrow.Wor
     }
     let next_live: EioLiveState = EioLiveState.new()
     let extras: EioWorldExtras = EioWorldExtras.new()
-    match ehk_load_world_blob_full_status(mut next_live, mut extras) {
+    let load_remap: Map<u32, u32> = Map.new<u32, u32>()
+    match ehk_load_world_blob_full_status_remap(mut next_live, mut extras, mut load_remap) {
         .Loaded => {},
         .Absent => {
             let (pst, _): (EhkWorldLoadStatus, Vec<EhkPendingReclaim>) = ehk_read_pending_reclaim_status()
@@ -9568,10 +10013,17 @@ pub fn on_world_load() -> bool needs { marrow.Core, marrow.WorldRead, marrow.Wor
                 box_val.live.dirty = false
                 load_ok = false
             } else {
-                box_val.pending_reclaim = move plist
+                let remapped_list: Vec<EhkPendingReclaim> = move plist
+                if ehk_remap_pending_reclaim_list(mut remapped_list, load_remap) {
+                    box_val.live.dirty = true
+                }
+                box_val.pending_reclaim = move remapped_list
                 box_val.pending_status = if pst == .Loaded { EhkWorldStatus.Loaded } else { EhkWorldStatus.Absent }
                 if est == .Loaded {
                     box_val.ext = move loaded_ext
+                    if load_remap.len() > 0u64 {
+                        ehk_remap_inventory(mut box_val.ext.vats.reagents, load_remap)
+                    }
                     box_val.ext_status = EhkWorldStatus.Loaded
                 } else {
                     box_val.ext_status = EhkWorldStatus.Absent
@@ -9582,6 +10034,9 @@ pub fn on_world_load() -> bool needs { marrow.Core, marrow.WorldRead, marrow.Wor
                 ehk_portbus_sync_endpoints(mut box_val)
                 if box_val.pending_reclaim.len() > 0u64 && ehk_drain_pending_reclaim(mut box_val, true) {
                     box_val.live.dirty = true
+                }
+                if box_val.live.dirty {
+                    marrow.Save.mark_dirty()
                 }
             }
             ehk_release_live_box(handle, persisted, move box_val)
@@ -10006,7 +10461,7 @@ priv fn ehk_handle_live_item_action(ev: marrow.EventContext) -> u16 needs { marr
             {
                 let is_filled: bool = ev.meta_id != 0u32 || ih == content.id_hash_full("enderio:filled_soul_vial")
                 if is_filled && ev.meta_id != 0u32 {
-                    if component.ComponentInternTable.lookup_owned(box_val.live.host.components, ev.meta_id) is .Some((_, raw_p)) {
+                    if eio_lookup_unwrapped_mcp1(box_val.live.host.components, ev.meta_id) is .Some(raw_p) {
                         if decode_soul_vial_mcp1(raw_p.view_of()) is .Some(payload) {
                             let origin: world_pool.DimPos = world_pool.DimPos.new(ev.dim, ev.x, ev.y, ev.z)
                             let sp: world_pool.DimPos = if face < FACE_COUNT {
@@ -10239,7 +10694,7 @@ pub fn on_combat_damage() -> f32 needs { marrow.Core, marrow.WorldRead, marrow.W
                 return 0.0f32
             }
             if ev.meta_id != 0u32 {
-                if component.ComponentInternTable.lookup_owned(box_val.live.host.components, ev.meta_id) is .Some((_, raw_p)) {
+                if eio_lookup_unwrapped_mcp1(box_val.live.host.components, ev.meta_id) is .Some(raw_p) {
                     if decode_darksteel_mcp1(raw_p.view_of()) is .Some(item) {
                         let res: DamageShieldResult = absorb_darksteel_damage(mut item, ev.damage)
                         if res.energy_consumed > 0i64 {
@@ -10265,7 +10720,7 @@ pub fn on_combat_damage() -> f32 needs { marrow.Core, marrow.WorldRead, marrow.W
                         resource.key_meta_hash(sh.key)
                     }
                     if mid != 0u32 {
-                        if component.ComponentInternTable.lookup_owned(box_val.live.host.components, mid) is .Some((_, raw_p)) {
+                        if eio_lookup_unwrapped_mcp1(box_val.live.host.components, mid) is .Some(raw_p) {
                             if decode_darksteel_mcp1(raw_p.view_of()) is .Some(item) {
                                 let res: DamageShieldResult = absorb_darksteel_damage(mut item, rem)
                                 if res.energy_consumed > 0i64 {

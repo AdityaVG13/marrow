@@ -574,6 +574,8 @@ pub struct LaserLiveState {
     priv max_overflow_shard_raw_bytes: u64,
     priv max_overflow_spill_batch: u64,
     priv load_failed: bool,
+    priv next_mod_meta_id: u32,
+    priv shard_meta_remap: Map<u32, u32>,
 }
 
 /// Creates a fresh empty `LaserLiveState`.
@@ -684,6 +686,8 @@ pub fn LaserLiveState.new() -> LaserLiveState {
         max_overflow_shard_raw_bytes: LHK_OVERFLOW_SHARD_MAX_RAW_BYTES,
         max_overflow_spill_batch: LHK_OVERFLOW_SPILL_BATCH,
         load_failed: false,
+        next_mod_meta_id: LIO_BLOOD_META_ID_MIN,
+        shard_meta_remap: Map.new<u32, u32>(),
     }
 }
 
@@ -2272,6 +2276,968 @@ priv fn lhk_stack_handle_meta_id(sh: marrow.StackHandle) -> u32 {
     }
 }
 
+priv const LIO_BLOOD_META_ID_MIN: u32 = 0xA000_0000u32
+priv const LIO_BLOOD_META_ID_MAX: u32 = 0xA0FF_FFFFu32
+priv const LHK_CUSTOM_DATA_MCP1_KEY: str = "marrow_lio_mcp1"
+priv const LHK_NBT_MAX_DEPTH: u32 = 32u32
+priv const LHK_NBT_MAX_NODES: u32 = 4096u32
+priv const LHK_I32_MAX_U64: u64 = 0x7FFF_FFFFu64
+priv const LHK_NBT_ABSENT: u8 = 0u8
+priv const LHK_NBT_FOUND: u8 = 1u8
+priv const LHK_NBT_INVALID: u8 = 2u8
+
+priv fn lhk_is_lio_blood_id(meta_id: u32) -> bool {
+    meta_id >= LIO_BLOOD_META_ID_MIN && meta_id <= LIO_BLOOD_META_ID_MAX
+}
+
+priv fn lhk_is_mod_component_key(key: str) -> bool {
+    key.starts_with("laserio:")
+}
+
+priv fn lhk_be_u16(raw: [u8], off: u64) -> u16 {
+    (raw[off].to_u16() << 8u16) | raw[off + 1u64].to_u16()
+}
+
+priv fn lhk_be_u32(raw: [u8], off: u64) -> u32 {
+    (raw[off].to_u32() << 24u32)
+        | (raw[off + 1u64].to_u32() << 16u32)
+        | (raw[off + 2u64].to_u32() << 8u32)
+        | raw[off + 3u64].to_u32()
+}
+
+priv fn lhk_nbt_skip_payload(
+    raw: [u8],
+    tid: u8,
+    mut pos: u64,
+    depth: u32,
+    mut nodes: u32,
+) -> bool {
+    if nodes >= LHK_NBT_MAX_NODES || depth > LHK_NBT_MAX_DEPTH {
+        return false
+    }
+    nodes += 1u32
+    let rem: u64 = raw.len() - pos
+    if tid == 1u8 {
+        if rem < 1u64 { return false }
+        pos += 1u64
+        return true
+    }
+    if tid == 2u8 {
+        if rem < 2u64 { return false }
+        pos += 2u64
+        return true
+    }
+    if tid == 3u8 || tid == 5u8 {
+        if rem < 4u64 { return false }
+        pos += 4u64
+        return true
+    }
+    if tid == 4u8 || tid == 6u8 {
+        if rem < 8u64 { return false }
+        pos += 8u64
+        return true
+    }
+    if tid == 7u8 {
+        if rem < 4u64 { return false }
+        let cnt: u32 = lhk_be_u32(raw, pos)
+        if cnt > 0x7FFF_FFFFu32 || cnt.to_u64() > rem - 4u64 { return false }
+        pos += 4u64 + cnt.to_u64()
+        return true
+    }
+    if tid == 8u8 {
+        if rem < 2u64 { return false }
+        let slen: u64 = lhk_be_u16(raw, pos).to_u64()
+        if slen > rem - 2u64 { return false }
+        pos += 2u64 + slen
+        return true
+    }
+    if tid == 9u8 {
+        if rem < 5u64 || depth >= LHK_NBT_MAX_DEPTH { return false }
+        let elem_tid: u8 = raw[pos]
+        let cnt: u32 = lhk_be_u32(raw, pos + 1u64)
+        if cnt > 0x7FFF_FFFFu32 { return false }
+        if elem_tid == 0u8 && cnt > 0u32 { return false }
+        pos += 5u64
+        let i: u32 = 0u32
+        while i < cnt {
+            if !lhk_nbt_skip_payload(raw, elem_tid, mut pos, depth + 1u32, mut nodes) {
+                return false
+            }
+            i += 1u32
+        }
+        return true
+    }
+    if tid == 10u8 {
+        if depth >= LHK_NBT_MAX_DEPTH { return false }
+        loop {
+            if pos >= raw.len() { return false }
+            let ct: u8 = raw[pos]
+            pos += 1u64
+            if ct == 0u8 {
+                return true
+            }
+            if raw.len() - pos < 2u64 { return false }
+            let nlen: u64 = lhk_be_u16(raw, pos).to_u64()
+            pos += 2u64
+            if nlen > raw.len() - pos { return false }
+            pos += nlen
+            if !lhk_nbt_skip_payload(raw, ct, mut pos, depth + 1u32, mut nodes) {
+                return false
+            }
+        }
+    }
+    if tid == 11u8 {
+        if rem < 4u64 { return false }
+        let cnt: u32 = lhk_be_u32(raw, pos)
+        if cnt > 0x7FFF_FFFFu32 || cnt.to_u64() > (rem - 4u64) / 4u64 { return false }
+        pos += 4u64 + cnt.to_u64() * 4u64
+        return true
+    }
+    if tid == 12u8 {
+        if rem < 4u64 { return false }
+        let cnt: u32 = lhk_be_u32(raw, pos)
+        if cnt > 0x7FFF_FFFFu32 || cnt.to_u64() > (rem - 4u64) / 8u64 { return false }
+        pos += 4u64 + cnt.to_u64() * 8u64
+        return true
+    }
+    false
+}
+
+priv fn lhk_nbt_find_lio_field(
+    raw: [u8],
+    mut entry_start: u64,
+    mut entry_end: u64,
+    mut data_off: u64,
+    mut data_len: u64,
+    mut only_field: bool,
+) -> u8 {
+    entry_start = 0u64
+    entry_end = 0u64
+    data_off = 0u64
+    data_len = 0u64
+    only_field = false
+    if raw.len() < 4u64 || raw[0u64] != 10u8 {
+        return LHK_NBT_INVALID
+    }
+    let rlen: u64 = lhk_be_u16(raw, 1u64).to_u64()
+    if rlen > raw.len() - 3u64 {
+        return LHK_NBT_INVALID
+    }
+    let pos: u64 = 3u64 + rlen
+    let nodes: u32 = 1u32
+    let target: [u8] = LHK_CUSTOM_DATA_MCP1_KEY
+    let found: bool = false
+    let field_count: u64 = 0u64
+    loop {
+        if pos >= raw.len() {
+            return LHK_NBT_INVALID
+        }
+        let fstart: u64 = pos
+        let tid: u8 = raw[pos]
+        pos += 1u64
+        if tid == 0u8 {
+            if pos != raw.len() {
+                return LHK_NBT_INVALID
+            }
+            break
+        }
+        if raw.len() - pos < 2u64 {
+            return LHK_NBT_INVALID
+        }
+        let nlen: u64 = lhk_be_u16(raw, pos).to_u64()
+        pos += 2u64
+        if nlen > raw.len() - pos {
+            return LHK_NBT_INVALID
+        }
+        let name: [u8] = raw[pos..pos + nlen]
+        pos += nlen
+        field_count += 1u64
+        if std.bytes.eq(name, target) {
+            if found || tid != 7u8 || raw.len() - pos < 4u64 {
+                return LHK_NBT_INVALID
+            }
+            let cnt: u32 = lhk_be_u32(raw, pos)
+            if cnt > 0x7FFF_FFFFu32 || cnt.to_u64() > raw.len() - pos - 4u64 {
+                return LHK_NBT_INVALID
+            }
+            pos += 4u64
+            entry_start = fstart
+            data_off = pos
+            data_len = cnt.to_u64()
+            pos += data_len
+            entry_end = pos
+            found = true
+        } else {
+            if !lhk_nbt_skip_payload(raw, tid, mut pos, 1u32, mut nodes) {
+                return LHK_NBT_INVALID
+            }
+        }
+    }
+    only_field = found && field_count == 1u64 && rlen == 0u64
+    if found { LHK_NBT_FOUND } else { LHK_NBT_ABSENT }
+}
+
+priv fn lhk_push_nbt_byte_array_field(mut buf: std.bytes.Bytes, key_bytes: [u8], inner: [u8]) {
+    let klen: u64 = key_bytes.len()
+    let hdr: [u8; 3] = [
+        7u8,
+        ((klen >> 8u64) & 0xFFu64).to_u8(),
+        (klen & 0xFFu64).to_u8(),
+    ]
+    buf.push_bytes(hdr)
+    buf.push_bytes(key_bytes)
+    let blen: u32 = inner.len().to_u32()
+    let len_be: [u8; 4] = [
+        ((blen >> 24u32) & 0xFFu32).to_u8(),
+        ((blen >> 16u32) & 0xFFu32).to_u8(),
+        ((blen >> 8u32) & 0xFFu32).to_u8(),
+        (blen & 0xFFu32).to_u8(),
+    ]
+    buf.push_bytes(len_be)
+    buf.push_bytes(inner)
+}
+
+priv fn lhk_encode_custom_data_nbt(inner: [u8], existing: Option<[u8]>) -> Option<Vec<u8>> {
+    let key_bytes: [u8] = LHK_CUSTOM_DATA_MCP1_KEY
+    let n: u64 = inner.len()
+    let klen: u64 = key_bytes.len()
+    let field_overhead: u64 = 1u64 + 2u64 + klen + 4u64
+    if n == 0u64 || klen > 0xFFFFu64 || n > LHK_I32_MAX_U64 || n > component.MAX_PAYLOAD_BYTES {
+        return .None
+    }
+    if n > component.MAX_PAYLOAD_BYTES - field_overhead {
+        return .None
+    }
+    let field_len: u64 = field_overhead + n
+    match existing {
+        .None => {
+            if field_len > component.MAX_PAYLOAD_BYTES - 4u64 {
+                return .None
+            }
+            let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64 + field_len)
+            let root_hdr: [u8; 3] = [10u8, 0u8, 0u8]
+            buf.push_bytes(root_hdr)
+            lhk_push_nbt_byte_array_field(mut buf, key_bytes, inner)
+            let end_b: [u8; 1] = [0u8]
+            buf.push_bytes(end_b)
+            .Some(buf.into_vec())
+        },
+        .Some(cd_raw) => {
+            let fstart: u64 = 0u64
+            let fend: u64 = 0u64
+            let doff: u64 = 0u64
+            let dlen: u64 = 0u64
+            let only_field: bool = false
+            let st: u8 = lhk_nbt_find_lio_field(cd_raw, mut fstart, mut fend, mut doff, mut dlen, mut only_field)
+            if st == LHK_NBT_INVALID {
+                return .None
+            }
+            if st == LHK_NBT_FOUND {
+                let base_len: u64 = cd_raw.len() - (fend - fstart)
+                if field_len > component.MAX_PAYLOAD_BYTES - base_len {
+                    return .None
+                }
+                let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(base_len + field_len)
+                buf.push_bytes(cd_raw[0u64..fstart])
+                lhk_push_nbt_byte_array_field(mut buf, key_bytes, inner)
+                buf.push_bytes(cd_raw[fend..cd_raw.len()])
+                .Some(buf.into_vec())
+            } else {
+                if field_len > component.MAX_PAYLOAD_BYTES - cd_raw.len() {
+                    return .None
+                }
+                let end_idx: u64 = cd_raw.len() - 1u64
+                let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cd_raw.len() + field_len)
+                buf.push_bytes(cd_raw[0u64..end_idx])
+                lhk_push_nbt_byte_array_field(mut buf, key_bytes, inner)
+                let end_b: [u8; 1] = [0u8]
+                buf.push_bytes(end_b)
+                .Some(buf.into_vec())
+            }
+        },
+    }
+}
+
+priv fn lhk_is_lio_entries_only_patch(patch: component.ComponentPatch) -> bool {
+    if patch.entries.len() == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < patch.entries.len() {
+        if patch.entries[i].removed || !lhk_is_mod_component_key(patch.entries[i].key_id) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn lhk_is_laserio_owned_mcp1(raw: [u8]) -> bool {
+    let .Some(patch) = component.decode_patch(raw) else {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < patch.entries.len() {
+        let k: str = patch.entries[i].key_id
+        if lhk_is_mod_component_key(k) {
+            return true
+        }
+        if !patch.entries[i].removed && k == component.KEY_CUSTOM_DATA {
+            let fstart: u64 = 0u64
+            let fend: u64 = 0u64
+            let doff: u64 = 0u64
+            let dlen: u64 = 0u64
+            let only_field: bool = false
+            if lhk_nbt_find_lio_field(
+                patch.entries[i].payload.view_of(),
+                mut fstart,
+                mut fend,
+                mut doff,
+                mut dlen,
+                mut only_field,
+            ) == LHK_NBT_FOUND {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn lhk_decode_host_mcp1_to_lio(raw: [u8]) -> Option<Vec<u8>> {
+    if raw.len() == 0u64 || component.is_empty_canonical_patch(raw) {
+        return .Some(lhk_copy_bytes_vec(raw))
+    }
+    let .Some(patch) = component.decode_patch(raw) else {
+        return .None
+    }
+    let .Some(cd_idx) = component.ComponentPatch.find_key(patch, component.KEY_CUSTOM_DATA) else {
+        return .Some(lhk_copy_bytes_vec(raw))
+    }
+    if patch.entries[cd_idx].removed {
+        return .Some(lhk_copy_bytes_vec(raw))
+    }
+    let cd_raw: [u8] = patch.entries[cd_idx].payload.view_of()
+    let fstart: u64 = 0u64
+    let fend: u64 = 0u64
+    let doff: u64 = 0u64
+    let dlen: u64 = 0u64
+    let only_field: bool = false
+    let st: u8 = lhk_nbt_find_lio_field(cd_raw, mut fstart, mut fend, mut doff, mut dlen, mut only_field)
+    if st == LHK_NBT_ABSENT {
+        return .Some(lhk_copy_bytes_vec(raw))
+    }
+    if st == LHK_NBT_INVALID {
+        return .None
+    }
+    let inner_slice: [u8] = cd_raw[doff..doff + dlen]
+    if dlen == 0u64
+        || component.is_empty_canonical_patch(inner_slice)
+        || !component.is_valid_canonical_patch(inner_slice)
+    {
+        return .None
+    }
+    let .Some(inner_patch) = component.decode_patch(inner_slice) else {
+        return .None
+    }
+    if !lhk_is_lio_entries_only_patch(inner_patch) {
+        return .None
+    }
+    if only_field && patch.entries.len() == 1u64 {
+        return .Some(lhk_copy_bytes_vec(inner_slice))
+    }
+    let out_patch: component.ComponentPatch = component.ComponentPatch.new()
+    let i: u64 = 0u64
+    while i < patch.entries.len() {
+        if i == cd_idx {
+            if !only_field {
+                let rem_nbt: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cd_raw.len() - (fend - fstart))
+                rem_nbt.push_bytes(cd_raw[0u64..fstart])
+                rem_nbt.push_bytes(cd_raw[fend..cd_raw.len()])
+                component.ComponentPatch.set_key(mut out_patch, component.KEY_CUSTOM_DATA, rem_nbt.view_of())
+            }
+        } else {
+            out_patch.entries.push(component.ComponentEntry.clone_entry(patch.entries[i]))
+        }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < inner_patch.entries.len() {
+        let ie: component.ComponentEntry = inner_patch.entries[j]
+        if component.ComponentPatch.has_key(out_patch, ie.key_id) {
+            return .None
+        }
+        out_patch.entries.push(component.ComponentEntry.clone_entry(ie))
+        j += 1u64
+    }
+    component.encode_patch_checked(out_patch)
+}
+
+priv fn lhk_encode_host_safe_mcp1(raw: [u8]) -> Option<Vec<u8>> {
+    let .Some(patch_init) = component.decode_patch(raw) else {
+        return .None
+    }
+    let has_wrap: bool = false
+    let has_cd: bool = false
+    let i0: u64 = 0u64
+    while i0 < patch_init.entries.len() {
+        let e_key: str = patch_init.entries[i0].key_id
+        if !patch_init.entries[i0].removed && lhk_is_mod_component_key(e_key) {
+            has_wrap = true
+        }
+        if e_key == component.KEY_CUSTOM_DATA {
+            has_cd = true
+        }
+        i0 += 1u64
+    }
+    if !has_wrap {
+        return .Some(lhk_copy_bytes_vec(raw))
+    }
+    let norm_buf: Vec<u8> = if has_cd {
+        let .Some(unw) = lhk_decode_host_mcp1_to_lio(raw) else {
+            return .None
+        }
+        move unw
+    } else {
+        Vec.new<u8>()
+    }
+    let base_raw: [u8] = if has_cd { norm_buf.view_of() } else { raw }
+    let .Some(patch) = component.decode_patch(base_raw) else {
+        return .None
+    }
+    let all_wrap: bool = true
+    let cd_idx_opt: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < patch.entries.len() {
+        let e_key: str = patch.entries[i].key_id
+        if patch.entries[i].removed || !lhk_is_mod_component_key(e_key) {
+            all_wrap = false
+        }
+        if e_key == component.KEY_CUSTOM_DATA {
+            cd_idx_opt = .Some(i)
+        }
+        i += 1u64
+    }
+    if all_wrap {
+        let .Some(nbt) = lhk_encode_custom_data_nbt(base_raw, .None) else {
+            return .None
+        }
+        let out_patch: component.ComponentPatch = component.ComponentPatch.new()
+        component.ComponentPatch.set_key(mut out_patch, component.KEY_CUSTOM_DATA, nbt.view_of())
+        return component.encode_patch_checked(out_patch)
+    }
+    let existing_cd: Option<[u8]> = match cd_idx_opt {
+        .Some(ci) => {
+            if patch.entries[ci].removed {
+                return .None
+            }
+            .Some(patch.entries[ci].payload.view_of())
+        },
+        .None => .None,
+    }
+    let lio_sub: component.ComponentPatch = component.ComponentPatch.new()
+    let out_patch: component.ComponentPatch = component.ComponentPatch.new()
+    i = 0u64
+    while i < patch.entries.len() {
+        let e: component.ComponentEntry = component.ComponentEntry.clone_entry(patch.entries[i])
+        if !e.removed && lhk_is_mod_component_key(e.key_id) {
+            lio_sub.entries.push(move e)
+        } else if e.key_id != component.KEY_CUSTOM_DATA {
+            out_patch.entries.push(move e)
+        }
+        i += 1u64
+    }
+    let .Some(lio_bytes) = component.encode_patch_checked(lio_sub) else {
+        return .None
+    }
+    let .Some(nbt) = lhk_encode_custom_data_nbt(lio_bytes.view_of(), existing_cd) else {
+        return .None
+    }
+    component.ComponentPatch.set_key(mut out_patch, component.KEY_CUSTOM_DATA, nbt.view_of())
+    component.encode_patch_checked(out_patch)
+}
+
+priv enum LhkUnwrapView {
+    Direct,
+    Wrapped { table: component.ComponentInternTable, id: u32 },
+    Invalid,
+}
+
+priv fn lhk_prepare_unwrapped_view(
+    meta: component.ComponentInternTable,
+    meta_id: u32,
+) -> LhkUnwrapView {
+    if meta_id == component.META_ID_EMPTY {
+        return .Direct
+    }
+    let .Some(raw) = component.ComponentInternTable.lookup_by_id(meta, meta_id) else {
+        return .Direct
+    }
+    let .Some(patch) = component.decode_patch(raw) else {
+        return .Direct
+    }
+    let .Some(cd_idx) = component.ComponentPatch.find_key(patch, component.KEY_CUSTOM_DATA) else {
+        return .Direct
+    }
+    if patch.entries[cd_idx].removed {
+        return .Direct
+    }
+    let fstart: u64 = 0u64
+    let fend: u64 = 0u64
+    let doff: u64 = 0u64
+    let dlen: u64 = 0u64
+    let only_field: bool = false
+    let st: u8 = lhk_nbt_find_lio_field(
+        patch.entries[cd_idx].payload.view_of(),
+        mut fstart,
+        mut fend,
+        mut doff,
+        mut dlen,
+        mut only_field,
+    )
+    if st == LHK_NBT_ABSENT {
+        return .Direct
+    }
+    if st == LHK_NBT_INVALID {
+        return .Invalid
+    }
+    let .Some(unw) = lhk_decode_host_mcp1_to_lio(raw) else {
+        return .Invalid
+    }
+    let tmp: component.ComponentInternTable = component.ComponentInternTable.new()
+    if !component.ComponentInternTable.insert_with_id(mut tmp, meta_id, unw.view_of()) {
+        return .Invalid
+    }
+    .Wrapped { table: move tmp, id: meta_id }
+}
+
+priv fn lhk_decode_card_unwrapped(
+    meta: component.ComponentInternTable,
+    meta_id: u32,
+    ck: u8,
+    require_key: bool,
+    mut filters: FilterPool,
+) -> Option<CardConfig> {
+    match lhk_prepare_unwrapped_view(meta, meta_id) {
+        .Invalid => .None,
+        .Direct => {
+            if require_key {
+                let has_cd: bool = match meta.lookup_patch(meta_id) {
+                    .Some(pt) => pt.has_key(COMP_KEY_CARD_DATA),
+                    .None => false,
+                }
+                if !has_cd {
+                    return .None
+                }
+            }
+            decode_card_into_pool(meta, meta_id, ck, mut filters)
+        },
+        .Wrapped { table, id } => {
+            if require_key {
+                let has_cd: bool = match table.lookup_patch(id) {
+                    .Some(pt) => pt.has_key(COMP_KEY_CARD_DATA),
+                    .None => false,
+                }
+                if !has_cd {
+                    return .None
+                }
+            }
+            decode_card_into_pool(table, id, ck, mut filters)
+        },
+    }
+}
+
+priv fn lhk_decode_filter_unwrapped(
+    meta: component.ComponentInternTable,
+    meta_id: u32,
+    fk: u8,
+    require_key: bool,
+) -> Option<FilterDef> {
+    match lhk_prepare_unwrapped_view(meta, meta_id) {
+        .Invalid => .None,
+        .Direct => {
+            if require_key {
+                let has_fd: bool = match meta.lookup_patch(meta_id) {
+                    .Some(pt) => pt.has_key(COMP_KEY_FILTER_DATA),
+                    .None => false,
+                }
+                if !has_fd {
+                    return .None
+                }
+            }
+            decode_filter_component(meta, meta_id, fk)
+        },
+        .Wrapped { table, id } => {
+            if require_key {
+                let has_fd: bool = match table.lookup_patch(id) {
+                    .Some(pt) => pt.has_key(COMP_KEY_FILTER_DATA),
+                    .None => false,
+                }
+                if !has_fd {
+                    return .None
+                }
+            }
+            decode_filter_component(table, id, fk)
+        },
+    }
+}
+
+priv fn lhk_alloc_mod_meta_id(
+    meta: component.ComponentInternTable,
+    mut next_id: u32,
+) -> Option<u32> {
+    if next_id < LIO_BLOOD_META_ID_MIN {
+        next_id = LIO_BLOOD_META_ID_MIN
+    }
+    while next_id <= LIO_BLOOD_META_ID_MAX {
+        let cand: u32 = next_id
+        next_id = if cand == LIO_BLOOD_META_ID_MAX { 0xFFFF_FFFFu32 } else { cand + 1u32 }
+        if !component.ComponentInternTable.contains(meta, cand) {
+            return .Some(cand)
+        }
+    }
+    .None
+}
+
+priv fn lhk_insert_exact_rc(
+    mut dst: component.ComponentInternTable,
+    mid: u32,
+    raw: [u8],
+    rc: u32,
+) -> bool {
+    if !component.ComponentInternTable.insert_with_id(mut dst, mid, raw) {
+        return false
+    }
+    if rc > 1u32 {
+        return component.ComponentInternTable.retain_n(mut dst, mid, rc - 1u32)
+    }
+    true
+}
+
+priv fn lhk_remap_rkey(rk: resource.ResourceKey, remap: Map<u32, u32>) -> resource.ResourceKey {
+    if resource.key_is_empty(rk) {
+        return rk
+    }
+    let mid: u32 = resource_key_meta_id(rk)
+    if mid == component.META_ID_EMPTY {
+        return rk
+    }
+    match remap.lookup(mid) {
+        .Some(nmid) => resource.key_with_meta(rk, nmid),
+        .None => rk,
+    }
+}
+
+priv fn lhk_remap_stack_handle(sh: marrow.StackHandle, remap: Map<u32, u32>) -> marrow.StackHandle {
+    if marrow.stack_handle_is_empty(sh) {
+        return sh
+    }
+    let nk: resource.ResourceKey = lhk_remap_rkey(sh.key, remap)
+    let aux32: u32 = (sh.aux_val & 0xFFFF_FFFFu64).to_u32()
+    let naux: u64 = if aux32 != component.META_ID_EMPTY {
+        match remap.lookup(aux32) {
+            .Some(nm) => (sh.aux_val & 0xFFFF_FFFF_0000_0000u64) | nm.to_u64(),
+            .None => sh.aux_val,
+        }
+    } else {
+        sh.aux_val
+    }
+    marrow.StackHandle { key: nk, amount: sh.amount, aux_val: naux }
+}
+
+priv fn lhk_remap_filter_def(mut fdef: FilterDef, remap: Map<u32, u32>) -> bool {
+    let changed: bool = false
+    let si: u64 = 0u64
+    while si < FILTER_SLOT_COUNT {
+        let sk: resource.ResourceKey = fdef.slots[si].key
+        let nk: resource.ResourceKey = lhk_remap_rkey(sk, remap)
+        if nk.bits != sk.bits {
+            fdef.slots[si].key = nk
+            changed = true
+        }
+        si += 1u64
+    }
+    changed
+}
+
+priv fn lhk_remap_pending_drops(mut drops: Vec<LhkPendingDrop>, remap: Map<u32, u32>) -> bool {
+    let changed: bool = false
+    let i: u64 = 0u64
+    while i < drops.len() {
+        let d: LhkPendingDrop = drops[i]
+        let nk: resource.ResourceKey = lhk_remap_rkey(d.stack.key, remap)
+        if nk.bits != d.stack.key.bits {
+            d.stack.key = nk
+            drops[i] = d
+            changed = true
+        }
+        i += 1u64
+    }
+    changed
+}
+
+priv fn lhk_rewrite_unencoded_drops(
+    mut items: Vec<LhkPendingUnencodedDrop>,
+    remap: Map<u32, u32>,
+) -> bool {
+    if remap.len() == 0u64 {
+        return false
+    }
+    let changed: bool = false
+    let ui: u64 = 0u64
+    while ui < items.len() {
+        let ci: u64 = 0u64
+        while ci < items[ui].cards.len() {
+            let flt_opt: Option<FilterDef> = std.mem.replace<Option<FilterDef>>(
+                mut items[ui].cards[ci].filter,
+                .None,
+            )
+            if flt_opt is .Some(fdef) {
+                let fmut: FilterDef = move fdef
+                if lhk_remap_filter_def(mut fmut, remap) {
+                    changed = true
+                }
+                items[ui].cards[ci].filter = .Some(move fmut)
+            }
+            ci += 1u64
+        }
+        ui += 1u64
+    }
+    changed
+}
+
+priv fn lhk_remap_world_refs(mut w: LaserWorld, remap: Map<u32, u32>) -> bool {
+    let changed: bool = false
+    let fi: u64 = 1u64
+    while fi < w.filters.items.len() {
+        if lhk_remap_filter_def(mut w.filters.items[fi], remap) {
+            changed = true
+        }
+        fi += 1u64
+    }
+    let ri: u64 = 0u64
+    while ri < w.pending_refunds.len() {
+        let pr: LivePendingRefund = w.pending_refunds[ri]
+        let nk: resource.ResourceKey = lhk_remap_rkey(pr.key, remap)
+        if nk.bits != pr.key.bits {
+            pr.key = nk
+            w.pending_refunds[ri] = pr
+            changed = true
+        }
+        ri += 1u64
+    }
+    changed
+}
+
+priv fn lhk_remap_live_state_refs(mut st: LaserLiveState, remap: Map<u32, u32>) {
+    if remap.len() == 0u64 {
+        return
+    }
+    let _: bool = lhk_remap_world_refs(mut st.world, remap)
+    let _: bool = lhk_remap_pending_drops(mut st.pending_drops, remap)
+    let _: bool = lhk_remap_pending_drops(mut st.pending_cursor_drops, remap)
+    let _: bool = lhk_rewrite_unencoded_drops(mut st.pending_unencoded_drops, remap)
+    let _: bool = lhk_rewrite_unencoded_drops(mut st.overflow_tail, remap)
+    if st.filter_inspect_meta_id != component.META_ID_EMPTY {
+        st.filter_inspect_meta_id = remap.lookup(st.filter_inspect_meta_id) ?? st.filter_inspect_meta_id
+    }
+    let hi: u64 = 0u64
+    while hi < CARD_HOLDER_SLOTS {
+        let ch: u64 = st.holder.slots[hi].config_hash
+        let mid32: u32 = (ch & 0xFFFF_FFFFu64).to_u32()
+        if mid32 != component.META_ID_EMPTY {
+            if remap.lookup(mid32) is .Some(nm) {
+                st.holder.slots[hi].config_hash = nm.to_u64()
+            }
+        }
+        hi += 1u64
+    }
+    let si: u64 = 0u64
+    while si < LASERIO_PLAYER_INV_SLOTS.to_u64() {
+        st.synced_inv[si] = lhk_remap_stack_handle(st.synced_inv[si], remap)
+        si += 1u64
+    }
+    st.synced_carried = lhk_remap_stack_handle(st.synced_carried, remap)
+}
+
+priv fn lhk_rekey_fresh_meta_id(
+    mut st: LaserLiveState,
+    mid: u32,
+    mut batch_remap: Map<u32, u32>,
+) -> Option<u32> {
+    if mid == component.META_ID_EMPTY {
+        return .Some(component.META_ID_EMPTY)
+    }
+    if batch_remap.lookup(mid) is .Some(mapped) {
+        return .Some(mapped)
+    }
+    if lhk_is_lio_blood_id(mid) {
+        return .Some(mid)
+    }
+    let .Some((_, raw_v)) = component.ComponentInternTable.lookup_owned(st.meta, mid) else {
+        return .Some(mid)
+    }
+    if !lhk_is_laserio_owned_mcp1(raw_v.view_of()) {
+        return .Some(mid)
+    }
+    let rc: u32 = component.ComponentInternTable.refcount(st.meta, mid)
+    if rc == 0u32 || rc == 0xFFFF_FFFFu32 {
+        return .None
+    }
+    let cand_next: u32 = st.next_mod_meta_id
+    let .Some(new_mid) = lhk_alloc_mod_meta_id(st.meta, mut cand_next) else {
+        return .None
+    }
+    let rel: u32 = 0u32
+    while rel < rc {
+        let _: bool = component.ComponentInternTable.release(mut st.meta, mid)
+        rel += 1u32
+    }
+    if !lhk_insert_exact_rc(mut st.meta, new_mid, raw_v.view_of(), rc) {
+        let _: bool = lhk_insert_exact_rc(mut st.meta, mid, raw_v.view_of(), rc)
+        return .None
+    }
+    st.next_mod_meta_id = cand_next
+    batch_remap.insert(mid, new_mid)
+    if rc > 1u32 {
+        let single: Map<u32, u32> = Map.new<u32, u32>()
+        single.insert(mid, new_mid)
+        lhk_remap_live_state_refs(mut st, single)
+        if st.overflow_shards.len() > 0u64 {
+            st.shard_meta_remap.insert(mid, new_mid)
+        }
+    }
+    .Some(new_mid)
+}
+
+priv fn lhk_rekey_one_meta_id(mut st: LaserLiveState, mid: u32) -> Option<u32> {
+    if mid == component.META_ID_EMPTY || lhk_is_lio_blood_id(mid) {
+        return .Some(mid)
+    }
+    let empty_map: Map<u32, u32> = Map.new<u32, u32>()
+    lhk_rekey_fresh_meta_id(mut st, mid, mut empty_map)
+}
+
+priv fn lhk_rekey_encoded_stacks(mut st: LaserLiveState, mut stacks: Vec<storage.SlotStack>) {
+    let batch_remap: Map<u32, u32> = Map.new<u32, u32>()
+    let i: u64 = 0u64
+    while i < stacks.len() {
+        let mid: u32 = stacks[i].meta_id
+        if mid != component.META_ID_EMPTY && !lhk_is_lio_blood_id(mid) {
+            if lhk_rekey_fresh_meta_id(mut st, mid, mut batch_remap) is .Some(nmid) {
+                stacks[i].meta_id = nmid
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv struct LhkCompEntry {
+    pub id: u32,
+    pub rc: u32,
+    pub raw: Vec<u8>,
+}
+
+priv fn lhk_migrate_loaded_meta(
+    src: component.ComponentInternTable,
+    mut w: LaserWorld,
+    mut drops: Vec<LhkPendingDrop>,
+    mut cursor_drops: Vec<LhkPendingDrop>,
+    mut unencoded_drops: Vec<LhkPendingUnencodedDrop>,
+    mut out_next_id: u32,
+    mut out_remap: Map<u32, u32>,
+    mut out_migrated: bool,
+) -> Option<component.ComponentInternTable> {
+    out_remap.clear()
+    out_migrated = false
+    out_next_id = LIO_BLOOD_META_ID_MIN
+    let dst: component.ComponentInternTable = component.ComponentInternTable.new_blood_range()
+    let ids: Vec<u32> = component.ComponentInternTable.iter_ids_sorted(src)
+    let keep: Vec<LhkCompEntry> = Vec.new<LhkCompEntry>()
+    let move_list: Vec<LhkCompEntry> = Vec.new<LhkCompEntry>()
+    let i: u64 = 0u64
+    while i < ids.len() {
+        let mid: u32 = ids[i]
+        let .Some(raw) = component.ComponentInternTable.lookup_by_id(src, mid) else {
+            return .None
+        }
+        let rc_raw: u32 = component.ComponentInternTable.refcount(src, mid)
+        let rc: u32 = if rc_raw == 0u32 { 1u32 } else { rc_raw }
+        let owned: bool = lhk_is_laserio_owned_mcp1(raw)
+        let canon: Vec<u8> = if owned {
+            let .Some(unw) = lhk_decode_host_mcp1_to_lio(raw) else {
+                return .None
+            }
+            if !std.bytes.eq(unw.view_of(), raw) {
+                out_migrated = true
+            }
+            move unw
+        } else {
+            lhk_copy_bytes_vec(raw)
+        }
+        let entry: LhkCompEntry = LhkCompEntry { id: mid, rc: rc, raw: move canon }
+        if owned && !lhk_is_lio_blood_id(mid) {
+            move_list.push(move entry)
+        } else {
+            keep.push(move entry)
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < keep.len() {
+        let mid: u32 = keep[i].id
+        let rv: [u8] = keep[i].raw.view_of()
+        if lhk_is_lio_blood_id(mid) && out_next_id <= mid {
+            out_next_id = if mid == LIO_BLOOD_META_ID_MAX { 0xFFFF_FFFFu32 } else { mid + 1u32 }
+        }
+        if component.ComponentInternTable.lookup_id_by_bytes(dst, rv) is .Some(existing) {
+            if !component.ComponentInternTable.retain_n(mut dst, existing, keep[i].rc) {
+                return .None
+            }
+            out_remap.insert(mid, existing)
+            out_migrated = true
+        } else if !lhk_insert_exact_rc(mut dst, mid, rv, keep[i].rc) {
+            return .None
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < move_list.len() {
+        let old_mid: u32 = move_list[i].id
+        let rv: [u8] = move_list[i].raw.view_of()
+        let new_mid: u32 = match component.ComponentInternTable.lookup_id_by_bytes(dst, rv) {
+            .Some(existing) => {
+                if !lhk_is_lio_blood_id(existing) {
+                    return .None
+                }
+                if !component.ComponentInternTable.retain_n(mut dst, existing, move_list[i].rc) {
+                    return .None
+                }
+                existing
+            },
+            .None => {
+                let .Some(cand) = lhk_alloc_mod_meta_id(dst, mut out_next_id) else {
+                    return .None
+                }
+                if !lhk_insert_exact_rc(mut dst, cand, rv, move_list[i].rc) {
+                    return .None
+                }
+                cand
+            },
+        }
+        out_remap.insert(old_mid, new_mid)
+        out_migrated = true
+        i += 1u64
+    }
+    if out_remap.len() > 0u64 {
+        let _: bool = lhk_remap_world_refs(mut w, out_remap)
+        let _: bool = lhk_remap_pending_drops(mut drops, out_remap)
+        let _: bool = lhk_remap_pending_drops(mut cursor_drops, out_remap)
+        let _: bool = lhk_rewrite_unencoded_drops(mut unencoded_drops, out_remap)
+    }
+    .Some(move dst)
+}
+
 priv fn lhk_mirror_component_to_host(
     meta: component.ComponentInternTable,
     meta_id: u32,
@@ -2282,16 +3248,32 @@ priv fn lhk_mirror_component_to_host(
     if meta_id == 0xFFFF_FFFFu32 {
         return false
     }
-    if meta_id < marrow.COMPONENT_BLOOD_META_ID_MIN || meta_id > marrow.COMPONENT_BLOOD_META_ID_MAX {
+    if meta_id < marrow.COMPONENT_BLOOD_META_ID_MIN {
+        if component.ComponentInternTable.lookup_by_id(meta, meta_id) is .Some(raw) {
+            // Unmigrated LaserIO-owned IDs inside the JVM range cannot be interned on the host.
+            return !lhk_is_laserio_owned_mcp1(raw)
+        }
+        return true
+    }
+    if meta_id > marrow.COMPONENT_BLOOD_META_ID_MAX {
+        return false
+    }
+    if !lhk_is_lio_blood_id(meta_id) {
+        if component.ComponentInternTable.lookup_by_id(meta, meta_id) is .Some(raw) {
+            return !lhk_is_laserio_owned_mcp1(raw)
+        }
         return true
     }
     let .Some(raw) = component.ComponentInternTable.lookup_by_id(meta, meta_id) else {
-        return true
-    }
-    if raw.len() == 0u64 || raw.len() > marrow.CMD_COMPONENT_INTERN_MAX_BYTES {
         return false
     }
-    marrow.WorldWrite.component_intern(meta_id, raw)
+    let .Some(wire_bytes) = lhk_encode_host_safe_mcp1(raw) else {
+        return false
+    }
+    if wire_bytes.len() == 0u64 || wire_bytes.len() > marrow.CMD_COMPONENT_INTERN_MAX_BYTES {
+        return false
+    }
+    marrow.WorldWrite.component_intern(meta_id, wire_bytes.view_of())
 }
 
 priv fn lhk_write_item_meta_to_slot(
@@ -2355,7 +3337,10 @@ priv fn lhk_flush_holder_to_player(mut st: LaserLiveState) needs { marrow.WorldR
             CARD_EMPTY
         }
         if ck != CARD_EMPTY && st.holder_card_configs[i].kind == ck {
-            let smid: u32 = encode_card_component(mut st.meta, st.holder_card_configs[i], st.world.filters) ?? component.META_ID_EMPTY
+            let raw_smid: u32 = encode_card_component(mut st.meta, st.holder_card_configs[i], st.world.filters) ?? component.META_ID_EMPTY
+            let .Some(smid) = lhk_rekey_one_meta_id(mut st, raw_smid) else {
+                return
+            }
             slot_mids[i] = smid
             st.holder.slots[i].config_hash = smid.to_u64()
         } else if hs.item_id != 0u32 && hs.count > 0u8 {
@@ -2375,8 +3360,11 @@ priv fn lhk_flush_holder_to_player(mut st: LaserLiveState) needs { marrow.WorldR
             uuid_lo: st.holder_uuid_lo,
             uuid_hi: st.holder_uuid_hi,
         }
-        let hmid: u32 = encode_holder_component(mut st.meta, hd) ?? component.META_ID_EMPTY
+        let raw_hmid: u32 = encode_holder_component(mut st.meta, hd) ?? component.META_ID_EMPTY
         st.holder = move hd.holder
+        let .Some(hmid) = lhk_rekey_one_meta_id(mut st, raw_hmid) else {
+            return
+        }
         if !lhk_mirror_component_to_host(st.meta, hmid) {
             return
         }
@@ -2400,13 +3388,19 @@ priv fn lhk_flush_held_edit_to_player(mut st: LaserLiveState) needs { marrow.Wor
     let pid: u32 = lhk_resolve_player_id(st.active_player_id) ?? st.active_player_id
     if st.held_edit_slot != LHK_SLOT_NONE && pid != 0u32 {
         if st.held_edit_kind == LHK_HELD_CARD {
-            let cmid: u32 = encode_card_component(mut st.meta, st.active_card_config, st.world.filters) ?? component.META_ID_EMPTY
+            let raw_cmid: u32 = encode_card_component(mut st.meta, st.active_card_config, st.world.filters) ?? component.META_ID_EMPTY
+            let .Some(cmid) = lhk_rekey_one_meta_id(mut st, raw_cmid) else {
+                return
+            }
             if !lhk_mirror_component_to_host(st.meta, cmid) {
                 return
             }
             let _: bool = lhk_write_item_meta_to_slot(mut st, pid, st.held_edit_slot, st.held_edit_item_id, cmid)
         } else if st.held_edit_kind == LHK_HELD_FILTER {
-            let fmid: u32 = encode_filter_component(mut st.meta, st.active_filter_def) ?? component.META_ID_EMPTY
+            let raw_fmid: u32 = encode_filter_component(mut st.meta, st.active_filter_def) ?? component.META_ID_EMPTY
+            let .Some(fmid) = lhk_rekey_one_meta_id(mut st, raw_fmid) else {
+                return
+            }
             if !lhk_mirror_component_to_host(st.meta, fmid) {
                 return
             }
@@ -2700,16 +3694,8 @@ priv fn lhk_push_holder_from_session(
                         st.holder_card_configs[i] = CardConfig.empty()
                     } else if prev.item_id != id || prev.config_hash != ss.meta_id.to_u64() || st.holder_card_configs[i].kind != ck {
                         if ss.meta_id != component.META_ID_EMPTY {
-                            let has_cd: bool = match st.meta.lookup_patch(ss.meta_id) {
-                                .Some(pt) => pt.has_key(COMP_KEY_CARD_DATA),
-                                .None => false,
-                            }
-                            if has_cd {
-                                if decode_card_into_pool(st.meta, ss.meta_id, ck, mut st.world.filters) is .Some(dc) {
-                                    st.holder_card_configs[i] = dc
-                                } else {
-                                    st.holder_card_configs[i] = CardConfig.new(ck)
-                                }
+                            if lhk_decode_card_unwrapped(st.meta, ss.meta_id, ck, true, mut st.world.filters) is .Some(dc) {
+                                st.holder_card_configs[i] = dc
                             } else if st.holder_card_configs[i].kind != ck {
                                 st.holder_card_configs[i] = CardConfig.new(ck)
                             }
@@ -5600,6 +6586,7 @@ priv fn lhk_rewrite_overflow_shard_for_gen(
     new_idx: u64,
     table: component.ComponentInternTable,
     written_ids: [u32],
+    shard_remap: Map<u32, u32>,
     max_stored: u64,
     used_stored: u64,
 ) -> Option<LhkOverflowShardMeta> needs { LhkBlobStore } {
@@ -5635,8 +6622,24 @@ priv fn lhk_rewrite_overflow_shard_for_gen(
         let .Some(batches) = lhk_decode_unencoded_drops_mtlv(inner_dec.payload.view_of()) else {
             return .None
         }
-        if !lhk_validate_unencoded_meta_refs(batches.view_of(), table, written_ids) {
+        let bmut: Vec<LhkPendingUnencodedDrop> = move batches
+        let remapped: bool = lhk_rewrite_unencoded_drops(mut bmut, shard_remap)
+        if !lhk_validate_unencoded_meta_refs(bmut.view_of(), table, written_ids) {
             return .None
+        }
+        if remapped {
+            let .Some(chunk) = lhk_encode_unencoded_chunk(
+                bmut.view_of(),
+                0u64,
+                bmut.len(),
+                LASER_SAVE_MAX_BYTES.to_u64(),
+            ) else {
+                return .None
+            }
+            if chunk.taken != bmut.len() {
+                return .None
+            }
+            return lhk_write_single_overflow_shard(chunk, new_gen, new_idx, max_stored, used_stored)
         }
     }
     let .Some(outer) = lhk_wrap_overflow_shard_inner(
@@ -5969,6 +6972,7 @@ priv fn lhk_repack_overflow_shards_fifo(
     while si < st.overflow_shards.len() {
         let desc: LhkOverflowShardMeta = st.overflow_shards[si]
         if acc.len() == 0u64
+            && !(desc.has_meta_refs && st.shard_meta_remap.len() > 0u64)
             && desc.batch_count.to_u64() == spill_batch_cap
             && desc.raw_len.to_u64() <= shard_body_cap + save.TLV_MIN_BYTES
         {
@@ -5981,6 +6985,7 @@ priv fn lhk_repack_overflow_shards_fifo(
                 out_shards.len(),
                 st.meta,
                 written_ids,
+                st.shard_meta_remap,
                 max_stored,
                 used_stored,
             ) else {
@@ -5993,8 +6998,12 @@ priv fn lhk_repack_overflow_shards_fifo(
         }
         let is_staged: bool = desc.bank.to_u64() == LHK_OVERFLOW_STAGE_BANK
         let expected_gen: u64 = if is_staged { 0u64 } else { st.committed_save_gen }
-        let .Some((batches, _, has_meta_refs)) = lhk_decode_overflow_shard_batches(desc, expected_gen, !is_staged) else {
+        let .Some((batches_raw, _, has_meta_refs)) = lhk_decode_overflow_shard_batches(desc, expected_gen, !is_staged) else {
             return LhkShardBuildStatus.Failed
+        }
+        let batches: Vec<LhkPendingUnencodedDrop> = move batches_raw
+        if has_meta_refs {
+            let _: bool = lhk_rewrite_unencoded_drops(mut batches, st.shard_meta_remap)
         }
         if has_meta_refs && !lhk_validate_unencoded_meta_refs(batches.view_of(), st.meta, written_ids) {
             return LhkShardBuildStatus.Failed
@@ -6122,6 +7131,7 @@ priv fn lhk_write_overflow_plan_to_bank(
                     new_shards.len(),
                     st.meta,
                     written_ids,
+                    st.shard_meta_remap,
                     max_stored,
                     used_stored,
                 ) else {
@@ -6328,9 +7338,11 @@ priv fn lhk_promote_first_overflow_shard(mut st: LaserLiveState) -> bool needs {
     let desc: LhkOverflowShardMeta = st.overflow_shards[0u64]
     let is_staged: bool = desc.bank.to_u64() == LHK_OVERFLOW_STAGE_BANK
     let expected_gen: u64 = if is_staged { 0u64 } else { st.committed_save_gen }
-    let .Some((batches, _, _)) = lhk_decode_overflow_shard_batches(desc, expected_gen, !is_staged) else {
+    let .Some((batches_raw, _, _)) = lhk_decode_overflow_shard_batches(desc, expected_gen, !is_staged) else {
         return false
     }
+    let batches: Vec<LhkPendingUnencodedDrop> = move batches_raw
+    let _: bool = lhk_rewrite_unencoded_drops(mut batches, st.shard_meta_remap)
     let i: u64 = 0u64
     while i < batches.len() {
         let entry: LhkPendingUnencodedDrop = std.mem.replace<LhkPendingUnencodedDrop>(
@@ -6347,6 +7359,9 @@ priv fn lhk_promote_first_overflow_shard(mut st: LaserLiveState) -> bool needs {
         wi += 1u64
     }
     let _: Option<LhkOverflowShardMeta> = try { .Some(st.overflow_shards.pop()?) } catch { std.NotFound { .. } => .None }
+    if st.overflow_shards.len() == 0u64 {
+        st.shard_meta_remap.clear()
+    }
     if is_staged {
         let empty: [u8; 0] = []
         if !LhkBlobStore.save_blob(desc.blob_key, empty) {
@@ -6481,6 +7496,7 @@ priv fn lhk_save_world_store_with_meta_cap(
             return false
         }
         st.committed_shard_count = 0u64
+        st.shard_meta_remap.clear()
         if lhk_has_dirty_overflow_banks(st) {
             let clean_gen: u64 = if st.committed_save_gen > 0u64 {
                 lhk_next_save_gen_for(st) ?? st.committed_save_gen
@@ -6756,6 +7772,7 @@ priv fn lhk_save_world_store_with_meta_cap(
         st.overflow_tail.clear()
         st.overflow_tail_est_bytes = 0u64
         st.overflow_shards = move new_shards
+        st.shard_meta_remap.clear()
         st.committed_save_gen = new_gen
         st.next_save_gen = new_gen + 1u64
         st.dirty = false
@@ -6859,6 +7876,7 @@ priv fn lhk_load_world_store_status(mut st: LaserLiveState) -> LhkLoadStatus nee
         st.load_failed = true
         return LhkLoadStatus.Failed
     }
+    let any_shard_has_meta_refs: bool = false
     let si: u64 = 0u64
     while si < manifest_shards.len() {
         let .Some((batches, stored_len, has_meta_refs)) = lhk_decode_overflow_shard_batches(
@@ -6873,19 +7891,47 @@ priv fn lhk_load_world_store_status(mut st: LaserLiveState) -> LhkLoadStatus nee
             st.load_failed = true
             return LhkLoadStatus.Failed
         }
+        if has_meta_refs {
+            any_shard_has_meta_refs = true
+        }
         manifest_shards[si].stored_len = stored_len
         manifest_shards[si].has_meta_refs = has_meta_refs
         manifest_shards[si].bank = lhk_overflow_gen_bank(manifest_gen).to_u8()
         si += 1u64
     }
     let loaded: LaserWorld = move w
+    let drops_mut: Vec<LhkPendingDrop> = move drops
+    let cursor_mut: Vec<LhkPendingDrop> = move cursor_drops
+    let unenc_mut: Vec<LhkPendingUnencodedDrop> = move unencoded_drops
+    let next_mod_id: u32 = LIO_BLOOD_META_ID_MIN
+    let meta_remap: Map<u32, u32> = Map.new<u32, u32>()
+    let migrated: bool = false
+    let .Some(migrated_meta) = lhk_migrate_loaded_meta(
+        loaded_meta,
+        mut loaded,
+        mut drops_mut,
+        mut cursor_mut,
+        mut unenc_mut,
+        mut next_mod_id,
+        mut meta_remap,
+        mut migrated,
+    ) else {
+        st.load_failed = true
+        return LhkLoadStatus.Failed
+    }
     let _: bool = LaserWorld.rebuild_if_dirty(mut loaded)
     st.world = move loaded
-    st.meta = move loaded_meta
+    st.meta = move migrated_meta
+    st.next_mod_meta_id = next_mod_id
+    st.shard_meta_remap = if any_shard_has_meta_refs && meta_remap.len() > 0u64 {
+        move meta_remap
+    } else {
+        Map.new<u32, u32>()
+    }
     st.wrenches.clear()
-    st.pending_drops = move drops
-    st.pending_cursor_drops = move cursor_drops
-    st.pending_unencoded_drops = move unencoded_drops
+    st.pending_drops = move drops_mut
+    st.pending_cursor_drops = move cursor_mut
+    st.pending_unencoded_drops = move unenc_mut
     st.overflow_shards = move manifest_shards
     st.overflow_tail.clear()
     st.overflow_tail_est_bytes = 0u64
@@ -6899,7 +7945,7 @@ priv fn lhk_load_world_store_status(mut st: LaserLiveState) -> LhkLoadStatus nee
     st.needs_bank_probe_clean = true
     st.bank_clear_retry_pending = false
     lhk_close_screen(mut st)
-    st.dirty = false
+    st.dirty = migrated
     st.load_failed = false
     LhkLoadStatus.Loaded
 }
@@ -7036,16 +8082,10 @@ priv fn lhk_sync_active_session_to_world(mut st: LaserLiveState) {
                         let ck: u8 = card_kind_from_item_hash(cs.item_hash)
                         let existing: CardConfig = LaserWorld.get_card(st.world, st.active_node_id, st.active_face, si)
                         if ck != CARD_EMPTY && existing.kind != ck {
-                            let has_cd: bool = match st.meta.lookup_patch(cs.meta_id) {
-                                .Some(pt) => pt.has_key(COMP_KEY_CARD_DATA),
-                                .None => false,
-                            }
-                            if has_cd {
-                                if decode_card_into_pool(st.meta, cs.meta_id, ck, mut st.world.filters) is .Some(dc) {
-                                    let _: bool = LaserWorld.set_card(mut st.world, st.active_node_id, st.active_face, si, dc)
-                                    let norm_cs: storage.SlotStack = storage.SlotStack.new(cs.item_hash, cs.count, cs.max_stack, dc.filter_id)
-                                    let _: bool = sess.set_slot(NODE_SLOT_CARD_START + si.to_u16(), norm_cs)
-                                }
+                            if lhk_decode_card_unwrapped(st.meta, cs.meta_id, ck, true, mut st.world.filters) is .Some(dc) {
+                                let _: bool = LaserWorld.set_card(mut st.world, st.active_node_id, st.active_face, si, dc)
+                                let norm_cs: storage.SlotStack = storage.SlotStack.new(cs.item_hash, cs.count, cs.max_stack, dc.filter_id)
+                                let _: bool = sess.set_slot(NODE_SLOT_CARD_START + si.to_u16(), norm_cs)
                             }
                         }
                     }
@@ -7067,19 +8107,13 @@ priv fn lhk_sync_active_session_to_world(mut st: LaserLiveState) {
                         let f_st: storage.SlotStack = sess.get_slot(CARD_SLOT_FILTER)
                         let hydrated_mcp: bool = false
                         if f_st.meta_id != component.META_ID_EMPTY {
-                            let has_fd: bool = match st.meta.lookup_patch(f_st.meta_id) {
-                                .Some(pt) => pt.has_key(COMP_KEY_FILTER_DATA),
-                                .None => false,
-                            }
-                            if has_fd {
-                                if decode_filter_component(st.meta, f_st.meta_id, fkind) is .Some(df) {
-                                    if df.kind == fkind {
-                                        let new_fid: u32 = FilterPool.insert(mut st.world.filters, move df)
-                                        card.filter_id = new_fid
-                                        let upd_st: storage.SlotStack = storage.SlotStack.new(f_st.item_hash, f_st.count, f_st.max_stack, new_fid)
-                                        let _: bool = sess.set_slot(CARD_SLOT_FILTER, upd_st)
-                                        hydrated_mcp = true
-                                    }
+                            if lhk_decode_filter_unwrapped(st.meta, f_st.meta_id, fkind, true) is .Some(df) {
+                                if df.kind == fkind {
+                                    let new_fid: u32 = FilterPool.insert(mut st.world.filters, move df)
+                                    card.filter_id = new_fid
+                                    let upd_st: storage.SlotStack = storage.SlotStack.new(f_st.item_hash, f_st.count, f_st.max_stack, new_fid)
+                                    let _: bool = sess.set_slot(CARD_SLOT_FILTER, upd_st)
+                                    hydrated_mcp = true
                                 }
                             }
                         }
@@ -7298,7 +8332,16 @@ priv fn lhk_flush_active_unencoded_window(mut st: LaserLiveState) -> (u64, bool)
                 ci += 1u64
                 continue
             }
-            if encode_card_component_inline(mut st.meta, item.card, item.filter) is .Some(mid) {
+            if encode_card_component_inline(mut st.meta, item.card, item.filter) is .Some(raw_mid) {
+                let .Some(mid) = lhk_rekey_one_meta_id(mut st, raw_mid) else {
+                    if raw_mid != component.META_ID_EMPTY {
+                        let _: bool = st.meta.release(raw_mid)
+                    }
+                    blocked = true
+                    rem_cards.push(move item)
+                    ci += 1u64
+                    continue
+                }
                 let rstack: resource.ResourceStack = lhk_slot_stack_to_resource(
                     storage.SlotStack.new(mod_item_hash(iid), 1i32, 1i32, mid),
                 )
@@ -7537,7 +8580,9 @@ priv fn lhk_spawn_removed_drops(
         )
         return
     }
-    lhk_spawn_encoded_stacks(mut st, dim, x, y, z, stacks.view_of())
+    let stacks_rk: Vec<storage.SlotStack> = move stacks
+    lhk_rekey_encoded_stacks(mut st, mut stacks_rk)
+    lhk_spawn_encoded_stacks(mut st, dim, x, y, z, stacks_rk.view_of())
 }
 
 priv fn lhk_spawn_or_stash_removed_drops(
@@ -7557,7 +8602,9 @@ priv fn lhk_spawn_or_stash_removed_drops(
         return
     }
     if encode_removed_node_drops_checked(drops, st.world.filters, mut st.meta) is .Some(stacks) {
-        lhk_spawn_encoded_stacks(mut st, dim, x, y, z, stacks.view_of())
+        let stacks_rk: Vec<storage.SlotStack> = move stacks
+        lhk_rekey_encoded_stacks(mut st, mut stacks_rk)
+        lhk_spawn_encoded_stacks(mut st, dim, x, y, z, stacks_rk.view_of())
         return
     }
     lhk_stash_unencoded_drops(mut st, dim, x, y, z, drops, false)
@@ -7803,7 +8850,7 @@ priv fn lhk_settle_cloner_deltas(
         let fiid: u32 = filter_item_id_for_kind(fcopy.kind)
         if fiid != 0u32 {
             let fmid: u32 = match encode_filter_component(mut st.meta, fcopy) {
-                .Some(id) => id,
+                .Some(id) => lhk_rekey_one_meta_id(mut st, id) ?? id,
                 .None => component.META_ID_EMPTY,
             }
             if !lhk_give_or_drop_stack(mut st, pid, dim, x, y, z, mod_item_resource_key(fiid, fmid), 1i64) {
@@ -8843,18 +9890,19 @@ priv fn lhk_hydrate_wrench_from_meta(
     if wr.has_bound || meta_id == component.META_ID_EMPTY {
         return
     }
-    match decode_wrench_component(meta, meta_id) {
-        .Some(opt_wp) => match opt_wp {
-            .Some(wp) => {
-                if lhk_event_pos_in_bounds(wp.x, wp.y, wp.z) {
-                    wr.has_bound = true
-                    wr.bound_dim = wp.dim
-                    wr.bound_pos = graph.pack_pos(wp.x, wp.y, wp.z)
-                }
+    let w_opt: Option<Option<WrenchBoundPos>> = match lhk_prepare_unwrapped_view(meta, meta_id) {
+        .Invalid => .None,
+        .Direct => decode_wrench_component(meta, meta_id),
+        .Wrapped { table, id } => decode_wrench_component(table, id),
+    }
+    if w_opt is .Some(opt_wp) {
+        if opt_wp is .Some(wp) {
+            if lhk_event_pos_in_bounds(wp.x, wp.y, wp.z) {
+                wr.has_bound = true
+                wr.bound_dim = wp.dim
+                wr.bound_pos = graph.pack_pos(wp.x, wp.y, wp.z)
             }
-            .None => {}
         }
-        .None => {}
     }
 }
 
@@ -8862,7 +9910,12 @@ priv fn lhk_hydrate_cloner_from_meta(mut st: LaserLiveState, meta_id: u32) {
     if meta_id == component.META_ID_EMPTY {
         return
     }
-    if decode_cloner_component(st.meta, meta_id) is .Some(cdata) {
+    let c_opt: Option<ClonerItemData> = match lhk_prepare_unwrapped_view(st.meta, meta_id) {
+        .Invalid => .None,
+        .Direct => decode_cloner_component(st.meta, meta_id),
+        .Wrapped { table, id } => decode_cloner_component(table, id),
+    }
+    if c_opt is .Some(cdata) {
         if cdata.cloner.has_card || cdata.cloner.has_node {
             st.cloner = move cdata.cloner
         }
@@ -8873,23 +9926,59 @@ priv fn lhk_hydrate_holder_from_meta(mut st: LaserLiveState, meta_id: u32) {
     if meta_id == component.META_ID_EMPTY {
         return
     }
-    let has_holder: bool = match st.meta.lookup_patch(meta_id) {
-        .Some(patch) => patch.has_key(COMP_KEY_HOLDER_DATA),
-        .None => false,
+    let hd_opt: Option<HolderItemData> = match lhk_prepare_unwrapped_view(st.meta, meta_id) {
+        .Invalid => .None,
+        .Direct => {
+            let has_holder: bool = match st.meta.lookup_patch(meta_id) {
+                .Some(patch) => patch.has_key(COMP_KEY_HOLDER_DATA),
+                .None => false,
+            }
+            if has_holder { decode_holder_component(mut st.meta, meta_id) } else { .None }
+        },
+        .Wrapped { table, id } => {
+            let tmut: component.ComponentInternTable = move table
+            let has_holder: bool = match tmut.lookup_patch(id) {
+                .Some(patch) => patch.has_key(COMP_KEY_HOLDER_DATA),
+                .None => false,
+            }
+            if !has_holder {
+                .None
+            } else if decode_holder_component(mut tmut, id) is .Some(hd_tmp) {
+                let hi0: u64 = 0u64
+                while hi0 < CARD_HOLDER_SLOTS {
+                    let nmid: u32 = hd_tmp.slot_meta_ids[hi0]
+                    if nmid != component.META_ID_EMPTY {
+                        if component.ComponentInternTable.lookup_by_id(tmut, nmid) is .Some(nb) {
+                            let .Some(im) = component.ComponentInternTable.intern_canonical(mut st.meta, nb) else {
+                                return
+                            }
+                            hd_tmp.slot_meta_ids[hi0] = im
+                            hd_tmp.holder.slots[hi0].config_hash = im.to_u64()
+                        }
+                    }
+                    hi0 += 1u64
+                }
+                .Some(move hd_tmp)
+            } else {
+                .None
+            }
+        },
     }
-    if !has_holder {
-        return
-    }
-    if decode_holder_component(mut st.meta, meta_id) is .Some(hd) {
+    if hd_opt is .Some(hd) {
+        let batch_remap: Map<u32, u32> = Map.new<u32, u32>()
         st.holder = hd.holder
         st.holder_uuid_lo = hd.uuid_lo
         st.holder_uuid_hi = hd.uuid_hi
         let hi: u64 = 0u64
         while hi < CARD_HOLDER_SLOTS {
-            let smid: u32 = hd.slot_meta_ids[hi]
+            let raw_smid: u32 = hd.slot_meta_ids[hi]
+            let smid: u32 = lhk_rekey_fresh_meta_id(mut st, raw_smid, mut batch_remap) ?? raw_smid
+            if smid != component.META_ID_EMPTY && smid != raw_smid {
+                st.holder.slots[hi].config_hash = smid.to_u64()
+            }
             let hck: u8 = card_kind_from_item_hash(mod_item_hash(st.holder.slots[hi].item_id))
             if hck != CARD_EMPTY && smid != component.META_ID_EMPTY {
-                if decode_card_into_pool(st.meta, smid, hck, mut st.world.filters) is .Some(hc) {
+                if lhk_decode_card_unwrapped(st.meta, smid, hck, false, mut st.world.filters) is .Some(hc) {
                     st.holder_card_configs[hi] = hc
                 }
             } else if hck == CARD_EMPTY {
@@ -9297,7 +10386,7 @@ priv fn lhk_apply_item_action(
         let vslot: u16 = lhk_verify_player_item_slot(pid, source_slot, ciid)
         st.active_card_config = CardConfig.new(ck)
         if held_meta_id != component.META_ID_EMPTY {
-            if decode_card_into_pool(st.meta, held_meta_id, ck, mut st.world.filters) is .Some(decoded_card) {
+            if lhk_decode_card_unwrapped(st.meta, held_meta_id, ck, false, mut st.world.filters) is .Some(decoded_card) {
                 st.active_card_config = decoded_card
             }
         }
@@ -9315,7 +10404,7 @@ priv fn lhk_apply_item_action(
         let vslot: u16 = lhk_verify_player_item_slot(pid, source_slot, fiid)
         let _: bool = lhk_open_filter_screen_live(mut st, FILTER_NONE_ID, fk, false, pid)
         if held_meta_id != component.META_ID_EMPTY {
-            if decode_filter_component(st.meta, held_meta_id, fk) is .Some(decoded_flt) {
+            if lhk_decode_filter_unwrapped(st.meta, held_meta_id, fk, false) is .Some(decoded_flt) {
                 if decoded_flt.kind == fk {
                     st.active_filter_def = move decoded_flt
                 }
@@ -9693,6 +10782,9 @@ pub fn on_world_load() needs {
             }
             if ok {
                 lhk_republish_loaded_redstone(st.world)
+                if st.dirty {
+                    marrow.Save.mark_dirty()
+                }
             }
             lhk_hydrate_clot_data(mut st)
             if ok {
@@ -11127,7 +12219,8 @@ pub fn live_state_intern_component_patch(patch: component.ComponentPatch) -> u32
         .Ready { handle, persisted, state } => {
             let st: LaserLiveState = move state
             defer lhk_release_live_state(handle, persisted, move st)
-            component.ComponentInternTable.intern_patch(mut st.meta, patch) ?? 0u32
+            let raw_mid: u32 = component.ComponentInternTable.intern_patch(mut st.meta, patch) ?? 0u32
+            lhk_rekey_one_meta_id(mut st, raw_mid) ?? raw_mid
         }
     }
 }
@@ -11227,7 +12320,24 @@ pub fn live_state_apply_cardclear(recipe_id: u32, input: storage.SlotStack) -> O
             if craft.RecipeIndex.find_by_id(st.recipes, recipe_id).is_none() {
                 return .None
             }
-            apply_card_clear_recipe_for_stack(recipe_id, input, mut st.meta)
+            match apply_card_clear_recipe_for_stack(recipe_id, input, mut st.meta) {
+                .Some(step) => {
+                    let out_step: CardClearStep = move step
+                    let batch_remap: Map<u32, u32> = Map.new<u32, u32>()
+                    if out_step.output.meta_id != component.META_ID_EMPTY {
+                        if lhk_rekey_fresh_meta_id(mut st, out_step.output.meta_id, mut batch_remap) is .Some(nm) {
+                            out_step.output.meta_id = nm
+                        }
+                    }
+                    if out_step.remainder.meta_id != component.META_ID_EMPTY {
+                        if lhk_rekey_fresh_meta_id(mut st, out_step.remainder.meta_id, mut batch_remap) is .Some(nm) {
+                            out_step.remainder.meta_id = nm
+                        }
+                    }
+                    .Some(move out_step)
+                },
+                .None => .None,
+            }
         }
     }
 }

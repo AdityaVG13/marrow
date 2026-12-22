@@ -3553,6 +3553,11 @@ public final class EventAndComponentTest {
         return Objects.requireNonNull(activeDfuHarness, "activeDfuHarness").newBuilderProxy();
     }
 
+    public static Object getDfuMinecraftForTest() {
+        DfuTestHarness h = activeDfuHarness;
+        return h == null ? null : h.mcProxy;
+    }
+
     public static final class DfuStubResLoc {
         public final String value;
 
@@ -3855,6 +3860,14 @@ public final class EventAndComponentTest {
         private static final String I_PATCH = "com/marrow/hostcore/DfuStubPatch";
         private static final String I_BUILDER = "com/marrow/hostcore/DfuStubBuilder";
         private static final String I_STACK = "com/marrow/hostcore/DfuStubStack";
+        private static final String I_REG_OPS = "com/marrow/hostcore/DfuStubRegistryOps";
+        private static final String I_HOLDERS_21 = "com/marrow/hostcore/DfuStubHolders21";
+        private static final String I_HOLDERS_26 = "com/marrow/hostcore/DfuStubHolders26";
+        private static final String I_SRV_21 = "com/marrow/hostcore/DfuStubServer21";
+        private static final String I_SRV_26 = "com/marrow/hostcore/DfuStubServer26";
+        private static final String I_CONN_21 = "com/marrow/hostcore/DfuStubConn21";
+        private static final String I_CONN_26 = "com/marrow/hostcore/DfuStubConn26";
+        private static final String I_MC = "com/marrow/hostcore/DfuStubMinecraft";
 
         final ClassLoader loader;
         final Class<?> drCls;
@@ -3863,13 +3876,33 @@ public final class EventAndComponentTest {
         final Class<?> patchCls;
         final Class<?> builderCls;
         final Class<?> stackCls;
+        final Class<?> regOpsCls;
+        final Class<?> holders21Cls;
+        final Class<?> holders26Cls;
+        final Class<?> srv21Cls;
+        final Class<?> srv26Cls;
+        final Class<?> conn21Cls;
+        final Class<?> conn26Cls;
+        final Class<?> mcCls;
         final Object javaOpsProxy;
+        final Object mcProxy;
         final DfuStubRegistry registry = new DfuStubRegistry();
         final Map<Object, Map<Object, Optional<Object>>> patchMaps =
                 new java.util.IdentityHashMap<Object, Map<Object, Optional<Object>>>();
+        final Map<Object, Object> regOpsOwners = new java.util.IdentityHashMap<Object, Object>();
+        final Map<Object, java.util.Set<String>> providerEnchantments = new java.util.IdentityHashMap<Object, java.util.Set<String>>();
         final AtomicInteger parseCalls = new AtomicInteger();
+        final AtomicInteger encodeCalls = new AtomicInteger();
+        final AtomicInteger createContextCalls = new AtomicInteger();
         final AtomicReference<Object> lastParsedInput = new AtomicReference<Object>();
+        final AtomicReference<Object> lastParsedOps = new AtomicReference<Object>();
+        final AtomicReference<Object> lastEncodedOps = new AtomicReference<Object>();
         final boolean isModern26;
+        volatile Object activeServerProvider;
+        volatile Object activeConnProvider;
+        volatile Object activeServerProxy;
+        volatile Object activeConnProxy;
+        volatile Object requiredEncodeOwner;
 
         DfuTestHarness(boolean isModern26, DfuTestHarness shared) throws Exception {
             this.isModern26 = isModern26;
@@ -3881,7 +3914,16 @@ public final class EventAndComponentTest {
                 this.patchCls = shared.patchCls;
                 this.builderCls = shared.builderCls;
                 this.stackCls = shared.stackCls;
+                this.regOpsCls = shared.regOpsCls;
+                this.holders21Cls = shared.holders21Cls;
+                this.holders26Cls = shared.holders26Cls;
+                this.srv21Cls = shared.srv21Cls;
+                this.srv26Cls = shared.srv26Cls;
+                this.conn21Cls = shared.conn21Cls;
+                this.conn26Cls = shared.conn26Cls;
+                this.mcCls = shared.mcCls;
                 this.javaOpsProxy = shared.javaOpsProxy;
+                this.mcProxy = newMinecraftProxy();
                 this.patchMaps.putAll(shared.patchMaps);
                 return;
             }
@@ -3915,6 +3957,34 @@ public final class EventAndComponentTest {
             defs.put(I_STACK.replace('/', '.'), new MiniInterfaceWriter(I_STACK)
                     .addAbstractMethod("getComponentsPatch", "()L" + I_PATCH + ";")
                     .toByteArray());
+            defs.put(I_REG_OPS.replace('/', '.'), new MiniInterfaceWriter(I_REG_OPS)
+                    .addInterface(I_OPS)
+                    .toByteArray());
+            // Obfuscated-style method names for 1.21.1 structural discovery.
+            defs.put(I_HOLDERS_21.replace('/', '.'), new MiniInterfaceWriter(I_HOLDERS_21)
+                    .addAbstractMethod("a", "(L" + I_OPS + ";)L" + I_REG_OPS + ";")
+                    .toByteArray());
+            defs.put(I_SRV_21.replace('/', '.'), new MiniInterfaceWriter(I_SRV_21)
+                    .addAbstractMethod("bc", "()L" + I_HOLDERS_21 + ";")
+                    .toByteArray());
+            defs.put(I_CONN_21.replace('/', '.'), new MiniInterfaceWriter(I_CONN_21)
+                    .addAbstractMethod("v", "()L" + I_HOLDERS_21 + ";")
+                    .toByteArray());
+            // Unobfuscated Mojang method names for 26.1.2 discovery.
+            defs.put(I_HOLDERS_26.replace('/', '.'), new MiniInterfaceWriter(I_HOLDERS_26)
+                    .addAbstractMethod("createSerializationContext", "(L" + I_OPS + ";)L" + I_REG_OPS + ";")
+                    .toByteArray());
+            defs.put(I_SRV_26.replace('/', '.'), new MiniInterfaceWriter(I_SRV_26)
+                    .addAbstractMethod("registryAccess", "()L" + I_HOLDERS_26 + ";")
+                    .toByteArray());
+            defs.put(I_CONN_26.replace('/', '.'), new MiniInterfaceWriter(I_CONN_26)
+                    .addAbstractMethod("registryAccess", "()L" + I_HOLDERS_26 + ";")
+                    .toByteArray());
+            defs.put(I_MC.replace('/', '.'), new MiniInterfaceWriter(I_MC)
+                    .addStaticMethodFromHelper("getInstance", I_MC, "getDfuMinecraftForTest")
+                    .addAbstractMethod("getSingleplayerServer", "()Ljava/lang/Object;")
+                    .addAbstractMethod("getConnection", "()Ljava/lang/Object;")
+                    .toByteArray());
 
             this.loader = new ClassLoader(EventAndComponentTest.class.getClassLoader()) {
                 @Override
@@ -3933,7 +4003,111 @@ public final class EventAndComponentTest {
             this.patchCls = Class.forName(I_PATCH.replace('/', '.'), false, loader);
             this.builderCls = Class.forName(I_BUILDER.replace('/', '.'), false, loader);
             this.stackCls = Class.forName(I_STACK.replace('/', '.'), false, loader);
+            this.regOpsCls = Class.forName(I_REG_OPS.replace('/', '.'), false, loader);
+            this.holders21Cls = Class.forName(I_HOLDERS_21.replace('/', '.'), false, loader);
+            this.holders26Cls = Class.forName(I_HOLDERS_26.replace('/', '.'), false, loader);
+            this.srv21Cls = Class.forName(I_SRV_21.replace('/', '.'), false, loader);
+            this.srv26Cls = Class.forName(I_SRV_26.replace('/', '.'), false, loader);
+            this.conn21Cls = Class.forName(I_CONN_21.replace('/', '.'), false, loader);
+            this.conn26Cls = Class.forName(I_CONN_26.replace('/', '.'), false, loader);
+            this.mcCls = Class.forName(I_MC.replace('/', '.'), false, loader);
             this.javaOpsProxy = newProxy(opsCls, "JavaOps", null);
+            this.mcProxy = newMinecraftProxy();
+        }
+
+        private Object newMinecraftProxy() {
+            return newProxy(mcCls, "Minecraft", new InvocationHandler() {
+                @Override
+                public Object invoke(Object proxy, Method method, Object[] args) {
+                    if ("getSingleplayerServer".equals(method.getName())) {
+                        return activeServerProxy;
+                    }
+                    if ("getConnection".equals(method.getName())) {
+                        return activeConnProxy;
+                    }
+                    throw new UnsupportedOperationException(method.getName());
+                }
+            });
+        }
+
+        Object newHolderProvider(final String label, String... knownEnchantments) {
+            final java.util.Set<String> known = new java.util.HashSet<String>(Arrays.asList(knownEnchantments));
+            Class<?> cls = isModern26 ? holders26Cls : holders21Cls;
+            final Object provider = newProxy(cls, "HolderProvider(" + label + ")", new InvocationHandler() {
+                @Override
+                public Object invoke(Object proxy, Method method, Object[] args) {
+                    if (args != null && args.length == 1 && args[0] == javaOpsProxy) {
+                        createContextCalls.incrementAndGet();
+                        Object rops = newProxy(regOpsCls, "RegistryOps(" + label + ")", null);
+                        regOpsOwners.put(rops, proxy);
+                        return rops;
+                    }
+                    throw new UnsupportedOperationException(label + "." + method.getName());
+                }
+            });
+            providerEnchantments.put(provider, known);
+            return provider;
+        }
+
+        void setActiveServerProvider(final Object provider) {
+            this.activeServerProvider = provider;
+            if (provider == null) {
+                this.activeServerProxy = null;
+                return;
+            }
+            Class<?> cls = isModern26 ? srv26Cls : srv21Cls;
+            this.activeServerProxy = newProxy(cls, "MinecraftServer", new InvocationHandler() {
+                @Override
+                public Object invoke(Object proxy, Method method, Object[] args) {
+                    return provider;
+                }
+            });
+        }
+
+        void setActiveConnProvider(final Object provider) {
+            this.activeConnProvider = provider;
+            if (provider == null) {
+                this.activeConnProxy = null;
+                return;
+            }
+            Class<?> cls = isModern26 ? conn26Cls : conn21Cls;
+            this.activeConnProxy = newProxy(cls, "ClientPacketListener", new InvocationHandler() {
+                @Override
+                public Object invoke(Object proxy, Method method, Object[] args) {
+                    return provider;
+                }
+            });
+        }
+
+        Object registerPlainType(final String key) {
+            final Object codec = newProxy(codecCls, "Codec(" + key + ")", new InvocationHandler() {
+                @Override
+                public Object invoke(Object proxy, Method method, Object[] args) {
+                    if ("parse".equals(method.getName())) {
+                        lastParsedOps.set(args[0]);
+                        if (args[0] != javaOpsProxy) {
+                            return dataResult(Optional.empty(), "DataResult.error(expected JavaOps)");
+                        }
+                        return dataResult(Optional.of(args[1]), "DataResult.success");
+                    }
+                    if ("encodeStart".equals(method.getName())) {
+                        lastEncodedOps.set(args[0]);
+                        if (args[0] != javaOpsProxy) {
+                            return dataResult(Optional.empty(), "DataResult.error(expected JavaOps)");
+                        }
+                        return dataResult(Optional.of(args[1]), "DataResult.success");
+                    }
+                    throw new UnsupportedOperationException(method.getName());
+                }
+            });
+            Object type = newProxy(typeCls, "CompType(" + key + ")", new InvocationHandler() {
+                @Override
+                public Object invoke(Object proxy, Method method, Object[] args) {
+                    return codec;
+                }
+            });
+            registry.register(key, type);
+            return type;
         }
 
         private Object newProxy(Class<?> iface, final String label, final InvocationHandler body) {
@@ -3971,11 +4145,11 @@ public final class EventAndComponentTest {
             final Object codec = newProxy(codecCls, "Codec(" + key + ")", new InvocationHandler() {
                 @Override
                 public Object invoke(Object proxy, Method method, Object[] args) {
-                    if (args[0] != javaOpsProxy) {
-                        return dataResult(Optional.empty(), "DataResult.error(wrong ops)");
-                    }
+                    Object ops = args[0];
+                    Object owner = regOpsOwners.get(ops);
                     if ("parse".equals(method.getName())) {
                         parseCalls.incrementAndGet();
+                        lastParsedOps.set(ops);
                         Object input = args[1];
                         lastParsedInput.set(input);
                         if (!(input instanceof Map<?, ?>)) {
@@ -3994,20 +4168,39 @@ public final class EventAndComponentTest {
                             }
                             levelsRaw = (Map<?, ?>) top.get("levels");
                         }
+                        if (!levelsRaw.isEmpty() && owner == null) {
+                            return dataResult(Optional.empty(), "DataResult.error(Can't access registry)");
+                        }
+                        java.util.Set<String> known = owner == null ? Collections.<String>emptySet() : providerEnchantments.get(owner);
                         Map<String, Integer> parsed = new LinkedHashMap<String, Integer>();
                         for (Map.Entry<?, ?> e : levelsRaw.entrySet()) {
                             if (!(e.getKey() instanceof String) || !(e.getValue() instanceof Integer)) {
                                 return dataResult(Optional.empty(), "DataResult.error(expected string->int)");
                             }
-                            parsed.put((String) e.getKey(), (Integer) e.getValue());
+                            String eid = (String) e.getKey();
+                            if (known == null || !known.contains(eid)) {
+                                return dataResult(Optional.empty(), "DataResult.error(Unknown enchantment: " + eid + ")");
+                            }
+                            parsed.put(eid, (Integer) e.getValue());
                         }
                         return dataResult(Optional.<Object>of(new DecodedEnchantments(parsed)), "DataResult.success");
                     }
                     if ("encodeStart".equals(method.getName())) {
+                        encodeCalls.incrementAndGet();
+                        lastEncodedOps.set(ops);
                         if (!(args[1] instanceof DecodedEnchantments)) {
                             return dataResult(Optional.empty(), "DataResult.error(expected DecodedEnchantments)");
                         }
                         DecodedEnchantments de = (DecodedEnchantments) args[1];
+                        if (!de.levels.isEmpty()) {
+                            if (owner == null) {
+                                return dataResult(Optional.empty(), "DataResult.error(Can't access registry)");
+                            }
+                            Object reqOwner = requiredEncodeOwner;
+                            if (reqOwner != null && owner != reqOwner) {
+                                return dataResult(Optional.empty(), "DataResult.error(wrong holder owner)");
+                            }
+                        }
                         if (isModern26) {
                             return dataResult(Optional.<Object>of(new LinkedHashMap<String, Integer>(de.levels)),
                                     "DataResult.success");
@@ -4144,6 +4337,29 @@ public final class EventAndComponentTest {
                     "M\t" + idMojang + "\ttryParse\t(Ljava/lang/String;)L" + idMojang + ";",
                     "tryParse", "(Ljava/lang/String;)L" + pRes + ";",
                     String.valueOf(SymbolTable.KIND_METHOD | SymbolTable.FLAG_STATIC) });
+            String iHolders = isModern26 ? I_HOLDERS_26 : I_HOLDERS_21;
+            String iSrv = isModern26 ? I_SRV_26 : I_SRV_21;
+            String iConn = isModern26 ? I_CONN_26 : I_CONN_21;
+            rows.add(new String[] { "C\tnet/minecraft/core/HolderLookup$Provider", iHolders, "",
+                    String.valueOf(SymbolTable.KIND_CLASS) });
+            rows.add(new String[] { "C\tnet/minecraft/client/Minecraft", I_MC, "",
+                    String.valueOf(SymbolTable.KIND_CLASS) });
+            rows.add(new String[] { "C\tnet/minecraft/server/MinecraftServer", iSrv, "",
+                    String.valueOf(SymbolTable.KIND_CLASS) });
+            rows.add(new String[] { "C\tnet/minecraft/client/multiplayer/ClientPacketListener", iConn, "",
+                    String.valueOf(SymbolTable.KIND_CLASS) });
+            rows.add(new String[] {
+                    "M\tnet/minecraft/client/Minecraft\tgetInstance\t()Lnet/minecraft/client/Minecraft;",
+                    "getInstance", "()L" + I_MC + ";",
+                    String.valueOf(SymbolTable.KIND_METHOD | SymbolTable.FLAG_STATIC) });
+            rows.add(new String[] {
+                    "M\tnet/minecraft/client/Minecraft\tgetSingleplayerServer\t()Lnet/minecraft/client/server/IntegratedServer;",
+                    "getSingleplayerServer", "()Ljava/lang/Object;",
+                    String.valueOf(SymbolTable.KIND_METHOD) });
+            rows.add(new String[] {
+                    "M\tnet/minecraft/client/Minecraft\tgetConnection\t()Lnet/minecraft/client/multiplayer/ClientPacketListener;",
+                    "getConnection", "()Ljava/lang/Object;",
+                    String.valueOf(SymbolTable.KIND_METHOD) });
             Collections.sort(rows, new Comparator<String[]>() {
                 @Override
                 public int compare(String[] a, String[] b) {
@@ -4236,6 +4452,10 @@ public final class EventAndComponentTest {
         final DfuTestHarness h = new DfuTestHarness(isModern26, shared);
         Object tEnch = h.registerEnchantmentType(ComponentInternBridge.KEY_ENCHANTMENTS);
         Object tStored = h.registerEnchantmentType(ComponentInternBridge.KEY_STORED_ENCHANTMENTS);
+        Object tDamage = h.registerPlainType(ComponentInternBridge.KEY_DAMAGE);
+        Object serverProvider = h.newHolderProvider(
+                tag + "-server", "minecraft:sharpness", "minecraft:unbreaking", "minecraft:mending");
+        h.setActiveServerProvider(serverProvider);
         HostDiagRing diag = new HostDiagRing();
         MethodHandles.Lookup lookup = MethodHandles.publicLookup();
         SymbolTable sym = h.buildSymbols(mcCode);
@@ -4352,6 +4572,57 @@ public final class EventAndComponentTest {
                                     EnchantmentEntry.named("minecraft:sharpness", 3))))));
             check(ser.decodeStack(47L, 1, 6, mcpDup) == null, tag + ": duplicate named enchantments fail closed");
             eq(h.parseCalls.get(), callsBefore, tag + ": invalid enchantment lists rejected before DFU parse");
+
+            // 6. Both parse and encode used RegistryOps (cached per provider) and non-enchantment keeps JavaOps.
+            check(h.regOpsOwners.get(h.lastParsedOps.get()) == serverProvider,
+                    tag + ": enchantment parse received server RegistryOps");
+            check(h.regOpsOwners.get(h.lastEncodedOps.get()) == serverProvider,
+                    tag + ": enchantment encode received server RegistryOps");
+            eq(h.createContextCalls.get(), 1, tag + ": RegistryOps cached for unchanged server provider");
+            byte[] mcpDmg = ComponentInternBridge.encodePatchChecked(Collections.singletonList(
+                    ComponentEntry.present(ComponentInternBridge.KEY_DAMAGE,
+                            ComponentInternBridge.encodeI32Payload(5))));
+            McComponentSerializers.ModernStack decDmg = ser.decodeStack(48L, 1, 7, mcpDmg);
+            check(decDmg != null && h.patchMaps.get(decDmg.hostPatch()).containsKey(tDamage),
+                    tag + ": non-enchantment component decodes cleanly");
+            check(h.lastParsedOps.get() == h.javaOpsProxy, tag + ": non-enchantment uses plain JavaOps");
+
+            // 7. Unknown enchantment fails closed via registry lookup.
+            byte[] mcpUnknown = ComponentInternBridge.encodePatchChecked(Collections.singletonList(
+                    ComponentEntry.present(ComponentInternBridge.KEY_ENCHANTMENTS,
+                            ComponentInternBridge.encodeEnchantmentsPayload(Collections.singletonList(
+                                    EnchantmentEntry.named("minecraft:not_a_real_enchant", 1))))));
+            check(ser.decodeStack(49L, 1, 8, mcpUnknown) == null, tag + ": unknown enchantment fails closed");
+
+            // 8. Encoding falls back to secondary connection RegistryOps when holder owner matches connection.
+            Object connProvider = h.newHolderProvider(tag + "-conn", "minecraft:sharpness", "minecraft:looting");
+            h.setActiveConnProvider(connProvider);
+            h.requiredEncodeOwner = connProvider;
+            byte[] reencConnOwner = ser.encodeComponents(McComponentSerializers.ModernStack.ofHostStack(
+                    42L, 1, decSharp.hostStack()));
+            check(Arrays.equals(mcpSharp, reencConnOwner),
+                    tag + ": encode falls back to connection RegistryOps for client-owned holder");
+            h.requiredEncodeOwner = null;
+
+            // 9. Client-only connection (no integrated server) resolves enchantments via connection RegistryOps.
+            h.setActiveServerProvider(null);
+            byte[] mcpLoot = ComponentInternBridge.encodePatchChecked(Collections.singletonList(
+                    ComponentEntry.present(ComponentInternBridge.KEY_STORED_ENCHANTMENTS,
+                            ComponentInternBridge.encodeEnchantmentsPayload(Collections.singletonList(
+                                    EnchantmentEntry.named("minecraft:looting", 2))))));
+            McComponentSerializers.ModernStack decLoot = ser.decodeStack(50L, 1, 9, mcpLoot);
+            check(decLoot != null, tag + ": client-only connection RegistryOps decodes stored enchantment");
+            check(h.regOpsOwners.get(h.lastParsedOps.get()) == connProvider,
+                    tag + ": client-only decode used connection RegistryOps");
+
+            // 10. With no active world provider, non-empty enchantments fail closed while empty still decodes.
+            h.setActiveConnProvider(null);
+            check(ser.decodeStack(51L, 1, 10, mcpSharp) == null,
+                    tag + ": non-empty enchantment fails closed without active RegistryOps");
+            check(ser.decodeStack(52L, 1, 11, mcpStored) == null,
+                    tag + ": non-empty stored enchantment fails closed without active RegistryOps");
+            check(ser.decodeStack(53L, 1, 12, mcpEmpty) != null,
+                    tag + ": empty enchantment still decodes without active RegistryOps");
         } finally {
             activeDfuHarness = null;
         }
