@@ -114,6 +114,7 @@ public final class Msh2ShapeReader {
     private static final int MCNT_TABLE_COUNT = 16;
     private static final int MCNT_HEADER_AND_DIR_BYTES = 320;
     private static final int MCNT_TBL_BLOCK = 0;
+    private static final int MCNT_STRIDE_BLOCK = 48;
     private static final int MCNT_TBL_ITEM = 1;
     private static final int MCNT_MSH2_DIR_EXT_OFF =
             MCNT_HEADER_BYTES + MCNT_TBL_ITEM * MCNT_DIR_ENTRY_BYTES + 12;
@@ -385,6 +386,9 @@ public final class Msh2ShapeReader {
                 maxEnd = off + bytes;
             }
             if (t == MCNT_TBL_BLOCK) {
+                if (cnt > 0L && stride != MCNT_STRIDE_BLOCK) {
+                    throw new IllegalArgumentException("invalid MCNT: bad TBL_BLOCK stride " + stride);
+                }
                 blockCount = cnt;
             }
         }

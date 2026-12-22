@@ -108,6 +108,7 @@ public final class McptLowererTest {
         testNonNegativeIntAndPrefixArgs();
         testRendererCacheVerificationCacheBypassAndLoaderScope();
         testRendererVerdictSnapshotAndLoaderIdentity();
+        testPatcherRedirectCheckcastAndWidenedPinnedSlot();
         testRealJarHotLoopTargets121And26();
         System.out.println("[McptLowererTest] OK: checks=" + passed
             + " classFileVerified=" + verifiedCount
@@ -5992,6 +5993,303 @@ public final class McptLowererTest {
                 throw new AssertionError("FAIL: " + label + " timed out waiting for BLOCKED (state=" + t.getState() + ")");
             }
             Thread.yield();
+        }
+    }
+
+    /** Public fixture methods used to test ClassFilePatcherV2 redirect casts and widened pinned slots. */
+    public static final class PatcherRegressionHooks {
+        public static final AtomicReference<String> lastString = new AtomicReference<String>();
+        public static final AtomicReference<String[]> lastStringArray = new AtomicReference<String[]>();
+        public static final AtomicReference<Object> lastObject = new AtomicReference<Object>();
+
+        public static Integer getInt() {
+            return Integer.valueOf(1);
+        }
+
+        public static String getStr() {
+            return "orig";
+        }
+
+        public static String[] getStrArr() {
+            return new String[] { "x", "y" };
+        }
+
+        public static Object getObj() {
+            return "origObj";
+        }
+
+        public static Number redirectToIntegerAsNumber() {
+            return Integer.valueOf(42);
+        }
+
+        public static Number redirectToDoubleAsNumber() {
+            return Double.valueOf(3.5d);
+        }
+
+        public static CharSequence redirectToCharSeq() {
+            return "cs";
+        }
+
+        public static Object[] redirectToObjArray() {
+            return new String[] { "a", "b" };
+        }
+
+        public static String redirectToExactString() {
+            return "same";
+        }
+
+        public static void observeString(String s) {
+            lastString.set(s);
+        }
+
+        public static void observeStringArray(String[] a) {
+            lastStringArray.set(a);
+        }
+
+        public static void observeObject(Object o) {
+            lastObject.set(o);
+        }
+    }
+
+    private static byte[] buildWidenedPinnedClass(int major, String internalName) throws IOException {
+        MiniClassBuilder cb = new MiniClassBuilder(major, internalName);
+        int objCls = cb.cls("java/lang/Object");
+        int strCls = cb.cls("java/lang/String");
+        int csCls = cb.cls("java/lang/CharSequence");
+        int objArrCls = cb.cls("[Ljava/lang/Object;");
+        int objInit = cb.methodRef("java/lang/Object", "<init>", "()V");
+        int strLen = cb.methodRef("java/lang/String", "length", "()I");
+
+        // f(String): 0: goto 3; 3: return; full_frame at 3 widens slot 0 to Object.
+        byte[] gotoReturn = new byte[] { (byte) 0xA7, 0, 3, (byte) 0xB1 };
+        cb.addMethod(0x0009, "f", "(Ljava/lang/String;)V", 0, 1, gotoReturn,
+            singleFullFrame(3, objCls));
+
+        // fCharSeq(String): full_frame at 3 widens slot 0 to intermediate interface CharSequence.
+        cb.addMethod(0x0009, "fCharSeq", "(Ljava/lang/String;)V", 0, 1, gotoReturn,
+            singleFullFrame(3, csCls));
+
+        // fArr(String[]): full_frame at 3 widens slot 0 to Object[].
+        cb.addMethod(0x0009, "fArr", "([Ljava/lang/String;)V", 0, 1, gotoReturn,
+            singleFullFrame(3, objArrCls));
+
+        // fMultiFrame(String): full_frame widens slot 0 to Object at pc=3, followed by append_frame at pc=10.
+        byte[] multiCode = new byte[] {
+            (byte) 0xA7, 0, 3, // 0: goto 3
+            0x04,              // 3: iconst_1
+            0x3C,              // 4: istore_1
+            0x1B,              // 5: iload_1
+            (byte) 0x99, 0, 4, // 6: ifeq 10
+            0x00,              // 9: nop
+            (byte) 0xB1        // 10: return
+        };
+        ByteArrayOutputStream multiSmt = new ByteArrayOutputStream();
+        DataOutputStream md = new DataOutputStream(multiSmt);
+        md.writeShort(2); // 2 frames
+        md.writeByte(255); md.writeShort(3); md.writeShort(1); md.writeByte(7); md.writeShort(objCls); md.writeShort(0);
+        md.writeByte(252); md.writeShort(6); md.writeByte(1); // append INTEGER at delta 6 (3 + 6 + 1 = 10)
+        md.flush();
+        cb.addMethod(0x0009, "fMultiFrame", "(Ljava/lang/String;)V", 1, 2, multiCode, multiSmt.toByteArray());
+
+        // fWritten(String): overwrites slot 0 with a fresh Object before jumping to full_frame [Object].
+        ByteArrayOutputStream wCode = new ByteArrayOutputStream();
+        writeU16Op(wCode, 0xBB, objCls);  // 0: new Object
+        wCode.write(0x59);                // 3: dup
+        writeU16Op(wCode, 0xB7, objInit); // 4: invokespecial Object.<init>()V
+        wCode.write(0x4B);                // 7: astore_0
+        wCode.write(0xA7); wCode.write(0); wCode.write(3); // 8: goto 11
+        wCode.write(0xB1);                // 11: return
+        cb.addMethod(0x0009, "fWritten", "(Ljava/lang/String;)V", 2, 1, wCode.toByteArray(),
+            singleFullFrame(11, objCls));
+
+        // fObjDead(Object): unreachable frame at pc=4 narrows slot 0 to String; must not be widened back to Object.
+        ByteArrayOutputStream dCode = new ByteArrayOutputStream();
+        dCode.write(0xA7); dCode.write(0); dCode.write(3); // 0: goto 3
+        dCode.write(0xB1);                // 3: return
+        dCode.write(0x2A);                // 4: aload_0
+        writeU16Op(dCode, 0xB6, strLen);  // 5: invokevirtual String.length()I
+        dCode.write(0x57);                // 8: pop
+        dCode.write(0xB1);                // 9: return
+        ByteArrayOutputStream dSmt = new ByteArrayOutputStream();
+        DataOutputStream dd = new DataOutputStream(dSmt);
+        dd.writeShort(2);
+        dd.writeByte(255); dd.writeShort(3); dd.writeShort(1); dd.writeByte(7); dd.writeShort(objCls); dd.writeShort(0);
+        dd.writeByte(255); dd.writeShort(0); dd.writeShort(1); dd.writeByte(7); dd.writeShort(strCls); dd.writeShort(0);
+        dd.flush();
+        cb.addMethod(0x0009, "fObjDead", "(Ljava/lang/Object;)V", 1, 1, dCode.toByteArray(), dSmt.toByteArray());
+
+        return cb.toBytes();
+    }
+
+    private static byte[] singleFullFrame(int offsetDelta, int classCpIdx) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        DataOutputStream dos = new DataOutputStream(out);
+        dos.writeShort(1);
+        dos.writeByte(255);
+        dos.writeShort(offsetDelta);
+        dos.writeShort(1);
+        dos.writeByte(7);
+        dos.writeShort(classCpIdx);
+        dos.writeShort(0);
+        dos.flush();
+        return out.toByteArray();
+    }
+
+    private static void testPatcherRedirectCheckcastAndWidenedPinnedSlot() throws Exception {
+        String hooks = PatcherRegressionHooks.class.getName().replace('.', '/');
+
+        // 1. RedirectInvoke must emit checkcast for every unequal pair of reference return descriptors.
+        MiniClassBuilder rcb = new MiniClassBuilder(52, "com/marrow/hostcore/GenRedirectRefCast");
+        int getIntMr = rcb.methodRef(hooks, "getInt", "()Ljava/lang/Integer;");
+        int getStrMr = rcb.methodRef(hooks, "getStr", "()Ljava/lang/String;");
+        int getArrMr = rcb.methodRef(hooks, "getStrArr", "()[Ljava/lang/String;");
+        int getObjMr = rcb.methodRef(hooks, "getObj", "()Ljava/lang/Object;");
+        int intValueMr = rcb.methodRef("java/lang/Integer", "intValue", "()I");
+        int strLenMr = rcb.methodRef("java/lang/String", "length", "()I");
+
+        ByteArrayOutputStream intCall = new ByteArrayOutputStream();
+        writeU16Op(intCall, 0xB8, getIntMr);
+        writeU16Op(intCall, 0xB6, intValueMr);
+        intCall.write(0xAC); // ireturn
+        rcb.addMethod(0x0009, "callIntValue", "()I", 1, 0, intCall.toByteArray(), null);
+        rcb.addMethod(0x0009, "callBadCast", "()I", 1, 0, intCall.toByteArray(), null);
+
+        ByteArrayOutputStream strCall = new ByteArrayOutputStream();
+        writeU16Op(strCall, 0xB8, getStrMr);
+        writeU16Op(strCall, 0xB6, strLenMr);
+        strCall.write(0xAC);
+        rcb.addMethod(0x0009, "callCharSeqLen", "()I", 1, 0, strCall.toByteArray(), null);
+
+        ByteArrayOutputStream arrCall = new ByteArrayOutputStream();
+        writeU16Op(arrCall, 0xB8, getArrMr);
+        arrCall.write(0x04); // iconst_1
+        arrCall.write(0x32); // aaload
+        arrCall.write(0xB0); // areturn
+        rcb.addMethod(0x0009, "callArrElem", "()Ljava/lang/String;", 2, 0, arrCall.toByteArray(), null);
+
+        ByteArrayOutputStream objCall = new ByteArrayOutputStream();
+        writeU16Op(objCall, 0xB8, getObjMr);
+        objCall.write(0xB0);
+        rcb.addMethod(0x0009, "callNarrowToObj", "()Ljava/lang/Object;", 1, 0, objCall.toByteArray(), null);
+
+        ByteArrayOutputStream sameCall = new ByteArrayOutputStream();
+        writeU16Op(sameCall, 0xB8, getStrMr);
+        sameCall.write(0xB0);
+        rcb.addMethod(0x0009, "callSameRef", "()Ljava/lang/String;", 1, 0, sameCall.toByteArray(), null);
+
+        byte[] redirOrig = rcb.toBytes();
+        verify25(redirOrig, "GenRedirectRefCast orig", Collections.<String, byte[]>emptyMap());
+
+        byte[] redirPatched = ClassFilePatcherV2.patch(redirOrig, Arrays.asList(
+            MethodHook.redirectInvoke("callIntValue", "()I",
+                hooks, "getInt", "()Ljava/lang/Integer;",
+                hooks, "redirectToIntegerAsNumber", "()Ljava/lang/Number;"),
+            MethodHook.redirectInvoke("callBadCast", "()I",
+                hooks, "getInt", "()Ljava/lang/Integer;",
+                hooks, "redirectToDoubleAsNumber", "()Ljava/lang/Number;"),
+            MethodHook.redirectInvoke("callCharSeqLen", "()I",
+                hooks, "getStr", "()Ljava/lang/String;",
+                hooks, "redirectToCharSeq", "()Ljava/lang/CharSequence;"),
+            MethodHook.redirectInvoke("callArrElem", "()Ljava/lang/String;",
+                hooks, "getStrArr", "()[Ljava/lang/String;",
+                hooks, "redirectToObjArray", "()[Ljava/lang/Object;"),
+            MethodHook.redirectInvoke("callNarrowToObj", "()Ljava/lang/Object;",
+                hooks, "getObj", "()Ljava/lang/Object;",
+                hooks, "redirectToExactString", "()Ljava/lang/String;"),
+            MethodHook.redirectInvoke("callSameRef", "()Ljava/lang/String;",
+                hooks, "getStr", "()Ljava/lang/String;",
+                hooks, "redirectToExactString", "()Ljava/lang/String;")
+        ));
+        check(redirPatched != null, "GenRedirectRefCast patched");
+        verify25(redirPatched, "GenRedirectRefCast patched", Collections.<String, byte[]>emptyMap());
+
+        check(methodHasOpcode(redirPatched, "callIntValue", 0xC0), "Number -> Integer emits checkcast");
+        check(methodHasOpcode(redirPatched, "callBadCast", 0xC0), "Number -> Integer (bad value) emits checkcast");
+        check(methodHasOpcode(redirPatched, "callCharSeqLen", 0xC0), "CharSequence -> String emits checkcast");
+        check(methodHasOpcode(redirPatched, "callArrElem", 0xC0), "Object[] -> String[] emits checkcast");
+        check(methodHasOpcode(redirPatched, "callNarrowToObj", 0xC0), "String -> Object emits checkcast");
+        check(!methodHasOpcode(redirPatched, "callSameRef", 0xC0), "String -> String omits checkcast");
+
+        Class<?> redirCls = defineIsolated("com.marrow.hostcore.GenRedirectRefCast", redirPatched);
+        checkEq(42, ((Integer) redirCls.getMethod("callIntValue").invoke(null)).intValue(),
+            "Number -> Integer redirect verifies and returns 42");
+        try {
+            redirCls.getMethod("callBadCast").invoke(null);
+            throw new AssertionError("FAIL: expected ClassCastException when Number helper returns Double");
+        } catch (InvocationTargetException expected) {
+            check(expected.getCause() instanceof ClassCastException,
+                "Number -> Integer checkcast throws ClassCastException for Double: " + expected.getCause());
+        }
+        checkEq(2, ((Integer) redirCls.getMethod("callCharSeqLen").invoke(null)).intValue(),
+            "CharSequence -> String redirect verifies and returns 2");
+        checkEq("b", redirCls.getMethod("callArrElem").invoke(null),
+            "Object[] -> String[] redirect verifies and returns element");
+        checkEq("same", redirCls.getMethod("callNarrowToObj").invoke(null),
+            "String -> Object redirect verifies and returns value");
+        checkEq("same", redirCls.getMethod("callSameRef").invoke(null),
+            "String -> String redirect verifies and returns value");
+
+        // 2. restorePinned must restore the entry reference type over a widened reference in unwritten pinned slots.
+        List<MethodHook> pinHooks = Arrays.asList(
+            MethodHook.tail("f", "(Ljava/lang/String;)V",
+                hooks, "observeString", "(Ljava/lang/String;)V", ClassFilePatcherV2.Arg.aload(0)),
+            MethodHook.tail("fCharSeq", "(Ljava/lang/String;)V",
+                hooks, "observeString", "(Ljava/lang/String;)V", ClassFilePatcherV2.Arg.aload(0)),
+            MethodHook.tail("fArr", "([Ljava/lang/String;)V",
+                hooks, "observeStringArray", "([Ljava/lang/String;)V", ClassFilePatcherV2.Arg.aload(0)),
+            MethodHook.tail("fMultiFrame", "(Ljava/lang/String;)V",
+                hooks, "observeString", "(Ljava/lang/String;)V", ClassFilePatcherV2.Arg.aload(0)),
+            MethodHook.tail("fWritten", "(Ljava/lang/String;)V",
+                hooks, "observeObject", "(Ljava/lang/Object;)V", ClassFilePatcherV2.Arg.aload(0)),
+            MethodHook.tail("fObjDead", "(Ljava/lang/Object;)V",
+                hooks, "observeObject", "(Ljava/lang/Object;)V", ClassFilePatcherV2.Arg.aload(0))
+        );
+
+        int[] majors = { 52, 69 };
+        for (int major : majors) {
+            String internal = "com/marrow/hostcore/GenWidenedPinned" + major;
+            byte[] orig = buildWidenedPinnedClass(major, internal);
+            verify25(orig, "GenWidenedPinned" + major + " orig", Collections.<String, byte[]>emptyMap());
+            byte[] patched = ClassFilePatcherV2.patch(orig, pinHooks);
+            check(patched != null, "GenWidenedPinned" + major + " patched");
+            verify25(patched, "GenWidenedPinned" + major + " patched", Collections.<String, byte[]>emptyMap());
+
+            double hostClassVer = Double.parseDouble(System.getProperty("java.class.version", "52.0"));
+            if (hostClassVer >= major) {
+                Class<?> cls = defineIsolated(internal.replace('/', '.'), patched);
+                PatcherRegressionHooks.lastString.set(null);
+                cls.getMethod("f", String.class).invoke(null, "pin-" + major);
+                checkEq("pin-" + major, PatcherRegressionHooks.lastString.get(),
+                    "widened Object slot restored to String (major " + major + ")");
+
+                PatcherRegressionHooks.lastString.set(null);
+                cls.getMethod("fCharSeq", String.class).invoke(null, "cs-" + major);
+                checkEq("cs-" + major, PatcherRegressionHooks.lastString.get(),
+                    "widened CharSequence slot restored to String (major " + major + ")");
+
+                String[] arr = new String[] { "k" + major };
+                PatcherRegressionHooks.lastStringArray.set(null);
+                cls.getMethod("fArr", String[].class).invoke(null, new Object[] { arr });
+                check(PatcherRegressionHooks.lastStringArray.get() == arr,
+                    "widened Object[] slot restored to String[] (major " + major + ")");
+
+                PatcherRegressionHooks.lastString.set(null);
+                cls.getMethod("fMultiFrame", String.class).invoke(null, "mf-" + major);
+                checkEq("mf-" + major, PatcherRegressionHooks.lastString.get(),
+                    "widened slot restored across multi-frame StackMapTable (major " + major + ")");
+
+                PatcherRegressionHooks.lastObject.set(null);
+                cls.getMethod("fWritten", String.class).invoke(null, "orig-" + major);
+                Object observed = PatcherRegressionHooks.lastObject.get();
+                check(observed != null && !(observed instanceof String),
+                    "written slot stays unpinned as Object (major " + major + ")");
+
+                Object marker = new Object();
+                PatcherRegressionHooks.lastObject.set(null);
+                cls.getMethod("fObjDead", Object.class).invoke(null, marker);
+                check(PatcherRegressionHooks.lastObject.get() == marker,
+                    "Object entry does not widen narrower unreachable String frame (major " + major + ")");
+            }
         }
     }
 

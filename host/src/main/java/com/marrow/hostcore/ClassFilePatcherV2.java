@@ -1100,9 +1100,9 @@ public final class ClassFilePatcherV2 {
                     String targetRet = returnDescriptor(h.targetDesc);
                     int checkcastIdx = 0;
                     if (!origRet.equals(targetRet)) {
-                        if (isRefDesc(origRet) && "Ljava/lang/Object;".equals(targetRet)) {
+                        if (isRefDesc(origRet) && isRefDesc(targetRet)) {
                             checkcastIdx = cp.addClass(refDescToInternal(origRet));
-                        } else if (!(isRefDesc(origRet) && isRefDesc(targetRet))) {
+                        } else {
                             throw new IllegalArgumentException(
                                 "redirectInvoke return descriptor mismatch at pc=" + ins.oldPc
                                     + ": " + targetRet + " vs " + origRet);
@@ -1282,7 +1282,7 @@ public final class ClassFilePatcherV2 {
                 byte[] remapped = pinnedParams.isEmpty()
                     ? remapStackMapTable(b, pos, saLen, slotMap, instrMap, validPc, codeLen, headVetoTargets)
                     : remapStackMapTablePreserving(b, pos, saLen, slotMap, instrMap, validPc, codeLen,
-                        buildEntryLocals(cp, thisClassName, methodFlags, methodName, methodDesc),
+                        cp, buildEntryLocals(cp, thisClassName, methodFlags, methodName, methodDesc),
                         pinnedParams, headVetoTargets);
                 dos.writeShort(saNameIdx);
                 dos.writeInt(remapped.length);
@@ -2272,14 +2272,14 @@ public final class ClassFilePatcherV2 {
     }
 
     /**
-     * Remaps {@code StackMapTable} while restoring chopped immutable parameter locals
+     * Remaps {@code StackMapTable} while restoring chopped or widened immutable parameter locals
      * (1-slot and 2-slot) read by {@code TAIL}/{@code BEFORE_INVOKE}/{@code AFTER_INVOKE}
      * hooks, and coalescing any {@code HEAD_VETO} frame landing on {@code oldOffset == 0}.
      */
     private static byte[] remapStackMapTablePreserving(
             byte[] b, int pos, int len,
             int[] slotMap, int[] instrMap, boolean[] validPc, int codeLen,
-            List<VerifType> entryLocals, Map<Integer, VerifType> pinnedParams,
+            ConstantPool cp, List<VerifType> entryLocals, Map<Integer, VerifType> pinnedParams,
             List<Integer> extraSameFramePcs) throws IOException {
         if (len < 2) {
             throw new IllegalArgumentException("truncated StackMapTable");
@@ -2386,7 +2386,7 @@ public final class ClassFilePatcherV2 {
             prevOld = oldOffset;
             prevNew = newOffset;
 
-            List<VerifType> targetLocals = restorePinned(origLocals, pinnedParams);
+            List<VerifType> targetLocals = restorePinned(origLocals, pinnedParams, cp);
             emitFrame(dos, newDelta, emittedLocals, targetLocals, stack);
             emittedLocals = targetLocals;
             emittedCountRef[0]++;
@@ -2398,7 +2398,8 @@ public final class ClassFilePatcherV2 {
         return wrapStackMapBody(body, emittedCountRef[0]);
     }
 
-    private static List<VerifType> restorePinned(List<VerifType> orig, Map<Integer, VerifType> pinned) {
+    private static List<VerifType> restorePinned(
+            List<VerifType> orig, Map<Integer, VerifType> pinned, ConstantPool cp) {
         int totalSlots = 0;
         for (VerifType vt : orig) {
             totalSlots += vt.slotWidth();
@@ -2430,7 +2431,13 @@ public final class ClassFilePatcherV2 {
                     break;
                 }
             }
-            if (free) {
+            boolean widenedRef = !free
+                && w == 1
+                && vt.tag == 7
+                && slots[s] != null
+                && slots[s].tag == 7
+                && !"java/lang/Object".equals(cp.className(vt.data));
+            if (free || widenedRef) {
                 slots[s] = vt;
                 for (int k = 1; k < w; k++) {
                     slots[s + k] = null;

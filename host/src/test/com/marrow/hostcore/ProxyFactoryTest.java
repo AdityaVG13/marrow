@@ -8061,5 +8061,62 @@ public final class ProxyFactoryTest {
         byte[] msh2ZeroTwo = buildMsh2ForBlockIndices(0, 2);
         expectIllegalArgMcnt(wrapMsh2InMcnt(2, msh2ZeroTwo),
                 "embedded MSH2 blocks [0, 2] rejected for blockCount=2");
+
+        // Nonempty TBL_BLOCK must use stride 48 before its count is accepted.
+        byte[] zeroStride = wrapMsh2InMcnt(0, msh2Blk0);
+        putU32Le(zeroStride, 64, 0);
+        putU32Le(zeroStride, 68, 1);
+        putU32Le(zeroStride, 72, 0);
+        try {
+            Msh2ShapeReader.parseFromMcnt(zeroStride);
+            throw new AssertionError("FAIL: expected IllegalArgumentException: TBL_BLOCK stride 0 with count 1");
+        } catch (IllegalArgumentException expected) {
+            String msg = expected.getMessage() == null ? "" : expected.getMessage();
+            check(msg.contains("TBL_BLOCK") && msg.contains("stride"),
+                    "TBL_BLOCK stride 0 rejection cites stride: " + msg);
+        }
+
+        byte[] zeroStrideEmptyMsh2 = wrapMsh2InMcnt(0, msh2Empty);
+        putU32Le(zeroStrideEmptyMsh2, 64, 0);
+        putU32Le(zeroStrideEmptyMsh2, 68, 1);
+        putU32Le(zeroStrideEmptyMsh2, 72, 0);
+        expectIllegalArgMcnt(zeroStrideEmptyMsh2,
+                "nonempty TBL_BLOCK with stride 0 rejected even for empty MSH2");
+
+        byte[] hugeCountZeroStride = wrapMsh2InMcnt(0, msh2Blk0);
+        putU32Le(hugeCountZeroStride, 64, 0);
+        putU32Le(hugeCountZeroStride, 68, -1);
+        putU32Le(hugeCountZeroStride, 72, 0);
+        expectIllegalArgMcnt(hugeCountZeroStride,
+                "nonempty TBL_BLOCK with unsigned count 0xFFFFFFFF and stride 0 rejected");
+
+        int[] badStrides = { 1, 16, 47, 49, 64, 96 };
+        for (int s : badStrides) {
+            int msh2Off = align8(320 + s);
+            byte[] bad = new byte[msh2Off + msh2Blk0.length];
+            putU32Le(bad, 0, ProxyBlockFactory.MCNT_MAGIC);
+            putU32Le(bad, 4, 1);
+            putU32Le(bad, 8, Msh2ShapeReader.MCNT_FLAG_BLOCK_SHAPES_V2);
+            putU32Le(bad, 12, 16);
+            putU32Le(bad, 16, bad.length);
+            putU32Le(bad, 64, 320);
+            putU32Le(bad, 68, 1);
+            putU32Le(bad, 72, s);
+            putU32Le(bad, 64 + 16 + 12, msh2Off);
+            System.arraycopy(msh2Blk0, 0, bad, msh2Off, msh2Blk0.length);
+            expectIllegalArgMcnt(bad, "nonempty TBL_BLOCK with stride " + s + " rejected");
+        }
+
+        // Empty TBL_BLOCK with stride 0 remains accepted when MSH2 is empty, and rejects block 0.
+        byte[] emptyZeroStride = wrapMsh2InMcnt(0, msh2Empty);
+        putU32Le(emptyZeroStride, 72, 0);
+        Msh2ShapeReader okEmptyZero = Msh2ShapeReader.parseFromMcnt(emptyZeroStride);
+        check(okEmptyZero != null && okEmptyZero.entryCount() == 0,
+                "empty TBL_BLOCK with stride 0 accepted for empty MSH2");
+
+        byte[] emptyZeroStrideBlk0 = wrapMsh2InMcnt(0, msh2Blk0);
+        putU32Le(emptyZeroStrideBlk0, 72, 0);
+        expectIllegalArgMcnt(emptyZeroStrideBlk0,
+                "empty TBL_BLOCK with stride 0 rejects embedded MSH2 block 0");
     }
 }

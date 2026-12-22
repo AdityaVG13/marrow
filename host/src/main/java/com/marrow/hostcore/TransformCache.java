@@ -10,6 +10,7 @@ import java.nio.file.LinkOption;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.Arrays;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicLong;
@@ -185,41 +186,12 @@ public final class TransformCache {
     public byte[] get(String internalName, byte[] origClassBytes) {
         byte[] key = keyFor(internalName, origClassBytes);
         Path path = cacheDir.resolve(Blake3.toHex(key) + FILE_EXT);
-        if (!Files.exists(path, LinkOption.NOFOLLOW_LINKS)) {
-            misses.incrementAndGet();
-            return null;
-        }
-        if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) {
-            evict(path, internalName, "cache entry is not a regular file");
-            misses.incrementAndGet();
-            return null;
-        }
-        byte[] raw;
-        try {
-            long fileSize = Files.size(path);
-            if (fileSize < ENTRY_OVERHEAD_BYTES) {
-                evict(path, internalName, "truncated envelope (" + fileSize + " bytes)");
-                misses.incrementAndGet();
-                return null;
+        String[] reason = new String[1];
+        byte[] raw = readVerifiedEnvelope(path, key, reason);
+        if (raw == null) {
+            if (reason[0] != null) {
+                evict(path, internalName, reason[0]);
             }
-            if (fileSize > MAX_ENTRY_FILE_BYTES) {
-                evict(path, internalName, "oversized cache entry (" + fileSize + " bytes)");
-                misses.incrementAndGet();
-                return null;
-            }
-            raw = Files.readAllBytes(path);
-        } catch (NoSuchFileException e) {
-            misses.incrementAndGet();
-            return null;
-        } catch (IOException e) {
-            evict(path, internalName, "read failed: " + e.getMessage());
-            misses.incrementAndGet();
-            return null;
-        }
-
-        String corruptReason = validateEnvelope(raw, key);
-        if (corruptReason != null) {
-            evict(path, internalName, corruptReason);
             misses.incrementAndGet();
             return null;
         }
@@ -266,7 +238,7 @@ public final class TransformCache {
                     "Atomic move unsupported for " + target.getFileName() + " (" + internalName + "): " + e.getMessage());
                 Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
             } catch (AccessDeniedException e) {
-                if (Files.isRegularFile(target)) {
+                if (readVerifiedEnvelope(target, key, null) != null) {
                     diag.warn(
                         "CACHE_WRITE_RACE",
                         "Concurrent write for " + target.getFileName() + " (" + internalName + "): " + e.getMessage());
@@ -292,6 +264,67 @@ public final class TransformCache {
                 }
             }
         }
+    }
+
+    private static byte[] readVerifiedEnvelope(Path path, byte[] key, String[] reasonOut) {
+        if (!Files.exists(path, LinkOption.NOFOLLOW_LINKS)) {
+            return null;
+        }
+        BasicFileAttributes attrs;
+        try {
+            attrs = Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+        } catch (NoSuchFileException e) {
+            return null;
+        } catch (IOException e) {
+            if (reasonOut != null) {
+                reasonOut[0] = "read failed: " + e.getMessage();
+            }
+            return null;
+        }
+        if (!attrs.isRegularFile()) {
+            if (reasonOut != null) {
+                reasonOut[0] = "cache entry is not a regular file";
+            }
+            return null;
+        }
+        long fileSize = attrs.size();
+        if (fileSize < ENTRY_OVERHEAD_BYTES) {
+            if (reasonOut != null) {
+                reasonOut[0] = "truncated envelope (" + fileSize + " bytes)";
+            }
+            return null;
+        }
+        if (fileSize > MAX_ENTRY_FILE_BYTES) {
+            if (reasonOut != null) {
+                reasonOut[0] = "oversized cache entry (" + fileSize + " bytes)";
+            }
+            return null;
+        }
+        byte[] raw;
+        try {
+            raw = Files.readAllBytes(path);
+        } catch (NoSuchFileException e) {
+            return null;
+        } catch (IOException e) {
+            if (reasonOut != null) {
+                reasonOut[0] = "read failed: " + e.getMessage();
+            }
+            return null;
+        }
+        if (raw.length > MAX_ENTRY_FILE_BYTES) {
+            if (reasonOut != null) {
+                reasonOut[0] = "oversized cache entry (" + raw.length + " bytes)";
+            }
+            return null;
+        }
+        String corruptReason = validateEnvelope(raw, key);
+        if (corruptReason != null) {
+            if (reasonOut != null) {
+                reasonOut[0] = corruptReason;
+            }
+            return null;
+        }
+        return raw;
     }
 
     private static String validateEnvelope(byte[] raw, byte[] expectedKey) {

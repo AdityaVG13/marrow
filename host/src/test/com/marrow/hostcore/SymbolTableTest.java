@@ -4,15 +4,40 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
+import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
+import java.net.URI;
+import java.nio.channels.SeekableByteChannel;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AccessDeniedException;
+import java.nio.file.AccessMode;
+import java.nio.file.CopyOption;
 import java.nio.file.DirectoryStream;
+import java.nio.file.FileStore;
+import java.nio.file.FileSystem;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.OpenOption;
 import java.nio.file.Path;
+import java.nio.file.PathMatcher;
 import java.nio.file.Paths;
+import java.nio.file.StandardOpenOption;
+import java.nio.file.WatchService;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.FileAttribute;
+import java.nio.file.attribute.FileAttributeView;
+import java.nio.file.attribute.UserPrincipalLookupService;
+import java.nio.file.spi.FileSystemProvider;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Comparator;
+import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -106,6 +131,8 @@ public final class SymbolTableTest {
         testSymbolTableIdentityMode();
         testSymbolTableBinding();
         testTransformCache();
+        testTransformCacheAccessDenied();
+        testSymbolTableControlCharKeys();
         testHostDiagRing();
         testSymbolTableScratchAndUtf8Lookups();
         if (mvmapDir != null) {
@@ -546,6 +573,518 @@ public final class SymbolTableTest {
             byte[] jarBytes = pattern(50000);
             Files.write(sampleFile, jarBytes);
             check(Arrays.equals(Blake3.hash(jarBytes), TransformCache.hashFile(sampleFile)), "hashFile matches Blake3.hash");
+        } finally {
+            deleteTree(tmp);
+        }
+    }
+
+    private static void testSymbolTableControlCharKeys() throws Exception {
+        char[] forbidden = { '\0', '\r', '\n' };
+        String[] labels = { "NUL", "CR", "LF" };
+        for (int i = 0; i < forbidden.length; i++) {
+            final char ch = forbidden[i];
+            final String label = labels[i];
+            final byte[] clsMid = buildMvmap(SymbolTable.MC_1_21_1, Collections.singletonList(
+                new RawEntry("C\tpkg/A" + ch + "B", "a", "", SymbolTable.KIND_CLASS)));
+            expectInvalid("class key with embedded " + label, () -> SymbolTable.parse(clsMid));
+
+            final byte[] clsLead = buildMvmap(SymbolTable.MC_1_21_1, Collections.singletonList(
+                new RawEntry("C\t" + ch + "pkg/A", "a", "", SymbolTable.KIND_CLASS)));
+            expectInvalid("class key with leading " + label, () -> SymbolTable.parse(clsLead));
+
+            final byte[] clsTrail = buildMvmap(SymbolTable.MC_1_21_1, Collections.singletonList(
+                new RawEntry("C\tpkg/A" + ch, "a", "", SymbolTable.KIND_CLASS)));
+            expectInvalid("class key with trailing " + label, () -> SymbolTable.parse(clsTrail));
+
+            final byte[] fldOwner = buildMvmap(SymbolTable.MC_1_21_1, Collections.singletonList(
+                new RawEntry("F\tpkg/" + ch + "A\tfld", "f", "I", SymbolTable.KIND_FIELD)));
+            expectInvalid("field key owner with " + label, () -> SymbolTable.parse(fldOwner));
+
+            final byte[] fldName = buildMvmap(SymbolTable.MC_1_21_1, Collections.singletonList(
+                new RawEntry("F\tpkg/A\tfld" + ch + "1", "f", "I", SymbolTable.KIND_FIELD)));
+            expectInvalid("field key name with " + label, () -> SymbolTable.parse(fldName));
+
+            final byte[] mtdName = buildMvmap(SymbolTable.MC_1_21_1, Collections.singletonList(
+                new RawEntry("M\tpkg/A\tm" + ch + "1\t()V", "m", "()V", SymbolTable.KIND_METHOD)));
+            expectInvalid("method key name with " + label, () -> SymbolTable.parse(mtdName));
+
+            final byte[] mtdDesc = buildMvmap(SymbolTable.MC_1_21_1, Collections.singletonList(
+                new RawEntry("M\tpkg/A\tm\t(" + ch + ")V", "m", "()V", SymbolTable.KIND_METHOD)));
+            expectInvalid("method key desc with " + label, () -> SymbolTable.parse(mtdDesc));
+        }
+
+        // Valid table queries containing NUL, CR, or LF still miss cleanly on both fast and fallback paths.
+        SymbolTable valid = SymbolTable.parse(buildMvmap(SymbolTable.MC_1_21_1, Collections.singletonList(
+            new RawEntry("C\tpkg/Ok", "a", "", SymbolTable.KIND_CLASS))));
+        StringBuilder longPrefix = new StringBuilder(600);
+        for (int i = 0; i < 600; i++) {
+            longPrefix.append('p');
+        }
+        String longBase = longPrefix.toString();
+        for (int i = 0; i < forbidden.length; i++) {
+            char ch = forbidden[i];
+            String label = labels[i];
+            check(valid.findClassExact("pkg/A" + ch + "B") == null, "query rejects " + label);
+            check(valid.findClassExact(longBase + ch + "B") == null, "long query rejects " + label);
+        }
+    }
+
+    private interface WrappedPath extends Path {
+        Path unwrapPath();
+    }
+
+    private static final class DenyMoveFileSystemProvider extends FileSystemProvider {
+        private final FileSystemProvider base;
+        private final FileSystem fs;
+        boolean denyMove;
+        boolean denyRead;
+        boolean fakeOversized;
+        boolean fakeSymlink;
+        Path overrideTarget;
+
+        DenyMoveFileSystemProvider(FileSystem baseFs) {
+            this.base = baseFs.provider();
+            this.fs = new DenyMoveFileSystem(this, baseFs);
+        }
+
+        Path wrap(final Path p) {
+            if (p == null) {
+                return null;
+            }
+            if (p instanceof WrappedPath) {
+                return p;
+            }
+            return (Path) Proxy.newProxyInstance(
+                WrappedPath.class.getClassLoader(),
+                new Class<?>[] { WrappedPath.class },
+                new InvocationHandler() {
+                    @Override
+                    public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
+                        String name = method.getName();
+                        if ("unwrapPath".equals(name) && (args == null || args.length == 0)) {
+                            return p;
+                        }
+                        if ("getFileSystem".equals(name) && (args == null || args.length == 0)) {
+                            return fs;
+                        }
+                        if ("equals".equals(name) && args != null && args.length == 1) {
+                            Object other = args[0] instanceof WrappedPath
+                                ? ((WrappedPath) args[0]).unwrapPath()
+                                : args[0];
+                            return Boolean.valueOf(p.equals(other));
+                        }
+                        if ("hashCode".equals(name) && (args == null || args.length == 0)) {
+                            return Integer.valueOf(p.hashCode());
+                        }
+                        Object[] fwd = args;
+                        if (args != null) {
+                            for (int i = 0; i < args.length; i++) {
+                                if (args[i] instanceof WrappedPath) {
+                                    if (fwd == args) {
+                                        fwd = args.clone();
+                                    }
+                                    fwd[i] = ((WrappedPath) args[i]).unwrapPath();
+                                }
+                            }
+                        }
+                        try {
+                            Object res = method.invoke(p, fwd);
+                            if (res instanceof Path) {
+                                return wrap((Path) res);
+                            }
+                            if ("iterator".equals(name) && res instanceof Iterator) {
+                                final Iterator<?> it = (Iterator<?>) res;
+                                return new Iterator<Path>() {
+                                    @Override
+                                    public boolean hasNext() {
+                                        return it.hasNext();
+                                    }
+
+                                    @Override
+                                    public Path next() {
+                                        return wrap((Path) it.next());
+                                    }
+
+                                    @Override
+                                    public void remove() {
+                                        it.remove();
+                                    }
+                                };
+                            }
+                            return res;
+                        } catch (InvocationTargetException e) {
+                            throw e.getTargetException();
+                        }
+                    }
+                });
+        }
+
+        private static Path unwrap(Path p) {
+            return p instanceof WrappedPath ? ((WrappedPath) p).unwrapPath() : p;
+        }
+
+        @Override
+        public String getScheme() {
+            return "mockdeny";
+        }
+
+        @Override
+        public FileSystem newFileSystem(URI uri, Map<String, ?> env) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public FileSystem getFileSystem(URI uri) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public Path getPath(URI uri) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public SeekableByteChannel newByteChannel(
+                Path path, Set<? extends OpenOption> options, FileAttribute<?>... attrs) throws IOException {
+            Path real = unwrap(path);
+            boolean isRead = options == null || options.isEmpty() || options.contains(StandardOpenOption.READ);
+            if (denyRead && isRead && real.equals(overrideTarget)) {
+                throw new AccessDeniedException(real.toString(), null, "simulated read denial");
+            }
+            return base.newByteChannel(real, options, attrs);
+        }
+
+        @Override
+        public DirectoryStream<Path> newDirectoryStream(
+                Path dir, final DirectoryStream.Filter<? super Path> filter) throws IOException {
+            DirectoryStream.Filter<Path> realFilter = new DirectoryStream.Filter<Path>() {
+                @Override
+                public boolean accept(Path entry) throws IOException {
+                    return filter == null || filter.accept(wrap(entry));
+                }
+            };
+            final DirectoryStream<Path> inner = base.newDirectoryStream(unwrap(dir), realFilter);
+            return new DirectoryStream<Path>() {
+                @Override
+                public Iterator<Path> iterator() {
+                    final Iterator<Path> it = inner.iterator();
+                    return new Iterator<Path>() {
+                        @Override
+                        public boolean hasNext() {
+                            return it.hasNext();
+                        }
+
+                        @Override
+                        public Path next() {
+                            return wrap(it.next());
+                        }
+
+                        @Override
+                        public void remove() {
+                            it.remove();
+                        }
+                    };
+                }
+
+                @Override
+                public void close() throws IOException {
+                    inner.close();
+                }
+            };
+        }
+
+        @Override
+        public void createDirectory(Path dir, FileAttribute<?>... attrs) throws IOException {
+            base.createDirectory(unwrap(dir), attrs);
+        }
+
+        @Override
+        public void delete(Path path) throws IOException {
+            base.delete(unwrap(path));
+        }
+
+        @Override
+        public void copy(Path source, Path target, CopyOption... options) throws IOException {
+            base.copy(unwrap(source), unwrap(target), options);
+        }
+
+        @Override
+        public void move(Path source, Path target, CopyOption... options) throws IOException {
+            if (denyMove) {
+                throw new AccessDeniedException(target.toString(), null, "simulated move denial");
+            }
+            base.move(unwrap(source), unwrap(target), options);
+        }
+
+        @Override
+        public boolean isSameFile(Path path, Path path2) throws IOException {
+            return base.isSameFile(unwrap(path), unwrap(path2));
+        }
+
+        @Override
+        public boolean isHidden(Path path) throws IOException {
+            return base.isHidden(unwrap(path));
+        }
+
+        @Override
+        public FileStore getFileStore(Path path) throws IOException {
+            return base.getFileStore(unwrap(path));
+        }
+
+        @Override
+        public void checkAccess(Path path, AccessMode... modes) throws IOException {
+            base.checkAccess(unwrap(path), modes);
+        }
+
+        @Override
+        public <V extends FileAttributeView> V getFileAttributeView(
+                Path path, Class<V> type, LinkOption... options) {
+            return base.getFileAttributeView(unwrap(path), type, options);
+        }
+
+        @Override
+        public <A extends BasicFileAttributes> A readAttributes(
+                Path path, Class<A> type, LinkOption... options) throws IOException {
+            Path real = unwrap(path);
+            final A attrs = base.readAttributes(real, type, options);
+            boolean noFollow = false;
+            if (options != null) {
+                for (LinkOption opt : options) {
+                    if (opt == LinkOption.NOFOLLOW_LINKS) {
+                        noFollow = true;
+                        break;
+                    }
+                }
+            }
+            final boolean spoofSize = fakeOversized && real.equals(overrideTarget);
+            final boolean spoofLink = fakeSymlink && noFollow && real.equals(overrideTarget);
+            if (!spoofSize && !spoofLink) {
+                return attrs;
+            }
+            Object proxy = Proxy.newProxyInstance(
+                type.getClassLoader(),
+                new Class<?>[] { type },
+                new InvocationHandler() {
+                    @Override
+                    public Object invoke(Object p, Method method, Object[] args) throws Throwable {
+                        String name = method.getName();
+                        if (spoofSize && "size".equals(name)) {
+                            return Long.valueOf((long) TransformCache.MAX_ENTRY_BYTES + 1024L);
+                        }
+                        if (spoofLink && "isRegularFile".equals(name)) {
+                            return Boolean.FALSE;
+                        }
+                        if (spoofLink && "isSymbolicLink".equals(name)) {
+                            return Boolean.TRUE;
+                        }
+                        try {
+                            return method.invoke(attrs, args);
+                        } catch (InvocationTargetException e) {
+                            throw e.getTargetException();
+                        }
+                    }
+                });
+            return type.cast(proxy);
+        }
+
+        @Override
+        public Map<String, Object> readAttributes(Path path, String attributes, LinkOption... options)
+                throws IOException {
+            return base.readAttributes(unwrap(path), attributes, options);
+        }
+
+        @Override
+        public void setAttribute(Path path, String attribute, Object value, LinkOption... options)
+                throws IOException {
+            base.setAttribute(unwrap(path), attribute, value, options);
+        }
+    }
+
+    private static final class DenyMoveFileSystem extends FileSystem {
+        private final DenyMoveFileSystemProvider provider;
+        private final FileSystem base;
+
+        DenyMoveFileSystem(DenyMoveFileSystemProvider provider, FileSystem base) {
+            this.provider = provider;
+            this.base = base;
+        }
+
+        @Override
+        public FileSystemProvider provider() {
+            return provider;
+        }
+
+        @Override
+        public void close() throws IOException {
+            base.close();
+        }
+
+        @Override
+        public boolean isOpen() {
+            return base.isOpen();
+        }
+
+        @Override
+        public boolean isReadOnly() {
+            return base.isReadOnly();
+        }
+
+        @Override
+        public String getSeparator() {
+            return base.getSeparator();
+        }
+
+        @Override
+        public Iterable<Path> getRootDirectories() {
+            List<Path> out = new ArrayList<Path>();
+            for (Path r : base.getRootDirectories()) {
+                out.add(provider.wrap(r));
+            }
+            return out;
+        }
+
+        @Override
+        public Iterable<FileStore> getFileStores() {
+            return base.getFileStores();
+        }
+
+        @Override
+        public Set<String> supportedFileAttributeViews() {
+            return base.supportedFileAttributeViews();
+        }
+
+        @Override
+        public Path getPath(String first, String... more) {
+            return provider.wrap(base.getPath(first, more));
+        }
+
+        @Override
+        public PathMatcher getPathMatcher(String syntaxAndPattern) {
+            return base.getPathMatcher(syntaxAndPattern);
+        }
+
+        @Override
+        public UserPrincipalLookupService getUserPrincipalLookupService() {
+            return base.getUserPrincipalLookupService();
+        }
+
+        @Override
+        public WatchService newWatchService() throws IOException {
+            return base.newWatchService();
+        }
+    }
+
+    private static void testTransformCacheAccessDenied() throws Exception {
+        Path tmp = Files.createTempDirectory("marrow-tcache-deny-test");
+        try {
+            HostDiagRing diag = new HostDiagRing(HostDiagRing.DEFAULT_CAPACITY, 0L);
+            byte[] agentHash = Blake3.hash("agent-deny".getBytes(StandardCharsets.UTF_8));
+            byte[] mapHash = Blake3.hash("mappings-deny".getBytes(StandardCharsets.UTF_8));
+            byte[] orig = "orig-class".getBytes(StandardCharsets.UTF_8);
+            byte[] patched = "patched-class".getBytes(StandardCharsets.UTF_8);
+
+            Path realDir = tmp.resolve("cache");
+            DenyMoveFileSystemProvider provider = new DenyMoveFileSystemProvider(tmp.getFileSystem());
+            TransformCache cache = new TransformCache(provider.wrap(realDir), agentHash, mapHash, diag);
+
+            // Capture valid envelopes for "target" and "other" before denying moves.
+            check(cache.put("target", orig, patched), "seed valid target envelope");
+            check(cache.put("other", orig, patched), "seed valid other envelope");
+            Path realTarget = realDir.resolve(cache.entryPath("target", orig).getFileName().toString());
+            Path realOther = realDir.resolve(cache.entryPath("other", orig).getFileName().toString());
+            byte[] validTargetBytes = Files.readAllBytes(realTarget);
+            byte[] validOtherBytes = Files.readAllBytes(realOther);
+
+            provider.denyMove = true;
+            provider.overrideTarget = realTarget;
+
+            // 1. Valid existing entry with matching key and checksum -> returns true (concurrent write).
+            long hitsBefore = cache.hitCount();
+            long missesBefore = cache.missCount();
+            long evictsBefore = cache.evictionCount();
+            check(cache.put("target", orig, patched), "AccessDenied on valid existing entry returns true");
+            checkEq(hitsBefore, cache.hitCount(), "put AccessDenied does not increment hitCount");
+            checkEq(missesBefore, cache.missCount(), "put AccessDenied does not increment missCount");
+            checkEq(evictsBefore, cache.evictionCount(), "put AccessDenied does not increment evictionCount");
+            List<HostDiagRing.Entry> logs = diag.snapshot();
+            check(!logs.isEmpty() && "CACHE_WRITE_RACE".equals(logs.get(logs.size() - 1).code()),
+                "CACHE_WRITE_RACE logged for verified concurrent write");
+            checkNoTempFiles(realDir);
+
+            // 2. Truncated regular file -> returns false and leaves no temp file.
+            Files.write(realTarget, new byte[] { 1, 2, 3 });
+            check(!cache.put("target", orig, patched), "AccessDenied on truncated entry returns false");
+            logs = diag.snapshot();
+            check(!logs.isEmpty() && "CACHE_WRITE_ERROR".equals(logs.get(logs.size() - 1).code()),
+                "CACHE_WRITE_ERROR logged for truncated entry on AccessDenied");
+            checkNoTempFiles(realDir);
+            check(cache.get("target", orig) == null, "subsequent get misses on truncated entry");
+
+            // 3. Wrong-key valid file -> returns false.
+            Files.write(realTarget, validOtherBytes);
+            check(!cache.put("target", orig, patched), "AccessDenied on swapped-key entry returns false");
+            checkNoTempFiles(realDir);
+
+            // 4. Bad checksum (1-bit flip in trailer) and bad payload -> returns false.
+            byte[] badChecksum = validTargetBytes.clone();
+            badChecksum[badChecksum.length - 1] ^= 0x01;
+            Files.write(realTarget, badChecksum);
+            check(!cache.put("target", orig, patched), "AccessDenied on bad-checksum entry returns false");
+            checkNoTempFiles(realDir);
+
+            byte[] badPayload = validTargetBytes.clone();
+            badPayload[40] ^= 0x02;
+            Files.write(realTarget, badPayload);
+            check(!cache.put("target", orig, patched), "AccessDenied on bad-payload entry returns false");
+            checkNoTempFiles(realDir);
+
+            // 5. Bad magic and trailing garbage -> returns false.
+            byte[] badMagic = validTargetBytes.clone();
+            badMagic[0] ^= 0x01;
+            Files.write(realTarget, badMagic);
+            check(!cache.put("target", orig, patched), "AccessDenied on bad-magic entry returns false");
+            checkNoTempFiles(realDir);
+
+            byte[] trailing = Arrays.copyOf(validTargetBytes, validTargetBytes.length + 1);
+            Files.write(realTarget, trailing);
+            check(!cache.put("target", orig, patched), "AccessDenied on trailing-byte entry returns false");
+            checkNoTempFiles(realDir);
+
+            // 6. Oversized file -> rejected by size check before reading (denyRead proves no read).
+            Files.write(realTarget, validTargetBytes);
+            provider.fakeOversized = true;
+            provider.denyRead = true;
+            check(!cache.put("target", orig, patched), "AccessDenied on oversized entry returns false");
+            checkNoTempFiles(realDir);
+            provider.fakeOversized = false;
+            provider.denyRead = false;
+
+            // 7. Symlink pointing to valid file -> rejected by NOFOLLOW_LINKS regular-file check.
+            provider.fakeSymlink = true;
+            check(!cache.put("target", orig, patched), "AccessDenied on symlink entry returns false");
+            checkNoTempFiles(realDir);
+            provider.fakeSymlink = false;
+
+            // 8. Unreadable regular file -> returns false.
+            provider.denyRead = true;
+            check(!cache.put("target", orig, patched), "AccessDenied on unreadable entry returns false");
+            checkNoTempFiles(realDir);
+            provider.denyRead = false;
+
+            // 9. Directory in place of target -> returns false.
+            Files.deleteIfExists(realTarget);
+            Files.createDirectory(realTarget);
+            check(!cache.put("target", orig, patched), "AccessDenied on directory entry returns false");
+            checkNoTempFiles(realDir);
+            Files.delete(realTarget);
+
+            // 10. Missing target when move throws AccessDeniedException -> returns false.
+            check(!cache.put("target", orig, patched), "AccessDenied on missing entry returns false");
+            checkNoTempFiles(realDir);
+
+            // 11. Restore valid target and verify get succeeds cleanly.
+            Files.write(realTarget, validTargetBytes);
+            check(Arrays.equals(patched, cache.get("target", orig)), "valid entry still readable after tests");
         } finally {
             deleteTree(tmp);
         }

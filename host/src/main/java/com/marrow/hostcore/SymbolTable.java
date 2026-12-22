@@ -903,6 +903,8 @@ public final class SymbolTable {
                 if (i > 0 && d[off + i - 1] == SEP) {
                     return false;
                 }
+            } else if (b == '\0' || b == '\r' || b == '\n') {
+                return false;
             }
         }
         return seps == wantSeps;
