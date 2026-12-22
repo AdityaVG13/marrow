@@ -32,10 +32,16 @@ typedef void *msys_lib_t;
 #endif
 #endif
 
-#define MSYS_DYN_MAX_SLOTS 256
-#define MSYS_DYN_RETIRED_CAP 1024
-#define MSYS_DYN_PATH_CAP 1024
+#define MSYS_DYN_MAX_SLOTS 256u
+#define MSYS_DYN_RETIRED_CAP 1024u
+#define MSYS_DYN_PATH_CAP 1024u
 #define BMOD_OP_SHUTDOWN 2ULL
+
+_Static_assert(MSYS_DYN_MAX_SLOTS > 0u, "MSYS_DYN_MAX_SLOTS must be non-zero");
+_Static_assert(
+    MSYS_DYN_RETIRED_CAP > 0u && (MSYS_DYN_RETIRED_CAP & (MSYS_DYN_RETIRED_CAP - 1u)) == 0u,
+    "MSYS_DYN_RETIRED_CAP must be a non-zero power of two"
+);
 
 typedef int64_t (*bmod_entry_fn)(uint64_t op, uint64_t a0, uint64_t a1);
 typedef int32_t (*bmod_thread_enter_fn)(void);
@@ -71,10 +77,33 @@ static int msys_slice_to_path(char *dst, size_t cap, const uint8_t *src, size_t 
     return 1;
 }
 
+_Static_assert(sizeof(void *) == sizeof(bmod_entry_fn), "function pointer size mismatch");
+
 static void msys_park_handle(msys_lib_t h) {
     if (!h) return;
-    g_retired[g_retired_head % MSYS_DYN_RETIRED_CAP] = h;
-    g_retired_head++;
+    /* Keep the ring cursor strictly inside [0, MSYS_DYN_RETIRED_CAP) without
+     * relying on uint32_t wrap divisibility. When the ring wraps, evicted
+     * handles remain mapped in the OS loader table because BLD-001 forbids
+     * calling FreeLibrary on Windows Blood cdylibs. */
+    uint32_t idx = g_retired_head;
+    if (idx >= MSYS_DYN_RETIRED_CAP) idx = 0u;
+    g_retired[idx] = h;
+    g_retired_head = (idx + 1u) % MSYS_DYN_RETIRED_CAP;
+}
+
+static size_t msys_trim_trailing_sep(char *path) {
+    size_t len = strlen(path);
+#ifdef _WIN32
+    while (len > 1u && (path[len - 1u] == '\\' || path[len - 1u] == '/')) {
+        if (len == 3u && path[1] == ':') break;
+        path[--len] = '\0';
+    }
+#else
+    while (len > 1u && path[len - 1u] == '/') {
+        path[--len] = '\0';
+    }
+#endif
+    return len;
 }
 
 static void msys_write_trap(uint8_t *out, size_t out_len, const char *msg) {
@@ -88,8 +117,23 @@ static void msys_write_trap(uint8_t *out, size_t out_len, const char *msg) {
 
 #ifdef _WIN32
 static int msys_utf8_to_wide(const char *src, wchar_t *dst, int dst_cap) {
-    int n = MultiByteToWideChar(CP_UTF8, 0, src, -1, dst, dst_cap);
+    if (!src || !dst || dst_cap <= 0) return 0;
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, src, -1, dst, dst_cap);
     return n > 0 ? 1 : 0;
+}
+
+static int msys_is_stale_shadow_name_w(const wchar_t *name) {
+    if (!name) return 0;
+    const wchar_t *p = name;
+    if (wcsncmp(p, L"bmod_s", 6u) != 0) return 0;
+    p += 6u;
+    if (*p < L'0' || *p > L'9') return 0;
+    while (*p >= L'0' && *p <= L'9') p++;
+    if (p[0] != L'_' || p[1] != L'g') return 0;
+    p += 2u;
+    if (*p < L'0' || *p > L'9') return 0;
+    while (*p >= L'0' && *p <= L'9') p++;
+    return _wcsicmp(p, L"." MSYS_LIB_EXT) == 0;
 }
 #else
 static int msys_copy_file_posix(const char *src, const char *dst) {
@@ -124,40 +168,49 @@ static int msys_copy_file_posix(const char *src, const char *dst) {
     }
     close(in_fd);
     if (close(out_fd) != 0) ok = 0;
+    if (!ok) unlink(dst);
     return ok;
 }
 
 static int msys_is_stale_shadow_name(const char *name) {
-    size_t len = strlen(name);
-    const char *ext = "." MSYS_LIB_EXT;
-    size_t ext_len = strlen(ext);
-    if (len <= 8 + ext_len) return 0;
-    if (strncmp(name, "bmod_s", 6) != 0) return 0;
-    if (strstr(name + 6, "_g") == NULL) return 0;
-    if (strcmp(name + len - ext_len, ext) != 0) return 0;
-    return 1;
+    if (!name) return 0;
+    const char *p = name;
+    if (strncmp(p, "bmod_s", 6u) != 0) return 0;
+    p += 6u;
+    if (*p < '0' || *p > '9') return 0;
+    while (*p >= '0' && *p <= '9') p++;
+    if (p[0] != '_' || p[1] != 'g') return 0;
+    p += 2u;
+    if (*p < '0' || *p > '9') return 0;
+    while (*p >= '0' && *p <= '9') p++;
+    return strcmp(p, "." MSYS_LIB_EXT) == 0;
 }
 #endif
 
 void msys_dyn_sweep_stale(const uint8_t *shadow_dir, size_t dir_len) {
     char dir[MSYS_DYN_PATH_CAP];
     if (!msys_slice_to_path(dir, sizeof(dir), shadow_dir, dir_len)) return;
+    size_t dlen = msys_trim_trailing_sep(dir);
+    if (dlen == 0u) return;
 #ifdef _WIN32
+    const char *sep = (dir[dlen - 1u] == '\\' || dir[dlen - 1u] == '/') ? "" : "\\";
     char pattern[MSYS_DYN_PATH_CAP + 32];
-    int pn = snprintf(pattern, sizeof(pattern), "%s\\bmod_s*_g*." MSYS_LIB_EXT, dir);
+    int pn = snprintf(pattern, sizeof(pattern), "%s%sbmod_s*_g*." MSYS_LIB_EXT, dir, sep);
     if (pn <= 0 || (size_t)pn >= sizeof(pattern)) return;
     wchar_t pat_w[MSYS_DYN_PATH_CAP + 32];
     wchar_t dir_w[MSYS_DYN_PATH_CAP];
     if (!msys_utf8_to_wide(pattern, pat_w, (int)(sizeof(pat_w) / sizeof(pat_w[0])))) return;
     if (!msys_utf8_to_wide(dir, dir_w, (int)(sizeof(dir_w) / sizeof(dir_w[0])))) return;
+    const wchar_t *sep_w = (sep[0] == '\0') ? L"" : L"\\";
 
     WIN32_FIND_DATAW fd;
     HANDLE hf = FindFirstFileW(pat_w, &fd);
     if (hf == INVALID_HANDLE_VALUE) return;
     do {
-        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) continue;
+        if ((fd.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0) continue;
+        if (!msys_is_stale_shadow_name_w(fd.cFileName)) continue;
         wchar_t full[MSYS_DYN_PATH_CAP + 280];
-        int fn = swprintf(full, sizeof(full) / sizeof(full[0]), L"%ls\\%ls", dir_w, fd.cFileName);
+        int fn = swprintf(full, sizeof(full) / sizeof(full[0]), L"%ls%ls%ls", dir_w, sep_w, fd.cFileName);
         if (fn > 0 && (size_t)fn < sizeof(full) / sizeof(full[0])) {
             full[sizeof(full) / sizeof(full[0]) - 1] = L'\0';
             DeleteFileW(full);
@@ -165,15 +218,19 @@ void msys_dyn_sweep_stale(const uint8_t *shadow_dir, size_t dir_len) {
     } while (FindNextFileW(hf, &fd));
     FindClose(hf);
 #else
+    const char *sep = (dir[dlen - 1u] == '/') ? "" : "/";
     DIR *d = opendir(dir);
     if (!d) return;
     struct dirent *ent;
     while ((ent = readdir(d)) != NULL) {
         if (!msys_is_stale_shadow_name(ent->d_name)) continue;
         char full[MSYS_DYN_PATH_CAP + 280];
-        int fn = snprintf(full, sizeof(full), "%s/%s", dir, ent->d_name);
+        int fn = snprintf(full, sizeof(full), "%s%s%s", dir, sep, ent->d_name);
         if (fn > 0 && (size_t)fn < sizeof(full)) {
-            unlink(full);
+            struct stat st;
+            if (lstat(full, &st) == 0 && S_ISREG(st.st_mode)) {
+                unlink(full);
+            }
         }
     }
     closedir(d);
@@ -184,26 +241,23 @@ void msys_dyn_retire_slot(uint32_t slot) {
     if (slot >= MSYS_DYN_MAX_SLOTS) return;
     MsysDynSlot *s = &g_slots[slot];
     if (!s->loaded) return;
-    if (s->entry) {
-        if (s->thread_enter && g_tls_entered[slot] != s->token) {
-            s->thread_enter();
-            g_tls_entered[slot] = s->token;
+    /* Snapshot and clear slot before calling shutdown to prevent re-entrant double-retire. */
+    MsysDynSlot old = *s;
+    uint32_t saved_gen = s->gen;
+    memset(s, 0, sizeof(*s));
+    s->gen = saved_gen;
+    if (old.entry) {
+        if (old.thread_enter && g_tls_entered[slot] != old.token) {
+            old.thread_enter();
+            g_tls_entered[slot] = old.token;
         }
-        s->entry(BMOD_OP_SHUTDOWN, 0, 0);
+        old.entry(BMOD_OP_SHUTDOWN, 0, 0);
     }
-    if (s->thread_leave && g_tls_entered[slot] == s->token) {
-        s->thread_leave();
+    if (old.thread_leave && g_tls_entered[slot] == old.token) {
+        old.thread_leave();
     }
     g_tls_entered[slot] = 0;
-    msys_park_handle(s->handle);
-    s->loaded = 0;
-    s->token = 0;
-    s->handle = NULL;
-    s->entry = NULL;
-    s->thread_enter = NULL;
-    s->thread_leave = NULL;
-    s->last_trap = NULL;
-    s->last_trap_msg = NULL;
+    msys_park_handle(old.handle);
 }
 
 int32_t msys_dyn_load_slot(
@@ -216,6 +270,8 @@ int32_t msys_dyn_load_slot(
     char dir[MSYS_DYN_PATH_CAP];
     if (!msys_slice_to_path(src, sizeof(src), dll_path, dll_len)) return -1;
     if (!msys_slice_to_path(dir, sizeof(dir), shadow_dir, dir_len)) return -1;
+    size_t dlen = msys_trim_trailing_sep(dir);
+    if (dlen == 0u) return -1;
 
     uint32_t next_gen = g_slots[slot].gen + 1u;
     if (next_gen == 0) next_gen = 1u;
@@ -223,34 +279,42 @@ int32_t msys_dyn_load_slot(
     msys_lib_t handle = NULL;
 
 #ifdef _WIN32
-    int dn = snprintf(dst, sizeof(dst), "%s\\bmod_s%u_g%u." MSYS_LIB_EXT, dir, slot, next_gen);
+    const char *sep = (dir[dlen - 1u] == '\\' || dir[dlen - 1u] == '/') ? "" : "\\";
+    int dn = snprintf(dst, sizeof(dst), "%s%sbmod_s%u_g%u." MSYS_LIB_EXT, dir, sep, slot, next_gen);
     if (dn <= 0 || (size_t)dn >= sizeof(dst)) return -1;
     wchar_t src_w[MSYS_DYN_PATH_CAP];
     wchar_t dir_w[MSYS_DYN_PATH_CAP];
     wchar_t dst_w[MSYS_DYN_PATH_CAP + 64];
-    if (!msys_utf8_to_wide(src, src_w, MSYS_DYN_PATH_CAP) ||
-        !msys_utf8_to_wide(dir, dir_w, MSYS_DYN_PATH_CAP) ||
-        !msys_utf8_to_wide(dst, dst_w, MSYS_DYN_PATH_CAP + 64)) {
+    if (!msys_utf8_to_wide(src, src_w, (int)MSYS_DYN_PATH_CAP) ||
+        !msys_utf8_to_wide(dir, dir_w, (int)MSYS_DYN_PATH_CAP) ||
+        !msys_utf8_to_wide(dst, dst_w, (int)(MSYS_DYN_PATH_CAP + 64u))) {
         return -1;
     }
     CreateDirectoryW(dir_w, NULL);
     if (!CopyFileW(src_w, dst_w, FALSE)) return -2;
     handle = LoadLibraryW(dst_w);
-    if (!handle) return -3;
+    if (!handle) {
+        DeleteFileW(dst_w);
+        return -3;
+    }
 #define DYN_SYM(field, sym_name) do { \
-    void *_p = (void *)GetProcAddress(handle, sym_name); \
-    memcpy(&ns.field, &_p, sizeof(ns.field)); \
+    void *sym_ptr = (void *)GetProcAddress(handle, sym_name); \
+    memcpy(&ns.field, &sym_ptr, sizeof(ns.field)); \
 } while (0)
 #else
-    int dn = snprintf(dst, sizeof(dst), "%s/bmod_s%u_g%u." MSYS_LIB_EXT, dir, slot, next_gen);
+    const char *sep = (dir[dlen - 1u] == '/') ? "" : "/";
+    int dn = snprintf(dst, sizeof(dst), "%s%sbmod_s%u_g%u." MSYS_LIB_EXT, dir, sep, slot, next_gen);
     if (dn <= 0 || (size_t)dn >= sizeof(dst)) return -1;
     mkdir(dir, 0755);
     if (!msys_copy_file_posix(src, dst)) return -2;
     handle = dlopen(dst, RTLD_NOW | RTLD_LOCAL);
-    if (!handle) return -3;
+    if (!handle) {
+        unlink(dst);
+        return -3;
+    }
 #define DYN_SYM(field, sym_name) do { \
-    void *_p = dlsym(handle, sym_name); \
-    memcpy(&ns.field, &_p, sizeof(ns.field)); \
+    void *sym_ptr = dlsym(handle, sym_name); \
+    memcpy(&ns.field, &sym_ptr, sizeof(ns.field)); \
 } while (0)
 #endif
 

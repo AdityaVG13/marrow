@@ -46,8 +46,8 @@ function CommandStrip({ command }: { command: string }) {
 }
 
 function CompareStage({ demo }: { demo: DemoSpec }) {
-  const before: DemoPane = demo.before ?? { label: "Before", pending: true };
-  const after: DemoPane = demo.after ?? { label: "After", pending: true };
+  const before: DemoPane = demo.before ?? { label: "Before" };
+  const after: DemoPane = demo.after ?? { label: "After" };
   const beforeSrc = resolveSrc(before);
   const afterSrc = resolveSrc(after);
   const isPending = Boolean(demo.pending || before.pending || after.pending || !beforeSrc || !afterSrc);

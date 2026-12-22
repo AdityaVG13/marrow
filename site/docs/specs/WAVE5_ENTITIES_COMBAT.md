@@ -10,20 +10,20 @@
 Legacy mod loaders turn every mob, projectile, modular tool, enchantment, potion, and loot rule into Java class hierarchies, `SynchedEntityData` reflection keys, per-tick `DataComponentMap` / `NBTTagCompound` clones, and Mixin priority roulette. Marrow collapses all nine subsystems into **four orthogonal primitives**:
 
 1. **Five fixed Java proxy classes (`MarrowProxyEntity`, `MarrowProxyProjectile`, `MarrowProxyItem`, `MarrowProxyArmor`, `MarrowProxyEffect`):** Zero per-content Java subclasses; `.clot` `SECT_BIN_TABLES` drives cross-version registration at boot.
-2. **100% SoA `EntityWorld` + bytecode `AiBrain` in `packages/game/sim`:** Generational `EntityId(u64)` handles, flat intrusive mount trees, dirty-bit batched `CMD_ENTITY_SYNC`, and zero-allocation utility/behavior-tree ticking.
+2. **100% SoA `EntityWorld` + bytecode `AiBrain` in `packages/game/ai`** *(originally drafted in retired `packages/game/sim`)*: Generational `EntityId(u64)` handles, flat intrusive mount trees, dirty-bit batched `CMD_ENTITY_SYNC`, and zero-allocation utility/behavior-tree ticking.
 3. **Two-plane `MetaStore` item state (`meta_id: u32` + `aux_val: u64`):** Content-addressed immutable part/module archetypes (`O(1)` Tinkers'/MekaSuit stat & trait lookup) separated from high-frequency mutable scalars (FE energy, heat, charge, durability).
 4. **Virtual `.clot` datapack synthesis (`1.21.1` / `26.1.2`) + direct registry synthesis (`1.7.10`):** One declarative Blood table compiles AOT during `marrow fuse` into both compact binary runtime tables (`SECT_BIN_TABLES`) and `1.21+` registry JSONs (`SECT_ASSET_VFS`), requiring zero `MappedRegistry` unfreezing reflection.
 
 ---
 
-## 1. Entities: One Java Proxy, 100% SoA in Blood (`packages/game/sim/entity.blood`)
+## 1. Entities: One Java Proxy, 100% SoA in Blood (`packages/game/ai/world.blood`)
 
 ### 1.1 Generational `EntityId(u64)` & Declarative `EntityDef` (`MENT` `0x544E454D`)
 
 `EntityId.bits` packs `[bit 63: is_vanilla_bridge | bits 32..62: 31-bit generation | bits 0..31: dense SoA slot]`. Despawning increments `gen[slot]` and pushes `slot` onto a flat free-list; stale handles fail `is_alive` in one `u64` comparison (`0` ABA bugs). Vanilla entities and players lazily receive bridged slots (`bit 63 = 1`) mapped via an open-addressed `mc_entity_id: i32 <-> slot: u32` table.
 
 ```blood
-namespace sim
+namespace ai
 
 /// Null entity sentinel (`slot = 0xFFFFFFFF`, `gen = 0`).
 pub const ENTITY_NONE: EntityId = EntityId { bits: 0x0000_0000_FFFF_FFFFu64 }
@@ -133,7 +133,7 @@ pub struct EntityDef {
 ### 2.1 Declarative `ItemDef`, `ToolStats` & `ArmorStats` (`MITM` `0x4D54494D`)
 
 ```blood
-namespace sim
+namespace combat
 
 /// `ItemDef.flags` bits controlling dynamic combat, mining, HUD bars, and locomotion.
 pub const ITEM_MODULAR_META: u32 = 1u32 << 0u32
@@ -219,7 +219,7 @@ Every item stack crosses the boundary as `@repr(C) @derive(Copy, Eq) pub struct 
 
 ## 3. Enchantments, Status Effects & Damage Types (`MENC`, `MEFF`, `MDMG`)
 
-| Table Magic | Blood Declarative Record (`packages/game/sim`) | `1.7.10` Host Mapping | `1.21.1` & `26.1.2` Host Mapping |
+| Table Magic | Blood Declarative Record (`packages/game/content`) | `1.7.10` Host Mapping | `1.21.1` & `26.1.2` Host Mapping |
 |---|---|---|---|
 | **`MENC`** (`0x434E454D`) | `EnchantmentDef { id_hash: u64, max_lvl: u8, weight: u8, min_cost: u8, span_cost: u8, slots_mask: u8, item_tag: u32, excl_group: u16, flags: u16, bonus_kind: u8, bonus_per_lvl: f32 }` | Allocates free slot in `Enchantment.enchantmentsList[0..255]` via one `MarrowProxyEnchantment(enchIdx)`. | `marrow fuse` emits `data/<ns>/enchantment/<id>.json` + vanilla table/curse tags into `.clot` `SECT_ASSET_VFS` virtual datapack; Blood executes `on_enchant_hit`/`mine`. |
 | **`MEFF`** (`0x4646454D`) | `EffectDef { id_hash: u64, icon_hash: u64, rgb: u32, tick_interval: u16, category: u8, flags: u8, mods: [AttrModSpec; 4] }` + optional `PotionRecipeDef` | Expands `Potion.potionTypes` if `< 256`; binds one `MarrowProxyEffect` drawing `icon_hash` from `SECT_TEX_ATLAS`. | Registers `MarrowProxyEffect` in `BuiltInRegistries.MOB_EFFECT` + `PotionBrewing`; `EFF_PERSIST_DEATH` keeps radiation/curses across respawn in `EntityWorld`. |
@@ -229,8 +229,8 @@ Every item stack crosses the boundary as `@repr(C) @derive(Copy, Eq) pub struct 
 
 ## 4. Loot Tables, Non-Invasive Loot Modifiers, Advancements & Stats (`MLOT`, `MADV`)
 
-1. **Zero-Allocation `LootTableDef` & `HOOK_LOOT_MODIFY` (`packages/game/sim/loot.blood`):**
-   - `MLOT` compiles weighted `LootPool`s, `LootEntry`s, fixed-point `Q16` conditions (`SURVIVES_EXPLOSION`, `SILK_TOUCH`, `NO_SILK_TOUCH`, `KILLED_BY_PLAYER`, `RANDOM_CHANCE`, `LOOTING_CHANCE`, `MATCH_TOOL_TAG`), and functions (`ORE_FORTUNE`, `UNIFORM_FORTUNE`, `LOOTING_BONUS`, `FURNACE_SMELT` via `O(1)` `sim` recipe LUT, `COPY_META` for wrenchable energy/fluid blocks) into flat binary arrays.
+1. **Zero-Allocation `LootTableDef` & `HOOK_LOOT_MODIFY` (`packages/game/content/loot.blood`):**
+   - `MLOT` compiles weighted `LootPool`s, `LootEntry`s, fixed-point `Q16` conditions (`SURVIVES_EXPLOSION`, `SILK_TOUCH`, `NO_SILK_TOUCH`, `KILLED_BY_PLAYER`, `RANDOM_CHANCE`, `LOOTING_CHANCE`, `MATCH_TOOL_TAG`), and functions (`ORE_FORTUNE`, `UNIFORM_FORTUNE`, `LOOTING_BONUS`, `FURNACE_SMELT` via `O(1)` `craft.RecipeIndex` LUT (`packages/game/craft`), `COPY_META` for wrenchable energy/fluid blocks) into flat binary arrays.
    - **Replacing NeoForge GLM without Reflection:** Declarative cross-mod injections compile as static `LootInjectorDef` rows (`target_table_hash: u64`, `cond_mask: u32`, `entry: LootEntry`) merged in `SECT_TOPO_ORDER` at `marrow fuse` time (`0` runtime JSON codecs!). Dynamic procedural modifiers subscribe `HOOK_LOOT_MODIFY`, mutating a fixed 32-slot `LootDropBuf` (`512 B`, `@budget(max_heap_allocs: 0)`) in `HostFrame` `0x540` across `1.7.10` (`HarvestDropsEvent` / `LivingDropsEvent`), `1.21.1`, and `26.1.2` (`LootTable.getRandomItemsRaw` tail hook).
 2. **`AdvancementDef` DAG & `StatDef` (`MADV` `0x5644414D`):**
    - `AdvancementDef { id_hash: u64, parent_hash: u64, icon_item: u16, icon_meta: u32, frame: u8, flags: u8, reward_xp: u16, reward_loot: u32, criteria_off: u32, criteria_len: u8 }`. `marrow check` validates an acyclic parent DAG across all mods in the pack.
@@ -250,64 +250,64 @@ namespace marrow
 /// Live entity, combat, status-effect, mount, and player-equipment runtime service.
 pub service World {
     /// Spawns archetype `type_hash` at `pos` in `dim` with `meta_id` and returns its generational `EntityId`.
-    fn spawn(type_hash: u64, dim: i32, pos: Vec3d, yaw: f32, meta_id: u32) -> sim.EntityId
+    fn spawn(type_hash: u64, dim: i32, pos: Vec3d, yaw: f32, meta_id: u32) -> ai.EntityId
     /// Despawns `id` if alive and increments its slot generation counter; returns `true` if removed.
-    fn despawn(id: sim.EntityId) -> bool
+    fn despawn(id: ai.EntityId) -> bool
     /// Returns `true` when `id` refers to a live, non-recycled entity slot.
-    fn is_alive(id: sim.EntityId) -> bool
+    fn is_alive(id: ai.EntityId) -> bool
     /// Returns world-space position of `id`, or `(0, 0, 0)` if stale.
-    fn entity_pos(id: sim.EntityId) -> Vec3d
+    fn entity_pos(id: ai.EntityId) -> Vec3d
     /// Sets world-space position and velocity of `id` and marks `DIRTY_POS | DIRTY_VEL`.
-    fn set_kinematics(id: sim.EntityId, pos: Vec3d, vel_x: f32, vel_y: f32, vel_z: f32)
+    fn set_kinematics(id: ai.EntityId, pos: Vec3d, vel_x: f32, vel_y: f32, vel_z: f32)
     /// Writes up to `out.len()` live entities intersecting AABB `[min_p, max_p]` in `dim`; returns count written.
-    fn query_aabb(dim: i32, min_p: Vec3d, max_p: Vec3d, mut out: [sim.EntityId]) -> u32
+    fn query_aabb(dim: i32, min_p: Vec3d, max_p: Vec3d, mut out: [ai.EntityId]) -> u32
     /// Casts a segment from `origin` along `dir` up to `max_dist`, returning hit `(EntityId, hit_pos)` if any.
-    fn raycast_entity(dim: i32, origin: Vec3d, dir: Vec3d, max_dist: f32, ignore: sim.EntityId) -> Option<(sim.EntityId, Vec3d)>
+    fn raycast_entity(dim: i32, origin: Vec3d, dir: Vec3d, max_dist: f32, ignore: ai.EntityId) -> Option<(ai.EntityId, Vec3d)>
     /// Returns `(current_hp, effective_max_hp)` for `id`.
-    fn entity_hp(id: sim.EntityId) -> (f32, f32)
+    fn entity_hp(id: ai.EntityId) -> (f32, f32)
     /// Applies `amount` damage of `dmg_type_hash` from `attacker` to `target` through the 5-stage `DamagePipeline`.
-    fn damage(target: sim.EntityId, dmg_type_hash: u64, amount: f32, attacker: sim.EntityId) -> f32
+    fn damage(target: ai.EntityId, dmg_type_hash: u64, amount: f32, attacker: ai.EntityId) -> f32
     /// Applies or refreshes status effect `effect_hash` (`amplifier`, `duration_ticks`) on `target`.
-    fn apply_effect(target: sim.EntityId, effect_hash: u64, amplifier: u8, duration_ticks: u32)
+    fn apply_effect(target: ai.EntityId, effect_hash: u64, amplifier: u8, duration_ticks: u32)
     /// Removes status effect `effect_hash` from `target`; returns `true` if present.
-    fn clear_effect(target: sim.EntityId, effect_hash: u64) -> bool
+    fn clear_effect(target: ai.EntityId, effect_hash: u64) -> bool
     /// Mounts `rider` onto `vehicle` at `seat_idx`; returns `true` if accepted.
-    fn mount(rider: sim.EntityId, vehicle: sim.EntityId, seat_idx: u8) -> bool
+    fn mount(rider: ai.EntityId, vehicle: ai.EntityId, seat_idx: u8) -> bool
     /// Dismounts `rider` from its current vehicle.
-    fn dismount(rider: sim.EntityId)
+    fn dismount(rider: ai.EntityId)
     /// Binds tameable entity `pet` to player `owner` and sets `sitting` order.
-    fn set_tame(pet: sim.EntityId, owner: sim.EntityId, sitting: bool)
+    fn set_tame(pet: ai.EntityId, owner: ai.EntityId, sitting: bool)
     /// Reads equipped `StackHandle` in `slot` (`0=mainhand, 1=offhand, 2..5=head..feet`) for `entity`.
-    fn equipped_stack(entity: sim.EntityId, slot: u8) -> sim.StackHandle
+    fn equipped_stack(entity: ai.EntityId, slot: u8) -> StackHandle
     /// Atomically updates `meta_id` and `aux_val` (energy/durability/charge) on `entity` equipment `slot`.
-    fn set_equipped_state(entity: sim.EntityId, slot: u8, meta_id: u32, aux_val: u64)
+    fn set_equipped_state(entity: ai.EntityId, slot: u8, meta_id: u32, aux_val: u64)
     /// Sets locomotion overrides (`flags`, `fly_speed`, `walk_mult`, `step_h`, `thrust`) for `player`.
-    fn set_movement(player: sim.EntityId, flags: u32, fly_speed: f32, walk_mult: f32, step_h: f32, thrust_x: f32, thrust_y: f32, thrust_z: f32)
+    fn set_movement(player: ai.EntityId, flags: u32, fly_speed: f32, walk_mult: f32, step_h: f32, thrust_x: f32, thrust_y: f32, thrust_z: f32)
 }
 
 /// Declarative registry queries, `MetaStore` modular item interning, loot evaluation, and progression service.
 pub service Data {
     /// Interns sorted modular `[MetaKV]` part/upgrade entries in `MetaStore` and returns stable `meta_id`.
-    fn intern_meta(entries: [sim.MetaKV], bar_rgb: u32) -> u32
+    fn intern_meta(entries: [resource.MetaKV], bar_rgb: u32) -> u32
     /// Looks up `key` inside interned `meta_id` in `O(log K)`, returning `.Some(val)` if present.
     fn meta_get(meta_id: u32, key: u16) -> Option<u64>
     /// Returns `true` if `entry_hash` belongs to `tag_hash` in `.clot` `SECT_BIN_TABLES`.
     fn has_tag(tag_hash: u64, entry_hash: u64) -> bool
     /// Returns effective level of enchantment `ench_hash` on `stack` (`0` if absent).
-    fn ench_level(stack: sim.StackHandle, ench_hash: u64) -> u8
+    fn ench_level(stack: StackHandle, ench_hash: u64) -> u8
     /// Evaluates `table_hash` with `(seed, looting, fortune, silk)` into `out_drops` and returns drop count.
-    fn roll_loot(table_hash: u64, seed: u64, looting: u8, fortune: u8, silk: bool, mut out_drops: [sim.StackHandle]) -> u32
+    fn roll_loot(table_hash: u64, seed: u64, looting: u8, fortune: u8, silk: bool, mut out_drops: [StackHandle]) -> u32
     /// Grants criterion `crit_idx` of advancement `adv_hash` to `player`.
-    fn grant_criterion(player: sim.EntityId, adv_hash: u64, crit_idx: u8)
+    fn grant_criterion(player: ai.EntityId, adv_hash: u64, crit_idx: u8)
     /// Increments custom statistic `stat_hash` for `player` by `delta`.
-    fn add_stat(player: sim.EntityId, stat_hash: u64, delta: u32)
+    fn add_stat(player: ai.EntityId, stat_hash: u64, delta: u32)
 }
 ```
 
 ### 5.2 `packages/core/wire`, `host` & `packages/agent/agent` Delta Matrix
 
 - **`packages/core/wire` Constants (Zero C ABI Expansion; `HOST_FRAME_BYTES` Stays `4,096 B`):**
-  - *Hook bits (`24..28`, leaving `19..23` clean for `BLK-004` Block/Container lifecycle):* `HOOK_ENTITY_TICK = 1u64 << 24u64`, `HOOK_COMBAT_DAMAGE = 1u64 << 25u64`, `HOOK_ITEM_ACTION = 1u64 << 26u64`, `HOOK_EFFECT_TICK = 1u64 << 27u64`, `HOOK_LOOT_MODIFY = 1u64 << 28u64` (bump `pack.HOOK_TABLE_COUNT` from `20` to `32`).
+  - *Canonical hook bits (`33..37`, per `WAVE5_MASTER_ABI.md` Section 2.1 and `packages/core/manifest/caps.blood`):* `HOOK_ENTITY_TICK = 1u64 << 33u64`, `HOOK_COMBAT_DAMAGE = 1u64 << 34u64`, `HOOK_ITEM_ACTION = 1u64 << 35u64`, `HOOK_EFFECT_TICK = 1u64 << 36u64`, `HOOK_LOOT_MODIFY = 1u64 << 37u64` (`pack.HOOK_TABLE_COUNT = 64`, `caps.HOOK_COUNT = 40`). *(Replaces obsolete pre-master-ABI draft bits `24..28` and count `32`; bits `24..28` now belong to chunk/world lifecycle, instanced render, and `HOOK_CHUNK_NOISE`.)*
   - *Output flags & `HostFrame` previously-unused pad offsets:* `OUT_MOVEMENT_OVERRIDE = 1u32 << 7u32`, `OUT_BREAK_SPEED_OVERRIDE = 1u32 << 8u32`; `HF_OUT_MOVE_BLOCK = 0x388u64` (`40 B`), `HF_OUT_BREAK_SPEED = 0x3B0u64` (`4 B`), `HF_HELD_STACK = 0x3B4u64` (`16 B`), `HF_COMBAT_LOOT_MAILBOX = 0x540u64` (`192 B` synchronous exchange for `HOOK_COMBAT_DAMAGE`, `HOOK_ITEM_ACTION`, and `HOOK_LOOT_MODIFY`).
   - *`EventRing` (`16..23`):* `EV_ENTITY_SPAWN = 16u16`, `EV_ENTITY_DESPAWN = 17u16`, `EV_ENTITY_INTERACT = 18u16`, `EV_ENTITY_ATTACK = 19u16`, `EV_ENTITY_DAMAGE = 20u16`, `EV_ITEM_USE = 21u16`, `EV_ITEM_MINE = 22u16`, `EV_LOOT_ROLL = 23u16`.
   - *`CmdRing` (`16..23`):* `CMD_ENTITY_SPAWN = 16u16`, `CMD_ENTITY_DESPAWN = 17u16`, `CMD_ENTITY_SYNC = 18u16`, `CMD_APPLY_DAMAGE = 19u16`, `CMD_EFFECT_SYNC = 20u16`, `CMD_STACK_MUTATE = 21u16`, `CMD_GRANT_ADVANCEMENT = 22u16`, `CMD_ADD_STAT = 23u16`.
@@ -335,9 +335,9 @@ pub service Data {
 
 | Track | Exclusive File Ownership | Scope & `@budget(max_heap_allocs: 0)` Unit/Property Acceptance Criteria |
 |---|---|---|
-| **W6-A (`wire` + `pack` + `manifest`)** | `packages/core/wire/lib.blood`, `packages/core/pack/lib.blood`, `packages/core/manifest/caps.blood`, `packages/core/manifest/codegen.blood` | Add `HOOK_*` (`24..28`), `EV_*`/`CMD_*` (`16..23`), `OUT_*` (`7..8`), `HF_COMBAT_LOOT_MAILBOX`, `QUERY_BIN_TABLE`, and `HOOK_TABLE_COUNT = 32`. Gate: round-trip codec property tests + `0`-alloc `CmdRing` `CMD_ENTITY_SYNC` batching test. |
-| **W6-B (`sim` Entities & AI VM)** | `packages/game/sim/entity.blood`, `packages/game/sim/ai_vm.blood`, `packages/game/sim/entity_test.blood` | `EntityDef` (`MENT`), generational `EntityId`, `EntityWorld` SoA, `AiBrain` VM, swept projectiles, intrusive multi-seat mounts, breeding/taming, and 2-level dirty sync packer. Gate: `0`-alloc tick of `2,000` mobs + `4,000` projectiles in `< 500 µs`; generation-wrap ABA fuzz test (`50,000` spawn/despawn ops). |
-| **W6-C (`sim` Gear, `MetaStore`, Combat & Loot)** | `packages/game/sim/meta.blood`, `packages/game/sim/combat.blood`, `packages/game/sim/loot.blood`, `packages/game/sim/combat_test.blood` | `MITM`/`MENC`/`MEFF`/`MDMG`/`MLOT`/`MADV` codecs, CSR `MetaStore` interner, 5-stage `DamagePipeline`, `LootTableDef` evaluator + topo-ordered `LootDropBuf` modifiers, and advancement DAG validator. Gate: `0`-alloc damage/loot fuzz (`10,000` hits verifying exact energy conservation `pre_fe - post_fe == absorbed * fe_per_dmg` and Fortune/Looting monotonicity). |
+| **W6-A (`wire` + `pack` + `manifest`)** | `packages/core/wire/lib.blood`, `packages/core/pack/lib.blood`, `packages/core/manifest/caps.blood`, `packages/core/manifest/codegen.blood` | Add `HOOK_*` (`33..37` canonical per `WAVE5_MASTER_ABI.md`; draft `24..28` obsolete), `EV_*`/`CMD_*` (`16..23`), `OUT_*` (`7..8`), `HF_COMBAT_LOOT_MAILBOX`, `QUERY_BIN_TABLE`, and `HOOK_TABLE_COUNT = 64` (draft `32` obsolete). Gate: round-trip codec property tests + `0`-alloc `CmdRing` `CMD_ENTITY_SYNC` batching test. |
+| **W6-B (`ai` Entities & AI VM)** | `packages/game/ai/{world,goals,physics,tests}.blood` *(replaces retired `packages/game/sim/`)* | `EntityDef` (`MENT`), generational `EntityId`, `EntityWorld` SoA, `AiBrain` VM, swept projectiles, intrusive multi-seat mounts, breeding/taming, and 2-level dirty sync packer. Gate: `0`-alloc tick of `2,000` mobs + `4,000` projectiles in `< 500 µs`; generation-wrap ABA fuzz test (`50,000` spawn/despawn ops). |
+| **W6-C (`resource`/`combat`/`content` Gear, `MetaStore`, Combat & Loot)** | `packages/game/resource/meta.blood`, `packages/game/combat/`, `packages/game/content/loot.blood` *(replaces retired `packages/game/sim/`)* | `MITM`/`MENC`/`MEFF`/`MDMG`/`MLOT`/`MADV` codecs, CSR `MetaStore` interner, 5-stage `DamagePipeline`, `LootTableDef` evaluator + topo-ordered `LootDropBuf` modifiers, and advancement DAG validator. Gate: `0`-alloc damage/loot fuzz (`10,000` hits verifying exact energy conservation `pre_fe - post_fe == absorbed * fe_per_dmg` and Fortune/Looting monotonicity). |
 | **W6-D (`sdk` + `runtime` + `cli` + `agent`)** | `packages/sdk/world_data.blood`, `packages/sdk/sim_host.blood`, `packages/runtime/combat_bridge.blood`, `cli/cmd_fuse_inspect.blood`, `packages/agent/agent/lib.blood` | `World` + `Data` SDK services, deterministic `< 10 ms` `SimHost` implementations, `marrow fuse` `1.21+` `SECT_ASSET_VFS` JSON synthesizer (`enchantment`, `damage_type`, `loot_table`, `advancement`), and 6 `POST /act` combat/entity verbs. Gate: full `SimHost` boss + Tinkers' hammer + MekaSuit shield test + `/act` HTTP parser tests (`401`/`403` preserved). |
 | **W6-E (`host` Cross-Version Java Proxies)** | `host/agent/com/marrow/host/ProxyContentBridge.java`, `ClotPackResources.java`, `Legacy1710ContentAdapter.java`, `AdapterRegistry.java`, `HostAbi.java` | 5 Java proxy classes, zero-FFM inventory dual-bar renderer, `ClotPackResources` (`1.21.1`/`26.1.2`), `1.7.10` `EntityRegistry`/`Potion`/`AchievementPage` bridge, and `HF_COMBAT_LOOT_MAILBOX` wiring (`<= 350` new Java LOC). Gate: `HostSelfTest` + clean `--release` builds. |
 | **W6-F (Showcase Mod & Live 3-Version E2E + Golden Keyframes)** | `mods/arsenal/**`, `tests/e2e/**` | Reference combat/entity mod (`arsenal`: custom ranged+mount sentinel mob, modular 3x3 autosmelt hammer, energy-shield chestplate + jetpack, bleed/radiation effects, custom enchant, loot injector, advancement tree) + automated `marrow e2e` suite across **`1.7.10`**, **`1.21.1`**, and **`26.1.2`**. |

@@ -36,7 +36,7 @@ At pinned SHA `f13c8fb2a3e1b0fe7208c3cb4ec535b566376429` (`8,700` git tree entri
 | Block & Item Models (`models/`) | `1,134` | `183,104 B` | **IMPORT** via pure-Blood model baker into `.clot` mesh/UV tables. |
 | Blockstates (`blockstates/`) | `828` | `132,166 B` | **IMPORT** canonical variant mappings; **SKIP** `714` generated `athena/*.json` (`342.6 KB`) in favor of Blood 47-tile CTM bitmask LUT. |
 | Recipes (`data/**/recipe/`) | `1,249` | `~665,000 B` | **COMPILE** (`1,238` `enderio` + `11` `enderio-modded-conduits`) into static Blood recipe tables (`995` advancement JSONs omitted). |
-| Loot Tables, Tags & Souls | `813` + `194` + `91` | `~494,000 B` | **COMPILE** block drops, alloy/capacitor tags, and `91` `eio_soul` mob definitions into flat `sim` tables. |
+| Loot Tables, Tags & Souls | `813` + `194` + `91` | `~494,000 B` | **COMPILE** block drops, alloy/capacitor tags, and `91` `eio_soul` mob definitions into flat `content` / `craft` binary tables (`packages/game/content`, `packages/game/craft`). |
 | Sounds (`sounds/` + `sounds.json`) | `5` + `1` | `574,984 B` | **HARD EXCLUDE all 5 `.ogg` files** (`tumble`, `slice`, `grind`, `burn`, `gurgle`) due to `CC BY-NC 3.0` ambiguity; synthesize clean-room CC0 PCM/OGG waveforms in Blood. |
 | Localization (`lang/`, `crowdin.yml`) | `70` (`35`x`2`) | `1,423,301 B` | **HARD EXCLUDE `68` non-`en_us` Crowdin files** (no translator CC0 CLA); emit `620` canonical `en_us` strings from Blood registry constants. |
 
@@ -98,7 +98,10 @@ Package {
     unloaded: ["mods/enderio/marrow.blood"]
     deps: [
         Dep { name: "marrow", caps: [] },
-        Dep { name: "sim", caps: [] },
+        Dep { name: "graph", caps: [] },
+        Dep { name: "resource", caps: [] },
+        Dep { name: "craft", caps: [] },
+        Dep { name: "text", caps: [] },
         Dep { name: "wire", caps: [] },
         Dep { name: "math", caps: [] },
         Dep { name: "ui", caps: [] },
@@ -174,7 +177,7 @@ pub struct ConduitBundle {
 pub struct FaceConduitEndpoint {
     /// Owning `ConduitBundle` index (`4 B`, offset `0`).
     pub bundle_idx: u32
-    /// Target machine/inventory handle in `MachineWorld` or host capability table (`4 B`, offset `4`).
+    /// Target machine/inventory handle in `mods/enderio` `MachinePool` / `resource.Inventory` or host storage table (`4 B`, offset `4`).
     pub target_node: u32
     /// Signed insert priority (`-9999..9999`) for deterministic CSR channel ordering (`2 B`, offset `8`).
     pub priority: i16

@@ -62,14 +62,14 @@ pub struct BlockDef {
 
 ### 2.2 `SECT_RECIPE_GRAPH` (`11`) - Magic `"MRCP"` (`0x5043524D`, `ver = 2`)
 
-Extends `sim`'s `MRCP` format (`v1` functions preserved untouched) into a unified multi-resource recipe DAG powering vanilla crafting, Mekanism PRC/Infuser, Ender IO chanced Sag Mill, Refined Storage autocrafting, and JEI `< 0.5 ms` cold start:
+Extends the Wave-1 `MRCP` format (originally in retired `packages/game/sim`; now in `packages/game/craft`) into a unified multi-resource recipe DAG powering vanilla crafting, Mekanism PRC/Infuser, Ender IO chanced Sag Mill, Refined Storage autocrafting, and JEI `< 0.5 ms` cold start:
 
 - **Header (`64 B`):** `magic`, `ver = 2`, `recipe_n`, `ing_n`, `out_n`, `unique_key_n`, plus 64-byte-aligned sub-offsets to `recipes`, `ing_slots`, `out_slots`, `csr_by_output`, `csr_by_input`, and `trigram_blob`.
 - **`RecipeNode` (`32 B`):** `cat_hash: u64` (e.g. `xxh64("mekanism:prc", 0)`), `recipe_id: u32`, `ing_off: u32`, `out_off: u32`, `duration_ticks: u32`, `priority: i32`, `ing_len: u8`, `out_len: u8`, `grid_wh: u8` (`w:4 | h:4`, `0` = machine/shapeless), `flags: u8`.
 - **`IngredientSlot` (`16 B`):** `amount: i64`, `key32_or_tag_idx: u32`, `consume_prob_q8: u16` (`256` = 100%, `0` = catalyst), `is_tag: u8`, `slot_idx: u8`. *(Items, Fluids, Chemicals, Energy, and Heat all use `IngredientSlot`: zero per-domain recipe schemas!)*
 - **`OutputSlot` (`16 B`):** `amount: i64`, `kind_id32: u32` (`kind:4 | def_id:28`), `chance_q16: u16` (`65535` = 100%), `slot_idx: u8`, `flags: u8`.
 - **Tag-Expanded Reverse CSR (`csr_by_output`, `csr_by_input`):** Sorted `key32: [u32]` -> CSR `offsets: [u32]` + `recipe_ids: [u32]` giving `O(1)` slice lookup for JEI `R` ("craft X"), JEI `U` ("uses of X"), and RS crafting tree expansion.
-- **Frozen `TrigramIndex`:** Direct serialized image of `sim.TrigramIndex` over localized names + `@modid` + `#tag` tokens (`< 50 µs` zero-alloc substring query).
+- **Frozen `TrigramIndex`:** Direct serialized image of `text.TrigramIndex` (`packages/core/text`) over localized names + `@modid` + `#tag` tokens (`< 50 µs` zero-alloc substring query).
 
 ### 2.3 `SECT_MODELS_PACK` (`12`) & `SECT_LOCALIZATION` (`13`)
 
@@ -82,16 +82,16 @@ Extends `sim`'s `MRCP` format (`v1` functions preserved untouched) into a unifie
 
 ---
 
-## 3. Zero-Parcel Cross-Mod Resource Interop & Spatial Persistence (`packages/game/sim`)
+## 3. Zero-Parcel Cross-Mod Resource Interop & Spatial Persistence
 
-### 3.1 Package Placement Decision (Strict DAG: Extend Tier 0 `packages/game/sim`, Zero New Packages)
+### 3.1 Package Placement Decision *(Superseded: `packages/game/sim` Retired, `BLK-012`)*
 
 | Option | Simplicity | Progressive Disclosure | Co-located Controls | Fewest Primitives | Hierarchy & DAG | Verdict |
 |---|---|---|---|---|---|---|
-| **A. Extend Tier 0 `packages/game/sim`** (`resource.blood`, `spatial.blood`, `storage.blood`, `persist.blood`) | ✅ | ✅ | ✅ | ✅ | ✅ (`Tier 0`, `caps: []`) | **Winner** |
+| **A. Original draft: extend Tier 0 `packages/game/sim`** (`resource.blood`, `spatial.blood`, `storage.blood`, `persist.blood`) | ✅ | ✅ | ✅ | ✅ | ✅ (`Tier 0`, `caps: []`) | **Superseded (`BLK-012`)** |
 | **B. New Tier 1.5 `packages/game/world` package** | ❌ | ❌ | ❌ | ❌ | ❌ (Violates `Tier(dep) < Tier(sdk)`) | Rejected |
 
-**Justification:** `packages/sdk` (`Tier 1`) depends on `[wire, math, sim]`, `cli` (`marrow fuse`) and `packages/runtime` depend on `sim`, and Tier 0 forbids horizontal intra-tier edges. Extending Tier 0 `packages/game/sim` (`caps: []`) lets `Sim`, `SimHost`, `marrow fuse`, and all content mods share **one** unboxed value vocabulary without shifting package tiers.
+**Historical note & current contract (`BLK-012`):** This early draft proposed extending `packages/game/sim` so `marrow fuse`, `packages/runtime`, and mods shared one Tier-0 package. `packages/game/sim` was since retired and deleted in favor of `packages/core/text` (`text.TrigramIndex`), `packages/game/graph` (`ChunkSpatialIndex` and CSR routing), `packages/game/resource` (`ResourceKey`, `ResourceStack`, `Inventory`, `MetaStore`), `packages/game/craft`, `packages/game/storage`, `packages/game/noise`, and `packages/core/save` (WAL persistence). See `WAVE5_MASTER_ABI.md` Section 6 for the canonical DAG.
 
 ### 3.2 Unified 8-Byte `ResourceKey` & 16-Byte `ResourceStack`
 
@@ -135,7 +135,7 @@ pub struct ResourceStack {
 
 ### 3.3 Shared `StoragePool`, CSR `PortGraph` & Vanilla Hopper Compatibility
 
-- **One `StoragePool` SoA:** Mekanism machines, Ender IO buffers, and Refined Storage disks allocate contiguous `[slot_base..slot_base + len]` spans inside `sim.StoragePool` (`key: Vec<u64>`, `amt: Vec<i64>`, `cap: Vec<i64>`, `filter_tag: Vec<u32>`, `gen: Vec<u32>`). RS network views maintain a sorted index over attached spans using `gen` counters for `O(1)` idle checks.
+- **One `StoragePool` SoA:** Mekanism machines, Ender IO buffers, and Refined Storage disks allocate contiguous `[slot_base..slot_base + len]` spans inside `StoragePool` (implemented via `packages/game/resource` `Inventory` and `packages/game/storage` `StorageNetwork`; `key: Vec<u64>`, `amt: Vec<i64>`, `cap: Vec<i64>`, `filter_tag: Vec<u32>`, `gen: Vec<u32>`). RS network views maintain a sorted index over attached spans using `gen` counters for `O(1)` idle checks.
 - **One CSR `PortGraph` (Multi-Conduit Native):** Machines configure 6 faces × 6 `ResourceKind` modes (`None`, `In`, `Out`, `Both`, `Push`, `Pull`). Conduit blocks carry a `conduit_mask: u8` on a single `node_id` so **Ender IO packs Item + Fluid + Energy + Redstone + Chemical conduits inside one block** with zero multipart bytecode hacks. Graph edits re-solve only the touched component into CSR endpoint slices; `HOOK_SERVER_TICK` transfers across active networks with `@budget(max_heap_allocs: 0)`.
 - **100% Vanilla Chest & Hopper Interop:**
   1. *Marrow -> Vanilla container:* Adjacent vanilla inventories map to shadow `StoragePool` spans seeded via `EV_INVENTORY_DELTA` and flushed once per tick via `CMD_INVENTORY_DELTA` for dirty slots only.
@@ -234,9 +234,9 @@ fn draw_instanced(mesh_id: u32, tex_id: u32, instances: [InstanceTransform])
 
 // Added to `pub service Sim` (collapsing 16 legacy Forge handler methods into `slot_transfer`):
 /// Resolves `xxh64("modid:name", 0)` in `kind` to its `.clot` definition ID (`0` if absent).
-fn def_id(kind: sim.ResourceKind, ns_id_hash: u64) -> u32
+fn def_id(kind: resource.ResourceKind, ns_id_hash: u64) -> u32
 /// Returns `true` if `key` belongs to `.clot` tag `tag_hash` (`O(log T + log M)`, zero allocs).
-fn has_tag(tag_hash: u64, key: sim.ResourceKey) -> bool
+fn has_tag(tag_hash: u64, key: resource.ResourceKey) -> bool
 /// Copies localized UTF-8 text for `key_hash` into `out`, returning byte length (`0` if missing).
 fn localize(key_hash: u64, mut out: [u8]) -> u32
 /// Searches `SECT_RECIPE_GRAPH` by substring `query` and optional `cat_hash` (`0` = all).
@@ -246,17 +246,17 @@ fn poll_world_event() -> Option<WorldEvent>
 /// Enqueues a coalesced batch of block placements or active/facing/light state updates.
 fn set_blocks(edits: [BlockEdit])
 /// Spawns an in-world dropped item entity at packed `pos` from `stack`.
-fn drop_stack(pos: u64, stack: sim.ResourceStack)
+fn drop_stack(pos: u64, stack: resource.ResourceStack)
 /// Opens a cursor-ungrabbed Marrow UI screen context `(screen_id, pos)` for `player_id`.
 fn open_screen(player_id: u32, screen_id: u16, pos: u64)
 /// Emits a batch of world particles of `particle_id` around `origin`.
 fn spawn_particles(particle_id: u32, origin: Vec3d, count: u16, spread: f32)
 /// Binds a multi-slot storage port at `(pos, face_mask, kind)` and returns its `storage_handle`.
-fn port_bind(pos: u64, face_mask: u8, kind: sim.ResourceKind, mode: u8, slots: u16, cap: i64, rate: i64) -> u32
+fn port_bind(pos: u64, face_mask: u8, kind: resource.ResourceKind, mode: u8, slots: u16, cap: i64, rate: i64) -> u32
 /// Reads the current `ResourceStack` in `(handle, slot)` without allocation.
-fn slot_read(handle: u32, slot: u16) -> sim.ResourceStack
+fn slot_read(handle: u32, slot: u16) -> resource.ResourceStack
 /// Inserts (`delta.amount > 0`) or extracts (`< 0`) on `(handle, slot)`; dry-runs when `simulate`.
-fn slot_transfer(handle: u32, slot: u16, delta: sim.ResourceStack, simulate: bool) -> i64
+fn slot_transfer(handle: u32, slot: u16, delta: resource.ResourceStack, simulate: bool) -> i64
 /// Reads persisted custom mod world bytes for `mod_key` into `out` during `HOOK_WORLD_LOAD`.
 fn world_blob_read(mod_key: u64, mut out: [u8]) -> i64
 /// Commits custom mod world bytes `data` under `mod_key` during `HOOK_WORLD_SAVE`.
@@ -286,8 +286,8 @@ fn world_blob_write(mod_key: u64, data: [u8]) -> bool
 
 | Builder | Exclusive File Ownership | Deliverables & Definition-of-Done Acceptance Criteria |
 |---|---|---|
-| **5A-1: `.clot` Content Compiler** | `packages/core/pack/`, `cli/cmd_fuse_inspect.blood` | `SECT_CONTENT_DEFS`, `SECT_RECIPE_GRAPH` (`MRCP v2` + reverse CSR + `TrigramIndex`), `SECT_MODELS_PACK` (JSON/OBJ -> `BakedQuad`/`DynMeshSlice`), `SECT_LOCALIZATION`, 28-hook table reader, `@budget(max_heap_allocs: 0)` `ClotView` readers + round-trip/fuzz `blood test`. |
-| **5A-2: Resource, Spatial & Save Kernel** | `packages/game/sim/resource.blood`, `spatial.blood`, `storage.blood`, `persist.blood`, `lib.blood`, `sim_test.blood` | `ResourceKey`/`ResourceStack` (`81k/B` fluids, `i64`), `ChunkMap` (`u64` `BlockPos` + sleep/wake), `StoragePool` + multi-conduit CSR `PortGraph`, `.wal`/`.bin` `CRC32C` + `DefIdRemap` persistence, 10k-node `@budget(max_heap_allocs: 0)` conservation & chunk-unload property tests. |
+| **5A-1: `.clot` Content Compiler** | `packages/core/pack/`, `cli/cmd_fuse_inspect.blood` | `SECT_CONTENT_DEFS`, `SECT_RECIPE_GRAPH` (`MRCP v2` + reverse CSR + `text.TrigramIndex`), `SECT_MODELS_PACK` (JSON/OBJ -> `BakedQuad`/`DynMeshSlice`), `SECT_LOCALIZATION`, 28-hook table reader, `@budget(max_heap_allocs: 0)` `ClotView` readers + round-trip/fuzz `blood test`. |
+| **5A-2: Resource, Spatial & Save Kernel** | `packages/game/resource/`, `packages/game/graph/`, `packages/game/storage/`, `packages/core/save/` *(replaces retired `packages/game/sim/`)* | `ResourceKey`/`ResourceStack` (`81k/B` fluids, `i64`), `ChunkMap` (`u64` `BlockPos` + sleep/wake), `StoragePool` + multi-conduit CSR `PortGraph`, `.wal`/`.bin` `CRC32C` + `DefIdRemap` persistence, 10k-node `@budget(max_heap_allocs: 0)` conservation & chunk-unload property tests. |
 | **5A-3: Wire, SDK & `SimHost` Runtime** | `packages/core/wire/lib.blood`, `packages/core/manifest/caps.blood`, `packages/core/manifest/codegen.blood`, `packages/sdk/`, `packages/runtime/lib.blood` | `HOOK_*` `19..27`, `EV_*` `10..13`, `CMD_*` `8..13`, `QUERY_*` `7..9`, `Sim` (+14 fns) & `Gpu.draw_instanced`, `.clot` content mounting in `runtime`, `< 10 ms` zero-JVM `SimHost` tests covering place/break/interact, `slot_transfer`, recipe search, save/load, and instanced batch capture. |
 | **5A-4: Instanced GPU & Pure-Blood Driver** | `packages/engine/gpu/`, `packages/agent/agent/`, `cli/cmd_drive_mcp_dev_install.blood` | Shared `.clot` `DynMesh` VBO/IBO + packed atlas uploader, Core-GL depth-tested `glDrawElementsInstanced` pass on `HOOK_WORLD_RENDER_INSTANCED`, pure-Blood `POST /act` (`place_block`, `break_block`, `interact_block`, `give_item`), `POST /bench` (`bench_world`), and `marrow drive` CLI + quarantine tests. |
 | **5A-5: 3-Version Java Host & Snapshots** | `host/`, `tests/e2e/NativeE2eTest.java` | `MarrowProxyBlock` (`WorldlyContainerHolder` on `1.21.1`/`26.1.2`; `canUpdate()==false` `ISidedInventory` on `1.7.10`), `MarrowProxyItem`, `ContentRegistrar`, `MarrowVirtualPack`, hopper dirty-slot sync, and real headless `/screenshot` golden PNG keyframes across `1.7.10`, `1.21.1`, and `26.1.2`. |
@@ -299,4 +299,4 @@ fn world_blob_write(mod_key: u64, data: [u8]) -> bool
 1. **Typed packed bitfield structs (`@bitfield(u64)`):** First-class bit-width fields for `ResourceKey` (`kind: u4, def_id: u28, meta_id: u32`), `BlockPos` (`x: i26, z: i26, y: i12`), and `EventRecord.mods`, eliminating manual shift/mask sign-extension boilerplate on signed `i26`/`i12` extraction.
 2. **Compile-time `@assert_size` & `@repr(C)` zero-copy slice casts (`std.bytes.view_slice<T>([u8]) -> Option<[T]>`):** Safely casting 64-byte-aligned `.clot` `mmap` tables (`[BlockDef]`, `[BakedQuad]`, `[RecipeNode]`) on little-endian hosts without hand-written `load_u32_le` offset math.
 3. **Compile-time `@no_alloc` static effect verification:** Rejecting heap allocations inside `PortGraph.step` and `ClotView` lookups at `blood check` time instead of relying solely on runtime `@budget(max_heap_allocs: 0)` traps.
-4. **Stdlib `std.hash.crc32c` & `u32x8` SIMD sorted-set intersection:** Hardware SSE4.2/ARMv8 `CRC32C` for sub-millisecond `marrow_*.bin` WAL commits and SIMD galloping intersection for `TrigramIndex` / `TagDef` posting lists.
+4. **Stdlib `std.hash.crc32c` & `u32x8` SIMD sorted-set intersection:** Hardware SSE4.2/ARMv8 `CRC32C` for sub-millisecond `marrow_*.bin` WAL commits and SIMD galloping intersection for `text.TrigramIndex` / `TagDef` posting lists.

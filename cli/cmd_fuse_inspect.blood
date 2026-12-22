@@ -3,21 +3,37 @@ namespace cli
 // Subcommands: `fuse` and `inspect` (plus reusable `fuse_mods_dir`).
 
 priv struct FusedPackSummary {
+    /// Number of fused mods recorded in the `.clot` image.
     pub mod_count: u64
+    /// Number of packed asset entries written to `SECT_ASSET_VFS`.
     pub asset_count: u64
+    /// Total encoded `.clot` image length in bytes.
     pub clot_bytes: u64
+    /// Bitwise union of all fused mod hook masks.
     pub union_hooks: u64
+    /// Bitwise union of all fused mod capability masks.
     pub union_caps: u64
+    /// Elapsed manifest parsing time in nanoseconds.
     pub parse_ns: u64
+    /// Elapsed topological dependency solve time in nanoseconds.
     pub solve_ns: u64
+    /// Elapsed `.clot` assembly and hashing time in nanoseconds.
     pub build_ns: u64
+    /// Elapsed lockfile and dispatch emission time in nanoseconds.
     pub codegen_ns: u64
+    /// Total end-to-end fuse duration in nanoseconds.
     pub total_ns: u64
+    /// Lowercase hex BLAKE3-256 digest of the fused `.clot` image.
     pub blake3_hex: str
+    /// Complete serialized `.clot` image bytes.
     pub image: Vec<u8>
+    /// Generated deterministic `marrow.lock` text.
     pub lock_text: str
+    /// Generated static `generated_dispatch.blood` source text.
     pub dispatch_text: str
+    /// `xxh64(ns_path, 0)` hashes for each packed asset.
     pub asset_hashes: Vec<u64>
+    /// Non-empty error message when fusion failed.
     pub err: str
 }
 
@@ -96,6 +112,9 @@ priv fn fuse_mods_from_dir(mods_dir: str, allow_host_caps: bool) -> FusedPackSum
     if mods.len() == 0u64 {
         return empty_fuse_err("no subdirectories containing marrow.blood found in ${mods_dir}")
     }
+    if mods.len() > 65535u64 {
+        return empty_fuse_err("too many mods (${mods.len()}); .clot supports at most 65535")
+    }
 
     let t_solve0: u64 = std.sys.Clock.now()
     let order: Vec<u32> = try {
@@ -128,7 +147,7 @@ priv fn fuse_mods_from_dir(mods_dir: str, allow_host_caps: bool) -> FusedPackSum
     cb.set_topo_order(topo16.view_of())
 
     let hbit: u32 = 0u32
-    while hbit < manifest.HOOK_COUNT {
+    while hbit < manifest.HOOK_COUNT && hbit.to_u64() < pack.HOOK_TABLE_COUNT {
         let hmask: u64 = 1u64 << hbit.to_u64()
         let hmods: Vec<u16> = Vec.new<u16>()
         let k: u64 = 0u64
@@ -162,7 +181,7 @@ priv fn fuse_mods_from_dir(mods_dir: str, allow_host_caps: bool) -> FusedPackSum
                         asset_hashes.push(h)
                         asset_count += 1u64
                     },
-                    .None => (),
+                    .None => return empty_fuse_err("cannot read asset ${full}"),
                 }
                 ri += 1u64
             }
@@ -327,6 +346,16 @@ priv fn inspect_section_name(idx: u64) -> str {
     else { section_name(idx) }
 }
 
+priv fn inspect_mod_iter_count(raw: [u8], header_count: u32) -> u32 {
+    let cap: u64 = pack.section_slice(raw, pack.SECT_MOD_TABLE).len() / pack.MOD_ENTRY_BYTES
+    if header_count.to_u64() > cap { cap.to_u32() } else { header_count }
+}
+
+priv fn inspect_status_line(path: str, digest_ok: bool, digest_err: str) -> str {
+    let status: str = if digest_ok { "ok (BLAKE3-256 verified)" } else { "FAILED (${digest_err})" }
+    "clot: ${path} - ${status}"
+}
+
 priv fn cmd_inspect(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Clock, sys.SysC } {
     if args.len() < 2u64 {
         err_line("usage: marrow inspect <file.clot> [--json]")
@@ -357,12 +386,18 @@ priv fn cmd_inspect(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Clock, 
         return 1u8
     }
     let n: u64 = sz.to_u64()
-    if n < 320u64 {
+    let min_bytes: u64 = pack.HEADER_BYTES + pack.DIR_BYTES
+    if n < min_bytes {
         sys.SysC.msys_mmap_close(0u32)
         err_line("error: ${path} is too small (${n} B) to be a valid .clot image")
         return 1u8
     }
     let addr: u64 = sys.SysC.msys_mmap_addr(0u32)
+    if addr == 0u64 {
+        sys.SysC.msys_mmap_close(0u32)
+        err_line("error: failed to map address for ${path}")
+        return 1u8
+    }
     let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(n)
     let dst: [u8] = buf.slice_mut(0u64, n)
     sys.SysC.msys_mem_copy(addr, mut dst)
@@ -390,6 +425,7 @@ priv fn cmd_inspect(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Clock, 
 
     let total: u64 = pack.total_bytes(raw)
     let mcount: u32 = pack.mod_count(raw)
+    let shown_mods: u32 = inspect_mod_iter_count(raw, mcount)
     let b3_hex: str = fmt_hex_bytes(raw[32u64..64u64])
     let mmap_us: f64 = mmap_ns.to_f64() / 1000.0f64
     let verify_us: f64 = verify_ns.to_f64() / 1000.0f64
@@ -414,7 +450,7 @@ priv fn cmd_inspect(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Clock, 
         jb.push_u64(mcount.to_u64())
         jb.push_str(",\"sections\":[")
         let s: u64 = 0u64
-        while s < 16u64 {
+        while s < pack.MAX_SECTIONS {
             if s > 0u64 { jb.push_byte(',') }
             let base: u64 = 64u64 + s * 16u64
             let off: u64 = std.bytes.load_u32_le(raw, base).to_u64() << 6u64
@@ -435,7 +471,7 @@ priv fn cmd_inspect(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Clock, 
         }
         jb.push_str("],\"mods\":[")
         let m: u32 = 0u32
-        while m < mcount {
+        while m < shown_mods {
             if m > 0u32 { jb.push_byte(',') }
             let ev: pack.ModEntryView = pack.mod_entry(raw, m)
             let mid: str = slice_to_str_lossy(pack.mod_id_slice(raw, m))
@@ -460,13 +496,12 @@ priv fn cmd_inspect(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Clock, 
         jb.push_str("]}")
         out_line(bytes_to_str_lossy(jb))
     } else {
-        let status: str = if digest_ok { "ok (BLAKE3-256 verified)" } else { "FAILED (${digest_err})" }
-        out_line("clot: ${path} — ${status}")
+        out_line(inspect_status_line(path, digest_ok, digest_err))
         out_line("  mmap_us: ${fmt_f64_2(mmap_us)}  verify_us: ${fmt_f64_2(verify_us)}  bytes: ${total}  mods: ${mcount}")
         out_line("  blake3:  ${b3_hex}")
         out_line("sections:")
         let s: u64 = 0u64
-        while s < 16u64 {
+        while s < pack.MAX_SECTIONS {
             let base: u64 = 64u64 + s * 16u64
             let off: u64 = std.bytes.load_u32_le(raw, base).to_u64() << 6u64
             let elems: u32 = std.bytes.load_u32_le(raw, base + 4u64)
@@ -478,7 +513,7 @@ priv fn cmd_inspect(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Clock, 
         }
         out_line("mods (${mcount}):")
         let m: u32 = 0u32
-        while m < mcount {
+        while m < shown_mods {
             let ev: pack.ModEntryView = pack.mod_entry(raw, m)
             let mid: str = slice_to_str_lossy(pack.mod_id_slice(raw, m))
             let mver: str = slice_to_str_lossy(pack.mod_ver_slice(raw, m))
@@ -490,8 +525,17 @@ priv fn cmd_inspect(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Clock, 
     }
     if digest_ok { 0u8 } else { 1u8 }
 }
+
 test "cli_inspect_section_names_cover_slots_10_to_15" {
     assert inspect_section_name(0u64) == "MOD_TABLE"
+    assert inspect_section_name(1u64) == "TOPO_ORDER"
+    assert inspect_section_name(2u64) == "HOOK_TABLES"
+    assert inspect_section_name(3u64) == "CAP_BITMAP"
+    assert inspect_section_name(4u64) == "ASSET_VFS"
+    assert inspect_section_name(5u64) == "BIN_TABLES"
+    assert inspect_section_name(6u64) == "CLASS_PATCHES"
+    assert inspect_section_name(7u64) == "TEX_ATLAS"
+    assert inspect_section_name(8u64) == "SHADER_CACHE"
     assert inspect_section_name(9u64) == "DATA_ARENA"
     assert inspect_section_name(10u64) == "CONTENT_DEFS"
     assert inspect_section_name(11u64) == "RECIPE_GRAPH"
@@ -499,4 +543,54 @@ test "cli_inspect_section_names_cover_slots_10_to_15" {
     assert inspect_section_name(13u64) == "LOCALIZATION"
     assert inspect_section_name(14u64) == "ENTITIES_COMBAT"
     assert inspect_section_name(15u64) == "WORLDGEN_DIMS"
+    assert inspect_section_name(16u64) == "RESERVED"
+}
+
+test "cli_fuse_inspect_all_16_sections_and_mod_cap" {
+    let cb: pack.ClotBuilder = pack.ClotBuilder.new()
+    let _slot: u32 = cb.add_mod("demo", "0.1.0", 2u8, manifest.CAP_HUD, manifest.HOOK_CLIENT_TICK)
+    let order: [u16; 1] = [0u16]
+    cb.set_topo_order(order)
+    cb.set_hook_table(2u64, order)
+    let asset_bytes: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+    cb.add_asset("demo:icon.png", asset_bytes)
+    let bin_bytes: [u8; 8] = [0x4Du8, 0x49u8, 0x44u8, 0x58u8, 0u8, 0u8, 0u8, 0u8]
+    cb.set_bin_tables(bin_bytes)
+    cb.add_class_patch("net/minecraft/client/Minecraft", 0x1234u64, asset_bytes)
+    cb.add_tex_rgba8("demo:px", 1u32, 1u32, asset_bytes)
+    cb.add_shader_blob("demo:frag", asset_bytes)
+
+    let ext: u64 = 10u64
+    while ext < pack.MAX_SECTIONS {
+        let payload: [u8; 4] = [ext.to_u8(), 0xAAu8, 0xBBu8, 0xCCu8]
+        cb.set_section_bytes(ext, (ext + 1u64).to_u32(), payload)
+        ext += 1u64
+    }
+    let img: Vec<u8> = pack.ClotBuilder.finish(move cb)
+    let raw: [u8] = img.view_of()
+    assert pack.verify_header(raw) is .Ok { .. }
+    assert pack.verify_digest(raw) is .Ok { .. }
+
+    let s: u64 = 0u64
+    while s < pack.MAX_SECTIONS {
+        let base: u64 = pack.HEADER_BYTES + s * 16u64
+        let elems: u32 = std.bytes.load_u32_le(raw, base + 4u64)
+        let blen: u64 = std.bytes.load_u64_le(raw, base + 8u64)
+        assert blen > 0u64 && elems > 0u32
+        assert inspect_section_name(s) != "RESERVED"
+        s += 1u64
+    }
+    assert inspect_mod_iter_count(raw, 1u32) == 1u32
+    assert inspect_mod_iter_count(raw, 0xFFFFFFFFu32) == 1u32
+
+    let ok_line: str = inspect_status_line("pack.clot", true, "")
+    assert ok_line == "clot: pack.clot - ok (BLAKE3-256 verified)"
+    let ok_bytes: [u8] = ok_line
+    let bi: u64 = 0u64
+    while bi + 2u64 < ok_bytes.len() {
+        assert !(ok_bytes[bi] == 0xE2u8 && ok_bytes[bi + 1u64] == 0x80u8 && ok_bytes[bi + 2u64] == 0x94u8)
+        bi += 1u64
+    }
+    assert make_asset_ns_path("demo", "other/tex.png") == "other:tex.png"
+    assert make_asset_ns_path("demo", "flat.png") == "demo:flat.png"
 }

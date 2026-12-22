@@ -58,8 +58,6 @@ export interface DemoSpec {
   after?: DemoPane;
   /** Quiet human caption rendered beneath the stage. */
   caption?: string;
-  /** Optional target asset path under `site/public/media/docs/`. */
-  targetPath?: string;
 }
 
 export interface DocBlock {

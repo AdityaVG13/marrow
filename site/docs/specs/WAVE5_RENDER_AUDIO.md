@@ -52,7 +52,7 @@ Static and infrequently changing blocks NEVER run per-frame `BlockEntityRenderer
 
 ## 4. Instanced 3D Mesh, Skeletal, Beam & Outline Pipeline (`HOOK_WORLD_RENDER_INSTANCED`)
 
-`pub const HOOK_WORLD_RENDER_INSTANCED: u64 = 1u64 << 19u64` occupies the 20th pre-allocated slot (`index 19` of `HOOK_TABLE_COUNT = 20`) in `.clot` `SECT_HOOK_TABLES` with zero format break.
+`pub const HOOK_WORLD_RENDER_INSTANCED: u64 = 1u64 << 27u64` occupies slot `27` of `pack.HOOK_TABLE_COUNT = 64` in `.clot` `SECT_HOOK_TABLES` (canonical per `WAVE5_MASTER_ABI.md` Section 2.1 and `packages/core/manifest/caps.blood`; replaces obsolete pre-master-ABI draft `1u64 << 19u64` / `index 19` of `20`, as bit `19` is now `HOOK_REGISTER_CONTENT`).
 
 ### 4.1 Exact `32 B` `MeshVertex` (Divisor `0`) & `64 B` Cache-Line `MeshInstance` (Divisor `1`)
 
@@ -283,7 +283,7 @@ Reuses existing `wire.CMD_SOUND` (`opcode = 3`) in `CmdRing` with an exact `32 B
 | Track | Exclusive File Ownership | Deliverables |
 |---|---|---|
 | **W6-A (`mesh`, Tier 0)** | `packages/engine/mesh/**`, `workspace.blood` | JSON/OBJ/`.bmesh` parser & baker, `CTM_LUT_256` 47-tile solver, `@budget(max_heap_allocs: 0)` `eval_pose` skeletal solver, `MeshVertex`/`MeshInstance` codecs + property tests. |
-| **W6-B (`wire` + `pack` + `cli`)** | `packages/core/wire/**`, `packages/core/pack/**`, `cli/**` | `HOOK_WORLD_RENDER_INSTANCED` (`1<<19`), `CMD_DIRTY_CHUNK` (`8`), `CMD_CAPTURE_ITEM_ICON` (`9`), `CMD_SOUND` `32 B` codec, `QUERY_ASSET_LIST` (`7`), `QUERY_MODEL_QUADS` (`8`), `HF_LIGHTMAP_TEX_ID` (`0x0A8`), `SECT_MODELS_PACK` (`10`), `SECT_ASSET_INDEX` (`11`), `MaterialHint` (`16 B`) + `marrow fuse` atlas/model bake. |
+| **W6-B (`wire` + `pack` + `cli`)** | `packages/core/wire/**`, `packages/core/pack/**`, `cli/**` | `HOOK_WORLD_RENDER_INSTANCED` (`1<<27` canonical per `WAVE5_MASTER_ABI.md` & `caps.blood`; obsolete draft `1<<19` is `HOOK_REGISTER_CONTENT`), `CMD_DIRTY_CHUNK` (`8`), `CMD_CAPTURE_ITEM_ICON` (`9`), `CMD_SOUND` `32 B` codec, `QUERY_ASSET_LIST` (`7`), `QUERY_MODEL_QUADS` (`8`), `HF_LIGHTMAP_TEX_ID` (`0x0A8`), `SECT_MODELS_PACK` (`10`), `SECT_ASSET_INDEX` (`11`), `MaterialHint` (`16 B`) + `marrow fuse` atlas/model bake. |
 | **W6-C (`sys` + `gpu`, Tier 1/2)** | `packages/engine/sys/**`, `packages/engine/gpu/**` | `glDrawElementsInstanced` + `glVertexAttribIPointer` + `msys_gl_set_pass_state` + `msys_gl_create_mesh_vao` + `msys_gl_upload_sub_tex2d`, `#version 330 core` mesh/skeletal/beam/particle/icon passes, `BonePaletteUbo` (slot `6`), `131k` SoA particle pool, `.mcmeta` ticker, `ItemIconAtlas`. |
 | **W6-D (`sdk` + `ui`, Tier 1/2)** | `packages/sdk/**`, `packages/engine/ui/**` | `Gpu.{mesh_register, upload_bones, mesh_draw_instanced, draw_beams, spawn_particles, register_material}`, `Sim.mark_chunk_dirty`, `Host.{play_sound, stop_sound}`, `Ui.item_slot` (`FLAG_ICON` + `UiRole.ItemSlot`), `SimHost` deterministic recording + `///` docs. |
 | **W6-E (`host`, Tier 3 Java)** | `host/**` | Virtual `.clot` `PackResources` / `IResourcePack`, `HOOK_WORLD_RENDER_INSTANCED` + Sodium Tier B G-buffer dispatch, `HF_LIGHTMAP_TEX_ID`, `CMD_DIRTY_CHUNK`, 64-voice OpenAL loop table, `32x32` vanilla `CMD_CAPTURE_ITEM_ICON` blitter. |

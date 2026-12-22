@@ -1043,3 +1043,732 @@ test "MCNT optional trailing MSHP block shapes roundtrip determinism and zero-ov
     assert verify_digest(cleared_flag) is .Err(.DigestMismatch)
     assert block_shape_count(cleared_flag) == 0u32
 }
+
+// ---------------------------------------------------------------------------
+// Adversarial hardening regression tests & seeded fuzz (seed 0x6D6172726F77u64)
+// ---------------------------------------------------------------------------
+
+priv const ADV_FUZZ_SEED: u64 = 0x6D6172726F77u64
+priv const ADV_U32_MAX: u32 = 0xFFFF_FFFFu32
+priv const ADV_U64_MAX: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+priv fn resign_mcnt(mut buf: Vec<u8>) {
+    if buf.len() < CONTENT_HEADER_AND_DIR_BYTES {
+        return
+    }
+    let total: u64 = wire.get_u64_le(buf, 16u64)
+    if total < CONTENT_HEADER_AND_DIR_BYTES || total > buf.len() {
+        return
+    }
+    let flags: u32 = wire.get_u32_le(buf, 8u64) | CONTENT_FLAG_BLAKE3
+    wire.put_u32_le(mut buf, 8u64, flags)
+    let digest: [u8; 32] = compute_mcnt_digest(buf, total)
+    let i: u64 = 0u64
+    while i < MCNT_DIGEST_LEN {
+        buf[MCNT_DIGEST_OFF + i] = digest[i]
+        i += 1u64
+    }
+}
+
+priv fn make_shaped_fixture() -> Vec<u8> {
+    let b: ContentPackBuilder = ContentPackBuilder.new()
+    let node: BlockShapeBox = BlockShapeBox.new(3u8, 3u8, 3u8, 13u8, 13u8, 13u8)
+    let slab: BlockShapeBox = BlockShapeBox.new(0u8, 0u8, 0u8, 16u8, 8u8, 16u8)
+    b.add_block_with_shape("marrow", "node", make_block_def(0u32), node)
+    b.add_block("marrow", "cube", make_block_def(1u32))
+    b.add_block_with_shape("marrow", "slab", make_block_def(2u32), slab)
+    b.add_block("marrow", "plain", make_block_def(3u32))
+    b.add_item("marrow", "ingot", make_item_def(0u32))
+    b.add_sound("marrow", "hum", "sub.hum", SoundDef {
+        id_hash: 0u64, name_off: 0u32, name_len: 0u32,
+        subtitle_off: 0u32, subtitle_len: 0u32,
+        volume: 1.0f32, pitch: 1.0f32, range: 16.0f32, flags: 0u32,
+    })
+    b.add_creative_tab("marrow", "tab", "tab.title", CreativeTabDef {
+        id_hash: 0u64, name_off: 0u32, name_len: 0u32,
+        title_off: 0u32, title_len: 0u32,
+        icon_item_id: 1u32, sort_order: 0u16, flags: 0u16,
+    })
+    b.add_keybind("marrow", "key", "key.cat", KeybindDef {
+        id_hash: 0u64, name_off: 0u32, name_len: 0u32,
+        category_off: 0u32, category_len: 0u32,
+        default_key: 65u16, mod_mask: 0u16, context: KEYCTX_ANY,
+    })
+    b.add_advancement("marrow", "adv", "adv.t", "adv.d", AdvancementDef {
+        id_hash: 0u64, name_off: 0u32, name_len: 0u32,
+        parent_id: 0u64, title_off: 0u32, title_len: 0u32, desc_off: 0u32, desc_len: 0u32,
+        frame: ADV_TASK, icon_item_id: 1u32, xp_reward: 10u32, flags: 0u32,
+    })
+    b.add_state_prop("marrow", "prop", "a,b", StatePropSpec {
+        id_hash: 0u64, name_off: 0u32, name_len: 0u32,
+        values_off: 0u32, values_len: 0u32,
+        kind: PROP_ENUM, bit_width: 1u8, value_count: 2u16, min_val: 0i16, default_val: 0u16,
+    })
+    b.finish()
+}
+
+priv fn make_raw_mcnt_skeleton(total: u64) -> Vec<u8> {
+    let buf: Vec<u8> = Vec.filled<u8>(total, 0u8)
+    wire.put_u32_le(mut buf, 0u64, CONTENT_MAGIC)
+    wire.put_u32_le(mut buf, 4u64, CONTENT_VERSION)
+    wire.put_u32_le(mut buf, 8u64, CONTENT_FLAG_BLAKE3)
+    wire.put_u32_le(mut buf, 12u64, TABLE_COUNT.to_u32())
+    wire.put_u64_le(mut buf, 16u64, total)
+    let t: u64 = 0u64
+    while t < TABLE_COUNT {
+        wire.put_u32_le(mut buf, CONTENT_HEADER_BYTES + t * 16u64 + 8u64, expected_stride(t))
+        t += 1u64
+    }
+    buf
+}
+
+priv fn set_dir_entry(mut buf: Vec<u8>, tbl: u64, off: u32, cnt: u32) {
+    let base: u64 = CONTENT_HEADER_BYTES + tbl * 16u64
+    wire.put_u32_le(mut buf, base, off)
+    wire.put_u32_le(mut buf, base + 4u64, cnt)
+}
+
+priv fn make_utf8_cafe_path() -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("caf")
+    b.push_byte(0xC3u8)
+    b.push_byte(0xA9u8)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn make_sync_pkt_one(key_bytes: [u8], val_bytes: [u8]) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_u32_le(CFG_SYNC_MAGIC)
+    out.push_u16_le(CFG_SYNC_VERSION)
+    out.push_u16_le(1u16)
+    out.push_u16_le(key_bytes.len().to_u16())
+    out.push_bytes(key_bytes)
+    out.push_u32_le(val_bytes.len().to_u32())
+    out.push_bytes(val_bytes)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn boundary_word_u32(k: u64) -> u32 {
+    if k == 0u64 { 0u32 }
+    else if k == 1u64 { 1u32 }
+    else if k == 2u64 { 7u32 }
+    else if k == 3u64 { 8u32 }
+    else if k == 4u64 { 319u32 }
+    else if k == 5u64 { 320u32 }
+    else if k == 6u64 { 321u32 }
+    else if k == 7u64 { 0x7FFF_FFFFu32 }
+    else if k == 8u64 { 0x8000_0000u32 }
+    else if k == 9u64 { 0xFFFF_FFF0u32 }
+    else { ADV_U32_MAX }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_adversarial_probe(
+    valid_shaped: [u8],
+    overlap_tbl: [u8],
+    overlap_mshp_item: [u8],
+    unaligned_mshp: [u8],
+    dup_mshp: [u8],
+    bad_utf8_pool: [u8],
+    oob_str_rec: [u8],
+    forged_view: ContentPackView,
+    valid_view: ContentPackView,
+    h_node: u64,
+    lt_max_w: LootTable
+) -> u64 {
+    let acc: u64 = 0u64
+    if verify_digest(valid_shaped).is_ok() { acc += 1u64 }
+    if verify_header(overlap_tbl) is .Err(.TableOutOfBounds) { acc += 2u64 }
+    if count_of(overlap_tbl, TBL_BLOCK) == 0u32 { acc += 4u64 }
+    if verify_header(overlap_mshp_item) is .Err(.TableOutOfBounds) { acc += 8u64 }
+    if block_shape_count(overlap_mshp_item) == 0u32 { acc += 16u64 }
+    if verify_header(unaligned_mshp) is .Err(.TableOutOfBounds) { acc += 32u64 }
+    if block_shape_count(unaligned_mshp) == 0u32 { acc += 64u64 }
+    if verify_header(dup_mshp) is .Err(.TableOutOfBounds) { acc += 128u64 }
+    if block_shape_count(dup_mshp) == 0u32 { acc += 256u64 }
+    if verify_header(bad_utf8_pool) is .Err(.MalformedPacket) { acc += 512u64 }
+    if read_str(bad_utf8_pool, 0u32, 4u32).len() == 0u64 { acc += 1024u64 }
+    if verify_header(oob_str_rec) is .Err(.PoolOutOfBounds) { acc += 2048u64 }
+    if forged_view.read_str(valid_shaped, 0u32, 4u32).len() == 0u64 { acc += 4096u64 }
+    if find_block(valid_shaped, h_node) is .Some(bd) {
+        if valid_view.read_str(valid_shaped, bd.name_off, bd.name_len).len() > 0u64 {
+            acc += 8192u64
+        }
+    }
+    if find_block_shape(dup_mshp, h_node) == .Some(BlockShapeBox.full_cube()) { acc += 16384u64 }
+    let ubox: BlockShapeBox = BlockShapeBox.unpack_u48(0xABCD_FF05_0210_01FFu64)
+    if BlockShapeBox.is_valid(ubox) { acc += 32768u64 }
+    let ids: [u32; 4] = [0u32; 4]
+    let cnts: [u32; 4] = [0u32; 4]
+    let nan_f: f32 = std.f32.from_bits(0x7FC0_0000u32)
+    let emitted: u32 = roll_loot(lt_max_w, ADV_FUZZ_SEED, 3u8, false, nan_f, nan_f, mut ids, mut cnts)
+    if emitted > 0u32 { acc += 65536u64 }
+    acc
+}
+
+test "adversarial MCNT directory overlap, overflow, and MSHP validation" {
+    let full: BlockShapeBox = BlockShapeBox.full_cube()
+    let raw: Vec<u8> = make_shaped_fixture()
+    assert verify_digest(raw).is_ok()
+    assert block_shape_count(raw) == 2u32
+    let ext_off: u64 = wire.get_u32_le(raw, CONTENT_HEADER_BYTES + 12u64).to_u64()
+    let h_node: u64 = id_hash("marrow", "node")
+
+    // 1. MSHP ext_off overlapping a non-block table (TBL_ITEM placed after pool).
+    // Layout: TBL_BLOCK [320..368), pool [368..376) "marrow:x", TBL_ITEM [376..464), MSHP @ 400 (inside TBL_ITEM).
+    let mshp_in_item: Vec<u8> = make_raw_mcnt_skeleton(464u64)
+    set_dir_entry(mut mshp_in_item, TBL_BLOCK, 320u32, 1u32)
+    wire.put_u32_le(mut mshp_in_item, 24u64, 368u32)
+    wire.put_u32_le(mut mshp_in_item, 28u64, 8u32)
+    let tag: [u8] = "marrow:x"
+    let i: u64 = 0u64
+    while i < 8u64 {
+        mshp_in_item[368u64 + i] = tag[i]
+        i += 1u64
+    }
+    set_dir_entry(mut mshp_in_item, TBL_ITEM, 376u32, 1u32)
+    wire.put_u32_le(mut mshp_in_item, 8u64, CONTENT_FLAG_BLAKE3 | CONTENT_FLAG_BLOCK_SHAPES)
+    wire.put_u32_le(mut mshp_in_item, CONTENT_HEADER_BYTES + 12u64, 400u32)
+    wire.put_u32_le(mut mshp_in_item, 400u64, BLOCK_SHAPE_MAGIC)
+    wire.put_u32_le(mut mshp_in_item, 404u64, 1u32)
+    wire.put_u32_le(mut mshp_in_item, 408u64, STRIDE_BLOCK_SHAPE)
+    wire.put_u32_le(mut mshp_in_item, 416u64, 0u32)
+    wire.put_u64_le(mut mshp_in_item, 424u64, 0x030303030303u64)
+    resign_mcnt(mut mshp_in_item)
+    assert verify_header(mshp_in_item) is .Err(.TableOutOfBounds)
+    assert verify_digest(mshp_in_item) is .Err(.TableOutOfBounds)
+    assert block_shape_count(mshp_in_item) == 0u32
+    assert block_shape_at(mshp_in_item, 0u32) == full
+
+    // 2. Unaligned MSHP ext_off (non-multiple of 8) rejected across offsets +1, +3, +4, +7.
+    let bad_rems: [u64; 4] = [1u64, 3u64, 4u64, 7u64]
+    i = 0u64
+    while i < 4u64 {
+        let u_off: u64 = 320u64 + bad_rems[i]
+        let unal: Vec<u8> = make_raw_mcnt_skeleton(u_off + BLOCK_SHAPE_HEADER_BYTES)
+        wire.put_u32_le(mut unal, 8u64, CONTENT_FLAG_BLAKE3 | CONTENT_FLAG_BLOCK_SHAPES)
+        wire.put_u32_le(mut unal, CONTENT_HEADER_BYTES + 12u64, u_off.to_u32())
+        wire.put_u32_le(mut unal, u_off, BLOCK_SHAPE_MAGIC)
+        wire.put_u32_le(mut unal, u_off + 4u64, 0u32)
+        wire.put_u32_le(mut unal, u_off + 8u64, STRIDE_BLOCK_SHAPE)
+        resign_mcnt(mut unal)
+        assert verify_header(unal) is .Err(.TableOutOfBounds)
+        assert verify_digest(unal) is .Err(.TableOutOfBounds)
+        assert block_shape_count(unal) == 0u32
+        i += 1u64
+    }
+    // Valid 8-byte-aligned empty MSHP (scnt == 0) is accepted.
+    let empty_mshp: Vec<u8> = make_raw_mcnt_skeleton(320u64 + BLOCK_SHAPE_HEADER_BYTES)
+    wire.put_u32_le(mut empty_mshp, 8u64, CONTENT_FLAG_BLAKE3 | CONTENT_FLAG_BLOCK_SHAPES)
+    wire.put_u32_le(mut empty_mshp, CONTENT_HEADER_BYTES + 12u64, 320u32)
+    wire.put_u32_le(mut empty_mshp, 320u64, BLOCK_SHAPE_MAGIC)
+    wire.put_u32_le(mut empty_mshp, 324u64, 0u32)
+    wire.put_u32_le(mut empty_mshp, 328u64, STRIDE_BLOCK_SHAPE)
+    resign_mcnt(mut empty_mshp)
+    assert verify_digest(empty_mshp).is_ok()
+    assert block_shape_count(empty_mshp) == 0u32
+
+    // 3. Non-ascending, duplicate, and OOB MSHP block_idx.
+    let e0: u32 = wire.get_u32_le(raw, ext_off + 16u64)
+    let e1: u32 = wire.get_u32_le(raw, ext_off + 32u64)
+    assert e0 < e1
+
+    let desc_mshp: Vec<u8> = copy_vec(raw)
+    wire.put_u32_le(mut desc_mshp, ext_off + 16u64, e1)
+    wire.put_u32_le(mut desc_mshp, ext_off + 32u64, e0)
+    assert verify_header(desc_mshp) is .Err(.TableOutOfBounds)
+    assert verify_digest(desc_mshp) is .Err(.DigestMismatch)
+    resign_mcnt(mut desc_mshp)
+    assert verify_digest(desc_mshp) is .Err(.TableOutOfBounds)
+    assert block_shape_count(desc_mshp) == 0u32
+    assert block_shape_at(desc_mshp, e0) == full
+    assert find_block_shape(desc_mshp, h_node) == .Some(full)
+
+    let dup_mshp: Vec<u8> = copy_vec(raw)
+    wire.put_u32_le(mut dup_mshp, ext_off + 32u64, e0)
+    resign_mcnt(mut dup_mshp)
+    assert verify_header(dup_mshp) is .Err(.TableOutOfBounds)
+    assert verify_digest(dup_mshp) is .Err(.TableOutOfBounds)
+    assert block_shape_count(dup_mshp) == 0u32
+
+    let oob_mshp: Vec<u8> = copy_vec(raw)
+    wire.put_u32_le(mut oob_mshp, ext_off + 32u64, 4u32)
+    resign_mcnt(mut oob_mshp)
+    assert verify_header(oob_mshp) is .Err(.TableOutOfBounds)
+    assert verify_digest(oob_mshp) is .Err(.TableOutOfBounds)
+    assert block_shape_count(oob_mshp) == 0u32
+
+    let max_mshp: Vec<u8> = copy_vec(raw)
+    wire.put_u32_le(mut max_mshp, ext_off + 32u64, ADV_U32_MAX)
+    resign_mcnt(mut max_mshp)
+    assert verify_header(max_mshp) is .Err(.TableOutOfBounds)
+    assert block_shape_count(max_mshp) == 0u32
+
+    // 4. count * stride overflow and boundary u32/u64 offsets.
+    let ovf_cnt: Vec<u8> = make_raw_mcnt_skeleton(400u64)
+    set_dir_entry(mut ovf_cnt, TBL_ITEM, 320u32, ADV_U32_MAX)
+    assert verify_header(ovf_cnt) is .Err(.TableOutOfBounds)
+    assert count_of(ovf_cnt, TBL_ITEM) == 0u32
+
+    let ovf_off: Vec<u8> = make_raw_mcnt_skeleton(400u64)
+    set_dir_entry(mut ovf_off, TBL_BLOCK, ADV_U32_MAX, 1u32)
+    assert verify_header(ovf_off) is .Err(.TableOutOfBounds)
+
+    let ovf_total: Vec<u8> = make_raw_mcnt_skeleton(400u64)
+    wire.put_u64_le(mut ovf_total, 16u64, ADV_U64_MAX)
+    assert verify_header(ovf_total) is .Err(.Truncated)
+
+    let ovf_ext: Vec<u8> = copy_vec(raw)
+    wire.put_u32_le(mut ovf_ext, CONTENT_HEADER_BYTES + 12u64, 0xFFFF_FFF0u32)
+    assert verify_header(ovf_ext) is .Err(.TableOutOfBounds)
+    assert block_shape_count(ovf_ext) == 0u32
+
+    let ovf_scnt: Vec<u8> = copy_vec(raw)
+    wire.put_u32_le(mut ovf_scnt, ext_off + 4u64, ADV_U32_MAX)
+    assert verify_header(ovf_scnt) is .Err(.TableOutOfBounds)
+    assert block_shape_count(ovf_scnt) == 0u32
+
+    // 5. Overlapping 16 MCNT directory tables and table-pool overlap.
+    let same_off: Vec<u8> = make_raw_mcnt_skeleton(512u64)
+    set_dir_entry(mut same_off, TBL_BLOCK, 320u32, 1u32)
+    set_dir_entry(mut same_off, TBL_ITEM, 320u32, 1u32)
+    resign_mcnt(mut same_off)
+    assert verify_header(same_off) is .Err(.TableOutOfBounds)
+    assert verify_digest(same_off) is .Err(.TableOutOfBounds)
+    assert count_of(same_off, TBL_BLOCK) == 0u32
+    assert block_at(same_off, 0u32).is_none()
+
+    let part_ov: Vec<u8> = make_raw_mcnt_skeleton(512u64)
+    set_dir_entry(mut part_ov, TBL_BLOCK, 320u32, 1u32)
+    set_dir_entry(mut part_ov, TBL_STATE_PROP, 360u32, 1u32)
+    resign_mcnt(mut part_ov)
+    assert verify_header(part_ov) is .Err(.TableOutOfBounds)
+    assert count_of(part_ov, TBL_STATE_PROP) == 0u32
+
+    let pool_ov: Vec<u8> = make_raw_mcnt_skeleton(512u64)
+    wire.put_u32_le(mut pool_ov, 24u64, 352u32)
+    wire.put_u32_le(mut pool_ov, 28u64, 4u32)
+    pool_ov[352u64] = 'a'
+    pool_ov[353u64] = 'b'
+    pool_ov[354u64] = 'c'
+    pool_ov[355u64] = 'd'
+    set_dir_entry(mut pool_ov, TBL_BLOCK, 320u32, 1u32)
+    resign_mcnt(mut pool_ov)
+    assert verify_header(pool_ov) is .Err(.TableOutOfBounds)
+    assert read_str(pool_ov, 0u32, 4u32).len() == 0u64
+
+    // Adjacent non-overlapping tables are accepted.
+    let adj: Vec<u8> = make_raw_mcnt_skeleton(456u64)
+    set_dir_entry(mut adj, TBL_BLOCK, 320u32, 1u32)
+    set_dir_entry(mut adj, TBL_ITEM, 368u32, 1u32)
+    resign_mcnt(mut adj)
+    assert verify_digest(adj).is_ok()
+    assert count_of(adj, TBL_BLOCK) == 1u32
+    assert count_of(adj, TBL_ITEM) == 1u32
+
+    // Bad table_count causes read_str to return empty.
+    let bad_tc: Vec<u8> = copy_vec(raw)
+    wire.put_u32_le(mut bad_tc, 12u64, 17u32)
+    assert read_str(bad_tc, 0u32, 4u32).len() == 0u64
+}
+
+test "adversarial string-pool OOB, UTF-8, STATE bits, loot, and config" {
+    let raw: Vec<u8> = make_shaped_fixture()
+    let po: u64 = wire.get_u32_le(raw, 24u64).to_u64()
+    let pl: u32 = wire.get_u32_le(raw, 28u64)
+
+    // 1. Header pool bounds and empty-pool bogus offset.
+    let bad_po_lo: Vec<u8> = copy_vec(raw)
+    wire.put_u32_le(mut bad_po_lo, 24u64, 100u32)
+    assert verify_header(bad_po_lo) is .Err(.PoolOutOfBounds)
+    assert read_str(bad_po_lo, 0u32, 1u32).len() == 0u64
+
+    let bad_po_empty: Vec<u8> = make_raw_mcnt_skeleton(320u64)
+    wire.put_u32_le(mut bad_po_empty, 24u64, 321u32)
+    wire.put_u32_le(mut bad_po_empty, 28u64, 0u32)
+    assert verify_header(bad_po_empty) is .Err(.PoolOutOfBounds)
+
+    // 2. Per-record string-span OOB across primary and secondary string fields.
+    let check_tbls: [u64; 6] = [TBL_BLOCK, TBL_SOUND, TBL_CREATIVE_TAB, TBL_KEYBIND, TBL_ADVANCEMENT, TBL_STATE_PROP]
+    let check_offs: [u64; 6] = [8u64, 16u64, 16u64, 16u64, 24u64, 16u64]
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let mut_b: Vec<u8> = copy_vec(raw)
+        let t_off: u64 = wire.get_u32_le(mut_b, CONTENT_HEADER_BYTES + check_tbls[i] * 16u64).to_u64()
+        wire.put_u32_le(mut mut_b, t_off + check_offs[i], pl)
+        wire.put_u32_le(mut mut_b, t_off + check_offs[i] + 4u64, 1u32)
+        assert verify_header(mut_b) is .Err(.PoolOutOfBounds)
+        assert verify_digest(mut_b) is .Err(.DigestMismatch)
+        resign_mcnt(mut mut_b)
+        assert verify_digest(mut_b) is .Err(.PoolOutOfBounds)
+        i += 1u64
+    }
+    // Advancement desc_off/desc_len (+32/+36) and zero-length OOB offset.
+    let adv_oob: Vec<u8> = copy_vec(raw)
+    let adv_off: u64 = wire.get_u32_le(adv_oob, CONTENT_HEADER_BYTES + TBL_ADVANCEMENT * 16u64).to_u64()
+    wire.put_u32_le(mut adv_oob, adv_off + 32u64, ADV_U32_MAX)
+    wire.put_u32_le(mut adv_oob, adv_off + 36u64, 0u32)
+    resign_mcnt(mut adv_oob)
+    assert verify_digest(adv_oob) is .Err(.PoolOutOfBounds)
+
+    // Forged ContentPackView.read_str bounds.
+    let forged: ContentPackView = ContentPackView {
+        total_bytes: raw.len()
+        str_pool_off: 16u32
+        str_pool_len: 32u32
+        tab_off: [0u32; 16]
+        tab_count: [0u32; 16]
+        tab_stride: [0u32; 16]
+    }
+    assert forged.read_str(raw, 0u32, 4u32).len() == 0u64
+
+    // 3. Invalid UTF-8 in string pool & mid-codepoint slicing.
+    let bad_utf8: Vec<u8> = copy_vec(raw)
+    bad_utf8[po] = 0xFFu8
+    assert verify_header(bad_utf8) is .Err(.MalformedPacket)
+    assert verify_digest(bad_utf8) is .Err(.DigestMismatch)
+    assert read_str(bad_utf8, 0u32, 4u32).len() == 0u64
+    resign_mcnt(mut bad_utf8)
+    assert verify_digest(bad_utf8) is .Err(.MalformedPacket)
+
+    let bad_overlong: Vec<u8> = copy_vec(raw)
+    bad_overlong[po] = 0xC0u8
+    bad_overlong[po + 1u64] = 0xAFu8
+    assert verify_header(bad_overlong) is .Err(.MalformedPacket)
+    assert read_str(bad_overlong, 0u32, 2u32).len() == 0u64
+
+    let ub: ContentPackBuilder = ContentPackBuilder.new()
+    let cafe: str = make_utf8_cafe_path()
+    ub.add_block("marrow", cafe, make_block_def(0u32))
+    let u_raw: Vec<u8> = ub.finish()
+    assert verify_digest(u_raw).is_ok()
+    let .Some(u_blk) = block_at(u_raw, 0u32) else {
+        assert false
+        return
+    }
+    // "marrow:caf\xC3\xA9" is 12 bytes; continuation byte is at index 11.
+    assert read_str(u_raw, u_blk.name_off, u_blk.name_len).len() == 12u64
+    assert read_str(u_raw, u_blk.name_off, 11u32).len() == 0u64
+    assert read_str(u_raw, u_blk.name_off + 11u32, 1u32).len() == 0u64
+    let .Ok(u_view) = ContentPackView.open(u_raw) else {
+        assert false
+        return
+    }
+    assert u_view.read_str(u_raw, u_blk.name_off, u_blk.name_len).len() == 12u64
+    assert u_view.read_str(u_raw, u_blk.name_off, 11u32).len() == 0u64
+
+    let split_utf8: Vec<u8> = copy_vec(u_raw)
+    let u_tbl: u64 = wire.get_u32_le(split_utf8, CONTENT_HEADER_BYTES).to_u64()
+    wire.put_u32_le(mut split_utf8, u_tbl + 12u64, 11u32)
+    resign_mcnt(mut split_utf8)
+    assert verify_digest(split_utf8) is .Err(.MalformedPacket)
+
+    let split_start: Vec<u8> = copy_vec(u_raw)
+    wire.put_u32_le(mut split_start, u_tbl + 8u64, u_blk.name_off + 11u32)
+    wire.put_u32_le(mut split_start, u_tbl + 12u64, 1u32)
+    resign_mcnt(mut split_start)
+    assert verify_digest(split_start) is .Err(.MalformedPacket)
+
+    // 4. STATE_* bits edge patterns preserved at exact offset +30.
+    let sb_cases: [u16; 5] = [0u16, 0x01FFu16, STATE_FACING | STATE_FACING_6, 0xFE00u16, 0xFFFFu16]
+    let sb: ContentPackBuilder = ContentPackBuilder.new()
+    i = 0u64
+    while i < 5u64 {
+        let d: BlockDef = make_block_def(i.to_u32())
+        d.state_bits = sb_cases[i]
+        sb.add_block("marrow", fmt_path("sb_", i.to_u32()), d)
+        i += 1u64
+    }
+    let sb_raw: Vec<u8> = sb.finish()
+    assert verify_digest(sb_raw).is_ok()
+    i = 0u64
+    while i < 5u64 {
+        let .Some(got) = find_block(sb_raw, id_hash("marrow", fmt_path("sb_", i.to_u32()))) else {
+            assert false
+            return
+        }
+        assert got.state_bits == sb_cases[i]
+        i += 1u64
+    }
+
+    // 5. Loot weight overflow saturation, NaN/Inf luck, and zero-drop huge-roll guard.
+    assert add_weight_sat(ADV_U64_MAX, 1u64) == ADV_U64_MAX
+    assert add_weight_sat(ADV_U64_MAX - 5u64, 100u64) == ADV_U64_MAX
+    assert add_weight_sat(ADV_U32_MAX.to_u64(), ADV_U32_MAX.to_u64()) == 8589934590u64
+
+    let lt_big: LootTable = LootTable {
+        pools: [
+            LootPool { min_rolls: 2u32, max_rolls: 2u32, bonus_rolls_luck: 3.0f32, entry_off: 0u32, entry_len: 4u32 },
+        ],
+        entries: [
+            LootEntry { item_id: 1u32, weight: ADV_U32_MAX, min_count: 1u32, max_count: 1u32, flags: 0u32, chance_bps: LOOT_CHANCE_ALWAYS },
+            LootEntry { item_id: 2u32, weight: ADV_U32_MAX, min_count: 1u32, max_count: 1u32, flags: 0u32, chance_bps: LOOT_CHANCE_ALWAYS },
+            LootEntry { item_id: 3u32, weight: ADV_U32_MAX, min_count: 1u32, max_count: 1u32, flags: 0u32, chance_bps: LOOT_CHANCE_ALWAYS },
+            LootEntry { item_id: 4u32, weight: ADV_U32_MAX, min_count: 1u32, max_count: 1u32, flags: 0u32, chance_bps: LOOT_CHANCE_ALWAYS },
+        ],
+    }
+    let ref_ids: [u32; 4] = [0u32; 4]
+    let ref_cnt: [u32; 4] = [0u32; 4]
+    let ref_n: u32 = roll_loot(lt_big, ADV_FUZZ_SEED, 0u8, false, 0.0f32, 0.0f32, mut ref_ids, mut ref_cnt)
+    assert ref_n == 2u32
+
+    let non_finite: [u32; 5] = [0x7FC0_0000u32, 0xFFC0_0000u32, 0x7F80_0001u32, 0x7F80_0000u32, 0xFF80_0000u32]
+    i = 0u64
+    while i < 5u64 {
+        let nf: f32 = std.f32.from_bits(non_finite[i])
+        let out_ids: [u32; 4] = [0u32; 4]
+        let out_cnt: [u32; 4] = [0u32; 4]
+        let got_n: u32 = roll_loot(lt_big, ADV_FUZZ_SEED, 0u8, false, nf, nf, mut out_ids, mut out_cnt)
+        assert got_n == ref_n
+        assert out_ids[0u64] == ref_ids[0u64] && out_ids[1u64] == ref_ids[1u64]
+        i += 1u64
+    }
+    // Zero-drop pool with u32::MAX rolls exits immediately with 0 drops.
+    let lt_zero: LootTable = LootTable {
+        pools: [
+            LootPool { min_rolls: ADV_U32_MAX, max_rolls: ADV_U32_MAX, bonus_rolls_luck: 10.0f32, entry_off: 0u32, entry_len: 2u32 },
+        ],
+        entries: [
+            LootEntry { item_id: 1u32, weight: ADV_U32_MAX, min_count: 1u32, max_count: 1u32, flags: 0u32, chance_bps: 0u16 },
+            LootEntry { item_id: 2u32, weight: ADV_U32_MAX, min_count: 0u32, max_count: 0u32, flags: 0u32, chance_bps: LOOT_CHANCE_ALWAYS },
+        ],
+    }
+    assert roll_loot(lt_zero, ADV_FUZZ_SEED, 0u8, false, 1.0f32, 0.0f32, mut ref_ids, mut ref_cnt) == 0u32
+
+    // 6. Config sync packet rejects invalid UTF-8 and NaN float bounds fail safely.
+    let schema: CfgSchema = make_sample_schema()
+    schema.add(CfgField {
+        key: "server.nan_bounds", label: "NaN", comment: "",
+        scope: CfgScope.Server, kind: CfgKind.Float,
+        min_i: 0i64, max_i: 0i64,
+        min_f: std.f64.from_bits(0x7FF8_0000_0000_0000u64),
+        max_f: 1.0f64,
+        def_str: "0.5", choices: Vec.new<str>(),
+    })
+    let store: CfgStore = CfgStore.from_schema(schema)
+    assert !store.set_str(schema, "server.nan_bounds", "0.75")
+
+    let bad_k: [u8; 2] = [0xFFu8, 0xFEu8]
+    let ok_v: [u8; 2] = ['o', 'k']
+    let pkt_bad_k: Vec<u8> = make_sync_pkt_one(bad_k, ok_v)
+    assert decode_sync_packet(mut store, schema, pkt_bad_k) == .Err(.MalformedPacket)
+
+    let ok_k: [u8] = "server.motd"
+    let bad_v: [u8; 3] = ['a', 0x80u8, 'b']
+    let pkt_bad_v: Vec<u8> = make_sync_pkt_one(ok_k, bad_v)
+    assert decode_sync_packet(mut store, schema, pkt_bad_v) == .Err(.MalformedPacket)
+}
+
+test "adversarial seeded fuzz 256 cases and zero-alloc budget" {
+    let shaped: Vec<u8> = make_shaped_fixture()
+    let full_pk: Vec<u8> = build_full_pack(false)
+    let schema: CfgSchema = make_sample_schema()
+    let store_base: CfgStore = CfgStore.from_schema(schema)
+    let sync_pkt: Vec<u8> = encode_sync_packet(schema, store_base)
+    let base_clot: Vec<u8> = pack.ClotBuilder.new().finish()
+    let h_node: u64 = id_hash("marrow", "node")
+
+    let lt_fuzz: LootTable = LootTable {
+        pools: [
+            LootPool { min_rolls: 1u32, max_rolls: 4u32, bonus_rolls_luck: 1.5f32, entry_off: 0u32, entry_len: 2u32 },
+        ],
+        entries: [
+            LootEntry { item_id: 11u32, weight: ADV_U32_MAX, min_count: 1u32, max_count: 3u32, flags: LOOT_FLAG_FORTUNE_ORE | LOOT_FLAG_EXPLOSION_DECAY, chance_bps: 7500u16 },
+            LootEntry { item_id: 22u32, weight: ADV_U32_MAX, min_count: 1u32, max_count: 1u32, flags: LOOT_FLAG_SILK_ONLY, chance_bps: LOOT_CHANCE_ALWAYS },
+        ],
+    }
+
+    let rng: std.rand.Rng = std.rand.seeded(ADV_FUZZ_SEED)
+    let trial: u64 = 0u64
+    while trial < 256u64 {
+        let mode: u64 = trial & 3u64
+        let sample: Vec<u8> = if mode == 0u64 {
+            copy_vec(shaped)
+        } else if mode == 1u64 {
+            copy_vec(full_pk)
+        } else if mode == 2u64 {
+            copy_vec(sync_pkt)
+        } else {
+            let rlen: u64 = rng.below(512u64)
+            std.rand.stream_bytes(ADV_FUZZ_SEED ^ (trial * 0x9E37_79B9u64), rlen)
+        }
+
+        // Apply bit flips and targeted u32/u64 boundary word overwrites.
+        if sample.len() > 0u64 {
+            let flips: u64 = 1u64 + rng.below(6u64)
+            let f: u64 = 0u64
+            while f < flips {
+                let idx: u64 = rng.below(sample.len())
+                sample[idx] = sample[idx] ^ (1u64 << rng.below(8u64)).to_u8()
+                f += 1u64
+            }
+            if sample.len() >= 4u64 && (trial & 1u64) == 0u64 {
+                let at: u64 = rng.below(sample.len() - 3u64)
+                wire.put_u32_le(mut sample, at, boundary_word_u32(rng.below(11u64)))
+            }
+            if sample.len() >= 8u64 && (trial & 3u64) == 0u64 {
+                let at8: u64 = rng.below(sample.len() - 7u64)
+                let lo: u64 = boundary_word_u32(rng.below(11u64)).to_u64()
+                let hi: u64 = boundary_word_u32(rng.below(11u64)).to_u64()
+                wire.put_u64_le(mut sample, at8, lo | (hi << 32u64))
+            }
+            if (trial & 7u64) == 3u64 {
+                resign_mcnt(mut sample)
+            }
+        }
+        let end: u64 = if sample.len() > 0u64 && (trial & 7u64) == 0u64 {
+            rng.below(sample.len())
+        } else {
+            sample.len()
+        }
+        let view: [u8] = sample.view_of()[0u64..end]
+
+        let hdr_ok: bool = verify_header(view).is_ok()
+        let dig_ok: bool = verify_digest(view).is_ok()
+        if dig_ok {
+            assert hdr_ok
+        }
+        let _ = ContentPackView.open_fast(view)
+        if ContentPackView.open(view) is .Ok(pv) {
+            assert dig_ok
+            let s_v: [u8] = pv.read_str(view, boundary_word_u32(trial % 11u64), rng.below(64u64).to_u32())
+            if s_v.len() > 0u64 {
+                assert std.bytes.is_valid_utf8(s_v)
+            }
+        }
+        let _ = count_of(view, trial % 18u64)
+        let _ = find_index(view, trial % 16u64, h_node ^ trial)
+        let _ = block_at(view, boundary_word_u32(trial % 11u64))
+        let _ = find_block(view, h_node)
+        let _ = item_at(view, 0u32)
+        let _ = sound_at(view, 0u32)
+        let _ = advancement_at(view, 0u32)
+        let _ = state_prop_at(view, 0u32)
+
+        let sc: u32 = block_shape_count(view)
+        let bc: u32 = count_of(view, TBL_BLOCK)
+        assert sc <= bc
+        let sb: BlockShapeBox = block_shape_at(view, rng.below(8u64).to_u32())
+        assert BlockShapeBox.is_valid(sb)
+        if find_block_shape(view, h_node) is .Some(fb) {
+            assert BlockShapeBox.is_valid(fb)
+        }
+
+        let s_raw: [u8] = read_str(view, boundary_word_u32((trial + 3u64) % 11u64), rng.below(64u64).to_u32())
+        if s_raw.len() > 0u64 {
+            assert std.bytes.is_valid_utf8(s_raw)
+        }
+
+        // Exercise BlockShapeBox unpack/pack idempotence.
+        let packed_word: u64 = rng.next()
+        let ub: BlockShapeBox = BlockShapeBox.unpack_u48(packed_word)
+        assert BlockShapeBox.is_valid(ub)
+        let repacked: u64 = BlockShapeBox.pack_u48(ub)
+        assert (repacked >> 48u64) == 0u64
+        assert BlockShapeBox.unpack_u48(repacked) == ub
+
+        // Exercise decode_sync_packet & .clot helpers without trapping.
+        let st_copy: CfgStore = CfgStore.from_schema(schema)
+        let _ = decode_sync_packet(mut st_copy, schema, view)
+        let _ = clot_content_defs(view)
+        if (trial & 15u64) == 0u64 {
+            let _ = attach_clot_section(view, SECT_CONTENT_DEFS, 1u32, shaped)
+        }
+        if (trial & 31u64) == 0u64 {
+            let _ = attach_clot_section(base_clot, 8u64 + (trial & 15u64), 1u32, view)
+        }
+
+        // Exercise roll_loot with extreme/NaN luck and u32::MAX weights.
+        let ids: [u32; 4] = [0u32; 4]
+        let cnts: [u32; 4] = [0u32; 4]
+        let luck_bits: u32 = if (trial & 7u64) == 0u64 {
+            0x7FC0_0000u32 | (trial.to_u32() & 0xFFFFu32)
+        } else {
+            rng.next().to_u32()
+        }
+        let rad_bits: u32 = if (trial & 3u64) == 0u64 { 0u32 } else { rng.next().to_u32() }
+        let emitted: u32 = roll_loot(
+            lt_fuzz,
+            ADV_FUZZ_SEED ^ trial,
+            (trial & 7u64).to_u8(),
+            (trial & 1u64) == 1u64,
+            std.f32.from_bits(luck_bits),
+            std.f32.from_bits(rad_bits),
+            mut ids,
+            mut cnts
+        )
+        assert emitted <= 4u32
+
+        trial += 1u64
+    }
+
+    // Zero-allocation budget check covering every hardened check path.
+    let overlap_tbl: Vec<u8> = make_raw_mcnt_skeleton(512u64)
+    set_dir_entry(mut overlap_tbl, TBL_BLOCK, 320u32, 1u32)
+    set_dir_entry(mut overlap_tbl, TBL_ITEM, 320u32, 1u32)
+
+    let overlap_mshp_item: Vec<u8> = make_raw_mcnt_skeleton(464u64)
+    set_dir_entry(mut overlap_mshp_item, TBL_BLOCK, 320u32, 1u32)
+    set_dir_entry(mut overlap_mshp_item, TBL_ITEM, 368u32, 1u32)
+    wire.put_u32_le(mut overlap_mshp_item, 8u64, CONTENT_FLAG_BLAKE3 | CONTENT_FLAG_BLOCK_SHAPES)
+    wire.put_u32_le(mut overlap_mshp_item, CONTENT_HEADER_BYTES + 12u64, 400u32)
+    wire.put_u32_le(mut overlap_mshp_item, 400u64, BLOCK_SHAPE_MAGIC)
+    wire.put_u32_le(mut overlap_mshp_item, 404u64, 1u32)
+    wire.put_u32_le(mut overlap_mshp_item, 408u64, STRIDE_BLOCK_SHAPE)
+
+    let unaligned_mshp: Vec<u8> = make_raw_mcnt_skeleton(340u64)
+    wire.put_u32_le(mut unaligned_mshp, 8u64, CONTENT_FLAG_BLAKE3 | CONTENT_FLAG_BLOCK_SHAPES)
+    wire.put_u32_le(mut unaligned_mshp, CONTENT_HEADER_BYTES + 12u64, 324u32)
+    wire.put_u32_le(mut unaligned_mshp, 324u64, BLOCK_SHAPE_MAGIC)
+    wire.put_u32_le(mut unaligned_mshp, 328u64, 0u32)
+    wire.put_u32_le(mut unaligned_mshp, 332u64, STRIDE_BLOCK_SHAPE)
+
+    let ext_off: u64 = wire.get_u32_le(shaped, CONTENT_HEADER_BYTES + 12u64).to_u64()
+    let dup_mshp: Vec<u8> = copy_vec(shaped)
+    wire.put_u32_le(mut dup_mshp, ext_off + 32u64, wire.get_u32_le(shaped, ext_off + 16u64))
+
+    let po: u64 = wire.get_u32_le(shaped, 24u64).to_u64()
+    let bad_utf8_pool: Vec<u8> = copy_vec(shaped)
+    bad_utf8_pool[po] = 0xFFu8
+
+    let oob_str_rec: Vec<u8> = copy_vec(shaped)
+    let blk_off: u64 = wire.get_u32_le(oob_str_rec, CONTENT_HEADER_BYTES).to_u64()
+    wire.put_u32_le(mut oob_str_rec, blk_off + 12u64, ADV_U32_MAX)
+
+    let .Ok(valid_view) = ContentPackView.open(shaped) else {
+        assert false
+        return
+    }
+    let forged_view: ContentPackView = ContentPackView {
+        total_bytes: shaped.len()
+        str_pool_off: 0u32
+        str_pool_len: 16u32
+        tab_off: [0u32; 16]
+        tab_count: [0u32; 16]
+        tab_stride: [0u32; 16]
+    }
+    let lt_always: LootTable = LootTable {
+        pools: [
+            LootPool { min_rolls: 1u32, max_rolls: 1u32, bonus_rolls_luck: 2.0f32, entry_off: 0u32, entry_len: 2u32 },
+        ],
+        entries: [
+            LootEntry { item_id: 1u32, weight: ADV_U32_MAX, min_count: 1u32, max_count: 1u32, flags: 0u32, chance_bps: LOOT_CHANCE_ALWAYS },
+            LootEntry { item_id: 2u32, weight: ADV_U32_MAX, min_count: 1u32, max_count: 1u32, flags: 0u32, chance_bps: LOOT_CHANCE_ALWAYS },
+        ],
+    }
+
+    let mask: u64 = zero_alloc_adversarial_probe(
+        shaped,
+        overlap_tbl,
+        overlap_mshp_item,
+        unaligned_mshp,
+        dup_mshp,
+        bad_utf8_pool,
+        oob_str_rec,
+        forged_view,
+        valid_view,
+        h_node,
+        lt_always
+    )
+    assert mask == 131071u64
+}

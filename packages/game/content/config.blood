@@ -261,11 +261,16 @@ priv fn normalize_field_value(field: CfgField, raw: str) -> Option<str> {
             .None
         }
         CfgKind.Float => {
+            if std.f64.is_nan(field.min_f) || std.f64.is_nan(field.max_f) {
+                return .None
+            }
             if parse_f64_val(raw) is .Some(fv) {
                 let lo: f64 = if field.min_f <= field.max_f { field.min_f } else { field.max_f }
                 let hi: f64 = if field.min_f <= field.max_f { field.max_f } else { field.min_f }
                 let clamped: f64 = std.num.clamp<f64>(fv, lo, hi)
-                return .Some(fmt_f64_canon(clamped))
+                if std.f64.is_finite(clamped) {
+                    return .Some(fmt_f64_canon(clamped))
+                }
             }
             .None
         }
@@ -306,8 +311,11 @@ pub fn CfgSchema.new() -> CfgSchema {
 /// Registers `field` in `schema`, replacing an existing field with the same `key`.
 pub fn CfgSchema.add(mut schema: CfgSchema, move field: CfgField) {
     if schema.key_index.lookup(field.key) is .Some(idx) {
-        schema.fields[idx.to_u64()] = move field
-        return
+        let i: u64 = idx.to_u64()
+        if i < schema.fields.len() {
+            schema.fields[i] = move field
+            return
+        }
     }
     let idx: u32 = schema.fields.len().to_u32()
     schema.key_index.insert(field.key.clone(), idx)
@@ -348,7 +356,7 @@ pub fn CfgStore.set_str(mut store: CfgStore, schema: CfgSchema, key: str, raw: s
         return false
     }
     let i: u64 = idx.to_u64()
-    if i >= store.values.len() {
+    if i >= store.values.len() || i >= schema.fields.len() {
         return false
     }
     if normalize_field_value(schema.fields[i], raw) is .Some(norm) {
@@ -364,7 +372,7 @@ pub fn CfgStore.get_str(store: CfgStore, schema: CfgSchema, key: str) -> Option<
         return .None
     }
     let i: u64 = idx.to_u64()
-    if i >= store.values.len() {
+    if i >= store.values.len() || i >= schema.fields.len() {
         return .None
     }
     .Some(store.values[i].clone())
@@ -376,7 +384,7 @@ pub fn CfgStore.get_bool(store: CfgStore, schema: CfgSchema, key: str) -> Option
         return .None
     }
     let i: u64 = idx.to_u64()
-    if i >= store.values.len() || schema.fields[i].kind != CfgKind.Bool {
+    if i >= store.values.len() || i >= schema.fields.len() || schema.fields[i].kind != CfgKind.Bool {
         return .None
     }
     parse_bool_val(store.values[i])
@@ -388,7 +396,7 @@ pub fn CfgStore.get_int(store: CfgStore, schema: CfgSchema, key: str) -> Option<
         return .None
     }
     let i: u64 = idx.to_u64()
-    if i >= store.values.len() || schema.fields[i].kind != CfgKind.Int {
+    if i >= store.values.len() || i >= schema.fields.len() || schema.fields[i].kind != CfgKind.Int {
         return .None
     }
     parse_i64_val(store.values[i])
@@ -400,7 +408,7 @@ pub fn CfgStore.get_float(store: CfgStore, schema: CfgSchema, key: str) -> Optio
         return .None
     }
     let i: u64 = idx.to_u64()
-    if i >= store.values.len() || schema.fields[i].kind != CfgKind.Float {
+    if i >= store.values.len() || i >= schema.fields.len() || schema.fields[i].kind != CfgKind.Float {
         return .None
     }
     parse_f64_val(store.values[i])
@@ -480,6 +488,9 @@ pub fn decode_bcfg(mut store: CfgStore, schema: CfgSchema, src: str) -> u32 {
         let .Some(idx) = schema.key_index.lookup(key) else {
             continue
         }
+        if idx.to_u64() >= schema.fields.len() {
+            continue
+        }
         let raw_val: str = line[eq_pos + 1u64..lb.len()]
         let ok: bool = if schema.fields[idx.to_u64()].kind == CfgKind.Str {
             let unesc: str = unescape_bcfg_str(raw_val)
@@ -550,7 +561,7 @@ pub fn decode_sync_packet(
     let applied: u32 = 0u32
     let i: u64 = 0u64
     while i < count {
-        if pos + 2u64 > pkt.len() {
+        if pkt.len() - pos < 2u64 {
             return .Err(.MalformedPacket)
         }
         let klen: u64 = wire.get_u16_le(pkt, pos).to_u64()
@@ -558,9 +569,13 @@ pub fn decode_sync_packet(
         if klen > pkt.len() - pos {
             return .Err(.MalformedPacket)
         }
-        let key: str = std.text.from_utf8_lossy(pkt[pos..pos + klen])
+        let kbytes: [u8] = pkt[pos..pos + klen]
+        if !std.bytes.is_valid_utf8(kbytes) {
+            return .Err(.MalformedPacket)
+        }
+        let key: str = std.text.from_utf8_lossy(kbytes)
         pos += klen
-        if pos + 4u64 > pkt.len() {
+        if pkt.len() - pos < 4u64 {
             return .Err(.MalformedPacket)
         }
         let vlen: u64 = wire.get_u32_le(pkt, pos).to_u64()
@@ -568,10 +583,15 @@ pub fn decode_sync_packet(
         if vlen > pkt.len() - pos {
             return .Err(.MalformedPacket)
         }
-        let val: str = std.text.from_utf8_lossy(pkt[pos..pos + vlen])
+        let vbytes: [u8] = pkt[pos..pos + vlen]
+        if !std.bytes.is_valid_utf8(vbytes) {
+            return .Err(.MalformedPacket)
+        }
+        let val: str = std.text.from_utf8_lossy(vbytes)
         pos += vlen
         if schema.key_index.lookup(key) is .Some(idx) {
-            if schema.fields[idx.to_u64()].scope == CfgScope.Server {
+            let fi: u64 = idx.to_u64()
+            if fi < schema.fields.len() && schema.fields[fi].scope == CfgScope.Server {
                 if CfgStore.set_str(mut store, schema, key, val) {
                     applied += 1u32
                 }

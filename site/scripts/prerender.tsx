@@ -111,12 +111,12 @@ ${docsList}
 ${pkgList}
 
 ## Verified Measurements
-- Native CLI (\`marrow.exe\`, 1.79 MiB, Windows x64): 200-mod fuse 0.57 ms (36.5 KiB \`.clot\`), warm \`.clot\` mmap 32.6 us (+21.1 us BLAKE3), asset lookup 11.6 ns, native live reload on save 292 ms (\`marrow dev\`; neither Fabric nor NeoForge ships it natively), 10k-node SoA tick 28.8 us (0 B alloc, 7,500 edges) vs OpenJDK 25 HashMap<Long, BlockEntity> 181.4 µs (246.2 KB/tick, 10,256 edges; direct-ref OOP 166.4 us, 0.8 B/tick).
+- Native CLI (\`marrow.exe\`, 1.79 MiB, Windows x64): 200-mod fuse 0.57 ms (36.0 KiB \`.clot\`), warm \`.clot\` load 51.2 us (+21.3 us BLAKE3), native live reload on save 292 ms (\`marrow dev\`; neither Fabric nor NeoForge ships it natively), 10k-node SoA tick 29.48 us (0 B alloc, 7,500 edges, checksum 62670352) vs OpenJDK 25 HashMap<Long, BlockEntity> 181.44 us (180.0 KB/tick, 6.15x faster; direct-ref OOP 80.03 us, 2.71x faster).
 - RTX 5070 Ti 1080p rd=12 (vs Iris on legacy MC 1.21.1 baseline): MakeUp UltraFast 1,212.3 vs 750.9 FPS (1.61x), Complementary Reimagined 910.3 vs 400.8 FPS (2.27x), Complementary Unbound 892.2 vs 365.4 FPS (2.44x), BSL 807.2 vs 441.6 FPS (1.83x).
 - RTX 5070 Ti 3440x1440 rd=12 (3440x1421 actual framebuffer): MakeUp UltraFast 665.7 vs 271.4 FPS (2.45x), Complementary Reimagined 473.9 vs 174.2 FPS (2.72x), Complementary Unbound 463.7 vs 166.9 FPS (2.78x), BSL 430.8 vs 196.2 FPS (2.20x).
 - Apple M4 Air 1080p rd=12 (fanless, cool idle): Complementary Reimagined 158.4 vs 57.2 FPS (2.77x); 30/30 top packs run vs Iris 15/30 on macOS OpenGL 4.1. Caveat: on sustained 2560x1664 Mellow, Iris led 77.6 vs 59.9 FPS (0.77x).
 - PrismLauncher startup logs: Bloodstream 1.21.1 (5 JARs) 15.19 s title; Distantly Optimized 26.1.2 (24 JARs + 179 nested) 24.00 s; IE-Expert-GTNH 1.7.10 (146 JARs) 40.19 s FML; ATM10: Sky 1.21.1 (329 JARs) 45.80 s title / 79.36 s in-game; Enigmatica 2: Expert 1.12.2 (271 JARs) 96.12 s.
-- Windows runtime core (`marrow.dll` + `marrow-agent.jar` + `marrow-bridge.jar`): 1.42 MiB (1,487,993 B) vs Fabric + API 6.10 MiB (4.30x smaller) vs NeoForge 14.84 MiB (10.46x smaller).
+- Windows runtime core (\`marrow.dll\` + \`marrow-agent.jar\` + \`marrow-bridge.jar\`): 1.42 MiB (1,487,993 B) vs Fabric + API 6.10 MiB (4.30x smaller) vs NeoForge 14.84 MiB (10.46x smaller).
 
 ## Routes
 - ${ORIGIN}/

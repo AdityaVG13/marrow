@@ -10,6 +10,7 @@ pub const LOCALE_VERSION: u32 = 1u32
 pub const LOCALE_HEADER_BYTES: u64 = 16u64
 
 priv const LOCALE_ENTRY_BYTES: u64 = 24u64
+priv const LOCALE_U32_MAX: u64 = 0xFFFFFFFFu64
 priv const BOM_0: u8 = 0xEFu8
 priv const BOM_1: u8 = 0xBBu8
 priv const BOM_2: u8 = 0xBFu8
@@ -43,23 +44,29 @@ pub fn LocaleBuilder.new() -> LocaleBuilder {
 }
 
 /// Appends a localization `key` -> `val` mapping to `b`.
+/// Entries that would exceed the 32-bit `MLOC` entry-count or string-pool limit are ignored.
 pub fn LocaleBuilder.add(mut b: LocaleBuilder, key: str, val: str) {
+    let seq: u64 = b.entries.len()
     let key_off: u64 = b.pool.len()
-    if key.len() > 0u64 {
+    let key_len: u64 = key.len()
+    let val_len: u64 = val.len()
+    if seq >= LOCALE_U32_MAX || key_len > LOCALE_U32_MAX - key_off || val_len > LOCALE_U32_MAX - key_off - key_len {
+        return
+    }
+    if key_len > 0u64 {
         b.pool.push_str(key)
     }
     let val_off: u64 = b.pool.len()
-    if val.len() > 0u64 {
+    if val_len > 0u64 {
         b.pool.push_str(val)
     }
-    let seq: u64 = b.entries.len()
     b.entries.push(LocaleRec {
         key_hash: std.hash.xxh64(key, 0u64),
         seq: seq,
         key_off: key_off.to_u32(),
-        key_len: key.len().to_u32(),
+        key_len: key_len.to_u32(),
         val_off: val_off.to_u32(),
-        val_len: val.len().to_u32(),
+        val_len: val_len.to_u32(),
     })
 }
 
@@ -185,12 +192,13 @@ priv fn validate_locale_bounds(raw: [u8]) -> Option<(u64, u64, u64)> {
     }
     let count: u64 = std.bytes.load_u32_le(raw, 8u64).to_u64()
     let pool_len: u64 = std.bytes.load_u32_le(raw, 12u64).to_u64()
-    let table_bytes: u64 = count * LOCALE_ENTRY_BYTES
-    if table_bytes > nbytes - LOCALE_HEADER_BYTES {
+    let avail: u64 = nbytes - LOCALE_HEADER_BYTES
+    if count > avail / LOCALE_ENTRY_BYTES {
         return .None
     }
+    let table_bytes: u64 = count * LOCALE_ENTRY_BYTES
     let pool_start: u64 = LOCALE_HEADER_BYTES + table_bytes
-    if pool_len > nbytes - pool_start {
+    if pool_len != nbytes - pool_start {
         return .None
     }
     .Some((count, pool_start, pool_len))
@@ -218,10 +226,85 @@ priv fn read_entry_value(raw: [u8], entry_off: u64, pool_start: u64, pool_len: u
         return .None
     }
     let start: u64 = pool_start + val_off
-    .Some(raw[start..start + val_len])
+    let slice: [u8] = raw[start..start + val_len]
+    if !std.bytes.is_valid_utf8(slice) {
+        return .None
+    }
+    .Some(slice)
 }
 
-/// Returns the number of entries in a valid `MLOC` buffer, or `0` if invalid or truncated.
+/// Validates an `MLOC` binary localization table in full with zero heap allocations.
+///
+/// Checks header magic and version, overflow-safe exact buffer sizing (rejecting truncation,
+/// trailing bytes, and non-empty pools when `count == 0`), non-decreasing `key_hash` order,
+/// in-bounds key and value pool ranges, UTF-8 validity of the pool and every entry slice,
+/// `xxh64(key, 0)` hash agreement, and uniqueness of exact keys within equal-hash buckets.
+pub fn verify_mloc(raw: [u8]) -> bool {
+    let info: (u64, u64, u64) = match validate_locale_bounds(raw) {
+        .None => return false,
+        .Some(v) => v,
+    }
+    let count: u64 = info.0
+    let pool_start: u64 = info.1
+    let pool_len: u64 = info.2
+    if count == 0u64 {
+        return pool_len == 0u64
+    }
+    if !std.bytes.is_valid_utf8(raw[pool_start..pool_start + pool_len]) {
+        return false
+    }
+    let prev_hash: u64 = 0u64
+    let run_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < count {
+        let off: u64 = LOCALE_HEADER_BYTES + i * LOCALE_ENTRY_BYTES
+        let h: u64 = std.bytes.load_u64_le(raw, off)
+        if i > 0u64 && h < prev_hash {
+            return false
+        }
+        let key_off: u64 = std.bytes.load_u32_le(raw, off + 8u64).to_u64()
+        let key_len: u64 = std.bytes.load_u32_le(raw, off + 12u64).to_u64()
+        let val_off: u64 = std.bytes.load_u32_le(raw, off + 16u64).to_u64()
+        let val_len: u64 = std.bytes.load_u32_le(raw, off + 20u64).to_u64()
+        if key_off > pool_len || key_len > pool_len - key_off {
+            return false
+        }
+        if val_off > pool_len || val_len > pool_len - val_off {
+            return false
+        }
+        let ks: u64 = pool_start + key_off
+        let vs: u64 = pool_start + val_off
+        let key_slice: [u8] = raw[ks..ks + key_len]
+        let val_slice: [u8] = raw[vs..vs + val_len]
+        if !std.bytes.is_valid_utf8(key_slice) || !std.bytes.is_valid_utf8(val_slice) {
+            return false
+        }
+        if std.hash.xxh64(key_slice, 0u64) != h {
+            return false
+        }
+        if i == 0u64 || h != prev_hash {
+            run_start = i
+        } else {
+            let j: u64 = run_start
+            while j < i {
+                let poff: u64 = LOCALE_HEADER_BYTES + j * LOCALE_ENTRY_BYTES
+                let pko: u64 = std.bytes.load_u32_le(raw, poff + 8u64).to_u64()
+                let pkl: u64 = std.bytes.load_u32_le(raw, poff + 12u64).to_u64()
+                let pks: u64 = pool_start + pko
+                if std.bytes.eq(raw[pks..pks + pkl], key_slice) {
+                    return false
+                }
+                j += 1u64
+            }
+        }
+        prev_hash = h
+        i += 1u64
+    }
+    true
+}
+
+/// Returns the number of entries in an `MLOC` buffer with valid header framing, or `0` if invalid,
+/// truncated, or followed by trailing bytes.
 pub fn locale_count(raw: [u8]) -> u32 {
     match validate_locale_bounds(raw) {
         .None => 0u32,
@@ -284,6 +367,15 @@ pub fn locale_get_hash(raw: [u8], key_hash: u64) -> Option<[u8]> from { raw } {
     if std.bytes.load_u64_le(raw, off) != key_hash {
         return .None
     }
+    let key_off: u64 = std.bytes.load_u32_le(raw, off + 8u64).to_u64()
+    let key_len: u64 = std.bytes.load_u32_le(raw, off + 12u64).to_u64()
+    if key_off > pool_len || key_len > pool_len - key_off {
+        return .None
+    }
+    let ks: u64 = pool_start + key_off
+    if !std.bytes.is_valid_utf8(raw[ks..ks + key_len]) {
+        return .None
+    }
     read_entry_value(raw, off, pool_start, pool_len)
 }
 
@@ -295,13 +387,70 @@ priv fn strip_utf8_bom_start(raw: [u8]) -> u64 {
     }
 }
 
+priv fn parse_hex4(raw: [u8], i: u64) -> Option<u32> {
+    let n: u64 = raw.len()
+    if n < 4u64 || i > n - 4u64 {
+        return .None
+    }
+    let h0: u32 = match hex_nibble(raw[i]) { .Some(v) => v, .None => return .None }
+    let h1: u32 = match hex_nibble(raw[i + 1u64]) { .Some(v) => v, .None => return .None }
+    let h2: u32 = match hex_nibble(raw[i + 2u64]) { .Some(v) => v, .None => return .None }
+    let h3: u32 = match hex_nibble(raw[i + 3u64]) { .Some(v) => v, .None => return .None }
+    .Some((h0 << 12u32) | (h1 << 8u32) | (h2 << 4u32) | h3)
+}
+
+// Rejects unpaired or reversed UTF-16 surrogate escapes (std.json 0.0.12 maps them to U+FFFD).
+// Only called on syntax-validated RFC 8259 JSON, where '\' can only appear inside string literals.
+priv fn json_raw_escapes_valid(raw: [u8]) -> bool {
+    let n: u64 = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        if raw[i] != '\\' {
+            i += 1u64
+            continue
+        }
+        if i + 1u64 >= n {
+            return false
+        }
+        if raw[i + 1u64] != 'u' {
+            i += 2u64
+            continue
+        }
+        let code: u32 = match parse_hex4(raw, i + 2u64) {
+            .Some(v) => v,
+            .None => return false,
+        }
+        i += 6u64
+        if code >= 0xDC00u32 && code <= 0xDFFFu32 {
+            return false
+        }
+        if code >= 0xD800u32 && code <= 0xDBFFu32 {
+            if n - i < 6u64 || raw[i] != '\\' || raw[i + 1u64] != 'u' {
+                return false
+            }
+            let low: u32 = match parse_hex4(raw, i + 2u64) {
+                .Some(v) => v,
+                .None => return false,
+            }
+            if low < 0xDC00u32 || low > 0xDFFFu32 {
+                return false
+            }
+            i += 6u64
+        }
+    }
+    true
+}
+
 /// Parses a standard Minecraft flat JSON language map (such as `en_us.json`) via `std.json.Cursor`.
-/// Non-string members are skipped; malformed JSON returns an empty `LocaleBuilder`.
+/// Valid non-string members are skipped; malformed JSON, non-object roots, unpaired UTF-16
+/// surrogate escapes, excessive nesting, and trailing non-whitespace tokens return an empty
+/// `LocaleBuilder`.
 pub fn parse_mc_lang_json(json: str) -> LocaleBuilder {
     let b: LocaleBuilder = LocaleBuilder.new()
     let raw: [u8] = json
     let start: u64 = strip_utf8_bom_start(raw)
-    let c: std.json.Cursor = std.json.Cursor.new(raw[start..raw.len()])
+    let body: [u8] = raw[start..raw.len()]
+    let c: std.json.Cursor = std.json.Cursor.new(body)
     loop {
         let field_opt: Option<std.json.Field> = try {
             c.next_field()?
@@ -331,6 +480,9 @@ pub fn parse_mc_lang_json(json: str) -> LocaleBuilder {
                 }
             },
         }
+    }
+    if std.json.skip_ws(body, c.offset()) != body.len() || !json_raw_escapes_valid(body) {
+        return LocaleBuilder.new()
     }
     b
 }

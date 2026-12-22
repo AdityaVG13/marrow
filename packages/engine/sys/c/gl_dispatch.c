@@ -103,12 +103,21 @@ typedef uint64_t GLuint64;
 #define GL_NEAREST_MIPMAP_LINEAR 0x2702
 #define GL_LINEAR_MIPMAP_LINEAR 0x2703
 
+#define GL_BYTE 0x1400u
 #define GL_UNSIGNED_BYTE 0x1401u
 #define GL_SHORT 0x1402u
 #define GL_UNSIGNED_SHORT 0x1403u
+#define GL_INT 0x1404u
 #define GL_UNSIGNED_INT 0x1405u
 #define GL_FLOAT 0x1406u
+#define GL_HALF_FLOAT 0x140Bu
+#define GL_DEPTH_COMPONENT 0x1902u
+#define GL_RED 0x1903u
+#define GL_RGB 0x1907u
 #define GL_RGBA 0x1908u
+#define GL_BGR 0x80E0u
+#define GL_BGRA 0x80E1u
+#define GL_RG 0x8227u
 
 #define GL_VENDOR 0x1F00u
 #define GL_RENDERER 0x1F01u
@@ -360,6 +369,70 @@ typedef struct MsysUnpackState {
 static MsysGlProcs g_gl;
 static MsysGlState g_state_stack[MSYS_GL_STATE_STACK];
 static int g_state_depth = 0;
+static int g_state_overflow = 0;
+
+static GLuint msys_u32_id(GLint v) {
+    return v > 0 ? (GLuint)v : 0u;
+}
+
+static size_t msys_clamp_inst_count(size_t data_len, size_t req_count, size_t stride, size_t *bytes_out) {
+    if (!bytes_out || stride == 0u || req_count == 0u || data_len < stride) return 0u;
+    size_t max_by_buf = data_len / stride;
+    size_t max_by_sptr = (size_t)PTRDIFF_MAX / stride;
+    size_t max_n = max_by_buf < max_by_sptr ? max_by_buf : max_by_sptr;
+    if (max_n > (size_t)INT32_MAX) max_n = (size_t)INT32_MAX;
+    size_t n = req_count < max_n ? req_count : max_n;
+    if (n == 0u) return 0u;
+    *bytes_out = n * stride;
+    return n;
+}
+
+static uint64_t msys_tex_bytes_per_pixel(GLenum fmt, GLenum ty) {
+    uint64_t comps = 0u;
+    switch (fmt) {
+        case GL_RED:
+        case GL_DEPTH_COMPONENT:
+            comps = 1u;
+            break;
+        case GL_RG:
+            comps = 2u;
+            break;
+        case GL_RGB:
+        case GL_BGR:
+            comps = 3u;
+            break;
+        case GL_RGBA:
+        case GL_BGRA:
+            comps = 4u;
+            break;
+        default:
+            return 0u;
+    }
+    switch (ty) {
+        case GL_BYTE:
+        case GL_UNSIGNED_BYTE:
+            return comps;
+        case GL_SHORT:
+        case GL_UNSIGNED_SHORT:
+        case GL_HALF_FLOAT:
+            return comps * 2u;
+        case GL_INT:
+        case GL_UNSIGNED_INT:
+        case GL_FLOAT:
+            return comps * 4u;
+        default:
+            return 0u;
+    }
+}
+
+static void msys_null_term_log(uint8_t *err, size_t err_len, GLsizei written) {
+    if (!err || err_len == 0u) return;
+    if (written >= 0 && (size_t)written < err_len) {
+        err[(size_t)written] = 0u;
+    } else {
+        err[err_len - 1u] = 0u;
+    }
+}
 
 static int msys_ptr_valid(const void *p) {
     intptr_t v = (intptr_t)p;
@@ -444,16 +517,18 @@ static void *msys_resolve_proc(
 }
 
 #define LOAD_GL(field) do { \
-    void *_sym = msys_resolve_proc("gl" #field, user_loader, glfw_loader, gl_mod); \
-    memcpy(&g_gl.field, &_sym, sizeof(g_gl.field)); \
+    void *sym_ptr = msys_resolve_proc("gl" #field, user_loader, glfw_loader, gl_mod); \
+    memcpy(&g_gl.field, &sym_ptr, sizeof(g_gl.field)); \
 } while (0)
 
 int32_t msys_gl_init(uint64_t loader_fn) {
     memset(&g_gl, 0, sizeof(g_gl));
     g_state_depth = 0;
+    g_state_overflow = 0;
 
     msys_loader_fn user_loader = NULL;
-    if (loader_fn != 0) {
+    if (loader_fn != 0u) {
+        if ((uint64_t)(uintptr_t)loader_fn != loader_fn) return -1;
         uintptr_t addr = (uintptr_t)loader_fn;
         memcpy(&user_loader, &addr, sizeof(user_loader));
     }
@@ -516,7 +591,10 @@ int32_t msys_gl_init(uint64_t loader_fn) {
             }
         }
         if ((glx_cur || egl_cur) && !has_ctx) {
-            if (egl_mod) dlclose(egl_mod);
+            if (egl_mod) {
+                dlclose(egl_mod);
+                egl_mod = NULL;
+            }
             return -1;
         }
     }
@@ -617,16 +695,21 @@ int32_t msys_gl_init(uint64_t loader_fn) {
     LOAD_GL(GetQueryObjectuiv);
     LOAD_GL(GetQueryObjectui64v);
 #if !defined(_WIN32) && !defined(__APPLE__)
-    if (egl_mod) dlclose(egl_mod);
+    if (egl_mod) {
+        dlclose(egl_mod);
+        egl_mod = NULL;
+    }
 #endif
 
     if (!g_gl.GetString || !g_gl.GetIntegerv || !g_gl.CreateProgram ||
         !g_gl.CreateShader || !g_gl.UseProgram || !g_gl.GenBuffers ||
         !g_gl.GenFramebuffers || !g_gl.GenVertexArrays || !g_gl.DrawArrays) {
+        memset(&g_gl, 0, sizeof(g_gl));
         return -2;
     }
 
     if (g_gl.GetString(GL_VERSION) == NULL) {
+        memset(&g_gl, 0, sizeof(g_gl));
         return -1;
     }
 
@@ -658,28 +741,44 @@ int32_t msys_gl_init(uint64_t loader_fn) {
 #undef LOAD_GL
 
 static void msys_set_enabled(GLenum cap, GLboolean on) {
-    if (on) g_gl.Enable(cap);
-    else g_gl.Disable(cap);
+    if (on) {
+        if (g_gl.Enable) g_gl.Enable(cap);
+    } else if (g_gl.Disable) {
+        g_gl.Disable(cap);
+    }
 }
 
 void msys_gl_save_state(void) {
     if (!g_gl.ready) return;
-    if (g_state_depth >= MSYS_GL_STATE_STACK) return;
+    if (g_state_depth >= MSYS_GL_STATE_STACK) {
+        /* Track excess nesting so the matching restore ignores it instead of
+         * popping an outer caller's saved frame prematurely. */
+        if (g_state_overflow < INT32_MAX) g_state_overflow++;
+        return;
+    }
     MsysGlState *st = &g_state_stack[g_state_depth++];
     memset(st, 0, sizeof(*st));
+    st->active_texture = (GLint)GL_TEXTURE0;
+    st->depth_mask = GL_TRUE;
+    st->color_mask[0] = GL_TRUE;
+    st->color_mask[1] = GL_TRUE;
+    st->color_mask[2] = GL_TRUE;
+    st->color_mask[3] = GL_TRUE;
 
     g_gl.GetIntegerv(GL_ACTIVE_TEXTURE, &st->active_texture);
-    for (int u = 0; u < g_gl.tex_unit_count; u++) {
-        g_gl.ActiveTexture(GL_TEXTURE0 + (GLenum)u);
-        g_gl.GetIntegerv(GL_TEXTURE_BINDING_2D, &st->tex2d[u]);
-        if (g_gl.BindSampler) {
-            g_gl.GetIntegerv(GL_SAMPLER_BINDING, &st->sampler[u]);
-            if (st->sampler[u] != 0) {
-                g_gl.BindSampler((GLuint)u, 0);
+    if (g_gl.ActiveTexture) {
+        for (int u = 0; u < g_gl.tex_unit_count; u++) {
+            g_gl.ActiveTexture(GL_TEXTURE0 + (GLenum)u);
+            g_gl.GetIntegerv(GL_TEXTURE_BINDING_2D, &st->tex2d[u]);
+            if (g_gl.BindSampler) {
+                g_gl.GetIntegerv(GL_SAMPLER_BINDING, &st->sampler[u]);
+                if (st->sampler[u] != 0) {
+                    g_gl.BindSampler((GLuint)u, 0);
+                }
             }
         }
+        g_gl.ActiveTexture(GL_TEXTURE0);
     }
-    g_gl.ActiveTexture(GL_TEXTURE0);
 
     if (g_gl.GetIntegeri_v) {
         for (GLuint i = 0; i < MSYS_GL_UBO_SLOTS; i++) {
@@ -700,8 +799,13 @@ void msys_gl_save_state(void) {
     g_gl.GetIntegerv(GL_VIEWPORT, st->viewport);
     g_gl.GetIntegerv(GL_SCISSOR_BOX, st->scissor_box);
 
-    st->scissor_test = g_gl.IsEnabled(GL_SCISSOR_TEST);
-    st->blend = g_gl.IsEnabled(GL_BLEND);
+    if (g_gl.IsEnabled) {
+        st->scissor_test = g_gl.IsEnabled(GL_SCISSOR_TEST);
+        st->blend = g_gl.IsEnabled(GL_BLEND);
+        st->depth_test = g_gl.IsEnabled(GL_DEPTH_TEST);
+        st->cull_face = g_gl.IsEnabled(GL_CULL_FACE);
+        st->srgb = g_gl.IsEnabled(GL_FRAMEBUFFER_SRGB);
+    }
     g_gl.GetIntegerv(GL_BLEND_SRC_RGB, &st->blend_src_rgb);
     g_gl.GetIntegerv(GL_BLEND_DST_RGB, &st->blend_dst_rgb);
     g_gl.GetIntegerv(GL_BLEND_SRC_ALPHA, &st->blend_src_a);
@@ -709,20 +813,19 @@ void msys_gl_save_state(void) {
     g_gl.GetIntegerv(GL_BLEND_EQUATION_RGB, &st->blend_eq_rgb);
     g_gl.GetIntegerv(GL_BLEND_EQUATION_ALPHA, &st->blend_eq_a);
 
-    st->depth_test = g_gl.IsEnabled(GL_DEPTH_TEST);
-    g_gl.GetBooleanv(GL_DEPTH_WRITEMASK, &st->depth_mask);
+    if (g_gl.GetBooleanv) {
+        g_gl.GetBooleanv(GL_DEPTH_WRITEMASK, &st->depth_mask);
+        g_gl.GetBooleanv(GL_COLOR_WRITEMASK, st->color_mask);
+    }
     g_gl.GetIntegerv(GL_DEPTH_FUNC, &st->depth_func);
-    st->cull_face = g_gl.IsEnabled(GL_CULL_FACE);
-    g_gl.GetBooleanv(GL_COLOR_WRITEMASK, st->color_mask);
-    st->srgb = g_gl.IsEnabled(GL_FRAMEBUFFER_SRGB);
 
-    if (!g_gl.is_core_profile) {
+    if (!g_gl.is_core_profile && g_gl.IsEnabled && g_gl.GetError) {
         msys_drain_errors();
         GLboolean at = g_gl.IsEnabled(GL_ALPHA_TEST);
         if (g_gl.GetError() == GL_NO_ERROR) {
             st->alpha_test_checked = GL_TRUE;
             st->alpha_test = at;
-            if (at) g_gl.Disable(GL_ALPHA_TEST);
+            if (at && g_gl.Disable) g_gl.Disable(GL_ALPHA_TEST);
         } else {
             g_gl.is_core_profile = 1;
             msys_drain_errors();
@@ -730,32 +833,45 @@ void msys_gl_save_state(void) {
     }
 
     /* Reset to clean baseline for Marrow post-processing passes. */
-    g_gl.Disable(GL_SCISSOR_TEST);
-    g_gl.Disable(GL_DEPTH_TEST);
-    g_gl.DepthMask(GL_FALSE);
-    g_gl.Disable(GL_CULL_FACE);
-    g_gl.Disable(GL_BLEND);
-    g_gl.Disable(GL_FRAMEBUFFER_SRGB);
-    g_gl.ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    if (g_gl.Disable) {
+        g_gl.Disable(GL_SCISSOR_TEST);
+        g_gl.Disable(GL_DEPTH_TEST);
+        g_gl.Disable(GL_CULL_FACE);
+        g_gl.Disable(GL_BLEND);
+        g_gl.Disable(GL_FRAMEBUFFER_SRGB);
+    }
+    if (g_gl.DepthMask) g_gl.DepthMask(GL_FALSE);
+    if (g_gl.ColorMask) g_gl.ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
 }
 
 void msys_gl_restore_state(void) {
-    if (!g_gl.ready || g_state_depth <= 0) return;
+    if (!g_gl.ready) return;
+    if (g_state_overflow > 0) {
+        g_state_overflow--;
+        return;
+    }
+    if (g_state_depth <= 0) return;
     const MsysGlState *st = &g_state_stack[--g_state_depth];
 
-    for (int u = 0; u < g_gl.tex_unit_count; u++) {
-        g_gl.ActiveTexture(GL_TEXTURE0 + (GLenum)u);
-        g_gl.BindTexture(GL_TEXTURE_2D, (GLuint)st->tex2d[u]);
-        if (g_gl.BindSampler) {
-            g_gl.BindSampler((GLuint)u, (GLuint)st->sampler[u]);
+    if (g_gl.ActiveTexture) {
+        for (int u = 0; u < g_gl.tex_unit_count; u++) {
+            g_gl.ActiveTexture(GL_TEXTURE0 + (GLenum)u);
+            if (g_gl.BindTexture) {
+                g_gl.BindTexture(GL_TEXTURE_2D, msys_u32_id(st->tex2d[u]));
+            }
+            if (g_gl.BindSampler) {
+                g_gl.BindSampler((GLuint)u, msys_u32_id(st->sampler[u]));
+            }
         }
+        GLenum active = st->active_texture >= (GLint)GL_TEXTURE0
+            ? (GLenum)st->active_texture : GL_TEXTURE0;
+        g_gl.ActiveTexture(active);
     }
-    g_gl.ActiveTexture((GLenum)st->active_texture);
 
     if (g_gl.BindBufferBase) {
         for (GLuint i = 0; i < MSYS_GL_UBO_SLOTS; i++) {
-            GLuint buf = (GLuint)st->ubo_buf[i];
-            if (buf != 0 && st->ubo_size[i] > 0 && g_gl.BindBufferRange) {
+            GLuint buf = msys_u32_id(st->ubo_buf[i]);
+            if (buf != 0u && st->ubo_start[i] >= 0 && st->ubo_size[i] > 0 && g_gl.BindBufferRange) {
                 g_gl.BindBufferRange(
                     GL_UNIFORM_BUFFER, i, buf,
                     (GLintptr)st->ubo_start[i], (GLsizeiptr)st->ubo_size[i]
@@ -765,15 +881,27 @@ void msys_gl_restore_state(void) {
             }
         }
     }
-    g_gl.BindBuffer(GL_UNIFORM_BUFFER, (GLuint)st->ubo_generic);
-    g_gl.BindVertexArray((GLuint)st->vao);
-    g_gl.BindBuffer(GL_ARRAY_BUFFER, (GLuint)st->array_buf);
-    g_gl.BindBuffer(GL_PIXEL_UNPACK_BUFFER, (GLuint)st->unpack_buf);
-    g_gl.UseProgram((GLuint)st->program);
-    g_gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)st->draw_fbo);
-    g_gl.BindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)st->read_fbo);
-    g_gl.Viewport(st->viewport[0], st->viewport[1], st->viewport[2], st->viewport[3]);
-    g_gl.Scissor(st->scissor_box[0], st->scissor_box[1], st->scissor_box[2], st->scissor_box[3]);
+    if (g_gl.BindBuffer) {
+        g_gl.BindBuffer(GL_UNIFORM_BUFFER, msys_u32_id(st->ubo_generic));
+    }
+    if (g_gl.BindVertexArray) {
+        g_gl.BindVertexArray(msys_u32_id(st->vao));
+    }
+    if (g_gl.BindBuffer) {
+        g_gl.BindBuffer(GL_ARRAY_BUFFER, msys_u32_id(st->array_buf));
+        g_gl.BindBuffer(GL_PIXEL_UNPACK_BUFFER, msys_u32_id(st->unpack_buf));
+    }
+    g_gl.UseProgram(msys_u32_id(st->program));
+    if (g_gl.BindFramebuffer) {
+        g_gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, msys_u32_id(st->draw_fbo));
+        g_gl.BindFramebuffer(GL_READ_FRAMEBUFFER, msys_u32_id(st->read_fbo));
+    }
+    if (g_gl.Viewport && st->viewport[2] >= 0 && st->viewport[3] >= 0) {
+        g_gl.Viewport(st->viewport[0], st->viewport[1], st->viewport[2], st->viewport[3]);
+    }
+    if (g_gl.Scissor && st->scissor_box[2] >= 0 && st->scissor_box[3] >= 0) {
+        g_gl.Scissor(st->scissor_box[0], st->scissor_box[1], st->scissor_box[2], st->scissor_box[3]);
+    }
 
     msys_set_enabled(GL_SCISSOR_TEST, st->scissor_test);
     msys_set_enabled(GL_BLEND, st->blend);
@@ -790,17 +918,21 @@ void msys_gl_restore_state(void) {
     }
 
     msys_set_enabled(GL_DEPTH_TEST, st->depth_test);
-    g_gl.DepthMask(st->depth_mask);
-    if (st->depth_func != 0) g_gl.DepthFunc((GLenum)st->depth_func);
+    if (g_gl.DepthMask) g_gl.DepthMask(st->depth_mask);
+    if (g_gl.DepthFunc && st->depth_func != 0) g_gl.DepthFunc((GLenum)st->depth_func);
     msys_set_enabled(GL_CULL_FACE, st->cull_face);
-    g_gl.ColorMask(st->color_mask[0], st->color_mask[1], st->color_mask[2], st->color_mask[3]);
+    if (g_gl.ColorMask) {
+        g_gl.ColorMask(st->color_mask[0], st->color_mask[1], st->color_mask[2], st->color_mask[3]);
+    }
     msys_set_enabled(GL_FRAMEBUFFER_SRGB, st->srgb);
-    if (st->alpha_test_checked && st->alpha_test) {
+    if (st->alpha_test_checked && st->alpha_test && g_gl.Enable) {
         g_gl.Enable(GL_ALPHA_TEST);
     }
 }
 
 static void msys_unpack_save_reset(MsysUnpackState *u) {
+    memset(u, 0, sizeof(*u));
+    u->alignment = 4;
     g_gl.GetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &u->pbo);
     g_gl.GetIntegerv(GL_UNPACK_ALIGNMENT, &u->alignment);
     g_gl.GetIntegerv(GL_UNPACK_ROW_LENGTH, &u->row_length);
@@ -809,23 +941,29 @@ static void msys_unpack_save_reset(MsysUnpackState *u) {
     g_gl.GetIntegerv(GL_UNPACK_IMAGE_HEIGHT, &u->image_height);
     g_gl.GetIntegerv(GL_UNPACK_SKIP_IMAGES, &u->skip_images);
 
-    g_gl.BindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
-    g_gl.PixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    g_gl.PixelStorei(GL_UNPACK_ROW_LENGTH, 0);
-    g_gl.PixelStorei(GL_UNPACK_SKIP_ROWS, 0);
-    g_gl.PixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
-    g_gl.PixelStorei(GL_UNPACK_IMAGE_HEIGHT, 0);
-    g_gl.PixelStorei(GL_UNPACK_SKIP_IMAGES, 0);
+    if (g_gl.BindBuffer) g_gl.BindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    if (g_gl.PixelStorei) {
+        g_gl.PixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        g_gl.PixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+        g_gl.PixelStorei(GL_UNPACK_SKIP_ROWS, 0);
+        g_gl.PixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
+        g_gl.PixelStorei(GL_UNPACK_IMAGE_HEIGHT, 0);
+        g_gl.PixelStorei(GL_UNPACK_SKIP_IMAGES, 0);
+    }
 }
 
 static void msys_unpack_restore(const MsysUnpackState *u) {
-    g_gl.PixelStorei(GL_UNPACK_ALIGNMENT, u->alignment);
-    g_gl.PixelStorei(GL_UNPACK_ROW_LENGTH, u->row_length);
-    g_gl.PixelStorei(GL_UNPACK_SKIP_ROWS, u->skip_rows);
-    g_gl.PixelStorei(GL_UNPACK_SKIP_PIXELS, u->skip_pixels);
-    g_gl.PixelStorei(GL_UNPACK_IMAGE_HEIGHT, u->image_height);
-    g_gl.PixelStorei(GL_UNPACK_SKIP_IMAGES, u->skip_images);
-    g_gl.BindBuffer(GL_PIXEL_UNPACK_BUFFER, (GLuint)u->pbo);
+    if (g_gl.PixelStorei) {
+        GLint align = (u->alignment == 1 || u->alignment == 2 || u->alignment == 4 || u->alignment == 8)
+            ? u->alignment : 4;
+        g_gl.PixelStorei(GL_UNPACK_ALIGNMENT, align);
+        g_gl.PixelStorei(GL_UNPACK_ROW_LENGTH, u->row_length >= 0 ? u->row_length : 0);
+        g_gl.PixelStorei(GL_UNPACK_SKIP_ROWS, u->skip_rows >= 0 ? u->skip_rows : 0);
+        g_gl.PixelStorei(GL_UNPACK_SKIP_PIXELS, u->skip_pixels >= 0 ? u->skip_pixels : 0);
+        g_gl.PixelStorei(GL_UNPACK_IMAGE_HEIGHT, u->image_height >= 0 ? u->image_height : 0);
+        g_gl.PixelStorei(GL_UNPACK_SKIP_IMAGES, u->skip_images >= 0 ? u->skip_images : 0);
+    }
+    if (g_gl.BindBuffer) g_gl.BindBuffer(GL_PIXEL_UNPACK_BUFFER, msys_u32_id(u->pbo));
 }
 
 int32_t msys_gl_vendor_info(uint8_t *out, size_t out_len) {
@@ -843,6 +981,7 @@ int32_t msys_gl_vendor_info(uint8_t *out, size_t out_len) {
 
 static GLuint msys_compile_shader(GLenum stage, const uint8_t *src, size_t len, uint8_t *err, size_t err_len) {
     if (!src || len == 0 || len > (size_t)INT32_MAX) return 0;
+    if (!g_gl.ShaderSource || !g_gl.CompileShader || !g_gl.GetShaderiv || !g_gl.DeleteShader) return 0;
     GLuint sh = g_gl.CreateShader(stage);
     if (!sh) return 0;
     const GLchar *ptrs[1] = { (const GLchar *)src };
@@ -852,10 +991,11 @@ static GLuint msys_compile_shader(GLenum stage, const uint8_t *src, size_t len, 
     GLint ok = 0;
     g_gl.GetShaderiv(sh, GL_COMPILE_STATUS, &ok);
     if (!ok) {
-        if (err && err_len > 0) {
+        if (err && err_len > 0 && g_gl.GetShaderInfoLog) {
             GLsizei written = 0;
             GLsizei cap = err_len > (size_t)INT32_MAX ? INT32_MAX : (GLsizei)err_len;
             g_gl.GetShaderInfoLog(sh, cap, &written, (GLchar *)err);
+            msys_null_term_log(err, err_len, written);
         }
         g_gl.DeleteShader(sh);
         return 0;
@@ -869,7 +1009,10 @@ uint32_t msys_gl_compile_program(
     uint8_t *err_out, size_t err_len
 ) {
     if (err_out && err_len > 0) err_out[0] = 0;
-    if (!g_gl.ready) return 0;
+    if (!g_gl.ready || !g_gl.AttachShader || !g_gl.DetachShader || !g_gl.LinkProgram ||
+        !g_gl.GetProgramiv || !g_gl.DeleteShader || !g_gl.DeleteProgram) {
+        return 0;
+    }
     GLuint vs = msys_compile_shader(GL_VERTEX_SHADER, vsh, vsh_len, err_out, err_len);
     if (!vs) return 0;
     GLuint fs = msys_compile_shader(GL_FRAGMENT_SHADER, fsh, fsh_len, err_out, err_len);
@@ -897,10 +1040,11 @@ uint32_t msys_gl_compile_program(
     GLint ok = 0;
     g_gl.GetProgramiv(prog, GL_LINK_STATUS, &ok);
     if (!ok) {
-        if (err_out && err_len > 0) {
+        if (err_out && err_len > 0 && g_gl.GetProgramInfoLog) {
             GLsizei written = 0;
             GLsizei cap = err_len > (size_t)INT32_MAX ? INT32_MAX : (GLsizei)err_len;
             g_gl.GetProgramInfoLog(prog, cap, &written, (GLchar *)err_out);
+            msys_null_term_log(err_out, err_len, written);
         }
         g_gl.DeleteProgram(prog);
         return 0;
@@ -913,7 +1057,8 @@ int64_t msys_gl_get_prog_binary(
     uint8_t *fmt_out, size_t fmt_len,
     uint8_t *bin_out, size_t bin_len
 ) {
-    if (!g_gl.ready || prog == 0 || g_gl.num_binary_formats <= 0 || !g_gl.GetProgramBinary) {
+    if (!g_gl.ready || prog == 0 || g_gl.num_binary_formats <= 0 ||
+        !g_gl.GetProgramBinary || !g_gl.GetProgramiv) {
         return 0;
     }
     GLint need = 0;
@@ -926,7 +1071,9 @@ int64_t msys_gl_get_prog_binary(
     GLenum fmt = 0;
     msys_drain_errors();
     g_gl.GetProgramBinary(prog, (GLsizei)need, &written, &fmt, bin_out);
-    if (g_gl.GetError() != GL_NO_ERROR || written <= 0) return -1;
+    if ((g_gl.GetError && g_gl.GetError() != GL_NO_ERROR) || written <= 0 || written > (GLsizei)need) {
+        return -1;
+    }
     if (fmt_out && fmt_len >= 4) {
         fmt_out[0] = (uint8_t)(fmt & 0xFFu);
         fmt_out[1] = (uint8_t)((fmt >> 8) & 0xFFu);
@@ -937,7 +1084,10 @@ int64_t msys_gl_get_prog_binary(
 }
 
 uint32_t msys_gl_load_prog_binary(uint32_t fmt, const uint8_t *bin, size_t bin_len) {
-    if (!g_gl.ready || g_gl.num_binary_formats <= 0 || !g_gl.ProgramBinary) return 0;
+    if (!g_gl.ready || g_gl.num_binary_formats <= 0 || !g_gl.ProgramBinary ||
+        !g_gl.GetProgramiv || !g_gl.DeleteProgram) {
+        return 0;
+    }
     if (!bin || bin_len == 0 || bin_len > (size_t)INT32_MAX) return 0;
     GLuint prog = g_gl.CreateProgram();
     if (!prog) return 0;
@@ -945,7 +1095,7 @@ uint32_t msys_gl_load_prog_binary(uint32_t fmt, const uint8_t *bin, size_t bin_l
     g_gl.ProgramBinary(prog, (GLenum)fmt, bin, (GLsizei)bin_len);
     GLint ok = 0;
     g_gl.GetProgramiv(prog, GL_LINK_STATUS, &ok);
-    if (g_gl.GetError() != GL_NO_ERROR || !ok) {
+    if ((g_gl.GetError && g_gl.GetError() != GL_NO_ERROR) || !ok) {
         g_gl.DeleteProgram(prog);
         return 0;
     }
@@ -953,7 +1103,7 @@ uint32_t msys_gl_load_prog_binary(uint32_t fmt, const uint8_t *bin, size_t bin_l
 }
 
 void msys_gl_delete_program(uint32_t prog) {
-    if (g_gl.ready && prog != 0) g_gl.DeleteProgram(prog);
+    if (g_gl.ready && prog != 0 && g_gl.DeleteProgram) g_gl.DeleteProgram(prog);
 }
 
 void msys_gl_use_program(uint32_t prog) {
@@ -987,9 +1137,10 @@ void msys_gl_uniform1i(uint32_t prog, const uint8_t *name, size_t name_len, int3
     } else if (g_gl.Uniform1i) {
         GLint prev = 0;
         g_gl.GetIntegerv(GL_CURRENT_PROGRAM, &prev);
-        if ((GLuint)prev != prog) g_gl.UseProgram(prog);
+        GLuint prev_u = msys_u32_id(prev);
+        if (prev_u != prog) g_gl.UseProgram(prog);
         g_gl.Uniform1i(loc, val);
-        if ((GLuint)prev != prog) g_gl.UseProgram((GLuint)prev);
+        if (prev_u != prog) g_gl.UseProgram(prev_u);
     }
 }
 
@@ -1004,9 +1155,10 @@ void msys_gl_uniform4f(
     } else if (g_gl.Uniform4f) {
         GLint prev = 0;
         g_gl.GetIntegerv(GL_CURRENT_PROGRAM, &prev);
-        if ((GLuint)prev != prog) g_gl.UseProgram(prog);
+        GLuint prev_u = msys_u32_id(prev);
+        if (prev_u != prog) g_gl.UseProgram(prog);
         g_gl.Uniform4f(loc, x, y, z, w);
-        if ((GLuint)prev != prog) g_gl.UseProgram((GLuint)prev);
+        if (prev_u != prog) g_gl.UseProgram(prev_u);
     }
 }
 
@@ -1023,14 +1175,16 @@ void msys_gl_uniform_mat4(
     } else if (g_gl.UniformMatrix4fv) {
         GLint prev = 0;
         g_gl.GetIntegerv(GL_CURRENT_PROGRAM, &prev);
-        if ((GLuint)prev != prog) g_gl.UseProgram(prog);
+        GLuint prev_u = msys_u32_id(prev);
+        if (prev_u != prog) g_gl.UseProgram(prog);
         g_gl.UniformMatrix4fv(loc, 1, tr, vals);
-        if ((GLuint)prev != prog) g_gl.UseProgram((GLuint)prev);
+        if (prev_u != prog) g_gl.UseProgram(prev_u);
     }
 }
 
 uint32_t msys_gl_create_buffer(uint64_t size, uint32_t usage) {
-    if (!g_gl.ready || size == 0) return 0;
+    if (!g_gl.ready || size == 0u || size > (uint64_t)PTRDIFF_MAX) return 0;
+    if (!g_gl.BindBuffer || !g_gl.BufferData) return 0;
     GLuint buf = 0;
     g_gl.GenBuffers(1, &buf);
     if (!buf) return 0;
@@ -1038,7 +1192,7 @@ uint32_t msys_gl_create_buffer(uint64_t size, uint32_t usage) {
     g_gl.GetIntegerv(GL_ARRAY_BUFFER_BINDING, &prev);
     g_gl.BindBuffer(GL_ARRAY_BUFFER, buf);
     g_gl.BufferData(GL_ARRAY_BUFFER, (GLsizeiptr)size, NULL, usage ? (GLenum)usage : GL_DYNAMIC_DRAW);
-    g_gl.BindBuffer(GL_ARRAY_BUFFER, (GLuint)prev);
+    g_gl.BindBuffer(GL_ARRAY_BUFFER, msys_u32_id(prev));
     return buf;
 }
 
@@ -1051,6 +1205,11 @@ void msys_gl_update_buffer(
     const uint8_t *data, size_t data_len
 ) {
     if (!g_gl.ready || buf == 0 || !data || data_len == 0) return;
+    if (!g_gl.BindBuffer || !g_gl.BufferSubData) return;
+    if (off > (uint64_t)PTRDIFF_MAX || data_len > (size_t)PTRDIFF_MAX ||
+        off > (uint64_t)PTRDIFF_MAX - (uint64_t)data_len) {
+        return;
+    }
     GLenum t = target ? (GLenum)target : GL_ARRAY_BUFFER;
     g_gl.BindBuffer(t, buf);
     g_gl.BufferSubData(t, (GLintptr)off, (GLsizeiptr)data_len, data);
@@ -1058,7 +1217,11 @@ void msys_gl_update_buffer(
 
 void msys_gl_bind_ubo_base(uint32_t binding, uint32_t buf, uint64_t off, uint64_t size) {
     if (!g_gl.ready) return;
-    if (size > 0 && buf != 0 && g_gl.BindBufferRange) {
+    if (size > 0u && buf != 0u && g_gl.BindBufferRange) {
+        if (off > (uint64_t)PTRDIFF_MAX || size > (uint64_t)PTRDIFF_MAX ||
+            off > (uint64_t)PTRDIFF_MAX - size) {
+            return;
+        }
         g_gl.BindBufferRange(GL_UNIFORM_BUFFER, binding, buf, (GLintptr)off, (GLsizeiptr)size);
     } else if (g_gl.BindBufferBase) {
         g_gl.BindBufferBase(GL_UNIFORM_BUFFER, binding, buf);
@@ -1070,6 +1233,7 @@ uint32_t msys_gl_create_tex2d(
     uint32_t fmt, uint32_t ty, int32_t filter, int32_t wrap
 ) {
     if (!g_gl.ready || w <= 0 || h <= 0) return 0;
+    if (!g_gl.GenTextures || !g_gl.BindTexture || !g_gl.TexParameteri || !g_gl.TexImage2D) return 0;
     GLuint tex = 0;
     g_gl.GenTextures(1, &tex);
     if (!tex) return 0;
@@ -1098,7 +1262,7 @@ uint32_t msys_gl_create_tex2d(
     g_gl.TexImage2D(GL_TEXTURE_2D, 0, (GLint)internal_fmt, w, h, 0, (GLenum)fmt, (GLenum)ty, NULL);
 
     msys_unpack_restore(&up);
-    g_gl.BindTexture(GL_TEXTURE_2D, (GLuint)prev_tex);
+    g_gl.BindTexture(GL_TEXTURE_2D, msys_u32_id(prev_tex));
     return tex;
 }
 
@@ -1111,6 +1275,17 @@ void msys_gl_upload_tex2d(
     const uint8_t *pixels, size_t pixels_len
 ) {
     if (!g_gl.ready || tex == 0 || w <= 0 || h <= 0 || !pixels || pixels_len == 0) return;
+    if (!g_gl.BindTexture || !g_gl.TexSubImage2D) return;
+    uint64_t bpp = msys_tex_bytes_per_pixel((GLenum)fmt, (GLenum)ty);
+    if (bpp > 0u) {
+        uint64_t uw = (uint64_t)w;
+        uint64_t uh = (uint64_t)h;
+        if (uw > UINT64_MAX / bpp) return;
+        uint64_t row = uw * bpp;
+        if (uh > UINT64_MAX / row || row * uh > (uint64_t)pixels_len) return;
+    } else if ((uint64_t)w * (uint64_t)h > (uint64_t)pixels_len) {
+        return;
+    }
     GLint prev_tex = 0;
     g_gl.GetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex);
     MsysUnpackState up;
@@ -1120,7 +1295,7 @@ void msys_gl_upload_tex2d(
     g_gl.TexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, (GLenum)fmt, (GLenum)ty, pixels);
 
     msys_unpack_restore(&up);
-    g_gl.BindTexture(GL_TEXTURE_2D, (GLuint)prev_tex);
+    g_gl.BindTexture(GL_TEXTURE_2D, msys_u32_id(prev_tex));
 }
 
 void msys_gl_upload_sub_tex2d(
@@ -1128,7 +1303,8 @@ void msys_gl_upload_sub_tex2d(
     const uint8_t *rgba, size_t rgba_len
 ) {
     if (!g_gl.ready || tex == 0 || x < 0 || y < 0 || w <= 0 || h <= 0 || !rgba) return;
-    if (!g_gl.TexSubImage2D) return;
+    if (x > INT32_MAX - w || y > INT32_MAX - h) return;
+    if (!g_gl.BindTexture || !g_gl.TexSubImage2D) return;
     uint64_t need = (uint64_t)w * (uint64_t)h * 4u;
     if (need > (uint64_t)rgba_len) return;
 
@@ -1141,17 +1317,21 @@ void msys_gl_upload_sub_tex2d(
     g_gl.TexSubImage2D(GL_TEXTURE_2D, 0, x, y, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
 
     msys_unpack_restore(&up);
-    g_gl.BindTexture(GL_TEXTURE_2D, (GLuint)prev_tex);
+    g_gl.BindTexture(GL_TEXTURE_2D, msys_u32_id(prev_tex));
 }
 
 void msys_gl_bind_tex_unit(uint32_t unit, uint32_t tex) {
-    if (!g_gl.ready) return;
+    if (!g_gl.ready || unit >= 1024u || !g_gl.ActiveTexture || !g_gl.BindTexture) return;
     g_gl.ActiveTexture(GL_TEXTURE0 + unit);
     g_gl.BindTexture(GL_TEXTURE_2D, tex);
 }
 
 uint32_t msys_gl_create_fbo(uint32_t color0, uint32_t color1, uint32_t color2, uint32_t depth) {
-    if (!g_gl.ready) return 0;
+    if (!g_gl.ready || (color0 == 0u && color1 == 0u && color2 == 0u && depth == 0u)) return 0;
+    if (!g_gl.BindFramebuffer || !g_gl.FramebufferTexture2D ||
+        !g_gl.CheckFramebufferStatus || !g_gl.DeleteFramebuffers) {
+        return 0;
+    }
     GLuint fbo = 0;
     g_gl.GenFramebuffers(1, &fbo);
     if (!fbo) return 0;
@@ -1186,7 +1366,7 @@ uint32_t msys_gl_create_fbo(uint32_t color0, uint32_t color1, uint32_t color2, u
         }
     }
     GLenum status = g_gl.CheckFramebufferStatus(GL_DRAW_FRAMEBUFFER);
-    g_gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)prev_fbo);
+    g_gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, msys_u32_id(prev_fbo));
     if (status != GL_FRAMEBUFFER_COMPLETE) {
         g_gl.DeleteFramebuffers(1, &fbo);
         return 0;
@@ -1199,9 +1379,9 @@ void msys_gl_delete_fbo(uint32_t fbo) {
 }
 
 void msys_gl_bind_fbo(uint32_t fbo, int32_t w, int32_t h) {
-    if (!g_gl.ready) return;
+    if (!g_gl.ready || !g_gl.BindFramebuffer) return;
     g_gl.BindFramebuffer(GL_FRAMEBUFFER, fbo);
-    if (w > 0 && h > 0) g_gl.Viewport(0, 0, w, h);
+    if (w > 0 && h > 0 && g_gl.Viewport) g_gl.Viewport(0, 0, w, h);
 }
 
 static void msys_blit_impl(
@@ -1209,21 +1389,21 @@ static void msys_blit_impl(
     int32_t sw, int32_t sh, int32_t dw, int32_t dh,
     GLbitfield mask, GLenum filter
 ) {
-    if (!g_gl.ready || !g_gl.BlitFramebuffer) return;
+    if (!g_gl.ready || !g_gl.BlitFramebuffer || !g_gl.BindFramebuffer) return;
     if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) return;
     GLint prev_read = 0, prev_draw = 0;
     g_gl.GetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prev_read);
     g_gl.GetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prev_draw);
-    GLboolean sc = g_gl.IsEnabled(GL_SCISSOR_TEST);
-    if (sc) g_gl.Disable(GL_SCISSOR_TEST);
+    GLboolean sc = g_gl.IsEnabled ? g_gl.IsEnabled(GL_SCISSOR_TEST) : GL_FALSE;
+    if (sc && g_gl.Disable) g_gl.Disable(GL_SCISSOR_TEST);
 
     g_gl.BindFramebuffer(GL_READ_FRAMEBUFFER, src_fbo);
     g_gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, dst_fbo);
     g_gl.BlitFramebuffer(0, 0, sw, sh, 0, 0, dw, dh, mask, filter);
 
-    if (sc) g_gl.Enable(GL_SCISSOR_TEST);
-    g_gl.BindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)prev_read);
-    g_gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)prev_draw);
+    if (sc && g_gl.Enable) g_gl.Enable(GL_SCISSOR_TEST);
+    g_gl.BindFramebuffer(GL_READ_FRAMEBUFFER, msys_u32_id(prev_read));
+    g_gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, msys_u32_id(prev_draw));
 }
 
 void msys_gl_blit_depth(uint32_t src_fbo, uint32_t dst_fbo, int32_t w, int32_t h) {
@@ -1250,17 +1430,21 @@ void msys_gl_delete_vao(uint32_t vao) {
 }
 
 void msys_gl_draw_fullscreen(uint32_t vao) {
-    if (!g_gl.ready) return;
+    if (!g_gl.ready || !g_gl.BindVertexArray) return;
     if (vao == 0) {
         if (g_gl.empty_vao == 0) g_gl.GenVertexArrays(1, &g_gl.empty_vao);
         vao = g_gl.empty_vao;
+        if (vao == 0) return;
     }
     g_gl.BindVertexArray(vao);
     g_gl.DrawArrays(GL_TRIANGLES, 0, 3);
 }
 
 uint32_t msys_gl_create_ui_vao(uint32_t vbo) {
-    if (!g_gl.ready || vbo == 0 || !g_gl.VertexAttribPointer || !g_gl.VertexAttribDivisor) return 0;
+    if (!g_gl.ready || vbo == 0 || !g_gl.BindVertexArray || !g_gl.BindBuffer ||
+        !g_gl.EnableVertexAttribArray || !g_gl.VertexAttribPointer || !g_gl.VertexAttribDivisor) {
+        return 0;
+    }
     GLuint vao = 0;
     g_gl.GenVertexArrays(1, &vao);
     if (!vao) return 0;
@@ -1302,8 +1486,8 @@ uint32_t msys_gl_create_ui_vao(uint32_t vbo) {
     g_gl.VertexAttribPointer(5, 4, GL_UNSIGNED_BYTE, GL_FALSE, 40, (const void *)(uintptr_t)36);
     g_gl.VertexAttribDivisor(5, 1);
 
-    g_gl.BindVertexArray((GLuint)prev_vao);
-    g_gl.BindBuffer(GL_ARRAY_BUFFER, (GLuint)prev_vbo);
+    g_gl.BindVertexArray(msys_u32_id(prev_vao));
+    g_gl.BindBuffer(GL_ARRAY_BUFFER, msys_u32_id(prev_vbo));
     return vao;
 }
 
@@ -1312,16 +1496,15 @@ void msys_gl_draw_ui_instanced(
     const uint8_t *instances, size_t instances_len, int32_t count
 ) {
     if (!g_gl.ready || vao == 0 || vbo == 0 || !instances || count <= 0) return;
-    if (!g_gl.DrawArraysInstanced) return;
-    size_t max_count = instances_len / 40u;
-    size_t draw_count = (size_t)count < max_count ? (size_t)count : max_count;
-    if (draw_count == 0) return;
-    size_t bytes = draw_count * 40u;
+    if (!g_gl.BindBuffer || !g_gl.BufferData || !g_gl.BindVertexArray || !g_gl.DrawArraysInstanced) return;
+    size_t bytes = 0u;
+    size_t draw_count = msys_clamp_inst_count(instances_len, (size_t)count, 40u, &bytes);
+    if (draw_count == 0u) return;
 
     g_gl.BindBuffer(GL_ARRAY_BUFFER, vbo);
     g_gl.BufferData(GL_ARRAY_BUFFER, (GLsizeiptr)bytes, instances, GL_STREAM_DRAW);
 
-    g_gl.Enable(GL_BLEND);
+    if (g_gl.Enable) g_gl.Enable(GL_BLEND);
     if (g_gl.BlendFuncSeparate) {
         g_gl.BlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     } else if (g_gl.BlendFunc) {
@@ -1332,7 +1515,8 @@ void msys_gl_draw_ui_instanced(
 }
 
 uint32_t msys_gl_create_beam_vao(uint32_t inst_vbo) {
-    if (!g_gl.ready || inst_vbo == 0 || !g_gl.VertexAttribPointer ||
+    if (!g_gl.ready || inst_vbo == 0 || !g_gl.BindVertexArray || !g_gl.BindBuffer ||
+        !g_gl.EnableVertexAttribArray || !g_gl.VertexAttribPointer ||
         !g_gl.VertexAttribIPointer || !g_gl.VertexAttribDivisor) {
         return 0;
     }
@@ -1372,8 +1556,8 @@ uint32_t msys_gl_create_beam_vao(uint32_t inst_vbo) {
     g_gl.VertexAttribIPointer(4, 4, GL_UNSIGNED_SHORT, 48, (const void *)(uintptr_t)40);
     g_gl.VertexAttribDivisor(4, 1);
 
-    g_gl.BindVertexArray((GLuint)prev_vao);
-    g_gl.BindBuffer(GL_ARRAY_BUFFER, (GLuint)prev_vbo);
+    g_gl.BindVertexArray(msys_u32_id(prev_vao));
+    g_gl.BindBuffer(GL_ARRAY_BUFFER, msys_u32_id(prev_vbo));
     return vao;
 }
 
@@ -1383,20 +1567,19 @@ void msys_gl_draw_beams_instanced(
     uint32_t ubo_buf, uint32_t additive
 ) {
     if (!g_gl.ready || prog == 0 || vao == 0 || inst_vbo == 0 || !data || count == 0) return;
-    if (!g_gl.DrawArraysInstanced || g_state_depth >= MSYS_GL_STATE_STACK) return;
-    size_t max_count = data_len / 48u;
-    size_t draw_count = (size_t)count < max_count ? (size_t)count : max_count;
-    if (draw_count == 0) return;
-    if (draw_count > (size_t)INT32_MAX) draw_count = (size_t)INT32_MAX;
-    size_t bytes = draw_count * 48u;
+    if (!g_gl.BindBuffer || !g_gl.BufferData || !g_gl.BindVertexArray || !g_gl.DrawArraysInstanced) return;
+    if (g_state_depth >= MSYS_GL_STATE_STACK || g_state_overflow > 0) return;
+    size_t bytes = 0u;
+    size_t draw_count = msys_clamp_inst_count(data_len, (size_t)count, 48u, &bytes);
+    if (draw_count == 0u) return;
 
     msys_gl_save_state();
 
-    g_gl.Enable(GL_DEPTH_TEST);
+    if (g_gl.Enable) g_gl.Enable(GL_DEPTH_TEST);
     if (g_gl.DepthFunc) g_gl.DepthFunc(GL_LEQUAL);
-    g_gl.DepthMask(GL_FALSE);
-    g_gl.Disable(GL_CULL_FACE);
-    g_gl.Enable(GL_BLEND);
+    if (g_gl.DepthMask) g_gl.DepthMask(GL_FALSE);
+    if (g_gl.Disable) g_gl.Disable(GL_CULL_FACE);
+    if (g_gl.Enable) g_gl.Enable(GL_BLEND);
     if (g_gl.BlendEquationSeparate) {
         g_gl.BlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
     }
@@ -1421,6 +1604,7 @@ void msys_gl_draw_beams_instanced(
 
 uint32_t msys_gl_create_mesh_vao(uint32_t vert_vbo, uint32_t idx_ebo, uint32_t inst_vbo) {
     if (!g_gl.ready || vert_vbo == 0 || idx_ebo == 0 || inst_vbo == 0 ||
+        !g_gl.BindVertexArray || !g_gl.BindBuffer || !g_gl.EnableVertexAttribArray ||
         !g_gl.VertexAttribPointer || !g_gl.VertexAttribIPointer || !g_gl.VertexAttribDivisor) {
         return 0;
     }
@@ -1506,11 +1690,12 @@ uint32_t msys_gl_create_mesh_vao(uint32_t vert_vbo, uint32_t idx_ebo, uint32_t i
 
     /* Restore prior VAO first so idx_ebo stays attached to vao; only restore
      * GL_ELEMENT_ARRAY_BUFFER when a VAO is active or on a compat context. */
-    g_gl.BindVertexArray((GLuint)prev_vao);
-    if (prev_vao != 0 || !g_gl.is_core_profile) {
-        g_gl.BindBuffer(GL_ELEMENT_ARRAY_BUFFER, (GLuint)prev_ebo);
+    GLuint prev_vao_u = msys_u32_id(prev_vao);
+    g_gl.BindVertexArray(prev_vao_u);
+    if (prev_vao_u != 0u || !g_gl.is_core_profile) {
+        g_gl.BindBuffer(GL_ELEMENT_ARRAY_BUFFER, msys_u32_id(prev_ebo));
     }
-    g_gl.BindBuffer(GL_ARRAY_BUFFER, (GLuint)prev_vbo);
+    g_gl.BindBuffer(GL_ARRAY_BUFFER, msys_u32_id(prev_vbo));
     return vao;
 }
 
@@ -1524,20 +1709,19 @@ void msys_gl_draw_meshes_instanced(
         !inst_data || inst_count == 0 || idx_count > (uint32_t)INT32_MAX) {
         return;
     }
-    if (!g_gl.DrawElementsInstanced || g_state_depth >= MSYS_GL_STATE_STACK) return;
-    size_t max_count = inst_data_len / 64u;
-    size_t draw_count = (size_t)inst_count < max_count ? (size_t)inst_count : max_count;
-    if (draw_count == 0) return;
-    if (draw_count > (size_t)INT32_MAX) draw_count = (size_t)INT32_MAX;
-    size_t bytes = draw_count * 64u;
+    if (!g_gl.BindBuffer || !g_gl.BufferData || !g_gl.BindVertexArray || !g_gl.DrawElementsInstanced) return;
+    if (g_state_depth >= MSYS_GL_STATE_STACK || g_state_overflow > 0) return;
+    size_t bytes = 0u;
+    size_t draw_count = msys_clamp_inst_count(inst_data_len, (size_t)inst_count, 64u, &bytes);
+    if (draw_count == 0u) return;
 
     msys_gl_save_state();
 
-    g_gl.Enable(GL_DEPTH_TEST);
+    if (g_gl.Enable) g_gl.Enable(GL_DEPTH_TEST);
     if (g_gl.DepthFunc) g_gl.DepthFunc(GL_LEQUAL);
-    g_gl.DepthMask(GL_TRUE);
-    g_gl.Enable(GL_CULL_FACE);
-    g_gl.Disable(GL_BLEND);
+    if (g_gl.DepthMask) g_gl.DepthMask(GL_TRUE);
+    if (g_gl.Enable) g_gl.Enable(GL_CULL_FACE);
+    if (g_gl.Disable) g_gl.Disable(GL_BLEND);
 
     g_gl.BindBuffer(GL_ARRAY_BUFFER, inst_vbo);
     g_gl.BufferData(GL_ARRAY_BUFFER, (GLsizeiptr)bytes, inst_data, GL_STREAM_DRAW);
@@ -1548,15 +1732,17 @@ void msys_gl_draw_meshes_instanced(
         g_gl.BindBufferBase(GL_UNIFORM_BUFFER, 6u, bone_ubo_buf);
     }
 
-    const GLuint texs[3] = { atlas_tex, mat_lut_tex, lightmap_tex };
-    for (GLuint u = 0; u < 3u; u++) {
-        g_gl.ActiveTexture(GL_TEXTURE0 + u);
-        g_gl.BindTexture(GL_TEXTURE_2D, texs[u]);
-        if (g_gl.BindSampler) {
-            g_gl.BindSampler(u, 0);
+    if (g_gl.ActiveTexture && g_gl.BindTexture) {
+        const GLuint texs[3] = { atlas_tex, mat_lut_tex, lightmap_tex };
+        for (GLuint u = 0; u < 3u; u++) {
+            g_gl.ActiveTexture(GL_TEXTURE0 + u);
+            g_gl.BindTexture(GL_TEXTURE_2D, texs[u]);
+            if (g_gl.BindSampler) {
+                g_gl.BindSampler(u, 0);
+            }
         }
+        g_gl.ActiveTexture(GL_TEXTURE0);
     }
-    g_gl.ActiveTexture(GL_TEXTURE0);
 
     g_gl.UseProgram(prog);
     g_gl.BindVertexArray(vao);
@@ -1568,7 +1754,8 @@ void msys_gl_draw_meshes_instanced(
 }
 
 uint32_t msys_gl_create_particle_vao(uint32_t inst_vbo) {
-    if (!g_gl.ready || inst_vbo == 0 || !g_gl.VertexAttribPointer ||
+    if (!g_gl.ready || inst_vbo == 0 || !g_gl.BindVertexArray || !g_gl.BindBuffer ||
+        !g_gl.EnableVertexAttribArray || !g_gl.VertexAttribPointer ||
         !g_gl.VertexAttribIPointer || !g_gl.VertexAttribDivisor) {
         return 0;
     }
@@ -1608,8 +1795,8 @@ uint32_t msys_gl_create_particle_vao(uint32_t inst_vbo) {
     g_gl.VertexAttribIPointer(4, 4, GL_UNSIGNED_BYTE, 32, (const void *)(uintptr_t)28);
     g_gl.VertexAttribDivisor(4, 1);
 
-    g_gl.BindVertexArray((GLuint)prev_vao);
-    g_gl.BindBuffer(GL_ARRAY_BUFFER, (GLuint)prev_vbo);
+    g_gl.BindVertexArray(msys_u32_id(prev_vao));
+    g_gl.BindBuffer(GL_ARRAY_BUFFER, msys_u32_id(prev_vbo));
     return vao;
 }
 
@@ -1619,24 +1806,23 @@ void msys_gl_draw_particles_instanced(
     uint32_t ubo_buf, uint32_t atlas_tex, uint32_t blend_mode
 ) {
     if (!g_gl.ready || prog == 0 || vao == 0 || inst_vbo == 0 || !data || count == 0) return;
-    if (!g_gl.DrawArraysInstanced || g_state_depth >= MSYS_GL_STATE_STACK) return;
-    size_t max_count = data_len / 32u;
-    size_t draw_count = (size_t)count < max_count ? (size_t)count : max_count;
-    if (draw_count == 0) return;
-    if (draw_count > (size_t)INT32_MAX) draw_count = (size_t)INT32_MAX;
-    size_t bytes = draw_count * 32u;
+    if (!g_gl.BindBuffer || !g_gl.BufferData || !g_gl.BindVertexArray || !g_gl.DrawArraysInstanced) return;
+    if (g_state_depth >= MSYS_GL_STATE_STACK || g_state_overflow > 0) return;
+    size_t bytes = 0u;
+    size_t draw_count = msys_clamp_inst_count(data_len, (size_t)count, 32u, &bytes);
+    if (draw_count == 0u) return;
 
     msys_gl_save_state();
 
-    g_gl.Enable(GL_DEPTH_TEST);
+    if (g_gl.Enable) g_gl.Enable(GL_DEPTH_TEST);
     if (g_gl.DepthFunc) g_gl.DepthFunc(GL_LEQUAL);
-    g_gl.Disable(GL_CULL_FACE);
+    if (g_gl.Disable) g_gl.Disable(GL_CULL_FACE);
     if (blend_mode == 0u) {
-        g_gl.DepthMask(GL_TRUE);
-        g_gl.Disable(GL_BLEND);
+        if (g_gl.DepthMask) g_gl.DepthMask(GL_TRUE);
+        if (g_gl.Disable) g_gl.Disable(GL_BLEND);
     } else {
-        g_gl.DepthMask(GL_FALSE);
-        g_gl.Enable(GL_BLEND);
+        if (g_gl.DepthMask) g_gl.DepthMask(GL_FALSE);
+        if (g_gl.Enable) g_gl.Enable(GL_BLEND);
         if (g_gl.BlendEquationSeparate) {
             g_gl.BlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
         }
@@ -1658,10 +1844,12 @@ void msys_gl_draw_particles_instanced(
         g_gl.BindBufferBase(GL_UNIFORM_BUFFER, 7u, ubo_buf);
     }
 
-    g_gl.ActiveTexture(GL_TEXTURE0);
-    g_gl.BindTexture(GL_TEXTURE_2D, atlas_tex);
-    if (g_gl.BindSampler) {
-        g_gl.BindSampler(0, 0);
+    if (g_gl.ActiveTexture && g_gl.BindTexture) {
+        g_gl.ActiveTexture(GL_TEXTURE0);
+        g_gl.BindTexture(GL_TEXTURE_2D, atlas_tex);
+        if (g_gl.BindSampler) {
+            g_gl.BindSampler(0, 0);
+        }
     }
 
     g_gl.UseProgram(prog);
@@ -1689,8 +1877,8 @@ _Static_assert(offsetof(MsysChunkQuad, light_blk) == 8u, "light_blk offset");
 _Static_assert(offsetof(MsysChunkQuad, tint_rgba) == 12u, "tint_rgba offset");
 
 uint32_t msys_gl_create_chunk_vao(uint32_t quad_vbo) {
-    if (!g_gl.ready || quad_vbo == 0 || !g_gl.EnableVertexAttribArray ||
-        !g_gl.VertexAttribIPointer || !g_gl.VertexAttribDivisor) {
+    if (!g_gl.ready || quad_vbo == 0 || !g_gl.BindVertexArray || !g_gl.BindBuffer ||
+        !g_gl.EnableVertexAttribArray || !g_gl.VertexAttribIPointer || !g_gl.VertexAttribDivisor) {
         return 0;
     }
     GLuint vao = 0;
@@ -1744,17 +1932,18 @@ void msys_gl_draw_chunk_quads(
     uint32_t pass
 ) {
     if (!g_gl.ready || prog == 0 || vao == 0 || quad_count == 0 || pass > 2u) return;
-    if (!g_gl.DrawArraysInstanced || g_state_depth >= MSYS_GL_STATE_STACK) return;
+    if (!g_gl.BindVertexArray || !g_gl.DrawArraysInstanced) return;
+    if (g_state_depth >= MSYS_GL_STATE_STACK || g_state_overflow > 0) return;
     uint32_t draw_count = quad_count > (uint32_t)INT32_MAX ? (uint32_t)INT32_MAX : quad_count;
 
     msys_gl_save_state();
 
-    g_gl.Enable(GL_DEPTH_TEST);
+    if (g_gl.Enable) g_gl.Enable(GL_DEPTH_TEST);
     if (g_gl.DepthFunc) g_gl.DepthFunc(GL_LEQUAL);
-    g_gl.Enable(GL_CULL_FACE);
+    if (g_gl.Enable) g_gl.Enable(GL_CULL_FACE);
     if (pass == 2u) {
-        g_gl.DepthMask(GL_FALSE);
-        g_gl.Enable(GL_BLEND);
+        if (g_gl.DepthMask) g_gl.DepthMask(GL_FALSE);
+        if (g_gl.Enable) g_gl.Enable(GL_BLEND);
         if (g_gl.BlendEquationSeparate) {
             g_gl.BlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
         }
@@ -1764,18 +1953,20 @@ void msys_gl_draw_chunk_quads(
             g_gl.BlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         }
     } else {
-        g_gl.DepthMask(GL_TRUE);
-        g_gl.Disable(GL_BLEND);
+        if (g_gl.DepthMask) g_gl.DepthMask(GL_TRUE);
+        if (g_gl.Disable) g_gl.Disable(GL_BLEND);
     }
 
     if (ubo_buf != 0 && g_gl.BindBufferBase) {
         g_gl.BindBufferBase(GL_UNIFORM_BUFFER, 7u, ubo_buf);
     }
 
-    g_gl.ActiveTexture(GL_TEXTURE0);
-    g_gl.BindTexture(GL_TEXTURE_2D, atlas_tex);
-    if (g_gl.BindSampler) {
-        g_gl.BindSampler(0, 0);
+    if (g_gl.ActiveTexture && g_gl.BindTexture) {
+        g_gl.ActiveTexture(GL_TEXTURE0);
+        g_gl.BindTexture(GL_TEXTURE_2D, atlas_tex);
+        if (g_gl.BindSampler) {
+            g_gl.BindSampler(0, 0);
+        }
     }
 
     g_gl.UseProgram(prog);
@@ -1807,6 +1998,7 @@ int32_t msys_gl_read_pbo_rgba8(
     uint8_t *out, size_t out_len
 ) {
     if (!g_gl.ready || !out || w <= 0 || h <= 0) return -1;
+    if (!g_gl.BindFramebuffer || !g_gl.ReadPixels) return -1;
     uint64_t need64 = (uint64_t)w * (uint64_t)h * 4u;
     if (need64 > (uint64_t)INT32_MAX || need64 > (uint64_t)out_len) return -1;
 
@@ -1819,20 +2011,25 @@ int32_t msys_gl_read_pbo_rgba8(
     g_gl.GetIntegerv(GL_PACK_SKIP_PIXELS, &skip_p);
 
     g_gl.BindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
-    g_gl.BindBuffer(GL_PIXEL_PACK_BUFFER, 0);
-    g_gl.PixelStorei(GL_PACK_ALIGNMENT, 1);
-    g_gl.PixelStorei(GL_PACK_ROW_LENGTH, 0);
-    g_gl.PixelStorei(GL_PACK_SKIP_ROWS, 0);
-    g_gl.PixelStorei(GL_PACK_SKIP_PIXELS, 0);
+    if (g_gl.BindBuffer) g_gl.BindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    if (g_gl.PixelStorei) {
+        g_gl.PixelStorei(GL_PACK_ALIGNMENT, 1);
+        g_gl.PixelStorei(GL_PACK_ROW_LENGTH, 0);
+        g_gl.PixelStorei(GL_PACK_SKIP_ROWS, 0);
+        g_gl.PixelStorei(GL_PACK_SKIP_PIXELS, 0);
+    }
 
     g_gl.ReadPixels(x, y, w, h, GL_RGBA, GL_UNSIGNED_BYTE, out);
 
-    g_gl.PixelStorei(GL_PACK_ALIGNMENT, align);
-    g_gl.PixelStorei(GL_PACK_ROW_LENGTH, row_len);
-    g_gl.PixelStorei(GL_PACK_SKIP_ROWS, skip_r);
-    g_gl.PixelStorei(GL_PACK_SKIP_PIXELS, skip_p);
-    g_gl.BindBuffer(GL_PIXEL_PACK_BUFFER, (GLuint)prev_pbo);
-    g_gl.BindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)prev_read);
+    if (g_gl.PixelStorei) {
+        GLint safe_align = (align == 1 || align == 2 || align == 4 || align == 8) ? align : 4;
+        g_gl.PixelStorei(GL_PACK_ALIGNMENT, safe_align);
+        g_gl.PixelStorei(GL_PACK_ROW_LENGTH, row_len >= 0 ? row_len : 0);
+        g_gl.PixelStorei(GL_PACK_SKIP_ROWS, skip_r >= 0 ? skip_r : 0);
+        g_gl.PixelStorei(GL_PACK_SKIP_PIXELS, skip_p >= 0 ? skip_p : 0);
+    }
+    if (g_gl.BindBuffer) g_gl.BindBuffer(GL_PIXEL_PACK_BUFFER, msys_u32_id(prev_pbo));
+    g_gl.BindFramebuffer(GL_READ_FRAMEBUFFER, msys_u32_id(prev_read));
     return (int32_t)need64;
 }
 
@@ -1849,9 +2046,15 @@ void msys_gl_timer_begin(void) {
     if (!g_gl.ready || g_gl.timer_active) return;
     if (!g_gl.GenQueries || !g_gl.BeginQuery || !g_gl.EndQuery || !g_gl.GetQueryObjectui64v) return;
     if (!g_gl.timer_ready) {
+        g_gl.timer_q[0] = 0;
+        g_gl.timer_q[1] = 0;
         g_gl.GenQueries(2, g_gl.timer_q);
         g_gl.timer_ready = (g_gl.timer_q[0] != 0 && g_gl.timer_q[1] != 0);
-        if (!g_gl.timer_ready) return;
+        if (!g_gl.timer_ready) {
+            g_gl.timer_q[0] = 0;
+            g_gl.timer_q[1] = 0;
+            return;
+        }
     }
     g_gl.BeginQuery(GL_TIME_ELAPSED, g_gl.timer_q[g_gl.timer_idx]);
     g_gl.timer_active = 1;

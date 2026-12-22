@@ -1,0 +1,956 @@
+namespace text
+
+priv fn fuzz_rng_next(mut state: u64) -> u64 {
+    let x: u64 = state
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    state = x
+    x
+}
+
+priv fn fuzz_patch_u32_le(mut buf: Vec<u8>, off: u64, v: u32) {
+    buf[off] = (v & 0xFFu32).to_u8()
+    buf[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    buf[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    buf[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+priv fn fuzz_clone_vec(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(src.len())
+    let i: u64 = 0u64
+    while i < src.len() {
+        out.push(src[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn fuzz_strict_str(raw: [u8]) -> str {
+    try {
+        std.text.from_utf8_slice(raw)?
+    } catch {
+        std.Malformed { .. } => {
+            assert false
+            ""
+        },
+    }
+}
+
+priv fn fuzz_build_single_mloc(
+    key_hash: u64,
+    key_off: u32,
+    key_len: u32,
+    val_off: u32,
+    val_len: u32,
+    pool: [u8]
+) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_u32_le(LOCALE_MAGIC)
+    b.push_u32_le(LOCALE_VERSION)
+    b.push_u32_le(1u32)
+    b.push_u32_le(pool.len().to_u32())
+    b.push_u64_le(key_hash)
+    b.push_u32_le(key_off)
+    b.push_u32_le(key_len)
+    b.push_u32_le(val_off)
+    b.push_u32_le(val_len)
+    if pool.len() > 0u64 {
+        b.push_bytes(pool)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn fuzz_json_count(s: str) -> u32 {
+    let raw: Vec<u8> = parse_mc_lang_json(s).finish()
+    assert verify_mloc(raw.view_of())
+    locale_count(raw.view_of())
+}
+
+priv fn fuzz_assert_json_rejected(s: str) {
+    assert fuzz_json_count(s) == 0u32
+}
+
+priv fn fuzz_assert_json_kv(s: str, key: str, want: [u8]) {
+    let raw: Vec<u8> = parse_mc_lang_json(s).finish()
+    assert verify_mloc(raw.view_of())
+    match locale_get(raw.view_of(), key) {
+        .None => assert false,
+        .Some(v) => assert std.bytes.eq(v, want),
+    }
+}
+
+priv fn fuzz_assert_rich_text_invariants(rt: RichText, src: str) {
+    let plain_bytes: [u8] = rt.plain
+    assert std.bytes.is_valid_utf8(plain_bytes)
+    assert rt.plain == strip_legacy(src)
+    let cursor: u64 = 0u64
+    let i: u64 = 0u64
+    while i < rt.spans.len() {
+        let sp: TextSpan = rt.spans[i]
+        let st: u64 = sp.start.to_u64()
+        let ln: u64 = sp.len.to_u64()
+        assert ln > 0u64
+        assert st == cursor
+        assert ln <= plain_bytes.len() - st
+        assert std.bytes.is_valid_utf8(plain_bytes[st..st + ln])
+        if i > 0u64 {
+            assert rt.spans[i - 1u64].style != sp.style
+        }
+        cursor = st + ln
+        i += 1u64
+    }
+    assert cursor == plain_bytes.len()
+}
+
+priv fn fuzz_make_mloc_pair_unsorted() -> Vec<u8> {
+    let k1: [u8; 5] = ['a', 'l', 'p', 'h', 'a']
+    let k2: [u8; 4] = ['b', 'e', 't', 'a']
+    let h1: u64 = std.hash.xxh64(k1, 0u64)
+    let h2: u64 = std.hash.xxh64(k2, 0u64)
+    let b: LocaleBuilder = LocaleBuilder.new()
+    b.add("alpha", "one")
+    b.add("beta", "two")
+    let raw: Vec<u8> = b.finish()
+    assert verify_mloc(raw.view_of())
+    assert h1 != h2
+    // Swap the two 24-byte entry records so entry[0].key_hash > entry[1].key_hash.
+    let i: u64 = 0u64
+    while i < 24u64 {
+        let tmp: u8 = raw[LOCALE_HEADER_BYTES + i]
+        raw[LOCALE_HEADER_BYTES + i] = raw[LOCALE_HEADER_BYTES + 24u64 + i]
+        raw[LOCALE_HEADER_BYTES + 24u64 + i] = tmp
+        i += 1u64
+    }
+    raw
+}
+
+priv fn fuzz_make_mloc_duplicate_key() -> Vec<u8> {
+    let k: [u8; 3] = ['d', 'u', 'p']
+    let h: u64 = std.hash.xxh64(k, 0u64)
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_u32_le(LOCALE_MAGIC)
+    b.push_u32_le(LOCALE_VERSION)
+    b.push_u32_le(2u32)
+    b.push_u32_le(5u32)
+    // Entry 0: "dup" -> "1"
+    b.push_u64_le(h)
+    b.push_u32_le(0u32)
+    b.push_u32_le(3u32)
+    b.push_u32_le(3u32)
+    b.push_u32_le(1u32)
+    // Entry 1: "dup" -> "2"
+    b.push_u64_le(h)
+    b.push_u32_le(0u32)
+    b.push_u32_le(3u32)
+    b.push_u32_le(4u32)
+    b.push_u32_le(1u32)
+    b.push_str("dup12")
+    std.bytes.Bytes.into_vec(move b)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fuzz_zero_alloc_verify_and_lookup(
+    valid: [u8],
+    unsorted: [u8],
+    dup: [u8],
+    bad_utf8: [u8],
+    trailing: [u8],
+    key: str,
+    hash: u64,
+    raw_bytes: [u8],
+    ed: TextEditor
+) -> u64 {
+    let acc: u64 = 0u64
+    if verify_mloc(valid) { acc += 1u64 }
+    if !verify_mloc(unsorted) { acc += 2u64 }
+    if !verify_mloc(dup) { acc += 4u64 }
+    if !verify_mloc(bad_utf8) { acc += 8u64 }
+    if !verify_mloc(trailing) { acc += 16u64 }
+    acc += locale_count(valid).to_u64()
+    if locale_get(valid, key) is .Some(v) { acc += v.len() }
+    if locale_get_hash(valid, hash) is .Some(v2) { acc += v2.len() }
+    if locale_get(bad_utf8, "k").is_none() { acc += 32u64 }
+    if locale_get_hash(bad_utf8, std.hash.xxh64("k", 0u64)).is_none() { acc += 64u64 }
+    if locale_get(trailing, key).is_none() { acc += 128u64 }
+    acc += utf8_char_count(raw_bytes)
+    acc += utf8_next_boundary(raw_bytes, 0u64)
+    acc += utf8_prev_boundary(raw_bytes, 0xFFFFFFFFFFFFFFFFu64)
+    if legacy_code_color('f').is_some() { acc += 256u64 }
+    if ed.has_selection() { acc += 512u64 }
+    let sel: (u64, u64) = ed.selection_range()
+    acc += sel.1 - sel.0
+    acc
+}
+
+test "mloc_verify_and_decode_hardening" {
+    let empty_tab: Vec<u8> = LocaleBuilder.new().finish()
+    assert verify_mloc(empty_tab.view_of())
+    assert locale_count(empty_tab.view_of()) == 0u32
+
+    // Empty key, empty value, multi-byte UTF-8, and determinism.
+    let acc: str = make_utf8_accent()
+    let em: str = make_utf8_emoji()
+    let b1: LocaleBuilder = LocaleBuilder.new()
+    b1.add("", "root")
+    b1.add("empty_val", "")
+    b1.add("caf${acc}", "fire ${em}")
+    b1.add("override", "v1")
+    b1.add("override", "v2")
+    b1.add("override", "v3")
+    let t1: Vec<u8> = b1.finish()
+    assert verify_mloc(t1.view_of())
+    assert locale_count(t1.view_of()) == 4u32
+    assert_locale_eq(t1.view_of(), "", "root")
+    assert_locale_eq(t1.view_of(), "empty_val", "")
+    assert_locale_eq(t1.view_of(), "caf${acc}", "fire ${em}")
+    assert_locale_eq(t1.view_of(), "override", "v3")
+
+    let b2: LocaleBuilder = LocaleBuilder.new()
+    b2.add("", "root")
+    b2.add("empty_val", "")
+    b2.add("caf${acc}", "fire ${em}")
+    b2.add("override", "v1")
+    b2.add("override", "v2")
+    b2.add("override", "v3")
+    let t2: Vec<u8> = b2.finish()
+    assert std.bytes.eq(t1.view_of(), t2.view_of())
+
+    // Truncated at every prefix length.
+    let len: u64 = 0u64
+    let hk: u64 = std.hash.xxh64("override", 0u64)
+    while len < t1.len() {
+        let sub: [u8] = t1.view_of()[0u64..len]
+        assert !verify_mloc(sub)
+        assert locale_count(sub) == 0u32
+        assert locale_get(sub, "override").is_none()
+        assert locale_get_hash(sub, hk).is_none()
+        len += 1u64
+    }
+
+    // Trailing garbage byte rejected.
+    let trail: Vec<u8> = fuzz_clone_vec(t1.view_of())
+    trail.push(0u8)
+    assert !verify_mloc(trail.view_of())
+    assert locale_count(trail.view_of()) == 0u32
+    assert locale_get(trail.view_of(), "override").is_none()
+    assert locale_get_hash(trail.view_of(), hk).is_none()
+
+    // Bad version values (0, 2, u32::MAX) and bad magic.
+    let bv: Vec<u8> = fuzz_clone_vec(empty_tab.view_of())
+    fuzz_patch_u32_le(mut bv, 0u64, 0x434F4C4Eu32)
+    assert !verify_mloc(bv.view_of())
+    fuzz_patch_u32_le(mut bv, 0u64, LOCALE_MAGIC)
+    let bad_vers: [u32; 3] = [0u32, 2u32, 0xFFFFFFFFu32]
+    let vi: u64 = 0u64
+    while vi < 3u64 {
+        fuzz_patch_u32_le(mut bv, 4u64, bad_vers[vi])
+        assert !verify_mloc(bv.view_of())
+        assert locale_count(bv.view_of()) == 0u32
+        vi += 1u64
+    }
+
+    // Count overflow values (including u32 wrap candidates).
+    let ov: Vec<u8> = fuzz_clone_vec(empty_tab.view_of())
+    let bad_counts: [u32; 3] = [0xFFFFFFFFu32, 0x10000000u32, 0x0AAAAAAAu32]
+    let ci: u64 = 0u64
+    while ci < 3u64 {
+        fuzz_patch_u32_le(mut ov, 8u64, bad_counts[ci])
+        assert !verify_mloc(ov.view_of())
+        assert locale_count(ov.view_of()) == 0u32
+        assert locale_get(ov.view_of(), "x").is_none()
+        ci += 1u64
+    }
+    fuzz_patch_u32_le(mut ov, 8u64, 0u32)
+    fuzz_patch_u32_le(mut ov, 12u64, 0xFFFFFFFFu32)
+    assert !verify_mloc(ov.view_of())
+    assert locale_count(ov.view_of()) == 0u32
+
+    // Empty table with non-empty pool rejected by verify_mloc.
+    let dead_pool: Vec<u8> = fuzz_clone_vec(empty_tab.view_of())
+    fuzz_patch_u32_le(mut dead_pool, 12u64, 1u32)
+    dead_pool.push('a')
+    assert !verify_mloc(dead_pool.view_of())
+
+    // Unsorted hash table rejected by verify_mloc; lookups never trap.
+    let unsorted: Vec<u8> = fuzz_make_mloc_pair_unsorted()
+    assert !verify_mloc(unsorted.view_of())
+    let _: Option<[u8]> = locale_get(unsorted.view_of(), "alpha")
+    let _: Option<[u8]> = locale_get(unsorted.view_of(), "beta")
+    let _: Option<[u8]> = locale_get_hash(unsorted.view_of(), std.hash.xxh64("alpha", 0u64))
+
+    // Forged/mismatched hash rejected by verify_mloc.
+    let kh: u64 = std.hash.xxh64("k", 0u64)
+    let forged: Vec<u8> = fuzz_build_single_mloc(kh ^ 1u64, 0u32, 1u32, 1u32, 1u32, ['k', 'v'])
+    assert !verify_mloc(forged.view_of())
+
+    // Duplicate exact key rejected by verify_mloc.
+    let dup: Vec<u8> = fuzz_make_mloc_duplicate_key()
+    assert !verify_mloc(dup.view_of())
+
+    // OOB and u32-wrapping key/value offsets.
+    let oob_k1: Vec<u8> = fuzz_build_single_mloc(kh, 0xFFFFFFFFu32, 1u32, 1u32, 1u32, ['k', 'v'])
+    let oob_k2: Vec<u8> = fuzz_build_single_mloc(kh, 0x80000000u32, 0x80000000u32, 1u32, 1u32, ['k', 'v'])
+    let oob_v1: Vec<u8> = fuzz_build_single_mloc(kh, 0u32, 1u32, 0xFFFFFFFFu32, 1u32, ['k', 'v'])
+    let oob_v2: Vec<u8> = fuzz_build_single_mloc(kh, 0u32, 1u32, 0x80000000u32, 0x80000000u32, ['k', 'v'])
+    let oob_v3: Vec<u8> = fuzz_build_single_mloc(kh, 0u32, 1u32, 2u32, 1u32, ['k', 'v'])
+    assert !verify_mloc(oob_k1.view_of())
+    assert !verify_mloc(oob_k2.view_of())
+    assert !verify_mloc(oob_v1.view_of())
+    assert !verify_mloc(oob_v2.view_of())
+    assert !verify_mloc(oob_v3.view_of())
+    assert locale_get_hash(oob_k1.view_of(), kh).is_none()
+    assert locale_get_hash(oob_k2.view_of(), kh).is_none()
+    assert locale_get(oob_v1.view_of(), "k").is_none()
+    assert locale_get(oob_v2.view_of(), "k").is_none()
+    assert locale_get(oob_v3.view_of(), "k").is_none()
+
+    // Invalid UTF-8 in value (lone 0xFF, overlong, surrogate, truncated 4-byte, split valid UTF-8).
+    let bad_u1: Vec<u8> = fuzz_build_single_mloc(kh, 0u32, 1u32, 1u32, 1u32, ['k', 0xFFu8])
+    let bad_u2: Vec<u8> = fuzz_build_single_mloc(kh, 0u32, 1u32, 1u32, 2u32, ['k', 0xC0u8, 0xAFu8])
+    let bad_u3: Vec<u8> = fuzz_build_single_mloc(kh, 0u32, 1u32, 1u32, 3u32, ['k', 0xEDu8, 0xA0u8, 0x80u8])
+    let bad_u4: Vec<u8> = fuzz_build_single_mloc(kh, 0u32, 1u32, 1u32, 3u32, ['k', 0xF0u8, 0x9Fu8, 0x98u8])
+    let bad_split: Vec<u8> = fuzz_build_single_mloc(kh, 0u32, 1u32, 1u32, 1u32, ['k', 0xC3u8, 0xA9u8])
+    let bad_split2: Vec<u8> = fuzz_build_single_mloc(kh, 0u32, 1u32, 2u32, 1u32, ['k', 0xC3u8, 0xA9u8])
+    assert !verify_mloc(bad_u1.view_of()) && locale_get(bad_u1.view_of(), "k").is_none() && locale_get_hash(bad_u1.view_of(), kh).is_none()
+    assert !verify_mloc(bad_u2.view_of()) && locale_get(bad_u2.view_of(), "k").is_none()
+    assert !verify_mloc(bad_u3.view_of()) && locale_get(bad_u3.view_of(), "k").is_none()
+    assert !verify_mloc(bad_u4.view_of()) && locale_get(bad_u4.view_of(), "k").is_none()
+    assert !verify_mloc(bad_split.view_of()) && locale_get(bad_split.view_of(), "k").is_none()
+    assert !verify_mloc(bad_split2.view_of()) && locale_get(bad_split2.view_of(), "k").is_none()
+
+    // Invalid UTF-8 in key (even if hash matches raw bytes) and in unreferenced pool gap.
+    let bad_k_bytes: [u8; 2] = [0xC3u8, 0x28u8]
+    let bad_kh: u64 = std.hash.xxh64(bad_k_bytes, 0u64)
+    let bad_k: Vec<u8> = fuzz_build_single_mloc(bad_kh, 0u32, 2u32, 2u32, 1u32, [0xC3u8, 0x28u8, 'v'])
+    assert !verify_mloc(bad_k.view_of())
+    assert locale_get_hash(bad_k.view_of(), bad_kh).is_none()
+
+    let split_k_bytes: [u8; 1] = [0xC3u8]
+    let split_kh: u64 = std.hash.xxh64(split_k_bytes, 0u64)
+    let split_k: Vec<u8> = fuzz_build_single_mloc(split_kh, 0u32, 1u32, 0u32, 2u32, [0xC3u8, 0xA9u8])
+    assert !verify_mloc(split_k.view_of())
+    assert locale_get_hash(split_k.view_of(), split_kh).is_none()
+
+    let gap_bad: Vec<u8> = fuzz_build_single_mloc(kh, 0u32, 1u32, 1u32, 1u32, ['k', 'v', 0xFFu8])
+    assert !verify_mloc(gap_bad.view_of())
+
+    // Zero-allocation @budget check across verify_mloc, lookups, and UTF-8/style helpers.
+    let sample_raw: [u8; 6] = ['a', 0xC3u8, 0xA9u8, 0x80u8, 0xFFu8, 'z']
+    let probe_ed: TextEditor = TextEditor.new("hello", 16u64)
+    probe_ed.select_all()
+    let probe: u64 = fuzz_zero_alloc_verify_and_lookup(
+        t1.view_of(),
+        unsorted.view_of(),
+        dup.view_of(),
+        bad_u1.view_of(),
+        trail.view_of(),
+        "override",
+        hk,
+        sample_raw,
+        probe_ed,
+    )
+    assert probe > 1000u64
+}
+
+test "parse_mc_lang_json_adversarial" {
+    // All 8 single-character RFC 8259 escapes.
+    let esc_want: [u8; 8] = ['"', '\\', '/', 0x08u8, 0x0Cu8, '\n', '\r', '\t']
+    fuzz_assert_json_kv("{\"e\":\"\\\"\\\\\\/\\b\\f\\n\\r\\t\"}", "e", esc_want)
+
+    // Unicode escapes including NUL, BMP boundaries, and valid surrogate pairs.
+    fuzz_assert_json_kv("{\"a\":\"\\u0041\"}", "a", ['A'])
+    fuzz_assert_json_kv("{\"n\":\"\\u0000\"}", "n", [0u8])
+    fuzz_assert_json_kv("{\"b1\":\"\\u007F\"}", "b1", [0x7Fu8])
+    fuzz_assert_json_kv("{\"b2\":\"\\u0080\"}", "b2", [0xC2u8, 0x80u8])
+    fuzz_assert_json_kv("{\"b3\":\"\\u07FF\"}", "b3", [0xDFu8, 0xBFu8])
+    fuzz_assert_json_kv("{\"b4\":\"\\u0800\"}", "b4", [0xE0u8, 0xA0u8, 0x80u8])
+    fuzz_assert_json_kv("{\"cjk\":\"\\u65E5\"}", "cjk", [0xE6u8, 0x97u8, 0xA5u8])
+    fuzz_assert_json_kv("{\"max\":\"\\uFFFF\"}", "max", [0xEFu8, 0xBFu8, 0xBFu8])
+    fuzz_assert_json_kv("{\"em\":\"\\uD83D\\uDE00\"}", "em", [0xF0u8, 0x9Fu8, 0x98u8, 0x80u8])
+    fuzz_assert_json_kv("{\"clef\":\"\\ud834\\udd1e\"}", "clef", [0xF0u8, 0x9Du8, 0x84u8, 0x9Eu8])
+
+    // Duplicate keys (literal and escaped) use last-write-wins.
+    fuzz_assert_json_kv("{\"k\":\"1\",\"k\":\"2\",\"k\":\"3\"}", "k", ['3'])
+    fuzz_assert_json_kv("{\"\\u006b\":\"1\",\"k\":\"2\"}", "k", ['2'])
+    fuzz_assert_json_kv("{\"k\":\"1\",\"\\u006b\":\"2\"}", "k", ['2'])
+    assert fuzz_json_count("{\"k\":\"1\",\"\\u006b\":\"2\"}") == 1u32
+
+    // Empty key and empty value.
+    fuzz_assert_json_kv("{\"\":\"v\"}", "", ['v'])
+    fuzz_assert_json_kv("{\"k\":\"\"}", "k", [])
+    assert fuzz_json_count("{\"\":\"\"}") == 1u32
+
+    // Valid leading/trailing RFC 8259 whitespace accepted.
+    fuzz_assert_json_kv(" \t\r\n{\"ok\":\"yes\"} \t\r\n", "ok", ['y', 'e', 's'])
+
+    // Nested objects/arrays and non-string scalars skipped cleanly without leaking inner keys.
+    let nested_s: str = "{\"obj\":{\"inner\":\"nope\",\"brace\":\"}\"},\"arr\":[\"nope\",{\"x\":1}],\"t\":true,\"f\":false,\"n\":null,\"num\":-1.5e+2,\"keep\":\"ok\"}"
+    let nested_raw: Vec<u8> = parse_mc_lang_json(nested_s).finish()
+    assert verify_mloc(nested_raw.view_of())
+    assert locale_count(nested_raw.view_of()) == 1u32
+    assert_locale_eq(nested_raw.view_of(), "keep", "ok")
+    assert locale_get(nested_raw.view_of(), "inner").is_none()
+    assert locale_get(nested_raw.view_of(), "obj").is_none()
+    assert locale_get(nested_raw.view_of(), "arr").is_none()
+
+    // Invalid surrogates in value, key, and skipped-member key rejected.
+    fuzz_assert_json_rejected("{\"a\":\"\\uD800\"}")
+    fuzz_assert_json_rejected("{\"a\":\"\\uDBFF\"}")
+    fuzz_assert_json_rejected("{\"a\":\"\\uDC00\"}")
+    fuzz_assert_json_rejected("{\"a\":\"\\uDFFF\"}")
+    fuzz_assert_json_rejected("{\"a\":\"\\uD800\\u0041\"}")
+    fuzz_assert_json_rejected("{\"a\":\"\\uDC00\\uD800\"}")
+    fuzz_assert_json_rejected("{\"a\":\"\\uD800\\uD800\"}")
+    fuzz_assert_json_rejected("{\"\\uD800\":\"ok\"}")
+    fuzz_assert_json_rejected("{\"\\uD800\":1,\"ok\":\"yes\"}")
+    fuzz_assert_json_rejected("{\"\\uD800\":{\"x\":1},\"ok\":\"yes\"}")
+    fuzz_assert_json_rejected("{\"a\":\"\\uD83D\\uD83D\\uDE00\"}")
+    fuzz_assert_json_rejected("{\"a\":\"\\uD83D\\\\uDE00\"}")
+    fuzz_assert_json_rejected("{\"ok\":\"yes\",\"skip\":{\"bad\":\"\\uD800\"}}")
+    fuzz_assert_json_kv("{\"a\":\"\\\\uD800\"}", "a", ['\\', 'u', 'D', '8', '0', '0'])
+    fuzz_assert_json_kv("{\"a\":\"\\uFFFD\"}", "a", [0xEFu8, 0xBFu8, 0xBDu8])
+    let grin_key: str = fuzz_strict_str([0xF0u8, 0x9Fu8, 0x98u8, 0x80u8])
+    fuzz_assert_json_kv("{\"\\uD83D\\uDE00\":\"ok\"}", grin_key, ['o', 'k'])
+    fuzz_assert_json_kv("{\"a\":\"\\\"\\\\uD800\"}", "a", ['"', '\\', 'u', 'D', '8', '0', '0'])
+    fuzz_assert_json_rejected("{\"a\":\"\\\\\\\"\\uD800\"}")
+
+    // Invalid escapes rejected.
+    fuzz_assert_json_rejected("{\"a\":\"\\x41\"}")
+    fuzz_assert_json_rejected("{\"a\":\"\\a\"}")
+    fuzz_assert_json_rejected("{\"a\":\"\\'\"}")
+    fuzz_assert_json_rejected("{\"a\":\"\\1\"}")
+    fuzz_assert_json_rejected("{\"a\":\"\\u\"}")
+    fuzz_assert_json_rejected("{\"a\":\"\\u123\"}")
+    fuzz_assert_json_rejected("{\"a\":\"\\u123G\"}")
+    fuzz_assert_json_rejected("{\"a\":\"\\u-001\"}")
+    fuzz_assert_json_rejected("{\"a\":\"\\\"}")
+
+    // Unescaped ASCII control bytes rejected.
+    let ctrl_b: [u8; 5] = [0x00u8, 0x09u8, 0x0Au8, 0x0Du8, 0x1Fu8]
+    let ci: u64 = 0u64
+    while ci < 5u64 {
+        let cb: std.bytes.Bytes = std.bytes.Bytes.new()
+        cb.push_str("{\"a\":\"")
+        cb.push_byte(ctrl_b[ci])
+        cb.push_str("\"}")
+        fuzz_assert_json_rejected(bytes_to_owned_str(cb))
+        ci += 1u64
+    }
+
+    // Trailing garbage (including second JSON doc, punctuation, comments, non-RFC8259 ws) rejected.
+    fuzz_assert_json_rejected("{\"a\":\"1\"} x")
+    fuzz_assert_json_rejected("{\"a\":\"1\"}{\"b\":\"2\"}")
+    fuzz_assert_json_rejected("{\"a\":\"1\"},")
+    fuzz_assert_json_rejected("{\"a\":\"1\"}]")
+    fuzz_assert_json_rejected("{\"a\":\"1\"} 0")
+    fuzz_assert_json_rejected("{\"a\":\"1\"}//c")
+    fuzz_assert_json_rejected("{\"a\":\"1\"}#c")
+    fuzz_assert_json_rejected("{} extra")
+    let bad_ws: [u8; 3] = [0x00u8, 0x0Bu8, 0x0Cu8]
+    let wi: u64 = 0u64
+    while wi < 3u64 {
+        let wb: std.bytes.Bytes = std.bytes.Bytes.new()
+        wb.push_str("{\"a\":\"1\"}")
+        wb.push_byte(bad_ws[wi])
+        fuzz_assert_json_rejected(bytes_to_owned_str(wb))
+        wi += 1u64
+    }
+
+    // Non-object roots, BOM edge cases, and structural errors rejected.
+    fuzz_assert_json_rejected("")
+    fuzz_assert_json_rejected("   \t\r\n")
+    fuzz_assert_json_rejected("null")
+    fuzz_assert_json_rejected("true")
+    fuzz_assert_json_rejected("false")
+    fuzz_assert_json_rejected("42")
+    fuzz_assert_json_rejected("\"str\"")
+    fuzz_assert_json_rejected("[]")
+    fuzz_assert_json_rejected("[1,2]")
+    fuzz_assert_json_rejected("{,\"a\":\"1\"}")
+    fuzz_assert_json_rejected("{\"a\":\"1\",}")
+    fuzz_assert_json_rejected("{\"a\"}")
+    fuzz_assert_json_rejected("{\"a\":}")
+    fuzz_assert_json_rejected("{:\"1\"}")
+    fuzz_assert_json_rejected("{\"a\":\"1\" \"b\":\"2\"}")
+    fuzz_assert_json_rejected("{a:\"1\"}")
+    fuzz_assert_json_rejected("{'a':'1'}")
+    fuzz_assert_json_rejected("{\"a\":\"1\",\"b\":01}")
+    fuzz_assert_json_rejected("{\"a\":\"1\",\"b\":NaN}")
+    fuzz_assert_json_rejected("{\"a\":\"1\",\"b\":Infinity}")
+    fuzz_assert_json_rejected("{\"a\":\"1\",\"b\":{\"c\":}}")
+    fuzz_assert_json_rejected("{\"a\":\"1\",\"b\":[1,]}")
+    fuzz_assert_json_rejected("{\"a\":\"1\",\"b\":{\"c\":[1,2}}")
+    fuzz_assert_json_rejected("{\"a\":\"1\",\"b\":{\"c\":\"d\"")
+
+    let bom_only: std.bytes.Bytes = std.bytes.Bytes.new()
+    bom_only.push_byte(0xEFu8)
+    bom_only.push_byte(0xBBu8)
+    bom_only.push_byte(0xBFu8)
+    fuzz_assert_json_rejected(bytes_to_owned_str(bom_only))
+
+    let dbl_bom: std.bytes.Bytes = std.bytes.Bytes.new()
+    dbl_bom.push_byte(0xEFu8)
+    dbl_bom.push_byte(0xBBu8)
+    dbl_bom.push_byte(0xBFu8)
+    dbl_bom.push_byte(0xEFu8)
+    dbl_bom.push_byte(0xBBu8)
+    dbl_bom.push_byte(0xBFu8)
+    dbl_bom.push_str("{\"a\":\"1\"}")
+    fuzz_assert_json_rejected(bytes_to_owned_str(dbl_bom))
+
+    let ws_bom: std.bytes.Bytes = std.bytes.Bytes.new()
+    ws_bom.push_byte(' ')
+    ws_bom.push_byte(0xEFu8)
+    ws_bom.push_byte(0xBBu8)
+    ws_bom.push_byte(0xBFu8)
+    ws_bom.push_str("{\"a\":\"1\"}")
+    fuzz_assert_json_rejected(bytes_to_owned_str(ws_bom))
+
+    // Excessive nesting (200 levels) rejected cleanly without stack overflow.
+    let deep_arr: std.bytes.Bytes = std.bytes.Bytes.new()
+    deep_arr.push_str("{\"ok\":\"1\",\"d\":")
+    let di: u64 = 0u64
+    while di < 200u64 {
+        deep_arr.push_byte('[')
+        di += 1u64
+    }
+    di = 0u64
+    while di < 200u64 {
+        deep_arr.push_byte(']')
+        di += 1u64
+    }
+    deep_arr.push_byte('}')
+    fuzz_assert_json_rejected(bytes_to_owned_str(deep_arr))
+
+    let deep_obj: std.bytes.Bytes = std.bytes.Bytes.new()
+    deep_obj.push_str("{\"ok\":\"1\"")
+    di = 0u64
+    while di < 200u64 {
+        deep_obj.push_str(",\"d\":{\"x\":1")
+        di += 1u64
+    }
+    di = 0u64
+    while di < 201u64 {
+        deep_obj.push_byte('}')
+        di += 1u64
+    }
+    fuzz_assert_json_rejected(bytes_to_owned_str(deep_obj))
+
+    // Huge escaped string (4096 \u0041 escapes -> 4096 'A' bytes).
+    let hesc: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24592u64)
+    hesc.push_str("{\"e\":\"")
+    let ei: u64 = 0u64
+    while ei < 4096u64 {
+        hesc.push_str("\\u0041")
+        ei += 1u64
+    }
+    hesc.push_str("\"}")
+    let hesc_raw: Vec<u8> = parse_mc_lang_json(bytes_to_owned_str(hesc)).finish()
+    assert verify_mloc(hesc_raw.view_of())
+    match locale_get(hesc_raw.view_of(), "e") {
+        .None => assert false,
+        .Some(v) => assert v.len() == 4096u64 && v[0u64] == 'A' && v[4095u64] == 'A',
+    }
+
+    // Huge strings (65536-byte key and 65536-byte value).
+    let hk_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536u64)
+    let hv_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536u64)
+    let hi: u64 = 0u64
+    while hi < 65536u64 {
+        hk_b.push_byte('k')
+        hv_b.push_byte('v')
+        hi += 1u64
+    }
+    let huge_js: std.bytes.Bytes = std.bytes.Bytes.with_capacity(131080u64)
+    huge_js.push_str("{\"")
+    huge_js.push_bytes(hk_b.view_of())
+    huge_js.push_str("\":\"")
+    huge_js.push_bytes(hv_b.view_of())
+    huge_js.push_str("\"}")
+    let huge_raw: Vec<u8> = parse_mc_lang_json(bytes_to_owned_str(huge_js)).finish()
+    assert verify_mloc(huge_raw.view_of())
+    assert locale_count(huge_raw.view_of()) == 1u32
+    let huge_k: str = bytes_to_owned_str(hk_b)
+    match locale_get(huge_raw.view_of(), huge_k) {
+        .None => assert false,
+        .Some(v) => assert v.len() == 65536u64 && std.bytes.eq(v, hv_b.view_of()),
+    }
+}
+
+test "text_formatting_utf8_wrap_editor_hardening" {
+    // Template edge cases and non-recursive substitution.
+    let args2: [str; 2] = ["%2$$s", "BOOM"]
+    assert format_template("%1$$s", args2) == "%2$$s"
+    assert format_template("%%s", args2) == "%s"
+    assert format_template("%%%s", args2) == "%%2$$s"
+    assert format_template("%%%%", args2) == "%%"
+    assert format_template("%%%", args2) == "%%"
+    assert format_template("%0001$$s", ["X"]) == "X"
+    assert format_template("%0000$$s", ["X"]) == "%0000$$s"
+    assert format_template("%18446744073709551617$$s", ["X"]) == "%18446744073709551617$$s"
+    assert format_template("%90000$$s", ["X", "Y"]) == "%90000$$s"
+    assert format_template("%$$s %-1$$s %+1$$s %1$$S %1$$d %1$$ %", ["X"]) == "%$$s %-1$$s %+1$$s %1$$S %1$$d %1$$ %"
+    assert format_template("%1$$s%s%1$$s%s", ["A", "B"]) == "AAAB"
+    let acc: str = make_utf8_accent()
+    assert format_template("%${acc}", ["X"]) == "%${acc}"
+
+    // parse_mc_lang_17 BOM, duplicates, UTF-8, and empty/malformed lines.
+    let l17: std.bytes.Bytes = std.bytes.Bytes.new()
+    l17.push_byte(0xEFu8)
+    l17.push_byte(0xBBu8)
+    l17.push_byte(0xBFu8)
+    l17.push_str("k=first\r\nk=second\r\r\n  \t \n#c\nnoeq\n=v\ncaf${acc}=${acc}\n")
+    let l17_raw: Vec<u8> = parse_mc_lang_17(bytes_to_owned_str(l17)).finish()
+    assert verify_mloc(l17_raw.view_of())
+    assert locale_count(l17_raw.view_of()) == 2u32
+    assert_locale_eq(l17_raw.view_of(), "k", "second\r")
+    assert_locale_eq(l17_raw.view_of(), "caf${acc}", acc)
+
+    // Compact formatters at i64 boundaries.
+    let i64_max: i64 = 9223372036854775807i64
+    let i64_min: i64 = -9223372036854775807i64 - 1i64
+    assert format_compact_count(i64_max) == "9223372.0T"
+    assert format_energy_fe(i64_min) == "-9223372.0T FE"
+    assert format_energy_fe(i64_max) == "9223372.0T FE"
+    assert format_fluid_mb(i64_min) == "-9223.3T B"
+    assert format_fluid_mb(i64_max) == "9223.3T B"
+    assert format_fluid_mb(999999i64) == "999.9 B"
+    assert format_fluid_mb(1000000i64) == "1.0K B"
+    assert format_fluid_mb(-1i64) == "-1 mB"
+    assert format_compact_count(-1i64) == "-1"
+    assert format_compact_count(999999999i64) == "999.9M"
+    assert format_compact_count(999999999999i64) == "999.9B"
+
+    // Legacy formatting edge cases: double/triple section sign, NBSP, cedilla, coalescing.
+    let p: str = sec()
+    let nbsp: str = fuzz_strict_str([0xC2u8, 0xA0u8])
+    let ced: str = fuzz_strict_str([0xC3u8, 0xA7u8])
+    let rt1: RichText = parse_legacy("${p}${p}a${p}${p}${p}bgreen${p}afoo${p}b${p}abar${nbsp}${ced}", COLOR_WHITE)
+    fuzz_assert_rich_text_invariants(rt1, "${p}${p}a${p}${p}${p}bgreen${p}afoo${p}b${p}abar${nbsp}${ced}")
+    assert rt1.plain == "agreenfoobar${nbsp}${ced}"
+    assert rt1.spans.len() == 3u64
+    let rt_bad_hex: RichText = parse_legacy("${p}l${p}x${p}1${p}2${p}3${p}4${p}5${p}gh", COLOR_WHITE)
+    fuzz_assert_rich_text_invariants(rt_bad_hex, "${p}l${p}x${p}1${p}2${p}3${p}4${p}5${p}gh")
+    assert rt_bad_hex.plain == "h"
+    assert rt_bad_hex.spans[0u64].style.rgba == COLOR_DARK_PURPLE
+    assert rt_bad_hex.spans[0u64].style.flags == 0u8
+
+    // UTF-8 helpers on empty, all-continuation, and u64::MAX indices.
+    let empty: [u8; 0] = []
+    let u64_max: u64 = 0xFFFFFFFFFFFFFFFFu64
+    assert utf8_prev_boundary(empty, u64_max) == 0u64
+    assert utf8_next_boundary(empty, u64_max) == 0u64
+    assert utf8_char_count(empty) == 0u64
+    let cont: [u8; 8] = [0x80u8; 8]
+    assert utf8_char_count(cont) == 0u64
+    assert utf8_prev_boundary(cont, 8u64) == 0u64
+    assert utf8_prev_boundary(cont, u64_max) == 0u64
+    assert utf8_next_boundary(cont, 0u64) == 8u64
+    assert utf8_next_boundary(cont, 3u64) == 8u64
+    assert utf8_next_boundary(cont, u64_max) == 8u64
+    assert utf8_truncate_bytes("hello", u64_max) == "hello"
+
+    // wrap_mono / wrap_widths with NaN, -Inf, +Inf, negative, and zero widths.
+    let z: f32 = 0.0f32
+    let nan_f: f32 = z / z
+    let inf_f: f32 = 1.0f32 / z
+    let ninf_f: f32 = -1.0f32 / z
+    let out: Vec<WrappedLine> = Vec.new<WrappedLine>()
+    wrap_mono("abc", 8.0f32, nan_f, mut out)
+    assert out.len() == 3u64
+    wrap_mono("abc", 8.0f32, ninf_f, mut out)
+    assert out.len() == 3u64
+    wrap_mono("abc", 8.0f32, inf_f, mut out)
+    assert out.len() == 1u64
+    wrap_mono("abc", nan_f, 10.0f32, mut out)
+    assert out.len() == 1u64 && out[0u64].width == 0.0f32
+    wrap_mono("abc", -5.0f32, 10.0f32, mut out)
+    assert out.len() == 1u64 && out[0u64].width == 0.0f32
+    wrap_mono("\r\n", 8.0f32, 80.0f32, mut out)
+    assert out.len() == 2u64
+    wrap_mono("ab   ", 8.0f32, 16.0f32, mut out)
+    assert out.len() == 1u64 && line_str("ab   ", out[0u64]) == "ab"
+    wrap_mono("   a", 8.0f32, 8.0f32, mut out)
+    assert out.len() == 2u64 && line_str("   a", out[1u64]) == "a"
+
+    // TextEditor safety when public cursor/anchor are tampered past buf.len().
+    let ed_empty: TextEditor = TextEditor.new("", 16u64)
+    ed_empty.cursor = 99u64
+    ed_empty.anchor = 100u64
+    assert !ed_empty.has_selection()
+    assert ed_empty.selection_range() == (0u64, 0u64)
+    assert ed_empty.selected_text() == ""
+    ed_empty.backspace(true)
+    ed_empty.backspace(false)
+    ed_empty.delete(true)
+    ed_empty.move_left(false, true)
+    assert ed_empty.cursor == 0u64
+    ed_empty.cursor = 50u64
+    ed_empty.anchor = 50u64
+    ed_empty.insert_str("hi")
+    assert ed_empty.as_str() == "hi"
+    assert ed_empty.cut() == ""
+
+    let ed_zero: TextEditor = TextEditor.new("abc", 0u64)
+    assert ed_zero.as_str() == ""
+    ed_zero.insert_str("xyz")
+    assert ed_zero.as_str() == ""
+}
+
+test "text_256_case_seeded_adversarial_fuzz" {
+    let seed: u64 = 0x6D6172726F77u64
+    let base_b: LocaleBuilder = LocaleBuilder.new()
+    base_b.add("k0", "v0")
+    base_b.add("k1", "val_one")
+    base_b.add("k2", "val_two")
+    base_b.add("k3", make_utf8_emoji())
+    let base_mloc: Vec<u8> = base_b.finish()
+    assert verify_mloc(base_mloc.view_of())
+
+    let json_toks: [str; 16] = [
+        "{", "}", "[", "]", "\"", ":", ",", "\\",
+        "\\u0041", "\\uD800", "\\uDE00", "\\x", "true", "null", "123", "k",
+    ]
+    let p: str = sec()
+    let em: str = make_utf8_emoji()
+    let acc: str = make_utf8_accent()
+    let fmt_toks: [str; 12] = [
+        "%", "%%", "s", "$$s", "0", "1", "9", "99999999999999999999",
+        "a", " ", acc.clone(), em.clone(),
+    ]
+    let style_toks: [str; 12] = [
+        p, "${p}a", "${p}l", "${p}r", "${p}x", "${p}z",
+        "1", "F", "g", "txt", acc.clone(), em.clone(),
+    ]
+    let args: [str; 3] = ["arg1", "%2$$s", em]
+    let z: f32 = 0.0f32
+    let edge_f32: [f32; 8] = [z / z, -1.0f32 / z, 1.0f32 / z, -4.0f32, 0.0f32, 1.0f32, 8.0f32, 1.0e38f32]
+    let wrap_out: Vec<WrappedLine> = Vec.new<WrappedLine>()
+
+    let verified_ok: u64 = 0u64
+    let case_idx: u64 = 0u64
+    while case_idx < 256u64 {
+        let r0: u64 = fuzz_rng_next(mut seed)
+
+        // 1. Adversarial MLOC blob (random bytes or mutated valid MLOC).
+        let blob: Vec<u8> = if (r0 & 3u64) == 0u64 {
+            let blen: u64 = fuzz_rng_next(mut seed) % 160u64
+            let rv: Vec<u8> = Vec.with_capacity<u8>(blen)
+            let bi: u64 = 0u64
+            while bi < blen {
+                rv.push((fuzz_rng_next(mut seed) & 0xFFu64).to_u8())
+                bi += 1u64
+            }
+            move rv
+        } else {
+            let mv: Vec<u8> = fuzz_clone_vec(base_mloc.view_of())
+            let mode: u64 = (r0 >> 2u64) % 5u64
+            if mode == 0u64 {
+                // Flip 1..4 random bytes.
+                let flips: u64 = 1u64 + (fuzz_rng_next(mut seed) % 4u64)
+                let fi: u64 = 0u64
+                while fi < flips {
+                    let pos: u64 = fuzz_rng_next(mut seed) % mv.len()
+                    mv[pos] = mv[pos] ^ (1u8 << (fuzz_rng_next(mut seed) % 8u64).to_u8())
+                    fi += 1u64
+                }
+            } else if mode == 1u64 {
+                // Truncate.
+                let keep: u64 = fuzz_rng_next(mut seed) % mv.len()
+                let tv: Vec<u8> = fuzz_clone_vec(mv.view_of()[0u64..keep])
+                mv = move tv
+            } else if mode == 2u64 {
+                // Append trailing garbage.
+                let extra: u64 = 1u64 + (fuzz_rng_next(mut seed) % 16u64)
+                let ei: u64 = 0u64
+                while ei < extra {
+                    mv.push((fuzz_rng_next(mut seed) & 0xFFu64).to_u8())
+                    ei += 1u64
+                }
+            } else if mode == 3u64 {
+                // Swap two entry records (unsorted hash table).
+                let e0: u64 = fuzz_rng_next(mut seed) % 4u64
+                let e1: u64 = (e0 + 1u64 + (fuzz_rng_next(mut seed) % 3u64)) % 4u64
+                let o0: u64 = LOCALE_HEADER_BYTES + e0 * 24u64
+                let o1: u64 = LOCALE_HEADER_BYTES + e1 * 24u64
+                let si: u64 = 0u64
+                while si < 24u64 {
+                    let tmp: u8 = mv[o0 + si]
+                    mv[o0 + si] = mv[o1 + si]
+                    mv[o1 + si] = tmp
+                    si += 1u64
+                }
+            } else {
+                // Smash an entry offset/length with boundary u32 value.
+                let slot: u64 = fuzz_rng_next(mut seed) % 4u64
+                let field_off: u64 = 8u64 + (fuzz_rng_next(mut seed) % 4u64) * 4u64
+                let nasty: [u32; 4] = [0xFFFFFFFFu32, 0x80000000u32, 0x7FFFFFFFu32, 0x00000100u32]
+                fuzz_patch_u32_le(mut mv, LOCALE_HEADER_BYTES + slot * 24u64 + field_off, nasty[fuzz_rng_next(mut seed) % 4u64])
+            }
+            move mv
+        }
+
+        let bview: [u8] = blob.view_of()
+        let ok_mloc: bool = verify_mloc(bview)
+        if ok_mloc {
+            verified_ok += 1u64
+        }
+        let cnt: u32 = locale_count(bview)
+        if !ok_mloc && bview.len() < LOCALE_HEADER_BYTES {
+            assert cnt == 0u32
+        }
+        let probes: [str; 5] = ["k0", "k1", "k2", "k3", "missing"]
+        let pi: u64 = 0u64
+        while pi < 5u64 {
+            let pk: str = probes[pi]
+            if locale_get(bview, pk) is .Some(v) {
+                assert std.bytes.is_valid_utf8(v)
+            }
+            let ph: u64 = std.hash.xxh64(pk, 0u64)
+            if locale_get_hash(bview, ph) is .Some(v2) {
+                assert std.bytes.is_valid_utf8(v2)
+            }
+            pi += 1u64
+        }
+
+        // 2. Adversarial JSON input (structured tokens or BOM + trailing).
+        let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+        if (r0 & 16u64) != 0u64 {
+            jb.push_byte(0xEFu8)
+            jb.push_byte(0xBBu8)
+            jb.push_byte(0xBFu8)
+        }
+        if (r0 & 32u64) != 0u64 {
+            // Structured object with mutated key/value escapes, nested value, duplicate, and optional tail.
+            jb.push_str("{\"")
+            jb.push_str(json_toks[fuzz_rng_next(mut seed) % 16u64])
+            jb.push_str("\":\"")
+            jb.push_str(json_toks[fuzz_rng_next(mut seed) % 16u64])
+            jb.push_str("\",\"dup\":\"a\",\"dup\":\"b\"")
+            let extra_m: u64 = fuzz_rng_next(mut seed) % 4u64
+            if extra_m == 1u64 {
+                jb.push_str(",\"n\":{\"x\":[1,true,null]}")
+            } else if extra_m == 2u64 {
+                jb.push_str(",\"bad\":{\"s\":\"\\uD800\"}")
+            } else if extra_m == 3u64 {
+                jb.push_str(",\"k\":\"ok\",")
+            }
+            jb.push_byte('}')
+            if (fuzz_rng_next(mut seed) & 1u64) != 0u64 {
+                jb.push_str(json_toks[fuzz_rng_next(mut seed) % 16u64])
+            }
+        } else {
+            let jn: u64 = fuzz_rng_next(mut seed) % 28u64
+            let ji: u64 = 0u64
+            while ji < jn {
+                jb.push_str(json_toks[fuzz_rng_next(mut seed) % 16u64])
+                ji += 1u64
+            }
+        }
+        let jres: Vec<u8> = parse_mc_lang_json(bytes_to_owned_str(jb)).finish()
+        assert verify_mloc(jres.view_of())
+
+        // 3. Adversarial 1.7.10 .lang input.
+        let lb: std.bytes.Bytes = std.bytes.Bytes.new()
+        let lraw: [u8] = bview
+        let li: u64 = 0u64
+        while li < lraw.len() && li < 64u64 {
+            let ch: u8 = lraw[li] & 0x7Fu8
+            if ch == 0u8 {
+                lb.push_byte('\n')
+            } else if ch == 1u8 {
+                lb.push_byte('=')
+            } else if ch == 2u8 {
+                lb.push_byte('#')
+            } else {
+                lb.push_byte(ch)
+            }
+            li += 1u64
+        }
+        let lres: Vec<u8> = parse_mc_lang_17(bytes_to_owned_str(lb)).finish()
+        assert verify_mloc(lres.view_of())
+
+        // 4. Adversarial template formatting.
+        let tb: std.bytes.Bytes = std.bytes.Bytes.new()
+        let tn: u64 = fuzz_rng_next(mut seed) % 20u64
+        let ti: u64 = 0u64
+        while ti < tn {
+            tb.push_str(fmt_toks[fuzz_rng_next(mut seed) % 12u64])
+            ti += 1u64
+        }
+        let formatted: str = format_template(bytes_to_owned_str(tb), args)
+        let fbytes: [u8] = formatted
+        assert std.bytes.is_valid_utf8(fbytes)
+
+        // 5. Adversarial legacy style parsing.
+        let sb: std.bytes.Bytes = std.bytes.Bytes.new()
+        let sn: u64 = fuzz_rng_next(mut seed) % 24u64
+        let sti: u64 = 0u64
+        while sti < sn {
+            sb.push_str(style_toks[fuzz_rng_next(mut seed) % 12u64])
+            sti += 1u64
+        }
+        let ssrc: str = bytes_to_owned_str(sb)
+        let rt: RichText = parse_legacy(ssrc, (r0 & 0xFFFFFFFFu64).to_u32())
+        fuzz_assert_rich_text_invariants(rt, ssrc)
+
+        // 6. Adversarial raw-byte UTF-8 boundary helpers.
+        let bn: u64 = bview.len()
+        let cc: u64 = utf8_char_count(bview)
+        assert cc <= bn
+        let cur: u64 = 0u64
+        let steps: u64 = 0u64
+        while cur < bn {
+            let nxt: u64 = utf8_next_boundary(bview, cur)
+            assert nxt > cur && nxt <= bn
+            cur = nxt
+            steps += 1u64
+        }
+        assert steps <= bn
+        let bcur: u64 = bn
+        while bcur > 0u64 {
+            let prv: u64 = utf8_prev_boundary(bview, bcur)
+            assert prv < bcur
+            bcur = prv
+        }
+        let trunc_lim: u64 = fuzz_rng_next(mut seed) % (ssrc.len() + 4u64)
+        let trunc: str = utf8_truncate_bytes(ssrc, trunc_lim)
+        assert trunc.len() <= trunc_lim && trunc.len() <= ssrc.len()
+        let tview: [u8] = trunc
+        assert std.bytes.is_valid_utf8(tview)
+
+        // 7. Adversarial word wrap with edge-case floats.
+        let cw: f32 = edge_f32[fuzz_rng_next(mut seed) % 8u64]
+        let mw: f32 = edge_f32[fuzz_rng_next(mut seed) % 8u64]
+        wrap_mono(ssrc, cw, mw, mut wrap_out)
+        let sbytes: [u8] = ssrc
+        let prev_end: u64 = 0u64
+        let wi: u64 = 0u64
+        while wi < wrap_out.len() {
+            let wl: WrappedLine = wrap_out[wi]
+            let ws: u64 = wl.start.to_u64()
+            let wn: u64 = wl.len.to_u64()
+            assert ws >= prev_end
+            assert ws <= sbytes.len() && wn <= sbytes.len() - ws
+            assert std.bytes.is_valid_utf8(sbytes[ws..ws + wn])
+            assert wl.width >= 0.0f32
+            prev_end = ws + wn
+            wi += 1u64
+        }
+
+        // 8. Adversarial compact formatters on full-range signed values.
+        let rv_u: u64 = fuzz_rng_next(mut seed)
+        let rv_i: i64 = (rv_u & 0x7FFFFFFFFFFFFFFFu64).to_i64()
+        let val_i: i64 = if (rv_u >> 63u64) == 1u64 { -rv_i - 1i64 } else { rv_i }
+        let fc: str = format_compact_count(val_i)
+        let fe: str = format_energy_fe(val_i)
+        let ff: str = format_fluid_mb(val_i)
+        assert fc.len() > 0u64
+        assert fe.ends_with(" FE")
+        assert ff.ends_with(" mB") || ff.ends_with(" B")
+
+        case_idx += 1u64
+    }
+    assert verified_ok <= 256u64
+}

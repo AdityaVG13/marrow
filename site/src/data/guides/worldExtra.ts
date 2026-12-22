@@ -3,7 +3,7 @@ import type { DocBlock, DocPage } from "../docsTypes";
 // Keeps the "World" sidebar group until docsTypes.ts adds it to DocPage["group"].
 const WORLD_GROUP = "World" as const;
 
-const WAVE6_STATUS: DocBlock = {
+const CAPTURE_STATUS: DocBlock = {
   type: "callout",
   tone: "status",
   title: "Status",
@@ -22,7 +22,7 @@ export const WORLD_EXTRA_GUIDES: DocPage[] = [
     readTime: "6 min",
     summary: "Load a ruined Ember Shrine from .schem or .nbt with marrow/schematic and marrow/worldgen, fit terrain, add a loot chest, rotate 90 degrees, and compare aerial shots at seed 0x6D6172726F77.",
     blocks: [
-      WAVE6_STATUS,
+      CAPTURE_STATUS,
       {
         type: "p",
         text: "**Goal:** Place a ruined **Ember Shrine** (`ember:ember_shrine`) from a `.schem` or `.nbt` file on top of terrain with a deterministic loot chest. Capture an aerial shot headlessly, then rotate the shrine 90 degrees and swap its lanterns to soul lanterns using `--seed 0x6D6172726F77`.",
@@ -332,7 +332,6 @@ marrow diff-png shrine-before.png shrine-after.png --out-diff shrine-diff.png`,
           pending: false,
           label: "Ember Shrine: 0 deg lantern vs. 90 deg soul lantern",
           badge: "seed 0x6D6172726F77 · identical camera",
-          targetPath: "site/public/media/docs/first-structure-compare.webp",
           command: "marrow diff-png shrine-before.png shrine-after.png --out-diff shrine-diff.png",
           before: {
             label: "Before · 0 deg · lantern",
@@ -365,7 +364,7 @@ marrow diff-png shrine-before.png shrine-after.png --out-diff shrine-diff.png`,
     readTime: "6 min",
     summary: "Define the Cinder Wastes floating-isles dimension with custom sky and fog colors, match and link a portal with marrow/portal, record the transition, and compare fog tints.",
     blocks: [
-      WAVE6_STATUS,
+      CAPTURE_STATUS,
       {
         type: "p",
         text: "**Goal:** Define the **Cinder Wastes** (`ember:cinder_wastes`) floating-isles dimension with custom sky and fog colors, then link it to the Overworld with an ignitable `marrow/portal` frame. Ignite and step through headlessly, tweak the fog tint on save, and compare both transition clips.",
@@ -652,7 +651,6 @@ marrow diff-png portal-rust.png portal-violet.png --out-diff portal-diff.png`,
           pending: false,
           label: "Cinder Wastes portal: rust red vs. ash violet fog",
           badge: "seed 0x6D6172726F77 · fixed-step · 30 fps · 45 frames",
-          targetPath: "site/public/media/docs/first-dimension-compare.mp4",
           command: "marrow drive record start portal-violet.mp4 --fixed-step --fps 60 && marrow drive goto 0,64,4 && marrow drive wait --frames 180 && marrow drive record stop",
           before: {
             label: "Before · Rust red fog",
@@ -687,7 +685,7 @@ marrow diff-png portal-rust.png portal-violet.png --out-diff portal-diff.png`,
     readTime: "5 min",
     summary: "Build a spinning rune ring and bobbing wing rig with marrow/anim Bedrock JSON and a marrow/expr Molang expression, record a fixed-step loop, double the speed, and compare.",
     blocks: [
-      WAVE6_STATUS,
+      CAPTURE_STATUS,
       {
         type: "p",
         text: "**Goal:** Animate an **Ember Relic** crest with a spinning `rune_ring` loaded from Bedrock `*.animation.json` and two wings driven by a live `marrow/expr` Molang curve (`math.sin(query.anim_time * 360) * 15`). Record a fixed-step 2-second loop, double the speed on save, and compare both loops.",
@@ -973,7 +971,6 @@ marrow diff-png relic-1x-f30.png relic-2x-f30.png --out-diff relic-diff.png`,
           pending: false,
           label: "Ember Relic: 1.0x vs. 2.0x rotation speed",
           badge: "seed 0x6D6172726F77 · fixed-step · 30 fps · 60 frames",
-          targetPath: "site/public/media/docs/first-animation-compare.mp4",
           command: "marrow drive record start relic-2x.mp4 --fixed-step --fps 60 && marrow drive wait --frames 120 && marrow drive record stop",
           before: {
             label: "Before · 1.0x speed",
@@ -1008,7 +1005,7 @@ marrow diff-png relic-1x-f30.png relic-2x-f30.png --out-diff relic-diff.png`,
     readTime: "6 min",
     summary: "Emit a glowing marrow/particle burst and synthesize a metallic clang and seamless looping ambient hum with marrow/audio using zero external audio files, then tweak color and pitch.",
     blocks: [
-      WAVE6_STATUS,
+      CAPTURE_STATUS,
       {
         type: "p",
         text: "**Goal:** Emit a glowing additive spark burst with `marrow/particle`, plus a synthesized metallic anvil clang and a seamless looping forge hum with `marrow/audio`. You need **zero** external `.ogg` or `.wav` files. Tweak spark color and pitch on save, and compare both clips at `--seed 0x6D6172726F77`.",
@@ -1283,7 +1280,6 @@ marrow diff-png effects-amber-f12.png effects-jade-f12.png --out-diff effects-di
           hasAudio: true,
           label: "Ember Forge burst: amber (620 Hz) vs. jade (980 Hz)",
           badge: "seed 0x6D6172726F77 · fixed-step · 30 fps · 45 frames",
-          targetPath: "site/public/media/docs/first-effects-compare.mp4",
           command: "marrow drive record start effects-jade.mp4 --fixed-step --fps 60 && marrow drive interact 0,64,2 && marrow drive wait --frames 60 && marrow drive record stop",
           before: {
             label: "Before · Amber · 620 Hz",

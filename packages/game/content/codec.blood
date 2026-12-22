@@ -1263,8 +1263,19 @@ pub fn ContentPackBuilder.finish(move b: ContentPackBuilder) -> Vec<u8> {
 // Zero-allocation validation & ContentPackView
 // ---------------------------------------------------------------------------
 
-/// Validates the `MCNT` header, table directory bounds, canonical strides, and string pool bounds.
-pub fn verify_header(raw: [u8]) -> Result<(), ContentError> {
+priv struct DirLayout {
+    pub total: u64
+    pub flags: u32
+    pub pool_off: u64
+    pub pool_len: u64
+    pub blk_count: u64
+    pub max_end: u64
+    pub tab_off: [u64; 16]
+    pub tab_cnt: [u64; 16]
+    pub tab_stride: [u64; 16]
+}
+
+priv fn validate_directory_layout(raw: [u8]) -> Result<DirLayout, ContentError> {
     if raw.len() < 4u64 {
         return .Err(.Truncated)
     }
@@ -1287,6 +1298,9 @@ pub fn verify_header(raw: [u8]) -> Result<(), ContentError> {
     if total < CONTENT_HEADER_AND_DIR_BYTES || total > raw.len() {
         return .Err(.Truncated)
     }
+    let starts: [u64; 17] = [0u64; 17]
+    let ends: [u64; 17] = [0u64; 17]
+    let n_spans: u64 = 0u64
     let max_end: u64 = CONTENT_HEADER_AND_DIR_BYTES
     let pool_off: u64 = wire.get_u32_le(raw, 24u64).to_u64()
     let pool_len: u64 = wire.get_u32_le(raw, 28u64).to_u64()
@@ -1294,12 +1308,19 @@ pub fn verify_header(raw: [u8]) -> Result<(), ContentError> {
         if pool_off < CONTENT_HEADER_AND_DIR_BYTES || pool_off > total || pool_len > total - pool_off {
             return .Err(.PoolOutOfBounds)
         }
-        if pool_off + pool_len > max_end {
-            max_end = pool_off + pool_len
+        let pool_end: u64 = pool_off + pool_len
+        starts[0u64] = pool_off
+        ends[0u64] = pool_end
+        n_spans = 1u64
+        if pool_end > max_end {
+            max_end = pool_end
         }
     } else if pool_off != 0u64 && (pool_off < CONTENT_HEADER_AND_DIR_BYTES || pool_off > total) {
         return .Err(.PoolOutOfBounds)
     }
+    let tab_off: [u64; 16] = [0u64; 16]
+    let tab_cnt: [u64; 16] = [0u64; 16]
+    let tab_stride: [u64; 16] = [0u64; 16]
     let blk_count: u64 = 0u64
     let t: u64 = 0u64
     while t < TABLE_COUNT {
@@ -1308,63 +1329,199 @@ pub fn verify_header(raw: [u8]) -> Result<(), ContentError> {
         let cnt: u64 = wire.get_u32_le(raw, base + 4u64).to_u64()
         let stride: u32 = wire.get_u32_le(raw, base + 8u64)
         let want: u32 = expected_stride(t)
-        if stride != want {
+        if want == 0u32 || stride != want {
             return .Err(.BadStride)
         }
+        let s64: u64 = stride.to_u64()
         if t == TBL_BLOCK {
             blk_count = cnt
         }
-        let byte_len: u64 = cnt * stride.to_u64()
         if cnt > 0u64 {
-            if off < CONTENT_HEADER_AND_DIR_BYTES || off > total || byte_len > total - off {
+            if off < CONTENT_HEADER_AND_DIR_BYTES || off > total || cnt > (total - off) / s64 {
                 return .Err(.TableOutOfBounds)
             }
-            if off + byte_len > max_end {
-                max_end = off + byte_len
+            let end: u64 = off + cnt * s64
+            let k: u64 = 0u64
+            while k < n_spans {
+                if off < ends[k] && starts[k] < end {
+                    return .Err(.TableOutOfBounds)
+                }
+                k += 1u64
+            }
+            starts[n_spans] = off
+            ends[n_spans] = end
+            n_spans += 1u64
+            if end > max_end {
+                max_end = end
             }
         } else if off != 0u64 && (off < CONTENT_HEADER_AND_DIR_BYTES || off > total) {
             return .Err(.TableOutOfBounds)
         }
+        tab_off[t] = off
+        tab_cnt[t] = cnt
+        tab_stride[t] = s64
         t += 1u64
     }
-    let flags: u32 = wire.get_u32_le(raw, 8u64)
-    if (flags & CONTENT_FLAG_BLOCK_SHAPES) != 0u32 {
-        let ext_off: u64 = wire.get_u32_le(raw, CONTENT_HEADER_BYTES + 12u64).to_u64()
-        if ext_off < max_end || ext_off > total || BLOCK_SHAPE_HEADER_BYTES > total - ext_off {
+    .Ok(DirLayout {
+        total: total
+        flags: wire.get_u32_le(raw, 8u64)
+        pool_off: pool_off
+        pool_len: pool_len
+        blk_count: blk_count
+        max_end: max_end
+        tab_off: tab_off
+        tab_cnt: tab_cnt
+        tab_stride: tab_stride
+    })
+}
+
+priv fn validate_mshp_header(raw: [u8], layout: DirLayout) -> Result<TableSpan, ContentError> {
+    let ext_off: u64 = wire.get_u32_le(raw, CONTENT_HEADER_BYTES + 12u64).to_u64()
+    if ext_off < layout.max_end
+        || (ext_off & MCNT_ALIGN_MASK) != 0u64
+        || ext_off > layout.total
+        || BLOCK_SHAPE_HEADER_BYTES > layout.total - ext_off
+    {
+        return .Err(.TableOutOfBounds)
+    }
+    if wire.get_u32_le(raw, ext_off) != BLOCK_SHAPE_MAGIC {
+        return .Err(.BadMagic)
+    }
+    let scnt: u64 = wire.get_u32_le(raw, ext_off + 4u64).to_u64()
+    let sstride: u32 = wire.get_u32_le(raw, ext_off + 8u64)
+    if sstride != STRIDE_BLOCK_SHAPE {
+        return .Err(.BadStride)
+    }
+    let s64: u64 = STRIDE_BLOCK_SHAPE.to_u64()
+    let body_off: u64 = ext_off + BLOCK_SHAPE_HEADER_BYTES
+    if scnt > layout.blk_count || scnt > (layout.total - body_off) / s64 {
+        return .Err(.TableOutOfBounds)
+    }
+    .Ok(TableSpan { off: body_off, count: scnt, stride: s64 })
+}
+
+priv fn validate_mshp_indices(raw: [u8], span: TableSpan, blk_count: u64) -> Result<(), ContentError> {
+    let prev_idx: u64 = 0u64
+    let si: u64 = 0u64
+    while si < span.count {
+        let cur_idx: u64 = wire.get_u32_le(raw, span.off + si * span.stride).to_u64()
+        if cur_idx >= blk_count || (si > 0u64 && cur_idx <= prev_idx) {
             return .Err(.TableOutOfBounds)
         }
-        if wire.get_u32_le(raw, ext_off) != BLOCK_SHAPE_MAGIC {
-            return .Err(.BadMagic)
+        prev_idx = cur_idx
+        si += 1u64
+    }
+    .Ok(())
+}
+
+priv fn check_pool_span(
+    raw: [u8],
+    pool_off: u64,
+    pool_len: u64,
+    s_off: u64,
+    s_len: u64
+) -> Result<(), ContentError> {
+    if s_off > pool_len || s_len > pool_len - s_off {
+        return .Err(.PoolOutOfBounds)
+    }
+    if s_len > 0u64 {
+        if (raw[pool_off + s_off] & 0xC0u8) == 0x80u8 {
+            return .Err(.MalformedPacket)
         }
-        let scnt: u64 = wire.get_u32_le(raw, ext_off + 4u64).to_u64()
-        let sstride: u32 = wire.get_u32_le(raw, ext_off + 8u64)
-        if sstride != STRIDE_BLOCK_SHAPE {
-            return .Err(.BadStride)
-        }
-        if scnt > blk_count {
-            return .Err(.TableOutOfBounds)
-        }
-        let body_off: u64 = ext_off + BLOCK_SHAPE_HEADER_BYTES
-        let body_len: u64 = scnt * STRIDE_BLOCK_SHAPE.to_u64()
-        if body_len > total - body_off {
-            return .Err(.TableOutOfBounds)
+        let end_rel: u64 = s_off + s_len
+        if end_rel < pool_len && (raw[pool_off + end_rel] & 0xC0u8) == 0x80u8 {
+            return .Err(.MalformedPacket)
         }
     }
     .Ok(())
 }
 
-/// Validates the `MCNT` header, directory, strides, and BLAKE3-256 integrity digest.
-pub fn verify_digest(raw: [u8]) -> Result<(), ContentError> {
-    match verify_header(raw) {
-        .Err { error } => return .Err(error),
-        .Ok { value } => { let _ = value },
+priv fn check_rec_span(raw: [u8], pool_off: u64, pool_len: u64, field_at: u64) -> Result<(), ContentError> {
+    let so: u64 = wire.get_u32_le(raw, field_at).to_u64()
+    let sl: u64 = wire.get_u32_le(raw, field_at + 4u64).to_u64()
+    check_pool_span(raw, pool_off, pool_len, so, sl)
+}
+
+priv fn validate_payload_strings(raw: [u8], layout: DirLayout) -> Result<(), ContentError> {
+    let po: u64 = layout.pool_off
+    let pl: u64 = layout.pool_len
+    if pl > 0u64 && !std.bytes.is_valid_utf8(raw[po..po + pl]) {
+        return .Err(.MalformedPacket)
     }
-    let flags: u32 = wire.get_u32_le(raw, 8u64)
-    if (flags & CONTENT_FLAG_BLAKE3) == 0u32 {
+    let t: u64 = 0u64
+    while t < TABLE_COUNT {
+        let cnt: u64 = layout.tab_cnt[t]
+        let off: u64 = layout.tab_off[t]
+        let stride: u64 = layout.tab_stride[t]
+        let r: u64 = 0u64
+        while r < cnt {
+            let at: u64 = off + r * stride
+            match check_rec_span(raw, po, pl, at + 8u64) {
+                .Err { error } => return .Err(error),
+                .Ok { value } => { let _ = value },
+            }
+            if t == TBL_SOUND || t == TBL_CREATIVE_TAB || t == TBL_KEYBIND || t == TBL_STATE_PROP {
+                match check_rec_span(raw, po, pl, at + 16u64) {
+                    .Err { error } => return .Err(error),
+                    .Ok { value } => { let _ = value },
+                }
+            } else if t == TBL_ADVANCEMENT {
+                match check_rec_span(raw, po, pl, at + 24u64) {
+                    .Err { error } => return .Err(error),
+                    .Ok { value } => { let _ = value },
+                }
+                match check_rec_span(raw, po, pl, at + 32u64) {
+                    .Err { error } => return .Err(error),
+                    .Ok { value } => { let _ = value },
+                }
+            }
+            r += 1u64
+        }
+        t += 1u64
+    }
+    .Ok(())
+}
+
+/// Validates the `MCNT` header, disjoint table directory bounds, canonical strides, optional
+/// `MSHP` shape table (alignment, bounds, and strictly ascending block indices), string pool
+/// UTF-8 validity, and record string-span bounds.
+pub fn verify_header(raw: [u8]) -> Result<(), ContentError> {
+    let layout: DirLayout = match validate_directory_layout(raw) {
+        .Err { error } => return .Err(error),
+        .Ok { value } => value,
+    }
+    if (layout.flags & CONTENT_FLAG_BLOCK_SHAPES) != 0u32 {
+        let shp: TableSpan = match validate_mshp_header(raw, layout) {
+            .Err { error } => return .Err(error),
+            .Ok { value } => value,
+        }
+        match validate_mshp_indices(raw, shp, layout.blk_count) {
+            .Err { error } => return .Err(error),
+            .Ok { value } => { let _ = value },
+        }
+    }
+    validate_payload_strings(raw, layout)
+}
+
+/// Validates the `MCNT` header, disjoint directory, strides, BLAKE3-256 integrity digest,
+/// optional `MSHP` block indices, and UTF-8 string pool/spans.
+pub fn verify_digest(raw: [u8]) -> Result<(), ContentError> {
+    let layout: DirLayout = match validate_directory_layout(raw) {
+        .Err { error } => return .Err(error),
+        .Ok { value } => value,
+    }
+    let has_shapes: bool = (layout.flags & CONTENT_FLAG_BLOCK_SHAPES) != 0u32
+    let shp: TableSpan = empty_span()
+    if has_shapes {
+        shp = match validate_mshp_header(raw, layout) {
+            .Err { error } => return .Err(error),
+            .Ok { value } => value,
+        }
+    }
+    if (layout.flags & CONTENT_FLAG_BLAKE3) == 0u32 {
         return .Err(.DigestMismatch)
     }
-    let total: u64 = wire.get_u64_le(raw, 16u64)
-    let digest: [u8; 32] = compute_mcnt_digest(raw, total)
+    let digest: [u8; 32] = compute_mcnt_digest(raw, layout.total)
     let diff: u8 = 0u8
     let i: u64 = 0u64
     while i < MCNT_DIGEST_LEN {
@@ -1374,7 +1531,13 @@ pub fn verify_digest(raw: [u8]) -> Result<(), ContentError> {
     if diff != 0u8 {
         return .Err(.DigestMismatch)
     }
-    .Ok(())
+    if has_shapes {
+        match validate_mshp_indices(raw, shp, layout.blk_count) {
+            .Err { error } => return .Err(error),
+            .Ok { value } => { let _ = value },
+        }
+    }
+    validate_payload_strings(raw, layout)
 }
 
 priv fn populate_view(raw: [u8]) -> ContentPackView {
@@ -1425,20 +1588,25 @@ pub fn ContentPackView.count(v: ContentPackView, table_idx: u64) -> u32 {
     v.tab_count[table_idx]
 }
 
-/// Returns a zero-copy string pool slice using `v`'s pre-validated bounds, or empty on overflow.
+/// Returns a zero-copy UTF-8 string pool slice using `v`'s bounds, or empty on overflow or invalid UTF-8.
 pub fn ContentPackView.read_str(v: ContentPackView, raw: [u8], off: u32, len: u32) -> [u8] from { raw } {
     let po: u64 = v.str_pool_off.to_u64()
     let pl: u64 = v.str_pool_len.to_u64()
     let o: u64 = off.to_u64()
     let l: u64 = len.to_u64()
-    if l == 0u64 || o > pl || l > pl - o {
+    if l == 0u64 || pl == 0u64 || o > pl || l > pl - o {
+        return raw[0u64..0u64]
+    }
+    let limit: u64 = if v.total_bytes < raw.len() { v.total_bytes } else { raw.len() }
+    if po < CONTENT_HEADER_AND_DIR_BYTES || po > limit || pl > limit - po {
         return raw[0u64..0u64]
     }
     let abs: u64 = po + o
-    if abs > raw.len() || l > raw.len() - abs {
+    let slice: [u8] = raw[abs..abs + l]
+    if !std.bytes.is_valid_utf8(slice) {
         return raw[0u64..0u64]
     }
-    raw[abs..abs + l]
+    slice
 }
 
 // ---------------------------------------------------------------------------
@@ -1450,36 +1618,18 @@ priv fn empty_span() -> TableSpan {
 }
 
 priv fn checked_table_span(raw: [u8], table_idx: u64) -> TableSpan {
-    if table_idx >= TABLE_COUNT || raw.len() < CONTENT_HEADER_AND_DIR_BYTES {
+    if table_idx >= TABLE_COUNT {
         return empty_span()
     }
-    if wire.get_u32_le(raw, 0u64) != CONTENT_MAGIC {
+    let layout: DirLayout = match validate_directory_layout(raw) {
+        .Err { .. } => return empty_span(),
+        .Ok { value } => value,
+    }
+    let cnt: u64 = layout.tab_cnt[table_idx]
+    if cnt == 0u64 {
         return empty_span()
     }
-    if wire.get_u32_le(raw, 4u64) != CONTENT_VERSION {
-        return empty_span()
-    }
-    if wire.get_u32_le(raw, 12u64).to_u64() != TABLE_COUNT {
-        return empty_span()
-    }
-    let total: u64 = wire.get_u64_le(raw, 16u64)
-    if total < CONTENT_HEADER_AND_DIR_BYTES || total > raw.len() {
-        return empty_span()
-    }
-    let base: u64 = CONTENT_HEADER_BYTES + table_idx * MCNT_DIR_ENTRY_BYTES
-    let off: u64 = wire.get_u32_le(raw, base).to_u64()
-    let cnt: u64 = wire.get_u32_le(raw, base + 4u64).to_u64()
-    let stride: u32 = wire.get_u32_le(raw, base + 8u64)
-    let want: u32 = expected_stride(table_idx)
-    if want == 0u32 || stride != want || cnt == 0u64 {
-        return empty_span()
-    }
-    let s64: u64 = stride.to_u64()
-    let byte_len: u64 = cnt * s64
-    if off < CONTENT_HEADER_AND_DIR_BYTES || off > total || byte_len > total - off {
-        return empty_span()
-    }
-    TableSpan { off: off, count: cnt, stride: s64 }
+    TableSpan { off: layout.tab_off[table_idx], count: cnt, stride: layout.tab_stride[table_idx] }
 }
 
 priv fn lower_bound_hash(raw: [u8], span: TableSpan, target: u64) -> Option<u32> {
@@ -1514,29 +1664,27 @@ pub fn find_index(raw: [u8], table_idx: u64, hash: u64) -> Option<u32> {
     lower_bound_hash(raw, span, hash)
 }
 
-/// Returns a zero-copy UTF-8 byte slice from the `MCNT` string pool, or empty on bounds failure.
+/// Returns a zero-copy UTF-8 byte slice from the `MCNT` string pool, or empty on bounds failure or invalid UTF-8.
 pub fn read_str(raw: [u8], off: u32, len: u32) -> [u8] from { raw } {
-    if len == 0u32 || raw.len() < CONTENT_HEADER_AND_DIR_BYTES {
+    if len == 0u32 {
         return raw[0u64..0u64]
     }
-    if wire.get_u32_le(raw, 0u64) != CONTENT_MAGIC || wire.get_u32_le(raw, 4u64) != CONTENT_VERSION {
-        return raw[0u64..0u64]
+    let layout: DirLayout = match validate_directory_layout(raw) {
+        .Err { .. } => return raw[0u64..0u64],
+        .Ok { value } => value,
     }
-    let total: u64 = wire.get_u64_le(raw, 16u64)
-    if total < CONTENT_HEADER_AND_DIR_BYTES || total > raw.len() {
-        return raw[0u64..0u64]
-    }
-    let po: u64 = wire.get_u32_le(raw, 24u64).to_u64()
-    let pl: u64 = wire.get_u32_le(raw, 28u64).to_u64()
-    if pl == 0u64 || po < CONTENT_HEADER_AND_DIR_BYTES || po > total || pl > total - po {
-        return raw[0u64..0u64]
-    }
+    let po: u64 = layout.pool_off
+    let pl: u64 = layout.pool_len
     let o: u64 = off.to_u64()
     let l: u64 = len.to_u64()
-    if o > pl || l > pl - o {
+    if pl == 0u64 || o > pl || l > pl - o {
         return raw[0u64..0u64]
     }
-    raw[po + o..po + o + l]
+    let slice: [u8] = raw[po + o..po + o + l]
+    if !std.bytes.is_valid_utf8(slice) {
+        return raw[0u64..0u64]
+    }
+    slice
 }
 
 priv fn decode_block(raw: [u8], at: u64) -> BlockDef {
@@ -1821,43 +1969,22 @@ pub fn find_block(raw: [u8], hash: u64) -> Option<BlockDef> {
     .None
 }
 
-priv fn checked_shape_span(raw: [u8], blk_span: TableSpan) -> TableSpan {
-    if blk_span.count == 0u64 || raw.len() < CONTENT_HEADER_AND_DIR_BYTES {
+priv fn checked_shape_span(raw: [u8], layout: DirLayout) -> TableSpan {
+    if layout.blk_count == 0u64 || (layout.flags & CONTENT_FLAG_BLOCK_SHAPES) == 0u32 {
         return empty_span()
     }
-    if (wire.get_u32_le(raw, 8u64) & CONTENT_FLAG_BLOCK_SHAPES) == 0u32 {
+    let span: TableSpan = match validate_mshp_header(raw, layout) {
+        .Err { .. } => return empty_span(),
+        .Ok { value } => value,
+    }
+    if span.count == 0u64 {
         return empty_span()
     }
-    let total: u64 = wire.get_u64_le(raw, 16u64)
-    if total < CONTENT_HEADER_AND_DIR_BYTES || total > raw.len() {
-        return empty_span()
+    match validate_mshp_indices(raw, span, layout.blk_count) {
+        .Err { .. } => return empty_span(),
+        .Ok { value } => { let _ = value },
     }
-    let ext_off: u64 = wire.get_u32_le(raw, CONTENT_HEADER_BYTES + 12u64).to_u64()
-    let blk_end: u64 = blk_span.off + blk_span.count * blk_span.stride
-    if ext_off < blk_end || ext_off > total || BLOCK_SHAPE_HEADER_BYTES > total - ext_off {
-        return empty_span()
-    }
-    let po: u64 = wire.get_u32_le(raw, 24u64).to_u64()
-    let pl: u64 = wire.get_u32_le(raw, 28u64).to_u64()
-    if pl > 0u64 {
-        if po < CONTENT_HEADER_AND_DIR_BYTES || po > total || pl > total - po || ext_off < po + pl {
-            return empty_span()
-        }
-    }
-    if wire.get_u32_le(raw, ext_off) != BLOCK_SHAPE_MAGIC {
-        return empty_span()
-    }
-    let scnt: u64 = wire.get_u32_le(raw, ext_off + 4u64).to_u64()
-    let sstride: u32 = wire.get_u32_le(raw, ext_off + 8u64)
-    if sstride != STRIDE_BLOCK_SHAPE || scnt == 0u64 || scnt > blk_span.count {
-        return empty_span()
-    }
-    let s64: u64 = STRIDE_BLOCK_SHAPE.to_u64()
-    let body_off: u64 = ext_off + BLOCK_SHAPE_HEADER_BYTES
-    if scnt * s64 > total - body_off {
-        return empty_span()
-    }
-    TableSpan { off: body_off, count: scnt, stride: s64 }
+    span
 }
 
 priv fn lookup_shape_u48(raw: [u8], span: TableSpan, block_idx: u32) -> u64 {
@@ -1884,18 +2011,25 @@ priv fn lookup_shape_u48(raw: [u8], span: TableSpan, block_idx: u32) -> u64 {
 /// Returns the number of explicit non-full-cube entries in the trailing `MSHP` shape table,
 /// or `0` when the table is absent or corrupt.
 pub fn block_shape_count(raw: [u8]) -> u32 {
-    let blk: TableSpan = checked_table_span(raw, TBL_BLOCK)
-    checked_shape_span(raw, blk).count.to_u32()
+    let layout: DirLayout = match validate_directory_layout(raw) {
+        .Err { .. } => return 0u32,
+        .Ok { value } => value,
+    }
+    checked_shape_span(raw, layout).count.to_u32()
 }
 
-/// Returns the `BlockShapeBox` for sorted block index `idx` in `O(log K)` with zero heap
-/// allocations, defaulting to `BlockShapeBox.full_cube()` when omitted or out of bounds.
+/// Returns the `BlockShapeBox` for sorted block index `idx` with zero heap allocations,
+/// validating the sparse `MSHP` table and defaulting to `BlockShapeBox.full_cube()` when
+/// omitted, corrupt, or out of bounds.
 pub fn block_shape_at(raw: [u8], idx: u32) -> BlockShapeBox {
-    let blk: TableSpan = checked_table_span(raw, TBL_BLOCK)
-    if idx.to_u64() >= blk.count {
+    let layout: DirLayout = match validate_directory_layout(raw) {
+        .Err { .. } => return BlockShapeBox.full_cube(),
+        .Ok { value } => value,
+    }
+    if idx.to_u64() >= layout.blk_count {
         return BlockShapeBox.full_cube()
     }
-    let shp: TableSpan = checked_shape_span(raw, blk)
+    let shp: TableSpan = checked_shape_span(raw, layout)
     if shp.count == 0u64 {
         return BlockShapeBox.full_cube()
     }
@@ -1904,15 +2038,24 @@ pub fn block_shape_at(raw: [u8], idx: u32) -> BlockShapeBox {
 
 /// Looks up the `BlockShapeBox` for a block by `id_hash` with zero heap allocations.
 ///
-/// Returns `.Some(BlockShapeBox.full_cube())` for a present block without a custom shape,
-/// or `.None` when `hash` is absent from `TBL_BLOCK` or the blob is corrupt.
+/// Returns `.Some(BlockShapeBox.full_cube())` for a present block without a custom shape
+/// (or when the optional `MSHP` table is corrupt), or `.None` when `hash` is absent from
+/// `TBL_BLOCK` or the `MCNT` header/directory is corrupt.
 pub fn find_block_shape(raw: [u8], hash: u64) -> Option<BlockShapeBox> {
-    let blk: TableSpan = checked_table_span(raw, TBL_BLOCK)
-    if blk.count == 0u64 {
+    let layout: DirLayout = match validate_directory_layout(raw) {
+        .Err { .. } => return .None,
+        .Ok { value } => value,
+    }
+    if layout.blk_count == 0u64 {
         return .None
     }
+    let blk: TableSpan = TableSpan {
+        off: layout.tab_off[TBL_BLOCK]
+        count: layout.blk_count
+        stride: layout.tab_stride[TBL_BLOCK]
+    }
     if lower_bound_hash(raw, blk, hash) is .Some(i) {
-        let shp: TableSpan = checked_shape_span(raw, blk)
+        let shp: TableSpan = checked_shape_span(raw, layout)
         if shp.count == 0u64 {
             return .Some(BlockShapeBox.full_cube())
         }

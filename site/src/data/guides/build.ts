@@ -1,6 +1,6 @@
 import type { DocBlock, DocPage } from "../docsTypes";
 
-const WAVE6_STATUS: DocBlock = {
+const CAPTURE_STATUS: DocBlock = {
   type: "callout",
   tone: "status",
   title: "Status",
@@ -19,7 +19,7 @@ export const BUILD_GUIDES: DocPage[] = [
     readTime: "4 min",
     summary: "Add a glowing Ember Pedestal with its texture, model, blockstate, and localization, fuse it into pack.clot, and compare day vs. night glow headlessly.",
     blocks: [
-      WAVE6_STATUS,
+      CAPTURE_STATUS,
       {
         type: "p",
         text: "**Goal:** Add the **Ember Pedestal** (`ember:ember_pedestal`). It emits warm light (`light_level: 12`), needs a pickaxe, and creates zero ticking Java `BlockEntity` objects. Then place it headlessly and check its glow at midnight.",
@@ -167,7 +167,7 @@ marrow drive shot --stage final -o pedestal-night.png`,
     readTime: "6 min",
     summary: "Build the Ember Blade with custom damage and a crimson slash burst, record a headless combat clip against a zombie, swap one hex color to ice blue, and compare both frame-identical videos side by side.",
     blocks: [
-      WAVE6_STATUS,
+      CAPTURE_STATUS,
       {
         type: "p",
         text: "**Goal:** Build the **Ember Blade** (`ember:ember_blade`) with a crimson slash burst (`0xDC1F3AFF`). Test it headlessly against a zombie and watch the clip inline. Then change **one line** to ice blue (`0x38BDF8FF`), re-run with `--seed 0x6D6172726F77`, and compare both videos side by side with the exact same zombie pose and frame count.",
@@ -424,7 +424,7 @@ marrow diff-png impact-crimson.png impact-ice.png --out-diff impact-diff.png`,
     readTime: "5 min",
     summary: "Build the Cinder Wisp, a floating companion using EntityDef, EntityWorld, GoalRunner, AStar3D, and a bobbing anim rig, then record it following you.",
     blocks: [
-      WAVE6_STATUS,
+      CAPTURE_STATUS,
       {
         type: "p",
         text: "**Goal:** Build the **Cinder Wisp** (`ember:cinder_wisp`), a floating companion. It plans flight paths with `ai.AStar3D`, switches idle and follow goals with `ai.GoalRunner`, and bobs using `anim.AnimClip`. Spawn it headlessly, walk away, and watch it follow.",
@@ -567,7 +567,7 @@ marrow drive record stop`,
     readTime: "5 min",
     summary: "Build the Ember Forge using marrow/resource, marrow/craft, and marrow/graph, with no hardcoded machine enums. Tune speed and compare.",
     blocks: [
-      WAVE6_STATUS,
+      CAPTURE_STATUS,
       {
         type: "p",
         text: "**Goal:** Build the **Ember Forge**, a block that smelts raw iron into ember ingots using power, and link two blocks into a chunk-safe network. Marrow **never** hardcodes machine names or enums. Compose your own blocks from `marrow/resource`, `marrow/craft`, and `marrow/graph`.",
@@ -707,7 +707,7 @@ marrow drive record stop`,
     readTime: "4 min",
     summary: "Compose a pixel-native Minecraft screen with marrow/layout, marrow/theme, and marrow/text, inspect its UI tree headlessly, and compare Light vs. Dark themes.",
     blocks: [
-      WAVE6_STATUS,
+      CAPTURE_STATUS,
       {
         type: "p",
         text: "**Goal:** Build the **Ember Forge** control screen using `marrow/layout` (integer-snapped flex boxes), `marrow/theme` (declarative tokens), and `marrow/text` (compact unit badges). Open it headlessly with a keybind, inspect `/tree`, and switch `Light` ↔ `Dark` to compare both frames side by side.",
@@ -827,7 +827,7 @@ marrow drive shot --stage ui -o forge-ui-dark.png`,
     readTime: "4 min",
     summary: "Build /ember give @p blade and /ember color #38BDF8 with marrow/cmd: typed arguments, permissions, tab completion, and headless tests.",
     blocks: [
-      WAVE6_STATUS,
+      CAPTURE_STATUS,
       {
         type: "p",
         text: "**Goal:** Register two slash commands inside one tree: `/ember give @p blade` (requires operator level `2`) and `/ember color #38BDF8` (updates the active slash color with tab-completed presets). Test both with `marrow test` and run them headlessly.",
@@ -947,7 +947,7 @@ marrow drive logs --since 0`,
     readTime: "4 min",
     summary: "Generate an Emberite ore vein and biome height curve using Xoroshiro128pp, PerlinNoise, and DensityGraph, verify BLAKE3 determinism, and snapshot a cross-section.",
     blocks: [
-      WAVE6_STATUS,
+      CAPTURE_STATUS,
       {
         type: "p",
         text: "**Goal:** Add the **Emberite** ore vein and a rolling **Cinder Flats** biome height curve using `marrow/noise`. Every generator in `marrow/noise` is strictly deterministic and iterative (zero recursion), so the same seed produces the exact same blocks bit-for-bit on Windows, macOS, and Linux.",

@@ -18,6 +18,7 @@
 #define MSYS_JNICALL __stdcall
 #else
 #include <dlfcn.h>
+#include <sched.h>
 #define MSYS_JNIEXPORT __attribute__((visibility("default")))
 #define MSYS_JNICALL
 #endif
@@ -27,24 +28,77 @@ typedef void *jclass;
 typedef int64_t jlong;
 typedef int32_t jint;
 
+typedef int32_t (*msys_jni_abi_version_fn)(void);
+typedef int32_t (*msys_jni_init_fn)(uint64_t frame_addr, uint64_t gl_loader);
+typedef void (*msys_jni_shutdown_fn)(void);
+typedef uint32_t (*msys_jni_dispatch_fn)(uint64_t frame_addr, uint64_t hook_bit);
+typedef void (*msys_jni_on_resize_fn)(uint64_t frame_addr, int32_t w, int32_t h);
+typedef int32_t (*msys_jni_poll_control_fn)(uint64_t frame_addr);
+typedef int64_t (*msys_jni_query_fn)(uint64_t kind, uint64_t arg, uint64_t out_ptr, uint64_t out_len);
+typedef int32_t (*msys_jni_thread_enter_fn)(void);
+typedef void (*msys_jni_thread_leave_fn)(void);
+typedef int32_t (*msys_jni_last_trap_fn)(void);
+
+_Static_assert(sizeof(void (*)(void)) == sizeof(uintptr_t), "function pointer size mismatch");
+_Static_assert(sizeof(void *) == sizeof(uintptr_t), "object pointer size mismatch");
+
 typedef struct MsysJniCbs {
-    int32_t (*abi_version)(void);
-    int32_t (*init)(void *frame, uint64_t gl_loader);
-    void (*shutdown)(void);
-    uint32_t (*dispatch)(uint64_t frame_addr, uint64_t hook_bit);
-    void (*on_resize)(void *frame, int32_t w, int32_t h);
-    int32_t (*poll_control)(void *frame);
-    int64_t (*query)(uint64_t kind, uint64_t arg, uint8_t *out_ptr, size_t out_len);
-    int32_t (*thread_enter)(void);
-    void (*thread_leave)(void);
-    int32_t (*last_trap)(void);
-    int auto_probed;
+    msys_jni_abi_version_fn abi_version;
+    msys_jni_init_fn init;
+    msys_jni_shutdown_fn shutdown;
+    msys_jni_dispatch_fn dispatch;
+    msys_jni_on_resize_fn on_resize;
+    msys_jni_poll_control_fn poll_control;
+    msys_jni_query_fn query;
+    msys_jni_thread_enter_fn thread_enter;
+    msys_jni_thread_leave_fn thread_leave;
+    msys_jni_last_trap_fn last_trap;
 } MsysJniCbs;
 
 static MsysJniCbs g_jni_cbs;
+/* 0 = unprobed, 1 = updating/probing, 2 = ready. */
+#ifdef _WIN32
+static volatile LONG g_jni_state = 0;
+#else
+static int g_jni_state = 0;
+#endif
+
+static void msys_jni_yield(void) {
+#ifdef _WIN32
+    SwitchToThread();
+#else
+    sched_yield();
+#endif
+}
+
+static int msys_jni_state_load(void) {
+#ifdef _WIN32
+    return (int)InterlockedCompareExchange(&g_jni_state, 0, 0);
+#else
+    return __atomic_load_n(&g_jni_state, __ATOMIC_ACQUIRE);
+#endif
+}
+
+static int msys_jni_state_cas(int expected, int desired) {
+#ifdef _WIN32
+    return InterlockedCompareExchange(&g_jni_state, (LONG)desired, (LONG)expected) == (LONG)expected;
+#else
+    return __atomic_compare_exchange_n(
+        &g_jni_state, &expected, desired, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE
+    );
+#endif
+}
+
+static void msys_jni_state_release_ready(void) {
+#ifdef _WIN32
+    InterlockedExchange(&g_jni_state, 2);
+#else
+    __atomic_store_n(&g_jni_state, 2, __ATOMIC_RELEASE);
+#endif
+}
 
 static void msys_assign_fn(void *dst, uint64_t addr) {
-    uintptr_t p = (uintptr_t)addr;
+    uintptr_t p = (addr != 0u && (uint64_t)(uintptr_t)addr == addr) ? (uintptr_t)addr : 0u;
     memcpy(dst, &p, sizeof(p));
 }
 
@@ -60,17 +114,26 @@ void msys_register_jni_cbs(
     uint64_t thread_leave,
     uint64_t last_trap
 ) {
-    msys_assign_fn(&g_jni_cbs.abi_version, abi_version);
-    msys_assign_fn(&g_jni_cbs.init, init);
-    msys_assign_fn(&g_jni_cbs.shutdown, shutdown);
-    msys_assign_fn(&g_jni_cbs.dispatch, dispatch);
-    msys_assign_fn(&g_jni_cbs.on_resize, on_resize);
-    msys_assign_fn(&g_jni_cbs.poll_control, poll_control);
-    msys_assign_fn(&g_jni_cbs.query, query);
-    msys_assign_fn(&g_jni_cbs.thread_enter, thread_enter);
-    msys_assign_fn(&g_jni_cbs.thread_leave, thread_leave);
-    msys_assign_fn(&g_jni_cbs.last_trap, last_trap);
-    g_jni_cbs.auto_probed = 1;
+    MsysJniCbs next;
+    memset(&next, 0, sizeof(next));
+    msys_assign_fn(&next.abi_version, abi_version);
+    msys_assign_fn(&next.init, init);
+    msys_assign_fn(&next.shutdown, shutdown);
+    msys_assign_fn(&next.dispatch, dispatch);
+    msys_assign_fn(&next.on_resize, on_resize);
+    msys_assign_fn(&next.poll_control, poll_control);
+    msys_assign_fn(&next.query, query);
+    msys_assign_fn(&next.thread_enter, thread_enter);
+    msys_assign_fn(&next.thread_leave, thread_leave);
+    msys_assign_fn(&next.last_trap, last_trap);
+
+    for (;;) {
+        int cur = msys_jni_state_load();
+        if (cur != 1 && msys_jni_state_cas(cur, 1)) break;
+        msys_jni_yield();
+    }
+    g_jni_cbs = next;
+    msys_jni_state_release_ready();
 }
 
 static void *msys_self_sym(const char *name) {
@@ -99,13 +162,17 @@ static void *msys_self_sym(const char *name) {
 }
 
 static void msys_jni_ensure(void) {
-    if (g_jni_cbs.auto_probed) return;
-    g_jni_cbs.auto_probed = 1;
+    for (;;) {
+        int cur = msys_jni_state_load();
+        if (cur == 2) return;
+        if (cur == 0 && msys_jni_state_cas(0, 1)) break;
+        msys_jni_yield();
+    }
+    MsysJniCbs resolved;
+    memset(&resolved, 0, sizeof(resolved));
 #define RESOLVE(field, sym) do { \
-    if (!g_jni_cbs.field) { \
-        void *_p = msys_self_sym(sym); \
-        if (_p) memcpy(&g_jni_cbs.field, &_p, sizeof(g_jni_cbs.field)); \
-    } \
+    void *sym_ptr = msys_self_sym(sym); \
+    if (sym_ptr) memcpy(&resolved.field, &sym_ptr, sizeof(resolved.field)); \
 } while (0)
     RESOLVE(abi_version, "marrow_abi_version");
     RESOLVE(init, "marrow_init");
@@ -118,12 +185,15 @@ static void msys_jni_ensure(void) {
     RESOLVE(thread_leave, "blood_thread_leave");
     RESOLVE(last_trap, "blood_cdylib_last_trap");
 #undef RESOLVE
+    g_jni_cbs = resolved;
+    msys_jni_state_release_ready();
 }
 
 MSYS_JNIEXPORT jint MSYS_JNICALL Java_com_marrow_bridge_MarrowNative_abiVersion(JNIEnv env, jclass cls) {
     (void)env; (void)cls;
     msys_jni_ensure();
-    return g_jni_cbs.abi_version ? g_jni_cbs.abi_version() : 0;
+    msys_jni_abi_version_fn fn = g_jni_cbs.abi_version;
+    return fn ? fn() : 0;
 }
 
 MSYS_JNIEXPORT jint MSYS_JNICALL Java_com_marrow_bridge_MarrowNative_init(
@@ -131,13 +201,15 @@ MSYS_JNIEXPORT jint MSYS_JNICALL Java_com_marrow_bridge_MarrowNative_init(
 ) {
     (void)env; (void)cls;
     msys_jni_ensure();
-    return g_jni_cbs.init ? g_jni_cbs.init((void *)(uintptr_t)frame_addr, (uint64_t)gl_loader) : -1;
+    msys_jni_init_fn fn = g_jni_cbs.init;
+    return fn ? fn((uint64_t)frame_addr, (uint64_t)gl_loader) : -1;
 }
 
 MSYS_JNIEXPORT void MSYS_JNICALL Java_com_marrow_bridge_MarrowNative_shutdown(JNIEnv env, jclass cls) {
     (void)env; (void)cls;
     msys_jni_ensure();
-    if (g_jni_cbs.shutdown) g_jni_cbs.shutdown();
+    msys_jni_shutdown_fn fn = g_jni_cbs.shutdown;
+    if (fn) fn();
 }
 
 MSYS_JNIEXPORT jint MSYS_JNICALL Java_com_marrow_bridge_MarrowNative_dispatch(
@@ -145,15 +217,18 @@ MSYS_JNIEXPORT jint MSYS_JNICALL Java_com_marrow_bridge_MarrowNative_dispatch(
 ) {
     (void)env; (void)cls;
     msys_jni_ensure();
-    return g_jni_cbs.dispatch ? (jint)g_jni_cbs.dispatch((uint64_t)frame_addr, (uint64_t)hook_bit) : 0;
+    msys_jni_dispatch_fn fn = g_jni_cbs.dispatch;
+    return fn ? (jint)fn((uint64_t)frame_addr, (uint64_t)hook_bit) : 0;
 }
 
 MSYS_JNIEXPORT void MSYS_JNICALL Java_com_marrow_bridge_MarrowNative_onResize(
     JNIEnv env, jclass cls, jlong frame_addr, jint w, jint h
 ) {
     (void)env; (void)cls;
+    if (w < 0 || h < 0) return;
     msys_jni_ensure();
-    if (g_jni_cbs.on_resize) g_jni_cbs.on_resize((void *)(uintptr_t)frame_addr, w, h);
+    msys_jni_on_resize_fn fn = g_jni_cbs.on_resize;
+    if (fn) fn((uint64_t)frame_addr, w, h);
 }
 
 MSYS_JNIEXPORT jint MSYS_JNICALL Java_com_marrow_bridge_MarrowNative_pollControl(
@@ -161,35 +236,42 @@ MSYS_JNIEXPORT jint MSYS_JNICALL Java_com_marrow_bridge_MarrowNative_pollControl
 ) {
     (void)env; (void)cls;
     msys_jni_ensure();
-    return g_jni_cbs.poll_control ? g_jni_cbs.poll_control((void *)(uintptr_t)frame_addr) : -1;
+    msys_jni_poll_control_fn fn = g_jni_cbs.poll_control;
+    return fn ? fn((uint64_t)frame_addr) : -1;
 }
 
 MSYS_JNIEXPORT jlong MSYS_JNICALL Java_com_marrow_bridge_MarrowNative_query(
     JNIEnv env, jclass cls, jlong kind, jlong arg, jlong out_addr, jlong out_cap
 ) {
     (void)env; (void)cls;
-    msys_jni_ensure();
-    if (!g_jni_cbs.query) return -1;
     if (out_cap < 0) return -1;
-    uint8_t *ptr = (uint8_t *)(uintptr_t)out_addr;
-    size_t cap = ptr ? (size_t)out_cap : 0u;
-    return (jlong)g_jni_cbs.query((uint64_t)kind, (uint64_t)arg, ptr, cap);
+    uint64_t uaddr = (uint64_t)out_addr;
+    uint64_t ucap = (uint64_t)out_cap;
+    if (uaddr == 0u && ucap > 0u) return -1;
+    if ((uaddr != 0u && (uint64_t)(uintptr_t)uaddr != uaddr) || ucap > (uint64_t)SIZE_MAX) return -1;
+    msys_jni_ensure();
+    msys_jni_query_fn fn = g_jni_cbs.query;
+    if (!fn) return -1;
+    return (jlong)fn((uint64_t)kind, (uint64_t)arg, uaddr, ucap);
 }
 
 MSYS_JNIEXPORT jint MSYS_JNICALL Java_com_marrow_bridge_MarrowNative_threadEnter(JNIEnv env, jclass cls) {
     (void)env; (void)cls;
     msys_jni_ensure();
-    return g_jni_cbs.thread_enter ? g_jni_cbs.thread_enter() : 0;
+    msys_jni_thread_enter_fn fn = g_jni_cbs.thread_enter;
+    return fn ? fn() : 0;
 }
 
 MSYS_JNIEXPORT void MSYS_JNICALL Java_com_marrow_bridge_MarrowNative_threadLeave(JNIEnv env, jclass cls) {
     (void)env; (void)cls;
     msys_jni_ensure();
-    if (g_jni_cbs.thread_leave) g_jni_cbs.thread_leave();
+    msys_jni_thread_leave_fn fn = g_jni_cbs.thread_leave;
+    if (fn) fn();
 }
 
 MSYS_JNIEXPORT jint MSYS_JNICALL Java_com_marrow_bridge_MarrowNative_lastTrap(JNIEnv env, jclass cls) {
     (void)env; (void)cls;
     msys_jni_ensure();
-    return g_jni_cbs.last_trap ? g_jni_cbs.last_trap() : 0;
+    msys_jni_last_trap_fn fn = g_jni_cbs.last_trap;
+    return fn ? fn() : 0;
 }

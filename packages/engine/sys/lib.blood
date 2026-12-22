@@ -299,7 +299,8 @@ pub shareable extern service SysC {
     // -----------------------------------------------------------------------
 
     /// Maps `path` read-only into `slot` (`0..15`). Returns mapped byte length
-    /// (`>= 0`), or `< 0` on error.
+    /// (`>= 0`), or `< 0` on error (`-1` args/UTF-8, `-2` open, `-3` stat/type,
+    /// `-4` mapping, `-5` view, `-6` file larger than 128 MiB).
     fn msys_mmap_open(slot: u32, path: [u8]) -> i64 = "msys_mmap_open"
 
     /// Returns the base address of `slot`, or `0` if closed or empty.
@@ -329,7 +330,8 @@ pub shareable extern service SysC {
 
     /// Accepts pending loopback clients and drains sockets. Returns `0` when no
     /// complete HTTP request is ready, `> 0` bytes copied into `req_out` (with
-    /// the 4-byte little-endian client ID in `client_id_out`), or `-1` on error.
+    /// the 4-byte little-endian client ID in `client_id_out`), or `-1` on error
+    /// (including closed listener, `client_id_out.len() < 4`, or empty `req_out`).
     fn msys_ipc_poll_req(mut client_id_out: [u8], mut req_out: [u8]) -> i32 = "msys_ipc_poll_req"
 
     /// Sends `resp` to `client_id` and closes the connection. Returns bytes sent
@@ -540,5 +542,161 @@ test "ipc loopback listen poll and timeout" {
 
         SysC.msys_ipc_close()
         assert SysC.msys_ipc_poll_req(mut cid, mut req_buf) == -1i32
+    }
+}
+
+test "dynload path and boundary guards" {
+    provide { SysC } {
+        // Exact upper bound (slot 256) and max u32 must be rejected cleanly.
+        assert SysC.msys_dyn_is_loaded(256u32) == 0i32
+        assert SysC.msys_dyn_is_loaded(0xFFFFFFFFu32) == 0i32
+        assert SysC.msys_dyn_gen(256u32) == 0u32
+        assert SysC.msys_dyn_gen(0xFFFFFFFFu32) == 0u32
+        assert SysC.msys_dyn_load_slot(256u32, "a.dll", "shadow") == -1i32
+        assert SysC.msys_dyn_load_slot(0xFFFFFFFFu32, "a.dll", "shadow") == -1i32
+
+        // Empty paths, embedded NUL bytes, and oversized paths (>= 1024).
+        let empty: [u8; 0] = []
+        assert SysC.msys_dyn_load_slot(0u32, empty, "shadow") == -1i32
+        assert SysC.msys_dyn_load_slot(0u32, "a.dll", empty) == -1i32
+        let nul_path: [u8; 5] = [97u8, 0u8, 98u8, 46u8, 100u8]
+        assert SysC.msys_dyn_load_slot(0u32, nul_path, "shadow") == -1i32
+        assert SysC.msys_dyn_load_slot(0u32, "a.dll", nul_path) == -1i32
+        let long_path: [u8; 1024] = [65u8; 1024]
+        assert SysC.msys_dyn_load_slot(0u32, long_path, "shadow") == -1i32
+        assert SysC.msys_dyn_load_slot(0u32, "a.dll", long_path) == -1i32
+        SysC.msys_dyn_sweep_stale(empty)
+        SysC.msys_dyn_sweep_stale(nul_path)
+        SysC.msys_dyn_sweep_stale(long_path)
+
+        // Calling an empty or out-of-range slot clears trap_out[0] and returns -1.
+        let trap: [u8; 16] = [88u8; 16]
+        assert SysC.msys_dyn_call(256u32, 0u64, 0u64, 0u64, mut trap) == -1i64
+        assert trap[0] == 0u8
+        trap[0] = 89u8
+        assert SysC.msys_dyn_call(255u32, 0u64, 0u64, 0u64, mut trap) == -1i64
+        assert trap[0] == 0u8
+        SysC.msys_dyn_retire_slot(256u32)
+        SysC.msys_dyn_retire_slot(0xFFFFFFFFu32)
+    }
+}
+
+test "mmap slot boundaries reopen and invalid paths" {
+    provide { SysC } {
+        let empty: [u8; 0] = []
+        let nul_path: [u8; 4] = [97u8, 0u8, 98u8, 99u8]
+        let long_path: [u8; 1024] = [65u8; 1024]
+
+        // Exact out-of-range slot 16 and max u32.
+        assert SysC.msys_mmap_open(16u32, "packages/engine/sys/package.blood") == -1i64
+        assert SysC.msys_mmap_open(0xFFFFFFFFu32, "packages/engine/sys/package.blood") == -1i64
+        assert SysC.msys_mmap_addr(16u32) == 0u64
+        assert SysC.msys_mmap_len(16u32) == 0u64
+        SysC.msys_mmap_close(16u32)
+        SysC.msys_mmap_close(0xFFFFFFFFu32)
+
+        // Invalid path inputs.
+        assert SysC.msys_mmap_open(0u32, empty) == -1i64
+        assert SysC.msys_mmap_open(0u32, nul_path) == -1i64
+        assert SysC.msys_mmap_open(0u32, long_path) == -1i64
+        assert SysC.msys_mmap_open(0u32, "packages/engine/sys/does_not_exist_999.blood") == -2i64
+
+        // Last valid slot (15), repeated re-open, invalid-arg preservation, and double close.
+        let sz1 = SysC.msys_mmap_open(15u32, "packages/engine/sys/package.blood")
+        assert sz1 > 16i64
+        assert SysC.msys_mmap_open(15u32, empty) == -1i64
+        assert SysC.msys_mmap_len(15u32) == sz1.to_u64()
+        let sz2 = SysC.msys_mmap_open(15u32, "packages/engine/sys/package.blood")
+        assert sz2 == sz1
+        SysC.msys_mmap_close(15u32)
+        SysC.msys_mmap_close(15u32)
+        assert SysC.msys_mmap_addr(15u32) == 0u64
+        assert SysC.msys_mmap_len(15u32) == 0u64
+    }
+}
+
+test "ipc argument bounds malformed headers and client cap" {
+    provide { SysC } {
+        let resp: [u8; 64] = [0u8; 64]
+        let req_ok = "GET /ok HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+
+        assert SysC.msys_ipc_listen(65536u32) == -1i32
+        assert SysC.msys_ipc_listen(0xFFFFFFFFu32) == -1i32
+        assert SysC.msys_ipc_send_resp(-1i32, "x") == -1i32
+        assert SysC.msys_ipc_send_resp(8i32, "x") == -1i32
+        assert SysC.msys_ipc_send_resp(0i32, "x") == -1i32
+        assert SysC.msys_http_get_local(0u32, req_ok, mut resp, 20u32) == -1i32
+        assert SysC.msys_http_get_local(65536u32, req_ok, mut resp, 20u32) == -1i32
+
+        let port = SysC.msys_ipc_listen(0u32)
+        assert port > 0i32
+        let cid_short: [u8; 3] = [0u8; 3]
+        let cid: [u8; 4] = [0u8; 4]
+        let req_empty: [u8; 0] = []
+        let req_buf: [u8; 256] = [0u8; 256]
+        assert SysC.msys_ipc_poll_req(mut cid_short, mut req_buf) == -1i32
+        assert SysC.msys_ipc_poll_req(mut cid, mut req_empty) == -1i32
+
+        // Malformed trailing Content-Length and conflicting duplicate Content-Length are dropped.
+        let _m1 = SysC.msys_http_get_local(
+            port.to_u32(),
+            "POST /a HTTP/1.1\r\nContent-Length: 5abc\r\n\r\nhello",
+            mut resp,
+            25u32,
+        )
+        let _m2 = SysC.msys_http_get_local(
+            port.to_u32(),
+            "POST /b HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 5\r\n\r\nhello",
+            mut resp,
+            25u32,
+        )
+        assert SysC.msys_ipc_poll_req(mut cid, mut req_buf) == 0i32
+
+        // Valid request still succeeds after malformed peers are closed.
+        let _m3 = SysC.msys_http_get_local(port.to_u32(), req_ok, mut resp, 25u32)
+        let got = SysC.msys_ipc_poll_req(mut cid, mut req_buf)
+        assert got > 0i32
+        let client_id: i32 = cid[0].to_i32()
+            | (cid[1].to_i32() << 8i32)
+            | (cid[2].to_i32() << 16i32)
+            | (cid[3].to_i32() << 24i32)
+        let _s = SysC.msys_ipc_send_resp(client_id, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+        // Second send on the now-closed slot fails cleanly.
+        assert SysC.msys_ipc_send_resp(client_id, "x") == -1i32
+
+        SysC.msys_ipc_close()
+        // Closed port returns -2 promptly.
+        assert SysC.msys_http_get_local(port.to_u32(), req_ok, mut resp, 200u32) == -2i32
+    }
+}
+
+test "gl edge counts and unbalanced restore without context" {
+    provide { SysC } {
+        let empty: [u8; 0] = []
+        let tiny: [u8; 4] = [0u8; 4]
+        assert SysC.msys_gl_create_buffer(0u64, 0u32) == 0u32
+        assert SysC.msys_gl_create_buffer(0xFFFFFFFFFFFFFFFFu64, 0u32) == 0u32
+        SysC.msys_gl_update_buffer(1u32, 0u32, 0xFFFFFFFFFFFFFFFFu64, tiny)
+        SysC.msys_gl_bind_ubo_base(0u32, 1u32, 0xFFFFFFFFFFFFFFFFu64, 16u64)
+        SysC.msys_gl_bind_tex_unit(0xFFFFFFFFu32, 1u32)
+        SysC.msys_gl_draw_ui_instanced(1u32, 1u32, empty, 0i32)
+        SysC.msys_gl_draw_ui_instanced(1u32, 1u32, tiny, -1i32)
+        SysC.msys_gl_draw_beams_instanced(1u32, 1u32, 1u32, empty, 0u32, 0u32, 0u32)
+        SysC.msys_gl_draw_beams_instanced(1u32, 1u32, 1u32, tiny, 0xFFFFFFFFu32, 0u32, 0u32)
+        SysC.msys_gl_draw_meshes_instanced(1u32, 1u32, 0u32, 1u32, tiny, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32)
+        SysC.msys_gl_draw_particles_instanced(1u32, 1u32, 1u32, tiny, 0u32, 0u32, 0u32, 0u32)
+        SysC.msys_gl_draw_chunk_quads(1u32, 1u32, 0u32, 0u32, 0u32, 0.0f32, 0.0f32, 0.0f32, 0u32)
+        assert SysC.msys_gl_read_pbo_rgba8(0u32, 0i32, 0i32, 0i32, 0i32, mut tiny) == -1i32
+        assert SysC.msys_gl_read_pbo_rgba8(0u32, 0i32, 0i32, -1i32, 2i32, mut tiny) == -1i32
+        let i: i32 = 0i32
+        while i < 8i32 {
+            SysC.msys_gl_save_state()
+            i += 1i32
+        }
+        while i > 0i32 {
+            SysC.msys_gl_restore_state()
+            i -= 1i32
+        }
+        SysC.msys_gl_restore_state()
     }
 }

@@ -425,6 +425,52 @@ function decodeChunked(raw: Uint8Array): Uint8Array {
   return out;
 }
 
+/**
+ * Formats a strict HTTP/1.1 loopback request matching `packages/agent/agent`:
+ * CRLF terminators, exact `Host: 127.0.0.1:<port>`, exact UTF-8 byte
+ * `Content-Length`, and no `Transfer-Encoding`, `Origin`, or `Sec-Fetch-Site`.
+ */
+export function buildAgentHttpRequest(
+  port: number,
+  token: string,
+  method: "GET" | "POST",
+  path: string,
+  body?: string
+): Buffer {
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(`Invalid HTTP loopback port: ${port}`);
+  }
+  if (!path.startsWith("/") || path.includes("#") || /[^\x21-\x7e]/.test(path)) {
+    throw new Error(`Invalid HTTP request target: ${JSON.stringify(path)}`);
+  }
+  const qIdx = path.indexOf("?");
+  const pathname = qIdx >= 0 ? path.slice(0, qIdx) : path;
+  if (pathname.split(/[\\/]/).some((seg) => /^(?:\.|%2e){2}$/i.test(seg))) {
+    throw new Error(`Path traversal rejected in HTTP request target: ${JSON.stringify(path)}`);
+  }
+  if (token.length === 0 || /[^\x21-\x7e]/.test(token)) {
+    throw new Error("Invalid bearer token for HTTP loopback request");
+  }
+
+  const contentLength = body !== undefined ? Buffer.byteLength(body, "utf8") : 0;
+  const payload = body !== undefined ? Buffer.from(body, "utf8") : Buffer.alloc(0);
+  const lines = [
+    `${method} ${path} HTTP/1.1`,
+    `Host: 127.0.0.1:${port}`,
+    `Authorization: Bearer ${token}`,
+    "Connection: close",
+  ];
+  if (body !== undefined) {
+    lines.push("Content-Type: application/json");
+    lines.push(`Content-Length: ${contentLength}`);
+  } else if (method === "POST") {
+    lines.push("Content-Length: 0");
+  }
+  lines.push("", "");
+  const head = Buffer.from(lines.join("\r\n"), "ascii");
+  return payload.byteLength > 0 ? Buffer.concat([head, payload]) : head;
+}
+
 /** Raw HTTP/1.1 loopback request (exact `Host: 127.0.0.1:<port>`, zero `Origin` header). */
 function agentHttp(
   port: number,
@@ -435,6 +481,14 @@ function agentHttp(
   timeoutMs = 15_000
 ): Promise<HttpResponse> {
   return new Promise((res, rej) => {
+    let request: Buffer;
+    try {
+      request = buildAgentHttpRequest(port, token, method, path, body);
+    } catch (err) {
+      rej(err);
+      return;
+    }
+
     const sock = createConnection({ host: "127.0.0.1", port });
     const chunks: Buffer[] = [];
     let settled = false;
@@ -449,22 +503,16 @@ function agentHttp(
     sock.on("error", (err) => {
       if (!settled) { settled = true; clearTimeout(timer); rej(err); }
     });
+    sock.on("close", (hadError) => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        rej(new Error(`Connection closed before response from ${method} ${path}${hadError ? " (socket error)" : ""}`));
+      }
+    });
     sock.on("data", (d) => chunks.push(Buffer.isBuffer(d) ? d : Buffer.from(d)));
     sock.on("connect", () => {
-      const payload = body !== undefined ? Buffer.from(body, "utf8") : Buffer.alloc(0);
-      const lines = [
-        `${method} ${path} HTTP/1.1`,
-        `Host: 127.0.0.1:${port}`,
-        `Authorization: Bearer ${token}`,
-        "Connection: close",
-      ];
-      if (body !== undefined) {
-        lines.push("Content-Type: application/json");
-        lines.push(`Content-Length: ${payload.length}`);
-      }
-      lines.push("", "");
-      sock.write(lines.join("\r\n"), "latin1");
-      if (payload.length > 0) sock.write(payload);
+      sock.write(request);
     });
     sock.on("end", () => {
       if (settled) return;
@@ -480,6 +528,10 @@ function agentHttp(
       const rawLines = head.split("\r\n");
       const statusParts = (rawLines[0] ?? "").split(" ");
       const status = Number.parseInt(statusParts[1] ?? "0", 10);
+      if (!Number.isInteger(status) || status < 100 || status > 999) {
+        rej(new Error(`Malformed HTTP status line from ${method} ${path}: ${rawLines[0] ?? ""}`));
+        return;
+      }
       const headers: Record<string, string> = {};
       for (let i = 1; i < rawLines.length; i++) {
         const idx = rawLines[i]!.indexOf(":");
@@ -490,6 +542,20 @@ function agentHttp(
       let respBody = new Uint8Array(all.subarray(sep + 4));
       if (headers["transfer-encoding"]?.toLowerCase().includes("chunked")) {
         respBody = decodeChunked(respBody);
+      } else if (headers["content-length"] !== undefined) {
+        const clRaw = headers["content-length"];
+        if (!/^\d+$/.test(clRaw)) {
+          rej(new Error(`Malformed Content-Length from ${method} ${path}: ${clRaw}`));
+          return;
+        }
+        const expectedLen = Number.parseInt(clRaw, 10);
+        if (respBody.byteLength < expectedLen) {
+          rej(new Error(`Truncated HTTP response from ${method} ${path}: got ${respBody.byteLength}/${expectedLen} B`));
+          return;
+        }
+        if (respBody.byteLength > expectedLen) {
+          respBody = respBody.subarray(0, expectedLen);
+        }
       }
       res({ status, headers, body: respBody });
     });
@@ -497,6 +563,7 @@ function agentHttp(
 }
 
 function killProcessTree(pid: number): void {
+  if (!Number.isInteger(pid) || pid <= 0) return;
   try {
     if (process.platform === "win32") {
       Bun.spawnSync(["taskkill", "/F", "/T", "/PID", String(pid)], { stdout: "ignore", stderr: "ignore" });
@@ -522,7 +589,15 @@ async function waitForControlJson(
     if (existsSync(ctrlPath)) {
       try {
         const parsed = JSON.parse(readFileSync(ctrlPath, "utf8")) as { port?: number; token?: string };
-        if (parsed.port && parsed.port > 0 && parsed.token && parsed.token.length >= 16) {
+        if (
+          typeof parsed.port === "number" &&
+          Number.isInteger(parsed.port) &&
+          parsed.port >= 1 &&
+          parsed.port <= 65535 &&
+          typeof parsed.token === "string" &&
+          parsed.token.length >= 16 &&
+          /^[\x21-\x7e]+$/.test(parsed.token)
+        ) {
           return { port: parsed.port, token: parsed.token };
         }
       } catch {
@@ -862,7 +937,7 @@ async function runSingleVersion(ver: McVersion, opts: DriverOptions): Promise<Mc
         mae_pct: null,
         diff_path: null,
         elapsed_ms: Math.round(performance.now() - t0),
-        detail: ok ? `valid JSON (${text.length} B)` : `HTTP ${resp.status}`,
+        detail: ok ? `valid JSON (${resp.body.byteLength} B)` : `HTTP ${resp.status}`,
       });
     }
 
