@@ -15,6 +15,28 @@ priv fn must_parse_strict(src: str) -> BcfgDoc {
     }
 }
 
+priv fn must_parse_properties_strict(src: str) -> BcfgDoc {
+    let res: Result<BcfgDoc, BcfgError> = try parse_properties_strict(src)
+    match res {
+        .Ok(doc) => doc,
+        .Err(_) => {
+            assert false
+            BcfgDoc.new()
+        },
+    }
+}
+
+priv fn must_fail_properties_strict(src: str) -> BcfgError {
+    let res: Result<BcfgDoc, BcfgError> = try parse_properties_strict(src)
+    match res {
+        .Ok(_) => {
+            assert false
+            BcfgError { line: 0u64, msg: "" }
+        },
+        .Err(err) => err,
+    }
+}
+
 priv fn must_fail_strict(src: str) -> BcfgError {
     let res: Result<BcfgDoc, BcfgError> = try parse_strict(src)
     match res {
@@ -282,16 +304,82 @@ test "options txt and server properties round trip" {
     assert std.text.contains(flat, "level-seed=\n")
     assert std.text.contains(flat, "server-port=25565\n")
     assert std.text.contains(flat, "resource-pack=https://marrowmc.com/pack.zip\n")
-    assert docs_equal(props, must_parse_strict(flat))
+    assert docs_equal(props, must_parse_properties_strict(flat))
 
     let esc = BcfgDoc.new()
+    esc.set("motd", " Hello")
     esc.set("lead", "  spaced")
     esc.set("trail", "spaced  ")
+    esc.set("spaces", "   ")
     esc.set("quoted", "\"hi\"")
     esc.set("slash", "a\\b\\")
     esc.set("ctrl", "l1\nl2\r\tl3")
     let esc_flat = encode_properties(esc)
-    assert docs_equal(esc, must_parse_strict(esc_flat))
+    assert std.text.contains(esc_flat, "motd=\\ Hello\n")
+    assert !std.text.contains(esc_flat, "motd=\"")
+    assert std.text.contains(esc_flat, "lead=\\  spaced\n")
+    assert std.text.contains(esc_flat, "trail=spaced  \n")
+    assert std.text.contains(esc_flat, "spaces=\\   \n")
+    assert std.text.contains(esc_flat, "quoted=\"hi\"\n")
+    assert std.text.contains(esc_flat, "slash=a\\\\b\\\\\n")
+    assert std.text.contains(esc_flat, "ctrl=l1\\nl2\\r\\tl3\n")
+    assert docs_equal(esc, must_parse_properties_strict(esc_flat))
+}
+
+test "properties_java_escapes_continuations_and_errors" {
+    let java_src: str = make_with_bom(
+        "! bang comment \\\n"
+            .concat("  # hash comment\r\n")
+            .concat("motd=\\ Hello \\\r\n")
+            .concat("    world  \n")
+            .concat("resource-pack = https\\://marrowmc.com/pack.zip\n")
+            .concat("color: \\u00A7aGreen \\uD83D\\uDE00\n")
+            .concat("ws_key   ws val\n")
+            .concat("bare_key\n")
+            .concat("empty_eq =   \n")
+            .concat("a\\=b\\:c\\ d=val\n")
+            .concat("\\!not_comment=yes\n")
+            .concat("even_slash=end\\\\\n")
+            .concat("next=after\n")
+            .concat("tab_first=\\t x\n")
+            .concat("ff_val=a\\fb\n"),
+    )
+    let doc: BcfgDoc = must_parse_properties_strict(java_src)
+    assert doc.get("motd") == .Some(" Hello world  ")
+    assert doc.get("resource-pack") == .Some("https://marrowmc.com/pack.zip")
+    assert doc.get("color") == .Some("\u{00A7}aGreen \u{1F600}")
+    assert doc.get("ws_key") == .Some("ws val")
+    assert doc.get("bare_key") == .Some("")
+    assert doc.get("empty_eq") == .Some("")
+    assert doc.get("a=b:c d") == .Some("val")
+    assert doc.get("!not_comment") == .Some("yes")
+    assert doc.get("even_slash") == .Some("end\\")
+    assert doc.get("next") == .Some("after")
+    assert doc.get("tab_first") == .Some("\t x")
+    assert doc.get("ff_val") == .Some(std.text.from_utf8_lossy(b"a\x0cb"))
+    assert docs_equal(doc, must_parse_properties_strict(encode_properties(doc)))
+
+    // Control byte in value round-trips via \u00XX escape without raw control bytes.
+    let ctrl_doc: BcfgDoc = BcfgDoc.new()
+    ctrl_doc.set("c", std.text.from_utf8_lossy(b"a\x01\x7fb"))
+    let ctrl_enc: str = encode_properties(ctrl_doc)
+    assert ctrl_enc == "c=a\\u0001\\u007Fb\n"
+    assert docs_equal(ctrl_doc, must_parse_properties_strict(ctrl_enc))
+
+    // Strict errors and lenient recovery.
+    assert must_fail_properties_strict("=missing\n").line == 1u64
+    assert must_fail_properties_strict("ok=1\nbad=\\u123\n").line == 2u64
+    assert must_fail_properties_strict("ok=1\nbad=\\uD800\n").line == 2u64
+    assert must_fail_properties_strict("ok=1\nbad=\\uDC00\n").line == 2u64
+    assert must_fail_properties_strict("ok=1\nbad=\\uD800x\n").line == 2u64
+    assert must_fail_properties_strict("ok=1\ncont=abc\\\n").line == 2u64
+    assert must_fail_properties_strict("ok=1\nbad=a\rb\n").line == 2u64
+    let len_doc: BcfgDoc = parse_properties("a=1\n=bad\nb=2\n")
+    assert len_doc.len() == 2u64
+    assert len_doc.get("a") == .Some("1")
+    assert len_doc.get("b") == .Some("2")
+    assert len_doc.warnings.len() == 1u64
+    assert len_doc.warnings[0u64].line == 2u64
 }
 
 test "typed getters bool i64 f64 hex" {
@@ -568,7 +656,7 @@ test "fuzz 200 cases malformed never panics and valid maps round trip" {
         assert docs_equal(doc, must_parse_strict(enc_canon))
         assert docs_equal(doc, must_parse_strict(enc_flat_ins))
         assert docs_equal(doc, must_parse_strict(enc_grp_ins))
-        assert docs_equal(doc, must_parse_strict(enc_props))
+        assert docs_equal(doc, must_parse_properties_strict(enc_props))
         r_case += 1u64
     }
     assert r_case == 200u64
@@ -736,7 +824,7 @@ test "bcfg nan clamp bounds and bloodstream gbuffers round trip" {
     assert parsed.get("spaced") == .Some("  keep  ")
     let rt_grouped: BcfgDoc = must_parse_strict(encode(parsed))
     assert docs_equal(parsed, rt_grouped)
-    let rt_props: BcfgDoc = must_parse_strict(encode_properties(parsed))
+    let rt_props: BcfgDoc = must_parse_properties_strict(encode_properties(parsed))
     assert docs_equal(parsed, rt_props)
 
     let opt: OptionsDoc = parse_options(src, '=')
