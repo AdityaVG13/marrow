@@ -1,243 +1,196 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { COMPARE_LOOKS, LOOK_BY_ID, VANILLA_LOOK } from "../data/siteData";
 import { useStore } from "../lib/store";
-import { IconGrab, IconPause, IconPlay, IconVolume, IconVolumeOff } from "./Icons";
+import { LazyVideo } from "./LazyVideo";
+
+const HERO_CHAPTERS = [
+  { id: "shaders", label: "Shaders", start: 0, end: 2 },
+  { id: "mods", label: "3D mods", start: 2, end: 4 },
+  { id: "live-ui", label: "Live 3D & UI", start: 4, end: 6 },
+] as const;
+
+function chapterIndexFor(time: number): number {
+  if (time >= HERO_CHAPTERS[2].start) return 2;
+  if (time >= HERO_CHAPTERS[1].start) return 1;
+  return 0;
+}
 
 export function HeroComparator() {
-  const { stageMode, setStageMode, compareLook, setCompareLook, playNonce } = useStore();
+  const { playNonce } = useStore();
+  const shellRef = useRef<HTMLDivElement | null>(null);
+  const fillRefs = useRef<(HTMLSpanElement | null)[]>([]);
+  const lastNonceRef = useRef(playNonce);
+  const activeIdxRef = useRef(0);
+  const pendingSeekRef = useRef<number | null>(null);
+  const [activeIdx, setActiveIdx] = useState(0);
 
-  const [split, setSplit] = useState(50);
-  const [dragging, setDragging] = useState(false);
-  const [playing, setPlaying] = useState(true);
-  const [muted, setMuted] = useState(true);
+  const syncProgress = useCallback((time: number, duration: number) => {
+    const safeTime = Number.isFinite(time) && time > 0 ? time : 0;
+    const total = Number.isFinite(duration) && duration > HERO_CHAPTERS[2].start ? duration : HERO_CHAPTERS[2].end;
+    const idx = chapterIndexFor(safeTime);
 
-  const stageRef = useRef<HTMLDivElement | null>(null);
-  const videoRef = useRef<HTMLVideoElement | null>(null);
-
-  useEffect(() => {
-    if (playNonce === 0) return;
-    const v = videoRef.current;
-    if (v) {
-      v.play().then(() => setPlaying(true)).catch(() => setPlaying(false));
+    if (idx !== activeIdxRef.current) {
+      activeIdxRef.current = idx;
+      setActiveIdx(idx);
     }
-  }, [playNonce, stageMode]);
 
-  useEffect(() => {
-    if (stageMode !== "video") return;
-    const v = videoRef.current;
-    if (!v) return;
-    const onPlay = () => setPlaying(true);
-    const onPause = () => setPlaying(false);
-    v.addEventListener("play", onPlay);
-    v.addEventListener("pause", onPause);
-    setPlaying(!v.paused);
-    return () => {
-      v.removeEventListener("play", onPlay);
-      v.removeEventListener("pause", onPause);
-    };
-  }, [stageMode]);
-
-  const togglePlay = () => {
-    const v = videoRef.current;
-    if (!v) return;
-    if (v.paused) {
-      v.play().then(() => setPlaying(true)).catch(() => setPlaying(false));
-    } else {
-      v.pause();
-      setPlaying(false);
+    for (let i = 0; i < HERO_CHAPTERS.length; i++) {
+      const el = fillRefs.current[i];
+      if (!el) continue;
+      let ratio = 0;
+      if (i < idx) {
+        ratio = 1;
+      } else if (i === idx) {
+        const ch = HERO_CHAPTERS[i];
+        const segEnd = i === HERO_CHAPTERS.length - 1 ? total : ch.end;
+        ratio = Math.max(0, Math.min(1, (safeTime - ch.start) / Math.max(0.05, segEnd - ch.start)));
+      }
+      el.style.transform = `scaleX(${ratio.toFixed(4)})`;
     }
-  };
-
-  const toggleMute = () => {
-    const v = videoRef.current;
-    if (!v) return;
-    v.muted = !v.muted;
-    setMuted(v.muted);
-  };
-
-  const updateSplit = useCallback((clientX: number) => {
-    const el = stageRef.current;
-    if (!el) return;
-    const rect = el.getBoundingClientRect();
-    const pct = ((clientX - rect.left) / Math.max(1, rect.width)) * 100;
-    setSplit(Math.max(4, Math.min(96, pct)));
   }, []);
 
-  const onPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (stageMode !== "compare") return;
-    e.currentTarget.setPointerCapture(e.pointerId);
-    setDragging(true);
-    updateSplit(e.clientX);
-  };
+  useEffect(() => {
+    if (playNonce === 0 || playNonce === lastNonceRef.current) return;
+    lastNonceRef.current = playNonce;
+    shellRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+  }, [playNonce]);
 
-  const onPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!dragging || stageMode !== "compare") return;
-    updateSplit(e.clientX);
-  };
+  useEffect(() => {
+    const video = shellRef.current?.querySelector("video");
+    if (!video) return;
 
-  const onPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!dragging) return;
-    try {
-      e.currentTarget.releasePointerCapture(e.pointerId);
-    } catch {
-      // Already released
+    let rafId = 0;
+    const stopLoop = () => {
+      if (rafId !== 0) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+    };
+
+    const tick = () => {
+      syncProgress(video.currentTime, video.duration);
+      if (!video.paused && !video.ended) {
+        rafId = requestAnimationFrame(tick);
+      } else {
+        rafId = 0;
+      }
+    };
+
+    const startLoop = () => {
+      stopLoop();
+      if (!video.paused && !video.ended) {
+        rafId = requestAnimationFrame(tick);
+      }
+    };
+
+    const onSync = () => syncProgress(video.currentTime, video.duration);
+    const onMetadata = () => {
+      if (pendingSeekRef.current !== null) {
+        const target = pendingSeekRef.current;
+        pendingSeekRef.current = null;
+        try {
+          video.currentTime = target;
+        } catch {
+          // Ignore seek errors on unavailable media
+        }
+      }
+      onSync();
+    };
+
+    video.addEventListener("timeupdate", onSync);
+    video.addEventListener("seeked", onSync);
+    video.addEventListener("loadedmetadata", onMetadata);
+    video.addEventListener("play", startLoop);
+    video.addEventListener("pause", stopLoop);
+    video.addEventListener("ended", stopLoop);
+
+    onSync();
+    startLoop();
+
+    return () => {
+      stopLoop();
+      video.removeEventListener("timeupdate", onSync);
+      video.removeEventListener("seeked", onSync);
+      video.removeEventListener("loadedmetadata", onMetadata);
+      video.removeEventListener("play", startLoop);
+      video.removeEventListener("pause", stopLoop);
+      video.removeEventListener("ended", stopLoop);
+    };
+  }, [syncProgress]);
+
+  const onSelectChapter = (idx: number) => {
+    const ch = HERO_CHAPTERS[idx];
+    const video = shellRef.current?.querySelector("video");
+    const duration = video?.duration ?? HERO_CHAPTERS[2].end;
+    syncProgress(ch.start, duration);
+
+    if (!video) return;
+    if (video.readyState === 0) {
+      pendingSeekRef.current = ch.start;
+    } else {
+      try {
+        video.currentTime = ch.start;
+      } catch {
+        pendingSeekRef.current = ch.start;
+      }
     }
-    setDragging(false);
-  };
 
-  const onKeyDown = (e: React.KeyboardEvent) => {
-    if (stageMode !== "compare") return;
-    if (e.key === "ArrowLeft" || e.key === "[") {
-      e.preventDefault();
-      setSplit((s) => Math.max(4, s - (e.shiftKey ? 10 : 4)));
-    } else if (e.key === "ArrowRight" || e.key === "]") {
-      e.preventDefault();
-      setSplit((s) => Math.min(96, s + (e.shiftKey ? 10 : 4)));
+    const reduced =
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (!reduced && video.paused) {
+      video.muted = true;
+      const promise = video.play();
+      if (promise && typeof promise.catch === "function") {
+        promise.catch(() => {});
+      }
     }
   };
-
-  const right = LOOK_BY_ID[compareLook] ?? COMPARE_LOOKS[0];
 
   return (
-    <div className="stage-shell" id="demo">
-      <div
-        ref={stageRef}
-        className={`stage-frame ${stageMode === "compare" ? "is-compare" : ""}`}
-        tabIndex={stageMode === "compare" ? 0 : undefined}
-        role={stageMode === "compare" ? "slider" : undefined}
-        aria-label={
-          stageMode === "compare"
-            ? `Compare ${VANILLA_LOOK.name} and ${right.name}. Drag or press arrow keys.`
-            : undefined
-        }
-        aria-valuemin={stageMode === "compare" ? 4 : undefined}
-        aria-valuemax={stageMode === "compare" ? 96 : undefined}
-        aria-valuenow={stageMode === "compare" ? Math.round(split) : undefined}
-        onPointerDown={onPointerDown}
-        onPointerMove={onPointerMove}
-        onPointerUp={onPointerUp}
-        onPointerCancel={onPointerUp}
-        onKeyDown={onKeyDown}
-      >
-        {stageMode === "video" ? (
-          <>
-            <video
-              ref={videoRef}
-              className="stage-media"
-              src="/media/bloodstream-demo.mp4"
-              poster="/media/bloodstream-poster.webp"
-              width={1280}
-              height={720}
-              muted={muted}
-              autoPlay
-              loop
-              playsInline
-              preload="metadata"
-              onClick={togglePlay}
-            />
-            <div className="video-controls">
-              <button
-                type="button"
-                className="video-btn"
-                onClick={togglePlay}
-                aria-label={playing ? "Pause video" : "Play video"}
-                title={playing ? "Pause" : "Play"}
-              >
-                {playing ? <IconPause size={12} /> : <IconPlay size={12} />}
-              </button>
-              <button
-                type="button"
-                className="video-btn"
-                onClick={toggleMute}
-                aria-label={muted ? "Unmute video" : "Mute video"}
-                title={muted ? "Unmute" : "Mute"}
-              >
-                {muted ? <IconVolumeOff size={13} /> : <IconVolume size={13} />}
-              </button>
-            </div>
-          </>
-        ) : (
-          <>
-            <img
-              className="stage-media"
-              src={VANILLA_LOOK.src}
-              alt="Vanilla Minecraft sunset"
-              width={1280}
-              height={720}
-              decoding="async"
-              fetchPriority="high"
-              draggable={false}
-            />
-            <div
-              className="stage-overlay"
-              style={{ clipPath: `inset(0 0 0 ${split}%)` }}
-            >
-              <img
-                className="stage-media"
-                src={right.src}
-                alt={`Minecraft sunset with ${right.name}`}
-                width={1280}
-                height={720}
-                decoding="async"
-                fetchPriority="high"
-                draggable={false}
-              />
-            </div>
-
-            <div className="stage-divider" style={{ left: `${split}%` }} aria-hidden="true">
-              <div className="stage-handle">
-                <IconGrab size={12} />
-              </div>
-            </div>
-
-            <span className="stage-label is-left">{VANILLA_LOOK.name}</span>
-            <span className="stage-label is-right">{right.name}</span>
-          </>
-        )}
+    <div ref={shellRef} className="stage-shell hero-stage-shell" id="demo">
+      <div className="stage-frame hero-stage-frame">
+        <LazyVideo
+          src="/media/hero-reel.webm"
+          poster="/media/hero-reel-poster.webp"
+          width={1280}
+          height={720}
+          eager
+          playNonce={playNonce}
+          ariaLabel="Marrow showcase reel of shaders, 3D mods, and live 3D UI"
+        />
       </div>
 
-      <div className="stage-footer">
-        <div className="tabs" role="tablist" aria-label="Preview mode">
-          <button
-            type="button"
-            role="tab"
-            className="tab"
-            aria-selected={stageMode === "video"}
-            data-active={stageMode === "video"}
-            onClick={() => setStageMode("video")}
-          >
-            Video
-          </button>
-          <button
-            type="button"
-            role="tab"
-            className="tab"
-            aria-selected={stageMode === "compare"}
-            data-active={stageMode === "compare"}
-            onClick={() => setStageMode("compare")}
-          >
-            Compare
-          </button>
-        </div>
-
-        {stageMode === "compare" ? (
-          <div className="whispers" role="group" aria-label="Shader look">
-            {COMPARE_LOOKS.map((look) => (
-              <button
-                key={look.id}
-                type="button"
-                className="whisper"
-                aria-pressed={compareLook === look.id}
-                data-active={compareLook === look.id}
-                onClick={() => setCompareLook(look.id)}
-              >
-                {look.short}
-              </button>
-            ))}
-          </div>
-        ) : (
-          <span className="stage-caption">Pre-Marrow prototype capture</span>
-        )}
+      <div className="hero-chapters" role="group" aria-label="Showcase chapters">
+        {HERO_CHAPTERS.map((ch, idx) => {
+          const isActive = idx === activeIdx;
+          const isDone = idx < activeIdx;
+          return (
+            <button
+              key={ch.id}
+              type="button"
+              className="hero-chapter"
+              aria-pressed={isActive}
+              data-active={isActive || undefined}
+              data-done={isDone || undefined}
+              aria-label={`Jump to ${ch.label} at ${ch.start} seconds`}
+              onClick={() => onSelectChapter(idx)}
+            >
+              <span className="hero-chapter-track" aria-hidden="true">
+                <span
+                  ref={(el) => {
+                    fillRefs.current[idx] = el;
+                  }}
+                  className="hero-chapter-fill"
+                />
+              </span>
+              <span className="hero-chapter-row">
+                <span className="hero-chapter-label">{ch.label}</span>
+                <span className="hero-chapter-time mono tnum">{ch.start}s</span>
+              </span>
+            </button>
+          );
+        })}
       </div>
     </div>
   );

@@ -1,0 +1,512 @@
+namespace runtime
+
+// Pure unit tests, off-heap `CmdRing` and `HostFrame` sync tests, carried cursor
+// rendering checks, and zero-allocation `@budget(max_heap_allocs: 0)` coverage
+// for `packages/runtime/inv_bridge.blood`.
+
+priv const IB_TEST_I32_MIN: i32 = -2147483647i32 - 1i32
+priv const IB_TEST_KEY_IRON: u64 = 0xDEAD_BEEF_CAFE_0001u64
+priv const IB_TEST_KEY_GOLD: u64 = 0x1122_3344_5566_7788u64
+priv const IB_TEST_KEY_DIAMOND: u64 = 0xF0E1_D2C3_B4A5_9687u64
+priv const IB_TEST_META_A: u64 = 0xCAFE_BABE_1234_5678u64
+priv const IB_TEST_META_B: u64 = 0x9988_7766_5544_3322u64
+
+priv fn ib_test_write_raw_slot(
+    mut buf: [u8],
+    slot_idx: u64,
+    item_key: u64,
+    amount: i32,
+    max_stack: i32,
+    meta_hash: u64,
+) {
+    let off: u64 = slot_idx * RT_INV_SLOT_BYTES
+    wire.put_u64_le(mut buf, off + 0u64, item_key)
+    wire.put_i32_le(mut buf, off + 8u64, amount)
+    wire.put_i32_le(mut buf, off + 12u64, max_stack)
+    wire.put_u64_le(mut buf, off + 16u64, meta_hash)
+}
+
+priv fn ib_test_pop_cmd(cmd_addr: u64) -> Option<(u16, u16, Vec<u8>)> needs { sys.SysC } {
+    let r: u64 = raw_read_u64(cmd_addr + wire.RING_READ_OFF)
+    let w: u64 = raw_read_u64(cmd_addr + wire.RING_WRITE_OFF)
+    if r == w {
+        return .None
+    }
+    let hdr: [u8; 8] = [0u8; 8]
+    sys.SysC.msys_mem_copy(cmd_addr + wire.RING_DATA_OFF + r, mut hdr)
+    let op: u16 = wire.get_u16_le(hdr, 0u64)
+    let fl: u16 = wire.get_u16_le(hdr, 2u64)
+    let plen: u64 = wire.get_u32_le(hdr, 4u64).to_u64()
+    if op == wire.CMD_WRAP {
+        raw_write_u64(cmd_addr + wire.RING_READ_OFF, 0u64)
+        return ib_test_pop_cmd(cmd_addr)
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(plen, 0u8)
+    if plen > 0u64 {
+        sys.SysC.msys_mem_copy(cmd_addr + wire.RING_DATA_OFF + r + 8u64, mut buf.view_of_mut())
+    }
+    let step: u64 = 8u64 + ((plen + 7u64) & 0xFFFF_FFFF_FFFF_FFF8u64)
+    let next_r: u64 = if r + step >= wire.CMD_RING_DATA_BYTES { 0u64 } else { r + step }
+    raw_write_u64(cmd_addr + wire.RING_READ_OFF, next_r)
+    .Some((op, fl, buf))
+}
+
+priv fn ib_test_is_whole_f32(v: f32) -> bool {
+    std.f32.is_finite(v) && std.f32.floor(v) == v
+}
+
+priv fn ib_test_norm_uv(texel: u32, dim: u32) -> u16 {
+    let t: u64 = texel.to_u64()
+    let d: u64 = dim.to_u64()
+    ((t * 65535u64 + (d / 2u64)) / d).to_u16()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ib_test_decode_zero_alloc(raw: [u8], gen1: u32, gen2: u32, mut st: RtInvState) -> bool {
+    let ok1: bool = rt_inv_decode_mirror(raw, gen1, mut st)
+    let ok2: bool = rt_inv_decode_mirror(raw, gen1, mut st)
+    let ok3: bool = rt_inv_decode_mirror(raw, gen2, mut st)
+    ok1 && !ok2 && ok3
+}
+
+test "inv_bridge layout constants match wire ABI and 1008-byte mirror" {
+    assert RT_INV_SLOT_BYTES == 24u64
+    assert RT_INV_OFF_ITEM_KEY == 0u64
+    assert RT_INV_OFF_AMOUNT == 8u64
+    assert RT_INV_OFF_MAX_STACK == 12u64
+    assert RT_INV_OFF_META_HASH == 16u64
+    assert RT_INV_SLOT_COUNT == 41u64
+    assert RT_INV_MIRROR_SLOTS == 42u64
+    assert RT_INV_MIRROR_SLOTS * RT_INV_SLOT_BYTES == RT_INV_MIRROR_BYTES
+    assert RT_INV_MIRROR_BYTES == 1008u64
+    assert RT_INV_HOTBAR_START == 0u64 && RT_INV_HOTBAR_END == 9u64
+    assert RT_INV_MAIN_START == 9u64 && RT_INV_MAIN_END == 36u64
+    assert RT_INV_ARMOR_START == 36u64 && RT_INV_ARMOR_END == 40u64
+    assert RT_INV_OFFHAND_SLOT == 40u64 && RT_INV_CARRIED_SLOT == 41u64
+    assert RT_INV_DEFAULT_MAX_STACK == 64i32
+    assert wire.HF_PLAYER_INV_ADDR == 0x0E8u64
+    assert wire.HF_PLAYER_INV_GEN == 0x0F0u64
+    assert wire.CMD_SET_PLAYER_SLOT == 26u16
+    assert wire.CMD_SET_CARRIED == 27u16
+    assert wire.CMD_CONSUME_HELD == 28u16
+    assert wire.CMD_DROP_ITEM == 29u16
+    assert RT_INV_CMD_SET_SLOT_BYTES == 16u64
+    assert RT_INV_CMD_SET_CARRIED_BYTES == 12u64
+    assert RT_INV_CMD_CONSUME_HELD_BYTES == 8u64
+    assert RT_INV_CMD_DROP_ITEM_BYTES == 12u64
+}
+
+test "inv_bridge 1008-byte mirror round-trip decode covers all 42 slots" {
+    let src: RtInvState = RtInvState.new()
+    let i: u64 = 0u64
+    while i < RT_INV_SLOT_COUNT {
+        let max_s: i32 = if i < RT_INV_HOTBAR_END {
+            64i32
+        } else if i < RT_INV_MAIN_END {
+            16i32
+        } else {
+            1i32
+        }
+        let amt: i32 = if max_s == 1i32 { 1i32 } else { (i % max_s.to_u64()).to_i32() + 1i32 }
+        src.slots[i] = RtInvSlot {
+            item_key: 0xABCD_0000_0000_0000u64 | (i + 1u64),
+            amount: amt,
+            max_stack: max_s,
+            meta_hash: 0x0102_0304_0000_0000u64 | (i * 131u64),
+        }
+        i += 1u64
+    }
+    src.carried = RtInvSlot {
+        item_key: IB_TEST_KEY_DIAMOND,
+        amount: 37i32,
+        max_stack: 64i32,
+        meta_hash: IB_TEST_META_A,
+    }
+
+    let raw: [u8; 1008] = [0u8; 1008]
+    assert rt_inv_encode_mirror(src, mut raw)
+
+    // Spot-check little-endian wire layout for slot 0 and carried slot 41.
+    assert wire.get_u64_le(raw, 0u64) == src.slots[0u64].item_key
+    assert wire.get_i32_le(raw, 8u64) == src.slots[0u64].amount
+    assert wire.get_i32_le(raw, 12u64) == src.slots[0u64].max_stack
+    assert wire.get_u64_le(raw, 16u64) == src.slots[0u64].meta_hash
+    let c_off: u64 = 41u64 * 24u64
+    assert wire.get_u64_le(raw, c_off + 0u64) == IB_TEST_KEY_DIAMOND
+    assert wire.get_i32_le(raw, c_off + 8u64) == 37i32
+    assert wire.get_i32_le(raw, c_off + 12u64) == 64i32
+    assert wire.get_u64_le(raw, c_off + 16u64) == IB_TEST_META_A
+
+    let dst: RtInvState = RtInvState.new()
+    assert rt_inv_decode_mirror(raw, 1u32, mut dst)
+    assert dst.last_gen == 1u32
+    assert dst.dirty_from_host
+    let j: u64 = 0u64
+    while j < RT_INV_SLOT_COUNT {
+        assert dst.slots[j] == src.slots[j]
+        assert !rt_inv_slot_is_empty(dst.slots[j])
+        j += 1u64
+    }
+    assert dst.carried == src.carried
+
+    // Oversized slice (> 1008 B) reads only the first 1,008 bytes.
+    let big: [u8; 1040] = [0xFFu8; 1040]
+    assert rt_inv_encode_mirror(src, mut big)
+    let dst2: RtInvState = RtInvState.new()
+    assert rt_inv_decode_mirror(big, 9u32, mut dst2)
+    assert dst2.last_gen == 9u32
+    assert dst2.carried == src.carried
+}
+
+test "inv_bridge gen dedup skips unchanged generation and allows u32 wrap" {
+    let raw: [u8; 1008] = [0u8; 1008]
+    ib_test_write_raw_slot(mut raw, 0u64, IB_TEST_KEY_IRON, 12i32, 64i32, 0u64)
+
+    let st: RtInvState = RtInvState.new()
+    // Fresh state starts at last_gen == 0, so gen 0 is skipped without mutation.
+    assert !rt_inv_decode_mirror(raw, 0u32, mut st)
+    assert st.last_gen == 0u32
+    assert !st.dirty_from_host
+    assert st.slots[0u64].item_key == 0u64
+
+    assert rt_inv_decode_mirror(raw, 7u32, mut st)
+    assert st.last_gen == 7u32
+    assert st.dirty_from_host
+    assert st.slots[0u64].amount == 12i32
+
+    // Mutate raw bytes and clear dirty flag; same gen 7 must skip cleanly.
+    st.dirty_from_host = false
+    ib_test_write_raw_slot(mut raw, 0u64, IB_TEST_KEY_GOLD, 99i32, 64i32, IB_TEST_META_B)
+    assert !rt_inv_decode_mirror(raw, 7u32, mut st)
+    assert st.last_gen == 7u32
+    assert !st.dirty_from_host
+    assert st.slots[0u64].item_key == IB_TEST_KEY_IRON
+    assert st.slots[0u64].amount == 12i32
+
+    // Advancing to 0xFFFF_FFFF and wrapping to 0 both decode.
+    assert rt_inv_decode_mirror(raw, 0xFFFF_FFFFu32, mut st)
+    assert st.last_gen == 0xFFFF_FFFFu32
+    assert st.dirty_from_host
+    assert st.slots[0u64].item_key == IB_TEST_KEY_GOLD
+
+    st.dirty_from_host = false
+    ib_test_write_raw_slot(mut raw, 0u64, IB_TEST_KEY_DIAMOND, 4i32, 64i32, 0u64)
+    assert rt_inv_decode_mirror(raw, 0u32, mut st)
+    assert st.last_gen == 0u32
+    assert st.dirty_from_host
+    assert st.slots[0u64].item_key == IB_TEST_KEY_DIAMOND
+    assert st.slots[0u64].amount == 4i32
+}
+
+test "inv_bridge short buffer rejection leaves state unchanged" {
+    let valid: [u8; 1008] = [0u8; 1008]
+    ib_test_write_raw_slot(mut valid, 40u64, IB_TEST_KEY_IRON, 5i32, 64i32, IB_TEST_META_A)
+
+    let st: RtInvState = RtInvState.new()
+    assert rt_inv_decode_mirror(valid, 3u32, mut st)
+    st.dirty_from_host = false
+
+    let bad_0: [u8; 0] = []
+    let bad_23: [u8; 23] = [0xAAu8; 23]
+    let bad_24: [u8; 24] = [0xAAu8; 24]
+    let bad_984: [u8; 984] = [0xAAu8; 984]
+    let bad_1007: [u8; 1007] = [0xAAu8; 1007]
+
+    assert !rt_inv_decode_mirror(bad_0, 4u32, mut st)
+    assert !rt_inv_decode_mirror(bad_23, 4u32, mut st)
+    assert !rt_inv_decode_mirror(bad_24, 4u32, mut st)
+    assert !rt_inv_decode_mirror(bad_984, 4u32, mut st)
+    assert !rt_inv_decode_mirror(bad_1007, 4u32, mut st)
+
+    assert st.last_gen == 3u32
+    assert !st.dirty_from_host
+    assert st.slots[40u64].item_key == IB_TEST_KEY_IRON
+    assert st.slots[40u64].amount == 5i32
+
+    // Encode and single-slot decode boundary guards.
+    assert !rt_inv_encode_mirror(st, mut bad_1007)
+    assert !rt_inv_encode_slot(mut bad_23, 0u64, st.slots[40u64])
+    assert !rt_inv_encode_slot(mut bad_24, 1u64, st.slots[40u64])
+    assert !rt_inv_encode_slot(mut bad_24, 0xFFFF_FFFF_FFFF_FFF0u64, st.slots[40u64])
+    assert rt_inv_decode_slot(bad_23, 0u64) == rt_inv_slot_empty()
+    assert rt_inv_decode_slot(bad_24, 1u64) == rt_inv_slot_empty()
+    assert rt_inv_decode_slot(bad_24, 0xFFFF_FFFF_FFFF_FFF0u64) == rt_inv_slot_empty()
+}
+
+test "inv_bridge negative amounts clamp to zero and non-positive max_stack defaults to 64" {
+    let raw: [u8; 1008] = [0u8; 1008]
+    ib_test_write_raw_slot(mut raw, 0u64, IB_TEST_KEY_IRON, -1i32, 0i32, IB_TEST_META_A)
+    ib_test_write_raw_slot(mut raw, 1u64, IB_TEST_KEY_GOLD, IB_TEST_I32_MIN, IB_TEST_I32_MIN, 0u64)
+    ib_test_write_raw_slot(mut raw, 2u64, IB_TEST_KEY_DIAMOND, 17i32, -16i32, IB_TEST_META_B)
+    ib_test_write_raw_slot(mut raw, 3u64, IB_TEST_KEY_DIAMOND, 0i32, 1i32, 0u64)
+    ib_test_write_raw_slot(mut raw, 4u64, 0u64, 0i32, 0i32, 0u64)
+    ib_test_write_raw_slot(mut raw, 41u64, IB_TEST_KEY_IRON, -42i32, -5i32, 0u64)
+
+    let st: RtInvState = RtInvState.new()
+    assert rt_inv_decode_mirror(raw, 1u32, mut st)
+
+    assert st.slots[0u64].amount == 0i32 && st.slots[0u64].max_stack == 64i32
+    assert rt_inv_slot_is_empty(st.slots[0u64])
+    assert st.slots[1u64].amount == 0i32 && st.slots[1u64].max_stack == 64i32
+    assert rt_inv_slot_is_empty(st.slots[1u64])
+    assert st.slots[2u64].amount == 17i32 && st.slots[2u64].max_stack == 64i32
+    assert !rt_inv_slot_is_empty(st.slots[2u64])
+    assert st.slots[3u64].amount == 0i32 && st.slots[3u64].max_stack == 1i32
+    assert rt_inv_slot_is_empty(st.slots[3u64])
+    assert st.slots[4u64].item_key == 0u64 && st.slots[4u64].amount == 0i32 && st.slots[4u64].max_stack == 64i32
+    assert rt_inv_slot_is_empty(st.slots[4u64])
+    assert st.carried.amount == 0i32 && st.carried.max_stack == 64i32
+    assert rt_inv_slot_is_empty(st.carried)
+}
+
+test "inv_bridge rt_inv_decode_mirror obeys zero heap allocation budget" {
+    let raw: [u8; 1008] = [0u8; 1008]
+    ib_test_write_raw_slot(mut raw, 0u64, IB_TEST_KEY_IRON, 64i32, 64i32, IB_TEST_META_A)
+    ib_test_write_raw_slot(mut raw, 41u64, IB_TEST_KEY_GOLD, 8i32, 16i32, IB_TEST_META_B)
+    let st: RtInvState = RtInvState.new()
+    assert ib_test_decode_zero_alloc(raw, 1u32, 2u32, mut st)
+    assert st.last_gen == 2u32
+    assert st.slots[0u64].amount == 64i32
+    assert st.carried.amount == 8i32
+}
+
+test "inv_bridge cmd_ring delta pushers pack exact LE payloads and reject bad inputs" {
+    provide { sys.SysC, RtC } {
+        let cmd_addr: u64 = RtC.mrt_alloc_zero(wire.CMD_RING_BYTES)
+        assert cmd_addr != 0u64
+        defer RtC.mrt_free(cmd_addr)
+
+        // Null ring address rejected across all 4 pushers.
+        assert !rt_inv_push_set_slot(0u64, 0i32, 10i32, IB_TEST_KEY_IRON)
+        assert !rt_inv_push_set_carried(0u64, 10i32, IB_TEST_KEY_IRON)
+        assert !rt_inv_push_consume_held(0u64, 1i32, RT_INV_HAND_MAIN)
+        assert !rt_inv_push_drop_item(0u64, 1i32, IB_TEST_KEY_IRON)
+
+        // Out-of-range arguments rejected without writing to the ring.
+        assert !rt_inv_push_set_slot(cmd_addr, -1i32, 1i32, IB_TEST_KEY_IRON)
+        assert !rt_inv_push_set_slot(cmd_addr, 41i32, 1i32, IB_TEST_KEY_IRON)
+        assert !rt_inv_push_consume_held(cmd_addr, 0i32, RT_INV_HAND_MAIN)
+        assert !rt_inv_push_consume_held(cmd_addr, -3i32, RT_INV_HAND_MAIN)
+        assert !rt_inv_push_consume_held(cmd_addr, 1i32, -1i32)
+        assert !rt_inv_push_consume_held(cmd_addr, 1i32, 2i32)
+        assert !rt_inv_push_drop_item(cmd_addr, 0i32, IB_TEST_KEY_IRON)
+        assert !rt_inv_push_drop_item(cmd_addr, -2i32, IB_TEST_KEY_IRON)
+        assert !rt_inv_push_drop_item(cmd_addr, 1i32, 0u64)
+        assert ib_test_pop_cmd(cmd_addr) is .None
+
+        // Push all 4 commands plus negative-amount clamping clear cases.
+        assert rt_inv_push_set_slot(cmd_addr, 40i32, 16i32, IB_TEST_KEY_IRON)
+        assert rt_inv_push_set_slot(cmd_addr, 3i32, -7i32, IB_TEST_KEY_GOLD)
+        assert rt_inv_push_set_carried(cmd_addr, 24i32, IB_TEST_KEY_DIAMOND)
+        assert rt_inv_push_set_carried(cmd_addr, 0i32, IB_TEST_KEY_DIAMOND)
+        assert rt_inv_push_consume_held(cmd_addr, 2i32, RT_INV_HAND_OFF)
+        assert rt_inv_push_drop_item(cmd_addr, 5i32, IB_TEST_KEY_GOLD)
+
+        let .Some((op0, fl0, p0)) = ib_test_pop_cmd(cmd_addr) else { assert false; return }
+        assert op0 == wire.CMD_SET_PLAYER_SLOT && fl0 == 0u16 && p0.len() == 16u64
+        assert wire.get_i32_le(p0.view_of(), 0u64) == 40i32
+        assert wire.get_i32_le(p0.view_of(), 4u64) == 16i32
+        assert wire.get_u64_le(p0.view_of(), 8u64) == IB_TEST_KEY_IRON
+
+        let .Some((op1, fl1, p1)) = ib_test_pop_cmd(cmd_addr) else { assert false; return }
+        assert op1 == wire.CMD_SET_PLAYER_SLOT && fl1 == 0u16 && p1.len() == 16u64
+        assert wire.get_i32_le(p1.view_of(), 0u64) == 3i32
+        assert wire.get_i32_le(p1.view_of(), 4u64) == 0i32
+        assert wire.get_u64_le(p1.view_of(), 8u64) == 0u64
+
+        let .Some((op2, fl2, p2)) = ib_test_pop_cmd(cmd_addr) else { assert false; return }
+        assert op2 == wire.CMD_SET_CARRIED && fl2 == 0u16 && p2.len() == 12u64
+        assert wire.get_i32_le(p2.view_of(), 0u64) == 24i32
+        assert wire.get_u64_le(p2.view_of(), 4u64) == IB_TEST_KEY_DIAMOND
+
+        let .Some((op3, fl3, p3)) = ib_test_pop_cmd(cmd_addr) else { assert false; return }
+        assert op3 == wire.CMD_SET_CARRIED && fl3 == 0u16 && p3.len() == 12u64
+        assert wire.get_i32_le(p3.view_of(), 0u64) == 0i32
+        assert wire.get_u64_le(p3.view_of(), 4u64) == 0u64
+
+        let .Some((op4, fl4, p4)) = ib_test_pop_cmd(cmd_addr) else { assert false; return }
+        assert op4 == wire.CMD_CONSUME_HELD && fl4 == 0u16 && p4.len() == 8u64
+        assert wire.get_i32_le(p4.view_of(), 0u64) == 2i32
+        assert wire.get_i32_le(p4.view_of(), 4u64) == RT_INV_HAND_OFF
+
+        let .Some((op5, fl5, p5)) = ib_test_pop_cmd(cmd_addr) else { assert false; return }
+        assert op5 == wire.CMD_DROP_ITEM && fl5 == 0u16 && p5.len() == 12u64
+        assert wire.get_i32_le(p5.view_of(), 0u64) == 5i32
+        assert wire.get_u64_le(p5.view_of(), 4u64) == IB_TEST_KEY_GOLD
+
+        assert ib_test_pop_cmd(cmd_addr) is .None
+    }
+}
+
+test "inv_bridge sync_from_frame reads HF_PLAYER_INV_ADDR and deduplicates gen" {
+    provide { sys.SysC, RtC } {
+        let inv_addr: u64 = RtC.mrt_alloc_zero(RT_INV_MIRROR_BYTES)
+        assert inv_addr != 0u64
+        defer RtC.mrt_free(inv_addr)
+
+        let raw: [u8; 1008] = [0u8; 1008]
+        ib_test_write_raw_slot(mut raw, 8u64, IB_TEST_KEY_IRON, 32i32, 64i32, IB_TEST_META_A)
+        ib_test_write_raw_slot(mut raw, 41u64, IB_TEST_KEY_GOLD, 3i32, 16i32, 0u64)
+        sys.SysC.msys_mem_write(inv_addr, raw)
+
+        let st: RtInvState = RtInvState.new()
+        let short_frame: [u8; 16] = [0u8; 16]
+        assert !rt_inv_sync_from_frame(short_frame, mut st)
+
+        let frame: [u8; 4096] = [0u8; 4096]
+        wire.put_u32_le(mut frame, wire.HF_PLAYER_INV_GEN, 5u32)
+        // Null mirror address skips without updating last_gen.
+        assert !rt_inv_sync_from_frame(frame, mut st)
+        assert st.last_gen == 0u32
+
+        wire.put_u64_le(mut frame, wire.HF_PLAYER_INV_ADDR, inv_addr)
+        assert rt_inv_sync_from_frame(frame, mut st)
+        assert st.last_gen == 5u32
+        assert st.dirty_from_host
+        assert st.slots[8u64].item_key == IB_TEST_KEY_IRON && st.slots[8u64].amount == 32i32
+        assert st.carried.item_key == IB_TEST_KEY_GOLD && st.carried.amount == 3i32
+
+        // Same generation skips.
+        st.dirty_from_host = false
+        assert !rt_inv_sync_from_frame(frame, mut st)
+        assert !st.dirty_from_host
+    }
+}
+
+test "inv_bridge carried cursor preserves layer balance, snaps integers, and emits icon plus badge" {
+    let ctx: ui.UiContext = ui.UiContext.new()
+    ui.begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 100.3f32, 50.7f32, false, false, 0.0f32)
+
+    // Empty stacks and non-finite coordinates emit nothing and preserve layer.
+    ui.push_layer(mut ctx, ui.LAYER_POPOVER)
+    rt_inv_draw_carried_cursor(mut ctx, rt_inv_slot_empty())
+    rt_inv_draw_carried_cursor(mut ctx, RtInvSlot { item_key: 0u64, amount: 5i32, max_stack: 64i32, meta_hash: 0u64 })
+    rt_inv_draw_carried_cursor(mut ctx, RtInvSlot { item_key: IB_TEST_KEY_IRON, amount: 0i32, max_stack: 64i32, meta_hash: 0u64 })
+    rt_inv_draw_carried_cursor(mut ctx, RtInvSlot { item_key: IB_TEST_KEY_IRON, amount: -2i32, max_stack: 64i32, meta_hash: 0u64 })
+    assert ui.current_layer(ctx) == ui.LAYER_POPOVER
+    assert ui.layer_inst_count(ctx, ui.LAYER_TOOLTIP) == 0u32
+
+    let nan_bytes: [u8; 4] = [0u8, 0u8, 0xC0u8, 0x7Fu8]
+    let inf_bytes: [u8; 4] = [0u8, 0u8, 0x80u8, 0x7Fu8]
+    ctx.mouse_x = wire.get_f32_le(nan_bytes, 0u64)
+    rt_inv_draw_carried_cursor(mut ctx, RtInvSlot { item_key: IB_TEST_KEY_IRON, amount: 4i32, max_stack: 64i32, meta_hash: 0u64 })
+    ctx.mouse_x = 100.3f32
+    ctx.mouse_y = wire.get_f32_le(inf_bytes, 0u64)
+    rt_inv_draw_carried_cursor(mut ctx, RtInvSlot { item_key: IB_TEST_KEY_IRON, amount: 4i32, max_stack: 64i32, meta_hash: 0u64 })
+    assert ui.current_layer(ctx) == ui.LAYER_POPOVER
+    assert ui.layer_inst_count(ctx, ui.LAYER_TOOLTIP) == 0u32
+
+    // Registered icon at slot 17 (col 1, row 1 in 1024x1024 atlas) with stack count 64.
+    ui.set_item_tex(mut ctx, 7u32, 1u32)
+    ui.register_icon_slot(mut ctx, IB_TEST_KEY_IRON, 17u16)
+    ctx.mouse_x = 100.3f32
+    ctx.mouse_y = 50.7f32
+    let _clip: u8 = ui.push_clip(mut ctx, marrow.rect(0.0f32, 0.0f32, 10.0f32, 10.0f32))
+    rt_inv_draw_carried_cursor(mut ctx, RtInvSlot { item_key: IB_TEST_KEY_IRON, amount: 64i32, max_stack: 64i32, meta_hash: 0u64 })
+    ui.pop_clip(mut ctx)
+    assert ui.current_layer(ctx) == ui.LAYER_POPOVER
+    ui.pop_layer(mut ctx)
+    assert ui.current_layer(ctx) == ui.LAYER_BASE
+    assert ui.layer_inst_count(ctx, ui.LAYER_POPOVER) == 0u32
+
+    ui.assemble_layers(mut ctx)
+    assert ctx.inst_count == 5u32
+    let raw: [u8] = ctx.inst_bytes.view_of()
+    let i: u64 = 0u64
+    let glyph_count: u32 = 0u32
+    while i < ctx.inst_count.to_u64() {
+        let base: u64 = i * ui.UI_INSTANCE_BYTES
+        assert ib_test_is_whole_f32(wire.get_f32_le(raw, base + 0u64))
+        assert ib_test_is_whole_f32(wire.get_f32_le(raw, base + 4u64))
+        assert ib_test_is_whole_f32(wire.get_f32_le(raw, base + 8u64))
+        assert ib_test_is_whole_f32(wire.get_f32_le(raw, base + 12u64))
+        assert raw[base + 28u64] == 0u8
+        assert raw[base + 30u64] == 0u8
+        if raw[base + 31u64] == ui.FLAG_GLYPH {
+            glyph_count += 1u32
+        }
+        i += 1u64
+    }
+    assert raw[31u64] == ui.FLAG_ITEM_TEX
+    assert wire.get_f32_le(raw, 0u64) == 92.0f32
+    assert wire.get_f32_le(raw, 4u64) == 43.0f32
+    assert wire.get_f32_le(raw, 8u64) == 16.0f32
+    assert wire.get_f32_le(raw, 12u64) == 16.0f32
+    assert wire.get_u16_le(raw, 16u64) == ib_test_norm_uv(64u32, 1024u32)
+    assert wire.get_u16_le(raw, 18u64) == ib_test_norm_uv(64u32, 1024u32)
+    assert wire.get_u16_le(raw, 20u64) == ib_test_norm_uv(128u32, 1024u32)
+    assert wire.get_u16_le(raw, 22u64) == ib_test_norm_uv(128u32, 1024u32)
+    // "64" = 2 glyphs * (1 shadow + 1 foreground) = 4 glyph quads.
+    assert glyph_count == 4u32
+    // Foreground badge starts at ox + 17 - 12 = 97, oy + 9 = 52; shadow at (98, 53).
+    assert wire.get_f32_le(raw, 1u64 * ui.UI_INSTANCE_BYTES + 0u64) == 98.0f32
+    assert wire.get_f32_le(raw, 1u64 * ui.UI_INSTANCE_BYTES + 4u64) == 53.0f32
+    assert wire.get_f32_le(raw, 3u64 * ui.UI_INSTANCE_BYTES + 0u64) == 97.0f32
+    assert wire.get_f32_le(raw, 3u64 * ui.UI_INSTANCE_BYTES + 4u64) == 52.0f32
+    assert ctx.nodes.len() == 0u64
+    assert ctx.missing_icons.len() == 0u64
+
+    // Single-item stack (amount == 1) suppresses the badge.
+    ui.begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 20.5f32, 30.5f32, false, false, 0.0f32)
+    rt_inv_draw_carried_cursor(mut ctx, RtInvSlot { item_key: IB_TEST_KEY_IRON, amount: 1i32, max_stack: 64i32, meta_hash: 0u64 })
+    ui.assemble_layers(mut ctx)
+    assert ctx.inst_count == 1u32
+    assert wire.get_f32_le(ctx.inst_bytes.view_of(), 0u64) == 13.0f32
+    assert wire.get_f32_le(ctx.inst_bytes.view_of(), 4u64) == 23.0f32
+}
+
+test "inv_bridge carried cursor swatch fallback deduplicates missing icon and snaps coordinates" {
+    let ctx: ui.UiContext = ui.UiContext.new()
+    ui.begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 12.6f32, 24.4f32, false, false, 0.0f32)
+
+    let stack: RtInvSlot = RtInvSlot {
+        item_key: IB_TEST_KEY_DIAMOND,
+        amount: 3i32,
+        max_stack: 64i32,
+        meta_hash: 0u64,
+    }
+    rt_inv_draw_carried_cursor(mut ctx, stack)
+    assert ui.current_layer(ctx) == ui.LAYER_BASE
+    assert ctx.missing_icons.len() == 1u64
+    assert ctx.missing_icons[0u64] == IB_TEST_KEY_DIAMOND
+
+    ui.assemble_layers(mut ctx)
+    // 7 sharp swatch rects + 2 glyph quads ("3" shadow + foreground) = 9.
+    assert ctx.inst_count == 9u32
+    let raw: [u8] = ctx.inst_bytes.view_of()
+    let i: u64 = 0u64
+    while i < ctx.inst_count.to_u64() {
+        let base: u64 = i * ui.UI_INSTANCE_BYTES
+        assert ib_test_is_whole_f32(wire.get_f32_le(raw, base + 0u64))
+        assert ib_test_is_whole_f32(wire.get_f32_le(raw, base + 4u64))
+        assert ib_test_is_whole_f32(wire.get_f32_le(raw, base + 8u64))
+        assert ib_test_is_whole_f32(wire.get_f32_le(raw, base + 12u64))
+        assert raw[base + 28u64] == 0u8
+        assert raw[base + 30u64] == 0u8
+        i += 1u64
+    }
+    // Outer swatch rect sits at (snap(12.6 - 8) + 2, snap(24.4 - 8) + 2) = (7, 18), 12x12.
+    assert wire.get_f32_le(raw, 0u64) == 7.0f32
+    assert wire.get_f32_le(raw, 4u64) == 18.0f32
+    assert wire.get_f32_le(raw, 8u64) == 12.0f32
+    assert wire.get_f32_le(raw, 12u64) == 12.0f32
+
+    // Drawing the same missing key again in the same frame does not duplicate missing_icons.
+    rt_inv_draw_carried_cursor(mut ctx, stack)
+    assert ctx.missing_icons.len() == 1u64
+
+    // Owned 2048x2048 atlas UV scaling check.
+    ctx.item_tex_w = 2048i32
+    ctx.item_tex_h = 2048i32
+    ui.register_icon_slot(mut ctx, IB_TEST_KEY_GOLD, 1u16)
+    ui.begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 8.0f32, 8.0f32, false, false, 0.0f32)
+    rt_inv_draw_carried_cursor(mut ctx, RtInvSlot { item_key: IB_TEST_KEY_GOLD, amount: 1i32, max_stack: 64i32, meta_hash: 0u64 })
+    ui.assemble_layers(mut ctx)
+    let raw2: [u8] = ctx.inst_bytes.view_of()
+    assert wire.get_f32_le(raw2, 0u64) == 0.0f32
+    assert wire.get_f32_le(raw2, 4u64) == 0.0f32
+    assert wire.get_u16_le(raw2, 16u64) == ib_test_norm_uv(64u32, 2048u32)
+    assert wire.get_u16_le(raw2, 18u64) == 0u16
+    assert wire.get_u16_le(raw2, 20u64) == ib_test_norm_uv(128u32, 2048u32)
+    assert wire.get_u16_le(raw2, 22u64) == ib_test_norm_uv(64u32, 2048u32)
+}

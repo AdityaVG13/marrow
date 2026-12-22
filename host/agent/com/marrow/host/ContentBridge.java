@@ -2,6 +2,8 @@ package com.marrow.host;
 
 import java.lang.classfile.*;
 import java.lang.constant.*;
+import java.lang.foreign.MemorySegment;
+import java.lang.invoke.VarHandle;
 import java.lang.reflect.*;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -24,10 +26,14 @@ public final class ContentBridge {
     public record BakeReq(int cell, int kind, int flags, int metaId, String itemId) {}
     private record Voice(long id, long hash, float x, float y, float z, float vol, float pitch, boolean loop) {}
     private record EqApi(Object dc, Object root, Method bld, Method setAsset, Method build, Method comp, Method idNs, Object[] slots) {}
+    private record InvApi(ClassLoader cl, boolean is121, Object itmReg, Object emptyStk, Object emptyPatch, Class<?> stkC, Constructor<?> cStk, Method mRegKey, Method mStkEmpty, Method mStkItem, Method mStkCnt, Method mStkMax, Method mStkShrink, Method mStkPatch, Method mPatchEmpty) {}
 
     private final NativeRuntime rt;
     private final Map<Integer, Object> blocksByDef = new ConcurrentHashMap<>();
     private final Map<String, Object> blocksById = new ConcurrentHashMap<>(), itemsById = new ConcurrentHashMap<>();
+    private final Map<Long, Object> itemsByHash = new ConcurrentHashMap<>();
+    private final Map<Object, Long> hashByItem = new ConcurrentHashMap<>();
+    private final Object invLock = new Object();
     private final Map<Long, Voice> voices = new LinkedHashMap<>();
     private final Map<Integer, BakeReq> pendingBakes = new LinkedHashMap<>();
     private final Map<Integer, Object> particlesByHash = new ConcurrentHashMap<>();
@@ -35,9 +41,11 @@ public final class ContentBridge {
     private final long[] bakedMask = new long[4];
     private volatile ContentPack pack = EMPTY;
     private volatile Map<Object, Integer> renderLayers = Map.of();
+    private volatile InvApi cachedInvApi;
+    private volatile ClassLoader itemHashCl;
     private boolean registered, renderLayersApplied, glChecked, glReady;
     private ClassLoader particleCl, clientCl;
-    private int itemSheetFbo, itemSheetTex, itemSheetGen;
+    private int itemSheetFbo, itemSheetTex, itemSheetGen, playerInvGen;
     public int commandsHandled, lastCmdOp, dirtyChunkCount, soundCount, bakedCount, activeScreenId;
     public int serverExecCount, serverQueuedCount, blocksSetCount, particleCount, lastParticleId, lastBlockX, lastBlockY, lastBlockZ, lastBlockId, lastTpDim, lastHotbarSlot = -1;
     public float lastTpYaw, lastTpPitch; public String lastExecCmd, lastChatMsg, lastBlockName; public double lastTpX, lastTpY, lastTpZ; public long lastStorageMoved;
@@ -147,7 +155,7 @@ public final class ContentBridge {
                 }
                 Object blk = (it.category() == ITEM_CAT_BLOCK) ? blocksById.getOrDefault(it.id(), blocksByDef.get(it.blockId())) : null;
                 Object item; if (blk != null) { if (!is121) mUseB.invoke(props); item = cBi.newInstance(blk, props, it.defId()); } else item = cItm.newInstance(props, it.defId());
-                mReg.invoke(null, itmReg, key, item); itemsById.put(it.id(), item); nItm++;
+                mReg.invoke(null, itmReg, key, item); itemsById.put(it.id(), item); long ih = xxh64(it.id()); itemsByHash.put(ih, item); hashByItem.put(item, ih); nItm++;
             }
             if (nBlk + nItm > 0) System.out.println("[Marrow] registered content: blocks=" + nBlk + " items=" + nItm);
         } catch (Throwable t) { System.err.println("[Marrow] content registration failed: " + t); }
@@ -223,9 +231,10 @@ public final class ContentBridge {
         ClassDesc lvl = cd(is121, "dcw", "net/minecraft/world/level/Level"), sl = cd(is121, "aqu", "net/minecraft/server/level/ServerLevel");
         ClassDesc pl = cd(is121, "cmx", "net/minecraft/world/entity/player/Player"), le = cd(is121, "btn", "net/minecraft/world/entity/LivingEntity");
         ClassDesc is = cd(is121, "cuq", "net/minecraft/world/item/ItemStack"), bhr = cd(is121, "ewy", "net/minecraft/world/phys/BlockHitResult"), ir = cd(is121, "bqr", "net/minecraft/world/InteractionResult");
+        ClassDesc hand = cd(is121, "bqq", "net/minecraft/world/InteractionHand"), iir = cd(is121, "bqt", "net/minecraft/world/InteractionResult");
         int tag = is121 ? MC_1_21_1 : MC_26_1_2;
         MethodTypeDesc mtdMs = MethodTypeDesc.of(vs), mtdShape = MethodTypeDesc.of(vs, st, bg, pos, cc);
-        MethodTypeDesc mtdUse = MethodTypeDesc.of(ir, st, lvl, pos, pl, bhr), mtdPlace = MethodTypeDesc.of(CD_void, lvl, pos, st, le, is);
+        MethodTypeDesc mtdUse = MethodTypeDesc.of(ir, st, lvl, pos, pl, bhr), mtdUseItem = MethodTypeDesc.of(iir, is, st, lvl, pos, pl, hand, bhr), mtdPlace = MethodTypeDesc.of(CD_void, lvl, pos, st, le, is);
         MethodTypeDesc mtdRem = is121 ? MethodTypeDesc.of(CD_void, st, lvl, pos, st, CD_boolean) : MethodTypeDesc.of(CD_void, st, sl, pos, CD_boolean);
         return buildProxy(self, sup, new ClassDesc[] { cd(is121, "bre", "net/minecraft/world/WorldlyContainerHolder") }, new ClassDesc[] { prop },
             b -> b.aload(0).invokevirtual(self, "marrowShape", mtdMs).pop(), cb -> {
@@ -248,14 +257,26 @@ public final class ContentBridge {
             cb.withMethodBody(is121 ? "a" : "createBlockStateDefinition", MethodTypeDesc.of(CD_void, bld), ClassFile.ACC_PROTECTED, b ->
                 b.aload(1).loadConstant(tag).invokestatic(CD_BRIDGE, "initBlockState", MethodTypeDesc.of(CD_void, CD_Object, CD_int)).return_());
             cb.withMethodBody(is121 ? "a" : "useWithoutItem", mtdUse, ClassFile.ACC_PROTECTED, b -> {
-                Label pass = b.newLabel(), popPass = b.newLabel();
+                Label pass = b.newLabel(), popPass = b.newLabel(), succ = b.newLabel(), ret = b.newLabel();
                 b.getstatic(CD_BRIDGE, "activeHooksMask", CD_long).loadConstant(HOOK_BLOCK_INTERACT).land().lconst_0().lcmp().ifeq(pass)
                  .aload(0).getfield(self, "marrowDefId", CD_int).aload(1).aload(2).aload(3).aload(4).aload(5).loadConstant(tag)
                  .invokestatic(CD_BRIDGE, "onBlockUse", MethodTypeDesc.of(CD_int, CD_int, CD_Object, CD_Object, CD_Object, CD_Object, CD_Object, CD_int))
-                 .iconst_1().iand().ifeq(pass).iconst_0().loadConstant(tag)
-                 .invokestatic(CD_BRIDGE, "interactionResult", MethodTypeDesc.of(CD_Object, CD_int, CD_int))
+                 .dup().loadConstant(OUT_CANCEL_INTERACT).iand().ifne(succ)
+                 .iconst_1().iand().ifeq(pass).iconst_0().goto_(ret)
+                 .labelBinding(succ).pop().iconst_2()
+                 .labelBinding(ret).loadConstant(tag).invokestatic(CD_BRIDGE, "interactionResult", MethodTypeDesc.of(CD_Object, CD_int, CD_int))
                  .dup().ifnull(popPass).checkcast(ir).areturn().labelBinding(popPass).pop()
                  .labelBinding(pass).aload(0).aload(1).aload(2).aload(3).aload(4).aload(5).invokespecial(sup, is121 ? "a" : "useWithoutItem", mtdUse).areturn();
+            });
+            cb.withMethodBody(is121 ? "a" : "useItemOn", mtdUseItem, ClassFile.ACC_PROTECTED, b -> {
+                Label pass = b.newLabel(), popPass = b.newLabel();
+                b.getstatic(CD_BRIDGE, "activeHooksMask", CD_long).loadConstant(HOOK_BLOCK_INTERACT).land().lconst_0().lcmp().ifeq(pass)
+                 .aload(0).getfield(self, "marrowDefId", CD_int).aload(1).aload(2).aload(3).aload(4).aload(5).aload(6).aload(7).loadConstant(tag)
+                 .invokestatic(CD_BRIDGE, "onBlockInteract", MethodTypeDesc.of(CD_int, CD_int, CD_Object, CD_Object, CD_Object, CD_Object, CD_Object, CD_Object, CD_Object, CD_int))
+                 .loadConstant(OUT_CANCEL_INTERACT).iand().ifeq(pass).iconst_3().loadConstant(tag)
+                 .invokestatic(CD_BRIDGE, "interactionResult", MethodTypeDesc.of(CD_Object, CD_int, CD_int))
+                 .dup().ifnull(popPass).checkcast(iir).areturn().labelBinding(popPass).pop()
+                 .labelBinding(pass).aload(0).aload(1).aload(2).aload(3).aload(4).aload(5).aload(6).aload(7).invokespecial(sup, is121 ? "a" : "useItemOn", mtdUseItem).areturn();
             });
             cb.withMethodBody(is121 ? "a" : "setPlacedBy", mtdPlace, ClassFile.ACC_PUBLIC, b -> {
                 Label done = b.newLabel();
@@ -348,7 +369,13 @@ public final class ContentBridge {
                 else if (mc != null) spawnParticles(null, mc, dim, pid, cnt, copy, is121);
             }
             case CMD_SELECT_HOTBAR -> { int slot = p.length >= 4 ? le32(p, 0) : (p.length >= 1 ? (p[0] & 0xFF) : (flags & 0xFF)); if (slot >= 0 && slot <= 8) { lastHotbarSlot = slot; selectHotbar(mc, slot, is121); } }
-            case CMD_DIRTY_CHUNK -> { if (p.length >= 16) { dirtyChunkCount++; markDirty(mc, le32(p, 4) >> 4, le32(p, 8) >> 4, le32(p, 12) >> 4, is121); } }
+            case CMD_DIRTY_CHUNK -> { if (p.length >= 16) { dirtyChunkCount++; markDirty(mc, le32(p, 4) >> 4, le32(p, 8) >> 4, le32(p, 12) >> 4, is121, true); } }
+            case CMD_SET_PLAYER_SLOT -> { if (p.length >= 16) { int sl = Math.max(0, Math.min(40, le32(p, 0))), amt = le32(p, 4); long h = le64(p, 8); runOnServer(server, is121, () -> setPlayerSlot(server, sl, amt, h, is121)); } }
+            case CMD_SET_CARRIED -> { if (p.length >= 12) { int amt = le32(p, 0); long h = le64(p, 4); runOnServer(server, is121, () -> setPlayerCarried(server, amt, h, is121)); } }
+            case CMD_CONSUME_HELD -> { if (p.length >= 8) { int cnt = le32(p, 0), h = le32(p, 4); if (cnt > 0 && (h == 0 || h == 1)) runOnServer(server, is121, () -> consumeHeld(server, cnt, h, is121)); } }
+            case CMD_DROP_ITEM -> { if (p.length >= 12) { int amt = le32(p, 0); long h = le64(p, 4); if (amt > 0) runOnServer(server, is121, () -> dropPlayerItem(server, amt, h, is121)); } }
+            case CMD_SPAWN_WORLD_ITEM -> { if (p.length >= 36) { double x = Double.longBitsToDouble(le64(p, 0)), y = Double.longBitsToDouble(le64(p, 8)), z = Double.longBitsToDouble(le64(p, 16)); int amt = le32(p, 24), dim = (short) flags; long h = le64(p, 28); if (amt > 0 && Double.isFinite(x) && Double.isFinite(y) && Double.isFinite(z)) runOnServer(server, is121, () -> spawnWorldItem(server, dim, x, y, z, amt, h, is121)); } }
+            case CMD_MARK_SECTION_DIRTY -> { if (p.length >= 12) { dirtyChunkCount++; markDirty(mc, le32(p, 0), le32(p, 4), le32(p, 8), is121, false); } }
             case CMD_BAKE_ICON -> enqueueBakeIcon(p);
             case CMD_STORAGE_TRANSFER -> {
                 if (p.length < 28) break;
@@ -622,16 +649,24 @@ public final class ContentBridge {
             return true;
         } catch (Throwable ignored) { return false; }
     }
-    private static void markDirty(Object mc, int sx, int sy, int sz, boolean is121) {
-        if (mc != null) try { Object lr = mc.getClass().getField(is121 ? "f" : "levelRenderer").get(mc); if (lr != null) lr.getClass().getMethod(is121 ? "a" : "setSectionDirtyWithNeighbors", int.class, int.class, int.class).invoke(lr, sx, sy, sz); } catch (Throwable ignored) {}
+    private static void markDirty(Object mc, int sx, int sy, int sz, boolean is121, boolean neighbors) {
+        if (mc != null) try {
+            Object lr = mc.getClass().getField(is121 ? "f" : "levelRenderer").get(mc);
+            if (lr != null) lr.getClass().getMethod(neighbors ? (is121 ? "a" : "setSectionDirtyWithNeighbors") : (is121 ? "b" : "setSectionDirty"), int.class, int.class, int.class).invoke(lr, sx, sy, sz);
+        } catch (Throwable ignored) {}
+    }
+    static Object findServerPlayer(Object srv, int pid, boolean is121) {
+        if (srv == null) return null;
+        try {
+            Object plist = srv.getClass().getMethod(is121 ? "ah" : "getPlayerList").invoke(srv);
+            if (plist == null || !(plist.getClass().getMethod(is121 ? "t" : "getPlayers").invoke(plist) instanceof List<?> ps) || ps.isEmpty()) return null;
+            if (pid != 0) for (Object pl : ps) if (pl != null && ((Number) pl.getClass().getMethod(is121 ? "an" : "getId").invoke(pl)).intValue() == pid) return pl;
+            return ps.get(0);
+        } catch (Throwable ignored) { return null; }
     }
     private static void teleportServer(Object srv, double x, double y, double z, boolean hDim, int dim, boolean hRot, float yaw, float pitch, int pid, boolean is121) {
         try {
-            Object plist = srv.getClass().getMethod(is121 ? "ah" : "getPlayerList").invoke(srv);
-            if (plist == null || !(plist.getClass().getMethod(is121 ? "t" : "getPlayers").invoke(plist) instanceof List<?> ps) || ps.isEmpty()) return;
-            Object sp = null;
-            if (pid != 0) for (Object pl : ps) if (pl != null && ((Number) pl.getClass().getMethod(is121 ? "an" : "getId").invoke(pl)).intValue() == pid) { sp = pl; break; }
-            if (sp == null) sp = ps.get(0); if (sp == null) return;
+            Object sp = findServerPlayer(srv, pid, is121); if (sp == null) return;
             Object lvl = hDim ? resolveLevel(srv, dim, is121) : sp.getClass().getMethod(is121 ? "dO" : "level").invoke(sp);
             Class<?> slC = c(srv.getClass().getClassLoader(), is121, "aqu", "net.minecraft.server.level.ServerLevel"); if (lvl == null || !slC.isInstance(lvl)) return;
             float ry = hRot && Float.isFinite(yaw) ? yaw : ((Number) sp.getClass().getMethod(is121 ? "dE" : "getYRot").invoke(sp)).floatValue();
@@ -640,7 +675,186 @@ public final class ContentBridge {
             else sp.getClass().getMethod("teleportTo", slC, double.class, double.class, double.class, Set.class, float.class, float.class, boolean.class).invoke(sp, lvl, x, y, z, Set.of(), ry, rp, true);
         } catch (Throwable ignored) {}
     }
-    private static Object singleplayerServer(Object mc, boolean is121) { if (mc == null) return null; try { return mc.getClass().getMethod(is121 ? "V" : "getSingleplayerServer").invoke(mc); } catch (Throwable ignored) { return null; } }
+    public void writeInteractSnapshot(Object stk, Object pl, int hand, int face, int sneak, boolean is121) {
+        long hash = 0L; int count = 0;
+        try {
+            Object cur = stk != null ? stk : heldItem(pl, hand, is121);
+            if (cur != null) {
+                InvApi api = invApi(cur.getClass().getClassLoader(), is121);
+                if (api.mStkEmpty == null || !Boolean.TRUE.equals(api.mStkEmpty.invoke(cur))) {
+                    Object itm = api.mStkItem != null ? api.mStkItem.invoke(cur) : null;
+                    int cnt = api.mStkCnt != null ? ((Number) api.mStkCnt.invoke(cur)).intValue() : 0;
+                    if (itm != null && cnt > 0) { long h = itemHash(api, itm); if (h != 0L) { hash = h; count = cnt; } }
+                }
+            }
+        } catch (Throwable ignored) {}
+        rt.frame.set(LONG_LE, OFF_HELD_ITEM_HASH, hash); rt.frame.set(INT_LE, OFF_HELD_ITEM_COUNT, count);
+        rt.frame.set(INT_LE, OFF_CLICKED_FACE, (face >= 0 && face <= 5) ? face : -1);
+        rt.frame.set(INT_LE, OFF_INTERACT_FLAGS, (sneak != 0 ? INTERACT_FLAG_SNEAKING : 0) | ((hand & 1) != 0 ? INTERACT_FLAG_OFFHAND : 0));
+    }
+    public boolean syncServerPlayerInv(Object srv, boolean is121) { return syncPlayerInv(findServerPlayer(srv, 0, is121), is121); }
+    public boolean syncPlayerInv(Object player, boolean is121) {
+        if (player == null) return false;
+        try {
+            Object inv = callOpt0(player, is121 ? "fY" : "getInventory"); if (inv == null) return false;
+            Method mGet = optM(inv.getClass(), is121 ? "a" : "getItem", int.class); if (mGet == null) return false;
+            Method mSz = optM(inv.getClass(), is121 ? "b" : "getContainerSize");
+            int sz = mSz != null ? Math.min(41, Math.max(0, ((Number) mSz.invoke(inv)).intValue())) : 41;
+            InvApi api = invApi(player.getClass().getClassLoader(), is121);
+            Object menu = getFieldObj(player, is121 ? "cd" : "containerMenu"); if (menu == null) menu = getFieldObj(player, is121 ? "cc" : "inventoryMenu");
+            Object carried = menu != null ? callOpt0(menu, is121 ? "g" : "getCarried") : null;
+            synchronized (invLock) {
+                boolean changed = false; MemorySegment buf = rt.playerInv;
+                for (int i = 0; i < 41; i++) changed |= writeInvSlot(api, buf, i, i < sz ? mGet.invoke(inv, i) : null);
+                changed |= writeInvSlot(api, buf, 41, carried);
+                if (changed) { VarHandle.releaseFence(); rt.frame.set(INT_LE, OFF_PLAYER_INV_GEN, ++playerInvGen); }
+                return changed;
+            }
+        } catch (Throwable ignored) { return false; }
+    }
+    private boolean writeInvSlot(InvApi api, MemorySegment buf, int slot, Object stk) {
+        long hash = 0L, meta = 0L; int count = 0, max = 0;
+        if (stk != null) try {
+            if (api.mStkEmpty == null || !Boolean.TRUE.equals(api.mStkEmpty.invoke(stk))) {
+                Object itm = api.mStkItem != null ? api.mStkItem.invoke(stk) : null;
+                int cnt = api.mStkCnt != null ? ((Number) api.mStkCnt.invoke(stk)).intValue() : 0;
+                if (itm != null && cnt > 0) {
+                    long h = itemHash(api, itm);
+                    if (h != 0L) {
+                        hash = h; count = cnt;
+                        max = api.mStkMax != null ? ((Number) api.mStkMax.invoke(stk)).intValue() : 64;
+                        if (api.mStkPatch != null) {
+                            Object patch = api.mStkPatch.invoke(stk);
+                            if (patch != null && patch != api.emptyPatch && (api.mPatchEmpty == null || !Boolean.TRUE.equals(api.mPatchEmpty.invoke(patch)))) {
+                                long mh = Integer.toUnsignedLong(patch.hashCode()); meta = mh == 0L ? 1L : mh;
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        long off = slot * PLAYER_INV_STRIDE;
+        if (buf.get(LONG_LE, off) == hash && buf.get(INT_LE, off + 8L) == count && buf.get(INT_LE, off + 12L) == max && buf.get(LONG_LE, off + 16L) == meta) return false;
+        buf.set(LONG_LE, off, hash); buf.set(INT_LE, off + 8L, count); buf.set(INT_LE, off + 12L, max); buf.set(LONG_LE, off + 16L, meta);
+        return true;
+    }
+    private void setPlayerSlot(Object srv, int slot, int amt, long hash, boolean is121) {
+        try {
+            Object sp = findServerPlayer(srv, 0, is121); if (sp == null) return;
+            Object inv = callOpt0(sp, is121 ? "fY" : "getInventory"); if (inv == null) return;
+            Method mSz = optM(inv.getClass(), is121 ? "b" : "getContainerSize");
+            if (mSz != null && slot >= ((Number) mSz.invoke(inv)).intValue()) return;
+            InvApi api = invApi(sp.getClass().getClassLoader(), is121);
+            Object stk = buildStack(api, is121, hash, amt, true); if (stk == null || api.stkC == null) return;
+            Method mSet = optM(inv.getClass(), is121 ? "a" : "setItem", int.class, api.stkC); if (mSet == null) return;
+            mSet.invoke(inv, slot, stk); broadcastMenus(sp, is121); syncPlayerInv(sp, is121);
+        } catch (Throwable ignored) {}
+    }
+    private void setPlayerCarried(Object srv, int amt, long hash, boolean is121) {
+        try {
+            Object sp = findServerPlayer(srv, 0, is121); if (sp == null) return;
+            Object menu = getFieldObj(sp, is121 ? "cd" : "containerMenu"); if (menu == null) menu = getFieldObj(sp, is121 ? "cc" : "inventoryMenu");
+            if (menu == null) return;
+            InvApi api = invApi(sp.getClass().getClassLoader(), is121);
+            Object stk = buildStack(api, is121, hash, amt, true); if (stk == null || api.stkC == null) return;
+            Method mSet = optM(menu.getClass(), is121 ? "b" : "setCarried", api.stkC); if (mSet == null) return;
+            mSet.invoke(menu, stk); callOpt0(menu, is121 ? "d" : "broadcastChanges"); syncPlayerInv(sp, is121);
+        } catch (Throwable ignored) {}
+    }
+    private void consumeHeld(Object srv, int cnt, int hand, boolean is121) {
+        try {
+            Object sp = findServerPlayer(srv, 0, is121); if (sp == null) return;
+            if (Boolean.TRUE.equals(callOpt0(sp, is121 ? "fL" : "hasInfiniteMaterials")) || Boolean.TRUE.equals(callOpt0(sp, is121 ? "f" : "isCreative"))) return;
+            Object stk = heldItem(sp, hand, is121); if (stk == null) return;
+            InvApi api = invApi(stk.getClass().getClassLoader(), is121);
+            if ((api.mStkEmpty != null && Boolean.TRUE.equals(api.mStkEmpty.invoke(stk))) || api.mStkCnt == null || api.mStkShrink == null) return;
+            int have = ((Number) api.mStkCnt.invoke(stk)).intValue(); if (have <= 0) return;
+            api.mStkShrink.invoke(stk, Math.min(cnt, have)); broadcastMenus(sp, is121); syncPlayerInv(sp, is121);
+        } catch (Throwable ignored) {}
+    }
+    private void dropPlayerItem(Object srv, int amt, long hash, boolean is121) {
+        try {
+            Object sp = findServerPlayer(srv, 0, is121); if (sp == null) return;
+            InvApi api = invApi(sp.getClass().getClassLoader(), is121);
+            Object stk = buildStack(api, is121, hash, amt, false); if (stk == null || api.stkC == null) return;
+            Method mDrop = optM(sp.getClass(), is121 ? "a" : "drop", api.stkC, boolean.class);
+            if (mDrop != null) mDrop.invoke(sp, stk, Boolean.FALSE);
+        } catch (Throwable ignored) {}
+    }
+    private void spawnWorldItem(Object srv, int dim, double x, double y, double z, int amt, long hash, boolean is121) {
+        try {
+            Object lvl = resolveLevel(srv, dim, is121); if (lvl == null) return;
+            ClassLoader cl = lvl.getClass().getClassLoader(); InvApi api = invApi(cl, is121);
+            Object stk = buildStack(api, is121, hash, amt, false); if (stk == null || api.stkC == null) return;
+            Class<?> lvlC = c(cl, is121, "dcw", "net.minecraft.world.level.Level"), ieC = c(cl, is121, "cjh", "net.minecraft.world.entity.item.ItemEntity"), entC = c(cl, is121, "bsr", "net.minecraft.world.entity.Entity");
+            Object ie = ieC.getConstructor(lvlC, double.class, double.class, double.class, api.stkC).newInstance(lvl, x, y, z, stk);
+            Method mDelay = optM(ieC, is121 ? "b" : "setPickUpDelay", int.class); if (mDelay != null) mDelay.invoke(ie, 10);
+            lvl.getClass().getMethod(is121 ? "b" : "addFreshEntity", entC).invoke(lvl, ie);
+        } catch (Throwable ignored) {}
+    }
+    private static void broadcastMenus(Object sp, boolean is121) {
+        String bn = is121 ? "d" : "broadcastChanges";
+        Object im = getFieldObj(sp, is121 ? "cc" : "inventoryMenu"), cm = getFieldObj(sp, is121 ? "cd" : "containerMenu");
+        if (im != null) callOpt0(im, bn);
+        if (cm != null && cm != im) callOpt0(cm, bn);
+    }
+    private static Object heldItem(Object pl, int hand, boolean is121) {
+        return pl != null ? callOpt0(pl, (hand & 1) != 0 ? (is121 ? "eU" : "getOffhandItem") : (is121 ? "eT" : "getMainHandItem")) : null;
+    }
+    private Object buildStack(InvApi api, boolean is121, long hash, int amt, boolean allowEmpty) throws Throwable {
+        if (amt <= 0) return allowEmpty ? api.emptyStk : null;
+        Object item = resolveItemByHash(api.cl, is121, hash); if (item == null || api.cStk == null) return null;
+        Object probe = api.cStk.newInstance(item, 1);
+        if (api.mStkEmpty != null && Boolean.TRUE.equals(api.mStkEmpty.invoke(probe))) return allowEmpty ? api.emptyStk : null;
+        int max = api.mStkMax != null ? Math.max(1, ((Number) api.mStkMax.invoke(probe)).intValue()) : 64;
+        int clamped = Math.min(amt, max);
+        return clamped == 1 ? probe : api.cStk.newInstance(item, clamped);
+    }
+    public Object resolveItemByHash(ClassLoader cl, boolean is121, long hash) {
+        if (hash == 0L) return null;
+        Object hit = itemsByHash.get(hash); if (hit != null || cl == null) return hit;
+        InvApi api = invApi(cl, is121);
+        if (api.itmReg != null && api.mRegKey != null && itemHashCl != cl && api.itmReg instanceof Iterable<?> it) synchronized (invLock) {
+            if (itemHashCl != cl) {
+                itemsByHash.clear(); hashByItem.clear();
+                for (var e : itemsById.entrySet()) { long h = xxh64(e.getKey()); itemsByHash.put(h, e.getValue()); hashByItem.put(e.getValue(), h); }
+                for (Object e : it) try { Object k = api.mRegKey.invoke(api.itmReg, e); if (k != null) { long h = xxh64(k.toString()); itemsByHash.put(h, e); hashByItem.put(e, h); } } catch (Throwable ignored) {}
+                itemHashCl = cl;
+            }
+        }
+        return itemsByHash.get(hash);
+    }
+    private long itemHash(InvApi api, Object itm) {
+        Long cached = hashByItem.get(itm); if (cached != null) return cached;
+        if (api.itmReg == null || api.mRegKey == null) return 0L;
+        try {
+            Object k = api.mRegKey.invoke(api.itmReg, itm); if (k == null) return 0L;
+            long h = xxh64(k.toString()); hashByItem.put(itm, h); itemsByHash.put(h, itm); return h;
+        } catch (Throwable ignored) { return 0L; }
+    }
+    private InvApi invApi(ClassLoader cl, boolean is121) {
+        InvApi cur = cachedInvApi; if (cur != null && cur.cl == cl && cur.is121 == is121) return cur;
+        Class<?> regC = optC(cl, is121, "jz", "net.minecraft.core.Registry"), birC = optC(cl, is121, "lt", "net.minecraft.core.registries.BuiltInRegistries");
+        Class<?> stkC = optC(cl, is121, "cuq", "net.minecraft.world.item.ItemStack"), ilC = optC(cl, is121, "dcv", "net.minecraft.world.level.ItemLike");
+        Class<?> patC = optC(cl, is121, "kn", "net.minecraft.core.component.DataComponentPatch");
+        Object reg = birC != null ? getStaticObj(birC, is121 ? "g" : "ITEM") : null;
+        Object empty = stkC != null ? getStaticObj(stkC, is121 ? "l" : "EMPTY") : null;
+        Object emptyP = patC != null ? getStaticObj(patC, is121 ? "a" : "EMPTY") : null;
+        Constructor<?> cStk = null; if (stkC != null && ilC != null) try { cStk = stkC.getConstructor(ilC, int.class); } catch (Throwable ignored) {}
+        InvApi next = new InvApi(cl, is121, reg, empty, emptyP, stkC, cStk,
+            regC != null ? optM(regC, is121 ? "b" : "getKey", Object.class) : null,
+            stkC != null ? optM(stkC, is121 ? "e" : "isEmpty") : null, stkC != null ? optM(stkC, is121 ? "g" : "getItem") : null,
+            stkC != null ? optM(stkC, is121 ? "H" : "getCount") : null, stkC != null ? optM(stkC, is121 ? "j" : "getMaxStackSize") : null,
+            stkC != null ? optM(stkC, is121 ? "h" : "shrink", int.class) : null, stkC != null ? optM(stkC, is121 ? "d" : "getComponentsPatch") : null,
+            patC != null ? optM(patC, is121 ? "d" : "isEmpty") : null);
+        cachedInvApi = next; return next;
+    }
+    private static Class<?> optC(ClassLoader cl, boolean v121, String a, String b) { if (cl == null) return null; try { return Class.forName(v121 ? a : b, true, cl); } catch (Throwable ignored) { return null; } }
+    private static Method optM(Class<?> c, String n, Class<?>... ps) { try { Method m = c.getMethod(n, ps); m.setAccessible(true); return m; } catch (Throwable ignored) { return null; } }
+    private static Object callOpt0(Object o, String n) { if (o == null) return null; try { Method m = optM(o.getClass(), n); return m != null ? m.invoke(o) : null; } catch (Throwable ignored) { return null; } }
+    private static Object getFieldObj(Object o, String n) { if (o == null) return null; try { Field f = o.getClass().getField(n); f.setAccessible(true); return f.get(o); } catch (Throwable ignored) { return null; } }
+    private static Object getStaticObj(Class<?> c, String n) { try { Field f = c.getField(n); f.setAccessible(true); return f.get(null); } catch (Throwable ignored) { return null; } }
+    static Object singleplayerServer(Object mc, boolean is121) { if (mc == null) return null; try { return mc.getClass().getMethod(is121 ? "V" : "getSingleplayerServer").invoke(mc); } catch (Throwable ignored) { return null; } }
     private boolean runServerCmd(Object srv, String cmd, boolean is121) {
         if (srv == null) return false;
         try {

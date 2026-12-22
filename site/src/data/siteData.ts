@@ -13,10 +13,10 @@ export const VANILLA_LOOK: CompareLook = {
 };
 
 export const COMPARE_LOOKS: CompareLook[] = [
-  { id: "comp", name: "Complementary Reimagined", short: "Reimagined", src: "/media/standalone-sunset-comp.webp" },
-  { id: "unbound", name: "Complementary Unbound", short: "Unbound", src: "/media/standalone-sunset-unbound.webp" },
-  { id: "bsl", name: "BSL", short: "BSL", src: "/media/standalone-sunset-bsl.webp" },
-  { id: "solas", name: "Solas", short: "Solas", src: "/media/standalone-sunset-solas.webp" },
+  { id: "comp", name: "Complementary Reimagined", short: "Complementary Reimagined", src: "/media/standalone-sunset-comp.webp" },
+  { id: "unbound", name: "Complementary Unbound", short: "Complementary Unbound", src: "/media/standalone-sunset-unbound.webp" },
+  { id: "bsl", name: "BSL Shaders", short: "BSL Shaders", src: "/media/standalone-sunset-bsl.webp" },
+  { id: "solas", name: "Solas Shader", short: "Solas Shader", src: "/media/standalone-sunset-solas.webp" },
 ];
 
 export const LOOK_BY_ID = Object.fromEntries(
@@ -93,6 +93,81 @@ export const SAMPLE_TEST_CODE = `test "draws coordinates" {
     assert ok
     marrow.sim_close(move sim)
 }`;
+
+export const SAMPLE_MCP_CODE = `# Start the stdio MCP server for coding agents
+marrow mcp --game-dir .marrow/run
+
+# Or drive and verify headlessly from the CLI
+marrow drive goto 12,80,12
+marrow drive look at 2,66,2
+marrow drive shot --stage final -o after.png
+marrow diff-png before.png after.png`;
+
+export const SLASH_CODE_CRIMSON_LINES = [
+  "namespace ember",
+  "",
+  "pub const SLASH_COLOR: u32 = 0xDC1F3AFFu32",
+  "",
+  "pub fn slash_def() -> particle.EmitterDef {",
+  "    let def = particle.EmitterDef.default()",
+  "    def.col_start = SLASH_COLOR",
+  "    def",
+  "}",
+] as const;
+
+export const SLASH_CODE_ICE_LINES = [
+  "namespace ember",
+  "",
+  "pub const SLASH_COLOR: u32 = 0x38BDF8FFu32",
+  "",
+  "pub fn slash_def() -> particle.EmitterDef {",
+  "    let def = particle.EmitterDef.default()",
+  "    def.col_start = SLASH_COLOR",
+  "    def",
+  "}",
+] as const;
+
+export interface ModPortEntry {
+  name: string;
+  meta: string;
+  live?: boolean;
+}
+
+export const MOD_PORTS: readonly ModPortEntry[] = [
+  { name: "LaserIO", meta: "MIT · Live", live: true },
+  { name: "Ender IO", meta: "Unlicense / CC0 · 1:1 GUI" },
+  { name: "Refined Storage", meta: "MIT · 1:1 GUI" },
+  { name: "Mekanism", meta: "MIT · 1:1 GUI" },
+  { name: "JEI", meta: "MIT · 1:1 GUI" },
+];
+
+export interface NativeUiStripItem {
+  id: string;
+  title: string;
+  src: string;
+  alt: string;
+}
+
+export const NATIVE_UI_STRIP: readonly NativeUiStripItem[] = [
+  {
+    id: "armor",
+    title: "3D armor",
+    src: "/media/standalone-armor-3d.webp",
+    alt: "Custom 3D armor rendered natively on a player in Minecraft",
+  },
+  {
+    id: "portal-tank",
+    title: "Custom blocks & portals",
+    src: "/media/standalone-portal-tank.webp",
+    alt: "Custom portal frame and fluid tank blocks rendered natively in Minecraft",
+  },
+  {
+    id: "vitals",
+    title: "Live frame profiler",
+    src: "/media/standalone-vitals.webp",
+    alt: "Sharp cornered live frame profiler HUD plate overlaid in Minecraft",
+  },
+];
 
 export type McVersion = "1.7.10" | "1.21.1" | "26.1.2";
 export type OsId = "win" | "mac" | "linux";

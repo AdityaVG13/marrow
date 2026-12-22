@@ -1,0 +1,445 @@
+namespace runtime
+
+// Binary mirror bridge between `host`'s 42-slot (`42 * 24 B = 1,008 B`)
+// `ServerPlayer.getInventory()` buffer (`wire.HF_PLAYER_INV_ADDR` /
+// `wire.HF_PLAYER_INV_GEN`), `CmdRing` delta pushers (`CMD_SET_PLAYER_SLOT`,
+// `CMD_SET_CARRIED`, `CMD_CONSUME_HELD`, `CMD_DROP_ITEM`), and carried
+// cursor-stack rendering on `ui.LAYER_TOOLTIP`.
+//
+// Note: `packages/runtime/package.blood` does not declare `storage` yet.
+// Add `Dep { name: "storage", caps: [] }` there when wiring `RtInvState`
+// directly to `storage.PlayerInvMirror` and `storage.apply_container_click`.
+
+/// Exact serialized byte size of one mirrored inventory slot record.
+pub const RT_INV_SLOT_BYTES: u64 = 24u64
+
+/// Byte offset of `item_key: u64` inside one 24-byte slot record.
+pub const RT_INV_OFF_ITEM_KEY: u64 = 0u64
+
+/// Byte offset of `amount: i32` inside one 24-byte slot record.
+pub const RT_INV_OFF_AMOUNT: u64 = 8u64
+
+/// Byte offset of `max_stack: i32` inside one 24-byte slot record.
+pub const RT_INV_OFF_MAX_STACK: u64 = 12u64
+
+/// Byte offset of `meta_hash: u64` inside one 24-byte slot record.
+pub const RT_INV_OFF_META_HASH: u64 = 16u64
+
+/// Number of player inventory slots stored in `RtInvState.slots` (`0..41`).
+pub const RT_INV_SLOT_COUNT: u64 = 41u64
+
+/// Total number of 24-byte records in the host mirror (`41` slots plus `1` carried slot).
+pub const RT_INV_MIRROR_SLOTS: u64 = 42u64
+
+/// Total byte size of the host player inventory mirror (`42 * 24 = 1,008` bytes).
+pub const RT_INV_MIRROR_BYTES: u64 = 1008u64
+
+/// Inclusive start index of the player hotbar (`0..9`).
+pub const RT_INV_HOTBAR_START: u64 = 0u64
+
+/// Exclusive end index of the player hotbar (`0..9`).
+pub const RT_INV_HOTBAR_END: u64 = 9u64
+
+/// Inclusive start index of the main inventory (`9..36`).
+pub const RT_INV_MAIN_START: u64 = 9u64
+
+/// Exclusive end index of the main inventory (`9..36`).
+pub const RT_INV_MAIN_END: u64 = 36u64
+
+/// Inclusive start index of the armor slots (`36..40`).
+pub const RT_INV_ARMOR_START: u64 = 36u64
+
+/// Exclusive end index of the armor slots (`36..40`).
+pub const RT_INV_ARMOR_END: u64 = 40u64
+
+/// Mirror index of the player offhand slot (`40`).
+pub const RT_INV_OFFHAND_SLOT: u64 = 40u64
+
+/// Mirror index of the cursor-carried item stack (`41`).
+pub const RT_INV_CARRIED_SLOT: u64 = 41u64
+
+/// Fallback maximum stack size applied when a decoded slot carries `max_stack <= 0`.
+pub const RT_INV_DEFAULT_MAX_STACK: i32 = 64i32
+
+/// Hand discriminant for the player's main hand in `rt_inv_push_consume_held`.
+pub const RT_INV_HAND_MAIN: i32 = 0i32
+
+/// Hand discriminant for the player's offhand in `rt_inv_push_consume_held`.
+pub const RT_INV_HAND_OFF: i32 = 1i32
+
+/// Payload byte size of `wire.CMD_SET_PLAYER_SLOT` (`slot_id: i32 @ 0`, `amount: i32 @ 4`, `item_hash: u64 @ 8`).
+pub const RT_INV_CMD_SET_SLOT_BYTES: u64 = 16u64
+
+/// Payload byte size of `wire.CMD_SET_CARRIED` (`amount: i32 @ 0`, `item_hash: u64 @ 4`).
+pub const RT_INV_CMD_SET_CARRIED_BYTES: u64 = 12u64
+
+/// Payload byte size of `wire.CMD_CONSUME_HELD` (`count: i32 @ 0`, `hand: i32 @ 4`).
+pub const RT_INV_CMD_CONSUME_HELD_BYTES: u64 = 8u64
+
+/// Payload byte size of `wire.CMD_DROP_ITEM` (`amount: i32 @ 0`, `item_hash: u64 @ 4`).
+pub const RT_INV_CMD_DROP_ITEM_BYTES: u64 = 12u64
+
+priv const IB_CURSOR_ICON_PX: f32 = 16.0f32
+priv const IB_CURSOR_HALF_PX: f32 = 8.0f32
+priv const IB_SWATCH_SIZE_PX: f32 = 12.0f32
+priv const IB_SWATCH_INSET_PX: f32 = 2.0f32
+priv const IB_COLOR_WHITE: u32 = 0xFFFFFFFFu32
+priv const IB_COLOR_SWATCH_RIM: u32 = 0x181A20FFu32
+priv const IB_UV_MAX: u64 = 65535u64
+priv const IB_FRAME_INV_END: u64 = 0x0F4u64
+
+/// Single 24-byte inventory slot record matching `host`'s `ServerPlayer.getInventory()` mirror.
+///
+/// Field layout mirrors `storage.MirrorSlot` 1:1 (`item_key: u64 @ 0`, `amount: i32 @ 8`,
+/// `max_stack: i32 @ 12`, `meta_hash: u64 @ 16`).
+@derive(Copy, Eq)
+pub struct RtInvSlot {
+    /// Canonical packed item identifier (`0` when empty).
+    pub item_key: u64
+    /// Stack quantity clamped to `>= 0` on decode (`0` when empty).
+    pub amount: i32
+    /// Maximum stack size for this item (`<= 0` defaults to `RT_INV_DEFAULT_MAX_STACK`).
+    pub max_stack: i32
+    /// Metadata or component hash distinguishing stacks that share `item_key`.
+    pub meta_hash: u64
+}
+
+/// Decoded 41-slot player inventory mirror, cursor-carried stack, and host generation tracker.
+///
+/// Slot layout follows vanilla `Inventory`: `0..9` hotbar, `9..36` main storage,
+/// `36..40` armor, and `40` offhand. Mirror slot `41` decodes into `carried`.
+@derive(Eq)
+pub struct RtInvState {
+    /// Fixed 41-slot player inventory array (`0..9` hotbar, `9..36` main, `36..40` armor, `40` offhand).
+    pub slots: [RtInvSlot; 41]
+    /// Item stack currently held on the mouse cursor (mirror slot `41`).
+    pub carried: RtInvSlot
+    /// Most recently decoded `wire.HF_PLAYER_INV_GEN` counter for deduplication.
+    pub last_gen: u32
+    /// `true` after a newer host mirror snapshot has been decoded and not yet consumed.
+    pub dirty_from_host: bool
+}
+
+/// Returns a zero-initialized empty `RtInvSlot`.
+pub fn rt_inv_slot_empty() -> RtInvSlot {
+    RtInvSlot {
+        item_key: 0u64,
+        amount: 0i32,
+        max_stack: 0i32,
+        meta_hash: 0u64,
+    }
+}
+
+/// Returns `true` when `slot` carries `item_key == 0` or `amount <= 0`.
+pub fn rt_inv_slot_is_empty(slot: RtInvSlot) -> bool {
+    slot.item_key == 0u64 || slot.amount <= 0i32
+}
+
+/// Constructs an empty `RtInvState` with `last_gen = 0` and `dirty_from_host = false`.
+pub fn RtInvState.new() -> RtInvState {
+    RtInvState {
+        slots: [rt_inv_slot_empty(); 41],
+        carried: rt_inv_slot_empty(),
+        last_gen: 0u32,
+        dirty_from_host: false,
+    }
+}
+
+/// Decodes one 24-byte little-endian slot record starting at `off` inside `raw`.
+///
+/// Clamps negative `amount` values to `0` and defaults `max_stack <= 0` to `64`.
+/// Returns `rt_inv_slot_empty()` when `raw` cannot cover `off..off + 24`.
+pub fn rt_inv_decode_slot(raw: [u8], off: u64) -> RtInvSlot {
+    if raw.len() < RT_INV_SLOT_BYTES || off > raw.len() - RT_INV_SLOT_BYTES {
+        return rt_inv_slot_empty()
+    }
+    let item_key: u64 = wire.get_u64_le(raw, off + RT_INV_OFF_ITEM_KEY)
+    let raw_amount: i32 = wire.get_i32_le(raw, off + RT_INV_OFF_AMOUNT)
+    let raw_max: i32 = wire.get_i32_le(raw, off + RT_INV_OFF_MAX_STACK)
+    let meta_hash: u64 = wire.get_u64_le(raw, off + RT_INV_OFF_META_HASH)
+    let amount: i32 = if raw_amount < 0i32 { 0i32 } else { raw_amount }
+    let max_stack: i32 = if raw_max <= 0i32 { RT_INV_DEFAULT_MAX_STACK } else { raw_max }
+    RtInvSlot {
+        item_key: item_key,
+        amount: amount,
+        max_stack: max_stack,
+        meta_hash: meta_hash,
+    }
+}
+
+/// Encodes one `RtInvSlot` into `dst` at byte offset `off` as 24 little-endian bytes.
+///
+/// Returns `false` without writing when `dst` cannot cover `off..off + 24`.
+pub fn rt_inv_encode_slot(mut dst: [u8], off: u64, slot: RtInvSlot) -> bool {
+    if dst.len() < RT_INV_SLOT_BYTES || off > dst.len() - RT_INV_SLOT_BYTES {
+        return false
+    }
+    wire.put_u64_le(mut dst, off + RT_INV_OFF_ITEM_KEY, slot.item_key)
+    wire.put_i32_le(mut dst, off + RT_INV_OFF_AMOUNT, slot.amount)
+    wire.put_i32_le(mut dst, off + RT_INV_OFF_MAX_STACK, slot.max_stack)
+    wire.put_u64_le(mut dst, off + RT_INV_OFF_META_HASH, slot.meta_hash)
+    true
+}
+
+/// Encodes `st.slots` (`0..41`) and `st.carried` (`41`) into the first `1,008` bytes of `dst`.
+///
+/// Returns `false` without writing when `dst.len() < 1008`.
+pub fn rt_inv_encode_mirror(st: RtInvState, mut dst: [u8]) -> bool {
+    if dst.len() < RT_INV_MIRROR_BYTES {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < RT_INV_SLOT_COUNT {
+        let _ok: bool = rt_inv_encode_slot(mut dst, i * RT_INV_SLOT_BYTES, st.slots[i])
+        i += 1u64
+    }
+    rt_inv_encode_slot(mut dst, RT_INV_CARRIED_SLOT * RT_INV_SLOT_BYTES, st.carried)
+}
+
+/// Decodes `42` packed 24-byte slot records (`1,008` bytes) into `st` with zero heap allocations.
+///
+/// Returns `false` without mutating `st` when `host_gen == st.last_gen` or
+/// `raw_1008.len() < 1008`. Clamps negative amounts to `0`, defaults `max_stack <= 0`
+/// to `64`, stores mirror slot `41` in `st.carried`, updates `st.last_gen = host_gen`,
+/// and sets `st.dirty_from_host = true`.
+pub fn rt_inv_decode_mirror(raw_1008: [u8], host_gen: u32, mut st: RtInvState) -> bool {
+    if host_gen == st.last_gen || raw_1008.len() < RT_INV_MIRROR_BYTES {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < RT_INV_SLOT_COUNT {
+        st.slots[i] = rt_inv_decode_slot(raw_1008, i * RT_INV_SLOT_BYTES)
+        i += 1u64
+    }
+    st.carried = rt_inv_decode_slot(raw_1008, RT_INV_CARRIED_SLOT * RT_INV_SLOT_BYTES)
+    st.last_gen = host_gen
+    st.dirty_from_host = true
+    true
+}
+
+/// Copies and decodes the host player inventory mirror referenced by `frame_bytes`.
+///
+/// Reads `wire.HF_PLAYER_INV_ADDR` (`0x0E8`) and `wire.HF_PLAYER_INV_GEN` (`0x0F0`),
+/// skipping the copy and returning `false` when the slice is truncated, the address is
+/// `0`, or the generation matches `st.last_gen`.
+pub fn rt_inv_sync_from_frame(frame_bytes: [u8], mut st: RtInvState) -> bool needs { sys.SysC } {
+    if frame_bytes.len() < IB_FRAME_INV_END {
+        return false
+    }
+    let addr: u64 = wire.get_u64_le(frame_bytes, wire.HF_PLAYER_INV_ADDR)
+    let host_gen: u32 = wire.get_u32_le(frame_bytes, wire.HF_PLAYER_INV_GEN)
+    if addr == 0u64 || host_gen == st.last_gen {
+        return false
+    }
+    let raw: [u8; 1008] = [0u8; 1008]
+    sys.SysC.msys_mem_copy(addr, mut raw)
+    rt_inv_decode_mirror(raw, host_gen, mut st)
+}
+
+/// Pushes a `wire.CMD_SET_PLAYER_SLOT` (`26`) record into the off-heap `CmdRing`.
+///
+/// Packed 16-byte little-endian payload: `slot_id: i32 @ 0`, `amount: i32 @ 4`,
+/// `item_hash: u64 @ 8`. Rejects null `cmd_ring_addr` or `slot_id` outside `0..41`.
+/// Clamps negative `amount` to `0` and clears `item_hash` when `amount == 0`.
+pub fn rt_inv_push_set_slot(
+    cmd_ring_addr: u64,
+    slot_id: i32,
+    amount: i32,
+    item_hash: u64,
+) -> bool needs { sys.SysC } {
+    if cmd_ring_addr == 0u64 || slot_id < 0i32 || slot_id >= RT_INV_SLOT_COUNT.to_i32() {
+        return false
+    }
+    let safe_amount: i32 = if amount < 0i32 { 0i32 } else { amount }
+    let safe_hash: u64 = if safe_amount == 0i32 { 0u64 } else { item_hash }
+    let payload: [u8; 16] = [0u8; 16]
+    wire.put_i32_le(mut payload, 0u64, slot_id)
+    wire.put_i32_le(mut payload, 4u64, safe_amount)
+    wire.put_u64_le(mut payload, 8u64, safe_hash)
+    raw_cmd_push(cmd_ring_addr, wire.CMD_SET_PLAYER_SLOT, 0u16, payload)
+}
+
+/// Pushes a `wire.CMD_SET_CARRIED` (`27`) record into the off-heap `CmdRing`.
+///
+/// Packed 12-byte little-endian payload matching `host/ContentBridge.java`:
+/// `amount: i32 @ 0`, `item_hash: u64 @ 4`. Rejects null `cmd_ring_addr`.
+/// Clamps negative `amount` to `0` and clears `item_hash` when `amount == 0`.
+pub fn rt_inv_push_set_carried(
+    cmd_ring_addr: u64,
+    amount: i32,
+    item_hash: u64,
+) -> bool needs { sys.SysC } {
+    if cmd_ring_addr == 0u64 {
+        return false
+    }
+    let safe_amount: i32 = if amount < 0i32 { 0i32 } else { amount }
+    let safe_hash: u64 = if safe_amount == 0i32 { 0u64 } else { item_hash }
+    let payload: [u8; 12] = [0u8; 12]
+    wire.put_i32_le(mut payload, 0u64, safe_amount)
+    wire.put_u64_le(mut payload, 4u64, safe_hash)
+    raw_cmd_push(cmd_ring_addr, wire.CMD_SET_CARRIED, 0u16, payload)
+}
+
+/// Pushes a `wire.CMD_CONSUME_HELD` (`28`) record into the off-heap `CmdRing`.
+///
+/// Packed 8-byte little-endian payload: `count: i32 @ 0`, `hand: i32 @ 4`
+/// (`RT_INV_HAND_MAIN = 0` or `RT_INV_HAND_OFF = 1`). Rejects null `cmd_ring_addr`,
+/// `count <= 0`, or invalid `hand`.
+pub fn rt_inv_push_consume_held(
+    cmd_ring_addr: u64,
+    count: i32,
+    hand: i32,
+) -> bool needs { sys.SysC } {
+    if cmd_ring_addr == 0u64
+        || count <= 0i32
+        || (hand != RT_INV_HAND_MAIN && hand != RT_INV_HAND_OFF)
+    {
+        return false
+    }
+    let payload: [u8; 8] = [0u8; 8]
+    wire.put_i32_le(mut payload, 0u64, count)
+    wire.put_i32_le(mut payload, 4u64, hand)
+    raw_cmd_push(cmd_ring_addr, wire.CMD_CONSUME_HELD, 0u16, payload)
+}
+
+/// Pushes a `wire.CMD_DROP_ITEM` (`29`) record into the off-heap `CmdRing`.
+///
+/// Packed 12-byte little-endian payload matching `host/ContentBridge.java`:
+/// `amount: i32 @ 0`, `item_hash: u64 @ 4`. Rejects null `cmd_ring_addr`,
+/// `amount <= 0`, or `item_hash == 0`.
+pub fn rt_inv_push_drop_item(
+    cmd_ring_addr: u64,
+    amount: i32,
+    item_hash: u64,
+) -> bool needs { sys.SysC } {
+    if cmd_ring_addr == 0u64 || amount <= 0i32 || item_hash == 0u64 {
+        return false
+    }
+    let payload: [u8; 12] = [0u8; 12]
+    wire.put_i32_le(mut payload, 0u64, amount)
+    wire.put_u64_le(mut payload, 4u64, item_hash)
+    raw_cmd_push(cmd_ring_addr, wire.CMD_DROP_ITEM, 0u16, payload)
+}
+
+priv fn ib_snap_px(v: f32) -> f32 {
+    if !std.f32.is_finite(v) {
+        return 0.0f32
+    }
+    let r: f32 = std.f32.floor(v + 0.5f32)
+    if r == 0.0f32 { 0.0f32 } else { r }
+}
+
+priv fn ib_norm_uv_u16(texel: u32, dim: u32) -> u16 {
+    if dim == 0u32 {
+        return 0u16
+    }
+    let clamped: u64 = if texel > dim { dim.to_u64() } else { texel.to_u64() }
+    let d: u64 = dim.to_u64()
+    ((clamped * IB_UV_MAX + (d / 2u64)) / d).to_u16()
+}
+
+priv fn ib_item_slot_uv(slot_idx: u16, tex_w: i32, tex_h: i32) -> (u16, u16, u16, u16) {
+    let idx: u32 = (slot_idx % ui.ITEM_ATLAS_SLOTS).to_u32()
+    let col: u32 = idx % ui.ITEM_ATLAS_COLS
+    let row: u32 = idx / ui.ITEM_ATLAS_COLS
+    let dw: u32 = if tex_w > 0i32 { tex_w.to_u32() } else { ui.ITEM_ATLAS_DIM }
+    let dh: u32 = if tex_h > 0i32 { tex_h.to_u32() } else { ui.ITEM_ATLAS_DIM }
+    let x0: u32 = col * ui.ITEM_ICON_CELL
+    let y0: u32 = row * ui.ITEM_ICON_CELL
+    (
+        ib_norm_uv_u16(x0, dw),
+        ib_norm_uv_u16(y0, dh),
+        ib_norm_uv_u16(x0 + ui.ITEM_ICON_CELL, dw),
+        ib_norm_uv_u16(y0 + ui.ITEM_ICON_CELL, dh),
+    )
+}
+
+priv fn ib_record_missing_icon(mut ctx: ui.UiContext, item_key: u64) {
+    let i: u64 = 0u64
+    let n: u64 = ctx.missing_icons.len()
+    while i < n {
+        if ctx.missing_icons[i] == item_key {
+            return
+        }
+        i += 1u64
+    }
+    ctx.missing_icons.push(item_key)
+}
+
+priv fn ib_swatch_palette(item_key: u64) -> (u32, u32, u32) {
+    let bucket: u64 = (item_key ^ (item_key >> 17u64) ^ (item_key >> 33u64)) & 7u64
+    match bucket {
+        0u64 => (0x8B93A1FFu32, 0xB8C0CEFFu32, 0x5C6370FFu32),
+        1u64 => (0xB67252FFu32, 0xD89A7BFFu32, 0x7E4A33FFu32),
+        2u64 => (0xC9A24BFFu32, 0xE8C878FFu32, 0x8A6C2BFFu32),
+        3u64 => (0x6C9A6EFFu32, 0x96C298FFu32, 0x466A48FFu32),
+        4u64 => (0x5D9AA6FFu32, 0x8AC4D0FFu32, 0x3B6B75FFu32),
+        5u64 => (0x5B74A8FFu32, 0x88A0D0FFu32, 0x3A4E78FFu32),
+        6u64 => (0x8C6CA8FFu32, 0xB696D0FFu32, 0x5E4475FFu32),
+        _ => (0xB05E64FFu32, 0xD48A90FFu32, 0x7A3A3FFFu32),
+    }
+}
+
+priv fn ib_draw_fallback_swatch(mut ctx: ui.UiContext, ox: f32, oy: f32, item_key: u64) {
+    let (body, hi, lo): (u32, u32, u32) = ib_swatch_palette(item_key)
+    let sx: f32 = ox + IB_SWATCH_INSET_PX
+    let sy: f32 = oy + IB_SWATCH_INSET_PX
+    ui.rect_fill(mut ctx, marrow.rect(sx, sy, IB_SWATCH_SIZE_PX, IB_SWATCH_SIZE_PX), IB_COLOR_SWATCH_RIM, 0u8)
+    ui.rect_fill(mut ctx, marrow.rect(sx + 1.0f32, sy + 1.0f32, 10.0f32, 10.0f32), body, 0u8)
+    ui.rect_fill(mut ctx, marrow.rect(sx + 1.0f32, sy + 1.0f32, 10.0f32, 1.0f32), hi, 0u8)
+    ui.rect_fill(mut ctx, marrow.rect(sx + 1.0f32, sy + 2.0f32, 1.0f32, 9.0f32), hi, 0u8)
+    ui.rect_fill(mut ctx, marrow.rect(sx + 1.0f32, sy + 10.0f32, 10.0f32, 1.0f32), lo, 0u8)
+    ui.rect_fill(mut ctx, marrow.rect(sx + 10.0f32, sy + 1.0f32, 1.0f32, 9.0f32), lo, 0u8)
+    ui.rect_fill(mut ctx, marrow.rect(sx + 4.0f32, sy + 4.0f32, 4.0f32, 4.0f32), hi, 0u8)
+}
+
+/// Renders the cursor-carried item stack centered on the pointer in `ui.LAYER_TOOLTIP`.
+///
+/// No-ops when `carried.amount <= 0`, `carried.item_key == 0`, or the pointer position
+/// is non-finite. Otherwise pushes `ui.LAYER_TOOLTIP` (unclipped above container UI),
+/// draws the integer-snapped `16x16` icon at `(ctx.mouse_x - 8, ctx.mouse_y - 8)` from
+/// `ctx.icon_slots` (or a crisp beveled `12x12` pixel swatch when missing), stamps the
+/// exact Minecraft stack count badge when `carried.amount > 1`, and pops the layer.
+pub fn rt_inv_draw_carried_cursor(mut ctx: ui.UiContext, carried: RtInvSlot) {
+    if carried.amount <= 0i32
+        || carried.item_key == 0u64
+        || !std.f32.is_finite(ctx.mouse_x)
+        || !std.f32.is_finite(ctx.mouse_y)
+    {
+        return
+    }
+    let ox: f32 = ib_snap_px(ctx.mouse_x - IB_CURSOR_HALF_PX)
+    let oy: f32 = ib_snap_px(ctx.mouse_y - IB_CURSOR_HALF_PX)
+    ui.push_layer(mut ctx, ui.LAYER_TOOLTIP)
+    match ctx.icon_slots.lookup(carried.item_key) {
+        .Some(slot_idx) => {
+            let uv: (u16, u16, u16, u16) = ib_item_slot_uv(slot_idx, ctx.item_tex_w, ctx.item_tex_h)
+            ui.surface(
+                mut ctx,
+                marrow.rect(ox, oy, IB_CURSOR_ICON_PX, IB_CURSOR_ICON_PX),
+                marrow.SurfaceStyle {
+                    mode: marrow.SURF_ITEM_ICON,
+                    rgba0: IB_COLOR_WHITE,
+                    rgba1: 0u32,
+                    radius_px: 0u8,
+                    border_half_px: 0u8,
+                    uv: uv,
+                    aux: (0u8, 0u8, 0u8, 0u8),
+                    flags: 0u8,
+                },
+            )
+        },
+        .None => {
+            ib_record_missing_icon(mut ctx, carried.item_key)
+            ib_draw_fallback_swatch(mut ctx, ox, oy, carried.item_key)
+        },
+    }
+    if carried.amount > 1i32 {
+        let badge: str = "${carried.amount}"
+        let bw: f32 = ui.measure_text_ctx(ctx, badge, 1.0f32)
+        let bx: f32 = ib_snap_px(ox + 19.0f32 - 2.0f32 - bw)
+        let by: f32 = ib_snap_px(oy + 9.0f32)
+        ui.draw_text_shadow(mut ctx, badge, bx, by, 1.0f32, IB_COLOR_WHITE)
+    }
+    ui.pop_layer(mut ctx)
+}

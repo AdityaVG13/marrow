@@ -10,6 +10,15 @@ function fmtRatio(v: number): string {
   return `${v.toFixed(2)}×`;
 }
 
+const PACK_DISPLAY_NAMES: Record<string, string> = {
+  BSL: "BSL Shaders",
+  Solas: "Solas Shader",
+};
+
+function displayPackName(pack: string): string {
+  return PACK_DISPLAY_NAMES[pack] ?? pack;
+}
+
 export function BenchPanel() {
   const [groupId, setGroupId] = useState(FPS_GROUPS[0].id);
   const [selectedPack, setSelectedPack] = useState("Complementary Reimagined");
@@ -59,7 +68,7 @@ export function BenchPanel() {
               </div>
 
               <div className="bench-hero-pack">
-                <strong className="bench-pack-title">{activeRow.pack}</strong>
+                <strong className="bench-pack-title">{displayPackName(activeRow.pack)}</strong>
                 <p className="bench-fps-line tnum">
                   <span className="is-strong">{fmtFps(activeRow.marrow)} FPS</span>
                   <span className="bench-fps-sep">vs</span>
@@ -126,7 +135,7 @@ export function BenchPanel() {
                   >
                     <div className="bench-bar-head">
                       <span className="bench-bar-name">
-                        {row.pack}
+                        {displayPackName(row.pack)}
                         {row.caveat && <span className="bench-bar-sub">2560×1664</span>}
                       </span>
                       <span className="bench-bar-vals tnum">
@@ -235,43 +244,6 @@ export function BenchPanel() {
           </div>
 
           <p className="bench-card-foot">Apple M4 MacBook Air · Prior Bloodstream 1.21.1 baseline</p>
-        </article>
-
-        <article className="bench-card">
-          <span className="bench-kicker">Live reload on save</span>
-          <div className="bench-stat bench-stat-tight tnum">
-            <span>292</span>
-            <span className="bench-stat-unit">ms</span>
-          </div>
-          <p className="bench-card-desc">
-            Built straight into Marrow. Fabric and NeoForge rely on IDE hotswapping and manual reloads.
-          </p>
-
-          <dl className="bench-viz bench-kv">
-            <div className="bench-kv-row">
-              <dt>
-                <span className="is-strong">Marrow</span>
-                <span className="bench-mini-meta">marrow dev</span>
-              </dt>
-              <dd className="is-ok tnum">Native · 292 ms</dd>
-            </div>
-            <div className="bench-kv-row">
-              <dt>
-                <span>Fabric</span>
-                <span className="bench-mini-meta">IDE hotswap</span>
-              </dt>
-              <dd className="is-muted">Not built in</dd>
-            </div>
-            <div className="bench-kv-row">
-              <dt>
-                <span>NeoForge</span>
-                <span className="bench-mini-meta">IDE hotswap</span>
-              </dt>
-              <dd className="is-muted">Not built in</dd>
-            </div>
-          </dl>
-
-          <p className="bench-card-foot">Windows x64 · No debugger or restart · Measured on Marrow</p>
         </article>
       </div>
 

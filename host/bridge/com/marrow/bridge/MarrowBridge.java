@@ -42,6 +42,7 @@ public final class MarrowBridge {
         default void initBlockState(Object builder, int tag) {}
         default Object interactionResult(int code, int tag) { return null; }
         default int onBlockUse(int defId, Object state, Object level, Object pos, Object player, Object hit, int tag) { return 0; }
+        default int onBlockInteract(int defId, Object stack, Object state, Object level, Object pos, Object player, Object hand, Object hit, int tag) { return 0; }
         default void onBlockPlace(int defId, Object state, Object level, Object pos, Object placer, Object stack, int tag) {}
         default void onBlockBreak(int defId, Object state, Object level, Object pos, boolean moved, int tag) {}
         default double[] getBlockShapeBox(int defId) { return null; }
@@ -95,6 +96,11 @@ public final class MarrowBridge {
         if ((activeHooksMask & (1L << 22)) == 0L) return 0;
         Dispatcher d = dispatcher; if (d == null) return 0;
         try { return d.onBlockUse(defId, state, level, pos, player, hit, tag); } catch (Throwable t) { logOnce(t); return 0; }
+    }
+    public static int onBlockInteract(int defId, Object stack, Object state, Object level, Object pos, Object player, Object hand, Object hit, int tag) {
+        if ((activeHooksMask & (1L << 22)) == 0L) return 0;
+        Dispatcher d = dispatcher; if (d == null) return 0;
+        try { return d.onBlockInteract(defId, stack, state, level, pos, player, hand, hit, tag); } catch (Throwable t) { logOnce(t); return 0; }
     }
     public static void onBlockPlace(int defId, Object state, Object level, Object pos, Object placer, Object stack, int tag) {
         if ((activeHooksMask & (1L << 20)) == 0L) return;

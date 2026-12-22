@@ -49,6 +49,7 @@ public final class HostSelfTest {
             testRealDllFfmCriticalFalse();
             testHostBlockAudit(tmp);
             testMcAssetStreaming(tmp);
+            testPlayableInvAndInteract(tmp);
             System.out.println("[HostSelfTest] ALL " + passed + " CHECKS PASSED");
         } finally {
             try (var s = Files.walk(tmp)) {
@@ -196,11 +197,14 @@ public final class HostSelfTest {
         check((rt.eventRing.address() & 127L) == 0L, "EventRing 128B aligned");
         check((rt.cmdRing.address() & 127L) == 0L, "CmdRing 128B aligned");
         check((rt.packetArena.address() & 127L) == 0L, "PacketArena 128B aligned");
+        check(rt.playerInv.byteSize() == 1008L && rt.playerInv.address() != 0L && (rt.playerInv.address() & 127L) == 0L, "PlayerInv 1008B 128B aligned");
         eq(rt.frame.get(INT_LE, OFF_MAGIC), MAGIC, "frame magic written");
         eq(rt.frame.get(INT_LE, OFF_ABI_VERSION), ABI_VERSION, "frame abi_version written");
         eq(rt.frame.get(LONG_LE, OFF_EVENT_RING_ADDR), rt.eventRing.address(), "event_ring_addr written");
         eq(rt.frame.get(LONG_LE, OFF_CMD_RING_ADDR), rt.cmdRing.address(), "cmd_ring_addr written");
         eq(rt.frame.get(LONG_LE, OFF_PACKET_ARENA_ADDR), rt.packetArena.address(), "packet_arena_addr written");
+        eq(rt.frame.get(LONG_LE, OFF_PLAYER_INV_ADDR), rt.playerInv.address(), "player_inv_addr written");
+        eq(rt.frame.get(INT_LE, OFF_PLAYER_INV_GEN), 0, "player_inv_gen starts 0");
         check(rt.frame.get(FLOAT_LE, OFF_OUT_FOV_SCALE) == 1.0f, "out_fov_scale defaults to 1.0f");
 
         check(rt.pushEvent(EV_KEY, 2, 66, 1, 0), "pushEvent succeeds");
@@ -467,6 +471,7 @@ public final class HostSelfTest {
             {0x080, 32}, {0x0A0, 4}, {0x0A4, 4}, {HF_ITEM_SHEET_TEX, 4}, {HF_ITEM_SHEET_GEN, 4},
             {HF_LIGHTMAP_TEX_ID, 4}, {HF_TERRAIN_ATLAS_TEX, 4}, {HF_MC_CONTAINER_RECT, 16},
             {HF_MAIN_CHUNK_BUF_ADDR, 8}, {HF_BAKE_ICON_COUNT, 2}, {HF_BAKE_ICON_CAP, 2}, {HF_CFG_GENERATION, 4},
+            {HF_HELD_ITEM_HASH, 8}, {HF_HELD_ITEM_COUNT, 4}, {HF_CLICKED_FACE, 4}, {HF_PLAYER_INV_ADDR, 8}, {HF_PLAYER_INV_GEN, 4}, {HF_INTERACT_FLAGS, 4},
             {0x100, 224}, {HF_LOCAL_PLAYER_ENTITY, 8}, {HF_TARGET_ENTITY_ID, 8},
             {HF_TARGET_BLOCK_FACE, 1}, {HF_KEY_MODS_MASK, 1}, {HF_PERM_LEVEL, 1},
             {0x200, 352}, {0x360, 40}, {HF_OUT_MOVE_BLOCK, 40}, {HF_OUT_BREAK_SPEED, 4},
@@ -516,7 +521,26 @@ public final class HostSelfTest {
                 if (f.getType() == int.class) { eq(Integer.toUnsignedLong(f.getInt(null)), wv, "wire parity " + f.getName()); matched++; }
                 else if (f.getType() == long.class) { eq(f.getLong(null), wv, "wire parity " + f.getName()); matched++; }
             }
-            check(matched >= 140, "wire parity checked >= 140 constants (got " + matched + ")");
+            check(matched >= 158, "wire parity checked >= 158 constants (got " + matched + ")");
+            Object[][] playable = {
+                {"HF_HELD_ITEM_HASH", OFF_HELD_ITEM_HASH, 0x0D8L}, {"HF_HELD_ITEM_COUNT", OFF_HELD_ITEM_COUNT, 0x0E0L},
+                {"HF_CLICKED_FACE", OFF_CLICKED_FACE, 0x0E4L}, {"HF_PLAYER_INV_ADDR", OFF_PLAYER_INV_ADDR, 0x0E8L},
+                {"HF_PLAYER_INV_GEN", OFF_PLAYER_INV_GEN, 0x0F0L}, {"HF_INTERACT_FLAGS", OFF_INTERACT_FLAGS, 0x0F4L},
+                {"OUT_CANCEL_INTERACT", (long) OUT_CANCEL_INTERACT, 1L << 11},
+                {"CMD_SET_PLAYER_SLOT", (long) CMD_SET_PLAYER_SLOT, 26L}, {"CMD_SET_CARRIED", (long) CMD_SET_CARRIED, 27L},
+                {"CMD_CONSUME_HELD", (long) CMD_CONSUME_HELD, 28L}, {"CMD_DROP_ITEM", (long) CMD_DROP_ITEM, 29L},
+                {"CMD_SPAWN_WORLD_ITEM", (long) CMD_SPAWN_WORLD_ITEM, 30L}, {"CMD_MARK_SECTION_DIRTY", (long) CMD_MARK_SECTION_DIRTY, 31L},
+                {"HOOK_VESSEL_TERRAIN_REBUILD", HOOK_VESSEL_TERRAIN_REBUILD, 1L << 40}, {"HOOK_VESSEL_TERRAIN_DRAW", HOOK_VESSEL_TERRAIN_DRAW, 1L << 41},
+                {"HOOK_VESSEL_ENTITY_CULL", HOOK_VESSEL_ENTITY_CULL, 1L << 42}, {"HOOK_VESSEL_HUD_CACHE", HOOK_VESSEL_HUD_CACHE, 1L << 43},
+                {"HOOK_VESSEL_STATE_DEDUP", HOOK_VESSEL_STATE_DEDUP, 1L << 44}
+            };
+            eq(playable.length, 18, "all 18 playable+Vessel constants listed");
+            for (Object[] row : playable) {
+                String nm = (String) row[0]; long hv = (Long) row[1], exp = (Long) row[2];
+                eq(hv, exp, "HostAbi." + nm);
+                Long wv = wireVals.get(nm); check(wv != null && wv == exp, "wire/lib.blood." + nm);
+            }
+            eq(PLAYER_INV_SLOTS, 42, "PLAYER_INV_SLOTS"); eq(PLAYER_INV_STRIDE, 24L, "PLAYER_INV_STRIDE"); eq(PLAYER_INV_BYTES, 1008L, "PLAYER_INV_BYTES");
         }
     }
 
@@ -1138,6 +1162,7 @@ public final class HostSelfTest {
             check(hasMethod(pbm, is121 ? "a" : "getShape", is121 ? "(Ldtc;Ldcc;Ljd;Lexh;)Lexv;" : "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/BlockGetter;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/phys/shapes/CollisionContext;)Lnet/minecraft/world/phys/shapes/VoxelShape;"), "MarrowProxyBlock has getShape " + is121);
             check(hasMethod(pbm, is121 ? "b" : "getCollisionShape", is121 ? "(Ldtc;Ldcc;Ljd;Lexh;)Lexv;" : "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/BlockGetter;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/phys/shapes/CollisionContext;)Lnet/minecraft/world/phys/shapes/VoxelShape;"), "MarrowProxyBlock has getCollisionShape " + is121);
             check(hasMethod(pbm, is121 ? "a" : "useWithoutItem", is121 ? "(Ldtc;Ldcw;Ljd;Lcmx;Lewy;)Lbqr;" : "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/phys/BlockHitResult;)Lnet/minecraft/world/InteractionResult;"), "MarrowProxyBlock has useWithoutItem " + is121);
+            check(hasMethod(pbm, is121 ? "a" : "useItemOn", is121 ? "(Lcuq;Ldtc;Ldcw;Ljd;Lcmx;Lbqq;Lewy;)Lbqt;" : "(Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/InteractionHand;Lnet/minecraft/world/phys/BlockHitResult;)Lnet/minecraft/world/InteractionResult;"), "MarrowProxyBlock has useItemOn " + is121);
             check(hasMethod(pbm, is121 ? "a" : "setPlacedBy", is121 ? "(Ldcw;Ljd;Ldtc;Lbtn;Lcuq;)V" : "(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/entity/LivingEntity;Lnet/minecraft/world/item/ItemStack;)V"), "MarrowProxyBlock has setPlacedBy " + is121);
             check(hasMethod(pbm, is121 ? "a" : "affectNeighborsAfterRemoval", is121 ? "(Ldtc;Ldcw;Ljd;Ldtc;Z)V" : "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/core/BlockPos;Z)V"), "MarrowProxyBlock has remove hook " + is121);
             check(verifyWithDummyHierarchy(ContentBridge.generateProxyItem(is121)), "MarrowProxyItem verified " + is121);
@@ -1168,6 +1193,7 @@ public final class HostSelfTest {
             @Override public void onNetC2S(Object p) {}
             @Override public int onBlockEvent(int k, Object a, Object b, Object c, Object d, int t) { hits[0]++; return OUT_CANCEL_EVENT; }
             @Override public int onBlockUse(int id, Object s, Object l, Object p, Object pl, Object h, int t) { hits[0]++; return OUT_CANCEL_EVENT; }
+            @Override public int onBlockInteract(int id, Object k, Object s, Object l, Object p, Object pl, Object hn, Object h, int t) { hits[0]++; return OUT_CANCEL_INTERACT; }
             @Override public void onBlockPlace(int id, Object s, Object l, Object p, Object pl, Object st, int t) { hits[0]++; }
             @Override public void onBlockBreak(int id, Object s, Object l, Object p, boolean m, int t) { hits[0]++; }
             @Override public void onChunkEvent(int k, Object l, Object cp, int t) { hits[0]++; }
@@ -1184,6 +1210,7 @@ public final class HostSelfTest {
         MarrowBridge.activeHooksMask = 0L;
         eq(MarrowBridge.onBlockEvent(EV_BLOCK_BREAK, null, null, null, null, MC_26_1_2), 0, "block break gated");
         eq(MarrowBridge.onBlockUse(0, null, null, null, null, null, MC_26_1_2), 0, "onBlockUse gated");
+        eq(MarrowBridge.onBlockInteract(0, null, null, null, null, null, null, null, MC_26_1_2), 0, "onBlockInteract gated");
         MarrowBridge.onBlockPlace(0, null, null, null, null, null, MC_26_1_2);
         MarrowBridge.onBlockBreak(0, null, null, null, false, MC_26_1_2);
         MarrowBridge.onChunkEvent(EV_CHUNK_LOAD, null, null, MC_26_1_2);
@@ -1206,7 +1233,8 @@ public final class HostSelfTest {
         eq(MarrowBridge.onBlockUse(1, null, null, null, null, null, MC_26_1_2), OUT_CANCEL_EVENT, "onBlockUse fires");
         MarrowBridge.onBlockPlace(1, null, null, null, null, null, MC_26_1_2);
         MarrowBridge.onBlockBreak(1, null, null, null, false, MC_26_1_2);
-        eq(hits[0], 10, "onBlockUse/Place/Break all fired");
+        eq(MarrowBridge.onBlockInteract(1, null, null, null, null, null, null, null, MC_26_1_2), OUT_CANCEL_INTERACT, "onBlockInteract fires");
+        eq(hits[0], 11, "onBlockUse/Interact/Place/Break all fired");
         MarrowBridge.clearBlockShapes();
         check(Arrays.equals(MarrowBridge.getBlockShapeBox(99), new double[] { 0, 0, 0, 16, 16, 16 }), "default full cube shape box");
         MarrowBridge.registerBlockShape(99, 1, 2, 3, 13, 14, 15);
@@ -1319,6 +1347,17 @@ public final class HostSelfTest {
                 checkJarMethod(jf, cf, "cuq", "c", "(Lcuq;Lcuq;)Z");
                 check(jf.getJarEntry("net/minecraft/world/item/equipment/Equippable.class") == null, "1.21.1 has no Equippable");
                 checkJarField(jf, cf, "csf", "b", "Lcsf$a;");
+                checkJarMethod(jf, cf, "dtb", "a", "(Lcuq;Ldtc;Ldcw;Ljd;Lcmx;Lbqq;Lewy;)Lbqt;");
+                checkJarField(jf, cf, "bqt", "a", "Lbqt;"); checkJarField(jf, cf, "bqt", "d", "Lbqt;");
+                checkJarField(jf, cf, "bqr", "a", "Lbqr;"); checkJarMethod(jf, cf, "ji", "d", "()I");
+                checkJarMethod(jf, cf, "bsr", "bW", "()Z"); checkJarMethod(jf, cf, "btn", "eT", "()Lcuq;"); checkJarMethod(jf, cf, "btn", "eU", "()Lcuq;");
+                checkJarMethod(jf, cf, "cmx", "fL", "()Z"); checkJarMethod(jf, cf, "cmx", "f", "()Z"); checkJarMethod(jf, cf, "cmx", "a", "(Lcuq;Z)Lcjh;");
+                checkJarField(jf, cf, "cmx", "cc", "Lcqw;"); checkJarField(jf, cf, "cmx", "cd", "Lcpu;");
+                checkJarMethod(jf, cf, "cpu", "g", "()Lcuq;"); checkJarMethod(jf, cf, "cpu", "b", "(Lcuq;)V"); checkJarMethod(jf, cf, "cpu", "d", "()V");
+                checkJarField(jf, cf, "cuq", "l", "Lcuq;"); checkJarMethod(jf, cf, "cuq", "j", "()I"); checkJarMethod(jf, cf, "cuq", "h", "(I)V"); checkJarMethod(jf, cf, "cuq", "d", "()Lkn;");
+                checkJarField(jf, cf, "kn", "a", "Lkn;"); checkJarMethod(jf, cf, "kn", "d", "()Z");
+                checkJarMethod(jf, cf, "cjh", "<init>", "(Ldcw;DDDLcuq;)V"); checkJarMethod(jf, cf, "cjh", "b", "(I)V");
+                checkJarMethod(jf, cf, "aqu", "b", "(Lbsr;)Z"); checkJarMethod(jf, cf, "gex", "b", "(III)V");
             } else {
                 check(jf.getJarEntry("net/minecraft/client/renderer/ItemBlockRenderTypes.class") == null, "26.1.2 removed ItemBlockRenderTypes");
                 byte[] scOut = tr.transform(null, ucl, "net/minecraft/client/renderer/chunk/SectionCompiler", null, null,
@@ -1353,6 +1392,31 @@ public final class HostSelfTest {
                     checkJarField(jf, cf, "net/minecraft/world/entity/EquipmentSlot", fn, "Lnet/minecraft/world/entity/EquipmentSlot;");
                 checkJarMethod(jf, cf, "net/minecraft/resources/Identifier", "fromNamespaceAndPath", "(Ljava/lang/String;Ljava/lang/String;)Lnet/minecraft/resources/Identifier;");
                 checkJarMethod(jf, cf, "net/minecraft/resources/ResourceKey", "create", "(Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/resources/Identifier;)Lnet/minecraft/resources/ResourceKey;");
+                checkJarMethod(jf, cf, "net/minecraft/world/level/block/state/BlockBehaviour", "useItemOn", "(Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/InteractionHand;Lnet/minecraft/world/phys/BlockHitResult;)Lnet/minecraft/world/InteractionResult;");
+                checkJarField(jf, cf, "net/minecraft/world/InteractionResult", "SUCCESS", "Lnet/minecraft/world/InteractionResult$Success;");
+                checkJarField(jf, cf, "net/minecraft/world/InteractionResult", "TRY_WITH_EMPTY_HAND", "Lnet/minecraft/world/InteractionResult$TryEmptyHandInteraction;");
+                checkJarMethod(jf, cf, "net/minecraft/core/Direction", "get3DDataValue", "()I");
+                checkJarMethod(jf, cf, "net/minecraft/world/entity/Entity", "isShiftKeyDown", "()Z");
+                checkJarMethod(jf, cf, "net/minecraft/world/entity/LivingEntity", "getMainHandItem", "()Lnet/minecraft/world/item/ItemStack;");
+                checkJarMethod(jf, cf, "net/minecraft/world/entity/LivingEntity", "getOffhandItem", "()Lnet/minecraft/world/item/ItemStack;");
+                checkJarMethod(jf, cf, "net/minecraft/world/entity/player/Player", "hasInfiniteMaterials", "()Z");
+                checkJarMethod(jf, cf, "net/minecraft/world/entity/player/Player", "isCreative", "()Z");
+                checkJarMethod(jf, cf, "net/minecraft/world/entity/player/Player", "drop", "(Lnet/minecraft/world/item/ItemStack;Z)Lnet/minecraft/world/entity/item/ItemEntity;");
+                checkJarField(jf, cf, "net/minecraft/world/entity/player/Player", "inventoryMenu", "Lnet/minecraft/world/inventory/InventoryMenu;");
+                checkJarField(jf, cf, "net/minecraft/world/entity/player/Player", "containerMenu", "Lnet/minecraft/world/inventory/AbstractContainerMenu;");
+                checkJarMethod(jf, cf, "net/minecraft/world/inventory/AbstractContainerMenu", "getCarried", "()Lnet/minecraft/world/item/ItemStack;");
+                checkJarMethod(jf, cf, "net/minecraft/world/inventory/AbstractContainerMenu", "setCarried", "(Lnet/minecraft/world/item/ItemStack;)V");
+                checkJarMethod(jf, cf, "net/minecraft/world/inventory/AbstractContainerMenu", "broadcastChanges", "()V");
+                checkJarField(jf, cf, "net/minecraft/world/item/ItemStack", "EMPTY", "Lnet/minecraft/world/item/ItemStack;");
+                checkJarMethod(jf, cf, "net/minecraft/world/item/ItemInstance", "getMaxStackSize", "()I");
+                checkJarMethod(jf, cf, "net/minecraft/world/item/ItemStack", "shrink", "(I)V");
+                checkJarMethod(jf, cf, "net/minecraft/world/item/ItemStack", "getComponentsPatch", "()Lnet/minecraft/core/component/DataComponentPatch;");
+                checkJarField(jf, cf, "net/minecraft/core/component/DataComponentPatch", "EMPTY", "Lnet/minecraft/core/component/DataComponentPatch;");
+                checkJarMethod(jf, cf, "net/minecraft/core/component/DataComponentPatch", "isEmpty", "()Z");
+                checkJarMethod(jf, cf, "net/minecraft/world/entity/item/ItemEntity", "<init>", "(Lnet/minecraft/world/level/Level;DDDLnet/minecraft/world/item/ItemStack;)V");
+                checkJarMethod(jf, cf, "net/minecraft/world/entity/item/ItemEntity", "setPickUpDelay", "(I)V");
+                checkJarMethod(jf, cf, "net/minecraft/server/level/ServerLevel", "addFreshEntity", "(Lnet/minecraft/world/entity/Entity;)Z");
+                checkJarMethod(jf, cf, "net/minecraft/client/renderer/LevelRenderer", "setSectionDirty", "(III)V");
             }
         }
     }
@@ -2823,6 +2887,342 @@ public final class HostSelfTest {
         cfgs.clear(); mmaps.clear(); fClot.setBoolean(rt, false);
         eq(rt.mountClots(String.join(sep, files18)), 16, "mountClots caps 18 files at 16 slots");
         check("clot_path.15".equals(cfgs.get(15)[1]) && mmaps.get(15).startsWith("15="), "last mounted slot is 15");
+    }
+    private static byte[] leBytes(Object... vals) {
+        int n = 0;
+        for (Object v : vals) n += (v instanceof Long || v instanceof Double) ? 8 : 4;
+        var bb = java.nio.ByteBuffer.allocate(n).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        for (Object v : vals) {
+            if (v instanceof Integer i) bb.putInt(i);
+            else if (v instanceof Long l) bb.putLong(l);
+            else if (v instanceof Double d) bb.putDouble(d);
+        }
+        return bb.array();
+    }
+
+    private static void testPlayableInvAndInteract(Path tmp) throws Throwable {
+        runPlayableSuite(tmp, false);
+        runPlayableSuite(tmp, true);
+    }
+
+    private static void runPlayableSuite(Path tmp, boolean is121) throws Throwable {
+        int tag = is121 ? MC_1_21_1 : MC_26_1_2;
+        String pfx = is121 ? "121 " : "26 ";
+        Map<String, String> s = new LinkedHashMap<>();
+        if (!is121) {
+            s.put("net/minecraft/resources/Identifier.java", "package net.minecraft.resources; public record Identifier(String ns, String path) { public static Identifier parse(String s) { int i = s.indexOf(':'); return i < 0 ? new Identifier(\"minecraft\", s) : new Identifier(s.substring(0, i), s.substring(i + 1)); } public static Identifier tryParse(String s) { return parse(s); } @Override public String toString() { return ns + ':' + path; } }");
+            s.put("net/minecraft/resources/ResourceKey.java", "package net.minecraft.resources; public record ResourceKey<T>(Identifier id) { public Identifier identifier() { return id; } }");
+            s.put("net/minecraft/core/BlockPos.java", "package net.minecraft.core; public record BlockPos(int x, int y, int z) { public long asLong() { return ((x & 0x3FFFFFFL) << 38) | ((z & 0x3FFFFFFL) << 12) | (y & 0xFFFL); } }");
+            s.put("net/minecraft/core/Direction.java", "package net.minecraft.core; public enum Direction { DOWN(0), UP(1), NORTH(2), SOUTH(3), WEST(4), EAST(5); final int d; Direction(int d) { this.d = d; } public int get3DDataValue() { return d; } }");
+            s.put("net/minecraft/core/Registry.java", "package net.minecraft.core; public interface Registry<T> extends Iterable<T> { net.minecraft.resources.Identifier getKey(T v); }");
+            s.put("net/minecraft/core/component/DataComponentPatch.java", "package net.minecraft.core.component; public final class DataComponentPatch { public static final DataComponentPatch EMPTY = new DataComponentPatch(0); final int tag; public DataComponentPatch(int t) { tag = t; } public boolean isEmpty() { return tag == 0; } @Override public int hashCode() { return tag; } }");
+            s.put("net/minecraft/world/level/ItemLike.java", "package net.minecraft.world.level; public interface ItemLike {}");
+            s.put("net/minecraft/world/item/Item.java", "package net.minecraft.world.item; public class Item implements net.minecraft.world.level.ItemLike { public final String id; public final int max; public Item(String id, int max) { this.id = id; this.max = max; } }");
+            s.put("net/minecraft/world/item/ItemStack.java", "package net.minecraft.world.item; import net.minecraft.core.component.DataComponentPatch; import net.minecraft.world.level.ItemLike; public final class ItemStack { public static final ItemStack EMPTY = new ItemStack(); public final Item item; public int count; public DataComponentPatch patch = DataComponentPatch.EMPTY; private ItemStack() { item = null; count = 0; } public ItemStack(ItemLike il, int c) { item = (Item) il; count = c; } public boolean isEmpty() { return this == EMPTY || item == null || \"minecraft:air\".equals(item.id) || count <= 0; } public Item getItem() { return item; } public int getCount() { return count; } public int getMaxStackSize() { return item == null ? 0 : item.max; } public void shrink(int n) { count = Math.max(0, count - n); } public DataComponentPatch getComponentsPatch() { return patch; } }");
+            s.put("net/minecraft/core/registries/BuiltInRegistries.java", "package net.minecraft.core.registries; import java.util.*; import net.minecraft.core.Registry; import net.minecraft.resources.Identifier; import net.minecraft.world.item.Item; public class BuiltInRegistries { public static final class Reg<T> implements Registry<T> { public final List<T> vals = new ArrayList<>(); public final Map<Object, Identifier> rev = new IdentityHashMap<>(); public void add(String id, T v) { vals.add(v); rev.put(v, Identifier.parse(id)); } public Identifier getKey(T v) { return rev.get(v); } public Iterator<T> iterator() { return vals.iterator(); } } public static final Reg<Item> ITEM = new Reg<>(); public static final Item AIR = new Item(\"minecraft:air\", 64), DIAMOND = new Item(\"minecraft:diamond\", 64), PEARL = new Item(\"minecraft:ender_pearl\", 16), CONDUIT = new Item(\"enderio:conduit\", 64); static { ITEM.add(\"minecraft:air\", AIR); ITEM.add(\"minecraft:diamond\", DIAMOND); ITEM.add(\"minecraft:ender_pearl\", PEARL); ITEM.add(\"enderio:conduit\", CONDUIT); } }");
+            s.put("net/minecraft/world/InteractionHand.java", "package net.minecraft.world; public enum InteractionHand { MAIN_HAND, OFF_HAND }");
+            s.put("net/minecraft/world/InteractionResult.java", "package net.minecraft.world; public interface InteractionResult { final class Success implements InteractionResult {} final class Fail implements InteractionResult {} final class Pass implements InteractionResult {} final class TryEmpty implements InteractionResult {} Success SUCCESS = new Success(); Success CONSUME = new Success(); Fail FAIL = new Fail(); Pass PASS = new Pass(); TryEmpty TRY_WITH_EMPTY_HAND = new TryEmpty(); }");
+            s.put("net/minecraft/world/phys/BlockHitResult.java", "package net.minecraft.world.phys; import net.minecraft.core.*; public record BlockHitResult(BlockPos pos, Direction dir) { public BlockPos getBlockPos() { return pos; } public Direction getDirection() { return dir; } }");
+            s.put("net/minecraft/world/phys/shapes/VoxelShape.java", "package net.minecraft.world.phys.shapes; public class VoxelShape {}");
+            s.put("net/minecraft/world/phys/shapes/CollisionContext.java", "package net.minecraft.world.phys.shapes; public interface CollisionContext {}");
+            s.put("net/minecraft/world/level/BlockGetter.java", "package net.minecraft.world.level; public interface BlockGetter {}");
+            s.put("net/minecraft/world/level/LevelAccessor.java", "package net.minecraft.world.level; public interface LevelAccessor {}");
+            s.put("net/minecraft/world/WorldlyContainer.java", "package net.minecraft.world; public interface WorldlyContainer {}");
+            s.put("net/minecraft/world/WorldlyContainerHolder.java", "package net.minecraft.world; import net.minecraft.core.BlockPos; import net.minecraft.world.level.LevelAccessor; import net.minecraft.world.level.block.state.BlockState; public interface WorldlyContainerHolder { WorldlyContainer getContainer(BlockState s, LevelAccessor l, BlockPos p); }");
+            s.put("net/minecraft/world/level/block/state/BlockBehaviour.java", "package net.minecraft.world.level.block.state; public class BlockBehaviour { public static class Properties {} }");
+            s.put("net/minecraft/world/level/block/state/BlockState.java", "package net.minecraft.world.level.block.state; public class BlockState {}");
+            s.put("net/minecraft/world/level/block/state/StateDefinition.java", "package net.minecraft.world.level.block.state; public class StateDefinition<O, S> { public static class Builder<O, S> {} }");
+            s.put("net/minecraft/world/entity/Entity.java", "package net.minecraft.world.entity; public class Entity { public int id = 7; public boolean shift; public int getId() { return id; } public boolean isShiftKeyDown() { return shift; } }");
+            s.put("net/minecraft/world/entity/LivingEntity.java", "package net.minecraft.world.entity; import net.minecraft.world.item.ItemStack; public class LivingEntity extends Entity { public ItemStack main = ItemStack.EMPTY, off = ItemStack.EMPTY; public ItemStack getMainHandItem() { return main; } public ItemStack getOffhandItem() { return off; } }");
+            s.put("net/minecraft/world/entity/item/ItemEntity.java", "package net.minecraft.world.entity.item; import net.minecraft.world.entity.Entity; import net.minecraft.world.item.ItemStack; import net.minecraft.world.level.Level; public class ItemEntity extends Entity { public final double x, y, z; public final ItemStack stack; public int delay = -1; public ItemEntity(Level l, double x, double y, double z, ItemStack s) { this.x = x; this.y = y; this.z = z; this.stack = s; } public void setPickUpDelay(int d) { delay = d; } }");
+            s.put("net/minecraft/world/level/Level.java", "package net.minecraft.world.level; import java.util.*; import net.minecraft.resources.*; import net.minecraft.world.entity.Entity; public class Level { public final List<Entity> spawned = new ArrayList<>(); public ResourceKey<Level> dimension() { return new ResourceKey<>(Identifier.parse(\"minecraft:overworld\")); } public boolean addFreshEntity(Entity e) { spawned.add(e); return true; } }");
+            s.put("net/minecraft/server/level/ServerLevel.java", "package net.minecraft.server.level; public class ServerLevel extends net.minecraft.world.level.Level {}");
+            s.put("net/minecraft/world/level/block/Block.java", "package net.minecraft.world.level.block; import net.minecraft.core.*; import net.minecraft.server.level.ServerLevel; import net.minecraft.world.*; import net.minecraft.world.entity.LivingEntity; import net.minecraft.world.entity.player.Player; import net.minecraft.world.item.ItemStack; import net.minecraft.world.level.*; import net.minecraft.world.level.block.state.*; import net.minecraft.world.phys.BlockHitResult; import net.minecraft.world.phys.shapes.*; public class Block { public Block(BlockBehaviour.Properties p) {} public static VoxelShape box(double a, double b, double c, double d, double e, double f) { return new VoxelShape(); } protected InteractionResult useWithoutItem(BlockState s, Level l, BlockPos p, Player pl, BlockHitResult h) { return InteractionResult.PASS; } protected InteractionResult useItemOn(ItemStack k, BlockState s, Level l, BlockPos p, Player pl, InteractionHand hn, BlockHitResult h) { return InteractionResult.TRY_WITH_EMPTY_HAND; } public void setPlacedBy(Level l, BlockPos p, BlockState s, LivingEntity e, ItemStack i) {} protected void affectNeighborsAfterRemoval(BlockState s, ServerLevel l, BlockPos p, boolean m) {} protected void createBlockStateDefinition(StateDefinition.Builder<Block, BlockState> b) {} public InteractionResult probeUse(BlockState s, Level l, BlockPos p, Player pl, BlockHitResult h) { return useWithoutItem(s, l, p, pl, h); } public InteractionResult probeUseItem(ItemStack k, BlockState s, Level l, BlockPos p, Player pl, InteractionHand hn, BlockHitResult h) { return useItemOn(k, s, l, p, pl, hn, h); } }");
+            s.put("net/minecraft/world/entity/player/Inventory.java", "package net.minecraft.world.entity.player; import java.util.Arrays; import net.minecraft.world.item.ItemStack; public class Inventory { public final ItemStack[] slots = new ItemStack[41]; public Inventory() { Arrays.fill(slots, ItemStack.EMPTY); } public int getContainerSize() { return slots.length; } public ItemStack getItem(int i) { return slots[i]; } public void setItem(int i, ItemStack s) { slots[i] = s; } }");
+            s.put("net/minecraft/world/inventory/AbstractContainerMenu.java", "package net.minecraft.world.inventory; import net.minecraft.world.item.ItemStack; public class AbstractContainerMenu { public ItemStack carried = ItemStack.EMPTY; public int broadcasts; public ItemStack getCarried() { return carried; } public void setCarried(ItemStack s) { carried = s; } public void broadcastChanges() { broadcasts++; } }");
+            s.put("net/minecraft/world/entity/player/Player.java", "package net.minecraft.world.entity.player; import java.util.*; import net.minecraft.world.entity.LivingEntity; import net.minecraft.world.entity.item.ItemEntity; import net.minecraft.world.inventory.AbstractContainerMenu; import net.minecraft.world.item.ItemStack; public class Player extends LivingEntity { public final Inventory inv = new Inventory(); public final AbstractContainerMenu inventoryMenu = new AbstractContainerMenu(); public AbstractContainerMenu containerMenu = new AbstractContainerMenu(); public boolean creative, infMat; public final List<ItemStack> dropped = new ArrayList<>(); public final List<Boolean> dropRandom = new ArrayList<>(); public Inventory getInventory() { return inv; } public boolean isCreative() { return creative; } public boolean hasInfiniteMaterials() { return infMat; } public ItemEntity drop(ItemStack s, boolean r) { dropped.add(s); dropRandom.add(r); return null; } }");
+            s.put("net/minecraft/server/players/PlayerList.java", "package net.minecraft.server.players; import java.util.*; public class PlayerList { public final List<Object> players = new ArrayList<>(); public List<Object> getPlayers() { return players; } }");
+            s.put("net/minecraft/server/MinecraftServer.java", "package net.minecraft.server; import java.util.*; import java.util.concurrent.Executor; import net.minecraft.server.level.ServerLevel; import net.minecraft.server.players.PlayerList; public class MinecraftServer implements Executor { public final ServerLevel ow = new ServerLevel(); public final PlayerList pl = new PlayerList(); public boolean sameThread = true; public final Deque<Runnable> q = new ArrayDeque<>(); public String getServerVersion() { return \"26.1.2\"; } public ServerLevel overworld() { return ow; } public List<ServerLevel> getAllLevels() { return List.of(ow); } public PlayerList getPlayerList() { return pl; } public boolean isSameThread() { return sameThread; } public void execute(Runnable r) { q.add(r); } public void drain() { while (!q.isEmpty()) q.poll().run(); } }");
+            s.put("net/minecraft/client/renderer/LevelRenderer.java", "package net.minecraft.client.renderer; import java.util.*; public class LevelRenderer { public final List<String> calls = new ArrayList<>(); public void setSectionDirty(int x, int y, int z) { calls.add(\"S:\" + x + \",\" + y + \",\" + z); } public void setSectionDirtyWithNeighbors(int x, int y, int z) { calls.add(\"N:\" + x + \",\" + y + \",\" + z); } }");
+            s.put("net/minecraft/client/Minecraft.java", "package net.minecraft.client; import net.minecraft.client.renderer.LevelRenderer; import net.minecraft.server.MinecraftServer; import net.minecraft.world.entity.player.Player; public class Minecraft { public LevelRenderer levelRenderer = new LevelRenderer(); public Player player; public MinecraftServer sp; public MinecraftServer getSingleplayerServer() { return sp; } }");
+        } else {
+            s.put("akr.java", "public record akr(String ns, String path) { public static akr c(String s) { int i = s.indexOf(':'); return i < 0 ? new akr(\"minecraft\", s) : new akr(s.substring(0, i), s.substring(i + 1)); } @Override public String toString() { return ns + ':' + path; } }");
+            s.put("akq.java", "public record akq<T>(akr id) { public akr a() { return id; } }");
+            s.put("jd.java", "public record jd(int x, int y, int z) { public long a() { return ((x & 0x3FFFFFFL) << 38) | ((z & 0x3FFFFFFL) << 12) | (y & 0xFFFL); } }");
+            s.put("ji.java", "public enum ji { a(0), b(1), c(2), d(3), e(4), f(5); final int k; ji(int k) { this.k = k; } public int d() { return k; } }");
+            s.put("jz.java", "public interface jz<T> extends Iterable<T> { akr b(T v); }");
+            s.put("kn.java", "public final class kn { public static final kn a = new kn(0); final int t; public kn(int t) { this.t = t; } public boolean d() { return t == 0; } @Override public int hashCode() { return t; } }");
+            s.put("dcv.java", "public interface dcv {}");
+            s.put("cul.java", "public class cul implements dcv { public final String id; public final int max; public cul(String id, int max) { this.id = id; this.max = max; } }");
+            s.put("cuq.java", "public final class cuq { public static final cuq l = new cuq(); public final cul item; public int cnt; public kn patch = kn.a; private cuq() { item = null; cnt = 0; } public cuq(dcv il, int c) { item = (cul) il; cnt = c; } public boolean e() { return this == l || item == null || \"minecraft:air\".equals(item.id) || cnt <= 0; } public cul g() { return item; } public int H() { return cnt; } public int j() { return item == null ? 0 : item.max; } public void h(int n) { cnt = Math.max(0, cnt - n); } public kn d() { return patch; } }");
+            s.put("lt.java", "import java.util.*; public class lt { public static final class R<T> implements jz<T> { public final List<T> vals = new ArrayList<>(); public final Map<Object, akr> rev = new IdentityHashMap<>(); public void add(String id, T v) { vals.add(v); rev.put(v, akr.c(id)); } public akr b(T v) { return rev.get(v); } public Iterator<T> iterator() { return vals.iterator(); } } public static final R<cul> g = new R<>(); public static final cul AIR = new cul(\"minecraft:air\", 64), DIAMOND = new cul(\"minecraft:diamond\", 64), PEARL = new cul(\"minecraft:ender_pearl\", 16), CONDUIT = new cul(\"enderio:conduit\", 64); static { g.add(\"minecraft:air\", AIR); g.add(\"minecraft:diamond\", DIAMOND); g.add(\"minecraft:ender_pearl\", PEARL); g.add(\"enderio:conduit\", CONDUIT); } }");
+            s.put("bqq.java", "public enum bqq { a, b }");
+            s.put("bqr.java", "public enum bqr { a, b, c, d, e, f }");
+            s.put("bqt.java", "public enum bqt { a, b, c, d, e, f }");
+            s.put("ewy.java", "public record ewy(jd pos, ji dir) { public jd a() { return pos; } public ji b() { return dir; } }");
+            s.put("exv.java", "public class exv {}");
+            s.put("exh.java", "public interface exh {}");
+            s.put("dcc.java", "public interface dcc {}");
+            s.put("dcx.java", "public interface dcx {}");
+            s.put("brd.java", "public interface brd {}");
+            s.put("bre.java", "public interface bre { brd a(dtc s, dcx l, jd p); }");
+            s.put("dtb.java", "public class dtb { public static class d {} }");
+            s.put("dtc.java", "public class dtc {}");
+            s.put("dtd.java", "public class dtd<O, S> { public static class a<O, S> {} }");
+            s.put("bsr.java", "public class bsr { public int id = 7; public boolean shift; public int an() { return id; } public boolean bW() { return shift; } }");
+            s.put("btn.java", "public class btn extends bsr { public cuq main = cuq.l, off = cuq.l; public cuq eT() { return main; } public cuq eU() { return off; } }");
+            s.put("cjh.java", "public class cjh extends bsr { public final double x, y, z; public final cuq stack; public int delay = -1; public cjh(dcw l, double x, double y, double z, cuq s) { this.x = x; this.y = y; this.z = z; this.stack = s; } public void b(int d) { delay = d; } }");
+            s.put("dcw.java", "import java.util.*; public class dcw { public final List<bsr> spawned = new ArrayList<>(); public akq<dcw> af() { return new akq<>(akr.c(\"minecraft:overworld\")); } public boolean b(bsr e) { spawned.add(e); return true; } }");
+            s.put("aqu.java", "public class aqu extends dcw {}");
+            s.put("dfy.java", "public class dfy { public dfy(dtb.d p) {} public static exv a(double a, double b, double c, double d, double e, double f) { return new exv(); } protected bqr a(dtc s, dcw l, jd p, cmx pl, ewy h) { return bqr.e; } protected bqt a(cuq k, dtc s, dcw l, jd p, cmx pl, bqq hn, ewy h) { return bqt.d; } public void a(dcw l, jd p, dtc s, btn e, cuq i) {} protected void a(dtc s, dcw l, jd p, dtc ns, boolean m) {} protected void a(dtd.a<dfy, dtc> b) {} public bqr probeUse(dtc s, dcw l, jd p, cmx pl, ewy h) { return a(s, l, p, pl, h); } public bqt probeUseItem(cuq k, dtc s, dcw l, jd p, cmx pl, bqq hn, ewy h) { return a(k, s, l, p, pl, hn, h); } }");
+            s.put("cmw.java", "import java.util.Arrays; public class cmw { public final cuq[] slots = new cuq[41]; public cmw() { Arrays.fill(slots, cuq.l); } public int b() { return slots.length; } public cuq a(int i) { return slots[i]; } public void a(int i, cuq s) { slots[i] = s; } }");
+            s.put("cpu.java", "public class cpu { public cuq carried = cuq.l; public int broadcasts; public cuq g() { return carried; } public void b(cuq s) { carried = s; } public void d() { broadcasts++; } }");
+            s.put("cmx.java", "import java.util.*; public class cmx extends btn { public final cmw inv = new cmw(); public final cpu cc = new cpu(); public cpu cd = new cpu(); public boolean creative, infMat; public final List<cuq> dropped = new ArrayList<>(); public final List<Boolean> dropRandom = new ArrayList<>(); public cmw fY() { return inv; } public boolean f() { return creative; } public boolean fL() { return infMat; } public cjh a(cuq s, boolean r) { dropped.add(s); dropRandom.add(r); return null; } }");
+            s.put("PList.java", "import java.util.*; public class PList { public final List<Object> players = new ArrayList<>(); public List<Object> t() { return players; } }");
+            s.put("Srv.java", "import java.util.*; import java.util.concurrent.Executor; public class Srv implements Executor { public final aqu ow = new aqu(); public final PList pl = new PList(); public boolean sameThread = true; public final Deque<Runnable> q = new ArrayDeque<>(); public String getServerVersion() { return \"1.21.1\"; } public aqu I() { return ow; } public List<aqu> K() { return List.of(ow); } public PList ah() { return pl; } public boolean bx() { return sameThread; } public void execute(Runnable r) { q.add(r); } public void drain() { while (!q.isEmpty()) q.poll().run(); } }");
+            s.put("gex.java", "import java.util.*; public class gex { public final List<String> calls = new ArrayList<>(); public void b(int x, int y, int z) { calls.add(\"S:\" + x + \",\" + y + \",\" + z); } public void a(int x, int y, int z) { calls.add(\"N:\" + x + \",\" + y + \",\" + z); } }");
+            s.put("fgo.java", "public class fgo { public gex f = new gex(); public cmx s; public Srv sp; public Srv V() { return sp; } }");
+        }
+        try (var cl = compileStubs(tmp.resolve(is121 ? "play-121" : "play-26"), s)) {
+            byte[] pbBytes = ContentBridge.generateProxyBlock(is121);
+            Class<?> cProxy = new ClassLoader(cl) { Class<?> d() { return defineClass("com.marrow.host.MarrowProxyBlock", pbBytes, 0, pbBytes.length); } }.d();
+            Class<?> cProp = cl.loadClass(is121 ? "dtb$d" : "net.minecraft.world.level.block.state.BlockBehaviour$Properties");
+            Class<?> cBlk = cl.loadClass(is121 ? "dfy" : "net.minecraft.world.level.block.Block");
+            Class<?> cSt = cl.loadClass(is121 ? "dtc" : "net.minecraft.world.level.block.state.BlockState");
+            Class<?> cLvl = cl.loadClass(is121 ? "dcw" : "net.minecraft.world.level.Level");
+            Class<?> cBp = cl.loadClass(is121 ? "jd" : "net.minecraft.core.BlockPos");
+            Class<?> cPl = cl.loadClass(is121 ? "cmx" : "net.minecraft.world.entity.player.Player");
+            Class<?> cHand = cl.loadClass(is121 ? "bqq" : "net.minecraft.world.InteractionHand");
+            Class<?> cBhr = cl.loadClass(is121 ? "ewy" : "net.minecraft.world.phys.BlockHitResult");
+            Class<?> cDir = cl.loadClass(is121 ? "ji" : "net.minecraft.core.Direction");
+            Class<?> cStk = cl.loadClass(is121 ? "cuq" : "net.minecraft.world.item.ItemStack");
+            Class<?> cIl = cl.loadClass(is121 ? "dcv" : "net.minecraft.world.level.ItemLike");
+            Class<?> cPat = cl.loadClass(is121 ? "kn" : "net.minecraft.core.component.DataComponentPatch");
+            Class<?> cReg = cl.loadClass(is121 ? "lt" : "net.minecraft.core.registries.BuiltInRegistries");
+            Class<?> cIr = cl.loadClass(is121 ? "bqr" : "net.minecraft.world.InteractionResult");
+            Class<?> cIir = cl.loadClass(is121 ? "bqt" : "net.minecraft.world.InteractionResult");
+            Object air = cReg.getField("AIR").get(null), diamond = cReg.getField("DIAMOND").get(null);
+            Object pearl = cReg.getField("PEARL").get(null), conduit = cReg.getField("CONDUIT").get(null);
+            Object emptyStk = cStk.getField(is121 ? "l" : "EMPTY").get(null);
+            var mkStk = cStk.getConstructor(cIl, int.class);
+            long hAir = xxh64("minecraft:air"), hDia = xxh64("minecraft:diamond"), hPrl = xxh64("minecraft:ender_pearl"), hCnd = xxh64("enderio:conduit");
+
+            NativeRuntime rt = new NativeRuntime(tmp, tmp, null, null, false, false);
+            var fInit = NativeRuntime.class.getDeclaredField("initialized"); fInit.setAccessible(true); fInit.setBoolean(rt, true);
+            AdapterRegistry ar = new AdapterRegistry(rt);
+            ContentBridge cb = ar.content;
+            Object srv = cl.loadClass(is121 ? "Srv" : "net.minecraft.server.MinecraftServer").getConstructor().newInstance();
+            Object ow = srv.getClass().getField("ow").get(srv);
+            Object pl = cPl.getConstructor().newInstance();
+            @SuppressWarnings("unchecked") List<Object> plist = (List<Object>) srv.getClass().getField("pl").get(srv).getClass().getField("players").get(srv.getClass().getField("pl").get(srv));
+            plist.add(pl);
+            Object mc = cl.loadClass(is121 ? "fgo" : "net.minecraft.client.Minecraft").getConstructor().newInstance();
+            mc.getClass().getField(is121 ? "s" : "player").set(mc, pl);
+            ar.onInit(mc, tag);
+
+            // 1. MarrowProxyBlock.useItemOn + useWithoutItem + HostFrame snapshot
+            Object blk = cProxy.getConstructor(cProp, int.class).newInstance(cProp.getConstructor().newInstance(), 17);
+            Object st = cSt.getConstructor().newInstance();
+            Object bp = cBp.getConstructor(int.class, int.class, int.class).newInstance(10, 64, -4);
+            Object dirEast = cDir.getField(is121 ? "f" : "EAST").get(null);
+            Object dirNorth = cDir.getField(is121 ? "c" : "NORTH").get(null);
+            Object mainHand = cHand.getField(is121 ? "a" : "MAIN_HAND").get(null);
+            Object offHand = cHand.getField(is121 ? "b" : "OFF_HAND").get(null);
+            Object irPass = cIr.getField(is121 ? "e" : "PASS").get(null), irConsume = cIr.getField(is121 ? "c" : "CONSUME").get(null), irSucc = cIr.getField(is121 ? "a" : "SUCCESS").get(null);
+            Object iirPass = cIir.getField(is121 ? "d" : "TRY_WITH_EMPTY_HAND").get(null), iirSucc = cIir.getField(is121 ? "a" : "SUCCESS").get(null);
+            var mProbeItem = cBlk.getMethod("probeUseItem", cStk, cSt, cLvl, cBp, cPl, cHand, cBhr);
+            var mProbeUse = cBlk.getMethod("probeUse", cSt, cLvl, cBp, cPl, cBhr);
+            int[] retOut = { 0 }, hits = { 0 }, lastDef = { -1 };
+            MarrowBridge.dispatcher = new MarrowBridge.Dispatcher() {
+                @Override public int onHook(long b) { return 0; }
+                @Override public void onInit(Object m, int t) {} @Override public void onTick(Object m, int t) {} @Override public void onShutdown(Object m) {}
+                @Override public void onResize(Object g, int w, int h) {} @Override public void onFrameBegin(Object m) {} @Override public void onFrameEnd(Object m) {}
+                @Override public void onWorldPost(Object g, Object mv, Object p, int t) {} @Override public void onHud(Object g, float pt, int t) {}
+                @Override public void onServerTick(Object sv) {} @Override public void onPlayerJoin(Object p) {} @Override public void onPlayerLeave(Object p) {} @Override public void onNetC2S(Object p) {}
+                @Override public Object interactionResult(int code, int t) { return ar.interactionResult(code, t); }
+                @Override public int onBlockUse(int id, Object s0, Object l, Object p, Object p0, Object h, int t) { hits[0]++; lastDef[0] = id; ar.onBlockUse(id, s0, l, p, p0, h, t); return retOut[0]; }
+                @Override public int onBlockInteract(int id, Object k, Object s0, Object l, Object p, Object p0, Object hn, Object h, int t) { hits[0]++; lastDef[0] = id; ar.onBlockInteract(id, k, s0, l, p, p0, hn, h, t); return retOut[0]; }
+            };
+            Object bhrEast = cBhr.getConstructor(cBp, cDir).newInstance(bp, dirEast);
+            Object cndStk = mkStk.newInstance(conduit, 12);
+            MarrowBridge.activeHooksMask = 0L;
+            check(mProbeItem.invoke(blk, cndStk, st, ow, bp, pl, mainHand, bhrEast) == iirPass && hits[0] == 0, pfx + "useItemOn gated -> pass");
+
+            MarrowBridge.activeHooksMask = HOOK_BLOCK_INTERACT;
+            pl.getClass().getField("shift").setBoolean(pl, true);
+            retOut[0] = 0;
+            check(mProbeItem.invoke(blk, cndStk, st, ow, bp, pl, offHand, bhrEast) == iirPass, pfx + "useItemOn ret 0 -> pass");
+            eq(lastDef[0], 17, pfx + "useItemOn defId");
+            eq(rt.frame.get(LONG_LE, OFF_HELD_ITEM_HASH), hCnd, pfx + "OFF_HELD_ITEM_HASH");
+            eq(rt.frame.get(INT_LE, OFF_HELD_ITEM_COUNT), 12, pfx + "OFF_HELD_ITEM_COUNT");
+            eq(rt.frame.get(INT_LE, OFF_CLICKED_FACE), 5, pfx + "OFF_CLICKED_FACE EAST=5");
+            eq(rt.frame.get(INT_LE, OFF_INTERACT_FLAGS), 3, pfx + "OFF_INTERACT_FLAGS sneak+offhand=3");
+
+            retOut[0] = OUT_CANCEL_EVENT;
+            pl.getClass().getField("shift").setBoolean(pl, false);
+            Object bhrNullDir = cBhr.getConstructor(cBp, cDir).newInstance(bp, null);
+            check(mProbeItem.invoke(blk, emptyStk, st, ow, bp, pl, mainHand, bhrNullDir) == iirPass, pfx + "useItemOn OUT_CANCEL_EVENT only -> pass");
+            eq(rt.frame.get(LONG_LE, OFF_HELD_ITEM_HASH), 0L, pfx + "empty held hash=0");
+            eq(rt.frame.get(INT_LE, OFF_HELD_ITEM_COUNT), 0, pfx + "empty held count=0");
+            eq(rt.frame.get(INT_LE, OFF_CLICKED_FACE), -1, pfx + "null dir clicked_face=-1");
+            eq(rt.frame.get(INT_LE, OFF_INTERACT_FLAGS), 0, pfx + "flags=0");
+
+            retOut[0] = OUT_CANCEL_INTERACT;
+            Object bhrNorth = cBhr.getConstructor(cBp, cDir).newInstance(bp, dirNorth);
+            check(mProbeItem.invoke(blk, cndStk, st, ow, bp, pl, mainHand, bhrNorth) == iirSucc, pfx + "useItemOn OUT_CANCEL_INTERACT -> SUCCESS");
+            eq(rt.frame.get(INT_LE, OFF_CLICKED_FACE), 2, pfx + "OFF_CLICKED_FACE NORTH=2");
+            eq(rt.frame.get(INT_LE, OFF_INTERACT_FLAGS), 0, pfx + "flags main+stand=0");
+            check(mProbeItem.invoke(blk, cndStk, st, ow, bp, pl, offHand, bhrNorth) == iirSucc, pfx + "useItemOn offhand cancel");
+            eq(rt.frame.get(INT_LE, OFF_INTERACT_FLAGS), 2, pfx + "flags offhand=2");
+            pl.getClass().getField("shift").setBoolean(pl, true);
+            check(mProbeItem.invoke(blk, cndStk, st, ow, bp, pl, mainHand, bhrNorth) == iirSucc, pfx + "useItemOn sneak cancel");
+            eq(rt.frame.get(INT_LE, OFF_INTERACT_FLAGS), 1, pfx + "flags sneak=1");
+
+            pl.getClass().getField("main").set(pl, mkStk.newInstance(diamond, 5));
+            retOut[0] = OUT_CANCEL_EVENT;
+            check(mProbeUse.invoke(blk, st, ow, bp, pl, bhrEast) == irConsume, pfx + "useWithoutItem OUT_CANCEL_EVENT -> CONSUME");
+            eq(rt.frame.get(LONG_LE, OFF_HELD_ITEM_HASH), hDia, pfx + "useWithoutItem held hash");
+            eq(rt.frame.get(INT_LE, OFF_HELD_ITEM_COUNT), 5, pfx + "useWithoutItem held count");
+            retOut[0] = OUT_CANCEL_INTERACT;
+            check(mProbeUse.invoke(blk, st, ow, bp, pl, bhrEast) == irSucc, pfx + "useWithoutItem OUT_CANCEL_INTERACT -> SUCCESS");
+            retOut[0] = 0;
+            check(mProbeUse.invoke(blk, st, ow, bp, pl, bhrEast) == irPass, pfx + "useWithoutItem 0 -> PASS");
+
+            // 2. 42-slot PlayerInv mirror (41 slots + carried) + generation counter + O(1) cache
+            Object inv = pl.getClass().getField("inv").get(pl);
+            Object[] slots = (Object[]) inv.getClass().getField("slots").get(inv);
+            Object invMenu = pl.getClass().getField(is121 ? "cc" : "inventoryMenu").get(pl);
+            Object contMenu = pl.getClass().getField(is121 ? "cd" : "containerMenu").get(pl);
+            Object metaStk = mkStk.newInstance(conduit, 3);
+            metaStk.getClass().getField("patch").set(metaStk, cPat.getConstructor(int.class).newInstance(0x5A5A));
+            slots[0] = mkStk.newInstance(diamond, 32);
+            slots[39] = mkStk.newInstance(pearl, 16);
+            slots[40] = metaStk;
+            contMenu.getClass().getField("carried").set(contMenu, mkStk.newInstance(conduit, 7));
+
+            MarrowBridge.activeHooksMask = 0L;
+            ar.onServerTick(srv);
+            eq(rt.frame.get(INT_LE, OFF_PLAYER_INV_GEN), 0, pfx + "inv mirror gated when mask=0");
+            MarrowBridge.activeHooksMask = HOOK_HUD_2D;
+            ar.onServerTick(srv);
+            eq(rt.frame.get(INT_LE, OFF_PLAYER_INV_GEN), 1, pfx + "inv mirror gen=1 on first sync");
+            eq(rt.playerInv.get(LONG_LE, 0L), hDia, pfx + "slot 0 hash");
+            eq(rt.playerInv.get(INT_LE, 8L), 32, pfx + "slot 0 amount");
+            eq(rt.playerInv.get(INT_LE, 12L), 64, pfx + "slot 0 max_stack");
+            eq(rt.playerInv.get(LONG_LE, 16L), 0L, pfx + "slot 0 empty meta_hash=0");
+            eq(rt.playerInv.get(LONG_LE, 1L * 24L), 0L, pfx + "slot 1 empty");
+            eq(rt.playerInv.get(LONG_LE, 39L * 24L), hPrl, pfx + "slot 39 hash");
+            eq(rt.playerInv.get(INT_LE, 39L * 24L + 12L), 16, pfx + "slot 39 max=16");
+            eq(rt.playerInv.get(LONG_LE, 40L * 24L), hCnd, pfx + "slot 40 hash");
+            check(rt.playerInv.get(LONG_LE, 40L * 24L + 16L) != 0L, pfx + "slot 40 non-empty meta_hash");
+            eq(rt.playerInv.get(LONG_LE, 41L * 24L), hCnd, pfx + "slot 41 carried hash");
+            eq(rt.playerInv.get(INT_LE, 41L * 24L + 8L), 7, pfx + "slot 41 carried amount");
+            ar.onServerTick(srv);
+            eq(rt.frame.get(INT_LE, OFF_PLAYER_INV_GEN), 1, pfx + "inv mirror unchanged -> gen stays 1");
+            slots[2] = mkStk.newInstance(diamond, 1);
+            ar.onServerTick(srv);
+            eq(rt.frame.get(INT_LE, OFF_PLAYER_INV_GEN), 2, pfx + "inv mirror changed -> gen=2");
+            slots[3] = mkStk.newInstance(diamond, 2);
+            MarrowBridge.activeHooksMask = HOOK_BLOCK_INTERACT;
+            ar.onTick(mc, tag);
+            eq(rt.frame.get(INT_LE, OFF_PLAYER_INV_GEN), 3, pfx + "client tick MP inv sync -> gen=3");
+            check(cb.resolveItemByHash(null, is121, hCnd) == conduit && cb.resolveItemByHash(null, is121, hDia) == diamond, pfx + "O(1) item_hash cache hit");
+            mc.getClass().getField("sp").set(mc, srv);
+
+            // 3. CMD_SET_PLAYER_SLOT (26) + server queue + clamp + empty + unknown + truncated
+            srv.getClass().getField("sameThread").setBoolean(srv, false);
+            cb.handleCommand(CMD_SET_PLAYER_SLOT, 0, leBytes(5, 10, hDia), mc, null, is121, 0L);
+            check(slots[5] == emptyStk, pfx + "CMD_SET_PLAYER_SLOT queued off-thread");
+            srv.getClass().getMethod("drain").invoke(srv);
+            check(slots[5].getClass().getField("item").get(slots[5]) == diamond && slots[5].getClass().getField(is121 ? "cnt" : "count").getInt(slots[5]) == 10, pfx + "CMD_SET_PLAYER_SLOT set slot 5");
+            check(invMenu.getClass().getField("broadcasts").getInt(invMenu) >= 1, pfx + "inventoryMenu.broadcastChanges called");
+            srv.getClass().getField("sameThread").setBoolean(srv, true);
+            cb.handleCommand(CMD_SET_PLAYER_SLOT, 0, leBytes(-9, 999, hPrl), mc, null, is121, 0L);
+            check(slots[0].getClass().getField("item").get(slots[0]) == pearl && slots[0].getClass().getField(is121 ? "cnt" : "count").getInt(slots[0]) == 16, pfx + "slot clamped -9->0, amt 999->16");
+            cb.handleCommand(CMD_SET_PLAYER_SLOT, 0, leBytes(99, 4, hCnd), mc, null, is121, 0L);
+            check(slots[40].getClass().getField("item").get(slots[40]) == conduit && slots[40].getClass().getField(is121 ? "cnt" : "count").getInt(slots[40]) == 4, pfx + "slot clamped 99->40");
+            cb.handleCommand(CMD_SET_PLAYER_SLOT, 0, leBytes(40, 0, hCnd), mc, null, is121, 0L);
+            check(slots[40] == emptyStk, pfx + "amt 0 -> EMPTY");
+            cb.handleCommand(CMD_SET_PLAYER_SLOT, 0, leBytes(5, Integer.MIN_VALUE, 0L), mc, null, is121, 0L);
+            check(slots[5] == emptyStk, pfx + "amt MIN_VALUE -> EMPTY");
+            cb.handleCommand(CMD_SET_PLAYER_SLOT, 0, leBytes(0, 5, 0x123456789ABCDEF0L), mc, null, is121, 0L);
+            check(slots[0].getClass().getField("item").get(slots[0]) == pearl, pfx + "unknown hash leaves slot intact");
+            cb.handleCommand(CMD_SET_PLAYER_SLOT, 0, new byte[15], mc, null, is121, 0L);
+
+            // 4. CMD_SET_CARRIED (27)
+            cb.handleCommand(CMD_SET_CARRIED, 0, leBytes(50, hPrl), mc, null, is121, 0L);
+            Object car = contMenu.getClass().getField("carried").get(contMenu);
+            check(car.getClass().getField("item").get(car) == pearl && car.getClass().getField(is121 ? "cnt" : "count").getInt(car) == 16, pfx + "CMD_SET_CARRIED clamped to 16");
+            eq(rt.playerInv.get(INT_LE, 41L * 24L + 8L), 16, pfx + "carried mirrored immediately");
+            cb.handleCommand(CMD_SET_CARRIED, 0, leBytes(-1, hPrl), mc, null, is121, 0L);
+            check(contMenu.getClass().getField("carried").get(contMenu) == emptyStk, pfx + "CMD_SET_CARRIED <=0 -> EMPTY");
+            cb.handleCommand(CMD_SET_CARRIED, 0, new byte[11], mc, null, is121, 0L);
+
+            // 5. CMD_CONSUME_HELD (28)
+            Object mh = mkStk.newInstance(diamond, 10), oh = mkStk.newInstance(conduit, 5);
+            pl.getClass().getField("main").set(pl, mh); pl.getClass().getField("off").set(pl, oh);
+            cb.handleCommand(CMD_CONSUME_HELD, 0, leBytes(3, 0), mc, null, is121, 0L);
+            eq(mh.getClass().getField(is121 ? "cnt" : "count").getInt(mh), 7, pfx + "consume main 10-3=7");
+            cb.handleCommand(CMD_CONSUME_HELD, 0, leBytes(20, 1), mc, null, is121, 0L);
+            eq(oh.getClass().getField(is121 ? "cnt" : "count").getInt(oh), 0, pfx + "consume off clamped 5->0");
+            pl.getClass().getField("creative").setBoolean(pl, true);
+            cb.handleCommand(CMD_CONSUME_HELD, 0, leBytes(2, 0), mc, null, is121, 0L);
+            eq(mh.getClass().getField(is121 ? "cnt" : "count").getInt(mh), 7, pfx + "consume skipped in creative");
+            pl.getClass().getField("creative").setBoolean(pl, false);
+            pl.getClass().getField("infMat").setBoolean(pl, true);
+            cb.handleCommand(CMD_CONSUME_HELD, 0, leBytes(2, 0), mc, null, is121, 0L);
+            eq(mh.getClass().getField(is121 ? "cnt" : "count").getInt(mh), 7, pfx + "consume skipped with infinite materials");
+            pl.getClass().getField("infMat").setBoolean(pl, false);
+            cb.handleCommand(CMD_CONSUME_HELD, 0, leBytes(0, 0), mc, null, is121, 0L);
+            cb.handleCommand(CMD_CONSUME_HELD, 0, leBytes(-2, 0), mc, null, is121, 0L);
+            cb.handleCommand(CMD_CONSUME_HELD, 0, leBytes(1, 2), mc, null, is121, 0L);
+            cb.handleCommand(CMD_CONSUME_HELD, 0, leBytes(1, -1), mc, null, is121, 0L);
+            cb.handleCommand(CMD_CONSUME_HELD, 0, new byte[7], mc, null, is121, 0L);
+            eq(mh.getClass().getField(is121 ? "cnt" : "count").getInt(mh), 7, pfx + "invalid consume args ignored");
+
+            // 6. CMD_DROP_ITEM (29)
+            @SuppressWarnings("unchecked") List<Object> dropped = (List<Object>) pl.getClass().getField("dropped").get(pl);
+            @SuppressWarnings("unchecked") List<Boolean> dropRand = (List<Boolean>) pl.getClass().getField("dropRandom").get(pl);
+            cb.handleCommand(CMD_DROP_ITEM, 0, leBytes(99, hPrl), mc, null, is121, 0L);
+            eq(dropped.size(), 1, pfx + "CMD_DROP_ITEM dropped 1");
+            check(dropped.get(0).getClass().getField(is121 ? "cnt" : "count").getInt(dropped.get(0)) == 16 && !dropRand.get(0), pfx + "drop clamped 16, throwRandomly=false");
+            cb.handleCommand(CMD_DROP_ITEM, 0, leBytes(0, hDia), mc, null, is121, 0L);
+            cb.handleCommand(CMD_DROP_ITEM, 0, leBytes(5, hAir), mc, null, is121, 0L);
+            cb.handleCommand(CMD_DROP_ITEM, 0, leBytes(5, 0xBADL), mc, null, is121, 0L);
+            cb.handleCommand(CMD_DROP_ITEM, 0, new byte[11], mc, null, is121, 0L);
+            eq(dropped.size(), 1, pfx + "invalid drops ignored");
+
+            // 7. CMD_SPAWN_WORLD_ITEM (30)
+            @SuppressWarnings("unchecked") List<Object> spawned = (List<Object>) ow.getClass().getField("spawned").get(ow);
+            cb.handleCommand(CMD_SPAWN_WORLD_ITEM, 0, leBytes(1.5d, 65.25d, -2.5d, 40, hCnd), mc, null, is121, 0L);
+            eq(spawned.size(), 1, pfx + "CMD_SPAWN_WORLD_ITEM spawned 1");
+            Object ie = spawned.get(0);
+            check(ie.getClass().getField("x").getDouble(ie) == 1.5d && ie.getClass().getField("y").getDouble(ie) == 65.25d && ie.getClass().getField("z").getDouble(ie) == -2.5d, pfx + "ItemEntity coords");
+            eq(ie.getClass().getField("delay").getInt(ie), 10, pfx + "ItemEntity pickupDelay=10");
+            Object ieStk = ie.getClass().getField("stack").get(ie);
+            check(ieStk.getClass().getField("item").get(ieStk) == conduit && ieStk.getClass().getField(is121 ? "cnt" : "count").getInt(ieStk) == 40, pfx + "ItemEntity stack");
+            cb.handleCommand(CMD_SPAWN_WORLD_ITEM, 0, leBytes(Double.NaN, 0d, 0d, 1, hDia), mc, null, is121, 0L);
+            cb.handleCommand(CMD_SPAWN_WORLD_ITEM, 0, leBytes(0d, Double.POSITIVE_INFINITY, 0d, 1, hDia), mc, null, is121, 0L);
+            cb.handleCommand(CMD_SPAWN_WORLD_ITEM, 0, leBytes(0d, 0d, Double.NEGATIVE_INFINITY, 1, hDia), mc, null, is121, 0L);
+            cb.handleCommand(CMD_SPAWN_WORLD_ITEM, 0, leBytes(0d, 0d, 0d, 0, hDia), mc, null, is121, 0L);
+            cb.handleCommand(CMD_SPAWN_WORLD_ITEM, 0, leBytes(0d, 0d, 0d, 1, hAir), mc, null, is121, 0L);
+            cb.handleCommand(CMD_SPAWN_WORLD_ITEM, 0, new byte[35], mc, null, is121, 0L);
+            cb.handleCommand(CMD_SPAWN_WORLD_ITEM, 0, leBytes(0d, 0d, 0d, 1, hDia), null, null, is121, 0L);
+            eq(spawned.size(), 1, pfx + "invalid spawns ignored");
+
+            // 8. CMD_MARK_SECTION_DIRTY (31)
+            Object lr = mc.getClass().getField(is121 ? "f" : "levelRenderer").get(mc);
+            @SuppressWarnings("unchecked") List<String> lrCalls = (List<String>) lr.getClass().getField("calls").get(lr);
+            cb.handleCommand(CMD_MARK_SECTION_DIRTY, 0, leBytes(2, -1, 7), mc, null, is121, 0L);
+            check(List.of("S:2,-1,7").equals(lrCalls), pfx + "CMD_MARK_SECTION_DIRTY calls setSectionDirty");
+            cb.handleCommand(CMD_MARK_SECTION_DIRTY, 0, new byte[11], mc, null, is121, 0L);
+            mc.getClass().getField(is121 ? "f" : "levelRenderer").set(mc, null);
+            cb.handleCommand(CMD_MARK_SECTION_DIRTY, 0, leBytes(3, 4, 5), mc, null, is121, 0L);
+            cb.handleCommand(CMD_MARK_SECTION_DIRTY, 0, leBytes(3, 4, 5), null, null, is121, 0L);
+            check(List.of("S:2,-1,7").equals(lrCalls), pfx + "null levelRenderer/mc safe");
+            check(air != null, pfx + "air ref");
+            MarrowBridge.activeHooksMask = 0L; MarrowBridge.dispatcher = null;
+        }
     }
     private static boolean keyDown(Object opt, String field) throws Throwable {
         Object km = opt.getClass().getField(field).get(opt);

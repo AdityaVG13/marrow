@@ -1,0 +1,440 @@
+namespace mui
+
+priv fn read_u32_le(raw: [u8], off: u64) -> u32 {
+    raw[off].to_u32()
+        | (raw[off + 1u64].to_u32() << 8u32)
+        | (raw[off + 2u64].to_u32() << 16u32)
+        | (raw[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn read_f32_le(raw: [u8], off: u64) -> f32 {
+    std.f32.from_bits(read_u32_le(raw, off))
+}
+
+priv fn is_whole_px(v: f32) -> bool {
+    std.f32.is_finite(v) && std.f32.floor(v) == v
+}
+
+priv fn inst_rect_at(raw: [u8], idx: u64) -> marrow.Rect {
+    let base: u64 = idx * ui.UI_INSTANCE_BYTES
+    marrow.rect(
+        read_f32_le(raw, base),
+        read_f32_le(raw, base + 4u64),
+        read_f32_le(raw, base + 8u64),
+        read_f32_le(raw, base + 12u64),
+    )
+}
+
+priv fn inst_radius_at(raw: [u8], idx: u64) -> u8 {
+    raw[idx * ui.UI_INSTANCE_BYTES + 28u64]
+}
+
+priv fn inst_clip_at(raw: [u8], idx: u64) -> u8 {
+    raw[idx * ui.UI_INSTANCE_BYTES + 30u64]
+}
+
+priv fn inst_flags_at(raw: [u8], idx: u64) -> u8 {
+    raw[idx * ui.UI_INSTANCE_BYTES + 31u64]
+}
+
+priv fn assert_all_instances_sharp_and_integer(mut ctx: ui.UiContext) {
+    assert ui.current_layer(ctx) == ui.LAYER_BASE
+    // Probe one rect on the base layer to verify the active clip stack is back at root (0).
+    let probe_before_base: u32 = ui.layer_inst_count(ctx, ui.LAYER_BASE)
+    ui.rect_fill(mut ctx, marrow.rect(0.0f32, 0.0f32, 1.0f32, 1.0f32), 0x010203FFu32, 0u8)
+    let probe_after_base: u32 = ui.layer_inst_count(ctx, ui.LAYER_BASE)
+    assert probe_after_base == probe_before_base + 1u32
+    ui.assemble_layers(mut ctx)
+    assert ctx.inst_bytes.len() == ctx.inst_count.to_u64() * ui.UI_INSTANCE_BYTES
+    let raw: [u8] = ctx.inst_bytes.view_of()
+    let bg_count: u64 = ui.layer_inst_count(ctx, ui.LAYER_BG).to_u64()
+    let probe_idx: u64 = bg_count + probe_before_base.to_u64()
+    assert inst_clip_at(raw, probe_idx) == 0u8
+    let i: u64 = 0u64
+    let n: u64 = ctx.inst_count.to_u64()
+    while i < n {
+        assert inst_radius_at(raw, i) == 0u8
+        let r: marrow.Rect = inst_rect_at(raw, i)
+        assert is_whole_px(r.x)
+        assert is_whole_px(r.y)
+        assert is_whole_px(r.w)
+        assert is_whole_px(r.h)
+        assert r.w > 0.0f32 && r.h > 0.0f32
+        assert inst_clip_at(raw, i).to_u64() < ui.MAX_CLIPS
+        i += 1u64
+    }
+}
+
+priv struct CrusherState {
+    pub tabs: layout.PagedState
+    pub progress: f32
+    pub energy: f32
+    pub auto_eject: bool
+    pub redstone: u32
+    pub input_key: u64
+    pub fuel_key: u64
+    pub output_key: u64
+    pub inv_keys: [u64; 36]
+    pub inv_amts: [i64; 36]
+    pub clicked_inv: Option<u32>
+}
+
+priv fn new_crusher_state() -> CrusherState {
+    let keys: [u64; 36] = [0u64; 36]
+    let amts: [i64; 36] = [0i64; 36]
+    keys[0u64] = 101u64
+    amts[0u64] = 64i64
+    keys[27u64] = 202u64
+    amts[27u64] = 16i64
+    CrusherState {
+        tabs: layout.PagedState.new(2u32)
+        progress: 0.625f32
+        energy: 0.75f32
+        auto_eject: false
+        redstone: 0u32
+        input_key: 101u64
+        fuel_key: 303u64
+        output_key: 404u64
+        inv_keys: keys
+        inv_amts: amts
+        clicked_inv: .None
+    }
+}
+
+// Full modded Crusher machine screen in ~30 lines of pure `mui` Blood.
+priv fn draw_crusher(mut ctx: ui.UiContext, dark: bool, mut st: CrusherState) -> MuiScope {
+    let root: MuiScope = MuiScope.root(ctx, dark).with_prefix("crusher")
+    let tok: theme.ThemeTokens = root.tokens()
+    let win_r: marrow.Rect = root.place(size(176.0f32, 166.0f32).center())
+    let tab_r: marrow.Rect = marrow.rect(win_r.x + 6.0f32, win_r.y - TAB_H + 2.0f32, 112.0f32, TAB_H)
+    let tab_labels: [str; 2] = ["Process", "Config"]
+    let _: bool = mui_tabs(mut ctx, root, "tab", tab_labels, TabEdge.Top, tab_r, mut st.tabs)
+    let win: MuiScope = mui_panel(mut ctx, root, "win", "Crusher", win_r)
+    if st.tabs.page == 0u32 {
+        let _in: ui.SlotEvent = mui_slot(mut ctx, win, "in", st.input_key, 8i64, win.place(at(55.0f32, 19.0f32, 18.0f32, 18.0f32)))
+        let _fuel: ui.SlotEvent = mui_slot(mut ctx, win, "fuel", st.fuel_key, 4i64, win.place(at(55.0f32, 51.0f32, 18.0f32, 18.0f32)))
+        mui_progress_bar(mut ctx, win, "prog", st.progress, ProgressAxis.Horizontal, tok.accent, win.place(at(80.0f32, 31.0f32, 24.0f32, 10.0f32)))
+        let out_r: marrow.Rect = win.place(at(112.0f32, 27.0f32, 26.0f32, 26.0f32))
+        let _out: ui.SlotEvent = mui_slot(mut ctx, win, "out", st.output_key, 12i64, out_r)
+        let tip: [str; 1] = ["Crushed Iron Dust x12"]
+        let _: bool = mui_tooltip_if_hovered(mut ctx, out_r, "Output", tip)
+    } else {
+        st.auto_eject = mui_toggle(mut ctx, win, "eject", "Auto-Eject", st.auto_eject, win.place(at(34.0f32, 24.0f32, 110.0f32, 16.0f32)))
+        let rs_labels: [str; 3] = ["RS: Ignore", "RS: High", "RS: Low"]
+        st.redstone = mui_cycle_button(mut ctx, win, "rs", rs_labels[st.redstone.to_u64()], st.redstone, 3u32, win.place(at(34.0f32, 46.0f32, 92.0f32, 18.0f32)))
+    }
+    mui_gauge(mut ctx, win, "energy", st.energy, tok.gauge_energy, "Energy", "12.0k / 16.0k FE", win.place(at(10.0f32, 19.0f32, 14.0f32, 50.0f32)))
+    mui_label(mut ctx, win, "inv_lbl", "Inventory", win.place(at(8.0f32, 72.0f32, 60.0f32, 8.0f32)))
+    let bag: Option<u32> = mui_slot_grid(mut ctx, win, "bag", win.place(at(7.0f32, 83.0f32, 162.0f32, 54.0f32)), 9u32, 3u32, st.inv_keys[0u64..27u64], st.inv_amts[0u64..27u64])
+    let bar: Option<u32> = mui_slot_grid(mut ctx, win, "bar", win.place(at(7.0f32, 141.0f32, 162.0f32, 18.0f32)), 9u32, 1u32, st.inv_keys[27u64..36u64], st.inv_amts[27u64..36u64])
+    st.clicked_inv = if bag is .Some(bi) { .Some(bi) } else if bar is .Some(hi) { .Some(hi + 27u32) } else { .None }
+    win
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_scope_ops() -> u32 {
+    let root: MuiScope = MuiScope.new(marrow.rect(0.0f32, 0.0f32, 480.0f32, 270.0f32), false)
+    let win_r: marrow.Rect = root.place(size(176.0f32, 166.0f32).center())
+    let child: MuiScope = root.child(size(176.0f32, 166.0f32).center())
+    let padded: MuiScope = child.pad(7.0f32)
+    let gspec: layout.GridSpec = layout.GridSpec.new(9u32, SLOT_PX, SLOT_PX)
+    let c0: marrow.Rect = padded.grid(gspec, 0u64)
+    let c35: marrow.Rect = padded.grid(gspec, 35u64)
+    let c_oob: marrow.Rect = padded.grid(gspec, 5000000000u64)
+
+    let fspec: layout.FlexSpec = layout.FlexSpec.new()
+    let items: [layout.FlexItem; 3] = [
+        layout.FlexItem.fixed(20.0f32, 16.0f32),
+        layout.FlexItem.flex(0.0f32, 1.0f32, 16.0f32),
+        layout.FlexItem.fixed(20.0f32, 16.0f32),
+    ]
+    let row_out: [marrow.Rect; 3] = [rect_zero(); 3]
+    let col_out: [marrow.Rect; 3] = [rect_zero(); 3]
+    padded.row(fspec, items, mut row_out)
+    padded.col(fspec, items, mut col_out)
+
+    let ok: bool = win_r.x == 152.0f32
+        && win_r.y == 52.0f32
+        && c0.x == 159.0f32
+        && c35.w == 18.0f32
+        && c_oob.w == 0.0f32
+        && row_out[0u64].w == 20.0f32
+        && row_out[2u64].w == 20.0f32
+        && col_out[0u64].h == 20.0f32
+    if ok { 1u32 } else { 0u32 }
+}
+
+priv fn count_role(ctx: ui.UiContext, role: marrow.UiRole) -> u64 {
+    let c: u64 = 0u64
+    let i: u64 = 0u64
+    while i < ctx.nodes.len() {
+        if ctx.nodes[i].role == role {
+            c += 1u64
+        }
+        i += 1u64
+    }
+    c
+}
+
+test "crusher_screen_light_and_dark_sharp_integer_and_interactive" {
+    let ctx: ui.UiContext = ui.UiContext.new()
+    let st: CrusherState = new_crusher_state()
+
+    // Light mode, hovering the output slot (centered win at x=152, y=52 => out at 264, 79).
+    ui.begin_frame_logical(mut ctx, 480i32, 270i32, 2.0f32, 270.0f32, 85.0f32, false, false, 0.0f32)
+    let win_light: MuiScope = draw_crusher(mut ctx, false, mut st)
+    assert win_light.bounds.x == 152.0f32 && win_light.bounds.y == 52.0f32
+    assert win_light.tokens().surface_bg == 0xC6C6C6FFu32
+    // 3 machine slots + 27 bag + 9 hotbar = 39 slots on Process tab.
+    assert count_role(ctx, marrow.UiRole.Slot) == 39u64
+    assert ui.layer_inst_count(ctx, ui.LAYER_TOOLTIP) > 0u32
+    assert ctx.last_tooltip_rect.w > 0.0f32
+    assert ui.find_node_bounds(ctx, "crusher/win") is .Some(_)
+    assert ui.find_node_bounds(ctx, "crusher/energy") is .Some(_)
+    assert ui.find_node_bounds(ctx, "crusher/bag_0") is .Some(_)
+    assert ui.find_node_bounds(ctx, "crusher/bar_8") is .Some(_)
+    assert_all_instances_sharp_and_integer(mut ctx)
+
+    // Dark mode, hovering energy gauge (x=162..176, y=71..121) and clicking Config tab via inject_click.
+    ui.inject_click(mut ctx, "crusher/tab_1")
+    ui.begin_frame_logical(mut ctx, 480i32, 270i32, 2.0f32, 166.0f32, 90.0f32, false, false, 0.0f32)
+    let win_dark: MuiScope = draw_crusher(mut ctx, true, mut st)
+    assert win_dark.tokens().surface_bg == 0x282B33FFu32
+    assert st.tabs.page == 1u32
+    assert ui.layer_inst_count(ctx, ui.LAYER_TOOLTIP) > 0u32
+    assert_all_instances_sharp_and_integer(mut ctx)
+
+    // On Config tab, toggle Auto-Eject and cycle Redstone mode + click hotbar slot 0.
+    ui.inject_click(mut ctx, "crusher/eject")
+    ui.inject_click(mut ctx, "crusher/rs")
+    ui.inject_click(mut ctx, "crusher/bar_0")
+    ui.begin_frame_logical(mut ctx, 480i32, 270i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let _: MuiScope = draw_crusher(mut ctx, true, mut st)
+    assert st.auto_eject == true
+    assert st.redstone == 1u32
+    assert st.clicked_inv == .Some(27u32)
+    assert count_role(ctx, marrow.UiRole.Slot) == 36u64
+    assert_all_instances_sharp_and_integer(mut ctx)
+}
+
+test "scope_zero_alloc_budget_and_layout_helpers" {
+    assert zero_alloc_scope_ops() == 1u32
+
+    let s: MuiScope = MuiScope.new(marrow.rect(10.3f32, 20.7f32, 200.4f32, 100.6f32), true)
+    assert is_whole_px(s.bounds.x) && is_whole_px(s.bounds.y)
+    assert is_whole_px(s.bounds.w) && is_whole_px(s.bounds.h)
+
+    let p: MuiScope = s.with_prefix("mek")
+    assert p.id("btn") == "mek/btn"
+    assert p.id("") == "mek"
+    assert s.id("btn") == "btn"
+    let pf: MuiScope = p.pad(5.0f32)
+    assert pf.bounds.x == s.bounds.x + 5.0f32
+    assert pf.bounds.w == s.bounds.w - 10.0f32
+    assert pf.id_prefix == "mek"
+
+    // Large row (> 64 stack scratch) falls back cleanly and stays whole-pixel snapped.
+    let big_items: Vec<layout.FlexItem> = Vec.filled<layout.FlexItem>(70u64, layout.FlexItem.fixed(4.0f32, 8.0f32))
+    let big_out: Vec<marrow.Rect> = Vec.filled<marrow.Rect>(70u64, rect_zero())
+    let wide: MuiScope = MuiScope.new(marrow.rect(0.0f32, 0.0f32, 400.0f32, 20.0f32), false)
+    wide.row(layout.FlexSpec.new(), big_items.view_of(), mut big_out)
+    assert big_out[0u64].x == 0.0f32 && big_out[69u64].x == 276.0f32
+
+    // NaN/Inf inputs sanitize cleanly.
+    let nan: f32 = 0.0f32 / 0.0f32
+    let bad: MuiScope = MuiScope.new(marrow.rect(nan, nan, -10.0f32, nan), false)
+    assert bad.bounds.x == 0.0f32 && bad.bounds.y == 0.0f32 && bad.bounds.w == 0.0f32 && bad.bounds.h == 0.0f32
+}
+
+test "button_toggle_cycle_and_slider_interactions" {
+    let ctx: ui.UiContext = ui.UiContext.new()
+    let btn_r: marrow.Rect = marrow.rect(20.0f32, 20.0f32, 80.0f32, 20.0f32)
+    let cyc_r: marrow.Rect = marrow.rect(20.0f32, 50.0f32, 80.0f32, 20.0f32)
+    let sld_r: marrow.Rect = marrow.rect(20.0f32, 80.0f32, 108.0f32, 16.0f32)
+
+    // Pointer click on enabled button hits; disabled button ignores click.
+    ui.begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 40.0f32, 28.0f32, true, true, 0.0f32)
+    let root: MuiScope = MuiScope.root(ctx, false)
+    assert mui_button(mut ctx, root, "ok", "OK", btn_r) == true
+    assert mui_button_enabled(mut ctx, root, "no", "Nope", false, btn_r) == false
+    assert_all_instances_sharp_and_integer(mut ctx)
+
+    // Cycle button wraps 0 -> 1 -> 2 -> 0, normalizes out-of-range, and handles count == 0.
+    let v: u32 = 0u32
+    let step: u32 = 0u32
+    while step < 3u32 {
+        ui.begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 50.0f32, 58.0f32, true, true, 0.0f32)
+        let r_scope: MuiScope = MuiScope.root(ctx, true)
+        v = mui_cycle_button(mut ctx, r_scope, "mode", "Mode", v, 3u32, cyc_r)
+        assert v == (step + 1u32) % 3u32
+        assert_all_instances_sharp_and_integer(mut ctx)
+        step += 1u32
+    }
+    ui.begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 50.0f32, 58.0f32, true, true, 0.0f32)
+    assert mui_cycle_button(mut ctx, MuiScope.root(ctx, false), "zero", "Empty", 7u32, 0u32, cyc_r) == 0u32
+
+    // Slider click at midpoint (20 + 54 = 74), drag to right edge, release.
+    let sv: f32 = 0.0f32
+    ui.begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 74.0f32, 88.0f32, true, true, 0.0f32)
+    sv = mui_slider(mut ctx, MuiScope.root(ctx, true), "spd", "Speed", sv, 0.0f32, 100.0f32, sld_r)
+    assert std.f32.abs(sv - 50.0f32) < 0.01f32
+    assert_all_instances_sharp_and_integer(mut ctx)
+
+    // Drag outside left edge while holding clamps to min (0.0).
+    ui.begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 5.0f32, 88.0f32, true, false, 0.0f32)
+    sv = mui_slider(mut ctx, MuiScope.root(ctx, true), "spd", "Speed", sv, 0.0f32, 100.0f32, sld_r)
+    assert sv == 0.0f32
+
+    // Drag to right edge with step=25 snaps cleanly to 100.
+    ui.begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 127.0f32, 88.0f32, true, false, 0.0f32)
+    sv = mui_slider_stepped(mut ctx, MuiScope.root(ctx, false), "spd", "Speed", sv, 0.0f32, 100.0f32, 25.0f32, sld_r)
+    assert sv == 100.0f32
+    assert_all_instances_sharp_and_integer(mut ctx)
+}
+
+test "scroll_popup_drag_and_clip_layer_balance" {
+    let ctx: ui.UiContext = ui.UiContext.new()
+    let scroll: layout.ScrollState = layout.ScrollState.new(200.0f32, 48.0f32, 20.0f32)
+    let panel: layout.DraggablePanel = layout.DraggablePanel.new(30.0f32, 20.0f32, 120.0f32, 80.0f32)
+
+    // Frame 1: wheel down inside scroll area (negative delta increases offset_y in GLFW/MC).
+    ui.begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 60.0f32, 60.0f32, false, false, -2.0f32)
+    let root: MuiScope = MuiScope.root(ctx, true)
+    let (win, out0): (MuiScope, layout.DragOutcome) = mui_panel_draggable(mut ctx, root, "drag", "List", mut panel)
+    assert out0 == layout.DragOutcome.Idle
+    let (content, guard): (MuiScope, ScrollGuard) = mui_scroll_begin(mut ctx, win, marrow.rect(36.0f32, 40.0f32, 100.0f32, 50.0f32), mut scroll)
+    assert scroll.offset_y == 40.0f32
+    assert is_whole_px(content.bounds.y)
+    let before_inner: u32 = ui.layer_inst_count(ctx, ui.LAYER_BASE)
+    ui.rect_fill(mut ctx, marrow.rect(40.0f32, 45.0f32, 20.0f32, 10.0f32), 0x336699FFu32, 0u8)
+    // Open a nested popup anchored past the right/bottom edge while inside a scroll clip.
+    let pop: MuiScope = mui_popup_begin(mut ctx, root, "pop", "Confirm", at(280.0f32, 170.0f32, 90.0f32, 50.0f32))
+    assert ui.current_layer(ctx) == ui.LAYER_POPOVER
+    assert pop.bounds.x + pop.bounds.w <= 320.0f32
+    assert pop.bounds.y + pop.bounds.h <= 200.0f32
+    mui_popup_end(mut ctx)
+    assert ui.current_layer(ctx) == ui.LAYER_BASE
+    assert ui.layer_inst_count(ctx, ui.LAYER_POPOVER) > 0u32
+    assert count_role(ctx, marrow.UiRole.Popover) == 1u64
+    mui_scroll_end(mut ctx, guard, scroll)
+    assert_all_instances_sharp_and_integer(mut ctx)
+    let raw: [u8] = ctx.inst_bytes.view_of()
+    let bg_n: u64 = ui.layer_inst_count(ctx, ui.LAYER_BG).to_u64()
+    assert inst_clip_at(raw, bg_n + before_inner.to_u64()) > 0u8
+
+    // Frame 2: start dragging panel title bar at (50, 26).
+    ui.begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 50.0f32, 26.0f32, true, true, 0.0f32)
+    let (_, out1): (MuiScope, layout.DragOutcome) = mui_panel_draggable(mut ctx, MuiScope.root(ctx, false), "drag", "List", mut panel)
+    assert out1 == layout.DragOutcome.Started && panel.dragging
+
+    // Frame 3: move pointer far right; panel moves and clamps inside viewport (320 - 120 = 200).
+    ui.begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 400.0f32, 60.0f32, true, false, 0.0f32)
+    let (moved_win, out2): (MuiScope, layout.DragOutcome) = mui_panel_draggable(mut ctx, MuiScope.root(ctx, false), "drag", "List", mut panel)
+    assert out2 == layout.DragOutcome.Moved
+    assert moved_win.bounds.x == 200.0f32
+    assert moved_win.bounds.y == 54.0f32
+    assert_all_instances_sharp_and_integer(mut ctx)
+
+    // Frame 4: release mouse button ends drag.
+    ui.begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 400.0f32, 60.0f32, false, false, 0.0f32)
+    let (_, out3): (MuiScope, layout.DragOutcome) = mui_panel_draggable(mut ctx, MuiScope.root(ctx, false), "drag", "List", mut panel)
+    assert out3 == layout.DragOutcome.Ended && !panel.dragging
+
+    // Empty scroll rect stays balanced without pushing a clip.
+    let (_, empty_guard): (MuiScope, ScrollGuard) = mui_scroll_begin(mut ctx, MuiScope.root(ctx, false), rect_zero(), mut scroll)
+    assert !empty_guard.clip_pushed
+    mui_scroll_end(mut ctx, empty_guard, scroll)
+    assert_all_instances_sharp_and_integer(mut ctx)
+}
+
+test "progress_sprite_side_tabs_slot_grid_3x3_and_tooltip_clamp" {
+    let ctx: ui.UiContext = ui.UiContext.new()
+    let bg: SpriteRegion = sprite_region(0xBEEFu64, 0.0f32, 0.0f32, 24.0f32, 17.0f32)
+    let fg: SpriteRegion = sprite_region(0xBEEFu64, 24.0f32, 0.0f32, 24.0f32, 17.0f32)
+
+    // Unloaded sprite returns false without silently drawing fallback.
+    ui.begin_frame_logical(mut ctx, 240i32, 160i32, 1.0f32, 238.0f32, 158.0f32, false, false, 0.0f32)
+    let root: MuiScope = MuiScope.root(ctx, false)
+    assert !mui_progress_sprite(mut ctx, root, "sp", 0.5f32, ProgressAxis.Horizontal, bg, fg, marrow.rect(10.0f32, 10.0f32, 24.0f32, 17.0f32))
+    assert ctx.inst_count == 0u32
+
+    // Tooltip at bottom-right corner clamps strictly inside viewport (240x160).
+    let corner: marrow.Rect = marrow.rect(220.0f32, 140.0f32, 20.0f32, 20.0f32)
+    let lines: [str; 1] = ["Clamped safely inside screen"]
+    assert mui_tooltip_if_hovered(mut ctx, corner, "Corner Tip", lines)
+    assert ctx.last_tooltip_rect.x >= 0.0f32 && ctx.last_tooltip_rect.y >= 0.0f32
+    assert ctx.last_tooltip_rect.x + ctx.last_tooltip_rect.w <= 240.0f32
+    assert ctx.last_tooltip_rect.y + ctx.last_tooltip_rect.h <= 160.0f32
+    assert_all_instances_sharp_and_integer(mut ctx)
+
+    // Register a 48x17 packed RGBA8 sprite and verify both horizontal and vertical fills emit FLAG_ITEM_TEX.
+    let pixels: Vec<u8> = Vec.filled<u8>(48u64 * 17u64 * 4u64, 255u8)
+    assert ui.queue_sprite_rgba8(mut ctx, 0xBEEFu64, pixels.view_of(), 48u32, 17u32)
+
+    let side_pager: layout.PagedState = layout.PagedState.new(2u32)
+    ui.begin_frame_logical(mut ctx, 240i32, 160i32, 1.0f32, 10.0f32, 80.0f32, true, true, 0.0f32)
+    let r2: MuiScope = MuiScope.root(ctx, true)
+    assert mui_progress_sprite(mut ctx, r2, "sp_h", 0.5f32, ProgressAxis.Horizontal, bg, fg, marrow.rect(40.0f32, 10.0f32, 24.0f32, 17.0f32))
+    assert mui_progress_sprite(mut ctx, r2, "sp_v", 0.5f32, ProgressAxis.Vertical, bg, fg, marrow.rect(70.0f32, 10.0f32, 14.0f32, 14.0f32))
+    mui_progress_bar(mut ctx, r2, "pb_v", 0.4f32, ProgressAxis.Vertical, 0xF97316FFu32, marrow.rect(92.0f32, 10.0f32, 8.0f32, 20.0f32))
+    let side_labels: [str; 2] = ["A", "B"]
+    assert mui_tabs(mut ctx, r2, "stab", side_labels, TabEdge.Side, marrow.rect(2.0f32, 40.0f32, 24.0f32, 52.0f32), mut side_pager)
+    assert side_pager.page == 1u32
+    // 3x3 crafting grid with short slices and zero-size grid safety.
+    let short_k: [u64; 1] = [99u64]
+    let short_a: [i64; 1] = [3i64]
+    assert mui_slot_grid(mut ctx, r2, "craft", marrow.rect(120.0f32, 10.0f32, 54.0f32, 54.0f32), 3u32, 3u32, short_k, short_a) is .None
+    assert mui_slot_grid(mut ctx, r2, "empty", rect_zero(), 0u32, 3u32, short_k, short_a) is .None
+    assert count_role(ctx, marrow.UiRole.Slot) == 9u64
+    assert_all_instances_sharp_and_integer(mut ctx)
+
+    let raw: [u8] = ctx.inst_bytes.view_of()
+    assert (inst_flags_at(raw, 0u64) & ui.FLAG_ITEM_TEX) != 0u8
+}
+
+test "edge_cases_short_flex_out_scroll_drag_owner_mod_and_tiny_widgets" {
+    // Flex row/col with items.len() > out.len() writes exactly out.len() without panic.
+    let scope: MuiScope = MuiScope.new(marrow.rect(0.0f32, 0.0f32, 100.0f32, 100.0f32), false)
+    let five: [layout.FlexItem; 5] = [layout.FlexItem.fixed(10.0f32, 10.0f32); 5]
+    let two: [marrow.Rect; 2] = [rect_zero(); 2]
+    scope.row(layout.FlexSpec.new(), five, mut two)
+    assert two[0u64].x == 0.0f32 && two[1u64].x == 10.0f32
+    scope.col(layout.FlexSpec.new(), five, mut two)
+    assert two[0u64].y == 0.0f32 && two[1u64].y == 10.0f32
+
+    // Scrollbar track drag + owner_mod qualification + tooltip not hovered + tiny rects.
+    let ctx: ui.UiContext = ui.UiContext.new()
+    let scroll: layout.ScrollState = layout.ScrollState.new(240.0f32, 48.0f32, 16.0f32)
+    ui.inject_click(mut ctx, "mod:testmod/sub/go")
+    ui.begin_frame_logical(mut ctx, 200i32, 120i32, 1.0f32, 104.0f32, 50.0f32, true, true, 0.0f32)
+    ui.set_owner_mod(mut ctx, "testmod")
+    let root: MuiScope = MuiScope.root(ctx, false).with_prefix("sub")
+    assert mui_button(mut ctx, root, "go", "Go", marrow.rect(0.0f32, 0.0f32, 30.0f32, 16.0f32))
+    let ( _, guard ): (MuiScope, ScrollGuard) = mui_scroll_begin(mut ctx, root, marrow.rect(10.0f32, 20.0f32, 100.0f32, 60.0f32), mut scroll)
+    assert scroll.offset_y > 0.0f32
+    mui_scroll_end(mut ctx, guard, scroll)
+
+    // Unhovered tooltip returns false and emits nothing.
+    let empty_tip: [str; 1] = ["Hidden"]
+    assert !mui_tooltip_if_hovered(mut ctx, marrow.rect(150.0f32, 80.0f32, 20.0f32, 20.0f32), "Nope", empty_tip)
+    assert ui.layer_inst_count(ctx, ui.LAYER_TOOLTIP) == 0u32
+
+    // Tiny rects, NaN/Inf, swapped slider bounds, and 3-tab uneven width stay crisp and safe.
+    let nan: f32 = 0.0f32 / 0.0f32
+    let sv: f32 = mui_slider(mut ctx, root, "sw", "", nan, 10.0f32, 2.0f32, marrow.rect(120.0f32, 10.0f32, 40.0f32, 12.0f32))
+    assert sv >= 2.0f32 && sv <= 10.0f32
+    mui_progress_bar(mut ctx, root, "p_nan", nan, ProgressAxis.Horizontal, 0x22C55EFFu32, marrow.rect(120.0f32, 30.0f32, 1.0f32, 1.0f32))
+    mui_gauge(mut ctx, root, "g_tiny", 1.5f32, 0x3B82F6FFu32, "", "", marrow.rect(125.0f32, 30.0f32, 2.0f32, 2.0f32))
+    let pager3: layout.PagedState = layout.PagedState.new(3u32)
+    let labels3: [str; 3] = ["One", "Two", "Three"]
+    assert !mui_tabs(mut ctx, root, "t3", labels3, TabEdge.Top, marrow.rect(10.0f32, 90.0f32, 100.0f32, 18.0f32), mut pager3)
+    assert_all_instances_sharp_and_integer(mut ctx)
+
+    // Clicking center cell (idx 4) of a 3x3 slot grid returns Some(4).
+    ui.begin_frame_logical(mut ctx, 200i32, 120i32, 1.0f32, 30.0f32, 30.0f32, true, true, 0.0f32)
+    let k0: [u64; 1] = [1u64]
+    let a0: [i64; 1] = [1i64]
+    let hit: Option<u32> = mui_slot_grid(mut ctx, MuiScope.root(ctx, true), "g3", marrow.rect(10.0f32, 10.0f32, 54.0f32, 54.0f32), 3u32, 3u32, k0, a0)
+    assert hit == .Some(4u32)
+    assert_all_instances_sharp_and_integer(mut ctx)
+}

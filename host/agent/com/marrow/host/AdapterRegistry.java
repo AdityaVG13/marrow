@@ -12,6 +12,7 @@ import static java.lang.constant.ConstantDescs.*;
 
 public final class AdapterRegistry implements MarrowBridge.Dispatcher {
     private static final int GLFW_CURSOR = 0x00033001, GLFW_CURSOR_NORMAL = 0x00034001, GLFW_CURSOR_DISABLED = 0x00034003;
+    private static final long INV_SYNC_HOOKS = HOOK_HUD_2D | HOOK_BLOCK_INTERACT;
     private final NativeRuntime rt;
     private final HostServer server;
     public final ContentBridge content;
@@ -21,7 +22,7 @@ public final class AdapterRegistry implements MarrowBridge.Dispatcher {
     private final long[] prevKeys = new long[8];
     private int prevButtons, mcVer, readyFrames, lastFrameFog;
     public int lastMoveFlags, lastBotKeys; public float lastBotYaw, lastBotPitch;
-    private Object mc, cursorScreen, resConsume, resFail, invMat;
+    private Object mc, cursorScreen, resConsume, resFail, resSuccess, resItemSuccess, invMat;
     private ClassLoader loader;
     private boolean is121, handlesReady, glfwReady, splashDone, fboGlChecked, virtualInputActive, prevBotAtk, prevBotUse;
     private volatile boolean mcAssetsSent;
@@ -43,7 +44,12 @@ public final class AdapterRegistry implements MarrowBridge.Dispatcher {
     }
 
     @Override public int onHook(long hookBit) { return applyOut(rt.dispatch(hookBit)); }
-    @Override public void onServerTick(Object srv) { server.onServerTick(srv); server.drainIfOwned(content); }
+    @Override public void onServerTick(Object srv) {
+        server.ensureInit(srv);
+        if (rt.isInitialized() && (MarrowBridge.activeHooksMask & INV_SYNC_HOOKS) != 0L)
+            content.syncServerPlayerInv(srv, rt.frame.get(INT_LE, OFF_MC_VERSION_ID) == MC_1_21_1);
+        server.onServerTick(srv); server.drainIfOwned(content);
+    }
     @Override public void onPlayerJoin(Object p) { server.onPlayerJoin(p); }
     @Override public void onPlayerLeave(Object p) { server.onPlayerLeave(p); }
     @Override public void onNetC2S(Object pkt) { server.onNetC2S(pkt); }
@@ -87,6 +93,8 @@ public final class AdapterRegistry implements MarrowBridge.Dispatcher {
             if (op == CMD_CURSOR) setCursorGrab(fl == 0);
             else { content.handleCommand(op, fl, p, mc, server.getServer(), is121, winHandle); if (op == CMD_OPEN_SCREEN) setCursorGrab(content.activeScreenId == 0); }
         });
+        if ((MarrowBridge.activeHooksMask & INV_SYNC_HOOKS) != 0L && ContentBridge.singleplayerServer(mc, is121) == null)
+            try { content.syncPlayerInv(getObj(fPlayer, mc), is121); } catch (Throwable ignored) {}
         int out = consumeFrameOut() | rt.dispatchIfActive(HOOK_CLIENT_TICK) | consumeFrameOut();
         applyOut(out);
         if (virtualInputActive && (out & OUT_MOVEMENT_OVERRIDE) == 0) releaseVirtualInput();
@@ -150,23 +158,35 @@ public final class AdapterRegistry implements MarrowBridge.Dispatcher {
             else if (kind == EV_BLOCK_PLACE && b != null) { pos = call0(b, v121 ? "a" : "getClickedPos"); pl = call0(b, v121 ? "o" : "getPlayer"); d = call0(b, v121 ? "p" : "getHand"); lvl = call0(b, v121 ? "q" : "getLevel"); }
             else if (kind == EV_BLOCK_INTERACT) { lvl = a; pl = c; if (b != null) { pos = call0(b, v121 ? "a" : "getBlockPos"); dir = call0(b, v121 ? "b" : "getDirection"); } }
         } catch (Throwable ignored) {}
-        return emitBlockHook(kind, kind == EV_BLOCK_PLACE ? HOOK_BLOCK_PLACE : kind == EV_BLOCK_BREAK ? HOOK_BLOCK_BREAK : HOOK_BLOCK_INTERACT, 0, lvl, pos, pl, dir, d, tag);
+        return emitBlockHook(kind, kind == EV_BLOCK_PLACE ? HOOK_BLOCK_PLACE : kind == EV_BLOCK_BREAK ? HOOK_BLOCK_BREAK : HOOK_BLOCK_INTERACT, 0, lvl, pos, pl, dir, d, null, tag);
     }
     @Override public int onBlockUse(int defId, Object s, Object lvl, Object pos, Object pl, Object hit, int tag) {
-        Object dir = null; try { if (hit != null) dir = call0(hit, tag == MC_1_21_1 ? "b" : "getDirection"); } catch (Throwable ignored) {}
-        return emitBlockHook(EV_BLOCK_INTERACT, HOOK_BLOCK_INTERACT, defId, lvl, pos, pl, dir, null, tag);
+        return onBlockInteract(defId, null, s, lvl, pos, pl, null, hit, tag);
     }
-    @Override public void onBlockPlace(int defId, Object s, Object lvl, Object pos, Object pl, Object stk, int tag) { emitBlockHook(EV_BLOCK_PLACE, HOOK_BLOCK_PLACE, defId, lvl, pos, pl, null, null, tag); }
-    @Override public void onBlockBreak(int defId, Object s, Object lvl, Object pos, boolean moved, int tag) { emitBlockHook(EV_BLOCK_BREAK, HOOK_BLOCK_BREAK, defId, lvl, pos, null, null, null, tag); }
-    private int emitBlockHook(int kind, long hookBit, int defId, Object lvl, Object pos, Object pl, Object dir, Object handObj, int tag) {
-        boolean v121 = (tag == MC_1_21_1); long pos64 = 0L; int pid = 0, face = 0, hand = 0, sneak = 0, dim = 0;
+    @Override public int onBlockInteract(int defId, Object stk, Object s, Object lvl, Object pos, Object pl, Object hand, Object hit, int tag) {
+        Object dir = null; try { if (hit != null) dir = call0(hit, tag == MC_1_21_1 ? "b" : "getDirection"); } catch (Throwable ignored) {}
+        return emitBlockHook(EV_BLOCK_INTERACT, HOOK_BLOCK_INTERACT, defId, lvl, pos, pl, dir, hand, stk, tag);
+    }
+    @Override public void onBlockPlace(int defId, Object s, Object lvl, Object pos, Object pl, Object stk, int tag) { emitBlockHook(EV_BLOCK_PLACE, HOOK_BLOCK_PLACE, defId, lvl, pos, pl, null, null, null, tag); }
+    @Override public void onBlockBreak(int defId, Object s, Object lvl, Object pos, boolean moved, int tag) { emitBlockHook(EV_BLOCK_BREAK, HOOK_BLOCK_BREAK, defId, lvl, pos, null, null, null, null, tag); }
+    private int emitBlockHook(int kind, long hookBit, int defId, Object lvl, Object pos, Object pl, Object dir, Object handObj, Object stk, int tag) {
+        boolean v121 = (tag == MC_1_21_1); long pos64 = 0L; int pid = 0, face = 0, clickedFace = -1, hand = 0, sneak = 0, dim = 0;
+        if (loader == null) { Object src = lvl != null ? lvl : pl != null ? pl : stk; if (src != null) loader = src.getClass().getClassLoader(); }
         try {
             if (pos != null) pos64 = ((Number) call0(pos, v121 ? "a" : "asLong")).longValue();
-            if (pl != null) { if (call0(pl, v121 ? "an" : "getId") instanceof Number n) pid = n.intValue() & 0xFF; if (!v121 && Boolean.TRUE.equals(call0(pl, "isShiftKeyDown"))) sneak = 1; }
-            if (dir instanceof Enum<?> e) face = e.ordinal() & 7;
+            if (pl != null) {
+                if (call0(pl, v121 ? "an" : "getId") instanceof Number n) pid = n.intValue() & 0xFF;
+                if (Boolean.TRUE.equals(call0(pl, v121 ? "bW" : "isShiftKeyDown"))) sneak = 1;
+            }
+            if (dir != null) {
+                Object dv = call0(dir, v121 ? "d" : "get3DDataValue");
+                int f = dv instanceof Number n ? n.intValue() : (dir instanceof Enum<?> e ? e.ordinal() : -1);
+                if (f >= 0 && f <= 5) { face = f; clickedFace = f; }
+            }
             if (handObj instanceof Enum<?> e) hand = e.ordinal() & 1;
             dim = dimId(lvl, v121);
         } catch (Throwable ignored) {}
+        if (kind == EV_BLOCK_INTERACT) content.writeInteractSnapshot(stk, pl, hand, clickedFace, sneak, v121);
         rt.pushEvent(kind, pid | (face << 8) | (hand << 11) | (sneak << 12) | ((dim & 7) << 13), (int) pos64, (int) (pos64 >>> 32), defId);
         return applyOut(rt.dispatchIfActive(hookBit));
     }
@@ -189,11 +209,14 @@ public final class AdapterRegistry implements MarrowBridge.Dispatcher {
     }
     @Override public Object interactionResult(int code, int tag) {
         try {
+            boolean v121 = (tag == MC_1_21_1); ClassLoader cl = loader != null ? loader : Thread.currentThread().getContextClassLoader();
+            if (v121 && code == 3) return resItemSuccess != null ? resItemSuccess : (resItemSuccess = Class.forName("bqt", true, cl).getField("a").get(null));
             if (resConsume == null) {
-                boolean v121 = (tag == MC_1_21_1); Class<?> c = Class.forName(v121 ? "bqr" : "net.minecraft.world.InteractionResult", true, loader != null ? loader : Thread.currentThread().getContextClassLoader());
+                Class<?> c = Class.forName(v121 ? "bqr" : "net.minecraft.world.InteractionResult", true, cl);
                 resConsume = c.getField(v121 ? "c" : "CONSUME").get(null); resFail = c.getField(v121 ? "f" : "FAIL").get(null);
+                try { resSuccess = c.getField(v121 ? "a" : "SUCCESS").get(null); } catch (Throwable ignored) {}
             }
-            return code == 0 ? resConsume : resFail;
+            return code == 0 ? resConsume : (code == 2 || code == 3) ? resSuccess : resFail;
         } catch (Throwable ignored) { return null; }
     }
     void sendMcAssets() {

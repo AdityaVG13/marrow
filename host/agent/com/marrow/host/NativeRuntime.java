@@ -14,7 +14,7 @@ public final class NativeRuntime {
     // Global arena keeps marrow.dll mapped for process lifetime (avoids Windows FlsAlloc teardown crash).
     private static final Arena GLOBAL = Arena.global();
 
-    public final MemorySegment frame, eventRing, cmdRing, packetArena;
+    public final MemorySegment frame, eventRing, cmdRing, packetArena, playerInv;
     public final boolean headless, agent;
     public final Path gameDir;
     public final long startNs = System.nanoTime();
@@ -27,10 +27,10 @@ public final class NativeRuntime {
     public NativeRuntime(Path agentDir, Path gameDir, String dllProp, String clotProp, boolean headless, boolean agent) {
         this.gameDir = gameDir; this.headless = headless; this.agent = agent;
         frame = GLOBAL.allocate(HOST_FRAME_BYTES, ALIGNMENT); eventRing = GLOBAL.allocate(EVENT_RING_BYTES, ALIGNMENT);
-        cmdRing = GLOBAL.allocate(CMD_RING_BYTES, ALIGNMENT); packetArena = GLOBAL.allocate(PACKET_ARENA_BYTES, ALIGNMENT);
+        cmdRing = GLOBAL.allocate(CMD_RING_BYTES, ALIGNMENT); packetArena = GLOBAL.allocate(PACKET_ARENA_BYTES, ALIGNMENT); playerInv = GLOBAL.allocate(PLAYER_INV_BYTES, ALIGNMENT);
         frame.set(INT_LE, OFF_MAGIC, MAGIC); frame.set(INT_LE, OFF_ABI_VERSION, ABI_VERSION);
         frame.set(LONG_LE, OFF_EVENT_RING_ADDR, eventRing.address()); frame.set(LONG_LE, OFF_CMD_RING_ADDR, cmdRing.address());
-        frame.set(LONG_LE, OFF_PACKET_ARENA_ADDR, packetArena.address()); frame.set(FLOAT_LE, OFF_OUT_FOV_SCALE, 1.0f);
+        frame.set(LONG_LE, OFF_PACKET_ARENA_ADDR, packetArena.address()); frame.set(LONG_LE, OFF_PLAYER_INV_ADDR, playerInv.address()); frame.set(FLOAT_LE, OFF_OUT_FOV_SCALE, 1.0f);
         frame.set(SHORT_LE, HF_BAKE_ICON_CAP, (short) BAKE_ICON_CAP);
         MarrowBridge.frameAddr = frame.address(); MarrowBridge.eventRingAddr = eventRing.address();
         MarrowBridge.cmdRingAddr = cmdRing.address(); MarrowBridge.packetArenaAddr = packetArena.address(); MarrowBridge.frameView = frame.asByteBuffer();

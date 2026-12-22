@@ -1,4 +1,9 @@
-/* Zero-JDK-header JNI forwarders for com.marrow.bridge.MarrowNative.
+/* Zero-JDK-header JNI bridge helpers for com.marrow.bridge.MarrowNative.
+ * Exported as plain C msys_jni_* entrypoints and re-exported under the exact
+ * Java_com_marrow_bridge_MarrowNative_* ABI by Blood @export shims in
+ * packages/runtime/jni_exports.blood so linkers using -exported_symbols_list
+ * and -dead_strip (such as macOS arm64) keep all 14 symbols with no duplicate
+ * symbol collisions across PE, ELF, and Mach-O.
  * Resolves marrow_* / blood_* via explicit callback registration or lazy
  * self-module symbol lookup so marrow/sys links standalone with no unresolved symbols. */
 
@@ -15,22 +20,20 @@
 
 #ifdef _WIN32
 #include <windows.h>
-#define MSYS_JNIEXPORT __declspec(dllexport)
 #define MSYS_JNICALL __stdcall
 #else
 #include <dlfcn.h>
 #include <sched.h>
-#define MSYS_JNIEXPORT __attribute__((visibility("default")))
 #define MSYS_JNICALL
 #endif
 
 /* Note: In standard C jni.h, native methods take `JNIEnv *env` where
  * `JNIEnv` is `const struct JNINativeInterface_ *`. Here `JNIEnv` is
- * kept as the single pointer passed in register 0 to preserve all 10
- * existing export signatures untouched. */
+ * kept as the single pointer passed in register 0 and accepted as uint64_t
+ * from the Blood @export forwarding shims across all 64-bit ABIs (on Windows
+ * x64, JNICALL / __stdcall is identical to the standard C calling convention). */
 typedef void *JNIEnv;
 typedef void *jobject;
-typedef void *jclass;
 typedef void *jbyteArray;
 typedef int64_t jlong;
 typedef int32_t jint;
@@ -116,6 +119,11 @@ static msys_jni_state_t g_jni_state = 0;
 static MsysJniExtCbs g_jni_ext_cbs;
 static msys_jni_state_t g_jni_ext_state = 0;
 
+/* Captures blood_cdylib_last_trap() right after each forwarded marrow_* call,
+ * before the outer Blood @export JNI wrapper clears Blood's thread-local trap
+ * flag on clean exit (and before jni_last_trap clears it on entry). */
+static _Thread_local int32_t g_jni_last_trap = 0;
+
 static void msys_jni_yield(void) {
 #ifdef _WIN32
     SwitchToThread();
@@ -148,6 +156,11 @@ static void msys_jni_state_release_ready(msys_jni_state_t *state) {
 #else
     __atomic_store_n(state, 2, __ATOMIC_RELEASE);
 #endif
+}
+
+static void *msys_jni_ptr(uint64_t addr) {
+    if (addr == 0u || (uint64_t)(uintptr_t)addr != addr) return NULL;
+    return (void *)(uintptr_t)addr;
 }
 
 static void msys_assign_fn(void *dst, uint64_t addr) {
@@ -186,6 +199,7 @@ void msys_register_jni_cbs(
         msys_jni_yield();
     }
     g_jni_cbs = next;
+    g_jni_last_trap = 0;
     msys_jni_state_release_ready(&g_jni_state);
 }
 
@@ -363,61 +377,82 @@ static int msys_jni_copy_bytes(
     return 0;
 }
 
-MSYS_JNIEXPORT jint MSYS_JNICALL Java_com_marrow_bridge_MarrowNative_abiVersion(JNIEnv env, jclass cls) {
-    (void)env; (void)cls;
+static void msys_jni_capture_trap(void) {
+    if (msys_jni_state_load(&g_jni_state) != 2) msys_jni_ensure();
+    msys_jni_last_trap_fn lt = g_jni_cbs.last_trap;
+    g_jni_last_trap = lt ? lt() : 0;
+}
+
+int32_t msys_jni_abi_version(uint64_t env_raw, uint64_t cls_raw) {
+    (void)env_raw; (void)cls_raw;
+    g_jni_last_trap = 0;
     msys_jni_ensure();
     msys_jni_abi_version_fn fn = g_jni_cbs.abi_version;
-    return fn ? fn() : 0;
+    if (!fn) return 0;
+    int32_t rc = fn();
+    msys_jni_capture_trap();
+    return rc;
 }
 
-MSYS_JNIEXPORT jint MSYS_JNICALL Java_com_marrow_bridge_MarrowNative_init(
-    JNIEnv env, jclass cls, jlong frame_addr, jlong gl_loader
-) {
-    (void)env; (void)cls;
+int32_t msys_jni_init(uint64_t env_raw, uint64_t cls_raw, int64_t frame_addr, int64_t gl_loader) {
+    (void)env_raw; (void)cls_raw;
+    g_jni_last_trap = 0;
     msys_jni_ensure();
     msys_jni_init_fn fn = g_jni_cbs.init;
-    return fn ? fn((uint64_t)frame_addr, (uint64_t)gl_loader) : -1;
+    if (!fn) return -1;
+    int32_t rc = fn((uint64_t)frame_addr, (uint64_t)gl_loader);
+    msys_jni_capture_trap();
+    return rc;
 }
 
-MSYS_JNIEXPORT void MSYS_JNICALL Java_com_marrow_bridge_MarrowNative_shutdown(JNIEnv env, jclass cls) {
-    (void)env; (void)cls;
+void msys_jni_shutdown(uint64_t env_raw, uint64_t cls_raw) {
+    (void)env_raw; (void)cls_raw;
+    g_jni_last_trap = 0;
     msys_jni_ensure();
     msys_jni_shutdown_fn fn = g_jni_cbs.shutdown;
-    if (fn) fn();
+    if (!fn) return;
+    fn();
+    msys_jni_capture_trap();
 }
 
-MSYS_JNIEXPORT jint MSYS_JNICALL Java_com_marrow_bridge_MarrowNative_dispatch(
-    JNIEnv env, jclass cls, jlong frame_addr, jlong hook_bit
-) {
-    (void)env; (void)cls;
+int32_t msys_jni_dispatch(uint64_t env_raw, uint64_t cls_raw, int64_t frame_addr, int64_t hook_bit) {
+    (void)env_raw; (void)cls_raw;
+    g_jni_last_trap = 0;
     msys_jni_ensure();
     msys_jni_dispatch_fn fn = g_jni_cbs.dispatch;
-    return fn ? (jint)fn((uint64_t)frame_addr, (uint64_t)hook_bit) : 0;
+    if (!fn) return 0;
+    int32_t rc = (int32_t)fn((uint64_t)frame_addr, (uint64_t)hook_bit);
+    msys_jni_capture_trap();
+    return rc;
 }
 
-MSYS_JNIEXPORT void MSYS_JNICALL Java_com_marrow_bridge_MarrowNative_onResize(
-    JNIEnv env, jclass cls, jlong frame_addr, jint w, jint h
-) {
-    (void)env; (void)cls;
+void msys_jni_on_resize(uint64_t env_raw, uint64_t cls_raw, int64_t frame_addr, int32_t w, int32_t h) {
+    (void)env_raw; (void)cls_raw;
+    g_jni_last_trap = 0;
     if (w < 0 || h < 0) return;
     msys_jni_ensure();
     msys_jni_on_resize_fn fn = g_jni_cbs.on_resize;
-    if (fn) fn((uint64_t)frame_addr, w, h);
+    if (!fn) return;
+    fn((uint64_t)frame_addr, w, h);
+    msys_jni_capture_trap();
 }
 
-MSYS_JNIEXPORT jint MSYS_JNICALL Java_com_marrow_bridge_MarrowNative_pollControl(
-    JNIEnv env, jclass cls, jlong frame_addr
-) {
-    (void)env; (void)cls;
+int32_t msys_jni_poll_control(uint64_t env_raw, uint64_t cls_raw, int64_t frame_addr) {
+    (void)env_raw; (void)cls_raw;
+    g_jni_last_trap = 0;
     msys_jni_ensure();
     msys_jni_poll_control_fn fn = g_jni_cbs.poll_control;
-    return fn ? fn((uint64_t)frame_addr) : -1;
+    if (!fn) return -1;
+    int32_t rc = fn((uint64_t)frame_addr);
+    msys_jni_capture_trap();
+    return rc;
 }
 
-MSYS_JNIEXPORT jlong MSYS_JNICALL Java_com_marrow_bridge_MarrowNative_query(
-    JNIEnv env, jclass cls, jlong kind, jlong arg, jlong out_addr, jlong out_cap
+int64_t msys_jni_query(
+    uint64_t env_raw, uint64_t cls_raw, int64_t kind, int64_t arg, int64_t out_addr, int64_t out_cap
 ) {
-    (void)env; (void)cls;
+    (void)env_raw; (void)cls_raw;
+    g_jni_last_trap = 0;
     if (out_cap < 0) return -1;
     uint64_t uaddr = (uint64_t)out_addr;
     uint64_t ucap = (uint64_t)out_cap;
@@ -426,48 +461,53 @@ MSYS_JNIEXPORT jlong MSYS_JNICALL Java_com_marrow_bridge_MarrowNative_query(
     msys_jni_ensure();
     msys_jni_query_fn fn = g_jni_cbs.query;
     if (!fn) return -1;
-    return (jlong)fn((uint64_t)kind, (uint64_t)arg, uaddr, ucap);
+    int64_t rc = fn((uint64_t)kind, (uint64_t)arg, uaddr, ucap);
+    msys_jni_capture_trap();
+    return rc;
 }
 
-MSYS_JNIEXPORT jint MSYS_JNICALL Java_com_marrow_bridge_MarrowNative_threadEnter(JNIEnv env, jclass cls) {
-    (void)env; (void)cls;
+int32_t msys_jni_thread_enter(uint64_t env_raw, uint64_t cls_raw) {
+    (void)env_raw; (void)cls_raw;
     msys_jni_ensure();
     msys_jni_thread_enter_fn fn = g_jni_cbs.thread_enter;
     return fn ? fn() : 0;
 }
 
-MSYS_JNIEXPORT void MSYS_JNICALL Java_com_marrow_bridge_MarrowNative_threadLeave(JNIEnv env, jclass cls) {
-    (void)env; (void)cls;
+void msys_jni_thread_leave(uint64_t env_raw, uint64_t cls_raw) {
+    (void)env_raw; (void)cls_raw;
     msys_jni_ensure();
     msys_jni_thread_leave_fn fn = g_jni_cbs.thread_leave;
     if (fn) fn();
 }
 
-MSYS_JNIEXPORT jint MSYS_JNICALL Java_com_marrow_bridge_MarrowNative_lastTrap(JNIEnv env, jclass cls) {
-    (void)env; (void)cls;
+int32_t msys_jni_last_trap(uint64_t env_raw, uint64_t cls_raw) {
+    (void)env_raw; (void)cls_raw;
+    if (g_jni_last_trap != 0) return g_jni_last_trap;
     msys_jni_ensure();
     msys_jni_last_trap_fn fn = g_jni_cbs.last_trap;
     return fn ? fn() : 0;
 }
 
-MSYS_JNIEXPORT jlong MSYS_JNICALL Java_com_marrow_bridge_MarrowNative_directBufferAddress(
-    JNIEnv env, jclass cls, jobject buf
-) {
-    (void)cls;
+int64_t msys_jni_direct_buffer_address(uint64_t env_raw, uint64_t cls_raw, uint64_t buf_raw) {
+    (void)cls_raw;
+    g_jni_last_trap = 0;
+    JNIEnv env = (JNIEnv)msys_jni_ptr(env_raw);
+    jobject buf = (jobject)msys_jni_ptr(buf_raw);
     if (!env || !buf) return 0;
     msys_jni_env_get_direct_addr_fn get_addr = NULL;
     if (!msys_jni_load_fn(env, MSYS_JNI_IDX_GET_DIRECT_BUFFER_ADDRESS, &get_addr, sizeof(get_addr))) {
         return 0;
     }
     void *addr = get_addr(env, buf);
-    return (jlong)(uintptr_t)addr;
+    return (int64_t)(uintptr_t)addr;
 }
 
-MSYS_JNIEXPORT jint MSYS_JNICALL Java_com_marrow_bridge_MarrowNative_mmapClot(
-    JNIEnv env, jclass cls, jint slot, jbyteArray pathUtf8
-) {
-    (void)cls;
-    if (!env || slot < 0 || !pathUtf8) return -1;
+int32_t msys_jni_mmap_clot(uint64_t env_raw, uint64_t cls_raw, int32_t slot, uint64_t path_utf8_raw) {
+    (void)cls_raw;
+    g_jni_last_trap = 0;
+    JNIEnv env = (JNIEnv)msys_jni_ptr(env_raw);
+    jbyteArray path_utf8 = (jbyteArray)msys_jni_ptr(path_utf8_raw);
+    if (!env || slot < 0 || !path_utf8) return -1;
     msys_jni_ext_ensure();
     msys_jni_mmap_clot_fn fn = g_jni_ext_cbs.mmap_clot;
     if (!fn) return -1;
@@ -477,24 +517,29 @@ MSYS_JNIEXPORT jint MSYS_JNICALL Java_com_marrow_bridge_MarrowNative_mmapClot(
     uint64_t path_ptr = 0u;
     uint64_t path_len = 0u;
     if (msys_jni_copy_bytes(
-        env, pathUtf8, MSYS_JNI_MAX_PATH_BYTES, 0,
+        env, path_utf8, MSYS_JNI_MAX_PATH_BYTES, 0,
         path_buf, sizeof(path_buf), &path_heap, &path_ptr, &path_len
     ) != 0) {
         return -1;
     }
 
     int64_t rc = fn((uint64_t)slot, path_ptr, path_len);
+    msys_jni_capture_trap();
     free(path_heap);
     if (rc < (int64_t)INT32_MIN) return -1;
     if (rc > (int64_t)INT32_MAX) return INT32_MAX;
-    return (jint)rc;
+    return (int32_t)rc;
 }
 
-MSYS_JNIEXPORT jint MSYS_JNICALL Java_com_marrow_bridge_MarrowNative_reloadMod(
-    JNIEnv env, jclass cls, jint slot, jbyteArray dllUtf8, jbyteArray shadowUtf8
+int32_t msys_jni_reload_mod(
+    uint64_t env_raw, uint64_t cls_raw, int32_t slot, uint64_t dll_utf8_raw, uint64_t shadow_utf8_raw
 ) {
-    (void)cls;
-    if (!env || slot < 0 || !dllUtf8) return -1;
+    (void)cls_raw;
+    g_jni_last_trap = 0;
+    JNIEnv env = (JNIEnv)msys_jni_ptr(env_raw);
+    jbyteArray dll_utf8 = (jbyteArray)msys_jni_ptr(dll_utf8_raw);
+    jbyteArray shadow_utf8 = (jbyteArray)msys_jni_ptr(shadow_utf8_raw);
+    if (!env || slot < 0 || !dll_utf8 || (shadow_utf8_raw != 0u && !shadow_utf8)) return -1;
     msys_jni_ext_ensure();
     msys_jni_reload_mod_fn fn = g_jni_ext_cbs.reload_mod;
     if (!fn) return -1;
@@ -508,13 +553,13 @@ MSYS_JNIEXPORT jint MSYS_JNICALL Java_com_marrow_bridge_MarrowNative_reloadMod(
     uint64_t shadow_ptr = 0u;
     uint64_t shadow_len = 0u;
     if (msys_jni_copy_bytes(
-        env, dllUtf8, MSYS_JNI_MAX_PATH_BYTES, 0,
+        env, dll_utf8, MSYS_JNI_MAX_PATH_BYTES, 0,
         dll_buf, sizeof(dll_buf), &dll_heap, &dll_ptr, &dll_len
     ) != 0) {
         return -1;
     }
     if (msys_jni_copy_bytes(
-        env, shadowUtf8, MSYS_JNI_MAX_PATH_BYTES, 1,
+        env, shadow_utf8, MSYS_JNI_MAX_PATH_BYTES, 1,
         shadow_buf, sizeof(shadow_buf), &shadow_heap, &shadow_ptr, &shadow_len
     ) != 0) {
         free(dll_heap);
@@ -522,16 +567,21 @@ MSYS_JNIEXPORT jint MSYS_JNICALL Java_com_marrow_bridge_MarrowNative_reloadMod(
     }
 
     int32_t rc = fn((uint64_t)slot, dll_ptr, dll_len, shadow_ptr, shadow_len);
+    msys_jni_capture_trap();
     free(shadow_heap);
     free(dll_heap);
-    return (jint)rc;
+    return rc;
 }
 
-MSYS_JNIEXPORT jint MSYS_JNICALL Java_com_marrow_bridge_MarrowNative_setConfig(
-    JNIEnv env, jclass cls, jbyteArray keyUtf8, jbyteArray valUtf8
+int32_t msys_jni_set_config(
+    uint64_t env_raw, uint64_t cls_raw, uint64_t key_utf8_raw, uint64_t val_utf8_raw
 ) {
-    (void)cls;
-    if (!env || !keyUtf8) return -1;
+    (void)cls_raw;
+    g_jni_last_trap = 0;
+    JNIEnv env = (JNIEnv)msys_jni_ptr(env_raw);
+    jbyteArray key_utf8 = (jbyteArray)msys_jni_ptr(key_utf8_raw);
+    jbyteArray val_utf8 = (jbyteArray)msys_jni_ptr(val_utf8_raw);
+    if (!env || !key_utf8 || (val_utf8_raw != 0u && !val_utf8)) return -1;
     msys_jni_ext_ensure();
     msys_jni_set_config_fn fn = g_jni_ext_cbs.set_config;
     if (!fn) return -1;
@@ -545,13 +595,13 @@ MSYS_JNIEXPORT jint MSYS_JNICALL Java_com_marrow_bridge_MarrowNative_setConfig(
     uint64_t val_ptr = 0u;
     uint64_t val_len = 0u;
     if (msys_jni_copy_bytes(
-        env, keyUtf8, MSYS_JNI_MAX_KEY_BYTES, 0,
+        env, key_utf8, MSYS_JNI_MAX_KEY_BYTES, 0,
         key_buf, sizeof(key_buf), &key_heap, &key_ptr, &key_len
     ) != 0) {
         return -1;
     }
     if (msys_jni_copy_bytes(
-        env, valUtf8, MSYS_JNI_MAX_VAL_BYTES, 1,
+        env, val_utf8, MSYS_JNI_MAX_VAL_BYTES, 1,
         val_buf, sizeof(val_buf), &val_heap, &val_ptr, &val_len
     ) != 0) {
         free(key_heap);
@@ -559,7 +609,8 @@ MSYS_JNIEXPORT jint MSYS_JNICALL Java_com_marrow_bridge_MarrowNative_setConfig(
     }
 
     int32_t rc = fn(0u, key_ptr, key_len, val_ptr, val_len);
+    msys_jni_capture_trap();
     free(val_heap);
     free(key_heap);
-    return (jint)rc;
+    return rc;
 }
