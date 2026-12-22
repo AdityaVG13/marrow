@@ -896,10 +896,25 @@ test "audit: GET /tree escapes special chars, control bytes, UTF-8 truncation, a
     assert tree_ok
 }
 
+// Pure std.sys.Fs test helper exercising `prepare_control_write` without `sys.SysC` (BLK-001).
+// Production `write_control_atomic` delegates exclusively to `sys.SysC.msys_write_file_private`.
+priv fn at_write_control_via_fs(dir: str, path: str, data: [u8]) -> bool needs { std.sys.Fs } {
+    if !prepare_control_write(dir, path) {
+        return false
+    }
+    try {
+        std.sys.Fs.write_atomic(path, data)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
 test "audit: write_control_atomic fails closed and resolve_checked rejects non-files and non-dirs" {
     // 1. EmptyFs fails directory/file creation and must return false (no fallback).
     provide { std.test.EmptyFs } {
-        assert !write_control_atomic(".marrow", ".marrow/control.json", [1u8, 2u8])
+        assert !prepare_control_write(".marrow", ".marrow/control.json")
+        assert !at_write_control_via_fs(".marrow", ".marrow/control.json", [1u8, 2u8])
     }
 
     // 2. Real SystemFs using env temp dir (no hardcoded user path).
@@ -911,25 +926,25 @@ test "audit: write_control_atomic fails closed and resolve_checked rejects non-f
         }
 
         // Empty or control-byte paths fail closed.
-        assert !write_control_atomic("", join_path(base, "c.json"), [1u8])
-        assert !write_control_atomic(base, "", [1u8])
-        assert !write_control_atomic("bad\u{00}dir", join_path(base, "c.json"), [1u8])
-        assert !write_control_atomic(base, "bad\u{00}file", [1u8])
+        assert !at_write_control_via_fs("", join_path(base, "c.json"), [1u8])
+        assert !at_write_control_via_fs(base, "", [1u8])
+        assert !at_write_control_via_fs("bad\u{00}dir", join_path(base, "c.json"), [1u8])
+        assert !at_write_control_via_fs(base, "bad\u{00}file", [1u8])
 
         // Happy path: creates .marrow and writes control.json, then atomically overwrites.
         let mdir: str = marrow_dir_path(base)
         let cpath: str = control_json_path(base)
         let payload1: [u8] = "{\"v\":1}"
         let payload2: [u8] = "{\"v\":2}"
-        assert write_control_atomic(mdir, cpath, payload1)
+        assert at_write_control_via_fs(mdir, cpath, payload1)
         assert read_text_opt(cpath) == .Some("{\"v\":1}")
-        assert write_control_atomic(mdir, cpath, payload2)
+        assert at_write_control_via_fs(mdir, cpath, payload2)
         assert read_text_opt(cpath) == .Some("{\"v\":2}")
 
         // Fail closed when target dir is actually a regular file.
         let blocker_file: str = join_path(base, "not-a-dir")
-        assert write_control_atomic(mdir, blocker_file, payload1)
-        assert !write_control_atomic(blocker_file, join_path(blocker_file, "control.json"), payload1)
+        assert at_write_control_via_fs(mdir, blocker_file, payload1)
+        assert !at_write_control_via_fs(blocker_file, join_path(blocker_file, "control.json"), payload1)
 
         // Fail closed when destination path is a directory (and leave no stray .tmp file).
         let dir_as_file: str = join_path(mdir, "dir-as-control")
@@ -940,7 +955,7 @@ test "audit: write_control_atomic fails closed and resolve_checked rejects non-f
             std.sys.IoError { .. } => false,
         }
         assert mk_d
-        assert !write_control_atomic(mdir, dir_as_file, payload1)
+        assert !at_write_control_via_fs(mdir, dir_as_file, payload1)
 
         // Checked confinement accepts missing leaf, regular file, and rejects dir-as-file or file-as-dir.
         let dev_dir: str = marrow_dev_dir_path(base)
@@ -954,7 +969,7 @@ test "audit: write_control_atomic fails closed and resolve_checked rejects non-f
             std.sys.IoError { .. } => false,
         }
         assert mk_roots
-        assert write_control_atomic(dev_dir, join_path(dev_dir, "real.dll"), payload1)
+        assert at_write_control_via_fs(dev_dir, join_path(dev_dir, "real.dll"), payload1)
         assert resolve_dev_path_checked(base, "real.dll") == .Some(join_path(dev_dir, "real.dll"))
         assert resolve_dev_path_checked(base, "new_mod.dll") == .Some(join_path(dev_dir, "new_mod.dll"))
         assert resolve_dev_path_checked(base, "as_dir.dll") is .None
@@ -962,5 +977,43 @@ test "audit: write_control_atomic fails closed and resolve_checked rejects non-f
         assert resolve_capture_path_checked(base, "shot.png") == .Some(join_path(cap_dir, "shot.png"))
         assert resolve_capture_path_checked(base, "../escape.png") is .None
         assert resolve_capture_path_checked(base, "C:\\Windows\\x.mp4") is .None
+    }
+}
+
+test "audit: record_draw_calls increments, saturates, and reports on GET /bench (pure)" {
+    let srv: AgentServer = new_offline("", "26.1.2", TEST_TOKEN, 41240u32)
+    let frame: wire.HostFrame = make_frame()
+    let ui_ctx: ui.UiContext = ui.UiContext.new()
+    let gpu_ctx: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+
+    assert srv.draw_calls == 0u32
+    record_draw_calls(mut srv, 12u32)
+    assert srv.draw_calls == 12u32
+    record_draw_calls(mut srv, 30u32)
+    assert srv.draw_calls == 42u32
+    let (sb, bb) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET", "/bench", 100u64, "")
+    assert sb == 200u16
+    assert bb.contains("\"draw_calls\":42")
+
+    // Saturates cleanly at u32.MAX without wrapping or trapping.
+    record_draw_calls(mut srv, std.u32.MAX)
+    assert srv.draw_calls == std.u32.MAX
+    record_draw_calls(mut srv, 1u32)
+    assert srv.draw_calls == std.u32.MAX
+
+    // Extra Transfer-Encoding variants (duplicate, unknown, gzip, chunked+gzip, empty) -> 400.
+    let te_cases: [str; 6] = [
+        "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n",
+        "Transfer-Encoding: gzip\r\n",
+        "Transfer-Encoding: chunked, gzip\r\n",
+        "Transfer-Encoding: gzip, chunked\r\n",
+        "Transfer-Encoding: xchunked\r\n",
+        "Transfer-Encoding: \r\n",
+    ]
+    for tc in te_cases {
+        let req: Vec<u8> = at_req_with_cl("POST", "/act", 41240u32, TEST_TOKEN, tc, "")
+        let (st, body) = at_dispatch(mut srv, mut frame, mut ui_ctx, gpu_ctx, 0i32, 0u64, req.view_of())
+        assert st == 400u16
+        assert body == "{\"error\":\"bad_request\"}"
     }
 }

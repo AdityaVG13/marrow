@@ -617,7 +617,7 @@ pub shareable extern service SysC {
 
     /// Maps `path` read-only into `slot` (`0..15`). Returns mapped byte length
     /// (`>= 0`), or `< 0` on error (`-1` args/UTF-8, `-2` open, `-3` stat/type,
-    /// `-4` mapping, `-5` view, `-6` file larger than 128 MiB).
+    /// `-4` mapping, `-5` view, `-6` file larger than `INT64_MAX` or `SIZE_MAX`).
     fn msys_mmap_open(slot: u32, path: [u8]) -> i64 = "msys_mmap_open"
 
     /// Returns the base address of `slot`, or `0` if closed or empty.
@@ -665,6 +665,14 @@ pub shareable extern service SysC {
 
     /// Returns the current operating system process ID.
     fn msys_pid() -> u64 = "msys_pid"
+
+    /// Atomically writes `data` to `path` with strict current-user-only permissions
+    /// (protected NTFS DACL on Windows; `O_CREAT | O_EXCL | O_NOFOLLOW` mode `0600`
+    /// temp file plus `fsync` and atomic rename on POSIX). Fails closed with zero
+    /// fallback to default permissions. Returns `0` on success, or `< 0` on error
+    /// (`-1` args, `-2` ACL/security, `-3` temp create, `-4` write/sync/close,
+    /// `-5` atomic replace).
+    fn msys_write_file_private(path: [u8], data: [u8]) -> i32 = "msys_write_file_private"
 
     // -----------------------------------------------------------------------
     // JNI callback bridge registration
@@ -751,6 +759,16 @@ pub shareable extern service SysC {
 
     /// Forwards `MarrowNative.setConfig(byte[], byte[])` to the C JNI bridge implementation.
     fn msys_jni_set_config(env: u64, cls: u64, key_utf8: u64, val_utf8: u64) -> i32 = "msys_jni_set_config"
+
+    /// Forwards `MarrowNative.setConfig(long, byte[], byte[])` (with explicit `flags`,
+    /// matching C `int64_t flags` in `jni_bridge.c`) to the C JNI bridge implementation.
+    fn msys_jni_set_config_flags(
+        env: u64,
+        cls: u64,
+        flags: i64,
+        key_utf8: u64,
+        val_utf8: u64,
+    ) -> i32 = "msys_jni_set_config_flags"
 }
 
 test "pid and gl init without context" {
@@ -859,6 +877,8 @@ test "jni forwarders handle null handles and unbound callbacks" {
         assert SysC.msys_jni_mmap_clot(0u64, 0u64, 0i32, 0u64) == -1i32
         assert SysC.msys_jni_reload_mod(0u64, 0u64, 0i32, 0u64, 0u64) == -1i32
         assert SysC.msys_jni_set_config(0u64, 0u64, 0u64, 0u64) == -1i32
+        assert SysC.msys_jni_set_config_flags(0u64, 0u64, 0i64, 0u64, 0u64) == -1i32
+        assert SysC.msys_jni_set_config_flags(0u64, 0u64, 3i64, 0u64, 0u64) == -1i32
     }
 }
 
@@ -1353,5 +1373,75 @@ test "gl pbo map tex2d_array indirect and minimal save safe without context" {
             5u8, 0u8, 0u8, 0u8,
         ]
         assert SysC.msys_gl_multi_draw_arrays_fallback(1u32, 4u32, base_cmd, 1i32) == 0i32
+    }
+}
+
+priv fn sys_test_temp_dir() -> str needs { std.os.Libc } {
+    if std.os.windows() {
+        match std.os.env_bytes("TEMP") {
+            .Some(b) => if b.len() > 0u64 { return std.text.from_utf8_lossy(b.view_of()) },
+            .None => {},
+        }
+        match std.os.env_bytes("TMP") {
+            .Some(b) => if b.len() > 0u64 { return std.text.from_utf8_lossy(b.view_of()) },
+            .None => {},
+        }
+        return "."
+    }
+    match std.os.env_bytes("TMPDIR") {
+        .Some(b) => if b.len() > 0u64 { return std.text.from_utf8_lossy(b.view_of()) },
+        .None => {},
+    }
+    "/tmp"
+}
+
+test "write_file_private rejects bad args and writes private temp file" {
+    provide { SysC, std.os.Libc } {
+        let empty: [u8; 0] = []
+        let payload1: [u8] = "marrow-priv-v1"
+        let payload2: [u8] = "v2-ok"
+        let nul_path: [u8; 4] = [97u8, 0u8, 98u8, 99u8]
+        let long_path: [u8; 4096] = [65u8; 4096]
+
+        // Invalid path inputs fail closed with -1.
+        assert SysC.msys_write_file_private(empty, payload1) == -1i32
+        assert SysC.msys_write_file_private(nul_path, payload1) == -1i32
+        assert SysC.msys_write_file_private(long_path, payload1) == -1i32
+
+        // Missing parent dir fails with -3; existing directory fails with -5.
+        assert SysC.msys_write_file_private("packages/engine/sys/no_such_dir_999/out.tmp", payload1) == -3i32
+        assert SysC.msys_write_file_private("packages/engine/sys", payload1) == -5i32
+
+        // Round-trip private write, atomic overwrite, empty payload, and verified cleanup.
+        let pid: u64 = SysC.msys_pid()
+        let dir: str = sys_test_temp_dir()
+        let path: str = "${dir}/marrow-sys-priv-${pid}.tmp"
+        defer {
+            let _rc: i32 = std.os.Libc.unlink(path) catch { std.os.Errno { .. } => -1i32 }
+        }
+
+        assert SysC.msys_write_file_private(path, payload1) == 0i32
+        let sz1: i64 = SysC.msys_mmap_open(14u32, path)
+        assert sz1 == payload1.len().to_i64()
+        let buf1: [u8; 14] = [0u8; 14]
+        SysC.msys_mem_copy(SysC.msys_mmap_addr(14u32), mut buf1)
+        SysC.msys_mmap_close(14u32)
+        assert buf1[0] == 'm' && buf1[13] == '1'
+
+        assert SysC.msys_write_file_private(path, payload2) == 0i32
+        let sz2: i64 = SysC.msys_mmap_open(14u32, path)
+        assert sz2 == payload2.len().to_i64()
+        let buf2: [u8; 5] = [0u8; 5]
+        SysC.msys_mem_copy(SysC.msys_mmap_addr(14u32), mut buf2)
+        SysC.msys_mmap_close(14u32)
+        assert buf2[0] == 'v' && buf2[4] == 'k'
+
+        assert SysC.msys_write_file_private(path, empty) == 0i32
+        assert SysC.msys_mmap_open(14u32, path) == 0i64
+        SysC.msys_mmap_close(14u32)
+
+        let rm_rc: i32 = std.os.Libc.unlink(path) catch { std.os.Errno { .. } => -1i32 }
+        assert rm_rc == 0i32
+        assert SysC.msys_mmap_open(14u32, path) == -2i64
     }
 }

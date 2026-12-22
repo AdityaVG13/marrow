@@ -291,19 +291,6 @@ priv const AUTH_CROSS_ORIGIN: u8 = 2u8
 priv const AUTH_INVALID_HOST: u8 = 3u8
 priv const AUTH_BAD_REQUEST: u8 = 4u8
 
-priv fn hex_digit_lower(nib: u8) -> u8 {
-    let v: u8 = nib & 0x0Fu8
-    if v < 10u8 { 48u8 + v } else { 87u8 + v }
-}
-
-priv fn ascii_lower(b: u8) -> u8 {
-    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
-}
-
-priv fn is_ws(b: u8) -> bool {
-    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
-}
-
 priv fn is_ascii_alpha(b: u8) -> bool {
     (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
 }
@@ -384,14 +371,9 @@ priv fn is_invalid_path_char(b: u8) -> bool {
     b == '<' || b == '>' || b == '"' || b == '|' || b == '?' || b == '*'
 }
 
-priv fn is_windows_reserved_device_seg(seg: [u8]) -> bool {
+// Checks extra Windows device names beyond `prim.is_windows_reserved_name`.
+priv fn is_extra_windows_reserved_seg(seg: [u8]) -> bool {
     let end: u64 = seg.len()
-    while end > 0u64 && (seg[end - 1u64] == ' ' || seg[end - 1u64] == '.') {
-        end -= 1u64
-    }
-    if end == 0u64 {
-        return false
-    }
     let stem_end: u64 = 0u64
     while stem_end < end && seg[stem_end] != '.' {
         stem_end += 1u64
@@ -400,36 +382,14 @@ priv fn is_windows_reserved_device_seg(seg: [u8]) -> bool {
         stem_end -= 1u64
     }
     let stem: [u8] = seg[0u64..stem_end]
-    let sn: u64 = stem.len()
-    if sn == 3u64 {
-        return eq_str_bytes_icase("con", stem)
-            || eq_str_bytes_icase("prn", stem)
-            || eq_str_bytes_icase("aux", stem)
-            || eq_str_bytes_icase("nul", stem)
-    }
-    if sn == 4u64 {
-        let last: u8 = stem[3u64]
-        if last >= '1' && last <= '9' {
-            let pfx: [u8] = stem[0u64..3u64]
-            return eq_str_bytes_icase("com", pfx) || eq_str_bytes_icase("lpt", pfx)
-        }
-        return false
-    }
-    if sn == 6u64 {
-        return eq_str_bytes_icase("conin$", stem) || eq_str_bytes_icase("clock$", stem)
-    }
-    if sn == 7u64 {
-        return eq_str_bytes_icase("conout$", stem)
-    }
-    false
+    eq_str_bytes_icase("conin$", stem)
+        || eq_str_bytes_icase("conout$", stem)
+        || eq_str_bytes_icase("clock$", stem)
 }
 
 priv fn has_ext_icase(seg: [u8], ext: str) -> bool {
     let eb: [u8] = ext
-    if seg.len() <= eb.len() {
-        return false
-    }
-    eq_ascii_icase(seg[(seg.len() - eb.len())..seg.len()], eb)
+    prim.has_ext_ci(seg, eb)
 }
 
 priv fn is_dev_lib_ext(seg: [u8]) -> bool {
@@ -446,12 +406,11 @@ priv fn is_capture_ext(seg: [u8]) -> bool {
 }
 
 /// Validates a strictly relative file path intended to be confined under a Marrow root.
-/// Rejects empty or oversized paths, leading `-` option injection, ASCII control bytes
-/// (including NUL/CR/LF/DEL), leading/trailing separators, empty segments (`//`, `\\`),
-/// `.` and `..` segments, any colon (drive letters, URL schemes, NTFS ADS), invalid
-/// Windows filename characters (`< > " | ? *`), trailing spaces or dots on any segment,
-/// and Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`-`COM9`,
-/// `LPT1`-`LPT9`, `CONIN$`, `CONOUT$`, `CLOCK$`) on any segment.
+/// Delegates cross-platform path validation to `prim.is_safe_rel_path` (after normalizing
+/// valid single backslashes to `/`) and additionally rejects oversized paths, leading `-`
+/// option injection, trailing separators, empty segments (`//`, `\\`), invalid Windows
+/// filename characters (`< > " | ? *`), trailing spaces or dots on any segment, and
+/// extra Windows device names (`CONIN$`, `CONOUT$`, `CLOCK$`) on any segment.
 /// Returns the byte offset of the final segment when valid, or `.None` when rejected.
 priv fn validate_confined_rel_path(path: str) -> Option<u64> {
     let raw: [u8] = path
@@ -462,17 +421,20 @@ priv fn validate_confined_rel_path(path: str) -> Option<u64> {
     if raw[0u64] == '-' || is_path_sep(raw[0u64]) || is_path_sep(raw[n - 1u64]) {
         return .None
     }
+    let has_backslash: bool = false
     let last_seg_start: u64 = 0u64
     let seg_start: u64 = 0u64
     let i: u64 = 0u64
     while i <= n {
         let at_sep: bool = i == n || is_path_sep(raw[i])
         if !at_sep {
-            let b: u8 = raw[i]
-            if b < 32u8 || b == 127u8 || b == ':' || is_invalid_path_char(b) {
+            if is_invalid_path_char(raw[i]) {
                 return .None
             }
         } else {
+            if i < n && raw[i] == '\\' {
+                has_backslash = true
+            }
             let seg_len: u64 = i - seg_start
             if seg_len == 0u64 {
                 return .None
@@ -482,19 +444,22 @@ priv fn validate_confined_rel_path(path: str) -> Option<u64> {
             if tail == ' ' || tail == '.' {
                 return .None
             }
-            if seg_len == 1u64 && seg[0u64] == '.' {
-                return .None
-            }
-            if seg_len == 2u64 && seg[0u64] == '.' && seg[1u64] == '.' {
-                return .None
-            }
-            if is_windows_reserved_device_seg(seg) {
+            if is_extra_windows_reserved_seg(seg) {
                 return .None
             }
             last_seg_start = seg_start
             seg_start = i + 1u64
         }
         i += 1u64
+    }
+    if has_backslash {
+        let norm: str = prim.normalize_rel_slashes(path)
+        let norm_raw: [u8] = norm
+        if !prim.is_safe_rel_path(norm_raw) {
+            return .None
+        }
+    } else if !prim.is_safe_rel_path(raw) {
+        return .None
     }
     .Some(last_seg_start)
 }
@@ -521,16 +486,7 @@ pub fn is_safe_capture_rel_path(path: str) -> bool {
 }
 
 priv fn normalize_rel_slashes(path: str) -> str {
-    let raw: [u8] = path
-    let n: u64 = raw.len()
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
-    let i: u64 = 0u64
-    while i < n {
-        let b: u8 = raw[i]
-        out.push_byte(if b == '\\' { '/' } else { b })
-        i += 1u64
-    }
-    finish_utf8(out)
+    prim.normalize_rel_slashes(path)
 }
 
 priv fn f64_to_finite_f32(v: f64) -> Option<f32> {
@@ -559,17 +515,7 @@ priv fn eq_bytes(a: [u8], b: [u8]) -> bool {
 }
 
 priv fn eq_ascii_icase(a: [u8], b: [u8]) -> bool {
-    if a.len() != b.len() {
-        return false
-    }
-    let i: u64 = 0u64
-    while i < a.len() {
-        if ascii_lower(a[i]) != ascii_lower(b[i]) {
-            return false
-        }
-        i += 1u64
-    }
-    true
+    http.eq_ascii_ci(a, b)
 }
 
 priv fn eq_str_bytes(s: str, b: [u8]) -> bool {
@@ -609,47 +555,11 @@ priv fn finish_utf8(b: std.bytes.Bytes) -> str {
     }
 }
 
-priv fn utf8_floor(raw: [u8], max_len: u64) -> u64 {
-    if raw.len() <= max_len {
-        return raw.len()
-    }
-    let end: u64 = max_len
-    while end > 0u64 && (raw[end] & 0xC0u8) == 0x80u8 {
-        end -= 1u64
-    }
-    end
-}
-
 priv fn push_json_str(mut out: std.bytes.Bytes, s: str, max_len: u64) {
     out.push_byte('"')
     let raw: [u8] = s
-    let limit: u64 = utf8_floor(raw, max_len)
-    let i: u64 = 0u64
-    while i < limit {
-        let b: u8 = raw[i]
-        if b == 34u8 {
-            out.push_str("\\\"")
-        } else if b == 92u8 {
-            out.push_str("\\\\")
-        } else if b == 8u8 {
-            out.push_str("\\b")
-        } else if b == 12u8 {
-            out.push_str("\\f")
-        } else if b == 10u8 {
-            out.push_str("\\n")
-        } else if b == 13u8 {
-            out.push_str("\\r")
-        } else if b == 9u8 {
-            out.push_str("\\t")
-        } else if b < 32u8 {
-            out.push_str("\\u00")
-            out.push_byte(hex_digit_lower(b >> 4u8))
-            out.push_byte(hex_digit_lower(b))
-        } else {
-            out.push_byte(b)
-        }
-        i += 1u64
-    }
+    let limit: u64 = prim.utf8_clamp_boundary(raw, max_len)
+    prim.json_escape_into(mut out, raw[0u64..limit])
     out.push_byte('"')
 }
 
@@ -939,18 +849,6 @@ pub fn resolve_capture_path_checked(game_dir: str, rel_path: str) -> Option<str>
     .Some(join_path(marrow_captures_dir_path(game_dir), norm))
 }
 
-priv fn encode_hex_lower(raw: [u8]) -> str {
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len() * 2u64)
-    let i: u64 = 0u64
-    while i < raw.len() {
-        let b: u8 = raw[i]
-        out.push_byte(hex_digit_lower(b >> 4u8))
-        out.push_byte(hex_digit_lower(b & 0x0Fu8))
-        i += 1u64
-    }
-    finish_utf8(out)
-}
-
 priv fn try_remove_file(path: str) -> bool needs { std.sys.Fs } {
     try {
         std.sys.Fs.remove(path)?
@@ -960,12 +858,12 @@ priv fn try_remove_file(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-priv fn write_control_atomic(dir: str, path: str, data: [u8]) -> bool needs { std.sys.Fs } {
+/// Validates `dir` and `path`, ensures `dir` exists as a real directory (POSIX mode `0700`,
+/// never a symlink), and verifies via `lstat` that `path` is absent or a regular file.
+priv fn prepare_control_write(dir: str, path: str) -> bool needs { std.sys.Fs } {
     if dir.len() == 0u64 || path.len() == 0u64 || has_ctrl_byte(dir) || has_ctrl_byte(path) {
         return false
     }
-    // Ensure the parent of `.marrow` exists, then create `.marrow` with POSIX mode 0700 (448).
-    // If `.marrow` already exists, verify via lstat that it is a real directory (not a symlink).
     let parent_opt: Option<str> = try {
         .Some(std.path.parent_in(std.path.host_flavor(), dir)?)
     } catch {
@@ -996,85 +894,19 @@ priv fn write_control_atomic(dir: str, path: str, data: [u8]) -> bool needs { st
     }
     // Refuse to replace a symlink, directory, or special file at `path`.
     let dst_kind: u8 = lstat_entry_kind(path)
-    if dst_kind != 1u8 && dst_kind != 3u8 {
-        return false
-    }
-    // Stage into an exclusive sibling temp file created with POSIX mode 0600 (384).
-    // Fail closed on any error; never fall back to default-umask `std.sys.Fs.write_atomic`.
-    // Note (MS1-03): `sys.SysC` does not currently expose a Windows NTFS DACL helper.
-    // Once MS1-03 lands the current-user-only DACL symbol in
-    // `packages/engine/sys/c/ipc_win_posix.c`, wire it here for both `dir` and `tmp_path`
-    // so `control.json` enforces user-only permissions on Windows NTFS as well as POSIX.
-    let attempt: u64 = 0u64
-    while attempt < 8u64 {
-        let (seed_pid, seed_nonce) = std.sys.Fs.temp_seed("control.json")
-        let tmp_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(path.len() + 64u64)
-        tmp_b.push_str(path)
-        tmp_b.push_str(".tmp.")
-        push_dec_i64(mut tmp_b, seed_pid.to_i64())
-        tmp_b.push_byte('.')
-        push_dec_u64(mut tmp_b, seed_nonce)
-        if attempt > 0u64 {
-            tmp_b.push_byte('.')
-            push_dec_u64(mut tmp_b, attempt)
-        }
-        let tmp_path: str = finish_utf8(tmp_b)
-        let rc: u8 = try {
-            let fd: std.os.Fd = std.sys.Fs.open_mode_os(
-                std.path.OsPath.from_str(tmp_path),
-                std.sys.OpenHow.CreateNew,
-                384u32,
-            )?
-            let wrote: bool = try {
-                std.sys.Fs.write_all(fd, data)?
-                true
-            } catch {
-                std.sys.IoError { .. } => false,
-            }
-            let closed: bool = try {
-                std.sys.Fs.close(move fd)?
-                true
-            } catch {
-                std.sys.IoError { .. } => false,
-            }
-            if !wrote || !closed {
-                let _cleaned: bool = try_remove_file(tmp_path)
-                0u8
-            } else {
-                try {
-                    std.sys.Fs.rename(tmp_path, path)?
-                    1u8
-                } catch {
-                    std.sys.IoError { .. } => {
-                        let _cleaned: bool = try_remove_file(tmp_path)
-                        0u8
-                    },
-                }
-            }
-        } catch {
-            std.sys.IoError { kind, .. } => if kind == std.sys.IoKind.Exists { 2u8 } else { 0u8 },
-        }
-        if rc == 1u8 {
-            return true
-        }
-        if rc == 0u8 {
-            return false
-        }
-        attempt += 1u64
-    }
-    false
+    dst_kind == 1u8 || dst_kind == 3u8
 }
 
-priv fn hex_val(b: u8) -> Option<u8> {
-    if b >= '0' && b <= '9' {
-        .Some(b - '0')
-    } else if b >= 'a' && b <= 'f' {
-        .Some(10u8 + (b - 'a'))
-    } else if b >= 'A' && b <= 'F' {
-        .Some(10u8 + (b - 'A'))
-    } else {
-        .None
+/// Atomically writes `data` to `path` inside `dir` using `sys.SysC.msys_write_file_private`
+/// (protected current-user-only NTFS DACL on Windows; `O_CREAT | O_EXCL | O_NOFOLLOW` mode
+/// `0600` temp file plus `fsync` and atomic rename on POSIX). Fails closed on any error
+/// with zero fallback to default permissions.
+priv fn write_control_atomic(dir: str, path: str, data: [u8]) -> bool needs { std.sys.Fs, sys.SysC } {
+    if !prepare_control_write(dir, path) {
+        return false
     }
+    let path_bytes: [u8] = path
+    sys.SysC.msys_write_file_private(path_bytes, data) == 0i32
 }
 
 priv fn url_decode_query(raw: [u8]) -> std.bytes.Bytes {
@@ -1083,8 +915,8 @@ priv fn url_decode_query(raw: [u8]) -> std.bytes.Bytes {
     while i < raw.len() {
         let b: u8 = raw[i]
         if b == '%' && i + 2u64 < raw.len() {
-            match hex_val(raw[i + 1u64]) {
-                .Some(hi) => match hex_val(raw[i + 2u64]) {
+            match prim.hex_nibble(raw[i + 1u64]) {
+                .Some(hi) => match prim.hex_nibble(raw[i + 2u64]) {
                     .Some(lo) => {
                         out.push_byte((hi << 4u8) | lo)
                         i += 3u64
@@ -1350,7 +1182,7 @@ pub fn start_server(
     if rand_bytes.len() != 32u64 {
         return new_offline(game_dir, mc_ver, "", 0u32)
     }
-    let token: str = encode_hex_lower(rand_bytes.view_of())
+    let token: str = prim.encode_hex_bytes(rand_bytes.view_of())
 
     let bound: i32 = sys.SysC.msys_ipc_listen(port_hint)
     if bound <= 0i32 && port_hint != 0u32 {
@@ -1423,6 +1255,15 @@ pub fn set_boot_metrics(
     srv.clot_mmap_us = clot_mmap_us
     srv.clot_bytes = clot_bytes
     srv.mod_count = if mod_count.to_u64() > MAX_SLOTS { MAX_SLOTS.to_u32() } else { mod_count }
+}
+
+/// Increments the draw-call counter reported on `GET /bench` by `n`, saturating at `u32.MAX`.
+pub fn record_draw_calls(mut srv: AgentServer, n: u32) {
+    srv.draw_calls = if srv.draw_calls <= std.u32.MAX - n {
+        srv.draw_calls + n
+    } else {
+        std.u32.MAX
+    }
 }
 
 /// Appends a structured log entry to the bounded `MAX_LOGS` (512) circular ring buffer.
@@ -1679,6 +1520,8 @@ priv fn inspect_auth_headers_ext(
     let auth_ok: bool = false
     let cl_count: u32 = 0u32
     let cl_val: u64 = 0u64
+    let te_count: u32 = 0u32
+    let te_val: [u8] = raw_headers[0u64..0u64]
     let bad_framing: bool = false
     let line_idx: u64 = 0u64
     let bearer_prefix: [u8] = "Bearer "
@@ -1762,9 +1605,22 @@ priv fn inspect_auth_headers_ext(
                 }
             }
         } else if eq_str_bytes_icase("transfer-encoding", name) {
-            bad_framing = true
+            te_count += 1u32
+            te_val = val
+            if te_count > 1u32 {
+                bad_framing = true
+            }
         }
         line_idx += 1u64
+    }
+
+    // Check RFC 9112 CL/TE smuggling via `http.check_no_smuggling` (zero allocation);
+    // also reject any remaining `Transfer-Encoding` because `agent` enforces explicit
+    // `Content-Length` framing matching `msys_ipc_poll_req`.
+    let has_cl: bool = cl_count > 0u32
+    let has_te: bool = te_count > 0u32
+    if !http.check_no_smuggling(has_cl, has_te, te_val) || has_te {
+        bad_framing = true
     }
 
     if host_count != 1u32 || !host_ok {
@@ -1814,17 +1670,8 @@ pub fn validate_request_headers(raw_headers: str, expected_token: str, port: u32
 // ---------------------------------------------------------------------------
 
 priv fn status_reason(code: u16) -> str {
-    if code == 200u16 { return "OK" }
-    if code == 400u16 { return "Bad Request" }
-    if code == 401u16 { return "Unauthorized" }
-    if code == 403u16 { return "Forbidden" }
-    if code == 404u16 { return "Not Found" }
-    if code == 405u16 { return "Method Not Allowed" }
-    if code == 408u16 { return "Request Timeout" }
     if code == 413u16 { return "Payload Too Large" }
-    if code == 429u16 { return "Too Many Requests" }
-    if code == 503u16 { return "Service Unavailable" }
-    "Error"
+    http.status_reason(code)
 }
 
 priv fn build_http_response(code: u16, content_type: str, body: [u8]) -> std.bytes.Bytes {
@@ -1865,24 +1712,14 @@ priv fn json_object_is_complete(body: [u8]) -> bool {
     if !std.bytes.is_valid_utf8(body) {
         return false
     }
-    let start: u64 = 0u64
-    while start < body.len() && is_ws(body[start]) {
-        start += 1u64
-    }
+    let start: u64 = prim.json_skip_ws(body, 0u64)
     if start >= body.len() || body[start] != '{' {
         return false
     }
     let c: std.json.Cursor = std.json.Cursor.new(body)
     try {
         let raw_val: [u8] = c.raw()?
-        let i: u64 = start + raw_val.len()
-        while i < body.len() {
-            if !is_ws(body[i]) {
-                return false
-            }
-            i += 1u64
-        }
-        true
+        prim.json_skip_ws(body, start + raw_val.len()) == body.len()
     } catch {
         std.json.Bad { .. } => false,
     }
