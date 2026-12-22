@@ -13,6 +13,10 @@
 #include <stdint.h>
 #include <string.h>
 
+#if !defined(__STDC_NO_ATOMICS__)
+#include <stdatomic.h>
+#endif
+
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -28,6 +32,10 @@
 #define MSYS_MMAP_MAX_BYTES ((uint64_t)INT64_MAX)
 
 _Static_assert(MSYS_MMAP_MAX_SLOTS > 0u, "MSYS_MMAP_MAX_SLOTS must be non-zero");
+#if !defined(__STDC_NO_ATOMICS__)
+_Static_assert(sizeof(_Atomic uint64_t) == sizeof(uint64_t), "_Atomic uint64_t size mismatch");
+_Static_assert(_Alignof(_Atomic uint64_t) <= 8u, "_Atomic uint64_t alignment exceeds 8");
+#endif
 #ifdef _WIN32
 _Static_assert(sizeof(SIZE_T) == sizeof(size_t), "SIZE_T size mismatch");
 #endif
@@ -370,4 +378,51 @@ void msys_mem_copy(uint64_t src_addr, uint8_t *dst, size_t dst_len) {
 void msys_mem_write(uint64_t dst_addr, const uint8_t *src, size_t src_len) {
     if (dst_addr == 0u || (uint64_t)(uintptr_t)dst_addr != dst_addr || !src || src_len == 0u) return;
     memmove((void *)(uintptr_t)dst_addr, src, src_len);
+}
+
+/* Acquire-ordered atomic 64-bit load from an 8-byte-aligned address.
+ * Fails closed by returning 0 when addr is null, misaligned, or unrepresentable. */
+uint64_t msys_atomic_load_u64_acq(uint64_t addr) {
+    if (addr == 0u || (addr & 7u) != 0u || (uint64_t)(uintptr_t)addr != addr) return 0u;
+#if !defined(__STDC_NO_ATOMICS__)
+    return atomic_load_explicit(
+        (_Atomic uint64_t *)(void *)(uintptr_t)addr,
+        memory_order_acquire
+    );
+#elif defined(_WIN32)
+#if defined(_WIN64)
+    return (uint64_t)ReadAcquire64((LONG64 const volatile *)(const void *)(uintptr_t)addr);
+#else
+    return (uint64_t)InterlockedCompareExchange64(
+        (LONG64 volatile *)(void *)(uintptr_t)addr, 0, 0
+    );
+#endif
+#elif defined(__GNUC__) || defined(__clang__)
+    return __atomic_load_n((const uint64_t *)(const void *)(uintptr_t)addr, __ATOMIC_ACQUIRE);
+#else
+#error "C11 atomics or platform acquire/release 64-bit intrinsics required"
+#endif
+}
+
+/* Release-ordered atomic 64-bit store to an 8-byte-aligned address.
+ * Fails closed as a no-op when addr is null, misaligned, or unrepresentable. */
+void msys_atomic_store_u64_rel(uint64_t addr, uint64_t val) {
+    if (addr == 0u || (addr & 7u) != 0u || (uint64_t)(uintptr_t)addr != addr) return;
+#if !defined(__STDC_NO_ATOMICS__)
+    atomic_store_explicit(
+        (_Atomic uint64_t *)(void *)(uintptr_t)addr,
+        val,
+        memory_order_release
+    );
+#elif defined(_WIN32)
+#if defined(_WIN64)
+    WriteRelease64((LONG64 volatile *)(void *)(uintptr_t)addr, (LONG64)val);
+#else
+    (void)InterlockedExchange64((LONG64 volatile *)(void *)(uintptr_t)addr, (LONG64)val);
+#endif
+#elif defined(__GNUC__) || defined(__clang__)
+    __atomic_store_n((uint64_t *)(void *)(uintptr_t)addr, val, __ATOMIC_RELEASE);
+#else
+#error "C11 atomics or platform acquire/release 64-bit intrinsics required"
+#endif
 }

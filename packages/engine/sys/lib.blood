@@ -99,8 +99,11 @@ pub shareable extern service SysC {
     /// `glBlendFuncSeparatei` when available (leaving blend factors unchanged
     /// when `enabled == 0` and invalidating scalar blend cache entries inside
     /// the state firewall), falling back to `msys_gl_set_blend` when indexed
-    /// blend procs are unavailable. Returns `0` on success, or `-1` when
-    /// uninitialized, `buf_slot >= 8`, required procs are missing, or GL
+    /// blend procs are unavailable. While preserving state inside a saved state
+    /// block, indexed writes also require `glIsEnabledi` and `glGetIntegeri_v`
+    /// (failing closed with `-1` when missing) so restore cannot overwrite
+    /// other draw buffers with slot `0` state. Returns `0` on success, or `-1`
+    /// when uninitialized, `buf_slot >= 8`, required procs are missing, or GL
     /// reports an error.
     fn msys_gl_set_draw_buffer_blend(
         buf_slot: u32,
@@ -222,12 +225,15 @@ pub shareable extern service SysC {
     /// (`0x81A6`), `GL_DEPTH_COMPONENT32F` (`0x8CAC`), or `GL_DEPTH24_STENCIL8`
     /// (`0x88F0`) with `GL_CLAMP_TO_BORDER`, border color `(1, 1, 1, 1)`,
     /// `GL_TEXTURE_COMPARE_MODE = GL_NONE`, `GL_LINEAR` when `linear != 0`
-    /// else `GL_NEAREST`, and base/max mip level `0`. Preserves pixel unpack
-    /// state and the prior `GL_TEXTURE_2D` binding; deletes and returns `0` on
-    /// invalid arguments, missing procs, or GL error.
+    /// else `GL_NEAREST`, and base/max mip level `0`. Requires `glBindBuffer`
+    /// and verifies `GL_PIXEL_UNPACK_BUFFER` is unbound to `0` before
+    /// allocation so `NULL` cannot upload from an active unpack PBO; preserves
+    /// pixel unpack state and the prior `GL_TEXTURE_2D` binding, and deletes
+    /// and returns `0` on invalid arguments, missing procs, or GL error.
     fn msys_gl_create_depth_tex2d(w: i32, h: i32, internal_fmt: u32, linear: i32) -> u32 = "msys_gl_create_depth_tex2d"
 
-    /// Binds `tex` on the active texture unit, runs
+    /// Binds `tex` on the active texture unit, raises `GL_TEXTURE_MAX_LEVEL`
+    /// to `1000` (when `glTexParameteri` is available), runs
     /// `glGenerateMipmap(GL_TEXTURE_2D)`, and restores the prior
     /// `GL_TEXTURE_2D` binding. Returns `0` on success, or `-1` when
     /// uninitialized, `tex == 0`, required procs are missing, or GL reports an
@@ -493,9 +499,12 @@ pub shareable extern service SysC {
     /// internal 2-slot `GL_PIXEL_PACK_BUFFER` (`GL_STREAM_READ`) DMA ring with
     /// non-blocking `GLsync` fence polling and `glMapBufferRange(GL_MAP_READ_BIT)`.
     /// Never falls back silently to a synchronous `glReadPixels` stall. Returns
-    /// byte count written (`w * h * 4`) when a completed prior frame is ready,
-    /// `0` while priming or waiting for GPU DMA completion (including after a
-    /// resize), or `-1` on error, missing procs, or undersized `out`.
+    /// byte count written (`w * h * 4`) when a completed prior frame is ready
+    /// and the follow-up enqueue does not fail, `0` while priming or waiting
+    /// for GPU DMA completion (including after a resize), or `-1` on poll or
+    /// enqueue error, missing procs, or undersized `out` (on `-1`, `out` bytes
+    /// are unspecified). Callers needing independent poll and enqueue outcomes
+    /// must call `msys_gl_pbo_ring_poll` and `msys_gl_pbo_ring_enqueue` separately.
     fn msys_gl_read_pbo_rgba8(fbo: u32, x: i32, y: i32, w: i32, h: i32, mut out: [u8]) -> i32 = "msys_gl_read_pbo_rgba8"
 
     /// Allocates a caller-owned 2-slot asynchronous PBO readback ring for the
@@ -541,8 +550,13 @@ pub shareable extern service SysC {
 
     /// Combined poll-then-enqueue step on a dedicated caller-owned PBO ring
     /// `handle`, retiring in-flight work on any `(fbo, x, y, w, h)` change.
-    /// Returns bytes copied (`> 0`), `0` while priming or pending, or `-1` on
-    /// error, invalid handle, or undersized `out`.
+    /// Returns bytes copied (`> 0`) when poll succeeds and the follow-up
+    /// enqueue does not fail, `0` while priming or pending, or `-1` on any poll
+    /// or enqueue error, invalid handle, or undersized `out` (including when
+    /// the follow-up fence or bind fails after copying a prior frame; on `-1`,
+    /// `out` bytes are unspecified). Callers needing independent poll and
+    /// enqueue outcomes must call `msys_gl_pbo_ring_poll` and
+    /// `msys_gl_pbo_ring_enqueue` separately.
     fn msys_gl_pbo_ring_read_rgba8(
         handle: u64,
         fbo: u32,
@@ -892,6 +906,16 @@ pub shareable extern service SysC {
     /// Copies `src` into raw address `dst_addr` (no-op when `dst_addr == 0` or
     /// `src` is empty).
     fn msys_mem_write(dst_addr: u64, src: [u8]) = "msys_mem_write"
+
+    /// Performs an acquire-ordered atomic 64-bit load from 8-byte-aligned raw
+    /// address `addr`. Fails closed by returning `0` when `addr == 0`,
+    /// `(addr & 7) != 0`, or `addr` does not fit in a host pointer.
+    fn msys_atomic_load_u64_acq(addr: u64) -> u64 = "msys_atomic_load_u64_acq"
+
+    /// Performs a release-ordered atomic 64-bit store of `val` to
+    /// 8-byte-aligned raw address `addr`. Fails closed as a no-op when
+    /// `addr == 0`, `(addr & 7) != 0`, or `addr` does not fit in a host pointer.
+    fn msys_atomic_store_u64_rel(addr: u64, val: u64) = "msys_atomic_store_u64_rel"
 
     // -----------------------------------------------------------------------
     // Loopback-only non-blocking IPC server & local HTTP client
@@ -1883,5 +1907,59 @@ test "gl mrt sampler uniform_v copy_tex_array and ui_vao_48 fail closed without 
         assert SysC.msys_gl_compile_program_geom("vs", "", "fs", mut log_buf) == 0u32
         let empty_log: [u8; 0] = []
         assert SysC.msys_gl_compile_program_geom("", "", "", mut empty_log) == 0u32
+    }
+}
+
+test "atomic u64 acq/rel rejects null and misaligned addresses and reads aligned mmap" {
+    provide { SysC } {
+        // Null and misaligned addresses must fail closed without dereferencing.
+        assert SysC.msys_atomic_load_u64_acq(0u64) == 0u64
+        SysC.msys_atomic_store_u64_rel(0u64, 0xCAFE_BABE_DEAD_BEEFu64)
+        let bad: [u64; 9] = [
+            1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64,
+            0x1001u64, 0xFFFF_FFFF_FFFF_FFFFu64,
+        ]
+        let i: u64 = 0u64
+        while i < bad.len() {
+            assert SysC.msys_atomic_load_u64_acq(bad[i]) == 0u64
+            SysC.msys_atomic_store_u64_rel(bad[i], 0x0123_4567_89AB_CDEFu64)
+            i = i + 1u64
+        }
+
+        // Read-only aligned mmap must return the exact 64-bit word matching msys_mem_copy,
+        // and misaligned offsets inside the mapped page must still fail closed (no write fault).
+        let sz: i64 = SysC.msys_mmap_open(12u32, "packages/engine/sys/package.blood")
+        assert sz >= 16i64
+        defer SysC.msys_mmap_close(12u32)
+        let addr: u64 = SysC.msys_mmap_addr(12u32)
+        assert addr != 0u64 && (addr & 7u64) == 0u64
+
+        let off: u64 = 1u64
+        while off < 8u64 {
+            assert SysC.msys_atomic_load_u64_acq(addr + off) == 0u64
+            SysC.msys_atomic_store_u64_rel(addr + off, 0x1122_3344_5566_7788u64)
+            off = off + 1u64
+        }
+
+        let raw: [u8; 16] = [0u8; 16]
+        SysC.msys_mem_copy(addr, mut raw)
+        let w0_expected: u64 = raw[0u64].to_u64()
+            | (raw[1u64].to_u64() << 8u64)
+            | (raw[2u64].to_u64() << 16u64)
+            | (raw[3u64].to_u64() << 24u64)
+            | (raw[4u64].to_u64() << 32u64)
+            | (raw[5u64].to_u64() << 40u64)
+            | (raw[6u64].to_u64() << 48u64)
+            | (raw[7u64].to_u64() << 56u64)
+        let w1_expected: u64 = raw[8u64].to_u64()
+            | (raw[9u64].to_u64() << 8u64)
+            | (raw[10u64].to_u64() << 16u64)
+            | (raw[11u64].to_u64() << 24u64)
+            | (raw[12u64].to_u64() << 32u64)
+            | (raw[13u64].to_u64() << 40u64)
+            | (raw[14u64].to_u64() << 48u64)
+            | (raw[15u64].to_u64() << 56u64)
+        assert SysC.msys_atomic_load_u64_acq(addr) == w0_expected
+        assert SysC.msys_atomic_load_u64_acq(addr + 8u64) == w1_expected
     }
 }

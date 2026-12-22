@@ -2710,6 +2710,11 @@ int32_t msys_gl_set_draw_buffer_blend(
             if (!g_gl.Disable) return -1;
         }
         if (g_state_depth > 0) {
+            if (g_gl.draw_buffer_count > 1 &&
+                (((g_gl.Enablei || g_gl.Disablei) && !g_gl.IsEnabledi) ||
+                 (enabled != 0 && g_gl.BlendFuncSeparatei && !g_gl.GetIntegeri_v))) {
+                return -1;
+            }
             msys_state_save_slot(MSYS_GLS_BLEND);
             if (enabled != 0) {
                 msys_state_save_slot(MSYS_GLS_BLEND_FUNC);
@@ -2721,6 +2726,12 @@ int32_t msys_gl_set_draw_buffer_blend(
     }
 
     if (g_state_depth > 0) {
+        /* Require indexed queries before mutating one draw buffer inside a
+         * saved state block so restore cannot overwrite other slots with
+         * draw-buffer 0 state. */
+        if (!g_gl.IsEnabledi || !g_gl.GetIntegeri_v) {
+            return -1;
+        }
         msys_state_save_slot(MSYS_GLS_BLEND);
         if (enabled != 0) {
             msys_state_save_slot(MSYS_GLS_BLEND_FUNC);
@@ -2795,6 +2806,58 @@ static void msys_unpack_restore(const MsysUnpackState *u) {
         g_gl.PixelStorei(GL_UNPACK_SKIP_IMAGES, u->skip_images >= 0 ? u->skip_images : 0);
     }
     if (g_gl.BindBuffer) g_gl.BindBuffer(GL_PIXEL_UNPACK_BUFFER, msys_u32_id(u->pbo));
+}
+
+/* Saves pixel unpack state and guarantees GL_PIXEL_UNPACK_BUFFER is unbound to
+ * 0 before returning 1. Fails closed (returns 0) on missing procs, GL errors,
+ * or a non-zero binding after unbinding so a NULL texture data pointer can
+ * never be interpreted as byte offset 0 of an active unpack PBO. */
+static int msys_unpack_save_reset_checked(MsysUnpackState *u) {
+    memset(u, 0, sizeof(*u));
+    u->alignment = 4;
+    if (!g_gl.GetError || !g_gl.GetIntegerv || !g_gl.BindBuffer) return 0;
+
+    msys_drain_errors();
+    GLint prev_pbo = -1;
+    g_gl.GetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &prev_pbo);
+    if (msys_gl_take_error() != GL_NO_ERROR || prev_pbo < 0) return 0;
+    u->pbo = prev_pbo;
+
+    g_gl.GetIntegerv(GL_UNPACK_ALIGNMENT, &u->alignment);
+    g_gl.GetIntegerv(GL_UNPACK_ROW_LENGTH, &u->row_length);
+    g_gl.GetIntegerv(GL_UNPACK_SKIP_ROWS, &u->skip_rows);
+    g_gl.GetIntegerv(GL_UNPACK_SKIP_PIXELS, &u->skip_pixels);
+    g_gl.GetIntegerv(GL_UNPACK_IMAGE_HEIGHT, &u->image_height);
+    g_gl.GetIntegerv(GL_UNPACK_SKIP_IMAGES, &u->skip_images);
+    if (msys_gl_take_error() != GL_NO_ERROR) return 0;
+
+    if (prev_pbo != 0) {
+        g_gl.BindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+        if (msys_gl_take_error() != GL_NO_ERROR) return 0;
+        GLint cur_pbo = -1;
+        g_gl.GetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &cur_pbo);
+        if (msys_gl_take_error() != GL_NO_ERROR || cur_pbo != 0) {
+            if (cur_pbo == 0) {
+                g_gl.BindBuffer(GL_PIXEL_UNPACK_BUFFER, (GLuint)prev_pbo);
+                (void)msys_gl_take_error();
+            }
+            return 0;
+        }
+    }
+    if (g_gl.PixelStorei) {
+        g_gl.PixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        g_gl.PixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+        g_gl.PixelStorei(GL_UNPACK_SKIP_ROWS, 0);
+        g_gl.PixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
+        g_gl.PixelStorei(GL_UNPACK_IMAGE_HEIGHT, 0);
+        g_gl.PixelStorei(GL_UNPACK_SKIP_IMAGES, 0);
+        if (msys_gl_take_error() != GL_NO_ERROR) {
+            msys_unpack_restore(u);
+            (void)msys_gl_take_error();
+            return 0;
+        }
+    }
+    return 1;
 }
 
 static void msys_pack_save_reset(MsysPackState *p) {
@@ -3303,21 +3366,32 @@ uint32_t msys_gl_create_depth_tex2d(int32_t w, int32_t h, uint32_t internal_fmt,
         default:
             return 0u;
     }
-    if (!g_gl.GetError || !g_gl.GenTextures || !g_gl.DeleteTextures || !g_gl.BindTexture ||
+    if (!g_gl.GetError || !g_gl.GetIntegerv || !g_gl.BindBuffer ||
+        !g_gl.GenTextures || !g_gl.DeleteTextures || !g_gl.BindTexture ||
         !g_gl.TexParameteri || !g_gl.TexParameterfv || !g_gl.TexImage2D) {
+        return 0u;
+    }
+    MsysUnpackState up;
+    if (!msys_unpack_save_reset_checked(&up)) {
         return 0u;
     }
     GLuint tex = 0u;
     g_gl.GenTextures(1, &tex);
-    if (tex == 0u) return 0u;
+    if (tex == 0u || msys_gl_take_error() != GL_NO_ERROR) {
+        if (tex != 0u) msys_gl_delete_tex2d((uint32_t)tex);
+        msys_unpack_restore(&up);
+        return 0u;
+    }
 
     GLuint prev_tex = msys_cache_peek_active_tex2d();
-    MsysUnpackState up;
-    msys_unpack_save_reset(&up);
+    if (msys_gl_take_error() != GL_NO_ERROR) {
+        msys_gl_delete_tex2d((uint32_t)tex);
+        msys_unpack_restore(&up);
+        return 0u;
+    }
     int tex_changed = 0;
     GLenum err = GL_NO_ERROR;
 
-    msys_drain_errors();
     if (tex != prev_tex) {
         g_gl.BindTexture(GL_TEXTURE_2D, tex);
         tex_changed = 1;
@@ -3365,6 +3439,10 @@ int32_t msys_gl_generate_mipmap_2d(uint32_t tex) {
     if ((GLuint)tex != prev_tex) {
         g_gl.BindTexture(GL_TEXTURE_2D, (GLuint)tex);
         tex_changed = 1;
+        err = msys_gl_take_error();
+    }
+    if (err == GL_NO_ERROR && g_gl.TexParameteri) {
+        g_gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 1000);
         err = msys_gl_take_error();
     }
     if (err == GL_NO_ERROR) {
@@ -5140,7 +5218,7 @@ static int32_t msys_pbo_ring_step_rgba8(
     if (got < 0) return -1;
 
     int32_t enq = msys_pbo_ring_enqueue_impl(r, fbo, x, y, w, h);
-    if (enq < 0) return got > 0 ? got : -1;
+    if (enq < 0) return -1;
     return got;
 }
 
