@@ -1,0 +1,211 @@
+namespace glsl
+
+// Regression tests for object-like macro expansion and `#define` / `#undef`
+// handling in `preprocess_properties_conditionals` and `parse_shader_properties_env`.
+
+/// Looks up an entry by exact key in `props.extras`.
+priv fn pm_find_extra(props: ShaderProps, key: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < props.extras.len() {
+        if props.extras[i].key == key {
+            return .Some(props.extras[i].value.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Returns `true` when `a` and `b` are within `eps`.
+priv fn pm_near(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+test "properties macro expansion resolves REFLECTION_RES for size.buffer and scale" {
+    // Matches the ComplementaryReimagined pattern: slider macro from `env`
+    // (`#define REFLECTION_RES 0.5 //[1.0 0.5]` in `lib/common.glsl`) and
+    // conditional `size.buffer.colortex1` / `colortex7` plus `scale.*`.
+    let sb: std.bytes.Bytes = std.bytes.Bytes.new()
+    sb.push_str("#if defined IRIS_FEATURE_BLOCK_EMISSION_ATTRIBUTE\n")
+    sb.push_str("    size.buffer.colortex1 = REFLECTION_RES REFLECTION_RES\n")
+    sb.push_str("    size.buffer.colortex7 = REFLECTION_RES REFLECTION_RES\n")
+    sb.push_str("#endif\n")
+    sb.push_str("size.buffer.colortex2 : BUF_W BUF_H\n")
+    sb.push_str("scale.composite1 = REFLECTION_RES REFLECTION_RES\n")
+    sb.push_str("shadowMapResolution = SHADOW_RES\n")
+    sb.push_str("sunPathRotation = SUN_TILT\n")
+    sb.push_str("image.wsr_img = wsr_sampler red_integer r16ui unsigned_int true false COLORED_LIGHTING 64 COLORED_LIGHTING\n")
+    let doc: str = bytes_buf_to_str(sb)
+
+    let env: Map<str, str> = Map.new<str, str>()
+    env.insert("IRIS_FEATURE_BLOCK_EMISSION_ATTRIBUTE", "1")
+    env.insert("REFLECTION_RES", "0.5")
+    env.insert("BUF_W", "512")
+    env.insert("BUF_H", "256")
+    env.insert("SHADOW_RES", "2048")
+    env.insert("SUN_TILT", "-20")
+    env.insert("COLORED_LIGHTING", "128")
+
+    match parse_shader_properties_env(doc, env) {
+        .Ok(props) => {
+            assert props.buffer_sizes.len() == 3u64
+            assert props.buffer_sizes[0u64].buffer == 1u8
+            assert props.buffer_sizes[0u64].is_relative
+            assert pm_near(props.buffer_sizes[0u64].scale_x, 0.5f32, 0.0001f32)
+            assert pm_near(props.buffer_sizes[0u64].scale_y, 0.5f32, 0.0001f32)
+
+            assert props.buffer_sizes[1u64].buffer == 7u8
+            assert props.buffer_sizes[1u64].is_relative
+            assert pm_near(props.buffer_sizes[1u64].scale_x, 0.5f32, 0.0001f32)
+            assert pm_near(props.buffer_sizes[1u64].scale_y, 0.5f32, 0.0001f32)
+
+            assert props.buffer_sizes[2u64].buffer == 2u8
+            assert !props.buffer_sizes[2u64].is_relative
+            assert props.buffer_sizes[2u64].width == 512u32
+            assert props.buffer_sizes[2u64].height == 256u32
+
+            assert pm_find_extra(props, "scale.composite1") == .Some("0.5 0.5")
+            assert pm_find_extra(props, "shadowMapResolution") == .Some("2048")
+            assert pm_find_extra(props, "sunPathRotation") == .Some("-20")
+            assert pm_find_extra(props, "image.wsr_img") == .Some("wsr_sampler red_integer r16ui unsigned_int true false 128 64 128")
+        },
+        .Err(_) => assert false,
+    }
+
+    // Inline `#define` and `#undef` work even with an empty `env`, and inactive
+    // `#define` branches are ignored while active ones override `env` and drive `#if`.
+    let ib: std.bytes.Bytes = std.bytes.Bytes.new()
+    ib.push_str("#define REFLECTION_RES 0.5 // [1.0 0.5]\n")
+    ib.push_str("#if 0\n")
+    ib.push_str("#define REFLECTION_RES 0.125\n")
+    ib.push_str("#endif\n")
+    ib.push_str("size.buffer.colortex1 = REFLECTION_RES REFLECTION_RES\n")
+    ib.push_str("#undef REFLECTION_RES\n")
+    ib.push_str("size.buffer.colortex2 = REFLECTION_RES REFLECTION_RES\n")
+    ib.push_str("#ifdef MC_OS_MAC\n")
+    ib.push_str("#define COLORED_LIGHTING 0\n")
+    ib.push_str("#endif\n")
+    ib.push_str("#if COLORED_LIGHTING == 0\n")
+    ib.push_str("scale.shadowcomp = 0.25 0.25\n")
+    ib.push_str("#endif\n")
+    let mac_env: Map<str, str> = Map.new<str, str>()
+    mac_env.insert("MC_OS_MAC", "1")
+    mac_env.insert("COLORED_LIGHTING", "128")
+    match parse_shader_properties_env(bytes_buf_to_str(ib), mac_env) {
+        .Ok(props) => {
+            assert props.buffer_sizes.len() == 1u64
+            assert props.buffer_sizes[0u64].buffer == 1u8
+            assert pm_near(props.buffer_sizes[0u64].scale_x, 0.5f32, 0.0001f32)
+            assert pm_near(props.buffer_sizes[0u64].scale_y, 0.5f32, 0.0001f32)
+            assert pm_find_extra(props, "scale.shadowcomp") == .Some("0.25 0.25")
+        },
+        .Err(_) => assert false,
+    }
+    // Caller's `env` must not be mutated by inline `#define` or `#undef`.
+    assert mac_env.get_cloned_str("COLORED_LIGHTING") == .Some("128")
+    assert mac_env.get_cloned_str("REFLECTION_RES") is .None
+}
+
+test "properties macro expansion skips unknown macros and ignores toggle sentinels" {
+    let sb: std.bytes.Bytes = std.bytes.Bytes.new()
+    sb.push_str("size.buffer.colortex1 = UNKNOWN_RES UNKNOWN_RES\n")
+    sb.push_str("size.buffer.colortex2 = 0.5 UNKNOWN_RES\n")
+    sb.push_str("size.buffer.colortex3 = TOGGLE_ON TOGGLE_OFF\n")
+    sb.push_str("size.buffer.colortex4 = 0.25 0.25\n")
+    sb.push_str("size.buffer.colortex5 = INJECTED INJECTED\n")
+    let env: Map<str, str> = Map.new<str, str>()
+    env.insert("TOGGLE_ON", PROFILE_OPT_ENABLED.clone())
+    env.insert("TOGGLE_OFF", PROFILE_OPT_DISABLED.clone())
+    env.insert("INJECTED", "0.5\nsize.buffer.colortex9 = 16 16")
+
+    match parse_shader_properties_env(bytes_buf_to_str(sb), env) {
+        .Ok(props) => {
+            assert props.buffer_sizes.len() == 1u64
+            assert props.buffer_sizes[0u64].buffer == 4u8
+            assert pm_near(props.buffer_sizes[0u64].scale_x, 0.25f32, 0.0001f32)
+            assert pm_near(props.buffer_sizes[0u64].scale_y, 0.25f32, 0.0001f32)
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "properties macro expansion bounds cyclic and exponentially growing macros" {
+    let sb: std.bytes.Bytes = std.bytes.Bytes.new()
+    sb.push_str("#define A B\n")
+    sb.push_str("#define B A\n")
+    sb.push_str("#define SELF SELF\n")
+    sb.push_str("#define P0 Q0 Q0\n")
+    sb.push_str("#define Q0 P0 P0\n")
+    sb.push_str("#define CHAIN1 CHAIN2\n")
+    sb.push_str("#define CHAIN2 CHAIN3\n")
+    sb.push_str("#define CHAIN3 0.75\n")
+    sb.push_str("size.buffer.colortex1 = A B\n")
+    sb.push_str("size.buffer.colortex2 = SELF SELF\n")
+    sb.push_str("size.buffer.colortex3 = P0\n")
+    sb.push_str("size.buffer.colortex4 = CHAIN1 CHAIN1\n")
+    let doc: str = bytes_buf_to_str(sb)
+    let env: Map<str, str> = Map.new<str, str>()
+
+    match preprocess_properties_conditionals(doc, env) {
+        .Ok(filtered) => {
+            assert filtered.len() < 4096u64
+            let props: ShaderProps = parse_shader_properties(filtered)
+            assert props.buffer_sizes.len() == 1u64
+            assert props.buffer_sizes[0u64].buffer == 4u8
+            assert pm_near(props.buffer_sizes[0u64].scale_x, 0.75f32, 0.0001f32)
+            assert pm_near(props.buffer_sizes[0u64].scale_y, 0.75f32, 0.0001f32)
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "properties macro expansion preserves LHS keys, substrings, UI lists, and continuations" {
+    let sb: std.bytes.Bytes = std.bytes.Bytes.new()
+    sb.push_str("#define RES 0.5\n")
+    sb.push_str("#define size 999\n")
+    sb.push_str("#define buffer 888\n")
+    sb.push_str("#define colortex1 777\n")
+    sb.push_str("#define scale 123\n")
+    sb.push_str("#define f 9\n")
+    sb.push_str("size.buffer.colortex1 = RES RES\n")
+    sb.push_str("size.buffer.colortex2 = 0.5f 0.25f\n")
+    sb.push_str("size.buffer.colortex3 = MY_RES RES_2\n")
+    sb.push_str("scale.RES = RES\n")
+    sb.push_str("scale.composite1 = MY_RES RES_2 1RES RES // keep RES\n")
+    sb.push_str("scale.composite2 = \\\n")
+    sb.push_str("    RES \\\n")
+    sb.push_str("    RES\n")
+    sb.push_str("screen.MAT = <empty> RES \\\n")
+    sb.push_str("    RES=1.0\n")
+    sb.push_str("sliders = RES\n")
+    sb.push_str("profile.LOW = RES=1.0\n")
+    sb.push_str("if.has_res = defined(RES)\n")
+    let doc: str = bytes_buf_to_str(sb)
+    let env: Map<str, str> = Map.new<str, str>()
+    env.insert("RES", "1.0")
+
+    assert preprocess_properties_conditionals("#define X 0.5\n#else\n", env) is .Err(.UnexpectedElse { line: 2u32 })
+
+    match parse_shader_properties_env(doc, env) {
+        .Ok(props) => {
+            assert props.buffer_sizes.len() == 2u64
+            assert props.buffer_sizes[0u64].buffer == 1u8
+            assert pm_near(props.buffer_sizes[0u64].scale_x, 0.5f32, 0.0001f32)
+            assert props.buffer_sizes[1u64].buffer == 2u8
+            assert pm_near(props.buffer_sizes[1u64].scale_x, 0.5f32, 0.0001f32)
+            assert pm_near(props.buffer_sizes[1u64].scale_y, 0.25f32, 0.0001f32)
+
+            assert pm_find_extra(props, "scale.RES") == .Some("0.5")
+            assert pm_find_extra(props, "scale.composite1") == .Some("MY_RES RES_2 1RES 0.5 // keep RES")
+            assert pm_find_extra(props, "scale.composite2") == .Some("0.5 0.5")
+            assert props.sliders.len() == 1u64 && props.sliders[0u64] == "RES"
+            assert props.subscreens.len() == 1u64 && props.subscreens[0u64].name == "MAT"
+            assert props.subscreens[0u64].tokens.len() == 3u64
+            assert props.subscreens[0u64].tokens[1u64] == "RES"
+            assert props.subscreens[0u64].tokens[2u64] == "RES=1.0"
+            assert props.profiles.len() == 1u64 && props.profiles[0u64].tokens.len() == 1u64
+            assert props.profiles[0u64].tokens[0u64] == "RES=1.0"
+            assert pm_find_extra(props, "if.has_res") == .Some("defined(RES)")
+        },
+        .Err(_) => assert false,
+    }
+}

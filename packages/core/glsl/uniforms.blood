@@ -52,6 +52,12 @@ priv const MAX_EXPR_DEPTH: u32 = 64u32
 /// Maximum nesting depth for `#if` / `#ifdef` / `#ifndef` blocks in `.properties` files.
 priv const MAX_COND_DEPTH: u32 = 64u32
 
+/// Maximum object-like macro expansion rounds applied to a `.properties` RHS slice.
+priv const MAX_PROP_MACRO_DEPTH: u32 = 16u32
+
+/// Maximum expanded byte length allowed for a single `.properties` RHS slice (8 KiB).
+priv const MAX_PROP_MACRO_BYTES: u64 = 8192u64
+
 /// Maximum single-axis dimension accepted for custom raw texture descriptors.
 pub const MAX_CUSTOM_TEX_DIM: u32 = 16_384u32
 
@@ -1420,11 +1426,226 @@ priv fn strip_trailing_line_comment(raw: [u8]) -> [u8] from { raw } {
     raw
 }
 
-/// Evaluates `#if`, `#ifdef`, `#ifndef`, `#elif`, `#else`, and `#endif` directives in
-/// a `.properties` file against `env`, preserving line numbers via blank lines for
-/// inactive branches and directive lines.
+/// Returns `true` when `key` identifies a numeric or sized `.properties` directive whose
+/// RHS accepts object-like macro substitution (leaving option lists such as `screen`,
+/// `sliders`, `profile.*`, `if.*`, `program.*`, and texture paths untouched).
+priv fn prop_key_expands_macros(key: [u8]) -> bool {
+    (starts_at(key, 0u64, "size.buffer.") && key.len() > 12u64)
+        || (starts_at(key, 0u64, "scale.") && key.len() > 6u64)
+        || (starts_at(key, 0u64, "bufferObject.") && key.len() > 13u64)
+        || (starts_at(key, 0u64, "workGroups.") && key.len() > 11u64)
+        || (starts_at(key, 0u64, "workGroupsRender.") && key.len() > 17u64)
+        || (starts_at(key, 0u64, "indirect.") && key.len() > 9u64)
+        || (starts_at(key, 0u64, "alphaTest.") && key.len() > 10u64)
+        || (starts_at(key, 0u64, "image.") && key.len() > 6u64)
+        || std.bytes.eq(key, "shadowMapResolution")
+        || std.bytes.eq(key, "shadowDistance")
+        || std.bytes.eq(key, "shadowDistanceRenderMul")
+        || std.bytes.eq(key, "shadowIntervalSize")
+        || std.bytes.eq(key, "shadowOptimization")
+        || std.bytes.eq(key, "sunPathRotation")
+        || std.bytes.eq(key, "noiseTextureResolution")
+        || std.bytes.eq(key, "ambientOcclusionLevel")
+        || std.bytes.eq(key, "wetnessHalflife")
+        || std.bytes.eq(key, "drynessHalflife")
+        || std.bytes.eq(key, "eyeBrightnessHalflife")
+        || std.bytes.eq(key, "centerDepthHalflife")
+}
+
+/// Returns the byte index of the first unescaped `=` or `:` in `line[from..]`, or `line.len()`.
+priv fn find_prop_kv_sep(line: [u8], from: u64) -> u64 {
+    let i: u64 = from
+    let escaped: bool = false
+    while i < line.len() {
+        let c: u8 = line[i]
+        if escaped {
+            escaped = false
+        } else if c == CH_BSLASH {
+            escaped = true
+        } else if c == '=' || c == ':' {
+            return i
+        }
+        i += 1u64
+    }
+    line.len()
+}
+
+/// Copies `env` into `local` once on the first active `#define` or `#undef`.
+priv fn ensure_local_prop_env(
+    env: Map<str, str>,
+    mut local: Map<str, str>,
+    mut active: bool,
+) {
+    if active {
+        return
+    }
+    let ek: [str] = env.keys_view()
+    let ev: [str] = env.values_view()
+    let i: u64 = 0u64
+    while i < ek.len() {
+        local.insert(ek[i].clone(), ev[i].clone())
+        i += 1u64
+    }
+    active = true
+}
+
+/// Returns `true` when trimmed macro replacement `val` is safe for single-line substitution.
+priv fn prop_macro_val_ok(val: [u8], ident: [u8], max_bytes: u64) -> bool {
+    if val.len() == 0u64 || val.len() > max_bytes {
+        return false
+    }
+    if std.bytes.eq(val, PROFILE_OPT_ENABLED) || std.bytes.eq(val, PROFILE_OPT_DISABLED) {
+        return false
+    }
+    if std.bytes.eq(val, ident) {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < val.len() {
+        let b: u8 = val[i]
+        if b == 10u8 || b == 13u8 || b == 0u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Performs one identifier-bounded substitution pass of `raw` against `macros` into `next`.
+/// Returns `(changed, overflowed)`; leaves `next` empty when `changed` is `false`.
+priv fn expand_prop_rhs_once(
+    raw: [u8],
+    macros: Map<str, str>,
+    max_bytes: u64,
+    mut next: std.bytes.Bytes,
+) -> (bool, bool) {
+    next.clear()
+    let n: u64 = raw.len()
+    let i: u64 = 0u64
+    let changed: bool = false
+    while i < n {
+        let c: u8 = raw[i]
+        if is_ident_start(c) && (i == 0u64 || !is_ident_cont(raw[i - 1u64])) {
+            let end: u64 = scan_ident_end(raw, i, n)
+            let id_bytes: [u8] = raw[i..end]
+            let replaced: bool = false
+            if !std.bytes.eq(id_bytes, "true") && !std.bytes.eq(id_bytes, "false") {
+                let id_str: str = raw_to_str(id_bytes)
+                if macros.get_cloned_str(id_str) is .Some(val_str) {
+                    let vb: [u8] = std.bytes.trim_ascii(val_str)
+                    if prop_macro_val_ok(vb, id_bytes, max_bytes) {
+                        if !changed {
+                            if i > max_bytes || vb.len() > max_bytes - i {
+                                return (false, true)
+                            }
+                            next.push_bytes(raw[0u64..i])
+                            changed = true
+                        } else if vb.len() > max_bytes - next.len() {
+                            return (false, true)
+                        }
+                        next.push_bytes(vb)
+                        replaced = true
+                    }
+                }
+            }
+            if !replaced && changed {
+                if id_bytes.len() > max_bytes - next.len() {
+                    return (false, true)
+                }
+                next.push_bytes(id_bytes)
+            }
+            i = end
+        } else {
+            if changed {
+                if next.len() >= max_bytes {
+                    return (false, true)
+                }
+                next.push_byte(c)
+            }
+            i += 1u64
+        }
+    }
+    (changed, false)
+}
+
+/// Appends `rhs` to `out` after expanding known object-like macros up to
+/// `MAX_PROP_MACRO_DEPTH` rounds, leaving trailing `//` comments intact and falling back
+/// to the original slice if expansion would exceed `MAX_PROP_MACRO_BYTES`.
+priv fn expand_prop_rhs_macros_into(
+    rhs: [u8],
+    macros: Map<str, str>,
+    mut buf_a: std.bytes.Bytes,
+    mut buf_b: std.bytes.Bytes,
+    mut out: std.bytes.Bytes,
+) {
+    if rhs.len() == 0u64 || macros.len() == 0u64 {
+        out.push_bytes(rhs)
+        return
+    }
+    let code: [u8] = strip_trailing_line_comment(rhs)
+    let tail: [u8] = rhs[code.len()..rhs.len()]
+    if code.len() == 0u64 {
+        out.push_bytes(rhs)
+        return
+    }
+    let max_bytes: u64 = if code.len() > MAX_PROP_MACRO_BYTES {
+        code.len()
+    } else {
+        MAX_PROP_MACRO_BYTES
+    }
+    let (ch0, ov0): (bool, bool) = expand_prop_rhs_once(code, macros, max_bytes, mut buf_a)
+    if ov0 || !ch0 {
+        out.push_bytes(rhs)
+        return
+    }
+    let use_a: bool = true
+    let round: u32 = 1u32
+    while round < MAX_PROP_MACRO_DEPTH {
+        if use_a {
+            let (ch, ov): (bool, bool) = expand_prop_rhs_once(buf_a.view_of(), macros, max_bytes, mut buf_b)
+            if ov {
+                out.push_bytes(rhs)
+                return
+            }
+            if !ch {
+                break
+            }
+            use_a = false
+        } else {
+            let (ch, ov): (bool, bool) = expand_prop_rhs_once(buf_b.view_of(), macros, max_bytes, mut buf_a)
+            if ov {
+                out.push_bytes(rhs)
+                return
+            }
+            if !ch {
+                break
+            }
+            use_a = true
+        }
+        round += 1u32
+    }
+    if use_a {
+        out.push_bytes(buf_a.view_of())
+    } else {
+        out.push_bytes(buf_b.view_of())
+    }
+    if tail.len() > 0u64 {
+        out.push_bytes(tail)
+    }
+}
+
+/// Evaluates `#if`, `#ifdef`, `#ifndef`, `#elif`, `#else`, `#endif`, `#define`, and
+/// `#undef` directives in a `.properties` file against `env`, preserving line numbers via
+/// blank lines for inactive branches and directive lines.
 ///
-/// Ordinary `#` comments that do not begin with one of the six directive keywords are
+/// Active RHS values (and their backslash continuations) of numeric or sized directives
+/// such as `size.buffer.*`, `scale.*`, `bufferObject.*`, `image.*`, `alphaTest.*`, and
+/// `shadowMapResolution` have known object-like macros expanded respecting identifier
+/// boundaries and bounded to `MAX_PROP_MACRO_DEPTH` rounds. Directive keys on the LHS,
+/// preprocessor lines, and option-list properties (`screen*`, `sliders`, `profile.*`,
+/// `if.*`) are never modified.
+///
+/// Ordinary `#` comments that do not begin with one of the directive keywords are
 /// passed through untouched when active.
 pub fn preprocess_properties_conditionals(
     src: str,
@@ -1434,6 +1655,12 @@ pub fn preprocess_properties_conditionals(
     let n: u64 = raw.len()
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
     let stack: Vec<CondFrame> = Vec.new<CondFrame>()
+    let local_env: Map<str, str> = Map.new<str, str>()
+    let has_local_env: bool = false
+    let buf_a: std.bytes.Bytes = std.bytes.Bytes.new()
+    let buf_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let cont_active: bool = false
+    let cont_expand: bool = false
     let pos: u64 = 0u64
     let line_no: u32 = 1u32
 
@@ -1460,7 +1687,12 @@ pub fn preprocess_properties_conditionals(
                 if active {
                     let expr_bytes: [u8] = strip_trailing_line_comment(line[kw + 2u64..line.len()])
                     let expr_str: str = raw_to_str(expr_bytes)
-                    match eval_prop_expr(expr_str, env) {
+                    let eval_res: Result<bool, ExprErr> = if has_local_env {
+                        eval_prop_expr(expr_str, local_env)
+                    } else {
+                        eval_prop_expr(expr_str, env)
+                    }
+                    match eval_res {
                         .Ok(b) => { take = b },
                         .Err(e) => return .Err(.Expr { line: line_no, err: e }),
                     }
@@ -1486,7 +1718,11 @@ pub fn preprocess_properties_conditionals(
                 let take: bool = false
                 if active {
                     let ident: str = raw_to_str(line[ns..ne])
-                    let is_def: bool = env_is_defined(env, ident)
+                    let is_def: bool = if has_local_env {
+                        env_is_defined(local_env, ident)
+                    } else {
+                        env_is_defined(env, ident)
+                    }
                     take = if invert { !is_def } else { is_def }
                 }
                 stack.push(CondFrame {
@@ -1509,7 +1745,12 @@ pub fn preprocess_properties_conditionals(
                 if top.parent_active && !top.branch_taken {
                     let expr_bytes: [u8] = strip_trailing_line_comment(line[kw + 4u64..line.len()])
                     let expr_str: str = raw_to_str(expr_bytes)
-                    match eval_prop_expr(expr_str, env) {
+                    let eval_res: Result<bool, ExprErr> = if has_local_env {
+                        eval_prop_expr(expr_str, local_env)
+                    } else {
+                        eval_prop_expr(expr_str, env)
+                    }
+                    match eval_res {
                         .Ok(b) => { take = b },
                         .Err(e) => return .Err(.Expr { line: line_no, err: e }),
                     }
@@ -1542,11 +1783,80 @@ pub fn preprocess_properties_conditionals(
                     return .Err(.UnexpectedEndif { line: line_no })
                 }
                 stack.truncate(stack.len() - 1u64)
+            } else if is_kw_at(line, kw, "define") {
+                is_dir = true
+                if active {
+                    let ns: u64 = skip_hspace(line, kw + 6u64, line.len())
+                    let ne: u64 = scan_ident_end(line, ns, line.len())
+                    if ne > ns && (ne >= line.len() || line[ne] != '(') {
+                        let name: str = raw_to_str(line[ns..ne])
+                        let body: [u8] = std.bytes.trim_ascii(
+                            strip_trailing_line_comment(line[ne..line.len()]),
+                        )
+                        let val: str = if body.len() > 0u64 {
+                            raw_to_str(body)
+                        } else {
+                            PROFILE_OPT_ENABLED.clone()
+                        }
+                        ensure_local_prop_env(env, mut local_env, mut has_local_env)
+                        local_env.insert(move name, move val)
+                    }
+                }
+            } else if is_kw_at(line, kw, "undef") {
+                is_dir = true
+                if active {
+                    let ns: u64 = skip_hspace(line, kw + 5u64, line.len())
+                    let ne: u64 = scan_ident_end(line, ns, line.len())
+                    if ne > ns {
+                        let name: str = raw_to_str(line[ns..ne])
+                        ensure_local_prop_env(env, mut local_env, mut has_local_env)
+                        local_env.insert(move name, PROFILE_OPT_DISABLED.clone())
+                    }
+                }
             }
         }
 
-        if !is_dir && active && line.len() > 0u64 {
+        if is_dir || !active || line.len() == 0u64 {
+            cont_active = false
+            cont_expand = false
+        } else if cont_active {
+            if cont_expand && (has_local_env || env.len() > 0u64) {
+                if has_local_env {
+                    expand_prop_rhs_macros_into(line, local_env, mut buf_a, mut buf_b, mut out)
+                } else {
+                    expand_prop_rhs_macros_into(line, env, mut buf_a, mut buf_b, mut out)
+                }
+            } else {
+                out.push_bytes(line)
+            }
+            cont_active = ends_with_odd_backslashes(line)
+            if !cont_active {
+                cont_expand = false
+            }
+        } else if ls < line.len() && (line[ls] == '#' || line[ls] == '!') {
             out.push_bytes(line)
+            cont_active = false
+            cont_expand = false
+        } else {
+            let sep: u64 = find_prop_kv_sep(line, ls)
+            let should_expand: bool = if sep < line.len() {
+                prop_key_expands_macros(std.bytes.trim_ascii(line[ls..sep]))
+            } else {
+                false
+            }
+            if should_expand && (has_local_env || env.len() > 0u64) {
+                out.push_bytes(line[0u64..sep + 1u64])
+                let rhs: [u8] = line[sep + 1u64..line.len()]
+                if has_local_env {
+                    expand_prop_rhs_macros_into(rhs, local_env, mut buf_a, mut buf_b, mut out)
+                } else {
+                    expand_prop_rhs_macros_into(rhs, env, mut buf_a, mut buf_b, mut out)
+                }
+            } else {
+                out.push_bytes(line)
+            }
+            cont_active = ends_with_odd_backslashes(line)
+            cont_expand = cont_active && should_expand
         }
         if nl < n {
             out.push_byte(10u8)
