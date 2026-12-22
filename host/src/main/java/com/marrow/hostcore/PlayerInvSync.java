@@ -389,6 +389,7 @@ public final class PlayerInvSync {
     private final int[] stagedCount = new int[PLAYER_TOTAL_SLOTS];
     private final int[] stagedMaxStack = new int[PLAYER_TOTAL_SLOTS];
     private final int[] stagedMetaId = new int[PLAYER_TOTAL_SLOTS];
+    private boolean scanning;
     private int playerCount;
 
     /** Creates an empty {@code PlayerInvSync} pre-allocated for {@code 256} players. */
@@ -572,6 +573,9 @@ public final class PlayerInvSync {
      */
     public boolean syncInventory(long playerEntityId, SlotReader reader) {
         Objects.requireNonNull(reader, "reader");
+        if (this.scanning) {
+            throw new IllegalStateException("re-entrant syncInventory scan is not allowed");
+        }
         int ti = findTableSlot(playerEntityId);
         if (ti < 0) {
             return false;
@@ -582,25 +586,30 @@ public final class PlayerInvSync {
         int[] sCount = this.stagedCount;
         int[] sMax = this.stagedMaxStack;
         int[] sMeta = this.stagedMetaId;
-        for (int s = 0; s < PLAYER_TOTAL_SLOTS; s++) {
-            scratch.clear();
-            reader.read(s, scratch);
-            sHash[s] = scratch.itemHash;
-            sCount[s] = scratch.count;
-            sMax[s] = scratch.maxStack;
-            sMeta[s] = scratch.metaId;
-        }
-        boolean changed = false;
-        for (int s = 0; s < PLAYER_TOTAL_SLOTS; s++) {
-            if (diffAndStoreSlot(e, s, sHash[s], sCount[s], sMax[s], sMeta[s])) {
-                changed = true;
+        this.scanning = true;
+        try {
+            for (int s = 0; s < PLAYER_TOTAL_SLOTS; s++) {
+                scratch.clear();
+                reader.read(s, scratch);
+                sHash[s] = scratch.itemHash;
+                sCount[s] = scratch.count;
+                sMax[s] = scratch.maxStack;
+                sMeta[s] = scratch.metaId;
             }
+            boolean changed = false;
+            for (int s = 0; s < PLAYER_TOTAL_SLOTS; s++) {
+                if (diffAndStoreSlot(e, s, sHash[s], sCount[s], sMax[s], sMeta[s])) {
+                    changed = true;
+                }
+            }
+            if (changed) {
+                e.invGen = nextInvGen(e.invGen);
+                e.invDirty = true;
+            }
+            return changed;
+        } finally {
+            this.scanning = false;
         }
-        if (changed) {
-            e.invGen = nextInvGen(e.invGen);
-            e.invDirty = true;
-        }
-        return changed;
     }
 
     /** Copies up to {@code outIds.length} active player entity IDs into {@code outIds}. */

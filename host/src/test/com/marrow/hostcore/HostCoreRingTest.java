@@ -64,6 +64,7 @@ public final class HostCoreRingTest {
         testFfmBackendHardening(feature, backend);
         testMarrowBridgeSmoke();
         testPlayerInvSyncInterruptedScanPreservesDelta();
+        testPlayerInvSyncRejectsNestedScan();
 
         backend.shutdown();
         System.out.println("[HostCoreRingTest] ALL PASS (" + backend.backendName() + ")");
@@ -2053,6 +2054,108 @@ public final class HostCoreRingTest {
         check(sync.isInvDirty(pid), "retry sets invDirty");
         check(!sync.syncInventory(pid, reader), "identical rescan returns false");
         checkEq(genBefore + 1, sync.getInvGen(pid), "identical rescan leaves invGen unchanged");
+    }
+
+    private static void testPlayerInvSyncRejectsNestedScan() {
+        final PlayerInvSync sync = new PlayerInvSync();
+        final long playerA = 101L;
+        final long playerB = 202L;
+        check(sync.registerPlayer(playerA), "register player A");
+        check(sync.registerPlayer(playerB), "register player B");
+
+        final long stone = 0x1001L;
+        final long dirt = 0x2002L;
+        final long iron = 0x3003L;
+        final long gold = 0x4004L;
+        final long diamond = 0x5005L;
+
+        check(sync.syncSlot(playerA, 0, stone, 1, 64, 0), "seed A slot 0");
+        check(sync.syncSlot(playerB, 0, dirt, 2, 64, 0), "seed B slot 0");
+        sync.clearInvDirty(playerA);
+        sync.clearInvDirty(playerB);
+        int genA = sync.getInvGen(playerA);
+        int genB = sync.getInvGen(playerB);
+
+        final int[] readerBCalls = { 0 };
+        final PlayerInvSync.SlotReader readerB = new PlayerInvSync.SlotReader() {
+            @Override
+            public void read(int slot, PlayerInvSync.MutableSlot out) {
+                readerBCalls[0]++;
+                if (slot == 0) {
+                    out.set(diamond, 64, 64, 9);
+                }
+            }
+        };
+
+        // 1. Nested call caught inside A's reader is rejected before touching scratch storage.
+        final boolean[] nestedBRejected = { false };
+        final boolean[] nestedUnknownRejected = { false };
+        PlayerInvSync.SlotReader readerACatch = new PlayerInvSync.SlotReader() {
+            @Override
+            public void read(int slot, PlayerInvSync.MutableSlot out) {
+                if (slot == 0) {
+                    out.set(iron, 10, 64, 1);
+                } else if (slot == 1) {
+                    try {
+                        sync.syncInventory(playerB, readerB);
+                    } catch (IllegalStateException expected) {
+                        nestedBRejected[0] = true;
+                    }
+                    try {
+                        sync.syncInventory(999L, readerB);
+                    } catch (IllegalStateException expected) {
+                        nestedUnknownRejected[0] = true;
+                    }
+                    out.set(gold, 5, 64, 2);
+                }
+            }
+        };
+
+        check(sync.syncInventory(playerA, readerACatch), "outer A scan commits after rejecting nested call");
+        check(nestedBRejected[0], "nested syncInventory for player B throws IllegalStateException");
+        check(nestedUnknownRejected[0], "nested syncInventory for unknown player throws IllegalStateException");
+        checkEq(0, readerBCalls[0], "nested reader is never invoked");
+        checkEq(PlayerInvSync.MirrorStack.of(iron, 10, 64, 1), sync.getSlot(playerA, 0),
+            "A slot 0 preserves A's staged iron");
+        checkEq(PlayerInvSync.MirrorStack.of(gold, 5, 64, 2), sync.getSlot(playerA, 1),
+            "A slot 1 commits A's gold");
+        checkEq(genA + 1, sync.getInvGen(playerA), "A invGen bumped once");
+        check(sync.isInvDirty(playerA), "A marked dirty");
+        checkEq(PlayerInvSync.MirrorStack.of(dirt, 2, 64, 0), sync.getSlot(playerB, 0),
+            "B slot 0 remains unchanged");
+        checkEq(genB, sync.getInvGen(playerB), "B invGen remains unchanged");
+        check(!sync.isInvDirty(playerB), "B remains clean");
+
+        // 2. Uncaught nested call aborts A without committing and clears the guard in finally.
+        sync.clearInvDirty(playerA);
+        int genAAfter = sync.getInvGen(playerA);
+        PlayerInvSync.SlotReader readerAThrow = new PlayerInvSync.SlotReader() {
+            @Override
+            public void read(int slot, PlayerInvSync.MutableSlot out) {
+                if (slot == 0) {
+                    out.set(iron, 20, 64, 3);
+                } else if (slot == 1) {
+                    sync.syncInventory(playerB, readerB);
+                }
+            }
+        };
+        boolean propagated = false;
+        try {
+            sync.syncInventory(playerA, readerAThrow);
+        } catch (IllegalStateException expected) {
+            propagated = true;
+        }
+        check(propagated, "uncaught nested syncInventory propagates IllegalStateException");
+        checkEq(PlayerInvSync.MirrorStack.of(iron, 10, 64, 1), sync.getSlot(playerA, 0),
+            "aborted outer scan leaves A slot 0 unchanged");
+        checkEq(genAAfter, sync.getInvGen(playerA), "aborted outer scan leaves A invGen unchanged");
+        check(!sync.isInvDirty(playerA), "aborted outer scan leaves A clean");
+
+        // 3. Subsequent scan succeeds once the guard is cleared.
+        check(sync.syncInventory(playerB, readerB), "scan for B succeeds after outer scan unwinds");
+        checkEq(PlayerInvSync.MirrorStack.of(diamond, 64, 64, 9), sync.getSlot(playerB, 0),
+            "B slot 0 updates to diamond on clean scan");
+        checkEq(genB + 1, sync.getInvGen(playerB), "B invGen bumped once on clean scan");
     }
 
     private static String repeatChar(char c, int count) {

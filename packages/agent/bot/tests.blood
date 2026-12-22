@@ -1937,3 +1937,57 @@ test "adversarial_seeded_step_tick_fuzz_256_cases" {
     assert is_idle(ctrl)
     assert_controller_bounds(ctrl)
 }
+
+test "use_item enforces timeout_ticks and releases use_hold on expiry" {
+    let ctrl: BotController = BotController.new()
+    let pose: BotPose = bot_pose(0.5f64, 64.0f64, 0.5f64, 0.0f32, 0.0f32)
+
+    // Hold 100 ticks with a 2-tick timeout: holds on tick 1, releases and times out on tick 2.
+    let j_to: u32 = enqueue_use_with_timeout(mut ctrl, 100u32, 2u32)
+    let v1: VirtualInput = step_tick(mut ctrl, pose, false, 1u64)
+    assert v1.use_hold
+    assert !is_idle(ctrl)
+    let v2: VirtualInput = step_tick(mut ctrl, pose, false, 2u64)
+    assert !v2.use_hold
+    assert is_idle(ctrl)
+    let .Some(r_to) = job_result(ctrl, j_to) else { assert false; return }
+    assert r_to.state == .TimedOut && r_to.reason == "timeout" && r_to.elapsed_ticks == 2u32
+    assert !step_tick(mut ctrl, pose, false, 3u64).use_hold
+
+    // Exact match hold_ticks == timeout_ticks completes successfully on the final tick.
+    let j_eq: u32 = enqueue_use_with_timeout(mut ctrl, 2u32, 2u32)
+    assert step_tick(mut ctrl, pose, false, 4u64).use_hold
+    assert !is_idle(ctrl)
+    assert step_tick(mut ctrl, pose, false, 5u64).use_hold
+    assert is_idle(ctrl)
+    let .Some(r_eq) = job_result(ctrl, j_eq) else { assert false; return }
+    assert r_eq.state == .Succeeded && r_eq.reason == "ok" && r_eq.elapsed_ticks == 2u32
+
+    // Zero hold finishes immediately even with a positive timeout.
+    let j_zero: u32 = enqueue_use_with_timeout(mut ctrl, 0u32, 1u32)
+    assert !step_tick(mut ctrl, pose, false, 6u64).use_hold
+    let .Some(r_zero) = job_result(ctrl, j_zero) else { assert false; return }
+    assert r_zero.state == .Succeeded
+
+    // Single-tick timeout releases use on tick 1 when hold_ticks > 1.
+    let j_one: u32 = enqueue_use_with_timeout(mut ctrl, 5u32, 1u32)
+    assert !step_tick(mut ctrl, pose, false, 7u64).use_hold
+    let .Some(r_one) = job_result(ctrl, j_one) else { assert false; return }
+    assert r_one.state == .TimedOut && r_one.elapsed_ticks == 1u32
+
+    // Global max_job_ticks caps both explicit and default use_item jobs.
+    set_max_job_ticks(mut ctrl, 3u32)
+    let j_cap1: u32 = enqueue_use_with_timeout(mut ctrl, 100u32, 50u32)
+    assert step_tick(mut ctrl, pose, false, 10u64).use_hold
+    assert step_tick(mut ctrl, pose, false, 11u64).use_hold
+    assert !step_tick(mut ctrl, pose, false, 12u64).use_hold
+    let .Some(r_cap1) = job_result(ctrl, j_cap1) else { assert false; return }
+    assert r_cap1.state == .TimedOut && r_cap1.elapsed_ticks == 3u32
+
+    let j_cap2: u32 = enqueue_use(mut ctrl, 100u32)
+    assert step_tick(mut ctrl, pose, false, 13u64).use_hold
+    assert step_tick(mut ctrl, pose, false, 14u64).use_hold
+    assert !step_tick(mut ctrl, pose, false, 15u64).use_hold
+    let .Some(r_cap2) = job_result(ctrl, j_cap2) else { assert false; return }
+    assert r_cap2.state == .TimedOut && r_cap2.elapsed_ticks == 3u32
+}

@@ -2914,7 +2914,7 @@ priv fn state_field_equals(srv: AgentServer, frame: wire.HostFrame, field: str, 
     finish_utf8(buf) == expected
 }
 
-priv fn is_server_idle(srv: AgentServer) -> bool {
+priv fn is_server_idle(srv: AgentServer, ui_ctx: ui.UiContext) -> bool {
     srv.pending_reloads.is_empty()
         && srv.pending_toggles.is_empty()
         && srv.pending_keys.is_empty()
@@ -2924,6 +2924,7 @@ priv fn is_server_idle(srv: AgentServer) -> bool {
         && srv.pending_world_actions.is_empty()
         && srv.pending_configs.is_empty()
         && srv.pending_pack < 0i32
+        && !ui.has_pending_input(ui_ctx)
         && bot.is_idle(srv.bot_ctrl)
 }
 
@@ -2938,7 +2939,7 @@ priv fn wait_is_satisfied(
         .Frames => cur_frame >= w.target_frame,
         .TreeHas => ui.find_node_bounds(ui_ctx, w.target_id) is .Some,
         .StateEq => state_field_equals(srv, frame, w.target_id, w.expected_val),
-        .Idle => is_server_idle(srv),
+        .Idle => is_server_idle(srv, ui_ctx),
         .SplashDone => effective_splash_done(srv, frame),
         .JobDone => is_bot_job_done(srv.bot_ctrl, (w.target_frame & 0xFFFFFFFFu64).to_u32()),
     }
@@ -3247,7 +3248,7 @@ priv fn handle_wait_request(
             if !want_idle {
                 return .Some(build_json_response(400u16, "{\"error\":\"bad_wait\"}"))
             }
-            if is_server_idle(srv) {
+            if is_server_idle(srv, ui_ctx) {
                 return .Some(build_json_response(200u16, encode_wait_ok_json(cur_frame)))
             }
             let pw: PendingWait = PendingWait {
@@ -3331,8 +3332,79 @@ priv fn handle_wait_request(
     .Some(build_json_response(400u16, "{\"error\":\"bad_wait\"}"))
 }
 
+priv const MAX_UI_CAPTURE_DIM: i32 = 16384i32
+priv const MAX_UI_CAPTURE_BYTES: u64 = 256_000_000u64
+
+priv fn capture_ui_png(
+    mut ui_ctx: ui.UiContext,
+    mut gpu_ctx: gpu.GpuPipeline,
+    fb_w: i32,
+    fb_h: i32,
+    rx: i32,
+    ry: i32,
+    rw: i32,
+    rh: i32,
+) -> Vec<u8> needs { gl_api.GlDispatch } {
+    if !gpu_ctx.ready
+        || fb_w <= 0i32
+        || fb_h <= 0i32
+        || fb_w > MAX_UI_CAPTURE_DIM
+        || fb_h > MAX_UI_CAPTURE_DIM
+        || rx < 0i32
+        || ry < 0i32
+        || rw <= 0i32
+        || rh <= 0i32
+    {
+        return Vec.new()
+    }
+    if ui.has_pending_draws(ui_ctx) && !ui_ctx.gpu_ready {
+        gpu_ctx.last_error = "UI GPU pipeline is not initialized"
+        return Vec.new()
+    }
+    let byte_len: u64 = rw.to_u64() * rh.to_u64() * 4u64
+    if byte_len == 0u64 || byte_len > MAX_UI_CAPTURE_BYTES {
+        return Vec.new()
+    }
+    let tex: u32 = gl_api.GlDispatch.create_tex2d(
+        fb_w,
+        fb_h,
+        gl_api.GL_RGBA8,
+        gl_api.GL_RGBA,
+        gl_api.GL_UNSIGNED_BYTE,
+        gl_api.GL_NEAREST,
+        gl_api.GL_CLAMP_TO_EDGE,
+    )
+    if tex == 0u32 {
+        gpu_ctx.last_error = "failed to allocate UI screenshot texture"
+        return Vec.new()
+    }
+    let fbo: u32 = gl_api.GlDispatch.create_fbo(tex, 0u32, 0u32, 0u32)
+    if fbo == 0u32 {
+        gl_api.GlDispatch.delete_tex2d(tex)
+        gpu_ctx.last_error = "failed to allocate UI screenshot framebuffer"
+        return Vec.new()
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(byte_len, 0u8)
+    gl_api.GlDispatch.save_state()
+    gl_api.GlDispatch.bind_fbo(fbo, fb_w, fb_h)
+    gl_api.GlDispatch.set_depth_state(0i32, 0i32)
+    gl_api.GlDispatch.set_color_mask(true, true, true, true)
+    gl_api.GlDispatch.clear_color(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    ui.flush_gpu_gl(mut ui_ctx)
+    let got: i32 = gl_api.GlDispatch.read_pixels_sync(fbo, rx, ry, rw, rh, mut buf.view_of_mut())
+    gl_api.GlDispatch.restore_state()
+    gl_api.GlDispatch.delete_fbo(fbo)
+    gl_api.GlDispatch.delete_tex2d(tex)
+    if got < 0i32 || got.to_u64() != byte_len {
+        gpu_ctx.last_error = "UI screenshot RGBA8 readback failed"
+        return Vec.new()
+    }
+    video.encode_png_frame(rw.to_u32(), rh.to_u32(), buf.view_of(), true)
+}
+
 priv fn handle_screenshot_request(
     frame: wire.HostFrame,
+    mut ui_ctx: ui.UiContext,
     mut gpu_ctx: gpu.GpuPipeline,
     query: [u8],
 ) -> std.bytes.Bytes needs { gl_api.GlDispatch } {
@@ -3397,7 +3469,11 @@ priv fn handle_screenshot_request(
         return build_json_response(400u16, "{\"error\":\"bad_region\"}")
     }
 
-    let png: Vec<u8> = gpu.capture_png(mut gpu_ctx, fbo, gl_x, gl_y, gl_w, gl_h)
+    let png: Vec<u8> = if is_ui {
+        capture_ui_png(mut ui_ctx, mut gpu_ctx, fb_w, fb_h, gl_x, gl_y, gl_w, gl_h)
+    } else {
+        gpu.capture_png(mut gpu_ctx, fbo, gl_x, gl_y, gl_w, gl_h)
+    }
     if png.is_empty() {
         return build_json_response(503u16, "{\"error\":\"gpu_unavailable\"}")
     }
@@ -3478,7 +3554,7 @@ priv fn dispatch_http_bytes(
     match dispatch_http_core(mut srv, mut frame, mut ui_ctx, gpu_ctx, client_id, now_ns, raw_req, false) {
         .Reply(b) => .Some(move b),
         .Parked => .None,
-        .Screenshot(qs, qe) => .Some(handle_screenshot_request(frame, mut gpu_ctx, raw_req[qs..qe])),
+        .Screenshot(qs, qe) => .Some(handle_screenshot_request(frame, mut ui_ctx, mut gpu_ctx, raw_req[qs..qe])),
         .ModReload(slot, norm_rel) => {
             if !is_confined_no_symlink(srv.game_dir, "dev", norm_rel) {
                 return .Some(build_json_response(403u16, "{\"error\":\"forbidden_path\"}"))

@@ -1391,7 +1391,9 @@ public final class VanillaPortBusBridge {
         boolean exactMeta
     ) {
         Objects.requireNonNull(key, "key");
-        pollTrackedBeforeTransfer(key, container, simulate, amount);
+        if (!pollTrackedBeforeTransfer(key, container, simulate, amount)) {
+            return rejectPreTransferReadFailure(amount, simulate, itemId, metaId);
+        }
         TransferResult res = insertItem(container, key.face, itemId, metaId, amount, simulate, exactMeta);
         if (res.mutated && !res.indeterminate) {
             refreshTrackedBaseline(key, container);
@@ -1633,7 +1635,9 @@ public final class VanillaPortBusBridge {
         boolean exactMeta
     ) {
         Objects.requireNonNull(key, "key");
-        pollTrackedBeforeTransfer(key, container, simulate, amount);
+        if (!pollTrackedBeforeTransfer(key, container, simulate, amount)) {
+            return rejectPreTransferReadFailure(amount, simulate, itemId, metaId);
+        }
         TransferResult res = extractItem(container, key.face, itemId, metaId, amount, simulate, exactMeta);
         if (res.mutated && !res.indeterminate) {
             refreshTrackedBaseline(key, container);
@@ -1817,14 +1821,26 @@ public final class VanillaPortBusBridge {
      * newly observed, modified externally, or removed/replaced by a proxy. Returns {@code null}
      * when unchanged.
      */
-    public InventoryDelta pollEndpoint(EndpointKey key, Object container) {
-        return pollEndpointInternal(key, container, false);
+    private static final class PollResult {
+        static final PollResult UNCHANGED = new PollResult(null, false);
+        static final PollResult READ_FAILED = new PollResult(null, true);
+        final InventoryDelta delta;
+        final boolean readFailed;
+
+        PollResult(InventoryDelta delta, boolean readFailed) {
+            this.delta = delta;
+            this.readFailed = readFailed;
+        }
     }
 
-    private InventoryDelta pollEndpointInternal(EndpointKey key, Object container, boolean onlyIfTracked) {
+    public InventoryDelta pollEndpoint(EndpointKey key, Object container) {
+        return pollEndpointInternal(key, container, false).delta;
+    }
+
+    private PollResult pollEndpointInternal(EndpointKey key, Object container, boolean onlyIfTracked) {
         Objects.requireNonNull(key, "key");
         if (onlyIfTracked && !isTracked(key)) {
-            return null;
+            return PollResult.UNCHANGED;
         }
         boolean absent;
         try {
@@ -1832,7 +1848,7 @@ public final class VanillaPortBusBridge {
         } catch (Throwable t) {
             rethrowIfFatal(t);
             recordError(DIAG_INVOKE_ERROR, "pollEndpoint(face=" + key.face + ") proxy check failed: " + t);
-            return null;
+            return PollResult.READ_FAILED;
         }
         ContainerSummary summary = null;
         boolean summaryOwned = false;
@@ -1843,7 +1859,7 @@ public final class VanillaPortBusBridge {
             if (!absent) {
                 summary = querySummaryInternal(container, key.face, false);
                 if (summary == null) {
-                    return null;
+                    return PollResult.READ_FAILED;
                 }
                 if (summary.present) {
                     summaryOwned = true;
@@ -1911,12 +1927,13 @@ public final class VanillaPortBusBridge {
         }
         if (overflow) {
             warn(DIAG_TRACKER_FULL, "Tracked endpoint limit (" + maxTrackedEndpoints + ") reached; skipping " + key);
-            return null;
+            return PollResult.UNCHANGED;
         }
         if (delta != null) {
             notifyDelta(delta);
+            return new PollResult(delta, false);
         }
-        return delta;
+        return PollResult.UNCHANGED;
     }
 
     /** Convenience overload creating an {@link EndpointKey} from coordinates and face. */
@@ -2195,23 +2212,34 @@ public final class VanillaPortBusBridge {
         return false;
     }
 
-    private void pollTrackedBeforeTransfer(EndpointKey key, Object container, boolean simulate, long amount) {
+    private boolean pollTrackedBeforeTransfer(EndpointKey key, Object container, boolean simulate, long amount) {
         if (simulate || amount <= 0L || container == null || isIndeterminate(container) || !isTracked(key)) {
-            return;
+            return true;
         }
         if (isMarrowProxy(container)) {
-            return;
+            return true;
         }
         try {
             if (ops.isProxy(container)) {
-                return;
+                return true;
             }
         } catch (Throwable t) {
             rethrowIfFatal(t);
             recordError(DIAG_INVOKE_ERROR, "pre-transfer proxy check failed for " + key + ": " + t);
-            return;
+            return false;
         }
-        pollEndpointInternal(key, container, true);
+        return !pollEndpointInternal(key, container, true).readFailed;
+    }
+
+    private static TransferResult rejectPreTransferReadFailure(
+        long amount,
+        boolean simulate,
+        String itemId,
+        int metaId
+    ) {
+        String normId = normalizeItemId(itemId);
+        long itemHash = normId.isEmpty() ? 0L : Xxh64.hash(normId);
+        return TransferResult.reject(amount, simulate, normId, itemHash, metaId, RejectReason.CONTAINER_ERROR);
     }
 
     private static boolean isTrackedMetaId(int metaId) {

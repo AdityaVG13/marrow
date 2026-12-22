@@ -70,6 +70,7 @@ public final class VanillaPortBusBridgeTest {
         testOmittedSerializerSkipsUnreadableStacks();
         testTrackedAndTemporaryMetaRefsBalanced();
         testKeyedTransferFlushesExternalEditsBeforeRefresh();
+        testKeyedTransferRejectsOnPreTransferPollReadFailure();
 
         System.out.println("[VanillaPortBusBridgeTest] passed=" + passed + " failed=" + failed);
         if (failed > 0) {
@@ -316,6 +317,8 @@ public final class VanillaPortBusBridgeTest {
         final Map<Long, String> hashToId = new HashMap<Long, String>();
         int copyCalls;
         int shrinkCalls;
+        int failNextGetItemCalls;
+        int failNextIsProxyCalls;
 
         MockOps() {
             registerItem("minecraft:cobblestone", 64);
@@ -369,7 +372,13 @@ public final class VanillaPortBusBridgeTest {
             };
         }
 
-        @Override public boolean isProxy(Object obj) { return VanillaPortBusBridge.isMarrowProxy(obj); }
+        @Override public boolean isProxy(Object obj) {
+            if (failNextIsProxyCalls > 0) {
+                failNextIsProxyCalls--;
+                throw new RuntimeException("transient proxy check failure");
+            }
+            return VanillaPortBusBridge.isMarrowProxy(obj);
+        }
 
         @Override
         public Object resolveContainer(Object level, int x, int y, int z) {
@@ -386,7 +395,13 @@ public final class VanillaPortBusBridgeTest {
         @Override public boolean isSided(Object c) { return ((MockContainer) c).isSided(); }
         @Override public int getContainerSize(Object c) { return ((MockContainer) c).size(); }
         @Override public int[] getSlotsForFace(Object c, int face) { return ((MockContainer) c).slotsForFace(face); }
-        @Override public Object getItem(Object c, int slot) { return ((MockContainer) c).get(slot); }
+        @Override public Object getItem(Object c, int slot) {
+            if (failNextGetItemCalls > 0) {
+                failNextGetItemCalls--;
+                throw new RuntimeException("transient getItem failure");
+            }
+            return ((MockContainer) c).get(slot);
+        }
         @Override public void setItem(Object c, int slot, Object stack) { ((MockContainer) c).set(slot, (MockStack) stack); }
         @Override public int getMaxStackSize(Object c) { return ((MockContainer) c).maxStack(); }
         @Override public boolean canPlaceItem(Object c, int slot, Object stack) { return ((MockContainer) c).canPlace(slot, (MockStack) stack); }
@@ -3035,5 +3050,87 @@ public final class VanillaPortBusBridgeTest {
         TransferResult blocked = rb.insertItem(indetKey, indetChest, "minecraft:iron_ingot", 0, 1L, false, true);
         check(blocked.indeterminate && blocked.moved == 0L, "keyed insert stays blocked while indeterminate");
         check(rb.needsResync(indetChest), "keyed insert pre-poll does not clear needsResync");
+    }
+
+    private static void testKeyedTransferRejectsOnPreTransferPollReadFailure() {
+        MockOps ops = new MockOps();
+        VanillaPortBusBridge bridge = newMockBridge(ops, new ComponentInternBridge(), new HostDiagRing());
+        final List<InventoryDelta> events = new ArrayList<InventoryDelta>();
+        bridge.setDeltaListener(new DeltaListener() {
+            @Override
+            public void onInventoryDelta(InventoryDelta delta) {
+                events.add(delta);
+            }
+        });
+
+        EndpointKey key = new EndpointKey(0, 20, 64, 40, VanillaPortBusBridge.FACE_UP);
+        SimpleMockContainer chest = new SimpleMockContainer(4);
+        check(bridge.pollEndpoint(key, chest) != null, "initial tracked poll emits ADDED");
+        events.clear();
+
+        // External hopper writes slot 0, then pre-transfer read throws once during keyed insert.
+        chest.putRaw(0, new MockStack("minecraft:cobblestone", 4, 64, null));
+        ops.failNextGetItemCalls = 1;
+        TransferResult failedIns = bridge.insertItem(key, chest, "minecraft:stone", 0, 5L, false, true);
+        eq(0L, failedIns.moved, "failed pre-transfer insert moves zero items");
+        check(!failedIns.mutated, "failed pre-transfer insert does not mutate");
+        check(!failedIns.indeterminate, "failed pre-transfer insert stays determinate");
+        eq(RejectReason.CONTAINER_ERROR, failedIns.rejectReason, "failed pre-transfer insert returns CONTAINER_ERROR");
+        check(chest.get(1) == null || chest.get(1).isEmpty(), "slot 1 untouched when pre-transfer read fails");
+        check(!bridge.needsResync(chest), "failed pre-transfer read does not mark container indeterminate");
+        eq(0, events.size(), "hopper edit not emitted or dropped while pre-transfer poll fails");
+
+        // Proxy check throw during pre-transfer poll also rejects without mutating.
+        ops.failNextIsProxyCalls = 1;
+        TransferResult failedProxyIns = bridge.insertItem(key, chest, "minecraft:stone", 0, 5L, false, true);
+        eq(0L, failedProxyIns.moved, "proxy-check failure insert moves zero items");
+        eq(RejectReason.CONTAINER_ERROR, failedProxyIns.rejectReason, "proxy-check failure returns CONTAINER_ERROR");
+        check(chest.get(1) == null || chest.get(1).isEmpty(), "slot 1 untouched on proxy-check failure");
+        eq(0, events.size(), "hopper edit still pending after proxy-check failure");
+
+        // Proxy check throw on the second call inside pollEndpointInternal also rejects cleanly.
+        ops.failNextGetItemCalls = 1;
+        check(bridge.pollEndpoint(key, chest) == null, "direct poll returns null on transient read failure");
+        eq(0, events.size(), "direct failed poll emits no delta");
+
+        // Retry succeeds: hopper edit in slot 0 is emitted before slot 1 insert baseline refresh.
+        TransferResult okIns = bridge.insertItem(key, chest, "minecraft:stone", 0, 5L, false, true);
+        eq(5L, okIns.moved, "retry keyed insert moves 5 stone into slot 1");
+        eq(RejectReason.NONE, okIns.rejectReason, "retry keyed insert succeeds");
+        eq(1, events.size(), "listener receives deferred slot 0 hopper edit on retry");
+        InventoryDelta insEvt = events.get(0);
+        eq(InventoryDelta.Kind.MODIFIED, insEvt.kind, "deferred hopper edit is MODIFIED");
+        eq(1, insEvt.slotDeltas().size(), "deferred hopper edit contains only slot 0");
+        eq(0, insEvt.slotDeltas().get(0).slot, "deferred hopper edit slot is 0");
+        eq(0, insEvt.slotDeltas().get(0).oldCount, "deferred hopper edit old count is 0");
+        eq(4, insEvt.slotDeltas().get(0).newCount, "deferred hopper edit new count is 4");
+        check(bridge.pollEndpoint(key, chest) == null, "subsequent poll sees refreshed baseline with slot 1");
+
+        // Same guarantee for keyed extractItem.
+        chest.putRaw(0, new MockStack("minecraft:cobblestone", 9, 64, null));
+        ops.failNextGetItemCalls = 1;
+        TransferResult failedExt = bridge.extractItem(key, chest, "minecraft:stone", 0, 2L, false, true);
+        eq(0L, failedExt.moved, "failed pre-transfer extract moves zero items");
+        check(!failedExt.mutated, "failed pre-transfer extract does not mutate");
+        check(!failedExt.indeterminate, "failed pre-transfer extract stays determinate");
+        eq(RejectReason.CONTAINER_ERROR, failedExt.rejectReason, "failed pre-transfer extract returns CONTAINER_ERROR");
+        eq(5, chest.get(1).count, "slot 1 count unchanged when extract pre-transfer read fails");
+        eq(1, events.size(), "second hopper edit still pending after failed extract poll");
+
+        ops.failNextIsProxyCalls = 1;
+        TransferResult failedProxyExt = bridge.extractItem(key, chest, "minecraft:stone", 0, 2L, false, true);
+        eq(RejectReason.CONTAINER_ERROR, failedProxyExt.rejectReason, "extract proxy-check failure returns CONTAINER_ERROR");
+        eq(5, chest.get(1).count, "slot 1 count unchanged on extract proxy-check failure");
+
+        TransferResult okExt = bridge.extractItem(key, chest, "minecraft:stone", 0, 2L, false, true);
+        eq(2L, okExt.moved, "retry keyed extract moves 2 stone");
+        eq(RejectReason.NONE, okExt.rejectReason, "retry keyed extract succeeds");
+        eq(2, events.size(), "listener receives deferred slot 0 edit before extract refresh");
+        InventoryDelta extEvt = events.get(1);
+        eq(1, extEvt.slotDeltas().size(), "extract deferred edit contains only slot 0");
+        eq(0, extEvt.slotDeltas().get(0).slot, "extract deferred edit slot is 0");
+        eq(4, extEvt.slotDeltas().get(0).oldCount, "extract deferred edit old count is 4");
+        eq(9, extEvt.slotDeltas().get(0).newCount, "extract deferred edit new count is 9");
+        check(bridge.pollEndpoint(key, chest) == null, "poll after retry extract sees refreshed baseline");
     }
 }

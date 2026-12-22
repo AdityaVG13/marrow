@@ -2095,9 +2095,9 @@ test "W7-LIVE-PROOF: POST /act accepts coordinate click and mouse_move and rejec
 }
 
 @budget(max_heap_allocs: 0)
-priv fn hot_idle_with_ring_counters(mut srv: AgentServer) -> bool {
+priv fn hot_idle_with_ring_counters(mut srv: AgentServer, ui_ctx: ui.UiContext) -> bool {
     set_ring_counters(mut srv, 0u64, 0u64)
-    is_server_idle(srv)
+    is_server_idle(srv, ui_ctx)
 }
 
 test "W8: all 19 scenario POST /act types, world queue cap, push_event ring wrap, and GET /state snapshot merge" {
@@ -2134,14 +2134,18 @@ test "W8: all 19 scenario POST /act types, world queue cap, push_event ring wrap
         assert st == 200u16
         ai += 1u64
     }
-    assert !is_server_idle(srv)
+    assert !is_server_idle(srv, ui_ctx)
     assert srv.quit_requested
     assert take_pending_cmds(mut srv).len() == 1u64
     assert take_pending_keys(mut srv).len() == 2u64
     assert take_pending_mouse(mut srv).len() == 1u64
     assert take_pending_world_actions(mut srv).len() == 8u64
     bot.cancel_all(mut srv.bot_ctrl)
-    assert is_server_idle(srv)
+    assert !is_server_idle(srv, ui_ctx)
+    assert ui.consume_click(mut ui_ctx, "mod:enderio/conduit_tab_item")
+    assert !is_server_idle(srv, ui_ctx)
+    assert ui.consume_text(mut ui_ctx, "mod:jei/jei.search") == .Some("iron")
+    assert is_server_idle(srv, ui_ctx)
 
     // Invalid action payloads -> 400 (including control byte in type_text id).
     assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"unknown_verb\"}").0 == 400u16
@@ -2260,7 +2264,7 @@ test "W8: all 19 scenario POST /act types, world queue cap, push_event ring wrap
     assert send_pure(mut srv_s, mut frame, mut ui_ctx, gpu_ctx, "GET", "/state", 0u64, "").1 == base_state
 
     // 4. Zero-heap-alloc hot idle poll check + set_ring_counters.
-    assert hot_idle_with_ring_counters(mut srv_s)
+    assert hot_idle_with_ring_counters(mut srv_s, ui_ctx)
 }
 
 test "v13 audit: 401 on all endpoints, bench NaN/Inf guard, oversized POST /act, and act validation" {
@@ -2515,4 +2519,295 @@ test "POST /act accepts type as alias for type_text alongside text (pure)" {
         assert st == 400u16 && body == "{\"error\":\"bad_action\"}"
     }
     assert take_pending_world_actions(mut srv).is_empty()
+}
+
+test "POST /wait idle blocks until pending UI click, slider, toggle, and text inputs are consumed" {
+    let srv: AgentServer = new_offline("", "1.21.1", TEST_TOKEN, 41401u32)
+    let frame: wire.HostFrame = make_frame()
+    let ui_ctx: ui.UiContext = ui.UiContext.new()
+    let gpu_ctx: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+    let r: marrow.Rect = marrow.Rect { x: 0.0f32, y: 0.0f32, w: 120.0f32, h: 20.0f32 }
+
+    // 1. Click
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 10u64, "{\"type\":\"click\",\"id\":\"mod:demo/ok\"}").0 == 200u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/wait", 10u64, "{\"idle\":true,\"timeout_ms\":0}").0 == 408u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/wait", 10u64, "{\"idle\":true,\"timeout_ms\":5000}").0 == 0u16
+    assert drain_next_wait(mut srv, 0u64, frame, ui_ctx, 0u64, 20u64) is .None
+    ui.begin_frame(mut ui_ctx, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    ui.set_owner_mod(mut ui_ctx, "demo")
+    assert ui.button(mut ui_ctx, "ok", "OK", r)
+    assert !ui.has_pending_input(ui_ctx)
+    let .Some((_ni1, _cid1, resp1)) = drain_next_wait(mut srv, 0u64, frame, ui_ctx, 0u64, 30u64) else {
+        assert false
+        return
+    }
+    assert split_resp(resp1.view_of()).0 == 200u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/wait", 30u64, "{\"idle\":true}").0 == 200u16
+
+    // 2. Slider
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 40u64, "{\"type\":\"slider\",\"id\":\"mod:demo/vol\",\"value\":0.5}").0 == 200u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/wait", 40u64, "{\"idle\":true,\"timeout_ms\":0}").0 == 408u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/wait", 40u64, "{\"idle\":true,\"timeout_ms\":5000}").0 == 0u16
+    assert drain_next_wait(mut srv, 0u64, frame, ui_ctx, 0u64, 50u64) is .None
+    ui.begin_frame(mut ui_ctx, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    ui.set_owner_mod(mut ui_ctx, "demo")
+    let sv: f32 = ui.slider(mut ui_ctx, "vol", "Vol", 0.0f32, 0.0f32, 1.0f32, r)
+    assert approx_eq(sv.to_f64(), 0.5f64, 0.001f64)
+    assert !ui.has_pending_input(ui_ctx)
+    let .Some((_ni2, _cid2, resp2)) = drain_next_wait(mut srv, 0u64, frame, ui_ctx, 0u64, 60u64) else {
+        assert false
+        return
+    }
+    assert split_resp(resp2.view_of()).0 == 200u16
+
+    // 3. Text and type_text with id
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 70u64, "{\"type\":\"text\",\"id\":\"mod:demo/name\",\"value\":\"abc\"}").0 == 200u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/wait", 70u64, "{\"idle\":true,\"timeout_ms\":0}").0 == 408u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/wait", 70u64, "{\"idle\":true,\"timeout_ms\":5000}").0 == 0u16
+    assert drain_next_wait(mut srv, 0u64, frame, ui_ctx, 0u64, 80u64) is .None
+    ui.begin_frame(mut ui_ctx, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    ui.set_owner_mod(mut ui_ctx, "demo")
+    assert ui.input(mut ui_ctx, "name", "", r) == "abc"
+    assert !ui.has_pending_input(ui_ctx)
+    let .Some((_ni3, _cid3, resp3)) = drain_next_wait(mut srv, 0u64, frame, ui_ctx, 0u64, 90u64) else {
+        assert false
+        return
+    }
+    assert split_resp(resp3.view_of()).0 == 200u16
+
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 100u64, "{\"type\":\"type_text\",\"id\":\"mod:demo/name\",\"text\":\"xyz\"}").0 == 200u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/wait", 100u64, "{\"idle\":true,\"timeout_ms\":0}").0 == 408u16
+    assert ui.consume_text(mut ui_ctx, "name") == .Some("xyz")
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/wait", 100u64, "{\"idle\":true}").0 == 200u16
+
+    // 4. Toggle
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 110u64, "{\"type\":\"toggle\",\"id\":\"mod:demo/ok\"}").0 == 200u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/wait", 110u64, "{\"idle\":true,\"timeout_ms\":0}").0 == 408u16
+    assert ui.consume_click(mut ui_ctx, "ok")
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/wait", 110u64, "{\"idle\":true}").0 == 200u16
+}
+
+test "POST /act use_item parses and enforces timeout_ms and timeout_ticks" {
+    let srv: AgentServer = new_offline("", "1.21.1", TEST_TOKEN, 41402u32)
+    let frame: wire.HostFrame = make_frame()
+    let ui_ctx: ui.UiContext = ui.UiContext.new()
+    let gpu_ctx: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+    let pose: bot.BotPose = bot.bot_pose(0.0f64, 64.0f64, 0.0f64, 0.0f32, 0.0f32)
+
+    // 100 ms = 2 ticks at 20 TPS.
+    let (s1, b1) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"use_item\",\"hold_ticks\":100,\"timeout_ms\":100}")
+    assert s1 == 200u16 && b1 == "{\"ok\":true,\"job_id\":1}"
+    assert bot.step_tick(mut srv.bot_ctrl, pose, false, 1u64).use_hold
+    assert !bot.is_idle(srv.bot_ctrl)
+    assert !bot.step_tick(mut srv.bot_ctrl, pose, false, 2u64).use_hold
+    assert bot.is_idle(srv.bot_ctrl)
+    let .Some(r1) = bot.job_result(srv.bot_ctrl, 1u32) else { assert false; return }
+    assert r1.state == bot.JobState.TimedOut && r1.elapsed_ticks == 2u32
+
+    // Explicit timeout_ticks = 3.
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"use_item\",\"hold_ticks\":100,\"timeout_ticks\":3}").0 == 200u16
+    assert bot.step_tick(mut srv.bot_ctrl, pose, false, 3u64).use_hold
+    assert bot.step_tick(mut srv.bot_ctrl, pose, false, 4u64).use_hold
+    assert !bot.step_tick(mut srv.bot_ctrl, pose, false, 5u64).use_hold
+    let .Some(r2) = bot.job_result(srv.bot_ctrl, 2u32) else { assert false; return }
+    assert r2.state == bot.JobState.TimedOut && r2.elapsed_ticks == 3u32
+
+    // Default timeout is 5000 ms (100 ticks).
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"use_item\",\"hold_ticks\":150}").0 == 200u16
+    let t: u64 = 1u64
+    while t < 100u64 {
+        assert bot.step_tick(mut srv.bot_ctrl, pose, false, 10u64 + t).use_hold
+        t += 1u64
+    }
+    assert !bot.step_tick(mut srv.bot_ctrl, pose, false, 110u64).use_hold
+    let .Some(r3) = bot.job_result(srv.bot_ctrl, 3u32) else { assert false; return }
+    assert r3.state == bot.JobState.TimedOut && r3.elapsed_ticks == 100u32
+
+    // hold_ticks == timeout_ticks succeeds on the final tick.
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"use_item\",\"hold_ticks\":2,\"timeout_ms\":100}").0 == 200u16
+    assert bot.step_tick(mut srv.bot_ctrl, pose, false, 200u64).use_hold
+    assert bot.step_tick(mut srv.bot_ctrl, pose, false, 201u64).use_hold
+    let .Some(r4) = bot.job_result(srv.bot_ctrl, 4u32) else { assert false; return }
+    assert r4.state == bot.JobState.Succeeded && r4.elapsed_ticks == 2u32
+
+    // Out-of-range timeout_ms / timeout_ticks rejected with 400.
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"use_item\",\"hold_ticks\":10,\"timeout_ms\":600001}").0 == 400u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"use_item\",\"hold_ticks\":10,\"timeout_ticks\":1000001}").0 == 400u16
+}
+
+priv fn read_be_u32(b: [u8], off: u64) -> u32 {
+    (b[off].to_u32() << 24u32)
+        | (b[off + 1u64].to_u32() << 16u32)
+        | (b[off + 2u64].to_u32() << 8u32)
+        | b[off + 3u64].to_u32()
+}
+
+priv fn extract_single_stored_idat(png: [u8]) -> Option<Vec<u8>> {
+    if png.len() < 33u64 {
+        return .None
+    }
+    let pos: u64 = 8u64
+    while pos + 12u64 <= png.len() {
+        let clen: u64 = read_be_u32(png, pos).to_u64()
+        let is_idat: bool = png[pos + 4u64] == 'I'
+            && png[pos + 5u64] == 'D'
+            && png[pos + 6u64] == 'A'
+            && png[pos + 7u64] == 'T'
+        let data_start: u64 = pos + 8u64
+        if data_start + clen + 4u64 > png.len() {
+            return .None
+        }
+        if is_idat {
+            if clen < 11u64 || png[data_start] != 0x78u8 || png[data_start + 2u64] != 0x01u8 {
+                return .None
+            }
+            let raw_len: u64 = png[data_start + 3u64].to_u64() | (png[data_start + 4u64].to_u64() << 8u64)
+            let raw_start: u64 = data_start + 7u64
+            if raw_start + raw_len + 4u64 > data_start + clen {
+                return .None
+            }
+            let out: Vec<u8> = Vec.with_capacity<u8>(raw_len)
+            let i: u64 = 0u64
+            while i < raw_len {
+                out.push(png[raw_start + i])
+                i += 1u64
+            }
+            return .Some(move out)
+        }
+        pos = data_start + clen + 4u64
+    }
+    .None
+}
+
+priv fn call_log_contains(log: [gl_api.GlCallTag], tag: gl_api.GlCallTag) -> bool {
+    let i: u64 = 0u64
+    while i < log.len() {
+        if log[i] == tag {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn call_log_index(log: [gl_api.GlCallTag], tag: gl_api.GlCallTag) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < log.len() {
+        if log[i] == tag {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+test "GET /screenshot?stage=ui uses a transparent UI-only FBO and preserves alpha" {
+    let gl_ok: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move gl_ok)
+    std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(gl_ok, |mut st: gl_api.MockGlState| {
+        st.readback_bytes.push(10u8)
+        st.readback_bytes.push(20u8)
+        st.readback_bytes.push(30u8)
+        st.readback_bytes.push(0u8)
+        st.readback_bytes.push(40u8)
+        st.readback_bytes.push(50u8)
+        st.readback_bytes.push(60u8)
+        st.readback_bytes.push(128u8)
+    })
+    provide { gl_api.MockGlDispatch(gl_ok), std.sys.SystemClock, std.sys.SystemFs } {
+        let srv: AgentServer = new_offline("", "1.21.1", TEST_TOKEN, 41403u32)
+        let frame: wire.HostFrame = make_frame()
+        wire.put_i32_le(mut frame.bytes, wire.HF_FB_WIDTH, 2i32)
+        wire.put_i32_le(mut frame.bytes, wire.HF_FB_HEIGHT, 1i32)
+        wire.put_u32_le(mut frame.bytes, wire.HF_MAIN_FBO_ID, 7u32)
+        let ui_ctx: ui.UiContext = ui.UiContext.new()
+        let gpu_ok: gpu.GpuPipeline = gpu.init_gpu(0u64, "")
+        assert gpu_ok.ready
+        gl_api.GlDispatch.bind_fbo(7u32, 2i32, 1i32)
+
+        // stage=final reads directly without creating a scratch FBO and forces alpha to 255.
+        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(gl_ok, |mut st: gl_api.MockGlState| {
+            st.call_log.clear()
+        })
+        let r_fin: Vec<u8> = make_req("GET", "/screenshot?stage=final", 41403u32, TEST_TOKEN, "", "")
+        let .Some(b_fin) = dispatch_http_local(mut srv, mut frame, mut ui_ctx, mut gpu_ok, 0i32, r_fin.view_of()) else {
+            assert false
+            return
+        }
+        assert split_resp(b_fin.view_of()).0 == 200u16
+        let .Some((_hf, bsf)) = find_header_end(b_fin.view_of()) else { assert false; return }
+        let .Some(raw_fin) = extract_single_stored_idat(b_fin.view_of()[bsf..b_fin.len()]) else { assert false; return }
+        assert raw_fin.len() == 9u64
+        assert raw_fin[4u64] == 255u8 && raw_fin[8u64] == 255u8
+        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(gl_ok, |mut st: gl_api.MockGlState| {
+            assert !call_log_contains(st.call_log.view_of(), gl_api.GlCallTag.CreateFbo)
+            assert !call_log_contains(st.call_log.view_of(), gl_api.GlCallTag.ClearColor)
+        })
+
+        // stage=ui allocates, clears to transparent, reads, restores FBO, deletes, and preserves alpha.
+        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(gl_ok, |mut st: gl_api.MockGlState| {
+            st.call_log.clear()
+        })
+        let r_ui: Vec<u8> = make_req("GET", "/screenshot?stage=ui", 41403u32, TEST_TOKEN, "", "")
+        let .Some(b_ui) = dispatch_http_local(mut srv, mut frame, mut ui_ctx, mut gpu_ok, 0i32, r_ui.view_of()) else {
+            assert false
+            return
+        }
+        assert split_resp(b_ui.view_of()).0 == 200u16
+        let .Some((_hu, bsu)) = find_header_end(b_ui.view_of()) else { assert false; return }
+        let .Some(raw_ui) = extract_single_stored_idat(b_ui.view_of()[bsu..b_ui.len()]) else { assert false; return }
+        assert raw_ui.len() == 9u64
+        assert raw_ui[1u64] == 10u8 && raw_ui[2u64] == 20u8 && raw_ui[3u64] == 30u8 && raw_ui[4u64] == 0u8
+        assert raw_ui[5u64] == 40u8 && raw_ui[6u64] == 50u8 && raw_ui[7u64] == 60u8 && raw_ui[8u64] == 128u8
+        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(gl_ok, |mut st: gl_api.MockGlState| {
+            let .Some(i_tex) = call_log_index(st.call_log.view_of(), gl_api.GlCallTag.CreateTex2d) else { assert false; return }
+            let .Some(i_fbo) = call_log_index(st.call_log.view_of(), gl_api.GlCallTag.CreateFbo) else { assert false; return }
+            let .Some(i_clr) = call_log_index(st.call_log.view_of(), gl_api.GlCallTag.ClearColor) else { assert false; return }
+            let .Some(i_rd) = call_log_index(st.call_log.view_of(), gl_api.GlCallTag.ReadPixelsSync) else { assert false; return }
+            let .Some(i_rst) = call_log_index(st.call_log.view_of(), gl_api.GlCallTag.RestoreState) else { assert false; return }
+            let .Some(i_dfbo) = call_log_index(st.call_log.view_of(), gl_api.GlCallTag.DeleteFbo) else { assert false; return }
+            let .Some(i_dtex) = call_log_index(st.call_log.view_of(), gl_api.GlCallTag.DeleteTex2d) else { assert false; return }
+            assert i_tex < i_fbo && i_fbo < i_clr && i_clr < i_rd && i_rd < i_rst && i_rst < i_dfbo && i_dfbo < i_dtex
+            assert st.bound_fbo == 7u32
+            assert st.live_fbos.is_empty()
+            assert st.live_textures.is_empty()
+            assert st.state_depth == 0u32
+        })
+
+        // Pending UI draws without initialized UI GPU pipeline return 503.
+        ui.begin_frame(mut ui_ctx, 2i32, 1i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        ui.rect_fill(mut ui_ctx, marrow.Rect { x: 0.0f32, y: 0.0f32, w: 1.0f32, h: 1.0f32 }, 0xFFFFFFFFu32, 0u8)
+        let .Some(b_uninit) = dispatch_http_local(mut srv, mut frame, mut ui_ctx, mut gpu_ok, 0i32, r_ui.view_of()) else {
+            assert false
+            return
+        }
+        assert split_resp(b_uninit.view_of()).0 == 503u16
+
+        // With UI GPU initialized, stage=ui flushes the UI into the scratch target.
+        ui.init_gpu_gl(mut ui_ctx)
+        let draws_before: u64 = std.sync.Shared.with_mutex<gl_api.MockGlState, u64>(gl_ok, |mut st: gl_api.MockGlState| -> u64 {
+            st.draw_count
+        })
+        let .Some(b_drawn) = dispatch_http_local(mut srv, mut frame, mut ui_ctx, mut gpu_ok, 0i32, r_ui.view_of()) else {
+            assert false
+            return
+        }
+        assert split_resp(b_drawn.view_of()).0 == 200u16
+        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(gl_ok, |mut st: gl_api.MockGlState| {
+            assert st.draw_count > draws_before
+            assert st.bound_fbo == 7u32
+        })
+
+        // Allocation failure on scratch texture returns 503 without leaking.
+        gl_api.mock_gl_fail_next_alloc(gl_ok)
+        let .Some(b_oom) = dispatch_http_local(mut srv, mut frame, mut ui_ctx, mut gpu_ok, 0i32, r_ui.view_of()) else {
+            assert false
+            return
+        }
+        assert split_resp(b_oom.view_of()).0 == 503u16
+
+        ui.destroy_gpu_gl(mut ui_ctx)
+        gpu.destroy_gpu(mut gpu_ok)
+    }
+    assert gl_api.mock_gl_is_clean(gl_ok)
 }
