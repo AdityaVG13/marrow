@@ -1876,10 +1876,18 @@ test "storage_adversarial_saturation_reservations_and_query_fuzz" {
     assert StorageNetwork.pending_delta_count(net2) == 0u64
     assert net2.head_seq == seq2
 
-    // Simulate vs commit parity when inserting into saturated network with void_excess.
+    // Simulate vs commit parity when inserting into saturated network with void_excess:
+    // an empty disk capped solely by view_room (store_cap == 0) must not void units,
+    // while a genuinely full disk (capacity == 0) still voids with simulate/commit parity.
     let a3: StorageDisk = StorageDisk.creative(2u64, 3u64, KIND_MASK_ALL)
     a3.void_excess = true
     let _ = StorageNetwork.mount_disk(mut net2, move a3)
+    assert StorageNetwork.insert(mut net2, water, resource.I64_MAX, true) == 0i64
+    assert StorageNetwork.insert(mut net2, water, resource.I64_MAX, false) == 0i64
+    assert StorageNetwork.get(net2, water) == 0i64
+    let a4: StorageDisk = StorageDisk.new(2u64, 4u64, KIND_MASK_ALL, 0i64)
+    a4.void_excess = true
+    let _ = StorageNetwork.mount_disk(mut net2, move a4)
     assert StorageNetwork.insert(mut net2, water, resource.I64_MAX, true) == resource.I64_MAX
     assert StorageNetwork.insert(mut net2, water, resource.I64_MAX, false) == resource.I64_MAX
     assert StorageNetwork.get(net2, water) == 0i64
@@ -2175,4 +2183,153 @@ test "storage_adversarial_saturated_flip_256_ops_seeded" {
         step += 1u64
     }
     assert saw_saturated && saw_unsaturated
+}
+
+test "sync_external_overflow_sets_view_saturated_and_preserves_external_count" {
+    let iron: resource.ResourceKey = ikey(1u32)
+    let gold: resource.ResourceKey = ikey(2u32)
+
+    // Same-key overflow: local 250 + external I64_MAX sets view_saturated and keeps external I64_MAX.
+    let net: StorageNetwork = StorageNetwork.new()
+    let d1: StorageDisk = StorageDisk.item(1u64, 1u64, 1_000i64)
+    d1.priority = -10i32
+    assert StorageDisk.insert(mut d1, iron, 250i64, false).stored == 250i64
+    let _ = StorageNetwork.mount_disk(mut net, move d1)
+    let _ = StorageNetwork.mount_external(mut net, 11u32, 10i32, ACCESS_BOTH)
+    assert !net.view_saturated
+
+    let snap_max: [(u64, i64); 1] = [(iron.bits, resource.I64_MAX)]
+    assert StorageNetwork.sync_external(mut net, 11u32, 1u32, snap_max)
+    assert net.view_saturated
+    assert StorageNetwork.total_amount(net) == resource.I64_MAX
+    assert StorageNetwork.get(net, iron) == resource.I64_MAX
+    assert ExternalSource.get(net.ext_sources[0u64], iron) == resource.I64_MAX
+
+    // Extracting local 250 pulls from lowest-priority disk and reconciles back to exact I64_MAX.
+    assert StorageNetwork.extract(mut net, iron, 250i64, true, false) == 250i64
+    assert StorageDisk.get(net.disks[0u64], iron) == 0i64
+    assert StorageNetwork.get(net, iron) == resource.I64_MAX
+    assert !net.view_saturated
+
+    // Distinct-key overflow: local iron 250 + external gold I64_MAX marks saturated and preserves gold.
+    let net2: StorageNetwork = StorageNetwork.new()
+    let d2: StorageDisk = StorageDisk.item(2u64, 1u64, 1_000i64)
+    assert StorageDisk.insert(mut d2, iron, 250i64, false).stored == 250i64
+    let _ = StorageNetwork.mount_disk(mut net2, move d2)
+    let _ = StorageNetwork.mount_external(mut net2, 22u32, 0i32, ACCESS_BOTH)
+    let snap_gold: [(u64, i64); 1] = [(gold.bits, resource.I64_MAX)]
+    assert StorageNetwork.sync_external(mut net2, 22u32, 1u32, snap_gold)
+    assert net2.view_saturated
+    assert StorageNetwork.total_amount(net2) == resource.I64_MAX
+    assert StorageNetwork.get(net2, gold) == resource.I64_MAX - 250i64
+    assert ExternalSource.get(net2.ext_sources[0u64], gold) == resource.I64_MAX
+
+    // Extracting local iron surfaces the hidden 250 gold and clears view_saturated.
+    assert StorageNetwork.extract(mut net2, iron, 250i64, true, false) == 250i64
+    assert StorageNetwork.get(net2, gold) == resource.I64_MAX
+    assert !net2.view_saturated
+
+    // Zero-headroom external sync does not emit spurious deltas and still marks view_saturated.
+    let net3: StorageNetwork = StorageNetwork.new()
+    let d3: StorageDisk = StorageDisk.creative(3u64, 1u64, KIND_MASK_ITEM)
+    assert StorageDisk.insert(mut d3, iron, resource.I64_MAX, false).stored == resource.I64_MAX
+    let _ = StorageNetwork.mount_disk(mut net3, move d3)
+    let _ = StorageNetwork.mount_external(mut net3, 33u32, 0i32, ACCESS_BOTH)
+    let _ = StorageNetwork.drain_page_deltas(mut net3, 64u32)
+    let seq_before: u64 = net3.head_seq
+    let snap_hidden: [(u64, i64); 1] = [(gold.bits, 42i64)]
+    assert StorageNetwork.sync_external(mut net3, 33u32, 1u32, snap_hidden)
+    assert net3.view_saturated
+    assert StorageNetwork.get(net3, gold) == 0i64
+    assert ExternalSource.get(net3.ext_sources[0u64], gold) == 42i64
+    assert StorageNetwork.pending_delta_count(net3) == 0u64
+    assert net3.head_seq == seq_before
+    // Unmounting d3 reconciles and exposes gold 42 with saturation cleared.
+    assert StorageNetwork.unmount_disk(mut net3, 0u64).is_some()
+    assert StorageNetwork.get(net3, gold) == 42i64
+    assert !net3.view_saturated
+
+    // Exact I64_MAX total (no overflow) leaves view_saturated == false.
+    let net4: StorageNetwork = StorageNetwork.new()
+    let _ = StorageNetwork.mount_external(mut net4, 44u32, 0i32, ACCESS_BOTH)
+    assert StorageNetwork.sync_external(mut net4, 44u32, 1u32, snap_max)
+    assert !net4.view_saturated
+    assert StorageNetwork.get(net4, iron) == resource.I64_MAX
+}
+
+test "ledger_insert_bounded_store_cap_does_not_void_excess" {
+    let iron: resource.ResourceKey = ikey(1u32)
+    let gold: resource.ResourceKey = ikey(2u32)
+    let no_tags: [u32; 1] = [0u32; 1]
+    let tags: [u32] = no_tags[0u64..0u64]
+
+    // Disk has 100 free, caller caps at 30, inserting 50 with void_excess:
+    // 30 stored, 0 voided, 20 returned unconsumed.
+    let d: StorageDisk = StorageDisk.item(1u64, 1u64, 100i64)
+    d.void_excess = true
+    let sim1: DiskInsertResult = disk_insert_bounded(mut d, iron, 50i64, 30i64, tags, 0u16, true)
+    assert sim1.stored == 30i64 && sim1.voided == 0i64 && !d.dirty
+    let act1: DiskInsertResult = disk_insert_bounded(mut d, iron, 50i64, 30i64, tags, 0u16, false)
+    assert act1.stored == 30i64 && act1.voided == 0i64 && StorageDisk.get(d, iron) == 30i64
+
+    // Disk has 40 free (used 60), store_cap 30, inserting 50:
+    // 30 stored, 10 blocked by store_cap (not voided), 10 exceeds disk capacity (voided).
+    assert StorageDisk.insert(mut d, iron, 30i64, false).stored == 30i64
+    let sim2: DiskInsertResult = disk_insert_bounded(mut d, iron, 50i64, 30i64, tags, 0u16, true)
+    assert sim2.stored == 30i64 && sim2.voided == 10i64
+    let act2: DiskInsertResult = disk_insert_bounded(mut d, iron, 50i64, 30i64, tags, 0u16, false)
+    assert act2.stored == 30i64 && act2.voided == 10i64 && StorageDisk.get(d, iron) == 90i64
+
+    // Disk has 10 free, store_cap 30, inserting 50:
+    // 10 stored, 0 blocked by store_cap, 40 exceeds disk capacity (voided).
+    let sim3: DiskInsertResult = disk_insert_bounded(mut d, iron, 50i64, 30i64, tags, 0u16, true)
+    assert sim3.stored == 10i64 && sim3.voided == 40i64
+    let act3: DiskInsertResult = disk_insert_bounded(mut d, iron, 50i64, 30i64, tags, 0u16, false)
+    assert act3.stored == 10i64 && act3.voided == 40i64 && StorageDisk.get(d, iron) == 100i64
+
+    // Genuinely full disk (free == 0) with store_cap == 0 still voids all 50.
+    let sim_full: DiskInsertResult = disk_insert_bounded(mut d, iron, 50i64, 0i64, tags, 0u16, true)
+    assert sim_full.stored == 0i64 && sim_full.voided == 50i64
+    let act_full: DiskInsertResult = disk_insert_bounded(mut d, iron, 50i64, 0i64, tags, 0u16, false)
+    assert act_full.stored == 0i64 && act_full.voided == 50i64
+
+    // Empty disk (free == 100) with store_cap == 0 or negative voids 0.
+    let d_empty: StorageDisk = StorageDisk.item(1u64, 2u64, 100i64)
+    d_empty.void_excess = true
+    let r_zero: DiskInsertResult = disk_insert_bounded(mut d_empty, iron, 50i64, 0i64, tags, 0u16, false)
+    assert r_zero.stored == 0i64 && r_zero.voided == 0i64 && !d_empty.dirty
+    let r_neg: DiskInsertResult = disk_insert_bounded(mut d_empty, iron, 50i64, -10i64, tags, 0u16, false)
+    assert r_neg.stored == 0i64 && r_neg.voided == 0i64 && !d_empty.dirty
+
+    // StorageNetwork.insert: view_room == 10, high-priority void_excess disk has 1000 free.
+    // Inserting 100 stores 10 and returns 90 unconsumed (accepted == 10), never voiding the 90.
+    let net: StorageNetwork = StorageNetwork.new()
+    let d_big: StorageDisk = StorageDisk.creative(2u64, 1u64, KIND_MASK_ITEM)
+    d_big.priority = -10i32
+    assert StorageDisk.insert(mut d_big, iron, resource.I64_MAX - 10i64, false).stored == resource.I64_MAX - 10i64
+    let d_vx: StorageDisk = StorageDisk.item(2u64, 2u64, 1_000i64)
+    d_vx.priority = 10i32
+    d_vx.void_excess = true
+    let _ = StorageNetwork.mount_disk(mut net, move d_big)
+    let _ = StorageNetwork.mount_disk(mut net, move d_vx)
+    assert StorageNetwork.insert(mut net, gold, 100i64, true) == 10i64
+    assert StorageNetwork.insert(mut net, gold, 100i64, false) == 10i64
+    assert StorageNetwork.get(net, gold) == 10i64
+    assert StorageDisk.get(net.disks[1u64], gold) == 10i64
+
+    // StorageNetwork.insert: view_room == 10, void_excess disk has 40 free, inserting 100.
+    // 10 stored, 60 exceeds disk capacity (voided), 30 blocked by view_room (unconsumed) -> 70 accepted.
+    let net2: StorageNetwork = StorageNetwork.new()
+    let d_big2: StorageDisk = StorageDisk.creative(3u64, 1u64, KIND_MASK_ITEM)
+    d_big2.priority = -10i32
+    assert StorageDisk.insert(mut d_big2, iron, resource.I64_MAX - 10i64, false).stored == resource.I64_MAX - 10i64
+    let d_vx2: StorageDisk = StorageDisk.item(3u64, 2u64, 40i64)
+    d_vx2.priority = 10i32
+    d_vx2.void_excess = true
+    let _ = StorageNetwork.mount_disk(mut net2, move d_big2)
+    let _ = StorageNetwork.mount_disk(mut net2, move d_vx2)
+    assert StorageNetwork.insert(mut net2, gold, 100i64, true) == 70i64
+    assert StorageNetwork.insert(mut net2, gold, 100i64, false) == 70i64
+    assert StorageNetwork.get(net2, gold) == 10i64
+    assert StorageDisk.get(net2.disks[1u64], gold) == 10i64
 }

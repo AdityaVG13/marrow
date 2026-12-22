@@ -3003,3 +3003,264 @@ test "craft_adversarial_nested_catalyst_backtrack_256_seeded" {
     let p_ok_empty: CraftPlan = empty_plan(true, CRAFT_OK, 0u32)
     assert CraftTask.from_plan(p_ok_empty, 1u64, -1i64).state == TaskState.Failed
 }
+
+test "autocraft_overflow_candidate_backtracks_to_alternate_recipe" {
+    let iron: u64 = 1u64
+    let mid: u64 = 2u64
+    let hammer: u64 = 3u64
+    let oak: u64 = 4u64
+    let huge: u64 = 5u64
+    let cheap: u64 = 6u64
+    let target: u64 = 7u64
+    let nested_t: u64 = 8u64
+    let bad_mid: u64 = 9u64
+    let coal_t: u64 = 10u64
+    let out_t: u64 = 11u64
+    let all_ov_t: u64 = 12u64
+    let t_wood: u64 = 0x8000_0001u64
+
+    let tags: TagStore = TagStore.new()
+    TagStore.add_member(mut tags, t_wood, oak)
+    TagStore.build(mut tags)
+
+    let idx: RecipeIndex = RecipeIndex.new()
+    // Intermediate step used only by the overflowing recipe (with energy cost 500).
+    let _: u32 = RecipeIndex.add_recipe(
+        mut idx, 100u32, RecipeKind.Shaped, 0u32, 0u32, 500i64, 0i16,
+        [Ingredient.item(iron, 2i64)],
+        [Output.guaranteed(mid, 1i64)],
+        "iron_to_mid",
+    )
+    // High-priority recipe: drains mid (via iron), catalyst hammer, and #wood tag,
+    // then overflows checked_mul_i64 on huge when need == 3.
+    let _: u32 = RecipeIndex.add_recipe(
+        mut idx, 101u32, RecipeKind.Shaped, 0u32, 0u32, 999i64, 20i16,
+        [
+            Ingredient.item(mid, 1i64),
+            Ingredient.catalyst(hammer, 1i64),
+            Ingredient.tag(t_wood, 1i64),
+            Ingredient.item(huge, I64_MAX / 2i64),
+        ],
+        [Output.guaranteed(target, 1i64)],
+        "ov_target",
+    )
+    // Low-priority alternate recipe: simple and feasible.
+    let _: u32 = RecipeIndex.add_recipe(
+        mut idx, 102u32, RecipeKind.Shaped, 0u32, 0u32, 10i64, 5i16,
+        [Ingredient.item(cheap, 1i64)],
+        [Output.guaranteed(target, 1i64)],
+        "cheap_target",
+    )
+    // Nested overflow: nested_t -> bad_mid (only recipe overflows) falls back to cheap.
+    let _: u32 = RecipeIndex.add_recipe(
+        mut idx, 103u32, RecipeKind.Shaped, 0u32, 0u32, 0i64, 20i16,
+        [Ingredient.item(bad_mid, 1i64)],
+        [Output.guaranteed(nested_t, 1i64)],
+        "nested_bad",
+    )
+    let _: u32 = RecipeIndex.add_recipe(
+        mut idx, 104u32, RecipeKind.Shaped, 0u32, 0u32, 0i64, 5i16,
+        [Ingredient.item(cheap, 2i64)],
+        [Output.guaranteed(nested_t, 1i64)],
+        "nested_good",
+    )
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 105u32, RecipeKind.Shaped,
+        [Ingredient.item(huge, I64_MAX / 2i64)],
+        [Output.guaranteed(bad_mid, 1i64)],
+        "bad_mid_ov",
+    )
+    // Coalesce-overflow high-priority recipe + valid low-priority alternate.
+    let _: u32 = RecipeIndex.add_recipe(
+        mut idx, 106u32, RecipeKind.Shaped, 0u32, 0u32, 0i64, 20i16,
+        [Ingredient.item(huge, I64_MAX), Ingredient.item(huge, 1i64)],
+        [Output.guaranteed(coal_t, 1i64)],
+        "coal_ov",
+    )
+    let _: u32 = RecipeIndex.add_recipe(
+        mut idx, 107u32, RecipeKind.Shaped, 0u32, 0u32, 0i64, 5i16,
+        [Ingredient.item(cheap, 1i64)],
+        [Output.guaranteed(coal_t, 1i64)],
+        "coal_ok",
+    )
+    // Output-sum overflow high-priority recipe + valid low-priority alternate.
+    let _: u32 = RecipeIndex.add_recipe(
+        mut idx, 108u32, RecipeKind.Shaped, 0u32, 0u32, 0i64, 20i16,
+        [Ingredient.item(cheap, 1i64)],
+        [Output.guaranteed(out_t, I64_MAX), Output.guaranteed(out_t, 1i64)],
+        "out_ov",
+    )
+    let _: u32 = RecipeIndex.add_recipe(
+        mut idx, 109u32, RecipeKind.Shaped, 0u32, 0u32, 0i64, 5i16,
+        [Ingredient.item(cheap, 1i64)],
+        [Output.guaranteed(out_t, 1i64)],
+        "out_ok",
+    )
+    // All candidates overflow -> still reports CRAFT_ERR_OVERFLOW.
+    let _: u32 = RecipeIndex.add_recipe(
+        mut idx, 110u32, RecipeKind.Shaped, 0u32, 0u32, 0i64, 20i16,
+        [Ingredient.item(huge, I64_MAX / 2i64)],
+        [Output.guaranteed(all_ov_t, 1i64)],
+        "all_ov_1",
+    )
+    let _: u32 = RecipeIndex.add_recipe(
+        mut idx, 111u32, RecipeKind.Shaped, 0u32, 0u32, 0i64, 5i16,
+        [Ingredient.item(iron, I64_MAX / 2i64)],
+        [Output.guaranteed(all_ov_t, 1i64)],
+        "all_ov_2",
+    )
+    RecipeIndex.build(mut idx)
+
+    let solver: AutocraftSolver = AutocraftSolver.default()
+    let stock: [(u64, i64); 4] = [(iron, 10i64), (hammer, 1i64), (oak, 10i64), (cheap, 10i64)]
+
+    // Primary overflows; backtrack must fully unwind iron/mid/hammer/oak/energy and pick recipe 102.
+    let p: CraftPlan = AutocraftSolver.plan(solver, idx, tags, stock, target, 3i64)
+    assert p.ok && p.err_code == CRAFT_OK
+    assert p.steps.len() == 1u64
+    assert p.steps[0u64].recipe_id == 102u32
+    assert p.steps[0u64].count == 3i64
+    assert p.total_energy == 30i64
+    assert CraftPlan.reserved_of(p, cheap) == 3i64
+    assert CraftPlan.reserved_of(p, iron) == 0i64
+    assert CraftPlan.reserved_of(p, oak) == 0i64
+    assert CraftPlan.reserved_of(p, hammer) == 0i64
+
+    // Nested overflow backtracks cleanly to recipe 104.
+    let pn: CraftPlan = AutocraftSolver.plan(solver, idx, tags, stock, nested_t, 3i64)
+    assert pn.ok && pn.err_code == CRAFT_OK
+    assert pn.steps.len() == 1u64 && pn.steps[0u64].recipe_id == 104u32
+    assert CraftPlan.reserved_of(pn, cheap) == 6i64
+
+    // Coalesce overflow and output-sum overflow backtrack to valid alternates.
+    let pc: CraftPlan = AutocraftSolver.plan(solver, idx, tags, stock, coal_t, 2i64)
+    assert pc.ok && pc.steps.len() == 1u64 && pc.steps[0u64].recipe_id == 107u32
+    let po: CraftPlan = AutocraftSolver.plan(solver, idx, tags, stock, out_t, 2i64)
+    assert po.ok && po.steps.len() == 1u64 && po.steps[0u64].recipe_id == 109u32
+
+    // When primary overflows and alternate lacks stock, preview reports CRAFT_ERR_MISSING on alternate.
+    let pm: CraftPlan = AutocraftSolver.plan(solver, idx, tags, [(iron, 10i64), (hammer, 1i64), (oak, 10i64)], target, 3i64)
+    assert !pm.ok && pm.err_code == CRAFT_ERR_MISSING
+    assert CraftPlan.missing_of(pm, cheap) == 3i64
+    assert CraftPlan.reserved_of(pm, iron) == 0i64
+    assert CraftPlan.reserved_of(pm, oak) == 0i64
+
+    // When every candidate overflows, returns CRAFT_ERR_OVERFLOW.
+    let pa: CraftPlan = AutocraftSolver.plan(solver, idx, tags, stock, all_ov_t, 3i64)
+    assert !pa.ok && pa.err_code == CRAFT_ERR_OVERFLOW
+}
+
+test "craft_task_step_fails_on_recipe_id_mismatch" {
+    let raw: u64 = 1u64
+    let plank: u64 = 2u64
+    let stick: u64 = 3u64
+    let diamond: u64 = 99u64
+    let tags: TagStore = TagStore.new()
+    TagStore.build(mut tags)
+
+    let orig: RecipeIndex = RecipeIndex.new()
+    let _: u32 = RecipeIndex.add_simple(
+        mut orig, 10u32, RecipeKind.Shaped,
+        [Ingredient.item(raw, 1i64)],
+        [Output.guaranteed(plank, 4i64)],
+        "raw_to_plank",
+    )
+    let _: u32 = RecipeIndex.add_simple(
+        mut orig, 20u32, RecipeKind.Shaped,
+        [Ingredient.item(plank, 2i64)],
+        [Output.guaranteed(stick, 4i64)],
+        "plank_to_stick",
+    )
+    let _: u32 = RecipeIndex.add_simple(
+        mut orig, 30u32, RecipeKind.Processing,
+        [Ingredient.item(raw, 1i64)],
+        [Output.guaranteed(plank, 1i64)],
+        "proc_raw",
+    )
+    RecipeIndex.build(mut orig)
+
+    // Rebuilt index where slot 0 has a different recipe_id (999) emitting diamonds.
+    let swapped: RecipeIndex = RecipeIndex.new()
+    let _: u32 = RecipeIndex.add_simple(
+        mut swapped, 999u32, RecipeKind.Shaped,
+        [Ingredient.item(raw, 1i64)],
+        [Output.guaranteed(diamond, 64i64)],
+        "wrong_recipe",
+    )
+    let _: u32 = RecipeIndex.add_simple(
+        mut swapped, 20u32, RecipeKind.Shaped,
+        [Ingredient.item(plank, 2i64)],
+        [Output.guaranteed(stick, 4i64)],
+        "plank_to_stick",
+    )
+    let _: u32 = RecipeIndex.add_simple(
+        mut swapped, 888u32, RecipeKind.Processing,
+        [Ingredient.item(raw, 1i64)],
+        [Output.guaranteed(diamond, 64i64)],
+        "wrong_proc",
+    )
+    RecipeIndex.build(mut swapped)
+
+    let solver: AutocraftSolver = AutocraftSolver.default()
+    let plan: CraftPlan = AutocraftSolver.plan(solver, orig, tags, [(raw, 1i64)], plank, 4i64)
+    assert plan.ok
+    let task: CraftTask = CraftTask.from_plan(plan, plank, 4i64)
+    assert CraftTask.start(mut task)
+    let disp: Vec<(u64, i64)> = Vec.new<(u64, i64)>()
+    assert CraftTask.step(mut task, swapped, mut disp) == 0u32
+    assert task.state == TaskState.Failed
+    assert task.step_state[0u64] == STEP_QUEUED
+    assert disp.len() == 0u64
+    assert CraftTask.buffer_of(task, raw) == 1i64
+    assert CraftTask.buffer_of(task, diamond) == 0i64
+    assert CraftTask.buffer_of(task, plank) == 0i64
+    // Subsequent step calls return 0 and cancel refunds the untouched buffer.
+    assert CraftTask.step(mut task, orig, mut disp) == 0u32
+    let refund: Vec<(u64, i64)> = CraftTask.cancel(mut task)
+    assert refund.len() == 1u64 && refund[0u64].0 == raw && refund[0u64].1 == 1i64
+
+    // Multi-step task where step 0 matches and step 1 has a mismatched recipe_id.
+    let partial: RecipeIndex = RecipeIndex.new()
+    let _: u32 = RecipeIndex.add_simple(
+        mut partial, 10u32, RecipeKind.Shaped,
+        [Ingredient.item(raw, 1i64)],
+        [Output.guaranteed(plank, 4i64)],
+        "raw_to_plank",
+    )
+    let _: u32 = RecipeIndex.add_simple(
+        mut partial, 777u32, RecipeKind.Shaped,
+        [Ingredient.item(plank, 2i64)],
+        [Output.guaranteed(diamond, 64i64)],
+        "wrong_step_1",
+    )
+    RecipeIndex.build(mut partial)
+    let p2: CraftPlan = AutocraftSolver.plan(solver, orig, tags, [(raw, 1i64)], stick, 4i64)
+    assert p2.ok && p2.steps.len() == 2u64
+    let t2: CraftTask = CraftTask.from_plan(p2, stick, 4i64)
+    assert CraftTask.start(mut t2)
+    assert CraftTask.step(mut t2, partial, mut disp) == 1u32
+    assert t2.state == TaskState.Failed
+    assert t2.step_state[0u64] == STEP_DONE
+    assert t2.step_state[1u64] == STEP_QUEUED
+    assert CraftTask.buffer_of(t2, plank) == 4i64
+    assert CraftTask.buffer_of(t2, diamond) == 0i64
+
+    // Processing step with mismatched recipe_id fails without dispatching or adding pending outputs.
+    let proc_only: RecipeIndex = RecipeIndex.new()
+    let _: u32 = RecipeIndex.add_simple(
+        mut proc_only, 30u32, RecipeKind.Processing,
+        [Ingredient.item(raw, 2i64)],
+        [Output.guaranteed(plank, 1i64)],
+        "proc_raw",
+    )
+    RecipeIndex.build(mut proc_only)
+    let pp: CraftPlan = AutocraftSolver.plan(solver, proc_only, tags, [(raw, 2i64)], plank, 1i64)
+    assert pp.ok
+    let tp: CraftTask = CraftTask.from_plan(pp, plank, 1i64)
+    assert CraftTask.start(mut tp)
+    assert CraftTask.step(mut tp, swapped, mut disp) == 0u32
+    assert tp.state == TaskState.Failed
+    assert disp.len() == 0u64
+    assert CraftTask.pending_total(tp) == 0i64
+    assert CraftTask.buffer_of(tp, raw) == 2i64
+}

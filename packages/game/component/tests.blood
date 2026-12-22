@@ -1303,3 +1303,81 @@ test "component_intern_capacity_clamp_sentinels_and_refcount_saturation" {
     assert huge.release(10u32)
     assert huge.contains(10u32) && huge.refcount(10u32) == 0xFFFF_FFFFu32
 }
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_retain_n_probe(
+    mut t: ComponentInternTable,
+    live_id: u32,
+    dead_id: u32,
+) -> bool {
+    let ok0: bool = ComponentInternTable.retain_n(mut t, META_ID_EMPTY, 0u32)
+    let ok1: bool = ComponentInternTable.retain_n(mut t, META_ID_EMPTY, U32_MAX)
+    let ok2: bool = ComponentInternTable.retain_n(mut t, live_id, 0u32)
+    let ok3: bool = ComponentInternTable.retain_n(mut t, live_id, 7u32)
+    let ok4: bool = ComponentInternTable.retain_n(mut t, live_id, U32_MAX)
+    let ok5: bool = !ComponentInternTable.retain_n(mut t, dead_id, 0u32)
+    let ok6: bool = !ComponentInternTable.retain_n(mut t, dead_id, U32_MAX)
+    ok0 && ok1 && ok2 && ok3 && ok4 && ok5 && ok6
+}
+
+test "intern_table_retain_n_saturating_and_zero_alloc" {
+    let tbl: ComponentInternTable = ComponentInternTable.with_limits(16u64, 4096u64)
+    let b1: Vec<u8> = ct_damage_bytes(101i32)
+    let b2: Vec<u8> = ct_damage_bytes(102i32)
+    let b3: Vec<u8> = ct_damage_bytes(103i32)
+
+    // META_ID_EMPTY is immortal and returns true for any count without changing refcount.
+    assert tbl.retain_n(META_ID_EMPTY, 0u32)
+    assert tbl.retain_n(META_ID_EMPTY, 1u32)
+    assert tbl.retain_n(META_ID_EMPTY, U32_MAX)
+    assert tbl.refcount(META_ID_EMPTY) == 0u32
+
+    // Absent and sentinel IDs return false even when count == 0.
+    assert !tbl.retain_n(99u32, 0u32)
+    assert !tbl.retain_n(99u32, 10u32)
+    assert !tbl.retain_n(99u32, U32_MAX)
+    assert !tbl.retain_n(0xFFFF_FFFFu32, 0u32)
+    assert !tbl.retain_n(0xFFFF_FFFFu32, U32_MAX)
+
+    // Live entry: count == 0 leaves refcount intact; positive count adds in O(1).
+    let .Some(id1) = tbl.intern_canonical(b1.view_of()) else { assert false; return }
+    assert tbl.refcount(id1) == 1u32
+    assert tbl.retain_n(id1, 0u32)
+    assert tbl.refcount(id1) == 1u32
+    assert tbl.retain_n(id1, 4u32)
+    assert tbl.refcount(id1) == 5u32
+
+    // Exact boundary U32_MAX - 1 is not yet pinned; release decrements normally.
+    let .Some(id2) = tbl.intern_canonical(b2.view_of()) else { assert false; return }
+    assert tbl.retain_n(id2, U32_MAX - 2u32)
+    assert tbl.refcount(id2) == U32_MAX - 1u32
+    assert tbl.release(id2)
+    assert tbl.refcount(id2) == U32_MAX - 2u32
+    // Adding 1 reaches U32_MAX - 1; adding U32_MAX saturates at U32_MAX without wraparound.
+    assert tbl.retain_n(id2, 1u32)
+    assert tbl.refcount(id2) == U32_MAX - 1u32
+    assert tbl.retain_n(id2, U32_MAX)
+    assert tbl.refcount(id2) == U32_MAX
+    assert tbl.release(id2)
+    assert tbl.contains(id2) && tbl.refcount(id2) == U32_MAX
+
+    // Saturating directly from refcount 5 with count == U32_MAX stays pinned at U32_MAX.
+    assert tbl.retain_n(id1, U32_MAX)
+    assert tbl.refcount(id1) == U32_MAX
+    assert tbl.retain_n(id1, 0u32)
+    assert tbl.retain_n(id1, U32_MAX)
+    assert tbl.refcount(id1) == U32_MAX
+
+    // Released (dead) entry returns false for retain_n with count 0 or U32_MAX.
+    let .Some(id3) = tbl.intern_canonical(b3.view_of()) else { assert false; return }
+    assert tbl.release(id3)
+    assert !tbl.contains(id3)
+    assert !tbl.retain_n(id3, 0u32)
+    assert !tbl.retain_n(id3, U32_MAX)
+    assert !tbl.contains(id3)
+
+    // Zero-allocation verification across META_ID_EMPTY, live, saturating, and dead IDs.
+    assert tbl.insert_with_id(id3, b3.view_of())
+    assert zero_alloc_retain_n_probe(mut tbl, id3, 777u32)
+    assert tbl.refcount(id3) == U32_MAX
+}
