@@ -33,6 +33,19 @@ priv const STEP_QUEUED: u8 = 0u8
 priv const STEP_DISPATCHED: u8 = 1u8
 priv const STEP_DONE: u8 = 2u8
 
+priv const NO_CURSOR: u32 = 0xFFFF_FFFFu32
+priv const NO_RECIPE: u32 = 0xFFFF_FFFFu32
+
+priv const COAL_OK: u8 = 0u8
+priv const COAL_OVERFLOW: u8 = 1u8
+priv const COAL_INVALID: u8 = 2u8
+
+priv const DAG_FALLBACK: u8 = 0u8
+priv const DAG_OK: u8 = 1u8
+priv const DAG_MISSING: u8 = 2u8
+priv const DAG_OVERFLOW: u8 = 3u8
+priv const DAG_BUDGET: u8 = 4u8
+
 /// One concrete crafting or external-processing step in a `CraftPlan`.
 @derive(Copy, Eq)
 pub struct CraftStep {
@@ -122,6 +135,14 @@ priv struct UnlockEntry {
 }
 
 @derive(Copy, Eq)
+priv struct PinBorrow {
+    /// Interned item slot borrowed from a strict ancestor recipe's pinned catalysts.
+    pub slot: u32
+    /// Borrowed quantity held for the current recipe's simultaneous catalyst check.
+    pub amt: i64
+}
+
+@derive(Copy, Eq)
 priv struct TagPick {
     pub owner_depth: u32
     pub key: u64
@@ -147,6 +168,7 @@ priv struct Frame {
     pub tried_any: bool
     pub child_is_tag: bool
     pub child_reusable: bool
+    pub in_cycle_fallback: bool
     pub slot: u32
     pub owner_depth: u32
     pub tag_id: u64
@@ -160,9 +182,12 @@ priv struct Frame {
     pub cp_steps: u32
     pub cp_step_inputs: u32
     pub cp_unlock: u32
+    pub cp_pin_borrows: u32
     pub cp_picks: u32
     pub cp_energy: i64
     pub unlock_base: u32
+    pub pin_borrow_base: u32
+    pub first_cycle_cursor: u32
     pub coal_saved_len: u32
     pub child_slot: u32
     pub child_need: i64
@@ -178,8 +203,12 @@ priv struct SolverState {
     pub reserved: Vec<i64>
     pub missing: Vec<i64>
     pub active_depth: Vec<u32>
+    pub fail_min_need: Vec<i64>
+    pub fail_epoch: Vec<u64>
+    pub gain_epoch: u64
     pub undo: Vec<UndoEntry>
     pub unlocks: Vec<UnlockEntry>
+    pub pin_borrows: Vec<PinBorrow>
     pub picks: Vec<TagPick>
     pub coal_ings: Vec<CoalIng>
     pub steps: Vec<CraftStep>
@@ -231,8 +260,12 @@ priv fn state_new(max_steps: u32) -> SolverState {
         reserved: Vec.new<i64>()
         missing: Vec.new<i64>()
         active_depth: Vec.new<u32>()
+        fail_min_need: Vec.new<i64>()
+        fail_epoch: Vec.new<u64>()
+        gain_epoch: 1u64
         undo: Vec.new<UndoEntry>()
         unlocks: Vec.new<UnlockEntry>()
+        pin_borrows: Vec.new<PinBorrow>()
         picks: Vec.new<TagPick>()
         coal_ings: Vec.new<CoalIng>()
         steps: Vec.new<CraftStep>()
@@ -259,6 +292,8 @@ priv fn intern_key(mut st: SolverState, key: u64) -> u32 {
             st.reserved.push(0i64)
             st.missing.push(0i64)
             st.active_depth.push(0u32)
+            st.fail_min_need.push(0i64)
+            st.fail_epoch.push(0u64)
             id
         }
     }
@@ -270,6 +305,9 @@ priv fn set_avail(mut st: SolverState, slot: u32, val: i64) {
     if prev != val {
         st.undo.push(UndoEntry { kind: UNDO_AVAIL, slot: slot, prev: prev })
         st.avail[idx] = val
+        if val > prev {
+            st.gain_epoch += 1u64
+        }
     }
 }
 
@@ -279,6 +317,9 @@ priv fn set_surplus(mut st: SolverState, slot: u32, val: i64) {
     if prev != val {
         st.undo.push(UndoEntry { kind: UNDO_SURPLUS, slot: slot, prev: prev })
         st.surplus[idx] = val
+        if val > prev {
+            st.gain_epoch += 1u64
+        }
     }
 }
 
@@ -317,6 +358,10 @@ priv fn dummy_unlock() -> UnlockEntry {
     UnlockEntry { slot: 0u32, avail_amt: 0i64, surplus_amt: 0i64 }
 }
 
+priv fn dummy_pin_borrow() -> PinBorrow {
+    PinBorrow { slot: 0u32, amt: 0i64 }
+}
+
 priv fn dummy_pick() -> TagPick {
     TagPick { owner_depth: 0u32, key: 0u64, count: 0i64 }
 }
@@ -348,6 +393,7 @@ priv fn dummy_frame() -> Frame {
         tried_any: false
         child_is_tag: false
         child_reusable: false
+        in_cycle_fallback: false
         slot: 0u32
         owner_depth: 0u32
         tag_id: 0u64
@@ -361,9 +407,12 @@ priv fn dummy_frame() -> Frame {
         cp_steps: 0u32
         cp_step_inputs: 0u32
         cp_unlock: 0u32
+        cp_pin_borrows: 0u32
         cp_picks: 0u32
         cp_energy: 0i64
         unlock_base: 0u32
+        pin_borrow_base: 0u32
+        first_cycle_cursor: NO_CURSOR
         coal_saved_len: 0u32
         child_slot: 0u32
         child_need: 0i64
@@ -374,6 +423,15 @@ priv fn dummy_frame() -> Frame {
 priv fn truncate_unlocks(mut st: SolverState, keep: u64) {
     while st.unlocks.len() > keep {
         let _: UnlockEntry = try { st.unlocks.pop()? } catch { std.NotFound { .. } => dummy_unlock() }
+    }
+}
+
+priv fn truncate_pin_borrows(mut st: SolverState, keep: u64) {
+    if st.pin_borrows.len() > keep {
+        while st.pin_borrows.len() > keep {
+            let _: PinBorrow = try { st.pin_borrows.pop()? } catch { std.NotFound { .. } => dummy_pin_borrow() }
+        }
+        st.gain_epoch += 1u64
     }
 }
 
@@ -406,6 +464,7 @@ priv fn save_cp(mut f: Frame, st: SolverState) {
     f.cp_steps = st.steps.len().to_u32()
     f.cp_step_inputs = st.step_inputs.len().to_u32()
     f.cp_unlock = st.unlocks.len().to_u32()
+    f.cp_pin_borrows = st.pin_borrows.len().to_u32()
     f.cp_picks = st.picks.len().to_u32()
     f.cp_energy = st.total_energy
 }
@@ -416,8 +475,14 @@ priv fn rollback_frame(mut st: SolverState, f: Frame) {
         let e: UndoEntry = try { st.undo.pop()? } catch { std.NotFound { .. } => dummy_undo() }
         let idx: u64 = e.slot.to_u64()
         if e.kind == UNDO_AVAIL {
+            if e.prev > st.avail[idx] {
+                st.gain_epoch += 1u64
+            }
             st.avail[idx] = e.prev
         } else if e.kind == UNDO_SURPLUS {
+            if e.prev > st.surplus[idx] {
+                st.gain_epoch += 1u64
+            }
             st.surplus[idx] = e.prev
         } else if e.kind == UNDO_RESERVED {
             st.reserved[idx] = e.prev
@@ -430,23 +495,33 @@ priv fn rollback_frame(mut st: SolverState, f: Frame) {
     truncate_steps(mut st, f.cp_steps.to_u64())
     truncate_step_inputs(mut st, f.cp_step_inputs.to_u64())
     truncate_unlocks(mut st, f.cp_unlock.to_u64())
+    truncate_pin_borrows(mut st, f.cp_pin_borrows.to_u64())
     truncate_picks(mut st, f.cp_picks.to_u64())
     st.total_energy = f.cp_energy
 }
 
-priv fn release_unlocks(mut st: SolverState, unlock_base: u32) {
+priv fn release_unlocks(mut st: SolverState, unlock_base: u32) -> bool {
     let keep: u64 = unlock_base.to_u64()
     while st.unlocks.len() > keep {
         let u: UnlockEntry = try { st.unlocks.pop()? } catch { std.NotFound { .. } => dummy_unlock() }
         if u.avail_amt > 0i64 {
             let cur_a: i64 = st.avail[u.slot.to_u64()]
-            set_avail(mut st, u.slot, cur_a + u.avail_amt)
+            let .Some(next_a) = checked_add_i64(cur_a, u.avail_amt) else {
+                st.abort_err = CRAFT_ERR_OVERFLOW
+                return false
+            }
+            set_avail(mut st, u.slot, next_a)
         }
         if u.surplus_amt > 0i64 {
             let cur_s: i64 = st.surplus[u.slot.to_u64()]
-            set_surplus(mut st, u.slot, cur_s + u.surplus_amt)
+            let .Some(next_s) = checked_add_i64(cur_s, u.surplus_amt) else {
+                st.abort_err = CRAFT_ERR_OVERFLOW
+                return false
+            }
+            set_surplus(mut st, u.slot, next_s)
         }
     }
+    true
 }
 
 priv fn reset_for_preview(mut st: SolverState) {
@@ -458,10 +533,14 @@ priv fn reset_for_preview(mut st: SolverState) {
         st.reserved[i] = 0i64
         st.missing[i] = 0i64
         st.active_depth[i] = 0u32
+        st.fail_min_need[i] = 0i64
+        st.fail_epoch[i] = 0u64
         i += 1u64
     }
+    st.gain_epoch = 1u64
     st.undo.clear()
     st.unlocks.clear()
+    st.pin_borrows.clear()
     st.picks.clear()
     st.coal_ings.clear()
     st.steps.clear()
@@ -471,10 +550,78 @@ priv fn reset_for_preview(mut st: SolverState) {
     st.abort_err = CRAFT_OK
 }
 
-priv fn drain_slot(mut st: SolverState, slot: u32, need: i64, reusable: bool) -> i64 {
+priv fn ancestor_pinned_avail(
+    st: SolverState,
+    slot: u32,
+    unlock_base: u32,
+    pin_borrow_base: u32,
+) -> i64 {
+    if unlock_base == 0u32 {
+        return 0i64
+    }
+    let u_lim: u64 = unlock_base.to_u64()
+    let u_end: u64 = if u_lim < st.unlocks.len() { u_lim } else { st.unlocks.len() }
+    let total: i64 = 0i64
+    let i: u64 = 0u64
+    while i < u_end {
+        let u: UnlockEntry = st.unlocks[i]
+        if u.slot == slot {
+            total = sat_add_i64(total, u.avail_amt)
+            total = sat_add_i64(total, u.surplus_amt)
+        }
+        i += 1u64
+    }
+    if total <= 0i64 {
+        return 0i64
+    }
+    let used: i64 = 0i64
+    let j: u64 = pin_borrow_base.to_u64()
+    while j < st.pin_borrows.len() {
+        let b: PinBorrow = st.pin_borrows[j]
+        if b.slot == slot {
+            used = sat_add_i64(used, b.amt)
+        }
+        j += 1u64
+    }
+    if total <= used { 0i64 } else { total - used }
+}
+
+priv fn borrow_ancestor_pin(
+    mut st: SolverState,
+    slot: u32,
+    need: i64,
+    unlock_base: u32,
+    pin_borrow_base: u32,
+) -> i64 {
+    if need <= 0i64 || unlock_base == 0u32 {
+        return 0i64
+    }
+    let avail: i64 = ancestor_pinned_avail(st, slot, unlock_base, pin_borrow_base)
+    let take: i64 = if avail < need { avail } else { need }
+    if take > 0i64 {
+        st.pin_borrows.push(PinBorrow { slot: slot, amt: take })
+    }
+    take
+}
+
+priv fn drain_slot(
+    mut st: SolverState,
+    slot: u32,
+    need: i64,
+    reusable: bool,
+    unlock_base: u32,
+    pin_borrow_base: u32,
+) -> i64 {
     let rem: i64 = need
     if rem <= 0i64 {
         return 0i64
+    }
+    if reusable && unlock_base > 0u32 {
+        let take_p: i64 = borrow_ancestor_pin(mut st, slot, rem, unlock_base, pin_borrow_base)
+        rem -= take_p
+        if rem == 0i64 {
+            return 0i64
+        }
     }
     let idx: u64 = slot.to_u64()
     let cur_s: i64 = st.surplus[idx]
@@ -508,10 +655,29 @@ priv fn drain_tag_stock(
     need: i64,
     reusable: bool,
     owner_depth: u32,
+    unlock_base: u32,
+    pin_borrow_base: u32,
 ) -> i64 {
     let rem: i64 = need
     if rem <= 0i64 {
         return 0i64
+    }
+    // Pass 0: for reusable tag catalysts, borrow catalysts pinned by strict ancestor recipes.
+    if reusable && unlock_base > 0u32 {
+        let pi: u64 = tag_start.to_u64()
+        let pend: u64 = tag_end.to_u64()
+        while pi < pend && rem > 0i64 {
+            let mk: u64 = tags.members[pi]
+            let found: Option<u32> = st.key_map.lookup(mk)
+            if found is .Some(ms) {
+                let take_p: i64 = borrow_ancestor_pin(mut st, ms, rem, unlock_base, pin_borrow_base)
+                rem -= take_p
+            }
+            pi += 1u64
+        }
+        if rem == 0i64 {
+            return 0i64
+        }
     }
     // Pass 1: drain surplus across all tag members first.
     let i: u64 = tag_start.to_u64()
@@ -573,6 +739,20 @@ priv fn add_missing(mut st: SolverState, slot: u32, amt: i64) -> bool {
     true
 }
 
+priv fn recipe_has_negative_ing(recipes: RecipeIndex, r_idx: u32) -> bool {
+    let r: RecipeDef = recipes.recipes[r_idx.to_u64()]
+    let i_lo: u64 = r.in_off.to_u64()
+    let i_hi: u64 = i_lo + r.in_len.to_u64()
+    let ii: u64 = i_lo
+    while ii < i_hi {
+        if recipes.ingredients[ii].count < 0i64 {
+            return true
+        }
+        ii += 1u64
+    }
+    false
+}
+
 priv fn guaranteed_out_for(recipes: RecipeIndex, r_idx: u32, key: u64) -> Option<i64> {
     let r: RecipeDef = recipes.recipes[r_idx.to_u64()]
     let o_lo: u64 = r.out_off.to_u64()
@@ -593,7 +773,7 @@ priv fn guaranteed_out_for(recipes: RecipeIndex, r_idx: u32, key: u64) -> Option
     .Some(total)
 }
 
-priv fn coalesce_recipe_ings(mut st: SolverState, recipes: RecipeIndex, r_idx: u32) -> Option<u32> {
+priv fn coalesce_recipe_ings(mut st: SolverState, recipes: RecipeIndex, r_idx: u32) -> (u8, u32) {
     let base: u64 = st.coal_ings.len()
     let r: RecipeDef = recipes.recipes[r_idx.to_u64()]
     let i_lo: u64 = r.in_off.to_u64()
@@ -601,6 +781,9 @@ priv fn coalesce_recipe_ings(mut st: SolverState, recipes: RecipeIndex, r_idx: u
     let ii: u64 = i_lo
     while ii < i_hi {
         let ing: Ingredient = recipes.ingredients[ii]
+        if ing.count < 0i64 {
+            return (COAL_INVALID, 0u32)
+        }
         if ing.count > 0i64 {
             let found_idx: Option<u64> = .None
             let c: u64 = base
@@ -632,7 +815,7 @@ priv fn coalesce_recipe_ings(mut st: SolverState, recipes: RecipeIndex, r_idx: u
                     } else {
                         let sum_opt: Option<i64> = checked_add_i64(existing.count, ing.count)
                         let .Some(sv) = sum_opt else {
-                            return .None
+                            return (COAL_OVERFLOW, 0u32)
                         }
                         st.coal_ings[c_idx] = CoalIng {
                             key_or_tag: existing.key_or_tag
@@ -656,7 +839,7 @@ priv fn coalesce_recipe_ings(mut st: SolverState, recipes: RecipeIndex, r_idx: u
         }
         ii += 1u64
     }
-    .Some(st.coal_ings.len().to_u32())
+    (COAL_OK, st.coal_ings.len().to_u32())
 }
 
 priv fn make_item_frame(slot: u32, need: i64, flags: u8) -> Frame {
@@ -731,20 +914,72 @@ priv fn add_bag(mut bag: Vec<(u64, i64)>, key: u64, amt: i64) {
     bag.push((key, amt))
 }
 
+priv fn tag_first_inactive_member(
+    st: SolverState,
+    tags: TagStore,
+    t_lo: u32,
+    t_hi: u32,
+    fallback_tag_id: u64,
+) -> u64 {
+    if t_lo >= t_hi {
+        return fallback_tag_id
+    }
+    let i: u64 = t_lo.to_u64()
+    let end: u64 = t_hi.to_u64()
+    while i < end {
+        let mk: u64 = tags.members[i]
+        let found: Option<u32> = st.key_map.lookup(mk)
+        match found {
+            .None => return mk
+            .Some(ms) => {
+                if st.active_depth[ms.to_u64()] == 0u32 {
+                    return mk
+                }
+            }
+        }
+        i += 1u64
+    }
+    tags.members[t_lo.to_u64()]
+}
+
+priv fn checked_add_bag(mut bag: Vec<(u64, i64)>, key: u64, amt: i64) -> bool {
+    if amt <= 0i64 {
+        return true
+    }
+    let i: u64 = 0u64
+    while i < bag.len() {
+        if bag[i].0 == key {
+            let .Some(nv) = checked_add_i64(bag[i].1, amt) else {
+                return false
+            }
+            bag[i] = (key, nv)
+            return true
+        }
+        i += 1u64
+    }
+    bag.push((key, amt))
+    true
+}
+
 priv fn emit_step_inputs(
     mut st: SolverState,
     coal_start: u32,
     coal_end: u32,
     crafts: i64,
     owner_depth: u32,
-) -> (u32, u16) {
+) -> Option<(u32, u16)> {
     let resolved: Vec<(u64, i64)> = Vec.new<(u64, i64)>()
     let ci: u64 = coal_start.to_u64()
     let ce: u64 = coal_end.to_u64()
     while ci < ce {
         let ing: CoalIng = st.coal_ings[ci]
         if !ing.reusable && !ing.is_tag && ing.count > 0i64 {
-            add_bag(mut resolved, ing.key_or_tag, sat_mul_i64(ing.count, crafts))
+            let .Some(prod) = checked_mul_i64(ing.count, crafts) else {
+                return .None
+            }
+            if !checked_add_bag(mut resolved, ing.key_or_tag, prod) {
+                return .None
+            }
         }
         ci += 1u64
     }
@@ -755,7 +990,9 @@ priv fn emit_step_inputs(
         }
         let p: TagPick = try { st.picks.pop()? } catch { std.NotFound { .. } => dummy_pick() }
         if p.owner_depth == owner_depth && p.count > 0i64 {
-            add_bag(mut resolved, p.key, p.count)
+            if !checked_add_bag(mut resolved, p.key, p.count) {
+                return .None
+            }
         }
     }
     sort_item_counts(mut resolved)
@@ -765,7 +1002,7 @@ priv fn emit_step_inputs(
         st.step_inputs.push(resolved[i])
         i += 1u64
     }
-    (off, resolved.len().to_u16())
+    .Some((off, resolved.len().to_u16()))
 }
 
 priv fn run_solver(
@@ -801,7 +1038,7 @@ priv fn run_solver(
         if f.kind == FRAME_ITEM {
             if f.phase == 0u8 {
                 if f.allow_stock {
-                    f.rem = drain_slot(mut st, f.slot, f.rem, f.reusable)
+                    f.rem = drain_slot(mut st, f.slot, f.rem, f.reusable, f.unlock_base, f.pin_borrow_base)
                     if f.rem == 0i64 {
                         has_child_res = true
                         child_ok = true
@@ -815,6 +1052,18 @@ priv fn run_solver(
                     child_cycle = true
                     continue
                 }
+                if !f.allow_missing {
+                    let s_idx: u64 = f.slot.to_u64()
+                    if st.fail_epoch[s_idx] == st.gain_epoch
+                        && st.fail_min_need[s_idx] > 0i64
+                        && f.rem >= st.fail_min_need[s_idx]
+                    {
+                        has_child_res = true
+                        child_ok = false
+                        child_cycle = false
+                        continue
+                    }
+                }
                 let cur_d: u32 = st.active_depth[f.slot.to_u64()]
                 set_active(mut st, f.slot, cur_d + 1u32)
                 let item_key: u64 = st.keys[f.slot.to_u64()]
@@ -823,21 +1072,32 @@ priv fn run_solver(
                 f.range_start = r_lo
                 f.range_end = r_hi
                 f.cursor = r_lo
+                f.first_cycle_cursor = NO_CURSOR
+                f.in_cycle_fallback = false
                 f.phase = 1u8
                 has_child_res = false
             } else if has_child_res {
                 has_child_res = false
                 if child_ok {
-                    let cur_s: i64 = st.surplus[f.slot.to_u64()]
-                    set_surplus(mut st, f.slot, cur_s - f.rem)
-                    if f.reusable {
-                        st.unlocks.push(UnlockEntry { slot: f.slot, avail_amt: 0i64, surplus_amt: f.rem })
+                    if f.allow_missing && child_cycle && !f.in_cycle_fallback && f.cursor + 1u32 < f.range_end {
+                        if f.first_cycle_cursor == NO_CURSOR {
+                            f.first_cycle_cursor = f.cursor
+                        }
+                        f.saw_cycle = true
+                        rollback_frame(mut st, f)
+                        f.cursor += 1u32
+                    } else {
+                        let cur_s: i64 = st.surplus[f.slot.to_u64()]
+                        set_surplus(mut st, f.slot, cur_s - f.rem)
+                        if f.reusable {
+                            st.unlocks.push(UnlockEntry { slot: f.slot, avail_amt: 0i64, surplus_amt: f.rem })
+                        }
+                        let cur_d: u32 = st.active_depth[f.slot.to_u64()]
+                        set_active(mut st, f.slot, cur_d - 1u32)
+                        has_child_res = true
+                        child_ok = true
+                        continue
                     }
-                    let cur_d: u32 = st.active_depth[f.slot.to_u64()]
-                    set_active(mut st, f.slot, cur_d - 1u32)
-                    has_child_res = true
-                    child_ok = true
-                    continue
                 } else {
                     rollback_frame(mut st, f)
                     if child_cycle {
@@ -852,6 +1112,10 @@ priv fn run_solver(
             let out_per: i64 = 0i64
             while f.cursor < f.range_end {
                 let cand: u32 = recipes.out_recipes[f.cursor.to_u64()]
+                if recipe_has_negative_ing(recipes, cand) {
+                    f.cursor += 1u32
+                    continue
+                }
                 let out_opt: Option<i64> = guaranteed_out_for(recipes, cand, f.target_key)
                 let .Some(ov) = out_opt else {
                     st.abort_err = CRAFT_ERR_OVERFLOW
@@ -878,6 +1142,11 @@ priv fn run_solver(
                 rf.allow_missing = f.allow_missing
                 st.stack.push(move f)
                 st.stack.push(move rf)
+            } else if f.allow_missing && !f.in_cycle_fallback && f.first_cycle_cursor != NO_CURSOR {
+                f.in_cycle_fallback = true
+                f.cursor = f.first_cycle_cursor
+                f.range_end = f.first_cycle_cursor + 1u32
+                st.stack.push(move f)
             } else {
                 let cur_d: u32 = st.active_depth[f.slot.to_u64()]
                 set_active(mut st, f.slot, cur_d - 1u32)
@@ -889,6 +1158,16 @@ priv fn run_solver(
                     child_ok = true
                     child_cycle = false
                 } else {
+                    if !f.allow_missing && !f.saw_cycle {
+                        let s_idx: u64 = f.slot.to_u64()
+                        if st.fail_epoch[s_idx] != st.gain_epoch
+                            || st.fail_min_need[s_idx] == 0i64
+                            || f.rem < st.fail_min_need[s_idx]
+                        {
+                            st.fail_epoch[s_idx] = st.gain_epoch
+                            st.fail_min_need[s_idx] = f.rem
+                        }
+                    }
                     has_child_res = true
                     child_ok = false
                     child_cycle = f.saw_cycle
@@ -897,16 +1176,25 @@ priv fn run_solver(
         } else if f.kind == FRAME_RECIPE {
             if f.phase == 0u8 {
                 let saved_coal: u32 = st.coal_ings.len().to_u32()
-                let end_opt: Option<u32> = coalesce_recipe_ings(mut st, recipes, f.slot)
-                let .Some(coal_end) = end_opt else {
+                let (coal_status, coal_end): (u8, u32) = coalesce_recipe_ings(mut st, recipes, f.slot)
+                if coal_status == COAL_OVERFLOW {
+                    truncate_coal(mut st, saved_coal.to_u64())
                     st.abort_err = CRAFT_ERR_OVERFLOW
                     return (false, false)
+                }
+                if coal_status == COAL_INVALID {
+                    truncate_coal(mut st, saved_coal.to_u64())
+                    has_child_res = true
+                    child_ok = false
+                    child_cycle = false
+                    continue
                 }
                 f.coal_saved_len = saved_coal
                 f.range_start = saved_coal
                 f.range_end = coal_end
                 f.cursor = saved_coal
                 f.unlock_base = st.unlocks.len().to_u32()
+                f.pin_borrow_base = st.pin_borrows.len().to_u32()
                 f.phase = 1u8
                 has_child_res = false
             } else if has_child_res {
@@ -924,6 +1212,7 @@ priv fn run_solver(
                     if f.allow_missing {
                         if !f.child_is_tag {
                             if st.active_depth[f.child_slot.to_u64()] > 0u32 {
+                                truncate_pin_borrows(mut st, f.pin_borrow_base.to_u64())
                                 discard_owner_picks(mut st, cur_depth)
                                 truncate_coal(mut st, f.coal_saved_len.to_u64())
                                 has_child_res = true
@@ -931,7 +1220,14 @@ priv fn run_solver(
                                 child_cycle = true
                                 continue
                             }
-                            let rem_m: i64 = drain_slot(mut st, f.child_slot, f.child_need, f.child_reusable)
+                            let rem_m: i64 = drain_slot(
+                                mut st,
+                                f.child_slot,
+                                f.child_need,
+                                f.child_reusable,
+                                f.unlock_base,
+                                f.pin_borrow_base,
+                            )
                             if !add_missing(mut st, f.child_slot, rem_m) {
                                 return (false, false)
                             }
@@ -939,6 +1235,7 @@ priv fn run_solver(
                         } else {
                             let (t_lo, t_hi): (u32, u32) = TagStore.members_range(tags, f.child_tag_id)
                             if tag_all_members_active(st, tags, t_lo, t_hi) {
+                                truncate_pin_borrows(mut st, f.pin_borrow_base.to_u64())
                                 discard_owner_picks(mut st, cur_depth)
                                 truncate_coal(mut st, f.coal_saved_len.to_u64())
                                 has_child_res = true
@@ -954,8 +1251,10 @@ priv fn run_solver(
                                 f.child_need,
                                 f.child_reusable,
                                 cur_depth,
+                                f.unlock_base,
+                                f.pin_borrow_base,
                             )
-                            let miss_key: u64 = if t_lo < t_hi { tags.members[t_lo.to_u64()] } else { f.child_tag_id }
+                            let miss_key: u64 = tag_first_inactive_member(st, tags, t_lo, t_hi, f.child_tag_id)
                             let miss_slot: u32 = intern_key(mut st, miss_key)
                             if !add_missing(mut st, miss_slot, rem_t) {
                                 return (false, false)
@@ -963,6 +1262,7 @@ priv fn run_solver(
                             f.cursor += 1u32
                         }
                     } else {
+                        truncate_pin_borrows(mut st, f.pin_borrow_base.to_u64())
                         discard_owner_picks(mut st, cur_depth)
                         truncate_coal(mut st, f.coal_saved_len.to_u64())
                         has_child_res = true
@@ -991,26 +1291,41 @@ priv fn run_solver(
                 f.child_need = req
                 let am_bit: u8 = if f.allow_missing { 1u8 } else { 0u8 }
                 let re_bit: u8 = if ci.reusable { 1u8 } else { 0u8 }
+                let u_base: u32 = f.unlock_base
+                let pb_base: u32 = f.pin_borrow_base
                 if ci.is_tag {
                     f.child_tag_id = ci.key_or_tag
+                    let tf: Frame = make_tag_frame(ci.key_or_tag, req, pack_flags(1u8, am_bit, re_bit), cur_depth)
+                    tf.unlock_base = u_base
+                    tf.pin_borrow_base = pb_base
                     st.stack.push(move f)
-                    st.stack.push(make_tag_frame(ci.key_or_tag, req, pack_flags(1u8, am_bit, re_bit), cur_depth))
+                    st.stack.push(move tf)
                 } else {
                     let c_slot: u32 = intern_key(mut st, ci.key_or_tag)
                     f.child_slot = c_slot
+                    let itf: Frame = make_item_frame(c_slot, req, pack_flags(1u8, am_bit, re_bit))
+                    itf.unlock_base = u_base
+                    itf.pin_borrow_base = pb_base
                     st.stack.push(move f)
-                    st.stack.push(make_item_frame(c_slot, req, pack_flags(1u8, am_bit, re_bit)))
+                    st.stack.push(move itf)
                 }
             } else {
                 // All ingredients satisfied: release catalysts, record exact inputs, emit outputs and step.
-                release_unlocks(mut st, f.unlock_base)
-                let (in_off, in_len): (u32, u16) = emit_step_inputs(
+                truncate_pin_borrows(mut st, f.pin_borrow_base.to_u64())
+                if !release_unlocks(mut st, f.unlock_base) {
+                    return (false, false)
+                }
+                let in_opt: Option<(u32, u16)> = emit_step_inputs(
                     mut st,
                     f.range_start,
                     f.range_end,
                     f.need,
                     cur_depth,
                 )
+                let .Some((in_off, in_len)) = in_opt else {
+                    st.abort_err = CRAFT_ERR_OVERFLOW
+                    return (false, false)
+                }
                 truncate_coal(mut st, f.coal_saved_len.to_u64())
                 let r: RecipeDef = recipes.recipes[f.slot.to_u64()]
                 let o_lo: u64 = r.out_off.to_u64()
@@ -1059,7 +1374,17 @@ priv fn run_solver(
                 f.range_start = t_lo
                 f.range_end = t_hi
                 f.cursor = t_lo
-                f.rem = drain_tag_stock(mut st, tags, t_lo, t_hi, f.rem, f.reusable, f.owner_depth)
+                f.rem = drain_tag_stock(
+                    mut st,
+                    tags,
+                    t_lo,
+                    t_hi,
+                    f.rem,
+                    f.reusable,
+                    f.owner_depth,
+                    f.unlock_base,
+                    f.pin_borrow_base,
+                )
                 if f.rem == 0i64 {
                     has_child_res = true
                     child_ok = true
@@ -1082,18 +1407,29 @@ priv fn run_solver(
                     }
                     continue
                 }
+                f.first_cycle_cursor = NO_CURSOR
+                f.in_cycle_fallback = false
                 f.phase = 1u8
                 has_child_res = false
             } else if has_child_res {
                 has_child_res = false
                 if child_ok {
-                    if !f.reusable {
-                        let mk: u64 = tags.members[f.cursor.to_u64()]
-                        st.picks.push(TagPick { owner_depth: f.owner_depth, key: mk, count: f.rem })
+                    if f.allow_missing && child_cycle && !f.in_cycle_fallback && f.cursor + 1u32 < f.range_end {
+                        if f.first_cycle_cursor == NO_CURSOR {
+                            f.first_cycle_cursor = f.cursor
+                        }
+                        f.saw_cycle = true
+                        rollback_frame(mut st, f)
+                        f.cursor += 1u32
+                    } else {
+                        if !f.reusable {
+                            let mk: u64 = tags.members[f.cursor.to_u64()]
+                            st.picks.push(TagPick { owner_depth: f.owner_depth, key: mk, count: f.rem })
+                        }
+                        has_child_res = true
+                        child_ok = true
+                        continue
                     }
-                    has_child_res = true
-                    child_ok = true
-                    continue
                 } else {
                     rollback_frame(mut st, f)
                     if child_cycle {
@@ -1124,6 +1460,11 @@ priv fn run_solver(
                 let re_bit: u8 = if f.reusable { 1u8 } else { 0u8 }
                 st.stack.push(move f)
                 st.stack.push(make_item_frame(ms, rem_need, pack_flags(0u8, am_bit, re_bit)))
+            } else if f.allow_missing && !f.in_cycle_fallback && f.first_cycle_cursor != NO_CURSOR {
+                f.in_cycle_fallback = true
+                f.cursor = f.first_cycle_cursor
+                f.range_end = f.first_cycle_cursor + 1u32
+                st.stack.push(move f)
             } else {
                 has_child_res = true
                 child_ok = false
@@ -1150,6 +1491,292 @@ priv fn collect_positive(keys: [u64], counts: [i64]) -> Vec<(u64, i64)> {
     }
     sort_item_counts(mut out)
     out
+}
+
+priv fn recipe_has_other_guaranteed_out(recipes: RecipeIndex, r_idx: u32, key: u64) -> bool {
+    let r: RecipeDef = recipes.recipes[r_idx.to_u64()]
+    let o_lo: u64 = r.out_off.to_u64()
+    let o_hi: u64 = o_lo + r.out_len.to_u64()
+    let oi: u64 = o_lo
+    while oi < o_hi {
+        let o: Output = recipes.outputs[oi]
+        if o.chance_bps == CHANCE_FULL_BPS && o.count > 0i64 && o.key != key {
+            return true
+        }
+        oi += 1u64
+    }
+    false
+}
+
+/// Linear-time topological demand aggregation for acyclic, single-guaranteed-output,
+/// direct-ingredient, non-catalyst subgraphs so deep diamond DAGs do not explode.
+priv fn try_plan_dag_topo(
+    mut st: SolverState,
+    recipes: RecipeIndex,
+    root_slot: u32,
+    count: i64,
+    mode: u8,
+) -> u8 {
+    let dag_slots: Vec<u32> = Vec.new<u32>()
+    let slot_to_dag: Map<u32, u32> = Map.new<u32, u32>()
+    let dag_recipe: Vec<u32> = Vec.new<u32>()
+    let dag_out_per: Vec<i64> = Vec.new<i64>()
+    let edge_offs: Vec<u32> = Vec.new<u32>()
+    let edge_to: Vec<u32> = Vec.new<u32>()
+    let edge_qty: Vec<i64> = Vec.new<i64>()
+    let indeg: Vec<u32> = Vec.new<u32>()
+    let tmp_keys: Vec<u64> = Vec.new<u64>()
+    let tmp_qtys: Vec<i64> = Vec.new<i64>()
+
+    dag_slots.push(root_slot)
+    slot_to_dag.insert(root_slot, 0u32)
+    dag_recipe.push(NO_RECIPE)
+    dag_out_per.push(0i64)
+    indeg.push(0u32)
+
+    let has_alt: bool = false
+    let q_head: u64 = 0u64
+    while q_head < dag_slots.len() {
+        if st.nodes_visited >= st.max_steps {
+            return DAG_BUDGET
+        }
+        st.nodes_visited += 1u32
+        edge_offs.push(edge_to.len().to_u32())
+
+        let u_slot: u32 = dag_slots[q_head]
+        let u_idx: u64 = u_slot.to_u64()
+        if q_head == 0u64 && mode == MODE_SATISFY && st.init_avail[u_idx] >= count {
+            q_head += 1u64
+            continue
+        }
+
+        let item_key: u64 = st.keys[u_idx]
+        let (r_lo, r_hi): (u32, u32) = RecipeIndex.recipes_producing_range(recipes, item_key)
+        let first_r: u32 = NO_RECIPE
+        let first_out: i64 = 0i64
+        let ri: u32 = r_lo
+        while ri < r_hi {
+            let cand: u32 = recipes.out_recipes[ri.to_u64()]
+            if recipe_has_negative_ing(recipes, cand) {
+                ri += 1u32
+                continue
+            }
+            let .Some(ov) = guaranteed_out_for(recipes, cand, item_key) else {
+                return if first_r == NO_RECIPE && !has_alt { DAG_OVERFLOW } else { DAG_FALLBACK }
+            }
+            if ov > 0i64 {
+                if first_r == NO_RECIPE {
+                    first_r = cand
+                    first_out = ov
+                } else {
+                    has_alt = true
+                    break
+                }
+            }
+            ri += 1u32
+        }
+
+        if first_r != NO_RECIPE {
+            if recipe_has_other_guaranteed_out(recipes, first_r, item_key) {
+                return DAG_FALLBACK
+            }
+            let r: RecipeDef = recipes.recipes[first_r.to_u64()]
+            let i_lo: u64 = r.in_off.to_u64()
+            let i_hi: u64 = i_lo + r.in_len.to_u64()
+            tmp_keys.clear()
+            tmp_qtys.clear()
+            let ii: u64 = i_lo
+            while ii < i_hi {
+                let ing: Ingredient = recipes.ingredients[ii]
+                if ing.count < 0i64 || ing.is_tag || ing.reusable {
+                    return DAG_FALLBACK
+                }
+                if ing.count > 0i64 {
+                    let found: u64 = tmp_keys.len()
+                    let ti: u64 = 0u64
+                    while ti < tmp_keys.len() {
+                        if tmp_keys[ti] == ing.key_or_tag {
+                            found = ti
+                            break
+                        }
+                        ti += 1u64
+                    }
+                    if found < tmp_keys.len() {
+                        let .Some(sv) = checked_add_i64(tmp_qtys[found], ing.count) else {
+                            return if !has_alt { DAG_OVERFLOW } else { DAG_FALLBACK }
+                        }
+                        tmp_qtys[found] = sv
+                    } else {
+                        tmp_keys.push(ing.key_or_tag)
+                        tmp_qtys.push(ing.count)
+                    }
+                }
+                ii += 1u64
+            }
+            dag_recipe[q_head] = first_r
+            dag_out_per[q_head] = first_out
+
+            let ti: u64 = 0u64
+            while ti < tmp_keys.len() {
+                let ik: u64 = tmp_keys[ti]
+                let iq: i64 = tmp_qtys[ti]
+                let c_slot: u32 = intern_key(mut st, ik)
+                let c_dag: u32 = match slot_to_dag.lookup(c_slot) {
+                    .Some(existing) => existing
+                    .None => {
+                        let nid: u32 = dag_slots.len().to_u32()
+                        dag_slots.push(c_slot)
+                        slot_to_dag.insert(c_slot, nid)
+                        dag_recipe.push(NO_RECIPE)
+                        dag_out_per.push(0i64)
+                        indeg.push(0u32)
+                        nid
+                    }
+                }
+                if c_dag.to_u64() == q_head {
+                    return DAG_FALLBACK
+                }
+                edge_to.push(c_dag)
+                edge_qty.push(iq)
+                indeg[c_dag.to_u64()] += 1u32
+                ti += 1u64
+            }
+        }
+        q_head += 1u64
+    }
+    edge_offs.push(edge_to.len().to_u32())
+
+    let vcount: u64 = dag_slots.len()
+    let topo: Vec<u32> = Vec.with_capacity<u32>(vcount)
+    let vi: u64 = 0u64
+    while vi < vcount {
+        if indeg[vi] == 0u32 {
+            topo.push(vi.to_u32())
+        }
+        vi += 1u64
+    }
+    let th: u64 = 0u64
+    while th < topo.len() {
+        let u: u64 = topo[th].to_u64()
+        th += 1u64
+        let e_lo: u64 = edge_offs[u].to_u64()
+        let e_hi: u64 = edge_offs[u + 1u64].to_u64()
+        let ei: u64 = e_lo
+        while ei < e_hi {
+            let v: u64 = edge_to[ei].to_u64()
+            indeg[v] -= 1u32
+            if indeg[v] == 0u32 {
+                topo.push(v.to_u32())
+            }
+            ei += 1u64
+        }
+    }
+    if topo.len() != vcount {
+        return DAG_FALLBACK
+    }
+
+    let demand: Vec<i64> = Vec.filled<i64>(vcount, 0i64)
+    let step_crafts: Vec<i64> = Vec.filled<i64>(vcount, 0i64)
+    demand[0u64] = count
+    let any_missing: bool = false
+
+    let ti: u64 = 0u64
+    while ti < vcount {
+        let u: u64 = topo[ti].to_u64()
+        let d: i64 = demand[u]
+        if d > 0i64 {
+            let s_idx: u64 = dag_slots[u].to_u64()
+            let take: i64 = if u == 0u64 && mode == MODE_CRAFT_FRESH {
+                0i64
+            } else {
+                let av: i64 = st.init_avail[s_idx]
+                if d < av { d } else { av }
+            }
+            st.reserved[s_idx] = take
+            let need_craft: i64 = d - take
+            if need_craft > 0i64 {
+                let r_idx: u32 = dag_recipe[u]
+                if r_idx == NO_RECIPE {
+                    st.missing[s_idx] = need_craft
+                    any_missing = true
+                } else {
+                    let out_per: i64 = dag_out_per[u]
+                    let crafts: i64 = ceil_div_i64(need_craft, out_per)
+                    let .Some(_) = checked_mul_i64(out_per, crafts) else {
+                        return if !has_alt { DAG_OVERFLOW } else { DAG_FALLBACK }
+                    }
+                    step_crafts[u] = crafts
+                    let e_lo: u64 = edge_offs[u].to_u64()
+                    let e_hi: u64 = edge_offs[u + 1u64].to_u64()
+                    let ei: u64 = e_lo
+                    while ei < e_hi {
+                        let .Some(req) = checked_mul_i64(edge_qty[ei], crafts) else {
+                            return if !has_alt { DAG_OVERFLOW } else { DAG_FALLBACK }
+                        }
+                        let v: u64 = edge_to[ei].to_u64()
+                        let .Some(nd) = checked_add_i64(demand[v], req) else {
+                            return if !has_alt { DAG_OVERFLOW } else { DAG_FALLBACK }
+                        }
+                        demand[v] = nd
+                        ei += 1u64
+                    }
+                }
+            }
+        }
+        ti += 1u64
+    }
+
+    if any_missing && has_alt {
+        return DAG_FALLBACK
+    }
+
+    let resolved: Vec<(u64, i64)> = Vec.new<(u64, i64)>()
+    let rev: u64 = vcount
+    while rev > 0u64 {
+        rev -= 1u64
+        let u: u64 = topo[rev].to_u64()
+        let crafts: i64 = step_crafts[u]
+        if crafts <= 0i64 {
+            continue
+        }
+        let r_idx: u32 = dag_recipe[u]
+        let r: RecipeDef = recipes.recipes[r_idx.to_u64()]
+        resolved.clear()
+        let e_lo: u64 = edge_offs[u].to_u64()
+        let e_hi: u64 = edge_offs[u + 1u64].to_u64()
+        let ei: u64 = e_lo
+        while ei < e_hi {
+            let v: u64 = edge_to[ei].to_u64()
+            let v_key: u64 = st.keys[dag_slots[v].to_u64()]
+            let .Some(req) = checked_mul_i64(edge_qty[ei], crafts) else {
+                return if !has_alt { DAG_OVERFLOW } else { DAG_FALLBACK }
+            }
+            resolved.push((v_key, req))
+            ei += 1u64
+        }
+        sort_item_counts(mut resolved)
+        let in_off: u32 = st.step_inputs.len().to_u32()
+        let ri2: u64 = 0u64
+        while ri2 < resolved.len() {
+            st.step_inputs.push(resolved[ri2])
+            ri2 += 1u64
+        }
+        st.steps.push(CraftStep {
+            recipe_idx: r_idx
+            recipe_id: r.id
+            output_key: st.keys[dag_slots[u].to_u64()]
+            count: crafts
+            is_processing: is_processing_kind(r.kind)
+            in_off: in_off
+            in_len: resolved.len().to_u16()
+        })
+        if r.energy_cost > 0i64 {
+            let step_e: i64 = sat_mul_i64(r.energy_cost, crafts)
+            st.total_energy = sat_add_i64(st.total_energy, step_e)
+        }
+    }
+
+    if any_missing { DAG_MISSING } else { DAG_OK }
 }
 
 priv fn plan_inner(
@@ -1183,6 +1810,44 @@ priv fn plan_inner(
         i += 1u64
     }
     let root_slot: u32 = intern_key(mut st, target_key)
+
+    // Fast path: O(V + E) topological solve for simple direct acyclic graphs (including deep diamonds).
+    let dag_res: u8 = try_plan_dag_topo(mut st, recipes, root_slot, count, mode)
+    if dag_res == DAG_BUDGET {
+        return empty_plan(false, CRAFT_ERR_BUDGET, st.nodes_visited)
+    }
+    if dag_res == DAG_OVERFLOW {
+        return empty_plan(false, CRAFT_ERR_OVERFLOW, st.nodes_visited)
+    }
+    if dag_res == DAG_OK {
+        let reserved: Vec<(u64, i64)> = collect_positive(st.keys.view_of(), st.reserved.view_of())
+        return CraftPlan {
+            ok: true
+            err_code: CRAFT_OK
+            steps: move st.steps
+            step_inputs: move st.step_inputs
+            missing: Vec.new<(u64, i64)>()
+            reserved_base: move reserved
+            total_energy: st.total_energy
+            nodes_visited: st.nodes_visited
+        }
+    }
+    if dag_res == DAG_MISSING {
+        let missing: Vec<(u64, i64)> = collect_positive(st.keys.view_of(), st.missing.view_of())
+        let reserved: Vec<(u64, i64)> = collect_positive(st.keys.view_of(), st.reserved.view_of())
+        return CraftPlan {
+            ok: false
+            err_code: CRAFT_ERR_MISSING
+            steps: move st.steps
+            step_inputs: move st.step_inputs
+            missing: move missing
+            reserved_base: move reserved
+            total_energy: st.total_energy
+            nodes_visited: st.nodes_visited
+        }
+    }
+    reset_for_preview(mut st)
+
     let stock_bit: u8 = if mode == MODE_SATISFY { 1u8 } else { 0u8 }
 
     // Pass 1: strict solve (no missing items allowed, full backtracking).
@@ -1225,8 +1890,9 @@ priv fn plan_inner(
         return empty_plan(false, st.abort_err, st.nodes_visited)
     }
     if !prev_ok {
+        reset_for_preview(mut st)
         let rem_root: i64 = if mode == MODE_SATISFY {
-            drain_slot(mut st, root_slot, count, false)
+            drain_slot(mut st, root_slot, count, false, 0u32, 0u32)
         } else {
             count
         }
@@ -1234,7 +1900,7 @@ priv fn plan_inner(
             return empty_plan(false, CRAFT_ERR_OVERFLOW, st.nodes_visited)
         }
     }
-    let err_code: u32 = if prev_cycle || !prev_ok { CRAFT_ERR_CYCLE } else { CRAFT_ERR_MISSING }
+    let err_code: u32 = if prev_cycle { CRAFT_ERR_CYCLE } else { CRAFT_ERR_MISSING }
     let missing: Vec<(u64, i64)> = collect_positive(st.keys.view_of(), st.missing.view_of())
     let reserved: Vec<(u64, i64)> = collect_positive(st.keys.view_of(), st.reserved.view_of())
     CraftPlan {
@@ -1421,33 +2087,40 @@ priv fn try_consume_resolved(
     let ii: u64 = lo
     while ii < hi {
         let req: (u64, i64) = step_inputs[ii]
-        let found: i64 = 0i64
-        let bi: u64 = 0u64
-        while bi < buffer.len() {
-            if buffer[bi].0 == req.0 {
-                found = buffer[bi].1
-                break
-            }
-            bi += 1u64
-        }
-        if found < req.1 {
+        if req.1 < 0i64 {
             return false
+        }
+        if req.1 > 0i64 {
+            let found: i64 = 0i64
+            let bi: u64 = 0u64
+            while bi < buffer.len() {
+                if buffer[bi].0 == req.0 {
+                    found = buffer[bi].1
+                    break
+                }
+                bi += 1u64
+            }
+            if found < req.1 {
+                return false
+            }
         }
         ii += 1u64
     }
     ii = lo
     while ii < hi {
         let req: (u64, i64) = step_inputs[ii]
-        let bi: u64 = 0u64
-        while bi < buffer.len() {
-            if buffer[bi].0 == req.0 {
-                buffer[bi] = (req.0, buffer[bi].1 - req.1)
-                if emit_dispatch {
-                    add_bag(mut dispatched_out, req.0, req.1)
+        if req.1 > 0i64 {
+            let bi: u64 = 0u64
+            while bi < buffer.len() {
+                if buffer[bi].0 == req.0 {
+                    buffer[bi] = (req.0, buffer[bi].1 - req.1)
+                    if emit_dispatch {
+                        add_bag(mut dispatched_out, req.0, req.1)
+                    }
+                    break
                 }
-                break
+                bi += 1u64
             }
-            bi += 1u64
         }
         ii += 1u64
     }

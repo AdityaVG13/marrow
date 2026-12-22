@@ -123,6 +123,7 @@ pub struct StorageNetwork {
     pub head_seq: u64
     /// Set to `true` if more than `DELTA_RING_CAPACITY` distinct keys changed before draining.
     pub delta_overflow: bool
+    priv view_saturated: bool
     priv next_mount_seq: u32
     priv delta_ring: Vec<u64>
     priv delta_set: Vec<u64>
@@ -141,6 +142,7 @@ pub fn StorageNetwork.with_capacity(expected_keys: u64) -> StorageNetwork {
         extract_policy: .LowestPriorityFirst,
         head_seq: 0u64,
         delta_overflow: false,
+        view_saturated: false,
         next_mount_seq: 0u32,
         delta_ring: Vec.filled<u64>(DELTA_RING_CAPACITY, 0u64),
         delta_set: Vec.filled<u64>(DELTA_SET_CAPACITY, 0u64),
@@ -378,7 +380,8 @@ pub fn StorageNetwork.rebuild_mount_order(mut net: StorageNetwork) {
     sort_mounts_extract(mut net.extract_order)
 }
 
-priv fn add_ledger_into_view(src: resource.StorageLedger, mut dst: resource.StorageLedger) {
+priv fn add_ledger_into_view(src: resource.StorageLedger, mut dst: resource.StorageLedger) -> bool {
+    let saturated: bool = false
     let cap: u64 = src.keys.len()
     let i: u64 = 0u64
     while i < cap {
@@ -386,12 +389,16 @@ priv fn add_ledger_into_view(src: resource.StorageLedger, mut dst: resource.Stor
         if ledger_slot_is_live(kb) {
             let amt: i64 = src.amounts[i]
             if amt > 0i64 {
-                let _: i64 = resource.StorageLedger.insert(mut dst, resource.key_from_bits(kb), amt)
+                let added: i64 = resource.StorageLedger.insert(mut dst, resource.key_from_bits(kb), amt)
+                if added < amt {
+                    saturated = true
+                }
                 keep_ledger_deltas_bounded(mut dst)
             }
         }
         i += 1u64
     }
+    saturated
 }
 
 /// Rebuilds the unified aggregated `net.view` from every mounted disk and external source,
@@ -415,14 +422,19 @@ pub fn StorageNetwork.reconcile_view(mut net: StorageNetwork) {
     let expected: u64 = max_u64(hint_keys, unique_sum)
     let next_view: resource.StorageLedger = resource.StorageLedger.with_capacity(expected)
 
+    let saturated: bool = false
     di = 0u64
     while di < dn {
-        add_ledger_into_view(net.disks[di].ledger, mut next_view)
+        if add_ledger_into_view(net.disks[di].ledger, mut next_view) {
+            saturated = true
+        }
         di += 1u64
     }
     ei = 0u64
     while ei < en {
-        add_ledger_into_view(net.ext_sources[ei].ledger, mut next_view)
+        if add_ledger_into_view(net.ext_sources[ei].ledger, mut next_view) {
+            saturated = true
+        }
         ei += 1u64
     }
 
@@ -463,6 +475,7 @@ pub fn StorageNetwork.reconcile_view(mut net: StorageNetwork) {
 
     resource.StorageLedger.clear_deltas(mut next_view)
     net.view = move next_view
+    net.view_saturated = saturated
 }
 
 /// Mounts `disk` into `net`, assigns its monotonic `mount_seq`, refreshes mount ordering,
@@ -826,17 +839,19 @@ priv fn simulate_fuzzy_ledger(
         let kb: u64 = ledger.keys[s]
         if ledger_slot_is_live(kb) && (kb & BASE_KEY_MASK) == base {
             let slot_avail: i64 = ledger.amounts[s] - ledger.reserved[s]
-            let take: i64 = if !has_reserved {
-                min_i64(left, slot_avail)
-            } else {
-                let bi: u64 = lookup_or_init_budget(mut budgets, view, kb)
-                let allow: i64 = budgets[bi].1
-                let t: i64 = min_i64(left, min_i64(slot_avail, allow))
-                budgets[bi] = (kb, allow - t)
-                t
+            if slot_avail > 0i64 {
+                let take: i64 = if !has_reserved {
+                    min_i64(left, slot_avail)
+                } else {
+                    let bi: u64 = lookup_or_init_budget(mut budgets, view, kb)
+                    let allow: i64 = budgets[bi].1
+                    let t: i64 = if allow > 0i64 { min_i64(left, min_i64(slot_avail, allow)) } else { 0i64 }
+                    budgets[bi] = (kb, allow - t)
+                    t
+                }
+                taken += take
+                left -= take
             }
-            taken += take
-            left -= take
         }
         s += 1u64
     }
@@ -895,6 +910,9 @@ pub fn StorageNetwork.extract(
             assert removed == taken
             keep_ledger_deltas_bounded(mut net.view)
             record_delta(mut net, key.bits)
+            if net.view_saturated {
+                StorageNetwork.reconcile_view(mut net)
+            }
         }
         return taken
     }
@@ -904,7 +922,7 @@ pub fn StorageNetwork.extract(
     let taken: i64 = 0i64
 
     if simulate {
-        let has_reserved: bool = resource.StorageLedger.reserved_total(net.view) > 0i64
+        let has_reserved: bool = resource.StorageLedger.reserved_total(net.view) > 0i64 || net.view_saturated
         let budgets: Vec<(u64, i64)> = Vec.new<(u64, i64)>()
         let oi: u64 = 0u64
         while oi < count && rem > 0i64 {
@@ -992,6 +1010,9 @@ pub fn StorageNetwork.extract(
             }
         }
         oi += 1u64
+    }
+    if taken > 0i64 && net.view_saturated {
+        StorageNetwork.reconcile_view(mut net)
     }
     taken
 }
@@ -1102,6 +1123,9 @@ pub fn StorageNetwork.sync_external(
     resource.StorageLedger.clear_deltas(mut next_ledger)
     net.ext_sources[found].ledger = move next_ledger
     net.ext_sources[found].last_seen_gen = current_gen
+    if net.view_saturated {
+        StorageNetwork.reconcile_view(mut net)
+    }
     true
 }
 

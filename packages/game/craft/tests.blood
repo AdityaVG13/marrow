@@ -1093,3 +1093,688 @@ test "emc_solver_min_propagation_cycles_chance_overflow_and_zero_alloc" {
     let _: u32 = EmcSolver.solve_with_tags(mut temc, tidx, tags, 16u32)
     assert zero_alloc_emc_get(temc, tagged_slab) is .Some(16i64)
 }
+
+priv const TEST_I64_MIN: i64 = -9223372036854775807i64 - 1i64
+priv const MARROW_SEED: u64 = 0x6D6172726F77u64
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_craft_lookups(
+    tags: TagStore,
+    idx: RecipeIndex,
+    emc: EmcSolver,
+    plan: CraftPlan,
+    tag_id: u64,
+    key: u64,
+    mut tag_out: Vec<u64>,
+) -> u64 {
+    let acc: u64 = 0u64
+    let i: u32 = 0u32
+    while i < 64u32 {
+        if TagStore.contains_tag(tags, tag_id) {
+            acc += 1u64
+        }
+        if TagStore.has(tags, tag_id, key) {
+            acc += 1u64
+        }
+        let (mlo, mhi): (u32, u32) = TagStore.members_range(tags, tag_id)
+        acc += (mhi - mlo).to_u64()
+        acc += TagStore.tags_of_key(tags, key, mut tag_out).to_u64()
+        if RecipeIndex.find_by_id(idx, 1u32).is_some() {
+            acc += 1u64
+        }
+        let (plo, phi): (u32, u32) = RecipeIndex.recipes_producing_range(idx, key)
+        acc += (phi - plo).to_u64()
+        let (fl, fh): (u32, u32) = RecipeIndex.recipes_for_machine_range(idx, 0u32)
+        acc += (fh - fl).to_u64()
+        if EmcSolver.get(emc, key).is_some() {
+            acc += 1u64
+        }
+        if CraftPlan.missing_of(plan, key) >= 0i64 {
+            acc += 1u64
+        }
+        if CraftPlan.reserved_of(plan, key) >= 0i64 {
+            acc += 1u64
+        }
+        i += 1u32
+    }
+    acc
+}
+
+test "autocraft_deep_diamond_dag_and_or_memo" {
+    let tags: TagStore = TagStore.new()
+    TagStore.build(mut tags)
+
+    // 25-tier AND-diamond: node[k] = left[k] + right[k], each from node[k-1].
+    // Total raw demand = 2^25 = 33,554,432 across 75 unique recipes.
+    let raw: u64 = 0u64
+    let d_and: u64 = 25u64
+    let idx: RecipeIndex = RecipeIndex.new()
+    let rid: u32 = 1u32
+    let k: u64 = 1u64
+    while k <= d_and {
+        let prev: u64 = (k - 1u64) * 3u64
+        let left: u64 = prev + 1u64
+        let right: u64 = prev + 2u64
+        let node: u64 = prev + 3u64
+        let _: u32 = RecipeIndex.add_recipe(
+            mut idx, rid, RecipeKind.Shaped, 0u32, 0u32, 1i64, 0i16,
+            [Ingredient.item(prev, 1i64)], [Output.guaranteed(left, 1i64)], "l_${k}",
+        )
+        rid += 1u32
+        let _: u32 = RecipeIndex.add_recipe(
+            mut idx, rid, RecipeKind.Shaped, 0u32, 0u32, 1i64, 0i16,
+            [Ingredient.item(prev, 1i64)], [Output.guaranteed(right, 1i64)], "r_${k}",
+        )
+        rid += 1u32
+        let _: u32 = RecipeIndex.add_recipe(
+            mut idx, rid, RecipeKind.Shaped, 0u32, 0u32, 1i64, 0i16,
+            [Ingredient.item(left, 1i64), Ingredient.item(right, 1i64)],
+            [Output.guaranteed(node, 1i64)], "n_${k}",
+        )
+        rid += 1u32
+        k += 1u64
+    }
+    RecipeIndex.build(mut idx)
+
+    let target: u64 = d_and * 3u64
+    let pow25: i64 = 33554432i64
+    let solver: AutocraftSolver = AutocraftSolver.new(512u32)
+
+    let p_ok: CraftPlan = AutocraftSolver.plan(solver, idx, tags, [(raw, pow25)], target, 1i64)
+    assert p_ok.ok
+    assert p_ok.err_code == CRAFT_OK
+    assert p_ok.nodes_visited < 256u32
+    assert CraftPlan.step_count(p_ok) == 75u32
+    assert CraftPlan.reserved_of(p_ok, raw) == pow25
+
+    // Replay the coalesced 75-step diamond plan to completion.
+    let task: CraftTask = CraftTask.from_plan(p_ok, target, 1i64)
+    assert CraftTask.start(mut task)
+    let disp: Vec<(u64, i64)> = Vec.new<(u64, i64)>()
+    let _: u32 = CraftTask.step(mut task, idx, mut disp)
+    assert task.state == TaskState.Completed
+    let outs: Vec<(u64, i64)> = CraftTask.take_outputs(mut task)
+    assert find_item_count(outs.view_of(), target) == 1i64
+
+    // Partial intermediate stock at tier 10: demand[10] = 2^15 = 32768, take 5 -> 32763 * 2^10 raw.
+    let mid10: u64 = 10u64 * 3u64
+    let need_raw_mid: i64 = (32768i64 - 5i64) * 1024i64
+    let p_mid: CraftPlan = AutocraftSolver.plan(
+        solver, idx, tags, [(raw, need_raw_mid), (mid10, 5i64)], target, 1i64,
+    )
+    assert p_mid.ok
+    assert CraftPlan.reserved_of(p_mid, mid10) == 5i64
+    assert CraftPlan.reserved_of(p_mid, raw) == need_raw_mid
+
+    // Missing preview on 25-tier AND-diamond with zero raw succeeds in O(V + E).
+    let p_miss: CraftPlan = AutocraftSolver.plan(solver, idx, tags, [], target, 1i64)
+    assert !p_miss.ok
+    assert p_miss.err_code == CRAFT_ERR_MISSING
+    assert p_miss.nodes_visited < 256u32
+    assert CraftPlan.missing_of(p_miss, raw) == pow25
+
+    // 64-tier AND-diamond overflows i64::MAX cleanly in O(V + E).
+    let ov_idx: RecipeIndex = RecipeIndex.new()
+    rid = 1u32
+    k = 1u64
+    while k <= 64u64 {
+        let prev: u64 = (k - 1u64) * 3u64
+        let left: u64 = prev + 1u64
+        let right: u64 = prev + 2u64
+        let node: u64 = prev + 3u64
+        let _: u32 = RecipeIndex.add_simple(
+            mut ov_idx, rid, RecipeKind.Shaped, [Ingredient.item(prev, 1i64)], [Output.guaranteed(left, 1i64)], "ol",
+        )
+        rid += 1u32
+        let _: u32 = RecipeIndex.add_simple(
+            mut ov_idx, rid, RecipeKind.Shaped, [Ingredient.item(prev, 1i64)], [Output.guaranteed(right, 1i64)], "or",
+        )
+        rid += 1u32
+        let _: u32 = RecipeIndex.add_simple(
+            mut ov_idx, rid, RecipeKind.Shaped,
+            [Ingredient.item(left, 1i64), Ingredient.item(right, 1i64)],
+            [Output.guaranteed(node, 1i64)], "on",
+        )
+        rid += 1u32
+        k += 1u64
+    }
+    RecipeIndex.build(mut ov_idx)
+    let p_ov: CraftPlan = AutocraftSolver.plan(AutocraftSolver.new(1024u32), ov_idx, tags, [(0u64, I64_MAX)], 64u64 * 3u64, 1i64)
+    assert !p_ov.ok
+    assert p_ov.err_code == CRAFT_ERR_OVERFLOW
+    assert p_ov.nodes_visited < 512u32
+
+    // 30-tier unsatisfiable OR-diamond: two alternate paths at every tier sharing node[k-1].
+    let or_idx: RecipeIndex = RecipeIndex.new()
+    rid = 1u32
+    k = 1u64
+    while k <= 30u64 {
+        let prev: u64 = (k - 1u64) * 3u64
+        let left: u64 = prev + 1u64
+        let right: u64 = prev + 2u64
+        let node: u64 = prev + 3u64
+        let _: u32 = RecipeIndex.add_simple(
+            mut or_idx, rid, RecipeKind.Shaped, [Ingredient.item(prev, 1i64)], [Output.guaranteed(left, 1i64)], "al",
+        )
+        rid += 1u32
+        let _: u32 = RecipeIndex.add_simple(
+            mut or_idx, rid, RecipeKind.Shaped, [Ingredient.item(prev, 1i64)], [Output.guaranteed(right, 1i64)], "ar",
+        )
+        rid += 1u32
+        let _: u32 = RecipeIndex.add_simple(
+            mut or_idx, rid, RecipeKind.Shaped, [Ingredient.item(left, 1i64)], [Output.guaranteed(node, 1i64)], "an1",
+        )
+        rid += 1u32
+        let _: u32 = RecipeIndex.add_simple(
+            mut or_idx, rid, RecipeKind.Shaped, [Ingredient.item(right, 1i64)], [Output.guaranteed(node, 1i64)], "an2",
+        )
+        rid += 1u32
+        k += 1u64
+    }
+    RecipeIndex.build(mut or_idx)
+    let p_or: CraftPlan = AutocraftSolver.plan(AutocraftSolver.new(2048u32), or_idx, tags, [], 30u64 * 3u64, 1i64)
+    assert !p_or.ok
+    assert p_or.err_code == CRAFT_ERR_MISSING
+    assert p_or.nodes_visited < 1500u32
+    assert CraftPlan.missing_of(p_or, 0u64) == 1i64
+
+    // Tight budget cap aborts cleanly.
+    let p_cap: CraftPlan = AutocraftSolver.plan(AutocraftSolver.new(10u32), or_idx, tags, [], 30u64 * 3u64, 1i64)
+    assert !p_cap.ok
+    assert p_cap.err_code == CRAFT_ERR_BUDGET
+    assert p_cap.nodes_visited == 10u32
+}
+
+test "autocraft_hardening_cycles_preview_and_overflow" {
+    let tags: TagStore = TagStore.new()
+    let t_wood: u64 = 500u64
+    let t_cyc: u64 = 501u64
+    let oak: u64 = 10u64
+    let log: u64 = 11u64
+    let item_a: u64 = 20u64
+    let item_b: u64 = 21u64
+    let item_c: u64 = 22u64
+    let item_self: u64 = 23u64
+    let cat_x: u64 = 30u64
+    let item_y: u64 = 31u64
+    let item_z: u64 = 32u64
+    let item_big: u64 = 40u64
+    let item_meta: u64 = 41u64
+    let item_neg_only: u64 = 50u64
+    let item_neg_alt: u64 = 51u64
+    let raw: u64 = 1u64
+
+    TagStore.add_member(mut tags, t_wood, oak)
+    TagStore.add_member(mut tags, t_cyc, item_a)
+    TagStore.add_member(mut tags, t_cyc, item_b)
+    TagStore.build(mut tags)
+
+    let idx: RecipeIndex = RecipeIndex.new()
+    // Self-loop: self -> self.
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 1u32, RecipeKind.Custom, [Ingredient.item(item_self, 1i64)], [Output.guaranteed(item_self, 1i64)], "self",
+    )
+    // Mutual cycle A <-> B (priority 10) plus acyclic fallback C -> A (priority 0).
+    let _: u32 = RecipeIndex.add_recipe(
+        mut idx, 2u32, RecipeKind.Custom, 0u32, 0u32, 0i64, 10i16,
+        [Ingredient.item(item_b, 1i64)], [Output.guaranteed(item_a, 1i64)], "b_to_a",
+    )
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 3u32, RecipeKind.Custom, [Ingredient.item(item_a, 1i64)], [Output.guaranteed(item_b, 1i64)], "a_to_b",
+    )
+    let _: u32 = RecipeIndex.add_recipe(
+        mut idx, 4u32, RecipeKind.Custom, 0u32, 0u32, 0i64, 0i16,
+        [Ingredient.item(item_c, 1i64)], [Output.guaranteed(item_a, 1i64)], "c_to_a",
+    )
+    // Catalyst release_unlocks overflow: make cat_x (10), then make item_y producing I64_MAX of cat_x.
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 5u32, RecipeKind.Custom, [Ingredient.item(raw, 1i64)], [Output.guaranteed(cat_x, 10i64)], "mk_cat",
+    )
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 6u32, RecipeKind.Custom, [Ingredient.item(raw, 1i64)],
+        [Output.guaranteed(item_y, 1i64), Output.guaranteed(cat_x, I64_MAX)], "mk_y_byprod",
+    )
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 7u32, RecipeKind.Custom,
+        [Ingredient.catalyst(cat_x, 10i64), Ingredient.item(item_y, 1i64)],
+        [Output.guaranteed(item_z, 1i64)], "mk_z",
+    )
+    // emit_step_inputs overflow via direct + tag resolving to same key `oak`.
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 8u32, RecipeKind.Shapeless, [Ingredient.item(log, 1i64)], [Output.guaranteed(oak, 1i64)], "mk_oak",
+    )
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 9u32, RecipeKind.Custom,
+        [Ingredient.item(oak, I64_MAX - 5i64), Ingredient.tag(t_wood, 10i64)],
+        [Output.guaranteed(item_big, 1i64)], "mk_big",
+    )
+    // emit_step_inputs overflow via differing match_meta flags on the same key.
+    let ing_m_false: Ingredient = Ingredient.item(oak, I64_MAX - 5i64)
+    let ing_m_true: Ingredient = Ingredient {
+        key_or_tag: oak, is_tag: false, match_meta: true, reusable: false, count: 10i64,
+    }
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 10u32, RecipeKind.Custom,
+        [ing_m_false, ing_m_true], [Output.guaranteed(item_meta, 1i64)], "mk_meta",
+    )
+    // Negative ingredient count recipes.
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 11u32, RecipeKind.Custom,
+        [Ingredient.item(raw, -5i64)], [Output.guaranteed(item_neg_only, 1i64)], "neg_only",
+    )
+    let _: u32 = RecipeIndex.add_recipe(
+        mut idx, 12u32, RecipeKind.Custom, 0u32, 0u32, 0i64, 10i16,
+        [Ingredient.item(raw, -5i64)], [Output.guaranteed(item_neg_alt, 1i64)], "neg_hi",
+    )
+    let _: u32 = RecipeIndex.add_recipe(
+        mut idx, 13u32, RecipeKind.Custom, 0u32, 0u32, 0i64, 0i16,
+        [Ingredient.item(raw, 2i64)], [Output.guaranteed(item_neg_alt, 1i64)], "pos_lo",
+    )
+    // Output ceiling-division overflow: 1 raw -> 4 item_c (request I64_MAX -> 4 * ceil_div > I64_MAX).
+    let item_quad: u64 = 60u64
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 14u32, RecipeKind.Shapeless,
+        [Ingredient.item(raw, 1i64)], [Output.guaranteed(item_quad, 4i64)], "quad",
+    )
+    RecipeIndex.build(mut idx)
+
+    let solver: AutocraftSolver = AutocraftSolver.default()
+
+    // Partial stock + self-loop must NOT double-count already reserved stock.
+    let p_self: CraftPlan = AutocraftSolver.plan(solver, idx, tags, [(item_self, 3i64)], item_self, 5i64)
+    assert !p_self.ok
+    assert p_self.err_code == CRAFT_ERR_CYCLE
+    assert CraftPlan.reserved_of(p_self, item_self) == 3i64
+    assert CraftPlan.missing_of(p_self, item_self) == 2i64
+
+    let p_self_fresh: CraftPlan = AutocraftSolver.plan_craft(solver, idx, tags, [(item_self, 3i64)], item_self, 5i64)
+    assert !p_self_fresh.ok
+    assert p_self_fresh.err_code == CRAFT_ERR_CYCLE
+    assert CraftPlan.reserved_of(p_self_fresh, item_self) == 0i64
+    assert CraftPlan.missing_of(p_self_fresh, item_self) == 5i64
+
+    // Cyclic higher-priority recipe must defer to acyclic lower-priority recipe in preview.
+    let p_acyc: CraftPlan = AutocraftSolver.plan(solver, idx, tags, [], item_a, 1i64)
+    assert !p_acyc.ok
+    assert p_acyc.err_code == CRAFT_ERR_MISSING
+    assert CraftPlan.missing_of(p_acyc, item_c) == 1i64
+    assert CraftPlan.missing_of(p_acyc, item_b) == 0i64
+
+    // Tag fallback preview selects inactive member `item_b` instead of active ancestor `item_a`.
+    let tidx: RecipeIndex = RecipeIndex.new()
+    let _: u32 = RecipeIndex.add_simple(
+        mut tidx, 1u32, RecipeKind.Custom, [Ingredient.tag(t_cyc, 1i64)], [Output.guaranteed(item_a, 1i64)], "tag_to_a",
+    )
+    let _: u32 = RecipeIndex.add_simple(
+        mut tidx, 2u32, RecipeKind.Custom, [Ingredient.item(item_a, 1i64)], [Output.guaranteed(item_b, 1i64)], "a_to_b",
+    )
+    RecipeIndex.build(mut tidx)
+    let p_tcyc: CraftPlan = AutocraftSolver.plan(solver, tidx, tags, [], item_a, 1i64)
+    assert !p_tcyc.ok
+    assert p_tcyc.err_code == CRAFT_ERR_CYCLE
+    assert CraftPlan.missing_of(p_tcyc, item_b) == 1i64
+    assert CraftPlan.missing_of(p_tcyc, item_a) == 0i64
+
+    // release_unlocks overflow aborts cleanly with CRAFT_ERR_OVERFLOW.
+    let p_rel: CraftPlan = AutocraftSolver.plan(solver, idx, tags, [(raw, 2i64)], item_z, 1i64)
+    assert !p_rel.ok
+    assert p_rel.err_code == CRAFT_ERR_OVERFLOW
+
+    // emit_step_inputs overflow (direct + tag, and split match_meta) aborts cleanly.
+    let p_big: CraftPlan = AutocraftSolver.plan(solver, idx, tags, [(oak, I64_MAX), (log, 5i64)], item_big, 1i64)
+    assert !p_big.ok
+    assert p_big.err_code == CRAFT_ERR_OVERFLOW
+
+    let p_meta: CraftPlan = AutocraftSolver.plan(solver, idx, tags, [(oak, I64_MAX), (log, 5i64)], item_meta, 1i64)
+    assert !p_meta.ok
+    assert p_meta.err_code == CRAFT_ERR_OVERFLOW
+
+    // Output ceil-div overflow aborts cleanly.
+    let p_quad: CraftPlan = AutocraftSolver.plan(solver, idx, tags, [(raw, I64_MAX)], item_quad, I64_MAX)
+    assert !p_quad.ok
+    assert p_quad.err_code == CRAFT_ERR_OVERFLOW
+
+    // Duplicate available keys summing past I64_MAX abort cleanly; negative stock is ignored.
+    let p_dup_ov: CraftPlan = AutocraftSolver.plan(
+        solver, idx, tags, [(raw, I64_MAX), (raw, 1i64)], item_quad, 1i64,
+    )
+    assert !p_dup_ov.ok && p_dup_ov.err_code == CRAFT_ERR_OVERFLOW
+    let p_neg_avail: CraftPlan = AutocraftSolver.plan(
+        solver, idx, tags, [(raw, -100i64), (raw, TEST_I64_MIN)], item_quad, 1i64,
+    )
+    assert !p_neg_avail.ok && p_neg_avail.err_code == CRAFT_ERR_MISSING
+
+    // Negative / I64_MIN / zero request and zero budget.
+    let p_imin: CraftPlan = AutocraftSolver.plan(solver, idx, tags, [], raw, TEST_I64_MIN)
+    assert !p_imin.ok && p_imin.err_code == CRAFT_ERR_INVALID
+    let zero_solver: AutocraftSolver = AutocraftSolver.new(0u32)
+    let p_z0: CraftPlan = AutocraftSolver.plan(zero_solver, idx, tags, [], raw, 0i64)
+    assert p_z0.ok && p_z0.err_code == CRAFT_OK && p_z0.nodes_visited == 0u32
+    let p_z1: CraftPlan = AutocraftSolver.plan(zero_solver, idx, tags, [(raw, 1i64)], raw, 1i64)
+    assert !p_z1.ok && p_z1.err_code == CRAFT_ERR_BUDGET && p_z1.nodes_visited == 0u32
+
+    // Negative ingredient count recipes are skipped cleanly.
+    let p_neg_only: CraftPlan = AutocraftSolver.plan(solver, idx, tags, [], item_neg_only, 1i64)
+    assert !p_neg_only.ok && p_neg_only.err_code == CRAFT_ERR_MISSING
+    assert CraftPlan.missing_of(p_neg_only, item_neg_only) == 1i64
+    let p_neg_alt: CraftPlan = AutocraftSolver.plan(solver, idx, tags, [(raw, 2i64)], item_neg_alt, 1i64)
+    assert p_neg_alt.ok && CraftPlan.reserved_of(p_neg_alt, raw) == 2i64
+
+    // CraftTask.step rejects manually constructed negative step_inputs count.
+    let bad_steps: Vec<CraftStep> = Vec.new<CraftStep>()
+    bad_steps.push(CraftStep {
+        recipe_idx: 0u32, recipe_id: 1u32, output_key: item_self,
+        count: 1i64, is_processing: false, in_off: 0u32, in_len: 1u16,
+    })
+    let bad_ins: Vec<(u64, i64)> = Vec.new<(u64, i64)>()
+    bad_ins.push((raw, -5i64))
+    let bad_plan: CraftPlan = CraftPlan {
+        ok: true, err_code: CRAFT_OK, steps: move bad_steps, step_inputs: move bad_ins,
+        missing: Vec.new<(u64, i64)>(), reserved_base: Vec.new<(u64, i64)>(),
+        total_energy: 0i64, nodes_visited: 0u32,
+    }
+    let bad_task: CraftTask = CraftTask.from_plan(bad_plan, item_self, 1i64)
+    assert CraftTask.start(mut bad_task)
+    let disp: Vec<(u64, i64)> = Vec.new<(u64, i64)>()
+    assert CraftTask.step(mut bad_task, idx, mut disp) == 0u32
+    assert bad_task.state == TaskState.Running
+}
+
+test "autocraft_nested_catalyst_and_remainder_reuse" {
+    let hammer: u64 = 1u64
+    let wrench: u64 = 2u64
+    let iron: u64 = 3u64
+    let plate: u64 = 4u64
+    let gear: u64 = 5u64
+    let scrap: u64 = 6u64
+    let gear_scrap: u64 = 7u64
+    let dual_tool: u64 = 8u64
+    let plate_dual: u64 = 9u64
+    let gear_dual: u64 = 10u64
+    let plate_tag: u64 = 11u64
+    let gear_tag: u64 = 12u64
+    let t_tools: u64 = 900u64
+
+    let tags: TagStore = TagStore.new()
+    TagStore.add_member(mut tags, t_tools, hammer)
+    TagStore.add_member(mut tags, t_tools, wrench)
+    TagStore.build(mut tags)
+
+    let idx: RecipeIndex = RecipeIndex.new()
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 1u32, RecipeKind.Shaped,
+        [Ingredient.catalyst(hammer, 1i64), Ingredient.item(iron, 1i64)],
+        [Output.guaranteed(plate, 1i64)], "plate",
+    )
+    // Catalyst listed BEFORE child item `plate` that also uses `hammer` as catalyst.
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 2u32, RecipeKind.Shaped,
+        [Ingredient.catalyst(hammer, 1i64), Ingredient.item(plate, 1i64)],
+        [Output.guaranteed(gear, 1i64)], "gear",
+    )
+    // Child item `scrap` CONSUMES `hammer`.
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 3u32, RecipeKind.Shapeless,
+        [Ingredient.item(hammer, 1i64)], [Output.guaranteed(scrap, 1i64)], "scrap",
+    )
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 4u32, RecipeKind.Shaped,
+        [Ingredient.catalyst(hammer, 1i64), Ingredient.item(scrap, 1i64)],
+        [Output.guaranteed(gear_scrap, 1i64)], "gear_scrap",
+    )
+    // Two simultaneous catalysts in one recipe (direct + overlapping tag).
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 5u32, RecipeKind.Shaped,
+        [Ingredient.catalyst(hammer, 1i64), Ingredient.tag_catalyst(t_tools, 1i64)],
+        [Output.guaranteed(dual_tool, 1i64)], "dual_tool",
+    )
+    // Child recipe needing 2 simultaneous catalysts under parent holding 1 hammer.
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 6u32, RecipeKind.Shaped,
+        [Ingredient.catalyst(hammer, 1i64), Ingredient.tag_catalyst(t_tools, 1i64)],
+        [Output.guaranteed(plate_dual, 1i64)], "plate_dual",
+    )
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 7u32, RecipeKind.Shaped,
+        [Ingredient.catalyst(hammer, 1i64), Ingredient.item(plate_dual, 1i64)],
+        [Output.guaranteed(gear_dual, 1i64)], "gear_dual",
+    )
+    // Nested tag catalyst reuse.
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 8u32, RecipeKind.Shaped,
+        [Ingredient.tag_catalyst(t_tools, 1i64), Ingredient.item(iron, 1i64)],
+        [Output.guaranteed(plate_tag, 1i64)], "plate_tag",
+    )
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 9u32, RecipeKind.Shaped,
+        [Ingredient.tag_catalyst(t_tools, 1i64), Ingredient.item(plate_tag, 1i64)],
+        [Output.guaranteed(gear_tag, 1i64)], "gear_tag",
+    )
+    RecipeIndex.build(mut idx)
+
+    let solver: AutocraftSolver = AutocraftSolver.default()
+
+    // Single hammer suffices for gear -> plate when both use it as catalyst.
+    let p_gear: CraftPlan = AutocraftSolver.plan(solver, idx, tags, [(hammer, 1i64), (iron, 1i64)], gear, 1i64)
+    assert p_gear.ok
+    assert CraftPlan.reserved_of(p_gear, hammer) == 0i64
+    assert CraftPlan.reserved_of(p_gear, iron) == 1i64
+
+    // Single hammer fails when child consumes it; two hammers succeed and consume 1.
+    let p_gs1: CraftPlan = AutocraftSolver.plan(solver, idx, tags, [(hammer, 1i64)], gear_scrap, 1i64)
+    assert !p_gs1.ok
+    let p_gs2: CraftPlan = AutocraftSolver.plan(solver, idx, tags, [(hammer, 2i64)], gear_scrap, 1i64)
+    assert p_gs2.ok
+    assert CraftPlan.reserved_of(p_gs2, hammer) == 1i64
+
+    // Same-recipe simultaneous catalysts require 2 distinct tool units.
+    assert !AutocraftSolver.plan(solver, idx, tags, [(hammer, 1i64)], dual_tool, 1i64).ok
+    assert AutocraftSolver.plan(solver, idx, tags, [(hammer, 2i64)], dual_tool, 1i64).ok
+    assert AutocraftSolver.plan(solver, idx, tags, [(hammer, 1i64), (wrench, 1i64)], dual_tool, 1i64).ok
+
+    // Child cannot double-borrow the single ancestor-pinned hammer for two simultaneous slots.
+    assert !AutocraftSolver.plan(solver, idx, tags, [(hammer, 1i64)], gear_dual, 1i64).ok
+    assert AutocraftSolver.plan(solver, idx, tags, [(hammer, 1i64), (wrench, 1i64)], gear_dual, 1i64).ok
+
+    // Nested tag catalyst reuses the single pinned hammer.
+    let p_gt: CraftPlan = AutocraftSolver.plan(solver, idx, tags, [(hammer, 1i64), (iron, 1i64)], gear_tag, 1i64)
+    assert p_gt.ok && CraftPlan.reserved_of(p_gt, hammer) == 0i64 && CraftPlan.reserved_of(p_gt, iron) == 1i64
+
+    // Craftable hammer is crafted once and reused across both plate and gear.
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 10u32, RecipeKind.Shaped,
+        [Ingredient.item(iron, 3i64)], [Output.guaranteed(hammer, 1i64)], "mk_hammer",
+    )
+    RecipeIndex.build(mut idx)
+    let p_craft_h: CraftPlan = AutocraftSolver.plan(solver, idx, tags, [(iron, 4i64)], gear, 1i64)
+    assert p_craft_h.ok && CraftPlan.reserved_of(p_craft_h, iron) == 4i64
+}
+
+test "tag_store_cyclic_includes_rebuild_and_budget" {
+    let tags: TagStore = TagStore.new()
+    // Empty store queries before build.
+    let (elo, ehi): (u32, u32) = TagStore.members_range(tags, 0u64)
+    assert elo == 0u32 && ehi == 0u32
+    assert !TagStore.has(tags, 0u64, 0u64)
+
+    // 2-cycle #a -> #b -> #a with edge u64 keys (0 and u64::MAX), plus empty cycle #e1 <-> #e2.
+    let ta: u64 = 0u64
+    let tb: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+    let tc: u64 = 42u64
+    let te1: u64 = 100u64
+    let te2: u64 = 101u64
+    let k_zero: u64 = 0u64
+    let k_max: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+    let k_tail: u64 = 7u64
+
+    TagStore.add_subtag(mut tags, ta, tb)
+    TagStore.add_subtag(mut tags, tb, ta)
+    TagStore.add_subtag(mut tags, tb, ta)
+    TagStore.add_subtag(mut tags, tb, tc)
+    TagStore.add_member(mut tags, ta, k_zero)
+    TagStore.add_member(mut tags, tb, k_max)
+    TagStore.add_member(mut tags, tc, k_tail)
+    TagStore.add_subtag(mut tags, te1, te2)
+    TagStore.add_subtag(mut tags, te2, te1)
+    TagStore.build(mut tags)
+
+    let (alo, ahi): (u32, u32) = TagStore.members_range(tags, ta)
+    assert ahi - alo == 3u32
+    assert TagStore.member_at(tags, alo) == k_zero
+    assert TagStore.member_at(tags, alo + 1u32) == k_tail
+    assert TagStore.member_at(tags, alo + 2u32) == k_max
+    assert TagStore.has(tags, tb, k_zero)
+    assert TagStore.has(tags, tb, k_tail)
+    assert TagStore.has(tags, tb, k_max)
+    let (e1l, e1h): (u32, u32) = TagStore.members_range(tags, te1)
+    assert e1l == e1h
+    assert TagStore.contains_tag(tags, te1) && TagStore.contains_tag(tags, te2)
+
+    // Rebuild after attaching #e1 -> #ta pulls all 3 keys into the empty cycle.
+    TagStore.add_subtag(mut tags, te1, ta)
+    TagStore.build(mut tags)
+    let (e2l, e2h): (u32, u32) = TagStore.members_range(tags, te2)
+    assert e2h - e2l == 3u32
+
+    // Zero-allocation query budget checks across craft lookup entry points.
+    let idx: RecipeIndex = RecipeIndex.new()
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 1u32, RecipeKind.Shaped, [Ingredient.item(k_zero, 1i64)], [Output.guaranteed(k_tail, 1i64)], "z2t",
+    )
+    RecipeIndex.build(mut idx)
+    let emc: EmcSolver = EmcSolver.new()
+    EmcSolver.set_base_value(mut emc, k_zero, 16i64)
+    let _: u32 = EmcSolver.solve(mut emc, idx, 8u32)
+    let plan: CraftPlan = AutocraftSolver.plan(AutocraftSolver.default(), idx, tags, [(k_zero, 2i64)], k_tail, 1i64)
+    let tag_out: Vec<u64> = Vec.with_capacity<u64>(16u64)
+    let acc: u64 = zero_alloc_craft_lookups(tags, idx, emc, plan, ta, k_tail, mut tag_out)
+    assert acc > 0u64
+}
+
+test "autocraft_seeded_marrow_property_250_cases" {
+    let seed: u64 = MARROW_SEED
+    let ok_cases: u64 = 0u64
+    let fail_cases: u64 = 0u64
+    let c: u64 = 0u64
+    while c < 250u64 {
+        let n_items: u64 = 5u64 + rng_range(mut seed, 8u64)
+        let n_tags: u64 = 3u64
+        let t_base: u64 = 1000u64
+        let tags: TagStore = TagStore.new()
+        let ti: u64 = 0u64
+        while ti < n_tags {
+            let tid: u64 = t_base + ti
+            TagStore.add_tag(mut tags, tid)
+            let mc: u64 = rng_range(mut seed, 4u64)
+            let m: u64 = 0u64
+            while m < mc {
+                TagStore.add_member(mut tags, tid, rng_range(mut seed, n_items))
+                m += 1u64
+            }
+            if rng_range(mut seed, 3u64) == 0u64 {
+                TagStore.add_subtag(mut tags, tid, t_base + rng_range(mut seed, n_tags))
+            }
+            ti += 1u64
+        }
+        TagStore.build(mut tags)
+
+        let idx: RecipeIndex = RecipeIndex.new()
+        let n_rec: u64 = 4u64 + rng_range(mut seed, 10u64)
+        let ri: u64 = 0u64
+        while ri < n_rec {
+            let n_in: u64 = 1u64 + rng_range(mut seed, 3u64)
+            let ins: Vec<Ingredient> = Vec.with_capacity<Ingredient>(n_in)
+            let ii: u64 = 0u64
+            while ii < n_in {
+                let is_t: bool = rng_range(mut seed, 4u64) == 0u64
+                let is_r: bool = rng_range(mut seed, 4u64) == 0u64
+                let kot: u64 = if is_t { t_base + rng_range(mut seed, n_tags) } else { rng_range(mut seed, n_items) }
+                let cnt: i64 = (1u64 + rng_range(mut seed, 3u64)).to_i64()
+                ins.push(Ingredient { key_or_tag: kot, is_tag: is_t, match_meta: false, reusable: is_r, count: cnt })
+                ii += 1u64
+            }
+            let n_out: u64 = 1u64 + rng_range(mut seed, 2u64)
+            let outs: Vec<Output> = Vec.with_capacity<Output>(n_out)
+            let oi: u64 = 0u64
+            while oi < n_out {
+                let ok_key: u64 = rng_range(mut seed, n_items)
+                let ocnt: i64 = (1u64 + rng_range(mut seed, 3u64)).to_i64()
+                let bps: u16 = if oi == 0u64 || rng_range(mut seed, 2u64) == 0u64 { CHANCE_FULL_BPS } else { 5000u16 }
+                outs.push(Output.chance(ok_key, ocnt, bps))
+                oi += 1u64
+            }
+            let prio: i16 = (rng_range(mut seed, 5u64).to_i64() - 2i64).to_i16()
+            let _: u32 = RecipeIndex.add_recipe(
+                mut idx, (ri + 1u64).to_u32(), RecipeKind.Shaped, 0u32, 0u32, 5i64, prio,
+                ins.view_of(), outs.view_of(), "r_${ri}",
+            )
+            ri += 1u64
+        }
+        RecipeIndex.build(mut idx)
+
+        let avail_arr: Vec<i64> = Vec.filled<i64>(n_items, 0i64)
+        let avail_vec: Vec<(u64, i64)> = Vec.new<(u64, i64)>()
+        let ai: u64 = 0u64
+        while ai < n_items {
+            let v: i64 = rng_range(mut seed, 6u64).to_i64()
+            avail_arr[ai] = v
+            if v > 0i64 {
+                avail_vec.push((ai, v))
+            }
+            ai += 1u64
+        }
+
+        let target: u64 = rng_range(mut seed, n_items)
+        let want: i64 = (rng_range(mut seed, 5u64).to_i64()) - 1i64
+        let budget: u32 = (16u64 + rng_range(mut seed, 1024u64)).to_u32()
+        let solver: AutocraftSolver = AutocraftSolver.new(budget)
+        let plan: CraftPlan = if rng_range(mut seed, 2u64) == 0u64 {
+            AutocraftSolver.plan(solver, idx, tags, avail_vec.view_of(), target, want)
+        } else {
+            AutocraftSolver.plan_craft(solver, idx, tags, avail_vec.view_of(), target, want)
+        }
+
+        assert plan.nodes_visited <= budget
+        assert plan.total_energy >= 0i64
+        let pi: u64 = 0u64
+        while pi < plan.reserved_base.len() {
+            let rk: u64 = plan.reserved_base[pi].0
+            let rv: i64 = plan.reserved_base[pi].1
+            assert rv > 0i64 && rk < n_items && rv <= avail_arr[rk]
+            if pi > 0u64 {
+                assert plan.reserved_base[pi - 1u64].0 < rk
+            }
+            pi += 1u64
+        }
+        pi = 0u64
+        while pi < plan.missing.len() {
+            assert plan.missing[pi].1 > 0i64
+            if pi > 0u64 {
+                assert plan.missing[pi - 1u64].0 < plan.missing[pi].0
+            }
+            pi += 1u64
+        }
+
+        if want < 0i64 {
+            assert !plan.ok && plan.err_code == CRAFT_ERR_INVALID
+            fail_cases += 1u64
+        } else if want == 0i64 {
+            assert plan.ok && plan.err_code == CRAFT_OK && CraftPlan.step_count(plan) == 0u32
+            ok_cases += 1u64
+        } else if plan.ok {
+            ok_cases += 1u64
+            assert plan.err_code == CRAFT_OK && plan.missing.len() == 0u64
+            let task: CraftTask = CraftTask.from_plan(plan, target, want)
+            assert CraftTask.start(mut task)
+            let disp: Vec<(u64, i64)> = Vec.new<(u64, i64)>()
+            let _: u32 = CraftTask.step(mut task, idx, mut disp)
+            assert task.state == TaskState.Completed
+            assert CraftTask.buffer_of(task, target) >= want
+        } else {
+            fail_cases += 1u64
+            assert plan.err_code != CRAFT_OK
+        }
+        c += 1u64
+    }
+    assert ok_cases > 0u64 && fail_cases > 0u64
+}
