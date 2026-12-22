@@ -16,6 +16,10 @@ import java.util.concurrent.atomic.AtomicLong;
 public final class MarrowBridge {
     public static final int OUT_CANCEL_EVENT = 1 << 0;
     public static final int OUT_CANCEL_INTERACT = 1 << 11;
+    /** Canonical hook bit mirroring {@code HostAbi.HOOK_COMBAT_DAMAGE}. */
+    public static final long HOOK_COMBAT_DAMAGE_BIT = 1L << 34;
+    /** Canonical hook bit mirroring {@code HostAbi.HOOK_COMMAND_EXEC}. */
+    public static final long HOOK_COMMAND_EXEC_BIT = 1L << 39;
 
     private static final long MAX_LOGGED_ERRORS = 16L;
     private static final double[] FULL_CUBE = { 0d, 0d, 0d, 16d, 16d, 16d };
@@ -52,6 +56,7 @@ public final class MarrowBridge {
     public static volatile int fogOverrideRgba;
     public static volatile boolean hasRenderLayers;
     public static volatile boolean suppressVanillaClouds = false;
+    private static volatile boolean shaderDisableOldLighting = false;
     public static volatile boolean gbufferInterceptActive = false;
     /** True when the patched client swaps programs around draw calls instead of inside {@code _glUseProgram}. */
     public static volatile boolean gbufferDrawScopedSwap = false;
@@ -112,6 +117,14 @@ public final class MarrowBridge {
         void onPlayerLeave(Object player);
         void onNetC2S(Object packet);
 
+        /** Receives a client-to-server custom payload alongside its network handler. */
+        default void onCustomPayloadC2sWithHandler(Object handler, Object packet) {
+            onNetC2S(packet);
+        }
+
+        /** Receives a Minecraft 1.7.10 server-to-client custom payload alongside its network handler. */
+        default void onCustomPayloadS2c17(Object handler, Object packet) {}
+
         default int onBlockEvent(int kind, Object a, Object b, Object c, Object d, int tag) {
             return 0;
         }
@@ -122,6 +135,28 @@ public final class MarrowBridge {
         default void onScreenOverlay(Object screen, Object gfx, int mx, int my, float pt, int tag) {}
         default void onRegisterContent(int tag) {}
         default void onCommandExec(Object source, String cmd, int tag) {}
+
+        /**
+         * Dispatches a command execution and returns {@code true} when a handler vetoes or consumes it.
+         * Defaults to forwarding to {@link #onCommandExec(Object, String, int)} with {@code tag == 0}.
+         */
+        default boolean onCommandExecVeto(Object source, String command) {
+            onCommandExec(source, command, 0);
+            return false;
+        }
+
+        /** Dispatches a living-entity damage event and returns {@code true} to cancel it. */
+        default boolean onCombatDamage(Object victim, Object damageSource, float amount) {
+            return false;
+        }
+
+        /**
+         * Dispatches a server-level living-entity damage event and returns {@code true} to cancel it.
+         * Defaults to forwarding to {@link #onCombatDamage(Object, Object, float)}.
+         */
+        default boolean onCombatDamageServer(Object victim, Object serverLevel, Object damageSource, float amount) {
+            return onCombatDamage(victim, damageSource, amount);
+        }
 
         default byte[] queryAsset(long pathHash) {
             return null;
@@ -387,6 +422,16 @@ public final class MarrowBridge {
     /** Returns {@code true} when an active shader pack suppresses vanilla cloud rendering. */
     public static boolean shouldSkipVanillaClouds() {
         return suppressVanillaClouds;
+    }
+
+    /** Sets whether an active shader pack disables vanilla directional block shading. */
+    public static void setShaderDisableOldLighting(boolean disable) {
+        shaderDisableOldLighting = disable;
+    }
+
+    /** Returns {@code true} when an active shader pack disables vanilla directional block shading. */
+    public static boolean isShaderDisableOldLighting() {
+        return shaderDisableOldLighting;
     }
 
     private static boolean isGbufferCleanupPendingLocked() {
@@ -2406,6 +2451,32 @@ public final class MarrowBridge {
         }
     }
 
+    /** Forwards a client-to-server custom payload and its handler when a {@link Dispatcher} is attached. */
+    public static void onCustomPayloadC2sWithHandler(Object handler, Object packet) {
+        Dispatcher d = dispatcher;
+        if (d == null) {
+            return;
+        }
+        try {
+            d.onCustomPayloadC2sWithHandler(handler, packet);
+        } catch (Throwable t) {
+            reportErrorAndRethrowFatal("onCustomPayloadC2sWithHandler", t);
+        }
+    }
+
+    /** Forwards a Minecraft 1.7.10 server-to-client custom payload and its handler when attached. */
+    public static void onCustomPayloadS2c17(Object handler, Object packet) {
+        Dispatcher d = dispatcher;
+        if (d == null) {
+            return;
+        }
+        try {
+            d.onCustomPayloadS2c17(handler, packet);
+        } catch (Throwable t) {
+            reportErrorAndRethrowFatal("onCustomPayloadS2c17", t);
+        }
+    }
+
     public static int onBlockEvent(int kind, Object a, Object b, Object c, Object d0, int tag) {
         long bit = kind == 6 ? (1L << 20) : kind == 5 ? (1L << 21) : (1L << 22);
         if ((activeHooksMask & bit) == 0L) {
@@ -2542,6 +2613,66 @@ public final class MarrowBridge {
             } catch (Throwable t) {
                 reportError("onCommandExec", t);
             }
+        }
+    }
+
+    /**
+     * Dispatches a command execution veto check when {@link #HOOK_COMMAND_EXEC_BIT} is active and a
+     * {@link Dispatcher} is attached. Returns {@code false} when inactive, unattached, or on error.
+     */
+    public static boolean onCommandExecVeto(Object source, String command) {
+        if ((activeHooksMask & HOOK_COMMAND_EXEC_BIT) == 0L) {
+            return false;
+        }
+        Dispatcher d = dispatcher;
+        if (d == null) {
+            return false;
+        }
+        try {
+            return d.onCommandExecVeto(source, command);
+        } catch (Throwable t) {
+            reportErrorAndRethrowFatal("onCommandExecVeto", t);
+            return false;
+        }
+    }
+
+    /**
+     * Dispatches a living-entity damage veto check when {@link #HOOK_COMBAT_DAMAGE_BIT} is active
+     * and a {@link Dispatcher} is attached. Exits on a single volatile read when inactive.
+     */
+    public static boolean onCombatDamage(Object victim, Object damageSource, float amount) {
+        if ((activeHooksMask & HOOK_COMBAT_DAMAGE_BIT) == 0L) {
+            return false;
+        }
+        Dispatcher d = dispatcher;
+        if (d == null) {
+            return false;
+        }
+        try {
+            return d.onCombatDamage(victim, damageSource, amount);
+        } catch (Throwable t) {
+            reportErrorAndRethrowFatal("onCombatDamage", t);
+            return false;
+        }
+    }
+
+    /**
+     * Dispatches a server-level living-entity damage veto check when {@link #HOOK_COMBAT_DAMAGE_BIT}
+     * is active and a {@link Dispatcher} is attached. Exits on a single volatile read when inactive.
+     */
+    public static boolean onCombatDamageServer(Object victim, Object serverLevel, Object damageSource, float amount) {
+        if ((activeHooksMask & HOOK_COMBAT_DAMAGE_BIT) == 0L) {
+            return false;
+        }
+        Dispatcher d = dispatcher;
+        if (d == null) {
+            return false;
+        }
+        try {
+            return d.onCombatDamageServer(victim, serverLevel, damageSource, amount);
+        } catch (Throwable t) {
+            reportErrorAndRethrowFatal("onCombatDamageServer", t);
+            return false;
         }
     }
 
@@ -2906,6 +3037,16 @@ public final class MarrowBridge {
     public static float blendFog(float base, int rgba, int shift) {
         float a = (rgba & 0xFF) / 255f;
         return (Float.isFinite(base) ? base : 0f) * (1f - a) + (((rgba >>> shift) & 0xFF) / 255f) * a;
+    }
+
+    private static void reportErrorAndRethrowFatal(String hook, Throwable t) {
+        reportError(hook, t);
+        if (t instanceof VirtualMachineError) {
+            throw (VirtualMachineError) t;
+        }
+        if (t instanceof ThreadDeath) {
+            throw (ThreadDeath) t;
+        }
     }
 
     private static void reportError(String hook, Throwable t) {
