@@ -226,7 +226,7 @@ printf 'Manifest-Version: 1.0\nMulti-Release: true\nPremain-Class: com.marrow.ho
 "$JAR" --create --file "$AGENT_JAR" --manifest "$MANIFEST" -C "$AGENT_CLASSES" .
 "$JAR" --validate --file "$AGENT_JAR"
 
-# 5. Compile all 39 hostcore test suites (--release 8).
+# 5. Compile all 40 hostcore test suites (--release 8).
 TEST_SRC=()
 find "$SRC_DIR/test" -name '*.java' | sort > "$SRC_LIST_TMP"
 while IFS= read -r f; do TEST_SRC+=("$f"); done < "$SRC_LIST_TMP"
@@ -241,6 +241,7 @@ SUITES=(
     "com.marrow.hostcore.McComponentSerializersTest"
     "com.marrow.hostcore.ProxyHelpersTest"
     "com.marrow.hostcore.ProxyFactoryTest"
+    "com.marrow.hostcore.ProxyEntityFactoryTest"
     "com.marrow.hostcore.InputDpiSyncTest"
     "com.marrow.hostcore.VesselAotRuntimeTest"
     "com.marrow.hostcore.VesselRuntimeTest"
@@ -311,7 +312,7 @@ else
     echo "[build-core] Blood not found; CrossLangWireTest will skip Blood dump"
 fi
 
-# 6. Run all 39 test suites on JDK 25 (default FFM) plus forced JNI checks and --self-test.
+# 6. Run all 40 test suites on JDK 25 (default FFM) plus forced JNI checks and --self-test.
 TEST_CP="$BRIDGE_JAR:$AGENT_JAR:$TEST_CLASSES"
 for suite in "${SUITES[@]}"; do
     if [ "$suite" = "com.marrow.hostcore.CrossLangWireTest" ]; then
@@ -325,7 +326,7 @@ for suite in "com.marrow.hostcore.HostCoreRingTest" "com.marrow.hostcore.HostCor
 done
 "$JAVA" --enable-native-access=ALL-UNNAMED -jar "$AGENT_JAR" --self-test
 
-# 7. Run all 39 test suites and --self-test on JRE 8 if available.
+# 7. Run all 40 test suites and --self-test on JRE 8 if available.
 if JAVA8="$(find_java8_bin)"; then
     echo "[build-core] JRE 8: $JAVA8"
     for suite in "${SUITES[@]}"; do
