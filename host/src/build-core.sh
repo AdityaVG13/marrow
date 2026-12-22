@@ -28,6 +28,8 @@ find_jdk25_bin() {
         candidates+=(
             "$HOME/Library/Application Support/PrismLauncher/java/java-runtime-epsilon/bin"
             "$HOME/Library/Application Support/PrismLauncher/java/java-runtime-epsilon/java.bundle/Contents/Home/bin"
+            "/opt/homebrew/opt/openjdk@25/bin"
+            "/usr/local/opt/openjdk@25/bin"
         )
         if [ -x /usr/libexec/java_home ]; then
             local mac25
@@ -193,21 +195,28 @@ MANIFEST="$BUILD_DIR/core-MANIFEST.MF"
 rm -rf "$BRIDGE_CLASSES" "$AGENT_CLASSES" "$TEST_CLASSES" "$BRIDGE_JAR" "$AGENT_JAR" "$MANIFEST"
 mkdir -p "$BRIDGE_CLASSES" "$AGENT25_CLASSES" "$TEST_CLASSES"
 
+SRC_LIST_DIR="${TMPDIR:-/tmp}"
+SRC_LIST_TMP="$(mktemp "${SRC_LIST_DIR%/}/marrow-build-core.XXXXXX")"
+trap 'rm -f "$SRC_LIST_TMP"' EXIT
+
 # 1. Compile marrow-bridge-core.jar (--release 8, java.base only).
 BRIDGE_SRC=()
-while IFS= read -r f; do BRIDGE_SRC+=("$f"); done < <(find "$SRC_DIR/bridge" -name '*.java' | sort)
+find "$SRC_DIR/bridge" -name '*.java' | sort > "$SRC_LIST_TMP"
+while IFS= read -r f; do BRIDGE_SRC+=("$f"); done < "$SRC_LIST_TMP"
 "$JAVAC" --release 8 -Xlint:all,-options -Werror -d "$BRIDGE_CLASSES" "${BRIDGE_SRC[@]}"
 "$JAR" --create --file "$BRIDGE_JAR" -C "$BRIDGE_CLASSES" .
 "$JAR" --validate --file "$BRIDGE_JAR"
 
 # 2. Compile base hostcore classes (--release 8).
 MAIN8_SRC=()
-while IFS= read -r f; do MAIN8_SRC+=("$f"); done < <(find "$SRC_DIR/main/java" -name '*.java' | sort)
+find "$SRC_DIR/main/java" -name '*.java' | sort > "$SRC_LIST_TMP"
+while IFS= read -r f; do MAIN8_SRC+=("$f"); done < "$SRC_LIST_TMP"
 "$JAVAC" --release 8 -Xlint:all,-options -Werror -cp "$BRIDGE_JAR" -d "$AGENT_CLASSES" "${MAIN8_SRC[@]}"
 
 # 3. Compile Java 25 FFM overlay into META-INF/versions/25 (--release 25).
 MAIN25_SRC=()
-while IFS= read -r f; do MAIN25_SRC+=("$f"); done < <(find "$SRC_DIR/main/java25" -name '*.java' | sort)
+find "$SRC_DIR/main/java25" -name '*.java' | sort > "$SRC_LIST_TMP"
+while IFS= read -r f; do MAIN25_SRC+=("$f"); done < "$SRC_LIST_TMP"
 "$JAVAC" --release 25 -Xlint:all -Werror -cp "$BRIDGE_JAR:$AGENT_CLASSES" -d "$AGENT25_CLASSES" "${MAIN25_SRC[@]}"
 
 # 4. Package multi-release marrow-agent-core.jar and validate it.
@@ -218,7 +227,8 @@ printf 'Manifest-Version: 1.0\nMulti-Release: true\nPremain-Class: com.marrow.ho
 
 # 5. Compile all 26 hostcore test suites (--release 8).
 TEST_SRC=()
-while IFS= read -r f; do TEST_SRC+=("$f"); done < <(find "$SRC_DIR/test" -name '*.java' | sort)
+find "$SRC_DIR/test" -name '*.java' | sort > "$SRC_LIST_TMP"
+while IFS= read -r f; do TEST_SRC+=("$f"); done < "$SRC_LIST_TMP"
 "$JAVAC" --release 8 -Xlint:all,-options -Werror -cp "$BRIDGE_JAR:$AGENT_JAR" -d "$TEST_CLASSES" "${TEST_SRC[@]}"
 
 SUITES=(
