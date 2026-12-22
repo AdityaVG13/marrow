@@ -96,6 +96,7 @@ public final class ProxyFactoryTest {
             testEnumCacheScopedByClassLoader();
             testClientRenderLayers(verifier);
             testDefaultBlockStateRegistration(verifier);
+            testAxisPlacementFromClickedFace();
         } finally {
             resetAll();
         }
@@ -2551,6 +2552,237 @@ public final class ProxyFactoryTest {
                 "1.7.10 applyDefaultBlockState is a clean no-op");
         eq(0, ProxyBlockFactory.onBlockPlaced17(201, null, 0, 0, 0, 1, 0f, 0f, 0f, 0),
                 "1.7.10 onBlockPlaced17 preserves metadata 0 for STATE_AXIS");
+    }
+
+    private static void testAxisPlacementFromClickedFace() throws Exception {
+        resetAll();
+        try {
+            // 26.1.2: SymbolTable maps synthetic classes while identity mode supplies Mojang field/method names.
+            SymbolTable sym26 = SymbolTable.parse(buildTestMvmap(MC_26_1_2, Arrays.asList(
+                    new MvEntry("C\tnet/minecraft/world/level/block/state/properties/BlockStateProperties",
+                            AxisBsp26.class.getName().replace('.', '/'), "", SymbolTable.KIND_CLASS),
+                    new MvEntry("C\tnet/minecraft/world/level/block/state/properties/Property",
+                            DefProp.class.getName().replace('.', '/'), "", SymbolTable.KIND_CLASS),
+                    new MvEntry("C\tnet/minecraft/core/Direction",
+                            AxisDir26.class.getName().replace('.', '/'), "", SymbolTable.KIND_CLASS),
+                    new MvEntry("C\tnet/minecraft/core/Direction$Axis",
+                            DefAxis.class.getName().replace('.', '/'), "", SymbolTable.KIND_CLASS)
+            )));
+            ProxyBlockFactory.setSymbols(MC_26_1_2, sym26);
+            ProxyBlockFactory.registerBlockState(new BlockStateSpec(
+                    301, ProxyBlockFactory.STATE_AXIS, ProxyBlockFactory.BLK_SUB_BOX_SHAPE,
+                    null, "enderio:soul_chain", ProxyBlockFactory.RENDER_CUTOUT));
+            ProxyBlockFactory.registerBlockState(new BlockStateSpec(
+                    302, 0, 0, null, "test:plain", ProxyBlockFactory.RENDER_SOLID));
+
+            DefState baseY26 = new DefState(Collections.<DefProp, Comparable<?>>singletonMap(AxisBsp26.AXIS, DefAxis.Y));
+            DefState baseX26 = new DefState(Collections.<DefProp, Comparable<?>>singletonMap(AxisBsp26.AXIS, DefAxis.X));
+
+            check(((DefState) ProxyBlockFactory.getStateForPlacement(
+                    null, 301, baseY26, new AxisPlaceCtx26(AxisDir26.EAST), MC_26_1_2)).get("axis") == DefAxis.X,
+                    "26.1.2 STATE_AXIS EAST -> X");
+            check(((DefState) ProxyBlockFactory.getStateForPlacement(
+                    null, 301, baseY26, new AxisPlaceCtx26(AxisDir26.WEST), MC_26_1_2)).get("axis") == DefAxis.X,
+                    "26.1.2 STATE_AXIS WEST -> X");
+            check(((DefState) ProxyBlockFactory.getStateForPlacement(
+                    null, 301, baseX26, new AxisPlaceCtx26(AxisDir26.UP), MC_26_1_2)).get("axis") == DefAxis.Y,
+                    "26.1.2 STATE_AXIS UP -> Y");
+            check(((DefState) ProxyBlockFactory.getStateForPlacement(
+                    null, 301, baseX26, new AxisPlaceCtx26(AxisDir26.DOWN), MC_26_1_2)).get("axis") == DefAxis.Y,
+                    "26.1.2 STATE_AXIS DOWN -> Y");
+            check(((DefState) ProxyBlockFactory.getStateForPlacement(
+                    null, 301, baseY26, new AxisPlaceCtx26(AxisDir26.NORTH), MC_26_1_2)).get("axis") == DefAxis.Z,
+                    "26.1.2 STATE_AXIS NORTH -> Z");
+            check(((DefState) ProxyBlockFactory.getStateForPlacement(
+                    null, 301, baseY26, new AxisPlaceCtx26(AxisDir26.SOUTH), MC_26_1_2)).get("axis") == DefAxis.Z,
+                    "26.1.2 STATE_AXIS SOUTH -> Z");
+            check(((DefState) ProxyBlockFactory.getStateForPlacement(
+                    null, 301, baseX26, new AxisPlaceCtx26(null), MC_26_1_2)).get("axis") == DefAxis.Y,
+                    "26.1.2 STATE_AXIS null clicked face falls back to Y");
+
+            DefProp otherProp = DefProp.boolProp("lit");
+            DefState noAxis = new DefState(Collections.<DefProp, Comparable<?>>singletonMap(otherProp, Boolean.FALSE));
+            check(ProxyBlockFactory.getStateForPlacement(
+                    null, 301, noAxis, new AxisPlaceCtx26(AxisDir26.EAST), MC_26_1_2) == noAxis,
+                    "26.1.2 STATE_AXIS skips state lacking axis property");
+            check(ProxyBlockFactory.getStateForPlacement(
+                    null, 302, baseY26, new AxisPlaceCtx26(AxisDir26.EAST), MC_26_1_2) == baseY26,
+                    "26.1.2 block without STATE_AXIS keeps baseState");
+            check(ProxyBlockFactory.getStateForPlacement(
+                    null, 301, baseY26, new AxisPlaceCtx26(AxisDir26.EAST), MC_1_7_10) == baseY26,
+                    "1.7.10 getStateForPlacement is a clean no-op");
+
+            // 1.21.1: obfuscated symbols resolved strictly via SymbolTable (UseOnContext.getClickedFace + Direction.getAxis).
+            String bsp121 = AxisBsp121.class.getName().replace('.', '/');
+            String prop121 = DefProp121.class.getName().replace('.', '/');
+            String dir121 = AxisDir121.class.getName().replace('.', '/');
+            String axis121 = DefAxis121.class.getName().replace('.', '/');
+            SymbolTable sym121Full = SymbolTable.parse(buildTestMvmap(MC_1_21_1, Arrays.asList(
+                    new MvEntry("C\tnet/minecraft/world/level/block/state/properties/BlockStateProperties",
+                            bsp121, "", SymbolTable.KIND_CLASS),
+                    new MvEntry("F\tnet/minecraft/world/level/block/state/properties/BlockStateProperties\tAXIS",
+                            "fldAxis", "L" + prop121 + ";", SymbolTable.KIND_FIELD),
+                    new MvEntry("C\tnet/minecraft/world/level/block/state/properties/Property",
+                            prop121, "", SymbolTable.KIND_CLASS),
+                    new MvEntry("C\tnet/minecraft/core/Direction", dir121, "", SymbolTable.KIND_CLASS),
+                    new MvEntry("C\tnet/minecraft/core/Direction$Axis", axis121, "", SymbolTable.KIND_CLASS),
+                    new MvEntry("F\tnet/minecraft/core/Direction$Axis\tY", "constY", "L" + axis121 + ";", SymbolTable.KIND_FIELD),
+                    new MvEntry("M\tnet/minecraft/world/level/block/state/StateHolder\thasProperty\t(Lnet/minecraft/world/level/block/state/properties/Property;)Z",
+                            "hasP", "(L" + prop121 + ";)Z", SymbolTable.KIND_METHOD),
+                    new MvEntry("M\tnet/minecraft/world/level/block/state/StateHolder\tsetValue\t(Lnet/minecraft/world/level/block/state/properties/Property;Ljava/lang/Comparable;)Ljava/lang/Object;",
+                            "setP", "(L" + prop121 + ";Ljava/lang/Comparable;)Ljava/lang/Object;", SymbolTable.KIND_METHOD),
+                    new MvEntry("M\tnet/minecraft/world/item/context/UseOnContext\tgetClickedFace\t()Lnet/minecraft/core/Direction;",
+                            "clickedF", "()L" + dir121 + ";", SymbolTable.KIND_METHOD),
+                    new MvEntry("M\tnet/minecraft/core/Direction\tgetAxis\t()Lnet/minecraft/core/Direction$Axis;",
+                            "dirAxis", "()L" + axis121 + ";", SymbolTable.KIND_METHOD)
+            )));
+            ProxyBlockFactory.setSymbols(MC_1_21_1, sym121Full);
+
+            DefState121 baseY121 = new DefState121(Collections.<Object, Comparable<?>>singletonMap(AxisBsp121.fldAxis, DefAxis121.constY));
+            DefState121 baseX121 = new DefState121(Collections.<Object, Comparable<?>>singletonMap(AxisBsp121.fldAxis, DefAxis121.constX));
+            DefState121 baseZ121 = new DefState121(Collections.<Object, Comparable<?>>singletonMap(AxisBsp121.fldAxis, DefAxis121.constZ));
+
+            check(((DefState121) ProxyBlockFactory.getStateForPlacement(
+                    null, 301, baseY121, new AxisPlaceCtx121(AxisDir121.D_EAST), MC_1_21_1)).get("axis") == DefAxis121.constX,
+                    "1.21.1 obfuscated STATE_AXIS EAST -> constX");
+            check(((DefState121) ProxyBlockFactory.getStateForPlacement(
+                    null, 301, baseX121, new AxisPlaceCtx121(AxisDir121.D_UP), MC_1_21_1)).get("axis") == DefAxis121.constY,
+                    "1.21.1 obfuscated STATE_AXIS UP -> constY");
+            check(((DefState121) ProxyBlockFactory.getStateForPlacement(
+                    null, 301, baseY121, new AxisPlaceCtx121(AxisDir121.D_SOUTH), MC_1_21_1)).get("axis") == DefAxis121.constZ,
+                    "1.21.1 obfuscated STATE_AXIS SOUTH -> constZ");
+
+            // 1.21.1: fallback to BlockPlaceContext.getClickedFace mapping when UseOnContext lacks the entry.
+            SymbolTable sym121Bpc = SymbolTable.parse(buildTestMvmap(MC_1_21_1, Arrays.asList(
+                    new MvEntry("C\tnet/minecraft/world/level/block/state/properties/BlockStateProperties",
+                            bsp121, "", SymbolTable.KIND_CLASS),
+                    new MvEntry("F\tnet/minecraft/world/level/block/state/properties/BlockStateProperties\tAXIS",
+                            "fldAxis", "L" + prop121 + ";", SymbolTable.KIND_FIELD),
+                    new MvEntry("C\tnet/minecraft/world/level/block/state/properties/Property",
+                            prop121, "", SymbolTable.KIND_CLASS),
+                    new MvEntry("C\tnet/minecraft/core/Direction", dir121, "", SymbolTable.KIND_CLASS),
+                    new MvEntry("C\tnet/minecraft/core/Direction$Axis", axis121, "", SymbolTable.KIND_CLASS),
+                    new MvEntry("F\tnet/minecraft/core/Direction$Axis\tY", "constY", "L" + axis121 + ";", SymbolTable.KIND_FIELD),
+                    new MvEntry("M\tnet/minecraft/world/level/block/state/StateHolder\thasProperty\t(Lnet/minecraft/world/level/block/state/properties/Property;)Z",
+                            "hasP", "(L" + prop121 + ";)Z", SymbolTable.KIND_METHOD),
+                    new MvEntry("M\tnet/minecraft/world/level/block/state/StateHolder\tsetValue\t(Lnet/minecraft/world/level/block/state/properties/Property;Ljava/lang/Comparable;)Ljava/lang/Object;",
+                            "setP", "(L" + prop121 + ";Ljava/lang/Comparable;)Ljava/lang/Object;", SymbolTable.KIND_METHOD),
+                    new MvEntry("M\tnet/minecraft/world/item/context/BlockPlaceContext\tgetClickedFace\t()Lnet/minecraft/core/Direction;",
+                            "clickedF", "()L" + dir121 + ";", SymbolTable.KIND_METHOD),
+                    new MvEntry("M\tnet/minecraft/core/Direction\tgetAxis\t()Lnet/minecraft/core/Direction$Axis;",
+                            "dirAxis", "()L" + axis121 + ";", SymbolTable.KIND_METHOD)
+            )));
+            ProxyBlockFactory.setSymbols(MC_1_21_1, sym121Bpc);
+            check(((DefState121) ProxyBlockFactory.getStateForPlacement(
+                    null, 301, baseY121, new AxisPlaceCtx121(AxisDir121.D_WEST), MC_1_21_1)).get("axis") == DefAxis121.constX,
+                    "1.21.1 BlockPlaceContext.getClickedFace mapping WEST -> constX");
+
+            // 1.21.1: unmapped getClickedFace falls back cleanly to Direction$Axis.Y.
+            SymbolTable sym121NoFace = SymbolTable.parse(buildTestMvmap(MC_1_21_1, Arrays.asList(
+                    new MvEntry("C\tnet/minecraft/world/level/block/state/properties/BlockStateProperties",
+                            bsp121, "", SymbolTable.KIND_CLASS),
+                    new MvEntry("F\tnet/minecraft/world/level/block/state/properties/BlockStateProperties\tAXIS",
+                            "fldAxis", "L" + prop121 + ";", SymbolTable.KIND_FIELD),
+                    new MvEntry("C\tnet/minecraft/world/level/block/state/properties/Property",
+                            prop121, "", SymbolTable.KIND_CLASS),
+                    new MvEntry("C\tnet/minecraft/core/Direction$Axis", axis121, "", SymbolTable.KIND_CLASS),
+                    new MvEntry("F\tnet/minecraft/core/Direction$Axis\tY", "constY", "L" + axis121 + ";", SymbolTable.KIND_FIELD),
+                    new MvEntry("M\tnet/minecraft/world/level/block/state/StateHolder\thasProperty\t(Lnet/minecraft/world/level/block/state/properties/Property;)Z",
+                            "hasP", "(L" + prop121 + ";)Z", SymbolTable.KIND_METHOD),
+                    new MvEntry("M\tnet/minecraft/world/level/block/state/StateHolder\tsetValue\t(Lnet/minecraft/world/level/block/state/properties/Property;Ljava/lang/Comparable;)Ljava/lang/Object;",
+                            "setP", "(L" + prop121 + ";Ljava/lang/Comparable;)Ljava/lang/Object;", SymbolTable.KIND_METHOD)
+            )));
+            ProxyBlockFactory.setSymbols(MC_1_21_1, sym121NoFace);
+            check(((DefState121) ProxyBlockFactory.getStateForPlacement(
+                    null, 301, baseX121, new AxisPlaceCtx121(AxisDir121.D_EAST), MC_1_21_1)).get("axis") == DefAxis121.constY,
+                    "1.21.1 unmapped getClickedFace falls back from constX to constY");
+
+            // 1.21.1: unmapped Direction.getAxis falls back cleanly to Direction$Axis.Y.
+            SymbolTable sym121NoAxis = SymbolTable.parse(buildTestMvmap(MC_1_21_1, Arrays.asList(
+                    new MvEntry("C\tnet/minecraft/world/level/block/state/properties/BlockStateProperties",
+                            bsp121, "", SymbolTable.KIND_CLASS),
+                    new MvEntry("F\tnet/minecraft/world/level/block/state/properties/BlockStateProperties\tAXIS",
+                            "fldAxis", "L" + prop121 + ";", SymbolTable.KIND_FIELD),
+                    new MvEntry("C\tnet/minecraft/world/level/block/state/properties/Property",
+                            prop121, "", SymbolTable.KIND_CLASS),
+                    new MvEntry("C\tnet/minecraft/core/Direction", dir121, "", SymbolTable.KIND_CLASS),
+                    new MvEntry("C\tnet/minecraft/core/Direction$Axis", axis121, "", SymbolTable.KIND_CLASS),
+                    new MvEntry("F\tnet/minecraft/core/Direction$Axis\tY", "constY", "L" + axis121 + ";", SymbolTable.KIND_FIELD),
+                    new MvEntry("M\tnet/minecraft/world/level/block/state/StateHolder\thasProperty\t(Lnet/minecraft/world/level/block/state/properties/Property;)Z",
+                            "hasP", "(L" + prop121 + ";)Z", SymbolTable.KIND_METHOD),
+                    new MvEntry("M\tnet/minecraft/world/level/block/state/StateHolder\tsetValue\t(Lnet/minecraft/world/level/block/state/properties/Property;Ljava/lang/Comparable;)Ljava/lang/Object;",
+                            "setP", "(L" + prop121 + ";Ljava/lang/Comparable;)Ljava/lang/Object;", SymbolTable.KIND_METHOD),
+                    new MvEntry("M\tnet/minecraft/world/item/context/UseOnContext\tgetClickedFace\t()Lnet/minecraft/core/Direction;",
+                            "clickedF", "()L" + dir121 + ";", SymbolTable.KIND_METHOD)
+            )));
+            ProxyBlockFactory.setSymbols(MC_1_21_1, sym121NoAxis);
+            check(((DefState121) ProxyBlockFactory.getStateForPlacement(
+                    null, 301, baseZ121, new AxisPlaceCtx121(AxisDir121.D_NORTH), MC_1_21_1)).get("axis") == DefAxis121.constY,
+                    "1.21.1 unmapped Direction.getAxis falls back from constZ to constY");
+
+            // 1.21.1: missing BlockStateProperties.AXIS or null SymbolTable preserves default baseState (constY).
+            SymbolTable sym121NoProp = SymbolTable.parse(buildTestMvmap(MC_1_21_1, Arrays.asList(
+                    new MvEntry("C\tnet/minecraft/world/level/block/state/properties/BlockStateProperties",
+                            bsp121, "", SymbolTable.KIND_CLASS)
+            )));
+            ProxyBlockFactory.setSymbols(MC_1_21_1, sym121NoProp);
+            check(ProxyBlockFactory.getStateForPlacement(
+                    null, 301, baseY121, new AxisPlaceCtx121(AxisDir121.D_EAST), MC_1_21_1) == baseY121,
+                    "1.21.1 unmapped BlockStateProperties.AXIS preserves default baseState");
+
+            ProxyBlockFactory.setSymbols(MC_1_21_1, null);
+            check(ProxyBlockFactory.getStateForPlacement(
+                    null, 301, baseY121, new AxisPlaceCtx121(AxisDir121.D_EAST), MC_1_21_1) == baseY121,
+                    "1.21.1 null SymbolTable preserves default baseState");
+        } finally {
+            resetAll();
+        }
+    }
+
+    public static final class AxisBsp26 {
+        public static final DefProp AXIS = new DefProp("axis", new String[] { "x", "y", "z" },
+                new Comparable<?>[] { DefAxis.X, DefAxis.Y, DefAxis.Z });
+    }
+
+    public enum AxisDir26 {
+        DOWN(DefAxis.Y), UP(DefAxis.Y), NORTH(DefAxis.Z), SOUTH(DefAxis.Z), WEST(DefAxis.X), EAST(DefAxis.X);
+        private final DefAxis axis;
+        AxisDir26(DefAxis axis) { this.axis = axis; }
+        public DefAxis getAxis() { return axis; }
+    }
+
+    public static class AxisUseOnCtx26 {
+        private final AxisDir26 face;
+        public AxisUseOnCtx26(AxisDir26 face) { this.face = face; }
+        public AxisDir26 getClickedFace() { return face; }
+    }
+
+    public static final class AxisPlaceCtx26 extends AxisUseOnCtx26 {
+        public AxisPlaceCtx26(AxisDir26 face) { super(face); }
+    }
+
+    public static final class AxisBsp121 {
+        public static final DefProp121 fldAxis = new DefProp121("axis", new String[] { "x", "y", "z" },
+                new Comparable<?>[] { DefAxis121.constX, DefAxis121.constY, DefAxis121.constZ }, true);
+    }
+
+    public enum AxisDir121 {
+        D_DOWN(DefAxis121.constY), D_UP(DefAxis121.constY),
+        D_NORTH(DefAxis121.constZ), D_SOUTH(DefAxis121.constZ),
+        D_WEST(DefAxis121.constX), D_EAST(DefAxis121.constX);
+        private final DefAxis121 axis;
+        AxisDir121(DefAxis121 axis) { this.axis = axis; }
+        public DefAxis121 dirAxis() { return axis; }
+    }
+
+    public static class AxisUseOnCtx121 {
+        private final AxisDir121 face;
+        public AxisUseOnCtx121(AxisDir121 face) { this.face = face; }
+        public AxisDir121 clickedF() { return face; }
+    }
+
+    public static final class AxisPlaceCtx121 extends AxisUseOnCtx121 {
+        public AxisPlaceCtx121(AxisDir121 face) { super(face); }
     }
 
     public enum DefAxis { X, Y, Z }

@@ -62,6 +62,7 @@ public final class WorldEventGate {
     private final int[] ringKind = new int[DEDUP_SLOTS];
     private final long[] ringPlayer = new long[DEDUP_SLOTS];
     private final long[] ringPos = new long[DEDUP_SLOTS];
+    private final int[] ringDefId = new int[DEDUP_SLOTS];
     private int cursor;
     private int filled;
     private int activeDestroyDepth;
@@ -129,24 +130,24 @@ public final class WorldEventGate {
             int eventKind,
             long playerEntityId,
             long blockPos64) {
-        if (isClientSide) {
-            droppedClientCount++;
-            return false;
-        }
-        if (fromPassiveRemoval && activeDestroyDepth > 0) {
-            droppedPassiveCount++;
-            return false;
-        }
+        return tryAcquireWithDefId(
+                isClientSide, fromPassiveRemoval, serverTick, eventKind, playerEntityId, blockPos64, 0);
+    }
+
+    private int findDedupSlot(long serverTick, int eventKind, long playerEntityId, long blockPos64) {
         int limit = filled;
         for (int i = 0; i < limit; i++) {
             if (ringTick[i] == serverTick
                     && ringKind[i] == eventKind
                     && ringPlayer[i] == playerEntityId
                     && ringPos[i] == blockPos64) {
-                droppedDedupCount++;
-                return false;
+                return i;
             }
         }
+        return -1;
+    }
+
+    private void insertDedupSlot(long serverTick, int eventKind, long playerEntityId, long blockPos64, int defId) {
         int slot = cursor & DEDUP_MASK;
         cursor++;
         if (filled < DEDUP_SLOTS) {
@@ -156,12 +157,46 @@ public final class WorldEventGate {
         ringKind[slot] = eventKind;
         ringPlayer[slot] = playerEntityId;
         ringPos[slot] = blockPos64;
+        ringDefId[slot] = defId;
+    }
+
+    private boolean tryAcquireWithDefId(
+            boolean isClientSide,
+            boolean fromPassiveRemoval,
+            long serverTick,
+            int eventKind,
+            long playerEntityId,
+            long blockPos64,
+            int defId) {
+        if (isClientSide) {
+            droppedClientCount++;
+            return false;
+        }
+        if (fromPassiveRemoval && activeDestroyDepth > 0) {
+            droppedPassiveCount++;
+            return false;
+        }
+        int slot = findDedupSlot(serverTick, eventKind, playerEntityId, blockPos64);
+        if (slot >= 0) {
+            // Allow one in-place upgrade from defId == 0 (for example BlockItem.place HEAD before
+            // ProxyBlock.setPlacedBy) to a non-zero defId; note sorted MCNT index 0 (such as
+            // ember:forge) still collides with 0 until blockDefOffset shifts to 1 with lib.blood.
+            if (ringDefId[slot] == 0 && defId != 0) {
+                ringDefId[slot] = defId;
+                return true;
+            }
+            droppedDedupCount++;
+            return false;
+        }
+        insertDedupSlot(serverTick, eventKind, playerEntityId, blockPos64, defId);
         return true;
     }
 
     /**
      * Canonical single-fire server entry point resolving {@code defId} upfront
-     * via {@code resolver} on the first accepted trigger.
+     * via {@code resolver} on the first accepted trigger (or on a follow-up when
+     * the recorded slot still holds {@code defId == 0}, allowing a single in-place
+     * upgrade to a non-zero {@code defId}).
      *
      * <p>Returns {@code 0} when the event is dropped or deduplicated; otherwise
      * returns the {@code outFlags} produced by {@code sink}.
@@ -182,12 +217,31 @@ public final class WorldEventGate {
             boolean sneaking,
             Object heldStack) {
         Objects.requireNonNull(sink, "sink");
-        if (!tryAcquire(isClientSide, fromPassiveRemoval, serverTick, eventKind, playerEntityId, blockPos64)) {
+        if (isClientSide) {
+            droppedClientCount++;
+            return 0;
+        }
+        if (fromPassiveRemoval && activeDestroyDepth > 0) {
+            droppedPassiveCount++;
+            return 0;
+        }
+        int slot = findDedupSlot(serverTick, eventKind, playerEntityId, blockPos64);
+        if (slot >= 0 && ringDefId[slot] != 0) {
+            droppedDedupCount++;
             return 0;
         }
         int defId = (resolver != null && blockStateOrBlock != null)
                 ? resolver.resolveDefId(blockStateOrBlock)
                 : 0;
+        if (slot >= 0) {
+            if (defId == 0) {
+                droppedDedupCount++;
+                return 0;
+            }
+            ringDefId[slot] = defId;
+        } else {
+            insertDedupSlot(serverTick, eventKind, playerEntityId, blockPos64, defId);
+        }
         int stateMeta = (resolver != null && blockStateOrBlock != null
                 && (defId != 0 || eventKind == EV_NEIGHBOR_CHANGED))
                 ? (resolver.resolveStateMeta(blockStateOrBlock) & 0xFFFF)
@@ -268,7 +322,8 @@ public final class WorldEventGate {
             boolean sneaking,
             Object heldStack) {
         Objects.requireNonNull(sink, "sink");
-        if (!tryAcquire(isClientSide, fromPassiveRemoval, serverTick, eventKind, playerEntityId, blockPos64)) {
+        if (!tryAcquireWithDefId(
+                isClientSide, fromPassiveRemoval, serverTick, eventKind, playerEntityId, blockPos64, defId)) {
             return 0;
         }
         int normalizedMeta = (defId == 0 && eventKind != EV_NEIGHBOR_CHANGED) ? 0 : (stateMeta & 0xFFFF);

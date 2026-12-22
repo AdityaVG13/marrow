@@ -35,6 +35,7 @@ public final class EventAndComponentTest {
 
     public static void main(String[] args) {
         testWorldEventGateTripleFireAndDefId();
+        testWorldEventGateDefIdUpgradeAndDedup();
         testWorldEventGateClientDropAndNonDedup();
         testWorldEventGateRingWraparound256();
         testWorldEventGatePassiveDestroyAndHelpers();
@@ -193,6 +194,152 @@ public final class EventAndComponentTest {
                 1L, 0, WorldEventGate.packBlockPos(1, 2, 3), 0, proxy, 0, false, null);
         eq(sink.count, 4, "null resolver still fires");
         eq(sink.lastDefId, 0, "null resolver yields defId == 0");
+    }
+
+    private static void testWorldEventGateDefIdUpgradeAndDedup() {
+        WorldEventGate gate = new WorldEventGate();
+        RecordingSink sink = new RecordingSink();
+        sink.returnFlags = WorldEventGate.OUT_CANCEL_EVENT;
+        final int[] resolveCalls = new int[1];
+        DefIdResolver countingResolver = new DefIdResolver() {
+            @Override
+            public int resolveDefId(Object blockStateOrBlock) {
+                resolveCalls[0]++;
+                return FAKE_RESOLVER.resolveDefId(blockStateOrBlock);
+            }
+
+            @Override
+            public int resolveStateMeta(Object blockStateOrBlock) {
+                return FAKE_RESOLVER.resolveStateMeta(blockStateOrBlock);
+            }
+        };
+
+        long pos = WorldEventGate.packBlockPos(12, 65, -8);
+        FakeBlockState air = new FakeBlockState(0, 0);
+        FakeBlockState modded = new FakeBlockState(42, 5);
+        FakeBlockState otherModded = new FakeBlockState(99, 1);
+
+        // Simulate BlockItem.place HEAD (defId == 0) followed by ProxyBlock.setPlacedBy (defId == 42).
+        int rHead = gate.fire(sink, countingResolver, false, false, 200L, WorldEventGate.EV_BLOCK_PLACE,
+                7L, 0, pos, 1, air, 0, false, null);
+        eq(rHead, WorldEventGate.OUT_CANCEL_EVENT, "HEAD placeholder defId=0 fires");
+        eq(sink.count, 1, "HEAD dispatch count == 1");
+        eq(sink.lastDefId, 0, "HEAD defId == 0");
+        eq(gate.ringCount(), 1, "HEAD uses one dedup slot");
+        eq(gate.droppedDedupCount(), 0L, "HEAD not dropped");
+        eq(resolveCalls[0], 1, "resolver called once for HEAD");
+
+        // Follow-up with non-zero defId upgrades the existing slot in place.
+        int rUpgrade = gate.fire(sink, countingResolver, false, false, 200L, WorldEventGate.EV_BLOCK_PLACE,
+                7L, 0, pos, 0, modded, 0, false, "mod:block");
+        eq(rUpgrade, WorldEventGate.OUT_CANCEL_EVENT, "0 -> 42 upgrade returns sink outFlags");
+        eq(sink.count, 2, "0 -> 42 upgrade dispatches");
+        eq(sink.lastDefId, 42, "upgraded defId == 42");
+        eq(sink.lastStateMeta, 5, "upgraded stateMeta == 5");
+        eq(gate.ringCount(), 1, "upgrade updates existing ring slot in place");
+        eq(gate.droppedDedupCount(), 0L, "upgrade does not increment droppedDedupCount");
+        eq(resolveCalls[0], 2, "resolver called for upgrade check");
+
+        // Once upgraded to non-zero, repeated same, zero, and different non-zero calls drop without resolving.
+        eq(gate.fire(sink, countingResolver, false, false, 200L, WorldEventGate.EV_BLOCK_PLACE,
+                7L, 0, pos, 0, modded, 0, false, null), 0, "duplicate 42 dropped");
+        eq(gate.fire(sink, countingResolver, false, false, 200L, WorldEventGate.EV_BLOCK_PLACE,
+                7L, 0, pos, 0, air, 0, false, null), 0, "downgrade 42 -> 0 dropped");
+        eq(gate.fire(sink, countingResolver, false, false, 200L, WorldEventGate.EV_BLOCK_PLACE,
+                7L, 0, pos, 0, otherModded, 0, false, null), 0, "second non-zero 42 -> 99 dropped");
+        eq(sink.count, 2, "no extra dispatch after upgrade");
+        eq(gate.droppedDedupCount(), 3L, "three follow-ups dropped");
+        eq(resolveCalls[0], 2, "resolver skipped once slot holds non-zero defId");
+
+        // fire(0) -> fireWithDefId(77) upgrades in place, then suppresses duplicates and downgrades.
+        long pos2 = WorldEventGate.packBlockPos(13, 65, -8);
+        gate.fire(sink, FAKE_RESOLVER, false, false, 200L, WorldEventGate.EV_BLOCK_PLACE,
+                7L, 0, pos2, 1, air, 0, false, null);
+        int rFwd = gate.fireWithDefId(sink, false, false, 200L, WorldEventGate.EV_BLOCK_PLACE,
+                7L, 0, pos2, 1, 77, 3, 0, false, null);
+        eq(rFwd, WorldEventGate.OUT_CANCEL_EVENT, "fire(0) -> fireWithDefId(77) upgrades");
+        eq(sink.count, 4, "fire(0) + fireWithDefId(77) dispatched");
+        eq(sink.lastDefId, 77, "upgraded fireWithDefId == 77");
+        eq(sink.lastStateMeta, 3, "upgraded fireWithDefId stateMeta == 3");
+        eq(gate.ringCount(), 2, "pos2 occupies single slot");
+        eq(gate.fireWithDefId(sink, false, false, 200L, WorldEventGate.EV_BLOCK_PLACE,
+                7L, 0, pos2, 1, 77, 3, 0, false, null), 0, "duplicate fireWithDefId(77) dropped");
+        eq(gate.fireWithDefId(sink, false, false, 200L, WorldEventGate.EV_BLOCK_PLACE,
+                7L, 0, pos2, 1, 0, 0, 0, false, null), 0, "downgrade fireWithDefId(0) dropped");
+        eq(gate.fireWithDefId(sink, false, false, 200L, WorldEventGate.EV_BLOCK_PLACE,
+                7L, 0, pos2, 1, 88, 0, 0, false, null), 0, "second non-zero fireWithDefId(88) dropped");
+
+        // Repeated 0 calls stay deduplicated (including sorted index 0 sentinel), then upgrade once to non-zero.
+        long pos3 = WorldEventGate.packBlockPos(14, 65, -8);
+        gate.fireWithDefId(sink, false, false, 200L, WorldEventGate.EV_BLOCK_PLACE,
+                7L, 0, pos3, 1, 0, 0, 0, false, null);
+        eq(gate.fireWithDefId(sink, false, false, 200L, WorldEventGate.EV_BLOCK_PLACE,
+                7L, 0, pos3, 1, 0, 0, 0, false, null), 0, "repeated 0 suppressed");
+        eq(sink.count, 5, "only one dispatch for repeated 0");
+        eq(gate.fireWithDefId(sink, false, false, 200L, WorldEventGate.EV_BLOCK_PLACE,
+                7L, 0, pos3, 1, 15, 2, 0, false, null), WorldEventGate.OUT_CANCEL_EVENT,
+                "upgrade after suppressed 0 fires");
+        eq(sink.count, 6, "upgraded 15 dispatched");
+        eq(sink.lastDefId, 15, "upgraded defId == 15");
+        eq(gate.ringCount(), 3, "pos3 occupies single slot");
+        eq(gate.fireWithDefId(sink, false, false, 200L, WorldEventGate.EV_BLOCK_PLACE,
+                7L, 0, pos3, 1, 15, 2, 0, false, null), 0, "duplicate 15 dropped");
+
+        // Non-zero first never downgrades to 0.
+        long pos4 = WorldEventGate.packBlockPos(15, 65, -8);
+        gate.fireWithDefId(sink, false, false, 200L, WorldEventGate.EV_BLOCK_PLACE,
+                7L, 0, pos4, 1, 21, 0, 0, false, null);
+        eq(gate.fireWithDefId(sink, false, false, 200L, WorldEventGate.EV_BLOCK_PLACE,
+                7L, 0, pos4, 1, 0, 0, 0, false, null), 0, "21 -> 0 dropped");
+        eq(sink.count, 7, "only initial 21 dispatched");
+
+        // tryAcquire(6-arg) records defId == 0 and allows one upgrade via fireWithDefId.
+        long pos5 = WorldEventGate.packBlockPos(16, 65, -8);
+        check(gate.tryAcquire(false, false, 200L, WorldEventGate.EV_BLOCK_PLACE, 7L, pos5),
+                "first tryAcquire succeeds");
+        check(!gate.tryAcquire(false, false, 200L, WorldEventGate.EV_BLOCK_PLACE, 7L, pos5),
+                "second tryAcquire suppressed");
+        eq(gate.fireWithDefId(sink, false, false, 200L, WorldEventGate.EV_BLOCK_PLACE,
+                7L, 0, pos5, 0, 33, 0, 0, false, null), WorldEventGate.OUT_CANCEL_EVENT,
+                "fireWithDefId(33) upgrades tryAcquire placeholder");
+        eq(sink.count, 8, "upgraded tryAcquire dispatched");
+
+        // fireWithDefId(0) -> fire(55) also upgrades in place.
+        long pos6 = WorldEventGate.packBlockPos(17, 65, -8);
+        gate.fireWithDefId(sink, false, false, 200L, WorldEventGate.EV_BLOCK_PLACE,
+                7L, 0, pos6, 0, 0, 0, 0, false, null);
+        eq(gate.fire(sink, FAKE_RESOLVER, false, false, 200L, WorldEventGate.EV_BLOCK_PLACE,
+                7L, 0, pos6, 0, new FakeBlockState(55, 1), 0, false, null), WorldEventGate.OUT_CANCEL_EVENT,
+                "fireWithDefId(0) -> fire(55) upgrades");
+        eq(sink.count, 10, "fireWithDefId(0) + fire(55) dispatched");
+        eq(sink.lastDefId, 55, "upgraded defId == 55");
+
+        // Next tick accepts the same position fresh again.
+        eq(gate.fire(sink, FAKE_RESOLVER, false, false, 201L, WorldEventGate.EV_BLOCK_PLACE,
+                7L, 0, pos, 0, air, 0, false, null), WorldEventGate.OUT_CANCEL_EVENT,
+                "next tick accepts defId=0 fresh");
+        eq(gate.fire(sink, FAKE_RESOLVER, false, false, 201L, WorldEventGate.EV_BLOCK_PLACE,
+                7L, 0, pos, 0, modded, 0, false, null), WorldEventGate.OUT_CANCEL_EVENT,
+                "next tick upgrades 0 -> 42 fresh");
+        eq(sink.count, 12, "next tick dispatches both");
+
+        // Wraparound overwrites ringDefId cleanly (evicted slot can re-enter at 0 and upgrade).
+        gate.reset();
+        sink.count = 0;
+        long wrapPos = WorldEventGate.packBlockPos(0, 80, 0);
+        gate.fireWithDefId(sink, false, false, 1L, WorldEventGate.EV_BLOCK_PLACE,
+                1L, 0, wrapPos, 0, 42, 0, 0, false, null);
+        for (int i = 1; i <= WorldEventGate.DEDUP_SLOTS; i++) {
+            gate.fireWithDefId(sink, false, false, 1L, WorldEventGate.EV_BLOCK_PLACE,
+                    1L, 0, WorldEventGate.packBlockPos(i, 80, 0), 0, 100 + i, 0, 0, false, null);
+        }
+        eq(sink.count, WorldEventGate.DEDUP_SLOTS + 1, "wraparound fills and evicts slot 0");
+        eq(gate.fireWithDefId(sink, false, false, 1L, WorldEventGate.EV_BLOCK_PLACE,
+                1L, 0, wrapPos, 0, 0, 0, 0, false, null), WorldEventGate.OUT_CANCEL_EVENT,
+                "evicted slot re-enters with defId=0");
+        eq(gate.fireWithDefId(sink, false, false, 1L, WorldEventGate.EV_BLOCK_PLACE,
+                1L, 0, wrapPos, 0, 42, 0, 0, false, null), WorldEventGate.OUT_CANCEL_EVENT,
+                "re-entered slot upgrades 0 -> 42");
     }
 
     private static void testWorldEventGateClientDropAndNonDedup() {

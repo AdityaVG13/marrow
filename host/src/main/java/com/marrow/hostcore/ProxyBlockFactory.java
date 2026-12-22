@@ -157,6 +157,12 @@ public final class ProxyBlockFactory {
             "net/minecraft/world/level/block/state/StateHolder";
     private static final String MOJANG_PROPERTY =
             "net/minecraft/world/level/block/state/properties/Property";
+    private static final String MOJANG_BLOCK_STATE_PROPERTIES =
+            "net/minecraft/world/level/block/state/properties/BlockStateProperties";
+    private static final String MOJANG_USE_ON_CONTEXT =
+            "net/minecraft/world/item/context/UseOnContext";
+    private static final String MOJANG_BLOCK_PLACE_CONTEXT =
+            "net/minecraft/world/item/context/BlockPlaceContext";
     private static final String MOJANG_DIRECTION = "net/minecraft/core/Direction";
     private static final String MOJANG_DIRECTION_AXIS = "net/minecraft/core/Direction$Axis";
     private static final String MOJANG_ITEM_BLOCK_RENDER_TYPES =
@@ -3264,52 +3270,183 @@ public final class ProxyBlockFactory {
     }
 
     private static Object applyVanillaPlacement(Object baseState, Object ctx, int sb, int tag) {
+        if (tag == MC_1_7_10) {
+            return baseState;
+        }
         boolean is121 = (tag == MC_1_21_1);
         ClassLoader cl = baseState.getClass().getClassLoader();
         Object state = baseState;
-        try {
-            Class<?> bspC = Class.forName(
-                    is121 ? "dts" : "net.minecraft.world.level.block.state.properties.BlockStateProperties",
-                    true, cl);
-            Class<?> propC = Class.forName(
-                    is121 ? "duf" : "net.minecraft.world.level.block.state.properties.Property",
-                    true, cl);
-            Method hasProp = state.getClass().getMethod(is121 ? "b" : "hasProperty", propC);
-            Method setVal = state.getClass().getMethod(is121 ? "a" : "setValue", propC, Comparable.class);
+        if ((sb & (STATE_FACING_6 | STATE_FACING | STATE_WATERLOGGED)) != 0) {
+            try {
+                Class<?> bspC = Class.forName(
+                        is121 ? "dts" : "net.minecraft.world.level.block.state.properties.BlockStateProperties",
+                        true, cl);
+                Class<?> propC = Class.forName(
+                        is121 ? "duf" : "net.minecraft.world.level.block.state.properties.Property",
+                        true, cl);
+                Method hasProp = state.getClass().getMethod(is121 ? "b" : "hasProperty", propC);
+                Method setVal = state.getClass().getMethod(is121 ? "a" : "setValue", propC, Comparable.class);
 
-            if ((sb & STATE_FACING_6) != 0) {
-                Object facingProp = bspC.getField(is121 ? "P" : "FACING").get(null);
-                if (Boolean.TRUE.equals(hasProp.invoke(state, facingProp))) {
-                    Object dir = ctx.getClass().getMethod(is121 ? "d" : "getNearestLookingDirection").invoke(ctx);
-                    Object opp = dir.getClass().getMethod(is121 ? "g" : "getOpposite").invoke(dir);
-                    state = setVal.invoke(state, facingProp, opp);
+                if ((sb & STATE_FACING_6) != 0) {
+                    Object facingProp = bspC.getField(is121 ? "P" : "FACING").get(null);
+                    if (Boolean.TRUE.equals(hasProp.invoke(state, facingProp))) {
+                        Object dir = ctx.getClass().getMethod(is121 ? "d" : "getNearestLookingDirection").invoke(ctx);
+                        Object opp = dir.getClass().getMethod(is121 ? "g" : "getOpposite").invoke(dir);
+                        state = setVal.invoke(state, facingProp, opp);
+                    }
+                } else if ((sb & STATE_FACING) != 0) {
+                    Object hProp = bspC.getField(is121 ? "R" : "HORIZONTAL_FACING").get(null);
+                    if (Boolean.TRUE.equals(hasProp.invoke(state, hProp))) {
+                        Object dir = ctx.getClass().getMethod(is121 ? "g" : "getHorizontalDirection").invoke(ctx);
+                        Object opp = dir.getClass().getMethod(is121 ? "g" : "getOpposite").invoke(dir);
+                        state = setVal.invoke(state, hProp, opp);
+                    }
                 }
-            } else if ((sb & STATE_FACING) != 0) {
-                Object hProp = bspC.getField(is121 ? "R" : "HORIZONTAL_FACING").get(null);
-                if (Boolean.TRUE.equals(hasProp.invoke(state, hProp))) {
-                    Object dir = ctx.getClass().getMethod(is121 ? "g" : "getHorizontalDirection").invoke(ctx);
-                    Object opp = dir.getClass().getMethod(is121 ? "g" : "getOpposite").invoke(dir);
-                    state = setVal.invoke(state, hProp, opp);
+                if ((sb & STATE_WATERLOGGED) != 0) {
+                    Object wlProp = bspC.getField(is121 ? "C" : "WATERLOGGED").get(null);
+                    if (Boolean.TRUE.equals(hasProp.invoke(state, wlProp))) {
+                        Object lvl = ctx.getClass().getMethod(is121 ? "q" : "getLevel").invoke(ctx);
+                        Object pos = ctx.getClass().getMethod(is121 ? "a" : "getClickedPos").invoke(ctx);
+                        Class<?> posC = Class.forName(is121 ? "jd" : "net.minecraft.core.BlockPos", true, cl);
+                        Object fs = lvl.getClass().getMethod(is121 ? "b_" : "getFluidState", posC).invoke(lvl, pos);
+                        Object ft = fs.getClass().getMethod(is121 ? "a" : "getType").invoke(fs);
+                        Class<?> fluidsC = Class.forName(
+                                is121 ? "epf" : "net.minecraft.world.level.material.Fluids", true, cl);
+                        Object water = fluidsC.getField(is121 ? "c" : "WATER").get(null);
+                        state = setVal.invoke(state, wlProp, Boolean.valueOf(ft == water));
+                    }
                 }
+            } catch (ReflectiveOperationException e) {
+                logWarn("applyVanillaPlacement", e);
             }
-            if ((sb & STATE_WATERLOGGED) != 0) {
-                Object wlProp = bspC.getField(is121 ? "C" : "WATERLOGGED").get(null);
-                if (Boolean.TRUE.equals(hasProp.invoke(state, wlProp))) {
-                    Object lvl = ctx.getClass().getMethod(is121 ? "q" : "getLevel").invoke(ctx);
-                    Object pos = ctx.getClass().getMethod(is121 ? "a" : "getClickedPos").invoke(ctx);
-                    Class<?> posC = Class.forName(is121 ? "jd" : "net.minecraft.core.BlockPos", true, cl);
-                    Object fs = lvl.getClass().getMethod(is121 ? "b_" : "getFluidState", posC).invoke(lvl, pos);
-                    Object ft = fs.getClass().getMethod(is121 ? "a" : "getType").invoke(fs);
-                    Class<?> fluidsC = Class.forName(
-                            is121 ? "epf" : "net.minecraft.world.level.material.Fluids", true, cl);
-                    Object water = fluidsC.getField(is121 ? "c" : "WATER").get(null);
-                    state = setVal.invoke(state, wlProp, Boolean.valueOf(ft == water));
-                }
-            }
-        } catch (ReflectiveOperationException e) {
-            logWarn("applyVanillaPlacement", e);
+        }
+        if ((sb & STATE_AXIS) != 0) {
+            state = applyVanillaAxisPlacement(state, ctx, tag, cl);
         }
         return state;
+    }
+
+    private static Object applyVanillaAxisPlacement(Object state, Object ctx, int tag, ClassLoader cl) {
+        SymbolTable syms = resolveSymbolsForTag(tag);
+        if (syms == null) {
+            return state;
+        }
+        ClassLoader useCl = cl != null ? cl : ctx.getClass().getClassLoader();
+        if (useCl == null) {
+            return state;
+        }
+        Class<?> bspCls = resolveOptionalClass(syms, MOJANG_BLOCK_STATE_PROPERTIES, useCl);
+        SymbolTable.Entry axisField = syms.findField(MOJANG_BLOCK_STATE_PROPERTIES, "AXIS");
+        if (bspCls == null || axisField == null || isNullOrEmpty(axisField.name())) {
+            return state;
+        }
+        Class<?> propCls = resolveOptionalClass(syms, MOJANG_PROPERTY, useCl);
+        String mHasName = symMethod(syms, MOJANG_STATE_HOLDER, "hasProperty",
+                "(L" + MOJANG_PROPERTY + ";)Z", null);
+        String mSetName = symMethod(syms, MOJANG_STATE_HOLDER, "setValue",
+                "(L" + MOJANG_PROPERTY + ";Ljava/lang/Comparable;)Ljava/lang/Object;", null);
+        if (isNullOrEmpty(mHasName) || isNullOrEmpty(mSetName)) {
+            return state;
+        }
+        Class<?> stateCls = state.getClass();
+        Method hasProp = findPropertyPredicateMethod(stateCls, mHasName, propCls);
+        Method setVal = findSetValueMethod(stateCls, mSetName, propCls);
+        if (hasProp == null || setVal == null) {
+            return state;
+        }
+        try {
+            Field fAxis = findStaticField(bspCls, axisField.name());
+            if (fAxis == null) {
+                return state;
+            }
+            ensureAccessible(fAxis, fAxis.getModifiers(), fAxis.getDeclaringClass());
+            Object axisProp = fAxis.get(null);
+            if (axisProp == null) {
+                return state;
+            }
+            ensureAccessible(hasProp, hasProp.getModifiers(), hasProp.getDeclaringClass());
+            if (!Boolean.TRUE.equals(hasProp.invoke(state, axisProp))) {
+                return state;
+            }
+            Object axis = resolveClickedFaceAxis(ctx, syms, useCl);
+            if (axis == null) {
+                axis = readMappedEnumConstant(syms, useCl, MOJANG_DIRECTION_AXIS, "Y");
+            }
+            if (axis == null) {
+                return state;
+            }
+            ensureAccessible(setVal, setVal.getModifiers(), setVal.getDeclaringClass());
+            Object updated = setVal.invoke(state, axisProp, axis);
+            return updated != null ? updated : state;
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            logWarn("applyVanillaPlacement.axis", e);
+            return state;
+        }
+    }
+
+    private static Object resolveClickedFaceAxis(Object ctx, SymbolTable syms, ClassLoader cl)
+            throws ReflectiveOperationException {
+        String faceDesc = "()L" + MOJANG_DIRECTION + ";";
+        Class<?> ctxCls = ctx.getClass();
+        Class<?> dirCls = resolveOptionalClass(syms, MOJANG_DIRECTION, cl);
+        Method mFace = resolveNoArgMethod(ctxCls, syms, MOJANG_USE_ON_CONTEXT, "getClickedFace", faceDesc, dirCls);
+        if (mFace == null) {
+            mFace = resolveNoArgMethod(ctxCls, syms, MOJANG_BLOCK_PLACE_CONTEXT, "getClickedFace", faceDesc, dirCls);
+        }
+        if (mFace == null) {
+            return null;
+        }
+        ensureAccessible(mFace, mFace.getModifiers(), mFace.getDeclaringClass());
+        Object face = mFace.invoke(ctx);
+        if (face == null) {
+            return null;
+        }
+        String axisDesc = "()L" + MOJANG_DIRECTION_AXIS + ";";
+        Class<?> axisCls = resolveOptionalClass(syms, MOJANG_DIRECTION_AXIS, cl);
+        Method mAxis = resolveNoArgMethod(face.getClass(), syms, MOJANG_DIRECTION, "getAxis", axisDesc, axisCls);
+        if (mAxis == null) {
+            return null;
+        }
+        ensureAccessible(mAxis, mAxis.getModifiers(), mAxis.getDeclaringClass());
+        return mAxis.invoke(face);
+    }
+
+    private static Method resolveNoArgMethod(
+            Class<?> targetCls,
+            SymbolTable syms,
+            String mojangOwner,
+            String mojangName,
+            String mojangDesc,
+            Class<?> expectedReturn) {
+        String mapped = symMethod(syms, mojangOwner, mojangName, mojangDesc, null);
+        if (isNullOrEmpty(mapped)) {
+            return null;
+        }
+        Method fallback = null;
+        Class<?> c = targetCls;
+        while (c != null && c != Object.class) {
+            Method[] methods = c.getDeclaredMethods();
+            for (int i = 0; i < methods.length; i++) {
+                Method m = methods[i];
+                if (!Modifier.isStatic(m.getModifiers())
+                        && !m.isBridge()
+                        && !m.isSynthetic()
+                        && m.getName().equals(mapped)
+                        && m.getParameterTypes().length == 0
+                        && m.getReturnType() != void.class) {
+                    if (expectedReturn != null
+                            && (expectedReturn.isAssignableFrom(m.getReturnType())
+                                    || m.getReturnType().isAssignableFrom(expectedReturn))) {
+                        return m;
+                    }
+                    if (fallback == null) {
+                        fallback = m;
+                    }
+                }
+            }
+            c = c.getSuperclass();
+        }
+        return fallback;
     }
 
     private static int extractVanillaFacing(Object state, int tag) {
