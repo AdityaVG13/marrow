@@ -62,6 +62,7 @@ public final class ShaderShadowPassDriverTest {
         testChunkDrawFactory17_21_26ViaSymbolTable();
         testNativeShaderBridgeMsfuRoundTripAndDedup();
         testNativeShaderBridgeQueryStateSyncAndDisable();
+        testNativeShaderBridgeFlagsAndSuppressClouds();
         testNativeShaderBridgeWithHostCoreRuntime();
         System.out.println("[ShaderShadowPassDriverTest] PASS (" + passed + " checks)");
     }
@@ -835,6 +836,7 @@ public final class ShaderShadowPassDriverTest {
         checkEq(HostAbi.SHADER_STATE_STAGE_COUNT, NativeShaderBridge.SHADER_STATE_STAGE_COUNT, "SHADER_STATE_STAGE_COUNT == HostAbi");
         checkEq(HostAbi.QUERY_SHADER_STATE, NativeShaderBridge.QUERY_SHADER_STATE, "QUERY_SHADER_STATE == HostAbi");
         checkEq(HostAbi.SHADER_STATE_OFF_ENABLED, NativeShaderBridge.OFF_ENABLED, "OFF_ENABLED == HostAbi");
+        checkEq(HostAbi.SHADER_STATE_OFF_FLAGS, NativeShaderBridge.OFF_FLAGS, "OFF_FLAGS == HostAbi flags");
         checkEq(HostAbi.SHADER_STATE_OFF_FLAGS, NativeShaderBridge.OFF_PAD, "OFF_PAD == HostAbi flags");
         checkEq(HostAbi.SHADER_STATE_OFF_SHADOW_RES, NativeShaderBridge.OFF_SHADOW_RES, "OFF_SHADOW_RES == HostAbi");
         checkEq(HostAbi.SHADER_STATE_OFF_GBUFFER_FBO, NativeShaderBridge.OFF_GBUFFER_FBO, "OFF_GBUFFER_FBO == HostAbi");
@@ -954,6 +956,7 @@ public final class ShaderShadowPassDriverTest {
         checkEq(124, written, "encode wrote 124 bytes");
         ShaderState parsed = ShaderState.parse(raw, 8);
         check(parsed.enabled(), "parsed enabled");
+        checkEq(0xAB, parsed.flags(), "parsed flags");
         checkEq(0xAB, parsed.pad(), "parsed pad");
         checkEq(65535, parsed.shadowRes(), "parsed unsigned u16 shadowRes 65535");
         checkEq(10, parsed.gbufferFbo(), "parsed gbufferFbo");
@@ -996,30 +999,34 @@ public final class ShaderShadowPassDriverTest {
         check(!nsb.syncShaderState(backend, target, 1, 2), "steady frame skipped");
         checkEq(1, applied.size(), "still 1 apply");
 
-        // Only pad byte changed -> still skipped.
-        byte[] onPad = on.clone();
-        onPad[NativeShaderBridge.OFF_PAD] = (byte) 0x5A;
-        backend.shaderStateResponse = onPad;
-        check(!nsb.syncShaderState(backend, target, 1, 2), "pad-only change skipped");
-        checkEq(1, applied.size(), "still 1 apply after pad change");
+        // Semantic flags byte change triggers clean re-apply; repeat is skipped.
+        byte[] onFlags = on.clone();
+        onFlags[NativeShaderBridge.OFF_FLAGS] = (byte) HostAbi.SHADER_STATE_FLAG_SUPPRESS_CLOUDS;
+        backend.shaderStateResponse = onFlags;
+        check(nsb.syncShaderState(backend, target, 1, 2), "flags-only change applied");
+        checkEq(2, applied.size(), "2 applies after flags change");
+        check(nsb.isSuppressVanillaClouds(), "suppress clouds enabled after flags change");
+        check(!nsb.syncShaderState(backend, target, 1, 2), "steady flags frame skipped");
+        checkEq(2, applied.size(), "still 2 applies on repeat flags");
 
-        // Single stage program change -> re-applied.
+        // Single stage program change (flags back to 0) -> re-applied.
         progs[ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN] = 204;
         backend.shaderStateResponse = ShaderState.encode(true, 840, 10, 20, 30, progs);
         check(nsb.syncShaderState(backend, target, 1, 2), "program+res change applied");
-        checkEq(2, applied.size(), "2 applies");
-        checkEq("true:10:20:840:30:204", applied.get(1), "applied payload 1");
+        checkEq(3, applied.size(), "3 applies");
+        checkEq("true:10:20:840:30:204", applied.get(2), "applied payload 2");
+        check(!nsb.isSuppressVanillaClouds(), "suppress clouds cleared when flags reset to 0");
 
         // Explicit enabled=0 packet -> cleanly disabled.
         backend.shaderStateResponse = ShaderState.encode(false, 840, 10, 20, 30, progs);
         check(nsb.syncShaderState(backend, target, 1, 2), "disable applied");
-        checkEq(3, applied.size(), "3 applies");
-        checkEq("false:0:0:0:0:-1", applied.get(2), "disable payload");
+        checkEq(4, applied.size(), "4 applies");
+        checkEq("false:0:0:0:0:-1", applied.get(3), "disable payload");
         check(!nsb.isShaderEnabled(), "disabled after Off");
 
         // Second Off packet -> no redundant disable.
         check(!nsb.syncShaderState(backend, target, 1, 2), "repeat Off skipped");
-        checkEq(3, applied.size(), "still 3 applies");
+        checkEq(4, applied.size(), "still 4 applies");
 
         // Re-enable then drop to empty query (0 bytes) -> cleanly disabled.
         backend.shaderStateResponse = on;
@@ -1027,7 +1034,7 @@ public final class ShaderShadowPassDriverTest {
         backend.shaderStateResponse = new byte[0];
         check(nsb.syncShaderState(backend, target, 1, 2), "empty query disables");
         check(!nsb.isShaderEnabled(), "disabled after empty query");
-        checkEq(5, applied.size(), "5 applies");
+        checkEq(6, applied.size(), "6 applies");
 
         // Malformed length (e.g. 64 B) logs warning and disables cleanly.
         backend.shaderStateResponse = on;
@@ -1036,6 +1043,106 @@ public final class ShaderShadowPassDriverTest {
         check(nsb.syncShaderState(backend, target, 1, 2), "malformed disables");
         check(!nsb.isShaderEnabled(), "disabled after malformed");
         check(diag.totalRecorded() >= 1L, "malformed length logged");
+    }
+
+    private static void testNativeShaderBridgeFlagsAndSuppressClouds() {
+        checkEq(8, HostAbi.SHADER_STATE_FLAG_SUPPRESS_CLOUDS, "SHADER_STATE_FLAG_SUPPRESS_CLOUDS == 8");
+
+        int[] progs = new int[27];
+        progs[ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN] = 104;
+        byte[] base = new byte[NativeShaderBridge.SHADER_STATE_BYTES];
+        byte[] withClouds = new byte[NativeShaderBridge.SHADER_STATE_BYTES];
+        ShaderState.encode(true, 0, 1024, 10, 20, 30, progs, base, 0);
+        ShaderState.encode(true, HostAbi.SHADER_STATE_FLAG_SUPPRESS_CLOUDS, 1024, 10, 20, 30, progs, withClouds, 0);
+        ShaderState parsedBase = ShaderState.parse(base);
+        ShaderState parsedClouds = ShaderState.parse(withClouds);
+        check(!parsedBase.sameAs(parsedClouds), "ShaderState.sameAs detects flags difference");
+        check(parsedClouds.sameAs(ShaderState.parse(withClouds)), "ShaderState.sameAs matches equal flags");
+
+        NativeShaderBridge nsb = new NativeShaderBridge(new HostDiagRing());
+        final int[] applyCount = new int[] { 0 };
+        StateTarget target = new StateTarget() {
+            @Override public void apply(boolean en, int[] sp, int gf, int sf, int sr, int mc, int md, int d1) {
+                applyCount[0]++;
+            }
+        };
+
+        // Initially disabled and zeroed.
+        checkEq(0, nsb.appliedFlags(), "initial appliedFlags == 0");
+        check(!nsb.isSuppressVanillaClouds(), "initial suppress clouds false");
+        check(!nsb.isShadowPassActive(), "initial shadow pass false");
+        check(!nsb.isGbuffersActive(), "initial gbuffers false");
+
+        // Disabled packet carrying non-zero flags stays disabled with appliedFlags == 0.
+        byte[] disabledWithFlags = new byte[NativeShaderBridge.SHADER_STATE_BYTES];
+        ShaderState.encode(false, HostAbi.SHADER_STATE_FLAG_SUPPRESS_CLOUDS | HostAbi.SHADER_STATE_FLAG_SHADOW,
+                1024, 10, 20, 30, progs, disabledWithFlags, 0);
+        check(!nsb.syncShaderState(disabledWithFlags, target, 1, 2), "initial disabled packet with flags skipped");
+        checkEq(0, nsb.appliedFlags(), "disabled packet keeps appliedFlags == 0");
+        check(!nsb.isSuppressVanillaClouds(), "disabled packet suppress clouds false");
+
+        // Enable with SUPPRESS_CLOUDS only.
+        check(nsb.syncShaderState(withClouds, target, 1, 2), "enable with SUPPRESS_CLOUDS applied");
+        checkEq(1, applyCount[0], "apply count 1");
+        checkEq(HostAbi.SHADER_STATE_FLAG_SUPPRESS_CLOUDS, nsb.appliedFlags(), "appliedFlags == 8");
+        check(nsb.isSuppressVanillaClouds(), "suppress clouds true");
+        check(!nsb.isShadowPassActive(), "shadow pass false");
+        check(!nsb.isGbuffersActive(), "gbuffers false");
+        check(!nsb.syncShaderState(withClouds, target, 1, 2), "duplicate SUPPRESS_CLOUDS skipped");
+        checkEq(1, applyCount[0], "apply count still 1");
+
+        // Toggle to SHADOW | GBUFFERS only.
+        int sg = HostAbi.SHADER_STATE_FLAG_SHADOW | HostAbi.SHADER_STATE_FLAG_GBUFFERS;
+        byte[] pktSg = new byte[NativeShaderBridge.SHADER_STATE_BYTES];
+        ShaderState.encode(true, sg, 1024, 10, 20, 30, progs, pktSg, 0);
+        check(nsb.syncShaderState(pktSg, target, 1, 2), "SHADOW|GBUFFERS toggle applied");
+        checkEq(2, applyCount[0], "apply count 2");
+        checkEq(sg, nsb.appliedFlags(), "appliedFlags == SHADOW|GBUFFERS");
+        check(!nsb.isSuppressVanillaClouds(), "suppress clouds false");
+        check(nsb.isShadowPassActive(), "shadow pass true");
+        check(nsb.isGbuffersActive(), "gbuffers true");
+
+        // Enable all three flags together (SHADOW | GBUFFERS | SUPPRESS_CLOUDS).
+        int all = sg | HostAbi.SHADER_STATE_FLAG_SUPPRESS_CLOUDS;
+        byte[] pktAll = new byte[NativeShaderBridge.SHADER_STATE_BYTES];
+        ShaderState.encode(true, all, 1024, 10, 20, 30, progs, pktAll, 0);
+        check(nsb.syncShaderState(pktAll, target, 1, 2), "all-flags toggle applied");
+        checkEq(3, applyCount[0], "apply count 3");
+        checkEq(all, nsb.appliedFlags(), "appliedFlags == all");
+        check(nsb.isSuppressVanillaClouds(), "suppress clouds true (all)");
+        check(nsb.isShadowPassActive(), "shadow pass true (all)");
+        check(nsb.isGbuffersActive(), "gbuffers true (all)");
+
+        // Clear all flags while staying enabled.
+        check(nsb.syncShaderState(base, target, 1, 2), "clear flags applied");
+        checkEq(4, applyCount[0], "apply count 4");
+        checkEq(0, nsb.appliedFlags(), "appliedFlags == 0 while enabled");
+        check(!nsb.isSuppressVanillaClouds(), "suppress clouds false after clear");
+        check(!nsb.isShadowPassActive(), "shadow pass false after clear");
+        check(!nsb.isGbuffersActive(), "gbuffers false after clear");
+
+        // Reset on explicit disable even when wire flags byte stays non-zero.
+        check(nsb.syncShaderState(pktAll, target, 1, 2), "re-apply all flags");
+        check(nsb.syncShaderState(disabledWithFlags, target, 1, 2), "disable with non-zero flags applied");
+        checkEq(0, nsb.appliedFlags(), "appliedFlags reset on disable");
+        check(!nsb.isSuppressVanillaClouds(), "suppress clouds reset on disable");
+        check(!nsb.isShadowPassActive(), "shadow pass reset on disable");
+        check(!nsb.isGbuffersActive(), "gbuffers reset on disable");
+
+        // Reset on malformed payload.
+        check(nsb.syncShaderState(pktAll, target, 1, 2), "re-apply all flags before malformed");
+        check(nsb.syncShaderState(new byte[64], target, 1, 2), "malformed payload disables");
+        checkEq(0, nsb.appliedFlags(), "appliedFlags reset on malformed");
+        check(!nsb.isSuppressVanillaClouds(), "suppress clouds reset on malformed");
+
+        // Reset on null payload and on invalidateStateCache / reset.
+        check(nsb.syncShaderState(pktAll, target, 1, 2), "re-apply all flags before null");
+        check(nsb.syncShaderState((byte[]) null, target, 1, 2), "null payload disables");
+        checkEq(0, nsb.appliedFlags(), "appliedFlags reset on null");
+        check(nsb.syncShaderState(pktAll, target, 1, 2), "re-apply all flags before invalidate");
+        nsb.invalidateStateCache();
+        checkEq(0, nsb.appliedFlags(), "appliedFlags reset on invalidateStateCache");
+        check(!nsb.isSuppressVanillaClouds(), "suppress clouds reset on invalidateStateCache");
     }
 
     private static void testNativeShaderBridgeWithHostCoreRuntime() throws IOException {

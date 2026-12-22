@@ -143,6 +143,8 @@ public final class HostAbi {
     public static final int SHADER_STATE_FLAG_GBUFFERS = 2;
     /** ShaderStateWire flags bit 2: depth snapshot requested. */
     public static final int SHADER_STATE_FLAG_DEPTH_SNAPSHOT = 4;
+    /** ShaderStateWire flags bit 3: suppress vanilla clouds. */
+    public static final int SHADER_STATE_FLAG_SUPPRESS_CLOUDS = 8;
     /** Byte offset of enabled: u8 inside a ShaderStateWire payload. */
     public static final int SHADER_STATE_OFF_ENABLED = 0;
     /** Byte offset of flags: u8 inside a ShaderStateWire payload. */
@@ -1076,7 +1078,7 @@ public final class HostAbi {
     public static final class ShaderStateWire {
         /** Raw enabled byte ({@code 0} = off, {@code 1} = active). */
         public final int enabled;
-        /** Raw flag byte (bit 0 = shadow, bit 1 = gbuffers, bit 2 = depth snapshot). */
+        /** Raw flag byte (bit 0 = shadow, bit 1 = gbuffers, bit 2 = depth snapshot, bit 3 = suppress vanilla clouds). */
         public final int flags;
         /** Unsigned 16-bit shadow map resolution in pixels ({@code 0..65535}). */
         public final int shadowRes;

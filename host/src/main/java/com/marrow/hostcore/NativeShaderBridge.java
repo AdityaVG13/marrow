@@ -25,11 +25,11 @@ import java.util.Objects;
  *       {@value #CFG_SHADER_MSFU_HEX}).</li>
  *   <li><b>Native -> Host ({@code QUERY_SHADER_STATE}):</b> queries and parses the fixed
  *       {@value #SHADER_STATE_BYTES}-byte little-endian binary state record
- *       ({@code enabled: u8, pad: u8, shadow_res: u16, gbuffer_fbo: i32, shadow_fbo: i32,
+ *       ({@code enabled: u8, flags: u8, shadow_res: u16, gbuffer_fbo: i32, shadow_fbo: i32,
  *       depthtex1: i32, stage_programs[27]: i32}) and calls
- *       {@link HostCoreRuntime#setGbufferShaderPrograms} only when active state, FBO handles,
- *       shadow resolution, or stage program bindings change. Cleanly disables on {@code Off} or
- *       empty/unavailable queries.</li>
+ *       {@link HostCoreRuntime#setGbufferShaderPrograms} only when active state, flags, FBO
+ *       handles, shadow resolution, or stage program bindings change. Cleanly disables on
+ *       {@code Off} or empty/unavailable queries.</li>
  * </ol>
  */
 public final class NativeShaderBridge {
@@ -65,7 +65,10 @@ public final class NativeShaderBridge {
     /** Byte offset of {@code enabled: u8} ({@code 0} = off, non-zero = enabled). */
     public static final int OFF_ENABLED = HostAbi.SHADER_STATE_OFF_ENABLED;
 
-    /** Byte offset of {@code flags: u8} (formerly {@code pad}, ignored by change detection). */
+    /** Byte offset of {@code flags: u8} (semantic {@link HostAbi} {@code SHADER_STATE_FLAG_*} bitmask). */
+    public static final int OFF_FLAGS = HostAbi.SHADER_STATE_OFF_FLAGS;
+
+    /** Alias for {@link #OFF_FLAGS} retained for existing callers. */
     public static final int OFF_PAD = HostAbi.SHADER_STATE_OFF_FLAGS;
 
     /** Byte offset of {@code shadow_res: u16} (little-endian unsigned texel dimension). */
@@ -132,7 +135,7 @@ public final class NativeShaderBridge {
      */
     public static final class ShaderState {
         private boolean enabled;
-        private int pad;
+        private int flags;
         private int shadowRes;
         private int gbufferFbo;
         private int shadowFbo;
@@ -147,8 +150,14 @@ public final class NativeShaderBridge {
             return enabled;
         }
 
+        /** Returns the unsigned {@code ShaderStateWire.flags} byte ({@code 0..255}). */
+        public int flags() {
+            return flags;
+        }
+
+        /** Alias for {@link #flags()} retained for existing callers. */
         public int pad() {
-            return pad;
+            return flags;
         }
 
         public int shadowRes() {
@@ -191,7 +200,7 @@ public final class NativeShaderBridge {
         /** Resets all fields to disabled/zero. */
         public void clear() {
             this.enabled = false;
-            this.pad = 0;
+            this.flags = 0;
             this.shadowRes = 0;
             this.gbufferFbo = 0;
             this.shadowFbo = 0;
@@ -203,7 +212,7 @@ public final class NativeShaderBridge {
         public void copyFrom(ShaderState other) {
             Objects.requireNonNull(other, "other");
             this.enabled = other.enabled;
-            this.pad = other.pad;
+            this.flags = other.flags;
             this.shadowRes = other.shadowRes;
             this.gbufferFbo = other.gbufferFbo;
             this.shadowFbo = other.shadowFbo;
@@ -212,14 +221,15 @@ public final class NativeShaderBridge {
         }
 
         /**
-         * Returns {@code true} when semantic shader state matches {@code other} (ignoring the
-         * reserved {@code pad} byte).
+         * Returns {@code true} when semantic shader state matches {@code other}, including
+         * {@code flags}.
          */
         public boolean sameAs(ShaderState other) {
             if (other == null) {
                 return false;
             }
             if (this.enabled != other.enabled
+                    || this.flags != other.flags
                     || this.shadowRes != other.shadowRes
                     || this.gbufferFbo != other.gbufferFbo
                     || this.shadowFbo != other.shadowFbo
@@ -268,7 +278,7 @@ public final class NativeShaderBridge {
                 return false;
             }
             dst.enabled = wire.isEnabled();
-            dst.pad = wire.flags;
+            dst.flags = wire.flags;
             dst.shadowRes = wire.shadowRes;
             dst.gbufferFbo = Math.max(0, wire.gbufferFbo);
             dst.shadowFbo = Math.max(0, wire.shadowFbo);
@@ -279,7 +289,7 @@ public final class NativeShaderBridge {
             return true;
         }
 
-        /** Encodes a shader state record into a freshly allocated 124-byte array (pad = 0). */
+        /** Encodes a shader state record into a freshly allocated 124-byte array (flags = 0). */
         public static byte[] encode(
                 boolean enabled,
                 int shadowRes,
@@ -298,7 +308,7 @@ public final class NativeShaderBridge {
          */
         public static int encode(
                 boolean enabled,
-                int pad,
+                int flags,
                 int shadowRes,
                 int gbufferFbo,
                 int shadowFbo,
@@ -320,7 +330,7 @@ public final class NativeShaderBridge {
                         Math.min(stagePrograms.length, HostAbi.SHADER_STATE_STAGE_COUNT));
             }
             int written = HostAbi.packShaderState(
-                    enabled, pad, shadowRes, gbufferFbo, shadowFbo, depthTex1, stages, dst, offset);
+                    enabled, flags, shadowRes, gbufferFbo, shadowFbo, depthTex1, stages, dst, offset);
             if (written != HostAbi.SHADER_STATE_WIRE_BYTES) {
                 throw new IllegalStateException("Failed to pack QUERY_SHADER_STATE payload");
             }
@@ -344,6 +354,7 @@ public final class NativeShaderBridge {
     private final ShaderState appliedState = new ShaderState();
     private HostCoreRuntime activeRuntimeTarget;
     private int activeDepthSnapshotFbo;
+    private int appliedFlags;
     private int appliedDepthSnapshotFbo;
     private final StateTarget reusableRuntimeTarget = new StateTarget() {
         @Override public void apply(
@@ -432,6 +443,7 @@ public final class NativeShaderBridge {
     public void invalidateStateCache() {
         this.hasAppliedState = false;
         this.appliedState.clear();
+        this.appliedFlags = 0;
         this.appliedDepthSnapshotFbo = 0;
     }
 
@@ -719,6 +731,7 @@ public final class NativeShaderBridge {
             hasLastSentMsfu = false;
         }
         appliedState.copyFrom(parsedState);
+        appliedFlags = parsedState.flags & 0xFF;
         appliedDepthSnapshotFbo = resolvedDepthSnapshotFbo;
         hasAppliedState = true;
         stateApplyCount++;
@@ -737,6 +750,7 @@ public final class NativeShaderBridge {
     private boolean applyDisabled(StateTarget target, boolean fallbackEnabled) {
         boolean currentlyEnabled = hasAppliedState ? appliedState.enabled : fallbackEnabled;
         appliedState.clear();
+        appliedFlags = 0;
         appliedDepthSnapshotFbo = 0;
         hasAppliedState = true;
         if (!currentlyEnabled) {
@@ -803,6 +817,26 @@ public final class NativeShaderBridge {
 
     public boolean isShaderEnabled() {
         return hasAppliedState && appliedState.enabled;
+    }
+
+    /** Returns the applied {@code ShaderStateWire.flags} byte, or {@code 0} when disabled or invalid. */
+    public int appliedFlags() {
+        return isShaderEnabled() ? appliedFlags : 0;
+    }
+
+    /** Returns {@code true} when shaders are enabled and {@link HostAbi#SHADER_STATE_FLAG_SUPPRESS_CLOUDS} is set. */
+    public boolean isSuppressVanillaClouds() {
+        return isShaderEnabled() && (appliedFlags & HostAbi.SHADER_STATE_FLAG_SUPPRESS_CLOUDS) != 0;
+    }
+
+    /** Returns {@code true} when shaders are enabled and {@link HostAbi#SHADER_STATE_FLAG_SHADOW} is set. */
+    public boolean isShadowPassActive() {
+        return isShaderEnabled() && (appliedFlags & HostAbi.SHADER_STATE_FLAG_SHADOW) != 0;
+    }
+
+    /** Returns {@code true} when shaders are enabled and {@link HostAbi#SHADER_STATE_FLAG_GBUFFERS} is set. */
+    public boolean isGbuffersActive() {
+        return isShaderEnabled() && (appliedFlags & HostAbi.SHADER_STATE_FLAG_GBUFFERS) != 0;
     }
 
     /** Copies the last applied shader state into {@code dst}; returns {@code false} if none yet. */

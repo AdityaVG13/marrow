@@ -1333,6 +1333,8 @@ public final class CrossLangWireTest {
         checkEq(c[p++] & 0xFF, HostAbi.SHADER_STATE_FLAG_SHADOW, "C7 SHADER_STATE_FLAG_SHADOW");
         checkEq(c[p++] & 0xFF, HostAbi.SHADER_STATE_FLAG_GBUFFERS, "C7 SHADER_STATE_FLAG_GBUFFERS");
         checkEq(c[p++] & 0xFF, HostAbi.SHADER_STATE_FLAG_DEPTH_SNAPSHOT, "C7 SHADER_STATE_FLAG_DEPTH_SNAPSHOT");
+        checkEq(c[p++] & 0xFF, HostAbi.SHADER_STATE_FLAG_SUPPRESS_CLOUDS, "C7 SHADER_STATE_FLAG_SUPPRESS_CLOUDS");
+        checkEq(8L, HostAbi.SHADER_STATE_FLAG_SUPPRESS_CLOUDS, "C7 SHADER_STATE_FLAG_SUPPRESS_CLOUDS == 8");
         checkEq(le64(c, p), HostAbi.SHADER_STATE_OFF_ENABLED, "C7 SHADER_STATE_OFF_ENABLED"); p += 8;
         checkEq(le64(c, p), HostAbi.SHADER_STATE_OFF_FLAGS, "C7 SHADER_STATE_OFF_FLAGS"); p += 8;
         checkEq(le64(c, p), HostAbi.SHADER_STATE_OFF_SHADOW_RES, "C7 SHADER_STATE_OFF_SHADOW_RES"); p += 8;
@@ -2077,6 +2079,7 @@ public final class CrossLangWireTest {
         s.append("    c7.push(wire.SHADER_STATE_FLAG_SHADOW)\n");
         s.append("    c7.push(wire.SHADER_STATE_FLAG_GBUFFERS)\n");
         s.append("    c7.push(wire.SHADER_STATE_FLAG_DEPTH_SNAPSHOT)\n");
+        s.append("    c7.push(wire.SHADER_STATE_FLAG_SUPPRESS_CLOUDS)\n");
         s.append("    prim.push_u64_le(mut c7, wire.SHADER_STATE_OFF_ENABLED)\n");
         s.append("    prim.push_u64_le(mut c7, wire.SHADER_STATE_OFF_FLAGS)\n");
         s.append("    prim.push_u64_le(mut c7, wire.SHADER_STATE_OFF_SHADOW_RES)\n");
