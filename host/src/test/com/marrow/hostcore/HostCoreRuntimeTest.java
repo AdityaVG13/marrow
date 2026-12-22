@@ -75,6 +75,7 @@ public final class HostCoreRuntimeTest {
             testPortBusSerializerDeltaRingWorldSwitchCappedPoisonAndOldLightingRebuild(tmp);
             testBlockEntityLutQueryPublishingAndChunkRebuild(tmp);
             testTrackF2PortMirrorRingNetC2sMrcpAndBlockStates(tmp);
+            testTrackV4TerrainHelpersAndFogEncoding(tmp);
             System.out.println("[HostCoreRuntimeTest] PASS (" + passed + " checks)");
         } finally {
             deleteRecursive(tmp);
@@ -6486,6 +6487,67 @@ public final class HostCoreRuntimeTest {
             check(!bDed.configs.containsKey("shader.block_states_region"), "no config key written on dedicated server");
         } finally {
             rtDed.shutdown();
+        }
+    }
+
+    private static void testTrackV4TerrainHelpersAndFogEncoding(Path tmp) throws Exception {
+        checkEq(0x1F3L, HostAbi.HF_TERRAIN_REQ_PASS_MASK, "HF_TERRAIN_REQ_PASS_MASK == 0x1F3");
+        checkEq(0xCE0L, HostAbi.HF_UBO + HostCoreRuntime.UBO_EXTRA_TERRAIN_FOG_COLOR, "fog color at 0xCE0");
+        checkEq(0xCF0L, HostAbi.HF_UBO + HostCoreRuntime.UBO_EXTRA_TERRAIN_FOG_RANGE, "fog range at 0xCF0");
+        MockBackend b = new MockBackend();
+        b.hooksMask = 0L;
+        HostCoreRuntime rt = new HostCoreRuntime(b, tmp.resolve("v4-rt"), HostAbi.MC_1_21_1, true, false, false);
+        try {
+            rt.init(1L);
+            check(!rt.isVesselTerrainDrawActive(), "isVesselTerrainDrawActive false when bit 41 clear");
+            rt.hostFrame().putLong(HostAbi.HF_ACTIVE_HOOKS_MASK, HostAbi.HOOK_VESSEL_TERRAIN_DRAW);
+            rt.syncHooksMask();
+            check(rt.isVesselTerrainDrawActive(), "isVesselTerrainDrawActive true when bit 41 set");
+
+            OffHeapRegion hf = rt.hostFrame();
+            hf.putInt(HostAbi.HF_TERRAIN_DRAW_PASS_MASK, 0);
+            check(!HostCoreRuntime.didTerrainPassDraw(hf, HostAbi.OUT_CANCEL_EVENT, HostAbi.TERRAIN_PASS_BIT_SOLID),
+                "didTerrainPassDraw fails open when draw mask is 0");
+            hf.putInt(HostAbi.HF_TERRAIN_DRAW_PASS_MASK, HostAbi.TERRAIN_PASS_BIT_SOLID);
+            check(!HostCoreRuntime.didTerrainPassDraw(hf, 0, HostAbi.TERRAIN_PASS_BIT_SOLID),
+                "didTerrainPassDraw fails open without OUT_CANCEL_EVENT");
+            check(HostCoreRuntime.didTerrainPassDraw(hf, HostAbi.OUT_CANCEL_EVENT, HostAbi.TERRAIN_PASS_BIT_SOLID),
+                "didTerrainPassDraw true on matching bit + OUT_CANCEL_EVENT");
+            check(!HostCoreRuntime.didTerrainPassDraw(hf, HostAbi.OUT_CANCEL_EVENT, HostAbi.TERRAIN_PASS_BIT_TRANSLUCENT),
+                "didTerrainPassDraw false when requested layer bit is absent");
+            check(HostCoreRuntime.didTerrainPassDraw(hf, HostAbi.OUT_CANCEL_EVENT,
+                HostAbi.TERRAIN_PASS_BIT_SOLID | HostAbi.TERRAIN_PASS_BIT_CUTOUT_MIPPED | HostAbi.TERRAIN_PASS_BIT_CUTOUT),
+                "didTerrainPassDraw true for 26.1.2 OPAQUE group when Solid drew");
+            check(!HostCoreRuntime.didTerrainPassDraw(hf, HostAbi.OUT_CANCEL_EVENT, 0),
+                "didTerrainPassDraw false for passBit 0");
+            check(!HostCoreRuntime.didTerrainPassDraw(null, HostAbi.OUT_CANCEL_EVENT, HostAbi.TERRAIN_PASS_BIT_SOLID),
+                "didTerrainPassDraw false for null frame");
+
+            HostCoreRuntime.writeTerrainFogParams(hf, -0.5f, 0.25f, 1.8f, 0.9f, 16.0f, 192.0f,
+                HostCoreRuntime.TERRAIN_FOG_SHAPE_CYLINDRICAL, true);
+            checkEq(0.0f, hf.getFloat(0xCE0L), "fog r clamped to 0");
+            checkEq(0.25f, hf.getFloat(0xCE4L), "fog g written");
+            checkEq(1.0f, hf.getFloat(0xCE8L), "fog b clamped to 1");
+            checkEq(0.9f, hf.getFloat(0xCECL), "fog a written");
+            checkEq(16.0f, hf.getFloat(0xCF0L), "fog start written");
+            checkEq(192.0f, hf.getFloat(0xCF4L), "fog end written");
+            checkEq(HostCoreRuntime.TERRAIN_FOG_SHAPE_CYLINDRICAL, hf.getInt(0xCF8L), "fog shape cylindrical");
+            checkEq(1, hf.getInt(0xCFCL), "fog valid = 1");
+
+            HostCoreRuntime.writeTerrainFogParams(hf, 0.1f, 0.2f, 0.3f, 1.0f, -8.0f, 64.0f, 99, true);
+            checkEq(HostCoreRuntime.TERRAIN_FOG_SHAPE_SPHERICAL, hf.getInt(0xCF8L), "unknown fog shape normalizes spherical");
+            checkEq(1, hf.getInt(0xCFCL), "fog valid = 1 for spherical");
+
+            HostCoreRuntime.writeTerrainFogParams(hf, Float.NaN, 0.2f, 0.3f, 1.0f, 1.0f, 10.0f,
+                HostCoreRuntime.TERRAIN_FOG_SHAPE_CYLINDRICAL, true);
+            checkEq(0, hf.getInt(0xCFCL), "NaN fog clears valid = 0");
+            checkEq(0.0f, hf.getFloat(0xCE4L), "NaN fog clears color");
+            HostCoreRuntime.writeTerrainFogParams(hf, 0.1f, 0.2f, 0.3f, 1.0f, 1.0f, 10.0f,
+                HostCoreRuntime.TERRAIN_FOG_SHAPE_CYLINDRICAL, false);
+            checkEq(0, hf.getInt(0xCFCL), "valid=false clears valid = 0");
+            HostCoreRuntime.writeTerrainFogParams(null, 0.1f, 0.2f, 0.3f, 1.0f, 1.0f, 10.0f, 0, true);
+        } finally {
+            rt.shutdown();
         }
     }
 

@@ -106,6 +106,7 @@ public final class MinecraftAdapter26Test {
             testDropSuppressionNetS2cAndBeforeWorldLoad26(tmp);
             testScreenClosePauseBlockColorsAndPatchCache26(tmp);
             testTrackF2PlacementFaceHudDeferAndInput26(tmp);
+            testTrackV4TerrainMdiAndScreenFlags26(tmp);
         } finally {
             deleteRecursive(tmp);
             MinecraftAdapter26 cur = MinecraftAdapter26.active();
@@ -163,6 +164,16 @@ public final class MinecraftAdapter26Test {
             "26.1.2 targets CustomPacketPayload");
         check(Mc26PatchPlan.targetClasses().contains(Mc26PatchPlan.CLS_CLIENT_COMMON_PACKET_LISTENER),
             "26.1.2 targets ClientCommonPacketListenerImpl");
+        check(Mc26PatchPlan.targetClasses().contains(Mc26PatchPlan.CLS_CLIENT_LEVEL),
+            "26.1.2 targets ClientLevel");
+        check(!Mc26PatchPlan.targetClasses(true).contains(Mc26PatchPlan.CLS_CLIENT_LEVEL),
+            "26.1.2 server plan excludes ClientLevel");
+        checkEq(2, Mc26PatchPlan.clientChunkHooks().size(),
+            "Mc26PatchPlan declares 2 client-only ClientLevel chunk hooks");
+        checkEq(2, Mc26PatchPlan.hooksFor(Mc26PatchPlan.CLS_CLIENT_LEVEL, false, false, false).size(),
+            "ClientLevel has 2 client chunk hooks");
+        check(Mc26PatchPlan.hooksFor(Mc26PatchPlan.CLS_CLIENT_LEVEL, true, false, false).isEmpty(),
+            "ClientLevel has 0 dedicated-server hooks");
         check(Mc26PatchPlan.targetClasses().contains(Mc26PatchPlan.CLS_BLOCK),
             "26.1.2 targets Block");
 
@@ -3135,7 +3146,12 @@ public final class MinecraftAdapter26Test {
                 public int onDispatch(OffHeapRegion frame, long hookBit) {
                     firedHooks.add(Long.valueOf(hookBit));
                     if (hookBit == HostAbi.HOOK_TERRAIN_DRAW) {
-                        return terrainReturn.get();
+                        int rv = terrainReturn.get();
+                        if ((rv & HostAbi.OUT_CANCEL_EVENT) != 0) {
+                            frame.putInt(HostAbi.HF_TERRAIN_DRAW_PASS_MASK,
+                                frame.getByte(HostAbi.HF_TERRAIN_REQ_PASS_MASK) & 0xFF);
+                        }
+                        return rv;
                     }
                     if (hookBit == HostAbi.HOOK_INPUT || hookBit == HostAbi.HOOK_ITEM_ACTION) {
                         return inputReturn.get();
@@ -3200,11 +3216,14 @@ public final class MinecraftAdapter26Test {
 
             // ChunkSectionsToRender.renderGroup HEAD_VETO: allow vs veto, plus terrain atlas update to 77.
             terrainReturn.set(0);
-            check(!MinecraftAdapter26.onTerrainDraw(sections, null, null), "terrain draw allowed");
+            frame.putInt(HostAbi.HF_TERRAIN_DRAW_PASS_MASK, 0);
+            check(!MinecraftAdapter26.onTerrainDraw(sections, "OPAQUE", null), "terrain draw allowed");
             checkEq(77, frame.getInt(HostAbi.HF_TERRAIN_ATLAS_TEX), "HF_TERRAIN_ATLAS_TEX == 77");
             checkEq(44, frame.getInt(HostAbi.HF_LIGHTMAP_TEX_ID), "HF_LIGHTMAP_TEX_ID == 44");
             terrainReturn.set(HostAbi.OUT_CANCEL_EVENT);
-            check(MinecraftAdapter26.onTerrainDraw(sections, null, null), "terrain draw vetoed");
+            check(!MinecraftAdapter26.onTerrainDraw(sections, null, null), "null layer group fails open");
+            check(MinecraftAdapter26.onTerrainDraw(sections, "OPAQUE", null), "terrain draw vetoed on matching draw mask");
+            frame.putInt(HostAbi.HF_TERRAIN_DRAW_PASS_MASK, 0);
             terrainReturn.set(0);
 
             // Render frame + LevelRenderer.renderLevel -> real depthFar, eyeInWater, modelView, viewProj.
@@ -6801,6 +6820,263 @@ public final class MinecraftAdapter26Test {
             ad.uninstall();
             rt.shutdown();
             ProxyBlockFactory.resetRuntimeStateForTest();
+        }
+    }
+
+    public enum V4LayerGroup26 { OPAQUE, TRANSLUCENT, TRIPWIRE }
+    public static class V4ContainerScreen26 {}
+    public static final class V4EditBox26 {
+        public boolean visible;
+        public boolean focused;
+        public boolean isVisible() { return visible; }
+        public boolean isFocused() { return focused; }
+    }
+    public static final class V4CreativeScreen26 extends V4ContainerScreen26 {
+        private final V4EditBox26 searchBox = new V4EditBox26();
+    }
+    public static final class V4ChatScreen26 {}
+    public static final class V4KeyEv26 {
+        public final int key;
+        public V4KeyEv26(int key) { this.key = key; }
+        public int key() { return key; }
+        public int scancode() { return 0; }
+        public int modifiers() { return 0; }
+    }
+    public static final class V4ChunkPos26 {
+        public final int x;
+        public final int z;
+        public V4ChunkPos26(int x, int z) { this.x = x; this.z = z; }
+    }
+    public static final class V4Chunk26 {
+        public final V4ChunkPos26 pos;
+        public V4Chunk26(int x, int z) { this.pos = new V4ChunkPos26(x, z); }
+        public V4ChunkPos26 getPos() { return pos; }
+        public Object[] getSections() { return new Object[0]; }
+    }
+    public static final class V4Level26 {
+        public final boolean client;
+        public int chunkLookups;
+        public V4Level26(boolean client) { this.client = client; }
+        public boolean isClientSide() { return client; }
+        public V4Level26 getChunkSource() { return this; }
+        public V4Chunk26 getChunkNow(int cx, int cz) { chunkLookups++; return new V4Chunk26(cx, cz); }
+    }
+    public static final class V4Mc26 {
+        public Object screen;
+        public int modelManagerCalls;
+        public Object getModelManager() { modelManagerCalls++; return null; }
+    }
+
+    private static void testTrackV4TerrainMdiAndScreenFlags26(Path tmp) throws Exception {
+        String cMc = V4Mc26.class.getName().replace('.', '/');
+        String cCs = V4ContainerScreen26.class.getName().replace('.', '/');
+        String cCr = V4CreativeScreen26.class.getName().replace('.', '/');
+        String cEb = V4EditBox26.class.getName().replace('.', '/');
+        String cKey = V4KeyEv26.class.getName().replace('.', '/');
+        String cBtn = F2Btn26.class.getName().replace('.', '/');
+        String cCp = V4ChunkPos26.class.getName().replace('.', '/');
+        String cCk = V4Chunk26.class.getName().replace('.', '/');
+        String cLv = V4Level26.class.getName().replace('.', '/');
+        byte[] mv = buildV13Mvmap26(
+            new String[][] {
+                { Mc26PatchPlan.CLS_MINECRAFT, cMc },
+                { "net/minecraft/client/gui/screens/inventory/AbstractContainerScreen", cCs },
+                { "net/minecraft/client/gui/screens/inventory/CreativeModeInventoryScreen", cCr },
+                { "net/minecraft/client/gui/components/EditBox", cEb },
+                { "net/minecraft/client/input/KeyEvent", cKey },
+                { "net/minecraft/client/input/MouseButtonInfo", cBtn },
+                { "net/minecraft/world/level/ChunkPos", cCp },
+                { "net/minecraft/world/level/chunk/ChunkAccess", cCk },
+                { "net/minecraft/world/level/chunk/LevelChunk", cCk },
+                { Mc26PatchPlan.CLS_LEVEL, cLv },
+                { "net/minecraft/world/level/LevelAccessor", cLv },
+                { "net/minecraft/world/level/chunk/ChunkSource", cLv },
+            },
+            new String[][] {
+                { Mc26PatchPlan.CLS_MINECRAFT, "screen", "screen", "Ljava/lang/Object;" },
+                { "net/minecraft/client/gui/screens/inventory/CreativeModeInventoryScreen",
+                    "searchBox", "searchBox", "L" + cEb + ";" },
+                { "net/minecraft/world/level/ChunkPos", "x", "x", "I" },
+                { "net/minecraft/world/level/ChunkPos", "z", "z", "I" },
+            },
+            new String[][] {
+                { Mc26PatchPlan.CLS_MINECRAFT, "getModelManager",
+                    "()L" + Mc26PatchPlan.CLS_MODEL_MANAGER + ";", "getModelManager", "()Ljava/lang/Object;" },
+                { "net/minecraft/client/gui/components/EditBox", "isVisible", "()Z", "isVisible", "()Z" },
+                { "net/minecraft/client/gui/components/EditBox", "isFocused", "()Z", "isFocused", "()Z" },
+                { "net/minecraft/client/input/KeyEvent", "key", "()I", "key", "()I" },
+                { "net/minecraft/client/input/KeyEvent", "scancode", "()I", "scancode", "()I" },
+                { "net/minecraft/client/input/KeyEvent", "modifiers", "()I", "modifiers", "()I" },
+                { "net/minecraft/client/input/MouseButtonInfo", "button", "()I", "button", "()I" },
+                { "net/minecraft/client/input/MouseButtonInfo", "modifiers", "()I", "modifiers", "()I" },
+                { Mc26PatchPlan.CLS_LEVEL, "isClientSide", "()Z", "isClientSide", "()Z" },
+                { "net/minecraft/world/level/LevelAccessor", "getChunkSource",
+                    "()Lnet/minecraft/world/level/chunk/ChunkSource;", "getChunkSource", "()L" + cLv + ";" },
+                { "net/minecraft/world/level/chunk/ChunkSource", "getChunkNow",
+                    "(II)Lnet/minecraft/world/level/chunk/LevelChunk;", "getChunkNow", "(II)L" + cCk + ";" },
+                { "net/minecraft/world/level/chunk/ChunkAccess", "getPos",
+                    "()Lnet/minecraft/world/level/ChunkPos;", "getPos", "()L" + cCp + ";" },
+                { "net/minecraft/world/level/chunk/ChunkAccess", "getSections",
+                    "()[Lnet/minecraft/world/level/chunk/LevelChunkSection;", "getSections", "()[Ljava/lang/Object;" },
+            }
+        );
+        MockBackend b = new MockBackend();
+        final List<Integer> seenReqMasks = new ArrayList<Integer>();
+        final AtomicInteger drawCalls = new AtomicInteger();
+        final AtomicInteger nextDrawMask = new AtomicInteger();
+        final AtomicInteger nextOut = new AtomicInteger();
+        final int[] seenFogMeta = new int[2];
+        final float[] seenFogColor = new float[3];
+        b.hooksMask = 0L;
+        b.onDispatch = new MockBackend.DispatchCallback() {
+            @Override
+            public int onDispatch(OffHeapRegion frame, long hookBit) {
+                if (hookBit == HostAbi.HOOK_TERRAIN_DRAW) {
+                    drawCalls.incrementAndGet();
+                    seenReqMasks.add(Integer.valueOf(frame.getByte(HostAbi.HF_TERRAIN_REQ_PASS_MASK) & 0xFF));
+                    seenFogColor[0] = frame.getFloat(0xCE0L);
+                    seenFogColor[1] = frame.getFloat(0xCE4L);
+                    seenFogColor[2] = frame.getFloat(0xCE8L);
+                    seenFogMeta[0] = frame.getInt(0xCF8L);
+                    seenFogMeta[1] = frame.getInt(0xCFCL);
+                    int dm = nextDrawMask.get();
+                    if (dm != 0) {
+                        frame.putInt(HostAbi.HF_TERRAIN_DRAW_PASS_MASK,
+                            frame.getInt(HostAbi.HF_TERRAIN_DRAW_PASS_MASK) | dm);
+                    }
+                    return nextOut.get();
+                } else if (hookBit == HostAbi.HOOK_INPUT) {
+                    return nextOut.get();
+                }
+                return 0;
+            }
+        };
+        VesselPatchHooks.resetForTest();
+        VesselConfigBridge.applyConfig("vessel.profile", "off");
+        HostCoreRuntime rt = new HostCoreRuntime(b, tmp.resolve("v4-26"), HostAbi.MC_26_1_2, true, false, false);
+        MinecraftAdapter26 ad = new MinecraftAdapter26(rt);
+        try {
+            rt.loadMappings(mv);
+            rt.init(1L);
+            ad.install();
+            V4Mc26 mc = new V4Mc26();
+            MinecraftAdapter26.onMinecraftInit(mc);
+            check("0".equals(b.configs.get("ui.mc_container_screen")), "V4 26 init resets container=0");
+            check("0".equals(b.configs.get("ui.mc_creative_screen")), "V4 26 init resets creative=0");
+            check("0".equals(b.configs.get("ui.mc_creative_search")), "V4 26 init resets search=0");
+
+            // Arm B gate: HOOK_VESSEL_TERRAIN_DRAW == 0 skips client chunk ingest & MMDL2 export.
+            V4Level26 cliLvl = new V4Level26(true);
+            V4Level26 srvLvl = new V4Level26(false);
+            MinecraftAdapter26.onChunkLoad(cliLvl, new V4ChunkPos26(1, 2));
+            checkEq(0L, cliLvl.chunkLookups, "V4 26 Arm B skips client onChunkLoad ingest");
+            MinecraftAdapter26.onModelApplyTail(null, null);
+            checkEq(0L, mc.modelManagerCalls, "V4 26 Arm B skips exportVesselMmdl2IfReady");
+
+            // Enable HOOK_VESSEL_TERRAIN_DRAW + HOOK_INPUT.
+            OffHeapRegion hf = rt.hostFrame();
+            hf.putLong(HostAbi.HF_ACTIVE_HOOKS_MASK, HostAbi.HOOK_VESSEL_TERRAIN_DRAW | HostAbi.HOOK_INPUT);
+            rt.syncHooksMask();
+            MinecraftAdapter26.onChunkLoad(srvLvl, new V4ChunkPos26(2, 3));
+            checkEq(0L, srvLvl.chunkLookups, "V4 26 skips integrated-server double ingest");
+            MinecraftAdapter26.onChunkLoad(cliLvl, new V4ChunkPos26(2, 3));
+            checkEq(1L, cliLvl.chunkLookups, "V4 26 Arm C ingests client chunk via ChunkPos");
+            MinecraftAdapter26.onModelApplyTail(null, null);
+            checkEq(1L, mc.modelManagerCalls, "V4 26 Arm C invokes exportVesselMmdl2IfReady");
+
+            // Live fog via lastFogColor + uniforms range + OPAQUE/TRANSLUCENT/TRIPWIRE/null + fail-open + shader bypass.
+            Field fHasFog = MinecraftAdapter26.class.getDeclaredField("hasLastFogColor");
+            Field fR = MinecraftAdapter26.class.getDeclaredField("lastFogR");
+            Field fG = MinecraftAdapter26.class.getDeclaredField("lastFogG");
+            Field fB = MinecraftAdapter26.class.getDeclaredField("lastFogB");
+            fHasFog.setAccessible(true); fR.setAccessible(true); fG.setAccessible(true); fB.setAccessible(true);
+            fHasFog.setBoolean(ad, true); fR.setFloat(ad, 0.2f); fG.setFloat(ad, 0.4f); fB.setFloat(ad, 0.8f);
+            ShaderGbufferBridge.ShaderFrameUniforms u = rt.shaderGbufferBridge().getUniforms();
+            u.fogStart = 20.0f; u.fogEnd = 120.0f;
+            rt.renderFrameSync().setEyeInWater(0);
+
+            nextOut.set(HostAbi.OUT_CANCEL_EVENT);
+            nextDrawMask.set(HostAbi.TERRAIN_PASS_BIT_SOLID);
+            check(MinecraftAdapter26.onTerrainDraw(null, V4LayerGroup26.OPAQUE, null),
+                "V4 26 OPAQUE vetoed when Solid drew");
+            checkEq(7L, seenReqMasks.get(0).intValue(), "V4 26 OPAQUE req mask = 0x07");
+            checkEq(0L, hf.getByte(HostAbi.HF_TERRAIN_REQ_PASS_MASK) & 0xFF, "V4 26 req mask cleared");
+            check(Math.abs(seenFogColor[0] - 0.2f) < 1e-6f && Math.abs(seenFogColor[1] - 0.4f) < 1e-6f
+                && Math.abs(seenFogColor[2] - 0.8f) < 1e-6f, "V4 26 fog color written");
+            checkEq((long) HostCoreRuntime.TERRAIN_FOG_SHAPE_CYLINDRICAL, seenFogMeta[0], "V4 26 air fog cylindrical");
+            checkEq(1L, seenFogMeta[1], "V4 26 fog valid = 1");
+
+            // TRANSLUCENT fails open when only SOLID is in HF_TERRAIN_DRAW_PASS_MASK.
+            rt.renderFrameSync().setEyeInWater(1);
+            nextDrawMask.set(0);
+            check(!MinecraftAdapter26.onTerrainDraw(null, V4LayerGroup26.TRANSLUCENT, null),
+                "V4 26 TRANSLUCENT fails open without matching draw bit");
+            checkEq(8L, seenReqMasks.get(1).intValue(), "V4 26 TRANSLUCENT req mask = 0x08");
+            checkEq((long) HostCoreRuntime.TERRAIN_FOG_SHAPE_SPHERICAL, seenFogMeta[0], "V4 26 water fog spherical");
+
+            int beforeSkip = drawCalls.get();
+            check(!MinecraftAdapter26.onTerrainDraw(null, V4LayerGroup26.TRIPWIRE, null), "V4 26 TRIPWIRE skips");
+            check(!MinecraftAdapter26.onTerrainDraw(null, null, null), "V4 26 null skips");
+            checkEq((long) beforeSkip, drawCalls.get(), "V4 26 skipped groups make 0 dispatches");
+
+            hf.putInt(HostAbi.HF_ACTIVE_PACK_IDX, 2);
+            check(!MinecraftAdapter26.onTerrainDraw(null, V4LayerGroup26.OPAQUE, null),
+                "V4 26 bypasses MDI when shader pack is active");
+            checkEq((long) beforeSkip, drawCalls.get(), "V4 26 shader bypass makes 0 dispatches");
+            hf.putInt(HostAbi.HF_ACTIVE_PACK_IDX, 0);
+
+            // Stale marrowScreenOpen cleared on vanilla screen + 3D gameplay right-click allowed.
+            nextOut.set(0);
+            mc.screen = null;
+            ad.onOpenScreen(0, 21, 0, 0L, true);
+            check(ad.isMarrowScreenOpen(), "V4 26 marrowScreenOpen true");
+            mc.screen = new V4ChatScreen26();
+            check(!MinecraftAdapter26.onKeyPress(null, 1L, InputDpiNormalizer.KEY_ACTION_PRESS,
+                new V4KeyEv26(InputDpiNormalizer.KEY_ESCAPE)), "V4 26 Escape with vanilla screen not vetoed");
+            check(!ad.isMarrowScreenOpen(), "V4 26 vanilla screen cleared stale marrowScreenOpen");
+            mc.screen = null;
+            check(!MinecraftAdapter26.onMouseButton(null, 1L, new F2Btn26(1), 1),
+                "V4 26 3D right-click allowed after vanilla screen close");
+            check(!MinecraftAdapter26.onMouseButton(null, 1L, new F2Btn26(0), 1),
+                "V4 26 3D left-click allowed");
+
+            // JEI screen-type flags + dedup + teardown reset.
+            mc.screen = new V4ChatScreen26();
+            ad.onTick(mc, HostAbi.MC_26_1_2);
+            check("0".equals(b.configs.get("ui.mc_container_screen")), "V4 26 chat container=0");
+            int steady = b.setConfigCalls.get();
+            ad.onTick(mc, HostAbi.MC_26_1_2);
+            checkEq((long) steady, b.setConfigCalls.get(), "V4 26 steady chat 0 setConfig calls");
+
+            V4CreativeScreen26 cr = new V4CreativeScreen26();
+            cr.searchBox.visible = false;
+            cr.searchBox.focused = true;
+            mc.screen = cr;
+            ad.onTick(mc, HostAbi.MC_26_1_2);
+            check("1".equals(b.configs.get("ui.mc_container_screen")), "V4 26 creative container=1");
+            check("1".equals(b.configs.get("ui.mc_creative_screen")), "V4 26 creative=1");
+            check("0".equals(b.configs.get("ui.mc_creative_search")), "V4 26 hidden creative search=0");
+            cr.searchBox.visible = true;
+            ad.onTick(mc, HostAbi.MC_26_1_2);
+            check("1".equals(b.configs.get("ui.mc_creative_search")), "V4 26 creative search=1");
+
+            ad.uninstall();
+            check("0".equals(b.configs.get("ui.mc_container_screen")), "V4 26 uninstall resets container=0");
+            check("0".equals(b.configs.get("ui.mc_creative_screen")), "V4 26 uninstall resets creative=0");
+            check("0".equals(b.configs.get("ui.mc_creative_search")), "V4 26 uninstall resets search=0");
+
+            ad.install();
+            MinecraftAdapter26.onMinecraftInit(mc);
+            ad.onTick(mc, HostAbi.MC_26_1_2);
+            check("1".equals(b.configs.get("ui.mc_creative_search")), "V4 26 re-init restores search=1");
+            ad.onShutdown(mc);
+            check("0".equals(b.configs.get("ui.mc_container_screen")), "V4 26 shutdown resets container=0");
+            check("0".equals(b.configs.get("ui.mc_creative_screen")), "V4 26 shutdown resets creative=0");
+            check("0".equals(b.configs.get("ui.mc_creative_search")), "V4 26 shutdown resets search=0");
+        } finally {
+            ad.uninstall();
+            rt.shutdown();
+            VesselPatchHooks.resetForTest();
         }
     }
 

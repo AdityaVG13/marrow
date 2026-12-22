@@ -108,6 +108,18 @@ public final class HostCoreRuntime {
     /** Native config key publishing the retained off-heap {@code MMD2} model pack region descriptor. */
     public static final String CFG_VESSEL_MMDL2_REGION = "vessel.mmdl2_region";
 
+    /** Relative byte offset of {@code BloodUbo.extra[22]} ({@code [r, g, b, a]: f32[4]}, host {@code 0xCE0..0xCEF}). */
+    static final long UBO_EXTRA_TERRAIN_FOG_COLOR = 1760L;
+
+    /** Relative byte offset of {@code BloodUbo.extra[23]} ({@code [start: f32, end: f32, shape: i32, valid: u32]}, host {@code 0xCF0..0xCFF}). */
+    static final long UBO_EXTRA_TERRAIN_FOG_RANGE = 1776L;
+
+    /** Spherical terrain linear fog shape ({@code gpu.TERRAIN_FOG_SHAPE_SPHERICAL}). */
+    static final int TERRAIN_FOG_SHAPE_SPHERICAL = 0;
+
+    /** Cylindrical terrain linear fog shape ({@code gpu.TERRAIN_FOG_SHAPE_CYLINDRICAL}). */
+    static final int TERRAIN_FOG_SHAPE_CYLINDRICAL = 1;
+
     /**
      * Native config key publishing the off-heap {@code MCD1} component delta {@link DualSpscRing}
      * descriptor formatted as {@code "<addr>:<len>"} (unsigned decimal byte address and total
@@ -7383,6 +7395,76 @@ public final class HostCoreRuntime {
     public int serverDimension() { return serverDimensionId; }
     public boolean isBridgeInstalled() { return bridgeInstalled; }
     public long activeHooksMask() { return activeHooksMask; }
+
+    /** Returns {@code true} when native terrain MDI draw dispatch ({@link HostAbi#HOOK_VESSEL_TERRAIN_DRAW}) is active. */
+    boolean isVesselTerrainDrawActive() {
+        return (activeHooksMask & HostAbi.HOOK_VESSEL_TERRAIN_DRAW) != 0L;
+    }
+
+    /**
+     * Returns {@code true} only when native terrain dispatch requested cancellation and reported
+     * at least one matching pass bit in {@link HostAbi#HF_TERRAIN_DRAW_PASS_MASK}.
+     * Always fails open ({@code false}) otherwise so vanilla terrain cannot disappear.
+     */
+    static boolean didTerrainPassDraw(OffHeapRegion frame, int outFlags, int passBit) {
+        if (passBit == 0
+            || (outFlags & HostAbi.OUT_CANCEL_EVENT) == 0
+            || frame == null
+            || frame.byteSize() < HostAbi.HF_TERRAIN_DRAW_PASS_MASK + 4L) {
+            return false;
+        }
+        return (frame.getInt(HostAbi.HF_TERRAIN_DRAW_PASS_MASK) & passBit) != 0;
+    }
+
+    /**
+     * Encodes live linear terrain fog into {@code BloodUbo.extra[22..23]} ({@code 0xCE0..0xCFF})
+     * matching {@code rt_decode_terrain_fog_params}. Writes {@code fog_valid = 0} (clearing all
+     * fields) when {@code valid} is {@code false} or any float argument is non-finite.
+     */
+    static void writeTerrainFogParams(
+        OffHeapRegion frame,
+        float r,
+        float g,
+        float b,
+        float a,
+        float start,
+        float end,
+        int shape,
+        boolean valid
+    ) {
+        long colOff = HostAbi.HF_UBO + UBO_EXTRA_TERRAIN_FOG_COLOR;
+        long rngOff = HostAbi.HF_UBO + UBO_EXTRA_TERRAIN_FOG_RANGE;
+        if (frame == null || frame.byteSize() < rngOff + 16L) {
+            return;
+        }
+        boolean ok = valid
+            && Float.isFinite(r)
+            && Float.isFinite(g)
+            && Float.isFinite(b)
+            && Float.isFinite(a)
+            && Float.isFinite(start)
+            && Float.isFinite(end);
+        if (!ok) {
+            frame.putFloat(colOff, 0.0f);
+            frame.putFloat(colOff + 4L, 0.0f);
+            frame.putFloat(colOff + 8L, 0.0f);
+            frame.putFloat(colOff + 12L, 0.0f);
+            frame.putFloat(rngOff, 0.0f);
+            frame.putFloat(rngOff + 4L, 0.0f);
+            frame.putInt(rngOff + 8L, TERRAIN_FOG_SHAPE_SPHERICAL);
+            frame.putInt(rngOff + 12L, 0);
+            return;
+        }
+        frame.putFloat(colOff, Math.max(0.0f, Math.min(1.0f, r)));
+        frame.putFloat(colOff + 4L, Math.max(0.0f, Math.min(1.0f, g)));
+        frame.putFloat(colOff + 8L, Math.max(0.0f, Math.min(1.0f, b)));
+        frame.putFloat(colOff + 12L, Math.max(0.0f, Math.min(1.0f, a)));
+        frame.putFloat(rngOff, start);
+        frame.putFloat(rngOff + 4L, end);
+        frame.putInt(rngOff + 8L, shape == TERRAIN_FOG_SHAPE_CYLINDRICAL
+            ? TERRAIN_FOG_SHAPE_CYLINDRICAL : TERRAIN_FOG_SHAPE_SPHERICAL);
+        frame.putInt(rngOff + 12L, 1);
+    }
     public int lastOutFlags() { return lastOutFlags; }
 
     /**

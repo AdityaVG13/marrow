@@ -116,6 +116,7 @@ public final class MinecraftAdapter21Test {
         testScreenClosePauseBlockColorsAndPatchCache21();
         testVanillaChunkEntityAttrib21EndToEndWiring();
         testTrackF2PlacementFaceOverlayInputAndBlockStates21();
+        testTrackV4TerrainMdiAndScreenFlags21();
         testRealMvmapAndJarVerification(repoRoot, explicitMvmap, requireReal);
 
         System.out.println("[MinecraftAdapter21Test] passed=" + passed + " failed=" + failed);
@@ -1626,6 +1627,14 @@ public final class MinecraftAdapter21Test {
                 "renderSectionLayer gbuffer HEAD ordered after HEAD_VETO");
             check(cloudSkipIdx >= 0 && cloudGbHeadIdx > cloudSkipIdx,
                 "renderClouds shouldSkipVanillaClouds HEAD_VETO ordered before gbuffer HEAD");
+            boolean hasSetSectionDirty4 = false;
+            for (ClassFilePatcherV2.MethodHook eh : lrPlan.extraMethodHooks()) {
+                if ("(IIIZ)V".equals(eh.methodDesc) && "onSectionDirty".equals(eh.targetName)
+                    && eh.point == ClassFilePatcherV2.Point.TAIL) {
+                    hasSetSectionDirty4 = true;
+                }
+            }
+            check(hasSetSectionDirty4, "LevelRenderer extraMethodHooks includes setSectionDirty(IIIZ)V -> onSectionDirty");
         }
         Mc21PatchPlan.ClassPlan mmPlan = fullPlan.classPlanByMojang(Mc21PatchPlan.MOJANG_MODEL_MANAGER);
         boolean hasReloadHead = false;
@@ -2274,13 +2283,18 @@ public final class MinecraftAdapter21Test {
                 checkEq(Float.floatToIntBits(0.5f), clientEvents.get(1)[2], "event[1] scroll dx=0.5");
                 checkEq(Float.floatToIntBits(-1.5f), clientEvents.get(1)[3], "event[1] scroll dy=-1.5");
 
-                // Terrain draw HEAD_VETO & setSectionDirty.
+                // Terrain draw HEAD_VETO & setSectionDirty (fail open unless OUT_CANCEL_EVENT + draw mask match).
                 backend.nextOutFlags = 0;
+                hf.putInt(HostAbi.HF_TERRAIN_DRAW_PASS_MASK, 0);
                 check(!ad.onTerrainDraw(mc.f, "solid", 0, 0, 0, mv, proj, HostAbi.MC_1_21_1),
                     "onTerrainDraw false without cancel");
                 backend.nextOutFlags = HostAbi.OUT_CANCEL_EVENT;
+                check(!ad.onTerrainDraw(mc.f, "solid", 0, 0, 0, mv, proj, HostAbi.MC_1_21_1),
+                    "onTerrainDraw fails open when HF_TERRAIN_DRAW_PASS_MASK is 0");
+                hf.putInt(HostAbi.HF_TERRAIN_DRAW_PASS_MASK, HostAbi.TERRAIN_PASS_BIT_SOLID);
                 check(ad.onTerrainDraw(mc.f, "solid", 0, 0, 0, mv, proj, HostAbi.MC_1_21_1),
-                    "onTerrainDraw true on OUT_CANCEL_EVENT");
+                    "onTerrainDraw true on OUT_CANCEL_EVENT + matching draw mask");
+                hf.putInt(HostAbi.HF_TERRAIN_DRAW_PASS_MASK, 0);
                 backend.nextOutFlags = 0;
                 ad.onSectionDirty(mc.f, 3, -1, 5, HostAbi.MC_1_21_1);
                 checkEq(1L, ad.dirtySectionEvents(), "onSectionDirty increments counter");
@@ -7845,6 +7859,355 @@ public final class MinecraftAdapter21Test {
 
     private static void checkEq(long expected, long actual, String msg) {
         check(expected == actual, msg + " (expected=" + expected + ", actual=" + actual + ")");
+    }
+
+    public static final class V4Rt21 {
+        public static final V4Rt21 SOLID = new V4Rt21();
+        public static final V4Rt21 CUTOUT_MIPPED = new V4Rt21();
+        public static final V4Rt21 CUTOUT = new V4Rt21();
+        public static final V4Rt21 TRANSLUCENT = new V4Rt21();
+        public static final V4Rt21 TRIPWIRE = new V4Rt21();
+        public static V4Rt21 solid() { return SOLID; }
+        public static V4Rt21 cutoutMipped() { return CUTOUT_MIPPED; }
+        public static V4Rt21 cutout() { return CUTOUT; }
+        public static V4Rt21 translucent() { return TRANSLUCENT; }
+        public static V4Rt21 tripwire() { return TRIPWIRE; }
+    }
+    public static final class V4Rs21 {
+        public static float[] fogColor = new float[] { 0.4f, 0.5f, 0.6f, 1.0f };
+        public static float fogStart = 32.0f;
+        public static float fogEnd = 160.0f;
+        public static float[] getShaderFogColor() { return fogColor; }
+        public static float getShaderFogStart() { return fogStart; }
+        public static float getShaderFogEnd() { return fogEnd; }
+    }
+    public static class V4ContainerScreen21 {}
+    public static final class V4EditBox21 {
+        public boolean visible;
+        public boolean focused;
+        public boolean isVisible() { return visible; }
+        public boolean isFocused() { return focused; }
+    }
+    public static final class V4CreativeScreen21 extends V4ContainerScreen21 {
+        private final V4EditBox21 searchBox = new V4EditBox21();
+    }
+    public static final class V4ChatScreen21 {}
+    public static final class V4ChunkPos21 {
+        public final int x;
+        public final int z;
+        public V4ChunkPos21(int x, int z) { this.x = x; this.z = z; }
+    }
+    public static final class V4Chunk21 {
+        public final V4ChunkPos21 pos;
+        public V4Chunk21(int x, int z) { this.pos = new V4ChunkPos21(x, z); }
+        public V4ChunkPos21 getPos() { return pos; }
+        public Object[] getSections() { return new Object[0]; }
+    }
+    public static final class V4Level21 {
+        public final boolean isClientSide;
+        public int chunkLookups;
+        public V4Level21(boolean client) { this.isClientSide = client; }
+        public V4Level21 getChunkSource() { return this; }
+        public V4Chunk21 getChunkNow(int cx, int cz) { chunkLookups++; return new V4Chunk21(cx, cz); }
+    }
+    public static final class V4Lr21 {
+        public V4Level21 level;
+        public V4Lr21(V4Level21 level) { this.level = level; }
+    }
+    public static final class V4Mc21 {
+        public Object screen;
+        public int modelManagerCalls;
+        public Object getModelManager() { modelManagerCalls++; return null; }
+    }
+
+    private static void testTrackV4TerrainMdiAndScreenFlags21() throws Exception {
+        // 1. Minimal LevelRenderer MVMAP attaches setSectionDirty(IIIZ)V via extraMethodHooks without inflating primary hook count.
+        List<RawEntry> sdEntries = new ArrayList<RawEntry>();
+        sdEntries.add(rawClass(Mc21PatchPlan.MOJANG_LEVEL_RENDERER, "fake/Lr"));
+        sdEntries.add(rawMethod(Mc21PatchPlan.MOJANG_LEVEL_RENDERER, "setSectionDirty", "(III)V", "sd3", "(III)V"));
+        sdEntries.add(rawMethod(Mc21PatchPlan.MOJANG_LEVEL_RENDERER, "setSectionDirty", "(IIIZ)V", "sd4", "(IIIZ)V"));
+        SymbolTable sdSym = SymbolTable.parse(buildMvmap(HostAbi.MC_1_21_1, sdEntries));
+        Mc21PatchPlan sdPlan = Mc21PatchPlan.resolve(sdSym, false, false, null);
+        checkEq(1, sdPlan.targetClassCount(), "V4 1.21.1 minimal plan targets 1 class");
+        checkEq(1, sdPlan.totalHooks(), "V4 1.21.1 setSectionDirty(IIIZ)V does not inflate primary totalHooks");
+        checkEq(0, sdPlan.supplementalClassPlans().size(), "V4 1.21.1 minimal plan adds 0 supplemental classes");
+        Mc21PatchPlan.ClassPlan sdLr = sdPlan.classPlanByMojang(Mc21PatchPlan.MOJANG_LEVEL_RENDERER);
+        boolean foundSd4 = false;
+        if (sdLr != null) {
+            for (ClassFilePatcherV2.MethodHook mh : sdLr.extraMethodHooks()) {
+                if ("sd4".equals(mh.methodName) && "(IIIZ)V".equals(mh.methodDesc)
+                    && "onSectionDirty".equals(mh.targetName) && mh.point == ClassFilePatcherV2.Point.TAIL) {
+                    foundSd4 = true;
+                }
+            }
+        }
+        check(foundSd4, "V4 1.21.1 LevelRenderer includes setSectionDirty(IIIZ)V extra hook");
+        Mc21PatchPlan sdSrv = Mc21PatchPlan.resolve(sdSym, false, true, null);
+        check(sdSrv.classPlanByMojang(Mc21PatchPlan.MOJANG_LEVEL_RENDERER) == null,
+            "V4 1.21.1 dedicated server omits LevelRenderer");
+
+        // 2. Runtime terrain draw req mask, camPos sync, fog sync, fail-open, shader bypass, rebuild storm removal, Arm B gate, and screen flags.
+        List<RawEntry> e = new ArrayList<RawEntry>();
+        String cRt = iname(V4Rt21.class);
+        String cRs = iname(V4Rs21.class);
+        String cMc = iname(V4Mc21.class);
+        String cCs = iname(V4ContainerScreen21.class);
+        String cCr = iname(V4CreativeScreen21.class);
+        String cEb = iname(V4EditBox21.class);
+        String cCp = iname(V4ChunkPos21.class);
+        String cCk = iname(V4Chunk21.class);
+        String cLv = iname(V4Level21.class);
+        String cLr = iname(V4Lr21.class);
+        String moRt = Mc21PatchPlan.MOJANG_RENDER_TYPE;
+        String moRs = "com/mojang/blaze3d/systems/RenderSystem";
+        e.add(rawClass(moRt, cRt));
+        e.add(rawMethod(moRt, "solid", "()L" + moRt + ";", "solid", "()L" + cRt + ";"));
+        e.add(rawMethod(moRt, "cutoutMipped", "()L" + moRt + ";", "cutoutMipped", "()L" + cRt + ";"));
+        e.add(rawMethod(moRt, "cutout", "()L" + moRt + ";", "cutout", "()L" + cRt + ";"));
+        e.add(rawMethod(moRt, "translucent", "()L" + moRt + ";", "translucent", "()L" + cRt + ";"));
+        e.add(rawMethod(moRt, "tripwire", "()L" + moRt + ";", "tripwire", "()L" + cRt + ";"));
+        e.add(rawClass(moRs, cRs));
+        e.add(rawMethod(moRs, "getShaderFogColor", "()[F", "getShaderFogColor", "()[F"));
+        e.add(rawMethod(moRs, "getShaderFogStart", "()F", "getShaderFogStart", "()F"));
+        e.add(rawMethod(moRs, "getShaderFogEnd", "()F", "getShaderFogEnd", "()F"));
+        e.add(rawClass(Mc21PatchPlan.MOJANG_MINECRAFT, cMc));
+        e.add(rawField(Mc21PatchPlan.MOJANG_MINECRAFT, "screen", "screen", "Ljava/lang/Object;"));
+        e.add(rawMethod(Mc21PatchPlan.MOJANG_MINECRAFT, "getModelManager",
+            "()L" + Mc21PatchPlan.MOJANG_MODEL_MANAGER + ";", "getModelManager", "()Ljava/lang/Object;"));
+        e.add(rawClass("net/minecraft/client/gui/screens/inventory/AbstractContainerScreen", cCs));
+        e.add(rawClass("net/minecraft/client/gui/screens/inventory/CreativeModeInventoryScreen", cCr));
+        e.add(rawField("net/minecraft/client/gui/screens/inventory/CreativeModeInventoryScreen",
+            "searchBox", "searchBox", "L" + cEb + ";"));
+        e.add(rawClass("net/minecraft/client/gui/components/EditBox", cEb));
+        e.add(rawMethod("net/minecraft/client/gui/components/EditBox", "isVisible", "()Z", "isVisible", "()Z"));
+        e.add(rawMethod("net/minecraft/client/gui/components/EditBox", "isFocused", "()Z", "isFocused", "()Z"));
+        e.add(rawClass(Mc21PatchPlan.MOJANG_CHUNK_POS, cCp));
+        e.add(rawField(Mc21PatchPlan.MOJANG_CHUNK_POS, "x", "x", "I"));
+        e.add(rawField(Mc21PatchPlan.MOJANG_CHUNK_POS, "z", "z", "I"));
+        e.add(rawClass("net/minecraft/world/level/chunk/ChunkAccess", cCk));
+        e.add(rawMethod("net/minecraft/world/level/chunk/ChunkAccess", "getPos",
+            "()L" + Mc21PatchPlan.MOJANG_CHUNK_POS + ";", "getPos", "()L" + cCp + ";"));
+        e.add(rawMethod("net/minecraft/world/level/chunk/ChunkAccess", "getSections",
+            "()[Lnet/minecraft/world/level/chunk/LevelChunkSection;", "getSections", "()[Ljava/lang/Object;"));
+        e.add(rawClass(Mc21PatchPlan.MOJANG_LEVEL_CHUNK, cCk));
+        e.add(rawClass(Mc21PatchPlan.MOJANG_LEVEL, cLv));
+        e.add(rawField(Mc21PatchPlan.MOJANG_LEVEL, "isClientSide", "isClientSide", "Z"));
+        e.add(rawClass("net/minecraft/world/level/LevelAccessor", cLv));
+        e.add(rawClass("net/minecraft/world/level/chunk/ChunkSource", cLv));
+        e.add(rawMethod("net/minecraft/world/level/LevelAccessor", "getChunkSource",
+            "()Lnet/minecraft/world/level/chunk/ChunkSource;", "getChunkSource", "()L" + cLv + ";"));
+        e.add(rawMethod("net/minecraft/world/level/chunk/ChunkSource", "getChunkNow",
+            "(II)L" + Mc21PatchPlan.MOJANG_LEVEL_CHUNK + ";", "getChunkNow", "(II)L" + cCk + ";"));
+        e.add(rawClass(Mc21PatchPlan.MOJANG_LEVEL_RENDERER, cLr));
+        e.add(rawField(Mc21PatchPlan.MOJANG_LEVEL_RENDERER, "level", "level", "L" + cLv + ";"));
+
+        Path tmp = Files.createTempDirectory("marrow-v4-21-");
+        MockBackend b = new MockBackend();
+        final List<Integer> seenReqMasks = new ArrayList<Integer>();
+        final AtomicInteger rebuildCalls = new AtomicInteger();
+        final AtomicInteger drawCalls = new AtomicInteger();
+        final AtomicInteger nextDrawMask = new AtomicInteger();
+        final double[] seenCam = new double[3];
+        final float[] seenFog = new float[6];
+        final int[] seenFogMeta = new int[2];
+        b.hooksMask = 0L;
+        b.onDispatch = new MockBackend.DispatchCallback() {
+            @Override
+            public int onDispatch(OffHeapRegion frame, long hookBit) {
+                if (hookBit == HostAbi.HOOK_TERRAIN_REBUILD) {
+                    rebuildCalls.incrementAndGet();
+                } else if (hookBit == HostAbi.HOOK_TERRAIN_DRAW) {
+                    drawCalls.incrementAndGet();
+                    seenReqMasks.add(Integer.valueOf(frame.getByte(HostAbi.HF_TERRAIN_REQ_PASS_MASK) & 0xFF));
+                    seenCam[0] = frame.getDouble(HostAbi.HF_CAM_POS);
+                    seenCam[1] = frame.getDouble(HostAbi.HF_CAM_POS + 8L);
+                    seenCam[2] = frame.getDouble(HostAbi.HF_CAM_POS + 16L);
+                    for (int i = 0; i < 4; i++) {
+                        seenFog[i] = frame.getFloat(0xCE0L + i * 4L);
+                    }
+                    seenFog[4] = frame.getFloat(0xCF0L);
+                    seenFog[5] = frame.getFloat(0xCF4L);
+                    seenFogMeta[0] = frame.getInt(0xCF8L);
+                    seenFogMeta[1] = frame.getInt(0xCFCL);
+                    int dm = nextDrawMask.get();
+                    if (dm != 0) {
+                        frame.putInt(HostAbi.HF_TERRAIN_DRAW_PASS_MASK,
+                            frame.getInt(HostAbi.HF_TERRAIN_DRAW_PASS_MASK) | dm);
+                    }
+                    return b.nextOutFlags;
+                } else if (hookBit == HostAbi.HOOK_INPUT) {
+                    return b.nextOutFlags;
+                }
+                return 0;
+            }
+        };
+        VesselPatchHooks.resetForTest();
+        VesselConfigBridge.applyConfig("vessel.profile", "off");
+        HostCoreRuntime rt = new HostCoreRuntime(b, tmp.resolve("cli"), HostAbi.MC_1_21_1, true, false, false);
+        MinecraftAdapter21 ad = new MinecraftAdapter21(rt);
+        try {
+            rt.loadMappings(buildMvmap(HostAbi.MC_1_21_1, e));
+            rt.init(1L);
+            ad.install();
+            V4Mc21 mc = new V4Mc21();
+            ad.onInit(mc, HostAbi.MC_1_21_1);
+            checkEq("0", b.configs.get("ui.mc_container_screen"), "V4 21 init resets ui.mc_container_screen=0");
+            checkEq("0", b.configs.get("ui.mc_creative_screen"), "V4 21 init resets ui.mc_creative_screen=0");
+            checkEq("0", b.configs.get("ui.mc_creative_search"), "V4 21 init resets ui.mc_creative_search=0");
+
+            // Arm B gate: HOOK_VESSEL_TERRAIN_DRAW == 0 skips onChunkEvent ingest and MMDL2 modelManager lookup.
+            V4Level21 cliLvl = new V4Level21(true);
+            V4Level21 srvLvl = new V4Level21(false);
+            ad.onChunkEvent(HostAbi.EV_CHUNK_LOAD, cliLvl, new V4ChunkPos21(1, 2), HostAbi.MC_1_21_1);
+            checkEq(0, cliLvl.chunkLookups, "V4 21 Arm B skips client onChunkEvent ingest");
+            MinecraftAdapter21.onModelApplyTail(null, null);
+            checkEq(0, mc.modelManagerCalls, "V4 21 Arm B skips exportVesselMmdl2IfReady");
+
+            // Enable HOOK_VESSEL_TERRAIN_DRAW + HOOK_TERRAIN_REBUILD + HOOK_INPUT.
+            OffHeapRegion hf = rt.hostFrame();
+            hf.putLong(HostAbi.HF_ACTIVE_HOOKS_MASK,
+                HostAbi.HOOK_VESSEL_TERRAIN_DRAW | HostAbi.HOOK_TERRAIN_REBUILD | HostAbi.HOOK_INPUT);
+            rt.syncHooksMask();
+
+            // Client chunk ingests; integrated-server chunk does not double-ingest.
+            ad.onChunkEvent(HostAbi.EV_CHUNK_LOAD, srvLvl, new V4ChunkPos21(3, 4), HostAbi.MC_1_21_1);
+            checkEq(0, srvLvl.chunkLookups, "V4 21 skips integrated-server double ingest");
+            ad.onChunkEvent(HostAbi.EV_CHUNK_LOAD, cliLvl, new V4ChunkPos21(3, 4), HostAbi.MC_1_21_1);
+            checkEq(1, cliLvl.chunkLookups, "V4 21 Arm C ingests client chunk");
+            MinecraftAdapter21.onModelApplyTail(null, null);
+            checkEq(1, mc.modelManagerCalls, "V4 21 Arm C invokes exportVesselMmdl2IfReady");
+
+            // onSectionDirty never fires synchronous HOOK_TERRAIN_REBUILD FFM dispatch.
+            ad.onSectionDirty(new V4Lr21(cliLvl), 7, 1, 8, HostAbi.MC_1_21_1);
+            checkEq(0, rebuildCalls.get(), "V4 21 onSectionDirty does not dispatch HOOK_TERRAIN_REBUILD");
+
+            // onTerrainDraw: camPos override, fog, req pass mask, tripwire/null skip, shader bypass, fail-open.
+            rt.renderFrameSync().setCamera(1.0, 2.0, 3.0, 45.0f, 10.0f);
+            rt.renderFrameSync().setEyeInWater(0);
+            b.nextOutFlags = HostAbi.OUT_CANCEL_EVENT;
+            nextDrawMask.set(HostAbi.TERRAIN_PASS_BIT_SOLID);
+            check(ad.onTerrainDraw(new V4Lr21(cliLvl), V4Rt21.SOLID, 10.5, 70.25, -22.75, null, null, HostAbi.MC_1_21_1),
+                "V4 21 Solid vetoed when drawn + cancelled");
+            checkEq(HostAbi.TERRAIN_PASS_BIT_SOLID, seenReqMasks.get(0).intValue(), "V4 21 Solid req mask = 1");
+            checkEq(0, hf.getByte(HostAbi.HF_TERRAIN_REQ_PASS_MASK) & 0xFF, "V4 21 req mask cleared after dispatch");
+            checkEq(10.5, seenCam[0], "V4 21 camX updated");
+            checkEq(70.25, seenCam[1], "V4 21 camY updated");
+            checkEq(-22.75, seenCam[2], "V4 21 camZ updated");
+            checkEq(0.4f, seenFog[0], "V4 21 fog r");
+            checkEq(0.5f, seenFog[1], "V4 21 fog g");
+            checkEq(0.6f, seenFog[2], "V4 21 fog b");
+            checkEq(1.0f, seenFog[3], "V4 21 fog a");
+            checkEq(32.0f, seenFog[4], "V4 21 fog start");
+            checkEq(160.0f, seenFog[5], "V4 21 fog end");
+            checkEq(HostCoreRuntime.TERRAIN_FOG_SHAPE_CYLINDRICAL, seenFogMeta[0], "V4 21 air fog cylindrical");
+            checkEq(1, seenFogMeta[1], "V4 21 fog valid = 1");
+
+            // Underwater fog shape spherical + CutoutMipped / Cutout / Translucent masks.
+            rt.renderFrameSync().setEyeInWater(1);
+            nextDrawMask.set(HostAbi.TERRAIN_PASS_BIT_CUTOUT_MIPPED);
+            check(ad.onTerrainDraw(null, V4Rt21.CUTOUT_MIPPED, 10.5, 70.25, -22.75, null, null, HostAbi.MC_1_21_1),
+                "V4 21 CutoutMipped vetoed");
+            checkEq(HostCoreRuntime.TERRAIN_FOG_SHAPE_SPHERICAL, seenFogMeta[0], "V4 21 water fog spherical");
+            nextDrawMask.set(HostAbi.TERRAIN_PASS_BIT_CUTOUT);
+            check(ad.onTerrainDraw(null, V4Rt21.CUTOUT, 10.5, 70.25, -22.75, null, null, HostAbi.MC_1_21_1),
+                "V4 21 Cutout vetoed");
+            // Translucent with OUT_CANCEL_EVENT but missing Translucent draw bit fails open.
+            nextDrawMask.set(0);
+            check(!ad.onTerrainDraw(null, V4Rt21.TRANSLUCENT, 10.5, 70.25, -22.75, null, null, HostAbi.MC_1_21_1),
+                "V4 21 Translucent fails open without matching draw bit");
+            checkEq(Arrays.asList(1, 4, 2, 8), seenReqMasks, "V4 21 exact req masks across 4 layers");
+
+            // Tripwire and null/unknown skip with 0 dispatches.
+            int beforeSkip = drawCalls.get();
+            check(!ad.onTerrainDraw(null, V4Rt21.TRIPWIRE, 0, 0, 0, null, null, HostAbi.MC_1_21_1), "V4 21 Tripwire skips");
+            check(!ad.onTerrainDraw(null, null, 0, 0, 0, null, null, HostAbi.MC_1_21_1), "V4 21 null skips");
+            check(!ad.onTerrainDraw(null, new Object(), 0, 0, 0, null, null, HostAbi.MC_1_21_1), "V4 21 unknown skips");
+            checkEq(beforeSkip, drawCalls.get(), "V4 21 skipped layers make 0 HOOK_TERRAIN_DRAW calls");
+
+            // Phase 1 shaderpack bypass.
+            hf.putInt(HostAbi.HF_ACTIVE_PACK_IDX, 1);
+            nextDrawMask.set(HostAbi.TERRAIN_PASS_BIT_SOLID);
+            check(!ad.onTerrainDraw(null, V4Rt21.SOLID, 0, 0, 0, null, null, HostAbi.MC_1_21_1),
+                "V4 21 bypasses MDI when shader pack is active");
+            checkEq(beforeSkip, drawCalls.get(), "V4 21 shader bypass makes 0 HOOK_TERRAIN_DRAW calls");
+            hf.putInt(HostAbi.HF_ACTIVE_PACK_IDX, 0);
+
+            // Stale marrowScreenOpen cleared by genuine vanilla screen + right-click never vetoed in 3D play.
+            b.nextOutFlags = 0;
+            mc.screen = null;
+            ad.onOpenScreen(0, 12, 0, 0L, true);
+            check(ad.isMarrowScreenOpen(), "V4 21 marrowScreenOpen initially true");
+            mc.screen = new V4ChatScreen21();
+            check(!ad.onKey(0L, InputDpiNormalizer.KEY_ESCAPE, 1, InputDpiNormalizer.KEY_ACTION_PRESS, 0),
+                "V4 21 Escape with vanilla screen open not vetoed");
+            check(!ad.isMarrowScreenOpen(), "V4 21 vanilla screen clears stale marrowScreenOpen");
+            mc.screen = null;
+            check(!ad.onMouseButton(0L, 1, InputDpiNormalizer.KEY_ACTION_PRESS, 0),
+                "V4 21 3D gameplay right-click not vetoed after vanilla screen close");
+            check(!ad.onMouseButton(0L, 0, InputDpiNormalizer.KEY_ACTION_PRESS, 0),
+                "V4 21 3D gameplay left-click not vetoed");
+
+            ad.onOpenScreen(0, 13, 0, 0L, true);
+            mc.screen = new V4ChatScreen21();
+            check(!ad.onMouseButton(0L, 1, InputDpiNormalizer.KEY_ACTION_PRESS, 0),
+                "V4 21 right-click with vanilla screen open clears stale marrowScreenOpen and allows");
+            check(!ad.isMarrowScreenOpen(), "V4 21 onMouseButton cleared stale marrowScreenOpen");
+
+            // JEI screen-type flags + dedup + teardown reset.
+            mc.screen = new V4ChatScreen21();
+            ad.onTick(mc, HostAbi.MC_1_21_1);
+            checkEq("0", b.configs.get("ui.mc_container_screen"), "V4 21 chat container=0");
+            checkEq("0", b.configs.get("ui.mc_creative_screen"), "V4 21 chat creative=0");
+            checkEq("0", b.configs.get("ui.mc_creative_search"), "V4 21 chat search=0");
+            int steady = b.setConfigCalls.get();
+            ad.onTick(mc, HostAbi.MC_1_21_1);
+            checkEq(steady, b.setConfigCalls.get(), "V4 21 steady chat emits 0 setConfig calls");
+
+            mc.screen = new V4ContainerScreen21();
+            ad.onTick(mc, HostAbi.MC_1_21_1);
+            checkEq("1", b.configs.get("ui.mc_container_screen"), "V4 21 container=1");
+            checkEq("0", b.configs.get("ui.mc_creative_screen"), "V4 21 container creative=0");
+
+            V4CreativeScreen21 cr = new V4CreativeScreen21();
+            cr.searchBox.visible = false;
+            cr.searchBox.focused = true;
+            mc.screen = cr;
+            ad.onTick(mc, HostAbi.MC_1_21_1);
+            checkEq("1", b.configs.get("ui.mc_container_screen"), "V4 21 creative container=1");
+            checkEq("1", b.configs.get("ui.mc_creative_screen"), "V4 21 creative=1");
+            checkEq("0", b.configs.get("ui.mc_creative_search"), "V4 21 hidden creative search=0");
+
+            cr.searchBox.visible = true;
+            cr.searchBox.focused = false;
+            ad.onTick(mc, HostAbi.MC_1_21_1);
+            checkEq("0", b.configs.get("ui.mc_creative_search"), "V4 21 unfocused creative search=0");
+
+            cr.searchBox.focused = true;
+            ad.onTick(mc, HostAbi.MC_1_21_1);
+            checkEq("1", b.configs.get("ui.mc_creative_search"), "V4 21 visible+focused creative search=1");
+            steady = b.setConfigCalls.get();
+            ad.onTick(mc, HostAbi.MC_1_21_1);
+            checkEq(steady, b.setConfigCalls.get(), "V4 21 steady creative search emits 0 setConfig calls");
+
+            ad.uninstall();
+            checkEq("0", b.configs.get("ui.mc_container_screen"), "V4 21 uninstall resets container=0");
+            checkEq("0", b.configs.get("ui.mc_creative_screen"), "V4 21 uninstall resets creative=0");
+            checkEq("0", b.configs.get("ui.mc_creative_search"), "V4 21 uninstall resets search=0");
+
+            ad.install();
+            ad.onInit(mc, HostAbi.MC_1_21_1);
+            ad.onTick(mc, HostAbi.MC_1_21_1);
+            checkEq("1", b.configs.get("ui.mc_creative_search"), "V4 21 re-init restores creative search=1 on tick");
+            ad.onShutdown(mc);
+            checkEq("0", b.configs.get("ui.mc_container_screen"), "V4 21 shutdown resets container=0");
+            checkEq("0", b.configs.get("ui.mc_creative_screen"), "V4 21 shutdown resets creative=0");
+            checkEq("0", b.configs.get("ui.mc_creative_search"), "V4 21 shutdown resets search=0");
+        } finally {
+            ad.uninstall();
+            rt.shutdown();
+            VesselPatchHooks.resetForTest();
+            deleteRecursive(tmp);
+        }
     }
 
     private static void checkEq(float expected, float actual, String msg) {

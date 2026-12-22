@@ -6289,8 +6289,18 @@ public final class Mc21PatchPlan {
             for (ClassBucket bucket : buckets.values()) {
                 ClassPlan cp;
                 if (MOJANG_LEVEL_RENDERER.equals(bucket.mojangOwner)) {
+                    List<MethodHook> extra = null;
+                    if (!dedicatedServer) {
+                        String[] sd4 = resolveMappedMethod(symbols, MOJANG_LEVEL_RENDERER, "setSectionDirty", "(IIIZ)V");
+                        if (sd4 != null) {
+                            extra = Collections.singletonList(MethodHook.tail(
+                                sd4[1], sd4[2],
+                                BRIDGE_CLASS, "onSectionDirty", "(Ljava/lang/Object;IIII)V",
+                                Arg.ALOAD_0, Arg.ILOAD_1, Arg.ILOAD_2, Arg.ILOAD_3, MC_VER_ARG));
+                        }
+                    }
                     cp = new ClassPlan(bucket.mojangOwner, bucket.runtimeOwner, bucket.hooks, bucket.fields,
-                        sunName, moonName, null, null);
+                        sunName, moonName, null, null, null, null, null, extra);
                 } else if (MOJANG_CLIENT_LEVEL.equals(bucket.mojangOwner)) {
                     cp = new ClassPlan(bucket.mojangOwner, bucket.runtimeOwner, bucket.hooks, bucket.fields,
                         null, null, shadeName, shadeDesc);

@@ -230,6 +230,27 @@ public final class MinecraftAdapter26
     private static final String CLS_BLOCK_TINT_SOURCE = "net/minecraft/client/color/block/BlockTintSource";
     private static final String CLS_BLOCK_TINT_SOURCES = "net/minecraft/client/color/block/BlockTintSources";
     private static final String CFG_UI_MC_PAUSE_SCREEN = "ui.mc_pause_screen";
+    private static final String CFG_UI_MC_CONTAINER_SCREEN = "ui.mc_container_screen";
+    private static final String CFG_UI_MC_CREATIVE_SCREEN = "ui.mc_creative_screen";
+    private static final String CFG_UI_MC_CREATIVE_SEARCH = "ui.mc_creative_search";
+    private static final String CLS_ABSTRACT_CONTAINER_SCREEN =
+        "net/minecraft/client/gui/screens/inventory/AbstractContainerScreen";
+    private static final String CLS_CREATIVE_SCREEN =
+        "net/minecraft/client/gui/screens/inventory/CreativeModeInventoryScreen";
+    private static final String CLS_EDIT_BOX =
+        "net/minecraft/client/gui/components/EditBox";
+    private static final String CLS_ABSTRACT_WIDGET =
+        "net/minecraft/client/gui/components/AbstractWidget";
+    private static final String CLS_ABSTRACT_CONTAINER_EVENT_HANDLER =
+        "net/minecraft/client/gui/components/events/AbstractContainerEventHandler";
+    private static final String CLS_GUI_EVENT_LISTENER =
+        "net/minecraft/client/gui/components/events/GuiEventListener";
+    private static final String CLS_CHUNK_SECTION_LAYER_GROUP =
+        "net/minecraft/client/renderer/chunk/ChunkSectionLayerGroup";
+    private static final int TERRAIN_PASS_MASK_OPAQUE =
+        HostAbi.TERRAIN_PASS_BIT_SOLID
+            | HostAbi.TERRAIN_PASS_BIT_CUTOUT_MIPPED
+            | HostAbi.TERRAIN_PASS_BIT_CUTOUT;
     private volatile boolean splashDone;
     private volatile boolean reloadOverlayActive;
     private volatile boolean quitRequested;
@@ -873,6 +894,10 @@ public final class MinecraftAdapter26
     private volatile boolean hasPendingDrops;
     private int lastHideGui = -1;
     private int lastMcPauseScreen = -1;
+    private int lastMcContainerScreen = -1;
+    private int lastMcCreativeScreen = -1;
+    private int lastMcCreativeSearch = -1;
+    private NativeBackend lastScreenFlagsBackend;
 
     /** Creates a Minecraft 26.1.2 adapter backed by {@code runtime}. */
     public MinecraftAdapter26(HostCoreRuntime runtime) {
@@ -977,6 +1002,7 @@ public final class MinecraftAdapter26
         resetKeybindRegistrationState();
         resetBlockColorRegistrationState();
         this.lastMcPauseScreen = -1;
+        resetMcScreenTypeFlagsOnTeardown();
         this.mcntKeybindsFromClot = false;
         runtime.setShaderDisableListener(null);
         requestDestroyShadowResources(true);
@@ -2023,6 +2049,9 @@ public final class MinecraftAdapter26
                 runtime.setClientInstance(mc);
             }
         }
+        if (!runtime.isDedicatedServer()) {
+            resetMcScreenTypeFlagsOnInit();
+        }
         clientInitDone = true;
         if (mc != null) {
             refreshTerrainAtlasFromMinecraft(mc);
@@ -2122,8 +2151,7 @@ public final class MinecraftAdapter26
             this.minecraftInstance = mc;
             ClientHandles ch = ensureClientHandles(mc);
             if (ch != null) {
-                Object screen = ((!splashDone || ch.screenIsPause != null) && ch.mcScreen != null)
-                    ? ch.mcScreen.invokeExact(mc) : null;
+                Object screen = (ch.mcScreen != null) ? ch.mcScreen.invokeExact(mc) : null;
                 pollResourceReloadAndSplash(ch, mc, screen);
                 syncMcPauseScreen(ch, screen);
                 maybeRegisterKeybinds(ch, mc, mc.getClass().getClassLoader());
@@ -2235,6 +2263,7 @@ public final class MinecraftAdapter26
         clearPendingDrops();
         this.lastHideGui = -1;
         this.lastMcPauseScreen = -1;
+        resetMcScreenTypeFlagsOnTeardown();
         renderThread = null;
         clearUseOnTargetListener26();
         clearPlacementHandler26();
@@ -2359,12 +2388,15 @@ public final class MinecraftAdapter26
                 if (!hadSrvTick && suite.serverTickKeyReader() != null) {
                     vesselServerTickKeyReader = suite.serverTickKeyReader();
                 }
-                vesselTerrainGl = HostCoreRuntime.attachVesselTerrainGl(
-                    HostAbi.MC_26_1_2, cl, suite, vesselTerrainGl, diag);
-                vesselHudGl = HostCoreRuntime.attachVesselHudGl(
-                    HostAbi.MC_26_1_2, cl, suite, vesselHudGl, diag);
-                vesselBatchSink = HostCoreRuntime.attachVesselImmediateBatchSink(
-                    cl, suite, vesselBatchSink, diag);
+                if (runtime.isVesselTerrainDrawActive()) {
+                    vesselTerrainGl = HostCoreRuntime.attachVesselTerrainGl(
+                        HostAbi.MC_26_1_2, cl, suite, vesselTerrainGl, diag);
+                    vesselHudGl = HostCoreRuntime.attachVesselHudGl(
+                        HostAbi.MC_26_1_2, cl, suite, vesselHudGl, diag);
+                    vesselBatchSink = HostCoreRuntime.attachVesselImmediateBatchSink(
+                        cl, suite, vesselBatchSink, diag);
+                    attachVesselSectionCompileDelegateLocked(cl, sym, suite);
+                }
                 VesselCullBridge cull = suite.cullBridge();
                 if (cull != null && (vesselOpacityLookup == null || vesselOpacityLookupOwner != cull)) {
                     VesselCullBridge.ChunkIngestOpacityLookup nextLookup =
@@ -2373,7 +2405,6 @@ public final class MinecraftAdapter26
                     vesselOpacityLookup = nextLookup;
                     vesselOpacityLookupOwner = cull;
                 }
-                attachVesselSectionCompileDelegateLocked(cl, sym, suite);
             }
             if (HostCoreRuntime.registerVesselRendererMemberNames(
                 sym,
@@ -2496,6 +2527,9 @@ public final class MinecraftAdapter26
     }
 
     private void exportVesselMmdl2IfReady(ClassLoader cl, Object modelManagerHint) {
+        if (!runtime.isVesselTerrainDrawActive()) {
+            return;
+        }
         Object mm = modelManagerHint;
         if (mm == null) {
             Object mc = this.minecraftInstance;
@@ -2775,7 +2809,119 @@ public final class MinecraftAdapter26
         }
     }
 
+    private void syncMcScreenTypeFlags(ClientHandles ch, Object screen) {
+        int container = 0;
+        int creative = 0;
+        int creativeSearch = 0;
+        if (screen != null && ch != null) {
+            if (ch.clsAbstractContainerScreen != null && ch.clsAbstractContainerScreen.isInstance(screen)) {
+                container = 1;
+            }
+            if (ch.clsCreativeModeInventoryScreen != null && ch.clsCreativeModeInventoryScreen.isInstance(screen)) {
+                creative = 1;
+                if (isCreativeSearchActive26(ch, screen)) {
+                    creativeSearch = 1;
+                }
+            }
+        }
+        publishMcScreenTypeFlags(container, creative, creativeSearch);
+    }
+
+    private boolean isCreativeSearchActive26(ClientHandles ch, Object screen) {
+        if (ch == null || screen == null || ch.creativeSearchBox == null) {
+            return false;
+        }
+        try {
+            Object box = ch.creativeSearchBox.invokeExact(screen);
+            if (box == null) {
+                return false;
+            }
+            boolean hasVisible = false;
+            boolean visible = true;
+            if (ch.editBoxIsVisible != null) {
+                hasVisible = true;
+                visible = (boolean) ch.editBoxIsVisible.invokeExact(box);
+                if (!visible) {
+                    return false;
+                }
+            }
+            if (ch.editBoxIsFocused != null) {
+                return (boolean) ch.editBoxIsFocused.invokeExact(box);
+            }
+            if (ch.screenGetFocused != null) {
+                return ch.screenGetFocused.invokeExact(screen) == box;
+            }
+            return hasVisible && visible;
+        } catch (ClassCastException e) {
+            return false;
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            reportHookError("CreativeModeInventoryScreen.searchBox", t);
+            return false;
+        }
+    }
+
+    private void publishMcScreenTypeFlags(int container, int creative, int creativeSearch) {
+        if (runtime.isDedicatedServer() || runtime.isShutdown()) {
+            return;
+        }
+        NativeBackend backend = runtime.backend();
+        if (backend == null || !backend.isBound()) {
+            return;
+        }
+        if (this.lastScreenFlagsBackend != backend) {
+            this.lastScreenFlagsBackend = backend;
+            this.lastMcContainerScreen = -1;
+            this.lastMcCreativeScreen = -1;
+            this.lastMcCreativeSearch = -1;
+        }
+        if (container != this.lastMcContainerScreen
+            && backend.setConfig(0L, CFG_UI_MC_CONTAINER_SCREEN, container != 0 ? "1" : "0") == 0) {
+            this.lastMcContainerScreen = container;
+        }
+        if (creative != this.lastMcCreativeScreen
+            && backend.setConfig(0L, CFG_UI_MC_CREATIVE_SCREEN, creative != 0 ? "1" : "0") == 0) {
+            this.lastMcCreativeScreen = creative;
+        }
+        if (creativeSearch != this.lastMcCreativeSearch
+            && backend.setConfig(0L, CFG_UI_MC_CREATIVE_SEARCH, creativeSearch != 0 ? "1" : "0") == 0) {
+            this.lastMcCreativeSearch = creativeSearch;
+        }
+    }
+
+    private void resetMcScreenTypeFlagsOnInit() {
+        if (runtime.isDedicatedServer() || runtime.isShutdown()) {
+            return;
+        }
+        NativeBackend backend = runtime.backend();
+        if (backend == null || !backend.isBound()) {
+            this.lastScreenFlagsBackend = null;
+            this.lastMcContainerScreen = -1;
+            this.lastMcCreativeScreen = -1;
+            this.lastMcCreativeSearch = -1;
+            return;
+        }
+        publishMcScreenTypeFlags(0, 0, 0);
+    }
+
+    private void resetMcScreenTypeFlagsOnTeardown() {
+        if (this.lastScreenFlagsBackend != null) {
+            publishMcScreenTypeFlags(0, 0, 0);
+        }
+        this.lastScreenFlagsBackend = null;
+        this.lastMcContainerScreen = -1;
+        this.lastMcCreativeScreen = -1;
+        this.lastMcCreativeSearch = -1;
+    }
+
     private void syncMcPauseScreen(ClientHandles ch, Object screen) {
+        if (screen != null && marrowScreenOpen) {
+            marrowScreenOpen = false;
+            marrowScreenId = 0;
+        }
+        syncMcScreenTypeFlags(ch, screen);
         if (ch == null || ch.screenIsPause == null) {
             return;
         }
@@ -2902,12 +3048,24 @@ public final class MinecraftAdapter26
         if (inShadowPass || (gb != null && gb.isInShadowPass())) {
             return false;
         }
-        if (gb != null && gb.isEnabled()) {
+        boolean gbEnabled = gb != null && gb.isEnabled();
+        if (gbEnabled) {
             syncShaderEnvironmentColors26(clientHandles, minecraftInstance, null);
             runtime.flushRenderToHostFrame();
             runtime.syncShaderUniforms();
         }
         maybeRunShadowPass(sections, sampler);
+        // Phase 1 shaderpack bypass: keep active shader packs on vanilla geometry pipeline.
+        if (gbEnabled || runtime.isShaderPackActive()) {
+            return false;
+        }
+        if (!runtime.isVesselTerrainDrawActive()) {
+            return false;
+        }
+        int passBit = classifyLayerGroup(group);
+        if (passBit == 0) {
+            return false;
+        }
         ClientHandles ch = ensureClientHandles(sections != null ? sections : group);
         if (sections != null) {
             captureTerrainAtlasFromSections(ch, sections);
@@ -2915,11 +3073,203 @@ public final class MinecraftAdapter26
         if (cachedLightmapTexId <= 0 && minecraftInstance != null) {
             refreshLightmapFromMinecraft(minecraftInstance);
         }
-        runtime.flushRenderToHostFrame();
-        int out = runtime.dispatchIfActive(HostAbi.HOOK_TERRAIN_DRAW);
+        int targetFbo = resolveLayerGroupOutputFbo(ch, group);
+        ShaderShadowPassDriver.ShadowGl fboGl = null;
+        int prevDrawFbo = 0;
+        int prevReadFbo = 0;
+        boolean reboundFbo = false;
+        if (targetFbo > 0) {
+            ClassLoader fboCl = sections != null ? sections.getClass().getClassLoader() : group.getClass().getClassLoader();
+            if (fboCl == null) {
+                fboCl = resolveGameClassLoader();
+            }
+            fboGl = resolveShadowGl(fboCl);
+            if (fboGl != null) {
+                prevDrawFbo = fboGl.getInteger(ShaderGbufferBridge.GL_FRAMEBUFFER_BINDING);
+                prevReadFbo = fboGl.getInteger(ShaderGbufferBridge.GL_READ_FRAMEBUFFER_BINDING);
+                if (prevDrawFbo != targetFbo) {
+                    fboGl.bindFramebuffer(ShaderGbufferBridge.GL_FRAMEBUFFER, targetFbo);
+                    reboundFbo = true;
+                }
+            }
+        }
+        OffHeapRegion frame = null;
+        int out;
+        try {
+            runtime.flushRenderToHostFrame();
+            frame = runtime.hostFrame();
+            if (frame == null) {
+                return false;
+            }
+            syncTerrainFogToHostFrame26(ch, frame);
+            frame.putByte(HostAbi.HF_TERRAIN_REQ_PASS_MASK, (byte) passBit);
+            out = runtime.dispatchIfActive(HostAbi.HOOK_TERRAIN_DRAW);
+        } finally {
+            if (frame != null) {
+                frame.putByte(HostAbi.HF_TERRAIN_REQ_PASS_MASK, (byte) 0);
+            }
+            restoreLayerGroupFbo(reboundFbo, fboGl, prevReadFbo, prevDrawFbo);
+        }
         runtime.syncClientOutputs(out);
         applyClientControlOutputs(minecraftInstance, out);
-        return (out & HostAbi.OUT_CANCEL_EVENT) != 0;
+        return HostCoreRuntime.didTerrainPassDraw(frame, out, passBit);
+    }
+
+    private static int classifyLayerGroup(Object group) {
+        if (group == null) {
+            return 0;
+        }
+        String name = null;
+        if (group instanceof Enum<?>) {
+            name = ((Enum<?>) group).name();
+        } else if (group instanceof String) {
+            name = (String) group;
+        }
+        if ("OPAQUE".equals(name)) {
+            return TERRAIN_PASS_MASK_OPAQUE;
+        }
+        if ("TRANSLUCENT".equals(name)) {
+            return HostAbi.TERRAIN_PASS_BIT_TRANSLUCENT;
+        }
+        return 0;
+    }
+
+    private int resolveLayerGroupOutputFbo(ClientHandles ch, Object group) {
+        if (ch == null || group == null || ch.layerGroupOutputTarget == null
+            || ch.clsLayerGroup == null || !ch.clsLayerGroup.isInstance(group)
+            || ch.rtGetColorTexture == null) {
+            return 0;
+        }
+        try {
+            Object rt = ch.layerGroupOutputTarget.invokeExact(group);
+            if (rt == null) {
+                return 0;
+            }
+            Object col = ch.rtGetColorTexture.invokeExact(rt);
+            Object dep = ch.rtGetDepthTexture != null ? ch.rtGetDepthTexture.invokeExact(rt) : null;
+            return extractGlFboId(ch, col, dep);
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            logOnceInfo("AD26_LAYER_GROUP_FBO_ERR", "Failed reading ChunkSectionLayerGroup.outputTarget FBO: " + t.getMessage());
+            return 0;
+        }
+    }
+
+    private static void restoreLayerGroupFbo(
+        boolean reboundFbo, ShaderShadowPassDriver.ShadowGl fboGl, int prevReadFbo, int prevDrawFbo
+    ) {
+        if (!reboundFbo || fboGl == null) {
+            return;
+        }
+        if (prevDrawFbo == prevReadFbo) {
+            fboGl.bindFramebuffer(ShaderGbufferBridge.GL_FRAMEBUFFER, prevDrawFbo);
+        } else {
+            fboGl.bindFramebuffer(ShaderGbufferBridge.GL_READ_FRAMEBUFFER, prevReadFbo);
+            fboGl.bindFramebuffer(ShaderGbufferBridge.GL_DRAW_FRAMEBUFFER, prevDrawFbo);
+        }
+    }
+
+    private void syncTerrainFogToHostFrame26(ClientHandles ch, OffHeapRegion frame) {
+        float fogR = 0.0f;
+        float fogG = 0.0f;
+        float fogB = 0.0f;
+        float fogA = 1.0f;
+        float fogStart = 0.0f;
+        float fogEnd = 0.0f;
+        boolean hasColor = false;
+        boolean fogFromLast = false;
+        boolean hasRange = false;
+        try {
+            Object mc = this.minecraftInstance;
+            if (ch != null && mc != null && ch.mcGameRenderer != null
+                && ch.grGetGameRenderState != null && ch.grsLevelRenderState != null
+                && ch.lrsCameraRenderState != null && ch.crsFogData != null) {
+                Object gr = ch.mcGameRenderer.invokeExact(mc);
+                Object grs = gr != null ? ch.grGetGameRenderState.invokeExact(gr) : null;
+                Object lrs = grs != null ? ch.grsLevelRenderState.invokeExact(grs) : null;
+                Object crs = lrs != null ? ch.lrsCameraRenderState.invokeExact(lrs) : null;
+                Object fogData = crs != null ? ch.crsFogData.invokeExact(crs) : null;
+                if (fogData != null) {
+                    if (ch.fogDataColor != null && ch.vec4fGetX != null && ch.vec4fGetY != null && ch.vec4fGetZ != null) {
+                        Object vec = ch.fogDataColor.invokeExact(fogData);
+                        if (vec != null) {
+                            fogR = (float) ch.vec4fGetX.invokeExact(vec);
+                            fogG = (float) ch.vec4fGetY.invokeExact(vec);
+                            fogB = (float) ch.vec4fGetZ.invokeExact(vec);
+                            hasColor = true;
+                        }
+                    }
+                    if (ch.fogDataEnvStart != null && ch.fogDataEnvEnd != null) {
+                        float es = (float) ch.fogDataEnvStart.invokeExact(fogData);
+                        float ee = (float) ch.fogDataEnvEnd.invokeExact(fogData);
+                        if (Float.isFinite(es) && Float.isFinite(ee) && ee > es) {
+                            fogStart = es;
+                            fogEnd = ee;
+                            hasRange = true;
+                        }
+                    }
+                }
+            }
+            if (!hasColor && this.hasLastFogColor) {
+                fogR = this.lastFogR;
+                fogG = this.lastFogG;
+                fogB = this.lastFogB;
+                hasColor = true;
+                fogFromLast = true;
+            }
+            if (!hasColor && ch != null && ch.rsGetShaderFogColor != null) {
+                float[] fc = (float[]) ch.rsGetShaderFogColor.invokeExact();
+                if (fc != null && fc.length >= 3) {
+                    fogR = fc[0];
+                    fogG = fc[1];
+                    fogB = fc[2];
+                    fogA = fc.length >= 4 ? fc[3] : 1.0f;
+                    hasColor = true;
+                }
+            }
+            if (!hasColor && ch != null && ch.fogRendererRed != null
+                && ch.fogRendererGreen != null && ch.fogRendererBlue != null) {
+                fogR = (float) ch.fogRendererRed.invokeExact();
+                fogG = (float) ch.fogRendererGreen.invokeExact();
+                fogB = (float) ch.fogRendererBlue.invokeExact();
+                hasColor = true;
+            }
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            logOnceInfo("AD26_TERRAIN_FOG_ERR", "Failed reading 26.1.2 terrain fog: " + t.getMessage());
+        }
+        if (!hasRange) {
+            ShaderGbufferBridge gb = runtime.shaderGbufferBridge();
+            if (gb != null) {
+                ShaderGbufferBridge.ShaderFrameUniforms u = gb.getUniforms();
+                if (Float.isFinite(u.fogStart) && Float.isFinite(u.fogEnd) && u.fogEnd > u.fogStart) {
+                    fogStart = u.fogStart;
+                    fogEnd = u.fogEnd;
+                    hasRange = true;
+                }
+            }
+        }
+        if (!fogFromLast) {
+            int rgba = MarrowBridge.fogOverrideRgba;
+            if (rgba == 0 && frame != null) {
+                rgba = frame.getInt(HostAbi.HF_OUT_FOG_RGBA);
+            }
+            if ((rgba & 0xFF) != 0) {
+                fogR = MarrowBridge.blendFog(fogR, rgba, 24);
+                fogG = MarrowBridge.blendFog(fogG, rgba, 16);
+                fogB = MarrowBridge.blendFog(fogB, rgba, 8);
+                fogA = 1.0f;
+                hasColor = true;
+            }
+        }
+        int shape = (frame != null && frame.getInt(HostAbi.HF_EYE_IN_WATER) != 0)
+            ? HostCoreRuntime.TERRAIN_FOG_SHAPE_SPHERICAL
+            : HostCoreRuntime.TERRAIN_FOG_SHAPE_CYLINDRICAL;
+        HostCoreRuntime.writeTerrainFogParams(frame, fogR, fogG, fogB, fogA, fogStart, fogEnd, shape, hasColor && hasRange);
     }
 
     void setShadowGlForTest(ShaderShadowPassDriver.ShadowGl gl) {
@@ -3223,7 +3573,7 @@ public final class MinecraftAdapter26
         }
         // Defer HOOK_HUD_2D until handlePreFlipFrame when a vanilla screen (e.g. AbstractContainerScreen)
         // is open so overlays such as JEI render crisp above the screen's dark backdrop and slots.
-        if (isVanillaScreenOpen()) {
+        if (clearMarrowScreenIfVanillaOpen()) {
             runtime.hostFrame().putInt(HostAbi.HF_MC_SCREEN_OPEN, 1);
             return;
         }
@@ -3260,8 +3610,8 @@ public final class MinecraftAdapter26
             runtime.hostFrame().putLong(HostAbi.HF_KEY_BITMAP + (long) wordIdx * 8L, keyBitmapWords[wordIdx]);
         }
 
+        boolean vanillaOpen = clearMarrowScreenIfVanillaOpen();
         boolean wasOpen = marrowScreenOpen;
-        boolean vanillaOpen = isVanillaScreenOpen();
         boolean suppressEscape = false;
         if (key == InputDpiNormalizer.KEY_ESCAPE) {
             if (action == InputDpiNormalizer.KEY_ACTION_RELEASE) {
@@ -3279,7 +3629,8 @@ public final class MinecraftAdapter26
         runtime.syncClientOutputs(out);
         applyClientControlOutputs(minecraftInstance, out);
         boolean cancelled = (out & HostAbi.OUT_CANCEL_EVENT) != 0;
-        boolean screenOpen = (wasOpen || marrowScreenOpen) && !vanillaOpen;
+        boolean vanillaAfter = clearMarrowScreenIfVanillaOpen();
+        boolean screenOpen = (wasOpen || marrowScreenOpen) && !vanillaOpen && !vanillaAfter;
         if (key == InputDpiNormalizer.KEY_ESCAPE) {
             if (action == GLFW_KEY_PRESS && screenOpen) {
                 input.tryConsumeEscapePress();
@@ -3291,7 +3642,7 @@ public final class MinecraftAdapter26
             if (cancelled && action == GLFW_KEY_PRESS) {
                 input.tryConsumeEscapePress();
             }
-            return cancelled || suppressEscape || (marrowScreenOpen && !vanillaOpen && action == GLFW_KEY_REPEAT);
+            return cancelled || suppressEscape || (marrowScreenOpen && !vanillaOpen && !vanillaAfter && action == GLFW_KEY_REPEAT);
         }
         return cancelled || (screenOpen && action != InputDpiNormalizer.KEY_ACTION_RELEASE);
     }
@@ -3300,6 +3651,7 @@ public final class MinecraftAdapter26
         if (charEvent == null) {
             return false;
         }
+        boolean vanillaOpen = clearMarrowScreenIfVanillaOpen();
         boolean wasOpen = marrowScreenOpen;
         ClientHandles ch = ensureClientHandles(charEvent);
         if (ch == null || ch.charEventCodepoint == null) {
@@ -3314,7 +3666,8 @@ public final class MinecraftAdapter26
         int out = runtime.dispatchIfActive(HostAbi.HOOK_INPUT);
         runtime.syncClientOutputs(out);
         applyClientControlOutputs(minecraftInstance, out);
-        return ((out & HostAbi.OUT_CANCEL_EVENT) != 0) || ((wasOpen || marrowScreenOpen) && !isVanillaScreenOpen());
+        boolean vanillaAfter = clearMarrowScreenIfVanillaOpen();
+        return ((out & HostAbi.OUT_CANCEL_EVENT) != 0) || ((wasOpen || marrowScreenOpen) && !vanillaOpen && !vanillaAfter);
     }
 
     private void handleMouseMove(double xpos, double ypos) {
@@ -3330,8 +3683,8 @@ public final class MinecraftAdapter26
         if (HostWorldActions.isCurrentThreadDispatchingSyntheticMouse() || buttonInfo == null) {
             return false;
         }
+        boolean vanillaOpen = clearMarrowScreenIfVanillaOpen();
         boolean wasOpen = marrowScreenOpen;
-        boolean vanillaOpen = isVanillaScreenOpen();
         if (!vanillaOpen) {
             this.cancelledVanillaMouseMask = 0;
         }
@@ -3360,7 +3713,7 @@ public final class MinecraftAdapter26
         runtime.syncClientOutputs(out);
         applyClientControlOutputs(minecraftInstance, out);
         boolean cancelled = (out & HostAbi.OUT_CANCEL_EVENT) != 0;
-        boolean vanillaAfter = isVanillaScreenOpen();
+        boolean vanillaAfter = clearMarrowScreenIfVanillaOpen();
         if (button >= 0 && button < 32) {
             int bit = 1 << button;
             if (action == GLFW_KEY_PRESS) {
@@ -3383,6 +3736,7 @@ public final class MinecraftAdapter26
     }
 
     private boolean handleMouseScroll(double xoffset, double yoffset) {
+        boolean vanillaOpen = clearMarrowScreenIfVanillaOpen();
         boolean wasOpen = marrowScreenOpen;
         float dx = (float) xoffset;
         float dy = (float) yoffset;
@@ -3397,7 +3751,8 @@ public final class MinecraftAdapter26
         int out = runtime.dispatchIfActive(HostAbi.HOOK_INPUT);
         runtime.syncClientOutputs(out);
         applyClientControlOutputs(minecraftInstance, out);
-        return ((out & HostAbi.OUT_CANCEL_EVENT) != 0) || ((wasOpen || marrowScreenOpen) && !isVanillaScreenOpen());
+        boolean vanillaAfter = clearMarrowScreenIfVanillaOpen();
+        return ((out & HostAbi.OUT_CANCEL_EVENT) != 0) || ((wasOpen || marrowScreenOpen) && !vanillaOpen && !vanillaAfter);
     }
 
     private void handleWindowFocus(Object window, boolean focused) {
@@ -3781,6 +4136,12 @@ public final class MinecraftAdapter26
             return;
         }
         ServerHandles sh = ensureServerHandles(serverLevel);
+        boolean clientSide = isClientSideLevel(sh, serverLevel)
+            || (sh != null && sh.clsClientLevel != null && sh.clsClientLevel.isInstance(serverLevel));
+        boolean terrainDrawActive = runtime.isVesselTerrainDrawActive();
+        if (clientSide && !terrainDrawActive && !VesselPatchHooks.ENABLED) {
+            return;
+        }
         int dim = resolveDimensionId(sh, serverLevel);
         int cx = 0;
         int cz = 0;
@@ -3793,13 +4154,20 @@ public final class MinecraftAdapter26
                 cz = (int) sh.chunkPosZ.invokeExact(cp);
             }
         }
+        boolean allowIngest = terrainDrawActive && !runtime.isDedicatedServer() && clientSide;
         if (eventKind == HostAbi.EV_CHUNK_LOAD) {
-            ingestChunk(sh, serverLevel, chunk, dim, cx, cz);
+            if (allowIngest) {
+                ingestChunk(sh, serverLevel, chunk, dim, cx, cz);
+            }
         } else if (eventKind == HostAbi.EV_CHUNK_UNLOAD) {
-            runtime.onChunkUnload(dim, cx, cz);
-            emitUnloadColumn(dim, cx, cz);
+            if (terrainDrawActive || VesselPatchHooks.ENABLED) {
+                runtime.onChunkUnload(dim, cx, cz);
+            }
+            if (allowIngest) {
+                emitUnloadColumn(dim, cx, cz);
+            }
         }
-        if (isClientSideLevel(sh, serverLevel)) {
+        if (clientSide) {
             return;
         }
         if (eventKind == HostAbi.EV_CHUNK_LOAD) {
@@ -7506,8 +7874,19 @@ public final class MinecraftAdapter26
         }
     }
 
+    private boolean clearMarrowScreenIfVanillaOpen() {
+        if (!isVanillaScreenOpen()) {
+            return false;
+        }
+        if (marrowScreenOpen) {
+            marrowScreenOpen = false;
+            marrowScreenId = 0;
+        }
+        return true;
+    }
+
     private void ensureCursorReleasedWhileScreenOpen() {
-        if (!marrowScreenOpen || isVanillaScreenOpen()) {
+        if (clearMarrowScreenIfVanillaOpen() || !marrowScreenOpen) {
             return;
         }
         Object mc = minecraftInstance;
@@ -11514,7 +11893,8 @@ public final class MinecraftAdapter26
             return;
         }
         try {
-            if (sh.clsChunkAccess != null && !sh.clsChunkAccess.isInstance(chunk)) {
+            if ((sh.clsChunkPos != null && sh.clsChunkPos.isInstance(chunk))
+                || (sh.clsChunkAccess != null && !sh.clsChunkAccess.isInstance(chunk))) {
                 chunk = getChunkNow(sh, level, cx, cz);
                 if (chunk == null) {
                     return;
@@ -12253,6 +12633,50 @@ public final class MinecraftAdapter26
         }
     }
 
+    private static MethodHandle unreflectDeclaredFieldGetterOpt(Class<?> cls, String name, MethodType adapted) {
+        if (cls == null || name == null) {
+            return null;
+        }
+        try {
+            for (Class<?> c = cls; c != null; c = c.getSuperclass()) {
+                try {
+                    Field f = c.getDeclaredField(name);
+                    if (!Modifier.isStatic(f.getModifiers())) {
+                        f.setAccessible(true);
+                        return CALLER_LOOKUP.unreflectGetter(f).asType(adapted);
+                    }
+                } catch (NoSuchFieldException ignored) {
+                    // Continue scanning superclass chain.
+                }
+            }
+        } catch (ReflectiveOperationException | IllegalArgumentException | LinkageError | SecurityException ignored) {
+            // Optional binding: fail closed.
+        }
+        return null;
+    }
+
+    private static MethodHandle unreflectDeclaredNoArgMethodOpt(Class<?> cls, String name, MethodType adapted) {
+        if (cls == null || name == null) {
+            return null;
+        }
+        try {
+            for (Class<?> c = cls; c != null; c = c.getSuperclass()) {
+                try {
+                    Method m = c.getDeclaredMethod(name);
+                    if (!Modifier.isStatic(m.getModifiers())) {
+                        m.setAccessible(true);
+                        return CALLER_LOOKUP.unreflect(m).asType(adapted);
+                    }
+                } catch (NoSuchMethodException ignored) {
+                    // Continue scanning superclass chain.
+                }
+            }
+        } catch (ReflectiveOperationException | IllegalArgumentException | LinkageError | SecurityException ignored) {
+            // Optional binding: fail closed.
+        }
+        return null;
+    }
+
     private static Class<?> loadClassOpt(SymbolTable sym, ClassLoader loader, String mojangInternal, HostDiagRing diag) {
         String mapped = sym.findClass(mojangInternal);
         if (mapped == null) {
@@ -12458,6 +12882,14 @@ public final class MinecraftAdapter26
         final MethodHandle mcPlayer;
         final MethodHandle mcScreen;
         final MethodHandle screenIsPause;
+        final Class<?> clsAbstractContainerScreen;
+        final Class<?> clsCreativeModeInventoryScreen;
+        final MethodHandle creativeSearchBox;
+        final MethodHandle editBoxIsVisible;
+        final MethodHandle editBoxIsFocused;
+        final MethodHandle screenGetFocused;
+        final Class<?> clsLayerGroup;
+        final MethodHandle layerGroupOutputTarget;
         final MethodHandle mcOverlay;
         final MethodHandle mcGetOverlay;
         final MethodHandle mcStop;
@@ -12650,6 +13082,56 @@ public final class MinecraftAdapter26
             screenIsPause = sym.findMethodExact(CLS_SCREEN, "isPauseScreen", "()Z") != null
                 ? bindMethod(sym, cl, pub, diag, CLS_SCREEN, "isPauseScreen", "()Z", false, MT_Z_O, false)
                 : null;
+            clsAbstractContainerScreen = loadClassOpt(sym, cl, CLS_ABSTRACT_CONTAINER_SCREEN, diag);
+            clsCreativeModeInventoryScreen = loadClassOpt(sym, cl, CLS_CREATIVE_SCREEN, diag);
+            MethodHandle csb = null;
+            if (clsCreativeModeInventoryScreen != null) {
+                if (sym.findFieldExact(CLS_CREATIVE_SCREEN, "searchBox") != null) {
+                    csb = bindGetterPriv(sym, cl, privateLookupFor(sym, cl, CLS_CREATIVE_SCREEN, diag),
+                        diag, CLS_CREATIVE_SCREEN, "searchBox", false, MT_O_O);
+                } else if ("net.minecraft.client.gui.screens.inventory.CreativeModeInventoryScreen"
+                    .equals(clsCreativeModeInventoryScreen.getName())) {
+                    csb = unreflectDeclaredFieldGetterOpt(clsCreativeModeInventoryScreen, "searchBox", MT_O_O);
+                }
+            }
+            creativeSearchBox = csb;
+            Class<?> clsEditBox = clsCreativeModeInventoryScreen != null
+                ? loadClassOpt(sym, cl, CLS_EDIT_BOX, diag) : null;
+            MethodHandle ebVis = null;
+            if (sym.findMethodExact(CLS_EDIT_BOX, "isVisible", "()Z") != null) {
+                ebVis = bindMethodPriv(sym, cl, privateLookupFor(sym, cl, CLS_EDIT_BOX, diag),
+                    diag, CLS_EDIT_BOX, "isVisible", "()Z", false, MT_Z_O);
+            } else if (clsEditBox != null
+                && "net.minecraft.client.gui.components.EditBox".equals(clsEditBox.getName())) {
+                ebVis = unreflectDeclaredNoArgMethodOpt(clsEditBox, "isVisible", MT_Z_O);
+            }
+            editBoxIsVisible = ebVis;
+            MethodHandle ebFoc = null;
+            if (sym.findMethodExact(CLS_EDIT_BOX, "isFocused", "()Z") != null) {
+                ebFoc = bindMethodPriv(sym, cl, privateLookupFor(sym, cl, CLS_EDIT_BOX, diag),
+                    diag, CLS_EDIT_BOX, "isFocused", "()Z", false, MT_Z_O);
+            } else if (sym.findMethodExact(CLS_ABSTRACT_WIDGET, "isFocused", "()Z") != null) {
+                ebFoc = bindMethodPriv(sym, cl, privateLookupFor(sym, cl, CLS_ABSTRACT_WIDGET, diag),
+                    diag, CLS_ABSTRACT_WIDGET, "isFocused", "()Z", false, MT_Z_O);
+            } else if (clsEditBox != null
+                && "net.minecraft.client.gui.components.EditBox".equals(clsEditBox.getName())) {
+                ebFoc = unreflectDeclaredNoArgMethodOpt(clsEditBox, "isFocused", MT_Z_O);
+            }
+            editBoxIsFocused = ebFoc;
+            String getFocDesc = "()L" + CLS_GUI_EVENT_LISTENER + ";";
+            MethodHandle scrFoc = null;
+            if (sym.findMethodExact(CLS_ABSTRACT_CONTAINER_EVENT_HANDLER, "getFocused", getFocDesc) != null) {
+                scrFoc = bindMethodPriv(sym, cl, privateLookupFor(sym, cl, CLS_ABSTRACT_CONTAINER_EVENT_HANDLER, diag),
+                    diag, CLS_ABSTRACT_CONTAINER_EVENT_HANDLER, "getFocused", getFocDesc, false, MT_O_O);
+            } else if (sym.findMethodExact(CLS_SCREEN, "getFocused", getFocDesc) != null) {
+                scrFoc = bindMethodPriv(sym, cl, privateLookupFor(sym, cl, CLS_SCREEN, diag),
+                    diag, CLS_SCREEN, "getFocused", getFocDesc, false, MT_O_O);
+            } else if (clsCreativeModeInventoryScreen != null
+                && "net.minecraft.client.gui.screens.inventory.CreativeModeInventoryScreen"
+                    .equals(clsCreativeModeInventoryScreen.getName())) {
+                scrFoc = unreflectDeclaredNoArgMethodOpt(clsCreativeModeInventoryScreen, "getFocused", MT_O_O);
+            }
+            screenGetFocused = scrFoc;
             MethodHandles.Lookup mcPriv = privateLookupFor(sym, cl, mc, diag);
             mcOverlay = bindGetter(sym, cl, mcPriv, diag, mc, "overlay", false, MT_O_O, false);
             mcGetOverlay = bindMethod(sym, cl, pub, diag, mc, "getOverlay",
@@ -12689,6 +13171,12 @@ public final class MinecraftAdapter26
                 "texture", "()Lcom/mojang/blaze3d/textures/GpuTexture;", false, MT_O_O, false);
             sectionsTextureView = bindMethod(sym, cl, pub, diag, Mc26PatchPlan.CLS_CHUNK_SECTIONS_TO_RENDER,
                 "textureView", "()Lcom/mojang/blaze3d/textures/GpuTextureView;", false, MT_O_O, false);
+            clsLayerGroup = loadClassOpt(sym, cl, CLS_CHUNK_SECTION_LAYER_GROUP, diag);
+            String lgOutDesc = "()L" + rt + ";";
+            layerGroupOutputTarget = (clsLayerGroup != null
+                && sym.findMethodExact(CLS_CHUNK_SECTION_LAYER_GROUP, "outputTarget", lgOutDesc) != null)
+                ? bindMethod(sym, cl, pub, diag, CLS_CHUNK_SECTION_LAYER_GROUP, "outputTarget", lgOutDesc, false, MT_O_O, false)
+                : null;
 
             String glTex = "com/mojang/blaze3d/opengl/GlTexture";
             MethodHandles.Lookup glTexPriv = privateLookupFor(sym, cl, glTex, diag);

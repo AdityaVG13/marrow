@@ -68,8 +68,10 @@ public final class Mc26PatchPlan {
     public static final String CLS_MOUSE_HANDLER = "net/minecraft/client/MouseHandler";
     public static final String CLS_WINDOW = "com/mojang/blaze3d/platform/Window";
     public static final String CLS_MINECRAFT_SERVER = "net/minecraft/server/MinecraftServer";
+    public static final String CLS_CLIENT_LEVEL = "net/minecraft/client/multiplayer/ClientLevel";
     public static final String CLS_SERVER_LEVEL = "net/minecraft/server/level/ServerLevel";
     public static final String CLS_LEVEL = "net/minecraft/world/level/Level";
+    public static final String DESC_CHUNK_POS_VOID = "(Lnet/minecraft/world/level/ChunkPos;)V";
     /** Vanilla 26.1.2 directional block-shading record (replaces 1.21.1 {@code ClientLevel.getShade}). */
     public static final String CLS_CARDINAL_LIGHTING = "net/minecraft/world/level/CardinalLighting";
     public static final String DESC_CARDINAL_LIGHTING_BY_FACE = "(Lnet/minecraft/core/Direction;)F";
@@ -282,6 +284,7 @@ public final class Mc26PatchPlan {
     private static final List<MethodHook> COMBAT_AND_COMMAND_HOOKS;
     private static final List<MethodHook> GBUFFER_HOOKS;
     private static final List<MethodHook> TOOLTIP_HOOKS;
+    private static final List<MethodHook> CLIENT_CHUNK_HOOKS;
     private static final List<MethodHook> CLIENT_WINDOW_HEADLESS_HOOKS;
     private static final List<MethodHook> BRIDGE_CLIENT_WINDOW_HEADLESS_HOOKS;
     private static final Set<String> TARGET_CLASSES;
@@ -723,6 +726,28 @@ public final class Mc26PatchPlan {
         tooltipList.add(ttMenu);
         TOOLTIP_HOOKS = Collections.unmodifiableList(tooltipList);
 
+        // Client-only ClientLevel chunk load/unload hooks (for singleplayer and remote multiplayer
+        // client terrain ingest). Kept outside ALL_SPECS so ALL_SPECS stays 1-to-1 with Bridge26 (54 specs),
+        // reusing existing onChunkLoad/onChunkUnload trampolines on adapter/MarrowBridge.
+        MethodHook clientChunkLoad = MethodHook.tail(
+            "onChunkLoaded", DESC_CHUNK_POS_VOID,
+            ADAPTER_OWNER, "onChunkLoad", "(Ljava/lang/Object;Ljava/lang/Object;)V",
+            Arg.ALOAD_0, Arg.ALOAD_1);
+        MethodHook clientChunkUnload = MethodHook.head(
+            "unload", DESC_LEVEL_CHUNK_VOID,
+            ADAPTER_OWNER, "onChunkUnload", "(Ljava/lang/Object;Ljava/lang/Object;)V",
+            Arg.ALOAD_0, Arg.ALOAD_1);
+        MethodHook bridgeClientChunkLoad = retargetToBridge(clientChunkLoad);
+        MethodHook bridgeClientChunkUnload = retargetToBridge(clientChunkUnload);
+        appendHook(hooksByOwner, CLS_CLIENT_LEVEL, clientChunkLoad);
+        appendHook(hooksByOwner, CLS_CLIENT_LEVEL, clientChunkUnload);
+        appendHook(bridgeHooksByOwner, CLS_CLIENT_LEVEL, bridgeClientChunkLoad);
+        appendHook(bridgeHooksByOwner, CLS_CLIENT_LEVEL, bridgeClientChunkUnload);
+        List<MethodHook> clientChunkList = new ArrayList<MethodHook>(2);
+        clientChunkList.add(clientChunkLoad);
+        clientChunkList.add(clientChunkUnload);
+        CLIENT_CHUNK_HOOKS = Collections.unmodifiableList(clientChunkList);
+
         // Legacy bootstrap descriptor for Commands.performPrefixedCommand, retained on commandsHook()
         // for API compatibility. Active transformation installs COMMAND_VETO_HOOK on
         // Commands.performCommand instead so performPrefixedCommand -> performCommand does not
@@ -1053,6 +1078,11 @@ public final class Mc26PatchPlan {
     /** Returns the client-only bootstrap {@code MarrowBridge} tooltip clamp hooks (kept outside {@link #allSpecs()}). */
     public static List<MethodHook> tooltipHooks() {
         return TOOLTIP_HOOKS;
+    }
+
+    /** Returns the client-only {@code ClientLevel} chunk load/unload hooks (kept outside {@link #allSpecs()}). */
+    public static List<MethodHook> clientChunkHooks() {
+        return CLIENT_CHUNK_HOOKS;
     }
 
     /**
