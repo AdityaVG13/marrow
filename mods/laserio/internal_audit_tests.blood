@@ -4208,3 +4208,947 @@ test "lia_committed_break_stashes_and_persists_unencoded_drops_when_meta_full" {
     let empty_tbl: component.ComponentInternTable = component.ComponentInternTable.new()
     assert !lhk_validate_unencoded_meta_refs(bad_unenc.view_of(), empty_tbl, [])
 }
+
+priv fn lia_total_unencoded_len() -> u64 needs { marrow.Save } {
+    match lhk_acquire_live_state() {
+        .Ready { handle, persisted, state } => {
+            let st: LaserLiveState = move state
+            let n: u64 = lhk_total_pending_unencoded_batches(st)
+            lhk_release_live_state(handle, persisted, move st)
+            n
+        }
+        .Busy => 0u64,
+    }
+}
+
+priv fn lia_overflow_stats() -> (u64, u64, u64, u64) needs { marrow.Save } {
+    match lhk_acquire_live_state() {
+        .Ready { handle, persisted, state } => {
+            let st: LaserLiveState = move state
+            let res: (u64, u64, u64, u64) = (
+                st.pending_unencoded_drops.len(),
+                st.overflow_shards.len(),
+                st.overflow_tail.len(),
+                st.committed_save_gen,
+            )
+            lhk_release_live_state(handle, persisted, move st)
+            res
+        }
+        .Busy => (0u64, 0u64, 0u64, 0u64),
+    }
+}
+
+priv fn lia_make_tagged_item_card(seq: u32) -> CardConfig {
+    let c: CardConfig = CardConfig.new(CARD_ITEM)
+    c.mode = MODE_EXTRACT
+    c.channel = ((seq % 15u32) + 1u32).to_u8()
+    c.priority = ((seq % 1000u32).to_i64() - 500i64).to_i16()
+    c.rr_cursor = seq + 1u32
+    c
+}
+
+priv fn lia_make_basic_filter_with(item_name: str, allow_list: bool, match_meta: bool, slot_idx: u64) -> FilterDef {
+    let rk: resource.ResourceKey = canonical_key_to_resource(canonical_item_key("minecraft", item_name), 0u32)
+    let fb: FilterDef = FilterDef.new(FILTER_BASIC)
+    fb.allow_list = allow_list
+    fb.match_meta = match_meta
+    let _: bool = FilterDef.set_slot(mut fb, slot_idx, rk, 1i64)
+    fb
+}
+
+priv fn lia_make_single_card_batch(x: f64, seq: u32, move flt: Option<FilterDef>) -> LhkPendingUnencodedDrop {
+    let cards: Vec<CardItemData> = Vec.new<CardItemData>()
+    cards.push(CardItemData {
+        card: lia_make_tagged_item_card(seq),
+        filter: move flt,
+    })
+    LhkPendingUnencodedDrop {
+        dim: 0i32,
+        x: x,
+        y: 64.5f64,
+        z: 0.5f64,
+        cards: move cards,
+        face_overclockers: [0u8; 6],
+    }
+}
+
+test "lia_initial_break_pending_drops_headroom_no_loss_or_meta_leak" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let drop_fault = std.sync.Shared.new_mutex<LiaFaultCfg>(lia_fault_cfg_new())
+    defer std.sync.Shared.release_mutex(move drop_fault)
+    std.sync.Shared.with_mutex<LiaFaultCfg, ()>(drop_fault, |mut c: LiaFaultCfg| -> () {
+        c.deny_drops = true
+    })
+
+    let pid: u32 = 51u32
+    let _ = marrow.sim_add_player(sim, pid, 0i32, marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+    let h_node: u64 = mod_block_hash(BLK_LASER_NODE)
+    let c1: CardConfig = lia_make_tagged_item_card(101u32)
+    let c2: CardConfig = lia_make_tagged_item_card(202u32)
+    let pre_mid: u32 = component.META_ID_EMPTY
+
+    provide { marrow.SimHostV2(sim) } {
+        reset_live_state()
+        on_init()
+    }
+
+    // Place node at (0, 64, 0) with 2 distinct configured cards + 1 face overclocker (3 stacks).
+    let ev_p: marrow.EventContext = lia_make_ev(LIA_HOOK_BLOCK_PLACE, pid, 0i32, 0i32, 64i32, 0i32, graph.DIR_UP, 0u32, 0u64)
+    ev_p.block_hash = h_node
+    marrow.sim_set_event_context(sim, ev_p)
+    provide { marrow.SimHostV2(sim) } {
+        on_block_place()
+        let .Some(nid) = live_state_node_at(0i32, 0i32, 64i32, 0i32) else { assert false; return }
+        assert live_state_set_card(nid, graph.DIR_NORTH, 0u64, c1)
+        assert live_state_set_card(nid, graph.DIR_SOUTH, 0u64, c2)
+        assert lia_set_face_oc(nid, graph.DIR_UP, 4u8)
+        // Pre-intern c1 with refcount 1 to verify short headroom does not retain it either.
+        match lhk_acquire_live_state() {
+            .Ready { handle, persisted, state } => {
+                let st: LaserLiveState = move state
+                let .Some(m) = encode_card_component_inline(mut st.meta, c1, .None) else {
+                    assert false
+                    lhk_release_live_state(handle, persisted, move st)
+                    return
+                }
+                pre_mid = m
+                lhk_release_live_state(handle, persisted, move st)
+            }
+            .Busy => assert false,
+        }
+        lia_set_pending_drops(LHK_PENDING_DROPS_MAX - 1u64)
+    }
+
+    // 1. Cancellable break at 4,095 (headroom 1 < 3) vetoes, keeps node intact, and interns nothing.
+    marrow.sim_set_event_cancelled(sim, false)
+    let ev_b: marrow.EventContext = lia_make_ev(LIA_HOOK_BLOCK_BREAK, pid, 0i32, 0i32, 64i32, 0i32, graph.DIR_UP, 0u32, 0u64)
+    ev_b.block_hash = h_node
+    marrow.sim_set_event_context(sim, ev_b)
+    provide { marrow.SimHostV2(sim) } {
+        provide { LiaFaultyWorldWrite(sim, drop_fault) } { on_block_break() }
+        assert live_state_node_at(0i32, 0i32, 64i32, 0i32).is_some()
+        let (dl, ml, _, _): (u64, u64, bool, u64) = lia_live_drop_and_meta_stats()
+        assert dl == LHK_PENDING_DROPS_MAX - 1u64
+        assert ml == 1u64
+        assert lia_total_unencoded_len() == 0u64
+    }
+    assert marrow.sim_event_cancelled(sim)
+
+    // 2. Committed break at 4,095 retires node without cancelling, defers whole batch, and leaks zero MCP1 refs.
+    marrow.sim_set_event_cancelled(sim, false)
+    ev_b.flags = LHK_EV_FLAG_COMMITTED
+    marrow.sim_set_event_context(sim, ev_b)
+    provide { marrow.SimHostV2(sim) } {
+        provide { LiaFaultyWorldWrite(sim, drop_fault) } { on_block_break() }
+        assert live_state_node_at(0i32, 0i32, 64i32, 0i32).is_none()
+        let (dl, ml, _, _): (u64, u64, bool, u64) = lia_live_drop_and_meta_stats()
+        assert dl == LHK_PENDING_DROPS_MAX - 1u64
+        assert ml == 1u64
+        assert lia_total_unencoded_len() == 1u64
+        // Releasing pre_mid once must remove it completely (refcount was never incremented past 1).
+        match lhk_acquire_live_state() {
+            .Ready { handle, persisted, state } => {
+                let st: LaserLiveState = move state
+                assert st.meta.release(pre_mid)
+                assert !st.meta.contains(pre_mid)
+                assert st.meta.len() == 0u64
+                lhk_release_live_state(handle, persisted, move st)
+            }
+            .Busy => assert false,
+        }
+
+        // 3. Grant headroom 2: both cards queue, face OC stays deferred; accepted prefix is never replayed.
+        lia_set_pending_drops(LHK_PENDING_DROPS_MAX - 2u64)
+        provide { LiaFaultyWorldWrite(sim, drop_fault) } { on_server_tick() }
+        let (dl2, ml2, _, _): (u64, u64, bool, u64) = lia_live_drop_and_meta_stats()
+        assert dl2 == LHK_PENDING_DROPS_MAX
+        assert ml2 == 2u64
+        assert lia_total_unencoded_len() == 1u64
+
+        // Save/verify the two queued cards, then drop dummy filler prefix.
+        let q_cards: Vec<resource.ResourceStack> = Vec.new<resource.ResourceStack>()
+        match lhk_acquire_live_state() {
+            .Ready { handle, persisted, state } => {
+                let st: LaserLiveState = move state
+                q_cards.push(st.pending_drops[LHK_PENDING_DROPS_MAX - 2u64].stack)
+                q_cards.push(st.pending_drops[LHK_PENDING_DROPS_MAX - 1u64].stack)
+                lhk_release_live_state(handle, persisted, move st)
+            }
+            .Busy => assert false,
+        }
+        assert laserio_item_id_from_resource_key(q_cards[0u64].key) == .Some(ITEM_CARD_ITEM)
+        assert laserio_item_id_from_resource_key(q_cards[1u64].key) == .Some(ITEM_CARD_ITEM)
+        assert resource_key_meta_id(q_cards[0u64].key) != resource_key_meta_id(q_cards[1u64].key)
+
+        // At headroom 0, another tick changes nothing.
+        provide { LiaFaultyWorldWrite(sim, drop_fault) } { on_server_tick() }
+        assert lia_total_unencoded_len() == 1u64
+
+        // 4. Grant headroom 1: remaining 4 overclockers queue, queue drains to 0, zero duplicate cards.
+        lia_set_pending_drops(LHK_PENDING_DROPS_MAX - 1u64)
+        provide { LiaFaultyWorldWrite(sim, drop_fault) } { on_server_tick() }
+        assert lia_total_unencoded_len() == 0u64
+        match lhk_acquire_live_state() {
+            .Ready { handle, persisted, state } => {
+                let st: LaserLiveState = move state
+                assert st.pending_drops.len() == LHK_PENDING_DROPS_MAX
+                let oc_st: resource.ResourceStack = st.pending_drops[LHK_PENDING_DROPS_MAX - 1u64].stack
+                assert laserio_item_id_from_resource_key(oc_st.key) == .Some(ITEM_OVERCLOCKER_NODE)
+                assert oc_st.amount == 4i64
+                lhk_release_live_state(handle, persisted, move st)
+            }
+            .Busy => assert false,
+        }
+    }
+    assert !marrow.sim_event_cancelled(sim)
+
+    // 5. Committed break at 4,096 (headroom 0) defers cleanly and drains when drops open.
+    ev_p.x = 2i32
+    marrow.sim_set_event_context(sim, ev_p)
+    provide { marrow.SimHostV2(sim) } {
+        on_block_place()
+        let .Some(nid2) = live_state_node_at(0i32, 2i32, 64i32, 0i32) else { assert false; return }
+        assert live_state_set_card(nid2, graph.DIR_NORTH, 0u64, lia_make_tagged_item_card(303u32))
+        lia_set_pending_drops(LHK_PENDING_DROPS_MAX)
+    }
+    ev_b.x = 2i32
+    ev_b.flags = LHK_EV_FLAG_COMMITTED
+    marrow.sim_set_event_context(sim, ev_b)
+    provide { marrow.SimHostV2(sim) } {
+        provide { LiaFaultyWorldWrite(sim, drop_fault) } { on_block_break() }
+        assert live_state_node_at(0i32, 2i32, 64i32, 0i32).is_none()
+        let (dl, ml, _, _): (u64, u64, bool, u64) = lia_live_drop_and_meta_stats()
+        assert dl == LHK_PENDING_DROPS_MAX && ml == 2u64
+        assert lia_total_unencoded_len() == 1u64
+        lia_set_pending_drops(0u64)
+        lia_clear_sim_drops(sim)
+        on_server_tick()
+        assert lia_total_unencoded_len() == 0u64
+    }
+    assert lia_sum_sim_drops(sim, "card_item") == 1i64
+    assert lia_sum_sim_drops(sim, "laser_node") == 0i64
+
+    // 6. Cancellable break on empty node at 4,096 succeeds; exact-fit 3-stack cancellable break at 4,093 succeeds.
+    ev_p.x = 4i32
+    marrow.sim_set_event_context(sim, ev_p)
+    provide { marrow.SimHostV2(sim) } {
+        on_block_place()
+        lia_set_pending_drops(LHK_PENDING_DROPS_MAX)
+    }
+    marrow.sim_set_event_cancelled(sim, false)
+    ev_b.x = 4i32
+    ev_b.flags = 0u32
+    marrow.sim_set_event_context(sim, ev_b)
+    provide { marrow.SimHostV2(sim) } {
+        provide { LiaFaultyWorldWrite(sim, drop_fault) } { on_block_break() }
+        assert live_state_node_at(0i32, 4i32, 64i32, 0i32).is_none()
+    }
+    assert !marrow.sim_event_cancelled(sim)
+
+    ev_p.x = 6i32
+    marrow.sim_set_event_context(sim, ev_p)
+    provide { marrow.SimHostV2(sim) } {
+        on_block_place()
+        let .Some(nid3) = live_state_node_at(0i32, 6i32, 64i32, 0i32) else { assert false; return }
+        assert live_state_set_card(nid3, graph.DIR_NORTH, 0u64, c1)
+        assert live_state_set_card(nid3, graph.DIR_SOUTH, 0u64, c2)
+        assert lia_set_face_oc(nid3, graph.DIR_UP, 2u8)
+        lia_set_pending_drops(LHK_PENDING_DROPS_MAX - 3u64)
+    }
+    ev_b.x = 6i32
+    ev_b.flags = 0u32
+    marrow.sim_set_event_context(sim, ev_b)
+    provide { marrow.SimHostV2(sim) } {
+        provide { LiaFaultyWorldWrite(sim, drop_fault) } { on_block_break() }
+        assert live_state_node_at(0i32, 6i32, 64i32, 0i32).is_none()
+        let (dl, _, _, _): (u64, u64, bool, u64) = lia_live_drop_and_meta_stats()
+        assert dl == LHK_PENDING_DROPS_MAX
+        assert lia_total_unencoded_len() == 0u64
+        lia_set_pending_drops(0u64)
+    }
+    assert !marrow.sim_event_cancelled(sim)
+
+    // 7. Cancellable break with open node screen where closing returns a carried item filling slot 4,096.
+    ev_p.x = 8i32
+    marrow.sim_set_event_context(sim, ev_p)
+    provide { marrow.SimHostV2(sim) } {
+        on_block_place()
+        let .Some(nid4) = live_state_node_at(0i32, 8i32, 64i32, 0i32) else { assert false; return }
+        assert live_state_set_card(nid4, graph.DIR_NORTH, 0u64, c1)
+        let filler_rk: resource.ResourceKey = resource.key_new(.Item, 901u32, 0u32)
+        let ps: u16 = 0u16
+        while ps < 36u16 {
+            assert marrow.WorldWrite.set_player_slot(pid, ps, marrow.StackHandle {
+                key: filler_rk, amount: 64i64, aux_val: 0u64,
+            })
+            ps += 1u16
+        }
+    }
+    let ev_open: marrow.EventContext = lia_make_ev(LIA_HOOK_BLOCK_INTERACT, pid, 0i32, 8i32, 64i32, 0i32, graph.DIR_UP, 0u32, 0u64)
+    marrow.sim_set_event_context(sim, ev_open)
+    provide { marrow.SimHostV2(sim) } {
+        on_block_interact()
+        match lhk_acquire_live_state() {
+            .Ready { handle, persisted, state } => {
+                let st: LaserLiveState = move state
+                let sopt: Option<storage.ContainerSession> = std.mem.replace<Option<storage.ContainerSession>>(mut st.active_session, .None)
+                if sopt is .Some(sess) {
+                    sess.carried = storage.SlotStack.new(mod_item_hash(ITEM_OVERCLOCKER_NODE), 1i32, 64i32, component.META_ID_EMPTY)
+                    st.active_session = .Some(move sess)
+                } else {
+                    assert false
+                }
+                lhk_release_live_state(handle, persisted, move st)
+            }
+            .Busy => assert false,
+        }
+        lia_set_pending_drops(LHK_PENDING_DROPS_MAX - 1u64)
+    }
+    marrow.sim_set_event_cancelled(sim, false)
+    ev_b.x = 8i32
+    ev_b.flags = 0u32
+    marrow.sim_set_event_context(sim, ev_b)
+    provide { marrow.SimHostV2(sim) } {
+        provide { LiaFaultyWorldWrite(sim, drop_fault) } { on_block_break() }
+        assert live_state_node_at(0i32, 8i32, 64i32, 0i32).is_some()
+        let (dl, _, _, _): (u64, u64, bool, u64) = lia_live_drop_and_meta_stats()
+        assert dl == LHK_PENDING_DROPS_MAX
+        assert lia_total_unencoded_len() == 0u64
+        reset_live_state()
+    }
+    assert marrow.sim_event_cancelled(sim)
+}
+
+test "lia_deferred_overflow_preserves_batches_past_4096_and_reserves_capacity" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let save_fault = std.sync.Shared.new_mutex<LiaSaveFaultCfg>(LiaSaveFaultCfg {
+        reject_key: 0u64, reject_active: false,
+    })
+    defer std.sync.Shared.release_mutex(move save_fault)
+
+    let pid: u32 = 52u32
+    let _ = marrow.sim_add_player(sim, pid, 0i32, marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+    let h_node: u64 = mod_block_hash(BLK_LASER_NODE)
+    let world_key: u64 = save.world_save_schema_hash(MOD_ID)
+    let stage0_key: u64 = lhk_overflow_bank_key(LHK_OVERFLOW_STAGE_BANK, 0u64)
+    assert stage0_key != world_key
+    assert stage0_key != LASERIO_SAVE_KEY_META
+    assert lhk_overflow_bank_key(0u64, 0u64) != world_key
+    assert lhk_overflow_bank_key(1u64, 0u64) != world_key
+
+    provide { marrow.SimHostV2(sim) } {
+        reset_live_state()
+        on_init()
+        lia_set_meta_table(component.ComponentInternTable.with_limits(0u64, 0u64))
+        // Seed 4,096 one-card deferred batches.
+        match lhk_acquire_live_state() {
+            .Ready { handle, persisted, state } => {
+                let st: LaserLiveState = move state
+                let i: u32 = 0u32
+                while i.to_u64() < LHK_PENDING_UNENCODED_DROPS_MAX {
+                    st.pending_unencoded_drops.push(lia_make_single_card_batch(i.to_f64() + 0.5f64, i, .None))
+                    i += 1u32
+                }
+                st.dirty = true
+                lhk_release_live_state(handle, persisted, move st)
+            }
+            .Busy => assert false,
+        }
+    }
+
+    // 1. Committed break #4,097 (plus 260 more to cross the 256-batch spill threshold).
+    let extra_n: u32 = 261u32
+    let ei: u32 = 0u32
+    while ei < extra_n {
+        let bx: i32 = ei.to_i32()
+        let ev_p: marrow.EventContext = lia_make_ev(LIA_HOOK_BLOCK_PLACE, pid, 0i32, bx, 64i32, 0i32, graph.DIR_UP, 0u32, 0u64)
+        ev_p.block_hash = h_node
+        marrow.sim_set_event_context(sim, ev_p)
+        provide { marrow.SimHostV2(sim) } {
+            on_block_place()
+            let .Some(nid) = live_state_node_at(0i32, bx, 64i32, 0i32) else { assert false; return }
+            assert live_state_set_card(nid, graph.DIR_NORTH, 0u64, lia_make_tagged_item_card(4096u32 + ei))
+        }
+        marrow.sim_set_event_cancelled(sim, false)
+        let ev_b: marrow.EventContext = lia_make_ev(LIA_HOOK_BLOCK_BREAK, pid, 0i32, bx, 64i32, 0i32, graph.DIR_UP, LHK_EV_FLAG_COMMITTED, 0u64)
+        ev_b.block_hash = h_node
+        marrow.sim_set_event_context(sim, ev_b)
+        provide { marrow.SimHostV2(sim) } {
+            on_block_break()
+            assert live_state_node_at(0i32, bx, 64i32, 0i32).is_none()
+        }
+        assert !marrow.sim_event_cancelled(sim)
+        ei += 1u32
+    }
+
+    let expected_total: u64 = LHK_PENDING_UNENCODED_DROPS_MAX + extra_n.to_u64()
+    provide { marrow.SimHostV2(sim) } {
+        let (act, sh, tail, _): (u64, u64, u64, u64) = lia_overflow_stats()
+        assert act == LHK_PENDING_UNENCODED_DROPS_MAX
+        assert sh == 1u64
+        assert tail == 5u64
+        assert lia_total_unencoded_len() == expected_total
+    }
+    assert lia_read_sim_blob_len(sim, stage0_key) > 0i64
+
+    // 2. Save commits overflow shards into bank 1 (gen 1) and clears bank 2 staging shard.
+    provide { marrow.SimHostV2(sim) } {
+        on_world_save()
+        assert !live_state_snapshot().dirty
+        let (act, sh, tail, gen): (u64, u64, u64, u64) = lia_overflow_stats()
+        assert act == LHK_PENDING_UNENCODED_DROPS_MAX
+        assert sh == 2u64
+        assert tail == 0u64
+        assert gen == 1u64
+    }
+    let bank1_s0: u64 = lhk_overflow_bank_key(1u64, 0u64)
+    let bank1_s1: u64 = lhk_overflow_bank_key(1u64, 1u64)
+    assert lia_read_sim_blob_len(sim, bank1_s0) > 0i64
+    assert lia_read_sim_blob_len(sim, bank1_s1) > 0i64
+    assert lia_read_sim_blob_len(sim, stage0_key) == 0i64
+
+    // 3. Missing or corrupt overflow shard fails load closed.
+    let saved_s0: Vec<u8> = lia_copy_sim_blob(sim, bank1_s0)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| -> () {
+        let _: Option<Vec<u8>> = s.save_blobs.remove(bank1_s0)
+    })
+    provide { marrow.SimHostV2(sim) } {
+        let probe: LaserLiveState = LaserLiveState.new()
+        assert !lhk_load_world_v2(mut probe)
+        assert probe.load_failed
+    }
+    let bad_s0: Vec<u8> = lia_copy_vec_u8(saved_s0.view_of())
+    bad_s0[bad_s0.len() - 1u64] = bad_s0[bad_s0.len() - 1u64] ^ 0xFFu8
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| -> () {
+        s.save_blobs.insert(bank1_s0, move bad_s0)
+    })
+    provide { marrow.SimHostV2(sim) } {
+        let probe: LaserLiveState = LaserLiveState.new()
+        assert !lhk_load_world_v2(mut probe)
+        assert probe.load_failed
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| -> () {
+        s.save_blobs.insert(bank1_s0, lia_copy_vec_u8(saved_s0.view_of()))
+    })
+
+    // 4. Reload, free MCP1, and drain all 4,357 batches in exact FIFO order.
+    lia_clear_sim_drops(sim)
+    provide { marrow.SimHostV2(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        assert !lia_live_load_failed()
+        assert lia_total_unencoded_len() == expected_total
+        lia_set_meta_table(component.ComponentInternTable.new())
+        on_server_tick()
+        assert lia_total_unencoded_len() == 0u64
+        on_world_save()
+        assert !live_state_snapshot().dirty
+    }
+    assert lia_read_sim_blob_len(sim, bank1_s0) == 0i64
+    assert lia_read_sim_blob_len(sim, bank1_s1) == 0i64
+    assert lia_sum_sim_drops(sim, "card_item") == expected_total.to_i64()
+    let (first_mid, last_mid): (u32, u32) = std.sync.Shared.with_mutex<marrow.SimState, (u32, u32)>(sim, |mut s: marrow.SimState| -> (u32, u32) {
+        assert s.dropped_items.len() == expected_total
+        (
+            resource_key_meta_id(s.dropped_items[0u64].stack.key),
+            resource_key_meta_id(s.dropped_items[expected_total - 1u64].stack.key),
+        )
+    })
+    provide { marrow.SimHostV2(sim) } {
+        match lhk_acquire_live_state() {
+            .Ready { handle, persisted, state } => {
+                let st: LaserLiveState = move state
+                let .Some(d_first) = decode_card_component(st.meta, first_mid, CARD_ITEM) else {
+                    assert false
+                    lhk_release_live_state(handle, persisted, move st)
+                    return
+                }
+                let .Some(d_last) = decode_card_component(st.meta, last_mid, CARD_ITEM) else {
+                    assert false
+                    lhk_release_live_state(handle, persisted, move st)
+                    return
+                }
+                assert d_first.card.rr_cursor == 1u32
+                assert d_last.card.rr_cursor == expected_total.to_u32()
+                lhk_release_live_state(handle, persisted, move st)
+            }
+            .Busy => assert false,
+        }
+    }
+
+    // 5. Staging fault retains excess batch in overflow_tail without discarding, and reservation cap blocks new nodes.
+    provide { marrow.SimHostV2(sim) } {
+        reset_live_state()
+        on_init()
+        lia_set_meta_table(component.ComponentInternTable.with_limits(0u64, 0u64))
+        match lhk_acquire_live_state() {
+            .Ready { handle, persisted, state } => {
+                let st: LaserLiveState = move state
+                st.max_deferred_batches = LHK_PENDING_UNENCODED_DROPS_MAX + 1u64
+                st.max_overflow_spill_batch = 1u64
+                let i: u32 = 0u32
+                while i.to_u64() < LHK_PENDING_UNENCODED_DROPS_MAX {
+                    st.pending_unencoded_drops.push(lia_make_single_card_batch(i.to_f64() + 0.5f64, i, .None))
+                    i += 1u32
+                }
+                st.dirty = true
+                lhk_release_live_state(handle, persisted, move st)
+            }
+            .Busy => assert false,
+        }
+    }
+    let ev_pa: marrow.EventContext = lia_make_ev(LIA_HOOK_BLOCK_PLACE, pid, 0i32, 10i32, 64i32, 0i32, graph.DIR_UP, 0u32, 0u64)
+    ev_pa.block_hash = h_node
+    marrow.sim_set_event_context(sim, ev_pa)
+    provide { marrow.SimHostV2(sim) } { on_block_place() }
+    ev_pa.x = 12i32
+    marrow.sim_set_event_context(sim, ev_pa)
+    provide { marrow.SimHostV2(sim) } {
+        on_block_place()
+        let .Some(na) = live_state_node_at(0i32, 10i32, 64i32, 0i32) else { assert false; return }
+        let .Some(nb) = live_state_node_at(0i32, 12i32, 64i32, 0i32) else { assert false; return }
+        // Node A consumes the single remaining reserved batch slot; 2nd card on A is allowed; 1st card on B is rejected.
+        assert live_state_set_card(na, graph.DIR_NORTH, 0u64, lia_make_tagged_item_card(7000u32))
+        assert live_state_set_card(na, graph.DIR_NORTH, 1u64, lia_make_tagged_item_card(7001u32))
+        assert !live_state_set_card(nb, graph.DIR_NORTH, 0u64, lia_make_tagged_item_card(7002u32))
+        // Clearing slot 1 on node A is always permitted.
+        assert live_state_set_card(na, graph.DIR_NORTH, 1u64, CardConfig.empty())
+        // Re-adding slot 1 on node A works (still 1 occupied node).
+        assert live_state_set_card(na, graph.DIR_NORTH, 1u64, lia_make_tagged_item_card(7001u32))
+        // Open node B screen and confirm slot click insert is rejected while cap is full.
+        let ev_ob: marrow.EventContext = lia_make_ev(LIA_HOOK_BLOCK_INTERACT, pid, 0i32, 12i32, 64i32, 0i32, graph.DIR_UP, 0u32, 0u64)
+        marrow.sim_set_event_context(sim, ev_ob)
+        on_block_interact()
+        let scr_id: u32 = 0u32
+        let scr_rev: u32 = 0u32
+        match lhk_acquire_live_state() {
+            .Ready { handle, persisted, state } => {
+                let st: LaserLiveState = move state
+                let sopt: Option<storage.ContainerSession> = std.mem.replace<Option<storage.ContainerSession>>(mut st.active_session, .None)
+                if sopt is .Some(sess) {
+                    sess.carried = storage.SlotStack.new(mod_item_hash(ITEM_CARD_ITEM), 1i32, 1i32, component.META_ID_EMPTY)
+                    scr_id = sess.screen_id
+                    scr_rev = sess.screen_rev
+                    st.active_session = .Some(move sess)
+                } else {
+                    assert false
+                }
+                lhk_release_live_state(handle, persisted, move st)
+            }
+            .Busy => assert false,
+        }
+        let ch_slot: u64 = marrow.channel_hash(LASER_NET_CHANNEL_SLOT)
+        marrow.sim_push_packet(sim, ch_slot, pid, encode_slot_action_pkt(LaserSlotActionPkt {
+            screen_id: scr_id, revision: scr_rev, slot_id: 0i32,
+            action_tag: SLOT_ACT_TAG_PICKUP_LEFT, is_creative: false, param: 0i32,
+        }))
+        on_net_c2s()
+        assert CardConfig.is_empty(live_state_get_card(nb, graph.DIR_UP, 0u64))
+    }
+
+    // Reject staging write for stage0_key when breaking node A committed: must stay in overflow_tail.
+    std.sync.Shared.with_mutex<LiaSaveFaultCfg, ()>(save_fault, |mut c: LiaSaveFaultCfg| -> () {
+        c.reject_key = stage0_key
+        c.reject_active = true
+    })
+    let ev_ba: marrow.EventContext = lia_make_ev(LIA_HOOK_BLOCK_BREAK, pid, 0i32, 10i32, 64i32, 0i32, graph.DIR_UP, LHK_EV_FLAG_COMMITTED, 0u64)
+    ev_ba.block_hash = h_node
+    marrow.sim_set_event_context(sim, ev_ba)
+    provide { marrow.SimHostV2(sim) } {
+        provide { LiaFaultySave(sim, save_fault) } { on_block_break() }
+        assert live_state_node_at(0i32, 10i32, 64i32, 0i32).is_none()
+        let (act, sh, tail, _): (u64, u64, u64, u64) = lia_overflow_stats()
+        assert act == LHK_PENDING_UNENCODED_DROPS_MAX && sh == 0u64 && tail == 1u64
+        // Clearing fault and saving persists it cleanly.
+        std.sync.Shared.with_mutex<LiaSaveFaultCfg, ()>(save_fault, |mut c: LiaSaveFaultCfg| -> () {
+            c.reject_active = false
+        })
+        on_world_save()
+        assert !live_state_snapshot().dirty
+        assert lia_total_unencoded_len() == LHK_PENDING_UNENCODED_DROPS_MAX + 1u64
+        reset_live_state()
+    }
+}
+
+test "lia_deferred_save_dedups_filters_3000x54_spills_shards_and_preserves_on_shutdown_failure" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let save_fault = std.sync.Shared.new_mutex<LiaSaveFaultCfg>(LiaSaveFaultCfg {
+        reject_key: 0u64, reject_active: false,
+    })
+    defer std.sync.Shared.release_mutex(move save_fault)
+
+    let world_key: u64 = save.world_save_schema_hash(MOD_ID)
+    let shared_flt: FilterDef = lia_make_basic_filter_with("diamond", false, true, 0u64)
+    let dia_key: resource.ResourceKey = canonical_key_to_resource(canonical_item_key("minecraft", "diamond"), 0u32)
+
+    // 1. 3,000 nodes x 54 item cards sharing 1 basic filter saves, shuts down, and reloads cleanly.
+    provide { marrow.SimHostV2(sim) } {
+        reset_live_state()
+        on_init()
+        lia_set_meta_table(component.ComponentInternTable.with_limits(0u64, 0u64))
+        match lhk_acquire_live_state() {
+            .Ready { handle, persisted, state } => {
+                let st: LaserLiveState = move state
+                let ni: u32 = 0u32
+                while ni < 3000u32 {
+                    let cards: Vec<CardItemData> = Vec.with_capacity<CardItemData>(CARDS_PER_NODE)
+                    let ci: u32 = 0u32
+                    while ci < 54u32 {
+                        cards.push(CardItemData {
+                            card: lia_make_tagged_item_card(ni * 54u32 + ci),
+                            filter: .Some(FilterDef.clone_def(shared_flt)),
+                        })
+                        ci += 1u32
+                    }
+                    st.pending_unencoded_drops.push(LhkPendingUnencodedDrop {
+                        dim: 0i32,
+                        x: ni.to_f64() + 0.5f64,
+                        y: 64.5f64,
+                        z: 0.5f64,
+                        cards: move cards,
+                        face_overclockers: [0u8; 6],
+                    })
+                    ni += 1u32
+                }
+                st.dirty = true
+                lhk_release_live_state(handle, persisted, move st)
+            }
+            .Busy => assert false,
+        }
+        on_world_save()
+        assert !live_state_snapshot().dirty
+        on_shutdown()
+        assert !live_state_snapshot().present
+    }
+    let big_len: i64 = lia_read_sim_blob_len(sim, world_key)
+    assert big_len > 0i64
+    assert big_len.to_u64() < LHK_BMOD_BLOB_MAX_BYTES
+    assert lia_read_sim_blob_len(sim, LASERIO_SAVE_KEY_META) == -1i64
+    let big_blob: Vec<u8> = lia_copy_sim_blob(sim, world_key)
+    assert decode_laserio_envelope(big_blob.view_of()).is_some()
+
+    provide { marrow.SimHostV2(sim) } {
+        on_init()
+        on_world_load()
+        assert !lia_live_load_failed()
+        assert lia_total_unencoded_len() == 3000u64
+        match lhk_acquire_live_state() {
+            .Ready { handle, persisted, state } => {
+                let st: LaserLiveState = move state
+                assert st.pending_unencoded_drops.len() == 3000u64
+                assert st.pending_unencoded_drops[0u64].cards.len() == 54u64
+                assert st.pending_unencoded_drops[1500u64].cards[27u64].card.rr_cursor == 1500u32 * 54u32 + 28u32
+                assert st.pending_unencoded_drops[2999u64].cards[53u64].card.rr_cursor == 3000u32 * 54u32
+                if st.pending_unencoded_drops[2999u64].cards[53u64].filter is .Some(df) {
+                    assert df.kind == FILTER_BASIC && !df.allow_list && df.match_meta
+                    assert df.slots[0u64].key == dia_key
+                } else {
+                    assert false
+                }
+                lhk_release_live_state(handle, persisted, move st)
+            }
+            .Busy => assert false,
+        }
+        reset_live_state()
+    }
+
+    // 2. Tight inline budget spills excess batches to double-buffered shards; failed shutdown preserves state.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| -> () {
+        s.save_blobs.clear()
+    })
+    provide { marrow.SimHostV2(sim) } {
+        on_init()
+        lia_set_meta_table(component.ComponentInternTable.with_limits(0u64, 0u64))
+        match lhk_acquire_live_state() {
+            .Ready { handle, persisted, state } => {
+                let st: LaserLiveState = move state
+                st.max_inline_unencoded_bytes = 600u64
+                st.max_overflow_shard_raw_bytes = 1200u64
+                st.max_overflow_spill_batch = 3u64
+                let i: u32 = 0u32
+                while i < 10u32 {
+                    let flt: FilterDef = lia_make_basic_filter_with("emerald", true, false, (i % 15u32).to_u64())
+                    st.pending_unencoded_drops.push(lia_make_single_card_batch(i.to_f64() + 0.5f64, i, .Some(move flt)))
+                    i += 1u32
+                }
+                st.dirty = true
+                lhk_release_live_state(handle, persisted, move st)
+            }
+            .Busy => assert false,
+        }
+        on_world_save()
+        assert !live_state_snapshot().dirty
+        let (act, sh, _, gen1): (u64, u64, u64, u64) = lia_overflow_stats()
+        assert act > 0u64 && act < 10u64
+        assert sh >= 2u64
+        assert gen1 == 1u64
+        assert lia_total_unencoded_len() == 10u64
+
+        // Add batch #11, then fail shutdown save on world_key: live state must stay intact and gen 1 must stay valid.
+        match lhk_acquire_live_state() {
+            .Ready { handle, persisted, state } => {
+                let st: LaserLiveState = move state
+                st.overflow_tail.push(lia_make_single_card_batch(10.5f64, 10u32, .None))
+                st.dirty = true
+                lhk_release_live_state(handle, persisted, move st)
+            }
+            .Busy => assert false,
+        }
+    }
+    let gen1_world: Vec<u8> = lia_copy_sim_blob(sim, world_key)
+    let gen1_s0_key: u64 = lhk_overflow_bank_key(1u64, 0u64)
+    let bank0_s0_key: u64 = lhk_overflow_bank_key(0u64, 0u64)
+
+    std.sync.Shared.with_mutex<LiaSaveFaultCfg, ()>(save_fault, |mut c: LiaSaveFaultCfg| -> () {
+        c.reject_key = world_key
+        c.reject_active = true
+    })
+    provide { marrow.SimHostV2(sim) } {
+        provide { LiaFaultySave(sim, save_fault) } { on_shutdown() }
+        assert live_state_snapshot().present
+        assert live_state_snapshot().dirty
+        assert lia_total_unencoded_len() == 11u64
+        // Gen 1 remains completely intact and reloadable into a fresh state.
+        let probe: LaserLiveState = LaserLiveState.new()
+        assert lhk_load_world_v2(mut probe)
+        assert lhk_total_pending_unencoded_batches(probe) == 10u64
+    }
+    assert std.bytes.eq(lia_copy_sim_blob(sim, world_key).view_of(), gen1_world.view_of())
+    assert lia_read_sim_blob_len(sim, gen1_s0_key) > 0i64
+    assert lia_read_sim_blob_len(sim, bank0_s0_key) == 0i64
+
+    // Rejecting bank 0 shard 0 also leaves gen 1 intact and dirty = true.
+    std.sync.Shared.with_mutex<LiaSaveFaultCfg, ()>(save_fault, |mut c: LiaSaveFaultCfg| -> () {
+        c.reject_key = bank0_s0_key
+        c.reject_active = true
+    })
+    provide { marrow.SimHostV2(sim) } {
+        provide { LiaFaultySave(sim, save_fault) } { on_world_save() }
+        assert live_state_snapshot().dirty
+    }
+    assert std.bytes.eq(lia_copy_sim_blob(sim, world_key).view_of(), gen1_world.view_of())
+
+    // Clearing fault lets shutdown save succeed into bank 0, clear bank 1, and drop live state.
+    std.sync.Shared.with_mutex<LiaSaveFaultCfg, ()>(save_fault, |mut c: LiaSaveFaultCfg| -> () {
+        c.reject_active = false
+    })
+    provide { marrow.SimHostV2(sim) } {
+        on_shutdown()
+        assert !live_state_snapshot().present
+    }
+    assert lia_read_sim_blob_len(sim, bank0_s0_key) > 0i64
+    assert lia_read_sim_blob_len(sim, gen1_s0_key) == 0i64
+
+    lia_clear_sim_drops(sim)
+    provide { marrow.SimHostV2(sim) } {
+        on_init()
+        on_world_load()
+        assert !lia_live_load_failed()
+        assert lia_total_unencoded_len() == 11u64
+        lia_set_meta_table(component.ComponentInternTable.new())
+        on_server_tick()
+        assert lia_total_unencoded_len() == 0u64
+        reset_live_state()
+    }
+    assert lia_sum_sim_drops(sim, "card_item") == 11i64
+
+    // 3. Stored-byte cap exhaustion fails save and preserves live state across shutdown.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| -> () {
+        s.save_blobs.clear()
+    })
+    provide { marrow.SimHostV2(sim) } {
+        on_init()
+        lia_set_meta_table(component.ComponentInternTable.with_limits(0u64, 0u64))
+        match lhk_acquire_live_state() {
+            .Ready { handle, persisted, state } => {
+                let st: LaserLiveState = move state
+                st.max_inline_unencoded_bytes = 0u64
+                st.max_deferred_stored_bytes = 16u64
+                st.pending_unencoded_drops.push(lia_make_single_card_batch(0.5f64, 1u32, .None))
+                st.dirty = true
+                lhk_release_live_state(handle, persisted, move st)
+            }
+            .Busy => assert false,
+        }
+        on_shutdown()
+        assert live_state_snapshot().present
+        assert live_state_snapshot().dirty
+        assert lia_total_unencoded_len() == 1u64
+        reset_live_state()
+    }
+
+    // 4. Oversized single batch splits across multiple shards without loss.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| -> () {
+        s.save_blobs.clear()
+    })
+    provide { marrow.SimHostV2(sim) } {
+        on_init()
+        lia_set_meta_table(component.ComponentInternTable.with_limits(0u64, 0u64))
+        match lhk_acquire_live_state() {
+            .Ready { handle, persisted, state } => {
+                let st: LaserLiveState = move state
+                st.max_inline_unencoded_bytes = 0u64
+                st.max_overflow_shard_raw_bytes = 700u64
+                let cards: Vec<CardItemData> = Vec.new<CardItemData>()
+                let ci: u32 = 0u32
+                while ci < 4u32 {
+                    let flt: FilterDef = lia_make_basic_filter_with("gold_ingot", true, false, ci.to_u64())
+                    cards.push(CardItemData {
+                        card: lia_make_tagged_item_card(900u32 + ci),
+                        filter: .Some(move flt),
+                    })
+                    ci += 1u32
+                }
+                let foc: [u8; 6] = [0u8, 3u8, 0u8, 0u8, 0u8, 0u8]
+                st.pending_unencoded_drops.push(LhkPendingUnencodedDrop {
+                    dim: 0i32, x: 5.5f64, y: 64.5f64, z: 5.5f64,
+                    cards: move cards, face_overclockers: foc,
+                })
+                st.dirty = true
+                lhk_release_live_state(handle, persisted, move st)
+            }
+            .Busy => assert false,
+        }
+        on_world_save()
+        assert !live_state_snapshot().dirty
+        let (_, sh, _, _): (u64, u64, u64, u64) = lia_overflow_stats()
+        assert sh == 4u64
+        reset_live_state()
+        on_init()
+        on_world_load()
+        assert !lia_live_load_failed()
+        lia_set_meta_table(component.ComponentInternTable.new())
+        lia_clear_sim_drops(sim)
+        on_server_tick()
+        assert lia_total_unencoded_len() == 0u64
+        reset_live_state()
+    }
+    assert lia_sum_sim_drops(sim, "card_item") == 4i64
+    assert lia_sum_sim_drops(sim, "overclocker_node") == 3i64
+
+    // 5. Wire format validation: legacy tag 6 accepted; filter-after-drop, bad fref, mixed tags,
+    //    duplicate manifest, forged blob_key, and shard-as-world-blob all fail closed.
+    let sw_leg: save.SaveWriter = save.SaveWriter.new(LASER_MTLV_SCHEMA_VER)
+    let cbuf: std.bytes.Bytes = std.bytes.Bytes.new()
+    lc_write_card_inline_bytes(lia_make_tagged_item_card(77u32), .Some(FilterDef.clone_def(shared_flt)), mut cbuf)
+    sw_leg.begin_nested(LHK_MTLV_TAG_PENDING_UNENCODED_DROP)
+    sw_leg.put_i64(LHK_PUDROP_DIM, 0i64)
+    sw_leg.put_f64(LHK_PUDROP_X, 1.5f64)
+    sw_leg.put_f64(LHK_PUDROP_Y, 64.5f64)
+    sw_leg.put_f64(LHK_PUDROP_Z, 1.5f64)
+    sw_leg.put_bytes(LHK_PUDROP_CARD, cbuf.view_of())
+    sw_leg.end_nested()
+    let .Some(dec_leg) = lhk_decode_unencoded_drops_mtlv(sw_leg.finish().view_of()) else { assert false; return }
+    assert dec_leg.len() == 1u64 && dec_leg[0u64].cards[0u64].card.rr_cursor == 78u32
+
+    let sw_after: save.SaveWriter = save.SaveWriter.new(LASER_MTLV_SCHEMA_VER)
+    sw_after.begin_nested(LHK_MTLV_TAG_PENDING_UNENCODED_DROP)
+    sw_after.put_i64(LHK_PUDROP_DIM, 0i64)
+    sw_after.put_f64(LHK_PUDROP_X, 1.5f64)
+    sw_after.put_f64(LHK_PUDROP_Y, 64.5f64)
+    sw_after.put_f64(LHK_PUDROP_Z, 1.5f64)
+    sw_after.put_bytes(LHK_PUDROP_FACE_OC, [1u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    sw_after.end_nested()
+    let fbuf: std.bytes.Bytes = std.bytes.Bytes.new()
+    lc_write_filter_payload(shared_flt, mut fbuf)
+    sw_after.put_bytes(LHK_MTLV_TAG_PENDING_UNENCODED_FILTER, fbuf.view_of())
+    assert lhk_decode_unencoded_drops_mtlv(sw_after.finish().view_of()).is_none()
+
+    let pbuf: std.bytes.Bytes = std.bytes.Bytes.new()
+    pbuf.push_byte(LHK_PUDROP_PACKED_VER)
+    pbuf.push_byte(1u8)
+    CardConfig.write_le(lia_make_tagged_item_card(5u32), mut pbuf)
+    pbuf.push_u32_le(99u32)
+    let sw_fref: save.SaveWriter = save.SaveWriter.new(LASER_MTLV_SCHEMA_VER)
+    sw_fref.begin_nested(LHK_MTLV_TAG_PENDING_UNENCODED_DROP)
+    sw_fref.put_i64(LHK_PUDROP_DIM, 0i64)
+    sw_fref.put_f64(LHK_PUDROP_X, 1.5f64)
+    sw_fref.put_f64(LHK_PUDROP_Y, 64.5f64)
+    sw_fref.put_f64(LHK_PUDROP_Z, 1.5f64)
+    sw_fref.put_bytes(LHK_PUDROP_CARDS_PACKED, pbuf.view_of())
+    sw_fref.end_nested()
+    assert lhk_decode_unencoded_drops_mtlv(sw_fref.finish().view_of()).is_none()
+
+    let pbuf0: std.bytes.Bytes = std.bytes.Bytes.new()
+    pbuf0.push_byte(LHK_PUDROP_PACKED_VER)
+    pbuf0.push_byte(1u8)
+    CardConfig.write_le(lia_make_tagged_item_card(5u32), mut pbuf0)
+    pbuf0.push_u32_le(0u32)
+    let sw_mix: save.SaveWriter = save.SaveWriter.new(LASER_MTLV_SCHEMA_VER)
+    sw_mix.begin_nested(LHK_MTLV_TAG_PENDING_UNENCODED_DROP)
+    sw_mix.put_i64(LHK_PUDROP_DIM, 0i64)
+    sw_mix.put_f64(LHK_PUDROP_X, 1.5f64)
+    sw_mix.put_f64(LHK_PUDROP_Y, 64.5f64)
+    sw_mix.put_f64(LHK_PUDROP_Z, 1.5f64)
+    sw_mix.put_bytes(LHK_PUDROP_CARD, cbuf.view_of())
+    sw_mix.put_bytes(LHK_PUDROP_CARDS_PACKED, pbuf0.view_of())
+    sw_mix.end_nested()
+    assert lhk_decode_unencoded_drops_mtlv(sw_mix.finish().view_of()).is_none()
+
+    let bad_shards: Vec<LhkOverflowShardMeta> = Vec.new<LhkOverflowShardMeta>()
+    bad_shards.push(LhkOverflowShardMeta {
+        blob_key: world_key, shard_idx: 0u32, batch_count: 1u32,
+        raw_len: 64u32, stored_len: 64u32, bank: 1u8, has_meta_refs: false, blake3: [0u8; 32],
+    })
+    let .Some(forged_m) = lhk_encode_overflow_manifest_mtlv(1u64, bad_shards.view_of()) else { assert false; return }
+    assert lhk_decode_overflow_manifest_mtlv(forged_m.view_of()).is_none()
+
+    let ok_shards: Vec<LhkOverflowShardMeta> = Vec.new<LhkOverflowShardMeta>()
+    ok_shards.push(LhkOverflowShardMeta {
+        blob_key: lhk_overflow_shard_key(1u64, 0u64), shard_idx: 0u32, batch_count: 1u32,
+        raw_len: 64u32, stored_len: 64u32, bank: 1u8, has_meta_refs: false, blake3: [0u8; 32],
+    })
+    let .Some(good_m) = lhk_encode_overflow_manifest_mtlv(1u64, ok_shards.view_of()) else { assert false; return }
+    let empty_b: [u8; 0] = []
+    let .Some(dup_m) = lhk_merge_mtlv_bodies(good_m.view_of(), good_m.view_of(), empty_b, 4096u64) else { assert false; return }
+    assert lhk_decode_overflow_manifest_mtlv(dup_m.view_of()).is_none()
+
+    // Overflow shard blob copied directly into world_key is rejected on load.
+    let one_batch: Vec<LhkPendingUnencodedDrop> = Vec.new<LhkPendingUnencodedDrop>()
+    one_batch.push(lia_make_single_card_batch(1.5f64, 1u32, .None))
+    let .Some(one_ch) = lhk_encode_unencoded_chunk(one_batch.view_of(), 0u64, 1u64, 4096u64) else { assert false; return }
+    let .Some(shard_blob) = lhk_encode_overflow_shard_blob(one_ch.tlv.view_of(), 1u64, 0u64, 1u64, false) else { assert false; return }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| -> () {
+        s.save_blobs.clear()
+        s.save_blobs.insert(world_key, lia_copy_vec_u8(shard_blob.view_of()))
+    })
+    provide { marrow.SimHostV2(sim) } {
+        let probe: LaserLiveState = LaserLiveState.new()
+        assert !lhk_load_world_v2(mut probe)
+        assert probe.load_failed
+    }
+
+    // Overflow shard referencing a dangling LaserIO meta_id inside an embedded filter is rejected on load.
+    let dangling_flt: FilterDef = FilterDef.new(FILTER_BASIC)
+    assert FilterDef.set_slot(mut dangling_flt, 0u64, mod_item_resource_key(ITEM_CARD_ITEM, 999_999u32), 1i64)
+    let dang_batch: Vec<LhkPendingUnencodedDrop> = Vec.new<LhkPendingUnencodedDrop>()
+    dang_batch.push(lia_make_single_card_batch(1.5f64, 2u32, .Some(move dangling_flt)))
+    let .Some(dang_ch) = lhk_encode_unencoded_chunk(dang_batch.view_of(), 0u64, 1u64, 4096u64) else { assert false; return }
+    assert dang_ch.has_meta_refs
+    let .Some(dang_shard) = lhk_encode_overflow_shard_blob(dang_ch.tlv.view_of(), 1u64, 0u64, 1u64, true) else { assert false; return }
+    let dang_meta: Vec<LhkOverflowShardMeta> = Vec.new<LhkOverflowShardMeta>()
+    dang_meta.push(LhkOverflowShardMeta {
+        blob_key: lhk_overflow_shard_key(1u64, 0u64), shard_idx: 0u32, batch_count: 1u32,
+        raw_len: dang_ch.tlv.len().to_u32(), stored_len: dang_shard.len().to_u32(),
+        bank: 1u8, has_meta_refs: true, blake3: std.hash.blake3(dang_shard.view_of()),
+    })
+    let .Some(dang_m) = lhk_encode_overflow_manifest_mtlv(1u64, dang_meta.view_of()) else { assert false; return }
+    let base_w_tlv: Vec<u8> = encode_laserio_mtlv_with_drops(LaserWorld.new(2u64), [])
+    let .Some(merged_dang) = lhk_merge_mtlv_bodies(base_w_tlv.view_of(), dang_m.view_of(), empty_b, 65_536u64) else { assert false; return }
+    let dang_env: Vec<u8> = lhk_wrap_world_save_envelope(LASER_MTLV_ENVELOPE_VER, 0u64, merged_dang.view_of(), true)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| -> () {
+        s.save_blobs.clear()
+        s.save_blobs.insert(world_key, move dang_env)
+        s.save_blobs.insert(lhk_overflow_shard_key(1u64, 0u64), move dang_shard)
+    })
+    provide { marrow.SimHostV2(sim) } {
+        let probe: LaserLiveState = LaserLiveState.new()
+        assert !lhk_load_world_v2(mut probe)
+        assert probe.load_failed
+        reset_live_state()
+    }
+}
