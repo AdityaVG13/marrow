@@ -15,9 +15,13 @@ priv const TAB_OPEN_RIGHT: u8 = 2u8
 
 @derive(Copy)
 priv struct BevelColors {
+    /// Outer 1px frame outline color (`0xRRGGBBAA`).
     pub border: u32,
+    /// Raised top-left highlight bevel color (`0xRRGGBBAA`).
     pub light: u32,
+    /// Flat interior face and neutral diagonal junction color (`0xRRGGBBAA`).
     pub fill: u32,
+    /// Raised bottom-right shadow bevel color (`0xRRGGBBAA`).
     pub dark: u32,
 }
 
@@ -75,6 +79,9 @@ pub fn sprite_slice(id: u32) -> NineSlice {
     if id >= SPR_LOCK_OPEN && id <= SPR_CLOSE {
         let col: u16 = (id - SPR_LOCK_OPEN).to_u16()
         return make_ns(col * 14u16, 140u16, 12u16, 12u16, 0u8, 0u8, 0u8, 0u8)
+    }
+    if id == SPR_ICON_PARTICLES {
+        return make_ns(196u16, 140u16, 12u16, 12u16, 0u8, 0u8, 0u8, 0u8)
     }
 
     // Row 5 (y: 156..188): dark-slate native Minecraft tabs, checkboxes, scrollbar, pressed button, inset well
@@ -203,6 +210,22 @@ priv fn blend_over(dst: u32, src: u32) -> u32 {
     (cr << 24u32) | (cg << 16u32) | (cb << 8u32) | out_a
 }
 
+priv fn blit_mask10(mut buf: Vec<u8>, ox: u32, oy: u32, rows: [u16; 10], rgba: u32) {
+    let ly: u32 = 0u32
+    while ly < 10u32 {
+        let bits: u16 = rows[ly.to_u64()]
+        let lx: u32 = 0u32
+        while lx < 10u32 {
+            let bit: u16 = 1u16 << (9u32 - lx).to_u16()
+            if (bits & bit) != 0u16 {
+                put_px(mut buf, ox + lx, oy + ly, rgba)
+            }
+            lx += 1u32
+        }
+        ly += 1u32
+    }
+}
+
 priv fn blit_mask12(mut buf: Vec<u8>, ox: u32, oy: u32, rows: [u16; 12], rgba: u32) {
     let ly: u32 = 0u32
     while ly < 12u32 {
@@ -235,94 +258,30 @@ priv fn blit_mask14(mut buf: Vec<u8>, ox: u32, oy: u32, rows: [u16; 14], rgba: u
     }
 }
 
-@overflow(wrap)
-priv fn hash_px(x: u32, y: u32, seed: u32) -> u32 {
-    let h: u32 = x * 374761393u32 + y * 668265263u32 + seed * 1442695041u32
-    let m: u32 = (h ^ (h >> 13u32)) * 1274126177u32
-    m ^ (m >> 16u32)
-}
-
-priv fn clamp_chan(v: i32) -> u32 {
-    if v < 0i32 { 0u32 } else if v > 255i32 { 255u32 } else { v.to_u32() }
-}
-
-// Applies subtle deterministic luminance speckle in [-amp, +amp] to RGB while keeping alpha intact.
-priv fn speckle_rgba(rgba: u32, lx: u32, ly: u32, seed: u32, amp: i32) -> u32 {
-    if amp <= 0i32 {
-        return rgba
+// Canonical dark-slate Minecraft container bevel palette shared by `draw_panel_dark`
+// and active `draw_tab_dark` so active tabs join with zero seam.
+priv fn panel_dark_colors() -> BevelColors {
+    BevelColors {
+        border: 0x0A0B0EFFu32,
+        light: 0x444854FFu32,
+        fill: 0x282B33FFu32,
+        dark: 0x14161BFFu32,
     }
-    let span: u32 = (amp * 2i32 + 1i32).to_u32()
-    // Subtle Minecraft stone grain matching vanilla button luminance variance.
-    let h: u32 = hash_px(lx, ly, seed) % span
-    let delta: i32 = h.to_i32() - amp
-    let r: u32 = clamp_chan(((rgba >> 24u32) & 0xFFu32).to_i32() + delta)
-    let g: u32 = clamp_chan(((rgba >> 16u32) & 0xFFu32).to_i32() + delta)
-    let b: u32 = clamp_chan(((rgba >> 8u32) & 0xFFu32).to_i32() + delta)
-    let a: u32 = rgba & 0xFFu32
-    (r << 24u32) | (g << 16u32) | (b << 8u32) | a
 }
 
-// Dark-slate Minecraft container panel with stepped 1px outer-corner notch, 2-step chamfered
-// top-left light and bottom-right shadow bevels, and subtle deterministic interior grain.
-// Border strips stay uniform so 9-slice edge scaling stays crisp; center tiles seamlessly.
+// Dark-slate Minecraft container panel: 1px outer outline with crisp 1px stepped corners,
+// 2px top-left highlight bevel, 2px bottom-right shadow bevel, and smooth uniform interior.
 priv fn draw_panel_dark(mut buf: Vec<u8>, ns: NineSlice) {
-    let ox: u32 = ns.x.to_u32()
-    let oy: u32 = ns.y.to_u32()
-    let w: u32 = ns.w.to_u32()
-    let h: u32 = ns.h.to_u32()
-    let col_border: u32 = 0x09090CFFu32
-    let col_hi0: u32 = 0x4E5360FFu32
-    let col_hi1: u32 = 0x3A3E49FFu32
-    let col_fill: u32 = 0x2D3038FFu32
-    let col_lo1: u32 = 0x22252CFFu32
-    let col_lo0: u32 = 0x16181DFFu32
-    let ly: u32 = 0u32
-    while ly < h {
-        let lx: u32 = 0u32
-        while lx < w {
-            let outer_corner: bool = (lx == 0u32 || lx == w - 1u32) && (ly == 0u32 || ly == h - 1u32)
-            if outer_corner {
-                lx += 1u32
-                continue
-            }
-            let inner_notch: bool = (lx == 1u32 || lx == w - 2u32) && (ly == 1u32 || ly == h - 2u32)
-            let on_edge: bool = lx == 0u32 || ly == 0u32 || lx == w - 1u32 || ly == h - 1u32
-            let px: u32 = if on_edge || inner_notch {
-                col_border
-            } else {
-                let in_center: bool = lx >= 4u32 && lx <= w - 5u32 && ly >= 4u32 && ly <= h - 5u32
-                if in_center {
-                    speckle_rgba(col_fill, lx - 4u32, ly - 4u32, 17u32, 4i32)
-                } else if (lx == w - 3u32 && ly == 2u32) || (lx == 2u32 && ly == h - 3u32) {
-                    col_fill
-                } else if ly == 1u32 || lx == 1u32 {
-                    col_hi0
-                } else if ly == h - 2u32 || lx == w - 2u32 {
-                    col_lo0
-                } else if (lx == w - 3u32 && ly < h - 3u32) || (ly == h - 3u32 && lx < w - 3u32) {
-                    col_lo1
-                } else if ly == 2u32 || lx == 2u32 {
-                    col_hi1
-                } else {
-                    col_fill
-                }
-            }
-            put_px(mut buf, ox + lx, oy + ly, px)
-            lx += 1u32
-        }
-        ly += 1u32
-    }
+    draw_panel(mut buf, ns, panel_dark_colors())
 }
 
-// Square-cornered Minecraft dark-slate push button with subtle stone-grain center speckle
-// matching vanilla 1.21 button geometry.
-priv fn draw_button_dark(mut buf: Vec<u8>, ns: NineSlice, c: BevelColors, seed: u32, pressed: bool) {
+// Square-cornered crisp flat Minecraft push button (1px outer border, 1px top/left/right
+// inner bevel, 2px bottom shadow lip; inverted when `pressed` is `true`, zero speckle).
+priv fn draw_button_dark(mut buf: Vec<u8>, ns: NineSlice, c: BevelColors, pressed: bool) {
     let ox: u32 = ns.x.to_u32()
     let oy: u32 = ns.y.to_u32()
     let w: u32 = ns.w.to_u32()
     let h: u32 = ns.h.to_u32()
-    let hi: u32 = if pressed { c.dark } else { c.light }
-    let lo: u32 = if pressed { c.light } else { c.dark }
     let ly: u32 = 0u32
     while ly < h {
         let lx: u32 = 0u32
@@ -331,16 +290,16 @@ priv fn draw_button_dark(mut buf: Vec<u8>, ns: NineSlice, c: BevelColors, seed: 
                 c.border
             } else if (lx == w - 2u32 && ly == 1u32) || (lx == 1u32 && ly == h - 2u32) {
                 c.fill
+            } else if (!pressed && lx == 1u32 && ly == h - 3u32) || (pressed && lx == w - 2u32 && ly == 2u32) {
+                c.light
             } else if (!pressed && (ly >= h - 3u32 || lx == w - 2u32))
                 || (pressed && (ly <= 2u32 || lx == 1u32))
             {
-                lo
+                c.dark
             } else if (!pressed && (ly == 1u32 || lx == 1u32))
                 || (pressed && (ly == h - 2u32 || lx == w - 2u32))
             {
-                hi
-            } else if lx >= 3u32 && lx <= w - 4u32 && ly >= 3u32 && ly <= h - 5u32 {
-                speckle_rgba(c.fill, lx - 3u32, ly - 3u32, seed, 4i32)
+                c.light
             } else {
                 c.fill
             }
@@ -352,87 +311,24 @@ priv fn draw_button_dark(mut buf: Vec<u8>, ns: NineSlice, c: BevelColors, seed: 
 }
 
 // Recessed dark-slate inset well for scrollable lists, inputs, and plots.
+// Smooth uniform `#14161BFF` fill (no pitch-black void and no noise grain).
 priv fn draw_well_dark(mut buf: Vec<u8>, ns: NineSlice) {
-    let ox: u32 = ns.x.to_u32()
-    let oy: u32 = ns.y.to_u32()
-    let w: u32 = ns.w.to_u32()
-    let h: u32 = ns.h.to_u32()
-    let col_dark: u32 = 0x101216FFu32
-    let col_dark_in: u32 = 0x14161BFFu32
-    let col_light: u32 = 0x4A4E5AFFu32
-    let col_corner: u32 = 0x2D3038FFu32
-    let col_fill: u32 = 0x191B20FFu32
-    let ly: u32 = 0u32
-    while ly < h {
-        let lx: u32 = 0u32
-        while lx < w {
-            let px: u32 = if (lx == 0u32 && ly == h - 1u32) || (lx == w - 1u32 && ly == 0u32) {
-                col_corner
-            } else if lx == 0u32 || ly == 0u32 {
-                col_dark
-            } else if lx == w - 1u32 || ly == h - 1u32 {
-                col_light
-            } else if lx == 1u32 || ly == 1u32 {
-                col_dark_in
-            } else if lx == w - 2u32 || ly == h - 2u32 {
-                col_fill
-            } else {
-                speckle_rgba(col_fill, lx - 2u32, ly - 2u32, 31u32, 2i32)
-            }
-            put_px(mut buf, ox + lx, oy + ly, px)
-            lx += 1u32
-        }
-        ly += 1u32
-    }
+    draw_slot(mut buf, ns, 0x111318FFu32, 0x14161BFFu32, 0x464B58FFu32, 0x282B33FFu32)
 }
 
-// Dark-slate top tab with stepped top corners; active tab leaves its bottom edge open
-// to fuse seamlessly into the dark panel body below.
+// Dark-slate top tab with stepped top corners; active tab matches `draw_panel_dark`
+// identically and leaves its bottom edge open with zero dark seam.
 priv fn draw_tab_dark(mut buf: Vec<u8>, ns: NineSlice, active: bool) {
-    let ox: u32 = ns.x.to_u32()
-    let oy: u32 = ns.y.to_u32()
-    let w: u32 = ns.w.to_u32()
-    let h: u32 = ns.h.to_u32()
-    let col_border: u32 = 0x09090CFFu32
-    let col_hi0: u32 = if active { 0x4E5360FFu32 } else { 0x353944FFu32 }
-    let col_hi1: u32 = if active { 0x3A3E49FFu32 } else { 0x292C35FFu32 }
-    let col_fill: u32 = if active { 0x2D3038FFu32 } else { 0x21242BFFu32 }
-    let col_lo: u32 = if active { 0x16181DFFu32 } else { 0x14161BFFu32 }
-    let ly: u32 = 0u32
-    while ly < h {
-        let lx: u32 = 0u32
-        while lx < w {
-            if (lx == 0u32 || lx == w - 1u32) && ly == 0u32 {
-                lx += 1u32
-                continue
-            }
-            let top_notch: bool = (lx == 1u32 || lx == w - 2u32) && ly == 1u32
-            let px: u32 = if top_notch || lx == 0u32 || lx == w - 1u32 || ly == 0u32 {
-                col_border
-            } else if !active && ly == h - 1u32 {
-                col_border
-            } else if !active && ly == h - 2u32 {
-                col_lo
-            } else if lx == w - 2u32 {
-                col_lo
-            } else if ly == 1u32 || lx == 1u32 {
-                col_hi0
-            } else if (ly == 2u32 || lx == 2u32) && lx < w - 2u32 {
-                col_hi1
-            } else {
-                col_fill
-            }
-            put_px(mut buf, ox + lx, oy + ly, px)
-            lx += 1u32
-        }
-        ly += 1u32
-    }
     if active {
-        // Keep the open bottom edge flat body color with clean vertical border rails.
-        fill_rect(mut buf, ox + 1u32, oy + h - 4u32, 1u32, 4u32, col_hi0)
-        fill_rect(mut buf, ox + 2u32, oy + h - 4u32, 1u32, 4u32, col_hi1)
-        fill_rect(mut buf, ox + 3u32, oy + h - 4u32, w - 5u32, 4u32, col_fill)
-        fill_rect(mut buf, ox + w - 2u32, oy + h - 4u32, 1u32, 4u32, col_lo)
+        draw_tab(mut buf, ns, panel_dark_colors(), TAB_OPEN_BOTTOM)
+    } else {
+        let tab_off: BevelColors = BevelColors {
+            border: 0x0A0B0EFFu32,
+            light: 0x323640FFu32,
+            fill: 0x1E2027FFu32,
+            dark: 0x111318FFu32,
+        }
+        draw_tab(mut buf, ns, tab_off, TAB_OPEN_NONE)
     }
 }
 
@@ -442,52 +338,46 @@ priv fn draw_checkbox_dark(mut buf: Vec<u8>, ns: NineSlice, checked: bool) {
     let oy: u32 = ns.y.to_u32()
     let w: u32 = ns.w.to_u32()
     let h: u32 = ns.h.to_u32()
-    fill_rect(mut buf, ox, oy, w, h, 0x09090CFFu32)
+    fill_rect(mut buf, ox, oy, w, h, 0x0A0B0EFFu32)
     let inner: NineSlice = make_ns((ox + 1u32).to_u16(), (oy + 1u32).to_u16(), (w - 2u32).to_u16(), (h - 2u32).to_u16(), 1u8, 1u8, 1u8, 1u8)
-    draw_slot(mut buf, inner, 0x101216FFu32, 0x181A1FFFu32, 0x4A4E5AFFu32, 0x2D3038FFu32)
+    draw_slot(mut buf, inner, 0x111318FFu32, 0x1B1D23FFu32, 0x4E5361FFu32, 0x2A2D36FFu32)
     if checked {
-        let shadow_col: u32 = 0x184F2AFFu32
-        let check_col: u32 = 0x5CE07EFFu32
-        let tip_col: u32 = 0xB8F5C8FFu32
-        // 1px drop shadow beneath the emerald checkmark
-        put_px(mut buf, ox + 7u32, oy + 4u32, shadow_col)
-        put_px(mut buf, ox + 6u32, oy + 5u32, shadow_col)
-        put_px(mut buf, ox + 5u32, oy + 6u32, shadow_col)
-        put_px(mut buf, ox + 4u32, oy + 7u32, shadow_col)
-        put_px(mut buf, ox + 3u32, oy + 6u32, shadow_col)
-        put_px(mut buf, ox + 2u32, oy + 5u32, shadow_col)
-        // Chunky pixel-art checkmark inside cols 2..7, rows 2..7
-        put_px(mut buf, ox + 7u32, oy + 2u32, tip_col)
-        put_px(mut buf, ox + 6u32, oy + 3u32, tip_col)
-        put_px(mut buf, ox + 7u32, oy + 3u32, check_col)
-        put_px(mut buf, ox + 5u32, oy + 4u32, tip_col)
-        put_px(mut buf, ox + 6u32, oy + 4u32, check_col)
-        put_px(mut buf, ox + 2u32, oy + 4u32, tip_col)
-        put_px(mut buf, ox + 3u32, oy + 5u32, check_col)
-        put_px(mut buf, ox + 4u32, oy + 5u32, check_col)
-        put_px(mut buf, ox + 5u32, oy + 5u32, check_col)
-        put_px(mut buf, ox + 3u32, oy + 6u32, check_col)
-        put_px(mut buf, ox + 4u32, oy + 6u32, check_col)
+        // Balanced 2px-weight emerald checkmark centered inside cols 2..7, rows 2..7.
+        let c10_shadow: [u16; 10] = [
+            0x000u16, 0x000u16, 0x000u16, 0x00Cu16, 0x01Cu16,
+            0x0B8u16, 0x0F0u16, 0x060u16, 0x000u16, 0x000u16,
+        ]
+        let c10_body: [u16; 10] = [
+            0x000u16, 0x000u16, 0x000u16, 0x00Cu16, 0x018u16,
+            0x0F0u16, 0x060u16, 0x000u16, 0x000u16, 0x000u16,
+        ]
+        let c10_hi: [u16; 10] = [
+            0x000u16, 0x000u16, 0x00Cu16, 0x010u16, 0x0A0u16,
+            0x000u16, 0x000u16, 0x000u16, 0x000u16, 0x000u16,
+        ]
+        blit_mask10(mut buf, ox, oy, c10_shadow, 0x14532DFFu32)
+        blit_mask10(mut buf, ox, oy, c10_body, 0x22C55EFFu32)
+        blit_mask10(mut buf, ox, oy, c10_hi, 0x86EFACFFu32)
     }
 }
 
 priv fn draw_scrollbar_dark(mut buf: Vec<u8>) {
     let track: NineSlice = sprite_slice(SPR_SCROLL_TRACK_DARK)
-    draw_slot(mut buf, track, 0x0C0E12FFu32, 0x111318FFu32, 0x3A3E49FFu32, 0x20232AFFu32)
+    draw_slot(mut buf, track, 0x111318FFu32, 0x14161BFFu32, 0x464B58FFu32, 0x282B33FFu32)
 
     let thumb: NineSlice = sprite_slice(SPR_SCROLL_THUMB_DARK)
     let ox: u32 = thumb.x.to_u32()
     let oy: u32 = thumb.y.to_u32()
     let w: u32 = thumb.w.to_u32()
     let h: u32 = thumb.h.to_u32()
-    fill_rect(mut buf, ox, oy, w, h, 0x09090CFFu32)
+    fill_rect(mut buf, ox, oy, w, h, 0x0A0B0EFFu32)
     draw_slot(
         mut buf,
         make_ns((ox + 1u32).to_u16(), (oy + 1u32).to_u16(), (w - 2u32).to_u16(), (h - 2u32).to_u16(), 1u8, 1u8, 1u8, 1u8),
-        0x72798BFFu32,
-        0x4E5463FFu32,
-        0x252831FFu32,
-        0x4E5463FFu32,
+        0x6B7285FFu32,
+        0x4A5060FFu32,
+        0x242730FFu32,
+        0x4A5060FFu32,
     )
     // Keep thumb interior unridged so vertical 9-slice stretching never smears grip lines;
     // ui.scrollbar draws crisp centered pixel grip ridges at draw time.
@@ -547,36 +437,10 @@ priv fn draw_panel(mut buf: Vec<u8>, ns: NineSlice, c: BevelColors) {
     }
 }
 
-// Raised Minecraft-style push button with rounded 1px outer-corner notch,
-// 1px top/left highlight, 1px right shadow, and 2px bottom shadow.
+// Raised crisp flat Minecraft push button with 1px outer border, 1px top/left/right
+// inner bevel, 2px bottom shadow lip, neutral diagonal corners, and zero gradient/grain.
 priv fn draw_button(mut buf: Vec<u8>, ns: NineSlice, c: BevelColors) {
-    let ox: u32 = ns.x.to_u32()
-    let oy: u32 = ns.y.to_u32()
-    let w: u32 = ns.w.to_u32()
-    let h: u32 = ns.h.to_u32()
-    let ly: u32 = 0u32
-    while ly < h {
-        let lx: u32 = 0u32
-        while lx < w {
-            if (lx == 0u32 || lx == w - 1u32) && (ly == 0u32 || ly == h - 1u32) {
-                lx += 1u32
-                continue
-            }
-            let px: u32 = if lx == 0u32 || ly == 0u32 || lx == w - 1u32 || ly == h - 1u32 {
-                c.border
-            } else if ly >= h - 3u32 || lx == w - 2u32 {
-                c.dark
-            } else if ly == 1u32 || lx == 1u32 {
-                c.light
-            } else {
-                // Subtle top-to-bottom vertical sheen across the button face.
-                lerp_rgba(c.light, c.fill, ly + 4u32, h + 6u32)
-            }
-            put_px(mut buf, ox + lx, oy + ly, px)
-            lx += 1u32
-        }
-        ly += 1u32
-    }
+    draw_button_dark(mut buf, ns, c, false)
 }
 
 // Recessed inventory slot using the classic Minecraft bevel formula:
@@ -607,8 +471,10 @@ priv fn draw_slot(mut buf: Vec<u8>, ns: NineSlice, dark: u32, fill: u32, light: 
     }
 }
 
-// Attached top or left-side tab with rounded 1px outer-corner notch on exposed corners
-// and optional open joining edge for active tabs.
+// Attached top or left-side tab with stepped 1px outer-corner notch on exposed corners
+// and optional open joining edge for active tabs. Active tabs match `draw_panel`
+// identically with zero dark seam; inactive tabs keep a crisp 1px inner shadow inside
+// the 2px joining-edge inset so the 9-slice center stays strictly uniform `c.fill`.
 priv fn draw_tab(mut buf: Vec<u8>, ns: NineSlice, c: BevelColors, open_edge: u8) {
     draw_panel(mut buf, ns, c)
     let ox: u32 = ns.x.to_u32()
@@ -616,27 +482,37 @@ priv fn draw_tab(mut buf: Vec<u8>, ns: NineSlice, c: BevelColors, open_edge: u8)
     let w: u32 = ns.w.to_u32()
     let h: u32 = ns.h.to_u32()
     if open_edge == TAB_OPEN_BOTTOM {
-        // Erase bottom border and shadow so active tab merges cleanly into panel top.
+        // Erase bottom border and shadow so active tab merges seamlessly into panel top.
         put_px(mut buf, ox, oy + h - 1u32, c.border)
         put_px(mut buf, ox + w - 1u32, oy + h - 1u32, c.border)
         fill_rect(mut buf, ox + 1u32, oy + h - 3u32, 2u32, 3u32, c.light)
         fill_rect(mut buf, ox + 3u32, oy + h - 3u32, w - 6u32, 3u32, c.fill)
         fill_rect(mut buf, ox + w - 3u32, oy + h - 3u32, 2u32, 3u32, c.dark)
     } else if open_edge == TAB_OPEN_RIGHT {
-        // Erase right border and shadow so active tab merges cleanly into panel left.
+        // Erase right border and shadow so active tab merges seamlessly into panel left.
         put_px(mut buf, ox + w - 1u32, oy, c.border)
         put_px(mut buf, ox + w - 1u32, oy + h - 1u32, c.border)
         fill_rect(mut buf, ox + w - 3u32, oy + 1u32, 3u32, 2u32, c.light)
         fill_rect(mut buf, ox + w - 3u32, oy + 3u32, 3u32, h - 6u32, c.fill)
         fill_rect(mut buf, ox + w - 3u32, oy + h - 3u32, 3u32, 2u32, c.dark)
     } else if ns.w > ns.h {
-        // Inactive top tab: keep square lower corners flush with panel top.
+        // Inactive top tab: square lower corners flush with panel top; keep row h - 3
+        // inside the uniform stretchable body so bottom inset (2px) stays clean.
         put_px(mut buf, ox, oy + h - 1u32, c.border)
         put_px(mut buf, ox + w - 1u32, oy + h - 1u32, c.border)
+        fill_rect(mut buf, ox + 1u32, oy + h - 3u32, 2u32, 1u32, c.light)
+        fill_rect(mut buf, ox + 3u32, oy + h - 3u32, w - 6u32, 1u32, c.fill)
+        fill_rect(mut buf, ox + w - 3u32, oy + h - 3u32, 2u32, 1u32, c.dark)
+        put_px(mut buf, ox + 1u32, oy + h - 2u32, c.fill)
     } else {
-        // Inactive side tab: keep square right corners flush with panel left.
+        // Inactive side tab: square right corners flush with panel left; keep col w - 3
+        // inside the uniform stretchable body so right inset (2px) stays clean.
         put_px(mut buf, ox + w - 1u32, oy, c.border)
         put_px(mut buf, ox + w - 1u32, oy + h - 1u32, c.border)
+        fill_rect(mut buf, ox + w - 3u32, oy + 1u32, 1u32, 2u32, c.light)
+        fill_rect(mut buf, ox + w - 3u32, oy + 3u32, 1u32, h - 6u32, c.fill)
+        fill_rect(mut buf, ox + w - 3u32, oy + h - 3u32, 1u32, 2u32, c.dark)
+        put_px(mut buf, ox + w - 2u32, oy + 1u32, c.fill)
     }
 }
 
@@ -676,29 +552,36 @@ priv fn draw_checkbox(mut buf: Vec<u8>, ns: NineSlice, checked: bool) {
     let h: u32 = ns.h.to_u32()
     fill_rect(mut buf, ox, oy, w, h, 0x000000FFu32)
     let inner: NineSlice = make_ns((ox + 1u32).to_u16(), (oy + 1u32).to_u16(), (w - 2u32).to_u16(), (h - 2u32).to_u16(), 1u8, 1u8, 1u8, 1u8)
-    draw_slot(mut buf, inner, 0x373737FFu32, 0x8B8B8BFFu32, 0xFFFFFFFFu32, 0x555555FFu32)
+    draw_slot(mut buf, inner, 0x373737FFu32, 0x8B8B8BFFu32, 0xFFFFFFFFu32, 0x8B8B8BFFu32)
     if checked {
-        let shadow_mask: [u16; 12] = [
+        // Balanced 2px-weight emerald checkmark with 1px drop shadow inside cols 2..13.
+        let check_shadow: [u16; 12] = [
             0x000u16, 0x000u16, 0x000u16, 0x006u16,
-            0x00Cu16, 0x018u16, 0x630u16, 0x760u16,
-            0x3C0u16, 0x180u16, 0x000u16, 0x000u16,
+            0x00Eu16, 0x01Cu16, 0x638u16, 0x770u16,
+            0x3E0u16, 0x1C0u16, 0x080u16, 0x000u16,
         ]
-        let check_mask: [u16; 12] = [
-            0x000u16, 0x000u16, 0x006u16, 0x00Cu16,
-            0x018u16, 0x630u16, 0x760u16, 0x3C0u16,
-            0x180u16, 0x000u16, 0x000u16, 0x000u16,
+        let check_body: [u16; 12] = [
+            0x000u16, 0x000u16, 0x000u16, 0x006u16,
+            0x00Cu16, 0x018u16, 0x730u16, 0x3E0u16,
+            0x1C0u16, 0x080u16, 0x000u16, 0x000u16,
         ]
-        blit_mask12(mut buf, ox + 2u32, oy + 2u32, shadow_mask, 0x14532DFFu32)
-        blit_mask12(mut buf, ox + 2u32, oy + 2u32, check_mask, 0x22C55EFFu32)
+        let check_hi: [u16; 12] = [
+            0x000u16, 0x000u16, 0x006u16, 0x008u16,
+            0x010u16, 0x620u16, 0x040u16, 0x000u16,
+            0x000u16, 0x000u16, 0x000u16, 0x000u16,
+        ]
+        blit_mask12(mut buf, ox + 2u32, oy + 2u32, check_shadow, 0x14532DFFu32)
+        blit_mask12(mut buf, ox + 2u32, oy + 2u32, check_body, 0x22C55EFFu32)
+        blit_mask12(mut buf, ox + 2u32, oy + 2u32, check_hi, 0x86EFACFFu32)
     }
 }
 
 priv fn in_arrow(lx: u32, ly: u32) -> bool {
-    if lx < 15u32 {
+    if lx < 16u32 {
         ly >= 5u32 && ly <= 11u32
     } else if lx < 24u32 {
-        let step: u32 = lx - 15u32
-        let half: u32 = 8u32 - step
+        let step: u32 = lx - 16u32
+        let half: u32 = 7u32 - step
         ly >= 8u32 - half && ly <= 8u32 + half
     } else {
         false
@@ -716,7 +599,12 @@ priv fn draw_arrow_bg(mut buf: Vec<u8>, ns: NineSlice) {
                 let top_out: bool = ly == 0u32 || !in_arrow(lx, ly - 1u32)
                 let left_out: bool = lx == 0u32 || !in_arrow(lx - 1u32, ly)
                 let bot_out: bool = ly == 16u32 || !in_arrow(lx, ly + 1u32)
-                let px: u32 = if top_out || left_out {
+                let is_corner: bool = (lx == 0u32 && ly == 11u32)
+                    || (lx == 16u32 && ly == 15u32)
+                    || (lx == 23u32 && ly == 8u32)
+                let px: u32 = if is_corner {
+                    0x8B8B8BFFu32
+                } else if top_out || left_out {
                     0x555555FFu32
                 } else if bot_out {
                     0xE0E0E0FFu32
@@ -750,22 +638,23 @@ priv fn draw_arrow_fill(mut buf: Vec<u8>, ns: NineSlice) {
 }
 
 priv fn draw_flames(mut buf: Vec<u8>) {
+    // Crisp 4-connected blocky 14x14 furnace flame anchored at row 13 (zero stray dots).
     let outer: [u16; 14] = [
-        0x0080u16, 0x0180u16, 0x01C0u16, 0x03C8u16,
-        0x07D8u16, 0x0FF8u16, 0x17FCu16, 0x1FFCu16,
-        0x3FFCu16, 0x3FFEu16, 0x3FFEu16, 0x1FFCu16,
-        0x0FF8u16, 0x03E0u16,
+        0x0000u16, 0x00C0u16, 0x00C0u16, 0x0120u16,
+        0x0210u16, 0x0A12u16, 0x0E0Eu16, 0x1202u16,
+        0x1002u16, 0x1002u16, 0x1002u16, 0x1002u16,
+        0x0804u16, 0x07F8u16,
     ]
     let mid: [u16; 14] = [
-        0x0000u16, 0x0000u16, 0x0080u16, 0x0180u16,
-        0x03C0u16, 0x07E0u16, 0x07F0u16, 0x0FF0u16,
-        0x1FF8u16, 0x1FF8u16, 0x1FF8u16, 0x0FF0u16,
-        0x07E0u16, 0x0000u16,
+        0x0000u16, 0x0000u16, 0x0000u16, 0x00C0u16,
+        0x01E0u16, 0x01E0u16, 0x0190u16, 0x0D9Cu16,
+        0x0F0Cu16, 0x0E04u16, 0x0E04u16, 0x0F0Cu16,
+        0x07F8u16, 0x0000u16,
     ]
     let core: [u16; 14] = [
         0x0000u16, 0x0000u16, 0x0000u16, 0x0000u16,
-        0x0000u16, 0x0180u16, 0x03C0u16, 0x03C0u16,
-        0x07E0u16, 0x07E0u16, 0x03C0u16, 0x0180u16,
+        0x0000u16, 0x0000u16, 0x0060u16, 0x0060u16,
+        0x00F0u16, 0x01F8u16, 0x01F8u16, 0x00F0u16,
         0x0000u16, 0x0000u16,
     ]
 
@@ -774,6 +663,7 @@ priv fn draw_flames(mut buf: Vec<u8>) {
     let box_y: u32 = bg.y.to_u32()
     blit_mask14(mut buf, box_x, box_y, outer, 0x555555FFu32)
     blit_mask14(mut buf, box_x, box_y, mid, 0x8B8B8BFFu32)
+    blit_mask14(mut buf, box_x, box_y, core, 0x8B8B8BFFu32)
 
     let fg: NineSlice = sprite_slice(SPR_FLAME_FILL)
     let fx: u32 = fg.x.to_u32()
@@ -803,7 +693,7 @@ priv fn draw_gauge_marks(mut buf: Vec<u8>, ns: NineSlice) {
 
 priv fn draw_scrollbar(mut buf: Vec<u8>) {
     let track: NineSlice = sprite_slice(SPR_SCROLL_TRACK)
-    draw_slot(mut buf, track, 0x373737FFu32, 0x8B8B8BFFu32, 0xFFFFFFFFu32, 0x555555FFu32)
+    draw_slot(mut buf, track, 0x373737FFu32, 0x8B8B8BFFu32, 0xFFFFFFFFu32, 0x8B8B8BFFu32)
 
     let thumb: NineSlice = sprite_slice(SPR_SCROLL_THUMB)
     let c: BevelColors = BevelColors {
@@ -834,81 +724,108 @@ priv fn draw_side_tile(mut buf: Vec<u8>, id: u32, border: u32, light: u32, fill:
 }
 
 priv fn draw_icons(mut buf: Vec<u8>) {
-    // Lock open
+    // Lock open (centered body with raised right shackle leg)
     let lo: NineSlice = sprite_slice(SPR_LOCK_OPEN)
     let shackle_open: [u16; 12] = [
-        0x000u16, 0x07Cu16, 0x0C6u16, 0x082u16,
-        0x080u16, 0x080u16, 0x000u16, 0x000u16,
+        0x000u16, 0x078u16, 0x0CCu16, 0x084u16,
+        0x080u16, 0x000u16, 0x000u16, 0x000u16,
         0x000u16, 0x000u16, 0x000u16, 0x000u16,
     ]
     let lock_body: [u16; 12] = [
         0x000u16, 0x000u16, 0x000u16, 0x000u16,
-        0x000u16, 0x3FCu16, 0x7FEu16, 0x7FEu16,
-        0x7FEu16, 0x7FEu16, 0x3FCu16, 0x000u16,
+        0x000u16, 0x3FCu16, 0x3FCu16, 0x39Cu16,
+        0x39Cu16, 0x3FCu16, 0x000u16, 0x000u16,
+    ]
+    let lock_body_dk: [u16; 12] = [
+        0x000u16, 0x000u16, 0x000u16, 0x000u16,
+        0x000u16, 0x000u16, 0x000u16, 0x000u16,
+        0x000u16, 0x000u16, 0x3FCu16, 0x000u16,
     ]
     let lock_key: [u16; 12] = [
         0x000u16, 0x000u16, 0x000u16, 0x000u16,
         0x000u16, 0x000u16, 0x000u16, 0x060u16,
-        0x060u16, 0x060u16, 0x000u16, 0x000u16,
+        0x060u16, 0x000u16, 0x000u16, 0x000u16,
     ]
     blit_mask12(mut buf, lo.x.to_u32(), lo.y.to_u32(), shackle_open, 0xD1D5DBFFu32)
     blit_mask12(mut buf, lo.x.to_u32(), lo.y.to_u32(), lock_body, 0x9CA3AFFFu32)
+    blit_mask12(mut buf, lo.x.to_u32(), lo.y.to_u32(), lock_body_dk, 0x6B7280FFu32)
     blit_mask12(mut buf, lo.x.to_u32(), lo.y.to_u32(), lock_key, 0x1F2937FFu32)
 
-    // Lock closed
+    // Lock closed (symmetric centered shackle and body)
     let lc: NineSlice = sprite_slice(SPR_LOCK_CLOSED)
     let shackle_closed: [u16; 12] = [
-        0x000u16, 0x1F8u16, 0x30Cu16, 0x204u16,
-        0x204u16, 0x000u16, 0x000u16, 0x000u16,
+        0x000u16, 0x0F0u16, 0x198u16, 0x108u16,
+        0x108u16, 0x000u16, 0x000u16, 0x000u16,
         0x000u16, 0x000u16, 0x000u16, 0x000u16,
     ]
     blit_mask12(mut buf, lc.x.to_u32(), lc.y.to_u32(), shackle_closed, 0xE5E7EBFFu32)
     blit_mask12(mut buf, lc.x.to_u32(), lc.y.to_u32(), lock_body, 0xF59E0BFFu32)
+    blit_mask12(mut buf, lc.x.to_u32(), lc.y.to_u32(), lock_body_dk, 0xB45309FFu32)
     blit_mask12(mut buf, lc.x.to_u32(), lc.y.to_u32(), lock_key, 0x451A03FFu32)
 
-    // Redstone dust/torch icons
-    let rs_stick: [u16; 12] = [
+    // Crisp vertical redstone torch icons (2px wooden stick + 4x4 square head).
+    let rs_stick_dk: [u16; 12] = [
         0x000u16, 0x000u16, 0x000u16, 0x000u16,
-        0x000u16, 0x060u16, 0x060u16, 0x060u16,
-        0x060u16, 0x060u16, 0x0F0u16, 0x000u16,
+        0x000u16, 0x040u16, 0x040u16, 0x040u16,
+        0x040u16, 0x040u16, 0x060u16, 0x000u16,
     ]
-    let rs_head: [u16; 12] = [
-        0x000u16, 0x0F0u16, 0x1F8u16, 0x1F8u16,
+    let rs_stick_lt: [u16; 12] = [
+        0x000u16, 0x000u16, 0x000u16, 0x000u16,
+        0x000u16, 0x020u16, 0x020u16, 0x020u16,
+        0x020u16, 0x020u16, 0x000u16, 0x000u16,
+    ]
+    let rs_red: [u16; 12] = [
+        0x000u16, 0x090u16, 0x000u16, 0x000u16,
         0x0F0u16, 0x000u16, 0x000u16, 0x000u16,
         0x000u16, 0x000u16, 0x000u16, 0x000u16,
     ]
-    let rs_core: [u16; 12] = [
+    let rs_orange: [u16; 12] = [
+        0x000u16, 0x060u16, 0x090u16, 0x090u16,
+        0x000u16, 0x000u16, 0x000u16, 0x000u16,
+        0x000u16, 0x000u16, 0x000u16, 0x000u16,
+    ]
+    let rs_yellow: [u16; 12] = [
         0x000u16, 0x000u16, 0x060u16, 0x060u16,
         0x000u16, 0x000u16, 0x000u16, 0x000u16,
         0x000u16, 0x000u16, 0x000u16, 0x000u16,
     ]
-    let rs_rays: [u16; 12] = [
-        0x204u16, 0x000u16, 0x402u16, 0x000u16,
-        0x204u16, 0x000u16, 0x000u16, 0x000u16,
+    let rs_head_rim: [u16; 12] = [
+        0x000u16, 0x0F0u16, 0x090u16, 0x090u16,
+        0x0F0u16, 0x000u16, 0x000u16, 0x000u16,
         0x000u16, 0x000u16, 0x000u16, 0x000u16,
     ]
+    let rs_head_mid: [u16; 12] = [
+        0x000u16, 0x000u16, 0x060u16, 0x060u16,
+        0x000u16, 0x000u16, 0x000u16, 0x000u16,
+        0x000u16, 0x000u16, 0x000u16, 0x000u16,
+    ]
+
     let rh: NineSlice = sprite_slice(SPR_REDSTONE_HIGH)
-    blit_mask12(mut buf, rh.x.to_u32(), rh.y.to_u32(), rs_stick, 0x92400EFFu32)
-    blit_mask12(mut buf, rh.x.to_u32(), rh.y.to_u32(), rs_head, 0xEF4444FFu32)
-    blit_mask12(mut buf, rh.x.to_u32(), rh.y.to_u32(), rs_core, 0xFEE2E2FFu32)
-    blit_mask12(mut buf, rh.x.to_u32(), rh.y.to_u32(), rs_rays, 0xFCA5A5FFu32)
+    blit_mask12(mut buf, rh.x.to_u32(), rh.y.to_u32(), rs_stick_dk, 0x6B4226FFu32)
+    blit_mask12(mut buf, rh.x.to_u32(), rh.y.to_u32(), rs_stick_lt, 0x8B5A2BFFu32)
+    blit_mask12(mut buf, rh.x.to_u32(), rh.y.to_u32(), rs_red, 0xDC2626FFu32)
+    blit_mask12(mut buf, rh.x.to_u32(), rh.y.to_u32(), rs_orange, 0xF97316FFu32)
+    blit_mask12(mut buf, rh.x.to_u32(), rh.y.to_u32(), rs_yellow, 0xFEF08AFFu32)
 
     let rl: NineSlice = sprite_slice(SPR_REDSTONE_LOW)
-    blit_mask12(mut buf, rl.x.to_u32(), rl.y.to_u32(), rs_stick, 0x78350FFFu32)
-    blit_mask12(mut buf, rl.x.to_u32(), rl.y.to_u32(), rs_head, 0x7F1D1DFFu32)
-    blit_mask12(mut buf, rl.x.to_u32(), rl.y.to_u32(), rs_core, 0x450A0AFFu32)
+    blit_mask12(mut buf, rl.x.to_u32(), rl.y.to_u32(), rs_stick_dk, 0x5C381EFFu32)
+    blit_mask12(mut buf, rl.x.to_u32(), rl.y.to_u32(), rs_stick_lt, 0x784A24FFu32)
+    blit_mask12(mut buf, rl.x.to_u32(), rl.y.to_u32(), rs_head_rim, 0x4A2525FFu32)
+    blit_mask12(mut buf, rl.x.to_u32(), rl.y.to_u32(), rs_head_mid, 0x2E1616FFu32)
 
     let ri: NineSlice = sprite_slice(SPR_REDSTONE_IGNORE)
     let slash: [u16; 12] = [
-        0x000u16, 0x400u16, 0x600u16, 0x300u16,
-        0x180u16, 0x0C0u16, 0x060u16, 0x030u16,
-        0x018u16, 0x00Cu16, 0x004u16, 0x000u16,
+        0x000u16, 0x400u16, 0x200u16, 0x100u16,
+        0x080u16, 0x040u16, 0x020u16, 0x010u16,
+        0x008u16, 0x004u16, 0x002u16, 0x000u16,
     ]
-    blit_mask12(mut buf, ri.x.to_u32(), ri.y.to_u32(), rs_stick, 0x6B7280FFu32)
-    blit_mask12(mut buf, ri.x.to_u32(), ri.y.to_u32(), rs_head, 0x9CA3AFFFu32)
+    blit_mask12(mut buf, ri.x.to_u32(), ri.y.to_u32(), rs_stick_dk, 0x4B5563FFu32)
+    blit_mask12(mut buf, ri.x.to_u32(), ri.y.to_u32(), rs_stick_lt, 0x6B7280FFu32)
+    blit_mask12(mut buf, ri.x.to_u32(), ri.y.to_u32(), rs_head_rim, 0x6B7280FFu32)
+    blit_mask12(mut buf, ri.x.to_u32(), ri.y.to_u32(), rs_head_mid, 0x4B5563FFu32)
     blit_mask12(mut buf, ri.x.to_u32(), ri.y.to_u32(), slash, 0xEF4444FFu32)
 
-    // Side-config tiles (None, In, Out, Both, Energy)
+    // Side-config tiles (None, In, Out, Both, Energy) centered inside 1px-beveled squares.
     let glyph_none: [u16; 12] = [
         0x000u16, 0x000u16, 0x000u16, 0x000u16,
         0x000u16, 0x060u16, 0x060u16, 0x000u16,
@@ -916,83 +833,122 @@ priv fn draw_icons(mut buf: Vec<u8>) {
     ]
     let glyph_in: [u16; 12] = [
         0x000u16, 0x000u16, 0x000u16, 0x060u16,
-        0x060u16, 0x1F8u16, 0x0F0u16, 0x060u16,
-        0x000u16, 0x000u16, 0x000u16, 0x000u16,
+        0x060u16, 0x060u16, 0x1F8u16, 0x0F0u16,
+        0x060u16, 0x000u16, 0x000u16, 0x000u16,
     ]
     let glyph_out: [u16; 12] = [
-        0x000u16, 0x000u16, 0x000u16, 0x000u16,
-        0x060u16, 0x0F0u16, 0x1F8u16, 0x060u16,
+        0x000u16, 0x000u16, 0x000u16, 0x060u16,
+        0x0F0u16, 0x1F8u16, 0x060u16, 0x060u16,
         0x060u16, 0x000u16, 0x000u16, 0x000u16,
     ]
     let glyph_both: [u16; 12] = [
-        0x000u16, 0x000u16, 0x000u16, 0x060u16,
-        0x0F0u16, 0x060u16, 0x060u16, 0x0F0u16,
-        0x060u16, 0x000u16, 0x000u16, 0x000u16,
+        0x000u16, 0x000u16, 0x060u16, 0x0F0u16,
+        0x1F8u16, 0x060u16, 0x060u16, 0x1F8u16,
+        0x0F0u16, 0x060u16, 0x000u16, 0x000u16,
     ]
     let glyph_energy: [u16; 12] = [
         0x000u16, 0x000u16, 0x030u16, 0x060u16,
         0x0C0u16, 0x1F8u16, 0x030u16, 0x060u16,
         0x0C0u16, 0x000u16, 0x000u16, 0x000u16,
     ]
-    draw_side_tile(mut buf, SPR_SIDE_NONE, 0x111827FFu32, 0x6B7280FFu32, 0x4B5563FFu32, 0x374151FFu32, glyph_none, 0x374151FFu32)
-    draw_side_tile(mut buf, SPR_SIDE_IN, 0x1E3A8AFFu32, 0x60A5FAFFu32, 0x3B82F6FFu32, 0x1D4ED8FFu32, glyph_in, 0xEFF6FFFFu32)
-    draw_side_tile(mut buf, SPR_SIDE_OUT, 0x7C2D12FFu32, 0xFB923CFFu32, 0xF97316FFu32, 0xC2410CFFu32, glyph_out, 0xFFF7EDFFu32)
-    draw_side_tile(mut buf, SPR_SIDE_BOTH, 0x581C87FFu32, 0xC084FCFFu32, 0xA855F7FFu32, 0x7E22CEFFu32, glyph_both, 0xFAF5FFFFu32)
-    draw_side_tile(mut buf, SPR_SIDE_ENERGY, 0x14532DFFu32, 0x4ADE80FFu32, 0x22C55EFFu32, 0x15803DFFu32, glyph_energy, 0xF0FDF4FFu32)
+    draw_side_tile(mut buf, SPR_SIDE_NONE, 0x0A0B0EFFu32, 0x555B6BFFu32, 0x3F4451FFu32, 0x262932FFu32, glyph_none, 0x1B1D23FFu32)
+    draw_side_tile(mut buf, SPR_SIDE_IN, 0x1E3A8AFFu32, 0x60A5FAFFu32, 0x3B82F6FFu32, 0x1D4ED8FFu32, glyph_in, 0xFFFFFFFFu32)
+    draw_side_tile(mut buf, SPR_SIDE_OUT, 0x7C2D12FFu32, 0xFB923CFFu32, 0xF97316FFu32, 0xC2410CFFu32, glyph_out, 0xFFFFFFFFu32)
+    draw_side_tile(mut buf, SPR_SIDE_BOTH, 0x581C87FFu32, 0xC084FCFFu32, 0xA855F7FFu32, 0x7E22CEFFu32, glyph_both, 0xFFFFFFFFu32)
+    draw_side_tile(mut buf, SPR_SIDE_ENERGY, 0x14532DFFu32, 0x4ADE80FFu32, 0x22C55EFFu32, 0x15803DFFu32, glyph_energy, 0xFFFFFFFFu32)
 
-    // Gear icon
+    // Symmetric 12x12 8-tooth gear (hollow 4x4 center, 2px ring, 4 cardinal + 4 diagonal 2x2 teeth).
     let gr: NineSlice = sprite_slice(SPR_GEAR)
-    let gear_mask: [u16; 12] = [
-        0x000u16, 0x060u16, 0x2F4u16, 0x3FCu16,
-        0x198u16, 0x70Eu16, 0x70Eu16, 0x198u16,
-        0x3FCu16, 0x2F4u16, 0x060u16, 0x000u16,
+    let gear_hi: [u16; 12] = [
+        0x060u16, 0x644u16, 0x400u16, 0x200u16,
+        0x200u16, 0xC00u16, 0x800u16, 0x200u16,
+        0x200u16, 0x400u16, 0x400u16, 0x000u16,
     ]
-    let gear_ring: [u16; 12] = [
-        0x000u16, 0x000u16, 0x000u16, 0x060u16,
-        0x090u16, 0x108u16, 0x108u16, 0x090u16,
-        0x060u16, 0x000u16, 0x000u16, 0x000u16,
+    let gear_mid: [u16; 12] = [
+        0x000u16, 0x022u16, 0x3F8u16, 0x1F0u16,
+        0x108u16, 0x30Cu16, 0x708u16, 0x100u16,
+        0x1E0u16, 0x3F0u16, 0x040u16, 0x000u16,
     ]
-    blit_mask12(mut buf, gr.x.to_u32(), gr.y.to_u32(), gear_mask, 0xE5E7EBFFu32)
-    blit_mask12(mut buf, gr.x.to_u32(), gr.y.to_u32(), gear_ring, 0x4B5563FFu32)
+    let gear_dark: [u16; 12] = [
+        0x000u16, 0x000u16, 0x006u16, 0x00Cu16,
+        0x004u16, 0x003u16, 0x007u16, 0x00Cu16,
+        0x01Cu16, 0x00Eu16, 0x226u16, 0x060u16,
+    ]
+    blit_mask12(mut buf, gr.x.to_u32(), gr.y.to_u32(), gear_hi, 0xFFFFFFFFu32)
+    blit_mask12(mut buf, gr.x.to_u32(), gr.y.to_u32(), gear_mid, 0xD1D5DBFFu32)
+    blit_mask12(mut buf, gr.x.to_u32(), gr.y.to_u32(), gear_dark, 0x4B5563FFu32)
 
-    // Search magnifying glass
+    // Search magnifying glass (symmetric 5x5 hollow 1px circle + ferrule + 3px 45-degree handle).
     let sr: NineSlice = sprite_slice(SPR_SEARCH)
     let glass_lens: [u16; 12] = [
-        0x000u16, 0x000u16, 0x1C0u16, 0x3E0u16,
-        0x3E0u16, 0x1C0u16, 0x000u16, 0x000u16,
+        0x000u16, 0x000u16, 0x000u16, 0x1C0u16,
+        0x1C0u16, 0x1C0u16, 0x000u16, 0x000u16,
         0x000u16, 0x000u16, 0x000u16, 0x000u16,
     ]
     let glass_rim: [u16; 12] = [
-        0x000u16, 0x1C0u16, 0x220u16, 0x410u16,
-        0x410u16, 0x220u16, 0x1F0u16, 0x018u16,
-        0x00Cu16, 0x006u16, 0x000u16, 0x000u16,
+        0x000u16, 0x000u16, 0x1C0u16, 0x220u16,
+        0x220u16, 0x220u16, 0x1C0u16, 0x000u16,
+        0x000u16, 0x000u16, 0x000u16, 0x000u16,
     ]
-    blit_mask12(mut buf, sr.x.to_u32(), sr.y.to_u32(), glass_lens, 0x93C5FD99u32)
-    blit_mask12(mut buf, sr.x.to_u32(), sr.y.to_u32(), glass_rim, 0xE5E7EBFFu32)
+    let glass_joint: [u16; 12] = [
+        0x000u16, 0x000u16, 0x000u16, 0x000u16,
+        0x000u16, 0x000u16, 0x020u16, 0x000u16,
+        0x000u16, 0x000u16, 0x000u16, 0x000u16,
+    ]
+    let glass_handle: [u16; 12] = [
+        0x000u16, 0x000u16, 0x000u16, 0x000u16,
+        0x000u16, 0x000u16, 0x000u16, 0x010u16,
+        0x008u16, 0x004u16, 0x000u16, 0x000u16,
+    ]
+    blit_mask12(mut buf, sr.x.to_u32(), sr.y.to_u32(), glass_lens, 0x93C5FD80u32)
+    blit_mask12(mut buf, sr.x.to_u32(), sr.y.to_u32(), glass_rim, 0xF3F4F6FFu32)
+    blit_mask12(mut buf, sr.x.to_u32(), sr.y.to_u32(), glass_joint, 0x9CA3AFFFu32)
+    blit_mask12(mut buf, sr.x.to_u32(), sr.y.to_u32(), glass_handle, 0xE5E7EBFFu32)
 
-    // Sort up/down arrows
+    // Balanced sort up/down arrows (1px outer margin on all four sides).
     let so: NineSlice = sprite_slice(SPR_SORT)
     let sort_mask: [u16; 12] = [
         0x000u16, 0x100u16, 0x380u16, 0x7C0u16,
-        0x104u16, 0x104u16, 0x104u16, 0x104u16,
-        0x01Fu16, 0x00Eu16, 0x004u16, 0x000u16,
+        0x108u16, 0x108u16, 0x108u16, 0x108u16,
+        0x03Eu16, 0x01Cu16, 0x008u16, 0x000u16,
     ]
     blit_mask12(mut buf, so.x.to_u32(), so.y.to_u32(), sort_mask, 0xE5E7EBFFu32)
 
-    // Close X
+    // Centered close X with 1px vertical drop shadow.
     let cl: NineSlice = sprite_slice(SPR_CLOSE)
     let close_shadow: [u16; 12] = [
-        0x000u16, 0x000u16, 0x204u16, 0x30Cu16,
+        0x000u16, 0x000u16, 0x000u16, 0x30Cu16,
         0x198u16, 0x0F0u16, 0x0F0u16, 0x198u16,
-        0x30Cu16, 0x204u16, 0x000u16, 0x000u16,
+        0x30Cu16, 0x000u16, 0x000u16, 0x000u16,
     ]
     let close_mask: [u16; 12] = [
-        0x000u16, 0x204u16, 0x30Cu16, 0x198u16,
+        0x000u16, 0x000u16, 0x30Cu16, 0x198u16,
         0x0F0u16, 0x0F0u16, 0x198u16, 0x30Cu16,
-        0x204u16, 0x000u16, 0x000u16, 0x000u16,
+        0x000u16, 0x000u16, 0x000u16, 0x000u16,
     ]
     blit_mask12(mut buf, cl.x.to_u32(), cl.y.to_u32(), close_shadow, 0x374151FFu32)
     blit_mask12(mut buf, cl.x.to_u32(), cl.y.to_u32(), close_mask, 0xF3F4F6FFu32)
+
+    // Particles sparkle icon (symmetric 4-point pixel sparkle + two tiny 2x2 stars).
+    let pt: NineSlice = sprite_slice(SPR_ICON_PARTICLES)
+    let part_gold: [u16; 12] = [
+        0x000u16, 0x040u16, 0x040u16, 0x0A0u16,
+        0x110u16, 0x60Cu16, 0x110u16, 0x0A0u16,
+        0x040u16, 0x040u16, 0x000u16, 0x000u16,
+    ]
+    let part_white: [u16; 12] = [
+        0x000u16, 0x000u16, 0x000u16, 0x040u16,
+        0x0E0u16, 0x1F0u16, 0x0E0u16, 0x040u16,
+        0x000u16, 0x000u16, 0x000u16, 0x000u16,
+    ]
+    let part_star: [u16; 12] = [
+        0x000u16, 0x006u16, 0x006u16, 0x000u16,
+        0x000u16, 0x000u16, 0x000u16, 0x000u16,
+        0x000u16, 0x600u16, 0x600u16, 0x000u16,
+    ]
+    blit_mask12(mut buf, pt.x.to_u32(), pt.y.to_u32(), part_gold, 0xF59E0BFFu32)
+    blit_mask12(mut buf, pt.x.to_u32(), pt.y.to_u32(), part_white, 0xFFFFFFFFu32)
+    blit_mask12(mut buf, pt.x.to_u32(), pt.y.to_u32(), part_star, 0xFDE047FFu32)
 }
 
 /// Generates the full `256x256` straight-alpha RGBA8 procedural UI kit sprite atlas
@@ -1013,46 +969,46 @@ pub fn build_kit_atlas_rgba8() -> Vec<u8> {
     draw_tooltip(mut buf, sprite_slice(SPR_TOOLTIP), 0x100010F0u32, 0x5000FF50u32, 0x28007F50u32)
     draw_tooltip(mut buf, sprite_slice(SPR_TOOLTIP_DARK), 0x1E1E1EF5u32, 0xFFFFFF2Au32, 0xFFFFFF1Au32)
 
-    draw_slot(mut buf, sprite_slice(SPR_SLOT_LIGHT), 0x373737FFu32, 0x8B8B8BFFu32, 0xFFFFFFFFu32, 0x555555FFu32)
-    draw_slot(mut buf, sprite_slice(SPR_SLOT_DARK), 0x121316FFu32, 0x1F2024FFu32, 0x4A4D54FFu32, 0x2D2F33FFu32)
-    draw_slot(mut buf, sprite_slice(SPR_SLOT_LARGE), 0x373737FFu32, 0x8B8B8BFFu32, 0xFFFFFFFFu32, 0x555555FFu32)
+    draw_slot(mut buf, sprite_slice(SPR_SLOT_LIGHT), 0x373737FFu32, 0x8B8B8BFFu32, 0xFFFFFFFFu32, 0x8B8B8BFFu32)
+    draw_slot(mut buf, sprite_slice(SPR_SLOT_DARK), 0x111318FFu32, 0x1B1D23FFu32, 0x4E5361FFu32, 0x2A2D36FFu32)
+    draw_slot(mut buf, sprite_slice(SPR_SLOT_LARGE), 0x373737FFu32, 0x8B8B8BFFu32, 0xFFFFFFFFu32, 0x8B8B8BFFu32)
 
     draw_button(mut buf, sprite_slice(SPR_BTN_IDLE), BevelColors {
         border: 0x000000FFu32,
-        light: 0xA8A8A8FFu32,
-        fill: 0x707070FFu32,
-        dark: 0x4C4C4CFFu32,
+        light: 0xFFFFFFFFu32,
+        fill: 0x9E9E9EFFu32,
+        dark: 0x565656FFu32,
     })
     draw_button(mut buf, sprite_slice(SPR_BTN_HOVER), BevelColors {
-        border: 0xFFFFFFFFu32,
-        light: 0x8C9CD8FFu32,
-        fill: 0x6676B8FFu32,
-        dark: 0x46538CFFu32,
+        border: 0x000000FFu32,
+        light: 0xFFFFFFFFu32,
+        fill: 0xA9B4CFFFu32,
+        dark: 0x565656FFu32,
     })
     draw_button(mut buf, sprite_slice(SPR_BTN_DISABLED), BevelColors {
         border: 0x000000FFu32,
-        light: 0x383838FFu32,
-        fill: 0x2A2A2AFFu32,
+        light: 0x404040FFu32,
+        fill: 0x2D2D2DFFu32,
         dark: 0x1F1F1FFFu32,
     })
     draw_button_dark(mut buf, sprite_slice(SPR_BTN_DARK_IDLE), BevelColors {
-        border: 0x09090CFFu32,
-        light: 0x5D6270FFu32,
-        fill: 0x3E424DFFu32,
-        dark: 0x23252CFFu32,
-    }, 53u32, false)
+        border: 0x0A0B0EFFu32,
+        light: 0x555B6BFFu32,
+        fill: 0x363A45FFu32,
+        dark: 0x1E2027FFu32,
+    }, false)
     draw_button_dark(mut buf, sprite_slice(SPR_BTN_DARK_HOVER), BevelColors {
         border: 0xFFFFFFFFu32,
-        light: 0x6F7688FFu32,
-        fill: 0x4B5060FFu32,
-        dark: 0x2B2E38FFu32,
-    }, 71u32, false)
+        light: 0x676E82FFu32,
+        fill: 0x434857FFu32,
+        dark: 0x252831FFu32,
+    }, false)
     draw_button_dark(mut buf, sprite_slice(SPR_BTN_DARK_PRESSED), BevelColors {
-        border: 0x09090CFFu32,
-        light: 0x4A4E5AFFu32,
-        fill: 0x2F333DFFu32,
-        dark: 0x1A1C22FFu32,
-    }, 89u32, true)
+        border: 0x0A0B0EFFu32,
+        light: 0x4A4F5EFFu32,
+        fill: 0x292C35FFu32,
+        dark: 0x17191FFFu32,
+    }, true)
 
     let tab_off: BevelColors = BevelColors {
         border: 0x000000FFu32,
