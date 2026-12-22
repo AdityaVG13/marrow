@@ -38,9 +38,22 @@ public final class VanillaJeiTransferBridge {
     public static final String RECIPE_TRANSFER_CHANNEL = "marrow:recipe_transfer";
     /** Canonical custom payload channel for JEI utility/cheat packets. */
     public static final String UTILITY_CHANNEL = "marrow:jei_utility";
-    /** Maximum channel identifier length accepted by Minecraft 1.7.10 custom-payload packets. */
+    /** Maximum channel identifier length in UTF-16 code units accepted by Minecraft 1.7.10 custom-payload packets. */
     public static final int LEGACY_17_MAX_CHANNEL_LEN = 20;
-    /** Maximum payload length accepted by Minecraft 1.7.10 custom-payload packets (unsigned 16-bit length). */
+    /** Maximum UTF-8 encoded channel byte length accepted by Minecraft 1.7.10 {@code PacketBuffer.readStringFromBuffer(20)}. */
+    public static final int LEGACY_17_MAX_CHANNEL_UTF8_BYTES = LEGACY_17_MAX_CHANNEL_LEN * 4;
+    /**
+     * Maximum client-to-server payload length accepted by Minecraft 1.7.10 {@code C17PacketCustomPayload}.
+     *
+     * <p>{@code C17PacketCustomPayload} throws at {@code >= 32767} bytes in its constructor and
+     * reads a signed 16-bit length, allocating payload bytes only for {@code 0 < len < 32767}
+     * (leaving length {@code 0} as {@code null} on decode).
+     */
+    public static final int LEGACY_17_MAX_C2S_PAYLOAD_BYTES = 32_766;
+    /**
+     * Maximum server-to-client wire payload length accepted by Minecraft 1.7.10
+     * {@code S3FPacketCustomPayload} without wrapping its unsigned 16-bit length field.
+     */
     public static final int LEGACY_17_MAX_PAYLOAD_BYTES = 65_535;
     /** Shortened Minecraft 1.7.10 wire channel mapping for {@link #RECIPE_TRANSFER_CHANNEL} (13 chars). */
     public static final String CHANNEL_LEGACY_17 = "marrow:jei_tx";
@@ -104,7 +117,15 @@ public final class VanillaJeiTransferBridge {
     public static final long UTILITY_DAY_TICKS = 24000L;
     /** Default weather duration in ticks (5 minutes) when toggling or setting weather. */
     public static final int DEFAULT_WEATHER_DURATION_TICKS = 6000;
-    /** Maximum item count allowed in a single {@link UtilityAction#GIVE_ITEM} request (one full inventory). */
+    /**
+     * Maximum item count allowed in a single {@link UtilityAction#GIVE_ITEM}, {@code JUT1}, or
+     * {@code JUT2} ({@link CheatGiveRequest}) request ({@code 36 * 64 = 2304}, one full player
+     * inventory, matching {@code JHK_MAX_GIVE_COUNT} in {@code mods/jei/hooks.blood}).
+     *
+     * <p>Decoders validate the full signed 64-bit wire count against {@code [1..MAX_GIVE_COUNT]}
+     * via {@link #isValidGiveCount(long)} before narrowing to {@code int}. Both Java and Blood
+     * ({@code mods/jei/utility.blood}) decoders share this {@code 2304} upper-bound contract.
+     */
     public static final int MAX_GIVE_COUNT = PLAYER_INV_SLOT_COUNT * DEFAULT_MAX_STACK;
     /** Full vanilla player food level restored by {@link UtilityAction#FEED}. */
     public static final int MAX_FOOD_LEVEL = 20;
@@ -625,34 +646,48 @@ public final class VanillaJeiTransferBridge {
     // -----------------------------------------------------------------------
 
     /**
+     * Returns {@code true} when {@code channel} is one of the reserved short Minecraft 1.7.10
+     * wire aliases ({@link #CHANNEL_LEGACY_17} or {@link #UTILITY_CHANNEL_LEGACY_17}) owned by
+     * {@link #RECIPE_TRANSFER_CHANNEL} and {@link #UTILITY_CHANNEL}.
+     */
+    public static boolean isReservedLegacy17WireAlias(String channel) {
+        return CHANNEL_LEGACY_17.equals(channel) || UTILITY_CHANNEL_LEGACY_17.equals(channel);
+    }
+
+    /**
      * Maps a canonical channel name to its Minecraft 1.7.10 wire channel name
-     * (at most {@link #LEGACY_17_MAX_CHANNEL_LEN} chars).
+     * ({@code 1..20} well-formed UTF-16 code units, {@code <= 80} UTF-8 bytes).
      *
      * <p>Maps {@link #RECIPE_TRANSFER_CHANNEL} to {@link #CHANNEL_LEGACY_17} and
-     * {@link #UTILITY_CHANNEL} to {@link #UTILITY_CHANNEL_LEGACY_17}. Other non-empty
-     * channel names of length {@code <= 20} are returned unchanged; {@code null}, empty
-     * strings, and unknown channels longer than {@code 20} chars return {@code null}.
+     * {@link #UTILITY_CHANNEL} to {@link #UTILITY_CHANNEL_LEGACY_17}. The reserved wire aliases
+     * themselves ({@link #isReservedLegacy17WireAlias(String)}) are rejected with {@code null}
+     * as canonical inputs so independent channels cannot collide with them and every non-null
+     * output round-trips losslessly through {@link #fromLegacy17WireChannel(String)}. Other
+     * valid channels fitting the 1.7.10 wire limits are returned unchanged; {@code null}, empty
+     * strings, unpaired UTF-16 surrogates, and unknown channels exceeding
+     * {@link #LEGACY_17_MAX_CHANNEL_LEN} UTF-16 units or {@link #LEGACY_17_MAX_CHANNEL_UTF8_BYTES}
+     * UTF-8 bytes return {@code null}.
      */
     public static String toLegacy17WireChannel(String canonicalChannel) {
-        if (canonicalChannel == null || canonicalChannel.isEmpty()) {
-            return null;
-        }
         if (RECIPE_TRANSFER_CHANNEL.equals(canonicalChannel)) {
             return CHANNEL_LEGACY_17;
         }
         if (UTILITY_CHANNEL.equals(canonicalChannel)) {
             return UTILITY_CHANNEL_LEGACY_17;
         }
-        return canonicalChannel.length() <= LEGACY_17_MAX_CHANNEL_LEN ? canonicalChannel : null;
+        if (isReservedLegacy17WireAlias(canonicalChannel)) {
+            return null;
+        }
+        return isValidLegacy17WireChannel(canonicalChannel) ? canonicalChannel : null;
     }
 
     /**
      * Maps a Minecraft 1.7.10 wire channel name back to its canonical channel name.
      *
-     * <p>Inverse of {@link #toLegacy17WireChannel(String)}: maps {@link #CHANNEL_LEGACY_17}
+     * <p>Left inverse of {@link #toLegacy17WireChannel(String)}: maps {@link #CHANNEL_LEGACY_17}
      * to {@link #RECIPE_TRANSFER_CHANNEL} and {@link #UTILITY_CHANNEL_LEGACY_17} to
      * {@link #UTILITY_CHANNEL}. Returns {@code null} for {@code null} or empty strings,
-     * and returns all other channel names unchanged.
+     * and returns all other channel names unchanged (passing already-canonical names through).
      */
     public static String fromLegacy17WireChannel(String wireChannel) {
         if (wireChannel == null || wireChannel.isEmpty()) {
@@ -669,18 +704,80 @@ public final class VanillaJeiTransferBridge {
 
     /**
      * Returns {@code true} when {@code (wireChannel, payload)} fits within Minecraft 1.7.10
-     * custom-payload framing: {@code wireChannel} non-null with {@code 1..20} chars and
-     * {@code payload} non-null with {@code 0..65535} bytes so the unsigned 16-bit length
-     * field cannot wrap.
+     * client-to-server {@code C17PacketCustomPayload} framing: {@code wireChannel} non-null,
+     * well-formed UTF-16 with {@code 1..20} UTF-16 code units ({@code <= 80} UTF-8 bytes),
+     * and {@code payload} non-null with {@code 0..32766} bytes
+     * ({@link #LEGACY_17_MAX_C2S_PAYLOAD_BYTES}).
+     *
+     * <p>Zero-length payloads are accepted on the wire, though {@code C17PacketCustomPayload}
+     * leaves the backing byte array {@code null} on decode.
+     */
+    public static boolean isValidLegacy17C2sFrame(String wireChannel, byte[] payload) {
+        return payload != null
+            && payload.length <= LEGACY_17_MAX_C2S_PAYLOAD_BYTES
+            && isValidLegacy17WireChannel(wireChannel);
+    }
+
+    /**
+     * Returns {@code true} when {@code (wireChannel, payload)} fits within Minecraft 1.7.10
+     * server-to-client {@code S3FPacketCustomPayload} wire framing: {@code wireChannel} non-null,
+     * well-formed UTF-16 with {@code 1..20} UTF-16 code units ({@code <= 80} UTF-8 bytes),
+     * and {@code payload} non-null with {@code 0..65535} bytes
+     * ({@link #LEGACY_17_MAX_PAYLOAD_BYTES}) so the unsigned 16-bit length field cannot wrap.
+     */
+    public static boolean isValidLegacy17S2cFrame(String wireChannel, byte[] payload) {
+        return payload != null
+            && payload.length <= LEGACY_17_MAX_PAYLOAD_BYTES
+            && isValidLegacy17WireChannel(wireChannel);
+    }
+
+    /**
+     * Returns {@code true} when {@code (wireChannel, payload)} fits within Minecraft 1.7.10
+     * custom-payload framing in both directions (C2S and S2C), enforcing the tighter
+     * {@link #LEGACY_17_MAX_C2S_PAYLOAD_BYTES} ({@code 0..32766}) payload cap.
+     *
+     * <p>Prefer {@link #isValidLegacy17C2sFrame(String, byte[])} or
+     * {@link #isValidLegacy17S2cFrame(String, byte[])} when the packet direction is known
+     * (S2C permits up to {@link #LEGACY_17_MAX_PAYLOAD_BYTES} bytes).
      */
     public static boolean isValidLegacy17Frame(String wireChannel, byte[] payload) {
-        if (wireChannel == null || payload == null) {
+        return isValidLegacy17C2sFrame(wireChannel, payload);
+    }
+
+    private static boolean isValidLegacy17WireChannel(String wireChannel) {
+        if (wireChannel == null) {
             return false;
         }
-        int channelLen = wireChannel.length();
-        return channelLen >= 1
-            && channelLen <= LEGACY_17_MAX_CHANNEL_LEN
-            && payload.length <= LEGACY_17_MAX_PAYLOAD_BYTES;
+        int charLen = wireChannel.length();
+        if (charLen < 1 || charLen > LEGACY_17_MAX_CHANNEL_LEN) {
+            return false;
+        }
+        int utf8Bytes = utf8LengthIfWellFormed(wireChannel);
+        return utf8Bytes >= 1 && utf8Bytes <= LEGACY_17_MAX_CHANNEL_UTF8_BYTES;
+    }
+
+    private static int utf8LengthIfWellFormed(String s) {
+        int len = s.length();
+        int bytes = 0;
+        for (int i = 0; i < len; i++) {
+            char c = s.charAt(i);
+            if (c < 0x80) {
+                bytes += 1;
+            } else if (c < 0x800) {
+                bytes += 2;
+            } else if (Character.isHighSurrogate(c)) {
+                if (i + 1 >= len || !Character.isLowSurrogate(s.charAt(i + 1))) {
+                    return -1;
+                }
+                i++;
+                bytes += 4;
+            } else if (Character.isLowSurrogate(c)) {
+                return -1;
+            } else {
+                bytes += 3;
+            }
+        }
+        return bytes;
     }
 
     /** Execution mode carried by {@link JeiTransferC2sV2} and {@link JeiTransferResultS2c}. */
@@ -2565,6 +2662,9 @@ public final class VanillaJeiTransferBridge {
         /**
          * Decodes a 24-byte {@code JUT1} utility packet matching {@code mods/jei/utility.blood}.
          *
+         * <p>{@code GiveItem} counts are validated in full signed 64-bit width against
+         * {@code [1..MAX_GIVE_COUNT]} ({@code 1..2304}) before narrowing to {@code int}.
+         *
          * @throws IllegalArgumentException if framing, opcode, or unused fields are invalid.
          */
         public static UtilityRequest decodeJut1(byte[] src, int off, int len) {
@@ -2587,7 +2687,7 @@ public final class VanillaJeiTransferBridge {
             long arg1 = Xxh64.le64(src, off + 16);
 
             if (op == UT_OP_GIVE_ITEM) {
-                if (sub != 0 || arg0 == 0L || arg1 <= 0L || arg1 > MAX_GIVE_COUNT) {
+                if (sub != 0 || arg0 == 0L || !isValidGiveCount(arg1)) {
                     throw new IllegalArgumentException("Invalid JUT1 GiveItem payload");
                 }
                 return giveItem(arg0, (int) arg1, 0);
@@ -2624,6 +2724,10 @@ public final class VanillaJeiTransferBridge {
         /**
          * Decodes a 32-byte {@code JUT2} extended cheat-give packet into a
          * {@link UtilityRequest}, preserving {@code key}, {@code count}, and {@code metaId}.
+         *
+         * <p>The {@link UtilityRequest} projection drops {@code kind}, {@code target}, and
+         * {@code hotbarSlot}. Callers that preserve placement must call
+         * {@link CheatGiveRequest#decode(byte[], int, int)} directly.
          *
          * @throws IllegalArgumentException if framing, target, reserved bytes, key, or count are invalid.
          */
@@ -2675,6 +2779,10 @@ public final class VanillaJeiTransferBridge {
      * target tag {@code 6}, hotbar slot {@code 7}, resource kind {@code 8},
      * reserved zero pad {@code 9..12}, {@code meta_id} {@code 12..16},
      * {@code key} {@code 16..24}, {@code count} {@code 24..32}.
+     *
+     * <p>The signed 64-bit wire {@code count} is validated against {@code [1..MAX_GIVE_COUNT]}
+     * ({@code 1..2304}, matching {@code JHK_MAX_GIVE_COUNT} in {@code mods/jei/hooks.blood} and
+     * {@link UtilityRequest#decodeJut1(byte[], int, int)}) before narrowing to {@code int}.
      */
     public static final class CheatGiveRequest {
         /** Unsigned resource kind discriminator ({@code 0..255}). */
@@ -2698,8 +2806,9 @@ public final class VanillaJeiTransferBridge {
             if (key == 0L) {
                 throw new IllegalArgumentException("Invalid JUT2 key: 0");
             }
-            if (count <= 0 || count > MAX_GIVE_COUNT) {
-                throw new IllegalArgumentException("Invalid JUT2 count: " + count);
+            if (!isValidGiveCount(count)) {
+                throw new IllegalArgumentException(
+                    "Invalid JUT2 count: " + count + " (expected 1.." + MAX_GIVE_COUNT + ")");
             }
             if (target == null) {
                 throw new IllegalArgumentException("JUT2 target is null");
@@ -2801,8 +2910,9 @@ public final class VanillaJeiTransferBridge {
             if (key == 0L) {
                 throw new IllegalArgumentException("Invalid JUT2 key: 0");
             }
-            if (rawCount <= 0L || rawCount > MAX_GIVE_COUNT) {
-                throw new IllegalArgumentException("Invalid JUT2 count: " + rawCount);
+            if (!isValidGiveCount(rawCount)) {
+                throw new IllegalArgumentException(
+                    "Invalid JUT2 count: " + rawCount + " (expected 1.." + MAX_GIVE_COUNT + ")");
             }
             return new CheatGiveRequest(kind, key, metaId, (int) rawCount, target, hotbarSlot);
         }
@@ -3030,13 +3140,21 @@ public final class VanillaJeiTransferBridge {
             : new UtilityResult(UTILITY_STATUS_UNAVAILABLE, action, "Host utility operation unavailable or failed");
     }
 
+    /**
+     * Returns {@code true} when a full-width signed 64-bit give count falls inside
+     * {@code [1..MAX_GIVE_COUNT]} ({@code 1..2304}), checked before narrowing to {@code int}.
+     */
+    public static boolean isValidGiveCount(long rawCount) {
+        return rawCount >= 1L && rawCount <= MAX_GIVE_COUNT;
+    }
+
     private static String validateUtilityParams(UtilityRequest req) {
         switch (req.action) {
             case GIVE_ITEM:
                 if (req.itemHash == 0L) {
                     return "GiveItem requires non-zero itemHash";
                 }
-                if (req.count <= 0 || req.count > MAX_GIVE_COUNT) {
+                if (!isValidGiveCount(req.count)) {
                     return "GiveItem count must be in [1.." + MAX_GIVE_COUNT + "]";
                 }
                 return null;

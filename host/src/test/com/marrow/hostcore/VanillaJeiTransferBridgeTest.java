@@ -446,11 +446,25 @@ public final class VanillaJeiTransferBridgeTest {
 
     private static void testLegacy17WireChannelAndFrameBounds() {
         checkEq(20, VanillaJeiTransferBridge.LEGACY_17_MAX_CHANNEL_LEN, "legacy 1.7 max channel len");
-        checkEq(65_535, VanillaJeiTransferBridge.LEGACY_17_MAX_PAYLOAD_BYTES, "legacy 1.7 max payload bytes");
+        checkEq(80, VanillaJeiTransferBridge.LEGACY_17_MAX_CHANNEL_UTF8_BYTES, "legacy 1.7 max channel UTF-8 bytes");
+        checkEq(32_766, VanillaJeiTransferBridge.LEGACY_17_MAX_C2S_PAYLOAD_BYTES, "legacy 1.7 max C2S payload bytes");
+        checkEq(65_535, VanillaJeiTransferBridge.LEGACY_17_MAX_PAYLOAD_BYTES, "legacy 1.7 max S2C payload bytes");
         checkEq("marrow:jei_tx", VanillaJeiTransferBridge.CHANNEL_LEGACY_17, "legacy 1.7 tx channel");
         checkEq("marrow:jei_util", VanillaJeiTransferBridge.UTILITY_CHANNEL_LEGACY_17, "legacy 1.7 util channel");
         check(VanillaJeiTransferBridge.CHANNEL_LEGACY_17.length() <= 20, "legacy 1.7 tx len <= 20");
         check(VanillaJeiTransferBridge.UTILITY_CHANNEL_LEGACY_17.length() <= 20, "legacy 1.7 util len <= 20");
+
+        check(VanillaJeiTransferBridge.isReservedLegacy17WireAlias(VanillaJeiTransferBridge.CHANNEL_LEGACY_17),
+            "marrow:jei_tx is reserved alias");
+        check(VanillaJeiTransferBridge.isReservedLegacy17WireAlias(VanillaJeiTransferBridge.UTILITY_CHANNEL_LEGACY_17),
+            "marrow:jei_util is reserved alias");
+        check(!VanillaJeiTransferBridge.isReservedLegacy17WireAlias(VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL),
+            "canonical recipe_transfer not reserved alias");
+        check(!VanillaJeiTransferBridge.isReservedLegacy17WireAlias(VanillaJeiTransferBridge.UTILITY_CHANNEL),
+            "canonical jei_utility not reserved alias");
+        check(!VanillaJeiTransferBridge.isReservedLegacy17WireAlias("marrow:ghost_set"),
+            "other short channel not reserved alias");
+        check(!VanillaJeiTransferBridge.isReservedLegacy17WireAlias(null), "null not reserved alias");
 
         String ch20 = "12345678901234567890";
         String ch21 = "123456789012345678901";
@@ -461,12 +475,17 @@ public final class VanillaJeiTransferBridgeTest {
         checkEq(VanillaJeiTransferBridge.UTILITY_CHANNEL_LEGACY_17,
             VanillaJeiTransferBridge.toLegacy17WireChannel(VanillaJeiTransferBridge.UTILITY_CHANNEL),
             "canonical jei_utility -> legacy");
-        checkEq(VanillaJeiTransferBridge.CHANNEL_LEGACY_17,
-            VanillaJeiTransferBridge.toLegacy17WireChannel(VanillaJeiTransferBridge.CHANNEL_LEGACY_17),
-            "legacy tx idempotent");
-        checkEq(VanillaJeiTransferBridge.UTILITY_CHANNEL_LEGACY_17,
-            VanillaJeiTransferBridge.toLegacy17WireChannel(VanillaJeiTransferBridge.UTILITY_CHANNEL_LEGACY_17),
-            "legacy util idempotent");
+        // Reserved wire aliases must be rejected as canonical inputs so they cannot collide on round-trip.
+        checkEq(null, VanillaJeiTransferBridge.toLegacy17WireChannel(VanillaJeiTransferBridge.CHANNEL_LEGACY_17),
+            "reserved legacy tx alias rejected as canonical input");
+        checkEq(null, VanillaJeiTransferBridge.toLegacy17WireChannel(VanillaJeiTransferBridge.UTILITY_CHANNEL_LEGACY_17),
+            "reserved legacy util alias rejected as canonical input");
+        checkEq(null, VanillaJeiTransferBridge.fromLegacy17WireChannel(
+            VanillaJeiTransferBridge.toLegacy17WireChannel("marrow:jei_tx")),
+            "raw marrow:jei_tx does not silently rewrite to recipe_transfer");
+        checkEq(null, VanillaJeiTransferBridge.fromLegacy17WireChannel(
+            VanillaJeiTransferBridge.toLegacy17WireChannel("marrow:jei_util")),
+            "raw marrow:jei_util does not silently rewrite to jei_utility");
         checkEq("a", VanillaJeiTransferBridge.toLegacy17WireChannel("a"), "1-char passthrough");
         checkEq("marrow:ghost_set", VanillaJeiTransferBridge.toLegacy17WireChannel("marrow:ghost_set"),
             "unknown <= 20 passthrough");
@@ -489,6 +508,14 @@ public final class VanillaJeiTransferBridgeTest {
             VanillaJeiTransferBridge.fromLegacy17WireChannel(
                 VanillaJeiTransferBridge.toLegacy17WireChannel(VanillaJeiTransferBridge.UTILITY_CHANNEL)),
             "round-trip jei_utility");
+        checkEq(VanillaJeiTransferBridge.CHANNEL_LEGACY_17,
+            VanillaJeiTransferBridge.toLegacy17WireChannel(
+                VanillaJeiTransferBridge.fromLegacy17WireChannel(VanillaJeiTransferBridge.CHANNEL_LEGACY_17)),
+            "wire -> canonical -> wire round-trip tx");
+        checkEq(VanillaJeiTransferBridge.UTILITY_CHANNEL_LEGACY_17,
+            VanillaJeiTransferBridge.toLegacy17WireChannel(
+                VanillaJeiTransferBridge.fromLegacy17WireChannel(VanillaJeiTransferBridge.UTILITY_CHANNEL_LEGACY_17)),
+            "wire -> canonical -> wire round-trip util");
         checkEq("marrow:ghost_set",
             VanillaJeiTransferBridge.fromLegacy17WireChannel(
                 VanillaJeiTransferBridge.toLegacy17WireChannel("marrow:ghost_set")),
@@ -496,29 +523,105 @@ public final class VanillaJeiTransferBridgeTest {
         checkEq(VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL,
             VanillaJeiTransferBridge.fromLegacy17WireChannel(VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL),
             "canonical passthrough on fromLegacy17");
+        checkEq(VanillaJeiTransferBridge.UTILITY_CHANNEL,
+            VanillaJeiTransferBridge.fromLegacy17WireChannel(VanillaJeiTransferBridge.UTILITY_CHANNEL),
+            "canonical utility passthrough on fromLegacy17");
         checkEq(null, VanillaJeiTransferBridge.fromLegacy17WireChannel(""), "fromLegacy17 empty rejected");
         checkEq(null, VanillaJeiTransferBridge.fromLegacy17WireChannel(null), "fromLegacy17 null rejected");
 
+        // UTF-8 / UTF-16 char-length and unpaired surrogate guards (PacketBuffer.readStringFromBuffer(20)).
+        String twoByte20 = repeatString("\u00E9", 20);
+        String cjk20 = repeatString("\u4E2D", 20);
+        String cjk21 = repeatString("\u4E2D", 21);
+        String supp10 = repeatString("\uD83D\uDE00", 10);
+        String supp11 = repeatString("\uD83D\uDE00", 11);
+        String supp20 = repeatString("\uD83D\uDE00", 20);
+        String ascii19PlusSupp = "1234567890123456789\uD83D\uDE00";
+        checkEq(40, twoByte20.getBytes(StandardCharsets.UTF_8).length, "20x 2-byte UTF-8 is 40 B");
+        checkEq(60, cjk20.getBytes(StandardCharsets.UTF_8).length, "20x 3-byte UTF-8 is 60 B");
+        checkEq(40, supp10.getBytes(StandardCharsets.UTF_8).length, "10x 4-byte UTF-8 is 40 B");
+        checkEq(80, supp20.getBytes(StandardCharsets.UTF_8).length, "20x 4-byte UTF-8 is 80 B");
+        checkEq(40, supp20.length(), "20x 4-byte UTF-8 is 40 UTF-16 units");
+
         byte[] empty = new byte[0];
-        byte[] maxOk = new byte[65_535];
-        byte[] tooBig = new byte[65_536];
-        check(!VanillaJeiTransferBridge.isValidLegacy17Frame(null, empty), "null channel invalid");
-        check(!VanillaJeiTransferBridge.isValidLegacy17Frame(VanillaJeiTransferBridge.CHANNEL_LEGACY_17, null),
-            "null payload invalid");
+        String[] validUtf8Channels = new String[] { twoByte20, cjk20, supp10 };
+        for (int i = 0; i < validUtf8Channels.length; i++) {
+            String ch = validUtf8Channels[i];
+            checkEq(ch, VanillaJeiTransferBridge.toLegacy17WireChannel(ch), "valid UTF-8 channel " + i);
+            check(VanillaJeiTransferBridge.isValidLegacy17C2sFrame(ch, empty), "C2S valid UTF-8 channel " + i);
+            check(VanillaJeiTransferBridge.isValidLegacy17S2cFrame(ch, empty), "S2C valid UTF-8 channel " + i);
+            check(VanillaJeiTransferBridge.isValidLegacy17Frame(ch, empty), "frame valid UTF-8 channel " + i);
+        }
+        String loneHigh = String.valueOf((char) 0xD800);
+        String loneLow = String.valueOf((char) 0xDC00);
+        String[] invalidUtf8Channels = new String[] {
+            cjk21, supp11, supp20, ascii19PlusSupp,
+            loneHigh, loneHigh + "a", loneLow, "a" + loneLow, loneLow + loneHigh, loneHigh + "\uD83D\uDE00"
+        };
+        for (int i = 0; i < invalidUtf8Channels.length; i++) {
+            String ch = invalidUtf8Channels[i];
+            checkEq(null, VanillaJeiTransferBridge.toLegacy17WireChannel(ch), "invalid UTF-8 channel " + i);
+            check(!VanillaJeiTransferBridge.isValidLegacy17C2sFrame(ch, empty), "C2S invalid UTF-8 channel " + i);
+            check(!VanillaJeiTransferBridge.isValidLegacy17S2cFrame(ch, empty), "S2C invalid UTF-8 channel " + i);
+            check(!VanillaJeiTransferBridge.isValidLegacy17Frame(ch, empty), "frame invalid UTF-8 channel " + i);
+        }
+
+        // Directional payload bounds: C17 C2S max 32,766 vs S3F S2C max 65,535.
+        byte[] c2sMax = new byte[32_766];
+        byte[] c2sTooBig = new byte[32_767];
+        byte[] s2cMax = new byte[65_535];
+        byte[] s2cTooBig = new byte[65_536];
+
+        check(!VanillaJeiTransferBridge.isValidLegacy17C2sFrame(null, empty), "C2S null channel invalid");
+        check(!VanillaJeiTransferBridge.isValidLegacy17C2sFrame(VanillaJeiTransferBridge.CHANNEL_LEGACY_17, null),
+            "C2S null payload invalid");
+        check(!VanillaJeiTransferBridge.isValidLegacy17S2cFrame(null, empty), "S2C null channel invalid");
+        check(!VanillaJeiTransferBridge.isValidLegacy17S2cFrame(VanillaJeiTransferBridge.CHANNEL_LEGACY_17, null),
+            "S2C null payload invalid");
         check(!VanillaJeiTransferBridge.isValidLegacy17Frame(null, null), "both null invalid");
-        check(!VanillaJeiTransferBridge.isValidLegacy17Frame("", empty), "empty channel invalid");
-        check(VanillaJeiTransferBridge.isValidLegacy17Frame("a", empty), "1-char empty payload valid");
-        check(VanillaJeiTransferBridge.isValidLegacy17Frame(ch20, empty), "20-char channel valid");
-        check(!VanillaJeiTransferBridge.isValidLegacy17Frame(ch21, empty), "21-char channel invalid");
-        check(!VanillaJeiTransferBridge.isValidLegacy17Frame(VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL, empty),
-            "22-char canonical channel invalid on legacy 1.7 wire");
-        check(VanillaJeiTransferBridge.isValidLegacy17Frame(VanillaJeiTransferBridge.CHANNEL_LEGACY_17, maxOk),
-            "65535-byte payload valid");
-        check(!VanillaJeiTransferBridge.isValidLegacy17Frame(VanillaJeiTransferBridge.CHANNEL_LEGACY_17, tooBig),
-            "65536-byte payload invalid");
-        check(VanillaJeiTransferBridge.isValidLegacy17Frame(ch20, maxOk), "20-char + 65535 bytes valid");
-        check(!VanillaJeiTransferBridge.isValidLegacy17Frame(ch20, tooBig), "20-char + 65536 bytes invalid");
-        check(!VanillaJeiTransferBridge.isValidLegacy17Frame(ch21, maxOk), "21-char + 65535 bytes invalid");
+        check(!VanillaJeiTransferBridge.isValidLegacy17C2sFrame("", empty), "C2S empty channel invalid");
+        check(!VanillaJeiTransferBridge.isValidLegacy17S2cFrame("", empty), "S2C empty channel invalid");
+        check(VanillaJeiTransferBridge.isValidLegacy17C2sFrame("a", empty), "C2S 1-char empty payload valid");
+        check(VanillaJeiTransferBridge.isValidLegacy17S2cFrame("a", empty), "S2C 1-char empty payload valid");
+        check(VanillaJeiTransferBridge.isValidLegacy17C2sFrame(ch20, empty), "C2S 20-char channel valid");
+        check(!VanillaJeiTransferBridge.isValidLegacy17C2sFrame(ch21, empty), "C2S 21-char channel invalid");
+        check(!VanillaJeiTransferBridge.isValidLegacy17S2cFrame(ch21, empty), "S2C 21-char channel invalid");
+        check(!VanillaJeiTransferBridge.isValidLegacy17C2sFrame(VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL, empty),
+            "C2S 22-char canonical channel invalid on legacy 1.7 wire");
+        check(!VanillaJeiTransferBridge.isValidLegacy17S2cFrame(VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL, empty),
+            "S2C 22-char canonical channel invalid on legacy 1.7 wire");
+
+        check(VanillaJeiTransferBridge.isValidLegacy17C2sFrame("a", c2sMax), "C2S 32766-byte payload valid");
+        check(!VanillaJeiTransferBridge.isValidLegacy17C2sFrame("a", c2sTooBig), "C2S 32767-byte payload invalid");
+        check(!VanillaJeiTransferBridge.isValidLegacy17C2sFrame(VanillaJeiTransferBridge.CHANNEL_LEGACY_17, s2cMax),
+            "C2S 65535-byte payload invalid");
+        check(VanillaJeiTransferBridge.isValidLegacy17C2sFrame(ch20, c2sMax), "C2S 20-char + 32766 bytes valid");
+        check(!VanillaJeiTransferBridge.isValidLegacy17C2sFrame(ch20, c2sTooBig), "C2S 20-char + 32767 bytes invalid");
+        check(!VanillaJeiTransferBridge.isValidLegacy17C2sFrame(ch21, c2sMax), "C2S 21-char + 32766 bytes invalid");
+
+        check(VanillaJeiTransferBridge.isValidLegacy17S2cFrame("a", c2sMax), "S2C 32766-byte payload valid");
+        check(VanillaJeiTransferBridge.isValidLegacy17S2cFrame("a", c2sTooBig), "S2C 32767-byte payload valid");
+        check(VanillaJeiTransferBridge.isValidLegacy17S2cFrame(VanillaJeiTransferBridge.CHANNEL_LEGACY_17, s2cMax),
+            "S2C 65535-byte payload valid");
+        check(!VanillaJeiTransferBridge.isValidLegacy17S2cFrame(VanillaJeiTransferBridge.CHANNEL_LEGACY_17, s2cTooBig),
+            "S2C 65536-byte payload invalid");
+        check(VanillaJeiTransferBridge.isValidLegacy17S2cFrame(ch20, s2cMax), "S2C 20-char + 65535 bytes valid");
+        check(!VanillaJeiTransferBridge.isValidLegacy17S2cFrame(ch20, s2cTooBig), "S2C 20-char + 65536 bytes invalid");
+        check(!VanillaJeiTransferBridge.isValidLegacy17S2cFrame(ch21, s2cMax), "S2C 21-char + 65535 bytes invalid");
+
+        // Direction-agnostic helper stays fail-closed at the tighter C2S cap (32,766).
+        check(VanillaJeiTransferBridge.isValidLegacy17Frame("a", c2sMax), "frame 32766-byte payload valid");
+        check(!VanillaJeiTransferBridge.isValidLegacy17Frame("a", c2sTooBig), "frame 32767-byte payload invalid");
+        check(!VanillaJeiTransferBridge.isValidLegacy17Frame(VanillaJeiTransferBridge.CHANNEL_LEGACY_17, s2cMax),
+            "frame 65535-byte payload invalid");
+    }
+
+    private static String repeatString(String unit, int count) {
+        StringBuilder sb = new StringBuilder(unit.length() * count);
+        for (int i = 0; i < count; i++) {
+            sb.append(unit);
+        }
+        return sb.toString();
     }
 
     private static byte[] buildRawJut2(
@@ -663,17 +766,40 @@ public final class VanillaJeiTransferBridgeTest {
         expectIAE("jut2 hotbar slot 255", () -> CheatGiveRequest.decode(
             buildRawJut2(0x4A555432, 1, 2, 0xFF, 0, 0, ITEM_DIAMOND, 1L)));
 
-        // Zero key and invalid counts (including i64.MIN and upper-32-bit overflow).
+        // Zero key and invalid counts (including i64.MIN, 2305, and upper-32-bit overflow).
+        checkEq(2304, VanillaJeiTransferBridge.MAX_GIVE_COUNT, "max give count is 36 * 64");
+        check(VanillaJeiTransferBridge.isValidGiveCount(1L), "isValidGiveCount(1)");
+        check(VanillaJeiTransferBridge.isValidGiveCount(2304L), "isValidGiveCount(2304)");
         expectIAE("jut2 zero key", () -> CheatGiveRequest.decode(
             buildRawJut2(0x4A555432, 1, 0, 0, 0, 0, 0L, 1L)));
+        checkEq(2304, CheatGiveRequest.decode(
+            buildRawJut2(0x4A555432, 1, 0, 0, 0, 0, 1L, 2304L)).count, "jut2 key=1 inv count=2304 accepted");
+        checkEq(2304, UtilityRequest.decodeJut2(
+            buildRawJut2(0x4A555432, 1, 0, 0, 0, 0, 1L, 2304L), 0, 32).count, "decodeJut2 count=2304 accepted");
+        byte[] okJut1 = new byte[24];
+        Xxh64.putLe32(okJut1, 0, VanillaJeiTransferBridge.UTILITY_MAGIC);
+        okJut1[4] = 1;
+        okJut1[6] = 12; // GiveItem
+        putLe64(okJut1, 8, 1L);
+        putLe64(okJut1, 16, 2304L);
+        checkEq(2304, UtilityRequest.decodeJut1(okJut1, 0, 24).count, "decodeJut1 count=2304 accepted");
+        putLe64(okJut1, 16, 1L);
+        checkEq(1, UtilityRequest.decodeJut1(okJut1, 0, 24).count, "decodeJut1 count=1 accepted");
+        checkEq(1, CheatGiveRequest.decode(
+            buildRawJut2(0x4A555432, 1, 0, 0, 0, 0, 1L, 1L)).count, "jut2 count=1 accepted");
         long[] badCounts = new long[] {
             0L, -1L, Long.MIN_VALUE,
             VanillaJeiTransferBridge.MAX_GIVE_COUNT + 1L,
-            1L << 32, (1L << 32) | 1L, Long.MAX_VALUE
+            1L << 32, (1L << 32) | 1L, 0xFFFFFFFF00000001L, Long.MAX_VALUE
         };
         for (long bc : badCounts) {
-            final byte[] bad = buildRawJut2(0x4A555432, 1, 0, 0, 0, 0, ITEM_DIAMOND, bc);
+            check(!VanillaJeiTransferBridge.isValidGiveCount(bc), "isValidGiveCount rejects " + bc);
+            final byte[] bad = buildRawJut2(0x4A555432, 1, 0, 0, 0, 0, 1L, bc);
             expectIAE("jut2 count " + bc, () -> CheatGiveRequest.decode(bad));
+            expectIAE("decodeJut2 count " + bc, () -> UtilityRequest.decodeJut2(bad, 0, 32));
+            final byte[] badJut1 = okJut1.clone();
+            putLe64(badJut1, 16, bc);
+            expectIAE("jut1 count parity " + bc, () -> UtilityRequest.decodeJut1(badJut1, 0, 24));
         }
 
         // Constructor invariants.
@@ -681,8 +807,11 @@ public final class VanillaJeiTransferBridgeTest {
         expectIAE("jut2 ctor kind 256", () -> new CheatGiveRequest(256, ITEM_DIAMOND, 0, 1, CheatGiveTarget.INVENTORY, 0));
         expectIAE("jut2 ctor key 0", () -> new CheatGiveRequest(0, 0L, 0, 1, CheatGiveTarget.INVENTORY, 0));
         expectIAE("jut2 ctor count 0", () -> new CheatGiveRequest(0, ITEM_DIAMOND, 0, 0, CheatGiveTarget.INVENTORY, 0));
+        expectIAE("jut2 ctor count -1", () -> new CheatGiveRequest(0, ITEM_DIAMOND, 0, -1, CheatGiveTarget.INVENTORY, 0));
+        expectIAE("jut2 ctor count min", () -> new CheatGiveRequest(0, ITEM_DIAMOND, 0, Integer.MIN_VALUE, CheatGiveTarget.INVENTORY, 0));
         expectIAE("jut2 ctor count over", () -> new CheatGiveRequest(
             0, ITEM_DIAMOND, 0, VanillaJeiTransferBridge.MAX_GIVE_COUNT + 1, CheatGiveTarget.INVENTORY, 0));
+        expectIAE("jut2 ctor count max", () -> new CheatGiveRequest(0, ITEM_DIAMOND, 0, Integer.MAX_VALUE, CheatGiveTarget.INVENTORY, 0));
         expectIAE("jut2 ctor null target", () -> new CheatGiveRequest(0, ITEM_DIAMOND, 0, 1, null, 0));
         expectIAE("jut2 ctor inv slot 1", () -> new CheatGiveRequest(0, ITEM_DIAMOND, 0, 1, CheatGiveTarget.INVENTORY, 1));
         expectIAE("jut2 ctor hotbar -1", () -> new CheatGiveRequest(0, ITEM_DIAMOND, 0, 1, CheatGiveTarget.HOTBAR_SLOT, -1));
