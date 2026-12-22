@@ -270,6 +270,7 @@ test "preproc skips double-slash inside block comments and tracks trailing inclu
     assert opts.len() == 1u64
     assert opts[0u64].name == "FOO"
     assert opts[0u64].kind == .Slider
+    assert opts[0u64].default_value == "1"
     assert opts[0u64].values.len() == 3u64
     assert opts[0u64].values[0u64] == "0"
     assert opts[0u64].values[1u64] == "1"
@@ -330,4 +331,262 @@ test "preproc skips double-slash inside block comments and tracks trailing inclu
         },
         .Err(_) => assert false,
     }
+}
+
+/// Returns `true` when C-style block comments in `src` end balanced outside a comment.
+priv fn pi_comments_balanced(src: str) -> bool {
+    let raw: [u8] = src
+    let n: u64 = raw.len()
+    let pos: u64 = 0u64
+    let in_block: bool = false
+    while pos < n {
+        let nl: u64 = std.bytes.find_byte(raw, pos, n, 10u8)
+        let line_end: u64 = if nl > pos && raw[nl - 1u64] == 13u8 { nl - 1u64 } else { nl }
+        in_block = advance_block_comment_state(raw[pos..line_end], in_block)
+        if nl >= n {
+            break
+        }
+        pos = nl + 1u64
+    }
+    !in_block
+}
+
+/// Builds a two-byte block-comment closer string.
+priv fn pi_blk_close() -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2u64)
+    pi_push_blk_close(mut b)
+    bytes_buf_to_str(b)
+}
+
+/// Builds a two-byte block-comment opener string.
+priv fn pi_blk_open() -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2u64)
+    pi_push_blk_open(mut b)
+    bytes_buf_to_str(b)
+}
+
+/// Looks up the first `ShaderOption` matching `name` in `opts`.
+priv fn pi_find_opt(opts: [ShaderOption], name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < opts.len() {
+        if opts[i].name == name {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+test "preproc expands include after closing and inline block comments" {
+    let bo: str = pi_blk_open()
+    let bc: str = pi_blk_close()
+    let c1: str = pi_blk(" c1 ")
+    let c2: str = pi_blk(" c2 ")
+
+    // Active `#include` right after a closing block comment expands both files and keeps `#line`
+    // aligned and comments balanced; a following include also expands once `in_block` clears.
+    let files: SourceMap = SourceMap.new()
+    files.insert("shaders/a.glsl", "float a = 1.0;")
+    files.insert("shaders/b.glsl", "float b = 2.0;\n")
+    files.insert("shaders/c.glsl", "float c = 3.0;\n")
+    let main_src: str = "#include \"a.glsl\" ${bo} note\n${bc} #include \"b.glsl\"\n#include \"c.glsl\"\nfloat tail = 4.0;"
+    files.insert("shaders/main.fsh", main_src)
+    match resolve_includes(files, "shaders/main.fsh") {
+        .Ok(out) => {
+            assert out.source.contains("float a = 1.0;\n")
+            assert out.source.contains("float b = 2.0;\n")
+            assert out.source.contains("float c = 3.0;\n")
+            assert out.source.contains("#line 1 0 // shaders/main.fsh\n ${bo} note\n${bc}\n#line 1 2 // shaders/b.glsl\n")
+            assert out.source.contains("#line 4 0 // shaders/main.fsh\nfloat tail = 4.0;\n")
+            assert out.file_table.len() == 4u64
+            assert pi_comments_balanced(out.source)
+        },
+        .Err(_) => assert false,
+    }
+
+    // Multiple inline block comments (with and without spaces) and no-space closing delimiter.
+    let files2: SourceMap = SourceMap.new()
+    files2.insert("shaders/a.glsl", "float a = 1.0;\n")
+    files2.insert("shaders/b.glsl", "float b = 2.0;\n")
+    files2.insert("shaders/c.glsl", "float c = 3.0;\n")
+    let main2: str = "${c1} ${c2} #include \"a.glsl\"\n${c1}${c2}#include \"b.glsl\"${bo} hold\n${bc}${c1}#include \"c.glsl\"\n"
+    files2.insert("shaders/main.fsh", main2)
+    match resolve_includes(files2, "shaders/main.fsh") {
+        .Ok(out) => {
+            assert out.source.contains("float a = 1.0;\n")
+            assert out.source.contains("float b = 2.0;\n")
+            assert out.source.contains("float c = 3.0;\n")
+            assert out.source.contains("${bc}${c1}\n#line 1 3 // shaders/c.glsl\n")
+            assert out.source.contains("#line 4 0 // shaders/main.fsh\n")
+            assert out.file_table.len() == 4u64
+            assert pi_comments_balanced(out.source)
+        },
+        .Err(_) => assert false,
+    }
+
+    // Closing delimiter + `#include "b.glsl"` + unclosed trailing block comment on the same line
+    // masks subsequent commented-out includes while keeping parent line markers aligned.
+    let files3: SourceMap = SourceMap.new()
+    files3.insert("shaders/a.glsl", "float a = 1.0;\n")
+    files3.insert("shaders/b.glsl", "float b = 2.0;\n")
+    let main3: str = "#include \"a.glsl\" ${bo} note1\n${bc} #include \"b.glsl\" ${bo} note2\n#include \"missing.glsl\"\n${bc}\nfloat ok = 1.0;\n"
+    files3.insert("shaders/main.fsh", main3)
+    match resolve_includes(files3, "shaders/main.fsh") {
+        .Ok(out) => {
+            assert out.source.contains("float a = 1.0;\n")
+            assert out.source.contains("float b = 2.0;\n")
+            assert out.source.contains("#line 2 0 // shaders/main.fsh\n ${bo} note2\n#include \"missing.glsl\"\n${bc}\nfloat ok = 1.0;\n")
+            assert out.file_table.len() == 3u64
+            assert pi_comments_balanced(out.source)
+        },
+        .Err(_) => assert false,
+    }
+
+    // Trailing `//` containing a block-comment opener after a closed-block `#include` must not
+    // leave the scanner in a comment; commented-out includes and slash-star-slash stay ignored.
+    let files4: SourceMap = SourceMap.new()
+    files4.insert("shaders/b.glsl", "float b = 2.0;\n")
+    files4.insert("shaders/c.glsl", "float c = 3.0;\n")
+    let main4: str = "${bo} open\n${bc} #include \"b.glsl\" // ${bo} fake\n#include \"c.glsl\"\n${bo} open2\n${bc} ${bo} #include \"missing1.glsl\"\n${bc} // #include \"missing2.glsl\"\n${bo}/ #include \"missing3.glsl\"\n${bc}\n"
+    files4.insert("shaders/main.fsh", main4)
+    match resolve_includes(files4, "shaders/main.fsh") {
+        .Ok(out) => {
+            assert out.source.contains("float b = 2.0;\n")
+            assert out.source.contains("float c = 3.0;\n")
+            assert out.file_table.len() == 3u64
+            assert pi_comments_balanced(out.source)
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "preproc carries multiline block comment state in scan_const_directives" {
+    let bo: str = pi_blk_open()
+    let bc: str = pi_blk_close()
+
+    // `//` inside a multiline block comment must not truncate before the closing delimiter.
+    let cd1: ConstDirectives = ConstDirectives.defaults()
+    let src1: str = "${bo} note\n// note ${bc} const int shadowMapResolution = 2048; // const int noiseTextureResolution = 512;\n"
+    scan_const_directives(src1, mut cd1)
+    assert cd1.shadow_map_resolution == 2048i32
+    assert cd1.noise_texture_resolution == 256i32
+
+    // Directives inside multiline block comments remain scanned, while real `//` lines are skipped.
+    let cd2: ConstDirectives = ConstDirectives.defaults()
+    let src2: str = "${bo}\nconst int shadowMapResolution = 2048;\n// inside block const int noiseTextureResolution = 512;\n${bc}\n// const int shadowMapResolution = 4096;\n"
+    scan_const_directives(src2, mut cd2)
+    assert cd2.shadow_map_resolution == 2048i32
+    assert cd2.noise_texture_resolution == 512i32
+
+    // `//` containing a block-comment opener must not enter block-comment mode.
+    let cd3: ConstDirectives = ConstDirectives.defaults()
+    let src3: str = "// ${bo} not a block\n// const int shadowMapResolution = 4096;\n"
+    scan_const_directives(src3, mut cd3)
+    assert cd3.shadow_map_resolution == 1024i32
+
+    // Reopened block comment on the same line carries across, and slash-star-slash stays open.
+    let cd4: ConstDirectives = ConstDirectives.defaults()
+    let closed_a: str = pi_blk(" a ")
+    let src4: str = "${closed_a} const int shadowMapResolution = 2048; ${bo} b\n// c ${bc} const int noiseTextureResolution = 512;\n// const int shadowMapResolution = 4096;\n${bo}/\n// ${bc} const int shadowIntervalSize = 8;\n"
+    scan_const_directives(src4, mut cd4)
+    assert cd4.shadow_map_resolution == 2048i32
+    assert cd4.noise_texture_resolution == 512i32
+    assert std.f32.abs(cd4.shadow_interval_size - 8.0f32) <= 0.001f32
+}
+
+test "preproc strips inline block comments from scan_options defaults" {
+    let bo: str = pi_blk_open()
+    let bc: str = pi_blk_close()
+    let cx: str = pi_blk(" x ")
+    let cy: str = pi_blk(" y ")
+    let ca: str = pi_blk(" a ")
+    let cb: str = pi_blk(" b ")
+    let c_nested: str = pi_blk(" outer ${bo} inner ")
+    let c_slash: str = "${bo}/ 9 ${bc}"
+    let c_fake1: str = pi_blk(" // [9] ")
+    let c_fake2: str = pi_blk(" // [8] ")
+    let c_note: str = pi_blk(" note ")
+
+    let sb: std.bytes.Bytes = std.bytes.Bytes.new()
+    sb.push_str("#define BAR ${cx} 2 ${cy} // [1 2 3]\n")
+    sb.push_str("#define BAZ${cx}3${cy}// [1 2 3]\n")
+    sb.push_str("#define ADJ 1${ca}${cb} // [0 1 2]\n")
+    sb.push_str("#define NEST 1 ${c_nested} // [0 1 2]\n")
+    sb.push_str("#define SLASH 1 ${c_slash} // [0 1 2]\n")
+    sb.push_str("#define TWO 1${ca}2 // [0 1]\n")
+    sb.push_str("#define MULTI ${c_fake1} 4 ${c_fake2} // [2 4 8]\n")
+    sb.push_str("#define TOG_ON ${c_note}\n")
+    sb.push_str("//#define TOG_OFF ${c_note}\n")
+    sb.push_str("#define PLAIN 1.5 // [1.0 1.5 2.0]\n")
+    sb.push_str("#define UNCL 1 ${bo} open\n#define HIDDEN\n${bc}\n#define VISIBLE\n")
+
+    let opts: Vec<ShaderOption> = scan_options(bytes_buf_to_str(sb))
+    let view: [ShaderOption] = opts.view_of()
+
+    if pi_find_opt(view, "BAR") is .Some(i) {
+        assert view[i].kind == .Slider
+        assert view[i].default_value == "2"
+        assert view[i].values.len() == 3u64
+        assert view[i].values[1u64] == "2"
+    } else {
+        assert false
+    }
+    if pi_find_opt(view, "BAZ") is .Some(i) {
+        assert view[i].kind == .Slider
+        assert view[i].default_value == "3"
+        assert view[i].values.len() == 3u64
+    } else {
+        assert false
+    }
+    if pi_find_opt(view, "ADJ") is .Some(i) {
+        assert view[i].default_value == "1"
+    } else {
+        assert false
+    }
+    if pi_find_opt(view, "NEST") is .Some(i) {
+        assert view[i].default_value == "1"
+    } else {
+        assert false
+    }
+    if pi_find_opt(view, "SLASH") is .Some(i) {
+        assert view[i].default_value == "1"
+    } else {
+        assert false
+    }
+    if pi_find_opt(view, "TWO") is .Some(i) {
+        assert view[i].default_value == "1 2"
+    } else {
+        assert false
+    }
+    if pi_find_opt(view, "MULTI") is .Some(i) {
+        assert view[i].default_value == "4"
+        assert view[i].values.len() == 3u64
+        assert view[i].values[0u64] == "2"
+        assert view[i].values[1u64] == "4"
+        assert view[i].values[2u64] == "8"
+    } else {
+        assert false
+    }
+    if pi_find_opt(view, "TOG_ON") is .Some(i) {
+        assert view[i].kind == .Toggle
+        assert view[i].enabled
+        assert view[i].default_value == ""
+    } else {
+        assert false
+    }
+    if pi_find_opt(view, "TOG_OFF") is .Some(i) {
+        assert view[i].kind == .Toggle
+        assert !view[i].enabled
+        assert view[i].default_value == ""
+    } else {
+        assert false
+    }
+    if pi_find_opt(view, "PLAIN") is .Some(i) {
+        assert view[i].default_value == "1.5"
+    } else {
+        assert false
+    }
+    assert pi_find_opt(view, "UNCL") is .None
+    assert pi_find_opt(view, "HIDDEN") is .None
+    assert pi_find_opt(view, "VISIBLE") is .Some(_)
 }

@@ -615,6 +615,39 @@ priv fn advance_block_comment_state(line: [u8], start_in_block: bool) -> bool {
     in_block
 }
 
+/// Skips an active incoming block comment plus leading horizontal whitespace and closed inline
+/// block comments on `line`.
+///
+/// Returns `.Some(offset)` at the first active byte (or `line.len()` when the line ends outside a
+/// block comment with no active tokens), or `.None` when an unclosed block comment reaches EOL.
+priv fn skip_leading_trivia(line: [u8], start_in_block: bool) -> Option<u64> {
+    let n: u64 = line.len()
+    let i: u64 = 0u64
+    let in_block: bool = start_in_block
+    while i < n {
+        if in_block {
+            if is_block_close_at(line, i, n) {
+                in_block = false
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        } else if is_hspace(line[i]) {
+            i += 1u64
+        } else if is_block_open_at(line, i, n) {
+            in_block = true
+            i += 2u64
+        } else {
+            return .Some(i)
+        }
+    }
+    if in_block {
+        .None
+    } else {
+        .Some(n)
+    }
+}
+
 /// Recursively expands `path` into `st.out`.
 priv fn expand_file_rec(
     files: SourceMap,
@@ -656,76 +689,90 @@ priv fn expand_file_rec(
         let line: [u8] = raw[pos..line_end]
 
         let handled: bool = false
-        if !in_block {
-            match parse_include_directive(line) {
-                .None => (),
-                .Malformed => {
-                    drop_last_str(mut st.active_stack)
-                    return .Err(.BadInclude { file: path.clone(), line: line_no })
-                },
-                .Found { target, after_quote } => {
-                    handled = true
-                    let resolved: str = match normalize_include_path(path, target, line_no) {
-                        .Ok(r) => move r,
-                        .Err(err) => {
-                            drop_last_str(mut st.active_stack)
-                            return .Err(move err)
-                        },
-                    }
-                    if stack_contains(st.active_stack.view_of(), resolved) {
+        if skip_leading_trivia(line, in_block) is .Some(active_start) {
+            if active_start < line.len() {
+                match parse_include_directive(line[active_start..line.len()]) {
+                    .None => (),
+                    .Malformed => {
                         drop_last_str(mut st.active_stack)
-                        return .Err(.IncludeCycle { file: resolved })
-                    }
-                    if depth + 1u32 >= MAX_INCLUDE_DEPTH {
-                        drop_last_str(mut st.active_stack)
-                        return .Err(.IncludeDepthExceeded { file: resolved })
-                    }
-                    if !files.contains(resolved) {
-                        drop_last_str(mut st.active_stack)
-                        return .Err(.MissingInclude {
-                            file: path.clone(),
-                            line: line_no,
-                            target: resolved,
-                        })
-                    }
-                    let child_id: u32 = intern_file_id(mut st, resolved)
-                    match push_line_marker(mut st.out, 1u32, child_id, resolved, root_file) {
-                        .Ok(_) => (),
-                        .Err(err) => {
+                        return .Err(.BadInclude { file: path.clone(), line: line_no })
+                    },
+                    .Found { target, after_quote } => {
+                        handled = true
+                        let resolved: str = match normalize_include_path(path, target, line_no) {
+                            .Ok(r) => move r,
+                            .Err(err) => {
+                                drop_last_str(mut st.active_stack)
+                                return .Err(move err)
+                            },
+                        }
+                        if stack_contains(st.active_stack.view_of(), resolved) {
                             drop_last_str(mut st.active_stack)
-                            return .Err(move err)
-                        },
-                    }
-                    match expand_file_rec(files, resolved, root_file, depth + 1u32, mut st) {
-                        .Ok(_) => (),
-                        .Err(err) => {
+                            return .Err(.IncludeCycle { file: resolved })
+                        }
+                        if depth + 1u32 >= MAX_INCLUDE_DEPTH {
                             drop_last_str(mut st.active_stack)
-                            return .Err(move err)
-                        },
-                    }
-                    let opens_block: bool = advance_block_comment_state(
-                        line[after_quote..line.len()],
-                        false,
-                    )
-                    let resume_line: u32 = if opens_block { line_no } else { line_no + 1u32 }
-                    match push_line_marker(mut st.out, resume_line, file_id, path, root_file) {
-                        .Ok(_) => (),
-                        .Err(err) => {
+                            return .Err(.IncludeDepthExceeded { file: resolved })
+                        }
+                        if !files.contains(resolved) {
                             drop_last_str(mut st.active_stack)
-                            return .Err(move err)
-                        },
-                    }
-                    if opens_block {
-                        match push_line_checked(mut st.out, line[after_quote..line.len()], root_file) {
+                            return .Err(.MissingInclude {
+                                file: path.clone(),
+                                line: line_no,
+                                target: resolved,
+                            })
+                        }
+                        let comment_end: u64 = active_start
+                        while comment_end > 0u64 && is_hspace(line[comment_end - 1u64]) {
+                            comment_end -= 1u64
+                        }
+                        if comment_end > 0u64 {
+                            match push_line_checked(mut st.out, line[0u64..comment_end], root_file) {
+                                .Ok(_) => (),
+                                .Err(err) => {
+                                    drop_last_str(mut st.active_stack)
+                                    return .Err(move err)
+                                },
+                            }
+                        }
+                        let child_id: u32 = intern_file_id(mut st, resolved)
+                        match push_line_marker(mut st.out, 1u32, child_id, resolved, root_file) {
                             .Ok(_) => (),
                             .Err(err) => {
                                 drop_last_str(mut st.active_stack)
                                 return .Err(move err)
                             },
                         }
-                        in_block = true
-                    }
-                },
+                        match expand_file_rec(files, resolved, root_file, depth + 1u32, mut st) {
+                            .Ok(_) => (),
+                            .Err(err) => {
+                                drop_last_str(mut st.active_stack)
+                                return .Err(move err)
+                            },
+                        }
+                        let abs_after_quote: u64 = active_start + after_quote
+                        let trailing: [u8] = line[abs_after_quote..line.len()]
+                        let opens_block: bool = advance_block_comment_state(trailing, false)
+                        let resume_line: u32 = if opens_block { line_no } else { line_no + 1u32 }
+                        match push_line_marker(mut st.out, resume_line, file_id, path, root_file) {
+                            .Ok(_) => (),
+                            .Err(err) => {
+                                drop_last_str(mut st.active_stack)
+                                return .Err(move err)
+                            },
+                        }
+                        if opens_block {
+                            match push_line_checked(mut st.out, trailing, root_file) {
+                                .Ok(_) => (),
+                                .Err(err) => {
+                                    drop_last_str(mut st.active_stack)
+                                    return .Err(move err)
+                                },
+                            }
+                        }
+                        in_block = opens_block
+                    },
+                }
             }
         }
 
@@ -1019,9 +1066,10 @@ priv fn extract_bracket_values(comment: [u8]) -> Option<Vec<str>> {
     }
 }
 
-/// Finds the byte offset of the first `//` outside block comments inside `line[from..end]`, or `end`.
-priv fn find_line_comment_pos(line: [u8], from: u64, end: u64) -> u64 {
-    let in_block: bool = false
+/// Finds the byte offset of the first `//` outside block comments inside `line[from..end]`, or
+/// `end`, starting with block-comment state `start_in_block`.
+priv fn find_line_comment_pos(line: [u8], from: u64, end: u64, start_in_block: bool) -> u64 {
+    let in_block: bool = start_in_block
     let i: u64 = from
     while i + 1u64 < end {
         if in_block {
@@ -1041,6 +1089,54 @@ priv fn find_line_comment_pos(line: [u8], from: u64, end: u64) -> u64 {
         }
     }
     end
+}
+
+/// Treats C-style block comments in `raw` as ASCII whitespace (collapsing separated runs around
+/// comments to a single space) and trims surrounding ASCII whitespace.
+priv fn strip_block_comments_ws(raw: [u8]) -> str {
+    let trimmed: [u8] = std.bytes.trim_ascii(raw)
+    let n: u64 = trimmed.len()
+    let has_open: bool = false
+    let k: u64 = 0u64
+    while k + 1u64 < n {
+        if is_block_open_at(trimmed, k, n) {
+            has_open = true
+            break
+        }
+        k += 1u64
+    }
+    if !has_open {
+        return raw_to_str(trimmed)
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    let in_block: bool = false
+    let pending_space: bool = false
+    while i < n {
+        if in_block {
+            if is_block_close_at(trimmed, i, n) {
+                in_block = false
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        } else if is_block_open_at(trimmed, i, n) {
+            in_block = true
+            pending_space = true
+            i += 2u64
+        } else if is_ws(trimmed[i]) {
+            pending_space = true
+            i += 1u64
+        } else {
+            if pending_space && out.len() > 0u64 {
+                out.push_byte(32u8)
+            }
+            pending_space = false
+            out.push_byte(trimmed[i])
+            i += 1u64
+        }
+    }
+    bytes_buf_to_str(out)
 }
 
 /// Records `opt` in `out` when `opt.name` has not already been seen.
@@ -1090,10 +1186,10 @@ pub fn scan_options_into(src: str, mut out: Vec<ShaderOption>, mut seen: Map<str
                     let ne: u64 = scan_ident_end(line, ns, ln)
                     if ne > ns && (ne >= ln || line[ne] != '(') {
                         let name: str = raw_to_str(line[ns..ne])
-                        let cpos: u64 = find_line_comment_pos(line, ne, ln)
-                        let val_slice: [u8] = std.bytes.trim_ascii(line[ne..cpos])
+                        let cpos: u64 = find_line_comment_pos(line, ne, ln, false)
+                        let default_val: str = strip_block_comments_ws(line[ne..cpos])
                         let comment: [u8] = if cpos + 2u64 <= ln { line[cpos + 2u64..ln] } else { line[ln..ln] }
-                        if val_slice.len() == 0u64 {
+                        if default_val.len() == 0u64 {
                             let opt: ShaderOption = ShaderOption {
                                 name: move name,
                                 kind: .Toggle,
@@ -1108,7 +1204,7 @@ pub fn scan_options_into(src: str, mut out: Vec<ShaderOption>, mut seen: Map<str
                                     name: move name,
                                     kind: .Slider,
                                     enabled: true,
-                                    default_value: raw_to_str(val_slice),
+                                    default_value: move default_val,
                                     values: move vals,
                                 }
                                 push_unique_option(move opt, mut out, mut seen)
@@ -1176,7 +1272,7 @@ priv fn scan_const_slider_line(
     if val.len() == 0u64 {
         return
     }
-    let cpos: u64 = find_line_comment_pos(line, semi + 1u64, ln)
+    let cpos: u64 = find_line_comment_pos(line, semi + 1u64, ln, false)
     if cpos + 2u64 > ln {
         return
     }
@@ -1280,12 +1376,13 @@ pub fn scan_const_directives(src: str, mut out: ConstDirectives) {
     let raw: [u8] = src
     let n: u64 = raw.len()
     let pos: u64 = 0u64
+    let in_block: bool = false
 
     while pos < n {
         let nl: u64 = std.bytes.find_byte(raw, pos, n, 10u8)
         let line_end: u64 = if nl > pos && raw[nl - 1u64] == 13u8 { nl - 1u64 } else { nl }
         let line: [u8] = raw[pos..line_end]
-        let cpos: u64 = find_line_comment_pos(line, 0u64, line.len())
+        let cpos: u64 = find_line_comment_pos(line, 0u64, line.len(), in_block)
         let active: [u8] = line[0u64..cpos]
         let an: u64 = active.len()
         let i: u64 = 0u64
@@ -1325,6 +1422,7 @@ pub fn scan_const_directives(src: str, mut out: ConstDirectives) {
             }
         }
 
+        in_block = advance_block_comment_state(line, in_block)
         if nl >= n {
             break
         }
@@ -1435,7 +1533,7 @@ priv fn try_rewrite_define_line(
         .None => return false,
     }
     let action: OverrideAction = overrides[oidx].action
-    let cpos: u64 = find_line_comment_pos(line, ne, ln)
+    let cpos: u64 = find_line_comment_pos(line, ne, ln, false)
     let rest_after_comment: [u8] = line[cpos..ln]
 
     if indent > 0u64 {
@@ -1479,7 +1577,7 @@ priv fn try_rewrite_const_line(
     mut out: std.bytes.Bytes,
 ) -> bool {
     let ln: u64 = line.len()
-    let cpos: u64 = find_line_comment_pos(line, 0u64, ln)
+    let cpos: u64 = find_line_comment_pos(line, 0u64, ln, false)
     let p: u64 = skip_hspace(line, 0u64, cpos)
     if is_block_open_at(line, p, cpos) {
         p = skip_hspace(line, p + 2u64, cpos)
