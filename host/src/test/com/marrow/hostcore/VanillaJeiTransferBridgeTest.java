@@ -1,0 +1,1723 @@
+package com.marrow.hostcore;
+
+import com.marrow.hostcore.VanillaJeiTransferBridge.ItemIdentityResolver;
+import com.marrow.hostcore.VanillaJeiTransferBridge.JeiTransferC2s;
+import com.marrow.hostcore.VanillaJeiTransferBridge.JeiTransferC2sV2;
+import com.marrow.hostcore.VanillaJeiTransferBridge.JeiTransferResultS2c;
+import com.marrow.hostcore.VanillaJeiTransferBridge.JeiTransferStatus;
+import com.marrow.hostcore.VanillaJeiTransferBridge.MenuOps;
+import com.marrow.hostcore.VanillaJeiTransferBridge.RecipeSlot;
+import com.marrow.hostcore.VanillaJeiTransferBridge.ReflectiveHandles;
+import com.marrow.hostcore.VanillaJeiTransferBridge.ReflectiveMenuOps;
+import com.marrow.hostcore.VanillaJeiTransferBridge.ReflectiveUtilityOps;
+import com.marrow.hostcore.VanillaJeiTransferBridge.SlotRole;
+import com.marrow.hostcore.VanillaJeiTransferBridge.SlotSnapshot;
+import com.marrow.hostcore.VanillaJeiTransferBridge.TransferMode;
+import com.marrow.hostcore.VanillaJeiTransferBridge.TransferRequest;
+import com.marrow.hostcore.VanillaJeiTransferBridge.TransferResult;
+import com.marrow.hostcore.VanillaJeiTransferBridge.UtilityAction;
+import com.marrow.hostcore.VanillaJeiTransferBridge.UtilityEnvelope;
+import com.marrow.hostcore.VanillaJeiTransferBridge.UtilityOps;
+import com.marrow.hostcore.VanillaJeiTransferBridge.UtilityRequest;
+import com.marrow.hostcore.VanillaJeiTransferBridge.UtilityResult;
+import com.marrow.hostcore.VanillaJeiTransferBridge.VanillaMenuLayout;
+import com.marrow.hostcore.VanillaJeiTransferBridge.WeatherKind;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.lang.invoke.MethodHandles;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Random;
+import java.util.Set;
+
+/**
+ * Pure Java 8 test suite for {@link VanillaJeiTransferBridge}.
+ */
+public final class VanillaJeiTransferBridgeTest {
+    private static final long ITEM_OAK_PLANKS = Xxh64.hash("minecraft:oak_planks");
+    private static final long ITEM_SPRUCE_PLANKS = Xxh64.hash("minecraft:spruce_planks");
+    private static final long ITEM_STICK = Xxh64.hash("minecraft:stick");
+    private static final long ITEM_DIRT = Xxh64.hash("minecraft:dirt");
+    private static final long ITEM_COBBLE = Xxh64.hash("minecraft:cobblestone");
+    private static final long ITEM_IRON_ORE = Xxh64.hash("minecraft:raw_iron");
+    private static final long ITEM_COAL = Xxh64.hash("minecraft:coal");
+    private static final long ITEM_DIAMOND = Xxh64.hash("minecraft:diamond");
+    private static final long ITEM_BUCKET = Xxh64.hash("minecraft:bucket");
+    private static final long ITEM_PEARL = Xxh64.hash("minecraft:ender_pearl");
+    private static final long ITEM_SUGAR = Xxh64.hash("minecraft:sugar");
+    private static final long ITEM_POTION = Xxh64.hash("minecraft:potion");
+    private static final long ITEM_NETHER_WART = Xxh64.hash("minecraft:nether_wart");
+    private static final long ITEM_BLAZE = Xxh64.hash("minecraft:blaze_powder");
+    private static final long ITEM_STONE = Xxh64.hash("minecraft:stone");
+    private static final long ITEM_TEMPLATE = Xxh64.hash("minecraft:netherite_upgrade_smithing_template");
+    private static final long ITEM_NETHERITE = Xxh64.hash("minecraft:netherite_ingot");
+    private static final long ITEM_SWORD = Xxh64.hash("minecraft:diamond_sword");
+    private static final long ITEM_BOOK = Xxh64.hash("minecraft:enchanted_book");
+    private static final long ITEM_WHEAT = Xxh64.hash("minecraft:wheat");
+    private static final long ITEM_OVERSTACK = Xxh64.hash("minecraft:custom_stack_99");
+
+    private static int passed;
+    private static int failed;
+
+    private VanillaJeiTransferBridgeTest() {}
+
+    public static void main(String[] args) throws Exception {
+        run("menuClassificationAndLayouts", new TestBody() {
+            @Override public void run() throws Exception { testMenuClassificationAndLayouts(); }
+        });
+        run("wireCodecByteExactAndRoundTrip", new TestBody() {
+            @Override public void run() { testWireCodecByteExactAndRoundTrip(); }
+        });
+        run("wireCodecRejections", new TestBody() {
+            @Override public void run() { testWireCodecRejections(); }
+        });
+        run("utilityWireCodecJut1AndJup1", new TestBody() {
+            @Override public void run() { testUtilityWireCodecJut1AndJup1(); }
+        });
+        run("gridTooLargeZeroMutation", new TestBody() {
+            @Override public void run() { testGridTooLargeZeroMutation(); }
+        });
+        run("twoByTwoIntoThreeByThreeAndClear", new TestBody() {
+            @Override public void run() { testTwoByTwoIntoThreeByThreeAndClear(); }
+        });
+        run("fullInventoryRollbackZeroVoid", new TestBody() {
+            @Override public void run() { testFullInventoryRollbackZeroVoid(); }
+        });
+        run("craftModesAndMaxStackCaps", new TestBody() {
+            @Override public void run() { testCraftModesAndMaxStackCaps(); }
+        });
+        run("missingMaskAndPartialGhost", new TestBody() {
+            @Override public void run() { testMissingMaskAndPartialGhost(); }
+        });
+        run("fillGhostPattern", new TestBody() {
+            @Override public void run() { testFillGhostPattern(); }
+        });
+        run("exactBeforeTagAndMetaIsolation", new TestBody() {
+            @Override public void run() { testExactBeforeTagAndMetaIsolation(); }
+        });
+        run("validationReachRevisionAndTargetGuards", new TestBody() {
+            @Override public void run() { testValidationReachRevisionAndTargetGuards(); }
+        });
+        run("commitFailureRollback", new TestBody() {
+            @Override public void run() { testCommitFailureRollback(); }
+        });
+        run("massConservationAllMenuTypes", new TestBody() {
+            @Override public void run() { testMassConservationAllMenuTypes(); }
+        });
+        run("randomizedConservationFuzz", new TestBody() {
+            @Override public void run() { testRandomizedConservationFuzz(); }
+        });
+        run("utilityOpAndCreativeGates", new TestBody() {
+            @Override public void run() { testUtilityOpAndCreativeGates(); }
+        });
+        run("reflectiveModernAdapter", new TestBody() {
+            @Override public void run() throws Exception { testReflectiveModernAdapter(); }
+        });
+        run("reflectiveLegacy17Adapter", new TestBody() {
+            @Override public void run() throws Exception { testReflectiveLegacy17Adapter(); }
+        });
+
+        System.out.println("[VanillaJeiTransferBridgeTest] passed=" + passed + " failed=" + failed
+            + " java=" + System.getProperty("java.version"));
+        if (failed != 0) {
+            throw new AssertionError("VanillaJeiTransferBridgeTest had " + failed + " failure(s)");
+        }
+    }
+
+    private interface TestBody {
+        void run() throws Exception;
+    }
+
+    private static void run(String name, TestBody body) {
+        try {
+            body.run();
+            passed++;
+        } catch (Throwable t) {
+            failed++;
+            System.err.println("[FAIL] " + name + ": " + t);
+            t.printStackTrace(System.err);
+        }
+    }
+
+    private static void check(boolean cond, String msg) {
+        if (!cond) {
+            throw new AssertionError(msg);
+        }
+    }
+
+    private static void checkEq(long expected, long actual, String msg) {
+        if (expected != actual) {
+            throw new AssertionError(msg + ": expected=" + expected + " actual=" + actual);
+        }
+    }
+
+    private static void checkEq(Object expected, Object actual, String msg) {
+        if (!Objects.equals(expected, actual)) {
+            throw new AssertionError(msg + ": expected=" + expected + " actual=" + actual);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 1. Menu classification and layout geometry
+    // -----------------------------------------------------------------------
+
+    public static class SynthCraftingMenu {}
+    public static final class SynthCraftingSub extends SynthCraftingMenu {}
+    public static final class SynthLegacyWorkbench {}
+    public static final class SynthUnknownMenu {}
+
+    private static void testMenuClassificationAndLayouts() throws Exception {
+        SymbolTable id26 = SymbolTable.identity(SymbolTable.MC_26_1_2);
+
+        checkEq(VanillaMenuLayout.CRAFTING, VanillaMenuLayout.classifyInternalName("net/minecraft/world/inventory/CraftingMenu", id26), "26 CraftingMenu");
+        checkEq(VanillaMenuLayout.INVENTORY, VanillaMenuLayout.classifyInternalName("net.minecraft.world.inventory.InventoryMenu", id26), "26 InventoryMenu");
+        checkEq(VanillaMenuLayout.FURNACE, VanillaMenuLayout.classifyInternalName("net/minecraft/world/inventory/FurnaceMenu", id26), "26 FurnaceMenu");
+        checkEq(VanillaMenuLayout.BLAST_FURNACE, VanillaMenuLayout.classifyInternalName("net/minecraft/world/inventory/BlastFurnaceMenu", id26), "26 BlastFurnaceMenu");
+        checkEq(VanillaMenuLayout.SMOKER, VanillaMenuLayout.classifyInternalName("net/minecraft/world/inventory/SmokerMenu", id26), "26 SmokerMenu");
+        checkEq(VanillaMenuLayout.BREWING_STAND, VanillaMenuLayout.classifyInternalName("net/minecraft/world/inventory/BrewingStandMenu", id26), "26 BrewingStandMenu");
+        checkEq(VanillaMenuLayout.STONECUTTER, VanillaMenuLayout.classifyInternalName("net/minecraft/world/inventory/StonecutterMenu", id26), "26 StonecutterMenu");
+        checkEq(VanillaMenuLayout.SMITHING, VanillaMenuLayout.classifyInternalName("net/minecraft/world/inventory/SmithingMenu", id26), "26 SmithingMenu");
+        checkEq(VanillaMenuLayout.ANVIL, VanillaMenuLayout.classifyInternalName("net/minecraft/world/inventory/AnvilMenu", id26), "26 AnvilMenu");
+        checkEq(VanillaMenuLayout.GRINDSTONE, VanillaMenuLayout.classifyInternalName("net/minecraft/world/inventory/GrindstoneMenu", id26), "26 GrindstoneMenu");
+
+        // Legacy 1.7.10 canonical names (including null SymbolTable fallback).
+        checkEq(VanillaMenuLayout.CRAFTING, VanillaMenuLayout.classifyInternalName("net/minecraft/inventory/ContainerWorkbench", null), "1.7 ContainerWorkbench");
+        checkEq(VanillaMenuLayout.INVENTORY, VanillaMenuLayout.classifyInternalName("net/minecraft/inventory/ContainerPlayer", null), "1.7 ContainerPlayer");
+        checkEq(VanillaMenuLayout.FURNACE, VanillaMenuLayout.classifyInternalName("net/minecraft/inventory/ContainerFurnace", null), "1.7 ContainerFurnace");
+        checkEq(VanillaMenuLayout.BREWING_STAND, VanillaMenuLayout.classifyInternalName("net/minecraft/inventory/ContainerBrewingStand", null), "1.7 ContainerBrewingStand");
+        checkEq(VanillaMenuLayout.ANVIL, VanillaMenuLayout.classifyInternalName("net/minecraft/inventory/ContainerRepair", null), "1.7 ContainerRepair");
+        checkEq(null, VanillaMenuLayout.classifyInternalName("net/minecraft/world/inventory/ChestMenu", id26), "unknown ChestMenu");
+        checkEq(null, VanillaMenuLayout.classify(null, id26), "null menu");
+
+        // Synthetic mapped SymbolTable (no hardcoded obfuscated literals).
+        String mappedCraft = SynthCraftingMenu.class.getName().replace('.', '/');
+        String mappedWb17 = SynthLegacyWorkbench.class.getName().replace('.', '/');
+        SymbolTable sym21 = SymbolTable.parse(buildMvmap(SymbolTable.MC_1_21_1, Arrays.asList(
+            clsEntry("net/minecraft/world/inventory/CraftingMenu", mappedCraft)
+        )));
+        checkEq(VanillaMenuLayout.CRAFTING, VanillaMenuLayout.classify(new SynthCraftingMenu(), sym21), "mapped 1.21 CraftingMenu");
+        checkEq(VanillaMenuLayout.CRAFTING, VanillaMenuLayout.classify(new SynthCraftingSub(), sym21), "mapped subclass");
+        checkEq(null, VanillaMenuLayout.classify(new SynthUnknownMenu(), sym21), "unmapped class");
+
+        SymbolTable sym17 = SymbolTable.parse(buildMvmap(SymbolTable.MC_1_7_10, Arrays.asList(
+            clsEntry("net/minecraft/inventory/ContainerWorkbench", mappedWb17)
+        )));
+        checkEq(VanillaMenuLayout.CRAFTING, VanillaMenuLayout.classify(new SynthLegacyWorkbench(), sym17), "mapped 1.7 workbench");
+
+        // Verify exact slot ranges and disjointness across all 10 layouts.
+        checkLayout(VanillaMenuLayout.CRAFTING, 0, new int[] {1, 2, 3, 4, 5, 6, 7, 8, 9}, 3, 3, 10, 45);
+        checkLayout(VanillaMenuLayout.INVENTORY, 0, new int[] {1, 2, 3, 4}, 2, 2, 9, 44);
+        checkLayout(VanillaMenuLayout.FURNACE, 2, new int[] {0, 1}, 0, 0, 3, 38);
+        checkLayout(VanillaMenuLayout.BLAST_FURNACE, 2, new int[] {0, 1}, 0, 0, 3, 38);
+        checkLayout(VanillaMenuLayout.SMOKER, 2, new int[] {0, 1}, 0, 0, 3, 38);
+        checkLayout(VanillaMenuLayout.BREWING_STAND, -1, new int[] {0, 1, 2, 3, 4}, 0, 0, 5, 40);
+        checkLayout(VanillaMenuLayout.STONECUTTER, 1, new int[] {0}, 0, 0, 2, 37);
+        checkLayout(VanillaMenuLayout.SMITHING, 3, new int[] {0, 1, 2}, 0, 0, 4, 39);
+        checkLayout(VanillaMenuLayout.ANVIL, 2, new int[] {0, 1}, 0, 0, 3, 38);
+        checkLayout(VanillaMenuLayout.GRINDSTONE, 2, new int[] {0, 1}, 0, 0, 3, 38);
+
+        checkEq(SlotRole.BOTTLE, VanillaMenuLayout.BREWING_STAND.slotRole(0), "brew bottle 0");
+        checkEq(SlotRole.INGREDIENT, VanillaMenuLayout.BREWING_STAND.slotRole(3), "brew ingredient");
+        checkEq(SlotRole.BLAZE_POWDER, VanillaMenuLayout.BREWING_STAND.slotRole(4), "brew blaze");
+        checkEq(SlotRole.FUEL, VanillaMenuLayout.FURNACE.slotRole(1), "furnace fuel");
+        checkEq(SlotRole.TEMPLATE, VanillaMenuLayout.SMITHING.slotRole(0), "smithing template");
+        checkEq(SlotRole.PLAYER_MAIN, VanillaMenuLayout.CRAFTING.slotRole(10), "craft main start");
+        checkEq(SlotRole.PLAYER_HOTBAR, VanillaMenuLayout.CRAFTING.slotRole(37), "craft hotbar start");
+        checkEq(SlotRole.OTHER, VanillaMenuLayout.INVENTORY.slotRole(5), "inv armor slot");
+    }
+
+    private static void checkLayout(
+        VanillaMenuLayout l, int res, int[] inputs, int gw, int gh, int pStart, int pEnd
+    ) {
+        checkEq(res, l.resultSlot(), l + " result");
+        check(Arrays.equals(inputs, l.inputSlots()), l + " inputs");
+        checkEq(gw, l.gridWidth(), l + " gridW");
+        checkEq(gh, l.gridHeight(), l + " gridH");
+        checkEq(pStart, l.playerInvStart(), l + " invStart");
+        checkEq(pEnd, l.playerInvEnd(), l + " invEnd");
+        checkEq(36, pEnd - pStart + 1, l + " 36 player inv slots");
+        Set<Integer> seen = new HashSet<Integer>();
+        if (res >= 0) {
+            check(seen.add(res), l + " res unique");
+            check(res < l.minSlotCount(), l + " res in bounds");
+        }
+        for (int s : inputs) {
+            check(seen.add(s), l + " input unique " + s);
+            check(s < l.minSlotCount(), l + " input in bounds " + s);
+        }
+        for (int p = pStart; p <= pEnd; p++) {
+            check(seen.add(p), l + " player unique " + p);
+            check(p < l.minSlotCount(), l + " player in bounds " + p);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 2. Wire codecs (screen_session.blood byte-exact verification)
+    // -----------------------------------------------------------------------
+
+    private static void testWireCodecByteExactAndRoundTrip() {
+        checkEq(7, VanillaJeiTransferBridge.PKT_JEI_TRANSFER_C2S, "v1 opcode");
+        checkEq(10, VanillaJeiTransferBridge.PKT_JEI_TRANSFER_RESULT_S2C, "s2c opcode");
+        checkEq(11, VanillaJeiTransferBridge.PKT_JEI_TRANSFER_V2_C2S, "v2 opcode");
+        checkEq(22, VanillaJeiTransferBridge.JEI_TRANSFER_V1_C2S_BYTES, "v1 bytes");
+        checkEq(30, VanillaJeiTransferBridge.JEI_TRANSFER_V2_C2S_BYTES, "v2 bytes");
+        checkEq(48, VanillaJeiTransferBridge.JEI_TRANSFER_RESULT_S2C_BYTES, "s2c bytes");
+
+        // Exact byte vector check for JeiTransferC2sV2 (30 B).
+        JeiTransferC2sV2 v2 = new JeiTransferC2sV2(
+            0x0102030405060708L,
+            0x11223344,
+            0x55667788,
+            0x99AABBCC,
+            0xFEDCBA9876543210L,
+            TransferMode.CRAFT_ALL,
+            true
+        );
+        byte[] expectedV2 = new byte[] {
+            0x0B,                                                       // [0] opcode 11
+            0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01,             // [1..8] player_entity_id LE
+            0x44, 0x33, 0x22, 0x11,                                     // [9..12] screen_id LE
+            (byte) 0x88, 0x77, 0x66, 0x55,                              // [13..16] screen_rev LE
+            (byte) 0xCC, (byte) 0xBB, (byte) 0xAA, (byte) 0x99,         // [17..20] recipe_id LE
+            0x10, 0x32, 0x54, 0x76, (byte) 0x98, (byte) 0xBA, (byte) 0xDC, (byte) 0xFE, // [21..28] category_hash LE
+            0x06                                                        // [29] flags: CraftAll(2) | PartialGhost(4)
+        };
+        byte[] rawV2 = v2.encode();
+        check(Arrays.equals(expectedV2, rawV2), "JeiTransferC2sV2 exact wire bytes");
+        checkEq(v2, JeiTransferC2sV2.decode(rawV2), "JeiTransferC2sV2 decode");
+        checkEq(v2, JeiTransferC2sV2.decodeCompat(rawV2), "JeiTransferC2sV2 decodeCompat");
+
+        // Exact byte vector check for JeiTransferResultS2c (48 B).
+        JeiTransferResultS2c s2c = new JeiTransferResultS2c(
+            0x0102030405060708L,
+            42,
+            100,
+            12345,
+            JeiTransferStatus.PARTIAL_GHOST,
+            TransferMode.CRAFT_STACK,
+            true,
+            0x01020304,
+            0x05060708,
+            0x8000000100020001L,
+            0x8000000000020000L,
+            255
+        );
+        byte[] rawS2c = s2c.encode();
+        checkEq(48, rawS2c.length, "s2c len");
+        checkEq(10, rawS2c[0] & 0xFF, "s2c[0] opcode");
+        checkEq(0x08, rawS2c[1] & 0xFF, "s2c[1] pid lsb");
+        checkEq(0x01, rawS2c[8] & 0xFF, "s2c[8] pid msb");
+        checkEq(42, Xxh64.le32(rawS2c, 9), "s2c[9..12] screen_id");
+        checkEq(100, Xxh64.le32(rawS2c, 13), "s2c[13..16] screen_rev");
+        checkEq(12345, Xxh64.le32(rawS2c, 17), "s2c[17..20] recipe_id");
+        checkEq(9, rawS2c[21] & 0xFF, "s2c[21] status PartialGhost=9");
+        checkEq(0x05, rawS2c[22] & 0xFF, "s2c[22] flags CraftStack(1)|Changed(4)=5");
+        checkEq(255, rawS2c[23] & 0xFF, "s2c[23] missing_count=255");
+        checkEq(0x01020304, Xxh64.le32(rawS2c, 24), "s2c[24..27] craft_count");
+        checkEq(0x05060708, Xxh64.le32(rawS2c, 28), "s2c[28..31] dirty_count");
+        checkEq(0x8000000100020001L, Xxh64.le64(rawS2c, 32), "s2c[32..39] missing_mask");
+        checkEq(0x8000000000020000L, Xxh64.le64(rawS2c, 40), "s2c[40..47] ghost_mask");
+        checkEq(s2c, JeiTransferResultS2c.decode(rawS2c), "s2c round-trip");
+
+        // Legacy v1 promote/project and decodeCompat.
+        JeiTransferC2s v1Max = new JeiTransferC2s(7L, 3, 5, 88, true);
+        byte[] rawV1 = v1Max.encode();
+        checkEq(22, rawV1.length, "v1 len");
+        checkEq(7, rawV1[0] & 0xFF, "v1 opcode");
+        checkEq(1, rawV1[21] & 0xFF, "v1 max flag");
+        checkEq(v1Max, JeiTransferC2s.decode(rawV1), "v1 round-trip");
+        JeiTransferC2sV2 promoted = JeiTransferC2sV2.decodeCompat(rawV1);
+        checkEq(TransferMode.CRAFT_STACK, promoted.mode, "v1 max -> CraftStack");
+        checkEq(0L, promoted.categoryHash, "v1 catHash=0");
+        check(!promoted.allowPartialGhost, "v1 partialGhost=false");
+        checkEq(v1Max, promoted.toV1(), "v2 -> v1 projection");
+
+        JeiTransferC2s v1One = new JeiTransferC2s(7L, 3, 5, 88, false);
+        checkEq(TransferMode.CRAFT_ONE, JeiTransferC2sV2.decodeCompat(v1One.encode()).mode, "v1 one -> CraftOne");
+        check(!new JeiTransferC2sV2(1, 2, 3, 4, 5, TransferMode.FILL_GHOST_PATTERN, false).toV1().maxTransfer,
+            "FillGhostPattern is not max");
+
+        // Full matrix of all 4 TransferModes x 10 JeiTransferStatuses with non-zero slice offset.
+        byte[] framed = new byte[5 + 30 + 48 + 3];
+        for (TransferMode m : TransferMode.values()) {
+            for (JeiTransferStatus st : JeiTransferStatus.values()) {
+                JeiTransferC2sV2 c = new JeiTransferC2sV2(-1L ^ m.code(), m.code(), st.code(), 9, 0xCAFEBABEL, m, (st.code() & 1) == 1);
+                c.encode(framed, 5);
+                checkEq(c, JeiTransferC2sV2.decode(framed, 5, 30), "matrix c2s " + m + "/" + st);
+                JeiTransferResultS2c r = new JeiTransferResultS2c(
+                    c.playerEntityId, c.screenId, c.screenRev + 1, c.recipeId,
+                    st, m, st == JeiTransferStatus.OK, 12, 3, 1L << 63, 1L << 0, st.code());
+                r.encode(framed, 35);
+                checkEq(r, JeiTransferResultS2c.decode(framed, 35, 48), "matrix s2c " + m + "/" + st);
+            }
+        }
+    }
+
+    private static void testWireCodecRejections() {
+        byte[] v1 = new JeiTransferC2s(1, 2, 3, 4, true).encode();
+        byte[] v2 = new JeiTransferC2sV2(1, 2, 3, 4, 5, TransferMode.CRAFT_ONE, false).encode();
+        byte[] s2c = new JeiTransferResultS2c(1, 2, 3, 4, JeiTransferStatus.OK, TransferMode.CRAFT_ONE, false, 0, 0, 0, 0, 0).encode();
+
+        expectIAE("v1 truncated", () -> JeiTransferC2s.decode(Arrays.copyOf(v1, 21)));
+        expectIAE("v1 trailing", () -> JeiTransferC2s.decode(Arrays.copyOf(v1, 23)));
+        expectIAE("v2 truncated", () -> JeiTransferC2sV2.decode(Arrays.copyOf(v2, 29)));
+        expectIAE("v2 trailing", () -> JeiTransferC2sV2.decode(Arrays.copyOf(v2, 31)));
+        expectIAE("s2c truncated", () -> JeiTransferResultS2c.decode(Arrays.copyOf(s2c, 47)));
+        expectIAE("s2c trailing", () -> JeiTransferResultS2c.decode(Arrays.copyOf(s2c, 49)));
+
+        // Reserved flags.
+        for (int bit = 1; bit < 8; bit++) {
+            final byte[] bad = v1.clone();
+            bad[21] = (byte) (1 << bit);
+            expectIAE("v1 reserved bit " + bit, () -> JeiTransferC2s.decode(bad));
+        }
+        for (int bit = 3; bit < 8; bit++) {
+            final byte[] bad2 = v2.clone();
+            bad2[29] = (byte) (1 << bit);
+            expectIAE("v2 reserved bit " + bit, () -> JeiTransferC2sV2.decode(bad2));
+            final byte[] badS = s2c.clone();
+            badS[22] = (byte) (1 << bit);
+            expectIAE("s2c reserved bit " + bit, () -> JeiTransferResultS2c.decode(badS));
+        }
+
+        // Invalid status tag and wrong opcodes.
+        byte[] badStatus = s2c.clone();
+        badStatus[21] = 10;
+        expectIAE("s2c status=10", () -> JeiTransferResultS2c.decode(badStatus));
+        byte[] badOp = v2.clone();
+        badOp[0] = 9;
+        expectIAE("v2 wrong op", () -> JeiTransferC2sV2.decodeCompat(badOp));
+        expectIAE("missingCount 256", () -> new JeiTransferResultS2c(1, 2, 3, 4, JeiTransferStatus.OK, TransferMode.CRAFT_ONE, false, 0, 0, 0, 0, 256));
+        expectIAE("missingCount -1", () -> new JeiTransferResultS2c(1, 2, 3, 4, JeiTransferStatus.OK, TransferMode.CRAFT_ONE, false, 0, 0, 0, 0, -1));
+    }
+
+    private static void testUtilityWireCodecJut1AndJup1() {
+        byte[] jut = new byte[24];
+        Xxh64.putLe32(jut, 0, VanillaJeiTransferBridge.UTILITY_MAGIC);
+        jut[4] = 1;
+        jut[5] = 0;
+        jut[6] = 12; // GiveItem
+        putLe64(jut, 8, ITEM_DIAMOND);
+        putLe64(jut, 16, 16L);
+        UtilityRequest req = UtilityRequest.decodeJut1(jut, 0, 24);
+        checkEq(UtilityAction.GIVE_ITEM, req.action, "jut1 action");
+        checkEq(ITEM_DIAMOND, req.itemHash, "jut1 itemHash");
+        checkEq(16, req.count, "jut1 count");
+
+        byte[] jup = new byte[36];
+        Xxh64.putLe32(jup, 0, VanillaJeiTransferBridge.UTILITY_PKT_MAGIC);
+        jup[4] = 1;
+        Xxh64.putLe32(jup, 8, 77);
+        System.arraycopy(jut, 0, jup, 12, 24);
+        UtilityEnvelope env = UtilityEnvelope.decode(jup, 0, 36);
+        checkEq(77, env.seq, "jup1 seq");
+        checkEq(UtilityAction.GIVE_ITEM, env.request.action, "jup1 action");
+
+        byte[] badJup = jup.clone();
+        badJup[6] = 1; // reserved non-zero
+        expectIAE("jup1 reserved", () -> UtilityEnvelope.decode(badJup, 0, 36));
+        byte[] badGive = jut.clone();
+        putLe64(badGive, 16, VanillaJeiTransferBridge.MAX_GIVE_COUNT + 1L);
+        expectIAE("jut1 give overflow", () -> UtilityRequest.decodeJut1(badGive, 0, 24));
+    }
+
+    // -----------------------------------------------------------------------
+    // 3. Transfer engine tests
+    // -----------------------------------------------------------------------
+
+    private static void testGridTooLargeZeroMutation() {
+        FakeMenuOps ops = new FakeMenuOps(46, 5);
+        ops.set(1, SlotSnapshot.of(ITEM_DIRT, 3, 64));
+        ops.set(9, SlotSnapshot.of(ITEM_OAK_PLANKS, 64, 64));
+        SlotSnapshot[] before = ops.snapshotAll();
+
+        RecipeSlot[] chest3x3 = chestRecipe(ITEM_OAK_PLANKS);
+        TransferResult res = VanillaJeiTransferBridge.executeTransfer(
+            ops, VanillaMenuLayout.INVENTORY,
+            TransferRequest.of(10, TransferMode.CRAFT_ONE, 3, 3, false),
+            chest3x3);
+        checkEq(JeiTransferStatus.TOO_LARGE_FOR_GRID, res.status, "3x3 into 2x2 status");
+        check(!res.changed, "no change");
+        checkEq(0, ops.writeCalls, "zero writes");
+        checkEq(0, ops.readCalls, "zero reads (dimension check runs first)");
+        checkEq(0, ops.broadcastCalls, "zero broadcasts");
+        checkSnapshotsEqual(before, ops.snapshotAll(), "slots untouched");
+
+        // 3x1 bread and 1x3 vertical into 2x2.
+        RecipeSlot[] bread3x1 = new RecipeSlot[] {
+            RecipeSlot.exact(0, ITEM_WHEAT, 1),
+            RecipeSlot.exact(1, ITEM_WHEAT, 1),
+            RecipeSlot.exact(2, ITEM_WHEAT, 1)
+        };
+        checkEq(JeiTransferStatus.TOO_LARGE_FOR_GRID,
+            VanillaJeiTransferBridge.executeTransfer(ops, VanillaMenuLayout.INVENTORY,
+                TransferRequest.of(11, TransferMode.CRAFT_ONE, 3, 1, false), bread3x1).status,
+            "3x1 into 2x2");
+        checkEq(JeiTransferStatus.TOO_LARGE_FOR_GRID,
+            VanillaJeiTransferBridge.executeTransfer(ops, VanillaMenuLayout.INVENTORY,
+                TransferRequest.of(12, TransferMode.CRAFT_ONE, 1, 3, false), bread3x1).status,
+            "1x3 into 2x2");
+        // Unspecified dims but localIndex=8 active.
+        checkEq(JeiTransferStatus.TOO_LARGE_FOR_GRID,
+            VanillaJeiTransferBridge.executeTransfer(ops, VanillaMenuLayout.INVENTORY,
+                TransferRequest.of(13, TransferMode.CRAFT_ONE, 0, 0, false),
+                new RecipeSlot[] { RecipeSlot.exact(8, ITEM_OAK_PLANKS, 1) }).status,
+            "localIndex 8 into 2x2");
+        checkEq(0, ops.writeCalls, "still zero writes");
+    }
+
+    private static void testTwoByTwoIntoThreeByThreeAndClear() {
+        FakeMenuOps ops = new FakeMenuOps(46, 1);
+        ops.set(9, SlotSnapshot.of(ITEM_DIRT, 5, 64)); // stray item outside 2x2 top-left
+        ops.set(10, SlotSnapshot.of(ITEM_OAK_PLANKS, 10, 64));
+        Map<String, Long> massBefore = ops.massMap();
+
+        RecipeSlot[] table2x2 = new RecipeSlot[] {
+            RecipeSlot.exact(0, ITEM_OAK_PLANKS, 1),
+            RecipeSlot.exact(1, ITEM_OAK_PLANKS, 1),
+            RecipeSlot.exact(2, ITEM_OAK_PLANKS, 1),
+            RecipeSlot.exact(3, ITEM_OAK_PLANKS, 1)
+        };
+        TransferResult res = VanillaJeiTransferBridge.executeTransfer(
+            ops, VanillaMenuLayout.CRAFTING,
+            TransferRequest.of(20, TransferMode.CRAFT_ONE, 2, 2, false),
+            table2x2);
+        checkEq(JeiTransferStatus.OK, res.status, "2x2 into 3x3");
+        checkEq(1, res.craftCount, "craftCount=1");
+        checkEq(1, ops.broadcastCalls, "broadcast called once");
+        checkEq(1, ops.readSlot(1).count, "slot (0,0)=1");
+        checkEq(1, ops.readSlot(2).count, "slot (0,1)=2");
+        check(ops.readSlot(3).isEmpty(), "slot (0,2)=3 empty");
+        checkEq(1, ops.readSlot(4).count, "slot (1,0)=4");
+        checkEq(1, ops.readSlot(5).count, "slot (1,1)=5");
+        check(ops.readSlot(9).isEmpty(), "stray slot 9 cleared");
+        checkEq(6, ops.readSlot(10).count, "remaining planks=6");
+        checkEq(ITEM_DIRT, ops.readSlot(11).itemHash, "dirt returned to player inv");
+        checkEq(5, ops.readSlot(11).count, "dirt count=5");
+        checkEq(massBefore, ops.massMap(), "mass conserved");
+    }
+
+    private static void testFullInventoryRollbackZeroVoid() {
+        FakeMenuOps ops = new FakeMenuOps(46, 2);
+        ops.set(1, SlotSnapshot.of(ITEM_DIRT, 12, 64)); // incompatible
+        for (int p = 10; p <= 45; p++) {
+            ops.set(p, SlotSnapshot.of(ITEM_COBBLE, 64, 64));
+        }
+        SlotSnapshot[] before = ops.snapshotAll();
+        Map<String, Long> massBefore = ops.massMap();
+
+        TransferResult res = VanillaJeiTransferBridge.executeTransfer(
+            ops, VanillaMenuLayout.CRAFTING,
+            TransferRequest.of(30, TransferMode.CRAFT_ONE, 2, 2, false),
+            new RecipeSlot[] { RecipeSlot.exact(0, ITEM_OAK_PLANKS, 1) });
+        checkEq(JeiTransferStatus.INVENTORY_FULL, res.status, "full inv -> INVENTORY_FULL");
+        check(!res.changed, "no change");
+        checkEq(0, ops.writeCalls, "zero writes on full inv");
+        checkEq(0, ops.broadcastCalls, "zero broadcasts on full inv");
+        checkSnapshotsEqual(before, ops.snapshotAll(), "slots untouched");
+        checkEq(massBefore, ops.massMap(), "mass conserved");
+
+        // Now free 7 space in main (slot 12: 57 dirt) and 5 space in hotbar (slot 40: 59 dirt) -> fits 12 dirt!
+        ops.set(12, SlotSnapshot.of(ITEM_DIRT, 57, 64));
+        ops.set(40, SlotSnapshot.of(ITEM_DIRT, 59, 64));
+        ops.set(15, SlotSnapshot.of(ITEM_OAK_PLANKS, 4, 64));
+        Map<String, Long> massBefore2 = ops.massMap();
+        TransferResult res2 = VanillaJeiTransferBridge.executeTransfer(
+            ops, VanillaMenuLayout.CRAFTING,
+            TransferRequest.of(31, TransferMode.CRAFT_ONE, 1, 1, false),
+            new RecipeSlot[] { RecipeSlot.exact(0, ITEM_OAK_PLANKS, 1) });
+        checkEq(JeiTransferStatus.OK, res2.status, "split merge fits dirt");
+        checkEq(64, ops.readSlot(12).count, "main partial topped to 64");
+        checkEq(64, ops.readSlot(40).count, "hotbar partial topped to 64");
+        checkEq(ITEM_OAK_PLANKS, ops.readSlot(1).itemHash, "planks placed");
+        checkEq(1, ops.readSlot(1).count, "planks count 1");
+        checkEq(massBefore2, ops.massMap(), "mass conserved after split merge");
+    }
+
+    private static void testCraftModesAndMaxStackCaps() {
+        // 1. CraftOne single and repeated click (0 -> 1 -> 2 -> NO_CHANGE).
+        FakeMenuOps ops = new FakeMenuOps(46, 0);
+        ops.set(10, SlotSnapshot.of(ITEM_OAK_PLANKS, 2, 64));
+        RecipeSlot[] onePlank = new RecipeSlot[] { RecipeSlot.exact(0, ITEM_OAK_PLANKS, 1) };
+        TransferResult r1 = VanillaJeiTransferBridge.executeTransfer(
+            ops, VanillaMenuLayout.CRAFTING, TransferRequest.of(1, TransferMode.CRAFT_ONE, 1, 1, false), onePlank);
+        checkEq(JeiTransferStatus.OK, r1.status, "first CraftOne");
+        checkEq(1, r1.craftCount, "craftCount=1");
+        TransferResult r2 = VanillaJeiTransferBridge.executeTransfer(
+            ops, VanillaMenuLayout.CRAFTING, TransferRequest.of(1, TransferMode.CRAFT_ONE, 1, 1, false), onePlank);
+        checkEq(JeiTransferStatus.OK, r2.status, "second CraftOne");
+        checkEq(2, r2.craftCount, "craftCount=2");
+        TransferResult r3 = VanillaJeiTransferBridge.executeTransfer(
+            ops, VanillaMenuLayout.CRAFTING, TransferRequest.of(1, TransferMode.CRAFT_ONE, 1, 1, false), onePlank);
+        checkEq(JeiTransferStatus.NO_CHANGE, r3.status, "third CraftOne NO_CHANGE");
+        checkEq(2, ops.broadcastCalls, "broadcast only on real changes");
+
+        // 2. maxStack = 1 (bucket) + maxStack = 64 (sugar) -> CraftAll clamps to 1.
+        FakeMenuOps ops1 = new FakeMenuOps(46, 0);
+        ops1.set(10, SlotSnapshot.of(ITEM_BUCKET, 1, 1));
+        ops1.set(11, SlotSnapshot.of(ITEM_BUCKET, 1, 1));
+        ops1.set(12, SlotSnapshot.of(ITEM_BUCKET, 1, 1));
+        ops1.set(13, SlotSnapshot.of(ITEM_SUGAR, 64, 64));
+        Map<String, Long> m1 = ops1.massMap();
+        RecipeSlot[] bucketSugar = new RecipeSlot[] {
+            RecipeSlot.exact(0, ITEM_BUCKET, 1),
+            RecipeSlot.exact(1, ITEM_SUGAR, 1)
+        };
+        TransferResult rm1 = VanillaJeiTransferBridge.executeTransfer(
+            ops1, VanillaMenuLayout.CRAFTING, TransferRequest.of(2, TransferMode.CRAFT_ALL, 2, 1, false), bucketSugar);
+        checkEq(JeiTransferStatus.OK, rm1.status, "maxStack=1");
+        checkEq(1, rm1.craftCount, "capped at 1");
+        checkEq(1, ops1.readSlot(1).count, "1 bucket");
+        checkEq(1, ops1.readSlot(2).count, "1 sugar");
+        checkEq(m1, ops1.massMap(), "mass conserved maxStack=1");
+
+        // 3. maxStack = 16 (ender pearl) + maxStack = 64 (blaze) -> CraftStack clamps to 16.
+        FakeMenuOps ops16 = new FakeMenuOps(46, 0);
+        ops16.set(10, SlotSnapshot.of(ITEM_PEARL, 16, 16));
+        ops16.set(11, SlotSnapshot.of(ITEM_PEARL, 16, 16));
+        ops16.set(12, SlotSnapshot.of(ITEM_BLAZE, 64, 64));
+        Map<String, Long> m16 = ops16.massMap();
+        RecipeSlot[] eye = new RecipeSlot[] {
+            RecipeSlot.exact(0, ITEM_PEARL, 1),
+            RecipeSlot.exact(1, ITEM_BLAZE, 1)
+        };
+        TransferResult rm16 = VanillaJeiTransferBridge.executeTransfer(
+            ops16, VanillaMenuLayout.CRAFTING, TransferRequest.of(3, TransferMode.CRAFT_STACK, 2, 1, false), eye);
+        checkEq(JeiTransferStatus.OK, rm16.status, "maxStack=16");
+        checkEq(16, rm16.craftCount, "capped at 16");
+        checkEq(16, ops16.readSlot(1).count, "16 pearls");
+        checkEq(16, ops16.readSlot(2).count, "16 blaze");
+        checkEq(m16, ops16.massMap(), "mass conserved maxStack=16");
+
+        // 4. maxStack = 64 shared across 8 chest slots with 2 partial stacks (40 + 24 = 64 -> 8 each).
+        FakeMenuOps opsChest = new FakeMenuOps(46, 0);
+        opsChest.set(10, SlotSnapshot.of(ITEM_OAK_PLANKS, 40, 64));
+        opsChest.set(11, SlotSnapshot.of(ITEM_OAK_PLANKS, 24, 64));
+        Map<String, Long> mc = opsChest.massMap();
+        TransferResult rChest = VanillaJeiTransferBridge.executeTransfer(
+            opsChest, VanillaMenuLayout.CRAFTING, TransferRequest.of(4, TransferMode.CRAFT_STACK, 3, 3, false),
+            chestRecipe(ITEM_OAK_PLANKS));
+        checkEq(JeiTransferStatus.OK, rChest.status, "chest 64/8");
+        checkEq(8, rChest.craftCount, "8 chests");
+        for (int s = 1; s <= 9; s++) {
+            checkEq(s == 5 ? 0 : 8, opsChest.readSlot(s).count, "chest slot " + s);
+        }
+        checkEq(mc, opsChest.massMap(), "chest mass conserved");
+
+        // 5. CraftStack (<= 64) vs CraftAll (<= min(maxStack)) for custom maxStack=99.
+        FakeMenuOps ops99a = new FakeMenuOps(46, 0, 99);
+        ops99a.set(10, SlotSnapshot.of(ITEM_OVERSTACK, 99, 99));
+        RecipeSlot[] over = new RecipeSlot[] { RecipeSlot.exact(0, ITEM_OVERSTACK, 1) };
+        TransferResult rStack = VanillaJeiTransferBridge.executeTransfer(
+            ops99a, VanillaMenuLayout.CRAFTING, TransferRequest.of(5, TransferMode.CRAFT_STACK, 1, 1, false), over);
+        checkEq(64, rStack.craftCount, "CraftStack caps at 64");
+        checkEq(35, ops99a.readSlot(10).count, "35 left");
+
+        FakeMenuOps ops99b = new FakeMenuOps(46, 0, 99);
+        ops99b.set(10, SlotSnapshot.of(ITEM_OVERSTACK, 99, 99));
+        TransferResult rAll = VanillaJeiTransferBridge.executeTransfer(
+            ops99b, VanillaMenuLayout.CRAFTING, TransferRequest.of(5, TransferMode.CRAFT_ALL, 1, 1, false), over);
+        checkEq(99, rAll.craftCount, "CraftAll fills up to 99");
+        check(ops99b.readSlot(10).isEmpty(), "0 left");
+
+        // 6. countPerCraft = 2 with maxStack = 64 -> capped at 32.
+        FakeMenuOps ops2 = new FakeMenuOps(46, 0);
+        ops2.set(10, SlotSnapshot.of(ITEM_OAK_PLANKS, 64, 64));
+        ops2.set(11, SlotSnapshot.of(ITEM_OAK_PLANKS, 64, 64));
+        TransferResult rc2 = VanillaJeiTransferBridge.executeTransfer(
+            ops2, VanillaMenuLayout.CRAFTING, TransferRequest.of(6, TransferMode.CRAFT_ALL, 1, 1, false),
+            new RecipeSlot[] { RecipeSlot.exact(0, ITEM_OAK_PLANKS, 2) });
+        checkEq(32, rc2.craftCount, "countPerCraft=2 -> 32");
+        checkEq(64, ops2.readSlot(1).count, "slot 1 count 64");
+    }
+
+    private static void testMissingMaskAndPartialGhost() {
+        FakeMenuOps ops = new FakeMenuOps(46, 4);
+        ops.set(10, SlotSnapshot.of(ITEM_OAK_PLANKS, 1, 64));
+        // Diamond pickaxe: indices 0,1,2 diamond; 4,7 stick -> we supply only 1 stick (index 4).
+        ops.set(11, SlotSnapshot.of(ITEM_STICK, 1, 64));
+        RecipeSlot[] pick = new RecipeSlot[] {
+            RecipeSlot.exact(0, ITEM_DIAMOND, 1), // bit 0 missing
+            RecipeSlot.exact(1, ITEM_DIAMOND, 1), // bit 1 missing
+            RecipeSlot.exact(2, ITEM_DIAMOND, 1), // bit 2 missing
+            RecipeSlot.empty(3),
+            RecipeSlot.exact(4, ITEM_STICK, 1),   // bit 4 present
+            RecipeSlot.empty(5),
+            RecipeSlot.empty(6),
+            RecipeSlot.exact(7, ITEM_STICK, 1),   // bit 7 missing (only 1 stick total)
+            RecipeSlot.empty(8)
+        };
+        SlotSnapshot[] before = ops.snapshotAll();
+        long expectedMask = (1L << 0) | (1L << 1) | (1L << 2) | (1L << 7);
+
+        TransferResult miss = VanillaJeiTransferBridge.executeTransfer(
+            ops, VanillaMenuLayout.CRAFTING, TransferRequest.of(40, TransferMode.CRAFT_ONE, 3, 3, false), pick);
+        checkEq(JeiTransferStatus.MISSING_INGREDIENTS, miss.status, "missing status");
+        checkEq(expectedMask, miss.missingMask, "missing_mask bits");
+        checkEq(0L, miss.ghostMask, "ghost_mask=0 when partial disabled");
+        checkEq(4, miss.missingCount, "missingCount=4");
+        checkEq(0, miss.firstMissingIndex, "firstMissing=0");
+        checkEq(0, ops.writeCalls, "zero writes on missing");
+        checkSnapshotsEqual(before, ops.snapshotAll(), "slots unchanged");
+
+        // With allowPartialGhost=true and ghost support.
+        ops.ghostSupported = true;
+        Map<String, Long> massBefore = ops.massMap();
+        TransferResult partial = VanillaJeiTransferBridge.executeTransfer(
+            ops, VanillaMenuLayout.CRAFTING, TransferRequest.of(40, TransferMode.CRAFT_ONE, 3, 3, true), pick);
+        checkEq(JeiTransferStatus.PARTIAL_GHOST, partial.status, "PARTIAL_GHOST");
+        check(partial.changed, "partial changed");
+        checkEq(0, partial.craftCount, "partial craftCount=0");
+        checkEq(expectedMask, partial.missingMask, "partial missing_mask");
+        checkEq(expectedMask, partial.ghostMask, "partial ghost_mask");
+        checkEq(1, ops.readSlot(5).count, "stick moved to slot 5 (index 4)");
+        checkEq(ITEM_DIAMOND, ops.ghostSlots.get(1).longValue(), "ghost slot 1 diamond");
+        checkEq(ITEM_STICK, ops.ghostSlots.get(8).longValue(), "ghost slot 8 stick");
+        checkEq(massBefore, ops.massMap(), "mass conserved in partial ghost");
+    }
+
+    private static void testFillGhostPattern() {
+        FakeMenuOps ops = new FakeMenuOps(46, 0);
+        ops.set(10, SlotSnapshot.of(ITEM_DIAMOND, 5, 64));
+        RecipeSlot[] rec = new RecipeSlot[] {
+            RecipeSlot.exact(0, ITEM_DIAMOND, 1),
+            RecipeSlot.exact(1, ITEM_STICK, 2)
+        };
+        TransferResult denied = VanillaJeiTransferBridge.executeTransfer(
+            ops, VanillaMenuLayout.CRAFTING, TransferRequest.of(50, TransferMode.FILL_GHOST_PATTERN, 2, 1, false), rec);
+        checkEq(JeiTransferStatus.INVALID_TARGET, denied.status, "ghost unsupported -> INVALID_TARGET");
+        checkEq(0, ops.writeCalls, "zero real writes");
+
+        ops.ghostSupported = true;
+        TransferResult ok = VanillaJeiTransferBridge.executeTransfer(
+            ops, VanillaMenuLayout.CRAFTING, TransferRequest.of(50, TransferMode.FILL_GHOST_PATTERN, 2, 1, false), rec);
+        checkEq(JeiTransferStatus.OK, ok.status, "ghost pattern ok");
+        checkEq(0b11L, ok.ghostMask, "ghost mask");
+        checkEq(0, ops.writeCalls, "zero real writes for ghost pattern");
+        checkEq(5, ops.readSlot(10).count, "diamond untouched");
+        checkEq(ITEM_DIAMOND, ops.ghostSlots.get(1).longValue(), "ghost 1");
+        checkEq(ITEM_STICK, ops.ghostSlots.get(2).longValue(), "ghost 2");
+    }
+
+    private static void testExactBeforeTagAndMetaIsolation() {
+        // Slot 0 accepts any plank (oak or spruce); slot 1 requires exact oak.
+        // Inv has 1 oak and 1 spruce. Exact must run first so slot 1 gets oak and slot 0 gets spruce!
+        FakeMenuOps ops = new FakeMenuOps(46, 0);
+        ops.set(10, SlotSnapshot.of(ITEM_OAK_PLANKS, 1, 64));
+        ops.set(11, SlotSnapshot.of(ITEM_SPRUCE_PLANKS, 1, 64));
+        RecipeSlot[] rec = new RecipeSlot[] {
+            RecipeSlot.anyOf(0, new long[] {ITEM_OAK_PLANKS, ITEM_SPRUCE_PLANKS}, 1),
+            RecipeSlot.exact(1, ITEM_OAK_PLANKS, 1)
+        };
+        TransferResult res = VanillaJeiTransferBridge.executeTransfer(
+            ops, VanillaMenuLayout.CRAFTING, TransferRequest.of(60, TransferMode.CRAFT_ONE, 2, 1, false), rec);
+        checkEq(JeiTransferStatus.OK, res.status, "exact before tag succeeds");
+        checkEq(ITEM_SPRUCE_PLANKS, ops.readSlot(1).itemHash, "tag slot got spruce");
+        checkEq(ITEM_OAK_PLANKS, ops.readSlot(2).itemHash, "exact slot got oak");
+
+        // Meta isolation: slot 1 already holds 2 named planks (meta=7); inv holds 10 plain planks (meta=0).
+        FakeMenuOps opsMeta = new FakeMenuOps(46, 0);
+        opsMeta.set(1, SlotSnapshot.of(ITEM_OAK_PLANKS, 2, 64, 7));
+        opsMeta.set(10, SlotSnapshot.of(ITEM_OAK_PLANKS, 10, 64, 0));
+        TransferResult rMeta = VanillaJeiTransferBridge.executeTransfer(
+            opsMeta, VanillaMenuLayout.CRAFTING, TransferRequest.of(61, TransferMode.CRAFT_ALL, 1, 1, false),
+            new RecipeSlot[] { RecipeSlot.exact(0, ITEM_OAK_PLANKS, 1) });
+        checkEq(JeiTransferStatus.NO_CHANGE, rMeta.status, "different meta must not merge");
+        checkEq(2, opsMeta.readSlot(1).count, "named planks count 2");
+        checkEq(7, opsMeta.readSlot(1).metaId, "named planks meta preserved");
+        checkEq(10, opsMeta.readSlot(10).count, "plain planks untouched");
+
+        // exactWithMeta rejects non-matching meta.
+        TransferResult rNeedMeta = VanillaJeiTransferBridge.executeTransfer(
+            opsMeta, VanillaMenuLayout.CRAFTING, TransferRequest.of(62, TransferMode.CRAFT_ONE, 1, 1, false),
+            new RecipeSlot[] { RecipeSlot.exactWithMeta(0, ITEM_OAK_PLANKS, 1, 99) });
+        checkEq(JeiTransferStatus.MISSING_INGREDIENTS, rNeedMeta.status, "missing meta=99");
+        checkEq(1L, rNeedMeta.missingMask, "bit 0 missing");
+    }
+
+    private static void testValidationReachRevisionAndTargetGuards() {
+        FakeMenuOps ops = new FakeMenuOps(46, 12);
+        ops.set(10, SlotSnapshot.of(ITEM_OAK_PLANKS, 4, 64));
+        RecipeSlot[] one = new RecipeSlot[] { RecipeSlot.exact(0, ITEM_OAK_PLANKS, 1) };
+
+        JeiTransferC2sV2 pkt = new JeiTransferC2sV2(1L, 2, 12, 1, 0L, TransferMode.CRAFT_ONE, false);
+        checkEq(JeiTransferStatus.OUT_OF_REACH,
+            VanillaJeiTransferBridge.executeTransfer(ops, VanillaMenuLayout.CRAFTING,
+                TransferRequest.fromPacket(pkt, false, 1, 1), one).status,
+            "out of reach");
+
+        JeiTransferC2sV2 stale = new JeiTransferC2sV2(1L, 2, 11, 1, 0L, TransferMode.CRAFT_ONE, false);
+        checkEq(JeiTransferStatus.STALE_REVISION,
+            VanillaJeiTransferBridge.executeTransfer(ops, VanillaMenuLayout.CRAFTING,
+                TransferRequest.fromPacket(stale, true, 1, 1), one).status,
+            "stale rev");
+
+        // Target result slot / player inv slot / duplicate target slot.
+        checkEq(JeiTransferStatus.INVALID_TARGET,
+            VanillaJeiTransferBridge.executeTransfer(ops, VanillaMenuLayout.CRAFTING,
+                TransferRequest.of(1, TransferMode.CRAFT_ONE, 0, 0, false),
+                new RecipeSlot[] { RecipeSlot.forMenuSlot(0, ITEM_OAK_PLANKS, 1) }).status,
+            "result slot rejected");
+        checkEq(JeiTransferStatus.INVALID_TARGET,
+            VanillaJeiTransferBridge.executeTransfer(ops, VanillaMenuLayout.CRAFTING,
+                TransferRequest.of(1, TransferMode.CRAFT_ONE, 0, 0, false),
+                new RecipeSlot[] { RecipeSlot.forMenuSlot(10, ITEM_OAK_PLANKS, 1) }).status,
+            "player slot rejected");
+        checkEq(JeiTransferStatus.INVALID_TARGET,
+            VanillaJeiTransferBridge.executeTransfer(ops, VanillaMenuLayout.CRAFTING,
+                TransferRequest.of(1, TransferMode.CRAFT_ONE, 0, 0, false),
+                new RecipeSlot[] {
+                    RecipeSlot.forMenuSlot(1, ITEM_OAK_PLANKS, 1),
+                    RecipeSlot.forMenuSlot(1, ITEM_OAK_PLANKS, 1)
+                }).status,
+            "duplicate target rejected");
+
+        // Menu too small (e.g. legacy 40-slot ContainerBrewingStand vs 41-slot BrewingStandMenu).
+        FakeMenuOps smallBrew = new FakeMenuOps(40, 0);
+        checkEq(JeiTransferStatus.INVALID_TARGET,
+            VanillaJeiTransferBridge.executeTransfer(smallBrew, VanillaMenuLayout.BREWING_STAND,
+                TransferRequest.of(1, TransferMode.CRAFT_ONE, 0, 0, false), one).status,
+            "small menu rejected");
+
+        // Unpickable incompatible item in slot 1.
+        ops.set(1, SlotSnapshot.of(ITEM_DIRT, 1, 64));
+        ops.blockedPickup.add(1);
+        checkEq(JeiTransferStatus.INVALID_TARGET,
+            VanillaJeiTransferBridge.executeTransfer(ops, VanillaMenuLayout.CRAFTING,
+                TransferRequest.of(1, TransferMode.CRAFT_ONE, 1, 1, false), one).status,
+            "mayPickup=false rejected");
+        ops.blockedPickup.clear();
+
+        // Invalid request.
+        checkEq(JeiTransferStatus.INVALID_REQUEST,
+            VanillaJeiTransferBridge.executeTransfer(ops, VanillaMenuLayout.CRAFTING,
+                TransferRequest.of(1, TransferMode.CRAFT_ONE, 1, 1, false),
+                new RecipeSlot[] { RecipeSlot.exact(0, 0L, 1) }).status,
+            "zero hash active rejected");
+        checkEq(JeiTransferStatus.INVALID_REQUEST,
+            VanillaJeiTransferBridge.executeTransfer(ops, VanillaMenuLayout.CRAFTING,
+                TransferRequest.of(1, TransferMode.CRAFT_ONE, 1, 1, false),
+                new RecipeSlot[] { RecipeSlot.exact(0, ITEM_OAK_PLANKS, -1) }).status,
+            "negative count rejected");
+        checkEq(0, ops.writeCalls, "zero writes across all guard rejections");
+    }
+
+    private static void testCommitFailureRollback() {
+        FakeMenuOps ops = new FakeMenuOps(46, 7);
+        ops.set(10, SlotSnapshot.of(ITEM_OAK_PLANKS, 16, 64));
+        SlotSnapshot[] before = ops.snapshotAll();
+        ops.failOnWriteCall = 3; // throw after 2 writes (slots 1 and 2 written, fails on slot 4)
+        HostDiagRing diag = new HostDiagRing();
+
+        RecipeSlot[] table = new RecipeSlot[] {
+            RecipeSlot.exact(0, ITEM_OAK_PLANKS, 1),
+            RecipeSlot.exact(1, ITEM_OAK_PLANKS, 1),
+            RecipeSlot.exact(2, ITEM_OAK_PLANKS, 1),
+            RecipeSlot.exact(3, ITEM_OAK_PLANKS, 1)
+        };
+        boolean threw = false;
+        try {
+            VanillaJeiTransferBridge.executeTransfer(
+                ops, VanillaMenuLayout.CRAFTING, TransferRequest.of(70, TransferMode.CRAFT_ONE, 2, 2, false),
+                table, diag);
+        } catch (IllegalStateException expected) {
+            threw = true;
+        }
+        check(threw, "commit failure rethrown");
+        checkSnapshotsEqual(before, ops.snapshotAll(), "rolled back to exact original state");
+        checkEq(1, ops.broadcastCalls, "broadcast called after rollback");
+        check(diag.size() > 0, "diagnostic logged");
+        checkEq("VXFER_COMMIT_FAIL", diag.snapshot().get(0).code(), "diag code");
+    }
+
+    private static void testMassConservationAllMenuTypes() {
+        // 1. CraftingMenu
+        assertSingleMenuTransfer(VanillaMenuLayout.CRAFTING, 46, 10,
+            new RecipeSlot[] { RecipeSlot.exact(0, ITEM_OAK_PLANKS, 1), RecipeSlot.exact(4, ITEM_STICK, 1) },
+            3, 3, ITEM_OAK_PLANKS, 64, 64, ITEM_STICK, 64, 64);
+
+        // 2. InventoryMenu (2x2)
+        assertSingleMenuTransfer(VanillaMenuLayout.INVENTORY, 45, 9,
+            new RecipeSlot[] { RecipeSlot.exact(0, ITEM_OAK_PLANKS, 1), RecipeSlot.exact(2, ITEM_OAK_PLANKS, 1) },
+            2, 2, ITEM_OAK_PLANKS, 32, 64, ITEM_DIRT, 10, 64);
+
+        // 3. FurnaceMenu / BlastFurnaceMenu / SmokerMenu (verify untouched fuel stays intact!)
+        VanillaMenuLayout[] furnaces = new VanillaMenuLayout[] {
+            VanillaMenuLayout.FURNACE, VanillaMenuLayout.BLAST_FURNACE, VanillaMenuLayout.SMOKER
+        };
+        for (VanillaMenuLayout fl : furnaces) {
+            FakeMenuOps fops = new FakeMenuOps(39, 0);
+            fops.set(1, SlotSnapshot.of(ITEM_COAL, 12, 64)); // existing fuel
+            fops.set(3, SlotSnapshot.of(ITEM_IRON_ORE, 64, 64));
+            Map<String, Long> before = fops.massMap();
+            TransferResult r = VanillaJeiTransferBridge.executeTransfer(
+                fops, fl, TransferRequest.of(100, TransferMode.CRAFT_STACK, 0, 0, false),
+                new RecipeSlot[] { RecipeSlot.exact(0, ITEM_IRON_ORE, 1) });
+            checkEq(JeiTransferStatus.OK, r.status, fl + " smelt ok");
+            checkEq(64, r.craftCount, fl + " 64 ore");
+            checkEq(12, fops.readSlot(1).count, fl + " fuel untouched");
+            checkEq(before, fops.massMap(), fl + " mass conserved");
+        }
+
+        // 4. BrewingStandMenu (bottle slot cap = 1)
+        FakeMenuOps bops = new FakeMenuOps(41, 0);
+        bops.slotCaps.put(0, 1);
+        bops.slotCaps.put(1, 1);
+        bops.slotCaps.put(2, 1);
+        bops.set(4, SlotSnapshot.of(ITEM_BLAZE, 10, 64)); // untouched blaze
+        bops.set(5, SlotSnapshot.of(ITEM_POTION, 1, 1));
+        bops.set(6, SlotSnapshot.of(ITEM_POTION, 1, 1));
+        bops.set(7, SlotSnapshot.of(ITEM_NETHER_WART, 16, 64));
+        Map<String, Long> bm = bops.massMap();
+        TransferResult br = VanillaJeiTransferBridge.executeTransfer(
+            bops, VanillaMenuLayout.BREWING_STAND, TransferRequest.of(101, TransferMode.CRAFT_ALL, 0, 0, false),
+            new RecipeSlot[] {
+                RecipeSlot.exact(0, ITEM_POTION, 1),
+                RecipeSlot.exact(3, ITEM_NETHER_WART, 1)
+            });
+        checkEq(JeiTransferStatus.OK, br.status, "brewing ok");
+        checkEq(1, br.craftCount, "brewing capped by bottle maxStack=1");
+        checkEq(1, bops.readSlot(0).count, "bottle 0");
+        checkEq(1, bops.readSlot(3).count, "nether wart 3");
+        checkEq(10, bops.readSlot(4).count, "blaze preserved");
+        checkEq(bm, bops.massMap(), "brewing mass conserved");
+
+        // 5. StonecutterMenu
+        assertSingleMenuTransfer(VanillaMenuLayout.STONECUTTER, 38, 2,
+            new RecipeSlot[] { RecipeSlot.exact(0, ITEM_STONE, 1) },
+            0, 0, ITEM_STONE, 40, 64, ITEM_DIRT, 5, 64);
+
+        // 6. SmithingMenu (template 0, base 1, addition 2)
+        FakeMenuOps sops = new FakeMenuOps(40, 0);
+        sops.set(4, SlotSnapshot.of(ITEM_TEMPLATE, 4, 64));
+        sops.set(5, SlotSnapshot.of(ITEM_SWORD, 1, 1));
+        sops.set(6, SlotSnapshot.of(ITEM_NETHERITE, 3, 64));
+        Map<String, Long> sm = sops.massMap();
+        TransferResult sr = VanillaJeiTransferBridge.executeTransfer(
+            sops, VanillaMenuLayout.SMITHING, TransferRequest.of(102, TransferMode.CRAFT_ALL, 0, 0, false),
+            new RecipeSlot[] {
+                RecipeSlot.exact(0, ITEM_TEMPLATE, 1),
+                RecipeSlot.exact(1, ITEM_SWORD, 1),
+                RecipeSlot.exact(2, ITEM_NETHERITE, 1)
+            });
+        checkEq(JeiTransferStatus.OK, sr.status, "smithing ok");
+        checkEq(1, sr.craftCount, "smithing capped by sword maxStack=1");
+        checkEq(sm, sops.massMap(), "smithing mass conserved");
+
+        // 7. AnvilMenu (left 0, right 1)
+        assertSingleMenuTransfer(VanillaMenuLayout.ANVIL, 39, 3,
+            new RecipeSlot[] { RecipeSlot.exact(0, ITEM_SWORD, 1), RecipeSlot.exact(1, ITEM_BOOK, 1) },
+            0, 0, ITEM_SWORD, 1, 1, ITEM_BOOK, 1, 1);
+
+        // 8. GrindstoneMenu (top 0, bottom 1)
+        assertSingleMenuTransfer(VanillaMenuLayout.GRINDSTONE, 39, 3,
+            new RecipeSlot[] { RecipeSlot.exact(0, ITEM_SWORD, 1), RecipeSlot.exact(1, ITEM_SWORD, 1) },
+            0, 0, ITEM_SWORD, 1, 1, ITEM_SWORD, 1, 1);
+    }
+
+    private static void assertSingleMenuTransfer(
+        VanillaMenuLayout layout, int slotCount, int invStart, RecipeSlot[] recipe, int rw, int rh,
+        long itemA, int cntA, int maxA, long itemB, int cntB, int maxB
+    ) {
+        FakeMenuOps ops = new FakeMenuOps(slotCount, 0);
+        ops.set(invStart, SlotSnapshot.of(itemA, cntA, maxA));
+        ops.set(invStart + 1, SlotSnapshot.of(itemB, cntB, maxB));
+        Map<String, Long> before = ops.massMap();
+        TransferResult res = VanillaJeiTransferBridge.executeTransfer(
+            ops, layout, TransferRequest.of(99, TransferMode.CRAFT_STACK, rw, rh, false), recipe);
+        checkEq(JeiTransferStatus.OK, res.status, layout + " ok");
+        check(res.changed, layout + " changed");
+        checkEq(1, ops.broadcastCalls, layout + " broadcast");
+        checkEq(before, ops.massMap(), layout + " mass conserved");
+    }
+
+    private static void testRandomizedConservationFuzz() {
+        Random rng = new Random(0x5EED1234L);
+        long[] items = new long[] {ITEM_OAK_PLANKS, ITEM_STICK, ITEM_DIRT, ITEM_BUCKET, ITEM_PEARL, ITEM_DIAMOND};
+        int[] maxes = new int[] {64, 64, 64, 1, 16, 64};
+        VanillaMenuLayout[] layouts = VanillaMenuLayout.values();
+        TransferMode[] modes = new TransferMode[] {TransferMode.CRAFT_ONE, TransferMode.CRAFT_STACK, TransferMode.CRAFT_ALL};
+
+        for (int round = 0; round < 200; round++) {
+            VanillaMenuLayout layout = layouts[rng.nextInt(layouts.length)];
+            FakeMenuOps ops = new FakeMenuOps(layout.minSlotCount() + 2, round);
+            // Populate inputs and player inventory randomly.
+            for (int i = 0; i < layout.inputSlotCount(); i++) {
+                if (rng.nextInt(3) == 0) {
+                    int idx = rng.nextInt(items.length);
+                    int cnt = 1 + rng.nextInt(maxes[idx]);
+                    ops.set(layout.inputSlot(i), SlotSnapshot.of(items[idx], cnt, maxes[idx], rng.nextInt(3)));
+                }
+            }
+            for (int p = layout.playerInvStart(); p <= layout.playerInvEnd(); p++) {
+                if (rng.nextInt(2) == 0) {
+                    int idx = rng.nextInt(items.length);
+                    int cnt = 1 + rng.nextInt(maxes[idx]);
+                    ops.set(p, SlotSnapshot.of(items[idx], cnt, maxes[idx], rng.nextInt(3)));
+                }
+            }
+            int inLen = layout.inputSlotCount();
+            RecipeSlot[] rec = new RecipeSlot[inLen];
+            for (int i = 0; i < inLen; i++) {
+                if (rng.nextBoolean()) {
+                    int idx = rng.nextInt(items.length);
+                    rec[i] = RecipeSlot.exact(i, items[idx], 1);
+                } else {
+                    rec[i] = RecipeSlot.empty(i);
+                }
+            }
+            Map<String, Long> massBefore = ops.massMap();
+            SlotSnapshot[] snapBefore = ops.snapshotAll();
+            TransferMode mode = modes[rng.nextInt(modes.length)];
+            boolean partial = rng.nextBoolean();
+            TransferResult res = VanillaJeiTransferBridge.executeTransfer(
+                ops, layout, TransferRequest.of(round, mode, 0, 0, partial), rec);
+
+            checkEq(massBefore, ops.massMap(), "fuzz round " + round + " (" + layout + ") mass conserved");
+            for (int s = 0; s < ops.slotCount(); s++) {
+                SlotSnapshot ss = ops.readSlot(s);
+                if (!ss.isEmpty()) {
+                    check(ss.count >= 1 && ss.count <= ss.maxStack,
+                        "fuzz round " + round + " slot " + s + " cap " + ss);
+                }
+            }
+            if (res.dirtyCount == 0) {
+                checkEq(0, ops.writeCalls, "fuzz round " + round + " dirty=0 -> 0 writes");
+                checkEq(0, ops.broadcastCalls, "fuzz round " + round + " dirty=0 -> 0 broadcasts");
+                checkSnapshotsEqual(snapBefore, ops.snapshotAll(), "fuzz round " + round + " unchanged");
+            } else {
+                checkEq(1, ops.broadcastCalls, "fuzz round " + round + " dirty>0 -> 1 broadcast");
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 4. Utility OP-gate and Creative-gate tests
+    // -----------------------------------------------------------------------
+
+    private static void testUtilityOpAndCreativeGates() {
+        UtilityRequest[] all = new UtilityRequest[] {
+            UtilityRequest.trashCursor(),
+            UtilityRequest.giveItem(ITEM_DIAMOND, 64, 0),
+            UtilityRequest.setTime(6000L),
+            UtilityRequest.setWeather(WeatherKind.RAIN, 1200),
+            UtilityRequest.setGamemode(PlayerInvSync.GAME_MODE_CREATIVE),
+            UtilityRequest.heal(),
+            UtilityRequest.feed(),
+            UtilityRequest.toggleRain()
+        };
+
+        // Survival non-OP: ALL 8 denied (403), zero mutations.
+        FakeUtilityOps surv = new FakeUtilityOps(false, false);
+        for (UtilityRequest r : all) {
+            UtilityResult res = VanillaJeiTransferBridge.executeUtility(surv, r);
+            checkEq(VanillaJeiTransferBridge.UTILITY_STATUS_FORBIDDEN, res.statusCode,
+                "survival non-OP denied " + r.action);
+        }
+        checkEq(0, surv.mutations, "survival non-OP zero mutations");
+
+        // Creative non-OP: TrashCursor + GiveItem allowed; world/privilege actions denied.
+        FakeUtilityOps creative = new FakeUtilityOps(false, true);
+        for (UtilityRequest r : all) {
+            UtilityResult res = VanillaJeiTransferBridge.executeUtility(creative, r);
+            int expected = (r.action == UtilityAction.TRASH_CURSOR || r.action == UtilityAction.GIVE_ITEM)
+                ? VanillaJeiTransferBridge.UTILITY_STATUS_OK
+                : VanillaJeiTransferBridge.UTILITY_STATUS_FORBIDDEN;
+            checkEq(expected, res.statusCode, "creative non-OP " + r.action);
+        }
+        checkEq(2, creative.mutations, "creative non-OP only 2 mutations");
+
+        // OP survival: ALL 8 allowed (200).
+        FakeUtilityOps op = new FakeUtilityOps(true, false);
+        op.dayTime = 26000L; // day 1, tod 2000
+        for (UtilityRequest r : all) {
+            UtilityResult res = VanillaJeiTransferBridge.executeUtility(op, r);
+            checkEq(VanillaJeiTransferBridge.UTILITY_STATUS_OK, res.statusCode, "OP allowed " + r.action);
+        }
+        checkEq(8, op.mutations, "OP all 8 executed");
+        checkEq(30000L, op.dayTime, "nextForwardWorldTime monotonic (26000 -> 30000)");
+        // Weather was set to RAIN then toggled to CLEAR.
+        checkEq(WeatherKind.CLEAR, op.weather, "toggleRain flipped RAIN -> CLEAR");
+
+        // cheatEnabled = false denies OP as well.
+        FakeUtilityOps opNoCheat = new FakeUtilityOps(true, true);
+        for (UtilityRequest r : all) {
+            UtilityResult res = VanillaJeiTransferBridge.executeUtility(opNoCheat, r, false);
+            checkEq(VanillaJeiTransferBridge.UTILITY_STATUS_FORBIDDEN, res.statusCode, "cheat=false denied " + r.action);
+        }
+        checkEq(0, opNoCheat.mutations, "cheat=false zero mutations");
+
+        // Parameter validation (400).
+        checkEq(400, VanillaJeiTransferBridge.executeUtility(op, UtilityRequest.giveItem(0L, 1, 0)).statusCode, "give hash=0");
+        checkEq(400, VanillaJeiTransferBridge.executeUtility(op, UtilityRequest.giveItem(ITEM_DIAMOND, 0, 0)).statusCode, "give cnt=0");
+        checkEq(400, VanillaJeiTransferBridge.executeUtility(op, UtilityRequest.giveItem(ITEM_DIAMOND, -5, 0)).statusCode, "give cnt=-5");
+        checkEq(400, VanillaJeiTransferBridge.executeUtility(op, UtilityRequest.giveItem(ITEM_DIAMOND, 99999, 0)).statusCode, "give cnt>max");
+        checkEq(400, VanillaJeiTransferBridge.executeUtility(op, UtilityRequest.setTime(-1L)).statusCode, "time=-1");
+        checkEq(400, VanillaJeiTransferBridge.executeUtility(op, UtilityRequest.setWeather(null, 100)).statusCode, "weather=null");
+        checkEq(400, VanillaJeiTransferBridge.executeUtility(op, UtilityRequest.setWeather(WeatherKind.CLEAR, -1)).statusCode, "weather dur=-1");
+        checkEq(400, VanillaJeiTransferBridge.executeUtility(op, UtilityRequest.setGamemode(4)).statusCode, "gm=4");
+        checkEq(400, VanillaJeiTransferBridge.executeUtility(op, UtilityRequest.setGamemode(-1)).statusCode, "gm=-1");
+
+        // nextForwardWorldTime wrap check.
+        checkEq(18000L, VanillaJeiTransferBridge.nextForwardWorldTime(18000L, 18000L), "same tod");
+        checkEq(24000L, VanillaJeiTransferBridge.nextForwardWorldTime(18000L, 0L), "wrap to dawn");
+        checkEq(54000L, VanillaJeiTransferBridge.nextForwardWorldTime(48000L, 6000L), "preserve day count");
+    }
+
+    // -----------------------------------------------------------------------
+    // 5. Reflective MethodHandle adapters (modern 1.21/26 + legacy 1.7.10)
+    // -----------------------------------------------------------------------
+
+    public static final class MockModStack {
+        public static final MockModStack EMPTY = new MockModStack("air", 0, 64, "");
+        public final String id;
+        public int count;
+        public final int maxStack;
+        public final String nbt;
+
+        public MockModStack(String id, int count, int maxStack, String nbt) {
+            this.id = id;
+            this.count = count;
+            this.maxStack = maxStack;
+            this.nbt = nbt;
+        }
+
+        public boolean isEmpty() { return count <= 0 || this == EMPTY; }
+        public int getCount() { return count; }
+        public void setCount(int c) { this.count = c; }
+        public int getMaxStackSize() { return maxStack; }
+        public MockModStack copy() { return new MockModStack(id, count, maxStack, nbt); }
+        public static boolean isSameItemSameComponents(MockModStack a, MockModStack b) {
+            return a.id.equals(b.id) && a.nbt.equals(b.nbt);
+        }
+    }
+
+    public static final class MockModSlot {
+        public MockModStack stack = MockModStack.EMPTY;
+        public int changedCount;
+        public MockModStack getItem() { return stack; }
+        public void set(MockModStack s) { this.stack = s; }
+        public void setChanged() { changedCount++; }
+        public int getMaxStackSize() { return 64; }
+        public boolean mayPlace(MockModStack s) { return true; }
+        public boolean mayPickup(MockModPlayer p) { return true; }
+    }
+
+    public static class MockModMenu {
+        public final List<MockModSlot> slots = new ArrayList<MockModSlot>();
+        public MockModStack carried = MockModStack.EMPTY;
+        public int broadcasts;
+        public MockModMenu(int n) {
+            for (int i = 0; i < n; i++) {
+                slots.add(new MockModSlot());
+            }
+        }
+        public MockModStack getCarried() { return carried; }
+        public void setCarried(MockModStack s) { this.carried = s; }
+        public void broadcastChanges() { broadcasts++; }
+    }
+
+    public static final class MockModInv {
+        public final List<MockModStack> added = new ArrayList<MockModStack>();
+        public boolean add(MockModStack s) { added.add(s); return true; }
+    }
+
+    public static final class MockModFood {
+        public int level = 2;
+        public float sat = 0.0f;
+        public void setFoodLevel(int l) { this.level = l; }
+        public void setSaturation(float s) { this.sat = s; }
+    }
+
+    public static final class MockModLevel {
+        public long dayTime = 1000L;
+        public boolean raining;
+        public boolean thundering;
+        public long getDayTime() { return dayTime; }
+        public void setDayTime(long t) { this.dayTime = t; }
+        public boolean isRaining() { return raining; }
+        public void setWeatherParameters(int clear, int rain, boolean isRain, boolean isThunder) {
+            this.raining = isRain;
+            this.thundering = isThunder;
+        }
+    }
+
+    public enum MockModGameType {
+        SURVIVAL(0), CREATIVE(1), ADVENTURE(2), SPECTATOR(3);
+        public final int id;
+        MockModGameType(int id) { this.id = id; }
+        public int getId() { return id; }
+        public static MockModGameType byId(int id) { return values()[id]; }
+    }
+
+    public static final class MockModPlayer {
+        public int permLevel;
+        public boolean creative;
+        public float health = 5.0f;
+        public final MockModInv inv = new MockModInv();
+        public final MockModFood food = new MockModFood();
+        public final MockModLevel level = new MockModLevel();
+        public MockModGameType gm = MockModGameType.SURVIVAL;
+        public boolean hasPermissions(int lvl) { return permLevel >= lvl; }
+        public boolean isCreative() { return creative; }
+        public MockModInv getInventory() { return inv; }
+        public MockModLevel serverLevel() { return level; }
+        public boolean setGameMode(MockModGameType g) { this.gm = g; return true; }
+        public float getMaxHealth() { return 20.0f; }
+        public void setHealth(float h) { this.health = h; }
+        public MockModFood getFoodData() { return food; }
+    }
+
+    private static void testReflectiveModernAdapter() throws Exception {
+        String cMenu = iname(MockModMenu.class);
+        String cSlot = iname(MockModSlot.class);
+        String cStk = iname(MockModStack.class);
+        String cPl = iname(MockModPlayer.class);
+        String cInv = iname(MockModInv.class);
+        String cFood = iname(MockModFood.class);
+        String cLvl = iname(MockModLevel.class);
+        String cGt = iname(MockModGameType.class);
+
+        SymbolTable sym = SymbolTable.parse(buildMvmap(SymbolTable.MC_1_21_1, Arrays.asList(
+            clsEntry("net/minecraft/world/inventory/AbstractContainerMenu", cMenu),
+            clsEntry("net/minecraft/world/inventory/CraftingMenu", cMenu),
+            clsEntry("net/minecraft/world/inventory/Slot", cSlot),
+            clsEntry("net/minecraft/world/item/ItemStack", cStk),
+            clsEntry("net/minecraft/world/entity/Entity", cPl),
+            clsEntry("net/minecraft/world/entity/LivingEntity", cPl),
+            clsEntry("net/minecraft/world/entity/player/Player", cPl),
+            clsEntry("net/minecraft/server/level/ServerPlayer", cPl),
+            clsEntry("net/minecraft/world/entity/player/Inventory", cInv),
+            clsEntry("net/minecraft/world/food/FoodData", cFood),
+            clsEntry("net/minecraft/world/level/Level", cLvl),
+            clsEntry("net/minecraft/server/level/ServerLevel", cLvl),
+            clsEntry("net/minecraft/world/level/GameType", cGt),
+            fldEntry("net/minecraft/world/inventory/AbstractContainerMenu", "slots", "slots", "Ljava/util/List;"),
+            fldEntry("net/minecraft/world/item/ItemStack", "EMPTY", "EMPTY", "L" + cStk + ";"),
+            mthEntry("net/minecraft/world/inventory/AbstractContainerMenu", "broadcastChanges", "()V", "broadcastChanges", "()V"),
+            mthEntry("net/minecraft/world/inventory/AbstractContainerMenu", "getCarried", "()Lnet/minecraft/world/item/ItemStack;", "getCarried", "()L" + cStk + ";"),
+            mthEntry("net/minecraft/world/inventory/AbstractContainerMenu", "setCarried", "(Lnet/minecraft/world/item/ItemStack;)V", "setCarried", "(L" + cStk + ";)V"),
+            mthEntry("net/minecraft/world/inventory/Slot", "getItem", "()Lnet/minecraft/world/item/ItemStack;", "getItem", "()L" + cStk + ";"),
+            mthEntry("net/minecraft/world/inventory/Slot", "set", "(Lnet/minecraft/world/item/ItemStack;)V", "set", "(L" + cStk + ";)V"),
+            mthEntry("net/minecraft/world/inventory/Slot", "setChanged", "()V", "setChanged", "()V"),
+            mthEntry("net/minecraft/world/inventory/Slot", "getMaxStackSize", "()I", "getMaxStackSize", "()I"),
+            mthEntry("net/minecraft/world/inventory/Slot", "mayPlace", "(Lnet/minecraft/world/item/ItemStack;)Z", "mayPlace", "(L" + cStk + ";)Z"),
+            mthEntry("net/minecraft/world/inventory/Slot", "mayPickup", "(Lnet/minecraft/world/entity/player/Player;)Z", "mayPickup", "(L" + cPl + ";)Z"),
+            mthEntry("net/minecraft/world/item/ItemStack", "isEmpty", "()Z", "isEmpty", "()Z"),
+            mthEntry("net/minecraft/world/item/ItemStack", "getCount", "()I", "getCount", "()I"),
+            mthEntry("net/minecraft/world/item/ItemStack", "setCount", "(I)V", "setCount", "(I)V"),
+            mthEntry("net/minecraft/world/item/ItemStack", "getMaxStackSize", "()I", "getMaxStackSize", "()I"),
+            mthEntry("net/minecraft/world/item/ItemStack", "copy", "()Lnet/minecraft/world/item/ItemStack;", "copy", "()L" + cStk + ";"),
+            mthEntry("net/minecraft/world/item/ItemStack", "isSameItemSameComponents", "(Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/item/ItemStack;)Z", "isSameItemSameComponents", "(L" + cStk + ";L" + cStk + ";)Z"),
+            mthEntry("net/minecraft/world/entity/Entity", "hasPermissions", "(I)Z", "hasPermissions", "(I)Z"),
+            mthEntry("net/minecraft/world/entity/player/Player", "isCreative", "()Z", "isCreative", "()Z"),
+            mthEntry("net/minecraft/world/entity/player/Player", "getInventory", "()Lnet/minecraft/world/entity/player/Inventory;", "getInventory", "()L" + cInv + ";"),
+            mthEntry("net/minecraft/world/entity/player/Inventory", "add", "(Lnet/minecraft/world/item/ItemStack;)Z", "add", "(L" + cStk + ";)Z"),
+            mthEntry("net/minecraft/server/level/ServerPlayer", "serverLevel", "()Lnet/minecraft/server/level/ServerLevel;", "serverLevel", "()L" + cLvl + ";"),
+            mthEntry("net/minecraft/world/level/Level", "getDayTime", "()J", "getDayTime", "()J"),
+            mthEntry("net/minecraft/server/level/ServerLevel", "setDayTime", "(J)V", "setDayTime", "(J)V"),
+            mthEntry("net/minecraft/world/level/Level", "isRaining", "()Z", "isRaining", "()Z"),
+            mthEntry("net/minecraft/server/level/ServerLevel", "setWeatherParameters", "(IIZZ)V", "setWeatherParameters", "(IIZZ)V"),
+            mthEntry("net/minecraft/world/level/GameType", "byId", "(I)Lnet/minecraft/world/level/GameType;", "byId", "(I)L" + cGt + ";"),
+            mthEntry("net/minecraft/server/level/ServerPlayer", "setGameMode", "(Lnet/minecraft/world/level/GameType;)Z", "setGameMode", "(L" + cGt + ";)Z"),
+            mthEntry("net/minecraft/world/entity/LivingEntity", "getMaxHealth", "()F", "getMaxHealth", "()F"),
+            mthEntry("net/minecraft/world/entity/LivingEntity", "setHealth", "(F)V", "setHealth", "(F)V"),
+            mthEntry("net/minecraft/world/entity/player/Player", "getFoodData", "()Lnet/minecraft/world/food/FoodData;", "getFoodData", "()L" + cFood + ";"),
+            mthEntry("net/minecraft/world/food/FoodData", "setFoodLevel", "(I)V", "setFoodLevel", "(I)V"),
+            mthEntry("net/minecraft/world/food/FoodData", "setSaturation", "(F)V", "setSaturation", "(F)V")
+        )));
+
+        HostDiagRing diag = new HostDiagRing();
+        ReflectiveHandles handles = ReflectiveHandles.bind(sym, VanillaJeiTransferBridgeTest.class.getClassLoader(),
+            MethodHandles.publicLookup(), diag);
+        check(handles.isMenuReady(), "modern handles ready");
+
+        MockModMenu menu = new MockModMenu(46);
+        MockModPlayer player = new MockModPlayer();
+        menu.slots.get(1).stack = new MockModStack("minecraft:oak_planks", 2, 64, "tagA");
+        menu.slots.get(2).stack = new MockModStack("mod:mystery_relic", 1, 1, "relic"); // unmapped item!
+        menu.slots.get(10).stack = new MockModStack("minecraft:oak_planks", 5, 64, "tagB"); // different NBT, same metaId=0
+        menu.slots.get(11).stack = new MockModStack("minecraft:oak_planks", 3, 64, "tagA");
+
+        ItemIdentityResolver resolver = new ItemIdentityResolver() {
+            @Override public long itemHash(Object s) {
+                String id = ((MockModStack) s).id;
+                if ("mod:mystery_relic".equals(id)) {
+                    return 0L; // simulate unmapped item
+                }
+                return Xxh64.hash(id);
+            }
+            @Override public int metaId(Object s) { return 0; } // deliberate collision to test isSameItemSameComponents!
+            @Override public Object createStack(long h, int count, int meta) {
+                if (h == ITEM_PEARL) {
+                    return new MockModStack("minecraft:ender_pearl", count, 16, "");
+                }
+                return null;
+            }
+        };
+
+        ReflectiveMenuOps mops = new ReflectiveMenuOps(handles, menu, player, resolver, 1, diag);
+        VanillaMenuLayout layout = VanillaMenuLayout.classify(menu, sym);
+        checkEq(VanillaMenuLayout.CRAFTING, layout, "classified mock modern menu");
+
+        TransferResult res = VanillaJeiTransferBridge.executeTransfer(
+            mops, layout, TransferRequest.of(1, TransferMode.CRAFT_ALL, 1, 1, false),
+            new RecipeSlot[] { RecipeSlot.exact(0, ITEM_OAK_PLANKS, 1) }, diag);
+        checkEq(JeiTransferStatus.OK, res.status, "modern reflective transfer ok");
+        checkEq(5, menu.slots.get(1).stack.count, "merged only matching tagA (2+3=5)");
+        checkEq("tagA", menu.slots.get(1).stack.nbt, "preserved tagA");
+        checkEq(5, menu.slots.get(10).stack.count, "tagB untouched");
+        check(menu.slots.get(11).stack.isEmpty(), "slot 11 emptied");
+        check(menu.slots.get(2).stack.isEmpty(), "mystery relic cleared from slot 2");
+        checkEq("mod:mystery_relic", menu.slots.get(12).stack.id, "mystery relic preserved in player inv (not voided!)");
+        checkEq(1, menu.broadcasts, "broadcastChanges invoked");
+
+        // Reflective utility ops: survival non-OP denied, then OP succeeds.
+        menu.carried = new MockModStack("minecraft:dirt", 4, 64, "");
+        ReflectiveUtilityOps uops = new ReflectiveUtilityOps(handles, player, menu, resolver, diag);
+        checkEq(403, VanillaJeiTransferBridge.executeUtility(uops, UtilityRequest.trashCursor()).statusCode, "non-OP trash denied");
+        checkEq(4, menu.carried.count, "cursor untouched");
+
+        player.permLevel = 2;
+        checkEq(200, VanillaJeiTransferBridge.executeUtility(uops, UtilityRequest.trashCursor()).statusCode, "OP trash ok");
+        check(menu.carried.isEmpty(), "cursor cleared");
+        checkEq(200, VanillaJeiTransferBridge.executeUtility(uops, UtilityRequest.giveItem(ITEM_PEARL, 20, 0)).statusCode, "OP give 20 pearls");
+        checkEq(2, player.inv.added.size(), "split into 16 + 4");
+        checkEq(16, player.inv.added.get(0).count, "first stack 16");
+        checkEq(4, player.inv.added.get(1).count, "second stack 4");
+        checkEq(200, VanillaJeiTransferBridge.executeUtility(uops, UtilityRequest.setTime(6000L)).statusCode, "setTime");
+        checkEq(6000L, player.level.dayTime, "dayTime=6000");
+        checkEq(200, VanillaJeiTransferBridge.executeUtility(uops, UtilityRequest.toggleRain()).statusCode, "toggleRain on");
+        check(player.level.raining, "raining=true");
+        checkEq(200, VanillaJeiTransferBridge.executeUtility(uops, UtilityRequest.setGamemode(1)).statusCode, "setGamemode");
+        checkEq(MockModGameType.CREATIVE, player.gm, "gm=CREATIVE");
+        checkEq(200, VanillaJeiTransferBridge.executeUtility(uops, UtilityRequest.heal()).statusCode, "heal");
+        checkEq(20, (int) player.health, "health=20");
+        checkEq(200, VanillaJeiTransferBridge.executeUtility(uops, UtilityRequest.feed()).statusCode, "feed");
+        checkEq(20, player.food.level, "food=20");
+    }
+
+    public static final class Mock17Stack {
+        public final String id;
+        public int stackSize;
+        public final int maxStack;
+        public final int dmg;
+        public final String tag;
+        public Mock17Stack(String id, int stackSize, int maxStack, int dmg, String tag) {
+            this.id = id; this.stackSize = stackSize; this.maxStack = maxStack; this.dmg = dmg; this.tag = tag;
+        }
+        public int getMaxStackSize() { return maxStack; }
+        public Mock17Stack copy() { return new Mock17Stack(id, stackSize, maxStack, dmg, tag); }
+        public boolean isItemEqual(Mock17Stack o) { return id.equals(o.id) && dmg == o.dmg; }
+        public static boolean areItemStackTagsEqual(Mock17Stack a, Mock17Stack b) { return Objects.equals(a.tag, b.tag); }
+    }
+
+    public static final class Mock17Slot {
+        public Mock17Stack stack;
+        public Mock17Stack getStack() { return stack; }
+        public void putStack(Mock17Stack s) { this.stack = s; }
+        public void onSlotChanged() {}
+        public int getSlotStackLimit() { return 64; }
+        public boolean isItemValid(Mock17Stack s) { return true; }
+        public boolean canTakeStack(Mock17Player p) { return true; }
+    }
+
+    public static final class Mock17Container {
+        public final List<Mock17Slot> inventorySlots = new ArrayList<Mock17Slot>();
+        public int detected;
+        public Mock17Container(int n) {
+            for (int i = 0; i < n; i++) {
+                inventorySlots.add(new Mock17Slot());
+            }
+        }
+        public void detectAndSendChanges() { detected++; }
+    }
+
+    public static final class Mock17Inv {
+        public Mock17Stack cursor;
+        public final List<Mock17Stack> added = new ArrayList<Mock17Stack>();
+        public void setItemStack(Mock17Stack s) { this.cursor = s; }
+        public boolean addItemStackToInventory(Mock17Stack s) { added.add(s); return true; }
+    }
+
+    public static final class Mock17Caps {
+        public boolean isCreativeMode;
+    }
+
+    public static final class Mock17Food {
+        public int level = 1;
+        public float sat = 0.0f;
+        public void addStats(int f, float s) { this.level = f; this.sat = s; }
+    }
+
+    public static final class Mock17WorldInfo {
+        public boolean raining;
+        public boolean thundering;
+        public int rainTime;
+        public int thunderTime;
+        public boolean isRaining() { return raining; }
+        public void setRaining(boolean r) { this.raining = r; }
+        public void setThundering(boolean t) { this.thundering = t; }
+        public void setRainTime(int t) { this.rainTime = t; }
+        public void setThunderTime(int t) { this.thunderTime = t; }
+    }
+
+    public static final class Mock17World {
+        public long time = 500L;
+        public final Mock17WorldInfo info = new Mock17WorldInfo();
+        public long getWorldTime() { return time; }
+        public void setWorldTime(long t) { this.time = t; }
+        public boolean isRaining() { return info.raining; }
+        public Mock17WorldInfo getWorldInfo() { return info; }
+    }
+
+    public static final class Mock17Player {
+        public int opLevel;
+        public final Mock17Caps capabilities = new Mock17Caps();
+        public final Mock17Inv inventory = new Mock17Inv();
+        public final Mock17Food food = new Mock17Food();
+        public final Mock17World world = new Mock17World();
+        public float health = 3.0f;
+        public boolean canCommandSenderUseCommand(int lvl, String cmd) { return opLevel >= lvl; }
+        public Mock17World getServerForPlayer() { return world; }
+        public float getMaxHealth() { return 20.0f; }
+        public void setHealth(float h) { this.health = h; }
+        public Mock17Food getFoodStats() { return food; }
+    }
+
+    private static void testReflectiveLegacy17Adapter() throws Exception {
+        String cCont = iname(Mock17Container.class);
+        String cSlot = iname(Mock17Slot.class);
+        String cStk = iname(Mock17Stack.class);
+        String cPl = iname(Mock17Player.class);
+        String cInv = iname(Mock17Inv.class);
+        String cCaps = iname(Mock17Caps.class);
+        String cFood = iname(Mock17Food.class);
+        String cWorld = iname(Mock17World.class);
+        String cInfo = iname(Mock17WorldInfo.class);
+
+        SymbolTable sym = SymbolTable.parse(buildMvmap(SymbolTable.MC_1_7_10, Arrays.asList(
+            clsEntry("net/minecraft/inventory/Container", cCont),
+            clsEntry("net/minecraft/inventory/ContainerWorkbench", cCont),
+            clsEntry("net/minecraft/inventory/Slot", cSlot),
+            clsEntry("net/minecraft/item/ItemStack", cStk),
+            clsEntry("net/minecraft/entity/EntityLivingBase", cPl),
+            clsEntry("net/minecraft/entity/player/EntityPlayer", cPl),
+            clsEntry("net/minecraft/entity/player/EntityPlayerMP", cPl),
+            clsEntry("net/minecraft/entity/player/InventoryPlayer", cInv),
+            clsEntry("net/minecraft/entity/player/PlayerCapabilities", cCaps),
+            clsEntry("net/minecraft/util/FoodStats", cFood),
+            clsEntry("net/minecraft/world/World", cWorld),
+            clsEntry("net/minecraft/world/WorldServer", cWorld),
+            clsEntry("net/minecraft/world/storage/WorldInfo", cInfo),
+            fldEntry("net/minecraft/inventory/Container", "inventorySlots", "inventorySlots", "Ljava/util/List;"),
+            fldEntry("net/minecraft/item/ItemStack", "stackSize", "stackSize", "I"),
+            fldEntry("net/minecraft/entity/player/EntityPlayer", "inventory", "inventory", "L" + cInv + ";"),
+            fldEntry("net/minecraft/entity/player/EntityPlayer", "capabilities", "capabilities", "L" + cCaps + ";"),
+            fldEntry("net/minecraft/entity/player/PlayerCapabilities", "isCreativeMode", "isCreativeMode", "Z"),
+            mthEntry("net/minecraft/inventory/Container", "detectAndSendChanges", "()V", "detectAndSendChanges", "()V"),
+            mthEntry("net/minecraft/inventory/Slot", "getStack", "()Lnet/minecraft/item/ItemStack;", "getStack", "()L" + cStk + ";"),
+            mthEntry("net/minecraft/inventory/Slot", "putStack", "(Lnet/minecraft/item/ItemStack;)V", "putStack", "(L" + cStk + ";)V"),
+            mthEntry("net/minecraft/inventory/Slot", "onSlotChanged", "()V", "onSlotChanged", "()V"),
+            mthEntry("net/minecraft/inventory/Slot", "getSlotStackLimit", "()I", "getSlotStackLimit", "()I"),
+            mthEntry("net/minecraft/inventory/Slot", "isItemValid", "(Lnet/minecraft/item/ItemStack;)Z", "isItemValid", "(L" + cStk + ";)Z"),
+            mthEntry("net/minecraft/inventory/Slot", "canTakeStack", "(Lnet/minecraft/entity/player/EntityPlayer;)Z", "canTakeStack", "(L" + cPl + ";)Z"),
+            mthEntry("net/minecraft/item/ItemStack", "getMaxStackSize", "()I", "getMaxStackSize", "()I"),
+            mthEntry("net/minecraft/item/ItemStack", "copy", "()Lnet/minecraft/item/ItemStack;", "copy", "()L" + cStk + ";"),
+            mthEntry("net/minecraft/item/ItemStack", "isItemEqual", "(Lnet/minecraft/item/ItemStack;)Z", "isItemEqual", "(L" + cStk + ";)Z"),
+            mthEntry("net/minecraft/item/ItemStack", "areItemStackTagsEqual", "(Lnet/minecraft/item/ItemStack;Lnet/minecraft/item/ItemStack;)Z", "areItemStackTagsEqual", "(L" + cStk + ";L" + cStk + ";)Z"),
+            mthEntry("net/minecraft/entity/player/EntityPlayerMP", "canCommandSenderUseCommand", "(ILjava/lang/String;)Z", "canCommandSenderUseCommand", "(ILjava/lang/String;)Z"),
+            mthEntry("net/minecraft/entity/player/InventoryPlayer", "setItemStack", "(Lnet/minecraft/item/ItemStack;)V", "setItemStack", "(L" + cStk + ";)V"),
+            mthEntry("net/minecraft/entity/player/InventoryPlayer", "addItemStackToInventory", "(Lnet/minecraft/item/ItemStack;)Z", "addItemStackToInventory", "(L" + cStk + ";)Z"),
+            mthEntry("net/minecraft/entity/player/EntityPlayerMP", "getServerForPlayer", "()Lnet/minecraft/world/WorldServer;", "getServerForPlayer", "()L" + cWorld + ";"),
+            mthEntry("net/minecraft/world/World", "getWorldTime", "()J", "getWorldTime", "()J"),
+            mthEntry("net/minecraft/world/World", "setWorldTime", "(J)V", "setWorldTime", "(J)V"),
+            mthEntry("net/minecraft/world/World", "isRaining", "()Z", "isRaining", "()Z"),
+            mthEntry("net/minecraft/world/World", "getWorldInfo", "()Lnet/minecraft/world/storage/WorldInfo;", "getWorldInfo", "()L" + cInfo + ";"),
+            mthEntry("net/minecraft/world/storage/WorldInfo", "isRaining", "()Z", "isRaining", "()Z"),
+            mthEntry("net/minecraft/world/storage/WorldInfo", "setRaining", "(Z)V", "setRaining", "(Z)V"),
+            mthEntry("net/minecraft/world/storage/WorldInfo", "setThundering", "(Z)V", "setThundering", "(Z)V"),
+            mthEntry("net/minecraft/world/storage/WorldInfo", "setRainTime", "(I)V", "setRainTime", "(I)V"),
+            mthEntry("net/minecraft/world/storage/WorldInfo", "setThunderTime", "(I)V", "setThunderTime", "(I)V"),
+            mthEntry("net/minecraft/entity/EntityLivingBase", "getMaxHealth", "()F", "getMaxHealth", "()F"),
+            mthEntry("net/minecraft/entity/EntityLivingBase", "setHealth", "(F)V", "setHealth", "(F)V"),
+            mthEntry("net/minecraft/entity/player/EntityPlayer", "getFoodStats", "()Lnet/minecraft/util/FoodStats;", "getFoodStats", "()L" + cFood + ";"),
+            mthEntry("net/minecraft/util/FoodStats", "addStats", "(IF)V", "addStats", "(IF)V")
+        )));
+
+        ReflectiveHandles h = ReflectiveHandles.bind(sym, VanillaJeiTransferBridgeTest.class.getClassLoader(),
+            MethodHandles.publicLookup(), null);
+        check(h.legacy17 && h.isMenuReady(), "1.7.10 handles ready");
+
+        Mock17Container cont = new Mock17Container(46);
+        Mock17Player pl = new Mock17Player();
+        cont.inventorySlots.get(10).stack = new Mock17Stack("minecraft:oak_planks", 8, 64, 0, null);
+        ItemIdentityResolver resolver = new ItemIdentityResolver() {
+            @Override public long itemHash(Object s) { return Xxh64.hash(((Mock17Stack) s).id); }
+            @Override public int metaId(Object s) { return ((Mock17Stack) s).dmg; }
+        };
+        ReflectiveMenuOps mops = new ReflectiveMenuOps(h, cont, pl, resolver, 0, null);
+        TransferResult res = VanillaJeiTransferBridge.executeTransfer(
+            mops, VanillaMenuLayout.CRAFTING, TransferRequest.of(1, TransferMode.CRAFT_STACK, 2, 1, false),
+            new RecipeSlot[] {
+                RecipeSlot.exact(0, ITEM_OAK_PLANKS, 1),
+                RecipeSlot.exact(1, ITEM_OAK_PLANKS, 1)
+            });
+        checkEq(JeiTransferStatus.OK, res.status, "1.7.10 transfer ok");
+        checkEq(4, res.craftCount, "1.7.10 4 crafts");
+        checkEq(4, cont.inventorySlots.get(1).stack.stackSize, "slot 1 = 4");
+        checkEq(4, cont.inventorySlots.get(2).stack.stackSize, "slot 2 = 4");
+        checkEq(null, cont.inventorySlots.get(10).stack, "slot 10 cleared to null in 1.7.10");
+        checkEq(1, cont.detected, "detectAndSendChanges invoked");
+
+        // 1.7.10 utility ops.
+        ReflectiveUtilityOps uops = new ReflectiveUtilityOps(h, pl, cont, resolver, null);
+        pl.inventory.cursor = new Mock17Stack("minecraft:dirt", 3, 64, 0, null);
+        checkEq(403, VanillaJeiTransferBridge.executeUtility(uops, UtilityRequest.trashCursor()).statusCode, "1.7 non-OP denied");
+        pl.capabilities.isCreativeMode = true;
+        checkEq(200, VanillaJeiTransferBridge.executeUtility(uops, UtilityRequest.trashCursor()).statusCode, "1.7 creative trash ok");
+        checkEq(null, pl.inventory.cursor, "1.7 cursor cleared to null");
+        checkEq(403, VanillaJeiTransferBridge.executeUtility(uops, UtilityRequest.setTime(0L)).statusCode, "1.7 creative setTime denied");
+        pl.opLevel = 2;
+        checkEq(200, VanillaJeiTransferBridge.executeUtility(uops, UtilityRequest.setWeather(WeatherKind.THUNDER, 300)).statusCode, "1.7 thunder");
+        check(pl.world.info.raining && pl.world.info.thundering, "1.7 raining & thundering");
+        checkEq(200, VanillaJeiTransferBridge.executeUtility(uops, UtilityRequest.feed()).statusCode, "1.7 feed");
+        checkEq(20, pl.food.level, "1.7 food=20");
+    }
+
+    // -----------------------------------------------------------------------
+    // Helpers and fakes
+    // -----------------------------------------------------------------------
+
+    private static RecipeSlot[] chestRecipe(long plank) {
+        return new RecipeSlot[] {
+            RecipeSlot.exact(0, plank, 1), RecipeSlot.exact(1, plank, 1), RecipeSlot.exact(2, plank, 1),
+            RecipeSlot.exact(3, plank, 1), RecipeSlot.empty(4),           RecipeSlot.exact(5, plank, 1),
+            RecipeSlot.exact(6, plank, 1), RecipeSlot.exact(7, plank, 1), RecipeSlot.exact(8, plank, 1)
+        };
+    }
+
+    private static void checkSnapshotsEqual(SlotSnapshot[] a, SlotSnapshot[] b, String msg) {
+        checkEq(a.length, b.length, msg + " len");
+        for (int i = 0; i < a.length; i++) {
+            checkEq(a[i].itemHash, b[i].itemHash, msg + " slot " + i + " hash");
+            checkEq(a[i].count, b[i].count, msg + " slot " + i + " count");
+            checkEq(a[i].metaId, b[i].metaId, msg + " slot " + i + " meta");
+        }
+    }
+
+    private interface ThrowingRunnable {
+        void run();
+    }
+
+    private static void expectIAE(String label, ThrowingRunnable r) {
+        try {
+            r.run();
+        } catch (IllegalArgumentException expected) {
+            return;
+        }
+        throw new AssertionError("Expected IllegalArgumentException for: " + label);
+    }
+
+    private static void putLe64(byte[] dst, int off, long v) {
+        Xxh64.putLe32(dst, off, (int) v);
+        Xxh64.putLe32(dst, off + 4, (int) (v >>> 32));
+    }
+
+    private static String iname(Class<?> c) {
+        return c.getName().replace('.', '/');
+    }
+
+    private static final class FakeMenuOps implements MenuOps {
+        private final SlotSnapshot[] slots;
+        private final int defaultSlotCap;
+        private final int rev;
+        final Map<Integer, Integer> slotCaps = new HashMap<Integer, Integer>();
+        final Set<Integer> blockedPickup = new HashSet<Integer>();
+        final Map<Integer, Long> ghostSlots = new HashMap<Integer, Long>();
+        boolean ghostSupported;
+        int readCalls;
+        int writeCalls;
+        int broadcastCalls;
+        int failOnWriteCall = -1;
+
+        FakeMenuOps(int size, int rev) {
+            this(size, rev, 64);
+        }
+
+        FakeMenuOps(int size, int rev, int defaultSlotCap) {
+            this.slots = new SlotSnapshot[size];
+            Arrays.fill(this.slots, SlotSnapshot.EMPTY);
+            this.rev = rev;
+            this.defaultSlotCap = defaultSlotCap;
+        }
+
+        void set(int idx, SlotSnapshot s) {
+            slots[idx] = s == null ? SlotSnapshot.EMPTY : s;
+        }
+
+        SlotSnapshot[] snapshotAll() {
+            return slots.clone();
+        }
+
+        Map<String, Long> massMap() {
+            Map<String, Long> map = new HashMap<String, Long>();
+            for (int i = 0; i < slots.length; i++) {
+                SlotSnapshot s = slots[i];
+                if (!s.isEmpty()) {
+                    String k = Long.toHexString(s.itemHash) + ":" + s.metaId;
+                    Long prev = map.get(k);
+                    map.put(k, (prev == null ? 0L : prev.longValue()) + s.count);
+                }
+            }
+            return map;
+        }
+
+        @Override public int slotCount() { return slots.length; }
+        @Override public int currentRevision() { return rev; }
+        @Override public SlotSnapshot readSlot(int slotIndex) { readCalls++; return slots[slotIndex]; }
+        @Override public int slotMaxStackSize(int slotIndex) {
+            Integer c = slotCaps.get(slotIndex);
+            return c != null ? c.intValue() : defaultSlotCap;
+        }
+        @Override public boolean mayPlace(int slotIndex, SlotSnapshot stack) { return true; }
+        @Override public boolean mayPickup(int slotIndex) { return !blockedPickup.contains(slotIndex); }
+        @Override public void writeSlot(int slotIndex, SlotSnapshot template, int count) {
+            writeCalls++;
+            if (failOnWriteCall > 0 && writeCalls == failOnWriteCall) {
+                throw new IllegalStateException("Injected commit write failure");
+            }
+            if (template == null || template.isEmpty() || count <= 0) {
+                slots[slotIndex] = SlotSnapshot.EMPTY;
+            } else {
+                slots[slotIndex] = new SlotSnapshot(template.itemHash, count, template.maxStack, template.metaId, template.hostToken);
+            }
+        }
+        @Override public void broadcastChanges() { broadcastCalls++; }
+        @Override public boolean supportsGhostSlots() { return ghostSupported; }
+        @Override public void setGhostSlot(int slotIndex, long itemHash, int count, int metaId) {
+            if (itemHash == 0L || count <= 0) {
+                ghostSlots.remove(slotIndex);
+            } else {
+                ghostSlots.put(slotIndex, itemHash);
+            }
+        }
+    }
+
+    private static final class FakeUtilityOps implements UtilityOps {
+        private final boolean op;
+        private final boolean creative;
+        long dayTime;
+        WeatherKind weather = WeatherKind.CLEAR;
+        int mutations;
+
+        FakeUtilityOps(boolean op, boolean creative) {
+            this.op = op;
+            this.creative = creative;
+        }
+
+        @Override public boolean hasPermission(int level) { return op && level <= 2; }
+        @Override public boolean isCreative() { return creative; }
+        @Override public boolean trashCursor() { mutations++; return true; }
+        @Override public boolean giveItem(long h, int c, int m) { mutations++; return true; }
+        @Override public long getDayTime() { return dayTime; }
+        @Override public boolean setDayTime(long t) { dayTime = t; mutations++; return true; }
+        @Override public boolean isRaining() { return weather != WeatherKind.CLEAR; }
+        @Override public boolean setWeather(WeatherKind w, int d) { weather = w; mutations++; return true; }
+        @Override public boolean setGamemode(int gm) { mutations++; return true; }
+        @Override public boolean heal() { mutations++; return true; }
+        @Override public boolean feed() { mutations++; return true; }
+    }
+
+    private static final class RawEntry {
+        final String key;
+        final long hash;
+        final String obfName;
+        final String obfDesc;
+        final int flags;
+
+        RawEntry(String key, String obfName, String obfDesc, int flags) {
+            this.key = key;
+            this.hash = Xxh64.hash(key);
+            this.obfName = obfName;
+            this.obfDesc = obfDesc;
+            this.flags = flags;
+        }
+    }
+
+    private static RawEntry clsEntry(String canonical, String target) {
+        return new RawEntry("C\t" + canonical, target, "", SymbolTable.KIND_CLASS);
+    }
+
+    private static RawEntry fldEntry(String owner, String name, String target, String desc) {
+        return new RawEntry("F\t" + owner + "\t" + name, target, desc, SymbolTable.KIND_FIELD);
+    }
+
+    private static RawEntry mthEntry(String owner, String name, String desc, String target, String targetDesc) {
+        return new RawEntry("M\t" + owner + "\t" + name + "\t" + desc, target, targetDesc, SymbolTable.KIND_METHOD);
+    }
+
+    private static byte[] buildMvmap(int mcCode, List<RawEntry> input) throws IOException {
+        List<RawEntry> list = new ArrayList<RawEntry>(input);
+        list.sort(new Comparator<RawEntry>() {
+            @Override
+            public int compare(RawEntry a, RawEntry b) {
+                int c = Long.compareUnsigned(a.hash, b.hash);
+                return c != 0 ? c : a.key.compareTo(b.key);
+            }
+        });
+        ByteArrayOutputStream pool = new ByteArrayOutputStream();
+        int n = list.size();
+        int[] ko = new int[n], kl = new int[n], no = new int[n], nl = new int[n], doff = new int[n], dl = new int[n];
+        int cc = 0, fc = 0, mc = 0;
+        for (int i = 0; i < n; i++) {
+            RawEntry e = list.get(i);
+            byte[] kb = e.key.getBytes(StandardCharsets.UTF_8);
+            byte[] nb = e.obfName.getBytes(StandardCharsets.UTF_8);
+            byte[] db = e.obfDesc.getBytes(StandardCharsets.UTF_8);
+            ko[i] = pool.size(); kl[i] = kb.length; pool.write(kb);
+            no[i] = pool.size(); nl[i] = nb.length; pool.write(nb);
+            if (db.length > 0) {
+                doff[i] = pool.size(); dl[i] = db.length; pool.write(db);
+            }
+            int kind = e.flags & SymbolTable.KIND_MASK;
+            if (kind == SymbolTable.KIND_CLASS) { cc++; }
+            else if (kind == SymbolTable.KIND_FIELD) { fc++; }
+            else { mc++; }
+        }
+        byte[] poolBytes = pool.toByteArray();
+        int bodyLen = SymbolTable.HEADER_BYTES + n * SymbolTable.ENTRY_BYTES + poolBytes.length;
+        byte[] out = new byte[bodyLen + SymbolTable.CHECKSUM_BYTES];
+        byte[] magic = {'M', 'V', 'M', 'A', 'P', 0, 0, 1};
+        System.arraycopy(magic, 0, out, 0, 8);
+        Xxh64.putLe32(out, 8, mcCode);
+        Xxh64.putLe32(out, 12, cc);
+        Xxh64.putLe32(out, 16, fc);
+        Xxh64.putLe32(out, 20, mc);
+        Xxh64.putLe32(out, 24, poolBytes.length);
+        for (int i = 0; i < n; i++) {
+            RawEntry e = list.get(i);
+            int off = SymbolTable.HEADER_BYTES + i * SymbolTable.ENTRY_BYTES;
+            Xxh64.putLe32(out, off, (int) e.hash);
+            Xxh64.putLe32(out, off + 4, (int) (e.hash >>> 32));
+            Xxh64.putLe32(out, off + 8, ko[i]);
+            Xxh64.putLe32(out, off + 12, kl[i]);
+            Xxh64.putLe32(out, off + 16, no[i]);
+            Xxh64.putLe32(out, off + 20, nl[i]);
+            Xxh64.putLe32(out, off + 24, doff[i]);
+            Xxh64.putLe32(out, off + 28, dl[i]);
+            Xxh64.putLe32(out, off + 32, e.flags);
+        }
+        System.arraycopy(poolBytes, 0, out, SymbolTable.HEADER_BYTES + n * SymbolTable.ENTRY_BYTES, poolBytes.length);
+        byte[] digest = Blake3.hash(out, 0, bodyLen);
+        System.arraycopy(digest, 0, out, bodyLen, SymbolTable.CHECKSUM_BYTES);
+        return out;
+    }
+}
