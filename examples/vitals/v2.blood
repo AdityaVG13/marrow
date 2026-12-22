@@ -65,6 +65,7 @@ priv struct VitalsLiveBox {
     pub last_dim: i32
     pub client_ticks: u64
     pub hud_frames: u64
+    pub last_wall_ns: u64
     pub scratch: V2TextScratch
 }
 
@@ -163,6 +164,7 @@ priv fn vhk_fresh_box() -> VitalsLiveBox {
         last_dim: 0i32
         client_ticks: 0u64
         hud_frames: 0u64
+        last_wall_ns: 0u64
         scratch: v2_scratch_new()
     }
 }
@@ -292,8 +294,33 @@ priv fn v2_surface_style(fill: u32, border: u32) -> marrow.SurfaceStyle {
     }
 }
 
+priv fn v2_has_display_fps(fps_ewma: f32) -> bool {
+    fps_ewma > 0.0f32 && std.f32.is_finite(fps_ewma) && round_u32(fps_ewma) > 0u32
+}
+
+priv fn v2_sample_dt_sec(mut last_wall_ns: u64) -> f32 needs { marrow.Core } {
+    let dt: f32 = marrow.Core.dt()
+    if dt > 0.0f32 && std.f32.is_finite(dt) {
+        last_wall_ns = 0u64
+        return dt
+    }
+    let now_ns: u64 = marrow.Core.wall_time_ns()
+    let fallback_dt: f32 = if last_wall_ns > 0u64 && now_ns > last_wall_ns {
+        let delta_sec: f64 = (now_ns - last_wall_ns).to_f64() * 1.0e-9f64
+        let clamped: f64 = if delta_sec > 10.0f64 { 10.0f64 } else { delta_sec }
+        clamped.to_f32()
+    } else {
+        0.0f32
+    }
+    if now_ns > 0u64 {
+        last_wall_ns = now_ns
+    }
+    fallback_dt
+}
+
 priv fn v2_push_tenths(mut out: str, v: f32) {
-    let t: u32 = (math.clamp_f32(v, 0.0f32, 99999.9f32) * 10.0f32 + 0.5f32).to_u32()
+    let safe_v: f32 = if v > 0.0f32 && std.f32.is_finite(v) { v } else { 0.0f32 }
+    let t: u32 = (math.clamp_f32(safe_v, 0.0f32, 99999.9f32) * 10.0f32 + 0.5f32).to_u32()
     out.push_u64((t / 10u32).to_u64())
     out.push(".")
     out.push_u64((t % 10u32).to_u64())
@@ -353,13 +380,18 @@ priv fn v2_fmt_coords_slash(mut out: str, pos: marrow.Vec3d) {
 
 priv fn v2_fmt_summary(mut out: str, has_fps: bool, fps_ewma: f32, ms_avg: f32, mods: u32) {
     std.text.clear(mut out)
-    if has_fps {
-        out.push_u64(round_u32(fps_ewma).to_u64())
-        out.push(" FPS | ")
-        v2_push_tenths(mut out, ms_avg)
-        out.push(" ms | ")
+    let fps_int: u32 = if has_fps && v2_has_display_fps(fps_ewma) && ms_avg > 0.0f32 && std.f32.is_finite(ms_avg) {
+        round_u32(fps_ewma)
     } else {
-        out.push("-- FPS | -- ms | ")
+        0u32
+    }
+    if fps_int > 0u32 {
+        out.push_u64(fps_int.to_u64())
+        out.push(" FPS \u{00B7} ")
+        v2_push_tenths(mut out, ms_avg)
+        out.push(" ms \u{00B7} ")
+    } else {
+        out.push("-- FPS \u{00B7} -- ms \u{00B7} ")
     }
     out.push_u64(mods.to_u64())
     out.push(if mods == 1u32 { " mod" } else { " mods" })
@@ -367,14 +399,14 @@ priv fn v2_fmt_summary(mut out: str, has_fps: bool, fps_ewma: f32, ms_avg: f32, 
 
 priv fn v2_fmt_stats(mut out: str, st: VitalsState) {
     std.text.clear(mut out)
-    if st.sample_count > 0u32 {
+    if st.sample_count > 0u32 && st.p95_ms > 0.0f32 && std.f32.is_finite(st.p95_ms) && std.f32.is_finite(st.p1_low_fps) {
         out.push("p95 ")
         v2_push_tenths(mut out, st.p95_ms)
-        out.push(" ms | 1% ")
+        out.push(" ms \u{00B7} 1% ")
         out.push_u64(round_u32(st.p1_low_fps).to_u64())
-        out.push(" fps | boot ")
+        out.push(" fps \u{00B7} boot ")
     } else {
-        out.push("p95 -- ms | 1% -- fps | boot ")
+        out.push("p95 -- ms \u{00B7} 1% -- fps \u{00B7} boot ")
     }
     v2_push_boot_us(mut out, st.boot_us)
 }
@@ -383,7 +415,7 @@ priv fn v2_fmt_mod_row(mut out: str, slot: u32, us: u32) {
     std.text.clear(mut out)
     out.push("slot ")
     out.push_u64(slot.to_u64())
-    out.push(" | ")
+    out.push(" \u{00B7} ")
     out.push_u64(us.to_u64())
     out.push(" us")
 }
@@ -622,7 +654,7 @@ priv fn v2_render_hud_with_scratch(
     let top_slot: [u32; 4] = [0u32; 4]
     let top_us: [u32; 4] = [0u32; 4]
     let (mods, top_n): (u32, u64) = v2_collect_top_mods(mut top_slot, mut top_us)
-    let has_fps: bool = st.fps_ewma > 0.0f32 && std.f32.is_finite(st.fps_ewma)
+    let has_fps: bool = v2_has_display_fps(st.fps_ewma)
     let ms_avg: f32 = if has_fps { 1000.0f32 / st.fps_ewma } else { 0.0f32 }
     v2_fmt_summary(mut scratch.summary, has_fps, st.fps_ewma, ms_avg, mods)
     let chip: str = if st.expanded { "[-]" } else { "[+]" }
@@ -774,7 +806,7 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.WorldR
             let live: VitalsLiveBox = move slot
             defer vhk_release_live_box(handle, persisted, move live)
             v2_poll_f6_toggle(mut live.state, mut live.input, marrow.Input.key_down(marrow.KEY_F6))
-            record_frame(mut live.state, marrow.Core.dt())
+            record_frame(mut live.state, v2_sample_dt_sec(mut live.last_wall_ns))
             live.hud_frames += 1u64
             if !live.state.visible {
                 live.input.prev_mouse_left = (marrow.Input.mouse_buttons() & 1u32) != 0u32

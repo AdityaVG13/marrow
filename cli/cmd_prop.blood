@@ -1079,7 +1079,8 @@ priv fn prop_manifest_case(mut rng: u64, c: u64) -> Option<str> {
             let _ = manifest.parse_manifest(bad_missing)?
             false
         } catch {
-            _ => true,
+            manifest.ManifestError.MissingField { .. } => true,
+            e => return .Some("parse_manifest missing id returned ${format_manifest_err(e)}"),
         }
         if !missing_rejected {
             return .Some("parse_manifest accepted manifest without id")
@@ -1089,7 +1090,8 @@ priv fn prop_manifest_case(mut rng: u64, c: u64) -> Option<str> {
             let _ = manifest.parse_manifest(bad_hook)?
             false
         } catch {
-            _ => true,
+            manifest.ManifestError.Syntax { .. } => true,
+            e => return .Some("parse_manifest unknown hook returned ${format_manifest_err(e)}"),
         }
         if !hook_rejected {
             return .Some("parse_manifest accepted unknown hook name")
@@ -1464,7 +1466,7 @@ priv fn prop_video_case(mut rng: u64, c: u64) -> Option<str> {
     let dec0: Vec<u8> = try {
         video.rle_decode_rgba8(comp0.view_of(), expected_px, video.MAX_FRAME_PIXELS)?
     } catch {
-        _ => return .Some("rle_decode_rgba8 failed on valid frame (${w}x${h})"),
+        e => return .Some("rle_decode_rgba8 failed (${prop_video_err_name(e)}) on valid frame (${w}x${h})"),
     }
     if !std.bytes.eq(f0_px, dec0.view_of()) {
         return .Some("PackBits RLE round-trip pixel mismatch (${w}x${h})")
@@ -1474,12 +1476,12 @@ priv fn prop_video_case(mut rng: u64, c: u64) -> Option<str> {
     let raw: Vec<u8> = try {
         video.encode_mvid_stream(w, h, fps, flags, frames.view_of())?
     } catch {
-        _ => return .Some("encode_mvid_stream failed on valid frames"),
+        e => return .Some("encode_mvid_stream failed (${prop_video_err_name(e)}) on valid frames"),
     }
     let stream: video.MvidStream = try {
         video.decode_mvid_stream(raw.view_of(), video.MAX_FRAME_PIXELS, 16u32)?
     } catch {
-        _ => return .Some("decode_mvid_stream failed on valid stream"),
+        e => return .Some("decode_mvid_stream failed (${prop_video_err_name(e)}) on valid stream"),
     }
 
     let expected_flags: u32 = flags | video.MVID_FLAG_RLE_RGBA8
@@ -1586,7 +1588,7 @@ priv fn prop_verify_deterministic_gzip_nbt(data: [u8]) -> Option<str> {
     let plain: Vec<u8> = try {
         std.compress.deflate.inflate(data[10u64..body_end], opts)?
     } catch {
-        _ => return .Some("gzip DEFLATE body failed to inflate"),
+        e => return .Some("gzip DEFLATE body failed to inflate (${prop_deflate_err_name(e)})"),
     }
     if std.hash.crc32(plain.view_of()) != stored_crc {
         return .Some("gzip trailer CRC-32 mismatch")
@@ -1711,6 +1713,48 @@ priv struct PropZipFileSpec {
     pub data: Vec<u8>
 }
 
+priv fn prop_video_err_name(e: video.VideoError) -> str {
+    match e {
+        video.VideoError.Truncated => "Truncated",
+        video.VideoError.BadMagic => "BadMagic",
+        video.VideoError.BadVersion => "BadVersion",
+        video.VideoError.BadDimensions => "BadDimensions",
+        video.VideoError.BadChecksum => "BadChecksum",
+        video.VideoError.FrameTooLarge => "FrameTooLarge",
+        video.VideoError.BadRle => "BadRle",
+    }
+}
+
+priv fn prop_deflate_err_name(e: std.compress.deflate.Error) -> str {
+    match e {
+        std.compress.deflate.Error.Malformed => "Malformed",
+        std.compress.deflate.Error.Truncated => "Truncated",
+        std.compress.deflate.Error.OutputTooLarge => "OutputTooLarge",
+        std.compress.deflate.Error.ChecksumMismatch => "ChecksumMismatch",
+        std.compress.deflate.Error.BlockLimit => "BlockLimit",
+        std.compress.deflate.Error.UnsupportedDictionary => "UnsupportedDictionary",
+    }
+}
+
+priv fn prop_zip_err_name(e: zip.ZipError) -> str {
+    match e {
+        zip.ZipError.Truncated => "Truncated",
+        zip.ZipError.BadEocd => "BadEocd",
+        zip.ZipError.BadCentralDir => "BadCentralDir",
+        zip.ZipError.BadLocalHeader => "BadLocalHeader",
+        zip.ZipError.UnsupportedMethod => "UnsupportedMethod",
+        zip.ZipError.Zip64Unsupported => "Zip64Unsupported",
+        zip.ZipError.ZipBomb => "ZipBomb",
+        zip.ZipError.UnsafePath => "UnsafePath",
+        zip.ZipError.SymlinkRejected => "SymlinkRejected",
+        zip.ZipError.BadCrc => "BadCrc",
+        zip.ZipError.TooManyEntries => "TooManyEntries",
+        zip.ZipError.DuplicateEntry => "DuplicateEntry",
+        zip.ZipError.BadName => "BadName",
+        zip.ZipError.CompressFailed => "CompressFailed",
+    }
+}
+
 priv fn prop_zip_err_is_bad_crc(e: zip.ZipError) -> bool {
     match e {
         .BadCrc => true,
@@ -1725,7 +1769,7 @@ priv fn prop_zip_err_is_bad_local(e: zip.ZipError) -> bool {
     }
 }
 
-priv fn prop_zip_read_all_ok(raw: [u8]) -> bool {
+priv fn prop_zip_read_all_err(raw: [u8]) -> Option<zip.ZipError> {
     try {
         let arch: zip.ZipArchive = zip.open_zip(raw, 64u32, 131_072u64)?
         let i: u64 = 0u64
@@ -1733,22 +1777,26 @@ priv fn prop_zip_read_all_ok(raw: [u8]) -> bool {
             let _ = zip.read_entry(raw, arch.entries[i], 131_072u64, 1000u32)?
             i += 1u64
         }
-        true
+        .None
     } catch {
-        _ => false,
+        e => .Some(e),
     }
+}
+
+priv fn prop_zip_open_rejected(raw: [u8]) -> bool {
+    let err_opt: Option<zip.ZipError> = try {
+        let _ = zip.open_zip(raw, 64u32, 131_072u64)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    err_opt is .Some(_)
 }
 
 priv fn prop_zip_case(mut rng: u64, c: u64) -> Option<str> {
     if c == 0u64 {
         let empty: [u8; 0] = []
-        let empty_rejected: bool = try {
-            let _ = zip.open_zip(empty, 32u32, 65536u64)?
-            false
-        } catch {
-            _ => true,
-        }
-        if !empty_rejected {
+        if !prop_zip_open_rejected(empty) {
             return .Some("open_zip accepted empty slice")
         }
         let unsafe_names: [str; 5] = ["", "../escape.txt", "/etc/passwd", "a\\b.txt", "C:/win.txt"]
@@ -1766,7 +1814,8 @@ priv fn prop_zip_case(mut rng: u64, c: u64) -> Option<str> {
             zip.ZipWriter.add_file(mut uw, "../escape.txt", payload, false)?
             false
         } catch {
-            _ => true,
+            zip.ZipError.UnsafePath => true,
+            e => return .Some("ZipWriter traversal returned ${prop_zip_err_name(e)}"),
         }
         if !writer_rejected {
             return .Some("ZipWriter accepted traversal path")
@@ -1783,14 +1832,10 @@ priv fn prop_zip_case(mut rng: u64, c: u64) -> Option<str> {
         let fdata: Vec<u8> = prop_rng_bytes(mut rng, flen)
         let fname: str = "dir_${fi}/f_${c}_${fi}.bin"
         let compress: bool = (prop_splitmix_next(mut rng) & 1u64) == 1u64
-        let added: bool = try {
+        try {
             zip.ZipWriter.add_file(mut zw, fname, fdata.view_of(), compress)?
-            true
         } catch {
-            _ => false,
-        }
-        if !added {
-            return .Some("ZipWriter.add_file failed on valid entry ${fname}")
+            e => return .Some("ZipWriter.add_file failed (${prop_zip_err_name(e)}) on valid entry ${fname}"),
         }
         specs.push(PropZipFileSpec { name: move fname, data: move fdata })
         fi += 1u64
@@ -1802,7 +1847,7 @@ priv fn prop_zip_case(mut rng: u64, c: u64) -> Option<str> {
     let parsed: zip.ZipArchive = try {
         zip.open_zip(raw, 64u32, 131_072u64)?
     } catch {
-        _ => return .Some("open_zip rejected valid archive"),
+        e => return .Some("open_zip rejected valid archive (${prop_zip_err_name(e)})"),
     }
     if parsed.entries.len() != n_files {
         return .Some("zip entry count mismatch")
@@ -1814,7 +1859,7 @@ priv fn prop_zip_case(mut rng: u64, c: u64) -> Option<str> {
                 let got: Vec<u8> = try {
                     zip.read_entry(raw, parsed.entries[idx], 131_072u64, 1000u32)?
                 } catch {
-                    _ => return .Some("read_entry failed on valid entry ${specs[ci].name}"),
+                    e => return .Some("read_entry failed (${prop_zip_err_name(e)}) on valid entry ${specs[ci].name}"),
                 }
                 if !std.bytes.eq(got.view_of(), specs[ci].data.view_of()) {
                     return .Some("zip round-trip payload mismatch for ${specs[ci].name}")
@@ -1827,13 +1872,7 @@ priv fn prop_zip_case(mut rng: u64, c: u64) -> Option<str> {
 
     // Truncation at random cut in 0..archive.len() must fail open_zip.
     let cut: u64 = prop_rng_range(mut rng, 0u64, archive.len())
-    let trunc_rejected: bool = try {
-        let _ = zip.open_zip(raw[0u64..cut], 64u32, 131_072u64)?
-        false
-    } catch {
-        _ => true,
-    }
-    if !trunc_rejected {
+    if !prop_zip_open_rejected(raw[0u64..cut]) {
         return .Some("open_zip accepted truncated archive (${cut}/${archive.len()})")
     }
 
@@ -1842,12 +1881,7 @@ priv fn prop_zip_case(mut rng: u64, c: u64) -> Option<str> {
     let eocd_off: u64 = archive.len() - 22u64
     let eo_flip: u64 = eocd_off + prop_rng_range(mut rng, 0u64, 4u64)
     bad_eocd[eo_flip] = bad_eocd[eo_flip] ^ prop_rng_nonzero_u8(mut rng)
-    let eocd_rejected: bool = try {
-        let _ = zip.open_zip(bad_eocd.view_of(), 64u32, 131_072u64)?
-        false
-    } catch {
-        _ => true,
-    }
+    let eocd_rejected: bool = prop_zip_open_rejected(bad_eocd.view_of())
     if !eocd_rejected {
         return .Some("open_zip accepted corrupted EOCD signature")
     }
@@ -1888,7 +1922,7 @@ priv fn prop_zip_case(mut rng: u64, c: u64) -> Option<str> {
     let bad_lh: Vec<u8> = archive.clone()
     let lh_flip: u64 = prop_rng_range(mut rng, 0u64, 4u64)
     bad_lh[lh_flip] = bad_lh[lh_flip] ^ prop_rng_nonzero_u8(mut rng)
-    if prop_zip_read_all_ok(bad_lh.view_of()) {
+    if prop_zip_read_all_err(bad_lh.view_of()) is .None {
         return .Some("corrupted local header signature was accepted")
     }
 
@@ -1913,7 +1947,7 @@ priv fn prop_zip_case(mut rng: u64, c: u64) -> Option<str> {
                 p_mask = p_mask | 1u8
             }
             bad_pay[p_flip] = bad_pay[p_flip] ^ p_mask
-            if prop_zip_read_all_ok(bad_pay.view_of()) {
+            if prop_zip_read_all_err(bad_pay.view_of()) is .None {
                 return .Some("corrupted zip entry payload was accepted (method=${e0.method}, off=${p_off}/${e0.comp_size}, mask=${p_mask})")
             }
         }
@@ -1946,12 +1980,7 @@ priv fn prop_zip_case(mut rng: u64, c: u64) -> Option<str> {
             s += 1u64
         }
     }
-    let garb_rejected: bool = try {
-        let _ = zip.open_zip(garbage.view_of(), 64u32, 131_072u64)?
-        false
-    } catch {
-        _ => true,
-    }
+    let garb_rejected: bool = prop_zip_open_rejected(garbage.view_of())
     if !garb_rejected {
         return .Some("open_zip accepted forged/random garbage (${glen} bytes)")
     }
@@ -2376,7 +2405,7 @@ priv fn prop_run_suite_count(seed: u64, cases: u64, count: u64) -> PropReport {
 /// with `cases` iterations per suite.
 ///
 /// Pure helper with zero OS service requirements (`elapsed_ms` fields remain `0.0`).
-pub fn run_prop_suites(seed: u64, cases: u64) -> PropReport {
+priv fn run_prop_suites(seed: u64, cases: u64) -> PropReport {
     prop_run_suite_count(seed, cases, PROP_SUITE_COUNT)
 }
 

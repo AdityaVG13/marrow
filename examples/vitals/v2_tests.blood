@@ -121,7 +121,7 @@ test "vitals_v2_hud_honest_unmeasured_and_contiguous_sparkline" {
         marrow.sim_close(move sim)
     }
 
-    // Unmeasured dt == 0 reports honest `-- FPS | -- ms | 0 mods`.
+    // Unmeasured dt == 0 reports honest `-- FPS · -- ms · 0 mods`.
     std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
         s.dt = 0.0f32
     })
@@ -135,7 +135,7 @@ test "vitals_v2_hud_honest_unmeasured_and_contiguous_sparkline" {
             }
             i += 1u64
         }
-        s.tree.len() > 0u64 && s.tree[0u64].id == "vitals.summary" && s.tree[0u64].label == "-- FPS | -- ms | 0 mods"
+        s.tree.len() > 0u64 && s.tree[0u64].id == "vitals.summary" && s.tree[0u64].label == "-- FPS \u{00B7} -- ms \u{00B7} 0 mods"
     })
     assert unmeas_ok
 
@@ -166,7 +166,7 @@ test "vitals_v2_hud_honest_unmeasured_and_contiguous_sparkline" {
             if s.tree[ti].id == "vitals.summary" && s.tree[ti].label.contains("2 mods") {
                 saw_mod_count = true
             }
-            if s.tree[ti].id == "vitals.mod.0" && s.tree[ti].label == "slot 0 | 120 us" {
+            if s.tree[ti].id == "vitals.mod.0" && s.tree[ti].label == "slot 0 \u{00B7} 120 us" {
                 saw_top_mod = true
             }
             ti += 1u64
@@ -346,7 +346,7 @@ test "vitals_v2_hot_box_handle_stability_120_frames_and_percentiles" {
     provide { marrow.SimHostV2(sim) } { on_hud_2d() }
     let s_exp: VitalsLiveSnapshot = provide { marrow.SimHostV2(sim) } { vitals_v2_snapshot() }
     assert s_exp.expanded && s_exp.handle == h0
-    assert v2t_glyph_text(sim, "vitals.stats") == .Some("p95 20.0 ms | 1% 25 fps | boot 0 \u{00B5}s")
+    assert v2t_glyph_text(sim, "vitals.stats") == .Some("p95 20.0 ms \u{00B7} 1% 25 fps \u{00B7} boot 0 \u{00B5}s")
 
     // Release mouse and push 120 steady 8.0 ms frames; old 20/40/50 ms spikes roll out completely.
     std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
@@ -370,7 +370,7 @@ test "vitals_v2_hot_box_handle_stability_120_frames_and_percentiles" {
     assert s2.present && s2.handle == h0 && s2.expanded && s2.sample_count == 120u32
     assert v2t_near_f32(s2.p95_ms, 8.0f32, 0.05f32)
     assert v2t_near_f32(s2.p1_low_fps, 125.0f32, 0.25f32)
-    assert v2t_glyph_text(sim, "vitals.stats") == .Some("p95 8.0 ms | 1% 125 fps | boot 0 \u{00B5}s")
+    assert v2t_glyph_text(sim, "vitals.stats") == .Some("p95 8.0 ms \u{00B7} 1% 125 fps \u{00B7} boot 0 \u{00B5}s")
 
     // F6 rising-edge toggle via on_client_tick hides the plate without double-toggling in on_hud_2d,
     // and keeps recording per-frame dt while hidden.
@@ -649,4 +649,63 @@ test "vitals_v2_steady_state_zero_heap_allocs" {
     }
     let after: VitalsLiveSnapshot = provide { marrow.SimHostV2(sim) } { vitals_v2_snapshot() }
     assert !after.visible && after.hud_frames == before.hud_frames + 17u64
+}
+
+test "vitals_v2_never_prints_zero_fps_or_nan_and_uses_wall_time_fallback" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer {
+        provide { marrow.SimHostV2(sim) } { on_shutdown() }
+        marrow.sim_close(move sim)
+    }
+
+    // Frame 1 with dt == 0, NaN, negative, +Inf, or a 5 s hitch (0.2 FPS) must never print 0 FPS or NaN.
+    let bad_dts: [f32; 5] = [0.0f32, std.f32.NAN, -0.5f32, std.f32.INFINITY, 5.0f32]
+    let bi: u64 = 0u64
+    while bi < 5u64 {
+        let dt_val: f32 = bad_dts[bi]
+        marrow.sim_advance_frame(sim)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.dt = dt_val
+            s.time_ns = 0u64
+        })
+        provide { marrow.SimHostV2(sim) } { on_hud_2d() }
+        assert v2t_glyph_text(sim, "vitals.summary") == .Some("-- FPS \u{00B7} -- ms \u{00B7} 0 mods")
+        bi += 1u64
+    }
+
+    // Direct render with non-finite state or sub-1-FPS EWMA never prints 0 FPS or NaN.
+    let st_nan: VitalsState = VitalsState.new()
+    st_nan.fps_ewma = std.f32.NAN
+    st_nan.expanded = true
+    st_nan.sample_count = 1u32
+    st_nan.p95_ms = std.f32.NAN
+    st_nan.p1_low_fps = std.f32.INFINITY
+    let inp_nan: VitalsV2Input = VitalsV2Input.new()
+    marrow.sim_advance_frame(sim)
+    provide { marrow.SimHostV2(sim) } { render_hud_v2(mut st_nan, mut inp_nan) }
+    assert v2t_glyph_text(sim, "vitals.summary") == .Some("-- FPS \u{00B7} -- ms \u{00B7} 0 mods")
+    assert v2t_glyph_text(sim, "vitals.stats") == .Some("p95 -- ms \u{00B7} 1% -- fps \u{00B7} boot 0 \u{00B5}s")
+
+    // When Core.dt() stays 0 but Core.wall_time_ns() advances, frame 1 anchors cleanly and
+    // frame 2+ computes smoothed FPS matching built-in middot formatting.
+    provide { marrow.SimHostV2(sim) } { reset_vitals_v2_state() }
+    marrow.sim_advance_frame(sim)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.dt = 0.0f32
+        s.time_ns = 1_000_000_000u64
+        s.mods.push(marrow.ModInfo { slot: 0u32, caps_mask: 1u64, hooks_mask: 1u64, traps: 0u32, enabled: true, last_us: 10u32 })
+    })
+    provide { marrow.SimHostV2(sim) } { on_hud_2d() }
+    assert v2t_glyph_text(sim, "vitals.summary") == .Some("-- FPS \u{00B7} -- ms \u{00B7} 1 mod")
+
+    // Frame 2: +8.333333 ms -> 120 FPS, 8.3 ms.
+    marrow.sim_advance_frame(sim)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.dt = 0.0f32
+        s.time_ns = 1_008_333_333u64
+    })
+    provide { marrow.SimHostV2(sim) } { on_hud_2d() }
+    assert v2t_glyph_text(sim, "vitals.summary") == .Some("120 FPS \u{00B7} 8.3 ms \u{00B7} 1 mod")
+    let snap: VitalsLiveSnapshot = provide { marrow.SimHostV2(sim) } { vitals_v2_snapshot() }
+    assert std.f32.is_finite(snap.fps_ewma) && v2t_near_f32(snap.fps_ewma, 120.0f32, 0.2f32)
 }
