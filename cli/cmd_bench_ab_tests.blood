@@ -58,6 +58,7 @@ priv fn bab_test_default_plan_opts(machine: BenchAbMachine, arm: BenchAbArm) -> 
         clot_path: .None
         clot_arm_b: .None
         agent_jar: .None
+        bridge_jar: .None
         probe_jar: .None
         allow_clouds: false
         hide_hud: false
@@ -3118,7 +3119,7 @@ priv fn bab_test_flag_in_list(needle: str, list: [str]) -> bool {
 }
 
 test "bench_ab_help_documents_all_supported_flags" {
-    let all_flags: [str; 53] = [
+    let all_flags: [str; 54] = [
         "-h",
         "--help",
         "--list-arms",
@@ -3154,6 +3155,7 @@ test "bench_ab_help_documents_all_supported_flags" {
         "--clot",
         "--clot-arm-b",
         "--agent-jar",
+        "--bridge-jar",
         "--probe-jar",
         "--sample-ms",
         "--max-cpu",
@@ -5271,6 +5273,284 @@ test "bench_ab_resume_records_and_checks_world_source_per_arm" {
         match bab_check_resume_world_sources(bad_world_name, "win32", m_exp, false) {
             .Err(e) => assert e.contains("world mismatch"),
             .Ok(()) => assert false,
+        }
+    }
+}
+
+
+test "bench_ab_bridge_jar_flag_and_resolution_order" {
+    match parse_bench_ab_args(["--dry-run", "--arm", "C", "--bridge-jar", "dist/marrow-bridge-core.jar"]) {
+        .Ok(o) => assert o.bridge_jar == .Some("dist/marrow-bridge-core.jar"),
+        .Err(_) => assert false,
+    }
+    assert parse_bench_ab_args(["--dry-run", "--arm", "C", "--bridge-jar"]) is .Err(_)
+    assert parse_bench_ab_args(["--dry-run", "--arm", "C", "--bridge-jar", "--json"]) is .Err(_)
+    assert parse_bench_ab_args(["--dry-run", "--arm", "C", "--bridge-jar", "../escape.jar"]) is .Err(_)
+
+    let out_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer std.sync.Shared.release_mutex(move out_cap)
+    let err_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer std.sync.Shared.release_mutex(move err_cap)
+    let clk_st: std.sync.Shared<std.sync.Mutex<BabFakeClockState>> = std.sync.Shared.new_mutex<BabFakeClockState>(BabFakeClockState {
+        mono_ns: 10000000000u64
+        wall_ns: 1797897600000000000i64
+        slept_ms: Vec.new<i64>()
+    })
+    defer std.sync.Shared.release_mutex(move clk_st)
+    let run_st: std.sync.Shared<std.sync.Mutex<BabFakeRunState>> = std.sync.Shared.new_mutex<BabFakeRunState>(BabFakeRunState {
+        idle_results: [true]
+        idle_calls: 0u64
+        executed_tags: Vec.new<str>()
+        fail_tag: .None
+    })
+    defer std.sync.Shared.release_mutex(move run_st)
+
+    provide { BabCaptureBothStdio(out_cap, err_cap), std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemClock, std.sys.SystemProcess, sys.SysC } {
+        assert cmd_bench_ab(["bench-ab", "--help"]) == 0i32
+        let help_txt: str = bab_test_take(out_cap)
+        let _ = bab_test_take(err_cap)
+        assert help_txt.contains("--bridge-jar <path>")
+
+        let scratch: str = pjoin(std.sys.temp_dir(), "marrow-bab-bridge-jar-${sys.SysC.msys_pid()}")
+        fs_remove_tree_quiet(scratch)
+        defer fs_remove_tree_quiet(scratch)
+
+        let fake_repo: str = pjoin(scratch, "repo")
+        let fake_prism: str = pjoin(scratch, "prism")
+        let fake_tmp: str = pjoin(scratch, "tmp")
+        let staging: str = pjoin(scratch, "bin-staging")
+        let staging_solo: str = pjoin(scratch, "bin-solo")
+        let custom_dir: str = pjoin(scratch, "custom")
+        assert fs_mkdir_all(fake_prism)
+        assert fs_mkdir_all(fake_tmp)
+        assert fs_mkdir_all(staging)
+        assert fs_mkdir_all(staging_solo)
+        assert fs_mkdir_all(custom_dir)
+        assert fs_write_text(pjoin(fake_repo, "workspace.blood"), "Workspace { members: [] }\n")
+
+        let repo_agent: str = pjoin(fake_repo, BENCH_AB_DEFAULT_AGENT_JAR_REL)
+        let repo_bridge: str = pjoin(fake_repo, BENCH_AB_DEFAULT_BRIDGE_JAR_REL)
+        let staged_agent: str = pjoin(staging, "marrow-agent-core.jar")
+        let staged_bridge: str = pjoin(staging, "marrow-bridge-core.jar")
+        let staged_custom_bridge: str = pjoin(staging, "custom-bridge.jar")
+        let solo_agent: str = pjoin(staging_solo, "marrow-agent-core.jar")
+        let custom_bridge: str = pjoin(custom_dir, "marrow-bridge-core.jar")
+        let missing_bridge: str = pjoin(custom_dir, "missing-bridge.jar")
+        assert fs_write_text(repo_agent, "PK-repo-agent")
+        assert fs_write_text(repo_bridge, "PK-repo-bridge")
+        assert fs_write_text(staged_agent, "PK-staged-agent")
+        assert fs_write_text(staged_bridge, "PK-staged-bridge")
+        assert fs_write_text(staged_custom_bridge, "PK-staged-custom")
+        assert fs_write_text(solo_agent, "PK-solo-agent")
+        assert fs_write_text(custom_bridge, "PK-custom-bridge")
+
+        let local_mach: BenchAbMachine = if is_macos() { BenchAbMachine.Air } else { BenchAbMachine.Blade }
+        let remote_mach: BenchAbMachine = if is_macos() { BenchAbMachine.Blade } else { BenchAbMachine.Air }
+        let local_host: str = bench_ab_machine_name(local_mach)
+        let local_plat: str = if is_macos() { "darwin" } else { "win32" }
+        let repo_bridge_plat: str = bab_pjoin_plat(local_plat, fake_repo, BENCH_AB_DEFAULT_BRIDGE_JAR_REL)
+
+        provide { BabTestEnv(fake_prism.clone(), "", fake_repo.clone(), local_host.clone()) } {
+            // (2) Sibling marrow-bridge-core.jar beside explicit --agent-jar beats stale host/build fallback.
+            let po_sib: BenchAbPlanOptions = bab_test_default_plan_opts(local_mach, BenchAbArm.C)
+            po_sib.temp_root = .Some(fake_tmp.clone())
+            po_sib.agent_jar = .Some(staged_agent.clone())
+            match bench_ab_build_launch_plan(po_sib) {
+                .Ok(p) => {
+                    assert bab_find_jvm_arg_val(p.jvm_args, "-javaagent:") == staged_agent
+                    assert bab_find_jvm_arg_val(p.jvm_args, "-Xbootclasspath/a:").len() == 0u64
+                },
+                .Err(_) => assert false,
+            }
+
+            // (3) Explicit --agent-jar without sibling falls back to MARROW_REPO_ROOT/host/build/marrow-bridge-core.jar.
+            let po_fb: BenchAbPlanOptions = bab_test_default_plan_opts(local_mach, BenchAbArm.C)
+            po_fb.temp_root = .Some(fake_tmp.clone())
+            po_fb.agent_jar = .Some(solo_agent.clone())
+            match bench_ab_build_launch_plan(po_fb) {
+                .Ok(p) => {
+                    assert bab_find_jvm_arg_val(p.jvm_args, "-Xbootclasspath/a:") == repo_bridge_plat
+                },
+                .Err(_) => assert false,
+            }
+
+            // (1) Explicit --bridge-jar overrides sibling when in another directory.
+            let po_exp: BenchAbPlanOptions = bab_test_default_plan_opts(local_mach, BenchAbArm.C)
+            po_exp.temp_root = .Some(fake_tmp.clone())
+            po_exp.agent_jar = .Some(staged_agent.clone())
+            po_exp.bridge_jar = .Some(custom_bridge.clone())
+            match bench_ab_build_launch_plan(po_exp) {
+                .Ok(p) => {
+                    assert bab_find_jvm_arg_val(p.jvm_args, "-Xbootclasspath/a:") == custom_bridge
+                },
+                .Err(_) => assert false,
+            }
+
+            // Explicit --bridge-jar in the same directory with a non-default filename still appends -Xbootclasspath/a:.
+            let po_ren: BenchAbPlanOptions = bab_test_default_plan_opts(local_mach, BenchAbArm.C)
+            po_ren.temp_root = .Some(fake_tmp.clone())
+            po_ren.agent_jar = .Some(staged_agent.clone())
+            po_ren.bridge_jar = .Some(staged_custom_bridge.clone())
+            match bench_ab_build_launch_plan(po_ren) {
+                .Ok(p) => {
+                    assert bab_find_jvm_arg_val(p.jvm_args, "-Xbootclasspath/a:") == staged_custom_bridge
+                },
+                .Err(_) => assert false,
+            }
+
+            // Explicit --bridge-jar pointing at the default-named sibling skips duplicate -Xbootclasspath/a:.
+            let po_same: BenchAbPlanOptions = bab_test_default_plan_opts(local_mach, BenchAbArm.C)
+            po_same.temp_root = .Some(fake_tmp.clone())
+            po_same.agent_jar = .Some(staged_agent.clone())
+            po_same.bridge_jar = .Some(staged_bridge)
+            match bench_ab_build_launch_plan(po_same) {
+                .Ok(p) => {
+                    assert bab_find_jvm_arg_val(p.jvm_args, "-Xbootclasspath/a:").len() == 0u64
+                },
+                .Err(_) => assert false,
+            }
+
+            // Missing explicit --bridge-jar returns a clear error in plan building and --dry-run.
+            let po_miss: BenchAbPlanOptions = bab_test_default_plan_opts(local_mach, BenchAbArm.C)
+            po_miss.temp_root = .Some(fake_tmp.clone())
+            po_miss.bridge_jar = .Some(missing_bridge.clone())
+            match bench_ab_build_launch_plan(po_miss) {
+                .Err(e) => assert e.contains("--bridge-jar") && e.contains("not found") && e.contains(missing_bridge),
+                .Ok(_) => assert false,
+            }
+            assert cmd_bench_ab([
+                "--dry-run", "--arm", "C", "--machine", local_host.clone(),
+                "--temp-root", fake_tmp.clone(), "--bridge-jar", missing_bridge.clone(),
+            ]) == 2i32
+            let _ = bab_test_take(out_cap)
+            let dry_miss_err: str = bab_test_take(err_cap)
+            assert dry_miss_err.contains("--bridge-jar") && dry_miss_err.contains("not found")
+
+            // Directory passed to --bridge-jar fails clearly.
+            let po_dir: BenchAbPlanOptions = bab_test_default_plan_opts(local_mach, BenchAbArm.C)
+            po_dir.temp_root = .Some(fake_tmp.clone())
+            po_dir.bridge_jar = .Some(custom_dir)
+            match bench_ab_build_launch_plan(po_dir) {
+                .Err(e) => assert e.contains("--bridge-jar") && e.contains("directory"),
+                .Ok(_) => assert false,
+            }
+
+            // --dry-run forwards explicit --bridge-jar into the emitted command line.
+            assert cmd_bench_ab([
+                "--dry-run", "--arm", "C", "--machine", local_host.clone(),
+                "--temp-root", fake_tmp.clone(), "--agent-jar", staged_agent.clone(),
+                "--bridge-jar", custom_bridge.clone(), "--json",
+            ]) == 0i32
+            let dry_json: str = bab_test_take(out_cap)
+            let _ = bab_test_take(err_cap)
+            assert dry_json.contains("-Xbootclasspath/a:") && dry_json.contains("custom")
+
+            // Missing explicit --bridge-jar fails fast in --run before spawning trials.
+            let run_out: str = pjoin(scratch, "run-miss.json")
+            let run_opts: BenchAbOptions = match parse_bench_ab_args([
+                "--run", "--arms", "C", "--machine", local_host.clone(),
+                "--runs", "1", "--temp-root", fake_tmp.clone(),
+                "--bridge-jar", missing_bridge, "--out", run_out.clone(),
+            ]) {
+                .Ok(o) => move o,
+                .Err(_) => { assert false; return },
+            }
+            let rc_run: i32 = provide { BabFakeClock(clk_st), BabFakeRunHooks(run_st) } {
+                bab_execute_run_with(run_opts, local_mach, [BenchAbArm.C], ["1920x1080"], run_out)
+            }
+            assert rc_run == 2i32
+            assert bab_test_take(err_cap).contains("--bridge-jar")
+            assert !fs_exists(run_out)
+            let (tags, _): (Vec<str>, u64) = bab_test_get_run_tags(run_st)
+            assert tags.len() == 0u64
+
+            // Remote OS plan keeps explicit --bridge-jar without inspecting the local filesystem.
+            let rem_bridge: str = if is_macos() { "D:\\remote\\marrow-bridge-core.jar" } else { "/opt/remote/marrow-bridge-core.jar" }
+            let po_rem: BenchAbPlanOptions = bab_test_default_plan_opts(remote_mach, BenchAbArm.C)
+            po_rem.bridge_jar = .Some(rem_bridge.clone())
+            match bench_ab_build_launch_plan(po_rem) {
+                .Ok(p) => assert bab_find_jvm_arg_val(p.jvm_args, "-Xbootclasspath/a:") == rem_bridge,
+                .Err(_) => assert false,
+            }
+        }
+    }
+}
+
+test "bench_ab_java_path_mismatch_warning" {
+    let out_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer std.sync.Shared.release_mutex(move out_cap)
+    let err_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer std.sync.Shared.release_mutex(move err_cap)
+
+    provide { BabCaptureBothStdio(out_cap, err_cap), std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemClock, std.sys.SystemProcess, sys.SysC } {
+        let local_mach: BenchAbMachine = if is_macos() { BenchAbMachine.Air } else { BenchAbMachine.Blade }
+        let local_host: str = bench_ab_machine_name(local_mach)
+        let scratch: str = pjoin(std.sys.temp_dir(), "marrow-bab-java-warn-${sys.SysC.msys_pid()}")
+        fs_remove_tree_quiet(scratch)
+        defer fs_remove_tree_quiet(scratch)
+
+        let prism_with_j21: str = pjoin(scratch, "prism-j21")
+        let prism_no_j21: str = pjoin(scratch, "prism-empty")
+        let repo: str = pjoin(scratch, "repo")
+        let tmp_dir: str = pjoin(scratch, "tmp")
+        let custom_java: str = if is_macos() { pjoin(scratch, "jdk21/bin/java") } else { pjoin(scratch, "jdk21/bin/java.exe") }
+        let java21_rel: str = if is_macos() { "java/java-runtime-delta/jre.bundle/Contents/Home/bin/java" } else { "java/java-runtime-delta/bin/java.exe" }
+        assert fs_mkdir_all(prism_no_j21)
+        assert fs_mkdir_all(tmp_dir)
+        assert fs_write_text(pjoin(repo, "workspace.blood"), "Workspace { members: [] }\n")
+        assert fs_write_text(pjoin(prism_with_j21, java21_rel), "stub")
+        assert fs_write_text(custom_java, "stub")
+
+        provide { BabTestEnv(prism_with_j21, "", repo.clone(), local_host.clone()) } {
+            // A,B,C (Java 25) vs D (Java 21) emits a clear mismatch warning on stderr and in dry-run output.
+            assert cmd_bench_ab(["--dry-run", "--arms", "A,B,C,D", "--machine", local_host.clone(), "--temp-root", tmp_dir.clone()]) == 0i32
+            let abcd_out: str = bab_test_take(out_cap)
+            let abcd_err: str = bab_test_take(err_cap)
+            assert abcd_err.contains("[bench-ab] WARN: Resolved Java runtime paths differ across selected arms")
+            assert abcd_err.contains("--java <path>")
+            assert abcd_err.contains("java25") && abcd_err.contains("java21")
+            assert abcd_out.contains("Resolved Java runtime paths differ across selected arms")
+
+            // --json puts the warning on stderr and inside plan warnings without polluting stdout with [bench-ab] WARN:.
+            assert cmd_bench_ab(["--dry-run", "--arms", "A,B,C,D", "--machine", local_host.clone(), "--temp-root", tmp_dir.clone(), "--json"]) == 0i32
+            let json_out: str = bab_test_take(out_cap)
+            let json_err: str = bab_test_take(err_cap)
+            assert json_err.contains("Resolved Java runtime paths differ across selected arms")
+            assert json_out.contains("Resolved Java runtime paths differ across selected arms")
+            assert !json_out.contains("[bench-ab] WARN:")
+
+            // Explicit --java <path> resolves all arms to one path and clears the warning.
+            assert cmd_bench_ab(["--dry-run", "--arms", "A,B,C,D", "--machine", local_host.clone(), "--temp-root", tmp_dir.clone(), "--java", custom_java]) == 0i32
+            let matched_out: str = bab_test_take(out_cap)
+            let matched_err: str = bab_test_take(err_cap)
+            assert !matched_err.contains("Resolved Java runtime paths differ")
+            assert !matched_out.contains("Resolved Java runtime paths differ")
+
+            // Matched slots (A,B,C), auto-paired (A,D with Java 21), single arm (A), and duplicates (A,A) stay quiet.
+            assert cmd_bench_ab(["--dry-run", "--arms", "A,B,C", "--machine", local_host.clone(), "--temp-root", tmp_dir.clone()]) == 0i32
+            let _ = bab_test_take(out_cap)
+            assert !bab_test_take(err_cap).contains("Resolved Java runtime paths differ")
+
+            assert cmd_bench_ab(["--dry-run", "--arms", "A,D", "--machine", local_host.clone(), "--temp-root", tmp_dir.clone()]) == 0i32
+            let _ = bab_test_take(out_cap)
+            assert !bab_test_take(err_cap).contains("Resolved Java runtime paths differ")
+
+            assert cmd_bench_ab(["--dry-run", "--arm", "A", "--machine", local_host.clone(), "--temp-root", tmp_dir.clone()]) == 0i32
+            let _ = bab_test_take(out_cap)
+            assert !bab_test_take(err_cap).contains("Resolved Java runtime paths differ")
+
+            assert cmd_bench_ab(["--dry-run", "--arms", "A,A", "--machine", local_host.clone(), "--temp-root", tmp_dir.clone()]) == 0i32
+            let _ = bab_test_take(out_cap)
+            assert !bab_test_take(err_cap).contains("Resolved Java runtime paths differ")
+        }
+
+        // Without Java 21 installed, A,D cannot auto-pair so the mismatch warning is emitted.
+        provide { BabTestEnv(prism_no_j21, "", repo, local_host.clone()) } {
+            assert cmd_bench_ab(["--dry-run", "--arms", "A,D", "--machine", local_host, "--temp-root", tmp_dir]) == 0i32
+            let _ = bab_test_take(out_cap)
+            let ad_unpaired_err: str = bab_test_take(err_cap)
+            assert ad_unpaired_err.contains("Resolved Java runtime paths differ")
+            assert ad_unpaired_err.contains("--java <path>")
         }
     }
 }

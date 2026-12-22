@@ -397,6 +397,8 @@ pub struct BenchAbPlanOptions {
     pub clot_arm_b: Option<str>
     /// Optional explicit `marrow-agent-core.jar` path.
     pub agent_jar: Option<str>
+    /// Optional explicit `marrow-bridge-core.jar` path.
+    pub bridge_jar: Option<str>
     /// Optional explicit `bench-probe.jar` path.
     pub probe_jar: Option<str>
     /// Allow cloud rendering in `options.txt` instead of locking `renderClouds` off (`--allow-clouds`).
@@ -989,6 +991,8 @@ pub struct BenchAbOptions {
     pub clot_arm_b: Option<str>
     /// Optional `marrow-agent-core.jar` (`--agent-jar`).
     pub agent_jar: Option<str>
+    /// Optional `marrow-bridge-core.jar` (`--bridge-jar`).
+    pub bridge_jar: Option<str>
     /// Optional `bench-probe.jar` (`--probe-jar`).
     pub probe_jar: Option<str>
     /// Idle check sample window in ms (`--sample-ms`).
@@ -4317,6 +4321,100 @@ priv fn bab_strip_win_verbatim(p: str) -> str {
     prism_strip_win_verbatim(p)
 }
 
+priv fn bab_validate_explicit_bridge_jar(path: str, check_fs: bool) -> Result<(), str> needs { std.sys.Fs } {
+    if path.len() == 0u64 {
+        return .Err("Explicit --bridge-jar path is empty")
+    }
+    if check_fs {
+        if fs_is_dir(path) {
+            return .Err("Explicit --bridge-jar is a directory, not a file: ${path}")
+        }
+        if !fs_exists(path) {
+            return .Err("Explicit --bridge-jar not found: ${path}")
+        }
+    }
+    .Ok(())
+}
+
+priv fn bab_resolve_bridge_jar(
+    explicit_bridge: Option<str>,
+    explicit_agent: Option<str>,
+    plat: str,
+    local_repo: str,
+    agent_base: str,
+    is_same_machine: bool,
+) -> Result<str, str> needs { std.sys.Fs } {
+    match explicit_bridge {
+        .Some(bp) => {
+            bab_validate_explicit_bridge_jar(bp, is_same_machine)?
+            return .Ok(bp.clone())
+        },
+        .None => (),
+    }
+    match explicit_agent {
+        .Some(ap) => {
+            if is_same_machine && ap.len() > 0u64 {
+                let sibling: str = bab_pjoin_plat(plat, pparent(ap), PRISM_BRIDGE_CORE_JAR)
+                if fs_exists(sibling) && !fs_is_dir(sibling) {
+                    return .Ok(move sibling)
+                }
+            }
+        },
+        .None => (),
+    }
+    let bridge_base: str = if is_same_machine && fs_exists(pjoin(local_repo, BENCH_AB_DEFAULT_BRIDGE_JAR_REL)) {
+        local_repo.clone()
+    } else {
+        agent_base.clone()
+    }
+    .Ok(bab_pjoin_plat(plat, bridge_base, BENCH_AB_DEFAULT_BRIDGE_JAR_REL))
+}
+
+priv fn bab_resolved_java_mismatch_warning(
+    profile: BenchAbMachineProfile,
+    arms: [BenchAbArm],
+    overrides: Vec<BenchAbRuntimeOverride>,
+    java_override: Option<str>,
+    prism_root: str,
+) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    if arms.len() < 2u64 {
+        return .None
+    }
+    let java_by_arm: Vec<BabArmValSet> = Vec.new<BabArmValSet>()
+    let unique_keys: Vec<str> = Vec.new<str>()
+    let all_labels: Vec<str> = Vec.new<str>()
+    let prism_opt: Option<str> = .Some(prism_root.clone())
+    let i: u64 = 0u64
+    while i < arms.len() {
+        let aid: BenchAbArm = arms[i]
+        let spec: BenchAbArmSpec = bench_ab_arm_spec(aid)
+        let eff_slot: BenchAbJavaSlot = match bab_find_override(overrides, aid) {
+            .Some(ov) => match ov.java_slot {
+                .Some(s) => s,
+                .None => spec.java_slot,
+            },
+            .None => spec.java_slot,
+        }
+        let java_exe: str = bab_java_path_for_slot(
+            profile,
+            eff_slot,
+            java_override,
+            prism_opt,
+        )
+        let norm: str = bab_replace_char(java_exe, '\\', '/')
+        let key: str = if profile.platform == "win32" { bab_lower(norm) } else { move norm }
+        bab_push_unique_str(mut unique_keys, key)
+        let slot_name: str = bench_ab_java_slot_name(eff_slot)
+        bab_record_arm_val(mut java_by_arm, mut all_labels, bench_ab_arm_name(aid), "${java_exe} (${slot_name})")
+        i += 1u64
+    }
+    if unique_keys.len() <= 1u64 {
+        return .None
+    }
+    let desc: str = bab_format_arm_val_sets(java_by_arm)
+    .Some("Resolved Java runtime paths differ across selected arms (${desc}). Pass --java <path> for matched comparisons.")
+}
+
 priv fn bab_resolve_clot_abs(raw: str, resolve_local: bool) -> str needs { std.sys.Fs } {
     let cleaned: str = bab_strip_win_verbatim(raw)
     if !resolve_local || prism_is_abs_path(cleaned) {
@@ -4540,8 +4638,17 @@ pub fn bench_ab_build_launch_plan(opts: BenchAbPlanOptions) -> Result<BenchAbLau
 
     let agent_base: str = if is_same_machine && fs_exists(pjoin(local_repo, BENCH_AB_DEFAULT_AGENT_JAR_REL)) { local_repo.clone() } else { repo_root.clone() }
     let agent_jar: str = match opts.agent_jar { .Some(p) => p.clone(), .None => bab_pjoin_plat(plat, agent_base, BENCH_AB_DEFAULT_AGENT_JAR_REL) }
-    let bridge_base: str = if is_same_machine && fs_exists(pjoin(local_repo, BENCH_AB_DEFAULT_BRIDGE_JAR_REL)) { local_repo.clone() } else { agent_base.clone() }
-    let bridge_jar: str = bab_pjoin_plat(plat, bridge_base, BENCH_AB_DEFAULT_BRIDGE_JAR_REL)
+    let bridge_jar: str = match bab_resolve_bridge_jar(
+        opts.bridge_jar,
+        opts.agent_jar,
+        plat,
+        local_repo,
+        agent_base,
+        is_same_machine,
+    ) {
+        .Ok(p) => move p,
+        .Err(e) => return .Err(e),
+    }
     let probe_base: str = if is_same_machine && fs_exists(pjoin(local_repo, "host/build/bench-probe.jar")) { local_repo.clone() } else { repo_root.clone() }
     let probe_jar: str = match opts.probe_jar { .Some(p) => p.clone(), .None => bab_pjoin_plat(plat, probe_base, "host/build/bench-probe.jar") }
     let dll_rel: str = "dist/${profile.native_lib_name}"
@@ -4656,10 +4763,12 @@ pub fn bench_ab_build_launch_plan(opts: BenchAbPlanOptions) -> Result<BenchAbLau
         jvm_args.push("-javaagent:${agent_jar}")
         let bridge_dir_norm: str = bab_replace_char(pparent(bridge_jar), '\\', '/')
         let agent_dir_norm: str = bab_replace_char(pparent(agent_jar), '\\', '/')
+        let bridge_name: str = pbase(bridge_jar)
         let same_jar_dir: bool = if plat == "win32" {
             bab_lower(bridge_dir_norm) == bab_lower(agent_dir_norm)
+                && bab_lower(bridge_name) == PRISM_BRIDGE_CORE_JAR
         } else {
-            bridge_dir_norm == agent_dir_norm
+            bridge_dir_norm == agent_dir_norm && bridge_name == PRISM_BRIDGE_CORE_JAR
         }
         if bridge_jar.len() > 0u64 && !same_jar_dir {
             jvm_args.push("-Xbootclasspath/a:${bridge_jar}")
@@ -4787,7 +4896,7 @@ pub fn bench_ab_build_launch_plan(opts: BenchAbPlanOptions) -> Result<BenchAbLau
         if !fs_exists(world_source) { warnings.push("World save not found: ${world_source}") }
         if arm.driver == BenchAbDriver.Marrow {
             if !fs_exists(agent_jar) { warnings.push("marrow-agent-core.jar not found: ${agent_jar}") }
-            if opts.agent_jar is .None && !fs_exists(bridge_jar) { warnings.push("marrow-bridge-core.jar not found: ${bridge_jar}") }
+            if opts.bridge_jar is .None && opts.agent_jar is .None && !fs_exists(bridge_jar) { warnings.push("marrow-bridge-core.jar not found: ${bridge_jar}") }
             if !fs_exists(marrow_dll) { warnings.push("${profile.native_lib_name} not found: ${marrow_dll}") }
             if !fs_exists(clot_path) {
                 if use_arm_b_clot {
@@ -9622,6 +9731,7 @@ priv fn bab_run_single_trial_pinned(
         clot_path: match opts.clot_path { .Some(p) => .Some(bab_resolve_clot_abs(p, true)), .None => .None }
         clot_arm_b: match opts.clot_arm_b { .Some(p) => .Some(bab_resolve_clot_abs(p, true)), .None => .None }
         agent_jar: bab_clone_opt_str(opts.agent_jar)
+        bridge_jar: bab_clone_opt_str(opts.bridge_jar)
         probe_jar: bab_clone_opt_str(opts.probe_jar)
         allow_clouds: opts.allow_clouds
         hide_hud: opts.hide_hud
@@ -11180,6 +11290,16 @@ priv fn bab_execute_run_with(
         },
         .None => .None,
     }
+    match opts.bridge_jar {
+        .Some(bp) => match bab_validate_explicit_bridge_jar(bp, true) {
+            .Ok(()) => (),
+            .Err(e) => {
+                err_line("Error: ${e}")
+                return 2i32
+            },
+        },
+        .None => (),
+    }
     let profile: BenchAbMachineProfile = bench_ab_machine_profile(machine)
     let cooldown_sec: u32 = bab_effective_cooldown_sec(opts.cooldown_sec, profile.cooldown_sec)
     let eff_display_scale: u32 = match opts.display_scale {
@@ -11370,6 +11490,14 @@ priv fn bab_execute_run_with(
             out_line("[bench-ab] NOTE: ${note}")
         }
         ni += 1u64
+    }
+
+    match bab_resolved_java_mismatch_warning(profile, arms.view_of(), paired.overrides, opts.java_exe, eff_prism) {
+        .Some(jw) => {
+            err_line("[bench-ab] WARN: ${jw}")
+            bab_push_unique_str(mut run_warnings, jw)
+        },
+        .None => (),
     }
 
     let (git_head, git_dirty): (str, bool) = BabRunHooks.read_git_head(bab_find_repo_root())
@@ -11751,6 +11879,7 @@ pub fn parse_bench_ab_args(args: [str]) -> Result<BenchAbOptions, str> {
         clot_path: .None
         clot_arm_b: .None
         agent_jar: .None
+        bridge_jar: .None
         probe_jar: .None
         sample_ms: BENCH_AB_DEFAULT_SAMPLE_MS
         max_cpu: BENCH_AB_DEFAULT_MAX_CPU
@@ -11943,6 +12072,10 @@ pub fn parse_bench_ab_args(args: [str]) -> Result<BenchAbOptions, str> {
             let v: str = match bab_next_arg(args, mut i, a) { .Ok(s) => s, .Err(e) => return .Err(e) }
             if !is_safe_cli_file_path(v) { return .Err("Invalid --agent-jar path: ${v}") }
             opts.agent_jar = .Some(move v)
+        } else if a == "--bridge-jar" {
+            let v: str = match bab_next_arg(args, mut i, a) { .Ok(s) => s, .Err(e) => return .Err(e) }
+            if !is_safe_cli_file_path(v) { return .Err("Invalid --bridge-jar path: ${v}") }
+            opts.bridge_jar = .Some(move v)
         } else if a == "--probe-jar" {
             let v: str = match bab_next_arg(args, mut i, a) { .Ok(s) => s, .Err(e) => return .Err(e) }
             if !is_safe_cli_file_path(v) { return .Err("Invalid --probe-jar path: ${v}") }
@@ -12105,6 +12238,7 @@ priv fn bab_print_usage() needs { std.sys.Stdio } {
     out_line("  --clot <path>                 override fused .clot pack path for Marrow arms")
     out_line("  --clot-arm-b <path>           override bare .clot pack path for Arm B only")
     out_line("  --agent-jar <path>            override marrow-agent-core.jar path")
+    out_line("  --bridge-jar <path>           override marrow-bridge-core.jar path")
     out_line("  --probe-jar <path>            override bench-probe.jar path")
     out_line("")
     out_line("Idle gate and safety:")
@@ -12576,6 +12710,18 @@ pub fn cmd_bench_ab(args: [str]) -> i32 needs {
             .None => (),
         }
         let paired: BenchAbPairedOverrides = bab_resolve_paired_overrides_for_opts(profile, opts, arms.view_of())
+        let eff_prism_dry: str = bab_effective_prism_root(profile, opts.prism_root)
+        let java_mismatch_warn: Option<str> = bab_resolved_java_mismatch_warning(
+            profile,
+            arms.view_of(),
+            paired.overrides,
+            opts.java_exe,
+            eff_prism_dry,
+        )
+        match java_mismatch_warn {
+            .Some(jw) => err_line("[bench-ab] WARN: ${jw}"),
+            .None => (),
+        }
         if !opts.as_json {
             let ni: u64 = 0u64
             while ni < paired.notes.len() {
@@ -12621,6 +12767,7 @@ pub fn cmd_bench_ab(args: [str]) -> i32 needs {
                     clot_path: bab_clone_opt_str(opts.clot_path)
                     clot_arm_b: bab_clone_opt_str(opts.clot_arm_b)
                     agent_jar: bab_clone_opt_str(opts.agent_jar)
+                    bridge_jar: bab_clone_opt_str(opts.bridge_jar)
                     probe_jar: bab_clone_opt_str(opts.probe_jar)
                     allow_clouds: opts.allow_clouds
                     hide_hud: opts.hide_hud
@@ -12631,6 +12778,10 @@ pub fn cmd_bench_ab(args: [str]) -> i32 needs {
                     .Err(e) => { err_line("Error: ${e}"); return 2i32 },
                 }
                 plan.cooldown_sec = cooldown_sec
+                match java_mismatch_warn {
+                    .Some(jw) => bab_push_unique_str(mut plan.warnings, jw),
+                    .None => (),
+                }
                 if opts.as_json {
                     let pni: u64 = 0u64
                     while pni < paired.notes.len() {

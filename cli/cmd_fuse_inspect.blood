@@ -2533,6 +2533,11 @@ priv fn fuse_merge_text_mlc2(inputs: Vec<Vec<u8>>) -> Vec<u8> {
     text.Mloc2Builder.finish(move mb)
 }
 
+priv struct DeferredVfsAsset {
+    pub path: str
+    pub data: Vec<u8>
+}
+
 priv struct FuseAssetStage {
     /// Total unique asset entries written to `SECT_ASSET_VFS`.
     pub asset_count: u64
@@ -2540,6 +2545,11 @@ priv struct FuseAssetStage {
     pub asset_hashes: Vec<u64>
     /// Deduplication set of accepted `xxh64(path, 0)` hashes (first-wins).
     pub seen_assets: Map<u64, bool>
+    /// Deferred bare synthesized `assets/<ns>/items/<id>.json` entries from `--assets-from`,
+    /// flushed after `auto_clots` so companion mods keep explicit client item definitions.
+    pub deferred_synth_assets: Vec<DeferredVfsAsset>
+    /// Deduplication set of deferred synthesized `xxh64(path, 0)` hashes (first-wins).
+    pub seen_deferred_synth: Map<u64, bool>
     /// Tag compiler accumulating `data/*/tags/**` JSON payloads.
     pub tc: datapack.TagCompiler
     /// `true` once at least one tag JSON file was staged.
@@ -2627,6 +2637,8 @@ priv fn fuse_stage_new(seed_c_tags: bool) -> FuseAssetStage {
         asset_count: 0u64
         asset_hashes: Vec.new<u64>()
         seen_assets: Map.new<u64, bool>()
+        deferred_synth_assets: Vec.new<DeferredVfsAsset>()
+        seen_deferred_synth: Map.new<u64, bool>()
         tc: move tc
         has_dp_tags: false
         staged_recipes: Vec.new<StagedRecipe>()
@@ -2657,6 +2669,106 @@ priv fn fuse_stage_new(seed_c_tags: bool) -> FuseAssetStage {
         upstream_skipped: Vec.new<str>()
         upstream_unmatched_jars: Vec.new<str>()
         warnings: Vec.new<str>()
+    }
+}
+
+priv fn fuse_split_client_item_path(path: [u8]) -> Option<(u64, u64, u64)> {
+    let n: u64 = path.len()
+    if n < 20u64 || !std.bytes.eq(path[0u64..7u64], "assets/") {
+        return .None
+    }
+    let ns_end: u64 = 7u64
+    while ns_end < n && path[ns_end] != '/' {
+        ns_end += 1u64
+    }
+    // Require non-empty `<ns>`, `"/items/"` (7 B), non-empty `<id>`, and `".json"` (5 B).
+    if ns_end == 7u64 || ns_end + 12u64 >= n {
+        return .None
+    }
+    let id_start: u64 = ns_end + 7u64
+    let id_end: u64 = n - 5u64
+    if !std.bytes.eq(path[ns_end..id_start], "/items/") || !std.bytes.eq(path[id_end..n], ".json") {
+        return .None
+    }
+    .Some((ns_end, id_start, id_end))
+}
+
+priv fn fuse_is_bare_synthesized_client_item(path: str, data: [u8]) -> bool {
+    if data.len() < 48u64 {
+        return false
+    }
+    let raw_p: [u8] = path
+    let .Some(parts) = fuse_split_client_item_path(raw_p) else {
+        return false
+    }
+    let ns: [u8] = raw_p[7u64..parts.0]
+    let id: [u8] = raw_p[parts.1..parts.2]
+    let model_ref: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ns.len() + 6u64 + id.len())
+    model_ref.push_bytes(ns)
+    model_ref.push_str(":item/")
+    model_ref.push_bytes(id)
+    let expected: std.bytes.Bytes = std.bytes.Bytes.with_capacity(47u64 + model_ref.len())
+    expected.push_str("{\"model\":{\"type\":\"minecraft:model\",\"model\":\"")
+    prim.json_escape_into(mut expected, model_ref.view_of())
+    expected.push_str("\"}}")
+    std.bytes.eq(data, expected.view_of())
+}
+
+priv fn fuse_collect_archive_real_item_defs(
+    policy: importer.ImportPolicy,
+    jp: str,
+    zip_raw: [u8],
+) -> Result<Map<u64, bool>, str> {
+    let arch_opt: Option<zip.ZipArchive> = try {
+        .Some(zip.open_zip(zip_raw, IMPORT_MAX_ENTRIES, IMPORT_MAX_TOTAL_UNCOMP)?)
+    } catch {
+        e => return .Err("${jp}: ${format_zip_err(e)}"),
+    }
+    let out: Map<u64, bool> = Map.new<u64, bool>()
+    let .Some(arch) = arch_opt else {
+        return .Ok(move out)
+    }
+    let i: u64 = 0u64
+    while i < arch.entries.len() {
+        let e: zip.ZipEntry = arch.entries[i]
+        if !e.is_symlink && !e.is_dir {
+            let raw_name: [u8] = zip.entry_name(zip_raw, e)
+            if fuse_try_utf8_str(raw_name) is .Some(norm_path) {
+                if importer.classify_path_with_policy(policy, norm_path) == .Allowed {
+                    if importer.normalize_resource_path(norm_path) is .Some(canon) {
+                        if fuse_split_client_item_path(canon) is .Some(_) {
+                            out.insert(std.hash.xxh64(canon, 0u64), true)
+                        }
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    .Ok(move out)
+}
+
+priv fn fuse_stage_defer_synth_vfs(mut st: FuseAssetStage, ns_path: str, data: [u8]) {
+    let h: u64 = std.hash.xxh64(ns_path, 0u64)
+    if st.seen_assets.contains(h) || st.seen_deferred_synth.contains(h) {
+        return
+    }
+    st.seen_deferred_synth.insert(h, true)
+    st.deferred_synth_assets.push(DeferredVfsAsset {
+        path: ns_path.clone()
+        data: fuse_clone_slice(data)
+    })
+}
+
+priv fn fuse_stage_flush_deferred_synth(mut st: FuseAssetStage, mut cb: pack.ClotBuilder) {
+    let deferred: Vec<DeferredVfsAsset> = std.mem.replace(mut st.deferred_synth_assets, Vec.new<DeferredVfsAsset>())
+    st.seen_deferred_synth.clear()
+    let i: u64 = 0u64
+    while i < deferred.len() {
+        if deferred.get_view(i) is .Some(item) {
+            let _ = fuse_stage_add_vfs(mut st, mut cb, item.path, item.data.view_of())
+        }
+        i += 1u64
     }
 }
 
@@ -2757,6 +2869,19 @@ priv fn fuse_stage_ingest_clot_bytes(
     raw: [u8],
     skip_license: bool,
 ) -> Result<(), str> {
+    let empty_real: Map<u64, bool> = Map.new<u64, bool>()
+    fuse_stage_ingest_clot_bytes_inner(mut st, mut cb, label, raw, skip_license, false, empty_real)
+}
+
+priv fn fuse_stage_ingest_clot_bytes_inner(
+    mut st: FuseAssetStage,
+    mut cb: pack.ClotBuilder,
+    label: str,
+    raw: [u8],
+    skip_license: bool,
+    defer_synth_items: bool,
+    real_item_defs: Map<u64, bool>,
+) -> Result<(), str> {
     match pack.verify_header(raw) {
         .Ok { .. } => (),
         .Err { error } => return .Err("${label}: invalid .clot header: ${format_clot_err(error)}"),
@@ -2791,7 +2916,14 @@ priv fn fuse_stage_ingest_clot_bytes(
                     return .Err("${label}: SECT_ASSET_VFS hash mismatch for '${p_str}'")
                 }
                 if !(skip_license && p_str == importer.LICENSE_ASSET_PATH) {
-                    let _added: bool = fuse_stage_add_vfs(mut st, mut cb, p_str, d_bytes)
+                    if defer_synth_items
+                        && !real_item_defs.contains(stored_h)
+                        && fuse_is_bare_synthesized_client_item(p_str, d_bytes)
+                    {
+                        fuse_stage_defer_synth_vfs(mut st, p_str, d_bytes)
+                    } else {
+                        let _added: bool = fuse_stage_add_vfs(mut st, mut cb, p_str, d_bytes)
+                    }
                     if p_str.starts_with("data/") || p_str.starts_with("assets/") {
                         fuse_stage_datapack_file(mut st, p_str, d_bytes)
                     }
@@ -3300,7 +3432,16 @@ priv fn fuse_stage_ingest_upstream(
                         let .Some(imp_out) = out_opt else {
                             return .Err("${jp}: upstream import failed")
                         }
-                        match fuse_stage_ingest_clot_bytes(mut st, mut cb, jp, imp_out.clot_bytes.view_of(), true) {
+                        let has_synth: bool = imp_out.report.synthesized_item_defs > 0u32
+                        let real_item_defs: Map<u64, bool> = if has_synth {
+                            match fuse_collect_archive_real_item_defs(policy, jp, zip_raw.view_of()) {
+                                .Ok { value } => move value,
+                                .Err { error } => return .Err(move error),
+                            }
+                        } else {
+                            Map.new<u64, bool>()
+                        }
+                        match fuse_stage_ingest_clot_bytes_inner(mut st, mut cb, jp, imp_out.clot_bytes.view_of(), true, has_synth, real_item_defs) {
                             .Ok { .. } => (),
                             .Err { error } => return .Err(move error),
                         }
@@ -3371,6 +3512,7 @@ priv fn fuse_stage_ingest_extra(
         }
         i += 1u64
     }
+    fuse_stage_flush_deferred_synth(mut st, mut cb)
     .Ok(())
 }
 
@@ -7514,6 +7656,208 @@ test "cli_fuse_plain_emits_v2_dispatch_and_handles_namespaces" {
             .Ok { .. } => assert false,
             .Err { error } => {
                 assert error.contains("a-b") && error.contains("a_b") && error.contains("collision")
+            },
+        }
+    }
+}
+
+
+test "cli_fuse_synth_client_items_do_not_clobber_auto_clot" {
+    assert fuse_is_bare_synthesized_client_item(
+        "assets/foo/items/bar.json",
+        "{\"model\":{\"type\":\"minecraft:model\",\"model\":\"foo:item/bar\"}}",
+    )
+    assert fuse_is_bare_synthesized_client_item(
+        "assets/foo/items/sub/bar.json",
+        "{\"model\":{\"type\":\"minecraft:model\",\"model\":\"foo:item/sub/bar\"}}",
+    )
+    assert !fuse_is_bare_synthesized_client_item(
+        "assets/foo/items/bar.json",
+        "{\"model\":{\"type\":\"minecraft:model\",\"model\":\"foo:block/bar\"}}",
+    )
+    assert !fuse_is_bare_synthesized_client_item(
+        "assets/foo/items/bar.json",
+        "{\"model\":{\"type\":\"minecraft:model\",\"model\":\"foo:item/bar\",\"tints\":[{\"type\":\"minecraft:constant\",\"value\":11546150}]}}",
+    )
+    assert !fuse_is_bare_synthesized_client_item(
+        "assets/foo/models/item/bar.json",
+        "{\"model\":{\"type\":\"minecraft:model\",\"model\":\"foo:item/bar\"}}",
+    )
+    assert !fuse_is_bare_synthesized_client_item(
+        "assets/foo/items/bar.json",
+        "{\"model\":{\"type\":\"minecraft:model\",\"model\":\"foo:item/other\"}}",
+    )
+
+    provide { std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemClock, sys.SysC } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-fuse-synth-item-tmp-${sys.SysC.msys_pid()}")
+        fs_remove_tree_quiet(base)
+        defer { fs_remove_tree_quiet(base) }
+
+        let pack_dir: str = pjoin(base, "pack")
+        let foo_dir: str = pjoin(pack_dir, "foo")
+        let jars_dir: str = pjoin(base, "jars")
+        assert fs_mkdir_all(foo_dir)
+        assert fs_mkdir_all(jars_dir)
+        assert fs_write_text(
+            pjoin(foo_dir, "marrow.blood"),
+            "Mod { id: \"foo\", version: \"1.0.0\", side: .Both, mc: [\"1.21.1\", \"26.1.2\"], caps: [], hooks: [.Init], deps: [] }\n",
+        )
+        let bcfg_synth_on: str = "mod_id = foo\ndisplay_name = Foo\nlicense = MIT\nupstream_repo = example/foo\nupstream_sha = 0000000\nupstream_mc = 1.21.1\nauthors = Copyright Example\nallowed_asset_ns = foo\nallowed_data_ns = foo\ninclude_c_tags = false\nnormalize_recipes_26 = false\nsynthesize_26_items = true\n"
+        assert fs_write_text(pjoin(foo_dir, "import.bcfg"), bcfg_synth_on)
+
+        let up_model: str = "{\"parent\":\"minecraft:item/generated\",\"from\":\"upstream\"}"
+        let real_bare_json: str = "{\"model\":{\"type\":\"minecraft:model\",\"model\":\"foo:item/real_bare\"}}"
+        let real_custom_json: str = "{\"model\":{\"type\":\"minecraft:model\",\"model\":\"foo:item/real_custom\",\"tints\":[{\"type\":\"minecraft:constant\",\"value\":111}]}}"
+        let later_real_json: str = "{\"model\":{\"type\":\"minecraft:model\",\"model\":\"foo:item/later_real\",\"tints\":[{\"type\":\"minecraft:constant\",\"value\":222}]}}"
+        let plain_synth_json: str = "{\"model\":{\"type\":\"minecraft:model\",\"model\":\"foo:item/plain_rod\"}}"
+
+        let zw1: zip.ZipWriter = zip.ZipWriter.new()
+        let z1_ok: bool = try {
+            zw1.add_file("assets/foo/models/item/dyed_glass.json", up_model, false)?
+            zw1.add_file("assets/foo/models/item/plain_rod.json", up_model, false)?
+            zw1.add_file("assets/foo/models/item/block_wrap.json", up_model, false)?
+            zw1.add_file("assets/foo/models/item/real_bare.json", up_model, false)?
+            zw1.add_file("assets/foo/items/real_bare.json", real_bare_json, false)?
+            zw1.add_file("assets/foo/models/item/real_custom.json", up_model, false)?
+            zw1.add_file("assets/foo/items/real_custom.json", real_custom_json, false)?
+            zw1.add_file("assets/foo/models/item/later_real.json", up_model, false)?
+            true
+        } catch {
+            e => { err_line(format_zip_err(e)); false },
+        }
+        assert z1_ok
+        assert fs_write_bytes(pjoin(jars_dir, "foo-1.21.1-1.0.0.jar"), zip.ZipWriter.finish(move zw1).view_of())
+
+        // Second matching JAR supplies a real client item definition that supersedes JAR 1's synthesis.
+        let zw2: zip.ZipWriter = zip.ZipWriter.new()
+        let z2_ok: bool = try {
+            zw2.add_file("assets/foo/items/later_real.json", later_real_json, false)?
+            true
+        } catch {
+            e => { err_line(format_zip_err(e)); false },
+        }
+        assert z2_ok
+        assert fs_write_bytes(pjoin(jars_dir, "foo-addon-1.21.1-1.0.0.jar"), zip.ZipWriter.finish(move zw2).view_of())
+
+        let auto_dyed_json: str = "{\"model\":{\"type\":\"minecraft:model\",\"model\":\"foo:block/dyed_glass\",\"tints\":[{\"type\":\"minecraft:constant\",\"value\":11546150}]}}"
+        let auto_block_wrap: str = "{\"model\":{\"type\":\"minecraft:model\",\"model\":\"foo:block/block_wrap\"}}"
+        let auto_real_bare: str = "{\"model\":{\"type\":\"minecraft:model\",\"model\":\"foo:item/real_bare\",\"tints\":[{\"type\":\"minecraft:constant\",\"value\":999}]}}"
+        let auto_real_custom: str = "{\"model\":{\"type\":\"minecraft:model\",\"model\":\"foo:item/real_custom\",\"tints\":[{\"type\":\"minecraft:constant\",\"value\":888}]}}"
+        let auto_later_real: str = "{\"model\":{\"type\":\"minecraft:model\",\"model\":\"foo:item/later_real\",\"tints\":[{\"type\":\"minecraft:constant\",\"value\":777}]}}"
+
+        let acb: pack.ClotBuilder = pack.ClotBuilder.new()
+        let _ = acb.add_mod("foo", "1.0.0", 2u8, 0u64, 0u64)
+        let topo: [u16; 1] = [0u16]
+        acb.set_topo_order(topo)
+        acb.add_asset("assets/foo/models/item/dyed_glass.json", "{\"from\":\"auto_fallback\"}")
+        acb.add_asset("assets/foo/items/dyed_glass.json", auto_dyed_json)
+        acb.add_asset("assets/foo/items/block_wrap.json", auto_block_wrap)
+        acb.add_asset("assets/foo/items/real_bare.json", auto_real_bare)
+        acb.add_asset("assets/foo/items/real_custom.json", auto_real_custom)
+        acb.add_asset("assets/foo/items/later_real.json", auto_later_real)
+        let auto_path: str = pjoin(base, "auto-mcnt-foo.clot")
+        assert fs_write_bytes(auto_path, pack.ClotBuilder.finish(move acb).view_of())
+
+        let extra: FuseExtraOptions = FuseExtraOptions {
+            merge_clots: Vec.new<str>()
+            assets_dirs: Vec.new<str>()
+            upstream_dirs: [jars_dir.clone()]
+            auto_clots: [auto_path.clone()]
+            no_export_content: false
+            no_vessel_patches: false
+        }
+        let fake_bmod: [u8; 4] = [0x4Du8, 0x5Au8, 0x01u8, 0x02u8]
+        match assemble_compiled_clot_with_opts(pack_dir, "1.21.1", "", false, false, fake_bmod, extra) {
+            .Ok { value } => {
+                let raw: [u8] = value.summary.image.view_of()
+                assert pack.verify_header(raw) is .Ok { .. }
+                assert pack.verify_digest(raw) is .Ok { .. }
+                assert_vfs_hashes_strictly_sorted(raw)
+                // Upstream item model still beats fallback auto-clot model.
+                assert pack.lookup_asset(raw, "assets/foo/models/item/dyed_glass.json") is .Some(v)
+                    && std.bytes.eq(v, up_model)
+                // Explicit companion auto-clot items beat bare synthesized wrappers.
+                assert pack.lookup_asset(raw, "assets/foo/items/dyed_glass.json") is .Some(v)
+                    && std.bytes.eq(v, auto_dyed_json)
+                assert pack.lookup_asset(raw, "assets/foo/items/block_wrap.json") is .Some(v)
+                    && std.bytes.eq(v, auto_block_wrap)
+                // Synthesized wrapper is still emitted when auto-clot omits the item.
+                assert pack.lookup_asset(raw, "assets/foo/items/plain_rod.json") is .Some(v)
+                    && std.bytes.eq(v, plain_synth_json)
+                // Real upstream items/<id>.json entries still win, even with identical bare bytes.
+                assert pack.lookup_asset(raw, "assets/foo/items/real_bare.json") is .Some(v)
+                    && std.bytes.eq(v, real_bare_json)
+                assert pack.lookup_asset(raw, "assets/foo/items/real_custom.json") is .Some(v)
+                    && std.bytes.eq(v, real_custom_json)
+                // Real item in a later upstream JAR supersedes an earlier JAR's synthesized wrapper.
+                assert pack.lookup_asset(raw, "assets/foo/items/later_real.json") is .Some(v)
+                    && std.bytes.eq(v, later_real_json)
+            },
+            .Err { error } => {
+                err_line(error)
+                assert false
+            },
+        }
+
+        // Same precedence when synthesis is triggered by mc_ver 26.1.2 with synthesize_26_items = false.
+        let bcfg_synth_off: str = "mod_id = foo\ndisplay_name = Foo\nlicense = MIT\nupstream_repo = example/foo\nupstream_sha = 0000000\nupstream_mc = 1.21.1\nauthors = Copyright Example\nallowed_asset_ns = foo\nallowed_data_ns = foo\ninclude_c_tags = false\nnormalize_recipes_26 = false\nsynthesize_26_items = false\n"
+        assert fs_write_text(pjoin(foo_dir, "import.bcfg"), bcfg_synth_off)
+        let extra26: FuseExtraOptions = FuseExtraOptions {
+            merge_clots: Vec.new<str>()
+            assets_dirs: Vec.new<str>()
+            upstream_dirs: [jars_dir]
+            auto_clots: [auto_path.clone()]
+            no_export_content: false
+            no_vessel_patches: false
+        }
+        match assemble_compiled_clot_with_opts(pack_dir, "26.1.2", "", false, false, fake_bmod, extra26) {
+            .Ok { value } => {
+                let raw: [u8] = value.summary.image.view_of()
+                assert pack.lookup_asset(raw, "assets/foo/items/dyed_glass.json") is .Some(v)
+                    && std.bytes.eq(v, auto_dyed_json)
+                assert pack.lookup_asset(raw, "assets/foo/items/real_bare.json") is .Some(v)
+                    && std.bytes.eq(v, real_bare_json)
+                assert pack.lookup_asset(raw, "assets/foo/items/plain_rod.json") is .Some(v)
+                    && std.bytes.eq(v, plain_synth_json)
+            },
+            .Err { error } => {
+                err_line(error)
+                assert false
+            },
+        }
+
+        // Wrapper-prefixed ZIP archives keep real upstream items while deferring synthesized ones.
+        let wrap_dir: str = pjoin(base, "wrap_jars")
+        assert fs_mkdir_all(wrap_dir)
+        let zww: zip.ZipWriter = zip.ZipWriter.new()
+        let zw_ok: bool = try {
+            zww.add_file("foo-src-abc/assets/foo/models/item/dyed_glass.json", up_model, false)?
+            zww.add_file("foo-src-abc/assets/foo/items/real_bare.json", real_bare_json, false)?
+            true
+        } catch {
+            e => { err_line(format_zip_err(e)); false },
+        }
+        assert zw_ok
+        assert fs_write_bytes(pjoin(wrap_dir, "foo-src.zip"), zip.ZipWriter.finish(move zww).view_of())
+        let extra_w: FuseExtraOptions = FuseExtraOptions {
+            merge_clots: Vec.new<str>()
+            assets_dirs: Vec.new<str>()
+            upstream_dirs: [wrap_dir]
+            auto_clots: [auto_path]
+            no_export_content: false
+            no_vessel_patches: false
+        }
+        match assemble_compiled_clot_with_opts(pack_dir, "26.1.2", "", false, false, fake_bmod, extra_w) {
+            .Ok { value } => {
+                let raw: [u8] = value.summary.image.view_of()
+                assert pack.lookup_asset(raw, "assets/foo/items/dyed_glass.json") is .Some(v)
+                    && std.bytes.eq(v, auto_dyed_json)
+                assert pack.lookup_asset(raw, "assets/foo/items/real_bare.json") is .Some(v)
+                    && std.bytes.eq(v, real_bare_json)
+            },
+            .Err { error } => {
+                err_line(error)
+                assert false
             },
         }
     }
