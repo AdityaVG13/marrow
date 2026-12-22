@@ -161,7 +161,7 @@ export function HomePage() {
           <div className="sec-head">
             <h2 className="sec-title">1.7.10 to 26.1.2. One codebase.</h2>
             <p className="sec-sub">
-              One multi-release host JAR covers Java 8 on 1.7.10 and Java 25 on 1.21.1 and 26.1.2, backed by 2,295 MVMAP entries.
+              One multi-release host JAR and 2,295 MVMAP entries. All 3 vanilla versions enter a real world live with all 17 mods and 0 traps.
             </p>
           </div>
           <ErasBeat />
@@ -173,7 +173,7 @@ export function HomePage() {
           <div className="sec-head">
             <h2 className="sec-title">Classic mods, rebuilt in Blood.</h2>
             <p className="sec-sub">
-              Real tech mods ported cleanly onto the same shared primitives.
+              Real tech mods ported cleanly onto the same shared primitives (175/176 JEI page-1 icons filled).
             </p>
           </div>
           <ModsShowcaseBeat />
@@ -223,7 +223,7 @@ export function HomePage() {
             </div>
             <div className="home-stat">
               <dd className="home-stat-val">3.63 MiB</dd>
-              <dt className="home-stat-label">Win x64 runtime (3.57 MiB macOS ARM64)</dt>
+              <dt className="home-stat-label">Win x64 DLL (5.24 MiB core with JARs; 3.57 MiB macOS)</dt>
             </div>
           </dl>
 

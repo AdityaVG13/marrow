@@ -27,7 +27,7 @@ export const COMING_FROM_LOADERS: DocPage[] = [
         type: "callout",
         tone: "status",
         title: "Shipping today vs. actively finishing",
-        text: "The 11-service capability-split SDK v2 (**118 opcodes**), `marrow.SimHostV2` in-memory tests, `content.ContentPackBuilder`, `resource.Inventory`, `net`, `kit_vanilla`, `marrow fuse --compile` (defaulting to `--release`, auto-harvesting `MCNT`, with `--assets-from` and `--merge-clot`), and the unified multi-release `host-core` agent (`marrow-agent-core.jar`) across `1.7.10`, `1.21.1`, and `26.1.2` ship today. Full live `marrow.World` host mirroring and `1.7.10` world-join parity continue expanding.",
+        text: "The 11-service capability-split SDK v2 (**118 opcodes**), `marrow.SimHostV2` in-memory tests, `content.ContentPackBuilder`, `resource.Inventory`, `net`, `kit_vanilla`, `marrow fuse --compile` (defaulting to `--release`, auto-harvesting `MCNT`, with `--assets-from` and `--merge-clot`), and the unified multi-release `host-core` agent (`marrow-agent-core.jar`) across `1.7.10`, `1.21.1`, and `26.1.2` ship today. All 3 versions enter a real world live with 17 mods and `0` traps; full live `marrow.World` host mirroring and mod parity continue expanding.",
       },
       { type: "h2", id: "at-a-glance", text: "At a glance" },
       {
@@ -727,13 +727,13 @@ marrow dev compass --game-dir ./run --slot 0`,
       },
       {
         type: "p",
-        text: "Marrow attaches to unmodified vanilla `1.7.10` through the unified multi-release `host-core` agent (`marrow-agent-core.jar`, `--release 8` base) with zero Forge, zero ASM, zero Mixin, and zero LWJGL3ify. Standalone `1.7.10` live capture is verified (`10/10` cold-start `200 OK`, `fboEnable:true`, zero traps, clean exit `0`); remaining live world-join and mod parity continues expanding. One Blood codebase targets `1.7.10`, `1.21.1`, and `26.1.2` without maintaining separate Java 8 and Java 25 branches.",
+        text: "Marrow attaches to unmodified vanilla `1.7.10` through the unified multi-release `host-core` agent (`marrow-agent-core.jar`, `--release 8` base) with zero Forge, zero ASM, zero Mixin, and zero LWJGL3ify. Standalone `1.7.10` passes live capture (`10/10` cold-start `200 OK`, `fboEnable:true`, clean exit `0`) and enters a real world live with 17 mods, `0` traps, and missing textures cut from `666` to `26`; remaining mod parity continues expanding. One Blood codebase targets `1.7.10`, `1.21.1`, and `26.1.2` without maintaining separate Java 8 and Java 25 branches.",
       },
       {
         type: "callout",
         tone: "status",
         title: "1.7.10 standalone host status",
-        text: "The unified multi-release `host-core` build (`host/src/`) compiles `marrow-bridge-core.jar` (`--release 8`) and `marrow-agent-core.jar` (`--release 8` base for Java 8 JNI + LWJGL 2, plus `META-INF/versions/25` FFM overlay) and passes **36/36** registered `host-core` suites on JDK 25 (`0` `sun.misc.Unsafe` warnings) and JRE 8. **Standalone `1.7.10` live capture is verified (`10/10` cold-start `200 OK`, `fboEnable:true`); remaining live world-join parity continues expanding.** Attach it with a single `-javaagent:` and `-Xss8m` via `marrow install --prism <dir> --mc 1.7.10`.",
+        text: "The unified multi-release `host-core` build (`host/src/`) compiles `marrow-bridge-core.jar` (`--release 8`) and `marrow-agent-core.jar` (`--release 8` base for Java 8 JNI + LWJGL 2, plus `META-INF/versions/25` FFM overlay) and passes **37/37** registered `host-core` suites (`0` unregistered, `CrossLangWireTest` `526/526`) on JDK 25 (`0` `sun.misc.Unsafe` warnings) and JRE 8. **Standalone `1.7.10` host is live (`10/10` cold-start `200 OK`, `fboEnable:true`) and enters a real world with 17 mods, `0` traps, and missing textures cut from `666` to `26`; remaining mod parity continues expanding.** Attach it with a single `-javaagent:` and `-Xss8m` via `marrow install --prism <dir> --mc 1.7.10`.",
       },
       { type: "h2", id: "at-a-glance", text: "At a glance" },
       {
@@ -958,7 +958,7 @@ pub fn send_kiln_toggle(slot_id: u32) -> bool needs { marrow.Host } {
         type: "code",
         lang: "shell",
         label: "Terminal (current 1.7.10 commands)",
-        code: `# Build and verify unified marrow-agent-core.jar (36 host-core suites)
+        code: `# Build and verify unified marrow-agent-core.jar (37 host-core suites)
 pwsh -NoProfile -File host/src/build-core.ps1
 
 # Resolve Java 8 + LWJGL 2.9.4 launch plan and create a deterministic arena
@@ -1160,7 +1160,7 @@ pub fn apply_optics(zooming: bool) -> str needs { marrow.Host, marrow.Gpu } {
       },
       {
         type: "p",
-        text: "Architectury exists to bridge Fabric and NeoForge when you want one codebase. Because Marrow is a single standalone loader across unmodified vanilla `1.21.1` and `26.1.2` (with vanilla `1.7.10` title-screen boot verified live; GL init and full mod parity in progress), the entire multiloader split goes away: one folder, one manifest, one build command, and zero `@ExpectPlatform` stubs.",
+        text: "Architectury exists to bridge Fabric and NeoForge when you want one codebase. Because Marrow is a single standalone loader across unmodified vanilla `1.7.10`, `1.21.1`, and `26.1.2` (all 3 enter a real world live with 17 mods and `0` traps; full mod parity continues expanding), the entire multiloader split goes away: one folder, one manifest, one build command, and zero `@ExpectPlatform` stubs.",
       },
       { type: "h2", id: "at-a-glance", text: "At a glance" },
       {
@@ -1341,7 +1341,7 @@ test "overworld_min_y handles 1.7.10 and modern versions" {
       { type: "h2", id: "one-manifest", text: "5. One manifest for all three versions" },
       {
         type: "p",
-        text: "List every target Minecraft version in `marrow.blood` and fuse once. All three versions share the unified `host-core` agent (`marrow-agent-core.jar`): `1.21.1` and `26.1.2` run on the Java 25 FFM overlay, and `1.7.10` runs on the `--release 8` JNI base with `10/10` cold-start `200 OK` captures verified (remaining live world-join parity continues expanding).",
+        text: "List every target Minecraft version in `marrow.blood` and fuse once. All three versions share the unified `host-core` agent (`marrow-agent-core.jar`): `1.21.1` and `26.1.2` run on the Java 25 FFM overlay, and `1.7.10` runs on the `--release 8` JNI base with `10/10` cold-start `200 OK` captures and live world entry with 17 mods and `0` traps (missing textures cut from `666` to `26`; remaining mod parity continues expanding).",
       },
       {
         type: "code",

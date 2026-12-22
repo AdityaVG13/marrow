@@ -42,15 +42,15 @@ export const HERO_SLIDES: readonly HeroSlide[] = [
   {
     id: "native-ui",
     label: "Native pixel UI",
-    tag: "Prototype UI",
+    tag: "Vanilla 26.1.2",
     src: "/media/standalone-showcase-dark.webp",
     alt: "Dark-slate Minecraft-native UI showcase with Ember Forge machine panel, top probe plate, and Marrow Inspector drawer on vanilla 26.1.2",
     caption: "Integer-snapped 9-slice dark-slate panels rendered in one HUD pass on vanilla 26.1.2; inspector microsecond timings are static layout placeholders.",
   },
   {
     id: "laserio",
-    label: "3D beam prototype",
-    tag: "Prototype slice",
+    label: "LaserIO 3D beams",
+    tag: "Preview clip",
     src: "/media/standalone-laserio-beams.webp",
     videoSrc: "/media/laserio-beams-loop.webm",
     alt: "Open-cage 3D Laser Nodes and depth-occluded red, gold, and cyan dual-core beams behind a stone-brick pillar",
@@ -76,7 +76,7 @@ export const SITE_COUNTS = {
   hooks: 45,
   sdkV2Opcodes: 118,
   mvmapEntries: 2295,
-  hostCoreSuites: 36,
+  hostCoreSuites: 37,
   clotSections: 16,
   gradingPresets: 30,
   modPorts: 5,
@@ -1278,7 +1278,7 @@ export const ERA_COMPARISONS: readonly EraComparison[] = [
     mappings: { classes: 112, fields: 171, methods: 294 },
     imageSrc: "/media/standalone-1710-title.webp",
     imageAlt: "Unmodified vanilla Minecraft 1.7.10 title screen running Marrow's Mojangles vitals HUD with zero Forge or LWJGL3ify",
-    note: "10/10 cold-start 200 OK PNG captures (fboEnable:true, zero Forge, zero traps, clean exit 0 in 6.16 s) on unified host-core with Java 8 JNI and LWJGL 2.",
+    note: "10/10 cold-start 200 OK PNG captures (fboEnable:true, zero Forge, clean exit 0 in 6.16 s) plus live world entry with 17 mods, 0 traps, and missing textures cut from 666 to 26.",
   },
   {
     version: "1.21.1",
@@ -1288,7 +1288,7 @@ export const ERA_COMPARISONS: readonly EraComparison[] = [
     status: "Runtime live",
     tone: "live",
     mappings: { classes: 201, fields: 169, methods: 472 },
-    note: "Java 25 ClassFile API + Linker.Option.critical(false) FFM bridge with official mappings and DataComponent wire.",
+    note: "Java 25 ClassFile API + FFM bridge; enters a real world live with 17 mods, 0 traps, and 0 tag or model load errors.",
   },
   {
     version: "26.1.2",
@@ -1300,6 +1300,6 @@ export const ERA_COMPARISONS: readonly EraComparison[] = [
     mappings: { classes: 228, fields: 167, methods: 481 },
     imageSrc: "/media/docs/quickstart-title.webp",
     imageAlt: "Unmodified vanilla Minecraft 26.1.2 cherry-blossom title screen running Marrow's vitals HUD",
-    note: "Unobfuscated vanilla host with native FFM fast-path and standalone E2E capture baseline.",
+    note: "Unobfuscated vanilla host with native FFM fast-path; enters a real world live with 17 mods, 0 traps, and 0 tag or model load errors.",
   },
 ];
