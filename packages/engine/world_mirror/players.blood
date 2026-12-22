@@ -79,6 +79,13 @@ pub const PLAYER_SNAPSHOT_FULL_BYTES: u64 = 1144u64
 /// `PlayerSnapshot` header `flags` bit: 1,008-byte 42-slot inventory follows at offset `136`.
 pub const PLAYER_SNAP_HAS_INV: u8 = 1u8 << 0u8
 
+/// Exact v2 little-endian payload byte size of `wire.CMD_SET_PLAYER_SLOT` (`28` bytes),
+/// matching `PlayerInvSync.CMD_SET_PLAYER_SLOT_BYTES`.
+///
+/// Layout: `slot_id: i32 @ 0`, `amount: i32 @ 4`, `item_hash: u64 @ 8`,
+/// `player_entity_id: u64 @ 16`, `meta_id: u32 @ 24`.
+pub const PLAYER_SLOT_SYNC_BYTES: u64 = 28u64
+
 priv const PM_TABLE_CAP: u64 = 512u64
 priv const PM_TABLE_MASK: u64 = 511u64
 
@@ -116,7 +123,7 @@ pub fn mirror_stack_is_empty(st: MirrorStack) -> bool {
 /// and defaulting `max_stack <= 0` on non-empty stacks to `DEFAULT_MAX_STACK` (`64`).
 @budget(max_heap_allocs: 0)
 pub fn mirror_stack_normalize(st: MirrorStack) -> MirrorStack {
-    if st.item_hash == 0u64 || st.count <= 0i32 {
+    if mirror_stack_is_empty(st) {
         return mirror_stack_empty()
     }
     let ms: i32 = if st.max_stack <= 0i32 { DEFAULT_MAX_STACK } else { st.max_stack }
@@ -311,6 +318,77 @@ pub fn encode_stack_le(mut dst: [u8], off: u64, st: MirrorStack) -> bool {
     wire.put_u32_le(mut dst, off + 16u64, norm.meta_id)
     wire.put_u32_le(mut dst, off + 20u64, 0u32)
     true
+}
+
+/// Decoded or outgoing v2 28-byte `wire.CMD_SET_PLAYER_SLOT` payload matching
+/// `PlayerInvSync.encodeSetPlayerSlotCmd` and `PlayerInvSync.validateCommand`.
+@derive(Copy, Eq)
+pub struct PlayerSlotSync {
+    /// Target inventory slot index (`0..40`; cursor-carried slot `41` uses `wire.CMD_SET_CARRIED`).
+    pub slot_id: i32
+    /// Requested item count (`<= 0` or `item_hash == 0` normalizes to a clear payload).
+    pub amount: i32
+    /// Canonical packed item identifier (`0` when clearing the slot).
+    pub item_hash: u64
+    /// Target player entity identifier (must be non-zero).
+    pub player_entity_id: u64
+    /// Interned component metadata ID referencing `ComponentInternTable` (`0` for plain).
+    pub meta_id: u32
+}
+
+/// Encodes a v2 28-byte `wire.CMD_SET_PLAYER_SLOT` payload into `dst` using `wire` endian helpers,
+/// matching `PlayerInvSync.encodeSetPlayerSlotCmd`.
+///
+/// Normalizes empty stacks (`item_hash == 0` or `amount <= 0`) to zeroed `amount`, `item_hash`,
+/// and `meta_id`. Returns `28` on success, or `0` without writing when `player_entity_id == 0`,
+/// `slot_id` is outside `0..40`, or `dst.len() < 28`.
+@budget(max_heap_allocs: 0)
+pub fn encode_player_slot_sync(cmd: PlayerSlotSync, mut dst: [u8]) -> u64 {
+    if cmd.player_entity_id == 0u64 || cmd.slot_id < 0i32 || cmd.slot_id.to_u64() >= PLAYER_INV_SLOTS {
+        return 0u64
+    }
+    if dst.len() < PLAYER_SLOT_SYNC_BYTES {
+        return 0u64
+    }
+    let is_empty: bool = cmd.item_hash == 0u64 || cmd.amount <= 0i32
+    let amt: i32 = if is_empty { 0i32 } else { cmd.amount }
+    let hash: u64 = if is_empty { 0u64 } else { cmd.item_hash }
+    let meta: u32 = if is_empty { 0u32 } else { cmd.meta_id }
+    wire.put_i32_le(mut dst, 0u64, cmd.slot_id)
+    wire.put_i32_le(mut dst, 4u64, amt)
+    wire.put_u64_le(mut dst, 8u64, hash)
+    wire.put_u64_le(mut dst, 16u64, cmd.player_entity_id)
+    wire.put_u32_le(mut dst, 24u64, meta)
+    PLAYER_SLOT_SYNC_BYTES
+}
+
+/// Decodes a v2 28-byte `wire.CMD_SET_PLAYER_SLOT` payload from `raw` using `wire` endian helpers,
+/// matching `PlayerInvSync.validateCommand`.
+///
+/// Rejects payloads whose length differs from `28` (including legacy 16-byte v1 records),
+/// `player_entity_id == 0`, or `slot_id` outside `0..40`. Normalizes empty stacks
+/// (`item_hash == 0` or `amount <= 0`) to zeroed `amount`, `item_hash`, and `meta_id`.
+@budget(max_heap_allocs: 0)
+pub fn decode_player_slot_sync(raw: [u8]) -> Option<PlayerSlotSync> {
+    if raw.len() != PLAYER_SLOT_SYNC_BYTES {
+        return .None
+    }
+    let slot_id: i32 = wire.get_i32_le(raw, 0u64)
+    let raw_amt: i32 = wire.get_i32_le(raw, 4u64)
+    let raw_hash: u64 = wire.get_u64_le(raw, 8u64)
+    let player_entity_id: u64 = wire.get_u64_le(raw, 16u64)
+    let raw_meta: u32 = wire.get_u32_le(raw, 24u64)
+    if player_entity_id == 0u64 || slot_id < 0i32 || slot_id.to_u64() >= PLAYER_INV_SLOTS {
+        return .None
+    }
+    let is_empty: bool = raw_hash == 0u64 || raw_amt <= 0i32
+    .Some(PlayerSlotSync {
+        slot_id: slot_id,
+        amount: if is_empty { 0i32 } else { raw_amt },
+        item_hash: if is_empty { 0u64 } else { raw_hash },
+        player_entity_id: player_entity_id,
+        meta_id: if is_empty { 0u32 } else { raw_meta },
+    })
 }
 
 /// Encodes `p` as a little-endian `PlayerSnapshot` into `dst` using `wire` endian helpers.

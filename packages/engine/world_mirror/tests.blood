@@ -1077,4 +1077,519 @@ test "zero heap allocation budget probes across hot paths" {
 
     let total: u64 = probe_zero_alloc_hot_paths(mut wm, snap_raw, inv_raw, mut enc_buf, mut out_ids, boxes)
     assert total > 0u64
+
+    let sync_total: u64 = probe_zero_alloc_sync_codecs()
+    assert sync_total > 0u64
+}
+
+// ---------------------------------------------------------------------------
+// 9. Exact Java host-core binary parity, sync codecs, overflow, and 256-player churn
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn probe_zero_alloc_sync_codecs() -> u64 {
+    let slot: PortSlotDesc = PortSlotDesc {
+        slot_index: 3u16,
+        kind: PORT_KIND_FLUID,
+        access: PORT_DIR_BOTH,
+        flags: PORT_SLOT_FILTERED,
+        resource_hash: 0x1122_3344_5566_7788u64,
+        amount: 250i64,
+        capacity: 1000i64,
+        meta_id: 0x8000_0042u32,
+        generation: 7u32,
+    }
+    let slots: [PortSlotDesc; 2] = [slot, port_slot_item(1u16, PORT_DIR_EXTRACT, 99u64, 16i64, 64i64, 5u32)]
+    let slot_buf: [u8; 40] = [0u8; 40]
+    let _ok_s: bool = encode_port_slot_le(mut slot_buf, 0u64, slot)
+    let dec_s: PortSlotDesc = decode_port_slot_le(slot_buf, 0u64)
+
+    let port_buf: [u8; 104] = [0u8; 104]
+    let wrote_p: u64 = encode_port_mirror_sync(
+        DIM_OVERWORLD,
+        FACE_UP,
+        PORT_KIND_ITEM,
+        0x2BFFFFEC046u64,
+        12u64,
+        slots,
+        mut port_buf,
+    )
+    let out_slots: [PortSlotDesc; 2] = [port_slot_empty(); 2]
+    let acc: u64 = dec_s.meta_id.to_u64() + wrote_p
+    if decode_port_mirror_sync(port_buf, mut out_slots) is .Some(hdr) {
+        acc += hdr.slot_count.to_u64() + out_slots[0u64].generation.to_u64()
+    }
+
+    let cmd: PlayerSlotSync = PlayerSlotSync {
+        slot_id: 40i32,
+        amount: 1i32,
+        item_hash: 0xDEAD_BEEF_CAFE_0001u64,
+        player_entity_id: 0x1234_5678_9ABC_DEF0u64,
+        meta_id: 0x8000_0005u32,
+    }
+    let cmd_buf: [u8; 28] = [0u8; 28]
+    let wrote_c: u64 = encode_player_slot_sync(cmd, mut cmd_buf)
+    acc += wrote_c
+    if decode_player_slot_sync(cmd_buf) is .Some(dc) {
+        acc += dc.slot_id.to_u64() + dc.meta_id.to_u64()
+    }
+    acc
+}
+
+test "port slot and port mirror sync exact byte offsets and Java golden parity" {
+    assert PORT_SLOT_LE_BYTES == 40u64
+    assert PORT_MIRROR_SYNC_HEADER_BYTES == 24u64
+    assert PORT_SYNC_FLAG_REMOVE == 1u16
+
+    // Exact 40-byte golden vector from ProxyHelpersTest.GOLDEN_PORTSLOT_HEX.
+    let golden: [u8; 40] = [
+        0x1Bu8, 0x00u8, 0x01u8, 0x03u8, 0x03u8, 0x00u8, 0x00u8, 0x00u8,
+        0xEFu8, 0xBEu8, 0xADu8, 0xDEu8, 0xBEu8, 0xBAu8, 0xFEu8, 0xCAu8,
+        0x40u8, 0xE2u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x40u8, 0x42u8, 0x0Fu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0xEFu8, 0xCDu8, 0xABu8, 0x00u8, 0x63u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+    let gslot: PortSlotDesc = decode_port_slot_le(golden, 0u64)
+    assert gslot.slot_index == 27u16
+    assert gslot.kind == PORT_KIND_FLUID
+    assert gslot.access == PORT_DIR_BOTH
+    assert gslot.flags == (PORT_SLOT_FILTERED | PORT_SLOT_LOCKED)
+    assert gslot.resource_hash == 0xCAFE_BABE_DEAD_BEEFu64
+    assert gslot.amount == 123456i64
+    assert gslot.capacity == 1000000i64
+    assert gslot.meta_id == 0x00AB_CDEFu32
+    assert gslot.generation == 99u32
+
+    let reenc: [u8; 40] = [0xAAu8; 40]
+    assert encode_port_slot_le(mut reenc, 0u64, gslot)
+    let bi: u64 = 0u64
+    while bi < 40u64 {
+        assert reenc[bi] == golden[bi]
+        bi += 1u64
+    }
+
+    // Negative amount and capacity clamp to 0 on both encode and raw decode.
+    let neg: PortSlotDesc = PortSlotDesc {
+        slot_index: 2u16,
+        kind: PORT_KIND_ENERGY,
+        access: PORT_DIR_INSERT,
+        flags: 0u32,
+        resource_hash: 77u64,
+        amount: -5i64,
+        capacity: -10i64,
+        meta_id: 9u32,
+        generation: 4u32,
+    }
+    let neg_buf: [u8; 40] = [0xFFu8; 40]
+    assert encode_port_slot_le(mut neg_buf, 0u64, neg)
+    assert wire.get_i64_le(neg_buf, 16u64) == 0i64
+    assert wire.get_i64_le(neg_buf, 24u64) == 0i64
+    wire.put_i64_le(mut neg_buf, 16u64, -123i64)
+    wire.put_i64_le(mut neg_buf, 24u64, -456i64)
+    let clamped: PortSlotDesc = decode_port_slot_le(neg_buf, 0u64)
+    assert clamped.amount == 0i64 && clamped.capacity == 0i64 && clamped.meta_id == 9u32
+
+    // Short buffer and u64::MAX offset overflow rejection without mutating dst.
+    let short39: [u8; 39] = [0x5Au8; 39]
+    assert !encode_port_slot_le(mut short39, 0u64, gslot)
+    assert short39[0u64] == 0x5Au8 && short39[38u64] == 0x5Au8
+    let guard40: [u8; 40] = [0x5Au8; 40]
+    assert !encode_port_slot_le(mut guard40, 1u64, gslot)
+    assert !encode_port_slot_le(mut guard40, std.u64.MAX, gslot)
+    assert !encode_port_slot_le(mut guard40, std.u64.MAX - 10u64, gslot)
+    assert guard40[0u64] == 0x5Au8 && guard40[39u64] == 0x5Au8
+    assert decode_port_slot_le(short39, 0u64) == port_slot_empty()
+    assert decode_port_slot_le(golden, 1u64) == port_slot_empty()
+    assert decode_port_slot_le(golden, std.u64.MAX) == port_slot_empty()
+
+    // CMD_PORT_MIRROR_SYNC exact 24-byte header + 2 * 40-byte body offsets.
+    // pos64 matches WorldEventGate.packBlockPos(10, 70, -20) == 0x2BFFFFEC046.
+    let pos64: u64 = 0x2BFFFFEC046u64
+    let s2: [PortSlotDesc; 2] = [gslot, port_slot_item(5u16, PORT_DIR_EXTRACT, 0xABCDu64, 16i64, 64i64, 0x8000_0001u32)]
+    let sync_buf: [u8; 104] = [0xCCu8; 104]
+    assert encode_port_mirror_sync(DIM_NETHER, FACE_UP, PORT_KIND_FLUID, pos64, 0x0102_0304_0506_0708u64, s2, mut sync_buf) == 104u64
+    assert wire.get_i32_le(sync_buf, 0u64) == DIM_NETHER
+    assert sync_buf[4u64] == FACE_UP
+    assert sync_buf[5u64] == PORT_KIND_FLUID
+    assert wire.get_u16_le(sync_buf, 6u64) == 2u16
+    assert wire.get_u64_le(sync_buf, 8u64) == pos64
+    assert wire.get_u64_le(sync_buf, 16u64) == 0x0102_0304_0506_0708u64
+    assert wire.get_u16_le(sync_buf, 24u64) == 27u16
+    assert wire.get_u32_le(sync_buf, 24u64 + 40u64 + 32u64) == 0x8000_0001u32
+
+    let out2: [PortSlotDesc; 2] = [port_slot_empty(); 2]
+    let .Some(hdr) = decode_port_mirror_sync(sync_buf, mut out2) else {
+        assert false
+        return
+    }
+    assert hdr.dim == DIM_NETHER && hdr.face == FACE_UP && hdr.kind == PORT_KIND_FLUID
+    assert hdr.slot_count == 2u16 && hdr.pos64 == pos64 && hdr.generation == 0x0102_0304_0506_0708u64
+    assert out2[0u64] == gslot && out2[1u64] == s2[1u64]
+
+    // 0-slot remove payload (24 bytes) with FACE_NONE (255).
+    let empty_slots: [PortSlotDesc; 0] = []
+    let rm_buf: [u8; 24] = [0xEEu8; 24]
+    assert encode_port_mirror_sync(DIM_END, FACE_NONE, PORT_KIND_ITEM, pos64, 8u64, empty_slots, mut rm_buf) == 24u64
+    let empty_out: [PortSlotDesc; 0] = []
+    let .Some(rm_hdr) = decode_port_mirror_sync(rm_buf, mut empty_out) else {
+        assert false
+        return
+    }
+    assert rm_hdr.dim == DIM_END && rm_hdr.face == FACE_NONE && rm_hdr.slot_count == 0u16 && rm_hdr.generation == 8u64
+
+    // Reject invalid face, undersized dst/out_slots, truncated, trailing, and slot_count > MAX_SLOTS_PER_PORT.
+    let guard103: [u8; 103] = [0x77u8; 103]
+    assert encode_port_mirror_sync(0i32, FACE_UP, 0u8, pos64, 1u64, s2, mut guard103) == 0u64
+    assert guard103[0u64] == 0x77u8 && guard103[102u64] == 0x77u8
+    let guard104: [u8; 104] = [0x77u8; 104]
+    assert encode_port_mirror_sync(0i32, 6u8, 0u8, pos64, 1u64, s2, mut guard104) == 0u64
+    assert encode_port_mirror_sync(0i32, 254u8, 0u8, pos64, 1u64, s2, mut guard104) == 0u64
+    assert guard104[0u64] == 0x77u8
+    let too_many: [PortSlotDesc; 1025] = [port_slot_empty(); 1025]
+    assert encode_port_mirror_sync(0i32, FACE_UP, 0u8, pos64, 1u64, too_many, mut guard104) == 0u64
+
+    let out1: [PortSlotDesc; 1] = [gslot]
+    assert decode_port_mirror_sync(sync_buf, mut out1) is .None
+    assert out1[0u64] == gslot
+    assert decode_port_mirror_sync(sync_buf[0u64..23u64], mut out2) is .None
+    assert decode_port_mirror_sync(sync_buf[0u64..103u64], mut out2) is .None
+    let extra105: [u8; 105] = [0u8; 105]
+    let ci: u64 = 0u64
+    while ci < 104u64 {
+        extra105[ci] = sync_buf[ci]
+        ci += 1u64
+    }
+    assert decode_port_mirror_sync(extra105, mut out2) is .None
+
+    let bad_hdr: [u8; 24] = [0u8; 24]
+    wire.put_u16_le(mut bad_hdr, 6u64, 1025u16)
+    assert decode_port_mirror_sync(bad_hdr, mut out2) is .None
+    wire.put_u16_le(mut bad_hdr, 6u64, 0xFFFFu16)
+    assert decode_port_mirror_sync(bad_hdr, mut out2) is .None
+    wire.put_u16_le(mut bad_hdr, 6u64, 0u16)
+    bad_hdr[4u64] = 6u8
+    assert decode_port_mirror_sync(bad_hdr, mut out2) is .None
+
+    // Failed set_port (invalid side or > MAX_SLOTS_PER_PORT) must not bump arena generation.
+    let arena: PortMirrorArena = PortMirrorArena.with_capacity(4u64, 8u64)
+    assert set_port(mut arena, 0i32, 0i32, 0i32, 0i32, FACE_DOWN, 1u32, s2)
+    let .Some(d0) = get_port(arena, 0i32, 0i32, 0i32, 0i32, FACE_DOWN) else {
+        assert false
+        return
+    }
+    assert !set_port(mut arena, 0i32, 0i32, 0i32, 0i32, 6u8, 1u32, s2)
+    assert !set_port(mut arena, 0i32, 0i32, 0i32, 0i32, FACE_UP, 1u32, too_many)
+    assert set_port(mut arena, 0i32, 0i32, 0i32, 0i32, FACE_UP, 1u32, s2)
+    let .Some(d1) = get_port(arena, 0i32, 0i32, 0i32, 0i32, FACE_UP) else {
+        assert false
+        return
+    }
+    assert d1.generation == d0.generation + 1u32
+
+    // Wire and WorldEventGate opcode constants remain locked.
+    assert wire.EV_BLOCK_BREAK == 5u16
+    assert wire.EV_BLOCK_PLACE == 6u16
+    assert wire.EV_BLOCK_INTERACT == 11u16
+    assert wire.EV_NEIGHBOR_CHANGED == 12u16
+    assert wire.HOOK_BLOCK_PLACE == (1u64 << 20u64)
+    assert wire.HOOK_BLOCK_BREAK == (1u64 << 21u64)
+    assert wire.HOOK_BLOCK_INTERACT == (1u64 << 22u64)
+    assert wire.OUT_CANCEL_EVENT == (1u32 << 0u32)
+    assert wire.OUT_CANCEL_INTERACT == (1u32 << 11u32)
+    assert wire.CMD_SET_PLAYER_SLOT == 26u16
+    assert wire.CMD_PORT_MIRROR_SYNC == 35u16
+}
+
+test "player snapshot and player slot sync exact byte offsets and overflow rejection" {
+    assert PLAYER_INV_SLOTS == 41u64
+    assert PLAYER_CARRIED_SLOT == 41u64
+    assert PLAYER_TOTAL_SLOTS == 42u64
+    assert PLAYER_SLOT_BYTES == 24u64
+    assert PLAYER_INV_SNAPSHOT_BYTES == 1008u64
+    assert PLAYER_SNAPSHOT_HEADER_BYTES == 136u64
+    assert PLAYER_SNAPSHOT_FULL_BYTES == 1144u64
+    assert PLAYER_SLOT_SYNC_BYTES == 28u64
+
+    // Exact PlayerSnapshot byte offsets matching EventAndComponentTest.java.
+    let pid: u64 = 0x1122_3344_5566_7788u64
+    let uuid_hi: u64 = 0xAAAA_BBBB_CCCC_DDDDu64
+    let uuid_lo: u64 = 0x0102_0304_0506_0708u64
+    let high_meta: u32 = 0x8000_0005u32
+    let p: MirroredPlayer = mirrored_player_new(pid, uuid_hi, uuid_lo, "Steve")
+    p.x = 12.5f64
+    p.y = 64.25f64
+    p.z = -99.75f64
+    p.yaw = 45.5f32
+    p.pitch = -15.25f32
+    p.dim = -1i32
+    p.inv_gen = 3u32
+    p.selected_slot = 99u8
+    p.game_mode = 99u8
+    p.slots[0u64] = MirrorStack { item_hash: 0xD1A0u64, count: 32i32, max_stack: 64i32, meta_id: 0u32 }
+    p.slots[40u64] = MirrorStack { item_hash: 0xB1C0u64, count: 1i32, max_stack: 1i32, meta_id: high_meta }
+    p.slots[41u64] = MirrorStack { item_hash: 0xD1A0u64, count: 5i32, max_stack: 0i32, meta_id: 77u32 }
+
+    let short_full: [u8; 1143] = [0x99u8; 1143]
+    assert encode_player_snapshot(p, true, mut short_full) == 0u64
+    assert short_full[0u64] == 0x99u8
+    let short_hdr: [u8; 135] = [0x99u8; 135]
+    assert encode_player_snapshot(p, false, mut short_hdr) == 0u64
+    assert short_hdr[0u64] == 0x99u8
+
+    let buf: [u8; 1144] = [0xFFu8; 1144]
+    assert encode_player_snapshot(p, true, mut buf) == 1144u64
+    assert wire.get_u64_le(buf, 0u64) == pid
+    assert wire.get_u64_le(buf, 8u64) == uuid_hi
+    assert wire.get_u64_le(buf, 16u64) == uuid_lo
+    assert approx_eq(wire.get_f64_le(buf, 24u64), 12.5f64, TEST_EPS)
+    assert approx_eq(wire.get_f64_le(buf, 32u64), 64.25f64, TEST_EPS)
+    assert approx_eq(wire.get_f64_le(buf, 40u64), -99.75f64, TEST_EPS)
+    assert wire.get_f32_le(buf, 48u64) == 45.5f32
+    assert wire.get_f32_le(buf, 52u64) == -15.25f32
+    assert wire.get_i32_le(buf, 56u64) == -1i32
+    assert wire.get_u32_le(buf, 60u64) == 3u32
+    assert buf[64u64] == 8u8
+    assert buf[65u64] == 0u8
+    assert buf[66u64] == 5u8
+    assert buf[67u64] == PLAYER_SNAP_HAS_INV
+    assert buf[68u64] == 'S' && buf[72u64] == 'e' && buf[73u64] == 0u8 && buf[131u64] == 0u8
+    assert wire.get_u32_le(buf, 132u64) == 0u32
+
+    // Slot 0 @ 136, slot 40 @ 1096, slot 41 (carried) @ 1120.
+    assert wire.get_u64_le(buf, 136u64) == 0xD1A0u64
+    assert wire.get_i32_le(buf, 144u64) == 32i32
+    assert wire.get_i32_le(buf, 148u64) == 64i32
+    assert wire.get_u32_le(buf, 152u64) == 0u32
+    assert wire.get_u32_le(buf, 156u64) == 0u32
+
+    assert wire.get_u64_le(buf, 1096u64) == 0xB1C0u64
+    assert wire.get_i32_le(buf, 1104u64) == 1i32
+    assert wire.get_i32_le(buf, 1108u64) == 1i32
+    assert wire.get_u32_le(buf, 1112u64) == high_meta
+    assert wire.get_u32_le(buf, 1116u64) == 0u32
+
+    assert wire.get_u64_le(buf, 1120u64) == 0xD1A0u64
+    assert wire.get_i32_le(buf, 1128u64) == 5i32
+    assert wire.get_i32_le(buf, 1132u64) == 64i32
+    assert wire.get_u32_le(buf, 1136u64) == 77u32
+    assert wire.get_u32_le(buf, 1140u64) == 0u32
+
+    // Offset overflow and short-buffer rejection.
+    let pm: PlayerMirror = PlayerMirror.new()
+    assert !decode_player_snapshot_at(mut pm, buf, std.u64.MAX)
+    assert !decode_player_snapshot_at(mut pm, buf, 1u64)
+    assert !decode_player_snapshot_at(mut pm, buf, 1144u64)
+    assert !decode_player_inv_snapshot(mut pm, pid, 1u32, buf[0u64..1007u64])
+    assert !decode_player_inv_snapshot(mut pm, 0u64, 1u32, buf[0u64..1008u64])
+    assert player_count(pm) == 0u64
+
+    let st_buf: [u8; 24] = [0x33u8; 24]
+    assert !encode_stack_le(mut st_buf, 1u64, p.slots[0u64])
+    assert !encode_stack_le(mut st_buf, std.u64.MAX, p.slots[0u64])
+    assert st_buf[0u64] == 0x33u8
+    assert mirror_stack_is_empty(decode_stack_le(st_buf, 1u64))
+    assert mirror_stack_is_empty(decode_stack_le(st_buf, std.u64.MAX))
+
+    let name_out: [u8; 3] = [0u8; 3]
+    assert player_copy_name(p, mut name_out) == 3u64
+    assert name_out[0u64] == 'S' && name_out[2u64] == 'e'
+
+    // CMD_SET_PLAYER_SLOT v2 28-byte layout matching PlayerInvSync.encodeSetPlayerSlotCmd.
+    let cmd: PlayerSlotSync = PlayerSlotSync {
+        slot_id: 40i32,
+        amount: 64i32,
+        item_hash: 0xDEAD_BEEF_1234_5678u64,
+        player_entity_id: pid,
+        meta_id: high_meta,
+    }
+    let cbuf: [u8; 28] = [0xBBu8; 28]
+    assert encode_player_slot_sync(cmd, mut cbuf) == 28u64
+    assert wire.get_i32_le(cbuf, 0u64) == 40i32
+    assert wire.get_i32_le(cbuf, 4u64) == 64i32
+    assert wire.get_u64_le(cbuf, 8u64) == 0xDEAD_BEEF_1234_5678u64
+    assert wire.get_u64_le(cbuf, 16u64) == pid
+    assert wire.get_u32_le(cbuf, 24u64) == high_meta
+    assert decode_player_slot_sync(cbuf) == .Some(cmd)
+
+    // Slot 0 accepted; clear normalization zeroes amount, item_hash, and meta_id.
+    let clr_in: PlayerSlotSync = PlayerSlotSync {
+        slot_id: 0i32,
+        amount: -5i32,
+        item_hash: 0xABCDu64,
+        player_entity_id: pid,
+        meta_id: high_meta,
+    }
+    let clr_buf: [u8; 28] = [0xFFu8; 28]
+    assert encode_player_slot_sync(clr_in, mut clr_buf) == 28u64
+    assert wire.get_i32_le(clr_buf, 0u64) == 0i32
+    assert wire.get_i32_le(clr_buf, 4u64) == 0i32
+    assert wire.get_u64_le(clr_buf, 8u64) == 0u64
+    assert wire.get_u64_le(clr_buf, 16u64) == pid
+    assert wire.get_u32_le(clr_buf, 24u64) == 0u32
+    // Raw unnormalized wire clear (item_hash == 0, non-zero meta/amount) also normalizes on decode.
+    wire.put_i32_le(mut clr_buf, 4u64, 10i32)
+    wire.put_u32_le(mut clr_buf, 24u64, 777u32)
+    assert decode_player_slot_sync(clr_buf) == .Some(PlayerSlotSync {
+        slot_id: 0i32,
+        amount: 0i32,
+        item_hash: 0u64,
+        player_entity_id: pid,
+        meta_id: 0u32,
+    })
+
+    // Reject invalid slots (-1, 41 carried, 42, i32 min/max), player_id == 0, and wrong lengths.
+    let guard27: [u8; 27] = [0x44u8; 27]
+    assert encode_player_slot_sync(cmd, mut guard27) == 0u64
+    assert guard27[0u64] == 0x44u8 && guard27[26u64] == 0x44u8
+    let guard28: [u8; 28] = [0x44u8; 28]
+    let bad_slots: [i32; 5] = [-1i32, 41i32, 42i32, TEST_I32_MIN, TEST_I32_MAX]
+    let bsi: u64 = 0u64
+    while bsi < 5u64 {
+        let bad_c: PlayerSlotSync = PlayerSlotSync {
+            slot_id: bad_slots[bsi],
+            amount: 1i32,
+            item_hash: 1u64,
+            player_entity_id: pid,
+            meta_id: 0u32,
+        }
+        assert encode_player_slot_sync(bad_c, mut guard28) == 0u64
+        wire.put_i32_le(mut cbuf, 0u64, bad_slots[bsi])
+        assert decode_player_slot_sync(cbuf) is .None
+        bsi += 1u64
+    }
+    assert guard28[0u64] == 0x44u8
+    wire.put_i32_le(mut cbuf, 0u64, 0i32)
+    wire.put_u64_le(mut cbuf, 16u64, 0u64)
+    assert decode_player_slot_sync(cbuf) is .None
+    assert encode_player_slot_sync(PlayerSlotSync {
+        slot_id: 0i32,
+        amount: 1i32,
+        item_hash: 1u64,
+        player_entity_id: 0u64,
+        meta_id: 0u32,
+    }, mut guard28) == 0u64
+    assert guard28[0u64] == 0x44u8
+    assert decode_player_slot_sync(cbuf[0u64..16u64]) is .None
+    assert decode_player_slot_sync(cbuf[0u64..27u64]) is .None
+    let over29: [u8; 29] = [0u8; 29]
+    wire.put_u64_le(mut over29, 16u64, pid)
+    assert decode_player_slot_sync(over29) is .None
+
+    // Seeded 64-case round-trip check across both sync codecs.
+    let seed: u64 = 0x5EED_C0DE_1234_9999u64
+    let tc: u64 = 0u64
+    while tc < 64u64 {
+        let r0: u64 = rng_next(mut seed)
+        let r1: u64 = rng_next(mut seed)
+        let r2: u64 = rng_next(mut seed)
+        let slot_id: i32 = (r0 % PLAYER_INV_SLOTS).to_i32()
+        let peid: u64 = if r1 == 0u64 { 1u64 } else { r1 }
+        let c: PlayerSlotSync = PlayerSlotSync {
+            slot_id: slot_id,
+            amount: ((r2 & 0x3Fu64) + 1u64).to_i32(),
+            item_hash: r0 | 1u64,
+            player_entity_id: peid,
+            meta_id: (r2 >> 32u64).to_u32(),
+        }
+        let pb: [u8; 28] = [0u8; 28]
+        assert encode_player_slot_sync(c, mut pb) == 28u64
+        assert decode_player_slot_sync(pb) == .Some(c)
+
+        let f_raw: u8 = (r0 % 7u64).to_u8()
+        let face: u8 = if f_raw == 6u8 { FACE_NONE } else { f_raw }
+        let ps_one: [PortSlotDesc; 1] = [port_slot_item((r1 & 0xFFu64).to_u16(), PORT_DIR_BOTH, r2 | 1u64, 17i64, 64i64, (r0 >> 32u64).to_u32())]
+        let mb: [u8; 64] = [0u8; 64]
+        assert encode_port_mirror_sync((r0 & 3u64).to_i32() - 1i32, face, PORT_KIND_ITEM, r1, r2, ps_one, mut mb) == 64u64
+        let mo: [PortSlotDesc; 1] = [port_slot_empty(); 1]
+        let .Some(mh) = decode_port_mirror_sync(mb, mut mo) else {
+            assert false
+            return
+        }
+        assert mh.face == face && mh.pos64 == r1 && mh.generation == r2 && mo[0u64] == ps_one[0u64]
+        tc += 1u64
+    }
+}
+
+test "256 player indexing isolation churn and meta_id across all 42 slots" {
+    let pm: PlayerMirror = PlayerMirror.new()
+    // Use colliding low bits (multiples of 512) plus u64::MAX to stress open addressing.
+    let i: u64 = 0u64
+    while i < MAX_PLAYERS {
+        let eid: u64 = if i == 255u64 { std.u64.MAX } else { (i + 1u64) * 512u64 + 7u64 }
+        let p: MirroredPlayer = mirrored_player_new(eid, i + 10u64, i + 100u64, "Runner")
+        let s: u64 = 0u64
+        while s < PLAYER_TOTAL_SLOTS {
+            p.slots[s] = MirrorStack {
+                item_hash: (i + 1u64) * 1000u64 + s + 1u64,
+                count: ((s % 64u64) + 1u64).to_i32(),
+                max_stack: 64i32,
+                meta_id: 0x8000_0000u32 | ((i.to_u32() << 8u32) | s.to_u32()),
+            }
+            s += 1u64
+        }
+        assert upsert_player(mut pm, p)
+        i += 1u64
+    }
+    assert player_count(pm) == MAX_PLAYERS
+
+    // 257th player rejected via upsert, inv snapshot, and full snapshot without corrupting existing state.
+    let overflow_id: u64 = 0xCAFE_0000_0000_0007u64
+    assert !upsert_player(mut pm, mirrored_player_new(overflow_id, 1u64, 2u64, "Extra"))
+    let raw_inv: [u8; 1008] = [0u8; 1008]
+    assert !decode_player_inv_snapshot(mut pm, overflow_id, 1u32, raw_inv)
+    let raw_snap: [u8; 136] = [0u8; 136]
+    assert encode_player_snapshot(mirrored_player_new(overflow_id, 1u64, 2u64, "Extra"), false, mut raw_snap) == 136u64
+    assert !decode_player_snapshot(mut pm, raw_snap)
+    assert player_count(pm) == MAX_PLAYERS && !player_exists(pm, overflow_id)
+
+    // Remove all 128 even-indexed players and confirm all 128 odd players retain exact slots 0, 20, 40, 41.
+    i = 0u64
+    while i < MAX_PLAYERS {
+        let eid: u64 = if i == 255u64 { std.u64.MAX } else { (i + 1u64) * 512u64 + 7u64 }
+        assert remove_player(mut pm, eid)
+        i += 2u64
+    }
+    assert player_count(pm) == 128u64
+
+    i = 1u64
+    while i < MAX_PLAYERS {
+        let eid: u64 = if i == 255u64 { std.u64.MAX } else { (i + 1u64) * 512u64 + 7u64 }
+        let check_slots: [u8; 4] = [0u8, 20u8, 40u8, 41u8]
+        let ci: u64 = 0u64
+        while ci < 4u64 {
+            let cs: u8 = check_slots[ci]
+            let .Some(st) = get_player_slot(pm, eid, cs) else {
+                assert false
+                return
+            }
+            assert st.item_hash == (i + 1u64) * 1000u64 + cs.to_u64() + 1u64
+            assert st.meta_id == (0x8000_0000u32 | ((i.to_u32() << 8u32) | cs.to_u32()))
+            ci += 1u64
+        }
+        assert get_player_slot(pm, eid, 42u8) is .None
+        assert !set_player_slot(mut pm, eid, 42u8, mirror_stack_empty(), 1u32)
+        i += 2u64
+    }
+
+    // Re-insert 128 brand-new players back up to 256 and confirm u64::MAX player is still untouched.
+    let k: u64 = 0u64
+    while k < 128u64 {
+        let nid: u64 = 0x4000_0000_0000_0000u64 + k * 512u64 + 7u64
+        assert upsert_player(mut pm, mirrored_player_new(nid, k, k, "New"))
+        k += 1u64
+    }
+    assert player_count(pm) == MAX_PLAYERS
+    let .Some(last_carried) = get_player_carried(pm, std.u64.MAX) else {
+        assert false
+        return
+    }
+    assert last_carried.item_hash == 256u64 * 1000u64 + 42u64
+    assert last_carried.meta_id == (0x8000_0000u32 | ((255u32 << 8u32) | 41u32))
+
+    // Exercise redstone_override_clear round-trip.
+    let ro: RedstoneOverrides = RedstoneOverrides.new()
+    assert redstone_override_set(mut ro, 0i32, 1i32, 2i32, 3i32, 14u8)
+    assert redstone_override_clear(mut ro, 0i32, 1i32, 2i32, 3i32)
+    assert !redstone_override_clear(mut ro, 0i32, 1i32, 2i32, 3i32)
+    assert redstone_override_get(ro, 0i32, 1i32, 2i32, 3i32) is .None
 }

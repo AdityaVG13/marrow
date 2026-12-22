@@ -68,6 +68,17 @@ pub const MAX_TOTAL_PORT_SLOTS: u64 = 2097152u64
 /// `capacity: i64 @ 24`, `meta_id: u32 @ 32`, `generation: u32 @ 36`.
 pub const PORT_SLOT_LE_BYTES: u64 = 40u64
 
+/// Fixed little-endian header byte size of a `wire.CMD_PORT_MIRROR_SYNC` payload (`24` bytes),
+/// matching `HostCoreRuntime.CMD_PORT_MIRROR_HEADER_BYTES`.
+///
+/// Layout: `dim: i32 @ 0`, `face: u8 @ 4`, `kind: u8 @ 5`, `slot_count: u16 @ 6`,
+/// `pos64: u64 @ 8`, `generation: u64 @ 16`, followed by `slot_count * 40` LE slot bytes.
+pub const PORT_MIRROR_SYNC_HEADER_BYTES: u64 = 24u64
+
+/// Command header flag bit on `wire.CMD_PORT_MIRROR_SYNC` requesting removal when `slot_count == 0`,
+/// matching `HostCoreRuntime.PORT_SYNC_FLAG_REMOVE`.
+pub const PORT_SYNC_FLAG_REMOVE: u16 = 1u16 << 0u16
+
 /// Descriptor for one exposed item, fluid, or energy slot inside a mirrored port.
 @derive(Copy, Eq)
 pub struct PortSlotDesc {
@@ -131,19 +142,22 @@ pub fn port_slot_item(
 }
 
 /// Encodes one `PortSlotDesc` at `off` in `dst` as 40 little-endian bytes using `wire` helpers.
+/// Clamps negative `amount` and `capacity` to `0` to match `PortMirrorContainer.Slot`.
 /// Returns `false` without writing when `dst` cannot cover `off..off + 40`.
 @budget(max_heap_allocs: 0)
 pub fn encode_port_slot_le(mut dst: [u8], off: u64, s: PortSlotDesc) -> bool {
     if dst.len() < PORT_SLOT_LE_BYTES || off > dst.len() - PORT_SLOT_LE_BYTES {
         return false
     }
+    let clean_amt: i64 = if s.amount < 0i64 { 0i64 } else { s.amount }
+    let clean_cap: i64 = if s.capacity < 0i64 { 0i64 } else { s.capacity }
     wire.put_u16_le(mut dst, off + 0u64, s.slot_index)
     dst[off + 2u64] = s.kind
     dst[off + 3u64] = s.access
     wire.put_u32_le(mut dst, off + 4u64, s.flags)
     wire.put_u64_le(mut dst, off + 8u64, s.resource_hash)
-    wire.put_i64_le(mut dst, off + 16u64, s.amount)
-    wire.put_i64_le(mut dst, off + 24u64, s.capacity)
+    wire.put_i64_le(mut dst, off + 16u64, clean_amt)
+    wire.put_i64_le(mut dst, off + 24u64, clean_cap)
     wire.put_u32_le(mut dst, off + 32u64, s.meta_id)
     wire.put_u32_le(mut dst, off + 36u64, s.generation)
     true
@@ -169,6 +183,106 @@ pub fn decode_port_slot_le(raw: [u8], off: u64) -> PortSlotDesc {
         meta_id: wire.get_u32_le(raw, off + 32u64),
         generation: wire.get_u32_le(raw, off + 36u64),
     }
+}
+
+/// Decoded 24-byte header of a `wire.CMD_PORT_MIRROR_SYNC` payload matching
+/// `HostCoreRuntime.encodePortMirrorSyncPayload` and `handlePortMirrorSyncCommand`.
+@derive(Copy, Eq)
+pub struct PortMirrorSyncHeader {
+    /// Dimension identifier.
+    pub dim: i32
+    /// Exposed face (`FACE_DOWN..FACE_EAST`, or `FACE_NONE` for un-sided ports).
+    pub face: u8
+    /// Port kind discriminant (`PORT_KIND_*`) or kind mask preserved verbatim on the wire.
+    pub kind: u8
+    /// Number of 40-byte `PortSlotDesc` records immediately following the header (`0..=1024`).
+    pub slot_count: u16
+    /// Packed 64-bit block position (26-bit X, 26-bit Z, 12-bit Y; matches `WorldEventGate.packBlockPos`).
+    pub pos64: u64
+    /// Monotonic port synchronization generation counter.
+    pub generation: u64
+}
+
+/// Encodes a `wire.CMD_PORT_MIRROR_SYNC` payload (24-byte LE header plus `slots.len() * 40` LE bytes)
+/// into `dst` using `wire` endian helpers, matching `HostCoreRuntime.encodePortMirrorSyncPayload`.
+///
+/// Returns total bytes written (`24 + slots.len() * 40`), or `0` without writing when `face` is
+/// invalid, `slots.len() > MAX_SLOTS_PER_PORT`, or `dst` is too small.
+@budget(max_heap_allocs: 0)
+pub fn encode_port_mirror_sync(
+    dim: i32,
+    face: u8,
+    kind: u8,
+    pos64: u64,
+    generation: u64,
+    slots: [PortSlotDesc],
+    mut dst: [u8],
+) -> u64 {
+    if !port_valid_side(face) || slots.len() > MAX_SLOTS_PER_PORT {
+        return 0u64
+    }
+    let count: u64 = slots.len()
+    let total: u64 = PORT_MIRROR_SYNC_HEADER_BYTES + count * PORT_SLOT_LE_BYTES
+    if dst.len() < total {
+        return 0u64
+    }
+    wire.put_i32_le(mut dst, 0u64, dim)
+    dst[4u64] = face
+    dst[5u64] = kind
+    wire.put_u16_le(mut dst, 6u64, count.to_u16())
+    wire.put_u64_le(mut dst, 8u64, pos64)
+    wire.put_u64_le(mut dst, 16u64, generation)
+    let i: u64 = 0u64
+    while i < count {
+        let _ok: bool = encode_port_slot_le(mut dst, PORT_MIRROR_SYNC_HEADER_BYTES + i * PORT_SLOT_LE_BYTES, slots[i])
+        i += 1u64
+    }
+    total
+}
+
+/// Decodes a `wire.CMD_PORT_MIRROR_SYNC` payload (24-byte LE header plus exact `slot_count * 40` LE bytes)
+/// from `raw` into `out_slots`, matching `HostCoreRuntime.handlePortMirrorSyncCommand`.
+///
+/// Returns `.None` without writing to `out_slots` when `raw` is truncated or has trailing bytes,
+/// `face` is invalid, `slot_count > MAX_SLOTS_PER_PORT`, or `out_slots.len() < slot_count`.
+@budget(max_heap_allocs: 0)
+pub fn decode_port_mirror_sync(raw: [u8], mut out_slots: [PortSlotDesc]) -> Option<PortMirrorSyncHeader> {
+    if raw.len() < PORT_MIRROR_SYNC_HEADER_BYTES {
+        return .None
+    }
+    let dim: i32 = wire.get_i32_le(raw, 0u64)
+    let face: u8 = raw[4u64]
+    let kind: u8 = raw[5u64]
+    let slot_count: u16 = wire.get_u16_le(raw, 6u64)
+    let pos64: u64 = wire.get_u64_le(raw, 8u64)
+    let generation: u64 = wire.get_u64_le(raw, 16u64)
+    if !port_valid_side(face) {
+        return .None
+    }
+    let count: u64 = slot_count.to_u64()
+    if count > MAX_SLOTS_PER_PORT {
+        return .None
+    }
+    let expected_body: u64 = count * PORT_SLOT_LE_BYTES
+    if raw.len() - PORT_MIRROR_SYNC_HEADER_BYTES != expected_body {
+        return .None
+    }
+    if out_slots.len() < count {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < count {
+        out_slots[i] = decode_port_slot_le(raw, PORT_MIRROR_SYNC_HEADER_BYTES + i * PORT_SLOT_LE_BYTES)
+        i += 1u64
+    }
+    .Some(PortMirrorSyncHeader {
+        dim: dim,
+        face: face,
+        kind: kind,
+        slot_count: slot_count,
+        pos64: pos64,
+        generation: generation,
+    })
 }
 
 /// Compact header descriptor for one exposed `(dim, x, y, z, side)` block-entity port.
@@ -555,8 +669,6 @@ pub fn set_port(
         return false
     }
     let need: u16 = slots.len().to_u16()
-    arena.next_gen = wm_next_gen(arena.next_gen)
-    let gen: u32 = arena.next_gen
 
     if port_find_index(arena, dim, x, y, z, side) is .Some(ii) {
         let du: u64 = arena.index[ii].dense_idx.to_u64()
@@ -575,6 +687,8 @@ pub fn set_port(
             dst_off = span.0
             dst_cap = span.1
         }
+        arena.next_gen = wm_next_gen(arena.next_gen)
+        let gen: u32 = arena.next_gen
         let k: u64 = 0u64
         while k < slots.len() {
             let s: PortSlotDesc = slots[k]
@@ -606,6 +720,8 @@ pub fn set_port(
         port_rehash_index(mut arena, new_ic)
     }
 
+    arena.next_gen = wm_next_gen(arena.next_gen)
+    let gen: u32 = arena.next_gen
     let du: u64 = arena.count
     arena.count += 1u64
     let dst_off: u32 = span.0
