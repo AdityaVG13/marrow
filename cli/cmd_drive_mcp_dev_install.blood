@@ -888,6 +888,7 @@ priv fn cmd_dev(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys
 // ---------------------------------------------------------------------------
 
 priv const PRISM_AGENT_DEFAULT_JAR: str = "marrow-agent.jar"
+priv const PRISM_AGENT_CORE_JAR: str = "marrow-agent-core.jar"
 priv const PRISM_AGENT17_DEFAULT_JAR: str = "libraries/com.marrow/marrow-agent17.jar"
 
 priv fn default_prism_dir() -> str needs { std.sys.Env } {
@@ -1002,7 +1003,13 @@ priv fn resolve_and_stage_prism_agent_jar(
     dry_run: bool,
 ) -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
     let is_1710: bool = launcher.is_mc_1_7_10(mc_ver)
-    let jar_name: str = if is_1710 { "marrow-agent17.jar" } else { PRISM_AGENT_DEFAULT_JAR }
+    let jar_name: str = if explicit_jar.ends_with(PRISM_AGENT_CORE_JAR) {
+        PRISM_AGENT_CORE_JAR
+    } else if is_1710 {
+        "marrow-agent17.jar"
+    } else {
+        PRISM_AGENT_DEFAULT_JAR
+    }
     let dest_jar: str = pjoin_os(pjoin_os(pjoin_os(inst_dir, "libraries"), "com.marrow"), jar_name)
 
     if explicit_jar.len() > 0u64 {
@@ -1085,7 +1092,40 @@ priv fn is_safe_cfg_value(v: str) -> bool {
     true
 }
 
-priv fn prism_instance_cfg(mc_ver: str, inst_name: str, agent_jar: str, dll_path: str) -> str {
+priv fn prism_jvm_args(
+    mc_ver: str,
+    agent_jar: str,
+    dll_path: str,
+    clot_path: str,
+    game_dir: str,
+) -> Vec<str> {
+    let is_1710: bool = launcher.is_mc_1_7_10(mc_ver)
+    let out: Vec<str> = Vec.with_capacity<str>(6u64)
+    if !is_1710 {
+        out.push("--enable-native-access=ALL-UNNAMED")
+    }
+    out.push("-javaagent:${agent_jar}")
+    if dll_path.len() > 0u64 {
+        out.push("-Dmarrow.dll=${dll_path}")
+    }
+    out.push("-Dmarrow.mc=${mc_ver}")
+    if clot_path.len() > 0u64 {
+        out.push("-Dmarrow.clot=${clot_path}")
+    }
+    if game_dir.len() > 0u64 {
+        out.push("-Dmarrow.gamedir=${game_dir}")
+    }
+    out
+}
+
+priv fn prism_instance_cfg(
+    mc_ver: str,
+    inst_name: str,
+    agent_jar: str,
+    dll_path: str,
+    clot_path: str,
+    game_dir: str,
+) -> str {
     let b: std.bytes.Bytes = std.bytes.Bytes.new()
     b.push_str("InstanceType=OneSix\nname=")
     b.push_str(inst_name)
@@ -1093,12 +1133,22 @@ priv fn prism_instance_cfg(mc_ver: str, inst_name: str, agent_jar: str, dll_path
     if launcher.is_mc_1_7_10(mc_ver) {
         b.push_str("IgnoreJavaCompatibility=false\n")
         b.push_str("OverrideJavaArgs=true\n")
+        let jvm_args: Vec<str> = prism_jvm_args(mc_ver, agent_jar, dll_path, clot_path, game_dir)
         let jvm: std.bytes.Bytes = std.bytes.Bytes.new()
-        jvm.push_str("-javaagent:")
-        jvm.push_str(agent_jar)
-        if dll_path.len() > 0u64 {
-            jvm.push_str(" -Dmarrow.dll=")
-            jvm.push_str(dll_path)
+        let ai: u64 = 0u64
+        while ai < jvm_args.len() {
+            if ai > 0u64 {
+                jvm.push_byte(' ')
+            }
+            let tok: str = jvm_args[ai].clone()
+            if tok.contains(" ") || tok.contains("\t") {
+                jvm.push_byte('"')
+                jvm.push_str(tok)
+                jvm.push_byte('"')
+            } else {
+                jvm.push_str(tok)
+            }
+            ai += 1u64
         }
         let jvm_str: str = bytes_to_str_lossy(jvm)
         b.push_str("JvmArgs=")
@@ -1124,9 +1174,15 @@ priv fn prism_instance_cfg(mc_ver: str, inst_name: str, agent_jar: str, dll_path
 }
 
 /// Builds the PrismLauncher custom component patch JSON (`patches/com.marrow.agent.json`,
-/// or `patches/com.marrow.host17.json` for standalone Minecraft `1.7.10`).
-pub fn gen_prism_patch_json(mc_ver: str, agent_jar: str, dll_path: str) -> str {
-    let is_1710: bool = launcher.is_mc_1_7_10(mc_ver)
+/// or `patches/com.marrow.host17.json` for standalone Minecraft `1.7.10`) including optional
+/// `-Dmarrow.clot=` and `-Dmarrow.gamedir=` properties.
+pub fn gen_prism_patch_json_with_opts(
+    mc_ver: str,
+    agent_jar: str,
+    dll_path: str,
+    clot_path: str,
+    game_dir: str,
+) -> str {
     let uid: str = prism_patch_uid(mc_ver)
     let b: std.bytes.Bytes = std.bytes.Bytes.new()
     b.push_str("{\n")
@@ -1147,24 +1203,25 @@ pub fn gen_prism_patch_json(mc_ver: str, agent_jar: str, dll_path: str) -> str {
     b.push_str("        }\n")
     b.push_str("    ],\n")
     b.push_str("    \"+jvmArgs\": [\n")
-    let jar_arg: str = "-javaagent:"
-    jar_arg.push(agent_jar)
-    if is_1710 {
+    let jvm_args: Vec<str> = prism_jvm_args(mc_ver, agent_jar, dll_path, clot_path, game_dir)
+    let ai: u64 = 0u64
+    while ai < jvm_args.len() {
+        if ai > 0u64 {
+            b.push_str(",\n")
+        }
         b.push_str("        ")
-        json_push_str(mut b, jar_arg)
-    } else {
-        b.push_str("        \"--enable-native-access=ALL-UNNAMED\",\n        ")
-        json_push_str(mut b, jar_arg)
-    }
-    if dll_path.len() > 0u64 {
-        let dll_arg: str = "-Dmarrow.dll="
-        dll_arg.push(dll_path)
-        b.push_str(",\n        ")
-        json_push_str(mut b, dll_arg)
+        json_push_str(mut b, jvm_args[ai])
+        ai += 1u64
     }
     b.push_str("\n    ]\n")
     b.push_str("}\n")
     bytes_to_str_lossy(b)
+}
+
+/// Builds the PrismLauncher custom component patch JSON (`patches/com.marrow.agent.json`,
+/// or `patches/com.marrow.host17.json` for standalone Minecraft `1.7.10`).
+pub fn gen_prism_patch_json(mc_ver: str, agent_jar: str, dll_path: str) -> str {
+    gen_prism_patch_json_with_opts(mc_ver, agent_jar, dll_path, "", "")
 }
 
 priv fn upgrade_lwjgl3_in_mmc_pack(src: str) -> str {
@@ -1376,20 +1433,55 @@ priv fn is_safe_instance_name(name: str) -> bool {
     true
 }
 
+priv fn prism_default_game_subdir(inst_dir: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if fs_is_dir(pjoin_os(inst_dir, ".minecraft")) {
+        ".minecraft"
+    } else if fs_is_dir(pjoin_os(inst_dir, "minecraft")) {
+        "minecraft"
+    } else if is_win() || is_macos() {
+        "minecraft"
+    } else {
+        ".minecraft"
+    }
+}
+
 priv fn cmd_install(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let use_prism: bool = false
     let mc_ver: str = ""
     let prism_dir: str = ""
     let inst_name: str = ""
     let agent_jar: str = ""
     let dll_path: str = ""
+    let clot_path: str = ""
+    let game_dir: str = ""
     let dry_run: bool = false
 
     let i: u64 = 1u64
     while i < args.len() {
         let a: str = args[i].clone()
-        if a == "--prism" && i + 1u64 < args.len() {
+        if a == "--prism" {
+            use_prism = true
+            if i + 1u64 < args.len() && args[i + 1u64].len() > 0u64 && args[i + 1u64].byte(0u64) != '-' {
+                i += 1u64
+                let v: str = args[i].clone()
+                if mc_ver.len() > 0u64 && mc_ver != v {
+                    err_line("error: conflicting Minecraft versions in --prism ('${v}') and --mc ('${mc_ver}')")
+                    return 2u8
+                }
+                mc_ver = move v
+            }
+        } else if a == "--mc" {
+            if i + 1u64 >= args.len() || args[i + 1u64].len() == 0u64 {
+                err_line("error: missing value for --mc")
+                return 2u8
+            }
             i += 1u64
-            mc_ver = args[i].clone()
+            let v: str = args[i].clone()
+            if mc_ver.len() > 0u64 && mc_ver != v {
+                err_line("error: conflicting Minecraft versions in --prism ('${mc_ver}') and --mc ('${v}')")
+                return 2u8
+            }
+            mc_ver = move v
         } else if a == "--prism-dir" && i + 1u64 < args.len() {
             i += 1u64
             prism_dir = args[i].clone()
@@ -1402,6 +1494,20 @@ priv fn cmd_install(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
         } else if a == "--dll" && i + 1u64 < args.len() {
             i += 1u64
             dll_path = args[i].clone()
+        } else if a == "--clot" {
+            if i + 1u64 >= args.len() || args[i + 1u64].len() == 0u64 {
+                err_line("error: missing value for --clot")
+                return 2u8
+            }
+            i += 1u64
+            clot_path = args[i].clone()
+        } else if a == "--gamedir" || a == "--game-dir" {
+            if i + 1u64 >= args.len() || args[i + 1u64].len() == 0u64 {
+                err_line("error: missing value for ${a}")
+                return 2u8
+            }
+            i += 1u64
+            game_dir = args[i].clone()
         } else if a == "--dry-run" {
             dry_run = true
         } else {
@@ -1410,13 +1516,13 @@ priv fn cmd_install(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
         }
         i += 1u64
     }
-    if !launcher.is_mc_1_7_10(mc_ver) && mc_ver != "1.21.1" && mc_ver != "26.1.2" {
-        err_line("usage: marrow install --prism <1.7.10|1.21.1|26.1.2> [--prism-dir <dir>] [--name <inst>] [--agent-jar <path>] [--dll <path>] [--dry-run]")
+    if !use_prism || (!launcher.is_mc_1_7_10(mc_ver) && mc_ver != "1.21.1" && mc_ver != "26.1.2") {
+        err_line("usage: marrow install --prism <1.7.10|1.21.1|26.1.2> [--mc <ver>] [--prism-dir <dir>] [--name <inst>] [--agent-jar <path>] [--dll <path>] [--clot <path>] [--gamedir <dir>] [--dry-run]")
         err_line("note: attaches directly to unmodified vanilla Minecraft (standalone host, zero third-party loaders)")
         return 2u8
     }
-    if !is_safe_cfg_value(agent_jar) || !is_safe_cfg_value(dll_path) {
-        err_line("error: --agent-jar and --dll cannot contain NUL or newline characters")
+    if !is_safe_cfg_value(agent_jar) || !is_safe_cfg_value(dll_path) || !is_safe_cfg_value(clot_path) || !is_safe_cfg_value(game_dir) {
+        err_line("error: --agent-jar, --dll, --clot, and --gamedir cannot contain NUL or newline characters")
         return 2u8
     }
     if prism_dir.len() == 0u64 {
@@ -1440,21 +1546,29 @@ priv fn cmd_install(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
     if dll_path.len() > 0u64 && !prism_is_abs_path(dll_path) {
         dll_path = prism_to_abs_path(dll_path)
     }
-    if !is_safe_cfg_value(agent_jar) || !is_safe_cfg_value(dll_path) {
-        err_line("error: resolved --agent-jar or --dll contains invalid characters")
+    if clot_path.len() > 0u64 && !clot_path.contains(";") && (is_win() || !clot_path.contains(":")) && !prism_is_abs_path(clot_path) {
+        clot_path = prism_to_abs_path(clot_path)
+    }
+    if game_dir.len() == 0u64 && launcher.is_mc_1_7_10(mc_ver) {
+        game_dir = prism_to_abs_path(pjoin_os(inst_dir, prism_default_game_subdir(inst_dir)))
+    } else if game_dir.len() > 0u64 && !prism_is_abs_path(game_dir) {
+        game_dir = prism_to_abs_path(game_dir)
+    }
+    if !is_safe_cfg_value(agent_jar) || !is_safe_cfg_value(dll_path) || !is_safe_cfg_value(clot_path) || !is_safe_cfg_value(game_dir) {
+        err_line("error: resolved install path contains invalid characters")
         return 2u8
     }
     let patch_path: str = pjoin_os(pjoin_os(inst_dir, "patches"), prism_patch_filename(mc_ver))
     let pack_path: str = pjoin_os(inst_dir, "mmc-pack.json")
     let cfg_path: str = pjoin_os(inst_dir, "instance.cfg")
 
-    let patch_json: str = gen_prism_patch_json(mc_ver, agent_jar, dll_path)
+    let patch_json: str = gen_prism_patch_json_with_opts(mc_ver, agent_jar, dll_path, clot_path, game_dir)
     let existing_pack: str = match fs_read_text(pack_path) {
         .Some(t) => t,
         .None => "",
     }
     let new_pack_json: str = merge_mmc_pack_json(existing_pack, mc_ver)
-    let cfg_text: str = prism_instance_cfg(mc_ver, inst_name, agent_jar, dll_path)
+    let cfg_text: str = prism_instance_cfg(mc_ver, inst_name, agent_jar, dll_path, clot_path, game_dir)
 
     if dry_run {
         out_line("[dry-run] instance: ${inst_dir}")

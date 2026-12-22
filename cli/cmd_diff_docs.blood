@@ -3,7 +3,7 @@ namespace cli
 // Subcommands: `diff-png` and `docs`.
 
 // ---------------------------------------------------------------------------
-// 14. `marrow diff-png <a.png> <b.png> [--out-diff <diff.png>] [--always-diff] [--threshold <0..1> | --threshold-pct <0..100>] [--json]`
+// 14. `marrow diff-png <a.png> <b.png> [--crop x,y,w,h] [--diff-out <diff.png> | --out-diff <diff.png>] [--always-diff] [--max-mae <0..1> | --threshold <0..1> | --threshold-pct <0..100>] [--json]`
 //     `marrow diff-png --info <file.png> [--json]`
 // ---------------------------------------------------------------------------
 
@@ -158,6 +158,106 @@ pub struct PngInfo {
     pub status: str
 }
 
+/// Rectangular pixel sub-region passed via `marrow diff-png --crop x,y,w,h`.
+@derive(Copy, Eq)
+pub struct CropRect {
+    /// Left edge in pixels (inclusive).
+    pub x: u32
+    /// Top edge in pixels (inclusive).
+    pub y: u32
+    /// Width in pixels (must be at least `1`).
+    pub w: u32
+    /// Height in pixels (must be at least `1`).
+    pub h: u32
+}
+
+/// Parses a `x,y,w,h` crop specification into a `CropRect` with non-zero width and height.
+pub fn parse_crop_rect(raw: str) -> Result<CropRect, str> {
+    let n: u64 = raw.len()
+    let commas: [u64; 3] = [0u64; 3]
+    let found: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if raw.byte(i) == ',' {
+            if found >= 3u64 {
+                return .Err("invalid --crop value '${raw}': expected x,y,w,h")
+            }
+            commas[found] = i
+            found += 1u64
+        }
+        i += 1u64
+    }
+    if found != 3u64 {
+        return .Err("invalid --crop value '${raw}': expected x,y,w,h")
+    }
+    let sx: str = raw[0u64..commas[0u64]].clone()
+    let sy: str = raw[commas[0u64] + 1u64..commas[1u64]].clone()
+    let sw: str = raw[commas[1u64] + 1u64..commas[2u64]].clone()
+    let sh: str = raw[commas[2u64] + 1u64..n].clone()
+    let x: u32 = match parse_u32_dec_opt(sx) {
+        .Some(v) => v,
+        .None => return .Err("invalid --crop x value: ${sx}"),
+    }
+    let y: u32 = match parse_u32_dec_opt(sy) {
+        .Some(v) => v,
+        .None => return .Err("invalid --crop y value: ${sy}"),
+    }
+    let w: u32 = match parse_u32_dec_opt(sw) {
+        .Some(v) => v,
+        .None => return .Err("invalid --crop w value: ${sw}"),
+    }
+    let h: u32 = match parse_u32_dec_opt(sh) {
+        .Some(v) => v,
+        .None => return .Err("invalid --crop h value: ${sh}"),
+    }
+    if w == 0u32 || h == 0u32 {
+        return .Err("--crop width and height must be > 0")
+    }
+    .Ok(CropRect { x: x, y: y, w: w, h: h })
+}
+
+/// Validates that `crop` starts inside `img_w` by `img_h` and clamps its width and height to the image edge.
+pub fn resolve_crop_rect(img_w: u32, img_h: u32, crop: CropRect) -> Result<CropRect, str> {
+    if crop.w == 0u32 || crop.h == 0u32 {
+        return .Err("--crop width and height must be > 0")
+    }
+    if crop.x >= img_w || crop.y >= img_h {
+        return .Err("--crop origin (${crop.x},${crop.y}) is outside ${img_w}x${img_h} image")
+    }
+    let max_w: u32 = img_w - crop.x
+    let max_h: u32 = img_h - crop.y
+    let cw: u32 = if crop.w < max_w { crop.w } else { max_w }
+    let ch: u32 = if crop.h < max_h { crop.h } else { max_h }
+    .Ok(CropRect { x: crop.x, y: crop.y, w: cw, h: ch })
+}
+
+/// Extracts the clamped `crop` sub-rectangle from `img`, returning both the cropped image and effective rectangle.
+pub fn crop_rgba_image(img: image.RgbaImage, crop: CropRect) -> Result<(image.RgbaImage, CropRect), str> {
+    let eff: CropRect = match resolve_crop_rect(img.width, img.height, crop) {
+        .Ok(r) => r,
+        .Err(msg) => return .Err(msg),
+    }
+    let src_total: u64 = img.width.to_u64() * img.height.to_u64() * 4u64
+    if img.pixels.len() < src_total {
+        return .Err("truncated RGBA8 buffer for crop")
+    }
+    let row_bytes: u64 = eff.w.to_u64() * 4u64
+    let out_bytes: u64 = row_bytes * eff.h.to_u64()
+    let src_stride: u64 = img.width.to_u64() * 4u64
+    let out_px: Vec<u8> = Vec.with_capacity<u8>(out_bytes)
+    let ry: u64 = 0u64
+    while ry < eff.h.to_u64() {
+        let src_row: u64 = (eff.y.to_u64() + ry) * src_stride + eff.x.to_u64() * 4u64
+        let bi: u64 = 0u64
+        while bi < row_bytes {
+            out_px.push(img.pixels[src_row + bi])
+            bi += 1u64
+        }
+        ry += 1u64
+    }
+    .Ok((image.RgbaImage { width: eff.w, height: eff.h, pixels: move out_px }, eff))
+}
+
 /// Parsed CLI options for `marrow diff-png`.
 priv struct DiffPngOptions {
     priv info_mode: bool
@@ -165,13 +265,15 @@ priv struct DiffPngOptions {
     priv path_b: str
     priv out_diff: str
     priv always_diff: bool
+    priv crop: Option<CropRect>
     priv threshold: f64
     priv threshold_pct: f64
+    priv use_pct_threshold: bool
     priv as_json: bool
     priv show_help: bool
 }
 
-priv const DIFF_PNG_USAGE: str = "usage: marrow diff-png <a.png> <b.png> [--out-diff <diff.png>] [--always-diff] [--threshold <0..1> | --threshold-pct <0..100>] [--json]"
+priv const DIFF_PNG_USAGE: str = "usage: marrow diff-png <a.png> <b.png> [--crop x,y,w,h] [--diff-out <diff.png> | --out-diff <diff.png>] [--always-diff] [--max-mae <0..1> | --threshold <0..1> | --threshold-pct <0..100>] [--json]"
 priv const DIFF_PNG_INFO_USAGE: str = "usage: marrow diff-png --info <file.png> [--json]"
 
 priv fn has_png_signature(raw: [u8]) -> bool {
@@ -240,10 +342,12 @@ priv fn parse_diff_png_args(args: Vec<str>) -> Result<DiffPngOptions, str> {
     let path_b: str = ""
     let out_diff: str = ""
     let always_diff: bool = false
+    let crop: Option<CropRect> = .None
     let threshold: f64 = DEFAULT_DIFF_THRESHOLD
     let threshold_pct: f64 = DEFAULT_DIFF_THRESHOLD_PCT
     let seen_threshold: bool = false
     let seen_threshold_pct: bool = false
+    let seen_max_mae: bool = false
     let as_json: bool = false
     let show_help: bool = false
 
@@ -258,21 +362,51 @@ priv fn parse_diff_png_args(args: Vec<str>) -> Result<DiffPngOptions, str> {
             info_mode = true
         } else if a == "--always-diff" {
             always_diff = true
-        } else if a == "--out-diff" {
+        } else if a == "--out-diff" || a == "--diff-out" {
             if i + 1u64 >= args.len() {
-                return .Err("missing value for --out-diff")
+                return .Err("missing value for ${a}")
             }
             i += 1u64
             if args[i].len() == 0u64 {
-                return .Err("--out-diff requires a non-empty path")
+                return .Err("${a} requires a non-empty path")
             }
             out_diff = args[i].clone()
+        } else if a == "--crop" {
+            if i + 1u64 >= args.len() {
+                return .Err("missing value for --crop")
+            }
+            i += 1u64
+            match parse_crop_rect(args[i]) {
+                .Ok(r) => { crop = .Some(r) },
+                .Err(msg) => return .Err(msg),
+            }
+        } else if a == "--max-mae" {
+            if i + 1u64 >= args.len() {
+                return .Err("missing value for --max-mae")
+            }
+            if seen_threshold || seen_threshold_pct {
+                return .Err("cannot combine --max-mae with --threshold or --threshold-pct")
+            }
+            i += 1u64
+            match parse_f64_opt(args[i]) {
+                .Some(v) => {
+                    if v < 0.0f64 || v > 1.0f64 {
+                        return .Err("--max-mae must be in [0, 1] (normalized MAE)")
+                    }
+                    threshold = v
+                    threshold_pct = v * 100.0f64
+                    seen_max_mae = true
+                },
+                .None => {
+                    return .Err("invalid --max-mae value: ${args[i]}")
+                },
+            }
         } else if a == "--threshold" {
             if i + 1u64 >= args.len() {
                 return .Err("missing value for --threshold")
             }
-            if seen_threshold_pct {
-                return .Err("cannot specify both --threshold and --threshold-pct")
+            if seen_threshold_pct || seen_max_mae {
+                return .Err("cannot specify both --threshold and --threshold-pct or --max-mae")
             }
             i += 1u64
             match parse_f64_opt(args[i]) {
@@ -292,8 +426,8 @@ priv fn parse_diff_png_args(args: Vec<str>) -> Result<DiffPngOptions, str> {
             if i + 1u64 >= args.len() {
                 return .Err("missing value for --threshold-pct")
             }
-            if seen_threshold {
-                return .Err("cannot specify both --threshold and --threshold-pct")
+            if seen_threshold || seen_max_mae {
+                return .Err("cannot specify both --threshold and --threshold-pct or --max-mae")
             }
             i += 1u64
             match parse_f64_opt(args[i]) {
@@ -330,15 +464,17 @@ priv fn parse_diff_png_args(args: Vec<str>) -> Result<DiffPngOptions, str> {
             path_b: move path_b
             out_diff: move out_diff
             always_diff: always_diff
+            crop: crop
             threshold: threshold
             threshold_pct: threshold_pct
+            use_pct_threshold: seen_threshold_pct
             as_json: as_json
             show_help: true
         })
     }
 
     if info_mode {
-        if out_diff.len() > 0u64 || always_diff || seen_threshold || seen_threshold_pct {
+        if out_diff.len() > 0u64 || always_diff || crop is .Some(_) || seen_threshold || seen_threshold_pct || seen_max_mae {
             return .Err("--info cannot be combined with compare options")
         }
         if path_a.len() == 0u64 {
@@ -357,8 +493,10 @@ priv fn parse_diff_png_args(args: Vec<str>) -> Result<DiffPngOptions, str> {
         path_b: move path_b
         out_diff: move out_diff
         always_diff: always_diff
+        crop: crop
         threshold: threshold
         threshold_pct: threshold_pct
+        use_pct_threshold: seen_threshold_pct
         as_json: as_json
         show_help: false
     })
@@ -503,8 +641,31 @@ priv fn cmd_diff_png(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
         return 2u8
     }
 
+    let eff_crop: Option<CropRect> = .None
+    let (cmp_a, cmp_b): (image.RgbaImage, image.RgbaImage) = match opts.crop {
+        .Some(req) => {
+            let (ca, eff_r): (image.RgbaImage, CropRect) = match crop_rgba_image(img_a, req) {
+                .Ok(pair) => move pair,
+                .Err(msg) => {
+                    diff_png_err(opts.as_json, msg)
+                    return 2u8
+                },
+            }
+            let (cb, _eff_b): (image.RgbaImage, CropRect) = match crop_rgba_image(img_b, req) {
+                .Ok(pair) => move pair,
+                .Err(msg) => {
+                    diff_png_err(opts.as_json, msg)
+                    return 2u8
+                },
+            }
+            eff_crop = .Some(eff_r)
+            (move ca, move cb)
+        },
+        .None => (move img_a, move img_b),
+    }
+
     let want_diff: bool = opts.out_diff.len() > 0u64
-    let (diff, diff_px): (PngDiff, Vec<u8>) = match compute_png_diff(img_a, img_b, want_diff) {
+    let (diff, diff_px): (PngDiff, Vec<u8>) = match compute_png_diff(cmp_a, cmp_b, want_diff) {
         .Some(pair) => move pair,
         .None => {
             diff_png_err(opts.as_json, "failed to compare decoded RGBA8 buffers")
@@ -522,82 +683,162 @@ priv fn cmd_diff_png(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
         wrote_diff = true
     }
 
+    let mae: f64 = diff_png_mae(diff)
+    let passed: bool = diff_png_passed(diff, mae, opts.threshold, opts.threshold_pct, opts.use_pct_threshold)
+    let diff_path_out: str = if wrote_diff { opts.out_diff.clone() } else { "" }
+    if opts.as_json {
+        out_line(format_diff_png_json(diff, mae, passed, opts.threshold, opts.threshold_pct, eff_crop, diff_path_out))
+    } else {
+        out_line(format_diff_png_text(diff, mae, passed, opts.threshold, eff_crop, diff_path_out))
+    }
+    if passed { 0u8 } else { 1u8 }
+}
+
+priv fn diff_png_mae(diff: PngDiff) -> f64 {
     let total_channels: u64 = diff.total_pixels * 4u64
-    let mae: f64 = if total_channels > 0u64 {
+    if total_channels > 0u64 {
         diff.sum_abs.to_f64() / (total_channels.to_f64() * 255.0f64)
     } else {
         0.0f64
     }
+}
+
+priv fn diff_png_passed(diff: PngDiff, mae: f64, threshold: f64, threshold_pct: f64, use_pct_threshold: bool) -> bool {
+    if use_pct_threshold {
+        diff.mae_pct <= threshold_pct
+    } else {
+        mae <= threshold
+    }
+}
+
+priv fn format_diff_png_json(
+    diff: PngDiff,
+    mae: f64,
+    passed: bool,
+    threshold: f64,
+    threshold_pct: f64,
+    crop: Option<CropRect>,
+    diff_path: str,
+) -> str {
     let changed_pixel_pct: f64 = if diff.total_pixels > 0u64 {
         (diff.changed_pixels.to_f64() / diff.total_pixels.to_f64()) * 100.0f64
     } else {
         0.0f64
     }
-    let passed: bool = diff.mae_pct <= opts.threshold_pct
-    if opts.as_json {
-        let jb: std.bytes.Bytes = std.bytes.Bytes.new()
-        jb.push_str("{\"ok\":")
-        jb.push_str(if passed { "true" } else { "false" })
-        jb.push_str(",\"passed\":")
-        jb.push_str(if passed { "true" } else { "false" })
-        jb.push_str(",\"dimension_mismatch\":false,\"width\":")
-        jb.push_u64(diff.width.to_u64())
-        jb.push_str(",\"height\":")
-        jb.push_u64(diff.height.to_u64())
-        jb.push_str(",\"mae\":")
-        json_push_f64(mut jb, mae, 6u8)
-        jb.push_str(",\"mae_pct\":")
-        json_push_f64(mut jb, diff.mae_pct, 6u8)
-        jb.push_str(",\"rmse\":")
-        json_push_f64(mut jb, diff.rmse, 6u8)
-        jb.push_str(",\"rmse_norm\":")
-        json_push_f64(mut jb, diff.rmse_norm, 6u8)
-        jb.push_str(",\"max_channel_delta\":")
-        jb.push_u64(diff.max_channel_delta.to_u64())
-        jb.push_str(",\"changed_pixels\":")
-        jb.push_u64(diff.changed_pixels)
-        jb.push_str(",\"total_pixels\":")
-        jb.push_u64(diff.total_pixels)
-        jb.push_str(",\"changed_pixel_pct\":")
-        json_push_f64(mut jb, changed_pixel_pct, 6u8)
-        jb.push_str(",\"threshold\":")
-        json_push_f64(mut jb, opts.threshold, 6u8)
-        jb.push_str(",\"threshold_pct\":")
-        json_push_f64(mut jb, opts.threshold_pct, 6u8)
-        jb.push_str(",\"diff_path\":")
-        if wrote_diff {
-            json_push_str(mut jb, opts.out_diff)
-        } else {
-            jb.push_str("null")
-        }
-        jb.push_byte('}')
-        out_line(bytes_to_str_lossy(jb))
-    } else {
-        let tag: str = if passed { "PASS" } else { "FAIL" }
-        let cmp_op: str = if passed { "<=" } else { ">" }
-        let line: std.bytes.Bytes = std.bytes.Bytes.new()
-        line.push_str(tag)
-        line.push_str(" | MAE=")
-        line.push_str(fmt_f64_n(diff.mae_pct, 6u8))
-        line.push_str("% (")
-        line.push_str(cmp_op)
-        line.push_str(" ")
-        line.push_str(fmt_f64_n(opts.threshold_pct, 6u8))
-        line.push_str("%) | RMSE=")
-        line.push_str(fmt_f64_n(diff.rmse, 4u8))
-        line.push_str(" | max=")
-        line.push_u64(diff.max_channel_delta.to_u64())
-        line.push_str(" | changed=")
-        line.push_u64(diff.changed_pixels)
-        line.push_byte('/')
-        line.push_u64(diff.total_pixels)
-        if wrote_diff {
-            line.push_str(" | diff=")
-            line.push_str(opts.out_diff)
-        }
-        out_line(bytes_to_str_lossy(line))
+    let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+    jb.push_str("{\"ok\":")
+    jb.push_str(if passed { "true" } else { "false" })
+    jb.push_str(",\"passed\":")
+    jb.push_str(if passed { "true" } else { "false" })
+    jb.push_str(",\"dimension_mismatch\":false,\"width\":")
+    jb.push_u64(diff.width.to_u64())
+    jb.push_str(",\"height\":")
+    jb.push_u64(diff.height.to_u64())
+    jb.push_str(",\"sum_abs\":")
+    jb.push_u64(diff.sum_abs)
+    jb.push_str(",\"pixels_compared\":")
+    jb.push_u64(diff.total_pixels)
+    jb.push_str(",\"max_channel_diff\":")
+    jb.push_u64(diff.max_channel_delta.to_u64())
+    jb.push_str(",\"mae\":")
+    json_push_f64(mut jb, mae, 6u8)
+    jb.push_str(",\"mae_pct\":")
+    json_push_f64(mut jb, diff.mae_pct, 6u8)
+    jb.push_str(",\"rmse\":")
+    json_push_f64(mut jb, diff.rmse, 6u8)
+    jb.push_str(",\"rmse_norm\":")
+    json_push_f64(mut jb, diff.rmse_norm, 6u8)
+    jb.push_str(",\"max_channel_delta\":")
+    jb.push_u64(diff.max_channel_delta.to_u64())
+    jb.push_str(",\"changed_pixels\":")
+    jb.push_u64(diff.changed_pixels)
+    jb.push_str(",\"total_pixels\":")
+    jb.push_u64(diff.total_pixels)
+    jb.push_str(",\"changed_pixel_pct\":")
+    json_push_f64(mut jb, changed_pixel_pct, 6u8)
+    jb.push_str(",\"max_mae\":")
+    json_push_f64(mut jb, threshold, 6u8)
+    jb.push_str(",\"threshold\":")
+    json_push_f64(mut jb, threshold, 6u8)
+    jb.push_str(",\"threshold_pct\":")
+    json_push_f64(mut jb, threshold_pct, 6u8)
+    jb.push_str(",\"crop\":")
+    match crop {
+        .Some(r) => {
+            jb.push_str("{\"x\":")
+            jb.push_u64(r.x.to_u64())
+            jb.push_str(",\"y\":")
+            jb.push_u64(r.y.to_u64())
+            jb.push_str(",\"w\":")
+            jb.push_u64(r.w.to_u64())
+            jb.push_str(",\"h\":")
+            jb.push_u64(r.h.to_u64())
+            jb.push_byte('}')
+        },
+        .None => jb.push_str("null"),
     }
-    if passed { 0u8 } else { 1u8 }
+    jb.push_str(",\"diff_path\":")
+    if diff_path.len() > 0u64 {
+        json_push_str(mut jb, diff_path)
+    } else {
+        jb.push_str("null")
+    }
+    jb.push_byte('}')
+    bytes_to_str_lossy(jb)
+}
+
+priv fn format_diff_png_text(
+    diff: PngDiff,
+    mae: f64,
+    passed: bool,
+    max_mae: f64,
+    crop: Option<CropRect>,
+    diff_path: str,
+) -> str {
+    let tag: str = if passed { "PASS" } else { "FAIL" }
+    let cmp_op: str = if passed { "<=" } else { ">" }
+    let line: std.bytes.Bytes = std.bytes.Bytes.new()
+    line.push_str(tag)
+    line.push_str(" | passed=")
+    line.push_str(if passed { "true" } else { "false" })
+    line.push_str(" | mae=")
+    line.push_str(fmt_f64_n(mae, 6u8))
+    line.push_str(" (")
+    line.push_str(cmp_op)
+    line.push_str(" ")
+    line.push_str(fmt_f64_n(max_mae, 6u8))
+    line.push_str(") | MAE=")
+    line.push_str(fmt_f64_n(diff.mae_pct, 6u8))
+    line.push_str("% | sum_abs=")
+    line.push_u64(diff.sum_abs)
+    line.push_str(" | pixels_compared=")
+    line.push_u64(diff.total_pixels)
+    line.push_str(" | max_channel_diff=")
+    line.push_u64(diff.max_channel_delta.to_u64())
+    line.push_str(" | changed=")
+    line.push_u64(diff.changed_pixels)
+    line.push_byte('/')
+    line.push_u64(diff.total_pixels)
+    line.push_str(" | RMSE=")
+    line.push_str(fmt_f64_n(diff.rmse, 4u8))
+    match crop {
+        .Some(r) => {
+            line.push_str(" | crop=")
+            line.push_u64(r.x.to_u64())
+            line.push_byte(',')
+            line.push_u64(r.y.to_u64())
+            line.push_byte(',')
+            line.push_u64(r.w.to_u64())
+            line.push_byte(',')
+            line.push_u64(r.h.to_u64())
+        },
+        .None => (),
+    }
+    if diff_path.len() > 0u64 {
+        line.push_str(" | diff=")
+        line.push_str(diff_path)
+    }
+    bytes_to_str_lossy(line)
 }
 
 // ---------------------------------------------------------------------------
@@ -3074,4 +3315,199 @@ test "cli_diff_png_threshold_scale_and_info_inspection" {
     zero_dim[18u64] = 0u8
     zero_dim[19u64] = 0u8
     assert inspect_png_info(zero_dim.view_of()) is .Err(_)
+}
+
+test "cli_diff_png_crop_sum_abs_and_max_mae_gate" {
+    // 1. --crop, --diff-out, and --max-mae argument parsing and conflict checks.
+    match parse_diff_png_args(["diff-png", "a.png", "b.png", "--crop", "1,2,3,4", "--diff-out", "d.png", "--max-mae", "0.05", "--json"]) {
+        .Ok(o) => {
+            assert o.out_diff == "d.png"
+            assert o.as_json
+            assert !o.use_pct_threshold
+            assert std.f64.abs(o.threshold - 0.05f64) < 1.0e-12f64
+            assert o.crop == .Some(CropRect { x: 1u32, y: 2u32, w: 3u32, h: 4u32 })
+        },
+        .Err(_) => assert false,
+    }
+    assert parse_diff_png_args(["diff-png", "a.png", "b.png", "--crop"]) is .Err(_)
+    assert parse_diff_png_args(["diff-png", "a.png", "b.png", "--crop", "1,2,3"]) is .Err(_)
+    assert parse_diff_png_args(["diff-png", "a.png", "b.png", "--crop", "1,2,3,4,5"]) is .Err(_)
+    assert parse_diff_png_args(["diff-png", "a.png", "b.png", "--crop", "1,2,0,4"]) is .Err(_)
+    assert parse_diff_png_args(["diff-png", "a.png", "b.png", "--crop", "1,2,3,0"]) is .Err(_)
+    assert parse_diff_png_args(["diff-png", "a.png", "b.png", "--crop", "-1,0,2,2"]) is .Err(_)
+    assert parse_diff_png_args(["diff-png", "a.png", "b.png", "--diff-out"]) is .Err(_)
+    assert parse_diff_png_args(["diff-png", "a.png", "b.png", "--diff-out", ""]) is .Err(_)
+    assert parse_diff_png_args(["diff-png", "a.png", "b.png", "--max-mae"]) is .Err(_)
+    assert parse_diff_png_args(["diff-png", "a.png", "b.png", "--max-mae", "-0.01"]) is .Err(_)
+    assert parse_diff_png_args(["diff-png", "a.png", "b.png", "--max-mae", "1.01"]) is .Err(_)
+    assert parse_diff_png_args(["diff-png", "a.png", "b.png", "--max-mae", "NaN"]) is .Err(_)
+    assert parse_diff_png_args(["diff-png", "a.png", "b.png", "--max-mae", "0.01", "--threshold", "0.01"]) is .Err(_)
+    assert parse_diff_png_args(["diff-png", "a.png", "b.png", "--max-mae", "0.01", "--threshold-pct", "1"]) is .Err(_)
+    assert parse_diff_png_args(["diff-png", "--info", "a.png", "--crop", "0,0,1,1"]) is .Err(_)
+    assert parse_diff_png_args(["diff-png", "--info", "a.png", "--diff-out", "d.png"]) is .Err(_)
+    assert parse_diff_png_args(["diff-png", "--info", "a.png", "--max-mae", "0.01"]) is .Err(_)
+
+    // 2. Crop clamping and out-of-bounds origin rejection (overflow-safe).
+    match resolve_crop_rect(4u32, 4u32, CropRect { x: 2u32, y: 1u32, w: 10u32, h: 20u32 }) {
+        .Ok(r) => assert r == CropRect { x: 2u32, y: 1u32, w: 2u32, h: 3u32 },
+        .Err(_) => assert false,
+    }
+    match resolve_crop_rect(4u32, 4u32, CropRect { x: 1u32, y: 1u32, w: 4294967295u32, h: 2u32 }) {
+        .Ok(r) => assert r == CropRect { x: 1u32, y: 1u32, w: 3u32, h: 2u32 },
+        .Err(_) => assert false,
+    }
+    assert resolve_crop_rect(4u32, 4u32, CropRect { x: 4u32, y: 0u32, w: 1u32, h: 1u32 }) is .Err(_)
+    assert resolve_crop_rect(4u32, 4u32, CropRect { x: 0u32, y: 4u32, w: 1u32, h: 1u32 }) is .Err(_)
+
+    // 3. 4x4 RGBA8 image: huge diff outside crop at (0,0), exact delta inside 2x2 crop (2,1,2,2).
+    // Inside crop (x in 2..4, y in 1..3):
+    //   pixel (2,1): R +40, G -10 -> abs = 50, max = 40
+    //   pixel (3,2): B +20, A -5  -> abs = 25, max = 20
+    // Total inside crop: sum_abs = 75, pixels_compared = 4 (16 channels), max_channel_diff = 40.
+    // Normalized MAE = 75 / (16 * 255) = 75 / 4080 = 0.0183823529...
+    let px_a: Vec<u8> = Vec.filled<u8>(64u64, 100u8)
+    let px_b: Vec<u8> = px_a.clone()
+    // Outside crop: (0,0) flips all 4 channels by 100 (sum_abs += 400).
+    px_b[0u64] = 200u8
+    px_b[1u64] = 200u8
+    px_b[2u64] = 200u8
+    px_b[3u64] = 200u8
+    // Inside crop: (2,1) -> index (1*4 + 2)*4 = 24
+    px_b[24u64] = 140u8
+    px_b[25u64] = 90u8
+    // Inside crop: (3,2) -> index (2*4 + 3)*4 = 44
+    px_b[46u64] = 120u8
+    px_b[47u64] = 95u8
+
+    let img_a: image.RgbaImage = image.RgbaImage { width: 4u32, height: 4u32, pixels: px_a.clone() }
+    let img_b: image.RgbaImage = image.RgbaImage { width: 4u32, height: 4u32, pixels: px_b.clone() }
+    let req_crop: CropRect = CropRect { x: 2u32, y: 1u32, w: 2u32, h: 2u32 }
+    let (ca, eff_r): (image.RgbaImage, CropRect) = match crop_rgba_image(img_a, req_crop) {
+        .Ok(p) => move p,
+        .Err(_) => { assert false; return },
+    }
+    let (cb, _): (image.RgbaImage, CropRect) = match crop_rgba_image(img_b, req_crop) {
+        .Ok(p) => move p,
+        .Err(_) => { assert false; return },
+    }
+    assert eff_r == req_crop
+    let (d, diff_px): (PngDiff, Vec<u8>) = match compute_png_diff(ca, cb, true) {
+        .Some(p) => move p,
+        .None => { assert false; return },
+    }
+    assert d.width == 2u32 && d.height == 2u32
+    assert d.sum_abs == 75u64
+    assert d.total_pixels == 4u64
+    assert d.max_channel_delta == 40u32
+    assert d.changed_pixels == 2u64
+    assert diff_px.len() == 16u64
+    let mae: f64 = diff_png_mae(d)
+    assert std.f64.abs(mae - (75.0f64 / 4080.0f64)) < 1.0e-12f64
+
+    // 4. Text and JSON formatters emit exact sum_abs, pixels_compared, max_channel_diff, mae, and passed.
+    let js_pass: str = format_diff_png_json(d, mae, true, 0.02f64, 2.0f64, .Some(eff_r), "crop_diff.png")
+    assert js_pass.contains("\"passed\":true")
+    assert js_pass.contains("\"sum_abs\":75")
+    assert js_pass.contains("\"pixels_compared\":4")
+    assert js_pass.contains("\"max_channel_diff\":40")
+    assert js_pass.contains("\"mae\":0.018382")
+    assert js_pass.contains("\"crop\":{\"x\":2,\"y\":1,\"w\":2,\"h\":2}")
+    assert js_pass.contains("\"diff_path\":\"crop_diff.png\"")
+    let jc: std.json.Cursor = std.json.Cursor.new(js_pass)
+    let js_valid: bool = try {
+        let _r: [u8] = jc.raw()?
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    assert js_valid
+
+    let txt_fail: str = format_diff_png_text(d, mae, false, 0.01f64, .Some(eff_r), "crop_diff.png")
+    assert txt_fail.starts_with("FAIL |")
+    assert txt_fail.contains("passed=false")
+    assert txt_fail.contains("mae=0.018382")
+    assert txt_fail.contains("sum_abs=75")
+    assert txt_fail.contains("pixels_compared=4")
+    assert txt_fail.contains("max_channel_diff=40")
+    assert txt_fail.contains("crop=2,1,2,2")
+    assert txt_fail.contains("diff=crop_diff.png")
+
+    // 5. End-to-end cmd_diff_png exit codes (0 pass, 1 fail, 2 OOB crop) and cropped 5x diff PNG dimensions.
+    provide { std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-diff-png-crop-unit-tmp")
+        fs_remove_tree_quiet(base)
+        defer { fs_remove_tree_quiet(base) }
+        assert fs_mkdir_all(base)
+        let pa: str = pjoin(base, "a.png")
+        let pb: str = pjoin(base, "b.png")
+        let pd: str = pjoin(base, "diff5x.png")
+        let pd_clamp: str = pjoin(base, "diff5x_clamp.png")
+        assert fs_write_bytes(pa, image.encode_png_rgba8(4u32, 4u32, px_a.view_of(), false).view_of())
+        assert fs_write_bytes(pb, image.encode_png_rgba8(4u32, 4u32, px_b.view_of(), false).view_of())
+
+        // Passing --max-mae 0.02 (0.018382 <= 0.02) returns 0 and writes 2x2 5x diff PNG.
+        let rc_pass: u8 = cmd_diff_png([
+            "diff-png", pa.clone(), pb.clone(),
+            "--crop", "2,1,2,2",
+            "--max-mae", "0.02",
+            "--diff-out", pd.clone(),
+        ])
+        assert rc_pass == 0u8
+        let diff_raw: Vec<u8> = match fs_read_bytes(pd) {
+            .Some(v) => move v,
+            .None => { assert false; return },
+        }
+        let diff_dec: image.RgbaImage = try {
+            image.decode_png_rgba8(diff_raw.view_of())?
+        } catch {
+            std.Malformed { .. } => { assert false; return },
+        }
+        assert diff_dec.width == 2u32 && diff_dec.height == 2u32
+        // Pixel (0,0) in crop = (2,1) changed -> crimson R > G and R > B; (1,0) unchanged -> grayscale.
+        assert diff_dec.pixels[0u64] > diff_dec.pixels[1u64] && diff_dec.pixels[0u64] > diff_dec.pixels[2u64]
+        assert diff_dec.pixels[4u64] == diff_dec.pixels[5u64] && diff_dec.pixels[5u64] == diff_dec.pixels[6u64]
+
+        // Failing --max-mae 0.01 (0.018382 > 0.01) returns 1.
+        let rc_fail: u8 = cmd_diff_png([
+            "diff-png", pa.clone(), pb.clone(),
+            "--crop", "2,1,2,2",
+            "--max-mae", "0.01",
+            "--json",
+        ])
+        assert rc_fail == 1u8
+
+        // Identical sub-rectangle (0,1,2,2) passes strict --max-mae 0.0.
+        let rc_zero: u8 = cmd_diff_png([
+            "diff-png", pa.clone(), pb.clone(),
+            "--crop", "0,1,2,2",
+            "--max-mae", "0.0",
+        ])
+        assert rc_zero == 0u8
+
+        // Oversized crop (2,1,99,99) clamps to 2x3 and emits a 2x3 diff PNG.
+        let rc_clamp: u8 = cmd_diff_png([
+            "diff-png", pa.clone(), pb.clone(),
+            "--crop", "2,1,99,99",
+            "--max-mae", "0.02",
+            "--diff-out", pd_clamp.clone(),
+        ])
+        assert rc_clamp == 0u8
+        let clamp_raw: Vec<u8> = match fs_read_bytes(pd_clamp) {
+            .Some(v) => move v,
+            .None => { assert false; return },
+        }
+        let clamp_dec: image.RgbaImage = try {
+            image.decode_png_rgba8(clamp_raw.view_of())?
+        } catch {
+            std.Malformed { .. } => { assert false; return },
+        }
+        assert clamp_dec.width == 2u32 && clamp_dec.height == 3u32
+
+        // Origin outside image returns exit code 2.
+        let rc_oob: u8 = cmd_diff_png([
+            "diff-png", pa.clone(), pb.clone(),
+            "--crop", "4,0,1,1",
+        ])
+        assert rc_oob == 2u8
+    }
 }
