@@ -227,6 +227,7 @@ pub struct LaserWorld {
     pub tick_count: u64,
     /// Total times an `Extract` or `Stock` actually scanned a source `Inventory` (excludes O(1) skips).
     pub inv_scan_count: u64,
+    priv pending_refunds: Vec<LivePendingRefund>,
 }
 
 priv fn pop_u32_or(mut v: Vec<u32>, fallback: u32) -> u32 {
@@ -287,6 +288,7 @@ pub fn LaserWorld.new(initial_nodes: u64) -> LaserWorld {
         topology_dirty: false,
         tick_count: 0u64,
         inv_scan_count: 0u64,
+        pending_refunds: Vec.new<LivePendingRefund>(),
     }
 }
 
@@ -838,10 +840,75 @@ priv fn propagate_non_default_color(mut w: LaserWorld, src: u32, dst: u32) {
     }
 }
 
+priv const LINK_PAIR_SET_MAX_CAP: u64 = 1u64 << 22u64
+
+// Open-addressed canonical endpoint-pair set keyed by packed `(lo << 32) | hi` (`lo < hi`),
+// where `0` is an unreachable empty-slot sentinel because `hi >= 1`.
+priv struct LinkPairSet {
+    pub slots: Vec<u64>,
+    pub mask: u64,
+    pub seed: u64,
+}
+
+priv fn link_pair_set_new(expected: u64, seed: u64) -> LinkPairSet {
+    if expected == 0u64 {
+        return LinkPairSet { slots: Vec.new<u64>(), mask: 0u64, seed: seed }
+    }
+    let cap: u64 = 16u64
+    while cap < expected || cap - expected < expected {
+        if cap >= LINK_PAIR_SET_MAX_CAP {
+            break
+        }
+        cap = cap << 1u64
+    }
+    LinkPairSet {
+        slots: Vec.filled<u64>(cap, 0u64),
+        mask: cap - 1u64,
+        seed: seed,
+    }
+}
+
+priv fn link_pair_set_insert(mut set: LinkPairSet, lo: u32, hi: u32) -> bool {
+    let cap: u64 = set.slots.len()
+    if lo >= hi || cap == 0u64 {
+        return false
+    }
+    let key: u64 = (lo.to_u64() << 32u64) | hi.to_u64()
+    let rng: prim.SplitMix64 = prim.SplitMix64.new(key ^ set.seed)
+    let idx: u64 = prim.SplitMix64.next_u64(mut rng) & set.mask
+    let probes: u64 = 0u64
+    while probes < cap {
+        let cur: u64 = set.slots[idx]
+        if cur == 0u64 {
+            set.slots[idx] = key
+            return true
+        }
+        if cur == key {
+            return false
+        }
+        idx = (idx + 1u64) & set.mask
+        probes += 1u64
+    }
+    false
+}
+
 priv fn add_link_checked(mut w: LaserWorld, a: u32, b: u32, flags: u16) {
     let lo: u32 = if a < b { a } else { b }
     let hi: u32 = if a < b { b } else { a }
     if !LaserWorld.has_link(w, lo, hi) {
+        w.links.push(LaserLink { a: lo, b: hi, flags: flags })
+        let _: bool = graph.GridManager.add_edge(mut w.grid, lo, hi, 1u32, flags)
+        w.topology_dirty = true
+    }
+}
+
+priv fn add_link_indexed(mut w: LaserWorld, mut seen: LinkPairSet, a: u32, b: u32, flags: u16) {
+    if a == b {
+        return
+    }
+    let lo: u32 = if a < b { a } else { b }
+    let hi: u32 = if a < b { b } else { a }
+    if link_pair_set_insert(mut seen, lo, hi) {
         w.links.push(LaserLink { a: lo, b: hi, flags: flags })
         let _: bool = graph.GridManager.add_edge(mut w.grid, lo, hi, 1u32, flags)
         w.topology_dirty = true
@@ -3454,10 +3521,12 @@ pub fn decode_world(raw: [u8]) -> Option<LaserWorld> {
         ni += 1u64
     }
 
-    // Restore links.
+    // Restore links using an O(1) canonical endpoint-pair index.
     if n - pos < link_cnt * 10u64 {
         return .None
     }
+    let link_seed: u64 = LASER_SAVE_SCHEMA_HASH ^ tick_cnt ^ (node_cnt << 21u64) ^ (link_cnt << 1u64) ^ n
+    let seen_links: LinkPairSet = link_pair_set_new(link_cnt, link_seed)
     let ei: u64 = 0u64
     while ei < link_cnt {
         let sa: u32 = wire.get_u32_le(data, pos)
@@ -3470,7 +3539,7 @@ pub fn decode_world(raw: [u8]) -> Option<LaserWorld> {
         if flags != LINK_FLAG_LOCAL && flags != LINK_FLAG_ADV {
             return .None
         }
-        add_link_checked(mut w, save_to_new[sa.to_u64()], save_to_new[sb.to_u64()], flags)
+        add_link_indexed(mut w, mut seen_links, save_to_new[sa.to_u64()], save_to_new[sb.to_u64()], flags)
         ei += 1u64
     }
 
@@ -3506,6 +3575,120 @@ pub fn decode_world(raw: [u8]) -> Option<LaserWorld> {
 // ---------------------------------------------------------------------------
 
 priv const LIVE_STORAGE_LIST_CAP: u64 = 64u64
+priv const MAX_LIVE_PENDING_REFUNDS: u64 = 256u64
+
+@derive(Copy, Eq)
+priv struct LivePendingRefund {
+    pub dim: i32,
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+    pub side: u8,
+    pub key: resource.ResourceKey,
+    pub amount: i64,
+}
+
+priv fn live_queue_pending_refund(
+    mut refunds: Vec<LivePendingRefund>,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    side: u8,
+    key: resource.ResourceKey,
+    amount: i64,
+) {
+    let rem: i64 = amount
+    if rem <= 0i64 || resource.key_is_empty(key) {
+        return
+    }
+    let i: u64 = 0u64
+    while i < refunds.len() && rem > 0i64 {
+        let e: LivePendingRefund = refunds[i]
+        if e.dim == dim && e.x == x && e.y == y && e.z == z && e.side == side && e.key.bits == key.bits {
+            let room: i64 = resource.I64_MAX - e.amount
+            if room > 0i64 {
+                let add: i64 = if rem < room { rem } else { room }
+                refunds[i].amount = e.amount + add
+                rem -= add
+            }
+        }
+        i += 1u64
+    }
+    if rem > 0i64 && refunds.len() < MAX_LIVE_PENDING_REFUNDS {
+        refunds.push(LivePendingRefund {
+            dim: dim,
+            x: x,
+            y: y,
+            z: z,
+            side: side,
+            key: key,
+            amount: rem,
+        })
+    }
+}
+
+priv fn live_refund_or_queue(
+    mut refunds: Vec<LivePendingRefund>,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    side: u8,
+    key: resource.ResourceKey,
+    amount: i64,
+) -> i64 needs { marrow.World } {
+    if amount <= 0i64 || resource.key_is_empty(key) {
+        return 0i64
+    }
+    let ret: marrow.TransferResult = marrow.World.storage_transfer(dim, x, y, z, side, key, amount, false)
+    let returned: i64 = live_pos_moved(ret.moved, amount)
+    let left: i64 = amount - returned
+    if left > 0i64 {
+        live_queue_pending_refund(mut refunds, dim, x, y, z, side, key, left)
+    }
+    returned
+}
+
+priv fn live_drain_pending_refunds(mut refunds: Vec<LivePendingRefund>) -> i64 needs { marrow.World } {
+    let n: u64 = refunds.len()
+    if n == 0u64 {
+        return 0i64
+    }
+    let total_returned: i64 = 0i64
+    let keep: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let e: LivePendingRefund = refunds[i]
+        if e.amount > 0i64 && !resource.key_is_empty(e.key) {
+            let ret: marrow.TransferResult = marrow.World.storage_transfer(e.dim, e.x, e.y, e.z, e.side, e.key, e.amount, false)
+            let back: i64 = live_pos_moved(ret.moved, e.amount)
+            total_returned = resource.sat_add_i64(total_returned, back)
+            let left: i64 = e.amount - back
+            if left > 0i64 {
+                refunds[keep] = LivePendingRefund {
+                    dim: e.dim,
+                    x: e.x,
+                    y: e.y,
+                    z: e.z,
+                    side: e.side,
+                    key: e.key,
+                    amount: left,
+                }
+                keep += 1u64
+            }
+        }
+        i += 1u64
+    }
+    while refunds.len() > keep {
+        let _: Option<LivePendingRefund> = try {
+            .Some(refunds.pop()?)
+        } catch {
+            std.NotFound { .. } => .None,
+        }
+    }
+    total_returned
+}
 
 priv fn live_neg_moved(m: i64, cap: i64) -> i64 {
     if m >= 0i64 || cap <= 0i64 {
@@ -3873,6 +4056,7 @@ priv fn live_port_allowed_by_any_insert(
 }
 
 priv fn live_commit_push_plan(
+    mut refunds: Vec<LivePendingRefund>,
     sdim: i32,
     tx: i32,
     ty: i32,
@@ -3886,7 +4070,7 @@ priv fn live_commit_push_plan(
     plan_side: [u8; 64],
     plan_amt: [i64; 64],
 ) -> i64 needs { marrow.World } {
-    if planned <= 0i64 {
+    if planned <= 0i64 || refunds.len() >= MAX_LIVE_PENDING_REFUNDS {
         return 0i64
     }
     let taken: marrow.TransferResult = marrow.World.storage_transfer(sdim, tx, ty, tz, tside, rk, -planned, false)
@@ -3908,13 +4092,13 @@ priv fn live_commit_push_plan(
         ri += 1u64
     }
     if to_send > 0i64 {
-        let _: marrow.TransferResult = marrow.World.storage_transfer(sdim, tx, ty, tz, tside, rk, to_send, false)
+        let _: i64 = live_refund_or_queue(mut refunds, sdim, tx, ty, tz, tside, rk, to_send)
     }
     delivered
 }
 
 priv fn live_pull_from_dedup_inserts(
-    w: LaserWorld,
+    mut w: LaserWorld,
     meta: component.ComponentInternTable,
     dom: u64,
     cu: u64,
@@ -3927,7 +4111,7 @@ priv fn live_pull_from_dedup_inserts(
     want: i64,
     mode_bits: u8,
 ) -> i64 needs { marrow.World } {
-    if want <= 0i64 || rcnt == 0u64 {
+    if want <= 0i64 || rcnt == 0u64 || w.pending_refunds.len() >= MAX_LIVE_PENDING_REFUNDS {
         return 0i64
     }
     let match_meta: bool = (mode_bits & 1u8) != 0u8
@@ -4019,11 +4203,11 @@ priv fn live_pull_from_dedup_inserts(
     }
     let rem: i64 = want
     let si: u64 = 0u64
-    while si < seen_len && rem > 0i64 {
+    while si < seen_len && rem > 0i64 && w.pending_refunds.len() < MAX_LIVE_PENDING_REFUNDS {
         let (px, py, pz) = graph.unpack_pos(seen_pos[si])
         let pn: u32 = marrow.World.storage_list(seen_dim[si], px, py, pz, seen_side[si], mut pbuf)
         let pi: u64 = 0u64
-        while pi < pn.to_u64() && pi < LIVE_STORAGE_LIST_CAP && rem > 0i64 {
+        while pi < pn.to_u64() && pi < LIVE_STORAGE_LIST_CAP && rem > 0i64 && w.pending_refunds.len() < MAX_LIVE_PENDING_REFUNDS {
             let cand: resource.ResourceStack = pbuf[pi]
             if !resource.stack_is_empty(cand)
                 && resource.key_matches(cand.key, target_key, match_meta)
@@ -4039,7 +4223,7 @@ priv fn live_pull_from_dedup_inserts(
                         let ins: marrow.TransferResult = marrow.World.storage_transfer(ddim, dx, dy, dz, dside, cand.key, got, false)
                         let put_amt: i64 = live_pos_moved(ins.moved, got)
                         if put_amt < got {
-                            let _: marrow.TransferResult = marrow.World.storage_transfer(seen_dim[si], px, py, pz, seen_side[si], cand.key, got - put_amt, false)
+                            let _: i64 = live_refund_or_queue(mut w.pending_refunds, seen_dim[si], px, py, pz, seen_side[si], cand.key, got - put_amt)
                         }
                         rem -= put_amt
                     }
@@ -4186,6 +4370,9 @@ pub fn LaserWorld.step_live(mut w: LaserWorld, meta: component.ComponentInternTa
     if LaserWorld.rebuild_if_dirty(mut w) {
         stats.rebuilt = true
     }
+
+    // Drain any unrefunded remainders from prior short-write ticks before sampling or extracting.
+    let _: i64 = live_drain_pending_refunds(mut w.pending_refunds)
 
     let slots: u64 = graph.GridManager.slot_count(w.grid).to_u64()
 
@@ -4474,7 +4661,7 @@ pub fn LaserWorld.step_live(mut w: LaserWorld, meta: component.ComponentInternTa
                                                                 if planned > 0i64 && (!exact || planned == c.extract_amt) {
                                                                     rr_adv = rr_advance_for_plan(w.routers[dom].comps[cu], routes, rcnt, plan_amt)
                                                                     moved_total = live_commit_push_plan(
-                                                                        sdim, tx, ty, tz, tside, ek, planned, rcnt,
+                                                                        mut w.pending_refunds, sdim, tx, ty, tz, tside, ek, planned, rcnt,
                                                                         plan_dim, plan_pos, plan_side, plan_amt,
                                                                     )
                                                                 }
@@ -4510,7 +4697,7 @@ pub fn LaserWorld.step_live(mut w: LaserWorld, meta: component.ComponentInternTa
                                                                         if planned > 0i64 && (!exact || planned == c.extract_amt) {
                                                                             rr_adv = rr_advance_for_plan(w.routers[dom].comps[cu], routes, rcnt, plan_amt)
                                                                             moved_total = live_commit_push_plan(
-                                                                                sdim, tx, ty, tz, tside, rk, planned, rcnt,
+                                                                                mut w.pending_refunds, sdim, tx, ty, tz, tside, rk, planned, rcnt,
                                                                                 plan_dim, plan_pos, plan_side, plan_amt,
                                                                             )
                                                                             if moved_total > 0i64 {
@@ -4538,7 +4725,7 @@ pub fn LaserWorld.step_live(mut w: LaserWorld, meta: component.ComponentInternTa
                                                             )
                                                             if planned > 0i64 {
                                                                 moved_total = live_commit_push_plan(
-                                                                    sdim, tx, ty, tz, tside, ek, planned, rcnt,
+                                                                    mut w.pending_refunds, sdim, tx, ty, tz, tside, ek, planned, rcnt,
                                                                     plan_dim, plan_pos, plan_side, plan_amt,
                                                                 )
                                                             }
@@ -4546,7 +4733,7 @@ pub fn LaserWorld.step_live(mut w: LaserWorld, meta: component.ComponentInternTa
                                                             let def: i64 = target - cur
                                                             let pull_w: i64 = if def < c.extract_amt { def } else { c.extract_amt }
                                                             moved_total = live_pull_from_dedup_inserts(
-                                                                w, meta, dom, cu, sdim, tpos, tside,
+                                                                mut w, meta, dom, cu, sdim, tpos, tside,
                                                                 routes, rcnt, energy_key(), pull_w,
                                                                 1u8 | (if exact { 2u8 } else { 0u8 }),
                                                             )
@@ -4579,7 +4766,7 @@ pub fn LaserWorld.step_live(mut w: LaserWorld, meta: component.ComponentInternTa
                                                                                 )
                                                                                 if planned > 0i64 {
                                                                                     let m: i64 = live_commit_push_plan(
-                                                                                        sdim, tx, ty, tz, tside, dst_st.key, planned, rcnt,
+                                                                                        mut w.pending_refunds, sdim, tx, ty, tz, tside, dst_st.key, planned, rcnt,
                                                                                         plan_dim, plan_pos, plan_side, plan_amt,
                                                                                     )
                                                                                     moved_total += m
@@ -4592,7 +4779,7 @@ pub fn LaserWorld.step_live(mut w: LaserWorld, meta: component.ComponentInternTa
                                                                         let deficit: i64 = fentry.amount - have
                                                                         let want: i64 = if deficit < c.extract_amt { deficit } else { c.extract_amt }
                                                                         moved_total = live_pull_from_dedup_inserts(
-                                                                            w, meta, dom, cu, sdim, tpos, tside,
+                                                                            mut w, meta, dom, cu, sdim, tpos, tside,
                                                                             routes, rcnt, fentry.key, want,
                                                                             (if match_meta { 1u8 } else { 0u8 }) | (if exact { 2u8 } else { 0u8 }),
                                                                         )
@@ -4637,14 +4824,14 @@ pub fn LaserWorld.step_live(mut w: LaserWorld, meta: component.ComponentInternTa
                                                                                 let ask: i64 = if cand.amount < c.extract_amt { cand.amount } else { c.extract_amt }
                                                                                 let sim_in: marrow.TransferResult = marrow.World.storage_transfer(sdim, tx, ty, tz, tside, cand.key, ask, true)
                                                                                 let fit_in: i64 = live_pos_moved(sim_in.moved, ask)
-                                                                                if fit_in > 0i64 && (!exact || fit_in == c.extract_amt) {
+                                                                                if fit_in > 0i64 && (!exact || fit_in == c.extract_amt) && w.pending_refunds.len() < MAX_LIVE_PENDING_REFUNDS {
                                                                                     let ext: marrow.TransferResult = marrow.World.storage_transfer(pdim, px, py, pz, pside, cand.key, -fit_in, false)
                                                                                     let got: i64 = live_neg_moved(ext.moved, fit_in)
                                                                                     if got > 0i64 {
                                                                                         let ins: marrow.TransferResult = marrow.World.storage_transfer(sdim, tx, ty, tz, tside, cand.key, got, false)
                                                                                         let put_amt: i64 = live_pos_moved(ins.moved, got)
                                                                                         if put_amt < got {
-                                                                                            let _: marrow.TransferResult = marrow.World.storage_transfer(pdim, px, py, pz, pside, cand.key, got - put_amt, false)
+                                                                                            let _: i64 = live_refund_or_queue(mut w.pending_refunds, pdim, px, py, pz, pside, cand.key, got - put_amt)
                                                                                         }
                                                                                         moved_total = put_amt
                                                                                     }
@@ -5459,14 +5646,16 @@ pub fn decode_laserio_mtlv(raw: [u8]) -> Option<LaserWorld> {
         ni += 1u64
     }
 
-    // Restore links.
+    // Restore links using an O(1) canonical endpoint-pair index.
+    let link_seed: u64 = LASER_SAVE_SCHEMA_HASH ^ tick_cnt ^ (node_cnt << 21u64) ^ (links.len() << 1u64) ^ raw.len()
+    let seen_links: LinkPairSet = link_pair_set_new(links.len(), link_seed)
     let ei: u64 = 0u64
     while ei < links.len() {
         let lk: LaserLink = links[ei]
         if lk.a.to_u64() >= node_cnt || lk.b.to_u64() >= node_cnt || lk.a == lk.b {
             return .None
         }
-        add_link_checked(mut w, save_to_new[lk.a.to_u64()], save_to_new[lk.b.to_u64()], lk.flags)
+        add_link_indexed(mut w, mut seen_links, save_to_new[lk.a.to_u64()], save_to_new[lk.b.to_u64()], lk.flags)
         ei += 1u64
     }
 

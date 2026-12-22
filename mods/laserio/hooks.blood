@@ -4111,6 +4111,22 @@ priv fn lhk_count_spare_card_oc(player_id: u32) -> u8 needs { marrow.WorldRead }
     total.to_u8()
 }
 
+priv fn lhk_pending_drops_headroom(st: LaserLiveState) -> u64 {
+    if st.pending_drops.len() >= LHK_PENDING_DROPS_MAX {
+        0u64
+    } else {
+        LHK_PENDING_DROPS_MAX - st.pending_drops.len()
+    }
+}
+
+priv fn lhk_ceil_div_64(amount: u64) -> u64 {
+    if amount == 0u64 {
+        0u64
+    } else {
+        (amount - 1u64) / 64u64 + 1u64
+    }
+}
+
 priv fn lhk_give_or_drop_stack(
     mut st: LaserLiveState,
     pid: u32,
@@ -4120,9 +4136,9 @@ priv fn lhk_give_or_drop_stack(
     z: i32,
     key: resource.ResourceKey,
     amount: i64,
-) needs { marrow.WorldRead, marrow.WorldWrite } {
+) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
     if amount <= 0i64 || resource.key_is_empty(key) {
-        return
+        return true
     }
     let rem: i64 = amount
     if pid != 0u32 {
@@ -4138,14 +4154,24 @@ priv fn lhk_give_or_drop_stack(
             slot += 1u16
         }
     }
+    let all_ok: bool = true
     if rem > 0i64 {
         let pos: marrow.Vec3d = marrow.Vec3d {
             x: x.to_f64() + 0.5f64,
             y: y.to_f64() + 0.5f64,
             z: z.to_f64() + 0.5f64,
         }
-        let _: u8 = lhk_try_drop_item(mut st, dim, pos, resource.stack_new(key, rem))
+        let max_stack: i64 = laserio_resource_key_max_stack(key)
+        let cap: i64 = if max_stack > 0i64 { max_stack } else { 64i64 }
+        while rem > 0i64 {
+            let chunk: i64 = if rem > cap { cap } else { rem }
+            if lhk_try_drop_item(mut st, dim, pos, resource.stack_new(key, chunk)) == LHK_DROP_OVERFLOW {
+                all_ok = false
+            }
+            rem -= chunk
+        }
     }
+    all_ok
 }
 
 priv fn lhk_take_spare_card_oc(
@@ -4222,6 +4248,53 @@ priv fn lhk_snapshot_cloner_replaced_filter(
     .Some(FilterDef.clone_def(st.world.filters.items[have_fid.to_u64()]))
 }
 
+priv fn lhk_cloner_required_refund_slots(st: LaserLiveState, target: CardConfig) -> u64 {
+    if !st.cloner.has_card || CardConfig.is_empty(target) || st.cloner.card_snap.kind != target.kind {
+        return 0u64
+    }
+    let want_oc: u8 = if card_supports_overclockers(target.kind) { clamp_card_oc(st.cloner.card_snap.overclockers) } else { 0u8 }
+    let have_oc: u8 = if card_supports_overclockers(target.kind) { clamp_card_oc(target.overclockers) } else { 0u8 }
+    let oc_slots: u64 = if have_oc > want_oc {
+        lhk_ceil_div_64((have_oc - want_oc).to_u64())
+    } else {
+        0u64
+    }
+    let filter_slots: u64 = 0u64
+    if card_supports_filter(target.kind) {
+        let have_fid: u32 = target.filter_id
+        if have_fid != FILTER_NONE_ID && have_fid.to_u64() < st.world.filters.items.len() {
+            let have_fkind: u8 = st.world.filters.items[have_fid.to_u64()].kind
+            if have_fkind != FILTER_NONE
+                && have_fkind <= FILTER_KIND_COUNT
+                && have_fkind != st.cloner.filter_snap.kind
+                && filter_item_id_for_kind(have_fkind) != 0u32
+            {
+                filter_slots = 1u64
+            }
+        }
+    }
+    oc_slots + filter_slots
+}
+
+priv fn lhk_can_fit_cloner_refunds(st: LaserLiveState, target: CardConfig) -> bool {
+    lhk_pending_drops_headroom(st) >= lhk_cloner_required_refund_slots(st, target)
+}
+
+priv fn lhk_cloner_delta_refund_slots(st: LaserLiveState, oc_delta: i16, returned_filter_id: u32) -> u64 {
+    let oc_slots: u64 = if oc_delta < 0i16 {
+        lhk_ceil_div_64((0i64 - oc_delta.to_i64()).to_u64())
+    } else {
+        0u64
+    }
+    let filter_slots: u64 = 0u64
+    if returned_filter_id != FILTER_NONE_ID && returned_filter_id.to_u64() < st.world.filters.items.len() {
+        if filter_item_id_for_kind(st.world.filters.items[returned_filter_id.to_u64()].kind) != 0u32 {
+            filter_slots = 1u64
+        }
+    }
+    oc_slots + filter_slots
+}
+
 priv fn lhk_settle_cloner_deltas(
     mut st: LaserLiveState,
     pid: u32,
@@ -4232,19 +4305,25 @@ priv fn lhk_settle_cloner_deltas(
     oc_delta: i16,
     returned_filter_id: u32,
 ) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if lhk_pending_drops_headroom(st) < lhk_cloner_delta_refund_slots(st, oc_delta, returned_filter_id) {
+        return false
+    }
     let oc_rk: resource.ResourceKey = mod_item_resource_key(ITEM_OVERCLOCKER_CARD, 0u32)
+    let ok: bool = true
     if oc_delta > 0i16 {
         let want: i64 = oc_delta.to_i64()
         let got: i64 = lhk_take_spare_card_oc(mut st, pid, want)
         if got < want {
             if got > 0i64 {
-                lhk_give_or_drop_stack(mut st, pid, dim, x, y, z, oc_rk, got)
+                let _: bool = lhk_give_or_drop_stack(mut st, pid, dim, x, y, z, oc_rk, got)
             }
             return false
         }
     } else if oc_delta < 0i16 {
         let refund: i64 = 0i64 - oc_delta.to_i64()
-        lhk_give_or_drop_stack(mut st, pid, dim, x, y, z, oc_rk, refund)
+        if !lhk_give_or_drop_stack(mut st, pid, dim, x, y, z, oc_rk, refund) {
+            ok = false
+        }
     }
     if returned_filter_id != FILTER_NONE_ID && returned_filter_id.to_u64() < st.world.filters.items.len() {
         let fcopy: FilterDef = FilterDef.clone_def(st.world.filters.items[returned_filter_id.to_u64()])
@@ -4254,10 +4333,12 @@ priv fn lhk_settle_cloner_deltas(
                 .Some(id) => id,
                 .None => component.META_ID_EMPTY,
             }
-            lhk_give_or_drop_stack(mut st, pid, dim, x, y, z, mod_item_resource_key(fiid, fmid), 1i64)
+            if !lhk_give_or_drop_stack(mut st, pid, dim, x, y, z, mod_item_resource_key(fiid, fmid), 1i64) {
+                ok = false
+            }
         }
     }
-    true
+    ok
 }
 
 priv fn lhk_paste_card_for_player(
@@ -4272,7 +4353,7 @@ priv fn lhk_paste_card_for_player(
     z: i32,
 ) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
     let target: CardConfig = LaserWorld.get_card(st.world, nid, face, slot)
-    if !lhk_can_settle_cloner_evicted_filter(st, target) {
+    if !lhk_can_settle_cloner_evicted_filter(st, target) || !lhk_can_fit_cloner_refunds(st, target) {
         return false
     }
     let prev_filter: Option<FilterDef> = lhk_snapshot_cloner_replaced_filter(st, target)
@@ -6669,7 +6750,9 @@ pub fn on_net_c2s() needs {
                                             paste_y = by
                                             paste_z = bz
                                             prev_card = LaserWorld.get_card(st.world, paste_node, paste_face, paste_slot)
-                                            if !lhk_can_settle_cloner_evicted_filter(st, prev_card) {
+                                            if !lhk_can_settle_cloner_evicted_filter(st, prev_card)
+                                                || !lhk_can_fit_cloner_refunds(st, prev_card)
+                                            {
                                                 allow_apply = false
                                             } else {
                                                 prev_filter = lhk_snapshot_cloner_replaced_filter(st, prev_card)

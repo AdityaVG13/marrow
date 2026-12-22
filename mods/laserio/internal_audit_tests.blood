@@ -1133,3 +1133,739 @@ test "lia_zero_alloc_hot_path_budget" {
     )
     assert r == resource.I64_MAX
 }
+
+// ---------------------------------------------------------------------------
+// 8. Regression tests: CardCloner full drop queue, live short-write/refund
+//    retention & recovery, and 1,000-link indexed decoder symmetry/dedup
+// ---------------------------------------------------------------------------
+
+priv const LIA_HOOK_BLOCK_INTERACT: u16 = 22u16
+
+priv struct LiaFaultCfg {
+    pub deny_drops: bool,
+    pub dst_x: i32,
+    pub dst_insert_cap: i64,
+    pub src_x: i32,
+    pub src_insert_cap: i64,
+    pub deny_other_inserts: bool,
+    pub ops: Vec<i64>,
+}
+
+priv fn lia_fault_cfg_new() -> LiaFaultCfg {
+    LiaFaultCfg {
+        deny_drops: false,
+        dst_x: -999_999i32,
+        dst_insert_cap: -1i64,
+        src_x: -999_999i32,
+        src_insert_cap: -1i64,
+        deny_other_inserts: false,
+        ops: Vec.new<i64>(),
+    }
+}
+
+priv layer LiaFaultyWorldWrite(
+    s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    fault: std.sync.Shared<std.sync.Mutex<LiaFaultCfg>>,
+): marrow.WorldWrite {
+    fn set_block(dim: i32, x: i32, y: i32, z: i32, state_id: u32) {
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.set_block(dim, x, y, z, state_id) }
+    }
+    fn fill_box(dim: i32, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, state_id: u32) {
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.fill_box(dim, x0, y0, z0, x1, y1, z1, state_id) }
+    }
+    fn spawn_entity(def_id: u32, dim: i32, pos: marrow.Vec3d, half_w: f32, height: f32, max_hp: f32) -> ai.EntityId {
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.spawn_entity(def_id, dim, pos, half_w, height, max_hp) }
+    }
+    fn apply_damage(target: ai.EntityId, damage_type: u64, amount: f32, attacker: ai.EntityId) -> marrow.DamageEvent {
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.apply_damage(target, damage_type, amount, attacker) }
+    }
+    fn play_sound(sound_hash: u64, voice_id: u64, dim: i32, pos: marrow.Vec3d, volume: f32, pitch: f32, flags: u16) {
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.play_sound(sound_hash, voice_id, dim, pos, volume, pitch, flags) }
+    }
+    fn set_player_slot(player_id: u32, slot: u16, stack: marrow.StackHandle) -> bool {
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.set_player_slot(player_id, slot, stack) }
+    }
+    fn set_carried(player_id: u32, stack: marrow.StackHandle) -> bool {
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.set_carried(player_id, stack) }
+    }
+    fn drop_item(dim: i32, pos: marrow.Vec3d, stack: resource.ResourceStack) -> ai.EntityId {
+        let deny: bool = std.sync.Shared.with_mutex<LiaFaultCfg, bool>(fault, |mut cfg: LiaFaultCfg| -> bool {
+            cfg.deny_drops
+        })
+        if deny {
+            return ai.ENTITY_NULL
+        }
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.drop_item(dim, pos, stack) }
+    }
+    fn storage_transfer(
+        dim: i32,
+        x: i32,
+        y: i32,
+        z: i32,
+        face: u8,
+        key: resource.ResourceKey,
+        signed_delta: i64,
+        simulate: bool,
+    ) -> marrow.TransferResult {
+        if !simulate && signed_delta > 0i64 {
+            let cap: i64 = std.sync.Shared.with_mutex<LiaFaultCfg, i64>(fault, |mut cfg: LiaFaultCfg| -> i64 {
+                cfg.ops.push(x.to_i64() * 1000i64 + signed_delta)
+                if x == cfg.dst_x {
+                    cfg.dst_insert_cap
+                } else if x == cfg.src_x {
+                    cfg.src_insert_cap
+                } else if cfg.deny_other_inserts {
+                    0i64
+                } else {
+                    -1i64
+                }
+            })
+            if cap == 0i64 {
+                return marrow.TransferResult { moved: 0i64, remaining: signed_delta, simulated: false }
+            }
+            if cap > 0i64 && cap < signed_delta {
+                let tr: marrow.TransferResult = provide { marrow.SimHostV2(s) } {
+                    marrow.WorldWrite.storage_transfer(dim, x, y, z, face, key, cap, false)
+                }
+                return marrow.TransferResult { moved: tr.moved, remaining: signed_delta - tr.moved, simulated: false }
+            }
+        } else if !simulate && signed_delta < 0i64 {
+            std.sync.Shared.with_mutex<LiaFaultCfg, ()>(fault, |mut cfg: LiaFaultCfg| -> () {
+                cfg.ops.push(x.to_i64() * 1000i64 + signed_delta)
+            })
+        }
+        provide { marrow.SimHostV2(s) } {
+            marrow.WorldWrite.storage_transfer(dim, x, y, z, face, key, signed_delta, simulate)
+        }
+    }
+    fn mark_section_dirty(dim: i32, sx: i32, sy: i32, sz: i32) {
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.mark_section_dirty(dim, sx, sy, sz) }
+    }
+    fn open_screen(player_id: u32, screen_id: u16, dim: i32, x: i32, y: i32, z: i32) -> bool {
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.open_screen(player_id, screen_id, dim, x, y, z) }
+    }
+    fn port_register(dim: i32, x: i32, y: i32, z: i32, face: u8, domain: u8, access: u8, capacity: i64) -> bool {
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.port_register(dim, x, y, z, face, domain, access, capacity) }
+    }
+    fn port_unregister(dim: i32, x: i32, y: i32, z: i32, face: u8, domain: u8) -> bool {
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.port_unregister(dim, x, y, z, face, domain) }
+    }
+    fn port_insert(dim: i32, x: i32, y: i32, z: i32, face: u8, domain: u8, resource_hash: u64, meta_id: u32, amount: i64, simulate: bool) -> i64 {
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.port_insert(dim, x, y, z, face, domain, resource_hash, meta_id, amount, simulate) }
+    }
+    fn port_extract(dim: i32, x: i32, y: i32, z: i32, face: u8, domain: u8, resource_hash: u64, meta_id: u32, max_amount: i64, simulate: bool) -> i64 {
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.port_extract(dim, x, y, z, face, domain, resource_hash, meta_id, max_amount, simulate) }
+    }
+    fn port_transfer(src_dim: i32, sx: i32, sy: i32, sz: i32, sface: u8, dst_dim: i32, dx: i32, dy: i32, dz: i32, dface: u8, domain: u8, resource_hash: u64, meta_id: u32, max_amount: i64) -> i64 {
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.port_transfer(src_dim, sx, sy, sz, sface, dst_dim, dx, dy, dz, dface, domain, resource_hash, meta_id, max_amount) }
+    }
+    fn player_effect(player_entity_id: u64, effect_hash: u64, duration_ticks: i32, amplifier: u8, ambient: bool, show_particles: bool) -> bool {
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.player_effect(player_entity_id, effect_hash, duration_ticks, amplifier, ambient, show_particles) }
+    }
+    fn port_sync_state(dim: i32, x: i32, y: i32, z: i32, face: u8, domain: u8, resource_hash: u64, meta_id: u32, amount: i64) -> bool {
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.port_sync_state(dim, x, y, z, face, domain, resource_hash, meta_id, amount) }
+    }
+    fn close_screen() -> bool {
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.close_screen() }
+    }
+}
+
+priv fn lia_set_pending_drops(target_len: u64) needs { marrow.Save } {
+    match lhk_acquire_live_state() {
+        .Ready { handle, persisted, state } => {
+            let st: LaserLiveState = move state
+            let dummy: resource.ResourceStack = resource.stack_new(resource.key_new(.Item, 777u32, 0u32), 1i64)
+            while st.pending_drops.len() < target_len {
+                st.pending_drops.push(LhkPendingDrop {
+                    dim: 0i32, x: 0.0f64, y: 64.0f64, z: 0.0f64, stack: dummy,
+                })
+            }
+            while st.pending_drops.len() > target_len {
+                let _: Option<LhkPendingDrop> = try { .Some(st.pending_drops.pop()?) } catch { std.NotFound { .. } => .None }
+            }
+            lhk_release_live_state(handle, persisted, move st)
+        }
+        .Busy => assert false,
+    }
+}
+
+priv fn lia_live_drop_and_meta_stats() -> (u64, u64, bool, u64) needs { marrow.Save } {
+    match lhk_acquire_live_state() {
+        .Ready { handle, persisted, state } => {
+            let st: LaserLiveState = move state
+            let res: (u64, u64, bool, u64) = (st.pending_drops.len(), st.meta.len(), st.dirty, st.c2s_applied_count)
+            lhk_release_live_state(handle, persisted, move st)
+            res
+        }
+        .Busy => (0u64, 0u64, false, 0u64),
+    }
+}
+
+priv fn lia_clear_live_dirty() needs { marrow.Save } {
+    match lhk_acquire_live_state() {
+        .Ready { handle, persisted, state } => {
+            let st: LaserLiveState = move state
+            st.dirty = false
+            lhk_release_live_state(handle, persisted, move st)
+        }
+        .Busy => assert false,
+    }
+}
+
+priv fn lia_count_port_item(x: i32, y: i32, z: i32, face: u8, key: resource.ResourceKey) -> i64 needs { marrow.WorldRead } {
+    let total: i64 = 0i64
+    let slot: u16 = 0u16
+    while slot < 16u16 {
+        let sh: marrow.StackHandle = marrow.WorldRead.port_slot_get(0i32, x, y, z, face, slot)
+        if !marrow.stack_handle_is_empty(sh) && sh.key.bits == key.bits {
+            total += sh.amount
+        }
+        slot += 1u16
+    }
+    total
+}
+
+test "lia_card_cloner_full_drop_queue_rejects_all_three_paths" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let fault = std.sync.Shared.new_mutex<LiaFaultCfg>(lia_fault_cfg_new())
+    defer std.sync.Shared.release_mutex(move fault)
+    std.sync.Shared.with_mutex<LiaFaultCfg, ()>(fault, |mut cfg: LiaFaultCfg| -> () {
+        cfg.deny_drops = true
+    })
+
+    let pid: u32 = 9u32
+    let _ = marrow.sim_add_player(sim, pid, 0i32, marrow.Vec3d { x: 1.0f64, y: 64.0f64, z: 1.0f64 })
+    let oc_rk: resource.ResourceKey = mod_item_resource_key(ITEM_OVERCLOCKER_CARD, 0u32)
+    let h_cloner: u64 = mod_item_hash(ITEM_CARD_CLONER)
+
+    let na: u32 = NODE_NONE
+    let nb: u32 = NODE_NONE
+    let orig_fid: u32 = FILTER_NONE_ID
+    let ch_place: u64 = marrow.channel_hash(LASER_EV_CHANNEL_BLOCK_PLACE)
+    provide { marrow.SimHostV2(sim) } {
+        reset_live_state()
+        on_init()
+    }
+    marrow.sim_push_packet(sim, ch_place, pid, encode_block_place_event(LaserBlockPlaceEvent {
+        dim: 0i32, x: 0i32, y: 64i32, z: 0i32,
+        block_hash: content.id_hash_full("laserio:laser_node"), clicked_face: graph.DIR_UP,
+    }))
+    marrow.sim_push_packet(sim, ch_place, pid, encode_block_place_event(LaserBlockPlaceEvent {
+        dim: 0i32, x: 2i32, y: 64i32, z: 0i32,
+        block_hash: content.id_hash_full("laserio:laser_node"), clicked_face: graph.DIR_UP,
+    }))
+    provide { marrow.SimHostV2(sim) } {
+        on_block_place()
+        let .Some(a) = live_state_node_at(0i32, 0i32, 64i32, 0i32) else { assert false; return }
+        let .Some(b) = live_state_node_at(0i32, 2i32, 64i32, 0i32) else { assert false; return }
+        na = a
+        nb = b
+        // Node A: plain 0-OC, unfiltered insert card on channel 2.
+        let blank: CardConfig = CardConfig.new(CARD_ITEM)
+        blank.channel = 2u8
+        assert live_state_set_card(na, graph.DIR_NORTH, 0u64, blank)
+        // Node B: upgraded 4-OC extract card with FilterBasic on channel 5.
+        let upg: CardConfig = CardConfig.new(CARD_ITEM)
+        upg.mode = MODE_EXTRACT
+        upg.channel = 5u8
+        upg.overclockers = 4u8
+        assert live_state_set_card(nb, graph.DIR_NORTH, 0u64, upg)
+        let fb: FilterDef = FilterDef.new(FILTER_BASIC)
+        assert FilterDef.set_slot(mut fb, 0u64, resource.key_new(.Item, 88u32, 0u32), 1i64)
+        orig_fid = live_state_set_card_filter(nb, graph.DIR_NORTH, 0u64, move fb)
+        assert orig_fid != FILTER_NONE_ID
+        // Fill all 36 player inventory slots to full stacks (zero room for refunds).
+        let sl: u16 = 0u16
+        while sl < 36u16 {
+            assert marrow.WorldWrite.set_player_slot(pid, sl, marrow.StackHandle {
+                key: resource.key_new(.Item, 900u32 + sl.to_u32(), 0u32),
+                amount: 64i64,
+                aux_val: 0u64,
+            })
+            sl += 1u16
+        }
+    }
+    // Copy blank card from A into cloner.
+    marrow.sim_set_event_context(sim, lia_make_ev(LIA_HOOK_ITEM_ACTION, pid, 0i32, 0i32, 64i32, 0i32, graph.DIR_NORTH, LIA_FLAG_SNEAKING, h_cloner))
+    provide { marrow.SimHostV2(sim) } {
+        on_item_action()
+        lia_clear_live_dirty()
+    }
+
+    let ch_c2s: u64 = marrow.channel_hash(LASER_NET_CHANNEL_C2S)
+    let hdr: LaserC2sHeader = LaserC2sHeader.new(0u32, 0u32, 0i32, 2.0f64, 64.0f64, 0.0f64)
+
+    // Test at 4,096 (0 free) and 4,095 (1 free, still short of 2 needed: 4 OC + 1 filter).
+    let fill_levels: [u64; 2] = [LHK_PENDING_DROPS_MAX, LHK_PENDING_DROPS_MAX - 1u64]
+    let fi: u64 = 0u64
+    while fi < 2u64 {
+        let cap_len: u64 = fill_levels[fi]
+        let base_meta: u64 = 0u64
+        let base_c2s: u64 = 0u64
+        provide { marrow.SimHostV2(sim) } {
+            lia_set_pending_drops(cap_len)
+            lia_clear_live_dirty()
+            let (dl, ml, dirty0, c0) = lia_live_drop_and_meta_stats()
+            assert dl == cap_len && !dirty0
+            base_meta = ml
+            base_c2s = c0
+        }
+        // Path 1: on_block_interact
+        marrow.sim_set_event_context(sim, lia_make_ev(LIA_HOOK_BLOCK_INTERACT, pid, 0i32, 2i32, 64i32, 0i32, graph.DIR_NORTH, 0u32, h_cloner))
+        provide { marrow.SimHostV2(sim) } {
+            provide { LiaFaultyWorldWrite(sim, fault) } { on_block_interact() }
+            let cur: CardConfig = live_state_get_card(nb, graph.DIR_NORTH, 0u64)
+            assert cur.overclockers == 4u8 && cur.filter_id == orig_fid && cur.channel == 5u8 && cur.mode == MODE_EXTRACT
+            let (dl, ml, dirty1, c1) = lia_live_drop_and_meta_stats()
+            assert dl == cap_len && ml == base_meta && !dirty1 && c1 == base_c2s
+            assert lia_count_player_item(pid, oc_rk) == 0i64 && lia_count_player_item_kind(pid, ITEM_FILTER_BASIC) == 0i64
+        }
+        // Path 2: on_item_action
+        marrow.sim_set_event_context(sim, lia_make_ev(LIA_HOOK_ITEM_ACTION, pid, 0i32, 2i32, 64i32, 0i32, graph.DIR_NORTH, 0u32, h_cloner))
+        provide { marrow.SimHostV2(sim) } {
+            provide { LiaFaultyWorldWrite(sim, fault) } { on_item_action() }
+            let cur: CardConfig = live_state_get_card(nb, graph.DIR_NORTH, 0u64)
+            assert cur.overclockers == 4u8 && cur.filter_id == orig_fid && cur.channel == 5u8 && cur.mode == MODE_EXTRACT
+            let (dl, ml, dirty2, c2) = lia_live_drop_and_meta_stats()
+            assert dl == cap_len && ml == base_meta && !dirty2 && c2 == base_c2s
+        }
+        // Path 3: on_net_c2s
+        if encode_laserio_c2s(LaserC2sPacket.new(hdr, .CopyCardCloner(CopyCardClonerPkt {
+            node_id: nb, face: graph.DIR_NORTH, slot: 0u8, op: CLONER_OP_PASTE_CARD,
+        }))) is .Some(raw_paste) {
+            marrow.sim_push_packet(sim, ch_c2s, pid, raw_paste.view_of())
+        }
+        provide { marrow.SimHostV2(sim) } {
+            provide { LiaFaultyWorldWrite(sim, fault) } { on_net_c2s() }
+            let cur: CardConfig = live_state_get_card(nb, graph.DIR_NORTH, 0u64)
+            assert cur.overclockers == 4u8 && cur.filter_id == orig_fid && cur.channel == 5u8 && cur.mode == MODE_EXTRACT
+            let (dl, ml, dirty3, c3) = lia_live_drop_and_meta_stats()
+            assert dl == cap_len && ml == base_meta && !dirty3 && c3 == base_c2s
+        }
+        fi += 1u64
+    }
+
+    // Also verify positive oc_delta (+2) + evicted filter rejects at 4,096 without withdrawing OCs.
+    provide { marrow.SimHostV2(sim) } {
+        let mid: CardConfig = CardConfig.new(CARD_ITEM)
+        mid.overclockers = 2u8
+        assert live_state_set_card(na, graph.DIR_NORTH, 0u64, mid)
+        let filt_only: CardConfig = CardConfig.new(CARD_ITEM)
+        filt_only.overclockers = 0u8
+        filt_only.filter_id = orig_fid
+        assert live_state_set_card(nb, graph.DIR_SOUTH, 0u64, filt_only)
+        assert marrow.WorldWrite.set_player_slot(pid, 0u16, marrow.StackHandle {
+            key: oc_rk, amount: 2i64, aux_val: 0u64,
+        })
+        lia_set_pending_drops(LHK_PENDING_DROPS_MAX)
+    }
+    marrow.sim_set_event_context(sim, lia_make_ev(LIA_HOOK_ITEM_ACTION, pid, 0i32, 0i32, 64i32, 0i32, graph.DIR_NORTH, LIA_FLAG_SNEAKING, h_cloner))
+    provide { marrow.SimHostV2(sim) } { on_item_action() }
+    marrow.sim_set_event_context(sim, lia_make_ev(LIA_HOOK_ITEM_ACTION, pid, 0i32, 2i32, 64i32, 0i32, graph.DIR_SOUTH, 0u32, h_cloner))
+    provide { marrow.SimHostV2(sim) } {
+        provide { LiaFaultyWorldWrite(sim, fault) } { on_item_action() }
+        let cur: CardConfig = live_state_get_card(nb, graph.DIR_SOUTH, 0u64)
+        assert cur.overclockers == 0u8 && cur.filter_id == orig_fid
+        assert lia_count_player_item(pid, oc_rk) == 2i64
+        // Restore slot 0 back to dummy stack and copy blank 0-OC card again.
+        assert marrow.WorldWrite.set_player_slot(pid, 0u16, marrow.StackHandle {
+            key: resource.key_new(.Item, 900u32, 0u32), amount: 64i64, aux_val: 0u64,
+        })
+        let blank2: CardConfig = CardConfig.new(CARD_ITEM)
+        blank2.channel = 2u8
+        assert live_state_set_card(na, graph.DIR_NORTH, 0u64, blank2)
+    }
+    marrow.sim_set_event_context(sim, lia_make_ev(LIA_HOOK_ITEM_ACTION, pid, 0i32, 0i32, 64i32, 0i32, graph.DIR_NORTH, LIA_FLAG_SNEAKING, h_cloner))
+    provide { marrow.SimHostV2(sim) } { on_item_action() }
+
+    // Non-refunding paste at 4,096 succeeds cleanly.
+    provide { marrow.SimHostV2(sim) } {
+        let plain: CardConfig = CardConfig.new(CARD_ITEM)
+        plain.channel = 9u8
+        assert live_state_set_card(nb, graph.DIR_EAST, 0u64, plain)
+        lia_set_pending_drops(LHK_PENDING_DROPS_MAX)
+    }
+    marrow.sim_set_event_context(sim, lia_make_ev(LIA_HOOK_ITEM_ACTION, pid, 0i32, 2i32, 64i32, 0i32, graph.DIR_EAST, 0u32, h_cloner))
+    provide { marrow.SimHostV2(sim) } {
+        provide { LiaFaultyWorldWrite(sim, fault) } { on_item_action() }
+        assert live_state_get_card(nb, graph.DIR_EAST, 0u64).channel == 2u8
+        let (dl, _, _, _) = lia_live_drop_and_meta_stats()
+        assert dl == LHK_PENDING_DROPS_MAX
+    }
+
+    // At 4,094 (2 free slots), pasting blank onto upgraded nb succeeds and queues both stacks losslessly.
+    provide { marrow.SimHostV2(sim) } {
+        lia_set_pending_drops(LHK_PENDING_DROPS_MAX - 2u64)
+    }
+    marrow.sim_set_event_context(sim, lia_make_ev(LIA_HOOK_ITEM_ACTION, pid, 0i32, 2i32, 64i32, 0i32, graph.DIR_NORTH, 0u32, h_cloner))
+    provide { marrow.SimHostV2(sim) } {
+        provide { LiaFaultyWorldWrite(sim, fault) } { on_item_action() }
+        let after: CardConfig = live_state_get_card(nb, graph.DIR_NORTH, 0u64)
+        assert after.overclockers == 0u8 && after.filter_id == FILTER_NONE_ID && after.channel == 2u8
+        match lhk_acquire_live_state() {
+            .Ready { handle, persisted, state } => {
+                let st: LaserLiveState = move state
+                assert st.pending_drops.len() == LHK_PENDING_DROPS_MAX
+                let d_oc: resource.ResourceStack = st.pending_drops[LHK_PENDING_DROPS_MAX - 2u64].stack
+                let d_fl: resource.ResourceStack = st.pending_drops[LHK_PENDING_DROPS_MAX - 1u64].stack
+                assert d_oc.key.bits == oc_rk.bits && d_oc.amount == 4i64
+                assert d_fl.amount == 1i64
+                assert laserio_item_id_from_resource_key(d_fl.key) == .Some(ITEM_FILTER_BASIC)
+                lhk_release_live_state(handle, persisted, move st)
+            }
+            .Busy => assert false,
+        }
+        reset_live_state()
+    }
+}
+
+priv fn lia_step_live_faulty(
+    sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    fault: std.sync.Shared<std.sync.Mutex<LiaFaultCfg>>,
+    mut w: LaserWorld,
+    meta: component.ComponentInternTable,
+) -> StepStats {
+    provide { marrow.SimHostV2(sim) } {
+        provide { LiaFaultyWorldWrite(sim, fault) } {
+            provide { LaserWorldV2(0u64) } {
+                LaserWorld.step_live(mut w, meta)
+            }
+        }
+    }
+}
+
+test "lia_step_live_short_write_and_rejected_refund_retains_and_recovers" {
+    let iron: resource.ResourceKey = resource.key_new(.Item, 19u32, 0u32)
+    let item_mask: u8 = resource.kind_mask_bit(.Item)
+    let meta: component.ComponentInternTable = component.ComponentInternTable.new()
+
+    // Case 1: live_commit_push_plan (MODE_EXTRACT) + partial/full drain + drain-before-extract + queue-full guard.
+    let sim1 = marrow.sim_new()
+    defer marrow.sim_close(move sim1)
+    let fault1 = std.sync.Shared.new_mutex<LiaFaultCfg>(lia_fault_cfg_new())
+    defer std.sync.Shared.release_mutex(move fault1)
+    let w1: LaserWorld = LaserWorld.new(4u64)
+    let na1: u32 = LaserWorld.add_node(mut w1, 0i32, graph.pack_pos(10i32, 64i32, 0i32), .Node, graph.DIR_DOWN)
+    let nb1: u32 = LaserWorld.add_node(mut w1, 0i32, graph.pack_pos(12i32, 64i32, 0i32), .Node, graph.DIR_DOWN)
+    let wr1: LaserWrench = LaserWrench.new()
+    assert wrench_bind(mut wr1, w1, 0i32, graph.pack_pos(10i32, 64i32, 0i32), false) == .Bound
+    assert wrench_link(wr1, mut w1, 0i32, graph.pack_pos(12i32, 64i32, 0i32)) == .LinkedLocal
+    marrow.sim_add_storage_port(sim1, 0i32, 10i32, 65i32, 0i32, 0x3Fu8, item_mask, 4u64, 64i64)
+    marrow.sim_add_storage_port(sim1, 0i32, 12i32, 65i32, 0i32, 0x3Fu8, item_mask, 4u64, 64i64)
+    let ext1: CardConfig = CardConfig.new(CARD_ITEM)
+    ext1.mode = MODE_EXTRACT
+    ext1.overclockers = 4u8
+    ext1.tick_speed = 1u16
+    ext1.extract_amt = 10i64
+    assert LaserWorld.set_card(mut w1, na1, graph.DIR_UP, 0u64, ext1)
+    assert LaserWorld.set_card(mut w1, nb1, graph.DIR_UP, 0u64, CardConfig.new(CARD_ITEM))
+    provide { marrow.SimHostV2(sim1) } {
+        let _ = marrow.WorldWrite.storage_transfer(0i32, 10i32, 65i32, 0i32, mesh.FACE_DOWN, iron, 10i64, false)
+    }
+    std.sync.Shared.with_mutex<LiaFaultCfg, ()>(fault1, |mut cfg: LiaFaultCfg| -> () {
+        cfg.src_x = 10i32
+        cfg.dst_x = 12i32
+        cfg.dst_insert_cap = 4i64
+        cfg.src_insert_cap = 0i64
+    })
+    let st1: StepStats = lia_step_live_faulty(sim1, fault1, mut w1, meta)
+    assert st1.units_moved == 4i64
+    assert w1.pending_refunds.len() == 1u64 && w1.pending_refunds[0u64].amount == 6i64
+    provide { marrow.SimHostV2(sim1) } {
+        assert lia_count_port_item(10i32, 65i32, 0i32, mesh.FACE_DOWN, iron) == 0i64
+        assert lia_count_port_item(12i32, 65i32, 0i32, mesh.FACE_DOWN, iron) == 4i64
+    }
+    // Tick 2: allow source to absorb 2, block dest completely.
+    std.sync.Shared.with_mutex<LiaFaultCfg, ()>(fault1, |mut cfg: LiaFaultCfg| -> () {
+        cfg.src_insert_cap = 2i64
+        cfg.dst_insert_cap = 0i64
+        cfg.ops.clear()
+    })
+    let _ = lia_step_live_faulty(sim1, fault1, mut w1, meta)
+    assert w1.pending_refunds.len() == 1u64 && w1.pending_refunds[0u64].amount == 4i64
+    let first_op: i64 = std.sync.Shared.with_mutex<LiaFaultCfg, i64>(fault1, |mut cfg: LiaFaultCfg| -> i64 {
+        if cfg.ops.len() > 0u64 { cfg.ops[0u64] } else { 0i64 }
+    })
+    // First real op on tick 2 is the refund (+6) to src_x=10 before any extraction.
+    assert first_op == 10_006i64
+    // Tick 3: disable card, allow unlimited refund -> all 4 remaining return to source (total 6 + 4 = 10).
+    let ext1_off: CardConfig = LaserWorld.get_card(w1, na1, graph.DIR_UP, 0u64)
+    ext1_off.mode = MODE_INSERT
+    assert LaserWorld.set_card(mut w1, na1, graph.DIR_UP, 0u64, ext1_off)
+    std.sync.Shared.with_mutex<LiaFaultCfg, ()>(fault1, |mut cfg: LiaFaultCfg| -> () {
+        cfg.src_insert_cap = -1i64
+    })
+    let _ = lia_step_live_faulty(sim1, fault1, mut w1, meta)
+    assert w1.pending_refunds.len() == 0u64
+    provide { marrow.SimHostV2(sim1) } {
+        assert lia_count_port_item(10i32, 65i32, 0i32, mesh.FACE_DOWN, iron) + lia_count_port_item(12i32, 65i32, 0i32, mesh.FACE_DOWN, iron) == 10i64
+    }
+
+    // Coalescing check on repeated failed refunds for the same endpoint + key.
+    live_queue_pending_refund(mut w1.pending_refunds, 0i32, 10i32, 65i32, 0i32, mesh.FACE_DOWN, iron, 3i64)
+    live_queue_pending_refund(mut w1.pending_refunds, 0i32, 10i32, 65i32, 0i32, mesh.FACE_DOWN, iron, 5i64)
+    assert w1.pending_refunds.len() == 1u64 && w1.pending_refunds[0u64].amount == 8i64
+    w1.pending_refunds.clear()
+
+    // Queue-full backpressure: when pending_refunds is at MAX_LIVE_PENDING_REFUNDS, skip new extractions.
+    let qi: u64 = 0u64
+    while qi < MAX_LIVE_PENDING_REFUNDS {
+        w1.pending_refunds.push(LivePendingRefund {
+            dim: 0i32, x: 500i32 + qi.to_i32(), y: 65i32, z: 0i32, side: mesh.FACE_DOWN, key: iron, amount: 1i64,
+        })
+        qi += 1u64
+    }
+    assert LaserWorld.set_card(mut w1, na1, graph.DIR_UP, 0u64, ext1)
+    let src_before: i64 = 0i64
+    provide { marrow.SimHostV2(sim1) } {
+        src_before = lia_count_port_item(10i32, 65i32, 0i32, mesh.FACE_DOWN, iron)
+    }
+    std.sync.Shared.with_mutex<LiaFaultCfg, ()>(fault1, |mut cfg: LiaFaultCfg| -> () {
+        cfg.dst_insert_cap = -1i64
+        cfg.deny_other_inserts = true
+    })
+    let st_full: StepStats = lia_step_live_faulty(sim1, fault1, mut w1, meta)
+    assert st_full.units_moved == 0i64
+    assert w1.pending_refunds.len() == MAX_LIVE_PENDING_REFUNDS
+    provide { marrow.SimHostV2(sim1) } {
+        assert lia_count_port_item(10i32, 65i32, 0i32, mesh.FACE_DOWN, iron) == src_before
+    }
+
+    // Case 2: live_pull_from_dedup_inserts (MODE_STOCK + FILTER_COUNT).
+    let sim2 = marrow.sim_new()
+    defer marrow.sim_close(move sim2)
+    let fault2 = std.sync.Shared.new_mutex<LiaFaultCfg>(lia_fault_cfg_new())
+    defer std.sync.Shared.release_mutex(move fault2)
+    let w2: LaserWorld = LaserWorld.new(4u64)
+    let na2: u32 = LaserWorld.add_node(mut w2, 0i32, graph.pack_pos(20i32, 64i32, 0i32), .Node, graph.DIR_DOWN)
+    let nb2: u32 = LaserWorld.add_node(mut w2, 0i32, graph.pack_pos(22i32, 64i32, 0i32), .Node, graph.DIR_DOWN)
+    let wr2: LaserWrench = LaserWrench.new()
+    assert wrench_bind(mut wr2, w2, 0i32, graph.pack_pos(20i32, 64i32, 0i32), false) == .Bound
+    assert wrench_link(wr2, mut w2, 0i32, graph.pack_pos(22i32, 64i32, 0i32)) == .LinkedLocal
+    marrow.sim_add_storage_port(sim2, 0i32, 20i32, 65i32, 0i32, 0x3Fu8, item_mask, 4u64, 64i64)
+    marrow.sim_add_storage_port(sim2, 0i32, 22i32, 65i32, 0i32, 0x3Fu8, item_mask, 4u64, 64i64)
+    let fc2: FilterDef = FilterDef.new(FILTER_COUNT)
+    assert FilterDef.set_slot(mut fc2, 0u64, iron, 10i64)
+    let stk2: CardConfig = CardConfig.new(CARD_ITEM)
+    stk2.mode = MODE_STOCK
+    stk2.overclockers = 4u8
+    stk2.tick_speed = 1u16
+    stk2.extract_amt = 10i64
+    stk2.filter_id = FilterPool.insert(mut w2.filters, move fc2)
+    assert LaserWorld.set_card(mut w2, na2, graph.DIR_UP, 0u64, CardConfig.new(CARD_ITEM))
+    assert LaserWorld.set_card(mut w2, nb2, graph.DIR_UP, 0u64, stk2)
+    provide { marrow.SimHostV2(sim2) } {
+        let _ = marrow.WorldWrite.storage_transfer(0i32, 20i32, 65i32, 0i32, mesh.FACE_DOWN, iron, 10i64, false)
+    }
+    std.sync.Shared.with_mutex<LiaFaultCfg, ()>(fault2, |mut cfg: LiaFaultCfg| -> () {
+        cfg.src_x = 20i32
+        cfg.dst_x = 22i32
+        cfg.dst_insert_cap = 3i64
+        cfg.src_insert_cap = 0i64
+    })
+    let st2: StepStats = lia_step_live_faulty(sim2, fault2, mut w2, meta)
+    assert st2.units_moved == 3i64
+    assert w2.pending_refunds.len() == 1u64 && w2.pending_refunds[0u64].amount == 7i64
+    std.sync.Shared.with_mutex<LiaFaultCfg, ()>(fault2, |mut cfg: LiaFaultCfg| -> () {
+        cfg.src_insert_cap = -1i64
+        cfg.dst_insert_cap = -1i64
+    })
+    let _ = lia_step_live_faulty(sim2, fault2, mut w2, meta)
+    assert w2.pending_refunds.len() == 0u64
+    provide { marrow.SimHostV2(sim2) } {
+        assert lia_count_port_item(20i32, 65i32, 0i32, mesh.FACE_DOWN, iron) + lia_count_port_item(22i32, 65i32, 0i32, mesh.FACE_DOWN, iron) == 10i64
+    }
+
+    // Case 3: inline step_live MODE_STOCK + FILTER_BASIC allow-list.
+    let sim3 = marrow.sim_new()
+    defer marrow.sim_close(move sim3)
+    let fault3 = std.sync.Shared.new_mutex<LiaFaultCfg>(lia_fault_cfg_new())
+    defer std.sync.Shared.release_mutex(move fault3)
+    let w3: LaserWorld = LaserWorld.new(4u64)
+    let na3: u32 = LaserWorld.add_node(mut w3, 0i32, graph.pack_pos(30i32, 64i32, 0i32), .Node, graph.DIR_DOWN)
+    let nb3: u32 = LaserWorld.add_node(mut w3, 0i32, graph.pack_pos(32i32, 64i32, 0i32), .Node, graph.DIR_DOWN)
+    let wr3: LaserWrench = LaserWrench.new()
+    assert wrench_bind(mut wr3, w3, 0i32, graph.pack_pos(30i32, 64i32, 0i32), false) == .Bound
+    assert wrench_link(wr3, mut w3, 0i32, graph.pack_pos(32i32, 64i32, 0i32)) == .LinkedLocal
+    marrow.sim_add_storage_port(sim3, 0i32, 30i32, 65i32, 0i32, 0x3Fu8, item_mask, 4u64, 64i64)
+    marrow.sim_add_storage_port(sim3, 0i32, 32i32, 65i32, 0i32, 0x3Fu8, item_mask, 4u64, 64i64)
+    let fb3: FilterDef = FilterDef.new(FILTER_BASIC)
+    fb3.allow_list = true
+    assert FilterDef.set_slot(mut fb3, 0u64, iron, 1i64)
+    let stk3: CardConfig = CardConfig.new(CARD_ITEM)
+    stk3.mode = MODE_STOCK
+    stk3.overclockers = 4u8
+    stk3.tick_speed = 1u16
+    stk3.extract_amt = 10i64
+    stk3.filter_id = FilterPool.insert(mut w3.filters, move fb3)
+    assert LaserWorld.set_card(mut w3, na3, graph.DIR_UP, 0u64, CardConfig.new(CARD_ITEM))
+    assert LaserWorld.set_card(mut w3, nb3, graph.DIR_UP, 0u64, stk3)
+    provide { marrow.SimHostV2(sim3) } {
+        let _ = marrow.WorldWrite.storage_transfer(0i32, 30i32, 65i32, 0i32, mesh.FACE_DOWN, iron, 10i64, false)
+    }
+    std.sync.Shared.with_mutex<LiaFaultCfg, ()>(fault3, |mut cfg: LiaFaultCfg| -> () {
+        cfg.src_x = 30i32
+        cfg.dst_x = 32i32
+        cfg.dst_insert_cap = 2i64
+        cfg.src_insert_cap = 0i64
+    })
+    let st3: StepStats = lia_step_live_faulty(sim3, fault3, mut w3, meta)
+    assert st3.units_moved == 2i64
+    assert w3.pending_refunds.len() == 1u64 && w3.pending_refunds[0u64].amount == 8i64
+    assert LaserWorld.set_card(mut w3, nb3, graph.DIR_UP, 0u64, CardConfig.new(CARD_ITEM))
+    std.sync.Shared.with_mutex<LiaFaultCfg, ()>(fault3, |mut cfg: LiaFaultCfg| -> () {
+        cfg.src_insert_cap = -1i64
+    })
+    let _ = lia_step_live_faulty(sim3, fault3, mut w3, meta)
+    assert w3.pending_refunds.len() == 0u64
+    provide { marrow.SimHostV2(sim3) } {
+        assert lia_count_port_item(30i32, 65i32, 0i32, mesh.FACE_DOWN, iron) == 8i64
+        assert lia_count_port_item(32i32, 65i32, 0i32, mesh.FACE_DOWN, iron) == 2i64
+    }
+}
+
+test "lia_decoder_1000_link_indexed_symmetry_and_dedup" {
+    // Unit boundary checks on LinkPairSet.
+    let empty_set: LinkPairSet = link_pair_set_new(0u64, 123u64)
+    assert empty_set.slots.len() == 0u64
+    assert !link_pair_set_insert(mut empty_set, 0u32, 1u32)
+    let small_set: LinkPairSet = link_pair_set_new(4u64, 456u64)
+    assert !link_pair_set_insert(mut small_set, 5u32, 5u32)
+    assert !link_pair_set_insert(mut small_set, 9u32, 2u32)
+    assert link_pair_set_insert(mut small_set, 0u32, 0xFFFF_FFFFu32)
+    assert !link_pair_set_insert(mut small_set, 0u32, 0xFFFF_FFFFu32)
+
+    let pairs: u32 = 1000u32
+    let node_cnt: u32 = pairs * 2u32
+    let raw_link_cnt: u32 = pairs * 2u32
+    let adv_kind: u8 = BLK_LASER_CONNECTOR_ADV.to_u8()
+
+    // 1. Raw MSAV1 with 2,000 ConnectorAdv nodes (1,000 reciprocal pairs) + 1,000 forward + 1,000 reversed duplicate links.
+    let msav: std.bytes.Bytes = std.bytes.Bytes.with_capacity(28u64 + node_cnt.to_u64() * 36u64 + raw_link_cnt.to_u64() * 10u64)
+    msav.push_u64_le(1_000_000u64)
+    msav.push_u64_le(42u64)
+    msav.push_u32_le(node_cnt)
+    msav.push_u32_le(raw_link_cnt)
+    msav.push_u32_le(0u32)
+    let i: u32 = 0u32
+    while i < pairs {
+        let a_idx: u32 = i * 2u32
+        let b_idx: u32 = a_idx + 1u32
+        let pos: u64 = graph.pack_pos(i.to_i32(), 64i32, 0i32)
+        // Node a (dim 0) -> partner b
+        msav.push_u32_le(0u32)
+        msav.push_u64_le(pos)
+        msav.push_byte(adv_kind)
+        msav.push_byte(0u8)
+        msav.push_byte(0u8)
+        msav.push_byte(1u8)
+        msav.push_u32_le(DEFAULT_LASER_COLOR_RGBA)
+        msav.push_u32_le(b_idx)
+        let z0: u64 = 0u64
+        while z0 < 12u64 { msav.push_byte(0u8); z0 += 1u64 }
+        // Node b (dim 1) -> partner a
+        msav.push_u32_le(1u32)
+        msav.push_u64_le(pos)
+        msav.push_byte(adv_kind)
+        msav.push_byte(0u8)
+        msav.push_byte(0u8)
+        msav.push_byte(1u8)
+        msav.push_u32_le(DEFAULT_LASER_COLOR_RGBA)
+        msav.push_u32_le(a_idx)
+        let z1: u64 = 0u64
+        while z1 < 12u64 { msav.push_byte(0u8); z1 += 1u64 }
+        i += 1u32
+    }
+    i = 0u32
+    while i < pairs {
+        msav.push_u32_le(i * 2u32)
+        msav.push_u32_le(i * 2u32 + 1u32)
+        msav.push_u16_le(LINK_FLAG_ADV)
+        i += 1u32
+    }
+    // Reversed duplicates carrying LINK_FLAG_LOCAL must be suppressed (first LINK_FLAG_ADV wins).
+    i = 0u32
+    while i < pairs {
+        msav.push_u32_le(i * 2u32 + 1u32)
+        msav.push_u32_le(i * 2u32)
+        msav.push_u16_le(LINK_FLAG_LOCAL)
+        i += 1u32
+    }
+    let msav_blob: Vec<u8> = save.encode_blob(LASER_SAVE_SCHEMA_HASH, LASER_SAVE_VERSION, msav.view_of(), false)
+    let .Some(w_msav) = decode_world(msav_blob.view_of()) else { assert false; return }
+    assert LaserWorld.node_count(w_msav) == node_cnt
+    assert LaserWorld.link_count(w_msav) == pairs
+    assert w_msav.grid.edge_a.len() == pairs.to_u64()
+    i = 0u32
+    while i < pairs {
+        let a_id: u32 = i * 2u32
+        let b_id: u32 = a_id + 1u32
+        assert LaserWorld.adv_partner_of(w_msav, a_id) == b_id
+        assert LaserWorld.adv_partner_of(w_msav, b_id) == a_id
+        let lk: LaserLink = w_msav.links[i.to_u64()]
+        assert lk.a == a_id && lk.b == b_id && lk.flags == LINK_FLAG_ADV
+        i += 1u32
+    }
+    assert LaserWorld.rebuild_if_dirty(mut w_msav)
+    assert graph.GridManager.component_count(w_msav.grid) == pairs
+
+    // Round-trip through encode_world -> decode_world.
+    let rt_msav: Vec<u8> = encode_world(w_msav, false)
+    let .Some(w_msav2) = decode_world(rt_msav.view_of()) else { assert false; return }
+    assert LaserWorld.node_count(w_msav2) == node_cnt && LaserWorld.link_count(w_msav2) == pairs
+
+    // 2. Raw MTLV with the same 2,000 nodes + 1,000 forward + 1,000 reversed duplicate links.
+    let sw: save.SaveWriter = save.SaveWriter.new(LASER_MTLV_SCHEMA_VER)
+    sw.put_u64(MTLV_TAG_TICK_COUNT, 42u64)
+    i = 0u32
+    while i < pairs {
+        let a_idx: u32 = i * 2u32
+        let b_idx: u32 = a_idx + 1u32
+        let pos: u64 = graph.pack_pos(i.to_i32(), 64i32, 0i32)
+        sw.begin_nested(MTLV_TAG_NODE)
+        sw.put_i64(MTLV_NODE_DIM, 0i64)
+        sw.put_u64(MTLV_NODE_POS, pos)
+        sw.put_u8(MTLV_NODE_KIND, adv_kind)
+        sw.put_u32(MTLV_NODE_ADV_PARTNER, b_idx)
+        sw.end_nested()
+        sw.begin_nested(MTLV_TAG_NODE)
+        sw.put_i64(MTLV_NODE_DIM, 1i64)
+        sw.put_u64(MTLV_NODE_POS, pos)
+        sw.put_u8(MTLV_NODE_KIND, adv_kind)
+        sw.put_u32(MTLV_NODE_ADV_PARTNER, a_idx)
+        sw.end_nested()
+        i += 1u32
+    }
+    i = 0u32
+    while i < pairs {
+        sw.begin_nested(MTLV_TAG_LINK)
+        sw.put_u32(MTLV_LINK_A, i * 2u32)
+        sw.put_u32(MTLV_LINK_B, i * 2u32 + 1u32)
+        sw.put_u16(MTLV_LINK_FLAGS, LINK_FLAG_ADV)
+        sw.end_nested()
+        sw.begin_nested(MTLV_TAG_LINK)
+        sw.put_u32(MTLV_LINK_A, i * 2u32 + 1u32)
+        sw.put_u32(MTLV_LINK_B, i * 2u32)
+        sw.put_u16(MTLV_LINK_FLAGS, LINK_FLAG_LOCAL)
+        sw.end_nested()
+        i += 1u32
+    }
+    let mtlv_raw: Vec<u8> = sw.finish()
+    let .Some(w_mtlv) = decode_laserio_mtlv(mtlv_raw.view_of()) else { assert false; return }
+    assert LaserWorld.node_count(w_mtlv) == node_cnt
+    assert LaserWorld.link_count(w_mtlv) == pairs
+    assert w_mtlv.grid.edge_a.len() == pairs.to_u64()
+    i = 0u32
+    while i < pairs {
+        let a_id: u32 = i * 2u32
+        let b_id: u32 = a_id + 1u32
+        assert LaserWorld.adv_partner_of(w_mtlv, a_id) == b_id
+        assert LaserWorld.adv_partner_of(w_mtlv, b_id) == a_id
+        assert w_mtlv.links[i.to_u64()].flags == LINK_FLAG_ADV
+        i += 1u32
+    }
+    let rt_mtlv: Vec<u8> = encode_laserio_mtlv(w_mtlv)
+    let .Some(w_mtlv2) = decode_laserio_mtlv(rt_mtlv.view_of()) else { assert false; return }
+    assert LaserWorld.node_count(w_mtlv2) == node_cnt && LaserWorld.link_count(w_mtlv2) == pairs
+}
