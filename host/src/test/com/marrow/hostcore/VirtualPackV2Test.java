@@ -57,6 +57,7 @@ public final class VirtualPackV2Test {
             testAuditV29ModelCyclesAndEscapedSkull();
             testAuditV36PaintedBlockMountedCycle();
             testProxyBlockNoOcclusion();
+            testEnchantmentSynthesisAndExplicitAllowlist();
 
             testChunkIngestHeaderAndLayout(backend);
             testChunkIngestRoundTripAllModes(backend);
@@ -965,7 +966,8 @@ public final class VirtualPackV2Test {
         check(!VirtualPackV2.isSafeVanillaServerData("data/mekanismgenerators/damage_type/fusion.json", vanillaDamage.getBytes(StandardCharsets.UTF_8)), "non-mc damage_type fusion deferred");
         check(!VirtualPackV2.isSafeVanillaServerData("data/mymod/dimension/mars.json", "{}".getBytes(StandardCharsets.UTF_8)), "non-mc dimension deferred");
         check(!VirtualPackV2.isSafeVanillaServerData("data/mymod/dimension_type/mars.json", "{}".getBytes(StandardCharsets.UTF_8)), "non-mc dimension_type deferred");
-        check(!VirtualPackV2.isSafeVanillaServerData("data/mymod/enchantment/sharp.json", vanillaEnchant.getBytes(StandardCharsets.UTF_8)), "non-mc enchantment deferred");
+        check(VirtualPackV2.isSafeVanillaServerData("data/mymod/enchantment/sharp.json", vanillaEnchant.getBytes(StandardCharsets.UTF_8)), "non-mc vanilla enchantment allowed");
+        check(!VirtualPackV2.isSafeVanillaServerData("data/mymod/enchantment_provider/p.json", "{}".getBytes(StandardCharsets.UTF_8)), "non-mc enchantment_provider deferred");
         check(!VirtualPackV2.isSafeVanillaServerData("data/mymod/trim_material/osmium.json", "{}".getBytes(StandardCharsets.UTF_8)), "non-mc trim_material deferred");
         check(!VirtualPackV2.isSafeVanillaServerData("data/mymod/trim_pattern/spire.json", "{}".getBytes(StandardCharsets.UTF_8)), "non-mc trim_pattern deferred");
         check(!VirtualPackV2.isSafeVanillaServerData("data/mymod/painting_variant/art.json", "{}".getBytes(StandardCharsets.UTF_8)), "non-mc painting_variant deferred");
@@ -1015,14 +1017,14 @@ public final class VirtualPackV2Test {
         );
         vp.mountSlot(0, slot0.vfs, slot0.arena);
 
-        // (a) ALL non-minecraft: dynamic registry entries (worldgen, damage_type, enchantment) excluded from SERVER_DATA.
+        // (a) Non-minecraft dynamic registry entries (worldgen, damage_type, ...) stay excluded; vanilla-schema enchantment JSON is allowed on modern versions.
         check(vp.getResource(true, "mekanism", "worldgen/configured_feature/ore_lead_normal.json") == null, "ore_lead_normal configured excluded");
         check(!vp.resourceExists(true, "mekanism", "worldgen/configured_feature/ore_lead_normal.json"), "ore_lead_normal configured resourceExists false");
         check(vp.getResource(true, "mekanism", "worldgen/configured_feature/ore_tin_vanilla.json") == null, "non-mc vanilla-schema worldgen deferred");
         check(vp.getResource(true, "mekanism", "worldgen/placed_feature/ore_tin_vanilla.json") == null, "non-mc vanilla-schema placed deferred");
         check(vp.getResource(true, "mekanism", "damage_type/radiation.json") == null, "mekanism damage_type radiation deferred");
         check(vp.getResource(true, "mekanismgenerators", "damage_type/fusion.json") == null, "mekanismgenerators damage_type fusion deferred");
-        check(vp.getResource(true, "mekanism", "enchantment/sharp.json") == null, "non-mc enchantment deferred");
+        checkStr(vanillaEnchant, vp.getResource(true, "mekanism", "enchantment/sharp.json"), "non-mc vanilla enchantment allowed");
         check(vp.getResource(true, "minecraft", "worldgen/placed_feature/dangling_mek.json") == null, "mc placed_feature referencing deferred non-mc configured_feature excluded");
         check(vp.getResource(true, "minecraft", "enchantment/bad.json") == null, "mc custom enchantment excluded");
         checkEq(Collections.emptyList(), vp.listPaths(true, "mekanism", "worldgen"), "mekanism worldgen listing empty");
@@ -1050,7 +1052,7 @@ public final class VirtualPackV2Test {
         check(vp.getResource(true, "mekanism", "neoforge/biome_modifier/lead.json") == null, "data/mekanism/neoforge excluded");
         checkEq(Collections.emptyList(), vp.listPaths(true, "neoforge", ""), "neoforge server listing empty");
         checkEq(setOf("c", "mekanism", "minecraft"), vp.getNamespaces(true), "server namespaces drop neoforge, forge, mekanismgenerators, and emptied other");
-        checkEq(15, vp.deferredServerDataCount(), "deferred count = 4 loader + 9 non-mc registry + 1 mc custom codec + 1 transitive");
+        checkEq(14, vp.deferredServerDataCount(), "deferred count = 4 loader + 8 non-mc registry + 1 mc custom codec + 1 transitive");
 
         // (e) getRaw() stays completely untouched for Blood hooks.
         checkStr(marrowRecipe, vp.getRaw("data/mekanism/marrow_recipe/enriching/lead.json"), "marrow_recipe accessible via getRaw");
@@ -1770,6 +1772,342 @@ public final class VirtualPackV2Test {
             Files.deleteIfExists(tmpDir.resolve("assets"));
             Files.deleteIfExists(tmpDir);
         }
+    }
+
+
+    private static byte[] buildMcntWithEnchantments(ProxyEntityFactory.EnchantmentDef... defs) {
+        final int[] strides = {
+            48, 88, 56, 48, 56, 40, 32, 32, 40, 40, 64, 48, 32, 32, 56, 32
+        };
+        ByteArrayOutputStream pool = new ByteArrayOutputStream();
+        int[] offs = new int[defs.length];
+        int[] lens = new int[defs.length];
+        for (int i = 0; i < defs.length; i++) {
+            String id = defs[i].id;
+            if (id != null && !id.isEmpty()) {
+                byte[] b = id.getBytes(StandardCharsets.UTF_8);
+                offs[i] = pool.size();
+                lens[i] = b.length;
+                pool.write(b, 0, b.length);
+            }
+        }
+        byte[] poolBytes = pool.toByteArray();
+        int cursor = ProxyEntityFactory.MCNT_HEADER_AND_DIR_BYTES;
+        int enchOff = defs.length == 0 ? 0 : cursor;
+        cursor += defs.length * ProxyEntityFactory.STRIDE_ENCHANTMENT;
+        int poolOff = poolBytes.length == 0 ? 0 : cursor;
+        cursor += poolBytes.length;
+
+        byte[] mcnt = new byte[cursor];
+        Xxh64.putLe32(mcnt, 0, ProxyEntityFactory.MCNT_MAGIC);
+        Xxh64.putLe32(mcnt, 4, ProxyEntityFactory.MCNT_VERSION);
+        Xxh64.putLe32(mcnt, 8, 0);
+        Xxh64.putLe32(mcnt, 12, ProxyEntityFactory.MCNT_TABLE_COUNT);
+        HostCoreRuntime.putLe64(mcnt, 16, cursor);
+        Xxh64.putLe32(mcnt, 24, poolOff);
+        Xxh64.putLe32(mcnt, 28, poolBytes.length);
+        for (int t = 0; t < ProxyEntityFactory.MCNT_TABLE_COUNT; t++) {
+            Xxh64.putLe32(mcnt, ProxyEntityFactory.MCNT_HEADER_BYTES + t * 16 + 8, strides[t]);
+        }
+        int enchDir = ProxyEntityFactory.MCNT_HEADER_BYTES + ProxyEntityFactory.TBL_ENCHANTMENT * 16;
+        Xxh64.putLe32(mcnt, enchDir, enchOff);
+        Xxh64.putLe32(mcnt, enchDir + 4, defs.length);
+        for (int i = 0; i < defs.length; i++) {
+            ProxyEntityFactory.EnchantmentDef d = defs[i];
+            int rec = enchOff + i * ProxyEntityFactory.STRIDE_ENCHANTMENT;
+            HostCoreRuntime.putLe64(mcnt, rec, Xxh64.hash(d.id));
+            Xxh64.putLe32(mcnt, rec + 8, offs[i]);
+            Xxh64.putLe32(mcnt, rec + 12, lens[i]);
+            mcnt[rec + 16] = (byte) d.minLevel;
+            mcnt[rec + 17] = (byte) d.maxLevel;
+            mcnt[rec + 18] = (byte) (d.weight & 0xFF);
+            mcnt[rec + 19] = (byte) ((d.weight >>> 8) & 0xFF);
+            mcnt[rec + 20] = (byte) (d.minCostBase & 0xFF);
+            mcnt[rec + 21] = (byte) ((d.minCostBase >>> 8) & 0xFF);
+            mcnt[rec + 22] = (byte) (d.minCostPerLvl & 0xFF);
+            mcnt[rec + 23] = (byte) ((d.minCostPerLvl >>> 8) & 0xFF);
+            mcnt[rec + 24] = (byte) (d.maxCostBase & 0xFF);
+            mcnt[rec + 25] = (byte) ((d.maxCostBase >>> 8) & 0xFF);
+            mcnt[rec + 26] = (byte) (d.maxCostPerLvl & 0xFF);
+            mcnt[rec + 27] = (byte) ((d.maxCostPerLvl >>> 8) & 0xFF);
+            mcnt[rec + 28] = (byte) (d.anvilCost & 0xFF);
+            mcnt[rec + 29] = (byte) ((d.anvilCost >>> 8) & 0xFF);
+            mcnt[rec + 30] = (byte) (d.targetMask & 0xFF);
+            mcnt[rec + 31] = (byte) ((d.targetMask >>> 8) & 0xFF);
+            Xxh64.putLe32(mcnt, rec + 32, d.flags);
+            Xxh64.putLe32(mcnt, rec + 36, d.exclusiveGroup);
+        }
+        if (poolBytes.length > 0) {
+            System.arraycopy(poolBytes, 0, mcnt, poolOff, poolBytes.length);
+        }
+        return mcnt;
+    }
+
+    private static ProxyEntityFactory.EnchantmentDef makeEnchantDef(String id, int weight, int targetMask) {
+        return new ProxyEntityFactory.EnchantmentDef(
+            0, id, 0L, 0, 0, 1, 3, weight, 12, 10, 32, 15, 4, targetMask, 0, 1
+        );
+    }
+
+    private static byte[] buildMcntOnlyClotImage(byte[] mcnt) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] header = new byte[HostCoreRuntime.CLOT_HEADER_AND_DIR_BYTES];
+        out.write(header, 0, header.length);
+        int[] offGran = new int[16];
+        int[] elems = new int[16];
+        long[] lens = new long[16];
+        pad64(out);
+        offGran[HostCoreRuntime.SECT_CONTENT_DEFS] = out.size() >>> 6;
+        elems[HostCoreRuntime.SECT_CONTENT_DEFS] = 1;
+        lens[HostCoreRuntime.SECT_CONTENT_DEFS] = mcnt.length;
+        out.write(mcnt, 0, mcnt.length);
+        pad64(out);
+        byte[] img = out.toByteArray();
+        System.arraycopy("CLOTIMG1".getBytes(StandardCharsets.US_ASCII), 0, img, 0, 8);
+        Xxh64.putLe32(img, 8, 1);
+        Xxh64.putLe32(img, 12, 1);
+        HostCoreRuntime.putLe64(img, 16, img.length);
+        Xxh64.putLe32(img, 24, 0);
+        Xxh64.putLe32(img, 28, HostCoreRuntime.SECT_CONTENT_DEFS + 1);
+        for (int i = 0; i < 16; i++) {
+            int base = HostCoreRuntime.CLOT_HEADER_BYTES + i * 16;
+            Xxh64.putLe32(img, base, offGran[i]);
+            Xxh64.putLe32(img, base + 4, elems[i]);
+            HostCoreRuntime.putLe64(img, base + 8, lens[i]);
+        }
+        Blake3.Hasher h = new Blake3.Hasher();
+        h.update(img, 0, 32);
+        h.update(img, HostCoreRuntime.CLOT_HEADER_BYTES, img.length - HostCoreRuntime.CLOT_HEADER_BYTES);
+        System.arraycopy(h.digest(), 0, img, 32, 32);
+        return img;
+    }
+
+    private static byte[] readAllStream(InputStream in) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buf = new byte[256];
+        int n;
+        while ((n = in.read(buf)) >= 0) {
+            out.write(buf, 0, n);
+        }
+        return out.toByteArray();
+    }
+
+    private static void testEnchantmentSynthesisAndExplicitAllowlist() throws IOException {
+        // 1. Direct isSafeVanillaServerData checks for explicit enchantment JSONs (including loader-only keys).
+        String validEnch = "{\"anvil_cost\":2,\"effects\":{},\"max_level\":2,\"slots\":[\"mainhand\"],"
+            + "\"supported_items\":\"#minecraft:enchantable/sword\",\"weight\":5}";
+        String nfCondEnch = "{\"neoforge:conditions\":[],\"effects\":{}}";
+        String nfNestedEnch = "{\"effects\":{\"minecraft:damage\":[{\"effect\":{\"type\":\"minecraft:add\",\"neoforge:scale\":2}}]}}";
+        String forgeCondEnch = "{\"forge:conditions\":[],\"effects\":{}}";
+        String customKeyEnch = "{\"effects\":{\"ember:burn\":[]}}";
+        String customCodecEnch = "{\"effects\":{\"minecraft:post_attack\":[{\"effect\":{\"type\":\"ember:zap\"}}]}}";
+        check(VirtualPackV2.isSafeVanillaServerData("data/ember/enchantment/scorching.json", validEnch.getBytes(StandardCharsets.UTF_8)), "valid enchantment json allowed");
+        check(!VirtualPackV2.isSafeVanillaServerData("data/ember/enchantment/nf.json", nfCondEnch.getBytes(StandardCharsets.UTF_8)), "neoforge:conditions enchantment rejected");
+        check(!VirtualPackV2.isSafeVanillaServerData("data/ember/enchantment/nf_nested.json", nfNestedEnch.getBytes(StandardCharsets.UTF_8)), "nested neoforge key enchantment rejected");
+        check(!VirtualPackV2.isSafeVanillaServerData("data/ember/enchantment/forge.json", forgeCondEnch.getBytes(StandardCharsets.UTF_8)), "forge:conditions enchantment rejected");
+        check(!VirtualPackV2.isSafeVanillaServerData("data/ember/enchantment/custom_key.json", customKeyEnch.getBytes(StandardCharsets.UTF_8)), "custom effect map key rejected");
+        check(!VirtualPackV2.isSafeVanillaServerData("data/ember/enchantment/custom_codec.json", customCodecEnch.getBytes(StandardCharsets.UTF_8)), "custom effect codec rejected");
+        check(!VirtualPackV2.isSafeVanillaServerData("data/ember/enchantment/arr.json", "[]".getBytes(StandardCharsets.UTF_8)), "non-object enchantment json rejected");
+        check(!VirtualPackV2.isSafeVanillaServerData("data/ember/enchantment/.json", validEnch.getBytes(StandardCharsets.UTF_8)), "empty-stem enchantment json rejected");
+        check(!VirtualPackV2.isSafeVanillaServerData("data/ember/enchantment/note.txt", validEnch.getBytes(StandardCharsets.UTF_8)), "non-json enchantment entry rejected");
+        check(!VirtualPackV2.isSafeVanillaServerData("data/neoforge/enchantment/nf_ns.json", validEnch.getBytes(StandardCharsets.UTF_8)), "neoforge namespace enchantment rejected");
+        check(!VirtualPackV2.isSafeVanillaServerData("data/forge/enchantment/f_ns.json", validEnch.getBytes(StandardCharsets.UTF_8)), "forge namespace enchantment rejected");
+
+        // 2. MCNT synthesis across 1.21.1, 26.1.2, and 1.7.10 no-op (including MCNT-only clot without SECT_ASSET_VFS).
+        ProxyEntityFactory.EnchantmentDef scorching = makeEnchantDef("ember:scorching", 4, ProxyEntityFactory.TOOL_SWORD);
+        ProxyEntityFactory.EnchantmentDef nested = makeEnchantDef("ember:sub/cinder", 7, ProxyEntityFactory.TOOL_PICKAXE);
+        byte[] mcntBasic = buildMcntWithEnchantments(scorching, nested);
+        byte[] mcntOnlyClot = buildMcntOnlyClotImage(mcntBasic);
+
+        String expected21 = ProxyEntityFactory.synthesizeEnchantmentJson(scorching, HostAbi.MC_1_21_1, "ember:scorching");
+        String expected26 = ProxyEntityFactory.synthesizeEnchantmentJson(scorching, HostAbi.MC_26_1_2, "ember:scorching");
+        check(expected21.contains("#minecraft:enchantable/sword"), "1.21.1 expected json uses sword tag");
+        check(expected26.contains("#minecraft:enchantable/fire_aspect"), "26.1.2 expected json uses fire_aspect tag");
+
+        VirtualPackV2 vp21 = new VirtualPackV2(HostAbi.MC_1_21_1);
+        vp21.mountClotImage(0, mcntOnlyClot, true);
+        checkEq(setOf("ember"), vp21.getNamespaces(true), "1.21.1 server namespaces include synthesized enchantment namespace");
+        checkEq(Collections.emptySet(), vp21.getNamespaces(false), "1.21.1 client namespaces untouched by enchantment synthesis");
+        check(vp21.resourceExists(true, "ember", "enchantment/scorching.json"), "1.21.1 resourceExists true for synthesized");
+        check(!vp21.resourceExists(false, "ember", "enchantment/scorching.json"), "1.21.1 client resourceExists false");
+        check(vp21.getResource(false, "ember", "enchantment/scorching.json") == null, "1.21.1 client getResource null");
+        byte[] got21 = vp21.getResource(true, "ember", "enchantment/scorching.json");
+        checkStr(expected21, got21, "1.21.1 synthesized enchantment matches ProxyEntityFactory");
+        // Mutating returned buffer must not corrupt cached snapshot bytes.
+        got21[0] = 'X';
+        checkStr(expected21, vp21.getResource(true, "ember", "enchantment/scorching.json"), "1.21.1 getResource returns defensive copy");
+        try (InputStream in = vp21.openResource(true, "ember", "enchantment/scorching.json")) {
+            check(in != null, "1.21.1 openResource non-null");
+            checkStr(expected21, readAllStream(in), "1.21.1 openResource matches");
+        }
+        checkEq(
+            Arrays.asList("enchantment/scorching.json", "enchantment/sub/cinder.json"),
+            vp21.listPaths(true, "ember", "enchantment"),
+            "1.21.1 listPaths discovers synthesized enchantments"
+        );
+        final Map<String, String> listed21 = new LinkedHashMap<String, String>();
+        vp21.listResources(true, "ember", "enchantment", new BiConsumer<String, byte[]>() {
+            @Override
+            public void accept(String rel, byte[] bytes) {
+                listed21.put(rel, new String(bytes, StandardCharsets.UTF_8));
+                if (bytes.length > 0) {
+                    bytes[0] = 'Y';
+                }
+            }
+        });
+        checkEq(2, listed21.size(), "1.21.1 listResources emits both synthesized enchantments");
+        checkEq(expected21, listed21.get("enchantment/scorching.json"), "1.21.1 listResources scorching payload");
+        check(listed21.get("enchantment/sub/cinder.json").contains("\"enchantment.ember.sub.cinder\""), "1.21.1 nested translate key");
+        checkStr(expected21, vp21.getResource(true, "ember", "enchantment/scorching.json"), "1.21.1 listResources returns defensive copy");
+        check(vp21.getRaw("data/ember/enchantment/scorching.json") == null, "1.21.1 getRaw returns null for synthesized-only entry");
+
+        // 26.1.2 mountClotFile (BLAKE3-verified) emits #minecraft:enchantable/fire_aspect.
+        Path tmpClot = Files.createTempFile("vp2-ench-", ".clot");
+        try {
+            Files.write(tmpClot, mcntOnlyClot);
+            VirtualPackV2 vp26 = new VirtualPackV2(HostAbi.MC_26_1_2);
+            vp26.mountClotFile(0, tmpClot);
+            checkStr(expected26, vp26.getResource(true, "ember", "enchantment/scorching.json"), "26.1.2 mountClotFile synthesizes fire_aspect tag");
+            checkEq(setOf("ember"), vp26.getNamespaces(true), "26.1.2 server namespaces");
+            check(vp26.getRaw("data/ember/enchantment/scorching.json") == null, "26.1.2 getRaw untouched");
+        } finally {
+            Files.deleteIfExists(tmpClot);
+        }
+
+        // 1.7.10 no-op: neither MCNT synthesis nor explicit non-mc enchantment exposure.
+        VfsSection vfsWithExplicit = buildVfs(
+            entry("data/ember/enchantment/explicit_only.json", validEnch)
+        );
+        byte[] clotWithExplicit = buildClotImageWithMcnt(vfsWithExplicit.vfs, vfsWithExplicit.count, vfsWithExplicit.arena, mcntBasic);
+        VirtualPackV2 vp17 = new VirtualPackV2(HostAbi.MC_1_7_10);
+        vp17.mountClotImage(0, clotWithExplicit, true);
+        check(vp17.getResource(true, "ember", "enchantment/scorching.json") == null, "1.7.10 does not synthesize MCNT enchantment");
+        check(!vp17.resourceExists(true, "ember", "enchantment/scorching.json"), "1.7.10 resourceExists false for MCNT enchantment");
+        check(vp17.getResource(true, "ember", "enchantment/explicit_only.json") == null, "1.7.10 leaves explicit non-mc enchantment deferred");
+        checkEq(Collections.emptySet(), vp17.getNamespaces(true), "1.7.10 server namespaces untouched");
+        checkStr(validEnch, vp17.getRaw("data/ember/enchantment/explicit_only.json"), "1.7.10 getRaw keeps explicit enchantment");
+        check(vp17.getRaw("data/ember/enchantment/scorching.json") == null, "1.7.10 getRaw has no synthesized entry");
+
+        // 3. Explicit non-deferred precedence vs deferred fallback + getRaw invariance.
+        VfsSection vfsPrec = buildVfs(
+            entry("data/ember/enchantment/scorching.json", validEnch),
+            entry("data/ember/enchantment/deferred_fallback.json", nfCondEnch),
+            entry("data/ember/enchantment/deferred_only.json", forgeCondEnch),
+            entry("data/ember/enchantment/explicit_extra.json", validEnch),
+            entry("data/minecraft/enchantment/sharpness.json", validEnch)
+        );
+        byte[] mcntPrec = buildMcntWithEnchantments(
+            scorching,
+            makeEnchantDef("ember:deferred_fallback", 6, ProxyEntityFactory.TOOL_SWORD),
+            makeEnchantDef("ember:synth_only", 2, ProxyEntityFactory.TOOL_SWORD),
+            makeEnchantDef("minecraft:sharpness", 99, ProxyEntityFactory.TOOL_SWORD),
+            makeEnchantDef("minecraft:custom_blocked", 99, ProxyEntityFactory.TOOL_SWORD),
+            makeEnchantDef("neoforge:blocked_ns", 5, ProxyEntityFactory.TOOL_SWORD),
+            makeEnchantDef("forge:blocked_ns", 5, ProxyEntityFactory.TOOL_SWORD)
+        );
+        byte[] clotPrec = buildClotImageWithMcnt(vfsPrec.vfs, vfsPrec.count, vfsPrec.arena, mcntPrec);
+        VirtualPackV2 vpPrec = new VirtualPackV2(HostAbi.MC_1_21_1);
+        vpPrec.mountClotImage(0, clotPrec, true);
+        checkStr(validEnch, vpPrec.getResource(true, "ember", "enchantment/scorching.json"), "explicit valid enchantment beats synthesis");
+        checkStr(validEnch, vpPrec.getResource(true, "ember", "enchantment/explicit_extra.json"), "explicit-only valid enchantment served");
+        byte[] fbBytes = vpPrec.getResource(true, "ember", "enchantment/deferred_fallback.json");
+        check(fbBytes != null, "deferred explicit enchantment falls back to MCNT synthesis");
+        String fbStr = new String(fbBytes, StandardCharsets.UTF_8);
+        check(fbStr.contains("\"enchantment.ember.deferred_fallback\""), "fallback payload is synthesized");
+        check(!fbStr.contains("neoforge:conditions"), "fallback payload does not leak deferred neoforge:conditions");
+        checkStr(nfCondEnch, vpPrec.getRaw("data/ember/enchantment/deferred_fallback.json"), "getRaw keeps raw deferred bytes byte-for-byte");
+        check(vpPrec.getResource(true, "ember", "enchantment/deferred_only.json") == null, "deferred enchantment without MCNT stays hidden");
+        checkStr(forgeCondEnch, vpPrec.getRaw("data/ember/enchantment/deferred_only.json"), "getRaw keeps deferred-only entry");
+        check(vpPrec.getResource(true, "ember", "enchantment/synth_only.json") != null, "synth-only enchantment present");
+        check(vpPrec.getRaw("data/ember/enchantment/synth_only.json") == null, "getRaw null for synth-only");
+        // minecraft: overrides skipped cleanly (explicit minecraft:sharpness preserved; minecraft:custom_blocked absent).
+        checkStr(validEnch, vpPrec.getResource(true, "minecraft", "enchantment/sharpness.json"), "explicit minecraft enchantment preserved");
+        check(vpPrec.getResource(true, "minecraft", "enchantment/custom_blocked.json") == null, "MCNT minecraft: override skipped");
+        check(!vpPrec.resourceExists(true, "minecraft", "enchantment/custom_blocked.json"), "MCNT minecraft: resourceExists false");
+        check(vpPrec.getResource(true, "neoforge", "enchantment/blocked_ns.json") == null, "MCNT neoforge: skipped");
+        check(vpPrec.getResource(true, "forge", "enchantment/blocked_ns.json") == null, "MCNT forge: skipped");
+        checkEq(setOf("ember", "minecraft"), vpPrec.getNamespaces(true), "server namespaces exclude blocked loader namespaces");
+        checkEq(
+            Arrays.asList(
+                "enchantment/deferred_fallback.json",
+                "enchantment/explicit_extra.json",
+                "enchantment/scorching.json",
+                "enchantment/synth_only.json"
+            ),
+            vpPrec.listPaths(true, "ember", "enchantment"),
+            "listPaths merges explicit, synthesized, and fallback entries in sorted order"
+        );
+        final Map<String, String> listedPrec = new LinkedHashMap<String, String>();
+        vpPrec.listResources(true, "ember", "enchantment/", new BiConsumer<String, byte[]>() {
+            @Override
+            public void accept(String rel, byte[] bytes) {
+                listedPrec.put(rel, new String(bytes, StandardCharsets.UTF_8));
+            }
+        });
+        checkEq(validEnch, listedPrec.get("enchantment/scorching.json"), "listResources emits explicit bytes");
+        checkEq(fbStr, listedPrec.get("enchantment/deferred_fallback.json"), "listResources emits synthesized fallback instead of deferred raw");
+        checkEq(0, vpPrec.skippedInvalidEntryCount(), "skipping minecraft:/neoforge:/forge: does not count as invalid");
+
+        // 4. Slot-0 precedence for synthesized enchantments and unmount fallback.
+        VirtualPackV2 vpSlots = new VirtualPackV2(HostAbi.MC_1_21_1);
+        byte[] slot1Clot = buildMcntOnlyClotImage(buildMcntWithEnchantments(makeEnchantDef("ember:blaze", 2, ProxyEntityFactory.TOOL_SWORD)));
+        byte[] slot0Clot = buildMcntOnlyClotImage(buildMcntWithEnchantments(makeEnchantDef("ember:blaze", 9, ProxyEntityFactory.TOOL_SWORD)));
+        vpSlots.mountClotImage(1, slot1Clot, true);
+        vpSlots.mountClotImage(0, slot0Clot, true);
+        check(new String(vpSlots.getResource(true, "ember", "enchantment/blaze.json"), StandardCharsets.UTF_8).contains("\"weight\": 9"), "slot 0 MCNT wins over slot 1");
+        vpSlots.unmountSlot(0);
+        check(new String(vpSlots.getResource(true, "ember", "enchantment/blaze.json"), StandardCharsets.UTF_8).contains("\"weight\": 2"), "unmounting slot 0 reveals slot 1 MCNT");
+
+        // 5. Invalid ID rejection (traversal, slashes, bad chars, missing colon, empty, uppercase, dot namespaces).
+        String[] badIds = {
+            "",
+            "plain",
+            ":foo",
+            "ember:",
+            "a:b:c",
+            "..:foo",
+            ".:foo",
+            "a/b:foo",
+            "a\\b:foo",
+            "Ember:foo",
+            "ember:Foo",
+            "ember:../evil",
+            "ember:..",
+            "ember:.",
+            "ember:a/../b",
+            "ember:/evil",
+            "ember:evil/",
+            "ember:a//b",
+            "ember:a\\b",
+            "ember:a b",
+            "ember:a\"b",
+            "ember:a\u0000b",
+            "ember:caf\u00e9"
+        };
+        ProxyEntityFactory.EnchantmentDef[] mixed = new ProxyEntityFactory.EnchantmentDef[badIds.length + 1];
+        for (int i = 0; i < badIds.length; i++) {
+            mixed[i] = makeEnchantDef(badIds[i], 3, ProxyEntityFactory.TOOL_SWORD);
+        }
+        mixed[badIds.length] = makeEnchantDef("ember:valid_survivor", 3, ProxyEntityFactory.TOOL_SWORD);
+        VirtualPackV2 vpBad = new VirtualPackV2(HostAbi.MC_1_21_1);
+        vpBad.mountClotImage(0, buildMcntOnlyClotImage(buildMcntWithEnchantments(mixed)), true);
+        checkEq(setOf("ember"), vpBad.getNamespaces(true), "invalid IDs do not pollute server namespaces");
+        checkEq(
+            Collections.singletonList("enchantment/valid_survivor.json"),
+            vpBad.listPaths(true, "ember", "enchantment"),
+            "only valid enchantment survives alongside invalid IDs"
+        );
+        checkEq(badIds.length, vpBad.skippedInvalidEntryCount(), "all invalid enchantment IDs counted as skipped");
+        check(vpBad.getResource(true, "..", "enchantment/foo.json") == null, "dot-dot namespace rejected");
+        check(vpBad.getResource(true, "ember", "enchantment/../evil.json") == null, "traversal path rejected");
+
+        // 6. Malformed MCNT enchantment table (bad stride) fails closed without crashing mount.
+        byte[] badStrideMcnt = buildMcntWithEnchantments(scorching);
+        Xxh64.putLe32(badStrideMcnt, ProxyEntityFactory.MCNT_HEADER_BYTES + ProxyEntityFactory.TBL_ENCHANTMENT * 16 + 8, 44);
+        VirtualPackV2 vpMalformed = new VirtualPackV2(HostAbi.MC_1_21_1);
+        vpMalformed.mountClotImage(0, buildMcntOnlyClotImage(badStrideMcnt), true);
+        checkEq(Collections.emptySet(), vpMalformed.getNamespaces(true), "malformed MCNT enchantment table ignored cleanly");
+        check(vpMalformed.getResource(true, "ember", "enchantment/scorching.json") == null, "malformed MCNT produces no synthesized enchantment");
     }
 
     private static byte[] buildMinimalMcnt(String... itemIds) {

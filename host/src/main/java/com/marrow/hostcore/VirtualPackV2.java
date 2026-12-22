@@ -518,15 +518,16 @@ public final class VirtualPackV2 {
      * {@code data/forge/**}, {@code data/c/data_maps/**}, {@code data/<ns>/neoforge/**},
      * {@code data/<ns>/forge/**}), ALL non-{@code minecraft:} entries inside any vanilla
      * {@code RegistryDataLoader} directory (such as {@code damage_type/**}, {@code worldgen/**},
-     * {@code dimension/**}, {@code dimension_type/**}, {@code enchantment/**}, {@code trim_*},
-     * {@code painting_variant/**}, {@code wolf_variant/**}, {@code jukebox_song/**},
-     * {@code banner_pattern/**}, {@code chat_type/**}) because any non-{@code minecraft:} entry in
-     * vanilla dynamic registries marks the world {@code Lifecycle.experimental()} and opens
-     * {@code BackupConfirmScreen}, plus any {@code minecraft:} {@code RegistryDataLoader} JSON
-     * that is malformed UTF-8/JSON or references a non-{@code minecraft:} codec/serializer type
-     * (or custom enchantment effect/predicate component key). Standard {@code tags},
-     * {@code loot_table}, {@code recipe}, {@code advancement}, and {@code marrow_recipe} entries
-     * return {@code true}.
+     * {@code dimension/**}, {@code dimension_type/**}, {@code enchantment_provider/**},
+     * {@code trim_*}, {@code painting_variant/**}, {@code wolf_variant/**}, {@code jukebox_song/**},
+     * {@code banner_pattern/**}, {@code chat_type/**}) because non-{@code minecraft:} entries in
+     * those vanilla dynamic registries mark the world {@code Lifecycle.experimental()} and open
+     * {@code BackupConfirmScreen}. Data-driven {@code enchantment/*.json} entries (in non-loader
+     * namespaces) are permitted when they are valid JSON objects containing only vanilla
+     * codecs/effect keys and no {@code neoforge:}/{@code forge:} keys, plus any {@code minecraft:}
+     * {@code RegistryDataLoader} JSON that is valid UTF-8/JSON without non-{@code minecraft:}
+     * codec/serializer types. Standard {@code tags}, {@code loot_table}, {@code recipe},
+     * {@code advancement}, and {@code marrow_recipe} entries return {@code true}.
      */
     public static boolean isSafeVanillaServerData(String path, byte[] bytes) {
         if (path == null || path.isEmpty()) {
@@ -541,7 +542,7 @@ public final class VirtualPackV2 {
         }
         String ns = path.substring(PFX_DATA.length(), sep);
         String rel = path.substring(sep + 1);
-        if (isUnconditionallyExcludedServerData(ns, rel) || isNonMinecraftRegistryData(ns, rel)) {
+        if (isUnconditionallyExcludedServerData(ns, rel) || isNonMinecraftRegistryData(ns, rel, true)) {
             return false;
         }
         if (isRegistryDataLoaderPath(rel)) {
@@ -632,15 +633,18 @@ public final class VirtualPackV2 {
         }
         SectionSpan vfsSpan = sectionSpan(clotBytes, total, SECT_ASSET_VFS);
         SectionSpan arenaSpan = sectionSpan(clotBytes, total, SECT_DATA_ARENA);
-        Set<String> contentItems = readContentItemIdsFromBytes(clotBytes, total);
+        byte[] mcnt = readMcntFromBytes(clotBytes, total);
+        Set<String> contentItems = extractContentItemIds(mcnt);
+        ProxyEntityFactory.EnchantmentDef[] contentEnchantments =
+            isModernMcVersion(mcVersion) ? extractContentEnchantments(mcnt) : null;
         if (vfsSpan == null) {
-            installSlot(slot, new ByteArraySlot(EMPTY_BYTES, EMPTY_BYTES, 0, contentItems));
+            installSlot(slot, new ByteArraySlot(EMPTY_BYTES, EMPTY_BYTES, 0, contentItems, contentEnchantments));
             return;
         }
         validateVfsAndArenaSpans(vfsSpan, arenaSpan);
         byte[] vfs = Arrays.copyOfRange(clotBytes, (int) vfsSpan.offset, (int) (vfsSpan.offset + vfsSpan.byteLen));
         byte[] arena = Arrays.copyOfRange(clotBytes, (int) arenaSpan.offset, (int) (arenaSpan.offset + arenaSpan.byteLen));
-        Slot mounted = new ByteArraySlot(vfs, arena, (int) vfsSpan.elemCount, contentItems);
+        Slot mounted = new ByteArraySlot(vfs, arena, (int) vfsSpan.elemCount, contentItems, contentEnchantments);
         mounted.verifySortedHashes();
         installSlot(slot, mounted);
     }
@@ -682,15 +686,18 @@ public final class VirtualPackV2 {
 
             SectionSpan vfsSpan = sectionSpan(hdr, total, SECT_ASSET_VFS);
             SectionSpan arenaSpan = sectionSpan(hdr, total, SECT_DATA_ARENA);
-            Set<String> contentItems = readContentItemIdsFromFile(raf, hdr, total);
+            byte[] mcnt = readMcntFromFile(raf, hdr, total);
+            Set<String> contentItems = extractContentItemIds(mcnt);
+            ProxyEntityFactory.EnchantmentDef[] contentEnchantments =
+                isModernMcVersion(mcVersion) ? extractContentEnchantments(mcnt) : null;
             if (vfsSpan == null) {
-                installSlot(slot, new ByteArraySlot(EMPTY_BYTES, EMPTY_BYTES, 0, contentItems));
+                installSlot(slot, new ByteArraySlot(EMPTY_BYTES, EMPTY_BYTES, 0, contentItems, contentEnchantments));
                 return;
             }
             validateVfsAndArenaSpans(vfsSpan, arenaSpan);
             byte[] vfs = readFullyAt(raf, vfsSpan.offset, (int) vfsSpan.byteLen);
             byte[] arena = readFullyAt(raf, arenaSpan.offset, (int) arenaSpan.byteLen);
-            Slot mounted = new ByteArraySlot(vfs, arena, (int) vfsSpan.elemCount, contentItems);
+            Slot mounted = new ByteArraySlot(vfs, arena, (int) vfsSpan.elemCount, contentItems, contentEnchantments);
             mounted.verifySortedHashes();
             installSlot(slot, mounted);
         }
@@ -808,9 +815,22 @@ public final class VirtualPackV2 {
         Slot[] snap;
         PublishedSlots pub = null;
         if (isServerData) {
-            snap = resolveSlotsForRead(true, namespace, path, primaryKey);
-            if (snap == null) {
+            if (isUnconditionallyExcludedServerData(namespace, path)
+                || isNonMinecraftRegistryData(namespace, path, isModernMcVersion(mcVersion))) {
                 return null;
+            }
+            if (isRegistryDataLoaderPath(path) || classifyServerDataEntry(namespace, path) != SD_KIND_NONE) {
+                IndexSnapshot idx = ensureIndex();
+                byte[] synth = idx.synthesizedServerData.get(primaryKey);
+                if (synth != null) {
+                    return synth.clone();
+                }
+                if (idx.excludedServerKeys.contains(primaryKey)) {
+                    return null;
+                }
+                snap = idx.slots;
+            } else {
+                snap = slotsSnapshot;
             }
         } else {
             pub = publishedSlots;
@@ -914,9 +934,21 @@ public final class VirtualPackV2 {
         Slot[] snap;
         PublishedSlots pub = null;
         if (isServerData) {
-            snap = resolveSlotsForRead(true, namespace, path, primaryKey);
-            if (snap == null) {
+            if (isUnconditionallyExcludedServerData(namespace, path)
+                || isNonMinecraftRegistryData(namespace, path, isModernMcVersion(mcVersion))) {
                 return false;
+            }
+            if (isRegistryDataLoaderPath(path) || classifyServerDataEntry(namespace, path) != SD_KIND_NONE) {
+                IndexSnapshot idx = ensureIndex();
+                if (idx.synthesizedServerData.containsKey(primaryKey)) {
+                    return true;
+                }
+                if (idx.excludedServerKeys.contains(primaryKey)) {
+                    return false;
+                }
+                snap = idx.slots;
+            } else {
+                snap = slotsSnapshot;
             }
         } else {
             pub = publishedSlots;
@@ -1088,12 +1120,15 @@ public final class VirtualPackV2 {
         for (int i = 0; i < matches.size(); i++) {
             String rel = matches.get(i);
             byte[] data;
-            if (!isServerData && idx.mergedBlocksAtlas != null
+            if (isServerData) {
+                byte[] synth = idx.synthesizedServerData.get(dirPrefix + rel);
+                data = synth != null ? synth.clone() : lookupCanonicalAcrossSlots(snap, dirPrefix, colonPrefix, rel);
+            } else if (idx.mergedBlocksAtlas != null
                 && NS_MINECRAFT.equals(namespace) && PATH_ATLAS_BLOCKS.equals(rel)) {
                 data = idx.mergedBlocksAtlas.clone();
             } else {
                 data = lookupCanonicalAcrossSlots(snap, dirPrefix, colonPrefix, rel);
-                if (data != null && !isServerData) {
+                if (data != null) {
                     data = maybeNormalizeClientModel(pub, mcVersion, namespace, rel, data);
                 }
             }
@@ -1120,26 +1155,13 @@ public final class VirtualPackV2 {
 
     /**
      * Returns the number of unique {@code SERVER_DATA} entries deferred to native Marrow hooks
-     * (loader-only namespaces/paths, non-{@code minecraft:} {@code RegistryDataLoader} entries,
-     * custom-codec {@code minecraft:} {@code RegistryDataLoader} JSONs, and
+     * (loader-only namespaces/paths, non-{@code minecraft:} {@code RegistryDataLoader} entries
+     * other than vanilla-compatible {@code enchantment/*.json}, custom-codec
+     * {@code RegistryDataLoader} JSONs, and
      * {@code placed_feature} JSONs referencing excluded {@code configured_feature} entries).
      */
     public int deferredServerDataCount() {
         return ensureIndex().deferredServerDataEntries;
-    }
-
-    private Slot[] resolveSlotsForRead(boolean isServerData, String namespace, String path, String primaryKey) {
-        if (!isServerData) {
-            return slotsSnapshot;
-        }
-        if (isUnconditionallyExcludedServerData(namespace, path) || isNonMinecraftRegistryData(namespace, path)) {
-            return null;
-        }
-        if (!isRegistryDataLoaderPath(path) && classifyServerDataEntry(namespace, path) == SD_KIND_NONE) {
-            return slotsSnapshot;
-        }
-        IndexSnapshot idx = ensureIndex();
-        return idx.excludedServerKeys.contains(primaryKey) ? null : idx.slots;
     }
 
     private void installSlot(int slot, Slot mounted) {
@@ -1191,6 +1213,7 @@ public final class VirtualPackV2 {
             int deferredRecipe = 0;
             int deferredAdvancement = 0;
             int deferredLoot = 0;
+            boolean allowCustomEnchantments = isModernMcVersion(mcVersion);
             Set<String> knownItemIds = null;
             Set<String> knownItemNamespaces = null;
             for (int si = 0; si < MAX_SLOTS; si++) {
@@ -1271,7 +1294,7 @@ public final class VirtualPackV2 {
                             }
                             continue;
                         }
-                        if (isNonMinecraftRegistryData(ns, rel)) {
+                        if (isNonMinecraftRegistryData(ns, rel, allowCustomEnchantments)) {
                             if (excludedServerKeys.add(key)) {
                                 deferredRegistry++;
                                 String cfgId = extractRegistryId(ns, rel, PFX_WG_CONFIGURED);
@@ -1405,6 +1428,70 @@ public final class VirtualPackV2 {
                 }
             }
 
+            Map<String, byte[]> synthesizedServerData = null;
+            if (allowCustomEnchantments) {
+                for (int si = 0; si < MAX_SLOTS; si++) {
+                    Slot s = snap[si];
+                    if (s == null || s.contentEnchantments == null) {
+                        continue;
+                    }
+                    ProxyEntityFactory.EnchantmentDef[] defs = s.contentEnchantments;
+                    for (int i = 0; i < defs.length; i++) {
+                        ProxyEntityFactory.EnchantmentDef def = defs[i];
+                        if (def == null) {
+                            continue;
+                        }
+                        String id = def.id;
+                        if (id == null || id.length() > MAX_PATH_BYTES) {
+                            skipped++;
+                            continue;
+                        }
+                        String fullKey;
+                        try {
+                            fullKey = ProxyEntityFactory.enchantmentResourcePath(id);
+                        } catch (IllegalArgumentException e) {
+                            skipped++;
+                            continue;
+                        }
+                        if (fullKey.length() > MAX_PATH_BYTES) {
+                            skipped++;
+                            continue;
+                        }
+                        int colon = id.indexOf(':');
+                        String ns = id.substring(0, colon);
+                        String path = id.substring(colon + 1);
+                        String rel = fullKey.substring(PFX_DATA.length() + ns.length() + 1);
+                        if (!isSafeNamespace(ns) || !isSafePath(path) || !isSafePath(rel) || !isSafeResourceRef(id)) {
+                            skipped++;
+                            continue;
+                        }
+                        if (NS_MINECRAFT.equals(ns) || isExcludedServerNamespace(ns)
+                            || isUnconditionallyExcludedServerData(ns, rel)) {
+                            continue;
+                        }
+                        TreeSet<String> existingRels = serverMap.get(ns);
+                        if (existingRels != null && existingRels.contains(rel)) {
+                            continue;
+                        }
+                        if (synthesizedServerData != null && synthesizedServerData.containsKey(fullKey)) {
+                            continue;
+                        }
+                        byte[] jsonBytes;
+                        try {
+                            jsonBytes = utf8(ProxyEntityFactory.synthesizeEnchantmentJson(def, mcVersion, id));
+                        } catch (IllegalArgumentException e) {
+                            skipped++;
+                            continue;
+                        }
+                        if (synthesizedServerData == null) {
+                            synthesizedServerData = new HashMap<String, byte[]>();
+                        }
+                        synthesizedServerData.put(fullKey, jsonBytes);
+                        addPath(serverMap, ns, rel);
+                    }
+                }
+            }
+
             serverNs.addAll(serverMap.keySet());
             int deferredTotal = deferredLoader + deferredRegistry + deferredCodec + deferredTransitive
                 + deferredRecipe + deferredAdvancement + deferredLoot;
@@ -1459,6 +1546,9 @@ public final class VirtualPackV2 {
                 excludedServerKeys.isEmpty()
                     ? Collections.<String>emptySet()
                     : Collections.unmodifiableSet(excludedServerKeys),
+                synthesizedServerData == null
+                    ? Collections.<String, byte[]>emptyMap()
+                    : Collections.unmodifiableMap(synthesizedServerData),
                 skipped,
                 deferredTotal,
                 mergedBlocksAtlas
@@ -1758,31 +1848,77 @@ public final class VirtualPackV2 {
         return REGISTRY_DATA_DIRS.contains(dir) || dir.startsWith(PFX_TRIM);
     }
 
-    private static boolean isNonMinecraftRegistryData(String namespace, String rel) {
-        return !NS_MINECRAFT.equals(namespace) && isRegistryDataLoaderDir(rel);
+    private static boolean isModernMcVersion(int mcVersion) {
+        return mcVersion == HostAbi.MC_1_21_1 || mcVersion == HostAbi.MC_26_1_2;
+    }
+
+    private static boolean isEnchantmentJsonPath(String rel) {
+        if (rel == null || !rel.startsWith(PFX_ENCHANTMENT) || !rel.endsWith(SFX_JSON)) {
+            return false;
+        }
+        int stemLen = rel.length() - PFX_ENCHANTMENT.length() - SFX_JSON.length();
+        return stemLen > 0 && rel.charAt(PFX_ENCHANTMENT.length() + stemLen - 1) != '/';
+    }
+
+    private static boolean isNonMinecraftRegistryData(
+        String namespace,
+        String rel,
+        boolean allowCustomEnchantments
+    ) {
+        if (NS_MINECRAFT.equals(namespace) || !isRegistryDataLoaderDir(rel)) {
+            return false;
+        }
+        return !(allowCustomEnchantments && isEnchantmentJsonPath(rel));
     }
 
     private static boolean isRegistryDataLoaderPath(String rel) {
         return rel != null && rel.endsWith(SFX_JSON) && isRegistryDataLoaderDir(rel);
     }
 
-    private static Set<String> readContentItemIdsFromBytes(byte[] clotBytes, long total) {
+    private static byte[] readMcntFromBytes(byte[] clotBytes, long total) {
         SectionSpan span = sectionSpan(clotBytes, total, HostCoreRuntime.SECT_CONTENT_DEFS);
         if (span == null || span.byteLen < ItemDef88.MCNT_HEADER_AND_DIR_BYTES || span.byteLen > MAX_SECTION_BYTES) {
             return null;
         }
-        byte[] mcnt = Arrays.copyOfRange(clotBytes, (int) span.offset, (int) (span.offset + span.byteLen));
-        return extractContentItemIds(mcnt);
+        return Arrays.copyOfRange(clotBytes, (int) span.offset, (int) (span.offset + span.byteLen));
     }
 
-    private static Set<String> readContentItemIdsFromFile(RandomAccessFile raf, byte[] hdr, long total)
+    private static byte[] readMcntFromFile(RandomAccessFile raf, byte[] hdr, long total)
         throws IOException {
         SectionSpan span = sectionSpan(hdr, total, HostCoreRuntime.SECT_CONTENT_DEFS);
         if (span == null || span.byteLen < ItemDef88.MCNT_HEADER_AND_DIR_BYTES || span.byteLen > MAX_SECTION_BYTES) {
             return null;
         }
-        byte[] mcnt = readFullyAt(raf, span.offset, (int) span.byteLen);
-        return extractContentItemIds(mcnt);
+        return readFullyAt(raf, span.offset, (int) span.byteLen);
+    }
+
+    private static ProxyEntityFactory.EnchantmentDef[] extractContentEnchantments(byte[] mcnt) {
+        if (mcnt == null || mcnt.length < ProxyEntityFactory.MCNT_HEADER_AND_DIR_BYTES) {
+            return null;
+        }
+        if (Xxh64.le32(mcnt, 0) != ProxyEntityFactory.MCNT_MAGIC) {
+            return null;
+        }
+        int dirBase = ProxyEntityFactory.MCNT_HEADER_BYTES
+            + ProxyEntityFactory.TBL_ENCHANTMENT * ProxyEntityFactory.MCNT_DIR_ENTRY_BYTES;
+        if (Xxh64.le32(mcnt, dirBase) == 0
+            && Xxh64.le32(mcnt, dirBase + 4) == 0
+            && Xxh64.le32(mcnt, dirBase + 8) == 0) {
+            return null;
+        }
+        ProxyEntityFactory.EnchantmentDef[] defs;
+        try {
+            defs = ProxyEntityFactory.parseEnchantments(mcnt);
+        } catch (IllegalArgumentException e) {
+            PrintStream out = System.out;
+            if (out != null) {
+                out.println(
+                    "[Marrow] [WARN] VirtualPackV2: ignoring malformed MCNT enchantment table: " + e.getMessage()
+                );
+            }
+            return null;
+        }
+        return defs.length == 0 ? null : defs;
     }
 
     private static Set<String> extractContentItemIds(byte[] mcnt) {
@@ -2415,6 +2551,10 @@ public final class VirtualPackV2 {
                 out.invalid = true;
                 return;
             }
+            if (checkEnchantmentMaps && s.charAt(pos) != '{') {
+                out.invalid = true;
+                return;
+            }
             parseValue(null, 0);
             if (out.invalid || out.hasCustomCodec) {
                 return;
@@ -2481,7 +2621,8 @@ public final class VirtualPackV2 {
                     out.invalid = true;
                     return;
                 }
-                if (inspectMapKeys && isNonMinecraftNamespaced(key)) {
+                if ((checkEnchantmentMaps && isLoaderPrefixedKey(key))
+                    || (inspectMapKeys && isNonMinecraftNamespaced(key))) {
                     out.hasCustomCodec = true;
                     return;
                 }
@@ -6548,6 +6689,7 @@ public final class VirtualPackV2 {
         final Map<String, String[]> clientPaths;
         final Map<String, String[]> serverPaths;
         final Set<String> excludedServerKeys;
+        final Map<String, byte[]> synthesizedServerData;
         final int skippedInvalidEntries;
         final int deferredServerDataEntries;
         final byte[] mergedBlocksAtlas;
@@ -6559,6 +6701,7 @@ public final class VirtualPackV2 {
             Map<String, String[]> clientPaths,
             Map<String, String[]> serverPaths,
             Set<String> excludedServerKeys,
+            Map<String, byte[]> synthesizedServerData,
             int skippedInvalidEntries,
             int deferredServerDataEntries,
             byte[] mergedBlocksAtlas
@@ -6570,6 +6713,7 @@ public final class VirtualPackV2 {
             this.clientPaths = clientPaths;
             this.serverPaths = serverPaths;
             this.excludedServerKeys = excludedServerKeys;
+            this.synthesizedServerData = synthesizedServerData;
             this.skippedInvalidEntries = skippedInvalidEntries;
             this.deferredServerDataEntries = deferredServerDataEntries;
             this.mergedBlocksAtlas = mergedBlocksAtlas;
@@ -6589,8 +6733,13 @@ public final class VirtualPackV2 {
         final long dataOffBase;
         final long dataLenBase;
         final Set<String> contentItemIds;
+        final ProxyEntityFactory.EnchantmentDef[] contentEnchantments;
 
-        Slot(int count, Set<String> contentItemIds) {
+        Slot(
+            int count,
+            Set<String> contentItemIds,
+            ProxyEntityFactory.EnchantmentDef[] contentEnchantments
+        ) {
             this.count = count;
             long n = count;
             this.pathOffBase = 8L * n;
@@ -6598,6 +6747,7 @@ public final class VirtualPackV2 {
             this.dataOffBase = 16L * n;
             this.dataLenBase = 24L * n;
             this.contentItemIds = contentItemIds;
+            this.contentEnchantments = contentEnchantments;
         }
 
         abstract long hashAt(int idx);
@@ -6694,11 +6844,17 @@ public final class VirtualPackV2 {
         private final byte[] arena;
 
         ByteArraySlot(byte[] vfs, byte[] arena, int count) {
-            this(vfs, arena, count, null);
+            this(vfs, arena, count, null, null);
         }
 
-        ByteArraySlot(byte[] vfs, byte[] arena, int count, Set<String> contentItemIds) {
-            super(count, contentItemIds);
+        ByteArraySlot(
+            byte[] vfs,
+            byte[] arena,
+            int count,
+            Set<String> contentItemIds,
+            ProxyEntityFactory.EnchantmentDef[] contentEnchantments
+        ) {
+            super(count, contentItemIds, contentEnchantments);
             this.vfs = vfs;
             this.arena = arena;
         }
@@ -6758,7 +6914,7 @@ public final class VirtualPackV2 {
         private final OffHeapRegion arena;
 
         OffHeapSlot(OffHeapRegion vfs, OffHeapRegion arena, int count) {
-            super(count, null);
+            super(count, null, null);
             this.vfs = vfs;
             this.arena = arena;
         }
