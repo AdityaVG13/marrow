@@ -3,10 +3,13 @@ namespace runtime
 // Persistent runtime state, C11 handle-slot externs, raw ring/clot readers,
 // and `marrow.bcfg` config persistence for the fused `marrow` native library.
 
-/// Number of built-in first-party mods statically fused into `marrow`.
-pub const BUILTIN_MOD_COUNT: u32 = 5u32
+/// Number of built-in first-party mods statically fused into `marrow` (slots `0..4` active, slot `5` opt-in `ember`).
+pub const BUILTIN_MOD_COUNT: u32 = 6u32
 
-/// Maximum number of runtime mod slots (built-in `0..4` plus dynamic overrides).
+/// Slot index of the opt-in built-in `examples/ember` showcase mod.
+pub const EMBER_MOD_SLOT: u32 = 5u32
+
+/// Maximum number of runtime mod slots (built-in `0..5` plus dynamic overrides).
 pub const MAX_MOD_SLOTS: u32 = 256u32
 
 /// Maximum `.clot` byte length verified in memory during `marrow_mmap_clot` (`128 MiB`).
@@ -25,6 +28,12 @@ priv const CLOT_DIR_ENTRY_BYTES: u64 = 16u64
 priv const CLOT_ALIGN_SHIFT: u64 = 6u64
 priv const CLOT_ASSET_STRIDE: u64 = 32u64
 priv const CLOT_PATCH_STRIDE: u64 = 28u64
+
+priv const CLOT_MMDL_MAGIC: u32 = 0x4C444D4Du32
+priv const CLOT_MMDL_HEADER_BYTES: u64 = 16u64
+priv const CLOT_MMDL_ENTRY_BYTES: u64 = 24u64
+priv const CLOT_BAKED_QUAD_BYTES: u64 = 32u64
+priv const CLOT_MMDL_MAX_ENTRIES: u64 = 65536u64
 
 priv const MAX_MMAP_SLOTS: u32 = 16u32
 
@@ -189,6 +198,46 @@ pub struct HostBridge {
     pub cached_clot_len: u64
 }
 
+/// Active in-memory `.mvid` (`MVID1`) lossless stream accumulator flushed atomically on stop.
+pub struct MvidRecorder {
+    /// `true` while an `.mvid` recording buffer is open and awaiting finalization.
+    pub active: bool
+    /// Configured output path (empty when recording solely in memory).
+    pub out_path: str
+    /// `video.RecordSession.started_at_ns` latched at open to detect restarts.
+    pub session_started_ns: u64
+    /// Latched frame width in pixels.
+    pub width: u32
+    /// Latched frame height in pixels.
+    pub height: u32
+    /// Latched nominal frame rate in frames per second.
+    pub fps: u32
+    /// Latched `video.MVID_FLAG_*` header bitmask.
+    pub flags: u32
+    /// Number of encoded frames appended after the 32-byte `MVID1` header.
+    pub frame_count: u32
+    /// Accumulated stream bytes (`32 B` header plus framed RLE records).
+    pub buf: std.bytes.Bytes
+    /// Reusable RGBA8 readback scratch buffer (`width * height * 4` bytes).
+    pub scratch_rgba: Vec<u8>
+}
+
+/// Constructs an idle, empty `MvidRecorder`.
+pub fn MvidRecorder.new() -> MvidRecorder {
+    MvidRecorder {
+        active: false,
+        out_path: "",
+        session_started_ns: 0u64,
+        width: 0u32,
+        height: 0u32,
+        fps: 0u32,
+        flags: 0u32,
+        frame_count: 0u32,
+        buf: std.bytes.Bytes.new(),
+        scratch_rgba: Vec.new<u8>(),
+    }
+}
+
 /// Core singleton runtime state persisted across C ABI calls via `std.hot`.
 pub struct RuntimeCore {
     /// `true` after `marrow_init` succeeds and before `marrow_shutdown`.
@@ -259,11 +308,29 @@ pub struct RuntimeCore {
     pub last_error: str
     /// Active GPU rendering pipeline.
     pub gpu: gpu.GpuPipeline
+    /// Depth-occluded additive 3D beam renderer flushed on `HOOK_WORLD_RENDER_INSTANCED`.
+    pub beams: gpu.BeamRenderer
+    /// Depth-occluded alpha-blended 3D wireframe renderer flushed on `HOOK_WORLD_RENDER_INSTANCED`.
+    pub beams_alpha: gpu.BeamRenderer
+    /// Active lossless `.mvid` (`MVID1`) video recorder accumulator.
+    pub mvid: MvidRecorder
+    /// Whether the opt-in built-in `ember` showcase mod (slot 5) is enabled.
+    pub ember_enabled: bool
+    /// Monotonic client tick counter advanced once per `HOOK_CLIENT_TICK`.
+    pub client_tick: u64
+    /// `true` while `bot.BotController` owns virtual inputs (or needs one release tick).
+    pub bot_driving: bool
+    /// Hotbar key code currently held by `bot.BotController`, or `0` when none.
+    pub bot_hotbar_key: u32
+    /// Previous tick `HF_TARGET_BLOCK_ID` for falling-edge dig completion detection.
+    pub prev_target_block_id: u32
+    /// Monotonic nanosecond timestamp captured at `HOOK_FRAME_BEGIN` (`0` when unset).
+    pub frame_begin_ns: u64
     /// Active loopback agent control server.
     pub agent: agent.AgentServer
 }
 
-/// Container holding the five statically fused first-party mod states.
+/// Container holding the statically fused first-party mod states (including opt-in `ember`).
 pub struct BuiltinMods {
     /// Slot 0: Bloodstream shader loader and drawer.
     pub bloodstream: bloodstream.BloodstreamState
@@ -275,6 +342,10 @@ pub struct BuiltinMods {
     pub probe: probe.ProbeState
     /// Slot 4: Siphon SoA factory simulation and worldgen.
     pub siphon: siphon.SiphonState
+    /// Slot 5: Opt-in Ember tutorial and showcase mod.
+    pub ember: ember.EmberState
+    /// `true` once `ember.on_init` has executed during the current runtime session.
+    pub ember_inited: bool
 }
 
 /// Constructs an empty `wire.HostFrame`.
@@ -342,6 +413,19 @@ pub fn default_mod_metas() -> Vec<ModMeta> {
             | wire.HOOK_NET_S2C,
         traps: 0u32,
         enabled: true,
+        quarantined: false,
+        last_us: 0u32,
+    })
+    out.push(ModMeta {
+        slot: EMBER_MOD_SLOT,
+        id: "ember",
+        caps_mask: manifest.CAP_MACHINE | manifest.CAP_RENDER | manifest.CAP_HUD | manifest.CAP_INPUT | manifest.CAP_GEN,
+        hooks_mask: wire.HOOK_INIT
+            | wire.HOOK_SERVER_TICK
+            | wire.HOOK_CLIENT_TICK
+            | wire.HOOK_HUD_2D,
+        traps: 0u32,
+        enabled: false,
         quarantined: false,
         last_us: 0u32,
     })
@@ -447,11 +531,20 @@ pub fn RuntimeCore.new() -> RuntimeCore needs { sys.SysC } {
         init_knobs: Vec.new<(str, f32)>(),
         last_error: "",
         gpu: offline_gpu(),
+        beams: gpu.BeamRenderer.new(),
+        beams_alpha: gpu.BeamRenderer.new(),
+        mvid: MvidRecorder.new(),
+        ember_enabled: false,
+        client_tick: 0u64,
+        bot_driving: false,
+        bot_hotbar_key: 0u32,
+        prev_target_block_id: 0u32,
+        frame_begin_ns: 0u64,
         agent: agent.new_offline("", "26.1.2", "", 0u32),
     }
 }
 
-/// Constructs default state for all five built-in first-party mods.
+/// Constructs default state for all built-in first-party mods (including opt-in `ember`).
 pub fn BuiltinMods.new() -> BuiltinMods {
     BuiltinMods {
         bloodstream: bloodstream.BloodstreamState.new(),
@@ -459,6 +552,8 @@ pub fn BuiltinMods.new() -> BuiltinMods {
         optic: optic.OpticState.new(),
         probe: probe.ProbeState.new(),
         siphon: siphon.SiphonState.new(16u32),
+        ember: ember.EmberState.new(),
+        ember_inited: false,
     }
 }
 
@@ -593,6 +688,19 @@ pub fn raw_write_u64(addr: u64, v: u64) needs { sys.SysC } {
     let tmp: [u8; 8] = [0u8; 8]
     std.bytes.store_u64_le_slice(mut tmp, 0u64, v)
     sys.SysC.msys_mem_write(addr, tmp)
+}
+
+/// Writes a single byte `v` to raw address `addr`.
+pub fn raw_write_u8(addr: u64, v: u8) needs { sys.SysC } {
+    let tmp: [u8; 1] = [v]
+    sys.SysC.msys_mem_write(addr, tmp)
+}
+
+/// Reads a little-endian `u16` from raw address `addr`.
+pub fn raw_read_u16(addr: u64) -> u16 needs { sys.SysC } {
+    let tmp: [u8; 2] = [0u8; 2]
+    sys.SysC.msys_mem_copy(addr, mut tmp)
+    std.bytes.load_u16_le(tmp, 0u64)
 }
 
 /// Reads a little-endian `u32` from raw address `addr`.
@@ -836,6 +944,142 @@ pub fn clot_locate_asset(clot_addr: u64, clot_len: u64, path_hash: u64) -> Optio
         return .None
     }
     .Some((clot_addr + arena_off + data_off, data_len))
+}
+
+priv fn asset_path_namespace(path: str) -> str {
+    let raw: [u8] = path
+    if path.starts_with("assets/") && raw.len() > 7u64 {
+        let i: u64 = 7u64
+        while i < raw.len() && raw[i] != '/' {
+            i += 1u64
+        }
+        if i > 7u64 {
+            return path[7u64..i].clone()
+        }
+    } else if path.starts_with("data/") && raw.len() > 5u64 {
+        let i: u64 = 5u64
+        while i < raw.len() && raw[i] != '/' {
+            i += 1u64
+        }
+        if i > 5u64 {
+            return path[5u64..i].clone()
+        }
+    } else {
+        let i: u64 = 0u64
+        while i < raw.len() && raw[i] != ':' {
+            i += 1u64
+        }
+        if i > 0u64 && i < raw.len() {
+            return path[0u64..i].clone()
+        }
+    }
+    ""
+}
+
+/// Builds the lexicographically sorted, NUL-delimited UTF-8 asset path index from
+/// `mmap`'d `.clot` `SECT_ASSET_VFS` (matching `VirtualPack.java`).
+/// When `ns_hash != 0`, keeps only entries whose namespace has `xxh64(ns, 0) == ns_hash`.
+pub fn clot_build_asset_list(clot_addr: u64, clot_len: u64, ns_hash: u64) -> Vec<u8> needs { sys.SysC } {
+    let (sec_off, n, sec_len) = match clot_section_bounds(clot_addr, clot_len, pack.SECT_ASSET_VFS) {
+        .Some(v) => v,
+        .None => return Vec.new<u8>(),
+    }
+    if n == 0u64 || n > sec_len / CLOT_ASSET_STRIDE {
+        return Vec.new<u8>()
+    }
+    let (arena_off, _an, arena_len) = match clot_section_bounds(clot_addr, clot_len, pack.SECT_DATA_ARENA) {
+        .Some(v) => v,
+        .None => return Vec.new<u8>(),
+    }
+    let sec_addr: u64 = clot_addr + sec_off
+    let arena_addr: u64 = clot_addr + arena_off
+    let paths: Vec<str> = Vec.with_capacity<str>(if n < 256u64 { n } else { 256u64 })
+    let total_bytes: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let path_off: u64 = raw_read_u32(sec_addr + 8u64 * n + i * 4u64).to_u64()
+        let path_len: u64 = raw_read_u32(sec_addr + 12u64 * n + i * 4u64).to_u64()
+        if path_len > 0u64 && path_len <= MAX_ABI_STR_BYTES && path_off <= arena_len && path_len <= arena_len - path_off {
+            let pbuf: Vec<u8> = Vec.filled<u8>(path_len, 0u8)
+            sys.SysC.msys_mem_copy(arena_addr + path_off, mut pbuf.view_of_mut())
+            let pstr: str = bytes_to_str(pbuf.view_of())
+            if pstr.len() > 0u64 {
+                let keep: bool = if ns_hash == 0u64 {
+                    true
+                } else {
+                    let ns: str = asset_path_namespace(pstr)
+                    ns.len() > 0u64 && std.hash.xxh64(ns, 0u64) == ns_hash
+                }
+                if keep {
+                    total_bytes += pstr.len() + 1u64
+                    paths.push(move pstr)
+                }
+            }
+        }
+        i += 1u64
+    }
+    if paths.len() == 0u64 {
+        return Vec.new<u8>()
+    }
+    std.slice.sort<str>(mut paths.view_of_mut())
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total_bytes)
+    let j: u64 = 0u64
+    while j < paths.len() {
+        if j > 0u64 {
+            out.push_byte(0u8)
+        }
+        out.push_str(paths[j])
+        j += 1u64
+    }
+    out.into_vec()
+}
+
+/// Resolves pre-flattened static `BakedQuad` (`32 B`) bytes keyed by `model_key`
+/// (`(def_id << 16) | variant`) inside `mmap`'d `.clot` `SECT_MODELS_PACK` (`"MMDL"` v1).
+pub fn clot_locate_model_quads(clot_addr: u64, clot_len: u64, model_key: u64) -> Option<(u64, u64)> needs { sys.SysC } {
+    let (sec_off, _elem, sec_len) = match clot_section_bounds(clot_addr, clot_len, pack.SECT_MODELS_PACK) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if sec_len < CLOT_MMDL_HEADER_BYTES {
+        return .None
+    }
+    let base: u64 = clot_addr + sec_off
+    let magic: u32 = raw_read_u32(base)
+    let ver: u32 = raw_read_u32(base + 4u64)
+    if magic != CLOT_MMDL_MAGIC || ver != 1u32 {
+        return .None
+    }
+    let count: u64 = raw_read_u32(base + 8u64).to_u64()
+    if count == 0u64 || count > CLOT_MMDL_MAX_ENTRIES {
+        return .None
+    }
+    let entries_bytes: u64 = count * CLOT_MMDL_ENTRY_BYTES
+    if entries_bytes > sec_len - CLOT_MMDL_HEADER_BYTES {
+        return .None
+    }
+    let raw_quads_off: u64 = raw_read_u32(base + 12u64).to_u64()
+    let quads_base: u64 = if raw_quads_off == 0u64 { CLOT_MMDL_HEADER_BYTES + entries_bytes } else { raw_quads_off }
+    if quads_base > sec_len {
+        return .None
+    }
+    let entries_addr: u64 = base + CLOT_MMDL_HEADER_BYTES
+    let i: u64 = 0u64
+    while i < count {
+        let e: u64 = entries_addr + i * CLOT_MMDL_ENTRY_BYTES
+        if raw_read_u64(e) == model_key {
+            let quad_off: u64 = raw_read_u32(e + 8u64).to_u64()
+            let quad_count: u64 = raw_read_u16(e + 16u64).to_u64()
+            let byte_off: u64 = quads_base + quad_off * CLOT_BAKED_QUAD_BYTES
+            let byte_len: u64 = quad_count * CLOT_BAKED_QUAD_BYTES
+            if byte_len == 0u64 || byte_off > sec_len || byte_len > sec_len - byte_off {
+                return .None
+            }
+            return .Some((base + byte_off, byte_len))
+        }
+        i += 1u64
+    }
+    .None
 }
 
 /// Resolves a pre-patched JVM class's `(raw_addr, byte_len)` inside `mmap`'d `.clot`
@@ -1087,6 +1331,13 @@ pub fn compute_active_hooks(
     }
     if core.agent.ready {
         mask = mask | wire.HOOK_CLIENT_TICK | wire.HOOK_FRAME_BEGIN | wire.HOOK_HUD_2D
+    }
+    if (core.host_flags & wire.HOST_FLAG_SERVER) == 0u32
+        && (gpu.BeamRenderer.count(core.beams) > 0u32
+            || gpu.BeamRenderer.count(core.beams_alpha) > 0u32
+            || core.agent.trace_active)
+    {
+        mask = mask | wire.HOOK_WORLD_RENDER_INSTANCED
     }
     mask
 }

@@ -17,10 +17,10 @@ priv fn test_alloc_copy(data: [u8]) -> u64 needs { sys.SysC, RtC } {
     addr
 }
 
-priv fn test_str_query(kind: u64, arg: u64) -> str needs { sys.SysC, RtC } {
+priv fn test_bytes_query(kind: u64, arg: u64) -> Vec<u8> needs { sys.SysC, RtC } {
     let need: i64 = rt_query(kind, arg, 0u64, 0u64)
     if need <= 0i64 {
-        return ""
+        return Vec.new<u8>()
     }
     let n: u64 = need.to_u64()
     let addr: u64 = RtC.mrt_alloc_zero(n)
@@ -29,7 +29,53 @@ priv fn test_str_query(kind: u64, arg: u64) -> str needs { sys.SysC, RtC } {
     assert got == need
     let buf: Vec<u8> = Vec.filled<u8>(n, 0u8)
     sys.SysC.msys_mem_copy(addr, mut buf.view_of_mut())
+    buf
+}
+
+priv fn test_str_query(kind: u64, arg: u64) -> str needs { sys.SysC, RtC } {
+    let buf: Vec<u8> = test_bytes_query(kind, arg)
     bytes_to_str(buf.view_of())
+}
+
+priv fn split_nul_paths(raw: [u8]) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let s: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= raw.len() {
+        if i == raw.len() || raw[i] == 0u8 {
+            if i > s {
+                out.push(bytes_to_str(raw[s..i]))
+            }
+            s = i + 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn test_pop_cmd_raw(cmd_addr: u64) -> Option<(u16, u16, Vec<u8>)> needs { sys.SysC } {
+    let r: u64 = raw_read_u64(cmd_addr + wire.RING_READ_OFF)
+    let w: u64 = raw_read_u64(cmd_addr + wire.RING_WRITE_OFF)
+    if r == w {
+        return .None
+    }
+    let hdr: [u8; 8] = [0u8; 8]
+    sys.SysC.msys_mem_copy(cmd_addr + wire.RING_DATA_OFF + r, mut hdr)
+    let op: u16 = wire.get_u16_le(hdr, 0u64)
+    let fl: u16 = wire.get_u16_le(hdr, 2u64)
+    let plen: u64 = wire.get_u32_le(hdr, 4u64).to_u64()
+    if op == wire.CMD_WRAP {
+        raw_write_u64(cmd_addr + wire.RING_READ_OFF, 0u64)
+        return test_pop_cmd_raw(cmd_addr)
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(plen, 0u8)
+    if plen > 0u64 {
+        sys.SysC.msys_mem_copy(cmd_addr + wire.RING_DATA_OFF + r + 8u64, mut buf.view_of_mut())
+    }
+    let step: u64 = 8u64 + ((plen + 7u64) & 0xFFFF_FFFF_FFFF_FFF8u64)
+    let next_r: u64 = if r + step >= wire.CMD_RING_DATA_BYTES { 0u64 } else { r + step }
+    raw_write_u64(cmd_addr + wire.RING_READ_OFF, next_r)
+    .Some((op, fl, buf))
 }
 
 priv fn test_set_cfg(flags: u64, key: str, val: str) -> i32 needs { sys.SysC, RtC } {
@@ -262,10 +308,15 @@ test "headless_lifecycle_clot_rings_bcfg_and_agent" {
         assert mods_json.contains("\"optic\"")
         assert mods_json.contains("\"probe\"")
         assert mods_json.contains("\"siphon\"")
+        assert mods_json.contains("\"ember\"")
 
         let ah: u64 = std.hash.xxh64("marrow:hello.txt", 0u64)
         assert test_str_query(wire.QUERY_ASSET_BYTES, ah) == "hello-clot"
         assert rt_query(wire.QUERY_ASSET_BYTES, 0xDEADBEEFu64, 0u64, 0u64) == 0i64
+        let alist_raw: Vec<u8> = test_bytes_query(wire.QUERY_ASSET_LIST, 0u64)
+        let alist: Vec<str> = split_nul_paths(alist_raw.view_of())
+        assert alist.len() == 1u64 && alist[0u64] == "marrow:hello.txt"
+        assert rt_query(wire.QUERY_MODEL_QUADS, 0u64, 0u64, 0u64) == 0i64
 
         let ch: u64 = std.hash.xxh64("net/minecraft/client/Minecraft", 0u64)
         assert test_str_query(wire.QUERY_CLASS_PATCH, ch) == "CAFEBABE"
@@ -406,6 +457,75 @@ test "headless_lifecycle_clot_rings_bcfg_and_agent" {
             assert marrow.Host.send_all(marrow.channel_hash("demo:pong"), "ok")
         }
 
+        // Exercise live Wave 8 bridge through singleton rt_dispatch & opt-in ember slot 5.
+        provide { RuntimeHost(bh), RuntimeGpu(bh) } {
+            assert !marrow.Host.mod_info(EMBER_MOD_SLOT).enabled
+            let bseg: marrow.BeamSegment = marrow.BeamSegment {
+                rel_start: [0.0f32, 0.0f32, 0.0f32],
+                width: 0.2f32,
+                rel_end: [0.0f32, 2.0f32, 0.0f32],
+                glow_or_dash: 1.5f32,
+                rgba_start: 0xFF00FFFFu32,
+                rgba_end: 0x00FFFFFFu32,
+                uv_flags: [0u16, 0u16, 0u16, 0u16],
+            }
+            marrow.Gpu.line_draw([bseg], true)
+        }
+        assert test_set_cfg(0u64, "ember.enabled", "maybe") == -2i32
+        assert test_set_cfg(0u64, "ember.enabled", "true") == 0i32
+        let core_h: u64 = RtC.mrt_slot_get(SLOT_CORE)
+        let mods_h: u64 = RtC.mrt_slot_get(SLOT_MODS)
+        let core_live: RuntimeCore = std.hot.box_take<RuntimeCore>(core_h)
+        core_live.agent.trace_active = true
+        diag.TraceRing.clear(mut core_live.agent.trace)
+        diag.RingStats.reset(mut core_live.agent.profiler.frame_us)
+        std.hot.box_put<RuntimeCore>(core_h, move core_live)
+
+        // Drain residual commands, then queue a WorldAction & bot move for HOOK_CLIENT_TICK.
+        while test_pop_cmd_raw(cmd_addr) is .Some(_) {}
+        let core_live2: RuntimeCore = std.hot.box_take<RuntimeCore>(core_h)
+        core_live2.agent.pending_world_actions.push(.ReloadWorld)
+        let _bj: u32 = bot.enqueue_move(mut core_live2.agent.bot_ctrl, true, false, false, false, false, false, false, 1u32)
+        std.hot.box_put<RuntimeCore>(core_h, move core_live2)
+
+        raw_write_u64(f_addr + wire.HF_FRAME_INDEX, 2u64)
+        let _w1: u32 = rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN)
+        let _w2: u32 = rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK)
+        // Confirm beam drained from HostBridge into core.beams before HOOK_WORLD_RENDER_INSTANCED.
+        let core_mid: RuntimeCore = std.hot.box_take<RuntimeCore>(core_h)
+        assert gpu.BeamRenderer.count(core_mid.beams) == 1u32
+        std.hot.box_put<RuntimeCore>(core_h, move core_mid)
+        // Confirm WorldAction drained to CmdRing and bot pressed W in HostFrame.
+        let saw_reload: bool = false
+        while test_pop_cmd(cmd_addr) is .Some((op, _fl, txt)) {
+            if op == wire.CMD_EXEC && txt == "reload" {
+                saw_reload = true
+            }
+        }
+        assert saw_reload
+        let f_snap: wire.HostFrame = zero_host_frame()
+        sys.SysC.msys_mem_copy(f_addr, mut f_snap.bytes)
+        assert wire.key_bitmap_get(f_snap.bytes, marrow.KEY_W)
+
+        let _w3: u32 = rt_dispatch(f_addr, wire.HOOK_WORLD_RENDER_INSTANCED)
+        let _w4: u32 = rt_dispatch(f_addr, wire.HOOK_WORLD_POST)
+        let _w5: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        let _w6: u32 = rt_dispatch(f_addr, wire.HOOK_SERVER_TICK)
+        let _w7: u32 = rt_dispatch(f_addr, wire.HOOK_FRAME_END)
+
+        let core_after: RuntimeCore = std.hot.box_take<RuntimeCore>(core_h)
+        assert gpu.BeamRenderer.count(core_after.beams) == 0u32
+        assert gpu.BeamRenderer.count(core_after.beams_alpha) == 0u32
+        assert diag.TraceRing.len(core_after.agent.trace) >= 5u32
+        assert core_after.agent.profiler.frame_us.count >= 1u32
+        core_after.agent.trace_active = false
+        std.hot.box_put<RuntimeCore>(core_h, move core_after)
+
+        let mods_after: BuiltinMods = std.hot.box_take<BuiltinMods>(mods_h)
+        assert mods_after.ember_inited
+        assert mods_after.ember.server_ticks >= 1u64
+        std.hot.box_put<BuiltinMods>(mods_h, move mods_after)
+
         // Verify reload error path for invalid slot.
         assert rt_reload_mod(999u64, 0u64, 0u64, 0u64, 0u64) == -1i32
         assert rt_reload_mod(0u64, 0u64, 0u64, 0u64, 0u64) == -1i32
@@ -425,5 +545,490 @@ test "headless_lifecycle_clot_rings_bcfg_and_agent" {
         // Second init rejects invalid magic cleanly.
         raw_write_u32(f_addr + wire.HF_MAGIC, 0u32)
         assert rt_init(f_addr, 0u64) == -2i32
+    }
+}
+
+test "beam_renderer_routing_additive_and_alpha" {
+    provide { sys.SysC } {
+        let core: RuntimeCore = RuntimeCore.new()
+        let seg_add: marrow.BeamSegment = marrow.BeamSegment {
+            rel_start: [0.0f32, 1.0f32, 2.0f32],
+            width: 0.1f32,
+            rel_end: [3.0f32, 4.0f32, 5.0f32],
+            glow_or_dash: 2.5f32,
+            rgba_start: 0xFF0000FFu32,
+            rgba_end: 0x00FF00FFu32,
+            uv_flags: [0u16, 10u16, 20u16, 0u16],
+        }
+        let seg_flag: marrow.BeamSegment = marrow.BeamSegment {
+            rel_start: [1.0f32, 0.0f32, 0.0f32],
+            width: 0.05f32,
+            rel_end: [2.0f32, 0.0f32, 0.0f32],
+            glow_or_dash: 4.0f32,
+            rgba_start: 0xFFFFFFFFu32,
+            rgba_end: 0xFFFFFFFFu32,
+            uv_flags: [gpu.BEAM_ADDITIVE_HDR, 0u16, 0u16, 0u16],
+        }
+        let seg_wire: marrow.BeamSegment = marrow.BeamSegment {
+            rel_start: [-1.0f32, 0.0f32, 0.0f32],
+            width: 1.5f32,
+            rel_end: [-1.0f32, 1.0f32, 0.0f32],
+            glow_or_dash: 8.0f32,
+            rgba_start: 0x00FFFFFFu32,
+            rgba_end: 0x00FFFFFFu32,
+            uv_flags: [gpu.BEAM_PIXEL_WIDTH, 0u16, 0u16, 0u16],
+        }
+        let draws: Vec<marrow.BeamDrawCall> = Vec.new<marrow.BeamDrawCall>()
+        let v1: Vec<marrow.BeamSegment> = Vec.new<marrow.BeamSegment>()
+        v1.push(seg_add)
+        draws.push(marrow.BeamDrawCall { segments: move v1, additive: true })
+        let v2: Vec<marrow.BeamSegment> = Vec.new<marrow.BeamSegment>()
+        v2.push(seg_flag)
+        v2.push(seg_wire)
+        draws.push(marrow.BeamDrawCall { segments: move v2, additive: false })
+
+        append_beam_draws(mut core, draws)
+        assert gpu.BeamRenderer.count(core.beams) == 2u32
+        assert gpu.BeamRenderer.count(core.beams_alpha) == 1u32
+        assert (core.active_hooks_mask & wire.HOOK_WORLD_RENDER_INSTANCED) != 0u64
+
+        match gpu.read_beam_segment_le(core.beams.builder.bytes.view_of(), 0u64) {
+            .Some(g0) => {
+                assert g0.width == 0.1f32
+                assert g0.glow_or_dash == 2.5f32
+                assert g0.rgba_start == 0xFF0000FFu32
+                assert g0.uv_flags[1] == 10u16
+            },
+            .None => assert false,
+        }
+        match gpu.read_beam_segment_le(core.beams_alpha.builder.bytes.view_of(), 0u64) {
+            .Some(ga) => {
+                assert ga.width == 1.5f32
+                assert (ga.uv_flags[0] & gpu.BEAM_PIXEL_WIDTH) != 0u16
+            },
+            .None => assert false,
+        }
+
+        gpu.BeamRenderer.clear(mut core.beams)
+        gpu.BeamRenderer.clear(mut core.beams_alpha)
+        assert gpu.BeamRenderer.count(core.beams) == 0u32
+        assert gpu.BeamRenderer.count(core.beams_alpha) == 0u32
+    }
+}
+
+test "world_actions_drain_all_16_variants_to_cmd_ring" {
+    provide { sys.SysC, RtC } {
+        let cmd_addr: u64 = RtC.mrt_alloc_zero(wire.CMD_RING_BYTES)
+        defer RtC.mrt_free(cmd_addr)
+        let core: RuntimeCore = RuntimeCore.new()
+        core.mc_version = wire.MC_26_1_2
+        wire.put_u64_le(mut core.frame.bytes, wire.HF_CMD_RING_ADDR, cmd_addr)
+
+        // Enqueue all 16 WorldAction variants (plus numeric FillBlocks, no-ticket LoadChunk, and invalid slash Chat).
+        core.agent.pending_world_actions.push(.Teleport { x: 10.5f64, y: 64.0f64, z: -20.25f64, yaw: 90.0f32, pitch: -15.0f32, dim: -1i32 })
+        core.agent.pending_world_actions.push(.Give { item_id: "minecraft:diamond", count: 5u32, meta_id: 0u32, aux_val: 0u64, snbt: "" })
+        core.agent.pending_world_actions.push(.SpawnEntity { entity_id: "minecraft:pig", x: 1.5f64, y: 70.0f64, z: -2.0f64, yaw: 0.0f32, dim: 0i32, meta_id: 0u32, snbt: "" })
+        core.agent.pending_world_actions.push(.FillBlocks { min_x: 1i32, min_y: 64i32, min_z: 2i32, max_x: 3i32, max_y: 64i32, max_z: 4i32, block_id: "minecraft:stone", state_meta: 0u16 })
+        core.agent.pending_world_actions.push(.FillBlocks { min_x: 7i32, min_y: 65i32, min_z: 8i32, max_x: 7i32, max_y: 65i32, max_z: 8i32, block_id: "42", state_meta: 0u16 })
+        core.agent.pending_world_actions.push(.FillBlocks { min_x: 0i32, min_y: 0i32, min_z: 0i32, max_x: 1i32, max_y: 0i32, max_z: 0i32, block_id: "9", state_meta: 3u16 })
+        core.agent.pending_world_actions.push(.LoadSchematic { path: "marrow:arena", x: 0i32, y: 64i32, z: 0i32, include_air: false })
+        core.agent.pending_world_actions.push(.LoadChunk { cx: 2i32, cz: -3i32, dim: 0i32, ticket: true })
+        core.agent.pending_world_actions.push(.LoadChunk { cx: 4i32, cz: 5i32, dim: 1i32, ticket: false })
+        core.agent.pending_world_actions.push(.UnloadChunk { cx: 2i32, cz: -3i32, dim: -1i32 })
+        core.agent.pending_world_actions.push(.SaveWorld { flush: true })
+        core.agent.pending_world_actions.push(.ReloadWorld)
+        core.agent.pending_world_actions.push(.SetTime { ticks: 6000i64, lock: true })
+        core.agent.pending_world_actions.push(.SetWeather { kind: "clear", ticks: 1200u32 })
+        core.agent.pending_world_actions.push(.Chat { text: "/blocked" })
+        core.agent.pending_world_actions.push(.Chat { text: "hello bot" })
+        core.agent.pending_world_actions.push(.ClickSlot { screen_id: 3u16, rev: 11u32, slot_region: "container", index: 4u16, button: 0u8, shift: true, action: "quick_move" })
+        core.agent.pending_world_actions.push(.SelectHotbar { slot: 2u8 })
+        core.agent.pending_world_actions.push(.TypeText { text: "ab" })
+        core.agent.pending_world_actions.push(.AttackEntity { entity_id: 99u64 })
+
+        drain_world_actions(mut core)
+        assert core.agent.pending_world_actions.len() == 0u64
+
+        // 1. Teleport -> CMD_TELEPORT (40 B)
+        match test_pop_cmd_raw(cmd_addr) {
+            .Some((op, _fl, p)) => {
+                assert op == wire.CMD_TELEPORT
+                assert p.len() == 40u64
+                assert wire.get_f64_le(p.view_of(), 0u64) == 10.5f64
+                assert wire.get_f64_le(p.view_of(), 8u64) == 64.0f64
+                assert wire.get_f64_le(p.view_of(), 16u64) == -20.25f64
+                assert wire.get_i32_le(p.view_of(), 24u64) == -1i32
+                assert wire.get_f32_le(p.view_of(), 28u64) == 90.0f32
+                assert wire.get_f32_le(p.view_of(), 32u64) == -15.0f32
+            },
+            .None => assert false,
+        }
+        // 2. Give -> CMD_EXEC
+        match test_pop_cmd(cmd_addr) {
+            .Some((op, _fl, s)) => assert op == wire.CMD_EXEC && s == "give @p minecraft:diamond 5",
+            .None => assert false,
+        }
+        // 3. SpawnEntity -> CMD_EXEC
+        match test_pop_cmd(cmd_addr) {
+            .Some((op, _fl, s)) => assert op == wire.CMD_EXEC && s.starts_with("summon minecraft:pig 1.5 70 -2"),
+            .None => assert false,
+        }
+        // 4. FillBlocks (string) -> CMD_EXEC fill
+        match test_pop_cmd(cmd_addr) {
+            .Some((op, _fl, s)) => assert op == wire.CMD_EXEC && s == "fill 1 64 2 3 64 4 minecraft:stone",
+            .None => assert false,
+        }
+        // 4b. FillBlocks (numeric 1x1x1) -> CMD_SET_BLOCK
+        match test_pop_cmd_raw(cmd_addr) {
+            .Some((op, _fl, p)) => {
+                assert op == wire.CMD_SET_BLOCK && p.len() == 16u64
+                assert wire.get_i32_le(p.view_of(), 0u64) == 7i32
+                assert wire.get_u32_le(p.view_of(), 12u64) == 42u32
+            },
+            .None => assert false,
+        }
+        // 4c. FillBlocks (numeric 2x1x1) -> CMD_BLOCK_BATCH
+        match test_pop_cmd_raw(cmd_addr) {
+            .Some((op, _fl, p)) => {
+                assert op == wire.CMD_BLOCK_BATCH && p.len() == 40u64
+                assert wire.get_u32_le(p.view_of(), 0u64) == 2u32
+                assert wire.get_u32_le(p.view_of(), 16u64) == 9u32
+                assert wire.get_u16_le(p.view_of(), 20u64) == 3u16
+            },
+            .None => assert false,
+        }
+        // 5. LoadSchematic -> CMD_EXEC
+        match test_pop_cmd(cmd_addr) {
+            .Some((op, _fl, s)) => assert op == wire.CMD_EXEC && s == "place template marrow:arena 0 64 0",
+            .None => assert false,
+        }
+        // 6. LoadChunk (ticket) -> CMD_EXEC forceload add
+        match test_pop_cmd(cmd_addr) {
+            .Some((op, _fl, s)) => assert op == wire.CMD_EXEC && s == "forceload add 32 -48",
+            .None => assert false,
+        }
+        // 6b. LoadChunk (no ticket) -> CMD_DIRTY_CHUNK
+        match test_pop_cmd_raw(cmd_addr) {
+            .Some((op, _fl, p)) => {
+                assert op == wire.CMD_DIRTY_CHUNK && p.len() == 16u64
+                assert wire.get_i32_le(p.view_of(), 0u64) == 1i32
+                assert wire.get_i32_le(p.view_of(), 4u64) == 64i32
+                assert wire.get_i32_le(p.view_of(), 12u64) == 80i32
+            },
+            .None => assert false,
+        }
+        // 7. UnloadChunk -> CMD_EXEC execute in nether forceload remove
+        match test_pop_cmd(cmd_addr) {
+            .Some((op, _fl, s)) => assert op == wire.CMD_EXEC && s == "execute in minecraft:the_nether run forceload remove 32 -48",
+            .None => assert false,
+        }
+        // 8. SaveWorld -> CMD_EXEC
+        match test_pop_cmd(cmd_addr) {
+            .Some((op, _fl, s)) => assert op == wire.CMD_EXEC && s == "save-all flush",
+            .None => assert false,
+        }
+        // 9. ReloadWorld -> CMD_EXEC
+        match test_pop_cmd(cmd_addr) {
+            .Some((op, _fl, s)) => assert op == wire.CMD_EXEC && s == "reload",
+            .None => assert false,
+        }
+        // 10. SetTime (lock) -> two CMD_EXEC records
+        match test_pop_cmd(cmd_addr) {
+            .Some((op, _fl, s)) => assert op == wire.CMD_EXEC && s == "time set 6000",
+            .None => assert false,
+        }
+        match test_pop_cmd(cmd_addr) {
+            .Some((op, _fl, s)) => assert op == wire.CMD_EXEC && s == "gamerule doDaylightCycle false",
+            .None => assert false,
+        }
+        // 11. SetWeather -> CMD_EXEC
+        match test_pop_cmd(cmd_addr) {
+            .Some((op, _fl, s)) => assert op == wire.CMD_EXEC && s == "weather clear 1200t",
+            .None => assert false,
+        }
+        // 12. Chat (slash dropped, normal kept) -> CMD_CHAT
+        match test_pop_cmd(cmd_addr) {
+            .Some((op, _fl, s)) => assert op == wire.CMD_CHAT && s == "hello bot",
+            .None => assert false,
+        }
+        // 13. ClickSlot -> CMD_INVENTORY_DELTA
+        match test_pop_cmd_raw(cmd_addr) {
+            .Some((op, fl, p)) => {
+                assert op == wire.CMD_INVENTORY_DELTA && fl == 3u16
+                assert wire.get_u16_le(p.view_of(), 0u64) == 3u16
+                assert wire.get_u16_le(p.view_of(), 2u64) == 4u16
+                assert wire.get_u32_le(p.view_of(), 4u64) == 11u32
+                assert p[9u64] == 1u8
+            },
+            .None => assert false,
+        }
+        // 14. SelectHotbar -> CMD_STACK_MUTATE + tapped KEY_3
+        assert bitmap_get(core.keys_tapped_tick, marrow.KEY_3)
+        match test_pop_cmd_raw(cmd_addr) {
+            .Some((op, fl, p)) => assert op == wire.CMD_STACK_MUTATE && fl == 1u16 && p[0u64] == 2u8,
+            .None => assert false,
+        }
+        // 15. TypeText -> typed_chars + CMD_CLIPBOARD op=2
+        assert core.typed_chars.len() == 2u64
+        assert core.typed_chars[0u64] == 97u32 && core.typed_chars[1u64] == 98u32
+        match test_pop_cmd_raw(cmd_addr) {
+            .Some((op, _fl, p)) => {
+                assert op == wire.CMD_CLIPBOARD && p.len() == 6u64
+                assert p[0u64] == 2u8 && p[4u64] == 97u8 && p[5u64] == 98u8
+            },
+            .None => assert false,
+        }
+        // 16. AttackEntity -> CMD_APPLY_DAMAGE
+        match test_pop_cmd_raw(cmd_addr) {
+            .Some((op, fl, p)) => {
+                assert op == wire.CMD_APPLY_DAMAGE && fl == 1u16 && p.len() == 24u64
+                assert wire.get_u64_le(p.view_of(), 16u64) == 99u64
+            },
+            .None => assert false,
+        }
+        assert test_pop_cmd_raw(cmd_addr) is .None
+    }
+}
+
+test "bot_controller_writes_and_releases_host_frame_virtual_input" {
+    provide { sys.SysC, RtC } {
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        defer RtC.mrt_free(f_addr)
+        let core: RuntimeCore = RuntimeCore.new()
+        wire.put_f64_le(mut core.frame.bytes, wire.HF_CAM_POS, 0.0f64)
+        wire.put_f64_le(mut core.frame.bytes, wire.HF_CAM_POS + 8u64, 65.62f64)
+        wire.put_f64_le(mut core.frame.bytes, wire.HF_CAM_POS + 16u64, 0.0f64)
+        sys.SysC.msys_mem_write(f_addr, core.frame.bytes)
+
+        // Idle bot must leave pre-existing user key bits untouched.
+        wire.key_bitmap_set(mut core.frame.bytes, marrow.KEY_W, true)
+        step_bot_controller(mut core, f_addr)
+        assert wire.key_bitmap_get(core.frame.bytes, marrow.KEY_W)
+        wire.key_bitmap_set(mut core.frame.bytes, marrow.KEY_W, false)
+
+        // 1-tick move with forward + left + jump + sneak + sprint.
+        let j1: u32 = bot.enqueue_move(mut core.agent.bot_ctrl, true, false, true, false, true, true, true, 1u32)
+        assert j1 > 0u32
+        step_bot_controller(mut core, f_addr)
+        assert wire.key_bitmap_get(core.frame.bytes, marrow.KEY_W)
+        assert wire.key_bitmap_get(core.frame.bytes, marrow.KEY_A)
+        assert wire.key_bitmap_get(core.frame.bytes, marrow.KEY_SPACE)
+        assert wire.key_bitmap_get(core.frame.bytes, marrow.KEY_LEFT_SHIFT)
+        assert wire.key_bitmap_get(core.frame.bytes, marrow.KEY_LEFT_CONTROL)
+        assert !wire.key_bitmap_get(core.frame.bytes, marrow.KEY_S)
+        assert !wire.key_bitmap_get(core.frame.bytes, marrow.KEY_D)
+        let raw_snap: wire.HostFrame = zero_host_frame()
+        sys.SysC.msys_mem_copy(f_addr, mut raw_snap.bytes)
+        assert wire.key_bitmap_get(raw_snap.bytes, marrow.KEY_W)
+        assert (raw_snap.bytes[wire.HF_KEY_MODS_MASK] & (marrow.MOD_SHIFT | marrow.MOD_CTRL)) == (marrow.MOD_SHIFT | marrow.MOD_CTRL)
+
+        // Trailing release tick clears all virtual movement bits.
+        step_bot_controller(mut core, f_addr)
+        assert !wire.key_bitmap_get(core.frame.bytes, marrow.KEY_W)
+        assert !wire.key_bitmap_get(core.frame.bytes, marrow.KEY_SPACE)
+        assert !core.bot_driving
+
+        // Attack job sets aim angles and primary mouse button (bit 0).
+        let j2: u32 = bot.enqueue_attack(mut core.agent.bot_ctrl, 0.0f64, 65.62f64, 5.0f64, 1u32)
+        assert j2 > 0u32
+        step_bot_controller(mut core, f_addr)
+        assert (wire.get_u32_le(core.frame.bytes, wire.HF_MOUSE_BUTTONS) & 1u32) == 1u32
+        assert std.f32.abs(wire.get_f32_le(core.frame.bytes, wire.HF_CAM_YAW)) < 1.0f32
+
+        // Look job toward +X writes yaw near -90 deg without stealing OS cursor.
+        step_bot_controller(mut core, f_addr)
+        assert (wire.get_u32_le(core.frame.bytes, wire.HF_MOUSE_BUTTONS) & 1u32) == 0u32
+        let j3: u32 = bot.enqueue_look(mut core.agent.bot_ctrl, 10.0f64, 65.62f64, 0.0f64, 0.0f32, 10u32)
+        assert j3 > 0u32
+        step_bot_controller(mut core, f_addr)
+        sys.SysC.msys_mem_copy(f_addr, mut raw_snap.bytes)
+        assert std.f32.abs(wire.get_f32_le(raw_snap.bytes, wire.HF_CAM_YAW) + 90.0f32) < 1.0f32
+        assert std.f32.abs(wire.get_f32_le(raw_snap.bytes, wire.HF_OUT_FREECAM_YAW_PITCH) + 90.0f32) < 1.0f32
+    }
+}
+
+test "trace_ring_inactive_and_active_spans" {
+    provide { sys.SysC } {
+        let core: RuntimeCore = RuntimeCore.new()
+        assert !core.agent.trace_active
+        record_trace_span(mut core, 1000u64, 5000u64, diag.TRACE_SLOT_HOST, diag.TRACE_KIND_TICK)
+        assert diag.TraceRing.len(core.agent.trace) == 0u32
+
+        core.agent.trace_active = true
+        record_mod_timing(mut core, 0u32, 10_000u64, 25_000u64, false)
+        record_trace_span(mut core, 30_000u64, 42_000u64, diag.TRACE_SLOT_HOST, diag.TRACE_KIND_GPU)
+        core.frame_begin_ns = 100_000u64
+        record_frame_end_timing(mut core, 110_000u64, 116_666_000u64)
+
+        assert diag.TraceRing.len(core.agent.trace) == 3u32
+        assert core.agent.mod_last_us[0u64] == 15u32
+        assert core.agent.profiler.frame_us.count == 1u32
+        assert diag.RingStats.latest(core.agent.profiler.frame_us) == 116_566u32
+
+        let json: str = diag.encode_trace_json(core.agent.trace)
+        assert json.contains("\"traceEvents\"")
+        assert json.contains("\"hook\"")
+        assert json.contains("\"gpu\"")
+        assert json.contains("\"frame\"")
+    }
+}
+
+test "mvid_recording_fixed_step_and_realtime_roundtrip" {
+    provide { sys.SysC, std.sys.SystemFs } {
+        let out_dir: str = "C:\\Users\\Lukem\\AppData\\Local\\Temp\\opencode\\marrow-rt-mvid"
+        std.sys.Fs.make_dir_all(out_dir)?
+        let core: RuntimeCore = RuntimeCore.new()
+        core.game_dir = out_dir.clone()
+
+        // 1. FixedStep mode with max_frames = 2 auto-finalizes and forces A = 255.
+        let fixed_path: str = path_join(out_dir, "fixed.mvid")
+        let cfg_fixed: video.RecordConfig = video.RecordConfig {
+            width: 2u32,
+            height: 2u32,
+            fps: 60u32,
+            crf: 18u8,
+            max_frames: 2u64,
+            pbo_depth: 4u8,
+            pace: video.PaceMode.FixedStep,
+            codec: video.RecordCodec.MvidRle,
+            flip_y: true,
+            stage: video.STAGE_FINAL,
+        }
+        core.agent.rec = video.RecordSession.start(cfg_fixed, fixed_path, 1_000_000u64)
+        let f0_px: Vec<u8> = Vec.filled<u8>(16u64, 0u8)
+        f0_px[0u64] = 200u8
+        f0_px[1u64] = 100u8
+        f0_px[2u64] = 50u8
+        f0_px[3u64] = 0u8
+        wire.put_u64_le(mut core.frame.bytes, wire.HF_FRAME_INDEX, 10u64)
+        wire.put_u64_le(mut core.frame.bytes, wire.HF_WALL_TIME_NS, 2_000_000u64)
+        assert mvid_capture_rgba_frame(mut core, 2i32, 2i32, f0_px.view_of())
+        assert core.mvid.active
+
+        let f1_px: Vec<u8> = Vec.filled<u8>(16u64, 33u8)
+        wire.put_u64_le(mut core.frame.bytes, wire.HF_FRAME_INDEX, 11u64)
+        wire.put_u64_le(mut core.frame.bytes, wire.HF_WALL_TIME_NS, 3_000_000u64)
+        assert mvid_capture_rgba_frame(mut core, 2i32, 2i32, f1_px.view_of())
+        // Reached max_frames == 2, so recorder finalized automatically.
+        assert !core.mvid.active
+        assert core.agent.rec.state == video.RecordState.Idle
+        assert core.agent.rec.encoded_frames == 2u64
+
+        let fixed_raw: Vec<u8> = std.sys.Fs.read(fixed_path)?
+        let stream: video.MvidStream = video.decode_mvid_stream(fixed_raw.view_of(), 64u64, 16u32)?
+        assert stream.header.width == 2u32 && stream.header.height == 2u32
+        assert stream.header.fps == 60u32
+        assert stream.header.flags == (video.MVID_FLAG_FLIP_Y | video.MVID_FLAG_RLE_RGBA8)
+        assert stream.header.frame_count == 2u32
+        assert stream.frames[0u64].frame_idx == 10u64
+        assert stream.frames[0u64].pixels[0u64] == 200u8
+        assert stream.frames[0u64].pixels[3u64] == 255u8
+        assert stream.frames[1u64].pixels[0u64] == 33u8
+        assert stream.frames[1u64].pixels[3u64] == 255u8
+
+        // 2. Realtime mode at 10 FPS (100 ms interval) skips sub-interval frame and flushes on request_stop.
+        let rt_path: str = path_join(out_dir, "realtime.mvid")
+        let cfg_rt: video.RecordConfig = video.RecordConfig {
+            width: 2u32,
+            height: 2u32,
+            fps: 10u32,
+            crf: 18u8,
+            max_frames: 0u64,
+            pbo_depth: 2u8,
+            pace: video.PaceMode.Realtime,
+            codec: video.RecordCodec.Mp4H264,
+            flip_y: false,
+            stage: video.STAGE_FINAL,
+        }
+        core.agent.rec = video.RecordSession.start(cfg_rt, rt_path, 10_000_000u64)
+        wire.put_u64_le(mut core.frame.bytes, wire.HF_FRAME_INDEX, 1u64)
+        wire.put_u64_le(mut core.frame.bytes, wire.HF_WALL_TIME_NS, 1_000_000_000u64)
+        assert mvid_capture_rgba_frame(mut core, 2i32, 2i32, f0_px.view_of())
+        // +10 ms (< 100 ms) is skipped by pacer.
+        wire.put_u64_le(mut core.frame.bytes, wire.HF_FRAME_INDEX, 2u64)
+        wire.put_u64_le(mut core.frame.bytes, wire.HF_WALL_TIME_NS, 1_010_000_000u64)
+        assert !mvid_capture_rgba_frame(mut core, 2i32, 2i32, f1_px.view_of())
+        // +110 ms (>= 100 ms) is captured.
+        wire.put_u64_le(mut core.frame.bytes, wire.HF_FRAME_INDEX, 3u64)
+        wire.put_u64_le(mut core.frame.bytes, wire.HF_WALL_TIME_NS, 1_110_000_000u64)
+        assert mvid_capture_rgba_frame(mut core, 2i32, 2i32, f1_px.view_of())
+        video.RecordSession.request_stop(mut core.agent.rec)
+        mvid_finalize(mut core)
+        assert !core.mvid.active
+
+        let rt_raw: Vec<u8> = std.sys.Fs.read(rt_path)?
+        let rt_stream: video.MvidStream = video.decode_mvid_stream(rt_raw.view_of(), 64u64, 16u32)?
+        assert rt_stream.header.frame_count == 2u32
+        assert rt_stream.header.flags == video.MVID_FLAG_RLE_RGBA8
+        assert rt_stream.frames[0u64].frame_idx == 1u64
+        assert rt_stream.frames[1u64].frame_idx == 3u64
+    }
+}
+
+test "query_asset_list_and_model_quads_clot_helpers" {
+    provide { sys.SysC, RtC } {
+        let cb: pack.ClotBuilder = pack.ClotBuilder.new()
+        pack.ClotBuilder.add_asset(mut cb, "assets/laserio/textures/block/laser_node.png", "PNG")
+        pack.ClotBuilder.add_asset(mut cb, "assets/laserio/models/block/laser_node.json", "{}")
+        pack.ClotBuilder.add_asset(mut cb, "data/mek/recipes/a.json", "{}")
+        pack.ClotBuilder.add_asset(mut cb, "eio:textures/c.png", "OK")
+
+        // Build synthetic MMDL v1 section with 1 entry referencing 2 BakedQuad records (64 B).
+        let key: u64 = (7u64 << 16u64) | 2u64
+        let mmdl: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+        mmdl.push_u32_le(0x4C444D4Du32)
+        mmdl.push_u32_le(1u32)
+        mmdl.push_u32_le(1u32)
+        mmdl.push_u32_le(0u32)
+        // ModelEntry (24 B)
+        mmdl.push_u64_le(key)
+        mmdl.push_u32_le(0u32)
+        mmdl.push_u32_le(0u32)
+        mmdl.push_u16_le(2u16)
+        mmdl.push_u16_le(0xFFFFu16)
+        mmdl.push_u16_le(0u16)
+        mmdl.push_byte(0u8)
+        mmdl.push_byte(0u8)
+        let qi: u64 = 0u64
+        while qi < 64u64 {
+            mmdl.push_byte((0xA0u64 + (qi & 15u64)).to_u8())
+            qi += 1u64
+        }
+        pack.ClotBuilder.set_section_bytes(mut cb, pack.SECT_MODELS_PACK, 1u32, mmdl.view_of())
+
+        let img: Vec<u8> = pack.ClotBuilder.finish(move cb)
+        let addr: u64 = test_alloc_copy(img.view_of())
+        defer RtC.mrt_free(addr)
+
+        let all_raw: Vec<u8> = clot_build_asset_list(addr, img.len(), 0u64)
+        let all: Vec<str> = split_nul_paths(all_raw.view_of())
+        assert all.len() == 4u64
+        assert all[0u64] == "assets/laserio/models/block/laser_node.json"
+        assert all[1u64] == "assets/laserio/textures/block/laser_node.png"
+        assert all[2u64] == "data/mek/recipes/a.json"
+        assert all[3u64] == "eio:textures/c.png"
+
+        let lio_raw: Vec<u8> = clot_build_asset_list(addr, img.len(), std.hash.xxh64("laserio", 0u64))
+        let lio: Vec<str> = split_nul_paths(lio_raw.view_of())
+        assert lio.len() == 2u64
+        assert lio[0u64] == "assets/laserio/models/block/laser_node.json"
+        assert lio[1u64] == "assets/laserio/textures/block/laser_node.png"
+
+        let eio_raw: Vec<u8> = clot_build_asset_list(addr, img.len(), std.hash.xxh64("eio", 0u64))
+        let eio: Vec<str> = split_nul_paths(eio_raw.view_of())
+        assert eio.len() == 1u64 && eio[0u64] == "eio:textures/c.png"
+
+        assert clot_build_asset_list(addr, img.len(), std.hash.xxh64("missing", 0u64)).len() == 0u64
+
+        match clot_locate_model_quads(addr, img.len(), key) {
+            .Some((qaddr, qlen)) => {
+                assert qlen == 64u64
+                let qbuf: [u8; 64] = [0u8; 64]
+                sys.SysC.msys_mem_copy(qaddr, mut qbuf)
+                assert qbuf[0u64] == 0xA0u8 && qbuf[15u64] == 0xAFu8
+            },
+            .None => assert false,
+        }
+        assert clot_locate_model_quads(addr, img.len(), 0x1234u64) is .None
     }
 }

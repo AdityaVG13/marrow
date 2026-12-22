@@ -1,0 +1,989 @@
+namespace runtime
+
+// Live runtime bridges for:
+// - 3D `gpu.BeamRenderer` queueing from `HostBridge` (`marrow.Gpu.line_draw`)
+// - Lossless `.mvid` (`MVID1`) video recording (`POST /record/start`, `stop`, `status`)
+// - Exhaustive `agent.WorldAction` (16 variants) -> `CmdRing` encoding
+// - `bot.BotController.step_tick` -> `HostFrame` virtual input
+// - `diag.TraceRing` Perfetto span & `diag.FrameProfiler` recording
+
+priv const MAX_MVID_BYTES: u64 = 536_870_912u64
+priv const MAX_TYPED_CHARS: u64 = 1024u64
+priv const VANILLA_FILL_LIMIT: i64 = 32768i64
+priv const MAX_BLOCK_BATCH_EDITS: u64 = 4000u64
+priv const STANDING_EYE_HEIGHT: f64 = 1.62f64
+
+priv fn clamp_u32_us(us: u64) -> u32 {
+    if us > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { us.to_u32() }
+}
+
+priv fn span_elapsed_us(t0: u64, t1: u64) -> u64 {
+    if t1 <= t0 { 0u64 } else { (t1 - t0) / 1000u64 }
+}
+
+priv fn has_ctrl_char(s: str) -> bool {
+    let raw: [u8] = s
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let c: u8 = raw[i]
+        if c == 0u8 || c == '\n' || c == '\r' {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn fmt_f64_clean(val: f64) -> str {
+    if !std.f64.is_finite(val) {
+        return "0"
+    }
+    let clean: f64 = if val == 0.0f64 { 0.0f64 } else { val }
+    let s: str = ""
+    std.text.push_f64_shortest_compact(mut s, clean)
+    s
+}
+
+priv fn push_cmd_str(ring_addr: u64, opcode: u16, flags: u16, text: str) -> bool needs { sys.SysC } {
+    if ring_addr == 0u64 || text.len() == 0u64 {
+        return false
+    }
+    let raw: [u8] = text
+    raw_cmd_push(ring_addr, opcode, flags, raw)
+}
+
+priv fn dim_exec_prefix(dim: i32) -> str {
+    if dim == -1i32 {
+        "execute in minecraft:the_nether run "
+    } else if dim == 1i32 {
+        "execute in minecraft:the_end run "
+    } else {
+        ""
+    }
+}
+
+priv fn parse_u32_strict(s: str) -> Option<u32> {
+    if s.len() == 0u64 {
+        return .None
+    }
+    let raw: [u8] = s
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let c: u8 = raw[i]
+        if c < '0' || c > '9' {
+            return .None
+        }
+        i += 1u64
+    }
+    let v: u64 = try {
+        std.num.parse_u64(s)?
+    } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    if v > 0xFFFF_FFFFu64 {
+        return .None
+    }
+    .Some(v.to_u32())
+}
+
+// ---------------------------------------------------------------------------
+// 1. 3D BeamRenderer batch routing
+// ---------------------------------------------------------------------------
+
+/// Appends `draws` collected from `marrow.Gpu.line_draw` into `core.beams`
+/// (additive or `gpu.BEAM_ADDITIVE_HDR` flagged) or `core.beams_alpha`.
+pub fn append_beam_draws(mut core: RuntimeCore, draws: Vec<marrow.BeamDrawCall>) {
+    let di: u64 = 0u64
+    while di < draws.len() {
+        let add_call: bool = draws[di].additive
+        let si: u64 = 0u64
+        while si < draws[di].segments.len() {
+            let s: marrow.BeamSegment = draws[di].segments[si]
+            let gseg: gpu.BeamSegment = gpu.BeamSegment {
+                rel_start: s.rel_start,
+                width: s.width,
+                rel_end: s.rel_end,
+                glow_or_dash: s.glow_or_dash,
+                rgba_start: s.rgba_start,
+                rgba_end: s.rgba_end,
+                uv_flags: s.uv_flags,
+            }
+            if add_call || (s.uv_flags[0] & gpu.BEAM_ADDITIVE_HDR) != 0u16 {
+                gpu.WireframeBuilder.push_segment(mut core.beams.builder, gseg)
+            } else {
+                gpu.WireframeBuilder.push_segment(mut core.beams_alpha.builder, gseg)
+            }
+            si += 1u64
+        }
+        di += 1u64
+    }
+    if (core.host_flags & wire.HOST_FLAG_SERVER) == 0u32
+        && (gpu.BeamRenderer.count(core.beams) > 0u32 || gpu.BeamRenderer.count(core.beams_alpha) > 0u32)
+    {
+        core.active_hooks_mask = core.active_hooks_mask | wire.HOOK_WORLD_RENDER_INSTANCED
+    }
+}
+
+/// Drains queued `marrow.Gpu.line_draw` batches out of `HostBridge` into
+/// `core.beams` and `core.beams_alpha`.
+pub fn drain_bridge_beams(mut core: RuntimeCore) needs { RtC } {
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 {
+        return
+    }
+    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+    let draws: Vec<marrow.BeamDrawCall> = std.mem.replace<Vec<marrow.BeamDrawCall>>(
+        mut b.sim.beam_draws,
+        Vec.new<marrow.BeamDrawCall>(),
+    )
+    std.hot.box_put<HostBridge>(bh, move b)
+    if draws.len() > 0u64 {
+        append_beam_draws(mut core, draws)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Lossless `.mvid` (`MVID1`) video recording
+// ---------------------------------------------------------------------------
+
+priv fn mvid_resolve_path(game_dir: str, out_path: str) -> str {
+    if out_path.len() == 0u64 {
+        return ""
+    }
+    if std.path.is_abs_in(std.path.host_flavor(), out_path) || out_path.starts_with("/") {
+        out_path.clone()
+    } else if game_dir.len() > 0u64 {
+        path_join(game_dir, out_path)
+    } else {
+        out_path.clone()
+    }
+}
+
+priv fn mvid_session_matches(rec: video.RecordSession) -> bool {
+    rec.config.codec == video.RecordCodec.MvidRle
+        || rec.out_path.ends_with(".mvid")
+        || (rec.config.codec != video.RecordCodec.PngSeq && rec.out_path.len() == 0u64)
+}
+
+priv fn mvid_drain_ring_to_idle(mut rec: video.RecordSession) {
+    let guard: u8 = 0u8
+    while rec.ring.in_flight > 0u8 && guard < 32u8 {
+        match video.PboRing.flush_next(mut rec.ring) {
+            .Some(slot) => video.PboRing.release(mut rec.ring, slot),
+            .None => break,
+        }
+        guard += 1u8
+    }
+    if rec.state == video.RecordState.Draining && rec.ring.in_flight == 0u8 {
+        rec.state = video.RecordState.Idle
+    }
+}
+
+/// Patches the 32-byte `MVID1` header `frame_count`, flushes the buffered `.mvid`
+/// stream atomically to disk when `out_path` is non-empty, and resets `core.mvid`.
+pub fn mvid_finalize(mut core: RuntimeCore) needs { std.sys.Fs } {
+    mvid_drain_ring_to_idle(mut core.agent.rec)
+    if !core.mvid.active {
+        return
+    }
+    let out_rel: str = core.mvid.out_path.clone()
+    let frame_count: u32 = core.mvid.frame_count
+    let raw_bytes: std.bytes.Bytes = std.mem.replace<std.bytes.Bytes>(
+        mut core.mvid.buf,
+        std.bytes.Bytes.new(),
+    )
+    let raw: Vec<u8> = raw_bytes.into_vec()
+    core.mvid.active = false
+    core.mvid.out_path = ""
+    core.mvid.session_started_ns = 0u64
+    core.mvid.width = 0u32
+    core.mvid.height = 0u32
+    core.mvid.fps = 0u32
+    core.mvid.flags = 0u32
+    core.mvid.frame_count = 0u32
+    core.mvid.scratch_rgba = Vec.new<u8>()
+
+    if raw.len() < video.MVID_HEADER_BYTES {
+        return
+    }
+    let patched: bool = try {
+        video.patch_mvid_frame_count(mut raw.view_of_mut(), frame_count)?
+        true
+    } catch {
+        video.VideoError.Truncated => false,
+        video.VideoError.BadMagic => false,
+        video.VideoError.BadVersion => false,
+        video.VideoError.BadDimensions => false,
+        video.VideoError.BadChecksum => false,
+        video.VideoError.FrameTooLarge => false,
+        video.VideoError.BadRle => false,
+    }
+    if !patched {
+        core.last_error = "mvid header patch failed"
+        return
+    }
+    let dest: str = mvid_resolve_path(core.game_dir, out_rel)
+    if dest.len() == 0u64 {
+        return
+    }
+    let parent_dir: str = try {
+        std.path.parent_in(std.path.host_flavor(), dest)?
+    } catch {
+        std.NotFound { .. } => "",
+    }
+    if parent_dir.len() > 0u64 {
+        let _mk: bool = try {
+            std.sys.Fs.make_dir_all(parent_dir)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+    let _ok: bool = try {
+        std.sys.Fs.write_atomic(dest, raw.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            core.last_error = "mvid write failed: ${dest}"
+            false
+        },
+    }
+}
+
+priv fn mvid_sync_state(mut core: RuntimeCore, fbw: i32, fbh: i32) needs { std.sys.Fs } {
+    if core.mvid.active {
+        let stopped: bool = core.agent.rec.state != video.RecordState.Recording
+        let restarted: bool = core.agent.rec.started_at_ns != core.mvid.session_started_ns
+            || core.agent.rec.out_path != core.mvid.out_path
+            || (core.agent.rec.ring.captured_frames == 0u64 && core.mvid.frame_count > 0u32)
+        if stopped || restarted {
+            mvid_finalize(mut core)
+        }
+    }
+    if !core.mvid.active
+        && core.agent.rec.state == video.RecordState.Recording
+        && mvid_session_matches(core.agent.rec)
+    {
+        let w: u32 = if core.agent.rec.config.width > 0u32 {
+            core.agent.rec.config.width
+        } else if fbw > 0i32 {
+            fbw.to_u32()
+        } else {
+            0u32
+        }
+        let h: u32 = if core.agent.rec.config.height > 0u32 {
+            core.agent.rec.config.height
+        } else if fbh > 0i32 {
+            fbh.to_u32()
+        } else {
+            0u32
+        }
+        if w == 0u32 || h == 0u32 || w > video.MAX_DIM || h > video.MAX_DIM {
+            return
+        }
+        let px: u64 = w.to_u64() * h.to_u64()
+        if px == 0u64 || px > video.MAX_FRAME_PIXELS || px * 4u64 > 0x7FFF_FFFFu64 {
+            return
+        }
+        let fps: u32 = video.clamp_fps(core.agent.rec.config.fps)
+        let flags: u32 = video.MVID_FLAG_RLE_RGBA8
+            | (if core.agent.rec.config.flip_y { video.MVID_FLAG_FLIP_Y } else { 0u32 })
+        let hdr: video.MvidHeader = video.MvidHeader {
+            width: w,
+            height: h,
+            fps: fps,
+            flags: flags,
+            frame_count: 0u32,
+            reserved: 0u32,
+        }
+        core.mvid.buf = std.bytes.Bytes.with_capacity(video.MVID_HEADER_BYTES + 4096u64)
+        let ok: bool = try {
+            video.append_mvid_header(mut core.mvid.buf, hdr)?
+            true
+        } catch {
+            video.VideoError.Truncated => false,
+            video.VideoError.BadMagic => false,
+            video.VideoError.BadVersion => false,
+            video.VideoError.BadDimensions => false,
+            video.VideoError.BadChecksum => false,
+            video.VideoError.FrameTooLarge => false,
+            video.VideoError.BadRle => false,
+        }
+        if !ok {
+            core.mvid.buf = std.bytes.Bytes.new()
+            return
+        }
+        core.mvid.active = true
+        core.mvid.out_path = core.agent.rec.out_path.clone()
+        core.mvid.session_started_ns = core.agent.rec.started_at_ns
+        core.mvid.width = w
+        core.mvid.height = h
+        core.mvid.fps = fps
+        core.mvid.flags = flags
+        core.mvid.frame_count = 0u32
+        let need_bytes: u64 = px * 4u64
+        if core.mvid.scratch_rgba.len() != need_bytes {
+            core.mvid.scratch_rgba = Vec.filled<u8>(need_bytes, 0u8)
+        }
+        core.agent.rec.bytes_written += video.MVID_HEADER_BYTES
+    }
+}
+
+priv fn mvid_commit_scratch_slot(mut core: RuntimeCore, slot: u8) -> bool needs { std.sys.Fs } {
+    let px: u64 = core.mvid.width.to_u64() * core.mvid.height.to_u64()
+    let byte_len: u64 = px * 4u64
+    if core.mvid.scratch_rgba.len() != byte_len || core.mvid.frame_count == 0xFFFF_FFFFu32 {
+        video.PboRing.release(mut core.agent.rec.ring, slot)
+        core.agent.rec.ring.dropped_frames += 1u64
+        return false
+    }
+    let ai: u64 = 3u64
+    while ai < byte_len {
+        core.mvid.scratch_rgba[ai] = 255u8
+        ai += 4u64
+    }
+    let frame_idx: u64 = wire.get_u64_le(core.frame.bytes, wire.HF_FRAME_INDEX)
+    let pts_us: u64 = video.frame_pts_us(core.mvid.frame_count.to_u64(), core.mvid.fps)
+    let before: u64 = core.mvid.buf.len()
+    let appended: bool = try {
+        video.append_mvid_frame(mut core.mvid.buf, frame_idx, pts_us, core.mvid.scratch_rgba.view_of(), px)?
+        true
+    } catch {
+        video.VideoError.Truncated => false,
+        video.VideoError.BadMagic => false,
+        video.VideoError.BadVersion => false,
+        video.VideoError.BadDimensions => false,
+        video.VideoError.BadChecksum => false,
+        video.VideoError.FrameTooLarge => false,
+        video.VideoError.BadRle => false,
+    }
+    if !appended {
+        video.PboRing.release(mut core.agent.rec.ring, slot)
+        core.agent.rec.ring.dropped_frames += 1u64
+        return false
+    }
+    let written: u64 = core.mvid.buf.len() - before
+    core.mvid.frame_count += 1u32
+    let _mr: bool = video.PboRing.mark_ready(mut core.agent.rec.ring, slot)
+    video.RecordSession.finish_slot(mut core.agent.rec, slot, written)
+    if core.agent.rec.state != video.RecordState.Recording {
+        mvid_finalize(mut core)
+    } else if core.mvid.buf.len() >= MAX_MVID_BYTES {
+        video.RecordSession.request_stop(mut core.agent.rec)
+        mvid_finalize(mut core)
+        core.last_error = "mvid buffer reached 512 MiB limit; recording finalized"
+    }
+    true
+}
+
+/// Captures one lossless RGBA8 frame from framebuffer `0` into `core.mvid` when
+/// `core.agent.rec` is active and its pacer (`FixedStep` or `Realtime`) triggers.
+pub fn mvid_capture_gl_frame(mut core: RuntimeCore, fbw: i32, fbh: i32) needs { sys.SysC, std.sys.Fs } {
+    mvid_sync_state(mut core, fbw, fbh)
+    if !core.mvid.active || core.agent.rec.state != video.RecordState.Recording {
+        return
+    }
+    let rw: i32 = core.mvid.width.to_i32()
+    let rh: i32 = core.mvid.height.to_i32()
+    if fbw <= 0i32 || fbh <= 0i32 || fbw < rw || fbh < rh {
+        return
+    }
+    let .Some(slot) = video.RecordSession.try_begin_from_host_frame(mut core.agent.rec, core.frame.bytes) else {
+        return
+    }
+    let need_bytes: u64 = core.mvid.width.to_u64() * core.mvid.height.to_u64() * 4u64
+    if core.mvid.scratch_rgba.len() != need_bytes {
+        core.mvid.scratch_rgba = Vec.filled<u8>(need_bytes, 0u8)
+    }
+    let got: i32 = sys.SysC.msys_gl_read_pbo_rgba8(0u32, 0i32, 0i32, rw, rh, mut core.mvid.scratch_rgba.view_of_mut())
+    if got < 0i32 || got.to_u64() != need_bytes {
+        video.PboRing.release(mut core.agent.rec.ring, slot)
+        core.agent.rec.ring.dropped_frames += 1u64
+        if core.agent.rec.state == video.RecordState.Draining && core.agent.rec.ring.in_flight == 0u8 {
+            core.agent.rec.state = video.RecordState.Idle
+            mvid_finalize(mut core)
+        }
+        return
+    }
+    let _ok: bool = mvid_commit_scratch_slot(mut core, slot)
+}
+
+/// Captures one caller-supplied RGBA8 frame through the live `.mvid` pacing,
+/// alpha-forcing (`A = 255`), PackBits RLE, CRC-32, and atomic flush pipeline.
+pub fn mvid_capture_rgba_frame(
+    mut core: RuntimeCore,
+    w: i32,
+    h: i32,
+    rgba: [u8],
+) -> bool needs { std.sys.Fs } {
+    mvid_sync_state(mut core, w, h)
+    if !core.mvid.active || core.agent.rec.state != video.RecordState.Recording {
+        return false
+    }
+    if w <= 0i32 || h <= 0i32 || w.to_u32() != core.mvid.width || h.to_u32() != core.mvid.height {
+        return false
+    }
+    let need_bytes: u64 = core.mvid.width.to_u64() * core.mvid.height.to_u64() * 4u64
+    if rgba.len() != need_bytes {
+        return false
+    }
+    let .Some(slot) = video.RecordSession.try_begin_from_host_frame(mut core.agent.rec, core.frame.bytes) else {
+        return false
+    }
+    if core.mvid.scratch_rgba.len() != need_bytes {
+        core.mvid.scratch_rgba = Vec.filled<u8>(need_bytes, 0u8)
+    }
+    let i: u64 = 0u64
+    while i < need_bytes {
+        core.mvid.scratch_rgba[i] = rgba[i]
+        i += 1u64
+    }
+    mvid_commit_scratch_slot(mut core, slot)
+}
+
+// ---------------------------------------------------------------------------
+// 3. `agent.take_pending_world_actions` -> `CmdRing`
+// ---------------------------------------------------------------------------
+
+priv fn push_fill_blocks_numeric(
+    cmd_ring: u64,
+    min_x: i32,
+    min_y: i32,
+    min_z: i32,
+    max_x: i32,
+    max_y: i32,
+    max_z: i32,
+    def_id: u32,
+    state_meta: u16,
+) needs { sys.SysC } {
+    if min_x == max_x && min_y == max_y && min_z == max_z {
+        let payload: [u8; 16] = [0u8; 16]
+        wire.put_i32_le(mut payload, 0u64, min_x)
+        wire.put_i32_le(mut payload, 4u64, min_y)
+        wire.put_i32_le(mut payload, 8u64, min_z)
+        wire.put_u32_le(mut payload, 12u64, def_id)
+        let _ok: bool = raw_cmd_push(cmd_ring, wire.CMD_SET_BLOCK, 0u16, payload)
+        return
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64 + 64u64 * 16u64)
+    buf.push_u32_le(0u32)
+    buf.push_u32_le(0u32)
+    let count: u64 = 0u64
+    let y: i64 = min_y.to_i64()
+    while y <= max_y.to_i64() {
+        let z: i64 = min_z.to_i64()
+        while z <= max_z.to_i64() {
+            let x: i64 = min_x.to_i64()
+            while x <= max_x.to_i64() {
+                buf.push_u64_le(marrow.pack_block_pos(x.to_i32(), y.to_i32(), z.to_i32()))
+                buf.push_u32_le(def_id)
+                buf.push_u16_le(state_meta)
+                buf.push_u16_le(0u16)
+                count += 1u64
+                if count >= MAX_BLOCK_BATCH_EDITS {
+                    buf.put_u32_le(0u64, count.to_u32())
+                    let _ok: bool = raw_cmd_push(cmd_ring, wire.CMD_BLOCK_BATCH, 0u16, buf.view_of())
+                    buf.clear()
+                    buf.push_u32_le(0u32)
+                    buf.push_u32_le(0u32)
+                    count = 0u64
+                }
+                x += 1i64
+            }
+            z += 1i64
+        }
+        y += 1i64
+    }
+    if count > 0u64 {
+        buf.put_u32_le(0u64, count.to_u32())
+        let _ok: bool = raw_cmd_push(cmd_ring, wire.CMD_BLOCK_BATCH, 0u16, buf.view_of())
+    }
+}
+
+priv fn push_fill_blocks_exec(
+    cmd_ring: u64,
+    min_x: i32,
+    min_y: i32,
+    min_z: i32,
+    max_x: i32,
+    max_y: i32,
+    max_z: i32,
+    block_id: str,
+) needs { sys.SysC } {
+    if min_x == max_x && min_y == max_y && min_z == max_z {
+        let _ok: bool = push_cmd_str(cmd_ring, wire.CMD_EXEC, 0u16, "setblock ${min_x} ${min_y} ${min_z} ${block_id}")
+        return
+    }
+    let dx: i64 = max_x.to_i64() - min_x.to_i64() + 1i64
+    let dy: i64 = max_y.to_i64() - min_y.to_i64() + 1i64
+    let dz: i64 = max_z.to_i64() - min_z.to_i64() + 1i64
+    if dx * dy * dz <= VANILLA_FILL_LIMIT {
+        let _ok: bool = push_cmd_str(
+            cmd_ring,
+            wire.CMD_EXEC,
+            0u16,
+            "fill ${min_x} ${min_y} ${min_z} ${max_x} ${max_y} ${max_z} ${block_id}",
+        )
+        return
+    }
+    // Split along Y (or X when a single Y-layer exceeds the 32,768 vanilla /fill cap).
+    let layer: i64 = dx * dz
+    if layer > 0i64 && layer <= VANILLA_FILL_LIMIT {
+        let step_y: i64 = VANILLA_FILL_LIMIT / layer
+        let cy: i64 = min_y.to_i64()
+        while cy <= max_y.to_i64() {
+            let ey: i64 = if cy + step_y - 1i64 <= max_y.to_i64() { cy + step_y - 1i64 } else { max_y.to_i64() }
+            let _ok: bool = push_cmd_str(
+                cmd_ring,
+                wire.CMD_EXEC,
+                0u16,
+                "fill ${min_x} ${cy} ${min_z} ${max_x} ${ey} ${max_z} ${block_id}",
+            )
+            cy = ey + 1i64
+        }
+    } else if dx > 0i64 && dz > 0i64 {
+        let step_x: i64 = if dz <= VANILLA_FILL_LIMIT { VANILLA_FILL_LIMIT / dz } else { 1i64 }
+        let cy: i64 = min_y.to_i64()
+        while cy <= max_y.to_i64() {
+            let cx: i64 = min_x.to_i64()
+            while cx <= max_x.to_i64() {
+                let ex: i64 = if cx + step_x - 1i64 <= max_x.to_i64() { cx + step_x - 1i64 } else { max_x.to_i64() }
+                let _ok: bool = push_cmd_str(
+                    cmd_ring,
+                    wire.CMD_EXEC,
+                    0u16,
+                    "fill ${cx} ${cy} ${min_z} ${ex} ${cy} ${max_z} ${block_id}",
+                )
+                cx = ex + 1i64
+            }
+            cy += 1i64
+        }
+    }
+}
+
+priv fn push_utf8_typed_chars(mut core: RuntimeCore, text: str) {
+    let raw: [u8] = text
+    let i: u64 = 0u64
+    while i < raw.len() && core.typed_chars.len() < MAX_TYPED_CHARS {
+        let dec: Option<(u32, u64)> = try {
+            let d: std.text.Decoded = std.bytes.decode_utf8_at(raw, i)?
+            let cp: u32 = d.c
+            .Some((cp, d.len))
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+        match dec {
+            .Some((cp, step)) => {
+                if cp > 0u32 {
+                    core.typed_chars.push(cp)
+                }
+                i += if step > 0u64 { step } else { 1u64 }
+            },
+            .None => {
+                i += 1u64
+            },
+        }
+    }
+}
+
+/// Drains all queued `agent.WorldAction` items (all 16 variants) and encodes
+/// matching `wire.CMD_*` records into the off-heap `CmdRing`.
+pub fn drain_world_actions(mut core: RuntimeCore) needs { sys.SysC } {
+    let actions: Vec<agent.WorldAction> = agent.take_pending_world_actions(mut core.agent)
+    if actions.len() == 0u64 {
+        return
+    }
+    let cmd_ring: u64 = wire.get_u64_le(core.frame.bytes, wire.HF_CMD_RING_ADDR)
+    let i: u64 = 0u64
+    while i < actions.len() {
+        match actions[i] {
+            .Teleport { x, y, z, yaw, pitch, dim } => {
+                if cmd_ring != 0u64 {
+                    let payload: [u8; 40] = [0u8; 40]
+                    wire.put_u64_le(mut payload, 0u64, x.to_bits())
+                    wire.put_u64_le(mut payload, 8u64, y.to_bits())
+                    wire.put_u64_le(mut payload, 16u64, z.to_bits())
+                    wire.put_i32_le(mut payload, 24u64, dim)
+                    wire.put_u32_le(mut payload, 28u64, yaw.to_bits())
+                    wire.put_u32_le(mut payload, 32u64, pitch.to_bits())
+                    wire.put_u32_le(mut payload, 36u64, 0u32)
+                    let _ok: bool = raw_cmd_push(cmd_ring, wire.CMD_TELEPORT, 0u16, payload)
+                }
+            },
+            .Give { item_id, count, meta_id: _, aux_val: _, snbt } => {
+                if item_id.len() > 0u64 && count > 0u32 && !has_ctrl_char(item_id) && !has_ctrl_char(snbt) {
+                    let cmd: str = if snbt.len() > 0u64 {
+                        "give @p ${item_id}${snbt} ${count}"
+                    } else {
+                        "give @p ${item_id} ${count}"
+                    }
+                    let _ok: bool = push_cmd_str(cmd_ring, wire.CMD_EXEC, 0u16, cmd)
+                }
+            },
+            .SpawnEntity { entity_id, x, y, z, yaw: _, dim, meta_id: _, snbt } => {
+                if entity_id.len() > 0u64 && !has_ctrl_char(entity_id) && !has_ctrl_char(snbt) {
+                    let pfx: str = dim_exec_prefix(dim)
+                    let xs: str = fmt_f64_clean(x)
+                    let ys: str = fmt_f64_clean(y)
+                    let zs: str = fmt_f64_clean(z)
+                    let cmd: str = if snbt.len() > 0u64 {
+                        "${pfx}summon ${entity_id} ${xs} ${ys} ${zs} ${snbt}"
+                    } else {
+                        "${pfx}summon ${entity_id} ${xs} ${ys} ${zs}"
+                    }
+                    let _ok: bool = push_cmd_str(cmd_ring, wire.CMD_EXEC, 0u16, cmd)
+                }
+            },
+            .FillBlocks { min_x, min_y, min_z, max_x, max_y, max_z, block_id, state_meta } => {
+                if cmd_ring != 0u64 && block_id.len() > 0u64 && !has_ctrl_char(block_id) {
+                    let lx: i32 = if min_x <= max_x { min_x } else { max_x }
+                    let hx: i32 = if min_x <= max_x { max_x } else { min_x }
+                    let ly: i32 = if min_y <= max_y { min_y } else { max_y }
+                    let hy: i32 = if min_y <= max_y { max_y } else { min_y }
+                    let lz: i32 = if min_z <= max_z { min_z } else { max_z }
+                    let hz: i32 = if min_z <= max_z { max_z } else { min_z }
+                    match parse_u32_strict(block_id) {
+                        .Some(def_id) => push_fill_blocks_numeric(cmd_ring, lx, ly, lz, hx, hy, hz, def_id, state_meta),
+                        .None => push_fill_blocks_exec(cmd_ring, lx, ly, lz, hx, hy, hz, block_id),
+                    }
+                }
+            },
+            .LoadSchematic { path, x, y, z, include_air } => {
+                if path.len() > 0u64 && !has_ctrl_char(path) {
+                    let cmd: str = if include_air {
+                        "place template ${path} ${x} ${y} ${z} none none 1.0 0"
+                    } else {
+                        "place template ${path} ${x} ${y} ${z}"
+                    }
+                    let _ok: bool = push_cmd_str(cmd_ring, wire.CMD_EXEC, 0u16, cmd)
+                }
+            },
+            .LoadChunk { cx, cz, dim, ticket } => {
+                let bx: i32 = cx << 4i32
+                let bz: i32 = cz << 4i32
+                if ticket {
+                    let pfx: str = dim_exec_prefix(dim)
+                    let _ok: bool = push_cmd_str(cmd_ring, wire.CMD_EXEC, 0u16, "${pfx}forceload add ${bx} ${bz}")
+                } else if cmd_ring != 0u64 {
+                    let payload: [u8; 16] = [0u8; 16]
+                    wire.put_i32_le(mut payload, 0u64, dim)
+                    wire.put_i32_le(mut payload, 4u64, bx)
+                    wire.put_i32_le(mut payload, 8u64, 0i32)
+                    wire.put_i32_le(mut payload, 12u64, bz)
+                    let _ok: bool = raw_cmd_push(cmd_ring, wire.CMD_DIRTY_CHUNK, 0u16, payload)
+                }
+            },
+            .UnloadChunk { cx, cz, dim } => {
+                let bx: i32 = cx << 4i32
+                let bz: i32 = cz << 4i32
+                let pfx: str = dim_exec_prefix(dim)
+                let _ok: bool = push_cmd_str(cmd_ring, wire.CMD_EXEC, 0u16, "${pfx}forceload remove ${bx} ${bz}")
+            },
+            .SaveWorld { flush } => {
+                let cmd: str = if flush { "save-all flush" } else { "save-all" }
+                let _ok: bool = push_cmd_str(cmd_ring, wire.CMD_EXEC, 0u16, cmd)
+            },
+            .ReloadWorld => {
+                let _ok: bool = push_cmd_str(cmd_ring, wire.CMD_EXEC, 0u16, "reload")
+            },
+            .SetTime { ticks, lock } => {
+                let safe_ticks: i64 = if ticks < 0i64 { 0i64 } else { ticks }
+                let _ok: bool = push_cmd_str(cmd_ring, wire.CMD_EXEC, 0u16, "time set ${safe_ticks}")
+                if lock {
+                    let _ok2: bool = push_cmd_str(cmd_ring, wire.CMD_EXEC, 0u16, "gamerule doDaylightCycle false")
+                }
+            },
+            .SetWeather { kind, ticks } => {
+                if kind == "clear" || kind == "rain" || kind == "thunder" {
+                    let cmd: str = if ticks == 0u32 {
+                        "weather ${kind}"
+                    } else if core.mc_version == wire.MC_1_7_10 {
+                        let secs: u32 = (ticks + 19u32) / 20u32
+                        "weather ${kind} ${secs}"
+                    } else {
+                        "weather ${kind} ${ticks}t"
+                    }
+                    let _ok: bool = push_cmd_str(cmd_ring, wire.CMD_EXEC, 0u16, cmd)
+                }
+            },
+            .Chat { text } => {
+                if text.len() > 0u64 && !text.starts_with("/") && !has_ctrl_char(text) {
+                    let _ok: bool = push_cmd_str(cmd_ring, wire.CMD_CHAT, 0u16, text)
+                }
+            },
+            .ClickSlot { screen_id, rev, slot_region, index, button, shift, action } => {
+                if cmd_ring != 0u64 {
+                    let reg_b: [u8] = slot_region
+                    let act_b: [u8] = action
+                    let reg_n: u64 = if reg_b.len() > 255u64 { 255u64 } else { reg_b.len() }
+                    let act_n: u64 = if act_b.len() > 255u64 { 255u64 } else { act_b.len() }
+                    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64 + reg_n + act_n)
+                    buf.push_u16_le(screen_id)
+                    buf.push_u16_le(index)
+                    buf.push_u32_le(rev)
+                    buf.push_byte(button)
+                    buf.push_byte(if shift { 1u8 } else { 0u8 })
+                    buf.push_byte(reg_n.to_u8())
+                    buf.push_byte(act_n.to_u8())
+                    buf.push_u32_le(0u32)
+                    if reg_n > 0u64 {
+                        buf.push_bytes(reg_b[0u64..reg_n])
+                    }
+                    if act_n > 0u64 {
+                        buf.push_bytes(act_b[0u64..act_n])
+                    }
+                    let _ok: bool = raw_cmd_push(cmd_ring, wire.CMD_INVENTORY_DELTA, screen_id, buf.view_of())
+                }
+            },
+            .SelectHotbar { slot } => {
+                if slot <= 8u8 {
+                    let key_code: u32 = marrow.KEY_1 + slot.to_u32()
+                    core.keys_tapped_tick = bitmap_set(mut core.keys_tapped_tick, key_code, true)
+                    core.keys_tapped_frame = bitmap_set(mut core.keys_tapped_frame, key_code, true)
+                    if cmd_ring != 0u64 {
+                        let payload: [u8; 4] = [slot, 0u8, 0u8, 0u8]
+                        let _ok: bool = raw_cmd_push(cmd_ring, wire.CMD_STACK_MUTATE, 1u16, payload)
+                    }
+                }
+            },
+            .TypeText { text } => {
+                push_utf8_typed_chars(mut core, text)
+                if cmd_ring != 0u64 && text.len() > 0u64 {
+                    let raw: [u8] = text
+                    let max_n: u64 = wire.CMD_MAX_PAYLOAD_BYTES - 4u64
+                    let n: u64 = if raw.len() > max_n { max_n } else { raw.len() }
+                    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64 + n)
+                    // op = 2 distinguishes typed-text injection from op = 1 OS clipboard write.
+                    buf.push_byte(2u8)
+                    buf.push_byte(0u8)
+                    buf.push_byte(0u8)
+                    buf.push_byte(0u8)
+                    buf.push_bytes(raw[0u64..n])
+                    let _ok: bool = raw_cmd_push(cmd_ring, wire.CMD_CLIPBOARD, 0u16, buf.view_of())
+                }
+            },
+            .AttackEntity { entity_id } => {
+                if cmd_ring != 0u64 && entity_id != 0u64 {
+                    let payload: [u8; 24] = [0u8; 24]
+                    wire.put_u32_le(mut payload, 0u64, (entity_id & 0xFFFF_FFFFu64).to_u32())
+                    wire.put_u32_le(mut payload, 4u64, 1.0f32.to_bits())
+                    wire.put_u64_le(mut payload, 8u64, 0u64)
+                    wire.put_u64_le(mut payload, 16u64, entity_id)
+                    let _ok: bool = raw_cmd_push(cmd_ring, wire.CMD_APPLY_DAMAGE, 1u16, payload)
+                }
+            },
+        }
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. `bot.BotController.step_tick` -> `HostFrame` virtual input
+// ---------------------------------------------------------------------------
+
+priv fn apply_virtual_key(mut core: RuntimeCore, code: u32, down: bool) {
+    let was_down: bool = bitmap_get(core.keys_down, code)
+    core.keys_down = bitmap_set(mut core.keys_down, code, down)
+    wire.key_bitmap_set(mut core.frame.bytes, code, down)
+    if down && !was_down {
+        core.keys_tapped_tick = bitmap_set(mut core.keys_tapped_tick, code, true)
+        core.keys_tapped_frame = bitmap_set(mut core.keys_tapped_frame, code, true)
+    }
+}
+
+/// Advances `core.agent.bot_ctrl` by one tick using the live `BotPose` from
+/// `core.frame` and writes `VirtualInput` key bitmap bits, mouse attack/use flags,
+/// modifier mask, and gaze yaw/pitch into `HostFrame` with zero OS cursor steal.
+pub fn step_bot_controller(mut core: RuntimeCore, frame_addr: u64) needs { sys.SysC } {
+    core.client_tick += 1u64
+    let srv_tick: u64 = wire.get_u64_le(core.frame.bytes, wire.HF_SERVER_TICK)
+    let tick: u64 = if srv_tick > core.client_tick { srv_tick } else { core.client_tick }
+
+    let cur_target: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_TARGET_BLOCK_ID)
+    let block_broken: bool = core.prev_target_block_id != 0u32 && cur_target == 0u32
+    core.prev_target_block_id = cur_target
+
+    let had_work: bool = !bot.is_idle(core.agent.bot_ctrl)
+        || bot.queued_count(core.agent.bot_ctrl) > 0u32
+    if !had_work && !core.bot_driving {
+        return
+    }
+
+    let raw_cx: f64 = wire.get_f64_le(core.frame.bytes, wire.HF_CAM_POS)
+    let raw_cy: f64 = wire.get_f64_le(core.frame.bytes, wire.HF_CAM_POS + 8u64)
+    let raw_cz: f64 = wire.get_f64_le(core.frame.bytes, wire.HF_CAM_POS + 16u64)
+    let cx: f64 = if std.f64.is_finite(raw_cx) { raw_cx } else { 0.0f64 }
+    let cy: f64 = if std.f64.is_finite(raw_cy) { raw_cy } else { STANDING_EYE_HEIGHT }
+    let cz: f64 = if std.f64.is_finite(raw_cz) { raw_cz } else { 0.0f64 }
+
+    let px: f64 = wire.get_f64_le(core.frame.bytes, wire.HF_PREV_CAM_POS)
+    let py: f64 = wire.get_f64_le(core.frame.bytes, wire.HF_PREV_CAM_POS + 8u64)
+    let pz: f64 = wire.get_f64_le(core.frame.bytes, wire.HF_PREV_CAM_POS + 16u64)
+    let has_prev: bool = std.f64.is_finite(px)
+        && std.f64.is_finite(py)
+        && std.f64.is_finite(pz)
+        && (px != 0.0f64 || py != 0.0f64 || pz != 0.0f64)
+    let vx: f32 = if has_prev { (cx - px).to_f32() } else { 0.0f32 }
+    let vy: f32 = if has_prev { (cy - py).to_f32() } else { 0.0f32 }
+    let vz: f32 = if has_prev { (cz - pz).to_f32() } else { 0.0f32 }
+
+    let raw_yaw: f32 = wire.get_f32_le(core.frame.bytes, wire.HF_CAM_YAW)
+    let raw_pitch: f32 = wire.get_f32_le(core.frame.bytes, wire.HF_CAM_PITCH)
+    let yaw: f32 = if std.f32.is_finite(raw_yaw) { raw_yaw } else { 0.0f32 }
+    let pitch: f32 = if std.f32.is_finite(raw_pitch) { raw_pitch } else { 0.0f32 }
+    let in_water: bool = wire.get_u32_le(core.frame.bytes, wire.HF_EYE_IN_WATER) != 0u32
+
+    let pose: bot.BotPose = bot.BotPose {
+        x: cx,
+        y: cy - STANDING_EYE_HEIGHT,
+        z: cz,
+        eye_y: cy,
+        yaw: yaw,
+        pitch: pitch,
+        vx: vx,
+        vy: vy,
+        vz: vz,
+        on_ground: !in_water,
+        in_water: in_water,
+    }
+    let vi: bot.VirtualInput = bot.step_tick(mut core.agent.bot_ctrl, pose, block_broken, tick)
+
+    if core.bot_hotbar_key != 0u32 {
+        apply_virtual_key(mut core, core.bot_hotbar_key, false)
+        core.bot_hotbar_key = 0u32
+    }
+    apply_virtual_key(mut core, marrow.KEY_W, vi.forward)
+    apply_virtual_key(mut core, marrow.KEY_A, vi.left)
+    apply_virtual_key(mut core, marrow.KEY_S, vi.back)
+    apply_virtual_key(mut core, marrow.KEY_D, vi.right)
+    apply_virtual_key(mut core, marrow.KEY_SPACE, vi.jump)
+    apply_virtual_key(mut core, marrow.KEY_LEFT_SHIFT, vi.sneak)
+    apply_virtual_key(mut core, marrow.KEY_LEFT_CONTROL, vi.sprint)
+    if vi.hotbar_slot >= 0i8 && vi.hotbar_slot <= 8i8 {
+        let hk: u32 = marrow.KEY_1 + vi.hotbar_slot.to_u32()
+        apply_virtual_key(mut core, hk, true)
+        core.bot_hotbar_key = hk
+    }
+
+    let prev_btns: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_MOUSE_BUTTONS)
+    let next_btns: u32 = (prev_btns & (~3u32))
+        | (if vi.attack_hold { 1u32 } else { 0u32 })
+        | (if vi.use_hold { 2u32 } else { 0u32 })
+    if vi.attack_hold && (prev_btns & 1u32) == 0u32 {
+        core.mouse_clicked = true
+    }
+    if vi.use_hold && (prev_btns & 2u32) == 0u32 {
+        core.mouse_right_clicked = true
+    }
+    core.prev_mouse_buttons = next_btns
+    wire.put_u32_le(mut core.frame.bytes, wire.HF_MOUSE_BUTTONS, next_btns)
+
+    let prev_mods: u8 = core.key_mods & (~(marrow.MOD_SHIFT | marrow.MOD_CTRL))
+    let next_mods: u8 = prev_mods
+        | (if vi.sneak { marrow.MOD_SHIFT } else { 0u8 })
+        | (if vi.sprint { marrow.MOD_CTRL } else { 0u8 })
+    core.key_mods = next_mods
+    core.frame.bytes[wire.HF_KEY_MODS_MASK] = next_mods
+
+    if frame_addr != 0u64 {
+        sys.SysC.msys_mem_write(
+            frame_addr + wire.HF_KEY_BITMAP,
+            core.frame.bytes[wire.HF_KEY_BITMAP..(wire.HF_KEY_BITMAP + wire.HF_KEY_BITMAP_BYTES)],
+        )
+        raw_write_u32(frame_addr + wire.HF_MOUSE_BUTTONS, next_btns)
+        raw_write_u8(frame_addr + wire.HF_KEY_MODS_MASK, next_mods)
+    }
+
+    if vi.set_angles {
+        let vyaw: f32 = bot.wrap_deg(vi.yaw)
+        let vpitch: f32 = math.clamp_f32(vi.pitch, -90.0f32, 90.0f32)
+        wire.put_f32_le(mut core.frame.bytes, wire.HF_CAM_YAW, vyaw)
+        wire.put_f32_le(mut core.frame.bytes, wire.HF_CAM_PITCH, vpitch)
+        wire.put_f32_le(mut core.frame.bytes, wire.HF_OUT_FREECAM_YAW_PITCH, vyaw)
+        wire.put_f32_le(mut core.frame.bytes, wire.HF_OUT_FREECAM_YAW_PITCH + 4u64, vpitch)
+        if frame_addr != 0u64 {
+            raw_write_f32(frame_addr + wire.HF_CAM_YAW, vyaw)
+            raw_write_f32(frame_addr + wire.HF_CAM_PITCH, vpitch)
+            raw_write_f32(frame_addr + wire.HF_OUT_FREECAM_YAW_PITCH, vyaw)
+            raw_write_f32(frame_addr + wire.HF_OUT_FREECAM_YAW_PITCH + 4u64, vpitch)
+        }
+    }
+
+    // Keep driving true for one trailing tick after a job completes so held inputs are released cleanly.
+    core.bot_driving = had_work
+}
+
+// ---------------------------------------------------------------------------
+// 5. `diag.TraceRing` Perfetto spans & `diag.FrameProfiler` updates
+// ---------------------------------------------------------------------------
+
+/// Appends one complete-span (`ph: "X"`) microsecond event into `core.agent.trace`
+/// when `core.agent.trace_active` is `true`. Zero heap allocation.
+pub fn record_trace_span(mut core: RuntimeCore, t0_ns: u64, t1_ns: u64, slot: u16, kind: u16) {
+    if !core.agent.trace_active {
+        return
+    }
+    let dur: u32 = clamp_u32_us(span_elapsed_us(t0_ns, t1_ns))
+    diag.TraceRing.push(mut core.agent.trace, diag.TraceEvent {
+        ts_us: t0_ns / 1000u64,
+        dur_us: dur,
+        slot: slot,
+        kind: kind,
+    })
+}
+
+/// Records per-mod elapsed hook duration into `core.agent.mod_last_us`,
+/// `core.agent.profiler`, and (when `trace_active`) `core.agent.trace`.
+pub fn record_mod_timing(
+    mut core: RuntimeCore,
+    slot: u32,
+    t0_ns: u64,
+    t1_ns: u64,
+    accumulate: bool,
+) {
+    let dur: u32 = clamp_u32_us(span_elapsed_us(t0_ns, t1_ns))
+    if slot < MAX_MOD_SLOTS {
+        let idx: u64 = slot.to_u64()
+        let next: u32 = if accumulate {
+            let sum: u64 = core.agent.mod_last_us[idx].to_u64() + dur.to_u64()
+            clamp_u32_us(sum)
+        } else {
+            dur
+        }
+        core.agent.mod_last_us[idx] = next
+        diag.FrameProfiler.record_slot(mut core.agent.profiler, slot, dur)
+    }
+    record_trace_span(mut core, t0_ns, t1_ns, slot.to_u16(), diag.TRACE_KIND_HOOK)
+}
+
+/// Records the completed client frame duration into `core.agent.profiler.frame_us`
+/// and (when `trace_active`) pushes a `TRACE_KIND_FRAME` span into `core.agent.trace`.
+pub fn record_frame_end_timing(mut core: RuntimeCore, t_start_ns: u64, t_end_ns: u64) {
+    let span_t0: u64 = if core.frame_begin_ns > 0u64 && t_end_ns >= core.frame_begin_ns {
+        core.frame_begin_ns
+    } else {
+        t_start_ns
+    }
+    let frame_us: u32 = if core.frame_begin_ns > 0u64 && t_end_ns >= core.frame_begin_ns {
+        clamp_u32_us(span_elapsed_us(core.frame_begin_ns, t_end_ns))
+    } else {
+        let dt: f32 = wire.get_f32_le(core.frame.bytes, wire.HF_DT_SEC)
+        if dt > 0.0f32 && std.f32.is_finite(dt) {
+            let scaled: f64 = dt.to_f64() * 1_000_000.0f64
+            if scaled > 4_294_967_295.0f64 { 0xFFFF_FFFFu32 } else { scaled.to_u32() }
+        } else {
+            clamp_u32_us(span_elapsed_us(t_start_ns, t_end_ns))
+        }
+    }
+    core.frame_begin_ns = 0u64
+    diag.RingStats.record(mut core.agent.profiler.frame_us, frame_us)
+    if core.agent.trace_active {
+        diag.TraceRing.push(mut core.agent.trace, diag.TraceEvent {
+            ts_us: span_t0 / 1000u64,
+            dur_us: frame_us,
+            slot: diag.TRACE_SLOT_HOST,
+            kind: diag.TRACE_KIND_FRAME,
+        })
+    }
+}
