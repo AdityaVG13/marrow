@@ -5306,3 +5306,395 @@ test "VesselTerrainPipeline provider ingestion evicts stale raw section and dirt
     gl_api.mock_gl_close(move s)
 }
 
+test "VesselTerrainPipeline async budget rejections release dispatches across 4+ frames and rebuild on budget increase" {
+    let tbl: chunk.BlockModelTable = vtp_t_make_table()
+    let sec_one: chunk.PaddedSection18 = chunk.PaddedSection18.new()
+    sec_one.set(8i32, 8i32, 8i32, VTP_T_STONE, VTP_T_F_STONE, 0xF0u8, chunk.TINT_WHITE)
+    let sec_two: chunk.PaddedSection18 = chunk.PaddedSection18.new()
+    sec_two.set(4i32, 8i32, 8i32, VTP_T_STONE, VTP_T_F_STONE, 0xF0u8, chunk.TINT_WHITE)
+    sec_two.set(10i32, 8i32, 8i32, VTP_T_STONE, VTP_T_F_STONE, 0xF0u8, chunk.TINT_WHITE)
+    let k: chunk.SectionKey = chunk.SectionKey.new(0i32, 0i32, 0i32, 0i32)
+    let slot: u64 = chunk.region_section_slot(0i32, 0i32, 0i32).to_u64()
+
+    let s = gl_api.mock_gl_new()
+    provide { gl_api.MockGlDispatch(s) } {
+        let pipe: VesselTerrainPipeline = VesselTerrainPipeline.with_config(vtp_t_small_cfg())
+        assert pipe.init(true)
+
+        // Commit an initial 6-quad mesh.
+        let g0: u64 = pipe.ingest_section_data(k, false)
+        assert g0 > 0u64
+        let r0: TerrainRebuildStats = pipe.rebuild_and_upload_budgeted(
+            10i32, 0i32, 0i32, 4u32, tbl,
+            |key: chunk.SectionKey, mut dst: chunk.PaddedSection18| -> bool {
+                if key == k {
+                    vtp_t_copy_section_into(sec_one, mut dst)
+                    true
+                } else {
+                    false
+                }
+            },
+        )
+        assert r0.async_rebuilt == 1u32
+        assert pipe.active_sections == 1u32
+        assert pipe.scheduler.quad_count_of(k) == 6u32
+        let vis0: u64 = pipe.scheduler.vis_mask_of(k)
+        let committed0: u64 = pipe.scheduler.stats.committed
+        let stale0: u64 = pipe.scheduler.stats.stale_dropped
+
+        // Reject 6 consecutive async frames (past the 4-slot in-flight cap) under a tight byte cap.
+        pipe.budget = chunk.UploadBudget.new(80u64, 32u32)
+        assert pipe.ingest_section_data(k, false) > g0
+        let frame: u32 = 0u32
+        while frame < 6u32 {
+            let r_def: TerrainRebuildStats = pipe.rebuild_and_upload_budgeted(
+                10i32, 0i32, 0i32, 4u32, tbl,
+                |key: chunk.SectionKey, mut dst: chunk.PaddedSection18| -> bool {
+                    if key == k {
+                        vtp_t_copy_section_into(sec_two, mut dst)
+                        true
+                    } else {
+                        false
+                    }
+                },
+            )
+            assert r_def.popped == 1u32
+            assert r_def.deferred_budget == 1u32
+            assert r_def.async_rebuilt == 0u32
+            assert r_def.immediate_rebuilt == 0u32
+            assert pipe.scheduler.is_queued(k)
+            assert !pipe.scheduler.is_in_flight(k)
+            assert pipe.scheduler.stats.queued_async == 1u64
+            assert pipe.scheduler.stats.committed == committed0
+            assert pipe.scheduler.stats.stale_dropped == stale0
+            assert pipe.scheduler.quad_count_of(k) == 6u32
+            assert pipe.scheduler.vis_mask_of(k) == vis0
+            assert pipe.active_sections == 1u32
+            assert pipe.regions[0u64].sec_has_mesh[slot]
+            assert pipe.regions[0u64].sec_gen[slot] == g0
+            assert pipe.regions[0u64].sec_total_quads[slot] == 6u32
+            frame += 1u32
+        }
+
+        // Raising the budget lets the next frame rebuild and commit all 12 quads.
+        pipe.budget = chunk.UploadBudget.new(16_384u64, 32u32)
+        let r_ok: TerrainRebuildStats = pipe.rebuild_and_upload_budgeted(
+            10i32, 0i32, 0i32, 4u32, tbl,
+            |key: chunk.SectionKey, mut dst: chunk.PaddedSection18| -> bool {
+                if key == k {
+                    vtp_t_copy_section_into(sec_two, mut dst)
+                    true
+                } else {
+                    false
+                }
+            },
+        )
+        assert r_ok.popped == 1u32
+        assert r_ok.deferred_budget == 0u32
+        assert r_ok.async_rebuilt == 1u32
+        assert !pipe.scheduler.is_queued(k)
+        assert !pipe.scheduler.is_in_flight(k)
+        assert pipe.scheduler.quad_count_of(k) == 12u32
+        assert pipe.scheduler.stats.committed == committed0 + 1u64
+        assert pipe.scheduler.stats.stale_dropped == stale0
+        assert pipe.regions[0u64].sec_total_quads[slot] == 12u32
+
+        pipe.destroy()
+        assert gl_api.mock_gl_live_count(s) == 0u64
+    }
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}
+
+test "VesselTerrainPipeline tracked provider misses release dispatches and preserve prior mesh across 4+ frames" {
+    let tbl: chunk.BlockModelTable = vtp_t_make_table()
+    let sec_one: chunk.PaddedSection18 = chunk.PaddedSection18.new()
+    sec_one.set(8i32, 8i32, 8i32, VTP_T_STONE, VTP_T_F_STONE, 0xF0u8, chunk.TINT_WHITE)
+    let sec_two: chunk.PaddedSection18 = chunk.PaddedSection18.new()
+    sec_two.set(4i32, 8i32, 8i32, VTP_T_STONE, VTP_T_F_STONE, 0xF0u8, chunk.TINT_WHITE)
+    sec_two.set(10i32, 8i32, 8i32, VTP_T_STONE, VTP_T_F_STONE, 0xF0u8, chunk.TINT_WHITE)
+
+    let k_imm: chunk.SectionKey = chunk.SectionKey.new(0i32, 0i32, 0i32, 0i32)
+    let k_async: chunk.SectionKey = chunk.SectionKey.new(0i32, 1i32, 0i32, 0i32)
+    let k_untracked: chunk.SectionKey = chunk.SectionKey.new(0i32, 2i32, 0i32, 0i32)
+    let slot_imm: u64 = chunk.region_section_slot(0i32, 0i32, 0i32).to_u64()
+    let slot_async: u64 = chunk.region_section_slot(1i32, 0i32, 0i32).to_u64()
+
+    let s = gl_api.mock_gl_new()
+    provide { gl_api.MockGlDispatch(s) } {
+        let pipe: VesselTerrainPipeline = VesselTerrainPipeline.with_config(vtp_t_small_cfg())
+        assert pipe.init(true)
+        pipe.set_camera(0i32, 0i32, 0i32)
+
+        // Commit initial 6-quad meshes so both keys are tracked.
+        let g_imm0: u64 = pipe.ingest_section_data(k_imm, true)
+        let g_async0: u64 = pipe.ingest_section_data(k_async, false)
+        assert g_imm0 > 0u64 && g_async0 > 0u64
+        let r0: TerrainRebuildStats = pipe.rebuild_and_upload_budgeted(
+            0i32, 0i32, 0i32, 4u32, tbl,
+            |key: chunk.SectionKey, mut dst: chunk.PaddedSection18| -> bool {
+                if key == k_imm || key == k_async {
+                    vtp_t_copy_section_into(sec_one, mut dst)
+                    true
+                } else {
+                    false
+                }
+            },
+        )
+        assert r0.immediate_rebuilt == 1u32 && r0.async_rebuilt == 1u32
+        assert pipe.active_sections == 2u32
+        let vis_imm0: u64 = pipe.scheduler.vis_mask_of(k_imm)
+        let vis_async0: u64 = pipe.scheduler.vis_mask_of(k_async)
+        let committed0: u64 = pipe.scheduler.stats.committed
+        let stale0: u64 = pipe.scheduler.stats.stale_dropped
+
+        // 6 consecutive Phase-1 (immediate) tracked provider misses release their dispatch slots.
+        let i: u32 = 0u32
+        while i < 6u32 {
+            assert pipe.ingest_section_data(k_imm, true) > 0u64
+            assert pipe.scheduler.is_immediate_queued(k_imm)
+            let rm: TerrainRebuildStats = pipe.rebuild_and_upload_budgeted(
+                0i32, 0i32, 0i32, 0u32, tbl,
+                |_key: chunk.SectionKey, mut _dst: chunk.PaddedSection18| -> bool { false },
+            )
+            assert rm.popped == 1u32 && rm.missing_skipped == 1u32
+            assert rm.immediate_rebuilt == 0u32 && rm.async_rebuilt == 0u32
+            assert pipe.scheduler.contains(k_imm)
+            assert !pipe.scheduler.is_queued(k_imm)
+            assert !pipe.scheduler.is_in_flight(k_imm)
+            assert pipe.scheduler.quad_count_of(k_imm) == 6u32
+            assert pipe.scheduler.vis_mask_of(k_imm) == vis_imm0
+            assert pipe.regions[0u64].sec_has_mesh[slot_imm]
+            assert pipe.regions[0u64].sec_gen[slot_imm] == g_imm0
+            assert pipe.regions[0u64].sec_total_quads[slot_imm] == 6u32
+            assert pipe.scheduler.stats.committed == committed0
+            assert pipe.scheduler.stats.stale_dropped == stale0
+            i += 1u32
+        }
+
+        // 6 consecutive Phase-2 (async) tracked provider misses also release their dispatch slots.
+        let j: u32 = 0u32
+        while j < 6u32 {
+            assert pipe.ingest_section_data(k_async, false) > 0u64
+            assert pipe.scheduler.stats.queued_async == 1u64
+            assert pipe.scheduler.stats.queued_immediate == 0u64
+            let rm: TerrainRebuildStats = pipe.rebuild_and_upload_budgeted(
+                0i32, 0i32, 0i32, 4u32, tbl,
+                |_key: chunk.SectionKey, mut _dst: chunk.PaddedSection18| -> bool { false },
+            )
+            assert rm.popped == 1u32 && rm.missing_skipped == 1u32
+            assert rm.immediate_rebuilt == 0u32 && rm.async_rebuilt == 0u32
+            assert pipe.scheduler.contains(k_async)
+            assert !pipe.scheduler.is_queued(k_async)
+            assert !pipe.scheduler.is_in_flight(k_async)
+            assert pipe.scheduler.quad_count_of(k_async) == 6u32
+            assert pipe.scheduler.vis_mask_of(k_async) == vis_async0
+            assert pipe.regions[0u64].sec_has_mesh[slot_async]
+            assert pipe.regions[0u64].sec_gen[slot_async] == g_async0
+            assert pipe.regions[0u64].sec_total_quads[slot_async] == 6u32
+            assert pipe.scheduler.stats.committed == committed0
+            assert pipe.scheduler.stats.stale_dropped == stale0
+            j += 1u32
+        }
+
+        // An untracked miss still unloads the scheduler entry.
+        assert pipe.ingest_section_data(k_untracked, true) > 0u64
+        let ru: TerrainRebuildStats = pipe.rebuild_and_upload_budgeted(
+            0i32, 0i32, 0i32, 0u32, tbl,
+            |_key: chunk.SectionKey, mut _dst: chunk.PaddedSection18| -> bool { false },
+        )
+        assert ru.missing_skipped == 1u32
+        assert !pipe.scheduler.contains(k_untracked)
+
+        // Both tracked sections rebuild cleanly once the provider supplies data again.
+        assert pipe.ingest_section_data(k_imm, true) > 0u64
+        assert pipe.ingest_section_data(k_async, false) > 0u64
+        let r_rec: TerrainRebuildStats = pipe.rebuild_and_upload_budgeted(
+            0i32, 0i32, 0i32, 4u32, tbl,
+            |key: chunk.SectionKey, mut dst: chunk.PaddedSection18| -> bool {
+                if key == k_imm || key == k_async {
+                    vtp_t_copy_section_into(sec_two, mut dst)
+                    true
+                } else {
+                    false
+                }
+            },
+        )
+        assert r_rec.immediate_rebuilt == 1u32
+        assert r_rec.async_rebuilt == 1u32
+        assert r_rec.missing_skipped == 0u32
+        assert pipe.scheduler.quad_count_of(k_imm) == 12u32
+        assert pipe.scheduler.quad_count_of(k_async) == 12u32
+        assert !pipe.scheduler.is_in_flight(k_imm)
+        assert !pipe.scheduler.is_in_flight(k_async)
+        assert pipe.regions[0u64].sec_total_quads[slot_imm] == 12u32
+        assert pipe.regions[0u64].sec_total_quads[slot_async] == 12u32
+
+        pipe.destroy()
+        assert gl_api.mock_gl_live_count(s) == 0u64
+    }
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}
+
+test "VesselTerrainPipeline saturated immediate key keeps eligible async work untouched under max_jobs 0 and zero async budget" {
+    let tbl: chunk.BlockModelTable = vtp_t_make_table()
+    let sec: chunk.PaddedSection18 = chunk.PaddedSection18.new()
+    sec.set(8i32, 8i32, 8i32, VTP_T_STONE, VTP_T_F_STONE, 0xF0u8, chunk.TINT_WHITE)
+
+    let k_sat: chunk.SectionKey = chunk.SectionKey.new(0i32, 0i32, 0i32, 0i32)
+    let k_imm_ok: chunk.SectionKey = chunk.SectionKey.new(0i32, 1i32, 0i32, 0i32)
+    let k_async: chunk.SectionKey = chunk.SectionKey.new(0i32, 4i32, 0i32, 0i32)
+
+    let raw_pack: Vec<u8> = vtp_t_encode_mmdl2(vtp_t_make_mmdl2_pack())
+    let crc: u32 = std.hash.crc32(raw_pack.view_of())
+    let palette: [u16; 2] = [0u16, 1u16]
+    let empty_u8: [u8; 0] = []
+    let empty_u32: [u32; 0] = []
+    let vox: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+    vox[(8u64 << 8u64) | (8u64 << 4u64) | 8u64] = 1u8
+    let packed: Vec<u64> = vtp_t_pack_mc21_bpe4(vox.view_of())
+
+    let s = gl_api.mock_gl_new()
+    provide { gl_api.MockGlDispatch(s) } {
+        let pipe: VesselTerrainPipeline = VesselTerrainPipeline.with_config(vtp_t_small_cfg())
+        assert pipe.init(true)
+        pipe.set_camera(0i32, 0i32, 0i32)
+
+        // Saturate k_sat with 4 in-flight generations, then queue it on the immediate lane.
+        let one: [chunk.MeshJob; 1] = [chunk.MeshJob.empty()]
+        let g1: u64 = pipe.ingest_section_data(k_sat, false)
+        assert chunk.pop_next_batch(mut pipe.scheduler, 0i32, 0i32, 0i32, 1u32, mut one) == 1u32
+        let g2: u64 = pipe.ingest_section_data(k_sat, false)
+        assert chunk.pop_next_batch(mut pipe.scheduler, 0i32, 0i32, 0i32, 1u32, mut one) == 1u32
+        let g3: u64 = pipe.ingest_section_data(k_sat, false)
+        assert chunk.pop_next_batch(mut pipe.scheduler, 0i32, 0i32, 0i32, 1u32, mut one) == 1u32
+        let g4: u64 = pipe.ingest_section_data(k_sat, false)
+        assert chunk.pop_next_batch(mut pipe.scheduler, 0i32, 0i32, 0i32, 1u32, mut one) == 1u32
+        let g5: u64 = pipe.ingest_section_data(k_sat, true)
+        assert g5 > g4 && pipe.scheduler.is_immediate_queued(k_sat)
+
+        let _: u64 = pipe.ingest_section_data(k_imm_ok, true)
+        let g_async: u64 = pipe.ingest_section_data(k_async, false)
+        assert pipe.scheduler.stats.queued_immediate == 2u64
+        assert pipe.scheduler.stats.queued_async == 1u64
+
+        // Under max_jobs = 0, Phase 1 drains only k_imm_ok, skips saturated k_sat, and ignores k_async.
+        let calls1: u32 = 0u32
+        let r1: TerrainRebuildStats = pipe.rebuild_and_upload_budgeted(
+            0i32, 0i32, 0i32, 0u32, tbl,
+            |key: chunk.SectionKey, mut dst: chunk.PaddedSection18| -> bool {
+                calls1 += 1u32
+                assert key == k_imm_ok
+                vtp_t_copy_section_into(sec, mut dst)
+                true
+            },
+        )
+        assert calls1 == 1u32
+        assert r1.popped == 1u32 && r1.immediate_rebuilt == 1u32 && r1.async_rebuilt == 0u32
+        assert pipe.scheduler.stats.queued_immediate == 1u64
+        assert pipe.scheduler.is_immediate_queued(k_sat)
+        assert pipe.scheduler.stats.queued_async == 1u64
+        assert pipe.scheduler.is_queued(k_async)
+        assert !pipe.scheduler.is_in_flight(k_async)
+        assert pipe.scheduler.generation_of(k_async) == g_async
+
+        // With only saturated k_sat immediate and k_async eligible, max_jobs = 0 pops nothing.
+        let calls2: u32 = 0u32
+        let r2: TerrainRebuildStats = pipe.rebuild_and_upload_budgeted(
+            0i32, 0i32, 0i32, 0u32, tbl,
+            |_key: chunk.SectionKey, mut _dst: chunk.PaddedSection18| -> bool {
+                calls2 += 1u32
+                false
+            },
+        )
+        assert calls2 == 0u32
+        assert r2.popped == 0u32 && r2.immediate_rebuilt == 0u32 && r2.async_rebuilt == 0u32
+        assert pipe.scheduler.stats.queued_immediate == 1u64
+        assert pipe.scheduler.stats.queued_async == 1u64
+        assert pipe.scheduler.generation_of(k_async) == g_async
+
+        // Releasing one slot unblocks k_sat under max_jobs = 0 while still leaving k_async untouched.
+        assert chunk.release_dispatch(mut pipe.scheduler, k_sat, g1)
+        let r3: TerrainRebuildStats = pipe.rebuild_and_upload_budgeted(
+            0i32, 0i32, 0i32, 0u32, tbl,
+            |key: chunk.SectionKey, mut dst: chunk.PaddedSection18| -> bool {
+                assert key == k_sat
+                vtp_t_copy_section_into(sec, mut dst)
+                true
+            },
+        )
+        assert r3.popped == 1u32 && r3.immediate_rebuilt == 1u32 && r3.async_rebuilt == 0u32
+        assert pipe.scheduler.stats.queued_immediate == 0u64
+        assert pipe.scheduler.stats.queued_async == 1u64
+        assert pipe.scheduler.generation_of(k_async) == g_async
+        assert chunk.release_dispatch(mut pipe.scheduler, k_sat, g2)
+        assert chunk.release_dispatch(mut pipe.scheduler, k_sat, g3)
+        assert chunk.release_dispatch(mut pipe.scheduler, k_sat, g4)
+        assert !pipe.scheduler.is_in_flight(k_sat)
+
+        // Allowing max_jobs = 1 now drains k_async cleanly.
+        let r4: TerrainRebuildStats = pipe.rebuild_and_upload_budgeted(
+            0i32, 0i32, 0i32, 1u32, tbl,
+            |key: chunk.SectionKey, mut dst: chunk.PaddedSection18| -> bool {
+                assert key == k_async
+                vtp_t_copy_section_into(sec, mut dst)
+                true
+            },
+        )
+        assert r4.async_rebuilt == 1u32
+        assert pipe.scheduler.stats.queued_async == 0u64
+
+        pipe.destroy()
+
+        // Same invariant for rebuild_and_upload_mmdl2_budgeted when has_imm && !has_async.
+        let pipe2: VesselTerrainPipeline = VesselTerrainPipeline.with_config(vtp_t_small_cfg())
+        assert pipe2.init(true)
+        assert pipe2.set_mmdl2_bytes_with_crc32(raw_pack.view_of(), crc)
+        pipe2.set_camera(0i32, 0i32, 0i32)
+
+        let k_raw_sat: chunk.SectionKey = chunk.SectionKey.new(0i32, 0i32, 0i32, 0i32)
+        let k_raw_imm: chunk.SectionKey = chunk.SectionKey.new(0i32, -1i32, 0i32, 0i32)
+        let k_raw_async: chunk.SectionKey = chunk.SectionKey.new(0i32, 5i32, 0i32, 0i32)
+        let r_one: [chunk.MeshJob; 1] = [chunk.MeshJob.empty()]
+        let _: u64 = pipe2.ingest_section_data(k_raw_sat, false)
+        assert chunk.pop_next_batch(mut pipe2.scheduler, 0i32, 0i32, 0i32, 1u32, mut r_one) == 1u32
+        let _: u64 = pipe2.ingest_section_data(k_raw_sat, false)
+        assert chunk.pop_next_batch(mut pipe2.scheduler, 0i32, 0i32, 0i32, 1u32, mut r_one) == 1u32
+        let _: u64 = pipe2.ingest_section_data(k_raw_sat, false)
+        assert chunk.pop_next_batch(mut pipe2.scheduler, 0i32, 0i32, 0i32, 1u32, mut r_one) == 1u32
+        let _: u64 = pipe2.ingest_section_data(k_raw_sat, false)
+        assert chunk.pop_next_batch(mut pipe2.scheduler, 0i32, 0i32, 0i32, 1u32, mut r_one) == 1u32
+        assert pipe2.ingest_section_mc21_raw(
+            0i32, 0i32, 0i32, 0i32, 4u8, packed.view_of(), 2u32, palette,
+            empty_u8, empty_u8, 0u8, 0u8, empty_u32, true,
+        ) > 0u64
+        assert pipe2.ingest_section_mc21_raw(
+            0i32, -1i32, 0i32, 0i32, 4u8, packed.view_of(), 2u32, palette,
+            empty_u8, empty_u8, 0u8, 0u8, empty_u32, true,
+        ) > 0u64
+        let g_raw_async: u64 = pipe2.ingest_section_mc21_raw(
+            0i32, 5i32, 0i32, 0i32, 4u8, packed.view_of(), 2u32, palette,
+            empty_u8, empty_u8, 0u8, 0u8, empty_u32, false,
+        )
+        assert g_raw_async > 0u64
+        assert pipe2.scheduler.stats.queued_immediate == 2u64
+        assert pipe2.scheduler.stats.queued_async == 1u64
+
+        pipe2.budget = chunk.UploadBudget.new(0u64, 0u32)
+        let disp_before: u64 = pipe2.scheduler.stats.dispatched
+        assert pipe2.rebuild_and_upload_mmdl2_budgeted(8u32) == 1u32
+        assert pipe2.scheduler.stats.dispatched == disp_before + 1u64
+        assert pipe2.scheduler.quad_count_of(k_raw_imm) == 6u32
+        assert pipe2.scheduler.is_immediate_queued(k_raw_sat)
+        assert pipe2.scheduler.is_queued(k_raw_async)
+        assert !pipe2.scheduler.is_in_flight(k_raw_async)
+        assert pipe2.scheduler.generation_of(k_raw_async) == g_raw_async
+
+        pipe2.destroy()
+        assert gl_api.mock_gl_live_count(s) == 0u64
+    }
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}
+
