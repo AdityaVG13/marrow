@@ -76,8 +76,20 @@ pub const RT_INV_CMD_SET_CARRIED_BYTES: u64 = 12u64
 /// Payload byte size of `wire.CMD_CONSUME_HELD` (`count: i32 @ 0`, `hand: i32 @ 4`).
 pub const RT_INV_CMD_CONSUME_HELD_BYTES: u64 = 8u64
 
-/// Payload byte size of `wire.CMD_DROP_ITEM` (`amount: i32 @ 0`, `item_hash: u64 @ 4`).
+/// Payload byte size of legacy v1 `wire.CMD_DROP_ITEM` (`amount: i32 @ 0`, `item_hash: u64 @ 4`).
 pub const RT_INV_CMD_DROP_ITEM_BYTES: u64 = 12u64
+
+/// Exact v2 player-scoped payload byte size of `wire.CMD_SET_PLAYER_SLOT` (`28 B`):
+/// `slot_id: i32 @ 0`, `amount: i32 @ 4`, `item_hash: u64 @ 8`, `player_entity_id: u64 @ 16`, `meta_id: u32 @ 24`.
+pub const RT_INV_V2_CMD_SET_SLOT_BYTES: u64 = world_mirror.PLAYER_SLOT_SYNC_BYTES
+
+/// Exact v2 player-scoped payload byte size of `wire.CMD_SET_CARRIED` (`24 B`):
+/// `amount: i32 @ 0`, `meta_id: u32 @ 4`, `item_hash: u64 @ 8`, `player_entity_id: u64 @ 16`.
+pub const RT_INV_V2_CMD_SET_CARRIED_BYTES: u64 = 24u64
+
+/// Exact v2 player-scoped payload byte size of `wire.CMD_DROP_ITEM` (`24 B`):
+/// `amount: i32 @ 0`, `meta_id: u32 @ 4`, `item_hash: u64 @ 8`, `player_entity_id: u64 @ 16`.
+pub const RT_INV_V2_CMD_DROP_ITEM_BYTES: u64 = 24u64
 
 priv const IB_CURSOR_ICON_PX: f32 = 16.0f32
 priv const IB_CURSOR_HALF_PX: f32 = 8.0f32
@@ -442,4 +454,256 @@ pub fn rt_inv_draw_carried_cursor(mut ctx: ui.UiContext, carried: RtInvSlot) {
         ui.draw_text_shadow(mut ctx, badge, bx, by, 1.0f32, IB_COLOR_WHITE)
     }
     ui.pop_layer(mut ctx)
+}
+
+/// Explicitly clones `src` (portable across `blood 0.0.12` and `0.0.13` without `@derive(Clone)`).
+pub fn rt_inv_state_clone(src: RtInvState) -> RtInvState {
+    RtInvState {
+        slots: src.slots,
+        carried: src.carried,
+        last_gen: src.last_gen,
+        dirty_from_host: src.dirty_from_host,
+    }
+}
+
+/// Converts an `RtInvSlot` into a normalized `world_mirror.MirrorStack`, preserving `meta_id`
+/// in the lower 32 bits of `meta_hash`.
+pub fn rt_inv_slot_to_mirror(slot: RtInvSlot) -> world_mirror.MirrorStack {
+    world_mirror.mirror_stack_normalize(world_mirror.MirrorStack {
+        item_hash: slot.item_key,
+        count: slot.amount,
+        max_stack: slot.max_stack,
+        meta_id: (slot.meta_hash & 0xFFFF_FFFFu64).to_u32(),
+    })
+}
+
+/// Converts a `world_mirror.MirrorStack` into an `RtInvSlot`.
+pub fn rt_inv_slot_from_mirror(st: world_mirror.MirrorStack) -> RtInvSlot {
+    if world_mirror.mirror_stack_is_empty(st) {
+        return rt_inv_slot_empty()
+    }
+    RtInvSlot {
+        item_key: st.item_hash,
+        amount: st.count,
+        max_stack: if st.max_stack <= 0i32 { RT_INV_DEFAULT_MAX_STACK } else { st.max_stack },
+        meta_hash: st.meta_id.to_u64(),
+    }
+}
+
+/// Copies all 42 slots of `st` into `players` for `player_entity_id` (creating the entry if absent).
+///
+/// Rejects `player_entity_id == 0` without mutating `players`.
+pub fn rt_inv_apply_to_player_mirror(
+    st: RtInvState,
+    player_entity_id: u64,
+    mut players: world_mirror.PlayerMirror,
+) -> bool {
+    if player_entity_id == 0u64 {
+        return false
+    }
+    if !world_mirror.player_exists(players, player_entity_id) {
+        let p: world_mirror.MirroredPlayer = world_mirror.mirrored_player_new(player_entity_id, 0u64, 0u64, "")
+        if !world_mirror.upsert_player(mut players, p) {
+            return false
+        }
+    }
+    let i: u64 = 0u64
+    while i < RT_INV_SLOT_COUNT {
+        let _ok: bool = world_mirror.set_player_slot(
+            mut players,
+            player_entity_id,
+            i.to_u8(),
+            rt_inv_slot_to_mirror(st.slots[i]),
+            st.last_gen,
+        )
+        i += 1u64
+    }
+    world_mirror.set_player_slot(
+        mut players,
+        player_entity_id,
+        RT_INV_CARRIED_SLOT.to_u8(),
+        rt_inv_slot_to_mirror(st.carried),
+        st.last_gen,
+    )
+}
+
+/// Copies and decodes the 42-slot host player inventory mirror referenced by `frame_bytes`
+/// into `st` and mirrors it into `players` when `wire.HF_LOCAL_PLAYER_ENTITY` is non-zero.
+///
+/// Reads `HF_PLAYER_INV_ADDR` (`0x0E8`) and `HF_PLAYER_INV_GEN` (`0x0F0`) in a single
+/// 1,008-byte stack copy when `host_gen != st.last_gen`.
+pub fn rt_inv_sync_into_bridge(
+    frame_bytes: [u8],
+    mut st: RtInvState,
+    mut players: world_mirror.PlayerMirror,
+) -> bool needs { sys.SysC } {
+    if frame_bytes.len() < IB_FRAME_INV_END {
+        return false
+    }
+    let addr: u64 = wire.get_u64_le(frame_bytes, wire.HF_PLAYER_INV_ADDR)
+    let host_gen: u32 = wire.get_u32_le(frame_bytes, wire.HF_PLAYER_INV_GEN)
+    if addr == 0u64 || host_gen == st.last_gen {
+        return false
+    }
+    let raw: [u8; 1008] = [0u8; 1008]
+    sys.SysC.msys_mem_copy(addr, mut raw)
+    if !rt_inv_decode_mirror(raw, host_gen, mut st) {
+        return false
+    }
+    if frame_bytes.len() >= wire.HF_LOCAL_PLAYER_ENTITY + 8u64 {
+        let eid: u64 = wire.get_u64_le(frame_bytes, wire.HF_LOCAL_PLAYER_ENTITY)
+        if eid != 0u64 {
+            let _ok: bool = world_mirror.decode_player_inv_snapshot(mut players, eid, host_gen, raw)
+        }
+    }
+    true
+}
+
+/// Pushes a v2 player-scoped 28-byte `wire.CMD_SET_PLAYER_SLOT` (`26`) record onto the
+/// server-domain `DualSpscRing`, matching `PlayerInvSync.encodeSetPlayerSlotCmd` byte-for-byte.
+pub fn rt_inv_push_set_slot_v2(
+    server_cmd_ring: u64,
+    player_entity_id: u64,
+    slot_id: i32,
+    amount: i32,
+    item_hash: u64,
+    meta_id: u32,
+) -> bool needs { sys.SysC } {
+    if server_cmd_ring == 0u64 {
+        return false
+    }
+    let payload: [u8; 28] = [0u8; 28]
+    let n: u64 = world_mirror.encode_player_slot_sync(
+        world_mirror.PlayerSlotSync {
+            slot_id: slot_id,
+            amount: amount,
+            item_hash: item_hash,
+            player_entity_id: player_entity_id,
+            meta_id: meta_id,
+        },
+        mut payload,
+    )
+    if n != RT_INV_V2_CMD_SET_SLOT_BYTES {
+        return false
+    }
+    dual_ring_cmd_push(server_cmd_ring, wire.CMD_SET_PLAYER_SLOT, 0u16, payload)
+}
+
+/// Pushes a v2 player-scoped 24-byte `wire.CMD_SET_CARRIED` (`27`) record onto the
+/// server-domain `DualSpscRing`, matching `PlayerInvSync.encodeSetCarriedCmd` byte-for-byte.
+pub fn rt_inv_push_set_carried_v2(
+    server_cmd_ring: u64,
+    player_entity_id: u64,
+    amount: i32,
+    item_hash: u64,
+    meta_id: u32,
+) -> bool needs { sys.SysC } {
+    if server_cmd_ring == 0u64 || player_entity_id == 0u64 {
+        return false
+    }
+    let empty: bool = amount <= 0i32 || item_hash == 0u64
+    let safe_amt: i32 = if empty { 0i32 } else { amount }
+    let safe_meta: u32 = if empty { 0u32 } else { meta_id }
+    let safe_hash: u64 = if empty { 0u64 } else { item_hash }
+    let payload: [u8; 24] = [0u8; 24]
+    wire.put_i32_le(mut payload, 0u64, safe_amt)
+    wire.put_u32_le(mut payload, 4u64, safe_meta)
+    wire.put_u64_le(mut payload, 8u64, safe_hash)
+    wire.put_u64_le(mut payload, 16u64, player_entity_id)
+    dual_ring_cmd_push(server_cmd_ring, wire.CMD_SET_CARRIED, 0u16, payload)
+}
+
+/// Pushes a v2 player-scoped 24-byte `wire.CMD_DROP_ITEM` (`29`) record onto the
+/// server-domain `DualSpscRing`, matching `PlayerInvSync.encodeDropItemCmd` byte-for-byte.
+pub fn rt_inv_push_drop_item_v2(
+    server_cmd_ring: u64,
+    player_entity_id: u64,
+    amount: i32,
+    item_hash: u64,
+    meta_id: u32,
+) -> bool needs { sys.SysC } {
+    if server_cmd_ring == 0u64 || player_entity_id == 0u64 || amount <= 0i32 || item_hash == 0u64 {
+        return false
+    }
+    let payload: [u8; 24] = [0u8; 24]
+    wire.put_i32_le(mut payload, 0u64, amount)
+    wire.put_u32_le(mut payload, 4u64, meta_id)
+    wire.put_u64_le(mut payload, 8u64, item_hash)
+    wire.put_u64_le(mut payload, 16u64, player_entity_id)
+    dual_ring_cmd_push(server_cmd_ring, wire.CMD_DROP_ITEM, 0u16, payload)
+}
+
+/// Routes a `wire.CMD_SET_PLAYER_SLOT` write through `b.ring_routes` (v2 28-byte payload
+/// on `server_cmd` when `is_dual`, else legacy v1 16-byte payload on `legacy_cmd`).
+pub fn rt_inv_set_slot_bridge(
+    b: HostBridge,
+    player_entity_id: u64,
+    slot_id: i32,
+    amount: i32,
+    item_hash: u64,
+    meta_id: u32,
+) -> bool needs { sys.SysC } {
+    if b.ring_routes.is_dual {
+        rt_inv_push_set_slot_v2(b.ring_routes.server_cmd, player_entity_id, slot_id, amount, item_hash, meta_id)
+    } else {
+        let ring: u64 = if b.ring_routes.legacy_cmd != 0u64 { b.ring_routes.legacy_cmd } else { b.cmd_ring_addr }
+        rt_inv_push_set_slot(ring, slot_id, amount, item_hash)
+    }
+}
+
+/// Routes a `wire.CMD_SET_CARRIED` write through `b.ring_routes` (v2 24-byte payload
+/// on `server_cmd` when `is_dual`, else legacy v1 12-byte payload on `legacy_cmd`).
+pub fn rt_inv_set_carried_bridge(
+    b: HostBridge,
+    player_entity_id: u64,
+    amount: i32,
+    item_hash: u64,
+    meta_id: u32,
+) -> bool needs { sys.SysC } {
+    if b.ring_routes.is_dual {
+        rt_inv_push_set_carried_v2(b.ring_routes.server_cmd, player_entity_id, amount, item_hash, meta_id)
+    } else {
+        let ring: u64 = if b.ring_routes.legacy_cmd != 0u64 { b.ring_routes.legacy_cmd } else { b.cmd_ring_addr }
+        rt_inv_push_set_carried(ring, amount, item_hash)
+    }
+}
+
+/// Routes a `wire.CMD_DROP_ITEM` write through `b.ring_routes` (v2 24-byte payload
+/// on `server_cmd` when `is_dual`, else legacy v1 12-byte payload on `legacy_cmd`).
+pub fn rt_inv_drop_item_bridge(
+    b: HostBridge,
+    player_entity_id: u64,
+    amount: i32,
+    item_hash: u64,
+    meta_id: u32,
+) -> bool needs { sys.SysC } {
+    if b.ring_routes.is_dual {
+        rt_inv_push_drop_item_v2(b.ring_routes.server_cmd, player_entity_id, amount, item_hash, meta_id)
+    } else {
+        let ring: u64 = if b.ring_routes.legacy_cmd != 0u64 { b.ring_routes.legacy_cmd } else { b.cmd_ring_addr }
+        rt_inv_push_drop_item(ring, amount, item_hash)
+    }
+}
+
+/// Renders the local player's carried cursor stack from `b` (preferring `b.world_mirror.players`
+/// when `local_player_entity_id` is tracked, otherwise `b.inv.carried`).
+pub fn rt_inv_draw_bridge_carried(mut ctx: ui.UiContext, b: HostBridge) {
+    if b.local_player_entity_id != 0u64 {
+        if world_mirror.get_player_carried(b.world_mirror.players, b.local_player_entity_id) is .Some(ms) {
+            rt_inv_draw_carried_cursor(mut ctx, rt_inv_slot_from_mirror(ms))
+            return
+        }
+    }
+    rt_inv_draw_carried_cursor(mut ctx, b.inv.carried)
+}
+
+/// Renders the local player's carried cursor stack from `core` for `HOOK_HUD_2D`.
+pub fn rt_inv_draw_core_carried(mut ctx: ui.UiContext, core: RuntimeCore) {
+    if core.local_player_entity_id != 0u64 {
+        if world_mirror.get_player_carried(core.world_mirror.players, core.local_player_entity_id) is .Some(ms) {
+            rt_inv_draw_carried_cursor(mut ctx, rt_inv_slot_from_mirror(ms))
+            return
+        }
+    }
+    rt_inv_draw_carried_cursor(mut ctx, core.inv.carried)
 }

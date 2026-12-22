@@ -1,35 +1,1413 @@
 namespace jei
 
-// Zero-argument lifecycle hook entrypoints for JEI (`mods/jei`), matching
-// `mods/jei/marrow.blood` (`hooks: [.Init, .ClientTick, .Hud2d, .NetC2s,
-// .NetS2c, .WorldLoad, .WorldSave, .WorldRenderInstanced]`) and
-// `manifest.emit_bmod_entry_shim` / `manifest.emit_fused_bmod_shim`.
+// Canonical 0-argument SDK v2 `bmod_entry` hook entrypoints for JEI (`mods/jei`),
+// matching `mods/jei/marrow.blood`:
+//   caps:  [.Render, .WorldRead, .WorldWrite, .Input, .Hud, .Assets, .Net]
+//   hooks: [.Init, .ClientTick, .Hud2d, .NetC2s, .NetS2c, .WorldLoad, .WorldSave,
+//           .WorldRenderInstanced]
 //
-// Keeps `caps: []` and zero global mutable state: stateful host/runtime and
-// `marrow.SimHost` drivers call `jei_on_*` in `runtime_hooks.blood` with an
-// explicit `JeiRuntimeState`, while these 0-arg `on_*` entrypoints satisfy the
-// generated SDK v2 `bmod_entry` dispatch shim cleanly.
+// Keeps `caps: []` in `package.blood` and zero global mutable state. Because Blood
+// 0.0.12/0.0.13 has no module-scoped mutable globals, these 0-arg entrypoints persist
+// ephemeral session state (`JeiLiveSnapshot`) and the canonical compressed `MTLV`
+// profile through `marrow.Save` (granted by `.WorldWrite`), following the same pattern
+// as `mods/refinedstorage/hooks.blood` and `examples/siphon/v2.blood`.
+//
+// Every 0-arg entrypoint declares only the narrow SDK v2 services granted by
+// `manifest.caps_to_svc_mask` (never `marrow.Admin` and never legacy `marrow.Host`,
+// `marrow.Ui`, `marrow.Gpu`, `marrow.World`, or `marrow.Data`).
+//
+// All private items use the `jhk_` / `JHK_` prefix.
 
-/// Hook entrypoint for `HOOK_INIT` invoked by `manifest.emit_bmod_entry_shim`.
-pub fn on_init() {}
+/// `marrow.Save` blob key storing the compact `JeiLiveSnapshot` (`"JEILVS01"`).
+pub const JEI_SAVE_KEY_LIVE_STATE: u64 = 0x4A45_494C_5653_3031u64
 
-/// Hook entrypoint for `HOOK_CLIENT_TICK` invoked by `manifest.emit_bmod_entry_shim`.
-pub fn on_client_tick() {}
+/// `marrow.Save` blob key storing an optional 28-byte staged camera pose (`"JEICAM01"`).
+pub const JEI_SAVE_KEY_CAMERA: u64 = 0x4A45_4943_414D_3031u64
 
-/// Hook entrypoint for `HOOK_HUD_2D` invoked by `manifest.emit_bmod_entry_shim`.
-pub fn on_hud_2d() {}
+/// `marrow.Save` blob key storing optional 4-byte server auth flags (`"JEIAUTH1"`).
+pub const JEI_SAVE_KEY_AUTH: u64 = 0x4A45_4941_5554_4831u64
 
-/// Hook entrypoint for `HOOK_NET_C2S` invoked by `manifest.emit_bmod_entry_shim`.
-pub fn on_net_c2s() {}
+/// `marrow.Save` blob key caching the most recent validated C2S transfer packet (`"JEIXFR01"`).
+pub const JEI_SAVE_KEY_C2S_TRANSFER: u64 = 0x4A45_4958_4652_3031u64
 
-/// Hook entrypoint for `HOOK_NET_S2C` invoked by `manifest.emit_bmod_entry_shim`.
-pub fn on_net_s2c() {}
+/// `marrow.Save` blob key caching the most recent validated C2S ghost-set packet (`"JEIGHS01"`).
+pub const JEI_SAVE_KEY_C2S_GHOST: u64 = 0x4A45_4947_4853_3031u64
 
-/// Hook entrypoint for `HOOK_WORLD_LOAD` invoked by `manifest.emit_bmod_entry_shim`.
-pub fn on_world_load() {}
+/// `marrow.Save` blob key caching the most recent generic S2C sync payload (`"JEIS2C01"`).
+pub const JEI_SAVE_KEY_S2C_SYNC: u64 = 0x4A45_4953_3243_3031u64
 
-/// Hook entrypoint for `HOOK_WORLD_SAVE` invoked by `manifest.emit_bmod_entry_shim`.
-pub fn on_world_save() {}
+/// `marrow.Save` blob key storing a staged or S2C-received `MRC2` recipe graph (`"JEIMRCP2"`).
+pub const JEI_SAVE_KEY_MRCP_CACHE: u64 = 0x4A45_494D_5243_5032u64
 
-/// Hook entrypoint for `HOOK_WORLD_RENDER_INSTANCED` invoked by `manifest.emit_bmod_entry_shim`.
-pub fn on_world_render_instanced() {}
+/// `marrow.Save` blob key storing a staged or S2C-received `MCNT` content pack (`"JEIMCNT1"`).
+pub const JEI_SAVE_KEY_MCNT_CACHE: u64 = 0x4A45_494D_434E_5431u64
+
+/// `marrow.Save` blob key storing a staged or S2C-received `MTAG` tag table (`"JEIMTAG1"`).
+pub const JEI_SAVE_KEY_MTAG_CACHE: u64 = 0x4A45_494D_5441_4731u64
+
+/// `marrow.Save` blob key storing a staged or S2C-received `MLOC2` table (`"JEIMLOC2"`).
+pub const JEI_SAVE_KEY_MLOC_CACHE: u64 = 0x4A45_494D_4C4F_4332u64
+
+/// Server-to-client synchronization channel drained by `on_net_s2c`.
+pub const JEI_SYNC_CHANNEL: str = "marrow:jei_sync"
+
+/// Pack asset path probed for an embedded `MLOC2` localization table during `on_init`.
+pub const JEI_ASSET_MLOC2_PATH: str = "marrow:jei/mloc2"
+
+/// Pack asset path probed for an embedded `MCNT` content pack during `on_init`.
+pub const JEI_ASSET_MCNT_PATH: str = "marrow:jei/mcnt"
+
+/// Pack asset path probed for an embedded `MTAG` tag table during `on_init`.
+pub const JEI_ASSET_MTAG_PATH: str = "marrow:jei/mtag"
+
+/// Pack asset path probed for an embedded `MRC2` recipe graph during `on_init`.
+pub const JEI_ASSET_MRCP2_PATH: str = "marrow:jei/mrcp2"
+
+/// `marrow.Save` config key controlling dark-slate theme polarity (`"0"` or `"1"`).
+pub const JEI_CFG_DARK_THEME: str = "jei.dark_theme"
+
+/// `marrow.Save` config key controlling active lowercase locale tag (default `"en_us"`).
+pub const JEI_CFG_LOCALE: str = "jei.locale"
+
+/// `marrow.Save` config key controlling ingredient overlay visibility (`"1"` or `"0"`).
+pub const JEI_CFG_VISIBLE: str = "jei.visible"
+
+/// Fixed header byte size of an encoded `JeiLiveSnapshot` (`96` bytes, little-endian).
+pub const JEI_LIVE_SNAPSHOT_HEADER_BYTES: u64 = 96u64
+
+/// Exact encoded byte size of a staged camera pose blob (`dim: i32`, `x/y/z: f64`).
+pub const JEI_CAMERA_BLOB_BYTES: u64 = 28u64
+
+/// Exact encoded byte size of a staged `JeiNetAuth` flags blob (`4` bytes).
+pub const JEI_AUTH_BLOB_BYTES: u64 = 4u64
+
+/// Maximum UTF-8 byte length stored for `JeiLiveSnapshot.search_query`.
+pub const JEI_LIVE_MAX_QUERY_BYTES: u64 = 256u64
+
+/// `JeiNetAuth` flag bit granting container reach validation (`can_reach`).
+pub const JEI_AUTH_FLAG_CAN_REACH: u32 = 1u32 << 0u32
+
+/// `JeiNetAuth` flag bit marking the sender as server operator (`sender_is_op`).
+pub const JEI_AUTH_FLAG_IS_OP: u32 = 1u32 << 1u32
+
+/// `JeiNetAuth` flag bit enabling server-side cheat mode (`cheat_enabled`).
+pub const JEI_AUTH_FLAG_CHEAT: u32 = 1u32 << 2u32
+
+/// `JeiLiveSnapshot.prev_keys_mask` bit for `marrow.KEY_O`.
+pub const JEI_KEY_BIT_O: u16 = 1u16 << 0u16
+
+/// `JeiLiveSnapshot.prev_keys_mask` bit for `marrow.KEY_R`.
+pub const JEI_KEY_BIT_R: u16 = 1u16 << 1u16
+
+/// `JeiLiveSnapshot.prev_keys_mask` bit for `marrow.KEY_U`.
+pub const JEI_KEY_BIT_U: u16 = 1u16 << 2u16
+
+/// `JeiLiveSnapshot.prev_keys_mask` bit for `marrow.KEY_A`.
+pub const JEI_KEY_BIT_A: u16 = 1u16 << 3u16
+
+/// `JeiLiveSnapshot.prev_keys_mask` bit for `marrow.KEY_BACKSPACE`.
+pub const JEI_KEY_BIT_BACKSPACE: u16 = 1u16 << 4u16
+
+/// `JeiLiveSnapshot.prev_keys_mask` bit for `marrow.KEY_F7`.
+pub const JEI_KEY_BIT_F7: u16 = 1u16 << 5u16
+
+/// `JeiLiveSnapshot.prev_keys_mask` bit for `marrow.KEY_F9`.
+pub const JEI_KEY_BIT_F9: u16 = 1u16 << 6u16
+
+/// `JeiLiveSnapshot.prev_keys_mask` bit for `marrow.KEY_ESCAPE`.
+pub const JEI_KEY_BIT_ESCAPE: u16 = 1u16 << 7u16
+
+priv const JHK_SNAP_MAGIC: u32 = 0x3156_4C4Au32
+priv const JHK_SNAP_VERSION: u16 = 1u16
+priv const JHK_FLAG_VISIBLE: u16 = 1u16 << 0u16
+priv const JHK_FLAG_SPAWN_OVERLAY: u16 = 1u16 << 1u16
+priv const JHK_FLAG_BOOKMARKS_VISIBLE: u16 = 1u16 << 2u16
+priv const JHK_FLAG_DARK: u16 = 1u16 << 3u16
+priv const JHK_FLAG_HIGHLIGHT: u16 = 1u16 << 4u16
+priv const JHK_FLAG_UTILITY_VISIBLE: u16 = 1u16 << 5u16
+priv const JHK_FLAG_SEARCH_FOCUSED: u16 = 1u16 << 6u16
+priv const JHK_FLAG_SCREEN_OPEN: u16 = 1u16 << 7u16
+
+priv const JHK_MAX_BLOB_BYTES: i64 = 67_108_864i64
+priv const JHK_S2C_BUF_BYTES: u64 = 65_536u64
+priv const JHK_PANEL_W: f32 = 176.0f32
+priv const JHK_PANEL_MARGIN: f32 = 6.0f32
+priv const JHK_PANEL_INSET: f32 = 5.0f32
+priv const JHK_BAR_H: f32 = 20.0f32
+priv const JHK_GAP: f32 = 2.0f32
+priv const JHK_MIN_PANEL_W: f32 = 50.0f32
+priv const JHK_MIN_PANEL_H: f32 = 54.0f32
+priv const JHK_SPAWN_RADIUS: i32 = 16i32
+priv const JHK_SPAWN_DY: i32 = 4i32
+priv const JHK_SPAWN_CAP: u64 = 4096u64
+priv const JHK_CHUNK_CAP: u64 = 2048u64
+priv const JHK_MAX_GIVE_COUNT: i64 = 2304i64
+priv const JHK_MAX_STACK_SIZE: i64 = 64i64
+priv const JHK_CMD_MOD_MASK: u8 = marrow.MOD_CTRL | marrow.MOD_ALT | marrow.MOD_SUPER
+
+/// Returns the canonical `marrow.Save` blob key for JEI's `MTLV` profile envelope
+/// (`save.world_save_schema_hash("jei")`).
+pub fn jei_profile_save_key() -> u64 {
+    save.world_save_schema_hash("jei")
+}
+
+/// Returns the 8 canonical 0-argument hook function names in ascending `HOOK_*` bit
+/// order matching `mods/jei/marrow.blood` and `JEI_MOD_HOOKS_MASK`.
+pub fn jei_bmod_hook_fns() -> Vec<str> {
+    [
+        "on_init",
+        "on_client_tick",
+        "on_hud_2d",
+        "on_net_c2s",
+        "on_net_s2c",
+        "on_world_load",
+        "on_world_save",
+        "on_world_render_instanced",
+    ]
+}
+
+/// Compact live JEI session snapshot persisted across 0-arg SDK v2 hook invocations
+/// through `marrow.Save` (`JEI_SAVE_KEY_LIVE_STATE`).
+@derive(Eq)
+pub struct JeiLiveSnapshot {
+    /// Whether the right-hand ingredient overlay is currently visible (`true` by default).
+    pub visible: bool
+    /// Whether the `F7` mob-spawn light-level overlay is enabled (`false` by default).
+    pub spawn_overlay: bool
+    /// Active `F9` chunk-boundary overlay mode (`Off`, `Corners`, or `FullGrid`).
+    pub chunk_overlay: ChunkOverlayMode
+    /// Whether the left-hand bookmark rail is visible when populated (`true` by default).
+    pub bookmarks_visible: bool
+    /// Theme polarity (`false` = light stone, `true` = dark slate).
+    pub dark: bool
+    /// Whether double-click search highlight mode is active.
+    pub highlight_active: bool
+    /// Whether the opt-in utility toolbar is visible (`false` by default).
+    pub utility_visible: bool
+    /// Whether the JEI search box currently holds keyboard focus.
+    pub search_focused: bool
+    /// Whether a container or inventory screen is currently open (gates `R`/`U`/`A`).
+    pub screen_open: bool
+    /// Bitmask of tracked keys held on the previous `on_client_tick` for edge detection.
+    pub prev_keys_mask: u16
+    /// Current zero-based ingredient overlay page index.
+    pub page: u32
+    /// Most recent host timestamp in milliseconds.
+    pub last_now_ms: u64
+    /// Currently hovered canonical item, block, fluid, or chemical key hash (`0` when none).
+    pub hovered_key: u64
+    /// Canonical `xxh64("<ns>:<type>", 0)` hash of the active modal category tab (`0` when closed).
+    pub active_category_hash: u64
+    /// Active open container screen identifier (`0` when closed).
+    pub active_screen_id: u32
+    /// Active open container screen monotonic revision (`0` when closed).
+    pub active_screen_rev: u32
+    /// Recipe count loaded from `MRC2` or reported by `marrow.DataV2.recipe_count`.
+    pub loaded_recipe_count: u32
+    /// Catalog entry count populated from `MCNT`.
+    pub loaded_catalog_count: u32
+    /// Cumulative valid C2S packets accepted by `on_net_c2s`.
+    pub c2s_processed: u32
+    /// Cumulative valid S2C packets accepted by `on_net_s2c`.
+    pub s2c_processed: u32
+    /// Cumulative `UtilityPacket`s authorized (`200 OK`) by `on_net_c2s`.
+    pub utility_accepted: u32
+    /// Cumulative `UtilityPacket`s rejected (`400`/`403`) by `on_net_c2s`.
+    pub utility_rejected: u32
+    /// Active search query text (UTF-8, capped at `JEI_LIVE_MAX_QUERY_BYTES`).
+    pub search_query: str
+}
+
+/// Returns a clean default `JeiLiveSnapshot` (`visible = true`, overlays and utility off).
+pub fn JeiLiveSnapshot.default() -> JeiLiveSnapshot {
+    JeiLiveSnapshot {
+        visible: true
+        spawn_overlay: false
+        chunk_overlay: ChunkOverlayMode.Off
+        bookmarks_visible: true
+        dark: false
+        highlight_active: false
+        utility_visible: false
+        search_focused: false
+        screen_open: false
+        prev_keys_mask: 0u16
+        page: 0u32
+        last_now_ms: 0u64
+        hovered_key: 0u64
+        active_category_hash: 0u64
+        active_screen_id: 0u32
+        active_screen_rev: 0u32
+        loaded_recipe_count: 0u32
+        loaded_catalog_count: 0u32
+        c2s_processed: 0u32
+        s2c_processed: 0u32
+        utility_accepted: 0u32
+        utility_rejected: 0u32
+        search_query: ""
+    }
+}
+
+priv fn jhk_chunk_to_u8(mode: ChunkOverlayMode) -> u8 {
+    match mode {
+        .Off => 0u8
+        .Corners => 1u8
+        .FullGrid => 2u8
+    }
+}
+
+priv fn jhk_chunk_from_u8(v: u8) -> Option<ChunkOverlayMode> {
+    if v == 0u8 {
+        .Some(ChunkOverlayMode.Off)
+    } else if v == 1u8 {
+        .Some(ChunkOverlayMode.Corners)
+    } else if v == 2u8 {
+        .Some(ChunkOverlayMode.FullGrid)
+    } else {
+        .None
+    }
+}
+
+priv fn jhk_clamp_utf8_len(raw: [u8], max_bytes: u64) -> u64 {
+    if raw.len() <= max_bytes {
+        return raw.len()
+    }
+    let end: u64 = max_bytes
+    while end > 0u64 && (raw[end] & 0xC0u8) == 0x80u8 {
+        end -= 1u64
+    }
+    end
+}
+
+/// Encodes `snap` into a little-endian `"JLV1"` binary blob (`96` + query bytes).
+pub fn jei_encode_live_snapshot(snap: JeiLiveSnapshot) -> Vec<u8> {
+    let qraw: [u8] = snap.search_query
+    let qlen: u64 = jhk_clamp_utf8_len(qraw, JEI_LIVE_MAX_QUERY_BYTES)
+    let flags: u16 = 0u16
+    if snap.visible { flags = flags | JHK_FLAG_VISIBLE }
+    if snap.spawn_overlay { flags = flags | JHK_FLAG_SPAWN_OVERLAY }
+    if snap.bookmarks_visible { flags = flags | JHK_FLAG_BOOKMARKS_VISIBLE }
+    if snap.dark { flags = flags | JHK_FLAG_DARK }
+    if snap.highlight_active { flags = flags | JHK_FLAG_HIGHLIGHT }
+    if snap.utility_visible { flags = flags | JHK_FLAG_UTILITY_VISIBLE }
+    if snap.search_focused { flags = flags | JHK_FLAG_SEARCH_FOCUSED }
+    if snap.screen_open { flags = flags | JHK_FLAG_SCREEN_OPEN }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(JEI_LIVE_SNAPSHOT_HEADER_BYTES + qlen)
+    out.put_u32_le(0u64, JHK_SNAP_MAGIC)
+    out.put_u16_le(4u64, JHK_SNAP_VERSION)
+    out.put_u16_le(6u64, flags)
+    out.set(8u64, jhk_chunk_to_u8(snap.chunk_overlay))
+    out.set(9u64, 0u8)
+    out.put_u16_le(10u64, snap.prev_keys_mask)
+    out.put_u32_le(12u64, snap.page)
+    out.put_u64_le(16u64, snap.last_now_ms)
+    out.put_u64_le(24u64, snap.hovered_key)
+    out.put_u64_le(32u64, snap.active_category_hash)
+    out.put_u32_le(40u64, snap.active_screen_id)
+    out.put_u32_le(44u64, snap.active_screen_rev)
+    out.put_u32_le(48u64, snap.loaded_recipe_count)
+    out.put_u32_le(52u64, snap.loaded_catalog_count)
+    out.put_u32_le(56u64, snap.c2s_processed)
+    out.put_u32_le(60u64, snap.s2c_processed)
+    out.put_u32_le(64u64, snap.utility_accepted)
+    out.put_u32_le(68u64, snap.utility_rejected)
+    out.put_u32_le(72u64, qlen.to_u32())
+    let i: u64 = 0u64
+    while i < qlen {
+        out.set(JEI_LIVE_SNAPSHOT_HEADER_BYTES + i, qraw[i])
+        i += 1u64
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes a `"JLV1"` blob written by `jei_encode_live_snapshot`, returning `.None`
+/// if truncated, trailing, magic/version-mismatched, or carrying invalid UTF-8.
+pub fn jei_decode_live_snapshot(raw: [u8]) -> Option<JeiLiveSnapshot> {
+    if raw.len() < JEI_LIVE_SNAPSHOT_HEADER_BYTES {
+        return .None
+    }
+    if std.bytes.load_u32_le(raw, 0u64) != JHK_SNAP_MAGIC {
+        return .None
+    }
+    if std.bytes.load_u16_le(raw, 4u64) != JHK_SNAP_VERSION {
+        return .None
+    }
+    let flags: u16 = std.bytes.load_u16_le(raw, 6u64)
+    let .Some(chunk_mode) = jhk_chunk_from_u8(raw[8u64]) else {
+        return .None
+    }
+    let qlen: u64 = std.bytes.load_u32_le(raw, 72u64).to_u64()
+    if qlen > JEI_LIVE_MAX_QUERY_BYTES || raw.len() != JEI_LIVE_SNAPSHOT_HEADER_BYTES + qlen {
+        return .None
+    }
+    let qslice: [u8] = raw[JEI_LIVE_SNAPSHOT_HEADER_BYTES..JEI_LIVE_SNAPSHOT_HEADER_BYTES + qlen]
+    if qlen > 0u64 && !std.bytes.is_valid_utf8(qslice) {
+        return .None
+    }
+    let query: str = if qlen > 0u64 {
+        std.text.from_utf8_lossy(qslice)
+    } else {
+        ""
+    }
+    .Some(JeiLiveSnapshot {
+        visible: (flags & JHK_FLAG_VISIBLE) != 0u16
+        spawn_overlay: (flags & JHK_FLAG_SPAWN_OVERLAY) != 0u16
+        chunk_overlay: chunk_mode
+        bookmarks_visible: (flags & JHK_FLAG_BOOKMARKS_VISIBLE) != 0u16
+        dark: (flags & JHK_FLAG_DARK) != 0u16
+        highlight_active: (flags & JHK_FLAG_HIGHLIGHT) != 0u16
+        utility_visible: (flags & JHK_FLAG_UTILITY_VISIBLE) != 0u16
+        search_focused: (flags & JHK_FLAG_SEARCH_FOCUSED) != 0u16
+        screen_open: (flags & JHK_FLAG_SCREEN_OPEN) != 0u16
+        prev_keys_mask: std.bytes.load_u16_le(raw, 10u64)
+        page: std.bytes.load_u32_le(raw, 12u64)
+        last_now_ms: std.bytes.load_u64_le(raw, 16u64)
+        hovered_key: std.bytes.load_u64_le(raw, 24u64)
+        active_category_hash: std.bytes.load_u64_le(raw, 32u64)
+        active_screen_id: std.bytes.load_u32_le(raw, 40u64)
+        active_screen_rev: std.bytes.load_u32_le(raw, 44u64)
+        loaded_recipe_count: std.bytes.load_u32_le(raw, 48u64)
+        loaded_catalog_count: std.bytes.load_u32_le(raw, 52u64)
+        c2s_processed: std.bytes.load_u32_le(raw, 56u64)
+        s2c_processed: std.bytes.load_u32_le(raw, 60u64)
+        utility_accepted: std.bytes.load_u32_le(raw, 64u64)
+        utility_rejected: std.bytes.load_u32_le(raw, 68u64)
+        search_query: move query
+    })
+}
+
+/// Encodes a staged camera pose `(dim, x, y, z)` into `JEI_CAMERA_BLOB_BYTES` (`28`) bytes
+/// for `on_world_render_instanced` (since `marrow.Core` v2 does not expose pose yet).
+pub fn jei_encode_camera_pose(dim: i32, x: f64, y: f64, z: f64) -> [u8; 28] {
+    let out: [u8; 28] = [0u8; 28]
+    std.bytes.store_u32_le_slice(mut out, 0u64, dim.to_u32())
+    std.bytes.store_u64_le_slice(mut out, 4u64, std.f64.to_bits(x))
+    std.bytes.store_u64_le_slice(mut out, 12u64, std.f64.to_bits(y))
+    std.bytes.store_u64_le_slice(mut out, 20u64, std.f64.to_bits(z))
+    out
+}
+
+/// Encodes `auth` into `JEI_AUTH_BLOB_BYTES` (`4`) little-endian flag bytes for
+/// `JEI_SAVE_KEY_AUTH`.
+pub fn jei_encode_net_auth(auth: JeiNetAuth) -> [u8; 4] {
+    let bits: u32 = 0u32
+    if auth.can_reach { bits = bits | JEI_AUTH_FLAG_CAN_REACH }
+    if auth.sender_is_op { bits = bits | JEI_AUTH_FLAG_IS_OP }
+    if auth.cheat_enabled { bits = bits | JEI_AUTH_FLAG_CHEAT }
+    let out: [u8; 4] = [0u8; 4]
+    std.bytes.store_u32_le_slice(mut out, 0u64, bits)
+    out
+}
+
+priv fn jhk_load_save_blob(key: u64, max_bytes: i64) -> Vec<u8> needs { marrow.Save } {
+    let probe: [u8; 0] = []
+    let needed: i64 = marrow.Save.load_blob(key, mut probe)
+    if needed <= 0i64 || needed > max_bytes {
+        return Vec.new<u8>()
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(needed.to_u64(), 0u8)
+    let got: i64 = marrow.Save.load_blob(key, mut buf.view_of_mut())
+    if got != needed {
+        return Vec.new<u8>()
+    }
+    buf
+}
+
+priv fn jhk_load_asset_or_cache(
+    asset_path: str,
+    cache_key: u64,
+) -> Vec<u8> needs { marrow.Assets, marrow.Save } {
+    let ph: u64 = content.id_hash_full(asset_path)
+    let probe: [u8; 0] = []
+    let needed: i64 = marrow.Assets.read_asset(ph, mut probe)
+    if needed > 0i64 && needed <= JHK_MAX_BLOB_BYTES {
+        let buf: Vec<u8> = Vec.filled<u8>(needed.to_u64(), 0u8)
+        let got: i64 = marrow.Assets.read_asset(ph, mut buf.view_of_mut())
+        if got == needed {
+            return buf
+        }
+    }
+    jhk_load_save_blob(cache_key, JHK_MAX_BLOB_BYTES)
+}
+
+/// Loads `JeiLiveSnapshot` from `JEI_SAVE_KEY_LIVE_STATE`, returning `JeiLiveSnapshot.default()`
+/// when absent or malformed.
+pub fn jei_load_live_snapshot() -> JeiLiveSnapshot needs { marrow.Save } {
+    let raw: Vec<u8> = jhk_load_save_blob(
+        JEI_SAVE_KEY_LIVE_STATE,
+        (JEI_LIVE_SNAPSHOT_HEADER_BYTES + JEI_LIVE_MAX_QUERY_BYTES).to_i64(),
+    )
+    if raw.len() == 0u64 {
+        return JeiLiveSnapshot.default()
+    }
+    match jei_decode_live_snapshot(raw.view_of()) {
+        .Some(s) => s
+        .None => JeiLiveSnapshot.default()
+    }
+}
+
+/// Persists `snap` under `JEI_SAVE_KEY_LIVE_STATE`. Returns `true` when accepted.
+pub fn jei_save_live_snapshot(snap: JeiLiveSnapshot) -> bool needs { marrow.Save } {
+    let raw: Vec<u8> = jei_encode_live_snapshot(snap)
+    marrow.Save.save_blob(JEI_SAVE_KEY_LIVE_STATE, raw.view_of())
+}
+
+/// Resets all `marrow.Save`-backed live JEI state, staged caches, profile blob, and config
+/// keys to clean defaults. Intended for deterministic test isolation.
+pub fn reset_jei_live_state() needs { marrow.Save } {
+    let empty: [u8; 0] = []
+    let _: bool = jei_save_live_snapshot(JeiLiveSnapshot.default())
+    let _: bool = marrow.Save.save_blob(jei_profile_save_key(), empty)
+    let _: bool = marrow.Save.save_blob(JEI_SAVE_KEY_CAMERA, empty)
+    let _: bool = marrow.Save.save_blob(JEI_SAVE_KEY_AUTH, empty)
+    let _: bool = marrow.Save.save_blob(JEI_SAVE_KEY_C2S_TRANSFER, empty)
+    let _: bool = marrow.Save.save_blob(JEI_SAVE_KEY_C2S_GHOST, empty)
+    let _: bool = marrow.Save.save_blob(JEI_SAVE_KEY_S2C_SYNC, empty)
+    let _: bool = marrow.Save.save_blob(JEI_SAVE_KEY_MRCP_CACHE, empty)
+    let _: bool = marrow.Save.save_blob(JEI_SAVE_KEY_MCNT_CACHE, empty)
+    let _: bool = marrow.Save.save_blob(JEI_SAVE_KEY_MTAG_CACHE, empty)
+    let _: bool = marrow.Save.save_blob(JEI_SAVE_KEY_MLOC_CACHE, empty)
+    marrow.Save.cfg_set(JEI_CFG_DARK_THEME, "0")
+    marrow.Save.cfg_set(JEI_CFG_VISIBLE, "1")
+    marrow.Save.cfg_set(JEI_CFG_LOCALE, text.MLOC2_DEFAULT_LOCALE)
+}
+
+/// Writes `jei_save_profile(st)` (`MTLV` envelope) under `jei_profile_save_key()` via
+/// `marrow.Save`. SDK v2 equivalent of `jei_on_world_save`.
+pub fn jei_hooks_world_save(st: JeiRuntimeState) -> bool needs { marrow.Save } {
+    let blob: Vec<u8> = jei_save_profile(st)
+    marrow.Save.save_blob(jei_profile_save_key(), blob.view_of())
+}
+
+/// Restores `st` from `jei_profile_save_key()` via `marrow.Save` and `jei_load_profile`.
+/// Leaves `st` untouched and returns `false` when absent or corrupt.
+pub fn jei_hooks_world_load(mut st: JeiRuntimeState) -> bool needs { marrow.Save } {
+    let raw: Vec<u8> = jhk_load_save_blob(jei_profile_save_key(), MAX_JEI_STATE_TLV_BYTES.to_i64())
+    if raw.len() == 0u64 {
+        return false
+    }
+    let res: Result<(), save.SaveError> = try jei_load_profile(mut st, raw.view_of())
+    res is .Ok(_)
+}
+
+priv fn jhk_apply_snapshot(mut st: JeiRuntimeState, snap: JeiLiveSnapshot) {
+    st.state.visible = snap.visible
+    st.spawn_overlay = snap.spawn_overlay
+    st.chunk_overlay = snap.chunk_overlay
+    st.bookmarks_visible = snap.bookmarks_visible
+    st.dark = snap.dark
+    st.highlight_active = snap.highlight_active
+    st.highlight.active = snap.highlight_active
+    st.utility.visible = snap.utility_visible
+    st.utility_state.visible = snap.utility_visible
+    st.key_focus = if snap.search_focused { KeyFocus.TextInput } else { KeyFocus.Overlay }
+    st.state.page = snap.page
+    st.last_now_ms = snap.last_now_ms
+    st.state.hovered_key = snap.hovered_key
+    st.active_category_hash = snap.active_category_hash
+    st.active_screen_id = snap.active_screen_id
+    st.active_screen_rev = snap.active_screen_rev
+    if snap.search_query.len() > 0u64 {
+        set_search_query(mut st, snap.search_query.clone())
+    }
+}
+
+priv fn jhk_capture_snapshot(st: JeiRuntimeState, mut snap: JeiLiveSnapshot) {
+    snap.visible = st.state.visible
+    snap.spawn_overlay = st.spawn_overlay
+    snap.chunk_overlay = st.chunk_overlay
+    snap.bookmarks_visible = st.bookmarks_visible
+    snap.dark = st.dark
+    snap.highlight_active = st.highlight_active
+    snap.utility_visible = st.utility.visible
+    snap.search_focused = st.key_focus == KeyFocus.TextInput
+    snap.page = st.state.page
+    snap.last_now_ms = st.last_now_ms
+    snap.hovered_key = st.state.hovered_key
+    snap.active_category_hash = st.active_category_hash
+    snap.search_query = st.state.query.clone()
+}
+
+priv fn jhk_split_ns_path(full: [u8]) -> (str, str) {
+    let n: u64 = full.len()
+    let i: u64 = 0u64
+    while i < n {
+        if full[i] == ':' {
+            let ns: str = if i > 0u64 { std.text.from_utf8_lossy(full[0u64..i]) } else { "minecraft" }
+            let path: str = std.text.from_utf8_lossy(full[i + 1u64..n])
+            return (move ns, move path)
+        }
+        i += 1u64
+    }
+    ("minecraft", std.text.from_utf8_lossy(full))
+}
+
+priv fn jhk_populate_from_v2(mut st: JeiRuntimeState) needs { marrow.Assets, marrow.Save } {
+    let mloc: Vec<u8> = jhk_load_asset_or_cache(JEI_ASSET_MLOC2_PATH, JEI_SAVE_KEY_MLOC_CACHE)
+    let loc: str = st.locale.clone()
+    if mloc.len() > 0u64 {
+        let _: bool = jei_load_mloc2(mut st, mloc.view_of(), loc)
+    }
+
+    let mcnt: Vec<u8> = jhk_load_asset_or_cache(JEI_ASSET_MCNT_PATH, JEI_SAVE_KEY_MCNT_CACHE)
+    if mcnt.len() > 0u64 {
+        let _: u32 = jei_populate_catalog_from_mcnt_with_mloc(mut st, mcnt.view_of(), mloc.view_of(), loc)
+    }
+
+    if mloc.len() == 0u64 && st.catalog.entries.len() > 0u64 {
+        let lbuf: [u8; 256] = [0u8; 256]
+        let i: u64 = 0u64
+        let n: u64 = st.catalog.entries.len()
+        while i < n {
+            if i < st.catalog_ids.len() && st.catalog_ids[i].len() > 0u64 {
+                let (ns, path): (str, str) = jhk_split_ns_path(st.catalog_ids[i])
+                let kind: u8 = if i < st.catalog_keys.len() { st.catalog_keys[i].kind } else { content.RES_KIND_ITEM }
+                let prefix: str = if kind == content.RES_KIND_BLOCK {
+                    "block"
+                } else if kind == content.RES_KIND_FLUID {
+                    "fluid_type"
+                } else if kind == content.RES_KIND_CHEMICAL {
+                    "chemical"
+                } else {
+                    "item"
+                }
+                let lkey: str = "${prefix}.${ns}.${path}"
+                let ln: u32 = marrow.Assets.localize(content.id_hash_full(lkey), mut lbuf)
+                if ln > 0u32 {
+                    let cap: u64 = if ln.to_u64() > 256u64 { 256u64 } else { ln.to_u64() }
+                    if std.bytes.is_valid_utf8(lbuf[0u64..cap]) {
+                        st.catalog.entries[i].name = std.text.from_utf8_lossy(lbuf[0u64..cap])
+                        st.catalog.built = false
+                    }
+                }
+            }
+            i += 1u64
+        }
+    }
+
+    let empty_names: [str; 0] = []
+    let mtag: Vec<u8> = jhk_load_asset_or_cache(JEI_ASSET_MTAG_PATH, JEI_SAVE_KEY_MTAG_CACHE)
+    if mtag.len() > 0u64 {
+        let _: u32 = jei_load_mtag(mut st, mtag.view_of(), empty_names)
+    }
+
+    let mrcp: Vec<u8> = jhk_load_asset_or_cache(JEI_ASSET_MRCP2_PATH, JEI_SAVE_KEY_MRCP_CACHE)
+    if mrcp.len() > 0u64 {
+        let _: Result<u32, craft.MrcpError> = jei_load_mrcp(mut st, mrcp.view_of())
+    }
+
+    jei_rebuild_catalog(mut st)
+}
+
+priv fn jhk_read_keys_mask() -> u16 needs { marrow.Input } {
+    let m: u16 = 0u16
+    if marrow.Input.key_down(marrow.KEY_O) { m = m | JEI_KEY_BIT_O }
+    if marrow.Input.key_down(marrow.KEY_R) { m = m | JEI_KEY_BIT_R }
+    if marrow.Input.key_down(marrow.KEY_U) { m = m | JEI_KEY_BIT_U }
+    if marrow.Input.key_down(marrow.KEY_A) { m = m | JEI_KEY_BIT_A }
+    if marrow.Input.key_down(marrow.KEY_BACKSPACE) { m = m | JEI_KEY_BIT_BACKSPACE }
+    if marrow.Input.key_down(marrow.KEY_F7) { m = m | JEI_KEY_BIT_F7 }
+    if marrow.Input.key_down(marrow.KEY_F9) { m = m | JEI_KEY_BIT_F9 }
+    if marrow.Input.key_down(marrow.KEY_ESCAPE) { m = m | JEI_KEY_BIT_ESCAPE }
+    m
+}
+
+priv fn jhk_flush_net_v2(mut st: JeiRuntimeState) -> u32 needs { marrow.Net } {
+    let sent: u32 = 0u32
+    if st.pending_transfer is .Some(tpkt) {
+        st.pending_transfer = .None
+        let raw: Vec<u8> = jei_encode_transfer_packet(tpkt)
+        if marrow.Net.send_server(marrow.channel_hash(RECIPE_TRANSFER_CHANNEL), raw.view_of()) {
+            sent += 1u32
+        }
+    }
+    if st.pending_ghost is .Some(gpkt) {
+        st.pending_ghost = .None
+        if jei_encode_ghost_set_packet(gpkt) is .Ok(raw) {
+            if marrow.Net.send_server(marrow.channel_hash(GHOST_SET_CHANNEL), raw.view_of()) {
+                sent += 1u32
+            }
+        }
+    }
+    let i: u64 = 0u64
+    while i < st.pending_utility.len() {
+        let raw: [u8; 36] = UtilityPacket.encode(st.pending_utility[i])
+        if marrow.Net.send_server(marrow.channel_hash(UTILITY_CHANNEL), raw) {
+            sent += 1u32
+        }
+        i += 1u64
+    }
+    st.pending_utility.clear()
+    sent
+}
+
+priv fn jhk_fit_count(avail: f32, step: f32) -> u32 {
+    if !(avail > 0.0f32) || !(step > 0.0f32) {
+        return 0u32
+    }
+    let n: f32 = std.f32.floor(avail / step)
+    if !(n > 0.0f32) { 0u32 } else { n.to_u32() }
+}
+
+priv fn jhk_read_auth() -> JeiNetAuth needs { marrow.Save } {
+    let buf: [u8; 4] = [0u8; 4]
+    let got: i64 = marrow.Save.load_blob(JEI_SAVE_KEY_AUTH, mut buf)
+    if got < JEI_AUTH_BLOB_BYTES.to_i64() {
+        return JeiNetAuth { can_reach: false, sender_is_op: false, cheat_enabled: false }
+    }
+    let bits: u32 = std.bytes.load_u32_le(buf, 0u64)
+    JeiNetAuth {
+        can_reach: (bits & JEI_AUTH_FLAG_CAN_REACH) != 0u32
+        sender_is_op: (bits & JEI_AUTH_FLAG_IS_OP) != 0u32
+        cheat_enabled: (bits & JEI_AUTH_FLAG_CHEAT) != 0u32
+    }
+}
+
+priv fn jhk_read_camera() -> (i32, marrow.Vec3d) needs { marrow.Save } {
+    let buf: [u8; 28] = [0u8; 28]
+    let got: i64 = marrow.Save.load_blob(JEI_SAVE_KEY_CAMERA, mut buf)
+    if got < JEI_CAMERA_BLOB_BYTES.to_i64() {
+        return (0i32, marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 })
+    }
+    let dim: i32 = std.bytes.load_u32_le(buf, 0u64).to_i32()
+    let x: f64 = std.f64.from_bits(std.bytes.load_u64_le(buf, 4u64))
+    let y: f64 = std.f64.from_bits(std.bytes.load_u64_le(buf, 12u64))
+    let z: f64 = std.f64.from_bits(std.bytes.load_u64_le(buf, 20u64))
+    let sx: f64 = if std.f64.is_finite(x) { x } else { 0.0f64 }
+    let sy: f64 = if std.f64.is_finite(y) { y } else { 0.0f64 }
+    let sz: f64 = if std.f64.is_finite(z) { z } else { 0.0f64 }
+    (dim, marrow.Vec3d { x: sx, y: sy, z: sz })
+}
+
+priv fn jhk_submit_lines_v2(
+    lines: [OverlayLine],
+    count: u64,
+    cam: marrow.Vec3d,
+    mut segs: Vec<marrow.BeamSegment>,
+) needs { marrow.GpuV2 } {
+    segs.clear()
+    let i: u64 = 0u64
+    while i < count {
+        let ln: OverlayLine = lines[i]
+        segs.push(marrow.BeamSegment {
+            rel_start: [
+                (ln.x0.to_f64() - cam.x).to_f32(),
+                (ln.y0.to_f64() - cam.y).to_f32(),
+                (ln.z0.to_f64() - cam.z).to_f32(),
+            ]
+            width: 0.02f32
+            rel_end: [
+                (ln.x1.to_f64() - cam.x).to_f32(),
+                (ln.y1.to_f64() - cam.y).to_f32(),
+                (ln.z1.to_f64() - cam.z).to_f32(),
+            ]
+            glow_or_dash: 0.0f32
+            rgba_start: ln.rgba
+            rgba_end: ln.rgba
+            uv_flags: [0u16, 0u16, 0u16, 0u16]
+        })
+        i += 1u64
+    }
+    if segs.len() > 0u64 {
+        marrow.GpuV2.line_draw(segs.view_of(), false)
+    }
+}
+
+/// Submits `F7` mob-spawn light-level `X` markers and `F9` chunk-boundary grid lines via
+/// `marrow.WorldRead` and `marrow.GpuV2.line_draw`. Returns the total line segments submitted
+/// (`0` with zero GPU or world calls when both overlays are off).
+pub fn jei_hooks_world_render_instanced(
+    spawn_overlay: bool,
+    chunk_overlay: ChunkOverlayMode,
+    dim: i32,
+    cam: marrow.Vec3d,
+) -> u32 needs { marrow.Core, marrow.WorldRead, marrow.GpuV2 } {
+    if !spawn_overlay && chunk_overlay == ChunkOverlayMode.Off {
+        return 0u32
+    }
+    let is_modern: bool = marrow.Core.mc_code() >= 11800u32
+    let bx0: i32 = std.f64.floor(cam.x).to_i32()
+    let by0: i32 = std.f64.floor(cam.y).to_i32()
+    let bz0: i32 = std.f64.floor(cam.z).to_i32()
+    let total: u64 = 0u64
+    let segs: Vec<marrow.BeamSegment> = Vec.with_capacity<marrow.BeamSegment>(256u64)
+
+    if spawn_overlay {
+        let sbuf: Vec<OverlayLine> = Vec.filled<OverlayLine>(JHK_SPAWN_CAP, OverlayLine.zero())
+        let off: u64 = 0u64
+        let dz: i32 = -JHK_SPAWN_RADIUS
+        while dz <= JHK_SPAWN_RADIUS && off < JHK_SPAWN_CAP {
+            let z: i32 = bz0 + dz
+            let dx: i32 = -JHK_SPAWN_RADIUS
+            while dx <= JHK_SPAWN_RADIUS && off < JHK_SPAWN_CAP {
+                let x: i32 = bx0 + dx
+                let dy: i32 = -JHK_SPAWN_DY
+                while dy <= JHK_SPAWN_DY && off < JHK_SPAWN_CAP {
+                    let y: i32 = by0 + dy
+                    if marrow.WorldRead.get_block(dim, x, y, z) == 0u32
+                        && marrow.WorldRead.get_block(dim, x, y - 1i32, z) != 0u32
+                    {
+                        let (bl, sl): (u8, u8) = marrow.WorldRead.light_at(dim, x, y, z)
+                        let risk: SpawnRisk = eval_spawn_risk(bl, sl, is_modern)
+                        off = emit_spawn_x_lines(x, y, z, risk, mut sbuf.view_of_mut(), off)
+                    }
+                    dy += 1i32
+                }
+                dx += 1i32
+            }
+            dz += 1i32
+        }
+        jhk_submit_lines_v2(sbuf.view_of(), off, cam, mut segs)
+        total += off
+    }
+
+    if chunk_overlay != ChunkOverlayMode.Off {
+        let cbuf: Vec<OverlayLine> = Vec.filled<OverlayLine>(JHK_CHUNK_CAP, OverlayLine.zero())
+        let cx: i32 = prim.floor_div_i32(bx0, 16i32)
+        let cz: i32 = prim.floor_div_i32(bz0, 16i32)
+        let min_y: i32 = if is_modern { -64i32 } else { 0i32 }
+        let max_y: i32 = if is_modern { 320i32 } else { 256i32 }
+        let coff: u64 = emit_chunk_grid_lines(cx, cz, min_y, max_y, chunk_overlay, mut cbuf.view_of_mut(), 0u64)
+        jhk_submit_lines_v2(cbuf.view_of(), coff, cam, mut segs)
+        total += coff
+    }
+
+    total.to_u32()
+}
+
+priv fn jhk_grant_player_item(
+    sender_id: u32,
+    key: u64,
+    count: i64,
+) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if count <= 0i64 || key == 0u64 {
+        return
+    }
+    let ck: content.CanonicalKey = content.CanonicalKey.new(content.RES_KIND_ITEM, key)
+    let .Some(bits) = content.canonical_to_resource_key_bits(ck, 0u32) else {
+        return
+    }
+    let rkey: resource.ResourceKey = resource.key_from_bits(bits)
+    let rem: i64 = if count > JHK_MAX_GIVE_COUNT { JHK_MAX_GIVE_COUNT } else { count }
+    let slot: u16 = 0u16
+    while slot < 36u16 && rem > 0i64 {
+        let cur: marrow.StackHandle = marrow.WorldRead.player_slot_get(sender_id, slot)
+        if marrow.stack_handle_is_empty(cur) {
+            let take: i64 = if rem > JHK_MAX_STACK_SIZE { JHK_MAX_STACK_SIZE } else { rem }
+            let next: marrow.StackHandle = marrow.StackHandle { key: rkey, amount: take, aux_val: 0u64 }
+            if marrow.WorldWrite.set_player_slot(sender_id, slot, next) {
+                rem -= take
+            }
+        } else if cur.key == rkey && cur.amount < JHK_MAX_STACK_SIZE {
+            let room: i64 = JHK_MAX_STACK_SIZE - cur.amount
+            let take: i64 = if rem > room { room } else { rem }
+            let next: marrow.StackHandle = marrow.StackHandle {
+                key: cur.key
+                amount: cur.amount + take
+                aux_val: cur.aux_val
+            }
+            if marrow.WorldWrite.set_player_slot(sender_id, slot, next) {
+                rem -= take
+            }
+        }
+        slot += 1u16
+    }
+}
+
+priv fn jhk_render_item_slot(
+    st: JeiRuntimeState,
+    th: kit_vanilla.VanillaTheme,
+    slot_id: str,
+    key: u64,
+    entry_idx: Option<u32>,
+    r: marrow.Rect,
+) -> (marrow.SlotAction, bool) needs { marrow.UiV2 } {
+    let iv: marrow.ItemView = marrow.item_view_empty()
+    iv.key = key
+    iv.count = 1u32
+    if entry_idx is .Some(ei) {
+        let idx: u64 = ei.to_u64()
+        if idx < st.catalog_ids.len() {
+            iv.id = st.catalog_ids[idx].clone()
+        }
+        if idx < st.catalog_keys.len() {
+            let k: u8 = st.catalog_keys[idx].kind
+            iv.is_fluid = k == content.RES_KIND_FLUID || k == content.RES_KIND_CHEMICAL
+        }
+    }
+    let flags: u8 = if st.dark { marrow.SLOT_FLAG_DARK } else { 0u8 }
+    let act: marrow.SlotAction = kit_vanilla.mc_slot_sdk(th, slot_id, iv, flags, r)
+    let hov: bool = marrow.UiV2.hit_test(r)
+    (act, hov)
+}
+
+// ---------------------------------------------------------------------------
+// Canonical 0-Argument SDK v2 Entrypoints
+// ---------------------------------------------------------------------------
+
+/// Canonical 0-argument hook entrypoint for `HOOK_INIT`.
+/// Loads config defaults, restores any saved `MTLV` profile, populates JEI's catalog,
+/// tags, localization, and `MRC2` recipe graph (128-byte signed or 64-byte compact)
+/// from `marrow.Assets` or staged `marrow.Save` caches, and records counts in
+/// `JEI_SAVE_KEY_LIVE_STATE`.
+pub fn on_init() needs { marrow.Core, marrow.Assets, marrow.DataV2, marrow.Save } {
+    let now_ms: u64 = marrow.Core.wall_time_ns() / 1_000_000u64
+    let _tick: u64 = marrow.Core.tick()
+    marrow.Core.log(marrow.LogLevel.Info, "jei: SDK v2 init")
+
+    let st: JeiRuntimeState = JeiRuntimeState.new()
+    let locale: str = marrow.Save.cfg_get(JEI_CFG_LOCALE, text.MLOC2_DEFAULT_LOCALE)
+    if locale.len() > 0u64 {
+        st.locale = locale.clone()
+    } else {
+        marrow.Save.cfg_set(JEI_CFG_LOCALE, text.MLOC2_DEFAULT_LOCALE)
+    }
+
+    let dark_cfg: str = marrow.Save.cfg_get(JEI_CFG_DARK_THEME, "")
+    let vis_cfg: str = marrow.Save.cfg_get(JEI_CFG_VISIBLE, "")
+    let snap: JeiLiveSnapshot = jei_load_live_snapshot()
+    let _: bool = jei_hooks_world_load(mut st)
+    if dark_cfg == "1" {
+        st.dark = true
+    } else if dark_cfg == "0" {
+        st.dark = false
+    } else {
+        marrow.Save.cfg_set(JEI_CFG_DARK_THEME, if st.dark { "1" } else { "0" })
+    }
+    if vis_cfg == "0" {
+        snap.visible = false
+    } else if vis_cfg == "1" {
+        snap.visible = true
+    } else {
+        marrow.Save.cfg_set(JEI_CFG_VISIBLE, if snap.visible { "1" } else { "0" })
+    }
+
+    jhk_populate_from_v2(mut st)
+    snap.dark = st.dark
+    snap.bookmarks_visible = st.bookmarks_visible
+    snap.last_now_ms = now_ms
+    snap.loaded_catalog_count = JeiCatalog.len(st.catalog)
+    let local_recipes: u32 = st.recipes.recipes.len().to_u32()
+    snap.loaded_recipe_count = if local_recipes > 0u32 {
+        local_recipes
+    } else {
+        marrow.DataV2.recipe_count()
+    }
+    let _: bool = jei_save_live_snapshot(snap)
+}
+
+/// Canonical 0-argument hook entrypoint for `HOOK_CLIENT_TICK`.
+/// Polls `marrow.Input` for rising-edge JEI keybinds (`Ctrl+O`, `R`, `U`, `A`,
+/// `Backspace`, `F7`, `F9`, `Escape`) and typed Unicode characters, delegating to
+/// `jei_handle_char` and `jei_handle_key` and persisting updated state via `marrow.Save`.
+pub fn on_client_tick() needs { marrow.Core, marrow.Input, marrow.Assets, marrow.Net, marrow.Save } {
+    let now_ms: u64 = marrow.Core.wall_time_ns() / 1_000_000u64
+    let _dt: f32 = marrow.Core.dt()
+    let mods: u8 = marrow.Input.mods_mask()
+    let snap: JeiLiveSnapshot = jei_load_live_snapshot()
+
+    let cur_mask: u16 = jhk_read_keys_mask()
+    let rising: u16 = cur_mask & (snap.prev_keys_mask ^ 0xFFFFu16)
+    let cbuf: [u32; 32] = [0u32; 32]
+    let cn: u32 = if snap.visible && snap.search_focused {
+        marrow.Input.typed_chars(mut cbuf)
+    } else {
+        0u32
+    }
+
+    if rising == 0u16 && cn == 0u32 {
+        if cur_mask != snap.prev_keys_mask {
+            snap.prev_keys_mask = cur_mask
+            snap.last_now_ms = now_ms
+            let _: bool = jei_save_live_snapshot(snap)
+        }
+        return
+    }
+
+    let st: JeiRuntimeState = JeiRuntimeState.new()
+    let _: bool = jei_hooks_world_load(mut st)
+    if (rising & (JEI_KEY_BIT_R | JEI_KEY_BIT_U)) != 0u16 {
+        jhk_populate_from_v2(mut st)
+    }
+    jhk_apply_snapshot(mut st, snap)
+    st.last_now_ms = now_ms
+
+    let ci: u64 = 0u64
+    while ci < cn.to_u64() && ci < 32u64 {
+        let _: bool = jei_handle_char(mut st, cbuf[ci])
+        ci += 1u64
+    }
+
+    let prev_bmk_len: u32 = BookmarkList.len(st.state.bookmarks)
+    let prev_vis: bool = st.state.visible
+    let hovered: u64 = st.state.hovered_key
+    let scr_open: bool = snap.screen_open
+
+    if (rising & JEI_KEY_BIT_O) != 0u16 {
+        let _: bool = jei_handle_key(mut st, marrow.KEY_O, mods, true, scr_open, hovered)
+    }
+    if (rising & JEI_KEY_BIT_R) != 0u16 {
+        let _: bool = jei_handle_key(mut st, marrow.KEY_R, mods, true, scr_open, hovered)
+    }
+    if (rising & JEI_KEY_BIT_U) != 0u16 {
+        let _: bool = jei_handle_key(mut st, marrow.KEY_U, mods, true, scr_open, hovered)
+    }
+    if (rising & JEI_KEY_BIT_A) != 0u16 {
+        let _: bool = jei_handle_key(mut st, marrow.KEY_A, mods, true, scr_open, hovered)
+    }
+    if (rising & JEI_KEY_BIT_BACKSPACE) != 0u16 {
+        let _: bool = jei_handle_key(mut st, marrow.KEY_BACKSPACE, mods, true, scr_open, hovered)
+    }
+
+    let text_focused: bool = st.key_focus == KeyFocus.TextInput
+    if !text_focused && mods == 0u8 {
+        if (rising & JEI_KEY_BIT_F7) != 0u16 {
+            st.spawn_overlay = !st.spawn_overlay
+        }
+        if (rising & JEI_KEY_BIT_F9) != 0u16 {
+            st.chunk_overlay = next_chunk_overlay_mode(st.chunk_overlay)
+        }
+    }
+    if (rising & JEI_KEY_BIT_ESCAPE) != 0u16 && (mods & JHK_CMD_MOD_MASK) == 0u8 {
+        if st.active_category_hash != 0u64 {
+            st.active_category_hash = 0u64
+            close_active_modal(mut st)
+        } else if st.key_focus == KeyFocus.TextInput {
+            let _: bool = jei_handle_key(mut st, marrow.KEY_ESCAPE, mods, true, scr_open, hovered)
+        }
+    }
+
+    let _: u32 = jhk_flush_net_v2(mut st)
+    if BookmarkList.len(st.state.bookmarks) != prev_bmk_len {
+        let _: bool = jei_hooks_world_save(st)
+    }
+    jhk_capture_snapshot(st, mut snap)
+    snap.prev_keys_mask = cur_mask
+    if st.state.visible != prev_vis {
+        marrow.Save.cfg_set(JEI_CFG_VISIBLE, if st.state.visible { "1" } else { "0" })
+    }
+    let _: bool = jei_save_live_snapshot(snap)
+}
+
+/// Canonical 0-argument hook entrypoint for `HOOK_HUD_2D`.
+/// Renders JEI's integer-snapped Minecraft-native ingredient overlay (and left bookmark
+/// rail when populated) strictly through `marrow.UiV2` and `kit_vanilla.*_sdk`, reads
+/// cross-mod `marrow.UiV2.hovered_ingredient()`, and flushes queued outbound packets over
+/// `marrow.Net`. Emits zero UI calls while hidden (`!visible`).
+pub fn on_hud_2d() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.Assets, marrow.Net, marrow.Save } {
+    let _tick: u64 = marrow.Core.tick()
+    let _mods: u8 = marrow.Input.mods_mask()
+    let snap: JeiLiveSnapshot = jei_load_live_snapshot()
+    if !snap.visible {
+        return
+    }
+    let (vw, vh): (f32, f32) = marrow.UiV2.viewport()
+    if !(vw > 0.0f32) || !(vh > 0.0f32) {
+        return
+    }
+
+    let st: JeiRuntimeState = JeiRuntimeState.new()
+    let _: bool = jei_hooks_world_load(mut st)
+    let locale: str = marrow.Save.cfg_get(JEI_CFG_LOCALE, text.MLOC2_DEFAULT_LOCALE)
+    if locale.len() > 0u64 {
+        st.locale = move locale
+    }
+    jhk_populate_from_v2(mut st)
+    jhk_apply_snapshot(mut st, snap)
+    st.last_now_ms = marrow.Core.wall_time_ns() / 1_000_000u64
+    refresh_visible_rows(mut st)
+
+    let ex_raw: [marrow.Rect; 16] = [
+        marrow.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32), marrow.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32),
+        marrow.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32), marrow.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32),
+        marrow.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32), marrow.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32),
+        marrow.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32), marrow.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32),
+        marrow.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32), marrow.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32),
+        marrow.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32), marrow.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32),
+        marrow.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32), marrow.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32),
+        marrow.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32), marrow.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32),
+    ]
+    let ex_n: u32 = marrow.UiV2.exclusions(mut ex_raw)
+    let excl: layout.ExclusionSet = layout.ExclusionSet.new()
+    let ei: u64 = 0u64
+    while ei < ex_n.to_u64() && ei < 16u64 {
+        let er: marrow.Rect = ex_raw[ei]
+        let _: bool = layout.ExclusionSet.push(mut excl, layout.rect(er.x, er.y, er.w, er.h))
+        ei += 1u64
+    }
+
+    let screen_lr: layout.Rect = layout.rect(0.0f32, 0.0f32, vw, vh)
+    let right_lr: layout.Rect = layout.carve_right_panel(screen_lr, JHK_PANEL_W, JHK_PANEL_MARGIN, excl)
+    let th: kit_vanilla.VanillaTheme = if st.dark {
+        kit_vanilla.VanillaTheme.dark()
+    } else {
+        kit_vanilla.VanillaTheme.light()
+    }
+    let changed: bool = false
+
+    if right_lr.w >= JHK_MIN_PANEL_W && right_lr.h >= JHK_MIN_PANEL_H {
+        let panel_r: marrow.Rect = kit_vanilla.snap_rect(marrow.rect(right_lr.x, right_lr.y, right_lr.w, right_lr.h))
+        kit_vanilla.container_panel_sdk(th, "jei.overlay", "", panel_r)
+
+        let ix: f32 = panel_r.x + JHK_PANEL_INSET
+        let iw: f32 = panel_r.w - JHK_PANEL_INSET * 2.0f32
+        let hdr_y: f32 = panel_r.y + JHK_PANEL_INSET
+        let btn_w: f32 = 16.0f32
+        let grid_y: f32 = hdr_y + JHK_BAR_H + JHK_GAP
+        let grid_h: f32 = panel_r.h - JHK_PANEL_INSET * 2.0f32 - (JHK_BAR_H + JHK_GAP) * 2.0f32
+        let search_y: f32 = grid_y + grid_h + JHK_GAP
+
+        let well_r: marrow.Rect = marrow.rect(ix, grid_y, iw, if grid_h > 0.0f32 { grid_h } else { 0.0f32 })
+        let inner_r: marrow.Rect = kit_vanilla.mc_list_well_sdk(th, "jei.grid.well", well_r)
+        let pad: f32 = JEI_GRID_INNER_PADDING.to_f32()
+        let cols: u32 = jhk_fit_count(inner_r.w - pad * 2.0f32, kit_vanilla.SLOT_SIZE)
+        let rows: u32 = jhk_fit_count(inner_r.h - pad * 2.0f32, kit_vanilla.SLOT_SIZE)
+        let per_page: u32 = cols * rows
+        let total_rows: u64 = st.visible_rows.len()
+        let pages: u32 = if per_page > 0u32 { storage.page_count(total_rows, per_page) } else { 0u32 }
+        if pages == 0u32 {
+            if st.state.page != 0u32 {
+                st.state.page = 0u32
+                changed = true
+            }
+        } else if st.state.page >= pages {
+            st.state.page = pages - 1u32
+            changed = true
+        }
+
+        let prev_en: bool = st.state.page > 0u32
+        let next_en: bool = pages > 0u32 && st.state.page + 1u32 < pages
+        if kit_vanilla.mc_button_sdk(th, "jei.page.prev", "<", prev_en, marrow.rect(ix, hdr_y, btn_w, JHK_BAR_H)) {
+            st.state.page -= 1u32
+            changed = true
+        }
+        let disp_cur: u32 = if pages == 0u32 { 0u32 } else { st.state.page + 1u32 }
+        let page_lbl: str = "${disp_cur}/${pages}"
+        let lbl_x: f32 = ix + btn_w + 4.0f32
+        kit_vanilla.mc_label_sdk(th, "jei.page.label", page_lbl, lbl_x, hdr_y + 6.0f32)
+        if kit_vanilla.mc_button_sdk(
+            th,
+            "jei.page.next",
+            ">",
+            next_en,
+            marrow.rect(ix + iw - btn_w, hdr_y, btn_w, JHK_BAR_H),
+        ) {
+            st.state.page += 1u32
+            changed = true
+        }
+
+        let hovered_slot_key: u64 = 0u64
+        if per_page > 0u32 && total_rows > 0u64 {
+            let (lo, hi): (u64, u64) = storage.paginate_range(total_rows, st.state.page, per_page)
+            let gi: u64 = lo
+            while gi < hi {
+                let rel: u32 = (gi - lo).to_u32()
+                let col: u32 = rel % cols
+                let row: u32 = rel / cols
+                let sx: f32 = inner_r.x + pad + col.to_f32() * kit_vanilla.SLOT_SIZE
+                let sy: f32 = inner_r.y + pad + row.to_f32() * kit_vanilla.SLOT_SIZE
+                let vr: VisibleCatalogRow = st.visible_rows[gi]
+                let sr: marrow.Rect = marrow.rect(sx, sy, kit_vanilla.SLOT_SIZE, kit_vanilla.SLOT_SIZE)
+                let (act, hov): (marrow.SlotAction, bool) = jhk_render_item_slot(
+                    st,
+                    th,
+                    "jei.slot.${rel}",
+                    vr.key,
+                    .Some(vr.entry_index),
+                    sr,
+                )
+                if hov {
+                    hovered_slot_key = vr.key
+                }
+                if act is .PickupAll || act is .PlaceAll || act is .QuickMove {
+                    if jei_open_recipes_for(mut st, vr.key) {
+                        changed = true
+                    }
+                } else if act is .PickupHalf || act is .PlaceOne {
+                    if jei_open_uses_for(mut st, vr.key) {
+                        changed = true
+                    }
+                }
+                gi += 1u64
+            }
+        }
+
+        let search_r: marrow.Rect = marrow.rect(ix, search_y, iw, JHK_BAR_H)
+        let sres: marrow.InputResult = marrow.UiV2.text_edit(
+            "jei.search",
+            st.state.query,
+            "Search...",
+            JEI_LIVE_MAX_QUERY_BYTES.to_u32(),
+            search_r,
+            0u8,
+        )
+        if sres.changed {
+            set_search_query(mut st, sres.value)
+            changed = true
+        } else if sres.right_clicked && st.state.query.len() > 0u64 {
+            set_search_query(mut st, "")
+            changed = true
+        }
+        if sres.double_clicked {
+            toggle_search_highlight(mut st)
+            changed = true
+        }
+        let next_focus: KeyFocus = if sres.focused { KeyFocus.TextInput } else { KeyFocus.Overlay }
+        if next_focus != st.key_focus {
+            st.key_focus = next_focus
+            changed = true
+        }
+
+        if hovered_slot_key != 0u64 {
+            if st.state.hovered_key != hovered_slot_key {
+                st.state.hovered_key = hovered_slot_key
+                changed = true
+            }
+        } else if marrow.UiV2.hovered_ingredient() is .Some(hiv) {
+            let hh: u64 = if hiv.id.len() > 0u64 {
+                content.canonical_parse_hash(hiv.id)
+            } else {
+                hiv.key
+            }
+            if hh != 0u64 && st.state.hovered_key != hh {
+                st.state.hovered_key = hh
+                changed = true
+            }
+        }
+    }
+
+    if st.bookmarks_visible && !BookmarkList.is_empty(st.state.bookmarks) {
+        let left_lr: layout.Rect = layout.carve_left_panel(screen_lr, JHK_PANEL_W, JHK_PANEL_MARGIN, excl)
+        if left_lr.w >= JHK_MIN_PANEL_W && left_lr.h >= JHK_MIN_PANEL_H {
+            let bpanel: marrow.Rect = kit_vanilla.snap_rect(marrow.rect(left_lr.x, left_lr.y, left_lr.w, left_lr.h))
+            kit_vanilla.container_panel_sdk(th, "jei.bookmarks", "", bpanel)
+            let binner: marrow.Rect = kit_vanilla.mc_list_well_sdk(
+                th,
+                "jei.bookmarks.well",
+                marrow.rect(
+                    bpanel.x + JHK_PANEL_INSET,
+                    bpanel.y + JHK_PANEL_INSET,
+                    bpanel.w - JHK_PANEL_INSET * 2.0f32,
+                    bpanel.h - JHK_PANEL_INSET * 2.0f32,
+                ),
+            )
+            let bpad: f32 = JEI_GRID_INNER_PADDING.to_f32()
+            let bcols: u32 = jhk_fit_count(binner.w - bpad * 2.0f32, kit_vanilla.SLOT_SIZE)
+            let brows: u32 = jhk_fit_count(binner.h - bpad * 2.0f32, kit_vanilla.SLOT_SIZE)
+            let bcap: u64 = (bcols * brows).to_u64()
+            if bcols > 0u32 && bcap > 0u64 {
+                let bi: u64 = 0u64
+                let bn: u64 = st.state.bookmarks.keys.len()
+                while bi < bn && bi < bcap {
+                    let bkey: u64 = st.state.bookmarks.keys[bi]
+                    let col: u32 = (bi.to_u32()) % bcols
+                    let row: u32 = (bi.to_u32()) / bcols
+                    let br: marrow.Rect = marrow.rect(
+                        binner.x + bpad + col.to_f32() * kit_vanilla.SLOT_SIZE,
+                        binner.y + bpad + row.to_f32() * kit_vanilla.SLOT_SIZE,
+                        kit_vanilla.SLOT_SIZE,
+                        kit_vanilla.SLOT_SIZE,
+                    )
+                    let (_, _): (marrow.SlotAction, bool) = jhk_render_item_slot(
+                        st,
+                        th,
+                        "jei.bookmark.${bi}",
+                        bkey,
+                        JeiCatalog.find_by_key(st.catalog, bkey),
+                        br,
+                    )
+                    bi += 1u64
+                }
+            }
+        }
+    }
+
+    let _: u32 = jhk_flush_net_v2(mut st)
+    if changed {
+        jhk_capture_snapshot(st, mut snap)
+        let _: bool = jei_save_live_snapshot(snap)
+    }
+}
+
+/// Canonical 0-argument hook entrypoint for `HOOK_NET_C2S`.
+/// Drains queued packets on `RECIPE_TRANSFER_CHANNEL`, `GHOST_SET_CHANNEL`, and
+/// `UTILITY_CHANNEL`, validates wire framing and fail-closed `JEI_SAVE_KEY_AUTH`
+/// permissions (rejecting unauthorized `403` and malformed `400` packets), and applies
+/// authorized `GiveItem` actions via `marrow.WorldRead` / `marrow.WorldWrite`.
+pub fn on_net_c2s() needs { marrow.Core, marrow.Net, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    let _tick: u64 = marrow.Core.tick()
+    let auth: JeiNetAuth = jhk_read_auth()
+    let snap: JeiLiveSnapshot = jei_load_live_snapshot()
+    let dirty: bool = false
+    let buf: [u8; 64] = [0u8; 64]
+
+    let ch_xfer: u64 = marrow.channel_hash(RECIPE_TRANSFER_CHANNEL)
+    loop {
+        let .Some((_sid, plen)) = marrow.Net.recv(ch_xfer, mut buf) else { break }
+        if plen > 0u32 && plen.to_u64() <= 64u64 && auth.can_reach {
+            let slice: [u8] = buf[0u64..plen.to_u64()]
+            let r: net.BitReader = net.BitReader.new(slice)
+            let dec: Result<net.JeiTransferC2s, net.NetError> = try net.decode_jei_transfer_c2s(mut r)
+            if dec is .Ok(_) {
+                let _: bool = marrow.Save.save_blob(JEI_SAVE_KEY_C2S_TRANSFER, slice)
+                snap.c2s_processed += 1u32
+                dirty = true
+            }
+        }
+    }
+
+    let ch_ghost: u64 = marrow.channel_hash(GHOST_SET_CHANNEL)
+    loop {
+        let .Some((_sid, plen)) = marrow.Net.recv(ch_ghost, mut buf) else { break }
+        if plen > 0u32 && plen.to_u64() <= 64u64 && auth.can_reach {
+            let slice: [u8] = buf[0u64..plen.to_u64()]
+            let r: net.BitReader = net.BitReader.new(slice)
+            let dec: Result<net.GhostSetC2s, net.NetError> = try net.decode_ghost_set_c2s(mut r)
+            if dec is .Ok(_) {
+                let _: bool = marrow.Save.save_blob(JEI_SAVE_KEY_C2S_GHOST, slice)
+                snap.c2s_processed += 1u32
+                dirty = true
+            }
+        }
+    }
+
+    let ch_util: u64 = marrow.channel_hash(UTILITY_CHANNEL)
+    loop {
+        let .Some((sender_id, plen)) = marrow.Net.recv(ch_util, mut buf) else { break }
+        if plen.to_u64() != UTILITY_PKT_BYTES {
+            snap.utility_rejected += 1u32
+            dirty = true
+            continue
+        }
+        let (status, pkt_opt): (u16, Option<UtilityPacket>) =
+            UtilityPacket.validate(buf[0u64..UTILITY_PKT_BYTES], auth.sender_is_op, auth.cheat_enabled)
+        if status == UTILITY_STATUS_OK {
+            if pkt_opt is .Some(pkt) {
+                if pkt.action is .GiveItem(key, count) {
+                    jhk_grant_player_item(sender_id, key, count)
+                }
+                snap.utility_accepted += 1u32
+                snap.c2s_processed += 1u32
+                dirty = true
+            }
+        } else {
+            snap.utility_rejected += 1u32
+            dirty = true
+        }
+    }
+
+    if dirty {
+        let _: bool = jei_save_live_snapshot(snap)
+    }
+}
+
+/// Canonical 0-argument hook entrypoint for `HOOK_NET_S2C`.
+/// Drains `JEI_SYNC_CHANNEL`, validates binary `MRC2` (128-byte signed or 64-byte compact
+/// via `jei_load_mrcp`), `MCNT`, `MTAG`, and `MLOC2` updates before caching them in
+/// `marrow.Save` (dropping tampered blobs without touching existing caches), and caches
+/// generic sync payloads under `JEI_SAVE_KEY_S2C_SYNC`.
+pub fn on_net_s2c() needs { marrow.Core, marrow.Net, marrow.Save } {
+    let _tick: u64 = marrow.Core.tick()
+    let ch: u64 = marrow.channel_hash(JEI_SYNC_CHANNEL)
+    let buf: Vec<u8> = Vec.filled<u8>(JHK_S2C_BUF_BYTES, 0u8)
+    let snap: JeiLiveSnapshot = jei_load_live_snapshot()
+    let dirty: bool = false
+
+    loop {
+        let .Some((_sender, plen)) = marrow.Net.recv(ch, mut buf.view_of_mut()) else { break }
+        if plen < 4u32 || plen.to_u64() > JHK_S2C_BUF_BYTES {
+            continue
+        }
+        let payload: [u8] = buf.view_of()[0u64..plen.to_u64()]
+        let magic: u32 = std.bytes.load_u32_le(payload, 0u64)
+        if magic == craft.MRCP_MAGIC {
+            let st: JeiRuntimeState = JeiRuntimeState.new()
+            if jei_load_mrcp(mut st, payload) is .Ok(cnt) {
+                let _: bool = marrow.Save.save_blob(JEI_SAVE_KEY_MRCP_CACHE, payload)
+                snap.loaded_recipe_count = cnt
+                snap.s2c_processed += 1u32
+                dirty = true
+            }
+        } else if magic == content.CONTENT_MAGIC {
+            if content.ContentPackView.open(payload) is .Ok(_) {
+                let st: JeiRuntimeState = JeiRuntimeState.new()
+                let n: u32 = jei_populate_catalog_from_mcnt(mut st, payload)
+                let _: bool = marrow.Save.save_blob(JEI_SAVE_KEY_MCNT_CACHE, payload)
+                snap.loaded_catalog_count = n
+                snap.s2c_processed += 1u32
+                dirty = true
+            }
+        } else if magic == datapack.MTAG_MAGIC {
+            if datapack.verify_mtag(payload) {
+                let _: bool = marrow.Save.save_blob(JEI_SAVE_KEY_MTAG_CACHE, payload)
+                snap.s2c_processed += 1u32
+                dirty = true
+            }
+        } else if magic == text.MLOC2_MAGIC || magic == datapack.MLOC2_MAGIC {
+            if text.Mloc2Reader.open(payload).is_some() || datapack.verify_mloc2(payload) {
+                let _: bool = marrow.Save.save_blob(JEI_SAVE_KEY_MLOC_CACHE, payload)
+                snap.s2c_processed += 1u32
+                dirty = true
+            }
+        } else {
+            let _: bool = marrow.Save.save_blob(JEI_SAVE_KEY_S2C_SYNC, payload)
+            snap.s2c_processed += 1u32
+            dirty = true
+        }
+    }
+
+    if dirty {
+        let _: bool = jei_save_live_snapshot(snap)
+    }
+}
+
+/// Canonical 0-argument hook entrypoint for `HOOK_WORLD_LOAD`.
+/// Restores JEI's verified `MTLV` profile envelope via `jei_hooks_world_load` and
+/// synchronizes display flags into `JEI_SAVE_KEY_LIVE_STATE` and `JEI_CFG_DARK_THEME`.
+pub fn on_world_load() needs { marrow.Core, marrow.Save } {
+    let _tick: u64 = marrow.Core.tick()
+    let st: JeiRuntimeState = JeiRuntimeState.new()
+    if !jei_hooks_world_load(mut st) {
+        return
+    }
+    let snap: JeiLiveSnapshot = jei_load_live_snapshot()
+    snap.bookmarks_visible = st.bookmarks_visible
+    snap.dark = st.dark
+    snap.last_now_ms = st.last_now_ms
+    marrow.Save.cfg_set(JEI_CFG_DARK_THEME, if st.dark { "1" } else { "0" })
+    let _: bool = jei_save_live_snapshot(snap)
+}
+
+/// Canonical 0-argument hook entrypoint for `HOOK_WORLD_SAVE`.
+/// Persists JEI's compressed `MTLV` profile envelope under `jei_profile_save_key()`
+/// (preserving existing bookmarks, groups, favorites, and history when already stored)
+/// together with `JEI_SAVE_KEY_LIVE_STATE`, and calls `marrow.Save.mark_dirty()`.
+pub fn on_world_save() needs { marrow.Core, marrow.Save } {
+    let _tick: u64 = marrow.Core.tick()
+    let now_ms: u64 = marrow.Core.wall_time_ns() / 1_000_000u64
+    let snap: JeiLiveSnapshot = jei_load_live_snapshot()
+    let st: JeiRuntimeState = JeiRuntimeState.new()
+    let _: bool = jei_hooks_world_load(mut st)
+    st.bookmarks_visible = snap.bookmarks_visible
+    st.dark = snap.dark
+    if now_ms > 0u64 {
+        st.last_now_ms = now_ms
+        snap.last_now_ms = now_ms
+    }
+    let _: bool = jei_hooks_world_save(st)
+    let _: bool = jei_save_live_snapshot(snap)
+    marrow.Save.mark_dirty()
+}
+
+/// Canonical 0-argument hook entrypoint for `HOOK_WORLD_RENDER_INSTANCED`.
+/// Emits `F7` mob-spawn light-level `X` markers and `F9` chunk-boundary grid lines via
+/// `jei_hooks_world_render_instanced` using the optional 28-byte staged camera pose in
+/// `JEI_SAVE_KEY_CAMERA`. Performs zero `WorldRead` or `GpuV2` calls when both overlays are off.
+pub fn on_world_render_instanced() needs { marrow.Core, marrow.WorldRead, marrow.GpuV2, marrow.Save } {
+    let snap: JeiLiveSnapshot = jei_load_live_snapshot()
+    if !snap.spawn_overlay && snap.chunk_overlay == ChunkOverlayMode.Off {
+        return
+    }
+    let (dim, cam): (i32, marrow.Vec3d) = jhk_read_camera()
+    let _: u32 = jei_hooks_world_render_instanced(snap.spawn_overlay, snap.chunk_overlay, dim, cam)
+}

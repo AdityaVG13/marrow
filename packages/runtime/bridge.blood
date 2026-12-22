@@ -178,25 +178,32 @@ priv fn fmt_f64_clean(val: f64) -> str {
 
 priv fn try_push_cmd(
     mut core: RuntimeCore,
-    ring_addr: u64,
+    routes: RingRoutes,
     opcode: u16,
     flags: u16,
     payload: [u8],
     context: str,
 ) -> bool needs { sys.SysC } {
-    if ring_addr == 0u64 {
+    if !routes.is_dual && routes.legacy_cmd == 0u64 {
         return true
     }
-    if raw_cmd_push(ring_addr, opcode, flags, payload) {
+    if rt_cmd_push_routed(routes, false, opcode, flags, payload) {
         return true
     }
     record_cmd_ring_drop(mut core, context)
+    let _d: bool = dual_ring_diag_push(
+        routes.diag,
+        DIAG_SEV_ERROR,
+        DIAG_NO_MOD_SLOT,
+        "CMD_RING_FULL",
+        "command ring full: dropped ${context}",
+    )
     false
 }
 
 priv fn try_push_cmd_str(
     mut core: RuntimeCore,
-    ring_addr: u64,
+    routes: RingRoutes,
     opcode: u16,
     flags: u16,
     text: str,
@@ -210,7 +217,7 @@ priv fn try_push_cmd_str(
         return false
     }
     let raw: [u8] = text
-    try_push_cmd(mut core, ring_addr, opcode, flags, raw, context)
+    try_push_cmd(mut core, routes, opcode, flags, raw, context)
 }
 
 priv fn dim_exec_prefix(dim: i32) -> str {
@@ -1356,9 +1363,22 @@ pub fn mvid_capture_rgba_frame(
 // 3. `agent.take_pending_world_actions` -> `CmdRing`
 // ---------------------------------------------------------------------------
 
+priv fn init_block_batch_buf(mut buf: std.bytes.Bytes, is_dual: bool, dim: i32) {
+    buf.clear()
+    if is_dual {
+        buf.push_u32_le(dim.to_u32())
+        buf.push_u32_le(0u32)
+        buf.push_u32_le(0u32)
+        buf.push_u32_le(0u32)
+    } else {
+        buf.push_u32_le(0u32)
+        buf.push_u32_le(0u32)
+    }
+}
+
 priv fn push_fill_blocks_numeric(
     mut core: RuntimeCore,
-    cmd_ring: u64,
+    cmd_ring: RingRoutes,
     min_x: i32,
     min_y: i32,
     min_z: i32,
@@ -1368,7 +1388,17 @@ priv fn push_fill_blocks_numeric(
     def_id: u32,
     state_meta: u16,
 ) -> bool needs { sys.SysC } {
+    let dim: i32 = wire.get_i32_le(core.frame.bytes, wire.HF_DIMENSION_ID)
     if min_x == max_x && min_y == max_y && min_z == max_z {
+        if cmd_ring.is_dual {
+            let payload: [u8; 20] = [0u8; 20]
+            wire.put_i32_le(mut payload, 0u64, dim)
+            wire.put_i32_le(mut payload, 4u64, min_x)
+            wire.put_i32_le(mut payload, 8u64, min_y)
+            wire.put_i32_le(mut payload, 12u64, min_z)
+            wire.put_u32_le(mut payload, 16u64, def_id)
+            return try_push_cmd(mut core, cmd_ring, wire.CMD_SET_BLOCK, state_meta, payload, "FillBlocks")
+        }
         let payload: [u8; 16] = [0u8; 16]
         wire.put_i32_le(mut payload, 0u64, min_x)
         wire.put_i32_le(mut payload, 4u64, min_y)
@@ -1385,9 +1415,10 @@ priv fn push_fill_blocks_numeric(
     {
         return true
     }
-    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64 + 64u64 * 16u64)
-    buf.push_u32_le(0u32)
-    buf.push_u32_le(0u32)
+    let count_off: u64 = if cmd_ring.is_dual { 4u64 } else { 0u64 }
+    let hdr_bytes: u64 = if cmd_ring.is_dual { 16u64 } else { 8u64 }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(hdr_bytes + 64u64 * 16u64)
+    init_block_batch_buf(mut buf, cmd_ring.is_dual, dim)
     let count: u64 = 0u64
     let y: i64 = min_y.to_i64()
     while y <= max_y.to_i64() {
@@ -1401,13 +1432,11 @@ priv fn push_fill_blocks_numeric(
                 buf.push_u16_le(0u16)
                 count += 1u64
                 if count >= MAX_BLOCK_BATCH_EDITS {
-                    buf.put_u32_le(0u64, count.to_u32())
+                    buf.put_u32_le(count_off, count.to_u32())
                     if !try_push_cmd(mut core, cmd_ring, wire.CMD_BLOCK_BATCH, 0u16, buf.view_of(), "FillBlocks") {
                         return false
                     }
-                    buf.clear()
-                    buf.push_u32_le(0u32)
-                    buf.push_u32_le(0u32)
+                    init_block_batch_buf(mut buf, cmd_ring.is_dual, dim)
                     count = 0u64
                 }
                 x += 1i64
@@ -1417,7 +1446,7 @@ priv fn push_fill_blocks_numeric(
         y += 1i64
     }
     if count > 0u64 {
-        buf.put_u32_le(0u64, count.to_u32())
+        buf.put_u32_le(count_off, count.to_u32())
         return try_push_cmd(mut core, cmd_ring, wire.CMD_BLOCK_BATCH, 0u16, buf.view_of(), "FillBlocks")
     }
     true
@@ -1425,7 +1454,7 @@ priv fn push_fill_blocks_numeric(
 
 priv fn push_fill_blocks_exec(
     mut core: RuntimeCore,
-    cmd_ring: u64,
+    cmd_ring: RingRoutes,
     min_x: i32,
     min_y: i32,
     min_z: i32,
@@ -1575,7 +1604,10 @@ pub fn drain_world_actions(mut core: RuntimeCore) -> bool needs { sys.SysC } {
     if actions.len() == 0u64 {
         return true
     }
-    let cmd_ring: u64 = wire.get_u64_le(core.frame.bytes, wire.HF_CMD_RING_ADDR)
+    let cmd_ring: RingRoutes = ring_routes_from_frame(core.frame.bytes)
+    core.ring_routes = cmd_ring
+    core.diag_ring_addr = cmd_ring.diag
+    let has_cmd_ring: bool = cmd_ring.is_dual || cmd_ring.legacy_cmd != 0u64
     let all_ok: bool = true
     let i: u64 = 0u64
     while i < actions.len() {
@@ -1656,7 +1688,7 @@ pub fn drain_world_actions(mut core: RuntimeCore) -> bool needs { sys.SysC } {
                     let hz: i32 = if min_z <= max_z { max_z } else { min_z }
                     if !fill_volume_ok(lx, ly, lz, hx, hy, hz) {
                         reject_world_action(mut core, "FillBlocks", "volume out of bounds")
-                    } else if cmd_ring != 0u64 {
+                    } else if has_cmd_ring {
                         let fill_ok: bool = match parse_u32_strict(block_id) {
                             .Some(def_id) => push_fill_blocks_numeric(
                                 mut core,
@@ -1810,7 +1842,7 @@ pub fn drain_world_actions(mut core: RuntimeCore) -> bool needs { sys.SysC } {
             .ClickSlot { screen_id, rev, slot_region, index, button, shift, action } => {
                 let reg_b: [u8] = slot_region
                 let act_b: [u8] = action
-                if cmd_ring != 0u64
+                if has_cmd_ring
                     && reg_b.len() <= MAX_SLOT_STR_BYTES
                     && act_b.len() > 0u64
                     && act_b.len() <= MAX_SLOT_STR_BYTES
@@ -1851,7 +1883,7 @@ pub fn drain_world_actions(mut core: RuntimeCore) -> bool needs { sys.SysC } {
             .TypeText { text } => {
                 if !has_nul_byte(text) {
                     push_utf8_typed_chars(mut core, text)
-                    if cmd_ring != 0u64 && text.len() > 0u64 {
+                    if has_cmd_ring && text.len() > 0u64 {
                         let raw: [u8] = text
                         let ring_cap: u64 = wire.CMD_MAX_PAYLOAD_BYTES - 4u64
                         let max_n: u64 = if MAX_ACT_TEXT_BYTES < ring_cap { MAX_ACT_TEXT_BYTES } else { ring_cap }
@@ -1872,7 +1904,7 @@ pub fn drain_world_actions(mut core: RuntimeCore) -> bool needs { sys.SysC } {
                 }
             },
             .AttackEntity { entity_id } => {
-                if cmd_ring != 0u64 && entity_id != 0u64 {
+                if has_cmd_ring && entity_id != 0u64 {
                     let payload: [u8; 24] = [0u8; 24]
                     wire.put_u32_le(mut payload, 0u64, (entity_id & 0xFFFF_FFFFu64).to_u32())
                     wire.put_u32_le(mut payload, 4u64, 1.0f32.to_bits())

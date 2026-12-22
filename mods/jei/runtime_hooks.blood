@@ -3175,9 +3175,17 @@ pub fn jei_populate_catalog_from_mcnt(mut st: JeiRuntimeState, mcnt_raw: [u8]) -
     jei_populate_catalog_from_mcnt_with_mloc(mut st, mcnt_raw, mloc_copy.view_of(), loc)
 }
 
-/// Loads and validates an `MRC2` v2 recipe graph via `craft.mrcp_load_into`, preserving
-/// every recipe's `craft.ShapedPattern`, category hash, XP metadata, and per-ingredient
-/// `slot_idx` hints, and auto-registering generic fallback categories for any unknown `cat_hash`.
+/// Loads and validates either a 128-byte BLAKE3-signed `MRC2` v2 blob (via
+/// `craft.mrcp_load_into`) or a 64-byte compact `datapack` `MRC2` blob (delegating to
+/// `datapack.verify_mrcp2` and `jei_load_datapack_mrcp2` without duplicating a compact
+/// parser). Preserves every recipe's `craft.ShapedPattern`, category hash, XP metadata,
+/// and per-ingredient `slot_idx` hints, and auto-registers generic fallback categories for
+/// any unknown `cat_hash`.
+///
+/// Tampered 128-byte blobs that fail with `MrcpError.DigestMismatch` are always rejected.
+/// Note: `craft.MrcpView.open_any` / `craft.mrcp_load_any_into` are not present in
+/// `packages/game/craft` on this commit, so this entry point dispatches through
+/// `craft.mrcp_load_into` and `datapack.verify_mrcp2` directly.
 pub fn jei_load_mrcp(mut st: JeiRuntimeState, mrcp_raw: [u8]) -> Result<u32, craft.MrcpError> {
     if !st.catalog.built {
         JeiCatalog.build(mut st.catalog)
@@ -3185,7 +3193,12 @@ pub fn jei_load_mrcp(mut st: JeiRuntimeState, mrcp_raw: [u8]) -> Result<u32, cra
     jh_sync_recipe_patterns_len(mut st)
     let view: craft.MrcpView = match craft.mrcp_load_into(mrcp_raw, mut st.recipes) {
         .Ok(v) => v
-        .Err(e) => return .Err(e)
+        .Err(e) => {
+            if !(e is .DigestMismatch) && datapack.verify_mrcp2(mrcp_raw) {
+                return .Ok(jei_load_datapack_mrcp2(mut st, mrcp_raw))
+            }
+            return .Err(e)
+        }
     }
     let _: u32 = RecipeCategoryRegistry.register_from_mrcp(
         mut st.categories,
@@ -3543,8 +3556,6 @@ pub fn jei_load_from_clot(
     if s11.len() > 0u64 {
         if jei_load_mrcp(mut st, s11) is .Ok(rc) {
             recipes_added = rc
-        } else if datapack.verify_mrcp2(s11) {
-            recipes_added = jei_load_datapack_mrcp2(mut st, s11)
         }
     }
     if tag_names.len() > 0u64 && st.mtag_raw.len() > 0u64 {
@@ -3638,11 +3649,7 @@ pub fn jei_on_init(mut st: JeiRuntimeState) needs { marrow.Data } {
 
     let mrcp_buf: Vec<u8> = jh_read_subtable(craft.MRCP_MAGIC)
     if mrcp_buf.len() > 0u64 {
-        if jei_load_mrcp(mut st, mrcp_buf.view_of()) is .Err(_) {
-            if datapack.verify_mrcp2(mrcp_buf.view_of()) {
-                let _: u32 = jei_load_datapack_mrcp2(mut st, mrcp_buf.view_of())
-            }
-        }
+        let _: Result<u32, craft.MrcpError> = jei_load_mrcp(mut st, mrcp_buf.view_of())
     }
 
     jei_rebuild_catalog(mut st)

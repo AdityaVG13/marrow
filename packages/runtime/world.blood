@@ -1,7 +1,11 @@
 namespace runtime
 
-// Live `marrow.World` (41 methods) and `marrow.Data` (11 methods) service layers
-// backed by `HostBridge.sim`, the off-heap `CmdRing`, and `mmap`'d `.clot` sections.
+// Live `marrow.World` (41 methods), `marrow.WorldRead` (11 methods),
+// `marrow.WorldWrite` (11 methods), `marrow.Save` (5 methods), and `marrow.Data`
+// (11 methods) service layers backed by `world_mirror.WorldMirror`,
+// `WorldSaveBlobs` / `save.DirtySaveTracker`, v2 dual-domain `DualSpscRing`s,
+// and `mmap`'d `.clot` sections. `HostBridge.sim` is retained strictly for explicit
+// offline test fallback when `frame_addr == 0` or `is_headless_sim` is true.
 
 priv const RT_WORLD_MIN_Y: i32 = -2048i32
 priv const RT_WORLD_MAX_Y: i32 = 319i32
@@ -279,26 +283,835 @@ priv fn rt_find_tag_idx(st: marrow.SimState, tag_hash: u64) -> Option<u64> {
     .None
 }
 
-priv fn flush_block_batch(ring: u64, mut batch: Vec<marrow.BlockEdit>) needs { sys.SysC } {
+priv const RT_TRANSIENT_ENTITY_GEN: u32 = 0x8000_0000u32
+
+priv fn rt_bridge_uses_live_world(b: HostBridge) -> bool {
+    b.world_borrowed || (!b.is_headless_sim && (b.frame_addr != 0u64 || b.ring_routes.is_dual))
+}
+
+@overflow(wrap)
+priv fn rt_next_transient_entity_id(mut b: HostBridge) -> ai.EntityId {
+    let idx: u32 = if b.next_pending_entity_id == 0u32 { 1u32 } else { b.next_pending_entity_id }
+    b.next_pending_entity_id = if idx == 0xFFFF_FFFFu32 { 1u32 } else { idx + 1u32 }
+    ai.EntityId.from_parts(idx, RT_TRANSIENT_ENTITY_GEN)
+}
+
+@overflow(wrap)
+priv fn rt_next_inv_gen(cur: u32) -> u32 {
+    let n: u32 = cur + 1u32
+    if n == 0u32 { 1u32 } else { n }
+}
+
+priv fn rt_clamp_i64_to_i32_pos(v: i64) -> i32 {
+    if v <= 0i64 {
+        0i32
+    } else if v >= RT_I32_MAX_I64 {
+        2147483647i32
+    } else {
+        v.to_i32()
+    }
+}
+
+priv fn rt_resolve_player_entity_id(b: HostBridge, player_id: u32) -> u64 {
+    let raw: u64 = player_id.to_u64()
+    if raw == 0u64 {
+        return 0u64
+    }
+    if world_mirror.player_exists(b.world_mirror.players, raw) {
+        return raw
+    }
+    if b.local_player_entity_id != 0u64
+        && (b.local_player_entity_id & 0xFFFF_FFFFu64) == raw
+        && world_mirror.player_exists(b.world_mirror.players, b.local_player_entity_id)
+    {
+        return b.local_player_entity_id
+    }
+    raw
+}
+
+priv fn rt_mirror_stack_to_handle(st: world_mirror.MirrorStack) -> marrow.StackHandle {
+    if world_mirror.mirror_stack_is_empty(st) {
+        return marrow.stack_handle_empty()
+    }
+    marrow.StackHandle {
+        key: resource.key_from_bits(st.item_hash),
+        amount: st.count.to_i64(),
+        aux_val: st.meta_id.to_u64(),
+    }
+}
+
+priv fn rt_handle_to_mirror_stack(sh: marrow.StackHandle, max_stack: i32) -> world_mirror.MirrorStack {
+    if marrow.stack_handle_is_empty(sh) {
+        return world_mirror.mirror_stack_empty()
+    }
+    let ms: i32 = if max_stack <= 0i32 { world_mirror.DEFAULT_MAX_STACK } else { max_stack }
+    world_mirror.mirror_stack_normalize(world_mirror.MirrorStack {
+        item_hash: sh.key.bits,
+        count: rt_clamp_i64_to_i32_pos(sh.amount),
+        max_stack: ms,
+        meta_id: (sh.aux_val & 0xFFFF_FFFFu64).to_u32(),
+    })
+}
+
+priv fn rt_port_slot_to_handle(ps: world_mirror.PortSlotDesc) -> marrow.StackHandle {
+    if ps.resource_hash == 0u64 || ps.amount <= 0i64 {
+        return marrow.stack_handle_empty()
+    }
+    marrow.StackHandle {
+        key: resource.key_from_bits(ps.resource_hash),
+        amount: ps.amount,
+        aux_val: ps.meta_id.to_u64(),
+    }
+}
+
+priv fn rt_resource_kind_to_port_kind(kind: resource.ResourceKind) -> Option<u8> {
+    match kind {
+        .Item => .Some(world_mirror.PORT_KIND_ITEM),
+        .Fluid => .Some(world_mirror.PORT_KIND_FLUID),
+        .Energy => .Some(world_mirror.PORT_KIND_ENERGY),
+        _ => .None,
+    }
+}
+
+priv fn rt_resolve_active_save_slot(b: HostBridge) -> Option<(u32, str)> {
+    if b.active_mod_id.len() == 0u64 || !save.is_valid_mod_save_id(b.active_mod_id) {
+        return .None
+    }
+    let cached: u32 = b.active_mod_slot
+    if cached != NO_ACTIVE_MOD_SLOT && cached < MAX_MOD_SLOTS {
+        let cu: u64 = cached.to_u64()
+        if cu < b.mods.len() && b.mods[cu].id == b.active_mod_id {
+            return .Some((cached, b.active_mod_id.clone()))
+        }
+    }
+    let i: u64 = 0u64
+    while i < b.mods.len() {
+        if b.mods[i].id == b.active_mod_id && b.mods[i].slot < MAX_MOD_SLOTS {
+            return .Some((b.mods[i].slot, b.active_mod_id.clone()))
+        }
+        i += 1u64
+    }
+    if rt_save_find_or_alloc_slot(b.save_blobs, b.active_mod_id) is .Some(slot) {
+        return .Some((slot, b.active_mod_id.clone()))
+    }
+    .None
+}
+
+priv fn flush_block_batch_bridge(
+    b: HostBridge,
+    dim: i32,
+    mut batch: Vec<marrow.BlockEdit>,
+) needs { sys.SysC } {
     let n: u64 = batch.len()
     if n == 0u64 {
         return
     }
-    if ring != 0u64 {
-        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64 + n * 16u64)
-        buf.push_u32_le(n.to_u32())
-        buf.push_u32_le(0u32)
-        let i: u64 = 0u64
-        while i < n {
-            buf.push_u64_le(batch[i].pos)
-            buf.push_u32_le(batch[i].def_id)
-            buf.push_u16_le(batch[i].state_meta)
-            buf.push_u16_le(batch[i].light)
-            i += 1u64
+    if rt_bridge_has_cmd_ring(b) {
+        if b.ring_routes.is_dual {
+            let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64 + n * 16u64)
+            buf.push_u32_le(dim.to_u32())
+            buf.push_u32_le(n.to_u32())
+            buf.push_u32_le(0u32)
+            buf.push_u32_le(0u32)
+            let i: u64 = 0u64
+            while i < n {
+                buf.push_u64_le(batch[i].pos)
+                buf.push_u32_le(batch[i].def_id)
+                buf.push_u16_le(batch[i].state_meta)
+                buf.push_u16_le(batch[i].light)
+                i += 1u64
+            }
+            let _ok: bool = rt_bridge_cmd_push(b, wire.CMD_BLOCK_BATCH, 0u16, buf.view_of())
+        } else {
+            let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64 + n * 16u64)
+            buf.push_u32_le(n.to_u32())
+            buf.push_u32_le(0u32)
+            let i: u64 = 0u64
+            while i < n {
+                buf.push_u64_le(batch[i].pos)
+                buf.push_u32_le(batch[i].def_id)
+                buf.push_u16_le(batch[i].state_meta)
+                buf.push_u16_le(batch[i].light)
+                i += 1u64
+            }
+            let _ok: bool = rt_bridge_cmd_push(b, wire.CMD_BLOCK_BATCH, 0u16, buf.view_of())
         }
-        let _ok: bool = raw_cmd_push(ring, wire.CMD_BLOCK_BATCH, 0u16, buf.view_of())
     }
     batch.clear()
+}
+
+priv fn rtw_get_block(b: HostBridge, dim: i32, x: i32, y: i32, z: i32) -> u32 {
+    if rt_bridge_uses_live_world(b) {
+        rt_mirror_get_block(b.world_mirror, dim, x, y, z)
+    } else {
+        rt_get_block(b.sim, dim, x, y, z)
+    }
+}
+
+priv fn rtw_is_loaded(b: HostBridge, dim: i32, cx: i32, cz: i32) -> bool {
+    if rt_bridge_uses_live_world(b) {
+        rt_mirror_is_chunk_loaded(b.world_mirror, b.mc_version, dim, cx, cz)
+    } else {
+        if rt_find_dim_idx(b.sim, dim) is .Some(idx) {
+            b.sim.dims[idx].forced_chunks.contains(marrow.pack_chunk_pos(cx, cz))
+        } else {
+            false
+        }
+    }
+}
+
+priv fn rtw_set_block(mut b: HostBridge, dim: i32, x: i32, y: i32, z: i32, state_id: u32) needs { sys.SysC } {
+    if rt_bridge_uses_live_world(b) {
+        let _ok: bool = world_mirror.set_block(mut b.world_mirror.chunks, dim, x, y, z, state_id)
+    } else {
+        let idx: u64 = rt_ensure_dim_idx(mut b.sim, dim)
+        b.sim.dims[idx].blocks.insert(marrow.pack_block_pos(x, y, z), state_id)
+    }
+    if rt_bridge_has_cmd_ring(b) {
+        if b.ring_routes.is_dual {
+            let payload: [u8; 20] = [0u8; 20]
+            wire.put_i32_le(mut payload, 0u64, dim)
+            wire.put_i32_le(mut payload, 4u64, x)
+            wire.put_i32_le(mut payload, 8u64, y)
+            wire.put_i32_le(mut payload, 12u64, z)
+            wire.put_u32_le(mut payload, 16u64, state_id)
+            let _ok: bool = rt_bridge_cmd_push(b, wire.CMD_SET_BLOCK, 0u16, payload)
+        } else {
+            let payload: [u8; 16] = [0u8; 16]
+            wire.put_i32_le(mut payload, 0u64, x)
+            wire.put_i32_le(mut payload, 4u64, y)
+            wire.put_i32_le(mut payload, 8u64, z)
+            wire.put_u32_le(mut payload, 12u64, state_id)
+            let _ok: bool = rt_bridge_cmd_push(b, wire.CMD_SET_BLOCK, 0u16, payload)
+        }
+    }
+}
+
+priv fn rtw_fill_box(
+    mut b: HostBridge,
+    dim: i32,
+    x0: i32,
+    y0: i32,
+    z0: i32,
+    x1: i32,
+    y1: i32,
+    z1: i32,
+    state_id: u32,
+) needs { sys.SysC } {
+    let lx: i64 = if x0 <= x1 { x0.to_i64() } else { x1.to_i64() }
+    let hx: i64 = if x0 <= x1 { x1.to_i64() } else { x0.to_i64() }
+    let ly: i64 = if y0 <= y1 { y0.to_i64() } else { y1.to_i64() }
+    let hy: i64 = if y0 <= y1 { y1.to_i64() } else { y0.to_i64() }
+    let lz: i64 = if z0 <= z1 { z0.to_i64() } else { z1.to_i64() }
+    let hz: i64 = if z0 <= z1 { z1.to_i64() } else { z0.to_i64() }
+    let live: bool = rt_bridge_uses_live_world(b)
+    let sim_idx: u64 = if live { 0u64 } else { rt_ensure_dim_idx(mut b.sim, dim) }
+    let has_ring: bool = rt_bridge_has_cmd_ring(b)
+    let batch: Vec<marrow.BlockEdit> = if has_ring {
+        Vec.with_capacity<marrow.BlockEdit>(RT_FILL_BATCH_MAX)
+    } else {
+        Vec.new<marrow.BlockEdit>()
+    }
+    let written: i64 = 0i64
+    let yy: i64 = ly
+    while yy <= hy {
+        let zz: i64 = lz
+        while zz <= hz {
+            let xx: i64 = lx
+            while xx <= hx {
+                if written >= RT_MAX_FILL_BLOCKS {
+                    flush_block_batch_bridge(b, dim, mut batch)
+                    return
+                }
+                let xi: i32 = xx.to_i32()
+                let yi: i32 = yy.to_i32()
+                let zi: i32 = zz.to_i32()
+                if live {
+                    let _ok: bool = world_mirror.set_block(mut b.world_mirror.chunks, dim, xi, yi, zi, state_id)
+                } else {
+                    let pos: u64 = marrow.pack_block_pos(xi, yi, zi)
+                    b.sim.dims[sim_idx].blocks.insert(pos, state_id)
+                }
+                if has_ring {
+                    let pos: u64 = marrow.pack_block_pos(xi, yi, zi)
+                    batch.push(marrow.BlockEdit { pos, def_id: state_id, state_meta: 0u16, light: 0u16 })
+                    if batch.len() >= RT_FILL_BATCH_MAX {
+                        flush_block_batch_bridge(b, dim, mut batch)
+                    }
+                }
+                written += 1i64
+                xx += 1i64
+            }
+            zz += 1i64
+        }
+        yy += 1i64
+    }
+    flush_block_batch_bridge(b, dim, mut batch)
+}
+
+priv fn rtw_raycast(
+    b: HostBridge,
+    dim: i32,
+    origin: marrow.Vec3d,
+    dir: marrow.Vec3d,
+    max_dist: f32,
+) -> Option<marrow.BlockHit> {
+    if rt_bridge_uses_live_world(b) {
+        if !(max_dist > 0.0f32) || !std.f32.is_finite(max_dist) {
+            return .None
+        }
+        let lim: f64 = if max_dist.to_f64() > RT_MAX_RAYCAST_DIST {
+            RT_MAX_RAYCAST_DIST
+        } else {
+            max_dist.to_f64()
+        }
+        match rt_mirror_raycast(b.world_mirror, dim, origin.x, origin.y, origin.z, dir.x, dir.y, dir.z, lim, false) {
+            .Some(wh) => .Some(marrow.BlockHit {
+                dim: dim,
+                x: wh.x,
+                y: wh.y,
+                z: wh.z,
+                face: wh.face,
+                block_id: wh.state_id,
+                hit_pos: marrow.Vec3d { x: wh.hit_x, y: wh.hit_y, z: wh.hit_z },
+                dist: wh.hit_t.to_f32(),
+            }),
+            .None => .None,
+        }
+    } else {
+        rt_raycast(b.sim, dim, origin, dir, max_dist)
+    }
+}
+
+priv fn rtw_redstone_get(b: HostBridge, dim: i32, x: i32, y: i32, z: i32) -> u8 {
+    if rt_bridge_uses_live_world(b) {
+        world_mirror.redstone_override_get(b.world_mirror.redstone_overrides, dim, x, y, z) ?? 0u8
+    } else {
+        let .Some(idx) = rt_find_dim_idx(b.sim, dim) else {
+            return 0u8
+        }
+        b.sim.dims[idx].redstone.lookup(marrow.pack_block_pos(x, y, z)) ?? 0u8
+    }
+}
+
+priv fn rtw_biome_at(b: HostBridge, dim: i32, x: i32, y: i32, z: i32) -> u32 {
+    if rt_bridge_uses_live_world(b) {
+        rt_mirror_biome_at(b.world_mirror, dim, x, y, z)
+    } else {
+        let .Some(idx) = rt_find_dim_idx(b.sim, dim) else {
+            return 0u32
+        }
+        b.sim.dims[idx].biomes.lookup(marrow.pack_block_pos(x, y, z)) ?? 0u32
+    }
+}
+
+priv fn rtw_light_at(b: HostBridge, dim: i32, x: i32, y: i32, z: i32) -> (u8, u8) {
+    if rt_bridge_uses_live_world(b) {
+        rt_mirror_light_at(b.world_mirror, dim, x, y, z)
+    } else {
+        if rt_find_dim_idx(b.sim, dim) is .Some(idx) {
+            if b.sim.dims[idx].lights.lookup(marrow.pack_block_pos(x, y, z)) is .Some(packed) {
+                return (packed & 0xFu8, (packed >> 4u8) & 0xFu8)
+            }
+        }
+        let sky: u8 = if rt_sees_sky(b.sim, dim, x, y, z) { 15u8 } else { 0u8 }
+        (0u8, sky)
+    }
+}
+
+priv fn rtw_sees_sky(b: HostBridge, dim: i32, x: i32, y: i32, z: i32) -> bool {
+    if rt_bridge_uses_live_world(b) {
+        rt_mirror_sees_sky(b.world_mirror, b.mc_version, dim, x, y, z)
+    } else {
+        rt_sees_sky(b.sim, dim, x, y, z)
+    }
+}
+
+priv fn rtw_entity_query_box(
+    b: HostBridge,
+    dim: i32,
+    min_p: marrow.Vec3d,
+    max_p: marrow.Vec3d,
+    mut out: [ai.EntityId],
+) -> u32 {
+    let cap: u64 = out.len()
+    if cap == 0u64 {
+        return 0u32
+    }
+    let lx: f64 = if min_p.x <= max_p.x { min_p.x } else { max_p.x }
+    let hx: f64 = if min_p.x <= max_p.x { max_p.x } else { min_p.x }
+    let ly: f64 = if min_p.y <= max_p.y { min_p.y } else { max_p.y }
+    let hy: f64 = if min_p.y <= max_p.y { max_p.y } else { min_p.y }
+    let lz: f64 = if min_p.z <= max_p.z { min_p.z } else { max_p.z }
+    let hz: f64 = if min_p.z <= max_p.z { max_p.z } else { min_p.z }
+    if rt_bridge_uses_live_world(b) {
+        let ids: Vec<u64> = Vec.filled<u64>(cap, 0u64)
+        let got: u32 = world_mirror.entity_query_box(
+            b.world_mirror.entities,
+            dim,
+            lx,
+            ly,
+            lz,
+            hx,
+            hy,
+            hz,
+            mut ids.view_of_mut(),
+        )
+        let n: u64 = if got.to_u64() < cap { got.to_u64() } else { cap }
+        let i: u64 = 0u64
+        while i < n {
+            out[i] = ai.EntityId { bits: ids[i] }
+            i += 1u64
+        }
+        n.to_u32()
+    } else {
+        let n: u64 = b.sim.entities.gen.len()
+        let i: u64 = 0u64
+        let wi: u64 = 0u64
+        while i < n && wi < cap {
+            if b.sim.entities.alive[i] != 0u8 && b.sim.entities.dim[i] == dim {
+                let hw: f64 = b.sim.entities.half_w[i].to_f64()
+                let ht: f64 = b.sim.entities.height[i].to_f64()
+                let px: f64 = b.sim.entities.px[i]
+                let py: f64 = b.sim.entities.py[i]
+                let pz: f64 = b.sim.entities.pz[i]
+                if px + hw >= lx && px - hw <= hx && py + ht >= ly && py <= hy && pz + hw >= lz && pz - hw <= hz {
+                    out[wi] = ai.EntityId.from_parts(i.to_u32(), b.sim.entities.gen[i])
+                    wi += 1u64
+                }
+            }
+            i += 1u64
+        }
+        wi.to_u32()
+    }
+}
+
+priv fn rtw_player_list(b: HostBridge, mut out: [u32]) -> u32 {
+    if rt_bridge_uses_live_world(b) {
+        let raw_ids: [u64; 256] = [0u64; 256]
+        let got: u32 = world_mirror.list_player_ids(b.world_mirror.players, mut raw_ids)
+        let limit: u64 = if got.to_u64() < out.len() { got.to_u64() } else { out.len() }
+        let i: u64 = 0u64
+        while i < limit {
+            out[i] = (raw_ids[i] & 0xFFFF_FFFFu64).to_u32()
+            i += 1u64
+        }
+        limit.to_u32()
+    } else {
+        let n: u64 = if b.sim.players.len() < out.len() { b.sim.players.len() } else { out.len() }
+        let i: u64 = 0u64
+        while i < n {
+            out[i] = b.sim.players[i].id
+            i += 1u64
+        }
+        n.to_u32()
+    }
+}
+
+priv fn rtw_player_slot_get(b: HostBridge, player_id: u32, slot: u16) -> marrow.StackHandle {
+    if rt_bridge_uses_live_world(b) {
+        if slot.to_u64() >= world_mirror.PLAYER_TOTAL_SLOTS {
+            return marrow.stack_handle_empty()
+        }
+        let eid: u64 = rt_resolve_player_entity_id(b, player_id)
+        match rt_mirror_player_slot(b.world_mirror, eid, slot.to_u8()) {
+            .Some(ms) => rt_mirror_stack_to_handle(ms),
+            .None => marrow.stack_handle_empty(),
+        }
+    } else {
+        let .Some(idx) = rt_find_player_idx(b.sim, player_id) else {
+            return marrow.stack_handle_empty()
+        }
+        let si: u64 = slot.to_u64()
+        if si < b.sim.players[idx].inv.len() {
+            b.sim.players[idx].inv[si]
+        } else {
+            marrow.stack_handle_empty()
+        }
+    }
+}
+
+priv fn rtw_port_slot_get(
+    b: HostBridge,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    face: u8,
+    slot: u16,
+) -> marrow.StackHandle {
+    if rt_bridge_uses_live_world(b) {
+        match world_mirror.get_port_slot(b.world_mirror.ports, dim, x, y, z, face, slot) {
+            .Some(ps) => rt_port_slot_to_handle(ps),
+            .None => marrow.stack_handle_empty(),
+        }
+    } else {
+        let .Some(idx) = rt_find_port_idx(b.sim, dim, x, y, z, face) else {
+            return marrow.stack_handle_empty()
+        }
+        let su: u64 = slot.to_u64()
+        if su >= resource.Inventory.slot_count(b.sim.storage_ports[idx].inv) {
+            return marrow.stack_handle_empty()
+        }
+        let st: resource.ResourceStack = resource.Inventory.get(b.sim.storage_ports[idx].inv, su)
+        if resource.stack_is_empty(st) {
+            marrow.stack_handle_empty()
+        } else {
+            marrow.StackHandle { key: st.key, amount: st.amount, aux_val: 0u64 }
+        }
+    }
+}
+
+priv fn rtw_storage_transfer(
+    mut b: HostBridge,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    face: u8,
+    key: resource.ResourceKey,
+    signed_delta: i64,
+    simulate: bool,
+) -> marrow.TransferResult needs { sys.SysC } {
+    if signed_delta == 0i64 || !resource.key_is_valid(key) {
+        return marrow.TransferResult { moved: 0i64, remaining: signed_delta, simulated: simulate }
+    }
+    let .Some(kind) = resource.key_kind(key) else {
+        return marrow.TransferResult { moved: 0i64, remaining: signed_delta, simulated: simulate }
+    }
+    if rt_bridge_uses_live_world(b) {
+        let .Some(pkind) = rt_resource_kind_to_port_kind(kind) else {
+            return marrow.TransferResult { moved: 0i64, remaining: signed_delta, simulated: simulate }
+        }
+        let sc: u32 = world_mirror.port_slot_count(b.world_mirror.ports, dim, x, y, z, face)
+        if sc == 0u32 {
+            return marrow.TransferResult { moved: 0i64, remaining: signed_delta, simulated: simulate }
+        }
+        let meta_id: u32 = resource.key_meta_hash(key)
+        let moved_abs: i64 = 0i64
+        let want_abs: i64 = rt_clamp_i64_abs_pos(signed_delta)
+        let si: u32 = 0u32
+        while si < sc && moved_abs < want_abs {
+            let su16: u16 = si.to_u16()
+            if world_mirror.get_port_slot(b.world_mirror.ports, dim, x, y, z, face, su16) is .Some(desc) {
+                let left: i64 = want_abs - moved_abs
+                if signed_delta > 0i64 {
+                    if world_mirror.port_can_insert(b.world_mirror.ports, dim, x, y, z, face, su16, pkind, key.bits, meta_id)
+                        && desc.capacity > desc.amount
+                    {
+                        let room: i64 = desc.capacity - desc.amount
+                        let take: i64 = if left < room { left } else { room }
+                        if !simulate && take > 0i64 {
+                            let next_d: world_mirror.PortSlotDesc = desc
+                            next_d.kind = pkind
+                            next_d.resource_hash = key.bits
+                            next_d.meta_id = meta_id
+                            next_d.amount = desc.amount + take
+                            let _ok: bool = world_mirror.set_port_slot(mut b.world_mirror.ports, dim, x, y, z, face, su16, next_d)
+                        }
+                        moved_abs += take
+                    }
+                } else if world_mirror.port_can_extract(b.world_mirror.ports, dim, x, y, z, face, su16)
+                    && desc.kind == pkind
+                    && desc.resource_hash == key.bits
+                    && desc.meta_id == meta_id
+                    && desc.amount > 0i64
+                {
+                    let take: i64 = if left < desc.amount { left } else { desc.amount }
+                    if !simulate && take > 0i64 {
+                        let next_d: world_mirror.PortSlotDesc = desc
+                        next_d.amount = desc.amount - take
+                        if next_d.amount == 0i64 {
+                            next_d.resource_hash = 0u64
+                            next_d.meta_id = 0u32
+                        }
+                        let _ok: bool = world_mirror.set_port_slot(mut b.world_mirror.ports, dim, x, y, z, face, su16, next_d)
+                    }
+                    moved_abs += take
+                }
+            }
+            si += 1u32
+        }
+        let signed_moved: i64 = if signed_delta > 0i64 { moved_abs } else { -moved_abs }
+        if !simulate && signed_moved != 0i64 && rt_bridge_has_cmd_ring(b) {
+            let payload: [u8; 40] = [0u8; 40]
+            wire.put_i32_le(mut payload, 0u64, dim)
+            wire.put_i32_le(mut payload, 4u64, x)
+            wire.put_i32_le(mut payload, 8u64, y)
+            wire.put_i32_le(mut payload, 12u64, z)
+            payload[16u64] = face
+            payload[17u64] = 0u8
+            wire.put_u16_le(mut payload, 18u64, 0u16)
+            wire.put_u32_le(mut payload, 20u64, meta_id)
+            wire.put_i64_le(mut payload, 24u64, signed_moved)
+            wire.put_u64_le(mut payload, 32u64, b.local_player_entity_id)
+            let _ok: bool = rt_bridge_cmd_push(b, wire.CMD_STORAGE_TRANSFER, 0u16, payload)
+        }
+        return marrow.TransferResult {
+            moved: signed_moved,
+            remaining: resource.sat_sub_i64(signed_delta, signed_moved),
+            simulated: simulate,
+        }
+    }
+    let .Some(idx) = rt_find_port_idx(b.sim, dim, x, y, z, face) else {
+        return marrow.TransferResult { moved: 0i64, remaining: signed_delta, simulated: simulate }
+    }
+    if (b.sim.storage_ports[idx].kind_mask & resource.kind_mask_bit(kind)) == 0u8 {
+        return marrow.TransferResult { moved: 0i64, remaining: signed_delta, simulated: simulate }
+    }
+    if signed_delta > 0i64 {
+        let inserted: i64 = resource.Inventory.insert(mut b.sim.storage_ports[idx].inv, key, signed_delta, simulate)
+        marrow.TransferResult { moved: inserted, remaining: signed_delta - inserted, simulated: simulate }
+    } else {
+        let want: i64 = rt_clamp_i64_abs_pos(signed_delta)
+        let extracted: i64 = resource.Inventory.extract(mut b.sim.storage_ports[idx].inv, key, want, true, simulate)
+        let moved: i64 = -extracted
+        marrow.TransferResult { moved, remaining: resource.sat_sub_i64(signed_delta, moved), simulated: simulate }
+    }
+}
+
+priv fn rtw_set_player_slot(
+    mut b: HostBridge,
+    player_id: u32,
+    slot: u16,
+    stack: marrow.StackHandle,
+) -> bool needs { sys.SysC } {
+    let su: u64 = slot.to_u64()
+    if su >= world_mirror.PLAYER_INV_SLOTS {
+        return false
+    }
+    if rt_bridge_uses_live_world(b) {
+        let eid: u64 = rt_resolve_player_entity_id(b, player_id)
+        let .Some(player) = world_mirror.get_player(b.world_mirror.players, eid) else {
+            return false
+        }
+        let next_gen: u32 = rt_next_inv_gen(player.inv_gen)
+        let ms: world_mirror.MirrorStack = rt_handle_to_mirror_stack(stack, world_mirror.DEFAULT_MAX_STACK)
+        if !world_mirror.set_player_slot(mut b.world_mirror.players, eid, slot.to_u8(), ms, next_gen) {
+            return false
+        }
+        if eid == b.local_player_entity_id {
+            b.inv.slots[su] = rt_inv_slot_from_mirror(ms)
+            b.inv.last_gen = next_gen
+        }
+        if rt_bridge_has_cmd_ring(b) {
+            let _ok: bool = rt_inv_set_slot_bridge(b, eid, slot.to_i32(), ms.count, ms.item_hash, ms.meta_id)
+        }
+        true
+    } else {
+        let .Some(idx) = rt_find_player_idx(b.sim, player_id) else {
+            return false
+        }
+        if su >= b.sim.players[idx].inv.len() {
+            return false
+        }
+        b.sim.players[idx].inv[su] = if marrow.stack_handle_is_empty(stack) {
+            marrow.stack_handle_empty()
+        } else {
+            stack
+        }
+        if rt_bridge_has_cmd_ring(b) {
+            let amt: i32 = rt_clamp_i64_to_i32_pos(stack.amount)
+            let _ok: bool = rt_inv_set_slot_bridge(b, player_id.to_u64(), slot.to_i32(), amt, stack.key.bits, (stack.aux_val & 0xFFFF_FFFFu64).to_u32())
+        }
+        true
+    }
+}
+
+priv fn rtw_set_carried(
+    mut b: HostBridge,
+    player_id: u32,
+    stack: marrow.StackHandle,
+) -> bool needs { sys.SysC } {
+    if rt_bridge_uses_live_world(b) {
+        let eid: u64 = rt_resolve_player_entity_id(b, player_id)
+        let .Some(player) = world_mirror.get_player(b.world_mirror.players, eid) else {
+            return false
+        }
+        let next_gen: u32 = rt_next_inv_gen(player.inv_gen)
+        let ms: world_mirror.MirrorStack = rt_handle_to_mirror_stack(stack, world_mirror.DEFAULT_MAX_STACK)
+        if !world_mirror.set_player_slot(
+            mut b.world_mirror.players,
+            eid,
+            world_mirror.PLAYER_CARRIED_SLOT.to_u8(),
+            ms,
+            next_gen,
+        ) {
+            return false
+        }
+        if eid == b.local_player_entity_id {
+            b.inv.carried = rt_inv_slot_from_mirror(ms)
+            b.inv.last_gen = next_gen
+        }
+        if rt_bridge_has_cmd_ring(b) {
+            let _ok: bool = rt_inv_set_carried_bridge(b, eid, ms.count, ms.item_hash, ms.meta_id)
+        }
+        true
+    } else {
+        let .Some(idx) = rt_find_player_idx(b.sim, player_id) else {
+            return false
+        }
+        b.sim.players[idx].cursor = if marrow.stack_handle_is_empty(stack) {
+            marrow.stack_handle_empty()
+        } else {
+            stack
+        }
+        if rt_bridge_has_cmd_ring(b) {
+            let amt: i32 = rt_clamp_i64_to_i32_pos(stack.amount)
+            let _ok: bool = rt_inv_set_carried_bridge(b, player_id.to_u64(), amt, stack.key.bits, (stack.aux_val & 0xFFFF_FFFFu64).to_u32())
+        }
+        true
+    }
+}
+
+priv fn rtw_spawn_entity(
+    mut b: HostBridge,
+    def_id: u32,
+    dim: i32,
+    pos: marrow.Vec3d,
+    half_w: f32,
+    height: f32,
+    max_hp: f32,
+) -> ai.EntityId needs { sys.SysC } {
+    let eid: ai.EntityId = if rt_bridge_uses_live_world(b) {
+        rt_next_transient_entity_id(mut b)
+    } else {
+        ai.EntityWorld.spawn(mut b.sim.entities, def_id, dim, pos.x, pos.y, pos.z, half_w, height, max_hp)
+    }
+    if rt_bridge_has_cmd_ring(b) {
+        let payload: [u8; 40] = [0u8; 40]
+        wire.put_u32_le(mut payload, 0u64, def_id)
+        wire.put_i32_le(mut payload, 4u64, dim)
+        wire.put_u64_le(mut payload, 8u64, pos.x.to_bits())
+        wire.put_u64_le(mut payload, 16u64, pos.y.to_bits())
+        wire.put_u64_le(mut payload, 24u64, pos.z.to_bits())
+        wire.put_u64_le(mut payload, 32u64, eid.bits)
+        let _ok: bool = rt_bridge_cmd_push(b, wire.CMD_ENTITY_SPAWN, 0u16, payload)
+    }
+    eid
+}
+
+priv fn rtw_drop_item(
+    mut b: HostBridge,
+    dim: i32,
+    pos: marrow.Vec3d,
+    stack: resource.ResourceStack,
+) -> ai.EntityId needs { sys.SysC } {
+    let eid: ai.EntityId = if rt_bridge_uses_live_world(b) {
+        rt_next_transient_entity_id(mut b)
+    } else {
+        let spawned: ai.EntityId = ai.EntityWorld.spawn(
+            mut b.sim.entities,
+            RT_ENTITY_DROPPED_ITEM,
+            dim,
+            pos.x,
+            pos.y,
+            pos.z,
+            0.125f32,
+            0.25f32,
+            5.0f32,
+        )
+        b.sim.dropped_items.push(marrow.DroppedItem { entity_id: spawned, dim, pos, stack })
+        spawned
+    }
+    if rt_bridge_has_cmd_ring(b) {
+        let payload: [u8; 32] = [0u8; 32]
+        wire.put_u16_le(mut payload, 0u64, dim.to_u16())
+        wire.put_u16_le(mut payload, 2u64, 1u16)
+        wire.put_u32_le(mut payload, 4u64, 0u32)
+        wire.put_u64_le(mut payload, 8u64, marrow.pack_block_pos(std.f64.floor(pos.x).to_i32(), std.f64.floor(pos.y).to_i32(), std.f64.floor(pos.z).to_i32()))
+        wire.put_u64_le(mut payload, 16u64, stack.key.bits)
+        wire.put_u64_le(mut payload, 24u64, stack.amount.to_u64())
+        let _ok: bool = rt_bridge_cmd_push(b, wire.CMD_DROP_ITEMS, 0u16, payload)
+    }
+    eid
+}
+
+priv fn rtw_play_sound(
+    mut b: HostBridge,
+    sound_hash: u64,
+    voice_id: u64,
+    dim: i32,
+    pos: marrow.Vec3d,
+    volume: f32,
+    pitch: f32,
+    flags: u16,
+) needs { sys.SysC } {
+    if !rt_bridge_uses_live_world(b) {
+        b.sim.sounds.push(marrow.SoundEvent { sound_hash, voice_id, dim, pos, volume, pitch, flags })
+    }
+    if rt_bridge_has_cmd_ring(b) {
+        let payload: [u8; 32] = [0u8; 32]
+        wire.put_u64_le(mut payload, 0u64, sound_hash)
+        wire.put_u64_le(mut payload, 8u64, voice_id)
+        wire.put_u32_le(mut payload, 16u64, pos.x.to_f32().to_bits())
+        wire.put_u32_le(mut payload, 20u64, pos.y.to_f32().to_bits())
+        wire.put_u32_le(mut payload, 24u64, pos.z.to_f32().to_bits())
+        wire.put_u16_le(mut payload, 28u64, rt_q8_u16(volume))
+        wire.put_u16_le(mut payload, 30u64, rt_q8_u16(pitch))
+        let _ok: bool = rt_bridge_cmd_push(b, wire.CMD_SOUND, flags, payload)
+    }
+}
+
+priv fn rtw_open_screen(
+    mut b: HostBridge,
+    player_id: u32,
+    screen_id: u16,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> bool needs { sys.SysC } {
+    if rt_bridge_uses_live_world(b) {
+        let eid: u64 = rt_resolve_player_entity_id(b, player_id)
+        if !world_mirror.player_exists(b.world_mirror.players, eid) {
+            return false
+        }
+    } else {
+        let .Some(idx) = rt_find_player_idx(b.sim, player_id) else {
+            return false
+        }
+        b.sim.players[idx].open_screen = .Some((screen_id, dim, x, y, z))
+        b.sim.screens.push(marrow.ScreenEvent { player_id, screen_id, dim, x, y, z, opened: true })
+    }
+    b.out_flags = (b.out_flags & (~wire.OUT_GRAB_CURSOR)) | wire.OUT_UNGRAB_CURSOR
+    if rt_bridge_has_cmd_ring(b) {
+        let payload: [u8; 16] = [0u8; 16]
+        wire.put_u16_le(mut payload, 0u64, player_id.to_u16())
+        wire.put_u16_le(mut payload, 2u64, screen_id)
+        wire.put_i32_le(mut payload, 4u64, dim)
+        wire.put_u64_le(mut payload, 8u64, marrow.pack_block_pos(x, y, z))
+        let _ok: bool = rt_bridge_cmd_push(b, wire.CMD_OPEN_SCREEN, 1u16, payload)
+    }
+    true
+}
+
+priv fn rtw_save_blob(mut b: HostBridge, key: u64, data: [u8]) -> bool {
+    if rt_bridge_uses_live_world(b) {
+        let .Some((slot, mod_id)) = rt_resolve_active_save_slot(b) else {
+            return false
+        }
+        rt_save_blob_put_store(mut b.save_blobs, mut b.dirty_saves, slot, mod_id, key, data)
+    } else {
+        let copy: Vec<u8> = rt_copy_slice_to_vec(data)
+        b.sim.save_blobs.insert(key, move copy)
+        true
+    }
+}
+
+priv fn rtw_load_blob(b: HostBridge, key: u64, mut out: [u8]) -> i64 {
+    if rt_bridge_uses_live_world(b) {
+        let .Some((slot, _mod_id)) = rt_resolve_active_save_slot(b) else {
+            return -1i64
+        }
+        rt_save_blob_get_store(b.save_blobs, slot, key, mut out)
+    } else if b.sim.save_blobs.get_view(key) is .Some(data) {
+        let total: i64 = data.len().to_i64()
+        let _: u64 = rt_copy_bytes_into(data.view_of(), mut out)
+        total
+    } else {
+        -1i64
+    }
 }
 
 /// Live implementation of `marrow.World` (41 dimension-aware methods).
@@ -311,90 +1124,45 @@ pub layer RuntimeWorld(h: u64): marrow.World needs { sys.SysC } {
     fn get_block(dim: i32, x: i32, y: i32, z: i32) -> u32 {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
         defer std.hot.box_put<HostBridge>(h, move b)
-        rt_get_block(b.sim, dim, x, y, z)
+        rtw_get_block(b, dim, x, y, z)
     }
     fn set_block(dim: i32, x: i32, y: i32, z: i32, state_id: u32) {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
         defer std.hot.box_put<HostBridge>(h, move b)
-        let idx: u64 = rt_ensure_dim_idx(mut b.sim, dim)
-        b.sim.dims[idx].blocks.insert(marrow.pack_block_pos(x, y, z), state_id)
-        let ring: u64 = b.cmd_ring_addr
-        if ring != 0u64 {
-            let payload: [u8; 16] = [0u8; 16]
-            wire.put_i32_le(mut payload, 0u64, x)
-            wire.put_i32_le(mut payload, 4u64, y)
-            wire.put_i32_le(mut payload, 8u64, z)
-            wire.put_u32_le(mut payload, 12u64, state_id)
-            let _ok: bool = raw_cmd_push(ring, wire.CMD_SET_BLOCK, 0u16, payload)
-        }
+        rtw_set_block(mut b, dim, x, y, z, state_id)
     }
     fn fill_box(dim: i32, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, state_id: u32) {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
         defer std.hot.box_put<HostBridge>(h, move b)
-        let lx: i64 = if x0 <= x1 { x0.to_i64() } else { x1.to_i64() }
-        let hx: i64 = if x0 <= x1 { x1.to_i64() } else { x0.to_i64() }
-        let ly: i64 = if y0 <= y1 { y0.to_i64() } else { y1.to_i64() }
-        let hy: i64 = if y0 <= y1 { y1.to_i64() } else { y0.to_i64() }
-        let lz: i64 = if z0 <= z1 { z0.to_i64() } else { z1.to_i64() }
-        let hz: i64 = if z0 <= z1 { z1.to_i64() } else { z0.to_i64() }
-        let idx: u64 = rt_ensure_dim_idx(mut b.sim, dim)
-        let ring: u64 = b.cmd_ring_addr
-        let batch: Vec<marrow.BlockEdit> = if ring != 0u64 {
-            Vec.with_capacity<marrow.BlockEdit>(RT_FILL_BATCH_MAX)
-        } else {
-            Vec.new<marrow.BlockEdit>()
-        }
-        let written: i64 = 0i64
-        let yy: i64 = ly
-        while yy <= hy {
-            let zz: i64 = lz
-            while zz <= hz {
-                let xx: i64 = lx
-                while xx <= hx {
-                    if written >= RT_MAX_FILL_BLOCKS {
-                        flush_block_batch(ring, mut batch)
-                        return
-                    }
-                    let pos: u64 = marrow.pack_block_pos(xx.to_i32(), yy.to_i32(), zz.to_i32())
-                    b.sim.dims[idx].blocks.insert(pos, state_id)
-                    if ring != 0u64 {
-                        batch.push(marrow.BlockEdit { pos, def_id: state_id, state_meta: 0u16, light: 0u16 })
-                        if batch.len() >= RT_FILL_BATCH_MAX {
-                            flush_block_batch(ring, mut batch)
-                        }
-                    }
-                    written += 1i64
-                    xx += 1i64
-                }
-                zz += 1i64
-            }
-            yy += 1i64
-        }
-        flush_block_batch(ring, mut batch)
+        rtw_fill_box(mut b, dim, x0, y0, z0, x1, y1, z1, state_id)
     }
     fn raycast(dim: i32, origin: marrow.Vec3d, dir: marrow.Vec3d, max_dist: f32) -> Option<marrow.BlockHit> {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
         defer std.hot.box_put<HostBridge>(h, move b)
-        rt_raycast(b.sim, dim, origin, dir, max_dist)
+        rtw_raycast(b, dim, origin, dir, max_dist)
     }
     fn redstone_get(dim: i32, x: i32, y: i32, z: i32) -> u8 {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
         defer std.hot.box_put<HostBridge>(h, move b)
-        let .Some(idx) = rt_find_dim_idx(b.sim, dim) else {
-            return 0u8
-        }
-        b.sim.dims[idx].redstone.lookup(marrow.pack_block_pos(x, y, z)) ?? 0u8
+        rtw_redstone_get(b, dim, x, y, z)
     }
     fn redstone_set(dim: i32, x: i32, y: i32, z: i32, power: u8) {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
         defer std.hot.box_put<HostBridge>(h, move b)
-        let idx: u64 = rt_ensure_dim_idx(mut b.sim, dim)
-        let clamped: u8 = if power > 15u8 { 15u8 } else { power }
-        b.sim.dims[idx].redstone.insert(marrow.pack_block_pos(x, y, z), clamped)
+        if rt_bridge_uses_live_world(b) {
+            let _ok: bool = world_mirror.redstone_override_set(mut b.world_mirror.redstone_overrides, dim, x, y, z, power)
+        } else {
+            let idx: u64 = rt_ensure_dim_idx(mut b.sim, dim)
+            let clamped: u8 = if power > 15u8 { 15u8 } else { power }
+            b.sim.dims[idx].redstone.insert(marrow.pack_block_pos(x, y, z), clamped)
+        }
     }
     fn chunk_force(dim: i32, cx: i32, cz: i32, loaded: bool) -> bool {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
         defer std.hot.box_put<HostBridge>(h, move b)
+        if rt_bridge_uses_live_world(b) {
+            return rt_mirror_is_chunk_loaded(b.world_mirror, b.mc_version, dim, cx, cz) || loaded
+        }
         let key: u64 = marrow.pack_chunk_pos(cx, cz)
         if loaded {
             let idx: u64 = rt_ensure_dim_idx(mut b.sim, dim)
@@ -410,30 +1178,24 @@ pub layer RuntimeWorld(h: u64): marrow.World needs { sys.SysC } {
     fn biome_at(dim: i32, x: i32, y: i32, z: i32) -> u32 {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
         defer std.hot.box_put<HostBridge>(h, move b)
-        let .Some(idx) = rt_find_dim_idx(b.sim, dim) else {
-            return 0u32
-        }
-        b.sim.dims[idx].biomes.lookup(marrow.pack_block_pos(x, y, z)) ?? 0u32
+        rtw_biome_at(b, dim, x, y, z)
     }
     fn light_at(dim: i32, x: i32, y: i32, z: i32) -> (u8, u8) {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
         defer std.hot.box_put<HostBridge>(h, move b)
-        if rt_find_dim_idx(b.sim, dim) is .Some(idx) {
-            if b.sim.dims[idx].lights.lookup(marrow.pack_block_pos(x, y, z)) is .Some(packed) {
-                return (packed & 0xFu8, (packed >> 4u8) & 0xFu8)
-            }
-        }
-        let sky: u8 = if rt_sees_sky(b.sim, dim, x, y, z) { 15u8 } else { 0u8 }
-        (0u8, sky)
+        rtw_light_at(b, dim, x, y, z)
     }
     fn sees_sky(dim: i32, x: i32, y: i32, z: i32) -> bool {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
         defer std.hot.box_put<HostBridge>(h, move b)
-        rt_sees_sky(b.sim, dim, x, y, z)
+        rtw_sees_sky(b, dim, x, y, z)
     }
     fn rain(dim: i32) -> f32 {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
         defer std.hot.box_put<HostBridge>(h, move b)
+        if rt_bridge_uses_live_world(b) {
+            return clamp01(b.world_mirror.rain_level)
+        }
         if rt_find_dim_idx(b.sim, dim) is .Some(idx) && b.sim.dims[idx].has_weather_override {
             clamp01(b.sim.dims[idx].rain)
         } else {
@@ -443,6 +1205,9 @@ pub layer RuntimeWorld(h: u64): marrow.World needs { sys.SysC } {
     fn thunder(dim: i32) -> f32 {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
         defer std.hot.box_put<HostBridge>(h, move b)
+        if rt_bridge_uses_live_world(b) {
+            return clamp01(b.world_mirror.thunder_level)
+        }
         if rt_find_dim_idx(b.sim, dim) is .Some(idx) && b.sim.dims[idx].has_weather_override {
             clamp01(b.sim.dims[idx].thunder)
         } else {
@@ -452,6 +1217,9 @@ pub layer RuntimeWorld(h: u64): marrow.World needs { sys.SysC } {
     fn time01(dim: i32) -> f32 {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
         defer std.hot.box_put<HostBridge>(h, move b)
+        if rt_bridge_uses_live_world(b) {
+            return world_mirror.day_time01(b.world_mirror)
+        }
         let ticks: i64 = if rt_find_dim_idx(b.sim, dim) is .Some(idx) && b.sim.dims[idx].has_time_override {
             b.sim.dims[idx].time_ticks
         } else {
@@ -462,14 +1230,21 @@ pub layer RuntimeWorld(h: u64): marrow.World needs { sys.SysC } {
     fn emit_column(cx: i32, cz: i32, lx: u32, lz: u32, height: i32, biome: u16) {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
         defer std.hot.box_put<HostBridge>(h, move b)
-        b.sim.columns.push((cx, cz, lx, lz, height, biome))
+        if !rt_bridge_uses_live_world(b) {
+            b.sim.columns.push((cx, cz, lx, lz, height, biome))
+        }
     }
     fn emit_ore(bx: i32, by: i32, bz: i32, block_id: u16) {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
         defer std.hot.box_put<HostBridge>(h, move b)
-        b.sim.ores.push((bx, by, bz, block_id))
-        let idx: u64 = rt_ensure_dim_idx(mut b.sim, b.dim)
-        b.sim.dims[idx].blocks.insert(marrow.pack_block_pos(bx, by, bz), block_id.to_u32())
+        if rt_bridge_uses_live_world(b) {
+            let dim: i32 = b.dim
+            rtw_set_block(mut b, dim, bx, by, bz, block_id.to_u32())
+        } else {
+            b.sim.ores.push((bx, by, bz, block_id))
+            let idx: u64 = rt_ensure_dim_idx(mut b.sim, b.dim)
+            b.sim.dims[idx].blocks.insert(marrow.pack_block_pos(bx, by, bz), block_id.to_u32())
+        }
     }
     fn storage_transfer(
         dim: i32,
@@ -483,31 +1258,29 @@ pub layer RuntimeWorld(h: u64): marrow.World needs { sys.SysC } {
     ) -> marrow.TransferResult {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
         defer std.hot.box_put<HostBridge>(h, move b)
-        if signed_delta == 0i64 || !resource.key_is_valid(key) {
-            return marrow.TransferResult { moved: 0i64, remaining: signed_delta, simulated: simulate }
-        }
-        let .Some(idx) = rt_find_port_idx(b.sim, dim, x, y, z, face) else {
-            return marrow.TransferResult { moved: 0i64, remaining: signed_delta, simulated: simulate }
-        }
-        let .Some(kind) = resource.key_kind(key) else {
-            return marrow.TransferResult { moved: 0i64, remaining: signed_delta, simulated: simulate }
-        }
-        if (b.sim.storage_ports[idx].kind_mask & resource.kind_mask_bit(kind)) == 0u8 {
-            return marrow.TransferResult { moved: 0i64, remaining: signed_delta, simulated: simulate }
-        }
-        if signed_delta > 0i64 {
-            let inserted: i64 = resource.Inventory.insert(mut b.sim.storage_ports[idx].inv, key, signed_delta, simulate)
-            marrow.TransferResult { moved: inserted, remaining: signed_delta - inserted, simulated: simulate }
-        } else {
-            let want: i64 = rt_clamp_i64_abs_pos(signed_delta)
-            let extracted: i64 = resource.Inventory.extract(mut b.sim.storage_ports[idx].inv, key, want, true, simulate)
-            let moved: i64 = -extracted
-            marrow.TransferResult { moved, remaining: resource.sat_sub_i64(signed_delta, moved), simulated: simulate }
-        }
+        rtw_storage_transfer(mut b, dim, x, y, z, face, key, signed_delta, simulate)
     }
     fn storage_list(dim: i32, x: i32, y: i32, z: i32, face: u8, mut out: [resource.ResourceStack]) -> u32 {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
         defer std.hot.box_put<HostBridge>(h, move b)
+        if rt_bridge_uses_live_world(b) {
+            let sc: u32 = world_mirror.port_slot_count(b.world_mirror.ports, dim, x, y, z, face)
+            let si: u32 = 0u32
+            let wi: u64 = 0u64
+            while si < sc && wi < out.len() {
+                if world_mirror.get_port_slot(b.world_mirror.ports, dim, x, y, z, face, si.to_u16()) is .Some(ps) {
+                    if ps.resource_hash != 0u64 && ps.amount > 0i64 {
+                        out[wi] = resource.ResourceStack {
+                            key: resource.key_from_bits(ps.resource_hash),
+                            amount: ps.amount,
+                        }
+                        wi += 1u64
+                    }
+                }
+                si += 1u32
+            }
+            return wi.to_u32()
+        }
         let .Some(idx) = rt_find_port_idx(b.sim, dim, x, y, z, face) else {
             return 0u32
         }
@@ -527,17 +1300,18 @@ pub layer RuntimeWorld(h: u64): marrow.World needs { sys.SysC } {
     fn player_list(mut out: [u32]) -> u32 {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
         defer std.hot.box_put<HostBridge>(h, move b)
-        let n: u64 = if b.sim.players.len() < out.len() { b.sim.players.len() } else { out.len() }
-        let i: u64 = 0u64
-        while i < n {
-            out[i] = b.sim.players[i].id
-            i += 1u64
-        }
-        n.to_u32()
+        rtw_player_list(b, mut out)
     }
     fn player_pose(player_id: u32) -> Option<(marrow.Vec3d, f32, f32)> {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
         defer std.hot.box_put<HostBridge>(h, move b)
+        if rt_bridge_uses_live_world(b) {
+            let eid: u64 = rt_resolve_player_entity_id(b, player_id)
+            let .Some(p) = world_mirror.get_player(b.world_mirror.players, eid) else {
+                return .None
+            }
+            return .Some((marrow.Vec3d { x: p.x, y: p.y, z: p.z }, p.yaw, p.pitch))
+        }
         let .Some(idx) = rt_find_player_idx(b.sim, player_id) else {
             return .None
         }
@@ -546,6 +1320,13 @@ pub layer RuntimeWorld(h: u64): marrow.World needs { sys.SysC } {
     fn player_dim(player_id: u32) -> Option<i32> {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
         defer std.hot.box_put<HostBridge>(h, move b)
+        if rt_bridge_uses_live_world(b) {
+            let eid: u64 = rt_resolve_player_entity_id(b, player_id)
+            let .Some(p) = world_mirror.get_player(b.world_mirror.players, eid) else {
+                return .None
+            }
+            return .Some(p.dim)
+        }
         let .Some(idx) = rt_find_player_idx(b.sim, player_id) else {
             return .None
         }
@@ -554,6 +1335,13 @@ pub layer RuntimeWorld(h: u64): marrow.World needs { sys.SysC } {
     fn player_uuid(player_id: u32) -> Option<(u64, u64)> {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
         defer std.hot.box_put<HostBridge>(h, move b)
+        if rt_bridge_uses_live_world(b) {
+            let eid: u64 = rt_resolve_player_entity_id(b, player_id)
+            let .Some(p) = world_mirror.get_player(b.world_mirror.players, eid) else {
+                return .None
+            }
+            return .Some((p.uuid_hi, p.uuid_lo))
+        }
         let .Some(idx) = rt_find_player_idx(b.sim, player_id) else {
             return .None
         }
@@ -562,15 +1350,7 @@ pub layer RuntimeWorld(h: u64): marrow.World needs { sys.SysC } {
     fn player_inv_get(player_id: u32, slot: u16) -> marrow.StackHandle {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
         defer std.hot.box_put<HostBridge>(h, move b)
-        let .Some(idx) = rt_find_player_idx(b.sim, player_id) else {
-            return marrow.stack_handle_empty()
-        }
-        let si: u64 = slot.to_u64()
-        if si < b.sim.players[idx].inv.len() {
-            b.sim.players[idx].inv[si]
-        } else {
-            marrow.stack_handle_empty()
-        }
+        rtw_player_slot_get(b, player_id, slot)
     }
     fn player_inv_transfer(
         player_id: u32,
@@ -584,10 +1364,53 @@ pub layer RuntimeWorld(h: u64): marrow.World needs { sys.SysC } {
         if signed_delta == 0i64 || !resource.key_is_valid(key) {
             return marrow.TransferResult { moved: 0i64, remaining: signed_delta, simulated: simulate }
         }
+        let si: u64 = slot.to_u64()
+        if rt_bridge_uses_live_world(b) {
+            if si >= world_mirror.PLAYER_INV_SLOTS {
+                return marrow.TransferResult { moved: 0i64, remaining: signed_delta, simulated: simulate }
+            }
+            let eid: u64 = rt_resolve_player_entity_id(b, player_id)
+            let .Some(cur_ms) = rt_mirror_player_slot(b.world_mirror, eid, slot.to_u8()) else {
+                return marrow.TransferResult { moved: 0i64, remaining: signed_delta, simulated: simulate }
+            }
+            let limit: i64 = if cur_ms.max_stack > 0i32 {
+                cur_ms.max_stack.to_i64()
+            } else {
+                world_mirror.DEFAULT_MAX_STACK.to_i64()
+            }
+            let moved: i64 = 0i64
+            let next_amt: i64 = cur_ms.count.to_i64()
+            if signed_delta > 0i64 {
+                if !world_mirror.mirror_stack_is_empty(cur_ms) && cur_ms.item_hash != key.bits {
+                    return marrow.TransferResult { moved: 0i64, remaining: signed_delta, simulated: simulate }
+                }
+                let base_amt: i64 = if world_mirror.mirror_stack_is_empty(cur_ms) { 0i64 } else { cur_ms.count.to_i64() }
+                let room: i64 = if limit > base_amt { limit - base_amt } else { 0i64 }
+                let add: i64 = if signed_delta < room { signed_delta } else { room }
+                next_amt = base_amt + add
+                moved = add
+            } else {
+                if world_mirror.mirror_stack_is_empty(cur_ms) || cur_ms.item_hash != key.bits {
+                    return marrow.TransferResult { moved: 0i64, remaining: signed_delta, simulated: simulate }
+                }
+                let want: i64 = rt_clamp_i64_abs_pos(signed_delta)
+                let take: i64 = if want < cur_ms.count.to_i64() { want } else { cur_ms.count.to_i64() }
+                next_amt = cur_ms.count.to_i64() - take
+                moved = -take
+            }
+            if !simulate && moved != 0i64 {
+                let next_sh: marrow.StackHandle = if next_amt <= 0i64 {
+                    marrow.stack_handle_empty()
+                } else {
+                    marrow.StackHandle { key, amount: next_amt, aux_val: cur_ms.meta_id.to_u64() }
+                }
+                let _ok: bool = rtw_set_player_slot(mut b, player_id, slot, next_sh)
+            }
+            return marrow.TransferResult { moved, remaining: resource.sat_sub_i64(signed_delta, moved), simulated: simulate }
+        }
         let .Some(idx) = rt_find_player_idx(b.sim, player_id) else {
             return marrow.TransferResult { moved: 0i64, remaining: signed_delta, simulated: simulate }
         }
-        let si: u64 = slot.to_u64()
         if si >= b.sim.players[idx].inv.len() {
             return marrow.TransferResult { moved: 0i64, remaining: signed_delta, simulated: simulate }
         }
@@ -627,6 +1450,13 @@ pub layer RuntimeWorld(h: u64): marrow.World needs { sys.SysC } {
     fn player_cursor(player_id: u32) -> marrow.StackHandle {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
         defer std.hot.box_put<HostBridge>(h, move b)
+        if rt_bridge_uses_live_world(b) {
+            let eid: u64 = rt_resolve_player_entity_id(b, player_id)
+            return match world_mirror.get_player_carried(b.world_mirror.players, eid) {
+                .Some(ms) => rt_mirror_stack_to_handle(ms),
+                .None => marrow.stack_handle_empty(),
+            }
+        }
         let .Some(idx) = rt_find_player_idx(b.sim, player_id) else {
             return marrow.stack_handle_empty()
         }
@@ -635,6 +1465,9 @@ pub layer RuntimeWorld(h: u64): marrow.World needs { sys.SysC } {
     fn player_xp(player_id: u32) -> (i32, f32, i32) {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
         defer std.hot.box_put<HostBridge>(h, move b)
+        if rt_bridge_uses_live_world(b) {
+            return (0i32, 0.0f32, 0i32)
+        }
         let .Some(idx) = rt_find_player_idx(b.sim, player_id) else {
             return (0i32, 0.0f32, 0i32)
         }
@@ -643,17 +1476,14 @@ pub layer RuntimeWorld(h: u64): marrow.World needs { sys.SysC } {
     fn player_add_xp(player_id: u32, delta_points: i32) -> i32 {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
         defer std.hot.box_put<HostBridge>(h, move b)
+        if rt_bridge_uses_live_world(b) {
+            return 0i32
+        }
         let .Some(idx) = rt_find_player_idx(b.sim, player_id) else {
             return 0i32
         }
         let sum: i64 = b.sim.players[idx].xp_total.to_i64() + delta_points.to_i64()
-        let clamped: i32 = if sum <= 0i64 {
-            0i32
-        } else if sum >= RT_I32_MAX_I64 {
-            2147483647i32
-        } else {
-            sum.to_i32()
-        }
+        let clamped: i32 = rt_clamp_i64_to_i32_pos(sum)
         let (lvl, prog, tot): (i32, f32, i32) = rt_recompute_xp(clamped)
         b.sim.players[idx].xp_level = lvl
         b.sim.players[idx].xp_progress = prog
@@ -663,23 +1493,37 @@ pub layer RuntimeWorld(h: u64): marrow.World needs { sys.SysC } {
     fn player_teleport(player_id: u32, dim: i32, pos: marrow.Vec3d, yaw: f32, pitch: f32) -> bool {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
         defer std.hot.box_put<HostBridge>(h, move b)
-        let .Some(idx) = rt_find_player_idx(b.sim, player_id) else {
-            return false
+        if rt_bridge_uses_live_world(b) {
+            let eid: u64 = rt_resolve_player_entity_id(b, player_id)
+            let .Some(p) = world_mirror.get_player(b.world_mirror.players, eid) else {
+                return false
+            }
+            let updated: world_mirror.MirroredPlayer = p
+            updated.dim = dim
+            updated.x = pos.x
+            updated.y = pos.y
+            updated.z = pos.z
+            updated.yaw = yaw
+            updated.pitch = pitch
+            let _ok: bool = world_mirror.upsert_player(mut b.world_mirror.players, updated)
+        } else {
+            let .Some(idx) = rt_find_player_idx(b.sim, player_id) else {
+                return false
+            }
+            b.sim.players[idx].dim = dim
+            b.sim.players[idx].pos = pos
+            b.sim.players[idx].yaw = yaw
+            b.sim.players[idx].pitch = pitch
+            let eid: ai.EntityId = b.sim.players[idx].entity_id
+            if ai.EntityWorld.index_of(b.sim.entities, eid) is .Some(eslot) {
+                let ei: u64 = eslot.to_u64()
+                b.sim.entities.dim[ei] = dim
+                let _: bool = ai.EntityWorld.set_pos(mut b.sim.entities, eid, pos.x, pos.y, pos.z)
+                b.sim.entities.yaw[ei] = yaw
+                b.sim.entities.pitch[ei] = pitch
+            }
         }
-        b.sim.players[idx].dim = dim
-        b.sim.players[idx].pos = pos
-        b.sim.players[idx].yaw = yaw
-        b.sim.players[idx].pitch = pitch
-        let eid: ai.EntityId = b.sim.players[idx].entity_id
-        if ai.EntityWorld.index_of(b.sim.entities, eid) is .Some(eslot) {
-            let ei: u64 = eslot.to_u64()
-            b.sim.entities.dim[ei] = dim
-            let _: bool = ai.EntityWorld.set_pos(mut b.sim.entities, eid, pos.x, pos.y, pos.z)
-            b.sim.entities.yaw[ei] = yaw
-            b.sim.entities.pitch[ei] = pitch
-        }
-        let ring: u64 = b.cmd_ring_addr
-        if ring != 0u64 {
+        if rt_bridge_has_cmd_ring(b) {
             let payload: [u8; 40] = [0u8; 40]
             wire.put_u64_le(mut payload, 0u64, pos.x.to_bits())
             wire.put_u64_le(mut payload, 8u64, pos.y.to_bits())
@@ -688,7 +1532,7 @@ pub layer RuntimeWorld(h: u64): marrow.World needs { sys.SysC } {
             wire.put_u32_le(mut payload, 28u64, yaw.to_bits())
             wire.put_u32_le(mut payload, 32u64, pitch.to_bits())
             wire.put_u32_le(mut payload, 36u64, player_id)
-            let _ok: bool = raw_cmd_push(ring, wire.CMD_TELEPORT, 0u16, payload)
+            let _ok: bool = rt_bridge_cmd_push(b, wire.CMD_TELEPORT, 0u16, payload)
         }
         true
     }
@@ -704,6 +1548,14 @@ pub layer RuntimeWorld(h: u64): marrow.World needs { sys.SysC } {
     ) -> bool {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
         defer std.hot.box_put<HostBridge>(h, move b)
+        if rt_bridge_uses_live_world(b) {
+            let eid: u64 = rt_resolve_player_entity_id(b, player_id)
+            if !world_mirror.player_exists(b.world_mirror.players, eid) {
+                return false
+            }
+            b.out_flags = b.out_flags | wire.OUT_MOVEMENT_OVERRIDE
+            return true
+        }
         let .Some(idx) = rt_find_player_idx(b.sim, player_id) else {
             return false
         }
@@ -720,6 +1572,38 @@ pub layer RuntimeWorld(h: u64): marrow.World needs { sys.SysC } {
     fn player_damage(player_id: u32, damage_type: u64, amount: f32, attacker: ai.EntityId) -> marrow.DamageEvent {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
         defer std.hot.box_put<HostBridge>(h, move b)
+        if rt_bridge_uses_live_world(b) {
+            let eid: u64 = rt_resolve_player_entity_id(b, player_id)
+            let safe_in: f32 = if std.f32.is_finite(amount) && amount > 0.0f32 { amount } else { 0.0f32 }
+            if !world_mirror.player_exists(b.world_mirror.players, eid) || safe_in <= 0.0f32 {
+                return marrow.DamageEvent {
+                    target: ai.ENTITY_NULL
+                    attacker
+                    damage_type
+                    amount: safe_in
+                    mitigated: 0.0f32
+                    final_damage: 0.0f32
+                    cancelled: true
+                }
+            }
+            if rt_bridge_has_cmd_ring(b) {
+                let payload: [u8; 24] = [0u8; 24]
+                wire.put_u32_le(mut payload, 0u64, player_id)
+                wire.put_u32_le(mut payload, 4u64, safe_in.to_bits())
+                wire.put_u64_le(mut payload, 8u64, damage_type)
+                wire.put_u64_le(mut payload, 16u64, attacker.bits)
+                let _ok: bool = rt_bridge_cmd_push(b, wire.CMD_APPLY_DAMAGE, 0u16, payload)
+            }
+            return marrow.DamageEvent {
+                target: ai.EntityId { bits: eid }
+                attacker
+                damage_type
+                amount: safe_in
+                mitigated: 0.0f32
+                final_damage: safe_in
+                cancelled: false
+            }
+        }
         let .Some(idx) = rt_find_player_idx(b.sim, player_id) else {
             return marrow.DamageEvent {
                 target: ai.ENTITY_NULL
@@ -752,14 +1636,13 @@ pub layer RuntimeWorld(h: u64): marrow.World needs { sys.SysC } {
         if !ai.EntityId.is_null(target) {
             let _: f32 = ai.EntityWorld.damage(mut b.sim.entities, target, mit.final_hp_dmg)
         }
-        let ring: u64 = b.cmd_ring_addr
-        if ring != 0u64 && mit.final_hp_dmg > 0.0f32 {
+        if rt_bridge_has_cmd_ring(b) && mit.final_hp_dmg > 0.0f32 {
             let payload: [u8; 24] = [0u8; 24]
             wire.put_u32_le(mut payload, 0u64, player_id)
             wire.put_u32_le(mut payload, 4u64, mit.final_hp_dmg.to_bits())
             wire.put_u64_le(mut payload, 8u64, damage_type)
             wire.put_u64_le(mut payload, 16u64, attacker.bits)
-            let _ok: bool = raw_cmd_push(ring, wire.CMD_APPLY_DAMAGE, 0u16, payload)
+            let _ok: bool = rt_bridge_cmd_push(b, wire.CMD_APPLY_DAMAGE, 0u16, payload)
         }
         marrow.DamageEvent {
             target
@@ -774,54 +1657,56 @@ pub layer RuntimeWorld(h: u64): marrow.World needs { sys.SysC } {
     fn player_effect(player_id: u32, effect_id: u16, amplifier: u8, duration_ticks: i32) -> bool {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
         defer std.hot.box_put<HostBridge>(h, move b)
-        let .Some(idx) = rt_find_player_idx(b.sim, player_id) else {
-            return false
-        }
-        let ok: bool = if duration_ticks <= 0i32 {
-            combat.EffectMap.remove(mut b.sim.players[idx].effects, effect_id)
+        let ok: bool = if rt_bridge_uses_live_world(b) {
+            let eid: u64 = rt_resolve_player_entity_id(b, player_id)
+            world_mirror.player_exists(b.world_mirror.players, eid)
         } else {
-            combat.EffectMap.apply(mut b.sim.players[idx].effects, combat.ActiveEffect {
-                id: effect_id
-                amplifier
-                duration_ticks
-                ambient: false
-                show_particles: true
-            })
+            let .Some(idx) = rt_find_player_idx(b.sim, player_id) else {
+                return false
+            }
+            if duration_ticks <= 0i32 {
+                combat.EffectMap.remove(mut b.sim.players[idx].effects, effect_id)
+            } else {
+                combat.EffectMap.apply(mut b.sim.players[idx].effects, combat.ActiveEffect {
+                    id: effect_id
+                    amplifier
+                    duration_ticks
+                    ambient: false
+                    show_particles: true
+                })
+            }
         }
-        let ring: u64 = b.cmd_ring_addr
-        if ok && ring != 0u64 {
+        if ok && rt_bridge_has_cmd_ring(b) {
             let payload: [u8; 16] = [0u8; 16]
             wire.put_u32_le(mut payload, 0u64, player_id)
             wire.put_u16_le(mut payload, 4u64, effect_id)
             payload[6u64] = amplifier
             wire.put_i32_le(mut payload, 8u64, duration_ticks)
-            let _ok: bool = raw_cmd_push(ring, wire.CMD_EFFECT_SYNC, 0u16, payload)
+            let _ok: bool = rt_bridge_cmd_push(b, wire.CMD_EFFECT_SYNC, 0u16, payload)
         }
         ok
     }
     fn open_screen(player_id: u32, screen_id: u16, dim: i32, x: i32, y: i32, z: i32) -> bool {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
         defer std.hot.box_put<HostBridge>(h, move b)
-        let .Some(idx) = rt_find_player_idx(b.sim, player_id) else {
-            return false
-        }
-        b.sim.players[idx].open_screen = .Some((screen_id, dim, x, y, z))
-        b.sim.screens.push(marrow.ScreenEvent { player_id, screen_id, dim, x, y, z, opened: true })
-        b.out_flags = (b.out_flags & (~wire.OUT_GRAB_CURSOR)) | wire.OUT_UNGRAB_CURSOR
-        let ring: u64 = b.cmd_ring_addr
-        if ring != 0u64 {
-            let payload: [u8; 16] = [0u8; 16]
-            wire.put_u16_le(mut payload, 0u64, player_id.to_u16())
-            wire.put_u16_le(mut payload, 2u64, screen_id)
-            wire.put_i32_le(mut payload, 4u64, dim)
-            wire.put_u64_le(mut payload, 8u64, marrow.pack_block_pos(x, y, z))
-            let _ok: bool = raw_cmd_push(ring, wire.CMD_OPEN_SCREEN, 1u16, payload)
-        }
-        true
+        rtw_open_screen(mut b, player_id, screen_id, dim, x, y, z)
     }
     fn close_screen(player_id: u32) -> bool {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
         defer std.hot.box_put<HostBridge>(h, move b)
+        if rt_bridge_uses_live_world(b) {
+            let eid: u64 = rt_resolve_player_entity_id(b, player_id)
+            if !world_mirror.player_exists(b.world_mirror.players, eid) {
+                return false
+            }
+            if rt_bridge_has_cmd_ring(b) {
+                let payload: [u8; 16] = [0u8; 16]
+                wire.put_u16_le(mut payload, 0u64, player_id.to_u16())
+                wire.put_u16_le(mut payload, 2u64, 0u16)
+                let _ok: bool = rt_bridge_cmd_push(b, wire.CMD_OPEN_SCREEN, 0u16, payload)
+            }
+            return true
+        }
         let .Some(idx) = rt_find_player_idx(b.sim, player_id) else {
             return false
         }
@@ -829,12 +1714,11 @@ pub layer RuntimeWorld(h: u64): marrow.World needs { sys.SysC } {
         if prev is .Some((screen_id, dim, x, y, z)) {
             b.sim.players[idx].open_screen = .None
             b.sim.screens.push(marrow.ScreenEvent { player_id, screen_id, dim, x, y, z, opened: false })
-            let ring: u64 = b.cmd_ring_addr
-            if ring != 0u64 {
+            if rt_bridge_has_cmd_ring(b) {
                 let payload: [u8; 16] = [0u8; 16]
                 wire.put_u16_le(mut payload, 0u64, player_id.to_u16())
                 wire.put_u16_le(mut payload, 2u64, 0u16)
-                let _ok: bool = raw_cmd_push(ring, wire.CMD_OPEN_SCREEN, 0u16, payload)
+                let _ok: bool = rt_bridge_cmd_push(b, wire.CMD_OPEN_SCREEN, 0u16, payload)
             }
             true
         } else {
@@ -844,126 +1728,47 @@ pub layer RuntimeWorld(h: u64): marrow.World needs { sys.SysC } {
     fn entity_spawn(def_id: u32, dim: i32, pos: marrow.Vec3d, half_w: f32, height: f32, max_hp: f32) -> ai.EntityId {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
         defer std.hot.box_put<HostBridge>(h, move b)
-        let eid: ai.EntityId = ai.EntityWorld.spawn(mut b.sim.entities, def_id, dim, pos.x, pos.y, pos.z, half_w, height, max_hp)
-        let ring: u64 = b.cmd_ring_addr
-        if ring != 0u64 {
-            let payload: [u8; 40] = [0u8; 40]
-            wire.put_u32_le(mut payload, 0u64, def_id)
-            wire.put_i32_le(mut payload, 4u64, dim)
-            wire.put_u64_le(mut payload, 8u64, pos.x.to_bits())
-            wire.put_u64_le(mut payload, 16u64, pos.y.to_bits())
-            wire.put_u64_le(mut payload, 24u64, pos.z.to_bits())
-            wire.put_u64_le(mut payload, 32u64, eid.bits)
-            let _ok: bool = raw_cmd_push(ring, wire.CMD_ENTITY_SPAWN, 0u16, payload)
-        }
-        eid
+        rtw_spawn_entity(mut b, def_id, dim, pos, half_w, height, max_hp)
     }
     fn entity_despawn(id: ai.EntityId) -> bool {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
         defer std.hot.box_put<HostBridge>(h, move b)
-        let ok: bool = ai.EntityWorld.despawn(mut b.sim.entities, id)
-        let ring: u64 = b.cmd_ring_addr
-        if ok && ring != 0u64 {
+        let ok: bool = if rt_bridge_uses_live_world(b) {
+            world_mirror.remove_entity(mut b.world_mirror.entities, id.bits)
+        } else {
+            ai.EntityWorld.despawn(mut b.sim.entities, id)
+        }
+        if ok && rt_bridge_has_cmd_ring(b) {
             let payload: [u8; 8] = [0u8; 8]
             wire.put_u64_le(mut payload, 0u64, id.bits)
-            let _ok: bool = raw_cmd_push(ring, wire.CMD_ENTITY_DESPAWN, 0u16, payload)
+            let _ok: bool = rt_bridge_cmd_push(b, wire.CMD_ENTITY_DESPAWN, 0u16, payload)
         }
         ok
     }
     fn entity_query_box(dim: i32, min_p: marrow.Vec3d, max_p: marrow.Vec3d, mut out: [ai.EntityId]) -> u32 {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
         defer std.hot.box_put<HostBridge>(h, move b)
-        let cap: u64 = out.len()
-        if cap == 0u64 {
-            return 0u32
-        }
-        let lx: f64 = if min_p.x <= max_p.x { min_p.x } else { max_p.x }
-        let hx: f64 = if min_p.x <= max_p.x { max_p.x } else { min_p.x }
-        let ly: f64 = if min_p.y <= max_p.y { min_p.y } else { max_p.y }
-        let hy: f64 = if min_p.y <= max_p.y { max_p.y } else { min_p.y }
-        let lz: f64 = if min_p.z <= max_p.z { min_p.z } else { max_p.z }
-        let hz: f64 = if min_p.z <= max_p.z { max_p.z } else { min_p.z }
-        let n: u64 = b.sim.entities.gen.len()
-        let i: u64 = 0u64
-        let wi: u64 = 0u64
-        while i < n && wi < cap {
-            if b.sim.entities.alive[i] != 0u8 && b.sim.entities.dim[i] == dim {
-                let hw: f64 = b.sim.entities.half_w[i].to_f64()
-                let ht: f64 = b.sim.entities.height[i].to_f64()
-                let px: f64 = b.sim.entities.px[i]
-                let py: f64 = b.sim.entities.py[i]
-                let pz: f64 = b.sim.entities.pz[i]
-                if px + hw >= lx && px - hw <= hx && py + ht >= ly && py <= hy && pz + hw >= lz && pz - hw <= hz {
-                    out[wi] = ai.EntityId.from_parts(i.to_u32(), b.sim.entities.gen[i])
-                    wi += 1u64
-                }
-            }
-            i += 1u64
-        }
-        wi.to_u32()
+        rtw_entity_query_box(b, dim, min_p, max_p, mut out)
     }
     fn item_drop(dim: i32, pos: marrow.Vec3d, stack: resource.ResourceStack) -> ai.EntityId {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
         defer std.hot.box_put<HostBridge>(h, move b)
-        let eid: ai.EntityId = ai.EntityWorld.spawn(
-            mut b.sim.entities,
-            RT_ENTITY_DROPPED_ITEM,
-            dim,
-            pos.x,
-            pos.y,
-            pos.z,
-            0.125f32,
-            0.25f32,
-            5.0f32,
-        )
-        b.sim.dropped_items.push(marrow.DroppedItem { entity_id: eid, dim, pos, stack })
-        let ring: u64 = b.cmd_ring_addr
-        if ring != 0u64 {
-            let payload: [u8; 32] = [0u8; 32]
-            wire.put_u16_le(mut payload, 0u64, dim.to_u16())
-            wire.put_u16_le(mut payload, 2u64, 1u16)
-            wire.put_u32_le(mut payload, 4u64, 0u32)
-            wire.put_u64_le(mut payload, 8u64, marrow.pack_block_pos(std.f64.floor(pos.x).to_i32(), std.f64.floor(pos.y).to_i32(), std.f64.floor(pos.z).to_i32()))
-            wire.put_u64_le(mut payload, 16u64, stack.key.bits)
-            wire.put_u64_le(mut payload, 24u64, stack.amount.to_u64())
-            let _ok: bool = raw_cmd_push(ring, wire.CMD_DROP_ITEMS, 0u16, payload)
-        }
-        eid
+        rtw_drop_item(mut b, dim, pos, stack)
     }
     fn save_blob(key: u64, data: [u8]) -> bool {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
         defer std.hot.box_put<HostBridge>(h, move b)
-        let copy: Vec<u8> = rt_copy_slice_to_vec(data)
-        b.sim.save_blobs.insert(key, move copy)
-        true
+        rtw_save_blob(mut b, key, data)
     }
     fn load_blob(key: u64, mut out: [u8]) -> i64 {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
         defer std.hot.box_put<HostBridge>(h, move b)
-        if b.sim.save_blobs.get_view(key) is .Some(data) {
-            let total: i64 = data.len().to_i64()
-            let _: u64 = rt_copy_bytes_into(data.view_of(), mut out)
-            total
-        } else {
-            -1i64
-        }
+        rtw_load_blob(b, key, mut out)
     }
     fn play_sound(sound_hash: u64, voice_id: u64, dim: i32, pos: marrow.Vec3d, volume: f32, pitch: f32, flags: u16) {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
         defer std.hot.box_put<HostBridge>(h, move b)
-        b.sim.sounds.push(marrow.SoundEvent { sound_hash, voice_id, dim, pos, volume, pitch, flags })
-        let ring: u64 = b.cmd_ring_addr
-        if ring != 0u64 {
-            let payload: [u8; 32] = [0u8; 32]
-            wire.put_u64_le(mut payload, 0u64, sound_hash)
-            wire.put_u64_le(mut payload, 8u64, voice_id)
-            wire.put_u32_le(mut payload, 16u64, pos.x.to_f32().to_bits())
-            wire.put_u32_le(mut payload, 20u64, pos.y.to_f32().to_bits())
-            wire.put_u32_le(mut payload, 24u64, pos.z.to_f32().to_bits())
-            wire.put_u16_le(mut payload, 28u64, rt_q8_u16(volume))
-            wire.put_u16_le(mut payload, 30u64, rt_q8_u16(pitch))
-            let _ok: bool = raw_cmd_push(ring, wire.CMD_SOUND, flags, payload)
-        }
+        rtw_play_sound(mut b, sound_hash, voice_id, dim, pos, volume, pitch, flags)
     }
     fn spawn_particle(
         particle_hash: u64,
@@ -976,9 +1781,10 @@ pub layer RuntimeWorld(h: u64): marrow.World needs { sys.SysC } {
     ) {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
         defer std.hot.box_put<HostBridge>(h, move b)
-        b.sim.particles.push(marrow.ParticleEvent { particle_hash, dim, pos, vel, count, spread, rgba })
-        let ring: u64 = b.cmd_ring_addr
-        if ring != 0u64 && count > 0u16 {
+        if !rt_bridge_uses_live_world(b) {
+            b.sim.particles.push(marrow.ParticleEvent { particle_hash, dim, pos, vel, count, spread, rgba })
+        }
+        if rt_bridge_has_cmd_ring(b) && count > 0u16 {
             let payload: [u8; 24] = [0u8; 24]
             wire.put_u32_le(mut payload, 0u64, particle_hash.to_u32())
             wire.put_u32_le(mut payload, 4u64, count.to_u32())
@@ -986,8 +1792,246 @@ pub layer RuntimeWorld(h: u64): marrow.World needs { sys.SysC } {
             wire.put_u32_le(mut payload, 12u64, pos.y.to_f32().to_bits())
             wire.put_u32_le(mut payload, 16u64, pos.z.to_f32().to_bits())
             wire.put_u32_le(mut payload, 20u64, rgba)
-            let _ok: bool = raw_cmd_push(ring, wire.CMD_PARTICLE_BATCH, dim.to_u16(), payload)
+            let _ok: bool = rt_bridge_cmd_push(b, wire.CMD_PARTICLE_BATCH, dim.to_u16(), payload)
         }
+    }
+}
+
+/// Live capability-split implementation of `marrow.WorldRead` (`SVC_WORLD_READ`, 11 methods).
+pub layer RuntimeWorldRead(h: u64): marrow.WorldRead needs { sys.SysC } {
+    fn get_block(dim: i32, x: i32, y: i32, z: i32) -> u32 {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        rtw_get_block(b, dim, x, y, z)
+    }
+    fn is_loaded(dim: i32, cx: i32, cz: i32) -> bool {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        rtw_is_loaded(b, dim, cx, cz)
+    }
+    fn raycast(dim: i32, origin: marrow.Vec3d, dir: marrow.Vec3d, max_dist: f32) -> Option<marrow.BlockHit> {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        rtw_raycast(b, dim, origin, dir, max_dist)
+    }
+    fn light_at(dim: i32, x: i32, y: i32, z: i32) -> (u8, u8) {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        rtw_light_at(b, dim, x, y, z)
+    }
+    fn sees_sky(dim: i32, x: i32, y: i32, z: i32) -> bool {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        rtw_sees_sky(b, dim, x, y, z)
+    }
+    fn biome_at(dim: i32, x: i32, y: i32, z: i32) -> u32 {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        rtw_biome_at(b, dim, x, y, z)
+    }
+    fn redstone_get(dim: i32, x: i32, y: i32, z: i32) -> u8 {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        rtw_redstone_get(b, dim, x, y, z)
+    }
+    fn entity_query_box(dim: i32, min_p: marrow.Vec3d, max_p: marrow.Vec3d, mut out: [ai.EntityId]) -> u32 {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        rtw_entity_query_box(b, dim, min_p, max_p, mut out)
+    }
+    fn player_list(mut out: [u32]) -> u32 {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        rtw_player_list(b, mut out)
+    }
+    fn player_slot_get(player_id: u32, slot: u16) -> marrow.StackHandle {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        rtw_player_slot_get(b, player_id, slot)
+    }
+    fn port_slot_get(dim: i32, x: i32, y: i32, z: i32, face: u8, slot: u16) -> marrow.StackHandle {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        rtw_port_slot_get(b, dim, x, y, z, face, slot)
+    }
+}
+
+/// Live capability-split implementation of `marrow.WorldWrite` (`SVC_WORLD_WRITE`, 11 methods).
+pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
+    fn set_block(dim: i32, x: i32, y: i32, z: i32, state_id: u32) {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        rtw_set_block(mut b, dim, x, y, z, state_id)
+    }
+    fn fill_box(dim: i32, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, state_id: u32) {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        rtw_fill_box(mut b, dim, x0, y0, z0, x1, y1, z1, state_id)
+    }
+    fn spawn_entity(def_id: u32, dim: i32, pos: marrow.Vec3d, half_w: f32, height: f32, max_hp: f32) -> ai.EntityId {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        rtw_spawn_entity(mut b, def_id, dim, pos, half_w, height, max_hp)
+    }
+    fn apply_damage(target: ai.EntityId, damage_type: u64, amount: f32, attacker: ai.EntityId) -> marrow.DamageEvent {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        let safe_in: f32 = if std.f32.is_finite(amount) && amount > 0.0f32 { amount } else { 0.0f32 }
+        if rt_bridge_uses_live_world(b) {
+            let exists: bool = target.bits != 0u64
+                && (world_mirror.get_entity(b.world_mirror.entities, target.bits).is_some()
+                    || world_mirror.player_exists(b.world_mirror.players, target.bits))
+            if !exists || safe_in <= 0.0f32 {
+                return marrow.DamageEvent {
+                    target: ai.ENTITY_NULL
+                    attacker
+                    damage_type
+                    amount: safe_in
+                    mitigated: 0.0f32
+                    final_damage: 0.0f32
+                    cancelled: true
+                }
+            }
+            if rt_bridge_has_cmd_ring(b) {
+                let payload: [u8; 24] = [0u8; 24]
+                wire.put_u32_le(mut payload, 0u64, (target.bits & 0xFFFF_FFFFu64).to_u32())
+                wire.put_u32_le(mut payload, 4u64, safe_in.to_bits())
+                wire.put_u64_le(mut payload, 8u64, damage_type)
+                wire.put_u64_le(mut payload, 16u64, attacker.bits)
+                let _ok: bool = rt_bridge_cmd_push(b, wire.CMD_APPLY_DAMAGE, 0u16, payload)
+            }
+            return marrow.DamageEvent {
+                target
+                attacker
+                damage_type
+                amount: safe_in
+                mitigated: 0.0f32
+                final_damage: safe_in
+                cancelled: false
+            }
+        }
+        if ai.EntityWorld.index_of(b.sim.entities, target).is_none() || safe_in <= 0.0f32 {
+            return marrow.DamageEvent {
+                target: ai.ENTITY_NULL
+                attacker
+                damage_type
+                amount: safe_in
+                mitigated: 0.0f32
+                final_damage: 0.0f32
+                cancelled: true
+            }
+        }
+        let dealt: f32 = ai.EntityWorld.damage(mut b.sim.entities, target, safe_in)
+        if rt_bridge_has_cmd_ring(b) && dealt > 0.0f32 {
+            let payload: [u8; 24] = [0u8; 24]
+            wire.put_u32_le(mut payload, 0u64, (target.bits & 0xFFFF_FFFFu64).to_u32())
+            wire.put_u32_le(mut payload, 4u64, dealt.to_bits())
+            wire.put_u64_le(mut payload, 8u64, damage_type)
+            wire.put_u64_le(mut payload, 16u64, attacker.bits)
+            let _ok: bool = rt_bridge_cmd_push(b, wire.CMD_APPLY_DAMAGE, 0u16, payload)
+        }
+        marrow.DamageEvent {
+            target
+            attacker
+            damage_type
+            amount: safe_in
+            mitigated: if safe_in > dealt { safe_in - dealt } else { 0.0f32 }
+            final_damage: dealt
+            cancelled: dealt <= 0.0f32
+        }
+    }
+    fn play_sound(sound_hash: u64, voice_id: u64, dim: i32, pos: marrow.Vec3d, volume: f32, pitch: f32, flags: u16) {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        rtw_play_sound(mut b, sound_hash, voice_id, dim, pos, volume, pitch, flags)
+    }
+    fn set_player_slot(player_id: u32, slot: u16, stack: marrow.StackHandle) -> bool {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        rtw_set_player_slot(mut b, player_id, slot, stack)
+    }
+    fn set_carried(player_id: u32, stack: marrow.StackHandle) -> bool {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        rtw_set_carried(mut b, player_id, stack)
+    }
+    fn drop_item(dim: i32, pos: marrow.Vec3d, stack: resource.ResourceStack) -> ai.EntityId {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        rtw_drop_item(mut b, dim, pos, stack)
+    }
+    fn storage_transfer(
+        dim: i32,
+        x: i32,
+        y: i32,
+        z: i32,
+        face: u8,
+        key: resource.ResourceKey,
+        signed_delta: i64,
+        simulate: bool,
+    ) -> marrow.TransferResult {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        rtw_storage_transfer(mut b, dim, x, y, z, face, key, signed_delta, simulate)
+    }
+    fn mark_section_dirty(dim: i32, sx: i32, sy: i32, sz: i32) {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        if !rt_bridge_uses_live_world(b) {
+            b.sim.dirty_chunks.push((dim, sx * 16i32, sy * 16i32, sz * 16i32))
+        }
+        if rt_bridge_has_cmd_ring(b) {
+            let payload: [u8; 12] = [0u8; 12]
+            wire.put_i32_le(mut payload, 0u64, sx)
+            wire.put_i32_le(mut payload, 4u64, sy)
+            wire.put_i32_le(mut payload, 8u64, sz)
+            let _ok: bool = rt_bridge_cmd_push(b, wire.CMD_MARK_SECTION_DIRTY, dim.to_u16(), payload)
+        }
+    }
+    fn open_screen(player_id: u32, screen_id: u16, dim: i32, x: i32, y: i32, z: i32) -> bool {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        rtw_open_screen(mut b, player_id, screen_id, dim, x, y, z)
+    }
+}
+
+/// Live capability-split implementation of `marrow.Save` (`SVC_SAVE`, 5 methods).
+///
+/// Writes and reads opaque per-mod blobs directly against `WorldSaveBlobs` and
+/// `save.DirtySaveTracker` when live world backing is active, so `rt_save_world_blobs`
+/// flushes them atomically into `<world_dir>/data/marrow/<mod_id>.msav`.
+pub layer RuntimeSave(h: u64): marrow.Save {
+    fn save_blob(key: u64, data: [u8]) -> bool {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        rtw_save_blob(mut b, key, data)
+    }
+    fn load_blob(key: u64, mut out: [u8]) -> i64 {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        rtw_load_blob(b, key, mut out)
+    }
+    fn mark_dirty() {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        if rt_bridge_uses_live_world(b) {
+            if rt_resolve_active_save_slot(b) is .Some((slot, mod_id)) {
+                let _ok: bool = rt_save_mark_dirty_store(mut b.save_blobs, mut b.dirty_saves, slot, mod_id)
+            }
+        }
+    }
+    fn cfg_get(key: str, fallback: str) -> str {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        match b.config.lookup(key) {
+            .Some(v) => v,
+            .None => fallback.clone(),
+        }
+    }
+    fn cfg_set(key: str, val: str) {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        b.config.insert(key.clone(), val.clone())
     }
 }
 

@@ -1,0 +1,731 @@
+namespace runtime
+
+// Regression tests for:
+// 1. Canonical 192-byte DualRingHeader SPSC ring ABI matching DualSpscRing.java byte-for-byte.
+// 2. Dual-domain client/server event draining, command routing, and structured diag records.
+// 3. Strict legacy 256-byte fallback gating (only when 0x3D0..0x3E8 are all 0).
+// 4. V2 player-scoped inventory bridge commands and world_mirror.players sync.
+// 5. RuntimeWorld, RuntimeWorldRead, RuntimeWorldWrite, and RuntimeSave wired to
+//    world_mirror and core.save_blobs + core.dirty_saves (.msav round-trip), with b.sim
+//    isolated strictly to explicit offline fallback.
+
+priv fn rt_alloc_dual_ring(cap: u64) -> u64 needs { sys.SysC, RtC } {
+    let total: u64 = dual_ring_total_bytes(cap)
+    assert total == wire.RING_HEADER_BYTES + cap
+    let addr: u64 = RtC.mrt_alloc_zero(total)
+    assert addr != 0u64
+    assert dual_ring_init(addr, cap)
+    addr
+}
+
+priv fn rt_make_dual_frame(
+    ce: u64,
+    se: u64,
+    cc: u64,
+    sc: u64,
+    dg: u64,
+) -> u64 needs { sys.SysC, RtC } {
+    let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+    assert f_addr != 0u64
+    let f: wire.HostFrame = zero_host_frame()
+    wire.host_frame_init(mut f.bytes, wire.MC_26_1_2, wire.HOST_FLAG_HEADLESS | wire.HOST_FLAG_AGENT)
+    // Match DualSpscRing.DualDomainRings.bindToHostFrame aliasing of 0x068 / 0x070.
+    wire.put_u64_le(mut f.bytes, wire.HF_EVENT_RING_ADDR, ce)
+    wire.put_u64_le(mut f.bytes, wire.HF_CMD_RING_ADDR, cc)
+    wire.put_u64_le(mut f.bytes, wire.HF_CLIENT_EVENT_RING_ADDR, ce)
+    wire.put_u64_le(mut f.bytes, wire.HF_SERVER_EVENT_RING_ADDR, se)
+    wire.put_u64_le(mut f.bytes, wire.HF_CLIENT_CMD_RING_ADDR, cc)
+    wire.put_u64_le(mut f.bytes, wire.HF_SERVER_CMD_RING_ADDR, sc)
+    wire.put_u64_le(mut f.bytes, wire.HF_DIAG_RING_ADDR, dg)
+    sys.SysC.msys_mem_write(f_addr, f.bytes)
+    f_addr
+}
+
+priv fn rt_test_temp_dir(tag: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let ts: u64 = std.sys.Clock.now()
+    let dir: str = path_join(std.sys.temp_dir(), "marrow-rt-rings-${tag}-${ts}")
+    let _mk: bool = try {
+        std.sys.Fs.make_dir_all(dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    dir
+}
+
+test "dual_ring header offsets match DualSpscRing and reject invalid capacities" {
+    assert wire.RING_OFF_HEAD == 0x00u64
+    assert wire.RING_OFF_TAIL == 0x40u64
+    assert wire.RING_OFF_CAP == 0x80u64
+    assert wire.RING_OFF_DROPPED == 0x88u64
+    assert wire.RING_HEADER_BYTES == 0xC0u64
+    assert wire.RING_HEADER_BYTES == 192u64
+    assert wire.HF_CLIENT_EVENT_RING_ADDR == 0x3D0u64
+    assert wire.HF_SERVER_EVENT_RING_ADDR == 0x3D8u64
+    assert wire.HF_CLIENT_CMD_RING_ADDR == 0x3E0u64
+    assert wire.HF_SERVER_CMD_RING_ADDR == 0x3E8u64
+    assert wire.HF_DIAG_RING_ADDR == 0x3F0u64
+
+    assert !dual_ring_is_valid_cap(0u64)
+    assert !dual_ring_is_valid_cap(4u64)
+    assert !dual_ring_is_valid_cap(12u64)
+    assert !dual_ring_is_valid_cap(65280u64)
+    assert !dual_ring_is_valid_cap(DUAL_RING_MAX_CAP << 1u64)
+    assert dual_ring_is_valid_cap(8u64)
+    assert dual_ring_is_valid_cap(16u64)
+    assert dual_ring_is_valid_cap(65536u64)
+    assert dual_ring_is_valid_cap(DUAL_RING_MAX_CAP)
+
+    provide { sys.SysC, RtC } {
+        assert !dual_ring_init(0u64, 64u64)
+        let r: u64 = rt_alloc_dual_ring(64u64)
+        defer RtC.mrt_free(r)
+        assert !dual_ring_init(r, 100u64)
+        assert dual_ring_head(r) == 0u64
+        assert dual_ring_tail(r) == 0u64
+        assert dual_ring_cap(r) == 64u64
+        assert dual_ring_dropped(r) == 0u64
+        assert dual_ring_peek_len(r) == DUAL_RING_EMPTY
+    }
+}
+
+test "dual_ring seamless wraparound splits prefix and payload without wrap marker" {
+    provide { sys.SysC, RtC } {
+        // Test every split alignment of the 4-byte LE prefix: cap - 1, cap - 2, cap - 3.
+        let r: u64 = rt_alloc_dual_ring(16u64)
+        defer RtC.mrt_free(r)
+
+        // Advance head and tail to 15 (cap - 1) using two small records:
+        // record 0: 4 + 3 = 7 bytes; record 1: 4 + 4 = 8 bytes -> total 15.
+        assert dual_ring_push(r, "abc")
+        assert dual_ring_head(r) == 7u64
+        // Verify exact byte layout at 0xC0: [3, 0, 0, 0, 'a', 'b', 'c'].
+        assert raw_read_u32(r + 0xC0u64) == 3u32
+        let out: [u8; 32] = [0u8; 32]
+        assert dual_ring_peek_len(r) == 3i64
+        assert dual_ring_pop(r, mut out) == 3i64
+        assert bytes_to_str(out[0u64..3u64]) == "abc"
+        assert dual_ring_tail(r) == 7u64
+
+        assert dual_ring_push(r, "wxyz")
+        assert dual_ring_pop(r, mut out) == 4i64
+        assert dual_ring_head(r) == 15u64
+        assert dual_ring_tail(r) == 15u64
+
+        // Push 5-byte payload starting at pos 15: prefix byte 0 at 15, bytes 1..3 at 0..2,
+        // payload at 3..7.
+        assert dual_ring_push(r, "HELLO")
+        assert dual_ring_head(r) == 24u64
+        let raw_b: [u8; 16] = [0u8; 16]
+        sys.SysC.msys_mem_copy(r + 0xC0u64, mut raw_b)
+        assert raw_b[15u64] == 5u8
+        assert raw_b[0u64] == 0u8 && raw_b[1u64] == 0u8 && raw_b[2u64] == 0u8
+        assert raw_b[3u64] == 'H' && raw_b[7u64] == 'O'
+        assert dual_ring_pop(r, mut out) == 5i64
+        assert bytes_to_str(out[0u64..5u64]) == "HELLO"
+        assert dual_ring_tail(r) == 24u64
+
+        // Push empty (0-byte) record across cap - 2 boundary: tail/head at 24 (pos 8),
+        // push 4 + 2 = 6 -> 30 (pos 14 = cap - 2), pop, then push 0-byte record (4 B).
+        assert dual_ring_push(r, "hi")
+        assert dual_ring_pop(r, mut out) == 2i64
+        assert dual_ring_head(r) == 30u64
+        let empty: [u8; 0] = []
+        assert dual_ring_push(r, empty)
+        assert dual_ring_head(r) == 34u64
+        assert dual_ring_pop(r, mut out) == 0i64
+        assert dual_ring_tail(r) == 34u64
+
+        // Split payload across cap boundary starting at pos 11 (cap - 5):
+        // head/tail 34 (pos 2) -> push 4 + 5 = 9 -> 43 (pos 11), pop, push 6-byte payload.
+        assert dual_ring_push(r, "12345")
+        assert dual_ring_pop(r, mut out) == 5i64
+        assert dual_ring_head(r) == 43u64
+        assert dual_ring_push(r, "ABCDEF")
+        assert dual_ring_head(r) == 53u64
+        // Truncated pop into 2-byte buffer still returns 6 and advances tail to 53.
+        let small: [u8; 2] = [0u8; 2]
+        assert dual_ring_pop(r, mut small) == 6i64
+        assert small[0u64] == 'A' && small[1u64] == 'B'
+        assert dual_ring_tail(r) == 53u64
+
+        // Exact split prefix at cap - 3 (pos 13): advance by 4 + 4 = 8 (pos 5 -> wait,
+        // pos 5 to 13 is +8 = 4-byte prefix + 4-byte payload).
+        assert dual_ring_push(r, "pqrs")
+        assert dual_ring_pop(r, mut out) == 4i64
+        assert (dual_ring_head(r) & 15u64) == 13u64
+        assert dual_ring_push(r, "Z9")
+        assert dual_ring_pop(r, mut out) == 2i64
+        assert bytes_to_str(out[0u64..2u64]) == "Z9"
+        assert dual_ring_dropped(r) == 0u64
+    }
+}
+
+test "dual_ring u64 cursor wraparound, backpressure, drop counter, and corruption guard" {
+    provide { sys.SysC, RtC } {
+        let r: u64 = rt_alloc_dual_ring(16u64)
+        defer RtC.mrt_free(r)
+
+        // Exact fill: 4 + 12 = 16 bytes fills entire ring cleanly.
+        assert dual_ring_push(r, "0123456789ab")
+        assert dual_ring_dropped(r) == 0u64
+        // Even a 0-byte record (4 B total) fails when full and increments DROPPED@0x88.
+        let empty: [u8; 0] = []
+        assert !dual_ring_push(r, empty)
+        assert dual_ring_dropped(r) == 1u64
+        assert dual_ring_head(r) == 16u64
+        // Oversized record (4 + 13 = 17 > 16) also increments DROPPED@0x88.
+        let out: [u8; 32] = [0u8; 32]
+        assert dual_ring_pop(r, mut out) == 12i64
+        assert bytes_to_str(out[0u64..12u64]) == "0123456789ab"
+        assert !dual_ring_push(r, "0123456789abc")
+        assert dual_ring_dropped(r) == 2u64
+        assert dual_ring_head(r) == 16u64 && dual_ring_tail(r) == 16u64
+
+        // Place monotonic cursors 2 bytes before u64::MAX and wrap cleanly across 0.
+        let near_max: u64 = std.u64.MAX - 1u64
+        raw_write_u64(r + wire.RING_OFF_HEAD, near_max)
+        raw_write_u64(r + wire.RING_OFF_TAIL, near_max)
+        assert dual_ring_push(r, "wrap!")
+        assert dual_ring_head(r) == 7u64
+        assert dual_ring_pop(r, mut out) == 5i64
+        assert bytes_to_str(out[0u64..5u64]) == "wrap!"
+        assert dual_ring_tail(r) == 7u64
+
+        // Corrupt cursors (avail > cap) fail closed without advancing tail or pushing.
+        raw_write_u64(r + wire.RING_OFF_HEAD, 100u64)
+        raw_write_u64(r + wire.RING_OFF_TAIL, 0u64)
+        assert dual_ring_peek_len(r) == DUAL_RING_CORRUPT
+        assert dual_ring_pop(r, mut out) == DUAL_RING_CORRUPT
+        assert dual_ring_tail(r) == 0u64
+        let d_before: u64 = dual_ring_dropped(r)
+        assert !dual_ring_push(r, "x")
+        assert dual_ring_dropped(r) == d_before + 1u64
+
+        // Corrupt avail < 4 prefix bytes.
+        raw_write_u64(r + wire.RING_OFF_HEAD, 2u64)
+        assert dual_ring_peek_len(r) == DUAL_RING_CORRUPT
+
+        // Corrupt record length exceeding available bytes.
+        raw_write_u64(r + wire.RING_OFF_HEAD, 8u64)
+        raw_write_u32(r + wire.RING_HEADER_BYTES, 99u32)
+        assert dual_ring_peek_len(r) == DUAL_RING_CORRUPT
+        assert dual_ring_pop(r, mut out) == DUAL_RING_CORRUPT
+        assert dual_ring_tail(r) == 0u64
+
+        // Corrupt header capacity returns false without incrementing dropped.
+        raw_write_u64(r + wire.RING_OFF_CAP, 0u64)
+        let d2: u64 = dual_ring_dropped(r)
+        assert !dual_ring_push(r, "x")
+        assert dual_ring_dropped(r) == d2
+        assert dual_ring_peek_len(r) == DUAL_RING_CORRUPT
+    }
+}
+
+test "dual_ring CAP=65536 is never misread as r or overwritten past 65536 bytes" {
+    provide { sys.SysC, RtC } {
+        let cap: u64 = 65536u64
+        let ce: u64 = rt_alloc_dual_ring(cap)
+        let se: u64 = rt_alloc_dual_ring(cap)
+        let cc: u64 = rt_alloc_dual_ring(cap)
+        let sc: u64 = rt_alloc_dual_ring(cap)
+        let dg: u64 = rt_alloc_dual_ring(16384u64)
+        defer RtC.mrt_free(ce)
+        defer RtC.mrt_free(se)
+        defer RtC.mrt_free(cc)
+        defer RtC.mrt_free(sc)
+        defer RtC.mrt_free(dg)
+
+        let f_addr: u64 = rt_make_dual_frame(ce, se, cc, sc, dg)
+        defer RtC.mrt_free(f_addr)
+        let frame: wire.HostFrame = zero_host_frame()
+        sys.SysC.msys_mem_copy(f_addr, mut frame.bytes)
+
+        // Confirm raw 0x80 holds CAP = 65536 (which legacy RING_READ_OFF previously misread as r).
+        assert raw_read_u64(ce + wire.RING_READ_OFF) == 65536u64
+        assert raw_read_u64(cc + wire.RING_READ_OFF) == 65536u64
+
+        // Push and pop 4,000 events (4,000 * 20 B = 80,000 B > 65,536 B) across the cap wrap.
+        let i: i32 = 0i32
+        while i < 4000i32 {
+            assert dual_ring_event_push(ce, wire.EventRecord {
+                kind: wire.EV_KEY,
+                mods: 0u16,
+                a: i & 255i32,
+                b: 1i32,
+                c: i.to_u32(),
+            })
+            let .Some((is_srv, ev)) = rt_event_pop_any_frame(frame.bytes) else {
+                assert false
+                return
+            }
+            assert !is_srv
+            assert ev.kind == wire.EV_KEY && ev.a == (i & 255i32) && ev.c == i.to_u32()
+            i += 1i32
+        }
+        assert dual_ring_head(ce) == 80000u64
+        assert dual_ring_tail(ce) == 80000u64
+        assert raw_read_u64(ce + wire.RING_OFF_CAP) == 65536u64
+        assert dual_ring_dropped(ce) == 0u64
+
+        // First command push onto CAP=65536 ring succeeds (previously failed with 65536 >= 65280).
+        let empty: [u8; 0] = []
+        assert rt_cmd_push_frame(frame.bytes, false, wire.CMD_CURSOR, 1u16, empty)
+        assert raw_read_u64(cc + wire.RING_OFF_CAP) == 65536u64
+        assert dual_ring_dropped(cc) == 0u64
+        let out: [u8; 16] = [0u8; 16]
+        let .Some((op, fl, plen)) = dual_ring_cmd_pop(cc, mut out) else {
+            assert false
+            return
+        }
+        assert op == wire.CMD_CURSOR && fl == 1u16 && plen == 0u32
+    }
+}
+
+test "dual_domain event draining reads both client and server rings and gates legacy fallback" {
+    provide { sys.SysC, RtC } {
+        let ce: u64 = rt_alloc_dual_ring(1024u64)
+        let se: u64 = rt_alloc_dual_ring(1024u64)
+        let cc: u64 = rt_alloc_dual_ring(1024u64)
+        let sc: u64 = rt_alloc_dual_ring(1024u64)
+        let dg: u64 = rt_alloc_dual_ring(1024u64)
+        defer RtC.mrt_free(ce)
+        defer RtC.mrt_free(se)
+        defer RtC.mrt_free(cc)
+        defer RtC.mrt_free(sc)
+        defer RtC.mrt_free(dg)
+
+        let f_addr: u64 = rt_make_dual_frame(ce, se, cc, sc, dg)
+        defer RtC.mrt_free(f_addr)
+        let core: RuntimeCore = RuntimeCore.new()
+        sys.SysC.msys_mem_copy(f_addr, mut core.frame.bytes)
+
+        // Push client key, char, mouse click, and IEEE-754 f32 scroll (+1.5).
+        assert dual_ring_event_push(ce, wire.EventRecord { kind: wire.EV_KEY, mods: 0u16, a: 66i32, b: 1i32, c: 0u32 })
+        assert dual_ring_event_push(ce, wire.EventRecord { kind: wire.EV_CHAR, mods: 0u16, a: 0x41i32, b: 0i32, c: 0u32 })
+        assert dual_ring_event_push(ce, wire.EventRecord { kind: wire.EV_MOUSE_BTN, mods: 0u16, a: 0i32, b: 1i32, c: 0u32 })
+        let dy_bits: [u8; 4] = [0u8; 4]
+        wire.put_f32_le(mut dy_bits, 0u64, 1.5f32)
+        assert dual_ring_event_push(ce, wire.EventRecord {
+            kind: wire.EV_SCROLL,
+            mods: 0u16,
+            a: 0i32,
+            b: wire.get_i32_le(dy_bits, 0u64),
+            c: 0u32,
+        })
+        // Push server block break + interact events.
+        assert dual_ring_event_push(se, wire.EventRecord { kind: wire.EV_BLOCK_BREAK, mods: 0u16, a: 10i32, b: 20i32, c: 42u32 })
+        assert dual_ring_event_push(se, wire.EventRecord { kind: wire.EV_BLOCK_INTERACT, mods: 1u16, a: 30i32, b: 40i32, c: 7u32 })
+
+        let drained: u32 = rt_drain_events_from_frame(mut core)
+        assert drained == 6u32
+        assert bitmap_get(core.keys_down, 66u32)
+        assert bitmap_get(core.keys_tapped_tick, 66u32)
+        assert core.typed_chars.len() == 1u64 && core.typed_chars[0u64] == 0x41u32
+        assert core.mouse_clicked
+        assert core.scroll_y == 1.5f32
+        assert core.pending_server_events.len() == 2u64
+        assert core.pending_server_events[0u64].kind == wire.EV_BLOCK_BREAK
+        assert core.pending_server_events[0u64].c == 42u32
+        assert core.pending_server_events[1u64].kind == wire.EV_BLOCK_INTERACT
+        assert core.pending_server_events[1u64].c == 7u32
+
+        // Corrupt client ring emits structured CLIENT_EVENT_RING_CORRUPT diag to 0x3F0.
+        raw_write_u64(ce + wire.RING_OFF_HEAD, dual_ring_tail(ce) + 5000u64)
+        assert rt_drain_events_from_frame(mut core) == 0u32
+        let dbuf: [u8; 256] = [0u8; 256]
+        let dlen: i64 = dual_ring_pop(dg, mut dbuf)
+        assert dlen >= 8i64
+        assert dbuf[0u64] == DIAG_SEV_ERROR && dbuf[1u64] == 0u8
+        assert wire.get_u16_le(dbuf, 2u64) == 0xFFFFu16
+        let clen: u64 = wire.get_u16_le(dbuf, 4u64).to_u64()
+        let mlen: u64 = wire.get_u16_le(dbuf, 6u64).to_u64()
+        assert 8u64 + clen + mlen == dlen.to_u64()
+        assert bytes_to_str(dbuf[8u64..8u64 + clen]) == "CLIENT_EVENT_RING_CORRUPT"
+
+        // Legacy fallback: ONLY when 0x3D0..0x3E8 are all 0 and 0x068 is non-zero.
+        let leg_ev: u64 = RtC.mrt_alloc_zero(wire.EVENT_RING_BYTES)
+        defer RtC.mrt_free(leg_ev)
+        let rec: [u8; 16] = [0u8; 16]
+        wire.put_u16_le(mut rec, 0u64, wire.EV_KEY)
+        wire.put_i32_le(mut rec, 4u64, 70i32)
+        wire.put_i32_le(mut rec, 8u64, 1i32)
+        sys.SysC.msys_mem_write(leg_ev + wire.RING_DATA_OFF, rec)
+        raw_write_u64(leg_ev + wire.RING_WRITE_OFF, 1u64)
+
+        // Setting even HF_SERVER_CMD_RING_ADDR (0x3E8) alone disables legacy fallback.
+        let mixed_frame: wire.HostFrame = zero_host_frame()
+        wire.put_u64_le(mut mixed_frame.bytes, wire.HF_EVENT_RING_ADDR, leg_ev)
+        wire.put_u64_le(mut mixed_frame.bytes, wire.HF_SERVER_CMD_RING_ADDR, sc)
+        assert frame_has_dual_rings(mixed_frame.bytes)
+        assert rt_event_pop_client_frame(mixed_frame.bytes) is .None
+        assert raw_read_u64(leg_ev + wire.RING_READ_OFF) == 0u64
+
+        // Clearing all 4 v2 pointers enables legacy 256-byte fallback.
+        wire.put_u64_le(mut mixed_frame.bytes, wire.HF_SERVER_CMD_RING_ADDR, 0u64)
+        assert !frame_has_dual_rings(mixed_frame.bytes)
+        let .Some(lev) = rt_event_pop_client_frame(mixed_frame.bytes) else {
+            assert false
+            return
+        }
+        assert lev.kind == wire.EV_KEY && lev.a == 70i32
+        assert raw_read_u64(leg_ev + wire.RING_READ_OFF) == 1u64
+    }
+}
+
+test "dual_domain command routing separates client, server, and shared opcodes and diag" {
+    provide { sys.SysC, RtC } {
+        let ce: u64 = rt_alloc_dual_ring(1024u64)
+        let se: u64 = rt_alloc_dual_ring(1024u64)
+        let cc: u64 = rt_alloc_dual_ring(4096u64)
+        let sc: u64 = rt_alloc_dual_ring(4096u64)
+        let dg: u64 = rt_alloc_dual_ring(1024u64)
+        defer RtC.mrt_free(ce)
+        defer RtC.mrt_free(se)
+        defer RtC.mrt_free(cc)
+        defer RtC.mrt_free(sc)
+        defer RtC.mrt_free(dg)
+
+        let f_addr: u64 = rt_make_dual_frame(ce, se, cc, sc, dg)
+        defer RtC.mrt_free(f_addr)
+        let frame: wire.HostFrame = zero_host_frame()
+        sys.SysC.msys_mem_copy(f_addr, mut frame.bytes)
+
+        let client_ops: [u16; 6] = [
+            wire.CMD_CURSOR,
+            wire.CMD_SOUND,
+            wire.CMD_PLAY_SOUND_OGG,
+            wire.CMD_DIRTY_CHUNK,
+            wire.CMD_MARK_SECTION_DIRTY,
+            wire.CMD_BAKE_ICON,
+        ]
+        let server_ops: [u16; 11] = [
+            wire.CMD_SET_BLOCK,
+            wire.CMD_BLOCK_BATCH,
+            wire.CMD_SET_PLAYER_SLOT,
+            wire.CMD_SET_CARRIED,
+            wire.CMD_DROP_ITEM,
+            wire.CMD_COMPONENT_INTERN,
+            wire.CMD_PORT_MIRROR_SYNC,
+            wire.CMD_STORAGE_TRANSFER,
+            wire.CMD_EXEC,
+            wire.CMD_TELEPORT,
+            wire.CMD_ENTITY_SPAWN,
+        ]
+        let empty: [u8; 0] = []
+        let out: [u8; 64] = [0u8; 64]
+
+        let ci: u64 = 0u64
+        while ci < 6u64 {
+            assert rt_cmd_push_frame(frame.bytes, true, client_ops[ci], 7u16, "c")
+            assert dual_ring_peek_len(sc) == DUAL_RING_EMPTY
+            let .Some((op, fl, plen)) = dual_ring_cmd_pop(cc, mut out) else {
+                assert false
+                return
+            }
+            assert op == client_ops[ci] && fl == 7u16 && plen == 1u32
+            ci += 1u64
+        }
+
+        let si: u64 = 0u64
+        while si < 11u64 {
+            assert rt_cmd_push_frame(frame.bytes, false, server_ops[si], 9u16, "s")
+            assert dual_ring_peek_len(cc) == DUAL_RING_EMPTY
+            let .Some((op, fl, plen)) = dual_ring_cmd_pop(sc, mut out) else {
+                assert false
+                return
+            }
+            assert op == server_ops[si] && fl == 9u16 && plen == 1u32
+            si += 1u64
+        }
+
+        // CMD_NET_SEND follows caller side (is_server_hook).
+        assert rt_cmd_push_frame(frame.bytes, false, wire.CMD_NET_SEND, 0u16, empty)
+        assert dual_ring_peek_len(sc) == DUAL_RING_EMPTY
+        assert dual_ring_cmd_pop(cc, mut out) is .Some(_)
+        assert rt_cmd_push_frame(frame.bytes, true, wire.CMD_NET_SEND, 0u16, empty)
+        assert dual_ring_peek_len(cc) == DUAL_RING_EMPTY
+        assert dual_ring_cmd_pop(sc, mut out) is .Some(_)
+
+        // drain_world_actions routes server vs client commands and emits v2 20B CMD_SET_BLOCK.
+        let core: RuntimeCore = RuntimeCore.new()
+        sys.SysC.msys_mem_copy(f_addr, mut core.frame.bytes)
+        wire.put_i32_le(mut core.frame.bytes, wire.HF_DIMENSION_ID, -1i32)
+        core.agent.pending_world_actions.push(.Chat { text: "hi-dual" })
+        core.agent.pending_world_actions.push(.FillBlocks {
+            min_x: 3i32, min_y: 64i32, min_z: -2i32,
+            max_x: 3i32, max_y: 64i32, max_z: -2i32,
+            block_id: "77", state_meta: 5u16,
+        })
+        assert drain_world_actions(mut core)
+        let .Some((cop, _cfl, cplen)) = dual_ring_cmd_pop(cc, mut out) else {
+            assert false
+            return
+        }
+        assert cop == wire.CMD_CHAT && bytes_to_str(out[0u64..cplen.to_u64()]) == "hi-dual"
+        let .Some((sop, sfl, splen)) = dual_ring_cmd_pop(sc, mut out) else {
+            assert false
+            return
+        }
+        assert sop == wire.CMD_SET_BLOCK && sfl == 5u16 && splen == 20u32
+        assert wire.get_i32_le(out, 0u64) == -1i32
+        assert wire.get_i32_le(out, 4u64) == 3i32
+        assert wire.get_i32_le(out, 8u64) == 64i32
+        assert wire.get_i32_le(out, 12u64) == -2i32
+        assert wire.get_u32_le(out, 16u64) == 77u32
+
+        // Full serverCmd increments DROPPED@0x88 and emits structured CMD_RING_FULL diag.
+        let tiny_sc: u64 = rt_alloc_dual_ring(16u64)
+        defer RtC.mrt_free(tiny_sc)
+        wire.put_u64_le(mut core.frame.bytes, wire.HF_SERVER_CMD_RING_ADDR, tiny_sc)
+        core.agent.pending_world_actions.push(.ReloadWorld)
+        assert !drain_world_actions(mut core)
+        assert dual_ring_dropped(tiny_sc) == 1u64
+        let dbuf: [u8; 256] = [0u8; 256]
+        let dlen: i64 = dual_ring_pop(dg, mut dbuf)
+        assert dlen >= 8i64 && dbuf[0u64] == DIAG_SEV_ERROR
+        let clen: u64 = wire.get_u16_le(dbuf, 4u64).to_u64()
+        assert bytes_to_str(dbuf[8u64..8u64 + clen]) == "CMD_RING_FULL"
+    }
+}
+
+test "inv_bridge v2 pushers match PlayerInvSync byte layout and sync into world_mirror.players" {
+    provide { sys.SysC, RtC } {
+        let sc: u64 = rt_alloc_dual_ring(4096u64)
+        defer RtC.mrt_free(sc)
+        let eid: u64 = 0x0000_0002_0000_0045u64
+        let item_h: u64 = 0x1122_3344_5566_7788u64
+
+        assert !rt_inv_push_set_slot_v2(sc, 0u64, 0i32, 1i32, item_h, 0u32)
+        assert !rt_inv_push_set_carried_v2(sc, 0u64, 1i32, item_h, 0u32)
+        assert !rt_inv_push_drop_item_v2(sc, eid, 0i32, item_h, 0u32)
+
+        assert rt_inv_push_set_slot_v2(sc, eid, 5i32, 16i32, item_h, 99u32)
+        assert rt_inv_push_set_carried_v2(sc, eid, 3i32, item_h, 12u32)
+        assert rt_inv_push_drop_item_v2(sc, eid, 2i32, item_h, 7u32)
+
+        let out: [u8; 64] = [0u8; 64]
+        let .Some((op0, _f0, n0)) = dual_ring_cmd_pop(sc, mut out) else { assert false; return }
+        assert op0 == wire.CMD_SET_PLAYER_SLOT && n0 == 28u32
+        assert wire.get_i32_le(out, 0u64) == 5i32
+        assert wire.get_i32_le(out, 4u64) == 16i32
+        assert wire.get_u64_le(out, 8u64) == item_h
+        assert wire.get_u64_le(out, 16u64) == eid
+        assert wire.get_u32_le(out, 24u64) == 99u32
+
+        let .Some((op1, _f1, n1)) = dual_ring_cmd_pop(sc, mut out) else { assert false; return }
+        assert op1 == wire.CMD_SET_CARRIED && n1 == 24u32
+        assert wire.get_i32_le(out, 0u64) == 3i32
+        assert wire.get_u32_le(out, 4u64) == 12u32
+        assert wire.get_u64_le(out, 8u64) == item_h
+        assert wire.get_u64_le(out, 16u64) == eid
+
+        let .Some((op2, _f2, n2)) = dual_ring_cmd_pop(sc, mut out) else { assert false; return }
+        assert op2 == wire.CMD_DROP_ITEM && n2 == 24u32
+        assert wire.get_i32_le(out, 0u64) == 2i32
+        assert wire.get_u32_le(out, 4u64) == 7u32
+        assert wire.get_u64_le(out, 8u64) == item_h
+        assert wire.get_u64_le(out, 16u64) == eid
+
+        // Sync 1,008-byte host inventory mirror via rt_sync_live_world_from_frame.
+        let ce: u64 = rt_alloc_dual_ring(1024u64)
+        let se: u64 = rt_alloc_dual_ring(1024u64)
+        let cc: u64 = rt_alloc_dual_ring(1024u64)
+        let dg: u64 = rt_alloc_dual_ring(1024u64)
+        defer RtC.mrt_free(ce)
+        defer RtC.mrt_free(se)
+        defer RtC.mrt_free(cc)
+        defer RtC.mrt_free(dg)
+        let inv_addr: u64 = RtC.mrt_alloc_zero(RT_INV_MIRROR_BYTES)
+        defer RtC.mrt_free(inv_addr)
+        let raw_inv: [u8; 1008] = [0u8; 1008]
+        wire.put_u64_le(mut raw_inv, 0u64, item_h)
+        wire.put_i32_le(mut raw_inv, 8u64, 48i32)
+        wire.put_i32_le(mut raw_inv, 12u64, 64i32)
+        wire.put_u32_le(mut raw_inv, 16u64, 55u32)
+        let coff: u64 = 41u64 * 24u64
+        wire.put_u64_le(mut raw_inv, coff, item_h)
+        wire.put_i32_le(mut raw_inv, coff + 8u64, 4i32)
+        wire.put_i32_le(mut raw_inv, coff + 12u64, 64i32)
+        wire.put_u32_le(mut raw_inv, coff + 16u64, 55u32)
+        sys.SysC.msys_mem_write(inv_addr, raw_inv)
+
+        let f_addr: u64 = rt_make_dual_frame(ce, se, cc, sc, dg)
+        defer RtC.mrt_free(f_addr)
+        raw_write_u64(f_addr + wire.HF_PLAYER_INV_ADDR, inv_addr)
+        raw_write_u32(f_addr + wire.HF_PLAYER_INV_GEN, 3u32)
+        raw_write_u64(f_addr + wire.HF_LOCAL_PLAYER_ENTITY, eid)
+
+        let core: RuntimeCore = RuntimeCore.new()
+        let b: HostBridge = HostBridge.new()
+        assert rt_sync_live_world_from_frame(mut core, mut b, f_addr)
+        assert b.world_borrowed && !b.is_headless_sim
+        assert b.inv.slots[0u64].amount == 48i32 && core.inv.slots[0u64].amount == 48i32
+        let .Some(ms) = world_mirror.get_player_slot(b.world_mirror.players, eid, 0u8) else { assert false; return }
+        assert ms.item_hash == item_h && ms.count == 48i32 && ms.meta_id == 55u32
+
+        // Same gen skips cleanly.
+        assert !rt_sync_live_world_from_frame(mut core, mut b, f_addr)
+        rt_commit_live_world_to_core(mut core, mut b)
+        assert !b.world_borrowed && !core.world_borrowed_to_bridge
+
+        // Carried cursor renders from core.world_mirror.players.
+        let ctx: ui.UiContext = ui.UiContext.new()
+        ui.begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 50.0f32, 50.0f32, false, false, 0.0f32)
+        rt_inv_draw_core_carried(mut ctx, core)
+        assert ui.layer_inst_count(ctx, ui.LAYER_TOOLTIP) > 0u32
+    }
+}
+
+test "RuntimeWorld, RuntimeWorldRead, RuntimeWorldWrite, and RuntimeSave back onto world_mirror and core.save_blobs" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemEnv } {
+        let ce: u64 = rt_alloc_dual_ring(1024u64)
+        let se: u64 = rt_alloc_dual_ring(1024u64)
+        let cc: u64 = rt_alloc_dual_ring(4096u64)
+        let sc: u64 = rt_alloc_dual_ring(4096u64)
+        let dg: u64 = rt_alloc_dual_ring(1024u64)
+        defer RtC.mrt_free(ce)
+        defer RtC.mrt_free(se)
+        defer RtC.mrt_free(cc)
+        defer RtC.mrt_free(sc)
+        defer RtC.mrt_free(dg)
+
+        let f_addr: u64 = rt_make_dual_frame(ce, se, cc, sc, dg)
+        defer RtC.mrt_free(f_addr)
+        raw_write_u64(f_addr + wire.HF_WORLD_TIME_TICKS, 6000u64)
+        raw_write_f32(f_addr + wire.HF_RAIN_STRENGTH, 0.75f32)
+        raw_write_f32(f_addr + wire.HF_THUNDER_STRENGTH, 0.25f32)
+        raw_write_u64(f_addr + wire.HF_LOCAL_PLAYER_ENTITY, 77u64)
+
+        let core: RuntimeCore = RuntimeCore.new()
+        assert world_mirror.load_section_empty(mut core.world_mirror.chunks, 0i32, 0i32, 4i32, 0i32, 15u8)
+        assert world_mirror.set_block(mut core.world_mirror.chunks, 0i32, 5i32, 64i32, 5i32, 123u32)
+        assert world_mirror.set_block_light_at(mut core.world_mirror.chunks, 0i32, 4i32, 64i32, 5i32, 9u8)
+        assert world_mirror.set_biome_at(mut core.world_mirror.chunks, 0i32, 5i32, 64i32, 5i32, 31u32)
+        let p: world_mirror.MirroredPlayer = world_mirror.mirrored_player_new(77u64, 10u64, 20u64, "Alex")
+        p.dim = 0i32
+        p.x = 1.5f64
+        p.y = 65.0f64
+        p.z = 2.5f64
+        assert world_mirror.upsert_player(mut core.world_mirror.players, p)
+        let rkey: resource.ResourceKey = resource.key_new(.Item, 42u32, 0u32)
+        let pslots: [world_mirror.PortSlotDesc; 1] = [
+            world_mirror.port_slot_item(0u16, world_mirror.PORT_DIR_BOTH, rkey.bits, 10i64, 64i64, 0u32),
+        ]
+        assert world_mirror.set_port(mut core.world_mirror.ports, 0i32, 2i32, 64i32, 2i32, world_mirror.FACE_UP, 1u32, pslots)
+
+        let b: HostBridge = HostBridge.new()
+        b.active_mod_id = "siphon"
+        // Seed a decoy block in b.sim; live world MUST ignore it.
+        let decoy_dim: marrow.DimWorld = marrow.DimWorld.new(0i32)
+        decoy_dim.blocks.insert(marrow.pack_block_pos(5i32, 64i32, 5i32), 999u32)
+        b.sim.dims.push(move decoy_dim)
+
+        let _inv_up: bool = rt_sync_live_world_from_frame(mut core, mut b, f_addr)
+        let bh: u64 = std.hot.box_new_shared<HostBridge>(move b)
+
+        provide { RuntimeWorld(bh), RuntimeWorldRead(bh), RuntimeWorldWrite(bh), RuntimeSave(bh) } {
+            assert marrow.World.get_block(0i32, 5i32, 64i32, 5i32) == 123u32
+            assert marrow.WorldRead.get_block(0i32, 5i32, 64i32, 5i32) == 123u32
+            assert marrow.WorldRead.is_loaded(0i32, 0i32, 0i32)
+            assert !marrow.WorldRead.is_loaded(0i32, 99i32, 99i32)
+            assert marrow.WorldRead.biome_at(0i32, 5i32, 64i32, 5i32) == 31u32
+            let (bl, sl) = marrow.WorldRead.light_at(0i32, 4i32, 64i32, 5i32)
+            assert bl == 9u8 && sl == 15u8
+            assert marrow.World.rain(0i32) == 0.75f32
+            assert marrow.World.thunder(0i32) == 0.25f32
+            assert marrow.World.time01(0i32) == 0.25f32
+            assert marrow.WorldRead.raycast(
+                0i32,
+                marrow.Vec3d { x: 2.5f64, y: 64.5f64, z: 5.5f64 },
+                marrow.Vec3d { x: 1.0f64, y: 0.0f64, z: 0.0f64 },
+                8.0f32,
+            ) is .Some(_)
+
+            let pids: [u32; 4] = [0u32; 4]
+            assert marrow.WorldRead.player_list(mut pids) == 1u32 && pids[0u64] == 77u32
+            assert marrow.WorldRead.port_slot_get(0i32, 2i32, 64i32, 2i32, world_mirror.FACE_UP, 0u16).amount == 10i64
+
+            // Writes update world_mirror and emit v2 commands to the right domain rings.
+            marrow.WorldWrite.set_block(0i32, 6i32, 64i32, 5i32, 456u32)
+            assert marrow.WorldRead.get_block(0i32, 6i32, 64i32, 5i32) == 456u32
+            marrow.WorldWrite.mark_section_dirty(0i32, 0i32, 4i32, 0i32)
+            let sh: marrow.StackHandle = marrow.StackHandle { key: rkey, amount: 12i64, aux_val: 0u64 }
+            assert marrow.WorldWrite.set_player_slot(77u32, 1u16, sh)
+            assert marrow.WorldRead.player_slot_get(77u32, 1u16).amount == 12i64
+            let tr: marrow.TransferResult = marrow.WorldWrite.storage_transfer(0i32, 2i32, 64i32, 2i32, world_mirror.FACE_UP, rkey, 20i64, false)
+            assert tr.moved == 20i64 && tr.remaining == 0i64
+
+            // RuntimeSave writes into core.save_blobs + core.dirty_saves (NOT b.sim.save_blobs).
+            assert marrow.Save.save_blob(0xCAFEu64, "persisted-v2")
+            let rbuf: [u8; 32] = [0u8; 32]
+            assert marrow.Save.load_blob(0xCAFEu64, mut rbuf) == 12i64
+            assert bytes_to_str(rbuf[0u64..12u64]) == "persisted-v2"
+            marrow.Save.cfg_set("siphon.rate", "42")
+            assert marrow.Save.cfg_get("siphon.rate", "0") == "42"
+        }
+
+        let b_done: HostBridge = std.hot.box_take<HostBridge>(bh)
+        // Confirm b.sim.save_blobs remained completely untouched in live mode.
+        assert b_done.sim.save_blobs.get_view(0xCAFEu64) is .None
+        assert rt_get_block(b_done.sim, 0i32, 6i32, 64i32, 5i32) == 0u32
+        rt_commit_live_world_to_core(mut core, mut b_done)
+
+        // Confirm core.dirty_saves (siphon = slot 4) and core.save_blobs contain the blob.
+        assert save.DirtySaveTracker.is_dirty(core.dirty_saves, 4u64)
+        let sbuf: [u8; 32] = [0u8; 32]
+        assert rt_save_blob_get(core, 4u32, 0xCAFEu64, mut sbuf) == 12i64
+        assert bytes_to_str(sbuf[0u64..12u64]) == "persisted-v2"
+        assert rt_world_get_block(core, 0i32, 6i32, 64i32, 5i32) == 456u32
+
+        // Flush to disk as <world_dir>/data/marrow/siphon.msav and reload into a fresh core.
+        let wdir: str = rt_test_temp_dir("save_roundtrip")
+        assert rt_save_world_blobs(mut core, wdir, 6000u64) == 1u32
+        assert !save.DirtySaveTracker.is_dirty(core.dirty_saves, 4u64)
+        let msav_path: str = path_join(path_join(wdir, "data/marrow"), "siphon.msav")
+        let exists_ok: bool = try {
+            std.sys.Fs.exists(msav_path)?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        assert exists_ok
+        let fresh: RuntimeCore = RuntimeCore.new()
+        assert rt_load_world_blobs(mut fresh, wdir) >= 1u32
+        let fbuf: [u8; 32] = [0u8; 32]
+        let .Some(loaded_slot) = rt_save_find_or_alloc_slot(fresh.save_blobs, "siphon") else {
+            assert false
+            return
+        }
+        assert rt_save_blob_get(fresh, loaded_slot, 0xCAFEu64, mut fbuf) == 12i64
+        assert bytes_to_str(fbuf[0u64..12u64]) == "persisted-v2"
+
+        // Verify client vs server command routing from RuntimeWorldWrite calls.
+        let out: [u8; 64] = [0u8; 64]
+        let .Some((cop, _cfl, cn)) = dual_ring_cmd_pop(cc, mut out) else { assert false; return }
+        assert cop == wire.CMD_MARK_SECTION_DIRTY && cn == 12u32
+        assert wire.get_i32_le(out, 4u64) == 4i32
+
+        let .Some((op_blk, _fb, nb)) = dual_ring_cmd_pop(sc, mut out) else { assert false; return }
+        assert op_blk == wire.CMD_SET_BLOCK && nb == 20u32
+        let .Some((op_slot, _fs, ns)) = dual_ring_cmd_pop(sc, mut out) else { assert false; return }
+        assert op_slot == wire.CMD_SET_PLAYER_SLOT && ns == 28u32
+        let .Some((op_st, _fst, nst)) = dual_ring_cmd_pop(sc, mut out) else { assert false; return }
+        assert op_st == wire.CMD_STORAGE_TRANSFER && nst == 40u32
+    }
+}
+
+test "offline HostBridge with frame_addr=0 retains explicit b.sim fallback" {
+    provide { sys.SysC } {
+        let b: HostBridge = HostBridge.new()
+        assert b.frame_addr == 0u64 && b.is_headless_sim
+        let bh: u64 = std.hot.box_new_shared<HostBridge>(move b)
+        provide { RuntimeWorld(bh), RuntimeSave(bh) } {
+            marrow.World.set_block(0i32, 1i32, 2i32, 3i32, 88u32)
+            assert marrow.World.get_block(0i32, 1i32, 2i32, 3i32) == 88u32
+            assert marrow.Save.save_blob(7u64, "sim-ok")
+            let buf: [u8; 16] = [0u8; 16]
+            assert marrow.Save.load_blob(7u64, mut buf) == 6i64
+            assert bytes_to_str(buf[0u64..6u64]) == "sim-ok"
+        }
+    }
+}
