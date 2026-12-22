@@ -26,6 +26,10 @@ Every real bug, compiler quirk, missing stdlib primitive, or awkward workaround 
 | `BLD-014` | **Medium** | GPU / ABI & SIMD | `0.0.12` | Need `pkg/abi` `std140` / GLSL struct layout generation (currently hand-maintained `UBO_*` byte offsets in `marrow/wire`) and richer `f32x4` SIMD ops for SoA simulation/math kernels. | Reported |
 | `BLD-015` | **Low** | Lint noise | `0.0.12` | `advice lint[bool_param_flag]` fires on idiomatic 2-bool GL texture helpers (`linear: bool, repeat: bool`) and frame input (`mdown: bool, mclicked: bool`). | Open |
 | `BLD-016` | **Low** | Profiling / FFI | `0.0.12` | Need `blood profile --cdylib`, static `no_alloc` verification (in addition to runtime `@budget` traps), foreign-thread slab retention controls, and JVM-safe `_setjmp` handling across FFI boundaries. | Reported |
+| `BLD-017` | **Medium** | Types / Layout | `0.0.12` | Add packed `@bitfield(u64)` support to remove manual shift/sign-extension boilerplate on `ResourceKey`, `BlockPos` (`i26`/`i12`), and `EventRecord.mods`. | Open |
+| `BLD-018` | **Medium** | Stdlib / Zero-copy | `0.0.12` | Add `std.bytes.view_slice<T>` + `@assert_size` for safe zero-copy casting of 64-byte-aligned `.clot` `mmap` tables. | Open |
+| `BLD-019` | **Medium** | Effects / Perf | `0.0.12` | Static `@no_alloc` effect checking at `blood check` time (complementing runtime `@budget` traps) for simulation and tick hot paths. | Open |
+| `BLD-020` | **Low** | Stdlib / SIMD | `0.0.12` | Add hardware `std.hash.crc32c` and `u32x8` SIMD set intersection for WAL checksums and `TrigramIndex`/`TagDef` queries. | Open |
 
 ## Notes on Active Workarounds
 - **`BLD-001` (`FreeLibrary`):** `marrow/sys/c/dynload.c` retires shadow-copied `bmod_s*_g*.dll` `HMODULE`s into a 1,024-entry ring without calling `FreeLibrary` after `BMOD_OP_SHUTDOWN` + `bmod_thread_leave()`, and `marrow/host` binds `marrow.dll` in `Arena.global()`. Once Blood calls `FlsFree` cleanly in `DLL_PROCESS_DETACH`, we can re-enable unloading and drop the retirement leak on long dev sessions.
