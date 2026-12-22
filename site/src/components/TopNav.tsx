@@ -15,9 +15,10 @@ export function TopNav() {
     }
   }, []);
 
-  const isHome = path === "/";
-  const isDocs = path === "/docs" || path.startsWith("/docs/");
-  const isApi = path === "/api";
+  const cleanPath = path.split("?", 1)[0];
+  const isHome = cleanPath === "/";
+  const isDocs = cleanPath === "/docs" || cleanPath.startsWith("/docs/");
+  const isApi = cleanPath === "/api";
 
   return (
     <header className="topnav">

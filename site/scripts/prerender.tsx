@@ -3,12 +3,13 @@
  * Prerenders static HTML routes from dist-ssr/entry-server.js into dist/,
  * emits dist/llms.txt and dist/sitemap.xml, cleans up dist-ssr/,
  * verifies all referenced /media/* assets exist with zero forbidden legacy files,
+ * verifies dist/data/api/pkg/*.json and dist/data/api/search-index.json exist,
  * and enforces the Cloudflare Workers Assets < 25 MiB per-file limit.
  */
-import { rm, stat } from "node:fs/promises";
+import { readdir, rm, stat } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import { DOC_ALIASES, DOC_BY_SLUG, DOC_PAGES } from "../src/data/docsData";
-import { API_ITEMS, API_PACKAGES, WORKSPACE_PACKAGE_COUNT } from "../src/generated/apiDocs";
+import { API_MANIFEST, API_METADATA, WORKSPACE_PACKAGE_COUNT } from "../src/generated/apiManifest";
 import { RECEIPT_SUMMARY } from "../src/generated/receipts";
 
 const SITE_DIR = resolve(import.meta.dir, "..");
@@ -18,6 +19,7 @@ const SSR_DIR = join(SITE_DIR, "dist-ssr");
 const ORIGIN = "https://marrowmc.com";
 const DEFAULT_OG_IMAGE = "/media/standalone-sunset-comp.webp";
 const MAX_CF_ASSET_BYTES = 25 * 1024 * 1024;
+const MIN_API_PACKAGE_CHUNKS = 80;
 const CLI_COMMAND_COUNT = 25;
 
 const FORBIDDEN_MEDIA_NAMES = new Set(["bloodstream-demo.mp4", "bloodstream-poster.webp"]);
@@ -114,10 +116,10 @@ function fmtKiB(bytes: number | null | undefined): string {
 function buildLlmsTxt(): string {
   const docGroups = [...new Set(DOC_PAGES.map((d) => d.group))];
   const docsList = DOC_PAGES.map((d) => `- [${d.title}](${ORIGIN}/docs/${d.slug}): ${d.summary}`).join("\n");
-  const pkgList = API_PACKAGES.map((p) =>
+  const pkgList = API_MANIFEST.map((p) =>
     p.summary
-      ? `- \`${p.dir}\` (Tier ${p.tier}, ${p.count} symbols): ${p.summary}`
-      : `- \`${p.dir}\` (Tier ${p.tier}, ${p.count} symbols)`
+      ? `- \`${p.path}\` (Tier ${p.tier}, ${p.itemCount} symbols): ${p.summary}`
+      : `- \`${p.path}\` (Tier ${p.tier}, ${p.itemCount} symbols)`
   ).join("\n");
 
   const m200 = RECEIPT_SUMMARY.marrow200;
@@ -139,9 +141,9 @@ function buildLlmsTxt(): string {
       : "pending";
 
   const pkgHeading =
-    API_PACKAGES.length === WORKSPACE_PACKAGE_COUNT
-      ? `${WORKSPACE_PACKAGE_COUNT} packages, ${API_ITEMS.length} documented items`
-      : `${WORKSPACE_PACKAGE_COUNT} workspace packages, ${API_PACKAGES.length} documented, ${API_ITEMS.length} documented items`;
+    API_METADATA.documentedPackageCount === WORKSPACE_PACKAGE_COUNT
+      ? `${WORKSPACE_PACKAGE_COUNT} packages, ${API_METADATA.itemCount} documented items`
+      : `${WORKSPACE_PACKAGE_COUNT} workspace packages, ${API_METADATA.documentedPackageCount} documented, ${API_METADATA.itemCount} documented items`;
 
   return `# Marrow (${ORIGIN})
 
@@ -316,10 +318,60 @@ async function verifyMediaIntegrity(): Promise<{ checkedRefs: number; distMediaF
   return { checkedRefs: referenced.size, distMediaFiles };
 }
 
+async function verifyApiDataIntegrity(): Promise<{ pkgJsonCount: number; searchIndexBytes: number }> {
+  const pkgDir = join(DIST_DIR, "data", "api", "pkg");
+  if (!(await dirExists(pkgDir))) {
+    throw new Error(`API data check failed: missing directory ${pkgDir}. Run \`bun run gen:docs\` before \`vite build\`.`);
+  }
+
+  const entries = (await readdir(pkgDir)).filter((f) => f.endsWith(".json"));
+  if (entries.length < MIN_API_PACKAGE_CHUNKS) {
+    throw new Error(
+      `API data check failed: expected at least ${MIN_API_PACKAGE_CHUNKS} package JSON files in dist/data/api/pkg/, found ${entries.length}.`
+    );
+  }
+
+  const missingPkgs: string[] = [];
+  for (const pkg of API_MANIFEST) {
+    if (!(await Bun.file(join(pkgDir, `${pkg.pkg}.json`)).exists())) {
+      missingPkgs.push(pkg.pkg);
+    }
+  }
+  if (missingPkgs.length > 0) {
+    throw new Error(`API data check failed: missing JSON chunks for ${missingPkgs.length} manifest package(s): ${missingPkgs.join(", ")}`);
+  }
+
+  const searchIndexPath = join(DIST_DIR, "data", "api", "search-index.json");
+  const searchFile = Bun.file(searchIndexPath);
+  if (!(await searchFile.exists()) || searchFile.size === 0) {
+    throw new Error(`API data check failed: missing or empty ${searchIndexPath}.`);
+  }
+
+  return { pkgJsonCount: entries.length, searchIndexBytes: searchFile.size };
+}
+
+async function findApiRouteHeadTags(template: string): Promise<string> {
+  const assetsDir = join(DIST_DIR, "assets");
+  if (!(await dirExists(assetsDir))) return "";
+  const files = await readdir(assetsDir);
+  const tags: string[] = [];
+  for (const f of files.sort()) {
+    const href = `/assets/${escapeAttr(f)}`;
+    if (template.includes(href)) continue;
+    if (/^ApiPage-[^/]+\.css$/.test(f)) {
+      tags.push(`<link rel="stylesheet" crossorigin href="${href}" />`);
+    } else if (/^(ApiPage|apiLoader|data-api-manifest)-[^/]+\.js$/.test(f)) {
+      tags.push(`<link rel="modulepreload" crossorigin href="${href}" />`);
+    }
+  }
+  return tags.join("\n    ");
+}
+
 async function main() {
   const template = await Bun.file(join(DIST_DIR, "index.html")).text();
   const ssrEntry = await import(join(SSR_DIR, "entry-server.js"));
   const render: (url: string) => string = ssrEntry.render;
+  const apiHeadTags = await findApiRouteHeadTags(template);
 
   for (const route of ROUTES) {
     const appHtml = render(route.url);
@@ -339,11 +391,15 @@ async function main() {
       `<meta name="twitter:image" content="${escapeAttr(ogImg)}" />`,
     ].join("\n    ");
 
-    const html = template
+    let html = template
       .replace(/<!--title-->[\s\S]*?<!--\/title-->/, escapeAttr(route.title))
       .replace(/<meta name="description" content="[^"]*"\s*\/>/, `<meta name="description" content="${escapeAttr(route.description)}" />`)
       .replace("<!--meta-->", metaTags)
       .replace("<!--app-html-->", appHtml);
+
+    if (route.url === "/api" && apiHeadTags) {
+      html = html.replace("</head>", `    ${apiHeadTags}\n  </head>`);
+    }
 
     await Bun.write(join(DIST_DIR, route.outFile), html);
   }
@@ -353,7 +409,7 @@ async function main() {
 
   await rm(SSR_DIR, { recursive: true, force: true });
 
-  const mediaStats = await verifyMediaIntegrity();
+  const [mediaStats, apiStats] = await Promise.all([verifyMediaIntegrity(), verifyApiDataIntegrity()]);
 
   let totalBytes = 0;
   let fileCount = 0;
@@ -373,7 +429,10 @@ async function main() {
     throw new Error(`Cloudflare Workers Assets 25 MiB limit exceeded: ${oversized.join(", ")}`);
   }
 
-  console.log(`[prerender] rendered ${ROUTES.length} routes + llms.txt + sitemap.xml.`);
+  console.log(`[prerender] rendered ${ROUTES.length} routes + llms.txt (${WORKSPACE_PACKAGE_COUNT} pkgs) + sitemap.xml.`);
+  console.log(
+    `[prerender] api data check passed: ${apiStats.pkgJsonCount} package chunks + search-index.json (${(apiStats.searchIndexBytes / 1024).toFixed(1)} KiB).`
+  );
   console.log(`[prerender] media check passed: ${mediaStats.checkedRefs} referenced assets verified, 0 forbidden legacy files.`);
   console.log(`[prerender] dist/: ${fileCount} files, ${(totalBytes / 1024 / 1024).toFixed(2)} MiB total. All files < 25 MiB.`);
 }

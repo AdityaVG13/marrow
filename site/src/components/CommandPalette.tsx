@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { DOC_PAGES } from "../data/docsData";
-import { API_ITEMS } from "../generated/apiDocs";
+import { API_MANIFEST } from "../generated/apiManifest";
+import { getCachedSearchIndex, loadSearchIndex, type ApiSearchEntry } from "../lib/apiLoader";
 import { useRoute } from "../lib/router";
 import { useStore } from "../lib/store";
 import { IconSearch } from "./Icons";
@@ -8,6 +9,7 @@ import { Keycap, StatusTag } from "./Primitives";
 
 const DEFAULT_LIMIT = 10;
 const MAX_RESULTS = 16;
+const MIN_SYMBOL_QUERY = 2;
 const LIST_HEIGHT = "min(392px, calc(68vh - 52px))";
 const FOCUSABLE_SELECTOR =
   'button:not([disabled]):not([tabindex="-1"]), [href]:not([tabindex="-1"]), input:not([disabled]):not([tabindex="-1"]), select:not([disabled]):not([tabindex="-1"]), textarea:not([disabled]):not([tabindex="-1"]), [tabindex]:not([tabindex="-1"])';
@@ -30,16 +32,15 @@ interface IndexedItem {
   search: string;
 }
 
-interface SearchIndex {
+interface BaseSearchIndex {
   defaultItems: readonly IndexedItem[];
-  navItems: readonly IndexedItem[];
-  apiItems: readonly IndexedItem[];
+  baseItems: readonly IndexedItem[];
 }
 
 const EMPTY_RESULTS: readonly IndexedItem[] = [];
-let cachedIndex: SearchIndex | null = null;
+let cachedBaseIndex: BaseSearchIndex | null = null;
 
-function makeNavItem(item: {
+function makeItem(item: {
   id: string;
   label: string;
   group: string;
@@ -65,13 +66,13 @@ function makeNavItem(item: {
   };
 }
 
-function getSearchIndex(): SearchIndex {
-  if (cachedIndex) return cachedIndex;
+function getBaseIndex(): BaseSearchIndex {
+  if (cachedBaseIndex) return cachedBaseIndex;
 
   const quickstart = DOC_PAGES.find((d) => d.slug === "quickstart");
   const navItems: IndexedItem[] = [
-    makeNavItem({ id: "go-home", label: "Home", group: "Pages", hint: "/", action: { kind: "route", to: "/" } }),
-    makeNavItem({
+    makeItem({ id: "go-home", label: "Home", group: "Pages", hint: "/", action: { kind: "route", to: "/" } }),
+    makeItem({
       id: "go-docs",
       label: "Quickstart",
       group: "Docs",
@@ -79,20 +80,20 @@ function getSearchIndex(): SearchIndex {
       keywords: quickstart ? `${quickstart.group} ${quickstart.slug} ${quickstart.short} ${quickstart.summary}` : "start docs",
       action: { kind: "route", to: "/docs/quickstart" },
     }),
-    makeNavItem({ id: "go-api", label: "API reference", group: "Pages", hint: "/api", action: { kind: "route", to: "/api" } }),
-    makeNavItem({ id: "go-pg", label: "Playground", group: "Pages", hint: "/playground", action: { kind: "route", to: "/playground" } }),
-    makeNavItem({ id: "go-bench", label: "Benchmarks", group: "Home", hint: "#benchmarks", action: { kind: "route", to: "/#benchmarks" } }),
-    makeNavItem({ id: "go-install", label: "Install", group: "Home", hint: "#install", action: { kind: "route", to: "/#install" } }),
-    makeNavItem({ id: "act-video", label: "View showcase", group: "Actions", action: { kind: "play-demo" } }),
-    makeNavItem({ id: "act-compare", label: "Compare grading presets", group: "Actions", action: { kind: "compare-shaders" } }),
-    makeNavItem({
+    makeItem({ id: "go-api", label: "API reference", group: "Pages", hint: "/api", action: { kind: "route", to: "/api" } }),
+    makeItem({ id: "go-pg", label: "Playground", group: "Pages", hint: "/playground", action: { kind: "route", to: "/playground" } }),
+    makeItem({ id: "go-bench", label: "Benchmarks", group: "Home", hint: "#benchmarks", action: { kind: "route", to: "/#benchmarks" } }),
+    makeItem({ id: "go-install", label: "Install", group: "Home", hint: "#install", action: { kind: "route", to: "/#install" } }),
+    makeItem({ id: "act-video", label: "View showcase", group: "Actions", action: { kind: "play-demo" } }),
+    makeItem({ id: "act-compare", label: "Compare grading presets", group: "Actions", action: { kind: "compare-shaders" } }),
+    makeItem({
       id: "go-gh",
       label: "GitHub repository",
       group: "External",
       action: { kind: "external", href: "https://github.com/Hona/marrow" },
     }),
     ...DOC_PAGES.filter((d) => d.slug !== "quickstart").map((d) =>
-      makeNavItem({
+      makeItem({
         id: `doc-${d.slug}`,
         label: d.title,
         group: "Docs",
@@ -104,35 +105,23 @@ function getSearchIndex(): SearchIndex {
     ),
   ];
 
-  const apiItems: IndexedItem[] = new Array(API_ITEMS.length);
-  for (let i = 0; i < API_ITEMS.length; i++) {
-    const a = API_ITEMS[i];
-    const label = `${a.namespace}.${a.name}`;
-    const labelLow = label.toLowerCase();
-    const nameLow = a.name.toLowerCase();
-    const search =
-      a.pkg === a.namespace
-        ? `${labelLow} ${a.kind} api`
-        : `${labelLow} ${a.pkg.toLowerCase()} ${a.kind} api`;
-    apiItems[i] = {
-      id: `api-${a.id}`,
-      label,
-      group: "API",
-      hint: a.kind,
-      action: { kind: "route", to: `/api#${encodeURIComponent(a.id)}` },
-      labelLow,
-      nameLow,
-      metaLow: "",
-      search,
-    };
-  }
+  const pkgItems: IndexedItem[] = API_MANIFEST.map((p) =>
+    makeItem({
+      id: `pkg-${p.pkg}`,
+      label: p.pkg,
+      group: "Package",
+      hint: `T${p.tier} · ${p.itemCount}`,
+      altName: p.path,
+      keywords: `${p.path} ${p.summary} tier ${p.tier} t${p.tier} package api`,
+      action: { kind: "route", to: `/api?pkg=${encodeURIComponent(p.pkg)}` },
+    })
+  );
 
-  cachedIndex = {
+  cachedBaseIndex = {
     defaultItems: navItems.slice(0, DEFAULT_LIMIT),
-    navItems,
-    apiItems,
+    baseItems: [...navItems, ...pkgItems],
   };
-  return cachedIndex;
+  return cachedBaseIndex;
 }
 
 function matchesAll(text: string, tokens: readonly string[]): boolean {
@@ -142,9 +131,28 @@ function matchesAll(text: string, tokens: readonly string[]): boolean {
   return true;
 }
 
-function searchIndex(index: SearchIndex, rawQuery: string): readonly IndexedItem[] {
+function symbolToItem(s: ApiSearchEntry): IndexedItem {
+  const label = `${s.pkg}.${s.name}`;
+  return {
+    id: `api-${s.id}`,
+    label,
+    group: "API",
+    hint: s.kind,
+    action: { kind: "route", to: `/api#${s.id}` },
+    labelLow: s.labelLow,
+    nameLow: s.nameLow,
+    metaLow: "",
+    search: "",
+  };
+}
+
+function runSearch(
+  base: BaseSearchIndex,
+  symbols: readonly ApiSearchEntry[] | null,
+  rawQuery: string
+): readonly IndexedItem[] {
   const q = rawQuery.trim().toLowerCase();
-  if (!q) return index.defaultItems;
+  if (!q) return base.defaultItems;
 
   const tokens = /\s/.test(q) ? q.split(/\s+/) : null;
   const exact: IndexedItem[] = [];
@@ -153,8 +161,8 @@ function searchIndex(index: SearchIndex, rawQuery: string): readonly IndexedItem
   const navRest: IndexedItem[] = [];
   const apiRest: IndexedItem[] = [];
 
-  for (let i = 0; i < index.navItems.length; i++) {
-    const it = index.navItems[i];
+  for (let i = 0; i < base.baseItems.length; i++) {
+    const it = base.baseItems[i];
     if (!tokens) {
       if (it.labelLow === q || it.nameLow === q) {
         exact.push(it);
@@ -172,38 +180,40 @@ function searchIndex(index: SearchIndex, rawQuery: string): readonly IndexedItem
     }
   }
 
-  if (exact.length < MAX_RESULTS) {
-    const api = index.apiItems;
-    for (let i = 0; i < api.length; i++) {
-      const it = api[i];
+  if (symbols && q.length >= MIN_SYMBOL_QUERY && exact.length < MAX_RESULTS) {
+    for (let i = 0; i < symbols.length; i++) {
+      const s = symbols[i];
       if (!tokens) {
-        if (it.nameLow === q || it.labelLow === q) {
-          exact.push(it);
+        if (s.nameLow === q || s.labelLow === q) {
+          exact.push(symbolToItem(s));
           if (exact.length >= MAX_RESULTS) break;
         } else if (
           exact.length + navLabel.length + apiPrefix.length < MAX_RESULTS &&
-          (it.nameLow.startsWith(q) || it.labelLow.startsWith(q))
+          (s.nameLow.startsWith(q) || s.labelLow.startsWith(q))
         ) {
-          apiPrefix.push(it);
+          apiPrefix.push(symbolToItem(s));
         } else if (
           exact.length + navLabel.length + apiPrefix.length + navRest.length + apiRest.length < MAX_RESULTS &&
-          it.search.includes(q)
+          (s.nameLow.includes(q) || s.labelLow.includes(q) || s.sigLow.includes(q))
         ) {
-          apiRest.push(it);
+          apiRest.push(symbolToItem(s));
         }
-      } else if (it.labelLow === q) {
-        exact.push(it);
-        if (exact.length >= MAX_RESULTS) break;
-      } else if (
-        exact.length + navLabel.length + apiPrefix.length < MAX_RESULTS &&
-        it.labelLow.startsWith(q)
-      ) {
-        apiPrefix.push(it);
-      } else if (
-        exact.length + navLabel.length + apiPrefix.length + navRest.length + apiRest.length < MAX_RESULTS &&
-        matchesAll(it.search, tokens)
-      ) {
-        apiRest.push(it);
+      } else {
+        const combined = `${s.labelLow} ${s.kind} ${s.sigLow}`;
+        if (s.labelLow === q) {
+          exact.push(symbolToItem(s));
+          if (exact.length >= MAX_RESULTS) break;
+        } else if (
+          exact.length + navLabel.length + apiPrefix.length < MAX_RESULTS &&
+          matchesAll(s.labelLow, tokens)
+        ) {
+          apiPrefix.push(symbolToItem(s));
+        } else if (
+          exact.length + navLabel.length + apiPrefix.length + navRest.length + apiRest.length < MAX_RESULTS &&
+          matchesAll(combined, tokens)
+        ) {
+          apiRest.push(symbolToItem(s));
+        }
       }
     }
   }
@@ -224,6 +234,9 @@ export function CommandPalette() {
   const { navigate } = useRoute();
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState(0);
+  const [symbols, setSymbols] = useState<readonly ApiSearchEntry[] | null>(() => getCachedSearchIndex());
+  const [symbolsLoading, setSymbolsLoading] = useState(false);
+  const [symbolsError, setSymbolsError] = useState(false);
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
@@ -266,12 +279,15 @@ export function CommandPalette() {
         document.activeElement instanceof HTMLElement ? document.activeElement : null;
       setQuery("");
       setSelected(0);
+      setSymbolsError(false);
       scrollOnSelectRef.current = false;
 
-      const raf = requestAnimationFrame(() => {
+      const focusInput = () => {
         inputRef.current?.focus();
         if (listRef.current) listRef.current.scrollTop = 0;
-      });
+      };
+      focusInput();
+      const raf = requestAnimationFrame(focusInput);
 
       const onFocusIn = (e: FocusEvent) => {
         const dialog = dialogRef.current;
@@ -298,10 +314,40 @@ export function CommandPalette() {
     }
   }, [paletteOpen]);
 
+  const trimmed = query.trim();
+
+  // Fetch lazy search-index.json only when the palette is open and query has >= 2 chars.
+  useEffect(() => {
+    if (!paletteOpen || trimmed.length < MIN_SYMBOL_QUERY) return;
+    if (symbols !== null) return;
+    const cached = getCachedSearchIndex();
+    if (cached !== null) {
+      setSymbols(cached);
+      return;
+    }
+    let cancelled = false;
+    setSymbolsLoading(true);
+    setSymbolsError(false);
+    loadSearchIndex()
+      .then((entries) => {
+        if (cancelled) return;
+        setSymbols(entries);
+        setSymbolsLoading(false);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setSymbolsLoading(false);
+        setSymbolsError(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [paletteOpen, trimmed.length, symbols]);
+
   const filtered = useMemo(() => {
     if (!paletteOpen) return EMPTY_RESULTS;
-    return searchIndex(getSearchIndex(), query);
-  }, [paletteOpen, query]);
+    return runSearch(getBaseIndex(), symbols, query);
+  }, [paletteOpen, symbols, query]);
 
   const safeSelected = filtered.length === 0 ? -1 : Math.min(selected, filtered.length - 1);
   const activeItem = safeSelected >= 0 ? filtered[safeSelected] : undefined;
@@ -389,17 +435,18 @@ export function CommandPalette() {
           <IconSearch size={14} className="cmd-search-icon" />
           <input
             ref={inputRef}
+            autoFocus
             type="text"
             role="combobox"
             aria-expanded={true}
             aria-controls={listId}
             aria-autocomplete="list"
             aria-activedescendant={activeItem ? `${listId}-opt-${safeSelected}` : undefined}
-            aria-label="Search docs, API symbols, or actions"
+            aria-label="Search docs, packages, API symbols, or actions"
             autoComplete="off"
             spellCheck={false}
             className="cmd-input"
-            placeholder="Search docs, API symbols, or actions…"
+            placeholder="Search docs, packages, API symbols, or actions..."
             value={query}
             onChange={(e) => {
               setQuery(e.target.value);
@@ -436,44 +483,58 @@ export function CommandPalette() {
         >
           {filtered.length === 0 ? (
             <div className="cmd-empty" role="status" style={{ overflowWrap: "anywhere" }}>
-              No matches for “{query.trim()}”.
+              {symbolsLoading
+                ? "Loading API symbol index..."
+                : `No matches for "${trimmed}".`}
             </div>
           ) : (
-            filtered.map((it, idx) => (
-              <button
-                key={it.id}
-                id={`${listId}-opt-${idx}`}
-                type="button"
-                role="option"
-                tabIndex={-1}
-                className="cmd-item"
-                aria-selected={idx === safeSelected}
-                data-selected={idx === safeSelected}
-                onMouseMove={() => {
-                  if (selected !== idx) {
-                    scrollOnSelectRef.current = false;
-                    setSelected(idx);
-                  }
-                }}
-                onClick={() => runItem(it)}
-                style={{ width: "100%" }}
-              >
-                <span className="cmd-item-label" style={{ minWidth: 0, flex: "1 1 auto" }}>
-                  {it.label}
-                </span>
-                <span className="cmd-item-meta">
-                  {it.hint && (
-                    <span
-                      className="mono cmd-item-hint"
-                      style={{ maxWidth: 160, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
-                    >
-                      {it.hint}
-                    </span>
-                  )}
-                  <StatusTag>{it.group}</StatusTag>
-                </span>
-              </button>
-            ))
+            <>
+              {filtered.map((it, idx) => (
+                <button
+                  key={it.id}
+                  id={`${listId}-opt-${idx}`}
+                  type="button"
+                  role="option"
+                  tabIndex={-1}
+                  className="cmd-item"
+                  aria-selected={idx === safeSelected}
+                  data-selected={idx === safeSelected}
+                  onMouseMove={() => {
+                    if (selected !== idx) {
+                      scrollOnSelectRef.current = false;
+                      setSelected(idx);
+                    }
+                  }}
+                  onClick={() => runItem(it)}
+                  style={{ width: "100%" }}
+                >
+                  <span className="cmd-item-label" style={{ minWidth: 0, flex: "1 1 auto" }}>
+                    {it.label}
+                  </span>
+                  <span className="cmd-item-meta">
+                    {it.hint && (
+                      <span
+                        className="mono cmd-item-hint"
+                        style={{ maxWidth: 160, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                      >
+                        {it.hint}
+                      </span>
+                    )}
+                    <StatusTag>{it.group}</StatusTag>
+                  </span>
+                </button>
+              ))}
+              {symbolsLoading && trimmed.length >= MIN_SYMBOL_QUERY && (
+                <div className="cmd-empty" role="status" style={{ padding: "10px 12px", fontSize: 12 }}>
+                  Loading API symbol index...
+                </div>
+              )}
+              {symbolsError && trimmed.length >= MIN_SYMBOL_QUERY && (
+                <div className="cmd-empty" role="status" style={{ padding: "10px 12px", fontSize: 12 }}>
+                  Symbol index unavailable; showing docs and packages.
+                </div>
+              )}
+            </>
           )}
         </div>
       </div>

@@ -1,21 +1,34 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { IconChevron, IconMenu, IconSearch } from "../components/Icons";
 import { CopyButton, Keycap, StatusTag } from "../components/Primitives";
-import { API_ITEMS, API_PACKAGES, type ApiKind } from "../generated/apiDocs";
+import {
+  API_MANIFEST,
+  API_METADATA,
+  TIER_META,
+  WORKSPACE_PACKAGE_COUNT,
+  type ApiItem,
+  type ApiKind,
+  type PkgStat,
+} from "../generated/apiManifest";
+import {
+  getCachedPackageApi,
+  getCachedSearchIndex,
+  loadPackageApi,
+  loadSearchIndex,
+  type ApiSearchEntry,
+} from "../lib/apiLoader";
 import { highlightBlood } from "../lib/highlight";
 import { useRoute } from "../lib/router";
+import "../styles/api-v2.css";
 
 const DEFAULT_VISIBLE = 120;
-const API_ITEM_BY_ID = new Map(API_ITEMS.map((item) => [item.id, item]));
+const INITIAL_USED_BY_LIMIT = 10;
+const TIER_FOLD_STORAGE_KEY = "marrow:api-tiers";
 
-function decodeHashId(rawHash: string): string {
-  const fragment = rawHash.startsWith("#") ? rawHash.slice(1) : rawHash;
-  if (!fragment) return "";
-  try {
-    return decodeURIComponent(fragment);
-  } catch {
-    return "";
-  }
+const PKG_BY_NAME = new Map<string, PkgStat>(API_MANIFEST.map((p) => [p.pkg, p]));
+const PKGS_BY_TIER: PkgStat[][] = Array.from({ length: 8 }, () => []);
+for (const p of API_MANIFEST) {
+  if (p.tier >= 0 && p.tier <= 7) PKGS_BY_TIER[p.tier].push(p);
 }
 
 const KINDS: { id: ApiKind | "all"; label: string }[] = [
@@ -26,6 +39,64 @@ const KINDS: { id: ApiKind | "all"; label: string }[] = [
   { id: "enum", label: "Enums" },
   { id: "const", label: "Constants" },
 ];
+
+function decodeHashId(rawHash: string): string {
+  const fragment = rawHash.startsWith("#") ? rawHash.slice(1) : rawHash;
+  if (!fragment) return "";
+  try {
+    return decodeURIComponent(fragment);
+  } catch {
+    return fragment;
+  }
+}
+
+function parseQueryParams(routePath: string): URLSearchParams {
+  const qIdx = routePath.indexOf("?");
+  if (qIdx >= 0) return new URLSearchParams(routePath.slice(qIdx + 1));
+  if (typeof window !== "undefined") return new URLSearchParams(window.location.search);
+  return new URLSearchParams();
+}
+
+function replaceApiUrl(next: { pkg?: string; tier?: number | null; hash?: string }) {
+  if (typeof window === "undefined") return;
+  let url = "/api";
+  if (next.hash) {
+    url = `/api#${next.hash}`;
+  } else if (next.pkg && next.pkg !== "all") {
+    url = next.pkg === "marrow" && next.tier == null ? "/api" : `/api?pkg=${encodeURIComponent(next.pkg)}`;
+  } else if (next.tier != null) {
+    url = `/api?tier=${next.tier}`;
+  } else if (next.pkg === "all") {
+    url = "/api?pkg=all";
+  }
+  const current = window.location.pathname + window.location.search + window.location.hash;
+  if (current !== url) {
+    window.history.replaceState(null, "", url);
+  }
+}
+
+function formatKindBreakdown(meta: PkgStat): string {
+  const parts: string[] = [];
+  const entries: [ApiKind, string, string][] = [
+    ["service", "service", "services"],
+    ["fn", "fn", "fns"],
+    ["struct", "struct", "structs"],
+    ["enum", "enum", "enums"],
+    ["const", "const", "consts"],
+  ];
+  for (const [k, singular, plural] of entries) {
+    const n = meta.kinds[k] ?? 0;
+    if (n > 0) parts.push(`${n} ${n === 1 ? singular : plural}`);
+  }
+  return parts.join(" · ");
+}
+
+function matchesAll(text: string, tokens: readonly string[]): boolean {
+  for (let i = 0; i < tokens.length; i++) {
+    if (!text.includes(tokens[i])) return false;
+  }
+  return true;
+}
 
 function InlineDoc({ text }: { text: string }) {
   const parts = text.split(/(`[^`]+`)/g);
@@ -44,61 +115,383 @@ function InlineDoc({ text }: { text: string }) {
   );
 }
 
+function SymbolCard({
+  item,
+  isTarget,
+  isExpanded,
+  showAllMethods,
+  onToggleExpand,
+  onAnchor,
+}: {
+  item: ApiItem;
+  isTarget: boolean;
+  isExpanded: boolean;
+  showAllMethods: boolean;
+  onToggleExpand: (id: string) => void;
+  onAnchor: (id: string) => void;
+}) {
+  const totalMethods = item.methods?.length ?? 0;
+  const hasManyMethods = totalMethods > 6;
+  const methodsId = `${item.id}-methods`;
+  const methods = item.methods
+    ? hasManyMethods && !isExpanded && !showAllMethods
+      ? item.methods.slice(0, 6)
+      : item.methods
+    : undefined;
+  const location = item.file ? `${item.file}:${item.line}` : "";
+
+  return (
+    <section id={item.id} className="api-card" data-target={isTarget || undefined}>
+      <div className="api-card-head">
+        <div className="api-card-sig">
+          {item.attrs.length > 0 && (
+            <span className="tk-a" style={{ marginRight: 6 }}>
+              {item.attrs.join(" ")}
+            </span>
+          )}
+          <code dangerouslySetInnerHTML={{ __html: highlightBlood(item.signature) }} />
+        </div>
+        <div className="api-card-tags">
+          {location && (
+            <span className="api-card-loc mono tnum" title={location}>
+              {location}
+            </span>
+          )}
+          <StatusTag>{item.pkg}</StatusTag>
+          <StatusTag tone={item.kind === "service" ? "ink" : "neutral"}>{item.kind}</StatusTag>
+          {item.needs.map((n) => (
+            <StatusTag key={n} tone="info">
+              needs {n}
+            </StatusTag>
+          ))}
+          {item.fails.map((f) => (
+            <StatusTag key={f} tone="warn">
+              fails {f}
+            </StatusTag>
+          ))}
+          <CopyButton text={item.signature} label="Copy" ariaLabel={`Copy ${item.name} signature`} />
+          <a
+            href={`#${item.id}`}
+            className="api-card-anchor mono"
+            aria-label={`Copy link to ${item.pkg}.${item.name}`}
+            title={`Link to #${item.id}`}
+            onClick={(e) => {
+              e.preventDefault();
+              onAnchor(item.id);
+            }}
+          >
+            #
+          </a>
+        </div>
+      </div>
+      {item.doc && (
+        <p className="api-card-doc">
+          <InlineDoc text={item.doc} />
+        </p>
+      )}
+
+      {methods && methods.length > 0 && (
+        <div id={methodsId} className="api-members">
+          {methods.map((m) => (
+            <div key={m.name} className="api-member">
+              <div className="api-member-sig">
+                <code dangerouslySetInnerHTML={{ __html: highlightBlood(m.signature) }} />
+              </div>
+              <CopyButton
+                text={`${item.namespace}.${item.name}.${m.name}()`}
+                label="Copy"
+                ariaLabel={`Copy ${item.name}.${m.name} call`}
+              />
+              {m.doc && (
+                <div className="api-member-doc">
+                  <InlineDoc text={m.doc} />
+                </div>
+              )}
+            </div>
+          ))}
+          {hasManyMethods && !showAllMethods && (
+            <div className="api-more-row">
+              <button
+                type="button"
+                className="whisper"
+                aria-expanded={isExpanded}
+                aria-controls={methodsId}
+                aria-label={
+                  isExpanded
+                    ? `Show fewer methods for ${item.name}`
+                    : `Show all ${totalMethods} methods for ${item.name}`
+                }
+                onClick={() => onToggleExpand(item.id)}
+              >
+                {isExpanded ? "Show fewer methods" : `Show all ${totalMethods} methods`}
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {item.fields && item.fields.length > 0 && (
+        <div className="api-members">
+          {item.fields.map((f) => (
+            <div key={f.name} className="api-member">
+              <div className="api-member-sig">
+                <span className="tk-k">pub</span> {f.name}
+                <span className="tk-p">:</span> <span className="tk-t">{f.type}</span>
+              </div>
+              {f.doc && (
+                <div className="api-member-doc">
+                  <InlineDoc text={f.doc} />
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+
+      {item.variants && item.variants.length > 0 && (
+        <div className="api-members">
+          {item.variants.map((v) => (
+            <div key={v.name} className="api-member">
+              <div className="api-member-sig">
+                <span className="tk-a">.{v.name}</span>
+              </div>
+              {v.doc && (
+                <div className="api-member-doc">
+                  <InlineDoc text={v.doc} />
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+    </section>
+  );
+}
+
 export function ApiPage() {
-  const { hash: routeHash } = useRoute();
-  const [query, setQuery] = useState("");
-  const [kind, setKind] = useState<ApiKind | "all">("all");
+  const { path: routePath, hash: routeHash } = useRoute();
+
+  // Deterministic SSR initial state: default package "marrow" is synchronously seeded.
   const [pkg, setPkg] = useState<string>("marrow");
+  const [selectedTier, setSelectedTier] = useState<number | null>(null);
+  const [kind, setKind] = useState<ApiKind | "all">("all");
+  const [query, setQuery] = useState("");
+  const [pkgFilter, setPkgFilter] = useState("");
+  const [expandedTiers, setExpandedTiers] = useState<Record<number, boolean>>({ 3: true });
   const [visibleLimit, setVisibleLimit] = useState(DEFAULT_VISIBLE);
-  const [pendingTargetId, setPendingTargetId] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  const [showAllUsedBy, setShowAllUsedBy] = useState(false);
   const [pkgOpen, setPkgOpen] = useState(false);
+
+  // Async chunk / search-index state (synced against apiLoader caches).
+  const [cacheTick, setCacheTick] = useState(0);
+  const [pkgLoading, setPkgLoading] = useState<string | null>(null);
+  const [pkgError, setPkgError] = useState<string | null>(null);
+  const [searchEntries, setSearchEntries] = useState<readonly ApiSearchEntry[] | null>(() => getCachedSearchIndex());
+  const [searchLoading, setSearchLoading] = useState(false);
+  const [searchError, setSearchError] = useState(false);
+
+  // Hash deep-link target state.
+  const [pendingTargetId, setPendingTargetId] = useState<string | null>(null);
+  const [highlightedId, setHighlightedId] = useState<string | null>(null);
+
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const toolbarRef = useRef<HTMLDivElement | null>(null);
+  const railRef = useRef<HTMLElement | null>(null);
+  const cardsRef = useRef<HTMLDivElement | null>(null);
   const kindRef = useRef<ApiKind | "all">(kind);
+  const pkgRef = useRef<string>(pkg);
+  const tierRef = useRef<number | null>(selectedTier);
 
   useEffect(() => {
     kindRef.current = kind;
   }, [kind]);
+  useEffect(() => {
+    pkgRef.current = pkg;
+  }, [pkg]);
+  useEffect(() => {
+    tierRef.current = selectedTier;
+  }, [selectedTier]);
 
-  const syncFromHash = useCallback((rawHash: string) => {
-    const targetId = decodeHashId(rawHash);
-    if (!targetId) {
-      setPendingTargetId(null);
-      return;
-    }
-    const target = API_ITEM_BY_ID.get(targetId);
-    if (!target) {
-      setPendingTargetId(null);
-      return;
-    }
-    const nextKind: ApiKind | "all" =
-      kindRef.current === "all" || kindRef.current === target.kind ? kindRef.current : "all";
-    let targetIndex = 0;
-    for (let i = 0; i < API_ITEMS.length; i++) {
-      const item = API_ITEMS[i];
-      if (item.id === target.id) break;
-      if (item.pkg === target.pkg && (nextKind === "all" || item.kind === nextKind)) {
-        targetIndex++;
+  // Restore saved collapsed/expanded tier groups on client only (avoids SSR mismatch).
+  useEffect(() => {
+    try {
+      const raw = window.sessionStorage.getItem(TIER_FOLD_STORAGE_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as Record<string, boolean>;
+      if (parsed && typeof parsed === "object") {
+        const next: Record<number, boolean> = {};
+        for (let t = 0; t <= 7; t++) {
+          if (typeof parsed[String(t)] === "boolean") next[t] = parsed[String(t)];
+        }
+        if (Object.keys(next).length > 0) setExpandedTiers(next);
       }
+    } catch {
+      // Ignore storage errors.
     }
-    setPkg(target.pkg);
-    setKind(nextKind);
-    setQuery((prev) => (prev ? "" : prev));
-    setVisibleLimit(Math.max(DEFAULT_VISIBLE, targetIndex + 1));
-    setPendingTargetId(target.id);
-    setPkgOpen(false);
+  }, []);
+
+  const persistTiers = useCallback((next: Record<number, boolean>) => {
+    try {
+      window.sessionStorage.setItem(TIER_FOLD_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // Ignore storage errors.
+    }
+  }, []);
+
+  const expandTier = useCallback(
+    (tier: number) => {
+      setExpandedTiers((prev) => {
+        if (prev[tier]) return prev;
+        const next = { ...prev, [tier]: true };
+        persistTiers(next);
+        return next;
+      });
+    },
+    [persistTiers]
+  );
+
+  const toggleTierGroup = useCallback(
+    (tier: number) => {
+      setExpandedTiers((prev) => {
+        const next = { ...prev, [tier]: !prev[tier] };
+        persistTiers(next);
+        return next;
+      });
+    },
+    [persistTiers]
+  );
+
+  // Sync state from route hash (#pkg:kind:name) or query (?pkg=..., ?tier=...).
+  const syncFromLocation = useCallback(
+    (rawPath: string, rawHash: string) => {
+      const targetId = decodeHashId(rawHash);
+      if (targetId && targetId.includes(":")) {
+        const colonIdx = targetId.indexOf(":");
+        const targetPkg = targetId.slice(0, colonIdx);
+        const meta = PKG_BY_NAME.get(targetPkg);
+        if (meta) {
+          setPkg(meta.pkg);
+          setQuery((prev) => (prev ? "" : prev));
+          if (tierRef.current !== null && tierRef.current !== meta.tier) {
+            setSelectedTier(null);
+          }
+          expandTier(meta.tier);
+          setPendingTargetId(targetId);
+          setPkgOpen(false);
+          setShowAllUsedBy(false);
+          return;
+        }
+      }
+
+      const params = parseQueryParams(rawPath);
+      const qPkg = params.get("pkg");
+      const qTier = params.get("tier");
+
+      if (qPkg === "all") {
+        setPkg("all");
+        setQuery("");
+        setPendingTargetId(null);
+      } else if (qPkg && PKG_BY_NAME.has(qPkg)) {
+        const meta = PKG_BY_NAME.get(qPkg)!;
+        setPkg(meta.pkg);
+        setQuery("");
+        setPendingTargetId(null);
+        setShowAllUsedBy(false);
+        expandTier(meta.tier);
+        if (qTier === null && tierRef.current !== null && tierRef.current !== meta.tier) {
+          setSelectedTier(null);
+        }
+      }
+
+      if (qTier !== null) {
+        const parsedTier = Number(qTier);
+        if (Number.isInteger(parsedTier) && parsedTier >= 0 && parsedTier <= 7) {
+          setSelectedTier(parsedTier);
+          expandTier(parsedTier);
+          if (!qPkg) {
+            setPkg("all");
+          }
+        }
+      }
+    },
+    [expandTier]
+  );
+
+  useEffect(() => {
+    syncFromLocation(routePath, routeHash || window.location.hash);
+  }, [routePath, routeHash, syncFromLocation]);
+
+  useEffect(() => {
+    const onHashOrPop = () => syncFromLocation(window.location.pathname + window.location.search, window.location.hash);
+    window.addEventListener("hashchange", onHashOrPop);
+    window.addEventListener("popstate", onHashOrPop);
+    return () => {
+      window.removeEventListener("hashchange", onHashOrPop);
+      window.removeEventListener("popstate", onHashOrPop);
+    };
+  }, [syncFromLocation]);
+
+  // Fetch per-package JSON chunk when viewing an uncached package.
+  const ensurePackageLoaded = useCallback((targetPkg: string) => {
+    if (targetPkg === "all" || !PKG_BY_NAME.has(targetPkg)) return;
+    if (getCachedPackageApi(targetPkg) !== undefined) {
+      setPkgError(null);
+      return;
+    }
+    setPkgLoading(targetPkg);
+    setPkgError(null);
+    loadPackageApi(targetPkg)
+      .then(() => {
+        setPkgLoading((cur) => (cur === targetPkg ? null : cur));
+        setCacheTick((t) => t + 1);
+      })
+      .catch((err) => {
+        setPkgLoading((cur) => (cur === targetPkg ? null : cur));
+        if (pkgRef.current === targetPkg) {
+          setPkgError(err instanceof Error ? err.message : `Could not load ${targetPkg} symbols.`);
+        }
+      });
   }, []);
 
   useEffect(() => {
-    syncFromHash(routeHash || window.location.hash);
-  }, [routeHash, syncFromHash]);
+    if (pkg !== "all") {
+      ensurePackageLoaded(pkg);
+    }
+  }, [pkg, ensurePackageLoaded]);
 
+  const trimmedQuery = query.trim();
+  const hasQuery = trimmedQuery.length > 0;
+
+  // Fetch lazy search-index.json only when the user types in the /api search box.
   useEffect(() => {
-    const onHashChange = () => syncFromHash(window.location.hash);
-    window.addEventListener("hashchange", onHashChange);
-    return () => window.removeEventListener("hashchange", onHashChange);
-  }, [syncFromHash]);
+    if (!hasQuery) return;
+    if (searchEntries !== null) return;
+    const cached = getCachedSearchIndex();
+    if (cached !== null) {
+      setSearchEntries(cached);
+      return;
+    }
+    let cancelled = false;
+    setSearchLoading(true);
+    setSearchError(false);
+    loadSearchIndex()
+      .then((entries) => {
+        if (cancelled) return;
+        setSearchEntries(entries);
+        setSearchLoading(false);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setSearchLoading(false);
+        setSearchError(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [hasQuery, searchEntries]);
 
+  // Keyboard shortcut `/` to focus search input.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const t = e.target as HTMLElement | null;
@@ -112,92 +505,342 @@ export function ApiPage() {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
+  // Mobile overlay sheet: Escape to close, body scroll lock, scroll active package into view.
   useEffect(() => {
     if (!pkgOpen) return;
+    const isMobile = typeof window !== "undefined" && window.matchMedia("(max-width: 900px)").matches;
+    const prevOverflow = document.body.style.overflow;
+    if (isMobile) {
+      document.body.style.overflow = "hidden";
+    }
+    const raf = requestAnimationFrame(() => {
+      const active = railRef.current?.querySelector<HTMLElement>('.api-pkg-btn[data-active="true"]');
+      active?.scrollIntoView({ block: "nearest" });
+    });
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") setPkgOpen(false);
     };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    return () => {
+      cancelAnimationFrame(raf);
+      window.removeEventListener("keydown", onKey);
+      if (isMobile) {
+        document.body.style.overflow = prevOverflow;
+      }
+    };
   }, [pkgOpen]);
 
-  const trimmedQuery = query.trim();
-  const hasQuery = trimmedQuery.length > 0;
+  // Active package's full items (synchronous for marrow & already-cached packages).
+  const activePkgItems = useMemo(() => {
+    if (pkg === "all") return undefined;
+    void cacheTick;
+    return getCachedPackageApi(pkg);
+  }, [pkg, cacheTick]);
 
-  const filtered = useMemo(() => {
-    const q = trimmedQuery.toLowerCase();
-    return API_ITEMS.filter((item) => {
-      if (pkg !== "all" && !q && item.pkg !== pkg) return false;
-      if (kind !== "all" && item.kind !== kind) return false;
-      if (!q) return true;
-      if (
-        item.name.toLowerCase().includes(q) ||
-        item.pkg.toLowerCase().includes(q) ||
-        item.signature.toLowerCase().includes(q) ||
-        item.doc.toLowerCase().includes(q)
-      ) {
-        return true;
-      }
-      if (item.methods?.some((m) => m.name.toLowerCase().includes(q) || m.doc.toLowerCase().includes(q))) {
-        return true;
-      }
-      return false;
-    });
-  }, [trimmedQuery, kind, pkg]);
-
-  const activePkgMeta = API_PACKAGES.find((p) => p.pkg === pkg);
-  const activePkgLabel = hasQuery || pkg === "all" ? "All packages" : pkg;
-  const visible = useMemo(() => filtered.slice(0, visibleLimit), [filtered, visibleLimit]);
-  const banner = hasQuery
-    ? {
-        title: "Search results",
-        mono: false,
-        tag: "All packages",
-        desc: `Matching "${trimmedQuery}" across ${API_PACKAGES.length} packages.`,
-      }
-    : activePkgMeta
-      ? {
-          title: activePkgMeta.dir,
-          mono: true,
-          tag: `Tier ${activePkgMeta.tier}`,
-          desc: activePkgMeta.summary,
-        }
-      : {
-          title: "All packages",
-          mono: false,
-          tag: `${API_PACKAGES.length} packages`,
-          desc: `Browse all ${API_ITEMS.length} symbols across ${API_PACKAGES.length} packages.`,
-        };
-
+  // Resolve pending deep-link target once its package items have loaded.
   useEffect(() => {
-    if (!pendingTargetId) return;
-    const cardId = encodeURIComponent(pendingTargetId);
+    if (!pendingTargetId || !activePkgItems) return;
+    const colonIdx = pendingTargetId.indexOf(":");
+    const targetPkg = colonIdx >= 0 ? pendingTargetId.slice(0, colonIdx) : "";
+    if (targetPkg && targetPkg !== pkg) return;
+
+    const target = activePkgItems.find((it) => it.id === pendingTargetId);
+    if (!target) {
+      setPendingTargetId(null);
+      return;
+    }
+
+    const nextKind: ApiKind | "all" =
+      kindRef.current === "all" || kindRef.current === target.kind ? kindRef.current : "all";
+    if (nextKind !== kindRef.current) {
+      setKind(nextKind);
+    }
+
+    let targetIndex = 0;
+    for (let i = 0; i < activePkgItems.length; i++) {
+      const it = activePkgItems[i];
+      if (it.id === target.id) break;
+      if (nextKind === "all" || it.kind === nextKind) targetIndex++;
+    }
+    setVisibleLimit((prev) => Math.max(prev, DEFAULT_VISIBLE, targetIndex + 1));
+
     const raf = requestAnimationFrame(() => {
-      const el = document.getElementById(cardId);
+      const el = document.getElementById(pendingTargetId);
       if (!el) return;
-      el.scrollIntoView({ block: "start" });
+      el.scrollIntoView({ behavior: "smooth", block: "start" });
+      setHighlightedId(pendingTargetId);
       setPendingTargetId((cur) => (cur === pendingTargetId ? null : cur));
     });
     return () => cancelAnimationFrame(raf);
-  }, [pendingTargetId, visible]);
+  }, [pendingTargetId, activePkgItems, pkg]);
+
+  const activePkgMeta = pkg !== "all" ? PKG_BY_NAME.get(pkg) : undefined;
+  const activeTierMeta = selectedTier !== null ? TIER_META[selectedTier] : undefined;
+
+  const filteredPkgItems = useMemo(() => {
+    if (!activePkgItems) return [];
+    if (kind === "all") return activePkgItems;
+    return activePkgItems.filter((it) => it.kind === kind);
+  }, [activePkgItems, kind]);
+
+  // Cross-package search using lazy search-index.json.
+  const searchMatches = useMemo(() => {
+    if (!hasQuery || !searchEntries) return [];
+    const q = trimmedQuery.toLowerCase();
+    const tokens = /\s/.test(q) ? q.split(/\s+/) : null;
+    const exact: ApiSearchEntry[] = [];
+    const prefix: ApiSearchEntry[] = [];
+    const rest: ApiSearchEntry[] = [];
+
+    for (let i = 0; i < searchEntries.length; i++) {
+      const s = searchEntries[i];
+      if (kind !== "all" && s.kind !== kind) continue;
+      if (selectedTier !== null) {
+        const meta = PKG_BY_NAME.get(s.pkg);
+        if (!meta || meta.tier !== selectedTier) continue;
+      }
+      if (!tokens) {
+        if (s.nameLow === q || s.labelLow === q) {
+          exact.push(s);
+        } else if (s.nameLow.startsWith(q) || s.labelLow.startsWith(q) || s.pkgLow === q) {
+          prefix.push(s);
+        } else if (s.nameLow.includes(q) || s.pkgLow.includes(q) || s.sigLow.includes(q)) {
+          rest.push(s);
+        }
+      } else {
+        const combined = `${s.labelLow} ${s.kind} ${s.sigLow}`;
+        if (s.labelLow === q) exact.push(s);
+        else if (matchesAll(s.labelLow, tokens)) prefix.push(s);
+        else if (matchesAll(combined, tokens)) rest.push(s);
+      }
+    }
+    return [...exact, ...prefix, ...rest];
+  }, [hasQuery, searchEntries, trimmedQuery, kind, selectedTier]);
+
+  // Packages visible in the "All packages" / tier overview view.
+  const overviewPackages = useMemo(() => {
+    const base = selectedTier !== null ? PKGS_BY_TIER[selectedTier] : API_MANIFEST;
+    if (kind === "all") return base;
+    return base.filter((p) => (p.kinds[kind] ?? 0) > 0);
+  }, [selectedTier, kind]);
+
+  // Packages grouped by tier for the left rail (filtered by selectedTier & pkgFilter).
+  const trimmedPkgFilter = pkgFilter.trim().toLowerCase();
+  const railGroups = useMemo(() => {
+    const tiers = selectedTier !== null ? [selectedTier] : [0, 1, 2, 3, 4, 5, 6, 7];
+    const groups: { tier: number; pkgs: PkgStat[] }[] = [];
+    for (const t of tiers) {
+      const list = PKGS_BY_TIER[t];
+      const matched = trimmedPkgFilter
+        ? list.filter(
+            (p) =>
+              p.pkg.toLowerCase().includes(trimmedPkgFilter) ||
+              p.path.toLowerCase().includes(trimmedPkgFilter) ||
+              p.summary.toLowerCase().includes(trimmedPkgFilter)
+          )
+        : list;
+      if (matched.length > 0 || !trimmedPkgFilter) {
+        groups.push({ tier: t, pkgs: matched });
+      }
+    }
+    return groups;
+  }, [selectedTier, trimmedPkgFilter]);
+
+  const railScopeSymbolCount = useMemo(() => {
+    const list = selectedTier !== null ? PKGS_BY_TIER[selectedTier] : API_MANIFEST;
+    return list.reduce((acc, p) => acc + p.itemCount, 0);
+  }, [selectedTier]);
+
+  const selectPackage = useCallback(
+    (nextPkg: string, opts?: { scrollToCards?: boolean }) => {
+      const meta = PKG_BY_NAME.get(nextPkg);
+      setPkg(nextPkg);
+      setQuery("");
+      setVisibleLimit(DEFAULT_VISIBLE);
+      setPendingTargetId(null);
+      setHighlightedId(null);
+      setShowAllUsedBy(false);
+      setPkgOpen(false);
+      if (meta) {
+        expandTier(meta.tier);
+        if (selectedTier !== null && selectedTier !== meta.tier) {
+          setSelectedTier(null);
+          replaceApiUrl({ pkg: meta.pkg, tier: null });
+        } else {
+          replaceApiUrl({ pkg: meta.pkg, tier: selectedTier });
+        }
+      } else {
+        replaceApiUrl({ pkg: "all", tier: selectedTier });
+      }
+      if (opts?.scrollToCards && cardsRef.current) {
+        cardsRef.current.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
+    },
+    [expandTier, selectedTier]
+  );
+
+  const selectTier = useCallback(
+    (tier: number) => {
+      const nextTier = selectedTier === tier ? null : tier;
+      setSelectedTier(nextTier);
+      setVisibleLimit(DEFAULT_VISIBLE);
+      setPendingTargetId(null);
+      if (nextTier !== null) {
+        expandTier(nextTier);
+        const curMeta = PKG_BY_NAME.get(pkg);
+        if (!curMeta || curMeta.tier !== nextTier) {
+          setPkg("all");
+          replaceApiUrl({ pkg: "all", tier: nextTier });
+        } else {
+          replaceApiUrl({ pkg: curMeta.pkg, tier: nextTier });
+        }
+      } else {
+        replaceApiUrl({ pkg, tier: null });
+      }
+    },
+    [selectedTier, expandTier, pkg]
+  );
+
+  const jumpToSymbol = useCallback(
+    (symbolId: string) => {
+      const colonIdx = symbolId.indexOf(":");
+      const targetPkg = colonIdx >= 0 ? symbolId.slice(0, colonIdx) : "";
+      const meta = PKG_BY_NAME.get(targetPkg);
+      if (!meta) return;
+      setPkg(meta.pkg);
+      setQuery("");
+      setShowAllUsedBy(false);
+      setPkgOpen(false);
+      if (selectedTier !== null && selectedTier !== meta.tier) {
+        setSelectedTier(null);
+      }
+      expandTier(meta.tier);
+      setPendingTargetId(symbolId);
+      replaceApiUrl({ hash: symbolId });
+    },
+    [selectedTier, expandTier]
+  );
+
+  const handleAnchor = useCallback((symbolId: string) => {
+    replaceApiUrl({ hash: symbolId });
+    setHighlightedId(symbolId);
+    const el = document.getElementById(symbolId);
+    if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
+    if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      navigator.clipboard.writeText(`${window.location.origin}/api#${symbolId}`).catch(() => {});
+    }
+  }, []);
+
+  const handleToggleExpand = useCallback((id: string) => {
+    setExpanded((e) => ({ ...e, [id]: !e[id] }));
+  }, []);
+
+  const visiblePkgItems = useMemo(() => filteredPkgItems.slice(0, visibleLimit), [filteredPkgItems, visibleLimit]);
+  const visibleSearchMatches = useMemo(() => searchMatches.slice(0, visibleLimit), [searchMatches, visibleLimit]);
+
+  const mobileLabel = hasQuery
+    ? selectedTier !== null
+      ? `Search T${selectedTier}`
+      : "Search all"
+    : activePkgMeta
+      ? `T${activePkgMeta.tier} · ${activePkgMeta.pkg}`
+      : selectedTier !== null
+        ? `All in T${selectedTier}`
+        : "All packages";
+
+  const hasActiveFilter = kind !== "all" || hasQuery;
+
+  const visibleUsedBy = activePkgMeta
+    ? showAllUsedBy
+      ? activePkgMeta.usedBy
+      : activePkgMeta.usedBy.slice(0, INITIAL_USED_BY_LIMIT)
+    : [];
+  const hiddenUsedByCount = activePkgMeta ? Math.max(0, activePkgMeta.usedBy.length - visibleUsedBy.length) : 0;
+
+  // Lookup map for cached packages while rendering cross-package search results.
+  const cachedItemLookup = useCallback(
+    (entry: ApiSearchEntry): ApiItem | undefined => {
+      void cacheTick;
+      const list = getCachedPackageApi(entry.pkg);
+      if (!list) return undefined;
+      return list.find((it) => it.id === entry.id);
+    },
+    [cacheTick]
+  );
+
+  const isPackageLoading = !hasQuery && pkg !== "all" && activePkgItems === undefined && pkgLoading === pkg;
 
   return (
     <div className="wrap">
       <div className="api-head">
         <h1 className="docs-h1">API reference</h1>
         <p className="sec-sub">
-          {API_ITEMS.length} symbols across {API_PACKAGES.length} packages, parsed directly from{" "}
-          <span className="mono">.blood</span> source.
+          {API_METADATA.itemCount.toLocaleString("en-US")} symbols across {WORKSPACE_PACKAGE_COUNT} workspace packages
+          in Tiers 0-7, parsed directly from <span className="mono">.blood</span> source.
         </p>
       </div>
 
-      <div className="api-toolbar">
+      {/* 8-segment proportional Tier 0..7 architecture bar */}
+      <section className="api-tiers" aria-label="Filter packages by architecture tier">
+        <div className="api-tier-bar" role="group" aria-label="Architecture tiers 0 through 7">
+          {TIER_META.map((tm) => {
+            const count = API_METADATA.tierCounts[tm.tier] ?? 0;
+            const isActive = selectedTier === tm.tier;
+            return (
+              <button
+                key={tm.tier}
+                type="button"
+                className="api-tier-seg"
+                data-active={isActive || undefined}
+                aria-pressed={isActive}
+                style={{ flex: `${count + 6} 1 0%` }}
+                title={`Tier ${tm.tier}: ${tm.label} (${count} ${count === 1 ? "package" : "packages"})`}
+                onClick={() => selectTier(tm.tier)}
+              >
+                <span className="api-tier-seg-top">
+                  <span className="api-tier-code mono tnum">T{tm.tier}</span>
+                  <span className="api-tier-count mono tnum">{count}</span>
+                </span>
+                <span className="api-tier-short">{tm.short}</span>
+              </button>
+            );
+          })}
+        </div>
+        <div className="api-tier-caption">
+          {activeTierMeta ? (
+            <>
+              <span className="api-tier-caption-text">
+                <strong className="mono tnum">T{activeTierMeta.tier}</strong> {activeTierMeta.label}:{" "}
+                <span className="api-tier-caption-desc">{activeTierMeta.desc}</span>
+              </span>
+              <button
+                type="button"
+                className="whisper api-tier-clear"
+                onClick={() => selectTier(activeTierMeta.tier)}
+              >
+                Show all tiers
+              </button>
+            </>
+          ) : (
+            <span className="api-tier-caption-text api-tier-caption-desc">
+              Strict package DAG: <code className="inline-code">Tier(dep) &lt; Tier(pkg)</code> across{" "}
+              {WORKSPACE_PACKAGE_COUNT} packages. Click a tier to filter.
+            </span>
+          )}
+        </div>
+      </section>
+
+      <div ref={toolbarRef} className="api-toolbar">
         <div className="api-search-wrap">
           <IconSearch size={13} className="api-search-icon" />
           <input
             ref={inputRef}
             className="api-search-input"
-            placeholder="Filter packages and symbols…"
+            placeholder={
+              selectedTier !== null
+                ? `Search symbols in Tier ${selectedTier}...`
+                : `Search ${API_METADATA.itemCount.toLocaleString("en-US")} symbols across ${WORKSPACE_PACKAGE_COUNT} packages...`
+            }
             value={query}
             onChange={(e) => {
               setQuery(e.target.value);
@@ -206,9 +849,23 @@ export function ApiPage() {
             }}
             aria-label="Search API symbols"
           />
-          <span className="api-search-kbd" aria-hidden="true">
-            <Keycap>/</Keycap>
-          </span>
+          {hasQuery ? (
+            <button
+              type="button"
+              className="api-search-clear"
+              aria-label="Clear search"
+              onClick={() => {
+                setQuery("");
+                inputRef.current?.focus();
+              }}
+            >
+              Clear
+            </button>
+          ) : (
+            <span className="api-search-kbd" aria-hidden="true">
+              <Keycap>/</Keycap>
+            </span>
+          )}
         </div>
 
         <div className="tabs" role="tablist" aria-label="Filter by symbol kind">
@@ -232,198 +889,460 @@ export function ApiPage() {
         </div>
       </div>
 
+      {/* Fixed/sticky 44px mobile package-picker sub-bar (<= 900px) */}
+      <div className="api-mobile-bar-slot">
+      <div className="api-mobile-bar" data-open={pkgOpen || undefined}>
+        <button
+          type="button"
+          className="api-mobile-trigger"
+          aria-expanded={pkgOpen}
+          aria-controls="api-pkg-rail"
+          aria-label={`Package menu, selected ${mobileLabel}`}
+          onClick={() => setPkgOpen((v) => !v)}
+        >
+          <IconMenu size={14} />
+          <span className="api-mobile-label mono">{mobileLabel}</span>
+          <IconChevron size={12} className="api-mobile-chev" />
+        </button>
+        <span className="api-mobile-divider" aria-hidden="true" />
+        <button
+          type="button"
+          className="api-mobile-filter"
+          data-active={hasActiveFilter || undefined}
+          aria-label="Jump to search and kind filter"
+          onClick={() => {
+            setPkgOpen(false);
+            toolbarRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+            requestAnimationFrame(() => inputRef.current?.focus());
+          }}
+        >
+          <IconSearch size={13} />
+          <span>{kind !== "all" ? KINDS.find((k) => k.id === kind)?.label ?? "Filter" : "Filter"}</span>
+        </button>
+      </div>
+      </div>
+
+      {pkgOpen && (
+        <div
+          className="api-sheet-scrim"
+          role="presentation"
+          onClick={() => setPkgOpen(false)}
+        />
+      )}
+
       <div className="api-layout">
-        <aside className="api-rail" data-open={pkgOpen || undefined} aria-label="Packages">
-          <button
-            type="button"
-            className="mobile-rail-toggle"
-            aria-expanded={pkgOpen}
-            aria-controls="api-pkg-nav"
-            aria-label={
-              hasQuery
-                ? "Package menu, searching all packages"
-                : `Package menu, selected ${activePkgLabel}`
-            }
-            onClick={() => setPkgOpen((v) => !v)}
-          >
-            <span className="mobile-rail-left">
-              <IconMenu size={15} />
-              <span className="mobile-rail-group">Package</span>
-              <span className="mobile-rail-sep" aria-hidden="true">/</span>
-              <span className="mobile-rail-cur mono">{activePkgLabel}</span>
-            </span>
-            <IconChevron size={13} className="mobile-rail-chev" />
-          </button>
+        <aside
+          id="api-pkg-rail"
+          ref={railRef}
+          className="api-rail"
+          data-open={pkgOpen || undefined}
+          aria-label="Packages"
+        >
+          <div className="api-rail-filter-wrap">
+            <IconSearch size={12} className="api-rail-filter-icon" />
+            <input
+              type="text"
+              className="api-rail-filter"
+              placeholder={`Filter ${selectedTier !== null ? PKGS_BY_TIER[selectedTier].length : WORKSPACE_PACKAGE_COUNT} packages...`}
+              value={pkgFilter}
+              onChange={(e) => setPkgFilter(e.target.value)}
+              aria-label="Filter package list"
+            />
+            {pkgFilter && (
+              <button
+                type="button"
+                className="api-rail-filter-clear"
+                aria-label="Clear package filter"
+                onClick={() => setPkgFilter("")}
+              >
+                x
+              </button>
+            )}
+          </div>
+
           <div id="api-pkg-nav" className="api-pkg-list" role="group" aria-label="Filter by package">
             <button
               type="button"
               className="api-pkg-btn"
               data-active={pkg === "all" && !hasQuery}
               aria-pressed={pkg === "all" && !hasQuery}
-              aria-label={`All packages, ${API_ITEMS.length} symbols`}
-              onClick={() => {
-                setPkg("all");
-                setQuery("");
-                setVisibleLimit(DEFAULT_VISIBLE);
-                setPendingTargetId(null);
-                setPkgOpen(false);
-              }}
+              onClick={() => selectPackage("all")}
             >
-              <span>All packages</span>
-              <span className="mono tnum api-pkg-count">{API_ITEMS.length}</span>
+              <span className="api-pkg-name">
+                {selectedTier !== null ? `All in Tier ${selectedTier}` : "All packages"}
+              </span>
+              <span className="mono tnum api-pkg-count">{railScopeSymbolCount}</span>
             </button>
-            {API_PACKAGES.map((p) => {
-              const isSelected = pkg === p.pkg && !hasQuery;
-              return (
-                <button
-                  key={p.pkg}
-                  type="button"
-                  className="api-pkg-btn"
-                  data-active={isSelected}
-                  aria-pressed={isSelected}
-                  aria-label={`${p.pkg}, ${p.count} ${p.count === 1 ? "symbol" : "symbols"}`}
-                  onClick={() => {
-                    setPkg(p.pkg);
-                    setQuery("");
-                    setVisibleLimit(DEFAULT_VISIBLE);
-                    setPendingTargetId(null);
-                    setPkgOpen(false);
-                  }}
-                >
-                  <span className="mono">{p.pkg}</span>
-                  <span className="mono tnum api-pkg-count">{p.count}</span>
-                </button>
-              );
-            })}
+
+            {railGroups.length === 0 ? (
+              <div className="api-rail-empty">No packages match "{pkgFilter.trim()}".</div>
+            ) : (
+              railGroups.map(({ tier, pkgs }) => {
+                const tm = TIER_META[tier];
+                const isOpen = trimmedPkgFilter.length > 0 || selectedTier === tier || Boolean(expandedTiers[tier]);
+                const groupId = `api-tier-group-${tier}`;
+                return (
+                  <div key={tier} className="api-tier-group" data-open={isOpen || undefined}>
+                    <button
+                      type="button"
+                      className="api-tier-group-btn"
+                      aria-expanded={isOpen}
+                      aria-controls={groupId}
+                      onClick={() => toggleTierGroup(tier)}
+                    >
+                      <span className="api-tier-group-left">
+                        <IconChevron size={11} className="api-tier-group-chev" />
+                        <span className="api-tier-group-title">
+                          Tier {tier} · {tm.short}
+                        </span>
+                      </span>
+                      <span className="api-tier-group-count mono tnum">{pkgs.length}</span>
+                    </button>
+                    {isOpen && (
+                      <div id={groupId} className="api-tier-group-list">
+                        {pkgs.map((p) => {
+                          const isSelected = pkg === p.pkg && !hasQuery;
+                          return (
+                            <button
+                              key={p.pkg}
+                              type="button"
+                              className="api-pkg-btn"
+                              data-active={isSelected}
+                              aria-pressed={isSelected}
+                              title={`${p.path} (${p.itemCount} symbols)`}
+                              onClick={() => selectPackage(p.pkg)}
+                            >
+                              <span className="api-pkg-name mono">{p.pkg}</span>
+                              <span className="mono tnum api-pkg-count">{p.itemCount}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                );
+              })
+            )}
           </div>
         </aside>
 
-        <div className="api-cards">
+        <div ref={cardsRef} className="api-cards">
+          {/* Package / search / overview banner */}
           <div className="bench api-pkg-banner">
-            <div className="api-pkg-banner-main">
-              <div className="api-pkg-banner-row">
-                <strong className={banner.mono ? "mono" : undefined}>{banner.title}</strong>
-                <StatusTag>{banner.tag}</StatusTag>
-              </div>
-              <div className="api-pkg-banner-desc">{banner.desc}</div>
-            </div>
-            <span className="mono tnum api-pkg-count">
-              {visible.length < filtered.length
-                ? `${visible.length} of ${filtered.length} shown`
-                : `${filtered.length} shown`}
-            </span>
-          </div>
-
-          {visible.length === 0 ? (
-            <div className="bench api-empty">No symbols match that filter.</div>
-          ) : (
-            visible.map((item) => {
-              const totalMethods = item.methods?.length ?? 0;
-              const hasManyMethods = totalMethods > 6;
-              const isExpanded = expanded[item.id] ?? false;
-              const cardId = encodeURIComponent(item.id);
-              const methodsId = `${cardId}-methods`;
-              const methods = item.methods
-                ? hasManyMethods && !isExpanded && !hasQuery
-                  ? item.methods.slice(0, 6)
-                  : item.methods
-                : undefined;
-
-              return (
-                <section key={item.id} id={cardId} className="api-card">
-                  <div className="api-card-head">
-                    <div className="api-card-sig">
-                      {item.attrs.length > 0 && (
-                        <span className="tk-a" style={{ marginRight: 6 }}>{item.attrs.join(" ")}</span>
-                      )}
-                      <code dangerouslySetInnerHTML={{ __html: highlightBlood(item.signature) }} />
+            {hasQuery ? (
+              <>
+                <div className="api-pkg-banner-main">
+                  <div className="api-pkg-banner-row">
+                    <strong>Search results</strong>
+                    <StatusTag>{selectedTier !== null ? `Tier ${selectedTier}` : "All packages"}</StatusTag>
+                    {selectedTier !== null && (
+                      <button
+                        type="button"
+                        className="whisper"
+                        onClick={() => selectTier(selectedTier)}
+                      >
+                        Search all tiers
+                      </button>
+                    )}
+                  </div>
+                  <div className="api-pkg-banner-desc">
+                    Matching "{trimmedQuery}" across{" "}
+                    {selectedTier !== null
+                      ? `${PKGS_BY_TIER[selectedTier].length} packages in Tier ${selectedTier}`
+                      : `${WORKSPACE_PACKAGE_COUNT} packages`}
+                    .
+                  </div>
+                </div>
+                <span className="mono tnum api-pkg-count">
+                  {searchLoading
+                    ? "Loading index..."
+                    : visibleSearchMatches.length < searchMatches.length
+                      ? `${visibleSearchMatches.length} of ${searchMatches.length} shown`
+                      : `${searchMatches.length} shown`}
+                </span>
+              </>
+            ) : activePkgMeta ? (
+              <div className="api-pkg-banner-stack">
+                <div className="api-pkg-banner-top">
+                  <div className="api-pkg-banner-main">
+                    <div className="api-pkg-banner-row">
+                      <strong className="mono">{activePkgMeta.path}</strong>
+                      <StatusTag tone="ink">Tier {activePkgMeta.tier}</StatusTag>
+                      <span className="api-pkg-kinds mono tnum">{formatKindBreakdown(activePkgMeta)}</span>
                     </div>
-                    <div className="api-card-tags">
-                      <StatusTag>{item.pkg}</StatusTag>
-                      <StatusTag tone={item.kind === "service" ? "ink" : "neutral"}>{item.kind}</StatusTag>
-                      {item.needs.map((n) => (
-                        <StatusTag key={n} tone="info">needs {n}</StatusTag>
-                      ))}
-                      {item.fails.map((f) => (
-                        <StatusTag key={f} tone="warn">fails {f}</StatusTag>
-                      ))}
-                      <CopyButton text={item.signature} label="Copy" ariaLabel={`Copy ${item.name} signature`} />
+                    <div className="api-pkg-banner-desc">
+                      <InlineDoc text={activePkgMeta.summary} />
                     </div>
                   </div>
-                  {item.doc && <p className="api-card-doc"><InlineDoc text={item.doc} /></p>}
+                  <span className="mono tnum api-pkg-count">
+                    {isPackageLoading
+                      ? "Loading..."
+                      : visiblePkgItems.length < filteredPkgItems.length
+                        ? `${visiblePkgItems.length} of ${filteredPkgItems.length} shown`
+                        : `${filteredPkgItems.length} shown`}
+                  </span>
+                </div>
 
-                  {methods && methods.length > 0 && (
-                    <div id={methodsId} className="api-members">
-                      {methods.map((m) => (
-                        <div key={m.name} className="api-member">
-                          <div className="api-member-sig">
-                            <code dangerouslySetInnerHTML={{ __html: highlightBlood(m.signature) }} />
-                          </div>
-                          <CopyButton
-                            text={`${item.namespace}.${item.name}.${m.name}()`}
-                            label="Copy"
-                            ariaLabel={`Copy ${item.name}.${m.name} call`}
-                          />
-                          {m.doc && <div className="api-member-doc"><InlineDoc text={m.doc} /></div>}
+                <div className="api-dag" aria-label="Package dependencies">
+                  <div className="api-dag-row">
+                    <span className="api-dag-label">
+                      Depends on <span className="mono tnum">({activePkgMeta.deps.length})</span>
+                    </span>
+                    <div className="api-dag-chips">
+                      {activePkgMeta.deps.length === 0 ? (
+                        <span className="api-dag-none">None (leaf package)</span>
+                      ) : (
+                        activePkgMeta.deps.map((dep) => {
+                          const depMeta = PKG_BY_NAME.get(dep);
+                          return (
+                            <button
+                              key={dep}
+                              type="button"
+                              className="api-dag-chip mono"
+                              title={depMeta ? `Tier ${depMeta.tier} · ${depMeta.path}` : dep}
+                              onClick={() => selectPackage(dep, { scrollToCards: true })}
+                            >
+                              {dep}
+                            </button>
+                          );
+                        })
+                      )}
+                    </div>
+                  </div>
+                  <div className="api-dag-row">
+                    <span className="api-dag-label">
+                      Used by <span className="mono tnum">({activePkgMeta.usedBy.length})</span>
+                    </span>
+                    <div className="api-dag-chips">
+                      {activePkgMeta.usedBy.length === 0 ? (
+                        <span className="api-dag-none">None in workspace</span>
+                      ) : (
+                        <>
+                          {visibleUsedBy.map((u) => {
+                            const uMeta = PKG_BY_NAME.get(u);
+                            return (
+                              <button
+                                key={u}
+                                type="button"
+                                className="api-dag-chip mono"
+                                title={uMeta ? `Tier ${uMeta.tier} · ${uMeta.path}` : u}
+                                onClick={() => selectPackage(u, { scrollToCards: true })}
+                              >
+                                {u}
+                              </button>
+                            );
+                          })}
+                          {hiddenUsedByCount > 0 && (
+                            <button
+                              type="button"
+                              className="whisper api-dag-more"
+                              onClick={() => setShowAllUsedBy(true)}
+                            >
+                              +{hiddenUsedByCount} more
+                            </button>
+                          )}
+                          {showAllUsedBy && activePkgMeta.usedBy.length > INITIAL_USED_BY_LIMIT && (
+                            <button
+                              type="button"
+                              className="whisper api-dag-more"
+                              onClick={() => setShowAllUsedBy(false)}
+                            >
+                              Show fewer
+                            </button>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <>
+                <div className="api-pkg-banner-main">
+                  <div className="api-pkg-banner-row">
+                    <strong>
+                      {activeTierMeta ? `Tier ${activeTierMeta.tier} · ${activeTierMeta.label}` : "All workspace packages"}
+                    </strong>
+                    <StatusTag>{overviewPackages.length} packages</StatusTag>
+                  </div>
+                  <div className="api-pkg-banner-desc">
+                    {activeTierMeta
+                      ? activeTierMeta.desc
+                      : `Browse all ${WORKSPACE_PACKAGE_COUNT} packages (${API_METADATA.itemCount.toLocaleString("en-US")} symbols). Pick a package to load its symbols on demand.`}
+                  </div>
+                </div>
+                <span className="mono tnum api-pkg-count">{railScopeSymbolCount.toLocaleString("en-US")} symbols</span>
+              </>
+            )}
+          </div>
+
+          {/* Main body */}
+          {hasQuery ? (
+            searchLoading && !searchEntries ? (
+              <div className="bench api-empty" role="status">
+                Loading symbol index...
+              </div>
+            ) : searchError && !searchEntries ? (
+              <div className="bench api-empty" role="status">
+                <p>Could not load the symbol search index.</p>
+                <button
+                  type="button"
+                  className="btn"
+                  style={{ marginTop: 12 }}
+                  onClick={() => {
+                    setSearchError(false);
+                    setSearchEntries(null);
+                    setSearchLoading(true);
+                    loadSearchIndex()
+                      .then((entries) => {
+                        setSearchEntries(entries);
+                        setSearchLoading(false);
+                      })
+                      .catch(() => {
+                        setSearchLoading(false);
+                        setSearchError(true);
+                      });
+                  }}
+                >
+                  Retry
+                </button>
+              </div>
+            ) : visibleSearchMatches.length === 0 ? (
+              <div className="bench api-empty">No symbols match "{trimmedQuery}".</div>
+            ) : (
+              <>
+                {visibleSearchMatches.map((entry) => {
+                  const full = cachedItemLookup(entry);
+                  if (full) {
+                    return (
+                      <SymbolCard
+                        key={entry.id}
+                        item={full}
+                        isTarget={highlightedId === entry.id}
+                        isExpanded={expanded[entry.id] ?? false}
+                        showAllMethods={true}
+                        onToggleExpand={handleToggleExpand}
+                        onAnchor={handleAnchor}
+                      />
+                    );
+                  }
+                  return (
+                    <section key={entry.id} className="api-card api-card-compact">
+                      <div className="api-card-head">
+                        <div className="api-card-sig">
+                          <code dangerouslySetInnerHTML={{ __html: highlightBlood(entry.sigShort) }} />
                         </div>
-                      ))}
-                      {hasManyMethods && !hasQuery && (
-                        <div className="api-more-row">
+                        <div className="api-card-tags">
+                          <button
+                            type="button"
+                            className="api-dag-chip mono"
+                            onClick={() => selectPackage(entry.pkg, { scrollToCards: true })}
+                          >
+                            {entry.pkg}
+                          </button>
+                          <StatusTag tone={entry.kind === "service" ? "ink" : "neutral"}>{entry.kind}</StatusTag>
                           <button
                             type="button"
                             className="whisper"
-                            aria-expanded={isExpanded}
-                            aria-controls={methodsId}
-                            aria-label={
-                              isExpanded
-                                ? `Show fewer methods for ${item.name}`
-                                : `Show all ${totalMethods} methods for ${item.name}`
-                            }
-                            onClick={() => setExpanded((e) => ({ ...e, [item.id]: !isExpanded }))}
+                            onClick={() => jumpToSymbol(entry.id)}
                           >
-                            {isExpanded
-                              ? "Show fewer methods"
-                              : `Show all ${totalMethods} methods`}
+                            Open
                           </button>
                         </div>
-                      )}
+                      </div>
+                    </section>
+                  );
+                })}
+                {searchMatches.length > visibleSearchMatches.length && (
+                  <div className="api-trunc-note">
+                    Showing first {visibleSearchMatches.length} of {searchMatches.length} matches.{" "}
+                    <button
+                      type="button"
+                      className="whisper"
+                      onClick={() => setVisibleLimit((n) => n + DEFAULT_VISIBLE)}
+                    >
+                      Show more
+                    </button>
+                  </div>
+                )}
+              </>
+            )
+          ) : pkg === "all" ? (
+            overviewPackages.length === 0 ? (
+              <div className="bench api-empty">No packages contain that symbol kind in this tier.</div>
+            ) : (
+              <div className="api-overview-grid">
+                {overviewPackages.map((p) => (
+                  <button
+                    key={p.pkg}
+                    type="button"
+                    className="api-overview-card"
+                    onClick={() => selectPackage(p.pkg, { scrollToCards: true })}
+                  >
+                    <div className="api-overview-top">
+                      <strong className="mono">{p.pkg}</strong>
+                      <span className="api-overview-badges">
+                        <StatusTag tone={p.tier === 3 && p.pkg === "marrow" ? "ink" : "neutral"}>T{p.tier}</StatusTag>
+                        <span className="mono tnum api-pkg-count">
+                          {kind === "all" ? `${p.itemCount}` : `${p.kinds[kind] ?? 0} ${kind}`}
+                        </span>
+                      </span>
                     </div>
-                  )}
-
-                  {item.fields && item.fields.length > 0 && (
-                    <div className="api-members">
-                      {item.fields.map((f) => (
-                        <div key={f.name} className="api-member">
-                          <div className="api-member-sig">
-                            <span className="tk-k">pub</span> {f.name}<span className="tk-p">:</span>{" "}
-                            <span className="tk-t">{f.type}</span>
-                          </div>
-                          {f.doc && <div className="api-member-doc"><InlineDoc text={f.doc} /></div>}
-                        </div>
-                      ))}
+                    <div className="api-overview-path mono">{p.path}</div>
+                    <p className="api-overview-desc"><InlineDoc text={p.summary} /></p>
+                    <div className="api-overview-foot mono tnum">
+                      <span>{p.deps.length} deps</span>
+                      <span>·</span>
+                      <span>{p.usedBy.length} used by</span>
                     </div>
-                  )}
-
-                  {item.variants && item.variants.length > 0 && (
-                    <div className="api-members">
-                      {item.variants.map((v) => (
-                        <div key={v.name} className="api-member">
-                          <div className="api-member-sig">
-                            <span className="tk-a">.{v.name}</span>
-                          </div>
-                          {v.doc && <div className="api-member-doc"><InlineDoc text={v.doc} /></div>}
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </section>
-              );
-            })
-          )}
-          {filtered.length > visible.length && (
-            <div className="api-trunc-note">
-              Showing first {visible.length} of {filtered.length} matches. Narrow your search with <Keycap>/</Keycap>.
+                  </button>
+                ))}
+              </div>
+            )
+          ) : isPackageLoading ? (
+            <div className="bench api-empty" role="status">
+              Loading <span className="mono">{pkg}</span> symbols...
             </div>
+          ) : pkgError && !activePkgItems ? (
+            <div className="bench api-empty" role="status">
+              <p>{pkgError}</p>
+              <button
+                type="button"
+                className="btn"
+                style={{ marginTop: 12 }}
+                onClick={() => ensurePackageLoaded(pkg)}
+              >
+                Retry
+              </button>
+            </div>
+          ) : visiblePkgItems.length === 0 ? (
+            <div className="bench api-empty">No symbols match that filter.</div>
+          ) : (
+            <>
+              {visiblePkgItems.map((item) => (
+                <SymbolCard
+                  key={item.id}
+                  item={item}
+                  isTarget={highlightedId === item.id}
+                  isExpanded={expanded[item.id] ?? false}
+                  showAllMethods={false}
+                  onToggleExpand={handleToggleExpand}
+                  onAnchor={handleAnchor}
+                />
+              ))}
+              {filteredPkgItems.length > visiblePkgItems.length && (
+                <div className="api-trunc-note">
+                  Showing first {visiblePkgItems.length} of {filteredPkgItems.length} symbols.{" "}
+                  <button
+                    type="button"
+                    className="whisper"
+                    onClick={() => setVisibleLimit((n) => n + DEFAULT_VISIBLE)}
+                  >
+                    Show more
+                  </button>
+                </div>
+              )}
+            </>
           )}
         </div>
       </div>

@@ -1,41 +1,79 @@
-import { useEffect } from "react";
-import { CommandPalette } from "./components/CommandPalette";
+import { lazy, Suspense, useEffect, useState } from "react";
 import { Footer } from "./components/Footer";
 import { TopNav } from "./components/TopNav";
 import { DOC_BY_SLUG, resolveDocSlug } from "./data/docsData";
 import { RouterProvider, useRoute } from "./lib/router";
-import { StoreProvider } from "./lib/store";
+import { StoreProvider, useStore } from "./lib/store";
+// Synchronous in SSR; wrapped behind React.lazy on the client via vite.config.ts.
 import { ApiPage } from "./pages/ApiPage";
 import { DocsPage } from "./pages/DocsPage";
 import { HomePage } from "./pages/HomePage";
 import { NotFoundPage } from "./pages/NotFoundPage";
 import { PlaygroundPage } from "./pages/PlaygroundPage";
 
+const LazyCommandPalette = lazy(() =>
+  import("./components/CommandPalette").then((m) => ({ default: m.CommandPalette }))
+);
+
+function ApiPageFallback() {
+  return (
+    <div className="wrap">
+      <div className="api-head">
+        <h1 className="docs-h1">API reference</h1>
+        <p className="sec-sub">Loading package index...</p>
+      </div>
+    </div>
+  );
+}
+
+function PaletteHost() {
+  const { paletteOpen } = useStore();
+  const [mounted, setMounted] = useState(false);
+
+  useEffect(() => {
+    if (paletteOpen) setMounted(true);
+  }, [paletteOpen]);
+
+  if (!mounted && !paletteOpen) return null;
+  return (
+    <Suspense fallback={null}>
+      <LazyCommandPalette />
+    </Suspense>
+  );
+}
+
 function PageSwitch() {
   const { path } = useRoute();
+  const cleanPath = path.split("?", 1)[0];
 
   useEffect(() => {
     let title = "Marrow";
-    if (path === "/docs") title = "Docs | Marrow";
-    else if (path.startsWith("/docs/")) {
-      const slug = resolveDocSlug(path.slice("/docs/".length));
+    if (cleanPath === "/docs") title = "Docs | Marrow";
+    else if (cleanPath.startsWith("/docs/")) {
+      const slug = resolveDocSlug(cleanPath.slice("/docs/".length));
       const doc = slug ? DOC_BY_SLUG[slug] : undefined;
       if (doc) title = `${doc.title} | Marrow Docs`;
-    } else if (path === "/api") title = "API Reference | Marrow";
-    else if (path === "/playground") title = "Playground | Marrow";
-    else if (path !== "/") title = "Not Found | Marrow";
+    } else if (cleanPath === "/api") title = "API Reference | Marrow";
+    else if (cleanPath === "/playground") title = "Playground | Marrow";
+    else if (cleanPath !== "/") title = "Not Found | Marrow";
     document.title = title;
-  }, [path]);
+  }, [cleanPath]);
 
-  if (path === "/") return <HomePage />;
-  if (path === "/docs") return <DocsPage />;
-  if (path.startsWith("/docs/")) {
-    const rawSlug = path.slice("/docs/".length);
+  if (cleanPath === "/") return <HomePage />;
+  if (cleanPath === "/docs") return <DocsPage />;
+  if (cleanPath.startsWith("/docs/")) {
+    const rawSlug = cleanPath.slice("/docs/".length);
     const resolved = resolveDocSlug(rawSlug);
     return resolved ? <DocsPage slug={rawSlug} /> : <NotFoundPage />;
   }
-  if (path === "/api") return <ApiPage />;
-  if (path === "/playground") return <PlaygroundPage />;
+  if (cleanPath === "/api") {
+    return (
+      <Suspense fallback={<ApiPageFallback />}>
+        <ApiPage />
+      </Suspense>
+    );
+  }
+  if (cleanPath === "/playground") return <PlaygroundPage />;
   return <NotFoundPage />;
 }
 
@@ -48,7 +86,7 @@ export function App({ initialUrl }: { initialUrl?: string }) {
           <PageSwitch />
         </main>
         <Footer />
-        <CommandPalette />
+        <PaletteHost />
       </StoreProvider>
     </RouterProvider>
   );

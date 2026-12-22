@@ -1,10 +1,16 @@
 #!/usr/bin/env bun
-// Generates src/generated/apiDocs.ts via `marrow docs --root . --json --site-schema`
-// (plus workspace package metadata parsed directly from ../workspace.blood)
-// and src/generated/receipts.ts from ../tests/bench/receipts/*.json.
+// Generates compact lazy-loading API artifacts via `marrow docs --root . --json --site-schema`
+// (plus workspace package metadata and DAG edges parsed directly from ../workspace.blood and package.blood):
+//   - src/generated/apiManifest.ts          (inline manifest + marrow SDK seed for zero-waterfall /api SSR)
+//   - public/data/api/pkg/<pkg>.json        (static per-package symbol chunks, copied into dist/ by Vite)
+//   - public/data/api/search-index.json     (compact lazy [pkg, kind, name, sigShort] tuple index)
+//   - src/generated/receipts.ts             (compact benchmark summary from ../tests/bench/receipts/*.json)
+import { mkdir, readdir, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 
 export type ApiKind = "service" | "fn" | "struct" | "enum" | "const";
+
+const ALL_KINDS: readonly ApiKind[] = ["service", "fn", "struct", "enum", "const"];
 
 export interface ApiMethod {
   name: string;
@@ -34,26 +40,169 @@ export interface ApiItem {
   origin: "source" | "seeded";
 }
 
+export interface TierMeta {
+  tier: number;
+  short: string;
+  label: string;
+  desc: string;
+}
+
 export interface PkgStat {
+  pkg: string;
+  path: string;
+  dir: string;
+  tier: number;
+  summary: string;
+  itemCount: number;
+  count: number;
+  kinds: Record<ApiKind, number>;
+  deps: string[];
+  usedBy: string[];
+  origin: "source" | "seeded";
+  chunkUrl: string;
+}
+
+export type ApiSearchTuple = [pkg: string, kind: ApiKind, name: string, sigShort: string];
+
+interface RawPkgStat {
   pkg: string;
   dir: string;
   tier: number;
   summary: string;
   count: number;
-  origin: "source" | "seeded";
+  origin?: "source" | "seeded";
 }
 
 interface DocsPayload {
   count: number;
-  packages: PkgStat[];
+  packages: RawPkgStat[];
   items: ApiItem[];
 }
 
 const SITE_DIR = resolve(import.meta.dir, "..");
 const REPO_DIR = resolve(SITE_DIR, "..");
 const OUT_DIR = join(SITE_DIR, "src", "generated");
+const PUBLIC_API_DIR = join(SITE_DIR, "public", "data", "api");
+const PUBLIC_PKG_DIR = join(PUBLIC_API_DIR, "pkg");
 const WORKSPACE_FILE = join(REPO_DIR, "workspace.blood");
+const CHECK_FILE = join(REPO_DIR, "cli", "cmd_new_check.blood");
 const MARROW_BIN = process.env.MARROW_BIN || "marrow";
+
+const TIER_META: readonly TierMeta[] = [
+  {
+    tier: 0,
+    short: "Bedrock",
+    label: "Universal Bedrock",
+    desc: "Zero-dependency primitives and zero-allocation helpers (caps: [], deps: []).",
+  },
+  {
+    tier: 1,
+    short: "Core",
+    label: "OS Shim, Core Codecs & Algebra",
+    desc: "Wire codecs, math, imaging, NBT, compression, config, text, and pure-Blood GL contracts.",
+  },
+  {
+    tier: 2,
+    short: "Foundations",
+    label: "Engine, Compiler & Game Foundations",
+    desc: "Content, manifests, GLSL pass graphs, AOT patches, mappings, components, and datapacks.",
+  },
+  {
+    tier: 3,
+    short: "SDK & GPU",
+    label: "SDK, GPU & World Pipelines",
+    desc: "The 5-service marrow mod SDK, GPU backend, world mirrors, spatial pools, and worldgen.",
+  },
+  {
+    tier: 4,
+    short: "UI",
+    label: "Immediate-Mode UI Kernel",
+    desc: "Integer-snapped UI kernel emitting semantic trees for native Minecraft rendering.",
+  },
+  {
+    tier: 5,
+    short: "Kits & CLI",
+    label: "Widget Kits, Agent & CLI",
+    desc: "Vanilla and studio widget kits, headless automation agent, and the marrow CLI.",
+  },
+  {
+    tier: 6,
+    short: "Mods",
+    label: "Standalone Mods & Examples",
+    desc: "First-party mods, clean-room ports, Vessel performance modules, and starter examples.",
+  },
+  {
+    tier: 7,
+    short: "Runtime",
+    label: "Generic Runtime Loader",
+    desc: "Shared native runtime library linked with the vanilla JVM bridge.",
+  },
+];
+
+// Fallback tier map mirroring cli/cmd_new_check.blood::package_tier when parsing fails or a pkg is absent.
+const FALLBACK_TIERS: Record<string, number> = {
+  prim: 0,
+  wire: 1,
+  pack: 1,
+  math: 1,
+  image: 1,
+  sys: 1,
+  resource: 1,
+  graph: 1,
+  thermo: 1,
+  nbt: 1,
+  text: 1,
+  cmd: 1,
+  semver: 1,
+  audio: 1,
+  font: 1,
+  zip: 1,
+  input: 1,
+  expr: 1,
+  theme: 1,
+  http: 1,
+  bcfg: 1,
+  gl_api: 1,
+  manifest: 2,
+  save: 2,
+  craft: 2,
+  layout: 2,
+  mesh: 2,
+  content: 2,
+  combat: 2,
+  ai: 2,
+  net: 2,
+  noise: 2,
+  anim: 2,
+  schematic: 2,
+  particle: 2,
+  diag: 2,
+  portal: 2,
+  chunk: 2,
+  video: 2,
+  launcher: 2,
+  mappings: 2,
+  abi_vtable: 2,
+  patch: 2,
+  glsl: 2,
+  component: 2,
+  datapack: 2,
+  marrow: 3,
+  storage: 3,
+  progress: 3,
+  worldgen: 3,
+  bot: 3,
+  importer: 3,
+  gpu: 3,
+  world_mirror: 3,
+  world_pool: 3,
+  ui: 4,
+  agent: 5,
+  kit_studio: 5,
+  kit_vanilla: 5,
+  cli: 5,
+  runtime: 7,
+};
 
 function numOrNull(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
@@ -67,9 +216,63 @@ function boolOrNull(value: unknown): boolean | null {
   return typeof value === "boolean" ? value : null;
 }
 
+function stripLineComments(raw: string): string {
+  let out = "";
+  let inStr = false;
+  let escaped = false;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (inStr) {
+      out += ch;
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inStr = false;
+      continue;
+    }
+    if (ch === '"') {
+      inStr = true;
+      out += ch;
+      continue;
+    }
+    if (ch === "/" && raw[i + 1] === "/") {
+      while (i < raw.length && raw[i] !== "\n") i++;
+      if (i < raw.length) out += "\n";
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function extractBalanced(text: string, openIdx: number, openCh: string, closeCh: string): string {
+  let depth = 0;
+  let inStr = false;
+  let escaped = false;
+  for (let i = openIdx; i < text.length; i++) {
+    const ch = text[i];
+    if (inStr) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inStr = false;
+      continue;
+    }
+    if (ch === '"') inStr = true;
+    else if (ch === openCh) depth++;
+    else if (ch === closeCh) {
+      depth--;
+      if (depth === 0) return text.slice(openIdx + 1, i);
+    }
+  }
+  return "";
+}
+
+function isIdentChar(ch: string | undefined): boolean {
+  return ch !== undefined && /[A-Za-z0-9_]/.test(ch);
+}
+
 function parseWorkspaceMembers(raw: string): string[] {
-  const withoutComments = raw.replace(/\/\/[^\n]*/g, "");
-  const block = withoutComments.match(/members\s*:\s*\[([\s\S]*?)\]/);
+  const clean = stripLineComments(raw);
+  const block = clean.match(/members\s*:\s*\[([\s\S]*?)\]/);
   if (!block) {
     throw new Error(`Could not find \`members: [...]\` in ${WORKSPACE_FILE}.`);
   }
@@ -78,6 +281,186 @@ function parseWorkspaceMembers(raw: string): string[] {
     throw new Error(`No workspace members found in ${WORKSPACE_FILE}.`);
   }
   return members;
+}
+
+function parsePackageBlood(raw: string, fallbackName: string): { name: string; deps: string[] } {
+  const clean = stripLineComments(raw);
+  let name = fallbackName;
+  const deps: string[] = [];
+  let braceDepth = 0;
+  let inStr = false;
+  let escaped = false;
+
+  for (let i = 0; i < clean.length; i++) {
+    const ch = clean[i];
+    if (inStr) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inStr = false;
+      continue;
+    }
+    if (ch === '"') {
+      inStr = true;
+      continue;
+    }
+    if (ch === "{") {
+      braceDepth++;
+      continue;
+    }
+    if (ch === "}") {
+      braceDepth--;
+      continue;
+    }
+    if (braceDepth !== 1) continue;
+
+    if (clean.startsWith("name", i) && !isIdentChar(clean[i - 1]) && !isIdentChar(clean[i + 4])) {
+      let j = i + 4;
+      while (j < clean.length && /\s/.test(clean[j])) j++;
+      if (clean[j] === ":") {
+        j++;
+        while (j < clean.length && /\s/.test(clean[j])) j++;
+        if (clean[j] === '"') {
+          let end = j + 1;
+          while (end < clean.length && clean[end] !== '"') {
+            if (clean[end] === "\\") end++;
+            end++;
+          }
+          name = clean.slice(j + 1, end);
+        }
+      }
+      continue;
+    }
+
+    if (clean.startsWith("deps", i) && !isIdentChar(clean[i - 1]) && !isIdentChar(clean[i + 4])) {
+      let j = i + 4;
+      while (j < clean.length && /\s/.test(clean[j])) j++;
+      if (clean[j] !== ":") continue;
+      j++;
+      while (j < clean.length && /\s/.test(clean[j])) j++;
+      if (clean[j] !== "[") continue;
+      const body = extractBalanced(clean, j, "[", "]");
+      for (const m of body.matchAll(/Dep\s*\{/g)) {
+        const openIdx = (m.index ?? 0) + m[0].length - 1;
+        const depBody = extractBalanced(body, openIdx, "{", "}");
+        const depName = depBody.match(/\bname\s*:\s*"([^"]+)"/)?.[1];
+        if (depName && !deps.includes(depName)) {
+          deps.push(depName);
+        }
+      }
+    }
+  }
+
+  return { name, deps };
+}
+
+async function loadTierMapFromCli(): Promise<Map<string, number>> {
+  const map = new Map<string, number>(Object.entries(FALLBACK_TIERS));
+  const file = Bun.file(CHECK_FILE);
+  if (!(await file.exists())) return map;
+  const raw = stripLineComments(await file.text());
+  const fnIdx = raw.indexOf("fn package_tier");
+  if (fnIdx < 0) return map;
+  const braceIdx = raw.indexOf("{", fnIdx);
+  if (braceIdx < 0) return map;
+  const body = extractBalanced(raw, braceIdx, "{", "}");
+  // Parse `if`/`else if` branches ending in `.Some(Nu32)`.
+  const branchRe = /(?:else\s+)?if\s+([\s\S]*?)\{\s*\.Some\((\d+)u32\)\s*\}/g;
+  for (const m of body.matchAll(branchRe)) {
+    const cond = m[1];
+    const tier = Number(m[2]);
+    if (!Number.isInteger(tier) || tier < 0 || tier > 7) continue;
+    for (const nm of cond.matchAll(/name\s*==\s*"([^"]+)"/g)) {
+      map.set(nm[1], tier);
+    }
+  }
+  return map;
+}
+
+function sanitizeSummary(raw: string): string {
+  const collapsed = raw
+    .replace(/\u2014/g, " - ")
+    .replace(/\u2013/g, "-")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!collapsed) return "";
+  if (collapsed.length <= 220) return collapsed;
+  const sentenceEnd = collapsed.indexOf(". ", 60);
+  if (sentenceEnd > 0 && sentenceEnd <= 219) {
+    return collapsed.slice(0, sentenceEnd + 1);
+  }
+  return collapsed.slice(0, 217).trimEnd() + "...";
+}
+
+function extractTopCommentParagraph(raw: string): string {
+  const lines = raw.split(/\r?\n/);
+  const collected: string[] = [];
+  let started = false;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!started) {
+      if (trimmed === "" || trimmed.startsWith("namespace ")) continue;
+      if (trimmed.startsWith("///")) break;
+      if (trimmed.startsWith("//")) {
+        const body = trimmed.slice(2).trim();
+        if (body) {
+          started = true;
+          collected.push(body);
+        }
+        continue;
+      }
+      break;
+    } else {
+      if (trimmed.startsWith("//") && !trimmed.startsWith("///")) {
+        const body = trimmed.slice(2).trim();
+        if (!body) break;
+        collected.push(body);
+      } else {
+        break;
+      }
+    }
+  }
+  return sanitizeSummary(collected.join(" "));
+}
+
+async function resolveFallbackSummary(pkgDirAbs: string, pkgName: string, isMod: boolean): Promise<string> {
+  const preferred = isMod
+    ? ["marrow.blood", "lib.blood", "main.blood", `${pkgName}.blood`]
+    : ["lib.blood", "main.blood", `${pkgName}.blood`, "marrow.blood"];
+
+  for (const fileName of preferred) {
+    const f = Bun.file(join(pkgDirAbs, fileName));
+    if (await f.exists()) {
+      const summary = extractTopCommentParagraph(await f.text());
+      if (summary) return summary;
+    }
+  }
+
+  try {
+    const entries = await readdir(pkgDirAbs);
+    const bloodFiles = entries
+      .filter((e) => e.endsWith(".blood") && !preferred.includes(e) && e !== "package.blood" && !e.includes("test"))
+      .sort((a, b) => {
+        // Prefer core implementation files over generated/builtin tables.
+        const aBuiltin = a.startsWith("builtin") ? 1 : 0;
+        const bBuiltin = b.startsWith("builtin") ? 1 : 0;
+        if (aBuiltin !== bBuiltin) return aBuiltin - bBuiltin;
+        return a.localeCompare(b);
+      });
+    for (const fileName of bloodFiles) {
+      const summary = extractTopCommentParagraph(await Bun.file(join(pkgDirAbs, fileName)).text());
+      if (summary) return summary;
+    }
+  } catch {
+    // Ignore unreadable directory.
+  }
+
+  // Last resort: marrow.blood display name or package name.
+  const manifestFile = Bun.file(join(pkgDirAbs, "marrow.blood"));
+  if (await manifestFile.exists()) {
+    const name = (await manifestFile.text()).match(/\bname\s*:\s*"([^"]+)"/)?.[1];
+    if (name) return sanitizeSummary(`${name} package for Marrow.`);
+  }
+  return `Marrow workspace package ${pkgName}.`;
 }
 
 async function loadWorkspaceMembers(): Promise<string[]> {
@@ -130,11 +513,159 @@ function artifactBytes(entry: Record<string, any> | undefined): number | null {
   return numOrNull(entry.bytes);
 }
 
+function emptyKindCounts(): Record<ApiKind, number> {
+  return { service: 0, fn: 0, struct: 0, enum: 0, const: 0 };
+}
+
+function truncateSig(sig: string, maxLen = 104): string {
+  const oneLine = sig.replace(/\s+/g, " ").trim();
+  if (oneLine.length <= maxLen) return oneLine;
+  return oneLine.slice(0, maxLen - 3).trimEnd() + "...";
+}
+
 async function main() {
-  const [workspaceMembers, payload] = await Promise.all([loadWorkspaceMembers(), loadDocsFromCli()]);
+  const [workspaceMembers, payload, tierMap] = await Promise.all([
+    loadWorkspaceMembers(),
+    loadDocsFromCli(),
+    loadTierMapFromCli(),
+  ]);
+
   const packageCount = workspaceMembers.length;
-  const pkgStats = payload.packages;
-  const allItems = payload.items;
+  const rawPkgByDir = new Map<string, RawPkgStat>();
+  const rawPkgByName = new Map<string, RawPkgStat>();
+  for (const p of payload.packages) {
+    const normDir = p.dir.replace(/\\/g, "/");
+    rawPkgByDir.set(normDir, p);
+    rawPkgByName.set(p.pkg, p);
+  }
+
+  const itemsByPkg = new Map<string, ApiItem[]>();
+  const allItems: ApiItem[] = [];
+  for (const item of payload.items) {
+    const list = itemsByPkg.get(item.pkg) ?? [];
+    list.push(item);
+    itemsByPkg.set(item.pkg, list);
+    allItems.push(item);
+  }
+
+  // Parse each workspace member's package.blood for canonical name & direct deps.
+  const memberInfos = await Promise.all(
+    workspaceMembers.map(async (rawDir) => {
+      const dir = rawDir.replace(/\\/g, "/");
+      const absDir = join(REPO_DIR, ...dir.split("/"));
+      const fallbackName = dir.split("/").pop() ?? dir;
+      const pbFile = Bun.file(join(absDir, "package.blood"));
+      const parsed = (await pbFile.exists())
+        ? parsePackageBlood(await pbFile.text(), fallbackName)
+        : { name: fallbackName, deps: [] };
+      const isMod = dir.startsWith("mods/") || dir.startsWith("examples/");
+      const rawPkg = rawPkgByDir.get(dir) ?? rawPkgByName.get(parsed.name);
+      const tier = tierMap.get(parsed.name) ?? (typeof rawPkg?.tier === "number" ? rawPkg.tier : isMod ? 6 : 6);
+      let summary = sanitizeSummary(rawPkg?.summary ?? "");
+      if (!summary) {
+        summary = await resolveFallbackSummary(absDir, parsed.name, isMod);
+      }
+      return {
+        pkg: parsed.name,
+        dir,
+        tier,
+        summary,
+        rawDeps: parsed.deps,
+        origin: (rawPkg?.origin ?? "source") as "source" | "seeded",
+      };
+    })
+  );
+
+  const workspacePkgSet = new Set(memberInfos.map((m) => m.pkg));
+  const usedByMap = new Map<string, string[]>();
+  for (const m of memberInfos) {
+    usedByMap.set(m.pkg, []);
+  }
+  for (const m of memberInfos) {
+    for (const dep of m.rawDeps) {
+      if (workspacePkgSet.has(dep) && dep !== m.pkg) {
+        const list = usedByMap.get(dep)!;
+        if (!list.includes(m.pkg)) list.push(m.pkg);
+      }
+    }
+  }
+
+  const tierCounts: number[] = [0, 0, 0, 0, 0, 0, 0, 0];
+  const manifest: PkgStat[] = memberInfos.map((m) => {
+    const pkgItems = itemsByPkg.get(m.pkg) ?? [];
+    const kinds = emptyKindCounts();
+    for (const it of pkgItems) {
+      if (ALL_KINDS.includes(it.kind)) {
+        kinds[it.kind]++;
+      }
+    }
+    if (m.tier >= 0 && m.tier <= 7) tierCounts[m.tier]++;
+    const deps = m.rawDeps.filter((d) => workspacePkgSet.has(d) && d !== m.pkg).sort((a, b) => a.localeCompare(b));
+    const usedBy = (usedByMap.get(m.pkg) ?? []).sort((a, b) => a.localeCompare(b));
+    return {
+      pkg: m.pkg,
+      path: m.dir,
+      dir: m.dir,
+      tier: m.tier,
+      summary: m.summary,
+      itemCount: pkgItems.length,
+      count: pkgItems.length,
+      kinds,
+      deps,
+      usedBy,
+      origin: m.origin,
+      chunkUrl: `/data/api/pkg/${encodeURIComponent(m.pkg)}.json`,
+    };
+  });
+
+  manifest.sort((a, b) => a.tier - b.tier || a.pkg.localeCompare(b.pkg));
+
+  const pkgTierByName = new Map(manifest.map((p) => [p.pkg, p.tier]));
+  for (const it of allItems) {
+    const canonicalTier = pkgTierByName.get(it.pkg);
+    if (canonicalTier !== undefined) it.tier = canonicalTier;
+  }
+
+  const marrowSeed = itemsByPkg.get("marrow") ?? [];
+  const documentedPackageCount = manifest.filter((p) => p.itemCount > 0).length;
+
+  // Build deterministic content hash over manifest counts and symbol IDs.
+  const hasher = new Bun.CryptoHasher("sha256");
+  hasher.update(JSON.stringify(manifest.map((m) => [m.pkg, m.tier, m.itemCount, m.deps, m.usedBy])));
+  for (const it of allItems) {
+    hasher.update(it.id);
+    hasher.update("\0");
+    hasher.update(it.signature);
+    hasher.update("\n");
+  }
+  const contentHash = hasher.digest("hex").slice(0, 16);
+
+  // Build compact lazy search-index tuples: [pkg, kind, name, sigShort].
+  const searchIndex: ApiSearchTuple[] = [];
+  for (const pkg of manifest) {
+    const list = itemsByPkg.get(pkg.pkg) ?? [];
+    for (const it of list) {
+      searchIndex.push([it.pkg, it.kind, it.name, truncateSig(it.signature)]);
+    }
+  }
+
+  // Write static per-package JSON chunks + lazy search index into site/public/data/api/.
+  await rm(PUBLIC_PKG_DIR, { recursive: true, force: true });
+  await mkdir(PUBLIC_PKG_DIR, { recursive: true });
+  await Promise.all(
+    manifest.map((pkg) => {
+      const pkgItems = itemsByPkg.get(pkg.pkg) ?? [];
+      const chunk = {
+        pkg: pkg.pkg,
+        path: pkg.path,
+        tier: pkg.tier,
+        itemCount: pkgItems.length,
+        items: pkgItems,
+      };
+      return Bun.write(join(PUBLIC_PKG_DIR, `${pkg.pkg}.json`), JSON.stringify(chunk));
+    })
+  );
+  await Bun.write(join(PUBLIC_API_DIR, "search-index.json"), JSON.stringify(searchIndex));
 
   // Scan optional hardware benchmark receipts and emit a compact summary.
   // Missing or unmeasured entries stay `null` or `"pending"` (never fabricated as 0).
@@ -279,7 +810,7 @@ async function main() {
   };
 
   const generatedAt = new Date().toISOString();
-  const apiOut = `// Auto-generated by site/scripts/gen_docs.ts on ${generatedAt}
+  const manifestOut = `// Auto-generated by site/scripts/gen_docs.ts on ${generatedAt}
 // Do not edit by hand; run \`bun run gen:docs\`.
 
 export type ApiKind = "service" | "fn" | "struct" | "enum" | "const";
@@ -312,38 +843,64 @@ export interface ApiItem {
   origin: "source" | "seeded";
 }
 
+export interface TierMeta {
+  tier: number;
+  short: string;
+  label: string;
+  desc: string;
+}
+
 export interface PkgStat {
   pkg: string;
+  path: string;
   dir: string;
   tier: number;
   summary: string;
+  itemCount: number;
   count: number;
+  kinds: Record<ApiKind, number>;
+  deps: string[];
+  usedBy: string[];
   origin: "source" | "seeded";
+  chunkUrl: string;
 }
+
+export type ApiSearchTuple = [pkg: string, kind: ApiKind, name: string, sigShort: string];
 
 export const API_GENERATED_AT = ${JSON.stringify(generatedAt)};
 export const WORKSPACE_PACKAGE_COUNT = ${packageCount};
 export const WORKSPACE_PACKAGES: readonly string[] = ${JSON.stringify(workspaceMembers, null, 2)};
+export const TIER_META: readonly TierMeta[] = ${JSON.stringify(TIER_META, null, 2)};
 export const API_METADATA = {
   generatedAt: ${JSON.stringify(generatedAt)},
+  contentHash: ${JSON.stringify(contentHash)},
   packageCount: ${packageCount},
-  documentedPackageCount: ${pkgStats.length},
+  documentedPackageCount: ${documentedPackageCount},
   itemCount: ${allItems.length},
+  tierCounts: ${JSON.stringify(tierCounts)},
 } as const;
-export const API_PACKAGES: PkgStat[] = ${JSON.stringify(pkgStats, null, 2)};
-export const API_ITEMS: ApiItem[] = ${JSON.stringify(allItems)};
+export const API_MANIFEST: PkgStat[] = ${JSON.stringify(manifest)};
+export const API_PACKAGES: PkgStat[] = API_MANIFEST;
+export const MARROW_SDK_SEED: ApiItem[] = ${JSON.stringify(marrowSeed)};
 `;
 
   const receiptsOut = `// Auto-generated compact summary by site/scripts/gen_docs.ts on ${generatedAt}
 export const RECEIPT_SUMMARY = ${JSON.stringify(receiptSummary, null, 2)} as const;
 `;
 
-  await Bun.write(join(OUT_DIR, "apiDocs.ts"), apiOut);
-  await Bun.write(join(OUT_DIR, "receipts.ts"), receiptsOut);
+  await mkdir(OUT_DIR, { recursive: true });
+  await Promise.all([
+    Bun.write(join(OUT_DIR, "apiManifest.ts"), manifestOut),
+    Bun.write(join(OUT_DIR, "receipts.ts"), receiptsOut),
+    // Remove legacy monolithic apiDocs.ts if left over from an earlier build.
+    rm(join(OUT_DIR, "apiDocs.ts"), { force: true }),
+  ]);
 
+  const emptySummaries = manifest.filter((m) => !m.summary.trim()).length;
   console.log(
-    `[gen:docs] wrote ${allItems.length} API items across ${pkgStats.length} packages (${packageCount} in workspace.blood) and ${receiptIndex.length} benchmark receipts.`
+    `[gen:docs] wrote apiManifest.ts (${manifest.length} pkgs, ${marrowSeed.length} marrow SDK seed items, ${emptySummaries} empty summaries), ${manifest.length} pkg JSON chunks, search-index.json (${searchIndex.length} tuples), and receipts.ts (${receiptIndex.length} receipts).`
   );
+  console.log(`[gen:docs] tiers 0..7 counts: [${tierCounts.join(", ")}] (hash ${contentHash})`);
 }
 
 main().catch((err) => {
