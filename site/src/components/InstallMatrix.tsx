@@ -89,7 +89,6 @@ export function InstallMatrix() {
   }, []);
 
   const active = entries.find((e) => e.mc === mc && e.os === os) ?? entries[0];
-  const isWin = os === "win";
   const isLegacy = mc === "1.7.10";
 
   return (
@@ -171,42 +170,22 @@ export function InstallMatrix() {
       </div>
 
       <div className="install-foot">
-        <div className="install-foot-notes">
-          <div className="install-note-stack">
-            <span className={`install-note ${isWin ? "" : "is-hidden"}`} aria-hidden={!isWin || undefined}>
-              Installs <code className="inline-code">~/.local/bin/marrow.exe</code> and preserves the SDK in{" "}
-              <code className="inline-code">{"$env:LOCALAPPDATA\\marrow\\sdk"}</code>.
-            </span>
-            <span className={`install-note ${!isWin ? "" : "is-hidden"}`} aria-hidden={isWin || undefined}>
-              Installs <code className="inline-code">~/.local/bin/marrow</code> and preserves the SDK in{" "}
-              <code className="inline-code">~/.local/share/marrow/sdk</code>.
-            </span>
-          </div>
-
-          <div className="install-note-stack">
-            <span
-              className={`install-note install-note-status ${isLegacy ? "is-legacy" : "is-hidden"}`}
-              aria-hidden={!isLegacy || undefined}
-            >
-              10/10 cold-start 200 OK PNG captures verified (Java 8, fboEnable:true, zero Forge, clean exit 0 in
-              6.16 s). Writes Java 8 <code className="inline-code">-javaagent</code> flags only; full world parity
-              in progress.
-            </span>
-            <span
-              className={`install-note install-note-status ${!isLegacy ? "" : "is-hidden"}`}
-              aria-hidden={isLegacy || undefined}
-            >
-              Standalone runtime live (Java 25, ARM64 Apple Silicon verified). Requires git, the Blood compiler,
-              and JDK 25 on PATH.
-            </span>
-          </div>
-
-          <span className="install-note">
-            Out-of-tree <code className="inline-code">marrow test</code> and{" "}
-            <code className="inline-code">marrow fuse</code> resolve the SDK via{" "}
-            <code className="inline-code">--sdk &lt;dir&gt;</code>,{" "}
-            <code className="inline-code">MARROW_SDK</code>, or the default path above. Add{" "}
-            <code className="inline-code">--include-c-tags</code> to embed conventional tags.
+        <div className="install-note-stack">
+          <span
+            className={`install-note ${isLegacy ? "install-note-status is-legacy" : "is-hidden"}`}
+            aria-hidden={!isLegacy || undefined}
+          >
+            Java 8 <code className="inline-code">-javaagent</code> only (no Forge). Pass{" "}
+            <code className="inline-code">--sdk</code> or{" "}
+            <code className="inline-code">MARROW_SDK</code> out of tree.
+          </span>
+          <span
+            className={`install-note ${!isLegacy ? "" : "is-hidden"}`}
+            aria-hidden={isLegacy || undefined}
+          >
+            Requires git, Blood, and JDK 25. Pass{" "}
+            <code className="inline-code">--sdk</code> or{" "}
+            <code className="inline-code">MARROW_SDK</code> out of tree.
           </span>
         </div>
 
