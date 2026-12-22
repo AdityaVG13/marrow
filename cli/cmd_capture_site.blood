@@ -96,7 +96,7 @@ pub struct SiteMediaAction {
     pub needle: str
     /// Match pattern for `wait_until_match`.
     pub pattern: str
-    /// Boolean flag for `drawer`, `vitals`, `expand_vitals`.
+    /// Boolean flag for `drawer`, `vitals`, `expand_vitals`, and `wait_until_match` (`required`).
     pub flag: bool
     /// True when `pack.instant` was explicitly provided.
     pub has_instant: bool
@@ -803,6 +803,11 @@ priv fn cs_parse_action(ac: std.json.Cursor, ctx: str) -> Result<SiteMediaAction
         act.pattern = match cs_req_str(ac, "pattern", ctx) { .Ok(s) => move s, .Err(e) => return .Err(e.clone()) }
         act.num_a = match cs_opt_u64_nullable(ac, "step_frames", ctx) { .Ok(.Some(v)) => v, .Ok(.None) => 60u64, .Err(e) => return .Err(e.clone()) }
         act.num_b = match cs_opt_u64_nullable(ac, "max_attempts", ctx) { .Ok(.Some(v)) => v, .Ok(.None) => 8u64, .Err(e) => return .Err(e.clone()) }
+        act.flag = match e2e_opt_bool_field(ac, "required", ctx) {
+            .Ok(.Some(b)) => b,
+            .Ok(.None) => false,
+            .Err(e) => return .Err(e.clone()),
+        }
     } else {
         return .Err("${ctx}: unknown action type '${kind}'")
     }
@@ -1233,6 +1238,24 @@ pub fn site_media_collect_commands(plan: SiteMediaPlan) -> Vec<SiteMediaCmdRef> 
     out
 }
 
+priv fn cs_record_output_path(
+    path: str,
+    mut outs: Vec<str>,
+    mut out_keys: Vec<str>,
+    mut errs: Vec<str>,
+) {
+    if path.len() == 0u64 {
+        return
+    }
+    let key: str = prim.ascii_to_lower(path)
+    if str_vec_contains(out_keys, key) {
+        errs.push("Duplicate output path: ${path}")
+    } else {
+        out_keys.push(move key)
+    }
+    outs.push(path.clone())
+}
+
 /// Validates every invariant of a parsed `SiteMediaPlan`, returning an empty list when valid.
 pub fn site_media_validate_plan(plan: SiteMediaPlan) -> Vec<str> {
     let errs: Vec<str> = Vec.new<str>()
@@ -1289,6 +1312,7 @@ pub fn site_media_validate_plan(plan: SiteMediaPlan) -> Vec<str> {
 
     let ids: Vec<str> = Vec.new<str>()
     let outs: Vec<str> = Vec.new<str>()
+    let out_keys: Vec<str> = Vec.new<str>()
     let ii: u64 = 0u64
     while ii < plan.items.len() {
         let it: SiteMediaItem = plan.items[ii]
@@ -1306,9 +1330,8 @@ pub fn site_media_validate_plan(plan: SiteMediaPlan) -> Vec<str> {
                 .Ok(()) => (),
                 .Err(e) => errs.push(move e),
             }
+            cs_record_output_path(it.out, mut outs, mut out_keys, mut errs)
         }
-        if str_vec_contains(outs, it.out) { errs.push("Duplicate output path: ${it.out}") }
-        outs.push(it.out.clone())
         if it.crop.len() > 0u64 {
             match site_media_validate_crop(it.crop, it.id) {
                 .Ok(_) => (),
@@ -1329,9 +1352,8 @@ pub fn site_media_validate_plan(plan: SiteMediaPlan) -> Vec<str> {
                     .Ok(()) => (),
                     .Err(e) => errs.push(move e),
                 }
+                cs_record_output_path(it.poster, mut outs, mut out_keys, mut errs)
             }
-            if str_vec_contains(outs, it.poster) { errs.push("Duplicate output path: ${it.poster}") }
-            outs.push(it.poster.clone())
             if it.segments.len() == 0u64 {
                 errs.push("${it.id}: video requires at least one segment")
             } else {
@@ -1377,8 +1399,7 @@ pub fn site_media_validate_plan(plan: SiteMediaPlan) -> Vec<str> {
         match site_media_validate_safe_rel_path(dc.to, "docs_copy '${dc.to}'.to") { .Ok(()) => (), .Err(e) => errs.push(move e) }
         if !str_vec_contains(ids, dc.source_id) { errs.push("docs_copy '${dc.to}': unknown source_id '${dc.source_id}'") }
         if !str_vec_contains(outs, dc.from) { errs.push("docs_copy '${dc.to}': unknown source output '${dc.from}'") }
-        if str_vec_contains(outs, dc.to) { errs.push("Duplicate output path: ${dc.to}") }
-        outs.push(dc.to.clone())
+        cs_record_output_path(dc.to, mut outs, mut out_keys, mut errs)
         di += 1u64
     }
 
@@ -1402,8 +1423,7 @@ pub fn site_media_validate_plan(plan: SiteMediaPlan) -> Vec<str> {
                 .Ok(()) => (),
                 .Err(e) => errs.push(move e),
             }
-            if str_vec_contains(outs, ea.out) { errs.push("Duplicate output path: ${ea.out}") }
-            outs.push(ea.out.clone())
+            cs_record_output_path(ea.out, mut outs, mut out_keys, mut errs)
         }
         ei += 1u64
     }
@@ -2071,138 +2091,148 @@ pub fn site_media_probe_media(file_path: str, is_video: bool) -> Result<SiteMedi
 // Agent HTTP helpers & live session driver
 // ---------------------------------------------------------------------------
 
+priv service CsControlHttp {
+    fn send(method: str, path: str, body: str, max_resp: u64, timeout_ms: u32) -> Result<HttpResp, str>
+}
+
+priv layer CsSysControlHttp(port: u32, token: str): CsControlHttp needs { sys.SysC } {
+    fn send(method: str, path: str, body: str, max_resp: u64, timeout_ms: u32) -> Result<HttpResp, str> {
+        http_local_request(port, token, method, path, body, max_resp, timeout_ms)
+    }
+}
+
 priv fn cs_http_json(
-    ctrl: ControlInfo,
     method: str,
     path: str,
     body: str,
     timeout_ms: u32,
-) -> Result<HttpResp, str> needs { sys.SysC } {
-    http_local_request(ctrl.port, ctrl.token, method, path, body, E2E_TEXT_MAX_RESP, timeout_ms)
+) -> Result<HttpResp, str> needs { CsControlHttp } {
+    CsControlHttp.send(method, path, body, E2E_TEXT_MAX_RESP, timeout_ms)
 }
 
-priv fn cs_act(ctrl: ControlInfo, body_json: str) needs { sys.SysC } {
-    let _ = cs_http_json(ctrl, "POST", "/act", body_json, 15000u32)
+priv fn cs_act(body_json: str) needs { CsControlHttp } {
+    let _ = cs_http_json("POST", "/act", body_json, 15000u32)
 }
 
-priv fn cs_cfg(ctrl: ControlInfo, key: str, value: str) needs { sys.SysC } {
+priv fn cs_cfg(key: str, value: str) needs { CsControlHttp } {
     let b: std.bytes.Bytes = std.bytes.Bytes.new()
     b.push_str("{\"key\":")
     json_push_str(mut b, key)
     b.push_str(",\"value\":")
     json_push_str(mut b, value)
     b.push_byte('}')
-    let _ = cs_http_json(ctrl, "POST", "/config", bytes_to_str_lossy(b), 15000u32)
+    let _ = cs_http_json("POST", "/config", bytes_to_str_lossy(b), 15000u32)
 }
 
-priv fn cs_cmd(ctrl: ControlInfo, text: str) needs { sys.SysC } {
+priv fn cs_cmd(text: str) needs { CsControlHttp } {
     let b: std.bytes.Bytes = std.bytes.Bytes.new()
     b.push_str("{\"type\":\"cmd\",\"text\":")
     json_push_str(mut b, text)
     b.push_byte('}')
-    cs_act(ctrl, bytes_to_str_lossy(b))
+    cs_act(bytes_to_str_lossy(b))
 }
 
-priv fn cs_wait(ctrl: ControlInfo, ms: u64, frames: u64) needs { std.sys.Clock, sys.SysC } {
+priv fn cs_wait(ms: u64, frames: u64) needs { std.sys.Clock, CsControlHttp } {
     if ms > 0u64 { rec_sleep_ms(ms) }
     if frames > 0u64 {
-        let _ = cs_http_json(ctrl, "POST", "/wait", "{\"frames\":${frames}}", 30000u32)
+        let _ = cs_http_json("POST", "/wait", "{\"frames\":${frames}}", 30000u32)
     }
 }
 
-priv fn cs_batch_cmds(ctrl: ControlInfo, cmds: [str]) needs { std.sys.Clock, sys.SysC } {
+priv fn cs_batch_cmds(cmds: [str]) needs { std.sys.Clock, CsControlHttp } {
     let i: u64 = 0u64
     while i < cmds.len() {
-        cs_cmd(ctrl, cmds[i])
+        cs_cmd(cmds[i])
         if (i % 14u64) == 13u64 { rec_sleep_ms(30u64) }
         i += 1u64
     }
 }
 
-priv fn cs_tree(ctrl: ControlInfo) -> str needs { sys.SysC } {
-    match cs_http_json(ctrl, "GET", "/tree", "", 15000u32) {
+priv fn cs_tree() -> str needs { CsControlHttp } {
+    match cs_http_json("GET", "/tree", "", 15000u32) {
         .Ok(r) => slice_to_str_lossy(r.body.view_of()),
         .Err(_) => "",
     }
 }
 
-priv fn cs_set_toggle_widget(ctrl: ControlInfo, needle: str, key: str, want_open: bool, wait_ms: u64) needs { std.sys.Clock, sys.SysC } {
+priv fn cs_set_toggle_widget(needle: str, key: str, want_open: bool, wait_ms: u64) needs { std.sys.Clock, CsControlHttp } {
     let i: u64 = 0u64
     while i < 4u64 {
-        let tr: str = cs_tree(ctrl)
+        let tr: str = cs_tree()
         if tr.contains(needle) == want_open { return }
-        cs_act(ctrl, "{\"type\":\"key\",\"key\":\"${key}\",\"action\":\"tap\"}")
-        cs_wait(ctrl, wait_ms, 10u64)
+        cs_act("{\"type\":\"key\",\"key\":\"${key}\",\"action\":\"tap\"}")
+        cs_wait(wait_ms, 10u64)
         i += 1u64
     }
 }
 
-priv fn cs_set_vitals_expanded(ctrl: ControlInfo, want: bool) needs { std.sys.Clock, sys.SysC } {
+priv fn cs_set_vitals_expanded(want: bool) needs { std.sys.Clock, CsControlHttp } {
     let i: u64 = 0u64
     while i < 3u64 {
-        let tr: str = cs_tree(ctrl)
+        let tr: str = cs_tree()
         if tr.contains("vitals.card") == want { return }
         let id: str = if tr.contains("mod:vitals/vitals.more") { "mod:vitals/vitals.more" } else { "vitals.more" }
-        cs_act(ctrl, "{\"type\":\"click\",\"id\":\"${id}\"}")
-        cs_wait(ctrl, 300u64, 18u64)
+        cs_act("{\"type\":\"click\",\"id\":\"${id}\"}")
+        cs_wait(300u64, 18u64)
         i += 1u64
     }
 }
 
-priv fn cs_set_cam(ctrl: ControlInfo, pose: SiteMediaPose) needs { std.sys.Clock, sys.SysC } {
+priv fn cs_set_cam(pose: SiteMediaPose) needs { std.sys.Clock, CsControlHttp } {
     let a: SiteMediaAim = site_media_aim(pose)
     let feet_y: f64 = pose.ey - MOD_PARITY_EYE_HEIGHT
     let tp: str = "{\"type\":\"teleport\",\"pos\":[${fmt_f64_n(pose.ex, 4u8)},${fmt_f64_n(feet_y, 4u8)},${fmt_f64_n(pose.ez, 4u8)}],\"yaw\":${fmt_f64_n(a.yaw, 4u8)},\"pitch\":${fmt_f64_n(a.pitch, 4u8)},\"dim\":0}"
     let lk: str = "{\"type\":\"look\",\"at\":[${fmt_f64_n(pose.tx, 4u8)},${fmt_f64_n(pose.ty, 4u8)},${fmt_f64_n(pose.tz, 4u8)}]}"
-    cs_act(ctrl, tp)
-    cs_act(ctrl, lk)
-    cs_wait(ctrl, 240u64, 12u64)
+    cs_act(tp)
+    cs_act(lk)
+    cs_wait(240u64, 12u64)
 }
 
-priv fn cs_reset_overlays(ctrl: ControlInfo) needs { std.sys.Clock, sys.SysC } {
-    cs_cfg(ctrl, "showcase.enabled", "0")
-    cs_cfg(ctrl, "laserio.screen", "none")
-    cs_cfg(ctrl, "laserio.demo", "0")
-    cs_cfg(ctrl, "laserio.enabled", "0")
-    cs_cfg(ctrl, "ember.scene", "none")
-    cs_cfg(ctrl, "ember.scene_t", "")
-    cs_cfg(ctrl, "ember.inspector", "")
-    cs_cfg(ctrl, "ember.hud_open", "0")
-    cs_cfg(ctrl, "ember.speed", "1.0")
-    cs_cfg(ctrl, "ember.rate", "1.0")
-    cs_cfg(ctrl, "ember.slash_color", "")
-    cs_cfg(ctrl, "ember.forge_smelt_ticks", "")
-    cs_cfg(ctrl, "ember.settings", "")
-    cs_cfg(ctrl, "ember.keys", "")
-    cs_set_toggle_widget(ctrl, "bloodstream.drawer", "KeyB", false, 200u64)
-    cs_set_toggle_widget(ctrl, "vitals.plate", "F6", false, 180u64)
-    cs_wait(ctrl, 140u64, 8u64)
+priv fn cs_reset_overlays() needs { std.sys.Clock, CsControlHttp } {
+    cs_cfg("showcase.enabled", "0")
+    cs_cfg("laserio.screen", "none")
+    cs_cfg("laserio.demo", "0")
+    cs_cfg("laserio.enabled", "0")
+    cs_cfg("ember.scene", "none")
+    cs_cfg("ember.scene_t", "")
+    cs_cfg("ember.inspector", "")
+    cs_cfg("ember.hud_open", "0")
+    cs_cfg("ember.speed", "1.0")
+    cs_cfg("ember.rate", "1.0")
+    cs_cfg("ember.slash_color", "")
+    cs_cfg("ember.forge_smelt_ticks", "")
+    cs_cfg("ember.settings", "")
+    cs_cfg("ember.keys", "")
+    cs_set_toggle_widget("bloodstream.drawer", "KeyB", false, 200u64)
+    cs_set_toggle_widget("vitals.plate", "F6", false, 180u64)
+    cs_set_toggle_widget("ember.panel", "F10", false, 180u64)
+    cs_wait(140u64, 8u64)
 }
 
-priv fn cs_run_action(ctrl: ControlInfo, a: SiteMediaAction) needs { std.sys.Clock, sys.SysC } {
+priv fn cs_run_action(a: SiteMediaAction) -> Result<(), str> needs { std.sys.Clock, CsControlHttp } {
     if a.kind == "cfg" {
-        cs_cfg(ctrl, a.key, a.value)
+        cs_cfg(a.key, a.value)
     } else if a.kind == "act" {
-        cs_act(ctrl, a.body_json)
+        cs_act(a.body_json)
     } else if a.kind == "cmd" {
-        cs_cmd(ctrl, a.text)
+        cs_cmd(a.text)
     } else if a.kind == "wait" {
-        cs_wait(ctrl, a.num_a, a.num_b)
+        cs_wait(a.num_a, a.num_b)
     } else if a.kind == "drawer" {
-        cs_set_toggle_widget(ctrl, "bloodstream.drawer", "KeyB", a.flag, 200u64)
+        cs_set_toggle_widget("bloodstream.drawer", "KeyB", a.flag, 200u64)
     } else if a.kind == "vitals" {
-        cs_set_toggle_widget(ctrl, "vitals.plate", "F6", a.flag, 180u64)
+        cs_set_toggle_widget("vitals.plate", "F6", a.flag, 180u64)
     } else if a.kind == "expand_vitals" {
-        cs_set_vitals_expanded(ctrl, a.flag)
+        cs_set_vitals_expanded(a.flag)
     } else if a.kind == "pack" {
         let inst: str = if !a.has_instant || a.instant { "true" } else { "false" }
-        cs_act(ctrl, "{\"type\":\"pack\",\"index\":${a.num_a},\"instant\":${inst}}")
-        cs_wait(ctrl, 220u64, 12u64)
+        cs_act("{\"type\":\"pack\",\"index\":${a.num_a},\"instant\":${inst}}")
+        cs_wait(220u64, 12u64)
     } else if a.kind == "time" {
-        cs_cmd(ctrl, "/time set ${a.ticks}")
-        cs_wait(ctrl, 240u64, 10u64)
+        cs_cmd("/time set ${a.ticks}")
+        cs_wait(240u64, 10u64)
     } else if a.kind == "click_if_contains" {
-        let tr: str = cs_tree(ctrl)
+        let tr: str = cs_tree()
         if tr.contains(a.needle) && a.ids.len() > 0u64 {
             let target: str = a.ids[0u64].clone()
             let i: u64 = 0u64
@@ -2217,22 +2247,44 @@ priv fn cs_run_action(ctrl: ControlInfo, a: SiteMediaAction) needs { std.sys.Clo
             b.push_str("{\"type\":\"click\",\"id\":")
             json_push_str(mut b, target)
             b.push_byte('}')
-            cs_act(ctrl, bytes_to_str_lossy(b))
-            cs_wait(ctrl, a.num_a, a.num_b)
+            cs_act(bytes_to_str_lossy(b))
+            cs_wait(a.num_a, a.num_b)
         }
     } else if a.kind == "wait_until_match" {
         let step: u64 = if a.num_a > 0u64 { a.num_a } else { 60u64 }
         let max_a: u64 = if a.num_b > 0u64 { a.num_b } else { 8u64 }
+        let matched: bool = false
         let att: u64 = 0u64
         while att < max_a {
-            let tr: str = cs_tree(ctrl)
+            let tr: str = cs_tree()
             if site_media_match_pattern(tr, a.pattern) {
+                matched = true
                 break
             }
-            cs_wait(ctrl, 0u64, step)
+            if att + 1u64 < max_a {
+                cs_wait(0u64, step)
+            }
             att += 1u64
         }
+        if !matched && a.flag {
+            return .Err("wait_until_match timed out waiting for '${a.pattern}' after ${max_a} attempt(s)")
+        }
     }
+    .Ok(())
+}
+
+priv fn cs_run_teardown(actions: [SiteMediaAction]) -> Option<str> needs { std.sys.Clock, CsControlHttp } {
+    let first_err: Option<str> = .None
+    let di: u64 = 0u64
+    while di < actions.len() {
+        if cs_run_action(actions[di]) is .Err(e) {
+            if first_err is .None {
+                first_err = .Some(move e)
+            }
+        }
+        di += 1u64
+    }
+    first_err
 }
 
 priv struct CsRecordedSegment {
@@ -2242,14 +2294,13 @@ priv struct CsRecordedSegment {
 }
 
 priv fn cs_record_segment(
-    ctrl: ControlInfo,
     pace: str,
     raw_dir: str,
     seg_key: str,
     fps: u32,
     max_frames: u32,
     cues: [SiteMediaCue],
-) -> Result<CsRecordedSegment, str> needs { std.sys.Fs, std.sys.Clock, sys.SysC } {
+) -> Result<CsRecordedSegment, str> needs { std.sys.Fs, std.sys.Clock, CsControlHttp } {
     let mvid_path: str = pjoin(raw_dir, "${seg_key}.mvid")
     fs_remove_quiet(mvid_path)
     let fired: Vec<bool> = Vec.with_capacity<bool>(cues.len())
@@ -2264,7 +2315,7 @@ priv fn cs_record_segment(
     body.push_str(",\"fps\":${fps},\"stage\":\"final\",\"out_path\":")
     json_push_str(mut body, mvid_path)
     body.push_str(",\"max_frames\":${max_frames}}")
-    let rs: HttpResp = match cs_http_json(ctrl, "POST", "/record/start", bytes_to_str_lossy(body), 15000u32) {
+    let rs: HttpResp = match cs_http_json("POST", "/record/start", bytes_to_str_lossy(body), 15000u32) {
         .Ok(r) => move r,
         .Err(e) => return .Err("/record/start ${seg_key} failed: ${e}"),
     }
@@ -2275,8 +2326,9 @@ priv fn cs_record_segment(
     let end_ns: u64 = start_ns
     let limit_ns: u64 = 60000000000u64
     let is_idle: bool = false
+    let cue_err: Option<str> = .None
     while (std.sys.Clock.now() - start_ns) < limit_ns {
-        if cs_http_json(ctrl, "GET", "/record/status", "", 10000u32) is .Ok(sr) {
+        if cs_http_json("GET", "/record/status", "", 10000u32) is .Ok(sr) {
             if sr.status == 200u32 {
                 let txt: str = slice_to_str_lossy(sr.body.view_of())
                 let cbytes: [u8] = txt
@@ -2288,12 +2340,17 @@ priv fn cs_record_segment(
                         fired[ci] = true
                         let ai: u64 = 0u64
                         while ai < cues[ci].actions.len() {
-                            cs_run_action(ctrl, cues[ci].actions[ai])
+                            if cs_run_action(cues[ci].actions[ai]) is .Err(e) {
+                                cue_err = .Some("${seg_key} cue '${cues[ci].label}': ${e}")
+                                break
+                            }
                             ai += 1u64
                         }
+                        if cue_err is .Some(_) { break }
                     }
                     ci += 1u64
                 }
+                if cue_err is .Some(_) { break }
                 let st_str: str = mp_str_or(cur, "state", "rec", "")
                 let rec_b: bool = mp_bool_or(cur, "recording", "rec", true)
                 if st_str == "idle" || !rec_b {
@@ -2306,9 +2363,13 @@ priv fn cs_record_segment(
         rec_sleep_ms(8u64)
     }
     if !is_idle {
-        let _ = cs_http_json(ctrl, "POST", "/record/stop", "{}", 15000u32)
+        let _ = cs_http_json("POST", "/record/stop", "{}", 15000u32)
         end_ns = std.sys.Clock.now()
-        cs_wait(ctrl, 200u64, 6u64)
+        cs_wait(200u64, 6u64)
+    }
+    if cue_err is .Some(e) {
+        fs_remove_quiet(mvid_path)
+        return .Err(move e)
     }
     if !fs_exists(mvid_path) {
         return .Err("missing recorded mvid: ${mvid_path}")
@@ -2316,17 +2377,16 @@ priv fn cs_record_segment(
     .Ok(CsRecordedSegment { mvid_path: move mvid_path, start_ns: start_ns, end_ns: end_ns })
 }
 
-priv fn cs_drive_tasks(
+priv fn cs_drive_tasks_http(
     plan: SiteMediaPlan,
     sess_name: str,
-    ctrl: ControlInfo,
     tasks: [CsSessionTask],
     raw_dir: str,
     keep_raw: bool,
     mut audio_clock: CsAudioClock,
     mut audio_spans: Vec<CsSegmentAudioSpan>,
-) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, sys.SysC } {
-    cs_wait(ctrl, 1500u64, 28u64)
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, CsControlHttp } {
+    cs_wait(1500u64, 28u64)
     let rules: [str; 12] = [
         "/gamerule send_command_feedback false",
         "/gamerule command_block_output false",
@@ -2341,14 +2401,14 @@ priv fn cs_drive_tasks(
         "/gamemode spectator @p",
         "/clear @p",
     ]
-    cs_batch_cmds(ctrl, rules)
-    cs_wait(ctrl, 400u64, 16u64)
+    cs_batch_cmds(rules)
+    cs_wait(400u64, 16u64)
 
     if cs_find_session(plan, sess_name) is .Some(sidx) {
         if plan.sessions[sidx].courtyard == "scenic_spruce" {
             let scenic: Vec<str> = site_media_build_scenic_ring_commands()
-            cs_batch_cmds(ctrl, scenic.view_of())
-            cs_wait(ctrl, 1100u64, 32u64)
+            cs_batch_cmds(scenic.view_of())
+            cs_wait(1100u64, 32u64)
         }
     }
 
@@ -2357,7 +2417,7 @@ priv fn cs_drive_tasks(
     while ti < tasks.len() {
         let t: CsSessionTask = tasks[ti]
         let it: SiteMediaItem = plan.items[t.item_idx]
-        cs_reset_overlays(ctrl)
+        cs_reset_overlays()
         let want_stage: str = if t.is_still { it.stage.clone() } else { it.segments[t.seg_idx].stage.clone() }
         if cur_stage != want_stage {
             if cs_find_stage(plan, want_stage) is .Some(st_idx) {
@@ -2371,70 +2431,82 @@ priv fn cs_drive_tasks(
                     "/tp @e[type=!player] 0 -200 0",
                     "/kill @e[type=!player]",
                 ]
-                cs_batch_cmds(ctrl, prep)
-                cs_wait(ctrl, 200u64, 8u64)
-                cs_batch_cmds(ctrl, sp.commands.view_of())
-                cs_wait(ctrl, sp.wait_ms, sp.wait_frames.to_u64())
+                cs_batch_cmds(prep)
+                cs_wait(200u64, 8u64)
+                cs_batch_cmds(sp.commands.view_of())
+                cs_wait(sp.wait_ms, sp.wait_frames.to_u64())
                 cur_stage = want_stage.clone()
             }
         }
         if t.is_still {
-            cs_act(ctrl, "{\"type\":\"pack\",\"index\":${it.pack},\"instant\":true}")
-            cs_wait(ctrl, 220u64, 12u64)
-            cs_cmd(ctrl, "/time set ${it.time}")
-            cs_wait(ctrl, 240u64, 10u64)
-            cs_set_cam(ctrl, it.camera)
+            cs_act("{\"type\":\"pack\",\"index\":${it.pack},\"instant\":true}")
+            cs_wait(220u64, 12u64)
+            cs_cmd("/time set ${it.time}")
+            cs_wait(240u64, 10u64)
+            cs_set_cam(it.camera)
             let ai: u64 = 0u64
             while ai < it.setup.len() {
-                cs_run_action(ctrl, it.setup[ai])
+                if cs_run_action(it.setup[ai]) is .Err(e) {
+                    let _ = cs_run_teardown(it.teardown.view_of())
+                    return .Err("${it.id}: ${e}")
+                }
                 ai += 1u64
             }
-            let r: HttpResp = match http_local_request(ctrl.port, ctrl.token, "GET", "/screenshot?stage=final", "", E2E_SHOT_MAX_RESP, 30000u32) {
+            let r: HttpResp = match CsControlHttp.send("GET", "/screenshot?stage=final", "", E2E_SHOT_MAX_RESP, 30000u32) {
                 .Ok(resp) => move resp,
-                .Err(e) => return .Err("shot ${it.id} failed: ${e}"),
+                .Err(e) => {
+                    let _ = cs_run_teardown(it.teardown.view_of())
+                    return .Err("shot ${it.id} failed: ${e}")
+                },
             }
             if r.status != 200u32 {
+                let _ = cs_run_teardown(it.teardown.view_of())
                 return .Err("shot ${it.id} HTTP ${r.status}")
             }
             let par: str = pparent(t.raw_path)
             if par.len() > 0u64 { let _ = fs_mkdir_all(par) }
             if !fs_write_bytes(t.raw_path, r.body.view_of()) {
+                let _ = cs_run_teardown(it.teardown.view_of())
                 return .Err("failed to write raw PNG '${t.raw_path}'")
             }
-            let di: u64 = 0u64
-            while di < it.teardown.len() {
-                cs_run_action(ctrl, it.teardown[di])
-                di += 1u64
+            if cs_run_teardown(it.teardown.view_of()) is .Some(e) {
+                return .Err("${it.id} teardown: ${e}")
             }
         } else {
             let seg: SiteMediaSegment = it.segments[t.seg_idx]
             let seg_key: str = "${it.id}_${seg.id}"
-            cs_cmd(ctrl, "/time set ${seg.time}")
-            cs_wait(ctrl, 240u64, 10u64)
-            cs_set_cam(ctrl, seg.camera)
+            cs_cmd("/time set ${seg.time}")
+            cs_wait(240u64, 10u64)
+            cs_set_cam(seg.camera)
             if seg.has_prime {
-                cs_act(ctrl, "{\"type\":\"knob\",\"name\":\"transition_mode\",\"value\":${seg.prime.mode}}")
-                cs_act(ctrl, "{\"type\":\"knob\",\"name\":\"transition_ms\",\"value\":${seg.prime.prime_ms}}")
-                cs_act(ctrl, "{\"type\":\"pack\",\"index\":${seg.prime.from_pack},\"instant\":true}")
-                cs_wait(ctrl, 240u64, 12u64)
-                cs_act(ctrl, "{\"type\":\"pack\",\"index\":${seg.prime.to_pack},\"instant\":false}")
-                cs_wait(ctrl, 460u64, 22u64)
-                cs_act(ctrl, "{\"type\":\"knob\",\"name\":\"transition_ms\",\"value\":${seg.prime.ms}}")
-                cs_wait(ctrl, 160u64, 8u64)
+                cs_act("{\"type\":\"knob\",\"name\":\"transition_mode\",\"value\":${seg.prime.mode}}")
+                cs_act("{\"type\":\"knob\",\"name\":\"transition_ms\",\"value\":${seg.prime.prime_ms}}")
+                cs_act("{\"type\":\"pack\",\"index\":${seg.prime.from_pack},\"instant\":true}")
+                cs_wait(240u64, 12u64)
+                cs_act("{\"type\":\"pack\",\"index\":${seg.prime.to_pack},\"instant\":false}")
+                cs_wait(460u64, 22u64)
+                cs_act("{\"type\":\"knob\",\"name\":\"transition_ms\",\"value\":${seg.prime.ms}}")
+                cs_wait(160u64, 8u64)
             } else {
-                cs_act(ctrl, "{\"type\":\"pack\",\"index\":${seg.pack},\"instant\":true}")
-                cs_wait(ctrl, 220u64, 12u64)
+                cs_act("{\"type\":\"pack\",\"index\":${seg.pack},\"instant\":true}")
+                cs_wait(220u64, 12u64)
             }
             let ai: u64 = 0u64
             while ai < seg.setup.len() {
-                cs_run_action(ctrl, seg.setup[ai])
+                if cs_run_action(seg.setup[ai]) is .Err(e) {
+                    let _ = cs_run_teardown(seg.teardown.view_of())
+                    return .Err("${seg_key}: ${e}")
+                }
                 ai += 1u64
             }
             let fps: u32 = if it.has_fps { it.fps } else { plan.fps }
             cs_poll_audio_clock(mut audio_clock)
-            let rec: CsRecordedSegment = match cs_record_segment(ctrl, plan.pace, raw_dir, seg_key, fps, seg.frames, seg.cues.view_of()) {
+            let rec: CsRecordedSegment = match cs_record_segment(plan.pace, raw_dir, seg_key, fps, seg.frames, seg.cues.view_of()) {
                 .Ok(r) => move r,
-                .Err(e) => return .Err(move e),
+                .Err(e) => {
+                    let _ = cs_run_teardown(seg.teardown.view_of())
+                    return .Err(move e)
+                },
             }
             let mvid: str = rec.mvid_path.clone()
             defer {
@@ -2456,21 +2528,38 @@ priv fn cs_drive_tasks(
             let raw_rgba: str = pjoin(raw_dir, "${seg_key}.rgba")
             let info: MvidDecodedInfo = match site_media_decode_mvid_to_mkv(mvid, t.raw_path, raw_rgba) {
                 .Ok(v) => v,
-                .Err(e) => return .Err(e.clone()),
+                .Err(e) => {
+                    let _ = cs_run_teardown(seg.teardown.view_of())
+                    return .Err(e.clone())
+                },
             }
             if !keep_raw { fs_remove_quiet(mvid) }
             if info.frame_count != seg.frames {
+                let _ = cs_run_teardown(seg.teardown.view_of())
                 return .Err("${seg_key}: expected ${seg.frames} decoded frames, got ${info.frame_count}")
             }
-            let di: u64 = 0u64
-            while di < seg.teardown.len() {
-                cs_run_action(ctrl, seg.teardown[di])
-                di += 1u64
+            if cs_run_teardown(seg.teardown.view_of()) is .Some(e) {
+                return .Err("${seg_key} teardown: ${e}")
             }
         }
         ti += 1u64
     }
     .Ok(())
+}
+
+priv fn cs_drive_tasks(
+    plan: SiteMediaPlan,
+    sess_name: str,
+    ctrl: ControlInfo,
+    tasks: [CsSessionTask],
+    raw_dir: str,
+    keep_raw: bool,
+    mut audio_clock: CsAudioClock,
+    mut audio_spans: Vec<CsSegmentAudioSpan>,
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, sys.SysC } {
+    provide { CsSysControlHttp(ctrl.port, ctrl.token.clone()) } {
+        cs_drive_tasks_http(plan, sess_name, tasks, raw_dir, keep_raw, mut audio_clock, mut audio_spans)
+    }
 }
 
 priv fn cs_prepare_arena(game_dir: str, mc_version: str, seed_str: str) -> Result<(), str> needs { std.sys.Fs } {
@@ -3389,7 +3478,7 @@ priv fn cs_spawn_and_run_session(
 
     let span_start: u64 = audio_spans.len()
     let drive_res: Result<(), str> = cs_drive_tasks(plan, sess_name, ctrl, tasks, raw_dir, keep_raw, mut audio_clock, mut audio_spans)
-    cs_act(ctrl, "{\"type\":\"quit\"}")
+    let _ = http_local_request(ctrl.port, ctrl.token, "POST", "/act", "{\"type\":\"quit\"}", E2E_TEXT_MAX_RESP, 15000u32)
     let shutdown: CsSessionShutdown = cs_wait_and_close_session_child(move child, CS_QUIT_TIMEOUT_NS)
     cs_finalize_session_after_exit(sess_name, drive_res, shutdown, audio_plan, span_start, mut audio_spans)
 }
