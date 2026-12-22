@@ -5564,3 +5564,270 @@ test "PassGraphRuntime.execute_frame preserves host geometry while retaining dep
     assert gl_api.mock_gl_is_clean(s)
     gl_api.mock_gl_close(move s)
 }
+
+test "PassGraphRuntime.execute_frame omits overlapping and pre-executed Prepare and Begin passes on host geometry" {
+    let vsh: str = "#version 330 core\nvoid main() { gl_Position = vec4(0.0); }\n"
+    let out0_fsh: str = "#version 330 core\nlayout(location = 0) out vec4 o0;\nvoid main() { o0 = vec4(1.0); }\n"
+    let mrt_fsh: str = "#version 330 core\nuniform sampler2D colortex0;\nlayout(location = 0) out vec4 o0;\nlayout(location = 1) out vec4 o1;\nvoid main() { o0 = texture(colortex0, vec2(0.5)); o1 = vec4(0.5); }\n"
+    let rw0_fsh: str = "#version 330 core\nuniform sampler2D colortex0;\nlayout(location = 0) out vec4 o0;\nvoid main() { o0 = texture(colortex0, vec2(0.5)); }\n"
+    let fin_fsh: str = "#version 330 core\nuniform sampler2D colortex0;\nout vec4 fragColor;\nvoid main() { fragColor = texture(colortex0, vec2(0.5)); }\n"
+
+    let s = gl_api.mock_gl_new()
+    let log = std.sync.Shared.new_mutex<Vec<PgrTSpyEvent>>(Vec.new<PgrTSpyEvent>())
+    let faults = pgr_t_faults_new()
+    provide { PgrSpyGl(s, log, faults) } {
+        // 1. Unflipped Prepare (colortex0 + colortex1) and Begin (colortex0) overlap Gbuffers (colortex0).
+        //    Direct execute_frame with host_geometry_rendered=true skips both, leaving colortex0 untouched
+        //    and letting Composite clear only colortex1; execute_pre_geometry runs them before host geometry
+        //    and execute_frame omits replaying them and skips re-clearing colortex1.
+        let passes: Vec<glsl.ShaderPass> = Vec.new<glsl.ShaderPass>()
+        passes.push(pgr_t_make_pass_src(
+            "prepare", .Prepare, vsh, mrt_fsh,
+            [0i8, 1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8], 2u8,
+            0u16, 0x0003u16, 0u16, 0u8, 0u8,
+        ))
+        passes.push(pgr_t_make_pass_src(
+            "begin", .Prepare, vsh, out0_fsh,
+            [0i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8], 1u8,
+            0u16, 0x0001u16, 0u16, 0u8, 0u8,
+        ))
+        passes.push(pgr_t_make_pass_src(
+            "gbuffers_terrain", .Gbuffers, vsh, out0_fsh,
+            [0i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8], 1u8,
+            0u16, 0x0001u16, 0u16, 0u8, 0u8,
+        ))
+        passes.push(pgr_t_make_pass_src(
+            "composite", .Composite, vsh, mrt_fsh,
+            [0i8, 1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8], 2u8,
+            0x0001u16, 0x0003u16, 0u16, 0u8, 0u8,
+        ))
+        passes.push(pgr_t_make_pass_src(
+            "final", .Final, vsh, fin_fsh,
+            [-1i8; 8], 0u8,
+            0x0001u16, 0u16, 0u16, 0u8, 0u8,
+        ))
+        let g: glsl.CompiledPassGraph = glsl.CompiledPassGraph {
+            dim_id: 0i32,
+            passes: move passes,
+            stage_bindings: Vec.new<glsl.StageBinding>(),
+            props: glsl.ShaderProps.new(),
+            blocks: glsl.BlockIdTable.new(),
+            options: Vec.new<glsl.ShaderOption>(),
+            consts: glsl.ConstDirectives.defaults(),
+            used_colortex_mask: 0x0003u16,
+            any_flipped_mask: 0u16,
+            used_shadow_mask: 0u8,
+            used_depth_mask: 0u8,
+            colortex_formats: [glsl.FMT_RGBA8; 16],
+        }
+
+        let rt: PassGraphRuntime = PassGraphRuntime.new()
+        assert PassGraphRuntime.compile_graph(mut rt, g, 160u32, 90u32, CompileGraphOpts.core_330())
+        let prep_i: u64 = rt.find_pass("prepare") ?? 99u64
+        let begin_i: u64 = rt.find_pass("begin") ?? 99u64
+        let gb_i: u64 = rt.find_pass("gbuffers_terrain") ?? 99u64
+        let prep_prog: u32 = rt.passes[prep_i].program
+        let begin_prog: u32 = rt.passes[begin_i].program
+        let gb_prog: u32 = rt.passes[gb_i].program
+        let prep_fbo: u32 = rt.passes[prep_i].fbo
+        let begin_fbo: u32 = rt.passes[begin_i].fbo
+        let gb_fbo: u32 = rt.passes[gb_i].fbo
+        let c1_fbo: u32 = TargetPool.ensure_colortex_fbo(mut rt.pool, 1u8, false)
+        assert c1_fbo != 0u32
+
+        let fin_host: FrameInputs = FrameInputs.new(0u32)
+        fin_host.host_geometry_rendered = true
+
+        // Direct post-geometry call without execute_pre_geometry skips overlapping prepare and begin.
+        pgr_t_spy_clear(log)
+        let st_direct: FrameExecStats = PassGraphRuntime.execute_frame(mut rt, StdUniformFrame.defaults(), fin_host)
+        assert st_direct.passes_executed == 2u32
+        assert st_direct.fullscreen_draws == 2u32
+        assert st_direct.clears_issued == 1u32
+        assert pgr_t_spy_find_clear_for_fbo(log, c1_fbo).0 == 1u32
+        let direct_ok: bool = std.sync.Shared.with_mutex<Vec<PgrTSpyEvent>, bool>(log, |mut xs: Vec<PgrTSpyEvent>| -> bool {
+            let i: u64 = 0u64
+            while i < xs.len() {
+                let e: PgrTSpyEvent = xs[i]
+                if e.tag == PGR_SPY_USE_PROG && (e.a == prep_prog || e.a == begin_prog || e.a == gb_prog) {
+                    return false
+                }
+                if e.tag == PGR_SPY_BIND_FBO && (e.a == prep_fbo || e.a == begin_fbo || e.a == gb_fbo) {
+                    return false
+                }
+                i += 1u64
+            }
+            true
+        })
+        assert direct_ok
+
+        // Full two-phase frame: execute_pre_geometry runs prepare + begin once, execute_frame omits replay
+        // and preserves the cleared_color mask so composite clears neither colortex0 nor colortex1.
+        pgr_t_spy_clear(log)
+        let st_pre: FrameExecStats = PassGraphRuntime.execute_pre_geometry(mut rt, StdUniformFrame.defaults(), FrameInputs.new(0u32))
+        assert st_pre.passes_executed == 2u32
+        assert st_pre.fullscreen_draws == 2u32
+        assert st_pre.clears_issued == 1u32
+        assert st_pre.phase_monotonic
+
+        pgr_t_spy_clear(log)
+        let st_post: FrameExecStats = PassGraphRuntime.execute_frame(mut rt, StdUniformFrame.defaults(), fin_host)
+        assert st_post.passes_executed == 2u32
+        assert st_post.fullscreen_draws == 2u32
+        assert st_post.clears_issued == 0u32
+        let post_ok: bool = std.sync.Shared.with_mutex<Vec<PgrTSpyEvent>, bool>(log, |mut xs: Vec<PgrTSpyEvent>| -> bool {
+            let i: u64 = 0u64
+            while i < xs.len() {
+                let e: PgrTSpyEvent = xs[i]
+                if e.tag == PGR_SPY_USE_PROG && (e.a == prep_prog || e.a == begin_prog || e.a == gb_prog) {
+                    return false
+                }
+                if e.tag == PGR_SPY_BIND_FBO && (e.a == prep_fbo || e.a == begin_fbo || e.a == gb_fbo) {
+                    return false
+                }
+                i += 1u64
+            }
+            true
+        })
+        assert post_ok
+
+        // Subsequent non-host-geometry frame runs all 5 passes normally even if execute_pre_geometry ran first.
+        let _ = PassGraphRuntime.execute_pre_geometry(mut rt, StdUniformFrame.defaults(), FrameInputs.new(0u32))
+        let st_full: FrameExecStats = PassGraphRuntime.execute_frame(mut rt, StdUniformFrame.defaults(), FrameInputs.new(0u32))
+        assert st_full.passes_executed == 5u32
+        assert st_full.fullscreen_draws == 4u32
+        assert st_full.geometry_passes_bound == 1u32
+        PassGraphRuntime.destroy(mut rt)
+
+        // 2. Non-overlapping Prepare (colortex1) runs when not pre-executed, and is omitted when
+        //    pre-executed via execute_phase(.Prepare) or execute_pre_geometry; resize resets that flag.
+        let p2: Vec<glsl.ShaderPass> = Vec.new<glsl.ShaderPass>()
+        p2.push(pgr_t_make_pass_src(
+            "prepare", .Prepare, vsh, out0_fsh,
+            [1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8], 1u8,
+            0u16, 0x0002u16, 0u16, 0u8, 0u8,
+        ))
+        p2.push(pgr_t_make_pass_src(
+            "gbuffers_terrain", .Gbuffers, vsh, out0_fsh,
+            [0i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8], 1u8,
+            0u16, 0x0001u16, 0u16, 0u8, 0u8,
+        ))
+        p2.push(pgr_t_make_pass_src(
+            "final", .Final, vsh, fin_fsh,
+            [-1i8; 8], 0u8,
+            0x0001u16, 0u16, 0u16, 0u8, 0u8,
+        ))
+        let g2: glsl.CompiledPassGraph = glsl.CompiledPassGraph {
+            dim_id: 0i32,
+            passes: move p2,
+            stage_bindings: Vec.new<glsl.StageBinding>(),
+            props: glsl.ShaderProps.new(),
+            blocks: glsl.BlockIdTable.new(),
+            options: Vec.new<glsl.ShaderOption>(),
+            consts: glsl.ConstDirectives.defaults(),
+            used_colortex_mask: 0x0003u16,
+            any_flipped_mask: 0u16,
+            used_shadow_mask: 0u8,
+            used_depth_mask: 0u8,
+            colortex_formats: [glsl.FMT_RGBA8; 16],
+        }
+        assert PassGraphRuntime.compile_graph(mut rt, g2, 160u32, 90u32, CompileGraphOpts.core_330())
+        let st2_direct: FrameExecStats = PassGraphRuntime.execute_frame(mut rt, StdUniformFrame.defaults(), fin_host)
+        assert st2_direct.passes_executed == 2u32
+        let _ = PassGraphRuntime.execute_phase(mut rt, .Prepare, StdUniformFrame.defaults(), FrameInputs.new(0u32))
+        let st2_after_phase: FrameExecStats = PassGraphRuntime.execute_frame(mut rt, StdUniformFrame.defaults(), fin_host)
+        assert st2_after_phase.passes_executed == 1u32
+        // Frame 2 without execute_phase runs non-overlapping prepare again.
+        let st2_next: FrameExecStats = PassGraphRuntime.execute_frame(mut rt, StdUniformFrame.defaults(), fin_host)
+        assert st2_next.passes_executed == 2u32
+        // Resize resets pending pre-geometry state.
+        let _ = PassGraphRuntime.execute_pre_geometry(mut rt, StdUniformFrame.defaults(), FrameInputs.new(0u32))
+        assert PassGraphRuntime.resize(mut rt, 200u32, 100u32)
+        let st2_resized: FrameExecStats = PassGraphRuntime.execute_frame(mut rt, StdUniformFrame.defaults(), fin_host)
+        assert st2_resized.passes_executed == 2u32
+        PassGraphRuntime.destroy(mut rt)
+
+        // 3. Feedback-avoided Prepare (reads and writes main colortex0 without flip) would blit alt->main;
+        //    execute_frame skips it and issues zero copy-back blits when host_geometry_rendered=true.
+        let p3: Vec<glsl.ShaderPass> = Vec.new<glsl.ShaderPass>()
+        p3.push(pgr_t_make_pass_src(
+            "prepare", .Prepare, vsh, rw0_fsh,
+            [0i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8], 1u8,
+            0x0001u16, 0x0001u16, 0u16, 0u8, 0u8,
+        ))
+        p3.push(pgr_t_make_pass_src(
+            "gbuffers_terrain", .Gbuffers, vsh, out0_fsh,
+            [0i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8], 1u8,
+            0u16, 0x0001u16, 0u16, 0u8, 0u8,
+        ))
+        p3.push(pgr_t_make_pass_src(
+            "final", .Final, vsh, fin_fsh,
+            [-1i8; 8], 0u8,
+            0x0001u16, 0u16, 0u16, 0u8, 0u8,
+        ))
+        let g3: glsl.CompiledPassGraph = glsl.CompiledPassGraph {
+            dim_id: 0i32,
+            passes: move p3,
+            stage_bindings: Vec.new<glsl.StageBinding>(),
+            props: glsl.ShaderProps.new(),
+            blocks: glsl.BlockIdTable.new(),
+            options: Vec.new<glsl.ShaderOption>(),
+            consts: glsl.ConstDirectives.defaults(),
+            used_colortex_mask: 0x0001u16,
+            any_flipped_mask: 0u16,
+            used_shadow_mask: 0u8,
+            used_depth_mask: 0u8,
+            colortex_formats: [glsl.FMT_RGBA8; 16],
+        }
+        assert PassGraphRuntime.compile_graph(mut rt, g3, 160u32, 90u32, CompileGraphOpts.core_330())
+        let bc_before: u64 = pgr_t_count_tag(s, gl_api.GlCallTag.BlitColor)
+        let st3: FrameExecStats = PassGraphRuntime.execute_frame(mut rt, StdUniformFrame.defaults(), fin_host)
+        assert st3.passes_executed == 1u32
+        assert st3.fullscreen_draws == 1u32
+        assert st3.clears_issued == 0u32
+        assert pgr_t_count_tag(s, gl_api.GlCallTag.BlitColor) == bc_before
+        PassGraphRuntime.destroy(mut rt)
+
+        // 4. Flipped Prepare (writes alt) and flipped Gbuffers (writes main) do not overlap physically;
+        //    Prepare runs when not pre-executed, targeting alt only.
+        let p4: Vec<glsl.ShaderPass> = Vec.new<glsl.ShaderPass>()
+        p4.push(pgr_t_make_pass_src(
+            "prepare", .Prepare, vsh, out0_fsh,
+            [0i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8], 1u8,
+            0u16, 0x0001u16, 0x0001u16, 0u8, 0u8,
+        ))
+        p4.push(pgr_t_make_pass_src(
+            "gbuffers_terrain", .Gbuffers, vsh, out0_fsh,
+            [0i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8], 1u8,
+            0u16, 0x0001u16, 0x0001u16, 0u8, 0u8,
+        ))
+        p4.push(pgr_t_make_pass_src(
+            "final", .Final, vsh, fin_fsh,
+            [-1i8; 8], 0u8,
+            0x0001u16, 0u16, 0u16, 0u8, 0u8,
+        ))
+        let g4: glsl.CompiledPassGraph = glsl.CompiledPassGraph {
+            dim_id: 0i32,
+            passes: move p4,
+            stage_bindings: Vec.new<glsl.StageBinding>(),
+            props: glsl.ShaderProps.new(),
+            blocks: glsl.BlockIdTable.new(),
+            options: Vec.new<glsl.ShaderOption>(),
+            consts: glsl.ConstDirectives.defaults(),
+            used_colortex_mask: 0x0001u16,
+            any_flipped_mask: 0x0001u16,
+            used_shadow_mask: 0u8,
+            used_depth_mask: 0u8,
+            colortex_formats: [glsl.FMT_RGBA8; 16],
+        }
+        assert PassGraphRuntime.compile_graph(mut rt, g4, 160u32, 90u32, CompileGraphOpts.core_330())
+        let st4: FrameExecStats = PassGraphRuntime.execute_frame(mut rt, StdUniformFrame.defaults(), fin_host)
+        assert st4.passes_executed == 2u32
+        assert st4.fullscreen_draws == 2u32
+        PassGraphRuntime.destroy(mut rt)
+    }
+    std.sync.Shared.release_mutex(move faults)
+    std.sync.Shared.release_mutex(move log)
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}
