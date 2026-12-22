@@ -1491,13 +1491,11 @@ public final class HostWorldActions {
             int base = offset + CMD_DROP_ITEMS_HEADER_BYTES + i * CMD_DROP_ITEMS_ENTRY_BYTES;
             long kb = Xxh64.le64(payload, base);
             long amount = Xxh64.le64(payload, base + 8);
-            int kind = unpackResourceKind(kb);
-            int id28 = unpackResourceId(kb);
-            int metaId = unpackMetaId(kb);
-            if (!isValidDropStack(kb, kind, id28, metaId, amount)) {
+            DropStack decoded = decodeDropStack(kb, amount);
+            if (decoded == null) {
                 return null;
             }
-            stacks[i] = new DropStack(kb, kind, id28, metaId, amount);
+            stacks[i] = decoded;
         }
         int bx = WorldEventGate.unpackX(pos64);
         int by = WorldEventGate.unpackY(pos64);
@@ -1726,10 +1724,8 @@ public final class HostWorldActions {
             long keyBits,
             long amount,
             boolean queueIfUnloaded) {
-        int kind = unpackResourceKind(keyBits);
-        int id28 = unpackResourceId(keyBits);
-        int metaId = unpackMetaId(keyBits);
-        if (!isValidDropStack(keyBits, kind, id28, metaId, amount)) {
+        DropStack decoded = decodeDropStack(keyBits, amount);
+        if (decoded == null) {
             lastDropOutcome = DropOutcome.REJECTED;
             diag.warn("HWA_DROP_INVALID",
                     "Rejected invalid CMD_DROP_ITEMS key=0x" + Long.toHexString(keyBits) + " amount=" + amount);
@@ -1738,18 +1734,52 @@ public final class HostWorldActions {
         long pos64 = WorldEventGate.packBlockPos(blockX, blockY, blockZ);
         DropItemsCommand cmd = new DropItemsCommand(
                 dim, velPacked, pos64, blockX, blockY, blockZ,
-                new DropStack[] { new DropStack(keyBits, kind, id28, metaId, amount) });
+                new DropStack[] { decoded });
         return spawnWorldItemDetailed(server, cmd, queueIfUnloaded);
     }
 
+    private static DropStack decodeDropStack(long keyBits, long amount) {
+        if (keyBits == 0L || amount <= 0L || amount > Integer.MAX_VALUE) {
+            return null;
+        }
+        int rawKind = unpackResourceKind(keyBits);
+        if (rawKind != RESOURCE_KIND_ITEM) {
+            // Packed non-item keys (for example packResourceKey(1, 5, 0)) carry metaId == 0.
+            // Canonical 64-bit XXH64("ns:path", 0) item hashes with a non-zero top nibble are
+            // carried verbatim with metaId = 0 so their low 32 bits are never treated as MCP1 meta.
+            if (unpackMetaId(keyBits) == ComponentInternBridge.META_ID_EMPTY) {
+                return null;
+            }
+            return new DropStack(
+                    keyBits,
+                    RESOURCE_KIND_ITEM,
+                    foldId28(keyBits),
+                    ComponentInternBridge.META_ID_EMPTY,
+                    amount);
+        }
+        int id28 = unpackResourceId(keyBits);
+        int metaId = unpackMetaId(keyBits);
+        if (!isValidDropStack(keyBits, rawKind, id28, metaId, amount)) {
+            return null;
+        }
+        return new DropStack(keyBits, rawKind, id28, metaId, amount);
+    }
+
     private static boolean isValidDropStack(long keyBits, int kind, int id28, int metaId, long amount) {
-        return keyBits != 0L
-                && kind == RESOURCE_KIND_ITEM
-                && id28 > 0
-                && id28 <= (int) RESOURCE_ID_MASK
-                && metaId != ComponentInternBridge.META_ID_INVALID
-                && amount > 0L
-                && amount <= Integer.MAX_VALUE;
+        if (keyBits == 0L
+                || amount <= 0L
+                || amount > Integer.MAX_VALUE
+                || kind != RESOURCE_KIND_ITEM
+                || id28 <= 0
+                || id28 > (int) RESOURCE_ID_MASK
+                || metaId == ComponentInternBridge.META_ID_INVALID) {
+            return false;
+        }
+        int rawKind = unpackResourceKind(keyBits);
+        if (rawKind != RESOURCE_KIND_ITEM) {
+            return unpackMetaId(keyBits) != ComponentInternBridge.META_ID_EMPTY;
+        }
+        return true;
     }
 
     private static boolean isValidDropCommand(DropItemsCommand cmd) {
@@ -5049,39 +5079,86 @@ public final class HostWorldActions {
 
         @Override
         public Object resolveItemStack(long resourceKeyBits, int id28, int count, int metaId) {
-            if (count <= 0 || id28 <= 0 || metaId == ComponentInternBridge.META_ID_INVALID) {
+            if (count <= 0 || metaId == ComponentInternBridge.META_ID_INVALID) {
                 return null;
             }
-            ItemRecord rec = findItemRecord(id28);
-            if (rec == null || rec.item == null) {
-                return null;
+            ItemRecord rec = null;
+            int effectiveMetaId = metaId;
+            if (resourceKeyBits != 0L) {
+                int rawKind = unpackResourceKind(resourceKeyBits);
+                if (rawKind != RESOURCE_KIND_ITEM) {
+                    // Non-zero top nibble can only be a canonical 64-bit XXH64 item hash. Require
+                    // an exact hash hit (never fall back to id28) so packed non-item keys cannot
+                    // match an item, and never treat raw low-32 hash bits as an interned metaId.
+                    Object byHash = findItemByHash(resourceKeyBits);
+                    if (byHash == null) {
+                        return null;
+                    }
+                    rec = new ItemRecord(resourceKeyBits, byHash);
+                    if (metaId != ComponentInternBridge.META_ID_EMPTY
+                            && id28 == unpackResourceId(resourceKeyBits)
+                            && metaId == unpackMetaId(resourceKeyBits)) {
+                        effectiveMetaId = ComponentInternBridge.META_ID_EMPTY;
+                    }
+                } else if (metaId != ComponentInternBridge.META_ID_EMPTY
+                        && id28 == unpackResourceId(resourceKeyBits)
+                        && metaId == unpackMetaId(resourceKeyBits)) {
+                    // A canonical 64-bit XXH64 item hash whose top nibble happens to be 0 matches
+                    // an exact entry in itemsByHash; resolve it as a bare stack (metaId = 0).
+                    Object byHash = findItemByHash(resourceKeyBits);
+                    if (byHash != null) {
+                        rec = new ItemRecord(resourceKeyBits, byHash);
+                        effectiveMetaId = ComponentInternBridge.META_ID_EMPTY;
+                    }
+                }
+            }
+            if (rec == null) {
+                if (id28 <= 0) {
+                    return null;
+                }
+                rec = findItemRecord(id28);
+                if (rec == null || rec.item == null) {
+                    return null;
+                }
             }
             ResolverHandles rh = ensureHandles(rec.item);
             if (rh == null) {
                 return null;
             }
-            if (metaId == ComponentInternBridge.META_ID_EMPTY) {
+            if (effectiveMetaId == ComponentInternBridge.META_ID_EMPTY) {
                 return instantiateBareStack(rh, rec.item, count, 0);
             }
             // Non-zero metaId: strictly fail closed, never return a bare stack.
             if (componentBridge == null) {
                 diag.error("HWA_META_NO_BRIDGE",
-                        "Rejecting drop with metaId=0x" + Integer.toHexString(metaId)
+                        "Rejecting drop with metaId=0x" + Integer.toHexString(effectiveMetaId)
                                 + ": ComponentInternBridge unavailable");
                 return null;
             }
             syncHostPatchEpoch();
             long bridgeEpoch = componentBridge.clearEpoch();
-            byte[] canonical = componentBridge.lookupBytes(metaId);
+            byte[] canonical = componentBridge.lookupBytes(effectiveMetaId);
             if (canonical == null) {
                 diag.error("HWA_META_UNKNOWN",
-                        "Rejecting drop with unknown metaId=0x" + Integer.toHexString(metaId));
+                        "Rejecting drop with unknown metaId=0x" + Integer.toHexString(effectiveMetaId));
                 return null;
             }
             if (mcVersion == HostAbi.MC_1_7_10) {
-                return buildLegacyStackWithMeta(rh, rec.item, rec.itemHash, count, metaId, canonical);
+                return buildLegacyStackWithMeta(rh, rec.item, rec.itemHash, count, effectiveMetaId, canonical);
             }
-            return buildModernStackWithMeta(rh, rec.item, rec.itemHash, count, metaId, bridgeEpoch);
+            return buildModernStackWithMeta(rh, rec.item, rec.itemHash, count, effectiveMetaId, bridgeEpoch);
+        }
+
+        private Object findItemByHash(long itemHash) {
+            Object byHash = itemsByHash.get(Long.valueOf(itemHash));
+            if (byHash != null) {
+                return byHash;
+            }
+            if (!registryIndexed) {
+                indexHostItemRegistry();
+                byHash = itemsByHash.get(Long.valueOf(itemHash));
+            }
+            return byHash;
         }
 
         private ItemRecord findItemRecord(int id28) {

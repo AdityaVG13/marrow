@@ -1031,6 +1031,7 @@ public final class HostWorldActionsTest {
         testDropItemsAuditFixes();
         testDropItemsQueueCapacityAndHardening();
         testDropItemsPoisonedMetaFilter();
+        testDropItemsCanonicalXxh64Hashes();
         testTeleport121();
         testTeleport26();
         testTeleport17();
@@ -4180,6 +4181,176 @@ public final class HostWorldActionsTest {
             check(!owB.forceHistory.get(0).force, "case 8: new server received false toggle");
             checkEq(1, owA.forceCalls, "case 8: old server untouched after new server flush");
         }
+    }
+
+    private static void testDropItemsCanonicalXxh64Hashes() throws Exception {
+        String[] sampleIds = new String[] {
+            "laserio:card_item",
+            "minecraft:cobblestone",
+            "enderio:vibrant_alloy_ingot"
+        };
+        SymbolTable sym21 = buildSym21(true, true, true, true);
+        StubModServer srv = new StubModServer();
+        StubModServerLevel ow = new StubModServerLevel(StubModLevel.OW);
+        srv.putLevel(ow);
+
+        // No ComponentInternBridge attached: raw XXH64 hashes must resolve as bare stacks (metaId = 0)
+        // and never fail with HWA_META_NO_BRIDGE / HWA_META_UNKNOWN.
+        ReflectiveItemStackResolver res = new ReflectiveItemStackResolver(
+                HostAbi.MC_1_21_1, sym21, loader(), null, null, null, null);
+        StubModItem[] items = new StubModItem[sampleIds.length];
+        long[] hashes = new long[sampleIds.length];
+        int nonZeroNibbleCount = 0;
+        long firstNonZeroHash = 0L;
+        for (int i = 0; i < sampleIds.length; i++) {
+            hashes[i] = Xxh64.hash(sampleIds[i]);
+            items[i] = new StubModItem(sampleIds[i], 64);
+            res.registerItem(sampleIds[i], items[i]);
+            if (HostWorldActions.unpackResourceKind(hashes[i]) != 0) {
+                nonZeroNibbleCount++;
+                if (firstNonZeroHash == 0L) {
+                    firstNonZeroHash = hashes[i];
+                }
+            }
+        }
+        check(nonZeroNibbleCount > 0, "at least one canonical XXH64 sample has non-zero top nibble");
+
+        // Also include a non-zero-top-nibble raw hash whose low 32 bits equal META_ID_INVALID
+        // and a zero-top-nibble raw hash with non-zero low 32 bits.
+        long highInvalidLowHash = 0x9ABC_DEF0_FFFF_FFFFL;
+        long zeroNibbleRawHash = 0x05A3_B1C2_D4E5_F607L;
+        StubModItem highInvalidItem = new StubModItem("test:high_invalid_low", 64);
+        StubModItem zeroNibbleItem = new StubModItem("test:zero_nibble_raw", 64);
+        res.registerItemByHash(highInvalidLowHash, highInvalidItem);
+        res.registerItemByHash(zeroNibbleRawHash, zeroNibbleItem);
+
+        final List<Integer> seenMetaIds = new ArrayList<Integer>();
+        HostWorldActions.ItemStackResolver spyingRes = new HostWorldActions.ItemStackResolver() {
+            @Override
+            public Object resolveItemStack(long resourceKeyBits, int id28, int count, int metaId) {
+                seenMetaIds.add(Integer.valueOf(metaId));
+                return res.resolveItemStack(resourceKeyBits, id28, count, metaId);
+            }
+        };
+        HostWorldActions act = new HostWorldActions(HostAbi.MC_1_21_1, sym21, loader(), spyingRes, null);
+
+        for (int i = 0; i < sampleIds.length; i++) {
+            long h = hashes[i];
+            byte[] payload = HostWorldActions.encodeDropItems(0, 0, 1 + i, 64, 1, h, 3L);
+            DropItemsCommand dec = HostWorldActions.decodeDropItems(payload, 0, payload.length);
+            check(dec != null, "xxh64 decode ok: " + sampleIds[i]);
+            if (dec != null) {
+                checkEq(h, dec.stack(0).keyBits, "xxh64 preserves raw keyBits: " + sampleIds[i]);
+                checkEq(0, dec.stack(0).kind, "xxh64 normalized kind=0: " + sampleIds[i]);
+                if (HostWorldActions.unpackResourceKind(h) != 0) {
+                    checkEq(0, dec.stack(0).metaId, "xxh64 non-zero nibble sets metaId=0: " + sampleIds[i]);
+                    checkEq(HostWorldActions.foldId28(h), dec.stack(0).id28,
+                            "xxh64 non-zero nibble sets foldId28: " + sampleIds[i]);
+                }
+            }
+            ow.spawned.clear();
+            seenMetaIds.clear();
+            check(act.handleDropItems(srv, payload, 0, payload.length), "xxh64 drop ok: " + sampleIds[i]);
+            checkEq(1, ow.spawned.size(), "xxh64 spawned 1: " + sampleIds[i]);
+            StubModStack spawned = ((StubModItemEntity) ow.spawned.get(0)).stack;
+            check(spawned.item == items[i], "xxh64 resolved exact item: " + sampleIds[i]);
+            checkEq(3, spawned.count, "xxh64 count 3: " + sampleIds[i]);
+            check(spawned.appliedPatch == null, "xxh64 bare stack (no patch): " + sampleIds[i]);
+            if (HostWorldActions.unpackResourceKind(h) != 0) {
+                checkEq(Collections.singletonList(Integer.valueOf(0)), seenMetaIds,
+                        "xxh64 resolver saw metaId=0: " + sampleIds[i]);
+            }
+        }
+
+        // Non-zero top nibble with low 32 bits == 0xFFFFFFFF still drops with metaId = 0.
+        ow.spawned.clear();
+        byte[] pHigh = HostWorldActions.encodeDropItems(0, 0, 10, 64, 1, highInvalidLowHash, 2L);
+        DropItemsCommand decHigh = HostWorldActions.decodeDropItems(pHigh, 0, pHigh.length);
+        check(decHigh != null && decHigh.stack(0).metaId == 0, "xxh64 low=0xFFFFFFFF decodes with metaId=0");
+        check(act.handleDropItems(srv, pHigh, 0, pHigh.length), "xxh64 low=0xFFFFFFFF drop ok");
+        checkEq(1, ow.spawned.size(), "xxh64 low=0xFFFFFFFF spawned 1");
+        check(((StubModItemEntity) ow.spawned.get(0)).stack.item == highInvalidItem, "xxh64 low=0xFFFFFFFF exact item");
+
+        // Zero top nibble raw 64-bit hash drops as bare stack even without ComponentInternBridge.
+        ow.spawned.clear();
+        byte[] pZeroNib = HostWorldActions.encodeDropItems(0, 0, 11, 64, 1, zeroNibbleRawHash, 4L);
+        check(act.handleDropItems(srv, pZeroNib, 0, pZeroNib.length), "xxh64 zero-nibble raw drop ok");
+        checkEq(1, ow.spawned.size(), "xxh64 zero-nibble raw spawned 1");
+        check(((StubModItemEntity) ow.spawned.get(0)).stack.item == zeroNibbleItem, "xxh64 zero-nibble exact item");
+        check(((StubModItemEntity) ow.spawned.get(0)).stack.appliedPatch == null, "xxh64 zero-nibble bare stack");
+
+        // Raw non-zero-nibble hash whose low 32 bits happen to match a poisoned metaId is not poisoned.
+        ow.spawned.clear();
+        final int lowBits = HostWorldActions.unpackMetaId(firstNonZeroHash);
+        byte[] pPoisonCheck = HostWorldActions.encodeDropItems(0, 0, 12, 64, 1, firstNonZeroHash, 1L);
+        checkEq(DropEnqueueResult.SPAWNED,
+                act.handleDropItemsDetailed(srv, pPoisonCheck, 0, pPoisonCheck.length, false, m -> m == lowBits),
+                "xxh64 non-zero nibble not falsely flagged by poisonedMetaFilter");
+
+        // Packed non-item resource keys (metaId == 0) remain strictly rejected.
+        long[] badPacked = new long[] {
+            HostWorldActions.packResourceKey(1, 5, 0),
+            HostWorldActions.packResourceKey(2, 42, 0),
+            HostWorldActions.packResourceKey(1, HostWorldActions.foldId28(hashes[0]), 0),
+            HostWorldActions.packResourceKey(0, 0, 7),
+            HostWorldActions.packResourceKey(0, 5, ComponentInternBridge.META_ID_INVALID)
+        };
+        for (int i = 0; i < badPacked.length; i++) {
+            byte[] bad = HostWorldActions.encodeDropItems(0, 0, 0, 64, 0, badPacked[i], 1L);
+            check(HostWorldActions.decodeDropItems(bad, 0, bad.length) == null,
+                    "bad packed key decode rejected idx=" + i);
+            check(!act.handleDropItems(null, bad, 0, bad.length), "bad packed key handle rejected idx=" + i);
+        }
+        DropItemsCommand spoofFluid = new DropItemsCommand(
+                0, 0, 0L, 0, 64, 0,
+                new DropStack[] { new DropStack(HostWorldActions.packResourceKey(1, 5, 0), 0, 5, 0, 1L) });
+        checkEq(DropEnqueueResult.REJECTED_INVALID, act.handleDropItemsDetailed(srv, spoofFluid, false, null),
+                "spoofed DropStack wrapping packResourceKey(1, 5, 0) rejected");
+
+        // Unregistered non-zero-nibble fluid key with non-zero meta must never resolve an item via id28.
+        ow.spawned.clear();
+        long fluidWithMeta = HostWorldActions.packResourceKey(1, HostWorldActions.foldId28(hashes[0]), 7);
+        byte[] pFluidMeta = HostWorldActions.encodeDropItems(0, 0, 13, 64, 1, fluidWithMeta, 1L);
+        check(!act.handleDropItems(srv, pFluidMeta, 0, pFluidMeta.length),
+                "unregistered fluid key with meta does not match registered item via id28");
+        checkEq(0, ow.spawned.size(), "unregistered fluid key spawned 0");
+
+        // Explicit DropStack.metaId on a raw XXH64 hash still forwards to ComponentInternBridge (and fails closed if unknown).
+        ComponentInternBridge bridge = new ComponentInternBridge();
+        int metaId = bridge.internPatch(Collections.singletonList(
+                ComponentEntry.present(ComponentInternBridge.KEY_DAMAGE, ComponentInternBridge.encodeI32Payload(5))));
+        HostPatchBridge patchBridge = new HostPatchBridge() {
+            @Override public Object getComponentsPatch(Object hostStack) { return ((StubModStack) hostStack).appliedPatch; }
+            @Override public boolean isPatchEmpty(Object p) { return p == null || ((StubModPatch) p).isEmpty(); }
+            @Override public Map<String, Optional<Object>> readPatchEntries(Object p) { return ((StubModPatch) p).entries; }
+            @Override public Object buildPatch(Map<String, Optional<Object>> e) { return new StubModPatch(new HashMap<String, Optional<Object>>(e)); }
+            @Override public Object createStack(long itemHash, int count, Object hostPatch) { return null; }
+        };
+        NbtOpsCodec codec = new NbtOpsCodec() {
+            @Override public Tag encodeToNbt(String k, Object v) throws IOException { return NbtOpsCodec.DEFAULT.encodeToNbt(k, v); }
+            @Override public Object decodeFromNbt(String k, Tag t) { return (t instanceof IntTag) ? Integer.valueOf(((IntTag) t).value()) : null; }
+        };
+        ReflectiveItemStackResolver metaRes = new ReflectiveItemStackResolver(
+                HostAbi.MC_1_21_1, sym21, loader(), bridge, new ModernComponentSerializer(codec, patchBridge), null, null);
+        for (int i = 0; i < sampleIds.length; i++) {
+            metaRes.registerItem(sampleIds[i], items[i]);
+        }
+        HostWorldActions metaAct = new HostWorldActions(HostAbi.MC_1_21_1, sym21, loader(), metaRes, null);
+        ow.spawned.clear();
+        DropItemsCommand explicitMetaCmd = new DropItemsCommand(
+                0, 0, WorldEventGate.packBlockPos(14, 64, 1), 14, 64, 1,
+                new DropStack[] { new DropStack(firstNonZeroHash, 0, HostWorldActions.foldId28(firstNonZeroHash), metaId, 1L) });
+        checkEq(DropEnqueueResult.SPAWNED, metaAct.handleDropItemsDetailed(srv, explicitMetaCmd, false, null),
+                "explicit DropStack.metaId on raw XXH64 applies MCP1 patch");
+        checkEq(1, ow.spawned.size(), "explicit meta raw XXH64 spawned 1");
+        check(((StubModItemEntity) ow.spawned.get(0)).stack.appliedPatch != null,
+                "explicit meta raw XXH64 patch attached");
+        ow.spawned.clear();
+        DropItemsCommand unknownMetaCmd = new DropItemsCommand(
+                0, 0, WorldEventGate.packBlockPos(15, 64, 1), 15, 64, 1,
+                new DropStack[] { new DropStack(firstNonZeroHash, 0, HostWorldActions.foldId28(firstNonZeroHash), metaId + 77, 1L) });
+        check(!metaAct.handleDropItems(srv, unknownMetaCmd), "unknown explicit DropStack.metaId fails closed");
+        checkEq(0, ow.spawned.size(), "unknown explicit DropStack.metaId spawned 0");
     }
 
     private static void testDropItemsPoisonedMetaFilter() throws Exception {
