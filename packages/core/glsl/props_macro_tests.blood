@@ -268,3 +268,267 @@ test "properties macro expansion joins split identifiers across continuations an
         .Err(_) => assert false,
     }
 }
+
+/// Builds a `BlockPropFilter` pair for regression tests.
+priv fn pm_prop(key: str, value: str) -> BlockPropFilter {
+    BlockPropFilter { key: key.clone(), value: value.clone() }
+}
+
+test "shaderpack metadata parses oldLighting, separateAo, and sunPathRotation" {
+    let empty: ShaderProps = parse_shader_properties("")
+    assert empty.old_lighting == .Default
+    assert empty.separate_ao == .Default
+    assert empty.sun_path_rotation() is .None
+
+    // MakeUp-UltraFast-style shaders.properties: both toggles explicitly false.
+    let makeup: ShaderProps = parse_shader_properties(
+        "vignette = false\nseparateAo = false\noldLighting = false\noldHandLight = false\n",
+    )
+    assert makeup.old_lighting == .False
+    assert makeup.separate_ao == .False
+    assert makeup.sun_path_rotation() is .None
+
+    // ComplementaryReimagined-style indented properties with macro-expanded sunPathRotation.
+    let comp_env: Map<str, str> = Map.new<str, str>()
+    comp_env.insert("MC_VERSION", "12101")
+    comp_env.insert("SUN_TILT", "-25.0")
+    match parse_shader_properties_env(
+        "    oldLighting = false\n    separateAo = true\n    sunPathRotation = SUN_TILT\n",
+        comp_env,
+    ) {
+        .Ok(comp) => {
+            assert comp.old_lighting == .False
+            assert comp.separate_ao == .True
+            assert pm_find_extra(comp, "sunPathRotation") == .Some("-25.0")
+            if comp.sun_path_rotation() is .Some(deg) {
+                assert pm_near(deg, -25.0f32, 0.0001f32)
+            } else {
+                assert false
+            }
+        },
+        .Err(_) => assert false,
+    }
+
+    // BSL and Bliss styles: compact `=` and mixed spacing, plus last-valid-write-wins for sunPathRotation.
+    let bsl: ShaderProps = parse_shader_properties("oldLighting=false\nseparateAo=true\nsunPathRotation = -40.0f\n")
+    assert bsl.old_lighting == .False
+    assert bsl.separate_ao == .True
+    if bsl.sun_path_rotation() is .Some(deg) {
+        assert pm_near(deg, -40.0f32, 0.0001f32)
+    } else {
+        assert false
+    }
+
+    let bliss: ShaderProps = parse_shader_properties(
+        "oldLighting=false\nseparateAo = true\nsunPathRotation = -35\nsunPathRotation = not_a_number\nsunPathRotation = NaN\n",
+    )
+    assert bliss.old_lighting == .False
+    assert bliss.separate_ao == .True
+    if bliss.sun_path_rotation() is .Some(deg) {
+        assert pm_near(deg, -35.0f32, 0.0001f32)
+    } else {
+        assert false
+    }
+
+    // GLSL const sunPathRotation across MakeUp (-25.0), BSL (-40.0), and Bliss (tab-separated -35).
+    let c_makeup: ConstDirectives = ConstDirectives.defaults()
+    scan_const_directives("const float sunPathRotation = -25.0; // [-40.0 -25.0 0.0]\n", mut c_makeup)
+    assert pm_near(c_makeup.sun_path_rotation, -25.0f32, 0.0001f32)
+
+    let c_bsl: ConstDirectives = ConstDirectives.defaults()
+    scan_const_directives("  const float sunPathRotation = -40.0; //[-85.0 -40.0]\n", mut c_bsl)
+    assert pm_near(c_bsl.sun_path_rotation, -40.0f32, 0.0001f32)
+
+    let c_bliss: ConstDirectives = ConstDirectives.defaults()
+    scan_const_directives("const float\tsunPathRotation\t= -35;\t//[-90 90 ]\n", mut c_bliss)
+    assert pm_near(c_bliss.sun_path_rotation, -35.0f32, 0.0001f32)
+}
+
+test "block.properties parses colon states in parse_block_properties and #if in env parsers" {
+    // MakeUp-UltraFast snippet: indented block.10018, colon-state tall_grass, and MC_VERSION gate.
+    let mu: std.bytes.Bytes = std.bytes.Bytes.new()
+    mu.push_str("#if MC_VERSION >= 11300\n")
+    mu.push_str("  block.10018 = minecraft:oak_leaves tfc:wood/leaves/oak\n")
+    mu.push_str("  block.10175 = minecraft:tall_grass:half=lower\n")
+    mu.push_str("  block.10090 = campfire:lit=true beacon\n")
+    mu.push_str("#else\n")
+    mu.push_str("  block.10018 = minecraft:leaves minecraft:leaves2\n")
+    mu.push_str("  block.10089 = glowstone beacon\n")
+    mu.push_str("  #endif\n")
+    let mu_doc: str = bytes_buf_to_str(mu)
+
+    let env_121: Map<str, str> = Map.new<str, str>()
+    env_121.insert("MC_VERSION", "12101")
+    let env_107: Map<str, str> = Map.new<str, str>()
+    env_107.insert("MC_VERSION", "10710")
+
+    let lower: [BlockPropFilter; 1] = [pm_prop("half", "lower")]
+    let upper: [BlockPropFilter; 1] = [pm_prop("half", "upper")]
+    match parse_block_properties_env(mu_doc, env_121) {
+        .Ok(tbl) => {
+            assert tbl.lookup("minecraft:oak_leaves", []) == .Some(10018i32)
+            assert tbl.lookup("tfc:wood/leaves/oak", []) == .Some(10018i32)
+            assert tbl.lookup("minecraft:leaves", []) is .None
+            assert tbl.lookup("minecraft:tall_grass", lower) == .Some(10175i32)
+            assert tbl.lookup("minecraft:tall_grass", upper) is .None
+            assert tbl.lookup("minecraft:beacon", []) == .Some(10090i32)
+        },
+        .Err(_) => assert false,
+    }
+    match parse_block_properties_env(mu_doc, env_107) {
+        .Ok(tbl) => {
+            assert tbl.lookup("minecraft:leaves", []) == .Some(10018i32)
+            assert tbl.lookup("minecraft:oak_leaves", []) is .None
+            assert tbl.lookup("minecraft:beacon", []) == .Some(10089i32)
+        },
+        .Err(_) => assert false,
+    }
+
+    // ComplementaryReimagined snippet: bare-name waterlogged leaves (10009 / 10011) and MC_VERSION split.
+    let comp: std.bytes.Bytes = std.bytes.Bytes.new()
+    comp.push_str("# If you want to add modded blocks, add them below:\n")
+    comp.push_str("block.10009=leaves:waterlogged=false oak_leaves:waterlogged=false cherry_leaves:waterlogged=false\n")
+    comp.push_str("block.10011=leaves:waterlogged=true oak_leaves:waterlogged=true cherry_leaves:waterlogged=true\n")
+    comp.push_str("block.10013=\n")
+    comp.push_str("#if MC_VERSION >= 11300\n")
+    comp.push_str("block.10035=stone_brick_stairs\n")
+    comp.push_str("#else\n")
+    comp.push_str("block.10033=stone_brick_stairs\n")
+    comp.push_str("#endif\n")
+    comp.push_str("block.10644=comparator:mode=compare:powered=true\n")
+    comp.push_str("layer.translucent=glass glass_pane beacon\n")
+    let comp_doc: str = bytes_buf_to_str(comp)
+
+    // Direct parse_block_properties (used by compile_shaderpack_map) handles colon-separated state filters.
+    let wl_false: [BlockPropFilter; 1] = [pm_prop("waterlogged", "false")]
+    let wl_true: [BlockPropFilter; 1] = [pm_prop("waterlogged", "true")]
+    let cmp_on: [BlockPropFilter; 2] = [pm_prop("mode", "compare"), pm_prop("powered", "true")]
+    let comp_direct: BlockIdTable = parse_block_properties(comp_doc)
+    assert comp_direct.lookup("minecraft:oak_leaves", wl_false) == .Some(10009i32)
+    assert comp_direct.lookup("minecraft:oak_leaves", wl_true) == .Some(10011i32)
+    assert comp_direct.lookup("minecraft:oak_leaves", []) is .None
+    assert comp_direct.lookup("minecraft:comparator", cmp_on) == .Some(10644i32)
+
+    match FastBlockIdIndex.from_block_properties_env(comp_doc, env_107) {
+        .Ok(idx) => {
+            assert idx.lookup_state_str("minecraft:cherry_leaves[waterlogged=false]") == .Some(10009i32)
+            assert idx.lookup_state_str("minecraft:cherry_leaves[waterlogged=true]") == .Some(10011i32)
+            assert idx.lookup("minecraft:stone_brick_stairs", []) == .Some(10033i32)
+        },
+        .Err(_) => assert false,
+    }
+
+    // BSL snippet: #if / #elif / #else with immediate backslash continuations after `=`.
+    let bsl: std.bytes.Bytes = std.bytes.Bytes.new()
+    bsl.push_str("#if MC_VERSION >= 11300\n")
+    bsl.push_str("block.10200= \\\n")
+    bsl.push_str("minecraft:sunflower:half=lower \\\n")
+    bsl.push_str("minecraft:tall_grass:half=lower\n")
+    bsl.push_str("block.15039= \\\n")
+    bsl.push_str("minecraft:torch minecraft:wall_torch\n")
+    bsl.push_str("#elif MC_VERSION >= 10800\n")
+    bsl.push_str("block.15000= \\\n")
+    bsl.push_str("minecraft:torch minecraft:end_rod\n")
+    bsl.push_str("#else\n")
+    bsl.push_str("block.15000= \\\n")
+    bsl.push_str("minecraft:torch\n")
+    bsl.push_str("#endif\n")
+    let bsl_doc: str = bytes_buf_to_str(bsl)
+
+    let env_112: Map<str, str> = Map.new<str, str>()
+    env_112.insert("MC_VERSION", "11202")
+    match FastBlockIdIndex.from_block_properties_env(bsl_doc, env_121) {
+        .Ok(idx) => {
+            assert idx.lookup("minecraft:sunflower", lower) == .Some(10200i32)
+            assert idx.lookup("minecraft:torch", []) == .Some(15039i32)
+        },
+        .Err(_) => assert false,
+    }
+    match FastBlockIdIndex.from_block_properties_env(bsl_doc, env_112) {
+        .Ok(idx) => {
+            assert idx.lookup("minecraft:torch", []) == .Some(15000i32)
+            assert idx.lookup("minecraft:end_rod", []) == .Some(15000i32)
+        },
+        .Err(_) => assert false,
+    }
+    match FastBlockIdIndex.from_block_properties_env(bsl_doc, env_107) {
+        .Ok(idx) => {
+            assert idx.lookup("minecraft:torch", []) == .Some(15000i32)
+            assert idx.lookup("minecraft:end_rod", []) is .None
+        },
+        .Err(_) => assert false,
+    }
+
+    // Item and entity env helpers respect conditionals and propagate directive errors.
+    match FastBlockIdIndex.from_item_properties_env("#ifdef USE_ALT\nitem.2 = torch\n#else\nitem.1 = torch\n#endif\n", env_121) {
+        .Ok(idx) => assert idx.lookup("minecraft:torch", []) == .Some(1i32),
+        .Err(_) => assert false,
+    }
+    match FastBlockIdIndex.from_entity_properties_env("#ifdef USE_ALT\nentity.9 = zombie\n#endif\n", env_121) {
+        .Ok(idx) => assert idx.lookup("minecraft:zombie", []) is .None,
+        .Err(_) => assert false,
+    }
+    assert parse_block_properties_env("#if MC_VERSION >= 11300\nblock.1 = stone\n", env_121)
+        is .Err(.UnclosedIf { depth: 1u32 })
+}
+
+test "block.properties preserves backslash continuations across #ifdef/#else/#endif" {
+    // Bliss-style continuation split across #ifdef / #else / #endif, plus indented #ifdef candles.
+    let bliss: std.bytes.Bytes = std.bytes.Bytes.new()
+    bliss.push_str("#ifdef BOES_EARTH_BLOCKSTATES\n")
+    bliss.push_str("block.56=minecraft:oak_leaves vine:is_on_leaves=true \\\n")
+    bliss.push_str("#else\n")
+    bliss.push_str("block.56=minecraft:oak_leaves \\\n")
+    bliss.push_str("#endif\n")
+    bliss.push_str(" beachparty:palm_leaves \\\n")
+    bliss.push_str(" biomesoplenty:redwood_leaves\n")
+    bliss.push_str("    #ifdef LPV_COLORED_CANDLES\n")
+    bliss.push_str("block.106=candle:candles=1:lit=true\n")
+    bliss.push_str("    #else\n")
+    bliss.push_str("block.174=candle:candles=1:lit=true\n")
+    bliss.push_str("    #endif\n")
+    let doc: str = bytes_buf_to_str(bliss)
+
+    let on_leaves: [BlockPropFilter; 1] = [pm_prop("is_on_leaves", "true")]
+    let candle_1: [BlockPropFilter; 2] = [pm_prop("candles", "1"), pm_prop("lit", "true")]
+
+    let def_env: Map<str, str> = Map.new<str, str>()
+    match FastBlockIdIndex.from_block_properties_env(doc, def_env) {
+        .Ok(idx) => {
+            assert idx.lookup("minecraft:oak_leaves", []) == .Some(56i32)
+            assert idx.lookup("beachparty:palm_leaves", []) == .Some(56i32)
+            assert idx.lookup("biomesoplenty:redwood_leaves", []) == .Some(56i32)
+            assert idx.lookup("minecraft:vine", on_leaves) is .None
+            assert idx.lookup("minecraft:candle", candle_1) == .Some(174i32)
+        },
+        .Err(_) => assert false,
+    }
+
+    let opt_env: Map<str, str> = Map.new<str, str>()
+    opt_env.insert("BOES_EARTH_BLOCKSTATES", "true")
+    opt_env.insert("LPV_COLORED_CANDLES", "true")
+    match FastBlockIdIndex.from_block_properties_env(doc, opt_env) {
+        .Ok(idx) => {
+            assert idx.lookup("minecraft:oak_leaves", []) == .Some(56i32)
+            assert idx.lookup("minecraft:vine", on_leaves) == .Some(56i32)
+            assert idx.lookup("beachparty:palm_leaves", []) == .Some(56i32)
+            assert idx.lookup("biomesoplenty:redwood_leaves", []) == .Some(56i32)
+            assert idx.lookup("minecraft:candle", candle_1) == .Some(106i32)
+        },
+        .Err(_) => assert false,
+    }
+
+    // Active blank line after a trailing backslash still terminates the continuation,
+    // and directive errors after a continued #endif report exact 1-based line numbers.
+    let blank_doc: str = "block.1 = stone \\\n\nblock.2 = dirt\n#else\n"
+    assert preprocess_properties_conditionals(blank_doc, def_env) is .Err(.UnexpectedElse { line: 4u32 })
+    match parse_block_properties_env("block.1 = stone \\\n\nblock.2 = dirt\n", def_env) {
+        .Ok(tbl) => {
+            assert tbl.lookup("minecraft:stone", []) == .Some(1i32)
+            assert tbl.lookup("minecraft:dirt", []) == .Some(2i32)
+        },
+        .Err(_) => assert false,
+    }
+    let line_doc: str = "#if 1\nblock.1 = stone \\\n#else\nblock.1 = dirt \\\n#endif\n cobble\n#endif\n"
+    assert preprocess_properties_conditionals(line_doc, def_env) is .Err(.UnexpectedEndif { line: 7u32 })
+}
