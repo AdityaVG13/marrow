@@ -2918,7 +2918,7 @@ public final class HostCoreIntegrationTest {
             rt.onWorldLoad(worldDir);
             check(hasDiagCode(rt.diagnostics(), "WORLD_ID_MAP_LOAD_FAIL"), "diag WORLD_ID_MAP_LOAD_FAIL");
             rt.onWorldSave(worldDir);
-            check(hasDiagCode(rt.diagnostics(), "WORLD_ID_MAP_SAVE_FAIL"), "diag WORLD_ID_MAP_SAVE_FAIL");
+            check(hasDiagCode(rt.diagnostics(), "WORLD_ID_MAP_SAVE_SKIPPED"), "diag WORLD_ID_MAP_SAVE_SKIPPED");
             check(Arrays.equals(badCrc, Files.readAllBytes(remapFile)), "onWorldSave preserved corrupt file");
         } finally {
             rt.shutdown();
