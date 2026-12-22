@@ -309,10 +309,10 @@ pub fn LayoutTree.rect_of(t: LayoutTree, node: u32) -> Rect {
 }
 
 priv fn clamp_size(val: f32, min_v: f32, max_v: f32) -> f32 {
-    let lo: f32 = nonneg_f32(finite_or_f32(min_v, 0.0f32))
+    let lo: f32 = clean_nonneg_f32(min_v)
     let raw_hi: f32 = if max_v == max_v && max_v >= 0.0f32 { max_v } else { lo }
     let hi: f32 = if raw_hi < lo { lo } else { raw_hi }
-    let v: f32 = nonneg_f32(val)
+    let v: f32 = clean_nonneg_f32(val)
     if v < lo {
         lo
     } else if v > hi {
@@ -324,18 +324,22 @@ priv fn clamp_size(val: f32, min_v: f32, max_v: f32) -> f32 {
 
 priv fn resolve_len(len: Len, avail: f32, auto_val: f32) -> f32 {
     match len.mode {
-        LenMode.Auto => nonneg_f32(auto_val)
-        LenMode.Px => nonneg_f32(len.val)
-        LenMode.Percent => nonneg_f32(avail * len.val * 0.01f32)
+        LenMode.Auto => clean_nonneg_f32(auto_val)
+        LenMode.Px => clean_nonneg_f32(len.val)
+        LenMode.Percent => {
+            let av: f64 = clean_nonneg_f32(avail).to_f64()
+            let pct: f64 = clean_nonneg_f32(len.val).to_f64()
+            max_f32(0.0f32, clamp_f64_to_f32(av * pct * 0.01f64))
+        }
     }
 }
 
 priv fn margin_main(e: Edges, is_row: bool) -> f32 {
-    if is_row { e.left + e.right } else { e.top + e.bottom }
+    if is_row { edges_horiz(e) } else { edges_vert(e) }
 }
 
 priv fn margin_cross(e: Edges, is_row: bool) -> f32 {
-    if is_row { e.top + e.bottom } else { e.left + e.right }
+    if is_row { edges_vert(e) } else { edges_horiz(e) }
 }
 
 priv fn solve_flex_line(
@@ -370,7 +374,7 @@ priv fn solve_flex_line(
     while k < count {
         let idx: u64 = start + k
         let cs: Style = t.styles[t.children_buf[idx].to_u64()]
-        let factor: f32 = if growing { cs.grow } else { cs.shrink }
+        let factor: f32 = clean_nonneg_f32(if growing { cs.grow } else { cs.shrink })
         if !(factor > 0.0f32) {
             t.item_frozen[idx] = 1u8
         }
@@ -379,24 +383,24 @@ priv fn solve_flex_line(
 
     let iter: u64 = 0u64
     while iter < count {
-        let used_frozen: f32 = 0.0f32
-        let used_unfrozen_base: f32 = 0.0f32
-        let total_factor: f32 = 0.0f32
-        let total_scaled: f32 = 0.0f32
+        let used_frozen: f64 = 0.0f64
+        let used_unfrozen_base: f64 = 0.0f64
+        let total_factor: f64 = 0.0f64
+        let total_scaled: f64 = 0.0f64
         let unfrozen_count: u64 = 0u64
         k = 0u64
         while k < count {
             let idx: u64 = start + k
             if t.item_frozen[idx] != 0u8 {
-                used_frozen += t.item_main[idx]
+                used_frozen += t.item_main[idx].to_f64()
             } else {
                 let cs: Style = t.styles[t.children_buf[idx].to_u64()]
-                let base_m: f32 = t.item_base[idx]
+                let base_m: f64 = t.item_base[idx].to_f64()
                 used_unfrozen_base += base_m
                 if growing {
-                    total_factor += max_f32(0.0f32, cs.grow)
+                    total_factor += clean_nonneg_f32(cs.grow).to_f64()
                 } else {
-                    let sh: f32 = max_f32(0.0f32, cs.shrink)
+                    let sh: f64 = clean_nonneg_f32(cs.shrink).to_f64()
                     total_factor += sh
                     total_scaled += sh * base_m
                 }
@@ -405,52 +409,58 @@ priv fn solve_flex_line(
             k += 1u64
         }
 
-        if unfrozen_count == 0u64 || !(total_factor > 0.0f32) {
+        if unfrozen_count == 0u64 || !(total_factor > 0.0f64) || !std.f64.is_finite(total_factor) {
             break
         }
 
-        let rem_free: f32 = inner_main - gaps_total - margins_total - used_frozen - used_unfrozen_base
-        if total_factor < 1.0f32 {
-            let scaled_init: f32 = initial_free * total_factor
-            if std.f32.abs(scaled_init) < std.f32.abs(rem_free) {
+        let rem_free: f64 = inner_main.to_f64() - gaps_total.to_f64() - margins_total.to_f64() - used_frozen - used_unfrozen_base
+        if !std.f64.is_finite(rem_free) {
+            break
+        }
+        if total_factor < 1.0f64 {
+            let scaled_init: f64 = initial_free.to_f64() * total_factor
+            if std.f64.is_finite(scaled_init) && std.f64.abs(scaled_init) < std.f64.abs(rem_free) {
                 rem_free = scaled_init
             }
         }
 
-        let total_violation: f32 = 0.0f32
+        let total_violation: f64 = 0.0f64
         k = 0u64
         while k < count {
             let idx: u64 = start + k
             if t.item_frozen[idx] == 0u8 {
                 let cs: Style = t.styles[t.children_buf[idx].to_u64()]
                 let base_m: f32 = t.item_base[idx]
+                let base_m64: f64 = base_m.to_f64()
                 let min_m: f32 = if is_row { cs.min_w } else { cs.min_h }
                 let max_m: f32 = if is_row { cs.max_w } else { cs.max_h }
-                let target: f32 = base_m
-                if growing && rem_free > 0.0f32 {
-                    target = base_m + rem_free * (max_f32(0.0f32, cs.grow) / total_factor)
-                } else if !growing && rem_free < 0.0f32 {
-                    let sh: f32 = max_f32(0.0f32, cs.shrink)
-                    let ratio: f32 = if total_scaled > 0.0f32 {
-                        (sh * base_m) / total_scaled
+                let target64: f64 = base_m64
+                if growing && rem_free > 0.0f64 {
+                    let gr: f64 = clean_nonneg_f32(cs.grow).to_f64()
+                    target64 = base_m64 + rem_free * (gr / total_factor)
+                } else if !growing && rem_free < 0.0f64 {
+                    let sh: f64 = clean_nonneg_f32(cs.shrink).to_f64()
+                    let ratio: f64 = if total_scaled > 0.0f64 && std.f64.is_finite(total_scaled) {
+                        (sh * base_m64) / total_scaled
                     } else {
                         sh / total_factor
                     }
-                    target = base_m + rem_free * ratio
+                    target64 = base_m64 + rem_free * ratio
                 }
+                let target: f32 = clamp_f64_to_f32(target64)
                 let clamped: f32 = clamp_size(target, min_m, max_m)
-                total_violation += clamped - target
+                total_violation += clamped.to_f64() - target.to_f64()
                 t.item_main[idx] = clamped
             }
             k += 1u64
         }
 
-        if std.f32.abs(total_violation) <= 1.0e-4f32 {
+        if std.f64.abs(total_violation) <= 1.0e-4f64 {
             break
         }
 
         let froze_any: bool = false
-        let freeze_min: bool = total_violation > 0.0f32
+        let freeze_min: bool = total_violation > 0.0f64
         k = 0u64
         while k < count {
             let idx: u64 = start + k
@@ -658,9 +668,13 @@ priv fn arrange_node(mut t: LayoutTree, node: u32, n: u64) {
             let cs: Style = t.styles[ci]
             let item_m: f32 = t.item_main[idx]
             let item_c: f32 = t.item_cross[idx]
-            let cm_start: f32 = if is_row { cs.margin.top } else { cs.margin.left }
-            let cm_end: f32 = if is_row { cs.margin.bottom } else { cs.margin.right }
-            let cm_total: f32 = cm_start + cm_end
+            let ml: f32 = finite_or_f32(cs.margin.left, 0.0f32)
+            let mt: f32 = finite_or_f32(cs.margin.top, 0.0f32)
+            let mr: f32 = finite_or_f32(cs.margin.right, 0.0f32)
+            let mb: f32 = finite_or_f32(cs.margin.bottom, 0.0f32)
+            let cm_start: f32 = if is_row { mt } else { ml }
+            let cm_end: f32 = if is_row { mb } else { mr }
+            let cm_total: f32 = clamp_f64_to_f32(cm_start.to_f64() + cm_end.to_f64())
             let cross_len: Len = if is_row { cs.height } else { cs.width }
             let min_c: f32 = if is_row { cs.min_h } else { cs.min_w }
             let max_c: f32 = if is_row { cs.max_h } else { cs.max_w }
@@ -685,15 +699,15 @@ priv fn arrange_node(mut t: LayoutTree, node: u32, n: u64) {
 
             if is_row {
                 t.results[ci] = Rect {
-                    x: inner.x + cursor + cs.margin.left
-                    y: inner.y + cross_cursor + cross_off
+                    x: clamp_f64_to_f32(inner.x.to_f64() + cursor.to_f64() + ml.to_f64())
+                    y: clamp_f64_to_f32(inner.y.to_f64() + cross_cursor.to_f64() + cross_off.to_f64())
                     w: item_m
                     h: item_c
                 }
             } else {
                 t.results[ci] = Rect {
-                    x: inner.x + cross_cursor + cross_off
-                    y: inner.y + cursor + cs.margin.top
+                    x: clamp_f64_to_f32(inner.x.to_f64() + cross_cursor.to_f64() + cross_off.to_f64())
+                    y: clamp_f64_to_f32(inner.y.to_f64() + cursor.to_f64() + mt.to_f64())
                     w: item_c
                     h: item_m
                 }
@@ -777,12 +791,12 @@ pub fn LayoutTree.compute(mut t: LayoutTree, root: u32, avail_w: f32, avail_h: f
         let auto_w: f32 = edges_horiz(s.padding) + content_w
         let auto_h: f32 = edges_vert(s.padding) + content_h
         let raw_w: f32 = match s.width.mode {
-            LenMode.Px => nonneg_f32(s.width.val)
+            LenMode.Px => clean_nonneg_f32(s.width.val)
             LenMode.Auto => auto_w
             LenMode.Percent => auto_w
         }
         let raw_h: f32 = match s.height.mode {
-            LenMode.Px => nonneg_f32(s.height.val)
+            LenMode.Px => clean_nonneg_f32(s.height.val)
             LenMode.Auto => auto_h
             LenMode.Percent => auto_h
         }
@@ -799,8 +813,8 @@ pub fn LayoutTree.compute(mut t: LayoutTree, root: u32, avail_w: f32, avail_h: f
     let root_w: f32 = clamp_size(resolve_len(rs.width, root_avail_w, root_avail_w), rs.min_w, rs.max_w)
     let root_h: f32 = clamp_size(resolve_len(rs.height, root_avail_h, root_avail_h), rs.min_h, rs.max_h)
     t.results[ri] = Rect {
-        x: rs.margin.left
-        y: rs.margin.top
+        x: finite_or_f32(rs.margin.left, 0.0f32)
+        y: finite_or_f32(rs.margin.top, 0.0f32)
         w: root_w
         h: root_h
     }

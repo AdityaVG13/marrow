@@ -46,6 +46,7 @@ priv const MAX_BITMAP_CELLS: u64 = 65536u64
 priv const MAX_UNIHEX_OVERRIDES: u64 = 16384u64
 priv const MAX_TTF_SKIP: u64 = 65536u64
 priv const MAX_REF_DEPTH: u32 = 32u32
+priv const MAX_REF_VISITS: u64 = 16384u64
 priv const MAX_RESOLVED_PROVIDERS: u64 = 4096u64
 priv const MAX_ATLAS_GLYPHS: u64 = 131072u64
 
@@ -1317,15 +1318,17 @@ priv fn resolve_font_rec(
     norm_ids: [str],
     opts: FontOptions,
     depth: u32,
+    mut visits: u64,
     mut on_stack: Vec<u8>,
     mut out: Vec<McFontProvider>,
 ) fails { McFontError } {
     if on_stack[def_idx] != 0u8 {
         fail .ReferenceCycle
     }
-    if depth > MAX_REF_DEPTH {
+    if depth > MAX_REF_DEPTH || visits >= MAX_REF_VISITS {
         fail .LimitExceeded
     }
+    visits += 1u64
     let stack_m: [u8] = on_stack.items.slice_mut(0u64, on_stack.len())
     stack_m[def_idx] = 1u8
     let provs: [McFontProvider] = defs[def_idx].def.providers.view_of()
@@ -1341,7 +1344,7 @@ priv fn resolve_font_rec(
                     .Some(idx) => idx,
                     .None => fail .MissingReference,
                 }
-                resolve_font_rec(next_idx, defs, norm_ids, opts, depth + 1u32, mut on_stack, mut out)?
+                resolve_font_rec(next_idx, defs, norm_ids, opts, depth + 1u32, mut visits, mut on_stack, mut out)?
             },
             .Space(_) => {
                 if out.len() >= MAX_RESOLVED_PROVIDERS {
@@ -1396,7 +1399,8 @@ pub fn resolve_font_def(
     }
     let on_stack: Vec<u8> = Vec.filled<u8>(n, 0u8)
     let out: Vec<McFontProvider> = Vec.new<McFontProvider>()
-    resolve_font_rec(root_idx, defs, norm_ids.view_of(), opts, 0u32, mut on_stack, mut out)?
+    let visits: u64 = 0u64
+    resolve_font_rec(root_idx, defs, norm_ids.view_of(), opts, 0u32, mut visits, mut on_stack, mut out)?
     out
 }
 
@@ -1572,24 +1576,27 @@ pub fn parse_unihex_line(line: [u8]) -> Option<UnihexGlyph> {
 /// Unifont bitmaps are 16 pixels tall and scaled by 0.5 to Minecraft's 8-pixel GUI line height,
 /// yielding `advance = (right - left + 1) / 2 + 1` (or `4` for an un-overridden blank glyph).
 pub fn unihex_trimmed_bounds(g: UnihexGlyph, overrides: [UnihexSizeOverride]) -> (u8, u8, u16) {
-    let max_col: u8 = if g.width > 0u8 { g.width - 1u8 } else { 0u8 }
-    let left: u8 = g.left
-    let right: u8 = g.right
+    if g.width == 0u8 {
+        return (0u8, 0u8, 4u16)
+    }
+    let max_col: u8 = g.width - 1u8
+    let left: u8 = if g.left > max_col { max_col } else { g.left }
+    let right: u8 = if g.right > max_col { max_col } else { g.right }
     let matched: bool = false
     for i in 0u64..overrides.len() {
         let ov: UnihexSizeOverride = overrides[i]
         if g.codepoint >= ov.from && g.codepoint <= ov.to {
             left = if ov.left > max_col { max_col } else { ov.left }
             right = if ov.right > max_col { max_col } else { ov.right }
-            if right < left {
-                right = left
-            }
             matched = true
             break
         }
     }
     if !matched && !g.has_ink {
         return (0u8, 0u8, 4u16)
+    }
+    if right < left {
+        right = left
     }
     let span: u16 = (right - left).to_u16() + 1u16
     let adv: u16 = (span / 2u16) + 1u16
